@@ -1,0 +1,351 @@
+#pragma once
+
+#include "types.hpp"
+
+struct Expr;
+struct Stmt;
+struct Block;
+struct Pattern;
+struct FnDecl;
+struct StructDecl;
+struct EnumDecl;
+struct ImplDecl;
+struct TraitDecl;
+struct ConstDecl;
+struct TypeAliasDecl;
+struct ImportDecl;
+struct TestDecl;
+
+using ExprPtr = std::shared_ptr<Expr>;
+using StmtPtr = std::shared_ptr<Stmt>;
+using BlockPtr = std::shared_ptr<Block>;
+using PatternPtr = std::shared_ptr<Pattern>;
+using FnDeclPtr = std::shared_ptr<FnDecl>;
+using StructDeclPtr = std::shared_ptr<StructDecl>;
+using EnumDeclPtr = std::shared_ptr<EnumDecl>;
+using ImplDeclPtr = std::shared_ptr<ImplDecl>;
+using TraitDeclPtr = std::shared_ptr<TraitDecl>;
+using ConstDeclPtr = std::shared_ptr<ConstDecl>;
+using TypeAliasDeclPtr = std::shared_ptr<TypeAliasDecl>;
+using ImportDeclPtr = std::shared_ptr<ImportDecl>;
+using TestDeclPtr = std::shared_ptr<TestDecl>;
+
+// ---------------------------------------------------------------------------
+// Type syntax
+// ---------------------------------------------------------------------------
+
+struct TypeExpr {
+    enum class Kind { Named, Function };
+    Kind kind = Kind::Named;
+    SourceLoc loc;
+    std::string name;
+    std::vector<std::shared_ptr<TypeExpr>> args;
+    std::vector<std::shared_ptr<TypeExpr>> params;
+    std::shared_ptr<TypeExpr> ret;
+};
+using TypeExprPtr = std::shared_ptr<TypeExpr>;
+
+struct TypeParamDecl {
+    std::string name;
+    std::vector<std::string> bounds;
+    SourceLoc loc;
+};
+
+struct Param {
+    std::string name;
+    TypeExprPtr type;
+    SourceLoc loc;
+    bool is_self = false;
+};
+
+struct LambdaParam {
+    std::string name;
+    TypeExprPtr type;
+    SourceLoc loc;
+};
+
+// ---------------------------------------------------------------------------
+// Patterns
+// ---------------------------------------------------------------------------
+
+struct Pattern {
+    enum class Kind { Wildcard, Binding, IntLit, BoolLit, StringLit, EnumVariant };
+    Kind kind = Kind::Wildcard;
+    SourceLoc loc;
+
+    std::string name;   // Binding name or literal text
+    int64_t int_value = 0;
+    bool bool_value = false;
+    std::string str_value;
+
+    // Enum variant pattern: path is "Enum::Variant" (or "Variant").
+    std::string path;
+    std::vector<PatternPtr> args;
+    bool has_parens = false;
+
+    // Filled by semantic analysis.
+    EnumDecl* enum_def = nullptr;
+    int variant_index = -1;
+    std::vector<TypePtr> binding_types;
+    TypePtr type;
+};
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+enum class RefKind {
+    None,
+    Local,
+    Const,
+    Function,
+    BuiltinFunc,
+    BuiltinConst,
+    EnumCtor,
+    StaticMethod,
+};
+
+enum class MethodKind {
+    None,
+    Inherent,
+    Trait,
+    Builtin,
+    FieldFunction,
+};
+
+struct MatchArm {
+    PatternPtr pattern;
+    ExprPtr body;
+    SourceLoc loc;
+};
+
+struct Expr {
+    enum class Kind {
+        IntLit,
+        FloatLit,
+        BoolLit,
+        StringLit,
+        Ident,
+        Unary,
+        Binary,
+        Assign,
+        Call,
+        MethodCall,
+        Field,
+        Index,
+        ArrayLit,
+        MapLit,
+        Block,
+        If,
+        Lambda,
+        Match,
+        Range,
+        Try,
+        StructInit,
+    };
+
+    Kind kind = Kind::IntLit;
+    SourceLoc loc;
+
+    int64_t int_value = 0;
+    double float_value = 0.0;
+    bool bool_value = false;
+    std::string str_value;
+
+    std::string op;  // operator, field name, method name, ident path, type name
+
+    ExprPtr a;
+    ExprPtr b;
+    ExprPtr c;  // else branch for If
+
+    std::vector<ExprPtr> args;
+    std::vector<std::pair<ExprPtr, ExprPtr>> pairs;  // map literal
+    std::vector<std::pair<std::string, ExprPtr>> fields;  // struct literal
+    std::vector<MatchArm> arms;
+    std::vector<LambdaParam> lambda_params;
+
+    BlockPtr block;       // block expression / if-then / lambda block body
+    ExprPtr lambda_body;  // lambda expression body (when block == nullptr)
+    bool lambda_is_block = false;
+    TypeExprPtr lambda_ret;
+    bool inclusive = false;  // range
+
+    // Filled by semantic analysis.
+    TypePtr type;
+    std::vector<TypePtr> lambda_param_types;
+    TypePtr lambda_ret_type;
+    std::vector<std::string> lambda_captures;
+
+    RefKind ref_kind = RefKind::None;
+    std::string ref_name;
+    int ref_impl = -1;
+    int ref_variant = -1;
+    std::vector<TypePtr> ref_type_args;
+
+    MethodKind method_kind = MethodKind::None;
+    int method_impl = -1;
+    std::string method_trait;
+    std::string method_builtin;
+    std::vector<TypePtr> method_type_args;
+    bool method_mutating = false;
+};
+
+// ---------------------------------------------------------------------------
+// Statements and blocks
+// ---------------------------------------------------------------------------
+
+struct Stmt {
+    enum class Kind {
+        Let,
+        Var,
+        Expr,
+        Assign,
+        Return,
+        Break,
+        Continue,
+        While,
+        For,
+        Loop,
+        Block,
+    };
+
+    Kind kind = Kind::Expr;
+    SourceLoc loc;
+
+    std::string name;
+    TypeExprPtr type_ann;
+    ExprPtr expr;     // initializer, return value, condition, expression
+    ExprPtr target;   // assignment target
+    ExprPtr value;    // assignment value
+    std::string op;   // assignment operator
+    BlockPtr block;   // loop / while / for / block body
+    std::string iter_name;
+    ExprPtr iter_expr;
+
+    // Filled by semantic analysis.
+    TypePtr resolved_type;
+    TypePtr iter_type;  // element type for For
+};
+using StmtPtr = std::shared_ptr<Stmt>;
+
+struct Block {
+    SourceLoc loc;
+    std::vector<StmtPtr> stmts;
+    ExprPtr tail;
+    TypePtr type;
+};
+
+// ---------------------------------------------------------------------------
+// Declarations
+// ---------------------------------------------------------------------------
+
+struct FnDecl {
+    std::string name;
+    SourceLoc loc;
+    std::vector<TypeParamDecl> type_params;
+    std::vector<Param> params;
+    TypeExprPtr ret_type;  // nullptr means Unit
+    BlockPtr body;         // nullptr for trait method signatures
+
+    // Filled by semantic analysis.
+    int owner_id = -1;
+    int type_param_count = 0;
+    std::vector<TypePtr> resolved_params;
+    TypePtr resolved_ret;
+    std::vector<TypePtr> resolved_type_params;
+    bool is_method = false;
+    bool is_self_method = false;
+    bool is_extern = false;
+    std::string extern_abi;
+};
+
+struct StructField {
+    std::string name;
+    TypeExprPtr type;
+    SourceLoc loc;
+};
+
+struct StructDecl {
+    std::string name;
+    SourceLoc loc;
+    std::vector<TypeParamDecl> type_params;
+    std::vector<StructField> fields;
+
+    int owner_id = -1;
+    int type_param_count = 0;
+    std::vector<TypePtr> resolved_field_types;
+};
+
+struct EnumVariant {
+    std::string name;
+    SourceLoc loc;
+    std::vector<TypeExprPtr> field_types;
+    std::vector<TypePtr> resolved_types;
+};
+
+struct EnumDecl {
+    std::string name;
+    SourceLoc loc;
+    std::vector<TypeParamDecl> type_params;
+    std::vector<EnumVariant> variants;
+    bool builtin = false;
+
+    int owner_id = -1;
+    int type_param_count = 0;
+};
+
+struct TraitDecl {
+    std::string name;
+    SourceLoc loc;
+    std::vector<FnDeclPtr> methods;
+
+    int owner_id = -1;
+};
+
+struct ImplDecl {
+    SourceLoc loc;
+    std::vector<TypeParamDecl> type_params;
+    TypeExprPtr target;
+    std::string trait_name;  // empty for inherent impl
+    std::vector<FnDeclPtr> methods;
+};
+
+struct ConstDecl {
+    std::string name;
+    SourceLoc loc;
+    TypeExprPtr type_ann;
+    ExprPtr value;
+    TypePtr resolved_type;
+};
+
+struct TypeAliasDecl {
+    std::string name;
+    SourceLoc loc;
+    TypeExprPtr target;
+    TypePtr resolved_type;
+};
+
+struct ImportDecl {
+    std::string path;
+    SourceLoc loc;
+};
+
+struct TestDecl {
+    std::string name;
+    SourceLoc loc;
+    BlockPtr body;
+    int index = -1;
+};
+
+struct Program {
+    std::vector<StructDeclPtr> structs;
+    std::vector<EnumDeclPtr> enums;
+    std::vector<TraitDeclPtr> traits;
+    std::vector<FnDeclPtr> functions;
+    std::vector<ImplDeclPtr> impls;
+    std::vector<ConstDeclPtr> consts;
+    std::vector<TypeAliasDeclPtr> aliases;
+    std::vector<ImportDeclPtr> imports;
+    std::vector<TestDeclPtr> tests;
+    std::vector<std::string> files;
+};

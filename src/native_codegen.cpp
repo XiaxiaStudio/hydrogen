@@ -1,0 +1,5734 @@
+#include "native_codegen.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <sstream>
+
+#include "native_rt_float.hpp"
+#include "native_rt_map.hpp"
+#include "native_rt_io.hpp"
+#include "native_rt_json.hpp"
+#include "native_rt_net.hpp"
+#include "native_rt_math.hpp"
+#include "native_rt_str.hpp"
+#include "native_runtime.hpp"
+
+using namespace a64;
+
+struct NativeCodegen::Runtime {
+    NativeRuntime r;
+};
+
+namespace {
+
+std::string mangleName(const std::string& name) {
+    std::string out;
+    for (char c : name) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') out += c;
+        else out += '_';
+    }
+    return out;
+}
+
+struct FmtPiece {
+    bool isArg = false;
+    std::string text;
+    int argIndex = -1;
+};
+
+std::string validateFormatLiteral(const std::string& fmt, size_t nargs) {
+    size_t argi = 0;
+    for (size_t i = 0; i < fmt.size(); ++i) {
+        char c = fmt[i];
+        if (c == '{') {
+            if (i + 1 < fmt.size() && fmt[i + 1] == '{') {
+                ++i;
+            } else if (i + 1 < fmt.size() && fmt[i + 1] == '}') {
+                if (argi >= nargs) return "not enough arguments for format string";
+                ++argi;
+                ++i;
+            } else {
+                return "invalid format string: unmatched '{'";
+            }
+        } else if (c == '}') {
+            if (i + 1 < fmt.size() && fmt[i + 1] == '}') {
+                ++i;
+            } else {
+                return "invalid format string: unmatched '}'";
+            }
+        }
+    }
+    if (argi != nargs) return "too many arguments for format string";
+    return "";
+}
+
+std::vector<FmtPiece> parseFormatPieces(const std::string& fmt) {
+    std::vector<FmtPiece> out;
+    std::string cur;
+    int argi = 0;
+    auto flush = [&]() {
+        if (!cur.empty()) {
+            FmtPiece p;
+            p.text = cur;
+            out.push_back(p);
+            cur.clear();
+        }
+    };
+    for (size_t i = 0; i < fmt.size(); ++i) {
+        char c = fmt[i];
+        if (c == '{') {
+            if (i + 1 < fmt.size() && fmt[i + 1] == '{') {
+                cur += '{';
+                ++i;
+            } else if (i + 1 < fmt.size() && fmt[i + 1] == '}') {
+                flush();
+                FmtPiece p;
+                p.isArg = true;
+                p.argIndex = argi++;
+                out.push_back(p);
+                ++i;
+            } else {
+                cur += c;
+            }
+        } else if (c == '}') {
+            if (i + 1 < fmt.size() && fmt[i + 1] == '}') {
+                cur += '}';
+                ++i;
+            } else {
+                cur += c;
+            }
+        } else {
+            cur += c;
+        }
+    }
+    flush();
+    return out;
+}
+
+std::string compoundBaseOp(const std::string& op) {
+    return op.substr(0, op.size() - 1);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Construction and diagnostics
+// ---------------------------------------------------------------------------
+
+NativeCodegen::NativeCodegen(Program& program, SemaResult& sema)
+    : prog_(program), sem_(sema), rt_(std::make_unique<Runtime>()) {}
+
+NativeCodegen::~NativeCodegen() = default;
+
+void NativeCodegen::unsupported(const SourceLoc& loc, const std::string& msg) const {
+    throw NativeUnsupported(loc, msg);
+}
+
+std::string NativeCodegen::newLabel(const std::string& prefix) {
+    return asm_.newLabel(prefix);
+}
+
+// ---------------------------------------------------------------------------
+// Types and instantiation
+// ---------------------------------------------------------------------------
+
+TypePtr NativeCodegen::concrete(const TypePtr& t) const {
+    if (!t) return nullptr;
+    if (subst_.empty()) return pruneType(t);
+    return pruneType(substituteType(t, subst_));
+}
+
+bool NativeCodegen::isFloatT(const TypePtr& t) const {
+    TypePtr c = concrete(t);
+    return c && c->kind == TypeKind::Float;
+}
+
+bool NativeCodegen::needsClone(const TypePtr& tIn) const {
+    TypePtr t = concrete(tIn);
+    if (!t) return false;
+    switch (t->kind) {
+        case TypeKind::Array:
+        case TypeKind::Struct:
+        case TypeKind::Enum:
+        case TypeKind::Map:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void NativeCodegen::requireConcrete(const TypePtr& tIn, const SourceLoc& loc,
+                                    const std::string& what) const {
+    TypePtr t = concrete(tIn);
+    if (!t) return;
+    if (t->kind == TypeKind::TypeParam || t->kind == TypeKind::TypeVar) {
+        unsupported(loc, what + ": unresolved type parameter '" + typeToString(t) + "'");
+    }
+    if (t->kind == TypeKind::Channel || t->kind == TypeKind::JoinHandle) {
+        unsupported(loc, what + ": type '" + typeToString(t) +
+                             "' is not supported by the native backend yet");
+    }
+    if (t->kind == TypeKind::Array && !t->args.empty()) {
+        requireConcrete(t->args[0], loc, what);
+    } else if (t->kind == TypeKind::Map && t->args.size() == 2) {
+        requireConcrete(t->args[0], loc, what);
+        requireConcrete(t->args[1], loc, what);
+    } else if (t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
+        for (auto& a : t->args) requireConcrete(a, loc, what);
+    }
+}
+
+std::string NativeCodegen::mangleType(const TypePtr& tIn) const {
+    TypePtr t = concrete(tIn);
+    if (!t) return "z";
+    switch (t->kind) {
+        case TypeKind::Int: return "i";
+        case TypeKind::Float: return "f";
+        case TypeKind::Bool: return "b";
+        case TypeKind::String: return "s";
+        case TypeKind::Unit: return "u";
+        case TypeKind::Never: return "n";
+        case TypeKind::Range: return "r";
+        case TypeKind::Json: return "j";
+        case TypeKind::Array:
+            return "A" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::Map:
+            return "M" + (t->args.size() == 2 ? mangleType(t->args[0]) + mangleType(t->args[1])
+                                              : std::string("z")) + "Z";
+        case TypeKind::Struct: {
+            StructDecl* sd = t->sdef;
+            std::string s = "S" + std::to_string(sd ? sd->name.size() : 0) + "_" +
+                            (sd ? sd->name : std::string("?"));
+            for (auto& a : t->args) s += mangleType(a);
+            return s + "Z";
+        }
+        case TypeKind::Enum: {
+            EnumDecl* ed = t->edef;
+            std::string s = "E" + std::to_string(ed ? ed->name.size() : 0) + "_" +
+                            (ed ? ed->name : std::string("?"));
+            for (auto& a : t->args) s += mangleType(a);
+            return s + "Z";
+        }
+        case TypeKind::Function: {
+            std::string s = "F" + std::to_string(t->args.size()) + "_";
+            for (auto& a : t->args) s += mangleType(a);
+            s += "R" + mangleType(t->ret);
+            return s + "Z";
+        }
+        case TypeKind::Channel:
+            return "C" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::JoinHandle: return "H";
+        case TypeKind::TypeParam:
+        case TypeKind::TypeVar:
+            unsupported(SourceLoc{}, "native backend: unresolved type parameter '" +
+                                         typeToString(t) + "' in type mangling");
+    }
+    return "z";
+}
+
+std::vector<TypePtr> NativeCodegen::structFieldTypes(const TypePtr& structT) const {
+    TypePtr t = concrete(structT);
+    std::vector<TypePtr> out;
+    if (!t || t->kind != TypeKind::Struct || !t->sdef) return out;
+    StructDecl* sd = t->sdef;
+    std::unordered_map<long long, TypePtr> sub;
+    for (size_t i = 0; i < t->args.size(); ++i) {
+        sub[typeParamKey(sd->owner_id, static_cast<int>(i))] = t->args[i];
+    }
+    for (auto& ft : sd->resolved_field_types) {
+        out.push_back(pruneType(substituteType(ft, sub)));
+    }
+    return out;
+}
+
+std::vector<TypePtr> NativeCodegen::variantPayloadTypes(const TypePtr& enumT,
+                                                        int variantIdx) const {
+    TypePtr t = concrete(enumT);
+    std::vector<TypePtr> out;
+    if (!t || t->kind != TypeKind::Enum || !t->edef) return out;
+    EnumDecl* ed = t->edef;
+    if (variantIdx < 0 || variantIdx >= static_cast<int>(ed->variants.size())) return out;
+    std::unordered_map<long long, TypePtr> sub;
+    for (size_t i = 0; i < t->args.size(); ++i) {
+        sub[typeParamKey(ed->owner_id, static_cast<int>(i))] = t->args[i];
+    }
+    for (auto& ft : ed->variants[variantIdx].resolved_types) {
+        out.push_back(pruneType(substituteType(ft, sub)));
+    }
+    return out;
+}
+
+int NativeCodegen::enumSlots(const TypePtr& enumT) const {
+    TypePtr t = concrete(enumT);
+    if (!t || t->kind != TypeKind::Enum || !t->edef) return 0;
+    int n = 0;
+    for (size_t i = 0; i < t->edef->variants.size(); ++i) {
+        n = std::max(n, static_cast<int>(t->edef->variants[i].resolved_types.size()));
+    }
+    return n;
+}
+
+ImplInfo* NativeCodegen::resolveTraitImpl(const TypePtr& recvTypeIn,
+                                          const std::string& traitName,
+                                          const std::string& methodName,
+                                          std::vector<TypePtr>& implArgs) const {
+    TypePtr recv = concrete(recvTypeIn);
+    if (!recv) return nullptr;
+    for (ImplInfo* impl : sem_.trait_impls) {
+        if (!impl->is_trait || !impl->trait || impl->trait->name != traitName) continue;
+        if (!impl->method_index.count(methodName)) continue;
+        std::vector<TypePtr> binds(impl->type_param_count, nullptr);
+        std::function<bool(const TypePtr&, const TypePtr&)> match =
+            [&](const TypePtr& patIn, const TypePtr& conIn) -> bool {
+            TypePtr pat = pruneType(patIn);
+            TypePtr con = pruneType(conIn);
+            if (!pat || !con) return false;
+            if (pat->kind == TypeKind::TypeParam && pat->owner_id == impl->owner_id) {
+                if (pat->index < 0 || pat->index >= static_cast<int>(binds.size())) return false;
+                if (binds[pat->index]) {
+                    return typeToString(binds[pat->index]) == typeToString(con);
+                }
+                binds[pat->index] = con;
+                return true;
+            }
+            if (pat->kind != con->kind) return false;
+            switch (pat->kind) {
+                case TypeKind::Struct:
+                    if (pat->sdef != con->sdef) return false;
+                    break;
+                case TypeKind::Enum:
+                    if (pat->edef != con->edef) return false;
+                    break;
+                case TypeKind::Array:
+                case TypeKind::Map:
+                case TypeKind::Function: {
+                    if (pat->args.size() != con->args.size()) return false;
+                    for (size_t i = 0; i < pat->args.size(); ++i) {
+                        if (!match(pat->args[i], con->args[i])) return false;
+                    }
+                    if (pat->kind == TypeKind::Function && !match(pat->ret, con->ret)) return false;
+                    return true;
+                }
+                default:
+                    return true;
+            }
+            if (pat->args.size() != con->args.size()) return false;
+            for (size_t i = 0; i < pat->args.size(); ++i) {
+                if (!match(pat->args[i], con->args[i])) return false;
+            }
+            return true;
+        };
+        if (!match(impl->target, recv)) continue;
+        bool ok = true;
+        for (auto& b : binds) {
+            if (!b) { ok = false; break; }
+        }
+        if (!ok) continue;
+        implArgs = binds;
+        return impl;
+    }
+    return nullptr;
+}
+
+std::string NativeCodegen::ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgsIn) {
+    if (fn->is_extern) {
+        unsupported(fn->loc, "extern \"C\" functions are not supported by the native backend yet");
+    }
+    std::vector<TypePtr> typeArgs;
+    for (auto& a : typeArgsIn) {
+        TypePtr c = concrete(a);
+        requireConcrete(c, fn->loc, "type argument of '" + fn->name + "'");
+        typeArgs.push_back(c);
+    }
+    if (fn->type_param_count != static_cast<int>(typeArgs.size())) {
+        unsupported(fn->loc, "cannot instantiate function '" + fn->name + "' with " +
+                                 std::to_string(typeArgs.size()) + " type argument(s)");
+    }
+    std::string key = "fn:" + fn->name + "|";
+    for (auto& a : typeArgs) key += mangleType(a) + ",";
+    auto it = fnLabels_.find(key);
+    if (it != fnLabels_.end()) return it->second;
+    bool isMain = fn->name == "main" && typeArgs.empty();
+    std::string label;
+    if (isMain) label = "h_main";
+    else {
+        label = "h_fn_" + mangleName(fn->name);
+        for (auto& a : typeArgs) label += "__" + mangleType(a);
+    }
+    fnLabels_[key] = label;
+    work_.push_back([this, fn, typeArgs, label, isMain]() {
+        emitFunction(fn, typeArgs, label, isMain);
+    });
+    return label;
+}
+
+std::string NativeCodegen::ensureMethod(ImplInfo* impl, int methodIdx,
+                                        const std::vector<TypePtr>& typeArgsIn) {
+    if (!impl || methodIdx < 0 || methodIdx >= static_cast<int>(impl->methods.size())) {
+        unsupported(SourceLoc{}, "internal error: invalid method instantiation");
+    }
+    MethodInfo& m = impl->methods[methodIdx];
+    std::vector<TypePtr> typeArgs;
+    for (auto& a : typeArgsIn) {
+        TypePtr c = concrete(a);
+        requireConcrete(c, m.decl->loc, "type argument of method '" + m.name + "'");
+        typeArgs.push_back(c);
+    }
+    int expected = impl->type_param_count + static_cast<int>(m.method_type_params.size());
+    if (static_cast<int>(typeArgs.size()) != expected) {
+        unsupported(m.decl->loc, "cannot instantiate method '" + m.name + "' with " +
+                                     std::to_string(typeArgs.size()) + " type argument(s)");
+    }
+    std::string key = "m:" + std::to_string(impl->index) + ":" + std::to_string(methodIdx) + "|";
+    for (auto& a : typeArgs) key += mangleType(a) + ",";
+    auto it = methodLabels_.find(key);
+    if (it != methodLabels_.end()) return it->second;
+    std::string label = "h_m_" + std::to_string(impl->index) + "_" + mangleName(m.name);
+    for (auto& a : typeArgs) label += "__" + mangleType(a);
+    methodLabels_[key] = label;
+    work_.push_back([this, impl, methodIdx, typeArgs, label]() {
+        emitMethod(impl, methodIdx, typeArgs, label);
+    });
+    return label;
+}
+
+std::string NativeCodegen::ensureConst(ConstDecl* c) {
+    auto it = constLabels_.find(c->name);
+    if (it != constLabels_.end()) return it->second;
+    std::string label = "h_const_" + mangleName(c->name);
+    constLabels_[c->name] = label;
+    work_.push_back([this, c, label]() { emitConstFn(c, label); });
+    return label;
+}
+
+std::string NativeCodegen::ensureCloneHelper(const TypePtr& tIn) {
+    TypePtr t = concrete(tIn);
+    if (!t) return "";
+    if (!needsClone(t)) return "";
+    std::string key = "clone:" + mangleType(t);
+    auto it = helperLabels_.find(key);
+    if (it != helperLabels_.end()) return it->second;
+    std::string label = "h_clone_" + mangleType(t);
+    helperLabels_[key] = label;
+    work_.push_back([this, t, label]() { emitCloneHelper(t, label); });
+    return label;
+}
+
+std::string NativeCodegen::ensureEqHelper(const TypePtr& tIn) {
+    TypePtr t = concrete(tIn);
+    if (!t) return "";
+    std::string key = "eq:" + mangleType(t);
+    auto it = helperLabels_.find(key);
+    if (it != helperLabels_.end()) return it->second;
+    std::string label = "h_eq_" + mangleType(t);
+    helperLabels_[key] = label;
+    work_.push_back([this, t, label]() { emitEqHelper(t, label); });
+    return label;
+}
+
+std::string NativeCodegen::ensureStrHelper(const TypePtr& tIn) {
+    TypePtr t = concrete(tIn);
+    if (!t) return "";
+    if (t->kind == TypeKind::Never) return "";
+    std::string key = "str:" + mangleType(t);
+    auto it = helperLabels_.find(key);
+    if (it != helperLabels_.end()) return it->second;
+    std::string label = "h_str_" + mangleType(t);
+    helperLabels_[key] = label;
+    work_.push_back([this, t, label]() { emitStrHelper(t, label); });
+    return label;
+}
+
+std::string NativeCodegen::ensureCmpHelper(const TypePtr& tIn) {
+    TypePtr t = concrete(tIn);
+    if (!t) return "";
+    std::string key = "cmp:" + mangleType(t);
+    auto it = helperLabels_.find(key);
+    if (it != helperLabels_.end()) return it->second;
+    std::string label = "h_cmp_" + mangleType(t);
+    helperLabels_[key] = label;
+    work_.push_back([this, t, label]() { emitCmpHelper(t, label); });
+    return label;
+}
+
+std::string NativeCodegen::strOfTypeLabel(const TypePtr& t) {
+    std::string l = ensureStrHelper(t);
+    if (l.empty()) unsupported(SourceLoc{}, "cannot format a value of type '" +
+                                               typeToString(concrete(t)) + "'");
+    return l;
+}
+
+std::string NativeCodegen::ensureCopyBlockHelper() {
+    if (!copyBlockHelperScheduled_) {
+        copyBlockHelperScheduled_ = true;
+        work_.push_back([this]() { emitCopyBlockHelper(); });
+    }
+    return "h_copy_block";
+}
+
+void NativeCodegen::ensureMain() {
+    auto it = sem_.functions.find("main");
+    if (it == sem_.functions.end()) {
+        unsupported(SourceLoc{}, "no main function found (add 'fn main() { ... }')");
+    }
+    ensureFunction(it->second, {});
+}
+
+// ---------------------------------------------------------------------------
+// Frame, locals, and small machine-code utilities
+// ---------------------------------------------------------------------------
+
+int NativeCodegen::allocSlot() { return ++slots_; }
+
+void NativeCodegen::pushScope() { scopes_.emplace_back(); }
+void NativeCodegen::popScope() {
+    if (!scopes_.empty()) scopes_.pop_back();
+}
+
+void NativeCodegen::declareLocal(const std::string& name, int slot, const TypePtr& type) {
+    if (scopes_.empty()) pushScope();
+    VarLoc v;
+    v.slot = slot;
+    v.isEnv = false;
+    v.type = concrete(type);
+    scopes_.back()[name] = v;
+}
+
+void NativeCodegen::declareEnv(const std::string& name, int envIndex, const TypePtr& type) {
+    if (scopes_.empty()) pushScope();
+    VarLoc v;
+    v.slot = -1;
+    v.isEnv = true;
+    v.envIndex = envIndex;
+    v.type = concrete(type);
+    scopes_.back()[name] = v;
+}
+
+const NativeCodegen::VarLoc* NativeCodegen::lookupVar(const std::string& name) const {
+    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+        auto f = it->find(name);
+        if (f != it->end()) return &f->second;
+    }
+    return nullptr;
+}
+
+void NativeCodegen::stLocal(int reg, int slot) {
+    int off = slot * 8;
+    if (off <= 256) {
+        asm_.stur(reg, X29, -off);
+    } else {
+        int tmp = (reg == X16) ? X17 : X16;
+        asm_.subi(tmp, X29, static_cast<uint32_t>(off));
+        asm_.str(reg, tmp, 0);
+    }
+}
+
+void NativeCodegen::ldLocal(int reg, int slot) {
+    int off = slot * 8;
+    if (off <= 256) {
+        asm_.ldur(reg, X29, -off);
+    } else {
+        asm_.subi(X16, X29, static_cast<uint32_t>(off));
+        asm_.ldr(reg, X16, 0);
+    }
+}
+
+void NativeCodegen::emitFrameAddr(int dstReg, int slot) {
+    int off = slot * 8;
+    if (off == 0) {
+        asm_.addi(dstReg, X29, 0);
+    } else {
+        asm_.subi(dstReg, X29, static_cast<uint32_t>(off));
+    }
+}
+
+void NativeCodegen::loadSlotBits(int slot, const TypePtr& t, int reg) {
+    (void)t;
+    ldLocal(reg, slot);
+}
+
+void NativeCodegen::loadSlotToResult(int slot, const TypePtr& t) {
+    if (isFloatT(t)) {
+        ldLocal(X16, slot);
+        asm_.fmovDX(D0, X16);
+    } else {
+        ldLocal(X0, slot);
+    }
+}
+
+void NativeCodegen::storeResultToSlot(int slot, const TypePtr& t) {
+    if (isFloatT(t)) {
+        asm_.fmovXD(X16, D0);
+        stLocal(X16, slot);
+    } else {
+        stLocal(X0, slot);
+    }
+}
+
+void NativeCodegen::pushX(int reg) {
+    asm_.subi(SP, SP, 16);
+    asm_.str(reg, SP, 0);
+}
+
+void NativeCodegen::popX(int reg) {
+    asm_.ldr(reg, SP, 0);
+    asm_.addi(SP, SP, 16);
+}
+
+void NativeCodegen::loadStringPtr(int reg, const std::string& value) {
+    std::string lbl = asm_.addString(value);
+    asm_.movAbs(reg, lbl);
+    asm_.addi(reg, reg, 8);
+}
+
+void NativeCodegen::panicString(const std::string& msg) {
+    loadStringPtr(X0, msg);
+    asm_.bl("h_rt_panic");
+}
+
+void NativeCodegen::emitMul8(int dst, int src) {
+    asm_.mov(dst, src);
+    asm_.add(dst, dst, dst);
+    asm_.add(dst, dst, dst);
+    asm_.add(dst, dst, dst);
+}
+
+void NativeCodegen::emitLoadElem(int arrReg, int idxReg, int dstReg) {
+    emitMul8(X16, idxReg);
+    asm_.addi(X17, arrReg, 16);
+    asm_.add(X16, X17, X16);
+    asm_.ldr(dstReg, X16, 0);
+}
+
+void NativeCodegen::emitStoreElem(int arrReg, int idxReg, int valReg) {
+    emitMul8(X16, idxReg);
+    asm_.addi(X17, arrReg, 16);
+    asm_.add(X16, X17, X16);
+    asm_.str(valReg, X16, 0);
+}
+
+void NativeCodegen::emitCloneValue(const TypePtr& t) {
+    std::string l = ensureCloneHelper(t);
+    if (!l.empty()) asm_.bl(l);
+}
+
+void NativeCodegen::emitToStrBits(const TypePtr& t) {
+    TypePtr c = concrete(t);
+    if (!c || c->kind == TypeKind::Never) {
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (c->kind == TypeKind::Channel || c->kind == TypeKind::JoinHandle ||
+        c->kind == TypeKind::Range) {
+        unsupported(SourceLoc{}, "cannot format a value of type '" + typeToString(c) + "'");
+    }
+    std::string l = ensureStrHelper(c);
+    if (l.empty()) {
+        unsupported(SourceLoc{}, "cannot format a value of type '" + typeToString(c) + "'");
+    }
+    asm_.bl(l);
+}
+
+void NativeCodegen::evalToStrBits(const ExprPtr& e) {
+    evalExpr(e);
+    TypePtr c = concrete(e ? e->type : nullptr);
+    if (!c) return;
+    if (c->kind == TypeKind::Never) return;
+    if (c->kind == TypeKind::Float) asm_.fmovXD(X0, D0);
+    else if (c->kind == TypeKind::Unit) asm_.movz(X0, 0);
+    emitToStrBits(c);
+}
+
+void NativeCodegen::emitPlaceAddr(const ExprPtr& e) {
+    if (!e) unsupported(SourceLoc{}, "internal error: empty assignment target");
+    if (e->kind == Expr::Kind::Ident) {
+        const VarLoc* v = lookupVar(e->ref_name.empty() ? e->str_value : e->ref_name);
+        if (!v || v->isEnv) {
+            unsupported(e->loc, "cannot assign to '" + e->str_value +
+                                    "': only local variables are assignable");
+        }
+        emitFrameAddr(X0, v->slot);
+        return;
+    }
+    if (e->kind == Expr::Kind::Field) {
+        TypePtr bt = concrete(e->a->type);
+        if (!bt || bt->kind != TypeKind::Struct || !bt->sdef) {
+            unsupported(e->loc, "field assignment requires a struct value");
+        }
+        int idx = -1;
+        for (size_t i = 0; i < bt->sdef->fields.size(); ++i) {
+            if (bt->sdef->fields[i].name == e->op) { idx = static_cast<int>(i); break; }
+        }
+        if (idx < 0) unsupported(e->loc, "unknown struct field '" + e->op + "'");
+        evalExpr(e->a);
+        if (idx > 0) asm_.addi(X0, X0, static_cast<uint32_t>(idx * 8));
+        return;
+    }
+    if (e->kind == Expr::Kind::Index) {
+        TypePtr bt = concrete(e->a->type);
+        if (!bt || bt->kind != TypeKind::Array) {
+            unsupported(e->loc, "indexed assignment is only supported for arrays here");
+        }
+        evalExpr(e->a);
+        pushX(X0);
+        evalExpr(e->b);
+        popX(X1);  // array ptr in X1, index in X0
+        std::string ok = newLabel("place_idx_ok");
+        asm_.ldr(X2, X1, 0);
+        asm_.cmp(X0, X2);
+        asm_.bcond(CC, ok);
+        panicString("array index out of bounds");
+        asm_.bind(ok);
+        emitMul8(X2, X0);
+        asm_.addi(X0, X1, 16);
+        asm_.add(X0, X0, X2);
+        return;
+    }
+    unsupported(e->loc, "this assignment target is not supported by the native backend yet");
+}
+
+// ---------------------------------------------------------------------------
+// Helper emission: copy, clone, equality, string conversion
+// ---------------------------------------------------------------------------
+
+size_t NativeCodegen::helperPrologue() {
+    fn_ = nullptr;
+    ret_ = nullptr;
+    isMain_ = false;
+    envSlot_ = -1;
+    scopes_.clear();
+    loops_.clear();
+    slots_ = 0;
+    subst_.clear();
+    pushScope();
+    asm_.stpPre(X29, X30, SP, -16);
+    asm_.addi(X29, SP, 0);
+    return asm_.emitFrameSubPlaceholder();
+}
+
+void NativeCodegen::helperEpilogue(size_t frameAt) {
+    asm_.addi(SP, X29, 0);
+    asm_.ldpPost(X29, X30, SP, 16);
+    asm_.ret();
+    long long frame = (static_cast<long long>(slots_) * 8 + 15) / 16 * 16;
+    if (frame > 4080) {
+        unsupported(SourceLoc{}, "native backend helper has too many temporaries");
+    }
+    asm_.patchFrameSub(frameAt, static_cast<uint32_t>(frame));
+}
+
+void NativeCodegen::emitCopyBlockHelper() {
+    asm_.bind("h_copy_block");
+    size_t frameAt = helperPrologue();
+    int srcSlot = allocSlot();
+    stLocal(X0, srcSlot);
+    int sizeSlot = allocSlot();
+    stLocal(X1, sizeSlot);
+    ldLocal(X0, sizeSlot);
+    asm_.bl("h_rt_alloc");
+    int dstSlot = allocSlot();
+    stLocal(X0, dstSlot);
+    int idxSlot = allocSlot();
+    asm_.movz(X0, 0);
+    stLocal(X0, idxSlot);
+    std::string loop = newLabel("copy_loop");
+    std::string done = newLabel("copy_done");
+    asm_.bind(loop);
+    ldLocal(X1, idxSlot);
+    ldLocal(X2, sizeSlot);
+    asm_.cmp(X1, X2);
+    asm_.bcond(GE, done);
+    ldLocal(X3, srcSlot);
+    asm_.add(X3, X3, X1);
+    asm_.ldrb(X4, X3, 0);
+    ldLocal(X5, dstSlot);
+    asm_.add(X5, X5, X1);
+    asm_.strb(X4, X5, 0);
+    ldLocal(X1, idxSlot);
+    asm_.addi(X1, X1, 1);
+    stLocal(X1, idxSlot);
+    asm_.b(loop);
+    asm_.bind(done);
+    ldLocal(X0, dstSlot);
+    helperEpilogue(frameAt);
+}
+
+void NativeCodegen::emitCloneHelper(const TypePtr& tIn, const std::string& label) {
+    TypePtr t = concrete(tIn);
+    asm_.bind(label);
+    if (!t || !needsClone(t)) {
+        asm_.ret();
+        return;
+    }
+    size_t frameAt = helperPrologue();
+    int srcSlot = allocSlot();
+    stLocal(X0, srcSlot);
+
+    if (t->kind == TypeKind::Array) {
+        TypePtr elem = t->args.empty() ? nullptr : t->args[0];
+        std::string elemClone = needsClone(elem) ? ensureCloneHelper(elem) : "";
+        int lenSlot = allocSlot();
+        ldLocal(X1, srcSlot);
+        asm_.ldr(X2, X1, 0);
+        stLocal(X2, lenSlot);
+        asm_.mov(X0, X2);
+        asm_.bl("h_rt_arr_new");
+        int dstSlot = allocSlot();
+        stLocal(X0, dstSlot);
+        ldLocal(X1, lenSlot);
+        ldLocal(X2, dstSlot);
+        asm_.str(X1, X2, 0);
+        int idxSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, idxSlot);
+        std::string loop = newLabel("clone_arr");
+        std::string done = newLabel("clone_arr_done");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X3, srcSlot);
+        emitLoadElem(X3, X1, X0);
+        if (!elemClone.empty()) asm_.bl(elemClone);
+        ldLocal(X4, idxSlot);
+        ldLocal(X5, dstSlot);
+        emitStoreElem(X5, X4, X0);
+        ldLocal(X4, idxSlot);
+        asm_.addi(X4, X4, 1);
+        stLocal(X4, idxSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, dstSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    if (t->kind == TypeKind::Struct) {
+        auto fields = structFieldTypes(t);
+        std::vector<std::string> clones;
+        bool deep = false;
+        for (auto& f : fields) {
+            clones.push_back(needsClone(f) ? ensureCloneHelper(f) : "");
+            if (!clones.back().empty()) deep = true;
+        }
+        if (!deep) {
+            ldLocal(X0, srcSlot);
+            asm_.movImm(X1, static_cast<uint64_t>(fields.size()) * 8);
+            asm_.bl(ensureCopyBlockHelper());
+            helperEpilogue(frameAt);
+            return;
+        }
+        int dstSlot = allocSlot();
+        asm_.movImm(X0, static_cast<uint64_t>(fields.size()) * 8);
+        asm_.bl("h_rt_alloc");
+        stLocal(X0, dstSlot);
+        for (size_t i = 0; i < fields.size(); ++i) {
+            ldLocal(X1, srcSlot);
+            asm_.ldr(X0, X1, static_cast<uint32_t>(i * 8));
+            if (!clones[i].empty()) asm_.bl(clones[i]);
+            ldLocal(X1, dstSlot);
+            asm_.str(X0, X1, static_cast<uint32_t>(i * 8));
+        }
+        ldLocal(X0, dstSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    if (t->kind == TypeKind::Enum) {
+        int nslots = enumSlots(t);
+        size_t size = 8 + static_cast<size_t>(nslots) * 8;
+        std::vector<std::vector<std::string>> pclone;
+        bool deep = false;
+        for (size_t v = 0; v < t->edef->variants.size(); ++v) {
+            auto pts = variantPayloadTypes(t, static_cast<int>(v));
+            std::vector<std::string> cs;
+            for (auto& pt : pts) {
+                cs.push_back(needsClone(pt) ? ensureCloneHelper(pt) : "");
+                if (!cs.back().empty()) deep = true;
+            }
+            pclone.push_back(cs);
+        }
+        int dstSlot = allocSlot();
+        ldLocal(X0, srcSlot);
+        asm_.movImm(X1, size);
+        asm_.bl(ensureCopyBlockHelper());
+        stLocal(X0, dstSlot);
+        if (deep) {
+            for (size_t v = 0; v < pclone.size(); ++v) {
+                bool any = false;
+                for (auto& c : pclone[v]) if (!c.empty()) any = true;
+                if (!any) continue;
+                std::string next = newLabel("clone_enum_next");
+                ldLocal(X1, srcSlot);
+                asm_.ldr(X2, X1, 0);
+                asm_.cmpi(X2, static_cast<uint32_t>(v));
+                asm_.bcond(NE, next);
+                for (size_t i = 0; i < pclone[v].size(); ++i) {
+                    if (pclone[v][i].empty()) continue;
+                    ldLocal(X1, srcSlot);
+                    asm_.ldr(X0, X1, static_cast<uint32_t>(8 + i * 8));
+                    asm_.bl(pclone[v][i]);
+                    ldLocal(X1, dstSlot);
+                    asm_.str(X0, X1, static_cast<uint32_t>(8 + i * 8));
+                }
+                asm_.bind(next);
+            }
+        }
+        ldLocal(X0, dstSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    if (t->kind == TypeKind::Map) {
+        std::string eq = ensureEqHelper(t->args[0]);
+        std::string ck = needsClone(t->args[0]) ? ensureCloneHelper(t->args[0]) : "";
+        std::string cv = needsClone(t->args[1]) ? ensureCloneHelper(t->args[1]) : "";
+        ldLocal(X0, srcSlot);
+        asm_.movAbs(X1, eq);
+        if (!ck.empty()) asm_.movAbs(X2, ck); else asm_.movz(X2, 0);
+        if (!cv.empty()) asm_.movAbs(X3, cv); else asm_.movz(X3, 0);
+        asm_.bl("h_rt_map_clone");
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    ldLocal(X0, srcSlot);
+    helperEpilogue(frameAt);
+}
+
+void NativeCodegen::emitEqHelper(const TypePtr& tIn, const std::string& label) {
+    TypePtr t = concrete(tIn);
+    if (t && t->kind == TypeKind::Json) {
+        asm_.bind(label);
+        asm_.b("h_rt_json_eq");
+        return;
+    }
+    asm_.bind(label);
+    if (!t) {
+        asm_.movz(X0, 0);
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Int || t->kind == TypeKind::Bool) {
+        asm_.cmp(X0, X1);
+        asm_.cset(X0, EQ);
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::String) {
+        asm_.b("h_rt_str_eq");
+        return;
+    }
+    if (t->kind == TypeKind::Float) {
+        asm_.fmovDX(D0, X0);
+        asm_.fmovDX(D1, X1);
+        asm_.fcmp(D0, D1);
+        asm_.cset(X0, EQ);
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Unit) {
+        asm_.movz(X0, 1);
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Function || t->kind == TypeKind::Never ||
+        t->kind == TypeKind::Json || t->kind == TypeKind::Channel ||
+        t->kind == TypeKind::JoinHandle) {
+        unsupported(SourceLoc{}, "equality for type '" + typeToString(t) +
+                                     "' is not supported by the native backend yet");
+    }
+    size_t frameAt = helperPrologue();
+    int aSlot = allocSlot();
+    stLocal(X0, aSlot);
+    int bSlot = allocSlot();
+    stLocal(X1, bSlot);
+    std::string trueLabel = newLabel("eq_true");
+    std::string falseLabel = newLabel("eq_false");
+    std::string endLabel = newLabel("eq_end");
+
+    auto finishBool = [&]() {
+        asm_.bind(trueLabel);
+        asm_.movz(X0, 1);
+        asm_.b(endLabel);
+        asm_.bind(falseLabel);
+        asm_.movz(X0, 0);
+        asm_.bind(endLabel);
+        helperEpilogue(frameAt);
+    };
+
+    if (t->kind == TypeKind::Array) {
+        TypePtr elem = t->args.empty() ? nullptr : t->args[0];
+        std::string elemEq = ensureEqHelper(elem);
+        // length check
+        ldLocal(X1, aSlot);
+        asm_.ldr(X2, X1, 0);
+        ldLocal(X3, bSlot);
+        asm_.ldr(X4, X3, 0);
+        asm_.cmp(X2, X4);
+        asm_.bcond(NE, falseLabel);
+        int idxSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, idxSlot);
+        std::string loop = newLabel("eq_arr");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, aSlot);
+        asm_.ldr(X2, X2, 0);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, trueLabel);
+        ldLocal(X3, aSlot);
+        emitLoadElem(X3, X1, X0);
+        ldLocal(X3, bSlot);
+        emitLoadElem(X3, X1, X1);
+        asm_.bl(elemEq);
+        asm_.cbz(X0, falseLabel);
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+    } else if (t->kind == TypeKind::Struct) {
+        auto fields = structFieldTypes(t);
+        for (size_t i = 0; i < fields.size(); ++i) {
+            std::string feq = ensureEqHelper(fields[i]);
+            ldLocal(X1, aSlot);
+            asm_.ldr(X0, X1, static_cast<uint32_t>(i * 8));
+            ldLocal(X1, bSlot);
+            asm_.ldr(X1, X1, static_cast<uint32_t>(i * 8));
+            asm_.bl(feq);
+            asm_.cbz(X0, falseLabel);
+        }
+        asm_.b(trueLabel);
+    } else if (t->kind == TypeKind::Enum) {
+        ldLocal(X1, aSlot);
+        asm_.ldr(X2, X1, 0);
+        ldLocal(X3, bSlot);
+        asm_.ldr(X4, X3, 0);
+        asm_.cmp(X2, X4);
+        asm_.bcond(NE, falseLabel);
+        for (size_t v = 0; v < t->edef->variants.size(); ++v) {
+            auto pts = variantPayloadTypes(t, static_cast<int>(v));
+            if (pts.empty()) continue;
+            std::string next = newLabel("eq_enum_next");
+            ldLocal(X1, aSlot);
+            asm_.ldr(X2, X1, 0);
+            asm_.cmpi(X2, static_cast<uint32_t>(v));
+            asm_.bcond(NE, next);
+            for (size_t i = 0; i < pts.size(); ++i) {
+                std::string feq = ensureEqHelper(pts[i]);
+                ldLocal(X1, aSlot);
+                asm_.ldr(X0, X1, static_cast<uint32_t>(8 + i * 8));
+                ldLocal(X1, bSlot);
+                asm_.ldr(X1, X1, static_cast<uint32_t>(8 + i * 8));
+                asm_.bl(feq);
+                asm_.cbz(X0, falseLabel);
+            }
+            asm_.b(trueLabel);
+            asm_.bind(next);
+        }
+        asm_.b(trueLabel);
+    } else if (t->kind == TypeKind::Map) {
+        std::string eqKey = ensureEqHelper(t->args[0]);
+        std::string eqVal = ensureEqHelper(t->args[1]);
+        // length compare
+        ldLocal(X0, aSlot);
+        asm_.bl("h_rt_map_len");
+        int lenASlot = allocSlot();
+        stLocal(X0, lenASlot);
+        ldLocal(X0, bSlot);
+        asm_.bl("h_rt_map_len");
+        ldLocal(X1, lenASlot);
+        asm_.cmp(X0, X1);
+        asm_.bcond(NE, falseLabel);
+        // keys of a
+        ldLocal(X0, aSlot);
+        asm_.movz(X1, 0);
+        asm_.bl("h_rt_map_keys");
+        int keysSlot = allocSlot();
+        stLocal(X0, keysSlot);
+        int keySlot = allocSlot();
+        int valBSlot = allocSlot();
+        int idxSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, idxSlot);
+        std::string loop = newLabel("eq_map");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenASlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, trueLabel);
+        ldLocal(X3, keysSlot);
+        emitLoadElem(X3, X1, X0);
+        stLocal(X0, keySlot);
+        // get from b
+        ldLocal(X0, bSlot);
+        ldLocal(X1, keySlot);
+        asm_.movAbs(X2, eqKey);
+        asm_.bl("h_rt_map_get");
+        asm_.cbz(X1, falseLabel);
+        stLocal(X0, valBSlot);
+        // get from a
+        ldLocal(X0, aSlot);
+        ldLocal(X1, keySlot);
+        asm_.movAbs(X2, eqKey);
+        asm_.bl("h_rt_map_get");
+        ldLocal(X1, valBSlot);
+        asm_.bl(eqVal);
+        asm_.cbz(X0, falseLabel);
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+    } else {
+        unsupported(SourceLoc{}, "equality for type '" + typeToString(t) +
+                                     "' is not supported by the native backend yet");
+    }
+    finishBool();
+}
+
+std::string NativeCodegen::ensureFmodHelper() {
+    auto it = helperLabels_.find("fmod");
+    if (it != helperLabels_.end()) return it->second;
+    std::string label = "h_fmod";
+    helperLabels_["fmod"] = label;
+    work_.push_back([this, label]() { emitFmodHelper(label); });
+    return label;
+}
+
+std::string NativeCodegen::ensureFormatHelper() {
+    auto it = helperLabels_.find("fmtargs");
+    if (it != helperLabels_.end()) return it->second;
+    std::string label = "h_rt_format_args";
+    helperLabels_["fmtargs"] = label;
+    work_.push_back([this, label]() { emitFormatHelper(label); });
+    return label;
+}
+
+void NativeCodegen::emitFormatHelper(const std::string& label) {
+    // h_rt_format_args(x0 = fmt String, x1 = Array<String> args) -> String
+    // Runtime counterpart of h::format for non-literal format strings.
+    asm_.bind(label);
+    size_t frameAt = helperPrologue();
+    int fmtSlot = allocSlot();
+    stLocal(X0, fmtSlot);
+    int argsSlot = allocSlot();
+    stLocal(X1, argsSlot);
+    int lenSlot = allocSlot();
+    ldLocal(X0, fmtSlot);
+    asm_.ldur(X1, X0, -8);
+    stLocal(X1, lenSlot);
+    int iSlot = allocSlot();
+    asm_.movz(X0, 0);
+    stLocal(X0, iSlot);
+    int argiSlot = allocSlot();
+    stLocal(X0, argiSlot);
+    int accSlot = allocSlot();
+    loadStringPtr(X0, "");
+    stLocal(X0, accSlot);
+    int jSlot = allocSlot();
+    auto concatToAcc = [&]() {
+        asm_.mov(X1, X0);
+        ldLocal(X0, accSlot);
+        asm_.bl("h_rt_str_concat");
+        stLocal(X0, accSlot);
+    };
+    std::string loop = newLabel("fmt_loop");
+    std::string openB = newLabel("fmt_open");
+    std::string closeB = newLabel("fmt_close");
+    std::string litScan = newLabel("fmt_litscan");
+    std::string litDone = newLabel("fmt_litdone");
+    std::string done = newLabel("fmt_done");
+    std::string openLit = newLabel("fmt_openlit");
+    std::string closeLit = newLabel("fmt_closelit");
+    std::string argOk = newLabel("fmt_argok");
+    std::string unmatchedOpen = newLabel("fmt_uopen");
+    std::string unmatchedClose = newLabel("fmt_ucls");
+    std::string notEnough = newLabel("fmt_notenough");
+    std::string tooMany = newLabel("fmt_toomany");
+
+    asm_.bind(loop);
+    ldLocal(X1, iSlot);
+    ldLocal(X2, lenSlot);
+    asm_.cmp(X1, X2);
+    asm_.bcond(GE, done);
+    ldLocal(X0, fmtSlot);
+    asm_.add(X0, X0, X1);
+    asm_.ldrb(X4, X0, 0);
+    asm_.cmpi(X4, 123);
+    asm_.bcond(EQ, openB);
+    asm_.cmpi(X4, 125);
+    asm_.bcond(EQ, closeB);
+    // Literal run until '{' or '}' or end.
+    ldLocal(X1, iSlot);
+    stLocal(X1, jSlot);
+    asm_.bind(litScan);
+    ldLocal(X1, jSlot);
+    ldLocal(X2, lenSlot);
+    asm_.cmp(X1, X2);
+    asm_.bcond(GE, litDone);
+    ldLocal(X0, fmtSlot);
+    asm_.add(X0, X0, X1);
+    asm_.ldrb(X4, X0, 0);
+    asm_.cmpi(X4, 123);
+    asm_.bcond(EQ, litDone);
+    asm_.cmpi(X4, 125);
+    asm_.bcond(EQ, litDone);
+    asm_.addi(X1, X1, 1);
+    stLocal(X1, jSlot);
+    asm_.b(litScan);
+    asm_.bind(litDone);
+    ldLocal(X1, iSlot);
+    ldLocal(X2, jSlot);
+    asm_.cmp(X1, X2);
+    asm_.bcond(GE, loop);
+    ldLocal(X0, fmtSlot);
+    ldLocal(X1, iSlot);
+    ldLocal(X2, jSlot);
+    asm_.bl("h_rt_str_slice");
+    concatToAcc();
+    ldLocal(X1, jSlot);
+    stLocal(X1, iSlot);
+    asm_.b(loop);
+
+    asm_.bind(openB);
+    ldLocal(X1, iSlot);
+    asm_.addi(X1, X1, 1);
+    stLocal(X1, jSlot);
+    ldLocal(X2, lenSlot);
+    asm_.cmp(X1, X2);
+    asm_.bcond(GE, unmatchedOpen);
+    ldLocal(X0, fmtSlot);
+    asm_.add(X0, X0, X1);
+    asm_.ldrb(X4, X0, 0);
+    asm_.cmpi(X4, 123);
+    asm_.bcond(EQ, openLit);
+    asm_.cmpi(X4, 125);
+    asm_.bcond(NE, unmatchedOpen);
+    // Placeholder {}: substitute args[argi].
+    ldLocal(X1, argiSlot);
+    ldLocal(X2, argsSlot);
+    asm_.ldr(X2, X2, 0);
+    asm_.cmp(X1, X2);
+    asm_.bcond(LT, argOk);
+    asm_.b(notEnough);
+    asm_.bind(argOk);
+    ldLocal(X2, argsSlot);
+    asm_.addi(X2, X2, 16);
+    asm_.movImm(X3, 8);
+    asm_.mul(X3, X1, X3);
+    asm_.add(X2, X2, X3);
+    asm_.ldr(X0, X2, 0);
+    concatToAcc();
+    ldLocal(X1, argiSlot);
+    asm_.addi(X1, X1, 1);
+    stLocal(X1, argiSlot);
+    ldLocal(X1, iSlot);
+    asm_.addi(X1, X1, 2);
+    stLocal(X1, iSlot);
+    asm_.b(loop);
+
+    asm_.bind(openLit);
+    ldLocal(X0, fmtSlot);
+    ldLocal(X1, jSlot);
+    asm_.addi(X2, X1, 1);
+    asm_.bl("h_rt_str_slice");
+    concatToAcc();
+    ldLocal(X1, jSlot);
+    asm_.addi(X1, X1, 1);
+    stLocal(X1, iSlot);
+    asm_.b(loop);
+
+    asm_.bind(closeB);
+    ldLocal(X1, iSlot);
+    asm_.addi(X1, X1, 1);
+    stLocal(X1, jSlot);
+    ldLocal(X2, lenSlot);
+    asm_.cmp(X1, X2);
+    asm_.bcond(GE, unmatchedClose);
+    ldLocal(X0, fmtSlot);
+    asm_.add(X0, X0, X1);
+    asm_.ldrb(X4, X0, 0);
+    asm_.cmpi(X4, 125);
+    asm_.bcond(NE, unmatchedClose);
+    asm_.bind(closeLit);
+    ldLocal(X0, fmtSlot);
+    ldLocal(X1, jSlot);
+    asm_.addi(X2, X1, 1);
+    asm_.bl("h_rt_str_slice");
+    concatToAcc();
+    ldLocal(X1, jSlot);
+    asm_.addi(X1, X1, 1);
+    stLocal(X1, iSlot);
+    asm_.b(loop);
+
+    asm_.bind(done);
+    ldLocal(X1, argiSlot);
+    ldLocal(X2, argsSlot);
+    asm_.ldr(X2, X2, 0);
+    asm_.cmp(X1, X2);
+    asm_.bcond(NE, tooMany);
+    ldLocal(X0, accSlot);
+    helperEpilogue(frameAt);
+
+    // Error paths (panic never returns).
+    asm_.bind(notEnough);
+    panicString("not enough arguments for format string");
+    asm_.bind(tooMany);
+    panicString("too many arguments for format string");
+    asm_.bind(unmatchedOpen);
+    panicString("invalid format string: unmatched '{'");
+    asm_.bind(unmatchedClose);
+    panicString("invalid format string: unmatched '}'");
+}
+
+void NativeCodegen::emitFmodHelper(const std::string& label) {
+    // h_fmod(x0 = a bits, x1 = b bits) -> x0 = fmod(a, b) bits (IEEE 754).
+    // Exact residual loop using fused multiply-subtract; preserves the sign
+    // of a, including -0.0, and returns NaN for zero divisor / NaN / inf.
+    std::string nanL = newLabel("fmod_nan");
+    std::string retA = newLabel("fmod_reta");
+    std::string loop = newLabel("fmod_loop");
+    std::string addY = newLabel("fmod_addy");
+    std::string noAdd = newLabel("fmod_noadd");
+    std::string done = newLabel("fmod_done");
+    std::string posL = newLabel("fmod_pos");
+    asm_.bind(label);
+    asm_.fmovDX(D0, X0);  // a
+    asm_.fmovDX(D1, X1);  // b
+    asm_.fcmp(D0, D0);
+    asm_.bcond(VS, nanL);
+    asm_.fcmp(D1, D1);
+    asm_.bcond(VS, nanL);
+    asm_.fabs(D2, D0);  // x = |a|
+    asm_.fabs(D3, D1);  // y = |b|
+    asm_.movz(X2, 0);
+    asm_.fmovDX(D4, X2);  // 0.0
+    asm_.fcmp(D3, D4);
+    asm_.bcond(EQ, nanL);  // b == 0
+    asm_.fcmp(D3, D2);
+    asm_.bcond(GT, retA);  // |b| > |a| -> a
+    asm_.fcmp(D2, D3);
+    asm_.bcond(MI, retA);  // |a| < |b| -> a
+    // x == inf (b finite nonzero already ensured) -> NaN
+    asm_.movImm(X3, 0x7ff0000000000000ULL);
+    asm_.fmovDX(D6, X3);
+    asm_.fcmp(D2, D6);
+    asm_.bcond(EQ, nanL);
+    asm_.bind(loop);
+    asm_.fdiv(D4, D2, D3);       // x / y
+    asm_.frintz(D4, D4);         // q = trunc(x / y)
+    asm_.fmsub(D5, D4, D3, D2);  // r = x - q*y  (exact-ish residual)
+    asm_.movz(X2, 0);
+    asm_.fmovDX(D7, X2);
+    asm_.fcmp(D5, D7);
+    asm_.bcond(MI, addY);
+    asm_.b(noAdd);
+    asm_.bind(addY);
+    asm_.fadd(D5, D5, D3);
+    asm_.bind(noAdd);
+    asm_.fcmp(D5, D3);
+    asm_.bcond(LT, done);
+    asm_.fmovXD(X16, D5);
+    asm_.fmovDX(D2, X16);
+    asm_.b(loop);
+    asm_.bind(done);
+    // Apply the sign of a (including -0.0).
+    asm_.fmovXD(X3, D0);
+    asm_.movImm(X4, 0x8000000000000000ULL);
+    asm_.and_(X3, X3, X4);
+    asm_.cbz(X3, posL);
+    asm_.fneg(D5, D5);
+    asm_.bind(posL);
+    asm_.fmovXD(X0, D5);
+    asm_.ret();
+    asm_.bind(retA);
+    asm_.fmovXD(X0, D0);
+    asm_.ret();
+    asm_.bind(nanL);
+    asm_.movImm(X0, 0x7ff8000000000000ULL);
+    asm_.ret();
+}
+
+void NativeCodegen::emitCmpHelper(const TypePtr& tIn, const std::string& label) {
+    TypePtr t = concrete(tIn);
+    asm_.bind(label);
+    if (!t) {
+        asm_.movz(X0, 0);
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Int) {
+        // Returns -1/0/1 for a < b / a == b / a > b.
+        asm_.cmp(X0, X1);
+        asm_.cset(X2, GT);
+        asm_.cset(X3, LT);
+        asm_.sub(X0, X2, X3);
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Float) {
+        asm_.fmovDX(D0, X0);
+        asm_.fmovDX(D1, X1);
+        asm_.fcmp(D0, D1);
+        asm_.cset(X2, GT);
+        asm_.cset(X3, MI);
+        asm_.sub(X0, X2, X3);
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::String) {
+        asm_.b("h_rt_str_cmp");
+        return;
+    }
+    unsupported(SourceLoc{}, "comparator helper for type '" + typeToString(t) +
+                                 "' is not supported by the native backend");
+}
+
+void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) {
+    TypePtr t = concrete(tIn);
+    asm_.bind(label);
+    if (!t) {
+        loadStringPtr(X0, "");
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Int) {
+        asm_.b("h_rt_i64_to_str");
+        return;
+    }
+    if (t->kind == TypeKind::Float) {
+        asm_.fmovDX(D0, X0);
+        asm_.b("h_rt_float_to_str");
+        return;
+    }
+    if (t->kind == TypeKind::Bool) {
+        asm_.b("h_rt_bool_to_str");
+        return;
+    }
+    if (t->kind == TypeKind::String) {
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Unit) {
+        loadStringPtr(X0, "()");
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Function) {
+        loadStringPtr(X0, "<unprintable>");
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Never) {
+        asm_.movz(X0, 0);
+        asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Json) {
+        asm_.b("h_rt_json_stringify");
+        return;
+    }
+    if (t->kind != TypeKind::Array && t->kind != TypeKind::Struct &&
+        t->kind != TypeKind::Enum && t->kind != TypeKind::Map) {
+        unsupported(SourceLoc{}, "cannot format a value of type '" + typeToString(t) + "'");
+    }
+
+    size_t frameAt = helperPrologue();
+    int vSlot = allocSlot();
+    stLocal(X0, vSlot);
+    int accSlot = allocSlot();
+
+    auto setAcc = [&](const std::string& s) {
+        loadStringPtr(X0, s);
+        stLocal(X0, accSlot);
+    };
+    auto appendConst = [&](const std::string& s) {
+        if (s.empty()) return;
+        ldLocal(X0, accSlot);
+        loadStringPtr(X1, s);
+        asm_.bl("h_rt_str_concat");
+        stLocal(X0, accSlot);
+    };
+    auto loadAt = [&](int byteOff) -> int {
+        int s = allocSlot();
+        ldLocal(X1, vSlot);
+        asm_.ldr(X0, X1, static_cast<uint32_t>(byteOff));
+        stLocal(X0, s);
+        return s;
+    };
+    auto appendValueSlot = [&](int srcSlot, const TypePtr& ft) {
+        std::string sl = ensureStrHelper(ft);
+        ldLocal(X0, srcSlot);
+        asm_.bl(sl);
+        asm_.mov(X1, X0);
+        ldLocal(X0, accSlot);
+        asm_.bl("h_rt_str_concat");
+        stLocal(X0, accSlot);
+    };
+
+    if (t->kind == TypeKind::Array) {
+        TypePtr elem = t->args.empty() ? nullptr : t->args[0];
+        setAcc("[");
+        int lenSlot = allocSlot();
+        ldLocal(X1, vSlot);
+        asm_.ldr(X0, X1, 0);
+        stLocal(X0, lenSlot);
+        int idxSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, idxSlot);
+        std::string loop = newLabel("str_arr");
+        std::string done = newLabel("str_arr_done");
+        std::string nocomma = newLabel("str_arr_nocomma");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X1, idxSlot);
+        asm_.cbz(X1, nocomma);
+        appendConst(", ");
+        asm_.bind(nocomma);
+        int eSlot = allocSlot();
+        ldLocal(X1, vSlot);
+        ldLocal(X2, idxSlot);
+        emitLoadElem(X1, X2, X0);
+        stLocal(X0, eSlot);
+        appendValueSlot(eSlot, elem);
+        ldLocal(X4, idxSlot);
+        asm_.addi(X4, X4, 1);
+        stLocal(X4, idxSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        appendConst("]");
+        ldLocal(X0, accSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    if (t->kind == TypeKind::Struct) {
+        auto fields = structFieldTypes(t);
+        const std::string& sname = t->sdef->name;
+        if (fields.empty()) {
+            setAcc(sname + " {}");
+            ldLocal(X0, accSlot);
+            helperEpilogue(frameAt);
+            return;
+        }
+        setAcc(sname + " {");
+        for (size_t i = 0; i < fields.size(); ++i) {
+            appendConst(std::string(i == 0 ? " " : ", ") + t->sdef->fields[i].name + ": ");
+            int fs = loadAt(static_cast<int>(i * 8));
+            appendValueSlot(fs, fields[i]);
+        }
+        appendConst(" }");
+        ldLocal(X0, accSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    if (t->kind == TypeKind::Enum) {
+        std::string done = newLabel("str_enum_done");
+        for (size_t v = 0; v < t->edef->variants.size(); ++v) {
+            std::string next = newLabel("str_enum_next");
+            ldLocal(X1, vSlot);
+            asm_.ldr(X2, X1, 0);
+            asm_.cmpi(X2, static_cast<uint32_t>(v));
+            asm_.bcond(NE, next);
+            auto pts = variantPayloadTypes(t, static_cast<int>(v));
+            const std::string& vname = t->edef->variants[v].name;
+            if (pts.empty()) {
+                setAcc(vname);
+                asm_.b(done);
+            } else {
+                setAcc(vname + "(");
+                for (size_t i = 0; i < pts.size(); ++i) {
+                    if (i) appendConst(", ");
+                    int ps = loadAt(static_cast<int>(8 + i * 8));
+                    appendValueSlot(ps, pts[i]);
+                }
+                appendConst(")");
+                asm_.b(done);
+            }
+            asm_.bind(next);
+        }
+        setAcc("?");
+        asm_.bind(done);
+        ldLocal(X0, accSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    if (t->kind == TypeKind::Map) {
+        TypePtr kt = t->args[0], vt = t->args[1];
+        setAcc("{");
+        int keysSlot = allocSlot();
+        ldLocal(X0, vSlot);
+        asm_.movz(X1, 0);
+        asm_.bl("h_rt_map_keys");
+        stLocal(X0, keysSlot);
+        int valsSlot = allocSlot();
+        ldLocal(X0, vSlot);
+        asm_.movz(X1, 0);
+        asm_.bl("h_rt_map_values");
+        stLocal(X0, valsSlot);
+        int lenSlot = allocSlot();
+        ldLocal(X1, keysSlot);
+        asm_.ldr(X0, X1, 0);
+        stLocal(X0, lenSlot);
+        int idxSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, idxSlot);
+        std::string loop = newLabel("str_map");
+        std::string done = newLabel("str_map_done");
+        std::string nocomma = newLabel("str_map_nocomma");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X1, idxSlot);
+        asm_.cbz(X1, nocomma);
+        appendConst(", ");
+        asm_.bind(nocomma);
+        int ks = allocSlot();
+        ldLocal(X1, keysSlot);
+        ldLocal(X2, idxSlot);
+        emitLoadElem(X1, X2, X0);
+        stLocal(X0, ks);
+        appendValueSlot(ks, kt);
+        appendConst(": ");
+        int vs = allocSlot();
+        ldLocal(X1, valsSlot);
+        ldLocal(X2, idxSlot);
+        emitLoadElem(X1, X2, X0);
+        stLocal(X0, vs);
+        appendValueSlot(vs, vt);
+        ldLocal(X4, idxSlot);
+        asm_.addi(X4, X4, 1);
+        stLocal(X4, idxSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        appendConst("}");
+        ldLocal(X0, accSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    loadStringPtr(X0, "");
+    helperEpilogue(frameAt);
+}
+
+// ---------------------------------------------------------------------------
+// Function / method / lambda / const emission
+// ---------------------------------------------------------------------------
+
+size_t NativeCodegen::emitPrologueAndParams(const std::vector<std::string>& paramNames,
+                                            const std::vector<TypePtr>& paramTypes) {
+    scopes_.clear();
+    loops_.clear();
+    slots_ = 0;
+    envSlot_ = -1;
+    pushScope();
+    asm_.stpPre(X29, X30, SP, -16);
+    asm_.addi(X29, SP, 0);
+    size_t frameAt = asm_.emitFrameSubPlaceholder();
+    int xi = 0, di = 0;
+    for (size_t i = 0; i < paramNames.size(); ++i) {
+        TypePtr pt = concrete(paramTypes[i]);
+        requireConcrete(pt, SourceLoc{}, "parameter '" + paramNames[i] + "'");
+        int slot = allocSlot();
+        declareLocal(paramNames[i], slot, pt);
+        if (isFloatT(pt)) {
+            if (di >= 8) {
+                unsupported(SourceLoc{}, "more than 8 Float parameters are not supported by the native "
+                                         "backend yet");
+            }
+            asm_.fmovXD(X16, D0 + di);
+            stLocal(X16, slot);
+            ++di;
+        } else {
+            if (xi >= 8) {
+                unsupported(SourceLoc{}, "more than 8 integer/pointer parameters are not supported "
+                                         "by the native backend yet");
+            }
+            stLocal(X0 + xi, slot);
+            ++xi;
+        }
+    }
+    return frameAt;
+}
+
+void NativeCodegen::finishFunction(size_t frameAt, bool mainUnitZero, const TypePtr& ret) {
+    TypePtr rt = concrete(ret);
+    (void)mainUnitZero;
+    if (!rt || rt->kind == TypeKind::Unit) asm_.movz(X0, 0);
+    asm_.bind(retLabel_);
+    asm_.addi(SP, X29, 0);
+    asm_.ldpPost(X29, X30, SP, 16);
+    asm_.ret();
+    long long frame = (static_cast<long long>(slots_) * 8 + 15) / 16 * 16;
+    if (frame > 4080) {
+        unsupported(fn_ ? fn_->loc : SourceLoc{},
+                    "function has too many local variables for the native backend (frame > 4080 "
+                    "bytes)");
+    }
+    asm_.patchFrameSub(frameAt, static_cast<uint32_t>(frame));
+}
+
+void NativeCodegen::emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs,
+                                 const std::string& label, bool isMain) {
+    fn_ = fn;
+    isMain_ = isMain;
+    subst_.clear();
+    for (size_t i = 0; i < typeArgs.size() && i < fn->type_params.size(); ++i) {
+        subst_[typeParamKey(fn->owner_id, static_cast<int>(i))] = concrete(typeArgs[i]);
+    }
+    ret_ = concrete(fn->resolved_ret);
+    requireConcrete(ret_, fn->loc, "return type of '" + fn->name + "'");
+    retLabel_ = newLabel("ret");
+    asm_.bind(label);
+    std::vector<std::string> names;
+    std::vector<TypePtr> ptypes;
+    for (size_t i = 0; i < fn->params.size(); ++i) {
+        names.push_back(fn->params[i].is_self ? "self" : fn->params[i].name);
+        TypePtr pt = i < fn->resolved_params.size() ? concrete(fn->resolved_params[i]) : nullptr;
+        requireConcrete(pt, fn->params[i].loc,
+                        "parameter '" + fn->params[i].name + "' of '" + fn->name + "'");
+        ptypes.push_back(pt);
+    }
+    size_t frameAt = emitPrologueAndParams(names, ptypes);
+    evalBlock(fn->body);
+    if (fn->body && fn->body->tail) {
+        TypePtr tt = concrete(fn->body->tail->type);
+        if (needsClone(ret_) && tt && tt->kind != TypeKind::Never &&
+            !isFreshExpr(fn->body->tail)) {
+            emitCloneValue(ret_);
+        }
+    }
+    finishFunction(frameAt, isMain, ret_);
+    fn_ = nullptr;
+    subst_.clear();
+}
+
+void NativeCodegen::emitMethod(ImplInfo* impl, int methodIdx,
+                               const std::vector<TypePtr>& typeArgs, const std::string& label) {
+    MethodInfo& m = impl->methods[methodIdx];
+    FnDecl* fn = m.decl;
+    fn_ = fn;
+    isMain_ = false;
+    subst_.clear();
+    for (int i = 0; i < impl->type_param_count; ++i) {
+        subst_[typeParamKey(impl->owner_id, i)] = concrete(typeArgs[i]);
+    }
+    for (size_t j = 0; j < m.method_type_params.size(); ++j) {
+        int idx = impl->type_param_count + static_cast<int>(j);
+        subst_[typeParamKey(impl->owner_id, idx)] = concrete(typeArgs[idx]);
+    }
+    ret_ = concrete(fn->resolved_ret);
+    requireConcrete(ret_, fn->loc, "return type of method '" + m.name + "'");
+    retLabel_ = newLabel("ret");
+    asm_.bind(label);
+    std::vector<std::string> names;
+    std::vector<TypePtr> ptypes;
+    for (size_t i = 0; i < fn->params.size(); ++i) {
+        names.push_back(fn->params[i].is_self ? "self" : fn->params[i].name);
+        TypePtr pt = i < fn->resolved_params.size() ? concrete(fn->resolved_params[i]) : nullptr;
+        requireConcrete(pt, fn->params[i].loc,
+                        "parameter '" + fn->params[i].name + "' of method '" + m.name + "'");
+        ptypes.push_back(pt);
+    }
+    size_t frameAt = emitPrologueAndParams(names, ptypes);
+    evalBlock(fn->body);
+    if (fn->body && fn->body->tail) {
+        TypePtr tt = concrete(fn->body->tail->type);
+        if (needsClone(ret_) && tt && tt->kind != TypeKind::Never &&
+            !isFreshExpr(fn->body->tail)) {
+            emitCloneValue(ret_);
+        }
+    }
+    finishFunction(frameAt, false, ret_);
+    fn_ = nullptr;
+    subst_.clear();
+}
+
+void NativeCodegen::emitConstAccess(ConstDecl* c) {
+    TypePtr ct = concrete(c->resolved_type);
+    std::string gname;
+    auto git = constGlobals_.find(c->name);
+    if (git == constGlobals_.end()) {
+        gname = "g_const_" + mangleName(c->name);
+        asm_.addGlobal(gname, 0);
+        constGlobals_[c->name] = gname;
+    } else {
+        gname = git->second;
+    }
+    std::string have = newLabel("const_have");
+    asm_.movAbs(X16, gname);
+    asm_.ldr(X17, X16, 0);
+    asm_.cbnz(X17, have);
+    // First use: evaluate the initializer once, spill its 8-byte raw value to
+    // a heap cell, and publish that cell through the global pointer.
+    int tmp = allocSlot();
+    evalExpr(c->value);
+    if (isFloatT(ct)) {
+        asm_.fmovXD(X16, D0);
+        stLocal(X16, tmp);
+    } else if (ct && ct->kind == TypeKind::Unit) {
+        asm_.movz(X0, 0);
+        stLocal(X0, tmp);
+    } else {
+        stLocal(X0, tmp);
+    }
+    asm_.movz(X0, 8);
+    asm_.bl("h_rt_alloc");
+    ldLocal(X16, tmp);
+    asm_.str(X16, X0, 0);
+    asm_.movAbs(X16, gname);
+    asm_.str(X0, X16, 0);
+    asm_.b(have);
+    asm_.bind(have);
+    asm_.movAbs(X16, gname);
+    asm_.ldr(X17, X16, 0);
+    asm_.ldr(X0, X17, 0);
+    if (isFloatT(ct)) asm_.fmovDX(D0, X0);
+}
+
+void NativeCodegen::emitConstFn(ConstDecl* c, const std::string& label) {
+    fn_ = nullptr;
+    isMain_ = false;
+    subst_.clear();
+    ret_ = concrete(c->resolved_type);
+    requireConcrete(ret_, c->loc, "constant '" + c->name + "'");
+    retLabel_ = newLabel("cret");
+    asm_.bind(label);
+    scopes_.clear();
+    loops_.clear();
+    slots_ = 0;
+    envSlot_ = -1;
+    pushScope();
+    asm_.stpPre(X29, X30, SP, -16);
+    asm_.addi(X29, SP, 0);
+    size_t frameAt = asm_.emitFrameSubPlaceholder();
+    evalExpr(c->value);
+    finishFunction(frameAt, false, ret_);
+    subst_.clear();
+}
+
+void NativeCodegen::emitLambdaBody(const ExprPtr& lambda,
+                                   const std::vector<TypePtr>& paramTypes,
+                                   const TypePtr& ret,
+                                   const std::vector<std::string>& captureNames,
+                                   const std::vector<TypePtr>& captureTypes,
+                                   const std::string& label,
+                                   const std::unordered_map<long long, TypePtr>& subst) {
+    fn_ = nullptr;
+    isMain_ = false;
+    subst_ = subst;
+    ret_ = concrete(ret);
+    requireConcrete(ret_, lambda->loc, "lambda return type");
+    retLabel_ = newLabel("lret");
+    asm_.bind(label);
+    scopes_.clear();
+    loops_.clear();
+    slots_ = 0;
+    envSlot_ = -1;
+    pushScope();
+    asm_.stpPre(X29, X30, SP, -16);
+    asm_.addi(X29, SP, 0);
+    size_t frameAt = asm_.emitFrameSubPlaceholder();
+    envSlot_ = allocSlot();
+    stLocal(X8, envSlot_);
+    for (size_t i = 0; i < captureNames.size(); ++i) {
+        declareEnv(captureNames[i], static_cast<int>(i), concrete(captureTypes[i]));
+    }
+    int xi = 0, di = 0;
+    for (size_t i = 0; i < paramTypes.size(); ++i) {
+        TypePtr pt = concrete(paramTypes[i]);
+        requireConcrete(pt, lambda->loc, "lambda parameter");
+        int slot = allocSlot();
+        declareLocal(lambda->lambda_params[i].name, slot, pt);
+        if (isFloatT(pt)) {
+            if (di >= 8) unsupported(lambda->loc, "more than 8 Float lambda parameters are not supported");
+            asm_.fmovXD(X16, D0 + di);
+            stLocal(X16, slot);
+            ++di;
+        } else {
+            if (xi >= 8) unsupported(lambda->loc, "more than 8 lambda parameters are not supported");
+            stLocal(X0 + xi, slot);
+            ++xi;
+        }
+    }
+    if (lambda->lambda_is_block) {
+        evalBlock(lambda->block);
+        if (lambda->block && lambda->block->tail) {
+            TypePtr tt = concrete(lambda->block->tail->type);
+            if (needsClone(ret_) && tt && tt->kind != TypeKind::Never &&
+                !isFreshExpr(lambda->block->tail)) {
+                emitCloneValue(ret_);
+            }
+        }
+    } else {
+        evalOwned(lambda->lambda_body, ret_);
+    }
+    finishFunction(frameAt, false, ret_);
+    subst_.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Statements and control flow
+// ---------------------------------------------------------------------------
+
+void NativeCodegen::genStmt(const StmtPtr& s) {
+    if (!s) return;
+    switch (s->kind) {
+        case Stmt::Kind::Let:
+        case Stmt::Kind::Var: {
+            TypePtr vt = concrete(s->resolved_type);
+            requireConcrete(vt, s->loc, "variable '" + s->name + "'");
+            evalOwned(s->expr, vt);
+            int slot = allocSlot();
+            storeResultToSlot(slot, vt);
+            declareLocal(s->name, slot, vt);
+            break;
+        }
+        case Stmt::Kind::Expr:
+            evalExpr(s->expr);
+            break;
+        case Stmt::Kind::Assign:
+            unsupported(s->loc, "internal assignment form is not supported by the native backend");
+            break;
+        case Stmt::Kind::Return: {
+            if (s->expr) {
+                evalOwned(s->expr, ret_);
+            } else if (!ret_ || ret_->kind == TypeKind::Unit) {
+                asm_.movz(X0, 0);
+            }
+            asm_.b(retLabel_);
+            break;
+        }
+        case Stmt::Kind::Break: {
+            if (loops_.empty()) unsupported(s->loc, "break outside loop");
+            asm_.b(loops_.back().breakLabel);
+            break;
+        }
+        case Stmt::Kind::Continue: {
+            if (loops_.empty()) unsupported(s->loc, "continue outside loop");
+            asm_.b(loops_.back().continueLabel);
+            break;
+        }
+        case Stmt::Kind::While:
+            evalWhile(s);
+            break;
+        case Stmt::Kind::For:
+            evalFor(s);
+            break;
+        case Stmt::Kind::Loop:
+            evalLoop(s);
+            break;
+        case Stmt::Kind::Block:
+            evalBlock(s->block);
+            break;
+    }
+}
+
+void NativeCodegen::genBlock(const BlockPtr& b) {
+    if (!b) return;
+    pushScope();
+    for (auto& s : b->stmts) genStmt(s);
+    if (b->tail) {
+        evalExpr(b->tail);
+    } else {
+        asm_.movz(X0, 0);
+    }
+    popScope();
+}
+
+void NativeCodegen::evalBlock(const BlockPtr& b) { genBlock(b); }
+
+void NativeCodegen::evalWhile(const StmtPtr& s) {
+    std::string head = newLabel("while");
+    std::string end = newLabel("endwhile");
+    asm_.bind(head);
+    evalExpr(s->expr);
+    asm_.cbz(X0, end);
+    loops_.push_back({end, head});
+    genBlock(s->block);
+    loops_.pop_back();
+    asm_.b(head);
+    asm_.bind(end);
+    asm_.movz(X0, 0);
+}
+
+void NativeCodegen::evalLoop(const StmtPtr& s) {
+    std::string head = newLabel("loop");
+    std::string end = newLabel("endloop");
+    asm_.bind(head);
+    loops_.push_back({end, head});
+    genBlock(s->block);
+    loops_.pop_back();
+    asm_.b(head);
+    asm_.bind(end);
+    asm_.movz(X0, 0);
+}
+
+void NativeCodegen::evalFor(const StmtPtr& s) {
+    pushScope();
+    if (s->iter_expr && s->iter_expr->kind == Expr::Kind::Range) {
+        ExprPtr re = s->iter_expr;
+        int iSlot = allocSlot();
+        declareLocal(s->iter_name, iSlot, makePrimType(TypeKind::Int));
+        evalExpr(re->a);
+        stLocal(X0, iSlot);
+        int endSlot = allocSlot();
+        evalExpr(re->b);
+        stLocal(X0, endSlot);
+        std::string head = newLabel("for");
+        std::string inc = newLabel("forinc");
+        std::string end = newLabel("endfor");
+        asm_.bind(head);
+        ldLocal(X0, iSlot);
+        ldLocal(X1, endSlot);
+        asm_.cmp(X0, X1);
+        asm_.bcond(re->inclusive ? GT : GE, end);
+        loops_.push_back({end, inc});
+        genBlock(s->block);
+        loops_.pop_back();
+        asm_.bind(inc);
+        ldLocal(X0, iSlot);
+        if (re->inclusive) {
+            ldLocal(X1, endSlot);
+            asm_.cmp(X0, X1);
+            asm_.bcond(EQ, end);
+        }
+        asm_.addi(X0, X0, 1);
+        stLocal(X0, iSlot);
+        asm_.b(head);
+        asm_.bind(end);
+        asm_.movz(X0, 0);
+    } else {
+        TypePtr it = concrete(s->iter_expr ? s->iter_expr->type : nullptr);
+        if (!it) unsupported(s->loc, "cannot determine for-loop iterable type");
+        if (it->kind == TypeKind::Array) {
+            TypePtr elemT = concrete(s->iter_type);
+            requireConcrete(elemT, s->loc, "for-loop element");
+            evalExpr(s->iter_expr);
+            int arrSlot = allocSlot();
+            stLocal(X0, arrSlot);
+            int idxSlot = allocSlot();
+            asm_.movz(X0, 0);
+            stLocal(X0, idxSlot);
+            int varSlot = allocSlot();
+            declareLocal(s->iter_name, varSlot, elemT);
+            std::string head = newLabel("forarr");
+            std::string inc = newLabel("forarrinc");
+            std::string end = newLabel("endforarr");
+            asm_.bind(head);
+            ldLocal(X0, idxSlot);
+            ldLocal(X1, arrSlot);
+            asm_.ldr(X2, X1, 0);
+            asm_.cmp(X0, X2);
+            asm_.bcond(GE, end);
+            emitLoadElem(X1, X0, X2);
+            stLocal(X2, varSlot);
+            loops_.push_back({end, inc});
+            genBlock(s->block);
+            loops_.pop_back();
+            asm_.bind(inc);
+            ldLocal(X0, idxSlot);
+            asm_.addi(X0, X0, 1);
+            stLocal(X0, idxSlot);
+            asm_.b(head);
+            asm_.bind(end);
+            asm_.movz(X0, 0);
+        } else if (it->kind == TypeKind::String) {
+            evalExpr(s->iter_expr);
+            int strSlot = allocSlot();
+            stLocal(X0, strSlot);
+            int lenSlot = allocSlot();
+            asm_.ldur(X1, X0, -8);
+            stLocal(X1, lenSlot);
+            int idxSlot = allocSlot();
+            asm_.movz(X0, 0);
+            stLocal(X0, idxSlot);
+            int varSlot = allocSlot();
+            declareLocal(s->iter_name, varSlot, makePrimType(TypeKind::String));
+            int byteSlot = allocSlot();
+            std::string head = newLabel("forstr");
+            std::string inc = newLabel("forstrinc");
+            std::string end = newLabel("endforstr");
+            asm_.bind(head);
+            ldLocal(X0, idxSlot);
+            ldLocal(X1, lenSlot);
+            asm_.cmp(X0, X1);
+            asm_.bcond(GE, end);
+            ldLocal(X1, strSlot);
+            asm_.add(X1, X1, X0);
+            asm_.ldrb(X2, X1, 0);
+            stLocal(X2, byteSlot);
+            asm_.movz(X0, 9);
+            asm_.bl("h_rt_alloc");
+            asm_.movz(X1, 1);
+            asm_.str(X1, X0, 0);
+            ldLocal(X1, byteSlot);
+            asm_.strb(X1, X0, 8);
+            asm_.addi(X0, X0, 8);
+            stLocal(X0, varSlot);
+            loops_.push_back({end, inc});
+            genBlock(s->block);
+            loops_.pop_back();
+            asm_.bind(inc);
+            ldLocal(X0, idxSlot);
+            asm_.addi(X0, X0, 1);
+            stLocal(X0, idxSlot);
+            asm_.b(head);
+            asm_.bind(end);
+            asm_.movz(X0, 0);
+        } else {
+            unsupported(s->loc, "for loops over type '" + typeToString(it) +
+                                    "' are not supported by the native backend yet");
+        }
+    }
+    popScope();
+}
+
+void NativeCodegen::emitStringAt(const ExprPtr& base, const ExprPtr& idxExpr) {
+    evalExpr(base);
+    pushX(X0);
+    evalExpr(idxExpr);
+    popX(X1);  // X0=idx, X1=str ptr
+    std::string ok = newLabel("stridx_ok");
+    asm_.ldur(X2, X1, -8);
+    asm_.cmp(X0, X2);
+    asm_.bcond(CC, ok);
+    panicString("string index out of bounds");
+    asm_.bind(ok);
+    asm_.add(X1, X1, X0);
+    asm_.ldrb(X2, X1, 0);
+    pushX(X2);
+    asm_.movz(X0, 9);
+    asm_.bl("h_rt_alloc");
+    asm_.movz(X1, 1);
+    asm_.str(X1, X0, 0);
+    popX(X2);
+    asm_.strb(X2, X0, 8);
+    asm_.addi(X0, X0, 8);
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+bool NativeCodegen::isFreshExpr(const ExprPtr& e) const {
+    if (!e) return true;
+    switch (e->kind) {
+        case Expr::Kind::IntLit:
+        case Expr::Kind::FloatLit:
+        case Expr::Kind::BoolLit:
+        case Expr::Kind::StringLit:
+        case Expr::Kind::ArrayLit:
+        case Expr::Kind::MapLit:
+        case Expr::Kind::Lambda:
+        case Expr::Kind::StructInit:
+        case Expr::Kind::Call:
+        case Expr::Kind::MethodCall:
+        case Expr::Kind::Unary:
+        case Expr::Kind::Binary:
+        case Expr::Kind::Assign:
+        case Expr::Kind::Try:
+        case Expr::Kind::Range:
+            return true;
+        case Expr::Kind::Ident:
+            return e->ref_kind == RefKind::EnumCtor || e->ref_kind == RefKind::BuiltinConst;
+        case Expr::Kind::Block:
+            return e->block && e->block->tail ? isFreshExpr(e->block->tail) : true;
+        case Expr::Kind::Index:
+            return concrete(e->type) && concrete(e->type)->kind == TypeKind::String;
+        case Expr::Kind::Field:
+        case Expr::Kind::If:
+        case Expr::Kind::Match:
+        default:
+            return false;
+    }
+}
+
+void NativeCodegen::evalOwned(const ExprPtr& e, const TypePtr& t) {
+    evalExpr(e);
+    TypePtr ct = concrete(t);
+    if (!ct || !needsClone(ct)) return;
+    TypePtr et = e ? concrete(e->type) : nullptr;
+    if (et && et->kind == TypeKind::Never) return;
+    if (!isFreshExpr(e)) emitCloneValue(ct);
+}
+
+void NativeCodegen::evalExpr(const ExprPtr& e) {
+    if (!e) return;
+    switch (e->kind) {
+        case Expr::Kind::IntLit:
+            asm_.movImm(X0, static_cast<uint64_t>(e->int_value));
+            break;
+        case Expr::Kind::FloatLit: {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &e->float_value, 8);
+            asm_.movImm(X0, bits);
+            asm_.fmovDX(D0, X0);
+            break;
+        }
+        case Expr::Kind::BoolLit:
+            asm_.movz(X0, e->bool_value ? 1 : 0);
+            break;
+        case Expr::Kind::StringLit:
+            loadStringPtr(X0, e->str_value);
+            break;
+        case Expr::Kind::Ident: {
+            switch (e->ref_kind) {
+                case RefKind::Local: {
+                    const VarLoc* v = lookupVar(e->ref_name.empty() ? e->str_value : e->ref_name);
+                    if (!v) {
+                        unsupported(e->loc, "internal error: unknown local '" +
+                                                (e->ref_name.empty() ? e->str_value : e->ref_name) +
+                                                "'");
+                    }
+                    bool isFloat = isFloatT(e->type);
+                    if (v->isEnv) {
+                        ldLocal(X0, envSlot_);
+                        asm_.ldr(X0, X0, static_cast<uint32_t>(v->envIndex * 8));
+                        if (isFloat) asm_.fmovDX(D0, X0);
+                    } else {
+                        loadSlotToResult(v->slot, e->type);
+                    }
+                    break;
+                }
+                case RefKind::Const: {
+                    auto it = sem_.consts.find(e->ref_name);
+                    if (it == sem_.consts.end()) {
+                        unsupported(e->loc, "internal error: unknown constant '" + e->ref_name + "'");
+                    }
+                    emitConstAccess(it->second);
+                    break;
+                }
+                case RefKind::BuiltinConst: {
+                    double pi = 3.14159265358979323846;
+                    uint64_t bits = 0;
+                    std::memcpy(&bits, &pi, 8);
+                    asm_.movImm(X0, bits);
+                    asm_.fmovDX(D0, X0);
+                    break;
+                }
+                case RefKind::EnumCtor: {
+                    TypePtr et = concrete(e->type);
+                    if (!et || et->kind != TypeKind::Enum || !et->edef) {
+                        unsupported(e->loc, "internal error: enum constructor without enum type");
+                    }
+                    emitEnumCtor(et->edef, e->ref_variant, et, {}, e->loc);
+                    break;
+                }
+                case RefKind::Function: {
+                    auto it = sem_.functions.find(e->ref_name.empty() ? e->str_value : e->ref_name);
+                    if (it == sem_.functions.end()) {
+                        unsupported(e->loc, "internal error: unknown function '" + e->str_value + "'");
+                    }
+                    FnDecl* fn = it->second;
+                    std::vector<TypePtr> targs;
+                    for (auto& a : e->ref_type_args) targs.push_back(concrete(a));
+                    std::string flabel = ensureFunction(fn, targs);
+                    int slot = allocSlot();
+                    asm_.movImm(X0, 8);
+                    asm_.bl("h_rt_alloc");
+                    asm_.movAbs(X1, flabel);
+                    asm_.str(X1, X0, 0);
+                    stLocal(X0, slot);
+                    ldLocal(X0, slot);
+                    break;
+                }
+                default:
+                    unsupported(e->loc, "this identifier use is not supported by the native backend: '" +
+                                            e->str_value + "'");
+            }
+            break;
+        }
+        case Expr::Kind::Unary:
+            evalUnary(e);
+            break;
+        case Expr::Kind::Binary:
+            evalBinary(e);
+            break;
+        case Expr::Kind::Assign:
+            evalAssign(e);
+            break;
+        case Expr::Kind::Call:
+            evalCall(e);
+            break;
+        case Expr::Kind::MethodCall:
+            evalMethodCall(e);
+            break;
+        case Expr::Kind::Field: {
+            TypePtr bt = concrete(e->a->type);
+            if (!bt || bt->kind != TypeKind::Struct || !bt->sdef) {
+                unsupported(e->loc, "field access is only supported on struct values");
+            }
+            int idx = -1;
+            for (size_t i = 0; i < bt->sdef->fields.size(); ++i) {
+                if (bt->sdef->fields[i].name == e->op) { idx = static_cast<int>(i); break; }
+            }
+            if (idx < 0) unsupported(e->loc, "unknown struct field '" + e->op + "'");
+            evalExpr(e->a);
+            asm_.ldr(X0, X0, static_cast<uint32_t>(idx * 8));
+            if (isFloatT(e->type)) asm_.fmovDX(D0, X0);
+            break;
+        }
+        case Expr::Kind::Index:
+            evalIndex(e);
+            break;
+        case Expr::Kind::ArrayLit:
+            evalArrayLit(e);
+            break;
+        case Expr::Kind::MapLit:
+            evalMapLit(e);
+            break;
+        case Expr::Kind::Block:
+            evalBlock(e->block);
+            break;
+        case Expr::Kind::If:
+            evalIf(e);
+            break;
+        case Expr::Kind::Lambda:
+            evalLambda(e);
+            break;
+        case Expr::Kind::Match:
+            evalMatch(e);
+            break;
+        case Expr::Kind::Range:
+            unsupported(e->loc, "range expressions are only supported directly in for loops");
+            break;
+        case Expr::Kind::Try:
+            evalTry(e);
+            break;
+        case Expr::Kind::StructInit:
+            evalStructInit(e);
+            break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operators and assignment
+// ---------------------------------------------------------------------------
+
+void NativeCodegen::evalUnary(const ExprPtr& e) {
+    TypePtr ot = concrete(e->a->type);
+    evalExpr(e->a);
+    if (!ot || ot->kind == TypeKind::Never) {
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (e->op == "-") {
+        if (ot->kind == TypeKind::Float) asm_.fneg(D0, D0);
+        else asm_.neg(X0, X0);
+    } else if (e->op == "!") {
+        asm_.cmpi(X0, 0);
+        asm_.cset(X0, EQ);
+    } else if (e->op == "~") {
+        asm_.mvn(X0, X0);
+    } else {
+        unsupported(e->loc, "unary operator '" + e->op + "' is not supported by the native backend");
+    }
+}
+
+void NativeCodegen::applyBinaryOp(const std::string& op, const TypePtr& operandType) {
+    TypePtr t = concrete(operandType);
+    if (t && t->kind == TypeKind::Float) {
+        if (op == "+") asm_.fadd(D0, D1, D0);
+        else if (op == "-") asm_.fsub(D0, D1, D0);
+        else if (op == "*") asm_.fmul(D0, D1, D0);
+        else if (op == "/") asm_.fdiv(D0, D1, D0);
+        else if (op == "%") {
+            std::string fl = ensureFmodHelper();
+            asm_.fmovXD(X0, D1);
+            asm_.fmovXD(X1, D0);
+            asm_.bl(fl);
+            asm_.fmovDX(D0, X0);
+        } else {
+            unsupported(SourceLoc{}, "float operator '" + op + "' is not supported by the native backend");
+        }
+        return;
+    }
+    if (t && t->kind == TypeKind::String) {
+        if (op == "+") {
+            asm_.mov(X2, X0);
+            asm_.mov(X0, X1);
+            asm_.mov(X1, X2);
+            asm_.bl("h_rt_str_concat");
+        } else {
+            unsupported(SourceLoc{}, "string operator '" + op + "' is not supported by the native backend");
+        }
+        return;
+    }
+    // Int operations: lhs in X1, rhs in X0, result in X0.
+    if (op == "+") asm_.add(X0, X1, X0);
+    else if (op == "-") asm_.sub(X0, X1, X0);
+    else if (op == "*") asm_.mul(X0, X1, X0);
+    else if (op == "/") {
+        std::string ok = newLabel("divok");
+        asm_.cbnz(X0, ok);
+        panicString("division by zero");
+        asm_.bind(ok);
+        asm_.sdiv(X0, X1, X0);
+    } else if (op == "%") {
+        std::string ok = newLabel("modok");
+        asm_.cbnz(X0, ok);
+        panicString("modulo by zero");
+        asm_.bind(ok);
+        asm_.sdiv(X16, X1, X0);
+        asm_.msub(X0, X16, X0, X1);
+    } else if (op == "&") asm_.and_(X0, X1, X0);
+    else if (op == "|") asm_.orr(X0, X1, X0);
+    else if (op == "^") asm_.eor(X0, X1, X0);
+    else if (op == "<<" || op == ">>") {
+        std::string ok = newLabel("shiftok");
+        asm_.cmpi(X0, 64);
+        asm_.bcond(CC, ok);
+        panicString("shift count out of range (expected 0..63)");
+        asm_.bind(ok);
+        if (op == "<<") asm_.lslv(X0, X1, X0);
+        else asm_.asrv(X0, X1, X0);
+    } else {
+        unsupported(SourceLoc{}, "operator '" + op + "' is not supported by the native backend");
+    }
+}
+
+bool NativeCodegen::isSimpleOperand(const ExprPtr& e) const {
+    if (!e) return false;
+    switch (e->kind) {
+        case Expr::Kind::IntLit:
+        case Expr::Kind::FloatLit:
+        case Expr::Kind::BoolLit:
+        case Expr::Kind::StringLit:
+            return true;
+        case Expr::Kind::Ident:
+            return e->ref_kind == RefKind::Local || e->ref_kind == RefKind::BuiltinConst;
+        case Expr::Kind::Unary:
+            return isSimpleOperand(e->a);
+        default:
+            return false;
+    }
+}
+
+void NativeCodegen::evalBinary(const ExprPtr& e) {
+    const std::string& op = e->op;
+    if (op == "&&" || op == "||") {
+        if (op == "&&") {
+            std::string falseL = newLabel("and_false");
+            std::string endL = newLabel("and_end");
+            evalExpr(e->a);
+            asm_.cbz(X0, falseL);
+            evalExpr(e->b);
+            asm_.cbz(X0, falseL);
+            asm_.movz(X0, 1);
+            asm_.b(endL);
+            asm_.bind(falseL);
+            asm_.movz(X0, 0);
+            asm_.bind(endL);
+        } else {
+            std::string trueL = newLabel("or_true");
+            std::string endL = newLabel("or_end");
+            evalExpr(e->a);
+            asm_.cbnz(X0, trueL);
+            evalExpr(e->b);
+            asm_.cbnz(X0, trueL);
+            asm_.movz(X0, 0);
+            asm_.b(endL);
+            asm_.bind(trueL);
+            asm_.movz(X0, 1);
+            asm_.bind(endL);
+        }
+        return;
+    }
+
+    TypePtr lt = concrete(e->a->type);
+    TypePtr rt = concrete(e->b->type);
+    TypePtr resT = concrete(e->type);
+    bool isCmp = (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=");
+
+    if (!lt || !rt || lt->kind == TypeKind::Never || rt->kind == TypeKind::Never ||
+        !resT || resT->kind == TypeKind::Never) {
+        // Evaluate operands in order for side effects; a diverging operand stops
+        // execution before the other is reached at run time.
+        evalExpr(e->a);
+        pushX(X0);
+        evalExpr(e->b);
+        pushX(X0);
+        popX(X1);
+        popX(X1);
+        asm_.movz(X0, 0);
+        return;
+    }
+
+    bool rhsSimple = isSimpleOperand(e->b);
+
+    if (isCmp && lt->kind == TypeKind::String) {
+        Cond cond = EQ;
+        if (op == "==") cond = EQ;
+        else if (op == "!=") cond = NE;
+        else if (op == "<") cond = LT;
+        else if (op == "<=") cond = LE;
+        else if (op == ">") cond = GT;
+        else if (op == ">=") cond = GE;
+        evalExpr(e->a);
+        if (rhsSimple) {
+            asm_.mov(X1, X0);
+            evalExpr(e->b);
+            asm_.mov(X2, X0);
+            asm_.mov(X0, X1);
+            asm_.mov(X1, X2);
+        } else {
+            pushX(X0);
+            evalExpr(e->b);
+            asm_.mov(X1, X0);
+            popX(X0);
+        }
+        asm_.bl("h_rt_str_cmp");
+        asm_.cmpi(X0, 0);
+        asm_.cset(X0, cond);
+        return;
+    }
+
+    if (isCmp && lt->kind == TypeKind::Float) {
+        Cond cond = EQ;
+        if (op == "==") cond = EQ;
+        else if (op == "!=") cond = NE;
+        else if (op == "<") cond = MI;
+        else if (op == "<=") cond = LS;
+        else if (op == ">") cond = GT;
+        else if (op == ">=") cond = GE;
+        evalExpr(e->a);
+        if (rhsSimple) {
+            asm_.fmovXD(X1, D0);
+            evalExpr(e->b);
+            asm_.fmovDX(D1, X1);
+        } else {
+            asm_.fmovXD(X16, D0);
+            pushX(X16);
+            evalExpr(e->b);
+            popX(X1);
+            asm_.fmovDX(D1, X1);
+        }
+        asm_.fcmp(D1, D0);
+        asm_.cset(X0, cond);
+        return;
+    }
+
+    if (isCmp && (lt->kind == TypeKind::Array || lt->kind == TypeKind::Struct ||
+                  lt->kind == TypeKind::Enum || lt->kind == TypeKind::Map ||
+                  lt->kind == TypeKind::Unit || lt->kind == TypeKind::Json)) {
+        if (op != "==" && op != "!=") {
+            unsupported(e->loc, "ordering comparison on type '" + typeToString(lt) +
+                                    "' is not supported by the native backend");
+        }
+        std::string eq = ensureEqHelper(lt);
+        evalExpr(e->a);
+        if (rhsSimple) {
+            asm_.mov(X1, X0);
+            evalExpr(e->b);
+            asm_.mov(X2, X0);
+            asm_.mov(X0, X1);
+            asm_.mov(X1, X2);
+        } else {
+            pushX(X0);
+            evalExpr(e->b);
+            asm_.mov(X1, X0);
+            popX(X0);
+        }
+        asm_.bl(eq);
+        if (op == "!=") {
+            asm_.cmpi(X0, 0);
+            asm_.cset(X0, EQ);
+        }
+        return;
+    }
+
+    if (lt->kind == TypeKind::Float) {
+        evalExpr(e->a);
+        if (rhsSimple) {
+            asm_.fmovXD(X1, D0);
+            evalExpr(e->b);
+            asm_.fmovDX(D1, X1);
+        } else {
+            asm_.fmovXD(X16, D0);
+            pushX(X16);
+            evalExpr(e->b);
+            popX(X1);
+            asm_.fmovDX(D1, X1);
+        }
+        applyBinaryOp(op, lt);
+        return;
+    }
+
+    if (rhsSimple) {
+        evalExpr(e->a);
+        asm_.mov(X1, X0);
+        evalExpr(e->b);
+        if (isCmp) {
+            Cond cond = EQ;
+            if (op == "==") cond = EQ;
+            else if (op == "!=") cond = NE;
+            else if (op == "<") cond = LT;
+            else if (op == "<=") cond = LE;
+            else if (op == ">") cond = GT;
+            else if (op == ">=") cond = GE;
+            asm_.cmp(X1, X0);
+            asm_.cset(X0, cond);
+            return;
+        }
+        applyBinaryOp(op, lt);
+        return;
+    }
+
+    evalExpr(e->a);
+    pushX(X0);
+    evalExpr(e->b);
+    popX(X1);
+    if (isCmp) {
+        Cond cond = EQ;
+        if (op == "==") cond = EQ;
+        else if (op == "!=") cond = NE;
+        else if (op == "<") cond = LT;
+        else if (op == "<=") cond = LE;
+        else if (op == ">") cond = GT;
+        else if (op == ">=") cond = GE;
+        asm_.cmp(X1, X0);
+        asm_.cset(X0, cond);
+        return;
+    }
+    applyBinaryOp(op, lt);
+}
+
+void NativeCodegen::evalAssign(const ExprPtr& e) {
+    ExprPtr target = e->a;
+    const std::string& op = e->op;
+    TypePtr tt = concrete(target->type);
+    requireConcrete(tt, target->loc, "assignment target");
+
+    // Map index assignment has set semantics, not a simple slot store.
+    if (target->kind == Expr::Kind::Index) {
+        TypePtr bt = concrete(target->a->type);
+        if (bt && bt->kind == TypeKind::Map) {
+            TypePtr kt = concrete(bt->args[0]);
+            TypePtr vt = concrete(bt->args[1]);
+            std::string eq = ensureEqHelper(kt);
+            int mapSlot = allocSlot();
+            evalExpr(target->a);
+            stLocal(X0, mapSlot);
+            int keySlot = allocSlot();
+            evalOwned(target->b, kt);
+            if (isFloatT(kt)) {
+                asm_.fmovXD(X16, D0);
+                stLocal(X16, keySlot);
+            } else {
+                stLocal(X0, keySlot);
+            }
+            int valSlot = allocSlot();
+            if (op == "=") {
+                evalOwned(e->b, vt);
+                if (isFloatT(vt)) {
+                    asm_.fmovXD(X16, D0);
+                    stLocal(X16, valSlot);
+                } else {
+                    stLocal(X0, valSlot);
+                }
+            } else {
+                std::string bop = compoundBaseOp(op);
+                ldLocal(X0, mapSlot);
+                ldLocal(X1, keySlot);
+                asm_.movAbs(X2, eq);
+                asm_.bl("h_rt_map_get");
+                std::string found = newLabel("mapassign_found");
+                asm_.cbnz(X1, found);
+                panicString("key not found");
+                asm_.bind(found);
+                if (isFloatT(vt)) {
+                    pushX(X0);
+                    evalExpr(e->b);
+                    popX(X1);
+                    asm_.fmovDX(D1, X1);
+                    applyBinaryOp(bop, vt);
+                    asm_.fmovXD(X16, D0);
+                    stLocal(X16, valSlot);
+                } else {
+                    pushX(X0);
+                    evalExpr(e->b);
+                    popX(X1);
+                    applyBinaryOp(bop, vt);
+                    stLocal(X0, valSlot);
+                }
+            }
+            ldLocal(X0, mapSlot);
+            ldLocal(X1, keySlot);
+            ldLocal(X2, valSlot);
+            asm_.movAbs(X3, eq);
+            asm_.bl("h_rt_map_set");
+            asm_.movz(X0, 0);
+            return;
+        }
+    }
+
+    // Fast path: direct local variable assignment.
+    if (target->kind == Expr::Kind::Ident) {
+        const VarLoc* v = lookupVar(target->ref_name.empty() ? target->str_value
+                                                             : target->ref_name);
+        if (v && !v->isEnv) {
+            int slot = v->slot;
+            if (op == "=") {
+                evalOwned(e->b, tt);
+                storeResultToSlot(slot, tt);
+                asm_.movz(X0, 0);
+                return;
+            }
+            std::string bop = compoundBaseOp(op);
+            bool rhsSimple = isSimpleOperand(e->b);
+            if (isFloatT(tt)) {
+                ldLocal(X16, slot);
+                if (rhsSimple) {
+                    asm_.fmovDX(D1, X16);
+                    evalExpr(e->b);
+                } else {
+                    pushX(X16);
+                    evalExpr(e->b);
+                    popX(X1);
+                    asm_.fmovDX(D1, X1);
+                }
+                applyBinaryOp(bop, tt);
+                asm_.fmovXD(X16, D0);
+                stLocal(X16, slot);
+            } else {
+                if (rhsSimple) {
+                    ldLocal(X1, slot);
+                    evalExpr(e->b);
+                } else {
+                    ldLocal(X1, slot);
+                    pushX(X1);
+                    evalExpr(e->b);
+                    popX(X1);
+                }
+                applyBinaryOp(bop, tt);
+                stLocal(X0, slot);
+            }
+            asm_.movz(X0, 0);
+            return;
+        }
+    }
+    // Fast path: array element assignment with simple index and RHS (scalars/strings).
+    if (target->kind == Expr::Kind::Index) {
+        TypePtr bt = concrete(target->a->type);
+        if (bt && bt->kind == TypeKind::Array && isSimpleOperand(target->b) &&
+            isSimpleOperand(e->b) && !needsClone(tt)) {
+            evalExpr(target->a);
+            asm_.mov(X1, X0);
+            evalExpr(target->b);
+            asm_.ldr(X2, X1, 0);
+            asm_.cmp(X0, X2);
+            std::string ok = newLabel("assign_idx_ok");
+            asm_.bcond(CC, ok);
+            panicString("array index out of bounds");
+            asm_.bind(ok);
+            emitMul8(X2, X0);
+            asm_.addi(X3, X1, 16);
+            asm_.add(X2, X3, X2);
+            if (op == "=") {
+                evalExpr(e->b);
+                if (isFloatT(tt)) {
+                    asm_.fmovXD(X16, D0);
+                    asm_.str(X16, X2, 0);
+                } else {
+                    asm_.str(X0, X2, 0);
+                }
+            } else {
+                std::string bop = compoundBaseOp(op);
+                if (isFloatT(tt)) {
+                    asm_.ldr(X16, X2, 0);
+                    asm_.fmovDX(D1, X16);
+                    evalExpr(e->b);
+                    applyBinaryOp(bop, tt);
+                    asm_.fmovXD(X16, D0);
+                    asm_.str(X16, X2, 0);
+                } else if (tt && tt->kind == TypeKind::String) {
+                    int addrTmp = allocSlot();
+                    stLocal(X2, addrTmp);
+                    asm_.ldr(X1, X2, 0);
+                    evalExpr(e->b);
+                    applyBinaryOp(bop, tt);
+                    ldLocal(X2, addrTmp);
+                    asm_.str(X0, X2, 0);
+                } else {
+                    asm_.ldr(X1, X2, 0);
+                    evalExpr(e->b);
+                    applyBinaryOp(bop, tt);
+                    asm_.str(X0, X2, 0);
+                }
+            }
+            asm_.movz(X0, 0);
+            return;
+        }
+    }
+    int addrSlot = allocSlot();
+    emitPlaceAddr(target);
+    stLocal(X0, addrSlot);
+    if (op == "=") {
+        evalOwned(e->b, tt);
+        ldLocal(X1, addrSlot);
+        if (isFloatT(tt)) {
+            asm_.fmovXD(X16, D0);
+            asm_.str(X16, X1, 0);
+        } else {
+            asm_.str(X0, X1, 0);
+        }
+    } else {
+        std::string bop = compoundBaseOp(op);
+        ldLocal(X1, addrSlot);
+        if (isFloatT(tt)) {
+            asm_.ldr(X16, X1, 0);
+            pushX(X16);
+            evalExpr(e->b);
+            popX(X1);
+            asm_.fmovDX(D1, X1);
+            applyBinaryOp(bop, tt);
+        } else {
+            asm_.ldr(X0, X1, 0);
+            pushX(X0);
+            evalExpr(e->b);
+            popX(X1);
+            applyBinaryOp(bop, tt);
+        }
+        ldLocal(X1, addrSlot);
+        if (isFloatT(tt)) {
+            asm_.fmovXD(X16, D0);
+            asm_.str(X16, X1, 0);
+        } else {
+            asm_.str(X0, X1, 0);
+        }
+    }
+    asm_.movz(X0, 0);
+}
+
+void NativeCodegen::evalIndex(const ExprPtr& e) {
+    TypePtr bt = concrete(e->a->type);
+    if (!bt) unsupported(e->loc, "internal error: unknown indexed base type");
+    if (bt->kind == TypeKind::String) {
+        emitStringAt(e->a, e->b);
+        return;
+    }
+    if (bt->kind == TypeKind::Array) {
+        TypePtr et = concrete(bt->args[0]);
+        requireConcrete(et, e->loc, "array element");
+        if (isSimpleOperand(e->b)) {
+            evalExpr(e->a);
+            asm_.mov(X1, X0);
+            evalExpr(e->b);
+            asm_.ldr(X2, X1, 0);
+            asm_.cmp(X0, X2);
+            std::string okf = newLabel("idxokf");
+            asm_.bcond(CC, okf);
+            panicString("array index out of bounds");
+            asm_.bind(okf);
+            emitMul8(X2, X0);
+            asm_.addi(X3, X1, 16);
+            asm_.add(X2, X3, X2);
+            asm_.ldr(X0, X2, 0);
+            if (isFloatT(et)) asm_.fmovDX(D0, X0);
+            return;
+        }
+        evalExpr(e->a);
+        pushX(X0);
+        evalExpr(e->b);
+        popX(X1);  // arr in X1, idx in X0
+        std::string ok = newLabel("idxok");
+        asm_.ldr(X2, X1, 0);
+        asm_.cmp(X0, X2);
+        asm_.bcond(CC, ok);
+        panicString("array index out of bounds");
+        asm_.bind(ok);
+        emitLoadElem(X1, X0, X0);
+        if (isFloatT(et)) asm_.fmovDX(D0, X0);
+        return;
+    }
+    if (bt->kind == TypeKind::Map) {
+        TypePtr kt = concrete(bt->args[0]);
+        TypePtr vt = concrete(bt->args[1]);
+        std::string eq = ensureEqHelper(kt);
+        evalExpr(e->a);
+        pushX(X0);
+        evalExpr(e->b);
+        asm_.mov(X1, X0);
+        popX(X0);
+        asm_.movAbs(X2, eq);
+        asm_.bl("h_rt_map_get");
+        std::string ok = newLabel("mapidx_ok");
+        asm_.cbnz(X1, ok);
+        panicString("key not found");
+        asm_.bind(ok);
+        if (isFloatT(vt)) asm_.fmovDX(D0, X0);
+        return;
+    }
+    unsupported(e->loc, "indexing is only supported on Array, String, and Map");
+}
+
+void NativeCodegen::evalArrayLit(const ExprPtr& e) {
+    TypePtr at = concrete(e->type);
+    if (!at || at->kind != TypeKind::Array) {
+        unsupported(e->loc, "internal error: array literal is not an Array type");
+    }
+    TypePtr et = concrete(at->args[0]);
+    requireConcrete(et, e->loc, "array element");
+    size_t n = e->args.size();
+    asm_.movImm(X0, n);
+    asm_.bl("h_rt_arr_new");
+    int arrSlot = allocSlot();
+    stLocal(X0, arrSlot);
+    ldLocal(X1, arrSlot);
+    asm_.movImm(X0, n);
+    asm_.str(X0, X1, 0);
+    for (size_t i = 0; i < n; ++i) {
+        evalOwned(e->args[i], et);
+        ldLocal(X1, arrSlot);
+        uint32_t off = static_cast<uint32_t>(16 + i * 8);
+        asm_.movImm(X16, off);
+        asm_.add(X1, X1, X16);
+        if (isFloatT(et)) {
+            asm_.fmovXD(X16, D0);
+            asm_.str(X16, X1, 0);
+        } else {
+            asm_.str(X0, X1, 0);
+        }
+    }
+    ldLocal(X0, arrSlot);
+}
+
+void NativeCodegen::evalMapLit(const ExprPtr& e) {
+    TypePtr mt = concrete(e->type);
+    if (!mt || mt->kind != TypeKind::Map) {
+        unsupported(e->loc, "internal error: map literal is not a Map type");
+    }
+    TypePtr kt = concrete(mt->args[0]);
+    TypePtr vt = concrete(mt->args[1]);
+    requireConcrete(kt, e->loc, "map key");
+    requireConcrete(vt, e->loc, "map value");
+    std::string eq = ensureEqHelper(kt);
+    asm_.movz(X0, 0);
+    asm_.bl("h_rt_map_new");
+    int mapSlot = allocSlot();
+    stLocal(X0, mapSlot);
+    int keySlot = allocSlot();
+    for (auto& pr : e->pairs) {
+        evalOwned(pr.first, kt);
+        if (isFloatT(kt)) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, keySlot);
+        } else {
+            stLocal(X0, keySlot);
+        }
+        evalOwned(pr.second, vt);
+        if (isFloatT(vt)) {
+            asm_.fmovXD(X16, D0);
+            asm_.mov(X2, X16);
+        } else {
+            asm_.mov(X2, X0);
+        }
+        ldLocal(X0, mapSlot);
+        ldLocal(X1, keySlot);
+        asm_.movAbs(X3, eq);
+        asm_.bl("h_rt_map_set");
+    }
+    ldLocal(X0, mapSlot);
+}
+
+void NativeCodegen::evalIf(const ExprPtr& e) {
+    TypePtr ct = concrete(e->a->type);
+    if (ct && ct->kind == TypeKind::Never) {
+        evalExpr(e->a);
+        asm_.movz(X0, 0);
+        return;
+    }
+    TypePtr rt = concrete(e->type);
+    bool unit = !rt || rt->kind == TypeKind::Unit;
+    evalExpr(e->a);
+    std::string elseLabel = newLabel("else");
+    std::string endLabel = newLabel("endif");
+    if (e->c) {
+        asm_.cbz(X0, elseLabel);
+        evalBlock(e->block);
+        if (unit) asm_.movz(X0, 0);
+        asm_.b(endLabel);
+        asm_.bind(elseLabel);
+        evalExpr(e->c);
+        if (unit) asm_.movz(X0, 0);
+        asm_.bind(endLabel);
+    } else {
+        asm_.cbz(X0, endLabel);
+        evalBlock(e->block);
+        asm_.bind(endLabel);
+        if (unit) asm_.movz(X0, 0);
+    }
+}
+
+void NativeCodegen::evalStructInit(const ExprPtr& e) {
+    TypePtr st = concrete(e->type);
+    if (!st || st->kind != TypeKind::Struct || !st->sdef) {
+        unsupported(e->loc, "internal error: struct literal without struct type");
+    }
+    StructDecl* sd = st->sdef;
+    auto fields = structFieldTypes(st);
+    int ptrSlot = allocSlot();
+    asm_.movImm(X0, static_cast<uint64_t>(fields.size()) * 8);
+    asm_.bl("h_rt_alloc");
+    stLocal(X0, ptrSlot);
+    for (auto& f : e->fields) {
+        int idx = -1;
+        for (size_t i = 0; i < sd->fields.size(); ++i) {
+            if (sd->fields[i].name == f.first) { idx = static_cast<int>(i); break; }
+        }
+        if (idx < 0) unsupported(e->loc, "unknown struct field '" + f.first + "'");
+        TypePtr ft = fields[idx];
+        evalOwned(f.second, ft);
+        ldLocal(X1, ptrSlot);
+        if (isFloatT(ft)) {
+            asm_.fmovXD(X16, D0);
+            asm_.str(X16, X1, static_cast<uint32_t>(idx * 8));
+        } else {
+            asm_.str(X0, X1, static_cast<uint32_t>(idx * 8));
+        }
+    }
+    ldLocal(X0, ptrSlot);
+}
+
+void NativeCodegen::emitEnumCtor(EnumDecl* edef, int vidx, const TypePtr& enumTypeIn,
+                                 const std::vector<ExprPtr>& args, const SourceLoc& loc) {
+    TypePtr et = concrete(enumTypeIn);
+    if (!et || et->kind != TypeKind::Enum || !et->edef) {
+        unsupported(loc, "internal error: enum constructor without enum type");
+    }
+    edef = et->edef;
+    if (vidx < 0 || vidx >= static_cast<int>(edef->variants.size())) {
+        unsupported(loc, "internal error: enum variant index out of range");
+    }
+    auto pts = variantPayloadTypes(et, vidx);
+    if (pts.size() != args.size()) {
+        unsupported(loc, "enum variant '" + edef->variants[vidx].name + "' expects " +
+                             std::to_string(pts.size()) + " payload value(s)");
+    }
+    int nslots = enumSlots(et);
+    size_t size = 8 + static_cast<size_t>(nslots) * 8;
+    asm_.movImm(X0, size);
+    asm_.bl("h_rt_alloc");
+    int ptrSlot = allocSlot();
+    stLocal(X0, ptrSlot);
+    ldLocal(X1, ptrSlot);
+    asm_.movImm(X0, static_cast<uint64_t>(vidx));
+    asm_.str(X0, X1, 0);
+    for (size_t i = 0; i < args.size(); ++i) {
+        evalOwned(args[i], pts[i]);
+        ldLocal(X1, ptrSlot);
+        uint32_t off = static_cast<uint32_t>(8 + i * 8);
+        if (isFloatT(pts[i])) {
+            asm_.fmovXD(X16, D0);
+            asm_.str(X16, X1, off);
+        } else {
+            asm_.str(X0, X1, off);
+        }
+    }
+    ldLocal(X0, ptrSlot);
+}
+
+void NativeCodegen::evalLambda(const ExprPtr& e) {
+    TypePtr fnT = concrete(e->type);
+    if (!fnT || fnT->kind != TypeKind::Function) {
+        unsupported(e->loc, "internal error: lambda without function type");
+    }
+    TypePtr retT = concrete(e->lambda_ret_type);
+    std::vector<TypePtr> ptypes;
+    for (auto& pt : e->lambda_param_types) ptypes.push_back(concrete(pt));
+    std::vector<std::string> capNames;
+    std::vector<TypePtr> capTypes;
+    std::vector<const VarLoc*> capLocs;
+    for (const std::string& nm : e->lambda_captures) {
+        const VarLoc* v = lookupVar(nm);
+        if (!v) continue;  // own parameter/local of this lambda or nested-only binding
+        capNames.push_back(nm);
+        capTypes.push_back(concrete(v->type));
+        capLocs.push_back(v);
+    }
+    int closureSlot = allocSlot();
+    asm_.movImm(X0, static_cast<uint64_t>(8 + capNames.size() * 8));
+    asm_.bl("h_rt_alloc");
+    stLocal(X0, closureSlot);
+    std::string lbl = newLabel("lambda");
+    ldLocal(X1, closureSlot);
+    asm_.movAbs(X2, lbl);
+    asm_.str(X2, X1, 0);
+    for (size_t i = 0; i < capNames.size(); ++i) {
+        const VarLoc* v = capLocs[i];
+        TypePtr ct = capTypes[i];
+        if (v->isEnv) {
+            ldLocal(X0, envSlot_);
+            asm_.ldr(X0, X0, static_cast<uint32_t>(v->envIndex * 8));
+        } else {
+            ldLocal(X0, v->slot);
+        }
+        if (needsClone(ct)) emitCloneValue(ct);
+        ldLocal(X1, closureSlot);
+        asm_.str(X0, X1, static_cast<uint32_t>(8 + i * 8));
+    }
+    ldLocal(X0, closureSlot);
+    auto substCopy = subst_;
+    work_.push_back([this, e, ptypes, retT, capNames, capTypes, lbl, substCopy]() {
+        emitLambdaBody(e, ptypes, retT, capNames, capTypes, lbl, substCopy);
+    });
+}
+
+void NativeCodegen::emitPatternMatch(const PatternPtr& p, const TypePtr& valTIn, int valSlot,
+                                     const std::string& failLabel,
+                                     std::vector<BindInfo>& bindings) {
+    if (!p) return;
+    TypePtr vt = concrete(valTIn);
+    switch (p->kind) {
+        case Pattern::Kind::Wildcard:
+            return;
+        case Pattern::Kind::Binding: {
+            BindInfo b;
+            b.name = p->name;
+            b.slot = valSlot;
+            b.type = concrete(p->type);
+            bindings.push_back(b);
+            return;
+        }
+        case Pattern::Kind::IntLit:
+            ldLocal(X0, valSlot);
+            asm_.movImm(X1, static_cast<uint64_t>(p->int_value));
+            asm_.cmp(X0, X1);
+            asm_.bcond(NE, failLabel);
+            return;
+        case Pattern::Kind::BoolLit:
+            ldLocal(X0, valSlot);
+            asm_.cmpi(X0, p->bool_value ? 1 : 0);
+            asm_.bcond(NE, failLabel);
+            return;
+        case Pattern::Kind::StringLit:
+            ldLocal(X0, valSlot);
+            loadStringPtr(X1, p->str_value);
+            asm_.bl("h_rt_str_eq");
+            asm_.cbz(X0, failLabel);
+            return;
+        case Pattern::Kind::EnumVariant: {
+            TypePtr et = concrete(p->type);
+            if (!et || et->kind != TypeKind::Enum || !et->edef) {
+                unsupported(p->loc, "internal error: enum pattern without enum type");
+            }
+            int vidx = p->variant_index;
+            if (vidx < 0 || vidx >= static_cast<int>(et->edef->variants.size())) {
+                unsupported(p->loc, "internal error: invalid enum variant pattern");
+            }
+            ldLocal(X0, valSlot);
+            asm_.ldr(X1, X0, 0);
+            asm_.cmpi(X1, static_cast<uint32_t>(vidx));
+            asm_.bcond(NE, failLabel);
+            auto pts = variantPayloadTypes(et, vidx);
+            for (size_t i = 0; i < p->args.size(); ++i) {
+                int subSlot = allocSlot();
+                ldLocal(X1, valSlot);
+                asm_.ldr(X0, X1, static_cast<uint32_t>(8 + i * 8));
+                stLocal(X0, subSlot);
+                TypePtr subT = i < pts.size() ? pts[i] : nullptr;
+                emitPatternMatch(p->args[i], subT, subSlot, failLabel, bindings);
+            }
+            return;
+        }
+    }
+}
+
+void NativeCodegen::evalMatch(const ExprPtr& e) {
+    TypePtr st = concrete(e->a->type);
+    if (!st) unsupported(e->loc, "internal error: match without scrutinee type");
+    int scrutSlot = allocSlot();
+    evalExpr(e->a);
+    storeResultToSlot(scrutSlot, st);
+    TypePtr rt = concrete(e->type);
+    std::string endLabel = newLabel("match_end");
+    for (auto& arm : e->arms) {
+        std::string nextArm = newLabel("match_next");
+        std::vector<BindInfo> bindings;
+        emitPatternMatch(arm.pattern, st, scrutSlot, nextArm, bindings);
+        pushScope();
+        for (auto& b : bindings) declareLocal(b.name, b.slot, b.type);
+        evalExpr(arm.body);
+        popScope();
+        asm_.b(endLabel);
+        asm_.bind(nextArm);
+    }
+    panicString("non-exhaustive match");
+    asm_.bind(endLabel);
+    if (!rt || rt->kind == TypeKind::Unit) asm_.movz(X0, 0);
+}
+
+void NativeCodegen::evalTry(const ExprPtr& e) {
+    TypePtr ot = concrete(e->a->type);
+    if (!ot || ot->kind == TypeKind::Never) {
+        evalExpr(e->a);
+        asm_.movz(X0, 0);
+        return;
+    }
+    bool isOpt = ot->edef && ot->edef == sem_.option_def;
+    bool isRes = ot->edef && ot->edef == sem_.result_def;
+    if (!isOpt && !isRes) {
+        unsupported(e->loc, "'?' is only supported for Option and Result by the native backend");
+    }
+    TypePtr payloadT = concrete(e->type);
+    evalExpr(e->a);
+    int ptrSlot = allocSlot();
+    stLocal(X0, ptrSlot);
+    std::string ok = newLabel("try_ok");
+    asm_.ldr(X1, X0, 0);
+    asm_.cmpi(X1, 0);
+    asm_.bcond(EQ, ok);
+    // Propagate the failure value (None / Err) to the enclosing return type.
+    ldLocal(X0, ptrSlot);
+    emitCloneValue(ot);
+    asm_.b(retLabel_);
+    asm_.bind(ok);
+    ldLocal(X0, ptrSlot);
+    asm_.ldr(X0, X0, 8);
+    if (needsClone(payloadT)) emitCloneValue(payloadT);
+    if (isFloatT(payloadT)) asm_.fmovDX(D0, X0);
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+void NativeCodegen::emitArgSetup(const std::vector<TypePtr>& paramTypes,
+                                 const std::vector<ExprPtr>& args) {
+    if (args.size() != paramTypes.size()) {
+        unsupported(args.empty() ? SourceLoc{} : args[0]->loc, "argument count mismatch");
+    }
+    int xi = 0, di = 0;
+    std::vector<TypePtr> ptypes;
+    for (auto& ptIn : paramTypes) {
+        TypePtr pt = concrete(ptIn);
+        if (!pt) continue;
+        if (pt->kind == TypeKind::Float) ++di;
+        else ++xi;
+        ptypes.push_back(pt);
+    }
+    if (xi > 8 || di > 8) {
+        unsupported(args.empty() ? SourceLoc{} : args[0]->loc,
+                    "calls with more than 8 integer/pointer or 8 Float arguments are not "
+                    "supported by the native backend yet");
+    }
+    // Match the reference C++ backend (g++ on AArch64, verified empirically):
+    // call arguments are evaluated left-to-right. Earlier arguments end up
+    // deepest on the stack, so argument i lives at [SP + 16*(n-1-i)].
+    for (size_t i = 0; i < args.size(); ++i) {
+        TypePtr pt = i < ptypes.size() ? ptypes[i] : concrete(paramTypes[i]);
+        if (pt && (pt->kind == TypeKind::Json || pt->kind == TypeKind::Channel ||
+                   pt->kind == TypeKind::JoinHandle)) {
+            requireConcrete(pt, args[i]->loc, "call argument");
+        }
+        if (pt && pt->kind == TypeKind::Float) {
+            evalExpr(args[i]);
+            asm_.fmovXD(X16, D0);
+            pushX(X16);
+        } else {
+            evalExpr(args[i]);
+            if (pt && (pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never)) {
+                asm_.movz(X0, 0);
+            }
+            pushX(X0);
+        }
+    }
+}
+
+void NativeCodegen::loadCallRegs(const std::vector<TypePtr>& paramTypes) {
+    size_t n = paramTypes.size();
+    int ri = 0, rdi = 0;
+    for (size_t i = 0; i < n; ++i) {
+        TypePtr pt = concrete(paramTypes[i]);
+        size_t off = 16 * (n - 1 - i);
+        if (pt && pt->kind == TypeKind::Float) {
+            asm_.ldr(X16, SP, static_cast<uint32_t>(off));
+            asm_.fmovDX(D0 + rdi, X16);
+            ++rdi;
+        } else {
+            asm_.ldr(X0 + ri, SP, static_cast<uint32_t>(off));
+            ++ri;
+        }
+    }
+}
+
+void NativeCodegen::emitCallLabel(const std::string& label,
+                                  const std::vector<TypePtr>& paramTypes,
+                                  const std::vector<ExprPtr>& args) {
+    emitArgSetup(paramTypes, args);
+    loadCallRegs(paramTypes);
+    asm_.bl(label);
+    if (!args.empty()) asm_.addi(SP, SP, static_cast<uint32_t>(16 * args.size()));
+}
+
+void NativeCodegen::emitCallWithReceiver(const std::string& label,
+                                         const std::vector<TypePtr>& paramTypes,
+                                         const ExprPtr& recv,
+                                         const std::vector<ExprPtr>& args) {
+    if (paramTypes.empty() || args.size() + 1 != paramTypes.size()) {
+        unsupported(recv ? recv->loc : SourceLoc{}, "internal error: method call argument mismatch");
+    }
+    // Reference order (g++ on AArch64): receiver first, then arguments
+    // left-to-right. Evaluate into frame slots, then push in reverse so the
+    // stack holds param 0 at SP+0 and param j at SP+16*j.
+    TypePtr selfT = concrete(paramTypes[0]);
+    int recvSlot = allocSlot();
+    evalExpr(recv);
+    if (selfT && selfT->kind == TypeKind::Float) {
+        asm_.fmovXD(X16, D0);
+        stLocal(X16, recvSlot);
+    } else {
+        stLocal(X0, recvSlot);
+    }
+    std::vector<int> argSlots;
+    argSlots.reserve(args.size());
+    for (size_t i = 0; i < args.size(); ++i) {
+        TypePtr pt = concrete(paramTypes[i + 1]);
+        int slot = allocSlot();
+        evalExpr(args[i]);
+        if (pt && pt->kind == TypeKind::Float) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, slot);
+        } else if (pt && (pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never)) {
+            asm_.movz(X0, 0);
+            stLocal(X0, slot);
+        } else {
+            stLocal(X0, slot);
+        }
+        argSlots.push_back(slot);
+    }
+    for (size_t k = args.size(); k-- > 0;) {
+        ldLocal(X0, argSlots[k]);
+        pushX(X0);
+    }
+    ldLocal(X0, recvSlot);
+    pushX(X0);
+    int ri = 0, rdi = 0;
+    for (size_t j = 0; j < paramTypes.size(); ++j) {
+        TypePtr pt = concrete(paramTypes[j]);
+        size_t off = 16 * j;
+        if (pt && pt->kind == TypeKind::Float) {
+            asm_.ldr(X16, SP, static_cast<uint32_t>(off));
+            asm_.fmovDX(D0 + rdi, X16);
+            ++rdi;
+        } else {
+            asm_.ldr(X0 + ri, SP, static_cast<uint32_t>(off));
+            ++ri;
+        }
+    }
+    asm_.bl(label);
+    asm_.addi(SP, SP, static_cast<uint32_t>(16 * paramTypes.size()));
+}
+
+void NativeCodegen::emitClosureCallSlot(int closureSlot,
+                                        const std::vector<TypePtr>& paramTypes,
+                                        const std::vector<int>& argSlots) {
+    if (argSlots.size() != paramTypes.size()) {
+        unsupported(SourceLoc{}, "internal error: closure call argument mismatch");
+    }
+    int xi = 0, di = 0;
+    for (size_t i = 0; i < paramTypes.size(); ++i) {
+        TypePtr pt = concrete(paramTypes[i]);
+        requireConcrete(pt, SourceLoc{}, "closure argument");
+        if (pt && pt->kind == TypeKind::Float) {
+            if (di >= 8) unsupported(SourceLoc{}, "more than 8 Float closure arguments");
+            ldLocal(X16, argSlots[i]);
+            asm_.fmovDX(D0 + di, X16);
+            ++di;
+        } else {
+            if (xi >= 8) unsupported(SourceLoc{}, "more than 8 closure arguments");
+            ldLocal(X0 + xi, argSlots[i]);
+            ++xi;
+        }
+    }
+    ldLocal(X9, closureSlot);
+    asm_.ldr(X16, X9, 0);
+    asm_.addi(X8, X9, 8);
+    asm_.blr(X16);
+}
+
+void NativeCodegen::emitMakeOptResult(const TypePtr& enumT, bool firstTag, int payloadSlot) {
+    (void)enumT;
+    asm_.movImm(X0, 16);
+    asm_.bl("h_rt_alloc");
+    int ptrSlot = allocSlot();
+    stLocal(X0, ptrSlot);
+    ldLocal(X1, ptrSlot);
+    asm_.movImm(X0, firstTag ? 0 : 1);
+    asm_.str(X0, X1, 0);
+    ldLocal(X1, ptrSlot);
+    if (payloadSlot >= 0) {
+        ldLocal(X0, payloadSlot);
+    } else {
+        asm_.movz(X0, 0);
+    }
+    asm_.str(X0, X1, 8);
+    ldLocal(X0, ptrSlot);
+}
+
+void NativeCodegen::evalClosureCall(const ExprPtr& callee, const std::vector<ExprPtr>& args,
+                                    const TypePtr& fnType) {
+    TypePtr ft = concrete(fnType);
+    if (!ft || ft->kind != TypeKind::Function) {
+        unsupported(callee ? callee->loc : SourceLoc{}, "call target is not a function value");
+    }
+    if (callee && concrete(callee->type) && concrete(callee->type)->kind == TypeKind::Never) {
+        evalExpr(callee);
+        asm_.movz(X0, 0);
+        return;
+    }
+    int clSlot = allocSlot();
+    evalExpr(callee);
+    stLocal(X0, clSlot);
+    emitArgSetup(ft->args, args);
+    loadCallRegs(ft->args);
+    ldLocal(X9, clSlot);
+    asm_.ldr(X16, X9, 0);
+    asm_.addi(X8, X9, 8);
+    asm_.blr(X16);
+    if (!args.empty()) asm_.addi(SP, SP, static_cast<uint32_t>(16 * args.size()));
+}
+
+namespace {
+bool argHasNever(const std::vector<ExprPtr>& args) {
+    for (auto& a : args) {
+        TypePtr t = pruneType(a ? a->type : nullptr);
+        if (t && t->kind == TypeKind::Never) return true;
+    }
+    return false;
+}
+}  // namespace
+
+void NativeCodegen::evalCall(const ExprPtr& e) {
+    ExprPtr callee = e->a;
+    if (!callee) unsupported(e->loc, "internal error: call without callee");
+    bool anyNever = argHasNever(e->args);
+    if (anyNever) {
+        if (callee->kind != Expr::Kind::Ident) evalExpr(callee);
+        for (auto& a : e->args) evalExpr(a);
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (concrete(callee->type) && concrete(callee->type)->kind == TypeKind::Never) {
+        evalExpr(callee);
+        for (auto& a : e->args) evalExpr(a);
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (callee->kind == Expr::Kind::Ident) {
+        if (callee->ref_kind == RefKind::EnumCtor) {
+            TypePtr et = concrete(e->type);
+            if (!et || et->kind != TypeKind::Enum || !et->edef) {
+                unsupported(e->loc, "internal error: enum constructor without enum type");
+            }
+            emitEnumCtor(et->edef, callee->ref_variant, et, e->args, e->loc);
+            return;
+        }
+        if (callee->ref_kind == RefKind::BuiltinFunc) {
+            evalBuiltinCall(callee->ref_name, e);
+            return;
+        }
+        if (callee->ref_kind == RefKind::Function) {
+            auto it = sem_.functions.find(callee->ref_name.empty() ? callee->str_value
+                                                                   : callee->ref_name);
+            if (it == sem_.functions.end()) {
+                unsupported(e->loc, "internal error: unknown function '" + callee->str_value + "'");
+            }
+            FnDecl* fn = it->second;
+            std::vector<TypePtr> typeArgs;
+            for (auto& a : callee->ref_type_args) typeArgs.push_back(concrete(a));
+            if (fn->type_param_count != static_cast<int>(typeArgs.size())) {
+                if (fn->type_param_count > 0 && typeArgs.empty()) {
+                    unsupported(e->loc, "cannot infer type arguments for call to '" + fn->name + "'");
+                }
+            }
+            std::unordered_map<long long, TypePtr> fsub;
+            for (size_t i = 0; i < typeArgs.size(); ++i) {
+                fsub[typeParamKey(fn->owner_id, static_cast<int>(i))] = typeArgs[i];
+            }
+            std::vector<TypePtr> paramTypes;
+            for (auto& pt : fn->resolved_params) {
+                paramTypes.push_back(concrete(pruneType(substituteType(pt, fsub))));
+            }
+            std::string label = ensureFunction(fn, typeArgs);
+            emitCallLabel(label, paramTypes, e->args);
+            return;
+        }
+        if (callee->ref_kind == RefKind::StaticMethod) {
+            if (callee->ref_impl < 0 ||
+                callee->ref_impl >= static_cast<int>(sem_.impls.size())) {
+                unsupported(e->loc, "internal error: invalid static method impl index");
+            }
+            ImplInfo* impl = sem_.impls[callee->ref_impl].get();
+            auto mit = impl->method_index.find(callee->ref_name);
+            if (mit == impl->method_index.end()) {
+                unsupported(e->loc, "internal error: unknown static method '" + callee->ref_name + "'");
+            }
+            int methodIdx = static_cast<int>(mit->second);
+            std::vector<TypePtr> typeArgs;
+            for (auto& a : callee->ref_type_args) typeArgs.push_back(concrete(a));
+            std::unordered_map<long long, TypePtr> msub;
+            for (size_t i = 0; i < typeArgs.size(); ++i) {
+                msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = typeArgs[i];
+            }
+            MethodInfo& mi = impl->methods[methodIdx];
+            std::vector<TypePtr> paramTypes;
+            for (auto& pt : mi.decl->resolved_params) {
+                paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
+            }
+            std::string label = ensureMethod(impl, methodIdx, typeArgs);
+            emitCallLabel(label, paramTypes, e->args);
+            return;
+        }
+        if (callee->ref_kind == RefKind::Local || callee->ref_kind == RefKind::Const) {
+            evalClosureCall(callee, e->args, callee->type);
+            return;
+        }
+        if (callee->ref_kind == RefKind::None) {
+            evalClosureCall(callee, e->args, callee->type);
+            return;
+        }
+        unsupported(e->loc, "this call form is not supported by the native backend yet");
+    }
+    evalClosureCall(callee, e->args, callee->type);
+}
+
+// ---------------------------------------------------------------------------
+// Conversions, print/format, numeric helpers
+// ---------------------------------------------------------------------------
+
+void NativeCodegen::emitFloatToIntChecked() {
+    std::string nonfinite = newLabel("fti_nonfinite");
+    std::string range = newLabel("fti_range");
+    std::string done = newLabel("fti_done");
+    asm_.fcmp(D0, D0);
+    asm_.bcond(NE, nonfinite);
+    asm_.movImm(X16, 0x7FF0000000000000ULL);
+    asm_.fmovDX(D1, X16);
+    asm_.fabs(D2, D0);
+    asm_.fcmp(D2, D1);
+    asm_.bcond(GE, nonfinite);
+    asm_.movImm(X16, 0x43E0000000000000ULL);  // 2^63
+    asm_.fmovDX(D1, X16);
+    asm_.fcmp(D0, D1);
+    asm_.bcond(GE, range);
+    asm_.movImm(X16, 0xC3E0000000000000ULL);  // -2^63
+    asm_.fmovDX(D1, X16);
+    asm_.fcmp(D0, D1);
+    asm_.bcond(LT, range);
+    asm_.fcvtzs(X0, D0);
+    asm_.b(done);
+    asm_.bind(nonfinite);
+    panicString("cannot convert non-finite Float to Int");
+    asm_.bind(range);
+    panicString("Float value is out of Int range");
+    asm_.bind(done);
+}
+
+void NativeCodegen::emitPow() {
+    // Input: D1 = base, D0 = exponent. Output: D0 = result.
+    asm_.fcvtzs(X2, D0);
+    asm_.scvtf(D2, X2);
+    asm_.fcmp(D0, D2);
+    std::string sqrtPath = newLabel("pow_sqrt");
+    std::string intPath = newLabel("pow_int");
+    std::string endPath = newLabel("pow_end");
+    std::string posPath = newLabel("pow_pos");
+    std::string loopLabel = newLabel("pow_loop");
+    std::string nomul = newLabel("pow_nomul");
+    std::string doneLabel = newLabel("pow_done");
+    std::string finishLabel = newLabel("pow_finish");
+    asm_.bcond(EQ, intPath);
+    // exponent not integral: support 0.5 via sqrt, otherwise panic
+    asm_.fmovXD(X3, D0);
+    asm_.movImm(X4, 0x3FE0000000000000ULL);  // 0.5
+    asm_.cmp(X3, X4);
+    asm_.bcond(EQ, sqrtPath);
+    panicString("pow: only integer and 0.5 exponents are supported by the native backend");
+    asm_.bind(sqrtPath);
+    asm_.fsqrt(D0, D1);
+    asm_.b(endPath);
+    asm_.bind(intPath);
+    asm_.movImm(X4, 0x3FF0000000000000ULL);  // 1.0
+    asm_.fmovDX(D3, X4);
+    asm_.movz(X3, 0);  // negative-exponent flag
+    asm_.cmpi(X2, 0);
+    asm_.bcond(GE, posPath);
+    asm_.neg(X2, X2);
+    asm_.movz(X3, 1);
+    asm_.bind(posPath);
+    asm_.movz(X6, 1);
+    asm_.bind(loopLabel);
+    asm_.cbz(X2, doneLabel);
+    asm_.and_(X5, X2, X6);
+    asm_.cbz(X5, nomul);
+    asm_.fmul(D3, D3, D1);
+    asm_.bind(nomul);
+    asm_.fmul(D1, D1, D1);
+    asm_.lsrv(X2, X2, X6);
+    asm_.b(loopLabel);
+    asm_.bind(doneLabel);
+    asm_.cbz(X3, finishLabel);
+    asm_.movImm(X4, 0x3FF0000000000000ULL);  // 1.0
+    asm_.fmovDX(D4, X4);
+    asm_.fdiv(D0, D4, D3);
+    asm_.b(endPath);
+    asm_.bind(finishLabel);
+    asm_.fmovXD(X4, D3);
+    asm_.fmovDX(D0, X4);
+    asm_.bind(endPath);
+}
+
+void NativeCodegen::emitConversion(const TypePtr& fromIn, const ExprPtr& arg,
+                                   const std::string& kind) {
+    TypePtr from = concrete(fromIn);
+    if (kind == "str") {
+        evalToStrBits(arg);
+        return;
+    }
+    if (!from || from->kind == TypeKind::Never) {
+        evalExpr(arg);
+        if (kind == "float") asm_.movImm(X0, 0);
+        else asm_.movz(X0, 0);
+        return;
+    }
+    if (kind == "int") {
+        if (from->kind == TypeKind::Int || from->kind == TypeKind::Bool) {
+            evalExpr(arg);
+            return;
+        }
+        if (from->kind == TypeKind::Float) {
+            evalExpr(arg);
+            emitFloatToIntChecked();
+            return;
+        }
+        if (from->kind == TypeKind::String) {
+            int strSlot = allocSlot();
+            evalExpr(arg);
+            stLocal(X0, strSlot);
+            ldLocal(X0, strSlot);
+            asm_.bl("h_rt_str_parse_int");
+            std::string ok = newLabel("str2int_ok");
+            std::string done = newLabel("str2int_done");
+            asm_.ldr(X1, X0, 0);
+            asm_.cmpi(X1, 0);
+            asm_.bcond(EQ, ok);
+            loadStringPtr(X0, "invalid Int string: \"");
+            ldLocal(X1, strSlot);
+            asm_.bl("h_rt_str_concat");
+            int accSlot = allocSlot();
+            stLocal(X0, accSlot);
+            ldLocal(X0, accSlot);
+            loadStringPtr(X1, "\"");
+            asm_.bl("h_rt_str_concat");
+            asm_.bl("h_rt_panic");
+            asm_.bind(ok);
+            asm_.ldr(X0, X0, 8);
+            asm_.b(done);
+            asm_.bind(done);
+            return;
+        }
+        unsupported(arg->loc, "int() of type '" + typeToString(from) +
+                                  "' is not supported by the native backend yet");
+    }
+    if (kind == "float") {
+        if (from->kind == TypeKind::Float) {
+            evalExpr(arg);
+            return;
+        }
+        if (from->kind == TypeKind::Int) {
+            evalExpr(arg);
+            asm_.scvtf(D0, X0);
+            return;
+        }
+        if (from->kind == TypeKind::String) {
+            int strSlot = allocSlot();
+            evalExpr(arg);
+            stLocal(X0, strSlot);
+            ldLocal(X0, strSlot);
+            asm_.bl("h_rt_str_parse_float");
+            std::string ok = newLabel("str2flt_ok");
+            std::string done = newLabel("str2flt_done");
+            asm_.ldr(X1, X0, 0);
+            asm_.cmpi(X1, 0);
+            asm_.bcond(EQ, ok);
+            loadStringPtr(X0, "invalid Float string: \"");
+            ldLocal(X1, strSlot);
+            asm_.bl("h_rt_str_concat");
+            int accSlot = allocSlot();
+            stLocal(X0, accSlot);
+            ldLocal(X0, accSlot);
+            loadStringPtr(X1, "\"");
+            asm_.bl("h_rt_str_concat");
+            asm_.bl("h_rt_panic");
+            asm_.bind(ok);
+            asm_.ldr(X0, X0, 8);
+            asm_.fmovDX(D0, X0);
+            asm_.bind(done);
+            return;
+        }
+        unsupported(arg->loc, "float() of type '" + typeToString(from) +
+                                  "' is not supported by the native backend yet");
+    }
+    unsupported(arg->loc, "conversion '" + kind + "' is not supported by the native backend yet");
+}
+
+void NativeCodegen::emitStrFromSlot(int slot, const TypePtr& t) {
+    TypePtr c = concrete(t);
+    if (!c || c->kind == TypeKind::Never) {
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (c->kind == TypeKind::Unit) {
+        loadStringPtr(X0, "()");
+        return;
+    }
+    ldLocal(X0, slot);
+    emitToStrBits(c);
+}
+
+void NativeCodegen::emitDynamicFormat(const ExprPtr& e) {
+    // Dynamic format string: fmt is any String expression, followed by
+    // arguments converted to Strings. Evaluated left-to-right.
+    TypePtr t0 = concrete(e->args[0]->type);
+    if (!t0 || t0->kind != TypeKind::String) {
+        unsupported(e->loc, "format string must be a String");
+    }
+    int fmtSlot = allocSlot();
+    evalExpr(e->args[0]);
+    stLocal(X0, fmtSlot);
+    std::vector<int> argSlots;
+    for (size_t k = 1; k < e->args.size(); ++k) {
+        int slot = allocSlot();
+        evalToStrBits(e->args[k]);
+        stLocal(X0, slot);
+        argSlots.push_back(slot);
+    }
+    size_t n = argSlots.size();
+    int arrSlot = allocSlot();
+    asm_.movImm(X0, static_cast<uint64_t>(n));
+    asm_.bl("h_rt_arr_new");
+    stLocal(X0, arrSlot);
+    ldLocal(X1, arrSlot);
+    asm_.movImm(X0, static_cast<uint64_t>(n));
+    asm_.str(X0, X1, 0);
+    for (size_t k = 0; k < n; ++k) {
+        ldLocal(X0, argSlots[k]);
+        ldLocal(X1, arrSlot);
+        asm_.str(X0, X1, static_cast<uint32_t>(16 + 8 * k));
+    }
+    ldLocal(X0, fmtSlot);
+    ldLocal(X1, arrSlot);
+    asm_.bl(ensureFormatHelper());
+}
+
+void NativeCodegen::emitPrintLike(const ExprPtr& e, bool newline, bool toStderr) {
+    auto emitStr = [&]() {
+        if (!toStderr) {
+            asm_.bl("h_rt_print_str");
+            return;
+        }
+        // x0 = String ptr; write to fd 2 via h_rt_write(fd, buf, len).
+        asm_.mov(X1, X0);
+        asm_.ldur(X2, X1, -8);
+        asm_.movz(X0, 2);
+        asm_.bl("h_rt_write");
+    };
+    auto nl = [&]() {
+        if (newline) {
+            loadStringPtr(X0, "\n");
+            emitStr();
+        }
+        asm_.movz(X0, 0);
+    };
+    if (e->args.empty()) {
+        nl();
+        return;
+    }
+    if (e->args[0]->kind == Expr::Kind::StringLit) {
+        auto pieces = parseFormatPieces(e->args[0]->str_value);
+        std::vector<int> slots(e->args.size(), -1);
+        for (size_t k = 1; k < e->args.size(); ++k) {
+            int slot = allocSlot();
+            evalExpr(e->args[k]);
+            TypePtr ct = concrete(e->args[k]->type);
+            if (ct && ct->kind == TypeKind::Float) {
+                asm_.fmovXD(X16, D0);
+                stLocal(X16, slot);
+            } else if (ct && ct->kind == TypeKind::Unit) {
+                asm_.movz(X0, 0);
+                stLocal(X0, slot);
+            } else {
+                stLocal(X0, slot);
+            }
+            slots[k] = slot;
+        }
+        std::string ferr = validateFormatLiteral(e->args[0]->str_value, e->args.size() - 1);
+        if (!ferr.empty()) {
+            panicString(ferr);
+            return;
+        }
+        for (auto& p : pieces) {
+            if (!p.isArg) {
+                if (!p.text.empty()) {
+                    loadStringPtr(X0, p.text);
+                    emitStr();
+                }
+                continue;
+            }
+            size_t ai = static_cast<size_t>(p.argIndex) + 1;
+            if (ai >= e->args.size()) {
+                panicString("not enough arguments for format string");
+                continue;
+            }
+            TypePtr ct = concrete(e->args[ai]->type);
+            if (!ct || ct->kind == TypeKind::Never) continue;
+            emitStrFromSlot(slots[ai], ct);
+            emitStr();
+        }
+        nl();
+        return;
+    }
+    if (e->args.size() == 1) {
+        evalToStrBits(e->args[0]);
+        emitStr();
+        nl();
+        return;
+    }
+    emitDynamicFormat(e);
+    emitStr();
+    nl();
+    return;
+}
+
+void NativeCodegen::emitFormat(const ExprPtr& e) {
+    if (e->args.empty()) {
+        unsupported(e->loc, "format() expects at least one argument");
+    }
+    if (e->args[0]->kind != Expr::Kind::StringLit) {
+        if (e->args.size() == 1) {
+            TypePtr c0 = concrete(e->args[0]->type);
+            if (c0 && c0->kind == TypeKind::String) {
+                evalExpr(e->args[0]);
+                return;
+            }
+            unsupported(e->loc, "format() requires a String format argument");
+        }
+        emitDynamicFormat(e);
+        return;
+    }
+    auto pieces = parseFormatPieces(e->args[0]->str_value);
+    std::vector<int> slots(e->args.size(), -1);
+    for (size_t k = 1; k < e->args.size(); ++k) {
+        int slot = allocSlot();
+        evalExpr(e->args[k]);
+        TypePtr ct = concrete(e->args[k]->type);
+        if (ct && ct->kind == TypeKind::Float) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, slot);
+        } else if (ct && ct->kind == TypeKind::Unit) {
+            asm_.movz(X0, 0);
+            stLocal(X0, slot);
+        } else {
+            stLocal(X0, slot);
+        }
+        slots[k] = slot;
+    }
+    std::string ferr = validateFormatLiteral(e->args[0]->str_value, e->args.size() - 1);
+    if (!ferr.empty()) {
+        panicString(ferr);
+        return;
+    }
+    int accSlot = allocSlot();
+    loadStringPtr(X0, "");
+    stLocal(X0, accSlot);
+    for (auto& p : pieces) {
+        if (!p.isArg) {
+            if (p.text.empty()) continue;
+            loadStringPtr(X1, p.text);
+        } else {
+            size_t ai = static_cast<size_t>(p.argIndex) + 1;
+            if (ai >= e->args.size()) {
+                panicString("not enough arguments for format string");
+                continue;
+            }
+            TypePtr ct = concrete(e->args[ai]->type);
+            if (ct && ct->kind == TypeKind::Never) continue;
+            emitStrFromSlot(slots[ai], ct);
+            asm_.mov(X1, X0);
+        }
+        ldLocal(X0, accSlot);
+        asm_.bl("h_rt_str_concat");
+        stLocal(X0, accSlot);
+    }
+    ldLocal(X0, accSlot);
+}
+
+// ---------------------------------------------------------------------------
+// Builtin function calls
+// ---------------------------------------------------------------------------
+
+void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
+    auto need = [&](size_t n) {
+        if (e->args.size() != n) {
+            unsupported(e->loc, "builtin '" + name + "' expects " + std::to_string(n) +
+                                    " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    if (name == "print" || name == "println") {
+        emitPrintLike(e, name == "println");
+        return;
+    }
+    if (name == "eprintln") {
+        emitPrintLike(e, true, true);
+        return;
+    }
+    if (name == "format") {
+        emitFormat(e);
+        return;
+    }
+    if (name == "len") {
+        need(1);
+        TypePtr at = concrete(e->args[0]->type);
+        evalExpr(e->args[0]);
+        if (!at) return;
+        if (at->kind == TypeKind::Array) asm_.ldr(X0, X0, 0);
+        else if (at->kind == TypeKind::String) asm_.ldur(X0, X0, -8);
+        else if (at->kind == TypeKind::Map) asm_.bl("h_rt_map_len");
+        else if (at->kind == TypeKind::Never) asm_.movz(X0, 0);
+        else unsupported(e->loc, "len() is only supported for arrays, strings, and maps by the "
+                                 "native backend yet");
+        return;
+    }
+    if (name == "str" || name == "int" || name == "float") {
+        need(1);
+        emitConversion(e->args[0]->type, e->args[0], name);
+        return;
+    }
+    if (name == "abs") {
+        need(1);
+        TypePtr t = concrete(e->args[0]->type);
+        evalExpr(e->args[0]);
+        if (t && t->kind == TypeKind::Float) {
+            asm_.fabs(D0, D0);
+        } else if (t && t->kind == TypeKind::Int) {
+            std::string done = newLabel("iabs_done");
+            asm_.cmpi(X0, 0);
+            asm_.bcond(GE, done);
+            asm_.neg(X0, X0);
+            asm_.bind(done);
+        } else if (t && t->kind == TypeKind::Never) {
+            asm_.movz(X0, 0);
+        } else {
+            unsupported(e->loc, "abs() expects Int or Float");
+        }
+        return;
+    }
+    if (name == "min" || name == "max") {
+        need(2);
+        TypePtr t = concrete(e->args[0]->type);
+        if (t && t->kind == TypeKind::Float) {
+            evalExpr(e->args[0]);
+            asm_.fmovXD(X16, D0);
+            pushX(X16);
+            evalExpr(e->args[1]);
+            popX(X1);
+            asm_.fmovDX(D1, X1);  // a in D1, b in D0
+            asm_.fcmp(D1, D0);
+            asm_.fmovXD(X2, D1);
+            asm_.fmovXD(X3, D0);
+            asm_.csel(X4, X2, X3, name == "min" ? MI : GT);
+            asm_.fmovDX(D0, X4);
+        } else if (t && t->kind == TypeKind::Int) {
+            evalExpr(e->args[0]);
+            pushX(X0);
+            evalExpr(e->args[1]);
+            popX(X1);
+            asm_.cmp(X1, X0);
+            asm_.csel(X0, X1, X0, name == "min" ? LT : GT);
+        } else if (t && t->kind == TypeKind::Never) {
+            evalExpr(e->args[0]);
+            evalExpr(e->args[1]);
+            asm_.movz(X0, 0);
+        } else {
+            unsupported(e->loc, "min()/max() expect Int or Float");
+        }
+        return;
+    }
+    if (name == "pow") {
+        need(2);
+        evalExpr(e->args[0]);
+        asm_.fmovXD(X16, D0);
+        pushX(X16);
+        evalExpr(e->args[1]);
+        asm_.fmovXD(X1, D0);
+        popX(X0);
+        asm_.bl("h_rt_pow");
+        asm_.fmovDX(D0, X0);
+        return;
+    }
+    if (name == "sqrt" || name == "floor" || name == "ceil" || name == "round") {
+        need(1);
+        evalExpr(e->args[0]);
+        if (name == "sqrt") asm_.fsqrt(D0, D0);
+        else if (name == "floor") asm_.frintm(D0, D0);
+        else if (name == "ceil") asm_.frintp(D0, D0);
+        else asm_.frinta(D0, D0);
+        return;
+    }
+    if (name == "sin" || name == "cos" || name == "tan" || name == "log" || name == "exp") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.fmovXD(X0, D0);
+        asm_.bl("h_rt_" + name);
+        asm_.fmovDX(D0, X0);
+        return;
+    }
+    if (name == "panic") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_panic");
+        return;
+    }
+    if (name == "exit") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_exit");
+        return;
+    }
+    if (name == "assert") {
+        if (e->args.size() != 1 && e->args.size() != 2) {
+            unsupported(e->loc, "assert() expects 1 or 2 arguments");
+        }
+        evalExpr(e->args[0]);
+        std::string ok = newLabel("assert_ok");
+        asm_.cbnz(X0, ok);
+        if (e->args.size() == 2) {
+            evalExpr(e->args[1]);
+        } else {
+            asm_.movz(X0, 0);
+        }
+        asm_.bl("h_rt_assert_fail");
+        asm_.bind(ok);
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (name == "args") {
+        need(0);
+        asm_.bl("h_rt_build_args");
+        return;
+    }
+    if (name == "env") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_env");
+        return;
+    }
+    if (name == "read_line") {
+        need(0);
+        asm_.bl("h_rt_read_line");
+        return;
+    }
+    if (name == "read_file") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_read_file");
+        return;
+    }
+    if (name == "write_file") {
+        need(2);
+        int pathSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, pathSlot);
+        evalExpr(e->args[1]);
+        asm_.mov(X1, X0);
+        ldLocal(X0, pathSlot);
+        asm_.bl("h_rt_write_file");
+        return;
+    }
+    if (name == "now_ms") {
+        need(0);
+        asm_.bl("h_rt_now_ms");
+        return;
+    }
+    if (name == "monotonic_ms") {
+        need(0);
+        asm_.bl("h_rt_monotonic_ms");
+        return;
+    }
+    if (name == "sleep_ms") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_sleep_ms");
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (name == "exec") {
+        need(2);
+        int cmdSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, cmdSlot);
+        evalExpr(e->args[1]);
+        asm_.mov(X1, X0);
+        ldLocal(X0, cmdSlot);
+        asm_.bl("h_rt_exec");
+        return;
+    }
+    if (name == "clock") {
+        need(0);
+        asm_.bl("h_rt_clock");
+        asm_.fmovDX(D0, X0);
+        return;
+    }
+    if (name == "json_parse") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_json_parse");
+        return;
+    }
+    if (name == "json_stringify") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_json_stringify");
+        return;
+    }
+    if (name == "json_stringify_pretty") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_json_stringify_pretty");
+        return;
+    }
+    if (name == "json_null") {
+        need(0);
+        asm_.bl("h_rt_json_null");
+        return;
+    }
+    if (name == "json_bool" || name == "json_int" || name == "json_string" ||
+        name == "json_array" || name == "json_object") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_json_" + name.substr(5));
+        return;
+    }
+    if (name == "json_float") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.fmovXD(X0, D0);
+        asm_.bl("h_rt_json_float");
+        return;
+    }
+    if (name == "tcp_listen") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_tcp_listen");
+        return;
+    }
+    if (name == "tcp_accept") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_tcp_accept");
+        return;
+    }
+    if (name == "tcp_read") {
+        need(2);
+        int fdSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, fdSlot);
+        evalExpr(e->args[1]);
+        asm_.mov(X1, X0);
+        ldLocal(X0, fdSlot);
+        asm_.bl("h_rt_tcp_read");
+        return;
+    }
+    if (name == "tcp_write") {
+        need(2);
+        int fdSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, fdSlot);
+        evalExpr(e->args[1]);
+        asm_.mov(X1, X0);
+        ldLocal(X0, fdSlot);
+        asm_.bl("h_rt_tcp_write");
+        return;
+    }
+    if (name == "tcp_close") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_tcp_close");
+        return;
+    }
+    if (name == "tcp_connect") {
+        need(2);
+        int hostSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, hostSlot);
+        evalExpr(e->args[1]);
+        asm_.mov(X1, X0);
+        ldLocal(X0, hostSlot);
+        asm_.bl("h_rt_tcp_connect");
+        return;
+    }
+    if (name == "filled_array") {
+        need(2);
+        TypePtr t = concrete(e->type);
+        if (!t || t->kind != TypeKind::Array) {
+            unsupported(e->loc, "internal error: filled_array is not an array");
+        }
+        TypePtr elem = concrete(t->args[0]);
+        requireConcrete(elem, e->loc, "filled_array element");
+        if (needsClone(elem)) {
+            int valSlot = allocSlot();
+            evalOwned(e->args[0], elem);
+            storeResultToSlot(valSlot, elem);
+            evalExpr(e->args[1]);
+            int nSlot = allocSlot();
+            stLocal(X0, nSlot);
+            std::string ok = newLabel("fill_ok");
+            ldLocal(X1, nSlot);
+            asm_.cmpi(X1, 0);
+            asm_.bcond(GE, ok);
+            panicString("filled_array count must be non-negative");
+            asm_.bind(ok);
+            ldLocal(X0, nSlot);
+            asm_.bl("h_rt_arr_new");
+            int arrSlot = allocSlot();
+            stLocal(X0, arrSlot);
+            ldLocal(X1, arrSlot);
+            ldLocal(X0, nSlot);
+            asm_.str(X0, X1, 0);
+            int idxSlot = allocSlot();
+            asm_.movz(X0, 0);
+            stLocal(X0, idxSlot);
+            std::string loop = newLabel("fill_loop");
+            std::string done = newLabel("fill_done");
+            asm_.bind(loop);
+            ldLocal(X1, idxSlot);
+            ldLocal(X2, nSlot);
+            asm_.cmp(X1, X2);
+            asm_.bcond(GE, done);
+            ldLocal(X0, valSlot);
+            emitCloneValue(elem);
+            ldLocal(X1, arrSlot);
+            ldLocal(X2, idxSlot);
+            emitStoreElem(X1, X2, X0);
+            ldLocal(X1, idxSlot);
+            asm_.addi(X1, X1, 1);
+            stLocal(X1, idxSlot);
+            asm_.b(loop);
+            asm_.bind(done);
+            ldLocal(X0, arrSlot);
+        } else {
+            evalExpr(e->args[0]);
+            if (isFloatT(elem)) {
+                asm_.fmovXD(X16, D0);
+                pushX(X16);
+            } else {
+                pushX(X0);
+            }
+            evalExpr(e->args[1]);
+            asm_.mov(X1, X0);
+            popX(X0);
+            asm_.bl("h_rt_arr_filled");
+        }
+        return;
+    }
+    unsupported(e->loc, "builtin '" + name + "' is not supported by the native backend yet");
+}
+
+// ---------------------------------------------------------------------------
+// Builtin methods: String, Map, Option/Result, primitives
+// ---------------------------------------------------------------------------
+
+void NativeCodegen::emitStringMethod(const ExprPtr& e, const TypePtr& recvT,
+                                     const std::string& name) {
+    (void)recvT;
+    auto need = [&](size_t n) {
+        if (e->args.size() != n) {
+            unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                    " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    auto evalRecv = [&]() { evalExpr(e->a); };
+    if (name == "len") {
+        need(0);
+        evalRecv();
+        asm_.bl("h_rt_str_len");
+        return;
+    }
+    if (name == "is_empty") {
+        need(0);
+        evalRecv();
+        asm_.bl("h_rt_str_len");
+        asm_.cmpi(X0, 0);
+        asm_.cset(X0, EQ);
+        return;
+    }
+    if (name == "trim" || name == "to_upper" || name == "to_lower" || name == "chars") {
+        need(0);
+        evalRecv();
+        if (name == "trim") asm_.bl("h_rt_str_trim");
+        else if (name == "to_upper") asm_.bl("h_rt_str_to_upper");
+        else if (name == "to_lower") asm_.bl("h_rt_str_to_lower");
+        else asm_.bl("h_rt_str_chars");
+        return;
+    }
+    if (name == "split") {
+        need(1);
+        evalRecv();
+        pushX(X0);
+        evalExpr(e->args[0]);
+        asm_.mov(X1, X0);
+        popX(X0);
+        asm_.bl("h_rt_str_split");
+        return;
+    }
+    if (name == "contains" || name == "starts_with" || name == "ends_with") {
+        need(1);
+        evalRecv();
+        pushX(X0);
+        evalExpr(e->args[0]);
+        asm_.mov(X1, X0);
+        popX(X0);
+        if (name == "contains") asm_.bl("h_rt_str_contains");
+        else if (name == "starts_with") asm_.bl("h_rt_str_starts_with");
+        else asm_.bl("h_rt_str_ends_with");
+        return;
+    }
+    if (name == "replace") {
+        need(2);
+        evalRecv();
+        pushX(X0);
+        evalExpr(e->args[0]);
+        pushX(X0);
+        evalExpr(e->args[1]);
+        asm_.mov(X2, X0);
+        popX(X1);
+        popX(X0);
+        asm_.bl("h_rt_str_replace");
+        return;
+    }
+    if (name == "repeat") {
+        need(1);
+        evalRecv();
+        pushX(X0);
+        evalExpr(e->args[0]);
+        asm_.mov(X1, X0);
+        popX(X0);
+        asm_.bl("h_rt_str_repeat");
+        return;
+    }
+    if (name == "parse_int") {
+        need(0);
+        evalRecv();
+        asm_.bl("h_rt_str_parse_int");
+        return;
+    }
+    if (name == "parse_float") {
+        need(0);
+        evalRecv();
+        asm_.bl("h_rt_str_parse_float");
+        return;
+    }
+    if (name == "slice") {
+        need(2);
+        evalRecv();
+        pushX(X0);
+        evalExpr(e->args[0]);
+        pushX(X0);
+        evalExpr(e->args[1]);
+        asm_.mov(X2, X0);
+        popX(X1);
+        popX(X0);
+        asm_.bl("h_rt_str_slice");
+        return;
+    }
+    unsupported(e->loc, "String method '" + name + "' is not supported by the native backend yet");
+}
+
+void NativeCodegen::emitMapMethod(const ExprPtr& e, const TypePtr& recvT, const std::string& name) {
+    TypePtr K = concrete(recvT->args[0]);
+    TypePtr V = concrete(recvT->args[1]);
+    std::string eq = ensureEqHelper(K);
+    auto need = [&](size_t n) {
+        if (e->args.size() != n) {
+            unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                    " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    auto evalMap = [&]() -> int {
+        int s = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, s);
+        return s;
+    };
+    auto evalKeySlot = [&](const ExprPtr& ke) -> int {
+        int s = allocSlot();
+        evalOwned(ke, K);
+        if (isFloatT(K)) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, s);
+        } else {
+            stLocal(X0, s);
+        }
+        return s;
+    };
+    if (name == "len") {
+        need(0);
+        evalMap();
+        asm_.bl("h_rt_map_len");
+        return;
+    }
+    if (name == "is_empty") {
+        need(0);
+        evalMap();
+        asm_.bl("h_rt_map_len");
+        asm_.cmpi(X0, 0);
+        asm_.cset(X0, EQ);
+        return;
+    }
+    if (name == "insert") {
+        need(2);
+        int mapSlot = evalMap();
+        int keySlot = evalKeySlot(e->args[0]);
+        evalOwned(e->args[1], V);
+        if (isFloatT(V)) {
+            asm_.fmovXD(X16, D0);
+            asm_.mov(X2, X16);
+        } else {
+            asm_.mov(X2, X0);
+        }
+        ldLocal(X0, mapSlot);
+        ldLocal(X1, keySlot);
+        asm_.movAbs(X3, eq);
+        asm_.bl("h_rt_map_set");
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (name == "contains_key") {
+        need(1);
+        int mapSlot = evalMap();
+        int keySlot = evalKeySlot(e->args[0]);
+        ldLocal(X0, mapSlot);
+        ldLocal(X1, keySlot);
+        asm_.movAbs(X2, eq);
+        asm_.bl("h_rt_map_contains");
+        return;
+    }
+    if (name == "clear") {
+        need(0);
+        evalMap();
+        asm_.bl("h_rt_map_clear");
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (name == "keys" || name == "values") {
+        need(0);
+        int mapSlot = evalMap();
+        TypePtr et = name == "keys" ? K : V;
+        std::string cl = needsClone(et) ? ensureCloneHelper(et) : "";
+        ldLocal(X0, mapSlot);
+        if (cl.empty()) asm_.movz(X1, 0);
+        else asm_.movAbs(X1, cl);
+        asm_.bl(name == "keys" ? "h_rt_map_keys" : "h_rt_map_values");
+        return;
+    }
+    if (name == "get") {
+        need(1);
+        int mapSlot = evalMap();
+        int keySlot = evalKeySlot(e->args[0]);
+        ldLocal(X0, mapSlot);
+        ldLocal(X1, keySlot);
+        asm_.movAbs(X2, eq);
+        asm_.bl("h_rt_map_get");
+        int valSlot = allocSlot();
+        stLocal(X0, valSlot);
+        std::string foundL = newLabel("mapget_found");
+        std::string doneL = newLabel("mapget_done");
+        asm_.cbnz(X1, foundL);
+        emitMakeOptResult(concrete(e->type), false, -1);
+        asm_.b(doneL);
+        asm_.bind(foundL);
+        if (needsClone(V)) {
+            ldLocal(X0, valSlot);
+            emitCloneValue(V);
+            stLocal(X0, valSlot);
+        }
+        emitMakeOptResult(concrete(e->type), true, valSlot);
+        asm_.bind(doneL);
+        return;
+    }
+    if (name == "remove") {
+        need(1);
+        int mapSlot = evalMap();
+        int keySlot = evalKeySlot(e->args[0]);
+        ldLocal(X0, mapSlot);
+        ldLocal(X1, keySlot);
+        asm_.movAbs(X2, eq);
+        asm_.bl("h_rt_map_remove");
+        int valSlot = allocSlot();
+        stLocal(X0, valSlot);
+        std::string foundL = newLabel("maprm_found");
+        std::string doneL = newLabel("maprm_done");
+        asm_.cbnz(X1, foundL);
+        emitMakeOptResult(concrete(e->type), false, -1);
+        asm_.b(doneL);
+        asm_.bind(foundL);
+        emitMakeOptResult(concrete(e->type), true, valSlot);
+        asm_.bind(doneL);
+        return;
+    }
+    unsupported(e->loc, "Map method '" + name + "' is not supported by the native backend yet");
+}
+
+void NativeCodegen::emitOptionResultMethod(const ExprPtr& e, const TypePtr& recvT,
+                                           const std::string& name, bool isResult) {
+    TypePtr T = concrete(recvT->args[0]);
+    TypePtr E;
+    if (isResult) E = concrete(recvT->args[1]);
+    auto need = [&](size_t n) {
+        if (e->args.size() != n) {
+            unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                    " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    if (name == "is_some" || name == "is_none" || name == "is_ok" || name == "is_err") {
+        need(0);
+        evalExpr(e->a);
+        asm_.ldr(X0, X0, 0);
+        asm_.cmpi(X0, 0);
+        bool wantZero = (name == "is_some" || name == "is_ok");
+        asm_.cset(X0, wantZero ? EQ : NE);
+        return;
+    }
+    if (name == "unwrap" || name == "unwrap_err") {
+        need(0);
+        int ptrSlot = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, ptrSlot);
+        std::string ok = newLabel("unwrap_ok");
+        asm_.ldr(X1, X0, 0);
+        if (name == "unwrap") {
+            asm_.cmpi(X1, 0);
+            asm_.bcond(EQ, ok);
+            panicString(isResult ? "unwrap() called on Err" : "unwrap() called on None");
+        } else {
+            asm_.cmpi(X1, 1);
+            asm_.bcond(EQ, ok);
+            panicString("unwrap_err() called on Ok");
+        }
+        asm_.bind(ok);
+        ldLocal(X0, ptrSlot);
+        asm_.ldr(X0, X0, 8);
+        TypePtr payload = name == "unwrap" ? T : E;
+        if (needsClone(payload)) emitCloneValue(payload);
+        if (isFloatT(payload)) asm_.fmovDX(D0, X0);
+        return;
+    }
+    if (name == "unwrap_or") {
+        need(1);
+        int ptrSlot = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, ptrSlot);
+        int defSlot = allocSlot();
+        evalOwned(e->args[0], T);
+        if (isFloatT(T)) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, defSlot);
+        } else {
+            stLocal(X0, defSlot);
+        }
+        std::string someL = newLabel("unw_or_some");
+        std::string doneL = newLabel("unw_or_done");
+        ldLocal(X0, ptrSlot);
+        asm_.ldr(X1, X0, 0);
+        asm_.cmpi(X1, 0);
+        asm_.bcond(EQ, someL);
+        ldLocal(X0, defSlot);
+        if (isFloatT(T)) asm_.fmovDX(D0, X0);
+        asm_.b(doneL);
+        asm_.bind(someL);
+        ldLocal(X0, ptrSlot);
+        asm_.ldr(X0, X0, 8);
+        if (needsClone(T)) emitCloneValue(T);
+        if (isFloatT(T)) asm_.fmovDX(D0, X0);
+        asm_.bind(doneL);
+        return;
+    }
+    if (name == "expect") {
+        need(1);
+        int ptrSlot = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, ptrSlot);
+        int msgSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, msgSlot);
+        std::string ok = newLabel("expect_ok");
+        ldLocal(X0, ptrSlot);
+        asm_.ldr(X1, X0, 0);
+        asm_.cmpi(X1, 0);
+        asm_.bcond(EQ, ok);
+        ldLocal(X0, msgSlot);
+        asm_.bl("h_rt_panic");
+        asm_.bind(ok);
+        ldLocal(X0, ptrSlot);
+        asm_.ldr(X0, X0, 8);
+        if (needsClone(T)) emitCloneValue(T);
+        if (isFloatT(T)) asm_.fmovDX(D0, X0);
+        return;
+    }
+    if (name == "map" || name == "and_then" || name == "map_err") {
+        need(1);
+        bool isErrMap = (name == "map_err");
+        TypePtr srcPayload = isErrMap ? E : T;
+        TypePtr resultEnum = concrete(e->type);
+        TypePtr dstPayload = resultEnum->args[0];
+        if (name == "map" && isResult) dstPayload = resultEnum->args[0];
+        if (isErrMap) dstPayload = resultEnum->args[1];
+        int ptrSlot = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, ptrSlot);
+        int clSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, clSlot);
+        std::string firstL = newLabel("optmap_first");
+        std::string secondL = newLabel("optmap_second");
+        std::string doneL = newLabel("optmap_done");
+        ldLocal(X0, ptrSlot);
+        asm_.ldr(X1, X0, 0);
+        asm_.cmpi(X1, 0);
+        asm_.bcond(EQ, firstL);
+        // tag 1: None for Option, Err for Result
+        if (name == "and_then") {
+            emitMakeOptResult(resultEnum, false, -1);
+            asm_.b(doneL);
+        } else if (isErrMap) {
+            // map_err on Err: call f(payload E), build Err(result)
+            int eSlot = allocSlot();
+            ldLocal(X0, ptrSlot);
+            asm_.ldr(X0, X0, 8);
+            stLocal(X0, eSlot);
+            emitClosureCallSlot(clSlot, {E}, {eSlot});
+            int resSlot = allocSlot();
+            if (isFloatT(dstPayload)) {
+                asm_.fmovXD(X16, D0);
+                stLocal(X16, resSlot);
+            } else {
+                stLocal(X0, resSlot);
+            }
+            emitMakeOptResult(resultEnum, false, resSlot);
+            asm_.b(doneL);
+        } else {
+            // Option.map on None; Result.map on Err: propagate payload (cloned if needed)
+            int eSlot = allocSlot();
+            ldLocal(X0, ptrSlot);
+            asm_.ldr(X0, X0, 8);
+            if (isResult && needsClone(E)) emitCloneValue(E);
+            stLocal(X0, eSlot);
+            emitMakeOptResult(resultEnum, false, eSlot);
+            asm_.b(doneL);
+        }
+        asm_.bind(firstL);
+        // tag 0: Some / Ok
+        if (name == "and_then") {
+            int tSlot = allocSlot();
+            ldLocal(X0, ptrSlot);
+            asm_.ldr(X0, X0, 8);
+            stLocal(X0, tSlot);
+            emitClosureCallSlot(clSlot, {T}, {tSlot});
+            asm_.b(doneL);
+        } else if (isErrMap) {
+            // map_err on Ok: propagate Ok payload cloned if needed
+            int tSlot = allocSlot();
+            ldLocal(X0, ptrSlot);
+            asm_.ldr(X0, X0, 8);
+            if (needsClone(T)) emitCloneValue(T);
+            stLocal(X0, tSlot);
+            emitMakeOptResult(resultEnum, true, tSlot);
+            asm_.b(doneL);
+        } else {
+            int srcSlot = allocSlot();
+            ldLocal(X0, ptrSlot);
+            asm_.ldr(X0, X0, 8);
+            stLocal(X0, srcSlot);
+            emitClosureCallSlot(clSlot, {T}, {srcSlot});
+            int resSlot = allocSlot();
+            if (isFloatT(dstPayload)) {
+                asm_.fmovXD(X16, D0);
+                stLocal(X16, resSlot);
+            } else {
+                stLocal(X0, resSlot);
+            }
+            emitMakeOptResult(resultEnum, true, resSlot);
+            asm_.b(doneL);
+        }
+        asm_.bind(doneL);
+        return;
+    }
+    unsupported(e->loc, "method '" + name + "' on Option/Result is not supported by the native "
+                        "backend yet");
+}
+
+void NativeCodegen::emitJsonMethod(const ExprPtr& e, const std::string& name) {
+    auto need = [&](size_t n) {
+        if (e->args.size() != n) {
+            unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                    " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    if (name == "is_null" || name == "is_bool" || name == "is_int" || name == "is_float" ||
+        name == "is_string" || name == "is_array" || name == "is_object" ||
+        name == "as_bool" || name == "as_int" || name == "as_float" || name == "as_string" ||
+        name == "as_array" || name == "as_object") {
+        need(0);
+        evalExpr(e->a);
+        asm_.bl("h_rt_json_" + name);
+        return;
+    }
+    if (name == "to_string") {
+        need(0);
+        evalExpr(e->a);
+        asm_.bl("h_rt_json_to_string");
+        return;
+    }
+    if (name == "to_pretty") {
+        need(0);
+        evalExpr(e->a);
+        asm_.bl("h_rt_json_to_pretty");
+        return;
+    }
+    if (name == "len") {
+        need(0);
+        evalExpr(e->a);
+        asm_.bl("h_rt_json_len");
+        return;
+    }
+    if (name == "get" || name == "at") {
+        need(1);
+        int recvSlot = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, recvSlot);
+        evalExpr(e->args[0]);
+        asm_.mov(X1, X0);
+        ldLocal(X0, recvSlot);
+        asm_.bl(name == "get" ? "h_rt_json_get" : "h_rt_json_at");
+        return;
+    }
+    unsupported(e->loc, "Json method '" + name + "' is not supported by the native backend yet");
+}
+
+void NativeCodegen::evalMethodCall(const ExprPtr& e) {
+    ExprPtr recv = e->a;
+    TypePtr rt = concrete(recv->type);
+    const std::string& name = e->op;
+    if (!rt || rt->kind == TypeKind::Never || argHasNever(e->args)) {
+        evalExpr(recv);
+        for (auto& a : e->args) evalExpr(a);
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (e->method_kind == MethodKind::Builtin) {
+        if (rt->kind == TypeKind::Array) {
+            emitArrayMethod(e, rt, name);
+            return;
+        }
+        if (rt->kind == TypeKind::String) {
+            emitStringMethod(e, rt, name);
+            return;
+        }
+        if (rt->kind == TypeKind::Map) {
+            emitMapMethod(e, rt, name);
+            return;
+        }
+        if (rt->edef && rt->edef == sem_.option_def) {
+            emitOptionResultMethod(e, rt, name, false);
+            return;
+        }
+        if (rt->edef && rt->edef == sem_.result_def) {
+            emitOptionResultMethod(e, rt, name, true);
+            return;
+        }
+        if (rt->kind == TypeKind::Int) {
+            if (name == "abs") {
+                evalExpr(recv);
+                std::string done = newLabel("iabs_done");
+                asm_.cmpi(X0, 0);
+                asm_.bcond(GE, done);
+                asm_.neg(X0, X0);
+                asm_.bind(done);
+                return;
+            }
+            if (name == "to_float") {
+                evalExpr(recv);
+                asm_.scvtf(D0, X0);
+                return;
+            }
+            if (name == "to_string") {
+                evalExpr(recv);
+                asm_.bl("h_rt_i64_to_str");
+                return;
+            }
+        }
+        if (rt->kind == TypeKind::Float) {
+            if (name == "abs" || name == "sqrt" || name == "floor" || name == "ceil" ||
+                name == "round") {
+                evalExpr(recv);
+                if (name == "abs") asm_.fabs(D0, D0);
+                else if (name == "sqrt") asm_.fsqrt(D0, D0);
+                else if (name == "floor") asm_.frintm(D0, D0);
+                else if (name == "ceil") asm_.frintp(D0, D0);
+                else asm_.frinta(D0, D0);
+                return;
+            }
+            if (name == "pow") {
+                evalExpr(recv);
+                asm_.fmovXD(X16, D0);
+                pushX(X16);
+                evalExpr(e->args[0]);
+                asm_.fmovXD(X1, D0);
+                popX(X0);
+                asm_.bl("h_rt_pow");
+                asm_.fmovDX(D0, X0);
+                return;
+            }
+            if (name == "sin" || name == "cos" || name == "tan" || name == "log" ||
+                name == "exp") {
+                evalExpr(recv);
+                asm_.fmovXD(X0, D0);
+                asm_.bl("h_rt_" + name);
+                asm_.fmovDX(D0, X0);
+                return;
+            }
+            if (name == "to_int") {
+                evalExpr(recv);
+                emitFloatToIntChecked();
+                return;
+            }
+            if (name == "to_string") {
+                evalExpr(recv);
+                asm_.fmovXD(X0, D0);
+                asm_.bl("h_rt_float_to_str");
+                return;
+            }
+        }
+        if (rt->kind == TypeKind::Bool) {
+            if (name == "to_string") {
+                evalExpr(recv);
+                asm_.bl("h_rt_bool_to_str");
+                return;
+            }
+            if (name == "to_int") {
+                evalExpr(recv);
+                return;
+            }
+        }
+        if (rt->kind == TypeKind::Json) {
+            emitJsonMethod(e, name);
+            return;
+        }
+        unsupported(e->loc, "method '" + name + "' on type '" + typeToString(rt) +
+                                "' is not supported by the native backend yet");
+    }
+    if (e->method_kind == MethodKind::Inherent) {
+        if (e->method_impl < 0 || e->method_impl >= static_cast<int>(sem_.impls.size())) {
+            unsupported(e->loc, "internal error: invalid method impl index");
+        }
+        ImplInfo* impl = sem_.impls[e->method_impl].get();
+        auto mit = impl->method_index.find(name);
+        if (mit == impl->method_index.end()) {
+            unsupported(e->loc, "internal error: unknown method '" + name + "'");
+        }
+        int mIdx = static_cast<int>(mit->second);
+        std::vector<TypePtr> typeArgs;
+        for (auto& a : e->method_type_args) typeArgs.push_back(concrete(a));
+        std::unordered_map<long long, TypePtr> msub;
+        for (size_t i = 0; i < typeArgs.size(); ++i) {
+            msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = typeArgs[i];
+        }
+        MethodInfo& mi = impl->methods[mIdx];
+        std::vector<TypePtr> paramTypes;
+        for (auto& pt : mi.decl->resolved_params) {
+            paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
+        }
+        std::string label = ensureMethod(impl, mIdx, typeArgs);
+        emitCallWithReceiver(label, paramTypes, recv, e->args);
+        return;
+    }
+    if (e->method_kind == MethodKind::Trait) {
+        std::vector<TypePtr> implArgs;
+        ImplInfo* impl = resolveTraitImpl(rt, e->method_trait, name, implArgs);
+        if (!impl) {
+            unsupported(e->loc, "no implementation of trait '" + e->method_trait +
+                                    "' for type '" + typeToString(rt) + "'");
+        }
+        auto mit = impl->method_index.find(name);
+        if (mit == impl->method_index.end()) {
+            unsupported(e->loc, "internal error: trait impl lacks method '" + name + "'");
+        }
+        int mIdx = static_cast<int>(mit->second);
+        MethodInfo& mi = impl->methods[mIdx];
+        if (!mi.method_type_params.empty()) {
+            unsupported(e->loc, "generic trait methods are not supported by the native backend yet");
+        }
+        std::unordered_map<long long, TypePtr> msub;
+        for (size_t i = 0; i < implArgs.size(); ++i) {
+            msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = implArgs[i];
+        }
+        std::vector<TypePtr> paramTypes;
+        for (auto& pt : mi.decl->resolved_params) {
+            paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
+        }
+        std::string label = ensureMethod(impl, mIdx, implArgs);
+        emitCallWithReceiver(label, paramTypes, recv, e->args);
+        return;
+    }
+    if (e->method_kind == MethodKind::FieldFunction) {
+        if (!rt->sdef) unsupported(e->loc, "field function call requires a struct receiver");
+        int idx = -1;
+        for (size_t i = 0; i < rt->sdef->fields.size(); ++i) {
+            if (rt->sdef->fields[i].name == name) { idx = static_cast<int>(i); break; }
+        }
+        if (idx < 0) unsupported(e->loc, "unknown field '" + name + "'");
+        auto fields = structFieldTypes(rt);
+        TypePtr ft = fields[idx];
+        if (!ft || ft->kind != TypeKind::Function) {
+            unsupported(e->loc, "field '" + name + "' is not a function");
+        }
+        int clSlot = allocSlot();
+        evalExpr(recv);
+        asm_.ldr(X0, X0, static_cast<uint32_t>(idx * 8));
+        stLocal(X0, clSlot);
+        emitArgSetup(ft->args, e->args);
+        loadCallRegs(ft->args);
+        ldLocal(X9, clSlot);
+        asm_.ldr(X16, X9, 0);
+        asm_.addi(X8, X9, 8);
+        asm_.blr(X16);
+        if (!e->args.empty()) asm_.addi(SP, SP, static_cast<uint32_t>(16 * e->args.size()));
+        return;
+    }
+    unsupported(e->loc, "method call form '" + name + "' is not supported by the native backend yet");
+}
+
+// ---------------------------------------------------------------------------
+// Builtin methods: Array
+// ---------------------------------------------------------------------------
+
+void NativeCodegen::emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& recvT,
+                                             const std::string& name) {
+    TypePtr T = concrete(recvT->args[0]);
+    TypePtr resultT = concrete(e->type);
+    auto need = [&](size_t n) {
+        if (e->args.size() != n) {
+            unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                    " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    int arrSlot = allocSlot();
+    evalExpr(e->a);
+    stLocal(X0, arrSlot);
+    int lenSlot = allocSlot();
+    ldLocal(X1, arrSlot);
+    asm_.ldr(X0, X1, 0);
+    stLocal(X0, lenSlot);
+    int idxSlot = allocSlot();
+    asm_.movz(X0, 0);
+    stLocal(X0, idxSlot);
+    int eSlot = allocSlot();
+    int clSlot = allocSlot();
+    TypePtr payloadT = T;
+    if (name == "map") {
+        need(1);
+        payloadT = concrete(resultT->args[0]);
+        evalExpr(e->args[0]);
+        stLocal(X0, clSlot);
+        int dstSlot = allocSlot();
+        ldLocal(X0, lenSlot);
+        asm_.bl("h_rt_arr_new");
+        stLocal(X0, dstSlot);
+        ldLocal(X1, dstSlot);
+        ldLocal(X0, lenSlot);
+        asm_.str(X0, X1, 0);
+        std::string loop = newLabel("arr_map");
+        std::string done = newLabel("arr_map_done");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, idxSlot);
+        emitLoadElem(X0, X1, X2);
+        stLocal(X2, eSlot);
+        emitClosureCallSlot(clSlot, {T}, {eSlot});
+        ldLocal(X1, dstSlot);
+        ldLocal(X2, idxSlot);
+        if (isFloatT(payloadT)) {
+            asm_.fmovXD(X3, D0);
+            emitStoreElem(X1, X2, X3);
+        } else {
+            emitStoreElem(X1, X2, X0);
+        }
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, dstSlot);
+        return;
+    }
+    if (name == "filter") {
+        need(1);
+        evalExpr(e->args[0]);
+        stLocal(X0, clSlot);
+        int dstSlot = allocSlot();
+        asm_.movz(X0, 0);
+        asm_.bl("h_rt_arr_new");
+        stLocal(X0, dstSlot);
+        std::string loop = newLabel("arr_filter");
+        std::string skip = newLabel("arr_filter_skip");
+        std::string done = newLabel("arr_filter_done");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, idxSlot);
+        emitLoadElem(X0, X1, X2);
+        stLocal(X2, eSlot);
+        emitClosureCallSlot(clSlot, {T}, {eSlot});
+        asm_.cbz(X0, skip);
+        ldLocal(X0, eSlot);
+        if (needsClone(T)) emitCloneValue(T);
+        asm_.mov(X1, X0);
+        ldLocal(X0, dstSlot);
+        asm_.bl("h_rt_arr_push");
+        stLocal(X0, dstSlot);
+        asm_.bind(skip);
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, dstSlot);
+        return;
+    }
+    if (name == "reduce") {
+        need(2);
+        TypePtr U = resultT;
+        int accSlot = allocSlot();
+        evalOwned(e->args[0], U);
+        if (isFloatT(U)) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, accSlot);
+        } else {
+            stLocal(X0, accSlot);
+        }
+        evalExpr(e->args[1]);
+        stLocal(X0, clSlot);
+        std::string loop = newLabel("arr_reduce");
+        std::string done = newLabel("arr_reduce_done");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, idxSlot);
+        emitLoadElem(X0, X1, X2);
+        stLocal(X2, eSlot);
+        emitClosureCallSlot(clSlot, {U, T}, {accSlot, eSlot});
+        if (isFloatT(U)) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, accSlot);
+        } else {
+            stLocal(X0, accSlot);
+        }
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, accSlot);
+        if (isFloatT(U)) asm_.fmovDX(D0, X0);
+        return;
+    }
+    if (name == "any" || name == "all") {
+        need(1);
+        evalExpr(e->args[0]);
+        stLocal(X0, clSlot);
+        std::string loop = newLabel("arr_any");
+        std::string trueL = newLabel("arr_any_true");
+        std::string falseL = newLabel("arr_any_false");
+        std::string done = newLabel("arr_any_done");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        if (name == "any") asm_.bcond(GE, falseL);
+        else asm_.bcond(GE, trueL);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, idxSlot);
+        emitLoadElem(X0, X1, X2);
+        stLocal(X2, eSlot);
+        emitClosureCallSlot(clSlot, {T}, {eSlot});
+        if (name == "any") asm_.cbnz(X0, trueL);
+        else asm_.cbz(X0, falseL);
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+        asm_.bind(trueL);
+        asm_.movz(X0, 1);
+        asm_.b(done);
+        asm_.bind(falseL);
+        asm_.movz(X0, 0);
+        asm_.bind(done);
+        return;
+    }
+    if (name == "find") {
+        need(1);
+        evalExpr(e->args[0]);
+        stLocal(X0, clSlot);
+        int valSlot = allocSlot();
+        std::string loop = newLabel("arr_find");
+        std::string found = newLabel("arr_find_found");
+        std::string notFound = newLabel("arr_find_none");
+        std::string done = newLabel("arr_find_done");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, notFound);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, idxSlot);
+        emitLoadElem(X0, X1, X2);
+        stLocal(X2, eSlot);
+        emitClosureCallSlot(clSlot, {T}, {eSlot});
+        asm_.cbnz(X0, found);
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+        asm_.bind(found);
+        ldLocal(X0, eSlot);
+        if (needsClone(T)) emitCloneValue(T);
+        stLocal(X0, valSlot);
+        emitMakeOptResult(resultT, true, valSlot);
+        asm_.b(done);
+        asm_.bind(notFound);
+        emitMakeOptResult(resultT, false, -1);
+        asm_.bind(done);
+        return;
+    }
+    unsupported(e->loc, "Array method '" + name + "' is not supported by the native backend yet");
+}
+
+void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
+                                    const std::string& name) {
+    TypePtr T = concrete(recvT->args[0]);
+    requireConcrete(T, e->loc, "array element");
+    auto need = [&](size_t n) {
+        if (e->args.size() != n) {
+            unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                    " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    auto evalRecv = [&]() -> int {
+        int s = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, s);
+        return s;
+    };
+    auto evalElemToSlot = [&](const ExprPtr& arg, const TypePtr& et, int slot) {
+        evalOwned(arg, et);
+        if (isFloatT(et)) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, slot);
+        } else {
+            stLocal(X0, slot);
+        }
+    };
+    bool mapRecv = false;
+    int mapSlot = -1, keySlot = -1, addrSlot = -1, directSlot = -1;
+    std::string mapEq;
+    // Prepares a mutable array receiver. Returns a slot holding the current
+    // array pointer. For `map[key].push(...)` style receivers, the mutation is
+    // written back with h_rt_map_set by commitArr().
+    auto beginMut = [&]() -> int {
+        mapRecv = false;
+        mapSlot = keySlot = addrSlot = directSlot = -1;
+        mapEq.clear();
+        if (e->a->kind == Expr::Kind::Ident) {
+            const VarLoc* v = lookupVar(e->a->ref_name.empty() ? e->a->str_value
+                                                               : e->a->ref_name);
+            if (v && !v->isEnv) {
+                directSlot = v->slot;
+                int as = allocSlot();
+                ldLocal(X0, directSlot);
+                stLocal(X0, as);
+                return as;
+            }
+        }
+        if (e->a->kind == Expr::Kind::Index) {
+            TypePtr bt = concrete(e->a->a->type);
+            if (bt && bt->kind == TypeKind::Map) {
+                mapRecv = true;
+                TypePtr kt = concrete(bt->args[0]);
+                mapEq = ensureEqHelper(kt);
+                mapSlot = allocSlot();
+                evalExpr(e->a->a);
+                stLocal(X0, mapSlot);
+                keySlot = allocSlot();
+                evalOwned(e->a->b, kt);
+                if (isFloatT(kt)) {
+                    asm_.fmovXD(X16, D0);
+                    stLocal(X16, keySlot);
+                } else {
+                    stLocal(X0, keySlot);
+                }
+                int as = allocSlot();
+                ldLocal(X0, mapSlot);
+                ldLocal(X1, keySlot);
+                asm_.movAbs(X2, mapEq);
+                asm_.bl("h_rt_map_get");
+                std::string ok = newLabel("mutmap_ok");
+                asm_.cbnz(X1, ok);
+                panicString("key not found");
+                asm_.bind(ok);
+                stLocal(X0, as);
+                return as;
+            }
+        }
+        addrSlot = allocSlot();
+        emitPlaceAddr(e->a);
+        stLocal(X0, addrSlot);
+        int as = allocSlot();
+        ldLocal(X0, addrSlot);
+        asm_.ldr(X0, X0, 0);
+        stLocal(X0, as);
+        return as;
+    };
+    auto commitArr = [&](int arrSlot) {
+        if (mapRecv) {
+            stLocal(X0, arrSlot);
+            ldLocal(X0, mapSlot);
+            ldLocal(X1, keySlot);
+            ldLocal(X2, arrSlot);
+            asm_.movAbs(X3, mapEq);
+            asm_.bl("h_rt_map_set");
+        } else if (directSlot >= 0) {
+            stLocal(X0, directSlot);
+        } else {
+            ldLocal(X1, addrSlot);
+            asm_.str(X0, X1, 0);
+        }
+    };
+    auto loadArrSlot = [&](int arrSlot) {
+        ldLocal(X0, arrSlot);
+    };
+
+    if (name == "len") {
+        need(0);
+        int s = evalRecv();
+        ldLocal(X0, s);
+        asm_.ldr(X0, X0, 0);
+        return;
+    }
+    if (name == "is_empty") {
+        need(0);
+        int s = evalRecv();
+        ldLocal(X0, s);
+        asm_.ldr(X0, X0, 0);
+        asm_.cmpi(X0, 0);
+        asm_.cset(X0, EQ);
+        return;
+    }
+    if (name == "push") {
+        need(1);
+        if (e->a->kind == Expr::Kind::Ident) {
+            const VarLoc* v = lookupVar(e->a->ref_name.empty() ? e->a->str_value
+                                                               : e->a->ref_name);
+            if (v && !v->isEnv) {
+                evalOwned(e->args[0], T);
+                if (isFloatT(T)) {
+                    asm_.fmovXD(X16, D0);
+                    asm_.mov(X1, X16);
+                } else {
+                    asm_.mov(X1, X0);
+                }
+                ldLocal(X0, v->slot);
+                asm_.bl("h_rt_arr_push");
+                stLocal(X0, v->slot);
+                asm_.movz(X0, 0);
+                return;
+            }
+        }
+        int arrSlot = beginMut();
+        evalOwned(e->args[0], T);
+        if (isFloatT(T)) {
+            asm_.fmovXD(X16, D0);
+            asm_.mov(X1, X16);
+        } else {
+            asm_.mov(X1, X0);
+        }
+        loadArrSlot(arrSlot);
+        asm_.bl("h_rt_arr_push");
+        commitArr(arrSlot);
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (name == "pop") {
+        need(0);
+        int arrSlot = beginMut();
+        int valSlot = allocSlot();
+        std::string emptyL = newLabel("pop_empty");
+        std::string doneL = newLabel("pop_done");
+        ldLocal(X1, arrSlot);
+        asm_.ldr(X2, X1, 0);
+        asm_.cbz(X2, emptyL);
+        asm_.subi(X2, X2, 1);
+        asm_.str(X2, X1, 0);
+        ldLocal(X0, arrSlot);
+        asm_.mov(X1, X2);
+        emitLoadElem(X0, X1, X2);
+        stLocal(X2, valSlot);
+        ldLocal(X0, arrSlot);
+        commitArr(arrSlot);
+        emitMakeOptResult(concrete(e->type), true, valSlot);
+        asm_.b(doneL);
+        asm_.bind(emptyL);
+        ldLocal(X0, arrSlot);
+        commitArr(arrSlot);
+        emitMakeOptResult(concrete(e->type), false, -1);
+        asm_.bind(doneL);
+        return;
+    }
+    if (name == "insert") {
+        need(2);
+        int idxSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, idxSlot);
+        int valSlot = allocSlot();
+        evalElemToSlot(e->args[1], T, valSlot);
+        int arrSlot = beginMut();
+        std::string ok0 = newLabel("ins_ok0");
+        ldLocal(X1, idxSlot);
+        asm_.cmpi(X1, 0);
+        asm_.bcond(GE, ok0);
+        panicString("insert index out of bounds");
+        asm_.bind(ok0);
+        std::string ok1 = newLabel("ins_ok1");
+        ldLocal(X1, idxSlot);
+        ldLocal(X0, arrSlot);
+        asm_.ldr(X2, X0, 0);
+        asm_.cmp(X1, X2);
+        asm_.bcond(LE, ok1);
+        panicString("insert index out of bounds");
+        asm_.bind(ok1);
+        // grow by one
+        ldLocal(X0, arrSlot);
+        asm_.movz(X1, 0);
+        asm_.bl("h_rt_arr_push");
+        stLocal(X0, arrSlot);
+        // j = old len = new len - 1
+        int jSlot = allocSlot();
+        ldLocal(X0, arrSlot);
+        asm_.ldr(X1, X0, 0);
+        asm_.subi(X1, X1, 1);
+        stLocal(X1, jSlot);
+        std::string loop = newLabel("ins_shift");
+        std::string done = newLabel("ins_shift_done");
+        asm_.bind(loop);
+        ldLocal(X1, jSlot);
+        ldLocal(X2, idxSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(LE, done);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, jSlot);
+        asm_.subi(X1, X1, 1);
+        emitLoadElem(X0, X1, X2);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, jSlot);
+        emitStoreElem(X0, X1, X2);
+        ldLocal(X1, jSlot);
+        asm_.subi(X1, X1, 1);
+        stLocal(X1, jSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, valSlot);
+        emitStoreElem(X0, X1, X2);
+        ldLocal(X0, arrSlot);
+        commitArr(arrSlot);
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (name == "remove") {
+        need(1);
+        int idxSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, idxSlot);
+        int arrSlot = beginMut();
+        std::string ok0 = newLabel("rm_ok0");
+        ldLocal(X1, idxSlot);
+        asm_.cmpi(X1, 0);
+        asm_.bcond(GE, ok0);
+        panicString("remove index out of bounds");
+        asm_.bind(ok0);
+        std::string ok1 = newLabel("rm_ok1");
+        ldLocal(X1, idxSlot);
+        ldLocal(X0, arrSlot);
+        asm_.ldr(X2, X0, 0);
+        asm_.cmp(X1, X2);
+        asm_.bcond(LT, ok1);
+        panicString("remove index out of bounds");
+        asm_.bind(ok1);
+        int valSlot = allocSlot();
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, idxSlot);
+        emitLoadElem(X0, X1, X2);
+        stLocal(X2, valSlot);
+        int lenSlot = allocSlot();
+        ldLocal(X0, arrSlot);
+        asm_.ldr(X1, X0, 0);
+        stLocal(X1, lenSlot);
+        int jSlot = allocSlot();
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, jSlot);
+        std::string loop = newLabel("rm_shift");
+        std::string done = newLabel("rm_shift_done");
+        asm_.bind(loop);
+        ldLocal(X1, jSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, jSlot);
+        emitLoadElem(X0, X1, X2);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, jSlot);
+        asm_.subi(X1, X1, 1);
+        emitStoreElem(X0, X1, X2);
+        ldLocal(X1, jSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, jSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, lenSlot);
+        asm_.subi(X1, X1, 1);
+        asm_.str(X1, X0, 0);
+        ldLocal(X0, arrSlot);
+        commitArr(arrSlot);
+        ldLocal(X0, valSlot);
+        if (isFloatT(T)) asm_.fmovDX(D0, X0);
+        return;
+    }
+    if (name == "clear") {
+        need(0);
+        int arrSlot = beginMut();
+        ldLocal(X0, arrSlot);
+        asm_.movz(X1, 0);
+        asm_.str(X1, X0, 0);
+        ldLocal(X0, arrSlot);
+        commitArr(arrSlot);
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (name == "reverse") {
+        need(0);
+        int arrSlot = beginMut();
+        int iSlot = allocSlot();
+        int jSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, iSlot);
+        ldLocal(X0, arrSlot);
+        asm_.ldr(X1, X0, 0);
+        asm_.subi(X1, X1, 1);
+        stLocal(X1, jSlot);
+        std::string loop = newLabel("rev_loop");
+        std::string done = newLabel("rev_done");
+        asm_.bind(loop);
+        ldLocal(X1, iSlot);
+        ldLocal(X2, jSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X0, arrSlot);
+        emitLoadElem(X0, X1, X2);
+        ldLocal(X3, arrSlot);
+        ldLocal(X4, jSlot);
+        emitLoadElem(X3, X4, X5);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, iSlot);
+        emitStoreElem(X0, X1, X5);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, jSlot);
+        emitStoreElem(X0, X1, X2);
+        ldLocal(X1, iSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, iSlot);
+        ldLocal(X1, jSlot);
+        asm_.subi(X1, X1, 1);
+        stLocal(X1, jSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, arrSlot);
+        commitArr(arrSlot);
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (name == "sort") {
+        need(0);
+        if (!T || (T->kind != TypeKind::Int && T->kind != TypeKind::Float &&
+                   T->kind != TypeKind::String)) {
+            unsupported(e->loc, "sort() only supports Int, Float, or String elements");
+        }
+        int arrSlot = beginMut();
+        std::string cmp = ensureCmpHelper(T);
+        ldLocal(X0, arrSlot);
+        asm_.movAbs(X1, cmp);
+        asm_.bl("h_rt_arr_sort");
+        ldLocal(X0, arrSlot);
+        commitArr(arrSlot);
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (name == "contains") {
+        need(1);
+        int arrSlot = evalRecv();
+        int argSlot = allocSlot();
+        evalElemToSlot(e->args[0], T, argSlot);
+        std::string eq = ensureEqHelper(T);
+        int idxSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, idxSlot);
+        std::string loop = newLabel("contains_loop");
+        std::string found = newLabel("contains_found");
+        std::string done = newLabel("contains_done");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, arrSlot);
+        asm_.ldr(X2, X2, 0);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X0, arrSlot);
+        emitLoadElem(X0, X1, X0);
+        ldLocal(X1, argSlot);
+        asm_.bl(eq);
+        asm_.cbnz(X0, found);
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+        asm_.bind(found);
+        asm_.movz(X0, 1);
+        std::string out = newLabel("contains_out");
+        asm_.b(out);
+        asm_.bind(done);
+        asm_.movz(X0, 0);
+        asm_.bind(out);
+        return;
+    }
+    if (name == "first" || name == "last") {
+        need(0);
+        int arrSlot = evalRecv();
+        int valSlot = allocSlot();
+        int lenSlot = allocSlot();
+        ldLocal(X0, arrSlot);
+        asm_.ldr(X1, X0, 0);
+        stLocal(X1, lenSlot);
+        std::string emptyL = newLabel("first_empty");
+        std::string doneL = newLabel("first_done");
+        asm_.cbz(X1, emptyL);
+        int idxSlot = allocSlot();
+        if (name == "first") {
+            asm_.movz(X0, 0);
+            stLocal(X0, idxSlot);
+        } else {
+            asm_.subi(X1, X1, 1);
+            stLocal(X1, idxSlot);
+        }
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, idxSlot);
+        emitLoadElem(X0, X1, X2);
+        stLocal(X2, valSlot);
+        if (needsClone(T)) {
+            ldLocal(X0, valSlot);
+            emitCloneValue(T);
+            stLocal(X0, valSlot);
+        }
+        emitMakeOptResult(concrete(e->type), true, valSlot);
+        asm_.b(doneL);
+        asm_.bind(emptyL);
+        emitMakeOptResult(concrete(e->type), false, -1);
+        asm_.bind(doneL);
+        return;
+    }
+    if (name == "slice") {
+        need(2);
+        int arrSlot = evalRecv();
+        int startSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, startSlot);
+        int endSlot = allocSlot();
+        evalExpr(e->args[1]);
+        stLocal(X0, endSlot);
+        // clamp
+        std::string sOk = newLabel("slice_sok");
+        ldLocal(X0, startSlot);
+        asm_.cmpi(X0, 0);
+        asm_.bcond(GE, sOk);
+        asm_.movz(X0, 0);
+        stLocal(X0, startSlot);
+        asm_.bind(sOk);
+        std::string eOk = newLabel("slice_eok");
+        ldLocal(X0, endSlot);
+        asm_.cmpi(X0, 0);
+        asm_.bcond(GE, eOk);
+        asm_.movz(X0, 0);
+        stLocal(X0, endSlot);
+        asm_.bind(eOk);
+        std::string eOk2 = newLabel("slice_eok2");
+        ldLocal(X0, endSlot);
+        ldLocal(X1, arrSlot);
+        asm_.ldr(X2, X1, 0);
+        asm_.cmp(X0, X2);
+        asm_.bcond(LE, eOk2);
+        asm_.mov(X0, X2);
+        stLocal(X0, endSlot);
+        asm_.bind(eOk2);
+        std::string sOk2 = newLabel("slice_sok2");
+        ldLocal(X0, startSlot);
+        ldLocal(X1, endSlot);
+        asm_.cmp(X0, X1);
+        asm_.bcond(LE, sOk2);
+        asm_.mov(X0, X1);
+        stLocal(X0, startSlot);
+        asm_.bind(sOk2);
+        int nSlot = allocSlot();
+        ldLocal(X0, endSlot);
+        ldLocal(X1, startSlot);
+        asm_.sub(X0, X0, X1);
+        stLocal(X0, nSlot);
+        int dstSlot = allocSlot();
+        asm_.bl("h_rt_arr_new");
+        stLocal(X0, dstSlot);
+        ldLocal(X1, dstSlot);
+        ldLocal(X0, nSlot);
+        asm_.str(X0, X1, 0);
+        int idxSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, idxSlot);
+        std::string loop = newLabel("slice_loop");
+        std::string done = newLabel("slice_done");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, nSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X0, arrSlot);
+        ldLocal(X2, startSlot);
+        asm_.add(X1, X1, X2);
+        emitLoadElem(X0, X1, X0);
+        if (needsClone(T)) emitCloneValue(T);
+        ldLocal(X1, dstSlot);
+        ldLocal(X2, idxSlot);
+        emitStoreElem(X1, X2, X0);
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, dstSlot);
+        return;
+    }
+    if (name == "join") {
+        need(1);
+        int arrSlot = evalRecv();
+        int sepSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, sepSlot);
+        int accSlot = allocSlot();
+        loadStringPtr(X0, "");
+        stLocal(X0, accSlot);
+        int lenSlot = allocSlot();
+        ldLocal(X0, arrSlot);
+        asm_.ldr(X1, X0, 0);
+        stLocal(X1, lenSlot);
+        int idxSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, idxSlot);
+        std::string loop = newLabel("join_loop");
+        std::string done = newLabel("join_done");
+        std::string nocomma = newLabel("join_nocomma");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X1, idxSlot);
+        asm_.cbz(X1, nocomma);
+        ldLocal(X0, accSlot);
+        ldLocal(X1, sepSlot);
+        asm_.bl("h_rt_str_concat");
+        stLocal(X0, accSlot);
+        asm_.bind(nocomma);
+        ldLocal(X0, arrSlot);
+        ldLocal(X1, idxSlot);
+        emitLoadElem(X0, X1, X2);
+        asm_.mov(X1, X2);
+        ldLocal(X0, accSlot);
+        asm_.bl("h_rt_str_concat");
+        stLocal(X0, accSlot);
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, accSlot);
+        return;
+    }
+    if (name == "map" || name == "filter" || name == "reduce" || name == "any" ||
+        name == "all" || name == "find") {
+        emitArrayMapFilterReduce(e, recvT, name);
+        return;
+    }
+    unsupported(e->loc, "Array method '" + name + "' is not supported by the native backend yet");
+}
+
+// ---------------------------------------------------------------------------
+// Program entry
+// ---------------------------------------------------------------------------
+
+std::vector<uint8_t> NativeCodegen::generate() {
+    rt_->r = emitNativeRuntime(asm_);
+    emitNativeStrRuntime(asm_);
+    emitNativeFloatRuntime(asm_);
+    emitNativeMapRuntime(asm_);
+    emitNativeIoRuntime(asm_);
+    emitNativeJsonRuntime(asm_);
+    emitNativeTcpRuntime(asm_);
+    emitNativeMathRuntime(asm_);
+    ensureMain();
+    while (!work_.empty()) {
+        auto task = std::move(work_.front());
+        work_.pop_front();
+        task();
+    }
+    emitNativeStart(asm_);
+    auto img = asm_.buildElf("_start");
+    return img.bytes;
+}

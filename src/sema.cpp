@@ -1,0 +1,3933 @@
+#include "sema.hpp"
+
+#include <functional>
+#include <set>
+
+// ---------------------------------------------------------------------------
+// Construction and builtins
+// ---------------------------------------------------------------------------
+
+Sema::Sema(Program& program) : prog_(program) { res_.program = &program; }
+
+void Sema::initBuiltins() {
+    builtin_funcs_ = {
+        "print", "println", "eprintln", "format", "panic", "assert", "len",
+        "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "floor",
+        "ceil", "round", "sin", "cos", "tan", "log", "exp", "args", "env",
+        "read_line", "read_file", "write_file", "exit", "clock",
+        "filled_array", "spawn", "channel",
+        "now_ms", "monotonic_ms", "sleep_ms", "exec",
+        "tcp_listen", "tcp_accept", "tcp_read", "tcp_write", "tcp_close", "tcp_connect",
+        "json_parse", "json_stringify", "json_stringify_pretty", "json_null", "json_bool",
+        "json_int", "json_float", "json_string", "json_array", "json_object",
+    };
+}
+
+[[noreturn]] void Sema::fail(const SourceLoc& loc, const std::string& msg) const {
+    throw CompileError(loc, msg);
+}
+
+static bool checkFormatLiteral(const std::string& fmt, size_t argCount, std::string& err) {
+    size_t placeholders = 0;
+    for (size_t i = 0; i < fmt.size(); ++i) {
+        char c = fmt[i];
+        if (c == '{') {
+            if (i + 1 < fmt.size() && fmt[i + 1] == '{') {
+                ++i;
+            } else if (i + 1 < fmt.size() && fmt[i + 1] == '}') {
+                ++placeholders;
+                ++i;
+            } else {
+                err = "invalid format string: unmatched '{'";
+                return false;
+            }
+        } else if (c == '}') {
+            if (i + 1 < fmt.size() && fmt[i + 1] == '}') {
+                ++i;
+            } else {
+                err = "invalid format string: unmatched '}'";
+                return false;
+            }
+        }
+    }
+    if (placeholders != argCount) {
+        err = "format string expects " + std::to_string(placeholders) + " argument(s), got " +
+              std::to_string(argCount);
+        return false;
+    }
+    return true;
+}
+
+static bool isReservedTypeName(const std::string& name) {
+    static const std::unordered_set<std::string> reserved = {
+        "Int", "Float", "Bool", "String", "Unit", "Never",
+        "Array", "Map", "Option", "Result", "Channel", "JoinHandle", "Json",
+    };
+    return reserved.count(name) != 0;
+}
+
+void Sema::registerBuiltinEnums() {
+    auto makeVariant = [](const std::string& name) {
+        EnumVariant v;
+        v.name = name;
+        return v;
+    };
+
+    auto option = std::make_shared<EnumDecl>();
+    option->name = "Option";
+    option->builtin = true;
+    option->owner_id = freshOwnerId();
+    option->type_param_count = 1;
+    option->type_params.push_back(TypeParamDecl{"T", {}, SourceLoc{}});
+    {
+        auto some = makeVariant("Some");
+        some.resolved_types = {makeTypeParamType(option->owner_id, 0, "T")};
+        option->variants.push_back(some);
+        option->variants.push_back(makeVariant("None"));
+    }
+    res_.option_def = option.get();
+    res_.enums[option->name] = option.get();
+    res_.owned_enums.push_back(option);
+
+    auto result = std::make_shared<EnumDecl>();
+    result->name = "Result";
+    result->builtin = true;
+    result->owner_id = freshOwnerId();
+    result->type_param_count = 2;
+    result->type_params.push_back(TypeParamDecl{"T", {}, SourceLoc{}});
+    result->type_params.push_back(TypeParamDecl{"E", {}, SourceLoc{}});
+    {
+        auto ok = makeVariant("Ok");
+        ok.resolved_types = {makeTypeParamType(result->owner_id, 0, "T")};
+        result->variants.push_back(ok);
+        auto err = makeVariant("Err");
+        err.resolved_types = {makeTypeParamType(result->owner_id, 1, "E")};
+        result->variants.push_back(err);
+    }
+    res_.result_def = result.get();
+    res_.enums[result->name] = result.get();
+    res_.owned_enums.push_back(result);
+}
+
+SemaResult Sema::run() {
+    initBuiltins();
+    registerBuiltinEnums();
+    registerTypes();
+    resolveTypeDefinitions();
+    registerTraits();
+    registerFunctions();
+    registerConsts();
+    registerImpls();
+    checkRecursiveTypes();
+    checkAllConsts();
+    checkAllBodies();
+    return std::move(res_);
+}
+
+// ---------------------------------------------------------------------------
+// Type helpers
+// ---------------------------------------------------------------------------
+
+void Sema::checkTypeArity(const std::string& name, size_t got, size_t want,
+                          const SourceLoc& loc) const {
+    if (got != want) {
+        fail(loc, "type '" + name + "' expects " + std::to_string(want) +
+                      " type argument(s), got " + std::to_string(got));
+    }
+}
+
+bool Sema::isBuiltinEnum(const EnumDecl* edef, const char* name) const {
+    return edef && edef->builtin && edef->name == name;
+}
+
+bool Sema::isOptionType(const TypePtr& tIn) const {
+    TypePtr t = pruneType(tIn);
+    return t && t->kind == TypeKind::Enum && isBuiltinEnum(t->edef, "Option");
+}
+
+bool Sema::isResultType(const TypePtr& tIn) const {
+    TypePtr t = pruneType(tIn);
+    return t && t->kind == TypeKind::Enum && isBuiltinEnum(t->edef, "Result");
+}
+
+TypePtr Sema::enumTypeFromDef(EnumDecl* edef, const std::vector<TypePtr>& args) const {
+    return makeEnumType(edef, args);
+}
+
+bool Sema::isHashableType(const TypePtr& tIn) const {
+    TypePtr t = pruneType(tIn);
+    if (!t) return false;
+    switch (t->kind) {
+        case TypeKind::Int:
+        case TypeKind::Float:
+        case TypeKind::Bool:
+        case TypeKind::String:
+        case TypeKind::TypeParam:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool Sema::isPrintableType(const TypePtr& tIn) const {
+    TypePtr t = pruneType(tIn);
+    if (!t) return false;
+    if (t->kind == TypeKind::Function || t->kind == TypeKind::Range ||
+        t->kind == TypeKind::Never || t->kind == TypeKind::TypeVar ||
+        t->kind == TypeKind::Channel || t->kind == TypeKind::JoinHandle) {
+        return false;
+    }
+    return true;
+}
+
+bool Sema::isEqualityComparable(const TypePtr& tIn) const {
+    std::function<bool(const TypePtr&)> check = [&](const TypePtr& tIn) -> bool {
+        TypePtr t = pruneType(tIn);
+        if (!t) return false;
+        switch (t->kind) {
+            case TypeKind::Int:
+            case TypeKind::Float:
+            case TypeKind::Bool:
+            case TypeKind::String:
+            case TypeKind::Unit:
+            case TypeKind::Json:
+                return true;
+            case TypeKind::Array:
+                return check(t->args[0]);
+            case TypeKind::Map:
+                return check(t->args[0]) && check(t->args[1]);
+            case TypeKind::Struct: {
+                std::unordered_map<long long, TypePtr> subst;
+                for (size_t i = 0; i < t->args.size(); ++i) {
+                    subst[typeParamKey(t->sdef->owner_id, static_cast<int>(i))] = t->args[i];
+                }
+                for (auto& ft : t->sdef->resolved_field_types) {
+                    if (!check(substituteType(ft, subst))) return false;
+                }
+                return true;
+            }
+            case TypeKind::Enum: {
+                std::unordered_map<long long, TypePtr> subst;
+                for (size_t i = 0; i < t->args.size(); ++i) {
+                    subst[typeParamKey(t->edef->owner_id, static_cast<int>(i))] = t->args[i];
+                }
+                for (auto& v : t->edef->variants) {
+                    for (auto& ft : v.resolved_types) {
+                        if (!check(substituteType(ft, subst))) return false;
+                    }
+                }
+                return true;
+            }
+            case TypeKind::TypeParam:
+                return false;
+            default:
+                return false;
+        }
+    };
+    return check(tIn);
+}
+
+bool Sema::isOrderable(const TypePtr& tIn) const {
+    TypePtr t = pruneType(tIn);
+    if (!t) return false;
+    return t->kind == TypeKind::Int || t->kind == TypeKind::Float ||
+           t->kind == TypeKind::String;
+}
+
+// ---------------------------------------------------------------------------
+// Type resolution
+// ---------------------------------------------------------------------------
+
+TypePtr Sema::resolveAlias(const std::string& name, const SourceLoc& loc) {
+    auto it = alias_decls_.find(name);
+    if (it == alias_decls_.end()) return nullptr;
+    TypeAliasDecl* d = it->second;
+    int& state = alias_state_[name];
+    if (state == 2) return res_.aliases[name];
+    if (state == 1) fail(loc, "recursive type alias involving '" + name + "'");
+    state = 1;
+    std::unordered_map<std::string, TypePtr> empty;
+    TypePtr t = resolveTypeExpr(d->target, empty, false);
+    d->resolved_type = t;
+    res_.aliases[name] = t;
+    state = 2;
+    return t;
+}
+
+TypePtr Sema::resolveTypeName(const std::string& name, const SourceLoc& loc,
+                              const std::unordered_map<std::string, TypePtr>& tparams,
+                              bool allow_never) {
+    auto pit = tparams.find(name);
+    if (pit != tparams.end()) return pit->second;
+    if (name == "Int") return makePrimType(TypeKind::Int);
+    if (name == "Float") return makePrimType(TypeKind::Float);
+    if (name == "Bool") return makePrimType(TypeKind::Bool);
+    if (name == "String") return makePrimType(TypeKind::String);
+    if (name == "Json") return makePrimType(TypeKind::Json);
+    if (name == "Unit") return makePrimType(TypeKind::Unit);
+    if (name == "Never") {
+        if (!allow_never) fail(loc, "type 'Never' is only allowed as a return type");
+        return makePrimType(TypeKind::Never);
+    }
+    auto sit = res_.structs.find(name);
+    if (sit != res_.structs.end()) return makeStructType(sit->second, {});
+    auto eit = res_.enums.find(name);
+    if (eit != res_.enums.end()) return makeEnumType(eit->second, {});
+    if (alias_decls_.count(name)) return resolveAlias(name, loc);
+    fail(loc, "unknown type '" + name + "'");
+}
+
+TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
+                              const std::unordered_map<std::string, TypePtr>& tparams,
+                              bool allow_never) {
+    if (!te) return makePrimType(TypeKind::Unit);
+    if (te->kind == TypeExpr::Kind::Function) {
+        std::vector<TypePtr> ps;
+        for (auto& p : te->params) ps.push_back(resolveTypeExpr(p, tparams, false));
+        TypePtr r = resolveTypeExpr(te->ret, tparams, true);
+        return makeFunctionType(ps, r);
+    }
+    const std::string& name = te->name;
+    auto pit = tparams.find(name);
+    if (pit != tparams.end()) {
+        if (!te->args.empty()) fail(te->loc, "type parameter '" + name + "' cannot take type arguments");
+        return pit->second;
+    }
+    if (name == "Array") {
+        if (te->args.size() != 1) {
+            fail(te->loc, "type 'Array' expects 1 type argument, got " +
+                              std::to_string(te->args.size()));
+        }
+        return makeArrayType(resolveTypeExpr(te->args[0], tparams, false));
+    }
+    if (name == "Channel") {
+        if (te->args.size() != 1) {
+            fail(te->loc, "type 'Channel' expects 1 type argument, got " +
+                              std::to_string(te->args.size()));
+        }
+        return makeChannelType(resolveTypeExpr(te->args[0], tparams, false));
+    }
+    if (name == "JoinHandle") {
+        if (!te->args.empty()) fail(te->loc, "type 'JoinHandle' takes no type arguments");
+        return makeJoinHandleType();
+    }
+    if (name == "Map") {
+        if (te->args.size() != 2) {
+            fail(te->loc, "type 'Map' expects 2 type arguments, got " +
+                              std::to_string(te->args.size()));
+        }
+        TypePtr k = resolveTypeExpr(te->args[0], tparams, false);
+        TypePtr v = resolveTypeExpr(te->args[1], tparams, false);
+        if (!isHashableType(k)) {
+            fail(te->loc, "map key type must be Int, Float, Bool, or String (got " +
+                              typeToString(k) + ")");
+        }
+        return makeMapType(k, v);
+    }
+    if (name == "Int" || name == "Float" || name == "Bool" || name == "String" ||
+        name == "Unit" || name == "Never" || name == "Json") {
+        if (!te->args.empty()) fail(te->loc, "type '" + name + "' takes no type arguments");
+        return resolveTypeName(name, te->loc, tparams, allow_never);
+    }
+    auto sit = res_.structs.find(name);
+    if (sit != res_.structs.end()) {
+        checkTypeArity(name, te->args.size(), sit->second->type_params.size(), te->loc);
+        std::vector<TypePtr> args;
+        for (auto& a : te->args) args.push_back(resolveTypeExpr(a, tparams, false));
+        return makeStructType(sit->second, args);
+    }
+    auto eit = res_.enums.find(name);
+    if (eit != res_.enums.end()) {
+        checkTypeArity(name, te->args.size(), eit->second->type_params.size(), te->loc);
+        std::vector<TypePtr> args;
+        for (auto& a : te->args) args.push_back(resolveTypeExpr(a, tparams, false));
+        return makeEnumType(eit->second, args);
+    }
+    if (alias_decls_.count(name)) {
+        if (!te->args.empty()) fail(te->loc, "type alias '" + name + "' cannot take type arguments");
+        return resolveAlias(name, te->loc);
+    }
+    fail(te->loc, "unknown type '" + name + "'");
+}
+
+// ---------------------------------------------------------------------------
+// Type relations
+// ---------------------------------------------------------------------------
+
+static bool typeVarOccurs(int id, const TypePtr& tIn) {
+    TypePtr t = pruneType(tIn);
+    if (!t) return false;
+    if (t->kind == TypeKind::TypeVar) return t->var_id == id;
+    for (auto& a : t->args) if (typeVarOccurs(id, a)) return true;
+    if (t->kind == TypeKind::Function && typeVarOccurs(id, t->ret)) return true;
+    return false;
+}
+
+bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
+    TypePtr a = pruneType(aIn);
+    TypePtr b = pruneType(bIn);
+    if (!a || !b) return false;
+    if (a == b) return true;
+    if (a->kind == TypeKind::TypeVar) {
+        if (b->kind == TypeKind::TypeVar && a->var_id == b->var_id) return true;
+        if (typeVarOccurs(a->var_id, b)) return false;
+        a->var->binding = b;
+        return true;
+    }
+    if (b->kind == TypeKind::TypeVar) {
+        if (typeVarOccurs(b->var_id, a)) return false;
+        b->var->binding = a;
+        return true;
+    }
+    if (a->kind != b->kind) return false;
+    switch (a->kind) {
+        case TypeKind::Int:
+        case TypeKind::Float:
+        case TypeKind::Bool:
+        case TypeKind::String:
+        case TypeKind::Unit:
+        case TypeKind::Never:
+        case TypeKind::Json:
+        case TypeKind::Range:
+            return true;
+        case TypeKind::Struct:
+            if (a->sdef != b->sdef) return false;
+            break;
+        case TypeKind::Enum:
+            if (a->edef != b->edef) return false;
+            break;
+        case TypeKind::TypeParam:
+            return a->owner_id == b->owner_id && a->index == b->index;
+        case TypeKind::Array:
+            if (a->args.size() != 1 || b->args.size() != 1) return false;
+            return unify(a->args[0], b->args[0]);
+        case TypeKind::Channel:
+            if (a->args.size() != 1 || b->args.size() != 1) return false;
+            return unify(a->args[0], b->args[0]);
+        case TypeKind::JoinHandle:
+            return true;
+        case TypeKind::Map:
+            if (a->args.size() != 2 || b->args.size() != 2) return false;
+            return unify(a->args[0], b->args[0]) && unify(a->args[1], b->args[1]);
+        case TypeKind::Function: {
+            if (a->args.size() != b->args.size()) return false;
+            for (size_t i = 0; i < a->args.size(); ++i) {
+                if (!unify(a->args[i], b->args[i])) return false;
+            }
+            return unify(a->ret, b->ret);
+        }
+        case TypeKind::TypeVar:
+            return false;
+    }
+    if (a->kind == TypeKind::Struct || a->kind == TypeKind::Enum) {
+        if (a->args.size() != b->args.size()) return false;
+        for (size_t i = 0; i < a->args.size(); ++i) {
+            if (!unify(a->args[i], b->args[i])) return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+void Sema::requireAssignable(const TypePtr& expectedIn, const TypePtr& actualIn,
+                             const SourceLoc& loc, const std::string& what) {
+    TypePtr expected = pruneType(expectedIn);
+    TypePtr actual = pruneType(actualIn);
+    if (actual && actual->kind == TypeKind::Never) return;
+    if (!unify(expected, actual)) {
+        fail(loc, "type mismatch" + (what.empty() ? "" : " in " + what) +
+                      ": expected " + typeToString(expected) + ", found " +
+                      typeToString(actual));
+    }
+}
+
+TypePtr Sema::joinTypes(const TypePtr& aIn, const TypePtr& bIn, const SourceLoc& loc) {
+    TypePtr a = pruneType(aIn);
+    TypePtr b = pruneType(bIn);
+    if (a->kind == TypeKind::Never) return b;
+    if (b->kind == TypeKind::Never) return a;
+    if (!unify(a, b)) {
+        fail(loc, "incompatible branch types: " + typeToString(a) + " and " +
+                      typeToString(b));
+    }
+    return pruneType(a);
+}
+
+void Sema::requireResolved(const TypePtr& t, const SourceLoc& loc,
+                           const std::string& context) {
+    if (containsUnboundTypeVar(t)) {
+        fail(loc, "cannot infer type" + (context.empty() ? "" : " for " + context));
+    }
+}
+
+bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
+                            std::unordered_map<long long, TypePtr>& binds) {
+    TypePtr pattern = pruneType(patternIn);
+    TypePtr concrete = pruneType(concreteIn);
+    if (!pattern || !concrete) return false;
+    if (pattern->kind == TypeKind::TypeParam) {
+        long long key = typeParamKey(pattern->owner_id, pattern->index);
+        auto it = binds.find(key);
+        if (it != binds.end()) return unify(it->second, concrete);
+        binds[key] = concrete;
+        return true;
+    }
+    if (pattern->kind == TypeKind::TypeVar) return unify(pattern, concrete);
+    if (pattern->kind != concrete->kind) return false;
+    switch (pattern->kind) {
+        case TypeKind::Struct:
+            if (pattern->sdef != concrete->sdef) return false;
+            break;
+        case TypeKind::Enum:
+            if (pattern->edef != concrete->edef) return false;
+            break;
+        case TypeKind::Array:
+        case TypeKind::Map:
+        case TypeKind::Channel:
+        case TypeKind::Function:
+            break;
+        case TypeKind::TypeParam:
+            return false;
+        default:
+            return true;
+    }
+    if (pattern->args.size() != concrete->args.size()) return false;
+    for (size_t i = 0; i < pattern->args.size(); ++i) {
+        if (!matchTypePattern(pattern->args[i], concrete->args[i], binds)) return false;
+    }
+    if (pattern->kind == TypeKind::Function) {
+        return matchTypePattern(pattern->ret, concrete->ret, binds);
+    }
+    return true;
+}
+
+bool Sema::typeImplementsTrait(const TypePtr& concreteIn, TraitDecl* trait) {
+    TypePtr concrete = pruneType(concreteIn);
+    if (!concrete) return false;
+    if (concrete->kind == TypeKind::TypeParam) {
+        for (TraitDecl* b : concrete->bounds) {
+            if (b == trait) return true;
+        }
+        return false;
+    }
+    for (ImplInfo* impl : res_.trait_impls) {
+        if (impl->trait != trait) continue;
+        std::unordered_map<long long, TypePtr> binds;
+        if (!matchTypePattern(impl->target, concrete, binds)) continue;
+        bool boundsOk = true;
+        for (auto& tp : impl->type_params) {
+            auto bit = binds.find(typeParamKey(tp->owner_id, tp->index));
+            if (bit == binds.end()) continue;
+            TypePtr actual = pruneType(bit->second);
+            for (TraitDecl* bound : tp->bounds) {
+                if (!typeImplementsTrait(actual, bound)) {
+                    boundsOk = false;
+                    break;
+                }
+            }
+            if (!boundsOk) break;
+        }
+        if (boundsOk) return true;
+    }
+    return false;
+}
+
+void Sema::checkTraitBounds(const std::vector<TypePtr>& typeParams,
+                            const std::vector<TypePtr>& typeArgs,
+                            const SourceLoc& loc) {
+    for (size_t i = 0; i < typeParams.size() && i < typeArgs.size(); ++i) {
+        TypePtr tp = pruneType(typeParams[i]);
+        TypePtr actual = pruneType(typeArgs[i]);
+        if (actual->kind == TypeKind::TypeVar) {
+            fail(loc, "cannot infer type parameter '" + tp->name + "'");
+        }
+        for (TraitDecl* trait : tp->bounds) {
+            if (!typeImplementsTrait(actual, trait)) {
+                fail(loc, "type '" + typeToString(actual) + "' does not implement trait '" +
+                              (trait ? trait->name : std::string("?")) + "' required by '" +
+                              tp->name + "'");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registration
+// ---------------------------------------------------------------------------
+
+void Sema::registerTypes() {
+    for (auto& sp : prog_.structs) {
+        StructDecl* d = sp.get();
+        if (isReservedTypeName(d->name)) {
+            fail(d->loc, "type name '" + d->name + "' is reserved");
+        }
+        if (res_.structs.count(d->name) || res_.enums.count(d->name) ||
+            alias_decls_.count(d->name) || res_.traits.count(d->name)) {
+            fail(d->loc, "duplicate type name '" + d->name + "'");
+        }
+        std::unordered_set<std::string> tpNames;
+        for (auto& tp : d->type_params) {
+            if (isReservedTypeName(tp.name)) {
+                fail(tp.loc, "type parameter name '" + tp.name + "' is reserved");
+            }
+            if (!tp.bounds.empty()) {
+                fail(tp.loc, "trait bounds on struct type parameters are not supported yet");
+            }
+            if (!tpNames.insert(tp.name).second) {
+                fail(tp.loc, "duplicate type parameter '" + tp.name + "'");
+            }
+        }
+        d->owner_id = freshOwnerId();
+        d->type_param_count = static_cast<int>(d->type_params.size());
+        res_.structs[d->name] = d;
+    }
+    for (auto& ep : prog_.enums) {
+        EnumDecl* d = ep.get();
+        if (isReservedTypeName(d->name)) {
+            fail(d->loc, "type name '" + d->name + "' is reserved");
+        }
+        if (res_.structs.count(d->name) || res_.enums.count(d->name) ||
+            alias_decls_.count(d->name) || res_.traits.count(d->name)) {
+            fail(d->loc, "duplicate type name '" + d->name + "'");
+        }
+        if (d->variants.empty()) fail(d->loc, "enum '" + d->name + "' must have at least one variant");
+        std::unordered_set<std::string> tpNames;
+        for (auto& tp : d->type_params) {
+            if (isReservedTypeName(tp.name)) {
+                fail(tp.loc, "type parameter name '" + tp.name + "' is reserved");
+            }
+            if (!tp.bounds.empty()) {
+                fail(tp.loc, "trait bounds on enum type parameters are not supported yet");
+            }
+            if (!tpNames.insert(tp.name).second) {
+                fail(tp.loc, "duplicate type parameter '" + tp.name + "'");
+            }
+        }
+        std::unordered_set<std::string> variantNames;
+        for (auto& v : d->variants) {
+            if (!variantNames.insert(v.name).second) {
+                fail(v.loc, "duplicate enum variant '" + v.name + "'");
+            }
+        }
+        d->owner_id = freshOwnerId();
+        d->type_param_count = static_cast<int>(d->type_params.size());
+        res_.enums[d->name] = d;
+    }
+    for (auto& ap : prog_.aliases) {
+        TypeAliasDecl* d = ap.get();
+        if (isReservedTypeName(d->name)) {
+            fail(d->loc, "type alias name '" + d->name + "' is reserved");
+        }
+        if (res_.structs.count(d->name) || res_.enums.count(d->name) ||
+            alias_decls_.count(d->name) || res_.traits.count(d->name)) {
+            fail(d->loc, "duplicate type name '" + d->name + "'");
+        }
+        alias_decls_[d->name] = d;
+        alias_state_[d->name] = 0;
+    }
+}
+
+void Sema::registerAliases() {
+    // Aliases are resolved lazily by resolveAlias.
+}
+
+void Sema::resolveStructFields(StructDecl* d) {
+    std::unordered_map<std::string, TypePtr> scope;
+    for (size_t i = 0; i < d->type_params.size(); ++i) {
+        scope[d->type_params[i].name] = makeTypeParamType(d->owner_id, static_cast<int>(i),
+                                                          d->type_params[i].name);
+    }
+    std::unordered_set<std::string> names;
+    for (auto& f : d->fields) {
+        if (!names.insert(f.name).second) {
+            fail(f.loc, "duplicate field '" + f.name + "' in struct '" + d->name + "'");
+        }
+        d->resolved_field_types.push_back(resolveTypeExpr(f.type, scope, false));
+    }
+}
+
+void Sema::resolveEnumFields(EnumDecl* d) {
+    std::unordered_map<std::string, TypePtr> scope;
+    for (size_t i = 0; i < d->type_params.size(); ++i) {
+        scope[d->type_params[i].name] = makeTypeParamType(d->owner_id, static_cast<int>(i),
+                                                          d->type_params[i].name);
+    }
+    for (auto& v : d->variants) {
+        for (auto& ft : v.field_types) {
+            v.resolved_types.push_back(resolveTypeExpr(ft, scope, false));
+        }
+    }
+}
+
+void Sema::resolveTypeDefinitions() {
+    for (auto& sp : prog_.structs) resolveStructFields(sp.get());
+    for (auto& ep : prog_.enums) resolveEnumFields(ep.get());
+    // Resolve every alias eagerly so recursive aliases are diagnosed even when
+    // they are never referenced.
+    for (auto& ap : prog_.aliases) resolveAlias(ap->name, ap->loc);
+}
+
+void Sema::checkRecursiveTypes() {
+    // Collect all type definitions that participate in value containment.
+    std::unordered_map<void*, int> state;
+    std::function<void(void*, std::vector<void*>&)> visit;
+    std::function<void(const TypePtr&, std::vector<void*>&)> collect;
+
+    collect = [&](const TypePtr& tIn, std::vector<void*>& out) {
+        TypePtr t = pruneType(tIn);
+        if (!t) return;
+        if (t->kind == TypeKind::Struct) {
+            if (t->sdef) out.push_back(t->sdef);
+        } else if (t->kind == TypeKind::Enum) {
+            if (t->edef && !t->edef->builtin) out.push_back(t->edef);
+        }
+        for (auto& a : t->args) collect(a, out);
+        if (t->kind == TypeKind::Function) collect(t->ret, out);
+    };
+
+    visit = [&](void* node, std::vector<void*>& stack) {
+        int& st = state[node];
+        if (st == 1) {
+            SourceLoc loc;
+            for (auto& sp : prog_.structs) if ((void*)sp.get() == node) loc = sp->loc;
+            for (auto& ep : prog_.enums) if ((void*)ep.get() == node) loc = ep->loc;
+            fail(loc, "recursive value type is not supported (use a non-recursive layout)");
+        }
+        if (st == 2) return;
+        st = 1;
+        std::vector<void*> deps;
+        for (auto& sp : prog_.structs) {
+            if ((void*)sp.get() == node) {
+                for (auto& ft : sp->resolved_field_types) collect(ft, deps);
+            }
+        }
+        for (auto& ep : prog_.enums) {
+            if ((void*)ep.get() == node) {
+                for (auto& v : ep->variants)
+                    for (auto& ft : v.resolved_types) collect(ft, deps);
+            }
+        }
+        for (void* d : deps) {
+            if (state[d] == 1) {
+                SourceLoc loc;
+                for (auto& sp : prog_.structs) if ((void*)sp.get() == node) loc = sp->loc;
+                for (auto& ep : prog_.enums) if ((void*)ep.get() == node) loc = ep->loc;
+                fail(loc, "recursive value type is not supported (use a non-recursive layout)");
+            }
+            if (state[d] == 0) visit(d, stack);
+        }
+        st = 2;
+        stack.push_back(node);
+    };
+
+    std::vector<void*> order;
+    for (auto& sp : prog_.structs) if (!state[(void*)sp.get()]) visit(sp.get(), order);
+    for (auto& ep : prog_.enums) if (!state[(void*)ep.get()]) visit(ep.get(), order);
+}
+
+void Sema::registerTraits() {
+    for (auto& tp : prog_.traits) {
+        TraitDecl* t = tp.get();
+        if (isReservedTypeName(t->name)) {
+            fail(t->loc, "trait name '" + t->name + "' is reserved");
+        }
+        if (res_.structs.count(t->name) || res_.enums.count(t->name) ||
+            alias_decls_.count(t->name) || res_.traits.count(t->name)) {
+            fail(t->loc, "duplicate type name '" + t->name + "'");
+        }
+        t->owner_id = freshOwnerId();
+        TypePtr selfType = makeTypeParamType(t->owner_id, 0, "Self");
+        std::unordered_map<std::string, TypePtr> tscope;
+        tscope["Self"] = selfType;
+        std::unordered_set<std::string> methodNames;
+        for (auto& mp : t->methods) {
+            FnDecl* m = mp.get();
+            if (!methodNames.insert(m->name).second) {
+                fail(m->loc, "duplicate method '" + m->name + "' in trait '" + t->name + "'");
+            }
+            if (!m->type_params.empty()) {
+                fail(m->loc, "generic trait methods are not supported yet");
+            }
+            if (m->params.empty() || !m->params[0].is_self) {
+                fail(m->loc, "trait method '" + m->name + "' must take self as its first parameter");
+            }
+            std::unordered_set<std::string> paramNames;
+            std::vector<TypePtr> pts;
+            for (size_t i = 0; i < m->params.size(); ++i) {
+                const Param& p = m->params[i];
+                if (i == 0) {
+                    if (!p.is_self) fail(p.loc, "expected self as first parameter");
+                    pts.push_back(selfType);
+                } else {
+                    if (p.is_self) fail(p.loc, "self must be the first parameter");
+                    if (!p.type) fail(p.loc, "parameter '" + p.name + "' needs a type annotation");
+                    pts.push_back(resolveTypeExpr(p.type, tscope, false));
+                }
+                if (!paramNames.insert(p.name).second) {
+                    fail(p.loc, "duplicate parameter '" + p.name + "'");
+                }
+            }
+            m->resolved_params = pts;
+            m->resolved_ret = m->ret_type ? resolveTypeExpr(m->ret_type, tscope, true)
+                                          : makePrimType(TypeKind::Unit);
+            m->is_method = true;
+            m->is_self_method = true;
+            m->owner_id = t->owner_id;
+            m->type_param_count = 0;
+        }
+        res_.traits[t->name] = t;
+    }
+}
+
+void Sema::resolveFunctionSignature(FnDecl* fn, const std::string& what) {
+    std::unordered_map<std::string, TypePtr> scope;
+    std::unordered_set<std::string> tpNames;
+    for (size_t i = 0; i < fn->type_params.size(); ++i) {
+        const TypeParamDecl& tp = fn->type_params[i];
+        if (isReservedTypeName(tp.name)) {
+            fail(tp.loc, "type parameter name '" + tp.name + "' is reserved");
+        }
+        if (!tpNames.insert(tp.name).second) {
+            fail(tp.loc, "duplicate type parameter '" + tp.name + "'");
+        }
+        TypePtr pt = makeTypeParamType(fn->owner_id, static_cast<int>(i), tp.name);
+        for (const std::string& b : tp.bounds) {
+            auto it = res_.traits.find(b);
+            if (it == res_.traits.end()) fail(tp.loc, "unknown trait '" + b + "'");
+            pt->bounds.push_back(it->second);
+        }
+        fn->resolved_type_params.push_back(pt);
+        scope[tp.name] = pt;
+    }
+    std::unordered_set<std::string> paramNames;
+    for (const Param& p : fn->params) {
+        if (p.is_self) fail(p.loc, "self is only allowed in methods");
+        if (!p.type) fail(p.loc, "parameter '" + p.name + "' needs a type annotation");
+        if (!paramNames.insert(p.name).second) {
+            fail(p.loc, "duplicate parameter '" + p.name + "'");
+        }
+        fn->resolved_params.push_back(resolveTypeExpr(p.type, scope, false));
+    }
+    fn->resolved_ret = fn->ret_type ? resolveTypeExpr(fn->ret_type, scope, true)
+                                    : makePrimType(TypeKind::Unit);
+    fn->type_param_count = static_cast<int>(fn->type_params.size());
+    if (fn->name == "main") {
+        if (!fn->params.empty()) fail(fn->loc, "main() cannot take parameters");
+        if (!fn->type_params.empty()) fail(fn->loc, "main() cannot be generic");
+        TypePtr r = pruneType(fn->resolved_ret);
+        if (r->kind != TypeKind::Unit && r->kind != TypeKind::Int) {
+            fail(fn->loc, "main() must return Unit or Int");
+        }
+    }
+    (void)what;
+}
+
+void Sema::registerFunctions() {
+    for (auto& fp : prog_.functions) {
+        FnDecl* fn = fp.get();
+        if ((builtin_funcs_.count(fn->name) && !fn->is_extern) || fn->name == "PI") {
+            fail(fn->loc, "cannot redefine builtin '" + fn->name + "'");
+        }
+        if (res_.functions.count(fn->name)) {
+            fail(fn->loc, "duplicate function '" + fn->name + "'");
+        }
+        fn->owner_id = freshOwnerId();
+        resolveFunctionSignature(fn, "function '" + fn->name + "'");
+        if (fn->is_extern) {
+            if (fn->name == "main") fail(fn->loc, "main() cannot be declared extern");
+            if (!fn->type_params.empty()) fail(fn->loc, "extern functions cannot be generic");
+            for (auto& pt : fn->resolved_params) {
+                TypePtr t = pruneType(pt);
+                if (t->kind != TypeKind::Int && t->kind != TypeKind::Float &&
+                    t->kind != TypeKind::Bool && t->kind != TypeKind::String) {
+                    fail(fn->loc, "type '" + typeToString(t) +
+                                      "' is not supported in extern function parameters "
+                                      "(supported: Int, Float, Bool, String)");
+                }
+            }
+            TypePtr rt = pruneType(fn->resolved_ret);
+            if (rt->kind != TypeKind::Int && rt->kind != TypeKind::Float &&
+                rt->kind != TypeKind::Bool && rt->kind != TypeKind::String &&
+                rt->kind != TypeKind::Unit) {
+                fail(fn->loc, "type '" + typeToString(rt) +
+                                  "' is not supported as an extern function return type "
+                                  "(supported: Int, Float, Bool, String, Unit)");
+            }
+        }
+        res_.functions[fn->name] = fn;
+        res_.top_functions.push_back(fn);
+    }
+}
+
+void Sema::registerConsts() {
+    for (auto& cp : prog_.consts) {
+        ConstDecl* c = cp.get();
+        if (builtin_funcs_.count(c->name) || c->name == "PI") {
+            fail(c->loc, "cannot redefine builtin '" + c->name + "'");
+        }
+        if (res_.functions.count(c->name) || res_.consts.count(c->name)) {
+            fail(c->loc, "duplicate value name '" + c->name + "'");
+        }
+        if (c->type_ann) {
+            std::unordered_map<std::string, TypePtr> empty;
+            c->resolved_type = resolveTypeExpr(c->type_ann, empty, false);
+        }
+        res_.consts[c->name] = c;
+        const_state_[c] = 0;
+    }
+}
+
+void Sema::registerImpls() {
+    for (auto& ip : prog_.impls) {
+        ImplDecl* d = ip.get();
+        auto info = std::make_unique<ImplInfo>();
+        info->decl = d;
+        info->owner_id = freshOwnerId();
+        info->type_param_count = static_cast<int>(d->type_params.size());
+
+        std::unordered_map<std::string, TypePtr> tscope;
+        std::unordered_set<std::string> tpNames;
+        for (size_t i = 0; i < d->type_params.size(); ++i) {
+            const TypeParamDecl& tp = d->type_params[i];
+            if (isReservedTypeName(tp.name)) {
+                fail(tp.loc, "type parameter name '" + tp.name + "' is reserved");
+            }
+            if (!tpNames.insert(tp.name).second) {
+                fail(tp.loc, "duplicate type parameter '" + tp.name + "'");
+            }
+            TypePtr pt = makeTypeParamType(info->owner_id, static_cast<int>(i), tp.name);
+            for (const std::string& b : tp.bounds) {
+                auto it = res_.traits.find(b);
+                if (it == res_.traits.end()) fail(tp.loc, "unknown trait '" + b + "'");
+                pt->bounds.push_back(it->second);
+            }
+            info->type_params.push_back(pt);
+            tscope[tp.name] = pt;
+        }
+
+        TypePtr target = resolveTypeExpr(d->target, tscope, false);
+        info->target = target;
+        if (target->kind == TypeKind::Struct) info->sdef = target->sdef;
+        else if (target->kind == TypeKind::Enum) info->edef = target->edef;
+
+        if (!d->trait_name.empty()) {
+            auto tit = res_.traits.find(d->trait_name);
+            if (tit == res_.traits.end()) fail(d->loc, "unknown trait '" + d->trait_name + "'");
+            info->is_trait = true;
+            info->trait = tit->second;
+            bool supported = false;
+            if (info->sdef) supported = true;
+            if (info->edef) {
+                if (info->edef->builtin) {
+                    fail(d->loc, "cannot implement traits for builtin type '" + info->edef->name + "'");
+                }
+                supported = true;
+            }
+            if (!info->sdef && !info->edef) {
+                TypePtr t = pruneType(target);
+                if (t->kind == TypeKind::Int || t->kind == TypeKind::Float ||
+                    t->kind == TypeKind::Bool || t->kind == TypeKind::String) {
+                    supported = true;
+                }
+            }
+            if (!supported) {
+                fail(d->loc, "trait impl target must be a struct, enum, or primitive type");
+            }
+            for (ImplInfo* existing : res_.trait_impls) {
+                if (existing->trait != info->trait) continue;
+                if (existing->sdef && info->sdef && existing->sdef == info->sdef) {
+                    fail(d->loc, "trait '" + d->trait_name + "' is already implemented for '" +
+                                     info->sdef->name + "'");
+                }
+                if (existing->edef && info->edef && existing->edef == info->edef) {
+                    fail(d->loc, "trait '" + d->trait_name + "' is already implemented for '" +
+                                     info->edef->name + "'");
+                }
+                if (!existing->sdef && !existing->edef && !info->sdef && !info->edef &&
+                    existing->target->kind == target->kind) {
+                    fail(d->loc, "trait '" + d->trait_name + "' is already implemented for this type");
+                }
+            }
+        } else {
+            if (!info->sdef && !info->edef) {
+                fail(d->loc, "inherent impl target must be a struct or enum type");
+            }
+            if (info->edef && info->edef->builtin) {
+                fail(d->loc, "cannot add inherent methods to builtin type '" + info->edef->name + "'");
+            }
+        }
+
+        // Every impl type parameter must occur in the target type.
+        std::function<bool(const TypePtr&, int, int)> usesParam;
+        usesParam = [&](const TypePtr& tIn, int owner, int index) -> bool {
+            TypePtr t = pruneType(tIn);
+            if (!t) return false;
+            if (t->kind == TypeKind::TypeParam) return t->owner_id == owner && t->index == index;
+            for (auto& a : t->args) if (usesParam(a, owner, index)) return true;
+            if (t->kind == TypeKind::Function && usesParam(t->ret, owner, index)) return true;
+            return false;
+        };
+        for (size_t i = 0; i < info->type_params.size(); ++i) {
+            if (!usesParam(target, info->owner_id, static_cast<int>(i))) {
+                fail(d->type_params[i].loc,
+                     "impl type parameter '" + d->type_params[i].name +
+                         "' is not used in the impl target type");
+            }
+        }
+
+        // Collect existing inherent methods for duplicate checking.
+        std::vector<ImplInfo*> existingInherent;
+        if (info->sdef) {
+            auto it = res_.struct_impls.find(info->sdef);
+            if (it != res_.struct_impls.end()) existingInherent = it->second;
+        } else if (info->edef) {
+            auto it = res_.enum_impls.find(info->edef);
+            if (it != res_.enum_impls.end()) existingInherent = it->second;
+        }
+
+        auto methodExists = [&](const std::string& name) -> bool {
+            for (ImplInfo* e : existingInherent) {
+                if (e->method_index.count(name)) return true;
+            }
+            for (auto& m : info->methods) if (m.name == name) return true;
+            return false;
+        };
+
+        info->methods.reserve(d->methods.size());
+        for (auto& mp : d->methods) {
+            FnDecl* m = mp.get();
+            if (info->is_trait && !m->type_params.empty()) {
+                fail(m->loc, "generic methods are not supported in trait impls yet");
+            }
+            MethodInfo mi;
+            mi.decl = m;
+            mi.name = m->name;
+            mi.trait = info->is_trait ? info->trait : nullptr;
+            mi.is_trait_method = info->is_trait;
+            std::unordered_map<std::string, TypePtr> mscope = tscope;
+            std::unordered_set<std::string> mtypeNames;
+            for (auto& tp : d->type_params) mtypeNames.insert(tp.name);
+            for (size_t ti = 0; ti < m->type_params.size(); ++ti) {
+                const TypeParamDecl& tp = m->type_params[ti];
+                if (isReservedTypeName(tp.name)) {
+                    fail(tp.loc, "type parameter name '" + tp.name + "' is reserved");
+                }
+                if (!mtypeNames.insert(tp.name).second) {
+                    fail(tp.loc, "duplicate type parameter '" + tp.name + "'");
+                }
+                TypePtr pt = makeTypeParamType(info->owner_id,
+                                               info->type_param_count + static_cast<int>(ti),
+                                               tp.name);
+                for (const std::string& b : tp.bounds) {
+                    auto bit = res_.traits.find(b);
+                    if (bit == res_.traits.end()) fail(tp.loc, "unknown trait '" + b + "'");
+                    pt->bounds.push_back(bit->second);
+                }
+                mi.method_type_params.push_back(pt);
+                mscope[tp.name] = pt;
+            }
+            if (m->params.empty()) {
+                if (info->is_trait) fail(m->loc, "trait method '" + m->name + "' must take self");
+            }
+            std::unordered_set<std::string> paramNames;
+            bool first = true;
+            for (const Param& p : m->params) {
+                if (p.is_self) {
+                    if (!first) fail(p.loc, "self must be the first parameter");
+                    if (!info->sdef && !info->edef) {
+                        // self on a primitive trait impl is fine; type is target.
+                    }
+                    mi.has_self = true;
+                    mi.self_type = target;
+                    mi.params.push_back(p);
+                    mi.param_types.push_back(target);
+                } else {
+                    if (p.name == "self") fail(p.loc, "self must be written without a type annotation");
+                    if (!p.type) fail(p.loc, "parameter '" + p.name + "' needs a type annotation");
+                    if (first && info->is_trait) {
+                        fail(m->loc, "trait method '" + m->name + "' must take self as its first parameter");
+                    }
+                    mi.params.push_back(p);
+                    mi.param_types.push_back(resolveTypeExpr(p.type, mscope, false));
+                }
+                if (!paramNames.insert(p.name).second) {
+                    fail(p.loc, "duplicate parameter '" + p.name + "'");
+                }
+                first = false;
+            }
+            if (info->is_trait && !mi.has_self) {
+                fail(m->loc, "trait method '" + m->name + "' must take self");
+            }
+            mi.ret_type = m->ret_type ? resolveTypeExpr(m->ret_type, mscope, true)
+                                      : makePrimType(TypeKind::Unit);
+            m->resolved_params = mi.param_types;
+            m->resolved_ret = mi.ret_type;
+            m->resolved_type_params = mi.method_type_params;
+            m->is_method = true;
+            m->is_self_method = mi.has_self;
+            m->owner_id = info->owner_id;
+            m->type_param_count = static_cast<int>(mi.method_type_params.size());
+
+            if (!info->is_trait) {
+                if (methodExists(m->name)) {
+                    fail(m->loc, "duplicate method '" + m->name + "' for type '" +
+                                     (info->sdef ? info->sdef->name : info->edef->name) + "'");
+                }
+                if (!mi.has_self && info->edef) {
+                    for (auto& v : info->edef->variants) {
+                        if (v.name == m->name) {
+                            fail(m->loc, "static method '" + m->name +
+                                             "' conflicts with enum variant '" + v.name + "'");
+                        }
+                    }
+                }
+            } else {
+                for (auto& existing : info->methods) {
+                    if (existing.name == m->name) {
+                        fail(m->loc, "duplicate method '" + m->name + "' in trait impl");
+                    }
+                }
+                bool inTrait = false;
+                for (auto& tm : info->trait->methods) {
+                    if (tm->name == m->name) { inTrait = true; break; }
+                }
+                if (!inTrait) {
+                    fail(m->loc, "method '" + m->name + "' is not part of trait '" +
+                                     info->trait->name + "'");
+                }
+            }
+            info->methods.push_back(std::move(mi));
+        }
+
+        // For trait impls, verify every trait method is implemented and signatures match.
+        if (info->is_trait) {
+            for (auto& tm : info->trait->methods) {
+                MethodInfo* found = nullptr;
+                for (auto& m : info->methods) {
+                    if (m.name == tm->name) { found = &m; break; }
+                }
+                if (!found) {
+                    fail(d->loc, "trait impl for '" + info->trait->name +
+                                     "' is missing method '" + tm->name + "'");
+                }
+                if (tm->resolved_params.size() != found->param_types.size()) {
+                    fail(found->decl->loc, "method '" + tm->name +
+                                               "' has wrong number of parameters for trait '" +
+                                               info->trait->name + "'");
+                }
+                std::unordered_map<long long, TypePtr> subst;
+                subst[typeParamKey(info->trait->owner_id, 0)] = target;
+                for (size_t i = 0; i < tm->resolved_params.size(); ++i) {
+                    TypePtr expected = substituteType(tm->resolved_params[i], subst);
+                    if (!unify(expected, found->param_types[i])) {
+                        fail(found->decl->loc, "method '" + tm->name + "' parameter " +
+                                                   std::to_string(i + 1) +
+                                                   " does not match trait signature");
+                    }
+                }
+                TypePtr expectedRet = substituteType(tm->resolved_ret, subst);
+                if (!unify(expectedRet, found->ret_type)) {
+                    fail(found->decl->loc, "method '" + tm->name +
+                                               "' return type does not match trait signature");
+                }
+            }
+        }
+
+        for (size_t i = 0; i < info->methods.size(); ++i) {
+            info->method_index[info->methods[i].name] = i;
+        }
+
+        ImplInfo* raw = info.get();
+        raw->index = static_cast<int>(res_.impls.size());
+        res_.impls.push_back(std::move(info));
+        if (!raw->is_trait) {
+            if (raw->sdef) res_.struct_impls[raw->sdef].push_back(raw);
+            if (raw->edef) res_.enum_impls[raw->edef].push_back(raw);
+        } else {
+            res_.trait_impls.push_back(raw);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scopes, constants, function bodies
+// ---------------------------------------------------------------------------
+
+void Sema::pushScope() { scopes_.emplace_back(); }
+
+void Sema::popScope() {
+    if (!scopes_.empty()) scopes_.pop_back();
+}
+
+void Sema::declareVar(const std::string& name, const VarInfo& info, const SourceLoc& loc) {
+    if (scopes_.empty()) pushScope();
+    auto& scope = scopes_.back();
+    if (scope.count(name)) {
+        fail(loc, "variable '" + name + "' is already declared in this scope");
+    }
+    scope[name] = info;
+}
+
+VarInfo* Sema::lookupVar(const std::string& name) {
+    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+        auto f = it->find(name);
+        if (f != it->end()) return &f->second;
+    }
+    return nullptr;
+}
+
+const VarInfo* Sema::lookupVar(const std::string& name) const {
+    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+        auto f = it->find(name);
+        if (f != it->end()) return &f->second;
+    }
+    return nullptr;
+}
+
+void Sema::checkConst(ConstDecl* c) {
+    int& state = const_state_[c];
+    if (state == 2) return;
+    if (state == 1) fail(c->loc, "cyclic constant definition involving '" + c->name + "'");
+    state = 1;
+
+    TypePtr savedRet = current_ret_;
+    auto savedTypeParams = current_type_params_;
+    int savedLambdaDepth = current_lambda_depth_;
+    int savedLoopDepth = loop_depth_;
+    bool savedAllowReturn = allow_return_;
+
+    current_ret_ = makePrimType(TypeKind::Unit);
+    current_type_params_.clear();
+    current_lambda_depth_ = 0;
+    loop_depth_ = 0;
+    allow_return_ = false;
+
+    TypePtr expected = c->resolved_type;
+    TypePtr actual = checkExpr(c->value, expected);
+    if (expected) {
+        requireAssignable(expected, actual, c->loc, "constant initializer");
+        c->resolved_type = pruneType(expected);
+    } else {
+        TypePtr t = pruneType(actual);
+        if (t->kind == TypeKind::Range) fail(c->loc, "constant cannot have Range type");
+        if (t->kind == TypeKind::Never) {
+            fail(c->loc, "constant initializer must not have type Never");
+        }
+        requireResolved(t, c->loc, "constant '" + c->name + "'");
+        c->resolved_type = t;
+    }
+
+    current_ret_ = savedRet;
+    current_type_params_ = savedTypeParams;
+    current_lambda_depth_ = savedLambdaDepth;
+    loop_depth_ = savedLoopDepth;
+    allow_return_ = savedAllowReturn;
+
+    state = 2;
+    res_.const_order.push_back(c);
+}
+
+void Sema::checkAllConsts() {
+    for (auto& cp : prog_.consts) checkConst(cp.get());
+}
+
+void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
+    TypePtr savedRet = current_ret_;
+    auto savedTypeParams = current_type_params_;
+    int savedLambdaDepth = current_lambda_depth_;
+    int savedLoopDepth = loop_depth_;
+    bool savedAllowReturn = allow_return_;
+
+    current_ret_ = method ? method->ret_type : fn->resolved_ret;
+    current_lambda_depth_ = 0;
+    loop_depth_ = 0;
+    allow_return_ = true;
+    current_type_params_.clear();
+
+    if (impl) {
+        for (size_t i = 0; i < impl->type_params.size(); ++i) {
+            current_type_params_[impl->decl->type_params[i].name] = impl->type_params[i];
+        }
+        if (method) {
+            for (size_t i = 0; i < method->method_type_params.size(); ++i) {
+                current_type_params_[method->decl->type_params[i].name] =
+                    method->method_type_params[i];
+            }
+        }
+    } else {
+        for (size_t i = 0; i < fn->resolved_type_params.size(); ++i) {
+            current_type_params_[fn->type_params[i].name] = fn->resolved_type_params[i];
+        }
+    }
+
+    pushScope();
+    if (method) {
+        for (size_t i = 0; i < method->params.size(); ++i) {
+            VarInfo vi;
+            vi.type = method->param_types[i];
+            vi.mutable_ = false;
+            vi.lambda_depth = 0;
+            vi.loc = method->params[i].loc;
+            declareVar(method->params[i].name, vi, method->params[i].loc);
+        }
+    } else {
+        for (size_t i = 0; i < fn->params.size(); ++i) {
+            VarInfo vi;
+            vi.type = fn->resolved_params[i];
+            vi.mutable_ = false;
+            vi.lambda_depth = 0;
+            vi.loc = fn->params[i].loc;
+            declareVar(fn->params[i].name, vi, fn->params[i].loc);
+        }
+    }
+
+    checkBlock(fn->body, current_ret_, false);
+    TypePtr bodyType = pruneType(fn->body->type);
+    if (pruneType(current_ret_)->kind == TypeKind::Never) {
+        if (bodyType->kind != TypeKind::Never) {
+            fail(fn->loc, "function '" + fn->name + "' is declared Never and must diverge");
+        }
+    } else if (bodyType->kind != TypeKind::Never) {
+        requireAssignable(current_ret_, bodyType, fn->loc, "function body");
+    }
+    popScope();
+
+    current_ret_ = savedRet;
+    current_type_params_ = savedTypeParams;
+    current_lambda_depth_ = savedLambdaDepth;
+    loop_depth_ = savedLoopDepth;
+    allow_return_ = savedAllowReturn;
+}
+
+void Sema::checkAllBodies() {
+    for (FnDecl* fn : res_.top_functions) {
+        if (fn->is_extern) continue;
+        checkFunctionBody(fn, nullptr, nullptr);
+    }
+    for (auto& ip : res_.impls) {
+        ImplInfo* impl = ip.get();
+        for (auto& m : impl->methods) {
+            checkFunctionBody(m.decl, impl, &m);
+        }
+    }
+    for (auto& tp : prog_.tests) {
+        TestDecl* t = tp.get();
+        t->index = static_cast<int>(res_.tests.size());
+        res_.tests.push_back(t);
+        TypePtr savedRet = current_ret_;
+        auto savedTypeParams = current_type_params_;
+        int savedLambdaDepth = current_lambda_depth_;
+        int savedLoopDepth = loop_depth_;
+        bool savedAllowReturn = allow_return_;
+
+        current_ret_ = makePrimType(TypeKind::Unit);
+        current_type_params_.clear();
+        current_lambda_depth_ = 0;
+        loop_depth_ = 0;
+        allow_return_ = true;
+        pushScope();
+        checkBlock(t->body, current_ret_, false);
+        TypePtr bt = pruneType(t->body->type);
+        if (bt->kind != TypeKind::Never) {
+            requireAssignable(current_ret_, bt, t->loc, "test body");
+        }
+        popScope();
+
+        current_ret_ = savedRet;
+        current_type_params_ = savedTypeParams;
+        current_lambda_depth_ = savedLambdaDepth;
+        loop_depth_ = savedLoopDepth;
+        allow_return_ = savedAllowReturn;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocks, statements, exit analysis
+// ---------------------------------------------------------------------------
+
+bool Sema::stmtAlwaysExits(const StmtPtr& s) const {
+    switch (s->kind) {
+        case Stmt::Kind::Return:
+        case Stmt::Kind::Break:
+        case Stmt::Kind::Continue:
+            return true;
+        case Stmt::Kind::Expr:
+            return s->expr && pruneType(s->expr->type)->kind == TypeKind::Never;
+        case Stmt::Kind::Block:
+            return s->block && pruneType(s->block->type)->kind == TypeKind::Never;
+        case Stmt::Kind::Loop:
+            return s->resolved_type && pruneType(s->resolved_type)->kind == TypeKind::Never;
+        default:
+            return false;
+    }
+}
+
+bool Sema::blockAlwaysExits(const BlockPtr& b) const {
+    if (!b || b->tail || b->stmts.empty()) return false;
+    return stmtAlwaysExits(b->stmts.back());
+}
+
+bool Sema::exprContainsBreakAtThisLevel(const ExprPtr& e) const {
+    if (!e) return false;
+    switch (e->kind) {
+        case Expr::Kind::Lambda:
+            return false;
+        case Expr::Kind::Block:
+            if (e->block) {
+                for (auto& s : e->block->stmts) if (stmtContainsBreakAtThisLevel(s)) return true;
+                if (e->block->tail) return exprContainsBreakAtThisLevel(e->block->tail);
+            }
+            return false;
+        case Expr::Kind::If:
+            if (exprContainsBreakAtThisLevel(e->a)) return true;
+            if (e->block) {
+                for (auto& s : e->block->stmts) if (stmtContainsBreakAtThisLevel(s)) return true;
+                if (e->block->tail) return exprContainsBreakAtThisLevel(e->block->tail);
+            }
+            return exprContainsBreakAtThisLevel(e->c);
+        case Expr::Kind::Match:
+            if (exprContainsBreakAtThisLevel(e->a)) return true;
+            for (auto& arm : e->arms) if (exprContainsBreakAtThisLevel(arm.body)) return true;
+            return false;
+        case Expr::Kind::Range:
+            return exprContainsBreakAtThisLevel(e->a) || exprContainsBreakAtThisLevel(e->b);
+        default:
+            break;
+    }
+    if (exprContainsBreakAtThisLevel(e->a)) return true;
+    if (exprContainsBreakAtThisLevel(e->b)) return true;
+    if (exprContainsBreakAtThisLevel(e->c)) return true;
+    for (auto& a : e->args) if (exprContainsBreakAtThisLevel(a)) return true;
+    for (auto& p : e->pairs) {
+        if (exprContainsBreakAtThisLevel(p.first) || exprContainsBreakAtThisLevel(p.second)) return true;
+    }
+    for (auto& f : e->fields) if (exprContainsBreakAtThisLevel(f.second)) return true;
+    return false;
+}
+
+bool Sema::stmtContainsBreakAtThisLevel(const StmtPtr& s) const {
+    if (!s) return false;
+    switch (s->kind) {
+        case Stmt::Kind::Break:
+            return true;
+        case Stmt::Kind::Continue:
+        case Stmt::Kind::Return:
+            return false;
+        case Stmt::Kind::While:
+        case Stmt::Kind::Loop:
+            // Breaks in the condition/header target the outer loop; breaks in the
+            // body target the nested loop.
+            return exprContainsBreakAtThisLevel(s->expr);
+        case Stmt::Kind::For:
+            return exprContainsBreakAtThisLevel(s->iter_expr);
+        case Stmt::Kind::Block:
+            if (s->block) {
+                for (auto& st : s->block->stmts) if (stmtContainsBreakAtThisLevel(st)) return true;
+                if (s->block->tail) return exprContainsBreakAtThisLevel(s->block->tail);
+            }
+            return false;
+        default:
+            break;
+    }
+    if (exprContainsBreakAtThisLevel(s->expr)) return true;
+    if (exprContainsBreakAtThisLevel(s->target)) return true;
+    if (exprContainsBreakAtThisLevel(s->value)) return true;
+    if (exprContainsBreakAtThisLevel(s->iter_expr)) return true;
+    return false;
+}
+
+bool Sema::loopHasBreakAtThisLevel(const BlockPtr& b) const {
+    if (!b) return false;
+    for (auto& s : b->stmts) if (stmtContainsBreakAtThisLevel(s)) return true;
+    if (b->tail) return exprContainsBreakAtThisLevel(b->tail);
+    return false;
+}
+
+void Sema::checkBlock(const BlockPtr& b, const TypePtr& expected, bool pushScope) {
+    if (!b) return;
+    if (pushScope) this->pushScope();
+    for (auto& s : b->stmts) checkStmt(s);
+    TypePtr result;
+    if (b->tail) {
+        result = checkExpr(b->tail, expected);
+    } else {
+        result = blockAlwaysExits(b) ? makePrimType(TypeKind::Never)
+                                     : makePrimType(TypeKind::Unit);
+    }
+    b->type = pruneType(result);
+    if (pushScope) this->popScope();
+}
+
+void Sema::checkStmt(const StmtPtr& s) {
+    switch (s->kind) {
+        case Stmt::Kind::Let:
+        case Stmt::Kind::Var: {
+            TypePtr ann;
+            if (s->type_ann) {
+                ann = resolveTypeExpr(s->type_ann, current_type_params_, false);
+            }
+            TypePtr actual = checkExpr(s->expr, ann);
+            TypePtr varType;
+            if (ann) {
+                requireAssignable(ann, actual, s->loc, "variable initializer");
+                varType = pruneType(ann);
+            } else {
+                varType = pruneType(actual);
+                if (varType->kind == TypeKind::Range) {
+                    fail(s->loc, "variable cannot have Range type");
+                }
+                requireResolved(varType, s->loc, "variable '" + s->name + "'");
+            }
+            s->resolved_type = varType;
+            VarInfo vi;
+            vi.type = varType;
+            vi.mutable_ = (s->kind == Stmt::Kind::Var);
+            vi.lambda_depth = current_lambda_depth_;
+            vi.loc = s->loc;
+            declareVar(s->name, vi, s->loc);
+            break;
+        }
+        case Stmt::Kind::Expr: {
+            TypePtr t = checkExpr(s->expr);
+            if (pruneType(t)->kind != TypeKind::Never) {
+                requireResolved(t, s->loc, "expression");
+            }
+            break;
+        }
+        case Stmt::Kind::Assign: {
+            // Assignments are represented as Expr::Assign; this form is unused.
+            break;
+        }
+        case Stmt::Kind::Return: {
+            if (!allow_return_) fail(s->loc, "return is only allowed inside a function");
+            if (!s->expr) {
+                if (pruneType(current_ret_)->kind != TypeKind::Unit) {
+                    fail(s->loc, "return value expected (function returns " +
+                                     typeToString(current_ret_) + ")");
+                }
+            } else {
+                TypePtr t = checkExpr(s->expr, current_ret_);
+                if (pruneType(current_ret_)->kind == TypeKind::Never) {
+                    if (pruneType(t)->kind != TypeKind::Never) {
+                        fail(s->loc, "function declared Never must not return a value");
+                    }
+                } else if (pruneType(t)->kind != TypeKind::Never) {
+                    requireAssignable(current_ret_, t, s->loc, "return statement");
+                }
+            }
+            break;
+        }
+        case Stmt::Kind::Break:
+            if (loop_depth_ <= 0) fail(s->loc, "break is only allowed inside a loop");
+            break;
+        case Stmt::Kind::Continue:
+            if (loop_depth_ <= 0) fail(s->loc, "continue is only allowed inside a loop");
+            break;
+        case Stmt::Kind::While: {
+            TypePtr c = checkExpr(s->expr, makePrimType(TypeKind::Bool));
+            if (pruneType(c)->kind == TypeKind::Never) {
+                fail(s->loc, "while condition cannot have type Never");
+            }
+            ++loop_depth_;
+            checkBlock(s->block, makePrimType(TypeKind::Unit), true);
+            --loop_depth_;
+            s->resolved_type = makePrimType(TypeKind::Unit);
+            break;
+        }
+        case Stmt::Kind::For: {
+            TypePtr elem;
+            if (s->iter_expr && s->iter_expr->kind == Expr::Kind::Range) {
+                TypePtr st = checkExpr(s->iter_expr->a, makePrimType(TypeKind::Int));
+                TypePtr en = checkExpr(s->iter_expr->b, makePrimType(TypeKind::Int));
+                if (pruneType(st)->kind == TypeKind::Never || pruneType(en)->kind == TypeKind::Never) {
+                    fail(s->loc, "range bounds cannot have type Never");
+                }
+                elem = makePrimType(TypeKind::Int);
+            } else {
+                TypePtr it = pruneType(checkExpr(s->iter_expr));
+                if (it->kind == TypeKind::Never) fail(s->loc, "for iterable cannot have type Never");
+                if (it->kind == TypeKind::Array) elem = it->args[0];
+                else if (it->kind == TypeKind::String) elem = makePrimType(TypeKind::String);
+                else if (it->kind == TypeKind::Range) {
+                    fail(s->loc, "range expressions are only allowed directly in for loops");
+                } else {
+                    fail(s->loc, "for loop expects an Array, String, or range, found " +
+                                     typeToString(it));
+                }
+            }
+            s->iter_type = elem;
+            std::string protectedRoot;
+            if (!(s->iter_expr && s->iter_expr->kind == Expr::Kind::Range)) {
+                ExprPtr p = s->iter_expr;
+                while (p && (p->kind == Expr::Kind::Field || p->kind == Expr::Kind::Index)) {
+                    p = p->a;
+                }
+                if (p && p->kind == Expr::Kind::Ident) protectedRoot = p->str_value;
+            }
+            pushScope();
+            VarInfo vi;
+            vi.type = elem;
+            vi.mutable_ = false;
+            vi.lambda_depth = current_lambda_depth_;
+            vi.loc = s->loc;
+            declareVar(s->iter_name, vi, s->loc);
+            ++loop_depth_;
+            if (!protectedRoot.empty()) protected_iter_roots_.push_back(protectedRoot);
+            checkBlock(s->block, makePrimType(TypeKind::Unit), true);
+            if (!protectedRoot.empty()) protected_iter_roots_.pop_back();
+            --loop_depth_;
+            popScope();
+            s->resolved_type = makePrimType(TypeKind::Unit);
+            break;
+        }
+        case Stmt::Kind::Loop: {
+            ++loop_depth_;
+            checkBlock(s->block, makePrimType(TypeKind::Unit), true);
+            --loop_depth_;
+            s->resolved_type = loopHasBreakAtThisLevel(s->block)
+                                   ? makePrimType(TypeKind::Unit)
+                                   : makePrimType(TypeKind::Never);
+            break;
+        }
+        case Stmt::Kind::Block:
+            checkBlock(s->block, makePrimType(TypeKind::Unit), true);
+            s->resolved_type = s->block->type;
+            break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
+    TypePtr t;
+    switch (e->kind) {
+        case Expr::Kind::IntLit:
+            t = makePrimType(TypeKind::Int);
+            break;
+        case Expr::Kind::FloatLit:
+            t = makePrimType(TypeKind::Float);
+            break;
+        case Expr::Kind::BoolLit:
+            t = makePrimType(TypeKind::Bool);
+            break;
+        case Expr::Kind::StringLit:
+            t = makePrimType(TypeKind::String);
+            break;
+        case Expr::Kind::Ident:
+            t = checkIdent(e, expected);
+            break;
+        case Expr::Kind::Unary:
+            t = checkUnary(e, expected);
+            break;
+        case Expr::Kind::Binary:
+            t = checkBinary(e, expected);
+            break;
+        case Expr::Kind::Assign:
+            t = checkAssign(e, expected);
+            break;
+        case Expr::Kind::Call:
+            t = checkCall(e, expected);
+            break;
+        case Expr::Kind::MethodCall:
+            t = checkMethodCall(e, expected);
+            break;
+        case Expr::Kind::Field: {
+            TypePtr rt = pruneType(checkExpr(e->a));
+            if (rt->kind == TypeKind::Never) {
+                t = makePrimType(TypeKind::Never);
+                break;
+            }
+            if (rt->kind == TypeKind::TypeVar) {
+                fail(e->loc, "cannot access field '" + e->op + "' on a value with an unknown type");
+            }
+            if (rt->kind != TypeKind::Struct || !rt->sdef) {
+                fail(e->loc, "field access '" + e->op + "' requires a struct value, found " +
+                                 typeToString(rt));
+            }
+            int idx = -1;
+            for (size_t i = 0; i < rt->sdef->fields.size(); ++i) {
+                if (rt->sdef->fields[i].name == e->op) { idx = static_cast<int>(i); break; }
+            }
+            if (idx < 0) {
+                fail(e->loc, "struct '" + rt->sdef->name + "' has no field '" + e->op + "'");
+            }
+            std::unordered_map<long long, TypePtr> subst;
+            for (size_t i = 0; i < rt->args.size(); ++i) {
+                subst[typeParamKey(rt->sdef->owner_id, static_cast<int>(i))] = rt->args[i];
+            }
+            t = substituteType(rt->sdef->resolved_field_types[idx], subst);
+            break;
+        }
+        case Expr::Kind::Index: {
+            TypePtr rt = pruneType(checkExpr(e->a));
+            if (rt->kind == TypeKind::Never) {
+                t = makePrimType(TypeKind::Never);
+                break;
+            }
+            TypePtr it = pruneType(checkExpr(e->b));
+            if (it->kind == TypeKind::Never) {
+                t = makePrimType(TypeKind::Never);
+                break;
+            }
+            if (rt->kind == TypeKind::Array) {
+                if (!unify(it, makePrimType(TypeKind::Int))) {
+                    fail(e->loc, "array index must be Int, found " + typeToString(it));
+                }
+                t = rt->args[0];
+            } else if (rt->kind == TypeKind::String) {
+                if (!unify(it, makePrimType(TypeKind::Int))) {
+                    fail(e->loc, "string index must be Int, found " + typeToString(it));
+                }
+                t = makePrimType(TypeKind::String);
+            } else if (rt->kind == TypeKind::Map) {
+                if (!unify(it, rt->args[0])) {
+                    fail(e->loc, "map key must be " + typeToString(rt->args[0]) + ", found " +
+                                     typeToString(it));
+                }
+                t = rt->args[1];
+            } else {
+                fail(e->loc, "indexing requires an Array, String, or Map, found " +
+                                 typeToString(rt));
+            }
+            break;
+        }
+        case Expr::Kind::ArrayLit: {
+            TypePtr elemExpected;
+            TypePtr ex = expected ? pruneType(expected) : nullptr;
+            if (ex && ex->kind == TypeKind::Array) elemExpected = ex->args[0];
+            TypePtr elemType;
+            bool allNever = true;
+            for (auto& arg : e->args) {
+                TypePtr curExpected = elemExpected ? elemExpected : elemType;
+                TypePtr at = pruneType(checkExpr(arg, curExpected));
+                if (at->kind == TypeKind::Never) continue;
+                allNever = false;
+                if (!elemType) {
+                    elemType = at;
+                } else if (!unify(elemType, at)) {
+                    fail(arg->loc, "array elements have incompatible types: " +
+                                       typeToString(elemType) + " and " + typeToString(at));
+                }
+            }
+            if (e->args.empty()) {
+                if (!elemExpected) {
+                    fail(e->loc, "cannot infer the element type of an empty array; add a type annotation");
+                }
+                t = makeArrayType(elemExpected);
+            } else if (allNever) {
+                if (!elemExpected) {
+                    fail(e->loc, "cannot infer the element type of this array");
+                }
+                t = makeArrayType(elemExpected);
+            } else {
+                if (elemExpected) {
+                    if (!unify(elemExpected, elemType)) {
+                        fail(e->loc, "array element type mismatch: expected " +
+                                         typeToString(elemExpected) + ", found " +
+                                         typeToString(elemType));
+                    }
+                    t = makeArrayType(pruneType(elemExpected));
+                } else {
+                    t = makeArrayType(pruneType(elemType));
+                }
+            }
+            break;
+        }
+        case Expr::Kind::MapLit: {
+            TypePtr keyExpected, valExpected;
+            TypePtr ex = expected ? pruneType(expected) : nullptr;
+            if (ex && ex->kind == TypeKind::Map) {
+                keyExpected = ex->args[0];
+                valExpected = ex->args[1];
+            }
+            TypePtr keyType, valType;
+            bool anyNever = false;
+            for (auto& pair : e->pairs) {
+                TypePtr kt = pruneType(checkExpr(pair.first, keyExpected ? keyExpected : keyType));
+                TypePtr vt = pruneType(checkExpr(pair.second, valExpected ? valExpected : valType));
+                if (kt->kind == TypeKind::Never || vt->kind == TypeKind::Never) {
+                    anyNever = true;
+                    continue;
+                }
+                if (!keyType) keyType = kt;
+                else if (!unify(keyType, kt)) {
+                    fail(pair.first->loc, "map keys have incompatible types: " +
+                                              typeToString(keyType) + " and " + typeToString(kt));
+                }
+                if (!valType) valType = vt;
+                else if (!unify(valType, vt)) {
+                    fail(pair.second->loc, "map values have incompatible types: " +
+                                               typeToString(valType) + " and " + typeToString(vt));
+                }
+            }
+            if (e->pairs.empty()) {
+                if (!keyExpected) {
+                    fail(e->loc, "cannot infer the type of an empty map; add a type annotation");
+                }
+                t = makeMapType(keyExpected, valExpected);
+            } else if (anyNever && !keyExpected) {
+                fail(e->loc, "cannot infer the type of this map");
+            } else {
+                if (keyExpected) {
+                    if (!unify(keyExpected, keyType)) {
+                        fail(e->loc, "map key type mismatch: expected " +
+                                         typeToString(keyExpected) + ", found " +
+                                         typeToString(keyType));
+                    }
+                    if (!unify(valExpected, valType)) {
+                        fail(e->loc, "map value type mismatch: expected " +
+                                         typeToString(valExpected) + ", found " +
+                                         typeToString(valType));
+                    }
+                    keyType = pruneType(keyExpected);
+                    valType = pruneType(valExpected);
+                }
+                if (!isHashableType(keyType)) {
+                    fail(e->loc, "map key type must be Int, Float, Bool, or String, found " +
+                                     typeToString(keyType));
+                }
+                t = makeMapType(pruneType(keyType), pruneType(valType));
+            }
+            break;
+        }
+        case Expr::Kind::Block:
+            checkBlock(e->block, expected, true);
+            t = e->block->type;
+            break;
+        case Expr::Kind::If:
+            t = checkIf(e, expected);
+            break;
+        case Expr::Kind::Lambda:
+            t = checkLambda(e, expected);
+            break;
+        case Expr::Kind::Match:
+            t = checkMatch(e, expected);
+            break;
+        case Expr::Kind::Range:
+            fail(e->loc, "range expressions are only allowed directly in for loops");
+        case Expr::Kind::Try:
+            t = checkTry(e, expected);
+            break;
+        case Expr::Kind::StructInit: {
+            StructDecl* sdef = nullptr;
+            std::vector<TypePtr> fixedArgs;
+            bool viaAlias = false;
+            auto sit = res_.structs.find(e->op);
+            if (sit != res_.structs.end()) {
+                sdef = sit->second;
+            } else if (alias_decls_.count(e->op)) {
+                TypePtr at = pruneType(resolveAlias(e->op, e->loc));
+                if (at->kind == TypeKind::Struct && at->sdef) {
+                    sdef = at->sdef;
+                    fixedArgs = at->args;
+                    viaAlias = true;
+                } else {
+                    fail(e->loc, "type alias '" + e->op + "' does not name a struct");
+                }
+            } else {
+                fail(e->loc, "unknown struct type '" + e->op + "'");
+            }
+            std::unordered_map<long long, TypePtr> subst;
+            std::vector<TypePtr> freshArgs;
+            if (viaAlias) {
+                freshArgs = fixedArgs;
+                for (int i = 0; i < sdef->type_param_count; ++i) {
+                    subst[typeParamKey(sdef->owner_id, i)] = freshArgs[i];
+                }
+            } else {
+                for (int i = 0; i < sdef->type_param_count; ++i) {
+                    TypePtr tv = freshTypeVar();
+                    freshArgs.push_back(tv);
+                    subst[typeParamKey(sdef->owner_id, i)] = tv;
+                }
+            }
+            TypePtr st = makeStructType(sdef, freshArgs);
+            if (expected) {
+                TypePtr ex = pruneType(expected);
+                if (!unify(ex, st)) {
+                    fail(e->loc, "type mismatch: expected " + typeToString(ex) +
+                                     ", found " + typeToString(st));
+                }
+            }
+            std::unordered_set<std::string> seen;
+            for (auto& f : e->fields) {
+                if (!seen.insert(f.first).second) {
+                    fail(f.second->loc, "duplicate field '" + f.first + "' in struct literal");
+                }
+                int idx = -1;
+                for (size_t i = 0; i < sdef->fields.size(); ++i) {
+                    if (sdef->fields[i].name == f.first) { idx = static_cast<int>(i); break; }
+                }
+                if (idx < 0) {
+                    fail(f.second->loc, "struct '" + sdef->name + "' has no field '" + f.first + "'");
+                }
+                TypePtr ft = pruneType(substituteType(sdef->resolved_field_types[idx], subst));
+                checkExpr(f.second, ft);
+            }
+            if (seen.size() != sdef->fields.size()) {
+                std::string missing;
+                for (auto& f : sdef->fields) {
+                    if (!seen.count(f.name)) {
+                        if (!missing.empty()) missing += ", ";
+                        missing += f.name;
+                    }
+                }
+                fail(e->loc, "missing field(s) in struct literal: " + missing);
+            }
+            for (size_t i = 0; i < freshArgs.size(); ++i) {
+                TypePtr arg = pruneType(freshArgs[i]);
+                if (arg->kind == TypeKind::TypeVar) {
+                    fail(e->loc, "cannot infer type argument " + std::to_string(i + 1) +
+                                     " of struct '" + sdef->name + "'");
+                }
+                freshArgs[i] = arg;
+            }
+            t = makeStructType(sdef, freshArgs);
+            break;
+        }
+    }
+
+    if (!t) t = makePrimType(TypeKind::Unit);
+    t = pruneType(t);
+    e->type = t;
+    if (expected) {
+        TypePtr ex = pruneType(expected);
+        if (t->kind != TypeKind::Never) {
+            if (!unify(ex, t)) {
+                fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
+                                 typeToString(t));
+            }
+        }
+    }
+    return pruneType(e->type);
+}
+
+TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
+    const std::string& name = e->str_value;
+    if (VarInfo* v = lookupVar(name)) {
+        if (v->lambda_depth < current_lambda_depth_) {
+            for (auto* set : active_lambda_captures_) set->insert(name);
+        }
+        e->ref_kind = RefKind::Local;
+        e->ref_name = name;
+        return v->type;
+    }
+    if (name == "PI") {
+        e->ref_kind = RefKind::BuiltinConst;
+        e->ref_name = "PI";
+        return makePrimType(TypeKind::Float);
+    }
+    auto cit = res_.consts.find(name);
+    if (cit != res_.consts.end()) {
+        checkConst(cit->second);
+        e->ref_kind = RefKind::Const;
+        e->ref_name = name;
+        return cit->second->resolved_type;
+    }
+    auto fit = res_.functions.find(name);
+    if (fit != res_.functions.end()) {
+        FnDecl* fn = fit->second;
+        e->ref_kind = RefKind::Function;
+        e->ref_name = name;
+        if (fn->type_param_count == 0) {
+            return makeFunctionType(fn->resolved_params, fn->resolved_ret);
+        }
+        if (!expected) {
+            fail(e->loc, "generic function '" + name +
+                             "' needs a function type context or must be called directly");
+        }
+        TypePtr ex = pruneType(expected);
+        if (ex->kind != TypeKind::Function) {
+            fail(e->loc, "generic function '" + name + "' requires a function type context");
+        }
+        std::unordered_map<long long, TypePtr> subst;
+        std::vector<TypePtr> args;
+        for (int i = 0; i < fn->type_param_count; ++i) {
+            TypePtr tv = freshTypeVar();
+            args.push_back(tv);
+            subst[typeParamKey(fn->owner_id, i)] = tv;
+        }
+        TypePtr inst = substituteType(makeFunctionType(fn->resolved_params, fn->resolved_ret), subst);
+        if (!unify(ex, inst)) {
+            fail(e->loc, "generic function '" + name + "' does not match expected type " +
+                             typeToString(ex));
+        }
+        std::vector<TypePtr> concrete;
+        for (auto& a : args) concrete.push_back(pruneType(a));
+        checkTraitBounds(fn->resolved_type_params, concrete, e->loc);
+        e->ref_type_args = concrete;
+        return inst;
+    }
+    if (builtin_funcs_.count(name)) {
+        fail(e->loc, "builtin function '" + name + "' cannot be used as a value");
+    }
+    size_t sep = name.find("::");
+    if (sep != std::string::npos) {
+        std::string prefix = name.substr(0, sep);
+        std::string suffix = name.substr(sep + 2);
+        if (suffix.find("::") != std::string::npos) {
+            fail(e->loc, "invalid qualified name '" + name + "'");
+        }
+        auto eit = res_.enums.find(prefix);
+        if (eit != res_.enums.end()) {
+            return checkEnumConstructor(e, eit->second, suffix, false, expected);
+        }
+        if (res_.structs.count(prefix)) {
+            fail(e->loc, "static method '" + name + "' must be called");
+        }
+        if (alias_decls_.count(prefix)) {
+            TypePtr at = pruneType(resolveAlias(prefix, e->loc));
+            if (at->kind == TypeKind::Enum) {
+                bool hasVariant = false;
+                for (auto& v : at->edef->variants) {
+                    if (v.name == suffix) { hasVariant = true; break; }
+                }
+                if (hasVariant) {
+                    return checkEnumConstructor(e, at->edef, suffix, false, expected, at);
+                }
+                fail(e->loc, "unknown name '" + name + "' (static methods must be called)");
+            }
+            if (at->kind == TypeKind::Struct) {
+                fail(e->loc, "static method '" + name + "' must be called");
+            }
+            fail(e->loc, "type alias '" + prefix + "' does not name a struct or enum");
+        }
+        fail(e->loc, "unknown name '" + name + "'");
+    }
+    fail(e->loc, "unknown identifier '" + name + "'");
+}
+
+TypePtr Sema::checkEnumConstructor(const ExprPtr& e, EnumDecl* edef,
+                                   const std::string& variantName, bool isCall,
+                                   const TypePtr& expected,
+                                   const TypePtr& fixedEnumType) {
+    int vidx = -1;
+    for (size_t i = 0; i < edef->variants.size(); ++i) {
+        if (edef->variants[i].name == variantName) { vidx = static_cast<int>(i); break; }
+    }
+    if (vidx < 0) {
+        fail(e->loc, "enum '" + edef->name + "' has no variant '" + variantName + "'");
+    }
+    EnumVariant& variant = edef->variants[vidx];
+    std::unordered_map<long long, TypePtr> subst;
+    std::vector<TypePtr> freshArgs;
+    if (fixedEnumType) {
+        TypePtr ft = pruneType(fixedEnumType);
+        if (!ft || ft->kind != TypeKind::Enum || ft->edef != edef) {
+            fail(e->loc, "internal error: enum alias type does not match constructor");
+        }
+        freshArgs = ft->args;
+        for (int i = 0; i < edef->type_param_count; ++i) {
+            subst[typeParamKey(edef->owner_id, i)] = freshArgs[i];
+        }
+    } else {
+        for (int i = 0; i < edef->type_param_count; ++i) {
+            TypePtr tv = freshTypeVar();
+            freshArgs.push_back(tv);
+            subst[typeParamKey(edef->owner_id, i)] = tv;
+        }
+    }
+    TypePtr enumType = makeEnumType(edef, freshArgs);
+    if (expected) {
+        TypePtr ex = pruneType(expected);
+        if (!unify(ex, enumType)) {
+            fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
+                             typeToString(enumType));
+        }
+    }
+    bool anyNever = false;
+    if (isCall) {
+        if (e->args.size() != variant.resolved_types.size()) {
+            fail(e->loc, "constructor '" + edef->name + "::" + variantName + "' expects " +
+                             std::to_string(variant.resolved_types.size()) +
+                             " argument(s), got " + std::to_string(e->args.size()));
+        }
+        for (size_t i = 0; i < e->args.size(); ++i) {
+            TypePtr ft = pruneType(substituteType(variant.resolved_types[i], subst));
+            TypePtr at = pruneType(checkExpr(e->args[i], ft));
+            if (at->kind == TypeKind::Never) anyNever = true;
+        }
+    } else {
+        if (!variant.resolved_types.empty()) {
+            fail(e->loc, "constructor '" + edef->name + "::" + variantName +
+                             "' requires arguments");
+        }
+    }
+    std::vector<TypePtr> concrete;
+    for (size_t i = 0; i < freshArgs.size(); ++i) {
+        TypePtr a = pruneType(freshArgs[i]);
+        if (a->kind == TypeKind::TypeVar && !anyNever) {
+            fail(e->loc, "cannot infer type argument " + std::to_string(i + 1) +
+                             " of enum '" + edef->name + "'; add a type annotation");
+        }
+        concrete.push_back(a);
+    }
+    if (anyNever) {
+        if (isCall) {
+            ExprPtr callee = e->a;
+            callee->ref_kind = RefKind::EnumCtor;
+            callee->ref_name = edef->name;
+            callee->ref_variant = vidx;
+            callee->ref_type_args = concrete;
+        }
+        return makePrimType(TypeKind::Never);
+    }
+    TypePtr resultType = makeEnumType(edef, concrete);
+    if (isCall) {
+        ExprPtr callee = e->a;
+        callee->ref_kind = RefKind::EnumCtor;
+        callee->ref_name = edef->name;
+        callee->ref_variant = vidx;
+        callee->ref_type_args = concrete;
+        callee->type = resultType;
+    } else {
+        e->ref_kind = RefKind::EnumCtor;
+        e->ref_name = edef->name;
+        e->ref_variant = vidx;
+        e->ref_type_args = concrete;
+        e->type = resultType;
+    }
+    return resultType;
+}
+
+TypePtr Sema::checkUnary(const ExprPtr& e, const TypePtr& expected) {
+    TypePtr ot = pruneType(checkExpr(e->a));
+    if (ot->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+    if (e->op == "-") {
+        if (ot->kind == TypeKind::Int || ot->kind == TypeKind::Float) return ot;
+        fail(e->loc, "unary '-' requires Int or Float, found " + typeToString(ot));
+    }
+    if (e->op == "!") {
+        if (ot->kind == TypeKind::Bool) return makePrimType(TypeKind::Bool);
+        fail(e->loc, "unary '!' requires Bool, found " + typeToString(ot));
+    }
+    if (e->op == "~") {
+        if (ot->kind == TypeKind::Int) return makePrimType(TypeKind::Int);
+        fail(e->loc, "unary '~' requires Int, found " + typeToString(ot));
+    }
+    fail(e->loc, "unknown unary operator '" + e->op + "'");
+}
+
+TypePtr Sema::checkBinary(const ExprPtr& e, const TypePtr& expected) {
+    const std::string& op = e->op;
+    if (op == "&&" || op == "||") {
+        TypePtr lt = pruneType(checkExpr(e->a, makePrimType(TypeKind::Bool)));
+        if (lt->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+        if (lt->kind != TypeKind::Bool) {
+            fail(e->loc, "logical operator '" + op + "' requires Bool, found " + typeToString(lt));
+        }
+        TypePtr rt = pruneType(checkExpr(e->b, makePrimType(TypeKind::Bool)));
+        if (rt->kind != TypeKind::Never && rt->kind != TypeKind::Bool) {
+            fail(e->loc, "logical operator '" + op + "' requires Bool, found " + typeToString(rt));
+        }
+        return makePrimType(TypeKind::Bool);
+    }
+
+    TypePtr lt = pruneType(checkExpr(e->a));
+    if (lt->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+    if (lt->kind == TypeKind::TypeVar) {
+        fail(e->loc, "operator '" + op + "' cannot be applied to a value of unknown type");
+    }
+    TypePtr rt = pruneType(checkExpr(e->b, lt));
+    if (rt->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+
+    auto isNum = [](const TypePtr& t) {
+        return t->kind == TypeKind::Int || t->kind == TypeKind::Float;
+    };
+
+    if (op == "+") {
+        if (lt->kind == TypeKind::Int && rt->kind == TypeKind::Int) return lt;
+        if (lt->kind == TypeKind::Float && rt->kind == TypeKind::Float) return lt;
+        if (lt->kind == TypeKind::String && rt->kind == TypeKind::String) return lt;
+        fail(e->loc, "operator '+' is not defined for " + typeToString(lt) + " and " +
+                         typeToString(rt));
+    }
+    if (op == "-" || op == "*" || op == "/" || op == "%") {
+        if (isNum(lt) && unify(lt, rt)) return lt;
+        fail(e->loc, "operator '" + op + "' requires matching Int or Float operands, found " +
+                         typeToString(lt) + " and " + typeToString(rt));
+    }
+    if (op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>") {
+        if (lt->kind == TypeKind::Int && rt->kind == TypeKind::Int) return lt;
+        fail(e->loc, "operator '" + op + "' requires Int operands, found " +
+                         typeToString(lt) + " and " + typeToString(rt));
+    }
+    if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+        if (unify(lt, rt) && isOrderable(lt)) return makePrimType(TypeKind::Bool);
+        fail(e->loc, "operator '" + op + "' requires matching Int, Float, or String operands, found " +
+                         typeToString(lt) + " and " + typeToString(rt));
+    }
+    if (op == "==" || op == "!=") {
+        if (unify(lt, rt) && isEqualityComparable(lt)) return makePrimType(TypeKind::Bool);
+        fail(e->loc, "operator '" + op + "' is not defined for " + typeToString(lt) +
+                         " and " + typeToString(rt));
+    }
+    fail(e->loc, "unknown binary operator '" + op + "'");
+}
+
+bool Sema::isLValueKind(const ExprPtr& e) const {
+    return e && (e->kind == Expr::Kind::Ident || e->kind == Expr::Kind::Field ||
+                 e->kind == Expr::Kind::Index);
+}
+
+bool Sema::isMutablePlace(const ExprPtr& e, const SourceLoc& loc, const std::string& what) {
+    if (!e) fail(loc, "cannot mutate " + what);
+    if (e->kind == Expr::Kind::Ident) {
+        VarInfo* v = lookupVar(e->str_value);
+        if (!v) {
+            fail(loc, "cannot mutate " + what + ": '" + e->str_value +
+                          "' is not a mutable variable");
+        }
+        if (!v->mutable_) {
+            fail(loc, "cannot mutate " + what + ": '" + e->str_value + "' is immutable");
+        }
+        if (v->lambda_depth != current_lambda_depth_) {
+            fail(loc, "cannot mutate " + what + ": '" + e->str_value +
+                          "' is captured by value in a closure");
+        }
+        for (const std::string& root : protected_iter_roots_) {
+            if (root == e->str_value) {
+                fail(loc, "cannot mutate " + what + ": '" + e->str_value +
+                              "' is being iterated over by an active for loop");
+            }
+        }
+        return true;
+    }
+    if (e->kind == Expr::Kind::Field || e->kind == Expr::Kind::Index) {
+        return isMutablePlace(e->a, loc, what);
+    }
+    fail(loc, "cannot mutate " + what + ": expression is not a mutable place");
+}
+
+TypePtr Sema::checkAssign(const ExprPtr& e, const TypePtr& expected) {
+    if (!isLValueKind(e->a)) {
+        fail(e->loc, "invalid assignment target");
+    }
+    TypePtr targetType = pruneType(checkExpr(e->a));
+    if (targetType->kind == TypeKind::Never) {
+        fail(e->loc, "cannot assign to an expression of type Never");
+    }
+    if (e->a->kind == Expr::Kind::Index) {
+        TypePtr base = pruneType(e->a->a->type);
+        if (base->kind == TypeKind::String) {
+            fail(e->loc, "strings are immutable; cannot assign to a string index");
+        }
+    }
+    isMutablePlace(e->a, e->loc, "assignment target");
+
+    if (e->op != "=") {
+        bool ok = false;
+        if (e->op == "+=") {
+            ok = targetType->kind == TypeKind::Int || targetType->kind == TypeKind::Float ||
+                 targetType->kind == TypeKind::String;
+        } else if (e->op == "-=" || e->op == "*=" || e->op == "/=" || e->op == "%=") {
+            ok = targetType->kind == TypeKind::Int || targetType->kind == TypeKind::Float;
+        } else if (e->op == "&=" || e->op == "|=" || e->op == "^=" ||
+                   e->op == "<<=" || e->op == ">>=") {
+            ok = targetType->kind == TypeKind::Int;
+        }
+        if (!ok) {
+            fail(e->loc, "compound assignment '" + e->op + "' is not defined for " +
+                             typeToString(targetType));
+        }
+    }
+
+    TypePtr rhs = pruneType(checkExpr(e->b, targetType));
+    if (rhs->kind == TypeKind::Never && e->op != "=") {
+        fail(e->loc, "right-hand side of compound assignment cannot have type Never");
+    }
+    if (rhs->kind != TypeKind::Never) {
+        requireAssignable(targetType, rhs, e->loc, "assignment");
+    }
+    return makePrimType(TypeKind::Unit);
+}
+
+TypePtr Sema::checkIf(const ExprPtr& e, const TypePtr& expected) {
+    TypePtr cond = pruneType(checkExpr(e->a, makePrimType(TypeKind::Bool)));
+    if (cond->kind == TypeKind::Never) {
+        fail(e->loc, "if condition cannot have type Never");
+    }
+    if (cond->kind != TypeKind::Bool) {
+        fail(e->loc, "if condition must be Bool, found " + typeToString(cond));
+    }
+    if (e->c) {
+        checkBlock(e->block, expected, true);
+        TypePtr elseType = checkExpr(e->c, expected);
+        TypePtr thenType = pruneType(e->block->type);
+        return joinTypes(thenType, elseType, e->loc);
+    }
+    checkBlock(e->block, makePrimType(TypeKind::Unit), true);
+    return makePrimType(TypeKind::Unit);
+}
+
+TypePtr Sema::checkTry(const ExprPtr& e, const TypePtr& expected) {
+    TypePtr ot = pruneType(checkExpr(e->a));
+    if (ot->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+    if (isOptionType(ot)) {
+        if (!isOptionType(current_ret_)) {
+            fail(e->loc, "'?' on Option requires the enclosing function or closure to return Option");
+        }
+        return ot->args[0];
+    }
+    if (isResultType(ot)) {
+        if (!isResultType(current_ret_)) {
+            fail(e->loc, "'?' on Result requires the enclosing function or closure to return Result");
+        }
+        TypePtr retE = pruneType(current_ret_)->args[1];
+        if (!unify(ot->args[1], retE)) {
+            fail(e->loc, "'?' error type mismatch: Result error type is " +
+                             typeToString(ot->args[1]) + " but enclosing function returns " +
+                             typeToString(current_ret_));
+        }
+        return ot->args[0];
+    }
+    fail(e->loc, "'?' requires an Option or Result value, found " + typeToString(ot));
+}
+
+TypePtr Sema::checkLambda(const ExprPtr& e, const TypePtr& expected) {
+    TypePtr ex = expected ? pruneType(expected) : nullptr;
+    TypePtr expectedFn;
+    if (ex && ex->kind == TypeKind::Function) expectedFn = ex;
+
+    std::vector<TypePtr> paramTypes;
+    std::unordered_set<std::string> names;
+    for (size_t i = 0; i < e->lambda_params.size(); ++i) {
+        const LambdaParam& p = e->lambda_params[i];
+        if (!names.insert(p.name).second) {
+            fail(p.loc, "duplicate lambda parameter '" + p.name + "'");
+        }
+        TypePtr pt;
+        if (p.type) {
+            pt = resolveTypeExpr(p.type, current_type_params_, false);
+        } else if (expectedFn && i < expectedFn->args.size()) {
+            pt = expectedFn->args[i];
+        } else {
+            fail(p.loc, "lambda parameter '" + p.name + "' needs a type annotation");
+        }
+        paramTypes.push_back(pt);
+    }
+    if (expectedFn && expectedFn->args.size() != paramTypes.size()) {
+        fail(e->loc, "lambda expects " + std::to_string(paramTypes.size()) +
+                         " parameter(s), but the expected function type has " +
+                         std::to_string(expectedFn->args.size()));
+    }
+
+    TypePtr ret;
+    if (e->lambda_ret) {
+        ret = resolveTypeExpr(e->lambda_ret, current_type_params_, true);
+    } else if (expectedFn) {
+        ret = expectedFn->ret;
+    } else {
+        ret = freshTypeVar();
+    }
+
+    TypePtr savedRet = current_ret_;
+    auto savedTypeParams = current_type_params_;
+    int savedLambdaDepth = current_lambda_depth_;
+    int savedLoopDepth = loop_depth_;
+    bool savedAllowReturn = allow_return_;
+
+    current_ret_ = ret;
+    current_lambda_depth_ = savedLambdaDepth + 1;
+    loop_depth_ = 0;
+    allow_return_ = true;
+
+    pushScope();
+    for (size_t i = 0; i < e->lambda_params.size(); ++i) {
+        VarInfo vi;
+        vi.type = paramTypes[i];
+        vi.mutable_ = false;
+        vi.lambda_depth = current_lambda_depth_;
+        vi.loc = e->lambda_params[i].loc;
+        declareVar(e->lambda_params[i].name, vi, e->lambda_params[i].loc);
+    }
+
+    TypePtr bodyType;
+    std::unordered_set<std::string> captures;
+    active_lambda_captures_.push_back(&captures);
+    if (e->lambda_is_block) {
+        checkBlock(e->block, ret, false);
+        bodyType = pruneType(e->block->type);
+    } else {
+        bodyType = pruneType(checkExpr(e->lambda_body, ret));
+    }
+    active_lambda_captures_.pop_back();
+
+    TypePtr retP = pruneType(ret);
+    if (bodyType->kind == TypeKind::Never) {
+        if (retP->kind == TypeKind::TypeVar) {
+            retP->var->binding = makePrimType(TypeKind::Never);
+            retP = pruneType(retP);
+        }
+    } else if (retP->kind != TypeKind::Never) {
+        requireAssignable(retP, bodyType, e->loc, "lambda body");
+        retP = pruneType(retP);
+    } else {
+        fail(e->loc, "lambda declared Never must diverge");
+    }
+
+    popScope();
+    current_ret_ = savedRet;
+    current_type_params_ = savedTypeParams;
+    current_lambda_depth_ = savedLambdaDepth;
+    loop_depth_ = savedLoopDepth;
+    allow_return_ = savedAllowReturn;
+
+    e->lambda_param_types = paramTypes;
+    e->lambda_ret_type = retP;
+    e->lambda_captures.assign(captures.begin(), captures.end());
+    std::sort(e->lambda_captures.begin(), e->lambda_captures.end());
+    return makeFunctionType(paramTypes, retP);
+}
+
+// ---------------------------------------------------------------------------
+// Pattern matching
+// ---------------------------------------------------------------------------
+
+void Sema::checkPattern(const PatternPtr& p, const TypePtr& scrutinee,
+                        std::unordered_set<std::string>& bindingNames) {
+    TypePtr st = pruneType(scrutinee);
+    p->type = st;
+    switch (p->kind) {
+        case Pattern::Kind::Wildcard:
+            return;
+        case Pattern::Kind::Binding: {
+            if (!bindingNames.insert(p->name).second) {
+                fail(p->loc, "duplicate pattern binding '" + p->name + "'");
+            }
+            VarInfo vi;
+            vi.type = st;
+            vi.mutable_ = false;
+            vi.lambda_depth = current_lambda_depth_;
+            vi.loc = p->loc;
+            declareVar(p->name, vi, p->loc);
+            return;
+        }
+        case Pattern::Kind::IntLit:
+            if (st->kind != TypeKind::Int) {
+                fail(p->loc, "integer pattern cannot match value of type " + typeToString(st));
+            }
+            return;
+        case Pattern::Kind::BoolLit:
+            if (st->kind != TypeKind::Bool) {
+                fail(p->loc, "boolean pattern cannot match value of type " + typeToString(st));
+            }
+            return;
+        case Pattern::Kind::StringLit:
+            if (st->kind != TypeKind::String) {
+                fail(p->loc, "string pattern cannot match value of type " + typeToString(st));
+            }
+            return;
+        case Pattern::Kind::EnumVariant: {
+            if (st->kind != TypeKind::Enum || !st->edef) {
+                fail(p->loc, "enum pattern cannot match value of type " + typeToString(st));
+            }
+            EnumDecl* edef = st->edef;
+            size_t sep = p->path.find("::");
+            if (sep == std::string::npos) {
+                fail(p->loc, "enum variant pattern must be qualified as Enum::Variant");
+            }
+            std::string prefix = p->path.substr(0, sep);
+            std::string vname = p->path.substr(sep + 2);
+            if (vname.find("::") != std::string::npos) {
+                fail(p->loc, "invalid enum variant pattern '" + p->path + "'");
+            }
+            if (prefix != edef->name) {
+                bool aliasOk = false;
+                if (alias_decls_.count(prefix)) {
+                    TypePtr at = pruneType(resolveAlias(prefix, p->loc));
+                    if (at->kind == TypeKind::Enum && at->edef == edef) {
+                        std::unordered_map<long long, TypePtr> binds;
+                        if (matchTypePattern(at, st, binds)) aliasOk = true;
+                    }
+                }
+                if (!aliasOk) {
+                    fail(p->loc, "pattern '" + p->path + "' does not match enum '" + edef->name + "'");
+                }
+            }
+            int vidx = -1;
+            for (size_t i = 0; i < edef->variants.size(); ++i) {
+                if (edef->variants[i].name == vname) { vidx = static_cast<int>(i); break; }
+            }
+            if (vidx < 0) {
+                fail(p->loc, "enum '" + edef->name + "' has no variant '" + vname + "'");
+            }
+            EnumVariant& variant = edef->variants[vidx];
+            p->enum_def = edef;
+            p->variant_index = vidx;
+            if (p->args.size() != variant.resolved_types.size()) {
+                fail(p->loc, "pattern '" + p->path + "' expects " +
+                                 std::to_string(variant.resolved_types.size()) +
+                                 " binding(s), got " + std::to_string(p->args.size()));
+            }
+            std::unordered_map<long long, TypePtr> subst;
+            for (int i = 0; i < edef->type_param_count; ++i) {
+                subst[typeParamKey(edef->owner_id, i)] = st->args[i];
+            }
+            for (size_t i = 0; i < p->args.size(); ++i) {
+                TypePtr ft = pruneType(substituteType(variant.resolved_types[i], subst));
+                checkPattern(p->args[i], ft, bindingNames);
+            }
+            return;
+        }
+    }
+}
+
+TypePtr Sema::checkMatch(const ExprPtr& e, const TypePtr& expected) {
+    TypePtr st = pruneType(checkExpr(e->a));
+    if (st->kind == TypeKind::Never) {
+        fail(e->loc, "match value cannot have type Never");
+    }
+    if (st->kind == TypeKind::TypeVar) {
+        fail(e->loc, "cannot match on a value with an unknown type");
+    }
+    if (e->arms.empty()) fail(e->loc, "match must have at least one arm");
+
+    bool catchAll = false;
+    TypePtr result;
+    bool haveResult = false;
+
+    for (size_t ai = 0; ai < e->arms.size(); ++ai) {
+        MatchArm& arm = e->arms[ai];
+        if (catchAll) fail(arm.loc, "unreachable match arm after a catch-all pattern");
+
+        pushScope();
+        std::unordered_set<std::string> bindingNames;
+        checkPattern(arm.pattern, st, bindingNames);
+
+        bool armCatch = arm.pattern->kind == Pattern::Kind::Wildcard ||
+                        arm.pattern->kind == Pattern::Kind::Binding;
+        if (armCatch) {
+            catchAll = true;
+        }
+
+        TypePtr bodyType = checkExpr(arm.body, expected);
+        popScope();
+        if (!haveResult) {
+            result = pruneType(bodyType);
+            haveResult = true;
+        } else {
+            result = joinTypes(result, bodyType, arm.body->loc);
+        }
+    }
+
+    std::vector<TypePtr> types = {st};
+    std::vector<std::vector<PatternPtr>> rows;
+    for (auto& arm : e->arms) rows.push_back({arm.pattern});
+    if (!patternsCover(types, rows)) {
+        fail(e->loc, "non-exhaustive match; add a wildcard '_' arm or cover every case");
+    }
+
+    return result ? result : makePrimType(TypeKind::Unit);
+}
+
+bool Sema::patternsCover(const std::vector<TypePtr>& types,
+                         const std::vector<std::vector<PatternPtr>>& rows) const {
+    if (types.empty()) return !rows.empty();
+    if (rows.empty()) return false;
+    TypePtr t = pruneType(types[0]);
+    if (!t) return false;
+
+    if (t->kind == TypeKind::Enum && t->edef) {
+        EnumDecl* edef = t->edef;
+        for (size_t vi = 0; vi < edef->variants.size(); ++vi) {
+            std::unordered_map<long long, TypePtr> subst;
+            for (int i = 0; i < edef->type_param_count && i < static_cast<int>(t->args.size()); ++i) {
+                subst[typeParamKey(edef->owner_id, i)] = t->args[i];
+            }
+            std::vector<TypePtr> newTypes;
+            for (auto& ft : edef->variants[vi].resolved_types) {
+                newTypes.push_back(substituteType(ft, subst));
+            }
+            for (size_t i = 1; i < types.size(); ++i) newTypes.push_back(types[i]);
+            std::vector<std::vector<PatternPtr>> newRows;
+            for (auto& row : rows) {
+                if (row.empty()) continue;
+                PatternPtr p = row[0];
+                if (p->kind == Pattern::Kind::Wildcard || p->kind == Pattern::Kind::Binding) {
+                    newRows.emplace_back(row.begin() + 1, row.end());
+                } else if (p->kind == Pattern::Kind::EnumVariant && p->enum_def == edef &&
+                           p->variant_index == static_cast<int>(vi)) {
+                    std::vector<PatternPtr> r = p->args;
+                    r.insert(r.end(), row.begin() + 1, row.end());
+                    newRows.push_back(std::move(r));
+                }
+            }
+            if (!patternsCover(newTypes, newRows)) return false;
+        }
+        return true;
+    }
+
+    if (t->kind == TypeKind::Bool) {
+        for (bool val : {false, true}) {
+            std::vector<TypePtr> newTypes(types.begin() + 1, types.end());
+            std::vector<std::vector<PatternPtr>> newRows;
+            for (auto& row : rows) {
+                if (row.empty()) continue;
+                PatternPtr p = row[0];
+                if (p->kind == Pattern::Kind::Wildcard || p->kind == Pattern::Kind::Binding) {
+                    newRows.emplace_back(row.begin() + 1, row.end());
+                } else if (p->kind == Pattern::Kind::BoolLit && p->bool_value == val) {
+                    newRows.emplace_back(row.begin() + 1, row.end());
+                }
+            }
+            if (!patternsCover(newTypes, newRows)) return false;
+        }
+        return true;
+    }
+
+    // Int, String, Unit, structs, arrays, maps, functions and type parameters:
+    // only irrefutable patterns contribute to exhaustiveness.
+    std::vector<TypePtr> newTypes(types.begin() + 1, types.end());
+    std::vector<std::vector<PatternPtr>> newRows;
+    for (auto& row : rows) {
+        if (row.empty()) continue;
+        PatternPtr p = row[0];
+        if (p->kind == Pattern::Kind::Wildcard || p->kind == Pattern::Kind::Binding) {
+            newRows.emplace_back(row.begin() + 1, row.end());
+        }
+    }
+    return patternsCover(newTypes, newRows);
+}
+
+// ---------------------------------------------------------------------------
+// Calls, methods, and traits
+// ---------------------------------------------------------------------------
+
+TypePtr Sema::instantiateFunction(FnDecl* fn, const std::vector<TypePtr>& args,
+                                  const SourceLoc& loc) {
+    if (args.size() != fn->resolved_type_params.size()) {
+        fail(loc, "wrong number of type arguments for function '" + fn->name + "'");
+    }
+    std::unordered_map<long long, TypePtr> subst;
+    for (size_t i = 0; i < args.size(); ++i) {
+        subst[typeParamKey(fn->owner_id, static_cast<int>(i))] = args[i];
+    }
+    return substituteType(makeFunctionType(fn->resolved_params, fn->resolved_ret), subst);
+}
+
+ImplInfo* Sema::findTraitImplForMethod(const TypePtr& receiverIn, const std::string& method,
+                                       TraitDecl** outTrait, const SourceLoc& loc) {
+    TypePtr receiver = pruneType(receiverIn);
+    ImplInfo* found = nullptr;
+    TraitDecl* foundTrait = nullptr;
+    for (ImplInfo* impl : res_.trait_impls) {
+        if (!impl->trait || !impl->method_index.count(method)) continue;
+        std::unordered_map<long long, TypePtr> binds;
+        if (!matchTypePattern(impl->target, receiver, binds)) continue;
+        if (found) {
+            fail(loc, "ambiguous trait method '" + method + "' for type '" +
+                          typeToString(receiver) + "' (implemented by traits '" +
+                          foundTrait->name + "' and '" + impl->trait->name + "')");
+        }
+        found = impl;
+        foundTrait = impl->trait;
+    }
+    if (outTrait) *outTrait = foundTrait;
+    return found;
+}
+
+TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
+    ExprPtr callee = e->a;
+
+    if (callee->kind == Expr::Kind::Ident) {
+        const std::string& name = callee->str_value;
+        bool isLocal = lookupVar(name) != nullptr;
+        bool isConst = res_.consts.count(name) != 0;
+        if (!isLocal && !isConst) {
+            auto fit = res_.functions.find(name);
+            if (fit != res_.functions.end()) {
+                FnDecl* fn = fit->second;
+                callee->ref_kind = RefKind::Function;
+                callee->ref_name = name;
+                size_t n = fn->resolved_params.size();
+                if (e->args.size() != n) {
+                    fail(e->loc, "function '" + name + "' expects " + std::to_string(n) +
+                                     " argument(s), got " + std::to_string(e->args.size()));
+                }
+                bool anyNever = false;
+                if (fn->type_param_count == 0) {
+                    for (size_t i = 0; i < n; ++i) {
+                        TypePtr at = pruneType(checkExpr(e->args[i], fn->resolved_params[i]));
+                        if (at->kind == TypeKind::Never) anyNever = true;
+                    }
+                    callee->type = makeFunctionType(fn->resolved_params, fn->resolved_ret);
+                    return anyNever ? makePrimType(TypeKind::Never) : fn->resolved_ret;
+                }
+
+                std::unordered_map<long long, TypePtr> subst;
+                std::vector<TypePtr> freshArgs;
+                for (int i = 0; i < fn->type_param_count; ++i) {
+                    TypePtr tv = freshTypeVar();
+                    freshArgs.push_back(tv);
+                    subst[typeParamKey(fn->owner_id, i)] = tv;
+                }
+                std::vector<TypePtr> instParams;
+                for (auto& pt : fn->resolved_params) {
+                    instParams.push_back(pruneType(substituteType(pt, subst)));
+                }
+                TypePtr instRet = pruneType(substituteType(fn->resolved_ret, subst));
+                for (size_t i = 0; i < n; ++i) {
+                    TypePtr at = pruneType(checkExpr(e->args[i], instParams[i]));
+                    if (at->kind == TypeKind::Never) anyNever = true;
+                }
+                if (!anyNever && expected) {
+                    TypePtr ex = pruneType(expected);
+                    if (instRet->kind != TypeKind::Never && !unify(ex, instRet)) {
+                        fail(e->loc, "type mismatch: expected " + typeToString(ex) +
+                                         ", found " + typeToString(instRet));
+                    }
+                }
+                if (anyNever) {
+                    callee->type = makeFunctionType(instParams, instRet);
+                    return makePrimType(TypeKind::Never);
+                }
+                std::vector<TypePtr> concrete;
+                for (size_t i = 0; i < freshArgs.size(); ++i) {
+                    TypePtr a = pruneType(freshArgs[i]);
+                    if (a->kind == TypeKind::TypeVar) {
+                        fail(e->loc, "cannot infer type parameter " + std::to_string(i + 1) +
+                                         " of function '" + name + "'; add a type annotation");
+                    }
+                    concrete.push_back(a);
+                }
+                checkTraitBounds(fn->resolved_type_params, concrete, e->loc);
+                callee->ref_type_args = concrete;
+                callee->type = makeFunctionType(instParams, instRet);
+                return instRet;
+            }
+            if (builtin_funcs_.count(name)) {
+                callee->ref_kind = RefKind::BuiltinFunc;
+                callee->ref_name = name;
+                return checkBuiltinCall(e, name, expected);
+            }
+            if (name == "PI") {
+                fail(e->loc, "PI is a constant, not a function");
+            }
+            size_t sep = name.find("::");
+            if (sep != std::string::npos) {
+                std::string prefix = name.substr(0, sep);
+                std::string suffix = name.substr(sep + 2);
+                if (suffix.find("::") != std::string::npos) {
+                    fail(e->loc, "invalid qualified name '" + name + "'");
+                }
+                auto eit = res_.enums.find(prefix);
+                if (eit != res_.enums.end()) {
+                    bool hasVariant = false;
+                    for (auto& v : eit->second->variants) {
+                        if (v.name == suffix) { hasVariant = true; break; }
+                    }
+                    if (hasVariant) {
+                        return checkEnumConstructor(e, eit->second, suffix, true, expected);
+                    }
+                    return checkStaticMethodCall(e, prefix, suffix, expected);
+                }
+                if (res_.structs.count(prefix)) {
+                    return checkStaticMethodCall(e, prefix, suffix, expected);
+                }
+                if (alias_decls_.count(prefix)) {
+                    TypePtr at = pruneType(resolveAlias(prefix, e->loc));
+                    if (at->kind == TypeKind::Enum) {
+                        bool hasVariant = false;
+                        for (auto& v : at->edef->variants) {
+                            if (v.name == suffix) { hasVariant = true; break; }
+                        }
+                        if (hasVariant) {
+                            return checkEnumConstructor(e, at->edef, suffix, true, expected, at);
+                        }
+                        return checkStaticMethodCall(e, prefix, suffix, expected);
+                    }
+                    if (at->kind == TypeKind::Struct) {
+                        return checkStaticMethodCall(e, prefix, suffix, expected);
+                    }
+                    fail(e->loc, "type alias '" + prefix + "' does not name a struct or enum");
+                }
+                fail(e->loc, "unknown type or function '" + prefix + "' in '" + name + "'");
+            }
+            fail(e->loc, "unknown function '" + name + "'");
+        }
+    }
+
+    // Function value call.
+    TypePtr ft = pruneType(checkExpr(callee));
+    if (ft->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+    if (ft->kind != TypeKind::Function) {
+        fail(e->loc, "cannot call a value of type " + typeToString(ft));
+    }
+    if (e->args.size() != ft->args.size()) {
+        fail(e->loc, "function value expects " + std::to_string(ft->args.size()) +
+                         " argument(s), got " + std::to_string(e->args.size()));
+    }
+    bool anyNever = false;
+    for (size_t i = 0; i < e->args.size(); ++i) {
+        TypePtr at = pruneType(checkExpr(e->args[i], ft->args[i]));
+        if (at->kind == TypeKind::Never) anyNever = true;
+    }
+    if (anyNever) return makePrimType(TypeKind::Never);
+    return ft->ret;
+}
+
+TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeName,
+                                    const std::string& methodName, const TypePtr& expected) {
+    ExprPtr callee = e->a;
+    std::vector<ImplInfo*> impls;
+    TypePtr aliasTarget;
+    if (auto sit = res_.structs.find(typeName); sit != res_.structs.end()) {
+        auto it = res_.struct_impls.find(sit->second);
+        if (it != res_.struct_impls.end()) impls = it->second;
+    } else if (auto eit = res_.enums.find(typeName); eit != res_.enums.end()) {
+        if (eit->second->builtin) {
+            fail(e->loc, "builtin type '" + typeName + "' has no static methods");
+        }
+        auto it = res_.enum_impls.find(eit->second);
+        if (it != res_.enum_impls.end()) impls = it->second;
+    } else if (alias_decls_.count(typeName)) {
+        aliasTarget = pruneType(resolveAlias(typeName, e->loc));
+        if (aliasTarget->kind == TypeKind::Struct && aliasTarget->sdef) {
+            auto it = res_.struct_impls.find(aliasTarget->sdef);
+            if (it != res_.struct_impls.end()) impls = it->second;
+        } else if (aliasTarget->kind == TypeKind::Enum && aliasTarget->edef) {
+            if (aliasTarget->edef->builtin) {
+                fail(e->loc, "builtin type '" + aliasTarget->edef->name +
+                                 "' has no static methods");
+            }
+            auto it = res_.enum_impls.find(aliasTarget->edef);
+            if (it != res_.enum_impls.end()) impls = it->second;
+        } else {
+            fail(e->loc, "type alias '" + typeName + "' does not name a struct or enum");
+        }
+    } else {
+        fail(e->loc, "unknown type '" + typeName + "'");
+    }
+
+    ImplInfo* foundImpl = nullptr;
+    MethodInfo* found = nullptr;
+    for (ImplInfo* impl : impls) {
+        auto mit = impl->method_index.find(methodName);
+        if (mit == impl->method_index.end()) continue;
+        MethodInfo& m = impl->methods[mit->second];
+        if (m.has_self) {
+            fail(e->loc, "method '" + typeName + "::" + methodName +
+                             "' requires a receiver; call it as value." + methodName + "(...)");
+        }
+        foundImpl = impl;
+        found = &m;
+        break;
+    }
+    if (!found) {
+        fail(e->loc, "type '" + typeName + "' has no static method '" + methodName + "'");
+    }
+    if (e->args.size() != found->param_types.size()) {
+        fail(e->loc, "static method '" + typeName + "::" + methodName + "' expects " +
+                         std::to_string(found->param_types.size()) + " argument(s), got " +
+                         std::to_string(e->args.size()));
+    }
+
+    std::unordered_map<long long, TypePtr> subst;
+    std::vector<TypePtr> freshArgs;
+    int totalTypeParams = foundImpl->type_param_count +
+                          static_cast<int>(found->method_type_params.size());
+    if (aliasTarget) {
+        std::unordered_map<long long, TypePtr> implBinds;
+        if (!matchTypePattern(foundImpl->target, aliasTarget, implBinds)) {
+            fail(e->loc, "static method '" + typeName + "::" + methodName +
+                             "' is not available for the alias target type");
+        }
+        for (int i = 0; i < foundImpl->type_param_count; ++i) {
+            auto bit = implBinds.find(typeParamKey(foundImpl->owner_id, i));
+            if (bit == implBinds.end()) {
+                fail(e->loc, "cannot infer type parameters of static method '" + typeName +
+                                 "::" + methodName + "'");
+            }
+            TypePtr a = pruneType(bit->second);
+            freshArgs.push_back(a);
+            subst[typeParamKey(foundImpl->owner_id, i)] = a;
+        }
+        for (size_t j = 0; j < found->method_type_params.size(); ++j) {
+            int idx = foundImpl->type_param_count + static_cast<int>(j);
+            TypePtr tv = freshTypeVar();
+            freshArgs.push_back(tv);
+            subst[typeParamKey(foundImpl->owner_id, idx)] = tv;
+        }
+    } else {
+        for (int i = 0; i < totalTypeParams; ++i) {
+            TypePtr tv = freshTypeVar();
+            freshArgs.push_back(tv);
+            subst[typeParamKey(foundImpl->owner_id, i)] = tv;
+        }
+    }
+    std::vector<TypePtr> instParams;
+    for (auto& pt : found->param_types) instParams.push_back(pruneType(substituteType(pt, subst)));
+    TypePtr instRet = pruneType(substituteType(found->ret_type, subst));
+
+    bool anyNever = false;
+    for (size_t i = 0; i < e->args.size(); ++i) {
+        TypePtr at = pruneType(checkExpr(e->args[i], instParams[i]));
+        if (at->kind == TypeKind::Never) anyNever = true;
+    }
+    if (!anyNever && expected) {
+        TypePtr ex = pruneType(expected);
+        if (instRet->kind != TypeKind::Never && !unify(ex, instRet)) {
+            fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
+                             typeToString(instRet));
+        }
+    }
+    if (anyNever) {
+        callee->ref_kind = RefKind::StaticMethod;
+        callee->ref_impl = foundImpl->index;
+        callee->ref_name = methodName;
+        return makePrimType(TypeKind::Never);
+    }
+    std::vector<TypePtr> concrete;
+    for (auto& tv : freshArgs) {
+        TypePtr a = pruneType(tv);
+        if (a->kind == TypeKind::TypeVar) {
+            fail(e->loc, "cannot infer type parameters of static method '" + typeName + "::" +
+                             methodName + "'");
+        }
+        concrete.push_back(a);
+    }
+    std::vector<TypePtr> allTypeParams = foundImpl->type_params;
+    for (auto& mtp : found->method_type_params) allTypeParams.push_back(mtp);
+    checkTraitBounds(allTypeParams, concrete, e->loc);
+    callee->ref_kind = RefKind::StaticMethod;
+    callee->ref_impl = foundImpl->index;
+    callee->ref_name = methodName;
+    callee->ref_type_args = concrete;
+    callee->type = makeFunctionType(instParams, instRet);
+    return instRet;
+}
+
+TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
+    TypePtr rt = pruneType(checkExpr(e->a));
+    if (rt->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+    if (rt->kind == TypeKind::TypeVar) {
+        fail(e->loc, "cannot call method '" + e->op + "' on a value with an unknown type");
+    }
+    const std::string& name = e->op;
+
+    if (rt->kind == TypeKind::Array || rt->kind == TypeKind::Map ||
+        isOptionType(rt) || isResultType(rt) ||
+        rt->kind == TypeKind::Channel || rt->kind == TypeKind::JoinHandle ||
+        rt->kind == TypeKind::Json) {
+        return checkBuiltinMethod(e, rt, name, expected);
+    }
+    if (rt->kind == TypeKind::String) {
+        static const std::unordered_set<std::string> stringMethods = {
+            "len", "is_empty", "trim", "split", "contains", "starts_with",
+            "ends_with", "replace", "to_upper", "to_lower", "repeat",
+            "parse_int", "parse_float", "slice", "chars",
+        };
+        if (stringMethods.count(name)) {
+            return checkBuiltinMethod(e, rt, name, expected);
+        }
+    }
+    if (rt->kind == TypeKind::Int || rt->kind == TypeKind::Float) {
+        static const std::unordered_set<std::string> numericMethods = {
+            "abs", "sqrt", "floor", "ceil", "round", "sin", "cos", "tan",
+            "log", "exp", "pow", "to_float", "to_int", "to_string",
+        };
+        if (numericMethods.count(name)) {
+            return checkBuiltinMethod(e, rt, name, expected);
+        }
+    }
+    if (rt->kind == TypeKind::Bool && (name == "to_string" || name == "to_int")) {
+        return checkBuiltinMethod(e, rt, name, expected);
+    }
+
+    if (rt->kind == TypeKind::Struct ||
+        (rt->kind == TypeKind::Enum && rt->edef && !rt->edef->builtin)) {
+        std::vector<ImplInfo*> impls;
+        if (rt->kind == TypeKind::Struct) {
+            auto it = res_.struct_impls.find(rt->sdef);
+            if (it != res_.struct_impls.end()) impls = it->second;
+        } else {
+            auto it = res_.enum_impls.find(rt->edef);
+            if (it != res_.enum_impls.end()) impls = it->second;
+        }
+        for (ImplInfo* impl : impls) {
+            auto mit = impl->method_index.find(name);
+            if (mit == impl->method_index.end()) continue;
+            MethodInfo& m = impl->methods[mit->second];
+            if (!m.has_self) {
+                fail(e->loc, "method '" + name + "' is static; call it as " +
+                                 (rt->sdef ? rt->sdef->name : rt->edef->name) + "::" + name +
+                                 "(...)");
+            }
+            std::unordered_map<long long, TypePtr> binds;
+            if (!matchTypePattern(impl->target, rt, binds)) continue;
+            for (auto& mtp : m.method_type_params) {
+                binds[typeParamKey(mtp->owner_id, mtp->index)] = freshTypeVar();
+            }
+            if (e->args.size() != m.param_types.size() - 1) {
+                fail(e->loc, "method '" + name + "' expects " +
+                                 std::to_string(m.param_types.size() - 1) +
+                                 " argument(s), got " + std::to_string(e->args.size()));
+            }
+            bool anyNever = false;
+            for (size_t i = 0; i < e->args.size(); ++i) {
+                TypePtr expectedArg = pruneType(substituteType(m.param_types[i + 1], binds));
+                TypePtr at = pruneType(checkExpr(e->args[i], expectedArg));
+                if (at->kind == TypeKind::Never) anyNever = true;
+            }
+            TypePtr retT = pruneType(substituteType(m.ret_type, binds));
+            if (!anyNever) {
+                if (expected && retT->kind != TypeKind::Never) {
+                    TypePtr ex = pruneType(expected);
+                    if (!unify(ex, retT)) {
+                        fail(e->loc, "type mismatch: expected " + typeToString(ex) +
+                                         ", found " + typeToString(retT));
+                    }
+                }
+            }
+            std::vector<TypePtr> concrete;
+            if (!anyNever) {
+                for (int i = 0; i < impl->type_param_count; ++i) {
+                    auto bit = binds.find(typeParamKey(impl->owner_id, i));
+                    if (bit == binds.end()) {
+                        fail(e->loc, "cannot infer type parameters of method '" + name + "'");
+                    }
+                    TypePtr a = pruneType(bit->second);
+                    if (a->kind == TypeKind::TypeVar) {
+                        fail(e->loc, "cannot infer type parameters of method '" + name + "'");
+                    }
+                    concrete.push_back(a);
+                }
+                for (auto& mtp : m.method_type_params) {
+                    auto bit = binds.find(typeParamKey(mtp->owner_id, mtp->index));
+                    if (bit == binds.end()) {
+                        fail(e->loc, "cannot infer type parameter '" + mtp->name +
+                                         "' of method '" + name + "'");
+                    }
+                    TypePtr a = pruneType(bit->second);
+                    if (a->kind == TypeKind::TypeVar) {
+                        fail(e->loc, "cannot infer type parameter '" + mtp->name +
+                                         "' of method '" + name + "'");
+                    }
+                    concrete.push_back(a);
+                }
+                std::vector<TypePtr> allTypeParams = impl->type_params;
+                for (auto& mtp : m.method_type_params) allTypeParams.push_back(mtp);
+                checkTraitBounds(allTypeParams, concrete, e->loc);
+            }
+            e->method_kind = MethodKind::Inherent;
+            e->method_impl = impl->index;
+            e->method_type_args = concrete;
+            return anyNever ? makePrimType(TypeKind::Never) : retT;
+        }
+
+        // Trait methods implemented for a concrete struct/enum.
+        TraitDecl* trait = nullptr;
+        ImplInfo* timpl = findTraitImplForMethod(rt, name, &trait, e->loc);
+        if (timpl) {
+            MethodInfo& m = timpl->methods[timpl->method_index[name]];
+            std::unordered_map<long long, TypePtr> binds;
+            if (!matchTypePattern(timpl->target, rt, binds)) {
+                fail(e->loc, "internal error: trait impl target did not match receiver");
+            }
+            {
+                std::vector<TypePtr> implArgs;
+                for (int i = 0; i < timpl->type_param_count; ++i) {
+                    auto bit = binds.find(typeParamKey(timpl->owner_id, i));
+                    if (bit == binds.end()) {
+                        fail(e->loc, "cannot infer type parameters for trait method '" + name + "'");
+                    }
+                    implArgs.push_back(pruneType(bit->second));
+                }
+                checkTraitBounds(timpl->type_params, implArgs, e->loc);
+            }
+            if (e->args.size() != m.param_types.size() - 1) {
+                fail(e->loc, "method '" + name + "' expects " +
+                                 std::to_string(m.param_types.size() - 1) +
+                                 " argument(s), got " + std::to_string(e->args.size()));
+            }
+            bool anyNever = false;
+            for (size_t i = 0; i < e->args.size(); ++i) {
+                TypePtr expectedArg = pruneType(substituteType(m.param_types[i + 1], binds));
+                TypePtr at = pruneType(checkExpr(e->args[i], expectedArg));
+                if (at->kind == TypeKind::Never) anyNever = true;
+            }
+            TypePtr retT = pruneType(substituteType(m.ret_type, binds));
+            if (!anyNever && expected && retT->kind != TypeKind::Never) {
+                TypePtr ex = pruneType(expected);
+                if (!unify(ex, retT)) {
+                    fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
+                                     typeToString(retT));
+                }
+            }
+            e->method_kind = MethodKind::Trait;
+            e->method_trait = trait->name;
+            return anyNever ? makePrimType(TypeKind::Never) : retT;
+        }
+        if (rt->kind == TypeKind::Struct && rt->sdef) {
+            for (size_t i = 0; i < rt->sdef->fields.size(); ++i) {
+                if (rt->sdef->fields[i].name != name) continue;
+                std::unordered_map<long long, TypePtr> subst;
+                for (size_t j = 0; j < rt->args.size(); ++j) {
+                    subst[typeParamKey(rt->sdef->owner_id, static_cast<int>(j))] = rt->args[j];
+                }
+                TypePtr ft = pruneType(substituteType(rt->sdef->resolved_field_types[i], subst));
+                if (ft->kind != TypeKind::Function) {
+                    fail(e->loc, "field '" + name + "' is not a function and is not a method");
+                }
+                if (e->args.size() != ft->args.size()) {
+                    fail(e->loc, "function field '" + name + "' expects " +
+                                     std::to_string(ft->args.size()) + " argument(s), got " +
+                                     std::to_string(e->args.size()));
+                }
+                bool anyNever = false;
+                for (size_t j = 0; j < e->args.size(); ++j) {
+                    TypePtr at = pruneType(checkExpr(e->args[j], ft->args[j]));
+                    if (at->kind == TypeKind::Never) anyNever = true;
+                }
+                if (!anyNever && expected && pruneType(ft->ret)->kind != TypeKind::Never) {
+                    TypePtr ex = pruneType(expected);
+                    if (!unify(ex, ft->ret)) {
+                        fail(e->loc, "type mismatch: expected " + typeToString(ex) +
+                                         ", found " + typeToString(ft->ret));
+                    }
+                }
+                e->method_kind = MethodKind::FieldFunction;
+                return anyNever ? makePrimType(TypeKind::Never) : ft->ret;
+            }
+        }
+        fail(e->loc, "no method '" + name + "' on type '" + typeToString(rt) + "'");
+    }
+
+    if (rt->kind == TypeKind::TypeParam) {
+        TraitDecl* foundTrait = nullptr;
+        FnDecl* foundMethod = nullptr;
+        for (TraitDecl* bound : rt->bounds) {
+            for (auto& mp : bound->methods) {
+                if (mp->name == name) {
+                    if (foundMethod) {
+                        fail(e->loc, "ambiguous trait method '" + name + "' for type parameter '" +
+                                         rt->name + "'");
+                    }
+                    foundTrait = bound;
+                    foundMethod = mp.get();
+                }
+            }
+        }
+        if (!foundMethod) {
+            fail(e->loc, "no method '" + name + "' on type parameter '" + rt->name +
+                             "' (add a trait bound that declares it)");
+        }
+        std::unordered_map<long long, TypePtr> subst;
+        subst[typeParamKey(foundTrait->owner_id, 0)] = rt;
+        size_t n = foundMethod->resolved_params.size();
+        if (e->args.size() + 1 != n) {
+            fail(e->loc, "method '" + name + "' expects " + std::to_string(n - 1) +
+                             " argument(s), got " + std::to_string(e->args.size()));
+        }
+        bool anyNever = false;
+        for (size_t i = 0; i < e->args.size(); ++i) {
+            TypePtr expectedArg = pruneType(substituteType(foundMethod->resolved_params[i + 1], subst));
+            TypePtr at = pruneType(checkExpr(e->args[i], expectedArg));
+            if (at->kind == TypeKind::Never) anyNever = true;
+        }
+        TypePtr retT = pruneType(substituteType(foundMethod->resolved_ret, subst));
+        if (!anyNever && expected && retT->kind != TypeKind::Never) {
+            TypePtr ex = pruneType(expected);
+            if (!unify(ex, retT)) {
+                fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
+                                 typeToString(retT));
+            }
+        }
+        e->method_kind = MethodKind::Trait;
+        e->method_trait = foundTrait->name;
+        return anyNever ? makePrimType(TypeKind::Never) : retT;
+    }
+
+    // Primitive receivers may have trait methods.
+    TraitDecl* trait = nullptr;
+    ImplInfo* timpl = findTraitImplForMethod(rt, name, &trait, e->loc);
+    if (timpl) {
+        MethodInfo& m = timpl->methods[timpl->method_index[name]];
+        std::unordered_map<long long, TypePtr> binds;
+        if (!matchTypePattern(timpl->target, rt, binds)) {
+            fail(e->loc, "internal error: trait impl target did not match receiver");
+        }
+        {
+            std::vector<TypePtr> implArgs;
+            for (int i = 0; i < timpl->type_param_count; ++i) {
+                auto bit = binds.find(typeParamKey(timpl->owner_id, i));
+                if (bit == binds.end()) {
+                    fail(e->loc, "cannot infer type parameters for trait method '" + name + "'");
+                }
+                implArgs.push_back(pruneType(bit->second));
+            }
+            checkTraitBounds(timpl->type_params, implArgs, e->loc);
+        }
+        if (e->args.size() != m.param_types.size() - 1) {
+            fail(e->loc, "method '" + name + "' expects " +
+                             std::to_string(m.param_types.size() - 1) +
+                             " argument(s), got " + std::to_string(e->args.size()));
+        }
+        bool anyNever = false;
+        for (size_t i = 0; i < e->args.size(); ++i) {
+            TypePtr expectedArg = pruneType(substituteType(m.param_types[i + 1], binds));
+            TypePtr at = pruneType(checkExpr(e->args[i], expectedArg));
+            if (at->kind == TypeKind::Never) anyNever = true;
+        }
+        TypePtr retT = pruneType(substituteType(m.ret_type, binds));
+        e->method_kind = MethodKind::Trait;
+        e->method_trait = trait->name;
+        return anyNever ? makePrimType(TypeKind::Never) : retT;
+    }
+
+    fail(e->loc, "no method '" + name + "' on type '" + typeToString(rt) + "'");
+}
+
+// ---------------------------------------------------------------------------
+// Builtin functions and methods
+// ---------------------------------------------------------------------------
+
+TypePtr Sema::checkBuiltinCall(const ExprPtr& e, const std::string& name,
+                               const TypePtr& expected) {
+    bool anyNever = false;
+
+    auto needArgs = [&](size_t n) {
+        if (e->args.size() != n) {
+            fail(e->loc, "builtin '" + name + "' expects " + std::to_string(n) +
+                             " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    auto arg = [&](size_t i, const TypePtr& exp = nullptr) -> TypePtr {
+        if (i >= e->args.size()) {
+            fail(e->loc, "missing argument for builtin '" + name + "'");
+        }
+        TypePtr t = pruneType(checkExpr(e->args[i], exp));
+        if (t->kind == TypeKind::Never) anyNever = true;
+        return t;
+    };
+    auto printable = [&](const TypePtr& t, size_t i) {
+        if (t->kind == TypeKind::Never) return;
+        if (!isPrintableType(t)) {
+            fail(e->args[i]->loc, "value of type " + typeToString(t) + " cannot be formatted");
+        }
+    };
+    auto opt = [&](const TypePtr& t) { return makeEnumType(res_.option_def, {t}); };
+    auto res = [&](const TypePtr& t, const TypePtr& err) {
+        return makeEnumType(res_.result_def, {t, err});
+    };
+    auto unit = [&]() { return makePrimType(TypeKind::Unit); };
+    auto intT = [&]() { return makePrimType(TypeKind::Int); };
+    auto floatT = [&]() { return makePrimType(TypeKind::Float); };
+    auto boolT = [&]() { return makePrimType(TypeKind::Bool); };
+    auto strT = [&]() { return makePrimType(TypeKind::String); };
+
+    if (name == "print" || name == "println" || name == "eprintln") {
+        if (e->args.size() >= 2) {
+            TypePtr fmt = arg(0, strT());
+            for (size_t i = 1; i < e->args.size(); ++i) {
+                TypePtr t = arg(i);
+                if (anyNever) return makePrimType(TypeKind::Never);
+                printable(t, i);
+            }
+            if (anyNever) return makePrimType(TypeKind::Never);
+            if (fmt->kind != TypeKind::String) {
+                fail(e->args[0]->loc, "format string must be String, found " + typeToString(fmt));
+            }
+            if (e->args[0]->kind == Expr::Kind::StringLit) {
+                std::string err;
+                if (!checkFormatLiteral(e->args[0]->str_value, e->args.size() - 1, err)) {
+                    fail(e->args[0]->loc, err);
+                }
+            }
+            return unit();
+        }
+        if (e->args.size() == 1) {
+            TypePtr t = arg(0);
+            if (anyNever) return makePrimType(TypeKind::Never);
+            printable(t, 0);
+            return unit();
+        }
+        return unit();
+    }
+
+    if (name == "format") {
+        if (e->args.empty()) fail(e->loc, "builtin 'format' expects at least 1 argument");
+        TypePtr fmt = arg(0, strT());
+        for (size_t i = 1; i < e->args.size(); ++i) {
+            TypePtr t = arg(i);
+            if (anyNever) return makePrimType(TypeKind::Never);
+            printable(t, i);
+        }
+        if (anyNever) return makePrimType(TypeKind::Never);
+        if (fmt->kind != TypeKind::String) {
+            fail(e->args[0]->loc, "format string must be String, found " + typeToString(fmt));
+        }
+        if (e->args[0]->kind == Expr::Kind::StringLit) {
+            std::string err;
+            if (!checkFormatLiteral(e->args[0]->str_value, e->args.size() - 1, err)) {
+                fail(e->args[0]->loc, err);
+            }
+        }
+        return strT();
+    }
+
+    if (name == "len") {
+        needArgs(1);
+        TypePtr t = arg(0);
+        if (anyNever) return makePrimType(TypeKind::Never);
+        if (t->kind != TypeKind::String && t->kind != TypeKind::Array &&
+            t->kind != TypeKind::Map) {
+            fail(e->loc, "len() expects String, Array, or Map, found " + typeToString(t));
+        }
+        return intT();
+    }
+    if (name == "filled_array") {
+        needArgs(2);
+        TypePtr elem = freshTypeVar();
+        if (expected) {
+            TypePtr ex = pruneType(expected);
+            if (ex->kind == TypeKind::Array) {
+                if (!unify(ex->args[0], elem)) {
+                    fail(e->loc, "filled_array() result does not match expected type " +
+                                     typeToString(ex));
+                }
+            }
+        }
+        arg(0, elem);
+        arg(1, intT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        TypePtr elemT = pruneType(elem);
+        if (elemT->kind == TypeKind::TypeVar) {
+            fail(e->loc, "cannot infer the element type of filled_array(); add a type annotation");
+        }
+        return makeArrayType(elemT);
+    }
+    if (name == "spawn") {
+        needArgs(1);
+        arg(0, makeFunctionType({}, unit()));
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return makeJoinHandleType();
+    }
+    if (name == "channel") {
+        needArgs(0);
+        if (expected) {
+            TypePtr ex = pruneType(expected);
+            if (ex->kind == TypeKind::Channel) return ex;
+        }
+        fail(e->loc, "cannot infer the element type of channel(); add a type annotation "
+                     "(for example let ch: Channel<Int> = channel())");
+    }
+    if (name == "str") {
+        needArgs(1);
+        TypePtr t = arg(0);
+        if (anyNever) return makePrimType(TypeKind::Never);
+        printable(t, 0);
+        return strT();
+    }
+    if (name == "int") {
+        needArgs(1);
+        TypePtr t = arg(0);
+        if (anyNever) return makePrimType(TypeKind::Never);
+        if (t->kind != TypeKind::Int && t->kind != TypeKind::Float &&
+            t->kind != TypeKind::Bool && t->kind != TypeKind::String) {
+            fail(e->loc, "int() expects Int, Float, Bool, or String, found " + typeToString(t));
+        }
+        return intT();
+    }
+    if (name == "float") {
+        needArgs(1);
+        TypePtr t = arg(0);
+        if (anyNever) return makePrimType(TypeKind::Never);
+        if (t->kind != TypeKind::Int && t->kind != TypeKind::Float &&
+            t->kind != TypeKind::String) {
+            fail(e->loc, "float() expects Int, Float, or String, found " + typeToString(t));
+        }
+        return floatT();
+    }
+    if (name == "abs") {
+        needArgs(1);
+        TypePtr t = arg(0);
+        if (anyNever) return makePrimType(TypeKind::Never);
+        if (t->kind != TypeKind::Int && t->kind != TypeKind::Float) {
+            fail(e->loc, "abs() expects Int or Float, found " + typeToString(t));
+        }
+        return t;
+    }
+    if (name == "min" || name == "max") {
+        needArgs(2);
+        TypePtr a = arg(0);
+        TypePtr b = arg(1);
+        if (anyNever) return makePrimType(TypeKind::Never);
+        if ((a->kind == TypeKind::Int && b->kind == TypeKind::Int) ||
+            (a->kind == TypeKind::Float && b->kind == TypeKind::Float)) {
+            return a;
+        }
+        fail(e->loc, name + "() expects two Int or two Float arguments, found " +
+                         typeToString(a) + " and " + typeToString(b));
+    }
+    if (name == "pow") {
+        needArgs(2);
+        arg(0, floatT());
+        arg(1, floatT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return floatT();
+    }
+    if (name == "sqrt" || name == "floor" || name == "ceil" || name == "round" ||
+        name == "sin" || name == "cos" || name == "tan" || name == "log" || name == "exp") {
+        needArgs(1);
+        arg(0, floatT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return floatT();
+    }
+    if (name == "panic") {
+        needArgs(1);
+        arg(0, strT());
+        return makePrimType(TypeKind::Never);
+    }
+    if (name == "exit") {
+        needArgs(1);
+        arg(0, intT());
+        return makePrimType(TypeKind::Never);
+    }
+    if (name == "assert") {
+        if (e->args.size() != 1 && e->args.size() != 2) {
+            fail(e->loc, "assert() expects 1 or 2 arguments");
+        }
+        arg(0, boolT());
+        if (e->args.size() == 2) arg(1, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return unit();
+    }
+    if (name == "args") {
+        needArgs(0);
+        return makeArrayType(strT());
+    }
+    if (name == "env") {
+        needArgs(1);
+        arg(0, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return opt(strT());
+    }
+    if (name == "read_line") {
+        needArgs(0);
+        return opt(strT());
+    }
+    if (name == "read_file") {
+        needArgs(1);
+        arg(0, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(strT(), strT());
+    }
+    if (name == "write_file") {
+        needArgs(2);
+        arg(0, strT());
+        arg(1, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(unit(), strT());
+    }
+    if (name == "clock") {
+        needArgs(0);
+        return floatT();
+    }
+    if (name == "now_ms" || name == "monotonic_ms") {
+        needArgs(0);
+        return intT();
+    }
+    if (name == "sleep_ms") {
+        needArgs(1);
+        arg(0, intT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return unit();
+    }
+    if (name == "exec") {
+        needArgs(2);
+        arg(0, strT());
+        arg(1, makeArrayType(strT()));
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(strT(), strT());
+    }
+    if (name == "tcp_listen" || name == "tcp_accept") {
+        needArgs(1);
+        arg(0, intT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(intT(), strT());
+    }
+    if (name == "tcp_read") {
+        needArgs(2);
+        arg(0, intT());
+        arg(1, intT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(strT(), strT());
+    }
+    if (name == "tcp_write") {
+        needArgs(2);
+        arg(0, intT());
+        arg(1, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(unit(), strT());
+    }
+    if (name == "tcp_close") {
+        needArgs(1);
+        arg(0, intT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(unit(), strT());
+    }
+    if (name == "tcp_connect") {
+        needArgs(2);
+        arg(0, strT());
+        arg(1, intT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(intT(), strT());
+    }
+    auto jsonT = [&]() { return makePrimType(TypeKind::Json); };
+    if (name == "json_parse") {
+        needArgs(1);
+        arg(0, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(jsonT(), strT());
+    }
+    if (name == "json_stringify" || name == "json_stringify_pretty") {
+        needArgs(1);
+        arg(0, jsonT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return strT();
+    }
+    if (name == "json_null") {
+        needArgs(0);
+        return jsonT();
+    }
+    if (name == "json_bool" || name == "json_int" || name == "json_float" ||
+        name == "json_string") {
+        needArgs(1);
+        if (name == "json_bool") arg(0, boolT());
+        else if (name == "json_int") arg(0, intT());
+        else if (name == "json_float") arg(0, floatT());
+        else arg(0, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return jsonT();
+    }
+    if (name == "json_array") {
+        needArgs(1);
+        arg(0, makeArrayType(jsonT()));
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return jsonT();
+    }
+    if (name == "json_object") {
+        needArgs(1);
+        arg(0, makeMapType(strT(), jsonT()));
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return jsonT();
+    }
+    fail(e->loc, "unknown builtin function '" + name + "'");
+}
+
+TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
+                                 const std::string& name, const TypePtr& expected) {
+    TypePtr rt = pruneType(receiverType);
+    bool anyNever = false;
+    auto intT = [&]() { return makePrimType(TypeKind::Int); };
+    auto floatT = [&]() { return makePrimType(TypeKind::Float); };
+    auto boolT = [&]() { return makePrimType(TypeKind::Bool); };
+    auto strT = [&]() { return makePrimType(TypeKind::String); };
+    auto unitT = [&]() { return makePrimType(TypeKind::Unit); };
+    auto opt = [&](const TypePtr& t) { return makeEnumType(res_.option_def, {t}); };
+    auto res = [&](const TypePtr& t, const TypePtr& err) {
+        return makeEnumType(res_.result_def, {t, err});
+    };
+    auto needArgs = [&](size_t n) {
+        if (e->args.size() != n) {
+            fail(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                             " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    auto arg = [&](size_t i, const TypePtr& exp = nullptr) -> TypePtr {
+        if (i >= e->args.size()) fail(e->loc, "missing argument for method '" + name + "'");
+        TypePtr t = pruneType(checkExpr(e->args[i], exp));
+        if (t->kind == TypeKind::Never) anyNever = true;
+        return t;
+    };
+    auto requireMutable = [&]() {
+        isMutablePlace(e->a, e->loc, "receiver of mutating method '" + name + "'");
+        e->method_mutating = true;
+    };
+    auto finish = [&](const TypePtr& t) -> TypePtr {
+        e->method_kind = MethodKind::Builtin;
+        e->method_builtin = name;
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return t;
+    };
+    auto constrainExpected = [&](const TypePtr& target) {
+        if (!expected) return;
+        TypePtr ex = pruneType(expected);
+        if (!unify(ex, target)) {
+            fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
+                             typeToString(target));
+        }
+    };
+
+    if (rt->kind == TypeKind::Json) {
+        auto jsonT = [&]() { return makePrimType(TypeKind::Json); };
+        if (name == "is_null" || name == "is_bool" || name == "is_int" ||
+            name == "is_float" || name == "is_string" || name == "is_array" ||
+            name == "is_object") {
+            needArgs(0);
+            return finish(boolT());
+        }
+        if (name == "as_bool") { needArgs(0); return finish(opt(boolT())); }
+        if (name == "as_int") { needArgs(0); return finish(opt(intT())); }
+        if (name == "as_float") { needArgs(0); return finish(opt(floatT())); }
+        if (name == "as_string") { needArgs(0); return finish(opt(strT())); }
+        if (name == "as_array") { needArgs(0); return finish(opt(makeArrayType(jsonT()))); }
+        if (name == "as_object") {
+            needArgs(0);
+            return finish(opt(makeMapType(strT(), jsonT())));
+        }
+        if (name == "get") {
+            needArgs(1);
+            arg(0, strT());
+            return finish(opt(jsonT()));
+        }
+        if (name == "at") {
+            needArgs(1);
+            arg(0, intT());
+            return finish(opt(jsonT()));
+        }
+        if (name == "len") { needArgs(0); return finish(intT()); }
+        if (name == "to_string" || name == "to_pretty") { needArgs(0); return finish(strT()); }
+        fail(e->loc, "Json has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Array) {
+        TypePtr T = rt->args[0];
+        if (name == "len") { needArgs(0); return finish(intT()); }
+        if (name == "is_empty") { needArgs(0); return finish(boolT()); }
+        if (name == "push") {
+            needArgs(1);
+            requireMutable();
+            arg(0, T);
+            return finish(unitT());
+        }
+        if (name == "pop") {
+            needArgs(0);
+            requireMutable();
+            return finish(opt(T));
+        }
+        if (name == "insert") {
+            needArgs(2);
+            requireMutable();
+            arg(0, intT());
+            arg(1, T);
+            return finish(unitT());
+        }
+        if (name == "remove") {
+            needArgs(1);
+            requireMutable();
+            arg(0, intT());
+            return finish(T);
+        }
+        if (name == "clear") {
+            needArgs(0);
+            requireMutable();
+            return finish(unitT());
+        }
+        if (name == "reverse") {
+            needArgs(0);
+            requireMutable();
+            return finish(unitT());
+        }
+        if (name == "sort") {
+            needArgs(0);
+            requireMutable();
+            if (!isOrderable(T)) {
+                fail(e->loc, "sort() requires Int, Float, or String elements, found " +
+                                 typeToString(T));
+            }
+            return finish(unitT());
+        }
+        if (name == "contains") {
+            needArgs(1);
+            arg(0, T);
+            if (!isEqualityComparable(T)) {
+                fail(e->loc, "contains() requires equality-comparable elements, found " +
+                                 typeToString(T));
+            }
+            return finish(boolT());
+        }
+        if (name == "first" || name == "last") {
+            needArgs(0);
+            return finish(opt(T));
+        }
+        if (name == "slice") {
+            needArgs(2);
+            arg(0, intT());
+            arg(1, intT());
+            return finish(makeArrayType(T));
+        }
+        if (name == "join") {
+            needArgs(1);
+            if (!unify(T, strT())) {
+                fail(e->loc, "join() requires an Array<String>, found " +
+                                 typeToString(makeArrayType(T)));
+            }
+            arg(0, strT());
+            return finish(strT());
+        }
+        if (name == "map") {
+            needArgs(1);
+            TypePtr U = freshTypeVar();
+            constrainExpected(makeArrayType(U));
+            TypePtr fnT = makeFunctionType({T}, U);
+            arg(0, fnT);
+            if (anyNever) return finish(unitT());
+            TypePtr u = pruneType(U);
+            if (u->kind == TypeKind::TypeVar) {
+                fail(e->loc, "cannot infer the result type of map(); add a type annotation");
+            }
+            return finish(makeArrayType(u));
+        }
+        if (name == "filter") {
+            needArgs(1);
+            arg(0, makeFunctionType({T}, boolT()));
+            return finish(makeArrayType(T));
+        }
+        if (name == "reduce") {
+            needArgs(2);
+            TypePtr U = freshTypeVar();
+            constrainExpected(U);
+            arg(0, U);
+            arg(1, makeFunctionType({U, T}, U));
+            if (anyNever) return finish(unitT());
+            TypePtr u = pruneType(U);
+            if (u->kind == TypeKind::TypeVar) {
+                fail(e->loc, "cannot infer the result type of reduce(); add a type annotation");
+            }
+            return finish(u);
+        }
+        if (name == "any" || name == "all") {
+            needArgs(1);
+            arg(0, makeFunctionType({T}, boolT()));
+            return finish(boolT());
+        }
+        if (name == "find") {
+            needArgs(1);
+            arg(0, makeFunctionType({T}, boolT()));
+            return finish(opt(T));
+        }
+        fail(e->loc, "Array has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::String) {
+        if (name == "len") { needArgs(0); return finish(intT()); }
+        if (name == "is_empty") { needArgs(0); return finish(boolT()); }
+        if (name == "trim") { needArgs(0); return finish(strT()); }
+        if (name == "split") {
+            needArgs(1);
+            arg(0, strT());
+            return finish(makeArrayType(strT()));
+        }
+        if (name == "contains" || name == "starts_with" || name == "ends_with") {
+            needArgs(1);
+            arg(0, strT());
+            return finish(boolT());
+        }
+        if (name == "replace") {
+            needArgs(2);
+            arg(0, strT());
+            arg(1, strT());
+            return finish(strT());
+        }
+        if (name == "to_upper" || name == "to_lower") {
+            needArgs(0);
+            return finish(strT());
+        }
+        if (name == "repeat") {
+            needArgs(1);
+            arg(0, intT());
+            return finish(strT());
+        }
+        if (name == "parse_int") { needArgs(0); return finish(opt(intT())); }
+        if (name == "parse_float") { needArgs(0); return finish(opt(floatT())); }
+        if (name == "slice") {
+            needArgs(2);
+            arg(0, intT());
+            arg(1, intT());
+            return finish(strT());
+        }
+        if (name == "chars") { needArgs(0); return finish(makeArrayType(strT())); }
+        fail(e->loc, "String has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Map) {
+        TypePtr K = rt->args[0];
+        TypePtr V = rt->args[1];
+        if (name == "len") { needArgs(0); return finish(intT()); }
+        if (name == "is_empty") { needArgs(0); return finish(boolT()); }
+        if (name == "insert") {
+            needArgs(2);
+            requireMutable();
+            arg(0, K);
+            arg(1, V);
+            return finish(unitT());
+        }
+        if (name == "get") {
+            needArgs(1);
+            arg(0, K);
+            return finish(opt(V));
+        }
+        if (name == "contains_key") {
+            needArgs(1);
+            arg(0, K);
+            return finish(boolT());
+        }
+        if (name == "remove") {
+            needArgs(1);
+            requireMutable();
+            arg(0, K);
+            return finish(opt(V));
+        }
+        if (name == "clear") {
+            needArgs(0);
+            requireMutable();
+            return finish(unitT());
+        }
+        if (name == "keys") { needArgs(0); return finish(makeArrayType(K)); }
+        if (name == "values") { needArgs(0); return finish(makeArrayType(V)); }
+        fail(e->loc, "Map has no method '" + name + "'");
+    }
+
+    if (isOptionType(rt)) {
+        TypePtr T = rt->args[0];
+        if (name == "is_some" || name == "is_none") { needArgs(0); return finish(boolT()); }
+        if (name == "unwrap") { needArgs(0); return finish(T); }
+        if (name == "unwrap_or") {
+            needArgs(1);
+            arg(0, T);
+            return finish(T);
+        }
+        if (name == "expect") {
+            needArgs(1);
+            arg(0, strT());
+            return finish(T);
+        }
+        if (name == "map") {
+            needArgs(1);
+            TypePtr U = freshTypeVar();
+            constrainExpected(opt(U));
+            arg(0, makeFunctionType({T}, U));
+            if (anyNever) return finish(unitT());
+            TypePtr u = pruneType(U);
+            if (u->kind == TypeKind::TypeVar) {
+                fail(e->loc, "cannot infer the result type of Option.map(); add a type annotation");
+            }
+            return finish(opt(u));
+        }
+        if (name == "and_then") {
+            needArgs(1);
+            TypePtr U = freshTypeVar();
+            constrainExpected(opt(U));
+            arg(0, makeFunctionType({T}, opt(U)));
+            if (anyNever) return finish(unitT());
+            TypePtr u = pruneType(U);
+            if (u->kind == TypeKind::TypeVar) {
+                fail(e->loc, "cannot infer the result type of Option.and_then(); add a type annotation");
+            }
+            return finish(opt(u));
+        }
+        fail(e->loc, "Option has no method '" + name + "'");
+    }
+
+    if (isResultType(rt)) {
+        TypePtr T = rt->args[0];
+        TypePtr E = rt->args[1];
+        if (name == "is_ok" || name == "is_err") { needArgs(0); return finish(boolT()); }
+        if (name == "unwrap") { needArgs(0); return finish(T); }
+        if (name == "unwrap_err") { needArgs(0); return finish(E); }
+        if (name == "unwrap_or") {
+            needArgs(1);
+            arg(0, T);
+            return finish(T);
+        }
+        if (name == "expect") {
+            needArgs(1);
+            arg(0, strT());
+            return finish(T);
+        }
+        if (name == "map") {
+            needArgs(1);
+            TypePtr U = freshTypeVar();
+            constrainExpected(res(U, E));
+            arg(0, makeFunctionType({T}, U));
+            if (anyNever) return finish(unitT());
+            TypePtr u = pruneType(U);
+            if (u->kind == TypeKind::TypeVar) {
+                fail(e->loc, "cannot infer the result type of Result.map(); add a type annotation");
+            }
+            return finish(res(u, E));
+        }
+        if (name == "map_err") {
+            needArgs(1);
+            TypePtr F = freshTypeVar();
+            constrainExpected(res(T, F));
+            arg(0, makeFunctionType({E}, F));
+            if (anyNever) return finish(unitT());
+            TypePtr f = pruneType(F);
+            if (f->kind == TypeKind::TypeVar) {
+                fail(e->loc, "cannot infer the result error type of Result.map_err(); add a type annotation");
+            }
+            return finish(res(T, f));
+        }
+        fail(e->loc, "Result has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Channel) {
+        TypePtr T = rt->args[0];
+        if (name == "send") {
+            needArgs(1);
+            arg(0, T);
+            return finish(unitT());
+        }
+        if (name == "recv") { needArgs(0); return finish(T); }
+        if (name == "try_recv") { needArgs(0); return finish(opt(T)); }
+        if (name == "close") { needArgs(0); return finish(unitT()); }
+        if (name == "is_closed" || name == "is_empty") {
+            needArgs(0);
+            return finish(boolT());
+        }
+        fail(e->loc, "Channel has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::JoinHandle) {
+        if (name == "join") { needArgs(0); return finish(unitT()); }
+        fail(e->loc, "JoinHandle has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Int) {
+        if (name == "abs") { needArgs(0); return finish(intT()); }
+        if (name == "to_float") { needArgs(0); return finish(floatT()); }
+        if (name == "to_string") { needArgs(0); return finish(strT()); }
+        fail(e->loc, "Int has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Float) {
+        if (name == "abs" || name == "sqrt" || name == "floor" || name == "ceil" ||
+            name == "round" || name == "sin" || name == "cos" || name == "tan" ||
+            name == "log" || name == "exp") {
+            needArgs(0);
+            return finish(floatT());
+        }
+        if (name == "pow") {
+            needArgs(1);
+            arg(0, floatT());
+            return finish(floatT());
+        }
+        if (name == "to_int") { needArgs(0); return finish(intT()); }
+        if (name == "to_string") { needArgs(0); return finish(strT()); }
+        fail(e->loc, "Float has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Bool) {
+        if (name == "to_string") { needArgs(0); return finish(strT()); }
+        if (name == "to_int") { needArgs(0); return finish(intT()); }
+        fail(e->loc, "Bool has no method '" + name + "'");
+    }
+
+    fail(e->loc, "no builtin method '" + name + "' on type '" + typeToString(rt) + "'");
+}

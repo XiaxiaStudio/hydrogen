@@ -1,0 +1,80 @@
+#pragma once
+
+#include "common.hpp"
+
+struct StructDecl;
+struct EnumDecl;
+struct TraitDecl;
+
+struct Type;
+using TypePtr = std::shared_ptr<Type>;
+
+struct TypeVarInfo {
+    TypePtr binding;
+};
+
+enum class TypeKind {
+    Int,
+    Float,
+    Bool,
+    String,
+    Unit,
+    Never,
+    Struct,
+    Enum,
+    Array,
+    Map,
+    Function,
+    TypeParam,
+    TypeVar,
+    Range,
+    Channel,
+    JoinHandle,
+    Json,
+};
+
+struct Type {
+    TypeKind kind = TypeKind::Unit;
+
+    // Struct / Enum
+    StructDecl* sdef = nullptr;
+    EnumDecl* edef = nullptr;
+
+    // Generic args for Struct/Enum, element for Array, key/value for Map,
+    // parameter types for Function.
+    std::vector<TypePtr> args;
+
+    // Function return type
+    TypePtr ret;
+
+    // TypeParam
+    int owner_id = -1;
+    int index = -1;
+    std::string name;
+    std::vector<TraitDecl*> bounds;
+
+    // TypeVar
+    int var_id = -1;
+    std::shared_ptr<TypeVarInfo> var;
+};
+
+TypePtr makePrimType(TypeKind kind);
+TypePtr makeArrayType(const TypePtr& elem);
+TypePtr makeMapType(const TypePtr& key, const TypePtr& value);
+TypePtr makeFunctionType(const std::vector<TypePtr>& params, const TypePtr& ret);
+TypePtr makeTypeVarType(int id);
+TypePtr makeTypeParamType(int owner_id, int index, const std::string& name);
+TypePtr makeStructType(StructDecl* def, const std::vector<TypePtr>& args = {});
+TypePtr makeEnumType(EnumDecl* def, const std::vector<TypePtr>& args = {});
+TypePtr makeRangeType();
+TypePtr makeChannelType(const TypePtr& elem);
+TypePtr makeJoinHandleType();
+
+TypePtr pruneType(const TypePtr& t);
+bool containsUnboundTypeVar(const TypePtr& t);
+bool typeHasTypeParam(const TypePtr& t);
+std::string typeToString(const TypePtr& t);
+
+long long typeParamKey(int owner_id, int index);
+TypePtr substituteType(const TypePtr& t,
+                       const std::unordered_map<long long, TypePtr>& subst);

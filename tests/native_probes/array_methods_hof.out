@@ -1,0 +1,4 @@
+map=[2, 4, 6, 8]
+filter=[3, 4]
+reduce=10
+any=true all=true find=4

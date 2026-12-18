@@ -1,0 +1,57 @@
+# Hydrogen (H) compiler — build with GNU make and a C++20 compiler.
+CXX ?= g++
+CXXFLAGS ?= -std=gnu++20 -O2 -Wall -Wextra -Wno-unused-parameter -fwrapv
+LDFLAGS ?=
+
+BUILD_DIR := build
+BIN := $(BUILD_DIR)/hydrogen
+SRCS := src/lexer.cpp src/parser.cpp src/types.cpp src/sema.cpp src/codegen.cpp src/common.cpp \
+	src/manifest.cpp src/arm64.cpp src/native_runtime.cpp src/native_rt_str.cpp \
+	src/native_rt_float.cpp src/native_rt_map.cpp src/native_rt_io.cpp src/native_rt_json.cpp src/native_rt_net.cpp src/native_rt_math.cpp src/native_codegen.cpp src/fmt.cpp \
+	src/lsp.cpp src/main.cpp
+OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS))
+HEADERS := $(wildcard src/*.hpp)
+
+.PHONY: all clean test test-sanitize fuzz examples bench install
+
+all: $(BIN)
+
+$(BUILD_DIR)/obj/%.o: src/%.cpp $(HEADERS) src/runtime_embedded.hpp | $(BUILD_DIR)/obj
+	$(CXX) $(CXXFLAGS) -Isrc -c $< -o $@
+
+$(BIN): $(OBJS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ $(LDFLAGS)
+
+src/runtime_embedded.hpp: runtime/h_runtime.hpp tools/embed_runtime.py
+	python3 tools/embed_runtime.py runtime/h_runtime.hpp src/runtime_embedded.hpp
+
+$(BUILD_DIR)/obj:
+	mkdir -p $@
+
+$(BUILD_DIR):
+	mkdir -p $@
+
+clean:
+	rm -rf $(BUILD_DIR) src/runtime_embedded.hpp .hydrogen
+
+test: $(BIN)
+	python3 tests/run_tests.py
+
+test-sanitize:
+	bash tests/run_sanitizers.sh
+
+fuzz:
+	python3 tests/fuzz_smoke.py
+
+examples: $(BIN)
+	@for f in examples/*.hy; do \
+		case "$$f" in *http_server.hy|*http_client.hy) continue;; esac; \
+		echo "== $$f =="; $(BIN) run "$$f" || exit 1; \
+	done
+
+bench: $(BIN)
+	python3 benchmarks/run_bench.py
+
+install: $(BIN)
+	install -d $(DESTDIR)/usr/local/bin
+	install -m 755 $(BIN) $(DESTDIR)/usr/local/bin/hydrogen

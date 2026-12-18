@@ -1,0 +1,10 @@
+Ok(6)
+lambda_return=5
+outer=7
+Just(I3) Nothing
+cb=12 opt=8
+opt=0
+holder=Holder { f: <unprintable> } call=6
+static=I4 self=I9
+fnvar=101 102
+const_fn=11

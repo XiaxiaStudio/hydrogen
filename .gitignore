@@ -1,0 +1,9 @@
+build/
+.hydrogen/
+target/
+src/runtime_embedded.hpp
+benchmarks/*.bin
+examples/*_bin
+*.o
+__pycache__/
+*.pyc

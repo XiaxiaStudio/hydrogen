@@ -1,0 +1,20 @@
+neg zero pos
+zero one many
+sum=10 0
+total=12
+k=4
+y=10
+arr=[0, 2, 3, 4, 7, 10] removed=1 contains=true first=Some(0) last=Some(10) slice=[2, 3, 4]
+join=a-b-c-d
+trim='Hello, Hydrogen!' len=16 upper=HELLO, HYDROGEN! lower=hello, hydrogen! contains=true starts=true ends=true
+split=[a, b, c] replace=baNANA repeat=ababab slice=bcd
+index=y parse=Some(123) Some(1.5)
+chars=[a, b, c]
+map a=15 b=2 len=3 has=true get=Some(3)
+removed=Some(2) has_b=false keys_len=2 values_len=2
+[a][b][c]
+1 2 3 
+sqrt=1.4142135623731 abs=5 int=3 float=3 math=8 4 3
+42 hello 6.28318530717959 true
+inner=12
+n=7

@@ -1,0 +1,9 @@
+inc=6 times2=5
+compose=22
+map fn=[2, 4, 6, 8] filter=[3, 4]
+apply=81
+id=99
+counter=1 1
+captured=10 outer=20
+nested=5
+add=5

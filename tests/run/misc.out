@@ -1,0 +1,11 @@
+A=10 B=2 later=4
+origin=Point { x: 1, y: 2 } x=1 nums=[1, 2, 3] table_a=1
+empty=Empty {} eq=true color=Blue is_red=true first=Red
+diverge=5 7 42
+3
+short=false true
+bits=2 7 5 16 4
+minmax=3 3.5 Point { x: 1, y: 2 }
+x()
+{} ok
+cmp=true true true

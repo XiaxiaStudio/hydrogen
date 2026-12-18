@@ -1,0 +1,14 @@
+// comment at the top
+fn add(a:Int,b:Int)->Int{
+a+b
+}
+
+fn main(){
+  let x=1+2*3
+  let y = add(x,4)
+  var total=0
+  for i in 0..=5{
+  total+=i
+  }
+  println("x={} y={} total={}",x,y,total)
+}

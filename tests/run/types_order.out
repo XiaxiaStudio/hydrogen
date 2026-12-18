@@ -1,0 +1,5 @@
+outer=Outer { inner: Box { value: Inner { v: 5 } }, arr: [Inner { v: 1 }, Inner { v: 2 }], maybe: Some(9), alias: 7 }
+inner=5 maybe=Some(9) alias=7 arr1=2
+mapped=10
+two=Two { a: 1, b: x }
+nested=[1, 2, 3]

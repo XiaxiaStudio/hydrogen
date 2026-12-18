@@ -1,0 +1,255 @@
+#pragma once
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "ast.hpp"
+#include "arm64.hpp"
+#include "sema.hpp"
+
+// Thrown by the native backend when the program uses a feature it does not
+// support yet. `auto` mode catches this and falls back to the C++ backend.
+struct NativeUnsupported : std::runtime_error {
+    SourceLoc loc;
+    NativeUnsupported(const SourceLoc& l, const std::string& msg)
+        : std::runtime_error(msg), loc(l) {}
+};
+
+// Compile a type-checked program to a static, self-contained Linux AArch64
+// ELF executable. The backend emits AArch64 machine code, its own runtime,
+// and the ELF image directly; it never invokes a C/C++ compiler, assembler,
+// linker, or libc.
+//
+// Value representation (uniform 8-byte slots unless noted):
+//   Int/Bool: raw 64-bit value
+//   Float:    IEEE-754 double bit pattern (in D registers while evaluating;
+//             stored as bits in slots / aggregates)
+//   String:   pointer to immutable UTF-8 bytes; length at [ptr-8]
+//   Array<T>: heap pointer: [0]=len, [8]=cap, [16..]=8-byte element slots
+//   Struct:   heap pointer: [i*8]=field i (all fields are 8-byte slots)
+//   Enum:     heap pointer: [0]=variant index, [8+i*8]=payload slot i
+//   Map:      heap pointer (runtime-owned layout, see native_rt_map.hpp)
+//   Closure:  heap pointer: [0]=code pointer, [8+i*8]=captured slot i
+//             called with arguments per the normal convention and x8 = env
+//             pointer (closure pointer + 8) for the hidden environment.
+//   Unit:     x0 = 0
+//
+// Calling convention (all generated functions, closures, and helpers):
+//   non-Float arguments in x0..x7, Float arguments in d0..d7 (in declaration
+//   order per category); return value in x0, or d0 for Float. Generated code
+//   may clobber x0-x18 and x30 (saved via the standard frame) and uses SP
+//   within its frame; x19-x28 are never touched by generated code, so they
+//   stay preserved for callers/runtime helpers.
+//
+// Ownership / value semantics:
+//   Heap aggregates (Array, Struct, Enum, Map) are copied on binding,
+//   assignment, return, storage into aggregates, closure capture and builtin
+//   collection insertion when the source expression denotes an existing
+//   place (variable/field/index/const/call-free composite). Fresh values
+//   (literals, constructors, calls, methods) are moved. Function parameters
+//   and `self` are passed by reference but never mutated (H params are
+//   immutable); every storage/return path clones borrowed aggregates.
+class NativeCodegen {
+public:
+    NativeCodegen(Program& program, SemaResult& sema);
+    ~NativeCodegen();
+    std::vector<uint8_t> generate();
+
+private:
+    struct VarLoc {
+        int slot = -1;
+        bool isEnv = false;
+        int envIndex = -1;
+        TypePtr type;
+    };
+    struct LoopCtx {
+        std::string breakLabel;
+        std::string continueLabel;
+    };
+    struct BindInfo {
+        std::string name;
+        int slot = -1;
+        TypePtr type;
+    };
+    struct Runtime;
+
+    Program& prog_;
+    SemaResult& sem_;
+    a64::Asm asm_;
+    std::unique_ptr<Runtime> rt_;
+
+    // Lazy emission bookkeeping.
+    std::deque<std::function<void()>> work_;
+    std::unordered_map<std::string, std::string> fnLabels_;
+    std::unordered_map<std::string, std::string> methodLabels_;
+    std::unordered_map<std::string, std::string> constLabels_;
+    std::unordered_map<std::string, std::string> constGlobals_;
+    std::unordered_map<std::string, std::string> helperLabels_;
+    bool copyBlockHelperScheduled_ = false;
+
+    // Per-function / per-helper state.
+    const FnDecl* fn_ = nullptr;
+    TypePtr ret_;
+    std::string retLabel_;
+    bool isMain_ = false;
+    int slots_ = 0;
+    int envSlot_ = -1;
+    std::vector<std::unordered_map<std::string, VarLoc>> scopes_;
+    std::vector<LoopCtx> loops_;
+    std::unordered_map<long long, TypePtr> subst_;
+
+    [[noreturn]] void unsupported(const SourceLoc& loc, const std::string& msg) const;
+
+    // ------------------------------------------------------------------
+    // Types and instantiation
+    // ------------------------------------------------------------------
+    TypePtr concrete(const TypePtr& t) const;
+    bool isFloatT(const TypePtr& t) const;
+    bool needsClone(const TypePtr& t) const;
+    std::string mangleType(const TypePtr& tIn) const;
+    std::vector<TypePtr> structFieldTypes(const TypePtr& structT) const;
+    std::vector<TypePtr> variantPayloadTypes(const TypePtr& enumT, int variantIdx) const;
+    int enumSlots(const TypePtr& enumT) const;
+    void requireConcrete(const TypePtr& t, const SourceLoc& loc, const std::string& what) const;
+    ImplInfo* resolveTraitImpl(const TypePtr& recvType, const std::string& traitName,
+                               const std::string& methodName,
+                               std::vector<TypePtr>& implArgs) const;
+
+    std::string ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs);
+    std::string ensureMethod(ImplInfo* impl, int methodIdx, const std::vector<TypePtr>& typeArgs);
+    std::string ensureConst(ConstDecl* c);
+    std::string ensureCloneHelper(const TypePtr& t);
+    std::string ensureEqHelper(const TypePtr& t);
+    std::string ensureStrHelper(const TypePtr& t);
+    std::string ensureCmpHelper(const TypePtr& t);
+    std::string ensureFmodHelper();
+    std::string ensureFormatHelper();
+    std::string ensureCopyBlockHelper();
+    void ensureMain();
+
+    // ------------------------------------------------------------------
+    // Frame, locals, and small machine-code utilities
+    // ------------------------------------------------------------------
+    std::string newLabel(const std::string& prefix = "L");
+    int allocSlot();
+    void pushScope();
+    void popScope();
+    void declareLocal(const std::string& name, int slot, const TypePtr& type);
+    void declareEnv(const std::string& name, int envIndex, const TypePtr& type);
+    const VarLoc* lookupVar(const std::string& name) const;
+    void stLocal(int reg, int slot);
+    void ldLocal(int reg, int slot);
+    void loadSlotBits(int slot, const TypePtr& t, int reg);
+    void loadSlotToResult(int slot, const TypePtr& t);
+    void storeResultToSlot(int slot, const TypePtr& t);
+    void pushX(int reg);
+    void popX(int reg);
+    void loadStringPtr(int reg, const std::string& value);
+    void panicString(const std::string& msg);
+    void emitMul8(int dst, int src);
+    void emitLoadElem(int arrReg, int idxReg, int dstReg);
+    void emitStoreElem(int arrReg, int idxReg, int valReg);
+    void emitFrameAddr(int dstReg, int slot);
+    void emitPlaceAddr(const ExprPtr& e);
+    void emitCloneValue(const TypePtr& t);
+    void emitToStrBits(const TypePtr& t);
+    void evalToStrBits(const ExprPtr& e);
+    std::string strOfTypeLabel(const TypePtr& t);
+
+    // ------------------------------------------------------------------
+    // Helpers and functions emission
+    // ------------------------------------------------------------------
+    size_t helperPrologue();
+    void helperEpilogue(size_t frameAt);
+    void emitCopyBlockHelper();
+    void emitCloneHelper(const TypePtr& t, const std::string& label);
+    void emitEqHelper(const TypePtr& t, const std::string& label);
+    void emitStrHelper(const TypePtr& t, const std::string& label);
+    void emitCmpHelper(const TypePtr& t, const std::string& label);
+    void emitFmodHelper(const std::string& label);
+    void emitFormatHelper(const std::string& label);
+    void emitDynamicFormat(const ExprPtr& e);
+    void emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs, const std::string& label,
+                      bool isMain);
+    void emitMethod(ImplInfo* impl, int methodIdx, const std::vector<TypePtr>& typeArgs,
+                    const std::string& label);
+    size_t emitPrologueAndParams(const std::vector<std::string>& paramNames,
+                                 const std::vector<TypePtr>& paramTypes);
+    void finishFunction(size_t frameAt, bool mainUnitZero, const TypePtr& ret);
+    void emitLambdaBody(const ExprPtr& lambda, const std::vector<TypePtr>& paramTypes,
+                        const TypePtr& ret, const std::vector<std::string>& captureNames,
+                        const std::vector<TypePtr>& captureTypes, const std::string& label,
+                        const std::unordered_map<long long, TypePtr>& subst);
+    void emitConstFn(ConstDecl* c, const std::string& label);
+    void emitConstAccess(ConstDecl* c);
+
+    // ------------------------------------------------------------------
+    // Statements and expressions
+    // ------------------------------------------------------------------
+    bool isFreshExpr(const ExprPtr& e) const;
+    bool isSimpleOperand(const ExprPtr& e) const;
+    void evalOwned(const ExprPtr& e, const TypePtr& t);
+    void evalExpr(const ExprPtr& e);
+    void evalUnary(const ExprPtr& e);
+    void evalBinary(const ExprPtr& e);
+    void applyBinaryOp(const std::string& op, const TypePtr& operandType);
+    void evalAssign(const ExprPtr& e);
+    void evalIndex(const ExprPtr& e);
+    void evalArrayLit(const ExprPtr& e);
+    void evalMapLit(const ExprPtr& e);
+    void evalIf(const ExprPtr& e);
+    void evalBlock(const BlockPtr& b);
+    void evalWhile(const StmtPtr& s);
+    void evalFor(const StmtPtr& s);
+    void evalLoop(const StmtPtr& s);
+    void evalLambda(const ExprPtr& e);
+    void evalMatch(const ExprPtr& e);
+    void evalTry(const ExprPtr& e);
+    void evalStructInit(const ExprPtr& e);
+    void emitEnumCtor(EnumDecl* edef, int vidx, const TypePtr& enumType,
+                      const std::vector<ExprPtr>& args, const SourceLoc& loc);
+    void emitPatternMatch(const PatternPtr& p, const TypePtr& valT, int valSlot,
+                          const std::string& failLabel, std::vector<BindInfo>& bindings);
+    void genStmt(const StmtPtr& s);
+    void genBlock(const BlockPtr& b);
+    void emitStringAt(const ExprPtr& base, const ExprPtr& idxExpr);
+
+    // ------------------------------------------------------------------
+    // Calls and builtins
+    // ------------------------------------------------------------------
+    void evalCall(const ExprPtr& e);
+    void evalBuiltinCall(const std::string& name, const ExprPtr& e);
+    void evalMethodCall(const ExprPtr& e);
+    void evalClosureCall(const ExprPtr& callee, const std::vector<ExprPtr>& args,
+                         const TypePtr& fnType);
+    void emitArgSetup(const std::vector<TypePtr>& paramTypes, const std::vector<ExprPtr>& args);
+    void loadCallRegs(const std::vector<TypePtr>& paramTypes);
+    void emitCallLabel(const std::string& label, const std::vector<TypePtr>& paramTypes,
+                       const std::vector<ExprPtr>& args);
+    void emitCallWithReceiver(const std::string& label, const std::vector<TypePtr>& paramTypes,
+                              const ExprPtr& recv, const std::vector<ExprPtr>& args);
+    void emitClosureCallSlot(int closureSlot, const std::vector<TypePtr>& paramTypes,
+                             const std::vector<int>& argSlots);
+    void emitMakeOptResult(const TypePtr& enumT, bool firstTag, int payloadSlot);
+    void emitPow();
+    void emitFloatToIntChecked();
+    void emitPrintLike(const ExprPtr& e, bool newline, bool toStderr = false);
+    void emitFormat(const ExprPtr& e);
+    void emitStrFromSlot(int slot, const TypePtr& t);
+    void emitConversion(const TypePtr& from, const ExprPtr& arg, const std::string& kind);
+    void emitArrayMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name);
+    void emitStringMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name);
+    void emitMapMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name);
+    void emitOptionResultMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name,
+                                bool isResult);
+    void emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& recvType,
+                                  const std::string& name);
+    void emitJsonMethod(const ExprPtr& e, const std::string& name);
+};

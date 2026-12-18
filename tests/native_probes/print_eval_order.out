@@ -1,0 +1,9 @@
+eval a
+ret=7
+pre=eval b
+8
+eval c
+eval d
+two=9 10
+eval e
+s=f=11

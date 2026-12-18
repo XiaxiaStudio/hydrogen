@@ -1,0 +1,6 @@
+1.5 1.5 0.25 -1.5
+100 150 0.01
+inf nan -inf
+true false
+true true
+false 12 7

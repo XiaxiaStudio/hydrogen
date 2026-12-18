@@ -1,0 +1,6 @@
+m=2 1 m2=3 10
+get=2 contains=false
+removed=2 len=2
+keys=2 true true values=2 true true
+intkey=two
+clear=true

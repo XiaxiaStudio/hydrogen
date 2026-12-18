@@ -1,0 +1,6 @@
+phantom true
+Pair { a: 1, b: x } 1 x
+use_pair=6
+apply=6 5
+compose=22
+g=42

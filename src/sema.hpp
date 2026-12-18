@@ -1,0 +1,206 @@
+#pragma once
+
+#include "ast.hpp"
+
+struct VarInfo {
+    TypePtr type;
+    bool mutable_ = false;
+    int lambda_depth = 0;
+    SourceLoc loc;
+};
+
+struct MethodInfo {
+    FnDecl* decl = nullptr;
+    std::string name;
+    bool has_self = false;
+    std::vector<Param> params;       // includes self first when has_self
+    std::vector<TypePtr> param_types;
+    TypePtr self_type;
+    TypePtr ret_type;
+    bool is_trait_method = false;
+    TraitDecl* trait = nullptr;
+    std::vector<TypePtr> method_type_params;
+};
+
+struct ImplInfo {
+    ImplDecl* decl = nullptr;
+    int index = -1;
+    StructDecl* sdef = nullptr;
+    EnumDecl* edef = nullptr;
+    TypePtr target;
+    bool is_trait = false;
+    TraitDecl* trait = nullptr;
+    int owner_id = -1;
+    int type_param_count = 0;
+    std::vector<TypePtr> type_params;
+    std::vector<MethodInfo> methods;
+    std::unordered_map<std::string, size_t> method_index;
+};
+
+struct SemaResult {
+    Program* program = nullptr;
+    std::vector<EnumDeclPtr> owned_enums;
+    EnumDecl* option_def = nullptr;
+    EnumDecl* result_def = nullptr;
+
+    std::unordered_map<std::string, FnDecl*> functions;
+    std::unordered_map<std::string, StructDecl*> structs;
+    std::unordered_map<std::string, EnumDecl*> enums;
+    std::unordered_map<std::string, TraitDecl*> traits;
+    std::unordered_map<std::string, ConstDecl*> consts;
+    std::unordered_map<std::string, TypePtr> aliases;
+
+    std::vector<std::unique_ptr<ImplInfo>> impls;
+    std::unordered_map<StructDecl*, std::vector<ImplInfo*>> struct_impls;
+    std::unordered_map<EnumDecl*, std::vector<ImplInfo*>> enum_impls;
+    std::vector<ImplInfo*> trait_impls;
+
+    std::vector<FnDecl*> top_functions;
+    std::vector<ConstDecl*> const_order;
+    std::vector<TestDecl*> tests;
+};
+
+class Sema {
+public:
+    explicit Sema(Program& program);
+    SemaResult run();
+
+private:
+    Program& prog_;
+    SemaResult res_;
+    int next_owner_id_ = 1;
+    int next_var_id_ = 1;
+
+    // Semantic state
+    std::unordered_map<std::string, TypeAliasDecl*> alias_decls_;
+    std::unordered_map<std::string, int> alias_state_;
+    std::unordered_map<ConstDecl*, int> const_state_;
+    std::vector<std::unordered_map<std::string, VarInfo>> scopes_;
+    std::unordered_map<std::string, TypePtr> current_type_params_;
+    TypePtr current_ret_;
+    int current_lambda_depth_ = 0;
+    int loop_depth_ = 0;
+    bool allow_return_ = false;
+    std::vector<std::unordered_set<std::string>*> active_lambda_captures_;
+    std::vector<std::string> protected_iter_roots_;
+
+    // Builtins
+    std::unordered_set<std::string> builtin_funcs_;
+    void initBuiltins();
+    void registerBuiltinEnums();
+
+    // Utilities
+    [[noreturn]] void fail(const SourceLoc& loc, const std::string& msg) const;
+    int freshOwnerId() { return next_owner_id_++; }
+    TypePtr freshTypeVar() { return makeTypeVarType(next_var_id_++); }
+
+    // Type resolution
+    TypePtr resolveTypeExpr(const TypeExprPtr& te,
+                            const std::unordered_map<std::string, TypePtr>& tparams,
+                            bool allow_never = false);
+    TypePtr resolveAlias(const std::string& name, const SourceLoc& loc);
+    TypePtr resolveTypeName(const std::string& name, const SourceLoc& loc,
+                            const std::unordered_map<std::string, TypePtr>& tparams,
+                            bool allow_never);
+    void checkTypeArity(const std::string& name, size_t got, size_t want,
+                        const SourceLoc& loc) const;
+    bool isHashableType(const TypePtr& t) const;
+    bool isPrintableType(const TypePtr& t) const;
+    bool isEqualityComparable(const TypePtr& t) const;
+    bool isOrderable(const TypePtr& t) const;
+
+    // Type relations
+    bool unify(const TypePtr& a, const TypePtr& b);
+    void requireAssignable(const TypePtr& expected, const TypePtr& actual,
+                           const SourceLoc& loc, const std::string& what);
+    TypePtr joinTypes(const TypePtr& a, const TypePtr& b, const SourceLoc& loc);
+    void requireResolved(const TypePtr& t, const SourceLoc& loc,
+                         const std::string& context);
+    TypePtr substituteTypeWithMap(const TypePtr& t,
+                                  const std::unordered_map<long long, TypePtr>& subst) const;
+    bool matchTypePattern(const TypePtr& pattern, const TypePtr& concrete,
+                          std::unordered_map<long long, TypePtr>& binds);
+
+    // Registration passes
+    void registerTypes();
+    void registerAliases();
+    void resolveTypeDefinitions();
+    void registerTraits();
+    void registerFunctions();
+    void registerConsts();
+    void registerImpls();
+    void checkRecursiveTypes();
+    void checkAllConsts();
+    void checkAllBodies();
+    void checkAllTests();
+
+    // Declarations
+    void resolveStructFields(StructDecl* d);
+    void resolveEnumFields(EnumDecl* d);
+    void registerTrait(TraitDecl* t);
+    void resolveFunctionSignature(FnDecl* fn, const std::string& what);
+    void registerImpl(ImplDecl* d);
+    void checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method);
+    void checkConst(ConstDecl* c);
+    TypePtr instantiateFunction(FnDecl* fn, const std::vector<TypePtr>& args,
+                                const SourceLoc& loc);
+    void checkTraitBounds(const std::vector<TypePtr>& typeParams,
+                          const std::vector<TypePtr>& typeArgs,
+                          const SourceLoc& loc);
+    bool typeImplementsTrait(const TypePtr& concrete, TraitDecl* trait);
+    ImplInfo* findTraitImplForMethod(const TypePtr& receiver, const std::string& method,
+                                     TraitDecl** outTrait, const SourceLoc& loc);
+
+    // Scopes
+    void pushScope();
+    void popScope();
+    void declareVar(const std::string& name, const VarInfo& info, const SourceLoc& loc);
+    VarInfo* lookupVar(const std::string& name);
+    const VarInfo* lookupVar(const std::string& name) const;
+
+    // Statements / expressions
+    void checkBlock(const BlockPtr& b, const TypePtr& expected, bool pushScope);
+    void checkStmt(const StmtPtr& s);
+    TypePtr checkExpr(const ExprPtr& e, const TypePtr& expected = nullptr);
+    void checkPattern(const PatternPtr& p, const TypePtr& scrutinee,
+                      std::unordered_set<std::string>& bindingNames);
+    TypePtr checkIf(const ExprPtr& e, const TypePtr& expected);
+    TypePtr checkMatch(const ExprPtr& e, const TypePtr& expected);
+    bool patternsCover(const std::vector<TypePtr>& types,
+                       const std::vector<std::vector<PatternPtr>>& rows) const;
+    TypePtr checkLambda(const ExprPtr& e, const TypePtr& expected);
+    TypePtr checkCall(const ExprPtr& e, const TypePtr& expected);
+    TypePtr checkMethodCall(const ExprPtr& e, const TypePtr& expected);
+    TypePtr checkBuiltinCall(const ExprPtr& e, const std::string& name, const TypePtr& expected);
+    TypePtr checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
+                               const std::string& name, const TypePtr& expected);
+    TypePtr checkStaticMethodCall(const ExprPtr& e, const std::string& typeName,
+                                  const std::string& methodName, const TypePtr& expected);
+    TypePtr checkEnumConstructor(const ExprPtr& e, EnumDecl* edef, const std::string& variantName,
+                                 bool isCall, const TypePtr& expected,
+                                 const TypePtr& fixedEnumType = nullptr);
+    TypePtr checkIdent(const ExprPtr& e, const TypePtr& expected);
+    TypePtr checkAssign(const ExprPtr& e, const TypePtr& expected);
+    TypePtr checkBinary(const ExprPtr& e, const TypePtr& expected);
+    TypePtr checkUnary(const ExprPtr& e, const TypePtr& expected);
+    TypePtr checkTry(const ExprPtr& e, const TypePtr& expected);
+
+    bool isMutablePlace(const ExprPtr& e, const SourceLoc& loc, const std::string& what);
+    void checkAssignTarget(const ExprPtr& target, const SourceLoc& loc);
+    bool isLValueKind(const ExprPtr& e) const;
+
+    bool blockAlwaysExits(const BlockPtr& b) const;
+    bool stmtAlwaysExits(const StmtPtr& s) const;
+    bool loopHasBreakAtThisLevel(const BlockPtr& b) const;
+    bool exprContainsBreakAtThisLevel(const ExprPtr& e) const;
+    bool stmtContainsBreakAtThisLevel(const StmtPtr& s) const;
+
+    std::string pathBasename(const std::string& path) const;
+    TypePtr enumTypeFromDef(EnumDecl* edef, const std::vector<TypePtr>& args) const;
+    bool isBuiltinEnum(const EnumDecl* edef, const char* name) const;
+    TypePtr makeFreshEnumInstance(EnumDecl* edef, std::unordered_map<long long, TypePtr>& subst);
+    void bindEnumFresh(EnumDecl* edef, std::unordered_map<long long, TypePtr>& subst,
+                       std::vector<TypePtr>& argsOut);
+    bool isOptionType(const TypePtr& t) const;
+    bool isResultType(const TypePtr& t) const;
+};

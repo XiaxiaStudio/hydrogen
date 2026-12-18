@@ -1,0 +1,137 @@
+# Hydrogen 路线图
+
+状态更新：2026-12-19（0.3.0 发布）。
+
+## 0.3.0 — 当前版本（2026-12-19）
+
+在 0.2.0 基础上，把自研原生后端从“核心子集”推进到**完整核心语言 + 主要运行时内建**，并完成 x86-64 编码器基础设施。已完成：
+
+**原生后端（ARM64，`--backend=native`）**
+
+- 代码生成 v2：8 字节值槽、统一调用约定（`x0–x7`/`d0–d7`、闭包环境 `x8`）、泛型单态化、trait 静态分派、值语义深拷贝/借用判定、惰性常量、左到右求值顺序、动态 `format` 与 `eprintln`、辅助函数按需发射（clone/eq/str/cmp/fmod/format）
+- 覆盖完整核心语言：结构体、枚举、`match`、`Option`/`Result`/`?`、闭包/高阶函数/字段函数、泛型、trait、`Map`、完整 `Array`/`String`/`Int`/`Float`/`Bool` 方法、浮点 `%`（FMSUB 精确余数 fmod）与 NaN 比较、浮点 15 位打印/格式化、`sort` O(n log n)
+- 纯系统调用运行时模块（全部 AArch64 机器码，无 libc/libm）：`native_runtime`（基础，修复分配器 size 被 mmap 长度覆盖的缺陷）、`native_rt_str`、`native_rt_float`、`native_rt_map`、`native_rt_io`（env/read_line/文件/时钟/sleep/exec）、`native_rt_json`、`native_rt_math`（sin/cos/tan/log/exp）、`native_rt_net`（TCP listen/accept/read/write/close/connect）；各带独立自测（`tests/tools/rt_*_test`）
+- 基础优化：简单右操作数寄存器运算、局部变量/数组索引/局部 push 快速路径、方法接收者求值顺序、`sort` 运行时堆排序、动态格式单次构造；原生基准从 0.2 的 5.3–7.9x C++ 改善到约 3.9–6.2x（未做寄存器分配/SSA/内联）
+- 测试：`tests/native_probes/` 36 个语义探针、`tests/native_diff.py` 全量差分与 `native_diff_report.md`、`native_run_parity` 45 项、`tests/native/` 19 项；`make test` 共 **235 项**通过
+- 示例：`examples/` 9 个示例均可原生运行（hello/fizzbuzz/fib/shapes/errors/word_count/json_tool/http_server/http_client）
+
+**x86-64 基础设施**
+
+- `src/x64.hpp/.cpp`：x86-64 编码器（整数/控制流/SSE2 浮点/寻址/fixup）+ 静态 ELF64 生成器；`tests/tools/x64_selftest.*` 通过 objdump+capstone 反汇编对照与 qemu-x86_64 运行验证（152 指令用例/251 指令/290 检查/4 ELF 夹具）；尚未接入 H 代码生成，x86-64 H 后端未实现（见 `tests/tools/x64_notes.md`）
+
+**仍属后续版本**
+
+- 原生后端：线程/Channel（clone/futex 调度与运行时）、C FFI（动态链接）、TCP 的 DNS/IPv6、数学精度/大参数范围、JSON 浮点最短往返与 parse_float 19 位以上精度、寄存器分配/SSA/内联/循环优化（目标 ≤2x C++）、x86-64 H 后端与运行时、默认后端切换、自举
+
+---
+
+## 0.2.0 — 上一版本（2026-12-19）
+
+0.2.0 是一个可用的稳定核心 + 完整工具链 + 实验性自研原生后端。已完成：
+
+**语言核心**
+
+- 词法/语法/AST/类型检查/诊断（文件:行:列 + 源码片段）
+- 泛型、trait 静态分派、闭包、模块、常量、类型别名、测试块
+- 模式匹配与穷尽性；`?`；`Option`/`Result`
+- 线程（`spawn`/`join`）、channel、C FFI（`extern "C"`）
+- JSON、时间、进程（`exec`）、TCP 内建
+- 已修复的缺陷（节选）：泛型 trait impl 约束、闭包捕获向上传播、`for` 迭代期间修改保护、极值整数代码生成、切片负索引钳制、字面量推断增强、match 分支负数模式换行、保留类型名诊断、泛型枚举静态方法、具体泛型实例的 trait 实现等
+
+**工具链**
+
+- CLI：`run`/`build`/`check`/`test`/`new`/`init`/`fmt`/`lsp`/`version`/`help`
+- 项目/包管理：`hydrogen.toml`、路径/git 依赖、版本约束、`hydrogen.lock`、缓存、`new`/`init`
+- 格式化器：`hydrogen fmt`（幂等、保留注释/换行、`--check`）
+- LSP：诊断、hover、definition、formatting（stdio JSON-RPC）
+- 原生后端（ARM64，`--backend=native`，实验性）：自研机器码编码器、ELF64 生成器、纯系统调用运行时
+  - 覆盖核心标量/字符串/数组/控制流/常量/部分内建；4 个基准和 fizzbuzz 可用原生后端运行
+  - 不依赖 C/C++ 编译器、汇编器、链接器、libc/libm；ELF 约 64 KB，编译约 2 ms
+  - 暂未覆盖结构体/枚举/match/闭包/泛型/trait/Map/并发/FFI/JSON/TCP；未优化（比 `-O3` C++ 慢 5–8 倍）；x86-64 未实现
+
+**测试与基准**
+
+- 154 项端到端检查全部通过：48 运行 + 1 测试块 + 47 编译失败 + 11 CLI + 8 项目 + 19 原生 + 8 格式化 + 4 HTTP + 8 LSP
+- `make test-sanitize`（ASan/UBSan：前端、原生构建、生成代码运行）通过
+- `make fuzz`（随机字节/token/示例变异，270 次编译器运行）0 失败
+- 基准（ARM64 Linux，全新进程，3 次中位数，输出跨语言一致）：
+  - H / C++：0.96x–1.31x（基本持平）
+  - H / Go：1.30x–37.06x（几何平均约 4.1x）
+  - H / Java：1.95x–73.24x（几何平均约 6.3x）
+  - H / Python：4.27x–7641.60x；H / Node.js：4.01x–480.00x
+  - 说明：`loop_sum` 中 C++/H 的循环被优化为闭式求和；Go/Java 含启动开销；完整数据见 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md)
+
+**文档**
+
+- README、语言规范、编译器架构、路线图、变更记录、基准结果
+
+---
+
+## 原阶段计划（P0–P5）对照
+
+| 阶段 | 状态 | 说明 |
+|---|---|---|
+| P0 规格与基准 | 已完成 | 规范、基准框架、垂直切片；后端由“纯 C”调整为“C++20 参考后端 + 自研原生后端” |
+| P1 编译器 MVP | 已完成 | 词法/语法/语义/CLI/诊断/测试 |
+| P2 核心语言完整化 | 已完成 | 泛型、枚举/模式匹配、trait、闭包、模块、Option/Result/`?`、FFI、并发、JSON/TCP、真实程序（JSON 工具、HTTP 服务/客户端、CLI 工具） |
+| P3 性能达标 | 阶段完成（有保留） | 对 Go/Java 全部基准超过 10%–30% 目标；对 C++ 基本持平；对 Python/Node 显著更快。`loop_sum` 含闭式优化因素，已如实记录 |
+| P4 原生后端 | 大部分完成（0.3.0） | ARM64 原生后端覆盖完整核心语言 + JSON/IO/时间/exec/TCP 内建，纯系统调用运行时，测试/差分/探针齐全；并发/FFI、深度优化、x86-64 H 后端、自举未完成 |
+| P5 工具链与生态 | 大部分完成 | 包管理、格式化器、LSP 基础、标准库扩展、文档、测试/基准/sanitizer/fuzz 完成；调试器集成、包注册表/发布、完整 IDE 功能未完成 |
+
+---
+
+## 0.3.x — 原生后端收尾（0.3.0 后剩余）
+
+0.3.0 已完成核心语言覆盖与主要运行时；收尾项：
+
+- **并发**：基于 `clone`/`futex` 的原生线程与 Channel（`spawn`/`join`/`channel` 及 panic 传播），使 `tests/run/threads*` 原生通过
+- **FFI**：原生后端 `extern "C"`（静态/动态链接或内置 libc 子集；至少支持测试用的 `strlen/atoi/abs/sin/cos` 等）
+- **运行时补齐**：TCP DNS/IPv6；`clock()` 改为进程启动相对值；JSON 浮点 `to_chars` 最短往返与 parse_float 高精度；数学函数精度/大参数范围测试与文档化；exec ENOEXEC 回退等
+- **性能**：表达式直接代码生成、寄存器分配（线性扫描）、内联、常量折叠/死代码消除、循环优化；目标把与 `-O3` C++ 差距从 ~4–6x 降到 ≤2x（挑战 ≤1.3x）
+- **测试**：对剩余 unsupported 项补齐差分；运行测试原生化比例继续提升；CI 基准复测
+- **x86-64**：复用 `src/x64.*` 实现 x86-64 版代码生成与运行时（见 0.4），并用 qemu/真机验证
+
+退出标准：全部运行测试（除明确声明的 FFI/并发限制外）与示例在原生后端通过；基准差距 ≤2x；无外部工具链依赖的发布二进制可独立运行。
+
+---
+
+## 0.4 — x86-64 原生后端与自研工具链（预计 6–10 周）
+
+- **已完成**：x86-64 机器码编码器 + 静态 ELF64 生成器（`src/x64.*`，SysV ABI 指令/寻址/SSE2，qemu 与反汇编验证；见 `tests/tools/x64_notes.md`）
+- **待做**：把 `native_codegen` 移植为 x86-64 目标（或共享 IR 后端），配套 x86-64 运行时；复用 `x64::Asm` 并补齐 32 位/内存 ALU/round 等编码器缺口
+- 自研汇编器/链接器（当前原生后端已不依赖它们；x86-64 后端同样无外部依赖）
+- 更完整的 JIT 可选模式研究（非默认）
+- 原生后端性能与 C++ 后端差距 ≤ 30%，Go/Java 对比在 CI 中固定版本复测
+
+退出标准：Linux x86-64 与 ARM64 上原生后端通过差分测试；CI 基准报告几何平均与置信区间。
+
+---
+
+## 未来 1.0 — 语言与生态完善（长期）
+
+- 类型系统：`dyn Trait`（vtable）、trait 默认方法、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归类型（`Box<T>`/`shared`）、迭代器协议
+- 语言：宏、反射、`unsafe` 块、async/await、结构化并发/有界 channel、取消
+- 工具链：调试器集成（DWARF + gdb/lldb）、LSP 补全/重命名/文档符号/代码操作、包注册表与发布、可复现构建、文档生成、覆盖率
+- 标准库：正则、TLS（绑定受审计库，不自研密码学）、压缩、日志、HTTP 高级封装、日期时间格式化
+- 平台：macOS、Windows（至少 C++ 后端）；CI 矩阵
+- 自举：用 H 重写编译器并用 C++ 编译器作为 bootstrap，两阶段自举验证
+
+---
+
+## 性能目标与验证方法
+
+- **对 C++/Rust**：不承诺全面更快；目标 0.9x–1.1x。当前实测 0.96x–1.31x（互有胜负）。
+- **对 Go/Java**：目标 1.10x–1.30x。当前 4 个基准：对 Go 1.30x–38.85x（几何平均约 4.15x）、对 Java 1.79x–77.22x（几何平均约 6.39x），全部超过目标；需注意 `loop_sum` 的闭式优化与 JVM 启动开销，后续在 CI 固定版本复测并报告中位数/几何平均/置信区间。
+- **对 Python/Ruby/Lua**：通常一个数量级；当前对 Python 4.27x–7641.60x、对 Node.js 4.01x–480.00x。
+- **原生后端**：0.3.0 已从 5.3–7.9x 改善到约 3.9–6.2x C++；目标 0.3.x 先 ≤ 2x，再 ≤ 1.3x；寄存器分配/内联/循环优化后重新测量并如实报告。
+- **公平性**：同算法、同输入、固定版本、全新进程（或明确预热）、中位数/几何平均、启动时间与二进制大小、编译时间均报告；不针对单一语言做单向特化优化。
+- **不可作弊**：不隐藏失败基准；新增优化同时受益于所有实现路线（C++ 后端通过 g++，原生后端通过自身优化）。
+
+---
+
+## 长期方向（1.0 之后）
+
+- WASM 目标、增量编译、REPL、JIT 可选模式
+- 包生态与框架（Web、CLI、数据处理）
+- 形式化语义/类型系统证明（可选研究）
+- 自研 TLS/密码学（不建议；优先受审计库绑定）

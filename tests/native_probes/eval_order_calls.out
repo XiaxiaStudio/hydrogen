@@ -1,0 +1,17 @@
+eval a
+eval b
+combine 1 2
+fn=12
+eval c
+eval d
+pick 5 6
+method=356
+eval e
+eval f
+println=7 8
+eval g
+eval h
+format=9 10
+eval i
+eval j
+arr=[11, 12]

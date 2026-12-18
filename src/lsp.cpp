@@ -1,0 +1,916 @@
+#include "lsp.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "../runtime/h_runtime.hpp"
+#include "common.hpp"
+#include "fmt.hpp"
+#include "lexer.hpp"
+#include "manifest.hpp"
+#include "parser.hpp"
+#include "sema.hpp"
+
+namespace fs = std::filesystem;
+using Json = h::Json;
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+namespace {
+
+Json jstr(const std::string& s) { return Json::make_string(s); }
+Json jint(int64_t v) { return Json::make_int(v); }
+Json jbool(bool v) { return Json::make_bool(v); }
+Json jnull() { return Json::make_null(); }
+
+Json jobj(std::initializer_list<std::pair<const std::string, Json>> items) {
+    std::unordered_map<std::string, Json> m;
+    for (auto& kv : items) m[kv.first] = kv.second;
+    return Json::make_object(std::move(m));
+}
+
+Json jarr(std::initializer_list<Json> items) {
+    return Json::make_array(std::vector<Json>(items));
+}
+
+std::optional<Json> jget(const Json& j, const std::string& key) {
+    auto o = j.get(key);
+    if (o.is_some()) return o.unwrap();
+    return std::nullopt;
+}
+
+std::string jstrOr(const Json& j, const std::string& key, const std::string& def = "") {
+    auto v = jget(j, key);
+    if (!v) return def;
+    auto s = v->as_string();
+    return s.is_some() ? s.unwrap() : def;
+}
+
+int64_t jintOr(const Json& j, const std::string& key, int64_t def = 0) {
+    auto v = jget(j, key);
+    if (!v) return def;
+    auto n = v->as_int();
+    return n.is_some() ? n.unwrap() : def;
+}
+
+// ---------------------------------------------------------------------------
+// URI and path helpers
+// ---------------------------------------------------------------------------
+
+std::string percentDecode(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() && std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+            out.push_back(static_cast<char>(std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16)));
+            i += 2;
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+std::string uriToPath(const std::string& uri) {
+    const std::string prefix = "file://";
+    std::string p = uri;
+    if (p.rfind(prefix, 0) == 0) p = p.substr(prefix.size());
+    return percentDecode(p);
+}
+
+std::string pathToUri(const std::string& path) {
+    std::error_code ec;
+    fs::path abs = fs::weakly_canonical(fs::absolute(path, ec), ec);
+    std::string p = abs.string();
+    std::string out = "file://";
+    for (unsigned char c : p) {
+        if (c == ' ') out += "%20";
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+std::string normalizePath(const std::string& p) {
+    std::error_code ec;
+    return fs::weakly_canonical(fs::absolute(p, ec), ec).string();
+}
+
+// ---------------------------------------------------------------------------
+// Loading and analysis
+// ---------------------------------------------------------------------------
+
+struct Analysis {
+    bool parsed = false;
+    bool ok = false;
+    SourceLoc errLoc;
+    std::string errMsg;
+    Program prog;
+    SemaResult sema;
+};
+
+void mergeProgram(Program& dst, Program& src) {
+    dst.structs.insert(dst.structs.end(), std::make_move_iterator(src.structs.begin()),
+                       std::make_move_iterator(src.structs.end()));
+    dst.enums.insert(dst.enums.end(), std::make_move_iterator(src.enums.begin()),
+                     std::make_move_iterator(src.enums.end()));
+    dst.traits.insert(dst.traits.end(), std::make_move_iterator(src.traits.begin()),
+                      std::make_move_iterator(src.traits.end()));
+    dst.functions.insert(dst.functions.end(), std::make_move_iterator(src.functions.begin()),
+                         std::make_move_iterator(src.functions.end()));
+    dst.impls.insert(dst.impls.end(), std::make_move_iterator(src.impls.begin()),
+                     std::make_move_iterator(src.impls.end()));
+    dst.consts.insert(dst.consts.end(), std::make_move_iterator(src.consts.begin()),
+                      std::make_move_iterator(src.consts.end()));
+    dst.aliases.insert(dst.aliases.end(), std::make_move_iterator(src.aliases.begin()),
+                       std::make_move_iterator(src.aliases.end()));
+    dst.tests.insert(dst.tests.end(), std::make_move_iterator(src.tests.begin()),
+                     std::make_move_iterator(src.tests.end()));
+}
+
+std::vector<fs::path> searchPathsFor(const fs::path& docPath) {
+    std::vector<fs::path> out;
+    auto mp = findManifestUpward(docPath.parent_path());
+    if (mp) {
+        fs::path root = mp->parent_path();
+        out.push_back(root / "src");
+        out.push_back(root);
+    }
+    return out;
+}
+
+fs::path resolveImportPath(const std::string& importPath, const fs::path& importerDir,
+                           const std::vector<fs::path>& searchPaths) {
+    fs::path raw(importPath);
+    if (raw.extension().empty()) raw += ".hy";
+    std::vector<fs::path> cands;
+    if (raw.is_absolute()) {
+        cands.push_back(raw);
+    } else {
+        cands.push_back(importerDir / raw);
+        for (auto& sp : searchPaths) cands.push_back(sp / raw);
+        cands.push_back(fs::current_path() / raw);
+        cands.push_back(fs::current_path() / "src" / raw);
+    }
+    std::error_code ec;
+    for (auto& c : cands) {
+        if (fs::exists(c, ec) && fs::is_regular_file(c, ec)) return fs::weakly_canonical(c, ec);
+    }
+    return {};
+}
+
+struct LoadState {
+    Program prog;
+    std::set<std::string> loaded;
+    std::vector<fs::path> searchPaths;
+};
+
+void loadText(const fs::path& pathIn, const std::string& text, LoadState& st) {
+    std::error_code ec;
+    fs::path canon = fs::weakly_canonical(fs::absolute(pathIn, ec), ec);
+    std::string key = canon.string();
+    if (st.loaded.count(key)) return;
+    st.loaded.insert(key);
+    Lexer lexer(text, key);
+    std::vector<Token> toks = lexer.tokenize();
+    Parser parser(std::move(toks), key);
+    Program local = parser.parseProgram();
+    auto imports = local.imports;
+    mergeProgram(st.prog, local);
+    fs::path dir = canon.parent_path();
+    for (auto& imp : imports) {
+        fs::path target = resolveImportPath(imp->path, dir, st.searchPaths);
+        if (target.empty()) {
+            throw CompileError(imp->loc, "cannot resolve import '" + imp->path + "'");
+        }
+        std::string content;
+        try {
+            content = readFileText(target.string());
+        } catch (const std::exception& e) {
+            throw CompileError(SourceLoc{target.string(), 1, 1}, e.what());
+        }
+        loadText(target, content, st);
+    }
+}
+
+std::shared_ptr<Analysis> analyzeDocument(const std::string& path, const std::string& text) {
+    auto a = std::make_shared<Analysis>();
+    try {
+        LoadState st;
+        st.searchPaths = searchPathsFor(path);
+        loadText(fs::path(path), text, st);
+        a->prog = std::move(st.prog);
+        a->parsed = true;
+        Sema sema(a->prog);
+        a->sema = sema.run();
+        a->ok = true;
+    } catch (const CompileError& e) {
+        a->errLoc = e.loc;
+        a->errMsg = e.what();
+        if (a->errLoc.file.empty()) a->errLoc.file = path;
+    } catch (const std::exception& e) {
+        a->errLoc = SourceLoc{path, 1, 1};
+        a->errMsg = e.what();
+    }
+    return a;
+}
+
+// ---------------------------------------------------------------------------
+// LSP range/position helpers
+// ---------------------------------------------------------------------------
+
+Json makePos(int line, int character) {
+    return jobj({{"line", jint(std::max(0, line))}, {"character", jint(std::max(0, character))}});
+}
+
+Json makeRange(int line, int col, int endCol) {
+    return jobj({{"start", makePos(line, col)}, {"end", makePos(line, endCol)}});
+}
+
+std::string lineAt(const std::string& text, int line1) {
+    size_t pos = 0;
+    int line = 1;
+    while (line < line1 && pos < text.size()) {
+        if (text[pos] == '\n') ++line;
+        ++pos;
+    }
+    if (line != line1) return "";
+    size_t end = text.find('\n', pos);
+    if (end == std::string::npos) end = text.size();
+    std::string s = text.substr(pos, end - pos);
+    if (!s.empty() && s.back() == '\r') s.pop_back();
+    return s;
+}
+
+int lineCountOf(const std::string& text) {
+    int n = 1;
+    for (char c : text) {
+        if (c == '\n') ++n;
+    }
+    return n;
+}
+
+int lastLineLength(const std::string& text) {
+    size_t nl = text.rfind('\n');
+    if (nl == std::string::npos) return static_cast<int>(text.size());
+    return static_cast<int>(text.size() - nl - 1);
+}
+
+SourceLoc findNameLoc(const SourceLoc& kwLoc, const std::string& name, const std::string& text) {
+    SourceLoc out = kwLoc;
+    std::string line = lineAt(text, kwLoc.line);
+    if (line.empty()) return out;
+    size_t start = static_cast<size_t>(std::max(0, kwLoc.col - 1));
+    size_t found = line.find(name, start);
+    if (found != std::string::npos) out.col = static_cast<int>(found) + 1;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Hover / definition context
+// ---------------------------------------------------------------------------
+
+struct HoverCtx {
+    std::map<long long, std::string> exprTypes;
+    std::map<long long, std::string> declHover;
+    std::unordered_map<std::string, std::vector<SourceLoc>> declDefs;
+    const std::string* text = nullptr;
+};
+
+long long keyOf(int line, int col) {
+    return (static_cast<long long>(line) << 32) | static_cast<unsigned int>(col);
+}
+
+std::string typeParamsText(const std::vector<TypeParamDecl>& tps) {
+    if (tps.empty()) return "";
+    std::string s = "<";
+    for (size_t i = 0; i < tps.size(); ++i) {
+        if (i) s += ", ";
+        s += tps[i].name;
+        for (auto& b : tps[i].bounds) s += ": " + b;
+    }
+    s += ">";
+    return s;
+}
+
+std::string fnSignature(const FnDecl* fn) {
+    std::string s = "fn " + fn->name + typeParamsText(fn->type_params) + "(";
+    for (size_t i = 0; i < fn->params.size(); ++i) {
+        if (i) s += ", ";
+        const Param& p = fn->params[i];
+        if (p.is_self) {
+            s += "self";
+            continue;
+        }
+        s += p.name + ": ";
+        if (i < fn->resolved_params.size()) s += typeToString(fn->resolved_params[i]);
+        else s += "?";
+    }
+    s += ")";
+    if (fn->resolved_ret) {
+        TypePtr rt = pruneType(fn->resolved_ret);
+        if (rt && rt->kind != TypeKind::Unit) s += " -> " + typeToString(rt);
+    }
+    return s;
+}
+
+void addExprTypes(const ExprPtr& e, HoverCtx& ctx);
+void addBlockHover(const BlockPtr& b, HoverCtx& ctx, const std::string& text);
+
+void addBlockHover(const BlockPtr& b, HoverCtx& ctx, const std::string& text) {
+    if (!b) return;
+    for (auto& s : b->stmts) {
+        if (!s) continue;
+        switch (s->kind) {
+            case Stmt::Kind::Let:
+            case Stmt::Kind::Var: {
+                SourceLoc nameLoc = findNameLoc(s->loc, s->name, text);
+                std::string ts = s->resolved_type ? typeToString(s->resolved_type) : "?";
+                ctx.declHover[keyOf(nameLoc.line, nameLoc.col)] = s->name + ": " + ts;
+                ctx.declDefs[s->name].push_back(nameLoc);
+                addExprTypes(s->expr, ctx);
+                break;
+            }
+            case Stmt::Kind::Expr:
+                addExprTypes(s->expr, ctx);
+                break;
+            case Stmt::Kind::Return:
+                addExprTypes(s->expr, ctx);
+                break;
+            case Stmt::Kind::While:
+                addExprTypes(s->expr, ctx);
+                break;
+            case Stmt::Kind::For:
+                addExprTypes(s->iter_expr, ctx);
+                if (!s->iter_name.empty()) {
+                    ctx.declDefs[s->iter_name].push_back(findNameLoc(s->loc, s->iter_name, text));
+                }
+                break;
+            case Stmt::Kind::Loop:
+            case Stmt::Kind::Block:
+                break;
+            default:
+                break;
+        }
+        if ((s->kind == Stmt::Kind::While || s->kind == Stmt::Kind::For ||
+             s->kind == Stmt::Kind::Loop || s->kind == Stmt::Kind::Block) && s->block) {
+            addBlockHover(s->block, ctx, text);
+        }
+    }
+    if (b->tail) addExprTypes(b->tail, ctx);
+}
+
+void addExprTypes(const ExprPtr& e, HoverCtx& ctx) {
+    if (!e) return;
+    if (e->type) {
+        std::string ts = typeToString(e->type);
+        if (e->kind == Expr::Kind::Ident && !e->str_value.empty()) ts = e->str_value + ": " + ts;
+        ctx.exprTypes[keyOf(e->loc.line, e->loc.col)] = ts;
+    }
+    addExprTypes(e->a, ctx);
+    addExprTypes(e->b, ctx);
+    addExprTypes(e->c, ctx);
+    for (auto& x : e->args) addExprTypes(x, ctx);
+    for (auto& pr : e->pairs) {
+        addExprTypes(pr.first, ctx);
+        addExprTypes(pr.second, ctx);
+    }
+    for (auto& f : e->fields) addExprTypes(f.second, ctx);
+    for (auto& arm : e->arms) addExprTypes(arm.body, ctx);
+    addExprTypes(e->lambda_body, ctx);
+    if (e->block) {
+        addBlockHover(e->block, ctx, ctx.text ? *ctx.text : "");
+    }
+}
+
+void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) {
+    ctx.text = &text;
+    const Program& prog = a.prog;
+    for (auto& fp : prog.functions) {
+        const FnDecl* fn = fp.get();
+        SourceLoc nameLoc = findNameLoc(fn->loc, fn->name, text);
+        ctx.declHover[keyOf(nameLoc.line, nameLoc.col)] = fnSignature(fn);
+        ctx.declDefs[fn->name].push_back(nameLoc);
+        for (size_t i = 0; i < fn->params.size(); ++i) {
+            const Param& p = fn->params[i];
+            if (i < fn->resolved_params.size()) {
+                std::string nm = p.is_self ? "self" : p.name;
+                ctx.declHover[keyOf(p.loc.line, p.loc.col)] =
+                    nm + ": " + typeToString(fn->resolved_params[i]);
+                ctx.declDefs[nm].push_back(p.loc);
+            }
+        }
+        addBlockHover(fn->body, ctx, text);
+    }
+    for (auto& ip : prog.impls) {
+        const ImplDecl* impl = ip.get();
+        for (auto& mp : impl->methods) {
+            const FnDecl* m = mp.get();
+            SourceLoc nameLoc = findNameLoc(m->loc, m->name, text);
+            ctx.declHover[keyOf(nameLoc.line, nameLoc.col)] = fnSignature(m);
+            ctx.declDefs[m->name].push_back(nameLoc);
+            for (size_t i = 0; i < m->params.size(); ++i) {
+                const Param& p = m->params[i];
+                if (i < m->resolved_params.size()) {
+                    std::string nm = p.is_self ? "self" : p.name;
+                    ctx.declHover[keyOf(p.loc.line, p.loc.col)] =
+                        nm + ": " + typeToString(m->resolved_params[i]);
+                    ctx.declDefs[nm].push_back(p.loc);
+                }
+            }
+            addBlockHover(m->body, ctx, text);
+        }
+    }
+    for (auto& tp : prog.traits) {
+        const TraitDecl* t = tp.get();
+        SourceLoc nameLoc = findNameLoc(t->loc, t->name, text);
+        std::string sig = "trait " + t->name + " { ";
+        for (size_t i = 0; i < t->methods.size(); ++i) {
+            if (i) sig += "; ";
+            sig += fnSignature(t->methods[i].get());
+        }
+        sig += " }";
+        ctx.declHover[keyOf(nameLoc.line, nameLoc.col)] = sig;
+        ctx.declDefs[t->name].push_back(nameLoc);
+        for (auto& mp : t->methods) {
+            const FnDecl* m = mp.get();
+            SourceLoc ml = findNameLoc(m->loc, m->name, text);
+            ctx.declHover[keyOf(ml.line, ml.col)] = fnSignature(m);
+            ctx.declDefs[m->name].push_back(ml);
+        }
+    }
+    for (auto& sp : prog.structs) {
+        const StructDecl* s = sp.get();
+        SourceLoc nameLoc = findNameLoc(s->loc, s->name, text);
+        std::string sig = "struct " + s->name + typeParamsText(s->type_params) + " {";
+        for (size_t i = 0; i < s->fields.size(); ++i) {
+            sig += (i ? ", " : " ");
+            sig += s->fields[i].name + ": ";
+            if (i < s->resolved_field_types.size()) sig += typeToString(s->resolved_field_types[i]);
+            else sig += "?";
+        }
+        if (!s->fields.empty()) sig += " ";
+        sig += "}";
+        ctx.declHover[keyOf(nameLoc.line, nameLoc.col)] = sig;
+        ctx.declDefs[s->name].push_back(nameLoc);
+        for (size_t i = 0; i < s->fields.size(); ++i) {
+            const StructField& f = s->fields[i];
+            std::string ft = i < s->resolved_field_types.size() ? typeToString(s->resolved_field_types[i]) : "?";
+            ctx.declHover[keyOf(f.loc.line, f.loc.col)] = f.name + ": " + ft;
+            ctx.declDefs[f.name].push_back(f.loc);
+        }
+    }
+    for (auto& ep : prog.enums) {
+        const EnumDecl* e = ep.get();
+        SourceLoc nameLoc = findNameLoc(e->loc, e->name, text);
+        std::string sig = "enum " + e->name + typeParamsText(e->type_params) + " {";
+        for (size_t i = 0; i < e->variants.size(); ++i) {
+            const EnumVariant& v = e->variants[i];
+            sig += (i ? ", " : " ") + v.name;
+            if (!v.resolved_types.empty()) {
+                sig += "(";
+                for (size_t k = 0; k < v.resolved_types.size(); ++k) {
+                    if (k) sig += ", ";
+                    sig += typeToString(v.resolved_types[k]);
+                }
+                sig += ")";
+            }
+        }
+        sig += " }";
+        ctx.declHover[keyOf(nameLoc.line, nameLoc.col)] = sig;
+        ctx.declDefs[e->name].push_back(nameLoc);
+        for (auto& v : e->variants) {
+            ctx.declDefs[v.name].push_back(v.loc);
+            std::string vsig = e->name + "::" + v.name;
+            if (!v.resolved_types.empty()) {
+                vsig += "(";
+                for (size_t k = 0; k < v.resolved_types.size(); ++k) {
+                    if (k) vsig += ", ";
+                    vsig += typeToString(v.resolved_types[k]);
+                }
+                vsig += ")";
+            }
+            ctx.declHover[keyOf(v.loc.line, v.loc.col)] = vsig;
+        }
+    }
+    for (auto& cp : prog.consts) {
+        const ConstDecl* c = cp.get();
+        SourceLoc nameLoc = findNameLoc(c->loc, c->name, text);
+        std::string ts = c->resolved_type ? typeToString(c->resolved_type) : "?";
+        ctx.declHover[keyOf(nameLoc.line, nameLoc.col)] = "const " + c->name + ": " + ts;
+        ctx.declDefs[c->name].push_back(nameLoc);
+        addExprTypes(c->value, ctx);
+    }
+    for (auto& ap : prog.aliases) {
+        const TypeAliasDecl* al = ap.get();
+        SourceLoc nameLoc = findNameLoc(al->loc, al->name, text);
+        std::string ts = al->resolved_type ? typeToString(al->resolved_type) : "?";
+        ctx.declHover[keyOf(nameLoc.line, nameLoc.col)] = "type " + al->name + " = " + ts;
+        ctx.declDefs[al->name].push_back(nameLoc);
+    }
+    for (auto& tp : prog.tests) {
+        addBlockHover(tp->body, ctx, text);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token at position
+// ---------------------------------------------------------------------------
+
+struct TokenHit {
+    bool found = false;
+    std::string text;
+    TokKind kind = TokKind::Eof;
+    int line = 1;
+    int col = 1;
+    int len = 1;
+};
+
+TokenHit tokenAt(const std::string& text, int line0, int char0) {
+    TokenHit hit;
+    int targetLine = line0 + 1;
+    int targetCol = char0 + 1;
+    try {
+        Lexer lexer(text, "<lsp>");
+        std::vector<Token> toks = lexer.tokenize();
+        for (const Token& t : toks) {
+            if (t.loc.line != targetLine) continue;
+            int len = static_cast<int>(t.text.size());
+            if (t.kind == TokKind::StringLit) len += 2;
+            if (t.kind == TokKind::KwTrue) len = 4;
+            if (t.kind == TokKind::KwFalse) len = 5;
+            if (len < 1) len = 1;
+            if (targetCol >= t.loc.col && targetCol < t.loc.col + len) {
+                hit.found = true;
+                hit.text = t.text;
+                hit.kind = t.kind;
+                hit.line = t.loc.line;
+                hit.col = t.loc.col;
+                hit.len = len;
+                return hit;
+            }
+        }
+    } catch (...) {
+    }
+    return hit;
+}
+
+// ---------------------------------------------------------------------------
+// Request handlers
+// ---------------------------------------------------------------------------
+
+std::string docTextFor(const std::string& uri, std::map<std::string, std::string>& docs) {
+    std::string path = normalizePath(uriToPath(uri));
+    auto it = docs.find(path);
+    if (it != docs.end()) return it->second;
+    try {
+        return readFileText(path);
+    } catch (...) {
+        return "";
+    }
+}
+
+std::string builtinHover(const std::string& name) {
+    static const std::unordered_map<std::string, std::string> table = {
+        {"print", "fn print(fmt: String, ...) -> Unit"},
+        {"println", "fn println(fmt: String, ...) -> Unit"},
+        {"eprintln", "fn eprintln(fmt: String, ...) -> Unit"},
+        {"format", "fn format(fmt: String, ...) -> String"},
+        {"len", "fn len(value: String | Array<T> | Map<K, V>) -> Int"},
+        {"str", "fn str(value: T) -> String"},
+        {"int", "fn int(value: Int | Float | Bool | String) -> Int"},
+        {"float", "fn float(value: Int | Float | String) -> Float"},
+        {"abs", "fn abs(x: Int | Float) -> T"},
+        {"min", "fn min(a: T, b: T) -> T"},
+        {"max", "fn max(a: T, b: T) -> T"},
+        {"sqrt", "fn sqrt(x: Float) -> Float"},
+        {"pow", "fn pow(x: Float, y: Float) -> Float"},
+        {"floor", "fn floor(x: Float) -> Float"},
+        {"ceil", "fn ceil(x: Float) -> Float"},
+        {"round", "fn round(x: Float) -> Float"},
+        {"panic", "fn panic(message: String) -> Never"},
+        {"assert", "fn assert(cond: Bool, message: String = \"assertion failed\") -> Unit"},
+        {"exit", "fn exit(code: Int) -> Never"},
+        {"args", "fn args() -> Array<String>"},
+        {"env", "fn env(name: String) -> Option<String>"},
+        {"read_line", "fn read_line() -> Option<String>"},
+        {"read_file", "fn read_file(path: String) -> Result<String, String>"},
+        {"write_file", "fn write_file(path: String, content: String) -> Result<Unit, String>"},
+        {"clock", "fn clock() -> Float"},
+        {"filled_array", "fn filled_array<T>(value: T, count: Int) -> Array<T>"},
+        {"spawn", "fn spawn(f: fn() -> Unit) -> JoinHandle"},
+        {"channel", "fn channel<T>() -> Channel<T>"},
+        {"now_ms", "fn now_ms() -> Int"},
+        {"monotonic_ms", "fn monotonic_ms() -> Int"},
+        {"sleep_ms", "fn sleep_ms(ms: Int) -> Unit"},
+        {"exec", "fn exec(cmd: String, args: Array<String>) -> Result<String, String>"},
+        {"tcp_listen", "fn tcp_listen(port: Int) -> Result<Int, String>"},
+        {"tcp_accept", "fn tcp_accept(fd: Int) -> Result<Int, String>"},
+        {"tcp_read", "fn tcp_read(fd: Int, max_bytes: Int) -> Result<String, String>"},
+        {"tcp_write", "fn tcp_write(fd: Int, data: String) -> Result<Unit, String>"},
+        {"tcp_close", "fn tcp_close(fd: Int) -> Result<Unit, String>"},
+        {"tcp_connect", "fn tcp_connect(host: String, port: Int) -> Result<Int, String>"},
+        {"json_parse", "fn json_parse(text: String) -> Result<Json, String>"},
+        {"json_stringify", "fn json_stringify(value: Json) -> String"},
+        {"json_stringify_pretty", "fn json_stringify_pretty(value: Json) -> String"},
+        {"json_null", "fn json_null() -> Json"},
+        {"json_bool", "fn json_bool(value: Bool) -> Json"},
+        {"json_int", "fn json_int(value: Int) -> Json"},
+        {"json_float", "fn json_float(value: Float) -> Json"},
+        {"json_string", "fn json_string(value: String) -> Json"},
+        {"json_array", "fn json_array(items: Array<Json>) -> Json"},
+        {"json_object", "fn json_object(fields: Map<String, Json>) -> Json"},
+    };
+    auto it = table.find(name);
+    return it == table.end() ? "" : it->second;
+}
+
+Json handleHover(const Json& params, std::map<std::string, std::string>& docs) {
+    std::string uri;
+    if (auto td = jget(params, "textDocument")) uri = jstrOr(*td, "uri");
+    auto pos = jget(params, "position");
+    int line0 = pos ? static_cast<int>(jintOr(*pos, "line")) : 0;
+    int ch0 = pos ? static_cast<int>(jintOr(*pos, "character")) : 0;
+    std::string text = docTextFor(uri, docs);
+    if (text.empty()) return jnull();
+    TokenHit hit = tokenAt(text, line0, ch0);
+    if (!hit.found) return jnull();
+    std::string path = normalizePath(uriToPath(uri));
+    auto a = analyzeDocument(path, text);
+    HoverCtx ctx;
+    collectHoverCtx(*a, text, ctx);
+    long long key = keyOf(hit.line, hit.col);
+    std::string value;
+    auto dh = ctx.declHover.find(key);
+    if (dh != ctx.declHover.end()) value = dh->second;
+    if (value.empty()) {
+        auto et = ctx.exprTypes.find(key);
+        if (et != ctx.exprTypes.end()) value = et->second;
+    }
+    if (value.empty()) {
+        auto dd = ctx.declDefs.find(hit.text);
+        if (dd != ctx.declDefs.end() && !dd->second.empty()) {
+            const SourceLoc& l = dd->second.front();
+            value = "declared at " + fs::path(l.file).filename().string() + ":" +
+                    std::to_string(l.line) + ":" + std::to_string(l.col);
+        }
+    }
+    if (value.empty() && hit.kind == TokKind::Ident) value = builtinHover(hit.text);
+    if (value.empty()) return jnull();
+    return jobj({{"contents", jobj({{"kind", jstr("markdown")},
+                                    {"value", jstr("```hydrogen\n" + value + "\n```")}})},
+                 {"range", makeRange(hit.line - 1, hit.col - 1, hit.col - 1 + hit.len)}});
+}
+
+Json handleDefinition(const Json& params, std::map<std::string, std::string>& docs) {
+    std::string uri;
+    if (auto td = jget(params, "textDocument")) uri = jstrOr(*td, "uri");
+    auto pos = jget(params, "position");
+    int line0 = pos ? static_cast<int>(jintOr(*pos, "line")) : 0;
+    int ch0 = pos ? static_cast<int>(jintOr(*pos, "character")) : 0;
+    std::string text = docTextFor(uri, docs);
+    if (text.empty()) return jnull();
+    TokenHit hit = tokenAt(text, line0, ch0);
+    if (!hit.found || hit.kind != TokKind::Ident) return jnull();
+    std::string path = normalizePath(uriToPath(uri));
+    auto a = analyzeDocument(path, text);
+    HoverCtx ctx;
+    collectHoverCtx(*a, text, ctx);
+    auto it = ctx.declDefs.find(hit.text);
+    if (it == ctx.declDefs.end() || it->second.empty()) return jnull();
+    // Prefer the nearest preceding declaration in the same file.
+    const SourceLoc* best = nullptr;
+    for (const SourceLoc& l : it->second) {
+        std::string lpath = normalizePath(l.file);
+        if (lpath == path && (l.line < hit.line || (l.line == hit.line && l.col <= hit.col))) {
+            if (!best || l.line > best->line || (l.line == best->line && l.col > best->col)) {
+                best = &l;
+            }
+        }
+    }
+    if (!best) {
+        for (const SourceLoc& l : it->second) {
+            if (normalizePath(l.file) == path) {
+                best = &l;
+                break;
+            }
+        }
+    }
+    if (!best) best = &it->second.front();
+    int endCol = best->col - 1 + static_cast<int>(hit.text.size());
+    return jobj({{"uri", jstr(pathToUri(best->file))},
+                 {"range", makeRange(best->line - 1, best->col - 1, endCol)}});
+}
+
+Json handleFormatting(const Json& params, std::map<std::string, std::string>& docs) {
+    std::string uri;
+    if (auto td = jget(params, "textDocument")) uri = jstrOr(*td, "uri");
+    std::string text = docTextFor(uri, docs);
+    if (text.empty()) return jarr({});
+    std::string path = normalizePath(uriToPath(uri));
+    std::string formatted;
+    try {
+        formatted = formatHydrogenSource(text, path);
+    } catch (const CompileError&) {
+        return jnull();
+    } catch (const std::exception&) {
+        return jnull();
+    }
+    if (formatted == text) return jarr({});
+    int endLine = lineCountOf(text);
+    int endChar = lastLineLength(text);
+    return jarr({jobj({{"range", jobj({{"start", makePos(0, 0)}, {"end", makePos(endLine - 1, endChar)}})},
+                       {"newText", jstr(formatted)}})});
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics and message loop
+// ---------------------------------------------------------------------------
+
+void sendJson(const Json& msg) {
+    std::string body = msg.to_string();
+    std::cout << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+    std::cout.flush();
+}
+
+void sendResult(const Json& id, const Json& result) {
+    sendJson(jobj({{"jsonrpc", jstr("2.0")}, {"id", id}, {"result", result}}));
+}
+
+void sendError(const Json& id, int code, const std::string& message) {
+    sendJson(jobj({{"jsonrpc", jstr("2.0")},
+                   {"id", id},
+                   {"error", jobj({{"code", jint(code)}, {"message", jstr(message)}})}}));
+}
+
+void sendNotification(const std::string& method, const Json& params) {
+    sendJson(jobj({{"jsonrpc", jstr("2.0")}, {"method", jstr(method)}, {"params", params}}));
+}
+
+Json errorDiagnostic(const Analysis& a, const std::string& fallbackUri) {
+    std::string uri = a.errLoc.file.empty() ? fallbackUri : pathToUri(a.errLoc.file);
+    (void)uri;
+    int line = std::max(0, a.errLoc.line - 1);
+    int col = std::max(0, a.errLoc.col - 1);
+    return jobj({{"range", jobj({{"start", makePos(line, col)}, {"end", makePos(line, col + 1)}})},
+                 {"severity", jint(1)},
+                 {"source", jstr("hydrogen")},
+                 {"message", jstr(a.errMsg)}});
+}
+
+void runDiagnostics(const std::string& path, const std::string& text,
+                    std::map<std::string, std::string>& docs) {
+    auto a = analyzeDocument(path, text);
+    std::string docUri = pathToUri(path);
+    if (a->ok) {
+        sendNotification("textDocument/publishDiagnostics",
+                         jobj({{"uri", jstr(docUri)}, {"diagnostics", jarr({})}}));
+        return;
+    }
+    std::string errUri = a->errLoc.file.empty() ? docUri : pathToUri(a->errLoc.file);
+    Json diag = errorDiagnostic(*a, docUri);
+    sendNotification("textDocument/publishDiagnostics",
+                     jobj({{"uri", jstr(errUri)}, {"diagnostics", jarr({diag})}}));
+    if (errUri != docUri) {
+        sendNotification("textDocument/publishDiagnostics",
+                         jobj({{"uri", jstr(docUri)}, {"diagnostics", jarr({})}}));
+    }
+    (void)docs;
+}
+
+std::string readMessage() {
+    std::string line;
+    size_t contentLength = 0;
+    bool sawHeader = false;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) {
+            if (sawHeader) break;
+            continue;
+        }
+        sawHeader = true;
+        const std::string key = "Content-Length:";
+        if (line.rfind(key, 0) == 0) {
+            contentLength = static_cast<size_t>(std::strtoull(line.c_str() + key.size(), nullptr, 10));
+        }
+    }
+    if (contentLength == 0) return "";
+    std::string body(contentLength, '\0');
+    std::cin.read(body.data(), static_cast<std::streamsize>(contentLength));
+    if (std::cin.gcount() < static_cast<std::streamsize>(contentLength)) {
+        return "";
+    }
+    return body;
+}
+
+void handleDocumentOpenOrChange(const Json& params, std::map<std::string, std::string>& docs,
+                                bool change) {
+    auto td = jget(params, "textDocument");
+    if (!td) return;
+    std::string uri = jstrOr(*td, "uri");
+    std::string path = normalizePath(uriToPath(uri));
+    std::string text;
+    if (change) {
+        auto changes = jget(params, "contentChanges");
+        if (changes) {
+            auto arr = changes->as_array();
+            if (arr.is_some()) {
+                const auto& v = arr.unwrap();
+                if (!v.empty()) text = jstrOr(v.back(), "text");
+            }
+        }
+    } else {
+        text = jstrOr(*td, "text");
+    }
+    docs[path] = text;
+    runDiagnostics(path, text, docs);
+}
+
+}  // namespace
+
+int runLspServer() {
+    std::ios::sync_with_stdio(false);
+    std::map<std::string, std::string> docs;
+    bool shutdown = false;
+    for (;;) {
+        std::string body = readMessage();
+        if (body.empty()) {
+            if (std::cin.eof()) break;
+            continue;
+        }
+        auto parsed = h::json_parse(body);
+        if (!parsed.is_ok()) continue;
+        Json msg = parsed.unwrap();
+        std::string method = jstrOr(msg, "method");
+        auto idOpt = jget(msg, "id");
+        bool hasId = idOpt && !idOpt->is_null();
+        Json id = hasId ? *idOpt : jnull();
+        Json params;
+        if (auto p = jget(msg, "params")) params = *p;
+        else params = jnull();
+
+        if (method == "initialize") {
+            sendResult(id, jobj({
+                {"capabilities", jobj({
+                    {"textDocumentSync", jint(1)},
+                    {"documentFormattingProvider", jbool(true)},
+                    {"hoverProvider", jbool(true)},
+                    {"definitionProvider", jbool(true)},
+                })},
+                {"serverInfo", jobj({{"name", jstr("hydrogen-lsp")}, {"version", jstr("0.3.0")}})},
+            }));
+        } else if (method == "shutdown") {
+            shutdown = true;
+            sendResult(id, jnull());
+        } else if (method == "exit") {
+            return shutdown ? 0 : 1;
+        } else if (method == "textDocument/didOpen") {
+            handleDocumentOpenOrChange(params, docs, false);
+        } else if (method == "textDocument/didChange") {
+            handleDocumentOpenOrChange(params, docs, true);
+        } else if (method == "textDocument/didSave") {
+            auto td = jget(params, "textDocument");
+            if (td) {
+                std::string uri = jstrOr(*td, "uri");
+                std::string path = normalizePath(uriToPath(uri));
+                std::string text = docTextFor(uri, docs);
+                docs[path] = text;
+                runDiagnostics(path, text, docs);
+            }
+        } else if (method == "textDocument/didClose") {
+            auto td = jget(params, "textDocument");
+            if (td) {
+                std::string uri = jstrOr(*td, "uri");
+                std::string path = normalizePath(uriToPath(uri));
+                docs.erase(path);
+                sendNotification("textDocument/publishDiagnostics",
+                                 jobj({{"uri", jstr(pathToUri(path))}, {"diagnostics", jarr({})}}));
+            }
+        } else if (method == "textDocument/hover") {
+            sendResult(id, handleHover(params, docs));
+        } else if (method == "textDocument/definition") {
+            sendResult(id, handleDefinition(params, docs));
+        } else if (method == "textDocument/formatting") {
+            sendResult(id, handleFormatting(params, docs));
+        } else if (method == "initialized" || method == "$/cancelRequest" ||
+                   method == "workspace/didChangeConfiguration" ||
+                   method == "textDocument/didChangeWatchedFiles") {
+            // Notifications: nothing to do.
+        } else if (hasId) {
+            sendError(id, -32601, "method not found: " + method);
+        }
+    }
+    return 0;
+}

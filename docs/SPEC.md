@@ -1,0 +1,541 @@
+# Hydrogen (H) 语言规范 v0.3.0
+
+本文档描述 Hydrogen 0.3.0 已实现的语法和语义。未标注“计划”的内容均已有端到端测试覆盖。
+
+> 示例片段为了简洁可能省略外层 `fn`；实际程序中 `let`/`var`/表达式语句只能出现在函数、方法、测试块或块表达式内部，顶层只能放声明。
+
+---
+
+## 1. 源文件与词法
+
+- 源文件扩展名：`.hy`，UTF-8 编码。
+- 注释：`//` 行注释；`/* ... */` 块注释（可嵌套）。
+- 标识符：`[A-Za-z_][A-Za-z0-9_]*`。
+- 关键字：
+
+```text
+fn let var if else while for in loop break continue return
+match struct enum impl trait import const type true false test extern
+```
+
+- 字符串字面量：双引号；转义 `\n \t \r \0 \\ \" \' \xHH \u{...}`。
+- 整数字面量：十进制，或 `0x`/`0b`/`0o` 前缀；支持下划线；范围是 64 位有符号整数。
+- 浮点字面量：带小数点或指数；`Float` 为 64 位双精度。
+- 布尔字面量：`true`、`false`。
+- 运算符与标点：
+
+```text
+( ) { } [ ] , ; : :: . .. ..= => -> = + - * / % == != < <= > >=
+&& || ! & | ^ ~ << >> += -= *= /= %= &= |= ^= <<= >>= ? _
+```
+
+### 1.1 语句终止与换行
+
+- 语句可以用 `;` 结束，也可以在行尾/`}` 前省略分号。
+- 在 `(...)`、`[...]`、函数调用参数、数组/Map/结构体字面量内部，换行不终止表达式。
+- 二元运算符和方法链若要跨行，运算符必须放在上一行末尾，或整体放在括号中。例如：
+
+```hydrogen
+let x = (a
+    + b)
+
+let y = a +
+    b
+```
+
+以下写法会被解析为两条语句，而不是一条：
+
+```hydrogen
+let y = a
++ b
+```
+
+- `return` 后的表达式必须在同一行；`return` 单独一行表示返回 `Unit`。
+- `if`/`match`/块表达式作为语句时可以省略分号。
+- `if`/`while`/`for`/`match` 的条件或 scrutinee 顶层不允许直接写结构体字面量（避免与块 `{` 歧义）；需要时用括号包起来，例如 `if p == (Point { x: 1, y: 2 }) { ... }`。
+
+---
+
+## 2. 程序结构
+
+```ebnf
+program   := item*
+item      := import | fn | struct | enum | impl | trait | const | type | test
+import    := 'import' (String | Ident) ';'?
+```
+
+- 顶层声明顺序无关；函数、类型、常量可以先使用后定义。
+- 一个程序可以有多个文件（通过 `import`），所有顶层声明进入同一个扁平命名空间。
+- 普通程序必须有 `fn main()`（无参数，返回 `Unit` 或 `Int`）。`check` 和 `test` 模式不要求 `main`。
+- 没有可见性修饰符；所有顶层声明在程序内可见（通过导入合并）。
+
+---
+
+## 3. 类型
+
+```ebnf
+type := '(' [type (',' type)*] ')' '->' type
+      | 'fn' '(' [type (',' type)*] ')' '->' type
+      | Ident ['<' type (',' type)* '>']
+```
+
+| 类型 | 语义 |
+|---|---|
+| `Int` | 64 位有符号整数 |
+| `Float` | 64 位 IEEE-754 双精度 |
+| `Bool` | 布尔 |
+| `String` | 不可变 UTF-8 字符串（字节索引） |
+| `Unit` | 单元类型 |
+| `Never` | 发散类型；只允许作为函数/闭包返回类型或表达式类型 |
+| `Array<T>` | 动态数组 |
+| `Map<K, V>` | 哈希表；`K` 应为可哈希类型（`Int`/`Float`/`Bool`/`String`） |
+| `Option<T>` | 内建泛型枚举，`Some(T)` / `None` |
+| `Result<T, E>` | 内建泛型枚举，`Ok(T)` / `Err(E)` |
+| `Json` | 内建 JSON 值类型（null/bool/int/float/string/array/object） |
+| `Channel<T>` | 线程安全的多生产者/多消费者队列（内建） |
+| `JoinHandle` | `spawn()` 返回的线程句柄（内建） |
+| `(A, B) -> R` / `fn(A, B) -> R` | 函数类型 |
+| `struct` / `enum` | 用户定义类型 |
+| 类型别名 | `type Name = Type`；可用于类型标注、构造、静态方法调用和模式匹配；不支持泛型别名 |
+
+- 没有隐式数值转换；`Int` 和 `Float` 不互通。
+- 没有 `null`。
+- `Never` 可以赋给任意类型（在 `return`、分支、`panic` 等上下文）；`panic()`、`exit()`、不返回的函数具有 `Never`。
+- 递归值类型（结构体/枚举通过值直接或间接包含自身）不支持，会报错。
+- `Map` 的键类型在类型检查阶段检查具体类型；泛型键（如 `Map<T, Int>`）在实例化时必须是可哈希类型，否则可能在生成 C++ 阶段失败。
+
+---
+
+## 4. 声明
+
+### 4.1 变量
+
+```hydrogen
+let x = 1                 // 不可变
+let y: Int = 2            // 不可变，带类型
+var z = 3                 // 可变
+var w: Float = 1.0
+```
+
+- 必须初始化。
+- 同一作用域不能重复声明同名变量；嵌套块可以遮蔽外层变量。
+- 函数参数不可变。
+- 闭包捕获外层变量时按值捕获；在闭包内修改被捕获变量是编译错误。
+
+### 4.2 函数
+
+```ebnf
+fn := 'fn' Ident generic_params? '(' params ')' ('->' type)? block
+params := [param (',' param)* ','?]
+param := 'var'? Ident ':' type | 'self'
+```
+
+- 返回类型省略时是 `Unit`（不推断函数返回类型；lambda 可以推断）。
+- `self` 只能作为方法/ trait 方法的第一个参数。
+- 没有函数重载；顶层函数名必须唯一。
+- `main` 不能有参数，返回 `Unit` 或 `Int`。
+
+### 4.3 结构体
+
+```hydrogen
+struct Point { x: Float, y: Float }
+struct Empty {}
+```
+
+- 字段必须有类型；不能重复。
+- 结构体字面量必须给出全部字段（顺序任意）：
+
+```hydrogen
+let p = Point { x: 1.0, y: 2.0 }
+```
+
+- 结构体字面量通过字段类型推断泛型实参；无法推断时需要变量/返回类型上下文。
+- 如果结构体字段是函数类型，可以直接用 `obj.field(args...)` 调用；同名方法优先于函数字段。
+
+### 4.4 枚举
+
+```hydrogen
+enum Shape {
+    Circle(Float),
+    Rect(Float, Float),
+    Point,
+}
+```
+
+- 至少一个变体；变体名不能重复。
+- 构造：`Shape::Circle(2.0)`；无负载变体：`Shape::Point` 或 `Shape::Point()`。
+- 枚举是带标签联合；模式匹配必须穷尽。
+
+### 4.5 `impl` 与 `trait`
+
+```hydrogen
+impl Point {
+    fn dist(self, other: Point) -> Float { ... }
+    fn origin() -> Point { Point { x: 0.0, y: 0.0 } }
+}
+
+impl<T> Box<T> { ... }              // 泛型固有实现
+
+trait Show { fn show(self) -> String }
+impl Show for Point { fn show(self) -> String { ... } }
+impl<T: Show> Show for Box<T> { ... }
+```
+
+- 固有方法/静态方法用 `impl Type { ... }`。
+- trait 实现用 `impl Trait for Type { ... }` 或 `impl<...> Trait for Type { ... }`。
+- 实例方法有 `self`；没有 `self` 的是静态方法，通过 `Type::method(...)` 调用。
+- 实例方法和静态方法都可以带自身泛型参数（`impl<T> Box<T> { fn map<U>(...) }`）；trait 实现中的方法暂不支持自身泛型参数。
+- 每个类型的方法名不能重复（跨多个 impl 也如此）。
+- 静态方法名不能与枚举变体名冲突。
+- trait 方法必须带 `self`，不支持 trait 默认方法、关联类型、泛型 trait 方法、`dyn Trait`。
+- trait 实现中的方法必须与 trait 声明签名一致，且不能多出方法。
+- trait 实现自身可带泛型参数和约束；trait 实现中的方法不能带额外类型参数。
+- 一个 trait 对同一个类型定义只能实现一次（包括泛型实现，例如 `impl<T> Show for Box<T>` 后不能再为 `Box<Int>` 单独实现）。
+
+### 4.6 类型别名与常量
+
+```hydrogen
+type Number = Int
+const LIMIT: Int = 100
+const GREETING = "hello"
+const ORIGIN: Point = Point { x: 0, y: 0 }
+```
+
+- 类型别名不支持泛型参数。
+- 类型别名可用于：
+  - 类型标注（`let x: Alias = ...`、函数参数/返回值、结构体字段等）；
+  - 结构体/枚举构造（`Alias { ... }`、`Alias::Variant(...)`）；
+  - 静态方法调用（`Alias::method(...)`）；
+  - 模式匹配路径（`Alias::Variant`），但别名目标类型必须与 scrutinee 类型匹配。
+- 别名到函数/数组/Map/原始类型时，仍可在类型标注位置使用；构造和静态方法只适用于别名到结构体/枚举的情况。
+- 常量必须有初始化表达式；类型可省略，由表达式推断。
+- 常量初始化表达式在首次使用时惰性求值（实现为函数局部静态变量）；常量之间的直接循环依赖在编译期检测。
+- 常量初始化可以包含块、`if`、`match`、lambda 等表达式（不再限制为简单字面量）。
+- 常量初始化应避免通过函数调用形成循环（例如 `const A = f()` 且 `f` 读取 `A`）；直接的常量循环会在编译期检测，跨函数的初始化循环属于未定义行为。
+- 常量初始化表达式中不能使用 `return`。
+- 常量名不能与函数名或内建名冲突。
+
+### 4.7 测试块
+
+```hydrogen
+test "addition" {
+    assert(1 + 1 == 2)
+}
+```
+
+- 只在 `hydrogen test` 中生成测试入口；普通 `run/build` 忽略。
+- 测试失败（`assert` 失败或 `panic`）会被测试框架捕获，其他测试继续执行。
+- 导入文件中的测试块也会被包含在测试运行中。
+
+### 4.8 导入
+
+```hydrogen
+import "lib/util.hy"
+import util
+```
+
+- 字符串路径或标识符（自动补 `.hy`）。
+- 相对路径相对于当前文件目录解析；找不到时回退到当前工作目录和 `src/`。
+- 扁平命名空间，不支持命名空间别名/选择性导入。
+- 重复导入去重；循环导入不会无限递归。
+- 无法解析的导入是编译错误。
+
+### 4.9 `extern "C"` 声明
+
+```hydrogen
+extern "C" fn strlen(s: String) -> Int;
+extern "C" fn sin(x: Float) -> Float;
+```
+
+- 仅支持 `extern "C"`；声明没有函数体，以 `;` 或换行结束。
+- 参数类型支持 `Int`、`Float`、`Bool`、`String`；返回类型另可为 `Unit`；不支持泛型、结构体、枚举、指针或函数类型。
+- `String` 参数转换为 C 字符串指针（`c_str()`）；返回 `String` 时复制返回的 `const char*`（`NULL` 转为空串）。
+- 调用点需要可见的 C 头文件：通过 `--include <header>`、`hydrogen.toml` 的 `[ffi] includes` 提供；链接库通过 `--link <lib>` 或 `[ffi] libs` 提供。
+- 编译后端为每个 `extern` 函数生成 C ABI 包装（C++ 后端生成调用包装；原生后端暂不支持）。
+- `extern` 函数名优先于同名内建函数（例如可覆盖 `sin`）。
+
+---
+
+## 5. 表达式与语句
+
+### 5.1 块
+
+```hydrogen
+{
+    let a = 1
+    let b = 2
+    a + b        // 尾表达式，块的值
+}
+```
+
+- 块可以有若干语句和至多一个尾表达式（最后一个没有分号的表达式）。
+- 没有尾表达式时：
+  - 如果最后一条语句必然退出（`return`/`break`/`continue`/发散表达式/无 `break` 的 `loop`），块类型为 `Never`；
+  - 否则为 `Unit`。
+- 块中可以使用 `return`、`break`、`continue`、`?`。
+
+### 5.2 `if`
+
+- `if cond { ... }` 或 `if cond { ... } else { ... }` 或 `else if ...`。
+- `if` 是表达式；没有 `else` 时类型为 `Unit`，有 `else` 时分支类型必须兼容。
+- 条件必须是 `Bool`。
+
+### 5.3 `while`、`for`、`loop`
+
+- `while cond { ... }`：条件 `Bool`。
+- `for i in a..b { ... }`：`Int`，不含 `b`；`a..=b` 含 `b`。
+- `for x in array { ... }`：遍历 `Array<T>` 元素。
+- `for c in string { ... }`：遍历字符串的每个字节，元素是单字节 `String`。
+- `loop { ... }`：无限循环；没有 `break` 时类型为 `Never`。
+- `break`/`continue` 只在循环内有效；lambda 内的 `break` 不能跳出外层循环。
+- 在 `for x in array/string` 的循环体内不能修改被迭代的变量（或其根变量，例如 `obj.arr` 中的 `obj`），否则报错；需要修改时先复制，例如 `for x in arr.slice(0, arr.len())`。
+
+### 5.4 `match`
+
+```hydrogen
+match value {
+    pattern => expr,
+    pattern => { ... },
+}
+```
+
+- 模式：
+  - `_`：通配符；
+  - `name`：绑定整个值；
+  - 整数字面量（可带负号）、布尔字面量、字符串字面量；
+  - `Enum::Variant` 或 `Enum::Variant(p1, p2, ...)`，可嵌套。
+- 枚举变体模式必须写全 `Enum::Variant`。
+- 穷尽性由模式矩阵算法检查；通配符/绑定覆盖剩余情况。
+- 通配符/绑定之后的分支不可达，报错。
+- 不支持守卫、or-pattern、范围模式、结构体模式。
+- `match` 是表达式；分支体是表达式，可以是块。
+
+### 5.5 lambda
+
+```hydrogen
+|x| x + 1
+|x: Int, y: Int| -> Int { x + y }
+|| 42
+```
+
+- 参数可带类型标注；没有标注时从期望的函数类型推断。
+- 返回类型可标注；否则从期望函数类型或 body 推断。
+- 没有上下文且参数无标注时报错。
+- 闭包按值捕获外层变量；被捕获变量只读。
+- 没有 `mutable` 闭包捕获修改；闭包内部声明的 `var` 可正常修改。
+
+### 5.6 `?`
+
+- `expr?` 要求 `expr` 是 `Option<T>` 或 `Result<T, E>`。
+- 在返回 `Option` 的函数/闭包中：`Option<T>` 的 `None` 会提前 `return Option::None`；`Some(v)` 得到 `v`。
+- 在返回 `Result` 的函数/闭包中：`Result<T, E>` 的 `Err(e)` 会提前返回 `Err(e)`；`E` 必须与函数返回类型的错误类型一致；`Ok(v)` 得到 `v`。
+- 外层返回类型不匹配时报错。
+
+### 5.7 赋值
+
+- 赋值是表达式，类型为 `Unit`。
+- 目标：可变变量、可变结构体字段、可变数组元素、可变 Map 元素。
+- `let` 变量、参数、被闭包捕获的外层变量不可赋值。
+- 复合赋值：`+= -= *= /= %= &= |= ^= <<= >>=`。
+- `+=` 支持 `Int`、`Float`、`String`；`-= *= /= %=` 支持 `Int`/`Float`；位运算/移位复合赋值仅支持 `Int`。
+- 不能给字符串索引赋值（字符串不可变）。
+- `Map` 的 `m[k] = v` 插入/覆盖；`m[k] += v` 要求键已存在。
+
+### 5.8 运算符优先级
+
+从低到高：
+
+1. 赋值（右结合）
+2. 范围（仅用于 `for`）
+3. `||`
+4. `&&`
+5. `== !=`
+6. `< <= > >=`
+7. `|`
+8. `^`
+9. `&`
+10. `<< >>`
+11. `+ -`
+12. `* / %`
+13. 一元 `- ! ~`
+14. 后缀：调用、`.field`、`.method(...)`、`[index]`、`?`
+
+类型规则：
+
+| 运算 | 操作数 | 结果 |
+|---|---|---|
+| `+` | `Int+Int` / `Float+Float` / `String+String` | 同类型 |
+| `- * / %` | `Int` 或 `Float`（两边同类型） | 同类型 |
+| `& \| ^ << >>` | `Int` | `Int` |
+| `< <= > >=` | `Int` / `Float` / `String`（两边同类型） | `Bool` |
+| `== !=` | 可比较类型（基本类型、String、Array、Map、结构体、枚举；两边同类型） | `Bool` |
+| `&& \|\|` | `Bool` | `Bool`（短路） |
+| 一元 `-` | `Int` / `Float` | 同类型 |
+| 一元 `!` | `Bool` | `Bool` |
+| 一元 `~` | `Int` | `Int` |
+
+数值语义：
+
+- 整数运算溢出按 64 位二进制补码回绕（编译生成代码使用 `-fwrapv`）。
+- `Int / 0`、`Int % 0` 触发 panic；`INT64_MIN / -1` 回绕为 `INT64_MIN`，`INT64_MIN % -1` 为 0。
+- `Float % Float` 使用 `fmod`；`Float / 0.0` 遵循 IEEE-754。
+- 移位计数必须在 `0..63`；否则 panic。左移按 64 位无符号位模式回绕。
+- 没有隐式数值转换。
+- 函数值、`Never`、`Range` 不能比较相等。
+- 结构体/枚举的相等是逐字段结构相等；包含函数字段的结构体/枚举不能比较。
+
+---
+
+## 6. 泛型
+
+- 泛型参数可出现在 `fn`、`struct`、`enum`、`impl` 和实例方法上。
+- 形式：`<T, U: Trait1 + Trait2>`。
+- 结构体/枚举的类型参数不允许 trait 约束（编译错误）。
+- 类型实参通过实参和期望类型推断；无法推断时报错。
+- 没有显式类型实参语法（如 `foo::<Int>()`）。
+- 泛型函数作为值使用时必须有函数类型上下文。
+- 泛型方法调用：接收者绑定 impl 的类型参数，方法自身类型参数从参数/期望类型推断。
+- 泛型静态方法：impl 类型参数和方法类型参数都必须能从参数/期望类型推断；否则报错。
+- 类型参数约束在调用点检查；trait 实现的约束（如 `impl<T: Show> Show for Box<T>`）在 trait 匹配时检查。
+
+---
+
+## 7. Trait 与分派
+
+- trait 方法声明只写签名；实现必须提供所有方法。
+- 方法调用解析：
+  1. 接收者为类型参数：在其约束 trait 中查找方法；
+  2. 接收者为用户结构体/枚举：先找固有方法，再找 trait 实现；
+  3. 接收者为原始类型：先找内建数值/布尔/字符串方法（如果存在），再找 trait 实现；
+  4. 多个 trait 提供同名方法且无法区分时，报歧义错误。
+- 分派是静态的：`show_twice<T: Show>(x)` 在实例化时选择 `T` 的 `Show` 实现；不会生成虚表。
+- `impl Show for Point` 的方法不能通过 `dyn Show` 调用（没有该特性）。
+- 内建方法名优先于同名 trait 方法（例如 `String.len` 优先于 `impl SomeTrait for String { fn len... }`）。
+
+---
+
+## 8. 内建类型方法
+
+### Array<T>
+
+`len`, `is_empty`, `push(x)`, `pop() -> Option<T>`, `insert(i, x)`, `remove(i) -> T`, `clear`, `reverse`, `sort`, `contains(x)`, `first() -> Option<T>`, `last() -> Option<T>`, `slice(start, end) -> Array<T>`, `join(sep)`（仅 `Array<String>`）, `map(f) -> Array<U>`, `filter(f) -> Array<T>`, `reduce(init, f) -> U`, `any(f) -> Bool`, `all(f) -> Bool`, `find(f) -> Option<T>`。
+
+- `sort` 仅支持 `Int`、`Float`、`String` 元素。
+- `contains` 要求元素可比较相等。
+- 修改方法要求接收者可写。
+- `slice` 会钳制越界范围：`start < 0` 视为 0，`end < 0` 视为 0，`end > len` 视为 len，`start > end` 视为空。
+- 索引越界触发 panic。
+
+### String
+
+`len`, `is_empty`, `trim`, `split(sep)`, `contains(sub)`, `starts_with(prefix)`, `ends_with(suffix)`, `replace(from, to)`, `to_upper`, `to_lower`, `repeat(n)`, `parse_int() -> Option<Int>`, `parse_float() -> Option<Float>`, `slice(start, end)`, `chars() -> Array<String>`。
+
+- 字符串按 UTF-8 字节处理；`chars()` 按字节拆分，不是按 Unicode 码点。
+- 索引 `s[i]` 返回单字节 `String`；越界 panic。
+- `slice` 范围钳制规则同数组。
+
+### Map<K, V>
+
+`len`, `is_empty`, `insert(k, v)`, `get(k) -> Option<V>`, `contains_key(k)`, `remove(k) -> Option<V>`, `clear`, `keys() -> Array<K>`, `values() -> Array<V>`。
+
+- `insert` 覆盖已有键；`remove` 返回被删除值的 `Option`。
+- `keys`/`values` 顺序未指定。
+- 索引 `m[k]` 读取不存在的键触发 panic；`m.get(k)` 安全返回 `Option`。
+
+### Option<T>
+
+`is_some`, `is_none`, `unwrap`, `unwrap_or(default)`, `expect(msg)`, `map(f)`, `and_then(f)`。
+
+### Result<T, E>
+
+`is_ok`, `is_err`, `unwrap`, `unwrap_err`, `unwrap_or(default)`, `expect(msg)`, `map(f)`, `map_err(f)`。
+
+### Json
+
+`is_null`, `is_bool`, `is_int`, `is_float`, `is_string`, `is_array`, `is_object`；`as_bool() -> Option<Bool>`, `as_int() -> Option<Int>`, `as_float() -> Option<Float>`（整数也会转成 `Float`）, `as_string() -> Option<String>`, `as_array() -> Option<Array<Json>>`, `as_object() -> Option<Map<String, Json>>`；`get(key) -> Option<Json>`（对象字段）, `at(i) -> Option<Json>`（数组元素）, `len() -> Int`（字符串字节数/数组元素数/对象字段数；其他类型为 0）, `to_string() -> String`（紧凑 JSON）, `to_pretty() -> String`（2 空格缩进）。
+
+- `Json` 支持 `==`/`!=`（按结构比较；浮点按数值相等）；可用 `println("{}", j)` 输出紧凑 JSON。
+- 对象键在序列化时按字典序输出；非有限浮点数序列化为 `null`；浮点使用最短往返表示，整数值的浮点追加 `.0`。
+- `json_parse` 支持标准 JSON（含 `\uXXXX` 与代理对）；错误返回 `Err("JSON parse error at byte N: ...")`；嵌套深度上限 512。
+- `json_object` 接受 `Map<String, Json>`；`json_array` 接受 `Array<Json>`。
+
+### Channel<T>
+
+`send(x) -> Unit`（在已关闭 channel 上 panic）, `recv() -> T`（阻塞；关闭且为空时 panic）, `try_recv() -> Option<T>`, `close() -> Unit`, `is_closed() -> Bool`, `is_empty() -> Bool`。
+
+### JoinHandle
+
+`join() -> Unit`：等待线程结束；线程内未捕获的 panic 在 `join()` 时重新抛出。
+
+### 数值/布尔方法
+
+- `Int`: `abs`, `to_float`, `to_string`
+- `Float`: `abs`, `sqrt`, `floor`, `ceil`, `round`, `sin`, `cos`, `tan`, `log`, `exp`, `pow`, `to_int`, `to_string`
+- `Bool`: `to_string`, `to_int`
+
+---
+
+## 9. 内建函数
+
+见 README 的“内建函数”表。关键语义：
+
+- `print/println/eprintln`：0 个参数允许（`println` 输出换行）；1 个参数按值输出；2+ 个参数时第一个必须是格式字符串，`{}` 替换为后续参数，`{{`/`}}` 输出字面花括号。占位符数量不匹配在运行时 panic。
+- 当格式字符串是字面量时，`{}` 占位符数量、未匹配的 `{`/`}` 会在编译期检查；变量格式字符串在运行时检查。
+- `str(x)`：将值格式化为字符串；不可打印类型（如函数值）在泛型上下文中输出 `<unprintable>`。
+- `int(String)` / `float(String)` 解析失败时 panic；`parse_int`/`parse_float` 方法安全返回 `Option`。
+- `assert(cond)` / `assert(cond, msg)` 失败触发 panic。
+- `panic`/`exit` 返回 `Never`。
+- `read_file`/`write_file` 返回 `Result`。
+- `args()` 返回 `[程序路径, ...参数]`。
+- `env(name)` 返回 `Option<String>`。
+- `read_line()` 读到 EOF 返回 `None`。
+- `clock()` 返回进程启动后的秒数。
+- `filled_array(value, count)` 返回包含 `count` 个 `value` 的数组；`count < 0` 时 panic。
+- 时间：`now_ms()` 为 Unix 毫秒；`monotonic_ms()` 为单调毫秒；`sleep_ms(ms)` 睡眠（`ms <= 0` 立即返回）；`clock()` 返回进程启动后的秒数。
+- 进程：`exec(cmd, args)` 启动子进程并捕获 stdout；退出码为 0 返回 `Ok(stdout)`，否则 `Err("command failed with exit code N")` 或 `Err("command failed with signal N")`；启动失败返回 `Err`。
+- TCP：`tcp_listen(port)`、`tcp_accept(fd)`、`tcp_connect(host, port)` 返回 `Result<Int, String>`（fd）；`tcp_read(fd, max_bytes)` 单次读取当前可用数据（最多 `max_bytes`，上限 1 MiB；EOF 返回空串）；`tcp_write(fd, data)` 写完全部数据；`tcp_close(fd)` 关闭连接。错误信息包含 `errno` 描述。`SIGPIPE` 被忽略。
+- JSON：`json_parse(text) -> Result<Json, String>`；`json_stringify(j) -> String`；`json_stringify_pretty(j) -> String`；构造器 `json_null()`, `json_bool(b)`, `json_int(i)`, `json_float(f)`, `json_string(s)`, `json_array(a)`, `json_object(m)`。
+- 并发：`spawn(f) -> JoinHandle`（`f: fn() -> Unit`，启动系统线程）；`channel<T>() -> Channel<T>`（需要类型上下文或标注，如 `let ch: Channel<Int> = channel()`）。
+
+---
+
+## 10. 错误模型与 panic
+
+- 可恢复错误：`Option<T>` / `Result<T, E>` + `?`。
+- 不可恢复错误：`panic(msg)`、`assert` 失败、越界、除零、Map 缺失键、`unwrap` 失败、格式字符串错误等，触发 `PanicError`。
+- 普通程序未捕获 panic 时打印 `panic: <msg>` 到 stderr，退出码 101。
+- 测试框架捕获 panic 并继续执行其他测试。
+- `exit(n)` 直接以 `n` 退出。
+- H 没有异常语法；用户代码不能 throw/catch。
+
+---
+
+## 11. 内存模型
+
+- 所有 H 值具有值语义；赋值、传参、返回不共享可变状态（实现可使用移动/常量引用优化）。
+- 没有引用、指针、`null`；不存在悬垂引用。
+- 没有 tracing GC；内存由作用域和 C++ RAII 自动释放。
+- 闭包按值捕获，不能修改捕获变量；闭包内部可以有局部可变状态。
+- 当前没有循环引用问题，因为不能创建引用环。
+
+---
+
+## 12. 运行时与平台
+
+- 目标平台：Linux ARM64（当前开发与测试平台）与 Linux x86-64（C++ 后端支持；原生后端目前仅 ARM64）。
+- **C++ 后端（默认）**：生成 C++20（GNU 扩展语句表达式），使用 `g++`/`$CXX` 编译；运行时是 header-only 的 `h_runtime.hpp`（约 1,700 行），构建时嵌入编译器二进制并写入构建目录；产物动态链接 libstdc++/libc；`spawn` 需要 pthread（已默认启用 `-pthread`）。
+- **原生后端（`--backend=native`，ARM64，实验性）**：编译器直接生成 AArch64 机器码与 ELF64 可执行文件，静态、无解释器、无 libc/libm/汇编器/链接器依赖；运行时由编译器发射的机器码模块实现（`write`/`mmap`/`exit_group`、文件、时钟、clone/execve、socket 等 Linux 系统调用）。0.3.0 起覆盖完整核心语言（含泛型/trait/闭包/结构体/枚举/match/Map/字符串与数组完整方法/浮点格式化）以及 JSON、文件/环境/时间/进程、TCP（IPv4/`localhost`）内建；线程/Channel、C FFI、TCP DNS/IPv6 尚未支持。`--backend=auto` 在原生后端不支持时回退 C++ 后端。
+- 无 background 线程（除非用户调用 `spawn`）、无 JIT、无 tracing GC。
+- C++ 后端默认无外部运行时依赖（除 C++ 标准库和 libc）；原生后端除 Linux 系统调用外无依赖。
+- 网络/进程/JSON/时间功能在 C++ 后端由 `h_runtime.hpp` 提供；原生后端由 `native_rt_io/json/net/float/str/map` 等纯机器码运行时模块提供（已知差异：`clock()` 在原生后端返回开机单调秒；JSON 浮点序列化在原生后端用 15 位有效数字；原生 `tcp_connect` 仅支持 IPv4 字面量与 `localhost`）。
+
+---
+
+## 13. 未实现/计划中的特性
+
+见 [ROADMAP.md](ROADMAP.md)。0.3.0 已包含：包管理/项目模式、格式化器、基础 LSP、FFI、线程与 channel、JSON、时间/进程/TCP、ARM64 原生后端（完整核心语言 + JSON/IO/时间/exec/TCP 内建，纯系统调用运行时）、x86-64 编码器/ELF 生成器（未接入 H 后端）。仍需后续版本：
+
+- 原生后端：并发（线程/Channel）、C FFI、剩余运行时限制（TCP DNS/IPv6、JSON 浮点最短往返、数学精度范围等）、深度优化（寄存器分配/SSA/内联/循环）、x86-64 H 后端（`src/x64.*` 编码器/ELF 已就绪但未接入代码生成）、自举
+- 类型系统：`dyn Trait`、trait 默认方法、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型
+- 工具链：调试器/DWARF、LSP 补全/重命名/文档符号、包注册表与发布、正则/TLS/加密/压缩标准库、Windows/macOS 支持
+- 语言：宏、反射、`unsafe` 块、async/await、结构化并发

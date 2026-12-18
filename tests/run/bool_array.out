@@ -1,0 +1,6 @@
+flags=[true, false, true, false] len=4 at=false
+flags=[false, true, true, false] pop=Some(true) mapped=[true, false, false, true] filtered=[true, true] found=Some(true) any=true all=false contains=true
+first=Some(false) last=Some(false) slice=[true, true]
+false true true false 
+Some(true) true false
+arr2=[false, true] eq=true

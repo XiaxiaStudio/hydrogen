@@ -1,0 +1,7 @@
+{
+  "language": "Hydrogen",
+  "version": 1,
+  "compiled": true,
+  "features": ["fast", "lightweight", "self-contained"],
+  "meta": { "native_backend": "aarch64", "channels": true }
+}

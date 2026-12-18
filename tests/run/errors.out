@@ -1,0 +1,7 @@
+Ok(5) Err(bad a) Err(divide by zero)
+Some(11) None
+opt map=Some(42) and_then=Some(22) unwrap_or=99
+res map=Ok(6) map_err=Err(E:bad) unwrap_or=-1
+lambda try=Some(12) None
+21 true
+err bad

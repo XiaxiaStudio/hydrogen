@@ -1,0 +1,7 @@
+contains=true first=3 last=2
+pop=2 len=2
+after=[1, 9]
+slice=[1, 9] join=x-y
+clear=true
+fsort=[0.5, 1.5, 2.5]
+ssort=[a, b, c]

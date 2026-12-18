@@ -1,0 +1,5 @@
+Point { x: 5, y: 5 }
+Some(Point { x: 5, y: 5 })
+None
+yes Some(no)
+x

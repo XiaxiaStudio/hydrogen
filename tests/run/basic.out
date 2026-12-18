@@ -1,0 +1,7 @@
+add=5
+fib=55
+sum=55
+len=3 arr=[1, 2, 3] at=2
+a2=[1, 2, 3] pop=Some(4)
+m a=1 b=2
+p=Point { x: 3, y: 4 } dist=5

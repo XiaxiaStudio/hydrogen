@@ -1,0 +1,9 @@
+trim=[Hello World] len=11
+contains=true starts=true ends=true
+replace=Hello_World
+upper=ABC lower=abc
+split=3 world
+chars=3 c
+repeat=ababab 0
+slice=bcd
+parse=42 true

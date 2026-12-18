@@ -1,0 +1,11 @@
+Hello Hydrogen
+14 14 false true
+cmp=true true true false true
+esc=tab:	quote:"slash:\
+unicode=6 4
+byte_cmp=true true false
+fmt=x=1 y=two z=false {} 9
+strs=0 -7 true s
+intparse=42 7 0
+empty_ok= unit=() fmt_unit=()
+braces {} done

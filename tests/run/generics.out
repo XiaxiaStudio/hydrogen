@@ -1,0 +1,11 @@
+identity=5 hi
+empty=[] len=0
+box=Box { value: 42 } get=42
+b2=Box { value: 7 } get=7
+b3=99
+areas=12.5663706143592 12 0
+descriptions=zero one many
+first_plus=Some(11) None
+nested=9 -1 -2
+map=[2, 4, 6, 8] filter=[2, 4] reduce=10 any=true all=true find=Some(3)
+lambda=7 25

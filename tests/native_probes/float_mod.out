@@ -1,0 +1,5 @@
+neg_zero_mod_sign=true
+mod_5_0.1_eq_zero=false
+mod_5_0.1_scaled=999999999999997
+mod_1e20_3_eq_zero=false
+mod_exact=true true

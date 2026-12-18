@@ -1,0 +1,8 @@
+map=42
+pair=Pair { a: 21, b: hi } 21 hi
+static=Pair { a: 1, b: x } 1 x
+static_expected=Pair { a: 7, b: y }
+map_str=21!
+show=P(9) P(3)
+b5=[1, 2, 3]
+map_fn=v21
