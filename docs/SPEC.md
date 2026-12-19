@@ -78,9 +78,12 @@ type := '(' [type (',' type)*] ')' '->' type
       | 'fn' '(' [type (',' type)*] ')' '->' type
       | 'dyn' Ident
       | Ident ['<' type (',' type)* '>']
+      | Ident ['<' type (',' type)* '>'] '::' Ident {'::' Ident}
+      | '<' type 'as' Ident '>' '::' Ident {'::' Ident}
 ```
 
 - `dyn Trait` 是 trait 对象类型（见 §7.1）。`dyn` 是上下文关键字：仅在类型位置后面紧跟一个标识符时解析为 trait 对象，否则仍按普通类型名解析（兼容旧代码中名为 `dyn` 的用户类型）。
+- `Base::Item` 与 `<Base as Trait>::Item` 是关联类型投影（见 §7.2）：`Self::Item`、`T::Item`（`T` 带声明 `Item` 的 trait 约束）、具体类型 `Wrap::Item`、嵌套 `T::Inner::Item`，以及用 `as` 限定 trait 的 `<T as Container>::Item`。投影可用在方法参数/返回值/方法体、结构体/枚举字段、函数签名、类型别名、局部类型标注和泛型实参（如 `Option<Self::Item>`、`Array<T::Item>`）中；具体基类型的投影会在类型检查时归一化为 impl 中绑定的类型。
 
 | 类型 | 语义 |
 |---|---|
@@ -103,6 +106,7 @@ type := '(' [type (',' type)*] ')' '->' type
 | `IterPair<A, B>` | 内建泛型结构体 `{ first: A, second: B }`（`zip`/`Map.iter()` 的元素类型，见 §8.1） |
 | `Indexed<T>` | 内建泛型结构体 `{ index: Int, value: T }`（`enumerate` 的元素类型，见 §8.1） |
 | `(A, B) -> R` / `fn(A, B) -> R` | 函数类型 |
+| `Base::Assoc` / `<Base as Trait>::Assoc` | 关联类型投影；归一化为匹配 trait impl 的绑定类型（见 §7.2） |
 | `struct` / `enum` | 用户定义类型 |
 | 类型别名 | `type Name = Type`；可用于类型标注、构造、静态方法调用和模式匹配；不支持泛型别名 |
 
@@ -197,20 +201,38 @@ impl Greeter for Point {
     fn name(self) -> String { "Point" }
     // greet 可省略，使用默认实现
 }
+
+trait Container {
+    type Item;
+    type Key: Show;                 // 关联类型可带 trait 约束
+    fn first(self) -> Option<Self::Item>;
+    fn with<U: Show>(self, f: fn(Int) -> U) -> U { f(0) }  // 方法级泛型参数
+}
+impl Container for Point {
+    type Item = Int;
+    type Key = String;
+    fn first(self) -> Option<Self::Item> { Option::Some(self.x) }
+}
+impl<T: Show> Container for Boxed<T> {
+    type Item = T;
+    type Key = Int;
+    fn first(self) -> Option<Self::Item> { Option::Some(self.value) }
+}
 ```
 
 - 固有方法/静态方法用 `impl Type { ... }`。
 - trait 实现用 `impl Trait for Type { ... }` 或 `impl<...> Trait for Type { ... }`。
 - 实例方法有 `self`；没有 `self` 的是静态方法，通过 `Type::method(...)` 调用。
-- 实例方法和静态方法都可以带自身泛型参数（`impl<T> Wrapper<T> { fn map<U>(...) }`）；trait 实现中的方法暂不支持自身泛型参数。
+- 实例方法和静态方法都可以带自身泛型参数（`impl<T> Wrapper<T> { fn map<U>(...) }`）；trait 声明与 trait 实现中的方法也可以带方法级泛型参数（`fn map<U: Show>(...)`），调用时从实参/期望类型推断类型实参（见 §7.2）。
 - 每个类型的方法名不能重复（跨多个 impl 也如此）。
 - 静态方法名不能与枚举变体名冲突。
-- trait 方法必须带 `self`，不支持关联类型、泛型 trait、泛型 trait 方法；`dyn Trait` 支持见 §7.1。
+- trait 方法必须带 `self`；不支持泛型 trait 参数（`trait T<X>`）、`impl Trait` 与 trait 关联函数。trait 可声明关联类型与泛型 trait 方法（见 §7.2）；带关联类型或泛型方法的 trait 不是对象安全的，不能用作 `dyn Trait`（见 §7.1）。
 - trait 方法可以只写签名（必须由每个实现提供），也可以带函数体（默认方法）。实现可以省略带默认体的方法，也可以提供同名方法覆盖它；覆盖方法的签名必须与 trait 声明一致。缺少没有默认体的方法仍报错。
 - 默认方法体可访问 `self`、调用同一 trait 的其他方法（默认方法或必须实现的方法）、使用参数/返回类型以及 `Self`（表示实现类型）；默认方法体在 trait 自身的抽象 `Self` 上做类型检查，不能访问具体实现的字段或固有方法。
 - 省略默认方法时，语义分析会按每个 impl 的目标类型替换 `Self` 与 impl 泛型参数，为该 impl 生成默认方法的副本，其分派与代码生成方式与普通 trait 实现方法相同；默认方法的调用点解析（包括 `T: Trait` 泛型约束上的调用）与 trait 声明方法一致。
-- trait 实现中的方法必须与 trait 声明签名一致，且不能多出方法。
-- trait 实现自身可带泛型参数和约束；trait 实现中的方法不能带额外类型参数。
+- trait 实现中的方法必须与 trait 声明签名一致（含方法级类型参数的数量；对应类型参数必须保留 trait 声明的全部约束），且不能多出方法。
+- trait 实现必须为 trait 声明的每个关联类型提供绑定（`type Item = Int;`），不能缺失、重复或绑定 trait 未声明的关联类型；绑定类型必须满足关联类型声明的 trait 约束（如 `type Item: Show;`）。绑定类型中可使用 `Self`、impl 泛型参数与其他关联类型（如 `type Left = Self::Right;`）；递归的关联类型定义报错。
+- trait 实现自身可带泛型参数和约束；trait 实现中的方法可带方法级类型参数，数量和位置必须与 trait 声明一致（实现可增加额外约束，但必须保留 trait 声明的约束）。
 - 一个 trait 对同一个类型定义只能实现一次（包括泛型实现，例如 `impl<T> Show for Wrapper<T>` 后不能再为 `Wrapper<Int>` 单独实现）。
 - trait 实现目标可以是结构体、枚举、原始类型（`Int`/`Float`/`Bool`/`String`），或内建 `Box<T>`（如 `impl<T: Show> Show for Box<T>`）；同一 trait 对内建 `Box` 只能有一个实现（通常写成泛型实现）。内建 `Box<T>` 不支持用户编写固有 `impl Box<T>`（`Box` 仅提供内建 `get`/`set`；需要额外方法时可实现 trait）。
 
@@ -224,6 +246,7 @@ const ORIGIN: Point = Point { x: 0, y: 0 }
 ```
 
 - 类型别名不支持泛型参数。
+- 别名目标可以是关联类型投影（例如 `type WrapItem = Wrap::Item;`；具体基类型的投影按其 trait impl 归一化，见 §7.2）。
 - 类型别名可用于：
   - 类型标注（`let x: Alias = ...`、函数参数/返回值、结构体字段等）；
   - 结构体/枚举构造（`Alias { ... }`、`Alias::Variant(...)`）；
@@ -450,6 +473,7 @@ match value {
 ## 6. 泛型
 
 - 泛型参数可出现在 `fn`、`struct`、`enum`、`impl` 和实例方法上。
+- trait 方法可声明方法级泛型参数（`fn map<U: Show>(...)`）；trait 实现中的同名方法必须带相同数量的方法级类型参数并保留 trait 声明的约束（见 §7.2）。
 - 形式：`<T, U: Trait1 + Trait2>`。
 - 结构体/枚举的类型参数不允许 trait 约束（编译错误）。
 - 类型实参通过实参和期望类型推断；无法推断时报错。
@@ -458,16 +482,18 @@ match value {
 - 泛型方法调用：接收者绑定 impl 的类型参数，方法自身类型参数从参数/期望类型推断。
 - 泛型静态方法：impl 类型参数和方法类型参数都必须能从参数/期望类型推断；否则报错。
 - 类型参数约束在调用点检查；trait 实现的约束（如 `impl<T: Show> Show for Box<T>`）在 trait 匹配时检查。
+- 关联类型投影（`Self::Item`、`T::Item`、`<T as Container>::Item`、`Wrap::Item`）是类型层面的表达式：`T::Item` 要求 `T` 带有声明 `Item` 的 trait 约束；具体基类型的投影在类型检查时归一化为匹配 impl 的绑定类型（见 §7.2）。投影可出现在函数/方法签名、结构体/枚举字段、类型别名、局部标注与泛型实参中。
 
 ---
 
 ## 7. Trait 与分派
 
 - trait 方法声明可以只写签名（必须实现）或带默认方法体（实现可省略或覆盖）。
+- trait 方法可带方法级泛型参数（`fn map<U: Show>(...)`），trait 可声明关联类型（`type Item;`）；二者都只支持静态分派/单态化，不能用于 `dyn Trait`（见 §7.1 与 §7.2）。
 - 默认方法体可调用同 trait 的其他方法（含其他默认方法）以及 `Self`；默认方法在 `Self` 抽象类型上独立检查，因此不能依赖某个实现的字段或固有方法。
 - 省略的默认方法会按 impl 目标替换 `Self`/impl 泛型后参与静态分派与代码生成，覆盖的方法优先于默认实现。
 - 方法调用解析：
-  1. 接收者为类型参数：在其约束 trait 中查找方法；
+  1. 接收者为类型参数：在其约束 trait 中查找方法（含方法级泛型参数）；接收者为关联类型投影（如 `T::Item`）：在其关联类型的 trait 约束中查找方法；
   2. 接收者为用户结构体/枚举：先找固有方法，再找 trait 实现；
   3. 接收者为原始类型：先找内建数值/布尔/字符串方法（如果存在），再找 trait 实现；
   4. 多个 trait 提供同名方法且无法区分时，报歧义错误。
@@ -533,8 +559,9 @@ match value {
 - trait 声明本身的要求（所有 trait 一致，与是否用作 `dyn` 无关）：
   - 不支持泛型 trait 参数：`trait T<X>` 报 `generic traits are not supported yet`。
   - 每个方法必须以 `self` 为第一个参数（trait 方法不能是关联函数/静态方法）：`fn f()` 报 `trait method 'f' must take self as its first parameter`。
-  - 方法自身不能带泛型参数：报 `generic trait methods are not supported yet`。
-  - 不支持关联类型：`trait T { type Item ... }` 报 `associated types in traits are not supported yet`。
+  - trait 可声明关联类型与泛型方法（静态分派合法），但含这些声明的 trait 用作 `dyn Trait` 时不是对象安全：
+    - 含关联类型：`dyn Container` 报 `trait 'Container' is not object safe: trait declares associated type 'Item'; associated types are not supported in trait objects`。
+    - 含方法级泛型参数：`dyn Mapper` 报 `trait 'Mapper' is not object safe: method 'map' is generic; a trait object cannot dispatch to a generic method`。
 - 仅当 trait 被用作 `dyn Trait` 时需要对象安全（未用作 `dyn` 的 trait 可有 `-> Self` 等方法并继续静态/泛型分派）；在 trait 方法签名全部解析后检查，不满足时报 `trait 'T' is not object safe: ...`：
   - 方法的非 `self` 参数类型不能提及 `Self`：`fn merge(self, other: Self) -> String` 报 `... method 'merge' parameter 2 uses Self; only the self receiver may be Self`。
   - 方法返回类型不能提及 `Self` 或包含 `Self` 的类型（如 `-> Self`、`-> Option<Self>`、`-> Array<Self>`）：报 `... method 'x' returns Self (or a type mentioning Self); a trait object cannot dispatch to a method whose result type depends on the concrete type`。
@@ -545,7 +572,7 @@ match value {
 **限制（ARM64 原生后端）**
 
 - `dyn Trait` 仅在 ARM64 原生后端实现；x86-64 后端对 `dyn Trait` 类型/负载给出 `x64 backend: ...: trait object type 'dyn Trait' is not supported by the x64 backend yet`。
-- 不支持：关联类型、泛型 trait、泛型 trait 方法、supertrait/向上转换（`dyn Sub` 不能当 `dyn Super`）、`impl Trait`、把 `dyn Trait` 作为 Map 键或排序、无期望类型标注的隐式推导、trait 方法与 `self` 之外使用 `Self` 的方法、通过 `dyn` 调用固有/静态/mutating 方法、`dyn Trait` 作为 `impl` 目标。
+- 不支持：泛型 trait 参数（`trait T<X>`）、带关联类型或泛型方法的 trait 用作 `dyn Trait`（对象安全诊断）、supertrait/向上转换（`dyn Sub` 不能当 `dyn Super`）、`impl Trait`、把 `dyn Trait` 作为 Map 键或排序、无期望类型标注的隐式推导、trait 方法与 `self` 之外使用 `Self` 的方法、通过 `dyn` 调用固有/静态/mutating 方法、`dyn Trait` 作为 `impl` 目标。
 - trait 对象单元与 vtable 由 bump 分配器分配且不回收（同 `Box`/闭包等）；`var d = ...; d = ...` 旧对象不回收。
 - 对象只按 trait 声明的 vtable 槽分派，不提供 `dyn Trait` 到具体类型的向下转换；`Box<dyn Trait>` 只能通过 `get()`/`set()` 整体读写负载。
 
@@ -585,11 +612,91 @@ fn main() {
 }
 ```
 
+### 7.2 关联类型与泛型 trait 方法
+
+H 支持 trait 关联类型与方法级泛型参数（静态分派）。二者是后续用户自定义 `Iterator`/`IntoIterator` 协议的基础（见 §8.1）。
+
+**关联类型声明与绑定**
+
+```hydrogen
+trait Container {
+    type Item;
+    type Key: Show;                 // 可选 trait 约束，可多个：Show + Tag
+    fn first(self) -> Option<Self::Item>;
+    fn key(self) -> Self::Key;
+}
+struct Wrap { value: Int }
+impl Container for Wrap {
+    type Item = Int;
+    type Key = String;
+    fn first(self) -> Option<Self::Item> { Option::Some(self.value) }
+    fn key(self) -> Self::Key { "wrap" }
+}
+struct Boxed<T> { value: T }
+impl<T: Show> Container for Boxed<T> {
+    type Item = T;
+    type Key = Int;
+    fn first(self) -> Option<Self::Item> { Option::Some(self.value) }
+    fn key(self) -> Self::Key { 0 }
+}
+```
+
+- trait 体可含多个 `type Name;` / `type Name: Trait1 + Trait2;` 声明，与签名/默认方法任意排列；同一 trait 内重复声明报 `duplicate associated type 'Item' in trait 'Container'`，约束引用未声明 trait 报 `unknown trait 'X' in bound of associated type 'Item'`。
+- trait impl 必须用 `type Name = Type;` 绑定每个声明的关联类型：缺失报 `trait impl for 'Container' is missing associated type 'Item'`；重复报 `duplicate associated type 'Item' in impl of trait 'Container'`；trait 未声明该名称报 `trait 'Container' has no associated type 'Thing'`；固有 `impl` 中出现 `type` 绑定报 `associated types are only allowed in trait impls`。
+- 绑定类型中可用 `Self`、impl 的泛型参数与其他关联类型（如 `type Left = Self::Right;`）；类型可为泛型参数（`type Item = T;`，此时 `impl<T: Show> Container for Boxed<T>` 必须满足关联类型约束）。
+- 关联类型约束在全部 impl 注册后检查：`type Item: Show;` 而绑定类型不实现 `Show` 时报 `type 'Int' does not implement trait 'Show' required by associated type 'Item' of trait 'Container'`。
+- 递归关联类型定义（`type Item = Self::Item;`、`type Item = Array<Self::Item>;`、互递归绑定）报 `recursive associated type 'Item' of trait 'Container' for type 'Wrap'`。
+- 关联类型没有默认值（`type Item = Int;` 仅允许在 trait impl 中）；不支持 `where` 子句、关联类型等式约束或泛型 trait 参数（`trait T<X>`）。
+
+**投影类型与归一化**
+
+- 投影形式：`Self::Item`、`T::Item`、`Wrap::Item`、`Boxed<Int>::Item`、嵌套 `T::Inner::Item` 与限定形式 `<T as Container>::Item`。投影可用在方法参数/返回值/默认方法体、结构体/枚举字段、函数签名、类型别名、局部类型标注和泛型实参（`Option<Self::Item>`、`Array<T::Item>` 等）中。
+- 解析规则：未限定 `Base::Item` 要求 `Item` 在 `Base` 的约束 trait 中唯一声明（类型参数/关联类型投影），或由 `Base` 已实现的 trait 唯一声明（具体类型）；多个 trait 都声明时报歧义并可用 `<Base as Trait>::Item` 消歧（`ambiguous associated type 'Item' for type 'Wrap' (declared by traits 'A', 'B'); use '<Wrap as Trait>::Item'`）。`T::Item` 中 `T` 无声明 `Item` 的 trait 约束时报 `type parameter 'T' has no trait bound declaring associated type 'Item' (add a trait bound that declares it)`；`<T as Container>::Item` 要求 `T` 带 `Container` 约束，否则报 `type parameter 'T' is not bounded by trait 'Container' required by projection '<T as Container>::Item'`。
+- 归一化：基类型为具体类型（`Wrap`、`Boxed<Int>` 等）时，按匹配的 trait impl 的关联类型绑定替换并代入 impl 的类型实参，递归归一化（含 `type Item = T::Item;` 这类泛型 impl 绑定）。基类型为类型参数（`T::Item`）或符号投影时保持符号形式，随单态化/实例化再归一化。类型相等、可赋值检查与统一（unification）先归一化两侧，因此具体 `T` 的 `T::Item` 与其 impl 绑定类型等价（如 `first_of(w)` 的结果可赋给 `Int`）；调用点从实参与期望类型推断函数/方法类型实参并归一化返回类型。
+- 具体基类型没有实现声明该关联类型的 trait 时报 `no associated type 'Item' for type 'Wrap' (no implemented trait declares it)`；限定形式报 `type 'Wrap' does not implement trait 'Container' required by associated type projection 'Wrap::Item'`。
+- `Self::Item` 在 trait impl 方法签名/方法体或默认方法体中始终指向正在实现的 trait 的关联类型，即使目标类型还实现了其他声明同名关联类型的 trait；在 impl 外部对具体类型写未限定 `Wrap::Item` 而多个已实现 trait 都声明 `Item` 时报歧义。
+- 关联类型约束可作为投影类型值的约束：`type Item: Show;` 时 `T::Item` 可调用 `Show` 的方法（`v.show()`），并可传给要求 `X: Show` 的泛型参数；`type Item: Container;` 时还可继续投影 `T::Item::Foo`。
+- 结构体/枚举字段、别名与函数签名中的具体投影在全部 impl 注册后归一化（与声明顺序无关）；递归值类型检查以归一化后的类型为准。
+- 默认方法体中对 `Self::Item` 的使用在 trait 抽象 `Self` 上独立检查；省略的默认方法按各 impl 的 `Self`/关联类型绑定生成副本并静态分派。
+
+**泛型 trait 方法**
+
+```hydrogen
+trait Mapper {
+    fn value(self) -> Int;
+    fn map_with<U>(self, f: fn(Int) -> U) -> U { f(self.value()) }
+    fn convert<U: Show>(self, f: fn(Int) -> U) -> String { "conv:" + f(self.value()).show() }
+}
+struct Inc { base: Int }
+struct Dec { base: Int }
+impl Mapper for Inc { fn value(self) -> Int { self.base } }
+impl Mapper for Dec {
+    fn value(self) -> Int { self.base }
+    fn map_with<U>(self, f: fn(Int) -> U) -> U { f(0 - self.base) }  // 覆盖默认泛型方法
+}
+fn apply_twice<T: Mapper>(m: T, delta: Int) -> Int { m.map_with(|v| v + delta) }
+```
+
+- trait 方法可带 `<U, V: Show + Tag>` 形式的方法级类型参数；方法类型参数与 `Self`、trait 实现/泛型 impl 类型参数一起进入类型作用域。方法级类型参数名不能是保留类型名或 `Self`，不能重复。
+- impl 中对应方法必须带相同数量的方法级类型参数（否则报 `method 'map' has wrong number of type parameters for trait 'Mapper'`），并保留 trait 声明中该位置类型参数的全部约束（否则报 `method 'map' type parameter 'U' is missing trait bound 'Show' from trait 'Mapper'`）；可实现额外约束。参数/返回类型按位置代入后必须与 trait 签名归一化后一致（不一致报 `method 'map' ... does not match trait signature`）。
+- 调用解析与推断：`x.map(...)` 在具体接收者上解析到其 trait impl 方法，在类型参数接收者（`T: Mapper`）上解析到约束 trait 的方法，在关联类型投影接收者（`T::Item`）上解析到其关联类型约束的方法；方法级类型实参从实参与期望类型（包括返回类型）推断，无法推断时报 `cannot infer type parameter 'U' of method 'map'`；推断后检查方法级类型参数的 trait 约束（如 `type 'Bad' does not implement trait 'Show' required by 'U'`）。实参个数/类型不符按普通方法规则报错。
+- 分派：与普通 trait 方法相同，全部为静态分派；按具体 trait impl 和推断出的方法类型实参单态化，泛型函数/方法体内的调用在实例化时递归单态化。
+- 默认泛型方法体在 trait 的抽象 `Self` 与方法类型参数上独立检查；省略时按每个 impl 的 `Self`、impl 类型参数与方法类型参数克隆检查，可调用闭包/函数参数与其他方法；覆盖的方法优先。
+- `dyn Trait` 对含泛型方法（或关联类型）的 trait 报对象安全错误，不支持动态分派。
+
+**限制**
+
+- 仅静态分派：带关联类型或方法级泛型参数的 trait 不能用作 `dyn Trait`（对象安全诊断见 §7.1）；泛型 trait 参数（`trait T<X>`）仍不支持。
+- 没有关联类型默认值、没有 `where` 子句或关联类型等式约束、没有高阶类型；没有显式类型实参语法（`x.map::<Int>(...)` 不可用），类型实参完全由实参与期望类型推断。
+- 关联类型不能用于 `dyn Trait`；投影不能以 `dyn Trait` 为基类型。
+- x86-64 后端不支持：`x64 backend: associated types in traits are not supported by the x64 backend yet`、`x64 backend: generic trait methods are not supported by the x64 backend yet`（编译期诊断，不生成代码）。
+- 关联类型与泛型 trait 方法是用户自定义 `Iterator`/`IntoIterator` 协议的前置基础；H 目前仍缺 mutating 接收者方法（`next` 需要可变位置）与 `for` 协议集成，因此 `Iterator<T>` 仍为内建状态机（§8.1）。
+
 ## 8. 内建类型方法
 
 ### 8.1 迭代器协议（`Iterator<T>`）
 
-H 的迭代器是**内建惰性状态机**：`Iterator<T>` 值是一个 8 字节堆指针，指向一条链式迭代器状态（源迭代器或适配器），每次 `next()` 产出一个 `Option<T>`。H 目前没有关联类型、泛型 trait 与 mutating 接收者方法，因此迭代器**不是**用户可实现的 trait：`Iterator<T>` 是预置类型（名字保留，不能再声明同名类型），`IntoIterator` 语义由 `Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()` 方法以及 `for` 循环直接接受 `Iterator<T>` 提供。用户定义类型的迭代器暂时不支持（见“限制”）。
+H 的迭代器是**内建惰性状态机**：`Iterator<T>` 值是一个 8 字节堆指针，指向一条链式迭代器状态（源迭代器或适配器），每次 `next()` 产出一个 `Option<T>`。H 已有关联类型与泛型 trait 方法（§7.2），但迭代器**不是**用户可实现的 trait：尚缺 mutating 接收者方法（`next` 需要可变位置）以及 `IntoIterator`/`for` 协议集成，因此 `Iterator<T>` 是预置类型（名字保留，不能再声明同名类型），`IntoIterator` 语义由 `Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()` 方法以及 `for` 循环直接接受 `Iterator<T>` 提供。用户定义类型的迭代器暂时不支持（见“限制”）。
 
 **构造（源迭代器）**
 
@@ -655,7 +762,7 @@ fn main() {
 
 **限制（ARM64 原生后端）**
 
-- 不支持用户自定义迭代器/`IntoIterator` trait 实现（没有关联类型与 mutating 方法，无法安全表达 `next`）；`Iterator<T>` 只能是内建状态机。循环/迭代只覆盖内建源与适配器；用户结构体可作为元素类型、迭代器容器或闭包捕获。
+- 不支持用户自定义迭代器/`IntoIterator` trait 实现（关联类型与泛型 trait 方法已具备，但仍缺 mutating 接收者方法，无法安全表达 `next`，且 `for` 只识别内建 `Iterator<T>` 状态机）；`Iterator<T>` 只能是内建状态机。循环/迭代只覆盖内建源与适配器；用户结构体可作为元素类型、迭代器容器或闭包捕获。
 - 不支持 `DoubleEndedIterator`/惰性反向迭代：`rev()` 会先物化（要求有限迭代器）；`rev` 对无限或带副作用且被提前终止的链会先消费完。
 - 没有 `sum`/`min`/`max`/`flat_map`/`peekable`/`step_by`/`position`/`take_while`/`skip_while` 等其它适配器；`collect` 只收集为 `Array<T>`（不支持收集为 `Map`/`String` 等）。
 - `Iterator<T>` 不实现 `==`/`!=`（不能比较）、不能 `str`/`println("{}")` 格式化、不能作为 `Map` 键、不能作为 `dyn Trait` 负载（不支持为用户类型以外实现 trait；内建 `Iterator` 不支持 trait 实现）。
@@ -811,8 +918,8 @@ impl<T: Show> Show for Box<T> {
 
 ## 12. 运行时与平台
 
-- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 e（Map、IO/时间/进程/环境 + JSON、线程/JoinHandle/Channel/TLS/panic 传播/`test` 模式、TCP/DNS/IPv6 已支持：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Json、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；FFI/`extern "C"`、Array 自定义比较器、迭代器协议（`Iterator<T>` 值/适配器）、Int 范围/struct 模式与 `Box<T>`/`dyn Trait` trait 对象的 x64 代码生成仍为清晰 `x64 backend:` 不支持诊断；范围模式、结构体模式、`Box<T>` 递归类型、`dyn Trait` 与迭代器协议在 ARM64 已实现；x64 运行验证在 ARM64+qemu 与 WSL2 真实内核完成、裸机 x86-64 待测）；x86-64 Windows 原生目标 W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据加固、共享 JSON 运行时；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 纯语言夹具通过；IO/线程/网络/FFI/test 模式等 W1–W5 待做，IO 类 builtin 明确报“planned for W1”）。
-- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式、`Box<T>` 递归类型、`dyn Trait` trait 对象与迭代器协议；x86-64 Linux 阶段三 e：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6 已支持，经 `--target=x86_64-linux` 选择；x86-64 Windows W0：PE64 生成，经 `--target=x86_64-windows` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
+- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 e（Map、IO/时间/进程/环境 + JSON、线程/JoinHandle/Channel/TLS/panic 传播/`test` 模式、TCP/DNS/IPv6 已支持：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Json、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；FFI/`extern "C"`、Array 自定义比较器、迭代器协议（`Iterator<T>` 值/适配器）、Int 范围/struct 模式与 `Box<T>`/`dyn Trait` trait 对象的 x64 代码生成仍为清晰 `x64 backend:` 不支持诊断；关联类型与泛型 trait 方法仅 ARM64 静态分派支持，x64 对声明了关联类型或泛型 trait 方法的 trait 给出 `x64 backend: associated types in traits are not supported by the x64 backend yet` / `x64 backend: generic trait methods are not supported by the x64 backend yet` 诊断；范围模式、结构体模式、`Box<T>` 递归类型、`dyn Trait`、迭代器协议、关联类型与泛型 trait 方法在 ARM64 已实现；x64 运行验证在 ARM64+qemu 与 WSL2 真实内核完成、裸机 x86-64 待测）；x86-64 Windows 原生目标 W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据加固、共享 JSON 运行时；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 纯语言夹具通过；IO/线程/网络/FFI/test 模式等 W1–W5 待做，IO 类 builtin 明确报“planned for W1”）。
+- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式、`Box<T>` 递归类型、`dyn Trait` trait 对象、迭代器协议、关联类型与泛型 trait 方法；x86-64 Linux 阶段三 e：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6 已支持，经 `--target=x86_64-linux` 选择；x86-64 Windows W0：PE64 生成，经 `--target=x86_64-windows` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
 - 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0`（ARM64）/FS base（x64）线程身份、文件、时钟、execve、socket 等 Linux 系统调用；Windows 目标仅 Win64 运行时子集）。覆盖完整核心语言（含 trait 默认方法、递归类型/`Box<T>`、`dyn Trait` trait 对象与 vtable 动态分派）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
@@ -825,10 +932,10 @@ impl<T: Show> Show for Box<T> {
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、迭代器协议（ARM64 后端；`Iterator<T>` 内建惰性状态机、`Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()`、`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`/`rev` 适配器、`next`/`collect`/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth` 消费操作、`for x in it` 与快照值语义、`IterPair`/`Indexed` 内建结构体、LSP 方法 hover；x64 明确不支持诊断）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、x86-64 Linux 后端（阶段三 e：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6 已接入；FFI、迭代器协议、Box/dyn/range/struct 模式代码生成与自定义比较器待补）与 x86-64 Windows W0（PE64 生成 + Win64 运行时 write/exit/alloc/entry + PE 元数据；共享 JSON 运行时可用；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过；W1–W5 待做）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、关联类型与泛型 trait 方法（ARM64 后端；`type Item;`/`type Item: Show;` 关联类型声明、impl `type Item = ...;` 绑定、`Self::Item`/`T::Item`/`<T as Trait>::Item`/嵌套投影、具体基类型归一化与统一、默认方法、方法级泛型参数与推断/单态化、dyn 对象安全诊断、LSP hover/definition 支持；x64 明确不支持诊断）、迭代器协议（ARM64 后端；`Iterator<T>` 内建惰性状态机、`Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()`、`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`/`rev` 适配器、`next`/`collect`/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth` 消费操作、`for x in it` 与快照值语义、`IterPair`/`Indexed` 内建结构体、LSP 方法 hover；x64 明确不支持诊断）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、x86-64 Linux 后端（阶段三 e：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6 已接入；FFI、迭代器协议、Box/dyn/range/struct 模式代码生成与自定义比较器待补）与 x86-64 Windows W0（PE64 生成 + Win64 运行时 write/exit/alloc/entry + PE 元数据；共享 JSON 运行时可用；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过；W1–W5 待做）。仍需后续版本：
 
-- 类型系统/语言：关联类型、泛型 trait/trait 泛型方法、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。
+- 类型系统/语言：泛型 trait 参数（`trait T<X>`）、关联类型默认值与 `where`/关联类型等式约束、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。
 - 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
-- 平台：x86-64 Linux 原生后端补齐剩余能力（FFI/`extern "C"` 与动态 ELF、迭代器协议、Int 范围/struct 模式、`Box<T>`/`Box::new`、`dyn Trait` 与 Array 自定义比较器的代码生成；当前均给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证（WSL2 已验，裸机待测）；x86-64 Windows 补齐 W1–W5（IO/线程/网络/FFI/test 模式/Winsock/User32+GDI32+WinMM 图形音频，真实 Windows 上 W0 已验）。
+- 平台：x86-64 Linux 原生后端补齐剩余能力（FFI/`extern "C"` 与动态 ELF、迭代器协议、Int 范围/struct 模式、`Box<T>`/`Box::new`、`dyn Trait`、关联类型与泛型 trait 方法与 Array 自定义比较器的代码生成；当前均给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证（WSL2 已验，裸机待测）；x86-64 Windows 补齐 W1–W5（IO/线程/网络/FFI/test 模式/Winsock/User32+GDI32+WinMM 图形音频，真实 Windows 上 W0 已验）。
 - 自举。

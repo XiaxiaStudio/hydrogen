@@ -45,6 +45,7 @@ private:
     // Type level
     TypeExprPtr parseType();
     bool consumeTypeGt();
+    bool consumeTypeLt();
     std::vector<TypeParamDecl> parseGenericParams();
     std::vector<Param> parseParams();
 

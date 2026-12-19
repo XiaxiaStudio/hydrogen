@@ -100,3 +100,19 @@ fn iter_demo(xs: Array<Int>) -> Int {
     let r = [1, 2, 3].iter().skip(1).take(2).rev().collect()
     it.collect().len() + pairs.len() + z.len() + r.len() + xs.into_iter().count() + first.unwrap_or(0)
 }
+trait Seq {
+    type Item;
+    fn first(self) -> Option<Self::Item>;
+    fn map<U>(self, f: fn (Self::Item) -> U) -> U { f(self.first().unwrap()) }
+}
+struct SeqWrap { value: Int }
+impl Seq for SeqWrap {
+    type Item = Int;
+    fn first(self) -> Option<Self::Item> { Option::Some(self.value) }
+}
+struct SeqHolder { item: SeqWrap::Item, items: Array<SeqWrap::Item> }
+fn seq_get<T: Seq>(c: T) -> Option<T::Item> { c.first() }
+fn seq_bind(w: SeqWrap) -> Int {
+    let x: SeqWrap::Item = w.first().unwrap()
+    x + 1
+}

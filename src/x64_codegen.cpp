@@ -6480,6 +6480,21 @@ struct X64Codegen::Impl {
         if (testMode && windows) {
             unsupported(SourceLoc{}, "test mode is not supported by the x86_64-windows target yet");
         }
+        // Associated types and generic trait methods are ARM64-only language
+        // features for now; reject them up front with a clear diagnostic
+        // instead of failing on an unhandled type/kind later.
+        for (auto& tp : prog_.traits) {
+            if (!tp->assoc_types.empty()) {
+                unsupported(tp->loc,
+                            "associated types in traits are not supported by the x64 backend yet");
+            }
+            for (auto& mp : tp->methods) {
+                if (!mp->type_params.empty()) {
+                    unsupported(mp->loc,
+                                "generic trait methods are not supported by the x64 backend yet");
+                }
+            }
+        }
         for (FnDecl* fn : sem_.top_functions) {
             if (fn->is_extern) {
                 unsupported(fn->loc, windows

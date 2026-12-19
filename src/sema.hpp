@@ -35,6 +35,12 @@ struct ImplInfo {
     std::vector<TypePtr> type_params;
     std::vector<MethodInfo> methods;
     std::unordered_map<std::string, size_t> method_index;
+    // Associated type bindings of a trait impl (`type Item = Int;`): resolved
+    // binding types keyed by associated type name, plus the source order/loc
+    // for deterministic diagnostics.
+    std::unordered_map<std::string, TypePtr> assoc_bindings;
+    std::unordered_map<std::string, SourceLoc> assoc_binding_locs;
+    std::vector<std::string> assoc_binding_order;
 };
 
 struct SemaResult {
@@ -110,6 +116,18 @@ private:
     // has resolved every trait signature.
     std::vector<std::pair<TraitDecl*, SourceLoc>> pendingDynChecks_;
     bool traitsResolved_ = false;
+    // Set after registerImpls + finalizeTypesAndImpls: all concrete associated
+    // type projections in stored signatures have been normalized, so type
+    // expressions resolved from now on (bodies, local annotations) can be
+    // normalized and diagnosed immediately.
+    bool typesFinalized_ = false;
+    // Cycle-detection stack for projection normalization (impl#assoc keys).
+    std::vector<std::string> normalizeStack_;
+    // Trait whose impl/default body is currently being resolved/checked; used
+    // to bind unqualified `Self::Assoc` projections to that trait even when
+    // the concrete impl target implements several traits declaring the same
+    // associated type name.
+    TraitDecl* current_trait_ctx_ = nullptr;
 
     // Builtins
     std::unordered_set<std::string> builtin_funcs_;
@@ -131,10 +149,10 @@ private:
                             bool allow_never);
     void checkTypeArity(const std::string& name, size_t got, size_t want,
                         const SourceLoc& loc) const;
-    bool isHashableType(const TypePtr& t) const;
-    bool isPrintableType(const TypePtr& t) const;
-    bool isEqualityComparable(const TypePtr& t) const;
-    bool isOrderable(const TypePtr& t) const;
+    bool isHashableType(const TypePtr& t);
+    bool isPrintableType(const TypePtr& t);
+    bool isEqualityComparable(const TypePtr& t);
+    bool isOrderable(const TypePtr& t);
 
     // Type relations
     bool unify(const TypePtr& a, const TypePtr& b);
@@ -147,6 +165,17 @@ private:
                                   const std::unordered_map<long long, TypePtr>& subst) const;
     bool matchTypePattern(const TypePtr& pattern, const TypePtr& concrete,
                           std::unordered_map<long long, TypePtr>& binds);
+
+    // Associated types
+    AssocTypeDecl* findAssocType(TraitDecl* trait, const std::string& name,
+                                 int* indexOut = nullptr) const;
+    TypePtr resolveProjectionType(const TypeExprPtr& te,
+                                  const std::unordered_map<std::string, TypePtr>& tparams);
+    TypePtr normalizeType(const TypePtr& t, bool diagnose,
+                          const SourceLoc& fallbackLoc = {}, int depth = 0);
+    TypePtr normalizeProjection(const TypePtr& t, bool diagnose, int depth);
+    void finalizeTypesAndImpls();
+    void checkImplTraitMethodSignatures(ImplInfo* info);
 
     // Registration passes
     void preregisterTraitNames();
@@ -234,3 +263,9 @@ private:
     bool isOptionType(const TypePtr& t) const;
     bool isResultType(const TypePtr& t) const;
 };
+
+// Normalize concrete associated type projections in `t` using the trait impl
+// table in `res`. Used by the native backend after substituting generic type
+// arguments in monomorphized signatures. Symbolic projections on type
+// parameters are left untouched (and later rejected as non-concrete).
+TypePtr normalizeProjectionType(const TypePtr& t, const SemaResult& res);

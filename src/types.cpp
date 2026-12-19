@@ -117,6 +117,21 @@ TypePtr makeDynType(TraitDecl* trait) {
     return t;
 }
 
+TypePtr makeProjectionType(const TypePtr& base, TraitDecl* trait,
+                           const std::string& assocName, int assocIndex,
+                           const std::vector<TraitDecl*>& bounds,
+                           const SourceLoc& loc) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::Projection;
+    t->base = base;
+    t->tdef = trait;
+    t->assoc_name = assocName;
+    t->assoc_index = assocIndex;
+    t->bounds = bounds;
+    t->loc = loc;
+    return t;
+}
+
 TypePtr pruneType(const TypePtr& t) {
     if (!t) return t;
     TypePtr cur = t;
@@ -141,6 +156,7 @@ bool containsUnboundTypeVar(const TypePtr& tIn) {
         for (auto& a : t->args) if (containsUnboundTypeVar(a)) return true;
         if (containsUnboundTypeVar(t->ret)) return true;
     }
+    if (t->kind == TypeKind::Projection && containsUnboundTypeVar(t->base)) return true;
     return false;
 }
 
@@ -157,6 +173,7 @@ bool typeHasTypeParam(const TypePtr& tIn) {
         for (auto& a : t->args) if (typeHasTypeParam(a)) return true;
         if (typeHasTypeParam(t->ret)) return true;
     }
+    if (t->kind == TypeKind::Projection && typeHasTypeParam(t->base)) return true;
     return false;
 }
 
@@ -185,6 +202,10 @@ std::string typeToString(const TypePtr& tIn) {
         case TypeKind::JoinHandle: return "JoinHandle";
         case TypeKind::Json: return "Json";
         case TypeKind::Dyn: return "dyn " + (t->tdef ? t->tdef->name : std::string("<trait>"));
+        case TypeKind::Projection: {
+            std::string b = t->base ? typeToString(t->base) : std::string("<unknown>");
+            return b + "::" + t->assoc_name;
+        }
         case TypeKind::Channel: return "Channel" + typeArgsToString(t->args);
         case TypeKind::Iterator: return "Iterator" + typeArgsToString(t->args);
         case TypeKind::Array: return "Array" + typeArgsToString(t->args);
@@ -254,6 +275,12 @@ TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, T
             std::vector<TypePtr> ps;
             for (auto& a : t->args) ps.push_back(substituteType(a, subst));
             return makeFunctionType(ps, substituteType(t->ret, subst));
+        }
+        case TypeKind::Projection: {
+            TypePtr base = substituteType(t->base, subst);
+            if (base == t->base) return t;
+            return makeProjectionType(base, t->tdef, t->assoc_name, t->assoc_index,
+                                      t->bounds, t->loc);
         }
         default:
             return t;
