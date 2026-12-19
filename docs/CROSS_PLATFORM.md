@@ -31,6 +31,8 @@
 
 > host 支持：当前 Linux ARM64（开发机）与 Linux x86-64（交叉编译）；Windows x86-64 作为 host 在自举或编译器移植后提供（Tier 1 交叉编译不依赖 Windows host）。macOS host 1.x。
 
+**图形/窗口/音频后端（应用与游戏 profile，见 [1.0_PLAN.md](1.0_PLAN.md) §11）**：所有目标都提供**无头软件帧缓冲**（不依赖显示设备/音频设备，用于 CI 与 SSH）；有显示时：Linux ARM64/x86-64 用 X11（经现有 FFI 调系统 `libX11`，可选 SDL2）与 ALSA（FFI `libasound`），Windows x86-64 用 User32/GDI32/WinMM（系统 DLL）；UEFI 用 GOP 帧缓冲+键盘协议（1.0 L1 可选）；裸机/内核原型用串口（无图形）。Wayland 原生、自研 X11 协议客户端、SDL2 内建后端属 1.x。
+
 ## 3. 编译器与目标抽象
 
 - **前端目标无关**：词法/语法/AST/sema/类型/单态化/模式矩阵不感知目标；所有平台差异在代码生成与运行时选择处集中。
@@ -104,6 +106,23 @@
 - **panic/退出**：Linux `write(2, ...)` + `exit_group(101)`；Windows `WriteFile(GetStdHandle(STD_ERROR_HANDLE))` + `ExitProcess(101)`；裸机 `halt`（或 handler）。
 - **test 模式**：Linux 用 worker 线程捕获 panic；Windows 用 `CreateThread` + TLS 状态 + 线程退出码/panic 标志，输出格式与 Linux 一致。
 
+### 5.3 图形、窗口、输入与音频（应用/游戏 profile）
+
+定位：让 H 能写 2D 小游戏与简单桌面应用（[1.0_PLAN.md](1.0_PLAN.md) §11）；**不引入第三方引擎/渲染库**；图形/音频通过 OS API（Windows）或 FFI 系统库（Linux X11/ALSA）使用；无头后端始终可用。
+
+| 层 | 设计 |
+|---|---|
+| `gfx` 抽象 | `Window`（标题/尺寸/关闭/缩放）、`Canvas`（RGBA8888 软件帧缓冲：clear/fill/draw_rect/draw_line/draw_pixel/blit/draw_text/present）、`Image`（PNG/BMP 解码 + 子矩形 blit + alpha 混合）、`Font`（内置 8x8/8x16 ASCII 位图字体）、`Input`（键盘按下/抬起/边沿、鼠标位置/按键/滚轮、`poll()`）、`Audio`（PCM16 WAV/波形播放） |
+| Linux（ARM64/x86-64） | **X11 后端**：经现有 FFI 链接系统 `libX11`（`XOpenDisplay`/`XCreateSimpleWindow`/`XMapWindow`/`XStoreName`/`XNextEvent`/`XPutImage`/`XLookupString` 等）；窗口事件/键盘鼠标/关闭映射到 `Input`；呈现用 `XPutImage`（或 MIT-SHM 优化 1.x）；**ALSA 音频**经 FFI `libasound`（`snd_pcm_open/writei` 等）；`--link X11`/`--link asound` 由 FFI 的 `--link`/DSO 校验机制解析（系统库）；X11 不可用/无 DISPLAY 时无头模式不报错（显式 `--headless` 或自动回退）；可选 SDL2 后端 1.x；自研 X11 wire 协议/Wayland 1.x |
+| Windows x86-64 | **User32**：`RegisterClassExW`/`CreateWindowExW`/`ShowWindow`/`UpdateWindow`/`PeekMessageW`/`DispatchMessageW`/`DefWindowProcW`/`PostQuitMessage`/`GetAsyncKeyState`/`GetCursorPos`/`SetCapture`；**GDI32**：`CreateDIBSection`/`SelectObject`/`BitBlt`/`StretchDIBits`（软件 RGBA 帧缓冲 → 窗口）；**WinMM**：`waveOutOpen/PrepareHeader/Write/UnprepareHeader/Close`（PCM 播放）；`WndProc` 是 Win64 ABI 回调，需回调适配器（与 FFI 回调共用 §4 机制）；全部为系统 DLL 导入，无第三方依赖 |
+| 无头（所有目标） | 纯软件 Canvas + 脚本输入文件（`.input`）+ 帧截图（PNG/BMP/PPM）或像素哈希；不创建窗口/不初始化音频（音频 no-op）；CI、SSH、服务器与 QEMU 可用；软件光栅化结果跨平台确定性一致 |
+| 资源与格式 | PNG 解码（自包含 zlib inflate + 过滤；调色板/灰度/alpha 支持；交错可选）、BMP 解码（24/32 位）、PNG 编码（截图，含 zlib store/deflate）、WAV 解码（PCM16）；尺寸/像素数/内存上限（如单图 8192×8192、总像素/字节预算）与损坏输入清晰错误；JPEG/WebP/TTF 1.x |
+| 计时/循环 | `monotonic_ms`/`sleep` + 帧计时；固定步长/可变步长示例；`present()` 节流；vsync 1.x；无头模式按帧脚本推进（确定性） |
+| 测试 | 无头：脚本输入 + 指定帧 PNG/BMP/像素哈希 golden（ARM64 Linux、x86-64 Linux、Windows 一致）；资源解码边界/上限；真实窗口/键盘/音频在 Linux 与 Windows **交互桌面**手动验证并记录；Windows SSH（Session 0）只验无头渲染/逻辑，不验窗口显示与音频 |
+| 性能 | 软件 blit 优化（逐行 memcpy/32 位写、裁剪、无 alpha 快路径）；小游戏目标 60fps（640×480/1280×720 视机器）；独立 `tests/games`/`benchmarks` 计时，不与 C++ 数值基准混排 |
+
+边界：不追求 GPU 加速、3D、完整 GUI 工具包；图形 API 属标准库（`std::gfx` 等），保留全局内建兼容风格；X11/ALSA 依赖仅在有显示/音频需求时链接；后端本身仍不依赖外部工具链。
+
 ## 6. SSH→Windows 真机验证（重点设计）
 
 ### 6.1 目标与非目标
@@ -119,7 +138,8 @@
 - 不做 Wine/VM 作为验收替代（Wine 仅可快速冒烟，且不等于真实 Windows）；
 - 不实现 SSH 协议栈（使用系统 OpenSSH 客户端 `ssh`/`scp`）；
 - 不在远端安装编译器/工具链（编译在本地完成，只上传产物）；
-- 不做 Windows GUI/服务安装/自动升级；不修改系统全局配置（仅用户临时目录）。
+- 不做 Windows GUI/服务安装/自动升级；不修改系统全局配置（仅用户临时目录）；
+- **不通过 SSH 验证真实窗口显示与音频输出**：Windows OpenSSH 服务运行在会话 0（Session 0 隔离），GUI 窗口不显示在交互桌面、音频设备可能不可用；远程套件只验证无头渲染/资源解码/游戏逻辑；真实窗口/输入/音频在交互桌面手动验证（见 §5.3、§6.11）。
 
 ### 6.2 前提与配置
 
@@ -304,13 +324,15 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 | **W2** | 线程（CreateThread/TLS）、`spawn`/`JoinHandle`、`Channel`（无界/有界）、同步（CriticalSection/ConditionVariable）、test 模式（worker panic 捕获）、`JoinHandle` 语义 | 远程线程/channel/test 夹具；stability |
 | **W3** | TCP/Winsock（connect/listen/accept/读写/close/DNS via getaddrinfo）、`exec`（CreateProcessW + 管道）、JSON/Map 等语言运行时 | 远程网络（回环）/exec/JSON 夹具；跨目标审计 |
 | **W4** | FFI（`--link` DLL/LoadLibraryW/GetProcAddress、Win64 ABI、回调）、调试符号/栈回溯（可选）、性能优化、PE64 安全/兼容细节 | 远程 FFI/回调夹具；性能对比；0.9 加固 |
+| **W5（0.8–0.9）** | 图形/窗口/输入/音频：User32/GDI32（DIB/StretchDIBits）+ WinMM（waveOut）、WndProc 回调适配、GetAsyncKeyState/消息循环、无头帧缓冲/PNG 截图 | 无头渲染与输入脚本跨平台像素一致；真实窗口/音频在交互桌面手动验证并记录（不经 SSH 验收） |
 
 ### 7.4 平台差异测试策略
 
 - 纯语言/标准库语义夹具：三平台（ARM64 Linux、x86-64 Linux、x86-64 Windows）输出一致，用同一 `.out/.exit/.err`。
 - 平台内建夹具（`args`/路径/环境/`exec`/时间/网络/文件权限）：提供 `.win.out`/`.win.exit`/`.win.err` 覆盖（或平台条件跳过并记录原因）；Linux golden 不变。
 - 运行器/审计：`tests/x64/run_x64_tests.py` 本地/qemu 保持；`remote_run.py` 远程 Windows/Linux x86-64；跨目标审计远程模式；PE64 结构测试始终本地可跑。
-- 覆盖率目标：1.0 时 Windows 远程套件至少覆盖全部 x64 正向/panic 夹具 + 平台内建 + 线程/网络/FFI；失败项必须记录原因/修复计划。
+- 游戏/图形夹具：无头模式（脚本输入 + PNG/BMP/像素哈希）在本地与 SSH 远程均验证；真实窗口/键盘/音频在交互桌面手动验证并记录（SSH 只验无头部分）。
+- 覆盖率目标：1.0 时 Windows 远程套件至少覆盖全部 x64 正向/panic 夹具 + 平台内建 + 线程/网络/FFI + 游戏无头测试；失败项必须记录原因/修复计划。
 
 ## 8. 测试与验证矩阵
 
@@ -321,6 +343,8 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 | Linux x86-64（真实主机，SSH/直连） | x64 真机 ABI/运行时 | 远程套件（R1/R2）、跨目标审计、性能 | 发布前/定时 |
 | Windows x86-64（真实主机，SSH） | Win64 ABI/PE64/kernel32/Winsock/线程/FFI | R1–R4 远程套件、PE 结构、平台差异覆盖 | 发布前/定时/CI |
 | QEMU ARM64 EL1 / x86-64 PC（OVMF/裸机） | 系统编程/内核原型 | 启动/串口/异常/页表/定时器/调度/IPC 测试 | 0.7–0.9 里程碑 |
+| 无头图形/游戏（本地与远程 SSH，三平台） | 2D 画布/输入/PNG/BMP/WAV/像素 golden | `tests/games`（无头帧/像素哈希/资源边界）、远程套件 | 每次提交（本地）/发布前（远程） |
+| 真实窗口/输入/音频（Linux、Windows 交互桌面） | X11/ALSA、User32/GDI32/WinMM | 手动清单 + 截屏/录屏记录（非 CI 自动） | 里程碑/发布前 |
 | PE64 结构自测（本地） | 对象格式/导入/重定位 | `tests/tools/pe64_selftest.*` | 每次提交/本地 |
 
 原则：本地默认测试不联网；远程矩阵显式启用；每次发布报告需列明“已验证平台/未验证项”。
@@ -331,8 +355,8 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 |---|---|
 | **C0（0.6）** | Windows x86-64 W0–W2 + R0–R2：hello/args/io/file/time/panic/exit/线程/test 模式在真机通过；PE64 结构自测；`remote_run.py` 可用；Linux/ARM64 不回归 |
 | **C1（0.7）** | freestanding 目标 + UEFI hello/串口（QEMU OVMF/virt）+ 系统编程 profile 基础；`remote_run.py` 支持 Linux x86-64 真机；文档 |
-| **C2（0.8–0.9）** | Windows W3–W4（网络/exec/JSON/FFI DLL/线程）远程通过；内核原型（§4.3）QEMU 演示；三平台真机矩阵；CI 可选远程任务；性能对比 |
-| **C3（1.0）** | [1.0_PLAN.md](1.0_PLAN.md) §8 退出标准全部满足；Tier 分级与限制公开；未实机验证项为零（Tier 1） |
+| **C2（0.8–0.9）** | Windows W3–W5（网络/exec/JSON/FFI DLL/线程/图形音频）与无头游戏测试远程通过；X11/ALSA 与 User32/GDI32/WinMM 真实窗口/音频在交互桌面手动验证并记录；内核原型（§4.3）QEMU 演示；三平台真机矩阵；CI 可选远程任务；性能对比 |
+| **C3（1.0）** | [1.0_PLAN.md](1.0_PLAN.md) §8 退出标准全部满足（含 §11 应用/游戏 profile）；Tier 分级与限制公开；未实机验证项为零（Tier 1） |
 
 ## 10. 风险与开放问题
 
@@ -342,6 +366,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 - **路径/编码/控制台差异**：文件协议 + UTF-16 API 转换 + 字节级 golden；平台差异覆盖文件。
 - **网络/DNS 行为差异**：Windows `getaddrinfo` vs Linux 自研 DNS；回环测试优先；差异文档化。
 - **内核原型范围**：1.0 仅原型（QEMU），完整 OS/驱动/用户态属 1.x+；不要承诺超出能力。
+- **游戏/图形依赖与远程验证**：Linux 依赖 X11/ALSA（系统库，经 FFI）；Windows 依赖 User32/GDI32/WinMM（系统 DLL）；CI/SSH 用无头渲染；真实窗口/音频在交互桌面手动验证并记录；Wayland/3D/引擎 1.x；软件渲染性能用独立基准约束。
 - **自举/Windows host**：Windows 作为编译器 host 需自举或移植（1.x）；1.0 的 Windows 支持为交叉编译 + 真机运行。
 - **维护成本**：三平台 + 两个架构 + 系统 profile 需要测试自动化与分层范围；按 [1.0_PLAN.md](1.0_PLAN.md) L0 清单控制范围。
 

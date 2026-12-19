@@ -154,17 +154,18 @@
 
 ---
 
-## 未来 1.0 — 语言、系统编程与跨平台完善（长期）
+## 未来 1.0 — 语言、系统编程、应用/游戏与跨平台完善（长期）
 
 > 范围与退出标准以 [1.0_PLAN.md](1.0_PLAN.md) 为准；跨平台与真机验证设计见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)。当前仍处 `0.x` 预开发，1.0 是完成度标准而非日期承诺。
 
 - **语言与类型系统（1.0 L0）**：`dyn Trait`（对象安全规则/vtable）、关联类型、泛型 trait 方法、`impl Trait`、迭代器协议（`Iterator`/`IntoIterator` + 适配器）、递归类型/`Box<T>`、range 与 struct 模式、运算符重载（L1）、同步原语（Mutex/RwLock/Condvar/Once/原子/屏障）、`async`/`await` + 显式 executor（L1）
 - **系统编程 profile（1.0 新增）**：`unsafe` 块、裸指针、`volatile`、`repr(C)`/packed/对齐、原子与屏障、调用约定与链接期 extern 符号、内联汇编/naked/中断入口（L1）、`no_std` 风格 core、panic handler/自定义分配器/早期控制台钩子、自定义入口与段/加载地址、freestanding 目标（`x86_64-none`/`aarch64-none`）、UEFI PE32+ 应用、flat/ELF/PE64 输出；QEMU 内核原型（boot→异常/中断→页表→定时器→调度→IPC→串口，L1）
 - **标准库**：`Set`、Map 哈希/性能、同步原语、正则/HTTP/日期时间/压缩/日志（按优先级；1.0 L1）；TLS/密码学仅受审计库绑定（1.x）；JSON/文件/进程/网络/线程全平台对齐
+- **应用与游戏开发 profile（1.0 新增，用户确认）**：窗口/键鼠输入、2D 软件画布/精灵/位图字体、PNG/BMP/WAV 资源与 PNG 截图、音频基础、游戏循环、无头渲染测试；Linux X11/ALSA（FFI 系统库）、Windows User32/GDI32/WinMM（系统 DLL）、所有目标无头帧缓冲；示例小游戏（贪吃蛇/俄罗斯方块/乒乓球）三平台运行；3D/引擎/着色器/物理/主机与移动游戏平台属 1.x；详见 [1.0_PLAN.md](1.0_PLAN.md) §11 与 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §5.3
 - **工具链**：调试信息（DWARF）/gdb/lldb、LSP 完整（模式绑定/成员补全/跨文件重命名）、文档生成/覆盖率/可复现构建（评估）、远程执行/测试（`--remote`、`remote_run.py`）
-- **平台**：Linux ARM64（Tier 1，已完成）、Linux x86-64（Tier 1，1.0 完整 + 真机）、**Windows x86-64（Tier 1，PE64：Win64 ABI/GS/kernel32/Winsock/线程/FFI DLL + SSH 真机验证）**；UEFI/裸机内核原型（Tier 2，1.0 L1）；Windows ARM64/macOS/WASM 属 1.x
+- **平台**：Linux ARM64（Tier 1，已完成）、Linux x86-64（Tier 1，1.0 完整 + 真机）、**Windows x86-64（Tier 1，PE64：Win64 ABI/GS/kernel32/Winsock/线程/FFI DLL/User32+GDI32+WinMM 图形音频 + SSH 真机验证）**；UEFI/裸机内核原型（Tier 2，1.0 L1）；Windows ARM64/macOS/WASM 属 1.x
 - **自举（决策门）**：若要求“纯自研全链路”，用 H 重写编译器（C++ 编译器仅作 bootstrap，两阶段自举验证）必须作为 1.0 前置；否则属 1.x。见 [1.0_PLAN.md](1.0_PLAN.md) §7
-- **验证矩阵**：三平台真机（Linux ARM64、Linux x86-64、Windows x86-64 SSH）+ QEMU 内核原型；发布门禁包含全量测试/golden 审计/跨目标审计/sanitizer/fuzz/稳定性/性能不回归
+- **验证矩阵**：三平台真机（Linux ARM64、Linux x86-64、Windows x86-64 SSH）+ QEMU 内核原型 + 游戏无头像素 golden（三平台）+ 真实窗口/音频在交互桌面手动验证；发布门禁包含全量测试/golden 审计/跨目标审计/sanitizer/fuzz/稳定性/性能不回归
 
 ---
 

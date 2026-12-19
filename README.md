@@ -80,7 +80,7 @@ cd myapp
 
 尚未实现/限制见第 8 节与 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-**1.0 规划**：1.0 范围已扩展为“与主流语言对齐的编程能力 + 系统编程 profile + 跨平台真机验证”。规划与设计见 [docs/1.0_PLAN.md](docs/1.0_PLAN.md) 与 [docs/CROSS_PLATFORM.md](docs/CROSS_PLATFORM.md)（含 Windows x86-64 PE64 与 **SSH→Windows 真机验证**、Linux x86-64 真机、UEFI/内核原型）；当前仍为 0.x 预开发，不提前发布 1.0。
+**1.0 规划**：1.0 范围已扩展为“与主流语言对齐的编程能力 + 系统编程 profile + 应用/游戏开发 + 跨平台真机验证”。规划与设计见 [docs/1.0_PLAN.md](docs/1.0_PLAN.md) 与 [docs/CROSS_PLATFORM.md](docs/CROSS_PLATFORM.md)（含 **应用/游戏 profile**：窗口/2D 画布/输入/PNG+BMP+WAV/位图字体/音频/示例小游戏与无头渲染测试；Windows x86-64 PE64 与 **SSH→Windows 真机验证**；Linux x86-64 真机；UEFI/内核原型）；当前仍为 0.x 预开发，不提前发布 1.0。
 
 ---
 
@@ -658,8 +658,8 @@ hydrogen/
 - [稳定性说明与验证结果](docs/STABILITY.md)
 - [冻结 golden 回归审计报告](tests/native_diff_report.md)
 - [x86-64 编码器说明与移植指南](tests/tools/x64_notes.md)
-- [1.0 范围规划（能力对齐、系统编程、里程碑）](docs/1.0_PLAN.md)
-- [跨平台设计与 SSH→Windows 真机验证](docs/CROSS_PLATFORM.md)
+- [1.0 范围规划（能力对齐、系统编程、应用/游戏、里程碑）](docs/1.0_PLAN.md)
+- [跨平台设计（Windows/图形音频后端）与 SSH→Windows 真机验证](docs/CROSS_PLATFORM.md)
 - [Windows PE64 写入器设计](docs/PE64_DESIGN.md)
 - 运行时模块说明与自测：`tests/tools/rt_{str,float,map,io,json,math,net}_test.cpp`、`x64_selftest.cpp`
 
