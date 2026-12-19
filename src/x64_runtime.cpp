@@ -1701,9 +1701,182 @@ void emitX64MapRuntime(Asm& a, X64RuntimeData& data) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Windows (Win64 ABI) OS boundary helpers.
+//
+// H-to-H calls keep the H convention (integer/pointer arguments in RDI, RSI,
+// RDX, RCX, R8, R9; RSP%16==0 before a call; RBX/RBP/R12-R15 preserved).
+// Only the calls into kernel32 follow the Win64 ABI: integer/pointer
+// arguments in RCX, RDX, R8, R9, 32 bytes of shadow space at [rsp..rsp+0x1f],
+// and RSP%16==0 at the call.  Runtime functions are entered with RSP%16==8
+// (the H caller's `call` pushed the return address), so a non-leaf helper
+// subtracts 0x28 (or pushes one callee-saved register and subtracts 0x20) to
+// restore 16-byte alignment and reserve the shadow space.
+// ---------------------------------------------------------------------------
+
+// h_rt_write(fd=RDI, buf=RSI, len=RDX) -> RAX.  fd 1/2 map to
+// GetStdHandle(STD_OUTPUT_HANDLE=-11 / STD_ERROR_HANDLE=-12); the buffer is
+// written with WriteFile in a loop until every byte was written.  Returns 0
+// on success (or for len <= 0) and -1 on any error (unsupported fd, invalid
+// handle, failed WriteFile, or a write that made no progress).  Only
+// caller-saved H registers plus RBX (saved/restored) are touched; RDI/RSI
+// are caller-saved in the H ABI and callee-saved in Win64, so they hold the
+// handle and buffer across API calls.
+void emitX64WinWrite(Asm& a) {
+    a.bind("h_rt_write");
+    std::string fdOut = a.newLabel("wr_fdout");
+    std::string fdErr = a.newLabel("wr_fderr");
+    std::string getHandle = a.newLabel("wr_gethandle");
+    std::string loop = a.newLabel("wr_loop");
+    std::string epilogue = a.newLabel("wr_epi");
+    std::string errRet = a.newLabel("wr_err");
+    std::string zero = a.newLabel("wr_zero");
+    a.test(RDX, RDX);
+    a.jcc(LE, zero);
+    // Entry RSP%16==8.  push rbx -> 0; sub 0x30 -> 0.  Stack layout:
+    //   [rsp+0x00..0x1f] 32-byte shadow space for the callee
+    //   [rsp+0x20]       5th argument slot (lpOverlapped = NULL)
+    //   [rsp+0x28]       4th argument out slot (lpNumberOfBytesWritten, DWORD)
+    a.push(RBX);
+    a.subImm(RSP, 0x30);
+    a.mov(RBX, RDX);  // remaining
+    a.cmpImm(RDI, 1);
+    a.jcc(E, fdOut);
+    a.cmpImm(RDI, 2);
+    a.jcc(E, fdErr);
+    a.movImm(RAX, -1);  // unsupported fd: negative error, like EBADF
+    a.jmp(epilogue);
+    a.bind(fdOut);
+    a.mov32Imm(RCX, 0xFFFFFFF5u);  // (DWORD)-11 = STD_OUTPUT_HANDLE
+    a.jmp(getHandle);
+    a.bind(fdErr);
+    a.mov32Imm(RCX, 0xFFFFFFF4u);  // (DWORD)-12 = STD_ERROR_HANDLE
+    a.bind(getHandle);
+    a.call("__imp_GetStdHandle");
+    a.cmpImm(RAX, -1);  // INVALID_HANDLE_VALUE
+    a.jcc(E, errRet);
+    a.test(RAX, RAX);
+    a.jcc(E, errRet);
+    a.mov(RDI, RAX);  // handle: Win64 callee-saved, survives the calls below
+    a.movImm(RAX, 0);
+    a.mov(Mem::at(RSP, 0x20), RAX);  // lpOverlapped = NULL
+    a.mov(Mem::at(RSP, 0x28), RAX);  // zero the written DWORD (+ high half)
+    a.bind(loop);
+    a.mov(RCX, RDI);
+    a.mov(RDX, RSI);
+    a.mov(R8, RBX);
+    a.lea(R9, Mem::at(RSP, 0x28));
+    a.call("__imp_WriteFile");
+    a.mov32(RAX, RAX);  // BOOL is returned in EAX; zero-extend
+    a.test(RAX, RAX);
+    a.jcc(E, errRet);
+    a.mov(RAX, Mem::at(RSP, 0x28));  // lpNumberOfBytesWritten (low DWORD)
+    a.test(RAX, RAX);
+    a.jcc(LE, errRet);  // no progress
+    a.add(RSI, RAX);
+    a.sub(RBX, RAX);
+    a.test(RBX, RBX);
+    a.jcc(G, loop);
+    a.movImm(RAX, 0);
+    a.jmp(epilogue);
+    a.bind(errRet);
+    a.movImm(RAX, -1);
+    a.bind(epilogue);
+    a.addImm(RSP, 0x30);
+    a.pop(RBX);
+    a.ret();
+    a.bind(zero);
+    a.movImm(RAX, 0);
+    a.ret();
+}
+
+// h_rt_exit(code=RDI): ExitProcess(code), does not return.
+void emitX64WinExit(Asm& a) {
+    a.bind("h_rt_exit");
+    // Entry RSP%16==8; sub 0x28 -> RSP%16==0 with 32 bytes of shadow space.
+    a.subImm(RSP, 0x28);
+    a.mov32(RCX, RDI);  // ExitProcess(uExitCode = code)
+    a.call("__imp_ExitProcess");
+    a.ud2();  // ExitProcess does not return
+}
+
+// h_rt_alloc(size=RDI) -> RAX: 16-byte aligned bump allocator backed by
+// VirtualAlloc.  Same block layout and OOM semantics as the Linux version:
+// 16-byte header with the total size at [ret-8], size limit and overflow
+// checks, OOM (including a failed VirtualAlloc) panics with "out of memory".
+void emitX64WinAlloc(Asm& a, X64RuntimeData& data) {
+    a.bind("h_rt_alloc");
+    std::string have = a.newLabel("alloc_have");
+    std::string lenOk = a.newLabel("alloc_lenok");
+    std::string lenOk2 = a.newLabel("alloc_lenok2");
+    std::string oom = a.newLabel("alloc_oom");
+    std::string oomSaved = a.newLabel("alloc_oomsaved");
+    a.movImm(RAX, kAllocSizeLimit);
+    a.cmp(RDI, RAX);
+    a.jcc(A, oom);  // unsigned: negative or huge size
+    // total = (size + 16-byte header + 15) & ~15; always >= 16
+    a.addImm(RDI, 31);
+    a.andImm(RDI, -16);
+    a.mov(R8, RDI);  // total
+    a.movSymbol(R9, "h_heap_ptr");
+    a.movSymbol(R10, "h_heap_end");
+    a.mov(RAX, R9);
+    a.add(RAX, R8);
+    a.cmp(RAX, R9);
+    a.jcc(B, oom);  // wrapped
+    a.cmp(RAX, R10);
+    a.jcc(BE, have);
+    // Expand: VirtualAlloc(NULL, max(total, 16 MiB),
+    //                      MEM_COMMIT|MEM_RESERVE (0x3000), PAGE_READWRITE (4)).
+    // Entry RSP%16==8; push rbx -> 0; sub 0x20 -> 0 (32-byte shadow space).
+    a.push(RBX);
+    a.subImm(RSP, 0x20);
+    a.mov(RBX, R8);  // total (RBX is H callee-saved; restored below)
+    a.mov(RDX, RBX);
+    a.movImm(RAX, kMmapThreshold);
+    a.cmp(RDX, RAX);
+    a.jcc(AE, lenOk);
+    a.mov(RDX, RAX);
+    a.bind(lenOk);
+    a.movImm(RCX, 0);      // lpAddress = NULL
+    a.movImm(R8, 0x3000);  // MEM_COMMIT | MEM_RESERVE
+    a.movImm(R9, 4);       // PAGE_READWRITE
+    a.call("__imp_VirtualAlloc");
+    a.test(RAX, RAX);
+    a.jcc(E, oomSaved);
+    a.mov(R9, RAX);  // chunk base
+    // region length = max(total, 16 MiB), recomputed now that RAX holds base
+    a.mov(RDX, RBX);
+    a.movImm(RCX, kMmapThreshold);
+    a.cmp(RDX, RCX);
+    a.jcc(AE, lenOk2);
+    a.mov(RDX, RCX);
+    a.bind(lenOk2);
+    a.mov(R10, R9);
+    a.add(R10, RDX);  // end = base + region length
+    a.movSymbolStore("h_heap_end", R10);
+    a.mov(R8, RBX);  // total
+    a.add(RAX, R8);  // new = base + total
+    a.addImm(RSP, 0x20);
+    a.pop(RBX);
+    a.jmp(have);
+    a.bind(oomSaved);
+    a.addImm(RSP, 0x20);
+    a.pop(RBX);
+    a.jmp(oom);
+    a.bind(have);
+    a.movSymbolStore("h_heap_ptr", RAX);  // bump top
+    a.mov(Mem::at(R9, 8), R8);            // chunk header: total at [chunk+8]
+    a.lea(RAX, Mem::at(R9, 16));          // return chunk+16 (16-byte aligned)
+    a.ret();
+    a.bind(oom);
+    loadStrChars(a, RDI, data.msgOom);
+    a.jmp("h_rt_panic");
+}
+
 }  // namespace
 
-void emitX64Runtime(Asm& a, X64RuntimeData& data) {
+void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
     // ------------------------------------------------------------------
     // Static data and globals
     // ------------------------------------------------------------------
@@ -1744,6 +1917,12 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
     a.addGlobal("h_argc", 0);
     a.addGlobal("h_argv", 0);
 
+    // The Windows target swaps only the OS boundary of write/exit/alloc for
+    // Win64-ABI kernel32 calls; every other helper below is shared unchanged.
+    if (target == X64Target::Windows) {
+        emitX64WinWrite(a);
+        emitX64WinExit(a);
+    } else {
     // ------------------------------------------------------------------
     // h_rt_write(fd=RDI, buf=RSI, len=RDX) -> RAX
     // Writes the whole buffer, retrying partial writes and EINTR. Returns 0
@@ -1789,6 +1968,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
         a.movImm(RAX, 231);  // exit_group
         a.syscall();
         a.ud2();
+    }
     }
 
     // ------------------------------------------------------------------
@@ -1839,6 +2019,9 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
         a.jmp("h_rt_panic");
     }
 
+    if (target == X64Target::Windows) {
+        emitX64WinAlloc(a, data);
+    } else {
     // ------------------------------------------------------------------
     // h_rt_alloc(size=RDI) -> RAX: 16-byte aligned bump allocator backed by
     // anonymous mmap. 16-byte block header; total size at [ret-8]; OOM (or a
@@ -1897,6 +2080,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
         a.bind(oom);
         loadStrChars(a, RDI, data.msgOom);
         a.jmp("h_rt_panic");
+    }
     }
 
     // ------------------------------------------------------------------
@@ -7032,7 +7216,24 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
     emitX64MapRuntime(a, data);
 }
 
-void emitX64Start(Asm& a) {
+void emitX64Start(Asm& a, X64Target target) {
+    if (target == X64Target::Windows) {
+        // PE entry point.  The Windows loader calls the entry point like a
+        // function: RSP%16==8 on entry.  `and rsp, -16` aligns it to 0 so the
+        // H call to h_main sees the expected RSP%16==0 while h_main itself
+        // enters with RSP%16==8 (and its prologue/calls follow the H ABI).
+        // After h_main returns, RSP%16==0 again; sub 0x20 reserves the 32-byte
+        // Win64 shadow space without changing the alignment, then ExitProcess
+        // receives h_main's Int result as the process exit code.
+        a.bind("h_entry");
+        a.andImm(RSP, -16);
+        a.call("h_main");
+        a.subImm(RSP, 0x20);
+        a.mov32(RCX, RAX);
+        a.call("__imp_ExitProcess");
+        a.ud2();
+        return;
+    }
     a.bind("_start");
     // Linux x86-64 process entry: [RSP] = argc, RSP+8 = argv. Capture them in
     // globals for args() before normalising RSP; the ELF ABI guarantees RSP is

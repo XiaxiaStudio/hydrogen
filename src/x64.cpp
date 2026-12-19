@@ -360,6 +360,12 @@ void Asm::mov32Imm(int dst, uint32_t value) {
 void Asm::movAbs(int dst, const std::string& symbol) {
     checkGpr(dst, "movAbs");
     if (symbol.empty()) badArg("movAbs() requires a non-empty symbol");
+    if (ripRelativeAbs_) {
+        // PE64/Windows target: load the address position-independently with
+        // `lea dst, [rip + symbol]` so the image needs no DIR64 relocations.
+        lea(dst, Mem::ripSym(symbol));
+        return;
+    }
     emitU8(dst >= 8 ? 0x49 : 0x48);  // REX.W (+REX.B)
     emitU8(static_cast<uint8_t>(0xB8 + (dst & 7)));
     const size_t at = code.size();

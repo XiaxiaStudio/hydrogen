@@ -31,7 +31,7 @@ struct BuildOptions {
     bool release = false;  // accepted for CLI compatibility; native output is always optimized
     bool debug = false;
     std::string output;
-    int target = 0;  // 0=auto/host, 1=aarch64-linux, 2=x86_64-linux (see Target below)
+    int target = 0;  // 0=auto/host, 1=aarch64-linux, 2=x86_64-linux, 3=x86_64-windows (see Target below)
     std::vector<std::string> includes;
     std::vector<std::string> libs;
     std::vector<std::string> ffiAbi;          // --ffi-abi name=kind overrides (native FFI)
@@ -43,7 +43,12 @@ struct BuildOptions {
 // Native code-generation target selected with --target. Auto/host resolves to
 // the host architecture (x86-64 hosts default to x86_64-linux, ARM64 hosts to
 // aarch64-linux) so existing ARM64 behaviour is unchanged.
-enum TargetValue { kTargetAuto = 0, kTargetAarch64 = 1, kTargetX86_64 = 2 };
+enum TargetValue {
+    kTargetAuto = 0,
+    kTargetAarch64 = 1,
+    kTargetX86_64 = 2,
+    kTargetX86_64Windows = 3,
+};
 
 bool hostIsX86_64() {
 #if defined(__x86_64__)
@@ -56,6 +61,7 @@ bool hostIsX86_64() {
 TargetValue resolveTarget(int t) {
     if (t == kTargetAarch64) return kTargetAarch64;
     if (t == kTargetX86_64) return kTargetX86_64;
+    if (t == kTargetX86_64Windows) return kTargetX86_64Windows;
     return hostIsX86_64() ? kTargetX86_64 : kTargetAarch64;
 }
 
@@ -63,9 +69,12 @@ int parseTargetValue(const std::string& v) {
     if (v == "auto" || v == "host") return kTargetAuto;
     if (v == "aarch64" || v == "arm64" || v == "aarch64-linux") return kTargetAarch64;
     if (v == "x86_64" || v == "x86-64" || v == "x64" || v == "x86_64-linux") return kTargetX86_64;
+    if (v == "x86_64-windows" || v == "x86-64-windows" || v == "x64-windows" || v == "win64")
+        return kTargetX86_64Windows;
     throw std::runtime_error(
         "unknown target '" + v +
-        "' (expected auto, host, aarch64, arm64, aarch64-linux, x86_64, x86-64, x64, or x86_64-linux)");
+        "' (expected auto, host, aarch64, arm64, aarch64-linux, x86_64, x86-64, x64, x86_64-linux, "
+        "x86_64-windows, x86-64-windows, x64-windows, or win64)");
 }
 
 void applyProjectOptions(const Project& p, BuildOptions& opts) {
@@ -190,18 +199,22 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
     loadFile(input, prog, loaded, searchPaths);
     Sema sema(prog);
     SemaResult result = sema.run();
-    if (target == kTargetX86_64) {
+    if (target == kTargetX86_64 || target == kTargetX86_64Windows) {
         // FFI flags are irrelevant to the x64 MVP backend (programs declaring
         // extern functions are rejected by the code generator itself).
         (void)includes;
         (void)libs;
         (void)ffiAbi;
         (void)ffiSearchPaths;
+        const bool windows = target == kTargetX86_64Windows;
         if (testMode) {
-            throw NativeUnsupported(SourceLoc{}, "test mode is not supported by the x64 backend yet");
+            throw NativeUnsupported(SourceLoc{}, windows
+                                                      ? "test mode is not supported by the x86_64-windows target yet"
+                                                      : "test mode is not supported by the x64 backend yet");
         }
         X64Codegen xg(prog, result);
-        return xg.generate(false);
+        return xg.generate(false,
+                           windows ? x64::X64Target::Windows : x64::X64Target::Linux);
     }
     NativeFfiOptions ffi;
     ffi.includes = includes;
@@ -245,6 +258,12 @@ void writeBinaryFile(const fs::path& path, const std::vector<uint8_t>& bytes) {
 // Returns a human-readable reason when the resolved target cannot be run on
 // this host with the current environment, or an empty string when it can.
 std::string runTargetProblem(TargetValue target) {
+    if (target == kTargetX86_64Windows) {
+        return "cannot run an x86_64-windows PE executable on this host: build it with "
+               "'hydrogen build --target=x86_64-windows -o prog.exe' and run it on Windows "
+               "(for example via tests/tools/remote_run.py --host <win> --platform windows "
+               "--target x86_64-windows --fixture FILE)";
+    }
     if (target == kTargetX86_64 && !hostIsX86_64()) {
         const char* q = std::getenv("HYDROGEN_QEMU");
         if (!q || !*q) {
@@ -367,7 +386,9 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
     } catch (const NativeUnsupported& e) {
         SourceLoc loc = e.loc;
         if (loc.file.empty()) loc.file = "<native>";
-        std::string prefix = target == kTargetX86_64 ? "x64 backend: " : "native backend: ";
+        std::string prefix = (target == kTargetX86_64 || target == kTargetX86_64Windows)
+                                 ? "x64 backend: "
+                                 : "native backend: ";
         std::cerr << formatDiagnostic(CompileError{
             loc, prefix + e.what()});
         br.status = 1;
@@ -378,10 +399,10 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 void printUsage(std::ostream& os) {
     os << "Hydrogen (H) 0.5.0-dev — a lightweight compiled language (pre-development)\n\n"
        << "Usage:\n"
-       << "  hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux] [--backend native] [--include hdr] [--link lib] [-- program-args...]\n"
-       << "  hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux] [--backend native] [--include hdr] [--link lib]\n"
+       << "  hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib] [-- program-args...]\n"
+       << "  hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n"
        << "  hydrogen check [file.hy]\n"
-       << "  hydrogen test [file.hy|dir ...] [--target auto|aarch64-linux|x86_64-linux] [--backend native] [--include hdr] [--link lib]\n"
+       << "  hydrogen test [file.hy|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n"
        << "  hydrogen new <name>\n"
        << "  hydrogen init\n"
        << "  hydrogen fmt [--check] [--quiet] [file.hy|dir ...]\n"
@@ -396,11 +417,18 @@ void printUsage(std::ostream& os) {
        << "nearest hydrogen.toml. --release/--debug are accepted as no-ops.\n\n"
        << "Targets: --target selects the native backend. auto/host (default) picks\n"
        << "x86_64-linux on x86-64 build hosts and aarch64-linux otherwise; the explicit\n"
-       << "values accept aarch64/arm64/aarch64-linux and x86_64/x86-64/x64/x86_64-linux.\n"
+       << "values accept aarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\n"
+       << "x86_64-windows/x86-64-windows/x64-windows/win64.\n"
        << "x86-64 output is a static syscall-only ELF (MVP: no FFI, no test mode); when\n"
        << "running an x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\n"
        << "qemu-x86_64-static binary (otherwise run reports an error). check/fmt are\n"
        << "target-independent and always use the syntax/sema front end.\n\n"
+       << "x86_64-windows output is a PE32+ console executable importing only KERNEL32\n"
+       << "(ExitProcess/WriteFile/GetStdHandle/VirtualAlloc); W0 covers print/println/\n"
+       << "eprintln, panic/assert/exit and the pure-language runtime (strings, arrays,\n"
+       << "format, math, parse, Map). args()/stdin/files/env/time/threads/net/FFI/test\n"
+       << "mode are not supported yet; `run` cannot run a PE on this host (build it and\n"
+       << "run it on Windows, e.g. with tests/tools/remote_run.py).\n\n"
        << "FFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n"
        << "--link <lib> maps to DT_NEEDED (m/stdc++/c/... or a .so name/path; located DSOs\n"
        << "are validated and get DT_RUNPATH), --ffi-abi name=kind overrides the C return ABI\n"
@@ -440,7 +468,7 @@ bool parseSharedOption(const std::vector<std::string>& args, size_t& i, BuildOpt
     if (a == "--target") {
         if (i + 1 >= args.size()) {
             throw std::runtime_error(
-                "--target requires a value (auto|aarch64-linux|x86_64-linux)");
+                "--target requires a value (auto|host|aarch64-linux|x86_64-linux|x86_64-windows)");
         }
         opts.target = parseTargetValue(args[++i]);
         return true;
@@ -505,6 +533,10 @@ int cmdBuild(const std::vector<std::string>& args) {
             return 2;
         }
     }
+    // Windows targets produce a PE32+ executable; default the output name to
+    // `<name>.exe` (an explicit -o path is used verbatim).
+    const TargetValue target = resolveTarget(opts.target);
+    const std::string defaultExt = target == kTargetX86_64Windows ? ".exe" : "";
     std::optional<Project> project;
     if (input.empty()) {
         project = findProjectFromCwd();
@@ -515,13 +547,14 @@ int cmdBuild(const std::vector<std::string>& args) {
         input = project->entryPath().string();
         applyProjectOptions(*project, opts);
         if (opts.output.empty()) {
-            opts.output = (project->root / "target" / project->manifest.name).string();
+            opts.output =
+                (project->root / "target" / (project->manifest.name + defaultExt)).string();
         }
     } else {
         project = findProjectFromCwd();
         if (project) applyProjectOptions(*project, opts);
         if (opts.output.empty()) {
-            opts.output = fs::path(input).stem().string();
+            opts.output = fs::path(input).stem().string() + defaultExt;
         }
     }
     BuildResult br = buildFile(input, opts, false, "build");
@@ -636,6 +669,10 @@ int cmdTest(const std::vector<std::string>& args) {
     TargetValue target = resolveTarget(opts.target);
     if (target == kTargetX86_64) {
         std::cerr << "x64 backend: test mode not yet supported\n";
+        return 1;
+    }
+    if (target == kTargetX86_64Windows) {
+        std::cerr << "x64 backend: test mode not yet supported for the x86_64-windows target\n";
         return 1;
     }
     std::optional<Project> project = findProjectFromCwd();

@@ -335,3 +335,47 @@
 - 语义差分（未提交的临时程序，ARM64 `./build/hydrogen build --target=aarch64-linux` 直接运行 vs x64 build + `qemu-x86_64-static`，逐字节比较 stdout/stderr/exit code）：覆盖泛型递归/相互递归、泛型调泛型与泛型枚举/结构体、泛型函数内闭包与闭包内泛型调用、`?`/match 守卫/or-pattern/`if let`/`while let`/`for` 于泛型函数、泛型函数值、泛型方法/静态方法、方法级类型参数、多个 trait bound、同名 trait 方法按 bound 分派、trait 默认方法（含闭包捕获 `self`、`Self` 返回、泛型 impl）、泛型 `Array<Bool>`、const 中调用泛型、接收者/实参求值顺序、方法 panic/越界 panic、多参数（>6 整数与 >8 Float）等场景，输出与退出码全部一致；polymorphic recursion 两个后端均以同类清晰诊断（exit 1）拒绝。
 - ASan/UBSan：`bash tests/run_sanitizers.sh` 通过（sanitizer 编译器下前端扫描、native 后端构建扫描、native 程序管线扫描与 x64 全部夹具），x64 **123/123**，无 ASan/UBSan 报告。
 - 交叉验证局限同前：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成，未在真实 x86-64 主机本地执行。
+
+## 15. x86-64 Windows W0 实施状态：PE64 目标与 Win64 运行时边界（0.5.0-dev）
+
+> 本节记录 Windows 目标的 **W0** 增量（`--target=x86_64-windows`）。设计/阶段计划见 [WINDOWS_BACKEND.md](WINDOWS_BACKEND.md)，PE32+ 写出器契约见 [PE64_DESIGN.md](PE64_DESIGN.md)。W0 只覆盖控制台输出、panic/assert/exit 与纯语言运行时（字符串/数组/格式化/数学/parse/Map/闭包/泛型等复用既有 x64 代码生成与运行时）；args()/stdin/文件/环境/时间/线程/网络/FFI/test 模式属 W1+，在 Windows 目标上以清晰诊断拒绝或不提供。
+
+### 15.1 目标接入与代码生成（`src/main.cpp`、`src/x64_codegen.*`、`src/x64.hpp`）
+
+- **CLI**：`--target=x86_64-windows`（别名 `x86-64-windows`、`x64-windows`、`win64`）；`hydrogen build` 的默认输出为 `<stem>.exe`（项目为 `target/<name>.exe`），显式 `-o` 原样使用。`hydrogen run --target=x86_64-windows` 在当前（非 Windows）主机上给出清晰错误（提示 `hydrogen build` + 复制到 Windows/`remote_run.py`），不尝试执行 PE；`hydrogen test --target=x86_64-windows` 报 `x64 backend: test mode not yet supported for the x86_64-windows target`。自动/宿主默认目标不变（ARM64 主机默认 aarch64-linux，x86-64 主机默认 x86_64-linux）。
+- **代码生成**：`X64Target { Linux, Windows }` 经 `X64Codegen::generate(testMode, target)`（默认 Linux）传给 `emitX64Runtime`/`emitX64Start`（默认参数保持既有调用者兼容）。H→H 调用约定、值布局、闭包/泛型/trait/Map 生成逻辑完全不变；仅 Windows 目标在发射前启用 `Asm::setRipRelativeAbs(true)`，使 `movAbs()`（函数指针/Map 辅助标签等）发射 `lea reg,[rip+sym]` 而不是 `movabs imm64`，从而 PE 映像不需要任何 DIR64 重定位（`buildElf` 默认行为逐字节不变）。
+- **诊断**：`args()` 在 Windows 目标报 `x64 backend: args() is not supported by the x86_64-windows target yet (planned for W1)`；`extern "C"`/FFI 报 `x64 backend: extern "C" functions / FFI are not supported by the x86_64-windows target yet`；`test` 模式报 `x64 backend: test mode is not supported by the x86_64-windows target yet`；编译器统一以 `x64 backend: ...` 前缀输出诊断且不写半成品二进制。其余 x64 未支持特性沿用既有清晰诊断。
+
+### 15.2 PE64 输出（`src/x64_win.cpp`、`src/x64.hpp`、`src/pe64.*`）
+
+- `x64::Asm::buildPe64(entryLabel, imports, options)`（`src/x64_win.cpp`，链接 `src/pe64.cpp`）：
+  - `.text` = `Asm::code` + 零/`0xCC` 填充到 8 字节 + 每个 import 一个 8 字节桩槽（`FF 25 rel32` + `90 90`，`pe64::Layout::importStub()` 回填指向 IAT 槽）；`.data` = `Asm::data`（RW，含运行时字符串/全局）；`pe64::Builder::addImports/addReloc/setEntry/plan/build` 组装头/导入表/`.idata`/`.reloc`。
+  - 每个导入函数获得合成代码标签 `__imp_<function>`（运行时用普通 `call __imp_ExitProcess` 等 Branch32 调用），桩尾按 8 字节槽排列；同一函数从两个 DLL 导入会被拒绝，未导入的 `__imp_*` 引用给出 `undefined import symbol ...` 错误。
+  - fixup 回填：Branch32/Rip32 按 PE RVA 计算（RIP = 字段 RVA + 4）；Abs64 仅在字段 8 字节对齐时写 `layout.preferredVa(targetRva)` 并 `addReloc(textId, off)`（生成 DIR64 重定位），未对齐时以清晰错误拒绝（W0 代码生成通过 RIP 相对 `movAbs` 避免该路径）。
+  - W0 导入固定为 `KERNEL32.dll`：`ExitProcess`、`WriteFile`、`GetStdHandle`、`VirtualAlloc`（无 CRT、无 TEB/GS 访问）。
+- 未在真实 Windows 上验证的路径：带 DIR64 的 ASLR 重定位加载（W0 生成物不含重定位、`RELOCS_STRIPPED`）、`.pdata`/异常展开、TEB/PEB、Delayload、DLL 导出等；`tests/tools/x64_pe_test.cpp` 在 Linux 上对 DIR64 字段/`.reloc` 条目做了结构验证。
+
+### 15.3 Win64 运行时边界（`src/x64_runtime.*`）
+
+只有 3 个 OS 边界 + 入口按平台不同（`emitX64Runtime(a, data, target)`/`emitX64Start(a, target)`），其余 `h_rt_*`（panic/oob/assert、字符串、数组、格式化、浮点数学、parse、Option/Result、Map、克隆/相等/字符串化辅助）**原样复用**：
+
+| 标签 | Linux（默认，字节不变） | Windows（Win64 ABI） |
+|---|---|---|
+| `h_rt_write(fd=RDI,buf=RSI,len=RDX)` | `syscall write` 循环（EINTR/部分写） | fd 1/2 → `GetStdHandle(-11/-12)`；`WriteFile(h,buf,remaining,&written,NULL)` 循环；`push rbx; sub rsp,0x30`（32B shadow + `[rsp+0x20]` 第 5 参数 + `[rsp+0x28]` written）；成功/`len<=0` 返回 0，错误/不支持 fd/无进展返回 -1 |
+| `h_rt_exit(code=RDI)` | `syscall exit_group` | `sub rsp,0x28; mov ecx,edi; call __imp_ExitProcess; ud2` |
+| `h_rt_alloc(size=RDI)` | `mmap` bump（16MiB 阈值、16 字节头、OOM panic） | `VirtualAlloc(NULL, max(total,16MiB), MEM_COMMIT\|MEM_RESERVE=0x3000, PAGE_READWRITE=4)` bump；同样的 `kAllocSizeLimit`/回绕/OOM（`panic: out of memory`）语义与 16 字节头；`push rbx; sub rsp,0x20` |
+| 入口 | `_start`：从 `[RSP]` 捕获 argc/argv，`and rsp,-16; call h_main; h_rt_exit` | `h_entry`：`and rsp,-16; call h_main; sub rsp,0x20; mov ecx,eax; call __imp_ExitProcess; ud2`（加载器入口 RSP%16==8 → call 前 0；返回后仍 0；shadow 32B 不改变对齐） |
+
+- panic/assert/越界/OOM 文本与退出码 101 复用既有 `h_rt_panic`/`h_rt_assert_fail`/`h_rt_panic_oob`（只依赖 `h_rt_write`/`h_rt_exit`）；普通退出码为 `h_main` 返回值。`WriteFile` 对重定向文件句柄按字节写入；交互控制台按当前代码页解释 UTF-8 字节（文档限制，真机测试用文件重定向验证字节）。
+- 受限/未实现（W1+）：`args()`（编译期清晰拒绝，入口不捕获命令行）、stdin/`read_line`、文件 IO、`env`、`clock`/`monotonic_ms`/`sleep`、`exec`、线程/TLS/Channel/JoinHandle、test 模式、Winsock/JSON、FFI、图形/音频——均未接入 Windows 目标；Linux x64 上的既有实现不受影响（本分支未改这些功能）。
+
+### 15.4 验证（2026-12-19，ARM64 Linux 主机 + 真实 Windows 11 主机 `win`）
+
+- `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
+- Linux/ARM64 回归（合并 `main` `23201c0` 的 Box<T>/release_check 之后的最终树）：`python3 tests/run_tests.py` **380 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **250/250**（仅报告 churn，已恢复）；`python3 tests/x64/run_x64_tests.py` **130 passed, 0 failed**；`python3 tests/x64_corpus_audit.py` **total=148 matched=118 unsupported=30 failures=0**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` **ALL CHECKS PASSED**（`buildElf` 指令/ELF 字节不变）；`python3 tests/x64_large_frame_diff.py` **cases=20 failures=0**；`make test-x64-math` **10873 cases, 0 mismatches**；`make test-pe64` **6 fixtures / 1640 Python checks, 0 failures**。（在基线 `ad8c69e` 上同一组测试为 364 / 237 / 130 / 145=118+27 / 44；合并 `main` 后的数字如上。）
+- `python3 tests/tools/remote_run_selftest.py --windows-host win`：**22 passed, 0 failed**（在 360 告警出现前运行；含 Windows transport + `pe64_run_smoke`）；不带 Windows 主机的本地协议自测 **20 passed, 0 failed**。
+- 本地 Windows 目标结构/CLI 测试：`python3 tests/windows/run_windows_tests.py` **140 passed, 0 failed**（9 个夹具的 PE 结构 + 12 项 CLI/诊断 + `x64_pe_test` 58 项，零警告）。
+- 真实 Windows（在 360 告警出现前完成）：`python3 tests/windows/run_windows_tests.py --host win` **142 passed, 0 failed**：`tests/windows/` 的 hello（多行/print 无换行）、panic（stdout `before panic\n`，stderr `panic: boom\n`，退出 101）、assert（stderr `panic: custom assert message`，退出 101）、exit_code（退出 7）、eprintln（fd 2 正确）、utf8（`héllo, 世界, 🚀, αβγδ` 字节一致）、empty（空输出，退出 0）、pure（字符串/数组/格式/数学/parse/struct/闭包/泛型/Map/Option/Result，输出与 Linux 一致）、large（196608 字节单次写出，实测与期望字节一致）全部通过（`remote_run.py --fixture` / `--transport-test --expect-out-file`，PowerShell 文件重定向捕获 stdout/stderr/rc）。
+- 真实 Windows 抽测 `tests/x64/*.hy` 纯语言夹具（19 个：hello、arith、control、for_loops、funcs、cond_shortcircuit、strings、arrays、array_methods、map、closures、generics_advanced、traits_dispatch、float_math、dynamic_format、option_result、panic_plain、panic_oob、eprintln）：首轮 **18 passed, 1 failed**（`panic_oob` 被主机安全软件拦截，未产出 `rc.txt`），随后重试通过；另 `panic_div`、`panic_string_oob`、`panic_assert`、`panic_fmt_not_enough` 首轮通过，`panic_oob_neg` 第 2 次通过、`panic_oom` 第 3 次通过（首轮同为宿主拦截）。**完整 `tests/x64` 套件未在 Windows 上跑完**（按 lead 指示停止；W0 门槛为 `tests/windows/` + 抽测；本地已验证除 `args.hy` 外的 106 个正向夹具都能交叉编译为 PE，但未逐个真机执行）。
+- 主机安全软件：用户报告 `win` 上的 360 Safe 把测试 EXE 报为病毒。实测现象为 `Start-Process` / `cmd` 报“拒绝访问”、远程目录中上传的 `prog.exe` 消失且 `rc.txt` 未生成、同一夹具重试有时通过（详见 [WINDOWS_BACKEND.md](WINDOWS_BACKEND.md) §7.4）。未关闭/绕过/修改安全软件；收到指示后已停止真实 Windows 运行，后续需协调白名单测试目录并加固 PE 元数据。
+- 局限：真实 Windows 仅 Windows 11（`win`）；控制台 UTF-8 显示受代码页影响（重定向文件字节正确）；W0 生成物不含重定位（非 ASLR），Abs64/DIR64 路径仅本地结构单测、未真机验证；无 `.pdata`/SEH；PE 校验和为 0、无版本资源/清单（可能加剧杀毒误报）；未在 Windows 本机编译/运行编译器本体（`hydrogen run/test --target=x86_64-windows` 仅给出清晰错误）。
