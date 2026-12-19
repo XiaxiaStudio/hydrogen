@@ -122,7 +122,7 @@ static bool checkFormatLiteral(const std::string& fmt, size_t argCount, std::str
 static bool isReservedTypeName(const std::string& name) {
     static const std::unordered_set<std::string> reserved = {
         "Int", "Float", "Bool", "String", "Unit", "Never",
-        "Array", "Map", "Option", "Result", "Channel", "JoinHandle", "Json",
+        "Array", "Map", "Set", "Option", "Result", "Channel", "JoinHandle", "Json",
         "Iterator", "IterPair", "Indexed",
         "Mutex", "MutexGuard", "RwLock", "RwReadGuard", "RwWriteGuard",
         "Condvar", "Once",
@@ -159,6 +159,12 @@ static PatternPtr clonePatternNode(const PatternPtr& p) {
     n->str_value = p->str_value;
     n->path = p->path;
     n->has_parens = p->has_parens;
+    n->has_rest = p->has_rest;
+    n->rest_pos = p->rest_pos;
+    n->rest_has_binding = p->rest_has_binding;
+    n->rest_name = p->rest_name;
+    n->rest_duplicate = p->rest_duplicate;
+    for (auto& f : p->struct_fields) n->struct_fields.push_back({f.first, clonePatternNode(f.second)});
     for (auto& a : p->args) n->args.push_back(clonePatternNode(a));
     return n;
 }
@@ -321,6 +327,7 @@ SemaResult Sema::run() {
     preregisterTraitNames();
     registerTypes();
     resolveTypeDefinitions();
+    validateSetElementTypes();
     registerTraits();
     registerFunctions();
     registerConsts();
@@ -386,10 +393,97 @@ bool Sema::isHashableType(const TypePtr& tIn) {
     }
 }
 
+bool Sema::isSetElementType(const TypePtr& tIn) {
+    // Recursive types through Box<T> make this traversal cyclic; re-entry is
+    // treated as allowed (the cycle closes through Box). The depth bound
+    // covers polymorphic recursion.
+    std::unordered_set<std::string> active;
+    std::function<bool(const TypePtr&, int)> check = [&](const TypePtr& tRaw, int depth) -> bool {
+        if (depth > 256) return false;
+        TypePtr t = pruneType(tRaw);
+        if (!t) return false;
+        switch (t->kind) {
+            case TypeKind::Int:
+            case TypeKind::Float:
+            case TypeKind::Bool:
+            case TypeKind::String:
+            case TypeKind::Unit:
+            case TypeKind::Json:
+            case TypeKind::Dyn:
+            case TypeKind::Pointer:
+            case TypeKind::TypeParam:
+            case TypeKind::Projection:
+                return true;
+            case TypeKind::Array:
+            case TypeKind::Box:
+            case TypeKind::Set:
+                return !t->args.empty() && check(t->args[0], depth + 1);
+            case TypeKind::Map:
+                return t->args.size() == 2 && check(t->args[0], depth + 1) &&
+                       check(t->args[1], depth + 1);
+            case TypeKind::Struct: {
+                if (!t->sdef) return false;
+                // Fields may not be resolved yet while type definitions are
+                // being resolved (forward references); defer in that case.
+                if (t->sdef->resolved_field_types.size() != t->sdef->fields.size()) {
+                    return true;
+                }
+                std::string key = typeToString(t);
+                if (active.count(key)) return true;
+                active.insert(key);
+                std::unordered_map<long long, TypePtr> subst;
+                for (size_t i = 0; i < t->args.size(); ++i) {
+                    subst[typeParamKey(t->sdef->owner_id, static_cast<int>(i))] = t->args[i];
+                }
+                bool ok = true;
+                for (auto& ft : t->sdef->resolved_field_types) {
+                    if (!check(substituteType(ft, subst), depth + 1)) { ok = false; break; }
+                }
+                active.erase(key);
+                return ok;
+            }
+            case TypeKind::Enum: {
+                if (!t->edef) return false;
+                bool unresolved = false;
+                if (!t->edef->builtin) {
+                    for (auto& v : t->edef->variants) {
+                        if (v.resolved_types.size() != v.field_types.size()) unresolved = true;
+                    }
+                }
+                if (unresolved) return true;
+                std::string key = typeToString(t);
+                if (active.count(key)) return true;
+                active.insert(key);
+                std::unordered_map<long long, TypePtr> subst;
+                for (size_t i = 0; i < t->args.size() && i < t->edef->type_params.size(); ++i) {
+                    subst[typeParamKey(t->edef->owner_id, static_cast<int>(i))] = t->args[i];
+                }
+                bool ok = true;
+                for (auto& v : t->edef->variants) {
+                    for (auto& ft : v.resolved_types) {
+                        if (!check(substituteType(ft, subst), depth + 1)) { ok = false; break; }
+                    }
+                    if (!ok) break;
+                }
+                active.erase(key);
+                return ok;
+            }
+            default:
+                // Function, Iterator, Channel, JoinHandle, Mutex/RwLock/guard,
+                // Condvar, Once, Atomic, Ordering, Never, Range.
+                return false;
+        }
+    };
+    return check(tIn, 0);
+}
+
 bool Sema::isPrintableType(const TypePtr& tIn) {
     TypePtr t = pruneType(normalizeType(tIn, false, {}));
     if (!t) return false;
     if (t->kind == TypeKind::Box) {
+        return !t->args.empty() && isPrintableType(t->args[0]);
+    }
+    if (t->kind == TypeKind::Set) {
         return !t->args.empty() && isPrintableType(t->args[0]);
     }
     if (t->kind == TypeKind::Function || t->kind == TypeKind::Range ||
@@ -441,6 +535,8 @@ bool Sema::isEqualityComparable(const TypePtr& tIn) {
                 return check(t->args[0], depth + 1);
             case TypeKind::Map:
                 return check(t->args[0], depth + 1) && check(t->args[1], depth + 1);
+            case TypeKind::Set:
+                return !t->args.empty() && check(t->args[0], depth + 1);
             case TypeKind::Struct: {
                 if (!t->sdef) return false;
                 std::string key = typeToString(t);
@@ -593,6 +689,7 @@ static TypePtr normalizeTypeCore(const TypePtr& tIn, const SemaResult& res,
     switch (t->kind) {
         case TypeKind::Array:
         case TypeKind::Box:
+        case TypeKind::Set:
         case TypeKind::Channel:
         case TypeKind::Iterator:
         case TypeKind::Mutex:
@@ -605,6 +702,7 @@ static TypePtr normalizeTypeCore(const TypePtr& tIn, const SemaResult& res,
             if (na == t->args[0]) return t;
             if (t->kind == TypeKind::Array) return makeArrayType(na);
             if (t->kind == TypeKind::Box) return makeBoxType(na);
+            if (t->kind == TypeKind::Set) return makeSetType(na);
             if (t->kind == TypeKind::Channel) return makeChannelType(na);
             if (t->kind == TypeKind::Iterator) return makeIteratorType(na);
             if (t->kind == TypeKind::Mutex) return makeMutexType(na);
@@ -1176,6 +1274,18 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
         }
         return makeMapType(k, v);
     }
+    if (name == "Set") {
+        if (te->args.size() != 1) {
+            fail(te->loc, "type 'Set' expects 1 type argument, got " +
+                              std::to_string(te->args.size()));
+        }
+        TypePtr elem = resolveTypeExpr(te->args[0], tparams, false);
+        if (!isSetElementType(elem)) {
+            fail(te->loc, "Set element type must be equality-comparable and cloneable (got " +
+                              typeToString(elem) + ")");
+        }
+        return makeSetType(elem);
+    }
     if (name == "Int" || name == "Float" || name == "Bool" || name == "String" ||
         name == "Unit" || name == "Never" || name == "Json") {
         if (!te->args.empty()) fail(te->loc, "type '" + name + "' takes no type arguments");
@@ -1293,6 +1403,9 @@ bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
         case TypeKind::Map:
             if (a->args.size() != 2 || b->args.size() != 2) return false;
             return unify(a->args[0], b->args[0]) && unify(a->args[1], b->args[1]);
+        case TypeKind::Set:
+            if (a->args.size() != 1 || b->args.size() != 1) return false;
+            return unify(a->args[0], b->args[0]);
         case TypeKind::Function: {
             if (a->args.size() != b->args.size()) return false;
             for (size_t i = 0; i < a->args.size(); ++i) {
@@ -1371,6 +1484,7 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
         case TypeKind::Array:
         case TypeKind::Box:
         case TypeKind::Map:
+        case TypeKind::Set:
         case TypeKind::Pointer:
         case TypeKind::Channel:
         case TypeKind::Iterator:
@@ -1663,6 +1777,46 @@ void Sema::resolveTypeDefinitions() {
     // Resolve every alias eagerly so recursive aliases are diagnosed even when
     // they are never referenced.
     for (auto& ap : prog_.aliases) resolveAlias(ap->name, ap->loc);
+}
+
+// Forward references between type declarations can make a `Set<T>` field's
+// element type look unresolved while that declaration is being resolved.
+// Once every struct/enum field and alias has been resolved, re-validate every
+// `Set<T>` that appears in the declared types so unsupported elements
+// (functions, iterators, sync/atomic handles, uncomparable aggregates, ...)
+// are always rejected at compile time with a clear diagnostic.
+void Sema::validateSetElementTypes() {
+    std::function<void(const TypePtr&, const SourceLoc&, const std::string&, int)> checkType =
+        [&](const TypePtr& tIn, const SourceLoc& loc, const std::string& what, int depth) {
+            if (depth > 128) return;
+            TypePtr t = pruneType(tIn);
+            if (!t) return;
+            if (t->kind == TypeKind::Set && !t->args.empty()) {
+                if (!isSetElementType(t->args[0])) {
+                    fail(loc, "Set element type must be equality-comparable and cloneable (got " +
+                                  typeToString(t->args[0]) + ") in " + what);
+                }
+            }
+            for (auto& a : t->args) checkType(a, loc, what, depth + 1);
+            if (t->kind == TypeKind::Function && t->ret) checkType(t->ret, loc, what, depth + 1);
+        };
+    for (auto& sp : prog_.structs) {
+        for (auto& ft : sp->resolved_field_types) {
+            checkType(ft, sp->loc, "struct '" + sp->name + "'", 0);
+        }
+    }
+    for (auto& ep : prog_.enums) {
+        for (auto& v : ep->variants) {
+            for (auto& ft : v.resolved_types) {
+                checkType(ft, ep->loc, "enum '" + ep->name + "'", 0);
+            }
+        }
+    }
+    for (auto& ap : prog_.aliases) {
+        if (ap->resolved_type) {
+            checkType(ap->resolved_type, ap->loc, "type alias '" + ap->name + "'", 0);
+        }
+    }
 }
 
 void Sema::checkRecursiveTypes() {
@@ -3146,6 +3300,60 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
             }
             break;
         }
+        case Expr::Kind::SetLit: {
+            TypePtr elemExpected;
+            TypePtr ex = expected ? pruneType(expected) : nullptr;
+            if (ex && ex->kind == TypeKind::Set && ex->args.size() == 1) {
+                elemExpected = ex->args[0];
+            }
+            TypePtr elemType;
+            bool anyNever = false;
+            for (auto& arg : e->args) {
+                TypePtr et = pruneType(checkExpr(arg, elemExpected ? elemExpected : elemType));
+                if (et->kind == TypeKind::Never) {
+                    anyNever = true;
+                    continue;
+                }
+                if (!elemType) {
+                    elemType = et;
+                } else if (!unify(elemType, et)) {
+                    fail(arg->loc, "set elements have incompatible types: " +
+                                      typeToString(elemType) + " and " + typeToString(et));
+                }
+            }
+            (void)anyNever;
+            if (e->args.empty() || !elemType) {
+                if (!elemExpected) {
+                    if (e->args.empty()) {
+                        fail(e->loc,
+                             "cannot infer the type of an empty set; add a type annotation");
+                    }
+                    fail(e->loc, "cannot infer the type of this set");
+                }
+                if (!isSetElementType(elemExpected)) {
+                    fail(e->loc,
+                         "Set element type must be equality-comparable and cloneable (got " +
+                             typeToString(elemExpected) + ")");
+                }
+                t = makeSetType(pruneType(elemExpected));
+            } else {
+                if (elemExpected) {
+                    if (!unify(elemExpected, elemType)) {
+                        fail(e->loc, "set element type mismatch: expected " +
+                                         typeToString(elemExpected) + ", found " +
+                                         typeToString(elemType));
+                    }
+                    elemType = pruneType(elemExpected);
+                }
+                if (!isSetElementType(elemType)) {
+                    fail(e->loc,
+                         "Set element type must be equality-comparable and cloneable (found " +
+                             typeToString(elemType) + ")");
+                }
+                t = makeSetType(pruneType(elemType));
+            }
+            break;
+        }
         case Expr::Kind::Block:
             if (e->is_unsafe) ++unsafe_depth_;
             checkBlock(e->block, expected, true);
@@ -3382,6 +3590,10 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
         if (builtinBox) {
             if (suffix == "new") fail(e->loc, "static method 'Box::new' must be called");
             fail(e->loc, "type 'Box' has no static method '" + suffix + "'");
+        }
+        if (prefix == "Set") {
+            if (suffix == "new") fail(e->loc, "static method 'Set::new' must be called");
+            fail(e->loc, "type 'Set' has no static method '" + suffix + "'");
         }
         if (prefix == "Mutex" || prefix == "RwLock" || prefix == "Condvar" ||
             prefix == "Once" || prefix == "MutexGuard" || prefix == "RwReadGuard" ||
@@ -3856,6 +4068,12 @@ TypePtr Sema::checkLambda(const ExprPtr& e, const TypePtr& expected) {
 static bool patternContainsBinding(const PatternPtr& p) {
     if (!p) return false;
     if (p->kind == Pattern::Kind::Binding) return true;
+    // An array pattern's rest binding (`..rest`) is not stored in `args`;
+    // it is still a binding for the or-pattern restriction.
+    if (p->kind == Pattern::Kind::Array && p->rest_has_binding &&
+        p->rest_name != "_") {
+        return true;
+    }
     for (auto& a : p->args) {
         if (patternContainsBinding(a)) return true;
     }
@@ -3885,6 +4103,12 @@ static bool patternIsCatchAll(const PatternPtr& p) {
             if (!patternIsCatchAll(a)) return false;
         }
         return true;
+    }
+    if (p->kind == Pattern::Kind::Array) {
+        // Only a rest pattern with no element patterns (`[..]`) matches every
+        // array. Fixed-length patterns and rest patterns with element
+        // constraints are refutable (they reject other lengths/elements).
+        return p->has_rest && p->args.empty();
     }
     if (p->kind == Pattern::Kind::Or) {
         for (auto& a : p->args) {
@@ -4040,6 +4264,43 @@ void Sema::checkPattern(const PatternPtr& p, const TypePtr& scrutinee,
             }
             return;
         }
+        case Pattern::Kind::Array: {
+            if (st->kind != TypeKind::Array || st->args.empty()) {
+                fail(p->loc, "array pattern cannot match value of type " + typeToString(st));
+            }
+            if (p->rest_duplicate) {
+                fail(p->loc, "an array pattern may contain at most one rest pattern '..'");
+            }
+            if (p->has_rest) {
+                if (p->rest_pos < 0 || p->rest_pos > static_cast<int>(p->args.size())) {
+                    fail(p->loc, "internal error: malformed array pattern rest position");
+                }
+            } else if (p->rest_pos != -1 || p->rest_has_binding) {
+                fail(p->loc, "internal error: malformed array pattern");
+            }
+            TypePtr elem = st->args[0];
+            auto bindRest = [&]() {
+                if (!p->has_rest || !p->rest_has_binding) return;
+                if (p->rest_name.empty() || p->rest_name == "_") return;
+                if (!bindingNames.insert(p->rest_name).second) {
+                    fail(p->loc, "duplicate pattern binding '" + p->rest_name + "'");
+                }
+                VarInfo vi;
+                vi.type = st;  // the rest binding is an Array<T> snapshot
+                vi.mutable_ = false;
+                vi.lambda_depth = current_lambda_depth_;
+                vi.loc = p->loc;
+                declareVar(p->rest_name, vi, p->loc);
+            };
+            for (size_t i = 0; i < p->args.size(); ++i) {
+                if (p->has_rest && p->rest_pos == static_cast<int>(i)) bindRest();
+                checkPattern(p->args[i], elem, bindingNames);
+            }
+            if (p->has_rest && p->rest_pos == static_cast<int>(p->args.size())) {
+                bindRest();
+            }
+            return;
+        }
         case Pattern::Kind::Or: {
             if (p->args.size() < 2) {
                 fail(p->loc, "or-pattern must have at least two alternatives");
@@ -4183,6 +4444,12 @@ TypePtr Sema::checkMatch(const ExprPtr& e, const TypePtr& expected) {
     // exhaustiveness checking hang the compiler.
     int budget = 500000;
     if (!patternsCover(types, rows, e->loc, budget)) {
+        if (st->kind == TypeKind::Array) {
+            fail(e->loc,
+                 "non-exhaustive match; add a wildcard '_' arm or cover every case "
+                 "(array patterns require a '_' catch-all arm unless every length and element "
+                 "is covered)");
+        }
         fail(e->loc, "non-exhaustive match; add a wildcard '_' arm or cover every case");
     }
 
@@ -4379,7 +4646,146 @@ bool Sema::patternsCover(const std::vector<TypePtr>& types,
         return patternsCover(newTypes, newRows, loc, budget);
     }
 
-    // String, Unit, arrays, maps, functions and type parameters: only
+    if (t->kind == TypeKind::Array) {
+        // Array patterns are a length-indexed family: a fixed-length pattern
+        // only covers that exact length; a rest pattern `[pre, .., suf]`
+        // covers every length >= pre+suffix with its prefix/suffix element
+        // constraints and unconstrained middle elements. Coverage is decided
+        // exactly for each finite length below the tail threshold and once for
+        // all larger lengths (only the first K and last M positions can be
+        // constrained there). This is complete for fixed/rest patterns over
+        // element types the matrix already handles (Bool/Int/Struct/Enum/...)
+        // and conservative (reports non-exhaustive) when the analysis exceeds
+        // its size bound.
+        TypePtr elem = t->args.empty() ? nullptr : pruneType(t->args[0]);
+        if (!elem) return false;
+        auto wildcardElem = [&]() {
+            auto w = std::make_shared<Pattern>();
+            w->kind = Pattern::Kind::Wildcard;
+            w->type = elem;
+            return w;
+        };
+        size_t maxFixed = 0, maxPrefix = 0, maxSuffix = 0;
+        bool anyRest = false;
+        for (auto& row : flatRows) {
+            if (row.empty() || !row[0]) continue;
+            const PatternPtr& p = row[0];
+            if (p->kind == Pattern::Kind::Wildcard || p->kind == Pattern::Kind::Binding) {
+                continue;
+            }
+            if (p->kind != Pattern::Kind::Array) continue;
+            if (p->has_rest) {
+                if (p->rest_pos < 0 || p->rest_pos > static_cast<int>(p->args.size())) {
+                    return false;
+                }
+                anyRest = true;
+                maxPrefix = std::max(maxPrefix, static_cast<size_t>(p->rest_pos));
+                maxSuffix = std::max(maxSuffix, p->args.size() - static_cast<size_t>(p->rest_pos));
+            } else {
+                maxFixed = std::max(maxFixed, p->args.size());
+            }
+        }
+        // When the array column is the only column, an irrefutable array
+        // pattern (wildcard/binding or `[..]`) proves exhaustiveness directly
+        // (also keeps long fixed-length lists from forcing a large analysis).
+        if (types.size() == 1) {
+            for (auto& row : flatRows) {
+                if (row.empty() || !row[0]) continue;
+                const PatternPtr& p = row[0];
+                if (p->kind == Pattern::Kind::Wildcard ||
+                    p->kind == Pattern::Kind::Binding) {
+                    return true;
+                }
+                if (p->kind == Pattern::Kind::Array && p->has_rest && p->args.empty()) {
+                    return true;
+                }
+            }
+        }
+        const size_t kMaxArrayLengths = 512;
+        size_t tailStart = maxFixed + 1;
+        if (anyRest && maxPrefix + maxSuffix > tailStart) {
+            tailStart = maxPrefix + maxSuffix;
+        }
+        if (tailStart > kMaxArrayLengths) return false;
+
+        // Expand one pattern to exactly L element columns. Returns false when
+        // the pattern cannot match any array of length L.
+        auto expandAtLength = [&](const PatternPtr& p, size_t L,
+                                  std::vector<PatternPtr>& out) -> bool {
+            if (!p) return false;
+            if (p->kind == Pattern::Kind::Wildcard ||
+                p->kind == Pattern::Kind::Binding ||
+                (p->kind == Pattern::Kind::Array && p->has_rest && p->args.empty())) {
+                for (size_t i = 0; i < L; ++i) out.push_back(wildcardElem());
+                return true;
+            }
+            if (p->kind != Pattern::Kind::Array) return false;
+            if (!p->has_rest) {
+                if (p->args.size() != L) return false;
+                out = p->args;
+                return true;
+            }
+            size_t pre = static_cast<size_t>(p->rest_pos);
+            size_t suf = p->args.size() - pre;
+            if (L < pre + suf) return false;
+            for (size_t i = 0; i < pre; ++i) out.push_back(p->args[i]);
+            for (size_t i = 0; i < L - pre - suf; ++i) out.push_back(wildcardElem());
+            for (size_t i = 0; i < suf; ++i) out.push_back(p->args[pre + i]);
+            return true;
+        };
+
+        for (size_t L = 0; L < tailStart; ++L) {
+            std::vector<TypePtr> newTypes(L, elem);
+            for (size_t i = 1; i < types.size(); ++i) newTypes.push_back(types[i]);
+            std::vector<std::vector<PatternPtr>> newRows;
+            for (auto& row : flatRows) {
+                if (row.empty() || !row[0]) continue;
+                std::vector<PatternPtr> expanded;
+                if (!expandAtLength(row[0], L, expanded)) continue;
+                expanded.insert(expanded.end(), row.begin() + 1, row.end());
+                newRows.push_back(std::move(expanded));
+            }
+            if (!patternsCover(newTypes, newRows, loc, budget)) return false;
+        }
+        // Tail: every length L >= tailStart. All rest patterns apply (and no
+        // fixed-length pattern does), and prefix/suffix positions never
+        // overlap. Represent coverage with K = maxPrefix prefix columns and
+        // M = maxSuffix suffix columns; the unconstrained middle columns are
+        // wildcards in every pattern, so they never affect coverage.
+        {
+            size_t K = maxPrefix, M = maxSuffix;
+            std::vector<TypePtr> newTypes(K + M, elem);
+            for (size_t i = 1; i < types.size(); ++i) newTypes.push_back(types[i]);
+            std::vector<std::vector<PatternPtr>> newRows;
+            for (auto& row : flatRows) {
+                if (row.empty() || !row[0]) continue;
+                const PatternPtr& p = row[0];
+                std::vector<PatternPtr> r;
+                if (p->kind == Pattern::Kind::Wildcard ||
+                    p->kind == Pattern::Kind::Binding) {
+                    for (size_t i = 0; i < K + M; ++i) r.push_back(wildcardElem());
+                } else if (p->kind == Pattern::Kind::Array && p->has_rest) {
+                    if (p->rest_pos < 0 || p->rest_pos > static_cast<int>(p->args.size())) {
+                        continue;
+                    }
+                    size_t pre = static_cast<size_t>(p->rest_pos);
+                    size_t suf = p->args.size() - pre;
+                    for (size_t i = 0; i < pre; ++i) r.push_back(p->args[i]);
+                    for (size_t i = pre; i < K; ++i) r.push_back(wildcardElem());
+                    for (size_t i = suf; i < M; ++i) r.push_back(wildcardElem());
+                    for (size_t i = 0; i < suf; ++i) r.push_back(p->args[pre + i]);
+                } else {
+                    continue;
+                }
+                r.insert(r.end(), row.begin() + 1, row.end());
+                newRows.push_back(std::move(r));
+            }
+            if (!patternsCover(newTypes, newRows, loc, budget)) return false;
+        }
+        return true;
+    }
+
+    // String, Unit, maps, functions and type parameters: only
     // irrefutable patterns contribute to exhaustiveness.
     std::vector<TypePtr> newTypes(types.begin() + 1, types.end());
     std::vector<std::vector<PatternPtr>> newRows;
@@ -4436,6 +4842,11 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
     if (callee->kind == Expr::Kind::Ident) {
         const std::string& name = callee->str_value;
         if (!e->call_type_args.empty()) {
+            if (name == "Set::new") {
+                callee->ref_kind = RefKind::BuiltinFunc;
+                callee->ref_name = name;
+                return checkSetNewCall(e, expected);
+            }
             if (name != "size_of" && name != "align_of" && name != "offset_of") {
                 fail(e->loc, "explicit type arguments are only supported for size_of, "
                              "align_of, and offset_of (got '" + name + "')");
@@ -4533,6 +4944,12 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                                   !res_.enums.count("Box") && !alias_decls_.count("Box");
                 bool builtinSync = prefix == "Mutex" || prefix == "RwLock" ||
                                    prefix == "Condvar" || prefix == "Once";
+                if (prefix == "Set") {
+                    if (suffix != "new") {
+                        fail(e->loc, "type 'Set' has no static method '" + suffix + "'");
+                    }
+                    return checkSetNewCall(e, expected);
+                }
                 if (builtinSync) {
                     if (suffix != "new") {
                         fail(e->loc, "type '" + prefix + "' has no static method '" + suffix + "'");
@@ -4711,6 +5128,40 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
     return ft->ret;
 }
 
+TypePtr Sema::checkSetNewCall(const ExprPtr& e, const TypePtr& expected) {
+    if (!e->args.empty()) {
+        fail(e->loc, "Set::new expects no arguments, got " + std::to_string(e->args.size()));
+    }
+    TypePtr elem;
+    if (!e->call_type_args.empty()) {
+        if (e->call_type_args.size() != 1) {
+            fail(e->loc, "Set::new expects 1 type argument, got " +
+                             std::to_string(e->call_type_args.size()));
+        }
+        elem = normalizeType(resolveTypeExpr(e->call_type_args[0], current_type_params_, false),
+                             true, e->loc);
+    } else if (expected) {
+        TypePtr ex = pruneType(expected);
+        if (ex && ex->kind == TypeKind::Set && ex->args.size() == 1) {
+            elem = ex->args[0];
+        }
+    }
+    if (!elem) {
+        fail(e->loc, "cannot infer the element type of Set::new(); add a type annotation "
+                     "(e.g. let s: Set<Int> = Set::new())");
+    }
+    if (!isSetElementType(elem)) {
+        fail(e->loc, "Set element type must be equality-comparable and cloneable (got " +
+                         typeToString(elem) + ")");
+    }
+    TypePtr st = makeSetType(pruneType(elem));
+    ExprPtr callee = e->a;
+    callee->ref_kind = RefKind::BuiltinFunc;
+    callee->ref_name = "Set::new";
+    callee->type = makeFunctionType({}, st);
+    return st;
+}
+
 TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeName,
                                     const std::string& methodName, const TypePtr& expected) {
     ExprPtr callee = e->a;
@@ -4878,6 +5329,7 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         return checkBuiltinMethod(e, rt, name, expected);
     }
     if (rt->kind == TypeKind::Array || rt->kind == TypeKind::Map ||
+        rt->kind == TypeKind::Set ||
         rt->kind == TypeKind::Iterator || rt->kind == TypeKind::Range ||
         isOptionType(rt) || isResultType(rt) ||
         rt->kind == TypeKind::Channel || rt->kind == TypeKind::JoinHandle ||
@@ -5522,8 +5974,9 @@ TypePtr Sema::checkBuiltinCall(const ExprPtr& e, const std::string& name,
         TypePtr t = arg(0);
         if (anyNever) return makePrimType(TypeKind::Never);
         if (t->kind != TypeKind::String && t->kind != TypeKind::Array &&
-            t->kind != TypeKind::Map) {
-            fail(e->loc, "len() expects String, Array, or Map, found " + typeToString(t));
+            t->kind != TypeKind::Map && t->kind != TypeKind::Set) {
+            fail(e->loc, "len() expects String, Array, Map, or Set, found " +
+                             typeToString(t));
         }
         return intT();
     }
@@ -6212,6 +6665,41 @@ TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
         if (name == "keys_iter") { needArgs(0); return finish(makeIteratorType(K)); }
         if (name == "values_iter") { needArgs(0); return finish(makeIteratorType(V)); }
         fail(e->loc, "Map has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Set) {
+        TypePtr T = rt->args.empty() ? nullptr : rt->args[0];
+        if (!T) fail(e->loc, "internal error: Set without an element type");
+        if (name == "len") { needArgs(0); return finish(intT()); }
+        if (name == "is_empty") { needArgs(0); return finish(boolT()); }
+        if (name == "insert") {
+            needArgs(1);
+            requireMutable();
+            arg(0, T);
+            return finish(boolT());
+        }
+        if (name == "remove") {
+            needArgs(1);
+            requireMutable();
+            arg(0, T);
+            return finish(boolT());
+        }
+        if (name == "contains") {
+            needArgs(1);
+            arg(0, T);
+            return finish(boolT());
+        }
+        if (name == "clear") {
+            needArgs(0);
+            requireMutable();
+            return finish(unitT());
+        }
+        if (name == "values") { needArgs(0); return finish(makeArrayType(T)); }
+        if (name == "iter" || name == "into_iter") {
+            needArgs(0);
+            return finish(makeIteratorType(T));
+        }
+        fail(e->loc, "Set has no method '" + name + "'");
     }
 
     if (rt->kind == TypeKind::Range) {

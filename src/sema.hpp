@@ -170,6 +170,11 @@ private:
     void checkTypeArity(const std::string& name, size_t got, size_t want,
                         const SourceLoc& loc) const;
     bool isHashableType(const TypePtr& t);
+    // True when `t` can be a `Set<T>` element: values that support structural
+    // equality and deep cloning (scalars, String, Json, pointers, dyn Trait,
+    // and aggregates built from such values). Function/Iterator/Channel/
+    // synchronization/atomic handles and Never/Range are rejected.
+    bool isSetElementType(const TypePtr& t);
     bool isPrintableType(const TypePtr& t);
     bool isEqualityComparable(const TypePtr& t);
     bool isOrderable(const TypePtr& t);
@@ -202,6 +207,7 @@ private:
     void registerTypes();
     void registerAliases();
     void resolveTypeDefinitions();
+    void validateSetElementTypes();
     void registerTraits();
     void registerFunctions();
     void registerConsts();
@@ -255,6 +261,9 @@ private:
                                const std::string& name, const TypePtr& expected);
     TypePtr checkStaticMethodCall(const ExprPtr& e, const std::string& typeName,
                                   const std::string& methodName, const TypePtr& expected);
+    // `Set::new()` / `Set::new::<T>()`: empty set; T comes from the explicit
+    // type argument or from the expected `Set<T>` type.
+    TypePtr checkSetNewCall(const ExprPtr& e, const TypePtr& expected);
     TypePtr checkEnumConstructor(const ExprPtr& e, EnumDecl* edef, const std::string& variantName,
                                  bool isCall, const TypePtr& expected,
                                  const TypePtr& fixedEnumType = nullptr);

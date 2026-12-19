@@ -55,6 +55,13 @@ TypePtr makeMapType(const TypePtr& key, const TypePtr& value) {
     return t;
 }
 
+TypePtr makeSetType(const TypePtr& elem) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::Set;
+    t->args = {elem};
+    return t;
+}
+
 TypePtr makeFunctionType(const std::vector<TypePtr>& params, const TypePtr& ret) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Function;
@@ -285,6 +292,7 @@ bool containsUnboundTypeVar(const TypePtr& tIn) {
     if (!t) return false;
     if (t->kind == TypeKind::TypeVar) return true;
     if (t->kind == TypeKind::Array || t->kind == TypeKind::Box || t->kind == TypeKind::Map ||
+        t->kind == TypeKind::Set ||
         t->kind == TypeKind::Channel || t->kind == TypeKind::Iterator ||
         t->kind == TypeKind::Mutex || t->kind == TypeKind::MutexGuard ||
         t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
@@ -305,6 +313,7 @@ bool typeHasTypeParam(const TypePtr& tIn) {
     if (!t) return false;
     if (t->kind == TypeKind::TypeParam) return true;
     if (t->kind == TypeKind::Array || t->kind == TypeKind::Box || t->kind == TypeKind::Map ||
+        t->kind == TypeKind::Set ||
         t->kind == TypeKind::Channel || t->kind == TypeKind::Iterator ||
         t->kind == TypeKind::Mutex || t->kind == TypeKind::MutexGuard ||
         t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
@@ -366,6 +375,7 @@ std::string typeToString(const TypePtr& tIn) {
         case TypeKind::Array: return "Array" + typeArgsToString(t->args);
         case TypeKind::Box: return "Box" + typeArgsToString(t->args);
         case TypeKind::Map: return "Map" + typeArgsToString(t->args);
+        case TypeKind::Set: return "Set" + typeArgsToString(t->args);
         case TypeKind::Struct:
             return (t->sdef ? t->sdef->name : "<struct>") +
                    (t->args.empty() ? "" : typeArgsToString(t->args));
@@ -439,6 +449,9 @@ TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, T
         case TypeKind::Map:
             return makeMapType(substituteType(t->args[0], subst),
                                substituteType(t->args[1], subst));
+        case TypeKind::Set:
+            if (t->args.empty()) return t;
+            return makeSetType(substituteType(t->args[0], subst));
         case TypeKind::Function: {
             std::vector<TypePtr> ps;
             for (auto& a : t->args) ps.push_back(substituteType(a, subst));
@@ -592,6 +605,7 @@ long long typeSizeOf(const TypePtr& tIn) {
         case TypeKind::Array:
         case TypeKind::Box:
         case TypeKind::Map:
+        case TypeKind::Set:
         case TypeKind::Function:
         case TypeKind::Dyn:
         case TypeKind::Channel:
@@ -636,6 +650,7 @@ long long typeAlignOf(const TypePtr& tIn) {
         case TypeKind::Array:
         case TypeKind::Box:
         case TypeKind::Map:
+        case TypeKind::Set:
         case TypeKind::Function:
         case TypeKind::Dyn:
         case TypeKind::Channel:

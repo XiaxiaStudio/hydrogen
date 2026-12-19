@@ -25,6 +25,9 @@ enum class TypeKind {
     Array,
     Box,
     Map,
+    // Builtin `Set<T>`: an insertion-ordered collection of unique elements
+    // (runtime heap handle, see native_rt_map.hpp `h_rt_set_*`).
+    Set,
     Function,
     TypeParam,
     TypeVar,
@@ -101,6 +104,7 @@ TypePtr makePrimType(TypeKind kind);
 TypePtr makeArrayType(const TypePtr& elem);
 TypePtr makeBoxType(const TypePtr& elem);
 TypePtr makeMapType(const TypePtr& key, const TypePtr& value);
+TypePtr makeSetType(const TypePtr& elem);
 TypePtr makeFunctionType(const std::vector<TypePtr>& params, const TypePtr& ret);
 TypePtr makeTypeVarType(int id);
 TypePtr makeTypeParamType(int owner_id, int index, const std::string& name);

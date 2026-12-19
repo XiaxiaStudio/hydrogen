@@ -1,0 +1,16 @@
+true false 2
+nan true false
+nan2 true 2
+Set([true, false]) 2 true [true, false]
+Set([b, a, c]) 3 true
+ins true false
+Set([Point { x: 1, y: 2 }]) true false
+has true
+vals [Point { x: 1, y: 2 }]
+Set([A(1), B, A(2)]) 3 true
+Set([Some(1), None]) 2
+Set([[1, 2], [3]]) 2
+Set([{a: 1}, {b: 2}]) 2
+11 6
+const Set([5, 6]) copy Set([5, 6, 9])
+wrap Wrap { items: Set([Point { x: 1, y: 1 }, Point { x: 2, y: 2 }]) } 2

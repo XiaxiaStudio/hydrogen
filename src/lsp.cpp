@@ -792,6 +792,7 @@ struct TypeView {
             case TypeKind::Array: return "Array" + argsText(t->args, depth);
             case TypeKind::Box: return "Box" + argsText(t->args, depth);
             case TypeKind::Map: return "Map" + argsText(t->args, depth);
+            case TypeKind::Set: return "Set" + argsText(t->args, depth);
             case TypeKind::Pointer:
                 return std::string(t->isMut ? "*mut " : "*const ") +
                        (t->args.empty() ? std::string("<unknown>") : strRec(t->args[0], depth + 1));
@@ -899,6 +900,12 @@ void addPatternHover(const PatternPtr& p, HoverCtx& ctx) {
         ctx.declDefs[p->name].push_back(p->loc);
     }
     for (auto& a : p->args) addPatternHover(a, ctx);
+    if (p->kind == Pattern::Kind::Array && p->rest_has_binding && !p->rest_name.empty() &&
+        p->rest_name != "_") {
+        std::string ts = p->type ? ctx.view.str(p->type) : "Array<?>";
+        ctx.declHover[keyOf(p->loc.line, p->loc.col)] = p->rest_name + ": " + ts;
+        ctx.declDefs[p->rest_name].push_back(p->loc);
+    }
     // Parse-only fallback: before Sema fills `args`, struct patterns keep
     // their field sub-patterns in `struct_fields`.
     if (p->kind == Pattern::Kind::Struct && p->args.empty()) {
@@ -1318,6 +1325,9 @@ const std::unordered_map<std::string, std::string>& builtinTable() {
         {"eprintln", "fn eprintln(fmt: String, ...) -> Unit"},
         {"format", "fn format(fmt: String, ...) -> String"},
         {"len", "fn len(value: String | Array<T> | Map<K, V>) -> Int"},
+        {"Set", "type Set<T>  // insertion-ordered set (linear scan): Set { ... }, Set::new(), .insert/.remove/.contains/.len/.values/.iter"},
+        {"Set::new", "fn Set::new<T>() -> Set<T>  // empty set (or Set::new::<T>())"},
+        {"values", "fn values(self) -> Array<T>  // Set<T>/Map<K, V>: insertion-order snapshot"},
         {"str", "fn str(value: T) -> String"},
         {"int", "fn int(value: Int | Float | Bool | String) -> Int"},
         {"float", "fn float(value: Int | Float | String) -> Float"},
@@ -1782,6 +1792,19 @@ void addBuiltinMemberMethods(const TypePtr& rt, const TypeView& view,
             add("values_iter", "fn values_iter(self) -> Iterator<" + v + ">");
             break;
         }
+        case TypeKind::Set: {
+            std::string t = argStr(0, "T");
+            add("len", "fn len(self) -> Int");
+            add("is_empty", "fn is_empty(self) -> Bool");
+            add("insert", "fn insert(self, value: " + t + ") -> Bool");
+            add("remove", "fn remove(self, value: " + t + ") -> Bool");
+            add("contains", "fn contains(self, value: " + t + ") -> Bool");
+            add("clear", "fn clear(self) -> Unit");
+            add("values", "fn values(self) -> Array<" + t + ">");
+            add("iter", "fn iter(self) -> Iterator<" + t + ">");
+            add("into_iter", "fn into_iter(self) -> Iterator<" + t + ">");
+            break;
+        }
         case TypeKind::Range: {
             add("iter", "fn iter(self) -> Iterator<Int>");
             add("into_iter", "fn into_iter(self) -> Iterator<Int>");
@@ -2167,6 +2190,10 @@ void collectPathItems(const Program& prog, const SemaResult* sema, const std::st
         addUniqueEntry(out, "new", 2, "fn Once::new() -> Once");
         return;
     }
+    if (q == "Set") {
+        addUniqueEntry(out, "new", 2, "fn Set::new<T>() -> Set<T>");
+        return;
+    }
     if (q == "Ordering") {
         addUniqueEntry(out, "Relaxed", 21, "Ordering::Relaxed");
         addUniqueEntry(out, "Acquire", 21, "Ordering::Acquire");
@@ -2444,6 +2471,10 @@ struct ScopeWalker {
             return;
         }
         for (auto& a : p->args) addPattern(a);
+        if (p->kind == Pattern::Kind::Array && p->rest_has_binding && !p->rest_name.empty() &&
+            p->rest_name != "_") {
+            addBinding(p->rest_name, p->type ? view.str(p->type) : "Array<?>");
+        }
     }
     void walkBlock(const BlockPtr& b) {
         if (!b || depth > 250) return;
@@ -2894,8 +2925,12 @@ struct RenameWalker {
         } else if (p->kind == Pattern::Kind::Struct && !p->struct_fields.empty()) {
             for (auto& f : p->struct_fields) walkPattern(f.second);
         } else if (p->kind == Pattern::Kind::EnumVariant || p->kind == Pattern::Kind::Or ||
-                   p->kind == Pattern::Kind::Struct) {
+                   p->kind == Pattern::Kind::Struct || p->kind == Pattern::Kind::Array) {
             for (auto& a : p->args) walkPattern(a);
+            if (p->kind == Pattern::Kind::Array && p->rest_has_binding &&
+                !p->rest_name.empty() && p->rest_name != "_") {
+                bindName(p->rest_name, p->loc);
+            }
         }
     }
     void walkBlock(const BlockPtr& b, bool newScope = true) {
@@ -3377,7 +3412,7 @@ bool isBuiltinTypeName(const std::string& n) {
         "Result", "Channel", "JoinHandle", "Json", "Iterator", "IterPair", "Indexed",
         "Box", "Mutex", "MutexGuard", "RwLock", "RwReadGuard", "RwWriteGuard", "Condvar",
         "Once", "Range", "Self",
-        "AtomicBool", "AtomicU8", "AtomicU16", "AtomicU32", "AtomicU64", "AtomicUsize", "Ordering",
+        "AtomicBool", "AtomicU8", "AtomicU16", "AtomicU32", "AtomicU64", "AtomicUsize", "Ordering", "Set",
     };
     return names.count(n) > 0;
 }

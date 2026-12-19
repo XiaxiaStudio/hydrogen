@@ -272,6 +272,7 @@ bool NativeCodegen::needsClone(const TypePtr& tIn) const {
         case TypeKind::Struct:
         case TypeKind::Enum:
         case TypeKind::Map:
+        case TypeKind::Set:
         case TypeKind::Box:
         case TypeKind::Dyn:
         case TypeKind::Iterator:
@@ -317,6 +318,8 @@ bool NativeCodegen::isDynPrintable(const TypePtr& tIn) const {
             case TypeKind::Map:
                 return t->args.size() == 2 && check(t->args[0], d + 1) &&
                        check(t->args[1], d + 1);
+            case TypeKind::Set:
+                return !t->args.empty() && check(t->args[0], d + 1);
             case TypeKind::Struct: {
                 if (!t->sdef) return false;
                 std::string key = typeToString(t);
@@ -373,6 +376,8 @@ bool NativeCodegen::isDynComparable(const TypePtr& tIn, int depth) const {
             case TypeKind::Map:
                 return t->args.size() == 2 && check(t->args[0], d + 1) &&
                        check(t->args[1], d + 1);
+            case TypeKind::Set:
+                return !t->args.empty() && check(t->args[0], d + 1);
             case TypeKind::Struct: {
                 if (!t->sdef) return false;
                 std::string key = typeToString(t);
@@ -443,6 +448,8 @@ void NativeCodegen::requireConcrete(const TypePtr& tIn, const SourceLoc& loc,
     } else if (t->kind == TypeKind::Map && t->args.size() == 2) {
         requireConcrete(t->args[0], loc, what);
         requireConcrete(t->args[1], loc, what);
+    } else if (t->kind == TypeKind::Set && !t->args.empty()) {
+        requireConcrete(t->args[0], loc, what);
     } else if (t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
         for (auto& a : t->args) requireConcrete(a, loc, what);
     }
@@ -467,6 +474,8 @@ std::string NativeCodegen::mangleType(const TypePtr& tIn) const {
         case TypeKind::Map:
             return "M" + (t->args.size() == 2 ? mangleType(t->args[0]) + mangleType(t->args[1])
                                               : std::string("z")) + "Z";
+        case TypeKind::Set:
+            return "T" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
         case TypeKind::Struct: {
             StructDecl* sd = t->sdef;
             std::string s = "S" + std::to_string(sd ? sd->name.size() : 0) + "_" +
@@ -895,7 +904,8 @@ bool NativeCodegen::isScalarLocalType(const TypePtr& t) const {
 bool NativeCodegen::isPointerLocalType(const TypePtr& t) const {
     TypePtr c = concrete(t);
     if (!c) return false;
-    return c->kind == TypeKind::Array || c->kind == TypeKind::Map;
+    return c->kind == TypeKind::Array || c->kind == TypeKind::Map ||
+           c->kind == TypeKind::Set;
 }
 
 // Visit every block that appears inside an expression (if/else arms, block
@@ -948,6 +958,9 @@ void walkExprBlocks(const ExprPtr& e, const Fn& visitBlock) {
                 walkExprBlocks(kv.first, visitBlock);
                 walkExprBlocks(kv.second, visitBlock);
             }
+            break;
+        case Expr::Kind::SetLit:
+            for (auto& a : e->args) walkExprBlocks(a, visitBlock);
             break;
         case Expr::Kind::StructInit:
             for (auto& f : e->fields) walkExprBlocks(f.second, visitBlock);
@@ -1794,6 +1807,16 @@ void NativeCodegen::emitCloneHelper(const TypePtr& tIn, const std::string& label
         return;
     }
 
+    if (t->kind == TypeKind::Set) {
+        TypePtr elem = t->args.empty() ? nullptr : concrete(t->args[0]);
+        std::string cl = (elem && needsClone(elem)) ? ensureCloneHelper(elem) : "";
+        ldLocal(X0, srcSlot);
+        if (!cl.empty()) asm_.movAbs(X1, cl); else asm_.movz(X1, 0);
+        asm_.bl("h_rt_set_clone");
+        helperEpilogue(frameAt);
+        return;
+    }
+
     if (t->kind == TypeKind::Box) {
         // Box<T>: one fresh 8-byte cell holding a deep clone of the payload
         // slot. Scalar payloads are copied; heap aggregates are cloned with
@@ -2018,6 +2041,51 @@ void NativeCodegen::emitEqHelper(const TypePtr& tIn, const std::string& label) {
         asm_.bl("h_rt_map_get");
         ldLocal(X1, valBSlot);
         asm_.bl(eqVal);
+        asm_.cbz(X0, falseLabel);
+        ldLocal(X1, idxSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, idxSlot);
+        asm_.b(loop);
+    } else if (t->kind == TypeKind::Set) {
+        TypePtr et = t->args.empty() ? nullptr : concrete(t->args[0]);
+        if (!et) {
+            unsupported(SourceLoc{}, "equality for Set without an element type");
+        }
+        std::string eqElem = ensureEqHelper(et);
+        // Length compare first.
+        ldLocal(X0, aSlot);
+        asm_.bl("h_rt_set_len");
+        int lenASlot = allocSlot();
+        stLocal(X0, lenASlot);
+        ldLocal(X0, bSlot);
+        asm_.bl("h_rt_set_len");
+        ldLocal(X1, lenASlot);
+        asm_.cmp(X0, X1);
+        asm_.bcond(NE, falseLabel);
+        // Elements of a in insertion order; every one must be in b.
+        ldLocal(X0, aSlot);
+        asm_.movz(X1, 0);
+        asm_.bl("h_rt_set_values");
+        if (isBoolElem(et)) emitBoolArrayFromSlots();
+        int valsSlot = allocSlot();
+        stLocal(X0, valsSlot);
+        int idxSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, idxSlot);
+        int elemSlot = allocSlot();
+        std::string loop = newLabel("eq_set");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenASlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, trueLabel);
+        ldLocal(X3, valsSlot);
+        emitLoadElem(X3, X1, X0, et);
+        stLocal(X0, elemSlot);
+        ldLocal(X0, bSlot);
+        ldLocal(X1, elemSlot);
+        asm_.movAbs(X2, eqElem);
+        asm_.bl("h_rt_set_contains");
         asm_.cbz(X0, falseLabel);
         ldLocal(X1, idxSlot);
         asm_.addi(X1, X1, 1);
@@ -2389,7 +2457,7 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
     }
     if (t->kind != TypeKind::Array && t->kind != TypeKind::Struct &&
         t->kind != TypeKind::Enum && t->kind != TypeKind::Map &&
-        t->kind != TypeKind::Box) {
+        t->kind != TypeKind::Set && t->kind != TypeKind::Box) {
         unsupported(SourceLoc{}, "cannot format a value of type '" + typeToString(t) + "'");
     }
 
@@ -2584,6 +2652,52 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
         asm_.b(loop);
         asm_.bind(done);
         appendConst("}");
+        ldLocal(X0, accSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    if (t->kind == TypeKind::Set) {
+        TypePtr et = t->args.empty() ? nullptr : concrete(t->args[0]);
+        if (!et) unsupported(SourceLoc{}, "cannot format a Set without an element type");
+        setAcc("Set([");
+        int valsSlot = allocSlot();
+        ldLocal(X0, vSlot);
+        asm_.movz(X1, 0);
+        asm_.bl("h_rt_set_values");
+        if (isBoolElem(et)) emitBoolArrayFromSlots();
+        stLocal(X0, valsSlot);
+        int lenSlot = allocSlot();
+        ldLocal(X1, valsSlot);
+        asm_.ldr(X0, X1, 0);
+        stLocal(X0, lenSlot);
+        int idxSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, idxSlot);
+        std::string loop = newLabel("str_set");
+        std::string done = newLabel("str_set_done");
+        std::string nocomma = newLabel("str_set_nocomma");
+        asm_.bind(loop);
+        ldLocal(X1, idxSlot);
+        ldLocal(X2, lenSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, done);
+        ldLocal(X1, idxSlot);
+        asm_.cbz(X1, nocomma);
+        appendConst(", ");
+        asm_.bind(nocomma);
+        int eSlot = allocSlot();
+        ldLocal(X1, valsSlot);
+        ldLocal(X2, idxSlot);
+        emitLoadElem(X1, X2, X0, et);
+        stLocal(X0, eSlot);
+        appendValueSlot(eSlot, et);
+        ldLocal(X4, idxSlot);
+        asm_.addi(X4, X4, 1);
+        stLocal(X4, idxSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        appendConst("])");
         ldLocal(X0, accSlot);
         helperEpilogue(frameAt);
         return;
@@ -4042,6 +4156,7 @@ bool NativeCodegen::isFreshExpr(const ExprPtr& e) const {
         case Expr::Kind::StringLit:
         case Expr::Kind::ArrayLit:
         case Expr::Kind::MapLit:
+        case Expr::Kind::SetLit:
         case Expr::Kind::Lambda:
         case Expr::Kind::StructInit:
         case Expr::Kind::Call:
@@ -4243,6 +4358,9 @@ void NativeCodegen::evalExprCore(const ExprPtr& e) {
             break;
         case Expr::Kind::MapLit:
             evalMapLit(e);
+            break;
+        case Expr::Kind::SetLit:
+            evalSetLit(e);
             break;
         case Expr::Kind::Block:
             evalBlock(e->block);
@@ -4881,6 +4999,7 @@ void NativeCodegen::evalBinary(const ExprPtr& e) {
 
     if (isCmp && (lt->kind == TypeKind::Array || lt->kind == TypeKind::Struct ||
                   lt->kind == TypeKind::Enum || lt->kind == TypeKind::Map ||
+                  lt->kind == TypeKind::Set ||
                   lt->kind == TypeKind::Box || lt->kind == TypeKind::Unit ||
                   lt->kind == TypeKind::Json || lt->kind == TypeKind::Dyn)) {
         if (op != "==" && op != "!=") {
@@ -5460,6 +5579,38 @@ void NativeCodegen::evalMapLit(const ExprPtr& e) {
     ldLocal(X0, mapSlot);
 }
 
+void NativeCodegen::evalSetLit(const ExprPtr& e) {
+    TypePtr st = concrete(e->type);
+    if (!st || st->kind != TypeKind::Set || st->args.empty()) {
+        unsupported(e->loc, "internal error: set literal is not a Set type");
+    }
+    TypePtr et = concrete(st->args[0]);
+    requireConcrete(et, e->loc, "Set element");
+    std::string eq = ensureEqHelper(et);
+    asm_.movz(X0, 0);
+    asm_.bl("h_rt_set_new");
+    int setSlot = allocSlot();
+    stLocal(X0, setSlot);
+    int elemSlot = allocSlot();
+    for (auto& arg : e->args) {
+        // Borrowed arguments (variables/places) are deep cloned; fresh values
+        // are moved, matching Map literal / insert value semantics.
+        evalOwned(arg, et);
+        if (isFloatT(et)) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, elemSlot);
+        } else {
+            if (et->kind == TypeKind::Unit) asm_.movz(X0, 0);
+            stLocal(X0, elemSlot);
+        }
+        ldLocal(X0, setSlot);
+        ldLocal(X1, elemSlot);
+        asm_.movAbs(X2, eq);
+        asm_.bl("h_rt_set_insert");
+    }
+    ldLocal(X0, setSlot);
+}
+
 void NativeCodegen::evalIf(const ExprPtr& e) {
     TypePtr ct = concrete(e->a->type);
     if (ct && ct->kind == TypeKind::Never) {
@@ -5609,6 +5760,25 @@ void NativeCodegen::evalLambda(const ExprPtr& e) {
     });
 }
 
+// True when the pattern (or any nested pattern, including an array rest
+// binding) introduces at least one variable binding. Used by array pattern
+// lowering to decide whether the extracted element must be deep-cloned before
+// matching so bindings observe H value semantics.
+static bool patternHasBindings(const PatternPtr& p) {
+    if (!p) return false;
+    if (p->kind == Pattern::Kind::Binding) return true;
+    if (p->kind == Pattern::Kind::Array && p->rest_has_binding && p->rest_name != "_") {
+        return true;
+    }
+    for (auto& a : p->args) {
+        if (patternHasBindings(a)) return true;
+    }
+    for (auto& f : p->struct_fields) {
+        if (patternHasBindings(f.second)) return true;
+    }
+    return false;
+}
+
 void NativeCodegen::emitPatternMatch(const PatternPtr& p, const TypePtr& valTIn, int valSlot,
                                      const std::string& failLabel,
                                      std::vector<BindInfo>& bindings) {
@@ -5717,6 +5887,125 @@ void NativeCodegen::emitPatternMatch(const PatternPtr& p, const TypePtr& valTIn,
                 emitLoadField(X1, st, static_cast<int>(i), fields[i], X0);
                 stLocal(X0, subSlot);
                 emitPatternMatch(p->args[i], fields[i], subSlot, failLabel, bindings);
+            }
+            return;
+        }
+        case Pattern::Kind::Array: {
+            // Array layout: [0] = len, [8] = cap, [16..] = 8-byte element slots
+            // (Array<Bool> is bit-packed; emitLoadElem/emitStoreElem hide the
+            // difference). A fixed-length pattern checks len == n; a rest
+            // pattern checks len >= prefix + suffix. Element patterns are
+            // matched recursively; extracted elements are deep-cloned before
+            // matching whenever the sub-pattern binds a variable so bindings
+            // never alias the scrutinee (value semantics, no consumption).
+            TypePtr at = concrete(p->type);
+            if (!at || at->kind != TypeKind::Array || at->args.empty()) {
+                unsupported(p->loc, "internal error: array pattern without an Array type");
+            }
+            TypePtr elemT = concrete(at->args[0]);
+            if (!elemT) unsupported(p->loc, "internal error: array pattern element type unknown");
+            const int total = static_cast<int>(p->args.size());
+            int restPos = p->has_rest ? p->rest_pos : -1;
+            const int prefix = p->has_rest ? restPos : total;
+            const int suffix = p->has_rest ? total - restPos : 0;
+            if (p->has_rest && (restPos < 0 || restPos > total)) {
+                unsupported(p->loc, "internal error: invalid array pattern rest position");
+            }
+            if (p->has_rest) {
+                if (prefix + suffix > 0) {
+                    ldLocal(X0, valSlot);
+                    asm_.ldr(X1, X0, 0);  // len
+                    asm_.movImm(X2, static_cast<uint64_t>(prefix + suffix));
+                    asm_.cmp(X1, X2);
+                    asm_.bcond(LT, failLabel);
+                }
+            } else {
+                ldLocal(X0, valSlot);
+                asm_.ldr(X1, X0, 0);  // len
+                asm_.movImm(X2, static_cast<uint64_t>(total));
+                asm_.cmp(X1, X2);
+                asm_.bcond(NE, failLabel);
+            }
+            auto matchElemAt = [&](const PatternPtr& sub, int indexReg) {
+                int subSlot = allocSlot();
+                ldLocal(X0, valSlot);
+                emitLoadElem(X0, indexReg, X0, elemT);
+                if (needsClone(elemT) && patternHasBindings(sub)) {
+                    emitCloneValue(elemT);
+                }
+                stLocal(X0, subSlot);
+                emitPatternMatch(sub, elemT, subSlot, failLabel, bindings);
+            };
+            // Prefix elements at fixed indices 0 .. prefix-1.
+            for (int i = 0; i < prefix; ++i) {
+                if (i == 0) asm_.movz(X2, 0);
+                else asm_.movImm(X2, static_cast<uint64_t>(i));
+                matchElemAt(p->args[static_cast<size_t>(i)], X2);
+            }
+            // Suffix elements at indices len-suffix .. len-1.
+            for (int j = 0; j < suffix; ++j) {
+                ldLocal(X0, valSlot);
+                asm_.ldr(X2, X0, 0);  // len
+                asm_.movImm(X3, static_cast<uint64_t>(suffix - j));
+                asm_.sub(X2, X2, X3);
+                matchElemAt(p->args[static_cast<size_t>(prefix + j)], X2);
+            }
+            // Optional rest binding: snapshot of the middle slice as a fresh
+            // Array with deep-cloned elements.
+            if (p->has_rest && p->rest_has_binding && !p->rest_name.empty() &&
+                p->rest_name != "_") {
+                int restSlot = allocSlot();
+                if (prefix == 0 && suffix == 0) {
+                    ldLocal(X0, valSlot);
+                    emitCloneValue(at);
+                    stLocal(X0, restSlot);
+                } else {
+                    int nSlot = allocSlot();
+                    ldLocal(X0, valSlot);
+                    asm_.ldr(X0, X0, 0);
+                    if (prefix + suffix > 0) {
+                        asm_.movImm(X1, static_cast<uint64_t>(prefix + suffix));
+                        asm_.sub(X0, X0, X1);
+                    }
+                    stLocal(X0, nSlot);
+                    ldLocal(X0, nSlot);
+                    emitArrayNew(elemT);  // allocates capacity n
+                    stLocal(X0, restSlot);
+                    ldLocal(X1, restSlot);
+                    ldLocal(X2, nSlot);
+                    asm_.str(X2, X1, 0);  // len = n
+                    int iSlot = allocSlot();
+                    asm_.movz(X0, 0);
+                    stLocal(X0, iSlot);
+                    std::string loop = newLabel("pat_rest_loop");
+                    std::string done = newLabel("pat_rest_done");
+                    asm_.bind(loop);
+                    ldLocal(X1, iSlot);
+                    ldLocal(X2, nSlot);
+                    asm_.cmp(X1, X2);
+                    asm_.bcond(GE, done);
+                    ldLocal(X2, iSlot);
+                    if (prefix > 0) {
+                        asm_.movImm(X3, static_cast<uint64_t>(prefix));
+                        asm_.add(X2, X2, X3);
+                    }
+                    ldLocal(X0, valSlot);
+                    emitLoadElem(X0, X2, X0, elemT);
+                    if (needsClone(elemT)) emitCloneValue(elemT);
+                    ldLocal(X3, iSlot);
+                    ldLocal(X4, restSlot);
+                    emitStoreElem(X4, X3, X0, elemT);
+                    ldLocal(X4, iSlot);
+                    asm_.addi(X4, X4, 1);
+                    stLocal(X4, iSlot);
+                    asm_.b(loop);
+                    asm_.bind(done);
+                }
+                BindInfo b;
+                b.name = p->rest_name;
+                b.slot = restSlot;
+                b.type = at;
+                bindings.push_back(b);
             }
             return;
         }
@@ -6325,6 +6614,16 @@ void NativeCodegen::evalCall(const ExprPtr& e) {
                 asm_.str(X1, X0, 0);
                 return;
             }
+            if (callee->ref_name == "Set::new") {
+                TypePtr st = concrete(e->type);
+                if (!st || st->kind != TypeKind::Set || st->args.empty()) {
+                    unsupported(e->loc, "internal error: Set::new without a Set type");
+                }
+                requireConcrete(concrete(st->args[0]), e->loc, "Set element");
+                asm_.movz(X0, 0);
+                asm_.bl("h_rt_set_new");
+                return;
+            }
             if (callee->ref_name == "Mutex::new" || callee->ref_name == "RwLock::new") {
                 TypePtr mt = concrete(e->type);
                 bool isMutex = callee->ref_name == "Mutex::new";
@@ -6904,6 +7203,7 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
         if (at->kind == TypeKind::Array) asm_.ldr(X0, X0, 0);
         else if (at->kind == TypeKind::String) asm_.ldur(X0, X0, -8);
         else if (at->kind == TypeKind::Map) asm_.bl("h_rt_map_len");
+        else if (at->kind == TypeKind::Set) asm_.bl("h_rt_set_len");
         else if (at->kind == TypeKind::Never) asm_.movz(X0, 0);
         else unsupported(e->loc, "len() is only supported for arrays, strings, and maps by the "
                                  "native backend yet");
@@ -7568,6 +7868,115 @@ void NativeCodegen::emitMapMethod(const ExprPtr& e, const TypePtr& recvT, const 
         return;
     }
     unsupported(e->loc, "Map method '" + name + "' is not supported by the native backend yet");
+}
+
+void NativeCodegen::emitSetMethod(const ExprPtr& e, const TypePtr& recvT, const std::string& name) {
+    if (recvT->args.empty()) {
+        unsupported(e->loc, "internal error: Set method without an element type");
+    }
+    TypePtr T = concrete(recvT->args[0]);
+    std::string eq = ensureEqHelper(T);
+    std::string cl = needsClone(T) ? ensureCloneHelper(T) : "";
+    auto need = [&](size_t n) {
+        if (e->args.size() != n) {
+            unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                    " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    auto evalSet = [&]() -> int {
+        int s = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, s);
+        return s;
+    };
+    auto evalElemSlot = [&](const ExprPtr& ve) -> int {
+        int s = allocSlot();
+        evalOwned(ve, T);
+        if (isFloatT(T)) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, s);
+        } else {
+            if (T->kind == TypeKind::Unit) asm_.movz(X0, 0);
+            stLocal(X0, s);
+        }
+        return s;
+    };
+    if (name == "len") {
+        need(0);
+        evalSet();
+        asm_.bl("h_rt_set_len");
+        return;
+    }
+    if (name == "is_empty") {
+        need(0);
+        evalSet();
+        asm_.bl("h_rt_set_len");
+        asm_.cmpi(X0, 0);
+        asm_.cset(X0, EQ);
+        return;
+    }
+    if (name == "insert") {
+        need(1);
+        int setSlot = evalSet();
+        int elemSlot = evalElemSlot(e->args[0]);
+        ldLocal(X0, setSlot);
+        ldLocal(X1, elemSlot);
+        asm_.movAbs(X2, eq);
+        asm_.bl("h_rt_set_insert");  // x0 = 1 when newly inserted
+        return;
+    }
+    if (name == "contains") {
+        need(1);
+        int setSlot = evalSet();
+        int elemSlot = evalElemSlot(e->args[0]);
+        ldLocal(X0, setSlot);
+        ldLocal(X1, elemSlot);
+        asm_.movAbs(X2, eq);
+        asm_.bl("h_rt_set_contains");
+        return;
+    }
+    if (name == "remove") {
+        need(1);
+        int setSlot = evalSet();
+        int elemSlot = evalElemSlot(e->args[0]);
+        ldLocal(X0, setSlot);
+        ldLocal(X1, elemSlot);
+        asm_.movAbs(X2, eq);
+        asm_.bl("h_rt_set_remove");  // x0 = 1 when removed
+        return;
+    }
+    if (name == "clear") {
+        need(0);
+        evalSet();
+        asm_.bl("h_rt_set_clear");
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (name == "values") {
+        need(0);
+        int setSlot = evalSet();
+        ldLocal(X0, setSlot);
+        if (!cl.empty()) asm_.movAbs(X1, cl); else asm_.movz(X1, 0);
+        asm_.bl("h_rt_set_values");
+        if (isBoolElem(T)) emitBoolArrayFromSlots();
+        return;
+    }
+    if (name == "iter" || name == "into_iter") {
+        need(0);
+        int setSlot = evalSet();
+        // Snapshot: values() deep-clones borrowed elements, so later set
+        // mutations cannot affect an iterator that was already created.
+        ldLocal(X0, setSlot);
+        if (!cl.empty()) asm_.movAbs(X1, cl); else asm_.movz(X1, 0);
+        asm_.bl("h_rt_set_values");
+        if (isBoolElem(T)) emitBoolArrayFromSlots();
+        int arrSlot = allocSlot();
+        stLocal(X0, arrSlot);
+        int node = emitMakeArrayIterNode(T, arrSlot);
+        ldLocal(X0, node);
+        return;
+    }
+    unsupported(e->loc, "Set method '" + name + "' is not supported by the native backend yet");
 }
 
 void NativeCodegen::emitOptionResultMethod(const ExprPtr& e, const TypePtr& recvT,
@@ -8599,6 +9008,10 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
         }
         if (rt->kind == TypeKind::Map) {
             emitMapMethod(e, rt, name);
+            return;
+        }
+        if (rt->kind == TypeKind::Set) {
+            emitSetMethod(e, rt, name);
             return;
         }
         if (rt->edef && rt->edef == sem_.option_def) {
@@ -10614,6 +11027,7 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode) {
     emitNativeStrRuntime(asm_);
     emitNativeFloatRuntime(asm_);
     emitNativeMapRuntime(asm_);
+    emitNativeSetRuntime(asm_);
     emitNativeIoRuntime(asm_);
     emitNativeJsonRuntime(asm_);
     emitNativeTcpRuntime(asm_);

@@ -179,3 +179,22 @@ fn atomic_demo() -> Int {
     if b.load(Ordering::Relaxed) { a.fetch_sub(1, Ordering::Relaxed) } else { a.fetch_or(1, o) }
     a.load(o) + v + c + b.load(Ordering::Relaxed).to_int()
 }
+fn array_set_demo(xs: Array<Int>) -> Int {
+    var s: Set<Int> = Set { 1, 2, 3 }
+    s.insert(4)
+    let t = Set::new::<Int>()
+    let e: Set<Int> = Set {}
+    let total = match xs {
+        [first,..rest] => first + rest.len() + s.len() + t.len() + e.len(),
+        [..init, last] => init.len() * 10 + last,
+        [a,.., z] => a + z,
+        [..] => s.values().len(),
+    }
+    if let [x, y,..] = xs { total + x + y } else { total }
+}
+fn set_generics_demo() -> Int {
+    var s = Set { "a", "b", "a" }
+    let m = Set { Option::Some(1), Option::None }
+    let eq = s == Set { "b", "a" }
+    if eq { s.len() + m.len() } else { 0 }
+}
