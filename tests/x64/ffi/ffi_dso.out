@@ -1,0 +1,15 @@
+add=-17
+neg=-7
+umul=1705032704
+big=5000000000
+strlen=8
+catlen=4 utf8=6
+greeting=hello from C
+null=[]
+even4=true even5=false
+truthy=true lowzero=false
+noop=ok
+scale=10 mix=13.5
+sum6=21 sum10=55
+sum9d=45
+mixstack=73

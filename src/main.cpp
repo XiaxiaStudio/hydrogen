@@ -199,18 +199,6 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
     loadFile(input, prog, loaded, searchPaths);
     Sema sema(prog);
     SemaResult result = sema.run();
-    if (target == kTargetX86_64 || target == kTargetX86_64Windows) {
-        // FFI flags are irrelevant to the x64 MVP backend (programs declaring
-        // extern functions are rejected by the code generator itself).
-        (void)includes;
-        (void)libs;
-        (void)ffiAbi;
-        (void)ffiSearchPaths;
-        const bool windows = target == kTargetX86_64Windows;
-        X64Codegen xg(prog, result);
-        return xg.generate(testMode,
-                           windows ? x64::X64Target::Windows : x64::X64Target::Linux);
-    }
     NativeFfiOptions ffi;
     ffi.includes = includes;
     ffi.libs = libs;
@@ -234,6 +222,14 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
                 ffi.searchPaths.push_back(s);
             }
         }
+    }
+    if (target == kTargetX86_64 || target == kTargetX86_64Windows) {
+        // x86-64 Linux uses the same FFI metadata (headers, link plan, ABI
+        // overrides); x86_64-windows rejects extern declarations in codegen.
+        const bool windows = target == kTargetX86_64Windows;
+        X64Codegen xg(prog, result, std::move(ffi));
+        return xg.generate(testMode,
+                           windows ? x64::X64Target::Windows : x64::X64Target::Linux);
     }
     NativeCodegen ng(prog, result, std::move(ffi));
     return ng.generate(testMode);
@@ -414,8 +410,9 @@ void printUsage(std::ostream& os) {
        << "x86_64-linux on x86-64 build hosts and aarch64-linux otherwise; the explicit\n"
        << "values accept aarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\n"
        << "x86_64-windows/x86-64-windows/x64-windows/win64.\n"
-       << "x86-64 output is a static syscall-only ELF (MVP: no FFI, no test mode); when\n"
-       << "running an x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\n"
+       << "x86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\n"
+       << "C/C++ libraries when the program declares extern \"C\" functions; when running\n"
+       << "an x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\n"
        << "qemu-x86_64-static binary (otherwise run reports an error). check/fmt are\n"
        << "target-independent and always use the syntax/sema front end.\n\n"
        << "x86_64-windows output is a PE32+ console executable importing only KERNEL32\n"

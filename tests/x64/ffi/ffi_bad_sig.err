@@ -1,0 +1,1 @@
+parameter 1 has Hydrogen type 'Int', which is not compatible with C type 'double' in header prototype 'double hf_scale(double, double)'

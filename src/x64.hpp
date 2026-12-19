@@ -318,6 +318,11 @@ public:
     void call(const std::string& label);             // E8 rel32
     void jmpReg(int reg);                            // FF /4, indirect jump
     void callReg(int reg);                           // FF /2, indirect call
+    // Indirect jump through a memory operand (FF /4).  The dynamic ELF
+    // builder uses `jmpIndirect(Mem::ripSym(gotSlot))` for its 6-byte PLT
+    // stubs (jmp qword ptr [rip + gotSlot]): the GOT slot is filled eagerly
+    // by ld.so at load time, so no lazy resolver stub is needed.
+    void jmpIndirect(const Mem& m);
     void ret();                                      // C3
     void push(int reg);                              // 50+rd
     void pop(int reg);                               // 58+rd
@@ -401,6 +406,42 @@ public:
     // by fixups) before the first call.
     Image buildElf(const std::string& entryLabel, uint64_t loadBase = 0x400000,
                    uint64_t pageAlign = 0x1000);
+
+    // -----------------------------------------------------------------------
+    // Dynamic ELF64 output (Linux FFI programs: extern "C")
+    // -----------------------------------------------------------------------
+    // One imported C symbol: `symbol` is the name emitted in .dynsym/.dynstr
+    // and `pltLabel` is the code label of its 16-byte PLT stub.  Call sites use
+    // `call(pltLabel)`; buildDynamicElf binds the stub, which is simply
+    //   jmp qword ptr [rip + got_slot]      (FF 25 rel32, padded with NOPs)
+    // because every relocation is resolved eagerly (DT_FLAGS=DF_BIND_NOW,
+    // DT_FLAGS_1=DF_1_NOW, DT_BIND_NOW): ld.so writes the resolved target
+    // address into the GOT slot before the entry point runs.
+    struct DynamicImport {
+        std::string symbol;
+        std::string pltLabel;
+    };
+    struct DynamicElfOptions {
+        std::vector<DynamicImport> imports;
+        std::vector<std::string> needed;    // DT_NEEDED library names
+        std::vector<std::string> runpaths;  // DT_RUNPATH directories (joined with ':')
+    };
+    // Assemble the emitted code/data into a dynamically linked, non-PIE
+    // (ET_EXEC, fixed loadBase) x86-64 Linux executable laid out like the
+    // static image plus PT_INTERP `/lib64/ld-linux-x86-64.so.2`:
+    //
+    //   ELF header + 6 phdrs (PT_PHDR, PT_INTERP, PT_LOAD R|X, PT_LOAD R|W,
+    //   PT_DYNAMIC, PT_GNU_STACK), code (+ PLT stubs appended at the end),
+    //   page-aligned RW data segment = program data + GOT + .dynstr + .dynsym
+    //   + SysV DT_HASH + .rela.plt + PT_DYNAMIC + interp string.
+    //
+    // The GOT holds 3 reserved slots (DT_PLTGOT points at its start) followed
+    // by one 8-byte R_X86_64_JUMP_SLOT (type 7) relocation slot per import.
+    // No section headers are emitted.  Like buildElf this patches fixups in
+    // `code`/`data`; it also appends the PLT stubs and dynamic tables, so it
+    // is intended to be called once, after all emission is complete.
+    Image buildDynamicElf(const std::string& entryLabel, const DynamicElfOptions& options,
+                          uint64_t loadBase = 0x400000, uint64_t pageAlign = 0x1000);
 
     // -----------------------------------------------------------------------
     // PE64 (x86-64 Windows) output
@@ -496,6 +537,9 @@ private:
     void emitU64(uint64_t v);
 
     void emitAluImm(int ext, int dst, int32_t imm);
+    // Patch Branch32/Rip32/Abs64 fixups against the final segment bases (shared
+    // by buildElf and buildDynamicElf).
+    void patchFixups(uint64_t codeBase, uint64_t dataBase);
     uint64_t resolveSymbol(const std::string& symbol, uint64_t codeBase, uint64_t dataBase,
                            bool* isCode = nullptr) const;
 };

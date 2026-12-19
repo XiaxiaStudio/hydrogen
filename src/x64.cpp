@@ -52,6 +52,25 @@ void put64(std::vector<uint8_t>& b, size_t off, uint64_t v) {
     for (int i = 0; i < 8; ++i) b[off + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
 }
 
+void append64(std::vector<uint8_t>& b, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+
+// SysV ELF hash used by DT_HASH (only emitted for completeness; the main
+// executable exports no symbols, so the dynamic linker never looks up a
+// symbol in our hash table, but the table must be well formed for tools and
+// future exports).
+uint32_t elfHash(const std::string& s) {
+    uint32_t h = 0;
+    for (unsigned char c : s) {
+        h = (h << 4) + c;
+        uint32_t g = h & 0xF0000000u;
+        if (g) h ^= g >> 24;
+        h &= ~g;
+    }
+    return h;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -647,6 +666,12 @@ void Asm::jmpReg(int reg) {
     emitOp(0xFF, false, false, 4, reg);  // jmp r/m64
 }
 
+void Asm::jmpIndirect(const Mem& m) {
+    // jmp r/m64 (FF /4); with Mem::ripSym this is `jmp qword ptr [rip+disp32]`
+    // (FF 25 rel32), the 6-byte PLT stub used by the dynamic ELF builder.
+    emitOp(0xFF, false, false, 4, 0, &m);
+}
+
 void Asm::callReg(int reg) {
     checkGpr(reg, "callReg");
     emitOp(0xFF, false, false, 2, reg);  // call r/m64
@@ -895,43 +920,7 @@ Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase, uint6
     const uint64_t entry = codeBase + entryOffset;
 
     // Patch fixups into `code` (in place, so buildElf can be called again).
-    for (const Fixup& f : fixups_) {
-        bool targetIsCode = false;
-        const uint64_t target = resolveSymbol(f.symbol, codeBase, dataBase, &targetIsCode);
-        if (f.kind == Fixup::Kind::Abs64) {
-            if (f.at + 8 > code.size()) {
-                throw std::runtime_error("x64 assembler: internal fixup offset out of range");
-            }
-            for (int i = 0; i < 8; ++i) {
-                code[f.at + static_cast<size_t>(i)] =
-                    static_cast<uint8_t>((target >> (8 * i)) & 0xFF);
-            }
-            continue;
-        }
-        if (f.kind == Fixup::Kind::Branch32 && !targetIsCode) {
-            throw std::runtime_error("x64 assembler: branch/call target '" + f.symbol +
-                                     "' is a data label, not code");
-        }
-        if (f.at + 4 > code.size()) {
-            throw std::runtime_error("x64 assembler: internal fixup offset out of range");
-        }
-        const uint64_t next = codeBase + static_cast<uint64_t>(f.at) + 4;
-        // rel32 displacement, computed modulo 2^64; a displacement fits in a
-        // signed 32-bit field iff its two's-complement residue is <= 0x7fffffff
-        // (non-negative) or >= 0xffffffff80000000 (negative).
-        const uint64_t rawDelta = target - next;
-        const bool fitsRel32 =
-            rawDelta <= 0x7FFFFFFFull || rawDelta >= 0xFFFFFFFF80000000ull;
-        if (!fitsRel32) {
-            throw std::runtime_error("x64 assembler: rel32 target '" + f.symbol +
-                                     "' is out of range");
-        }
-        const uint32_t bits = static_cast<uint32_t>(rawDelta);
-        for (int i = 0; i < 4; ++i) {
-            code[f.at + static_cast<size_t>(i)] =
-                static_cast<uint8_t>((bits >> (8 * i)) & 0xFF);
-        }
-    }
+    patchFixups(codeBase, dataBase);
 
     // Assemble the file image.
     const uint64_t fileSize = dataFileOff + dataPayload;
@@ -997,6 +986,313 @@ Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase, uint6
     out.dataFileOffset = dataFileOff;
     out.codeSize = codeBytes;
     out.dataSize = static_cast<uint64_t>(data.size());
+    return out;
+}
+
+void Asm::patchFixups(uint64_t codeBase, uint64_t dataBase) {
+    for (const Fixup& f : fixups_) {
+        bool targetIsCode = false;
+        const uint64_t target = resolveSymbol(f.symbol, codeBase, dataBase, &targetIsCode);
+        if (f.kind == Fixup::Kind::Abs64) {
+            if (f.at + 8 > code.size()) {
+                throw std::runtime_error("x64 assembler: internal fixup offset out of range");
+            }
+            for (int i = 0; i < 8; ++i) {
+                code[f.at + static_cast<size_t>(i)] =
+                    static_cast<uint8_t>((target >> (8 * i)) & 0xFF);
+            }
+            continue;
+        }
+        if (f.kind == Fixup::Kind::Branch32 && !targetIsCode) {
+            throw std::runtime_error("x64 assembler: branch/call target '" + f.symbol +
+                                     "' is a data label, not code");
+        }
+        if (f.at + 4 > code.size()) {
+            throw std::runtime_error("x64 assembler: internal fixup offset out of range");
+        }
+        const uint64_t next = codeBase + static_cast<uint64_t>(f.at) + 4;
+        // rel32 displacement, computed modulo 2^64; a displacement fits in a
+        // signed 32-bit field iff its two's-complement residue is <= 0x7fffffff
+        // (non-negative) or >= 0xffffffff80000000 (negative).
+        const uint64_t rawDelta = target - next;
+        const bool fitsRel32 =
+            rawDelta <= 0x7FFFFFFFull || rawDelta >= 0xFFFFFFFF80000000ull;
+        if (!fitsRel32) {
+            throw std::runtime_error("x64 assembler: rel32 target '" + f.symbol +
+                                     "' is out of range");
+        }
+        const uint32_t bits = static_cast<uint32_t>(rawDelta);
+        for (int i = 0; i < 4; ++i) {
+            code[f.at + static_cast<size_t>(i)] =
+                static_cast<uint8_t>((bits >> (8 * i)) & 0xFF);
+        }
+    }
+}
+
+Asm::Image Asm::buildDynamicElf(const std::string& entryLabel,
+                                const DynamicElfOptions& options, uint64_t loadBase,
+                                uint64_t pageAlign) {
+    if (!isPow2(pageAlign) || pageAlign < 0x1000) {
+        throw std::invalid_argument("x64: pageAlign must be a power of two >= 0x1000");
+    }
+    if (loadBase % pageAlign != 0) {
+        throw std::invalid_argument("x64: loadBase must be aligned to pageAlign");
+    }
+    if (codeLabels.find(entryLabel) == codeLabels.end()) {
+        if (dataLabels.find(entryLabel) != dataLabels.end()) {
+            throw std::runtime_error("x64 assembler: entry label '" + entryLabel +
+                                     "' refers to data, not code");
+        }
+        throw std::runtime_error("x64 assembler: missing entry label '" + entryLabel + "'");
+    }
+    const uint64_t codeBefore = static_cast<uint64_t>(code.size());
+    if (codeBefore == 0) {
+        throw std::runtime_error("x64 assembler: entry label '" + entryLabel +
+                                 "' does not point at emitted code");
+    }
+
+    constexpr uint64_t kEhdrSize = 64;
+    constexpr uint64_t kPhdrSize = 56;
+    constexpr uint64_t kPhnum = 6;  // PHDR, INTERP, LOAD RX, LOAD RW, DYNAMIC, GNU_STACK
+    const uint64_t headerBytes = kEhdrSize + kPhdrSize * kPhnum;  // 0x190
+    const size_t N = options.imports.size();
+    // PLT stubs are appended to the code right after the program's code,
+    // aligned to 16 bytes; each is a 6-byte `jmp [rip+got_slot]` padded with
+    // NOPs.  The code segment starts immediately after the program headers
+    // (like the ARM64 dynamic builder); the RW segment is page-aligned.
+    const uint64_t codeFileOff = headerBytes;
+    const uint64_t stubBase = alignUp(codeBefore, 16);
+    const uint64_t finalCodeBytes = stubBase + static_cast<uint64_t>(N) * 16;
+    const uint64_t codeBase = loadBase + codeFileOff;
+    const uint64_t dataFileOff = alignUp(codeFileOff + finalCodeBytes, pageAlign);
+    const uint64_t dataBase = loadBase + dataFileOff;
+
+    // ---- Dynamic data, appended after the program's own data ----------------
+    auto alignData = [&](size_t alignment) {
+        while (data.size() % alignment != 0) data.push_back(0);
+    };
+    auto appendBytes = [&](const std::vector<uint8_t>& bytes, size_t alignment) -> size_t {
+        alignData(alignment);
+        size_t off = data.size();
+        data.insert(data.end(), bytes.begin(), bytes.end());
+        return off;
+    };
+
+    // GOT: 3 reserved slots (DT_PLTGOT points at its start) + one JUMP_SLOT
+    // slot per import.  Data labels are bound now so the PLT stubs emitted
+    // below can reference the slots through ordinary RIP-relative fixups.
+    alignData(8);
+    const size_t gotOff = data.size();
+    data.insert(data.end(), 3 * 8, 0);
+    std::vector<std::string> gotLabels;
+    gotLabels.reserve(N);
+    for (size_t i = 0; i < N; ++i) {
+        const std::string& label = options.imports[i].pltLabel;
+        if (label.empty()) throw std::runtime_error("x64 assembler: empty PLT label");
+        if (codeLabels.find(label) != codeLabels.end()) {
+            throw std::runtime_error("x64 assembler: duplicate PLT label '" + label + "'");
+        }
+        std::string got = ".x64_got_" + std::to_string(i);
+        dataBind(got);
+        data.insert(data.end(), 8, 0);
+        gotLabels.push_back(got);
+    }
+    const uint64_t gotV = dataBase + gotOff;
+
+    // .dynstr: leading NUL, DT_NEEDED library names, optional DT_RUNPATH, then
+    // imported symbol names.
+    std::vector<uint8_t> dynstr;
+    dynstr.push_back(0);
+    auto addDynStr = [&](const std::string& s) -> uint32_t {
+        uint32_t off = static_cast<uint32_t>(dynstr.size());
+        dynstr.insert(dynstr.end(), s.begin(), s.end());
+        dynstr.push_back(0);
+        return off;
+    };
+    std::vector<uint32_t> neededNameOff;
+    for (const std::string& lib : options.needed) neededNameOff.push_back(addDynStr(lib));
+    uint32_t runpathNameOff = 0;
+    bool hasRunpath = false;
+    if (!options.runpaths.empty()) {
+        std::string joined;
+        for (const std::string& dir : options.runpaths) {
+            if (dir.empty()) continue;
+            if (!joined.empty()) joined += ':';
+            joined += dir;
+        }
+        if (!joined.empty()) {
+            runpathNameOff = addDynStr(joined);
+            hasRunpath = true;
+        }
+    }
+    std::vector<uint32_t> symbolNameOff;
+    for (const DynamicImport& imp : options.imports) symbolNameOff.push_back(addDynStr(imp.symbol));
+
+    // .dynsym: null entry + one STB_GLOBAL/STT_FUNC/SHN_UNDEF entry per import.
+    std::vector<uint8_t> dynsym(24 * (N + 1), 0);
+    for (size_t i = 0; i < N; ++i) {
+        size_t e = 24 * (i + 1);
+        put32(dynsym, e + 0, symbolNameOff[i]);
+        dynsym[e + 4] = 0x12;  // (STB_GLOBAL << 4) | STT_FUNC
+    }
+
+    // SysV hash (DT_HASH): nbucket buckets + nchain chains.
+    const uint32_t nbucket = 4;
+    const uint32_t nchain = static_cast<uint32_t>(N + 1);
+    std::vector<uint32_t> buckets(nbucket, 0), chains(nchain, 0);
+    for (size_t i = 1; i <= N; ++i) {
+        uint32_t b = elfHash(options.imports[i - 1].symbol) % nbucket;
+        chains[i] = buckets[b];
+        buckets[b] = static_cast<uint32_t>(i);
+    }
+    std::vector<uint8_t> hash(8 + 4 * nbucket + 4 * nchain, 0);
+    put32(hash, 0, nbucket);
+    put32(hash, 4, nchain);
+    for (uint32_t i = 0; i < nbucket; ++i) put32(hash, 8 + 4 * i, buckets[i]);
+    for (uint32_t i = 0; i < nchain; ++i) put32(hash, 8 + 4 * nbucket + 4 * i, chains[i]);
+
+    // .rela.plt: one R_X86_64_JUMP_SLOT (type 7) per import; eager binding
+    // fills the GOT slots before the entry point runs.
+    std::vector<uint8_t> rela(24 * N, 0);
+    for (size_t i = 0; i < N; ++i) {
+        put64(rela, 24 * i + 0, gotV + (3 + i) * 8);
+        put64(rela, 24 * i + 8, ((static_cast<uint64_t>(i + 1)) << 32) | 7u);
+        put64(rela, 24 * i + 16, 0);
+    }
+
+    const size_t dynstrOff = appendBytes(dynstr, 8);
+    const size_t dynsymOff = appendBytes(dynsym, 8);
+    const size_t hashOff = appendBytes(hash, 8);
+    const size_t relaOff = appendBytes(rela, 8);
+    const uint64_t dynstrV = dataBase + dynstrOff;
+    const uint64_t dynsymV = dataBase + dynsymOff;
+    const uint64_t hashV = dataBase + hashOff;
+    const uint64_t relaV = dataBase + relaOff;
+
+    // PT_DYNAMIC entries (same set as the ARM64 dynamic builder, adapted to
+    // x86-64: DT_PLTREL=DT_RELA, R_X86_64_JUMP_SLOT relocations).
+    std::vector<std::pair<int64_t, uint64_t>> dyn;
+    for (size_t i = 0; i < options.needed.size(); ++i) {
+        dyn.push_back({1, neededNameOff[i]});  // DT_NEEDED
+    }
+    if (hasRunpath) dyn.push_back({29, runpathNameOff});  // DT_RUNPATH (colon-separated)
+    dyn.push_back({4, hashV});                    // DT_HASH
+    dyn.push_back({5, dynstrV});                  // DT_STRTAB
+    dyn.push_back({6, dynsymV});                  // DT_SYMTAB
+    dyn.push_back({10, dynstr.size()});           // DT_STRSZ
+    dyn.push_back({11, 24});                      // DT_SYMENT
+    dyn.push_back({3, gotV});                     // DT_PLTGOT
+    if (N > 0) {
+        dyn.push_back({2, 24 * N});               // DT_PLTRELSZ
+        dyn.push_back({20, 7});                   // DT_PLTREL = DT_RELA
+        dyn.push_back({23, relaV});               // DT_JMPREL
+    }
+    dyn.push_back({30, 0x8});                     // DT_FLAGS = DF_BIND_NOW
+    dyn.push_back({0x6ffffffb, 0x1});             // DT_FLAGS_1 = DF_1_NOW
+    dyn.push_back({24, 0});                       // DT_BIND_NOW
+    dyn.push_back({0, 0});                        // DT_NULL
+    std::vector<uint8_t> dynBytes;
+    for (const auto& kv : dyn) {
+        append64(dynBytes, static_cast<uint64_t>(kv.first));
+        append64(dynBytes, kv.second);
+    }
+    const size_t dynOff = appendBytes(dynBytes, 8);
+    const size_t dynSize = dynBytes.size();
+
+    const std::string interpPath = "/lib64/ld-linux-x86-64.so.2";
+    std::vector<uint8_t> interpBytes(interpPath.begin(), interpPath.end());
+    interpBytes.push_back(0);
+    const size_t interpOff = appendBytes(interpBytes, 1);
+
+    // PLT stubs: codeLabels[pltLabel] -> `jmp qword ptr [rip + got_slot]`
+    // (FF 25 rel32) padded with NOPs to a 16-byte slot.  Call sites already
+    // reference the label; patchFixups below resolves both the call rel32 and
+    // the stub's RIP-relative GOT reference.
+    while (static_cast<uint64_t>(code.size()) < stubBase) emitU8(0x90);
+    for (size_t i = 0; i < N; ++i) {
+        const std::string& label = options.imports[i].pltLabel;
+        bind(label);
+        const size_t slotStart = code.size();
+        jmpIndirect(Mem::ripSym(gotLabels[i]));
+        while (code.size() < slotStart + 16) emitU8(0x90);
+        if (code.size() != slotStart + 16) {
+            throw std::runtime_error("x64 assembler: internal PLT size mismatch");
+        }
+    }
+    if (static_cast<uint64_t>(code.size()) != finalCodeBytes) {
+        throw std::runtime_error("x64 assembler: internal PLT size mismatch");
+    }
+
+    patchFixups(codeBase, dataBase);
+
+    const uint64_t entryOffset = static_cast<uint64_t>(codeLabels.find(entryLabel)->second);
+    if (entryOffset >= code.size()) {
+        throw std::runtime_error("x64 assembler: entry label '" + entryLabel +
+                                 "' does not point at emitted code");
+    }
+    const uint64_t entry = codeBase + entryOffset;
+
+    // ---- Final image --------------------------------------------------------
+    const uint64_t dataBytes = data.size();
+    std::vector<uint8_t> image(static_cast<size_t>(dataFileOff + dataBytes), 0);
+    image[0] = 0x7F;
+    image[1] = 'E';
+    image[2] = 'L';
+    image[3] = 'F';
+    image[4] = 2;  // ELFCLASS64
+    image[5] = 1;  // ELFDATA2LSB
+    image[6] = 1;  // EV_CURRENT
+    image[7] = 0;  // ELFOSABI_NONE
+    put16(image, 16, 2);          // ET_EXEC
+    put16(image, 18, 62);         // EM_X86_64
+    put32(image, 20, 1);          // EV_CURRENT
+    put64(image, 24, entry);
+    put64(image, 32, 64);         // e_phoff
+    put64(image, 40, 0);          // e_shoff (no section headers)
+    put32(image, 48, 0);          // e_flags
+    put16(image, 52, 64);         // e_ehsize
+    put16(image, 54, 56);         // e_phentsize
+    put16(image, 56, static_cast<uint16_t>(kPhnum));
+    put16(image, 58, 64);         // e_shentsize (no sections; conventional value)
+    put16(image, 60, 0);          // e_shnum
+    put16(image, 62, 0);          // e_shstrndx
+
+    auto writePhdr = [&](size_t idx, uint32_t type, uint32_t flags, uint64_t p_offset,
+                         uint64_t p_vaddr, uint64_t filesz, uint64_t memsz, uint64_t align) {
+        size_t off = kEhdrSize + idx * kPhdrSize;
+        put32(image, off + 0, type);
+        put32(image, off + 4, flags);
+        put64(image, off + 8, p_offset);
+        put64(image, off + 16, p_vaddr);
+        put64(image, off + 24, p_vaddr);
+        put64(image, off + 32, filesz);
+        put64(image, off + 40, memsz);
+        put64(image, off + 48, align);
+    };
+    writePhdr(0, 6 /*PT_PHDR*/, 4 /*R*/, 64, loadBase + 64, kPhnum * kPhdrSize,
+              kPhnum * kPhdrSize, 8);
+    writePhdr(1, 3 /*PT_INTERP*/, 4 /*R*/, dataFileOff + interpOff, dataBase + interpOff,
+              interpBytes.size(), interpBytes.size(), 1);
+    writePhdr(2, 1 /*PT_LOAD*/, 5 /*R|X*/, 0, loadBase, codeFileOff + finalCodeBytes,
+              codeFileOff + finalCodeBytes, pageAlign);
+    writePhdr(3, 1 /*PT_LOAD*/, 6 /*R|W*/, dataFileOff, dataBase, dataBytes, dataBytes,
+              pageAlign);
+    writePhdr(4, 2 /*PT_DYNAMIC*/, 6 /*R|W*/, dataFileOff + dynOff, dataBase + dynOff, dynSize,
+              dynSize, 8);
+    writePhdr(5, 0x6474e551 /*PT_GNU_STACK*/, 6 /*R|W*/, 0, 0, 0, 0, 16);
+
+    std::memcpy(image.data() + static_cast<size_t>(codeFileOff), code.data(), code.size());
+    std::memcpy(image.data() + static_cast<size_t>(dataFileOff), data.data(), data.size());
+
+    Image out;
+    out.bytes = std::move(image);
+    out.entry = entry;
+    out.codeBase = codeBase;
+    out.dataBase = dataBase;
+    out.codeFileOffset = codeFileOff;
+    out.dataFileOffset = dataFileOff;
+    out.codeSize = finalCodeBytes;
+    out.dataSize = dataBytes;
     return out;
 }
 

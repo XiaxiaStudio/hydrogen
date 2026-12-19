@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "ast.hpp"
+#include "native_ffi.hpp"
 #include "sema.hpp"
 #include "x64.hpp"
 
@@ -35,7 +36,10 @@
 // with a source location; callers print it as "x64 backend: ...".
 class X64Codegen {
 public:
-    X64Codegen(Program& program, SemaResult& sema);
+    // `ffi` carries the --include/--link/--ffi-abi metadata (and project search
+    // paths) used by extern "C" programs; it is ignored when the program has
+    // no extern declarations (the static ELF path is unchanged).
+    X64Codegen(Program& program, SemaResult& sema, NativeFfiOptions ffi = {});
     ~X64Codegen();
     // `target` selects Linux ELF64 (default, unchanged) or Windows PE64
     // (--target=x86_64-windows).  The H-to-H ABI is identical on both; the
