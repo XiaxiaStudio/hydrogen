@@ -289,11 +289,15 @@ class RemoteError(RuntimeError):
 
 class Remote:
     def __init__(self, host: str, platform: str, remote_dir: Optional[str],
-                 timeout: int, verbose: bool, dry_run: bool) -> None:
+                 timeout: int, verbose: bool, dry_run: bool,
+                 wsl_distro: str = "docker-desktop") -> None:
         if not HOST_RE.match(host):
             raise RemoteError(f"invalid ssh host {host!r} (allowed: letters, digits, _ . @ : -)")
         self.host = host
         self.platform = platform
+        self.wsl_distro = wsl_distro
+        if platform == "wsl" and not re.fullmatch(r"[A-Za-z0-9_.-]+", wsl_distro):
+            raise RemoteError(f"invalid WSL distro name {wsl_distro!r}")
         self.timeout = timeout
         self.verbose = verbose
         self.dry_run = dry_run
@@ -370,7 +374,11 @@ class Remote:
         if override:
             if BAD_PATH_RE.search(override):
                 raise RemoteError(f"remote dir contains unsupported characters: {override!r}")
+            if self.platform == "wsl" and not re.fullmatch(r"[A-Za-z0-9_./-]+", override):
+                raise RemoteError(f"WSL remote dir must contain only [A-Za-z0-9_./-]: {override!r}")
             return override.replace("\\", "/")
+        if self.platform == "wsl":
+            return "/tmp/hydrogen-remote"
         if self.dry_run:
             return "/tmp/hydrogen-remote-dry" if self.platform == "linux" else "C:/Temp/hydrogen-remote"
         if self.platform == "windows":
@@ -393,11 +401,17 @@ class Remote:
             raise RemoteError("remote temp dir is empty")
         return base.rstrip("/")
 
+    def wsl(self, shell_cmd: str) -> str:
+        """Build a remote command that runs shell_cmd inside the WSL distro."""
+        return f"wsl -d {self.wsl_distro} {shell_cmd}"
+
     def make_dir(self, run_dir: str) -> None:
         if self.platform == "windows":
             cmd = ('powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command '
                    f'"New-Item -ItemType Directory -Force -Path {ps_quote(run_dir)} | Out-Null"')
             p = self.ssh(cmd)
+        elif self.platform == "wsl":
+            p = self.ssh(self.wsl("mkdir -p -- " + sh_quote(run_dir)))
         else:
             p = self.ssh("mkdir -p -- " + sh_quote(run_dir))
         if p.returncode != 0:
@@ -412,6 +426,8 @@ class Remote:
             cmd = ('powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command '
                    f'"Remove-Item -LiteralPath {ps_quote(run_dir)} -Recurse -Force '
                    f'-ErrorAction SilentlyContinue"')
+        elif self.platform == "wsl":
+            cmd = self.wsl("rm -rf -- " + sh_quote(run_dir))
         else:
             cmd = "rm -rf -- " + sh_quote(run_dir)
         p = self.ssh(cmd)
@@ -420,13 +436,48 @@ class Remote:
                   f"{p.stderr.decode('utf-8', 'replace').strip()}")
 
     def upload(self, local_files: list[pathlib.Path], run_dir: str) -> None:
-        self.scp([str(p) for p in local_files], run_dir)
+        if self.platform != "wsl":
+            self.scp([str(p) for p in local_files], run_dir)
+            return
+        # WSL filesystem is not reachable via scp: stream each file through
+        # `wsl -d DISTRO sh -c "cat > path"` on stdin.
+        for local in local_files:
+            remote_path = run_dir + "/" + local.name
+            data = local.read_bytes()
+            if self.dry_run:
+                print(f"[dry-run] wsl {self.wsl_distro} upload {remote_path} ({len(data)} bytes)")
+                continue
+            if self.verbose:
+                print(f"[wsl] upload {remote_path} ({len(data)} bytes)")
+            p = self.ssh(self.wsl(f'sh -c "cat > {remote_path}"'), stdin=data)
+            if p.returncode != 0:
+                raise RemoteError(f"WSL upload failed ({remote_path}): "
+                                  f"{p.stderr.decode('utf-8', 'replace').strip()}")
+
+    def download(self, remote_paths: list[str], local_dir: pathlib.Path) -> None:
+        if self.platform != "wsl":
+            self.scp_download(remote_paths, local_dir)
+            return
+        for remote_path in remote_paths:
+            if self.dry_run:
+                print(f"[dry-run] wsl {self.wsl_distro} download {remote_path}")
+                continue
+            if self.verbose:
+                print(f"[wsl] download {remote_path}")
+            p = self.ssh(self.wsl("cat " + sh_quote(remote_path)))
+            if p.returncode != 0:
+                # Missing capture files are reported by the caller (e.g. rc.txt).
+                continue
+            (local_dir / pathlib.Path(remote_path).name).write_bytes(p.stdout)
 
     def execute(self, run_dir: str, is_windows: bool, timeout: int) -> None:
         if is_windows:
             cmd = ('powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '
                    f'"{run_dir}/run.ps1"')
             p = self.ssh(cmd, timeout=timeout)
+        elif self.platform == "wsl":
+            p = self.ssh(self.wsl("sh -s"), stdin=(run_dir_script(run_dir)).encode("utf-8"),
+                         timeout=timeout)
         else:
             p = self.ssh("sh -s", stdin=(run_dir_script(run_dir)).encode("utf-8"), timeout=timeout)
         if p.returncode != 0:
@@ -434,6 +485,8 @@ class Remote:
                               f"{p.stderr.decode('utf-8', 'replace').strip()}")
 
     def __str__(self) -> str:
+        if self.platform == "wsl":
+            return f"{self.host} (wsl:{self.wsl_distro})"
         return f"{self.host} ({self.platform})"
 
 
@@ -596,8 +649,8 @@ def run_fixture(res: Results, remote: Remote, fx: Fixture, target: str,
         remote.execute(run_dir, is_windows, timeout)
         download_dir = local_tmp / "capture"
         download_dir.mkdir()
-        remote.scp_download([run_dir + "/out.bin", run_dir + "/err.bin", run_dir + "/rc.txt"],
-                            download_dir)
+        remote.download([run_dir + "/out.bin", run_dir + "/err.bin", run_dir + "/rc.txt"],
+                        download_dir)
         try:
             rc_bytes = (download_dir / "rc.txt").read_bytes()
         except OSError:
@@ -651,7 +704,7 @@ def ensure_minimal_pe(local_dir: pathlib.Path) -> pathlib.Path:
 
 def transport_test(args: argparse.Namespace, res: Results) -> None:
     remote = Remote(args.host, args.platform, args.remote_dir,
-                    args.timeout, args.verbose, args.dry_run)
+                    args.timeout, args.verbose, args.dry_run, args.wsl_distro)
     is_windows = remote.platform == "windows"
     local_tmp = pathlib.Path(tempfile.mkdtemp(prefix="hydrogen-transport-"))
     run_dir = remote.run_dir + "/transport-test"
@@ -692,7 +745,7 @@ def transport_test(args: argparse.Namespace, res: Results) -> None:
         remote.execute(run_dir, is_windows, args.timeout)
         capture = local_tmp / "capture"
         capture.mkdir()
-        remote.scp_download([run_dir + "/out.bin", run_dir + "/err.bin", run_dir + "/rc.txt"], capture)
+        remote.download([run_dir + "/out.bin", run_dir + "/err.bin", run_dir + "/rc.txt"], capture)
         rc = int((capture / "rc.txt").read_text(encoding="ascii", errors="replace").strip())
         out = (capture / "out.bin").read_bytes() if (capture / "out.bin").exists() else b""
         err_bytes = (capture / "err.bin").read_bytes() if (capture / "err.bin").exists() else b""
@@ -729,8 +782,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--target", default="x86_64-windows",
                     choices=["x86_64-windows", "x86_64-linux", "aarch64-linux", "aarch64-windows"],
                     help="build target (default x86_64-windows)")
-    ap.add_argument("--platform", default="auto", choices=["auto", "linux", "windows"],
-                    help="remote host platform (default: infer from --target)")
+    ap.add_argument("--platform", default="auto", choices=["auto", "linux", "windows", "wsl"],
+                    help="remote host platform (default: infer from --target; 'wsl' runs Linux "
+                         "binaries inside a WSL distro on the Windows SSH host)")
+    ap.add_argument("--wsl-distro", default=os.environ.get("HYDROGEN_WSL_DISTRO", "docker-desktop"),
+                    help="WSL distro name for --platform wsl (default: docker-desktop)")
     ap.add_argument("--suite", default="x64", choices=["x64", "run", "probes", "corpus", "all"])
     ap.add_argument("--filter", default="", help="regex on fixture name")
     ap.add_argument("--exclude", default="", help="regex of fixture names to skip")
@@ -762,6 +818,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ap.error("--target=x86_64-windows requires --platform windows")
     if args.platform == "windows" and args.target.endswith("linux"):
         ap.error("Windows remote requires a Windows target")
+    if args.platform == "wsl" and args.target.endswith("windows"):
+        ap.error("--platform wsl requires a Linux target")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.wsl_distro):
+        ap.error(f"invalid --wsl-distro {args.wsl_distro!r}")
     return args
 
 
@@ -777,7 +837,7 @@ def main(argv: list[str]) -> int:
             print(f"error: compiler not found at {HYDROGEN} (run make first)", file=sys.stderr)
             return 2
         remote = Remote(args.host, args.platform, args.remote_dir,
-                        args.timeout, args.verbose, args.dry_run)
+                        args.timeout, args.verbose, args.dry_run, args.wsl_distro)
         fixtures = discover(args)
         if not fixtures:
             print("no fixtures matched")

@@ -263,10 +263,25 @@ def test_windows_pe64_imports(res: Results, host: str) -> None:
                   p.stdout + p.stderr)
 
 
+def test_wsl_protocol(res: Results, host: str, distro: str) -> None:
+    """Run x86-64 Linux fixtures in a real WSL x86-64 distro on the SSH host."""
+    p = subprocess.run([sys.executable, str(TOOLS / "remote_run.py"), "--host", host,
+                        "--target", "x86_64-linux", "--platform", "wsl",
+                        "--wsl-distro", distro, "--remote-dir", "/tmp/hydrogen-remote-selftest",
+                        "--suite", "x64", "--filter",
+                        r"^(x64/(arith|args|closure|panic_closure_panic)\.hy)$"],
+                       cwd=ROOT, capture_output=True, text=True, timeout=600)
+    res.check("wsl/x64-subset", p.returncode == 0 and "4 passed" in p.stdout,
+              p.stdout + p.stderr)
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Self-test for remote_run.py")
     ap.add_argument("--windows-host", default=None,
                     help="optional real Windows SSH host for the transport test")
+    ap.add_argument("--wsl-host", default=None,
+                    help="optional SSH host with a WSL x86-64 distro for Linux x64 fixtures")
+    ap.add_argument("--wsl-distro", default="docker-desktop")
     args = ap.parse_args(argv)
     res = Results()
     test_helpers(res)
@@ -274,6 +289,8 @@ def main(argv: list[str]) -> int:
     if args.windows_host:
         test_windows_transport(res, args.windows_host)
         test_windows_pe64_imports(res, args.windows_host)
+    if args.wsl_host:
+        test_wsl_protocol(res, args.wsl_host, args.wsl_distro)
     return res.summary()
 
 
