@@ -2250,9 +2250,14 @@ struct X64Codegen::Impl {
                 a_.movqFromXmm(R11, XMM0);
                 a_.mov(Mem::at(RSP, off), R11);
             } else {
-                // H value semantics: aggregate arguments are passed by value
-                // (the callee owns its copy).
-                maybeCloneValue(pt);
+                // H value semantics are enforced at the ownership boundaries
+                // where a borrowed value could escape or be stored: `let`/
+                // assignment, return, aggregate literals, closure captures
+                // and mutating updates all deep-clone.  A call argument is
+                // only read by the callee (parameters are immutable), so the
+                // callee can share the pointer; cloning every aggregate
+                // argument made recursive helpers over arrays O(n^2) in time
+                // and memory (e.g. a 70k array passed down a recursion).
                 if (!pt || pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never) {
                     a_.movImm(RAX, 0);
                 }
@@ -2292,10 +2297,11 @@ struct X64Codegen::Impl {
     // Call an instance method: the receiver is argument 0 (the method's
     // `self` parameter) and the explicit arguments follow in declaration
     // order. Evaluation order and staging follow the unified x64 ABI:
-    // receiver first, then arguments left-to-right, all values cloned at the
-    // call boundary when they are aggregates (H value semantics), then the
-    // staged slots are loaded into RDI..R9 / XMM0..XMM7 and the method label
-    // is called. `paramTypes` includes self at index 0.
+    // receiver first, then arguments left-to-right; aggregate arguments are
+    // shared without a clone (parameters and self are immutable; ownership
+    // clones happen where a value is stored/returned, see emitCallTo), then
+    // the staged slots are loaded into RDI..R9 / XMM0..XMM7 and the method
+    // label is called. `paramTypes` includes self at index 0.
     void emitCallWithReceiver(const std::string& label, const std::vector<TypePtr>& paramTypes,
                               const ExprPtr& recv, const std::vector<ExprPtr>& args,
                               const SourceLoc& loc) {
@@ -2311,7 +2317,6 @@ struct X64Codegen::Impl {
         requireValueType(selfT, recv ? recv->loc : loc, "method receiver");
         int recvSlot = allocSlot();
         evalExpr(recv);
-        maybeCloneValue(selfT);
         if (!selfT || selfT->kind == TypeKind::Unit || selfT->kind == TypeKind::Never) {
             a_.movImm(RAX, 0);
         }
@@ -2322,7 +2327,6 @@ struct X64Codegen::Impl {
             requireValueType(pt, args[i] ? args[i]->loc : loc, "argument");
             int slot = allocSlot();
             evalExpr(args[i]);
-            maybeCloneValue(pt);
             if (!pt || pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never) {
                 a_.movImm(RAX, 0);
             }
@@ -2376,8 +2380,8 @@ struct X64Codegen::Impl {
             TypePtr pt = concrete(paramTypes[i]);
             requireValueType(pt, loc, "closure argument");
             a_.mov(RAX, slotMem(argSlots[i]));
-            // H value semantics: aggregate arguments are passed by value.
-            maybeCloneValue(pt);
+            // Parameters are read-only; escapes clone at their store/return
+            // boundary (see emitCallTo for why argument clones are omitted).
             if (!pt || pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never) {
                 a_.movImm(RAX, 0);
             }
@@ -2408,8 +2412,8 @@ struct X64Codegen::Impl {
 
     // Call a closure/function value expression.  The callee is evaluated
     // first, then the arguments left-to-right; each argument is evaluated
-    // once into a frame slot and cloned at the call boundary if it is an
-    // aggregate (mirroring direct calls).
+    // once into a frame slot and shared without a clone (mirroring direct
+    // calls; see emitCallTo).
     void evalClosureCall(const ExprPtr& callee, const std::vector<ExprPtr>& args,
                          const TypePtr& fnType, const SourceLoc& loc) {
         TypePtr ft = concrete(fnType);
