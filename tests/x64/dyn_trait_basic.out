@@ -1,0 +1,25 @@
+Rex:3
+R7
+green
+int:42
+str-payload
+Dog { name: Rex, age: 3 }
+Robot { id: 7 }
+Hello, Dog Rex!
+Hello, Dog Rex!Hello, Dog Rex!
+dog-tag
+blue-color
+Beep Robot 7
+Hello, Dog Fido!
+Beep Robot 9Beep Robot 9
+T1:Rex | T2:Rex
+12 count=12
+Arg:1
+Field:2
+red
+[A:1][R2][blue][int:5]
+R3
+int:6
+Boxed:8
+int:1
+green

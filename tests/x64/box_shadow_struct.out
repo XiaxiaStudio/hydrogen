@@ -1,0 +1,6 @@
+Box { value: 5, tag: user } 5 user Box { value: 5, tag: t }
+Box { value: Box { value: 7, tag: user }, tag: user } 7 UB(UB(int:7,user),user)
+copy_like=true tag_eq=true
+set: Box { value: 8, tag: user } get=8 old=5
+Box { value: str, tag: user } str
+eq_fields=true

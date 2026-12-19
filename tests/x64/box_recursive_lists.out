@@ -1,0 +1,17 @@
+length=4 sum=100
+contains 20=true contains 99=false
+list=Box(Node { value: 10, next: Some(Box(Node { value: 20, next: Some(Box(Node { value: 30, next: Some(Box(Node { value: 40, next: None })) })) })) })
+first=10 empty_first=-1
+head=10 tail_sum=90
+updated=Box(Node { value: 10, next: Some(Box(Node { value: 20, next: Some(Box(Node { value: 300, next: Some(Box(Node { value: 40, next: None })) })) })) }) old=Box(Node { value: 10, next: Some(Box(Node { value: 20, next: Some(Box(Node { value: 30, next: Some(Box(Node { value: 40, next: None })) })) })) })
+eq_same=true eq_diff=false
+eq_copy=true
+cell=Box(Node { value: 2, next: Some(Box(Node { value: 3, next: None })) }) snapshot=Box(Node { value: 1, next: None })
+nested=Box(Box(deep)) inner=deep
+boxes=[Box(1), Box(20), Box(3)] copy=[Box(1), Box(2), Box(3)]
+filled=[Box(Node { value: 7, next: None }), Box(Node { value: 7, next: None })]
+closure=6 captured=Box(50)
+generic=42 str
+show=Box<Int(9)> Box<Box<Int(8)>>
+box_show=Box<Node(10, Box<Node(20, Box<Node(30, Box<Node(40, None)>)>)>)>
+strs=[Box(a), Box(b)] eq=true

@@ -1,0 +1,31 @@
+nested -> edge 5
+nested -> column 2,3,9
+nested -> br-x0 4,7
+nested -> tl 4,6
+alias -> y 5
+alias -> x 3
+alias -> x 4
+origin -> x0:5
+origin -> y0:3
+origin -> xy:4:6
+tagged: a:1
+tagged: zero:b
+tagged: big:c:12
+tagged: v:3
+shape -> origin
+shape -> origin
+shape -> x-axis 4
+shape -> o 4,5
+shape -> low
+shape -> t 1,2
+shape -> none
+empty: 7
+guarded: lt pos pos rest
+iflet -> mid 9
+iflet -> y0 9
+iflet -> other
+while: 3 30 0
+wrap: 2,3
+  make 0
+  make 1
+scrutinee: origin other

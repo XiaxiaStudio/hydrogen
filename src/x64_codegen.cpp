@@ -1,11 +1,13 @@
 #include "x64_codegen.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -189,6 +191,13 @@ struct X64Codegen::Impl {
     size_t scheduledWork_ = 0;
     std::unordered_map<std::string, std::string> fnLabels_;
     std::unordered_map<std::string, std::string> methodLabels_;
+    // `dyn Trait` trait objects: shared helpers (clone/eq/str) are emitted on
+    // demand after the per-type helpers; vtables store a unique type id per
+    // concrete payload type and (for Float receivers) forwarding thunks.
+    bool dynHelpersScheduled_ = false;
+    std::unordered_map<std::string, uint64_t> dynTypeIds_;
+    uint64_t nextDynTypeId_ = 1;
+    std::unordered_map<std::string, std::string> dynThunkLabels_;
     // Type-parameter substitution for the function/method currently being
     // emitted: typeParamKey(owner_id, index) -> concrete type. concrete()
     // applies it before every layout/type query, mirroring ARM64's subst_.
@@ -259,10 +268,15 @@ struct X64Codegen::Impl {
 
     // Value types supported by the x64 backend: Int, Float, Bool, String,
     // Unit, Never, Struct (of value types), Enum (of value payloads, including
-    // Option/Result) and Array of value types. Generic type parameters must
-    // have been substituted with concrete arguments by sema.
-    void checkValueType(const TypePtr& tIn, const SourceLoc& loc,
-                        const std::string& what, int depth) const {
+    // Option/Result), Array/Map of value types, Box<T> (an 8-byte heap cell
+    // holding a value of type T; recursive types through Box are finite) and
+    // `dyn Trait` trait objects (an 8-byte handle to a [vtable, payload] cell).
+    // Generic type parameters must have been substituted with concrete
+    // arguments by sema. `active` holds the struct/enum types currently being
+    // checked so recursive types through Box terminate.
+    void checkValueTypeRec(const TypePtr& tIn, const SourceLoc& loc,
+                           const std::string& what, int depth,
+                           std::unordered_set<std::string>& active) const {
         TypePtr t = concrete(tIn);
         if (!t) return;
         if (depth > 128) {
@@ -281,7 +295,22 @@ struct X64Codegen::Impl {
                 if (t->args.empty()) {
                     unsupported(loc, what + ": array element type is unknown");
                 }
-                checkValueType(t->args[0], loc, what, depth + 1);
+                checkValueTypeRec(t->args[0], loc, what, depth + 1, active);
+                return;
+            case TypeKind::Box:
+                // Box<T> is an 8-byte heap cell holding a T payload. The
+                // payload type is validated recursively (mirroring ARM64's
+                // requireConcrete); cycles caused by recursive structs/enums
+                // through Box are cut by `active` below.
+                if (t->args.empty()) {
+                    unsupported(loc, what + ": Box type is missing its payload type");
+                }
+                checkValueTypeRec(t->args[0], loc, what + " (Box payload)", depth + 1,
+                                  active);
+                return;
+            case TypeKind::Dyn:
+                // Trait objects are opaque 8-byte handles ([vtable, payload]);
+                // the concrete payload type is validated at each coercion.
                 return;
             case TypeKind::Map: {
                 // Map keys are restricted by sema to Int/Float/Bool/String;
@@ -289,8 +318,8 @@ struct X64Codegen::Impl {
                 if (t->args.size() < 2) {
                     unsupported(loc, what + ": map type is missing type arguments");
                 }
-                checkValueType(t->args[0], loc, what + " (map key)", depth + 1);
-                checkValueType(t->args[1], loc, what + " (map value)", depth + 1);
+                checkValueTypeRec(t->args[0], loc, what + " (map key)", depth + 1, active);
+                checkValueTypeRec(t->args[1], loc, what + " (map value)", depth + 1, active);
                 return;
             }
             case TypeKind::Channel: {
@@ -304,7 +333,8 @@ struct X64Codegen::Impl {
                 if (t->args.empty()) {
                     unsupported(loc, what + ": channel type is missing its element type");
                 }
-                checkValueType(t->args[0], loc, what + " (channel element)", depth + 1);
+                checkValueTypeRec(t->args[0], loc, what + " (channel element)", depth + 1,
+                                  active);
                 return;
             }
             case TypeKind::JoinHandle:
@@ -322,28 +352,34 @@ struct X64Codegen::Impl {
                     unsupported(loc, what + ": struct '" + t->sdef->name +
                                          "' has unresolved fields");
                 }
+                std::string key = typeKey(t);
+                if (!active.insert(key).second) return;  // recursive via Box
                 for (size_t i = 0; i < fields.size(); ++i) {
-                    checkValueType(fields[i], loc,
-                                   what + " (field '" + t->sdef->fields[i].name + "' of struct '" +
-                                       t->sdef->name + "')",
-                                   depth + 1);
+                    checkValueTypeRec(fields[i], loc,
+                                      what + " (field '" + t->sdef->fields[i].name +
+                                          "' of struct '" + t->sdef->name + "')",
+                                      depth + 1, active);
                 }
+                active.erase(key);
                 return;
             }
             case TypeKind::Enum: {
                 if (!t->edef) {
                     unsupported(loc, what + ": enum type is unknown");
                 }
+                std::string key = typeKey(t);
+                if (!active.insert(key).second) return;  // recursive via Box
                 for (size_t v = 0; v < t->edef->variants.size(); ++v) {
                     auto pts = variantPayloadTypes(t, static_cast<int>(v));
                     for (size_t i = 0; i < pts.size(); ++i) {
-                        checkValueType(pts[i], loc,
-                                       what + " (payload of variant '" +
-                                           t->edef->variants[v].name + "' of enum '" +
-                                           t->edef->name + "')",
-                                       depth + 1);
+                        checkValueTypeRec(pts[i], loc,
+                                          what + " (payload of variant '" +
+                                              t->edef->variants[v].name + "' of enum '" +
+                                              t->edef->name + "')",
+                                          depth + 1, active);
                     }
                 }
+                active.erase(key);
                 return;
             }
             case TypeKind::Function: {
@@ -351,14 +387,15 @@ struct X64Codegen::Impl {
                 // pointer to [fn_ptr, capture_0, ...].  Parameter and return
                 // types must themselves be value types.
                 for (size_t i = 0; i < t->args.size(); ++i) {
-                    checkValueType(t->args[i], loc,
-                                   what + " (parameter " + std::to_string(i + 1) +
-                                       " of function type)",
-                                   depth + 1);
+                    checkValueTypeRec(t->args[i], loc,
+                                      what + " (parameter " + std::to_string(i + 1) +
+                                          " of function type)",
+                                      depth + 1, active);
                 }
                 if (t->ret) {
-                    checkValueType(t->ret, loc, what + " (return type of function type)",
-                                   depth + 1);
+                    checkValueTypeRec(t->ret, loc,
+                                      what + " (return type of function type)", depth + 1,
+                                      active);
                 }
                 return;
             }
@@ -370,16 +407,16 @@ struct X64Codegen::Impl {
             case TypeKind::Iterator:
                 unsupported(loc, what + ": iterator type '" + typeToString(t) +
                                      "' is not supported by the x64 backend yet");
-            case TypeKind::Box:
-                unsupported(loc, what + ": Box type '" + typeToString(t) +
-                                     "' is not supported by the x64 backend yet");
-            case TypeKind::Dyn:
-                unsupported(loc, what + ": trait object type '" + typeToString(t) +
-                                     "' is not supported by the x64 backend yet");
             default:
                 unsupported(loc, what + ": values of type '" + typeToString(t) +
                                      "' are not supported by the x64 backend yet");
         }
+    }
+
+    void checkValueType(const TypePtr& tIn, const SourceLoc& loc,
+                        const std::string& what, int depth) const {
+        std::unordered_set<std::string> active;
+        checkValueTypeRec(tIn, loc, what, depth, active);
     }
 
     void requireValueType(const TypePtr& tIn, const SourceLoc& loc,
@@ -500,7 +537,7 @@ struct X64Codegen::Impl {
         if (!recv) return nullptr;
         for (ImplInfo* impl : sem_.trait_impls) {
             if (!impl->is_trait || !impl->trait || impl->trait->name != traitName) continue;
-            if (!impl->method_index.count(methodName)) continue;
+            if (!methodName.empty() && !impl->method_index.count(methodName)) continue;
             std::vector<TypePtr> binds(impl->type_param_count, nullptr);
             std::function<bool(const TypePtr&, const TypePtr&)> match =
                 [&](const TypePtr& patIn, const TypePtr& conIn) -> bool {
@@ -526,6 +563,7 @@ struct X64Codegen::Impl {
                         if (pat->edef != con->edef) return false;
                         break;
                     case TypeKind::Array:
+                    case TypeKind::Box:
                     case TypeKind::Map:
                     case TypeKind::Function: {
                         if (pat->args.size() != con->args.size()) return false;
@@ -607,13 +645,15 @@ struct X64Codegen::Impl {
         return n;
     }
 
-    // Deep-copy requirement: Arrays, Structs and Enums have H value
-    // semantics; primitives (and Float bit patterns) are copied by value.
+    // Deep-copy requirement: Arrays, Structs, Enums, Maps, Box<T> cells and
+    // `dyn Trait` trait objects have H value semantics; primitives (and Float
+    // bit patterns) are copied by value.
     bool needsClone(const TypePtr& tIn) const {
         TypePtr t = concrete(tIn);
         if (!t) return false;
         return t->kind == TypeKind::Array || t->kind == TypeKind::Struct ||
-               t->kind == TypeKind::Enum || t->kind == TypeKind::Map;
+               t->kind == TypeKind::Enum || t->kind == TypeKind::Map ||
+               t->kind == TypeKind::Box || t->kind == TypeKind::Dyn;
     }
 
     // Canonical structural key for a concrete type (used to deduplicate
@@ -632,6 +672,12 @@ struct X64Codegen::Impl {
             case TypeKind::Array:
                 return "a[" +
                        (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::Box:
+                return "B[" +
+                       (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::Dyn:
+                return "d" +
+                       std::to_string(reinterpret_cast<uintptr_t>(t->tdef));
             case TypeKind::Map:
                 return "m[" +
                        (t->args.size() > 0 ? typeKey(t->args[0]) : std::string("?")) + "," +
@@ -666,6 +712,7 @@ struct X64Codegen::Impl {
     std::string ensureCloneHelper(const TypePtr& tIn) {
         TypePtr t = concrete(tIn);
         if (!t || !needsClone(t)) return "";
+        if (t->kind == TypeKind::Dyn) ensureDynHelpers();
         std::string key = typeKey(t);
         auto it = cloneLabels_.find(key);
         if (it != cloneLabels_.end()) return it->second;
@@ -678,6 +725,7 @@ struct X64Codegen::Impl {
     std::string ensureEqHelper(const TypePtr& tIn) {
         TypePtr t = concrete(tIn);
         if (!t) return "";
+        if (t->kind == TypeKind::Dyn) ensureDynHelpers();
         std::string key = typeKey(t);
         auto it = eqLabels_.find(key);
         if (it != eqLabels_.end()) return it->second;
@@ -690,6 +738,7 @@ struct X64Codegen::Impl {
     std::string ensureStrHelper(const TypePtr& tIn) {
         TypePtr t = concrete(tIn);
         if (!t) return "";
+        if (t->kind == TypeKind::Dyn) ensureDynHelpers();
         std::string key = typeKey(t);
         auto it = strLabels_.find(key);
         if (it != strLabels_.end()) return it->second;
@@ -718,6 +767,181 @@ struct X64Codegen::Impl {
         std::string label = ensureCloneHelper(t);
         a_.mov(RDI, RAX);
         a_.call(label);
+    }
+
+    // ------------------------------------------------------------------
+    // `dyn Trait` trait object support (mirrors ARM64 native_codegen.cpp)
+    // ------------------------------------------------------------------
+    //
+    // Representation (heap cells from h_rt_alloc, never freed):
+    //   object: [0] = vtable pointer, [8] = payload (the normal 8-byte value
+    //               representation of the concrete type; Float stored as bits)
+    //   vtable: [0] = type id (unique per concrete payload type)
+    //           [1] = clone thunk   (RDI = payload bits -> RAX = cloned bits)
+    //           [2] = eq thunk      (RDI = a, RSI = b -> RAX = 0/1; 0 = none)
+    //           [3] = str thunk     (RDI = payload bits -> RAX = String; 0 = none)
+    //           [4 + i] = method i of the trait, in declaration order
+    // A vtable is built whenever a concrete value is coerced into a trait
+    // object. Forwarding thunks are used only when the concrete receiver is
+    // Float, whose method ABI passes `self` in XMM0 instead of an integer
+    // register. The object cell is cloned by h_dyn_clone, which calls the
+    // clone thunk to deep-clone the payload.
+    // ------------------------------------------------------------------
+
+    void ensureDynHelpers() {
+        dynHelpersScheduled_ = true;
+    }
+
+    bool isDynPrintable(const TypePtr& tIn) const {
+        std::unordered_set<std::string> active;
+        std::function<bool(const TypePtr&, int)> check = [&](const TypePtr& tRaw,
+                                                              int d) -> bool {
+            if (d > 256) return false;
+            TypePtr t = concrete(tRaw);
+            if (!t) return false;
+            switch (t->kind) {
+                case TypeKind::Int:
+                case TypeKind::Float:
+                case TypeKind::Bool:
+                case TypeKind::String:
+                case TypeKind::Unit:
+                case TypeKind::Json:
+                case TypeKind::Dyn:
+                    return true;
+                case TypeKind::Function:
+                    // Function values render as <unprintable> inside
+                    // aggregates; a top-level function cannot implement a
+                    // trait anyway.
+                    return true;
+                case TypeKind::Array:
+                    return !t->args.empty() && check(t->args[0], d + 1);
+                case TypeKind::Box:
+                    return !t->args.empty() && check(t->args[0], d + 1);
+                case TypeKind::Map:
+                    return t->args.size() == 2 && check(t->args[0], d + 1) &&
+                           check(t->args[1], d + 1);
+                case TypeKind::Struct: {
+                    if (!t->sdef) return false;
+                    std::string key = typeKey(t);
+                    if (active.count(key)) return true;
+                    active.insert(key);
+                    bool ok = true;
+                    for (auto& ft : structFieldTypes(t)) {
+                        if (!check(ft, d + 1)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    active.erase(key);
+                    return ok;
+                }
+                case TypeKind::Enum: {
+                    if (!t->edef) return false;
+                    std::string key = typeKey(t);
+                    if (active.count(key)) return true;
+                    active.insert(key);
+                    bool ok = true;
+                    for (size_t v = 0; v < t->edef->variants.size() && ok; ++v) {
+                        for (auto& pt : variantPayloadTypes(t, static_cast<int>(v))) {
+                            if (!check(pt, d + 1)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    active.erase(key);
+                    return ok;
+                }
+                default:
+                    return false;
+            }
+        };
+        return check(tIn, 0);
+    }
+
+    bool isDynComparable(const TypePtr& tIn) const {
+        std::unordered_set<std::string> active;
+        std::function<bool(const TypePtr&, int)> check = [&](const TypePtr& tRaw,
+                                                              int d) -> bool {
+            if (d > 256) return false;
+            TypePtr t = concrete(tRaw);
+            if (!t) return false;
+            switch (t->kind) {
+                case TypeKind::Int:
+                case TypeKind::Float:
+                case TypeKind::Bool:
+                case TypeKind::String:
+                case TypeKind::Unit:
+                case TypeKind::Json:
+                case TypeKind::Dyn:
+                    return true;
+                case TypeKind::Array:
+                case TypeKind::Box:
+                    return !t->args.empty() && check(t->args[0], d + 1);
+                case TypeKind::Map:
+                    return t->args.size() == 2 && check(t->args[0], d + 1) &&
+                           check(t->args[1], d + 1);
+                case TypeKind::Struct: {
+                    if (!t->sdef) return false;
+                    std::string key = typeKey(t);
+                    if (active.count(key)) return true;
+                    active.insert(key);
+                    bool ok = true;
+                    for (auto& ft : structFieldTypes(t)) {
+                        if (!check(ft, d + 1)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    active.erase(key);
+                    return ok;
+                }
+                case TypeKind::Enum: {
+                    if (!t->edef) return false;
+                    std::string key = typeKey(t);
+                    if (active.count(key)) return true;
+                    active.insert(key);
+                    bool ok = true;
+                    for (size_t v = 0; v < t->edef->variants.size() && ok; ++v) {
+                        for (auto& pt : variantPayloadTypes(t, static_cast<int>(v))) {
+                            if (!check(pt, d + 1)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    active.erase(key);
+                    return ok;
+                }
+                default:
+                    return false;
+            }
+        };
+        return check(tIn, 0);
+    }
+
+    uint64_t dynTypeIdFor(const TypePtr& tIn) {
+        TypePtr t = concrete(tIn);
+        std::string key = typeKey(t);
+        auto it = dynTypeIds_.find(key);
+        if (it != dynTypeIds_.end()) return it->second;
+        uint64_t id = nextDynTypeId_++;
+        dynTypeIds_[key] = id;
+        return id;
+    }
+
+    std::string ensureDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& fromIn) {
+        TypePtr from = concrete(fromIn);
+        std::string key = "dynm:" + std::to_string(reinterpret_cast<uintptr_t>(tr)) + ":" +
+                          std::to_string(slot) + ":" + typeKey(from);
+        auto it = dynThunkLabels_.find(key);
+        if (it != dynThunkLabels_.end()) return it->second;
+        std::string label = ".x64dynm_" + std::to_string(nextHelperId_++);
+        dynThunkLabels_[key] = label;
+        pushWork([this, tr, slot, from, label]() {
+            emitDynMethodThunk(tr, slot, from, label);
+        });
+        return label;
     }
 
     // ------------------------------------------------------------------
@@ -931,6 +1155,42 @@ struct X64Codegen::Impl {
     // ------------------------------------------------------------------
 
     void evalExpr(const ExprPtr& e) {
+        if (!e) {
+            a_.movImm(RAX, 0);
+            return;
+        }
+        if (e->coerce_from) {
+            // Expected-type-driven coercion to a trait object: evaluate the
+            // operand as its concrete source type, deep-clone a borrowed
+            // payload so the trait object owns its value, then box it into a
+            // [vtable, payload] cell. A fresh value is cloned too; this is
+            // semantically a no-op but keeps ownership rules uniform.
+            TypePtr savedType = e->type;
+            TypePtr from = concrete(e->coerce_from);
+            TypePtr savedFrom = e->coerce_from;
+            if (!from) {
+                unsupported(e->loc,
+                            "internal error: trait-object coercion with an unresolved "
+                            "source type");
+            }
+            e->type = from;
+            e->coerce_from = nullptr;
+            evalExpr(e);
+            e->coerce_from = savedFrom;
+            e->type = savedType;
+            if (from->kind == TypeKind::Float) {
+                a_.movqFromXmm(RAX, XMM0);
+            } else if (from->kind == TypeKind::Unit || from->kind == TypeKind::Never) {
+                a_.movImm(RAX, 0);
+            }
+            if (from->kind != TypeKind::Dyn && needsClone(from)) maybeCloneValue(from);
+            emitDynBox(from, savedType);
+            return;
+        }
+        evalExprCore(e);
+    }
+
+    void evalExprCore(const ExprPtr& e) {
         if (!e) {
             a_.movImm(RAX, 0);
             return;
@@ -1256,7 +1516,8 @@ struct X64Codegen::Impl {
         }
         if ((lt->kind == TypeKind::Struct || lt->kind == TypeKind::Enum ||
              lt->kind == TypeKind::Array || lt->kind == TypeKind::Map ||
-             lt->kind == TypeKind::Json) &&
+             lt->kind == TypeKind::Json || lt->kind == TypeKind::Box ||
+             lt->kind == TypeKind::Dyn) &&
             lt->kind == rt->kind) {
             if (op != "==" && op != "!=") {
                 unsupported(e->loc, "ordering comparison on type '" + typeToString(lt) +
@@ -2106,10 +2367,45 @@ struct X64Codegen::Impl {
                 a_.bind(okLabel);
                 return;
             }
-            case Pattern::Kind::IntRange:
-                unsupported(p->loc, "range patterns are not supported by the x64 backend yet");
-            case Pattern::Kind::Struct:
-                unsupported(p->loc, "struct patterns are not supported by the x64 backend yet");
+            case Pattern::Kind::IntRange: {
+                // Signed comparisons over the 64-bit Int domain: the value must
+                // be >= lo (when bounded) and < hi / <= hi (when bounded).
+                a_.mov(RAX, slotMem(valSlot));
+                if (p->range_has_lo) {
+                    a_.movImm(R11, static_cast<uint64_t>(p->range_lo));
+                    a_.cmp(RAX, R11);
+                    a_.jcc(L, failLabel);
+                }
+                if (p->range_has_hi) {
+                    a_.movImm(R11, static_cast<uint64_t>(p->range_hi));
+                    a_.cmp(RAX, R11);
+                    a_.jcc(p->range_inclusive ? G : GE, failLabel);
+                }
+                return;
+            }
+            case Pattern::Kind::Struct: {
+                TypePtr st = concrete(p->type);
+                if (!st || st->kind != TypeKind::Struct || !st->sdef) {
+                    unsupported(p->loc, "internal error: struct pattern without struct type");
+                }
+                auto fields = structFieldTypes(st);
+                if (p->args.size() != fields.size()) {
+                    unsupported(p->loc,
+                                "internal error: struct pattern field count mismatch");
+                }
+                // The scrutinee slot holds a pointer to the struct value; field
+                // i lives at byte offset i*8. Extract the field into a fresh
+                // frame slot (raw 64-bit bits, same representation as enum
+                // payloads) and match the nested pattern against it.
+                for (size_t i = 0; i < p->args.size(); ++i) {
+                    int subSlot = allocSlot();
+                    a_.mov(R8, slotMem(valSlot));
+                    a_.mov(RAX, Mem::at(R8, static_cast<int32_t>(i * 8)));
+                    a_.mov(slotMem(subSlot), RAX);
+                    emitPatternMatch(p->args[i], fields[i], subSlot, failLabel, bindings);
+                }
+                return;
+            }
             case Pattern::Kind::IntLit: {
                 a_.mov(RAX, slotMem(valSlot));
                 a_.movImm(R11, static_cast<uint64_t>(p->int_value));
@@ -2803,17 +3099,6 @@ struct X64Codegen::Impl {
     void evalCall(const ExprPtr& e) {
         ExprPtr callee = e->a;
         if (!callee) unsupported(e->loc, "internal error: call without callee");
-        // Built-in Box<T> (recursive types / heap indirection) is ARM64-only
-        // for now; reject `Box::new` with a clear diagnostic before argument
-        // evaluation (including diverging arguments) can reach other paths.
-        // Only the built-in Box::new is rejected here; a user-declared
-        // `struct Box<T> { ... fn new(...) }` shadows it and is an ordinary
-        // static method call (ref_kind StaticMethod), which x64 supports.
-        if (callee->kind == Expr::Kind::Ident &&
-            callee->ref_kind == RefKind::BuiltinFunc &&
-            callee->str_value == "Box::new") {
-            unsupported(e->loc, "Box::new / Box<T> is not supported by the x64 backend yet");
-        }
         // A diverging argument (or callee) makes the whole call Never: only
         // evaluate the subexpressions for their side effects. This also keeps
         // generic calls whose type arguments could not be inferred (because
@@ -3578,6 +3863,11 @@ struct X64Codegen::Impl {
             return;
         }
         if (e->method_kind == MethodKind::Trait) {
+            if (rt->kind == TypeKind::Dyn) {
+                // Dynamic dispatch through the trait object's vtable.
+                emitDynMethodCall(e, rt, name);
+                return;
+            }
             std::vector<TypePtr> implArgs;
             ImplInfo* impl = resolveTraitImpl(rt, e->method_trait, name, implArgs);
             if (!impl) {
@@ -3662,6 +3952,41 @@ struct X64Codegen::Impl {
                                         " argument(s), got " + std::to_string(e->args.size()));
             }
         };
+        if (rt->kind == TypeKind::Box) {
+            TypePtr elem = rt->args.empty() ? nullptr : concrete(rt->args[0]);
+            if (!elem) unsupported(e->loc, "internal error: Box without a payload type");
+            requireValueType(elem, e->loc, "Box payload");
+            if (name == "get") {
+                need(0);
+                // Value semantics: return a deep clone of the payload.
+                evalExpr(e->a);
+                a_.mov(RAX, Mem::at(RAX, 0));
+                maybeCloneValue(elem);
+                if (isFloatType(elem)) a_.movqToXmm(XMM0, RAX);
+                return;
+            }
+            if (name == "set") {
+                // Replace the payload with an owned (deep-cloned) value.
+                need(1);
+                int cellSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(cellSlot), RAX);
+                evalExpr(e->args[0]);
+                maybeCloneValue(elem);
+                if (isFloatType(elem)) {
+                    a_.movqFromXmm(R11, XMM0);
+                    a_.mov(RAX, R11);
+                } else if (!elem || elem->kind == TypeKind::Unit ||
+                           elem->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(R8, slotMem(cellSlot));
+                a_.mov(Mem::at(R8, 0), RAX);
+                a_.movImm(RAX, 0);  // Unit result
+                return;
+            }
+            unsupported(e->loc, "Box has no method '" + name + "'");
+        }
         if (rt->kind == TypeKind::String) {
             if (name == "len") {
                 need(0);
@@ -4591,10 +4916,17 @@ struct X64Codegen::Impl {
                 // renders as "<unprintable>".
                 loadStrValue(RAX, "<unprintable>");
                 return;
+            case TypeKind::Dyn:
+                // Trait objects format through the vtable's str thunk
+                // (<unprintable> when the payload has no str thunk).
+                a_.mov(RDI, RAX);
+                a_.call("h_dyn_str");
+                return;
             case TypeKind::Array:
             case TypeKind::Struct:
             case TypeKind::Enum:
-            case TypeKind::Map: {
+            case TypeKind::Map:
+            case TypeKind::Box: {
                 requireValueType(t, loc, "formatting");
                 std::string sl = ensureStrHelper(t);
                 a_.mov(RDI, RAX);
@@ -4930,6 +5262,35 @@ struct X64Codegen::Impl {
                                         " argument(s), got " + std::to_string(e->args.size()));
             }
         };
+        if (name == "Box::new") {
+            // Built-in Box<T>: an 8-byte heap cell holding the payload slot.
+            // The payload is stored owned: borrowed arguments are deep-cloned
+            // so the cell never aliases another Box's storage.
+            need(1);
+            TypePtr bt = concrete(e->type);
+            TypePtr elem =
+                bt && bt->kind == TypeKind::Box && !bt->args.empty() ? concrete(bt->args[0])
+                                                                     : nullptr;
+            if (!elem) unsupported(e->loc, "internal error: Box::new without a Box type");
+            requireValueType(elem, e->loc, "Box payload");
+            int payloadSlot = allocSlot();
+            evalExpr(e->args[0]);
+            maybeCloneValue(elem);
+            if (isFloatType(elem)) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(payloadSlot), R11);
+            } else {
+                if (elem->kind == TypeKind::Unit || elem->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(slotMem(payloadSlot), RAX);
+            }
+            a_.movImm(RDI, 8);
+            a_.call("h_rt_alloc");
+            a_.mov(R8, slotMem(payloadSlot));
+            a_.mov(Mem::at(RAX, 0), R8);
+            return;
+        }
         if (name == "print" || name == "println") {
             evalPrintLike(e, name == "println", false);
             return;
@@ -5702,6 +6063,11 @@ struct X64Codegen::Impl {
             a_.ret();
             return;
         }
+        if (t->kind == TypeKind::Dyn) {
+            ensureDynHelpers();
+            a_.jmp("h_dyn_clone");
+            return;
+        }
         int savedSlots = slots_;
         slots_ = 0;
         size_t frameAt = helperPrologue();
@@ -5799,6 +6165,27 @@ struct X64Codegen::Impl {
                 a_.movImm(RCX, 0);
             }
             a_.call("h_rt_map_clone");
+        } else if (t->kind == TypeKind::Box) {
+            // Box<T>: one fresh 8-byte cell holding a deep clone of the
+            // payload slot. Scalar payloads are copied; heap aggregates are
+            // cloned with their own helper.
+            TypePtr elem = concrete(t->args.empty() ? nullptr : t->args[0]);
+            std::string elemClone =
+                (elem && needsClone(elem)) ? ensureCloneHelper(elem) : "";
+            int dstSlot = allocSlot();
+            a_.movImm(RDI, 8);
+            a_.call("h_rt_alloc");
+            a_.mov(slotMem(dstSlot), RAX);
+            a_.mov(R8, slotMem(srcSlot));
+            a_.mov(RDI, Mem::at(R8, 0));
+            if (!elemClone.empty()) {
+                a_.call(elemClone);
+            } else {
+                a_.mov(RAX, RDI);
+            }
+            a_.mov(R8, slotMem(dstSlot));
+            a_.mov(Mem::at(R8, 0), RAX);
+            a_.mov(RAX, slotMem(dstSlot));
         } else {
             // Enum
             int nslots = enumSlots(t);
@@ -5875,6 +6262,11 @@ struct X64Codegen::Impl {
             a_.ret();
             return;
         }
+        if (t->kind == TypeKind::Dyn) {
+            ensureDynHelpers();
+            a_.jmp("h_dyn_eq");
+            return;
+        }
         if (t->kind == TypeKind::Int || t->kind == TypeKind::Bool) {
             a_.cmp(RDI, RSI);
             a_.setcc(E, RAX);
@@ -5912,7 +6304,8 @@ struct X64Codegen::Impl {
                                          "' is not supported by the x64 backend yet");
         }
         if (t->kind != TypeKind::Array && t->kind != TypeKind::Struct &&
-            t->kind != TypeKind::Enum && t->kind != TypeKind::Map) {
+            t->kind != TypeKind::Enum && t->kind != TypeKind::Map &&
+            t->kind != TypeKind::Box) {
             unsupported(SourceLoc{}, "equality for type '" + typeToString(t) +
                                          "' is not supported by the x64 backend yet");
         }
@@ -6031,6 +6424,18 @@ struct X64Codegen::Impl {
                 a_.jcc(E, falseLabel);
             }
             a_.jmp(trueLabel);
+        } else if (t->kind == TypeKind::Box) {
+            // Structural equality on the payload stored in each cell.
+            TypePtr elem = concrete(t->args.empty() ? nullptr : t->args[0]);
+            std::string elemEq = ensureEqHelper(elem);
+            a_.mov(R8, slotMem(aSlot));
+            a_.mov(RDI, Mem::at(R8, 0));
+            a_.mov(R8, slotMem(bSlot));
+            a_.mov(RSI, Mem::at(R8, 0));
+            a_.call(elemEq);
+            a_.test(RAX, RAX);
+            a_.jcc(E, falseLabel);
+            a_.jmp(trueLabel);
         } else {
             // Enum: tags must match, then compare the active variant payload.
             a_.mov(R8, slotMem(aSlot));
@@ -6094,6 +6499,451 @@ struct X64Codegen::Impl {
             std::string label = cmpQueue_[i].first;
             emitCmpHelper(t, label);
         }
+        // Trait-object helpers are emitted last so any queued clone/eq/str
+        // helper requested while emitting them (none today) would still be
+        // visited; they are only emitted when a dyn type was actually used.
+        if (dynHelpersScheduled_) emitDynHelpers();
+    }
+
+    // Shared `dyn Trait` helpers (mirror ARM64 emitDynHelpers):
+    //   h_dyn_identity(RDI = payload bits) -> RAX = payload bits
+    //   h_dyn_clone(RDI = object) -> RAX = fresh object with cloned payload
+    //   h_dyn_eq(RDI = a, RSI = b) -> RAX = 0/1 (panics on same-type payloads
+    //       without an equality thunk)
+    //   h_dyn_str(RDI = object) -> RAX = String (<unprintable> without thunk)
+    void emitDynHelpers() {
+        int savedSlots = slots_;
+        slots_ = 0;
+
+        // Identity "clone" for payload types that need no deep copy (Int,
+        // Bool, Float bits, String, Unit, closures).
+        a_.bind("h_dyn_identity");
+        a_.mov(RAX, RDI);
+        a_.ret();
+
+        // h_dyn_clone: call vtable[1] (clone thunk) on the payload, then
+        // allocate a fresh [vtable, cloned payload] cell.
+        {
+            slots_ = 0;
+            a_.bind("h_dyn_clone");
+            size_t frameAt = helperPrologue();
+            int srcSlot = allocSlot();
+            a_.mov(slotMem(srcSlot), RDI);
+            int vtSlot = allocSlot();
+            a_.mov(R8, slotMem(srcSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(vtSlot), R9);
+            int payloadSlot = allocSlot();
+            a_.mov(R8, slotMem(srcSlot));
+            a_.mov(RAX, Mem::at(R8, 8));
+            a_.mov(slotMem(payloadSlot), RAX);
+            int newPayloadSlot = allocSlot();
+            a_.mov(R8, slotMem(vtSlot));
+            a_.mov(R11, Mem::at(R8, 8));  // clone thunk
+            a_.mov(RDI, slotMem(payloadSlot));
+            a_.callReg(R11);
+            a_.mov(slotMem(newPayloadSlot), RAX);
+            a_.movImm(RDI, 16);
+            a_.call("h_rt_alloc");
+            int dstSlot = allocSlot();
+            a_.mov(slotMem(dstSlot), RAX);
+            a_.mov(R8, slotMem(dstSlot));
+            a_.mov(R9, slotMem(vtSlot));
+            a_.mov(Mem::at(R8, 0), R9);
+            a_.mov(R9, slotMem(newPayloadSlot));
+            a_.mov(Mem::at(R8, 8), R9);
+            a_.mov(RAX, slotMem(dstSlot));
+            helperEpilogue(frameAt);
+        }
+
+        // h_dyn_eq: objects of different concrete types are never equal;
+        // same-type payloads without an eq thunk cause a controlled panic.
+        {
+            slots_ = 0;
+            a_.bind("h_dyn_eq");
+            size_t frameAt = helperPrologue();
+            int aSlot = allocSlot();
+            a_.mov(slotMem(aSlot), RDI);
+            int bSlot = allocSlot();
+            a_.mov(slotMem(bSlot), RSI);
+            int vtASlot = allocSlot();
+            int vtBSlot = allocSlot();
+            a_.mov(R8, slotMem(aSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(vtASlot), R9);
+            a_.mov(R8, slotMem(bSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(vtBSlot), R9);
+            std::string same = newLabel("dyn_eq_same");
+            std::string endL = newLabel("dyn_eq_end");
+            a_.mov(R8, slotMem(vtASlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(R8, slotMem(vtBSlot));
+            a_.mov(R10, Mem::at(R8, 0));
+            a_.cmp(R9, R10);
+            a_.jcc(E, same);
+            a_.movImm(RAX, 0);
+            a_.jmp(endL);
+            a_.bind(same);
+            a_.mov(R8, slotMem(vtASlot));
+            a_.mov(R11, Mem::at(R8, 16));  // eq thunk
+            a_.test(R11, R11);
+            std::string hasFn = newLabel("dyn_eq_hasfn");
+            a_.jcc(NE, hasFn);
+            loadStrValue(RDI,
+                         "cannot compare trait objects: concrete payload type is not "
+                         "equality-comparable");
+            a_.call("h_rt_panic");
+            a_.movImm(RAX, 0);
+            a_.jmp(endL);
+            a_.bind(hasFn);
+            int fnSlot = allocSlot();
+            a_.mov(slotMem(fnSlot), R11);
+            a_.mov(R8, slotMem(aSlot));
+            a_.mov(RDI, Mem::at(R8, 8));
+            a_.mov(R8, slotMem(bSlot));
+            a_.mov(RSI, Mem::at(R8, 8));
+            a_.mov(R11, slotMem(fnSlot));
+            a_.callReg(R11);
+            a_.bind(endL);
+            helperEpilogue(frameAt);
+        }
+
+        // h_dyn_str: payloads without a str thunk render as "<unprintable>".
+        {
+            slots_ = 0;
+            a_.bind("h_dyn_str");
+            size_t frameAt = helperPrologue();
+            int objSlot = allocSlot();
+            a_.mov(slotMem(objSlot), RDI);
+            int fnSlot = allocSlot();
+            a_.mov(R8, slotMem(objSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(R10, Mem::at(R9, 24));  // str thunk
+            a_.mov(slotMem(fnSlot), R10);
+            std::string hasFn = newLabel("dyn_str_hasfn");
+            std::string endL = newLabel("dyn_str_end");
+            a_.test(R10, R10);
+            a_.jcc(NE, hasFn);
+            loadStrValue(RAX, "<unprintable>");
+            a_.jmp(endL);
+            a_.bind(hasFn);
+            a_.mov(R8, slotMem(objSlot));
+            a_.mov(RDI, Mem::at(R8, 8));
+            a_.mov(R11, slotMem(fnSlot));
+            a_.callReg(R11);
+            a_.bind(endL);
+            helperEpilogue(frameAt);
+        }
+        slots_ = savedSlots;
+    }
+
+    // Build a trait-object cell from a concrete payload whose 8-byte
+    // representation is in RAX (Float payload bits already moved from XMM0).
+    void emitDynBox(const TypePtr& fromIn, const TypePtr& dynTIn) {
+        TypePtr from = concrete(fromIn);
+        TypePtr dynT = concrete(dynTIn);
+        if (!dynT || dynT->kind != TypeKind::Dyn || !dynT->tdef) {
+            unsupported(SourceLoc{},
+                        "internal error: trait-object coercion without a target trait");
+        }
+        if (!from) {
+            unsupported(SourceLoc{},
+                        "internal error: trait-object coercion without a source type");
+        }
+        if (from->kind == TypeKind::Dyn) {
+            if (from->tdef == dynT->tdef) return;  // pass-through: already an object
+            unsupported(SourceLoc{}, "cannot coerce trait object '" + typeToString(from) +
+                                         "' to '" + typeToString(dynT) + "'");
+        }
+        TraitDecl* tr = dynT->tdef;
+        requireValueType(from, SourceLoc{}, "trait-object payload");
+        std::vector<TypePtr> implArgs;
+        std::string anyMethod = tr->methods.empty() ? std::string() : tr->methods[0]->name;
+        ImplInfo* impl = resolveTraitImpl(from, tr->name, anyMethod, implArgs);
+        if (!impl) {
+            unsupported(SourceLoc{}, "no implementation of trait '" + tr->name +
+                                         "' for type '" + typeToString(from) + "'");
+        }
+        ensureDynHelpers();
+        int payloadSlot = allocSlot();
+        a_.mov(slotMem(payloadSlot), RAX);
+        size_t nslots = 4 + tr->methods.size();
+        int vtSlot = allocSlot();
+        a_.movImm(RDI, static_cast<uint64_t>(nslots * 8));
+        a_.call("h_rt_alloc");
+        a_.mov(slotMem(vtSlot), RAX);
+        // [0] type id
+        a_.mov(R8, slotMem(vtSlot));
+        a_.movImm(RAX, dynTypeIdFor(from));
+        a_.mov(Mem::at(R8, 0), RAX);
+        // [1] clone thunk
+        {
+            std::string cloneLbl = needsClone(from) ? ensureCloneHelper(from)
+                                                    : std::string("h_dyn_identity");
+            a_.mov(R8, slotMem(vtSlot));
+            a_.movAbs(RAX, cloneLbl);
+            a_.mov(Mem::at(R8, 8), RAX);
+        }
+        // [2] equality thunk (0 when the payload is not equality-comparable)
+        a_.mov(R8, slotMem(vtSlot));
+        if (isDynComparable(from)) {
+            std::string eqLbl = ensureEqHelper(from);
+            a_.movAbs(RAX, eqLbl);
+        } else {
+            a_.movImm(RAX, 0);
+        }
+        a_.mov(Mem::at(R8, 16), RAX);
+        // [3] str thunk (0 when the payload is not printable)
+        a_.mov(R8, slotMem(vtSlot));
+        if (isDynPrintable(from)) {
+            std::string strLbl = ensureStrHelper(from);
+            a_.movAbs(RAX, strLbl);
+        } else {
+            a_.movImm(RAX, 0);
+        }
+        a_.mov(Mem::at(R8, 24), RAX);
+        // [4 + i] methods in trait declaration order.
+        for (size_t i = 0; i < tr->methods.size(); ++i) {
+            FnDecl* tm = tr->methods[i].get();
+            auto mit = impl->method_index.find(tm->name);
+            if (mit == impl->method_index.end()) {
+                unsupported(SourceLoc{}, "internal error: trait impl for '" + tr->name +
+                                             "' lacks method '" + tm->name + "'");
+            }
+            int mIdx = static_cast<int>(mit->second);
+            std::string mlbl;
+            if (from->kind == TypeKind::Float) {
+                mlbl = ensureDynMethodThunk(tr, static_cast<int>(i), from);
+            } else {
+                mlbl = ensureMethod(impl, mIdx, implArgs);
+            }
+            a_.mov(R8, slotMem(vtSlot));
+            a_.movAbs(RAX, mlbl);
+            a_.mov(Mem::at(R8, static_cast<int32_t>((4 + i) * 8)), RAX);
+        }
+        int objSlot = allocSlot();
+        a_.movImm(RDI, 16);
+        a_.call("h_rt_alloc");
+        a_.mov(slotMem(objSlot), RAX);
+        a_.mov(R8, slotMem(objSlot));
+        a_.mov(R9, slotMem(vtSlot));
+        a_.mov(Mem::at(R8, 0), R9);
+        a_.mov(R9, slotMem(payloadSlot));
+        a_.mov(Mem::at(R8, 8), R9);
+        a_.mov(RAX, slotMem(objSlot));
+    }
+
+    // Forwarding thunk for Float receivers: the trait-object call site passes
+    // the payload bits in an integer register (self is a non-Float dyn slot),
+    // while the concrete impl method expects `self` in XMM0 and shifts later
+    // Float arguments accordingly. Re-stage the parameters and call the method.
+    void emitDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& fromIn,
+                            const std::string& label) {
+        int savedSlots = slots_;
+        auto savedSubst = std::move(subst_);
+        subst_.clear();
+        if (!tr || slot < 0 || slot >= static_cast<int>(tr->methods.size())) {
+            unsupported(SourceLoc{}, "internal error: invalid trait method thunk");
+        }
+        FnDecl* tm = tr->methods[slot].get();
+        TypePtr from = concrete(fromIn);
+        std::vector<TypePtr> implArgs;
+        ImplInfo* impl = resolveTraitImpl(from, tr->name, tm->name, implArgs);
+        if (!impl) {
+            unsupported(SourceLoc{}, "internal error: no implementation of trait '" +
+                                         tr->name + "' for type '" + typeToString(from) + "'");
+        }
+        auto mit = impl->method_index.find(tm->name);
+        if (mit == impl->method_index.end()) {
+            unsupported(SourceLoc{}, "internal error: trait impl for '" + tr->name +
+                                         "' lacks method '" + tm->name + "'");
+        }
+        int mIdx = static_cast<int>(mit->second);
+        std::string concreteLabel = ensureMethod(impl, mIdx, implArgs);
+        MethodInfo& cm = impl->methods[mIdx];
+        std::unordered_map<long long, TypePtr> csub;
+        for (size_t i = 0; i < implArgs.size(); ++i) {
+            csub[typeParamKey(impl->owner_id, static_cast<int>(i))] = implArgs[i];
+        }
+        std::vector<TypePtr> incoming;
+        std::vector<TypePtr> outgoing;
+        incoming.push_back(makeDynType(tr));
+        outgoing.push_back(from);
+        for (size_t i = 1; i < cm.decl->resolved_params.size(); ++i) {
+            TypePtr pt =
+                concrete(pruneType(substituteType(cm.decl->resolved_params[i], csub)));
+            incoming.push_back(pt);
+            outgoing.push_back(pt);
+        }
+        slots_ = 0;
+        scopes_.clear();
+        loops_.clear();
+        envSlot_ = -1;
+        a_.bind(label);
+        a_.push(RBP);
+        a_.mov(RBP, RSP);
+        size_t frameAt = a_.emitFrameSubPlaceholder();
+        std::vector<int> pslots;
+        int xi = 0;
+        int di = 0;
+        for (size_t i = 0; i < incoming.size(); ++i) {
+            TypePtr pt = concrete(incoming[i]);
+            int sl = allocSlot();
+            pslots.push_back(sl);
+            if (pt && pt->kind == TypeKind::Float) {
+                if (di < kFloatArgRegCount) {
+                    a_.movqFromXmm(RAX, static_cast<int>(XMM0) + di);
+                } else {
+                    int32_t off =
+                        static_cast<int32_t>(16 + 16 * (incoming.size() - 1 - i));
+                    a_.mov(RAX, Mem::at(RBP, off));
+                }
+                a_.mov(slotMem(sl), RAX);
+                ++di;
+            } else {
+                if (xi < kIntArgRegCount) {
+                    a_.mov(slotMem(sl), kIntArgRegs[xi]);
+                } else {
+                    int32_t off =
+                        static_cast<int32_t>(16 + 16 * (incoming.size() - 1 - i));
+                    a_.mov(RAX, Mem::at(RBP, off));
+                    a_.mov(slotMem(sl), RAX);
+                }
+                ++xi;
+            }
+        }
+        int32_t stageBytes = static_cast<int32_t>(16 * outgoing.size());
+        a_.subImm(RSP, stageBytes);
+        for (size_t i = 0; i < outgoing.size(); ++i) {
+            a_.mov(RAX, slotMem(pslots[i]));
+            a_.mov(Mem::at(RSP, static_cast<int32_t>(16 * (outgoing.size() - 1 - i))),
+                   RAX);
+        }
+        xi = 0;
+        di = 0;
+        for (size_t i = 0; i < outgoing.size(); ++i) {
+            TypePtr pt = concrete(outgoing[i]);
+            int32_t off = static_cast<int32_t>(16 * (outgoing.size() - 1 - i));
+            if (pt && pt->kind == TypeKind::Float) {
+                if (di < kFloatArgRegCount) {
+                    a_.movsd(static_cast<int>(XMM0) + di, Mem::at(RSP, off));
+                }
+                ++di;
+            } else {
+                if (xi < kIntArgRegCount) a_.mov(kIntArgRegs[xi], Mem::at(RSP, off));
+                ++xi;
+            }
+        }
+        a_.call(concreteLabel);
+        a_.addImm(RSP, stageBytes);
+        a_.mov(RSP, RBP);
+        a_.pop(RBP);
+        a_.ret();
+        long long frame = (static_cast<long long>(slots_) * 8 + 15) / 16 * 16;
+        if (frame > 0x7FFFFFF0LL) {
+            unsupported(SourceLoc{}, "x64 helper uses too many temporaries");
+        }
+        a_.patchFrameSub(frameAt, static_cast<uint32_t>(frame));
+        slots_ = savedSlots;
+        subst_ = std::move(savedSubst);
+        scopes_.clear();
+    }
+
+    // Dynamic dispatch: evaluate the trait object, stage its payload bits as
+    // the first argument followed by the explicit arguments (same staging
+    // layout as emitCallTo), load vtable[4 + slot] and call it.
+    void emitDynMethodCall(const ExprPtr& e, const TypePtr& rtIn,
+                           const std::string& name) {
+        TypePtr rt = concrete(rtIn);
+        if (!rt || rt->kind != TypeKind::Dyn || !rt->tdef) {
+            unsupported(e->loc, "internal error: trait-object method call without a trait");
+        }
+        TraitDecl* tr = rt->tdef;
+        int slot = -1;
+        FnDecl* tm = nullptr;
+        for (size_t i = 0; i < tr->methods.size(); ++i) {
+            if (tr->methods[i]->name == name) {
+                slot = static_cast<int>(i);
+                tm = tr->methods[i].get();
+                break;
+            }
+        }
+        if (slot < 0 || !tm) {
+            unsupported(e->loc, "internal error: trait '" + tr->name +
+                                    "' has no method '" + name + "'");
+        }
+        std::unordered_map<long long, TypePtr> sub;
+        sub[typeParamKey(tr->owner_id, 0)] = rt;
+        std::vector<TypePtr> paramTypes;
+        paramTypes.push_back(rt);  // receiver payload (non-Float slot)
+        for (size_t i = 1; i < tm->resolved_params.size(); ++i) {
+            paramTypes.push_back(
+                concrete(pruneType(substituteType(tm->resolved_params[i], sub))));
+        }
+        if (e->args.size() + 1 != paramTypes.size()) {
+            unsupported(e->loc, "internal error: method argument mismatch for '" + name +
+                                    "'");
+        }
+        int objSlot = allocSlot();
+        evalExpr(e->a);
+        a_.mov(slotMem(objSlot), RAX);
+        std::vector<int> argSlots;
+        argSlots.push_back(-1);  // payload slot filled below
+        for (size_t i = 0; i < e->args.size(); ++i) {
+            TypePtr pt = paramTypes[i + 1];
+            requireValueType(pt, e->args[i] ? e->args[i]->loc : e->loc, "argument");
+            evalExpr(e->args[i]);
+            int s = allocSlot();
+            if (pt && pt->kind == TypeKind::Float) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(s), R11);
+            } else {
+                if (!pt || pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(slotMem(s), RAX);
+            }
+            argSlots.push_back(s);
+        }
+        int payloadSlot = allocSlot();
+        int fnSlot = allocSlot();
+        a_.mov(R8, slotMem(objSlot));
+        a_.mov(R9, Mem::at(R8, 0));   // vtable
+        a_.mov(R10, Mem::at(R8, 8));  // payload bits
+        a_.mov(slotMem(payloadSlot), R10);
+        a_.mov(R11, Mem::at(R9, static_cast<int32_t>((4 + slot) * 8)));
+        a_.mov(slotMem(fnSlot), R11);
+        argSlots[0] = payloadSlot;
+        size_t n = paramTypes.size();
+        int32_t stageBytes = static_cast<int32_t>(16 * n);
+        a_.subImm(RSP, stageBytes);
+        for (size_t i = 0; i < n; ++i) {
+            a_.mov(RAX, slotMem(argSlots[i]));
+            a_.mov(Mem::at(RSP, static_cast<int32_t>(16 * (n - 1 - i))), RAX);
+        }
+        int xi = 0;
+        int di = 0;
+        for (size_t i = 0; i < n; ++i) {
+            TypePtr pt = concrete(paramTypes[i]);
+            int32_t off = static_cast<int32_t>(16 * (n - 1 - i));
+            if (pt && pt->kind == TypeKind::Float) {
+                if (di < kFloatArgRegCount) {
+                    a_.movsd(static_cast<int>(XMM0) + di, Mem::at(RSP, off));
+                }
+                ++di;
+            } else {
+                if (xi < kIntArgRegCount) a_.mov(kIntArgRegs[xi], Mem::at(RSP, off));
+                ++xi;
+            }
+        }
+        a_.mov(RAX, slotMem(fnSlot));
+        a_.callReg(RAX);
+        a_.addImm(RSP, stageBytes);
+        TypePtr ret = concrete(e->type);
+        if (!ret || ret->kind == TypeKind::Unit || ret->kind == TypeKind::Never) {
+            a_.movImm(RAX, 0);
+        }
     }
 
     // h_str_T<n>(RDI = value) -> RAX = formatted String.  Mirrors the ARM64
@@ -6105,6 +6955,39 @@ struct X64Codegen::Impl {
         a_.bind(label);
         if (!t) {
             loadStrValue(RAX, "");
+            a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::Dyn) {
+            ensureDynHelpers();
+            a_.jmp("h_dyn_str");
+            return;
+        }
+        if (t->kind == TypeKind::Int) {
+            a_.jmp("h_rt_i64_to_str");
+            return;
+        }
+        if (t->kind == TypeKind::Float) {
+            // RDI already holds the Float bit pattern.
+            a_.jmp("h_rt_float_to_str");
+            return;
+        }
+        if (t->kind == TypeKind::Bool) {
+            a_.jmp("h_rt_bool_to_str");
+            return;
+        }
+        if (t->kind == TypeKind::String) {
+            a_.mov(RAX, RDI);
+            a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::Unit) {
+            loadStrValue(RAX, "()");
+            a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::Never) {
+            a_.movImm(RAX, 0);
             a_.ret();
             return;
         }
@@ -6310,6 +7193,17 @@ struct X64Codegen::Impl {
             a_.jmp(loop);
             a_.bind(done);
             appendConst("}");
+            a_.mov(RAX, slotMem(accSlot));
+        } else if (t->kind == TypeKind::Box) {
+            // Canonical form: Box(<payload>).
+            TypePtr elem = concrete(t->args.empty() ? nullptr : t->args[0]);
+            setAcc("Box(");
+            int ps = allocSlot();
+            a_.mov(R8, slotMem(vSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(ps), R9);
+            appendValueSlot(ps, elem);
+            appendConst(")");
             a_.mov(RAX, slotMem(accSlot));
         } else {
             loadStrValue(RAX, "");

@@ -642,3 +642,66 @@
 - `.dynsym` 仅含未定义函数导入（无导出/无版本符号）；DSO 符号校验只看符号名与 `DT_SONAME`，不校验目标架构/版本；交叉在 ARM64 主机上校验时使用宿主 `libc.so.6`/`libm.so.6` 的符号表（符号名与架构无关）。
 - `tests/x64/ffi/*.so` 是已提交的 x86-64 夹具二进制（由 `ffi_dso.s` 用交叉 binutils 构建），仅在 x86-64 目标测试中使用；`--link stdc++` 等映射代码路径共享且已由 ARM64 测试覆盖，但本机无 x86-64 `libstdc++`，未做 x64 C++ 共享库端到端运行验证。
 - 非 x86-64 主机上若既无 x86-64 sysroot 又用 qemu 交叉运行：FFI 夹具只做构建 + 动态 ELF 结构校验并跳过执行（打印 `note:`），语料审计对应项计入 `skipped_dynamic`；在 `X64_SYSROOT` 或 `/tmp/x64tools/x86root` 可用（或 x86-64 主机直跑）时执行完整比对。
+
+## 20. 阶段三 e 实施状态：`Box<T>`/递归类型、`dyn Trait` trait 对象与 Int 范围/结构体模式（0.5.0-dev）
+
+> 本节记录 x64 后端的语言特性补齐：内置 `Box<T>`（含递归类型）、`dyn Trait` trait 对象（动态分派、克隆、相等、格式化）以及 `Int` 范围/结构体模式。改动只集中在 `src/x64_codegen.cpp`；`src/x64_runtime.*`、`src/x64.*`、`src/x64_win.cpp`、`src/pe64.*`、`src/main.cpp`、ARM64 后端、解析/语义分析均未改动，也没有新增运行时标签（全部复用既有 `h_rt_alloc`/`h_rt_panic`/`h_rt_str_*`/`h_rt_float_to_str` 等）。§17.5/§18 中列出的 `Box<T>`/`dyn Trait`/范围模式/结构体模式 NativeUnsupported 限制由本节解除；剩余不支持为 FFI/`extern "C"` 与 `Iterator<T>` 协议（语料 5 个用例）。
+
+### 20.1 `Box<T>` 与递归类型
+
+- **表示（与 ARM64 一致）**：`Box<T>` 是 `h_rt_alloc(8)` 分配的 8 字节堆单元，`[0]` 存 payload 的普通 8 字节表示（Float 为位模式，Unit 为 0，结构体/枚举/数组/Map 为指针）。`Box::new` 在 `evalBuiltinCall` 实现：先求值 payload、对聚合 payload 深克隆（`maybeCloneValue`）后写入新单元；`Box::get()` 返回 payload 的深克隆（Float 从位模式转回 XMM0）；`Box::set(v)` 先求值接收者再求值 `v`、深克隆后写回单元，返回 Unit。方法路径与 ARM64 相同（`MethodKind::Builtin`）。
+- **值语义**：`needsClone(Box)=true`；`emitCloneHelper` 的 Box 分支分配新 8 字节单元，对 payload 递归调用其 clone helper（标量直接拷贝）。因此 `let`/赋值/参数返回/结构体与枚举字面量/数组与 Map 元素/`filled_array`/闭包捕获/`const` 读取等所有既有拥有语义位置都会得到独立单元与深拷贝 payload；`get`+`set` 修改不会影响其它 Box 值（见夹具 `box_value_semantics`、`box_edge_cases`）。
+- **相等与格式化**：`emitEqHelper` 的 Box 分支对两单元内 payload 调用 payload 的 eq helper（结构相等；Float 为有序相等，NaN != NaN）；`emitStrHelper` 的 Box 分支格式化为规范形式 `Box(<payload>)`，payload 可为 Int/Float/Bool/String/Unit/嵌套 Box/Option/枚举/结构体/数组/Map。
+- **类型系统**：`checkValueType` 接受 `TypeKind::Box` 并递归校验 payload；Struct/Enum 检查维护活动类型集合（`typeKey`），使 `Option<Box<Node>>`、`Box<Option<Box<Tree>>>`、递归枚举、递归泛型结构体 `GNode<T>` 等通过 Box 闭合的递归类型在有限步内结束。`typeKey` 增加 `B[<payload>]`；clone/eq/str helper 队列按 `typeKey` 去重（先登记 label 再排队发射），递归类型的 helper 互相引用也能正常解析。
+- **泛型与 trait**：`impl <T: Show> Show for Box<T>` 通过 `resolveTraitImpl` 的匹配规则（补充 `TypeKind::Box` 分支以绑定类型实参）找到实现；`Box<T>` 作为泛型函数/结构体/枚举实参、`const`、闭包捕获、模式绑定、`Option`/`Result` 的 `?`/`unwrap`/`map` 等路径均复用既有聚合处理。用户声明的 `struct Box<T>` 在 sema 层遮蔽内置 Box，x64 将其作为普通结构体处理（`box_shadow_struct` 夹具覆盖静态方法/自带 `get`/`set`/格式化/trait impl）。
+
+### 20.2 `dyn Trait` trait 对象
+
+- **表示（与 ARM64 一致）**：对象是 `h_rt_alloc(16)` 分配的 `[0]=vtable 指针, [8]=payload` 单元；vtable 为 `[0]=type id, [1]=clone thunk, [2]=eq thunk, [3]=str thunk, [4+i]=方法 i]`。type id 由 `dynTypeIdFor` 按 `typeKey`（结构类型含声明指针与类型实参）递增分配，同一具体 payload 类型在所有 coercion 点一致，不同类型不同。Float payload 以位模式存入 `[8]`。
+- **coercion**：`evalExpr` 在入口识别 sema 标注的 `e->coerce_from`：临时按源类型求值（Float 位模式从 XMM0 搬到 RAX，Unit/Never 置 0），对需要克隆的聚合/Box/dyn 源深克隆以拥有 payload，再调用 `emitDynBox(from, dynT)` 构造 vtable（clone thunk：`needsClone(from)` 时用其 clone helper，否则 `h_dyn_identity`；eq/str thunk 分别由 `isDynComparable`/`isDynPrintable` 决定，不可用填 0；方法槽按 trait 声明顺序填入具体 impl 方法 label，Float 接收者用转发 thunk）。源类型已是同一 `dyn Trait` 时透传；payload 类型先经 `requireValueType` 校验（Windows 目标上含 Channel/JoinHandle 的 payload 仍给出清晰诊断）。该路径覆盖 let/赋值/参数/返回/结构体字段/枚举 payload/数组与 Map 字面量/`Option`/`Result`/`Box::new` 等所有期望类型位置。
+- **动态分派**：`evalMethodCall` 的 `MethodKind::Trait` 分支在接收者为 `TypeKind::Dyn` 时调用 `emitDynMethodCall`：求值接收者与实参（与 ARM64 相同的从左到右顺序），取 payload 位模式作为第 0 个实参、参数类型按 trait 方法签名把 `Self` 替换为接收者 dyn 类型；参数按 x64 H 调用约定装入 RDI..R9 / XMM0..XMM7，超出部分留在 16 字节栈暂存区（与普通调用完全一致的布局，故 >6 整型/>8 Float 实参、默认方法、多 trait、同名方法、默认方法链式调用均工作）；方法指针从 vtable `[4+slot]` 读取后间接调用，返回 Float 保留在 XMM0。
+- **Float 接收者转发 thunk**：具体 impl 方法以 `Float` 为 `self` 时，其 ABI 把 `self` 放在 XMM0 并使后续 Float 实参整体后移；而 trait 对象调用点把 payload 位模式放在首个整型实参寄存器。`emitDynMethodThunk` 按“trait 对象 ABI 入参（`[dyn, 其余实参]`）”保存实参，再按“具体方法 ABI（`[from, 其余实参]`）”重新暂存并装载寄存器后调用具体方法；>8 个 Float 实参的栈溢出位置同样正确（`dyn_trait_containers` 的 `manyf`/`as_dyn` 覆盖）。非 Float 接收者（Int/Bool/String/结构体等）ABI 一致，vtable 直接填具体方法 label。
+- **共享 helper**：按需（首次涉及 dyn 类型时）在所有按类型 helper 之后发射 `h_dyn_identity(RDI=payload -> RAX=payload)`、`h_dyn_clone(RDI=obj -> RAX=新对象，调用 vtable[1] 深克隆 payload 后重新分配 16 字节单元)`、`h_dyn_eq(RDI=a, RSI=b -> RAX=0/1：type id 不同直接 0；相同则取 eq thunk，若为 0 则用静态字符串 `cannot compare trait objects: concrete payload type is not equality-comparable` 调 `h_rt_panic`（stderr `panic: ...`，退出码 101），否则调用 thunk)`、`h_dyn_str(RDI=obj -> RAX=String：str thunk 为 0 时返回静态字符串 `<unprintable>`，否则调用 thunk)`。helper 只使用 `h_rt_alloc`/`h_rt_panic`/静态字符串/既有字符串运行时，不发任何 Linux 系统调用，Windows PE 目标同样发射。
+- **相等/格式化/克隆接线**：`evalCompare` 接受 `Box`/`Dyn` 操作数；`ensureEqHelper(Dyn)` 发射 `jmp h_dyn_eq` 的 helper，`ensureCloneHelper(Dyn)` 发射 `jmp h_dyn_clone`，`ensureStrHelper(Dyn)` 发射 `jmp h_dyn_str`；`emitValueToStr` 增加 Dyn（调用 `h_dyn_str`）并把 Box 并入聚合格式化路径。因为 vtable 的 str thunk 可能指向基础类型，`emitStrHelper` 补齐 Int/Float/Bool/String/Unit/Never 顶层分支（此前只有聚合类型会进入该 helper；例如 Int 尾跳 `h_rt_i64_to_str`、Float 尾跳 `h_rt_float_to_str`、String 直接返回 RDI、Unit 返回 `"()"`）。`isDynPrintable`/`isDynComparable` 逐字段递归（带活动集合防递归类型死循环），与 ARM64 一致：Function 字段可打印但不可比较，Channel/JoinHandle/Iterator 既不可打印也不可比较，dyn 字段视为可打印/可比较，因此 `WithFn` 经 str thunk 格式化为 `WithFn { f: <unprintable>, ... }`、`WithChan` 走 `<unprintable>`。
+- **值语义**：`needsClone(Dyn)=true`，所以 `let`/赋值/返回/结构体与枚举/数组/Map/`Option`/`Result`/`Box<dyn>`/闭包捕获都会经 `h_dyn_clone` 复制对象并深克隆 payload（标量 payload 用 `h_dyn_identity`，String 共享不可变字节）；`Box<dyn Trait>` 由 Box clone helper 递归到 dyn clone；嵌套 dyn（payload 含 dyn 字段的结构体）由字段 eq/clone/str helper 递归处理；`Map`/`Array` 的相等与克隆经既有 eq/clone 回调接入 dyn helper。
+
+### 20.3 Int 范围模式与结构体模式
+
+- **范围模式**（`emitPatternMatch` 的 `IntRange`）：对 64 位有符号整数做边界比较——`lo..hi` 要求 `v >= lo && v < hi`，`lo..=hi` 要求 `v >= lo && v <= hi`，`..hi`/`..=hi` 只查上界，`lo..` 只查下界；使用 `range_has_lo`/`range_has_hi`/`range_inclusive`（Sema 已归一化）。`INT64_MIN`/`INT64_MAX` 边界、负数界限、嵌套在 Option/枚举 payload、or-模式组合、guard 均按 ARM64 语义生成。空/反向范围（如 `0..0`、`-1..-5`）由 sema 在代码生成前以 `range pattern has reversed or empty bounds` 拒绝（既有 `tests/compile_fail/match_range_*` 不受影响，两后端一致）；语法上单独的 `..` 不是合法模式（解析器要求至少一侧边界），开放范围用 `..hi`/`lo..`/`..=hi` 表达。
+- **结构体模式**（`Struct`）：按 `structFieldTypes` 的声明字段顺序从结构体指针偏移 `i*8` 取字段到新栈槽并递归匹配（嵌套结构体/枚举/范围/字面量/绑定均递归）；Sema 已把 `..` 省略字段补为通配符并校验字段名/重复/`..`/别名类型名/泛型实参，故 `p->args` 与字段一一对应。`Empty {}`、泛型结构体（`Tagged<Int>`、`Wrap<Point>`）、类型别名模式名（`P2 { .. }`）、`origin: Point { .. }` 嵌套、or-模式中的结构体分支、guard、`if let`/`while let`（解析器脱糖为 `Match`）、单次求值 scrutinee 均工作。
+- **guard/or/绑定顺序**：沿用既有 `evalMatch`——or-分支从左到右短路、首个匹配分支胜出（Sema 禁止 or 内绑定）；guard 只在模式匹配后求值一次，为假则跳到下一 arm；绑定槽位按字段/载荷顺序登记；未匹配兜底仍为 `non-exhaustive match` panic。
+
+### 20.4 测试与夹具（`tests/x64/**`）
+
+- **复制的语料夹具**（`.out`/`.exit`/`.err` 取自 `tests/run` 的 ARM64 golden，`dyn_trait_eq_panic` 的 `.err` 记为包含 `panic: ` 前缀的完整 stderr、`.exit` 为 101）：`box_recursive_lists`、`box_recursive_trees`、`box_value_semantics`（含 `.err` 的 `eprint: Box(3.5)`）、`dyn_trait_basic`、`dyn_trait_value_semantics`、`dyn_trait_advanced`、`dyn_trait_eq_panic`、`match_range_patterns`、`match_struct_patterns`（共 9 个）。
+- **新增夹具**（`.out` 由 ARM64 原生后端在相同最小环境下运行采集，并与 `--target=x86_64-linux` + `qemu-x86_64-static` 的 stdout/stderr/exit 逐字节比对一致后落盘；均无 `.exit`/`.err`，即退出 0 且无 stderr）：
+  - `box_edge_cases`：Float（NaN/±0.0）/String/Bool payload、`Box<Box<Int>>`、`Box<Option<Int>>`、`Box<Option<Box<Int>>>`、`Option<Box<T>>` 的 `?`/模式/`if let`、字段/数组/Map 中 `Box::set`、嵌套相等、`const`、`Box<Array>`/`Box<Map>`、`Box` trait impl、`str`/`format` 格式化。
+  - `box_shadow_struct`：用户 `struct Box<T>` 遮蔽内置 Box 后的 `Box::new`/`get`/`set`/`with_tag`、字段访问、格式化与 trait impl。
+  - `dyn_trait_containers`：dyn 位于数组/Map/Option/Result/`Box<dyn>`/泛型结构体/嵌套结构体；容器级 dyn 相等；`Box<dyn>` 值语义；Float 接收者默认方法（`scaled`/`add`/9 个 Int 实参的 `many`、10 个 Float 实参的 `manyf`、返回 dyn 的 `as_dyn`）；泛型函数/结构体以 dyn 实例化；闭包捕获/接受 dyn；Int/Float/String dyn payload 的格式化与相等（str/eq thunk）；`<unprintable>`（Channel 字段）与 Function 字段格式化。
+  - `match_range_edges`：负数界限、`lo..`/`..hi`/`..=hi`/`lo..=hi`、`INT64_MIN`/`INT64_MAX`、单值包含范围 `-5..=-5`、`..=hi` 无下界、or-范围、guard（含副作用/只求值一次）、`if let`/`while let`、嵌套 Option/枚举范围模式。
+  - `match_struct_edges`：嵌套结构体/枚举载荷结构体、`..` 省略、字段重命名与简写、绑定顺序、泛型/空结构体、类型别名模式名、guard、or-模式（结构体分支）、`if let`/`while let`、scrutinee 单次求值。
+- `tests/x64/unsupported/` 保持 2 个负例（`extern`、`polymorphic_recursion`），无新增负例。
+- 既有夹具 `threads_shared.hy` 消除一处调度竞争：原代码在 `ch3.recv()` 后立即在同一条 `println` 实参里检查 `ch3.is_closed()`，而 worker 的 `close()` 可能尚未执行（高负载/qemu/消毒器下偶发 `closed=false`，与本次改动无关）；改为先 `recv()`、`join()` 后再检查 `is_closed()`，输出 golden 不变（50 次连续运行 0 抖动）。
+- **计数**：`tests/x64/run_x64_tests.py` **186 passed, 0 failed** = 163 正向/panic 夹具 + 2 unsupported + 21 CLI/ELF 检查（基线 172 = 149 + 2 + 21，新增 14 个正向夹具：9 复制 + 5 新增）。`tests/x64_corpus_audit.py`：**total=162 matched=157 unsupported=5 failures=0**（基线 148/14；解锁 9 个：`box_recursive_lists`、`box_recursive_trees`、`box_value_semantics`、`dyn_trait_basic`、`dyn_trait_value_semantics`、`dyn_trait_advanced`、`dyn_trait_eq_panic`、`match_range_patterns`、`match_struct_patterns`；剩余 5 个：`tests/run/ffi_demo.hy` 与 `tests/run/iterators_consumers.hy`、`iterators_core.hy`、`iterators_for_control.hy`、`iterators_semantics.hy`）。
+- **差分抽测**（未提交临时程序，ARM64 原生 vs x64+qemu 逐字节）：`Result<Box<T>,String>`/`Option<Box<T>>` 的 `?`/`map`/`unwrap_or`、`Box<Result<...>>`、`Box<Box<dyn Show>>`、`Array<Box<dyn Show>>`/`Map<String,Box<dyn Show>>` 的克隆/相等/格式化、递归枚举 `List`、递归泛型结构体 `GNode<T>`、Box 闭包捕获全部一致。
+
+### 20.5 验证
+
+- `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
+- `python3 tests/run_tests.py`：**430 passed, 0 failed**（与基线一致）。
+- `python3 tests/native_diff.py --write-report`：**TOTAL: 286/286 passed, 0 failed**（仅时间戳/耗时报告 churn，已恢复 `tests/native_diff_report.md`）。
+- `python3 tests/x64/run_x64_tests.py`：**186 passed, 0 failed**（163 正向/panic + 2 unsupported + 21 CLI/ELF）。
+- `python3 tests/x64_corpus_audit.py`：**total=162 matched=157 unsupported=5 compiled_no_golden=0 failures=0**。
+- `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**。
+- `python3 tests/windows/run_windows_tests.py`（本地）：**174 passed, 0 failed**；另手工以 `--target=x86_64-windows` 构建 `box_shadow_struct`、`box_edge_cases`、`match_range_edges`、`match_struct_edges`、`dyn_trait_basic`、`dyn_trait_advanced`、`match_range_patterns`、`match_struct_patterns` 均成功产出 PE 映像（dyn helper 只调用平台中立的 `h_rt_alloc`/`h_rt_panic`/静态数据，不发射 Linux 系统调用）。
+- `bash tests/run_sanitizers.sh`：通过（sanitized 编译器下前端/native 扫描与 x64 全量夹具 186/186），无 ASan/UBSan 报告。
+- 交叉验证局限：x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；真实 x86-64 裸机与真实 Windows 主机未运行（`win` 关机）。
+
+### 20.6 剩余限制与注意
+
+- 仍为清晰 `x64 backend:` NativeUnsupported：FFI/`extern "C"`、`Iterator<T>` 协议（见上述 5 个语料用例）。`Box<T>`、`dyn Trait`、Int 范围模式、结构体模式在 Linux ELF 与 Windows PE 目标均已启用。
+- bump 分配器不回收：dyn 对象/vtable、Box 单元与每次值语义克隆都不释放（与 ARM64 一致）。x64 在拥有语义位置无条件克隆（不区分 fresh 表达式），trait 对象 coercion 对源聚合总是深克隆（ARM64 对 fresh 源省略一次克隆）；语义逐字节一致，仅多出常数级复制开销；递归 Box 结构的大规模构造仍为线性空间、时间按值语义所需。
+- `dyn` 相等仅在**相同 type id** 时调用 eq thunk；不同具体类型直接返回 false 而不 panic。同 id 但 payload 不可比较（如含 Function/Channel 字段）在 `==`/`!=` 时 panic（文本与退出码 101 同 ARM64）。`<unprintable>` 仅在格式化 str thunk 缺失时出现，方法分派仍正常。
+- Float 接收者转发 thunk 只针对具体 impl 的 `self` 为 Float 的情形；非 Float 接收者直接使用具体方法 label。trait 方法签名中 `Self` 不能出现在非接收者位置（sema 对象安全限制），因此其余实参类型在 trait 对象 ABI 与具体方法 ABI 中一致。
+- 范围模式语法不支持单独的 `..`（解析器限制，与 ARM64 相同）；空/反向范围由 sema 在代码生成前诊断（非 x64 代码生成职责）。
+- 真实 Windows 主机执行未验证（`win` 关机）；本地 174 项 Windows 目标结构化/CLI 测试通过，PE 映像为结构检查而非运行验证。

@@ -1,0 +1,22 @@
+arr: [t1][i2][f3.5][s:s]
+map: m2 i9
+option_result: o3 i4 true
+eq: true false false true
+prim: 2 1.5 txt 2
+prim_eq: true true true false
+opt_eq: true false
+map_eq: true false
+arr_eq: true
+box_dyn: s:set b5 b5 true
+box_dyn_eq: false
+nested: Outer { inner: Thing { n: 7, label: o } } O(o7)
+nested_eq: true false
+float_calc: 3 1.5 6 48
+float_manyf: 58 3
+thing_calc: 5 55 65
+int_calc: 12 4.5 5
+generic: g6 b5 W(w8)
+wrap_fmt: Wrap { v: Thing { n: 8, label: w } }
+closure: cap9#1 cap9 id11
+wf: WithFn { f: <unprintable>, label: wf } wf
+wc: <unprintable> wc

@@ -1,0 +1,57 @@
+classify -9223372036854775808 -> below -10
+classify -11 -> below -10
+classify -10 -> neg
+classify -5 -> neg
+classify -1 -> neg
+classify 0 -> zero
+classify 1 -> small
+classify 10 -> small
+classify 11 -> large
+classify 9223372036854775807 -> large
+edges -6 -> rest
+edges -5 -> neg-excl
+edges -2 -> neg-excl
+edges -1 -> around
+edges 0 -> around
+edges 1 -> 1-2
+edges 2 -> 1-2
+edges 3 -> rest
+edges 4 -> rest
+catch_all low mid high
+guards neg-flag neg pos pos-noflag
+guards2 far pos-noflag
+or -10 -> miss
+or -9 -> hit
+or -8 -> hit
+or -7 -> hit
+or -2 -> hit
+or 0 -> hit
+or 2 -> hit
+or 3 -> miss
+or 99 -> miss
+or 100 -> hit
+or 9223372036854775807 -> hit
+nested_range -> neg
+nested_range -> tiny
+nested_range -> tiny
+nested_range -> big
+nested_range -> none
+nested_enum -> small
+nested_enum -> neg
+nested_enum -> big
+nested_enum -> none
+nested_enum -> outer-none
+open_hi -101 -> low
+open_hi -100 -> low
+open_hi -99 -> mid
+open_hi 0 -> mid
+open_hi 1 -> high
+iflet -6 -> out
+iflet -5 -> mid
+iflet 0 -> mid
+iflet 4 -> mid
+iflet 5 -> high
+iflet 10 -> high
+iflet 11 -> out
+while 1 0 -2
+single other minus5 max
