@@ -1,0 +1,27 @@
+// 探针：有界 Channel（capacity/try_send/len/满时阻塞/关闭与排空，确定性）
+fn main() {
+    let ch: Channel<Int> = channel(1)
+    let ctrl: Channel<String> = channel()
+    let h = spawn(|| {
+            ch.send(1)
+            ctrl.send("armed")
+            ch.send(2)
+            ctrl.send("sent")
+        })
+    let msg = ctrl.recv()
+    println("armed={} len={} full={}", msg, ch.len(), ch.try_send(9))
+    let first = ch.recv()
+    println("first={}", first)
+    let second = ch.recv()
+    println("second={}", second)
+    println("sent={}", ctrl.recv())
+    h.join()
+    println("empty={} len={}", ch.is_empty(), ch.len())
+    let ch2: Channel<Int> = channel(2)
+    let a = ch2.try_send(10)
+    let b = ch2.try_send(11)
+    let c = ch2.try_send(12)
+    println("ts={} {} {} len={}", a, b, c, ch2.len())
+    ch2.close()
+    println("drain={} {} none={} closed={}", ch2.try_recv(), ch2.try_recv(), ch2.try_recv(), ch2.is_closed())
+}

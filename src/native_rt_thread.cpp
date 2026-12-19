@@ -28,7 +28,8 @@ static_assert(H_TS_CLOSURE % 8 == 0 && H_TS_STACK_BASE % 8 == 0 &&
                   H_TS_DONE % 8 == 0 && H_TS_TID % 8 == 0 && H_TS_SIZE == 64,
               "thread state offsets must be 8-byte aligned");
 static_assert(H_CH_LOCK % 8 == 0 && H_CH_HEAD % 8 == 0 && H_CH_TAIL % 8 == 0 &&
-                  H_CH_CLOSED % 8 == 0 && H_CH_SEQ % 8 == 0 && H_CH_SIZE == 48,
+                  H_CH_CLOSED % 8 == 0 && H_CH_SEQ % 8 == 0 && H_CH_CAP % 8 == 0 &&
+                  H_CH_COUNT % 8 == 0 && H_CH_SIZE == 56,
               "channel offsets must be 8-byte aligned");
 
 void saveRegs(Asm& a, const std::vector<int>& regs) {
@@ -74,6 +75,7 @@ void emitNativeThreadRuntime(Asm& a) {
     // raised by this module. h_rt_panic expects the data pointer (label+8).
     std::string msgSendClosed = a.addString("send() on a closed channel");
     std::string msgRecvClosed = a.addString("recv() on a closed empty channel");
+    std::string msgCap = a.addString("channel capacity must be positive");
     std::string msgStackFail = a.addString("out of memory");
     std::string msgCloneFail = a.addString("failed to create thread");
 
@@ -303,27 +305,77 @@ void emitNativeThreadRuntime(Asm& a) {
     // =====================================================================
     // Channels
     // =====================================================================
+    //
+    // Channel layout (H_CH_*, see native_rt_thread.hpp):
+    //   lock, head, tail, closed, seq, cap, count.
+    // cap == 0 means unbounded; cap > 0 bounds count to cap. The single seq
+    // word is the futex word for BOTH receivers (wait for data/close) and
+    // senders (wait for space/close): every enqueue, every dequeue on a
+    // bounded channel and every close bumps seq under the lock before waking
+    // all waiters (FUTEX_WAKE INT_MAX), so a lost wakeup is impossible and
+    // each waiter re-checks the real state under the lock after waking.
+    // Unbounded channels never block senders, so recv/try_recv only bump seq
+    // (and issue a wake) when cap != 0.
 
-    // h_rt_channel_new() -> x0 = Channel pointer
+    // h_rt_channel__alloc(x0 = cap) -> x0 = Channel pointer
+    // Internal helper: allocates a zeroed channel and stores cap (0 = unbounded,
+    // > 0 = bounded). Performs no validation; callers validate first.
     {
-        a.bind("h_rt_channel_new");
-        a.stpPre(X29, X30, SP, -16);
+        a.bind("h_rt_channel__alloc");
+        saveRegs(a, {X19});
+        a.mov(X19, X0);
         a.movz(X0, H_CH_SIZE);
         a.bl("h_rt_alloc");
-        a.ldpPost(X29, X30, SP, 16);
         a.movz(X9, 0);
         for (uint32_t off = 0; off < H_CH_SIZE; off += 8) a.str(X9, X0, off);
+        a.str(X19, X0, H_CH_CAP);
+        restoreRegs(a, {X19});
         a.ret();
     }
 
+    // h_rt_channel_new() -> x0 = Channel pointer (legacy ABI: unbounded)
+    // Ignores X0 so old callers that never set up a capacity argument keep
+    // working. No-arg channel<T>() lowers here.
+    {
+        a.bind("h_rt_channel_new");
+        a.movz(X0, 0);
+        a.b("h_rt_channel__alloc");
+    }
+
+    // h_rt_channel_new_cap(x0 = capacity) -> x0 = Channel pointer
+    // capacity <= 0 panics ("channel capacity must be positive"); capacity > 0
+    // creates a bounded channel. channel<T>(capacity) lowers here.
+    {
+        a.bind("h_rt_channel_new_cap");
+        saveRegs(a, {X19});
+        std::string ok = a.newLabel("chnew_ok");
+        a.mov(X19, X0);
+        a.cmpi(X19, 0);
+        a.bcond(GT, ok);
+        // Invalid capacity: release nothing (no lock held) and panic.
+        restoreRegs(a, {X19});
+        a.movAbs(X0, msgCap);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+        a.bind(ok);
+        a.mov(X0, X19);
+        restoreRegs(a, {X19});
+        a.b("h_rt_channel__alloc");
+    }
+
     // h_rt_channel_send(x0 = ch, x1 = value, x2 = clone_fn) -> (void)
+    // Blocks while a bounded channel is full (waiting for a dequeue or close).
+    // If the channel is closed (before or while waiting), releases the lock
+    // and panics("send() on a closed channel").
     {
         a.bind("h_rt_channel_send");
-        saveRegs(a, {X19, X21, X22, X23});
+        saveRegs(a, {X19, X21, X22, X23, X24});
         std::string noClone = a.newLabel("send_noclone");
+        std::string loop = a.newLabel("send_loop");
         std::string closed = a.newLabel("send_closed");
         std::string hasTail = a.newLabel("send_hastail");
         std::string setTail = a.newLabel("send_settail");
+        std::string notFull = a.newLabel("send_notfull");
         a.mov(X19, X0);  // ch
         a.mov(X21, X1);  // value
         a.mov(X22, X2);  // clone_fn
@@ -334,18 +386,37 @@ void emitNativeThreadRuntime(Asm& a) {
         a.mov(X21, X0);
         a.bind(noClone);
         // Allocate the node before taking the channel lock so a possible OOM
-        // panic can never happen while the channel lock is held.
+        // panic can never happen while the channel lock is held. The node is
+        // reused across blocking retries.
         a.movz(X0, H_NODE_SIZE);
         a.bl("h_rt_alloc");
         a.mov(X23, X0);
         a.str(X21, X23, H_NODE_VALUE);
         a.movz(X9, 0);
         a.str(X9, X23, H_NODE_NEXT);
-        // Lock.
+        // Lock and re-check state; after a wait we loop back here.
+        a.bind(loop);
         a.mov(X0, X19);
         a.bl("h_rt_thread__lock");
         a.ldr(X9, X19, H_CH_CLOSED);
         a.cbnz(X9, closed);
+        // Bounded: wait while count >= cap. Snapshot seq under the lock,
+        // unlock, then futex-wait until seq changes; a receiver/close bumps
+        // seq under the lock before waking, so if it wins the race our
+        // FUTEX_WAIT returns EAGAIN and we re-check.
+        a.ldr(X9, X19, H_CH_CAP);
+        a.cbz(X9, notFull);
+        a.ldr(X10, X19, H_CH_COUNT);
+        a.cmp(X10, X9);
+        a.bcond(LT, notFull);
+        a.ldr(X24, X19, H_CH_SEQ);
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__unlock");
+        a.addi(X0, X19, H_CH_SEQ);
+        a.mov(X1, X24);
+        a.bl("h_rt_thread__wait");
+        a.b(loop);
+        a.bind(notFull);
         // Append at tail.
         a.ldr(X10, X19, H_CH_TAIL);
         a.cbnz(X10, hasTail);
@@ -355,6 +426,9 @@ void emitNativeThreadRuntime(Asm& a) {
         a.str(X23, X10, H_NODE_NEXT);
         a.bind(setTail);
         a.str(X23, X19, H_CH_TAIL);
+        a.ldr(X10, X19, H_CH_COUNT);
+        a.addi(X10, X10, 1);
+        a.str(X10, X19, H_CH_COUNT);
         // Bump seq under the lock so a receiver cannot sleep through this send.
         a.ldr(X11, X19, H_CH_SEQ);
         a.addi(X11, X11, 1);
@@ -363,10 +437,85 @@ void emitNativeThreadRuntime(Asm& a) {
         a.bl("h_rt_thread__unlock");
         a.addi(X0, X19, H_CH_SEQ);
         a.bl("h_rt_thread__wake");
-        restoreRegs(a, {X19, X21, X22, X23});
+        restoreRegs(a, {X19, X21, X22, X23, X24});
         a.ret();
         a.bind(closed);
         // Release the lock BEFORE panicking (panic path must hold no locks).
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__unlock");
+        restoreRegs(a, {X19, X21, X22, X23, X24});
+        a.movAbs(X0, msgSendClosed);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+    }
+
+    // h_rt_channel_try_send(x0 = ch, x1 = value, x2 = clone_fn) -> x0 = 0/1
+    // Non-blocking: x0 = 1 when enqueued, 0 when a bounded channel is full.
+    // Panics("send() on a closed channel") like send() when closed.
+    {
+        a.bind("h_rt_channel_try_send");
+        saveRegs(a, {X19, X21, X22, X23});
+        std::string noClone = a.newLabel("trysend_noclone");
+        std::string closed = a.newLabel("trysend_closed");
+        std::string hasTail = a.newLabel("trysend_hastail");
+        std::string setTail = a.newLabel("trysend_settail");
+        std::string full = a.newLabel("trysend_full");
+        std::string enqueue = a.newLabel("trysend_enqueue");
+        a.mov(X19, X0);  // ch
+        a.mov(X21, X1);  // value
+        a.mov(X22, X2);  // clone_fn
+        // Clone and allocate before taking the lock (panic-safe, like send).
+        a.cbz(X22, noClone);
+        a.mov(X0, X21);
+        a.blr(X22);
+        a.mov(X21, X0);
+        a.bind(noClone);
+        a.movz(X0, H_NODE_SIZE);
+        a.bl("h_rt_alloc");
+        a.mov(X23, X0);
+        a.str(X21, X23, H_NODE_VALUE);
+        a.movz(X9, 0);
+        a.str(X9, X23, H_NODE_NEXT);
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__lock");
+        a.ldr(X9, X19, H_CH_CLOSED);
+        a.cbnz(X9, closed);
+        a.ldr(X9, X19, H_CH_CAP);
+        a.cbz(X9, enqueue);
+        a.ldr(X10, X19, H_CH_COUNT);
+        a.cmp(X10, X9);
+        a.bcond(GE, full);
+        a.bind(enqueue);
+        a.ldr(X10, X19, H_CH_TAIL);
+        a.cbnz(X10, hasTail);
+        a.str(X23, X19, H_CH_HEAD);
+        a.b(setTail);
+        a.bind(hasTail);
+        a.str(X23, X10, H_NODE_NEXT);
+        a.bind(setTail);
+        a.str(X23, X19, H_CH_TAIL);
+        a.ldr(X10, X19, H_CH_COUNT);
+        a.addi(X10, X10, 1);
+        a.str(X10, X19, H_CH_COUNT);
+        a.ldr(X11, X19, H_CH_SEQ);
+        a.addi(X11, X11, 1);
+        a.str(X11, X19, H_CH_SEQ);
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__unlock");
+        a.addi(X0, X19, H_CH_SEQ);
+        a.bl("h_rt_thread__wake");
+        a.movz(X0, 1);
+        restoreRegs(a, {X19, X21, X22, X23});
+        a.ret();
+        a.bind(full);
+        // Bounded and full: drop the (unused) node and report failure. The
+        // bump allocator never frees, so the node is simply abandoned.
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__unlock");
+        a.movz(X0, 0);
+        restoreRegs(a, {X19, X21, X22, X23});
+        a.ret();
+        a.bind(closed);
         a.mov(X0, X19);
         a.bl("h_rt_thread__unlock");
         restoreRegs(a, {X19, X21, X22, X23});
@@ -378,11 +527,14 @@ void emitNativeThreadRuntime(Asm& a) {
     // h_rt_channel_recv(x0 = ch) -> x0 = value (blocks; FIFO)
     {
         a.bind("h_rt_channel_recv");
-        saveRegs(a, {X19, X21});
+        saveRegs(a, {X19, X21, X22});
         std::string loop = a.newLabel("recv_loop");
         std::string have = a.newLabel("recv_have");
         std::string closed = a.newLabel("recv_closed");
         std::string nonempty = a.newLabel("recv_nonempty");
+        std::string bounded = a.newLabel("recv_bounded");
+        std::string noWake = a.newLabel("recv_nowake");
+        std::string noWakeDone = a.newLabel("recv_nowakedone");
         a.mov(X19, X0);
         a.bind(loop);
         a.mov(X0, X19);
@@ -409,15 +561,34 @@ void emitNativeThreadRuntime(Asm& a) {
         a.movz(X11, 0);
         a.str(X11, X19, H_CH_TAIL);
         a.bind(nonempty);
+        // Decrement the queue count (len()).
+        a.ldr(X11, X19, H_CH_COUNT);
+        a.subi(X11, X11, 1);
+        a.str(X11, X19, H_CH_COUNT);
+        // A freed slot on a bounded channel may unblock a sender: bump seq
+        // under the lock and wake all waiters after unlocking. Unbounded
+        // channels have no blocked senders, so they skip both.
+        a.movz(X22, 0);
+        a.ldr(X11, X19, H_CH_CAP);
+        a.cbz(X11, noWake);
+        a.ldr(X11, X19, H_CH_SEQ);
+        a.addi(X11, X11, 1);
+        a.str(X11, X19, H_CH_SEQ);
+        a.movz(X22, 1);
+        a.bind(noWake);
         a.mov(X0, X19);
         a.bl("h_rt_thread__unlock");
+        a.cbz(X22, noWakeDone);
+        a.addi(X0, X19, H_CH_SEQ);
+        a.bl("h_rt_thread__wake");
+        a.bind(noWakeDone);
         a.mov(X0, X21);
-        restoreRegs(a, {X19, X21});
+        restoreRegs(a, {X19, X21, X22});
         a.ret();
         a.bind(closed);
         a.mov(X0, X19);
         a.bl("h_rt_thread__unlock");
-        restoreRegs(a, {X19, X21});
+        restoreRegs(a, {X19, X21, X22});
         a.movAbs(X0, msgRecvClosed);
         a.addi(X0, X0, 8);
         a.b("h_rt_panic");
@@ -426,9 +597,11 @@ void emitNativeThreadRuntime(Asm& a) {
     // h_rt_channel_try_recv(x0 = ch) -> x0 = Option block [tag, payload]
     {
         a.bind("h_rt_channel_try_recv");
-        saveRegs(a, {X19, X21, X22});
+        saveRegs(a, {X19, X21, X22, X23});
         std::string none = a.newLabel("try_none");
         std::string nonempty = a.newLabel("try_nonempty");
+        std::string noWake = a.newLabel("try_nowake");
+        std::string noWakeDone = a.newLabel("try_nowakedone");
         a.mov(X19, X0);
         a.mov(X0, X19);
         a.bl("h_rt_thread__lock");
@@ -441,8 +614,25 @@ void emitNativeThreadRuntime(Asm& a) {
         a.movz(X11, 0);
         a.str(X11, X19, H_CH_TAIL);
         a.bind(nonempty);
+        // Decrement the queue count (len()).
+        a.ldr(X11, X19, H_CH_COUNT);
+        a.subi(X11, X11, 1);
+        a.str(X11, X19, H_CH_COUNT);
+        // Freeing a slot on a bounded channel may unblock a blocked sender.
+        a.movz(X23, 0);
+        a.ldr(X11, X19, H_CH_CAP);
+        a.cbz(X11, noWake);
+        a.ldr(X11, X19, H_CH_SEQ);
+        a.addi(X11, X11, 1);
+        a.str(X11, X19, H_CH_SEQ);
+        a.movz(X23, 1);
+        a.bind(noWake);
         a.mov(X0, X19);
         a.bl("h_rt_thread__unlock");
+        a.cbz(X23, noWakeDone);
+        a.addi(X0, X19, H_CH_SEQ);
+        a.bl("h_rt_thread__wake");
+        a.bind(noWakeDone);
         // Build the Option block outside the lock (allocation may panic on OOM).
         a.movz(X0, H_OPTION_SIZE);
         a.bl("h_rt_alloc");
@@ -451,7 +641,7 @@ void emitNativeThreadRuntime(Asm& a) {
         a.str(X9, X22, H_OPTION_TAG);
         a.str(X21, X22, H_OPTION_PAYLOAD);
         a.mov(X0, X22);
-        restoreRegs(a, {X19, X21, X22});
+        restoreRegs(a, {X19, X21, X22, X23});
         a.ret();
         a.bind(none);
         a.mov(X0, X19);
@@ -464,11 +654,13 @@ void emitNativeThreadRuntime(Asm& a) {
         a.movz(X9, 0);
         a.str(X9, X22, H_OPTION_PAYLOAD);
         a.mov(X0, X22);
-        restoreRegs(a, {X19, X21, X22});
+        restoreRegs(a, {X19, X21, X22, X23});
         a.ret();
     }
 
     // h_rt_channel_close(x0 = ch)
+    // Sets closed = 1, bumps seq and futex-wakes ALL waiters (blocked receivers
+    // and blocked bounded senders, which re-check and panic on send).
     {
         a.bind("h_rt_channel_close");
         saveRegs(a, {X19});
@@ -516,6 +708,21 @@ void emitNativeThreadRuntime(Asm& a) {
         a.bl("h_rt_thread__unlock");
         a.cmpi(X21, 0);
         a.cset(X0, EQ);
+        restoreRegs(a, {X19, X21});
+        a.ret();
+    }
+
+    // h_rt_channel_len(x0 = ch) -> x0 = number of queued values
+    {
+        a.bind("h_rt_channel_len");
+        saveRegs(a, {X19, X21});
+        a.mov(X19, X0);
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__lock");
+        a.ldr(X21, X19, H_CH_COUNT);
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__unlock");
+        a.mov(X0, X21);
         restoreRegs(a, {X19, X21});
         a.ret();
     }

@@ -980,23 +980,52 @@ template <class T>
 class Channel {
     struct State {
         std::mutex mutex;
-        std::condition_variable cv;
+        std::condition_variable cv;       // receivers: non-empty or closed
+        std::condition_variable not_full; // senders: not full or closed
         std::deque<T> queue;
         bool closed = false;
+        int64_t capacity = 0;  // 0 = unbounded; > 0 = bounded queue limit
     };
     std::shared_ptr<State> state;
 
 public:
+    // Default-constructed channels are unbounded. An explicit capacity must be
+    // positive; channel(capacity) with capacity <= 0 panics like the native
+    // runtime does ("channel capacity must be positive").
     Channel() : state(std::make_shared<State>()) {}
+    explicit Channel(int64_t capacity) : state(std::make_shared<State>()) {
+        if (capacity <= 0) panic("channel capacity must be positive");
+        state->capacity = capacity;
+    }
 
     Unit send(T value) const {
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (state->closed) panic("send() on a closed channel");
-            state->queue.push_back(std::move(value));
+        std::unique_lock<std::mutex> lock(state->mutex);
+        if (state->capacity > 0) {
+            state->not_full.wait(lock, [&] {
+                return state->closed ||
+                       state->queue.size() < static_cast<size_t>(state->capacity);
+            });
         }
+        if (state->closed) panic("send() on a closed channel");
+        state->queue.push_back(std::move(value));
+        lock.unlock();
         state->cv.notify_one();
         return {};
+    }
+
+    // Non-blocking send: true when the value was enqueued, false when a bounded
+    // channel is full. Sending on a closed channel panics (same as send()).
+    bool try_send(T value) const {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        if (state->closed) panic("send() on a closed channel");
+        if (state->capacity > 0 &&
+            state->queue.size() >= static_cast<size_t>(state->capacity)) {
+            return false;
+        }
+        state->queue.push_back(std::move(value));
+        lock.unlock();
+        state->cv.notify_one();
+        return true;
     }
 
     T recv() const {
@@ -1005,14 +1034,20 @@ public:
         if (state->queue.empty()) panic("recv() on a closed empty channel");
         T value = std::move(state->queue.front());
         state->queue.pop_front();
+        bool bounded = state->capacity > 0;
+        lock.unlock();
+        if (bounded) state->not_full.notify_one();
         return value;
     }
 
     Option<T> try_recv() const {
-        std::lock_guard<std::mutex> lock(state->mutex);
+        std::unique_lock<std::mutex> lock(state->mutex);
         if (state->queue.empty()) return Option<T>::h_make_None();
         T value = std::move(state->queue.front());
         state->queue.pop_front();
+        bool bounded = state->capacity > 0;
+        lock.unlock();
+        if (bounded) state->not_full.notify_one();
         return Option<T>::h_make_Some(std::move(value));
     }
 
@@ -1022,6 +1057,7 @@ public:
             state->closed = true;
         }
         state->cv.notify_all();
+        state->not_full.notify_all();
         return {};
     }
 
@@ -1034,11 +1070,25 @@ public:
         std::lock_guard<std::mutex> lock(state->mutex);
         return state->queue.empty();
     }
+
+    // Number of values currently queued (never exceeds capacity on a bounded
+    // channel).
+    int64_t len() const {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        return static_cast<int64_t>(state->queue.size());
+    }
 };
 
+// channel<T>() / channel<T>(capacity): no argument creates an unbounded
+// channel; an explicit runtime capacity must be positive (> 0).
 template <class T>
 Channel<T> make_channel() {
     return Channel<T>();
+}
+
+template <class T>
+Channel<T> make_channel(int64_t capacity) {
+    return Channel<T>(capacity);
 }
 
 // ---------------------------------------------------------------------------

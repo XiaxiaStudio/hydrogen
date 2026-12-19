@@ -1,0 +1,5 @@
+len0=0 empty=true
+try=true true len=3
+recv=5 6 7
+len0b=0 empty=true
+closed=true after=None

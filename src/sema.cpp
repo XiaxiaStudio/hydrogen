@@ -3464,7 +3464,20 @@ TypePtr Sema::checkBuiltinCall(const ExprPtr& e, const std::string& name,
         return makeJoinHandleType();
     }
     if (name == "channel") {
-        needArgs(0);
+        // channel<T>() is unbounded; channel<T>(capacity) is bounded when the
+        // runtime Int expression capacity is > 0 (<= 0 panics at runtime).
+        if (e->args.size() > 1) {
+            fail(e->loc, "builtin 'channel' expects 0 or 1 argument(s), got " +
+                             std::to_string(e->args.size()));
+        }
+        if (e->args.size() == 1) {
+            TypePtr cap = arg(0, intT());
+            if (anyNever) return makePrimType(TypeKind::Never);
+            if (cap->kind != TypeKind::Int) {
+                fail(e->args[0]->loc,
+                     "channel capacity must be Int, found " + typeToString(cap));
+            }
+        }
         if (expected) {
             TypePtr ex = pruneType(expected);
             if (ex->kind == TypeKind::Channel) return ex;
@@ -4041,6 +4054,11 @@ TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
             arg(0, T);
             return finish(unitT());
         }
+        if (name == "try_send") {
+            needArgs(1);
+            arg(0, T);
+            return finish(boolT());
+        }
         if (name == "recv") { needArgs(0); return finish(T); }
         if (name == "try_recv") { needArgs(0); return finish(opt(T)); }
         if (name == "close") { needArgs(0); return finish(unitT()); }
@@ -4048,6 +4066,7 @@ TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
             needArgs(0);
             return finish(boolT());
         }
+        if (name == "len") { needArgs(0); return finish(intT()); }
         fail(e->loc, "Channel has no method '" + name + "'");
     }
 

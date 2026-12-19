@@ -92,7 +92,7 @@ type := '(' [type (',' type)*] ')' '->' type
 | `Option<T>` | 内建泛型枚举，`Some(T)` / `None` |
 | `Result<T, E>` | 内建泛型枚举，`Ok(T)` / `Err(E)` |
 | `Json` | 内建 JSON 值类型（null/bool/int/float/string/array/object） |
-| `Channel<T>` | 线程安全的多生产者/多消费者队列（内建） |
+| `Channel<T>` | 线程安全的多生产者/多消费者队列（内建；无界或有界） |
 | `JoinHandle` | `spawn()` 返回的线程句柄（内建） |
 | `(A, B) -> R` / `fn(A, B) -> R` | 函数类型 |
 | `struct` / `enum` | 用户定义类型 |
@@ -476,7 +476,12 @@ match value {
 
 ### Channel<T>
 
-`send(x) -> Unit`（在已关闭 channel 上 panic）, `recv() -> T`（阻塞；关闭且为空时 panic）, `try_recv() -> Option<T>`, `close() -> Unit`, `is_closed() -> Bool`, `is_empty() -> Bool`。
+`channel<T>() -> Channel<T>`（无界）或 `channel<T>(capacity)`（有界；`capacity: Int`，运行时表达式，`capacity > 0` 时队列最多容纳 `capacity` 个值，`capacity <= 0` 时立即 panic `channel capacity must be positive`）。无参形式保持无界兼容；两种形式都需要类型上下文或标注（如 `let ch: Channel<Int> = channel()`、`let ch: Channel<Int> = channel(4)`）。
+
+`send(x) -> Unit`（无界时立即入队；有界已满时阻塞直到有空位；在已关闭 channel 上 panic `send() on a closed channel`——等待期间 channel 被关闭也会被唤醒并 panic，不丢唤醒）, `try_send(x) -> Bool`（非阻塞：入队返回 `true`；有界已满返回 `false`；已关闭时与 `send` 一样 panic，不静默丢弃）, `recv() -> T`（阻塞；关闭且为空时 panic `recv() on a closed empty channel`；关闭后已排队的值仍按 FIFO 先被消费完）, `try_recv() -> Option<T>`（非阻塞；空队列返回 `None`，关闭不改变此行为）, `close() -> Unit`（幂等；唤醒所有等待者；已排队值仍可接收）, `is_closed() -> Bool`, `is_empty() -> Bool`, `len() -> Int`（当前队列中的值数量；有界 channel 上始终 `<= capacity`）。
+
+- 多个生产者/消费者并发 `send`/`recv` 安全，FIFO 顺序；有界 channel 队列长度不会超过 `capacity`。
+- 限制：不支持 `select`、发送/接收超时、取消或动态调整容量；关闭后不能重新打开；原生后端 bump 分配器不回收队列节点（有界满时 `try_send` 分配的节点被丢弃）。
 
 ### JoinHandle
 
@@ -510,7 +515,7 @@ match value {
 - 进程：`exec(cmd, args)` 启动子进程并捕获 stdout；退出码为 0 返回 `Ok(stdout)`，否则 `Err("command failed with exit code N")` 或 `Err("command failed with signal N")`；启动失败返回 `Err`。
 - TCP：`tcp_listen(port)`、`tcp_accept(fd)`、`tcp_connect(host, port)` 返回 `Result<Int, String>`（fd）；`tcp_read(fd, max_bytes)` 单次读取当前可用数据（最多 `max_bytes`，上限 1 MiB；EOF 返回空串）；`tcp_write(fd, data)` 写完全部数据；`tcp_close(fd)` 关闭连接。错误信息包含 `errno` 描述。`SIGPIPE` 被忽略。
 - JSON：`json_parse(text) -> Result<Json, String>`；`json_stringify(j) -> String`；`json_stringify_pretty(j) -> String`；构造器 `json_null()`, `json_bool(b)`, `json_int(i)`, `json_float(f)`, `json_string(s)`, `json_array(a)`, `json_object(m)`。
-- 并发：`spawn(f) -> JoinHandle`（`f: fn() -> Unit`，启动系统线程）；`channel<T>() -> Channel<T>`（需要类型上下文或标注，如 `let ch: Channel<Int> = channel()`）。
+- 并发：`spawn(f) -> JoinHandle`（`f: fn() -> Unit`，启动系统线程）；`channel<T>() -> Channel<T>`（无界）或 `channel<T>(capacity) -> Channel<T>`（有界，`capacity` 为运行时 `Int` 表达式且需 `> 0`）；需要类型上下文或标注，如 `let ch: Channel<Int> = channel()` 或 `let ch: Channel<Int> = channel(4)`。
 
 ---
 
@@ -542,7 +547,7 @@ match value {
 - **原生后端（`--backend=native`，ARM64）**：编译器直接生成 AArch64 机器码与 ELF64 可执行文件，无解释器、无汇编器/链接器；无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，无 libc/libm），含 `extern` 的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。运行时由编译器发射的机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。0.4.0 起覆盖完整核心语言（含泛型/trait/闭包/结构体/枚举/match/Map/字符串与数组完整方法/浮点格式化）、并发（`spawn`/`JoinHandle`/`Channel`）、JSON、文件/环境/时间/进程、TCP（IPv4/`localhost`）与 C/C++ FFI；`hydrogen test --backend=native` 可用。尚未支持 TCP DNS/IPv6；FFI 仅主线程；`--backend=auto` 在原生后端不支持时回退 C++ 后端（0.4.0 后仅极少数限制性场景，如 >8 参数）。
 - 无 background 线程（除非用户调用 `spawn`）、无 JIT、无 tracing GC。
 - C++ 后端默认无外部运行时依赖（除 C++ 标准库和 libc）；原生后端除 Linux 系统调用外无依赖。
-- 网络/进程/JSON/时间功能在 C++ 后端由 `h_runtime.hpp` 提供；原生后端由 `native_rt_{io,json,net,string,map,math,thread,ffi}` 等纯机器码运行时模块提供（0.4.0 已对齐 `clock()` 首调用纪元、JSON 最短往返浮点、`parse_float` hex/下溢、`tcp_read(<=0)`、`read_file` 目录、`exec` ENOEXEC 与数学 NaN 传播等；剩余差异：`tcp_connect` 仅 IPv4 字面量与 `localhost`、FFI 仅主线程、bump 分配器不回收、线程/Channel 无界无取消）。
+- 网络/进程/JSON/时间功能在 C++ 后端由 `h_runtime.hpp` 提供；原生后端由 `native_rt_{io,json,net,string,map,math,thread,ffi}` 等纯机器码运行时模块提供（0.4.0 已对齐 `clock()` 首调用纪元、JSON 最短往返浮点、`parse_float` hex/下溢、`tcp_read(<=0)`、`read_file` 目录、`exec` ENOEXEC 与数学 NaN 传播等；剩余差异：`tcp_connect` 仅 IPv4 字面量与 `localhost`、FFI 仅主线程、bump 分配器不回收线程栈与 Channel 节点、无取消/select/超时）。
 
 ---
 
@@ -553,4 +558,4 @@ match value {
 - 原生后端：TCP DNS/IPv6；FFI 阶段二/三（[ffi] abi、头文件解析/校验、数据符号与回调、`--ffi-symbol`、线程内 FFI）；性能优化（Array<Bool> 位打包、排序内联/内省排序、运行时字复制、寄存器/目标导向代码生成、内联/循环优化等，见 docs/PERF_PLAN.md）；默认后端切换与彻底移除 C++ 后端/外部语言工具链；x86-64 Linux 原生后端（`src/x64.*` 编码器/ELF 已就绪但未接入代码生成）与 x86-64 Windows 目标（PE64）；自举
 - 类型系统：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型/Box、迭代器协议
 - 工具链：调试器/DWARF、LSP 补全/重命名/文档符号、包注册表与发布、正则/TLS/加密/压缩标准库、Windows/macOS 支持
-- 语言：宏、反射、`unsafe` 块、async/await、结构化并发/有界 channel
+- 语言：宏、反射、`unsafe` 块、async/await、结构化并发、channel select/超时/取消
