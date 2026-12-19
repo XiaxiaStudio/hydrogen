@@ -1,0 +1,350 @@
+# Hydrogen 跨平台设计与 SSH→Windows 真机验证
+
+> 状态：**规划/设计文档**（2026-12-19）。相关：[1.0_PLAN.md](1.0_PLAN.md)、[X64_BACKEND.md](X64_BACKEND.md)、[PE64_DESIGN.md](PE64_DESIGN.md)、[ROADMAP.md](ROADMAP.md)、[COMPILER.md](COMPILER.md)。
+>
+> 当前实现：Linux ARM64 完整（Tier 1）；Linux x86-64 阶段三 c（闭包/函数值/高阶方法，qemu 验证），阶段三 d（泛型/trait/方法）进行中；Windows x86-64 仅有独立 PE64 写入器（`src/pe64.*`，未接入后端）。本文定义从当前状态到 1.0 的跨平台架构与验证方案，其中 **Windows 真机验证通过 SSH 远程执行**（用户指定方向）。
+
+## 1. 目标与原则
+
+1. **单一源码、单一自研后端、零外部工具链**：编译器直接生成目标机器码与目标对象格式（ELF64 / PE32+ / flat），不调用 gcc/clang/汇编器/链接器；FFI 按需动态加载系统/用户库。
+2. **host 与 target 分离**：`--target=<triple>` 选择目标；缺省为 host；交叉编译零配置（无需安装 sysroot/交叉工具链）。
+3. **平台支持分级**（Tier）：
+   - **Tier 1**：完整语言 + 完整运行时 + 自动化测试 + **真实主机验证**；
+   - **Tier 2**：核心语言 + 部分运行时 + QEMU/结构验证，明确列出未支持项；
+   - **Tier 3**：实验性/规划中。
+4. **不夸大验证**：qemu 上通过 ≠ 真机通过；未在真实 Windows/x86-64 上运行的能力必须标注“未实机验证”。
+5. **平台差异显式化**：语义与 ABI 差异集中在标准库/运行时/目标描述符；用户代码可写 `cfg` 或使用 `std` 屏蔽差异。
+6. **本地测试零网络依赖**：`make test` 永远只跑本地；远程/真机测试是显式启用的独立套件。
+
+## 2. 目标矩阵
+
+| 目标（`--target`） | 架构/ABI | 对象格式 | 入口/系统接口 | 当前状态 | 1.0 层级 |
+|---|---|---|---|---|---|
+| `aarch64-linux`（别名 `arm64-linux`） | AArch64 / AAPCS64（H 内部 ABI 见 §4） | ELF64 静态 ET_EXEC（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **Tier 1 完成**（340 tests/215 golden/110 x64 等） | Tier 1 |
+| `x86_64-linux` | x86-64 / SysV | ELF64 静态（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **阶段三 c**（110 x64 测试；阶段三 d 进行中） | Tier 1（1.0 前完整 + 真机） |
+| `x86_64-windows` | x86-64 / Win64 | PE32+ EXE（控制台子系统） | PE 入口 `h_entry` → `h_main`；kernel32/ntdll 导入 | **规划**（PE64 写入器基础已有） | **Tier 1（1.0 必须）** |
+| `aarch64-windows` | AArch64 / ARM64 Windows ABI | PE32+ | 同上 | 未规划 | Tier 2（1.x） |
+| `x86_64-uefi` / `aarch64-uefi` | x86-64 / AArch64 | PE32+ UEFI 应用 | UEFI 入口（boot services） | 规划 | Tier 2（1.0 L1 原型） |
+| `x86_64-none` / `aarch64-none` | 裸机（x86-64 ring0 / AArch64 EL1） | flat binary 或 ELF（可配置加载地址） | 自定义入口；无运行时（panic=halt） | 规划 | Tier 2（1.0 L1 内核原型） |
+| `wasm32-unknown` | WASM | `.wasm` | 无 OS | 1.x | Tier 3 |
+| `aarch64-darwin` / `x86_64-darwin` | Mach-O | Mach-O | 1.x | Tier 3 |
+
+> host 支持：当前 Linux ARM64（开发机）与 Linux x86-64（交叉编译）；Windows x86-64 作为 host 在自举或编译器移植后提供（Tier 1 交叉编译不依赖 Windows host）。macOS host 1.x。
+
+## 3. 编译器与目标抽象
+
+- **前端目标无关**：词法/语法/AST/sema/类型/单态化/模式矩阵不感知目标；所有平台差异在代码生成与运行时选择处集中。
+- **TargetSpec**（建议新增/扩展 `src/target.*` 或在 `main.cpp` 的目标解析处扩展）：字段包括：
+  - `arch`（aarch64/x86_64）、`os`（linux/windows/uefi/none）、`abi`（aapcs64/sysv/win64/uefi）、`obj_format`（elf64/pe64/flat）、`ptr_size`、`endian`（均小端）、`entry`（`_start`/`h_entry`/自定义）、`runtime_modules`（syscall 运行时 / kernel32 运行时 / 无）、`builtin_availability`、`default_reloc_base`、`stack_align`、`shadow_space` 等。
+- **目标解析**：`--target` 接受 `arch-os`、`arch-os-env`、常用别名；未知目标给出清晰错误（现有 `auto|host|aarch64-linux|x86_64-linux` 扩展为通用解析）。默认 `host`（编译时 host 探测；交叉时保持现有显式 `--target`）。
+- **代码生成抽象**：`x64_codegen` 与 `native_codegen`（ARM64）继续作为两个后端实现；把以下差异封装为可配置项，而不是复制后端：
+  - 调用约定发射器（H 内部 ABI / 目标 C ABI / Win64 thunk）；
+  - 栈帧与对齐（shadow space、栈探针、frame 对齐）；
+  - 平台寄存器（x86-64 GS 段、ARM64 `TPIDR_EL0`/`TPIDR_EL1`、Windows TEB TLS）；
+  - 对象格式与重定位（ELF64/PE64/flat）；
+  - 运行时模块列表与入口 stub。
+- **产物**：`hydrogen build` 按目标写 ELF64（当前）或 PE32+（`src/pe64.*`）或 flat；`-o` 后缀/目标决定格式；产物元数据（大小、SHA-256）用于远程验证比对。
+- **ABI 稳定性**：1.0 前不承诺跨版本二进制/ABI 兼容；1.0 承诺源码兼容与 `extern "C"` 按平台 C ABI。
+
+## 4. ABI 设计
+
+### 4.1 H 内部 ABI（跨平台统一，建议）
+
+当前 ARM64 与 x86-64 Linux 后端使用各自的 H 内部调用约定（ARM64：x0–x7 整数、d0–d7 浮点、x8 环境；x86-64 SysV 风格：RDI..R9、XMM0–XMM7、R10 环境、16B 栈槽）。**建议 Windows 目标继续沿用 H 内部 ABI（SysV 风格）做 H↔H 调用**，只在以下边界使用 Win64 C ABI：
+
+- 调用 OS API（kernel32/ntdll/ws2_32/shell32）——通过 per-target **导入 thunk**（参数寄存器映射、32B shadow space、栈对齐、返回寄存器映射）；
+- `extern "C"` FFI（按目标 C ABI 编译调用点/回调）；
+- 进程入口（PE 入口由 Windows 加载器以无参方式调用，H 入口 stub 负责获取命令行并调用 `h_main`，随后 `ExitProcess`）。
+
+理由：最大化复用已有两后端代码生成与 110+ x64 测试；Win64 差异集中在少量 thunk/运行时函数，可用反汇编与真机测试覆盖。代价：Windows 上每次 H→OS 调用多一次薄跳转（与运行时的系统调用成本相比可忽略）。备选方案（全后端切换 Win64 ABI）会让 H↔H 调用、闭包环境寄存器、现有测试期望全部变化，成本更高，不推荐。
+
+### 4.2 Win64 C ABI 要点（供 thunk/FFI/运行时使用）
+
+- 整数/指针参数：`RCX, RDX, R8, R9`；浮点：`XMM0–XMM3`；其余从右到左压栈；**调用者为被调用者预留 32 字节 shadow space**；`RSP % 16 == 0` 在 `call` 前；返回整数/指针 `RAX`、浮点 `XMM0`。
+- 易失：`RAX, RCX, RDX, R8–R11, XMM0–XMM5`；非易失：`RBX, RBP, RDI, RSI, R12–R15, XMM6–XMM15`。H 后端当前不占用 `RDI/RSI` 作为跨调用状态（按后端现状检查并固定）；thunk 需保存/恢复所用非易失寄存器（如 H 内部 ABI 使用 RDI/RSI 则 Win64 调用前后保存）。
+- 栈探针：Windows 使用 4KB guard page，单帧 >4KB 需按页触碰（`__chkstk` 等价循环）；H 帧通常较小，但大函数/大局部数组需实现探针。
+- 异常展开：H 不使用 C++ 异常；纯 H EXE 可不带 `.pdata/.xdata`；若调试器/系统要求回溯，可后续加 unwind 信息（L1）。
+- 符号/重定位：x64 Windows 无下划线前缀；PE 基址重定位（DIR64，`.reloc`）由 `src/pe64.*` 发射；导入函数经 `FF 25 rel32` IAT stub 调用。
+- TLS：Windows TEB 位于 GS 段；运行时可用 `TlsAlloc/TlsGetValue/TlsSetValue`（kernel32）或 `GS:[0x58]` TLS 指针；线程身份/panic 捕获状态用 TLS 索引全局变量。ARM64 Windows 的 TLS 机制不同（1.x 再设计）。
+
+### 4.3 AArch64 Linux / Windows 差异（1.x 参考）
+
+- Windows ARM64：`x0–x7`/`v0–v7` 参数、x18 保留、shadow space 32B、`__chkstk` 等；TLS 在 `TPIDRRO_EL0` 等。1.0 不做，预留 target spec。
+
+## 5. 平台抽象与运行时
+
+### 5.1 语言层
+
+- 现有平台相关内建（`args`、`clock`、`monotonic_ms`、`sleep`、`read_file`、`write_file`、`exec`、`tcp_*`、`spawn`、`channel`、`println`、`eprintln` 等）保留为内建/标准库函数；由 TargetSpec 的可用性表决定是否可用，不可用时报清晰诊断（x64 现有 `x64 backend: ...` 风格，1.0 改为更中性的“target ... does not support ...”）。
+- **条件编译**（建议最小实现）：`cfg(target_os = "windows")`/`cfg(target_arch = "x86_64")`/`cfg(target_family = "unix")` 用于 `import`/项/语句；常量折叠 + 死代码消除；或提供 `target_os()`/`target_arch()` 编译期常量函数，用户可用 `if target_os() == "windows" { ... }`。1.0 前评估语法细节并写入 SPEC。
+- **std 模块**（规划）：`std::os`（args/env/exit/process）、`std::fs`、`std::time`、`std::net`、`std::thread`、`std::sync`（Mutex/RwLock/Condvar/Once/Atomic/Channel）、`std::ffi`；现有全局内建保留兼容，逐步迁移到 std（1.0 可并存）。
+- 平台差异语义（必须文档化并在测试中覆盖）：
+  - 路径分隔符/盘符（Windows `\`/`C:`）、路径大小写不敏感；
+  - 换行：H 输出**不做 CRLF 转换**（`println` 写 LF；重定向捕获保持字节）；Windows 控制台由终端解释；
+  - 编码：Windows API 用 UTF-16（`...W`），H String 是 UTF-8 字节串；运行时做 UTF-8↔UTF-16 转换，非法 UTF-8 的策略（替换/错误）需定义；命令行 `args()` 由 `GetCommandLineW`/`CommandLineToArgvW` 得到 UTF-16 再转 UTF-8；
+  - 环境变量：Windows `GetEnvironmentVariableW`/`SetEnvironmentVariableW`；大小写不敏感；无 `environ` 顺序保证；
+  - 退出码：Unix 0–255；Windows 32 位进程退出码（H 仅用 0/1/101 等，保持一致）；
+  - 时间：Unix `clock_gettime`（clock 纪元 + monotonic）；Windows `GetSystemTimeAsFileTime` + `QueryPerformanceCounter`；精度/纪元差异文档化；
+  - 进程：Unix `fork/execve` 语义（`exec` 捕获输出/退出码）；Windows `CreateProcessW` + 管道 + `WaitForSingleObject` + `GetExitCodeProcess`，语义对齐（`exec` 返回 stdout/退出码）；
+  - 线程/同步：Unix clone/futex；Windows `CreateThread`/`WaitForSingleObject`/`SRWLOCK`/`CONDITION_VARIABLE` 或 `WaitOnAddress`；线程局部状态用 TLS；
+  - 网络：Unix socket syscall + `/etc/hosts`/`resolv.conf` + 自研 DNS；Windows Winsock2（`WSAStartup`、`getaddrinfo`、`socket/connect/send/recv/bind/listen/accept/closesocket`、`WSAGetLastError` 映射）；DNS 交给系统 `getaddrinfo`（与 Linux 自研 DNS 的行为差异需测试/文档化）；
+  - 错误文本：panic/错误消息尽量与 Linux 一致；OS 错误码映射到 H 语义（如 “connection refused”）。
+
+### 5.2 运行时模块（按目标）
+
+| 目标 | 运行时 | 系统接口 | 说明 |
+|---|---|---|---|
+| Linux ARM64 | `native_runtime` + `native_rt_{str,float,map,io,json,math,net,thread,ffi}`（AArch64 机器码） | Linux syscall（write/mmap/exit_group/clone/futex/clock_gettime/socket…） | 无 libc；bump allocator；线程/Channel；FFI 动态 ELF |
+| Linux x86-64 | `x64_runtime`（x86-64 机器码） | Linux syscall | 当前覆盖字符串/数组/格式化/数学/FMA/IO 基础；1.0 补齐 Map/JSON/线程/网络/FFI/test |
+| Windows x86-64 | 新 `x64_win_runtime`（或复用生成器 + 目标运行时模块） | kernel32/ntdll/ws2_32/shell32 导入 | PE64 导入表；无 MSVC CRT/libc；bump allocator 用 `VirtualAlloc`；线程/同步/文件/时间/Winsock |
+| UEFI | 无/最小（boot services 调用） | UEFI boot services（通过 PE 导入或直接调用） | 仅原型 |
+| 裸机/内核 | 无（panic=halt；自定义 handler/allocator） | 无 | 仅原型 |
+
+- **内存分配**：Linux `mmap` bump（当前）；Windows `VirtualAlloc(MEM_COMMIT|MEM_RESERVE)` bump（或 `HeapAlloc`，优先 VirtualAlloc 与 Linux 对齐）；内核/裸机可替换为自定义分配器；容量上限与 OOM 行为与 Linux 对齐（`panic: out of memory`）。
+- **panic/退出**：Linux `write(2, ...)` + `exit_group(101)`；Windows `WriteFile(GetStdHandle(STD_ERROR_HANDLE))` + `ExitProcess(101)`；裸机 `halt`（或 handler）。
+- **test 模式**：Linux 用 worker 线程捕获 panic；Windows 用 `CreateThread` + TLS 状态 + 线程退出码/panic 标志，输出格式与 Linux 一致。
+
+## 6. SSH→Windows 真机验证（重点设计）
+
+### 6.1 目标与非目标
+
+**目标**：
+
+- 在 Linux 开发机上交叉编译 `--target=x86_64-windows`，在**真实 Windows 主机**（OpenSSH Server）上执行，验证 Win64 ABI、PE64 加载、kernel32/ntdll/Winsock 行为、控制台/文件/时间/线程语义，并与 Linux/ARM64 golden 逐字节比对（纯语言夹具）。
+- 提供可重复的远程夹具运行器（测试/审计）与 `hydrogen run/test --remote` 原型；支持超时、清理、清晰失败诊断。
+- 全程无密码输入、无凭据入库；认证走用户已有 SSH 配置/密钥/agent。
+
+**非目标**：
+
+- 不做 Wine/VM 作为验收替代（Wine 仅可快速冒烟，且不等于真实 Windows）；
+- 不实现 SSH 协议栈（使用系统 OpenSSH 客户端 `ssh`/`scp`）；
+- 不在远端安装编译器/工具链（编译在本地完成，只上传产物）；
+- 不做 Windows GUI/服务安装/自动升级；不修改系统全局配置（仅用户临时目录）。
+
+### 6.2 前提与配置
+
+Windows 主机：
+
+- 启用 OpenSSH Server（Windows 可选功能 `OpenSSH.Server`），用户可用密钥登录；默认 shell 可为 `cmd.exe` 或 `powershell.exe`（协议显式调用 `powershell.exe`，不依赖默认 shell）。
+- 用户对 `%TEMP%`（或 `HYDROGEN_REMOTE_DIR`）可写；允许执行上传的 `.exe`（Defender/企业策略可能需要将临时目录加入排除项，见 §6.9）。
+- 可选安装 PowerShell 5.1+（Windows 10/11/Server 2019+ 自带）。
+
+Linux 开发机：
+
+- `ssh`、`scp` 可用（OpenSSH client ≥ 8.x）；`~/.ssh/config` 配置主机别名（推荐）：
+  ```
+  Host winbox
+      HostName 192.168.1.50
+      User hydrogen
+      IdentityFile ~/.ssh/id_ed25519
+      # ServerAliveInterval 15
+  ```
+- 验证：`ssh -o BatchMode=yes winbox "cmd /c echo ok"` 返回 `ok` 且退出码 0。
+- 环境变量（均为可选）：
+  - `HYDROGEN_SSH_HOST`：默认远程主机别名/`user@host`（CLI `--remote` 优先）；
+  - `HYDROGEN_SSH_PORT`：端口（默认 22；或写在 ssh config 的 `Port`）；
+  - `HYDROGEN_REMOTE_DIR`：远端根目录（默认由远端 `$env:TEMP\hydrogen` 决定，或本地配置如 `C:/Users/hydrogen/AppData/Local/Temp/hydrogen`）；
+  - `HYDROGEN_REMOTE_TIMEOUT`：单次执行超时秒数（默认 60；`run` 交互默认 30）；
+  - `HYDROGEN_REMOTE_KEEP=1`：保留远端临时目录用于排查；
+  - `HYDROGEN_REMOTE_VERBOSE=1`：打印远程命令/脚本（不打印任何密钥）。
+- 不存储/不接受密码；不把 `IdentityFile` 内容写入日志；认证失败直接报 `ssh: authentication failed (exit 255)` 并提示检查 ssh config/agent。
+
+### 6.3 接口设计
+
+**CLI**：
+
+```
+hydrogen run   --target=x86_64-windows --remote=winbox prog.hy [-- args...]
+hydrogen test  --target=x86_64-windows --remote=winbox [tests/...]
+hydrogen build --target=x86_64-windows -o out.exe prog.hy      # 纯本地交叉编译，不联网
+```
+
+- `--remote` 值：SSH 主机别名或 `user@host`（可带 `:port`）；缺省时读取 `HYDROGEN_SSH_HOST`；均无则报错（除非显式 `--remote` 要求）。
+- 流程（`run`）：
+  1. 本地 `build` 目标到临时文件（校验 PE 头/导入表/大小/SHA-256，可选用本地结构测试）；
+  2. 生成唯一 run id（时间戳+随机）；远端创建临时目录；
+  3. 上传 exe（+ 可选 args 文件）；
+  4. 远端执行并捕获 stdout/stderr/退出码；
+  5. 下载结果文件，把 stdout/stderr 字节流写到本地 stdout/stderr，按远端退出码退出；
+  6. 清理远端临时目录（默认；`KEEP` 时保留并打印路径）。
+- `test`：本地按 test 模式构建（当前 `hydrogen test` 生成内嵌测试的二进制）；上传执行；解析输出/退出码；失败时透传详情。若测试模式依赖线程/TLS，Windows 运行时需先实现（见 §7 W3）。
+- `run` 的流式 vs 捕获模式：默认**捕获后回传**（字节级准确、避免 ssh 合并/编码问题）；`--stream` 可选直连 `ssh` 运行并转发 stdout/stderr（调试用，接受终端编码/合并限制）。
+- 退出码约定：`hydrogen` 返回程序/测试的退出码；SSH 基础设施错误（连接/认证/上传）返回非程序退出码（如 255）并在 stderr 给出明确诊断；区分“远端程序返回 255”与“ssh 失败”——用文件协议中的 `rc.txt` 判断，ssh 进程退出码仅用于传输错误（捕获脚本固定 exit 0）。
+
+**测试夹具运行器**（先于 CLI 实现，用于早期验证）：
+
+```
+python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
+    [--suite x64|run|probes|corpus|all] [--filter PATTERN] [--keep] [--verbose]
+```
+
+- 本地构建 `tests/x64/*.hy`（及 `tests/run`/`native_probes` 的 x64 兼容子集），批量上传、执行、回传、比对（`.out/.exit/.err`；支持 `.win.out`/`.win.exit`/`.win.err` 平台覆盖）。
+- 输出 `PASS/FAIL` 列表与汇总（与 `run_x64_tests.py` 风格一致）；失败给出 fixture、本地/远端输出 diff、远端临时目录；`--keep` 保留。
+- 默认跳过（未设置 `--host`/`HYDROGEN_SSH_HOST` 或没有 `ssh` 时给出明确 skip 信息，不视为失败）；CI 中显式启用。
+- 远端跨目标审计（`tests/x64_corpus_audit.py` 的远程模式）：对 143 个语言用例中已支持 x64 的 79 个，在 Windows 上执行并比对；对平台内建差异（路径/进程/环境）使用覆盖文件或平台条件跳过清单，清单必须显式记录理由。
+
+### 6.4 传输与执行协议（文件捕获模式）
+
+为规避 Windows 控制台代码页、CRLF、`cmd` 引号/Unicode、ssh 合并流等问题，采用**文件协议**：
+
+1. **上传**：`scp -q -o BatchMode=yes <local_exe> winbox:'C:/Users/.../Temp/hydrogen-<id>/prog.exe'`；若远端 sftp 子系统不可用，回退 `scp -O`（legacy SCP 协议）或 PowerShell 分块写入（见 §6.5）。路径使用正斜杠（Windows API 接受）；如路径含空格，`scp` 目标整体作为一个参数传入，由 OpenSSH 客户端处理远端引号（不经过本地 shell）。
+2. **执行脚本**：本地生成 PowerShell 脚本（UTF-8 with BOM 或纯 ASCII），通过 **stdin** 传给远端：
+   ```
+   ssh -o BatchMode=yes winbox "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -" < run.ps1
+   ```
+   `run.ps1`（由 harness 生成，参数写入脚本/文件而非拼接命令行）：
+   ```powershell
+   $ErrorActionPreference = 'Stop'
+   $dir = 'C:\Users\...\Temp\hydrogen-<id>'
+   Set-Location -LiteralPath $dir
+   $argsList = @()  # 由 harness 按 UTF-8 args.txt 逐行读取并构造
+   $p = Start-Process -FilePath (Join-Path $dir 'prog.exe') -ArgumentList $argsList `
+        -NoNewWindow -PassThru -Wait `
+        -RedirectStandardOutput (Join-Path $dir 'stdout.bin') `
+        -RedirectStandardError  (Join-Path $dir 'stderr.bin')
+   Set-Content -LiteralPath (Join-Path $dir 'rc.txt') -Value $p.ExitCode -Encoding Ascii
+   ```
+   说明：`Start-Process -Wait -PassThru -RedirectStandardOutput/Error` 提供独立文件与退出码，避免 `cmd` 重定向的编码/转义问题；参数通过 `-ArgumentList` 数组传递（harness 对每个参数做 PowerShell 单引号转义或写 `args.txt` 由脚本读取并逐个传入，避免命令行注入）；超时由本地控制（见 §6.6）。
+   备选：若 PowerShell 不可用，用 `cmd.exe /d /s /c` 包装 `> stdout.bin 2> stderr.bin & echo %ERRORLEVEL% > rc.txt`（仅 ASCII 参数、路径无特殊字符时）；文档说明限制。
+3. **回传**：`scp -q -o BatchMode=yes winbox:'.../stdout.bin' <local>` 等（3 个文件）；或一次 `scp` 多文件到本地临时目录。
+4. **比对/返回**：读取 `rc.txt`（ASCII 整数；缺失或非法 → 基础设施错误，不误判为程序退出码）；`stdout.bin`/`stderr.bin` 按字节比较/输出；截断上限（如 16MiB，超出报错并保留前 16MiB + 提示）。
+5. **清理**：`ssh ... "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '<dir>' -Recurse -Force\""`（路径经单引号转义/仅允许安全字符）；失败仅警告（不掩盖主错误）；`KEEP=1` 时跳过并打印目录。
+
+### 6.5 引号、编码与路径规则
+
+- **本地**：所有 ssh/scp 调用使用 `subprocess` 参数数组（`shell=False`），不拼本地 shell；主机字符串校验（`^[A-Za-z0-9_.@:-]+$`，禁止空白/控制字符/引号）；远端路径由 harness 生成（仅 ASCII 字母数字 `-_.\`），不含用户可控片段；用户参数只进 `args.txt`/脚本参数数组，不拼接进命令文本。
+- **远端**：PowerShell 脚本内容由 harness 生成；程序参数逐个转义为 PowerShell 单引号字符串（`'` → `''`）或通过 `args.txt`（每行一个参数，UTF-8 无 BOM）读取，再传给 `Start-Process -ArgumentList`（数组语义）。**推荐 `args.txt` 路径**，避免 Windows 命令行 8191 字符限制与转义问题（超长参数报错）。
+- **编码**：H 程序输出 UTF-8 字节；`stdout.bin` 用 `-RedirectStandardOutput` 捕获为原始字节（PowerShell 不参与解码）；脚本文件/args 文件使用 UTF-8；`rc.txt` ASCII。
+- **换行**：H `println` 输出 LF；Windows 重定向文件保持 LF（不经过 CRT 文本模式转换，因为 H 用 `WriteFile` 写字节）。若未来使用 CRT/文本模式需显式二进制写。
+- **路径**：临时目录在 `%TEMP%`（短路径、无空格通常；若用户名含空格，路径含空格，`Start-Process -FilePath`/`Set-Location -LiteralPath` 均可处理）；长路径（>260）用 `\\?\` 前缀或避免深层目录；`HYDROGEN_REMOTE_DIR` 可指向无空格路径。
+- **Windows 控制台代码页**：仅影响直接控制台输出；文件重定向捕获不受影响。`run --stream` 模式在非 UTF-8 代码页下可能显示乱码（文档说明；可 `chcp 65001` 但不作为默认）。
+
+### 6.6 超时、并发与清理
+
+- 每个阶段（连接/上传/执行/回传）独立超时：连接 `ConnectTimeout=10`；上传 60s；执行默认 60s（`run` 交互默认 30s，可用 `HYDROGEN_REMOTE_TIMEOUT`/`--timeout` 调整）；回传 30s。
+- 本地超时：终止 ssh 子进程（`kill`）；随后尽力通过**新** ssh 会话执行 `taskkill /F /IM prog.exe`（或 PowerShell `Stop-Process`）并清理目录；失败记录警告。避免让远端进程无限占用。
+- 并发：测试运行器默认串行或小并发（≤4）；每个用例独立 run id 与目录；ssh 连接复用可选（`ControlMaster`，若 Windows OpenSSH 服务端/网络不支持则回退每次连接）；避免共享临时文件名。
+- 清理：默认删除临时目录；`--keep`/`HYDROGEN_REMOTE_KEEP=1` 保留并打印路径；失败时保留目录以便排查（可配置）。
+
+### 6.7 失败诊断
+
+明确区分并输出：
+
+| 情形 | 诊断/退出 |
+|---|---|
+| 本地无 `ssh`/`scp` | `ssh client not found in PATH`（不视为测试失败，若显式请求远程则报错退出） |
+| ssh config 无主机/连接超时 | 透传 ssh stderr 摘要 + `ssh connection failed (exit 255)` |
+| 认证失败 | `ssh authentication failed (exit 255)`；提示检查 ssh config/agent；不提示输入密码 |
+| 上传失败/远端目录不可写 | 上传 stderr 摘要 + 路径；不继续执行 |
+| 远端脚本错误 | 脚本 stderr（如有）+ `remote script failed`；保留目录 |
+| `rc.txt` 缺失/非法 | `remote capture incomplete: rc.txt missing/invalid`（基础设施错误） |
+| 程序退出码非 0 | 正常返回该退出码；测试按 `.exit` 比对 |
+| stdout/stderr 不匹配 | 显示首个差异（字节偏移/行）与本地/远端大小；测试失败 |
+| 超时 | `remote execution timed out after Ns`；尽力清理 |
+| 清理失败 | 警告（保留路径），不覆盖主结果 |
+
+`--verbose`/`HYDROGEN_REMOTE_VERBOSE=1`：打印远端命令（不含密钥）、脚本摘要、临时目录、耗时；回传输出不视为指令（不可信数据）。
+
+### 6.8 安全约束
+
+- 认证仅用用户已有 SSH 配置/agent/密钥；`BatchMode=yes`；不保存密码/私钥；不在日志打印密钥/环境变量敏感值。
+- 主机字符串与远端路径严格校验/生成；用户参数不进入命令文本（走 `args.txt`/参数数组）；脚本由 harness 生成，不 `eval` 远端输出。
+- 回传文件大小上限（16MiB）与行数上限；差异展示截断；不执行远端返回的任何“命令/路径”（除清理固定生成的临时目录）。
+- 上传的 exe 仅到用户临时目录；不写系统目录/注册表/服务；不修改防火墙/系统设置；Winsock 测试仅连接本地/测试指定主机。
+- 测试默认不联网：未显式 `--host`/环境变量时远程套件跳过；CI 中密钥仅以 Secret 注入，不入库。
+- 远端主机视为可信但输出不可信；若需更强隔离，可在专用测试用户/虚拟机中运行（文档建议）。
+
+### 6.9 已知环境风险
+
+- **Defender/EDR 拦截**：上传的未签名 exe 可能被临时隔离/延迟扫描；症状为启动失败/权限错误。应对：`HYDROGEN_REMOTE_DIR` 指向排除目录（由用户自行配置）、失败时给出明确提示；不在代码中尝试关闭安全软件。
+- **OpenSSH Server 默认 shell/子系统差异**：显式调用 `powershell.exe`/`cmd.exe`；sftp 不可用时回退 `scp -O`/PowerShell 传输。
+- **PowerShell 版本/执行策略**：`-NoProfile -NonInteractive -ExecutionPolicy Bypass`；脚本使用 Windows PowerShell 5.1 兼容语法（`Start-Process -RedirectStandardOutput` 在 5.1 可用）。
+- **路径空格/长路径/非 ASCII 用户名**：`-LiteralPath`、`\\?\`、`HYDROGEN_REMOTE_DIR`；测试覆盖含空格路径。
+- **时间同步/时钟**：Windows `monotonic_ms`/`clock` 语义与 Linux 不同（纪元/精度），对应夹具使用 `.win.*` 覆盖或容差断言。
+- **网络/DNS 行为**：Windows `getaddrinfo` 与 Linux 自研 DNS 差异；TCP 测试用 `127.0.0.1` 回环；跨主机/DNS 测试单独标注。
+- **无 Windows 主机时**：所有 Windows 能力标注“未实机验证”，CI 中可跳过远程任务但不得声称通过。
+
+### 6.10 实施阶段（远程验证）
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| **R0 手工冒烟** | `ssh winbox` 可用；本地构建最小 PE64 `hello.exe`（在 Windows 后端 W1 之后）→ scp → PowerShell 执行 → 回传 stdout/rc | 真机输出 `hello`，退出码 0；文档记录步骤 |
+| **R1 夹具运行器** | `tests/tools/remote_run.py`：单 fixture 上传/执行/回传/比对；文件协议；超时/清理/诊断；`--keep`/`--verbose` | 本地 `tests/x64` 中可运行的 hello/args/exit/panic 夹具远程通过 |
+| **R2 远程审计** | 批量 x64 夹具 + 跨目标语料（已支持子集）；`.win.*` 覆盖机制；汇总报告 | 远程运行与 Linux 语义一致（差异有记录）；0 基础设施失败 |
+| **R3 CLI 集成** | `hydrogen run/test --remote`；`--stream` 调试模式；环境变量 | 本地命令远程运行 H 程序并透传退出码/输出 |
+| **R4 CI** | GitHub Actions/自托管 runner 经 SSH 执行远程套件（密钥 Secret）；定时任务 | 每次发布前 Windows 真机矩阵通过；失败可追溯 |
+| **R5 扩展** | Windows 线程/网络/FFI DLL 远程测试；性能对比；稳定性/长跑 | 0.8–1.0 退出标准覆盖 |
+
+### 6.11 与 Linux x86-64 真实主机验证的关系
+
+同一 `remote_run.py` 支持 Linux 主机（通过 `--host` 指定 x86-64 Linux 机器；协议为 POSIX 重定向：`cd dir && ./prog > stdout.bin 2> stderr.bin; echo $? > rc.txt`）。这补齐“qemu 验证 ≠ 真机”的缺口；Windows 路径只是协议特例（PowerShell/文件捕获）。目标选择由 `--target` 决定；`--host` 不指定时保持本地/qemu。
+
+## 7. Windows x86-64（PE64）实施设计
+
+### 7.1 编码器与对象格式
+
+- `src/x64.*` 需补：GS/FS 段前缀（访问 TEB/PEB，如需要）、可能的前缀/指令（`mov` 64 位立即数、`imul`/`div`/`cpuid`/`rdtsc`/`int3` 按运行时需要）、`.reloc` 支持已由 `src/pe64.*` 提供；PE 导入/重定位/多 DLL 已在 PE64 写入器实现（`docs/PE64_DESIGN.md`）。
+- 入口与段：`.text`/`.rdata`/`.data`/`.bss`、PE 可选头栈大小、子系统 Console；入口 `h_entry`（无 CRT）；导入表：`kernel32.dll`（WriteFile/ReadFile/GetStdHandle/ExitProcess/VirtualAlloc/VirtualFree/GetCommandLineW/GetEnvironmentVariableW/SetEnvironmentVariableW/CreateThread/WaitForSingleObject/GetExitCodeThread/InitializeCriticalSection/.../QueryPerformanceCounter/GetSystemTimeAsFileTime/Sleep/CreateFileW/ReadFile/WriteFile/SetFilePointerEx/GetFileSizeEx/CloseHandle/DeleteFileW/GetFileAttributesW/CreateProcessW/.../TlsAlloc/TlsGetValue/TlsSetValue/GetLastError）、`ws2_32.dll`（WSAStartup/getaddrinfo/socket/connect/send/recv/bind/listen/accept/closesocket/WSAGetLastError/...）、可选 `shell32.dll`（CommandLineToArgvW）——尽量少 DLL；由 TargetSpec 的运行时模块声明导入符号，PE64 写入器生成 IAT/ILT/stub。
+- PE64 结构自测：`tests/tools/pe64_selftest.*` 扩展/复用；新增 Windows 产物结构校验（导入符号集合、重定位、入口 VA、子系统）。
+
+### 7.2 Win64 ABI 与 H 内部 ABI 的边界
+
+- H↔H 调用：保持 H 内部 ABI（§4.1）；`h_rt_*` 运行时函数也按 H 内部 ABI 编写。
+- H→OS：每个导入符号生成/使用一个 **Win64 thunk**（按 §4.2 映射参数/栈/shadow space/返回），运行时用 H 内部 ABI 调用 thunk。
+- OS→H 回调（如线程入口、Winsock 无回调；若 FFI 回调）：生成 Win64 ABI 入口适配器（保存非易失寄存器、栈对齐、转换参数）。
+- `extern "C"` 在 Windows 上按 Win64 ABI 编译调用点；与 Linux 的 `extern "C"` 源码兼容但二进制 ABI 不同（文档化）。
+- 栈探针：>4KB 帧插入页触碰循环（x86-64）或 ARM64 等价（1.x）；H 测试覆盖大帧函数。
+
+### 7.3 运行时功能与阶段
+
+| 阶段 | 内容 | 验证 |
+|---|---|---|
+| **W0** | TargetSpec `x86_64-windows`、PE64 接入 `hydrogen build --target=x86_64-windows`、`h_entry`、`ExitProcess`、WriteFile 控制台输出、panic→stderr+ExitProcess(101) | PE 结构自测；R0 SSH 真机 hello/exit/panic |
+| **W1** | 命令行 args（`GetCommandLineW`+解析/`CommandLineToArgvW`）、stdin/read_line、env、堆（VirtualAlloc bump）、`read_file`/`write_file`、`clock`/`monotonic_ms`/`sleep`、`str`/`println`/格式化（复用现有生成器） | R1 远程夹具：hello/args/io/format/panic/file/time |
+| **W2** | 线程（CreateThread/TLS）、`spawn`/`JoinHandle`、`Channel`（无界/有界）、同步（CriticalSection/ConditionVariable）、test 模式（worker panic 捕获）、`JoinHandle` 语义 | 远程线程/channel/test 夹具；stability |
+| **W3** | TCP/Winsock（connect/listen/accept/读写/close/DNS via getaddrinfo）、`exec`（CreateProcessW + 管道）、JSON/Map 等语言运行时 | 远程网络（回环）/exec/JSON 夹具；跨目标审计 |
+| **W4** | FFI（`--link` DLL/LoadLibraryW/GetProcAddress、Win64 ABI、回调）、调试符号/栈回溯（可选）、性能优化、PE64 安全/兼容细节 | 远程 FFI/回调夹具；性能对比；0.9 加固 |
+
+### 7.4 平台差异测试策略
+
+- 纯语言/标准库语义夹具：三平台（ARM64 Linux、x86-64 Linux、x86-64 Windows）输出一致，用同一 `.out/.exit/.err`。
+- 平台内建夹具（`args`/路径/环境/`exec`/时间/网络/文件权限）：提供 `.win.out`/`.win.exit`/`.win.err` 覆盖（或平台条件跳过并记录原因）；Linux golden 不变。
+- 运行器/审计：`tests/x64/run_x64_tests.py` 本地/qemu 保持；`remote_run.py` 远程 Windows/Linux x86-64；跨目标审计远程模式；PE64 结构测试始终本地可跑。
+- 覆盖率目标：1.0 时 Windows 远程套件至少覆盖全部 x64 正向/panic 夹具 + 平台内建 + 线程/网络/FFI；失败项必须记录原因/修复计划。
+
+## 8. 测试与验证矩阵
+
+| 环境 | 能力 | 套件 | 触发 |
+|---|---|---|---|
+| Linux ARM64 开发机（真实硬件） | 完整语言/运行时/工具链/性能 | `make test`（340）、`native_diff`（215）、stability、ASan/UBSan、fuzz、bench | 每次提交/本地 |
+| Linux x86-64（qemu，本地） | x64 后端语义 | `tests/x64/run_x64_tests.py`（110+）、跨目标审计、数学差分、large-frame | 每次提交/本地 |
+| Linux x86-64（真实主机，SSH/直连） | x64 真机 ABI/运行时 | 远程套件（R1/R2）、跨目标审计、性能 | 发布前/定时 |
+| Windows x86-64（真实主机，SSH） | Win64 ABI/PE64/kernel32/Winsock/线程/FFI | R1–R4 远程套件、PE 结构、平台差异覆盖 | 发布前/定时/CI |
+| QEMU ARM64 EL1 / x86-64 PC（OVMF/裸机） | 系统编程/内核原型 | 启动/串口/异常/页表/定时器/调度/IPC 测试 | 0.7–0.9 里程碑 |
+| PE64 结构自测（本地） | 对象格式/导入/重定位 | `tests/tools/pe64_selftest.*` | 每次提交/本地 |
+
+原则：本地默认测试不联网；远程矩阵显式启用；每次发布报告需列明“已验证平台/未验证项”。
+
+## 9. 里程碑与验收（跨平台）
+
+| 里程碑 | 验收 |
+|---|---|
+| **C0（0.6）** | Windows x86-64 W0–W2 + R0–R2：hello/args/io/file/time/panic/exit/线程/test 模式在真机通过；PE64 结构自测；`remote_run.py` 可用；Linux/ARM64 不回归 |
+| **C1（0.7）** | freestanding 目标 + UEFI hello/串口（QEMU OVMF/virt）+ 系统编程 profile 基础；`remote_run.py` 支持 Linux x86-64 真机；文档 |
+| **C2（0.8–0.9）** | Windows W3–W4（网络/exec/JSON/FFI DLL/线程）远程通过；内核原型（§4.3）QEMU 演示；三平台真机矩阵；CI 可选远程任务；性能对比 |
+| **C3（1.0）** | [1.0_PLAN.md](1.0_PLAN.md) §8 退出标准全部满足；Tier 分级与限制公开；未实机验证项为零（Tier 1） |
+
+## 10. 风险与开放问题
+
+- **Win64 ABI 选择**（统一 H 内部 ABI + thunk vs 全 Win64）：建议前者（§4.1），需确认；影响后续 ARM64 Windows（1.x）设计。
+- **Windows 无真机期间的开发**：先做 W0/W1 的最小 PE（结构可验证），R0 冒烟应尽早打通；未验证功能明确标注。
+- **OpenSSH Server 默认配置**：默认 shell、sftp 子系统、执行策略、Defender；见 §6.9；文档给出 Windows 端配置清单。
+- **路径/编码/控制台差异**：文件协议 + UTF-16 API 转换 + 字节级 golden；平台差异覆盖文件。
+- **网络/DNS 行为差异**：Windows `getaddrinfo` vs Linux 自研 DNS；回环测试优先；差异文档化。
+- **内核原型范围**：1.0 仅原型（QEMU），完整 OS/驱动/用户态属 1.x+；不要承诺超出能力。
+- **自举/Windows host**：Windows 作为编译器 host 需自举或移植（1.x）；1.0 的 Windows 支持为交叉编译 + 真机运行。
+- **维护成本**：三平台 + 两个架构 + 系统 profile 需要测试自动化与分层范围；按 [1.0_PLAN.md](1.0_PLAN.md) L0 清单控制范围。
+
+---
+
+*实现进度更新时同步修改本文件与 [1.0_PLAN.md](1.0_PLAN.md)、[ROADMAP.md](ROADMAP.md)、[CHANGELOG.md](CHANGELOG.md)。*

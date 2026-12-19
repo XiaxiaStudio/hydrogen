@@ -2,6 +2,8 @@
 
 状态更新：2026-12-19（当前开发版本 `0.5.0-dev`，预开发未发布；完全成型前保持 0.x，不发布 1.0）。
 
+**1.0 范围与跨平台设计（2026-12-19 扩展）**：[1.0_PLAN.md](1.0_PLAN.md)（能力对齐其他语言、系统编程/内核 profile、里程碑与退出标准）与 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)（目标矩阵、Windows x86-64 PE64、**SSH→Windows 真机验证**、Linux x86-64 真机与内核原型验证）。
+
 ## 0.5.0-dev — 当前开发版本（预开发，未发布）
 
 稳定性保障与验证矩阵见 [STABILITY.md](STABILITY.md)。
@@ -21,7 +23,7 @@
 - **match guard 与 or-pattern**：`pat if expr`（匹配后求值，不计入穷尽性，false 落入下一分支）与 `p1 | p2`（顶层/嵌套枚举参数，暂禁绑定）；模式矩阵预算 500k；相邻穷尽性空行 bug 修复；+3 运行测试 +6 compile_fail；
 - **测试与稳定性**：**340 passed, 0 failed**；冻结 golden 回归审计 **215/215**；x64 专项 **110/110**；跨目标审计 143 用例（79 金标一致/64 明确不支持/0 崩溃）；x64 数学逐位差分 10,873 例（累计 111,188 例）0 不一致；Parser/Sema/import 深度保护、泛型实例化上限与有界诊断修复栈溢出/挂起；44 组 stability smoke；20,000 例变异 fuzz 0 崩溃/挂起；ASan/UBSan（含 x64 102）通过；基准 `fib 51.86ms / loop_sum 0.16ms / sieve 79.32ms / sort 103.00ms`（详见 `benchmarks/RESULTS.md`）
 
-**仍属后续版本（0.5.x）**：更多新功能（dyn Trait/递归类型/match 增强/标准库等）；x86-64 后端补齐全部语言/运行时特性并实机验证、x86-64 Windows PE64；持续性能优化（fib/调用优化、边界检查消除、Map 哈希、SSA/内联等）；自举。
+**仍属后续版本（0.5.x）**：x86-64 阶段三 d/e 补齐全部语言/运行时（泛型/trait/方法、Map/JSON/IO/时间/进程/网络/线程/FFI/test 模式/range 与 struct 模式）并做真实 x86-64 主机验证；持续性能优化（fib/调用优化、边界检查消除、Map 哈希、SSA/内联等）；更多新功能（dyn Trait/关联类型/递归类型/迭代器/Box/同步原语等）。**1.0 范围已扩展**：把主流语言的编程能力（语言/类型系统、标准库、工具链、系统编程 profile）纳入 1.0 计划，并设计跨平台与 SSH→Windows 真机验证；见 [1.0_PLAN.md](1.0_PLAN.md) 与 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)。
 
 ---
 
@@ -152,14 +154,17 @@
 
 ---
 
-## 未来 1.0 — 语言与生态完善（长期）
+## 未来 1.0 — 语言、系统编程与跨平台完善（长期）
 
-- 类型系统：`dyn Trait`（vtable）、trait 默认方法、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归类型（`Box<T>`/`shared`）、迭代器协议
-- 语言：宏、反射、`unsafe` 块、async/await、结构化并发/有界 channel、取消
-- 工具链：调试器集成（DWARF + gdb/lldb）、LSP 补全/重命名/文档符号/代码操作、包注册表与发布、可复现构建、文档生成、覆盖率
-- 标准库：正则、TLS（绑定受审计库，不自研密码学）、压缩、日志、HTTP 高级封装、日期时间格式化
-- 平台：macOS、Windows（至少 C++ 后端）；CI 矩阵
-- 自举：用 H 重写编译器并用 C++ 编译器作为 bootstrap，两阶段自举验证
+> 范围与退出标准以 [1.0_PLAN.md](1.0_PLAN.md) 为准；跨平台与真机验证设计见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)。当前仍处 `0.x` 预开发，1.0 是完成度标准而非日期承诺。
+
+- **语言与类型系统（1.0 L0）**：`dyn Trait`（对象安全规则/vtable）、关联类型、泛型 trait 方法、`impl Trait`、迭代器协议（`Iterator`/`IntoIterator` + 适配器）、递归类型/`Box<T>`、range 与 struct 模式、运算符重载（L1）、同步原语（Mutex/RwLock/Condvar/Once/原子/屏障）、`async`/`await` + 显式 executor（L1）
+- **系统编程 profile（1.0 新增）**：`unsafe` 块、裸指针、`volatile`、`repr(C)`/packed/对齐、原子与屏障、调用约定与链接期 extern 符号、内联汇编/naked/中断入口（L1）、`no_std` 风格 core、panic handler/自定义分配器/早期控制台钩子、自定义入口与段/加载地址、freestanding 目标（`x86_64-none`/`aarch64-none`）、UEFI PE32+ 应用、flat/ELF/PE64 输出；QEMU 内核原型（boot→异常/中断→页表→定时器→调度→IPC→串口，L1）
+- **标准库**：`Set`、Map 哈希/性能、同步原语、正则/HTTP/日期时间/压缩/日志（按优先级；1.0 L1）；TLS/密码学仅受审计库绑定（1.x）；JSON/文件/进程/网络/线程全平台对齐
+- **工具链**：调试信息（DWARF）/gdb/lldb、LSP 完整（模式绑定/成员补全/跨文件重命名）、文档生成/覆盖率/可复现构建（评估）、远程执行/测试（`--remote`、`remote_run.py`）
+- **平台**：Linux ARM64（Tier 1，已完成）、Linux x86-64（Tier 1，1.0 完整 + 真机）、**Windows x86-64（Tier 1，PE64：Win64 ABI/GS/kernel32/Winsock/线程/FFI DLL + SSH 真机验证）**；UEFI/裸机内核原型（Tier 2，1.0 L1）；Windows ARM64/macOS/WASM 属 1.x
+- **自举（决策门）**：若要求“纯自研全链路”，用 H 重写编译器（C++ 编译器仅作 bootstrap，两阶段自举验证）必须作为 1.0 前置；否则属 1.x。见 [1.0_PLAN.md](1.0_PLAN.md) §7
+- **验证矩阵**：三平台真机（Linux ARM64、Linux x86-64、Windows x86-64 SSH）+ QEMU 内核原型；发布门禁包含全量测试/golden 审计/跨目标审计/sanitizer/fuzz/稳定性/性能不回归
 
 ---
 
@@ -176,7 +181,8 @@
 
 ## 长期方向（1.0 之后）
 
-- WASM 目标、增量编译、REPL、JIT 可选模式
+- WASM 目标、macOS 原生目标、增量编译、REPL、JIT 可选模式
+- 完整自研操作系统/驱动/用户态（在内核原型与系统 profile 成熟后；语言只是入场券）
 - 包生态与框架（Web、CLI、数据处理）
 - 形式化语义/类型系统证明（可选研究）
 - 自研 TLS/密码学（不建议；优先受审计库绑定）

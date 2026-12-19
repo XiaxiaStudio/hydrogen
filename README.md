@@ -80,6 +80,8 @@ cd myapp
 
 尚未实现/限制见第 8 节与 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
+**1.0 规划**：1.0 范围已扩展为“与主流语言对齐的编程能力 + 系统编程 profile + 跨平台真机验证”。规划与设计见 [docs/1.0_PLAN.md](docs/1.0_PLAN.md) 与 [docs/CROSS_PLATFORM.md](docs/CROSS_PLATFORM.md)（含 Windows x86-64 PE64 与 **SSH→Windows 真机验证**、Linux x86-64 真机、UEFI/内核原型）；当前仍为 0.x 预开发，不提前发布 1.0。
+
 ---
 
 ## 3. 性能
@@ -656,6 +658,9 @@ hydrogen/
 - [稳定性说明与验证结果](docs/STABILITY.md)
 - [冻结 golden 回归审计报告](tests/native_diff_report.md)
 - [x86-64 编码器说明与移植指南](tests/tools/x64_notes.md)
+- [1.0 范围规划（能力对齐、系统编程、里程碑）](docs/1.0_PLAN.md)
+- [跨平台设计与 SSH→Windows 真机验证](docs/CROSS_PLATFORM.md)
+- [Windows PE64 写入器设计](docs/PE64_DESIGN.md)
 - 运行时模块说明与自测：`tests/tools/rt_{str,float,map,io,json,math,net}_test.cpp`、`x64_selftest.cpp`
 
 ---
@@ -668,7 +673,7 @@ Hydrogen 的目标不是“功能最多的语言”，而是：
 2. **可预测**：AOT、无 JIT、无 tracing GC、无隐藏线程（并发显式 `spawn`/`channel`）。
 3. **安全默认**：不可变优先、无空指针、无未定义行为（在 H 语义层面）；错误用 `Option`/`Result` 表达。
 4. **够快**：通过静态类型、值语义、无 GC、单一自研原生后端与持续性能优化，达到普通语言水平并对 Go/Java 具备竞争力；具体数字以 `benchmarks/RESULTS.md` 为准。
-5. **自主可控**：后端完全自研，不依赖外部语言后端或工具链；0.5.0-dev 已彻底移除 C++ 后端，ARM64 完整、x86-64 Linux MVP 已可运行。后续补齐 x86-64 剩余语言/运行时特性、Windows PE64、扩展语言与标准库并探索自举。
+5. **自主可控**：后端完全自研，不依赖外部语言后端或工具链；0.5.0-dev 已彻底移除 C++ 后端，ARM64 完整、x86-64 Linux MVP 已可运行。后续补齐 x86-64 剩余语言/运行时特性、Windows PE64（真机经 SSH 验证）、扩展语言与标准库，并按 [docs/1.0_PLAN.md](docs/1.0_PLAN.md) 引入系统编程 profile 与内核原型，探索自举。
 6. **可验证**：每个语言特性都有端到端测试；性能用基准说话，不用营销数字；已知限制明确记录。
 
 `benchmarks/RESULTS.md` 记录当前实测与解释：与手写 `-O3` C++ 参考互有胜负（sort 更快，sieve/fib 仍较慢），对 Go/Java 多数基准更快，对 Python/Node 显著更快；不接受脱离基准的“全面最快”宣传。
