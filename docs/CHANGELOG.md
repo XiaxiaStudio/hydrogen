@@ -19,10 +19,10 @@
 
 ### Changed — 原生性能（第二轮）
 
-- **Array<Bool> 字节紧凑表示**：每元素 1 字节（普通 Array 布局不变）；新增 `h_rt_barr_*` 运行时标签并覆盖字面量/filled_array/push/pop/clear/reverse/contains/slice/join/遍历/索引/赋值/clone/==/打印/泛型/嵌套/Map keys/values；sieve 约 388→**约 180ms**，RSS 约 78MB→10MB；新增 4 个 run 测试 + `tests/tools/rt_barr_test.cpp`
+- **Array<Bool> 位打包（1 bit/元素）**：由字节紧凑（1B/元素）升级为 `[len, cap, 64-bit words...]` 位布局（LSB-first；容量上限 2^48，增长/清零/越界/panic 检查）；普通 `Array<T>` 布局不变；`h_rt_barr_*` 与 `native_codegen` 的加载/存储/克隆/相等/切片/插入/删除/反转/遍历/打印/Map 转换全部 bit-aware；`rt_barr_test` 28,428 字节追踪与 ASan/UBSan 通过，`bool_array_edges` 增加 0..130/64 边界/尾部位/Map 值/切片/反转/插入删除等 132 行输出断言；sieve 同机配对实测 **176.42→107.21ms（1.65x）**、RSS **9.7→5.9MB**（正式 3-run 基准 113.12ms，随机器负载波动）；原字节布局曾把 sieve 从 ~388ms 降到 ~180ms、RSS 78→10MB
 - **运行时字级优化**：`h_rt_realloc`/字符串 concat/eq/cmp 与数组克隆/slice 改为字级复制（32B 展开+8B+尾部）；`h_rt_arr_sort_int` 改为小数组插入排序 + 6×11-bit LSD 基数排序（临时缓冲 mmap/munmap）；`h_rt_arr_push` 容量足够快路径；`h_rt_alloc` 自旋锁快路径；sort 约 613→**约 104ms**（高于 C++ `std::sort` 参考）；新增 `rt_sort_test`/`rt_word_test` 自测
 - **代码生成优化**：while 循环倒置、计数求和 while 闭式归约（模 2^64 精确、INT64_MAX 回退通用循环）、递归基例 shrink-wrap（fib 约 90.7→**约 52ms**）、范围 for 直接寄存器迭代、frame slot 溢出替代动态 push/pop、`ldrReg/strReg` 数组寻址、条件分支融合泛化、死结果消除、Array/Map 局部变量寄存器提升（带预算）
-- **官方基准（0.5.0-dev，native-only，3 次中位数，`benchmarks/RESULTS.md`）**：`fib` 66.09ms、`loop_sum` 0.19ms（闭式）、`sieve` 175.61ms、`sort` 100.61ms；相对手写 C++ `-O3` 参考：sort 快 1.82x、loop_sum 快 5.28x，fib 慢约 2.22x、sieve 慢约 2.56x；对 Go：fib 0.86x、sieve 0.90x（略慢），loop_sum/sort 显著更快；对 Java 全部更快（最低 1.23x）；编译约 4–15ms、ELF 约 69KB。详见 `docs/PERF_PLAN.md` 与 `benchmarks/RESULTS.md`
+- **官方基准（0.5.0-dev，native-only，位打包后，3 次中位数，`benchmarks/RESULTS.md`）**：`fib` 53.89ms、`loop_sum` 0.22ms（闭式）、`sieve` 113.12ms、`sort` 118.51ms；相对手写 C++ `-O3` 参考：sort 快 1.58x、loop_sum 快 5.65x、sieve 慢约 1.61x、fib 慢约 1.79x；对 Go 本轮 4 项均不慢（loop_sum 166.82x、sort 2.09x、sieve 1.90x、fib 1.05x 接近持平，短基准受共享机器负载/频率波动影响）；对 Java 全部更快（最低 1.63x）；编译约 3.6–4.0ms、ELF 约 69KB。配对基准：sieve 176.42→107.21ms（1.65x），RSS 9.7→5.9MB。详见 `benchmarks/RESULTS.md` 与 `docs/STABILITY.md`
 
 ### Added — >8 参数支持（原生后端）
 
@@ -59,7 +59,8 @@
 - x86-64 Linux 仅编码器/ELF 基础设施未接入代码生成；x86-64 Windows（PE64）未实现；未自举
 - 原生 TCP 仅 client 支持 IPv6，`tcp_listen` 仍 IPv4 0.0.0.0；无 TLS/DoT/DNS 缓存/search 域名；阻塞式超时重试（每 nameserver 2s）
 - FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数的 C ABI 调用、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
-- 性能：sieve 仍慢于 `-O3` C++（约 2.6x）；fib 慢约 2.2x；Array<Bool> 已字节紧凑但未位打包；无通用边界检查消除/SSA/内联框架
+- 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
+- 稳定性：见上「Stability — 编译器抗崩溃加固」与 `docs/STABILITY.md`；用户程序无界递归/极深递归仍可能耗尽栈并由信号终止，bump allocator 不回收内存
 - 新功能仍未做：`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、运算符重载、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等
 - 运行时堆来自 bump allocator 不回收；线程栈 1MiB 不回收；每线程创建有固定内存成本
 

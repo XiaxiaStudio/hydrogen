@@ -10,13 +10,13 @@
 
 - **语言/并发**：trait 默认方法；有界 Channel（`channel<T>(capacity)`）+ `try_send`/`len`/阻塞 send/close 唤醒；两后端一致测试
 - **网络/FFI**：原生 TCP DNS 解析与 IPv6 client 连接（/etc/hosts、resolv.conf、UDP/TCP 回退、超时重试、mock DNS 457 checks）；FFI 阶段二（头文件 ABI 推断/原型校验、`[ffi.abi]`、DSO 符号校验、SONAME/DT_RUNPATH、ffi_stage2_test 96 项）
-- **性能**：Array<Bool> 字节紧凑（sieve ~388→~182ms、RSS ~78→10MB）；运行时字复制、6×11-bit 基数排序（sort ~613→~104ms）、push/alloc 快路径；闭式求和循环（loop_sum ~0.18ms）、递归基例 shrink-wrap（fib ~90.7→~52ms）、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 指针局部提升
+- **性能**：Array<Bool> 位打包 1 bit/元素（sieve 176.42→107.21ms 配对 1.65x；正式 3-run 基准 113.12ms、RSS 9.7→5.9MB，正式基准较 0.4 约 176ms 显著下降）；运行时字复制、6×11-bit 基数排序（sort ~118ms）、push/alloc 快路径；闭式求和循环（loop_sum 0.22ms）、递归基例 shrink-wrap（fib 53.89ms）、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 指针局部提升、>8 参数栈传参
 - **>8 参数支持**：原生后端支持任意数量 H 函数/方法/闭包/lambda 参数（前 8 个走寄存器，超出部分经调用者栈槽；C extern FFI 仍受限）
 - **工具链**：LSP completion/documentSymbol/prepareRename/rename（局部变量）；版本策略调整（全部 0.x 预开发、pre-release）；`tests/native_diff.py` 改为冻结 golden 回归审计；`benchmarks/run_bench.py` 改为 native-only 口径
 - **默认后端切换与 C++ 后端彻底移除**：删除 `src/codegen.*`、`runtime/h_runtime.hpp`、`tools/embed_runtime.py` 与构建期嵌入运行时流程；原生后端成为默认且唯一后端；`--backend=cpp|auto`、`--emit-cpp` 明确拒绝；`hydrogen test` 默认走原生 test 模式；LSP 改用独立 `src/hjson.hpp`；H 程序不再生成 C++、不再需要 g++/汇编器/链接器/libc/libm（FFI 按需动态链接 C/C++ 库）
-- **测试与稳定性**：**298 passed, 0 failed**；冻结 golden 回归审计 **184/184**；Parser/Sema/import 深度保护与有界诊断修复栈溢出崩溃；`tests/stability_smoke.py` 44 组对抗输入（含递归多态实例化、并发/JSON/panic 压力）通过；sanitizer/fuzz/模块自测通过；基准实测 fib 66.09ms / loop_sum 0.19ms / sieve 175.61ms / sort 100.61ms（详见 `benchmarks/RESULTS.md`）
+- **测试与稳定性**：**298 passed, 0 failed**；冻结 golden 回归审计 **184/184**；Parser/Sema/import 深度保护、泛型实例化上限与有界诊断修复栈溢出/挂起；`tests/stability_smoke.py` 44 组对抗输入通过；20,000 例变异 fuzz 0 崩溃/挂起；ASan/UBSan 与 ASan 稳定性冒烟通过；基准 `fib 53.89ms / loop_sum 0.22ms / sieve 113.12ms / sort 118.51ms`（详见 `benchmarks/RESULTS.md`）
 
-**仍属后续版本（0.5.x）**：更多新功能（dyn Trait/递归类型/标准库等）；x86-64 Linux/Windows 原生后端；持续性能优化（Array<Bool> 位打包、边界检查消除、Map 哈希等）；自举。
+**仍属后续版本（0.5.x）**：更多新功能（dyn Trait/递归类型/match 增强/标准库等）；x86-64 Linux/Windows 原生后端；持续性能优化（fib/调用优化、边界检查消除、Map 哈希、SSA/内联等）；自举。
 
 ---
 
@@ -35,7 +35,7 @@
 **仍属后续版本（0.4.x / 0.5）**
 
 - 原生运行时：TCP DNS/IPv6；FFI 阶段二/三（[ffi] abi、头文件解析/校验、数据符号/回调、`--ffi-symbol`、线程内 FFI）；剩余语义差异审计
-- 性能（PERF_PLAN P0/P1/P2）：Array<Bool> 位打包、排序内联/内省排序、运行时字复制、Array.push 内联、Map 哈希、字符串构建器、更多寄存器/目标导向代码生成、内联/循环优化等；目标接近 C++ 参考并快于 Go/Java
+- 性能（PERF_PLAN P0/P1/P2）：fib/调用与递归优化、边界检查消除、Map 哈希、字符串构建器、更多寄存器/目标导向代码生成、内联/循环优化等；目标接近 C++ 参考并在更多场景稳定快于 Go/Java（Array<Bool> 位打包已完成，见 0.5.0-dev）
 - 新功能（默认顺序：语言特性→标准库→工具链）：trait 默认方法、`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、迭代器协议；有界 channel/结构化并发；正则/HTTP/日期时间/压缩/日志；LSP 补全/重命名、调试器 DWARF 等
 - 切换默认后端并**彻底移除 C++ 后端**（固化 golden、删除 `codegen.cpp`/`h_runtime.hpp`/embed 流程，H 仅原生后端）
 - x86-64 Linux 原生后端（复用 `src/x64.*`；Windows Docker 实机验证）→ x86-64 Windows 目标（PE64）→ 自举

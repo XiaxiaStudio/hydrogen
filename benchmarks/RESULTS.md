@@ -6,19 +6,19 @@ Hydrogen version/backend: `Hydrogen (H) 0.5.0-dev` (native (only backend)).
 
 | benchmark | H (ms) | C++ (ms) | Go (ms) | Java (ms) | Python (ms) | Node.js (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| fib | 66.09 | 29.74 | 56.69 | 81.51 | 2097.07 | 209.08 |
-| loop_sum | 0.19 | 1.01 | 35.88 | 71.54 | 7514.66 | 465.52 |
-| sieve | 175.61 | 68.48 | 158.63 | 215.43 | 223.28 | 219.00 |
-| sort | 100.61 | 183.37 | 246.63 | 351.34 | 2981.79 | 2604.84 |
+| fib | 53.89 | 30.04 | 56.81 | 87.86 | 2096.80 | 210.59 |
+| loop_sum | 0.22 | 1.22 | 35.99 | 72.60 | 7584.86 | 465.72 |
+| sieve | 113.12 | 70.46 | 214.75 | 262.91 | 281.85 | 267.46 |
+| sort | 118.51 | 187.29 | 247.54 | 371.10 | 3112.36 | 2920.17 |
 
 ## Speed ratios (X/H; > 1 means Hydrogen is faster)
 
 | benchmark | C++/H | Go/H | Java/H | Python/H | Node.js/H |
 |---|---:|---:|---:|---:|---:|
-| fib | 0.45x | 0.86x | 1.23x | 31.73x | 3.16x |
-| loop_sum | 5.28x | 187.10x | 373.06x | 39187.65x | 2427.60x |
-| sieve | 0.39x | 0.90x | 1.23x | 1.27x | 1.25x |
-| sort | 1.82x | 2.45x | 3.49x | 29.64x | 25.89x |
+| fib | 0.56x | 1.05x | 1.63x | 38.91x | 3.91x |
+| loop_sum | 5.65x | 166.82x | 336.53x | 35160.51x | 2158.91x |
+| sieve | 0.62x | 1.90x | 2.32x | 2.49x | 2.36x |
+| sort | 1.58x | 2.09x | 3.13x | 26.26x | 24.64x |
 
 ## Hydrogen native backend build cost
 
@@ -27,10 +27,10 @@ directly: no C/C++ compiler, assembler, linker, libc or libm is involved for the
 
 | benchmark | compile (ms) | ELF (KB) |
 |---|---:|---:|
-| fib | 5.3 | 68.9 |
-| loop_sum | 14.9 | 68.9 |
-| sieve | 3.6 | 68.9 |
-| sort | 13.1 | 69.0 |
+| fib | 4.0 | 68.9 |
+| loop_sum | 3.9 | 68.9 |
+| sieve | 3.8 | 68.9 |
+| sort | 3.6 | 69.0 |
 
 ## Environment
 
@@ -48,9 +48,10 @@ Notes:
 - Go and Java were measured with the toolchains listed above. Short benchmarks include
   process/JVM startup; `loop_sum` is reduced to a closed form by both H and the C++ reference
   (H's closed form handles 64-bit wrap), while interpreted/JIT runtimes execute the real loop.
-- 0.5.0-dev native optimization: Array<Bool> byte-compact layout, word-level runtime copies,
-  LSD radix sort for Int arrays, scalar/Array/Map local register promotion, loop inversion,
-  closed-form counting loops, recursive base-case shrink-wrap, branch/condition fusion.
-- Remaining known gaps: no bit-packed Array<Bool>, no general bounds-check elimination or
-  SSA/inlining framework yet, and a few features (e.g. >8 parameters) are still rejected by
-  the native backend; see docs/PERF_PLAN.md and docs/ROADMAP.md.
+- 0.5.0-dev native optimization: bit-packed Array<Bool> (1 bit/element), word-level runtime
+  copies, LSD radix sort for Int arrays, scalar/Array/Map local register promotion, loop
+  inversion, closed-form counting loops, recursive base-case shrink-wrap, branch/condition
+  fusion, and >8-parameter stack-slot argument passing.
+- Remaining known gaps: hand-written C++ is still faster on fib and sieve; no general
+  bounds-check elimination or SSA/inlining framework yet; Map hashing and string builders
+  pending; see docs/PERF_PLAN.md, docs/STABILITY.md and docs/ROADMAP.md.

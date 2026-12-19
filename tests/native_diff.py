@@ -408,8 +408,8 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any]) -> str:
         "- TCP listen is IPv4-only; no TLS/DoT/DNS caching/search domains; blocked IO.",
         "- x86-64 Linux has only a standalone encoder/ELF generator (`src/x64.*`) not wired into",
         "  H code generation; x86-64 Windows PE64 is not implemented; the compiler is not self-hosted.",
-        "- Array<Bool> is byte-packed (not bit-packed); no general bounds-check elimination or",
-        "  SSA/inlining framework yet.",
+        "- Array<Bool> is bit-packed (1 bit/element, capacity limit 2^48); general bounds-check",
+        "  elimination and an SSA/inlining framework are still pending.",
         "",
     ]
     return "\n".join(lines)

@@ -319,6 +319,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - **求值顺序**：与 g++ 参考后端实测一致：调用参数/接收者/`println`/`format` 参数自左到右；二元运算左侧先求值；`println` 参数先全部求值存槽再按格式输出（从而保持引用可见性，如 `println("{} {}", a2, a2.pop())` 与参考一致）。
 - **常量**：惰性初始化一次并缓存（数据段全局指针槽 → 首次使用求值、堆槽保存、后续直接读取）。
 - **优化（0.3.0 基础轮）**：简单右操作数（字面量/局部变量/一元）直接寄存器运算避免栈往返；局部变量 `=`/复合赋值直接槽操作；局部数组 `push`/变更方法直接槽写回；数组索引读写快速路径；方法接收者先求值后参数；`Array.sort` 改走运行时 O(n log n) 堆排序；按需 helper 避免重复代码；动态格式单次拼接。
+- **优化（0.5.0-dev）**：Array<Bool> 位打包（1 bit/元素；sieve 176.42→107.21ms 配对 1.65x、RSS 9.7→5.9MB）；>8 参数调用者栈槽暂存 + 被调用者 `x29` 相对读取；泛型/helper 实例化总量上限 8192 与类型深度上限 32。
 - **优化（0.4.0 第一轮）**：标量局部变量（Int/Bool/Float/String，含参数/let/var/for 迭代变量）按函数静态计数提升到 `x19–x28`（10 个 callee-saved 寄存器，按需在序言保存/尾声恢复；`ldLocal`/`stLocal` 透明重定向到寄存器；模式绑定/闭包/聚合变量不入寄存器）；整数复合赋值（`+=/-=/*=/&=|=|^=/=/=/%/<=/>>=`）直接寄存器操作（小立即数用 addi/subi，除/模/移位保留零与范围检查 panic 语义）；整数二元算术/比较与 while/if 整数条件分支融合（免物化 0/1）；0/1 参数调用直接 `bl`，多参数叶子直接装入 x0–x7/d0–d7（免栈搬运）；Int 数组 `sort` 直连运行时 `h_rt_arr_sort_int`（免比较器回调）。未做：Array<Bool> 位打包、排序内联/内省排序、运行时字复制、SSA/图着色、内联、循环优化（见 `docs/PERF_PLAN.md`）。
 - **并发**：`spawn`/`channel` 内建与 `Channel<T>` 方法、`JoinHandle.join()` 直接调用运行时 `h_rt_thread_spawn/join` 与 `h_rt_channel_*`；`send` 按元素类型传 clone 回调；闭包作为 `spawn` 参数使用现有 `evalLambda` 堆闭包。
 - **FFI**：`NativeCodegen` 增加 `NativeFfiOptions`（includes/libs/ffiAbi）；存在 `extern` 声明时 `generate()` 走动态 ELF 分支：收集 import、按 ABI 表决定返回扩展、生成 PLT 标签、String 参数经 `h_rt_str_to_cstr`、返回值按 S32/U32/Bool/Float/CStr/Unit 处理；调用点 `bl h_plt_<sym>`；入口 `h_ffi_entry` + `h_ffi_tcb`/`h_ffi_prev_state` 完成 glibc TCB 与 H 线程状态切换；无 extern 程序走原静态 ELF 路径（不发射 FFI 辅助）。
@@ -334,7 +335,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 ### 8.5 验证与基准
 
 - 测试见第 6 节：`tests/native/` 19 项、`native_run_parity` 48 项、`tests/native_probes/` 44 项、`native_test` 3 项、`tests/native_diff.py` 冻结 golden 审计、各运行时模块独立自测（含线程/FFI/DNS）、sanitizer/fuzz。
-- 基准（ARM64，对比见 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md)）：原生后端是唯一后端（不再有生成的 C++ 列），C++ 列仅为手写 `-O3` 参考；0.5.0-dev 基准结果与说明见 RESULTS.md。
+- 基准（ARM64，对比见 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md)）：原生后端是唯一后端（不再有生成的 C++ 列），C++ 列仅为手写 `-O3` 参考；0.5.0-dev 位打包后：fib 53.89ms、loop_sum 0.22ms、sieve 113.12ms、sort 118.51ms；对 C++ sort/loop_sum 更快、fib/sieve 约 1.6–1.8x 慢，对 Java 全胜、对 Go 本轮 4 项均不慢（fib 接近持平）；详见 RESULTS.md。
 
 ## 9. 工具链模块
 
@@ -366,10 +367,10 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 ## 10. 后续工作
 
-见 [ROADMAP.md](ROADMAP.md)。0.5.0-dev 已完成：C++ 后端移除、原生唯一后端、并发（含 trait 默认方法/有界 Channel）、TCP DNS/IPv6、FFI 阶段二、LSP 补全/符号/局部重命名、主要性能优化（Array<Bool> 字节紧凑、基数排序、寄存器提升、闭式循环/递归 shrink-wrap、范围 for/循环倒置等）。后续优先级：
+见 [ROADMAP.md](ROADMAP.md)。0.5.0-dev 已完成：C++ 后端移除、原生唯一后端、并发（含 trait 默认方法/有界 Channel）、TCP DNS/IPv6、FFI 阶段二、LSP 补全/符号/局部重命名、主要性能优化（Array<Bool> 位打包、基数排序、寄存器提升、闭式循环/递归 shrink-wrap、范围 for/循环倒置等）。后续优先级：
 
 1. 原生后端补齐：x86-64 Linux 原生后端（复用 `x64.*` 编码器/ELF 生成器，补齐 x86-64 代码生成与运行时）→ x86-64 Windows PE64。
-2. 性能：Array<Bool> 位打包、边界检查消除/目标导向代码生成、内联/循环优化、Map 哈希、字符串构建器、进一步 runtime 快路径；保持对 Go/Java 的优势并缩小与 C++ 的差距。
+2. 性能：fib/调用优化、边界检查消除/目标导向代码生成、内联/循环优化、Map 哈希、字符串构建器、进一步 runtime 快路径；保持对 Go/Java 的优势并缩小与 C++ 的差距。
 3. 新功能（默认顺序）：语言特性（`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、迭代器协议、async/结构化并发）→ 标准库（正则、TLS、HTTP 高级封装、日期时间、压缩、日志）→ 工具链（LSP 顶层重命名/code action、DWARF 调试、包注册表）。
 4. FFI 扩展：线程内 FFI、`--ffi-symbol`、数据符号、回调、可变参数、结构体/枚举按值映射。
 5. 自举与质量：CI 矩阵、持续基准、差分/golden 回归、覆盖率。
