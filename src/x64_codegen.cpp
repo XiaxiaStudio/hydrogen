@@ -250,10 +250,13 @@ struct X64Codegen::Impl {
 
     TypePtr concrete(const TypePtr& t) const {
         if (!t) return nullptr;
-        if (subst_.empty()) return pruneType(t);
         // Substitute the type parameters of the generic function/method
-        // currently being emitted (no-op for types that mention none).
-        return pruneType(substituteType(t, subst_));
+        // currently being emitted (no-op for types that mention none), then
+        // normalize associated type projections on now-concrete bases
+        // (`T::Item` with T = Wrap) through the trait impl table, exactly
+        // like the ARM64 backend's concrete().
+        TypePtr out = subst_.empty() ? pruneType(t) : pruneType(substituteType(t, subst_));
+        return normalizeProjectionType(out, sem_);
     }
 
     bool isFloatType(const TypePtr& t) const {
@@ -405,8 +408,15 @@ struct X64Codegen::Impl {
                                      "' was not resolved to a concrete type (unsupported "
                                      "generic instantiation)");
             case TypeKind::Iterator:
-                unsupported(loc, what + ": iterator type '" + typeToString(t) +
-                                     "' is not supported by the x64 backend yet");
+                if (t->args.empty()) {
+                    unsupported(loc, what + ": iterator type is missing its element type");
+                }
+                checkValueTypeRec(t->args[0], loc, what + " (iterator element)", depth + 1,
+                                  active);
+                return;
+            case TypeKind::Projection:
+                unsupported(loc, what + ": unresolved associated type projection '" +
+                                     typeToString(t) + "'");
             default:
                 unsupported(loc, what + ": values of type '" + typeToString(t) +
                                      "' are not supported by the x64 backend yet");
@@ -564,6 +574,8 @@ struct X64Codegen::Impl {
                         break;
                     case TypeKind::Array:
                     case TypeKind::Box:
+                    case TypeKind::Iterator:
+                    case TypeKind::Channel:
                     case TypeKind::Map:
                     case TypeKind::Function: {
                         if (pat->args.size() != con->args.size()) return false;
@@ -645,15 +657,17 @@ struct X64Codegen::Impl {
         return n;
     }
 
-    // Deep-copy requirement: Arrays, Structs, Enums, Maps, Box<T> cells and
-    // `dyn Trait` trait objects have H value semantics; primitives (and Float
-    // bit patterns) are copied by value.
+    // Deep-copy requirement: Arrays, Structs, Enums, Maps, Box<T> cells,
+    // `dyn Trait` trait objects and `Iterator<T>` state-machine nodes have H
+    // value semantics; primitives (and Float bit patterns) are copied by
+    // value. Iterator nodes carry their own specialized clone function.
     bool needsClone(const TypePtr& tIn) const {
         TypePtr t = concrete(tIn);
         if (!t) return false;
         return t->kind == TypeKind::Array || t->kind == TypeKind::Struct ||
                t->kind == TypeKind::Enum || t->kind == TypeKind::Map ||
-               t->kind == TypeKind::Box || t->kind == TypeKind::Dyn;
+               t->kind == TypeKind::Box || t->kind == TypeKind::Dyn ||
+               t->kind == TypeKind::Iterator;
     }
 
     // Canonical structural key for a concrete type (used to deduplicate
@@ -685,6 +699,12 @@ struct X64Codegen::Impl {
             case TypeKind::Channel:
                 return "c[" +
                        (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::Iterator:
+                return "t[" +
+                       (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::Projection:
+                unsupported(SourceLoc{}, "unresolved associated type projection '" +
+                                             typeToString(t) + "'");
             case TypeKind::JoinHandle: return "h";
             case TypeKind::Struct: {
                 std::string k = "S" +
@@ -3813,7 +3833,1086 @@ struct X64Codegen::Impl {
             a_.bind(doneL);
             return;
         }
+        if (name == "keys_iter" || name == "values_iter" || name == "iter" ||
+            name == "into_iter") {
+            need(0);
+            int mapSlot = evalMap();
+            // Map iterators are snapshots: h_rt_map_keys/values build fresh
+            // arrays of deep-cloned keys/values, so later map mutations
+            // cannot affect an iterator that was already created.
+            auto mapArray = [&](bool keys) -> int {
+                TypePtr et = keys ? K : V;
+                std::string cl = needsClone(et) ? ensureCloneHelper(et) : "";
+                a_.mov(RDI, slotMem(mapSlot));
+                if (cl.empty()) {
+                    a_.movImm(RSI, 0);
+                } else {
+                    a_.movAbs(RSI, cl);
+                }
+                a_.call(keys ? "h_rt_map_keys" : "h_rt_map_values");
+                int arrSlot = allocSlot();
+                a_.mov(slotMem(arrSlot), RAX);
+                return arrSlot;
+            };
+            if (name == "keys_iter") {
+                int arrSlot = mapArray(true);
+                int node = emitMakeArrayIterNode(K, arrSlot);
+                a_.mov(RAX, slotMem(node));
+                return;
+            }
+            if (name == "values_iter") {
+                int arrSlot = mapArray(false);
+                int node = emitMakeArrayIterNode(V, arrSlot);
+                a_.mov(RAX, slotMem(node));
+                return;
+            }
+            int kArr = mapArray(true);
+            int vArr = mapArray(false);
+            int kNode = emitMakeArrayIterNode(K, kArr);
+            int vNode = emitMakeArrayIterNode(V, vArr);
+            TypePtr pairT = concrete(e->type)->args.empty()
+                                ? nullptr
+                                : concrete(concrete(e->type)->args[0]);
+            if (!pairT) unsupported(e->loc, "internal error: map iter result type is unknown");
+            requireValueType(pairT, e->loc, "map iterator element");
+            IterSpec spec;
+            spec.kind = IterSpec::Kind::Zip;
+            spec.elem = pairT;
+            spec.inner = K;
+            spec.second = V;
+            auto labels = ensureIterHelpers(spec);
+            int node = allocIterNode(32, labels.first, labels.second);
+            a_.mov(R8, slotMem(kNode));
+            a_.mov(R9, slotMem(node));
+            a_.mov(Mem::at(R9, 16), R8);
+            a_.mov(R8, slotMem(vNode));
+            a_.mov(Mem::at(R9, 24), R8);
+            a_.mov(RAX, slotMem(node));
+            return;
+        }
         unsupported(e->loc, "Map method '" + name + "' is not supported by the x64 backend yet");
+    }
+
+    // ------------------------------------------------------------------
+    // Iterator protocol (`Iterator<T>`, adapters, consumers)
+    // ------------------------------------------------------------------
+    // Mirrors the ARM64 backend (native_codegen.cpp emitIteratorMethod and
+    // helpers).  An iterator value is a pointer to a heap-allocated
+    // state-machine node:
+    //
+    //   node[0]  next_fn(node = RDI)  -> RAX = element bits, RDX = has_value
+    //   node[8]  clone_fn(node = RDI) -> RAX = deep copy of the node
+    //   node[16..] kind-specific state; every field is an 8-byte H value slot
+    //              (Float elements travel as raw IEEE-754 bit patterns).
+    //
+    // `next_fn` returns an owned element value: leaf iterators (array / map /
+    // string / range) clone aggregates out of the state they keep, adapters
+    // pass the value along or move it into the IterPair/Indexed struct they
+    // build.  `clone_fn` deep-copies child iterators and owned arrays
+    // (closures are immutable and shared).  Every node is therefore an
+    // independent value, which is what gives iterator values H value
+    // semantics on binding, copying, capture and storage in aggregates.
+    struct IterSpec {
+        enum class Kind { Array, Range, String, Map, Filter, FilterMap, Take, Skip, Zip, Enumerate, Chain };
+        Kind kind = Kind::Array;
+        TypePtr elem;    // yielded element type T
+        TypePtr inner;   // array element / child element / map key
+        TypePtr second;  // zip right element / map value
+    };
+
+    std::unordered_map<std::string, std::pair<std::string, std::string>> iterHelpers_;
+
+    std::string iterSpecKey(const IterSpec& spec) const {
+        std::string tag;
+        switch (spec.kind) {
+            case IterSpec::Kind::Array: tag = "A"; break;
+            case IterSpec::Kind::Range: tag = "R"; break;
+            case IterSpec::Kind::String: tag = "S"; break;
+            case IterSpec::Kind::Map: tag = "M"; break;
+            case IterSpec::Kind::Filter: tag = "F"; break;
+            case IterSpec::Kind::FilterMap: tag = "FM"; break;
+            case IterSpec::Kind::Take: tag = "T"; break;
+            case IterSpec::Kind::Skip: tag = "K"; break;
+            case IterSpec::Kind::Zip: tag = "Z"; break;
+            case IterSpec::Kind::Enumerate: tag = "E"; break;
+            case IterSpec::Kind::Chain: tag = "C"; break;
+        }
+        auto m = [&](const TypePtr& t) { return t ? typeKey(t) : std::string("z"); };
+        return tag + "_" + m(spec.elem) + "_" + m(spec.inner) + "_" + m(spec.second);
+    }
+
+    std::pair<std::string, std::string> ensureIterHelpers(const IterSpec& specIn) {
+        IterSpec spec = specIn;
+        spec.elem = concrete(spec.elem);
+        spec.inner = concrete(spec.inner);
+        spec.second = concrete(spec.second);
+        checkInstantiationType(spec.elem, SourceLoc{}, "iterator element");
+        checkInstantiationType(spec.inner, SourceLoc{}, "iterator element");
+        checkInstantiationType(spec.second, SourceLoc{}, "iterator element");
+        std::string key = iterSpecKey(spec);
+        auto it = iterHelpers_.find(key);
+        if (it != iterHelpers_.end()) return it->second;
+        int nextId = nextHelperId_++;
+        int cloneId = nextHelperId_++;
+        std::pair<std::string, std::string> labels{
+            ".x64itn_" + std::to_string(nextId),
+            ".x64itc_" + std::to_string(cloneId)};
+        iterHelpers_[key] = labels;
+        pushWork([this, spec, labels]() { emitIterNext(spec, labels.first); });
+        pushWork([this, spec, labels]() { emitIterClone(spec, labels.second); });
+        return labels;
+    }
+
+    int allocIterNode(size_t bytes, const std::string& nextLabel,
+                      const std::string& cloneLabel) {
+        a_.movImm(RDI, static_cast<uint64_t>(bytes));
+        a_.call("h_rt_alloc");
+        int slot = allocSlot();
+        a_.mov(slotMem(slot), RAX);
+        a_.movAbs(RCX, nextLabel);
+        a_.mov(R8, slotMem(slot));
+        a_.mov(Mem::at(R8, 0), RCX);
+        a_.movAbs(RCX, cloneLabel);
+        a_.mov(R8, slotMem(slot));
+        a_.mov(Mem::at(R8, 8), RCX);
+        return slot;
+    }
+
+    int emitMakeArrayIterNode(const TypePtr& elemT, int arrSlot) {
+        TypePtr et = concrete(elemT);
+        IterSpec spec;
+        spec.kind = IterSpec::Kind::Array;
+        spec.elem = et;
+        spec.inner = et;
+        auto labels = ensureIterHelpers(spec);
+        int node = allocIterNode(32, labels.first, labels.second);
+        a_.mov(R8, slotMem(arrSlot));
+        a_.mov(R9, slotMem(node));
+        a_.mov(Mem::at(R9, 16), R8);
+        a_.movImm(R10, 0);
+        a_.mov(Mem::at(R9, 24), R10);
+        return node;
+    }
+
+    int emitMakeStringIterNode(int strSlot) {
+        TypePtr st = makePrimType(TypeKind::String);
+        IterSpec spec;
+        spec.kind = IterSpec::Kind::String;
+        spec.elem = st;
+        spec.inner = st;
+        auto labels = ensureIterHelpers(spec);
+        int node = allocIterNode(40, labels.first, labels.second);
+        a_.mov(R8, slotMem(strSlot));
+        a_.mov(R9, slotMem(node));
+        a_.mov(Mem::at(R9, 16), R8);
+        a_.mov(R10, Mem::at(R8, -8));  // String length at [ptr - 8]
+        a_.mov(Mem::at(R9, 24), R10);
+        a_.movImm(R10, 0);
+        a_.mov(Mem::at(R9, 32), R10);
+        return node;
+    }
+
+    void emitRangeIter(const ExprPtr& e) {
+        // `(lo..hi).iter()` / `(lo..=hi).iter()`: the Range expression itself
+        // is never a first-class value; its bounds are evaluated left-to-right
+        // and stored in a fresh RangeIter node.
+        ExprPtr r = e->a;
+        int startSlot = allocSlot();
+        evalExpr(r->a);
+        a_.mov(slotMem(startSlot), RAX);
+        int endSlot = allocSlot();
+        evalExpr(r->b);
+        a_.mov(slotMem(endSlot), RAX);
+        TypePtr it = makePrimType(TypeKind::Int);
+        IterSpec spec;
+        spec.kind = IterSpec::Kind::Range;
+        spec.elem = it;
+        spec.inner = it;
+        auto labels = ensureIterHelpers(spec);
+        int node = allocIterNode(48, labels.first, labels.second);
+        a_.mov(R8, slotMem(startSlot));
+        a_.mov(R9, slotMem(node));
+        a_.mov(Mem::at(R9, 16), R8);
+        a_.mov(R8, slotMem(endSlot));
+        a_.mov(Mem::at(R9, 24), R8);
+        a_.movImm(R10, r->inclusive ? 1 : 0);
+        a_.mov(Mem::at(R9, 32), R10);
+        a_.movImm(R10, 0);
+        a_.mov(Mem::at(R9, 40), R10);
+        a_.mov(RAX, slotMem(node));
+    }
+
+    // Call node->next_fn.  Returns the owned element bits in RAX and a has-
+    // value flag (0/1) in RDX.
+    void emitIterNextCall(int nodeSlot) {
+        a_.mov(RDI, slotMem(nodeSlot));
+        a_.mov(RAX, Mem::at(RDI, 0));
+        a_.callReg(RAX);
+    }
+
+    // Build Option<T> from RAX = element bits and RDX = has_value.
+    void emitOptionFromNextBits() {
+        int valSlot = allocSlot();
+        a_.mov(slotMem(valSlot), RAX);
+        std::string noneL = newLabel("itopt_none");
+        std::string doneL = newLabel("itopt_done");
+        a_.test(RDX, RDX);
+        a_.jcc(E, noneL);
+        a_.mov(RDI, slotMem(valSlot));
+        a_.call("h_rt_option_some");
+        a_.jmp(doneL);
+        a_.bind(noneL);
+        a_.call("h_rt_option_none");
+        a_.bind(doneL);
+    }
+
+    // Evaluate an expression as an owned value: places (and fresh values) are
+    // deep-cloned via the type's helper.  For iterator values cloning a fresh
+    // node is semantically equivalent (nodes carry no observable identity),
+    // so the conservative clone matches ARM64's evalOwned snapshot rules.
+    void evalOwnedValue(const ExprPtr& e, const TypePtr& t) {
+        evalExpr(e);
+        maybeCloneValue(t);
+    }
+
+    int emitIterCollectToArraySlot(int nodeSlot, const TypePtr& elemT) {
+        (void)elemT;
+        int arrSlot = allocSlot();
+        a_.movImm(RDI, 0);
+        a_.call("h_rt_arr_new");
+        a_.mov(slotMem(arrSlot), RAX);
+        std::string loop = newLabel("it_collect_loop");
+        std::string done = newLabel("it_collect_done");
+        a_.bind(loop);
+        emitIterNextCall(nodeSlot);
+        a_.test(RDX, RDX);
+        a_.jcc(E, done);
+        a_.mov(RSI, RAX);
+        a_.mov(RDI, slotMem(arrSlot));
+        a_.call("h_rt_arr_push");
+        a_.mov(slotMem(arrSlot), RAX);
+        a_.jmp(loop);
+        a_.bind(done);
+        return arrSlot;
+    }
+
+    void emitReverseArraySlot(int arrSlot, const TypePtr& elemT) {
+        (void)elemT;
+        int iSlot = allocSlot();
+        int jSlot = allocSlot();
+        a_.movImm(RAX, 0);
+        a_.mov(slotMem(iSlot), RAX);
+        a_.mov(R8, slotMem(arrSlot));
+        a_.mov(R9, Mem::at(R8, 0));
+        a_.dec(R9);
+        a_.mov(slotMem(jSlot), R9);
+        std::string loop = newLabel("it_rev_loop");
+        std::string done = newLabel("it_rev_done");
+        a_.bind(loop);
+        a_.mov(R8, slotMem(iSlot));
+        a_.mov(R9, slotMem(jSlot));
+        a_.cmp(R8, R9);
+        a_.jcc(GE, done);
+        a_.mov(R10, slotMem(arrSlot));
+        a_.mov(RAX, Mem::indexed(R10, R8, 8, 16));
+        a_.mov(RDX, Mem::indexed(R10, R9, 8, 16));
+        a_.mov(Mem::indexed(R10, R8, 8, 16), RDX);
+        a_.mov(Mem::indexed(R10, R9, 8, 16), RAX);
+        a_.mov(R8, slotMem(iSlot));
+        a_.addImm(R8, 1);
+        a_.mov(slotMem(iSlot), R8);
+        a_.mov(R9, slotMem(jSlot));
+        a_.subImm(R9, 1);
+        a_.mov(slotMem(jSlot), R9);
+        a_.jmp(loop);
+        a_.bind(done);
+    }
+
+    void emitIterNext(const IterSpec& spec, const std::string& label) {
+        int savedSlots = slots_;
+        slots_ = 0;
+        a_.bind(label);
+        size_t frameAt = helperPrologue();
+        int nodeSlot = allocSlot();
+        a_.mov(slotMem(nodeSlot), RDI);
+        std::string noneL = newLabel("itn_none");
+        std::string doneL = newLabel("itn_done");
+        auto callNode = [&](int ptrSlot) {
+            a_.mov(RDI, slotMem(ptrSlot));
+            a_.mov(RAX, Mem::at(RDI, 0));
+            a_.callReg(RAX);
+        };
+        auto nodeField = [&](int off) -> int {
+            int s = allocSlot();
+            a_.mov(R8, slotMem(nodeSlot));
+            a_.mov(RAX, Mem::at(R8, off));
+            a_.mov(slotMem(s), RAX);
+            return s;
+        };
+        auto finishYield = [&]() {
+            a_.movImm(RDX, 1);
+            a_.jmp(doneL);
+        };
+        switch (spec.kind) {
+            case IterSpec::Kind::Array: {
+                int arrSlot = nodeField(16);
+                int idxSlot = nodeField(24);
+                a_.mov(R8, slotMem(idxSlot));
+                a_.mov(R9, slotMem(arrSlot));
+                a_.mov(R9, Mem::at(R9, 0));
+                a_.cmp(R8, R9);
+                a_.jcc(GE, noneL);
+                a_.mov(R8, slotMem(arrSlot));
+                a_.mov(R9, slotMem(idxSlot));
+                a_.mov(RAX, Mem::indexed(R8, R9, 8, 16));
+                int valSlot = allocSlot();
+                a_.mov(slotMem(valSlot), RAX);
+                a_.mov(R8, slotMem(idxSlot));
+                a_.addImm(R8, 1);
+                a_.mov(R9, slotMem(nodeSlot));
+                a_.mov(Mem::at(R9, 24), R8);
+                a_.mov(RAX, slotMem(valSlot));
+                if (spec.inner && needsClone(spec.inner)) maybeCloneValue(spec.inner);
+                finishYield();
+                break;
+            }
+            case IterSpec::Kind::Range: {
+                int curSlot = nodeField(16);
+                int endSlot = nodeField(24);
+                int incSlot = nodeField(32);
+                int doneSlot = nodeField(40);
+                a_.mov(R8, slotMem(doneSlot));
+                a_.test(R8, R8);
+                a_.jcc(NE, noneL);
+                std::string checkL = newLabel("itn_range_check");
+                std::string yieldL = newLabel("itn_range_yield");
+                a_.mov(R8, slotMem(incSlot));
+                a_.test(R8, R8);
+                a_.jcc(E, checkL);
+                a_.mov(R8, slotMem(curSlot));
+                a_.mov(R9, slotMem(endSlot));
+                a_.cmp(R8, R9);
+                a_.jcc(G, noneL);
+                a_.jmp(yieldL);
+                a_.bind(checkL);
+                a_.mov(R8, slotMem(curSlot));
+                a_.mov(R9, slotMem(endSlot));
+                a_.cmp(R8, R9);
+                a_.jcc(GE, noneL);
+                a_.bind(yieldL);
+                a_.mov(R8, slotMem(curSlot));
+                a_.mov(R9, slotMem(endSlot));
+                a_.mov(R10, slotMem(incSlot));
+                a_.mov(R11, R8);
+                a_.addImm(R11, 1);
+                a_.mov(RCX, slotMem(nodeSlot));
+                a_.mov(Mem::at(RCX, 16), R11);
+                std::string skipDone = newLabel("itn_range_skip_done");
+                a_.test(R10, R10);
+                a_.jcc(E, skipDone);
+                a_.cmp(R8, R9);
+                a_.jcc(NE, skipDone);
+                // Inclusive range reached its end (possibly INT64_MAX): stop
+                // here so the counter can never wrap into a non-empty range.
+                a_.movImm(R11, 1);
+                a_.mov(Mem::at(RCX, 40), R11);
+                a_.bind(skipDone);
+                a_.mov(RAX, R8);
+                finishYield();
+                break;
+            }
+            case IterSpec::Kind::String: {
+                int strSlot = nodeField(16);
+                int lenSlot = nodeField(24);
+                int idxSlot = nodeField(32);
+                a_.mov(R8, slotMem(idxSlot));
+                a_.mov(R9, slotMem(lenSlot));
+                a_.cmp(R8, R9);
+                a_.jcc(GE, noneL);
+                a_.mov(R9, slotMem(strSlot));
+                a_.mov(R10, slotMem(idxSlot));
+                a_.ldrb(RAX, Mem::indexed(R9, R10, 1, 0));
+                int byteSlot = allocSlot();
+                a_.mov(slotMem(byteSlot), RAX);
+                a_.mov(R8, slotMem(idxSlot));
+                a_.addImm(R8, 1);
+                a_.mov(R9, slotMem(nodeSlot));
+                a_.mov(Mem::at(R9, 32), R8);
+                a_.movImm(RDI, 9);
+                a_.call("h_rt_alloc");
+                a_.movImm(R8, 1);
+                a_.mov(Mem::at(RAX, 0), R8);
+                a_.mov(R9, slotMem(byteSlot));
+                a_.strb(R9, Mem::at(RAX, 8));
+                a_.addImm(RAX, 8);
+                finishYield();
+                break;
+            }
+            case IterSpec::Kind::Map: {
+                int childSlot = nodeField(16);
+                int clSlot = nodeField(24);
+                callNode(childSlot);
+                a_.test(RDX, RDX);
+                a_.jcc(E, noneL);
+                int argSlot = allocSlot();
+                a_.mov(slotMem(argSlot), RAX);
+                emitClosureCallWithArgSlots(clSlot, {spec.inner}, {argSlot}, SourceLoc{});
+                if (isFloatType(spec.elem)) a_.movqFromXmm(RAX, XMM0);
+                finishYield();
+                break;
+            }
+            case IterSpec::Kind::Filter: {
+                int childSlot = nodeField(16);
+                int clSlot = nodeField(24);
+                int argSlot = allocSlot();
+                std::string loop = newLabel("itn_filt_loop");
+                std::string found = newLabel("itn_filt_found");
+                a_.bind(loop);
+                callNode(childSlot);
+                a_.test(RDX, RDX);
+                a_.jcc(E, noneL);
+                a_.mov(slotMem(argSlot), RAX);
+                emitClosureCallWithArgSlots(clSlot, {spec.elem}, {argSlot}, SourceLoc{});
+                a_.test(RAX, RAX);
+                a_.jcc(NE, found);
+                a_.jmp(loop);
+                a_.bind(found);
+                a_.mov(RAX, slotMem(argSlot));
+                finishYield();
+                break;
+            }
+            case IterSpec::Kind::FilterMap: {
+                int childSlot = nodeField(16);
+                int clSlot = nodeField(24);
+                int argSlot = allocSlot();
+                std::string loop = newLabel("itn_fmap_loop");
+                a_.bind(loop);
+                callNode(childSlot);
+                a_.test(RDX, RDX);
+                a_.jcc(E, noneL);
+                a_.mov(slotMem(argSlot), RAX);
+                emitClosureCallWithArgSlots(clSlot, {spec.inner}, {argSlot}, SourceLoc{});
+                // Option<U>: tag 0 = Some(payload), tag 1 = None.
+                a_.mov(R8, Mem::at(RAX, 0));
+                a_.test(R8, R8);
+                a_.jcc(NE, loop);
+                a_.mov(RAX, Mem::at(RAX, 8));
+                finishYield();
+                break;
+            }
+            case IterSpec::Kind::Take: {
+                int childSlot = nodeField(16);
+                int remSlot = nodeField(24);
+                a_.mov(R8, slotMem(remSlot));
+                a_.cmpImm(R8, 0);
+                a_.jcc(LE, noneL);
+                callNode(childSlot);
+                std::string exhausted = newLabel("itn_take_done");
+                a_.test(RDX, RDX);
+                a_.jcc(E, exhausted);
+                a_.mov(R8, slotMem(remSlot));
+                a_.subImm(R8, 1);
+                a_.mov(R9, slotMem(nodeSlot));
+                a_.mov(Mem::at(R9, 24), R8);
+                finishYield();
+                a_.bind(exhausted);
+                a_.mov(R9, slotMem(nodeSlot));
+                a_.movImm(R8, 0);
+                a_.mov(Mem::at(R9, 24), R8);
+                a_.movImm(RAX, 0);
+                a_.movImm(RDX, 0);
+                a_.jmp(doneL);
+                break;
+            }
+            case IterSpec::Kind::Skip: {
+                int childSlot = nodeField(16);
+                int remSlot = nodeField(24);
+                std::string loop = newLabel("itn_skip_loop");
+                std::string takeL = newLabel("itn_skip_take");
+                std::string childDone = newLabel("itn_skip_done");
+                a_.bind(loop);
+                a_.mov(R8, slotMem(remSlot));
+                a_.cmpImm(R8, 0);
+                a_.jcc(LE, takeL);
+                callNode(childSlot);
+                a_.test(RDX, RDX);
+                a_.jcc(E, childDone);
+                a_.mov(R8, slotMem(remSlot));
+                a_.subImm(R8, 1);
+                a_.mov(slotMem(remSlot), R8);
+                a_.mov(R9, slotMem(nodeSlot));
+                a_.mov(Mem::at(R9, 24), R8);
+                a_.jmp(loop);
+                a_.bind(childDone);
+                a_.mov(R9, slotMem(nodeSlot));
+                a_.movImm(R8, 0);
+                a_.mov(Mem::at(R9, 24), R8);
+                a_.movImm(RAX, 0);
+                a_.movImm(RDX, 0);
+                a_.jmp(doneL);
+                a_.bind(takeL);
+                callNode(childSlot);
+                a_.test(RDX, RDX);
+                a_.jcc(E, noneL);
+                finishYield();
+                break;
+            }
+            case IterSpec::Kind::Zip: {
+                int leftSlot = nodeField(16);
+                int rightSlot = nodeField(24);
+                callNode(leftSlot);
+                a_.test(RDX, RDX);
+                a_.jcc(E, noneL);
+                int leftVal = allocSlot();
+                a_.mov(slotMem(leftVal), RAX);
+                callNode(rightSlot);
+                a_.test(RDX, RDX);
+                a_.jcc(E, noneL);
+                int rightVal = allocSlot();
+                a_.mov(slotMem(rightVal), RAX);
+                a_.movImm(RDI, 16);
+                a_.call("h_rt_alloc");
+                int pairSlot = allocSlot();
+                a_.mov(slotMem(pairSlot), RAX);
+                a_.mov(R8, slotMem(pairSlot));
+                a_.mov(R9, slotMem(leftVal));
+                a_.mov(Mem::at(R8, 0), R9);
+                a_.mov(R9, slotMem(rightVal));
+                a_.mov(Mem::at(R8, 8), R9);
+                a_.mov(RAX, slotMem(pairSlot));
+                finishYield();
+                break;
+            }
+            case IterSpec::Kind::Enumerate: {
+                int childSlot = nodeField(16);
+                callNode(childSlot);
+                a_.test(RDX, RDX);
+                a_.jcc(E, noneL);
+                int valSlot = allocSlot();
+                a_.mov(slotMem(valSlot), RAX);
+                a_.movImm(RDI, 16);
+                a_.call("h_rt_alloc");
+                int pairSlot = allocSlot();
+                a_.mov(slotMem(pairSlot), RAX);
+                a_.mov(R8, slotMem(nodeSlot));
+                a_.mov(R9, Mem::at(R8, 24));
+                a_.mov(R10, slotMem(pairSlot));
+                a_.mov(Mem::at(R10, 0), R9);
+                a_.mov(R9, slotMem(valSlot));
+                a_.mov(Mem::at(R10, 8), R9);
+                a_.mov(R9, Mem::at(R8, 24));
+                a_.addImm(R9, 1);
+                a_.mov(Mem::at(R8, 24), R9);
+                a_.mov(RAX, slotMem(pairSlot));
+                finishYield();
+                break;
+            }
+            case IterSpec::Kind::Chain: {
+                int firstSlot = nodeField(16);
+                int secondSlot = nodeField(24);
+                int stateSlot = nodeField(32);
+                std::string secondL = newLabel("itn_chain_second");
+                std::string hasL = newLabel("itn_chain_has");
+                a_.mov(R8, slotMem(stateSlot));
+                a_.test(R8, R8);
+                a_.jcc(NE, secondL);
+                callNode(firstSlot);
+                a_.test(RDX, RDX);
+                a_.jcc(NE, hasL);
+                a_.mov(R8, slotMem(nodeSlot));
+                a_.movImm(R9, 1);
+                a_.mov(Mem::at(R8, 32), R9);
+                a_.bind(secondL);
+                callNode(secondSlot);
+                a_.test(RDX, RDX);
+                a_.jcc(E, noneL);
+                a_.bind(hasL);
+                finishYield();
+                break;
+            }
+        }
+        a_.bind(noneL);
+        a_.movImm(RAX, 0);
+        a_.movImm(RDX, 0);
+        a_.bind(doneL);
+        helperEpilogue(frameAt);
+        slots_ = savedSlots;
+    }
+
+    void emitIterClone(const IterSpec& spec, const std::string& label) {
+        int savedSlots = slots_;
+        slots_ = 0;
+        a_.bind(label);
+        size_t frameAt = helperPrologue();
+        int srcSlot = allocSlot();
+        a_.mov(slotMem(srcSlot), RDI);
+        size_t size = 32;
+        if (spec.kind == IterSpec::Kind::Range) size = 48;
+        else if (spec.kind == IterSpec::Kind::String || spec.kind == IterSpec::Kind::Chain) size = 40;
+        a_.movImm(RDI, static_cast<uint64_t>(size));
+        a_.call("h_rt_alloc");
+        int dstSlot = allocSlot();
+        a_.mov(slotMem(dstSlot), RAX);
+        // Copy the header (next_fn / clone_fn pointers).
+        a_.mov(R8, slotMem(srcSlot));
+        a_.mov(R9, Mem::at(R8, 0));
+        a_.mov(R10, slotMem(dstSlot));
+        a_.mov(Mem::at(R10, 0), R9);
+        a_.mov(R9, Mem::at(R8, 8));
+        a_.mov(Mem::at(R10, 8), R9);
+        auto copyWords = [&](int fromOff, int count) {
+            for (int i = 0; i < count; ++i) {
+                int off = fromOff + i * 8;
+                a_.mov(R8, slotMem(srcSlot));
+                a_.mov(R9, Mem::at(R8, off));
+                a_.mov(R10, slotMem(dstSlot));
+                a_.mov(Mem::at(R10, off), R9);
+            }
+        };
+        auto cloneChildAt = [&](int off) {
+            a_.mov(R8, slotMem(srcSlot));
+            a_.mov(RDI, Mem::at(R8, off));
+            a_.mov(RAX, Mem::at(RDI, 8));
+            a_.callReg(RAX);
+            a_.mov(R10, slotMem(dstSlot));
+            a_.mov(Mem::at(R10, off), RAX);
+        };
+        switch (spec.kind) {
+            case IterSpec::Kind::Array: {
+                std::string cl = ensureCloneHelper(makeArrayType(spec.inner));
+                a_.mov(R8, slotMem(srcSlot));
+                a_.mov(RDI, Mem::at(R8, 16));
+                a_.call(cl);
+                a_.mov(R10, slotMem(dstSlot));
+                a_.mov(Mem::at(R10, 16), RAX);
+                copyWords(24, 1);
+                break;
+            }
+            case IterSpec::Kind::Range:
+                copyWords(16, 4);
+                break;
+            case IterSpec::Kind::String:
+                copyWords(16, 3);
+                break;
+            case IterSpec::Kind::Map:
+            case IterSpec::Kind::Filter:
+            case IterSpec::Kind::FilterMap:
+                cloneChildAt(16);
+                copyWords(24, 1);
+                break;
+            case IterSpec::Kind::Take:
+            case IterSpec::Kind::Skip:
+                cloneChildAt(16);
+                copyWords(24, 1);
+                break;
+            case IterSpec::Kind::Zip:
+                cloneChildAt(16);
+                cloneChildAt(24);
+                break;
+            case IterSpec::Kind::Enumerate:
+                cloneChildAt(16);
+                copyWords(24, 1);
+                break;
+            case IterSpec::Kind::Chain:
+                cloneChildAt(16);
+                cloneChildAt(24);
+                copyWords(32, 1);
+                break;
+        }
+        a_.mov(RAX, slotMem(dstSlot));
+        helperEpilogue(frameAt);
+        slots_ = savedSlots;
+    }
+
+    void emitIteratorMethod(const ExprPtr& e, const TypePtr& recvT, const std::string& name) {
+        TypePtr T = recvT->args.empty() ? nullptr : concrete(recvT->args[0]);
+        if (!T) unsupported(e->loc, "internal error: iterator without an element type");
+        requireValueType(T, e->loc, "iterator element");
+        auto need = [&](size_t n) {
+            if (e->args.size() != n) {
+                unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                        " argument(s), got " + std::to_string(e->args.size()));
+            }
+        };
+        // Snapshot/move the receiver: places are deep-cloned (value
+        // semantics), fresh iterator values are cloned too (a semantic no-op
+        // that keeps the ownership rules uniform).
+        auto evalRecvOwned = [&]() -> int {
+            int s = allocSlot();
+            evalOwnedValue(e->a, recvT);
+            a_.mov(slotMem(s), RAX);
+            return s;
+        };
+        auto evalClosureArg = [&](size_t i) -> int {
+            int s = allocSlot();
+            evalExpr(e->args[i]);
+            a_.mov(slotMem(s), RAX);
+            return s;
+        };
+        auto makeNode = [&](const IterSpec& spec, size_t bytes) -> int {
+            auto labels = ensureIterHelpers(spec);
+            return allocIterNode(bytes, labels.first, labels.second);
+        };
+        auto storeNodeField = [&](int nodeSlot, int off, int srcSlot) {
+            a_.mov(R8, slotMem(srcSlot));
+            a_.mov(R9, slotMem(nodeSlot));
+            a_.mov(Mem::at(R9, off), R8);
+        };
+
+        if (name == "next") {
+            need(0);
+            // `next` advances the receiver in place; sema requires a mutable
+            // place, so no snapshot clone is taken here.
+            int nodeSlot = allocSlot();
+            evalExpr(e->a);
+            a_.mov(slotMem(nodeSlot), RAX);
+            emitIterNextCall(nodeSlot);
+            emitOptionFromNextBits();
+            return;
+        }
+        if (name == "into_iter") {
+            need(0);
+            int nodeSlot = evalRecvOwned();
+            a_.mov(RAX, slotMem(nodeSlot));
+            return;
+        }
+        if (name == "collect") {
+            need(0);
+            int nodeSlot = evalRecvOwned();
+            int arrSlot = emitIterCollectToArraySlot(nodeSlot, T);
+            a_.mov(RAX, slotMem(arrSlot));
+            return;
+        }
+        if (name == "count") {
+            need(0);
+            int nodeSlot = evalRecvOwned();
+            int countSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(countSlot), RAX);
+            std::string loop = newLabel("it_count_loop");
+            std::string done = newLabel("it_count_done");
+            a_.bind(loop);
+            emitIterNextCall(nodeSlot);
+            a_.test(RDX, RDX);
+            a_.jcc(E, done);
+            a_.mov(RAX, slotMem(countSlot));
+            a_.addImm(RAX, 1);
+            a_.mov(slotMem(countSlot), RAX);
+            a_.jmp(loop);
+            a_.bind(done);
+            a_.mov(RAX, slotMem(countSlot));
+            return;
+        }
+        if (name == "any" || name == "all") {
+            need(1);
+            int nodeSlot = evalRecvOwned();
+            int clSlot = evalClosureArg(0);
+            int valSlot = allocSlot();
+            std::string loop = newLabel("it_any_loop");
+            std::string verdict = newLabel("it_any_verdict");
+            std::string exhausted = newLabel("it_any_done");
+            std::string done = newLabel("it_any_out");
+            a_.bind(loop);
+            emitIterNextCall(nodeSlot);
+            a_.test(RDX, RDX);
+            a_.jcc(E, exhausted);
+            a_.mov(slotMem(valSlot), RAX);
+            emitClosureCallWithArgSlots(clSlot, {T}, {valSlot}, e->loc);
+            a_.test(RAX, RAX);
+            if (name == "any") {
+                a_.jcc(NE, verdict);
+            } else {
+                a_.jcc(E, verdict);
+            }
+            a_.jmp(loop);
+            a_.bind(verdict);
+            a_.movImm(RAX, name == "any" ? 1 : 0);
+            a_.jmp(done);
+            a_.bind(exhausted);
+            a_.movImm(RAX, name == "any" ? 0 : 1);
+            a_.bind(done);
+            return;
+        }
+        if (name == "find") {
+            need(1);
+            int nodeSlot = evalRecvOwned();
+            int clSlot = evalClosureArg(0);
+            int valSlot = allocSlot();
+            std::string loop = newLabel("it_find_loop");
+            std::string found = newLabel("it_find_found");
+            std::string notFound = newLabel("it_find_none");
+            std::string done = newLabel("it_find_done");
+            a_.bind(loop);
+            emitIterNextCall(nodeSlot);
+            a_.test(RDX, RDX);
+            a_.jcc(E, notFound);
+            a_.mov(slotMem(valSlot), RAX);
+            emitClosureCallWithArgSlots(clSlot, {T}, {valSlot}, e->loc);
+            a_.test(RAX, RAX);
+            a_.jcc(NE, found);
+            a_.jmp(loop);
+            a_.bind(found);
+            a_.mov(RDI, slotMem(valSlot));
+            a_.call("h_rt_option_some");
+            a_.jmp(done);
+            a_.bind(notFound);
+            a_.call("h_rt_option_none");
+            a_.bind(done);
+            return;
+        }
+        if (name == "last") {
+            need(0);
+            int nodeSlot = evalRecvOwned();
+            int lastSlot = allocSlot();
+            int hasSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(lastSlot), RAX);
+            a_.mov(slotMem(hasSlot), RAX);
+            std::string loop = newLabel("it_last_loop");
+            std::string done = newLabel("it_last_done");
+            a_.bind(loop);
+            emitIterNextCall(nodeSlot);
+            a_.test(RDX, RDX);
+            a_.jcc(E, done);
+            a_.mov(slotMem(lastSlot), RAX);
+            a_.movImm(R8, 1);
+            a_.mov(slotMem(hasSlot), R8);
+            a_.jmp(loop);
+            a_.bind(done);
+            std::string noneL = newLabel("it_last_none");
+            std::string outL = newLabel("it_last_out");
+            a_.mov(R8, slotMem(hasSlot));
+            a_.test(R8, R8);
+            a_.jcc(E, noneL);
+            a_.mov(RDI, slotMem(lastSlot));
+            a_.call("h_rt_option_some");
+            a_.jmp(outL);
+            a_.bind(noneL);
+            a_.call("h_rt_option_none");
+            a_.bind(outL);
+            return;
+        }
+        if (name == "nth") {
+            need(1);
+            int nodeSlot = evalRecvOwned();
+            int nSlot = allocSlot();
+            evalExpr(e->args[0]);
+            a_.mov(slotMem(nSlot), RAX);
+            std::string noneL = newLabel("it_nth_none");
+            std::string loop = newLabel("it_nth_loop");
+            std::string finalL = newLabel("it_nth_final");
+            std::string doneL = newLabel("it_nth_done");
+            a_.mov(R8, slotMem(nSlot));
+            a_.cmpImm(R8, 0);
+            a_.jcc(L, noneL);
+            int iSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(iSlot), RAX);
+            a_.bind(loop);
+            a_.mov(R8, slotMem(iSlot));
+            a_.mov(R9, slotMem(nSlot));
+            a_.cmp(R8, R9);
+            a_.jcc(GE, finalL);
+            emitIterNextCall(nodeSlot);
+            a_.test(RDX, RDX);
+            a_.jcc(E, noneL);
+            a_.mov(R8, slotMem(iSlot));
+            a_.addImm(R8, 1);
+            a_.mov(slotMem(iSlot), R8);
+            a_.jmp(loop);
+            a_.bind(finalL);
+            emitIterNextCall(nodeSlot);
+            a_.test(RDX, RDX);
+            a_.jcc(E, noneL);
+            int valSlot = allocSlot();
+            a_.mov(slotMem(valSlot), RAX);
+            a_.mov(RDI, slotMem(valSlot));
+            a_.call("h_rt_option_some");
+            a_.jmp(doneL);
+            a_.bind(noneL);
+            a_.call("h_rt_option_none");
+            a_.bind(doneL);
+            return;
+        }
+        if (name == "fold" || name == "reduce") {
+            need(2);
+            TypePtr U = concrete(e->type);
+            if (!U || U->kind == TypeKind::Never) {
+                unsupported(e->loc, "iterator " + name +
+                                        "() result type is not supported by the x64 backend yet");
+            }
+            requireValueType(U, e->loc, "iterator accumulator");
+            int nodeSlot = evalRecvOwned();
+            int accSlot = allocSlot();
+            evalExpr(e->args[0]);
+            maybeCloneValue(U);
+            storeResult(accSlot, U);
+            int clSlot = evalClosureArg(1);
+            int valSlot = allocSlot();
+            std::string loop = newLabel("it_fold_loop");
+            std::string done = newLabel("it_fold_done");
+            a_.bind(loop);
+            emitIterNextCall(nodeSlot);
+            a_.test(RDX, RDX);
+            a_.jcc(E, done);
+            a_.mov(slotMem(valSlot), RAX);
+            emitClosureCallWithArgSlots(clSlot, {U, T}, {accSlot, valSlot}, e->loc);
+            storeResult(accSlot, U);
+            a_.jmp(loop);
+            a_.bind(done);
+            if (isFloatType(U)) {
+                a_.mov(R11, slotMem(accSlot));
+                a_.movqToXmm(XMM0, R11);
+            } else {
+                a_.mov(RAX, slotMem(accSlot));
+            }
+            return;
+        }
+        if (name == "map") {
+            need(1);
+            int nodeSlot = evalRecvOwned();
+            int clSlot = evalClosureArg(0);
+            TypePtr U = concrete(e->type)->args.empty() ? nullptr
+                                                        : concrete(concrete(e->type)->args[0]);
+            if (!U) unsupported(e->loc, "internal error: iterator map result type is unknown");
+            requireValueType(U, e->loc, "iterator map result");
+            IterSpec spec;
+            spec.kind = IterSpec::Kind::Map;
+            spec.elem = U;
+            spec.inner = T;
+            int node = makeNode(spec, 32);
+            storeNodeField(node, 16, nodeSlot);
+            storeNodeField(node, 24, clSlot);
+            a_.mov(RAX, slotMem(node));
+            return;
+        }
+        if (name == "filter") {
+            need(1);
+            int nodeSlot = evalRecvOwned();
+            int clSlot = evalClosureArg(0);
+            IterSpec spec;
+            spec.kind = IterSpec::Kind::Filter;
+            spec.elem = T;
+            spec.inner = T;
+            int node = makeNode(spec, 32);
+            storeNodeField(node, 16, nodeSlot);
+            storeNodeField(node, 24, clSlot);
+            a_.mov(RAX, slotMem(node));
+            return;
+        }
+        if (name == "filter_map") {
+            need(1);
+            int nodeSlot = evalRecvOwned();
+            int clSlot = evalClosureArg(0);
+            TypePtr U = concrete(e->type)->args.empty() ? nullptr
+                                                        : concrete(concrete(e->type)->args[0]);
+            if (!U) unsupported(e->loc, "internal error: iterator filter_map result type is unknown");
+            requireValueType(U, e->loc, "iterator filter_map result");
+            IterSpec spec;
+            spec.kind = IterSpec::Kind::FilterMap;
+            spec.elem = U;
+            spec.inner = T;
+            int node = makeNode(spec, 32);
+            storeNodeField(node, 16, nodeSlot);
+            storeNodeField(node, 24, clSlot);
+            a_.mov(RAX, slotMem(node));
+            return;
+        }
+        if (name == "take" || name == "skip") {
+            need(1);
+            int nodeSlot = evalRecvOwned();
+            int nSlot = allocSlot();
+            evalExpr(e->args[0]);
+            a_.mov(slotMem(nSlot), RAX);
+            IterSpec spec;
+            spec.kind = name == "take" ? IterSpec::Kind::Take : IterSpec::Kind::Skip;
+            spec.elem = T;
+            spec.inner = T;
+            int node = makeNode(spec, 32);
+            storeNodeField(node, 16, nodeSlot);
+            storeNodeField(node, 24, nSlot);
+            a_.mov(RAX, slotMem(node));
+            return;
+        }
+        if (name == "zip") {
+            need(1);
+            int leftSlot = evalRecvOwned();
+            TypePtr otherT = concrete(e->args[0]->type);
+            int rightSlot = allocSlot();
+            evalOwnedValue(e->args[0], otherT);
+            a_.mov(slotMem(rightSlot), RAX);
+            TypePtr B = otherT && otherT->kind == TypeKind::Iterator && !otherT->args.empty()
+                            ? concrete(otherT->args[0])
+                            : nullptr;
+            if (!B) unsupported(e->loc, "internal error: zip argument is not an iterator");
+            TypePtr pairT = concrete(e->type)->args.empty()
+                                ? nullptr
+                                : concrete(concrete(e->type)->args[0]);
+            if (!pairT) unsupported(e->loc, "internal error: zip result type is unknown");
+            requireValueType(pairT, e->loc, "zip result");
+            IterSpec spec;
+            spec.kind = IterSpec::Kind::Zip;
+            spec.elem = pairT;
+            spec.inner = T;
+            spec.second = B;
+            int node = makeNode(spec, 32);
+            storeNodeField(node, 16, leftSlot);
+            storeNodeField(node, 24, rightSlot);
+            a_.mov(RAX, slotMem(node));
+            return;
+        }
+        if (name == "enumerate") {
+            need(0);
+            int childSlot = evalRecvOwned();
+            TypePtr elemT = concrete(e->type)->args.empty()
+                                ? nullptr
+                                : concrete(concrete(e->type)->args[0]);
+            if (!elemT) unsupported(e->loc, "internal error: enumerate result type is unknown");
+            requireValueType(elemT, e->loc, "enumerate result");
+            IterSpec spec;
+            spec.kind = IterSpec::Kind::Enumerate;
+            spec.elem = elemT;
+            spec.inner = T;
+            int node = makeNode(spec, 32);
+            storeNodeField(node, 16, childSlot);
+            a_.mov(R8, slotMem(node));
+            a_.movImm(R9, 0);
+            a_.mov(Mem::at(R8, 24), R9);
+            a_.mov(RAX, slotMem(node));
+            return;
+        }
+        if (name == "chain") {
+            need(1);
+            int firstSlot = evalRecvOwned();
+            TypePtr otherT = concrete(e->args[0]->type);
+            int secondSlot = allocSlot();
+            evalOwnedValue(e->args[0], otherT);
+            a_.mov(slotMem(secondSlot), RAX);
+            IterSpec spec;
+            spec.kind = IterSpec::Kind::Chain;
+            spec.elem = T;
+            spec.inner = T;
+            int node = makeNode(spec, 40);
+            storeNodeField(node, 16, firstSlot);
+            storeNodeField(node, 24, secondSlot);
+            a_.mov(R8, slotMem(node));
+            a_.movImm(R9, 0);
+            a_.mov(Mem::at(R8, 32), R9);
+            a_.mov(RAX, slotMem(node));
+            return;
+        }
+        if (name == "rev") {
+            need(0);
+            // `rev()` materializes the (finite) iterator into a fresh array
+            // and returns an array iterator over the reversed elements.
+            int nodeSlot = evalRecvOwned();
+            int arrSlot = emitIterCollectToArraySlot(nodeSlot, T);
+            emitReverseArraySlot(arrSlot, T);
+            int node = emitMakeArrayIterNode(T, arrSlot);
+            a_.mov(RAX, slotMem(node));
+            return;
+        }
+        unsupported(e->loc, "Iterator method '" + name + "' is not supported by the x64 backend yet");
     }
 
     void evalMethodCall(const ExprPtr& e) {
@@ -3830,12 +4929,15 @@ struct X64Codegen::Impl {
             return;
         }
         if (rt->kind == TypeKind::Iterator) {
-            unsupported(e->loc, "iterator method '" + name + "' on '" + typeToString(rt) +
-                                    "' is not supported by the x64 backend yet");
+            emitIteratorMethod(e, rt, name);
+            return;
         }
         if (rt->kind == TypeKind::Range) {
-            unsupported(e->loc, "Range method '" + name +
-                                    "' (iterator protocol) is not supported by the x64 backend yet");
+            if (name == "iter" || name == "into_iter") {
+                emitRangeIter(e);
+                return;
+            }
+            unsupported(e->loc, "Range has no method '" + name + "'");
         }
         if (e->method_kind == MethodKind::Inherent) {
             if (e->method_impl < 0 || e->method_impl >= static_cast<int>(sem_.impls.size())) {
@@ -3880,19 +4982,24 @@ struct X64Codegen::Impl {
             }
             int mIdx = static_cast<int>(mit->second);
             MethodInfo& mi = impl->methods[mIdx];
-            if (!mi.method_type_params.empty()) {
-                unsupported(e->loc,
-                            "generic trait methods are not supported by the x64 backend yet");
+            // Static dispatch with monomorphization keyed by the impl's type
+            // arguments followed by the method's own type arguments (mirrors
+            // ARM64's generic trait method support).
+            std::vector<TypePtr> typeArgs = implArgs;
+            if (e->method_type_args.size() != mi.method_type_params.size()) {
+                unsupported(e->loc, "internal error: trait method '" + name +
+                                        "' type arguments do not match its declaration");
             }
+            for (auto& a : e->method_type_args) typeArgs.push_back(concrete(a));
             std::unordered_map<long long, TypePtr> msub;
-            for (size_t i = 0; i < implArgs.size(); ++i) {
-                msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = implArgs[i];
+            for (size_t i = 0; i < typeArgs.size(); ++i) {
+                msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = typeArgs[i];
             }
             std::vector<TypePtr> paramTypes;
             for (auto& pt : mi.decl->resolved_params) {
                 paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
             }
-            std::string label = ensureMethod(impl, mIdx, implArgs);
+            std::string label = ensureMethod(impl, mIdx, typeArgs);
             emitCallWithReceiver(label, paramTypes, e->a, e->args, e->loc);
             return;
         }
@@ -4098,6 +5205,15 @@ struct X64Codegen::Impl {
                 evalExpr(e->a);
                 a_.mov(RDI, RAX);
                 a_.call("h_rt_str_parse_float");
+                return;
+            }
+            if (name == "iter" || name == "into_iter") {
+                need(0);
+                int strSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(strSlot), RAX);
+                int node = emitMakeStringIterNode(strSlot);
+                a_.mov(RAX, slotMem(node));
                 return;
             }
             unsupported(e->loc, "String method '" + name + "' is not supported by the x64 backend yet");
@@ -4707,6 +5823,16 @@ struct X64Codegen::Impl {
                 a_.jmp(loop);
                 a_.bind(done);
                 a_.mov(RAX, slotMem(accSlot));
+                return;
+            }
+            if (name == "iter" || name == "into_iter") {
+                need(0);
+                requireValueType(et, e->loc, "array element");
+                int arrSlot = allocSlot();
+                evalOwnedValue(e->a, rt);  // snapshot the array (value semantics)
+                a_.mov(slotMem(arrSlot), RAX);
+                int node = emitMakeArrayIterNode(et, arrSlot);
+                a_.mov(RAX, slotMem(node));
                 return;
             }
             if (name == "map" || name == "filter" || name == "reduce" || name == "any" ||
@@ -5948,6 +7074,38 @@ struct X64Codegen::Impl {
             popScope();
             return;
         }
+        if (it->kind == TypeKind::Iterator) {
+            // The iterable is evaluated once into a loop-local iterator value
+            // (deep-cloned for places, so iterating a variable snapshots it)
+            // and each iteration calls the node's next_fn. `break`/`continue`
+            // jump to the same labels as the other for forms.
+            TypePtr elemT = s->iter_type ? concrete(s->iter_type) : nullptr;
+            if (!elemT) unsupported(s->loc, "for loop element type is unknown");
+            requireValueType(elemT, s->loc, "for-loop element");
+            evalOwnedValue(s->iter_expr, it);
+            int iterSlot = allocSlot();
+            a_.mov(slotMem(iterSlot), RAX);
+            int varSlot = allocSlot();
+            pushScope();
+            declareLocal(s->iter_name, varSlot, elemT);
+            std::string head = newLabel("forit_head");
+            std::string inc = newLabel("forit_inc");
+            std::string end = newLabel("forit_end");
+            a_.bind(head);
+            emitIterNextCall(iterSlot);
+            a_.test(RDX, RDX);
+            a_.jcc(E, end);
+            a_.mov(slotMem(varSlot), RAX);
+            loops_.push_back(LoopCtx{end, inc});
+            genBlock(s->block);
+            loops_.pop_back();
+            a_.bind(inc);
+            a_.jmp(head);
+            a_.bind(end);
+            a_.movImm(RAX, 0);
+            popScope();
+            return;
+        }
         unsupported(s->loc, "for loops over type '" + typeToString(it) +
                                 "' are not supported by the x64 backend yet");
     }
@@ -6066,6 +7224,17 @@ struct X64Codegen::Impl {
         if (t->kind == TypeKind::Dyn) {
             ensureDynHelpers();
             a_.jmp("h_dyn_clone");
+            return;
+        }
+        if (t->kind == TypeKind::Iterator) {
+            // Iterator<T> values are heap state-machine nodes whose header
+            // stores a specialized clone function (node[8]); cloning deep-
+            // copies the node, its child iterators and any array it owns
+            // (closures are immutable and shared). Copying an iterator value
+            // therefore never shares mutable state.
+            a_.mov(RAX, Mem::at(RDI, 8));
+            a_.callReg(RAX);
+            a_.ret();
             return;
         }
         int savedSlots = slots_;
@@ -7004,6 +8173,15 @@ struct X64Codegen::Impl {
             a_.ret();
             return;
         }
+        if (t->kind != TypeKind::Array && t->kind != TypeKind::Struct &&
+            t->kind != TypeKind::Enum && t->kind != TypeKind::Map &&
+            t->kind != TypeKind::Box) {
+            // Same diagnostic as the ARM64 backend for values that can reach
+            // an aggregate formatter but have no printable representation
+            // (e.g. an Iterator/Channel field inside a struct or array, which
+            // sema's top-level printability check does not recurse into).
+            unsupported(SourceLoc{}, "cannot format a value of type '" + typeToString(t) + "'");
+        }
         int savedSlots = slots_;
         slots_ = 0;
         size_t frameAt = helperPrologue();
@@ -7736,21 +8914,6 @@ struct X64Codegen::Impl {
         const bool windows = target_ == X64Target::Windows;
         if (testMode && windows) {
             unsupported(SourceLoc{}, "test mode is not supported by the x86_64-windows target yet");
-        }
-        // Associated types and generic trait methods are ARM64-only language
-        // features for now; reject them up front with a clear diagnostic
-        // instead of failing on an unhandled type/kind later.
-        for (auto& tp : prog_.traits) {
-            if (!tp->assoc_types.empty()) {
-                unsupported(tp->loc,
-                            "associated types in traits are not supported by the x64 backend yet");
-            }
-            for (auto& mp : tp->methods) {
-                if (!mp->type_params.empty()) {
-                    unsupported(mp->loc,
-                                "generic trait methods are not supported by the x64 backend yet");
-                }
-            }
         }
         // FFI mode is chosen solely by the presence of extern "C" declarations.
         // Programs without externs keep the exact static ELF path (buildElf at
