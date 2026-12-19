@@ -19,8 +19,11 @@
 > 标准 PE `CheckSum`，并自动生成只读 `.rsrc`（`RT_VERSION` 版本资源 + `RT_MANIFEST`
 > 应用清单），使输出看起来像正常 Windows 应用、降低 AV/HIPS 启发式误报。两项都可用
 > `Options::computeChecksum` / `Options::addDefaultResources` 关闭。本分支未改 `src/x64*`；
-> 合并到含 W0 的主线后 `x64::Asm::buildPe64` 会自动沿用默认值（见 §3.4、§5）。自测更新为
-> 10 个夹具、1082 项 C++ 检查、3802 项 Python 检查。
+> 为集成验证已合并含 W0 的 `main`，`x64::Asm::buildPe64` 使用默认 `pe64::Options` 自动沿用
+> 默认值（见 §3.4、§5）。自测更新为 10 个夹具、1082 项 C++ 检查、3802 项 Python 检查；
+> 本地 `./build/hydrogen build --target=x86_64-windows` 生成的 host hello/panic 已确认含
+> `.rsrc` 与 CheckSum（`tests/tools/x64_pe_test.cpp`、`tests/windows/run_windows_tests.py`
+> 的节数/头大小/SizeOfInitializedData 断言需在主线同步更新）。
 
 ## 1. 范围与结论
 
@@ -446,6 +449,24 @@ Windows 版本兼容性矩阵、SmartScreen/签名、`file` 以外的第三方�
 CheckSum/`.rsrc`/清单已在 Linux 上用 Python 独立解析与 `file` 验证，但尚未在真实 Windows
 加载器上复测（`pe64_run_smoke` 使用默认 `Builder`，重新构建后会带 `.rsrc` 与 CheckSum，需在
 合并 W0 分支后由 lead 统一在 `win` 主机（含 `F:\H` 白名单）复测）。
+
+**合并 W0 后的本地集成检查（2026-12-19，Linux 主机，未在 Windows 执行）**：
+`make clean && make -j4` 成功；`python3 tests/run_tests.py` 380/0；
+`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过；
+`./build/hydrogen fmt --check --quiet` 通过；`make test-pe64` 1082/3802/10 夹具通过；
+`python3 tests/x64/run_x64_tests.py` 130/0；`remote_run_selftest.py` 本地 20/0。
+用 `./build/hydrogen build tests/windows/{hello,panic}.hy --target=x86_64-windows` 生成的
+host 映像（各 34304 字节）经独立 Python 解析器验证：节为 `.text`(0x1000)/`.data`(0x8000)/
+`.idata`(0x9000)/`.rsrc`(0xa000, VirtualSize 0x853, raw 0xA00)，`SizeOfHeaders=0x400`、
+`SizeOfImage=0xB000`、`SizeOfInitializedData=0x1200`；`DataDirectory[2]={0xA000,0x853}`；
+`CheckSum` 字段与独立重算一致（hello 0xCE68、panic 0x18292）；`.rsrc` 内
+`VS_VERSION_INFO`（1.0.0.0、公司/产品/文件描述、Translation 0x0409/1200、CodePage 1200）
+与 `RT_MANIFEST`（UTF-8、asInvoker/uiAccess=false、Windows 7/8/8.1/10-11 supportedOS、
+dpiAware/longPathAware=true、CodePage 65001）结构完整；导入 KERNEL32
+`{ExitProcess, WriteFile, GetStdHandle, VirtualAlloc}` 与入口 `h_entry` 保持正确。
+9 个 `tests/windows/*.hy` 夹具统一为 4 节布局（`pure` 的 code/data 更大），因此
+`tests/windows/run_windows_tests.py` 的 9×3 项断言与 `tests/tools/x64_pe_test.cpp` 的
+"minimal: only .text" 断言（共 28 项失败，其余 112 项本地检查通过）需按 §6 说明更新。
 
 ## 6. 限制与后续步骤
 
