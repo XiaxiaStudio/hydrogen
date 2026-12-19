@@ -137,10 +137,28 @@ struct X64Codegen::Impl {
     std::vector<std::pair<std::string, TypePtr>> cmpQueue_;
     std::unordered_map<std::string, std::string> constGlobals_;
     int nextHelperId_ = 0;
+    // Hidden frame slot holding the current closure's environment pointer
+    // (R10 at entry); -1 in ordinary functions.
+    int envSlot_ = -1;
+
+    // A lambda body is emitted after the enclosing function: the closure
+    // creation code runs inline, the body is queued here (in the same spirit
+    // as the ARM64 backend's deferred lambda work queue).
+    struct LambdaTask {
+        ExprPtr lambda;
+        std::string label;
+        std::vector<std::string> capNames;
+        std::vector<TypePtr> capTypes;
+        std::vector<TypePtr> paramTypes;
+        TypePtr retType;
+    };
+    std::vector<LambdaTask> lambdaQueue_;
 
     struct VarLoc {
         int slot = -1;
         TypePtr type;
+        bool isEnv = false;  // captured by-value environment slot (read-only)
+        int envIndex = -1;
     };
     struct PatternBinding {
         std::string name;
@@ -234,6 +252,22 @@ struct X64Codegen::Impl {
                                            t->edef->name + "')",
                                        depth + 1);
                     }
+                }
+                return;
+            }
+            case TypeKind::Function: {
+                // Function values are closure pointers (see docs §12): a
+                // pointer to [fn_ptr, capture_0, ...].  Parameter and return
+                // types must themselves be value types.
+                for (size_t i = 0; i < t->args.size(); ++i) {
+                    checkValueType(t->args[i], loc,
+                                   what + " (parameter " + std::to_string(i + 1) +
+                                       " of function type)",
+                                   depth + 1);
+                }
+                if (t->ret) {
+                    checkValueType(t->ret, loc, what + " (return type of function type)",
+                                   depth + 1);
                 }
                 return;
             }
@@ -333,6 +367,12 @@ struct X64Codegen::Impl {
                 for (auto& a : t->args) k += typeKey(a) + ",";
                 return k + ">";
             }
+            case TypeKind::Function: {
+                std::string k = "F(";
+                for (auto& a : t->args) k += typeKey(a) + ",";
+                k += ")->" + typeKey(t->ret);
+                return k;
+            }
             default:
                 return "x" + std::to_string(static_cast<int>(t->kind));
         }
@@ -423,6 +463,19 @@ struct X64Codegen::Impl {
     void declareLocal(const std::string& name, int slot, const TypePtr& t) {
         if (scopes_.empty()) pushScope();
         scopes_.back()[name] = VarLoc{slot, concrete(t)};
+    }
+
+    // Captured variables are read-only views into the closure environment
+    // block (R10 at entry, saved in envSlot_).  envIndex is the capture's
+    // position in the environment (offset envIndex * 8 from the env pointer).
+    void declareEnv(const std::string& name, int envIndex, const TypePtr& t) {
+        if (scopes_.empty()) pushScope();
+        VarLoc v;
+        v.slot = -1;
+        v.type = concrete(t);
+        v.isEnv = true;
+        v.envIndex = envIndex;
+        scopes_.back()[name] = v;
     }
 
     const VarLoc* lookupVar(const std::string& name) const {
@@ -655,7 +708,8 @@ struct X64Codegen::Impl {
                 evalStructInit(e);
                 return;
             case Expr::Kind::Lambda:
-                unsupported(e->loc, "closures/lambdas are not supported by the x64 backend yet");
+                evalLambda(e);
+                return;
             case Expr::Kind::Match:
                 evalMatch(e);
                 return;
@@ -673,6 +727,17 @@ struct X64Codegen::Impl {
                 const VarLoc* v = lookupVar(name);
                 if (!v) {
                     unsupported(e->loc, "internal error: unknown local variable '" + name + "'");
+                }
+                if (v->isEnv) {
+                    // Captured by value: read the environment slot.
+                    if (envSlot_ < 0) {
+                        unsupported(e->loc, "internal error: captured variable '" + name +
+                                                "' outside a closure");
+                    }
+                    a_.mov(R8, slotMem(envSlot_));
+                    a_.mov(RAX, Mem::at(R8, static_cast<int32_t>(8 * v->envIndex)));
+                    if (isFloatType(v->type)) a_.movqToXmm(XMM0, RAX);
+                    return;
                 }
                 if (isFloatType(v->type)) {
                     a_.mov(R11, slotMem(v->slot));
@@ -731,6 +796,32 @@ struct X64Codegen::Impl {
                 return;
             }
             case RefKind::Function:
+            {
+                // Named function used as a value: wrap its code address in an
+                // 8-byte closure block [fn_ptr] (no captures).  Indirect calls
+                // pass R10 = block + 8, which the named function ignores.
+                auto it = sem_.functions.find(name);
+                if (it == sem_.functions.end()) {
+                    unsupported(e->loc, "internal error: unknown function '" + name + "'");
+                }
+                FnDecl* fn = it->second;
+                if (fn->is_extern) {
+                    unsupported(e->loc, "extern \"C\" function '" + name +
+                                            "' as a value is not supported by the x64 backend yet");
+                }
+                if (fn->type_param_count != 0 || !e->ref_type_args.empty()) {
+                    unsupported(e->loc, "generic function '" + name +
+                                            "' as a value is not supported by the x64 backend yet");
+                }
+                if (fn->is_method || fn->is_self_method) {
+                    unsupported(e->loc, "methods are not supported by the x64 backend yet");
+                }
+                a_.movImm(RDI, 8);
+                a_.call("h_rt_alloc");
+                a_.movAbs(RCX, funcLabel(fn));
+                a_.mov(Mem::at(RAX, 0), RCX);
+                return;
+            }
             case RefKind::BuiltinFunc:
                 unsupported(e->loc, "using function '" + name +
                                         "' as a value (function values/closures) is not supported by the "
@@ -1056,6 +1147,10 @@ struct X64Codegen::Impl {
             std::string name = target->ref_name.empty() ? target->str_value : target->ref_name;
             const VarLoc* v = lookupVar(name);
             if (!v) unsupported(target->loc, "assignment to unknown variable '" + name + "'");
+            if (v->isEnv) {
+                unsupported(target->loc, "cannot assign to '" + name +
+                                             "': it is captured by value in a closure");
+            }
             a_.lea(RAX, slotMem(v->slot));
             return;
         }
@@ -1115,6 +1210,10 @@ struct X64Codegen::Impl {
             std::string name = target->ref_name.empty() ? target->str_value : target->ref_name;
             const VarLoc* v = lookupVar(name);
             if (!v) unsupported(e->loc, "assignment to unknown variable '" + name + "'");
+            if (v->isEnv) {
+                unsupported(e->loc, "cannot assign to '" + name +
+                                        "': it is captured by value in a closure");
+            }
             requireValueType(tt, e->loc, "variable '" + name + "'");
             if (op == "=") {
                 evalExpr(e->b);
@@ -1747,6 +1846,172 @@ struct X64Codegen::Impl {
         if (n > 0) a_.addImm(RSP, stageBytes);
     }
 
+    // True when any argument expression has type Never (it diverges).
+    bool anyArgNever(const std::vector<ExprPtr>& args) const {
+        for (auto& a : args) {
+            TypePtr t = concrete(a ? a->type : nullptr);
+            if (t && t->kind == TypeKind::Never) return true;
+        }
+        return false;
+    }
+
+    // Emit a call through the closure pointer stored in frame slot clSlot.
+    // paramTypes[i] corresponds to argSlots[i] (raw 8-byte frame slots, Float
+    // bit patterns included).  Follows the x64 ABI: arguments are staged in
+    // 16-byte slots at [RSP + 16*(n-1-i)] and the first 6 integer / 8 Float
+    // arguments are loaded into registers; the closure environment pointer
+    // (closure + 8) is passed in R10 and the code pointer is called via RAX.
+    void emitClosureCallWithArgSlots(int clSlot, const std::vector<TypePtr>& paramTypes,
+                                     const std::vector<int>& argSlots, const SourceLoc& loc) {
+        if (paramTypes.size() != argSlots.size()) {
+            unsupported(loc, "argument count mismatch");
+        }
+        size_t n = paramTypes.size();
+        if (n > 0x00FFFFFFu) unsupported(loc, "too many arguments for the x64 backend");
+        int32_t stageBytes = static_cast<int32_t>(16 * n);
+        if (n > 0) a_.subImm(RSP, stageBytes);
+        for (size_t i = 0; i < n; ++i) {
+            TypePtr pt = concrete(paramTypes[i]);
+            requireValueType(pt, loc, "closure argument");
+            a_.mov(RAX, slotMem(argSlots[i]));
+            // H value semantics: aggregate arguments are passed by value.
+            maybeCloneValue(pt);
+            if (!pt || pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never) {
+                a_.movImm(RAX, 0);
+            }
+            int32_t off = static_cast<int32_t>(16 * (n - 1 - i));
+            a_.mov(Mem::at(RSP, off), RAX);
+        }
+        int xi = 0;
+        int di = 0;
+        for (size_t i = 0; i < n; ++i) {
+            TypePtr pt = concrete(paramTypes[i]);
+            int32_t off = static_cast<int32_t>(16 * (n - 1 - i));
+            if (pt && pt->kind == TypeKind::Float) {
+                if (di < kFloatArgRegCount) {
+                    a_.movsd(static_cast<int>(XMM0) + di, Mem::at(RSP, off));
+                }
+                ++di;
+            } else {
+                if (xi < kIntArgRegCount) a_.mov(kIntArgRegs[xi], Mem::at(RSP, off));
+                ++xi;
+            }
+        }
+        a_.mov(R11, slotMem(clSlot));
+        a_.mov(RAX, Mem::at(R11, 0));  // fn_ptr
+        a_.lea(R10, Mem::at(R11, 8));  // env_ptr = closure + 8
+        a_.callReg(RAX);
+        if (n > 0) a_.addImm(RSP, stageBytes);
+    }
+
+    // Call a closure/function value expression.  The callee is evaluated
+    // first, then the arguments left-to-right; each argument is evaluated
+    // once into a frame slot and cloned at the call boundary if it is an
+    // aggregate (mirroring direct calls).
+    void evalClosureCall(const ExprPtr& callee, const std::vector<ExprPtr>& args,
+                         const TypePtr& fnType, const SourceLoc& loc) {
+        TypePtr ft = concrete(fnType);
+        if (!ft || ft->kind != TypeKind::Function) {
+            unsupported(loc, "call target is not a function value");
+        }
+        if (anyArgNever(args)) {
+            if (callee && callee->kind != Expr::Kind::Ident) evalExpr(callee);
+            for (auto& a : args) evalExpr(a);
+            a_.movImm(RAX, 0);
+            return;
+        }
+        if (ft->args.size() != args.size()) {
+            unsupported(loc, "argument count mismatch");
+        }
+        int clSlot = allocSlot();
+        evalExpr(callee);
+        a_.mov(slotMem(clSlot), RAX);
+        std::vector<int> argSlots;
+        argSlots.reserve(args.size());
+        for (size_t i = 0; i < args.size(); ++i) {
+            TypePtr pt = concrete(ft->args[i]);
+            requireValueType(pt, args[i] ? args[i]->loc : loc, "argument");
+            evalExpr(args[i]);
+            int s = allocSlot();
+            storeResult(s, pt);
+            argSlots.push_back(s);
+        }
+        emitClosureCallWithArgSlots(clSlot, ft->args, argSlots, loc);
+        TypePtr rt = concrete(ft->ret);
+        if (!rt || rt->kind == TypeKind::Unit || rt->kind == TypeKind::Never) {
+            a_.movImm(RAX, 0);
+        }
+    }
+
+    // Build a closure value for a lambda expression: allocate
+    // [fn_ptr, capture_0, ..., capture_{k-1}], deep-cloning aggregate
+    // captures (captures are read-only by value), and queue the body for
+    // emission after the enclosing function.
+    void evalLambda(const ExprPtr& e) {
+        TypePtr fnT = concrete(e->type);
+        if (!fnT || fnT->kind != TypeKind::Function) {
+            unsupported(e->loc, "internal error: lambda without function type");
+        }
+        TypePtr retT = concrete(e->lambda_ret_type);
+        std::vector<TypePtr> ptypes;
+        for (auto& pt : e->lambda_param_types) ptypes.push_back(concrete(pt));
+        if (ptypes.size() != e->lambda_params.size()) {
+            unsupported(e->loc, "internal error: lambda parameter count mismatch");
+        }
+        requireValueType(retT, e->loc, "lambda return type");
+        for (size_t i = 0; i < ptypes.size(); ++i) {
+            requireValueType(ptypes[i], e->lambda_params[i].loc, "lambda parameter");
+        }
+        std::vector<std::string> capNames;
+        std::vector<TypePtr> capTypes;
+        std::vector<const VarLoc*> capLocs;
+        for (const std::string& nm : e->lambda_captures) {
+            const VarLoc* v = lookupVar(nm);
+            if (!v) continue;  // own parameter/local of this lambda or nested-only binding
+            capNames.push_back(nm);
+            capTypes.push_back(concrete(v->type));
+            capLocs.push_back(v);
+        }
+        size_t ncap = capNames.size();
+        if (ncap > 0x0FFFFFFFFFFFFFFFULL) {
+            unsupported(e->loc, "lambda captures too many variables for the x64 backend");
+        }
+        a_.movImm(RDI, static_cast<uint64_t>(8 + 8 * ncap));
+        a_.call("h_rt_alloc");
+        int clSlot = allocSlot();
+        a_.mov(slotMem(clSlot), RAX);
+        std::string lbl = newLabel("lambda");
+        a_.mov(R11, slotMem(clSlot));
+        a_.movAbs(RCX, lbl);
+        a_.mov(Mem::at(R11, 0), RCX);  // fn_ptr
+        for (size_t i = 0; i < ncap; ++i) {
+            const VarLoc* v = capLocs[i];
+            TypePtr ct = capTypes[i];
+            if (v->isEnv) {
+                if (envSlot_ < 0) {
+                    unsupported(e->loc, "internal error: nested capture outside a closure");
+                }
+                a_.mov(R8, slotMem(envSlot_));
+                a_.mov(RAX, Mem::at(R8, static_cast<int32_t>(8 * v->envIndex)));
+            } else {
+                a_.mov(RAX, slotMem(v->slot));
+            }
+            // Capture by value: aggregates are deep-cloned at creation time.
+            maybeCloneValue(ct);
+            a_.mov(R11, slotMem(clSlot));
+            a_.mov(Mem::at(R11, static_cast<int32_t>(8 + 8 * i)), RAX);
+        }
+        a_.mov(RAX, slotMem(clSlot));
+        LambdaTask task;
+        task.lambda = e;
+        task.label = lbl;
+        task.capNames = std::move(capNames);
+        task.capTypes = std::move(capTypes);
+        task.paramTypes = std::move(ptypes);
+        task.retType = retT;
+        lambdaQueue_.push_back(std::move(task));
+    }
+
     void evalCall(const ExprPtr& e) {
         ExprPtr callee = e->a;
         if (!callee) unsupported(e->loc, "internal error: call without callee");
@@ -1795,14 +2060,32 @@ struct X64Codegen::Impl {
             if (callee->ref_kind == RefKind::StaticMethod) {
                 unsupported(e->loc, "static methods are not supported by the x64 backend yet");
             }
-            unsupported(e->loc, "this call form is not supported by the x64 backend yet");
+            // Local/Const/None: a call through a function-typed value.
+            evalClosureCall(callee, e->args, callee->type, e->loc);
+            return;
         }
-        unsupported(e->loc, "calling function values/closures is not supported by the x64 backend yet");
+        // Any other callee expression evaluates to a closure/function value.
+        evalClosureCall(callee, e->args, callee->type, e->loc);
     }
 
-    // Built-in Option/Result methods that do not need function values:
-    // is_some/is_none/is_ok/is_err, unwrap/unwrap_err, unwrap_or, expect.
-    // map/and_then/map_err take closures and remain unsupported.
+    // Build an Option/Result value: 16-byte block [0]=tag (0 Some/Ok,
+    // 1 None/Err), [8]=payload bits (0 when payloadSlot < 0).
+    void emitMakeTagged(int tag, int payloadSlot) {
+        a_.movImm(RDI, 16);
+        a_.call("h_rt_alloc");
+        a_.movImm(R8, tag);
+        a_.mov(Mem::at(RAX, 0), R8);
+        if (payloadSlot >= 0) {
+            a_.mov(R9, slotMem(payloadSlot));
+        } else {
+            a_.movImm(R9, 0);
+        }
+        a_.mov(Mem::at(RAX, 8), R9);
+    }
+
+    // Built-in Option/Result methods: is_some/is_none/is_ok/is_err,
+    // unwrap/unwrap_err, unwrap_or, expect, and the closure-taking
+    // map/and_then/map_err (Option: map, and_then; Result: map, map_err).
     void emitOptionResultMethod(const ExprPtr& e, const TypePtr& rt, const std::string& name) {
         bool isResult = (rt->edef == sem_.result_def);
         auto need = [&](size_t n) {
@@ -1907,8 +2190,319 @@ struct X64Codegen::Impl {
             if (isFloatType(T)) a_.movqToXmm(XMM0, RAX);
             return;
         }
+        if (name == "map" || name == "and_then" || name == "map_err") {
+            need(1);
+            bool isErrMap = (name == "map_err");
+            if (isErrMap && !isResult) {
+                unsupported(e->loc, "map_err() is only available on Result");
+            }
+            if (name == "and_then" && isResult) {
+                unsupported(e->loc, "and_then() is only available on Option");
+            }
+            TypePtr resultEnum = concrete(e->type);
+            if (!resultEnum || resultEnum->kind != TypeKind::Enum || !resultEnum->edef ||
+                (isResult ? resultEnum->edef != sem_.result_def
+                          : resultEnum->edef != sem_.option_def)) {
+                unsupported(e->loc, "method '" + name +
+                                        "' result type is not supported by the x64 backend yet");
+            }
+            TypePtr ft = concrete(e->args[0] ? e->args[0]->type : nullptr);
+            if (!ft || ft->kind != TypeKind::Function) {
+                unsupported(e->loc, "method '" + name + "' expects a function value");
+            }
+            TypePtr srcPayload = isErrMap ? ErrT : T;
+            TypePtr dstPayload;
+            if (name != "and_then") {
+                if (resultEnum->args.empty() || (isErrMap && resultEnum->args.size() < 2)) {
+                    unsupported(e->loc, "internal error: Option/Result type is missing type arguments");
+                }
+                dstPayload = isErrMap ? concrete(resultEnum->args[1])
+                                      : concrete(resultEnum->args[0]);
+            }
+            requireValueType(srcPayload, e->loc, "closure argument");
+            if (dstPayload) requireValueType(dstPayload, e->loc, "closure result");
+            int ptrSlot = allocSlot();
+            evalExpr(e->a);
+            a_.mov(slotMem(ptrSlot), RAX);
+            int clSlot = allocSlot();
+            evalExpr(e->args[0]);
+            a_.mov(slotMem(clSlot), RAX);
+            std::string firstL = newLabel("optmap_first");
+            std::string doneL = newLabel("optmap_done");
+            a_.mov(R8, slotMem(ptrSlot));
+            a_.mov(RAX, Mem::at(R8, 0));
+            a_.test(RAX, RAX);
+            a_.jcc(E, firstL);
+            // tag 1: None (Option) / Err (Result)
+            if (name == "and_then") {
+                emitMakeTagged(1, -1);
+            } else if (isErrMap) {
+                // map_err on Err: call f(payload E), build Err(result)
+                int eSlot = allocSlot();
+                a_.mov(R8, slotMem(ptrSlot));
+                a_.mov(RAX, Mem::at(R8, 8));
+                a_.mov(slotMem(eSlot), RAX);
+                emitClosureCallWithArgSlots(clSlot, {srcPayload}, {eSlot}, e->loc);
+                int resSlot = allocSlot();
+                storeResult(resSlot, dstPayload);
+                emitMakeTagged(1, resSlot);
+            } else if (isResult) {
+                // Result.map on Err: propagate the cloned error payload.
+                int eSlot = allocSlot();
+                a_.mov(R8, slotMem(ptrSlot));
+                a_.mov(RAX, Mem::at(R8, 8));
+                maybeCloneValue(ErrT);
+                a_.mov(slotMem(eSlot), RAX);
+                emitMakeTagged(1, eSlot);
+            } else {
+                // Option.map on None.
+                emitMakeTagged(1, -1);
+            }
+            a_.jmp(doneL);
+            a_.bind(firstL);
+            // tag 0: Some (Option) / Ok (Result)
+            if (name == "and_then") {
+                // f(payload) already returns an Option<U>; pass it through.
+                int tSlot = allocSlot();
+                a_.mov(R8, slotMem(ptrSlot));
+                a_.mov(RAX, Mem::at(R8, 8));
+                a_.mov(slotMem(tSlot), RAX);
+                emitClosureCallWithArgSlots(clSlot, {srcPayload}, {tSlot}, e->loc);
+            } else if (isErrMap) {
+                // map_err on Ok: propagate the cloned Ok payload.
+                int tSlot = allocSlot();
+                a_.mov(R8, slotMem(ptrSlot));
+                a_.mov(RAX, Mem::at(R8, 8));
+                maybeCloneValue(T);
+                a_.mov(slotMem(tSlot), RAX);
+                emitMakeTagged(0, tSlot);
+            } else {
+                int srcSlot = allocSlot();
+                a_.mov(R8, slotMem(ptrSlot));
+                a_.mov(RAX, Mem::at(R8, 8));
+                a_.mov(slotMem(srcSlot), RAX);
+                emitClosureCallWithArgSlots(clSlot, {srcPayload}, {srcSlot}, e->loc);
+                int resSlot = allocSlot();
+                storeResult(resSlot, dstPayload);
+                emitMakeTagged(0, resSlot);
+            }
+            a_.bind(doneL);
+            return;
+        }
         unsupported(e->loc, "method '" + name +
                                 "' on Option/Result is not supported by the x64 backend yet");
+    }
+
+    // Array higher-order methods: map/filter/reduce/any/all/find.  The array
+    // expression is evaluated once and its length snapshotted (like the ARM64
+    // backend); the closure is evaluated once after the receiver; elements are
+    // passed by value (aggregates cloned at the call boundary).  filter/find
+    // clone retained elements into the result; reduce starts from an owned
+    // copy of its initial accumulator.
+    void emitArrayHof(const ExprPtr& e, const TypePtr& recvT, const std::string& name) {
+        TypePtr T = concrete(recvT->args.empty() ? nullptr : recvT->args[0]);
+        TypePtr resultT = concrete(e->type);
+        if (!T) unsupported(e->loc, "internal error: array element type is unknown");
+        requireValueType(T, e->loc, "array element");
+        auto need = [&](size_t n) {
+            if (e->args.size() != n) {
+                unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                        " argument(s), got " + std::to_string(e->args.size()));
+            }
+        };
+        int arrSlot = allocSlot();
+        evalExpr(e->a);
+        a_.mov(slotMem(arrSlot), RAX);
+        int lenSlot = allocSlot();
+        a_.mov(R8, slotMem(arrSlot));
+        a_.mov(R9, Mem::at(R8, 0));
+        a_.mov(slotMem(lenSlot), R9);
+        int idxSlot = allocSlot();
+        a_.movImm(RAX, 0);
+        a_.mov(slotMem(idxSlot), RAX);
+        int eSlot = allocSlot();
+        int clSlot = allocSlot();
+        auto loadElem = [&]() {
+            a_.mov(R8, slotMem(arrSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(RAX, Mem::indexed(R8, R10, 8, 16));
+            a_.mov(slotMem(eSlot), RAX);
+        };
+        auto nextIter = [&]() {
+            a_.mov(R9, slotMem(idxSlot));
+            a_.inc(R9);
+            a_.mov(slotMem(idxSlot), R9);
+        };
+        if (name == "map") {
+            need(1);
+            if (!resultT || resultT->kind != TypeKind::Array || resultT->args.empty()) {
+                unsupported(e->loc, "map() result type is not supported by the x64 backend yet");
+            }
+            TypePtr U = concrete(resultT->args[0]);
+            requireValueType(U, e->loc, "map result element");
+            evalExpr(e->args[0]);
+            a_.mov(slotMem(clSlot), RAX);
+            int dstSlot = allocSlot();
+            a_.mov(RDI, slotMem(lenSlot));
+            a_.call("h_rt_arr_new");
+            a_.mov(slotMem(dstSlot), RAX);
+            a_.mov(R8, slotMem(dstSlot));
+            a_.mov(R9, slotMem(lenSlot));
+            a_.mov(Mem::at(R8, 0), R9);  // dst.len = snapshot length
+            std::string loop = newLabel("arr_map");
+            std::string done = newLabel("arr_map_done");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, done);
+            loadElem();
+            emitClosureCallWithArgSlots(clSlot, {T}, {eSlot}, e->loc);
+            if (isFloatType(U)) {
+                a_.movqFromXmm(R11, XMM0);
+            } else {
+                a_.mov(R11, RAX);
+            }
+            a_.mov(R8, slotMem(dstSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(Mem::indexed(R8, R10, 8, 16), R11);
+            nextIter();
+            a_.jmp(loop);
+            a_.bind(done);
+            a_.mov(RAX, slotMem(dstSlot));
+            return;
+        }
+        if (name == "filter") {
+            need(1);
+            evalExpr(e->args[0]);
+            a_.mov(slotMem(clSlot), RAX);
+            int dstSlot = allocSlot();
+            a_.movImm(RDI, 0);
+            a_.call("h_rt_arr_new");
+            a_.mov(slotMem(dstSlot), RAX);
+            std::string loop = newLabel("arr_filter");
+            std::string skip = newLabel("arr_filter_skip");
+            std::string done = newLabel("arr_filter_done");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, done);
+            loadElem();
+            emitClosureCallWithArgSlots(clSlot, {T}, {eSlot}, e->loc);
+            a_.test(RAX, RAX);
+            a_.jcc(E, skip);
+            a_.mov(RAX, slotMem(eSlot));
+            maybeCloneValue(T);
+            a_.mov(RSI, RAX);
+            a_.mov(RDI, slotMem(dstSlot));
+            a_.call("h_rt_arr_push");
+            a_.mov(slotMem(dstSlot), RAX);
+            a_.bind(skip);
+            nextIter();
+            a_.jmp(loop);
+            a_.bind(done);
+            a_.mov(RAX, slotMem(dstSlot));
+            return;
+        }
+        if (name == "reduce") {
+            need(2);
+            TypePtr U = resultT;
+            if (!U || U->kind == TypeKind::Never) {
+                unsupported(e->loc, "reduce() result type is not supported by the x64 backend yet");
+            }
+            requireValueType(U, e->loc, "reduce result");
+            int accSlot = allocSlot();
+            evalExpr(e->args[0]);
+            maybeCloneValue(U);
+            storeResult(accSlot, U);
+            evalExpr(e->args[1]);
+            a_.mov(slotMem(clSlot), RAX);
+            std::string loop = newLabel("arr_reduce");
+            std::string done = newLabel("arr_reduce_done");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, done);
+            loadElem();
+            emitClosureCallWithArgSlots(clSlot, {U, T}, {accSlot, eSlot}, e->loc);
+            storeResult(accSlot, U);
+            nextIter();
+            a_.jmp(loop);
+            a_.bind(done);
+            if (isFloatType(U)) {
+                a_.mov(R11, slotMem(accSlot));
+                a_.movqToXmm(XMM0, R11);
+            } else {
+                a_.mov(RAX, slotMem(accSlot));
+            }
+            return;
+        }
+        if (name == "any" || name == "all") {
+            need(1);
+            evalExpr(e->args[0]);
+            a_.mov(slotMem(clSlot), RAX);
+            std::string loop = newLabel("arr_any");
+            std::string trueL = newLabel("arr_any_true");
+            std::string falseL = newLabel("arr_any_false");
+            std::string done = newLabel("arr_any_done");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, name == "any" ? falseL : trueL);
+            loadElem();
+            emitClosureCallWithArgSlots(clSlot, {T}, {eSlot}, e->loc);
+            a_.test(RAX, RAX);
+            if (name == "any") {
+                a_.jcc(NE, trueL);
+            } else {
+                a_.jcc(E, falseL);
+            }
+            nextIter();
+            a_.jmp(loop);
+            a_.bind(trueL);
+            a_.movImm(RAX, 1);
+            a_.jmp(done);
+            a_.bind(falseL);
+            a_.movImm(RAX, 0);
+            a_.bind(done);
+            return;
+        }
+        // find
+        need(1);
+        if (!resultT || resultT->kind != TypeKind::Enum || resultT->edef != sem_.option_def) {
+            unsupported(e->loc, "find() result type is not supported by the x64 backend yet");
+        }
+        evalExpr(e->args[0]);
+        a_.mov(slotMem(clSlot), RAX);
+        int valSlot = allocSlot();
+        std::string loop = newLabel("arr_find");
+        std::string found = newLabel("arr_find_found");
+        std::string notFound = newLabel("arr_find_none");
+        std::string done = newLabel("arr_find_done");
+        a_.bind(loop);
+        a_.mov(R9, slotMem(idxSlot));
+        a_.mov(R10, slotMem(lenSlot));
+        a_.cmp(R9, R10);
+        a_.jcc(AE, notFound);
+        loadElem();
+        emitClosureCallWithArgSlots(clSlot, {T}, {eSlot}, e->loc);
+        a_.test(RAX, RAX);
+        a_.jcc(NE, found);
+        nextIter();
+        a_.jmp(loop);
+        a_.bind(found);
+        a_.mov(RAX, slotMem(eSlot));
+        maybeCloneValue(T);
+        a_.mov(slotMem(valSlot), RAX);
+        a_.mov(RDI, slotMem(valSlot));
+        a_.call("h_rt_option_some");
+        a_.jmp(done);
+        a_.bind(notFound);
+        a_.call("h_rt_option_none");
+        a_.bind(done);
     }
 
     void evalMethodCall(const ExprPtr& e) {
@@ -1920,6 +2514,53 @@ struct X64Codegen::Impl {
             return;
         }
         const std::string& name = e->op;
+        if (e->method_kind == MethodKind::FieldFunction) {
+            // Calling a function-typed struct field: `holder.f(args)`.  The
+            // receiver is evaluated once, the closure pointer loaded from the
+            // field slot, then the arguments are evaluated left-to-right.
+            if (!rt->sdef) {
+                unsupported(e->loc, "field function call requires a struct receiver");
+            }
+            int idx = -1;
+            for (size_t i = 0; i < rt->sdef->fields.size(); ++i) {
+                if (rt->sdef->fields[i].name == name) {
+                    idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (idx < 0) unsupported(e->loc, "unknown field '" + name + "'");
+            auto fields = structFieldTypes(rt);
+            TypePtr ft = idx < static_cast<int>(fields.size()) ? concrete(fields[idx]) : nullptr;
+            if (!ft || ft->kind != TypeKind::Function) {
+                unsupported(e->loc, "field '" + name + "' is not a function");
+            }
+            requireValueType(ft, e->loc, "function field '" + name + "'");
+            if (ft->args.size() != e->args.size()) {
+                unsupported(e->loc, "function field '" + name + "' expects " +
+                                        std::to_string(ft->args.size()) + " argument(s), got " +
+                                        std::to_string(e->args.size()));
+            }
+            int clSlot = allocSlot();
+            evalExpr(e->a);
+            a_.mov(RAX, Mem::at(RAX, idx * 8));
+            a_.mov(slotMem(clSlot), RAX);
+            std::vector<int> argSlots;
+            argSlots.reserve(e->args.size());
+            for (size_t i = 0; i < e->args.size(); ++i) {
+                TypePtr pt = concrete(ft->args[i]);
+                requireValueType(pt, e->args[i] ? e->args[i]->loc : e->loc, "argument");
+                evalExpr(e->args[i]);
+                int s = allocSlot();
+                storeResult(s, pt);
+                argSlots.push_back(s);
+            }
+            emitClosureCallWithArgSlots(clSlot, ft->args, argSlots, e->loc);
+            TypePtr rt2 = concrete(ft->ret);
+            if (!rt2 || rt2->kind == TypeKind::Unit || rt2->kind == TypeKind::Never) {
+                a_.movImm(RAX, 0);
+            }
+            return;
+        }
         if (e->method_kind != MethodKind::Builtin) {
             unsupported(e->loc, "method '" + name + "' is not supported by the x64 backend yet");
         }
@@ -2503,6 +3144,11 @@ struct X64Codegen::Impl {
                 a_.jmp(loop);
                 a_.bind(done);
                 a_.mov(RAX, slotMem(accSlot));
+                return;
+            }
+            if (name == "map" || name == "filter" || name == "reduce" || name == "any" ||
+                name == "all" || name == "find") {
+                emitArrayHof(e, rt, name);
                 return;
             }
             unsupported(e->loc, "Array method '" + name + "' is not supported by the x64 backend yet");
@@ -3730,6 +4376,10 @@ struct X64Codegen::Impl {
             a_.ret();
             return;
         }
+        if (t->kind == TypeKind::Function) {
+            unsupported(SourceLoc{}, "equality for type '" + typeToString(t) +
+                                         "' is not supported by the x64 backend yet");
+        }
         if (t->kind != TypeKind::Array && t->kind != TypeKind::Struct &&
             t->kind != TypeKind::Enum) {
             unsupported(SourceLoc{}, "equality for type '" + typeToString(t) +
@@ -3866,6 +4516,13 @@ struct X64Codegen::Impl {
         a_.bind(label);
         if (!t) {
             loadStrValue(RAX, "");
+            a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::Function) {
+            // Mirrors the ARM64 backend: function values format as
+            // "<unprintable>" when nested in a printable aggregate.
+            loadStrValue(RAX, "<unprintable>");
             a_.ret();
             return;
         }
@@ -4070,6 +4727,105 @@ struct X64Codegen::Impl {
     // Functions
     // ------------------------------------------------------------------
 
+    // Emit a deferred lambda body.  Closure entry: R10 holds the environment
+    // pointer (closure + 8); it is saved in a hidden frame slot.  Captures are
+    // read-only environment slots; parameters follow the ordinary H calling
+    // convention.  The body's return value is deep-cloned when it is an
+    // aggregate (value semantics), exactly like a named function.
+    void emitLambdaBody(const LambdaTask& task) {
+        const ExprPtr& e = task.lambda;
+        TypePtr rt = concrete(task.retType);
+        if (!rt) rt = makePrimType(TypeKind::Unit);
+
+        // Save the enclosing emission state (normally top-level at this point).
+        int savedSlots = slots_;
+        int savedEnvSlot = envSlot_;
+        std::string savedRetLabel = retLabel_;
+        TypePtr savedRetType = retType_;
+        auto savedScopes = std::move(scopes_);
+        auto savedLoops = std::move(loops_);
+        scopes_.clear();
+        loops_.clear();
+        slots_ = 0;
+        envSlot_ = -1;
+        retType_ = rt;
+        retLabel_ = newLabel("lret");
+
+        a_.bind(task.label);
+        a_.push(RBP);
+        a_.mov(RBP, RSP);
+        size_t frameAt = a_.emitFrameSubPlaceholder();
+
+        pushScope();
+        envSlot_ = allocSlot();
+        a_.mov(slotMem(envSlot_), R10);
+        for (size_t i = 0; i < task.capNames.size(); ++i) {
+            declareEnv(task.capNames[i], static_cast<int>(i), task.capTypes[i]);
+        }
+        size_t n = task.paramTypes.size();
+        int xi = 0;
+        int di = 0;
+        for (size_t i = 0; i < n; ++i) {
+            TypePtr pt = concrete(task.paramTypes[i]);
+            requireValueType(pt, e->loc, "lambda parameter");
+            int slot = allocSlot();
+            declareLocal(e->lambda_params[i].name, slot, pt);
+            if (pt && pt->kind == TypeKind::Float) {
+                if (di < kFloatArgRegCount) {
+                    a_.movqFromXmm(RAX, static_cast<int>(XMM0) + di);
+                } else {
+                    int32_t off = static_cast<int32_t>(16 + 16 * (n - 1 - i));
+                    a_.mov(RAX, Mem::at(RBP, off));
+                }
+                a_.mov(slotMem(slot), RAX);
+                ++di;
+            } else {
+                if (xi < kIntArgRegCount) {
+                    a_.mov(slotMem(slot), kIntArgRegs[xi]);
+                } else {
+                    int32_t off = static_cast<int32_t>(16 + 16 * (n - 1 - i));
+                    a_.mov(RAX, Mem::at(RBP, off));
+                    a_.mov(slotMem(slot), RAX);
+                }
+                ++xi;
+            }
+        }
+        if (e->lambda_is_block) {
+            genBlock(e->block);
+            if (e->block && e->block->tail) maybeCloneValue(rt);
+        } else {
+            evalExpr(e->lambda_body);
+            maybeCloneValue(rt);
+        }
+        if (rt->kind == TypeKind::Unit) a_.movImm(RAX, 0);
+        a_.bind(retLabel_);
+        a_.mov(RSP, RBP);
+        a_.pop(RBP);
+        a_.ret();
+        long long frame = (static_cast<long long>(slots_) * 8 + 15) / 16 * 16;
+        if (frame > 0x7FFFFFF0LL) {
+            unsupported(e->loc, "lambda uses too many local variables for the x64 backend");
+        }
+        a_.patchFrameSub(frameAt, static_cast<uint32_t>(frame));
+        popScope();
+
+        scopes_ = std::move(savedScopes);
+        loops_ = std::move(savedLoops);
+        slots_ = savedSlots;
+        envSlot_ = savedEnvSlot;
+        retLabel_ = savedRetLabel;
+        retType_ = savedRetType;
+    }
+
+    void emitPendingLambdas() {
+        for (size_t i = 0; i < lambdaQueue_.size(); ++i) {
+            // Copy the task: emitting a nested lambda appends to lambdaQueue_,
+            // which may reallocate and invalidate references into it.
+            LambdaTask task = lambdaQueue_[i];
+            emitLambdaBody(task);
+        }
+    }
+
     void emitFunction(FnDecl* fn) {
         if (fn->is_extern) {
             unsupported(fn->loc, "extern \"C\" functions / FFI are not supported by the x64 backend yet");
@@ -4098,6 +4854,7 @@ struct X64Codegen::Impl {
         scopes_.clear();
         loops_.clear();
         slots_ = 0;
+        envSlot_ = -1;
 
         a_.bind(funcLabel(fn));
         // Standard prologue: entry RSP%16 == 8, after push rbp RSP%16 == 0,
@@ -4184,6 +4941,7 @@ struct X64Codegen::Impl {
         for (FnDecl* fn : sem_.top_functions) {
             emitFunction(fn);
         }
+        emitPendingLambdas();
         emitPendingHelpers();
         emitX64Start(a_);
         auto img = a_.buildElf("_start");

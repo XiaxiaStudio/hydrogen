@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 b：标量/控制流/函数/数组/字符串基础 + struct/enum/Option/Result/`?`/match/guard/or-pattern/值语义深克隆与相等 + 迭代/字符串索引/动态格式串 + Float 格式化与数学内置（与 ARM64 逐位一致）、聚合格式化、String 完整方法集、Array 非闭包方法、`const` 惰性初始化。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与剩余限制见 §11，未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 c：标量/控制流/函数/数组/字符串基础 + struct/enum/Option/Result/`?`/match/guard/or-pattern/值语义深克隆与相等 + 迭代/字符串索引/动态格式串 + Float 格式化与数学内置（与 ARM64 逐位一致）、聚合格式化、String 完整方法集、Array 非闭包方法、`const` 惰性初始化 + 闭包/lambda 与函数值（按值捕获、嵌套、返回、结构体字段/数组/枚举/Option 负载）、Array 高阶方法 `map`/`filter`/`reduce`/`any`/`all`/`find`、Option/Result `map`/`and_then`/`map_err`。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与剩余限制见 §12，未发布。
 
 ## 1. 目标与约束
 
@@ -228,3 +228,40 @@
 - ARM64 回归：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **198/198**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
 - ASan/UBSan：`bash tests/run_sanitizers.sh`（sanitizer 编译器下前端扫描、native 与 x64 全部夹具）通过，x64 **102/102**、无 ASan/UBSan 报告。
 - 交叉验证局限同前：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成，未在真实 x86-64 主机本地执行。
+
+## 12. 阶段三 c 实施状态：闭包/函数值与高阶方法（0.5.0-dev）
+
+> 本节记录阶段三 c 的增量；`src/x64.*`、`src/x64_runtime.*`（**未新增任何运行时标签**）、ARM64 后端与解析/语义分析未改动。§11.3 中“闭包/lambda/函数值整体（含 `Option.map`/`and_then`/`map_err`、结构体函数字段、高阶 `Array.map`/`filter`/`reduce`/`any`/`all`/`find`）”已由本节支持，§11.3 其余限制保持不变。
+
+### 12.1 闭包/函数值表示与 ABI
+
+- **表示**：`fn (…)-> T` 类型的值是一个堆块指针（`h_rt_alloc` 分配，16 字节对齐，不回收）：`[0]=fn_ptr`，`[8+8*i]=capture_i`。命名函数作为值时为 8 字节块 `[fn_ptr]`（无捕获）。捕获为**按值只读**：创建闭包时把每个捕获写入环境块，聚合捕获（Array/Struct/Enum）递归深克隆；Int/Bool/Float/String/函数值按位或指针复制。环境创建后不可变（sema 禁止修改被捕获变量，x64 对写入也给出清晰诊断），因此函数值在绑定/赋值/传参/返回/字段/数组/枚举负载中只复制指针，不做深克隆。
+- **间接调用 ABI**（延续 §3）：
+  - 被调用闭包指针装入 `R11`；代码地址 `RAX = [R11]`；**隐藏环境参数 `R10 = closure + 8`**（首个捕获槽地址；无捕获时指向块尾，不被读取）；`call rax`（`FF /2`）。
+  - 用户参数完全沿用 §3：调用者从左到右求值，把第 i 个（共 n 个）存入 `[RSP + 16*(n-1-i)]`；前 6 个非 Float 参数装 `RDI/RSI/RDX/RCX/R8/R9`，前 8 个 Float 参数装 `XMM0..XMM7`，超出部分留在栈槽由被调用者从 `[rbp + 16 + 16*(n-1-i)]` 读取；`call` 前 `RSP % 16 == 0`；返回值整数/指针在 `RAX`、Float 在 `XMM0`。
+  - 闭包入口序言同普通函数（`push rbp; mov rbp, rsp; sub rsp, frame`），随后把 `R10` 存入隐藏帧槽；读取捕获 `i` 为 `[env + 8*i]`（Float 位模式装入 `XMM0`）。生成代码保持 `RBX/RBP/R12-R15` 不变；`RAX/RCX/RDX/RSI/RDI/R8-R11` 为调用者保存。
+- **求值与值语义**：闭包表达式先于实参求值，实参从左到右；聚合实参在闭包调用边界深克隆（比 ARM64 的只读视图更保守，语义等价）；lambda 体返回值按值深克隆（与命名函数一致）；聚合捕获在创建时深克隆，之后外部修改不影响闭包。`Option`/`Result` 高阶方法的负载传播/克隆规则与 ARM64 一致（`Result.map` 的 Err 负载、`map_err` 的 Ok 负载克隆；`Option.map` 的 None 不产生负载；`and_then` 透传闭包返回的 Option）。
+- **发射方式**：闭包创建代码内联发射（分配环境块、写 `fn_ptr`、克隆捕获）；lambda 体通过延迟队列在全部用户函数之后发射（标签 `lambdaN`），嵌套 lambda 追加到队列；每个 lambda 独立帧、独立返回标签（支持 `return`、`?` 与 lambda 内的循环/`break`/`continue`）。
+
+### 12.2 语言覆盖（阶段三 c）
+
+- **Lambda/闭包**：`|x| expr`、`|x: T| -> T { … }`、块体/表达式体、零参、多参（含 >6 整数与 >8 Float 栈槽参数）、显式参数/返回类型、立即调用、嵌套 lambda、闭包返回闭包、闭包捕获并调用外层捕获/参数（三层及以上）；按值捕获 Int/Float/Bool/String/Unit/Struct/Enum/Option/Result/Array/函数值及任意嵌套聚合；`for`/`while` 循环内创建的闭包捕获每次迭代的当前值；`return`/`break`/`continue`/`?` 在闭包体内可用；Unit 返回闭包。`fn` 类型被接受为值类型（含嵌套在高阶/泛型数据结构中的函数类型，前提是不涉及泛型函数/trait/Map）。
+- **函数值**：命名函数作为值（绑定、`filled_array`、数组元素、结构体字段、枚举负载、`Option`/`Result` 负载、`map`/`reduce`/`if`/`match` 结果、`const` 初始化、作为实参/返回值）；函数类型局部变量与重新赋值；函数类型参数/返回值；函数类型结构体字段及 `h.f(args)` 调用（含嵌套字段、数组元素字段、结构体复制后共享闭包指针）；`Option<fn>` / `Result<fn, E>` / `Array<fn>` 的创建、匹配绑定调用、切片/反转/first/last/pop/insert/remove；函数值嵌套在可打印聚合（数组/结构体/枚举）中输出 `<unprintable>`（与 ARM64 一致）；直接打印/格式化函数值、函数值相等/排序由 sema 拒绝。
+- **高阶方法**：
+  - `Array.map/filter/reduce/any/all/find`：接收者只求值一次并快照长度（同 ARM64），闭包只求值一次；空数组（map/filter → 空数组，reduce → 初值，any=false，all=true，find=None）；Int/Float/Bool/String/Struct/Enum/Array 元素与结果；嵌套高阶调用；`map` 产生函数值/Unit；`any`/`all` 短路（结果决定后不再调用闭包）；`filter`/`find` 保留元素按值克隆，`reduce` 初值按值拥有，`find` 返回 `Option<T>`（Some 负载克隆）。
+  - `Option.map/and_then`、`Result.map/map_err`：命名函数值或闭包；Float/聚合/函数值/Unit 结果；闭包内 `?`；None/Err 分支与克隆规则同上。
+- **诊断**：泛型函数值、`extern "C"` 函数值、实例/静态/trait 方法与结构体方法（含携带闭包参数的 `method_closure`）、`Map`/`Json`、`Channel`/`JoinHandle`、FFI、`test` 模式等仍为清晰 `x64 backend: …` NativeUnsupported。
+
+### 12.3 仍不支持
+
+- 泛型函数/泛型方法/trait 与实例方法/静态方法（含 trait 默认方法）、`Map`/`Json`、IO/文件/时间/进程/网络/TCP/线程/Channel、FFI/`extern "C"`、`test` 模式；match 范围模式与结构体模式（守卫/or-pattern 已支持）；其余同 §11.3。其余含闭包的语料（`functions`、`closures_loops`、`map_fn`、`collections`、`more`、`readme_sample`、泛型/线程/Channel 用例等）均因上述非闭包原因保持清晰 NativeUnsupported。
+- 交叉验证局限同前：全部 x64 验证在 ARM64 主机 + `qemu-x86_64-static` 下完成，未在真实 x86-64 主机本地执行。
+
+### 12.4 验证
+
+- `make -j4`：成功，`-Wall -Wextra` 无警告。
+- `python3 tests/x64/run_x64_tests.py`：**110 passed, 0 failed**（84 个正向/panic 夹具 + 9 个不支持负例 + 17 项 CLI/ELF 检查）。阶段三 c 将 5 个原不支持负例转为正向：`closure`、`array_map`、`array_filter`、`option_map`、`struct_fn_field`（期望输出由 ARM64 `./build/hydrogen run` 生成并逐字节核对）；新增正向夹具 `closures`、`function_values`、`hof_array`、`hof_option_result`；新增 panic 夹具 `panic_closure_unwrap`、`panic_closure_panic`、`panic_fn_field_unwrap`（`.exit=101`、panic 文案与 ARM64 一致）；新增不支持负例 `method_closure`（携带闭包参数的方法仍不支持）；保留 `extern`/`generic`/`json_value`/`map`/`struct_method`/`struct_static`/`thread_handle`/`trait_method`。
+- 全量语言用例审计（`python3 tests/x64_corpus_audit.py`，137 个 `.hy`）：**73 个编译成功且 73/73 与 golden stdout/exit/stderr 一致**；64 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**（阶段三 b 为 65/72；阶段三 c 解锁 8 个用例：`tests/run/const_lambda`、`higher_order_values`、`reduce_fn`、`errors`、`match_neg`、`bool_array`，以及 `tests/native_probes/array_methods_hof`、`closure_capture_value`）。
+- ARM64 回归：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **198/198**（报告仅时间戳/哈希/耗时变化，已恢复以免无意义 churn）；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）；`python3 tests/x64_large_frame_diff.py` **cases=20 failures=0**。
+- 语义差分：除夹具外，另对闭包/高阶语义的多组临时程序（多重/嵌套捕获、捕获函数值与聚合、循环内闭包、10 参数闭包、20 捕获、结构体函数字段、`Option`/`Result` 高阶方法、`?`/`return`/`break`/`continue` 于闭包内、panic 路径、`Array<Never>` 空数组高阶调用等）分别用 ARM64 `./build/hydrogen run` 与 x64+qemu 运行并逐字节比对，输出一致。（注：ARM64 后端自身在未标注类型的 `a.map(|x| panic(...))` 上存在独立的汇编器符号错误；x64 在该输入下正常产生 runtime panic 101，本分支未改 ARM64。）
+- ASan/UBSan：`bash tests/run_sanitizers.sh` 通过（sanitizer 编译器下前端扫描、native 后端构建扫描、native 程序管线扫描与 x64 全部夹具），x64 **110/110**，无 ASan/UBSan 报告。

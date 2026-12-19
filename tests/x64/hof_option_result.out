@@ -1,0 +1,24 @@
+Some(10) None
+Some(6) None
+Some(6) None
+None Some(6.5)
+9 5
+Ok(6) Err(bad)
+Ok(6) Err(bad)
+Ok(5) Err(E:bad)
+Ok(5) Err(bad!)
+Err(40)
+Some(5) Some(2)
+[1, 2] [1, 2, 3] 2
+Some(hi!) Some(2)
+Ok(2)
+Ok(ok!) Ok(ok)
+Err([1]) Err([1, 2])
+Ok([3]) Ok([3])
+Ok([7]) Ok(1)
+Some(105)
+Some(500)
+Some(12) None
+Ok(5) Err(no)
+15
+5
