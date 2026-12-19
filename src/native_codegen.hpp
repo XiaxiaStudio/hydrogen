@@ -38,6 +38,9 @@ struct NativeUnsupported : std::runtime_error {
 //             stored as bits in slots / aggregates)
 //   String:   pointer to immutable UTF-8 bytes; length at [ptr-8]
 //   Array<T>: heap pointer: [0]=len, [8]=cap, [16..]=8-byte element slots
+//             (Array<Bool> is bit-packed instead: [0]=len, [8]=cap in
+//             elements, [16..]=64-bit words with element i at word i>>6 /
+//             bit i&63; see native_runtime.cpp h_rt_barr_*)
 //   Struct:   heap pointer: [i*8]=field i (all fields are 8-byte slots)
 //   Enum:     heap pointer: [0]=variant index, [8+i*8]=payload slot i
 //   Map:      heap pointer (runtime-owned layout, see native_rt_map.hpp)
@@ -181,8 +184,8 @@ private:
     TypePtr concrete(const TypePtr& t) const;
     bool isFloatT(const TypePtr& t) const;
     // True iff the (concrete) element type is Bool. Array<Bool> uses the
-    // compact byte-per-element representation (`h_rt_barr_*` helpers, byte
-    // loads/stores) instead of the default 8-byte element slots.
+    // bit-packed representation (`h_rt_barr_*` helpers, 64-bit payload words
+    // with one bit per element) instead of the default 8-byte element slots.
     bool isBoolElem(const TypePtr& elemType) const;
     bool needsClone(const TypePtr& t) const;
     std::string mangleType(const TypePtr& tIn) const;
@@ -227,9 +230,9 @@ private:
     void loadStringPtr(int reg, const std::string& value);
     void panicString(const std::string& msg);
     void emitMul8(int dst, int src);
-    // Element accesses are element-type aware: Bool arrays store/load one
-    // byte per element at data + idx; all other element types use 8-byte
-    // slots at data + idx*8.
+    // Element accesses are element-type aware: Bool arrays load/store one bit
+    // at word idx>>6 / bit idx&63 in the inline words at arr+16 (canonical
+    // 0/1 values); all other element types use 8-byte slots at data + idx*8.
     void emitLoadElem(int arrReg, int idxReg, int dstReg, const TypePtr& elemType);
     void emitStoreElem(int arrReg, int idxReg, int valReg, const TypePtr& elemType);
     // Bool-array fast-path helpers: tryLoadLocalDirect loads a non-env local
@@ -245,9 +248,9 @@ private:
     void emitArrayNew(const TypePtr& elemType);
     void emitArrayPush(const TypePtr& elemType);
     void emitArrayFilled(const TypePtr& elemType);
-    // Converts an ordinary 8-byte-slot array into a compact Bool array
+    // Converts an ordinary 8-byte-slot array into a bit-packed Bool array
     // (h_rt_barr_from_slots; used for Map<Bool, _>.keys()/values() results
-    // produced by the runtime map helpers).
+    // produced by the runtime map helpers; non-zero slots become true).
     void emitBoolArrayFromSlots();
     void emitFrameAddr(int dstReg, int slot);
     void emitPlaceAddr(const ExprPtr& e);

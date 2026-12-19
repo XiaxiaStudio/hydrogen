@@ -8,9 +8,12 @@
 //
 // Assembles a native AArch64 ELF containing emitNativeRuntime() plus a small
 // driver for h_rt_barr_new/push/filled/from_slots/sort, runs it on the host,
-// and compares its stdout with an expected trace built here. Also verifies
-// that h_rt_barr_filled's negative-count panic and h_rt_panic_oob produce the
-// same messages / exit status 101 as the language backend.
+// and compares its stdout with an expected trace built here. The trace prints
+// the header (len/cap), every semantic bit [0,len), and the raw 64-bit payload
+// words so the bit-packed layout, word-boundary handling and clean tail words
+// are all verified. Also verifies the pinned panic messages / exit status 101
+// for negative filled counts, negative or oversized capacities, growth-past-
+// limit overflow, and h_rt_panic_oob.
 
 #include <cerrno>
 #include <cstdint>
@@ -31,6 +34,9 @@
 using namespace a64;
 
 namespace {
+
+// Must match the limit documented/implemented in native_runtime.cpp.
+constexpr uint64_t kMaxBarrCap = 1ULL << 48;
 
 struct RunResult {
     bool ok = false;
@@ -92,7 +98,8 @@ bool writeElf(const std::string& path, const a64::Asm::Image& img) {
     return true;
 }
 
-// h_main driver helpers: X19 holds the current array pointer, X20 is scratch.
+// h_main driver helpers: X19 holds the current bit-packed Bool array pointer;
+// X20 is scratch for the ordinary slot-array source used by from_slots.
 // X22..X28 are initialised to sentinel values and printed at the end to check
 // that the runtime helpers preserve callee-saved registers.
 struct Driver {
@@ -110,40 +117,56 @@ struct Driver {
         if (reg != X0) a.mov(X0, reg);
         a.bl("h_rt_print_int");
     }
-    void dump(const std::string& tag, const std::vector<int>& bytes, int expectCap = -1) {
+    // Dumps header len/cap, bits [0,len) (extracted independently from the
+    // raw payload words) and every raw payload word for the current cap.
+    void dump(const std::string& tag, const std::vector<int>& bits, uint64_t cap) {
         lit(tag);
-        // len
+        lit(" len=");
         a.ldr(X0, X19, 0);
         a.bl("h_rt_print_int");
-        expected += std::to_string(bytes.size());
+        expected += std::to_string(bits.size());
         lit(" cap=");
         a.ldr(X0, X19, 8);
         a.bl("h_rt_print_int");
-        expected += std::to_string(expectCap >= 0 ? expectCap : (int)bytes.size());
-        lit(" [");
-        for (size_t i = 0; i < bytes.size(); ++i) {
-            a.addi(X9, X19, static_cast<uint32_t>(16 + i));
-            a.ldrb(X0, X9, 0);
+        expected += std::to_string(cap);
+        lit(" bits=");
+        for (size_t i = 0; i < bits.size(); ++i) {
+            a.ldr(X0, X19, static_cast<uint32_t>(16 + (i / 64) * 8));
+            a.movImm(X9, static_cast<uint64_t>(i % 64));
+            a.lsrv(X0, X0, X9);
+            a.movImm(X9, 1);
+            a.and_(X0, X0, X9);
             a.bl("h_rt_print_int");
-            expected += std::to_string(bytes[i]);
-            if (i + 1 < bytes.size()) lit(",");
+            expected += static_cast<char>('0' + bits[i]);
         }
-        lit("]\n");
+        lit(" words=");
+        size_t nwords = static_cast<size_t>((cap + 63) / 64);
+        for (size_t w = 0; w < nwords; ++w) {
+            if (w != 0) lit(",");
+            a.ldr(X0, X19, static_cast<uint32_t>(16 + w * 8));
+            a.bl("h_rt_print_int");
+            uint64_t word = 0;
+            for (size_t i = w * 64; i < bits.size() && i < (w + 1) * 64; ++i) {
+                if (bits[i]) word |= 1ULL << (i % 64);
+            }
+            expected += std::to_string(static_cast<int64_t>(word));
+        }
+        lit("\n");
     }
-    void newArr(int cap) {
-        a.movImm(X0, static_cast<uint64_t>(cap));
+    void newArr(uint64_t cap) {
+        a.movImm(X0, cap);
         a.bl("h_rt_barr_new");
         a.mov(X19, X0);
     }
-    void push(int v) {
+    void push(uint64_t v) {
         a.mov(X0, X19);
-        a.movImm(X1, static_cast<uint64_t>(v));
+        a.movImm(X1, v);
         a.bl("h_rt_barr_push");
         a.mov(X19, X0);
     }
-    void filled(int v, int n) {
-        a.movImm(X0, static_cast<uint64_t>(v));
-        a.movImm(X1, static_cast<uint64_t>(n));
+    void filled(uint64_t v, uint64_t n) {
+        a.movImm(X0, v);
+        a.movImm(X1, n);
         a.bl("h_rt_barr_filled");
         a.mov(X19, X0);
     }
@@ -151,10 +174,37 @@ struct Driver {
         a.mov(X0, X19);
         a.bl("h_rt_barr_sort");
     }
+    // Builds an ordinary 8-byte-slot array with the given values, converts it
+    // through h_rt_barr_from_slots, and dumps the resulting Bool array.
+    void fromSlots(const std::string& tag, const std::vector<int>& slots) {
+        a.movImm(X0, static_cast<uint64_t>(slots.size()));
+        a.bl("h_rt_arr_new");
+        a.mov(X20, X0);
+        a.movImm(X1, static_cast<uint64_t>(slots.size()));
+        a.str(X1, X20, 0);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            a.movImm(X2, static_cast<uint64_t>(static_cast<int64_t>(slots[i])));
+            a.str(X2, X20, static_cast<uint32_t>(16 + i * 8));
+        }
+        a.mov(X0, X20);
+        a.bl("h_rt_barr_from_slots");
+        a.mov(X19, X0);
+        std::vector<int> exp;
+        exp.reserve(slots.size());
+        for (int v : slots) exp.push_back(v != 0 ? 1 : 0);
+        dump(tag, exp, slots.size());
+    }
 };
 
-// Emits a tiny ELF whose h_main performs one action and returns.
-enum class PanicCase { FilledNegative, Oob };
+enum class PanicCase {
+    FilledNegative1,
+    FilledNegative2,
+    Oob,
+    NewNegative,
+    NewOverLimit,
+    FilledOverLimit,
+    PushGrowthOverflow,
+};
 
 std::string buildPanicElf(PanicCase which, const std::string& path, int& status) {
     Asm a;
@@ -163,12 +213,46 @@ std::string buildPanicElf(PanicCase which, const std::string& path, int& status)
     a.bind("h_main");
     a.stpPre(X29, X30, SP, -16);
     a.addi(X29, SP, 0);
-    if (which == PanicCase::FilledNegative) {
-        a.movImm(X0, 1);
-        a.movImm(X1, static_cast<uint64_t>(-1));
-        a.bl("h_rt_barr_filled");
-    } else {
-        a.bl("h_rt_panic_oob");
+    switch (which) {
+        case PanicCase::FilledNegative1:
+            a.movImm(X0, 1);
+            a.movImm(X1, static_cast<uint64_t>(-1));
+            a.bl("h_rt_barr_filled");
+            break;
+        case PanicCase::FilledNegative2:
+            a.movImm(X0, 0);
+            a.movImm(X1, static_cast<uint64_t>(-2));
+            a.bl("h_rt_barr_filled");
+            break;
+        case PanicCase::Oob:
+            a.bl("h_rt_panic_oob");
+            break;
+        case PanicCase::NewNegative:
+            a.movImm(X0, static_cast<uint64_t>(-1));
+            a.bl("h_rt_barr_new");
+            break;
+        case PanicCase::NewOverLimit:
+            a.movImm(X0, kMaxBarrCap + 1);
+            a.bl("h_rt_barr_new");
+            break;
+        case PanicCase::FilledOverLimit:
+            a.movImm(X0, 1);
+            a.movImm(X1, kMaxBarrCap + 1);
+            a.bl("h_rt_barr_filled");
+            break;
+        case PanicCase::PushGrowthOverflow: {
+            // Fabricate a header whose len == cap is above kMaxBarrCap/2 but
+            // still <= kMaxBarrCap: growth must panic before any realloc or
+            // payload access. Only the 16-byte header is allocated.
+            a.movz(X0, 16);
+            a.bl("h_rt_alloc");
+            a.movImm(X9, (kMaxBarrCap / 2) + 1);
+            a.str(X9, X0, 0);  // len
+            a.str(X9, X0, 8);  // cap
+            a.movImm(X1, 1);
+            a.bl("h_rt_barr_push");
+            break;
+        }
     }
     a.movz(X0, 0);
     a.ldpPost(X29, X30, SP, 16);
@@ -204,93 +288,135 @@ int main() {
 
     Driver d{a, ""};
 
-    // 1. h_rt_barr_new + h_rt_barr_push growth (0 -> 4 -> 8 -> 16).
-    d.newArr(0);
-    d.dump("new0:", {}, 0);
+    // 1. Growth from empty via h_rt_barr_push at every length 0..130.
+    //    Exercises 0->4->8->...->256 capacity doubling and bit positions on
+    //    both sides of every 64-bit word boundary.
     {
-        int vals[] = {1, 0, 1, 1, 0, 0, 0, 1, 0, 1};
-        std::vector<int> exp;
-        for (int v : vals) {
-            d.push(v);
-            exp.push_back(v);
-        }
-        d.dump("push10:", exp, 16);
-    }
-
-    // 2. h_rt_barr_filled across word/tail boundary sizes and both values.
-    {
-        struct Case { int v; int n; };
-        Case cases[] = {{1, 0}, {1, 1}, {1, 7}, {1, 8}, {1, 9}, {1, 17},
-                        {0, 10}, {1, 16}, {0, 0}};
-        for (auto& c : cases) {
-            d.filled(c.v, c.n);
-            d.dump("filled(" + std::to_string(c.v) + "," + std::to_string(c.n) + "):",
-                   std::vector<int>(static_cast<size_t>(c.n), c.v), c.n);
-        }
-    }
-
-    // 3. h_rt_barr_from_slots: ordinary 8-byte-slot array -> compact bytes.
-    {
-        a.movImm(X0, 5);
-        a.bl("h_rt_arr_new");
-        a.mov(X20, X0);
-        a.movImm(X1, 5);
-        a.str(X1, X20, 0);
-        int sl[] = {0, 1, 1, 0, 1};
-        for (int i = 0; i < 5; ++i) {
-            a.movImm(X2, static_cast<uint64_t>(sl[i]));
-            a.str(X2, X20, static_cast<uint32_t>(16 + i * 8));
-        }
-        a.mov(X0, X20);
-        a.bl("h_rt_barr_from_slots");
-        a.mov(X19, X0);
-        d.dump("from_slots:", {0, 1, 1, 0, 1}, 5);
-    }
-
-    // 4. h_rt_barr_sort: false < true, in place, normalises non-zero bytes.
-    {
-        int vals[] = {1, 0, 1, 0, 0, 1, 0};
         d.newArr(0);
-        for (int v : vals) d.push(v);
-        d.dump("pre_sort:", {1, 0, 1, 0, 0, 1, 0}, 8);
-        d.sort();
-        d.dump("post_sort:", {0, 0, 0, 0, 1, 1, 1}, 8);
-        d.newArr(0);
-        d.sort();
-        d.dump("sort_empty:", {}, 0);
-        d.filled(1, 1);
-        d.sort();
-        d.dump("sort_one:", {1}, 1);
-        d.filled(0, 4);
-        d.sort();
-        d.dump("sort_zeros:", {0, 0, 0, 0}, 4);
-        d.filled(1, 4);
-        d.sort();
-        d.dump("sort_ones:", {1, 1, 1, 1}, 4);
-        // Non-canonical bytes: any non-zero byte is a true value and is
-        // normalised to 1 by sort.
-        d.newArr(4);
-        a.movImm(X0, 4);
-        a.str(X0, X19, 0);
-        a.movImm(X0, 2);
-        a.addi(X9, X19, 16);
-        a.strb(X0, X9, 0);
-        a.movImm(X0, 0);
-        a.strb(X0, X9, 1);
-        a.movImm(X0, 7);
-        a.strb(X0, X9, 2);
-        a.movImm(X0, 0);
-        a.strb(X0, X9, 3);
-        d.dump("pre_sort_raw:", {2, 0, 7, 0}, 4);
-        d.sort();
-        d.dump("post_sort_raw:", {0, 0, 1, 1}, 4);
+        std::vector<int> bits;
+        uint64_t cap = 0;
+        d.dump("grow0:", bits, cap);
+        for (int n = 1; n <= 130; ++n) {
+            int bit = ((n * 37 + 11) % 7) < 3 ? 1 : 0;
+            if (static_cast<uint64_t>(n - 1) >= cap) cap = cap == 0 ? 4 : cap * 2;
+            d.push(static_cast<uint64_t>(bit));
+            bits.push_back(bit);
+            d.dump("grow" + std::to_string(n) + ":", bits, cap);
+        }
     }
 
-    // 5. Callee-saved sentinels X22..X28.
+    // 2. Explicit non-power-of-two capacities with len == cap (no growth),
+    //    then one more push to trigger the growth path from each shape.
+    {
+        const uint64_t caps[] = {0, 1, 2, 63, 64, 65, 70, 127, 128, 129, 130};
+        for (uint64_t cap : caps) {
+            d.newArr(cap);
+            std::vector<int> bits;
+            for (uint64_t i = 0; i < cap; ++i) {
+                int bit = ((i * 13 + 5) % 5) < 2 ? 1 : 0;
+                d.push(static_cast<uint64_t>(bit));
+                bits.push_back(bit);
+            }
+            d.dump("cap" + std::to_string(cap) + ":", bits, cap);
+        }
+        d.newArr(64);
+        std::vector<int> bits;
+        for (int i = 0; i < 65; ++i) {
+            int bit = ((i * 13 + 5) % 5) < 2 ? 1 : 0;
+            if (i == 64) {
+                // push into a full cap=64 array -> cap doubles to 128
+                d.push(static_cast<uint64_t>(bit));
+                bits.push_back(bit);
+                d.dump("cap64grow:", bits, 128);
+            } else {
+                d.push(static_cast<uint64_t>(bit));
+                bits.push_back(bit);
+            }
+        }
+        d.newArr(70);
+        bits.clear();
+        for (int i = 0; i < 71; ++i) {
+            int bit = ((i * 17 + 3) % 9) < 4 ? 1 : 0;
+            d.push(static_cast<uint64_t>(bit));
+            bits.push_back(bit);
+        }
+        d.dump("cap70grow:", bits, 140);
+    }
+
+    // 3. h_rt_barr_filled across word/tail boundary sizes and values,
+    //    including non-canonical true values (any non-zero => true).
+    {
+        const uint64_t vals[] = {0, 1, 2, static_cast<uint64_t>(-1)};
+        const int ns[] = {0, 1, 2, 7, 8, 9, 31, 32, 33, 63, 64, 65, 66,
+                          127, 128, 129, 130};
+        for (uint64_t v : vals) {
+            for (int n : ns) {
+                d.filled(v, static_cast<uint64_t>(n));
+                std::vector<int> bits(static_cast<size_t>(n), v != 0 ? 1 : 0);
+                d.dump("filled(" + std::to_string(static_cast<int64_t>(v)) + "," +
+                           std::to_string(n) + "):",
+                       bits, static_cast<uint64_t>(n));
+            }
+        }
+    }
+
+    // 4. h_rt_barr_from_slots: ordinary 8-byte-slot array -> bit array.
+    //    Non-zero slots of any width become true; tail bits start clean.
+    {
+        const int ns[] = {0, 1, 2, 5, 7, 8, 63, 64, 65, 66, 127, 128, 129, 130};
+        for (int n : ns) {
+            std::vector<int> slots(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                if (n == 5) {
+                    const int special[] = {0, 1, 2, -1, 256};
+                    slots[static_cast<size_t>(i)] = special[i];
+                } else {
+                    switch (i % 5) {
+                        case 0: slots[static_cast<size_t>(i)] = 0; break;
+                        case 1: slots[static_cast<size_t>(i)] = 1; break;
+                        case 2: slots[static_cast<size_t>(i)] = 2; break;
+                        case 3: slots[static_cast<size_t>(i)] = -1; break;
+                        default: slots[static_cast<size_t>(i)] = 0; break;
+                    }
+                }
+            }
+            d.fromSlots("slots" + std::to_string(n) + ":", slots);
+        }
+    }
+
+    // 5. h_rt_barr_sort: false < true, in place, across word boundaries.
+    {
+        const int ns[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 63, 64, 65, 66,
+                          127, 128, 129, 130};
+        for (int n : ns) {
+            d.newArr(static_cast<uint64_t>(n));
+            std::vector<int> bits;
+            int ones = 0;
+            for (int i = 0; i < n; ++i) {
+                int bit = ((i * 37 + 11) % 7) < 3 ? 1 : 0;
+                d.push(static_cast<uint64_t>(bit));
+                bits.push_back(bit);
+                ones += bit;
+            }
+            bool showPre = (n <= 2 || n == 63 || n == 64 || n == 65 || n == 130);
+            if (showPre) d.dump("sortpre" + std::to_string(n) + ":", bits, static_cast<uint64_t>(n));
+            d.sort();
+            std::vector<int> sorted(static_cast<size_t>(n), 0);
+            for (int i = n - ones; i < n; ++i) sorted[static_cast<size_t>(i)] = 1;
+            d.dump("sortpost" + std::to_string(n) + ":", sorted, static_cast<uint64_t>(n));
+        }
+        d.filled(1, 130);
+        d.sort();
+        d.dump("sort_filled_true:", std::vector<int>(130, 1), 130);
+        d.filled(0, 130);
+        d.sort();
+        d.dump("sort_filled_false:", std::vector<int>(130, 0), 130);
+    }
+
+    // 6. Callee-saved sentinels X22..X28.
     d.lit("regs:");
     for (int r = X22; r <= X28; ++r) {
-        a.mov(X0, r);
-        a.bl("h_rt_print_int");
+        d.printX(r);
         d.expected += std::to_string(r);
         if (r < X28) d.lit(",");
     }
@@ -322,13 +448,21 @@ int main() {
     }
     if (rr.out != d.expected) {
         ++failures;
-        std::fprintf(stderr, "output mismatch\n--- expected ---\n%s\n--- actual ---\n%s\n",
-                     d.expected.c_str(), rr.out.c_str());
+        std::fprintf(stderr, "output mismatch (expected %zu bytes, got %zu)\n",
+                     d.expected.size(), rr.out.size());
+        size_t pos = 0;
+        while (pos < d.expected.size() && pos < rr.out.size() &&
+               d.expected[pos] == rr.out[pos]) {
+            ++pos;
+        }
+        size_t from = pos > 80 ? pos - 80 : 0;
+        std::fprintf(stderr, "first difference at byte %zu\n--- expected ---\n%s\n--- actual ---\n%s\n",
+                     pos, d.expected.substr(from, 400).c_str(), rr.out.substr(from, 400).c_str());
     } else {
         std::printf("PASS  barr runtime output (%zu bytes)\n", rr.out.size());
     }
 
-    // 6. Panic cases: exit 101 + exact message on stderr.
+    // 7. Panic cases: exit 101 + exact message on stderr.
     {
         struct Case {
             PanicCase which;
@@ -336,9 +470,16 @@ int main() {
             const char* name;
         };
         Case cases[] = {
-            {PanicCase::FilledNegative, "panic: filled_array count must be non-negative\n",
-             "filled_negative_panic"},
+            {PanicCase::FilledNegative1,
+             "panic: filled_array count must be non-negative\n", "filled_negative_panic"},
+            {PanicCase::FilledNegative2,
+             "panic: filled_array count must be non-negative\n", "filled_negative2_panic"},
             {PanicCase::Oob, "panic: array index out of bounds\n", "oob_panic"},
+            {PanicCase::NewNegative, "panic: out of memory\n", "new_negative_oom"},
+            {PanicCase::NewOverLimit, "panic: out of memory\n", "new_over_limit_oom"},
+            {PanicCase::FilledOverLimit, "panic: out of memory\n", "filled_over_limit_oom"},
+            {PanicCase::PushGrowthOverflow, "panic: out of memory\n",
+             "push_growth_overflow_oom"},
         };
         for (auto& c : cases) {
             int st = 0;

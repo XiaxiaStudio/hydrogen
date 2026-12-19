@@ -27,8 +27,12 @@
 //   * String:   ptr -> bytes; u64 length at [ptr-8].  Allocation is
 //               h_rt_alloc(len + 8); [base] = len; return base + 8.
 //   * Array:    [0] = len, [8] = cap, [16 + 8*i] = element slot (8 bytes).
-//               Array<Bool> uses a compact byte representation handled by the
-//               h_rt_barr_* helpers in native_runtime.cpp: [16 + i] = byte.
+//               Array<Bool> uses a bit-packed representation handled by the
+//               h_rt_barr_* helpers in native_runtime.cpp: [0] = len,
+//               [8] = cap (elements), [16 + 8*w] = 64-bit words; element i is
+//               word i>>6, bit i&63 (LSB-first). Allocation size is
+//               16 + 8*ceil(cap/64) bytes; unused high bits are not
+//               semantically meaningful and loads always yield 0/1.
 //   * Option:   heap pointer; [0] = tag (0 = Some, 1 = None), [8] = payload
 //               (8-byte slot; Float stored as raw IEEE-754 bits).
 //   * Bool:     0 / 1 in a GP register.

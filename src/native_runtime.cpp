@@ -80,6 +80,59 @@ void emitWordCopy(Asm& a, int srcReg, int dstReg, int lenReg) {
     a.bind(done);
 }
 
+// Bit-packed Array<Bool> limit: 2^48 elements. Keeps (cap + 63), the word
+// count, *8 payload bytes, and +16 header far below 2^64 so no allocation
+// size computation can wrap. Requests above the limit panic "out of memory".
+constexpr uint64_t kMaxBarrCap = 1ULL << 48;
+
+// outReg = 8 * ceil(capReg / 64) (payload bytes). capReg <= kMaxBarrCap and
+// outReg != capReg; clobbers tmpReg (tmpReg distinct from capReg/outReg).
+void emitBarrPayloadBytes(Asm& a, int outReg, int capReg, int tmpReg) {
+    a.addi(outReg, capReg, 63);
+    a.movImm(tmpReg, 6);
+    a.lsrv(outReg, outReg, tmpReg);
+    a.movImm(tmpReg, 3);
+    a.lslv(outReg, outReg, tmpReg);
+}
+
+// Load bool element idxReg of bit array arrReg into dstReg as 0/1.
+// Preserves arrReg and idxReg; dstReg may alias arrReg or idxReg. t0/t1 are
+// scratch and must be distinct from each other and from arr/idx/dst when
+// aliasing matters (dst is written last after arr/idx are no longer needed).
+void emitBarrLoadBit(Asm& a, int arrReg, int idxReg, int dstReg, int t0, int t1) {
+    a.movImm(t0, 6);
+    a.lsrv(t0, idxReg, t0);
+    a.addi(t0, t0, 2);  // word selector: [arr + (wordIdx + 2)*8]
+    a.movImm(t1, 63);
+    a.and_(t1, idxReg, t1);
+    a.ldrReg(dstReg, arrReg, t0);
+    a.lsrv(dstReg, dstReg, t1);
+    a.movImm(t0, 1);
+    a.and_(dstReg, dstReg, t0);
+}
+
+// Store bool element idxReg of bit array arrReg = (valReg != 0). Preserves
+// arrReg, idxReg, valReg; t0/t1/t2 are scratch (distinct from all three).
+void emitBarrStoreBit(Asm& a, int arrReg, int idxReg, int valReg, int t0, int t1, int t2) {
+    a.movImm(t0, 6);
+    a.lsrv(t0, idxReg, t0);
+    a.addi(t0, t0, 2);
+    a.ldrReg(t2, arrReg, t0);  // old word
+    a.movImm(t0, 63);
+    a.and_(t1, idxReg, t0);    // bit index
+    a.movImm(t0, 1);
+    a.lslv(t0, t0, t1);        // mask = 1 << bit
+    a.mvn(t1, t0);
+    a.and_(t2, t2, t1);        // clear target bit
+    a.cmpi(valReg, 0);
+    a.csel(t1, t0, XZR, NE);
+    a.orr(t2, t2, t1);
+    a.movImm(t0, 6);
+    a.lsrv(t0, idxReg, t0);
+    a.addi(t0, t0, 2);
+    a.strReg(t2, arrReg, t0);
+}
+
 }  // namespace
 
 NativeRuntime emitNativeRuntime(Asm& a) {
@@ -797,70 +850,146 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     }
 
     // ------------------------------------------------------------------
-    // Byte-packed Array<Bool> helpers (`h_rt_barr_*`).
-    // Layout is identical to ordinary arrays except that the payload holds
-    // one byte per element: [0]=len, [8]=cap (element count), [16..]=cap bytes.
-    // Allocation size is 16 + cap bytes (h_rt_alloc aligns internally); growth
-    // reallocs to 16 + newcap bytes. Only code that statically knows the array
-    // is Array<Bool> calls these labels; ordinary arrays never use them.
+    // Bit-packed Array<Bool> helpers (`h_rt_barr_*`).
+    // Header: [0]=len (elements), [8]=cap (capacity in elements, >= len),
+    // [16 + 8*w] = 64-bit payload words, w = 0 .. ceil(cap/64)-1.
+    // Element i lives at word i>>6, bit i&63 (LSB-first); loads always return
+    // 0/1 regardless of unrelated bits. Unused bits in the last word are not
+    // semantically meaningful (stale high bits after pop/remove are allowed;
+    // new allocations zero their words so literals/slices start clean).
+    // Allocation size is 16 + 8*ceil(cap/64) bytes. Capacity is capped at
+    // kMaxBarrCap (2^48 elements) so the word/byte size computations cannot
+    // overflow 64 bits; larger or negative (as unsigned) capacities and
+    // growth past the cap panic with the standard "out of memory" message
+    // before any allocation arithmetic can wrap. Only code that statically
+    // knows the array is Array<Bool> calls these labels; ordinary arrays keep
+    // the 8-byte-slot layout and never use them.
     // ------------------------------------------------------------------
 
     // h_rt_barr_new(x0 = capacity in elements) -> array ptr
     {
         a.bind("h_rt_barr_new");
-        saveRegs(a, {X19});
-        a.mov(X19, X0);
-        a.addi(X0, X19, 16);  // header (16) + cap bytes
+        saveRegs(a, {X19, X20});
+        a.mov(X19, X0);              // capacity
+        a.movImm(X20, kMaxBarrCap);
+        a.cmp(X19, X20);
+        std::string capOk = a.newLabel("bnew_capok");
+        a.bcond(LS, capOk);          // unsigned cap <= kMaxBarrCap
+        a.movAbs(X0, rt.msgOom);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+        a.bind(capOk);
+        emitBarrPayloadBytes(a, X1, X19, X2);  // payload bytes = ceil(cap/64)*8
+        a.addi(X0, X1, 16);          // header + payload
         a.bl("h_rt_alloc");
+        a.mov(X20, X0);              // array ptr
         a.movz(X1, 0);
-        a.str(X1, X0, 0);     // len = 0
-        a.str(X19, X0, 8);    // cap = capacity (elements/bytes)
-        restoreRegs(a, {X19});
+        a.str(X1, X20, 0);           // len = 0
+        a.str(X19, X20, 8);          // cap = capacity (elements)
+        // Zero every payload word so new arrays never expose uninitialized
+        // memory and literals/slices/clones have clean tail words.
+        emitBarrPayloadBytes(a, X1, X19, X2);
+        a.addi(X9, X20, 16);
+        std::string zloop = a.newLabel("bnew_zloop");
+        std::string zdone = a.newLabel("bnew_zdone");
+        a.bind(zloop);
+        a.cbz(X1, zdone);
+        a.str(XZR, X9, 0);
+        a.addi(X9, X9, 8);
+        a.subi(X1, X1, 8);
+        a.b(zloop);
+        a.bind(zdone);
+        a.mov(X0, X20);
+        restoreRegs(a, {X19, X20});
         a.ret();
     }
 
     // h_rt_barr_push(x0 = arr, x1 = bool value bits) -> arr
-    // Grows cap*2 (or 4 from zero) via h_rt_realloc(16 + newcap bytes).
+    // Fast path len < cap stores one bit inline. Growth: cap==0 -> 4, else
+    // cap*2 (with overflow/limit checks), raised to len+1 if needed; realloc
+    // to 16 + 8*ceil(newcap/64) bytes and zero the newly added words.
     {
         a.bind("h_rt_barr_push");
-        saveRegs(a, {X19, X20, X21, X22});
-        a.mov(X19, X0);
-        a.mov(X20, X1);
-        a.ldr(X21, X19, 0);  // len
-        a.ldr(X22, X19, 8);  // cap
-        std::string haveCap = a.newLabel("bpush_havecap");
+        // Fast path: len < cap, no call and no callee-saved registers touched.
+        a.ldr(X2, X0, 0);  // len
+        a.ldr(X3, X0, 8);  // cap
+        a.cmp(X2, X3);
+        std::string slow = a.newLabel("bpush_slow");
+        a.bcond(CS, slow);  // unsigned len >= cap -> grow
+        emitBarrStoreBit(a, X0, X2, X1, X9, X10, X11);
+        a.addi(X2, X2, 1);
+        a.str(X2, X0, 0);
+        a.ret();
+        a.bind(slow);
+        saveRegs(a, {X19, X20, X21, X22, X23});
+        a.mov(X19, X0);       // arr
+        a.mov(X20, X1);       // value bits
+        a.ldr(X21, X19, 0);   // len
+        a.ldr(X22, X19, 8);   // cap
+        std::string oom = a.newLabel("bpush_oom");
+        a.movImm(X9, kMaxBarrCap);
+        a.cmp(X21, X9);
+        a.bcond(CS, oom);     // len >= kMaxBarrCap: no room for len+1
         std::string capZero = a.newLabel("bpush_capzero");
         std::string capSet = a.newLabel("bpush_capset");
-        a.cmp(X21, X22);
-        a.bcond(NE, haveCap);
         a.cbz(X22, capZero);
-        a.add(X22, X22, X22);  // cap * 2
+        a.movImm(X9, kMaxBarrCap / 2);
+        a.cmp(X22, X9);
+        a.bcond(HI, oom);     // cap*2 would exceed kMaxBarrCap
+        a.add(X23, X22, X22); // newcap = cap * 2
         a.b(capSet);
         a.bind(capZero);
-        a.movz(X22, 4);
+        a.movz(X23, 4);
         a.bind(capSet);
-        a.addi(X1, X22, 16);   // bytes = 16 + cap
+        a.addi(X9, X21, 1);   // need = len + 1 (<= kMaxBarrCap)
+        a.cmp(X23, X9);
+        a.csel(X23, X9, X23, CC);  // newcap = max(newcap, len + 1)
+        emitBarrPayloadBytes(a, X1, X23, X9);
+        a.addi(X1, X1, 16);
         a.mov(X0, X19);
         a.bl("h_rt_realloc");
         a.mov(X19, X0);
-        a.str(X22, X19, 8);
-        a.bind(haveCap);
-        a.addi(X9, X19, 16);
-        a.add(X9, X9, X21);
-        a.strb(X20, X9, 0);
+        a.str(X23, X19, 8);   // cap = newcap
+        // Zero words [ceil(oldcap/64), ceil(newcap/64)).
+        a.addi(X9, X22, 63);
+        a.movImm(X10, 6);
+        a.lsrv(X9, X9, X10);  // oldWords
+        a.addi(X10, X23, 63);
+        a.movImm(X11, 6);
+        a.lsrv(X10, X10, X11);  // newWords
+        a.sub(X10, X10, X9);    // count
+        a.movImm(X11, 3);
+        a.lslv(X9, X9, X11);    // oldWords * 8
+        a.addi(X11, X19, 16);
+        a.add(X9, X11, X9);
+        std::string zloop = a.newLabel("bpush_zloop");
+        std::string zdone = a.newLabel("bpush_zdone");
+        a.bind(zloop);
+        a.cbz(X10, zdone);
+        a.str(XZR, X9, 0);
+        a.addi(X9, X9, 8);
+        a.subi(X10, X10, 1);
+        a.b(zloop);
+        a.bind(zdone);
+        // Store at old len, then publish len + 1.
+        emitBarrStoreBit(a, X19, X21, X20, X9, X10, X11);
         a.addi(X21, X21, 1);
         a.str(X21, X19, 0);
         a.mov(X0, X19);
-        restoreRegs(a, {X19, X20, X21, X22});
+        restoreRegs(a, {X19, X20, X21, X22, X23});
         a.ret();
+        a.bind(oom);
+        a.movAbs(X0, rt.msgOom);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
     }
 
     // h_rt_barr_filled(x0 = value bits, x1 = n) -> array
     {
         a.bind("h_rt_barr_filled");
         saveRegs(a, {X19, X20, X21, X22});
-        a.mov(X19, X0);
-        a.mov(X20, X1);
+        a.mov(X19, X0);       // value bits
+        a.mov(X20, X1);       // n
         std::string ok = a.newLabel("bfill_ok");
         a.cmpi(X20, 0);
         a.bcond(GE, ok);
@@ -869,94 +998,84 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.b("h_rt_panic");
         a.bind(ok);
         a.mov(X0, X20);
-        a.bl("h_rt_barr_new");
+        a.bl("h_rt_barr_new");  // validates upper limit; words zeroed
         a.mov(X21, X0);
-        a.str(X20, X21, 0);
-        // Replicate the low byte across one 64-bit word, fill 8 bytes at a
-        // time, then byte-fill the tail (avoids a byte store per element for
-        // large arrays such as sieve's 10M-element table).
-        a.movImm(X9, 0xFFULL);
-        a.and_(X19, X19, X9);
-        a.movImm(X9, 0x0101010101010101ULL);
-        a.mul(X19, X19, X9);
-        a.addi(X9, X21, 16);   // cursor
-        a.movImm(X12, 3);
-        a.lsrv(X22, X20, X12);
-        a.lslv(X22, X22, X12); // word-covered bytes = n & ~7
-        a.add(X10, X9, X22);   // end of 8-byte word region
+        a.str(X20, X21, 0);     // len = n
+        std::string done = a.newLabel("bfill_done");
+        a.cmpi(X19, 0);
+        a.bcond(EQ, done);      // false fill: zeroed words are already correct
+        // True fill: full words = n >> 6 get all-ones, the partial tail word
+        // gets (1 << (n & 63)) - 1 (bits above n stay zero).
+        a.movImm(X9, 6);
+        a.lsrv(X22, X20, X9);
+        a.addi(X10, X21, 16);
+        a.movImm(X11, 0xFFFFFFFFFFFFFFFFULL);
         std::string wloop = a.newLabel("bfill_wloop");
         std::string wdone = a.newLabel("bfill_wdone");
         a.bind(wloop);
-        a.cmp(X9, X10);
-        a.bcond(GE, wdone);
-        a.str(X19, X9, 0);
-        a.addi(X9, X9, 8);
+        a.cbz(X22, wdone);
+        a.str(X11, X10, 0);
+        a.addi(X10, X10, 8);
+        a.subi(X22, X22, 1);
         a.b(wloop);
         a.bind(wdone);
-        a.addi(X10, X21, 16);
-        a.add(X10, X10, X20);  // end of data
-        std::string loop = a.newLabel("bfill_loop");
-        std::string done = a.newLabel("bfill_done");
-        a.bind(loop);
-        a.cmp(X9, X10);
-        a.bcond(GE, done);
-        a.strb(X19, X9, 0);
-        a.addi(X9, X9, 1);
-        a.b(loop);
+        a.movImm(X9, 63);
+        a.and_(X22, X20, X9);
+        std::string tailDone = a.newLabel("bfill_taildone");
+        a.cbz(X22, tailDone);
+        a.movz(X9, 1);
+        a.lslv(X9, X9, X22);
+        a.subi(X9, X9, 1);
+        a.str(X9, X10, 0);
+        a.bind(tailDone);
         a.bind(done);
         a.mov(X0, X21);
         restoreRegs(a, {X19, X20, X21, X22});
         a.ret();
     }
 
-    // h_rt_barr_sort(x0 = array): in-place ascending sort of Bool bytes
-    // (false < true). Counting pass finds the number of zero bytes, then
-    // writes zeros followed by ones. Non-zero bytes are normalised to 1.
+    // h_rt_barr_sort(x0 = array): in-place ascending sort of Bool bits
+    // (false < true). Counting pass finds the number of true bits, then
+    // writes zeros followed by ones. Only bits [0, len) are touched.
     {
         a.bind("h_rt_barr_sort");
         a.ldr(X1, X0, 0);  // len
         std::string done = a.newLabel("bsort_done");
         a.cmpi(X1, 2);
         a.bcond(LT, done);
-        a.addi(X3, X0, 16);  // data
-        a.movz(X2, 0);       // zero count
+        a.movz(X2, 0);       // ones count
         a.movz(X4, 0);       // i
         std::string count = a.newLabel("bsort_count");
         std::string countDone = a.newLabel("bsort_countdone");
-        std::string notZero = a.newLabel("bsort_notzero");
         a.bind(count);
         a.cmp(X4, X1);
         a.bcond(GE, countDone);
-        a.add(X9, X3, X4);
-        a.ldrb(X10, X9, 0);
-        a.cbnz(X10, notZero);
-        a.addi(X2, X2, 1);
-        a.bind(notZero);
+        emitBarrLoadBit(a, X0, X4, X5, X9, X10);
+        a.add(X2, X2, X5);
         a.addi(X4, X4, 1);
         a.b(count);
         a.bind(countDone);
-        // zeros at [0, X2)
+        a.sub(X3, X1, X2);   // zeros = len - ones
+        // zeros at [0, X3)
         a.movz(X4, 0);
-        a.movz(X10, 0);
+        a.movz(X11, 0);
         std::string zloop = a.newLabel("bsort_zloop");
         std::string zdone = a.newLabel("bsort_zdone");
         a.bind(zloop);
-        a.cmp(X4, X2);
+        a.cmp(X4, X3);
         a.bcond(GE, zdone);
-        a.add(X9, X3, X4);
-        a.strb(X10, X9, 0);
+        emitBarrStoreBit(a, X0, X4, X11, X9, X10, X12);
         a.addi(X4, X4, 1);
         a.b(zloop);
         a.bind(zdone);
-        // ones at [X2, len)
-        a.movz(X10, 1);
+        // ones at [X3, len)
+        a.movz(X11, 1);
         std::string oloop = a.newLabel("bsort_oloop");
         std::string odone = a.newLabel("bsort_odone");
         a.bind(oloop);
         a.cmp(X4, X1);
         a.bcond(GE, odone);
-        a.add(X9, X3, X4);
-        a.strb(X10, X9, 0);
+        emitBarrStoreBit(a, X0, X4, X11, X9, X10, X12);
         a.addi(X4, X4, 1);
         a.b(oloop);
         a.bind(odone);
@@ -964,9 +1083,11 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.ret();
     }
 
-    // h_rt_barr_from_slots(x0 = ordinary 8-byte-slot array) -> byte array
-    // Same length; each element is truncated to one byte (used to adapt the
-    // runtime map keys()/values() helpers when the element type is Bool).
+    // h_rt_barr_from_slots(x0 = ordinary 8-byte-slot array) -> bit array
+    // Same length; each slot becomes one bit (nonzero -> true, also clears
+    // the tail bits of the new array since h_rt_barr_new zeroes its words).
+    // Used to adapt the runtime map keys()/values() helpers when the element
+    // type is Bool.
     {
         a.bind("h_rt_barr_from_slots");
         saveRegs(a, {X19, X20, X21, X22});
@@ -976,17 +1097,18 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.bl("h_rt_barr_new");
         a.mov(X21, X0);       // dst
         a.str(X20, X21, 0);
-        a.addi(X10, X19, 16);
-        a.addi(X11, X21, 16);
+        a.addi(X10, X19, 16);  // src data base (8-byte slots)
         a.movz(X22, 0);
         std::string loop = a.newLabel("bfs_loop");
+        std::string skip = a.newLabel("bfs_skip");
         std::string done = a.newLabel("bfs_done");
         a.bind(loop);
         a.cmp(X22, X20);
         a.bcond(GE, done);
         a.ldrReg(X9, X10, X22);
-        a.add(X12, X11, X22);
-        a.strb(X9, X12, 0);
+        a.cbz(X9, skip);
+        emitBarrStoreBit(a, X21, X22, X9, X11, X12, X13);
+        a.bind(skip);
         a.addi(X22, X22, 1);
         a.b(loop);
         a.bind(done);
