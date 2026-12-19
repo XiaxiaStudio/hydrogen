@@ -25,6 +25,21 @@
 //     same port;
 //   * invalid descriptors / ports / bad accept/read/write/close paths and
 //     Result tag/payload layout checks.
+//   * IPv6 client connect: "::1", "[::1]", full-form "0:0:...:1", IPv4-mapped
+//     "::FFFF:127.0.0.1", and "localhost"/"LOCALHOST." falling back from
+//     127.0.0.1 to ::1 when only an IPv6 listener exists; invalid IPv6
+//     literals and a refused IPv6 port report the expected errors;
+//   * /etc/hosts: non-localhost IPv6 (::1) and IPv4 (127.x) aliases resolve
+//     and connect without issuing any DNS query, including an uppercase
+//     hostname;
+//   * in-process mock DNS server (random high UDP port, TCP on the same port)
+//     injected via H_RESOLV_CONF=<temp file> + H_DNS_PORT: A, AAAA, IPv4 and
+//     IPv6 nameserver entries, multi-nameserver fallback, CNAME with
+//     compression pointers and a two-hop CNAME chain, case/trailing-dot
+//     normalization, wrong-ID datagram rejection, TC -> DNS-over-TCP
+//     fallback, CNAME loop, compression-pointer self-loop, out-of-bounds
+//     pointer, truncated answer, NXDOMAIN, 1 s timeout retries, no-nameserver
+//     and missing-resolv.conf failures.
 //
 // All sockets are on loopback with kernel-assigned ephemeral ports; the host
 // process ignores SIGPIPE, resets it to SIG_DFL in children, and cleans up
@@ -36,13 +51,16 @@
 #include "native_runtime.hpp"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -50,14 +68,21 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
+extern "C" char** environ;
+
 namespace {
 
 using namespace a64;
+
+// Environment overrides applied to a child process (replace or append).
+using EnvPairs = std::vector<std::pair<std::string, std::string>>;
 
 // ---------------------------------------------------------------------------
 // Minimal test harness
@@ -1102,24 +1127,48 @@ struct Listener {
     int fd = -1;
     int port = 0;
 
-    explicit Listener(uint32_t addr = INADDR_ANY) {
-        fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) fail("host listener socket failed: " + std::string(std::strerror(errno)));
+    // v6 = false: IPv4 stream listener on addr (0.0.0.0 = INADDR_ANY).
+    // v6 = true : IPv6 stream listener on ::1 (addr ignored, IPV6_V6ONLY set).
+    explicit Listener(uint32_t addr = INADDR_ANY, bool v6 = false) {
         int one = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-        sockaddr_in a {};
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = htonl(addr);
-        a.sin_port = 0;
-        if (bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
-            fail("host listener bind failed: " + std::string(std::strerror(errno)));
+        if (v6) {
+            fd = socket(AF_INET6, SOCK_STREAM, 0);
+            if (fd < 0) fail("host listener6 socket failed: " + std::string(std::strerror(errno)));
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+            sockaddr_in6 a {};
+            a.sin6_family = AF_INET6;
+            a.sin6_addr = in6addr_loopback;
+            a.sin6_port = 0;
+            if (bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+                fail("host listener6 bind failed: " + std::string(std::strerror(errno)));
+            }
+            if (listen(fd, 16) != 0) {
+                fail("host listener6 listen failed: " + std::string(std::strerror(errno)));
+            }
+            socklen_t len = sizeof a;
+            if (getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+                fail("host listener6 getsockname failed");
+            }
+            port = ntohs(a.sin6_port);
+        } else {
+            fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) fail("host listener socket failed: " + std::string(std::strerror(errno)));
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            sockaddr_in a {};
+            a.sin_family = AF_INET;
+            a.sin_addr.s_addr = htonl(addr);
+            a.sin_port = 0;
+            if (bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+                fail("host listener bind failed: " + std::string(std::strerror(errno)));
+            }
+            if (listen(fd, 16) != 0) fail("host listener listen failed: " + std::string(std::strerror(errno)));
+            socklen_t len = sizeof a;
+            if (getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+                fail("host graceful getsockname failed");
+            }
+            port = ntohs(a.sin_port);
         }
-        if (listen(fd, 16) != 0) fail("host listener listen failed: " + std::string(std::strerror(errno)));
-        socklen_t len = sizeof a;
-        if (getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
-            fail("host graceful getsockname failed");
-        }
-        port = ntohs(a.sin_port);
         setNonBlocking(fd);
     }
 
@@ -1163,6 +1212,29 @@ int pickFreePort(uint32_t addr) {
         fail("pickFreePort getsockname failed");
     }
     int port = ntohs(a.sin_port);
+    close(fd);
+    return port;
+}
+
+int pickFreePort6() {
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) fail("pickFreePort6 socket failed");
+    int one = 1;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+    sockaddr_in6 a {};
+    a.sin6_family = AF_INET6;
+    a.sin6_addr = in6addr_loopback;
+    a.sin6_port = 0;
+    if (bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+        close(fd);
+        fail("pickFreePort6 bind failed: " + std::string(std::strerror(errno)));
+    }
+    socklen_t len = sizeof a;
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+        close(fd);
+        fail("pickFreePort6 getsockname failed");
+    }
+    int port = ntohs(a.sin6_port);
     close(fd);
     return port;
 }
@@ -1549,7 +1621,30 @@ struct Child {
     }
 };
 
-Child spawnElf(const std::string& path) {
+// Spawns the ELF with the parent's environment plus envOverrides (existing
+// entries of the same name are replaced).  The environment block is built
+// before fork so the child only calls async-signal-safe execve().
+Child spawnElf(const std::string& path, const EnvPairs& envOverrides = {}) {
+    std::vector<std::string> envStrings;
+    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+        envStrings.emplace_back(*e);
+    }
+    for (const auto& kv : envOverrides) {
+        const std::string prefix = kv.first + "=";
+        bool replaced = false;
+        for (std::string& entry : envStrings) {
+            if (entry.compare(0, prefix.size(), prefix) == 0) {
+                entry = prefix + kv.second;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) envStrings.push_back(prefix + kv.second);
+    }
+    std::vector<char*> envp;
+    envp.reserve(envStrings.size() + 1);
+    for (std::string& s : envStrings) envp.push_back(s.data());
+    envp.push_back(nullptr);
     int fds[2];
     if (pipe(fds) != 0) fail("pipe failed: " + std::string(std::strerror(errno)));
     pid_t pid = fork();
@@ -1571,7 +1666,8 @@ Child spawnElf(const std::string& path) {
         // The host ignores SIGPIPE; reset it to default in the child so a
         // missing MSG_NOSIGNAL in the native write path would really kill it.
         signal(SIGPIPE, SIG_DFL);
-        execl(path.c_str(), path.c_str(), static_cast<char*>(nullptr));
+        char* const argv[] = {const_cast<char*>(path.c_str()), nullptr};
+        execve(path.c_str(), argv, envp.data());
         _exit(127);
     }
     close(fds[1]);
@@ -1932,12 +2028,13 @@ void testWriteAfterPeerClose(const TempDir& dir) {
 
 // Native client success path against a host listener: 127.0.0.1 and localhost.
 void runNativeClientSuccess(const TempDir& dir, const std::string& host, const std::string& tag,
-                            const std::string& reply) {
+                            const std::string& reply, bool v6 = false,
+                            uint32_t addr = INADDR_LOOPBACK, const EnvPairs& env = {}) {
     const std::string ctx = "native_client_" + tag;
-    Listener listener(INADDR_LOOPBACK);
+    Listener listener(addr, v6);
     auto bytes = buildNativeClient(host, static_cast<uint64_t>(listener.port));
     std::string path = writeElf(dir, "client_" + tag + ".elf", bytes);
-    Child child = spawnElf(path);
+    Child child = spawnElf(path, env);
 
     int cfd = listener.acceptConn(10000);
     std::string hello = recvExact(cfd, 13, 10000, ctx + " hello");
@@ -1989,11 +2086,12 @@ void runNativeClientSuccess(const TempDir& dir, const std::string& host, const s
 // Native client failure path: connect returns Err and the process exits 2 after
 // printing "connect=err:<message>".
 void runNativeClientFailure(const TempDir& dir, const std::string& host, int port,
-                            const std::string& expectedLine, const std::string& tag) {
+                            const std::string& expectedLine, const std::string& tag,
+                            const EnvPairs& env = {}) {
     const std::string ctx = "native_client_fail_" + tag;
     auto bytes = buildNativeClient(host, static_cast<uint64_t>(port));
     std::string path = writeElf(dir, "client_fail_" + tag + ".elf", bytes);
-    Child child = spawnElf(path);
+    Child child = spawnElf(path, env);
     std::vector<std::string> patterns = {expectedLine};
     expectExactLines(child, patterns, ctx, 2);
 }
@@ -2015,6 +2113,690 @@ void testNativeClientFailures(const TempDir& dir) {
                            "bad_port");
     runNativeClientFailure(dir, "127.0.0.1", -1, "connect=err:connect: invalid port",
                            "bad_port2");
+}
+
+// ---------------------------------------------------------------------------
+// IPv6, /etc/hosts and mock-DNS resolver tests
+// ---------------------------------------------------------------------------
+
+std::string writeTextFile(const TempDir& dir, const std::string& name, const std::string& content) {
+    std::string path = dir.path + "/" + name;
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) fail("cannot create " + path + ": " + std::string(std::strerror(errno)));
+    if (fwrite(content.data(), 1, content.size(), f) != content.size()) {
+        fclose(f);
+        fail("short write for " + path);
+    }
+    if (fclose(f) != 0) fail("fclose failed for " + path);
+    return path;
+}
+
+void dnsPut16(std::string& s, uint16_t v) {
+    s.push_back(static_cast<char>((v >> 8) & 0xFF));
+    s.push_back(static_cast<char>(v & 0xFF));
+}
+
+void dnsPut32(std::string& s, uint32_t v) {
+    for (int i = 3; i >= 0; --i) s.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+}
+
+void dnsAppendLabel(std::string& s, const std::string& label) {
+    if (label.empty() || label.size() > 63) fail("bad DNS label [" + label + "]");
+    s.push_back(static_cast<char>(label.size()));
+    s += label;
+}
+
+struct DnsQuestion {
+    uint16_t id = 0;
+    std::string name;  // lowercase, no trailing dot
+    uint16_t qtype = 0;
+    size_t qend = 0;  // offset just past QTYPE/QCLASS
+};
+
+bool dnsParseQuestion(const std::string& pkt, DnsQuestion& q) {
+    if (pkt.size() < 12) return false;
+    q.id = static_cast<uint16_t>((static_cast<uint8_t>(pkt[0]) << 8) | static_cast<uint8_t>(pkt[1]));
+    size_t off = 12;
+    std::string name;
+    while (off < pkt.size()) {
+        uint8_t len = static_cast<uint8_t>(pkt[off]);
+        if (len == 0) {
+            ++off;
+            break;
+        }
+        if (len > 63 || off + 1 + len > pkt.size()) return false;
+        if (!name.empty()) name.push_back('.');
+        for (size_t k = 0; k < len; ++k) {
+            unsigned char c = static_cast<unsigned char>(pkt[off + 1 + k]);
+            if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+            name.push_back(static_cast<char>(c));
+        }
+        off += 1 + len;
+    }
+    if (name.empty() || off + 4 > pkt.size()) return false;
+    q.name = name;
+    q.qtype = static_cast<uint16_t>((static_cast<uint8_t>(pkt[off]) << 8) | static_cast<uint8_t>(pkt[off + 1]));
+    q.qend = off + 4;
+    return true;
+}
+
+// In-process mock DNS server for the native resolver tests.  Listens on a
+// kernel-assigned 127.0.0.1 UDP port and, when free, the same port number on
+// TCP (for the TC-truncation fallback).  Behaviour is selected by the query
+// name; A answers point at 127.0.0.1 and AAAA answers at ::1, so the native
+// client's TCP connect target is the test's own echo listener.
+class MockDns {
+public:
+    int udpFd = -1;
+    int tcpFd = -1;
+    int udp6Fd = -1;
+    uint16_t port = 0;
+    std::atomic<bool> stop {false};
+    std::atomic<int> udpQueries {0};
+    std::atomic<int> tcpQueries {0};
+    std::thread thread;
+
+    MockDns() {
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            int u = socket(AF_INET, SOCK_DGRAM, 0);
+            if (u < 0) fail("mock dns udp socket failed: " + std::string(std::strerror(errno)));
+            sockaddr_in a {};
+            a.sin_family = AF_INET;
+            a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            a.sin_port = 0;
+            if (bind(u, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+                int e = errno;
+                close(u);
+                fail("mock dns udp bind failed: " + std::string(std::strerror(e)));
+            }
+            socklen_t alen = sizeof a;
+            if (getsockname(u, reinterpret_cast<sockaddr*>(&a), &alen) != 0) {
+                int e = errno;
+                close(u);
+                fail("mock dns udp getsockname failed: " + std::string(std::strerror(e)));
+            }
+            uint16_t p = ntohs(a.sin_port);
+            int t = socket(AF_INET, SOCK_STREAM, 0);
+            if (t < 0) {
+                int e = errno;
+                close(u);
+                fail("mock dns tcp socket failed: " + std::string(std::strerror(e)));
+            }
+            int one = 1;
+            setsockopt(t, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            sockaddr_in ta {};
+            ta.sin_family = AF_INET;
+            ta.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            ta.sin_port = htons(p);
+            if (bind(t, reinterpret_cast<sockaddr*>(&ta), sizeof ta) != 0 || listen(t, 8) != 0) {
+                close(u);
+                close(t);
+                continue;
+            }
+            udpFd = u;
+            tcpFd = t;
+            port = p;
+            break;
+        }
+        if (udpFd < 0) fail("mock dns: cannot bind UDP and TCP on the same ephemeral port");
+        // Optional IPv6 UDP listener on ::1:port for "nameserver ::1" tests.
+        int u6 = socket(AF_INET6, SOCK_DGRAM, 0);
+        if (u6 >= 0) {
+            int one = 1;
+            setsockopt(u6, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+            sockaddr_in6 a6 {};
+            a6.sin6_family = AF_INET6;
+            a6.sin6_addr = in6addr_loopback;
+            a6.sin6_port = htons(port);
+            if (bind(u6, reinterpret_cast<sockaddr*>(&a6), sizeof a6) == 0) {
+                udp6Fd = u6;
+            } else {
+                close(u6);
+            }
+        }
+        thread = std::thread([this] { serve(); });
+    }
+
+    ~MockDns() {
+        stop = true;
+        if (thread.joinable()) thread.join();
+        if (udpFd >= 0) close(udpFd);
+        if (tcpFd >= 0) close(tcpFd);
+        if (udp6Fd >= 0) close(udp6Fd);
+    }
+
+    MockDns(const MockDns&) = delete;
+    MockDns& operator=(const MockDns&) = delete;
+
+    bool saw(const std::string& entry) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const std::string& s : seen_) {
+            if (s == entry) return true;
+        }
+        return false;
+    }
+
+private:
+    std::mutex mu_;
+    std::vector<std::string> seen_;
+
+    void record(const std::string& entry) {
+        std::lock_guard<std::mutex> lk(mu_);
+        seen_.push_back(entry);
+    }
+
+    static bool readExact(int fd, char* dst, size_t want) {
+        size_t got = 0;
+        while (got < want) {
+            ssize_t n = recv(fd, dst + got, want - got, 0);
+            if (n > 0) {
+                got += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        return true;
+    }
+
+    void serve() {
+        while (!stop.load()) {
+            pollfd fds[3] = {{udpFd, POLLIN, 0}, {tcpFd, POLLIN, 0}, {udp6Fd, POLLIN, 0}};
+            int pr = poll(fds, 3, 20);
+            if (pr <= 0) continue;
+            if ((fds[0].revents & POLLIN) != 0) {
+                char buf[4096];
+                sockaddr_storage from {};
+                socklen_t flen = sizeof from;
+                ssize_t n = recvfrom(udpFd, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &flen);
+                if (n > 0) handleUdp(std::string(buf, static_cast<size_t>(n)), from, flen, udpFd);
+            }
+            if ((fds[1].revents & POLLIN) != 0) {
+                int c = accept(tcpFd, nullptr, nullptr);
+                if (c >= 0) {
+                    handleTcp(c);
+                    close(c);
+                }
+            }
+            if (udp6Fd >= 0 && (fds[2].revents & POLLIN) != 0) {
+                char buf[4096];
+                sockaddr_storage from {};
+                socklen_t flen = sizeof from;
+                ssize_t n = recvfrom(udp6Fd, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &flen);
+                if (n > 0) handleUdp(std::string(buf, static_cast<size_t>(n)), from, flen, udp6Fd);
+            }
+        }
+    }
+
+    void handleUdp(const std::string& pkt, const sockaddr_storage& from, socklen_t flen, int replyFd) {
+        DnsQuestion q;
+        if (!dnsParseQuestion(pkt, q)) return;
+        record(q.name + "/" + std::to_string(q.qtype));
+        udpQueries++;
+        for (const std::string& r : buildReplies(pkt, q, false)) {
+            if (r.empty()) continue;
+            sendto(replyFd, r.data(), r.size(), 0, reinterpret_cast<const sockaddr*>(&from), flen);
+        }
+    }
+
+    void handleTcp(int fd) {
+        timeval tv {1, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        char hdr[2];
+        if (!readExact(fd, hdr, 2)) return;
+        size_t len = (static_cast<size_t>(static_cast<uint8_t>(hdr[0])) << 8) |
+                     static_cast<size_t>(static_cast<uint8_t>(hdr[1]));
+        if (len == 0 || len > 4096) return;
+        std::string pkt(len, '\0');
+        if (!readExact(fd, pkt.data(), len)) return;
+        DnsQuestion q;
+        if (!dnsParseQuestion(pkt, q)) return;
+        record("tcp:" + q.name + "/" + std::to_string(q.qtype));
+        tcpQueries++;
+        std::vector<std::string> replies = buildReplies(pkt, q, true);
+        if (replies.empty() || replies[0].empty()) return;
+        std::string framed;
+        dnsPut16(framed, static_cast<uint16_t>(replies[0].size()));
+        framed += replies[0];
+        sendAll(fd, framed);
+    }
+
+    static std::string replyHeader(const std::string& query, const DnsQuestion& q, uint16_t flags,
+                                   uint16_t ancount) {
+        std::string r;
+        r.push_back(query[0]);
+        r.push_back(query[1]);
+        dnsPut16(r, flags);
+        dnsPut16(r, 1);  // QDCOUNT
+        dnsPut16(r, ancount);
+        dnsPut16(r, 0);  // NSCOUNT
+        dnsPut16(r, 0);  // ARCOUNT
+        r.append(query, 12, q.qend - 12);
+        return r;
+    }
+
+    static std::string replyEmpty(const std::string& query, const DnsQuestion& q,
+                                  uint16_t flags = 0x8180) {
+        return replyHeader(query, q, flags, 0);
+    }
+
+    // Answer whose owner name is a compression pointer to the question name.
+    static std::string replyAddr(const std::string& query, const DnsQuestion& q, bool v4) {
+        std::string r = replyHeader(query, q, 0x8180, 1);
+        r.push_back(static_cast<char>(0xC0));
+        r.push_back(0x0C);
+        dnsPut16(r, v4 ? 1 : 28);
+        dnsPut16(r, 1);
+        dnsPut32(r, 30);
+        dnsPut16(r, v4 ? 4 : 16);
+        if (v4) {
+            r.push_back('\x7F');
+            r.push_back('\0');
+            r.push_back('\0');
+            r.push_back('\x01');
+        } else {
+            for (int i = 0; i < 15; ++i) r.push_back('\0');
+            r.push_back('\x01');
+        }
+        return r;
+    }
+
+    static void pushPtr(std::string& s, size_t off) {
+        s.push_back(static_cast<char>(0xC0 | ((off >> 8) & 0x3F)));
+        s.push_back(static_cast<char>(off & 0xFF));
+    }
+
+    // Returns the UDP datagrams to send (empty = deliberate timeout); for TCP
+    // the first entry is framed by the caller.
+    static std::vector<std::string> buildReplies(const std::string& query, const DnsQuestion& q,
+                                                 bool tcp) {
+        if (q.name == "v4.test" || q.name == "uppercase.test") {
+            if (q.qtype == 1) return {replyAddr(query, q, true)};
+            return {replyEmpty(query, q)};
+        }
+        if (q.name == "badid.test") {
+            if (q.qtype != 1) return {replyEmpty(query, q)};
+            std::string good = replyAddr(query, q, true);
+            std::string bad = good;
+            bad[0] = static_cast<char>(static_cast<uint8_t>(bad[0]) ^ 0x5A);
+            return {bad, good};  // wrong-ID datagram first, then the valid reply
+        }
+        if (q.name == "v6.test") {
+            if (q.qtype == 28) return {replyAddr(query, q, false)};
+            return {replyEmpty(query, q)};
+        }
+        if (q.name == "both.test") {
+            if (q.qtype == 1) return {replyAddr(query, q, true)};
+            if (q.qtype == 28) return {replyAddr(query, q, false)};
+            return {replyEmpty(query, q)};
+        }
+        if (q.name == "cname.test") {
+            if (q.qtype != 1) return {replyEmpty(query, q)};
+            // Question: 05 cname 04 test 00 -> the "test" label starts at 18.
+            std::string r = replyHeader(query, q, 0x8180, 2);
+            std::string rdata;
+            dnsAppendLabel(rdata, "alias");
+            dnsAppendLabel(rdata, "target");
+            pushPtr(rdata, 18);
+            // Answer 1: cname.test CNAME alias.target.test (compressed suffix)
+            pushPtr(r, 12);
+            dnsPut16(r, 5);
+            dnsPut16(r, 1);
+            dnsPut32(r, 60);
+            dnsPut16(r, static_cast<uint16_t>(rdata.size()));
+            size_t rdataOff = r.size();
+            r += rdata;
+            // Answer 2: owner = pointer to the CNAME target inside RDATA
+            pushPtr(r, rdataOff);
+            dnsPut16(r, 1);
+            dnsPut16(r, 1);
+            dnsPut32(r, 60);
+            dnsPut16(r, 4);
+            r.push_back('\x7F');
+            r.push_back('\0');
+            r.push_back('\0');
+            r.push_back('\x01');
+            return {r};
+        }
+        if (q.name == "chain.test") {
+            if (q.qtype != 1) return {replyEmpty(query, q)};
+            // Two CNAME hops (chain.test -> hop1.test -> hop2.test -> A),
+            // every owner and the "test" suffix compressed.
+            std::string r = replyHeader(query, q, 0x8180, 3);
+            std::string rd1;
+            dnsAppendLabel(rd1, "hop1");
+            pushPtr(rd1, 18);
+            pushPtr(r, 12);
+            dnsPut16(r, 5);
+            dnsPut16(r, 1);
+            dnsPut32(r, 60);
+            dnsPut16(r, static_cast<uint16_t>(rd1.size()));
+            size_t rd1Off = r.size();
+            r += rd1;
+            std::string rd2;
+            dnsAppendLabel(rd2, "hop2");
+            pushPtr(rd2, 18);
+            pushPtr(r, rd1Off);
+            dnsPut16(r, 5);
+            dnsPut16(r, 1);
+            dnsPut32(r, 60);
+            dnsPut16(r, static_cast<uint16_t>(rd2.size()));
+            size_t rd2Off = r.size();
+            r += rd2;
+            pushPtr(r, rd2Off);
+            dnsPut16(r, 1);
+            dnsPut16(r, 1);
+            dnsPut32(r, 60);
+            dnsPut16(r, 4);
+            r.push_back('\x7F');
+            r.push_back('\0');
+            r.push_back('\0');
+            r.push_back('\x01');
+            return {r};
+        }
+        if (q.name == "loop.test") {
+            // CNAME whose target is the queried name itself (chain loop).
+            std::string r = replyHeader(query, q, 0x8180, 1);
+            pushPtr(r, 12);
+            dnsPut16(r, 5);
+            dnsPut16(r, 1);
+            dnsPut32(r, 60);
+            dnsPut16(r, 2);
+            pushPtr(r, 12);
+            return {r};
+        }
+        if (q.name == "ptrloop.test") {
+            // Answer owner name is a compression pointer to itself.
+            std::string r = replyHeader(query, q, 0x8180, 1);
+            size_t ansOff = r.size();
+            pushPtr(r, ansOff);
+            dnsPut16(r, 1);
+            dnsPut16(r, 1);
+            dnsPut32(r, 60);
+            dnsPut16(r, 4);
+            r.push_back('\x7F');
+            r.push_back('\0');
+            r.push_back('\0');
+            r.push_back('\x01');
+            return {r};
+        }
+        if (q.name == "badptr.test") {
+            // Answer owner name is a compression pointer past the packet end.
+            std::string r = replyHeader(query, q, 0x8180, 1);
+            r.push_back(static_cast<char>(0xFF));
+            r.push_back(static_cast<char>(0xFF));
+            dnsPut16(r, 1);
+            dnsPut16(r, 1);
+            dnsPut32(r, 60);
+            dnsPut16(r, 4);
+            r.push_back('\x7F');
+            r.push_back('\0');
+            r.push_back('\0');
+            r.push_back('\x01');
+            return {r};
+        }
+        if (q.name == "trunc.test") {
+            // Answer record truncated after the owner name.
+            std::string r = replyHeader(query, q, 0x8180, 1);
+            pushPtr(r, 12);
+            return {r};
+        }
+        if (q.name == "tc.test") {
+            if (!tcp) return {replyEmpty(query, q, 0x8380)};  // QR|RD|RA|TC
+            if (q.qtype == 1) return {replyAddr(query, q, true)};
+            return {replyEmpty(query, q)};
+        }
+        if (q.name == "nxdomain.test") return {replyEmpty(query, q, 0x8183)};
+        if (q.name == "timeout.test") return {};
+        return {replyEmpty(query, q, 0x8183)};
+    }
+};
+
+struct HostsName {
+    std::string ip;
+    std::string name;
+};
+
+std::vector<HostsName> readEtcHostsNames() {
+    std::vector<HostsName> out;
+    FILE* f = fopen("/etc/hosts", "rb");
+    if (!f) return out;
+    std::string data;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) data.append(buf, n);
+    fclose(f);
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t nl = data.find('\n', pos);
+        if (nl == std::string::npos) nl = data.size();
+        std::string line = data.substr(pos, nl - pos);
+        pos = nl + 1;
+        size_t hash = line.find('#');
+        if (hash != std::string::npos) line = line.substr(0, hash);
+        std::vector<std::string> toks;
+        size_t i = 0;
+        while (i < line.size()) {
+            while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
+            size_t j = i;
+            while (j < line.size() && line[j] != ' ' && line[j] != '\t' && line[j] != '\r') ++j;
+            if (j > i) toks.push_back(line.substr(i, j - i));
+            i = j;
+        }
+        if (toks.size() < 2) continue;
+        for (size_t k = 1; k < toks.size(); ++k) out.push_back({toks[0], toks[k]});
+    }
+    return out;
+}
+
+// IPv6 literals, bracketed literals, IPv4-mapped IPv6, localhost fallback to
+// ::1, trailing-dot/uppercase localhost, and IPv6 failure paths.
+void testIpv6Connect(const TempDir& dir) {
+    const std::string ctx = "ipv6";
+    runNativeClientSuccess(dir, "::1", "ipv6_loopback", patternData(9000, 61), true);
+    runNativeClientSuccess(dir, "[::1]", "ipv6_brackets", patternData(5000, 62), true);
+    runNativeClientSuccess(dir, "0:0:0:0:0:0:0:1", "ipv6_full", patternData(2000, 63), true);
+    runNativeClientSuccess(dir, "::FFFF:127.0.0.1", "ipv6_mapped_v4", patternData(2000, 64), false);
+    // localhost tries 127.0.0.1 first; with only an IPv6 listener it must fall
+    // back to ::1.
+    runNativeClientSuccess(dir, "localhost", "localhost_v6_fallback", patternData(3000, 65), true);
+    runNativeClientSuccess(dir, "LOCALHOST.", "localhost_dot_case", patternData(1500, 66), false);
+    int refused6 = pickFreePort6();
+    runNativeClientFailure(dir, "::1", refused6, "connect=err:connect: Connection refused",
+                           "ipv6_refused");
+    runNativeClientFailure(dir, "[::1]", refused6, "connect=err:connect: Connection refused",
+                           "ipv6_refused_brackets");
+    const char* bad[] = {"::g", "1:2:3:4:5:6:7:8:9", "[::1", "1:2:3:4:5:6:7", "::1::2",
+                         "[127.0.0.1]", "1:2:3:4:5:6:7:8:", "[]", "[::1]x"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        runNativeClientFailure(dir, bad[i], 80,
+                               std::string("connect=err:connect: cannot resolve host ") + bad[i],
+                               "bad_ipv6_" + std::to_string(i));
+    }
+    check(true, ctx + ": ipv6 literal/failure probes completed");
+}
+
+// Names in /etc/hosts (non-localhost aliases) must resolve via the hosts file
+// and take precedence over DNS (zero mock DNS queries).
+void testEtcHosts(const TempDir& dir) {
+    const std::string ctx = "etc_hosts";
+    std::vector<HostsName> names = readEtcHostsNames();
+    std::string v6Name;
+    std::string v4Name;
+    for (const HostsName& e : names) {
+        if (e.name == "localhost") continue;
+        if (v6Name.empty() && e.ip == "::1") v6Name = e.name;
+        if (v4Name.empty() && e.ip.rfind("127.", 0) == 0) v4Name = e.name;
+    }
+    check(!v6Name.empty(),
+          ctx + ": /etc/hosts has no ::1 alias besides localhost (e.g. ip6-localhost)");
+    check(!v4Name.empty(),
+          ctx + ": /etc/hosts has no 127.x alias besides localhost (e.g. raspberrypi)");
+    MockDns mock;
+    std::string resolv = writeTextFile(dir, "resolv_hosts.conf", "nameserver 127.0.0.1\n");
+    EnvPairs env = {{"H_RESOLV_CONF", resolv}, {"H_DNS_PORT", std::to_string(mock.port)}};
+    if (!v6Name.empty()) {
+        runNativeClientSuccess(dir, v6Name, "etc_hosts_v6", patternData(3000, 51), true,
+                               INADDR_ANY, env);
+        std::string upper = v6Name;
+        for (char& c : upper) {
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        }
+        runNativeClientSuccess(dir, upper, "etc_hosts_v6_upper", patternData(1000, 52), true,
+                               INADDR_ANY, env);
+    }
+    if (!v4Name.empty()) {
+        runNativeClientSuccess(dir, v4Name, "etc_hosts_v4", patternData(2500, 53), false,
+                               INADDR_ANY, env);
+    }
+    check(mock.udpQueries.load() == 0,
+          ctx + ": /etc/hosts hits must not query DNS (got " +
+              std::to_string(mock.udpQueries.load()) + " queries)");
+}
+
+// Mock-DNS resolution: A/AAAA, CNAME (single and chained, compressed names
+// and owner pointers), case/trailing-dot normalization, wrong-ID rejection,
+// TC -> DNS-over-TCP fallback, NXDOMAIN, CNAME loop, compression-pointer
+// loops/out-of-bounds/truncation, timeout retry, no-nameserver and
+// multi-nameserver fallback.
+void testDnsResolution(const TempDir& dir) {
+    const std::string ctx = "dns";
+    MockDns mock;
+    std::string resolv = writeTextFile(dir, "resolv_dns.conf", "nameserver 127.0.0.1\n");
+    EnvPairs env = {{"H_RESOLV_CONF", resolv}, {"H_DNS_PORT", std::to_string(mock.port)}};
+    {
+        Listener v4;
+        runNativeClientSuccess(dir, "v4.test", "dns_a", patternData(6000, 71), false,
+                               INADDR_LOOPBACK, env);
+        check(mock.saw("v4.test/1"), ctx + ": mock did not see the A query for v4.test");
+        check(mock.saw("v4.test/28"), ctx + ": mock did not see the AAAA query for v4.test");
+    }
+    {
+        Listener v4;
+        runNativeClientSuccess(dir, "V4.Test.", "dns_case_dot", patternData(2000, 72), false,
+                               INADDR_LOOPBACK, env);
+        check(mock.saw("v4.test/1"),
+              ctx + ": hostname was not lowercased/trailing-dot-stripped before the query");
+    }
+    {
+        runNativeClientSuccess(dir, "v6.test", "dns_aaaa", patternData(4000, 73), true, INADDR_ANY,
+                               env);
+        check(mock.saw("v6.test/28"), ctx + ": mock did not see the AAAA query for v6.test");
+        check(mock.saw("v6.test/1"), ctx + ": mock did not see the A query for v6.test");
+    }
+    {
+        // A -> 127.0.0.1 (nothing listening there), AAAA -> ::1: the client
+        // must try the addresses in order and fall back to the IPv6 answer.
+        runNativeClientSuccess(dir, "both.test", "dns_a_then_aaaa", patternData(3000, 74), true,
+                               INADDR_ANY, env);
+        check(mock.saw("both.test/1") && mock.saw("both.test/28"),
+              ctx + ": both.test A/AAAA queries missing");
+    }
+    {
+        Listener v4;
+        runNativeClientSuccess(dir, "cname.test", "dns_cname", patternData(3500, 75), false,
+                               INADDR_LOOPBACK, env);
+        check(mock.saw("cname.test/1"), ctx + ": cname.test query missing");
+    }
+    {
+        Listener v4;
+        runNativeClientSuccess(dir, "chain.test", "dns_cname_chain", patternData(1500, 76), false,
+                               INADDR_LOOPBACK, env);
+        check(mock.saw("chain.test/1"), ctx + ": chain.test query missing");
+    }
+    {
+        Listener v4;
+        runNativeClientSuccess(dir, "badid.test", "dns_badid", patternData(1200, 77), false,
+                               INADDR_LOOPBACK, env);
+    }
+    {
+        Listener v4;
+        int before = mock.tcpQueries.load();
+        runNativeClientSuccess(dir, "tc.test", "dns_tc_tcp_fallback", patternData(1300, 78), false,
+                               INADDR_LOOPBACK, env);
+        check(mock.tcpQueries.load() > before,
+              ctx + ": TC-truncated UDP reply did not trigger DNS-over-TCP fallback");
+        check(mock.saw("tcp:tc.test/1"), ctx + ": mock TCP handler did not see tc.test");
+    }
+    {
+        Listener v4;
+        const int port = v4.port;
+        runNativeClientFailure(dir, "loop.test", port,
+                               "connect=err:connect: cannot resolve host loop.test",
+                               "dns_cname_loop", env);
+        runNativeClientFailure(dir, "ptrloop.test", port,
+                               "connect=err:connect: cannot resolve host ptrloop.test",
+                               "dns_ptr_loop", env);
+        runNativeClientFailure(dir, "badptr.test", port,
+                               "connect=err:connect: cannot resolve host badptr.test",
+                               "dns_bad_ptr", env);
+        runNativeClientFailure(dir, "trunc.test", port,
+                               "connect=err:connect: cannot resolve host trunc.test",
+                               "dns_truncated", env);
+        runNativeClientFailure(dir, "nxdomain.test", port,
+                               "connect=err:connect: cannot resolve host nxdomain.test",
+                               "dns_nxdomain", env);
+        check(mock.saw("nxdomain.test/1"), ctx + ": nxdomain.test query missing");
+    }
+    {
+        // H_RESOLV_CONF with no nameserver lines fails immediately (no query).
+        std::string empty = writeTextFile(dir, "resolv_nons.conf",
+                                          "# no nameserver here\nsearch example.test\n");
+        int before = mock.udpQueries.load();
+        EnvPairs envNoNs = {{"H_RESOLV_CONF", empty}, {"H_DNS_PORT", std::to_string(mock.port)}};
+        long long t0 = nowMs();
+        runNativeClientFailure(dir, "noresolv.test", 80,
+                               "connect=err:connect: cannot resolve host noresolv.test",
+                               "dns_no_nameserver", envNoNs);
+        long long dt = nowMs() - t0;
+        check(mock.udpQueries.load() == before,
+              ctx + ": no-nameserver config must not send DNS queries");
+        check(dt < 1000, ctx + ": no-nameserver failure took too long (" + std::to_string(dt) +
+                               " ms)");
+        // H_RESOLV_CONF pointing at a missing file behaves the same.
+        EnvPairs envMissing = {{"H_RESOLV_CONF", dir.path + "/does-not-exist.conf"},
+                               {"H_DNS_PORT", std::to_string(mock.port)}};
+        runNativeClientFailure(dir, "noresolv.test", 80,
+                               "connect=err:connect: cannot resolve host noresolv.test",
+                               "dns_missing_resolv", envMissing);
+    }
+    {
+        // First nameserver is unreachable (ICMP port unreachable on loopback),
+        // second one answers.
+        std::string multi = writeTextFile(dir, "resolv_multi.conf",
+                                          "nameserver 127.0.0.2\nnameserver 127.0.0.1\n");
+        EnvPairs envMulti = {{"H_RESOLV_CONF", multi}, {"H_DNS_PORT", std::to_string(mock.port)}};
+        Listener v4;
+        runNativeClientSuccess(dir, "v4.test", "dns_multi_server", patternData(800, 79), false,
+                               INADDR_LOOPBACK, envMulti);
+    }
+    {
+        // IPv6 nameserver entry ("nameserver ::1") shares the H_DNS_PORT.
+        check(mock.udp6Fd >= 0, ctx + ": mock could not bind an IPv6 UDP listener on ::1");
+        std::string resolv6 = writeTextFile(dir, "resolv_v6.conf", "nameserver ::1\n");
+        EnvPairs env6 = {{"H_RESOLV_CONF", resolv6}, {"H_DNS_PORT", std::to_string(mock.port)}};
+        Listener v4;
+        runNativeClientSuccess(dir, "v4.test", "dns_v6_nameserver", patternData(700, 80), false,
+                               INADDR_LOOPBACK, env6);
+    }
+    {
+        // No reply: A query is retried (2 x 1 s) and the AAAA query is skipped
+        // because no server answered the A query at all.
+        Listener unused;
+        auto bytes = buildNativeClient("timeout.test", static_cast<uint64_t>(unused.port));
+        std::string path = writeElf(dir, "client_fail_dns_timeout.elf", bytes);
+        long long t0 = nowMs();
+        Child child = spawnElf(path, env);
+        expectExactLines(child, {"connect=err:connect: cannot resolve host timeout.test"},
+                         "native_client_fail_dns_timeout", 2);
+        long long dt = nowMs() - t0;
+        check(dt >= 1500, ctx + ": timeout test returned too early (" + std::to_string(dt) +
+                               " ms); expected >= 1500 ms for 2 x 1 s retries");
+        check(dt <= 8000, ctx + ": timeout test took too long (" + std::to_string(dt) + " ms)");
+        check(mock.saw("timeout.test/1"), ctx + ": timeout.test A query not observed");
+        check(!mock.saw("timeout.test/28"),
+              ctx + ": AAAA query must be skipped after the A query timed out on every server");
+    }
 }
 
 // Misc error / clamp / Unit-layout probe.  A host listener occupies one port;
@@ -2089,6 +2871,15 @@ int main() {
         ++groups;
         printf("[test] misc errors (invalid fds/ports/hosts, bind occupied, clamps)\n");
         testMiscProbe(tmp);
+        ++groups;
+        printf("[test] IPv6 literals, brackets, mapped IPv4, localhost fallback\n");
+        testIpv6Connect(tmp);
+        ++groups;
+        printf("[test] /etc/hosts names (IPv4/IPv6, case-insensitive, DNS precedence)\n");
+        testEtcHosts(tmp);
+        ++groups;
+        printf("[test] DNS resolution (mock server: A/AAAA/CNAME/TC/TCP/errors)\n");
+        testDnsResolution(tmp);
         ++groups;
     } catch (const TestFailure& e) {
         fprintf(stderr, "FAIL: %s\n", e.what());
