@@ -4,12 +4,12 @@
 
 ## 0.5.0-dev — 未发布（预开发）
 
-在 `0.4.0` 基础上补齐并增强原生后端：性能达到普通语言水平、补齐并发/网络/FFI/语言特性与工具链；尚未发布、未切换默认后端。
+在 `0.4.0` 基础上补齐并增强原生后端：性能达到普通语言水平、补齐并发/网络/FFI/语言特性与工具链；**移除 C++ 后端**，原生成为默认且唯一后端；尚未发布。
 
 ### Added — 语言与并发
 
-- **trait 默认方法**：trait 方法可带默认函数体，impl 可省略或覆盖；支持 `Self`、泛型 trait impl、多 trait、默认方法互调；两后端（C++ 参考/原生）输出一致；新增 run/native probe/compile_fail 测试；`docs/SPEC.md` 已更新
-- **有界 Channel + `try_send`/`len`**：`channel<T>(capacity)`（capacity<=0 panic，文本两后端一致）；有界满时 `send` 阻塞等待空位、关闭时唤醒并 panic；`try_send(v)->Bool`（满返回 false，closed 与 send 一致 panic）；`len()->Int` 返回当前队列长度；C++ 后端 mutex/cv，原生后端自旋锁+FIFO+futex 事件字；无界 `channel<T>()` 兼容不变；新增 10 个 run 测试 + 2 个 native probe
+- **trait 默认方法**：trait 方法可带默认函数体，impl 可省略或覆盖；支持 `Self`、泛型 trait impl、多 trait、默认方法互调；语言行为与既有参考一致（当时由双后端测试覆盖，C++ 后端移除后由冻结 golden 覆盖）；新增 run/compile_fail 测试；`docs/SPEC.md` 已更新
+- **有界 Channel + `try_send`/`len`**：`channel<T>(capacity)`（capacity<=0 panic，错误文本符合规范）；有界满时 `send` 阻塞等待空位、关闭时唤醒并 panic；`try_send(v)->Bool`（满返回 false，closed 与 send 一致 panic）；`len()->Int` 返回当前队列长度；原生后端以自旋锁 + FIFO + futex 事件字实现；无界 `channel<T>()` 兼容不变；新增 10 个 run 测试 + 2 个 native probe
 
 ### Added — 原生网络与 FFI（阶段二）
 
@@ -22,13 +22,18 @@
 - **Array<Bool> 字节紧凑表示**：每元素 1 字节（普通 Array 布局不变）；新增 `h_rt_barr_*` 运行时标签并覆盖字面量/filled_array/push/pop/clear/reverse/contains/slice/join/遍历/索引/赋值/clone/==/打印/泛型/嵌套/Map keys/values；sieve 约 388→**约 180ms**，RSS 约 78MB→10MB；新增 4 个 run 测试 + `tests/tools/rt_barr_test.cpp`
 - **运行时字级优化**：`h_rt_realloc`/字符串 concat/eq/cmp 与数组克隆/slice 改为字级复制（32B 展开+8B+尾部）；`h_rt_arr_sort_int` 改为小数组插入排序 + 6×11-bit LSD 基数排序（临时缓冲 mmap/munmap）；`h_rt_arr_push` 容量足够快路径；`h_rt_alloc` 自旋锁快路径；sort 约 613→**约 104ms**（高于 C++ `std::sort` 参考）；新增 `rt_sort_test`/`rt_word_test` 自测
 - **代码生成优化**：while 循环倒置、计数求和 while 闭式归约（模 2^64 精确、INT64_MAX 回退通用循环）、递归基例 shrink-wrap（fib 约 90.7→**约 52ms**）、范围 for 直接寄存器迭代、frame slot 溢出替代动态 push/pop、`ldrReg/strReg` 数组寻址、条件分支融合泛化、死结果消除、Array/Map 局部变量寄存器提升（带预算）
-- **0.5.0-dev 非正式实测**（共享机器有负载，正式基准见后续刷新）：native `fib` ~52ms、`loop_sum` ~0.18ms（闭式）、`sieve` ~182ms、`sort` ~104ms；相对 C++ 参考 fib 1.7x/sieve 2.6x（较慢），loop_sum/sort 更快；对 Go 多数基准更快（sieve 慢约 14%），对 Java 全部更快；详细路线见 `docs/PERF_PLAN.md`
+- **官方基准（0.5.0-dev，native-only，3 次中位数，`benchmarks/RESULTS.md`）**：`fib` 66.09ms、`loop_sum` 0.19ms（闭式）、`sieve` 175.61ms、`sort` 100.61ms；相对手写 C++ `-O3` 参考：sort 快 1.82x、loop_sum 快 5.28x，fib 慢约 2.22x、sieve 慢约 2.56x；对 Go：fib 0.86x、sieve 0.90x（略慢），loop_sum/sort 显著更快；对 Java 全部更快（最低 1.23x）；编译约 4–15ms、ELF 约 69KB。详见 `docs/PERF_PLAN.md` 与 `benchmarks/RESULTS.md`
+
+### Added — >8 参数支持（原生后端）
+
+- **任意数量 H 参数**：原生后端统一调用者栈暂存/被调用者按 `x29` 相对读取约定；前 8 个整数走 `x0–x7`、前 8 个浮点走 `d0–d7`（保持 <=8 参数 ABI 不变），超出参数留在调用者栈槽；覆盖普通函数、方法（含 receiver）、静态方法、trait 方法、字段函数值、闭包/lambda、命名函数值、递归/嵌套调用与左到右求值；>8 参数时禁用递归 shrink-wrap 快路径；C `extern "C"` 路径保持 C ABI/寄存器限制
+- 新增 `tests/run/many_params*` 3 个运行测试（Int/String/Bool/结构体/枚举/数组/Map、混合 Int+Float、方法/闭包/递归/克隆语义）；原“9 参数应报错”检查改为 `native/many_params_supported`
 
 ### Added — 工具链
 
 - **LSP 增强**：`textDocument/completion`（局部/参数/顶层/内建/`.`/`::` 成员补全）、`textDocument/documentSymbol`、`textDocument/prepareRename` 与 `textDocument/rename`（当前支持函数内局部变量/参数的作用域感知重命名）；capabilities 更新；LSP 测试 13 项通过（新增 completion_local/completion_globals/document_symbol/prepare_rename/rename_local）
 - **版本与发布策略**：全部版本保持 `0.x` 预开发编号（当前主干 `0.5.0-dev`）；GitHub Release 全部标记为 pre-release（预发布）；0.1.0/0.2.0 仅保留版本记录页（源码快照未保留），0.3.0/0.4.0 提供源码包
-- **测试**：合入后 `python3 tests/run_tests.py` **291 passed, 0 failed**；更新后的 `tests/native_diff.py` 差分审计与基准待 0.5.0-dev 统一刷新
+- **测试**：`python3 tests/run_tests.py` **297 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **183/183 passed**（run 66 + probes 48 + native 15 + compile_fail 50 + probe_compile_fail 4）；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
 
 ### Removed — C++ 后端彻底移除
 
@@ -36,15 +41,15 @@
 - 原生后端成为默认且唯一后端；`--backend=cpp`、`--backend=auto`、`--emit-cpp` 明确拒绝并给出“C++ backend removed”诊断；`--backend=native` 保留兼容为无操作；`--release`/`--debug` 保留兼容为无操作（原生输出始终优化）
 - `hydrogen test` 默认走原生 test 模式（worker 线程 + panic 捕获）；`hydrogen run/build` 默认产出原生静态/动态 ELF
 - LSP 改用独立 `src/hjson.hpp` 处理 JSON-RPC，不再依赖生成代码运行时
-- CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **291 passed, 0 failed**
+- CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **297 passed, 0 failed**
 - `tests/native_diff.py` 改为冻结 golden 回归审计（不再构建 C++ 参考）；`benchmarks/run_bench.py` 改为 native-only 口径（C++ 列仅手写参考程序）；sanitizer/fuzz/工具脚本同步移除 C++ 后端依赖
 
 ### Known limitations（0.5.0-dev）
 
-- 原生后端仍拒绝 >8 个函数参数/闭包参数的调用（正在补齐）；x86-64 Linux 仅编码器/ELF 基础设施未接入代码生成；x86-64 Windows（PE64）未实现；未自举
+- x86-64 Linux 仅编码器/ELF 基础设施未接入代码生成；x86-64 Windows（PE64）未实现；未自举
 - 原生 TCP 仅 client 支持 IPv6，`tcp_listen` 仍 IPv4 0.0.0.0；无 TLS/DoT/DNS 缓存/search 域名；阻塞式超时重试（每 nameserver 2s）
-- FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
-- 性能：sieve 仍慢于 `-O3` C++（约 2.6x；Array<Bool> 已字节紧凑，未位打包）；fib 约 1.2–1.7x C++；Array<Bool> 非位打包；无边界检查消除/SSA/内联框架
+- FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数的 C ABI 调用、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
+- 性能：sieve 仍慢于 `-O3` C++（约 2.6x）；fib 慢约 2.2x；Array<Bool> 已字节紧凑但未位打包；无通用边界检查消除/SSA/内联框架
 - 新功能仍未做：`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、运算符重载、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等
 - 运行时堆来自 bump allocator 不回收；线程栈 1MiB 不回收；每线程创建有固定内存成本
 

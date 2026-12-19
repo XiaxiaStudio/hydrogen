@@ -10,7 +10,7 @@
 > 版本策略：所有版本保持 `0.x` 预开发编号，完全成型前不发布 1.0；所有 GitHub Release 均标记为 pre-release。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
 > 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；单一原生后端）
-> 测试：主干 `0.5.0-dev` 当前 **291 项**端到端检查全部通过（见第 6 节）；另有运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
+> 测试：主干 `0.5.0-dev` 当前 **297 项**端到端检查全部通过（见第 6 节）；另有运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
 
 ---
 
@@ -19,7 +19,7 @@
 ```bash
 cd hydrogen
 make                    # 仅构建编译器 build/hydrogen（C++20）
-make test               # 端到端测试套件（291 项）
+make test               # 端到端测试套件（297 项）
 make examples           # 运行 examples/ 下的示例（跳过交互式 HTTP 服务/客户端）
 make bench              # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / Python / Node.js）
 make test-sanitize      # ASan/UBSan 检查（编译器 + 原生构建 + 程序管线）
@@ -55,8 +55,9 @@ cd myapp
 - **语言/并发**：trait 默认方法（`Self`/泛型 impl/多 trait/覆盖）；有界 `channel<T>(capacity)` + `try_send`/`len`、满时阻塞与 close 唤醒
 - **网络/FFI**：TCP DNS 解析（`/etc/hosts`、`/etc/resolv.conf`、UDP A/AAAA、TCP 回退/重试）与 IPv6 客户端连接；FFI 阶段二（头文件原型解析/ABI 推断/兼容性校验、`[ffi.abi]`、DSO `.dynsym` 符号校验、SONAME/`DT_RUNPATH`）
 - **工具链**：LSP completion/documentSymbol/prepareRename/rename（作用域内局部变量/参数）
+- **>8 参数**：原生后端支持任意数量 H 函数/方法/闭包/lambda 参数（前 8 个走寄存器，超出部分经调用者栈槽传递；保持 <=8 参数 ABI 不变）；C FFI >8 参数仍受限
 - **性能**：Array<Bool> 字节紧凑表示（sieve RSS 约 78MB→10MB）、运行时字级复制、6×11-bit 基数排序（Int sort 约 613→约 104ms）、push/alloc 快路径、闭式计数求和循环、递归基例 shrink-wrap、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 局部变量寄存器提升
-- **测试与验证**：291 项端到端测试全过（移除 C++ 后端适配）；`tests/native_diff.py` 改为冻结 golden 回归审计；sanitizer/fuzz/模块自测同步去 C++ 后端依赖；基准脚本改为 native-only 口径
+- **测试与验证**：297 项端到端测试全过（移除 C++ 后端适配）；`tests/native_diff.py` 改为冻结 golden 回归审计；sanitizer/fuzz/模块自测同步去 C++ 后端依赖；基准脚本改为 native-only 口径
 
 已经实现并测试：
 
@@ -65,7 +66,7 @@ cd myapp
 - **自研原生后端（ARM64，唯一后端）**：AArch64 编码器 + ELF64 生成器（静态自包含/动态 FFI），纯系统调用运行时模块（`native_runtime`/`native_rt_{str,float,map,io,json,math,net,thread,ffi}`），完整核心语言、并发、FFI、test 模式与性能优化；`ecosystem` 见 4.20
 - **工具链**：CLI `run/build/check/test/new/init/fmt/lsp/version/help`；包/项目管理（`hydrogen.toml`、路径/git 依赖、semver、`hydrogen.lock`、缓存）；格式化器（幂等、保留注释、`--check`）；LSP（诊断、hover、definition、formatting、completion、documentSymbol、prepareRename/rename）
 - **x86-64 基础设施**：`src/x64.*` 独立编码器 + 静态 ELF64 生成器（152 指令用例/290 检查/4 ELF 夹具，经 objdump/capstone 与 qemu-x86_64 验证）；尚未接入 H 代码生成/主构建
-- **测试与质量**：291 项端到端检查（默认/运行测试 63、原生运行 63、编译失败 50、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1）；冻结 golden 回归审计；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
+- **测试与质量**：297 项端到端检查（默认/运行测试 66、原生运行 66、编译失败 50、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1=297）；冻结 golden 回归审计；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
 
 尚未实现/限制见第 8 节与 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -73,43 +74,43 @@ cd myapp
 
 ## 3. 性能
 
-基准环境：ARM64 Linux（Raspberry Pi / Cortex-A76 类，4 核，16 KB 页内核），g++ 14.2，Go 1.27.5，OpenJDK 21.0.13（Corretto），Python 3.13，Node.js 26；3 次全新进程运行的中位数，输出经跨语言校验一致（`benchmarks/run_bench.py`，结果写入 [benchmarks/RESULTS.md](benchmarks/RESULTS.md) 与 `latest_results.json`）。本轮测量期间机器有并行负载，重建/静默机器后的最终数字以 `benchmarks/RESULTS.md` 为准。
+基准环境：ARM64 Linux（Raspberry Pi / Cortex-A76 类，4 核，16 KB 页内核），g++ 14.2，Go 1.27.5，OpenJDK 21.0.13（Corretto），Python 3.13，Node.js 26；3 次全新进程运行的中位数，输出经跨语言校验一致（`benchmarks/run_bench.py`，结果写入 [benchmarks/RESULTS.md](benchmarks/RESULTS.md) 与 `latest_results.json`）。
 
 ### 3.1 当前基准（0.5.0-dev，唯一原生后端）
 
 | benchmark | H (ms) | C++ 参考 (ms) | Go (ms) | Java (ms) | Python (ms) | Node.js (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| fib(35) | 72.49 | 57.35 | 119.56 | 247.90 | 3220.71 | 379.61 |
-| loop_sum(5e7) | 3.98 | 5.98 | 35.94 | 71.61 | 7717.64 | 466.90 |
-| sieve(1e7) | 178.80 | 68.37 | 165.45 | 222.30 | 226.06 | 216.11 |
-| sort(2e6) | 108.83 | 193.24 | 247.41 | 376.71 | 3177.53 | 2613.18 |
+| fib(35) | 66.09 | 29.74 | 56.69 | 81.51 | 2097.07 | 209.08 |
+| loop_sum(5e7) | 0.19 | 1.01 | 35.88 | 71.54 | 7514.66 | 465.52 |
+| sieve(1e7) | 175.61 | 68.48 | 158.63 | 215.43 | 223.28 | 219.00 |
+| sort(2e6) | 100.61 | 183.37 | 246.63 | 351.34 | 2981.79 | 2604.84 |
 
 时间比 `X/H`（X 时间 / H 时间；**>1 表示 H 更快**）：
 
 | benchmark | C++/H | Go/H | Java/H | Python/H | Node.js/H |
 |---|---:|---:|---:|---:|---:|
-| fib | 0.79x | 1.65x | 3.42x | 44.43x | 5.24x |
-| loop_sum | 1.50x | 9.02x | 17.97x | 1936.98x | 117.18x |
-| sieve | 0.38x | 0.93x | 1.24x | 1.26x | 1.21x |
-| sort | 1.78x | 2.27x | 3.46x | 29.20x | 24.01x |
+| fib | 0.45x | 0.86x | 1.23x | 31.73x | 3.16x |
+| loop_sum | 5.28x | 187.10x | 373.06x | 39187.65x | 2427.60x |
+| sieve | 0.39x | 0.90x | 1.23x | 1.27x | 1.25x |
+| sort | 1.82x | 2.45x | 3.49x | 29.64x | 25.89x |
 
 构建开销（H 原生后端；编译只写 ELF，不调用外部工具链）：
 
 | benchmark | 编译 (ms) | ELF (KB) |
 |---|---:|---:|
-| fib | 12.5 | 68.9 |
-| loop_sum | 10.5 | 68.9 |
-| sieve | 5.2 | 68.9 |
-| sort | 3.5 | 69.0 |
+| fib | 5.3 | 68.9 |
+| loop_sum | 14.9 | 68.9 |
+| sieve | 3.6 | 68.9 |
+| sort | 13.1 | 69.0 |
 
 ### 3.2 如何理解这些数字（诚实说明）
 
 - H **只有自研原生后端**；表中 C++ 列是手写 C++ 参考程序经 `g++ -O3` 编译的结果，仅用于对照，不是 H 生成的代码。
-- 对 C++：`sort` 明显更快（约 1.8x），`fib`/`sieve` 仍慢（分别约 1.26x / 2.6x，另有负载/频率波动影响）；`loop_sum` 对 H 与 C++ 参考都被归约为闭式求和（H 的闭式实现保持 2^64 回绕语义），短进程时间主要反映启动开销，因此比值波动较大。
-- 对 Go/Java：4 个基准中 `fib`/`loop_sum`/`sort` 明显更快，`sieve` 与 Go 基本持平到略慢（约 0.93x），均快于 Java（最低 1.24x）；短基准包含 Go 进程启动/JVM 启动时间。Go/Java 执行真实循环（`loop_sum` 的闭式归约仅 H/C++）。
-- 对 Python/Node.js：约 1.2x–1900x，主要来自 AOT 编译与无解释/JIT 预热；`sieve` 因同样执行字节数组筛选，优势较小。
-- 0.5.0-dev 的原生优化：Array<Bool> 字节紧凑（1B/元素）、运行时字级复制、Int 数组 6×11-bit LSD 基数排序、Array/Map 局部变量寄存器提升、标量寄存器提升（X19–X28）、循环倒置、计数求和 while 闭式归约、递归基例 shrink-wrap、条件/分支融合、范围 for 直接寄存器、frame-slot 溢出。
-- 仍未做：Array<Bool> 位打包、通用边界检查消除、SSA/内联/循环优化框架、Map 哈希、字符串构建器；当前性能目标仍是接近 C++ 并在更多场景快于 Go/Java，不宣称“全面最快”。路线见 [docs/PERF_PLAN.md](docs/PERF_PLAN.md)。
+- 对 C++：`sort` 快 1.82x、`loop_sum` 快 5.28x（两者都做闭式归约），但 `fib` 慢约 2.22x（0.45x）、`sieve` 慢约 2.56x（0.39x）；整体互有胜负，尚非全面持平。
+- 对 Go：`loop_sum` 快 187x、`sort` 快 2.45x；`fib`（0.86x）与 `sieve`（0.90x）仍略慢于 Go。对 Java：4 个基准全部更快（最低 1.23x）。短基准包含 Go 进程启动/JVM 启动时间；Go/Java 执行真实循环，而 `loop_sum` 的闭式归约仅 H/C++。
+- 对 Python/Node.js：约 1.25x–39000x，主要来自 AOT 编译与无解释/JIT 预热；`sieve` 因同样执行字节数组筛选，优势较小（约 1.25x）。
+- 0.5.0-dev 的原生优化：Array<Bool> 字节紧凑（1B/元素）、运行时字级复制、Int 数组 6×11-bit LSD 基数排序、Array/Map 局部变量寄存器提升、标量寄存器提升（X19–X28）、循环倒置、计数求和 while 闭式归约、递归基例 shrink-wrap、条件/分支融合、范围 for 直接寄存器、frame-slot 溢出、>8 参数调用者栈传参。
+- 仍未做：Array<Bool> 位打包、通用边界检查消除、SSA/内联/循环优化框架、Map 哈希、字符串构建器；性能目标仍是接近 C++ 并在更多场景快于 Go/Java，不宣称“全面最快”。路线见 [docs/PERF_PLAN.md](docs/PERF_PLAN.md)。
 - 基准方法：同一算法、同一输入、全新进程、包含启动时间；C++ 参考实现 `-O3 -DNDEBUG`；先热身一次，再取 3 次中位数；所有语言输出必须一致。
 
 ### 3.3 轻量指标（当前）
@@ -117,7 +118,7 @@ cd myapp
 - 编译器单二进制：release 构建约 1.9 MB（含 LSP、格式化器、原生编码器/运行时发射器/代码生成；无嵌入 C++ 运行时头文件）
 - Hello World：静态自包含原生 ELF 约 69 KB（无 libc/libm/解释器）
 - 运行时：原生后端编码器/运行时发射器/代码生成约 20,000 行 C++（生成纯 AArch64 机器码）；H 程序运行时不依赖 C++ 运行时
-- 编译 Hello World：约 3–10 ms（原生后端直接写 ELF；无外部进程）
+- 编译 Hello World：约 3–15 ms（原生后端直接写 ELF；无外部进程）
 - 无 tracing GC、无 JIT、无后台线程、无强制运行时服务
 - H 编译器本身零第三方依赖，仅使用 C++ 标准库
 
@@ -459,7 +460,7 @@ match j {
 - **test 模式**：`hydrogen test`（默认原生）；每项测试在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续，输出/退出码对齐规范
 - **运行时内建**：JSON、`env/read_line/read_file/write_file`、时间、`exec`、DNS/IPv6/TCP、数学
 - **性能优化**：标量/Array/Map 局部变量寄存器提升、整数快速路径、while/if 条件分支融合、循环倒置、范围 for 直接寄存器、计数求和 while 闭式归约（严格 2^64 回绕语义）、递归基例 shrink-wrap、frame-slot 溢出、Array<Bool> 字节紧凑（1B/元素）、运行时字级复制、Int 数组 LSD 基数排序（6×11-bit）、push/alloc 快路径
-- **限制**：>8 参数调用（补齐中）；FFI 主线程/C float/按值结构体/回调/数据符号/变参/ >8 参数；数学极端参数非全面 bit-exact；bump allocator 不回收堆与线程栈；TCP 无 TLS/DoT/缓存/超时取消且 listen 仅 IPv4；无 async/select；x86-64 H 后端与 Windows 未实现；未自举
+- **限制**：FFI 主线程/C float/按值结构体/回调/数据符号/变参/C ABI >8 参数；数学极端参数非全面 bit-exact；bump allocator 不回收堆与线程栈；TCP 无 TLS/DoT/缓存/超时取消且 listen 仅 IPv4；无 async/select；x86-64 H 后端与 Windows 未实现；未自举
 - **示例**：`examples/` 全部 9 个示例均由原生后端运行（`make examples` 跳过需要交互的 HTTP server/client）
 
 ## 5. 命令行
@@ -519,7 +520,7 @@ atoi = "s32"
 
 ```bash
 make                # 构建 build/hydrogen（C++20）
-make test           # 端到端测试（291 项）
+make test           # 端到端测试（297 项）
 make test-sanitize  # ASan/UBSan 检查（编译器前端 + 原生构建 + 原生程序管线）
 make fuzz           # 确定性 fuzz 冒烟（随机字节/token/示例变异 + 原生构建）
 make examples       # 运行示例（跳过需要手工交互的 HTTP 服务/客户端）
@@ -527,14 +528,14 @@ make bench          # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / 
 make clean          # 清理 build/、.hydrogen/
 ```
 
-测试套件结构（共 291 项，以 `python3 tests/run_tests.py` 输出为准）：
+测试套件结构（共 297 项，以 `python3 tests/run_tests.py` 输出为准）：
 
-- `tests/run/`（63）：默认原生后端运行测试（`.out`/`.exit`/`.err` 期望；可带 `.args`、`.in`、`.flags`）
+- `tests/run/`（66）：默认原生后端运行测试（`.out`/`.exit`/`.err` 期望；可带 `.args`、`.in`、`.flags`）
 - `tests/test_blocks/`（1）：`hydrogen test` 测试块（原生 test 模式）
 - `tests/compile_fail/`（50）：编译失败诊断（stderr 必须包含 `.err` 子串）
 - `tests/cli/`（11）：version/help/build+run（默认原生静态 ELF）、`--emit-cpp` 已移除报错、check、no main、test 目录、args/stdin、缺失文件/import、项目 `new`/`init`/`run`/`build`/`test`/依赖/lockfile/版本不匹配/git 依赖
-- `tests/native/`（19）：15 个原生运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX）+ **默认后端无 PATH/CXX 自包含 ELF** + `--backend=cpp` 被拒绝 + >8 参数暂不支持错误（补齐后改为支持测试）
-- 原生运行测试（63）：全部 `tests/run/*.hy` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
+- `tests/native/`（19）：15 个原生运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX）+ **默认后端无 PATH/CXX 自包含 ELF** + `--backend=cpp` 被拒绝 + >8 参数（`native/many_params_supported`）成功运行
+- 原生运行测试（66）：全部 `tests/run/*.hy` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
 - 语义探针（48）：`tests/native_probes/*.hy` 逐项比对 `.out/.exit/.err`（并发/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO/clock、DNS/TCP 等）
 - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`
 - `tests/fmt/`（8）、`tests/http/`（4）、`tests/lsp/`（13）：格式化器/HTTP 示例/LSP（含 completion、documentSymbol、prepareRename/rename）
@@ -542,7 +543,7 @@ make clean          # 清理 build/、.hydrogen/
 - `tests/tools/`：运行时模块独立自测（`rt_{str,float,map,io,json,math,net,thread,barr,sort,word}_test`、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/`）与 `x64_selftest`；测试专用参考辅助 `ref_ops.hpp` 不属于编译器/运行时
 - `tests/run_tests.py` 统一测试入口；`tests/run_sanitizers.sh` ASan/UBSan；`tests/fuzz_smoke.py` fuzz
 
-当前结果：**291 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计、运行时自测、sanitizer、fuzz 与 x86-64 自测结果见相应报告与脚本（提交前会重新运行确认）。
+当前结果：**297 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **183/183**；`tests/run_sanitizers.sh` 通过；`tests/fuzz_smoke.py` 270 次运行 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
 
 **基准工具链**：`benchmarks/run_bench.py` 会探测 `go`、`java`/`javac`、`node`；也可通过 `GO`、`JAVA`、`JAVAC` 环境变量指定，或在 `~/toolchains/go/bin/go`、`~/toolchains/jdk-*/bin/` 下查找。
 
@@ -599,7 +600,7 @@ hydrogen/
 ## 8. 已知限制
 
 - **平台/后端**：唯一后端为自研原生后端，仅 ARM64 Linux 完整实现；x86-64 仅有独立编码器/ELF 基础设施（`src/x64.*`，未接入 H 代码生成）；x86-64 Linux 原生后端、x86-64 Windows PE64 未实现；尚未自举。
-- **原生后端**：>8 个函数/闭包参数暂不支持（补齐中）；数学极端参数/NaN payload 非全面 bit-exact（见 4.20/docs）；bump allocator 不回收堆内存，线程栈 1 MiB 不回收；未做 Array<Bool> 位打包、边界检查消除、SSA/内联/循环优化等进阶优化；当前性能见 `benchmarks/RESULTS.md`。
+- **原生后端**：数学极端参数/NaN payload 非全面 bit-exact（见 4.20/docs）；bump allocator 不回收堆内存，线程栈 1 MiB 不回收；未做 Array<Bool> 位打包、边界检查消除、SSA/内联/循环优化等进阶优化；当前性能见 `benchmarks/RESULTS.md`。
 - **类型系统**：无递归值类型（可用 `Json` 处理递归数据）；无 `dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、宏、反射、`unsafe`。（trait 默认方法已支持。）
 - **闭包**：按值捕获，不能修改捕获变量；没有引用捕获。
 - **泛型**：无显式类型实参语法；无 const 泛型；结构体/枚举类型参数不能带 trait 约束；`Map` 的泛型键需在实例化时是可哈希类型；泛型构造器（如 `Option::None`）需要类型上下文。
@@ -610,7 +611,7 @@ hydrogen/
 - **数值**：整数溢出回绕（无检查）；浮点到整数转换越界/非有限 panic；整数除零 panic；`fmod`/NaN 比较按规范。
 - **打印**：Map 迭代顺序未指定（线性扫描哈希表）；字面量格式串 `{}` 数量编译期检查，变量格式串运行时检查；Json 对象序列化按键排序。
 - **并发**：`spawn`/Channel 可用（无界与有界）；无 async/await、结构化并发、任务取消/select/超时；线程栈与 Channel 节点不回收；`JoinHandle` 析构分离未 join 线程。
-- **FFI**：仅 `extern "C"` 标量/字符串参数与返回（Int/Float/Bool/String/Unit）；无结构体/枚举按值、指针类型语法、回调/函数指针、数据符号、可变参数封装、>8 参数、C++ 重载/模板解析；C `float` 不支持；头文件扫描为启发式（宏生成原型/复杂 typedef 可能跳过并回退内置表）；FFI 仅主线程；不运行 `__libc_start_main`/atexit/静态析构/flush；DSO 校验仅覆盖被调用符号，不解析符号版本。
+- **FFI**：仅 `extern "C"` 标量/字符串参数与返回（Int/Float/Bool/String/Unit）；无结构体/枚举按值、指针类型语法、回调/函数指针、数据符号、可变参数封装、C ABI >8 参数、C++ 重载/模板解析；C `float` 不支持；头文件扫描为启发式（宏生成原型/复杂 typedef 可能跳过并回退内置表）；FFI 仅主线程；不运行 `__libc_start_main`/atexit/静态析构/flush；DSO 校验仅覆盖被调用符号，不解析符号版本。
 - **TCP/HTTP**：明文 TCP；无 TLS/DoT/DNS 缓存/search 域名；`tcp_read` 单次返回当前可用字节；`tcp_listen` 仅 IPv4；阻塞 IO；HTTP 示例仅用于演示。
 - **工具链**：格式化器保留原始换行结构（不自动重排长行）；LSP 不含顶层/跨文件重命名、code action、语义高亮、增量同步；无调试器/DWARF；包管理无 registry/发布/offline vendor；无 Windows/macOS 支持。
 - **性能承诺**：见第 3 节；当前相对手写 `-O3` C++ 仍有差距（尤其 sieve/fib），对 Go/Java 部分基准更快而非全面领先；对 Python/Node 显著更快。不承诺对所有程序更快。

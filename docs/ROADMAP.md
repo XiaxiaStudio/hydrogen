@@ -9,11 +9,12 @@
 - **语言/并发**：trait 默认方法；有界 Channel（`channel<T>(capacity)`）+ `try_send`/`len`/阻塞 send/close 唤醒；两后端一致测试
 - **网络/FFI**：原生 TCP DNS 解析与 IPv6 client 连接（/etc/hosts、resolv.conf、UDP/TCP 回退、超时重试、mock DNS 457 checks）；FFI 阶段二（头文件 ABI 推断/原型校验、`[ffi.abi]`、DSO 符号校验、SONAME/DT_RUNPATH、ffi_stage2_test 96 项）
 - **性能**：Array<Bool> 字节紧凑（sieve ~388→~182ms、RSS ~78→10MB）；运行时字复制、6×11-bit 基数排序（sort ~613→~104ms）、push/alloc 快路径；闭式求和循环（loop_sum ~0.18ms）、递归基例 shrink-wrap（fib ~90.7→~52ms）、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 指针局部提升
+- **>8 参数支持**：原生后端支持任意数量 H 函数/方法/闭包/lambda 参数（前 8 个走寄存器，超出部分经调用者栈槽；C extern FFI 仍受限）
 - **工具链**：LSP completion/documentSymbol/prepareRename/rename（局部变量）；版本策略调整（全部 0.x 预开发、pre-release）；`tests/native_diff.py` 改为冻结 golden 回归审计；`benchmarks/run_bench.py` 改为 native-only 口径
 - **默认后端切换与 C++ 后端彻底移除**：删除 `src/codegen.*`、`runtime/h_runtime.hpp`、`tools/embed_runtime.py` 与构建期嵌入运行时流程；原生后端成为默认且唯一后端；`--backend=cpp|auto`、`--emit-cpp` 明确拒绝；`hydrogen test` 默认走原生 test 模式；LSP 改用独立 `src/hjson.hpp`；H 程序不再生成 C++、不再需要 g++/汇编器/链接器/libc/libm（FFI 按需动态链接 C/C++ 库）
-- **测试**：**291 passed, 0 failed**；原生差异审计改为 golden 回归；sanitizer/fuzz/模块自测同步移除 C++ 后端依赖
+- **测试**：**297 passed, 0 failed**；冻结 golden 回归审计 **183/183**；sanitizer/fuzz/模块自测通过；基准实测 fib 66.09ms / loop_sum 0.19ms / sieve 175.61ms / sort 100.61ms（详见 `benchmarks/RESULTS.md`）
 
-**仍属后续版本（0.5.x）**：>8 参数支持；更多新功能（dyn Trait/递归类型/标准库等）；x86-64 Linux/Windows 原生后端；持续性能优化（Array<Bool> 位打包、边界检查消除、Map 哈希等）；自举。
+**仍属后续版本（0.5.x）**：更多新功能（dyn Trait/递归类型/标准库等）；x86-64 Linux/Windows 原生后端；持续性能优化（Array<Bool> 位打包、边界检查消除、Map 哈希等）；自举。
 
 ---
 

@@ -241,20 +241,20 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 ## 6. 测试与验证
 
-- 端到端测试：`tests/run_tests.py`（当前 **291 passed, 0 failed**）
-  - `tests/run/*.hy`（63）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
+- 端到端测试：`tests/run_tests.py`（当前 **297 passed, 0 failed**）
+  - `tests/run/*.hy`（66）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
   - `tests/test_blocks/*.hy`（1）：`hydrogen test`（原生 test 模式）。
   - `tests/compile_fail/*.hy`（50）：必须失败，且诊断包含 `.err` 中的子串。
   - CLI 检查（11）：version/help/build/默认原生输出、`--emit-cpp` 已移除报错、check/no-main/test 目录/args+stdin/缺失文件/缺失 import。
   - 项目检查（8）：`new`、`run`、`build`、`test`、`init`、路径依赖+lockfile、版本不匹配、git 依赖+缓存。
-  - 原生后端检查（19）：15 个 `tests/native/*.hy` 运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX、ELF64 AArch64、无 PT_INTERP）+ **默认后端（不传 `--backend`）无 PATH/CXX 仍生成静态 ELF** + 已移除的 `--backend=cpp` 被拒绝 + 暂不支持的 >8 参数报错（待补支持）。
-  - 原生运行测试（63）：全部 `tests/run/*.hy`（含 `ffi_demo`、`threads`、`thread_panic`、`bounded channel` 等）由原生后端运行并逐字节比对 golden 输出。
+  - 原生后端检查（19）：15 个 `tests/native/*.hy` 运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX、ELF64 AArch64、无 PT_INTERP）+ **默认后端（不传 `--backend`）无 PATH/CXX 仍生成静态 ELF** + 已移除的 `--backend=cpp` 被拒绝 + >8 参数（many_params_supported）成功运行。
+  - 原生运行测试（66）：全部 `tests/run/*.hy`（含 `ffi_demo`、`threads`、`thread_panic`、`bounded channel` 等）由原生后端运行并逐字节比对 golden 输出。
   - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`（失败/panic 捕获后继续并 exit 1）。
   - 语义探针（48）：`tests/native_probes/*.hy` 逐项与 `.out/.exit/.err` 比对（并发/Channel/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO 边界、clock 纪元、DNS/TCP 探针等）；`tests/native_probes/compile_fail/` 4 个诊断探针。
   - 格式化器检查（8，含仓库整体 `fmt --check`）、HTTP 示例检查（4）、LSP 检查（新增 completion/documentSymbol/prepareRename/rename 后共 13 项）。
-- `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
+- `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**183/183 passed**（run 66 + probes 48 + native 15 + compile_fail 50 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
 - `tests/tools/`：运行时模块独立自测（`rt_str_test`、`rt_float_test`、`rt_map_test`、`rt_io_test`、`rt_json_test`、`rt_math_test`、`rt_net_test`、`rt_thread_test`、`rt_barr_test`、`rt_sort_test`、`rt_word_test`）、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/` 与 x86-64 编码器自测（`x64_selftest`）；测试专用参考辅助在 `tests/tools/ref_ops.hpp`，不属于编译器或生成程序运行时。
-- `make test-sanitize`：用 ASan/UBSan 构建编译器，扫描前端检查、原生构建与代表性程序运行管线；`make fuzz`：`tests/fuzz_smoke.py` 确定性随机字节/token/示例变异（含原生构建）。
+- `make test-sanitize`：用 ASan/UBSan 构建编译器，扫描前端检查、原生构建与代表性程序运行管线（通过）；`make fuzz`：`tests/fuzz_smoke.py` 确定性随机字节/token/示例变异（含原生构建，270 次运行 0 失败）。
 - 基准：`benchmarks/run_bench.py`（native-only；对比手写 C++ `-O3` 参考及 Go/Java/Python/Node.js），结果写入 `benchmarks/RESULTS.md` 与 `benchmarks/latest_results.json`。
 - 尚无 C++ 单测框架/覆盖率/CI 配置；x86-64 H 后端尚未接入测试矩阵。
 
@@ -308,7 +308,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 0.3.0 重写为 v2 值模型/调用约定；0.4.0 增加并发/FFI/test 模式与性能快速路径：
 
 - **值模型**：统一 8 字节槽；Int/Bool 原始值；Float IEEE-754 位模式；String 指针（长度在 `[ptr-8]`）；Array `[len,cap,data...]`；Struct 字段槽；Enum/Option/Result/Json 16 字节标签块（tag+payload 槽）；Map 运行期头指针；Closure `[code_ptr, captures...]`；Unit=0。
-- **调用约定**：非 Float 参数依次 `x0–x7`，Float 参数依次 `d0–d7`；返回 `x0`/`d0`；闭包环境指针放 `x8`（>8 参数的栈传递约定补齐中）；0.3.0 生成代码不碰 `x19–x28`（运行时按 AAPCS 保留）；0.4.0 起标量局部变量可提升到 `x19–x28`（共 10 个，含原 X20；线程身份改用 TPIDR_EL0），函数按需保存/恢复这些 callee-saved 寄存器。
+- **调用约定**：非 Float 参数依次 `x0–x7`，Float 参数依次 `d0–d7`；返回 `x0`/`d0`；闭包环境指针放 `x8`。**>8 参数**：所有 H-to-H 调用由调用者按 16B 栈槽从右/声明顺序暂存参数（`[entry SP + 16*(n-1-i)]`），前 8 个整数/浮点仍走寄存器（<=8 ABI 不变），超出参数由被调用者按 `[x29 + 16 + 16*(n-1-i)]` 读取（Float 读原始位模式）；方法 receiver 计入参数序号；>8 参数时禁用递归 shrink-wrap；`emitCallWithReceiver`/lambda/闭包调用统一该布局。C `extern "C"` 仍走 C ABI/寄存器限制。0.3.0 生成代码不碰 `x19–x28`（运行时按 AAPCS 保留）；0.4.0 起标量局部变量可提升到 `x19–x28`（共 10 个，含原 X20；线程身份改用 TPIDR_EL0），函数按需保存/恢复这些 callee-saved 寄存器。
 - **泛型/方法**：泛型函数、方法、结构体/枚举、trait impl 单态化；类型替换表 `subst_`；按需实例化队列 `work_`；trait 静态分派解析 `trait_impls`；内建方法、固有/静态方法、trait 方法、字段函数调用。
 - **值语义**：`needsClone`（Array/Struct/Enum/Map）+ `isFreshExpr` 判定；参数/self 借用，逃逸/赋值/返回时克隆；`evalOwned`；数组/映射方法对元素按需克隆；结构体/枚举嵌套复制经 `h_copy_block`/clone helper。
 - **辅助函数按需发射**：clone/eq/str/cmp/fmod/format 等 helper 通过工作队列生成；String/Int/Float/Bool/Json 等格式与比较 helper 复用运行时标签；动态格式字符串由生成代码构造参数数组并调用 `h_rt_format_args`（对齐 `h::format` 的 `{}`/`{{`/`}}`/错误消息）。
@@ -320,7 +320,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - **并发**：`spawn`/`channel` 内建与 `Channel<T>` 方法、`JoinHandle.join()` 直接调用运行时 `h_rt_thread_spawn/join` 与 `h_rt_channel_*`；`send` 按元素类型传 clone 回调；闭包作为 `spawn` 参数使用现有 `evalLambda` 堆闭包。
 - **FFI**：`NativeCodegen` 增加 `NativeFfiOptions`（includes/libs/ffiAbi）；存在 `extern` 声明时 `generate()` 走动态 ELF 分支：收集 import、按 ABI 表决定返回扩展、生成 PLT 标签、String 参数经 `h_rt_str_to_cstr`、返回值按 S32/U32/Bool/Float/CStr/Unit 处理；调用点 `bl h_plt_<sym>`；入口 `h_ffi_entry` + `h_ffi_tcb`/`h_ffi_prev_state` 完成 glibc TCB 与 H 线程状态切换；无 extern 程序走原静态 ELF 路径（不发射 FFI 辅助）。
 - **test 模式**：`generate(true)` 不要求用户 `main`；每个 `test` 块发射为 `h_test_<index>` 函数（普通无边参数 ABI）；`h_main` 为测试运行器：分配 8B 闭包槽填入测试函数地址 → `h_rt_thread_spawn` → `h_rt_thread_join_capture`；成功打印 `test <name> ... ok`，失败打印 `test <name> ... FAILED: <msg>` 到 stderr 并继续；结束打印 `N passed, M failed`，有失败返回 1；无测试打印 `no tests found` 返回 0；输出格式对齐 C++ 参考。
-- **错误与限制**：未支持构造抛 `NativeUnsupported`（带位置，顶层诊断 `native backend: ...`）；没有回退后端。当前已知限制包括 >8 参数（进行中）、FFI 主线程/C float/按值结构体/回调/数据符号等；详见 README 第 8 节与 `tests/native_diff_report.md`。
+- **错误与限制**：未支持构造抛 `NativeUnsupported`（带位置，顶层诊断 `native backend: ...`）；没有回退后端。当前已知限制包括 FFI 主线程/C float/按值结构体/回调/数据符号/C ABI >8 参数等；详见 README 第 8 节与 `tests/native_diff_report.md`。
 
 ### 8.4 x86-64 编码器与 ELF 生成器（`src/x64.*`，独立交付）
 
@@ -365,7 +365,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 见 [ROADMAP.md](ROADMAP.md)。0.5.0-dev 已完成：C++ 后端移除、原生唯一后端、并发（含 trait 默认方法/有界 Channel）、TCP DNS/IPv6、FFI 阶段二、LSP 补全/符号/局部重命名、主要性能优化（Array<Bool> 字节紧凑、基数排序、寄存器提升、闭式循环/递归 shrink-wrap、范围 for/循环倒置等）。后续优先级：
 
-1. 原生后端补齐：>8 参数（进行中）；x86-64 Linux 原生后端（复用 `x64.*` 编码器/ELF 生成器，补齐 x86-64 代码生成与运行时）→ x86-64 Windows PE64。
+1. 原生后端补齐：x86-64 Linux 原生后端（复用 `x64.*` 编码器/ELF 生成器，补齐 x86-64 代码生成与运行时）→ x86-64 Windows PE64。
 2. 性能：Array<Bool> 位打包、边界检查消除/目标导向代码生成、内联/循环优化、Map 哈希、字符串构建器、进一步 runtime 快路径；保持对 Go/Java 的优势并缩小与 C++ 的差距。
 3. 新功能（默认顺序）：语言特性（`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、迭代器协议、async/结构化并发）→ 标准库（正则、TLS、HTTP 高级封装、日期时间、压缩、日志）→ 工具链（LSP 顶层重命名/code action、DWARF 调试、包注册表）。
 4. FFI 扩展：线程内 FFI、`--ffi-symbol`、数据符号、回调、可变参数、结构体/枚举按值映射。

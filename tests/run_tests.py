@@ -513,21 +513,24 @@ def test_native(res: Results) -> None:
         p.stdout + p.stderr,
     )
 
-    # Explicit native on a program using a still-unsupported native feature
-    # (more than 8 integer parameters) reports a clear error; no fallback.
-    fb = outdir / "fallback.hy"
+    # More than 8 parameters is supported by the native backend (stack-passed
+    # excess arguments) and must not fall back anywhere.
+    fb = outdir / "many_params.hy"
     fb.write_text(
         'fn add9(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int {\n'
         '    a + b + c + d + e + f + g + h + i\n'
         '}\n'
         'fn main() {\n    println("{}", add9(1, 2, 3, 4, 5, 6, 7, 8, 9))\n}\n'
     )
-    p = run_cmd([hy, "build", str(fb), "--backend=native", "-o", str(outdir / "nope")])
-    res.check(
-        "native/unsupported_error",
-        p.returncode != 0 and "native backend:" in p.stderr,
-        p.stdout + p.stderr,
-    )
+    fb_bin = outdir / "many_params_bin"
+    p = run_cmd([hy, "build", str(fb), "--backend=native", "-o", str(fb_bin)])
+    ok = p.returncode == 0 and fb_bin.exists()
+    detail = p.stdout + p.stderr
+    if ok:
+        q = subprocess.run([str(fb_bin)], capture_output=True, text=True)
+        ok = q.returncode == 0 and q.stdout == "45\n"
+        detail += q.stdout + q.stderr
+    res.check("native/many_params_supported", ok, detail)
 
 
 NATIVE_UNSUPPORTED_RUN: set[str] = set()

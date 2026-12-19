@@ -1,24 +1,24 @@
 # Hydrogen benchmark results
 
-Median wall-clock time in milliseconds over 3 fresh-process runs; outputs verified identical across languages. Speedup > 1 means Hydrogen is faster.
+Median wall-clock time in milliseconds over 3 fresh-process runs; outputs verified identical across languages. Ratio columns X/H are X-time/H-time; > 1 means Hydrogen is faster.
 
 Hydrogen version/backend: `Hydrogen (H) 0.5.0-dev` (native (only backend)).
 
 | benchmark | H (ms) | C++ (ms) | Go (ms) | Java (ms) | Python (ms) | Node.js (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| fib | 72.49 | 57.35 | 119.56 | 247.90 | 3220.71 | 379.61 |
-| loop_sum | 3.98 | 5.98 | 35.94 | 71.61 | 7717.64 | 466.90 |
-| sieve | 178.80 | 68.37 | 165.45 | 222.30 | 226.06 | 216.11 |
-| sort | 108.83 | 193.24 | 247.41 | 376.71 | 3177.53 | 2613.18 |
+| fib | 66.09 | 29.74 | 56.69 | 81.51 | 2097.07 | 209.08 |
+| loop_sum | 0.19 | 1.01 | 35.88 | 71.54 | 7514.66 | 465.52 |
+| sieve | 175.61 | 68.48 | 158.63 | 215.43 | 223.28 | 219.00 |
+| sort | 100.61 | 183.37 | 246.63 | 351.34 | 2981.79 | 2604.84 |
 
-## Speedups (H is faster when > 1)
+## Speed ratios (X/H; > 1 means Hydrogen is faster)
 
-| benchmark | H / C++ | H / Go | H / Java | H / Python | H / Node.js |
+| benchmark | C++/H | Go/H | Java/H | Python/H | Node.js/H |
 |---|---:|---:|---:|---:|---:|
-| fib | 0.79x | 1.65x | 3.42x | 44.43x | 5.24x |
-| loop_sum | 1.50x | 9.02x | 17.97x | 1936.98x | 117.18x |
-| sieve | 0.38x | 0.93x | 1.24x | 1.26x | 1.21x |
-| sort | 1.78x | 2.27x | 3.46x | 29.20x | 24.01x |
+| fib | 0.45x | 0.86x | 1.23x | 31.73x | 3.16x |
+| loop_sum | 5.28x | 187.10x | 373.06x | 39187.65x | 2427.60x |
+| sieve | 0.39x | 0.90x | 1.23x | 1.27x | 1.25x |
+| sort | 1.82x | 2.45x | 3.49x | 29.64x | 25.89x |
 
 ## Hydrogen native backend build cost
 
@@ -27,10 +27,10 @@ directly: no C/C++ compiler, assembler, linker, libc or libm is involved for the
 
 | benchmark | compile (ms) | ELF (KB) |
 |---|---:|---:|
-| fib | 12.5 | 68.9 |
-| loop_sum | 10.5 | 68.9 |
-| sieve | 5.2 | 68.9 |
-| sort | 3.5 | 69.0 |
+| fib | 5.3 | 68.9 |
+| loop_sum | 14.9 | 68.9 |
+| sieve | 3.6 | 68.9 |
+| sort | 13.1 | 69.0 |
 
 ## Environment
 
