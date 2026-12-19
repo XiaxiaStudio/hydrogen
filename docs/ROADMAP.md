@@ -26,7 +26,7 @@
 - **dyn Trait 特征对象（ARM64）**：`dyn Trait` 类型/强制转换/对象安全诊断、堆对象+vtable 动态分发（默认方法/多 trait/泛型 bound）、深克隆值语义、相等/格式化、`Box<dyn Trait>`、LSP、SPEC §7.1；+4 run、+12 compile_fail；x64 明确不支持
 - **游戏/应用 profile（Linux/ARM64，纯 H 库）**：`stdlib/gfx/` 画布（RGBA8888、value Canvas 与 GfxCmd 列表/光栅器）、8x8 位图字体与 UTF-8 占位、PNG 编解码（zlib inflate 支持 stored/fixed/dynamic、PNG 过滤 0–4、ct 0/2/3/4/6 深度 8）、BMP 8/24/32 编解码、WAV PCM16 解码、CRC32/Adler32、输入脚本/边沿检测、无头帧捕获/哈希；X11 后端经 FFI（`x11.hy` + 最小头，`--link X11` 编译通过；无 DISPLAY 时清晰错误）；示例 `examples/games/{snake,tetris,pong}.hy`（无头脚本化 + 交互模式）；`tests/run/game_*` 4 项 golden 与 `tests/games/run_game_tests.py` 38 项（资源/像素哈希/确定性/错误路径）；`docs/GAME_DEV.md`。限制：bump allocator 不回收、X11 仅 Rect/Line/Point 呈现（无 XImage blit）、PNG 仅 8 位非隔行、真实窗口交互需桌面手动验证；**音频已完成**（`audio.hy` 纯 H 混音器 + `alsa.hy` ALSA FFI 后端 + 示例 `--audio`，`null` 插件/无设备错误路径验证，真实扬声器待桌面试听；WinMM 属 W5）
 - **x64 聚合实参共享（性能/正确性）**：不再在函数/方法/闭包调用边界克隆聚合实参（值语义在 let/赋值/return/聚合字面量/闭包捕获/可变更新处克隆），消除数组实参递归的 O(n²) 内存；x64 语料 `game_codecs` 通过（172/182 金标一致），新增 `tests/x64/recursive_array_args.hy`
-- **测试与稳定性**：**513 passed, 0 failed**；冻结 golden 回归审计 **349/349**；x64 专项 **230/230**；跨目标审计 182 用例（172 金标一致/0 明确不支持/0 崩溃）；真实 x86-64 验证：WSL2 上（较早基线）`tests/x64` 正向/panic **107/107**、run+probes **103/103 通过/30 跳过**，当前 main 复验待 `win` 主机开机；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过、PE64 导入冒烟通过；game 测试运行器 **38 checks**；x64 数学逐位差分 10,873 例（累计 111,188 例）0 不一致；Parser/Sema/import 深度保护、泛型实例化上限与有界诊断修复栈溢出/挂起；44 组 stability smoke；20,000 例变异 fuzz 0 崩溃/挂起；ASan/UBSan 通过；基准 `fib 51.86ms / loop_sum 0.16ms / sieve 79.32ms / sort 103.00ms`（详见 `benchmarks/RESULTS.md`）
+- **测试与稳定性**：**546 passed, 0 failed**；冻结 golden 回归审计 **349/349**；x64 专项 **230/230**；跨目标审计 182 用例（172 金标一致/0 明确不支持/0 崩溃）；真实 x86-64 验证：WSL2 上（较早基线）`tests/x64` 正向/panic **107/107**、run+probes **103/103 通过/30 跳过**，当前 main 复验待 `win` 主机开机；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过、PE64 导入冒烟通过；game 测试运行器 **38 checks**；x64 数学逐位差分 10,873 例（累计 111,188 例）0 不一致；Parser/Sema/import 深度保护、泛型实例化上限与有界诊断修复栈溢出/挂起；44 组 stability smoke；20,000 例变异 fuzz 0 崩溃/挂起；ASan/UBSan 通过；基准 `fib 51.86ms / loop_sum 0.16ms / sieve 79.32ms / sort 103.00ms`（详见 `benchmarks/RESULTS.md`）
 
 **仍属后续版本（0.5.x–1.0）**：x86-64 语言面除系统编程切片外全部完成（172/182 语料）；待真实 x86-64 裸机验证记录、Windows W1–W5、数组模式/Set/no_std core/自定义分配器/调用约定/系统编程切片 x64 接入等 L0 项与性能优化（同步原语、系统编程 unsafe/指针/volatile/布局、原子/Ordering/fence ARM64 已完成）（fib/调用优化、边界检查消除、Map 哈希、SSA/内联等）。**1.0 范围已扩展**：把主流语言的编程能力（语言/类型系统、标准库、工具链、系统编程语言能力、应用/游戏 profile）纳入 1.0 计划，并设计跨平台与 SSH→Windows 真机验证；见 [1.0_PLAN.md](1.0_PLAN.md) 与 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)。
 
@@ -95,7 +95,7 @@
 - CLI：`run`/`build`/`check`/`test`/`new`/`init`/`fmt`/`lsp`/`version`/`help`
 - 项目/包管理：`hydrogen.toml`、路径/git 依赖、版本约束、`hydrogen.lock`、缓存、`new`/`init`
 - 格式化器：`hydrogen fmt`（幂等、保留注释/换行、`--check`）
-- LSP：诊断、hover、definition、formatting（stdio JSON-RPC）
+- LSP：诊断、hover、definition、formatting、completion（成员/模式/路径）、嵌套 documentSymbol、局部与跨导入文件顶层 rename/prepareRename（46 项 LSP 检查；docs/LSP.md）
 - 原生后端（ARM64，`--backend=native`，实验性）：自研机器码编码器、ELF64 生成器、纯系统调用运行时
   - 覆盖核心标量/字符串/数组/控制流/常量/部分内建；4 个基准和 fizzbuzz 可用原生后端运行
   - 不依赖 C/C++ 编译器、汇编器、链接器、libc/libm；ELF 约 64 KB，编译约 2 ms

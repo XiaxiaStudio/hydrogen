@@ -20,7 +20,7 @@
 
 | 目标（`--target`） | 架构/ABI | 对象格式 | 入口/系统接口 | 当前状态 | 1.0 层级 |
 |---|---|---|---|---|---|
-| `aarch64-linux`（别名 `arm64-linux`） | AArch64 / AAPCS64（H 内部 ABI 见 §4） | ELF64 静态 ET_EXEC（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **Tier 1 完成**（513 tests/349 golden/204 x64 等；含游戏无头/音频库与示例） | Tier 1 |
+| `aarch64-linux`（别名 `arm64-linux`） | AArch64 / AAPCS64（H 内部 ABI 见 §4） | ELF64 静态 ET_EXEC（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **Tier 1 完成**（546 tests/349 golden/204 x64 等；含游戏无头/音频库与示例） | Tier 1 |
 | `x86_64-linux` | x86-64 / SysV | ELF64 静态（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **阶段三 e 完成**（Map、IO/JSON、线程/Channel/TLS/test、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法全部完成；230 x64 测试；语料 172/182 金标一致；无 `x64 backend:` 不支持项） | Tier 1（1.0 前完整 + 裸机真机） |
 | `x86_64-windows` | x86-64 / Win64 | PE32+ EXE（控制台子系统） | PE 入口 `h_entry` → `h_main`；kernel32/ntdll 导入 | **W0 完成**（PE64 生成、Win64 运行时 write/exit/alloc/entry；真实 Windows 验证；W1–W5 待做） | **Tier 1（1.0 必须）** |
 | `aarch64-windows` | AArch64 / ARM64 Windows ABI | PE32+ | 同上 | 未规划 | Tier 2（1.x） |

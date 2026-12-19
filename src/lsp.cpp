@@ -780,6 +780,8 @@ struct TypeView {
             case TypeKind::Json: return "Json";
             case TypeKind::Condvar: return "Condvar";
             case TypeKind::Once: return "Once";
+            case TypeKind::Ordering: return "Ordering";
+            case TypeKind::Atomic: return atomicKindName(t->atomic_kind);
             case TypeKind::Mutex: return "Mutex" + argsText(t->args, depth);
             case TypeKind::MutexGuard: return "MutexGuard" + argsText(t->args, depth);
             case TypeKind::RwLock: return "RwLock" + argsText(t->args, depth);
@@ -1367,6 +1369,30 @@ const std::unordered_map<std::string, std::string>& builtinTable() {
         {"Once::new", "fn Once::new() -> Once"},
         {"call_once", "fn call_once(self, f: fn() -> Unit) -> Unit  // Once: run f exactly once across threads"},
         {"is_done", "fn is_done(self) -> Bool  // Once: whether the initializer finished"},
+        {"AtomicBool", "type AtomicBool  // shared atomic flag handle: AtomicBool::new(false), .load/.store/.swap/.compare_exchange(order)"},
+        {"AtomicU8", "type AtomicU8  // shared atomic u8 handle: new(v), load/store/swap/compare_exchange/fetch_add|sub|and|or|xor(order)"},
+        {"AtomicU16", "type AtomicU16  // shared atomic u16 handle: new(v), load/store/swap/compare_exchange/fetch_add|sub|and|or|xor(order)"},
+        {"AtomicU32", "type AtomicU32  // shared atomic u32 handle: new(v), load/store/swap/compare_exchange/fetch_add|sub|and|or|xor(order)"},
+        {"AtomicU64", "type AtomicU64  // shared atomic u64 handle: new(v), load/store/swap/compare_exchange/fetch_add|sub|and|or|xor(order)"},
+        {"AtomicUsize", "type AtomicUsize  // shared atomic pointer-sized handle: new(v), load/store/swap/compare_exchange/fetch_add|sub|and|or|xor(order)"},
+        {"Ordering", "type Ordering  // atomic memory ordering: Relaxed, Acquire, Release, AcqRel, SeqCst"},
+        {"Relaxed", "Ordering::Relaxed  // no ordering constraints"},
+        {"Acquire", "Ordering::Acquire  // load/swap/CAS acquire"},
+        {"Release", "Ordering::Release  // store/swap/fetch release"},
+        {"AcqRel", "Ordering::AcqRel  // acquire + release (RMW)"},
+        {"SeqCst", "Ordering::SeqCst  // sequentially consistent"},
+        {"fence", "fn fence(order: Ordering) -> Unit  // memory barrier (dmb ish/ishld/ishst)"},
+        {"compiler_fence", "fn compiler_fence(order: Ordering) -> Unit  // compiler-only barrier; backend never reorders memory accesses"},
+        {"load", "fn load(self, order: Ordering) -> T  // atomic load (zero-extends U8/U16/U32)"},
+        {"store", "fn store(self, value: T, order: Ordering) -> Unit  // atomic store (truncates to width)"},
+        {"swap", "fn swap(self, value: T, order: Ordering) -> T  // atomic swap; returns previous value"},
+        {"compare_exchange", "fn compare_exchange(self, current: T, new: T, success: Ordering, failure: Ordering) -> Result<T, T>  // Ok=old on success, Err=actual on failure"},
+        {"compare_exchange_weak", "fn compare_exchange_weak(self, current: T, new: T, success: Ordering, failure: Ordering) -> Result<T, T>"},
+        {"fetch_add", "fn fetch_add(self, value: Int, order: Ordering) -> Int  // returns previous value (wrapping)"},
+        {"fetch_sub", "fn fetch_sub(self, value: Int, order: Ordering) -> Int  // returns previous value (wrapping)"},
+        {"fetch_and", "fn fetch_and(self, value: Int, order: Ordering) -> Int  // returns previous value"},
+        {"fetch_or", "fn fetch_or(self, value: Int, order: Ordering) -> Int  // returns previous value"},
+        {"fetch_xor", "fn fetch_xor(self, value: Int, order: Ordering) -> Int  // returns previous value"},
         {"unsafe", "unsafe { ... } / unsafe fn  // explicit unsafe context for raw pointers, volatile access, and calls to unsafe functions"},
         {"as", "expr as Type  // cast: integer <-> raw pointer (*const T / *mut T), raw pointer <-> raw pointer, Int <-> Int"},
         {"mut", "*mut T  // mutable raw pointer type (paired with *const T)"},
@@ -1874,6 +1900,28 @@ void addBuiltinMemberMethods(const TypePtr& rt, const TypeView& view,
             add("is_done", "fn is_done(self) -> Bool");
             break;
         }
+        case TypeKind::Ordering: {
+            break;
+        }
+        case TypeKind::Atomic: {
+            bool isBool = rt->atomic_kind == AtomicKind::Bool;
+            std::string ty = isBool ? "Bool" : "Int";
+            add("load", "fn load(self, order: Ordering) -> " + ty);
+            add("store", "fn store(self, value: " + ty + ", order: Ordering) -> Unit");
+            add("swap", "fn swap(self, value: " + ty + ", order: Ordering) -> " + ty);
+            add("compare_exchange", "fn compare_exchange(self, current: " + ty + ", new: " + ty +
+                                        ", success: Ordering, failure: Ordering) -> Result<" + ty + ", " + ty + ">");
+            add("compare_exchange_weak", "fn compare_exchange_weak(self, current: " + ty + ", new: " + ty +
+                                             ", success: Ordering, failure: Ordering) -> Result<" + ty + ", " + ty + ">");
+            if (!isBool) {
+                add("fetch_add", "fn fetch_add(self, value: Int, order: Ordering) -> Int");
+                add("fetch_sub", "fn fetch_sub(self, value: Int, order: Ordering) -> Int");
+                add("fetch_and", "fn fetch_and(self, value: Int, order: Ordering) -> Int");
+                add("fetch_or", "fn fetch_or(self, value: Int, order: Ordering) -> Int");
+                add("fetch_xor", "fn fetch_xor(self, value: Int, order: Ordering) -> Int");
+            }
+            break;
+        }
         case TypeKind::Int: {
             add("abs", "fn abs(self) -> Int");
             add("to_float", "fn to_float(self) -> Float");
@@ -2117,6 +2165,20 @@ void collectPathItems(const Program& prog, const SemaResult* sema, const std::st
     }
     if (q == "Once") {
         addUniqueEntry(out, "new", 2, "fn Once::new() -> Once");
+        return;
+    }
+    if (q == "Ordering") {
+        addUniqueEntry(out, "Relaxed", 21, "Ordering::Relaxed");
+        addUniqueEntry(out, "Acquire", 21, "Ordering::Acquire");
+        addUniqueEntry(out, "Release", 21, "Ordering::Release");
+        addUniqueEntry(out, "AcqRel", 21, "Ordering::AcqRel");
+        addUniqueEntry(out, "SeqCst", 21, "Ordering::SeqCst");
+        return;
+    }
+    if (q == "AtomicBool" || q == "AtomicU8" || q == "AtomicU16" || q == "AtomicU32" ||
+        q == "AtomicU64" || q == "AtomicUsize") {
+        std::string valTy = (q == "AtomicBool") ? "Bool" : "Int";
+        addUniqueEntry(out, "new", 2, "fn " + q + "::new(value: " + valTy + ") -> " + q);
         return;
     }
     // A trait/struct/enum reachable only through an impl target alias has been
@@ -3315,6 +3377,7 @@ bool isBuiltinTypeName(const std::string& n) {
         "Result", "Channel", "JoinHandle", "Json", "Iterator", "IterPair", "Indexed",
         "Box", "Mutex", "MutexGuard", "RwLock", "RwReadGuard", "RwWriteGuard", "Condvar",
         "Once", "Range", "Self",
+        "AtomicBool", "AtomicU8", "AtomicU16", "AtomicU32", "AtomicU64", "AtomicUsize", "Ordering",
     };
     return names.count(n) > 0;
 }

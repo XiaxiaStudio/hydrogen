@@ -247,7 +247,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 稳定性保障、边界与验证记录见 [STABILITY.md](STABILITY.md)。
 
 - 发布门禁脚本：`tests/release_check.py`（`--full` 追加 sanitizer/fuzz/x64 数学/PE64 自测；`--remote-host win` 追加真实 WSL x64 与远程运行器自测；`--require-remote` 把远程失败计入门禁；生成 `tests/release_check_report.md`（不入库））。门禁步骤（2026-12-19 扩充后 12 步）：build、fmt-check、run-tests、golden-audit、x64-suite、x64-corpus、stability、large-frame、games（38 项）、win-structural（174 项）、remote-selftest（20 项，fake ssh）、x64-selftest；`--full` 追加 sanitizers、fuzz-smoke、x64-math、pe64-selftest；`--remote-host win` 追加真实 WSL/Windows 检查。。
-- 端到端测试：`tests/run_tests.py`（当前 **513 passed, 0 failed**）
+- 端到端测试：`tests/run_tests.py`（当前 **546 passed, 0 failed**）
   - `tests/run/*.hy`（116）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
   - `tests/test_blocks/*.hy`（1）：`hydrogen test`（原生 test 模式）。
   - `tests/compile_fail/*.hy`（163）：必须失败，且诊断包含 `.err` 中的子串（含 match guard/or-pattern、range/struct 模式穷尽性与字段/类型/绑定规则、Box/递归类型规则、dyn Trait 对象安全/强制转换规则、关联类型/泛型 trait 方法规则、if let/while let 类型/作用域）。
@@ -257,7 +257,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
   - 原生运行测试（116）：全部 `tests/run/*.hy`（含 `ffi_demo`、`threads`、`thread_panic`、`bounded channel` 等）由原生后端运行并逐字节比对 golden 输出。
   - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`（失败/panic 捕获后继续并 exit 1）。
   - 语义探针（51）：`tests/native_probes/*.hy` 逐项与 `.out/.exit/.err` 比对（并发/Channel/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO 边界、clock 纪元、DNS/TCP 探针等）；`tests/native_probes/compile_fail/` 4 个诊断探针。
-  - 格式化器检查（8，含仓库整体 `fmt --check`）、HTTP 示例检查（4）、LSP 检查（新增 completion/documentSymbol/prepareRename/rename 后共 13 项）。
+  - 格式化器检查（8，含仓库整体 `fmt --check`）、HTTP 示例检查（4）、LSP 检查（46 项：新增成员/模式/路径补全、嵌套 documentSymbol、跨文件/作用域 rename、prepareRename 拒绝、畸形文档健壮性；含 completion/documentSymbol/prepareRename/rename 后共 13 项）。
 - 真机/跨平台验证（2026-12-19）：`tests/tools/remote_run.py`（SSH 远程夹具运行器，Linux/Windows/WSL 传输）与 `remote_run_selftest.py`（23 项自测通过）；`--platform wsl --host win` 在真实 x86-64 Linux 内核（WSL2）上运行 `tests/x64` 正向/panic 夹具 **107/107** 与 `--suite corpus`（run+probes）**103/103 通过、30 跳过**（合并 Map/模式后的复验；此前 98/98 与 90/90 通过）；真实 Windows 上 PE64 导入冒烟（`GetStdHandle`/`WriteFile`/`ExitProcess`）输出 `Hello from PE64 on Windows!`、退出码 7。
 - `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**349/349 passed**（run 116 + probes 51 + native 15 + compile_fail 163 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
 - `tests/x64_corpus_audit.py`：166 个语言用例跨目标审计（172 金标一致、0 明确不支持、0 崩溃/其他失败）；`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时逐位比对（默认 10,873 例，0 不一致）；
@@ -370,7 +370,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - **dyn Trait 特征对象（ARM64，已合入）**：`dyn Trait` 类型/强制转换/vtable 动态分发/值语义/对象安全诊断/LSP；x64 明确不支持。
 - **游戏 profile（ARM64/Linux，纯 H）**：`stdlib/gfx/`（Canvas/GfxCmd 光栅器、8x8 字体、PNG/BMP/WAV 编解码、zlib、CRC/Adler、输入脚本、无头捕获、X11 FFI 后端）、`examples/games/{snake,tetris,pong}.hy`、`tests/run/game_*` 4 项与 `tests/games/run_game_tests.py` 38 项、`docs/GAME_DEV.md`。
 - **x64 聚合实参共享**：调用边界不再克隆聚合实参（值语义在 let/赋值/return/字面量/闭包捕获处克隆）；消除数组实参递归的 O(n²) 内存，`game_codecs` 在 x64 语料通过；回归 `tests/x64/recursive_array_args.hy`（x64 套件 204）。
-- **验证**：`tests/x64/run_x64_tests.py` **230 passed, 0 failed**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）；含 `PATH/CXX=/nonexistent` 构建、ELF 头/段校验、`HYDROGEN_QEMU` 正反例、目标别名/未知/默认目标；跨目标审计 `tests/x64_corpus_audit.py`：182 用例 **172 金标一致 / 6 明确 `x64 backend:` 不支持 / 0 崩溃超时**（线程/Channel 解锁 18 例、IO/JSON 解锁 6 例、参数克隆消除后 game_codecs 通过；新增迭代器/游戏夹具计入不支持或匹配）；`tests/tools/x64_math_test.cpp` 默认 10,873 例（累计 111,188 例）与 ARM64 逐位一致；ASan/UBSan（`tests/run_sanitizers.sh` 含 x64 230 项）通过；ARM64 513/349 回归不变。当前交叉验证在 ARM64+qemu + WSL2 真实 x86-64 内核上完成，裸机 x86-64 主机直接执行路径已实现但本环境未实机验证。
+- **验证**：`tests/x64/run_x64_tests.py` **230 passed, 0 failed**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）；含 `PATH/CXX=/nonexistent` 构建、ELF 头/段校验、`HYDROGEN_QEMU` 正反例、目标别名/未知/默认目标；跨目标审计 `tests/x64_corpus_audit.py`：182 用例 **172 金标一致 / 6 明确 `x64 backend:` 不支持 / 0 崩溃超时**（线程/Channel 解锁 18 例、IO/JSON 解锁 6 例、参数克隆消除后 game_codecs 通过；新增迭代器/游戏夹具计入不支持或匹配）；`tests/tools/x64_math_test.cpp` 默认 10,873 例（累计 111,188 例）与 ARM64 逐位一致；ASan/UBSan（`tests/run_sanitizers.sh` 含 x64 230 项）通过；ARM64 546/349 回归不变。当前交叉验证在 ARM64+qemu + WSL2 真实 x86-64 内核上完成，裸机 x86-64 主机直接执行路径已实现但本环境未实机验证。
 
 ---
 
@@ -398,7 +398,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - `hover`：声明签名、表达式类型、内建函数签名；`definition`：同文件与导入/内置定位；`formatting`：调用 `formatHydrogenSource`。
 - `completion`（`textDocument/completion`）：局部/参数/顶层声明/内建/`.` 成员/`::` 静态方法补全；`documentSymbol`：顶层与嵌套符号列表；`prepareRename`/`rename`：函数内局部变量/参数的作用域感知重命名（跨引用编辑）。
 - 能力：`textDocumentSync=1`（全量）、`documentFormattingProvider`、`hoverProvider`、`definitionProvider`、`completionProvider`、`documentSymbolProvider`、`renameProvider`（含 prepareRename）。
-- 未实现：顶层/跨文件重命名、code action、语义高亮、增量同步、workspace 级符号/诊断清理。
+- 限制：字段/方法/枚举变体/关联类型重命名未实现（返回清晰错误）；局部重命名仅当前文件；跨文件重命名读取依赖的磁盘内容（未保存依赖缓冲被忽略）；成员/模式补全依赖解析/注册能到达光标（同文件更早语法/语义错误时返回空而非猜测；不完整源码用探针+括号修复）；无 code action/语义高亮/增量同步/workspace 级诊断清理。
 
 ---
 

@@ -316,7 +316,7 @@ fn main() {
 '''
 
 PATH_BASE = '''enum Color { Red, Green, Blue(Int) }
-enum Ordering { Less, Equal, Greater }
+enum Rank { Less, Equal, Greater }
 
 struct Point { x: Int, y: Int }
 
@@ -667,7 +667,7 @@ fn main() {
             return items_map(sess.complete(vpath, idx, len(lines[idx])))
 
         mc_color = path_items("Color::")
-        mc_ordering = path_items("Ordering::")
+        mc_ordering = path_items("Rank::")
         res.check(
             "lsp/enum_variant_path",
             set(mc_color) == {"Red", "Green", "Blue"}

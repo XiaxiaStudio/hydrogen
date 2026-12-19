@@ -113,6 +113,16 @@
 - PE 元数据加固（`src/pe64.*`）：确定性 PE CheckSum（16 位折叠和 + 文件长度，写入 `opt+64`）；默认生成 `.rsrc` 章节（RT_VERSION id 1：VS_VERSION_INFO 1.0.0.0 + 字符串；RT_MANIFEST id 1：asInvoker/uiAccess=false/supportedOS Win7–11/dpiAware/longPathAware 清单）；`Options::addDefaultResources`/`computeChecksum`/版本四元组可配置；资源目录树/校验和可独立解析验证。`make test-pe64` **1082 C++ / 3802 Python / 10 夹具**；`pe_checksum`/资源树/清单/toggle/确定性测试；PE 自测含 6→10 golden（旧夹具关闭资源以保持字节稳定）。
 - 合并后 Windows 目标：共享 `Json` 运行时可用（`tests/windows/json.hy`）；IO/时间/进程 builtin 明确拒绝（W1 待做）；`tests/tools/x64_pe_test.cpp` 60 项、`run_windows_tests.py` 本地 **174 passed**（含 `json.hy` 夹具）；真实 Windows 复验待主机开机（PE 加固与 JSON 夹具在真机上待验）。
 
+### Added — LSP 工具链增强：成员/模式/路径补全、嵌套文档符号、跨文件重命名（46 项 LSP 检查）
+
+- `.` 成员补全（类型驱动）：把光标处补成探测成员并自愈括号，重新解析/语义分析取接收者类型（局部/参数/self/字段/索引/调用链/`?`/结构体字面量/casts）；给出结构体字段（含泛型代换）、固有 impl 方法、trait impl 方法（含注入的默认方法）、`dyn Trait` 方法、trait-bound 类型参数/投影方法、内建方法表（String/Array/Map/Option/Result/Box/Iterator/Range/Json/Channel/JoinHandle/Mutex+guards/RwLock+guards/Condvar/Once/Int/Float/Bool/裸指针），前缀过滤、textEdit 替换范围；未知接收者/类型返回空。
+- 模式/作用域补全：let/var、for、if let、while let、match 分支、结构体解构/简写/嵌套、闭包参数绑定（词法作用域：分支/循环绑定不外泄、else 无 if-let 绑定）；结构体字面量/模式字段（排除已用字段，可在未闭合源码工作）；`Enum::` 变体（含用户定义同名 `Ordering` 等，但内置 `Ordering` 现为保留名）；`Type::` 静态 impl 方法；trait 关联类型；`Self::`；内置 Option/Result/Box/Mutex/RwLock/Condvar/Once 构造器。新增 `AtomicBool/U8/U16/U32/U64/Usize`/`Ordering` 的 hover、成员方法表、构造器/常量路径补全（`Ordering::Relaxed..SeqCst`、`Atomic*::new`、fence/compiler_fence），并修复 `TypeKind::Atomic`/`Ordering` 未处理 switch 警告。
+- `documentSymbol` 层级化：import/const/类型别名/结构体+字段/枚举+变体/trait+方法+关联类型/impl 容器（`impl Type`、`impl Trait for Type`）+方法+关联类型绑定（过滤注入默认方法）/test 块/顶层函数，按源码顺序、准确 range/selectionRange。
+- `prepareRename`/`rename`：顶层函数/结构体/枚举/trait/const/类型别名跨当前文件与所有 import 可达 `.hy` 文件（workspace edit 按文件分组、仅 `.hy`、排序去重；token 语义排除局部/`.` 后成员/`::` 后变体/声明名/字段键/结构体字面量键）；顶层函数、impl/trait 方法（含 trait 默认体）、test、const lambda 内的局部/参数/模式/for/闭包变量作用域重命名（遮蔽测试）；不可重命名目标（关键字/内建/字段/方法/变体/非法位置）与非法新名返回 -32602 清晰错误；保留既有单文件测试。
+- 健壮性：畸形/未闭合源码仅诊断、所有请求仍有响应不崩溃/挂起；TypeView 安全防护避免失败 Sema 后悬垂内建 Option/Result/IterPair/Indexed 声明；请求分发 try/catch。
+- 测试：`tests/lsp/run_lsp_tests.py` + fixtures（lib/extra/app.hy）新增 33 项检查（LSP 13→46）；`run_tests` **546**（LSP 46；run 116/native_run 116/compile_fail 163）、golden 349/349、x64 230/0、语料 182=172/10、games 38、windows 本地 174、stability 44、sanitizer 通过；新增 docs/LSP.md。
+- 限制：字段/方法/枚举变体/关联类型 rename 未实现；局部重命名仅当前文件；跨文件 rename 读取依赖磁盘内容（未保存依赖缓冲被忽略）；成员/模式补全在文件更早语法/语义错误导致接收者无法解析时返回空（不完整源码用探针+括号修复）；无 code action/语义高亮/增量同步/workspace 级诊断清理。
+
 ### Added — 系统编程 L0 原子切片（ARM64）：`AtomicBool`/`AtomicU8..U64`/`AtomicUsize`、`Ordering`、`fence`
 
 - 内建共享句柄类型（前导、保留名；复制共享 8 字节堆单元、bump 不回收；不可格式化/相等/排序/Map 键/trait 或固有 impl 目标；const 含原子类型拒绝；递归类型中作句柄）：`AtomicBool`、`AtomicU8`、`AtomicU16`、`AtomicU32`、`AtomicU64`、`AtomicUsize` 与不透明 `Ordering`（常量 `Relaxed=0`/`Acquire=1`/`Release=2`/`AcqRel=3`/`SeqCst=4`，不可比较/打印/算术/转 Int）。
