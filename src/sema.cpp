@@ -120,6 +120,7 @@ static ExprPtr cloneExprNode(const ExprPtr& e) {
     for (auto& arm : e->arms) {
         MatchArm na;
         na.pattern = clonePatternNode(arm.pattern);
+        na.guard = cloneExprNode(arm.guard);
         na.body = cloneExprNode(arm.body);
         na.loc = arm.loc;
         n->arms.push_back(std::move(na));
@@ -1545,7 +1546,10 @@ bool Sema::exprContainsBreakAtThisLevel(const ExprPtr& e) const {
             return exprContainsBreakAtThisLevel(e->c);
         case Expr::Kind::Match:
             if (exprContainsBreakAtThisLevel(e->a)) return true;
-            for (auto& arm : e->arms) if (exprContainsBreakAtThisLevel(arm.body)) return true;
+            for (auto& arm : e->arms) {
+                if (arm.guard && exprContainsBreakAtThisLevel(arm.guard)) return true;
+                if (exprContainsBreakAtThisLevel(arm.body)) return true;
+            }
             return false;
         case Expr::Kind::Range:
             return exprContainsBreakAtThisLevel(e->a) || exprContainsBreakAtThisLevel(e->b);
@@ -2547,6 +2551,34 @@ TypePtr Sema::checkLambda(const ExprPtr& e, const TypePtr& expected) {
 // Pattern matching
 // ---------------------------------------------------------------------------
 
+// True if a binding pattern occurs anywhere inside `p` (including inside
+// enum-variant arguments or or-pattern alternatives).
+static bool patternContainsBinding(const PatternPtr& p) {
+    if (!p) return false;
+    if (p->kind == Pattern::Kind::Binding) return true;
+    for (auto& a : p->args) {
+        if (patternContainsBinding(a)) return true;
+    }
+    return false;
+}
+
+// True if the pattern matches every possible value of its type. This is
+// intentionally conservative (only wildcard/binding and or-patterns made of
+// catch-all alternatives); it drives the unreachable-arm diagnostic, not
+// exhaustiveness (which uses the pattern matrix below).
+static bool patternIsCatchAll(const PatternPtr& p) {
+    if (!p) return false;
+    if (p->kind == Pattern::Kind::Wildcard || p->kind == Pattern::Kind::Binding) {
+        return true;
+    }
+    if (p->kind == Pattern::Kind::Or) {
+        for (auto& a : p->args) {
+            if (patternIsCatchAll(a)) return true;
+        }
+    }
+    return false;
+}
+
 void Sema::checkPattern(const PatternPtr& p, const TypePtr& scrutinee,
                         std::unordered_set<std::string>& bindingNames) {
     DepthGuard dg(*this, p->loc);
@@ -2582,6 +2614,22 @@ void Sema::checkPattern(const PatternPtr& p, const TypePtr& scrutinee,
                 fail(p->loc, "string pattern cannot match value of type " + typeToString(st));
             }
             return;
+        case Pattern::Kind::Or: {
+            if (p->args.size() < 2) {
+                fail(p->loc, "or-pattern must have at least two alternatives");
+            }
+            if (patternContainsBinding(p)) {
+                fail(p->loc,
+                     "or-pattern bindings are not supported yet; use separate arms or a guard");
+            }
+            // Bindings are rejected above, so alternatives cannot introduce
+            // names into the surrounding scope.
+            std::unordered_set<std::string> altBindings;
+            for (auto& alt : p->args) {
+                checkPattern(alt, st, altBindings);
+            }
+            return;
+        }
         case Pattern::Kind::EnumVariant: {
             if (st->kind != TypeKind::Enum || !st->edef) {
                 fail(p->loc, "enum pattern cannot match value of type " + typeToString(st));
@@ -2659,9 +2707,16 @@ TypePtr Sema::checkMatch(const ExprPtr& e, const TypePtr& expected) {
         std::unordered_set<std::string> bindingNames;
         checkPattern(arm.pattern, st, bindingNames);
 
-        bool armCatch = arm.pattern->kind == Pattern::Kind::Wildcard ||
-                        arm.pattern->kind == Pattern::Kind::Binding;
-        if (armCatch) {
+        if (arm.guard) {
+            TypePtr gt = pruneType(checkExpr(arm.guard, makePrimType(TypeKind::Bool)));
+            if (gt->kind != TypeKind::Bool && gt->kind != TypeKind::Never) {
+                fail(arm.guard->loc, "match guard must be Bool, found " + typeToString(gt));
+            }
+        }
+
+        // A guarded arm never makes later arms unreachable: the guard may
+        // fail at runtime and fall through to the next arm.
+        if (!arm.guard && patternIsCatchAll(arm.pattern)) {
             catchAll = true;
         }
 
@@ -2677,18 +2732,64 @@ TypePtr Sema::checkMatch(const ExprPtr& e, const TypePtr& expected) {
 
     std::vector<TypePtr> types = {st};
     std::vector<std::vector<PatternPtr>> rows;
-    for (auto& arm : e->arms) rows.push_back({arm.pattern});
-    if (!patternsCover(types, rows)) {
+    for (auto& arm : e->arms) {
+        // Guarded arms do not contribute to exhaustiveness: they only cover
+        // the cases for which the guard happens to evaluate to true.
+        if (!arm.guard) rows.push_back({arm.pattern});
+    }
+    // Bound the pattern-matrix work so nested or-patterns / enums cannot make
+    // exhaustiveness checking hang the compiler.
+    int budget = 500000;
+    if (!patternsCover(types, rows, e->loc, budget)) {
         fail(e->loc, "non-exhaustive match; add a wildcard '_' arm or cover every case");
     }
 
     return result ? result : makePrimType(TypeKind::Unit);
 }
 
+// Expand a single pattern-matrix row whose first pattern is an or-pattern
+// into one row per alternative (recursively, so nested ors also expand).
+// Bindings inside or-patterns are rejected by checkPattern, so every
+// alternative has the same binding environment.
+static void expandOrPatternRows(const std::vector<PatternPtr>& row,
+                                std::vector<std::vector<PatternPtr>>& out,
+                                const SourceLoc& loc, int& budget) {
+    if (--budget < 0) {
+        throw CompileError(loc, "match patterns are too complex to check exhaustiveness");
+    }
+    if (row.empty()) {
+        out.push_back(row);
+        return;
+    }
+    const PatternPtr& p = row[0];
+    if (p && p->kind == Pattern::Kind::Or) {
+        for (auto& alt : p->args) {
+            std::vector<PatternPtr> r;
+            r.reserve(row.size());
+            r.push_back(alt);
+            r.insert(r.end(), row.begin() + 1, row.end());
+            expandOrPatternRows(r, out, loc, budget);
+        }
+        return;
+    }
+    out.push_back(row);
+}
+
 bool Sema::patternsCover(const std::vector<TypePtr>& types,
-                         const std::vector<std::vector<PatternPtr>>& rows) const {
+                         const std::vector<std::vector<PatternPtr>>& rows,
+                         const SourceLoc& loc, int& budget) const {
     if (types.empty()) return !rows.empty();
-    if (rows.empty()) return false;
+    if (--budget < 0) {
+        fail(loc, "match patterns are too complex to check exhaustiveness");
+    }
+    std::vector<std::vector<PatternPtr>> flatRows;
+    for (auto& row : rows) expandOrPatternRows(row, flatRows, loc, budget);
+    if (flatRows.empty()) return false;
+    // An empty row means the remaining columns are covered unconditionally
+    // (for example `_` matching an enum whose payload has more columns).
+    for (auto& row : flatRows) {
+        if (row.empty()) return true;
+    }
     TypePtr t = pruneType(types[0]);
     if (!t) return false;
 
@@ -2705,7 +2806,7 @@ bool Sema::patternsCover(const std::vector<TypePtr>& types,
             }
             for (size_t i = 1; i < types.size(); ++i) newTypes.push_back(types[i]);
             std::vector<std::vector<PatternPtr>> newRows;
-            for (auto& row : rows) {
+            for (auto& row : flatRows) {
                 if (row.empty()) continue;
                 PatternPtr p = row[0];
                 if (p->kind == Pattern::Kind::Wildcard || p->kind == Pattern::Kind::Binding) {
@@ -2717,7 +2818,7 @@ bool Sema::patternsCover(const std::vector<TypePtr>& types,
                     newRows.push_back(std::move(r));
                 }
             }
-            if (!patternsCover(newTypes, newRows)) return false;
+            if (!patternsCover(newTypes, newRows, loc, budget)) return false;
         }
         return true;
     }
@@ -2726,7 +2827,7 @@ bool Sema::patternsCover(const std::vector<TypePtr>& types,
         for (bool val : {false, true}) {
             std::vector<TypePtr> newTypes(types.begin() + 1, types.end());
             std::vector<std::vector<PatternPtr>> newRows;
-            for (auto& row : rows) {
+            for (auto& row : flatRows) {
                 if (row.empty()) continue;
                 PatternPtr p = row[0];
                 if (p->kind == Pattern::Kind::Wildcard || p->kind == Pattern::Kind::Binding) {
@@ -2735,7 +2836,7 @@ bool Sema::patternsCover(const std::vector<TypePtr>& types,
                     newRows.emplace_back(row.begin() + 1, row.end());
                 }
             }
-            if (!patternsCover(newTypes, newRows)) return false;
+            if (!patternsCover(newTypes, newRows, loc, budget)) return false;
         }
         return true;
     }
@@ -2744,14 +2845,14 @@ bool Sema::patternsCover(const std::vector<TypePtr>& types,
     // only irrefutable patterns contribute to exhaustiveness.
     std::vector<TypePtr> newTypes(types.begin() + 1, types.end());
     std::vector<std::vector<PatternPtr>> newRows;
-    for (auto& row : rows) {
+    for (auto& row : flatRows) {
         if (row.empty()) continue;
         PatternPtr p = row[0];
         if (p->kind == Pattern::Kind::Wildcard || p->kind == Pattern::Kind::Binding) {
             newRows.emplace_back(row.begin() + 1, row.end());
         }
     }
-    return patternsCover(newTypes, newRows);
+    return patternsCover(newTypes, newRows, loc, budget);
 }
 
 // ---------------------------------------------------------------------------

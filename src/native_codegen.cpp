@@ -4463,6 +4463,22 @@ void NativeCodegen::emitPatternMatch(const PatternPtr& p, const TypePtr& valTIn,
             asm_.bl("h_rt_str_eq");
             asm_.cbz(X0, failLabel);
             return;
+        case Pattern::Kind::Or: {
+            // Alternatives are tried left-to-right; the first matching
+            // alternative wins. Or-patterns cannot bind (checked by Sema), so
+            // there is no per-alternative binding state to merge.
+            if (p->args.empty()) return;
+            std::string okLabel = newLabel("pat_or_ok");
+            for (size_t i = 0; i + 1 < p->args.size(); ++i) {
+                std::string nextAlt = newLabel("pat_or_next");
+                emitPatternMatch(p->args[i], valTIn, valSlot, nextAlt, bindings);
+                asm_.b(okLabel);
+                asm_.bind(nextAlt);
+            }
+            emitPatternMatch(p->args.back(), valTIn, valSlot, failLabel, bindings);
+            asm_.bind(okLabel);
+            return;
+        }
         case Pattern::Kind::EnumVariant: {
             TypePtr et = concrete(p->type);
             if (!et || et->kind != TypeKind::Enum || !et->edef) {
@@ -4504,6 +4520,12 @@ void NativeCodegen::evalMatch(const ExprPtr& e) {
         emitPatternMatch(arm.pattern, st, scrutSlot, nextArm, bindings);
         pushScope();
         for (auto& b : bindings) declareLocal(b.name, b.slot, b.type, false);
+        if (arm.guard) {
+            // The guard runs only after the pattern matched, with the arm's
+            // bindings in scope. A false guard falls through to the next arm.
+            evalExpr(arm.guard);
+            asm_.cbz(X0, nextArm);
+        }
         evalExpr(arm.body);
         popScope();
         asm_.b(endLabel);

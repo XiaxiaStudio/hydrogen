@@ -1,0 +1,34 @@
+int -4 -> neg:-4
+int 0 -> zero
+int 1 -> one
+int 2 -> even:2
+int 7 -> odd
+shape big-circle
+shape degenerate
+shape circle:3
+shape square:4
+shape big-rect
+shape rect:2x3
+shape point
+guard small:4
+guard big:4
+guard even:4
+body even
+traced 4 -> even
+guard or:2
+traced 2 -> or-two
+guard or:1
+guard small:1
+traced 1 -> small
+guard small:8
+guard big:8
+traced 8 -> big
+scoped 102 outer 100
+guarded-none none
+guard some:3
+guard some-small:3
+guarded-some small:3
+arr 30 [1, 2, 3]
+boxed 3 Some([4, 5, 6])
+never-guard 2
+default neg small small big
