@@ -2,7 +2,7 @@
 
 > 状态：**规划/设计文档**（2026-12-19）。相关：[1.0_PLAN.md](1.0_PLAN.md)、[X64_BACKEND.md](X64_BACKEND.md)、[PE64_DESIGN.md](PE64_DESIGN.md)、[ROADMAP.md](ROADMAP.md)、[COMPILER.md](COMPILER.md)。
 >
-> 当前实现：Linux ARM64 完整（Tier 1）；Linux x86-64 阶段三 e 的 Map 已完成（闭包/函数值/高阶方法 + 泛型/trait/实例与静态方法 + Map<K,V>，130 项 x64 测试，qemu + WSL2 真实 x86-64 验证），阶段三 e 其余（JSON/IO/线程/网络/FFI/test）进行中；Windows x86-64 仅有独立 PE64 写入器（`src/pe64.*`，未接入后端）。本文定义从当前状态到 1.0 的跨平台架构与验证方案，其中 **Windows 真机验证通过 SSH 远程执行**（用户指定方向）。
+> 当前实现：Linux ARM64 完整（Tier 1）；Linux x86-64 阶段三 e 的 Map 已完成（闭包/函数值/高阶方法 + 泛型/trait/实例与静态方法 + Map<K,V>，130 项 x64 测试，qemu + WSL2 真实 x86-64 验证），阶段三 e 其余（JSON/IO/线程/网络/FFI/test）进行中；**Windows x86-64 W0 已完成**（PE64 生成、Win64 运行时 write/exit/alloc/entry；真实 Windows 上 `tests/windows` 142 项、`tests/x64` 106/106 纯语言夹具通过，运行目录为用户信任区 `F:/H/hydrogen-remote`）；Windows x86-64 仅有独立 PE64 写入器（`src/pe64.*`，未接入后端）。本文定义从当前状态到 1.0 的跨平台架构与验证方案，其中 **Windows 真机验证通过 SSH 远程执行**（用户指定方向）。
 
 ## 1. 目标与原则
 
@@ -22,7 +22,7 @@
 |---|---|---|---|---|---|
 | `aarch64-linux`（别名 `arm64-linux`） | AArch64 / AAPCS64（H 内部 ABI 见 §4） | ELF64 静态 ET_EXEC（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **Tier 1 完成**（380 tests/250 golden/130 x64 等） | Tier 1 |
 | `x86_64-linux` | x86-64 / SysV | ELF64 静态（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **阶段三 e（Map 已完成）**（130 x64 测试；语料 118/148 金标一致；JSON/IO/线程/网络/FFI/test/range&struct/Box 模式待补） | Tier 1（1.0 前完整 + 裸机真机） |
-| `x86_64-windows` | x86-64 / Win64 | PE32+ EXE（控制台子系统） | PE 入口 `h_entry` → `h_main`；kernel32/ntdll 导入 | **规划**（PE64 写入器基础已有） | **Tier 1（1.0 必须）** |
+| `x86_64-windows` | x86-64 / Win64 | PE32+ EXE（控制台子系统） | PE 入口 `h_entry` → `h_main`；kernel32/ntdll 导入 | **W0 完成**（PE64 生成、Win64 运行时 write/exit/alloc/entry；真实 Windows 验证；W1–W5 待做） | **Tier 1（1.0 必须）** |
 | `aarch64-windows` | AArch64 / ARM64 Windows ABI | PE32+ | 同上 | 未规划 | Tier 2（1.x） |
 | `wasm32-unknown` | WASM | `.wasm` | 无 OS | 1.x | Tier 3 |
 | `aarch64-darwin` / `x86_64-darwin` | Mach-O | Mach-O | 1.x | Tier 3 |
@@ -290,7 +290,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 > - **真实 x86-64 验证**：通过 `win` 主机上的 WSL2（`docker-desktop` 发行版，Linux x86-64 内核）运行 `tests/x64` 正向/panic 夹具 **107 passed, 0 failed**；`--suite corpus`（run+probes）**103 passed, 0 failed, 30 skipped**（跳过项均为 x64 明确不支持：Channel/线程/IO/时钟/JSON/Box/模式等；Map 解锁 13 例），即 133 个 run+probes 中 103 个支持项全部通过；裸机 x86-64 主机仍不可用；
 > - **真实 Windows 验证**：`tests/tools/pe64_run_smoke.cpp` 生成的 PE64（导入 KERNEL32 `GetStdHandle`/`WriteFile`/`ExitProcess`）在 `win` 上实测 stdout=`Hello from PE64 on Windows!`、退出码 7——PE64 写入器的导入表/IAT/`FF 25` stub/Win64 入口在真实 Windows 加载器下工作。
 > **Windows 杀毒/主动防御（360）注意**：360 Safe 对从 `%TEMP%` 经 PowerShell 启动的全新未签名 exe 会弹 HIPS/主动防御提示（`360tray.exe.ESG` 记录 `360hips` 事件；快速扫描日志里这些文件位于白名单、`发现安全威胁: 0`）。不要关闭或绕过安全软件；`remote_run.py` 的 Windows 默认远端目录已改为**非 Temp** 的 `%USERPROFILE%/hydrogen-remote`（`--remote-dir`/`HYDROGEN_REMOTE_DIR` 可覆盖），可把该目录一次性加入 360 信任区/白名单；PE 元数据加固（校验和、版本资源/清单）在计划中。**2026-12-19 更新**：用户已把 `F:\H` 设为信任区，真实 Windows 测试使用 `--remote-dir F:/H/hydrogen-remote`（或 `HYDROGEN_REMOTE_DIR=F:/H/hydrogen-remote`）；在该目录下重跑 `tests/windows/` 全部夹具通过且 360 ESG 日志无新 HIPS 事件。
-> H 的 Windows 后端（W0）尚未接入，因此还没有用 H 生成的 `.exe` 做远程夹具测试；`--transport-test --exe ... --expect-exit/--expect-out` 可复验任意 PE。
+> H 的 Windows 后端 W0 已接入并在真实 Windows 上验证：`tests/windows` 142 项、`tests/x64`（除 `args`，W1 才支持）106/106 通过；运行目录为用户信任区 `F:/H/hydrogen-remote`（`--remote-dir`）。`--transport-test --exe ... --expect-exit/--expect-out` 可复验任意 PE。
 
 
 | 阶段 | 内容 | 验收 |
@@ -347,7 +347,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 |---|---|---|---|
 | Linux ARM64 开发机（真实硬件） | 完整语言/运行时/工具链/性能 | `make test`（340）、`native_diff`（215）、stability、ASan/UBSan、fuzz、bench | 每次提交/本地 |
 | Linux x86-64（qemu，本地） | x64 后端语义 | `tests/x64/run_x64_tests.py`（130+）、跨目标审计、数学差分、large-frame | 每次提交/本地 |
-| Linux x86-64（真实主机或 WSL2 真实 x86-64 内核） | x64 真机 ABI/运行时 | `remote_run.py --platform linux/wsl --suite x64`（2026-12-19：WSL 上 x64 107/107、corpus 103/103 支持项通过；Box 合并后待复验）、跨目标审计、性能 | 发布前/定时 |
+| Linux x86-64（真实主机或 WSL2 真实 x86-64 内核） | x64 真机 ABI/运行时 | `remote_run.py --platform linux/wsl --suite x64`（2026-12-19：WSL 上 x64 107/107、corpus 103/103 支持项通过）、跨目标审计、性能 | 发布前/定时 |
 | Windows x86-64（真实主机，SSH） | Win64 ABI/PE64/kernel32/Winsock/线程/FFI | R1–R4 远程套件、PE 结构、平台差异覆盖 | 发布前/定时/CI |
 | 无头图形/游戏（本地与远程 SSH，三平台） | 2D 画布/输入/PNG/BMP/WAV/像素 golden | `tests/games`（无头帧/像素哈希/资源边界）、远程套件 | 每次提交（本地）/发布前（远程） |
 | 真实窗口/输入/音频（Linux、Windows 交互桌面） | X11/ALSA、User32/GDI32/WinMM | 手动清单 + 截屏/录屏记录（非 CI 自动） | 里程碑/发布前 |

@@ -127,7 +127,7 @@
 - `X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**（152 指令用例/4 ELF 夹具，`buildElf` 编码逐字节不变）；`python3 tests/x64_large_frame_diff.py` **cases=20 failures=0**；`make test-x64-math` **10873 cases, 0 mismatches**。
 - `python3 tests/windows/run_windows_tests.py`（仅本地）：**140 passed, 0 failed**（9 个夹具的 PE 结构检查、12 项 CLI/诊断检查、`x64_pe_test` 58 项且零编译警告）。
 - `python3 tests/tools/remote_run_selftest.py`（不带 `--windows-host`）：**20 passed, 0 failed**；此前带 `--windows-host win`：**22 passed, 0 failed**（`make test-pe64` 后；含 Windows transport + `pe64_run_smoke` 导入冒烟）。
-- `bash tests/run_sanitizers.sh`：本 agent 在最终验证期间被临时 429 中断；由 lead 在合并后的 main 上重跑并记录（见 docs/X64_BACKEND.md §15 与提交报告）。
+- `bash tests/run_sanitizers.sh`：合并后的 main 上重跑通过（x64 130/130，ARM64 全绿；2026-12-19）。
 
 ### 7.3 真实 Windows 验证（主机 `win`；在 360 告警出现前完成）
 
