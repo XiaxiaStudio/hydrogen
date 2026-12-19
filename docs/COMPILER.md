@@ -61,7 +61,7 @@ NativeCodegen（AST → AArch64 机器码；唯一的 H 后端）
 | `src/x64.hpp/.cpp` | x86-64 机器码编码器 + 静态 ELF64 生成器（已接入 x64 后端） |
 | `src/x64_runtime.hpp/.cpp` | x86-64 纯系统调用核心运行时（write/exit/panic/alloc/i64_to_str/str_*/arr_* 等） |
 | `src/pe64.hpp/.cpp` | PE32+（x86-64 Windows）EXE 映像写入器（独立基础，未接入代码生成；见 §8.4b） |
-| `src/x64_codegen.hpp/.cpp` | x86-64 原生后端代码生成（阶段三 a：标量/控制流/函数/栈参数、字符串/数组基础与迭代/索引/核心方法、struct/enum/Option/Result/match/guard/or-pattern、深克隆/相等、args 与动态格式/`eprintln`） |
+| `src/x64_codegen.hpp/.cpp` | x86-64 原生后端代码生成（阶段三 b：标量/控制流/函数/栈参数、字符串/数组基础与迭代/索引/完整方法集/数组非闭包方法、struct/enum/Option/Result/match/guard/or-pattern、Float/聚合格式化、位精确数学、const、深克隆/相等、args/动态格式/eprintln） |
 | `src/native_codegen.hpp/.cpp` | 原生后端代码生成：AST → AArch64 机器码（值模型、泛型单态化、闭包、值语义、内建/方法、辅助函数按需发射、性能优化） |
 | `src/main.cpp` | CLI、import 加载、构建目录管理、项目模式、原生后端驱动（直接写 ELF）、运行/测试子进程 |
 | `src/x64.cpp` 等 | 见上表；无其他语言后端 |
@@ -258,14 +258,14 @@ Struct Enum Array Map Function TypeParam TypeVar Range
   - 语义探针（48）：`tests/native_probes/*.hy` 逐项与 `.out/.exit/.err` 比对（并发/Channel/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO 边界、clock 纪元、DNS/TCP 探针等）；`tests/native_probes/compile_fail/` 4 个诊断探针。
   - 格式化器检查（8，含仓库整体 `fmt --check`）、HTTP 示例检查（4）、LSP 检查（新增 completion/documentSymbol/prepareRename/rename 后共 13 项）。
 - `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**198/198 passed**（run 74 + probes 48 + native 15 + compile_fail 57 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
-- `tests/x64_corpus_audit.py`：137 个语言用例跨目标审计（43 金标一致、94 明确不支持、0 崩溃/其他失败）；
-- `tests/x64/run_x64_tests.py`（独立）：**86 passed**（55 正向/panic + 14 unsupported 负例 + 17 CLI/ELF；交叉构建 `PATH/CXX=/nonexistent`、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD 校验、qemu-x86_64 运行；覆盖阶段二聚合/枚举/Option/Result/match/guard/or-pattern、数组相等/深克隆与 NaN 回归，及阶段三 a 数组/字符串 for、String 索引/核心方法、args()、动态格式串、eprintln）；
+- `tests/x64_corpus_audit.py`：137 个语言用例跨目标审计（65 金标一致、72 明确不支持、0 崩溃/其他失败）；`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时逐位比对（默认 10,873 例，0 不一致）；
+- `tests/x64/run_x64_tests.py`（独立）：**102 passed**（72 正向/panic + 13 unsupported 负例 + 17 CLI/ELF；交叉构建 `PATH/CXX=/nonexistent`、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD 校验、qemu-x86_64 运行；覆盖聚合/枚举/match/guard/or-pattern、数组/字符串迭代与方法、Float/聚合格式化与位精确数学、String 完整方法、Array 非闭包方法、const、args、动态格式、eprintln）；
 - `tests/tools/pe64_selftest.{cpp,py}`（独立 PE64 写入器测试：654 C++ 检查、1640 Python 检查、6 夹具）；
 - `tests/tools/`：运行时模块独立自测（`rt_str_test`、`rt_float_test`、`rt_map_test`、`rt_io_test`、`rt_json_test`、`rt_math_test`、`rt_net_test`、`rt_thread_test`、`rt_barr_test`、`rt_sort_test`、`rt_word_test`）、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/` 与 x86-64 编码器自测（`x64_selftest`）；测试专用参考辅助在 `tests/tools/ref_ops.hpp`，不属于编译器或生成程序运行时。
 - **稳定性测试**：`tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节、深 import、递归多态实例化、并发/JSON/panic 运行时压力；检查超时/信号/stderr 大小）；Parser/Sema/import 深度保护与泛型实例化总量/类型深度上限防止栈溢出/无限展开崩溃；`formatDiagnostic` 截断超长消息与源码行
 - `make test-sanitize`：用 ASan/UBSan 构建编译器，扫描前端检查、原生构建与代表性程序运行管线（通过）；`make fuzz`：`tests/fuzz_smoke.py` 确定性随机字节/token/示例变异（含原生构建，270 次运行 0 失败）。
 - 基准：`benchmarks/run_bench.py`（native-only；对比手写 C++ `-O3` 参考及 Go/Java/Python/Node.js），结果写入 `benchmarks/RESULTS.md` 与 `benchmarks/latest_results.json`。
-- 尚无 C++ 单测框架/覆盖率/CI 配置；x86-64 已纳入独立测试脚本（86 项）与跨目标审计，尚未覆盖完整语言/运行时。
+- 尚无 C++ 单测框架/覆盖率/CI 配置；x86-64 已纳入独立测试脚本（102 项）、跨目标审计与数学逐位差分；尚未覆盖完整语言/运行时。
 
 ---
 
@@ -359,7 +359,9 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - **阶段未覆盖**：struct/enum/Option/Result/`match`、闭包/函数指针、泛型/trait/常量、Map/Json、Float 格式化与高级数学、动态格式串、eprintln、IO/时间/进程/网络/线程/FFI、`args()`、数组 `sort`/比较/for 迭代、String 索引、嵌套数组；集合仅支持 4 种标量元素。
 - **阶段二（已合入）**：struct（字面量/字段读写与复合赋值/嵌套/数组与函数字段值/相等/泛型数据）、enum、Option/Result（`?` 与 `is_some/is_none/is_ok/is_err/unwrap/unwrap_err/unwrap_or/expect`，panic 文案与 ARM64 一致）、match（字面量/绑定/嵌套负载/guard/or-pattern）；按具体类型发射深克隆 `h_clone_T<n>` 与相等 `h_eq_T<n>` 辅助（值语义覆盖绑定/赋值/实参/返回/字段/负载/数组元素/`push`/`filled_array`/`?`）；数组 `==`/`!=`；NaN 的 `min/max` 改为 ARM64 一致的 ordered-compare-select 语义（回归 `tests/x64/float_nan_compare`）。**仍不支持**：struct/enum 方法/静态方法/函数字段、Option/Result 闭包方法、闭包/函数值、泛型函数/trait/常量、Map/Json、Float/聚合格式化、动态格式串、String 索引、`for` over 数组/字符串、IO/时间/进程/网络/线程/FFI/`test` 模式、`args()` 等（明确 `x64 backend: ...`）。
 - **阶段三 a（已合入）**：数组/字符串 `for` 迭代（值语义、break/continue、嵌套/遮蔽）；String 字节索引（`panic: string index out of bounds`）与 `trim`/`contains`/`starts_with`/`ends_with`/`to_upper`/`to_lower`；`args()`（`_start` 捕获 argc/argv + `h_rt_build_args`，支持 run 转发参数）；动态格式串（`print`/`println`/`eprintln`/`format` 的运行时 `{}`/`{{`/`}}` 解析与 4 条 panic，单参数直出规则）与 `eprintln`（fd 2）；仍不支持 `split`/`chars`/`replace`/`repeat`/`parse_int`/`parse_float`、Float/聚合格式化和动态格式的 Float/聚合参数。
-- **验证**：`tests/x64/run_x64_tests.py` **86 passed, 0 failed**（55 正向/panic 夹具 + 14 unsupported + 17 CLI/ELF；含 `PATH/CXX=/nonexistent` 构建、ELF 头/段校验、`HYDROGEN_QEMU` 正反例、目标别名/未知目标/默认目标、x64 test 模式诊断）；跨目标审计 `python3 tests/x64_corpus_audit.py`：137 个用例中 **43 个编译成功且 43/43 与 golden stdout/exit/stderr 一致**、94 个明确 `x64 backend:` 不支持、**0 崩溃/超时/其他失败**；ASan/UBSan（`tests/run_sanitizers.sh` 含 x64 86 项）通过；ARM64 320 tests/198 golden 回归不变。当前交叉验证在 ARM64+qemu 上完成，真实 x86-64 主机直接执行路径已实现但本环境未实机验证。
+
+- **阶段三 b（已合入）**：Float 格式化与聚合格式化（struct/enum/Option/Result/Array 嵌套）、Float `%`/round/sqrt/floor/ceil/abs/sin/cos/tan/log/exp/pow（移植 ARM64 算法 + 软件 IEEE-754 FMA，结果逐位一致）、String `split`/`chars`/`replace`/`repeat`/`parse_int`/`parse_float`、Array `contains`/`first`/`last`/`pop`/`clear`/`reverse`/`slice`/`insert`/`remove`/`sort`/`join`、`const` 惰性初始化一次；修复 Float 数组 `first/last/pop` 位模式与字面量格式参数从左到右原始求值顺序。仍不支持闭包/函数值、泛型函数/trait/impl/静态方法、Map/Json、IO/时间/进程/网络/线程/FFI、`test` 模式、Array 高阶方法/自定义比较器、range/struct 模式。
+- **验证**：`tests/x64/run_x64_tests.py` **102 passed, 0 failed**（72 正向/panic + 13 unsupported + 17 CLI/ELF）；含 `PATH/CXX=/nonexistent` 构建、ELF 头/段校验、`HYDROGEN_QEMU` 正反例、目标别名/未知/默认目标、x64 test 模式诊断；跨目标审计 `tests/x64_corpus_audit.py`：137 用例 **65 金标一致 / 72 明确 `x64 backend:` 不支持 / 0 崩溃超时**；`tests/tools/x64_math_test.cpp` 默认 10,873 例（累计 111,188 例）与 ARM64 逐位一致；ASan/UBSan（`tests/run_sanitizers.sh` 含 x64 102 项）通过；ARM64 320/198 回归不变。当前交叉验证在 ARM64+qemu 上完成，真实 x86-64 主机直接执行路径已实现但本环境未实机验证。
 
 ---
 
@@ -395,7 +397,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 见 [ROADMAP.md](ROADMAP.md)。0.5.0-dev 已完成：C++ 后端移除、原生唯一后端、并发（含 trait 默认方法/有界 Channel）、TCP DNS/IPv6、FFI 阶段二、LSP 补全/符号/局部重命名、主要性能优化（Array<Bool> 位打包、基数排序、寄存器提升、闭式循环/递归 shrink-wrap、范围 for/循环倒置等）。后续优先级：
 
-1. x86-64 后端补齐：在阶段三 a MVP（86 项测试；标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代、String 索引与核心方法、args()、动态格式、eprintln）基础上补齐剩余语言特性与运行时模块（闭包/函数值、泛型函数/trait/const、Map/JSON/IO/时间/进程/网络/线程/FFI/test、struct/enum 方法、split/chars/replace/repeat/parse_*、Float/聚合格式化与数学），并在真实 x86-64 主机验证 → x86-64 Windows PE64。
+1. x86-64 后端补齐：在阶段三 b MVP（102 项测试；聚合/枚举/match/guard/or-pattern、数组/字符串迭代与方法、Float/聚合格式化、位精确数学、String 完整方法、Array 非闭包方法、const、args、动态格式、eprintln）基础上补齐剩余语言特性与运行时模块（闭包/函数值、泛型函数/trait/impl/静态方法、Map/JSON/IO/时间/进程/网络/线程/FFI/test、Array 高阶方法与自定义比较器、range/struct 模式），并在真实 x86-64 主机验证 → x86-64 Windows PE64。
 2. 性能：fib/调用优化、边界检查消除/目标导向代码生成、内联/循环优化、Map 哈希、字符串构建器、进一步 runtime 快路径；保持对 Go/Java 的优势并缩小与 C++ 的差距。
 3. 新功能（默认顺序）：语言特性（`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、迭代器协议、async/结构化并发）→ 标准库（正则、TLS、HTTP 高级封装、日期时间、压缩、日志）→ 工具链（LSP 顶层重命名/code action、DWARF 调试、包注册表）。
 4. FFI 扩展：线程内 FFI、`--ffi-symbol`、数据符号、回调、可变参数、结构体/枚举按值映射。

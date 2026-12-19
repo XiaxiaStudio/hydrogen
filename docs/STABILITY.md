@@ -30,7 +30,8 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **边界检查**：数组/字符串索引、切片、除零/模零、移位范围、`filled_array`/容量等按语言规范检查并 panic；普通数组容量上限 2^28 元素、单次分配上限 4GiB，`h_rt_alloc`/`h_rt_arr_new`/`h_rt_arr_filled`/push 增长在算术前拦截回绕与超大请求（`filled_array(1, INT64_MAX)` 曾 SIGSEGV，现 `panic: out of memory` exit 101）；原生 sort 使用 mmap 临时缓冲失败时回退原地堆排序。
 - **短路求值（条件融合）**：`&&`/`||` 仅在两侧均为可融合的简单比较/变量/字面量时走分支融合；复合表达式回退通用短路求值。修复 `if (1+1==3) && (1/0==0)` 误入 then、`if (1+1==2) && (1/0==0)` 不触发除零的 bug；`cond_shortcircuit*` 回归覆盖副作用与 while 条件。
 
-- **ARM64 大帧长偏移局部加载**：`ldLocal` 在栈槽偏移 >256B 时原先用 X16 计算地址，会覆盖调用方暂存的 LHS（大函数中 Int 算术/比较/条件读到栈地址垃圾；由 x64 阶段三 a 对照测试发现）。现改为在目标寄存器自身计算地址；新增 `long_slot_ops`、`large_frame_repro` 回归（修复前必现错误，修复后与 x64 输出一致）；另有 `tests/x64_large_frame_diff.py` 随机大帧差分（20 例 + 先前 60 例对抗生成，ARM64 与 x64 输出/退出码/错误 0 差异）。- **x86-64 Linux 阶段三 a MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；值聚合按具体类型深克隆/相等；guard 匹配后求值/false 落入下一分支；or-pattern 左到右短路；数组/字符串 for 与索引边界检查；动态格式串 panic 与 ARM64 一致；NaN min/max 与 ARM64 golden 一致；`tests/x64/run_x64_tests.py` **86 项通过**；跨目标审计（`tests/x64_corpus_audit.py`）137 用例 **43 金标一致 / 94 明确不支持 / 0 崩溃超时**。
+- **ARM64 大帧长偏移局部加载**：`ldLocal` 在栈槽偏移 >256B 时原先用 X16 计算地址，会覆盖调用方暂存的 LHS（大函数中 Int 算术/比较/条件读到栈地址垃圾；由 x64 阶段三 a 对照测试发现）。现改为在目标寄存器自身计算地址；新增 `long_slot_ops`、`large_frame_repro` 回归（修复前必现错误，修复后与 x64 输出一致）；另有 `tests/x64_large_frame_diff.py` 随机大帧差分（20 例 + 先前 60 例对抗生成，ARM64 与 x64 输出/退出码/错误 0 差异）。
+- **x86-64 Linux 阶段三 b MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；值聚合按具体类型深克隆/相等；guard 匹配后求值/false 落入下一分支；or-pattern 左到右短路；数组/字符串 for 与索引边界检查；动态格式串 panic 与 ARM64 一致；NaN min/max 与 ARM64 golden 一致；- **x86-64 Linux 阶段三 b MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；值聚合按具体类型深克隆/相等；guard 匹配后求值/false 落入下一分支；or-pattern 左到右短路；数组/字符串 for 与索引边界检查；动态格式串 panic 与 ARM64 一致；NaN min/max 与 ARM64 golden 一致；Float 格式化/位精确数学（软件 FMA）与 ARM64 逐位一致；String/Array 方法边界与 panic 一致；`tests/x64/run_x64_tests.py` **102 项通过**；跨目标审计（`tests/x64_corpus_audit.py`）137 用例 **65 金标一致 / 72 明确不支持 / 0 崩溃超时**。
 - **无共享可变状态**：值语义与按值捕获减少数据竞争面；`spawn` 是唯一创建线程的方式。
 - **match guard/or-pattern**：带 guard 分支不计入穷尽性；模式矩阵步数预算 500,000（超限诊断而非指数挂起）；or-pattern 暂禁变量绑定以防绑定不一致；Parser/Sema 深度保护覆盖新模式递归。
 - **Array<Bool> 位打包（0.5.0-dev）**：`[len, cap, 64-bit words...]`（LSB-first），容量上限 2^48 并对增长/越界/负容量/尾部位清零做检查；`rt_barr_test` 覆盖 0..130 与 63/64/65 边界、panic 消息与 ASan/UBSan，`bool_array_edges` 覆盖切片/反转/克隆/Map 值转换等；sieve 176.42→107.21ms（配对 1.65x）、RSS 9.7→5.9MB（正式 3-run 基准 113.12ms）。
@@ -41,9 +42,11 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **冻结 golden 回归审计**：`python3 tests/native_diff.py --write-report` → **198/198 passed**（run 74 + probe 48 + native 15 + compile_fail 57 + probe_compile_fail 4）。
 - **稳定性冒烟（ASan 编译器亦通过）**：`python3 tests/stability_smoke.py` → **44 cases, 0 failures**：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/递归多态/超大单行格式化/畸形 LSP 帧/并发与 JSON/panic 运行时压力；每项检查超时、信号终止、stderr 上限。
 - **fuzz**：`python3 tests/fuzz_smoke.py` → 270 次编译器运行 0 失败；可复现的大规模变异 fuzz `python3 tests/fuzz_campaign.py`（默认 5,000 例；`--cases/--seed` 可调）→ 5,000 例 + 2,000 例两轮 0 失败；`fuzz_smoke` 另以新种子 450 次运行 0 失败；此前 20,000 例变异 `hydrogen check` 与 3,000 例前缀 fuzz 0 崩溃、0 挂起、0 超时；ASan/UBSan 编译器下 `fuzz_campaign` 亦跑 2,000 例（`HYDROGEN_BIN=build/hydrogen_asan`）及修复后 1,000 例 0 失败。
-- **ASan/UBSan**：`bash tests/run_sanitizers.sh` 覆盖前端扫描、原生构建扫描、代表性程序管线与 x64 **86 项**测试（通过，无报告）；`HYDROGEN_BIN=build/hydrogen_asan python3 tests/stability_smoke.py` 44 cases 通过；`rt_barr_test` 亦在 ASan/UBSan 下通过。
+- **ASan/UBSan**：`bash tests/run_sanitizers.sh` 覆盖前端扫描、原生构建扫描、代表性程序管线与 x64 **102 项**测试（通过，无报告）；`HYDROGEN_BIN=build/hydrogen_asan python3 tests/stability_smoke.py` 44 cases 通过；`rt_barr_test` 亦在 ASan/UBSan 下通过。
 - **格式化**：`./build/hydrogen fmt --check --quiet` 通过（含仓库全部 `.hy`）。
 - **运行时模块自测**：`rt_net` 457 checks、`rt_str` 857 cases、`rt_word` 184、`rt_sort` 29、`rt_barr`、`rt_thread`、`rt_float`、`rt_map`、`rt_io`、`rt_json`、`rt_math`、`ffi_stage2` 96、`ffi_prod`。
+
+- **x64 数学与格式化逐位一致**：`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时（sin/cos/tan/log/exp/pow + 软件 FMA）对同一批输入比较原始 64 位结果：默认 10,873 例 + 多种子累计 111,188 例 0 不一致；199 个 Float 格式化值、432 行随机 String/Array 方法差分与 ARM64 逐字节一致；`tests/x64_large_frame_diff.py` 20 例随机大帧差分 0 差异。
 
 ## 5. 明确的边界（不作为保证）
 
@@ -52,7 +55,7 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **编译期资源**：编译器没有内置超时/内存硬上限（由操作系统与调用方控制）；已对已知递归/展开路径设置上述结构上限，但不能证明任意恶意输入的最坏复杂度。
 - **FFI 边界**：FFI 仅保证主线程安全；C `float`、按值结构体/枚举、回调、数据符号、可变参数、C ABI >8 参数、C++ 重载/模板不支持；不运行 `__libc_start_main`/atexit/静态析构/flush。
 - **并发能力边界**：无 async/await、select、任务取消/超时、结构化并发；线程栈与队列节点不回收。
-- **平台**：ARM64 Linux 完整；x86-64 Linux 为阶段三 a MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代、String 索引与核心方法、args()、动态格式、eprintln，`--target=x86_64-linux` 显式选择；86 项 qemu 测试；43/137 跨目标金标一致）；剩余特性与真实 x86-64 主机验证待补齐；x86-64 Windows 未实现。
+- **平台**：ARM64 Linux 完整；x86-64 Linux 为阶段三 b MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代、String 完整方法、数组非闭包方法、args()、动态格式、Float/聚合格式化、位精确数学、eprintln、const，`--target=x86_64-linux` 显式选择；102 项 qemu 测试；65/137 跨目标金标一致）；剩余特性与真实 x86-64 主机验证待补齐；x86-64 Windows 仅有独立 PE64 映像写入器基础。
 - **验证方法**：以上为端到端测试、冻结 golden、确定性稳定性冒烟、随机 fuzz 与 sanitizer 的实证结果，不构成形式化证明；尚无覆盖率门禁与 CI 自动化。
 - **未实现语言特性**（`dyn Trait`、递归类型/Box、关联类型、泛型 trait 方法、`impl Trait`、宏/反射/`unsafe`、async 等）以明确诊断拒绝，不保证与未来版本行为兼容。
 

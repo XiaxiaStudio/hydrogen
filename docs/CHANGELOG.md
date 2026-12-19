@@ -33,7 +33,7 @@
 
 - **LSP 增强**：`textDocument/completion`（局部/参数/顶层/内建/`.`/`::` 成员补全）、`textDocument/documentSymbol`、`textDocument/prepareRename` 与 `textDocument/rename`（当前支持函数内局部变量/参数的作用域感知重命名）；capabilities 更新；LSP 测试 13 项通过（新增 completion_local/completion_globals/document_symbol/prepare_rename/rename_local）
 - **版本与发布策略**：全部版本保持 `0.x` 预开发编号（当前主干 `0.5.0-dev`）；GitHub Release 全部标记为 pre-release（预发布）；0.1.0/0.2.0 仅保留版本记录页（源码快照未保留），0.3.0/0.4.0 提供源码包
-- **测试**：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **198/198 passed**（run 74 + probes 48 + native 15 + compile_fail 57 + probe_compile_fail 4）；`python3 tests/x64/run_x64_tests.py` **86/86**；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
+- **测试**：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **198/198 passed**（run 74 + probes 48 + native 15 + compile_fail 57 + probe_compile_fail 4）；`python3 tests/x64/run_x64_tests.py` **102/102**；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
 
 ### Added — match guard 与 or-pattern（ARM64 原生后端）
 
@@ -75,6 +75,21 @@
 - **动态格式串与 `eprintln`**：非字面量格式串求值并左到右求参，`h_rt_format_args` 实现 `{}`/`{{`/`}}` 及 4 条 panic（not enough/too many/unmatched `{`/unmatched `}`）；单参数 print/println/eprintln 直出、`format(fmt)` 返回 fmt；`eprintln` 写 fd 2；Float/聚合格式化仍清晰不支持
 - **验证**：`tests/x64/run_x64_tests.py` **86 passed, 0 failed**（55 正向/panic + 14 unsupported + 17 CLI/ELF；新增 11 个正向/panic 与 2 个 CLI 检查）；跨目标审计 `tests/x64_corpus_audit.py`：137 用例 **43 金标一致 / 94 明确 `x64 backend:` 不支持 / 0 崩溃超时**；ARM64 320/320、golden 198/198、stability 44/44；阶段二 32 组动态格式与 String 方法边界差分与 ARM64 一致（x64 仅交叉 qemu 验证，未在真实 x86-64 主机运行）
 
+### Added — x86-64 Linux 原生后端阶段三 b（格式化、位精确数学、String/Array 方法、const）
+
+- **Float 格式化与数学**：`{}`/`str`/`format`/动态格式/`eprintln` 支持 Float（含 0/-0/inf/nan/极值）；Float `%`（精确 fmod）、`sin/cos/tan/log/exp/pow` 移植 ARM64 算法（Cody-Waite + Payne-Hanek 1344-bit 2/pi 表、19/18 阶 Taylor、atanh log、exp 多项式/次正规缩放、pow 特殊值/整数指数/一般路径）并发射基线 SSE2/整数**软件 IEEE-754 FMA**（192-bit 精确累加 + sticky，单次舍入），x64 数学结果与 ARM64 **逐位一致**；`tests/tools/x64_math_test.cpp` 默认 10,873 例 + 多种子累计 111,188 例 0 不一致，软件 FMA 原型 603,375 例与 `std::fma` 0 不一致
+- **聚合格式化**：struct/enum/Option/Result/嵌套数组/Unit 的 `str`/打印/`format`/动态格式串输出与 ARM64 逐字节一致
+- **String 完整方法**：`split`（含空分隔符逐字节、重叠/连续/首尾）、`chars`（逐字节）、`replace`、`repeat`（负 count panic）、`parse_int`（整串消耗/空白/符号/溢出/Option）、`parse_float`（十/指数/inf/nan/hex float/下溢/Option）
+- **Array 非闭包方法**：`contains`/`first`/`last`/`pop`/`clear`/`reverse`/`slice`（索引钳制）/`insert`/`remove`（越界 panic）/`sort`（Int/Float/String）/`join`（Array<String>），保持深克隆值语义与按类型相等
+- **`const` 惰性初始化**：首用时求值并写入 cell，仅一次；支持前向引用/函数调用初始化/Float/String/Struct/Array/Enum 常量；读取后按值克隆
+- **验证**：`tests/x64/run_x64_tests.py` **102 passed, 0 failed**（72 正向/panic + 13 unsupported + 17 CLI/ELF；6 个旧负例转正，新增 float_math/float_format_edges/aggregate_format/string_methods/array_methods/const_lazy 与 5 个 panic 夹具）；跨目标审计 `tests/x64_corpus_audit.py` 137 用例 **65 金标一致 / 72 明确 `x64 backend:` 不支持 / 0 崩溃超时**（阶段三 a 为 43/94）；ARM64 320/320、golden 198/198、stability 44/44；ASan/UBSan 通过（含 x64 102/102）；仍仅交叉 qemu 验证
+
+### Fixed — x64 格式化求值顺序、Float 数组取位与数学精度
+
+- **字面量格式参数求值顺序**：`print`/`println`/`eprintln`/`format` 先从左到右把全部参数求值为原始槽，再按格式转换；修复 `println("a2={} pop={}", a2, a2.pop())` 等别名变更顺序错误，与 ARM64/金标一致
+- **Float 数组 first/last/pop**：修复读取元素时误用 XMM0 残留值、未取 8 字节槽原始位的问题；与 ARM64 输出一致
+- **数学精度**：x64 原 Cody-Waite 简化约减在 `sin(1e10)` 等大角度偏差 ~7e-7、pow 末位差 1 ULP；移植 ARM64 精确算法 + 软件 FMA 后逐位一致（`sin(1e10)=-0.487506025087511`、`pow(0.5,0.3)=0.812252396356235`）
+
 ### Added — x86-64 Windows PE64 映像写入器（独立基础）
 
 - 新增 `src/pe64.hpp/.cpp`（`namespace pe64`）：PE32+ EXE 写入器（DOS/COFF/OptionalHeader64、章节 `.text/.rdata/.data/.bss`、导入目录 IDT/ILT/IAT/Hint-Name、多 DLL/去重、DELAY/重定位待扩展、DIR64 `.reloc` 块与 preferred VA 契约、导入 stub `FF 25 rel32`、错误校验；`Options` 可配 ImageBase/对齐/子系统/栈堆等）
@@ -87,7 +102,7 @@
 - **根因**：`NativeCodegen::ldLocal` 栈槽偏移 >256 时用 `X16` 计算地址并 `ldr reg,[X16]`；但当加载第二个操作数 `ldLocal(X17, ...)` 时覆盖了保存第一个操作数的 `X16`（`emitFastIntArith`/`emitFastIntCompare` 及条件分支路径）
 - **修复**：长偏移加载改为在目标寄存器自身计算地址（`subi reg, X29, off; ldr reg, [reg]`），不触及其他寄存器；保留短偏移 `ldur`
 - **回归**：新增 `tests/run/long_slot_ops`（显式覆盖 + - * / % & | ^ 与比较/条件/while）和 `tests/run/large_frame_repro`（原始混合大函数）；修复前必现错误，修复后与 x64 golden 逐字节一致；全量 320 tests/198 golden 通过
-- **验证/计数**：`run_tests.py` **320 passed, 0 failed**；冻结 golden 审计 **198/198**（run 74 + probe 48 + native 15 + compile_fail 57 + probe_compile_fail 4）；x64 专项 **86/86**；跨目标审计 **137 用例：43 金标一致 / 94 明确不支持 / 0 崩溃**；
+- **验证/计数**：`run_tests.py` **320 passed, 0 failed**；冻结 golden 审计 **198/198**（run 74 + probe 48 + native 15 + compile_fail 57 + probe_compile_fail 4）；x64 专项 **102/102**；跨目标审计 **137 用例：65 金标一致 / 72 明确不支持 / 0 崩溃**；
 
 ### Stability — 编译器抗崩溃加固
 
@@ -97,7 +112,7 @@
 - **有界诊断**：`formatDiagnostic` 对超长错误消息（>400 字符）与超长源码行（>240 字符）做窗口化截断，避免超大字面量/标识符输出百万级字节；caret 仍指向原位置
 - **LSP/格式化器加固**：LSP `Content-Length` 严格数字校验、上限 64MiB，负数/超长/非法长度/坏 JSON/垃圾帧不再抛 `basic_string::_M_create` 异常或崩溃；`formatDiagnostic` 消息截断
 - **稳定性测试**：新增 `tests/stability_smoke.py`（44 组：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/深层合法 build/空输入等，检查超时、信号退出、stderr 大小与 ASan/UBSan 报告）与 `tests/compile_fail/expr_depth_too_deep`；`make fuzz` 270 次编译器运行 0 失败
-- 相关测试与审计计数：`run_tests.py` **320 passed, 0 failed**；冻结 golden 审计 **198/198**（compile_fail 57）；`tests/x64/run_x64_tests.py` **86/86**
+- 相关测试与审计计数：`run_tests.py` **320 passed, 0 failed**；冻结 golden 审计 **198/198**（compile_fail 57）；`tests/x64/run_x64_tests.py` **102/102**
 
 ### Removed — C++ 后端彻底移除
 
@@ -110,7 +125,7 @@
 
 ### Known limitations（0.5.0-dev）
 
-- x86-64 Linux 为阶段三 a MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串 for、String 索引与核心方法、args()、动态格式、eprintln，86 项 qemu 测试；闭包/泛型/trait/Map/Json/IO/网络/线程/FFI/test/方法/格式化/split 等未支持并明确报错；未在真实 x86-64 主机实机验证）；x86-64 Windows 仅有独立 PE64 映像写入器基础（未接入代码生成/ABI/运行时）；未自举
+- x86-64 Linux 为阶段三 b MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、String 完整方法、Array 非闭包方法、args()、动态格式、Float/聚合格式化、位精确数学、eprintln、const，102 项 qemu 测试；闭包/泛型/trait/impl 与静态方法/Map/Json/IO/网络/线程/FFI/test/Array 高阶方法/range 与 struct 模式等未支持并明确报错；未在真实 x86-64 主机实机验证）；x86-64 Windows 仅有独立 PE64 映像写入器基础（未接入代码生成/ABI/运行时）；未自举
 - 原生 TCP 仅 client 支持 IPv6，`tcp_listen` 仍 IPv4 0.0.0.0；无 TLS/DoT/DNS 缓存/search 域名；阻塞式超时重试（每 nameserver 2s）
 - FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数的 C ABI 调用、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
 - 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；普通数组容量上限 2^28、单次分配上限 4GiB（超限 OOM panic）；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
