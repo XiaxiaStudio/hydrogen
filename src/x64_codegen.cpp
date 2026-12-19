@@ -137,6 +137,9 @@ struct X64Codegen::Impl {
     SemaResult& sem_;
     x64::Asm a_;
     X64RuntimeData rt_;
+    // Code-generation target (Linux ELF64 by default; Windows PE64 when
+    // --target=x86_64-windows).  Set by run() before any emission.
+    X64Target target_ = X64Target::Linux;
 
     TypePtr retType_;
     std::string retLabel_;
@@ -4496,6 +4499,10 @@ struct X64Codegen::Impl {
             return;
         }
         if (name == "args") {
+            if (target_ == X64Target::Windows) {
+                unsupported(e->loc,
+                            "args() is not supported by the x86_64-windows target yet (planned for W1)");
+            }
             need(0);
             a_.call("h_rt_build_args");
             return;
@@ -5947,20 +5954,29 @@ struct X64Codegen::Impl {
     // Entry point
     // ------------------------------------------------------------------
 
-    std::vector<uint8_t> run(bool testMode) {
+    std::vector<uint8_t> run(bool testMode, X64Target target) {
+        target_ = target;
+        const bool windows = target_ == X64Target::Windows;
         if (testMode) {
-            unsupported(SourceLoc{}, "test mode is not supported by the x64 backend yet");
+            unsupported(SourceLoc{}, windows
+                                         ? "test mode is not supported by the x86_64-windows target yet"
+                                         : "test mode is not supported by the x64 backend yet");
         }
         for (FnDecl* fn : sem_.top_functions) {
             if (fn->is_extern) {
-                unsupported(fn->loc, "extern \"C\" functions / FFI are not supported by the x64 backend yet");
+                unsupported(fn->loc, windows
+                                         ? "extern \"C\" functions / FFI are not supported by the x86_64-windows target yet"
+                                         : "extern \"C\" functions / FFI are not supported by the x64 backend yet");
             }
         }
         auto mainIt = sem_.functions.find("main");
         if (mainIt == sem_.functions.end()) {
             unsupported(SourceLoc{}, "no main function found (add 'fn main() { ... }')");
         }
-        emitX64Runtime(a_, rt_);
+        // The Windows target resolves absolute addresses (movAbs) with
+        // RIP-relative lea so the PE image needs no DIR64 relocations.
+        if (windows) a_.setRipRelativeAbs(true);
+        emitX64Runtime(a_, rt_, target_);
         // Emit every non-generic top-level function eagerly (historical
         // behaviour, so unsupported constructs in unreachable functions are
         // still diagnosed). Generic functions and methods are emitted on
@@ -5981,7 +5997,17 @@ struct X64Codegen::Impl {
         }
         subst_.clear();
         emitPendingHelpers();
-        emitX64Start(a_);
+        emitX64Start(a_, target_);
+        if (windows) {
+            // W0 imports: exactly the kernel32 entry points used by the
+            // Windows runtime (write/exit/alloc); no CRT, TEB or GS access.
+            std::vector<pe64::ImportLibrary> imports = {
+                {"KERNEL32.dll", {"ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc"}},
+            };
+            pe64::Options options;
+            auto img = a_.buildPe64("h_entry", imports, options);
+            return img.bytes;
+        }
         auto img = a_.buildElf("_start");
         return img.bytes;
     }
@@ -5996,4 +6022,6 @@ X64Codegen::X64Codegen(Program& program, SemaResult& sema)
 
 X64Codegen::~X64Codegen() = default;
 
-std::vector<uint8_t> X64Codegen::generate(bool testMode) { return impl_->run(testMode); }
+std::vector<uint8_t> X64Codegen::generate(bool testMode, X64Target target) {
+    return impl_->run(testMode, target);
+}

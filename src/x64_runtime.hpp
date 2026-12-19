@@ -112,7 +112,17 @@ struct X64RuntimeData {
 //   h_clone_T<n>(RDI = value) -> RAX = deep value copy
 //   h_eq_T<n>(RDI = a, RSI = b) -> RAX = 0/1 (IEEE ordered equality for Float)
 // Both use only h_rt_alloc and the fixed runtime panic helpers above.
-void emitX64Runtime(x64::Asm& a, X64RuntimeData& data);
+// `target` selects the OS boundary of the runtime.  Linux (the default and
+// the historical behaviour) emits the syscall-only ELF runtime; Windows emits
+// Win64-ABI versions of only h_rt_write (GetStdHandle + WriteFile),
+// h_rt_exit (ExitProcess) and h_rt_alloc (VirtualAlloc bump allocator).
+// Every other helper (panics, strings, arrays, format, math, parse, Map,
+// option/result, ...) is shared unchanged because it only calls
+// h_rt_alloc / h_rt_write / h_rt_exit.
+void emitX64Runtime(x64::Asm& a, X64RuntimeData& data,
+                    x64::X64Target target = x64::X64Target::Linux);
 
 // Emit `_start`: align RSP, call h_main, pass its RAX result to h_rt_exit.
-void emitX64Start(x64::Asm& a);
+// On Windows the entry point is `h_entry`: align RSP, call h_main, then call
+// the imported ExitProcess with h_main's return value as the exit code.
+void emitX64Start(x64::Asm& a, x64::X64Target target = x64::X64Target::Linux);

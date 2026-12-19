@@ -725,6 +725,12 @@ def transport_test(args: argparse.Namespace, res: Results) -> None:
             if args.exe:
                 expected_exit = args.expect_exit
                 expected_out = (args.expect_out or "").encode("utf-8")
+                if args.expect_out_file:
+                    try:
+                        expected_out = pathlib.Path(args.expect_out_file).read_bytes()
+                    except OSError as e:
+                        res.fail("transport-test", f"cannot read --expect-out-file: {e}")
+                        return
             else:
                 expected_exit, expected_out = 0, b""
             expected_err = ""
@@ -809,6 +815,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                     help="expected exit code for --transport-test --exe (default 0)")
     ap.add_argument("--expect-out", default=None,
                     help="expected stdout for --transport-test --exe (default empty)")
+    ap.add_argument("--expect-out-file", default=None,
+                    help="with --transport-test --exe: read expected stdout bytes from a "
+                         "file (overrides --expect-out; useful for large outputs)")
     args = ap.parse_args(argv)
     if not args.host:
         ap.error("--host or HYDROGEN_SSH_HOST is required")

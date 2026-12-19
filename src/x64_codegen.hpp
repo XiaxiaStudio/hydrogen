@@ -6,6 +6,7 @@
 
 #include "ast.hpp"
 #include "sema.hpp"
+#include "x64.hpp"
 
 // Compile a type-checked Hydrogen program to a static, self-contained
 // x86-64 Linux ELF64 executable (no libc, no external assembler/linker).
@@ -36,7 +37,12 @@ class X64Codegen {
 public:
     X64Codegen(Program& program, SemaResult& sema);
     ~X64Codegen();
-    std::vector<uint8_t> generate(bool testMode = false);
+    // `target` selects Linux ELF64 (default, unchanged) or Windows PE64
+    // (--target=x86_64-windows).  The H-to-H ABI is identical on both; the
+    // Windows target only swaps the runtime's OS boundary and emits a PE32+
+    // image through Asm::buildPe64().
+    std::vector<uint8_t> generate(bool testMode = false,
+                                  x64::X64Target target = x64::X64Target::Linux);
 
 private:
     struct Impl;
