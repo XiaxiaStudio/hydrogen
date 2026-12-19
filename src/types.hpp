@@ -34,6 +34,7 @@ enum class TypeKind {
     JoinHandle,
     Json,
     Iterator,
+    Projection,
 };
 
 struct Type {
@@ -60,6 +61,16 @@ struct Type {
     // TypeVar
     int var_id = -1;
     std::shared_ptr<TypeVarInfo> var;
+
+    // Associated type projection `base::assoc_name` declared by trait `tdef`
+    // (`assoc_index` is the declaration index inside `tdef->assoc_types`).
+    // `bounds` holds the trait bounds declared on the associated type
+    // (`type Item: Show;`). Normalization replaces concrete-base projections
+    // with the associated type binding from the matching trait impl.
+    TypePtr base;
+    std::string assoc_name;
+    int assoc_index = -1;
+    SourceLoc loc;
 };
 
 TypePtr makePrimType(TypeKind kind);
@@ -76,6 +87,10 @@ TypePtr makeChannelType(const TypePtr& elem);
 TypePtr makeJoinHandleType();
 TypePtr makeIteratorType(const TypePtr& elem);
 TypePtr makeDynType(TraitDecl* trait);
+TypePtr makeProjectionType(const TypePtr& base, TraitDecl* trait,
+                           const std::string& assocName, int assocIndex,
+                           const std::vector<TraitDecl*>& bounds,
+                           const SourceLoc& loc);
 
 TypePtr pruneType(const TypePtr& t);
 bool containsUnboundTypeVar(const TypePtr& t);

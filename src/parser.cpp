@@ -98,6 +98,23 @@ static ExprPtr newBlockExpr(const BlockPtr& block, const SourceLoc& loc) {
     return e;
 }
 
+bool Parser::consumeTypeLt() {
+    if (check(TokKind::Lt)) {
+        advance();
+        return true;
+    }
+    if (check(TokKind::LtLt)) {
+        // Split "<<" into one consumed '<' and one remaining '<' (e.g.
+        // `Option<<T as Trait>::Item>`).
+        Token& t = toks_[pos_];
+        t.kind = TokKind::Lt;
+        t.text = "<";
+        t.loc.col += 1;
+        return true;
+    }
+    return false;
+}
+
 bool Parser::consumeTypeGt() {
     if (check(TokKind::Gt)) {
         advance();
@@ -140,6 +157,39 @@ TypeExprPtr Parser::parseType() {
         t->ret = std::move(ret);
         return t;
     }
+    // Qualified associated type projection: `<Base as Trait>::Item[...]`.
+    if (check(TokKind::Lt)) {
+        advance();
+        auto base = parseType();
+        if (!checkIdent("as")) {
+            errorHere("expected 'as' in qualified associated type projection");
+        }
+        advance();
+        const Token& traitName = expectIdent("trait name");
+        if (!consumeTypeGt()) {
+            errorHere("expected '>' after trait name in qualified associated type projection");
+        }
+        expect(TokKind::ColonColon, "'::' after qualified trait name");
+        const Token& assoc = expectIdent("associated type name");
+        auto proj = newTypeExpr(assoc.loc);
+        proj->kind = TypeExpr::Kind::Projection;
+        proj->base = base;
+        proj->qualified = true;
+        proj->trait_name = traitName.text;
+        proj->assoc_name = assoc.text;
+        proj->name = assoc.text;
+        TypeExprPtr cur = proj;
+        while (match(TokKind::ColonColon)) {
+            const Token& next = expectIdent("associated type name");
+            auto nested = newTypeExpr(next.loc);
+            nested->kind = TypeExpr::Kind::Projection;
+            nested->base = cur;
+            nested->assoc_name = next.text;
+            nested->name = next.text;
+            cur = nested;
+        }
+        return cur;
+    }
     const Token& id = expectIdent("type name");
     auto t = newTypeExpr(id.loc);
     t->kind = TypeExpr::Kind::Named;
@@ -153,7 +203,7 @@ TypeExprPtr Parser::parseType() {
         t->name = traitName.text;
         return t;
     }
-    if (match(TokKind::Lt)) {
+    if (consumeTypeLt()) {
         if (check(TokKind::Gt) || check(TokKind::GtGt)) {
             errorHere("expected type argument");
         }
@@ -163,6 +213,27 @@ TypeExprPtr Parser::parseType() {
             break;
         }
         if (!consumeTypeGt()) errorHere("expected '>' to close type arguments");
+    }
+    // Unqualified associated type projection: `Type::Item[...]` (for example
+    // `Self::Item` or `T::Item`), with optional further nesting.
+    if (match(TokKind::ColonColon)) {
+        const Token& assoc = expectIdent("associated type name");
+        auto proj = newTypeExpr(assoc.loc);
+        proj->kind = TypeExpr::Kind::Projection;
+        proj->base = t;
+        proj->assoc_name = assoc.text;
+        proj->name = assoc.text;
+        TypeExprPtr cur = proj;
+        while (match(TokKind::ColonColon)) {
+            const Token& next = expectIdent("associated type name");
+            auto nested = newTypeExpr(next.loc);
+            nested->kind = TypeExpr::Kind::Projection;
+            nested->base = cur;
+            nested->assoc_name = next.text;
+            nested->name = next.text;
+            cur = nested;
+        }
+        return cur;
     }
     return t;
 }
@@ -387,6 +458,20 @@ ImplDeclPtr Parser::parseImplDecl() {
     expect(TokKind::LBrace, "'{' after impl header");
     while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
         if (check(TokKind::Semicolon)) { advance(); continue; }
+        if (check(TokKind::KwType)) {
+            advance();
+            const Token& name = expectIdent("associated type name");
+            AssocTypeBinding b;
+            b.name = name.text;
+            b.loc = name.loc;
+            expect(TokKind::Eq, "'=' in associated type binding");
+            b.type = parseType();
+            if (!match(TokKind::Semicolon) && !atLineEnd()) {
+                errorHere("expected ';' or a newline after associated type binding");
+            }
+            d->assoc_types.push_back(std::move(b));
+            continue;
+        }
         d->methods.push_back(parseFnDecl(true));
     }
     expect(TokKind::RBrace, "'}' after impl methods");
@@ -406,7 +491,23 @@ TraitDeclPtr Parser::parseTraitDecl() {
     while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
         if (check(TokKind::Semicolon)) { advance(); continue; }
         if (check(TokKind::KwType)) {
-            errorHere("associated types in traits are not supported yet");
+            advance();
+            const Token& name = expectIdent("associated type name");
+            AssocTypeDecl a;
+            a.name = name.text;
+            a.loc = name.loc;
+            if (match(TokKind::Colon)) {
+                while (true) {
+                    const Token& b = expectIdent("trait name");
+                    a.bounds.push_back(b.text);
+                    if (!match(TokKind::Plus)) break;
+                }
+            }
+            if (!match(TokKind::Semicolon) && !atLineEnd()) {
+                errorHere("expected ';' or a newline after associated type declaration");
+            }
+            d->assoc_types.push_back(std::move(a));
+            continue;
         }
         d->methods.push_back(parseFnDecl(false));
     }

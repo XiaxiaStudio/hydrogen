@@ -153,8 +153,11 @@ std::string NativeCodegen::newLabel(const std::string& prefix) {
 
 TypePtr NativeCodegen::concrete(const TypePtr& t) const {
     if (!t) return nullptr;
-    if (subst_.empty()) return pruneType(t);
-    return pruneType(substituteType(t, subst_));
+    TypePtr out = subst_.empty() ? pruneType(t) : pruneType(substituteType(t, subst_));
+    // Monomorphized signatures may expose associated type projections on a
+    // now-concrete base (`T::Item` with T = Wrap); normalize through the
+    // trait impl table before any layout/mangling decision.
+    return normalizeProjectionType(out, sem_);
 }
 
 bool NativeCodegen::isFloatT(const TypePtr& t) const {
@@ -320,6 +323,10 @@ void NativeCodegen::requireConcrete(const TypePtr& tIn, const SourceLoc& loc,
                                     const std::string& what) const {
     TypePtr t = concrete(tIn);
     if (!t) return;
+    if (t->kind == TypeKind::Projection) {
+        unsupported(loc, what + ": unresolved associated type projection '" +
+                             typeToString(t) + "'");
+    }
     if (t->kind == TypeKind::TypeParam || t->kind == TypeKind::TypeVar) {
         unsupported(loc, what + ": unresolved type parameter '" + typeToString(t) + "'");
     }
@@ -388,6 +395,9 @@ std::string NativeCodegen::mangleType(const TypePtr& tIn) const {
                    (tr ? tr->name : std::string("?")) + "Z";
         }
         case TypeKind::JoinHandle: return "H";
+        case TypeKind::Projection:
+            unsupported(SourceLoc{}, "native backend: unresolved associated type projection '" +
+                                         typeToString(t) + "' in type mangling");
         case TypeKind::TypeParam:
         case TypeKind::TypeVar:
             unsupported(SourceLoc{}, "native backend: unresolved type parameter '" +
@@ -7595,18 +7605,21 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
         }
         int mIdx = static_cast<int>(mit->second);
         MethodInfo& mi = impl->methods[mIdx];
-        if (!mi.method_type_params.empty()) {
-            unsupported(e->loc, "generic trait methods are not supported by the native backend yet");
+        std::vector<TypePtr> typeArgs = implArgs;
+        if (e->method_type_args.size() != mi.method_type_params.size()) {
+            unsupported(e->loc, "internal error: trait method '" + name +
+                                    "' type arguments do not match its declaration");
         }
+        for (auto& a : e->method_type_args) typeArgs.push_back(concrete(a));
         std::unordered_map<long long, TypePtr> msub;
-        for (size_t i = 0; i < implArgs.size(); ++i) {
-            msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = implArgs[i];
+        for (size_t i = 0; i < typeArgs.size(); ++i) {
+            msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = typeArgs[i];
         }
         std::vector<TypePtr> paramTypes;
         for (auto& pt : mi.decl->resolved_params) {
             paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
         }
-        std::string label = ensureMethod(impl, mIdx, implArgs);
+        std::string label = ensureMethod(impl, mIdx, typeArgs);
         emitCallWithReceiver(label, paramTypes, recv, e->args);
         return;
     }

@@ -1,11 +1,11 @@
 trait Converter {
-    fn convert<T>(self, x: T) -> String
+    fn convert<U>(self, x: U) -> String
 }
 
 struct A { x: Int }
 
 impl Converter for A {
-    fn convert(self, x: Int) -> String { str(self.x + x) }
+    fn convert<U>(self, x: U) -> String { str(self.x) }
 }
 
 fn main() -> Int {

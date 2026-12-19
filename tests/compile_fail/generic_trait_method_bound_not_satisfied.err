@@ -1,0 +1,1 @@
+type 'Bad' does not implement trait 'Show' required by 'U'

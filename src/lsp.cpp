@@ -288,6 +288,9 @@ struct HoverCtx {
     std::map<long long, std::string> exprTypes;
     std::map<long long, std::string> declHover;
     std::unordered_map<std::string, std::vector<SourceLoc>> declDefs;
+    // Hover text for associated type names, used when the cursor is on a
+    // projection type such as `Self::Item` or `T::Item`.
+    std::unordered_map<std::string, std::string> assocHover;
     // Dynamic-dispatch method calls on `dyn Trait`: hover text and the trait
     // method declaration targeted by go-to-definition, keyed by the method
     // name token (the dot's position + 1).
@@ -440,25 +443,24 @@ void addExprTypes(const ExprPtr& e, HoverCtx& ctx) {
     }
     if (e->kind == Expr::Kind::MethodCall && e->method_kind == MethodKind::Trait &&
         ctx.prog && e->a && e->a->type) {
-        TypePtr rt = pruneType(e->a->type);
-        if (rt && rt->kind == TypeKind::Dyn) {
-            // Hover on the method name after `dynValue.method(` shows the
-            // trait method signature; go-to-definition targets the trait's
-            // declaration (the statically known dispatch target).
-            for (auto& tp : ctx.prog->traits) {
-                if (tp->name != e->method_trait) continue;
-                for (auto& mp : tp->methods) {
-                    if (mp->name != e->op) continue;
-                    std::string text = ctx.text ? *ctx.text : "";
-                    SourceLoc ml = findNameLoc(mp->loc, mp->name, text);
-                    long long key = keyOf(e->loc.line, e->loc.col + 1);
-                    if (!ctx.declHover.count(key)) {
-                        ctx.declHover[key] = "trait " + tp->name + ": " + fnSignature(mp.get());
-                    }
-                    if (!ctx.callDefs.count(key)) ctx.callDefs[key] = ml;
+        // Hover on the method name after `value.method(` shows the trait
+        // method signature (including method-level generic parameters); go
+        // to definition targets the trait's declaration (for `dyn Trait` this
+        // is the statically known vtable declaration, otherwise the static
+        // dispatch target).
+        for (auto& tp : ctx.prog->traits) {
+            if (tp->name != e->method_trait) continue;
+            for (auto& mp : tp->methods) {
+                if (mp->name != e->op) continue;
+                std::string text = ctx.text ? *ctx.text : "";
+                SourceLoc ml = findNameLoc(mp->loc, mp->name, text);
+                long long key = keyOf(e->loc.line, e->loc.col + 1);
+                if (!ctx.declHover.count(key)) {
+                    ctx.declHover[key] = "trait " + tp->name + ": " + fnSignature(mp.get());
                 }
-                break;
+                if (!ctx.callDefs.count(key)) ctx.callDefs[key] = ml;
             }
+            break;
         }
     }
     if (e->kind == Expr::Kind::MethodCall && e->a && e->a->type) {
@@ -511,6 +513,27 @@ void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) 
     }
     for (auto& ip : prog.impls) {
         const ImplDecl* impl = ip.get();
+        const ImplInfo* implInfo = nullptr;
+        for (auto& ii : a.sema.impls) {
+            if (ii->decl == impl) {
+                implInfo = ii.get();
+                break;
+            }
+        }
+        for (auto& ab : impl->assoc_types) {
+            std::string hov = "associated type " +
+                              (impl->trait_name.empty() ? std::string("")
+                                                        : impl->trait_name + "::") +
+                              ab.name;
+            if (implInfo) {
+                auto bit = implInfo->assoc_bindings.find(ab.name);
+                if (bit != implInfo->assoc_bindings.end()) {
+                    hov += " = " + typeToString(bit->second);
+                }
+            }
+            ctx.declHover[keyOf(ab.loc.line, ab.loc.col)] = hov;
+            ctx.declDefs[ab.name].push_back(ab.loc);
+        }
         for (auto& mp : impl->methods) {
             const FnDecl* m = mp.get();
             SourceLoc nameLoc = findNameLoc(m->loc, m->name, text);
@@ -532,8 +555,35 @@ void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) 
         const TraitDecl* t = tp.get();
         SourceLoc nameLoc = findNameLoc(t->loc, t->name, text);
         std::string sig = "trait " + t->name + " { ";
+        bool firstMember = true;
+        for (auto& a : t->assoc_types) {
+            if (!firstMember) sig += "; ";
+            firstMember = false;
+            sig += "type " + a.name;
+            if (!a.resolved_bounds.empty()) {
+                sig += ": ";
+                for (size_t bi = 0; bi < a.resolved_bounds.size(); ++bi) {
+                    if (bi) sig += " + ";
+                    sig += a.resolved_bounds[bi] ? a.resolved_bounds[bi]->name
+                                                  : std::string("?");
+                }
+            }
+            std::string ahov = "associated type " + a.name + " (trait " + t->name + ")";
+            if (!a.resolved_bounds.empty()) {
+                ahov += ": ";
+                for (size_t bi = 0; bi < a.resolved_bounds.size(); ++bi) {
+                    if (bi) ahov += " + ";
+                    ahov += a.resolved_bounds[bi] ? a.resolved_bounds[bi]->name
+                                                   : std::string("?");
+                }
+            }
+            ctx.declHover[keyOf(a.loc.line, a.loc.col)] = ahov;
+            ctx.declDefs[a.name].push_back(a.loc);
+            if (!ctx.assocHover.count(a.name)) ctx.assocHover[a.name] = ahov;
+        }
         for (size_t i = 0; i < t->methods.size(); ++i) {
-            if (i) sig += "; ";
+            if (!firstMember) sig += "; ";
+            firstMember = false;
             sig += fnSignature(t->methods[i].get());
         }
         sig += " }";
@@ -772,6 +822,10 @@ Json handleHover(const Json& params, std::map<std::string, std::string>& docs) {
     if (value.empty()) {
         auto et = ctx.exprTypes.find(key);
         if (et != ctx.exprTypes.end()) value = et->second;
+    }
+    if (value.empty()) {
+        auto ah = ctx.assocHover.find(hit.text);
+        if (ah != ctx.assocHover.end()) value = ah->second;
     }
     if (value.empty()) {
         auto dd = ctx.declDefs.find(hit.text);

@@ -257,6 +257,7 @@ SemaResult Sema::run() {
     registerFunctions();
     registerConsts();
     registerImpls();
+    finalizeTypesAndImpls();
     checkRecursiveTypes();
     checkAllConsts();
     checkAllBodies();
@@ -301,8 +302,8 @@ TypePtr Sema::indexedType(const TypePtr& t) const {
     return makeStructType(res_.indexed_def, {t});
 }
 
-bool Sema::isHashableType(const TypePtr& tIn) const {
-    TypePtr t = pruneType(tIn);
+bool Sema::isHashableType(const TypePtr& tIn) {
+    TypePtr t = pruneType(normalizeType(tIn, false, {}));
     if (!t) return false;
     switch (t->kind) {
         case TypeKind::Int:
@@ -310,14 +311,15 @@ bool Sema::isHashableType(const TypePtr& tIn) const {
         case TypeKind::Bool:
         case TypeKind::String:
         case TypeKind::TypeParam:
+        case TypeKind::Projection:
             return true;
         default:
             return false;
     }
 }
 
-bool Sema::isPrintableType(const TypePtr& tIn) const {
-    TypePtr t = pruneType(tIn);
+bool Sema::isPrintableType(const TypePtr& tIn) {
+    TypePtr t = pruneType(normalizeType(tIn, false, {}));
     if (!t) return false;
     if (t->kind == TypeKind::Box) {
         return !t->args.empty() && isPrintableType(t->args[0]);
@@ -331,7 +333,7 @@ bool Sema::isPrintableType(const TypePtr& tIn) const {
     return true;
 }
 
-bool Sema::isEqualityComparable(const TypePtr& tIn) const {
+bool Sema::isEqualityComparable(const TypePtr& tIn) {
     // Recursive types (through Box<T>) make this traversal cyclic: e.g.
     // `struct Node { next: Option<Box<Node>> }`. Track the struct/enum
     // instantiations currently being checked and treat a re-entry as
@@ -342,7 +344,7 @@ bool Sema::isEqualityComparable(const TypePtr& tIn) const {
     std::unordered_set<std::string> active;
     std::function<bool(const TypePtr&, int)> check = [&](const TypePtr& tIn, int depth) -> bool {
         if (depth > 256) return false;
-        TypePtr t = pruneType(tIn);
+        TypePtr t = pruneType(normalizeType(tIn, false, {}));
         if (!t) return false;
         switch (t->kind) {
             case TypeKind::Int:
@@ -407,11 +409,419 @@ bool Sema::isEqualityComparable(const TypePtr& tIn) const {
     return check(tIn, 0);
 }
 
-bool Sema::isOrderable(const TypePtr& tIn) const {
-    TypePtr t = pruneType(tIn);
+bool Sema::isOrderable(const TypePtr& tIn) {
+    TypePtr t = pruneType(normalizeType(tIn, false, {}));
     if (!t) return false;
     return t->kind == TypeKind::Int || t->kind == TypeKind::Float ||
            t->kind == TypeKind::String;
+}
+
+// ---------------------------------------------------------------------------
+// Associated types
+// ---------------------------------------------------------------------------
+
+AssocTypeDecl* Sema::findAssocType(TraitDecl* trait, const std::string& name,
+                                   int* indexOut) const {
+    if (!trait) return nullptr;
+    for (size_t i = 0; i < trait->assoc_types.size(); ++i) {
+        if (trait->assoc_types[i].name == name) {
+            if (indexOut) *indexOut = static_cast<int>(i);
+            return &trait->assoc_types[i];
+        }
+    }
+    return nullptr;
+}
+
+// Structural match of a trait impl target pattern against a concrete type.
+// Type parameters owned by the impl bind into `binds`; type parameters from
+// any other owner must match exactly.
+static bool matchImplTarget(const TypePtr& patternIn, const TypePtr& concreteIn,
+                            int ownerId, std::unordered_map<long long, TypePtr>& binds,
+                            int depth = 0) {
+    if (depth > 64) return false;
+    TypePtr pattern = pruneType(patternIn);
+    TypePtr concrete = pruneType(concreteIn);
+    if (!pattern || !concrete) return false;
+    if (pattern->kind == TypeKind::TypeParam) {
+        if (pattern->owner_id == ownerId) {
+            long long key = typeParamKey(pattern->owner_id, pattern->index);
+            auto it = binds.find(key);
+            if (it != binds.end()) return typeToString(it->second) == typeToString(concrete);
+            binds[key] = concrete;
+            return true;
+        }
+        return concrete->kind == TypeKind::TypeParam &&
+               concrete->owner_id == pattern->owner_id &&
+               concrete->index == pattern->index;
+    }
+    if (pattern->kind != concrete->kind) return false;
+    switch (pattern->kind) {
+        case TypeKind::Struct:
+            if (pattern->sdef != concrete->sdef) return false;
+            break;
+        case TypeKind::Enum:
+            if (pattern->edef != concrete->edef) return false;
+            break;
+        case TypeKind::Dyn:
+            return pattern->tdef == concrete->tdef;
+        case TypeKind::Projection:
+            if (pattern->tdef != concrete->tdef ||
+                pattern->assoc_name != concrete->assoc_name) {
+                return false;
+            }
+            return matchImplTarget(pattern->base, concrete->base, ownerId, binds, depth + 1);
+        default:
+            break;
+    }
+    if (pattern->args.size() != concrete->args.size()) return false;
+    for (size_t i = 0; i < pattern->args.size(); ++i) {
+        if (!matchImplTarget(pattern->args[i], concrete->args[i], ownerId, binds,
+                             depth + 1)) {
+            return false;
+        }
+    }
+    if (pattern->kind == TypeKind::Function) {
+        return matchImplTarget(pattern->ret, concrete->ret, ownerId, binds, depth + 1);
+    }
+    return true;
+}
+
+// Recursively normalize associated type projections. Concrete-base
+// projections (`Wrap::Item`, `Boxed<Int>::Item`) are replaced by the binding
+// from the matching trait impl (substituted with the impl's type arguments).
+// Projections on type parameters stay symbolic; nested projections on
+// symbolic projections stay symbolic. On failure `errOut` is set and the
+// original projection is returned.
+static TypePtr normalizeTypeCore(const TypePtr& tIn, const SemaResult& res,
+                                 std::vector<std::string>& stack, int depth,
+                                 std::string& errOut, SourceLoc& errLoc) {
+    TypePtr t = pruneType(tIn);
+    if (!t) return t;
+    if (depth > 128) {
+        if (errOut.empty()) {
+            errOut = "type normalization is nested too deeply (limit 128)";
+            errLoc = t->loc;
+        }
+        return t;
+    }
+    auto setErr = [&](const std::string& msg, const SourceLoc& loc) {
+        if (errOut.empty()) {
+            errOut = msg;
+            errLoc = loc;
+        }
+    };
+    switch (t->kind) {
+        case TypeKind::Array:
+        case TypeKind::Box:
+        case TypeKind::Channel:
+        case TypeKind::Iterator: {
+            if (t->args.empty()) return t;
+            TypePtr na = normalizeTypeCore(t->args[0], res, stack, depth + 1, errOut, errLoc);
+            if (na == t->args[0]) return t;
+            if (t->kind == TypeKind::Array) return makeArrayType(na);
+            if (t->kind == TypeKind::Box) return makeBoxType(na);
+            if (t->kind == TypeKind::Channel) return makeChannelType(na);
+            return makeIteratorType(na);
+        }
+        case TypeKind::Map: {
+            if (t->args.size() != 2) return t;
+            TypePtr nk = normalizeTypeCore(t->args[0], res, stack, depth + 1, errOut, errLoc);
+            TypePtr nv = normalizeTypeCore(t->args[1], res, stack, depth + 1, errOut, errLoc);
+            if (nk == t->args[0] && nv == t->args[1]) return t;
+            return makeMapType(nk, nv);
+        }
+        case TypeKind::Struct:
+        case TypeKind::Enum: {
+            bool changed = false;
+            std::vector<TypePtr> args;
+            args.reserve(t->args.size());
+            for (auto& a : t->args) {
+                TypePtr na = normalizeTypeCore(a, res, stack, depth + 1, errOut, errLoc);
+                if (na != a) changed = true;
+                args.push_back(na);
+            }
+            if (!changed) return t;
+            return t->kind == TypeKind::Struct ? makeStructType(t->sdef, args)
+                                               : makeEnumType(t->edef, args);
+        }
+        case TypeKind::Function: {
+            bool changed = false;
+            std::vector<TypePtr> ps;
+            ps.reserve(t->args.size());
+            for (auto& a : t->args) {
+                TypePtr na = normalizeTypeCore(a, res, stack, depth + 1, errOut, errLoc);
+                if (na != a) changed = true;
+                ps.push_back(na);
+            }
+            TypePtr nr = normalizeTypeCore(t->ret, res, stack, depth + 1, errOut, errLoc);
+            if (nr != t->ret) changed = true;
+            if (!changed) return t;
+            return makeFunctionType(ps, nr);
+        }
+        case TypeKind::Projection:
+            break;
+        default:
+            return t;
+    }
+
+    SourceLoc loc = t->loc;
+    TypePtr base = normalizeTypeCore(t->base, res, stack, depth + 1, errOut, errLoc);
+    if (!errOut.empty()) return t;
+    TraitDecl* tdef = t->tdef;
+    const std::string assoc = t->assoc_name;
+    int assocIndex = t->assoc_index;
+    std::vector<TraitDecl*> bounds = t->bounds;
+    auto assocDeclFor = [&](TraitDecl* tr, int* idxOut) -> AssocTypeDecl* {
+        if (!tr) return nullptr;
+        for (size_t i = 0; i < tr->assoc_types.size(); ++i) {
+            if (tr->assoc_types[i].name == assoc) {
+                if (idxOut) *idxOut = static_cast<int>(i);
+                return &tr->assoc_types[i];
+            }
+        }
+        return nullptr;
+    };
+    if (base->kind == TypeKind::TypeVar) {
+        return makeProjectionType(base, tdef, assoc, assocIndex, bounds, loc);
+    }
+    if (base->kind == TypeKind::Dyn) {
+        setErr("associated type projection '" + typeToString(base) + "::" + assoc +
+                   "' is not allowed on a trait object",
+               loc);
+        return t;
+    }
+    if (base->kind == TypeKind::Projection) {
+        // `T::Item::Sub`: stays symbolic until the base normalizes.
+        if (!tdef) {
+            TraitDecl* found = nullptr;
+            int foundIdx = -1;
+            std::vector<TraitDecl*> candidates;
+            for (TraitDecl* b : base->bounds) {
+                int idx = -1;
+                if (assocDeclFor(b, &idx)) {
+                    if (std::find(candidates.begin(), candidates.end(), b) ==
+                        candidates.end()) {
+                        candidates.push_back(b);
+                    }
+                    if (!found) {
+                        found = b;
+                        foundIdx = idx;
+                    }
+                }
+            }
+            if (candidates.empty()) {
+                setErr("associated type '" + typeToString(base) +
+                           "' has no trait bound that declares associated type '" + assoc + "'",
+                       loc);
+                return t;
+            }
+            if (candidates.size() > 1) {
+                setErr("ambiguous associated type '" + assoc + "' on type '" +
+                           typeToString(base) + "' (declared by traits '" +
+                           candidates[0]->name + "' and '" + candidates[1]->name + "')",
+                       loc);
+                return t;
+            }
+            tdef = found;
+            assocIndex = foundIdx;
+            bounds = found->assoc_types[foundIdx].resolved_bounds;
+        }
+        return makeProjectionType(base, tdef, assoc, assocIndex, bounds, loc);
+    }
+    if (base->kind == TypeKind::TypeParam) {
+        if (!tdef) {
+            std::vector<TraitDecl*> candidates;
+            TraitDecl* found = nullptr;
+            int foundIdx = -1;
+            for (TraitDecl* b : base->bounds) {
+                int idx = -1;
+                if (assocDeclFor(b, &idx)) {
+                    if (std::find(candidates.begin(), candidates.end(), b) ==
+                        candidates.end()) {
+                        candidates.push_back(b);
+                    }
+                    if (!found) {
+                        found = b;
+                        foundIdx = idx;
+                    }
+                }
+            }
+            if (candidates.empty()) {
+                setErr("type parameter '" + base->name +
+                           "' has no trait bound declaring associated type '" + assoc + "'",
+                       loc);
+                return t;
+            }
+            if (candidates.size() > 1) {
+                setErr("ambiguous associated type '" + assoc + "' for type parameter '" +
+                           base->name + "' (declared by traits '" + candidates[0]->name +
+                           "' and '" + candidates[1]->name + "')",
+                       loc);
+                return t;
+            }
+            tdef = found;
+            assocIndex = foundIdx;
+            bounds = found->assoc_types[foundIdx].resolved_bounds;
+        } else {
+            bool bounded = false;
+            for (TraitDecl* b : base->bounds) {
+                if (b == tdef) {
+                    bounded = true;
+                    break;
+                }
+            }
+            if (!bounded) {
+                setErr("type parameter '" + base->name + "' does not have trait bound '" +
+                           tdef->name + "' required by associated type projection '" +
+                           typeToString(base) + "::" + assoc + "'",
+                       loc);
+                return t;
+            }
+            int idx = -1;
+            AssocTypeDecl* ad = assocDeclFor(tdef, &idx);
+            if (!ad) {
+                setErr("trait '" + tdef->name + "' has no associated type '" + assoc + "'",
+                       loc);
+                return t;
+            }
+            assocIndex = idx;
+            bounds = ad->resolved_bounds;
+        }
+        return makeProjectionType(base, tdef, assoc, assocIndex, bounds, loc);
+    }
+
+    // Concrete base: locate the trait impl providing the associated type.
+    if (!tdef) {
+        std::vector<ImplInfo*> matches;
+        for (ImplInfo* impl : res.trait_impls) {
+            if (!impl->is_trait || !impl->trait) continue;
+            int idx = -1;
+            if (!assocDeclFor(impl->trait, &idx)) continue;
+            std::unordered_map<long long, TypePtr> trial;
+            if (matchImplTarget(impl->target, base, impl->owner_id, trial)) {
+                matches.push_back(impl);
+            }
+        }
+        if (matches.empty()) {
+            setErr("no associated type '" + assoc + "' for type '" + typeToString(base) +
+                       "' (no implemented trait declares it)",
+                   loc);
+            return t;
+        }
+        if (matches.size() > 1) {
+            std::string names;
+            for (size_t i = 0; i < matches.size(); ++i) {
+                if (i) names += ", ";
+                names += "'" + matches[i]->trait->name + "'";
+            }
+            setErr("ambiguous associated type '" + assoc + "' for type '" +
+                       typeToString(base) + "' (declared by traits " + names +
+                       "); use '<" + typeToString(base) + " as Trait>::" + assoc + "'",
+                   loc);
+            return t;
+        }
+        tdef = matches[0]->trait;
+        int idx = -1;
+        AssocTypeDecl* ad = assocDeclFor(tdef, &idx);
+        assocIndex = idx;
+        bounds = ad ? ad->resolved_bounds : bounds;
+    }
+    ImplInfo* foundImpl = nullptr;
+    std::unordered_map<long long, TypePtr> binds;
+    for (ImplInfo* impl : res.trait_impls) {
+        if (!impl->is_trait || impl->trait != tdef) continue;
+        std::unordered_map<long long, TypePtr> trial;
+        if (!matchImplTarget(impl->target, base, impl->owner_id, trial)) continue;
+        if (foundImpl) {
+            setErr("conflicting trait impls for trait '" + tdef->name + "' and type '" +
+                       typeToString(base) + "'",
+                   loc);
+            return t;
+        }
+        foundImpl = impl;
+        binds = std::move(trial);
+    }
+    TypePtr proj = makeProjectionType(base, tdef, assoc, assocIndex, bounds, loc);
+    if (!foundImpl) {
+        setErr("type '" + typeToString(base) + "' does not implement trait '" +
+                   tdef->name + "' required by associated type projection '" +
+                   typeToString(proj) + "'",
+               loc);
+        return t;
+    }
+    auto bit = foundImpl->assoc_bindings.find(assoc);
+    if (bit == foundImpl->assoc_bindings.end()) {
+        setErr("trait impl for '" + tdef->name + "' for type '" + typeToString(base) +
+                   "' does not define associated type '" + assoc + "'",
+               loc);
+        return t;
+    }
+    for (auto& tp : foundImpl->type_params) {
+        if (!binds.count(typeParamKey(tp->owner_id, tp->index))) {
+            setErr("cannot resolve type parameters for associated type '" + assoc +
+                       "' of trait '" + tdef->name + "'",
+                   loc);
+            return t;
+        }
+    }
+    std::string key = "impl:" +
+                      std::to_string(reinterpret_cast<uintptr_t>(foundImpl)) + ":" +
+                      assoc;
+    if (std::find(stack.begin(), stack.end(), key) != stack.end()) {
+        setErr("recursive associated type '" + assoc + "' of trait '" + tdef->name +
+                   "' for type '" + typeToString(base) + "'",
+               loc);
+        return t;
+    }
+    stack.push_back(key);
+    TypePtr assigned = substituteType(bit->second, binds);
+    TypePtr out = normalizeTypeCore(assigned, res, stack, depth + 1, errOut, errLoc);
+    stack.pop_back();
+    if (!errOut.empty()) return t;
+    return out;
+}
+
+static bool typeContainsProjection(const TypePtr& tIn, int depth = 0) {
+    if (depth > 128) return false;
+    TypePtr t = pruneType(tIn);
+    if (!t) return false;
+    if (t->kind == TypeKind::Projection) return true;
+    if (t->kind == TypeKind::Function) {
+        if (typeContainsProjection(t->ret, depth + 1)) return true;
+    }
+    for (auto& a : t->args) {
+        if (typeContainsProjection(a, depth + 1)) return true;
+    }
+    return false;
+}
+
+TypePtr normalizeProjectionType(const TypePtr& t, const SemaResult& res) {
+    if (!typeContainsProjection(t)) return pruneType(t);
+    std::vector<std::string> stack;
+    std::string err;
+    SourceLoc loc;
+    return normalizeTypeCore(t, res, stack, 0, err, loc);
+}
+
+TypePtr Sema::normalizeType(const TypePtr& t, bool diagnose,
+                            const SourceLoc& fallbackLoc, int depth) {
+    (void)depth;
+    std::string err;
+    SourceLoc errLoc;
+    normalizeStack_.clear();
+    TypePtr out = normalizeTypeCore(t, res_, normalizeStack_, 0, err, errLoc);
+    if (!err.empty()) {
+        if (diagnose) {
+            fail(errLoc.file.empty() ? fallbackLoc : errLoc, err);
+        }
+        return t;
+    }
+    return out;
+}
+
+TypePtr Sema::normalizeProjection(const TypePtr& t, bool diagnose, int depth) {
+    SourceLoc fallback = t ? t->loc : SourceLoc{};
+    return normalizeType(t, diagnose, fallback, depth);
 }
 
 // ---------------------------------------------------------------------------
@@ -463,6 +873,99 @@ TypePtr Sema::resolveTypeName(const std::string& name, const SourceLoc& loc,
     fail(loc, "unknown type '" + name + "'");
 }
 
+TypePtr Sema::resolveProjectionType(
+    const TypeExprPtr& te, const std::unordered_map<std::string, TypePtr>& tparams) {
+    TypePtr base = pruneType(resolveTypeExpr(te->base, tparams, false));
+    if (!base) fail(te->loc, "unknown base type in associated type projection");
+    if (base->kind == TypeKind::Dyn) {
+        fail(te->loc, "associated type projection '" + te->assoc_name +
+                          "' is not allowed on trait object '" + typeToString(base) + "'");
+    }
+    const std::string& assoc = te->assoc_name;
+    TraitDecl* chosen = nullptr;
+    int chosenIdx = -1;
+    if (!te->qualified && current_trait_ctx_ && te->base &&
+        te->base->kind == TypeExpr::Kind::Named && te->base->name == "Self") {
+        // `Self::Item` inside a trait impl or default method always refers to
+        // the associated type of the trait being implemented, even if the
+        // target type also implements other traits with the same name.
+        chosen = current_trait_ctx_;
+        if (!findAssocType(chosen, assoc, &chosenIdx)) {
+            fail(te->loc, "trait '" + chosen->name + "' has no associated type '" + assoc + "'");
+        }
+    } else if (te->qualified) {
+        auto tit = res_.traits.find(te->trait_name);
+        if (tit == res_.traits.end()) {
+            fail(te->loc, "unknown trait '" + te->trait_name +
+                              "' in associated type projection");
+        }
+        chosen = tit->second;
+        if (!findAssocType(chosen, assoc, &chosenIdx)) {
+            fail(te->loc, "trait '" + chosen->name + "' has no associated type '" + assoc + "'");
+        }
+        if (base->kind == TypeKind::TypeParam || base->kind == TypeKind::Projection) {
+            bool bounded = false;
+            for (TraitDecl* b : base->bounds) {
+                if (b == chosen) {
+                    bounded = true;
+                    break;
+                }
+            }
+            if (!bounded) {
+                std::string what = base->kind == TypeKind::TypeParam
+                                       ? ("type parameter '" + base->name + "'")
+                                       : ("type '" + typeToString(base) + "'");
+                fail(te->loc, what + " is not bounded by trait '" + chosen->name +
+                                  "' required for projection '<" + typeToString(base) +
+                                  " as " + chosen->name + ">::" + assoc + "'");
+            }
+        }
+    } else if (base->kind == TypeKind::TypeParam ||
+               base->kind == TypeKind::Projection) {
+        std::vector<TraitDecl*> candidates;
+        for (TraitDecl* b : base->bounds) {
+            int idx = -1;
+            if (findAssocType(b, assoc, &idx)) {
+                if (std::find(candidates.begin(), candidates.end(), b) ==
+                    candidates.end()) {
+                    candidates.push_back(b);
+                }
+                if (!chosen) {
+                    chosen = b;
+                    chosenIdx = idx;
+                }
+            }
+        }
+        if (candidates.empty()) {
+            if (base->kind == TypeKind::TypeParam) {
+                fail(te->loc, "type parameter '" + base->name +
+                                  "' has no trait bound declaring associated type '" + assoc +
+                                  "' (add a trait bound that declares it)");
+            }
+            fail(te->loc, "type '" + typeToString(base) +
+                              "' has no trait bound declaring associated type '" + assoc +
+                              "'");
+        }
+        if (candidates.size() > 1) {
+            std::string what = base->kind == TypeKind::TypeParam
+                                   ? ("type parameter '" + base->name + "'")
+                                   : ("type '" + typeToString(base) + "'");
+            fail(te->loc, "ambiguous associated type '" + assoc + "' for " + what +
+                              " (declared by traits '" + candidates[0]->name + "' and '" +
+                              candidates[1]->name + "'); use '<" + typeToString(base) +
+                              " as Trait>::" + assoc + "'");
+        }
+    }
+    AssocTypeDecl* ad = chosen ? findAssocType(chosen, assoc, &chosenIdx) : nullptr;
+    std::vector<TraitDecl*> bounds;
+    if (ad) bounds = ad->resolved_bounds;
+    TypePtr proj = makeProjectionType(base, chosen, assoc, chosenIdx, bounds, te->loc);
+    if (typesFinalized_) {
+        return normalizeType(proj, true, te->loc);
+    }
+    return proj;
+}
+
 TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
                               const std::unordered_map<std::string, TypePtr>& tparams,
                               bool allow_never) {
@@ -473,6 +976,9 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
         for (auto& p : te->params) ps.push_back(resolveTypeExpr(p, tparams, false));
         TypePtr r = resolveTypeExpr(te->ret, tparams, true);
         return makeFunctionType(ps, r);
+    }
+    if (te->kind == TypeExpr::Kind::Projection) {
+        return resolveProjectionType(te, tparams);
     }
     if (te->kind == TypeExpr::Kind::Dyn) {
         auto tit = res_.traits.find(te->name);
@@ -578,14 +1084,15 @@ static bool typeVarOccurs(int id, const TypePtr& tIn) {
     TypePtr t = pruneType(tIn);
     if (!t) return false;
     if (t->kind == TypeKind::TypeVar) return t->var_id == id;
+    if (t->kind == TypeKind::Projection) return typeVarOccurs(id, t->base);
     for (auto& a : t->args) if (typeVarOccurs(id, a)) return true;
     if (t->kind == TypeKind::Function && typeVarOccurs(id, t->ret)) return true;
     return false;
 }
 
 bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
-    TypePtr a = pruneType(aIn);
-    TypePtr b = pruneType(bIn);
+    TypePtr a = pruneType(normalizeType(aIn, false, {}));
+    TypePtr b = pruneType(normalizeType(bIn, false, {}));
     if (!a || !b) return false;
     if (a == b) return true;
     if (a->kind == TypeKind::TypeVar) {
@@ -620,6 +1127,9 @@ bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
             return a->owner_id == b->owner_id && a->index == b->index;
         case TypeKind::Dyn:
             return a->tdef == b->tdef;
+        case TypeKind::Projection:
+            if (a->tdef != b->tdef || a->assoc_name != b->assoc_name) return false;
+            return unify(a->base, b->base);
         case TypeKind::Array:
             if (a->args.size() != 1 || b->args.size() != 1) return false;
             return unify(a->args[0], b->args[0]);
@@ -720,6 +1230,12 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
             return false;
         case TypeKind::Dyn:
             return pattern->tdef == concrete->tdef;
+        case TypeKind::Projection:
+            if (pattern->tdef != concrete->tdef ||
+                pattern->assoc_name != concrete->assoc_name) {
+                return false;
+            }
+            return matchTypePattern(pattern->base, concrete->base, binds);
         default:
             return true;
     }
@@ -741,6 +1257,7 @@ static bool typeMentionsSelf(const TypePtr& tIn, TraitDecl* trait) {
     if (t->kind == TypeKind::TypeParam) {
         return t->owner_id == trait->owner_id && t->index == 0;
     }
+    if (t->kind == TypeKind::Projection) return typeMentionsSelf(t->base, trait);
     for (auto& a : t->args) {
         if (typeMentionsSelf(a, trait)) return true;
     }
@@ -755,8 +1272,17 @@ static bool typeMentionsSelf(const TypePtr& tIn, TraitDecl* trait) {
 // concrete type at the call site.
 void Sema::checkObjectSafety(TraitDecl* trait, const SourceLoc& loc) {
     if (!trait) return;
+    if (!trait->assoc_types.empty()) {
+        fail(loc, "trait '" + trait->name + "' is not object safe: trait declares associated "
+                  "type '" + trait->assoc_types[0].name + "'; associated types are not "
+                  "supported in trait objects");
+    }
     for (auto& mp : trait->methods) {
         FnDecl* m = mp.get();
+        if (!m->type_params.empty()) {
+            fail(loc, "trait '" + trait->name + "' is not object safe: method '" + m->name +
+                          "' is generic; a trait object cannot dispatch to a generic method");
+        }
         if (m->resolved_params.empty()) {
             fail(loc, "trait '" + trait->name + "' is not object safe: method '" + m->name +
                           "' is an associated function without self");
@@ -779,12 +1305,21 @@ void Sema::checkObjectSafety(TraitDecl* trait, const SourceLoc& loc) {
 bool Sema::typeImplementsTrait(const TypePtr& concreteIn, TraitDecl* trait) {
     TypePtr concrete = pruneType(concreteIn);
     if (!concrete) return false;
+    if (concrete->kind == TypeKind::Projection) {
+        concrete = pruneType(normalizeType(concrete, false, {}));
+    }
     if (concrete->kind == TypeKind::Dyn) {
         // A trait object `dyn Trait` implements Trait dynamically, so generic
         // functions bounded by Trait can be instantiated with a trait object.
         return concrete->tdef == trait;
     }
     if (concrete->kind == TypeKind::TypeParam) {
+        for (TraitDecl* b : concrete->bounds) {
+            if (b == trait) return true;
+        }
+        return false;
+    }
+    if (concrete->kind == TypeKind::Projection) {
         for (TraitDecl* b : concrete->bounds) {
             if (b == trait) return true;
         }
@@ -981,6 +1516,10 @@ void Sema::checkRecursiveTypes() {
         // Option/Result without Box, builtin IterPair/Indexed, aliases to
         // those) still counts as by-value containment and is rejected below.
         if (t->kind == TypeKind::Box || t->kind == TypeKind::Iterator) return;
+        if (t->kind == TypeKind::Projection) {
+            collect(t->base, out);
+            return;
+        }
         if (t->kind == TypeKind::Struct) {
             if (t->sdef) out.push_back(t->sdef);
         } else if (t->kind == TypeKind::Enum) {
@@ -1037,6 +1576,9 @@ void Sema::checkRecursiveTypes() {
 }
 
 void Sema::registerTraits() {
+    // Pass 1: register every trait's owner id and associated type declarations
+    // (including bound traits) so method signatures in any trait can refer to
+    // projections declared by any other trait.
     for (auto& tp : prog_.traits) {
         TraitDecl* t = tp.get();
         if (res_.structs.count(t->name) || res_.enums.count(t->name) ||
@@ -1044,6 +1586,27 @@ void Sema::registerTraits() {
             fail(t->loc, "duplicate type name '" + t->name + "'");
         }
         t->owner_id = freshOwnerId();
+        std::unordered_set<std::string> assocNames;
+        for (auto& a : t->assoc_types) {
+            if (!assocNames.insert(a.name).second) {
+                fail(a.loc, "duplicate associated type '" + a.name + "' in trait '" +
+                                t->name + "'");
+            }
+            for (const std::string& b : a.bounds) {
+                auto it = res_.traits.find(b);
+                if (it == res_.traits.end()) {
+                    fail(a.loc, "unknown trait '" + b + "' in bound of associated type '" +
+                                    a.name + "'");
+                }
+                a.resolved_bounds.push_back(it->second);
+            }
+        }
+        res_.traits[t->name] = t;
+    }
+    // Pass 2: resolve method signatures, including method-level generic
+    // parameters (`fn map<U: Show>(...)`) and `Self::Assoc` projections.
+    for (auto& tp : prog_.traits) {
+        TraitDecl* t = tp.get();
         TypePtr selfType = makeTypeParamType(t->owner_id, 0, "Self");
         // `Self` is known to implement its own trait; this lets default method
         // bodies call other methods of the same trait on `self`.
@@ -1056,11 +1619,30 @@ void Sema::registerTraits() {
             if (!methodNames.insert(m->name).second) {
                 fail(m->loc, "duplicate method '" + m->name + "' in trait '" + t->name + "'");
             }
-            if (!m->type_params.empty()) {
-                fail(m->loc, "generic trait methods are not supported yet");
-            }
             if (m->params.empty() || !m->params[0].is_self) {
                 fail(m->loc, "trait method '" + m->name + "' must take self as its first parameter");
+            }
+            std::unordered_map<std::string, TypePtr> mscope = tscope;
+            std::unordered_set<std::string> tpNames;
+            tpNames.insert("Self");
+            std::vector<TypePtr> methodTps;
+            for (size_t ti = 0; ti < m->type_params.size(); ++ti) {
+                const TypeParamDecl& mtp = m->type_params[ti];
+                if (isReservedTypeName(mtp.name)) {
+                    fail(mtp.loc, "type parameter name '" + mtp.name + "' is reserved");
+                }
+                if (!tpNames.insert(mtp.name).second) {
+                    fail(mtp.loc, "duplicate type parameter '" + mtp.name + "'");
+                }
+                TypePtr pt = makeTypeParamType(t->owner_id, 1 + static_cast<int>(ti),
+                                               mtp.name);
+                for (const std::string& b : mtp.bounds) {
+                    auto bit = res_.traits.find(b);
+                    if (bit == res_.traits.end()) fail(mtp.loc, "unknown trait '" + b + "'");
+                    pt->bounds.push_back(bit->second);
+                }
+                methodTps.push_back(pt);
+                mscope[mtp.name] = pt;
             }
             std::unordered_set<std::string> paramNames;
             std::vector<TypePtr> pts;
@@ -1072,21 +1654,21 @@ void Sema::registerTraits() {
                 } else {
                     if (p.is_self) fail(p.loc, "self must be the first parameter");
                     if (!p.type) fail(p.loc, "parameter '" + p.name + "' needs a type annotation");
-                    pts.push_back(resolveTypeExpr(p.type, tscope, false));
+                    pts.push_back(resolveTypeExpr(p.type, mscope, false));
                 }
                 if (!paramNames.insert(p.name).second) {
                     fail(p.loc, "duplicate parameter '" + p.name + "'");
                 }
             }
             m->resolved_params = pts;
-            m->resolved_ret = m->ret_type ? resolveTypeExpr(m->ret_type, tscope, true)
+            m->resolved_ret = m->ret_type ? resolveTypeExpr(m->ret_type, mscope, true)
                                           : makePrimType(TypeKind::Unit);
             m->is_method = true;
             m->is_self_method = true;
             m->owner_id = t->owner_id;
-            m->type_param_count = 0;
+            m->resolved_type_params = methodTps;
+            m->type_param_count = static_cast<int>(methodTps.size());
         }
-        res_.traits[t->name] = t;
     }
     // All trait signatures are now resolved; validate every earlier `dyn
     // Trait` mention (struct/enum fields, aliases, trait method signatures).
@@ -1197,6 +1779,7 @@ void Sema::registerConsts() {
 void Sema::registerImpls() {
     for (auto& ip : prog_.impls) {
         ImplDecl* d = ip.get();
+        TraitDecl* savedTraitCtx = current_trait_ctx_;
         auto info = std::make_unique<ImplInfo>();
         info->decl = d;
         info->owner_id = freshOwnerId();
@@ -1232,6 +1815,7 @@ void Sema::registerImpls() {
             if (tit == res_.traits.end()) fail(d->loc, "unknown trait '" + d->trait_name + "'");
             info->is_trait = true;
             info->trait = tit->second;
+            current_trait_ctx_ = info->trait;
             bool supported = false;
             if (info->sdef) supported = true;
             if (info->edef) {
@@ -1266,7 +1850,36 @@ void Sema::registerImpls() {
                     fail(d->loc, "trait '" + d->trait_name + "' is already implemented for this type");
                 }
             }
+            // Associated type bindings: resolve names and types now; type
+            // normalization and bound checks happen in finalizeTypesAndImpls
+            // once every impl is registered.
+            for (auto& b : d->assoc_types) {
+                if (info->assoc_bindings.count(b.name)) {
+                    fail(b.loc, "duplicate associated type '" + b.name +
+                                    "' in impl of trait '" + info->trait->name + "'");
+                }
+                if (!findAssocType(info->trait, b.name)) {
+                    fail(b.loc, "trait '" + info->trait->name + "' has no associated type '" +
+                                    b.name + "'");
+                }
+                std::unordered_map<std::string, TypePtr> bscope = tscope;
+                bscope["Self"] = target;
+                info->assoc_bindings[b.name] = resolveTypeExpr(b.type, bscope, false);
+                info->assoc_binding_locs[b.name] = b.loc;
+                info->assoc_binding_order.push_back(b.name);
+            }
+            for (auto& a : info->trait->assoc_types) {
+                if (!info->assoc_bindings.count(a.name)) {
+                    fail(d->loc, "trait impl for '" + info->trait->name +
+                                     "' is missing associated type '" + a.name + "'");
+                }
+            }
         } else {
+            current_trait_ctx_ = nullptr;
+            if (!d->assoc_types.empty()) {
+                fail(d->assoc_types[0].loc,
+                     "associated types are only allowed in trait impls");
+            }
             if (!info->sdef && !info->edef) {
                 fail(d->loc, "inherent impl target must be a struct or enum type");
             }
@@ -1274,7 +1887,6 @@ void Sema::registerImpls() {
                 fail(d->loc, "cannot add inherent methods to builtin type '" + info->edef->name + "'");
             }
         }
-
         // Trait default methods: any trait method with a body that this impl
         // does not override is injected as an implicit impl method. The body is
         // deep-cloned so each impl gets its own copy checked and emitted with
@@ -1328,9 +1940,6 @@ void Sema::registerImpls() {
         info->methods.reserve(d->methods.size());
         for (auto& mp : d->methods) {
             FnDecl* m = mp.get();
-            if (info->is_trait && !m->type_params.empty()) {
-                fail(m->loc, "generic methods are not supported in trait impls yet");
-            }
             MethodInfo mi;
             mi.decl = m;
             mi.name = m->name;
@@ -1432,7 +2041,9 @@ void Sema::registerImpls() {
             info->methods.push_back(std::move(mi));
         }
 
-        // For trait impls, verify every trait method is implemented and signatures match.
+        // For trait impls, verify every trait method is implemented. Signature
+        // matching (with associated type normalization and method-level type
+        // parameters) is performed in finalizeTypesAndImpls.
         if (info->is_trait) {
             for (auto& tm : info->trait->methods) {
                 MethodInfo* found = nullptr;
@@ -1448,26 +2059,6 @@ void Sema::registerImpls() {
                     }
                     fail(d->loc, "trait impl for '" + info->trait->name +
                                      "' is missing method '" + tm->name + "'");
-                }
-                if (tm->resolved_params.size() != found->param_types.size()) {
-                    fail(found->decl->loc, "method '" + tm->name +
-                                               "' has wrong number of parameters for trait '" +
-                                               info->trait->name + "'");
-                }
-                std::unordered_map<long long, TypePtr> subst;
-                subst[typeParamKey(info->trait->owner_id, 0)] = target;
-                for (size_t i = 0; i < tm->resolved_params.size(); ++i) {
-                    TypePtr expected = substituteType(tm->resolved_params[i], subst);
-                    if (!unify(expected, found->param_types[i])) {
-                        fail(found->decl->loc, "method '" + tm->name + "' parameter " +
-                                                   std::to_string(i + 1) +
-                                                   " does not match trait signature");
-                    }
-                }
-                TypePtr expectedRet = substituteType(tm->resolved_ret, subst);
-                if (!unify(expectedRet, found->ret_type)) {
-                    fail(found->decl->loc, "method '" + tm->name +
-                                               "' return type does not match trait signature");
                 }
             }
         }
@@ -1485,6 +2076,170 @@ void Sema::registerImpls() {
         } else {
             res_.trait_impls.push_back(raw);
         }
+        current_trait_ctx_ = savedTraitCtx;
+    }
+}
+
+// Verify every trait impl method against the trait declaration after all
+// associated type projections have been normalized. Method-level generic
+// parameters are matched positionally and associated type projections on
+// `Self` normalize through the impl's bindings.
+void Sema::checkImplTraitMethodSignatures(ImplInfo* info) {
+    if (!info || !info->is_trait || !info->trait) return;
+    TraitDecl* tr = info->trait;
+    for (auto& tm : tr->methods) {
+        MethodInfo* found = nullptr;
+        for (auto& m : info->methods) {
+            if (m.name == tm->name) {
+                found = &m;
+                break;
+            }
+        }
+        if (!found) {
+            fail(info->decl->loc, "trait impl for '" + tr->name +
+                                      "' is missing method '" + tm->name + "'");
+        }
+        FnDecl* md = found->decl;
+        if (tm->resolved_params.size() != found->param_types.size()) {
+            fail(md->loc, "method '" + tm->name +
+                              "' has wrong number of parameters for trait '" + tr->name + "'");
+        }
+        if (tm->resolved_type_params.size() != found->method_type_params.size()) {
+            fail(md->loc, "method '" + tm->name +
+                              "' has wrong number of type parameters for trait '" +
+                              tr->name + "'");
+        }
+        for (size_t j = 0; j < tm->resolved_type_params.size(); ++j) {
+            TypePtr ttp = tm->resolved_type_params[j];
+            TypePtr itp = found->method_type_params[j];
+            for (TraitDecl* b : ttp->bounds) {
+                bool has = false;
+                for (TraitDecl* ib : itp->bounds) {
+                    if (ib == b) {
+                        has = true;
+                        break;
+                    }
+                }
+                if (!has) {
+                    fail(md->loc, "method '" + tm->name + "' type parameter '" + itp->name +
+                                      "' is missing trait bound '" +
+                                      (b ? b->name : std::string("?")) + "' from trait '" +
+                                      tr->name + "'");
+                }
+            }
+        }
+        std::unordered_map<long long, TypePtr> subst;
+        subst[typeParamKey(tr->owner_id, 0)] = info->target;
+        for (size_t j = 0; j < tm->resolved_type_params.size(); ++j) {
+            subst[typeParamKey(tr->owner_id, 1 + static_cast<int>(j))] =
+                found->method_type_params[j];
+        }
+        for (size_t i = 0; i < tm->resolved_params.size(); ++i) {
+            TypePtr expected = substituteType(tm->resolved_params[i], subst);
+            expected = normalizeType(expected, true, md->loc);
+            if (!unify(expected, found->param_types[i])) {
+                fail(md->loc, "method '" + tm->name + "' parameter " +
+                                  std::to_string(i + 1) +
+                                  " does not match trait signature");
+            }
+        }
+        TypePtr expectedRet = substituteType(tm->resolved_ret, subst);
+        expectedRet = normalizeType(expectedRet, true, md->loc);
+        if (!unify(expectedRet, found->ret_type)) {
+            fail(md->loc, "method '" + tm->name +
+                              "' return type does not match trait signature");
+        }
+    }
+}
+
+void Sema::finalizeTypesAndImpls() {
+    // 1. Normalize associated type bindings (with cycle detection).
+    for (auto& ip : res_.impls) {
+        ImplInfo* info = ip.get();
+        if (!info->is_trait) continue;
+        for (const std::string& name : info->assoc_binding_order) {
+            auto it = info->assoc_bindings.find(name);
+            if (it == info->assoc_bindings.end()) continue;
+            SourceLoc loc = info->decl->loc;
+            auto lit = info->assoc_binding_locs.find(name);
+            if (lit != info->assoc_binding_locs.end()) loc = lit->second;
+            it->second = normalizeType(it->second, true, loc);
+        }
+    }
+    // 2. Check associated type bounds (`type Item: Show;`) against the
+    // assigned type; all impls are registered so trait matching sees them.
+    for (auto& ip : res_.impls) {
+        ImplInfo* info = ip.get();
+        if (!info->is_trait || !info->trait) continue;
+        for (auto& a : info->trait->assoc_types) {
+            auto bit = info->assoc_bindings.find(a.name);
+            if (bit == info->assoc_bindings.end()) continue;
+            SourceLoc loc = info->decl->loc;
+            auto lit = info->assoc_binding_locs.find(a.name);
+            if (lit != info->assoc_binding_locs.end()) loc = lit->second;
+            for (TraitDecl* b : a.resolved_bounds) {
+                if (!typeImplementsTrait(bit->second, b)) {
+                    fail(loc, "type '" + typeToString(bit->second) +
+                                  "' does not implement trait '" +
+                                  (b ? b->name : std::string("?")) +
+                                  "' required by associated type '" + a.name + "' of trait '" +
+                                  info->trait->name + "'");
+                }
+            }
+        }
+    }
+    // 3. Normalize every stored type produced before all impls were known.
+    for (auto& ap : prog_.aliases) {
+        ap->resolved_type = normalizeType(ap->resolved_type, true, ap->loc);
+        res_.aliases[ap->name] = ap->resolved_type;
+    }
+    for (auto& sp : prog_.structs) {
+        for (auto& ft : sp->resolved_field_types) {
+            ft = normalizeType(ft, true, sp->loc);
+        }
+    }
+    for (auto& ep : prog_.enums) {
+        for (auto& v : ep->variants) {
+            for (auto& ft : v.resolved_types) {
+                ft = normalizeType(ft, true, ep->loc);
+            }
+        }
+    }
+    for (auto& tp : prog_.traits) {
+        for (auto& mp : tp->methods) {
+            for (auto& pt : mp->resolved_params) {
+                pt = normalizeType(pt, true, mp->loc);
+            }
+            mp->resolved_ret = normalizeType(mp->resolved_ret, true, mp->loc);
+        }
+    }
+    for (auto& fp : prog_.functions) {
+        for (auto& pt : fp->resolved_params) {
+            pt = normalizeType(pt, true, fp->loc);
+        }
+        fp->resolved_ret = normalizeType(fp->resolved_ret, true, fp->loc);
+    }
+    for (auto& cp : prog_.consts) {
+        if (cp->resolved_type) {
+            cp->resolved_type = normalizeType(cp->resolved_type, true, cp->loc);
+        }
+    }
+    for (auto& ip : res_.impls) {
+        ImplInfo* info = ip.get();
+        info->target = normalizeType(info->target, true, info->decl->loc);
+        for (auto& m : info->methods) {
+            for (auto& pt : m.param_types) {
+                pt = normalizeType(pt, true, m.decl->loc);
+            }
+            m.ret_type = normalizeType(m.ret_type, true, m.decl->loc);
+            m.decl->resolved_params = m.param_types;
+            m.decl->resolved_ret = m.ret_type;
+        }
+    }
+    typesFinalized_ = true;
+    // 4. Trait impl method signature matching (needs normalized projections).
+    for (auto& ip : res_.impls) {
+        checkImplTraitMethodSignatures(ip.get());
     }
 }
 
@@ -1576,6 +2331,7 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
     int savedLambdaDepth = current_lambda_depth_;
     int savedLoopDepth = loop_depth_;
     bool savedAllowReturn = allow_return_;
+    TraitDecl* savedTraitCtx = current_trait_ctx_;
 
     current_ret_ = method ? method->ret_type : fn->resolved_ret;
     current_lambda_depth_ = 0;
@@ -1584,6 +2340,7 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
     current_type_params_.clear();
 
     if (impl) {
+        current_trait_ctx_ = impl->is_trait ? impl->trait : nullptr;
         for (size_t i = 0; i < impl->type_params.size(); ++i) {
             current_type_params_[impl->decl->type_params[i].name] = impl->type_params[i];
         }
@@ -1597,10 +2354,18 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
     } else if (method && method->is_trait_method && method->trait) {
         // Standalone check of a trait default method body: `Self` is the
         // trait's own abstract Self type.
+        current_trait_ctx_ = method->trait;
         if (!method->param_types.empty()) {
             current_type_params_["Self"] = method->param_types[0];
         }
+        for (size_t i = 0; i < method->method_type_params.size() &&
+                           i < method->decl->type_params.size();
+             ++i) {
+            current_type_params_[method->decl->type_params[i].name] =
+                method->method_type_params[i];
+        }
     } else {
+        current_trait_ctx_ = nullptr;
         for (size_t i = 0; i < fn->resolved_type_params.size(); ++i) {
             current_type_params_[fn->type_params[i].name] = fn->resolved_type_params[i];
         }
@@ -1643,6 +2408,7 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
     current_lambda_depth_ = savedLambdaDepth;
     loop_depth_ = savedLoopDepth;
     allow_return_ = savedAllowReturn;
+    current_trait_ctx_ = savedTraitCtx;
 }
 
 void Sema::checkAllBodies() {
@@ -1669,6 +2435,7 @@ void Sema::checkAllBodies() {
             tmp.ret_type = m->resolved_ret;
             tmp.is_trait_method = true;
             tmp.trait = t;
+            tmp.method_type_params = m->resolved_type_params;
             checkFunctionBody(m, nullptr, &tmp);
         }
     }
@@ -3410,9 +4177,11 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                 }
                 std::vector<TypePtr> instParams;
                 for (auto& pt : fn->resolved_params) {
-                    instParams.push_back(pruneType(substituteType(pt, subst)));
+                    instParams.push_back(pruneType(normalizeType(
+                        substituteType(pt, subst), true, e->loc)));
                 }
-                TypePtr instRet = pruneType(substituteType(fn->resolved_ret, subst));
+                TypePtr instRet = pruneType(normalizeType(
+                    substituteType(fn->resolved_ret, subst), true, e->loc));
                 for (size_t i = 0; i < n; ++i) {
                     TypePtr at = pruneType(checkExpr(e->args[i], instParams[i]));
                     if (at->kind == TypeKind::Never) anyNever = true;
@@ -3641,8 +4410,12 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
         }
     }
     std::vector<TypePtr> instParams;
-    for (auto& pt : found->param_types) instParams.push_back(pruneType(substituteType(pt, subst)));
-    TypePtr instRet = pruneType(substituteType(found->ret_type, subst));
+    for (auto& pt : found->param_types) {
+        instParams.push_back(
+            pruneType(normalizeType(substituteType(pt, subst), true, e->loc)));
+    }
+    TypePtr instRet =
+        pruneType(normalizeType(substituteType(found->ret_type, subst), true, e->loc));
 
     bool anyNever = false;
     for (size_t i = 0; i < e->args.size(); ++i) {
@@ -3700,7 +4473,7 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         e->method_mutating = false;
         return makeIteratorType(makePrimType(TypeKind::Int));
     }
-    TypePtr rt = pruneType(checkExpr(e->a));
+    TypePtr rt = pruneType(normalizeType(checkExpr(e->a), true, e->loc));
     if (rt->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
     if (rt->kind == TypeKind::TypeVar) {
         fail(e->loc, "cannot call method '" + e->op + "' on a value with an unknown type");
@@ -3812,11 +4585,13 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             }
             bool anyNever = false;
             for (size_t i = 0; i < e->args.size(); ++i) {
-                TypePtr expectedArg = pruneType(substituteType(m.param_types[i + 1], binds));
+                TypePtr expectedArg = pruneType(normalizeType(
+                    substituteType(m.param_types[i + 1], binds), true, e->loc));
                 TypePtr at = pruneType(checkExpr(e->args[i], expectedArg));
                 if (at->kind == TypeKind::Never) anyNever = true;
             }
-            TypePtr retT = pruneType(substituteType(m.ret_type, binds));
+            TypePtr retT =
+                pruneType(normalizeType(substituteType(m.ret_type, binds), true, e->loc));
             if (!anyNever) {
                 if (expected && retT->kind != TypeKind::Never) {
                     TypePtr ex = pruneType(expected);
@@ -3871,6 +4646,12 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             if (!matchTypePattern(timpl->target, rt, binds)) {
                 fail(e->loc, "internal error: trait impl target did not match receiver");
             }
+            std::vector<TypePtr> freshMethodArgs;
+            for (auto& mtp : m.method_type_params) {
+                TypePtr tv = freshTypeVar();
+                binds[typeParamKey(mtp->owner_id, mtp->index)] = tv;
+                freshMethodArgs.push_back(tv);
+            }
             {
                 std::vector<TypePtr> implArgs;
                 for (int i = 0; i < timpl->type_param_count; ++i) {
@@ -3889,17 +4670,40 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             }
             bool anyNever = false;
             for (size_t i = 0; i < e->args.size(); ++i) {
-                TypePtr expectedArg = pruneType(substituteType(m.param_types[i + 1], binds));
+                TypePtr expectedArg = pruneType(normalizeType(
+                    substituteType(m.param_types[i + 1], binds), true, e->loc));
                 TypePtr at = pruneType(checkExpr(e->args[i], expectedArg));
                 if (at->kind == TypeKind::Never) anyNever = true;
             }
-            TypePtr retT = pruneType(substituteType(m.ret_type, binds));
+            TypePtr retT =
+                pruneType(normalizeType(substituteType(m.ret_type, binds), true, e->loc));
             if (!anyNever && expected && retT->kind != TypeKind::Never) {
                 TypePtr ex = pruneType(expected);
                 if (!unify(ex, retT) && ex->kind != TypeKind::Dyn) {
                     fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
                                      typeToString(retT));
                 }
+            }
+            std::vector<TypePtr> methodConcrete;
+            if (!anyNever) {
+                for (size_t j = 0; j < m.method_type_params.size(); ++j) {
+                    TypePtr mtp = m.method_type_params[j];
+                    auto bit = binds.find(typeParamKey(mtp->owner_id, mtp->index));
+                    if (bit == binds.end()) {
+                        fail(e->loc, "cannot infer type parameter '" + mtp->name +
+                                         "' of method '" + name + "'");
+                    }
+                    TypePtr a = pruneType(normalizeType(bit->second, false, {}));
+                    if (a->kind == TypeKind::TypeVar) {
+                        fail(e->loc, "cannot infer type parameter '" + mtp->name +
+                                         "' of method '" + name + "'");
+                    }
+                    methodConcrete.push_back(a);
+                }
+                if (!m.method_type_params.empty()) {
+                    checkTraitBounds(m.method_type_params, methodConcrete, e->loc);
+                }
+                e->method_type_args = methodConcrete;
             }
             e->method_kind = MethodKind::Trait;
             e->method_trait = trait->name;
@@ -3940,15 +4744,20 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         fail(e->loc, "no method '" + name + "' on type '" + typeToString(rt) + "'");
     }
 
-    if (rt->kind == TypeKind::TypeParam) {
+    if (rt->kind == TypeKind::TypeParam || rt->kind == TypeKind::Projection) {
         TraitDecl* foundTrait = nullptr;
         FnDecl* foundMethod = nullptr;
         for (TraitDecl* bound : rt->bounds) {
+            if (!bound) continue;
             for (auto& mp : bound->methods) {
                 if (mp->name == name) {
                     if (foundMethod) {
-                        fail(e->loc, "ambiguous trait method '" + name + "' for type parameter '" +
-                                         rt->name + "'");
+                        if (rt->kind == TypeKind::TypeParam) {
+                            fail(e->loc, "ambiguous trait method '" + name +
+                                             "' for type parameter '" + rt->name + "'");
+                        }
+                        fail(e->loc, "ambiguous trait method '" + name + "' for type '" +
+                                         typeToString(rt) + "'");
                     }
                     foundTrait = bound;
                     foundMethod = mp.get();
@@ -3956,11 +4765,21 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             }
         }
         if (!foundMethod) {
-            fail(e->loc, "no method '" + name + "' on type parameter '" + rt->name +
-                             "' (add a trait bound that declares it)");
+            if (rt->kind == TypeKind::TypeParam) {
+                fail(e->loc, "no method '" + name + "' on type parameter '" + rt->name +
+                                 "' (add a trait bound that declares it)");
+            }
+            fail(e->loc, "no method '" + name + "' on type '" + typeToString(rt) +
+                             "' (the bounds of the associated type declare no such method)");
         }
         std::unordered_map<long long, TypePtr> subst;
         subst[typeParamKey(foundTrait->owner_id, 0)] = rt;
+        std::vector<TypePtr> freshMethodArgs;
+        for (size_t j = 0; j < foundMethod->resolved_type_params.size(); ++j) {
+            TypePtr tv = freshTypeVar();
+            subst[typeParamKey(foundTrait->owner_id, 1 + static_cast<int>(j))] = tv;
+            freshMethodArgs.push_back(tv);
+        }
         size_t n = foundMethod->resolved_params.size();
         if (e->args.size() + 1 != n) {
             fail(e->loc, "method '" + name + "' expects " + std::to_string(n - 1) +
@@ -3968,17 +4787,35 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         }
         bool anyNever = false;
         for (size_t i = 0; i < e->args.size(); ++i) {
-            TypePtr expectedArg = pruneType(substituteType(foundMethod->resolved_params[i + 1], subst));
+            TypePtr expectedArg = pruneType(normalizeType(
+                substituteType(foundMethod->resolved_params[i + 1], subst), true, e->loc));
             TypePtr at = pruneType(checkExpr(e->args[i], expectedArg));
             if (at->kind == TypeKind::Never) anyNever = true;
         }
-        TypePtr retT = pruneType(substituteType(foundMethod->resolved_ret, subst));
+        TypePtr retT = pruneType(
+            normalizeType(substituteType(foundMethod->resolved_ret, subst), true, e->loc));
         if (!anyNever && expected && retT->kind != TypeKind::Never) {
             TypePtr ex = pruneType(expected);
             if (!unify(ex, retT) && ex->kind != TypeKind::Dyn) {
                 fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
                                  typeToString(retT));
             }
+        }
+        std::vector<TypePtr> methodConcrete;
+        if (!anyNever) {
+            for (size_t j = 0; j < freshMethodArgs.size(); ++j) {
+                TypePtr a = pruneType(normalizeType(freshMethodArgs[j], false, {}));
+                if (a->kind == TypeKind::TypeVar) {
+                    fail(e->loc, "cannot infer type parameter '" +
+                                     foundMethod->resolved_type_params[j]->name +
+                                     "' of method '" + name + "'");
+                }
+                methodConcrete.push_back(a);
+            }
+            if (!freshMethodArgs.empty()) {
+                checkTraitBounds(foundMethod->resolved_type_params, methodConcrete, e->loc);
+            }
+            e->method_type_args = methodConcrete;
         }
         e->method_kind = MethodKind::Trait;
         e->method_trait = foundTrait->name;
@@ -3993,6 +4830,12 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         std::unordered_map<long long, TypePtr> binds;
         if (!matchTypePattern(timpl->target, rt, binds)) {
             fail(e->loc, "internal error: trait impl target did not match receiver");
+        }
+        std::vector<TypePtr> freshMethodArgs;
+        for (auto& mtp : m.method_type_params) {
+            TypePtr tv = freshTypeVar();
+            binds[typeParamKey(mtp->owner_id, mtp->index)] = tv;
+            freshMethodArgs.push_back(tv);
         }
         {
             std::vector<TypePtr> implArgs;
@@ -4012,11 +4855,41 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         }
         bool anyNever = false;
         for (size_t i = 0; i < e->args.size(); ++i) {
-            TypePtr expectedArg = pruneType(substituteType(m.param_types[i + 1], binds));
+            TypePtr expectedArg = pruneType(normalizeType(
+                substituteType(m.param_types[i + 1], binds), true, e->loc));
             TypePtr at = pruneType(checkExpr(e->args[i], expectedArg));
             if (at->kind == TypeKind::Never) anyNever = true;
         }
-        TypePtr retT = pruneType(substituteType(m.ret_type, binds));
+        TypePtr retT =
+            pruneType(normalizeType(substituteType(m.ret_type, binds), true, e->loc));
+        if (!anyNever && expected && retT->kind != TypeKind::Never) {
+            TypePtr ex = pruneType(expected);
+            if (!unify(ex, retT) && ex->kind != TypeKind::Dyn) {
+                fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
+                                 typeToString(retT));
+            }
+        }
+        std::vector<TypePtr> methodConcrete;
+        if (!anyNever) {
+            for (size_t j = 0; j < m.method_type_params.size(); ++j) {
+                TypePtr mtp = m.method_type_params[j];
+                auto bit = binds.find(typeParamKey(mtp->owner_id, mtp->index));
+                if (bit == binds.end()) {
+                    fail(e->loc, "cannot infer type parameter '" + mtp->name +
+                                     "' of method '" + name + "'");
+                }
+                TypePtr a = pruneType(normalizeType(bit->second, false, {}));
+                if (a->kind == TypeKind::TypeVar) {
+                    fail(e->loc, "cannot infer type parameter '" + mtp->name +
+                                     "' of method '" + name + "'");
+                }
+                methodConcrete.push_back(a);
+            }
+            if (!m.method_type_params.empty()) {
+                checkTraitBounds(m.method_type_params, methodConcrete, e->loc);
+            }
+            e->method_type_args = methodConcrete;
+        }
         e->method_kind = MethodKind::Trait;
         e->method_trait = trait->name;
         return anyNever ? makePrimType(TypeKind::Never) : retT;

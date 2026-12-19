@@ -35,13 +35,19 @@ using TestDeclPtr = std::shared_ptr<TestDecl>;
 // ---------------------------------------------------------------------------
 
 struct TypeExpr {
-    enum class Kind { Named, Function, Dyn };
+    enum class Kind { Named, Function, Dyn, Projection };
     Kind kind = Kind::Named;
     SourceLoc loc;
     std::string name;
     std::vector<std::shared_ptr<TypeExpr>> args;
     std::vector<std::shared_ptr<TypeExpr>> params;
     std::shared_ptr<TypeExpr> ret;
+    // Associated type projection: `base::assoc_name`, optionally qualified as
+    // `<base as trait_name>::assoc_name` (`qualified == true`).
+    std::shared_ptr<TypeExpr> base;
+    std::string assoc_name;
+    std::string trait_name;
+    bool qualified = false;
 };
 using TypeExprPtr = std::shared_ptr<TypeExpr>;
 
@@ -347,9 +353,25 @@ struct EnumDecl {
     int type_param_count = 0;
 };
 
+// `type Item;` / `type Item: Show + Debug;` inside a trait declaration.
+struct AssocTypeDecl {
+    std::string name;
+    std::vector<std::string> bounds;
+    SourceLoc loc;  // name token location
+    std::vector<TraitDecl*> resolved_bounds;
+};
+
+// `type Item = Int;` inside a trait impl.
+struct AssocTypeBinding {
+    std::string name;
+    TypeExprPtr type;
+    SourceLoc loc;  // name token location
+};
+
 struct TraitDecl {
     std::string name;
     SourceLoc loc;
+    std::vector<AssocTypeDecl> assoc_types;
     std::vector<FnDeclPtr> methods;
 
     int owner_id = -1;
@@ -360,6 +382,7 @@ struct ImplDecl {
     std::vector<TypeParamDecl> type_params;
     TypeExprPtr target;
     std::string trait_name;  // empty for inherent impl
+    std::vector<AssocTypeBinding> assoc_types;
     std::vector<FnDeclPtr> methods;
 };
 
