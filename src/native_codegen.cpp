@@ -175,6 +175,7 @@ bool NativeCodegen::needsClone(const TypePtr& tIn) const {
         case TypeKind::Struct:
         case TypeKind::Enum:
         case TypeKind::Map:
+        case TypeKind::Box:
             return true;
         default:
             return false;
@@ -189,6 +190,8 @@ void NativeCodegen::requireConcrete(const TypePtr& tIn, const SourceLoc& loc,
         unsupported(loc, what + ": unresolved type parameter '" + typeToString(t) + "'");
     }
     if (t->kind == TypeKind::Array && !t->args.empty()) {
+        requireConcrete(t->args[0], loc, what);
+    } else if (t->kind == TypeKind::Box && !t->args.empty()) {
         requireConcrete(t->args[0], loc, what);
     } else if (t->kind == TypeKind::Channel && !t->args.empty()) {
         requireConcrete(t->args[0], loc, what);
@@ -214,6 +217,8 @@ std::string NativeCodegen::mangleType(const TypePtr& tIn) const {
         case TypeKind::Json: return "j";
         case TypeKind::Array:
             return "A" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::Box:
+            return "B" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
         case TypeKind::Map:
             return "M" + (t->args.size() == 2 ? mangleType(t->args[0]) + mangleType(t->args[1])
                                               : std::string("z")) + "Z";
@@ -322,6 +327,7 @@ ImplInfo* NativeCodegen::resolveTraitImpl(const TypePtr& recvTypeIn,
                     if (pat->edef != con->edef) return false;
                     break;
                 case TypeKind::Array:
+                case TypeKind::Box:
                 case TypeKind::Map:
                 case TypeKind::Function: {
                     if (pat->args.size() != con->args.size()) return false;
@@ -1266,6 +1272,26 @@ void NativeCodegen::emitCloneHelper(const TypePtr& tIn, const std::string& label
         return;
     }
 
+    if (t->kind == TypeKind::Box) {
+        // Box<T>: one fresh 8-byte cell holding a deep clone of the payload
+        // slot. Scalar payloads are copied; heap aggregates are cloned with
+        // their own helper (jumping to the normal conventions).
+        TypePtr elem = t->args.empty() ? nullptr : concrete(t->args[0]);
+        std::string elemClone = needsClone(elem) ? ensureCloneHelper(elem) : "";
+        int dstSlot = allocSlot();
+        asm_.movImm(X0, 8);
+        asm_.bl("h_rt_alloc");
+        stLocal(X0, dstSlot);
+        ldLocal(X1, srcSlot);
+        asm_.ldr(X0, X1, 0);
+        if (!elemClone.empty()) asm_.bl(elemClone);
+        ldLocal(X1, dstSlot);
+        asm_.str(X0, X1, 0);
+        ldLocal(X0, dstSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
     ldLocal(X0, srcSlot);
     helperEpilogue(frameAt);
 }
@@ -1456,6 +1482,17 @@ void NativeCodegen::emitEqHelper(const TypePtr& tIn, const std::string& label) {
         asm_.addi(X1, X1, 1);
         stLocal(X1, idxSlot);
         asm_.b(loop);
+    } else if (t->kind == TypeKind::Box) {
+        // Structural equality on the payload stored in each cell.
+        TypePtr elem = t->args.empty() ? nullptr : concrete(t->args[0]);
+        std::string elemEq = ensureEqHelper(elem);
+        ldLocal(X1, aSlot);
+        asm_.ldr(X0, X1, 0);
+        ldLocal(X1, bSlot);
+        asm_.ldr(X1, X1, 0);
+        asm_.bl(elemEq);
+        asm_.cbz(X0, falseLabel);
+        asm_.b(trueLabel);
     } else {
         unsupported(SourceLoc{}, "equality for type '" + typeToString(t) +
                                      "' is not supported by the native backend yet");
@@ -1806,7 +1843,8 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
         return;
     }
     if (t->kind != TypeKind::Array && t->kind != TypeKind::Struct &&
-        t->kind != TypeKind::Enum && t->kind != TypeKind::Map) {
+        t->kind != TypeKind::Enum && t->kind != TypeKind::Map &&
+        t->kind != TypeKind::Box) {
         unsupported(SourceLoc{}, "cannot format a value of type '" + typeToString(t) + "'");
     }
 
@@ -1998,6 +2036,18 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
         asm_.b(loop);
         asm_.bind(done);
         appendConst("}");
+        ldLocal(X0, accSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    if (t->kind == TypeKind::Box) {
+        // Canonical form: Box(<payload>).
+        TypePtr elem = t->args.empty() ? nullptr : concrete(t->args[0]);
+        setAcc("Box(");
+        int ps = loadAt(0);
+        appendValueSlot(ps, elem);
+        appendConst(")");
         ldLocal(X0, accSlot);
         helperEpilogue(frameAt);
         return;
@@ -3810,7 +3860,8 @@ void NativeCodegen::evalBinary(const ExprPtr& e) {
 
     if (isCmp && (lt->kind == TypeKind::Array || lt->kind == TypeKind::Struct ||
                   lt->kind == TypeKind::Enum || lt->kind == TypeKind::Map ||
-                  lt->kind == TypeKind::Unit || lt->kind == TypeKind::Json)) {
+                  lt->kind == TypeKind::Box || lt->kind == TypeKind::Unit ||
+                  lt->kind == TypeKind::Json)) {
         if (op != "==" && op != "!=") {
             unsupported(e->loc, "ordering comparison on type '" + typeToString(lt) +
                                     "' is not supported by the native backend");
@@ -5224,6 +5275,30 @@ void NativeCodegen::evalCall(const ExprPtr& e) {
             return;
         }
         if (callee->ref_kind == RefKind::BuiltinFunc) {
+            if (callee->ref_name == "Box::new") {
+                // Box<T> is an 8-byte heap cell holding the payload slot.
+                // The payload is stored owned: borrowed arguments are deep
+                // cloned (evalOwned), fresh values are moved.
+                TypePtr bt = concrete(e->type);
+                TypePtr elem = bt && bt->kind == TypeKind::Box && !bt->args.empty()
+                                   ? concrete(bt->args[0]) : nullptr;
+                if (!elem) unsupported(e->loc, "internal error: Box::new without a Box type");
+                requireConcrete(elem, e->loc, "Box payload");
+                int payloadSlot = allocSlot();
+                evalOwned(e->args[0], elem);
+                if (isFloatT(elem)) {
+                    asm_.fmovXD(X16, D0);
+                    stLocal(X16, payloadSlot);
+                } else {
+                    if (elem->kind == TypeKind::Unit) asm_.movz(X0, 0);
+                    stLocal(X0, payloadSlot);
+                }
+                asm_.movImm(X0, 8);
+                asm_.bl("h_rt_alloc");
+                ldLocal(X1, payloadSlot);
+                asm_.str(X1, X0, 0);
+                return;
+            }
             evalBuiltinCall(callee->ref_name, e);
             return;
         }
@@ -6553,6 +6628,36 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
         return;
     }
     if (e->method_kind == MethodKind::Builtin) {
+        if (rt->kind == TypeKind::Box) {
+            TypePtr elem = rt->args.empty() ? nullptr : concrete(rt->args[0]);
+            if (!elem) unsupported(e->loc, "internal error: Box without a payload type");
+            if (name == "get") {
+                // Value semantics: return a deep clone of the payload.
+                evalExpr(recv);
+                asm_.ldr(X0, X0, 0);
+                if (needsClone(elem)) emitCloneValue(elem);
+                if (isFloatT(elem)) asm_.fmovDX(D0, X0);
+                return;
+            }
+            if (name == "set") {
+                // Replace the payload with an owned (deep-cloned) value.
+                int cellSlot = allocSlot();
+                evalExpr(recv);
+                stLocal(X0, cellSlot);
+                evalOwned(e->args[0], elem);
+                if (isFloatT(elem)) {
+                    asm_.fmovXD(X16, D0);
+                    asm_.mov(X0, X16);
+                } else if (elem->kind == TypeKind::Unit) {
+                    asm_.movz(X0, 0);
+                }
+                ldLocal(X1, cellSlot);
+                asm_.str(X0, X1, 0);
+                asm_.movz(X0, 0);
+                return;
+            }
+            unsupported(e->loc, "Box has no method '" + name + "'");
+        }
         if (rt->kind == TypeKind::Channel) {
             TypePtr elemT = rt->args.empty() ? nullptr : concrete(rt->args[0]);
             if (name == "send" || name == "try_send") {

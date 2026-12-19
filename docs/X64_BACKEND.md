@@ -261,7 +261,7 @@
 - ARM64/合并后回归：`python3 tests/run_tests.py` **364 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **237/237**（报告仅时间戳/哈希/耗时变化，已恢复以免无意义 churn）；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）；`python3 tests/x64_large_frame_diff.py` **cases=20 failures=0**。
 - 语义差分（未提交的临时程序：ARM64 `./build/hydrogen build` + 直接运行 vs x64 build + `qemu-x86_64-static`，逐字节比较 stdout/stderr/exit code）：覆盖 Map 字面量/重复键/顺序、索引读写/复合求值顺序（含 key/value/map 表达式的副作用顺序）、全部内建方法、String/Int/Bool/Float 与聚合 key（含 `-0.0`/NaN 及聚合 key 深克隆）、聚合/嵌套/函数值/闭包值、Map 在 struct/enum/Option/Result/Array、`const`、参数/返回/泛型、泛型 struct/enum/trait/方法、`?`/`if let`/`while let`/match guard、闭包捕获/HOF、经 map index 的数组 `push`/`insert`/`pop`/`clear`/`reverse`/`sort` 与增长写回、大表（300 项）增长/删除/重插、动态格式串与 `eprintln`、以及 panic 路径（缺失 key 读、缺失 key 复合赋值、缺失 key 的数组 `push`/`insert`、缺失 key 的字段赋值、`get`/`remove` 的 None `unwrap`）等，stdout/stderr/exit code 全部一致。
 - ASan/UBSan：`bash tests/run_sanitizers.sh` 通过（sanitizer 编译器下前端扫描、native 后端构建扫描、native 程序管线扫描与 x64 全部夹具），x64 **130/130**，无 ASan/UBSan 报告。
-- 真实 x86-64 验证：经 SSH 在 `win` 主机的 WSL2（真实 x86-64 Linux 内核）上运行 x64 套件与 run+probes 支持子集（`remote_run.py --platform wsl`）；裸机 x86-64 主机仍不可用；其余交叉验证在 ARM64 主机 + `qemu-x86_64-static` 上完成。
+- 真实 x86-64 验证：经 SSH 在 `win` 主机的 WSL2（真实 x86-64 Linux 内核）上运行 `tests/x64` **107/107** 与 run+probes **103/103 通过、27 跳过**（`remote_run.py --platform wsl`，合并 Map/模式后复测）；裸机 x86-64 主机仍不可用；其余交叉验证在 ARM64 主机 + `qemu-x86_64-static` 上完成。
 
 ## 12. 阶段三 c 实施状态：闭包/函数值与高阶方法（0.5.0-dev）
 

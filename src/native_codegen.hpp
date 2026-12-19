@@ -44,6 +44,10 @@ struct NativeUnsupported : std::runtime_error {
 //   Struct:   heap pointer: [i*8]=field i (all fields are 8-byte slots)
 //   Enum:     heap pointer: [0]=variant index, [8+i*8]=payload slot i
 //   Map:      heap pointer (runtime-owned layout, see native_rt_map.hpp)
+//   Box<T>:   heap pointer to a single 8-byte payload slot (the normal value
+//             representation of T); Box values are deep-cloned on every copy
+//             (new cell + cloned payload), and Box::new/get/set are emitted
+//             inline using h_rt_alloc and the normal clone/eq/str helpers.
 //   Closure:  heap pointer: [0]=code pointer, [8+i*8]=captured slot i
 //             called with arguments per the normal convention and x8 = env
 //             pointer (closure pointer + 8) for the hidden environment.

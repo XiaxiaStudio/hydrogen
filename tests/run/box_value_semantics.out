@@ -1,0 +1,25 @@
+let_copy: a=Box(2) b=Box(1)
+assign_copy: c=Box(10) d=Box(30)
+param_copy: mutated=99 caller=Box(Point { x: 1, y: 2 })
+return_copy: bump=Box(8) start=Box(7)
+get_clone: pb=Box(Point { x: 1, y: 2 }) got=Point { x: 5, y: 2 }
+set_clone: pb=Box(Point { x: 5, y: 2 })
+const_clone: ORIGIN=Box(Point { x: 0, y: 0 }) local=Box(Point { x: 3, y: 4 })
+string: s=Box(world) copy=Box(hello) eq=true
+float: f=Box(2.25) get=2.25
+bool: flag=Box(false) get=false
+array: ba=Box([1, 2, 3, 4]) copy=Box([1, 2, 3]) eq=true
+map: bm=Box({k: 9}) copy=Box({k: 1}) eq=true
+nested: bb=Box(Box(9)) copy=Box(Box(1)) inner=Box(1) inner_mut=Box(5)
+enum: w1=One(Box(5)) w2=Two(Box(Point { x: 7, y: 8 })) eq=true
+field: holder=Holder { tag: h, boxed: Box(Point { x: 1, y: 1 }) } holder2=Holder { tag: h, boxed: Box(Point { x: 2, y: 2 }) }
+array_elem: arr=[Box(100), Box(2)] copy=[Box(1), Box(2)]
+filled: [Box(Point { x: 2, y: 2 }), Box(Point { x: 1, y: 1 })]
+map_elem: m={k: Box(5)} copy={k: Box(1)}
+field_set: Holder { tag: m, boxed: Box(Point { x: 6, y: 7 }) }
+closure: getter=50 cap=Box(60)
+generic_struct: pair=Pair { left: Box(x), right: Box(y) } swapped=Pair { left: Box(y), right: Box(x) }
+generic_fn: bump=Box(8) start=Box(7)
+show: Box<Int(42)> Box<Box<Int(7)>>
+option: found=Point { x: 4, y: 5 } none=true
+format: str=Box(Point { x: 8, y: 9 }) dyn=Box([1, 2])

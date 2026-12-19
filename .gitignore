@@ -6,3 +6,4 @@ examples/*_bin
 *.o
 __pycache__/
 *.pyc
+tests/release_check_report.md
