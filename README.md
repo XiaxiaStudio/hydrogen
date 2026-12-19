@@ -10,7 +10,7 @@
 > 版本策略：所有版本保持 `0.x` 预开发编号，完全成型前不发布 1.0；所有 GitHub Release 均标记为 pre-release。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
 > 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；原生后端：ARM64 完整 + x86-64 Linux MVP）
-> 测试：主干 `0.5.0-dev` 当前 **430 项**端到端检查全部通过（见第 6 节）；另有 **172 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
+> 测试：主干 `0.5.0-dev` 当前 **432 项**端到端检查全部通过（见第 6 节）；另有 **172 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
 
 ---
 
@@ -19,7 +19,7 @@
 ```bash
 cd hydrogen
 make                    # 仅构建编译器 build/hydrogen（C++20）
-make test               # 端到端测试套件（430 项）
+make test               # 端到端测试套件（432 项）
 make examples           # 运行 examples/ 下的示例（跳过交互式 HTTP 服务/客户端）
 make bench              # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / Python / Node.js）
 make test-sanitize      # ASan/UBSan 检查（编译器 + 原生构建 + 程序管线）
@@ -56,7 +56,7 @@ cd myapp
 `0.5.0-dev` 相对 `0.4.0` 的主要变化：
 
 - **单一原生后端**：彻底移除 C++ 后端与生成 C++ 运行时；原生后端成为默认且唯一后端；`--backend=cpp|auto`、`--emit-cpp` 明确拒绝；`hydrogen test` 默认走原生 test 模式
-- **x86-64 Linux 原生后端阶段三 e（Map、IO/JSON、线程/Channel/test 模式、TCP/DNS/IPv6 已完成）**：阶段二/三 a/三 b 已补齐聚合/枚举/Option/Result/`?`/match/guard/or-pattern、数组/字符串迭代与完整 String 方法、Array 非闭包方法、`args()`/动态格式/`eprintln`/Float 与聚合格式化/位精确 Float 数学/`const` 惰性初始化；**阶段三 c 新增**闭包/lambda（按值捕获、嵌套/返回、捕获聚合深克隆）、函数值与函数类型（变量/参数/返回/结构体字段/数组/Option/Result/`const`）、Array `map`/`filter`/`reduce`/`any`/`all`/`find`、Option `map`/`and_then` 与 Result `map`/`map_err`（R10 隐藏环境参数 + RAX 间接调用 ABI，见 docs/X64_BACKEND.md §12）。**阶段三 d 新增**泛型函数单态化（泛型调用泛型/递归/嵌套泛型/闭包内泛型）、泛型 struct/enum 方法与关联函数、impl 实例/静态方法、trait 静态分派与默认方法（`Self`、泛型 impl、多 trait、默认方法互调/捕获 self）、方法级类型参数与 trait 约束（见 docs/X64_BACKEND.md §13）。**阶段三 e 新增** `Map<K,V>`（`Map {}` 字面量、`m[k]` 读/赋值/复合赋值、len/is_empty/insert/get/contains_key/remove/clear/keys/values、格式化、顺序无关相等、深克隆/值语义、泛型与聚合键、闭包/函数值、`const`、Map 内数组增长写回；见 docs/X64_BACKEND.md §14）；**IO/时间/进程/环境 + JSON**（`read_file`/`write_file`/`env`/`read_line`/`now_ms`/`monotonic_ms`/`sleep_ms`/`exec`/`clock` + `Json` 解析/序列化/最短浮点/访问器/相等/格式化，见 §15）。**线程/Channel/TLS/test 模式**（clone/futex/FS-base TLS、JoinHandle panic 传播、无界/有界 Channel 阻塞/try/关闭、`hydrogen test --target=x86_64-linux`，见 §17）；**TCP/DNS/IPv6**（`tcp_connect`/`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`，/etc/hosts + resolv.conf DNS A/AAAA + CNAME/TC→TCP/重试、IPv6 客户端连接，见 §18）。`tests/x64/run_x64_tests.py` **172 passed, 0 failed**（149 正向/panic + 2 负例 + 21 CLI/ELF）；跨目标审计 **162 用例：148 金标一致 / 14 明确 `x64 backend:` 不支持 / 0 崩溃**。仍不支持（明确诊断）：FFI/`extern "C"`、Array 自定义比较器、迭代器协议（`Iterator<T>`/适配器）；`Box<T>`、dyn Trait、Int 范围模式与结构体模式在语言层（ARM64）已实现，但 x64 后端尚未接入代码生成、给出明确 `x64 backend:` 诊断；真实 x86-64 主机未实机运行（WSL2 真实 x86-64 内核验证见第 6 节）
+- **x86-64 Linux 原生后端阶段三 e（Map、IO/JSON、线程/Channel/test 模式、TCP/DNS/IPv6 已完成）**：阶段二/三 a/三 b 已补齐聚合/枚举/Option/Result/`?`/match/guard/or-pattern、数组/字符串迭代与完整 String 方法、Array 非闭包方法、`args()`/动态格式/`eprintln`/Float 与聚合格式化/位精确 Float 数学/`const` 惰性初始化；**阶段三 c 新增**闭包/lambda（按值捕获、嵌套/返回、捕获聚合深克隆）、函数值与函数类型（变量/参数/返回/结构体字段/数组/Option/Result/`const`）、Array `map`/`filter`/`reduce`/`any`/`all`/`find`、Option `map`/`and_then` 与 Result `map`/`map_err`（R10 隐藏环境参数 + RAX 间接调用 ABI，见 docs/X64_BACKEND.md §12）。**阶段三 d 新增**泛型函数单态化（泛型调用泛型/递归/嵌套泛型/闭包内泛型）、泛型 struct/enum 方法与关联函数、impl 实例/静态方法、trait 静态分派与默认方法（`Self`、泛型 impl、多 trait、默认方法互调/捕获 self）、方法级类型参数与 trait 约束（见 docs/X64_BACKEND.md §13）。**阶段三 e 新增** `Map<K,V>`（`Map {}` 字面量、`m[k]` 读/赋值/复合赋值、len/is_empty/insert/get/contains_key/remove/clear/keys/values、格式化、顺序无关相等、深克隆/值语义、泛型与聚合键、闭包/函数值、`const`、Map 内数组增长写回；见 docs/X64_BACKEND.md §14）；**IO/时间/进程/环境 + JSON**（`read_file`/`write_file`/`env`/`read_line`/`now_ms`/`monotonic_ms`/`sleep_ms`/`exec`/`clock` + `Json` 解析/序列化/最短浮点/访问器/相等/格式化，见 §15）。**线程/Channel/TLS/test 模式**（clone/futex/FS-base TLS、JoinHandle panic 传播、无界/有界 Channel 阻塞/try/关闭、`hydrogen test --target=x86_64-linux`，见 §17）；**TCP/DNS/IPv6**（`tcp_connect`/`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`，/etc/hosts + resolv.conf DNS A/AAAA + CNAME/TC→TCP/重试、IPv6 客户端连接，见 §18）。`tests/x64/run_x64_tests.py` **172 passed, 0 failed**（149 正向/panic + 2 负例 + 21 CLI/ELF）；跨目标审计 **163 用例：149 金标一致 / 14 明确 `x64 backend:` 不支持 / 0 崩溃**。仍不支持（明确诊断）：FFI/`extern "C"`、Array 自定义比较器、迭代器协议（`Iterator<T>`/适配器）；`Box<T>`、dyn Trait、Int 范围模式与结构体模式在语言层（ARM64）已实现，但 x64 后端尚未接入代码生成、给出明确 `x64 backend:` 诊断；真实 x86-64 主机未实机运行（WSL2 真实 x86-64 内核验证见第 6 节）
 - **正确性/稳定性修复（本轮）**：修复 ARM64 条件融合短路语义 bug（`if (1+1==3) && (1/0==0)` 曾错误进入 then 分支；现 `canFuseCond` 与 `emitCondBranch` 精确一致，复合条件回退通用求值）；修复运行时普通数组/`filled_array` 容量整数溢出（`filled_array(1, INT64_MAX)` 曾 SIGSEGV；现数组容量上限 2^28、单次分配上限 4GiB，超限 `panic: out of memory` 退出 101）；`rt_barr` 位打包、x64 均验证通过
 - **语言/并发**：trait 默认方法（`Self`/泛型 impl/多 trait/覆盖）；有界 `channel<T>(capacity)` + `try_send`/`len`、满时阻塞与 close 唤醒
 - **网络/FFI**：TCP DNS 解析（`/etc/hosts`、`/etc/resolv.conf`、UDP A/AAAA、TCP 回退/重试）与 IPv6 客户端连接；FFI 阶段二（头文件原型解析/ABI 推断/兼容性校验、`[ffi.abi]`、DSO `.dynsym` 符号校验、SONAME/`DT_RUNPATH`）
@@ -67,10 +67,10 @@ cd myapp
 - **Int 范围模式与结构体模式（ARM64）**：范围模式 `lo..hi` / `lo..=hi` 及开区间 `..hi` / `..=hi` / `lo..`（整数字面量边界、负数允许；非字面量/非整数边界报 `range pattern bounds must be integer literals`，反向/空范围报 `range pattern has reversed or empty bounds`，非 Int 类型报 `range pattern cannot match value of type ...`；有符号 64 位比较，scrutinee 只求值一次）；结构体模式 `Point { x, y: pattern, .. }`（简写字段、任意嵌套、`..` rest、字段顺序任意、未知/重复/缺失字段诊断、类型别名到同一结构体、泛型/空结构体）；两种模式可用于 `match` 顶层、枚举负载、or-pattern 备选（仍不允许绑定）、guard 之前、`if let`/`while let`（脱糖 match）；sema 将 Int 列按 64 位区间划分、结构体列按字段乘积展开模式矩阵（`..0`/`0..`、`..=9`/`10..`、`Point { x: 0, y }` + `Point { x: _, y }` 等无需 `_` 即穷尽，`0..=9` 单独或 `0..=9`+`10..=19` 仍报非穷尽）；不可达检查把字段全部不可反驳的结构体模式（如 `Point { x, y }`、`Point { .. }`）视为 catch-all，范围模式不触发 catch-all 不可达诊断（保守）；x64 对两种模式给出明确 `x64 backend:` 不支持诊断；LSP 模式绑定 hover/definition/rename 复用且新 sema 诊断正常上报；新增 `match_range_patterns`、`match_struct_patterns` 2 个 run 与 20 个 compile_fail 夹具，`tests/fmt/messy.*` 覆盖新语法；`tests/native_diff.py` 审计 237/237
 - **Box<T> 与递归类型（ARM64）**：内建 `Box<T>`（8 字节堆单元；`Box::new(expr)`、`get()` 深克隆取值、`set(v)` 原地替换（要求可变位置）；let/赋值/实参/返回/字段/枚举负载/数组/`filled_array`/Map 值/闭包捕获/const 全部深克隆；`==`/`!=` 结构相等；格式化 `Box(<payload>)`）；允许通过 `Box`/`Option<Box<T>>` 的递归 struct/enum（链表/二叉树），仍拒绝 by-value 递归；用户自定义同名 `Box` 类型在程序作用域内遮蔽内建（兼容既有语料）；支持 trait impl for `Box<T>`、LSP hover/completion、SPEC 更新；x64 给出明确 `x64 backend:` 不支持诊断；+3 run、+10 compile_fail、fmt 覆盖
 - **dyn Trait 特征对象（ARM64）**：`dyn Trait` 类型与强制转换（具体类型须实现 trait，未实现/未知 trait/非 trait 报清晰诊断；`let d = x` 需类型标注）；堆对象 cell + vtable 动态分发（多 trait、默认方法、trait 默认方法返回 dyn、`Float` 接收者、>8 参数、泛型 `T: Trait` 以 `dyn Trait` 实例化并动态分发）；值语义深克隆（let/赋值/实参/返回/字段/枚举负载/数组/Map/闭包捕获/const/`Box<dyn>` get/set）；`==`/`!=` 仅限同一 `dyn Trait` 静态类型（不同类型 id 不相等；相同类型且负载不可比较时受控 panic `cannot compare trait objects: ...`），格式化经 vtable（不可打印 `<unprintable>`）；对象安全诊断（泛型 trait/方法、非 self 方法、参数/返回含 `Self`、关联类型、trait 名作类型、dyn 上静态/固有/可变方法）；LSP hover/定义；+4 run、+12 compile_fail、fmt 覆盖；x64 明确 `x64 backend:` 不支持
-- **游戏/应用 profile（Linux/ARM64，纯 H 库）**：`stdlib/gfx/` —— RGBA8888 `Canvas`（value 操作）与 `GfxCmd` 保留命令+光栅器（游戏每帧渲染）、8x8 位图字体与 UTF-8 占位、PNG 编解码（zlib inflate stored/fixed/dynamic、5 种过滤、ct 0/2/3/4/6 深度 8，非隔行；尺寸/像素/内存上限与损坏输入清晰错误）、BMP 8/24/32 编解码、WAV PCM16 单/双声道解码、CRC32/Adler32/存储式 zlib、脚本输入（帧/键/鼠标/滚轮/退出）与按键边沿、无头帧捕获/哈希、X11 FFI 后端（`x11.hy` + `x11_min.h`，`--link X11`；无 DISPLAY 清晰错误；呈现用 Rect/Line/Point 回退，XImage blit 待 FFI >8 参数）；示例 `examples/games/{snake,tetris,pong}.hy`（无头脚本化 + `--interactive`）；`docs/GAME_DEV.md`。限制：bump allocator 不回收；无音频设备输出（ALSA/WinMM 待做）；大资源用值 Canvas 会占用较多内存；真实窗口/输入需桌面手动验证。
+- **游戏/应用 profile（Linux/ARM64，纯 H 库）**：`stdlib/gfx/` —— RGBA8888 `Canvas`（value 操作）与 `GfxCmd` 保留命令+光栅器（游戏每帧渲染）、8x8 位图字体与 UTF-8 占位、PNG 编解码（zlib inflate stored/fixed/dynamic、5 种过滤、ct 0/2/3/4/6 深度 8，非隔行；尺寸/像素/内存上限与损坏输入清晰错误）、BMP 8/24/32 编解码、WAV PCM16 单/双声道解码、CRC32/Adler32/存储式 zlib、脚本输入（帧/键/鼠标/滚轮/退出）与按键边沿、无头帧捕获/哈希、X11 FFI 后端（`x11.hy` + `x11_min.h`，`--link X11`；无 DISPLAY 清晰错误；呈现用 Rect/Line/Point 回退，XImage blit 待 FFI >8 参数）；示例 `examples/games/{snake,tetris,pong}.hy`（无头脚本化 + `--interactive`）；`docs/GAME_DEV.md`。**音频**：`audio.hy` 纯 H Q15 混音器（AudioClip/AudioVoice/AudioMixer/AudioSoftSink；WAV 载入/合成音效、变调、音量/声像、循环/淡入淡出、饱和混音、确定性渲染）与 `alsa.hy` ALSA FFI 后端（`--link asound`；无设备清晰 Err、`null` 插件可通）；示例 `--audio`/`--audio-device`（默认静音，既有 golden 不变）；测试 38 项 + `game_audio` 夹具（x64 亦匹配）。限制：bump allocator 不回收；真实扬声器输出需交互桌面试听（本机无设备；WinMM 属 W5）；仅最近邻重采样/无硬件混音；大资源用值 Canvas 会占用较多内存；真实窗口/输入需桌面手动验证。
 - **迭代器协议（ARM64）**：预注册 `Iterator<T>` 内建惰性值（堆状态机 `[next_fn, clone_fn, state...]`，按元素类型特化 next/clone）；源：`Array.iter()/into_iter()`、`String.iter()/into_iter()`（字节 1 字节 String）、`(a..b)/(a..=b).iter()/into_iter()`、`Map.iter()/into_iter()`→`Iterator<IterPair<K,V>>`、`Map.keys_iter()/values_iter()`；惰性适配器 `map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`（`rev` 为急切：收集-反转-返回数组迭代器）；消费 `next`/`collect`（→`Array<T>`）/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth`（短路不多拉取）；内建结构体 `IterPair<A,B>`/`Indexed<T>`；值语义快照（每次复制/for/适配器深克隆，`next()` 仅在可变 place 原地推进，临时值/不可变变量报错，闭包捕获只读）；`for x in it`（break/continue/return/?、嵌套、快照、源可变不影响）；泛型/字段/数组/Map/Option/Result/闭包捕获/递归断开；LSP 方法 hover；SPEC §8.1。+4 run、+10 compile_fail、fmt 覆盖；x64 给出清晰 `x64 backend:` 不支持诊断（语料 4 个 iterator run 夹具计为不支持）。限制：无用户自定义 `Iterator`/`IntoIterator` trait、无关联类型、`rev` 急切、无 `sum/min/max/flat_map/peekable/step_by/take_while/skip_while`、collect 仅 Array<T>、Iterator 不可格式化/比较/Map 键、bump 不回收。
-- **x64 聚合实参共享（性能）**：函数/方法/闭包调用不再克隆聚合实参（值语义在 let/赋值/return/字面量/闭包捕获/可变更新处克隆），消除数组实参递归的 O(n²) 内存/时间；`game_codecs` 在 x64 语料通过；新增 `tests/x64/recursive_array_args.hy`；x64 专项 172 项、语料 148/162 金标一致。
-- **测试与验证**：430 项端到端测试全过；`tests/native_diff.py` 冻结 golden 回归审计 **286/286**；`tests/x64/run_x64_tests.py` **172/172**；`tests/x64_corpus_audit.py` 162 用例 **148 金标一致 / 14 明确不支持 / 0 失败**；`tests/tools/x64_math_test.cpp` 默认 10,873 例（累计 111,188 例）与 ARM64 逐位一致；`tests/x64_large_frame_diff.py` 20 例 ARM64 vs x64 0 差异；sanitizer/fuzz/模块自测通过；基准脚本 native-only 口径
+- **x64 聚合实参共享（性能）**：函数/方法/闭包调用不再克隆聚合实参（值语义在 let/赋值/return/字面量/闭包捕获/可变更新处克隆），消除数组实参递归的 O(n²) 内存/时间；`game_codecs` 在 x64 语料通过；新增 `tests/x64/recursive_array_args.hy`；x64 专项 172 项、语料 149/163 金标一致。
+- **测试与验证**：432 项端到端测试全过；`tests/native_diff.py` 冻结 golden 回归审计 **287/287**；`tests/x64/run_x64_tests.py` **172/172**；`tests/x64_corpus_audit.py` 163 用例 **149 金标一致 / 14 明确不支持 / 0 失败**；`tests/tools/x64_math_test.cpp` 默认 10,873 例（累计 111,188 例）与 ARM64 逐位一致；`tests/x64_large_frame_diff.py` 20 例 ARM64 vs x64 0 差异；sanitizer/fuzz/模块自测通过；基准脚本 native-only 口径
 - **ARM64 大帧长偏移误编译修复**：`ldLocal` 在栈槽偏移 >256 字节时用 X16 计算地址，覆盖了调用方仍在 X16 中的 LHS（大函数中 `a*b`/比较产生栈地址垃圾）；现改为在目标寄存器自身计算地址，新增 `long_slot_ops` 与 `large_frame_repro` 回归（修复前必现错误、修复后与 x64 输出一致）
 - **稳定性加固**：语法嵌套深度限制（256）、语义深度限制（512）、import 深度限制（256），超限给出带位置诊断而非栈溢出崩溃；超长源码行/超长 token（数字/标识符）诊断截断到有界长度；新增 `tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节/UTF-8、深 import 链、深层合法 build、并发/JSON/panic 压力、递归多态实例化）、`expr_depth_too_deep` 编译失败回归测试与 LSP/格式化器鲁棒性用例
 
@@ -82,7 +82,7 @@ cd myapp
 - **工具链**：CLI `run/build/check/test/new/init/fmt/lsp/version/help`；包/项目管理（`hydrogen.toml`、路径/git 依赖、semver、`hydrogen.lock`、缓存）；格式化器（幂等、保留注释、`--check`）；LSP（诊断、hover、definition、formatting、completion、documentSymbol、prepareRename/rename）
 - **x86-64 Windows 原生目标 W0（PE64 已接入）**：`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）直接生成 PE32+ 控制台 EXE（`src/x64_win.cpp` 的 `Asm::buildPe64()` + `src/pe64.*`）：Win64 运行时仅覆盖 `h_rt_write`（GetStdHandle+WriteFile）/`h_rt_exit`（ExitProcess）/`h_rt_alloc`（VirtualAlloc bump）与入口 `h_entry`，其余运行时原样复用；`tests/windows/` 9 个夹具（hello/panic/assert/exit/eprintln/UTF-8/空/纯语言/196 KiB 大输出）+ 本地 PE 结构/CLI 检查 **174 项**（含校验和/资源/清单与 Windows JSON 夹具）；真实 Windows 11 主机 `win` 上 `tests/windows/` **142 项** 与 `tests/x64`（除 `args`）**106/106** 全部通过（用户已设 `F:\H` 为 360 信任区，运行目录 `F:/H/hydrogen-remote`，无新 HIPS 事件）；`tests/windows/run_windows_tests.py` 与 `remote_run.py --platform windows/wsl` 可用。W1–W5（args/stdin/环境/文件/时间/进程/线程/网络/FFI/test/Winsock/图形音频）待做（IO builtin 在 Windows 目标明确报“planned for W1”；共享 JSON 运行时已可用并有 `tests/windows/json.hy` 夹具）；`tests/x64` 完整套件中 `args` 及其余 W1+ 特性仍为清晰 `x64 backend:`/不支持诊断；PE 加固已合入：确定性 PE CheckSum、`.rsrc` 版本资源（VS_VERSION_INFO）与 asInvoker/supportedOS/dpiAware/longPathAware 应用清单（默认启用）；本地结构检查 172 项（含校验和/资源/清单）；真实 Windows 复验待主机开机。
 - **x86-64 Linux 原生后端（阶段三 e，Map/IO/JSON 已完成）**：`src/x64.*`（编码器 + ELF64 生成器）、`src/x64_runtime.*`（纯系统调用运行时：Float 格式化/位精确数学/FMA、String 完整方法、Array 辅助、Map/JSON 运行时、IO/时间/进程/环境、格式化、args、eprintln 等）、`src/x64_codegen.*`（标量 + struct/enum/Option/Result/match/guard/or-pattern、数组/字符串迭代、String/Array 方法、闭包/函数值/间接调用、Array 与 Option/Result 高阶方法、泛型函数/泛型数据/方法、trait 派发/默认方法、实例/静态方法、Map<K,V>、Json、IO/时间/进程/环境、args、动态格式、Float/聚合格式化、const、深克隆/相等）与 `--target` 驱动；`tests/x64` **172 项**通过；剩余（FFI/`extern "C"`、Array 自定义比较器、迭代器协议；`Box<T>`、dyn Trait、Int 范围模式与结构体模式尚未接入 x64 代码生成，给出明确 `x64 backend:` 不支持诊断）待后续阶段补齐
-- **测试与质量**：430 项端到端检查（默认/运行测试 96、原生运行 96、编译失败 120、CLI 11、项目 8、原生后端 19、语义探针 51、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1=428）；冻结 golden 回归审计 **286/286**；x64 专项测试 **172/172**；跨目标审计 162 用例（148 金标一致/14 明确不支持/0 崩溃）；x64 数学逐位差分 10,873 例（默认）0 不一致；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
+- **测试与质量**：432 项端到端检查（默认/运行测试 97、原生运行 97、编译失败 120、CLI 11、项目 8、原生后端 19、语义探针 51、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1=428）；冻结 golden 回归审计 **287/287**；x64 专项测试 **172/172**；跨目标审计 163 用例（149 金标一致/14 明确不支持/0 崩溃）；x64 数学逐位差分 10,873 例（默认）0 不一致；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
 
 尚未实现/限制见第 8 节与 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -542,13 +542,13 @@ atoi = "s32"
 
 ```bash
 make                # 构建 build/hydrogen（C++20）
-make test           # 端到端测试（430 项）
+make test           # 端到端测试（432 项）
 python3 tests/release_check.py   # 发布门禁（12 步本地检查，含 games/Windows 结构/remote selftest；--full 追加 sanitizer/fuzz/x64-math/PE64）
 make test-sanitize  # ASan/UBSan 检查（编译器前端 + 原生构建 + 原生程序管线）
 python3 tests/x64/run_x64_tests.py   # x86-64 专项测试（qemu-x86_64-static；172 项）
-python3 tests/x64_corpus_audit.py   # 跨目标审计 162 个语言用例（148 金标一致 / 14 明确不支持 / 0 崩溃）
+python3 tests/x64_corpus_audit.py   # 跨目标审计 163 个语言用例（149 金标一致 / 14 明确不支持 / 0 崩溃）
 make test-x64-math                  # x64 vs ARM64 数学位级差分（10,873 例）
-python3 tests/games/run_game_tests.py   # 游戏库/示例确定性测试（28 项，~8s）
+python3 tests/games/run_game_tests.py   # 游戏库/示例确定性测试（38 项，~8s）
 python3 tests/stability_smoke.py     # 稳定性对抗/压力冒烟（44 组）
 make test-pe64                      # Windows PE64 映像写入器自测（1082 C++/3802 Python 检查、10 夹具；含 CheckSum/版本资源/清单）
 make fuzz           # 确定性 fuzz 冒烟（随机字节/token/示例变异 + 原生构建）
@@ -557,27 +557,27 @@ make bench          # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / 
 make clean          # 清理 build/、.hydrogen/
 ```
 
-测试套件结构（共 430 项，以 `python3 tests/run_tests.py` 输出为准；另有独立 x64 172 项）：
+测试套件结构（共 432 项，以 `python3 tests/run_tests.py` 输出为准；另有独立 x64 172 项）：
 
 - `tests/run/`（91）：默认原生后端运行测试（`.out`/`.exit`/`.err` 期望；可带 `.args`、`.in`、`.flags`）
 - `tests/test_blocks/`（1）：`hydrogen test` 测试块（原生 test 模式）
 - `tests/compile_fail/`（110）：编译失败诊断（含 guard 类型/仅 guard 不穷尽/unreachable/or-pattern 绑定限制、if let/while let 类型与作用域规则、范围/结构体模式的非 Int/非字面量/反向范围、非结构体/未知/重复/缺失字段、非穷尽与 catch-all 后不可达等）（stderr 必须包含 `.err` 子串）
 - `tests/cli/`（11）：version/help/build+run（默认原生静态 ELF）、`--emit-cpp` 已移除报错、check、no main、test 目录、args/stdin、缺失文件/import、项目 `new`/`init`/`run`/`build`/`test`/依赖/lockfile/版本不匹配/git 依赖
 - `tests/native/`（19）：15 个原生运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX）+ **默认后端无 PATH/CXX 自包含 ELF** + `--backend=cpp` 被拒绝 + >8 参数（`native/many_params_supported`）成功运行
-- 原生运行测试（96）：全部 `tests/run/*.hy` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
+- 原生运行测试（97）：全部 `tests/run/*.hy` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
 - 语义探针（51）：`tests/native_probes/*.hy` 逐项比对 `.out/.exit/.err`（并发/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO/clock、DNS/TCP 等）
 - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`
 - `tests/fmt/`（8）、`tests/http/`（4）、`tests/lsp/`（13）：格式化器/HTTP 示例/LSP（含 completion、documentSymbol、prepareRename/rename）
-- `tests/x64_corpus_audit.py`（跨目标审计）：162 个 `tests/run`+`native_probes`+`native` 用例以 `--target=x86_64-linux` 构建，**147 个成功且与 ARM64 golden 一致、14 个明确 `x64 backend:` 不支持、0 崩溃/超时/其他诊断**（阶段三 e 的 Map 解锁 13 例、IO/时间/进程/环境 + JSON 再解锁 6 例；`match_range_patterns`/`match_struct_patterns`、3 个 Box 夹具与 4 个 dyn Trait 夹具以明确不支持诊断计入）；`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时结果逐位比对（默认 10,873 例 0 不一致）
+- `tests/x64_corpus_audit.py`（跨目标审计）：163 个 `tests/run`+`native_probes`+`native` 用例以 `--target=x86_64-linux` 构建，**147 个成功且与 ARM64 golden 一致、14 个明确 `x64 backend:` 不支持、0 崩溃/超时/其他诊断**（阶段三 e 的 Map 解锁 13 例、IO/时间/进程/环境 + JSON 再解锁 6 例；`match_range_patterns`/`match_struct_patterns`、3 个 Box 夹具与 4 个 dyn Trait 夹具以明确不支持诊断计入）；`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时结果逐位比对（默认 10,873 例 0 不一致）
 - `tests/x64/`（独立脚本 172）：x86-64 阶段三 e 正向/panic 夹具（149）、unsupported 负例（2）与 CLI/ELF 检查（21）；构建时 `PATH=/nonexistent CXX=/nonexistent`，校验 ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD，qemu 运行比对
-- `tests/games/`（独立运行器 `python3 tests/games/run_game_tests.py`）：28 项——游戏库资源/编解码（PNG/BMP/WAV/字体）交叉核对、snake/tetris/pong 无头脚本化确定性像素哈希 golden、X11 编译与合成事件解码、无 DISPLAY 错误路径；`tests/run/game_*` 4 项已含在 430 项端到端测试中
+- `tests/games/`（独立运行器 `python3 tests/games/run_game_tests.py`）：38 项——游戏库资源/编解码（PNG/BMP/WAV/字体）交叉核对、snake/tetris/pong 无头脚本化确定性像素哈希 golden、X11 编译与合成事件解码、无 DISPLAY 错误路径；`tests/run/game_*` 4 项已含在 432 项端到端测试中
 - 语言特性新增：`match_guards` / `match_or_patterns` / `match_guard_panic`（guard 求值顺序/副作用/panic、模式绑定、嵌套 or-pattern、穷尽性）与 6 个 compile_fail；`match_range_patterns` / `match_struct_patterns`（范围/结构体模式、负数/开区间边界、嵌套枚举负载、or-pattern、guard/scrutinee 单次求值、if let/while let、字段 rest、泛型/空结构体、值语义与结构体相等、无通配符穷尽性）与 20 个 compile_fail；
 - 正确性回归：`cond_shortcircuit`（`&&`/`||` 复合比较短路与副作用）、`cond_shortcircuit_panic`（应触发除零 panic）、`oom_filled`（数组容量溢出应 `panic: out of memory` exit 101）
 - `tests/native_diff.py`：冻结 golden 的原生后端回归审计（不再构建 C++ 参考），生成 `tests/native_diff_report.md`
 - `tests/tools/`：运行时模块独立自测（`rt_{str,float,map,io,json,math,net,thread,barr,sort,word}_test`、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/`）与 `x64_selftest`；测试专用参考辅助 `ref_ops.hpp` 不属于编译器/运行时
 - `tests/run_tests.py` 统一测试入口；`tests/run_sanitizers.sh` ASan/UBSan；`tests/fuzz_smoke.py` fuzz
 
-当前结果：**430 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **286/286**；x64 专项 **172/172**；跨目标审计 162 用例（148 金标一致/14 明确不支持/0 崩溃）；`tests/run_sanitizers.sh`（含 x64 172/172）通过；`tests/x64_math_test` 逐位一致（默认 10,873 例）；`tests/x64_large_frame_diff` 20 例 0 差异；`tests/fuzz_smoke.py` 270 次+ 多轮 campaign 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
+当前结果：**432 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **287/287**；x64 专项 **172/172**；跨目标审计 163 用例（149 金标一致/14 明确不支持/0 崩溃）；`tests/run_sanitizers.sh`（含 x64 172/172）通过；`tests/x64_math_test` 逐位一致（默认 10,873 例）；`tests/x64_large_frame_diff` 20 例 0 差异；`tests/fuzz_smoke.py` 270 次+ 多轮 campaign 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
 
 **基准工具链**：`benchmarks/run_bench.py` 会探测 `go`、`java`/`javac`、`node`；也可通过 `GO`、`JAVA`、`JAVAC` 环境变量指定，或在 `~/toolchains/go/bin/go`、`~/toolchains/jdk-*/bin/` 下查找。
 

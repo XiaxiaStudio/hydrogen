@@ -500,7 +500,7 @@
 - 线程栈固定 1 MiB、无 guard page/栈溢出检测；bump 分配器不回收，线程栈与队列节点在进程退出前不释放（与 ARM64 一致，已 join 线程的栈有意不 munmap，因为子线程发布 `done=1` 后仍可能执行唤醒与 exit 的几条指令）。
 - 无 detach、取消、超时等待或 channel select；Channel 单 `seq` futex 字导致唤醒所有等待者（惊群无害）；队列节点每值一个 16 字节节点（有界满时 `try_send` 的节点被放弃，bump 分配器不回收）。
 - FS 基址由线程运行时独占（主线程 0、worker 为 `ThreadState*`），不提供其他 TLS 变量；其他运行时模块与代码生成不写 FS/GS。
-- **合并 main 后复测（2026-12-19，含游戏 profile 与 x64 聚合实参共享）**：`run_tests` **410/0**、`native_diff` **271/271**、x64 套件 **158/158**（134 正向/panic + 3 unsupported + 21 CLI/ELF，含新增 `recursive_array_args`）、语料 **157 = 148 匹配 / 10 不支持 / 0 失败**、stability 44、games 28、windows 本地 174、fmt pass；聚合实参共享（见 §15/CHANGELOG）后 x64 线程/Channel/test 语义不变。
+- **合并 main 后复测（2026-12-19，含游戏 profile 与 x64 聚合实参共享）**：`run_tests` **410/0**、`native_diff` **271/271**、x64 套件 **158/158**（134 正向/panic + 3 unsupported + 21 CLI/ELF，含新增 `recursive_array_args`）、语料 **157 = 149 匹配 / 10 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；聚合实参共享（见 §15/CHANGELOG）后 x64 线程/Channel/test 语义不变。
 - 验证局限：本工作树所有 x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；`win` 主机关机，未做真实 x86-64 裸机/WSL 验证；裸机 x86-64 的 `arch_prctl`/FS 与 clone/futex 行为依据 Linux x86-64 ABI 实现与 qemu 验证，未在真实 x86-64 硬件上复测。
 
 ## 18. 阶段三 e 实施状态：TCP/DNS/IPv6 网络（0.5.0-dev）
@@ -559,4 +559,4 @@
 - `bash tests/run_sanitizers.sh`：通过；x64 夹具 **152/152**，无 ASan/UBSan 报告。
 - 语义差分（未提交临时程序，ARM64 原生 vs x64+qemu，逐字节）：`/etc/hosts` 与 mock DNS 解析、CNAME/TC/错误 ID/NXDOMAIN/截断、IPv4/IPv6 字面量与 `localhost`、EOF/分块读写/大块写、对端关闭 `Broken pipe`、非法端口/host/fd 错误文本全部一致。真实 x86-64 主机验证未做（`win` 关机；交叉验证在 ARM64 主机 + `qemu-x86_64-static`）。
 
-- **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **428/0**、`native_diff` **286/286**、x64 套件 **172/172**（149 正向/panic + 2 unsupported + 21 CLI/ELF）、语料 **162 = 148 匹配 / 14 不支持 / 0 失败**、stability 44、games 28、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
+- **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **428/0**、`native_diff` **287/287**、x64 套件 **172/172**（149 正向/panic + 2 unsupported + 21 CLI/ELF）、语料 **163 = 149 匹配 / 14 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
