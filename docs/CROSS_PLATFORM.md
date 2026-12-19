@@ -6,11 +6,11 @@
 
 ## 1. 目标与原则
 
-1. **单一源码、单一自研后端、零外部工具链**：编译器直接生成目标机器码与目标对象格式（ELF64 / PE32+ / flat），不调用 gcc/clang/汇编器/链接器；FFI 按需动态加载系统/用户库。
+1. **单一源码、单一自研后端、零外部工具链**：编译器直接生成目标机器码与目标对象格式（ELF64 / PE32+；可选 freestanding 产物），不调用 gcc/clang/汇编器/链接器；FFI 按需动态加载系统/用户库。
 2. **host 与 target 分离**：`--target=<triple>` 选择目标；缺省为 host；交叉编译零配置（无需安装 sysroot/交叉工具链）。
 3. **平台支持分级**（Tier）：
    - **Tier 1**：完整语言 + 完整运行时 + 自动化测试 + **真实主机验证**；
-   - **Tier 2**：核心语言 + 部分运行时 + QEMU/结构验证，明确列出未支持项；
+   - **Tier 2**：核心语言 + 部分运行时 + 结构/模拟验证，明确列出未支持项；
    - **Tier 3**：实验性/规划中。
 4. **不夸大验证**：qemu 上通过 ≠ 真机通过；未在真实 Windows/x86-64 上运行的能力必须标注“未实机验证”。
 5. **平台差异显式化**：语义与 ABI 差异集中在标准库/运行时/目标描述符；用户代码可写 `cfg` 或使用 `std` 屏蔽差异。
@@ -24,14 +24,14 @@
 | `x86_64-linux` | x86-64 / SysV | ELF64 静态（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **阶段三 c**（110 x64 测试；阶段三 d 进行中） | Tier 1（1.0 前完整 + 真机） |
 | `x86_64-windows` | x86-64 / Win64 | PE32+ EXE（控制台子系统） | PE 入口 `h_entry` → `h_main`；kernel32/ntdll 导入 | **规划**（PE64 写入器基础已有） | **Tier 1（1.0 必须）** |
 | `aarch64-windows` | AArch64 / ARM64 Windows ABI | PE32+ | 同上 | 未规划 | Tier 2（1.x） |
-| `x86_64-uefi` / `aarch64-uefi` | x86-64 / AArch64 | PE32+ UEFI 应用 | UEFI 入口（boot services） | 规划 | Tier 2（1.0 L1 原型） |
-| `x86_64-none` / `aarch64-none` | 裸机（x86-64 ring0 / AArch64 EL1） | flat binary 或 ELF（可配置加载地址） | 自定义入口；无运行时（panic=halt） | 规划 | Tier 2（1.0 L1 内核原型） |
 | `wasm32-unknown` | WASM | `.wasm` | 无 OS | 1.x | Tier 3 |
 | `aarch64-darwin` / `x86_64-darwin` | Mach-O | Mach-O | 1.x | Tier 3 |
 
 > host 支持：当前 Linux ARM64（开发机）与 Linux x86-64（交叉编译）；Windows x86-64 作为 host 在自举或编译器移植后提供（Tier 1 交叉编译不依赖 Windows host）。macOS host 1.x。
+>
+> **边界（用户确认）**：H 只是编程语言；OS/内核/UEFI/引导/驱动/用户态项目**不属于 H 的 1.0 计划**（不纳入目标矩阵、交付物、里程碑或验收）。可选的 freestanding 编译目标（`x86_64-none`/`aarch64-none`）仅作为语言/编译器能力（L1，可选），不交付任何 OS/UEFI/内核项目。
 
-**图形/窗口/音频后端（应用与游戏 profile，见 [1.0_PLAN.md](1.0_PLAN.md) §11）**：所有目标都提供**无头软件帧缓冲**（不依赖显示设备/音频设备，用于 CI 与 SSH）；有显示时：Linux ARM64/x86-64 用 X11（经现有 FFI 调系统 `libX11`，可选 SDL2）与 ALSA（FFI `libasound`），Windows x86-64 用 User32/GDI32/WinMM（系统 DLL）；UEFI 用 GOP 帧缓冲+键盘协议（1.0 L1 可选）；裸机/内核原型用串口（无图形）。Wayland 原生、自研 X11 协议客户端、SDL2 内建后端属 1.x。
+**图形/窗口/音频后端（应用与游戏 profile，见 [1.0_PLAN.md](1.0_PLAN.md) §11）**：所有受支持目标都提供**无头软件帧缓冲**（不依赖显示设备/音频设备，用于 CI 与 SSH）；有显示时：Linux ARM64/x86-64 用 X11（经现有 FFI 调系统 `libX11`，可选 SDL2）与 ALSA（FFI `libasound`），Windows x86-64 用 User32/GDI32/WinMM（系统 DLL）。Wayland 原生、自研 X11 协议客户端、SDL2 内建后端属 1.x。
 
 ## 3. 编译器与目标抽象
 
@@ -99,11 +99,10 @@
 | Linux ARM64 | `native_runtime` + `native_rt_{str,float,map,io,json,math,net,thread,ffi}`（AArch64 机器码） | Linux syscall（write/mmap/exit_group/clone/futex/clock_gettime/socket…） | 无 libc；bump allocator；线程/Channel；FFI 动态 ELF |
 | Linux x86-64 | `x64_runtime`（x86-64 机器码） | Linux syscall | 当前覆盖字符串/数组/格式化/数学/FMA/IO 基础；1.0 补齐 Map/JSON/线程/网络/FFI/test |
 | Windows x86-64 | 新 `x64_win_runtime`（或复用生成器 + 目标运行时模块） | kernel32/ntdll/ws2_32/shell32 导入 | PE64 导入表；无 MSVC CRT/libc；bump allocator 用 `VirtualAlloc`；线程/同步/文件/时间/Winsock |
-| UEFI | 无/最小（boot services 调用） | UEFI boot services（通过 PE 导入或直接调用） | 仅原型 |
-| 裸机/内核 | 无（panic=halt；自定义 handler/allocator） | 无 | 仅原型 |
+| freestanding（可选，L1） | 无运行时（panic handler/自定义分配器由使用者提供） | 无（平台钩子由使用者提供） | 仅语言/编译器能力；不包含 OS/内核/UEFI 项目 |
 
-- **内存分配**：Linux `mmap` bump（当前）；Windows `VirtualAlloc(MEM_COMMIT|MEM_RESERVE)` bump（或 `HeapAlloc`，优先 VirtualAlloc 与 Linux 对齐）；内核/裸机可替换为自定义分配器；容量上限与 OOM 行为与 Linux 对齐（`panic: out of memory`）。
-- **panic/退出**：Linux `write(2, ...)` + `exit_group(101)`；Windows `WriteFile(GetStdHandle(STD_ERROR_HANDLE))` + `ExitProcess(101)`；裸机 `halt`（或 handler）。
+- **内存分配**：Linux `mmap` bump（当前）；Windows `VirtualAlloc(MEM_COMMIT|MEM_RESERVE)` bump（或 `HeapAlloc`，优先 VirtualAlloc 与 Linux 对齐）；freestanding/自定义场景可替换为自定义分配器（语言能力）；容量上限与 OOM 行为与 Linux 对齐（`panic: out of memory`）。
+- **panic/退出**：Linux `write(2, ...)` + `exit_group(101)`；Windows `WriteFile(GetStdHandle(STD_ERROR_HANDLE))` + `ExitProcess(101)`；freestanding 由 panic handler 接管（不提供 OS/运行时）。
 - **test 模式**：Linux 用 worker 线程捕获 panic；Windows 用 `CreateThread` + TLS 状态 + 线程退出码/panic 标志，输出格式与 Linux 一致。
 
 ### 5.3 图形、窗口、输入与音频（应用/游戏 profile）
@@ -342,7 +341,6 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 | Linux x86-64（qemu，本地） | x64 后端语义 | `tests/x64/run_x64_tests.py`（110+）、跨目标审计、数学差分、large-frame | 每次提交/本地 |
 | Linux x86-64（真实主机，SSH/直连） | x64 真机 ABI/运行时 | 远程套件（R1/R2）、跨目标审计、性能 | 发布前/定时 |
 | Windows x86-64（真实主机，SSH） | Win64 ABI/PE64/kernel32/Winsock/线程/FFI | R1–R4 远程套件、PE 结构、平台差异覆盖 | 发布前/定时/CI |
-| QEMU ARM64 EL1 / x86-64 PC（OVMF/裸机） | 系统编程/内核原型 | 启动/串口/异常/页表/定时器/调度/IPC 测试 | 0.7–0.9 里程碑 |
 | 无头图形/游戏（本地与远程 SSH，三平台） | 2D 画布/输入/PNG/BMP/WAV/像素 golden | `tests/games`（无头帧/像素哈希/资源边界）、远程套件 | 每次提交（本地）/发布前（远程） |
 | 真实窗口/输入/音频（Linux、Windows 交互桌面） | X11/ALSA、User32/GDI32/WinMM | 手动清单 + 截屏/录屏记录（非 CI 自动） | 里程碑/发布前 |
 | PE64 结构自测（本地） | 对象格式/导入/重定位 | `tests/tools/pe64_selftest.*` | 每次提交/本地 |
@@ -354,8 +352,8 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 | 里程碑 | 验收 |
 |---|---|
 | **C0（0.6）** | Windows x86-64 W0–W2 + R0–R2：hello/args/io/file/time/panic/exit/线程/test 模式在真机通过；PE64 结构自测；`remote_run.py` 可用；Linux/ARM64 不回归 |
-| **C1（0.7）** | freestanding 目标 + UEFI hello/串口（QEMU OVMF/virt）+ 系统编程 profile 基础；`remote_run.py` 支持 Linux x86-64 真机；文档 |
-| **C2（0.8–0.9）** | Windows W3–W5（网络/exec/JSON/FFI DLL/线程/图形音频）与无头游戏测试远程通过；X11/ALSA 与 User32/GDI32/WinMM 真实窗口/音频在交互桌面手动验证并记录；内核原型（§4.3）QEMU 演示；三平台真机矩阵；CI 可选远程任务；性能对比 |
+| **C1（0.7）** | 系统编程语言能力基础（unsafe/裸指针/volatile/布局/原子/内联汇编/naked/调用约定/可选 freestanding 编译目标；**不含 OS/内核/UEFI 项目**）；`remote_run.py` 支持 Linux x86-64 真机；文档 |
+| **C2（0.8–0.9）** | Windows W3–W5（网络/exec/JSON/FFI DLL/线程/图形音频）与无头游戏测试远程通过；X11/ALSA 与 User32/GDI32/WinMM 真实窗口/音频在交互桌面手动验证并记录；三平台真机矩阵；CI 可选远程任务；性能对比 |
 | **C3（1.0）** | [1.0_PLAN.md](1.0_PLAN.md) §8 退出标准全部满足（含 §11 应用/游戏 profile）；Tier 分级与限制公开；未实机验证项为零（Tier 1） |
 
 ## 10. 风险与开放问题
@@ -365,7 +363,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 - **OpenSSH Server 默认配置**：默认 shell、sftp 子系统、执行策略、Defender；见 §6.9；文档给出 Windows 端配置清单。
 - **路径/编码/控制台差异**：文件协议 + UTF-16 API 转换 + 字节级 golden；平台差异覆盖文件。
 - **网络/DNS 行为差异**：Windows `getaddrinfo` vs Linux 自研 DNS；回环测试优先；差异文档化。
-- **内核原型范围**：1.0 仅原型（QEMU），完整 OS/驱动/用户态属 1.x+；不要承诺超出能力。
+- **OS/内核/UEFI 边界（用户确认）**：H 只是编程语言；不把 OS/内核/UEFI/引导/驱动/用户态项目纳入 H 的 1.0 计划；可选 freestanding 目标仅作为编译器/语言能力，不附带 OS 项目；社区独立项目与 H 语言计划分开。
 - **游戏/图形依赖与远程验证**：Linux 依赖 X11/ALSA（系统库，经 FFI）；Windows 依赖 User32/GDI32/WinMM（系统 DLL）；CI/SSH 用无头渲染；真实窗口/音频在交互桌面手动验证并记录；Wayland/3D/引擎 1.x；软件渲染性能用独立基准约束。
 - **自举/Windows host**：Windows 作为编译器 host 需自举或移植（1.x）；1.0 的 Windows 支持为交叉编译 + 真机运行。
 - **维护成本**：三平台 + 两个架构 + 系统 profile 需要测试自动化与分层范围；按 [1.0_PLAN.md](1.0_PLAN.md) L0 清单控制范围。

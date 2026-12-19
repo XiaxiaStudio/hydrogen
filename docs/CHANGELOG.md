@@ -8,9 +8,10 @@
 
 ### Docs — 1.0 范围扩展与跨平台/SSH 验证设计
 
-- 新增 `docs/1.0_PLAN.md`：把主流语言的编程能力（类型系统/`dyn Trait`/关联类型/`impl Trait`/迭代器/递归类型 `Box`/range 与 struct 模式/同步原语、标准库、工具链）纳入 1.0 范围；新增**系统编程 profile**（`unsafe`/裸指针/volatile/布局/原子/屏障/调用约定/内联汇编与 naked 函数、`no_std` 风格 core、panic handler/自定义分配器、freestanding 目标、UEFI 与 QEMU 内核原型）；定义 L0/L1/L2 分层、里程碑（0.5.x→0.6 Windows→0.7 系统 profile→0.8 语言/标准库→0.9 内核原型+真机矩阵→1.0）、退出标准、非目标与关键决策点（自举、内核原型、async、Windows 范围、统一 H 内部 ABI）
-- 新增 `docs/CROSS_PLATFORM.md`：目标矩阵与 Tier 分级（Linux ARM64/x86-64 Tier 1、Windows x86-64 PE64 Tier 1、Windows ARM64/macOS/WASM 1.x、UEFI/裸机 Tier 2）、TargetSpec/编译器目标抽象、H 内部 ABI 跨平台统一 + OS/FFI 边界 Win64 thunk 方案、平台抽象与运行时模块（kernel32/ntdll/ws2_32、UTF-16↔UTF-8、LF 字节输出、路径/时间/进程/线程/网络差异）、**SSH→Windows 真机验证设计**（`hydrogen run/test --remote`、`tests/tools/remote_run.py`、OpenSSH 密钥/agent + `BatchMode=yes`、PowerShell stdin 脚本 + 文件捕获 `stdout.bin`/`stderr.bin`/`rc.txt`、超时/清理/诊断/安全约束/实施阶段 R0–R5）、Windows W0–W4 实施计划与三平台测试矩阵
+- 新增 `docs/1.0_PLAN.md`：把主流语言的编程能力（类型系统/`dyn Trait`/关联类型/`impl Trait`/迭代器/递归类型 `Box`/range 与 struct 模式/同步原语、标准库、工具链）纳入 1.0 范围；新增**系统编程语言能力**（`unsafe`/裸指针/volatile/布局/原子/屏障/调用约定/内联汇编与 naked 函数、`no_std` 风格 core、panic handler/自定义分配器、可选 freestanding 编译目标）与**应用/游戏 profile**（见下）；定义 L0/L1/L2 分层、里程碑（0.5.x→0.6 Windows→0.7 系统编程能力→0.8 语言/标准库/图形基础→0.9 小游戏+真机矩阵→1.0）、退出标准、非目标与关键决策点（自举、async、Windows 范围、统一 H 内部 ABI、游戏后端）
+- 新增 `docs/CROSS_PLATFORM.md`：目标矩阵与 Tier 分级（Linux ARM64/x86-64 Tier 1、Windows x86-64 PE64 Tier 1、Windows ARM64/macOS/WASM 1.x、可选 freestanding 编译目标 L1）、TargetSpec/编译器目标抽象、H 内部 ABI 跨平台统一 + OS/FFI 边界 Win64 thunk 方案、平台抽象与运行时模块（kernel32/ntdll/ws2_32、UTF-16↔UTF-8、LF 字节输出、路径/时间/进程/线程/网络差异）、**SSH→Windows 真机验证设计**（`hydrogen run/test --remote`、`tests/tools/remote_run.py`、OpenSSH 密钥/agent + `BatchMode=yes`、PowerShell stdin 脚本 + 文件捕获 `stdout.bin`/`stderr.bin`/`rc.txt`、超时/清理/诊断/安全约束/实施阶段 R0–R5）、Windows W0–W5 实施计划与三平台测试矩阵
 - `docs/ROADMAP.md` 更新未来 1.0 章节并链接上述设计；`README.md` 增加规划入口与文档链接；当前仍为 0.5.0-dev 预开发，不提前发布 1.0
+- **计划边界（用户确认）**：H 只是编程语言；OS/内核/UEFI/引导/驱动/用户态项目**不纳入 H 的 1.0 计划**（不作为交付物、里程碑或验收）；H 仅提供系统编程语言能力（unsafe/裸指针/volatile/布局/原子/内联汇编/naked/调用约定/`no_std` 风格 core 等）；社区或第三方基于 H 构建的系统项目属于独立项目
 - **应用与游戏开发纳入 1.0（用户确认）**：`docs/1.0_PLAN.md` 新增 §11 应用与游戏 profile——窗口/键鼠输入、2D 软件画布/精灵/位图字体、PNG/BMP/WAV 资源与 PNG 截图、音频基础、游戏循环、无头渲染测试、示例小游戏（贪吃蛇/俄罗斯方块/乒乓球）；`docs/CROSS_PLATFORM.md` 新增 §5.3 图形/窗口/输入/音频后端（Linux X11/ALSA via FFI、Windows User32/GDI32/WinMM、所有目标无头帧缓冲；SSH Session 0 只验无头渲染/逻辑，真实窗口/音频在交互桌面手动验证）与 Windows W5、测试矩阵/里程碑/风险更新；3D/引擎/着色器/物理/主机与移动游戏平台属 1.x
 
 
