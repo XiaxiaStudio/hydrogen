@@ -294,7 +294,7 @@ extern "C" fn sin(x: Float) -> Float;
 - `if` 是表达式；没有 `else` 时类型为 `Unit`，有 `else` 时分支类型必须兼容。
 - 条件必须是 `Bool`。
 - `if let pattern = expr { ... } [else { ... }]`：先求值 `expr`（scrutinee）一次，若匹配 `pattern`，在 then 块内绑定模式变量并求值 then 块；否则求值 `else` 分支（没有 `else` 时为空操作，结果为 `Unit`）。
-  - `pattern` 的语法与 `match` 完全相同（见 5.4）：通配符 `_`、绑定、Int/Bool/String 字面量、`Enum::Variant(...)` 嵌套模式、or-pattern（or-pattern 内仍不允许变量绑定）；`if let` 不支持守卫（`pattern if guard` 会报 `match guards are not supported in 'if let'`，需要守卫时请用 `match`）。
+  - `pattern` 的语法与 `match` 完全相同（见 5.4）：通配符 `_`、绑定、Int/Bool/String 字面量、Int 范围模式（`lo..hi`、`lo..=hi`、`..hi`、`..=hi`、`lo..`）、结构体模式（`Point { x, y: pattern, .. }`）、`Enum::Variant(...)` 嵌套模式、or-pattern（or-pattern 内仍不允许变量绑定）；`if let` 不支持守卫（`pattern if guard` 会报 `match guards are not supported in 'if let'`，需要守卫时请用 `match`）。
   - 模式类型兼容性/诊断与 `match` 相同；由于隐式存在 `_ => else` 通配分支，**不要求**模式穷尽，也不报告非穷尽错误。若用户模式本身不可反驳（如 `x`、`_`），隐式通配分支只是永远不可达，不报 unreachable 错误。
   - 模式绑定为只读变量（与 `match` 相同），仅在 then 块（及其嵌套闭包）内可见；`else` 分支不能引用这些绑定。绑定遵循值语义：聚合类型在逃逸出 then 块（赋值、返回、闭包捕获等）时按值克隆。
   - `if let` 是表达式，可用在任意表达式位置（`let x = if let ... { ... } else { ... }`、函数参数等）。带 `else` 时两个分支类型必须兼容（与 `if` 相同）；不带 `else` 时是 `Unit`，then 块也必须为 `Unit`/`Never`（与无 else 的 `if` 相同，因此 `let x: Int = if let Option::Some(v) = o { v }` 报 `expected Unit, found Int`）。
@@ -305,7 +305,7 @@ extern "C" fn sin(x: Float) -> Float;
 
 - `while cond { ... }`：条件 `Bool`。
 - `while let pattern = expr { ... }`：每次迭代先求值 `expr`（scrutinee）一次；若匹配 `pattern`，在本次迭代体内绑定模式变量并执行循环体，然后进入下一次迭代；若不匹配则退出循环。循环体必须以 `Unit`（或 `Never`）为类型（与 `while` 相同）。
-  - 模式语法、类型兼容性/诊断、只读绑定、or-pattern 限制与 `match`/`if let` 相同；不支持守卫（报 `match guards are not supported in 'while let'`）。
+  - 模式语法（含范围模式与结构体模式）、类型兼容性/诊断、只读绑定、or-pattern 限制与 `match`/`if let` 相同；不支持守卫（报 `match guards are not supported in 'while let'`）。
   - scrutinee 每轮重新求值一次（在循环体之前），因此可用 `var o: Option<T> = ...; while let Option::Some(x) = o { ...; o = next }` 之类的写法，或调用每轮返回 `Option`/`Result`/枚举的函数。
   - 循环体内的 `break`/`continue`/`return`/`?` 正常工作：`break` 退出整个 `while let` 循环，`continue` 跳到下一次迭代（重新求值 scrutinee），`return`/`?` 返回到外层函数；嵌套的 `while let`/`for` 互不影响。循环体内可以遮蔽外层同名变量。
   - 等价脱糖：`while let p = e { body }` ≡ `loop { match e { p => body, _ => break } }`。
@@ -331,18 +331,33 @@ match value {
   - `_`：通配符；
   - `name`：绑定整个值；
   - 整数字面量（可带负号）、布尔字面量、字符串字面量；
+  - Int 范围模式：`lo..hi`（含 `lo`、不含 `hi`）、`lo..=hi`（含两端），以及开区间形式 `..hi`（`< hi`）、`..=hi`（`<= hi`）、`lo..`（`>= lo`）；缺省的一侧表示 `Int` 域该侧的全部值。
+    - `lo`/`hi` 必须是带可选负号的整数字面量（如 `-5..-1`、`-5..=9`）；标识符、字符串、布尔、Float 等简单边界记法会报 `range pattern bounds must be integer literals`（错误位置指向范围模式起始处）；无法解析为简单边界的写法（如括号/运算表达式）报语法错误。
+    - 只允许匹配 `Int`；对 String/Bool/枚举等类型使用报 `range pattern cannot match value of type ...`。边界按有符号 64 位整数比较（`>= lo` 且 `< hi` / `<= hi`）。
+    - 反向或空范围报 `range pattern has reversed or empty bounds`：`lo..=hi` 要求 `lo <= hi`，`lo..hi` 要求 `lo < hi`；`..hi` 在 `hi` 为 `Int` 最小值时也为空。开区间边界按完整 `Int` 域（`INT64_MIN..=INT64_MAX`）解释。
+    - 范围模式可出现在分支顶层、枚举负载、结构体字段、or-pattern 备选以及 `if let`/`while let`（脱糖后的 `match`）中；`..` 单独出现不是合法模式（只作为结构体模式的 rest 字段）。
+  - 结构体模式：`TypeName { x, y: pattern, .. }`。
+    - `TypeName` 必须是结构体类型名，或解析到同一结构体的类型别名；scrutinee 不是结构体时报 `struct pattern cannot match value of type ...`，名字不匹配时报 `struct pattern 'B' does not match struct 'A'`。没有 `::` 限定的 `Name { ... }` 被解析为结构体模式。
+    - 字段可写简写 `x`（绑定该字段，等价于 `x: x`）或 `x: pattern`（字段模式可任意嵌套：字面量、范围、or-pattern、枚举负载、嵌套结构体模式等）；字段书写顺序任意。
+    - `..` 忽略其余字段，必须位于字段列表最后（允许其后有一个尾逗号）；如 `Point { x, .. }`、`Point { .. }`。未写 `..` 时必须列出全部字段，否则报 `missing field 'y' in struct pattern for 'Point' (add '..' to ignore the remaining fields)`；未知字段报 `struct 'Point' has no field 'z'`；重复字段报 `duplicate field 'x' in struct pattern for 'Point'`。
+    - 字段模式按结构体声明顺序检查，绑定只读、作用域与普通模式相同；泛型结构体按实例化后的字段类型检查；空结构体写 `Empty {}`；带 `..` 的模式中未列出的字段等价于 `_`。
+    - 结构体模式可嵌套在枚举负载、结构体字段、or-pattern 备选以及 `if let`/`while let` 中。
   - `Enum::Variant` 或 `Enum::Variant(p1, p2, ...)`，可嵌套；
   - or-pattern：`p1 | p2 | ...`，可用于分支顶层（`0 | 1 => ...`）和枚举参数内部（`Option::Some(0 | 1)`、`Pair::P(0 | 1, 2 | 3)`）；备选按从左到右尝试，第一个匹配的备选生效。
   - 同一套模式语法也用于 `if let` 与 `while let`（见 5.2、5.3）；它们没有 guard，且隐式带一个 `_` 通配分支（`else`/`break`）。
 - 枚举变体模式必须写全 `Enum::Variant`。
-- or-pattern 的备选目前不允许包含变量绑定（`_` 通配符和字面量可以）；否则报错 `or-pattern bindings are not supported yet; use separate arms or a guard`。需要绑定变量时请拆成多个分支或使用守卫。不支持前导 `|` 或模式分组括号；备选本身只能是模式原子（字面量、通配符或枚举模式；绑定被本规则禁止）。
+- or-pattern 的备选目前不允许包含变量绑定（`_` 通配符、字面量、范围模式可以；结构体模式作为备选时其字段（包括简写字段与嵌套子模式）也不得包含任何绑定，例如 `Point { x: a, y: _ } | Point { x: _, y: 0 }` 会被拒绝）；否则报错 `or-pattern bindings are not supported yet; use separate arms or a guard`。需要绑定变量时请拆成多个分支或使用守卫。不支持前导 `|` 或模式分组括号；备选本身只能是模式原子（字面量、范围模式、通配符、结构体模式或枚举模式；绑定被本规则禁止）。
 - 守卫：`pattern if guard => body`，`guard` 必须是 `Bool`（或 `Never`）类型的表达式（否则类型错误）。
   - 守卫只在 `pattern` 匹配成功后才求值；守卫为 `false` 时继续尝试后面的分支（不执行该分支 body，模式绑定不会泄漏到后续分支）；为 `true` 时才执行 body。守卫表达式可以产生副作用或 panic，且对一次成功的模式匹配只求值一次（or-pattern 的多个备选匹配成功后也只求值一次）。
   - 该分支模式绑定的变量在守卫和 body 中都可见；绑定只在当前分支作用域内有效，不会遮蔽后续分支或 `match` 之外的变量。
   - 守卫不影响穷尽性：带守卫的分支不计入穷尽性检查，未带守卫的分支仍必须覆盖所有情况。例如 `match x { _ if true => 1 }` 报 non-exhaustive；`match b { true if c => 1, false => 2 }`（`b: Bool`）也报 non-exhaustive，因为 `true` 分支带守卫。
-- 穷尽性由模式矩阵算法检查；通配符/绑定覆盖剩余情况；or-pattern 展开为多个备选参与检查（例如 Bool 上 `true | false` 穷尽，`Option<Bool>` 上 `Option::Some(true | false)` + `Option::None` 穷尽；嵌套在枚举参数中的 or-pattern 同样参与）。
-- 不可达分支诊断：不带守卫的通配符/绑定（包括由通配符/绑定组成的 or-pattern，如 `_ | 1`）之后的分支不可达，报错；带守卫的通配符分支（`_ if c`）不会使后续分支不可达，因为守卫可能为 `false`。当前不检查重复字面量或重复 or-pattern 备选造成的不可达。
-- 不支持范围模式、结构体模式。
+- 穷尽性由模式矩阵算法检查（`sema.cpp` 的 `patternsCover`），并对范围模式与结构体模式做了扩展：
+  - 通配符/绑定覆盖剩余情况；or-pattern 展开为多个备选参与检查（例如 Bool 上 `true | false` 穷尽，`Option<Bool>` 上 `Option::Some(true | false)` + `Option::None` 穷尽；嵌套在枚举参数中的 or-pattern 同样参与）。
+  - `Int` 列按有符号 64 位域做精确区间划分：字面量视为单点，`lo..hi` 为 `[lo, hi-1]`、`lo..=hi` 为 `[lo, hi]`、`..hi` 为 `< hi`、`..=hi` 为 `<= hi`、`lo..` 为 `>= lo`。仅当每个取值都被未带守卫的分支覆盖（存在后续结构体/枚举字段时，要求该取值下剩余列也被覆盖）才通过。因此 `..0 => ..., 0.. => ...`、`..=9 => ..., 10.. => ...`、`0..=9 => ..., 10..=19 => ..., _ => ...` 都穷尽（前两者不需要 `_`）；`0..=9 => ...` 或 `0..=9 => ..., 10..=19 => ...` 单独出现报 non-exhaustive（负数以及 `>= 20` 未覆盖）；`..=9223372036854775807 => ...` 覆盖整个 `Int` 域，因而无需 `_`。
+  - 结构体列按乘积类型展开为每个字段一列（声明顺序；由 `..` 省略的字段是通配符）：所有字段都不可反驳的结构体模式（如 `Point { x, y }`、`Point { x, y: _ }`、`Point { .. }`）等价于通配符；含可反驳字段的结构体模式必须与其他分支/通配符一起覆盖所有情况。例如 `Point { x: 0, y } => ..., Point { x: _, y } => ...` 穷尽；只用 `Point { x: 0, y } => ...` 报 non-exhaustive；嵌套结构体/枚举字段、结构体中的范围字段与 or-pattern 同样按列展开（如 `Point { x: 1.., y: 1.. }`、`Point { x: ..0, y: 0 }` 等 9 个分支覆盖 `{x<0,x=0,x>0} × {y<0,y=0,y>0}` 时无需通配符）。
+  - 带守卫的分支不计入穷尽性（规则与之前一致）：例如 `..=9 if cond => ..., 10.. => ...` 仍报 non-exhaustive。
+  - 枚举负载中嵌套结构体/范围模式在对应变体分支展开后按上述规则继续检查（如 `Option::Some(..0)`、`Option::Some(0..=9)`、`Option::Some(10..)`、`Option::None` 穷尽）。矩阵/区间划分受有界预算保护，超限报 `match patterns are too complex to check exhaustiveness`。
+- 不可达分支诊断：不带守卫的通配符/绑定（包括由通配符/绑定组成的 or-pattern，如 `_ | 1`）以及所有字段都不可反驳的结构体模式（如 `Point { x, y }`、`Point { x, y: _ }`、`Point { .. }`，以及包含它们的 or-pattern）之后的分支不可达，报错；带守卫的通配符/结构体模式分支（`_ if c`、`Point { .. } if c`）不会使后续分支不可达，因为守卫可能为 `false`。范围模式即使覆盖整个 `Int` 域（如 `..=9223372036854775807`）当前也不作为 catch-all 触发后续分支的不可达诊断（保守，不影响穷尽性）。当前仍不检查重复字面量、重复/重叠范围或重复结构体模式造成的不可达（例如 `0..=9 => ..., 5..=15 => ..., _ => ...` 可通过，按分支顺序优先匹配）。
 - `match` 是表达式；分支体是表达式，可以是块。
 
 ### 5.5 lambda
@@ -564,7 +579,7 @@ match value {
 
 ## 12. 运行时与平台
 
-- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 d MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；Map/Json/IO/网络/线程/FFI/test/自定义比较器仍为清晰 `x64 backend:` 不支持诊断；range/struct 模式为语言层尚未实现；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）仅有独立映像写入器基础，尚未接入后端。
+- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 d MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；Map/Json/IO/网络/线程/FFI/test/自定义比较器仍为清晰 `x64 backend:` 不支持诊断；范围模式与结构体模式在 ARM64 已实现，x64 后端尚未代码生成并给出明确 `x64 backend:` 不支持诊断；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）仅有独立映像写入器基础，尚未接入后端。
 - **唯一后端族：自研原生后端**（ARM64 完整；x86-64 Linux 阶段三 d MVP，经 `--target=x86_64-linux` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
 - 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。覆盖完整核心语言（含 trait 默认方法）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
@@ -578,10 +593,10 @@ match value {
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
 
 - 类型系统/语言：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型/Box、迭代器协议；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。
 - 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
-- 平台：x86-64 Linux 原生后端补齐剩余运行时（Map/Json、IO/时间/进程/网络/线程/FFI/test、自定义比较器；range/struct 模式属语言层未实现）并在真实 x86-64 主机实机验证；x86-64 Windows PE64（接入后端/ABI/运行时并实机验证）。
+- 平台：x86-64 Linux 原生后端补齐剩余运行时（Map/Json、IO/时间/进程/网络/线程/FFI/test、自定义比较器；范围/结构体模式代码生成尚未接入 x64 后端，当前给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证；x86-64 Windows PE64（接入后端/ABI/运行时并实机验证）。
 - 自举。

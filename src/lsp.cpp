@@ -960,7 +960,10 @@ struct RenameWalker {
         if (p->kind == Pattern::Kind::Binding) {
             bindName(p->name, p->loc);
         } else if (p->kind == Pattern::Kind::EnumVariant ||
-                   p->kind == Pattern::Kind::Or) {
+                   p->kind == Pattern::Kind::Or ||
+                   p->kind == Pattern::Kind::Struct) {
+            // Struct patterns are normalised by Sema so `args` holds one
+            // pattern per field; shorthand/id field bindings live there.
             for (auto& a : p->args) walkPattern(a);
         }
     }

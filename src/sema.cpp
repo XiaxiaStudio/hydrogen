@@ -1,6 +1,7 @@
 #include "sema.hpp"
 
 #include <functional>
+#include <limits>
 #include <set>
 
 // ---------------------------------------------------------------------------
@@ -2559,16 +2560,31 @@ static bool patternContainsBinding(const PatternPtr& p) {
     for (auto& a : p->args) {
         if (patternContainsBinding(a)) return true;
     }
+    // Struct patterns keep their parsed fields separately until Sema
+    // normalises them into `args`; inspect both so or-patterns reject bindings
+    // inside struct alternatives before the alternative is checked.
+    for (auto& f : p->struct_fields) {
+        if (patternContainsBinding(f.second)) return true;
+    }
     return false;
 }
 
 // True if the pattern matches every possible value of its type. This is
 // intentionally conservative (only wildcard/binding and or-patterns made of
-// catch-all alternatives); it drives the unreachable-arm diagnostic, not
-// exhaustiveness (which uses the pattern matrix below).
+// catch-all alternatives, plus struct patterns whose every field is
+// irrefutable); it drives the unreachable-arm diagnostic, not exhaustiveness
+// (which uses the pattern matrix below).
 static bool patternIsCatchAll(const PatternPtr& p) {
     if (!p) return false;
     if (p->kind == Pattern::Kind::Wildcard || p->kind == Pattern::Kind::Binding) {
+        return true;
+    }
+    if (p->kind == Pattern::Kind::Struct) {
+        // Sema fills `args` with one pattern per struct field (omitted fields
+        // become wildcards), so the field checks are complete.
+        for (auto& a : p->args) {
+            if (!patternIsCatchAll(a)) return false;
+        }
         return true;
     }
     if (p->kind == Pattern::Kind::Or) {
@@ -2577,6 +2593,22 @@ static bool patternIsCatchAll(const PatternPtr& p) {
         }
     }
     return false;
+}
+
+// Field types of a struct type with its type arguments substituted, in
+// declaration order (mirrors NativeCodegen::structFieldTypes).
+static std::vector<TypePtr> patternStructFieldTypes(const TypePtr& st) {
+    std::vector<TypePtr> out;
+    if (!st || st->kind != TypeKind::Struct || !st->sdef) return out;
+    StructDecl* sd = st->sdef;
+    std::unordered_map<long long, TypePtr> subst;
+    for (int i = 0; i < sd->type_param_count && i < static_cast<int>(st->args.size()); ++i) {
+        subst[typeParamKey(sd->owner_id, i)] = st->args[i];
+    }
+    for (auto& ft : sd->resolved_field_types) {
+        out.push_back(pruneType(substituteType(ft, subst)));
+    }
+    return out;
 }
 
 void Sema::checkPattern(const PatternPtr& p, const TypePtr& scrutinee,
@@ -2614,6 +2646,101 @@ void Sema::checkPattern(const PatternPtr& p, const TypePtr& scrutinee,
                 fail(p->loc, "string pattern cannot match value of type " + typeToString(st));
             }
             return;
+        case Pattern::Kind::IntRange: {
+            if (!p->range_lo_is_int || !p->range_hi_is_int) {
+                fail(p->loc, "range pattern bounds must be integer literals");
+            }
+            if (st->kind != TypeKind::Int) {
+                fail(p->loc, "range pattern cannot match value of type " + typeToString(st));
+            }
+            // Bounds are parsed as integer literals; reject reversed/empty
+            // ranges. `..=hi` is inclusive on both sides, `lo..` / `..hi` leave
+            // one side of the Int domain open.
+            if (p->range_has_lo && p->range_has_hi) {
+                bool bad = p->range_inclusive ? (p->range_lo > p->range_hi)
+                                              : (p->range_lo >= p->range_hi);
+                if (bad) {
+                    fail(p->loc, "range pattern has reversed or empty bounds");
+                }
+            } else if (!p->range_has_lo && p->range_has_hi && !p->range_inclusive &&
+                       p->range_hi == std::numeric_limits<int64_t>::min()) {
+                fail(p->loc, "range pattern has reversed or empty bounds");
+            }
+            return;
+        }
+        case Pattern::Kind::Struct: {
+            if (st->kind != TypeKind::Struct || !st->sdef) {
+                fail(p->loc, "struct pattern cannot match value of type " + typeToString(st));
+            }
+            StructDecl* sd = st->sdef;
+            bool nameOk = p->name == sd->name;
+            if (!nameOk && alias_decls_.count(p->name)) {
+                TypePtr at = pruneType(resolveAlias(p->name, p->loc));
+                if (at->kind == TypeKind::Struct && at->sdef == sd) nameOk = true;
+            }
+            if (!nameOk) {
+                fail(p->loc, "struct pattern '" + p->name + "' does not match struct '" +
+                                 sd->name + "'");
+            }
+            std::vector<TypePtr> fieldTypes = patternStructFieldTypes(st);
+            if (fieldTypes.size() != sd->fields.size()) {
+                fail(p->loc, "internal error: struct pattern field count mismatch");
+            }
+            // Validate field names before touching scopes so unknown/duplicate
+            // fields are reported before any binding side effects.
+            std::vector<int> fieldIndex(p->struct_fields.size(), -1);
+            std::vector<bool> seen(sd->fields.size(), false);
+            for (size_t i = 0; i < p->struct_fields.size(); ++i) {
+                const std::string& fname = p->struct_fields[i].first;
+                int idx = -1;
+                for (size_t j = 0; j < sd->fields.size(); ++j) {
+                    if (sd->fields[j].name == fname) {
+                        idx = static_cast<int>(j);
+                        break;
+                    }
+                }
+                if (idx < 0) {
+                    fail(p->struct_fields[i].second ? p->struct_fields[i].second->loc : p->loc,
+                         "struct '" + sd->name + "' has no field '" + fname + "'");
+                }
+                if (seen[idx]) {
+                    fail(p->struct_fields[i].second ? p->struct_fields[i].second->loc : p->loc,
+                         "duplicate field '" + fname + "' in struct pattern for '" + sd->name +
+                             "'");
+                }
+                seen[idx] = true;
+                fieldIndex[i] = idx;
+            }
+            if (!p->has_rest) {
+                for (size_t j = 0; j < sd->fields.size(); ++j) {
+                    if (!seen[j]) {
+                        fail(p->loc, "missing field '" + sd->fields[j].name +
+                                         "' in struct pattern for '" + sd->name +
+                                         "' (add '..' to ignore the remaining fields)");
+                    }
+                }
+            }
+            // Fill `args` in declaration order; omitted fields (only possible
+            // with `..`) are wildcards. Codegen and the pattern matrix rely on
+            // this alignment.
+            p->args.assign(sd->fields.size(), nullptr);
+            for (size_t i = 0; i < p->struct_fields.size(); ++i) {
+                p->args[fieldIndex[i]] = p->struct_fields[i].second;
+            }
+            for (size_t j = 0; j < p->args.size(); ++j) {
+                if (!p->args[j]) {
+                    auto w = std::make_shared<Pattern>();
+                    w->kind = Pattern::Kind::Wildcard;
+                    w->loc = p->loc;
+                    w->type = fieldTypes[j];
+                    p->args[j] = w;
+                }
+            }
+            for (size_t j = 0; j < p->args.size(); ++j) {
+                checkPattern(p->args[j], fieldTypes[j], bindingNames);
+            }
+            return;
+        }
         case Pattern::Kind::Or: {
             if (p->args.size() < 2) {
                 fail(p->loc, "or-pattern must have at least two alternatives");
@@ -2858,8 +2985,103 @@ bool Sema::patternsCover(const std::vector<TypePtr>& types,
         return true;
     }
 
-    // Int, String, Unit, structs, arrays, maps, functions and type parameters:
-    // only irrefutable patterns contribute to exhaustiveness.
+    if (t->kind == TypeKind::Int) {
+        // Partition the signed Int domain into atomic intervals at every
+        // pattern boundary (a literal's value and value+1, a range's low bound
+        // and high bound+1). Membership in every literal/range/wildcard
+        // pattern is constant inside each interval, so one representative
+        // value per interval decides whether the remaining columns are
+        // covered for that whole interval. This is exact for Int columns.
+        const int64_t kMin = std::numeric_limits<int64_t>::min();
+        const int64_t kMax = std::numeric_limits<int64_t>::max();
+        std::vector<int64_t> starts;
+        starts.push_back(kMin);
+        for (auto& row : flatRows) {
+            if (row.empty() || !row[0]) continue;
+            const PatternPtr& p = row[0];
+            if (p->kind == Pattern::Kind::IntLit) {
+                starts.push_back(p->int_value);
+                if (p->int_value != kMax) starts.push_back(p->int_value + 1);
+            } else if (p->kind == Pattern::Kind::IntRange) {
+                if (p->range_has_lo) starts.push_back(p->range_lo);
+                if (p->range_has_hi) {
+                    int64_t end = p->range_inclusive ? p->range_hi : p->range_hi - 1;
+                    if (end != kMax) starts.push_back(end + 1);
+                }
+            }
+        }
+        std::sort(starts.begin(), starts.end());
+        starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+        for (int64_t rep : starts) {
+            std::vector<TypePtr> newTypes(types.begin() + 1, types.end());
+            std::vector<std::vector<PatternPtr>> newRows;
+            for (auto& row : flatRows) {
+                if (row.empty() || !row[0]) continue;
+                const PatternPtr& p = row[0];
+                bool matches = false;
+                switch (p->kind) {
+                    case Pattern::Kind::Wildcard:
+                    case Pattern::Kind::Binding:
+                        matches = true;
+                        break;
+                    case Pattern::Kind::IntLit:
+                        matches = p->int_value == rep;
+                        break;
+                    case Pattern::Kind::IntRange:
+                        matches = true;
+                        if (p->range_has_lo && rep < p->range_lo) matches = false;
+                        if (matches && p->range_has_hi) {
+                            matches = p->range_inclusive ? (rep <= p->range_hi)
+                                                         : (rep < p->range_hi);
+                        }
+                        break;
+                    default:
+                        matches = false;
+                        break;
+                }
+                if (!matches) continue;
+                newRows.emplace_back(row.begin() + 1, row.end());
+            }
+            if (!patternsCover(newTypes, newRows, loc, budget)) return false;
+        }
+        return true;
+    }
+
+    if (t->kind == TypeKind::Struct && t->sdef) {
+        // Struct patterns are product patterns: treat each field as a matrix
+        // column (declaration order) and recurse on the field patterns.
+        // Omitted fields were already filled with wildcards by Sema.
+        StructDecl* sd = t->sdef;
+        std::vector<TypePtr> fieldTypes = patternStructFieldTypes(t);
+        size_t n = fieldTypes.size();
+        std::vector<TypePtr> newTypes = fieldTypes;
+        for (size_t i = 1; i < types.size(); ++i) newTypes.push_back(types[i]);
+        std::vector<std::vector<PatternPtr>> newRows;
+        for (auto& row : flatRows) {
+            if (row.empty() || !row[0]) continue;
+            const PatternPtr& p = row[0];
+            std::vector<PatternPtr> r;
+            if (p->kind == Pattern::Kind::Wildcard || p->kind == Pattern::Kind::Binding) {
+                for (size_t j = 0; j < n; ++j) {
+                    auto w = std::make_shared<Pattern>();
+                    w->kind = Pattern::Kind::Wildcard;
+                    w->type = fieldTypes[j];
+                    r.push_back(w);
+                }
+            } else if (p->kind == Pattern::Kind::Struct) {
+                if (p->args.size() != n || n != sd->fields.size()) return false;
+                r = p->args;
+            } else {
+                continue;
+            }
+            r.insert(r.end(), row.begin() + 1, row.end());
+            newRows.push_back(std::move(r));
+        }
+        return patternsCover(newTypes, newRows, loc, budget);
+    }
+
+    // String, Unit, arrays, maps, functions and type parameters: only
+    // irrefutable patterns contribute to exhaustiveness.
     std::vector<TypePtr> newTypes(types.begin() + 1, types.end());
     std::vector<std::vector<PatternPtr>> newRows;
     for (auto& row : flatRows) {

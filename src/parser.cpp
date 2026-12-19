@@ -1218,6 +1218,99 @@ PatternPtr Parser::parsePatternAtom() {
     const Token& tok = peek();
     auto p = std::make_shared<Pattern>();
     p->loc = tok.loc;
+    // Integer literal (optionally negated) at the current position.
+    auto startsIntLiteral = [this]() {
+        return check(TokKind::IntLit) ||
+               (check(TokKind::Minus) && peek(1).kind == TokKind::IntLit);
+    };
+    auto takeIntLiteral = [this]() {
+        bool negative = match(TokKind::Minus);
+        const Token& num = advance();
+        return negative ? -num.int_value : num.int_value;
+    };
+    // A range bound must be an integer literal. Other simple bound tokens are
+    // still consumed and flagged non-integer so Sema can report the dedicated
+    // "range pattern bounds must be integer literals" diagnostic; this keeps
+    // the source syntactically valid for the formatter and LSP.
+    auto startsBound = [this]() {
+        return check(TokKind::IntLit) || check(TokKind::Ident) ||
+               check(TokKind::StringLit) || check(TokKind::FloatLit) ||
+               check(TokKind::KwTrue) || check(TokKind::KwFalse) ||
+               (check(TokKind::Minus) && peek(1).kind == TokKind::IntLit);
+    };
+    auto takeBound = [&](int64_t& value, bool& isInt) {
+        if (startsIntLiteral()) {
+            value = takeIntLiteral();
+            isInt = true;
+            return;
+        }
+        isInt = false;
+        if (check(TokKind::Ident)) {
+            advance();
+            while (match(TokKind::ColonColon)) {
+                expectIdent("path segment after '::'");
+            }
+            return;
+        }
+        // String/bool/float literal used as a range bound: consume it; Sema
+        // reports the bounds diagnostic.
+        advance();
+    };
+    auto errorRangeBounds = [this]() {
+        errorHere("range pattern bounds must be integer literals");
+    };
+    // Tokens that may legitimately follow a pattern atom; used to tell an
+    // open-ended high range (`lo..`) from a malformed non-literal upper bound
+    // (`lo..name`).
+    auto atPatternEnd = [this]() {
+        switch (peek().kind) {
+            case TokKind::FatArrow:
+            case TokKind::KwIf:
+            case TokKind::Comma:
+            case TokKind::RParen:
+            case TokKind::Pipe:
+            case TokKind::RBrace:
+            case TokKind::Eq:
+                return true;
+            default:
+                return false;
+        }
+    };
+    // Parse the optional upper bound after '..' / '..='. Returns with
+    // `range_has_hi = false` for an open-ended `lo..`; a missing bound after
+    // `..=` is a syntax error.
+    auto finishUpperBound = [&](bool inclusive) {
+        if (startsBound()) {
+            p->range_has_hi = true;
+            takeBound(p->range_hi, p->range_hi_is_int);
+        } else {
+            if (inclusive) {
+                errorHere("expected an integer literal after '..=' in a range pattern");
+            }
+            if (!atPatternEnd()) errorRangeBounds();
+            p->range_has_hi = false;
+        }
+    };
+    // Open-ended low range: `..hi` / `..=hi`. A bare `..` is only meaningful
+    // as the rest pattern inside a struct pattern, which handles it directly.
+    if (tok.kind == TokKind::DotDot || tok.kind == TokKind::DotDotEq) {
+        bool inclusive = tok.kind == TokKind::DotDotEq;
+        advance();  // consume '..' / '..='
+        if (!startsBound()) {
+            if (inclusive) {
+                errorHere("expected an integer literal after '..=' in a range pattern");
+            }
+            if (atPatternEnd()) errorHere("expected pattern");
+            errorRangeBounds();
+        }
+        p->kind = Pattern::Kind::IntRange;
+        p->range_has_lo = false;
+        p->range_lo_is_int = true;
+        p->range_inclusive = inclusive;
+        p->range_has_hi = true;
+        takeBound(p->range_hi, p->range_hi_is_int);
+        return p;
+    }
     if (tok.kind == TokKind::Ident && tok.text == "_") {
         advance();
         p->kind = Pattern::Kind::Wildcard;
@@ -1225,25 +1318,52 @@ PatternPtr Parser::parsePatternAtom() {
     }
     if (tok.kind == TokKind::KwTrue || tok.kind == TokKind::KwFalse) {
         advance();
+        if (check(TokKind::DotDot) || check(TokKind::DotDotEq)) {
+            bool inclusive = check(TokKind::DotDotEq);
+            advance();
+            p->kind = Pattern::Kind::IntRange;
+            p->range_has_lo = true;
+            p->range_lo_is_int = false;
+            p->range_inclusive = inclusive;
+            p->range_has_hi = true;
+            finishUpperBound(inclusive);
+            return p;
+        }
         p->kind = Pattern::Kind::BoolLit;
         p->bool_value = tok.kind == TokKind::KwTrue;
         return p;
     }
-    if (tok.kind == TokKind::IntLit) {
-        advance();
+    if (startsIntLiteral()) {
+        int64_t lo = takeIntLiteral();
+        if (check(TokKind::DotDot) || check(TokKind::DotDotEq)) {
+            bool inclusive = check(TokKind::DotDotEq);
+            advance();
+            p->kind = Pattern::Kind::IntRange;
+            p->range_has_lo = true;
+            p->range_lo_is_int = true;
+            p->range_lo = lo;
+            p->range_inclusive = inclusive;
+            p->range_has_hi = true;
+            finishUpperBound(inclusive);
+            return p;
+        }
         p->kind = Pattern::Kind::IntLit;
-        p->int_value = tok.int_value;
-        return p;
-    }
-    if (tok.kind == TokKind::Minus && peek(1).kind == TokKind::IntLit) {
-        advance();
-        const Token& num = advance();
-        p->kind = Pattern::Kind::IntLit;
-        p->int_value = -num.int_value;
+        p->int_value = lo;
         return p;
     }
     if (tok.kind == TokKind::StringLit) {
         advance();
+        if (check(TokKind::DotDot) || check(TokKind::DotDotEq)) {
+            bool inclusive = check(TokKind::DotDotEq);
+            advance();
+            p->kind = Pattern::Kind::IntRange;
+            p->range_has_lo = true;
+            p->range_lo_is_int = false;
+            p->range_inclusive = inclusive;
+            p->range_has_hi = true;
+            finishUpperBound(inclusive);
+            return p;
+        }
         p->kind = Pattern::Kind::StringLit;
         p->str_value = tok.text;
         return p;
@@ -1255,6 +1375,60 @@ PatternPtr Parser::parsePatternAtom() {
         }
         p->path = path;
         p->name = path;
+        // Struct pattern: a plain (unqualified) type name followed by `{`.
+        // `Enum::Variant` paths and parenthesized variants never take braces.
+        if (path.find("::") == std::string::npos && check(TokKind::LBrace)) {
+            advance();  // '{'
+            p->kind = Pattern::Kind::Struct;
+            while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
+                if (check(TokKind::DotDot)) {
+                    advance();
+                    p->has_rest = true;
+                    match(TokKind::Comma);  // optional trailing comma after '..'
+                    if (!check(TokKind::RBrace)) {
+                        errorHere("rest pattern '..' must be the last field in a struct pattern");
+                    }
+                    break;
+                }
+                if (check(TokKind::DotDotEq)) {
+                    errorHere("expected a struct field name before '..='; write 'field: ..=hi'");
+                }
+                const Token& fname = expectIdent("struct field name");
+                if (fname.text == "_") {
+                    error(fname, "struct pattern fields need a name; use 'field: _'");
+                }
+                PatternPtr sub;
+                if (match(TokKind::Colon)) {
+                    sub = parsePattern();
+                } else {
+                    sub = std::make_shared<Pattern>();
+                    sub->kind = Pattern::Kind::Binding;
+                    sub->name = fname.text;
+                    sub->loc = fname.loc;
+                }
+                p->struct_fields.push_back({fname.text, sub});
+                if (match(TokKind::Comma)) {
+                    if (check(TokKind::RBrace)) break;
+                    continue;
+                }
+                break;
+            }
+            expect(TokKind::RBrace, "'}' after struct pattern fields");
+            return p;
+        }
+        // Identifier as a range low bound: parsed as a non-integer range so
+        // Sema reports the bounds diagnostic instead of a syntax error.
+        if (check(TokKind::DotDot) || check(TokKind::DotDotEq)) {
+            bool inclusive = check(TokKind::DotDotEq);
+            advance();
+            p->kind = Pattern::Kind::IntRange;
+            p->range_has_lo = true;
+            p->range_lo_is_int = false;
+            p->range_inclusive = inclusive;
+            p->range_has_hi = true;
+            finishUpperBound(inclusive);
+            return p;
+        }
         if (match(TokKind::LParen)) {
             p->has_parens = true;
             if (!check(TokKind::RParen)) {
@@ -1272,6 +1446,7 @@ PatternPtr Parser::parsePatternAtom() {
         bool qualified = path.find("::") != std::string::npos;
         if (qualified || p->has_parens) p->kind = Pattern::Kind::EnumVariant;
         else p->kind = Pattern::Kind::Binding;
+        if (check(TokKind::DotDot) || check(TokKind::DotDotEq)) errorRangeBounds();
         return p;
     }
     errorHere("expected pattern");

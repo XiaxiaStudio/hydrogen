@@ -40,3 +40,16 @@ fn whilelet_demo(xs: Array<Int>) -> Int {
 fn get_opt(xs: Array<Int>, i: Int) -> Option<Int> {
     if i < xs.len() { Option::Some(xs[i]) } else { Option::None }
 }
+struct Point { x: Int, y: Int }
+fn pattern_demo(n: Int, p: Point) -> Int {
+    let a = match n {
+        0..=9 => p.x,
+            -5.. -1 => p.y,
+        _ => 0,
+    }
+    let b = match p {
+        Point { x: 0..=9, y } => y,
+        Point { x: _,.. } => 0,
+    }
+    a + b
+}

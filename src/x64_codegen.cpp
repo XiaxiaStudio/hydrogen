@@ -2051,6 +2051,10 @@ struct X64Codegen::Impl {
                 a_.bind(okLabel);
                 return;
             }
+            case Pattern::Kind::IntRange:
+                unsupported(p->loc, "range patterns are not supported by the x64 backend yet");
+            case Pattern::Kind::Struct:
+                unsupported(p->loc, "struct patterns are not supported by the x64 backend yet");
             case Pattern::Kind::IntLit: {
                 a_.mov(RAX, slotMem(valSlot));
                 a_.movImm(R11, static_cast<uint64_t>(p->int_value));

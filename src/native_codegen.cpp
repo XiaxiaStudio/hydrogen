@@ -4565,6 +4565,22 @@ void NativeCodegen::emitPatternMatch(const PatternPtr& p, const TypePtr& valTIn,
             asm_.bl("h_rt_str_eq");
             asm_.cbz(X0, failLabel);
             return;
+        case Pattern::Kind::IntRange: {
+            // Signed comparisons over the 64-bit Int domain: the value must be
+            // >= lo (when bounded) and < hi / <= hi (when bounded).
+            ldLocal(X0, valSlot);
+            if (p->range_has_lo) {
+                asm_.movImm(X1, static_cast<uint64_t>(p->range_lo));
+                asm_.cmp(X0, X1);
+                asm_.bcond(LT, failLabel);
+            }
+            if (p->range_has_hi) {
+                asm_.movImm(X1, static_cast<uint64_t>(p->range_hi));
+                asm_.cmp(X0, X1);
+                asm_.bcond(p->range_inclusive ? GT : GE, failLabel);
+            }
+            return;
+        }
         case Pattern::Kind::Or: {
             // Alternatives are tried left-to-right; the first matching
             // alternative wins. Or-patterns cannot bind (checked by Sema), so
@@ -4602,6 +4618,28 @@ void NativeCodegen::emitPatternMatch(const PatternPtr& p, const TypePtr& valTIn,
                 stLocal(X0, subSlot);
                 TypePtr subT = i < pts.size() ? pts[i] : nullptr;
                 emitPatternMatch(p->args[i], subT, subSlot, failLabel, bindings);
+            }
+            return;
+        }
+        case Pattern::Kind::Struct: {
+            TypePtr st = concrete(p->type);
+            if (!st || st->kind != TypeKind::Struct || !st->sdef) {
+                unsupported(p->loc, "internal error: struct pattern without struct type");
+            }
+            auto fields = structFieldTypes(st);
+            if (p->args.size() != fields.size()) {
+                unsupported(p->loc, "internal error: struct pattern field count mismatch");
+            }
+            // The scrutinee slot holds a pointer to the struct value; field i
+            // lives at byte offset i*8. Extract the field into a fresh frame
+            // slot (raw 64-bit bits, same representation as enum payloads) and
+            // match the nested pattern against it.
+            for (size_t i = 0; i < p->args.size(); ++i) {
+                int subSlot = allocSlot();
+                ldLocal(X1, valSlot);
+                asm_.ldr(X0, X1, static_cast<uint32_t>(i * 8));
+                stLocal(X0, subSlot);
+                emitPatternMatch(p->args[i], fields[i], subSlot, failLabel, bindings);
             }
             return;
         }
