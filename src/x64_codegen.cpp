@@ -129,8 +129,13 @@ struct X64Codegen::Impl {
     // user function labels ("h_fn_*") or runtime labels ("h_rt_*").
     std::unordered_map<std::string, std::string> cloneLabels_;
     std::unordered_map<std::string, std::string> eqLabels_;
+    std::unordered_map<std::string, std::string> strLabels_;
+    std::unordered_map<std::string, std::string> cmpLabels_;
     std::vector<std::pair<std::string, TypePtr>> cloneQueue_;
     std::vector<std::pair<std::string, TypePtr>> eqQueue_;
+    std::vector<std::pair<std::string, TypePtr>> strQueue_;
+    std::vector<std::pair<std::string, TypePtr>> cmpQueue_;
+    std::unordered_map<std::string, std::string> constGlobals_;
     int nextHelperId_ = 0;
 
     struct VarLoc {
@@ -357,6 +362,30 @@ struct X64Codegen::Impl {
         return label;
     }
 
+    std::string ensureStrHelper(const TypePtr& tIn) {
+        TypePtr t = concrete(tIn);
+        if (!t) return "";
+        std::string key = typeKey(t);
+        auto it = strLabels_.find(key);
+        if (it != strLabels_.end()) return it->second;
+        std::string label = "h_str_T" + std::to_string(nextHelperId_++);
+        strLabels_[key] = label;
+        strQueue_.emplace_back(label, t);
+        return label;
+    }
+
+    std::string ensureCmpHelper(const TypePtr& tIn) {
+        TypePtr t = concrete(tIn);
+        if (!t) return "";
+        std::string key = typeKey(t);
+        auto it = cmpLabels_.find(key);
+        if (it != cmpLabels_.end()) return it->second;
+        std::string label = "h_cmp_T" + std::to_string(nextHelperId_++);
+        cmpLabels_[key] = label;
+        cmpQueue_.emplace_back(label, t);
+        return label;
+    }
+
     // Replace the aggregate value currently in RAX with a deep copy.
     void maybeCloneValue(const TypePtr& tIn) {
         TypePtr t = concrete(tIn);
@@ -521,9 +550,41 @@ struct X64Codegen::Impl {
             a_.mulsd(XMM1, XMM0);
         } else if (op == "/") {
             a_.divsd(XMM1, XMM0);
+        } else if (op == "%") {
+            // IEEE fmod (exact, bit-level runtime helper).
+            a_.movqFromXmm(RDI, XMM1);
+            a_.movqFromXmm(RSI, XMM0);
+            a_.call("h_rt_fmod");
+            a_.movqToXmm(XMM0, RAX);
+            return;
         } else {
             unsupported(loc, "Float operator '" + op + "' is not supported by the x64 backend yet");
         }
+        a_.movsd(XMM0, XMM1);
+    }
+
+    // XMM0 = round-half-away-from-zero(x) (matches ARM64 frinta / round()).
+    void emitFloatRound() {
+        std::string done = newLabel("fround_done");
+        a_.movsd(XMM1, XMM0);
+        a_.roundsd(XMM1, XMM1, RoundMode::Trunc);  // t = trunc(x)
+        a_.movsd(XMM2, XMM0);
+        a_.subsd(XMM2, XMM1);  // f = x - t
+        a_.movImm(R11, 0x7FFFFFFFFFFFFFFFULL);
+        a_.movqToXmm(XMM3, R11);
+        a_.andpd(XMM2, XMM3);  // |f|
+        a_.movImm(R11, 0x3FE0000000000000ULL);
+        a_.movqToXmm(XMM3, R11);  // 0.5
+        a_.ucomisd(XMM2, XMM3);
+        a_.jcc(B, done);  // |f| < 0.5 or unordered (NaN)
+        a_.movqFromXmm(RAX, XMM0);
+        a_.movImm(R8, 0x8000000000000000ULL);
+        a_.and_(RAX, R8);
+        a_.movImm(R8, 0x3FF0000000000000ULL);
+        a_.or_(RAX, R8);
+        a_.movqToXmm(XMM3, RAX);  // copysign(1.0, x)
+        a_.addsd(XMM1, XMM3);
+        a_.bind(done);
         a_.movsd(XMM0, XMM1);
     }
 
@@ -629,8 +690,46 @@ struct X64Codegen::Impl {
                 a_.movqToXmm(XMM0, R11);
                 return;
             }
-            case RefKind::Const:
-                unsupported(e->loc, "constants are not supported by the x64 backend yet ('" + name + "')");
+            case RefKind::Const: {
+                auto it = sem_.consts.find(name);
+                if (it == sem_.consts.end()) {
+                    unsupported(e->loc, "internal error: unknown constant '" + name + "'");
+                }
+                ConstDecl* c = it->second;
+                TypePtr ct = concrete(c->resolved_type);
+                requireValueType(ct, e->loc, "constant '" + name + "'");
+                std::string gname;
+                auto git = constGlobals_.find(name);
+                if (git == constGlobals_.end()) {
+                    gname = "h_const_" + name;
+                    a_.addGlobal(gname, 0);
+                    constGlobals_[name] = gname;
+                } else {
+                    gname = git->second;
+                }
+                // Lazy one-time initialization: the global holds a pointer to
+                // an 8-byte heap cell once evaluated (matches ARM64).
+                std::string have = newLabel("const_have");
+                a_.movSymbol(R8, gname);
+                a_.test(R8, R8);
+                a_.jcc(NE, have);
+                evalExpr(c->value);
+                if (ct && ct->kind == TypeKind::Unit) a_.movImm(RAX, 0);
+                int tmpSlot = allocSlot();
+                storeResult(tmpSlot, ct);
+                a_.movImm(RDI, 8);
+                a_.call("h_rt_alloc");
+                a_.mov(R8, slotMem(tmpSlot));
+                a_.mov(Mem::at(RAX, 0), R8);
+                a_.movSymbolStore(gname, RAX);
+                a_.bind(have);
+                a_.movSymbol(R8, gname);
+                a_.mov(RAX, Mem::at(R8, 0));
+                if (isFloatType(ct)) {
+                    a_.movqToXmm(XMM0, RAX);
+                }
+                return;
+            }
             case RefKind::Function:
             case RefKind::BuiltinFunc:
                 unsupported(e->loc, "using function '" + name +
@@ -851,7 +950,7 @@ struct X64Codegen::Impl {
             return;
         }
         if (lt->kind == TypeKind::Float && rt->kind == TypeKind::Float) {
-            if (op == "+" || op == "-" || op == "*" || op == "/") {
+            if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
                 evalExpr(e->a);
                 int slot = allocSlot();
                 a_.movqFromXmm(R11, XMM0);
@@ -1885,10 +1984,82 @@ struct X64Codegen::Impl {
                                                                     : "h_rt_str_ends_with"));
                 return;
             }
+            if (name == "split") {
+                need(1);
+                evalExpr(e->a);
+                int strSlot = allocSlot();
+                a_.mov(slotMem(strSlot), RAX);
+                evalExpr(e->args[0]);
+                a_.mov(RSI, RAX);
+                a_.mov(RDI, slotMem(strSlot));
+                a_.call("h_rt_str_split");
+                return;
+            }
+            if (name == "chars") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_str_chars");
+                return;
+            }
+            if (name == "replace") {
+                need(2);
+                evalExpr(e->a);
+                int strSlot = allocSlot();
+                a_.mov(slotMem(strSlot), RAX);
+                evalExpr(e->args[0]);
+                int fromSlot = allocSlot();
+                a_.mov(slotMem(fromSlot), RAX);
+                evalExpr(e->args[1]);
+                a_.mov(RDX, RAX);
+                a_.mov(RSI, slotMem(fromSlot));
+                a_.mov(RDI, slotMem(strSlot));
+                a_.call("h_rt_str_replace");
+                return;
+            }
+            if (name == "repeat") {
+                need(1);
+                evalExpr(e->a);
+                int strSlot = allocSlot();
+                a_.mov(slotMem(strSlot), RAX);
+                evalExpr(e->args[0]);
+                a_.mov(RSI, RAX);
+                a_.mov(RDI, slotMem(strSlot));
+                a_.call("h_rt_str_repeat");
+                return;
+            }
+            if (name == "parse_int") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_str_parse_int_opt");
+                return;
+            }
+            if (name == "parse_float") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_str_parse_float");
+                return;
+            }
             unsupported(e->loc, "String method '" + name + "' is not supported by the x64 backend yet");
         }
         if (rt->kind == TypeKind::Array) {
             TypePtr et = concrete(rt->args.empty() ? nullptr : rt->args[0]);
+            auto evalElemIntoSlot = [&](const ExprPtr& arg, int slot) {
+                requireValueType(et, arg ? arg->loc : e->loc, "array element");
+                evalExpr(arg);
+                maybeCloneValue(et);
+                if (isFloatType(et)) {
+                    a_.movqFromXmm(R11, XMM0);
+                    a_.mov(slotMem(slot), R11);
+                } else {
+                    if (!et || et->kind == TypeKind::Unit || et->kind == TypeKind::Never) {
+                        a_.movImm(RAX, 0);
+                    }
+                    a_.mov(slotMem(slot), RAX);
+                }
+            };
             if (name == "len") {
                 need(0);
                 evalExpr(e->a);
@@ -1935,6 +2106,405 @@ struct X64Codegen::Impl {
                 a_.movImm(RAX, 0);              // Unit result
                 return;
             }
+            if (name == "contains") {
+                need(1);
+                requireValueType(et, e->loc, "array element");
+                std::string eq = ensureEqHelper(et);
+                evalExpr(e->a);
+                int arrSlot = allocSlot();
+                a_.mov(slotMem(arrSlot), RAX);
+                int valSlot = allocSlot();
+                evalElemIntoSlot(e->args[0], valSlot);
+                int idxSlot = allocSlot();
+                a_.movImm(RAX, 0);
+                a_.mov(slotMem(idxSlot), RAX);
+                std::string loop = newLabel("contains_loop");
+                std::string found = newLabel("contains_found");
+                std::string done = newLabel("contains_done");
+                std::string out = newLabel("contains_out");
+                a_.bind(loop);
+                a_.mov(R9, slotMem(idxSlot));
+                a_.mov(R8, slotMem(arrSlot));
+                a_.mov(R10, Mem::at(R8, 0));
+                a_.cmp(R9, R10);
+                a_.jcc(AE, done);
+                a_.mov(RDI, Mem::indexed(R8, R9, 8, 16));
+                a_.mov(RSI, slotMem(valSlot));
+                a_.call(eq);
+                a_.test(RAX, RAX);
+                a_.jcc(NE, found);
+                a_.mov(R9, slotMem(idxSlot));
+                a_.inc(R9);
+                a_.mov(slotMem(idxSlot), R9);
+                a_.jmp(loop);
+                a_.bind(found);
+                a_.movImm(RAX, 1);
+                a_.jmp(out);
+                a_.bind(done);
+                a_.movImm(RAX, 0);
+                a_.bind(out);
+                return;
+            }
+            if (name == "first" || name == "last") {
+                need(0);
+                evalExpr(e->a);
+                int arrSlot = allocSlot();
+                a_.mov(slotMem(arrSlot), RAX);
+                std::string emptyL = newLabel("fl_empty");
+                std::string doneL = newLabel("fl_done");
+                a_.mov(R8, slotMem(arrSlot));
+                a_.mov(R9, Mem::at(R8, 0));
+                a_.test(R9, R9);
+                a_.jcc(E, emptyL);
+                if (name == "last") {
+                    a_.dec(R9);
+                } else {
+                    a_.movImm(R9, 0);
+                }
+                a_.mov(RAX, Mem::indexed(R8, R9, 8, 16));
+                maybeCloneValue(et);
+                if (!et || et->kind == TypeKind::Unit || et->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                // Element is loaded from memory as raw 8-byte bits (including
+                // Float bit patterns), so pass RAX directly; XMM0 is stale.
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_option_some");
+                a_.jmp(doneL);
+                a_.bind(emptyL);
+                a_.call("h_rt_option_none");
+                a_.bind(doneL);
+                return;
+            }
+            if (name == "pop") {
+                need(0);
+                evalExpr(e->a);
+                int arrSlot = allocSlot();
+                a_.mov(slotMem(arrSlot), RAX);
+                std::string emptyL = newLabel("pop_empty");
+                std::string doneL = newLabel("pop_done");
+                a_.mov(R8, slotMem(arrSlot));
+                a_.mov(R9, Mem::at(R8, 0));
+                a_.test(R9, R9);
+                a_.jcc(E, emptyL);
+                a_.dec(R9);
+                a_.mov(Mem::at(R8, 0), R9);
+                a_.mov(RAX, Mem::indexed(R8, R9, 8, 16));
+                maybeCloneValue(et);
+                if (!et || et->kind == TypeKind::Unit || et->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                // Raw element bits (including Float bit patterns) live in RAX.
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_option_some");
+                a_.jmp(doneL);
+                a_.bind(emptyL);
+                a_.call("h_rt_option_none");
+                a_.bind(doneL);
+                return;
+            }
+            if (name == "clear") {
+                need(0);
+                evalExpr(e->a);
+                a_.movImm(R8, 0);
+                a_.mov(Mem::at(RAX, 0), R8);
+                a_.movImm(RAX, 0);
+                return;
+            }
+            if (name == "reverse") {
+                need(0);
+                evalExpr(e->a);
+                int arrSlot = allocSlot();
+                a_.mov(slotMem(arrSlot), RAX);
+                int iSlot = allocSlot();
+                int jSlot = allocSlot();
+                a_.movImm(RAX, 0);
+                a_.mov(slotMem(iSlot), RAX);
+                a_.mov(R8, slotMem(arrSlot));
+                a_.mov(R9, Mem::at(R8, 0));
+                a_.dec(R9);
+                a_.mov(slotMem(jSlot), R9);
+                std::string loop = newLabel("rev_loop");
+                std::string done = newLabel("rev_done");
+                a_.bind(loop);
+                a_.mov(R9, slotMem(iSlot));
+                a_.mov(R10, slotMem(jSlot));
+                a_.cmp(R9, R10);
+                a_.jcc(GE, done);
+                a_.mov(R8, slotMem(arrSlot));
+                a_.lea(R11, Mem::at(R8, 16));
+                a_.lea(RAX, Mem::indexed(R11, R9, 8, 0));
+                a_.lea(RCX, Mem::indexed(R11, R10, 8, 0));
+                a_.mov(RDX, Mem::at(RAX, 0));
+                a_.mov(RSI, Mem::at(RCX, 0));
+                a_.mov(Mem::at(RAX, 0), RSI);
+                a_.mov(Mem::at(RCX, 0), RDX);
+                a_.mov(R9, slotMem(iSlot));
+                a_.inc(R9);
+                a_.mov(slotMem(iSlot), R9);
+                a_.mov(R10, slotMem(jSlot));
+                a_.dec(R10);
+                a_.mov(slotMem(jSlot), R10);
+                a_.jmp(loop);
+                a_.bind(done);
+                a_.movImm(RAX, 0);
+                return;
+            }
+            if (name == "slice") {
+                need(2);
+                evalExpr(e->a);
+                int arrSlot = allocSlot();
+                a_.mov(slotMem(arrSlot), RAX);
+                evalExpr(e->args[0]);
+                int startSlot = allocSlot();
+                a_.mov(slotMem(startSlot), RAX);
+                evalExpr(e->args[1]);
+                int endSlot = allocSlot();
+                a_.mov(slotMem(endSlot), RAX);
+                std::string sOk = newLabel("aslice_sok");
+                std::string eOk = newLabel("aslice_eok");
+                std::string eMax = newLabel("aslice_emax");
+                std::string sClamp = newLabel("aslice_sclamp");
+                a_.mov(R8, slotMem(startSlot));
+                a_.test(R8, R8);
+                a_.jcc(NS, sOk);
+                a_.movImm(R8, 0);
+                a_.mov(slotMem(startSlot), R8);
+                a_.bind(sOk);
+                a_.mov(R8, slotMem(endSlot));
+                a_.test(R8, R8);
+                a_.jcc(NS, eOk);
+                a_.movImm(R8, 0);
+                a_.mov(slotMem(endSlot), R8);
+                a_.bind(eOk);
+                a_.mov(R8, slotMem(endSlot));
+                a_.mov(R9, slotMem(arrSlot));
+                a_.mov(R10, Mem::at(R9, 0));
+                a_.cmp(R8, R10);
+                a_.jcc(LE, eMax);
+                a_.mov(slotMem(endSlot), R10);
+                a_.bind(eMax);
+                a_.mov(R8, slotMem(startSlot));
+                a_.mov(R9, slotMem(endSlot));
+                a_.cmp(R8, R9);
+                a_.jcc(LE, sClamp);
+                a_.mov(slotMem(startSlot), R9);
+                a_.bind(sClamp);
+                int nSlot = allocSlot();
+                a_.mov(R8, slotMem(endSlot));
+                a_.mov(R9, slotMem(startSlot));
+                a_.sub(R8, R9);
+                a_.mov(slotMem(nSlot), R8);
+                a_.mov(RDI, R8);
+                a_.call("h_rt_arr_new");
+                int dstSlot = allocSlot();
+                a_.mov(slotMem(dstSlot), RAX);
+                a_.mov(R9, slotMem(nSlot));
+                a_.mov(Mem::at(RAX, 0), R9);
+                int idxSlot = allocSlot();
+                a_.movImm(RAX, 0);
+                a_.mov(slotMem(idxSlot), RAX);
+                std::string loop = newLabel("aslice_loop");
+                std::string done = newLabel("aslice_done");
+                a_.bind(loop);
+                a_.mov(R9, slotMem(idxSlot));
+                a_.mov(R10, slotMem(nSlot));
+                a_.cmp(R9, R10);
+                a_.jcc(AE, done);
+                a_.mov(R8, slotMem(arrSlot));
+                a_.mov(R10, slotMem(startSlot));
+                a_.mov(R11, slotMem(idxSlot));
+                a_.add(R10, R11);
+                a_.mov(RAX, Mem::indexed(R8, R10, 8, 16));
+                maybeCloneValue(et);
+                a_.mov(R8, slotMem(dstSlot));
+                a_.mov(R10, slotMem(idxSlot));
+                a_.mov(Mem::indexed(R8, R10, 8, 16), RAX);
+                a_.mov(R9, slotMem(idxSlot));
+                a_.inc(R9);
+                a_.mov(slotMem(idxSlot), R9);
+                a_.jmp(loop);
+                a_.bind(done);
+                a_.mov(RAX, slotMem(dstSlot));
+                return;
+            }
+            if (name == "insert") {
+                need(2);
+                if (!e->a) unsupported(e->loc, "Array.insert() without a receiver");
+                evalExpr(e->args[0]);
+                int idxSlot = allocSlot();
+                a_.mov(slotMem(idxSlot), RAX);
+                int valSlot = allocSlot();
+                evalElemIntoSlot(e->args[1], valSlot);
+                int addrSlot = allocSlot();
+                emitLValueAddr(e->a);
+                a_.mov(slotMem(addrSlot), RAX);
+                std::string ok0 = newLabel("ins_ok0");
+                std::string ok1 = newLabel("ins_ok1");
+                std::string panicL = newLabel("ins_panic");
+                a_.mov(R8, slotMem(addrSlot));
+                a_.mov(R9, Mem::at(R8, 0));  // arr
+                a_.mov(R10, slotMem(idxSlot));
+                a_.test(R10, R10);
+                a_.jcc(NS, ok0);
+                a_.jmp(panicL);
+                a_.bind(ok0);
+                a_.mov(R11, Mem::at(R9, 0));
+                a_.cmp(R10, R11);
+                a_.jcc(LE, ok1);
+                a_.jmp(panicL);
+                a_.bind(ok1);
+                a_.mov(RDI, R9);
+                a_.xor_(RSI, RSI);
+                a_.call("h_rt_arr_push");
+                a_.mov(R8, slotMem(addrSlot));
+                a_.mov(Mem::at(R8, 0), RAX);  // writeback new array pointer
+                int lenSlot = allocSlot();
+                a_.mov(R9, Mem::at(RAX, 0));
+                a_.mov(slotMem(lenSlot), R9);
+                a_.mov(R10, R9);
+                a_.dec(R10);  // j = newlen - 1
+                std::string loop = newLabel("ins_shift");
+                std::string done = newLabel("ins_shift_done");
+                a_.bind(loop);
+                a_.mov(R11, slotMem(idxSlot));
+                a_.cmp(R10, R11);
+                a_.jcc(LE, done);
+                a_.mov(R8, slotMem(addrSlot));
+                a_.mov(R8, Mem::at(R8, 0));
+                a_.mov(R9, R10);
+                a_.dec(R9);
+                a_.mov(RSI, Mem::indexed(R8, R9, 8, 16));
+                a_.mov(Mem::indexed(R8, R10, 8, 16), RSI);
+                a_.dec(R10);
+                a_.jmp(loop);
+                a_.bind(done);
+                a_.mov(R8, slotMem(addrSlot));
+                a_.mov(R8, Mem::at(R8, 0));
+                a_.mov(R9, slotMem(idxSlot));
+                a_.mov(R10, slotMem(valSlot));
+                a_.mov(Mem::indexed(R8, R9, 8, 16), R10);
+                a_.movImm(RAX, 0);
+                a_.jmp(ok1 + "_done");
+                a_.bind(panicL);
+                loadStrChars(RDI, rt_.msgInsertOob);
+                a_.call("h_rt_panic");
+                a_.bind(ok1 + "_done");
+                return;
+            }
+            if (name == "remove") {
+                need(1);
+                evalExpr(e->args[0]);
+                int idxSlot = allocSlot();
+                a_.mov(slotMem(idxSlot), RAX);
+                evalExpr(e->a);
+                int arrSlot = allocSlot();
+                a_.mov(slotMem(arrSlot), RAX);
+                std::string ok0 = newLabel("rm_ok0");
+                std::string ok1 = newLabel("rm_ok1");
+                std::string panicL = newLabel("rm_panic");
+                a_.mov(R8, slotMem(arrSlot));
+                a_.mov(R9, slotMem(idxSlot));
+                a_.test(R9, R9);
+                a_.jcc(NS, ok0);
+                a_.jmp(panicL);
+                a_.bind(ok0);
+                a_.mov(R10, Mem::at(R8, 0));
+                a_.cmp(R9, R10);
+                a_.jcc(L, ok1);
+                a_.jmp(panicL);
+                a_.bind(ok1);
+                int valSlot = allocSlot();
+                a_.mov(R11, Mem::indexed(R8, R9, 8, 16));
+                a_.mov(slotMem(valSlot), R11);
+                std::string loop = newLabel("rm_shift");
+                std::string done = newLabel("rm_shift_done");
+                a_.bind(loop);
+                a_.mov(R10, Mem::at(R8, 0));
+                a_.mov(RCX, R9);
+                a_.inc(RCX);
+                a_.cmp(RCX, R10);
+                a_.jcc(GE, done);
+                a_.mov(RDX, Mem::indexed(R8, RCX, 8, 16));
+                a_.mov(Mem::indexed(R8, R9, 8, 16), RDX);
+                a_.inc(R9);
+                a_.jmp(loop);
+                a_.bind(done);
+                a_.mov(R10, Mem::at(R8, 0));
+                a_.dec(R10);
+                a_.mov(Mem::at(R8, 0), R10);
+                a_.mov(RAX, slotMem(valSlot));
+                if (isFloatType(et)) {
+                    a_.movqToXmm(XMM0, RAX);
+                }
+                a_.jmp(ok1 + "_done");
+                a_.bind(panicL);
+                loadStrChars(RDI, rt_.msgRemoveOob);
+                a_.call("h_rt_panic");
+                a_.bind(ok1 + "_done");
+                return;
+            }
+            if (name == "sort") {
+                need(0);
+                if (!et || (et->kind != TypeKind::Int && et->kind != TypeKind::Float &&
+                            et->kind != TypeKind::String && et->kind != TypeKind::Bool)) {
+                    unsupported(e->loc, "sort() only supports Int, Float, or String elements");
+                }
+                evalExpr(e->a);
+                std::string cmp = ensureCmpHelper(et);
+                a_.mov(RDI, RAX);
+                a_.movAbs(RSI, cmp);
+                a_.call("h_rt_arr_sort");
+                a_.movImm(RAX, 0);
+                return;
+            }
+            if (name == "join") {
+                need(1);
+                evalExpr(e->a);
+                int arrSlot = allocSlot();
+                a_.mov(slotMem(arrSlot), RAX);
+                evalExpr(e->args[0]);
+                int sepSlot = allocSlot();
+                a_.mov(slotMem(sepSlot), RAX);
+                int accSlot = allocSlot();
+                loadStrValue(RAX, "");
+                a_.mov(slotMem(accSlot), RAX);
+                int lenSlot = allocSlot();
+                a_.mov(R8, slotMem(arrSlot));
+                a_.mov(R9, Mem::at(R8, 0));
+                a_.mov(slotMem(lenSlot), R9);
+                int idxSlot = allocSlot();
+                a_.movImm(RAX, 0);
+                a_.mov(slotMem(idxSlot), RAX);
+                std::string loop = newLabel("join_loop");
+                std::string done = newLabel("join_done");
+                std::string nocomma = newLabel("join_nocomma");
+                a_.bind(loop);
+                a_.mov(R9, slotMem(idxSlot));
+                a_.mov(R10, slotMem(lenSlot));
+                a_.cmp(R9, R10);
+                a_.jcc(AE, done);
+                a_.test(R9, R9);
+                a_.jcc(E, nocomma);
+                a_.mov(RDI, slotMem(accSlot));
+                a_.mov(RSI, slotMem(sepSlot));
+                a_.call("h_rt_str_concat");
+                a_.mov(slotMem(accSlot), RAX);
+                a_.bind(nocomma);
+                a_.mov(R8, slotMem(arrSlot));
+                a_.mov(R9, slotMem(idxSlot));
+                a_.mov(RSI, Mem::indexed(R8, R9, 8, 16));
+                a_.mov(RDI, slotMem(accSlot));
+                a_.call("h_rt_str_concat");
+                a_.mov(slotMem(accSlot), RAX);
+                a_.mov(R9, slotMem(idxSlot));
+                a_.inc(R9);
+                a_.mov(slotMem(idxSlot), R9);
+                a_.jmp(loop);
+                a_.bind(done);
+                a_.mov(RAX, slotMem(accSlot));
+                return;
+            }
             unsupported(e->loc, "Array method '" + name + "' is not supported by the x64 backend yet");
         }
         if (rt->kind == TypeKind::Enum && rt->edef &&
@@ -1942,12 +2512,109 @@ struct X64Codegen::Impl {
             emitOptionResultMethod(e, rt, name);
             return;
         }
+        if (rt->kind == TypeKind::Int) {
+            if (name == "abs") {
+                need(0);
+                evalExpr(e->a);
+                std::string done = newLabel("iabs_m_done");
+                a_.test(RAX, RAX);
+                a_.jcc(NS, done);
+                a_.neg(RAX);
+                a_.bind(done);
+                return;
+            }
+            if (name == "to_float") {
+                need(0);
+                evalExpr(e->a);
+                a_.cvtsi2sd(XMM0, RAX);
+                return;
+            }
+            if (name == "to_string") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_i64_to_str");
+                return;
+            }
+        }
+        if (rt->kind == TypeKind::Float) {
+            if (name == "abs" || name == "sqrt" || name == "floor" || name == "ceil" ||
+                name == "round" || name == "sin" || name == "cos" || name == "tan" ||
+                name == "log" || name == "exp") {
+                need(0);
+                evalExpr(e->a);
+                if (name == "abs") {
+                    a_.movImm(R11, 0x7FFFFFFFFFFFFFFFULL);
+                    a_.movqToXmm(XMM1, R11);
+                    a_.andpd(XMM0, XMM1);
+                } else if (name == "sqrt") {
+                    a_.sqrtsd(XMM0, XMM0);
+                } else if (name == "floor") {
+                    a_.roundsd(XMM0, XMM0, RoundMode::Floor);
+                } else if (name == "ceil") {
+                    a_.roundsd(XMM0, XMM0, RoundMode::Ceil);
+                } else if (name == "round") {
+                    emitFloatRound();
+                } else {
+                    a_.movqFromXmm(RDI, XMM0);
+                    a_.call("h_rt_" + name);
+                    a_.movqToXmm(XMM0, RAX);
+                }
+                return;
+            }
+            if (name == "pow") {
+                need(1);
+                TypePtr at = concrete(e->args[0] ? e->args[0]->type : nullptr);
+                if (!at || at->kind != TypeKind::Float) {
+                    unsupported(e->loc, "pow() expects Float");
+                }
+                evalExpr(e->a);
+                int baseSlot = allocSlot();
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(baseSlot), R11);
+                evalExpr(e->args[0]);
+                a_.movqFromXmm(RSI, XMM0);
+                a_.mov(RDI, slotMem(baseSlot));
+                a_.call("h_rt_pow");
+                a_.movqToXmm(XMM0, RAX);
+                return;
+            }
+            if (name == "to_int") {
+                need(0);
+                evalExpr(e->a);
+                emitFloatToIntChecked(e->loc);
+                return;
+            }
+            if (name == "to_string") {
+                need(0);
+                evalExpr(e->a);
+                a_.movqFromXmm(RDI, XMM0);
+                a_.call("h_rt_float_to_str");
+                return;
+            }
+        }
+        if (rt->kind == TypeKind::Bool) {
+            if (name == "to_string") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_bool_to_str");
+                return;
+            }
+            if (name == "to_int") {
+                need(0);
+                evalExpr(e->a);
+                return;
+            }
+        }
         unsupported(e->loc, "method '" + name + "' on type '" + typeToString(rt) +
                                 "' is not supported by the x64 backend yet");
     }
 
-    // Convert the value currently in RAX (or XMM0 for Float, which is
-    // rejected) into a String pointer in RAX.
+    // Convert the value currently in RAX (or XMM0 for Float) into a String
+    // pointer in RAX.  Supports every value type (Float via the runtime
+    // "%.15g" formatter; aggregates via per-type h_str_T<n> helpers emitted
+    // by emitStrHelper).
     void emitValueToStr(const TypePtr& tIn, const SourceLoc& loc) {
         TypePtr t = concrete(tIn);
         if (!t) {
@@ -1969,8 +2636,21 @@ struct X64Codegen::Impl {
             case TypeKind::Never:
                 loadStrChars(RAX, rt_.strUnit);
                 return;
-            case TypeKind::Float:
-                unsupported(loc, "Float formatting is not supported by the x64 backend yet");
+            case TypeKind::Float: {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(RDI, R11);
+                a_.call("h_rt_float_to_str");
+                return;
+            }
+            case TypeKind::Array:
+            case TypeKind::Struct:
+            case TypeKind::Enum: {
+                requireValueType(t, loc, "formatting");
+                std::string sl = ensureStrHelper(t);
+                a_.mov(RDI, RAX);
+                a_.call(sl);
+                return;
+            }
             default:
                 unsupported(loc, "formatting values of type '" + typeToString(t) +
                                      "' is not supported by the x64 backend yet");
@@ -1980,17 +2660,9 @@ struct X64Codegen::Impl {
     // Evaluate `arg` and convert its value to a String pointer in RAX.
     void evalToStr(const ExprPtr& arg) {
         TypePtr t = concrete(arg ? arg->type : nullptr);
-        if (t && t->kind == TypeKind::Float) {
-            unsupported(arg->loc, "Float formatting is not supported by the x64 backend yet");
-        }
-        if (t && !(t->kind == TypeKind::Int || t->kind == TypeKind::Bool ||
-                   t->kind == TypeKind::String || t->kind == TypeKind::Unit ||
-                   t->kind == TypeKind::Never)) {
-            unsupported(arg->loc, "formatting values of type '" + typeToString(t) +
-                                      "' is not supported by the x64 backend yet");
-        }
+        requireValueType(t, arg ? arg->loc : SourceLoc{}, "formatting");
         evalExpr(arg);
-        emitValueToStr(t, arg->loc);
+        emitValueToStr(t, arg ? arg->loc : SourceLoc{});
     }
 
     // Build an Array<String> on the heap from the String pointers held in
@@ -2030,6 +2702,49 @@ struct X64Codegen::Impl {
         return argSlots;
     }
 
+    // Evaluate arguments 1..n-1 of `e` left-to-right, storing their raw
+    // values (Float bit patterns included; no conversion and no cloning) in
+    // fresh frame slots.  Literal-format print/println/format convert these
+    // slots after all arguments have been evaluated, matching the ARM64
+    // backend's observable behaviour when an array argument is mutated by a
+    // later argument (e.g. println("{} {}", a, a.pop())).
+    std::vector<int> evalRawFormatArgs(const ExprPtr& e) {
+        std::vector<int> argSlots;
+        for (size_t k = 1; k < e->args.size(); ++k) {
+            evalExpr(e->args[k]);
+            TypePtr t = concrete(e->args[k]->type);
+            int slot = allocSlot();
+            if (t && t->kind == TypeKind::Float) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(slot), R11);
+            } else if (!t || t->kind == TypeKind::Unit || t->kind == TypeKind::Never) {
+                a_.movImm(RAX, 0);
+                a_.mov(slotMem(slot), RAX);
+            } else {
+                a_.mov(slotMem(slot), RAX);
+            }
+            argSlots.push_back(slot);
+        }
+        return argSlots;
+    }
+
+    // Load a raw value previously stored by evalRawFormatArgs and convert it
+    // to a String pointer in RAX.
+    void emitRawArgToStr(int slot, const TypePtr& tIn, const SourceLoc& loc) {
+        TypePtr t = concrete(tIn);
+        if (t && t->kind == TypeKind::Float) {
+            a_.mov(R11, slotMem(slot));
+            a_.movqToXmm(XMM0, R11);
+            emitValueToStr(t, loc);
+        } else if (!t || t->kind == TypeKind::Unit || t->kind == TypeKind::Never) {
+            a_.movImm(RAX, 0);
+            emitValueToStr(t, loc);
+        } else {
+            a_.mov(RAX, slotMem(slot));
+            emitValueToStr(t, loc);
+        }
+    }
+
     // Dynamic format string (non-literal fmt): evaluate the format expression
     // first, then every argument left-to-right, and let the runtime parser
     // h_rt_format_args produce the final String in RAX ({{ / }} / {} plus
@@ -2063,9 +2778,9 @@ struct X64Codegen::Impl {
         }
         if (e->args.size() >= 2) {
             if (e->args[0]->kind == Expr::Kind::StringLit) {
-                // Literal format: evaluate and convert every argument
-                // left-to-right before writing (matches ARM64).
-                std::vector<int> argSlots = evalFormatArgs(e);
+                // Literal format: evaluate every argument left-to-right into
+                // raw slots first, then convert and write (matches ARM64).
+                std::vector<int> argSlots = evalRawFormatArgs(e);
                 std::string ferr =
                     validateFormatLiteral(e->args[0]->str_value, e->args.size() - 1);
                 if (!ferr.empty()) unsupported(e->args[0]->loc, "invalid format string: " + ferr);
@@ -2075,7 +2790,10 @@ struct X64Codegen::Impl {
                         if (p.argIndex < 0 || static_cast<size_t>(p.argIndex) >= argSlots.size()) {
                             unsupported(e->loc, "format string argument index out of range");
                         }
-                        a_.mov(RDI, slotMem(argSlots[static_cast<size_t>(p.argIndex)]));
+                        size_t idx = static_cast<size_t>(p.argIndex);
+                        emitRawArgToStr(argSlots[idx], e->args[idx + 1]->type,
+                                        e->args[idx + 1]->loc);
+                        a_.mov(RDI, RAX);
                     } else {
                         if (p.text.empty()) continue;
                         loadStrValue(RDI, p.text);
@@ -2114,7 +2832,7 @@ struct X64Codegen::Impl {
             evalDynamicFormatCall(e);
             return;
         }
-        std::vector<int> argSlots = evalFormatArgs(e);
+        std::vector<int> argSlots = evalRawFormatArgs(e);
         std::string ferr = validateFormatLiteral(e->args[0]->str_value, e->args.size() - 1);
         if (!ferr.empty()) unsupported(e->args[0]->loc, "invalid format string: " + ferr);
         auto pieces = parseFormatPieces(e->args[0]->str_value);
@@ -2126,7 +2844,8 @@ struct X64Codegen::Impl {
                 if (p.argIndex < 0 || static_cast<size_t>(p.argIndex) >= argSlots.size()) {
                     unsupported(e->loc, "format string argument index out of range");
                 }
-                a_.mov(RAX, slotMem(argSlots[static_cast<size_t>(p.argIndex)]));
+                size_t idx = static_cast<size_t>(p.argIndex);
+                emitRawArgToStr(argSlots[idx], e->args[idx + 1]->type, e->args[idx + 1]->loc);
             } else {
                 if (p.text.empty()) continue;
                 loadStrValue(RAX, p.text);
@@ -2222,6 +2941,32 @@ struct X64Codegen::Impl {
         if (t->kind == TypeKind::Int) {
             evalExpr(arg);
             a_.cvtsi2sd(XMM0, RAX);
+            return;
+        }
+        if (t->kind == TypeKind::String) {
+            evalExpr(arg);
+            int strSlot = allocSlot();
+            a_.mov(slotMem(strSlot), RAX);
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_str_parse_float");  // RAX = Option<Float> ptr
+            std::string ok = newLabel("str2flt_ok");
+            a_.mov(R8, Mem::at(RAX, 0));
+            a_.test(R8, R8);
+            a_.jcc(E, ok);
+            // panic: invalid Float string: "<s>"
+            loadStrChars(RDI, rt_.invalidFloatPrefix);
+            a_.mov(RSI, slotMem(strSlot));
+            a_.call("h_rt_str_concat");
+            int accSlot = allocSlot();
+            a_.mov(slotMem(accSlot), RAX);
+            loadStrChars(RSI, rt_.quote);
+            a_.mov(RDI, slotMem(accSlot));
+            a_.call("h_rt_str_concat");
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_panic");
+            a_.bind(ok);
+            a_.mov(R8, Mem::at(RAX, 8));
+            a_.movqToXmm(XMM0, R8);
             return;
         }
         unsupported(arg->loc, "float() of type '" + typeToString(t) +
@@ -2466,7 +3211,7 @@ struct X64Codegen::Impl {
             }
             unsupported(e->loc, "min()/max() expect Int or Float");
         }
-        if (name == "sqrt" || name == "floor" || name == "ceil") {
+        if (name == "sqrt" || name == "floor" || name == "ceil" || name == "round") {
             need(1);
             TypePtr t = concrete(e->args[0]->type);
             if (!t || t->kind != TypeKind::Float) {
@@ -2477,9 +3222,41 @@ struct X64Codegen::Impl {
                 a_.sqrtsd(XMM0, XMM0);
             } else if (name == "floor") {
                 a_.roundsd(XMM0, XMM0, RoundMode::Floor);
-            } else {
+            } else if (name == "ceil") {
                 a_.roundsd(XMM0, XMM0, RoundMode::Ceil);
+            } else {
+                emitFloatRound();
             }
+            return;
+        }
+        if (name == "sin" || name == "cos" || name == "tan" || name == "log" || name == "exp") {
+            need(1);
+            TypePtr t = concrete(e->args[0]->type);
+            if (!t || t->kind != TypeKind::Float) {
+                unsupported(e->loc, name + "() expects Float");
+            }
+            evalExpr(e->args[0]);
+            a_.movqFromXmm(RDI, XMM0);
+            a_.call("h_rt_" + name);
+            a_.movqToXmm(XMM0, RAX);
+            return;
+        }
+        if (name == "pow") {
+            need(2);
+            TypePtr t0 = concrete(e->args[0]->type);
+            TypePtr t1 = concrete(e->args[1]->type);
+            if (!t0 || t0->kind != TypeKind::Float || !t1 || t1->kind != TypeKind::Float) {
+                unsupported(e->loc, "pow() expects Float arguments");
+            }
+            evalExpr(e->args[0]);
+            int baseSlot = allocSlot();
+            a_.movqFromXmm(R11, XMM0);
+            a_.mov(slotMem(baseSlot), R11);
+            evalExpr(e->args[1]);
+            a_.movqFromXmm(RSI, XMM0);
+            a_.mov(RDI, slotMem(baseSlot));
+            a_.call("h_rt_pow");
+            a_.movqToXmm(XMM0, RAX);
             return;
         }
         unsupported(e->loc, "builtin '" + name + "' is not supported by the x64 backend yet");
@@ -3068,6 +3845,225 @@ struct X64Codegen::Impl {
             std::string label = eqQueue_[i].first;
             emitEqHelper(t, label);
         }
+        for (size_t i = 0; i < strQueue_.size(); ++i) {
+            TypePtr t = strQueue_[i].second;
+            std::string label = strQueue_[i].first;
+            emitStrHelper(t, label);
+        }
+        for (size_t i = 0; i < cmpQueue_.size(); ++i) {
+            TypePtr t = cmpQueue_[i].second;
+            std::string label = cmpQueue_[i].first;
+            emitCmpHelper(t, label);
+        }
+    }
+
+    // h_str_T<n>(RDI = value) -> RAX = formatted String.  Mirrors the ARM64
+    // emitStrHelper layout: arrays "[a, b]", structs "Name { f: v, ... }",
+    // enums "Variant" / "Variant(p, ...)" (so Option::Some(7) -> "Some(7)",
+    // Option::None -> "None", Result::Ok(x) -> "Ok(x)").
+    void emitStrHelper(const TypePtr& tIn, const std::string& label) {
+        TypePtr t = concrete(tIn);
+        a_.bind(label);
+        if (!t) {
+            loadStrValue(RAX, "");
+            a_.ret();
+            return;
+        }
+        int savedSlots = slots_;
+        slots_ = 0;
+        size_t frameAt = helperPrologue();
+        int vSlot = allocSlot();
+        a_.mov(slotMem(vSlot), RDI);
+        int accSlot = allocSlot();
+        auto setAcc = [&](const std::string& s) {
+            loadStrValue(RAX, s);
+            a_.mov(slotMem(accSlot), RAX);
+        };
+        auto appendConst = [&](const std::string& s) {
+            if (s.empty()) return;
+            loadStrValue(RSI, s);
+            a_.mov(RDI, slotMem(accSlot));
+            a_.call("h_rt_str_concat");
+            a_.mov(slotMem(accSlot), RAX);
+        };
+        auto appendValueSlot = [&](int srcSlot, const TypePtr& ftIn) {
+            TypePtr c = concrete(ftIn);
+            if (!c || c->kind == TypeKind::Never) {
+                loadStrValue(RAX, "()");
+            } else if (c->kind == TypeKind::Int) {
+                a_.mov(RDI, slotMem(srcSlot));
+                a_.call("h_rt_i64_to_str");
+            } else if (c->kind == TypeKind::Bool) {
+                a_.mov(RDI, slotMem(srcSlot));
+                a_.call("h_rt_bool_to_str");
+            } else if (c->kind == TypeKind::String) {
+                a_.mov(RAX, slotMem(srcSlot));
+            } else if (c->kind == TypeKind::Unit) {
+                loadStrValue(RAX, "()");
+            } else if (c->kind == TypeKind::Float) {
+                a_.mov(RDI, slotMem(srcSlot));
+                a_.call("h_rt_float_to_str");
+            } else {
+                requireValueType(c, SourceLoc{}, "formatting");
+                std::string sl = ensureStrHelper(c);
+                a_.mov(RDI, slotMem(srcSlot));
+                a_.call(sl);
+            }
+            a_.mov(RSI, RAX);
+            a_.mov(RDI, slotMem(accSlot));
+            a_.call("h_rt_str_concat");
+            a_.mov(slotMem(accSlot), RAX);
+        };
+
+        if (t->kind == TypeKind::Array) {
+            TypePtr elem = concrete(t->args.empty() ? nullptr : t->args[0]);
+            setAcc("[");
+            int lenSlot = allocSlot();
+            a_.mov(R8, slotMem(vSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(lenSlot), R9);
+            int idxSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(idxSlot), RAX);
+            int eSlot = allocSlot();
+            std::string loop = newLabel("str_arr");
+            std::string done = newLabel("str_arr_done");
+            std::string nocomma = newLabel("str_arr_nocomma");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, done);
+            a_.test(R9, R9);
+            a_.jcc(E, nocomma);
+            appendConst(", ");
+            a_.bind(nocomma);
+            a_.mov(R8, slotMem(vSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(RAX, Mem::indexed(R8, R10, 8, 16));
+            a_.mov(slotMem(eSlot), RAX);
+            appendValueSlot(eSlot, elem);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.inc(R9);
+            a_.mov(slotMem(idxSlot), R9);
+            a_.jmp(loop);
+            a_.bind(done);
+            appendConst("]");
+            a_.mov(RAX, slotMem(accSlot));
+        } else if (t->kind == TypeKind::Struct) {
+            auto fields = structFieldTypes(t);
+            const std::string sname = t->sdef ? t->sdef->name : std::string("?");
+            if (fields.empty()) {
+                setAcc(sname + " {}");
+            } else {
+                setAcc(sname + " {");
+                for (size_t i = 0; i < fields.size(); ++i) {
+                    appendConst(i == 0 ? " " : ", ");
+                    if (t->sdef && i < t->sdef->fields.size()) {
+                        appendConst(t->sdef->fields[i].name + ": ");
+                    }
+                    int fs = allocSlot();
+                    a_.mov(R8, slotMem(vSlot));
+                    a_.mov(R9, Mem::at(R8, static_cast<int32_t>(i * 8)));
+                    a_.mov(slotMem(fs), R9);
+                    appendValueSlot(fs, fields[i]);
+                }
+                appendConst(" }");
+            }
+            a_.mov(RAX, slotMem(accSlot));
+        } else if (t->kind == TypeKind::Enum) {
+            std::string done = newLabel("str_enum_done");
+            if (t->edef) {
+                for (size_t v = 0; v < t->edef->variants.size(); ++v) {
+                    std::string next = newLabel("str_enum_next");
+                    a_.mov(R8, slotMem(vSlot));
+                    a_.mov(R9, Mem::at(R8, 0));
+                    a_.cmpImm(R9, static_cast<int32_t>(v));
+                    a_.jcc(NE, next);
+                    auto pts = variantPayloadTypes(t, static_cast<int>(v));
+                    const std::string& vname = t->edef->variants[v].name;
+                    if (pts.empty()) {
+                        setAcc(vname);
+                        a_.jmp(done);
+                    } else {
+                        setAcc(vname + "(");
+                        for (size_t i = 0; i < pts.size(); ++i) {
+                            if (i) appendConst(", ");
+                            int ps = allocSlot();
+                            a_.mov(R8, slotMem(vSlot));
+                            a_.mov(R9, Mem::at(R8, static_cast<int32_t>(8 + 8 * i)));
+                            a_.mov(slotMem(ps), R9);
+                            appendValueSlot(ps, pts[i]);
+                        }
+                        appendConst(")");
+                        a_.jmp(done);
+                    }
+                    a_.bind(next);
+                }
+            }
+            setAcc("?");
+            a_.bind(done);
+            a_.mov(RAX, slotMem(accSlot));
+        } else {
+            loadStrValue(RAX, "");
+        }
+        helperEpilogue(frameAt);
+        slots_ = savedSlots;
+    }
+
+    // h_cmp_T<n>(RDI = a, RSI = b) -> RAX = -1/0/1.  Int/Bool signed order,
+    // Float ordered comparison (unordered yields 0), String byte order.
+    void emitCmpHelper(const TypePtr& tIn, const std::string& label) {
+        TypePtr t = concrete(tIn);
+        a_.bind(label);
+        if (!t) {
+            a_.movImm(RAX, 0);
+            a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::Int || t->kind == TypeKind::Bool) {
+            a_.cmp(RDI, RSI);
+            a_.setcc(G, RAX);
+            a_.setcc(L, R11);
+            a_.movzx8(RAX, RAX);
+            a_.movzx8(R11, R11);
+            a_.sub(RAX, R11);
+            a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::Float) {
+            a_.movqToXmm(XMM0, RDI);
+            a_.movqToXmm(XMM1, RSI);
+            a_.ucomisd(XMM0, XMM1);
+            a_.setcc(NP, RAX);
+            a_.movzx8(RAX, RAX);
+            a_.setcc(A, R11);
+            a_.setcc(B, RDX);
+            a_.movzx8(R11, R11);
+            a_.movzx8(RDX, RDX);
+            a_.sub(R11, RDX);
+            a_.test(RAX, RAX);
+            std::string unordered = newLabel("cmp_unordered");
+            std::string done = newLabel("cmp_done");
+            a_.jcc(E, unordered);
+            a_.mov(RAX, R11);
+            a_.jmp(done);
+            a_.bind(unordered);
+            a_.movImm(RAX, 0);
+            a_.bind(done);
+            a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::String) {
+            a_.jmp("h_rt_str_cmp");
+            return;
+        }
+        if (t->kind == TypeKind::Unit || t->kind == TypeKind::Never) {
+            a_.movImm(RAX, 0);
+            a_.ret();
+            return;
+        }
+        unsupported(SourceLoc{}, "sort() only supports Int, Float, or String elements");
     }
 
     // ------------------------------------------------------------------
