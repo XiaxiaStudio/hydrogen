@@ -36,9 +36,10 @@ sanitizer build); the default is build/hydrogen.
 
 The runner also exercises the CLI surface: --target aliases and rejection of
 unknown targets, the host-appropriate default target, `check --target`,
-the clear x64 `test`-mode error, and `run` either executing directly or
-through $HYDROGEN_QEMU (with a clear error when the emulator is absent on a
-non-x86-64 host).  Process arguments are covered too: `args()` is checked
+`test` mode (test blocks run in worker threads, pass/fail output and panic
+capture, and the empty "no tests found" runner), and `run` either executing
+directly or through $HYDROGEN_QEMU (with a clear error when the emulator is
+absent on a non-x86-64 host).  Process arguments are covered too: `args()` is checked
 with real argv values (including empty and space-containing arguments), and
 `run --target=x86_64-linux -- a b` is verified to forward program arguments.
 
@@ -465,13 +466,61 @@ def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
         f"exit={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}",
     )
 
-    # --- x64 test mode is not implemented: clear NativeUnsupported message ---
-    p = run_cmd([str(HYDROGEN), "test", str(hello), f"--target={TARGET}"], cwd=tmp, env=env)
+    # --- x64 test mode: test blocks run in worker threads and panics are
+    # captured per test; output format and exit codes match the ARM64 runner ---
+    test_env = minimal_env()
+    if not on_x86_host:
+        test_env["HYDROGEN_QEMU"] = qemu or ""
+    blocks = X64_DIR / "test_blocks"
+
+    p = run_cmd([str(HYDROGEN), "test", str(hello), f"--target={TARGET}"], cwd=tmp,
+                env=test_env)
     res.check(
-        "cli/x64-test-mode-clear-error",
-        p.returncode == 1 and "x64 backend:" in p.stderr and "test mode" in p.stderr
-        and "Traceback" not in p.stderr,
-        f"exit={p.returncode} stderr={p.stderr!r}",
+        "cli/x64-test-mode-no-tests",
+        p.returncode == 0 and "no tests found" in p.stdout
+        and "all test files passed" in p.stdout and p.stderr == "",
+        f"exit={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}",
+    )
+
+    p = run_cmd([str(HYDROGEN), "test", str(blocks / "core.hy"), f"--target={TARGET}"],
+                cwd=tmp, env=test_env)
+    res.check(
+        "cli/x64-test-mode-pass",
+        p.returncode == 0
+        and "test addition ... ok" in p.stdout
+        and "4 passed, 0 failed" in p.stdout
+        and "all test files passed" in p.stdout
+        and p.stderr == "",
+        f"exit={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}",
+    )
+
+    p = run_cmd([str(HYDROGEN), "test", str(blocks / "fail.hy"), f"--target={TARGET}"],
+                cwd=tmp, env=test_env)
+    res.check(
+        "cli/x64-test-mode-failure-capture",
+        p.returncode != 0 and "test good ... ok" in p.stdout
+        and "1 passed, 1 failed" in p.stdout
+        and "test bad ... FAILED: assertion failed" in p.stderr,
+        f"exit={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}",
+    )
+
+    p = run_cmd([str(HYDROGEN), "test", str(blocks / "panic.hy"), f"--target={TARGET}"],
+                cwd=tmp, env=test_env)
+    res.check(
+        "cli/x64-test-mode-panic-capture",
+        p.returncode != 0 and "test fine ... ok" in p.stdout
+        and "1 passed, 1 failed" in p.stdout
+        and "test boom ... FAILED: worker boom" in p.stderr,
+        f"exit={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}",
+    )
+
+    p = run_cmd([str(HYDROGEN), "test", str(blocks / "empty.hy"), f"--target={TARGET}"],
+                cwd=tmp, env=test_env)
+    res.check(
+        "cli/x64-test-mode-empty-file",
+        p.returncode == 0 and "no tests found" in p.stdout
+        and "all test files passed" in p.stdout and p.stderr == "",
+        f"exit={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}",
     )
 
     # --- run: direct on x86-64 hosts, via $HYDROGEN_QEMU on cross hosts ---

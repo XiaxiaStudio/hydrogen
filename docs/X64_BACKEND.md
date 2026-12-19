@@ -433,3 +433,71 @@
 - 主机安全软件：用户报告 `win` 上的 360 Safe 把测试 EXE 报为病毒。实测现象为 `Start-Process` / `cmd` 报“拒绝访问”、远程目录中上传的 `prog.exe` 消失且 `rc.txt` 未生成、同一夹具重试有时通过（详见 [WINDOWS_BACKEND.md](WINDOWS_BACKEND.md) §7.4）。未关闭/绕过/修改安全软件；收到指示后已停止真实 Windows 运行，后续需协调白名单测试目录并加固 PE 元数据。
 - 合并后 main 上的 `bash tests/run_sanitizers.sh` 通过（x64 130/130）。
 - 局限：真实 Windows 仅 Windows 11（`win`）；控制台 UTF-8 显示受代码页影响（重定向文件字节正确）；W0 生成物不含重定位（非 ASLR），Abs64/DIR64 路径仅本地结构单测、未真机验证；无 `.pdata`/SEH；PE 校验和/版本资源/清单已加固（合并 main 后；真实 Windows 复验待主机开机）；未在 Windows 本机编译/运行编译器本体（`hydrogen run/test --target=x86_64-windows` 仅给出清晰错误）。
+
+## 17. 阶段三 e 实施状态：线程/JoinHandle、Channel/TLS、panic 传播与 `test` 模式（0.5.0-dev）
+
+> 本节记录阶段三 e 的线程/Channel/test 模式增量。改动集中在 `src/x64_runtime.{hpp,cpp}`（新增 `emitX64ThreadRuntime`、线程感知 `h_rt_panic`、线程安全 `h_rt_alloc`、`_start` 清除 FS 基址）、`src/x64.hpp`/`src/x64.cpp`（新增 `Asm::xchg` 原子交换指令）、`src/x64_codegen.cpp`（`Channel<T>`/`JoinHandle` 类型、`spawn`/`channel` 内置函数、Channel/JoinHandle 方法、`generate(testMode=true)` 测试运行器）、`src/main.cpp`（移除 x64 `test` 模式的提前拒绝并把 `testMode` 传给 `X64Codegen`；Windows 的 `hydrogen test` 诊断保持不变）、`tests/x64/**` 与本文件。`src/x64_win.cpp`/`src/pe64.*`、ARM64 后端（`src/native_*`）、解析与语义分析均未改动。Windows 目标仍然在代码生成阶段以清晰 `x64 backend: ...` 诊断拒绝线程/Channel/JoinHandle/test 模式，且不向 PE 映像发射任何 Linux 系统调用辅助代码。
+
+### 17.1 运行时设计（`src/x64_runtime.*`）
+
+- **系统调用**（x86-64 Linux，裸 `syscall`，无 libc/pthread）：
+  - `clone`（56）：`CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID`；参数顺序按 x86-64 ABI 为 `flags=RDI, stack=RSI, parent_tidptr=RDX, child_tidptr=R10, tls=R8`（与 arm64 的 `x0..x4` 顺序不同）。子线程在 `clone` 返回后 `RAX==0`、`RSP==栈顶`。`CLONE_PARENT_SETTID`/`CLONE_CHILD_CLEARTID` 均指向 `ThreadState.tid`（偏移 40）。
+  - `mmap`（9）：每线程 1 MiB 专用栈（`PROT_READ|PROT_WRITE`，`MAP_PRIVATE|MAP_ANONYMOUS`，fd=-1，offset=0），页对齐故栈顶 16 字节对齐；失败 panic `out of memory`，`clone` 失败 panic `failed to create thread`（均不持锁）。
+  - `exit`（60）：结束调用线程（正常完成与 worker panic）；`exit_group`（231，`h_rt_exit`）只用于主线程 panic/显式 `exit()`。
+  - `futex`（202）：`FUTEX_WAIT_PRIVATE`（128）/`FUTEX_WAKE_PRIVATE`（129），用于 join 的 `done` 字与 Channel 的 `seq` 字。
+  - `arch_prctl`（158）：`ARCH_SET_FS`（0x1002）/`ARCH_GET_FS`（0x1003）。`emitX64Start` 在 `_start` 清除主线程 FS 基址为 0；`clone(CLONE_SETTLS)` 把 worker 的 `ThreadState*` 装入其 FS 基址。
+  - `sched_yield`（24）：自旋锁竞争退避。
+- **TLS/线程身份**：不占用任何通用寄存器（避免与运行时把 R12-R15 当临时寄存器冲突），也不依赖 libc TCB；`h_rt_panic` 在 Linux 上先 `arch_prctl(ARCH_GET_FS, &slot)` 读取当前线程的 FS 基址：为 0 即主线程 → 写 `panic: <msg>\n` 到 stderr 并 `exit_group(101)`；非 0 即 worker → `state = FS base`，把消息数据指针存入 `state->error`（偏移 24），以 x86 TSO release 语义写 `done=1`（偏移 32），`FUTEX_WAKE_PRIVATE` 唤醒 joiner，再 `exit(60)` 只结束本线程；不持锁、不分配堆、不写 stderr。`join()`/`join_capture()` 等待 `done` 后用原子 `xchg` 认领并清零 `error`，因此重复 `join()` 返回 0；`join()` 在调用线程上对非 0 错误重新调用 `h_rt_panic`（主线程 join 时输出 worker 的消息并 exit 101）。
+- **锁与内存序**：`Asm::xchg(Mem, reg)` 新增编码 `xchg r/m64, r64`（0x87 /r，内存目标隐含 LOCK，作 acquire 全屏障）；`h_rt_thread__unlock` 用普通存储释放（x86 TSO release）；`h_rt_thread__lock` 为 test-and-test-and-set 自旋锁（竞争时 `sched_yield`）。`h_rt_alloc` 的整个 bump/mmap 扩展序列由全局自旋锁 `h_rt__alloc_lock` 保护，OOM 路径先释放锁再 panic；`h_rt_realloc` 复制到新块且不改旧块，天然线程安全。`h_rt_write` 只使用调用者保存寄存器与独立缓冲区，多线程并发写安全。
+- **布局与语义（与 `src/native_rt_thread.hpp`/`native_rt_thread.cpp` 逐字段一致）**：`ThreadState` 64 字节 `[closure, stack_base, stack_size, error, done, tid, reserved, reserved]`；`Channel` 56 字节 `[lock, head, tail, closed, seq, cap, count]`（`cap==0` 无界，`cap>0` 有界）；队列节点 16 字节 `[value, next]`；`try_recv` 返回 16 字节 Option 块 `[tag(0=Some,1=None), payload]`。FIFO 链表队列；`seq` 是接收者（等数据/关闭）与有界发送者（等空位/关闭）共享的 futex 字：每次入队、每次有界出队、每次 close 在锁内递增 `seq` 后唤醒所有等待者（`FUTEX_WAKE_PRIVATE, INT_MAX`），等待者在锁内快照 `seq`、解锁后 `FUTEX_WAIT_PRIVATE`，醒后重新在锁内检查状态，避免丢失唤醒；无界 Channel 发送从不阻塞，出队不递增 `seq`。
+- **公有标签**（H x64 调用约定：参数 RDI/RSI/RDX/…，结果 RAX，保留 RBX/RBP/R12-R15）：
+  - `h_rt_thread_spawn(RDI=closure) -> RAX=handle`
+  - `h_rt_thread_join(RDI=handle) -> RAX=0`（worker panic 时在调用线程重抛）
+  - `h_rt_thread_join_capture(RDI=handle) -> RAX=错误消息数据指针或 0`（永不 panic，供 `test` 模式使用）
+  - `h_rt_channel_new() -> RAX=Channel*`（无界）；`h_rt_channel_new_cap(RDI=capacity) -> RAX=Channel*`（`capacity<=0` panic `channel capacity must be positive`）
+  - `h_rt_channel_send(RDI=ch, RSI=value, RDX=clone_fn_or_0)`、`h_rt_channel_try_send(...) -> RAX=0/1`（有界满返回 0；已关闭 panic `send() on a closed channel`；`clone_fn` 在锁外以 `RDI=value -> RAX=克隆值` 调用，节点也在锁外分配，OOM panic 不持锁）
+  - `h_rt_channel_recv(RDI=ch) -> RAX=value`（阻塞；关闭且空 panic `recv() on a closed empty channel`；有界出队递增 `seq` 并唤醒阻塞发送者）
+  - `h_rt_channel_try_recv(RDI=ch) -> RAX=Option block`（非阻塞；关闭后已入队值仍可排空，None 不 panic）
+  - `h_rt_channel_close(RDI=ch)`（幂等；置 `closed=1`、递增 `seq`、唤醒所有等待者；阻塞发送者醒来后 panic）、`_is_closed`/`_is_empty`/`_len`
+- **spawn 闭包 ABI**：闭包对象 `[0]=代码指针, [8...]=捕获槽`（与 §12 一致）。子线程入口经 `arch_prctl(ARCH_GET_FS)` 取回 `ThreadState*`，读取闭包指针，置 `R10=closure+8`、代码指针入 `RAX`，将 `RDI/RSI/RDX/RCX/R8/R9` 与 `XMM0-XMM7` 清零后 `call reg`；正常返回后置 `done=1`、唤醒 joiner、`exit(60)`。捕获按值在闭包创建时完成（聚合捕获深拷贝），worker 只读环境。
+- **兼容性**：非线程程序在 `_start` 仅多一条 `arch_prctl(ARCH_SET_FS, 0)`；`h_rt_panic` 主线程路径行为/输出字节不变（panic 夹具全部通过）；`h_rt_alloc` 单线程语义与块布局（`[ret-8]=total`）不变。
+
+### 17.2 代码生成与 CLI（`src/x64_codegen.cpp`、`src/main.cpp`）
+
+- **类型**：`checkValueType` 接受 `TypeKind::Channel`（递归校验元素类型为值类型；Channel/JoinHandle 是 8 字节堆句柄，`needsClone=false` 按指针复制，不深拷贝共享句柄）与 `TypeKind::JoinHandle`（无类型实参）；`typeKey` 新增 `c[<elem>]`/`h`。可作为局部/参数/返回值/字段/数组元素（如 `Array<JoinHandle>`）/泛型实参/`const` 等。
+- **内置函数**：`spawn(closure)` 求值闭包后 `call h_rt_thread_spawn`；`channel()`/`channel(cap)` 分别 `call h_rt_channel_new`/`h_rt_channel_new_cap`。
+- **Channel 方法**：`send`/`try_send`（先求值接收者再求值值；Float 元素经位模式槽传递；聚合元素通过 `ensureCloneHelper` 生成 `h_clone_T*` 作为 `clone_fn` 传入；`send` 返回 Unit=0、`try_send` 返回 Bool）、`recv`（Float 结果从 RAX 位模式转回 XMM0）、`try_recv`（Option 块指针）、`close`（Unit=0）、`is_closed`、`is_empty`、`len`；未知方法给清晰 `Channel method '...' is not supported by the x64 backend yet`。`JoinHandle.join()` 调 `h_rt_thread_join`；未知方法同样清晰拒绝。
+- **`test` 模式**：`X64Codegen::generate(testMode=true)` 不再拒绝 Linux x64；`main.cpp` 的 `compileToNative` 把 `testMode` 透传给 `X64Codegen::generate`，`cmdTest` 仅保留 Windows 目标的提前诊断（`x64 backend: test mode not yet supported for the x86_64-windows target`，与既有 Windows 测试一致）。测试模式下：
+  - 不要求用户 `main`，也不发射用户 `main`；顶层非泛型函数改为按需发射（与 ARM64 一致），仅发射被测试体引用到的函数。
+  - 每个 `test "name" { ... }` 发射为无参函数 `h_test_<index>`；生成的 `h_main` 是测试运行器（返回 Int：有失败为 1，否则 0），复用与 ARM64 `emitTestMain` 相同的协议：分配 8 字节闭包 `[h_test_<index>]` → `h_rt_thread_spawn` → `h_rt_thread_join_capture`；错误非 0 时向 stderr 写 `test <name> ... FAILED: <消息>\n` 并把 failed 计数加一；否则向 stdout 写 `test <name> ... ok\n` 并把 passed 计数加一；结束时输出 `<passed> passed, <failed> failed\n`；无测试时输出 `no tests found\n` 并返回 0。测试体在 worker 线程中运行，`assert`/`panic` 被捕获为该测试失败而不终止运行器，输出格式与退出码和 ARM64 逐字节一致。
+- **Windows 目标**：`checkValueType` 对 `Channel<T>`/`JoinHandle` 报 `... is not supported by the x86_64-windows target yet`；`spawn()`/`channel()` 报 `spawn() / threads ...`/`channel() / Channel<T> ...`；`emitX64Runtime` 仅在 Linux 分支调用 `emitX64ThreadRuntime`，Windows PE 不包含线程/Channel 辅助代码；`h_rt_panic`/`h_rt_alloc` 的 Windows 版本保持原样（无 `arch_prctl`、无 alloc 锁）。
+
+### 17.3 测试与夹具（`tests/x64/**`）
+
+- 原不支持负例 `channel.hy`、`thread_handle.hy` 转为正向夹具（删除 `tests/x64/unsupported/channel.{hy,err}`、`thread_handle.{hy,err}`，新增 `tests/x64/channel.{hy,out}`、`thread_handle.{hy,out}`）。`tests/x64/unsupported/` 现保留 3 个负例：`extern`、`polymorphic_recursion`、`tcp`。
+- 从 ARM64 运行/探针 golden 复制的正向夹具（`.out`/`.exit`/`.err` 与 ARM64 逐字节一致）：`threads`、`thread_panic`、`thread_panic_join`、`threads_shared`、`channel_basic`、`channel_bounded`、`channel_bounded_capacity_panic`、`channel_closed_panic`、`unbounded_channel_try_send`、`bounded_channel_try_send`、`bounded_channel_blocking`、`bounded_channel_multi`、`bounded_channel_recv_closed_panic`、`bounded_channel_closed_try_send_panic`；另新增 `channel_values`（Float 位模式、`Array`/struct/Option 元素经 `clone_fn` 深拷贝、Bool 有界 try_send、关闭状态；golden 由 ARM64 后端运行生成并逐字节核对）。
+- `tests/x64/test_blocks/`：`core.hy`（4 个通过的 test block）、`fail.hy`（`bad` assert 失败 + `good` 通过）、`panic.hy`（`boom` panic 捕获 + `fine` 通过）、`empty.hy`（无测试，输出 `no tests found`）。
+- `tests/x64/run_x64_tests.py`：把原 `cli/x64-test-mode-clear-error` 替换为 5 项 `test` 模式 CLI 检查：`cli/x64-test-mode-no-tests`（hello 无测试）、`cli/x64-test-mode-pass`（core.hy 4 passed）、`cli/x64-test-mode-failure-capture`（fail.hy：`1 passed, 1 failed`、stderr `test bad ... FAILED: assertion failed`、退出非 0）、`cli/x64-test-mode-panic-capture`（panic.hy：`1 passed, 1 failed`、stderr `test boom ... FAILED: worker boom`、退出非 0）、`cli/x64-test-mode-empty-file`；跨架构主机上为 CLI 测试环境传入 `HYDROGEN_QEMU`。
+- 差分核验：对 18 个线程/Channel 语料（`tests/run` 12 个 + `tests/native_probes` 6 个）与 `channel_values` 用 x64 build + `qemu-x86_64-static` 运行，stdout/stderr/退出码与 ARM64 golden 逐字节一致；另手工覆盖嵌套 spawn、重复 join（错误只被认领一次）、未 join 的 worker panic（进程仍退出 0）、`Channel<Float>`/`Channel<Array<Int>>`/`Channel<struct>`/`Channel<Option<Int>>`、多 worker 并发分配与有界阻塞收发。
+
+### 17.4 验证（2026-12-19，ARM64 Linux 主机 + `qemu-x86_64-static`；`win` 主机关机，未做真实 x86-64/WSL 验证）
+
+- `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
+- `python3 tests/run_tests.py`：**402 passed, 0 failed**（与基线一致；未新增 `tests/run` 夹具）。
+- `python3 tests/native_diff.py --write-report`：**TOTAL: 267/267 passed, 0 failed**（报告仅哈希/时间戳/耗时 churn，已恢复）。
+- `python3 tests/x64/run_x64_tests.py`：**157 passed, 0 failed**（133 个正向/panic 夹具 + 3 个不支持负例 + 21 项 CLI/ELF 检查；基线为 138 = 116 + 5 + 17）。新增 17 个正向夹具（14 个语料复制 + `channel_values` + 2 个原负例转正），删除 2 个不支持负例，CLI 检查由 17 增至 21。
+- `python3 tests/x64_corpus_audit.py`（153 个 `.hy`）：**total=153 matched=143 unsupported=10 failures=0**（基线 125/28；解锁 18 个 Channel/线程用例：`tests/run` 的 `bounded_channel_blocking`、`bounded_channel_capacity_negative`、`bounded_channel_capacity_zero`、`bounded_channel_closed_try_send_panic`、`bounded_channel_close_recv_panic`、`bounded_channel_close_send_panic`、`bounded_channel_multi`、`bounded_channel_recv_closed_panic`、`bounded_channel_try_send`、`thread_panic`、`threads`、`unbounded_channel_try_send`，以及 `tests/native_probes` 的 `channel_basic`、`channel_bounded`、`channel_bounded_capacity_panic`、`channel_closed_panic`、`thread_panic_join`、`threads_shared`）。剩余 10 个均为清晰 `x64 backend:` NativeUnsupported：`Box<T>`（3：`box_recursive_lists`、`box_recursive_trees`、`box_value_semantics`）、`dyn Trait`（4：`dyn_trait_advanced`、`dyn_trait_basic`、`dyn_trait_eq_panic`、`dyn_trait_value_semantics`）、`ffi_demo`（FFI，1）、`match_range_patterns`/`match_struct_patterns`（2）。
+- `python3 tests/stability_smoke.py`：**44 cases, 0 failures**。
+- `./build/hydrogen fmt --check --quiet`：通过（全部 `.hy` 可解析/已格式化）。
+- `X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**。
+- `python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**。
+- `python3 tests/windows/run_windows_tests.py`（本地，无 `--host`）：**174 passed, 0 failed**；Windows 目标仍拒绝 `test` 模式（`cli/test-diagnostic` 通过）且 PE 结构检查未受线程/Channel 改动影响。
+- `bash tests/run_sanitizers.sh`：通过（sanitized 编译器下前端/native/管线扫描 + x64 套件），x64 **157/157**，无 ASan/UBSan 报告。
+
+### 17.5 剩余限制与注意
+
+- 仍为清晰 `x64 backend:` NativeUnsupported：`Box<T>`、`dyn Trait`、FFI/`extern "C"`、范围模式、结构体模式（语言层已实现但 x64 未支持）、TCP/DNS（由并行任务处理）、多态递归深度/实例化上限；Windows 目标上的线程/Channel/JoinHandle/test 模式（设计如此）。
+- 线程栈固定 1 MiB、无 guard page/栈溢出检测；bump 分配器不回收，线程栈与队列节点在进程退出前不释放（与 ARM64 一致，已 join 线程的栈有意不 munmap，因为子线程发布 `done=1` 后仍可能执行唤醒与 exit 的几条指令）。
+- 无 detach、取消、超时等待或 channel select；Channel 单 `seq` futex 字导致唤醒所有等待者（惊群无害）；队列节点每值一个 16 字节节点（有界满时 `try_send` 的节点被放弃，bump 分配器不回收）。
+- FS 基址由线程运行时独占（主线程 0、worker 为 `ThreadState*`），不提供其他 TLS 变量；其他运行时模块与代码生成不写 FS/GS。
+- 验证局限：本工作树所有 x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；`win` 主机关机，未做真实 x86-64 裸机/WSL 验证；裸机 x86-64 的 `arch_prctl`/FS 与 clone/futex 行为依据 Linux x86-64 ABI 实现与 qemu 验证，未在真实 x86-64 硬件上复测。

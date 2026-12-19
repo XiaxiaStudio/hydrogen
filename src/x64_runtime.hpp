@@ -143,6 +143,36 @@ struct X64RuntimeData {
 // and h_rt_str_parse_float_json(RDI=String) -> Option<Float> for the JSON
 // number parser; h_rt_str_parse_float keeps its std::stod/ERANGE semantics.
 //
+// Phase 3e thread/Channel/test-mode additions (Linux target only; the Windows
+// target has no thread support and emits none of these helpers):
+//   h_rt_thread_spawn(RDI=closure) -> RAX=ThreadState* handle
+//       mmap's a 1 MiB stack and clone()s a thread
+//       (CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|PARENT_SETTID|
+//       CHILD_CLEARTID); CLONE_SETTLS installs the ThreadState* as the child's
+//       FS base, which h_rt_panic reads with arch_prctl(ARCH_GET_FS) to
+//       distinguish worker panics (captured in state->error, thread exits,
+//       join re-raises) from main-thread panics (stderr + exit_group(101)).
+//   h_rt_thread_join(RDI=handle) -> RAX=0
+//   h_rt_thread_join_capture(RDI=handle) -> RAX=panic message or 0
+//       Both futex-wait on the done word; the error field is claimed with an
+//       atomic xchg so a second join returns 0.
+//   h_rt_channel_new() / h_rt_channel_new_cap(RDI=capacity) -> RAX=Channel*
+//   h_rt_channel_send(RDI=ch, RSI=value, RDX=clone_fn_or_0)
+//   h_rt_channel_try_send(...) -> RAX=0/1
+//   h_rt_channel_recv(RDI=ch) -> RAX=value
+//   h_rt_channel_try_recv(RDI=ch) -> RAX=Option block [tag(0=Some), payload]
+//   h_rt_channel_close / _is_closed / _is_empty / _len (RDI=ch)
+//       Same 56-byte Channel layout, FIFO linked-list queue, seq futex word and
+//       panic texts as the AArch64 runtime (src/native_rt_thread.cpp).  Channel
+//       and allocator spinlocks use an atomic `xchg` (Asm::xchg) acquire and a
+//       TSO release store; blocking waits use FUTEX_WAIT_PRIVATE/WAKE_PRIVATE.
+//   emitX64Start clears the FS base (ARCH_SET_FS, 0) on the main thread so
+//       h_rt_panic's ARCH_GET_FS check sees 0 there and the ThreadState* on
+//       workers.
+// h_rt_alloc on Linux is guarded by the global spinlock h_rt__alloc_lock so
+// concurrent allocations from several threads are safe; its OOM path releases
+// the lock before panicking.
+//
 // Value aggregates (Struct/Enum/Array of aggregates) additionally use
 // per-concrete-type clone/equality helpers emitted by x64_codegen (labels
 // h_clone_T<n> / h_eq_T<n>), which follow the same H calling convention:

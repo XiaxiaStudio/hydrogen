@@ -277,6 +277,26 @@ struct X64Codegen::Impl {
                 checkValueType(t->args[1], loc, what + " (map value)", depth + 1);
                 return;
             }
+            case TypeKind::Channel: {
+                // Channels are shared heap handles (an 8-byte pointer slot).
+                // The element type must itself be a value type; Channel<T>
+                // and JoinHandle are handles, never cloned.
+                if (target_ == X64Target::Windows) {
+                    unsupported(loc, what + ": type '" + typeToString(t) +
+                                         "' is not supported by the x86_64-windows target yet");
+                }
+                if (t->args.empty()) {
+                    unsupported(loc, what + ": channel type is missing its element type");
+                }
+                checkValueType(t->args[0], loc, what + " (channel element)", depth + 1);
+                return;
+            }
+            case TypeKind::JoinHandle:
+                if (target_ == X64Target::Windows) {
+                    unsupported(loc, what + ": type '" + typeToString(t) +
+                                         "' is not supported by the x86_64-windows target yet");
+                }
+                return;
             case TypeKind::Struct: {
                 if (!t->sdef) {
                     unsupported(loc, what + ": struct type is unknown");
@@ -597,6 +617,10 @@ struct X64Codegen::Impl {
                 return "m[" +
                        (t->args.size() > 0 ? typeKey(t->args[0]) : std::string("?")) + "," +
                        (t->args.size() > 1 ? typeKey(t->args[1]) : std::string("?")) + "]";
+            case TypeKind::Channel:
+                return "c[" +
+                       (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::JoinHandle: return "h";
             case TypeKind::Struct: {
                 std::string k = "S" +
                                 std::to_string(reinterpret_cast<uintptr_t>(t->sdef)) + "<";
@@ -3481,6 +3505,80 @@ struct X64Codegen::Impl {
             }
             unsupported(e->loc, "String method '" + name + "' is not supported by the x64 backend yet");
         }
+        if (rt->kind == TypeKind::Channel) {
+            if (target_ == X64Target::Windows) {
+                unsupported(e->loc,
+                            "Channel methods are not supported by the x86_64-windows target yet");
+            }
+            TypePtr elemT = rt->args.empty() ? nullptr : concrete(rt->args[0]);
+            if (name == "send" || name == "try_send") {
+                need(1);
+                // Evaluation order: receiver, then value.  The runtime clones
+                // aggregate elements outside the channel lock via clone_fn
+                // (RDX = 0 for primitives/strings/handles).
+                int chSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(chSlot), RAX);
+                evalExpr(e->args[0]);
+                int valSlot = allocSlot();
+                storeResult(valSlot, elemT);
+                if (elemT && needsClone(elemT)) {
+                    std::string cl = ensureCloneHelper(elemT);
+                    a_.movAbs(RDX, cl);
+                } else {
+                    a_.movImm(RDX, 0);
+                }
+                a_.mov(RSI, slotMem(valSlot));
+                a_.mov(RDI, slotMem(chSlot));
+                a_.call(name == "send" ? "h_rt_channel_send" : "h_rt_channel_try_send");
+                if (name == "send") a_.movImm(RAX, 0);  // Unit result
+                return;
+            }
+            if (name == "recv") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_channel_recv");
+                if (elemT && isFloatType(elemT)) a_.movqToXmm(XMM0, RAX);
+                return;
+            }
+            if (name == "try_recv") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_channel_try_recv");
+                return;
+            }
+            if (name == "close" || name == "is_closed" || name == "is_empty" ||
+                name == "len") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call(name == "close"            ? "h_rt_channel_close"
+                        : name == "is_closed"      ? "h_rt_channel_is_closed"
+                        : name == "is_empty"       ? "h_rt_channel_is_empty"
+                                                   : "h_rt_channel_len");
+                if (name == "close") a_.movImm(RAX, 0);  // Unit result
+                return;
+            }
+            unsupported(e->loc, "Channel method '" + name +
+                                    "' is not supported by the x64 backend yet");
+        }
+        if (rt->kind == TypeKind::JoinHandle) {
+            if (target_ == X64Target::Windows) {
+                unsupported(e->loc,
+                            "JoinHandle methods are not supported by the x86_64-windows target yet");
+            }
+            if (name == "join") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_thread_join");
+                return;
+            }
+            unsupported(e->loc, "JoinHandle method '" + name +
+                                    "' is not supported by the x64 backend yet");
+        }
         if (rt->kind == TypeKind::Array) {
             TypePtr et = concrete(rt->args.empty() ? nullptr : rt->args[0]);
             auto evalElemIntoSlot = [&](const ExprPtr& arg, int slot) {
@@ -4957,6 +5055,36 @@ struct X64Codegen::Impl {
             a_.movqToXmm(XMM0, RAX);
             return;
         }
+        if (name == "spawn") {
+            if (target_ == X64Target::Windows) {
+                unsupported(e->loc,
+                            "spawn() / threads are not supported by the x86_64-windows target yet");
+            }
+            need(1);
+            // The argument is a zero-argument closure: a pointer to
+            // [code_ptr, captures...] (see evalLambda).  The runtime starts a
+            // thread that invokes the closure with R10 = closure + 8.
+            evalExpr(e->args[0]);
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_thread_spawn");
+            return;
+        }
+        if (name == "channel") {
+            if (target_ == X64Target::Windows) {
+                unsupported(e->loc,
+                            "channel() / Channel<T> is not supported by the x86_64-windows target yet");
+            }
+            if (e->args.size() == 1) {
+                // channel<T>(capacity): the runtime validates capacity > 0.
+                evalExpr(e->args[0]);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_channel_new_cap");
+                return;
+            }
+            need(0);
+            a_.call("h_rt_channel_new");
+            return;
+        }
         unsupported(e->loc, "builtin '" + name + "' is not supported by the x64 backend yet");
     }
 
@@ -6144,16 +6272,149 @@ struct X64Codegen::Impl {
     }
 
     // ------------------------------------------------------------------
+    // Test mode (`hydrogen test`, mirrors native_codegen.cpp emitTestMain /
+    // emitTestFunction): each test body becomes a zero-argument function
+    // `h_test_<index>` run on a spawned worker thread; the worker's panic is
+    // captured by join_capture and reported as FAILED, so the runner keeps
+    // going.  h_main is the test runner and returns 0 when all tests passed,
+    // 1 otherwise (the CLI maps a non-zero process exit to a failed file).
+    // ------------------------------------------------------------------
+
+    // Write static text to fd (1 = stdout, 2 = stderr) via h_rt_write.
+    void emitTestWriteStatic(int fd, const std::string& text) {
+        std::string lbl = a_.addString(text);
+        loadStrChars(RSI, lbl);
+        a_.movImm(RDX, static_cast<uint64_t>(text.size()));
+        a_.movImm(RDI, static_cast<uint64_t>(fd));
+        a_.call("h_rt_write");
+    }
+
+    void emitTestFunction(TestDecl* t, const std::string& label) {
+        retType_ = makePrimType(TypeKind::Unit);
+        retLabel_ = newLabel("tret");
+        scopes_.clear();
+        loops_.clear();
+        slots_ = 0;
+        envSlot_ = -1;
+        a_.bind(label);
+        a_.push(RBP);
+        a_.mov(RBP, RSP);
+        size_t frameAt = a_.emitFrameSubPlaceholder();
+        pushScope();
+        genBlock(t->body);
+        a_.movImm(RAX, 0);  // Unit result
+        a_.bind(retLabel_);
+        a_.mov(RSP, RBP);
+        a_.pop(RBP);
+        a_.ret();
+        long long frame = (static_cast<long long>(slots_) * 8 + 15) / 16 * 16;
+        if (frame > 0x7FFFFFF0LL) {
+            unsupported(t->loc, "test '" + t->name + "' uses too many local variables for the x64 backend");
+        }
+        a_.patchFrameSub(frameAt, static_cast<uint32_t>(frame));
+        popScope();
+        scopes_.clear();
+        loops_.clear();
+        retType_ = nullptr;
+        retLabel_.clear();
+    }
+
+    void emitTestMain() {
+        retType_ = makePrimType(TypeKind::Int);
+        retLabel_ = newLabel("testmain_ret");
+        scopes_.clear();
+        loops_.clear();
+        slots_ = 0;
+        envSlot_ = -1;
+        a_.bind("h_main");
+        a_.push(RBP);
+        a_.mov(RBP, RSP);
+        size_t frameAt = a_.emitFrameSubPlaceholder();
+        int passedSlot = allocSlot();
+        int failedSlot = allocSlot();
+        int closureSlot = allocSlot();
+        int errSlot = allocSlot();
+        a_.movImm(RAX, 0);
+        a_.mov(slotMem(passedSlot), RAX);
+        a_.mov(slotMem(failedSlot), RAX);
+        if (sem_.tests.empty()) {
+            emitTestWriteStatic(1, "no tests found\n");
+        } else {
+            for (TestDecl* t : sem_.tests) {
+                std::string okL = newLabel("test_ok");
+                std::string nextL = newLabel("test_next");
+                // Closure block: [0] = h_test_<index>.
+                a_.movImm(RDI, 8);
+                a_.call("h_rt_alloc");
+                a_.mov(slotMem(closureSlot), RAX);
+                a_.mov(R11, slotMem(closureSlot));
+                a_.movAbs(RCX, "h_test_" + std::to_string(t->index));
+                a_.mov(Mem::at(R11, 0), RCX);
+                // Run the test on a worker thread and wait for its panic.
+                a_.mov(RDI, slotMem(closureSlot));
+                a_.call("h_rt_thread_spawn");
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_thread_join_capture");
+                a_.test(RAX, RAX);
+                a_.jcc(E, okL);
+                a_.mov(slotMem(errSlot), RAX);
+                emitTestWriteStatic(2, "test " + t->name + " ... FAILED: ");
+                a_.mov(RSI, slotMem(errSlot));
+                a_.mov(RDX, Mem::at(RSI, -8));
+                a_.movImm(RDI, 2);
+                a_.call("h_rt_write");
+                emitTestWriteStatic(2, "\n");
+                a_.mov(RAX, slotMem(failedSlot));
+                a_.addImm(RAX, 1);
+                a_.mov(slotMem(failedSlot), RAX);
+                a_.jmp(nextL);
+                a_.bind(okL);
+                emitTestWriteStatic(1, "test " + t->name + " ... ok\n");
+                a_.mov(RAX, slotMem(passedSlot));
+                a_.addImm(RAX, 1);
+                a_.mov(slotMem(passedSlot), RAX);
+                a_.bind(nextL);
+            }
+            a_.mov(RDI, slotMem(passedSlot));
+            a_.call("h_rt_i64_to_str");
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_print_str");
+            emitTestWriteStatic(1, " passed, ");
+            a_.mov(RDI, slotMem(failedSlot));
+            a_.call("h_rt_i64_to_str");
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_print_str");
+            emitTestWriteStatic(1, " failed\n");
+        }
+        // Exit code: 1 when any test failed, 0 otherwise.
+        a_.mov(RAX, slotMem(failedSlot));
+        a_.test(RAX, RAX);
+        a_.setcc(NE, RAX);
+        a_.movzx8(RAX, RAX);
+        a_.bind(retLabel_);
+        a_.mov(RSP, RBP);
+        a_.pop(RBP);
+        a_.ret();
+        long long frame = (static_cast<long long>(slots_) * 8 + 15) / 16 * 16;
+        if (frame > 0x7FFFFFF0LL) {
+            unsupported(SourceLoc{}, "test runner uses too many local variables for the x64 backend");
+        }
+        a_.patchFrameSub(frameAt, static_cast<uint32_t>(frame));
+        scopes_.clear();
+        loops_.clear();
+        retType_ = nullptr;
+        retLabel_.clear();
+    }
+
+    // ------------------------------------------------------------------
     // Entry point
     // ------------------------------------------------------------------
 
     std::vector<uint8_t> run(bool testMode, X64Target target) {
         target_ = target;
         const bool windows = target_ == X64Target::Windows;
-        if (testMode) {
-            unsupported(SourceLoc{}, windows
-                                         ? "test mode is not supported by the x86_64-windows target yet"
-                                         : "test mode is not supported by the x64 backend yet");
+        if (testMode && windows) {
+            unsupported(SourceLoc{}, "test mode is not supported by the x86_64-windows target yet");
         }
         for (FnDecl* fn : sem_.top_functions) {
             if (fn->is_extern) {
@@ -6163,7 +6424,7 @@ struct X64Codegen::Impl {
             }
         }
         auto mainIt = sem_.functions.find("main");
-        if (mainIt == sem_.functions.end()) {
+        if (!testMode && mainIt == sem_.functions.end()) {
             unsupported(SourceLoc{}, "no main function found (add 'fn main() { ... }')");
         }
         // The Windows target resolves absolute addresses (movAbs) with
@@ -6175,11 +6436,21 @@ struct X64Codegen::Impl {
         // still diagnosed). Generic functions and methods are emitted on
         // demand from ensureFunction/ensureMethod, once per concrete
         // type-argument set.
-        for (FnDecl* fn : sem_.top_functions) {
-            if (fn->type_param_count != 0 || !fn->type_params.empty()) continue;
-            ensureFunction(fn, {});
+        if (!testMode) {
+            for (FnDecl* fn : sem_.top_functions) {
+                if (fn->type_param_count != 0 || !fn->type_params.empty()) continue;
+                ensureFunction(fn, {});
+            }
         }
-        ensureFunction(mainIt->second, {});
+        if (testMode) {
+            for (TestDecl* t : sem_.tests) {
+                std::string label = "h_test_" + std::to_string(t->index);
+                pushWork([this, t, label]() { emitTestFunction(t, label); });
+            }
+            emitTestMain();
+        } else {
+            ensureFunction(mainIt->second, {});
+        }
         // Drain all queued function/method/lambda work. Tasks may enqueue
         // further instantiations (generic calls inside generic bodies,
         // lambdas, ...) which are processed until the queue is empty.

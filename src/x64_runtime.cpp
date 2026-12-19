@@ -6731,6 +6731,812 @@ static void emitX64JsonRuntime(Asm& a) {
     emitX64JsonEqAccessors(a);
 }
 
+// ---------------------------------------------------------------------------
+// Thread / JoinHandle / Channel runtime (x86-64 Linux).
+//
+// Mirrors src/native_rt_thread.cpp and src/native_rt_thread.hpp (the AArch64
+// reference implementation): the same ThreadState (64 bytes), Channel
+// (56 bytes), queue node (16 bytes) and Option (16 bytes) layouts, the same
+// queue/seq/wakeup protocol and the same panic messages.
+//
+// Syscalls (x86-64 Linux):
+//   clone (56)   CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|
+//                CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|
+//                CLONE_CHILD_CLEARTID; stack = mmap'd 1 MiB region; tls =
+//                ThreadState* (installed as the child's FS base).  x86-64
+//                clone argument order differs from arm64: flags=RDI,
+//                stack=RSI, parent_tidptr=RDX, child_tidptr=R10, tls=R8.
+//   mmap (9)     thread stack: PROT_READ|PROT_WRITE, MAP_PRIVATE|ANONYMOUS.
+//   exit (60)    ends only the calling thread (normal completion and worker
+//                panic); exit_group is used only by the main-thread panic.
+//   futex (202)  FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE on the join done
+//                word and the channel seq word.
+//   arch_prctl (158) ARCH_GET_FS reads the current thread's FS base, which
+//                IS its ThreadState* for workers and 0 on the main thread
+//                (emitX64Start clears FS with ARCH_SET_FS, 0). h_rt_panic
+//                uses this to decide between the main-thread and worker
+//                panic paths without relying on any GPR.
+//   sched_yield (24)  spinlock contention backoff.
+//
+// Locking: the allocator spinlock and every channel spinlock are acquired
+// with an atomic xchg (implicitly LOCKed on x86-64, full barrier) and
+// released with a plain store (x86 TSO release store).  Every blocking wait
+// snapshots the futex word under the lock, unlocks, then waits; the x86 TSO
+// release store + xchg acquire pair makes the shared state visible.
+//
+// Calling convention: same H x64 ABI as the rest of the runtime (args in
+// RDI, RSI, RDX, RCX, R8, R9, result in RAX; RBX/RBP/R12-R15 and RSP
+// preserved).  Closure ABI for spawn: closure object [0]=code pointer,
+// [8...]=captures; the child calls the code pointer with R10 = closure + 8
+// and zero integer/SSE argument registers, exactly like a zero-argument
+// closure call.
+//
+// Public labels:
+//   h_rt_thread__lock(RDI=lock addr) / h_rt_thread__unlock(RDI=lock addr)
+//   h_rt_thread__wake(RDI=futex addr) / h_rt_thread__wait(RDI=addr, RSI=val)
+//   h_rt_thread_spawn(RDI=closure) -> RAX=handle (ThreadState*)
+//   h_rt_thread_join(RDI=handle) -> RAX=0 (re-panics on worker error)
+//   h_rt_thread_join_capture(RDI=handle) -> RAX=error msg ptr or 0
+//   h_rt_channel_new() -> RAX=Channel*
+//   h_rt_channel_new_cap(RDI=capacity) -> RAX=Channel*
+//   h_rt_channel_send(RDI=ch, RSI=value, RDX=clone_fn_or_0)
+//   h_rt_channel_try_send(RDI=ch, RSI=value, RDX=clone_fn_or_0) -> RAX=0/1
+//   h_rt_channel_recv(RDI=ch) -> RAX=value
+//   h_rt_channel_try_recv(RDI=ch) -> RAX=Option block
+//   h_rt_channel_close(RDI=ch)
+//   h_rt_channel_is_closed(RDI=ch) -> 0/1
+//   h_rt_channel_is_empty(RDI=ch) -> 0/1
+//   h_rt_channel_len(RDI=ch) -> RAX=count
+// ---------------------------------------------------------------------------
+constexpr uint32_t X64_TS_CLOSURE = 0;
+constexpr uint32_t X64_TS_STACK_BASE = 8;
+constexpr uint32_t X64_TS_STACK_SIZE = 16;
+constexpr uint32_t X64_TS_ERROR = 24;
+constexpr uint32_t X64_TS_DONE = 32;
+constexpr uint32_t X64_TS_TID = 40;
+constexpr uint32_t X64_TS_SIZE = 64;
+
+constexpr uint32_t X64_CH_LOCK = 0;
+constexpr uint32_t X64_CH_HEAD = 8;
+constexpr uint32_t X64_CH_TAIL = 16;
+constexpr uint32_t X64_CH_CLOSED = 24;
+constexpr uint32_t X64_CH_SEQ = 32;
+constexpr uint32_t X64_CH_CAP = 40;
+constexpr uint32_t X64_CH_COUNT = 48;
+constexpr uint32_t X64_CH_SIZE = 56;
+
+constexpr uint32_t X64_NODE_VALUE = 0;
+constexpr uint32_t X64_NODE_NEXT = 8;
+constexpr uint32_t X64_NODE_SIZE = 16;
+
+constexpr uint32_t X64_OPTION_TAG = 0;
+constexpr uint32_t X64_OPTION_PAYLOAD = 8;
+constexpr uint32_t X64_OPTION_SIZE = 16;
+
+constexpr uint64_t X64_THREAD_STACK_BYTES = 1ULL << 20;  // 1 MiB
+
+constexpr uint64_t X64_CLONE_FLAGS =
+    (1ULL << 8) |   // CLONE_VM
+    (1ULL << 9) |   // CLONE_FS
+    (1ULL << 10) |  // CLONE_FILES
+    (1ULL << 11) |  // CLONE_SIGHAND
+    (1ULL << 16) |  // CLONE_THREAD
+    (1ULL << 18) |  // CLONE_SYSVSEM
+    (1ULL << 19) |  // CLONE_SETTLS
+    (1ULL << 20) |  // CLONE_PARENT_SETTID
+    (1ULL << 21);   // CLONE_CHILD_CLEARTID
+
+constexpr uint64_t X64_SYS_MMAP = 9;
+constexpr uint64_t X64_SYS_SCHED_YIELD = 24;
+constexpr uint64_t X64_SYS_CLONE = 56;
+constexpr uint64_t X64_SYS_EXIT = 60;
+constexpr uint64_t X64_SYS_ARCH_PRCTL = 158;
+constexpr uint64_t X64_SYS_FUTEX = 202;
+constexpr uint64_t X64_ARCH_SET_FS = 0x1002;
+constexpr uint64_t X64_ARCH_GET_FS = 0x1003;
+constexpr uint64_t X64_FUTEX_WAIT_PRIVATE = 128;
+constexpr uint64_t X64_FUTEX_WAKE_PRIVATE = 129;
+constexpr int32_t X64_INT_MAX = 0x7FFFFFFF;
+
+void emitX64ThreadRuntime(Asm& a, X64RuntimeData& data) {
+    std::string msgSendClosed = a.addString("send() on a closed channel");
+    std::string msgRecvClosed = a.addString("recv() on a closed empty channel");
+    std::string msgCap = a.addString("channel capacity must be positive");
+    std::string msgCloneFail = a.addString("failed to create thread");
+
+    // -----------------------------------------------------------------
+    // Internal helpers: spinlock, futex wait/wake.  Only RAX/RCX/R11
+    // (caller-saved) are clobbered so callers may keep live state in
+    // RBX/R12-R15 and even in RDI/RSI/RDX/R8/R9/R10 across unlock/wait.
+    // -----------------------------------------------------------------
+    {
+        // h_rt_thread__lock(RDI=lock address)
+        a.bind("h_rt_thread__lock");
+        std::string tryL = a.newLabel("lk_try");
+        std::string busyL = a.newLabel("lk_busy");
+        std::string acqL = a.newLabel("lk_acq");
+        a.bind(tryL);
+        a.movImm(RAX, 1);
+        a.xchg(Mem::at(RDI, 0), RAX);  // atomically store 1, RAX = old
+        a.test(RAX, RAX);
+        a.jcc(E, acqL);
+        a.bind(busyL);
+        a.mov(RAX, Mem::at(RDI, 0));
+        a.test(RAX, RAX);
+        a.jcc(E, tryL);
+        a.movImm(RAX, X64_SYS_SCHED_YIELD);
+        a.syscall();
+        a.jmp(busyL);
+        a.bind(acqL);
+        a.ret();
+    }
+    {
+        // h_rt_thread__unlock(RDI=lock address): release store (TSO).
+        a.bind("h_rt_thread__unlock");
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(RDI, 0), RAX);
+        a.ret();
+    }
+    {
+        // h_rt_thread__wake(RDI=futex word address): FUTEX_WAKE_PRIVATE,
+        // INT_MAX.
+        a.bind("h_rt_thread__wake");
+        a.movImm(RSI, X64_FUTEX_WAKE_PRIVATE);
+        a.movImm(RDX, static_cast<uint64_t>(X64_INT_MAX));
+        a.movImm(R10, 0);
+        a.movImm(R8, 0);
+        a.movImm(R9, 0);
+        a.movImm(RAX, X64_SYS_FUTEX);
+        a.syscall();
+        a.ret();
+    }
+    {
+        // h_rt_thread__wait(RDI=futex word address, RSI=expected):
+        // FUTEX_WAIT_PRIVATE with a NULL timeout.  Returns 0 on wake or a
+        // negative errno (-EAGAIN / -EINTR); callers re-check state.
+        a.bind("h_rt_thread__wait");
+        a.mov(RDX, RSI);
+        a.movImm(RSI, X64_FUTEX_WAIT_PRIVATE);
+        a.movImm(R10, 0);
+        a.movImm(R8, 0);
+        a.movImm(R9, 0);
+        a.movImm(RAX, X64_SYS_FUTEX);
+        a.syscall();
+        a.ret();
+    }
+
+    // -----------------------------------------------------------------
+    // Threads
+    // -----------------------------------------------------------------
+
+    // h_rt_thread_spawn(RDI=closure) -> RAX=handle (ThreadState*)
+    {
+        a.bind("h_rt_thread_spawn");
+        std::string childL = a.newLabel("spawn_child");
+        std::string childHalt = a.newLabel("spawn_childhalt");
+        std::string cloneFail = a.newLabel("spawn_clonefail");
+        std::string stackFail = a.newLabel("spawn_stackfail");
+
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.push(RBX);
+        a.push(R12);
+        a.push(R13);
+        a.push(R14);
+        // Entry RSP%16==8; after push rbp + 4 pushes RSP%16==0.
+        a.mov(RBX, RDI);  // closure
+        a.movImm(RDI, X64_TS_SIZE);
+        a.call("h_rt_alloc");
+        a.mov(R12, RAX);  // state
+        a.movImm(RAX, 0);
+        for (uint32_t off = 0; off < X64_TS_SIZE; off += 8) {
+            a.mov(Mem::at(R12, off), RAX);
+        }
+        a.mov(Mem::at(R12, X64_TS_CLOSURE), RBX);
+
+        // Dedicated 1 MiB stack: mmap(NULL, 1 MiB, RW, PRIVATE|ANON, -1, 0).
+        a.movImm(RDI, 0);
+        a.movImm(RSI, X64_THREAD_STACK_BYTES);
+        a.movImm(RDX, 3);     // PROT_READ | PROT_WRITE
+        a.movImm(R10, 0x22);  // MAP_PRIVATE | MAP_ANONYMOUS
+        a.movImm(R8, 0xFFFFFFFFFFFFFFFFULL);
+        a.movImm(R9, 0);
+        a.movImm(RAX, X64_SYS_MMAP);
+        a.syscall();
+        a.movImm(RCX, kMmapErrorLimit);
+        a.cmp(RAX, RCX);
+        a.jcc(AE, stackFail);
+        a.mov(R13, RAX);  // stack base
+        a.mov(Mem::at(R12, X64_TS_STACK_BASE), R13);
+        a.movImm(RCX, X64_THREAD_STACK_BYTES);
+        a.mov(Mem::at(R12, X64_TS_STACK_SIZE), RCX);
+        a.mov(R14, R13);
+        a.add(R14, RCX);  // stack top (page aligned => 16-byte aligned)
+
+        // clone(flags, stack_top, &state->tid, &state->tid, state).
+        // The child resumes after the syscall with RAX==0 and RSP==stack_top;
+        // CLONE_SETTLS installs state into the child's FS base.
+        a.movImm(RDI, X64_CLONE_FLAGS);
+        a.mov(RSI, R14);
+        a.lea(RDX, Mem::at(R12, X64_TS_TID));
+        a.lea(R10, Mem::at(R12, X64_TS_TID));
+        a.mov(R8, R12);
+        a.movImm(RAX, X64_SYS_CLONE);
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(E, childL);
+        a.movImm(RCX, kMmapErrorLimit);
+        a.cmp(RAX, RCX);
+        a.jcc(AE, cloneFail);
+        a.mov(Mem::at(R12, X64_TS_TID), RAX);
+        a.mov(RAX, R12);
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+
+        // ---- child branch: RSP is the new stack top --------------------
+        a.bind(childL);
+        // Recover state from the FS base installed by CLONE_SETTLS.
+        a.subImm(RSP, 16);
+        a.movImm(RDI, X64_ARCH_GET_FS);
+        a.mov(RSI, RSP);
+        a.movImm(RAX, X64_SYS_ARCH_PRCTL);
+        a.syscall();
+        a.mov(R12, Mem::at(RSP, 0));
+        a.addImm(RSP, 16);
+        // Invoke the closure: R10 = env (closure+8), code pointer via RAX,
+        // zero argument registers.
+        a.mov(RBX, Mem::at(R12, X64_TS_CLOSURE));
+        a.lea(R10, Mem::at(RBX, 8));
+        a.mov(RAX, Mem::at(RBX, 0));
+        a.movImm(RDI, 0);
+        a.movImm(RSI, 0);
+        a.movImm(RDX, 0);
+        a.movImm(RCX, 0);
+        a.movImm(R8, 0);
+        a.movImm(R9, 0);
+        a.movImm(R11, 0);
+        for (int x = 0; x < 8; ++x) a.movqToXmm(static_cast<int>(XMM0) + x, R11);
+        a.callReg(RAX);
+        // Normal completion: publish done = 1 (x86 TSO: earlier stores are
+        // visible before this one), wake joiners, exit only this thread.
+        a.movImm(RAX, 1);
+        a.mov(Mem::at(R12, X64_TS_DONE), RAX);
+        a.lea(RDI, Mem::at(R12, X64_TS_DONE));
+        a.call("h_rt_thread__wake");
+        a.movImm(RDI, 0);
+        a.movImm(RAX, X64_SYS_EXIT);
+        a.syscall();
+        a.bind(childHalt);
+        a.ud2();
+
+        // ---- failure paths (no lock held) ------------------------------
+        a.bind(cloneFail);
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        loadStrChars(a, RDI, msgCloneFail);
+        a.jmp("h_rt_panic");
+        a.bind(stackFail);
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        loadStrChars(a, RDI, data.msgOom);
+        a.jmp("h_rt_panic");
+    }
+
+    // h_rt_thread_join_capture(RDI=handle) -> RAX=error msg ptr or 0
+    {
+        a.bind("h_rt_thread_join_capture");
+        std::string noneL = a.newLabel("jcap_none");
+        std::string waitL = a.newLabel("jcap_wait");
+        std::string doneL = a.newLabel("jcap_done");
+        a.test(RDI, RDI);
+        a.jcc(E, noneL);
+        a.push(RBX);  // entry 8 -> 0
+        a.mov(RBX, RDI);
+        a.bind(waitL);
+        a.mov(RAX, Mem::at(RBX, X64_TS_DONE));
+        a.test(RAX, RAX);
+        a.jcc(NE, doneL);
+        a.lea(RDI, Mem::at(RBX, X64_TS_DONE));
+        a.movImm(RSI, 0);
+        a.call("h_rt_thread__wait");
+        a.jmp(waitL);
+        a.bind(doneL);
+        // Atomically claim and clear the error field so exactly one joiner
+        // observes a worker panic; repeated joins return 0.
+        a.movImm(RAX, 0);
+        a.xchg(Mem::at(RBX, X64_TS_ERROR), RAX);
+        a.pop(RBX);
+        a.ret();
+        a.bind(noneL);
+        a.movImm(RAX, 0);
+        a.ret();
+    }
+
+    // h_rt_thread_join(RDI=handle) -> RAX=0, or re-panic on worker error.
+    {
+        a.bind("h_rt_thread_join");
+        std::string okL = a.newLabel("join_ok");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.call("h_rt_thread_join_capture");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.test(RAX, RAX);
+        a.jcc(E, okL);
+        a.mov(RDI, RAX);
+        a.jmp("h_rt_panic");  // RSP%16==8: same as a normal call entry
+        a.bind(okL);
+        a.movImm(RAX, 0);
+        a.ret();
+    }
+
+    // -----------------------------------------------------------------
+    // Channels
+    // -----------------------------------------------------------------
+
+    // h_rt_channel__alloc(RDI=cap) -> RAX=Channel*
+    {
+        a.bind("h_rt_channel__alloc");
+        a.push(RBX);  // entry 8 -> 0
+        a.mov(RBX, RDI);
+        a.movImm(RDI, X64_CH_SIZE);
+        a.call("h_rt_alloc");
+        a.movImm(R8, 0);
+        for (uint32_t off = 0; off < X64_CH_SIZE; off += 8) {
+            a.mov(Mem::at(RAX, off), R8);
+        }
+        a.mov(Mem::at(RAX, X64_CH_CAP), RBX);
+        a.pop(RBX);
+        a.ret();
+    }
+
+    // h_rt_channel_new() -> RAX=Channel* (legacy/unbounded)
+    {
+        a.bind("h_rt_channel_new");
+        a.movImm(RDI, 0);
+        a.jmp("h_rt_channel__alloc");
+    }
+
+    // h_rt_channel_new_cap(RDI=capacity) -> RAX=Channel*
+    {
+        a.bind("h_rt_channel_new_cap");
+        std::string okL = a.newLabel("chnew_ok");
+        a.test(RDI, RDI);
+        a.jcc(G, okL);
+        loadStrChars(a, RDI, msgCap);
+        a.jmp("h_rt_panic");
+        a.bind(okL);
+        a.jmp("h_rt_channel__alloc");
+    }
+
+    // h_rt_channel_send(RDI=ch, RSI=value, RDX=clone_fn)
+    {
+        a.bind("h_rt_channel_send");
+        std::string noCloneL = a.newLabel("send_noclone");
+        std::string loopL = a.newLabel("send_loop");
+        std::string closedL = a.newLabel("send_closed");
+        std::string hasTailL = a.newLabel("send_hastail");
+        std::string setTailL = a.newLabel("send_settail");
+        std::string notFullL = a.newLabel("send_notfull");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.push(RBX);
+        a.push(R12);
+        a.push(R13);
+        a.push(R14);
+        a.mov(RBX, RDI);  // ch
+        a.mov(R12, RSI);  // value
+        a.mov(R13, RDX);  // clone_fn
+        a.test(R13, R13);
+        a.jcc(E, noCloneL);
+        a.mov(RDI, R12);
+        a.callReg(R13);
+        a.mov(R12, RAX);
+        a.bind(noCloneL);
+        // Allocate the node before taking the channel lock (OOM-safe).
+        a.movImm(RDI, X64_NODE_SIZE);
+        a.call("h_rt_alloc");
+        a.mov(R14, RAX);
+        a.mov(Mem::at(R14, X64_NODE_VALUE), R12);
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(R14, X64_NODE_NEXT), RAX);
+        a.bind(loopL);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__lock");
+        a.mov(RAX, Mem::at(RBX, X64_CH_CLOSED));
+        a.test(RAX, RAX);
+        a.jcc(NE, closedL);
+        a.mov(RAX, Mem::at(RBX, X64_CH_CAP));
+        a.test(RAX, RAX);
+        a.jcc(E, notFullL);
+        a.mov(R8, Mem::at(RBX, X64_CH_COUNT));
+        a.cmp(R8, RAX);
+        a.jcc(L, notFullL);
+        // Bounded and full: snapshot seq under the lock, unlock, then wait
+        // for a receiver/close to bump seq.
+        a.mov(R13, Mem::at(RBX, X64_CH_SEQ));
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.lea(RDI, Mem::at(RBX, X64_CH_SEQ));
+        a.mov(RSI, R13);
+        a.call("h_rt_thread__wait");
+        a.jmp(loopL);
+        a.bind(notFullL);
+        a.mov(R8, Mem::at(RBX, X64_CH_TAIL));
+        a.test(R8, R8);
+        a.jcc(NE, hasTailL);
+        a.mov(Mem::at(RBX, X64_CH_HEAD), R14);
+        a.jmp(setTailL);
+        a.bind(hasTailL);
+        a.mov(Mem::at(R8, X64_NODE_NEXT), R14);
+        a.bind(setTailL);
+        a.mov(Mem::at(RBX, X64_CH_TAIL), R14);
+        a.mov(R8, Mem::at(RBX, X64_CH_COUNT));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBX, X64_CH_COUNT), R8);
+        a.mov(R8, Mem::at(RBX, X64_CH_SEQ));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBX, X64_CH_SEQ), R8);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.lea(RDI, Mem::at(RBX, X64_CH_SEQ));
+        a.call("h_rt_thread__wake");
+        a.movImm(RAX, 0);
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(closedL);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        loadStrChars(a, RDI, msgSendClosed);
+        a.jmp("h_rt_panic");
+    }
+
+    // h_rt_channel_try_send(RDI=ch, RSI=value, RDX=clone_fn) -> RAX=0/1
+    {
+        a.bind("h_rt_channel_try_send");
+        std::string noCloneL = a.newLabel("trysend_noclone");
+        std::string closedL = a.newLabel("trysend_closed");
+        std::string hasTailL = a.newLabel("trysend_hastail");
+        std::string setTailL = a.newLabel("trysend_settail");
+        std::string fullL = a.newLabel("trysend_full");
+        std::string enqueueL = a.newLabel("trysend_enqueue");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.push(RBX);
+        a.push(R12);
+        a.push(R13);
+        a.push(R14);
+        a.mov(RBX, RDI);
+        a.mov(R12, RSI);
+        a.mov(R13, RDX);
+        a.test(R13, R13);
+        a.jcc(E, noCloneL);
+        a.mov(RDI, R12);
+        a.callReg(R13);
+        a.mov(R12, RAX);
+        a.bind(noCloneL);
+        a.movImm(RDI, X64_NODE_SIZE);
+        a.call("h_rt_alloc");
+        a.mov(R14, RAX);
+        a.mov(Mem::at(R14, X64_NODE_VALUE), R12);
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(R14, X64_NODE_NEXT), RAX);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__lock");
+        a.mov(RAX, Mem::at(RBX, X64_CH_CLOSED));
+        a.test(RAX, RAX);
+        a.jcc(NE, closedL);
+        a.mov(RAX, Mem::at(RBX, X64_CH_CAP));
+        a.test(RAX, RAX);
+        a.jcc(E, enqueueL);
+        a.mov(R8, Mem::at(RBX, X64_CH_COUNT));
+        a.cmp(R8, RAX);
+        a.jcc(GE, fullL);
+        a.bind(enqueueL);
+        a.mov(R8, Mem::at(RBX, X64_CH_TAIL));
+        a.test(R8, R8);
+        a.jcc(NE, hasTailL);
+        a.mov(Mem::at(RBX, X64_CH_HEAD), R14);
+        a.jmp(setTailL);
+        a.bind(hasTailL);
+        a.mov(Mem::at(R8, X64_NODE_NEXT), R14);
+        a.bind(setTailL);
+        a.mov(Mem::at(RBX, X64_CH_TAIL), R14);
+        a.mov(R8, Mem::at(RBX, X64_CH_COUNT));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBX, X64_CH_COUNT), R8);
+        a.mov(R8, Mem::at(RBX, X64_CH_SEQ));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBX, X64_CH_SEQ), R8);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.lea(RDI, Mem::at(RBX, X64_CH_SEQ));
+        a.call("h_rt_thread__wake");
+        a.movImm(RAX, 1);
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(fullL);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.movImm(RAX, 0);
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(closedL);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        loadStrChars(a, RDI, msgSendClosed);
+        a.jmp("h_rt_panic");
+    }
+
+    // h_rt_channel_recv(RDI=ch) -> RAX=value
+    {
+        a.bind("h_rt_channel_recv");
+        std::string loopL = a.newLabel("recv_loop");
+        std::string haveL = a.newLabel("recv_have");
+        std::string closedL = a.newLabel("recv_closed");
+        std::string nonemptyL = a.newLabel("recv_nonempty");
+        std::string noWakeL = a.newLabel("recv_nowake");
+        std::string noWakeDoneL = a.newLabel("recv_nowakedone");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.push(RBX);
+        a.push(R12);
+        a.push(R13);
+        a.push(R14);
+        a.mov(RBX, RDI);
+        a.bind(loopL);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__lock");
+        a.mov(R8, Mem::at(RBX, X64_CH_HEAD));
+        a.test(R8, R8);
+        a.jcc(NE, haveL);
+        a.mov(R9, Mem::at(RBX, X64_CH_CLOSED));
+        a.test(R9, R9);
+        a.jcc(NE, closedL);
+        a.mov(R13, Mem::at(RBX, X64_CH_SEQ));
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.lea(RDI, Mem::at(RBX, X64_CH_SEQ));
+        a.mov(RSI, R13);
+        a.call("h_rt_thread__wait");
+        a.jmp(loopL);
+        a.bind(haveL);
+        a.mov(R12, Mem::at(R8, X64_NODE_VALUE));
+        a.mov(R9, Mem::at(R8, X64_NODE_NEXT));
+        a.mov(Mem::at(RBX, X64_CH_HEAD), R9);
+        a.test(R9, R9);
+        a.jcc(NE, nonemptyL);
+        a.movImm(R10, 0);
+        a.mov(Mem::at(RBX, X64_CH_TAIL), R10);
+        a.bind(nonemptyL);
+        a.mov(R10, Mem::at(RBX, X64_CH_COUNT));
+        a.subImm(R10, 1);
+        a.mov(Mem::at(RBX, X64_CH_COUNT), R10);
+        a.movImm(R13, 0);
+        a.mov(R10, Mem::at(RBX, X64_CH_CAP));
+        a.test(R10, R10);
+        a.jcc(E, noWakeL);
+        a.mov(R10, Mem::at(RBX, X64_CH_SEQ));
+        a.addImm(R10, 1);
+        a.mov(Mem::at(RBX, X64_CH_SEQ), R10);
+        a.movImm(R13, 1);
+        a.bind(noWakeL);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.test(R13, R13);
+        a.jcc(E, noWakeDoneL);
+        a.lea(RDI, Mem::at(RBX, X64_CH_SEQ));
+        a.call("h_rt_thread__wake");
+        a.bind(noWakeDoneL);
+        a.mov(RAX, R12);
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(closedL);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        loadStrChars(a, RDI, msgRecvClosed);
+        a.jmp("h_rt_panic");
+    }
+
+    // h_rt_channel_try_recv(RDI=ch) -> RAX=Option block [tag,payload]
+    {
+        a.bind("h_rt_channel_try_recv");
+        std::string noneL = a.newLabel("try_none");
+        std::string nonemptyL = a.newLabel("try_nonempty");
+        std::string noWakeL = a.newLabel("try_nowake");
+        std::string noWakeDoneL = a.newLabel("try_nowakedone");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.push(RBX);
+        a.push(R12);
+        a.push(R13);
+        a.push(R14);
+        a.mov(RBX, RDI);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__lock");
+        a.mov(R8, Mem::at(RBX, X64_CH_HEAD));
+        a.test(R8, R8);
+        a.jcc(E, noneL);
+        a.mov(R12, Mem::at(R8, X64_NODE_VALUE));
+        a.mov(R9, Mem::at(R8, X64_NODE_NEXT));
+        a.mov(Mem::at(RBX, X64_CH_HEAD), R9);
+        a.test(R9, R9);
+        a.jcc(NE, nonemptyL);
+        a.movImm(R10, 0);
+        a.mov(Mem::at(RBX, X64_CH_TAIL), R10);
+        a.bind(nonemptyL);
+        a.mov(R10, Mem::at(RBX, X64_CH_COUNT));
+        a.subImm(R10, 1);
+        a.mov(Mem::at(RBX, X64_CH_COUNT), R10);
+        a.movImm(R13, 0);
+        a.mov(R10, Mem::at(RBX, X64_CH_CAP));
+        a.test(R10, R10);
+        a.jcc(E, noWakeL);
+        a.mov(R10, Mem::at(RBX, X64_CH_SEQ));
+        a.addImm(R10, 1);
+        a.mov(Mem::at(RBX, X64_CH_SEQ), R10);
+        a.movImm(R13, 1);
+        a.bind(noWakeL);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.test(R13, R13);
+        a.jcc(E, noWakeDoneL);
+        a.lea(RDI, Mem::at(RBX, X64_CH_SEQ));
+        a.call("h_rt_thread__wake");
+        a.bind(noWakeDoneL);
+        // Build the Option block outside the lock (allocation may panic).
+        a.movImm(RDI, X64_OPTION_SIZE);
+        a.call("h_rt_alloc");
+        a.movImm(R8, 0);  // tag: Some
+        a.mov(Mem::at(RAX, X64_OPTION_TAG), R8);
+        a.mov(Mem::at(RAX, X64_OPTION_PAYLOAD), R12);
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(noneL);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.movImm(RDI, X64_OPTION_SIZE);
+        a.call("h_rt_alloc");
+        a.movImm(R8, 1);  // tag: None
+        a.mov(Mem::at(RAX, X64_OPTION_TAG), R8);
+        a.movImm(R8, 0);
+        a.mov(Mem::at(RAX, X64_OPTION_PAYLOAD), R8);
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_channel_close(RDI=ch)
+    {
+        a.bind("h_rt_channel_close");
+        a.push(RBX);  // entry 8 -> 0
+        a.mov(RBX, RDI);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__lock");
+        a.movImm(RAX, 1);
+        a.mov(Mem::at(RBX, X64_CH_CLOSED), RAX);
+        a.mov(RAX, Mem::at(RBX, X64_CH_SEQ));
+        a.addImm(RAX, 1);
+        a.mov(Mem::at(RBX, X64_CH_SEQ), RAX);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.lea(RDI, Mem::at(RBX, X64_CH_SEQ));
+        a.call("h_rt_thread__wake");
+        a.movImm(RAX, 0);
+        a.pop(RBX);
+        a.ret();
+    }
+
+    // h_rt_channel_is_closed(RDI=ch) -> RAX=0/1
+    {
+        a.bind("h_rt_channel_is_closed");
+        a.push(RBX);
+        a.mov(RBX, RDI);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__lock");
+        a.mov(R8, Mem::at(RBX, X64_CH_CLOSED));
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.test(R8, R8);
+        a.setcc(NE, RAX);
+        a.movzx8(RAX, RAX);
+        a.pop(RBX);
+        a.ret();
+    }
+
+    // h_rt_channel_is_empty(RDI=ch) -> RAX=0/1
+    {
+        a.bind("h_rt_channel_is_empty");
+        a.push(RBX);
+        a.mov(RBX, RDI);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__lock");
+        a.mov(R8, Mem::at(RBX, X64_CH_HEAD));
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.test(R8, R8);
+        a.setcc(E, RAX);
+        a.movzx8(RAX, RAX);
+        a.pop(RBX);
+        a.ret();
+    }
+
+    // h_rt_channel_len(RDI=ch) -> RAX=count
+    {
+        a.bind("h_rt_channel_len");
+        a.push(RBX);
+        a.mov(RBX, RDI);
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__lock");
+        a.mov(R8, Mem::at(RBX, X64_CH_COUNT));
+        a.mov(RDI, RBX);
+        a.call("h_rt_thread__unlock");
+        a.mov(RAX, R8);
+        a.pop(RBX);
+        a.ret();
+    }
+}
+
 }  // namespace
 
 void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
@@ -6780,6 +7586,10 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
         emitX64WinWrite(a);
         emitX64WinExit(a);
     } else {
+    // Global spinlock guarding the bump allocator (concurrent allocations
+    // from several threads must never hand out the same block). Linux only:
+    // the Windows runtime has no threads yet.
+    a.addGlobal("h_rt__alloc_lock", 0);
     // ------------------------------------------------------------------
     // h_rt_write(fd=RDI, buf=RSI, len=RDX) -> RAX
     // Writes the whole buffer, retrying partial writes and EINTR. Returns 0
@@ -6830,8 +7640,22 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
 
     // ------------------------------------------------------------------
     // h_rt_panic(msg=RDI): "panic: <msg>\n" to stderr, exit_group(101).
+    //
+    // Linux is thread-aware: the current thread's ThreadState* lives in the
+    // per-thread FS base (0 on the main thread, installed by clone's
+    // CLONE_SETTLS for workers; emitX64Start clears FS with ARCH_SET_FS, 0).
+    // arch_prctl(ARCH_GET_FS, &slot) reads it, so the decision never relies on
+    // a general-purpose register that runtime modules might be using as
+    // scratch:
+    //   * FS base == 0 -> main thread: original behaviour, write the message
+    //     to stderr and exit_group(101).
+    //   * FS base != 0 -> worker thread: state = FS base; store the message
+    //     data pointer in state->error, publish done=1, futex-wake joiners
+    //     and terminate only this thread with exit(60); the process keeps
+    //     running and a later join()/join_capture() observes the error.
+    // The worker path takes no locks and uses no heap.
     // ------------------------------------------------------------------
-    {
+    if (target == X64Target::Windows) {
         a.bind("h_rt_panic");
         a.push(RDI);  // entry RSP%16 == 8 -> aligned for calls
         // prefix
@@ -6851,6 +7675,53 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
         a.call("h_rt_write");
         a.movImm(RDI, 101);
         a.call("h_rt_exit");
+        a.ud2();
+    } else {
+        a.bind("h_rt_panic");
+        std::string workerL = a.newLabel("panic_worker");
+        a.push(RDI);        // entry RSP%16 == 8 -> 0; saved msg at [rsp]
+        a.subImm(RSP, 16);  // scratch slot for ARCH_GET_FS (alignment kept)
+        a.movImm(RDI, X64_ARCH_GET_FS);
+        a.mov(RSI, RSP);
+        a.movImm(RAX, X64_SYS_ARCH_PRCTL);
+        a.syscall();
+        a.mov(R8, Mem::at(RSP, 0));  // FS base = ThreadState* or 0
+        a.addImm(RSP, 16);           // RSP%16 == 0, [rsp] = msg
+        a.test(R8, R8);
+        a.jcc(NE, workerL);
+        // ---- main-thread panic: stderr + exit_group(101) ---------------
+        a.movImm(RDI, 2);
+        loadStrChars(a, RSI, data.panicPrefix);
+        a.movImm(RDX, 7);
+        a.call("h_rt_write");
+        a.mov(RSI, Mem::at(RSP, 0));
+        a.mov(RDX, Mem::at(RSI, -8));
+        a.movImm(RDI, 2);
+        a.call("h_rt_write");
+        a.movImm(RDI, 2);
+        loadStrChars(a, RSI, data.newline);
+        a.movImm(RDX, 1);
+        a.call("h_rt_write");
+        a.movImm(RDI, 101);
+        a.call("h_rt_exit");
+        a.ud2();
+        // ---- worker-thread panic: R8 = ThreadState*, no locks/heap -----
+        a.bind(workerL);
+        a.mov(RAX, Mem::at(RSP, 0));
+        a.mov(Mem::at(R8, X64_TS_ERROR), RAX);  // error = H string data ptr
+        a.movImm(RAX, 1);
+        a.mov(Mem::at(R8, X64_TS_DONE), RAX);   // done = 1 (x86 TSO release)
+        a.lea(RDI, Mem::at(R8, X64_TS_DONE));
+        a.movImm(RSI, X64_FUTEX_WAKE_PRIVATE);
+        a.movImm(RDX, static_cast<uint64_t>(X64_INT_MAX));
+        a.movImm(R10, 0);
+        a.movImm(R8, 0);
+        a.movImm(R9, 0);
+        a.movImm(RAX, X64_SYS_FUTEX);
+        a.syscall();
+        a.movImm(RDI, 0);
+        a.movImm(RAX, X64_SYS_EXIT);
+        a.syscall();
         a.ud2();
     }
 
@@ -6883,57 +7754,70 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
     // h_rt_alloc(size=RDI) -> RAX: 16-byte aligned bump allocator backed by
     // anonymous mmap. 16-byte block header; total size at [ret-8]; OOM (or a
     // negative / huge / overflowing size) panics with "out of memory".
-    // No calls; only caller-saved registers are touched.
+    // Thread-safe: the whole bump/region-expansion sequence is protected by
+    // the global spinlock h_rt__alloc_lock (atomic xchg acquire, TSO release
+    // store) so concurrent allocations from several threads never hand out
+    // the same block.  The OOM path releases the lock before panicking so a
+    // worker-thread panic cannot leave the allocator locked forever.
     // ------------------------------------------------------------------
     {
         a.bind("h_rt_alloc");
         std::string have = a.newLabel("alloc_have");
-        std::string expand = a.newLabel("alloc_expand");
         std::string lenOk = a.newLabel("alloc_lenok");
         std::string oom = a.newLabel("alloc_oom");
+        std::string oomLocked = a.newLabel("alloc_oomlocked");
         a.movImm(RAX, kAllocSizeLimit);
         a.cmp(RDI, RAX);
-        a.jcc(A, oom);  // unsigned: negative or huge size
+        a.jcc(A, oom);  // unsigned: negative or huge size (no lock held yet)
         // total = (size + 16-byte header + 15) & ~15; always >= 16
         a.addImm(RDI, 31);
         a.andImm(RDI, -16);
-        a.mov(R8, RDI);  // total
+        a.push(RBX);      // entry RSP%16==8 -> 0 (aligned for calls)
+        a.mov(RBX, RDI);  // total
+        a.leaSymbol(RDI, "h_rt__alloc_lock");
+        a.call("h_rt_thread__lock");
         a.movSymbol(R9, "h_heap_ptr");
         a.movSymbol(R10, "h_heap_end");
         a.mov(RAX, R9);
-        a.add(RAX, R8);
+        a.add(RAX, RBX);
         a.cmp(RAX, R9);
-        a.jcc(B, oom);  // wrapped
+        a.jcc(B, oomLocked);  // wrapped
         a.cmp(RAX, R10);
         a.jcc(BE, have);
-        a.bind(expand);
-        a.push(R8);  // save total across mmap
         a.movImm(RSI, kMmapThreshold);
-        a.cmp(R8, RSI);
+        a.cmp(RBX, RSI);
         a.jcc(BE, lenOk);
-        a.mov(RSI, R8);  // region length = max(total, 16 MiB)
+        a.mov(RSI, RBX);  // region length = max(total, 16 MiB)
         a.bind(lenOk);
         a.movImm(RDI, 0);
         a.movImm(RDX, 3);  // PROT_READ | PROT_WRITE
         a.movImm(R10, 0x22);  // MAP_PRIVATE | MAP_ANONYMOUS
         a.movImm(R8, 0xFFFFFFFFFFFFFFFFULL);  // fd = -1
         a.movImm(R9, 0);  // offset = 0
-        a.movImm(RAX, 9);  // mmap
+        a.movImm(RAX, X64_SYS_MMAP);
         a.syscall();
-        a.pop(R8);
         a.movImm(RCX, kMmapErrorLimit);
         a.cmp(RAX, RCX);
-        a.jcc(AE, oom);  // kernel error (-errno)
+        a.jcc(AE, oomLocked);  // kernel error (-errno)
         a.mov(R9, RAX);  // base
         a.mov(R10, RAX);
         a.add(R10, RSI);  // end = base + region length (RSI preserved by syscall)
         a.movSymbolStore("h_heap_end", R10);
-        a.add(RAX, R8);  // new = base + total
+        a.add(RAX, RBX);  // new = base + total
         a.bind(have);
         a.movSymbolStore("h_heap_ptr", RAX);  // bump top
-        a.mov(Mem::at(R9, 8), R8);            // chunk header: total at [chunk+8]
+        a.mov(Mem::at(R9, 8), RBX);           // chunk header: total at [chunk+8]
         a.lea(RAX, Mem::at(R9, 16));          // return chunk+16 (16-byte aligned)
+        a.mov(R8, RAX);                       // save across unlock (clobbers RAX)
+        a.leaSymbol(RDI, "h_rt__alloc_lock");
+        a.call("h_rt_thread__unlock");
+        a.mov(RAX, R8);
+        a.pop(RBX);
         a.ret();
+        a.bind(oomLocked);
+        a.leaSymbol(RDI, "h_rt__alloc_lock");
+        a.call("h_rt_thread__unlock");
+        a.pop(RBX);
         a.bind(oom);
         loadStrChars(a, RDI, data.msgOom);
         a.jmp("h_rt_panic");
@@ -12163,6 +13047,12 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
 
     // JSON runtime helpers (see emitX64JsonRuntime above).
     emitX64JsonRuntime(a);
+
+    // Thread / JoinHandle / Channel runtime helpers (Linux only; the Windows
+    // target has no thread support and must not carry Linux syscall helpers).
+    if (target != X64Target::Windows) {
+        emitX64ThreadRuntime(a, data);
+    }
 }
 
 void emitX64Start(Asm& a, X64Target target) {
@@ -12192,6 +13082,13 @@ void emitX64Start(Asm& a, X64Target target) {
     a.movSymbolStore("h_argc", R8);
     a.movSymbolStore("h_argv", R9);
     a.andImm(RSP, -16);
+    // Clear the FS base: h_rt_panic reads it (arch_prctl ARCH_GET_FS) to
+    // distinguish the main thread (FS base 0) from spawned workers, whose
+    // clone(CLONE_SETTLS) installs their ThreadState* as the FS base.
+    a.movImm(RDI, X64_ARCH_SET_FS);
+    a.movImm(RSI, 0);
+    a.movImm(RAX, X64_SYS_ARCH_PRCTL);
+    a.syscall();
     a.call("h_main");
     a.mov(RDI, RAX);
     a.call("h_rt_exit");

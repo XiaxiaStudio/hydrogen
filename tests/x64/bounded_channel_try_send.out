@@ -1,0 +1,8 @@
+init len=0 empty=true closed=false
+try_send=true true false len=2
+recv=1 len=1
+resend=true len=2
+drain=Some(2) Some(4) none=None
+empty=true len=0
+runtime cap=2 true true false len=2
+closed=true recv1=a recv2=b
