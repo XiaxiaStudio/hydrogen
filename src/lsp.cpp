@@ -46,6 +46,8 @@ Json jarr(std::initializer_list<Json> items) {
     return Json::make_array(std::vector<Json>(items));
 }
 
+Json jarrv(std::vector<Json> items) { return Json::make_array(std::move(items)); }
+
 std::optional<Json> jget(const Json& j, const std::string& key) {
     auto o = j.get(key);
     if (o.is_some()) return o.unwrap();
@@ -582,7 +584,7 @@ std::string docTextFor(const std::string& uri, std::map<std::string, std::string
     }
 }
 
-std::string builtinHover(const std::string& name) {
+const std::unordered_map<std::string, std::string>& builtinTable() {
     static const std::unordered_map<std::string, std::string> table = {
         {"print", "fn print(fmt: String, ...) -> Unit"},
         {"println", "fn println(fmt: String, ...) -> Unit"},
@@ -633,6 +635,11 @@ std::string builtinHover(const std::string& name) {
         {"json_array", "fn json_array(items: Array<Json>) -> Json"},
         {"json_object", "fn json_object(fields: Map<String, Json>) -> Json"},
     };
+    return table;
+}
+
+std::string builtinHover(const std::string& name) {
+    const auto& table = builtinTable();
     auto it = table.find(name);
     return it == table.end() ? "" : it->second;
 }
@@ -712,6 +719,240 @@ Json handleDefinition(const Json& params, std::map<std::string, std::string>& do
     int endCol = best->col - 1 + static_cast<int>(hit.text.size());
     return jobj({{"uri", jstr(pathToUri(best->file))},
                  {"range", makeRange(best->line - 1, best->col - 1, endCol)}});
+}
+
+struct CompletionEntry {
+    std::string label;
+    int kind = 3;
+    std::string detail;
+};
+
+bool locInFile(const SourceLoc& l, const std::string& path) {
+    return normalizePath(l.file) == path;
+}
+
+bool locLE(const SourceLoc& l, int line1, int col1) {
+    return l.line < line1 || (l.line == line1 && l.col <= col1);
+}
+
+void collectLocalCompletions(const BlockPtr& b, int curLine, int curCol,
+                             const std::string& path, const std::string& text,
+                             std::vector<CompletionEntry>& out) {
+    if (!b) return;
+    for (auto& st : b->stmts) {
+        if (!st) continue;
+        if (st->kind == Stmt::Kind::Let || st->kind == Stmt::Kind::Var) {
+            SourceLoc nl = findNameLoc(st->loc, st->name, text);
+            if (!locInFile(nl, path)) nl.file = path;
+            if (locLE(nl, curLine, curCol)) {
+                out.push_back({st->name, 6,
+                               st->resolved_type ? typeToString(st->resolved_type) : "?"});
+            }
+        } else if (st->kind == Stmt::Kind::For && !st->iter_name.empty()) {
+            SourceLoc nl = findNameLoc(st->loc, st->iter_name, text);
+            if (!locInFile(nl, path)) nl.file = path;
+            if (locLE(nl, curLine, curCol)) {
+                out.push_back({st->iter_name, 6,
+                               st->iter_type ? typeToString(st->iter_type) : "?"});
+            }
+        }
+        collectLocalCompletions(st->block, curLine, curCol, path, text, out);
+    }
+    collectLocalCompletions(b->tail ? nullptr : nullptr, curLine, curCol, path, text, out);
+}
+
+Json handleCompletion(const Json& params, std::map<std::string, std::string>& docs) {
+    std::string uri;
+    if (auto td = jget(params, "textDocument")) uri = jstrOr(*td, "uri");
+    auto pos = jget(params, "position");
+    int line0 = pos ? static_cast<int>(jintOr(*pos, "line")) : 0;
+    int ch0 = pos ? static_cast<int>(jintOr(*pos, "character")) : 0;
+    std::string text = docTextFor(uri, docs);
+    if (text.empty()) return jarr({});
+    std::string path = normalizePath(uriToPath(uri));
+    // Current line and identifier prefix before the cursor.
+    size_t ls = 0;
+    int lineIdx = 0;
+    for (size_t i = 0; i < text.size() && lineIdx < line0; ++i) {
+        if (text[i] == '\n') {
+            ++lineIdx;
+            ls = i + 1;
+        }
+    }
+    size_t le = text.find('\n', ls);
+    if (le == std::string::npos) le = text.size();
+    if (le > 0 && text[le - 1] == '\r') --le;
+    std::string line = text.substr(ls, le - ls);
+    int col = std::max(0, std::min(ch0, static_cast<int>(line.size())));
+    auto isWord = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_';
+    };
+    int wstart = col;
+    while (wstart > 0 && isWord(line[wstart - 1])) --wstart;
+    std::string prefix = line.substr(wstart, col - wstart);
+    size_t before = wstart;
+    while (before > 0 && (line[before - 1] == ' ' || line[before - 1] == '\t')) --before;
+    bool dotCtx = before > 0 && line[before - 1] == '.';
+    bool pathCtx = before > 1 && line[before - 2] == ':' && line[before - 1] == ':';
+    auto a = analyzeDocument(path, text);
+    std::vector<CompletionEntry> all;
+    auto addLocal = [&](const std::string& label, int kind, const std::string& detail) {
+        for (auto& e : all)
+            if (e.label == label) return;
+        all.push_back({label, kind, detail});
+    };
+    auto addUnique = [&](const std::string& label, int kind, const std::string& detail) {
+        for (auto& e : all)
+            if (e.label == label) return;
+        all.push_back({label, kind, detail});
+    };
+    const Program& prog = a->prog;
+    if (dotCtx || pathCtx) {
+        // Method / field / variant completion after '.' or '::'.
+        for (auto& fp : prog.functions) {
+            const FnDecl* fn = fp.get();
+            if (fn->is_method || pathCtx) {
+                if (fn->is_method || dotCtx || pathCtx)
+                    addLocal(fn->name, 2, fnSignature(fn));
+            }
+        }
+        for (auto& ip : prog.impls) {
+            for (auto& mp : ip->methods) {
+                const FnDecl* fn = mp.get();
+                addLocal(fn->name, 2, fnSignature(fn));
+            }
+        }
+        for (auto& tp : prog.traits) {
+            for (auto& mp : tp->methods) {
+                const FnDecl* fn = mp.get();
+                addLocal(fn->name, 2, fnSignature(fn));
+            }
+        }
+        for (auto& sp : prog.structs) {
+            for (auto& f : sp->fields) addLocal(f.name, 5, typeToString(TypePtr{}));
+        }
+        for (auto& ep : prog.enums) {
+            for (auto& v : ep->variants) addLocal(v.name, 20, "variant of " + ep->name);
+        }
+    } else {
+        // Locals (and parameters) in the enclosing function, declared before cursor.
+        const FnDecl* enclosing = nullptr;
+        for (auto& fp : prog.functions) {
+            const FnDecl* fn = fp.get();
+            if (!locInFile(fn->loc, path)) continue;
+            if (locLE(fn->loc, line0 + 1, ch0 + 1)) {
+                if (!enclosing || fn->loc.line > enclosing->loc.line ||
+                    (fn->loc.line == enclosing->loc.line && fn->loc.col > enclosing->loc.col)) {
+                    enclosing = fn;
+                }
+            }
+        }
+        if (enclosing) {
+            for (size_t i = 0; i < enclosing->params.size(); ++i) {
+                const Param& pa = enclosing->params[i];
+                addLocal(pa.is_self ? "self" : pa.name, 6,
+                         i < enclosing->resolved_params.size()
+                             ? typeToString(enclosing->resolved_params[i])
+                             : "?");
+            }
+            collectLocalCompletions(enclosing->body, line0 + 1, ch0 + 1, path, text, all);
+        }
+        // Top-level declarations from all loaded files (imports included).
+        for (auto& fp : prog.functions) {
+            const FnDecl* fn = fp.get();
+            if (fn->is_method) continue;
+            addUnique(fn->name, 3, fnSignature(fn));
+        }
+        for (auto& sp : prog.structs) addUnique(sp->name, 22, "struct " + sp->name);
+        for (auto& ep : prog.enums) addUnique(ep->name, 13, "enum " + ep->name);
+        for (auto& tp : prog.traits) addUnique(tp->name, 8, "trait " + tp->name);
+        for (auto& cp : prog.consts) {
+            addUnique(cp->name, 21,
+                      "const " + cp->name + ": " +
+                          (cp->resolved_type ? typeToString(cp->resolved_type) : "?"));
+        }
+        for (auto& ap : prog.aliases) addUnique(ap->name, 25, "type " + ap->name);
+        for (auto& kv : builtinTable()) addUnique(kv.first, 3, kv.second);
+        static const char* kKeywords[] = {
+            "fn", "let", "var", "if", "else", "while", "for", "in", "loop", "break",
+            "continue", "return", "match", "struct", "enum", "impl", "trait", "import",
+            "const", "type", "true", "false", "test", "extern", "self",
+        };
+        for (const char* kw : kKeywords) addUnique(kw, 14, "keyword");
+    }
+    std::vector<Json> out;
+    for (auto& e : all) {
+        if (!prefix.empty() && e.label.compare(0, prefix.size(), prefix) != 0) continue;
+        out.push_back(jobj({{"label", jstr(e.label)},
+                            {"kind", jint(e.kind)},
+                            {"detail", jstr(e.detail)}}));
+    }
+    return jarrv(std::move(out));
+}
+
+Json handleDocumentSymbol(const Json& params, std::map<std::string, std::string>& docs) {
+    std::string uri;
+    if (auto td = jget(params, "textDocument")) uri = jstrOr(*td, "uri");
+    std::string text = docTextFor(uri, docs);
+    if (text.empty()) return jarr({});
+    std::string path = normalizePath(uriToPath(uri));
+    auto a = analyzeDocument(path, text);
+    const Program& prog = a->prog;
+    auto sym = [&](const std::string& name, int kind, const SourceLoc& loc,
+                   const std::string& container) {
+        int c = std::max(0, loc.col - 1);
+        Json location = jobj({{"uri", jstr(pathToUri(loc.file.empty() ? path : loc.file))},
+                              {"range", makeRange(std::max(0, loc.line - 1), c,
+                                                  c + static_cast<int>(name.size()))}});
+        if (!container.empty()) {
+            return jobj({{"name", jstr(name)}, {"kind", jint(kind)},
+                         {"location", location}, {"containerName", jstr(container)}});
+        }
+        return jobj({{"name", jstr(name)}, {"kind", jint(kind)}, {"location", location}});
+    };
+    std::vector<Json> out;
+    for (auto& fp : prog.functions) {
+        const FnDecl* fn = fp.get();
+        if (!locInFile(fn->loc, path) || fn->is_method) continue;
+        out.push_back(sym(fn->name, 12, fn->loc, ""));
+    }
+    for (auto& sp : prog.structs) {
+        if (!locInFile(sp->loc, path)) continue;
+        out.push_back(sym(sp->name, 23, sp->loc, ""));
+        for (auto& f : sp->fields) {
+            SourceLoc fl = findNameLoc(sp->loc, f.name, text);
+            out.push_back(sym(f.name, 8, fl, sp->name));
+        }
+    }
+    for (auto& ep : prog.enums) {
+        if (!locInFile(ep->loc, path)) continue;
+        out.push_back(sym(ep->name, 10, ep->loc, ""));
+        for (auto& v : ep->variants) out.push_back(sym(v.name, 22, v.loc, ep->name));
+    }
+    for (auto& tp : prog.traits) {
+        if (!locInFile(tp->loc, path)) continue;
+        out.push_back(sym(tp->name, 11, tp->loc, ""));
+        for (auto& mp : tp->methods) out.push_back(sym(mp->name, 6, mp->loc, tp->name));
+    }
+    for (auto& ip : prog.impls) {
+        for (auto& mp : ip->methods) {
+            if (locInFile(mp->loc, path) && !mp->is_method) {
+                // inherent/static methods declared in an impl block
+            }
+            if (locInFile(mp->loc, path)) {
+                out.push_back(sym(mp->name, 6, mp->loc,
+                                  ip->trait_name.empty() ? "impl" : ip->trait_name));
+            }
+        }
+    }
+    for (auto& cp : prog.consts) {
+        if (locInFile(cp->loc, path)) out.push_back(sym(cp->name, 14, cp->loc, ""));
+    }
+    for (auto& ap : prog.aliases) {
+        if (locInFile(ap->loc, path)) out.push_back(sym(ap->name, 26, ap->loc, ""));
+    }
+    return jarrv(std::move(out));
 }
 
 Json handleFormatting(const Json& params, std::map<std::string, std::string>& docs) {
@@ -868,6 +1109,9 @@ int runLspServer() {
                     {"documentFormattingProvider", jbool(true)},
                     {"hoverProvider", jbool(true)},
                     {"definitionProvider", jbool(true)},
+                    {"completionProvider", jobj({{"resolveProvider", jbool(false)},
+                                                 {"triggerCharacters", jarr({jstr("."), jstr(":"), jstr("<")})}})},
+                    {"documentSymbolProvider", jbool(true)},
                 })},
                 {"serverInfo", jobj({{"name", jstr("hydrogen-lsp")}, {"version", jstr("0.4.0")}})},
             }));
@@ -902,6 +1146,10 @@ int runLspServer() {
             sendResult(id, handleHover(params, docs));
         } else if (method == "textDocument/definition") {
             sendResult(id, handleDefinition(params, docs));
+        } else if (method == "textDocument/completion") {
+            sendResult(id, handleCompletion(params, docs));
+        } else if (method == "textDocument/documentSymbol") {
+            sendResult(id, handleDocumentSymbol(params, docs));
         } else if (method == "textDocument/formatting") {
             sendResult(id, handleFormatting(params, docs));
         } else if (method == "initialized" || method == "$/cancelRequest" ||

@@ -922,7 +922,9 @@ def test_lsp(res: Results) -> None:
             "lsp/initialize",
             caps.get("documentFormattingProvider") is True
             and caps.get("hoverProvider") is True
-            and caps.get("definitionProvider") is True,
+            and caps.get("definitionProvider") is True
+            and caps.get("completionProvider", {}).get("resolveProvider") is False
+            and caps.get("documentSymbolProvider") is True,
             _json.dumps(init),
         )
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
@@ -979,6 +981,45 @@ def test_lsp(res: Results) -> None:
             "lsp/formatting",
             isinstance(edits, list) and len(edits) == 1 and edits[0].get("newText") == expected_fmt,
             _json.dumps(fm)[:400],
+        )
+
+        send({
+            "jsonrpc": "2.0", "id": 50, "method": "textDocument/completion",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 8, "character": 9}},
+        })
+        comp = read_msg()
+        items = comp.get("result") or []
+        total_items = [it for it in items if it.get("label") == "total"]
+        res.check(
+            "lsp/completion_local",
+            len(total_items) == 1 and total_items[0].get("kind") == 6
+            and total_items[0].get("detail") == "Int"
+            and all(it.get("label", "").startswith("tot") for it in items),
+            _json.dumps(comp)[:500],
+        )
+        send({
+            "jsonrpc": "2.0", "id": 51, "method": "textDocument/completion",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 0}},
+        })
+        comp_all = read_msg()
+        all_items = comp_all.get("result") or []
+        labels = {it.get("label") for it in all_items}
+        res.check(
+            "lsp/completion_globals",
+            "println" in labels and "fn" in labels and "add" in labels,
+            _json.dumps(comp_all)[:400],
+        )
+        send({
+            "jsonrpc": "2.0", "id": 52, "method": "textDocument/documentSymbol",
+            "params": {"textDocument": {"uri": uri}},
+        })
+        syms = read_msg()
+        sym_list = syms.get("result") or []
+        fn_syms = {x.get("name"): x.get("kind") for x in sym_list}
+        res.check(
+            "lsp/document_symbol",
+            fn_syms.get("add") == 12 and fn_syms.get("main") == 12,
+            _json.dumps(syms)[:400],
         )
 
         send({
