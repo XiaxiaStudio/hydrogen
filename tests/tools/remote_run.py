@@ -380,18 +380,22 @@ class Remote:
         if self.platform == "wsl":
             return "/tmp/hydrogen-remote"
         if self.dry_run:
-            return "/tmp/hydrogen-remote-dry" if self.platform == "linux" else "C:/Temp/hydrogen-remote"
+            return "/tmp/hydrogen-remote-dry" if self.platform == "linux" else "C:/Users/User/hydrogen-remote"
         if self.platform == "windows":
-            p = self.ssh('powershell -NoProfile -NonInteractive -Command "[IO.Path]::GetTempPath()"',
-                         timeout=30)
+            # Deliberately outside %TEMP%: launching fresh unsigned exes from
+            # Temp via PowerShell trips 360 HIPS/主动防御 popups.  A stable
+            # per-user directory can be added to the AV trust list once (never
+            # disable the AV); override with --remote-dir / HYDROGEN_REMOTE_DIR.
+            p = self.ssh('powershell -NoProfile -NonInteractive -Command '
+                         '"[Environment]::GetFolderPath(\'UserProfile\')"', timeout=30)
             if p.returncode != 0:
-                raise RemoteError(f"cannot query remote TEMP (exit {p.returncode}): "
+                raise RemoteError(f"cannot query remote user profile (exit {p.returncode}): "
                                   f"{p.stderr.decode('utf-8', 'replace').strip()}")
             text = p.stdout.decode("utf-8", "replace").strip().splitlines()
-            temp = text[-1].strip() if text else ""
-            if not temp:
-                raise RemoteError("remote TEMP is empty")
-            return temp.replace("\\", "/").rstrip("/") + "/hydrogen-remote"
+            profile = text[-1].strip() if text else ""
+            if not profile:
+                raise RemoteError("remote user profile is empty")
+            return profile.replace("\\", "/").rstrip("/") + "/hydrogen-remote"
         p = self.ssh('printf %s "${TMPDIR:-/tmp}/hydrogen-remote-$(id -u)"', timeout=30)
         if p.returncode != 0:
             raise RemoteError(f"cannot query remote temp dir (exit {p.returncode}): "
@@ -746,6 +750,9 @@ def transport_test(args: argparse.Namespace, res: Results) -> None:
         capture = local_tmp / "capture"
         capture.mkdir()
         remote.download([run_dir + "/out.bin", run_dir + "/err.bin", run_dir + "/rc.txt"], capture)
+        if args.dry_run:
+            res.skip("transport-test", "dry-run")
+            return
         rc = int((capture / "rc.txt").read_text(encoding="ascii", errors="replace").strip())
         out = (capture / "out.bin").read_bytes() if (capture / "out.bin").exists() else b""
         err_bytes = (capture / "err.bin").read_bytes() if (capture / "err.bin").exists() else b""
@@ -795,7 +802,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--timeout", type=int, default=env_int("HYDROGEN_REMOTE_TIMEOUT", 60),
                     help="per-fixture remote execution timeout in seconds (default 60)")
     ap.add_argument("--remote-dir", default=None,
-                    help="remote base directory (default: temp dir + /hydrogen-remote)")
+                    help="remote base directory (default: Linux/WSL temp dir, Windows %%USERPROFILE%%/hydrogen-remote; a stable non-Temp dir avoids AV false positives)")
     ap.add_argument("--keep", action="store_true", default=env_flag("HYDROGEN_REMOTE_KEEP"),
                     help="keep the remote run directory")
     ap.add_argument("--verbose", action="store_true", default=env_flag("HYDROGEN_REMOTE_VERBOSE"))
