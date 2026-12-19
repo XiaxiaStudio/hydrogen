@@ -1,0 +1,36 @@
+5 hi [1, 2]
+true
+Box { value: 3 }
+[7, 7, 7, 7]
+[ab, ab, ab]
+[[1, 2], [1, 2]]
+4
+2
+1 9
+a z
+Some(5)
+Ok(3)
+Err(nope)
+Some([1, 2])
+None
+22
+ab!!
+7
+hey
+[5]5
+[q]q
+[3, 6, 9]
+[a!, b!]
+6
+abb
+3
+3
+Pair { a: 1, b: one }
+Pair { a: one, b: 1 }
+L:3 R:right
+L:0
+1
+1
+1
+42
+12

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -18,6 +20,24 @@ using namespace x64;
 const int kIntArgRegs[6] = {RDI, RSI, RDX, RCX, R8, R9};
 constexpr int kIntArgRegCount = 6;
 constexpr int kFloatArgRegCount = 8;
+
+// Guard against infinite type expansion from polymorphic recursion (e.g.
+// `fn f<T>(x: T) { f([x]) }`): each instantiation wraps the type argument one
+// level deeper. Real programs stay far below this bound. Mirrors the ARM64
+// backend's limits so both backends reject the same runaway programs with a
+// clear diagnostic instead of exhausting memory.
+constexpr int kMaxInstantiationTypeDepth = 32;
+constexpr size_t kMaxScheduledWork = 8192;
+
+bool typeTooDeep(const TypePtr& t, int depth = 0) {
+    if (!t) return false;
+    if (depth >= kMaxInstantiationTypeDepth) return true;
+    for (const auto& a : t->args) {
+        if (typeTooDeep(a, depth + 1)) return true;
+    }
+    if (t->ret && typeTooDeep(t->ret, depth + 1)) return true;
+    return false;
+}
 
 struct FmtPiece {
     bool isArg = false;
@@ -141,9 +161,27 @@ struct X64Codegen::Impl {
     // (R10 at entry); -1 in ordinary functions.
     int envSlot_ = -1;
 
+    // Deferred emission queue (functions, methods and lambda bodies). Generic
+    // functions/methods are monomorphized per concrete type-argument set and
+    // emitted on demand, exactly like the ARM64 backend's ensureFunction /
+    // ensureMethod work queue. A queued task may schedule further
+    // instantiations (generic calls inside generic bodies, lambdas inside
+    // generic functions, ...) which are drained until no work remains.
+    std::deque<std::function<void()>> work_;
+    size_t scheduledWork_ = 0;
+    std::unordered_map<std::string, std::string> fnLabels_;
+    std::unordered_map<std::string, std::string> methodLabels_;
+    // Type-parameter substitution for the function/method currently being
+    // emitted: typeParamKey(owner_id, index) -> concrete type. concrete()
+    // applies it before every layout/type query, mirroring ARM64's subst_.
+    std::unordered_map<long long, TypePtr> subst_;
+
     // A lambda body is emitted after the enclosing function: the closure
-    // creation code runs inline, the body is queued here (in the same spirit
-    // as the ARM64 backend's deferred lambda work queue).
+    // creation code runs inline, the body is queued as a work item (in the
+    // same spirit as the ARM64 backend's deferred lambda work queue). The
+    // task records the enclosing type-parameter substitution so a lambda
+    // created inside a generic function/method is emitted with the concrete
+    // types of that instantiation.
     struct LambdaTask {
         ExprPtr lambda;
         std::string label;
@@ -151,8 +189,8 @@ struct X64Codegen::Impl {
         std::vector<TypePtr> capTypes;
         std::vector<TypePtr> paramTypes;
         TypePtr retType;
+        std::unordered_map<long long, TypePtr> subst;
     };
-    std::vector<LambdaTask> lambdaQueue_;
 
     struct VarLoc {
         int slot = -1;
@@ -184,7 +222,10 @@ struct X64Codegen::Impl {
 
     TypePtr concrete(const TypePtr& t) const {
         if (!t) return nullptr;
-        return pruneType(t);
+        if (subst_.empty()) return pruneType(t);
+        // Substitute the type parameters of the generic function/method
+        // currently being emitted (no-op for types that mention none).
+        return pruneType(substituteType(t, subst_));
     }
 
     bool isFloatType(const TypePtr& t) const {
@@ -273,7 +314,9 @@ struct X64Codegen::Impl {
             }
             case TypeKind::TypeParam:
             case TypeKind::TypeVar:
-                unsupported(loc, what + ": generics are not supported by the x64 backend yet");
+                unsupported(loc, what + ": type parameter '" + t->name +
+                                     "' was not resolved to a concrete type (unsupported "
+                                     "generic instantiation)");
             default:
                 unsupported(loc, what + ": values of type '" + typeToString(t) +
                                      "' are not supported by the x64 backend yet");
@@ -283,6 +326,180 @@ struct X64Codegen::Impl {
     void requireValueType(const TypePtr& tIn, const SourceLoc& loc,
                           const std::string& what) const {
         checkValueType(tIn, loc, what, 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Generic instantiation (monomorphization)
+    // ------------------------------------------------------------------
+
+    // Reject runaway type expansion from polymorphic recursion before it can
+    // generate an unbounded number of instantiations (ARM64 parity).
+    void checkInstantiationType(const TypePtr& t, const SourceLoc& loc, const char* what) {
+        if (typeTooDeep(t)) {
+            unsupported(loc, std::string(what) + " type is nested too deeply (limit " +
+                                 std::to_string(kMaxInstantiationTypeDepth) +
+                                 "); recursive polymorphic recursion is not supported");
+        }
+    }
+
+    void pushWork(std::function<void()> fn) {
+        if (scheduledWork_ >= kMaxScheduledWork) {
+            throw NativeUnsupported(
+                SourceLoc{},
+                "too many generic/helper instantiations (limit " +
+                    std::to_string(kMaxScheduledWork) +
+                    "); recursive polymorphic recursion or excessive generic expansion is not "
+                    "supported");
+        }
+        ++scheduledWork_;
+        work_.push_back(std::move(fn));
+    }
+
+    // Monomorphized function label for `fn` specialized with `typeArgs`.
+    // Non-generic functions keep their historical label; each generic
+    // instantiation gets a fresh unique label (leading dot => cannot collide
+    // with any user function's "h_fn_<name>" label).
+    std::string ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgsIn) {
+        if (fn->is_extern) {
+            unsupported(fn->loc, "extern \"C\" function '" + fn->name +
+                                     "' cannot be used as a value by the x64 backend yet");
+        }
+        std::vector<TypePtr> typeArgs;
+        for (auto& a : typeArgsIn) {
+            TypePtr c = concrete(a);
+            requireValueType(c, fn->loc, "type argument of '" + fn->name + "'");
+            checkInstantiationType(c, fn->loc, "generic function instantiation");
+            typeArgs.push_back(c);
+        }
+        if (fn->type_param_count != static_cast<int>(typeArgs.size())) {
+            unsupported(fn->loc, "cannot instantiate function '" + fn->name + "' with " +
+                                     std::to_string(typeArgs.size()) + " type argument(s)");
+        }
+        std::string key = "fn:" + fn->name + "|";
+        for (auto& a : typeArgs) key += typeKey(a) + ",";
+        auto it = fnLabels_.find(key);
+        if (it != fnLabels_.end()) return it->second;
+        bool isMain = fn->name == "main" && typeArgs.empty();
+        std::string label;
+        if (isMain) {
+            label = "h_main";
+        } else if (typeArgs.empty()) {
+            label = funcLabel(fn);
+        } else {
+            label = ".x64gfn_" + std::to_string(nextHelperId_++) + "_" + fn->name;
+        }
+        fnLabels_[key] = label;
+        pushWork([this, fn, typeArgs, label, isMain]() {
+            emitFunction(fn, typeArgs, label, isMain);
+        });
+        return label;
+    }
+
+    // Monomorphized method label for `impl->methods[methodIdx]`. `typeArgs`
+    // are the impl's type arguments followed by the method's own type
+    // arguments (the order sema stores in ref_type_args/method_type_args).
+    std::string ensureMethod(ImplInfo* impl, int methodIdx,
+                             const std::vector<TypePtr>& typeArgsIn) {
+        if (!impl || methodIdx < 0 || methodIdx >= static_cast<int>(impl->methods.size())) {
+            unsupported(SourceLoc{}, "internal error: invalid method instantiation");
+        }
+        MethodInfo& m = impl->methods[methodIdx];
+        std::vector<TypePtr> typeArgs;
+        for (auto& a : typeArgsIn) {
+            TypePtr c = concrete(a);
+            requireValueType(c, m.decl->loc, "type argument of method '" + m.name + "'");
+            checkInstantiationType(c, m.decl->loc, "generic method instantiation");
+            typeArgs.push_back(c);
+        }
+        int expected = impl->type_param_count + static_cast<int>(m.method_type_params.size());
+        if (static_cast<int>(typeArgs.size()) != expected) {
+            unsupported(m.decl->loc, "cannot instantiate method '" + m.name + "' with " +
+                                         std::to_string(typeArgs.size()) +
+                                         " type argument(s)");
+        }
+        std::string key = "m:" + std::to_string(impl->index) + ":" +
+                          std::to_string(methodIdx) + "|";
+        for (auto& a : typeArgs) key += typeKey(a) + ",";
+        auto it = methodLabels_.find(key);
+        if (it != methodLabels_.end()) return it->second;
+        std::string label = ".x64m_" + std::to_string(nextHelperId_++) + "_" +
+                            std::to_string(impl->index) + "_" + m.name;
+        methodLabels_[key] = label;
+        pushWork([this, impl, methodIdx, typeArgs, label]() {
+            emitMethod(impl, methodIdx, typeArgs, label);
+        });
+        return label;
+    }
+
+    // Find the trait impl that provides `methodName` of `traitName` for the
+    // concrete receiver type, binding the impl's type parameters. Mirrors the
+    // ARM64 backend's resolveTraitImpl (including the same match rules).
+    ImplInfo* resolveTraitImpl(const TypePtr& recvTypeIn, const std::string& traitName,
+                               const std::string& methodName,
+                               std::vector<TypePtr>& implArgs) const {
+        TypePtr recv = concrete(recvTypeIn);
+        if (!recv) return nullptr;
+        for (ImplInfo* impl : sem_.trait_impls) {
+            if (!impl->is_trait || !impl->trait || impl->trait->name != traitName) continue;
+            if (!impl->method_index.count(methodName)) continue;
+            std::vector<TypePtr> binds(impl->type_param_count, nullptr);
+            std::function<bool(const TypePtr&, const TypePtr&)> match =
+                [&](const TypePtr& patIn, const TypePtr& conIn) -> bool {
+                TypePtr pat = pruneType(patIn);
+                TypePtr con = pruneType(conIn);
+                if (!pat || !con) return false;
+                if (pat->kind == TypeKind::TypeParam && pat->owner_id == impl->owner_id) {
+                    if (pat->index < 0 || pat->index >= static_cast<int>(binds.size())) {
+                        return false;
+                    }
+                    if (binds[pat->index]) {
+                        return typeToString(binds[pat->index]) == typeToString(con);
+                    }
+                    binds[pat->index] = con;
+                    return true;
+                }
+                if (pat->kind != con->kind) return false;
+                switch (pat->kind) {
+                    case TypeKind::Struct:
+                        if (pat->sdef != con->sdef) return false;
+                        break;
+                    case TypeKind::Enum:
+                        if (pat->edef != con->edef) return false;
+                        break;
+                    case TypeKind::Array:
+                    case TypeKind::Map:
+                    case TypeKind::Function: {
+                        if (pat->args.size() != con->args.size()) return false;
+                        for (size_t i = 0; i < pat->args.size(); ++i) {
+                            if (!match(pat->args[i], con->args[i])) return false;
+                        }
+                        if (pat->kind == TypeKind::Function && !match(pat->ret, con->ret)) {
+                            return false;
+                        }
+                        return true;
+                    }
+                    default:
+                        return true;
+                }
+                if (pat->args.size() != con->args.size()) return false;
+                for (size_t i = 0; i < pat->args.size(); ++i) {
+                    if (!match(pat->args[i], con->args[i])) return false;
+                }
+                return true;
+            };
+            if (!match(impl->target, recv)) continue;
+            bool ok = true;
+            for (auto& b : binds) {
+                if (!b) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            implArgs = binds;
+            return impl;
+        }
+        return nullptr;
     }
 
     // Concrete field types of a struct instantiation (type arguments
@@ -809,16 +1026,20 @@ struct X64Codegen::Impl {
                     unsupported(e->loc, "extern \"C\" function '" + name +
                                             "' as a value is not supported by the x64 backend yet");
                 }
-                if (fn->type_param_count != 0 || !e->ref_type_args.empty()) {
-                    unsupported(e->loc, "generic function '" + name +
-                                            "' as a value is not supported by the x64 backend yet");
+                std::vector<TypePtr> targs;
+                for (auto& a : e->ref_type_args) targs.push_back(concrete(a));
+                if (fn->type_param_count != static_cast<int>(targs.size())) {
+                    unsupported(e->loc, "cannot infer type arguments for function '" + name +
+                                            "' used as a value");
                 }
                 if (fn->is_method || fn->is_self_method) {
-                    unsupported(e->loc, "methods are not supported by the x64 backend yet");
+                    unsupported(e->loc, "method '" + name +
+                                            "' used as a value is not supported by the x64 backend yet");
                 }
+                std::string flabel = ensureFunction(fn, targs);
                 a_.movImm(RDI, 8);
                 a_.call("h_rt_alloc");
-                a_.movAbs(RCX, funcLabel(fn));
+                a_.movAbs(RCX, flabel);
                 a_.mov(Mem::at(RAX, 0), RCX);
                 return;
             }
@@ -835,7 +1056,8 @@ struct X64Codegen::Impl {
                 return;
             }
             case RefKind::StaticMethod:
-                unsupported(e->loc, "static methods are not supported by the x64 backend yet");
+                unsupported(e->loc, "static method '" + name +
+                                        "' used as a value is not supported by the x64 backend yet");
             case RefKind::None:
                 break;
         }
@@ -1855,6 +2077,74 @@ struct X64Codegen::Impl {
         return false;
     }
 
+    // Call an instance method: the receiver is argument 0 (the method's
+    // `self` parameter) and the explicit arguments follow in declaration
+    // order. Evaluation order and staging follow the unified x64 ABI:
+    // receiver first, then arguments left-to-right, all values cloned at the
+    // call boundary when they are aggregates (H value semantics), then the
+    // staged slots are loaded into RDI..R9 / XMM0..XMM7 and the method label
+    // is called. `paramTypes` includes self at index 0.
+    void emitCallWithReceiver(const std::string& label, const std::vector<TypePtr>& paramTypes,
+                              const ExprPtr& recv, const std::vector<ExprPtr>& args,
+                              const SourceLoc& loc) {
+        if (paramTypes.empty() || args.size() + 1 != paramTypes.size()) {
+            unsupported(recv ? recv->loc : loc,
+                        "internal error: method call argument mismatch");
+        }
+        size_t n = paramTypes.size();
+        if (n > 0x00FFFFFFu) unsupported(loc, "too many arguments for the x64 backend");
+        std::vector<int> argSlots;
+        argSlots.reserve(n);
+        TypePtr selfT = concrete(paramTypes[0]);
+        requireValueType(selfT, recv ? recv->loc : loc, "method receiver");
+        int recvSlot = allocSlot();
+        evalExpr(recv);
+        maybeCloneValue(selfT);
+        if (!selfT || selfT->kind == TypeKind::Unit || selfT->kind == TypeKind::Never) {
+            a_.movImm(RAX, 0);
+        }
+        storeResult(recvSlot, selfT);
+        argSlots.push_back(recvSlot);
+        for (size_t i = 0; i < args.size(); ++i) {
+            TypePtr pt = concrete(paramTypes[i + 1]);
+            requireValueType(pt, args[i] ? args[i]->loc : loc, "argument");
+            int slot = allocSlot();
+            evalExpr(args[i]);
+            maybeCloneValue(pt);
+            if (!pt || pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never) {
+                a_.movImm(RAX, 0);
+            }
+            storeResult(slot, pt);
+            argSlots.push_back(slot);
+        }
+        int32_t stageBytes = static_cast<int32_t>(16 * n);
+        a_.subImm(RSP, stageBytes);
+        for (size_t i = 0; i < n; ++i) {
+            int32_t off = static_cast<int32_t>(16 * (n - 1 - i));
+            a_.mov(RAX, slotMem(argSlots[i]));
+            a_.mov(Mem::at(RSP, off), RAX);
+        }
+        int xi = 0;
+        int di = 0;
+        for (size_t i = 0; i < n; ++i) {
+            TypePtr pt = concrete(paramTypes[i]);
+            int32_t off = static_cast<int32_t>(16 * (n - 1 - i));
+            if (pt && pt->kind == TypeKind::Float) {
+                if (di < kFloatArgRegCount) {
+                    a_.movsd(static_cast<int>(XMM0) + di, Mem::at(RSP, off));
+                }
+                ++di;
+            } else {
+                if (xi < kIntArgRegCount) {
+                    a_.mov(kIntArgRegs[xi], Mem::at(RSP, off));
+                }
+                ++xi;
+            }
+        }
+        a_.call(label);
+        a_.addImm(RSP, stageBytes);
+    }
+
     // Emit a call through the closure pointer stored in frame slot clSlot.
     // paramTypes[i] corresponds to argSlots[i] (raw 8-byte frame slots, Float
     // bit patterns included).  Follows the x64 ABI: arguments are staged in
@@ -2009,12 +2299,32 @@ struct X64Codegen::Impl {
         task.capTypes = std::move(capTypes);
         task.paramTypes = std::move(ptypes);
         task.retType = retT;
-        lambdaQueue_.push_back(std::move(task));
+        task.subst = subst_;
+        // The body is emitted later as an independent work item; it must see
+        // the enclosing generic instantiation's substitution.
+        pushWork([this, task = std::move(task)]() { emitLambdaBody(task); });
     }
 
     void evalCall(const ExprPtr& e) {
         ExprPtr callee = e->a;
         if (!callee) unsupported(e->loc, "internal error: call without callee");
+        // A diverging argument (or callee) makes the whole call Never: only
+        // evaluate the subexpressions for their side effects. This also keeps
+        // generic calls whose type arguments could not be inferred (because
+        // sema saw a Never argument) from reaching monomorphization.
+        if (anyArgNever(e->args)) {
+            if (callee->kind != Expr::Kind::Ident) evalExpr(callee);
+            for (auto& a : e->args) evalExpr(a);
+            a_.movImm(RAX, 0);
+            return;
+        }
+        TypePtr calleeT = concrete(callee->type);
+        if (calleeT && calleeT->kind == TypeKind::Never) {
+            evalExpr(callee);
+            for (auto& a : e->args) evalExpr(a);
+            a_.movImm(RAX, 0);
+            return;
+        }
         if (callee->kind == Expr::Kind::Ident) {
             std::string name = callee->ref_name.empty() ? callee->str_value : callee->ref_name;
             if (callee->ref_kind == RefKind::BuiltinFunc) {
@@ -2031,16 +2341,31 @@ struct X64Codegen::Impl {
                     unsupported(e->loc, "extern \"C\" function '" + name +
                                             "' is not supported by the x64 backend yet");
                 }
-                if (fn->type_param_count != 0 || !callee->ref_type_args.empty()) {
-                    unsupported(e->loc, "generic function '" + name +
-                                            "' is not supported by the x64 backend yet");
-                }
                 if (fn->is_method || fn->is_self_method) {
-                    unsupported(e->loc, "methods are not supported by the x64 backend yet");
+                    unsupported(e->loc, "method '" + name +
+                                            "' used as a value is not supported by the x64 backend yet");
+                }
+                std::vector<TypePtr> typeArgs;
+                for (auto& a : callee->ref_type_args) typeArgs.push_back(concrete(a));
+                if (fn->type_param_count != static_cast<int>(typeArgs.size())) {
+                    if (fn->type_param_count > 0 && typeArgs.empty()) {
+                        unsupported(e->loc, "cannot infer type arguments for call to '" +
+                                                fn->name + "'");
+                    }
+                    unsupported(e->loc, "cannot instantiate function '" + fn->name +
+                                            "' with " + std::to_string(typeArgs.size()) +
+                                            " type argument(s)");
+                }
+                std::unordered_map<long long, TypePtr> fsub;
+                for (size_t i = 0; i < typeArgs.size(); ++i) {
+                    fsub[typeParamKey(fn->owner_id, static_cast<int>(i))] = typeArgs[i];
                 }
                 std::vector<TypePtr> paramTypes;
-                for (auto& pt : fn->resolved_params) paramTypes.push_back(concrete(pt));
-                emitCallTo(funcLabel(fn), paramTypes, e->args, e->loc);
+                for (auto& pt : fn->resolved_params) {
+                    paramTypes.push_back(concrete(pruneType(substituteType(pt, fsub))));
+                }
+                std::string label = ensureFunction(fn, typeArgs);
+                emitCallTo(label, paramTypes, e->args, e->loc);
                 return;
             }
             if (callee->ref_kind == RefKind::EnumCtor) {
@@ -2058,7 +2383,31 @@ struct X64Codegen::Impl {
                 return;
             }
             if (callee->ref_kind == RefKind::StaticMethod) {
-                unsupported(e->loc, "static methods are not supported by the x64 backend yet");
+                if (callee->ref_impl < 0 ||
+                    callee->ref_impl >= static_cast<int>(sem_.impls.size())) {
+                    unsupported(e->loc, "internal error: invalid static method impl index");
+                }
+                ImplInfo* impl = sem_.impls[callee->ref_impl].get();
+                auto mit = impl->method_index.find(callee->ref_name);
+                if (mit == impl->method_index.end()) {
+                    unsupported(e->loc,
+                                "internal error: unknown static method '" + callee->ref_name + "'");
+                }
+                int methodIdx = static_cast<int>(mit->second);
+                std::vector<TypePtr> typeArgs;
+                for (auto& a : callee->ref_type_args) typeArgs.push_back(concrete(a));
+                std::unordered_map<long long, TypePtr> msub;
+                for (size_t i = 0; i < typeArgs.size(); ++i) {
+                    msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = typeArgs[i];
+                }
+                MethodInfo& mi = impl->methods[methodIdx];
+                std::vector<TypePtr> paramTypes;
+                for (auto& pt : mi.decl->resolved_params) {
+                    paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
+                }
+                std::string label = ensureMethod(impl, methodIdx, typeArgs);
+                emitCallTo(label, paramTypes, e->args, e->loc);
+                return;
             }
             // Local/Const/None: a call through a function-typed value.
             evalClosureCall(callee, e->args, callee->type, e->loc);
@@ -2508,12 +2857,70 @@ struct X64Codegen::Impl {
     void evalMethodCall(const ExprPtr& e) {
         TypePtr rt = concrete(e->a ? e->a->type : nullptr);
         if (!rt) unsupported(e->loc, "internal error: unknown method receiver type");
-        if (rt->kind == TypeKind::Never) {
+        const std::string& name = e->op;
+        // Never receiver or arguments: evaluate for side effects only. This
+        // also covers generic methods whose type arguments were not inferred
+        // because an argument diverged.
+        if (rt->kind == TypeKind::Never || anyArgNever(e->args)) {
             evalExpr(e->a);
+            for (auto& a : e->args) evalExpr(a);
             a_.movImm(RAX, 0);
             return;
         }
-        const std::string& name = e->op;
+        if (e->method_kind == MethodKind::Inherent) {
+            if (e->method_impl < 0 || e->method_impl >= static_cast<int>(sem_.impls.size())) {
+                unsupported(e->loc, "internal error: invalid method impl index");
+            }
+            ImplInfo* impl = sem_.impls[e->method_impl].get();
+            auto mit = impl->method_index.find(name);
+            if (mit == impl->method_index.end()) {
+                unsupported(e->loc, "internal error: unknown method '" + name + "'");
+            }
+            int mIdx = static_cast<int>(mit->second);
+            std::vector<TypePtr> typeArgs;
+            for (auto& a : e->method_type_args) typeArgs.push_back(concrete(a));
+            std::unordered_map<long long, TypePtr> msub;
+            for (size_t i = 0; i < typeArgs.size(); ++i) {
+                msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = typeArgs[i];
+            }
+            MethodInfo& mi = impl->methods[mIdx];
+            std::vector<TypePtr> paramTypes;
+            for (auto& pt : mi.decl->resolved_params) {
+                paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
+            }
+            std::string label = ensureMethod(impl, mIdx, typeArgs);
+            emitCallWithReceiver(label, paramTypes, e->a, e->args, e->loc);
+            return;
+        }
+        if (e->method_kind == MethodKind::Trait) {
+            std::vector<TypePtr> implArgs;
+            ImplInfo* impl = resolveTraitImpl(rt, e->method_trait, name, implArgs);
+            if (!impl) {
+                unsupported(e->loc, "no implementation of trait '" + e->method_trait +
+                                        "' for type '" + typeToString(rt) + "'");
+            }
+            auto mit = impl->method_index.find(name);
+            if (mit == impl->method_index.end()) {
+                unsupported(e->loc, "internal error: trait impl lacks method '" + name + "'");
+            }
+            int mIdx = static_cast<int>(mit->second);
+            MethodInfo& mi = impl->methods[mIdx];
+            if (!mi.method_type_params.empty()) {
+                unsupported(e->loc,
+                            "generic trait methods are not supported by the x64 backend yet");
+            }
+            std::unordered_map<long long, TypePtr> msub;
+            for (size_t i = 0; i < implArgs.size(); ++i) {
+                msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = implArgs[i];
+            }
+            std::vector<TypePtr> paramTypes;
+            for (auto& pt : mi.decl->resolved_params) {
+                paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
+            }
+            std::string label = ensureMethod(impl, mIdx, implArgs);
+            emitCallWithReceiver(label, paramTypes, e->a, e->args, e->loc);
+            return;
+        }
         if (e->method_kind == MethodKind::FieldFunction) {
             // Calling a function-typed struct field: `holder.f(args)`.  The
             // receiver is evaluated once, the closure pointer loaded from the
@@ -3288,6 +3695,13 @@ struct X64Codegen::Impl {
                 a_.call("h_rt_float_to_str");
                 return;
             }
+            case TypeKind::Function:
+                // Matches ARM64: `str` of a function value (only reachable
+                // through `str()`/dynamic formatting on a generic or
+                // function-typed value; direct print is rejected by sema)
+                // renders as "<unprintable>".
+                loadStrValue(RAX, "<unprintable>");
+                return;
             case TypeKind::Array:
             case TypeKind::Struct:
             case TypeKind::Enum: {
@@ -4734,6 +5148,11 @@ struct X64Codegen::Impl {
     // aggregate (value semantics), exactly like a named function.
     void emitLambdaBody(const LambdaTask& task) {
         const ExprPtr& e = task.lambda;
+        // Lambdas created inside a generic function/method carry the
+        // enclosing substitution so their body's type-parameter references
+        // resolve to the same concrete types.
+        auto savedSubst = std::move(subst_);
+        subst_ = task.subst;
         TypePtr rt = concrete(task.retType);
         if (!rt) rt = makePrimType(TypeKind::Unit);
 
@@ -4815,27 +5234,15 @@ struct X64Codegen::Impl {
         envSlot_ = savedEnvSlot;
         retLabel_ = savedRetLabel;
         retType_ = savedRetType;
+        subst_ = std::move(savedSubst);
     }
 
-    void emitPendingLambdas() {
-        for (size_t i = 0; i < lambdaQueue_.size(); ++i) {
-            // Copy the task: emitting a nested lambda appends to lambdaQueue_,
-            // which may reallocate and invalidate references into it.
-            LambdaTask task = lambdaQueue_[i];
-            emitLambdaBody(task);
-        }
-    }
-
-    void emitFunction(FnDecl* fn) {
+    // Emit one concrete instantiation of `fn` (a top-level function or a
+    // method) with the current substitution active. `label` is the code
+    // symbol; callers bind type arguments into subst_ beforehand.
+    void emitFunctionBody(FnDecl* fn, const std::string& label) {
         if (fn->is_extern) {
             unsupported(fn->loc, "extern \"C\" functions / FFI are not supported by the x64 backend yet");
-        }
-        if (fn->type_param_count != 0 || !fn->type_params.empty()) {
-            unsupported(fn->loc, "generic function '" + fn->name +
-                                    "' is not supported by the x64 backend yet");
-        }
-        if (fn->is_method || fn->is_self_method) {
-            unsupported(fn->loc, "methods are not supported by the x64 backend yet");
         }
         if (!fn->body) {
             unsupported(fn->loc, "function '" + fn->name + "' has no body");
@@ -4856,7 +5263,7 @@ struct X64Codegen::Impl {
         slots_ = 0;
         envSlot_ = -1;
 
-        a_.bind(funcLabel(fn));
+        a_.bind(label);
         // Standard prologue: entry RSP%16 == 8, after push rbp RSP%16 == 0,
         // and `sub rsp, frame` (frame a multiple of 16) keeps it aligned.
         a_.push(RBP);
@@ -4915,6 +5322,40 @@ struct X64Codegen::Impl {
         retLabel_.clear();
     }
 
+    // Monomorphized top-level function: `typeArgs` specialize fn->type_params.
+    void emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs,
+                      const std::string& label, bool isMain) {
+        (void)isMain;
+        subst_.clear();
+        for (size_t i = 0; i < typeArgs.size() && i < fn->type_params.size(); ++i) {
+            subst_[typeParamKey(fn->owner_id, static_cast<int>(i))] = concrete(typeArgs[i]);
+        }
+        emitFunctionBody(fn, label);
+        subst_.clear();
+    }
+
+    // Monomorphized method: `typeArgs` are the impl's type arguments followed
+    // by the method's own type parameters (indices are contiguous in the
+    // impl's owner namespace, matching sema's method_type_args order).
+    void emitMethod(ImplInfo* impl, int methodIdx, const std::vector<TypePtr>& typeArgs,
+                    const std::string& label) {
+        MethodInfo& m = impl->methods[methodIdx];
+        FnDecl* fn = m.decl;
+        subst_.clear();
+        for (int i = 0; i < impl->type_param_count && i < static_cast<int>(typeArgs.size());
+             ++i) {
+            subst_[typeParamKey(impl->owner_id, i)] = concrete(typeArgs[i]);
+        }
+        for (size_t j = 0; j < m.method_type_params.size(); ++j) {
+            int idx = impl->type_param_count + static_cast<int>(j);
+            if (idx < static_cast<int>(typeArgs.size())) {
+                subst_[typeParamKey(impl->owner_id, idx)] = concrete(typeArgs[idx]);
+            }
+        }
+        emitFunctionBody(fn, label);
+        subst_.clear();
+    }
+
     // ------------------------------------------------------------------
     // Entry point
     // ------------------------------------------------------------------
@@ -4932,16 +5373,26 @@ struct X64Codegen::Impl {
         if (mainIt == sem_.functions.end()) {
             unsupported(SourceLoc{}, "no main function found (add 'fn main() { ... }')");
         }
-        for (FnDecl* fn : sem_.top_functions) {
-            if (fn->is_method || fn->is_self_method) {
-                unsupported(fn->loc, "methods are not supported by the x64 backend yet");
-            }
-        }
         emitX64Runtime(a_, rt_);
+        // Emit every non-generic top-level function eagerly (historical
+        // behaviour, so unsupported constructs in unreachable functions are
+        // still diagnosed). Generic functions and methods are emitted on
+        // demand from ensureFunction/ensureMethod, once per concrete
+        // type-argument set.
         for (FnDecl* fn : sem_.top_functions) {
-            emitFunction(fn);
+            if (fn->type_param_count != 0 || !fn->type_params.empty()) continue;
+            ensureFunction(fn, {});
         }
-        emitPendingLambdas();
+        ensureFunction(mainIt->second, {});
+        // Drain all queued function/method/lambda work. Tasks may enqueue
+        // further instantiations (generic calls inside generic bodies,
+        // lambdas, ...) which are processed until the queue is empty.
+        while (!work_.empty()) {
+            std::function<void()> task = std::move(work_.front());
+            work_.pop_front();
+            task();
+        }
+        subst_.clear();
         emitPendingHelpers();
         emitX64Start(a_);
         auto img = a_.buildElf("_start");
