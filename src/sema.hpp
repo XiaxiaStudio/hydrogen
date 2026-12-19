@@ -72,6 +72,21 @@ struct SemaResult {
     std::vector<TestDecl*> tests;
 };
 
+// Memory ordering values (`Ordering::Relaxed` = 0, Acquire = 1, Release = 2,
+// AcqRel = 3, SeqCst = 4). The numeric encoding is what the native codegen
+// tests at runtime: bit 0 = acquire, bit 1 = release, value 4 = SeqCst.
+inline constexpr int kOrderingRelaxed = 0;
+inline constexpr int kOrderingAcquire = 1;
+inline constexpr int kOrderingRelease = 2;
+inline constexpr int kOrderingAcqRel = 3;
+inline constexpr int kOrderingSeqCst = 4;
+
+// If `e` is an `Ordering::...` constant expression (already checked by sema),
+// returns true and stores 0..4 in *out. Dynamic expressions return false.
+bool orderingConstantValue(const ExprPtr& e, int* out);
+// "Relaxed" / "Acquire" / "Release" / "AcqRel" / "SeqCst" (or "?").
+const char* orderingValueName(int value);
+
 class Sema {
 public:
     explicit Sema(Program& program);

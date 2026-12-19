@@ -1,0 +1,13 @@
+copy 7
+struct 6 s
+generic 12 c
+identity 8
+array 11 2
+box 11
+opt 22
+map 2
+closure 108
+node 5 7
+root2 5
+mutex 5
+option copy 8

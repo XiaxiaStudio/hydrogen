@@ -1,0 +1,17 @@
+bool load false swap false
+bool false false
+bool err false
+u8 250 4 4 7
+u8 store300 44
+u16 65530 4 4
+u16 swap 4464
+u16 store-1 65535
+u32 4294967290 4294967295 4
+u32 store-1 4294967295
+u32 trunc 5
+u64 4294967296 4294967296 8589934592
+u64 -1 -1 0
+usize 0 42 42
+usize bits 48 16 17
+usize final 19
+cas trunc ok 5 -> 9

@@ -243,11 +243,47 @@ void Asm::ldrb(int rt, int rn, uint32_t off) {
 void Asm::strb(int rt, int rn, uint32_t off) {
     emit(0x39000000u | ((off & 0xFFF) << 10) | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
 }
+// 32-bit and 16-bit plain loads/stores. Encodings checked against GNU as:
+//   ldr w0,[x1]       = 0xB9400020   str w0,[x1]  = 0xB9000020
+//   ldr w2,[x3,#4]    = 0xB9400462   str w4,[x5,#8] = 0xB90008A4
+//   ldrh w0,[x1]      = 0x79400020   strh w0,[x1] = 0x79000020
+//   ldrh w2,[x3,#2]   = 0x79400462   strh w4,[x5,#4] = 0x790008A4
+void Asm::ldrW(int rt, int rn, uint32_t off) {
+    assert(off % 4 == 0);
+    emit(0xB9400000u | (((off / 4) & 0xFFF) << 10) | (static_cast<uint32_t>(rn & 31) << 5) |
+         (rt & 31));
+}
+void Asm::strW(int rt, int rn, uint32_t off) {
+    assert(off % 4 == 0);
+    emit(0xB9000000u | (((off / 4) & 0xFFF) << 10) | (static_cast<uint32_t>(rn & 31) << 5) |
+         (rt & 31));
+}
+void Asm::ldrh(int rt, int rn, uint32_t off) {
+    assert(off % 2 == 0);
+    emit(0x79400000u | (((off / 2) & 0xFFF) << 10) | (static_cast<uint32_t>(rn & 31) << 5) |
+         (rt & 31));
+}
+void Asm::strh(int rt, int rn, uint32_t off) {
+    assert(off % 2 == 0);
+    emit(0x79000000u | (((off / 2) & 0xFFF) << 10) | (static_cast<uint32_t>(rn & 31) << 5) |
+         (rt & 31));
+}
 // Atomics / memory ordering. Encodings verified against GNU as:
 //   ldaxr x0,[x1]        = 0xC85FFC20     stlxr w2,x0,[x1] = 0xC802FC20
 //   ldxr  x0,[x1]        = 0xC85F7C20     stxr  w2,x0,[x1] = 0xC8027C20
 //   ldar  x0,[x1]        = 0xC8DFFC20     stlr  x0,[x1]    = 0xC89FFC20
+//   ldarb w0,[x1]        = 0x08DFFC20     ldarh w0,[x1]    = 0x48DFFC20
+//   ldar  w0,[x1]        = 0x88DFFC20
+//   stlrb w0,[x1]        = 0x089FFC20     stlrh w0,[x1]    = 0x489FFC20
+//   stlr  w0,[x1]        = 0x889FFC20
+//   ldxrb w0,[x1]        = 0x085F7C20     stxrb w2,w0,[x1] = 0x08027C20
+//   ldaxrb w0,[x1]       = 0x085FFC20     stlxrb w2,w0,[x1] = 0x0802FC20
+//   ldxrh w0,[x1]        = 0x485F7C20     stxrh w2,w0,[x1] = 0x48027C20
+//   ldaxrh w0,[x1]       = 0x485FFC20     stlxrh w2,w0,[x1] = 0x4802FC20
+//   ldxr  w0,[x1]        = 0x885F7C20     stxr  w2,w0,[x1] = 0x88027C20
+//   ldaxr w0,[x1]        = 0x885FFC20     stlxr w2,w0,[x1] = 0x8802FC20
 //   dmb ish/sy/ld/st     = 0xD5033BBF / 0xD5033FBF / 0xD5033DBF / 0xD5033EBF
+//   dmb ishld/ishst      = 0xD50339BF / 0xD5033ABF
 //   clrex                = 0xD5033F5F     yield            = 0xD503203F
 void Asm::ldaxr(int rt, int rn) {
     emit(0xC85FFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
@@ -269,7 +305,69 @@ void Asm::ldar(int rt, int rn) {
 void Asm::stlr(int rt, int rn) {
     emit(0xC89FFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
 }
+void Asm::ldarb(int rt, int rn) {
+    emit(0x08DFFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::ldarh(int rt, int rn) {
+    emit(0x48DFFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::ldarW(int rt, int rn) {
+    emit(0x88DFFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stlrb(int rt, int rn) {
+    emit(0x089FFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stlrh(int rt, int rn) {
+    emit(0x489FFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stlrW(int rt, int rn) {
+    emit(0x889FFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::ldxrb(int rt, int rn) {
+    emit(0x085F7C00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stxrb(int rs, int rt, int rn) {
+    emit(0x08007C00u | (static_cast<uint32_t>(rs & 31) << 16) |
+         (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::ldaxrb(int rt, int rn) {
+    emit(0x085FFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stlxrb(int rs, int rt, int rn) {
+    emit(0x0800FC00u | (static_cast<uint32_t>(rs & 31) << 16) |
+         (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::ldxrh(int rt, int rn) {
+    emit(0x485F7C00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stxrh(int rs, int rt, int rn) {
+    emit(0x48007C00u | (static_cast<uint32_t>(rs & 31) << 16) |
+         (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::ldaxrh(int rt, int rn) {
+    emit(0x485FFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stlxrh(int rs, int rt, int rn) {
+    emit(0x4800FC00u | (static_cast<uint32_t>(rs & 31) << 16) |
+         (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::ldxrW(int rt, int rn) {
+    emit(0x885F7C00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stxrW(int rs, int rt, int rn) {
+    emit(0x88007C00u | (static_cast<uint32_t>(rs & 31) << 16) |
+         (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::ldaxrW(int rt, int rn) {
+    emit(0x885FFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stlxrW(int rs, int rt, int rn) {
+    emit(0x8800FC00u | (static_cast<uint32_t>(rs & 31) << 16) |
+         (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
 void Asm::dmbIsh() { emit(0xD5033BBFu); }
+void Asm::dmbIshld() { emit(0xD50339BFu); }
+void Asm::dmbIshst() { emit(0xD5033ABFu); }
 void Asm::dmbSy() { emit(0xD5033FBFu); }
 void Asm::dmbLd() { emit(0xD5033DBFu); }
 void Asm::dmbSt() { emit(0xD5033EBFu); }

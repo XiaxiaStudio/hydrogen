@@ -324,6 +324,16 @@ struct X64Codegen::Impl {
                                      (target_ == X64Target::Windows ? "x86_64-windows target"
                                                                     : "x64 backend") +
                                      " yet");
+            case TypeKind::Atomic:
+            case TypeKind::Ordering:
+                // Atomics/memory ordering are ARM64-only (see
+                // rejectAtomicConstructs, which normally rejects the whole
+                // program before code emission).
+                unsupported(loc,
+                            std::string("atomic types/memory ordering are not supported by the ") +
+                                (target_ == X64Target::Windows ? "x86_64-windows target"
+                                                               : "x64 backend") +
+                                " yet");
             case TypeKind::Map: {
                 // Map keys are restricted by sema to Int/Float/Bool/String;
                 // values may be any value type (including nested maps).
@@ -9450,9 +9460,144 @@ struct X64Codegen::Impl {
         for (FnDecl* fn : sem_.top_functions) checkFn(fn);
     }
 
+    // ------------------------------------------------------------------
+    // Atomic types, `Ordering` values, and the fence/compiler_fence builtins
+    // are part of the ARM64 systems-programming slice and are not implemented
+    // by the x64 backend (Linux or Windows). Scan the resolved program up
+    // front and reject it with one clear diagnostic before any code emission;
+    // kept self-contained so it can be dropped once x64 implements atomics.
+    // ------------------------------------------------------------------
+    bool typeMentionsAtomics(const TypePtr& tIn, int depth = 0) const {
+        if (depth > 128) return false;
+        TypePtr t = pruneType(tIn);
+        if (!t) return false;
+        if (t->kind == TypeKind::Atomic || t->kind == TypeKind::Ordering) return true;
+        for (auto& a : t->args) {
+            if (typeMentionsAtomics(a, depth + 1)) return true;
+        }
+        if (t->kind == TypeKind::Function && typeMentionsAtomics(t->ret, depth + 1)) {
+            return true;
+        }
+        return false;
+    }
+
+    bool exprMentionsAtomics(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 256) return false;
+        if (typeMentionsAtomics(e->type)) return true;
+        if (e->a && typeMentionsAtomics(e->a->type)) return true;
+        if (e->b && typeMentionsAtomics(e->b->type)) return true;
+        if (e->c && typeMentionsAtomics(e->c->type)) return true;
+        if (e->kind == Expr::Kind::Ident) {
+            const std::string& n = e->str_value;
+            if (n.rfind("Ordering::", 0) == 0) return true;
+        }
+        if (e->kind == Expr::Kind::Call && e->a && e->a->kind == Expr::Kind::Ident) {
+            const std::string& n = e->a->str_value;
+            if (n == "fence" || n == "compiler_fence") return true;
+            // `AtomicU32::new` style constructors (also caught via e->type).
+            if (e->a->ref_kind == RefKind::BuiltinFunc) {
+                const std::string& rn = e->a->ref_name;
+                AtomicKind ak = AtomicKind::U32;
+                if (rn.size() > 5 && rn.compare(rn.size() - 5, 5, "::new") == 0 &&
+                    atomicKindFromName(rn.substr(0, rn.size() - 5), &ak)) {
+                    return true;
+                }
+            }
+        }
+        if (exprMentionsAtomics(e->a, depth + 1) ||
+            exprMentionsAtomics(e->b, depth + 1) ||
+            exprMentionsAtomics(e->c, depth + 1)) {
+            return true;
+        }
+        for (auto& a : e->args) {
+            if (exprMentionsAtomics(a, depth + 1)) return true;
+        }
+        for (auto& kv : e->pairs) {
+            if (exprMentionsAtomics(kv.first, depth + 1) ||
+                exprMentionsAtomics(kv.second, depth + 1)) {
+                return true;
+            }
+        }
+        for (auto& f : e->fields) {
+            if (exprMentionsAtomics(f.second, depth + 1)) return true;
+        }
+        for (auto& arm : e->arms) {
+            if (exprMentionsAtomics(arm.guard, depth + 1) ||
+                exprMentionsAtomics(arm.body, depth + 1)) {
+                return true;
+            }
+        }
+        if (blockMentionsAtomics(e->block, depth + 1)) return true;
+        return exprMentionsAtomics(e->lambda_body, depth + 1);
+    }
+
+    bool blockMentionsAtomics(const BlockPtr& b, int depth = 0) const {
+        if (!b || depth > 256) return false;
+        for (auto& s : b->stmts) {
+            if (!s) continue;
+            if (s->resolved_type && typeMentionsAtomics(s->resolved_type)) return true;
+            if (s->iter_type && typeMentionsAtomics(s->iter_type)) return true;
+            if (exprMentionsAtomics(s->expr, depth + 1) ||
+                exprMentionsAtomics(s->target, depth + 1) ||
+                exprMentionsAtomics(s->value, depth + 1) ||
+                exprMentionsAtomics(s->iter_expr, depth + 1)) {
+                return true;
+            }
+            if (blockMentionsAtomics(s->block, depth + 1)) return true;
+        }
+        return exprMentionsAtomics(b->tail, depth + 1);
+    }
+
+    void rejectAtomicConstructs() const {
+        const std::string target = target_ == X64Target::Windows ? "x86_64-windows target"
+                                                                 : "x64 backend";
+        const std::string msg =
+            "atomic types/memory ordering are not supported by the " + target + " yet";
+        auto checkFn = [&](FnDecl* fp) {
+            if (!fp) return;
+            for (auto& pt : fp->resolved_params) {
+                if (typeMentionsAtomics(pt)) unsupported(fp->loc, msg);
+            }
+            if (typeMentionsAtomics(fp->resolved_ret)) unsupported(fp->loc, msg);
+            if (blockMentionsAtomics(fp->body)) unsupported(fp->loc, msg);
+        };
+        for (auto& sp : prog_.structs) {
+            for (auto& ft : sp->resolved_field_types) {
+                if (typeMentionsAtomics(ft)) unsupported(sp->loc, msg);
+            }
+        }
+        for (auto& ep : prog_.enums) {
+            for (auto& v : ep->variants) {
+                for (auto& pt : v.resolved_types) {
+                    if (typeMentionsAtomics(pt)) unsupported(ep->loc, msg);
+                }
+            }
+        }
+        for (auto& tp : prog_.traits) {
+            for (auto& mp : tp->methods) checkFn(mp.get());
+        }
+        for (auto& ip : prog_.impls) {
+            for (auto& mp : ip->methods) checkFn(mp.get());
+        }
+        for (auto& cp : prog_.consts) {
+            if (typeMentionsAtomics(cp->resolved_type) ||
+                exprMentionsAtomics(cp->value)) {
+                unsupported(cp->loc, msg);
+            }
+        }
+        for (auto& ap : prog_.aliases) {
+            if (typeMentionsAtomics(ap->resolved_type)) unsupported(ap->loc, msg);
+        }
+        for (auto& tp : prog_.tests) {
+            if (blockMentionsAtomics(tp->body)) unsupported(tp->loc, msg);
+        }
+        for (FnDecl* fn : sem_.top_functions) checkFn(fn);
+    }
+
     std::vector<uint8_t> run(bool testMode, X64Target target) {
         target_ = target;
         const bool windows = target_ == X64Target::Windows;
+        rejectAtomicConstructs();
         rejectSystemsConstructs();
         if (testMode && windows) {
             unsupported(SourceLoc{}, "test mode is not supported by the x86_64-windows target yet");
