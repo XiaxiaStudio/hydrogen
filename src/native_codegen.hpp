@@ -73,6 +73,7 @@ private:
         bool isEnv = false;
         int envIndex = -1;
         TypePtr type;
+        bool mutableVar = false;
     };
     struct LoopCtx {
         std::string breakLabel;

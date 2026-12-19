@@ -1820,13 +1820,159 @@ void NativeCodegen::emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArg
                         "parameter '" + fn->params[i].name + "' of '" + fn->name + "'");
         ptypes.push_back(pt);
     }
+    // Shrink-wrap simple base cases of self-recursive functions: when the
+    // body is a tail `if cond { simple_base } else { ...self-recursive... }`
+    // with an Int/Bool-only condition and result, check the base case using
+    // the raw argument registers and return without building a frame. This
+    // removes prologue/epilogue and callee-saved spills from the base-case
+    // calls (e.g. fib/factorial) while keeping the general path unchanged.
+    bool shrinkWrapped = false;
+    bool allIntBoolParams = !ptypes.empty();
+    for (auto& pt : ptypes) {
+        TypePtr c = concrete(pt);
+        if (!c || !(c->kind == TypeKind::Int || c->kind == TypeKind::Bool)) {
+            allIntBoolParams = false;
+            break;
+        }
+    }
+    ExprPtr ifExpr;
+    if (allIntBoolParams && fn->body && fn->body->stmts.empty() && fn->body->tail &&
+        fn->body->tail->kind == Expr::Kind::If && fn->body->tail->c) {
+        ifExpr = fn->body->tail;
+        TypePtr rt = concrete(ret_);
+        if (rt && (rt->kind == TypeKind::Int || rt->kind == TypeKind::Bool) &&
+            ifExpr->block && ifExpr->block->stmts.empty() && ifExpr->block->tail) {
+            auto paramIndex = [&](const ExprPtr& x) -> int {
+                if (!x || x->kind != Expr::Kind::Ident) return -1;
+                const std::string& nm = x->ref_name.empty() ? x->str_value : x->ref_name;
+                for (size_t i = 0; i < names.size(); ++i) {
+                    if (names[i] == nm) return static_cast<int>(i);
+                }
+                return -1;
+            };
+            auto isSimpleBase = [&](const ExprPtr& x) -> bool {
+                if (!x) return false;
+                if (x->kind == Expr::Kind::IntLit || x->kind == Expr::Kind::BoolLit) return true;
+                return paramIndex(x) >= 0;
+            };
+            ExprPtr base = ifExpr->block->tail;
+            auto containsSelfCall = [&](auto&& self, const ExprPtr& x) -> bool {
+                if (!x) return false;
+                if (x->kind == Expr::Kind::Call && x->a && x->a->kind == Expr::Kind::Ident) {
+                    const std::string& nm = x->a->ref_name.empty() ? x->a->str_value : x->a->ref_name;
+                    if (nm == fn->name) return true;
+                }
+                if (self(self, x->a) || self(self, x->b) || self(self, x->c)) return true;
+                for (auto& arg : x->args) if (self(self, arg)) return true;
+                for (auto& pr : x->pairs)
+                    if (self(self, pr.first) || self(self, pr.second)) return true;
+                for (auto& f : x->fields) if (self(self, f.second)) return true;
+                if (x->block) {
+                    for (auto& st : x->block->stmts) {
+                        if (st && (self(self, st->expr) || self(self, st->target) || self(self, st->value)))
+                            return true;
+                        if (st && st->block) {
+                            for (auto& st2 : st->block->stmts)
+                                (void)st2;
+                        }
+                    }
+                    if (self(self, x->block->tail)) return true;
+                }
+                return false;
+            };
+            // Identify a pure comparison condition over parameters and literals.
+            auto paramOrLitReg = [&](const ExprPtr& x, int& reg, bool& isLit, int64_t& lit,
+                                     bool& isParam, int& pidx) -> bool {
+                if (!x) return false;
+                if (x->kind == Expr::Kind::IntLit) {
+                    isLit = true; lit = x->int_value; isParam = false; reg = -1; pidx = -1;
+                    return true;
+                }
+                if (x->kind == Expr::Kind::Ident) {
+                    int pi = paramIndex(x);
+                    if (pi < 0) return false;
+                    isParam = true; pidx = pi; reg = pi; isLit = false; lit = 0;
+                    return true;
+                }
+                return false;
+            };
+            bool condOk = false;
+            Cond normCond = EQ;
+            if (ifExpr->a && ifExpr->a->kind == Expr::Kind::Binary && containsSelfCall(containsSelfCall, ifExpr->c)) {
+                const std::string& op = ifExpr->a->op;
+                if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") {
+                    bool lIsLit = false, lIsParam = false, rIsLit = false, rIsParam = false;
+                    int lReg = -1, rReg = -1, lPidx = -1, rPidx = -1;
+                    int64_t lLit = 0, rLit = 0;
+                    if (paramOrLitReg(ifExpr->a->a, lReg, lIsLit, lLit, lIsParam, lPidx) &&
+                        paramOrLitReg(ifExpr->a->b, rReg, rIsLit, rLit, rIsParam, rPidx) &&
+                        (lIsParam || rIsParam)) {
+                        Cond cond = EQ;
+                        if (op == "==") cond = EQ;
+                        else if (op == "!=") cond = NE;
+                        else if (op == "<") cond = LT;
+                        else if (op == "<=") cond = LE;
+                        else if (op == ">") cond = GT;
+                        else if (op == ">=") cond = GE;
+                        // normalize to param OP literal/param
+                        if (lIsLit && rIsParam) {
+                            std::swap(lIsLit, rIsLit);
+                            std::swap(lReg, rReg);
+                            std::swap(lLit, rLit);
+                            std::swap(lPidx, rPidx);
+                            std::swap(lIsParam, rIsParam);
+                            if (cond == LT) cond = GT;
+                            else if (cond == LE) cond = GE;
+                            else if (cond == GT) cond = LT;
+                            else if (cond == GE) cond = LE;
+                        }
+                        if (lIsParam) {
+                            if (rIsParam) {
+                                asm_.cmp(lPidx, rPidx);
+                            } else {
+                                if (rLit >= 0 && rLit <= 4095) {
+                                    asm_.cmpi(lPidx, static_cast<uint32_t>(rLit));
+                                } else {
+                                    asm_.movImm(X16, static_cast<uint64_t>(rLit));
+                                    asm_.cmp(lPidx, X16);
+                                }
+                            }
+                            condOk = true;
+                            normCond = cond;
+                        }
+                    }
+                }
+                if (condOk && isSimpleBase(base)) {
+                    std::string slow = newLabel("shrink_slow");
+                    // Branch to the slow path when the condition is false.
+                    Cond cinv = a64::invertCond(normCond);
+                    asm_.bcond(cinv, slow);
+                    if (base->kind == Expr::Kind::Ident) {
+                        int pi = paramIndex(base);
+                        if (pi > 0) asm_.mov(X0, pi);
+                    } else if (base->kind == Expr::Kind::IntLit) {
+                        asm_.movImm(X0, static_cast<uint64_t>(base->int_value));
+                    } else {
+                        asm_.movz(X0, base->bool_value ? 1 : 0);
+                    }
+                    asm_.ret();
+                    asm_.bind(slow);
+                    shrinkWrapped = true;
+                }
+            }
+        }
+    }
     size_t frameAt = emitPrologueAndParams(names, ptypes);
-    evalBlock(fn->body);
-    if (fn->body && fn->body->tail) {
-        TypePtr tt = concrete(fn->body->tail->type);
-        if (needsClone(ret_) && tt && tt->kind != TypeKind::Never &&
-            !isFreshExpr(fn->body->tail)) {
-            emitCloneValue(ret_);
+    if (shrinkWrapped) {
+        evalExpr(ifExpr->c);
+    } else {
+        evalBlock(fn->body);
+        if (fn->body && fn->body->tail) {
+            TypePtr tt = concrete(fn->body->tail->type);
+            if (needsClone(ret_) && tt && tt->kind != TypeKind::Never &&
+                !isFreshExpr(fn->body->tail)) {
+                emitCloneValue(ret_);
+            }
         }
     }
     finishFunction(frameAt, isMain, ret_);
@@ -2110,8 +2256,6 @@ void NativeCodegen::genStmt(const StmtPtr& s) {
             int r = (promoteEnabled_ && isScalarLocalType(vt) && !regPool_.empty())
                         ? regPool_.front()
                         : -1;
-            int savedResult = 0;
-            (void)savedResult;
             if (r >= 0) {
                 // Move the fresh value into the promoted register before
                 // declareLocal consumes it from the pool.
@@ -2127,6 +2271,7 @@ void NativeCodegen::genStmt(const StmtPtr& s) {
                 storeResultToSlot(slot, vt);
             }
             declareLocal(s->name, slot, vt);
+            if (s->kind == Stmt::Kind::Var) scopes_.back()[s->name].mutableVar = true;
             break;
         }
         case Stmt::Kind::Expr:
@@ -2245,31 +2390,90 @@ void NativeCodegen::evalFor(const StmtPtr& s) {
         declareLocal(s->iter_name, iSlot, makePrimType(TypeKind::Int));
         evalExpr(re->a);
         stLocal(X0, iSlot);
-        int endSlot = allocSlot();
-        evalExpr(re->b);
-        stLocal(X0, endSlot);
+        // Optimized path: loop variable and an immutable local/literal bound
+        // live in registers. The iterator is immutable (sema enforces), so
+        // the bound need not be copied and the loop can be rotated.
+        int iReg = -1;
+        auto itI = slotReg_.find(iSlot);
+        if (itI != slotReg_.end()) iReg = itI->second;
+        int endReg = -1;
+        bool endSmallImm = false;
+        int64_t endImmVal = 0;
+        if (re->b && re->b->kind == Expr::Kind::IntLit && re->b->int_value >= 0 &&
+            re->b->int_value <= 4095) {
+            endSmallImm = true;
+            endImmVal = re->b->int_value;
+        } else if (re->b && re->b->kind == Expr::Kind::Ident) {
+            const VarLoc* ev = lookupVar(re->b->ref_name.empty() ? re->b->str_value : re->b->ref_name);
+            if (ev && !ev->isEnv && !ev->mutableVar) {
+                TypePtr et = concrete(ev->type);
+                if (et && et->kind == TypeKind::Int) {
+                    auto itE = slotReg_.find(ev->slot);
+                    if (itE != slotReg_.end()) endReg = itE->second;
+                }
+            }
+        }
         std::string head = newLabel("for");
         std::string inc = newLabel("forinc");
         std::string end = newLabel("endfor");
-        asm_.bind(head);
-        ldLocal(X0, iSlot);
-        ldLocal(X1, endSlot);
-        asm_.cmp(X0, X1);
-        asm_.bcond(re->inclusive ? GT : GE, end);
-        loops_.push_back({end, inc});
-        emitLoopBody(s->block);
-        loops_.pop_back();
-        asm_.bind(inc);
-        ldLocal(X0, iSlot);
-        if (re->inclusive) {
+        if (iReg >= 0 && (endReg >= 0 || endSmallImm)) {
+            auto cmpBranch = [&](a64::Cond c, const std::string& target) {
+                if (endReg >= 0) {
+                    asm_.cmp(iReg, endReg);
+                } else {
+                    asm_.cmpi(iReg, static_cast<uint32_t>(endImmVal));
+                }
+                asm_.bcond(c, target);
+            };
+            // guard: exit immediately when the range is empty
+            cmpBranch(re->inclusive ? GT : GE, end);
+            asm_.bind(head);
+            loops_.push_back({end, inc});
+            emitLoopBody(s->block);
+            loops_.pop_back();
+            asm_.bind(inc);
+            if (re->inclusive) {
+                // Avoid overflowing at INT64_MAX: stop when i == end.
+                cmpBranch(EQ, end);
+                asm_.addi(iReg, iReg, 1);
+                asm_.b(head);
+            } else {
+                asm_.addi(iReg, iReg, 1);
+                cmpBranch(LT, head);
+            }
+            asm_.bind(end);
+        } else {
+            int endSlot = allocSlot();
+            evalExpr(re->b);
+            stLocal(X0, endSlot);
+            ldLocal(X0, iSlot);
             ldLocal(X1, endSlot);
             asm_.cmp(X0, X1);
-            asm_.bcond(EQ, end);
+            asm_.bcond(re->inclusive ? GT : GE, end);
+            asm_.bind(head);
+            loops_.push_back({end, inc});
+            emitLoopBody(s->block);
+            loops_.pop_back();
+            asm_.bind(inc);
+            if (re->inclusive) {
+                ldLocal(X0, iSlot);
+                ldLocal(X1, endSlot);
+                asm_.cmp(X0, X1);
+                asm_.bcond(EQ, end);
+            }
+            ldLocal(X0, iSlot);
+            asm_.addi(X0, X0, 1);
+            stLocal(X0, iSlot);
+            if (re->inclusive) {
+                asm_.b(head);
+            } else {
+                ldLocal(X0, iSlot);
+                ldLocal(X1, endSlot);
+                asm_.cmp(X0, X1);
+                asm_.bcond(LT, head);
+            }
+            asm_.bind(end);
         }
-        asm_.addi(X0, X0, 1);
-        stLocal(X0, iSlot);
-        asm_.b(head);
-        asm_.bind(end);
     } else {
         TypePtr it = concrete(s->iter_expr ? s->iter_expr->type : nullptr);
         if (!it) unsupported(s->loc, "cannot determine for-loop iterable type");
@@ -3115,10 +3319,11 @@ void NativeCodegen::evalBinary(const ExprPtr& e) {
             asm_.mov(X0, X1);
             asm_.mov(X1, X2);
         } else {
-            pushX(X0);
+            int lhsTmp = allocSlot();
+            stLocal(X0, lhsTmp);
             evalExpr(e->b);
             asm_.mov(X1, X0);
-            popX(X0);
+            ldLocal(X0, lhsTmp);
         }
         asm_.bl("h_rt_str_cmp");
         asm_.cmpi(X0, 0);
@@ -3140,10 +3345,11 @@ void NativeCodegen::evalBinary(const ExprPtr& e) {
             evalExpr(e->b);
             asm_.fmovDX(D1, X1);
         } else {
+            int lhsTmp = allocSlot();
             asm_.fmovXD(X16, D0);
-            pushX(X16);
+            stLocal(X16, lhsTmp);
             evalExpr(e->b);
-            popX(X1);
+            ldLocal(X1, lhsTmp);
             asm_.fmovDX(D1, X1);
         }
         asm_.fcmp(D1, D0);
@@ -3217,10 +3423,13 @@ void NativeCodegen::evalBinary(const ExprPtr& e) {
         return;
     }
 
-    evalExpr(e->a);
-    pushX(X0);
-    evalExpr(e->b);
-    popX(X1);
+    {
+        int lhsTmp = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, lhsTmp);
+        evalExpr(e->b);
+        ldLocal(X1, lhsTmp);
+    }
     if (isCmp) {
         Cond cond = EQ;
         if (op == "==") cond = EQ;
@@ -3335,9 +3544,10 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
                     asm_.fmovDX(D1, X16);
                     evalExpr(e->b);
                 } else {
-                    pushX(X16);
+                    int lhsTmp = allocSlot();
+                    stLocal(X16, lhsTmp);
                     evalExpr(e->b);
-                    popX(X1);
+                    ldLocal(X1, lhsTmp);
                     asm_.fmovDX(D1, X1);
                 }
                 applyBinaryOp(bop, tt);
@@ -3349,9 +3559,10 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
                     evalExpr(e->b);
                 } else {
                     ldLocal(X1, slot);
-                    pushX(X1);
+                    int lhsTmp = allocSlot();
+                    stLocal(X1, lhsTmp);
                     evalExpr(e->b);
-                    popX(X1);
+                    ldLocal(X1, lhsTmp);
                 }
                 applyBinaryOp(bop, tt);
                 stLocal(X0, slot);
