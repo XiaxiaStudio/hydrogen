@@ -1,0 +1,9 @@
+# PE64 self-test golden output: fixture, size in bytes, SHA-256 of the complete .exe file.
+# Regenerate after an intentional byte-level change with:
+#   python3 tests/tools/pe64_selftest.py --write-ref
+minimal.exe 1024 226ffc90c393129233c848ad1d93d0a47c5e45f5f66f44d1b1c321fa6c80d568
+imports_single.exe 2048 c3da5f80a4cf20758b94f0b66b588909d3bd561d8ee0e72f57014ddced1ab03d
+imports_multi.exe 2048 004e87e7388b97f437579bc951001b4904598447fb8faf13cd9b767057c3bd2b
+reloc_basic.exe 3584 630992a50fc734b8df407b63b8fbbc9884f83e643c07c81d00231dc1e984a272
+reloc_even.exe 2048 fae9db81e179894140fcc638ae53ff169a789851ba3d69888a4de46a42d4b6a6
+options_custom.exe 5120 9ff25f891d459460022c75b82ce87cb01cdd0258de7d3df4539bf7edbfd147b8
