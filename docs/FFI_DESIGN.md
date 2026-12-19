@@ -2087,3 +2087,193 @@ extern "C" void cpp_throw(int x) {
 - **H String**：原生后端的字符串表示（`[ptr-8]=len`，字节无 NUL 保证）。
 - **C ABI 元数据**：本设计中描述 extern 符号的 C 侧返回宽度/符号性/DSO 来源的信息
   （内置表/用户覆盖/未来头文件解析）。
+
+## 11. 阶段二实现记录（头文件 ABI 推断 + DSO 校验/RUNPATH）
+
+本节记录 0.4.0 之后阶段二的实际落地，与第 5–9 节的原计划有出入之处以本节为准。
+实现集中在 `src/native_ffi.hpp/.cpp`（解析器、签名校验、ELF 读取、库解析）、
+`src/native_codegen.cpp`（优先级、校验触发、链接计划接入）、`src/arm64.*`
+（`DT_RUNPATH`）、`src/manifest.*` / `src/main.cpp`（`[ffi.abi]` 与搜索路径）。
+
+### 11.1 头文件解析
+
+- `--include <header>` / `[ffi] includes` 现在会被真实读取解析（不再只是非空校验）。
+- 搜索顺序：嵌套引号 `#include "..."` 时先查当前头文件目录；然后项目根目录/入口
+  目录（`[ffi] includes` 所在项目）、`--include` 指定路径的 cwd 相对路径、源文件所在
+  目录、`/usr/local/include`、`/usr/include`。`<...>` 与 `"..."` 装饰会被剥掉，
+  绝对路径直接使用。
+- 解析器是一个**轻量、非完整 C 预处理器**的启发式扫描器：
+  - 去除 `//`、`/* ... */` 注释（保护字符串/字符字面量）、处理反斜杠续行；
+  - 丢弃 `#...` 预处理行，但会跟随引号 `#include "local.h"`（深度上限 8、去重；
+    尖括号系统头不跟随，避免展开宏密集的 glibc 头）；
+  - 识别 `extern "C" { ... }` 透明块（以及 `extern "C"` 单声明前缀）；
+  - 忽略 `__attribute__((...))` / `__declspec(...)` / `__asm__(...)` / `__THROW` /
+    `__nonnull` / `__wur` / `__restrict` 等属性与宏噪声；
+  - 支持多行原型、`const`/`volatile` 限定、指针、`void f(void)` 与 `f()` 零参、
+    简单 `...` 可变参数、函数体定义（只取签名并跳过 `{...}`）；
+  - 类型：`void`、`char`/`signed char`/`unsigned char`、`short`、`int`、
+    `long`、`long long`（含 `signed`/`unsigned` 组合）、`size_t`、`ssize_t`、
+    `ptrdiff_t`、`intptr_t`/`uintptr_t`、`int8_t`…`uint64_t`、`bool`/`_Bool`、
+    `float`、`double`、`time_t`、`pid_t`、`off_t`、`mode_t`、`uid_t`/`gid_t`、
+    `wchar_t`、`char *`/`const char *`、`void *`、其他标量指针；
+  - **安全跳过**：typedef、结构体/类/命名空间/模板、按值传递的未知 typedef、
+    函数指针参数/返回（`int (*cb)(int)`）、C++ 引用 `&`/`&&`、`long double`、
+    `__int128`、宏生成的原型（如 glibc `math.h` 的 `__MATHCALL`，展开前文本不可读）
+    以及无法平衡的畸形声明都会被跳过，不影响其余原型；每个函数名只保留首次出现。
+- 缺失/不可读头文件保持旧行为：静默跳过（`--include` 仍只是“FFI 模式必须至少
+  有一个头文件”的约束，不会因为拼错头文件名而硬失败）。此时该符号回退到内置表/覆盖/
+  默认 raw，既有 `ffi_demo` 与只传库名不传文件等用法不受影响。
+- 系统头（`string.h`/`stdlib.h`/`unistd.h`/`time.h` 等）可直接解析出 `strlen`
+  (`size_t`)、`atoi`/`abs` (`int`)、`getenv` (`char *`)、`read`/`write` (`ssize_t`)
+  等；`math.h` 的 `sin/cos` 是宏生成，解析不到时仍由内置表给出 `f64`。
+
+### 11.2 ABI 推断优先级与映射
+
+优先级（从高到低）：
+
+1. 显式 `--ffi-abi name=kind`（CLI，覆盖一切）；
+2. `hydrogen.toml` 的 `[ffi.abi]` 表（`name = "s32"` 等，CLI 会再覆盖它）；
+3. 头文件中找到且**可映射**的同名原型；
+4. 内置 libc/libm 表（`docs` 5.3 的 `strlen`/`atoi`/`abs`/`sin`/…）；
+5. H 声明类别的默认：`Int`→raw 64 位、`Float`→`f64`、`Bool`→`bool` 归一化、
+   `String`→`cstr`、`Unit`→`void`。
+
+头文件原型 → ABI 返回类别映射：
+
+| C 原型类型 | 类别 | 说明 |
+| --- | --- | --- |
+| `int`/`signed`/`int32_t`/`pid_t`/`wchar_t` | `s32` | 返回时 `sxtw` |
+| `unsigned int`/`uint32_t`/`mode_t`/`uid_t`/`gid_t` | `u32` | 返回时零扩展 |
+| `long`/`long long`/`ssize_t`/`int64_t`/`ptrdiff_t`/`time_t`/`off_t` | `s64` | 64 位原样 |
+| `unsigned long`/`unsigned long long`/`size_t`/`uint64_t`/`uintptr_t` | `u64` | 64 位原样 |
+| `double` | `f64` | `d0` |
+| `char *` / `const char *`（含 `const` 修饰） | `cstr` | 参数复制加 NUL，返回 NULL→空串 |
+| `bool`/`_Bool` | `bool` | 归一化 |
+| `void` | `void` | H `Unit` |
+| `void *` / 其他指针（含结构体指针、未知 typedef 指针） | `s64` | 指针/handle 约定，64 位原样 |
+| `float`、`char`/`short` 及其 signed/unsigned 小整数返回 | 不推断 | 见下 |
+
+- **C `float` 明确不支持**：H 的 `Float` 是 IEEE double。若头文件原型含 `float`
+  参数/返回且 H 声明对应参数/返回为 `Float`（或其他不兼容类型），编译期报错并在
+  诊断中说明“C 'float' is not supported: Hydrogen Float is an IEEE double; declare the
+  C function with 'double' or wrap it”。
+- `char`/`short`/`int8_t`/`int16_t` 等小整数**返回**没有安全的 ABI 扩展
+  （`sxtw` 只保证 32 位），`inferAbiFromCProto` 返回“无映射”，于是回退到内置表 /
+  `--ffi-abi` / 默认 raw；它们在**参数**位置仍与 H `Int` 兼容（H 传完整 64 位值，
+  C 读低 8/16/32 位）。需要正确读取负的短整数返回时请用包装层返回 `int64_t`/`long`
+  或 `--ffi-abi name=s32`（仅当 C 侧实际用 32 位且高位行为可接受时）。
+- 头文件可映射的原型会覆盖内置表（例如头文件声明 `long abs(long)` 时推断 `s64`，
+  不再使用内置 `abs -> s32`）。
+- 头文件/显式覆盖推导出的 ABI 仍要与 H 声明的返回类别通过下面的兼容表检查；若与
+  H 返回类型冲突则报错（含 `--ffi-abi` 与 H 类型冲突的旧诊断）。
+
+### 11.3 原型校验（编译期）
+
+对每个 `extern "C" fn name(...) -> ...;` 声明，若头文件解析出同名原型，则校验：
+
+| H 类型 | 兼容的 C 类型 |
+| --- | --- |
+| `Int` | 所有整数类型（`int`/`unsigned`/`long`/`long long`/`size_t`/`ssize_t`/`intN_t`/`uintN_t`/`char`/`short`/`bool` 除外）与**非 `char*` 指针**（`void*`、结构体指针等，handle 约定） |
+| `Float` | 仅 `double`（C `float` 明确报不支持） |
+| `Bool` | 仅 `bool`/`_Bool` |
+| `String` | 仅 `char *` / `const char *`（含 `char[]` 参数退化） |
+| `Unit`（返回） | 仅 `void`（H 无 `Unit` 参数，sema 已拒绝） |
+
+- 参数个数必须一致；可变参数原型（`int f(const char*, ...)`）要求 H 参数个数
+  **不少于**命名参数个数，只校验命名前缀，额外参数不校验类型（H 的 `Int`/`Float`
+  寄存器表示与 C 默认提升大体一致，但不提供格式串/额外参数的特殊支持）。
+- 不兼容时抛 `CompileError`（不是 `NativeUnsupported`，`--backend=auto` 也不会
+  静默回退），诊断包含：
+  - H 源文件位置（`file:line:col` + 源码行）；
+  - 出错的参数序号或返回类型；
+  - 头文件原型的规范化签名，例如 `int sc_add(int, int)`；
+  - 头文件路径与行号；C `float` 的附加说明。
+- 未知/被跳过的原型（宏生成、函数指针参数、复杂 typedef 等）不参与校验，也不会
+  被推断 ABI，保持旧的 fallback 行为。
+- **枚举**：解析器不展开 `enum X` 的定义，按“未知按值类型”跳过（不推断、不校验）；
+  H 仍可用 `Int` 声明并依赖默认 raw/内置表/覆盖调用返回正值的枚举函数，需要精确
+  宽度/负值时用 `--ffi-abi` 或包装层。**指针**（`void*`、结构体指针、未知 typedef
+  指针）与 H `Int` 互操作（handle 约定，见上表），`char*`/`const char*` 只对应
+  `String`。
+
+### 11.4 `--link` / `[ffi] libs` DSO 解析与符号校验
+
+- 已知名字映射不变：`c`→`libc.so.6`、`m`→`libm.so.6`、`stdc++`→`libstdc++.so.6`、
+  `gcc_s`→`libgcc_s.so.1`、`pthread`/`dl`/`rt`→`libc.so.6`；`-l` 前缀同样支持。
+- 用户库定位：
+  - 带 `/` 的路径（绝对或 cwd/项目相对）：找到即读 ELF；找不到保持旧行为（原样写
+    入 `DT_NEEDED`）。
+  - 裸名（`libfoo.so`、`libfoo.so.1`、`libfoo`）：依次搜索项目搜索路径（项目根、
+    入口/头文件目录、cwd）、`LD_LIBRARY_PATH`、`/usr/lib/aarch64-linux-gnu`、
+    `/lib/aarch64-linux-gnu`、`/usr/local/lib`、`/usr/lib`、`/lib`、`/usr/lib64`、
+    `/lib64`。
+  - `-l<name>`：搜索 `lib<name>.so` 及 `lib<name>.so.*`；找不到则报
+    `CompileError`/`NativeUnsupported`（`auto` 可回退 C++ 后端），提示传 `.so` 路径
+    或加入 `LD_LIBRARY_PATH`。
+  - `.a` 静态库直接拒绝；定位到但无法解析为 ELF64（如 GNU ld 链接脚本）的裸名/路径库
+    保持旧行为并跳过校验；`-l` 形式报错。
+- ELF 读取（纯文件解析，不依赖外部工具）：校验 ELF64 小端；解析 `PT_LOAD` 做
+  vaddr→文件偏移映射；读取 `PT_DYNAMIC` 的 `DT_STRTAB/DT_STRSZ/DT_SYMTAB/DT_SYMENT`、
+  `DT_SONAME`、`DT_NEEDED`、`DT_RUNPATH`/`DT_RPATH`；符号数来自 `DT_HASH` 或
+  `DT_GNU_HASH`（含 GNU 哈希链遍历）；`.dynsym` 中 `st_shndx != SHN_UNDEF` 且绑定为
+  `STB_GLOBAL`/`STB_WEAK`/`STB_GNU_UNIQUE` 的符号视为已定义（IFUNC 亦算）。
+- `DT_NEEDED` 与 `DT_RUNPATH`：
+  - 定位并解析了 ELF 的用户库：`DT_NEEDED` 用其 `DT_SONAME`，没有 SONAME 时用文件
+    basename；并把该库文件所在目录（规范化绝对路径）加入 `DT_RUNPATH`（多个目录
+    以 `:` 连接，单条 `DT_RUNPATH` 项）。因此产物可从任意 cwd 运行，不依赖
+    `LD_LIBRARY_PATH`。`$ORIGIN` 不作为发射值（统一用绝对目录）。
+  - `DT_NEEDED` 顺序：用户库按 `--link`/`[ffi] libs` 顺序（映射后、去重），最后追加
+    未出现的 `libc.so.6`、`libm.so.6`（与阶段一一致，用户库优先于 libc 解析符号）。
+  - 未定位到的裸名/路径库按原样写入 `DT_NEEDED`，不加 `DT_RUNPATH`（保持兼容，
+    运行期仍可由 `LD_LIBRARY_PATH` 找到）。
+- 符号校验：对程序实际生成 PLT 导入的 extern 符号（即被调用的 extern），确认其
+  在“已定位的显式库 + 其 `DT_NEEDED` 传递依赖闭包（有界 BFS、解析 `$ORIGIN` 与
+  自身 RUNPATH/RPATH）+ libc/libm”中存在定义。缺失时报 `CompileError`，含 H 位置、
+  符号名和已检查的库列表（如 `libstage2_c.so (/path/libstage2_c.so), libc.so.6 (...)`）。
+  为避免误报，以下情况**跳过校验**：任一显式库未能定位/解析、libc 或 libm 未能定位、
+  或任一已读取库的符号表无法枚举（缺哈希/截断）；未使用的 extern 声明不做符号校验。
+- `src/arm64.cpp` 的 `buildDynamicElf` 在 `DynamicElfOptions::runpaths` 非空时把
+  `dir1:dir2` 追加进 `.dynstr` 并发射 `DT_RUNPATH`（29）；`runpaths` 为空时输出与
+  阶段一逐字节一致（不发射该 tag）。PT_DYNAMIC 其余顺序、GOT/PLT、`.rela.plt`、
+  eager 绑定、`PT_INTERP`、6 个程序头均不变。
+
+### 11.5 `[ffi.abi]` manifest 表
+
+`hydrogen.toml` 新增可选节：
+
+```toml
+[ffi]
+includes = ["mylib.h"]
+libs = ["build/libmylib.so"]
+
+[ffi.abi]
+my_neg = "s32"
+my_handle = "u64"
+```
+
+值为 `--ffi-abi` 支持的任意 kind（`s32|u32|s64|u64|f64|cstr|bool|void|raw` 及
+既有别名）。生效顺序：内置表/头文件 < `[ffi.abi]` < CLI `--ffi-abi`。非字符串值
+在加载 manifest 时报错。注意克隆/脚手架生成的 `hydrogen.toml` 不包含 `[ffi.abi]`，
+需要时手动添加。
+
+### 11.6 阶段二测试与限制
+
+- 单元测试：`tests/tools/ffi_stage2_test.cpp`（g++ 手动编译，覆盖解析器、映射、
+  签名校验、系统头、ELF 读取、库解析、`DT_RUNPATH` 生成，共 96 项检查）。
+- 集成测试：`tests/tools/ffi_stage2/run_stage2.sh`（构造 C/C++ 共享库与 H 程序，
+  覆盖头文件推断、`--ffi-abi`/头文件/内置表优先级、错误诊断、缺失符号、SONAME、
+  无 SONAME、`LD_LIBRARY_PATH`、`-l`、任意 cwd 运行、缺失头、`[ffi.abi]`、
+  `ffi_demo`、`ffi_prod_test.cpp` 与 `ffi_proto` 回归）。
+- 仍不支持/限制：
+  - C `float`（H `Float` 为 double）、结构体/联合/枚举按值跨 FFI、C++ 引用、
+    函数指针/回调、C++ 重载/模板/修饰名自动解析（仍可把字面修饰名当 extern 名）；
+  - 可变参数只做命名前缀校验，没有专门的格式串/类型提升封装；>8 整数或 >8 Float
+    参数仍拒绝；不做隐式参数/返回类型转换（例如 H `Int` 传给 C `double` 会报不兼容）；
+  - 头文件扫描不是完整预处理器：宏生成的声明、`#if` 条件分支的精确求值、
+    复杂函数指针/typedef/数组参数可能被跳过；系统头和 C++ 头可能只解析出部分原型；
+  - DSO 校验仅覆盖 `.so` 的动态符号表，不解析版本符号、不检测 libc 版本需求、
+    不跟随 DT_NEEDED 中找不到的传递依赖、不解析静态库；
+  - `DT_RUNPATH` 使用构建时绝对路径（不自动生成 `$ORIGIN` 相对路径）；
+  - FFI 仍仅支持主线程（H `spawn` 线程无 glibc TLS）；`_start` 入口不运行
+    `__libc_start_main`/atexit/stdio flush/C++ 静态析构；没有数据符号
+    (`GLOB_DAT`/`RELATIVE`) 重定位。

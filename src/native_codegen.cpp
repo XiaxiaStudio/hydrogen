@@ -4540,6 +4540,16 @@ void NativeCodegen::emitCallLabel(const std::string& label,
 // extern "C" (FFI) calls
 // ---------------------------------------------------------------------------
 
+std::optional<CAbiRet> NativeCodegen::lookupEffectiveCAbi(const std::string& symbol) const {
+    auto oit = ffiAbiOverrides_.find(symbol);
+    if (oit != ffiAbiOverrides_.end()) return oit->second;
+    auto pit = ffiProtos_.find(symbol);
+    if (pit != ffiProtos_.end()) {
+        if (auto inferred = inferAbiFromCProto(pit->second.ret)) return inferred;
+    }
+    return lookupBuiltinCAbi(symbol);
+}
+
 FfiImport& NativeCodegen::ensureFfiImport(FnDecl* fn) {
     auto it = ffiImportIndex_.find(fn->name);
     if (it != ffiImportIndex_.end()) return ffiImports_[it->second];
@@ -4552,11 +4562,12 @@ FfiImport& NativeCodegen::ensureFfiImport(FnDecl* fn) {
                                  "' is not supported as an extern function return type by the native backend");
     }
 
-    // C-side return metadata: --ffi-abi override first, then the built-in
-    // libc/libm table. If the symbol is unregistered, the H return type picks
-    // the default: Int -> Raw (64-bit register value), Float -> double,
-    // Bool -> bool/int normalisation, String -> char*, Unit -> void.
-    std::optional<CAbiRet> table = lookupCAbi(fn->name, ffiAbiOverrides_);
+    // C-side return metadata: --ffi-abi override first, then a prototype
+    // parsed from --include/[ffi] includes, then the built-in libc/libm table.
+    // If the symbol is unregistered, the H return type picks the default:
+    // Int -> Raw (64-bit register value), Float -> double, Bool -> bool/int
+    // normalisation, String -> char*, Unit -> void.
+    std::optional<CAbiRet> table = lookupEffectiveCAbi(fn->name);
     CAbiRet ret = CAbiRet::Raw;
     if (table) {
         ret = *table;
@@ -7301,9 +7312,65 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode) {
         if (!parseFfiAbiOverrides(ffi_.abiOverrides, ffiAbiOverrides_, err)) {
             unsupported(firstExtern->loc, "native FFI: " + err);
         }
-        if (!computeNeededLibs(ffi_.libs, ffiNeeded_, err)) {
+        // Parse the requested headers (best effort: missing headers and
+        // unsupported declarations are ignored) and keep the first prototype
+        // per function name. Prototypes drive ABI inference and signature
+        // validation; anything not understood falls back to the built-in
+        // table / --ffi-abi / default raw.
+        HeaderParseOutcome headers = parseFfiHeaders(ffi_.includes, ffi_.searchPaths);
+        ffiProtos_.clear();
+        for (CFunctionProto& proto : headers.prototypes) {
+            ffiProtos_.emplace(proto.name, std::move(proto));
+        }
+        // Validate every extern "C" declaration that has a parsed prototype.
+        // Mismatches are user errors (CompileError) with the H location and
+        // the header prototype/location.
+        for (FnDecl* fn : sem_.top_functions) {
+            if (!fn->is_extern) continue;
+            auto pit = ffiProtos_.find(fn->name);
+            if (pit == ffiProtos_.end()) continue;
+            std::vector<FfiHType> hparams;
+            for (const TypePtr& ptIn : fn->resolved_params) {
+                TypePtr pt = pruneType(ptIn);
+                FfiHType ht = FfiHType::Unit;
+                if (pt) {
+                    switch (pt->kind) {
+                        case TypeKind::Int: ht = FfiHType::Int; break;
+                        case TypeKind::Float: ht = FfiHType::Float; break;
+                        case TypeKind::Bool: ht = FfiHType::Bool; break;
+                        case TypeKind::String: ht = FfiHType::String; break;
+                        case TypeKind::Unit: ht = FfiHType::Unit; break;
+                        default: ht = FfiHType::Unit; break;
+                    }
+                }
+                hparams.push_back(ht);
+            }
+            TypePtr rt = pruneType(fn->resolved_ret);
+            FfiHType hret = FfiHType::Unit;
+            if (rt) {
+                switch (rt->kind) {
+                    case TypeKind::Int: hret = FfiHType::Int; break;
+                    case TypeKind::Float: hret = FfiHType::Float; break;
+                    case TypeKind::Bool: hret = FfiHType::Bool; break;
+                    case TypeKind::String: hret = FfiHType::String; break;
+                    case TypeKind::Unit: hret = FfiHType::Unit; break;
+                    default: hret = FfiHType::Unit; break;
+                }
+            }
+            std::string problem = checkFfiSignature(hparams, hret, pit->second);
+            if (!problem.empty()) {
+                throw CompileError(fn->loc, "extern \"C\" function '" + fn->name + "': " + problem);
+            }
+        }
+        // Resolve --link / [ffi] libs: locate user DSOs, read DT_SONAME and
+        // build DT_NEEDED + DT_RUNPATH. Invalid/unlocatable -l<name> values
+        // and static archives are reported as unsupported (auto can still try
+        // the C++ backend). Unlocatable bare .so names keep legacy behaviour.
+        if (!resolveFfiLibraries(ffi_.libs, ffi_.searchPaths, ffiLinkPlan_, err)) {
             unsupported(firstExtern->loc, "native FFI: " + err);
         }
+        ffiNeeded_ = ffiLinkPlan_.needed;
+        ffiRunpaths_ = ffiLinkPlan_.runpaths;
         // Globals used by the FFI TLS bridge (see emitExternCall and the
         // h_ffi_entry wrapper below): ld.so's glibc TCB for the main thread,
         // and the H thread state saved around each C call.
@@ -7364,6 +7431,30 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode) {
             opts.imports.push_back(std::move(di));
         }
         opts.needed = ffiNeeded_;
+        opts.runpaths = ffiRunpaths_;
+        // Compile-time DSO symbol validation: every imported symbol must be
+        // defined (global/weak) in a located linked library or its dependency
+        // closure (including libc/libm). Skipped when a linked library could
+        // not be located/parsed, so we never reject a program that ld.so can
+        // still resolve via LD_LIBRARY_PATH.
+        {
+            std::vector<std::string> symbols;
+            symbols.reserve(ffiImports_.size());
+            for (const FfiImport& imp : ffiImports_) symbols.push_back(imp.symbol);
+            std::string missing, searched;
+            if (!validateFfiSymbols(symbols, ffiLinkPlan_, missing, searched)) {
+                SourceLoc loc{};
+                for (FnDecl* fn : sem_.top_functions) {
+                    if (fn->is_extern && fn->name == missing) {
+                        loc = fn->loc;
+                        break;
+                    }
+                }
+                throw CompileError(loc, "extern \"C\" function '" + missing +
+                                            "' is not defined by the linked libraries (searched: " +
+                                            searched + ")");
+            }
+        }
         auto img = asm_.buildDynamicElf("h_ffi_entry", opts);
         return img.bytes;
     }

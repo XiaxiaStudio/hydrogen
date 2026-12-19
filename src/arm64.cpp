@@ -524,6 +524,20 @@ Asm::Image Asm::buildDynamicElf(const std::string& entryLabel, const DynamicElfO
     };
     std::vector<uint32_t> neededNameOff;
     for (const std::string& lib : options.needed) neededNameOff.push_back(addDynStr(lib));
+    uint32_t runpathNameOff = 0;
+    bool hasRunpath = false;
+    if (!options.runpaths.empty()) {
+        std::string joined;
+        for (const std::string& dir : options.runpaths) {
+            if (dir.empty()) continue;
+            if (!joined.empty()) joined += ':';
+            joined += dir;
+        }
+        if (!joined.empty()) {
+            runpathNameOff = addDynStr(joined);
+            hasRunpath = true;
+        }
+    }
     std::vector<uint32_t> symbolNameOff;
     for (const DynamicImport& imp : options.imports) symbolNameOff.push_back(addDynStr(imp.symbol));
 
@@ -570,6 +584,7 @@ Asm::Image Asm::buildDynamicElf(const std::string& entryLabel, const DynamicElfO
     // PT_DYNAMIC entries.
     std::vector<std::pair<int64_t, uint64_t>> dyn;
     for (size_t i = 0; i < options.needed.size(); ++i) dyn.push_back({1, neededNameOff[i]});  // DT_NEEDED
+    if (hasRunpath) dyn.push_back({29, runpathNameOff});  // DT_RUNPATH (colon-separated)
     dyn.push_back({4, hashV});                    // DT_HASH
     dyn.push_back({5, dynstrV});                  // DT_STRTAB
     dyn.push_back({6, dynsymV});                  // DT_SYMTAB

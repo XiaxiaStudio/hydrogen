@@ -389,6 +389,19 @@ Manifest loadManifest(const std::filesystem::path& manifestPath) {
             else m.ffiLibs = val.arr;
         }
     }
+    // Optional [ffi.abi] table: symbol = "s32|u32|s64|u64|f64|cstr|bool|void|raw".
+    // The value is validated (syntax and kind) by parseFfiAbiOverrides later;
+    // here we only require strings and preserve them as name=kind specs.
+    auto abit = doc.sections.find("ffi.abi");
+    if (abit != doc.sections.end()) {
+        for (auto& [key, val] : abit->second) {
+            if (val.kind != Value::Kind::String) {
+                throw CompileError(SourceLoc{abs.string(), 1, 1},
+                                   "ffi.abi." + key + " must be a string");
+            }
+            m.ffiAbi.push_back(key + "=" + val.str);
+        }
+    }
     return m;
 }
 
