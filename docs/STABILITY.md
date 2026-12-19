@@ -33,23 +33,23 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **ARM64 大帧长偏移局部加载**：`ldLocal` 在栈槽偏移 >256B 时原先用 X16 计算地址，会覆盖调用方暂存的 LHS（大函数中 Int 算术/比较/条件读到栈地址垃圾；由 x64 阶段三 a 对照测试发现）。现改为在目标寄存器自身计算地址；新增 `long_slot_ops`、`large_frame_repro` 回归（修复前必现错误，修复后与 x64 输出一致）；另有 `tests/x64_large_frame_diff.py` 随机大帧差分（20 例 + 先前 60 例对抗生成，ARM64 与 x64 输出/退出码/错误 0 差异）。
 - **`Array<Never>` 字符串辅助空标签**：`a.map(|x| panic("boom"))` 产生 `Array<Never>`，`emitStrHelper` 对 Never 元素调用 `ensureStrHelper` 返回空标签并 `bl ""`，汇编报 `undefined symbol ''`；现空标签时输出占位 `<never>`（该路径运行期不可达），`map_panic_lambda` 回归通过（panic 101）。
 - **`if let` / `while let`**：解析期脱糖为 match/loop；synthetic 通配分支不参与不可达诊断；scrutinee 每轮求值一次；绑定只读且仅 then/body 可见；模式矩阵/深度/预算保护沿用 match；LSP 对模式绑定 hover/definition 不崩溃；11 个 compile_fail 与 3 个 probe 覆盖类型/作用域/panic。
-- **x86-64 Linux 阶段三 d MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；值聚合按具体类型深克隆/相等；guard 匹配后求值/false 落入下一分支；or-pattern 左到右短路；数组/字符串 for 与索引边界检查；动态格式串 panic 与 ARM64 一致；NaN min/max 与 ARM64 golden 一致；- **x86-64 Linux 阶段三 d MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；值聚合按具体类型深克隆/相等；guard 匹配后求值/false 落入下一分支；or-pattern 左到右短路；数组/字符串 for 与索引边界检查；动态格式串 panic 与 ARM64 一致；NaN min/max 与 ARM64 golden 一致；Float 格式化/位精确数学（软件 FMA）与 ARM64 逐位一致；String/Array 方法边界与 panic 一致；闭包/函数值按值捕获（聚合深克隆）、间接调用 ABI（R10 环境指针 + RAX）、高阶方法边界/短路/值语义与 ARM64 一致；泛型单态化/工作队列上限（深度 32/预算 8192，超限清晰诊断、无挂起/崩溃）、泛型数据/方法、trait 派发/默认方法、实例/静态方法、接收者/实参求值顺序与调用边界克隆、多 trait 选择与 inherent 优先级与 ARM64 一致；`tests/x64/run_x64_tests.py` **123 项通过**；跨目标审计（`tests/x64_corpus_audit.py`）143 用例 **105 金标一致 / 38 明确不支持 / 0 崩溃超时**。
+- **x86-64 Linux 阶段三 e（Map 已完成）**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；值聚合按具体类型深克隆/相等；guard 匹配后求值/false 落入下一分支；or-pattern 左到右短路；Map 布局 32B header/16B entry、线性扫描、缺失 key panic `key not found`、增长溢出前 panic out of memory、值语义深克隆与顺序无关相等、`Map {}` 空字面量需类型标注、`for` 迭代 Map 由 sema 拒绝；数组/字符串 for 与索引边界检查；动态格式串 panic 与 ARM64 一致；NaN min/max 与 ARM64 golden 一致；- **x86-64 Linux 阶段三 e（Map 已完成）**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；值聚合按具体类型深克隆/相等；guard 匹配后求值/false 落入下一分支；or-pattern 左到右短路；Map 布局 32B header/16B entry、线性扫描、缺失 key panic `key not found`、增长溢出前 panic out of memory、值语义深克隆与顺序无关相等、`Map {}` 空字面量需类型标注、`for` 迭代 Map 由 sema 拒绝；数组/字符串 for 与索引边界检查；动态格式串 panic 与 ARM64 一致；NaN min/max 与 ARM64 golden 一致；Float 格式化/位精确数学（软件 FMA）与 ARM64 逐位一致；String/Array 方法边界与 panic 一致；闭包/函数值按值捕获（聚合深克隆）、间接调用 ABI（R10 环境指针 + RAX）、高阶方法边界/短路/值语义与 ARM64 一致；泛型单态化/工作队列上限（深度 32/预算 8192，超限清晰诊断、无挂起/崩溃）、泛型数据/方法、trait 派发/默认方法、实例/静态方法、接收者/实参求值顺序与调用边界克隆、多 trait 选择与 inherent 优先级与 ARM64 一致；`tests/x64/run_x64_tests.py` **130 项通过**；跨目标审计（`tests/x64_corpus_audit.py`）145 用例 **118 金标一致 / 27 明确不支持 / 0 崩溃超时**。
 - **无共享可变状态**：值语义与按值捕获减少数据竞争面；`spawn` 是唯一创建线程的方式。
 - **match guard/or-pattern**：带 guard 分支不计入穷尽性；模式矩阵步数预算 500,000（超限诊断而非指数挂起）；or-pattern 暂禁变量绑定以防绑定不一致；Parser/Sema 深度保护覆盖新模式递归。
 - **Array<Bool> 位打包（0.5.0-dev）**：`[len, cap, 64-bit words...]`（LSB-first），容量上限 2^48 并对增长/越界/负容量/尾部位清零做检查；`rt_barr_test` 覆盖 0..130 与 63/64/65 边界、panic 消息与 ASan/UBSan，`bool_array_edges` 覆盖切片/反转/克隆/Map 值转换等；sieve 176.42→79.32ms（位打包 → 常量存储特化 → 表达式内块寄存器提升；配对 107.48→78.76ms）、RSS 9.7→5.9MB。
 
 ## 4. 已验证结果（0.5.0-dev 当前提交）
 
-- **端到端测试**：`python3 tests/run_tests.py` → **340 passed, 0 failed**（运行 77、原生运行 77、编译失败 68、CLI 11、项目 8、原生后端 19、语义探针 51、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1）。
-- **冻结 golden 回归审计**：`python3 tests/native_diff.py --write-report` → **215/215 passed**（run 77 + probe 51 + native 15 + compile_fail 68 + probe_compile_fail 4）。
+- **端到端测试**：`python3 tests/run_tests.py` → **364 passed, 0 failed**（运行 79、原生运行 79、编译失败 88、CLI 11、项目 8、原生后端 19、语义探针 51、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1）。
+- **冻结 golden 回归审计**：`python3 tests/native_diff.py --write-report` → **237/237 passed**（run 79 + probe 51 + native 15 + compile_fail 88 + probe_compile_fail 4）。
 - **稳定性冒烟（ASan 编译器亦通过）**：`python3 tests/stability_smoke.py` → **44 cases, 0 failures**：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/递归多态/超大单行格式化/畸形 LSP 帧/并发与 JSON/panic 运行时压力；每项检查超时、信号终止、stderr 上限。
 - **fuzz**：`python3 tests/fuzz_smoke.py` → 270 次编译器运行 0 失败；可复现的大规模变异 fuzz `python3 tests/fuzz_campaign.py`（默认 5,000 例；`--cases/--seed` 可调）→ 5,000 例 + 2,000 例两轮 0 失败；`fuzz_smoke` 另以新种子 450 次运行 0 失败；此前 20,000 例变异 `hydrogen check` 与 3,000 例前缀 fuzz 0 崩溃、0 挂起、0 超时；ASan/UBSan 编译器下 `fuzz_campaign` 亦跑 2,000 例（`HYDROGEN_BIN=build/hydrogen_asan`）及修复后 1,000 例 0 失败。
-- **ASan/UBSan**：`bash tests/run_sanitizers.sh` 覆盖前端扫描、原生构建扫描、代表性程序管线与 x64 **123 项**测试（通过，无报告）；`HYDROGEN_BIN=build/hydrogen_asan python3 tests/stability_smoke.py` 44 cases 通过；`rt_barr_test` 亦在 ASan/UBSan 下通过。
+- **ASan/UBSan**：`bash tests/run_sanitizers.sh` 覆盖前端扫描、原生构建扫描、代表性程序管线与 x64 **130 项**测试（通过，无报告）；`HYDROGEN_BIN=build/hydrogen_asan python3 tests/stability_smoke.py` 44 cases 通过；`rt_barr_test` 亦在 ASan/UBSan 下通过。
 - **格式化**：`./build/hydrogen fmt --check --quiet` 通过（含仓库全部 `.hy`）。
 - **运行时模块自测**：`rt_net` 457 checks、`rt_str` 857 cases、`rt_word` 184、`rt_sort` 29、`rt_barr`、`rt_thread`、`rt_float`、`rt_map`、`rt_io`、`rt_json`、`rt_math`、`ffi_stage2` 96、`ffi_prod`。
 
 - **x64 数学与格式化逐位一致**：`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时（sin/cos/tan/log/exp/pow + 软件 FMA）对同一批输入比较原始 64 位结果：默认 10,873 例 + 多种子累计 111,188 例 0 不一致；199 个 Float 格式化值、432 行随机 String/Array 方法差分与 ARM64 逐字节一致；`tests/x64_large_frame_diff.py` 20 例随机大帧差分 0 差异。
-- **真实 x86-64 验证（2026-12-19）**：经 SSH 在 `win` 主机上的 WSL2（Linux x86-64 内核）运行 `tests/x64` 全部 98 个正向/panic 夹具 **98/98 通过**，`--suite corpus`（run+probes）**90/90 通过、38 跳过**（均为 x64 明确不支持项）（`tests/tools/remote_run.py --platform wsl --host win`）；合计 188 个 x64 支持的夹具在真实 x86-64 Linux 内核上全部通过；此前仅 qemu 用户态验证，裸机 x86-64 主机仍不可用。远程运行器自测（fake-ssh Linux 协议、真实 Windows 文件捕获、PE64 导入冒烟、WSL x64 子集）23 项通过；真实 Windows 上 PE64 导入 `GetStdHandle`/`WriteFile`/`ExitProcess` 的 hello 输出与退出码 7 实测正确。
+- **真实 x86-64 验证（2026-12-19）**：经 SSH 在 `win` 主机上的 WSL2（Linux x86-64 内核）运行 `tests/x64` 全部 98 个正向/panic 夹具 **98/98 通过**，`--suite corpus`（run+probes）**90/90 通过、38 跳过**（均为 x64 明确不支持项；合并 Map/模式前；合并后为 145 用例/118 金标/27 不支持，待复验）（`tests/tools/remote_run.py --platform wsl --host win`）；合并前 188 个 x64 支持的夹具在真实 x86-64 Linux 内核上全部通过；此前仅 qemu 用户态验证，裸机 x86-64 主机仍不可用。远程运行器自测（fake-ssh Linux 协议、真实 Windows 文件捕获、PE64 导入冒烟、WSL x64 子集）23 项通过；真实 Windows 上 PE64 导入 `GetStdHandle`/`WriteFile`/`ExitProcess` 的 hello 输出与退出码 7 实测正确。
 
 ## 5. 明确的边界（不作为保证）
 
@@ -58,7 +58,7 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **编译期资源**：编译器没有内置超时/内存硬上限（由操作系统与调用方控制）；已对已知递归/展开路径设置上述结构上限，但不能证明任意恶意输入的最坏复杂度。
 - **FFI 边界**：FFI 仅保证主线程安全；C `float`、按值结构体/枚举、回调、数据符号、可变参数、C ABI >8 参数、C++ 重载/模板不支持；不运行 `__libc_start_main`/atexit/静态析构/flush。
 - **并发能力边界**：无 async/await、select、任务取消/超时、结构化并发；线程栈与队列节点不回收。
-- **平台**：ARM64 Linux 完整；x86-64 Linux 为阶段三 d MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发/默认方法、实例/静态方法、args()、动态格式、Float/聚合格式化、位精确数学、eprintln、const、if let/while let，`--target=x86_64-linux` 显式选择；123 项 qemu 测试；105/143 跨目标金标一致）；剩余特性与真实 x86-64 主机验证待补齐；x86-64 Windows 仅有独立 PE64 映像写入器基础。
+- **平台**：ARM64 Linux 完整（含 Int 范围/struct 模式：区间矩阵穷尽性/不可达 arm、struct product 矩阵、非字面量/非整数/反向/空区间/字段未知/重复/缺失/跨 or 绑定等诊断，嵌套/guard/if-let/while-let）；x86-64 Linux 为阶段三 e（Map 已完成：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发/默认方法、实例/静态方法、Map<K,V>、args()、动态格式、Float/聚合格式化、位精确数学、eprintln、const、if let/while let，`--target=x86_64-linux` 显式选择；130 项测试；118/145 跨目标金标一致；剩余 Json/IO/网络/线程/FFI/test/自定义比较器与 range/struct 模式 x64 接入待补齐；真实 x86-64 裸机验证待补）；x86-64 Windows 有独立 PE64 映像写入器 + 真机导入冒烟 + SSH/WSL 远程验证基础，H Windows 后端尚未接入。
 - **验证方法**：以上为端到端测试、冻结 golden、确定性稳定性冒烟、随机 fuzz 与 sanitizer 的实证结果，不构成形式化证明；尚无覆盖率门禁与 CI 自动化。
 - **未实现语言特性**（`dyn Trait`、递归类型/Box、关联类型、泛型 trait 方法、`impl Trait`、宏/反射/`unsafe`、async 等）以明确诊断拒绝，不保证与未来版本行为兼容。
 
@@ -71,7 +71,7 @@ python3 tests/native_diff.py --write-report
 python3 tests/stability_smoke.py
 python3 tests/fuzz_smoke.py                 # 可用 FUZZ_SEED/FUZZ_ITERS 扩大
 python3 tests/fuzz_campaign.py              # 大规模变异 campaign（--cases/--seed）
-python3 tests/x64_corpus_audit.py           # 143 个语言用例跨目标审计（金标一致或明确不支持）
+python3 tests/x64_corpus_audit.py           # 145 个语言用例跨目标审计（金标一致或明确不支持）
 python3 tests/x64_large_frame_diff.py       # 20 个随机大帧程序 ARM64 vs x64 逐字节差分
 bash tests/run_sanitizers.sh                # 较慢：ASan/UBSan 编译器+扫描
 ./build/hydrogen fmt --check --quiet

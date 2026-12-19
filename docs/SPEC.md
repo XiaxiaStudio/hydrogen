@@ -102,7 +102,7 @@ type := '(' [type (',' type)*] ')' '->' type
 - 没有 `null`。
 - `Never` 可以赋给任意类型（在 `return`、分支、`panic` 等上下文）；`panic()`、`exit()`、不返回的函数具有 `Never`。
 - 递归值类型（结构体/枚举通过值直接或间接包含自身）不支持，会报错。
-- `Map` 的键类型在类型检查阶段检查具体类型；泛型键（如 `Map<T, Int>`）在实例化时必须是可哈希类型，否则可能在生成 C++ 阶段失败。
+- `Map` 的键类型在类型检查阶段检查具体类型；泛型键（如 `Map<T, Int>`）在实例化时必须支持相等比较，否则类型检查报错（Map 按结构相等线性扫描，不要求哈希）。
 
 ---
 
@@ -579,8 +579,8 @@ match value {
 
 ## 12. 运行时与平台
 
-- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 d MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；Map/Json/IO/网络/线程/FFI/test/自定义比较器仍为清晰 `x64 backend:` 不支持诊断；范围模式与结构体模式在 ARM64 已实现，x64 后端尚未代码生成并给出明确 `x64 backend:` 不支持诊断；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）仅有独立映像写入器基础，尚未接入后端。
-- **唯一后端族：自研原生后端**（ARM64 完整；x86-64 Linux 阶段三 d MVP，经 `--target=x86_64-linux` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
+- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 e（Map 已完成：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；Json/IO/网络/线程/FFI/test/自定义比较器与 Int 范围/struct 模式 x64 代码生成仍为清晰 `x64 backend:` 不支持诊断；范围模式与结构体模式在 ARM64 已实现，x64 后端尚未代码生成并给出明确 `x64 backend:` 不支持诊断；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）仅有独立映像写入器基础，尚未接入后端。
+- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式；x86-64 Linux 阶段三 e，Map 已完成，经 `--target=x86_64-linux` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
 - 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。覆盖完整核心语言（含 trait 默认方法）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
@@ -598,5 +598,5 @@ match value {
 - 类型系统/语言：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型/Box、迭代器协议；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。
 - 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
-- 平台：x86-64 Linux 原生后端补齐剩余运行时（Map/Json、IO/时间/进程/网络/线程/FFI/test、自定义比较器；范围/结构体模式代码生成尚未接入 x64 后端，当前给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证；x86-64 Windows PE64（接入后端/ABI/运行时并实机验证）。
+- 平台：x86-64 Linux 原生后端补齐剩余运行时（Json、IO/时间/进程/网络/线程/FFI/test、自定义比较器；Int 范围/struct 模式代码生成尚未接入 x64 后端，当前给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证（WSL2 已验，裸机待测）；x86-64 Windows PE64（接入后端/ABI/运行时并实机验证）。
 - 自举。

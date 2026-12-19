@@ -15,6 +15,21 @@
 - **应用与游戏开发纳入 1.0（用户确认）**：`docs/1.0_PLAN.md` 新增 §11 应用与游戏 profile——窗口/键鼠输入、2D 软件画布/精灵/位图字体、PNG/BMP/WAV 资源与 PNG 截图、音频基础、游戏循环、无头渲染测试、示例小游戏（贪吃蛇/俄罗斯方块/乒乓球）；`docs/CROSS_PLATFORM.md` 新增 §5.3 图形/窗口/输入/音频后端（Linux X11/ALSA via FFI、Windows User32/GDI32/WinMM、所有目标无头帧缓冲；SSH Session 0 只验无头渲染/逻辑，真实窗口/音频在交互桌面手动验证）与 Windows W5、测试矩阵/里程碑/风险更新；3D/引擎/着色器/物理/主机与移动游戏平台属 1.x
 
 
+### Added — x86-64 Linux 原生后端阶段三 e：`Map<K,V>`
+
+- 运行时（`src/x64_runtime.*`）：32 字节 header/16 字节 entry、线性扫描 + 相等/克隆回调；`new/len/clear/get/contains/set/remove/keys/values/clone`；`get/remove` 以 RDX 返回 found；缺失 key panic `key not found`；增长前溢出/超限 OOM 校验。
+- 代码生成（`src/x64_codegen.cpp`）：Map 字面量（重复键保留首次 key/顺序、只替换 value）、`m[k]` 读/赋值/复合赋值（求值顺序同 ARM64）、`len` 内建；方法 `len/is_empty/insert/get/contains_key/remove/clear/keys/values`；格式化、顺序无关结构相等、深克隆/值语义（let/赋值/实参/返回/字段/枚举负载/数组元素/filled_array/闭包捕获/const/get 克隆）、泛型与聚合键、闭包/函数值、Option/Result/`?`/if-let/while-let/guard、HOF、`map[key].push/insert` 增长写回。
+- 测试：`tests/x64/run_x64_tests.py` **130 passed, 0 failed**（107 正向/panic + 6 unsupported + 17 CLI/ELF；`unsupported/map.hy` 与 `unsupported/generic_map.hy` 转正；新增 map_methods/map_value_semantics/map_generics 与 4 个 panic 夹具）；跨目标审计 **145 用例：118 金标一致 / 27 明确不支持 / 0 崩溃**（Map 解锁 13 例）；ARM64 **364 passed, 0 failed**；冻结 golden **237/237**；sanitizer x64 130/130；docs/X64_BACKEND.md §14。
+- 限制：Map 线性扫描 O(n)（不哈希），bump allocator 不回收旧 entry 缓冲；Json/IO/时间/进程/网络/线程/FFI/test、自定义比较器与 Int 范围/struct 模式 x64 接入仍待补。
+
+### Added — Int 范围模式与结构体模式（ARM64 语言）
+
+- 语法：范围模式 `lo..hi` / `lo..=hi` 与开区间 `..hi` / `..=hi` / `lo..`（边界为可选负号的整数字面量；非整数/非字面量在 sema 报 `range pattern bounds must be integer literals`）；结构体模式 `TypeName { x, y: pattern, .. }`（shorthand、任意嵌套、字段顺序、`..` 忽略其余；类型别名解析；非 struct 错误类型诊断）。
+- 语义/检查：仅 Int 参与范围匹配（有符号 64 位精确区间）；反向/空区间报错；sema 用区间矩阵 + struct product 列做精确穷尽性（`..0`/`0..`、`0..=9`/`10..=19`/`_` 等；无 `_` 时 9-cell product 等完整覆盖可接受），未知/重复/缺失字段、跨 or-pattern 绑定、不可变/遮蔽绑定等诊断；guard 不计入穷尽性；不可达 arm 保守策略（整域范围不视为 catch-all）。
+- 覆盖：enum payload、struct 字段、or-pattern 备选、`if let`/`while let`、guard、泛型/空 struct、type alias、嵌套 struct/enum/range 组合；x64 后端给出 2 处明确 `x64 backend:` 不支持诊断。
+- LSP：struct-pattern 绑定支持 rename/hover/definition（hover/definition 经归一化 args 递归）；SPEC §5.2–§5.4/README 更新。
+- 测试：+2 run（match_range_patterns/match_struct_patterns）、+20 compile_fail、fmt messy 覆盖；`run_tests.py` **364 passed, 0 failed**；冻结 golden **237/237**；ARM64 全绿；x64 **130/130**；跨目标审计新增 2 例为明确不支持。
+
 ### Added — 语言与并发
 
 - **trait 默认方法**：trait 方法可带默认函数体，impl 可省略或覆盖；支持 `Self`、泛型 trait impl、多 trait、默认方法互调；语言行为与既有参考一致（当时由双后端测试覆盖，C++ 后端移除后由冻结 golden 覆盖）；新增 run/compile_fail 测试；`docs/SPEC.md` 已更新
@@ -163,7 +178,7 @@
 - **有界诊断**：`formatDiagnostic` 对超长错误消息（>400 字符）与超长源码行（>240 字符）做窗口化截断，避免超大字面量/标识符输出百万级字节；caret 仍指向原位置
 - **LSP/格式化器加固**：LSP `Content-Length` 严格数字校验、上限 64MiB，负数/超长/非法长度/坏 JSON/垃圾帧不再抛 `basic_string::_M_create` 异常或崩溃；`formatDiagnostic` 消息截断
 - **稳定性测试**：新增 `tests/stability_smoke.py`（44 组：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/深层合法 build/空输入等，检查超时、信号退出、stderr 大小与 ASan/UBSan 报告）与 `tests/compile_fail/expr_depth_too_deep`；`make fuzz` 270 次编译器运行 0 失败
-- 相关测试与审计计数：`run_tests.py` **340 passed, 0 failed**；冻结 golden 审计 **215/215**（compile_fail 68）；`tests/x64/run_x64_tests.py` **123/123**
+- 相关测试与审计计数：`run_tests.py` **364 passed, 0 failed**（run 79 + 原生运行 79 + compile_fail 88 + CLI 11 + 项目 8 + native 19 + probes 51 + native_test 3 + fmt 8 + HTTP 4 + LSP 13 + test_blocks 1）；冻结 golden 审计 **237/237**（run 79 + probes 51 + native 15 + compile_fail 88 + probe_compile_fail 4）；`tests/x64/run_x64_tests.py` **130/130**（107 正向/panic + 6 unsupported + 17 CLI/ELF）；跨目标审计 **145 用例：118 金标一致 / 27 明确不支持 / 0 崩溃**
 
 ### Removed — C++ 后端彻底移除
 
