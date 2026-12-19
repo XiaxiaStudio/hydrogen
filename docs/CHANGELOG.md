@@ -33,7 +33,15 @@
 
 - **LSP 增强**：`textDocument/completion`（局部/参数/顶层/内建/`.`/`::` 成员补全）、`textDocument/documentSymbol`、`textDocument/prepareRename` 与 `textDocument/rename`（当前支持函数内局部变量/参数的作用域感知重命名）；capabilities 更新；LSP 测试 13 项通过（新增 completion_local/completion_globals/document_symbol/prepare_rename/rename_local）
 - **版本与发布策略**：全部版本保持 `0.x` 预开发编号（当前主干 `0.5.0-dev`）；GitHub Release 全部标记为 pre-release（预发布）；0.1.0/0.2.0 仅保留版本记录页（源码快照未保留），0.3.0/0.4.0 提供源码包
-- **测试**：`python3 tests/run_tests.py` **297 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **183/183 passed**（run 66 + probes 48 + native 15 + compile_fail 50 + probe_compile_fail 4）；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
+- **测试**：`python3 tests/run_tests.py` **298 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **184/184 passed**（run 66 + probes 48 + native 15 + compile_fail 51 + probe_compile_fail 4）；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
+
+### Stability — 编译器抗崩溃加固
+
+- **嵌套深度保护**：Parser 增加嵌套深度计数器（`NestGuard`，限制 256，覆盖表达式/块/类型/模式/if/match/一元链），Sema 增加 AST 递归深度保护（`DepthGuard`，限制 512，覆盖表达式/语句/块/类型/模式），超限输出 `code is nested too deeply (limit N)` 诊断；修复深层括号/块/if/数组/类型以及超长左结合表达式链导致的栈溢出崩溃（原有 20k 深输入 SIGSEGV）
+- **import 深度保护**：`loadFile` 限制 import 嵌套深度 256，超限输出 `import nesting too deep (limit 256)` 诊断；修复 8000 层 import 链崩溃
+- **有界诊断**：`formatDiagnostic` 对超长错误消息（>400 字符）与超长源码行（>240 字符）做窗口化截断，避免超大字面量/标识符输出百万级字节；caret 仍指向原位置
+- **稳定性测试**：新增 `tests/stability_smoke.py`（32 组：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/深层合法 build/空输入等，检查超时、信号退出、stderr 大小与 ASan/UBSan 报告）与 `tests/compile_fail/expr_depth_too_deep`；`make fuzz` 270 次编译器运行 0 失败
+- 相关测试与审计计数：`run_tests.py` **298 passed, 0 failed**；冻结 golden 审计 **184/184**（compile_fail 51）
 
 ### Removed — C++ 后端彻底移除
 
@@ -41,7 +49,7 @@
 - 原生后端成为默认且唯一后端；`--backend=cpp`、`--backend=auto`、`--emit-cpp` 明确拒绝并给出“C++ backend removed”诊断；`--backend=native` 保留兼容为无操作；`--release`/`--debug` 保留兼容为无操作（原生输出始终优化）
 - `hydrogen test` 默认走原生 test 模式（worker 线程 + panic 捕获）；`hydrogen run/build` 默认产出原生静态/动态 ELF
 - LSP 改用独立 `src/hjson.hpp` 处理 JSON-RPC，不再依赖生成代码运行时
-- CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **297 passed, 0 failed**
+- CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **298 passed, 0 failed**
 - `tests/native_diff.py` 改为冻结 golden 回归审计（不再构建 C++ 参考）；`benchmarks/run_bench.py` 改为 native-only 口径（C++ 列仅手写参考程序）；sanitizer/fuzz/工具脚本同步移除 C++ 后端依赖
 
 ### Known limitations（0.5.0-dev）

@@ -70,6 +70,20 @@ private:
     SemaResult res_;
     int next_owner_id_ = 1;
     int next_var_id_ = 1;
+    int sema_depth_ = 0;
+    static constexpr int kMaxSemaDepth = 512;
+
+    struct DepthGuard {
+        Sema& s;
+        DepthGuard(Sema& sema, const SourceLoc& loc) : s(sema) {
+            if (++s.sema_depth_ > kMaxSemaDepth) {
+                s.fail(loc, "code is nested too deeply (limit 512)");
+            }
+        }
+        ~DepthGuard() { --s.sema_depth_; }
+        DepthGuard(const DepthGuard&) = delete;
+        DepthGuard& operator=(const DepthGuard&) = delete;
+    };
 
     // Semantic state
     std::unordered_map<std::string, TypeAliasDecl*> alias_decls_;

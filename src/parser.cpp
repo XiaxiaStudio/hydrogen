@@ -98,6 +98,7 @@ bool Parser::consumeTypeGt() {
 }
 
 TypeExprPtr Parser::parseType() {
+    NestGuard ng(*this);
     bool fnPrefix = match(TokKind::KwFn);
     if (fnPrefix || check(TokKind::LParen)) {
         SourceLoc loc = peek().loc;
@@ -424,6 +425,7 @@ TestDeclPtr Parser::parseTestDecl() {
 }
 
 BlockPtr Parser::parseBlock() {
+    NestGuard ng(*this);
     const Token& open = expect(TokKind::LBrace);
     auto b = std::make_shared<Block>();
     b->loc = open.loc;
@@ -618,6 +620,7 @@ ExprPtr Parser::parseExprAllowStruct() {
 }
 
 ExprPtr Parser::parseAssignment() {
+    NestGuard ng(*this);
     ExprPtr left = parseRange();
     if (exprContinue() && isAssignOp(peek().kind)) {
         const Token& op = advance();
@@ -777,6 +780,7 @@ ExprPtr Parser::parseMul() {
 }
 
 ExprPtr Parser::parseUnary() {
+    NestGuard ng(*this);
     if (check(TokKind::Minus) || check(TokKind::Bang) || check(TokKind::Tilde)) {
         const Token& op = advance();
         auto e = newExpr(Expr::Kind::Unary, op.loc);
@@ -978,6 +982,7 @@ ExprPtr Parser::parsePrimary() {
 }
 
 ExprPtr Parser::parseIfExpr() {
+    NestGuard ng(*this);
     const Token& kw = expect(TokKind::KwIf);
     auto e = newExpr(Expr::Kind::If, kw.loc);
     e->a = parseExprNoStruct();
@@ -996,6 +1001,7 @@ ExprPtr Parser::parseIfExpr() {
 }
 
 ExprPtr Parser::parseMatchExpr() {
+    NestGuard ng(*this);
     const Token& kw = expect(TokKind::KwMatch);
     auto e = newExpr(Expr::Kind::Match, kw.loc);
     e->a = parseExprNoStruct();
@@ -1056,6 +1062,7 @@ ExprPtr Parser::parseLambda() {
 }
 
 PatternPtr Parser::parsePattern() {
+    NestGuard ng(*this);
     const Token& tok = peek();
     auto p = std::make_shared<Pattern>();
     p->loc = tok.loc;

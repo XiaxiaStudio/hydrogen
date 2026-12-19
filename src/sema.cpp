@@ -384,6 +384,7 @@ TypePtr Sema::resolveTypeName(const std::string& name, const SourceLoc& loc,
 TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
                               const std::unordered_map<std::string, TypePtr>& tparams,
                               bool allow_never) {
+    DepthGuard dg(*this, te->loc);
     if (!te) return makePrimType(TypeKind::Unit);
     if (te->kind == TypeExpr::Kind::Function) {
         std::vector<TypePtr> ps;
@@ -1601,6 +1602,7 @@ bool Sema::loopHasBreakAtThisLevel(const BlockPtr& b) const {
 }
 
 void Sema::checkBlock(const BlockPtr& b, const TypePtr& expected, bool pushScope) {
+    DepthGuard dg(*this, b->loc);
     if (!b) return;
     if (pushScope) this->pushScope();
     for (auto& s : b->stmts) checkStmt(s);
@@ -1616,6 +1618,7 @@ void Sema::checkBlock(const BlockPtr& b, const TypePtr& expected, bool pushScope
 }
 
 void Sema::checkStmt(const StmtPtr& s) {
+    DepthGuard dg(*this, s->loc);
     switch (s->kind) {
         case Stmt::Kind::Let:
         case Stmt::Kind::Var: {
@@ -1758,6 +1761,7 @@ void Sema::checkStmt(const StmtPtr& s) {
 // ---------------------------------------------------------------------------
 
 TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
+    DepthGuard dg(*this, e->loc);
     TypePtr t;
     switch (e->kind) {
         case Expr::Kind::IntLit:
@@ -2545,6 +2549,7 @@ TypePtr Sema::checkLambda(const ExprPtr& e, const TypePtr& expected) {
 
 void Sema::checkPattern(const PatternPtr& p, const TypePtr& scrutinee,
                         std::unordered_set<std::string>& bindingNames) {
+    DepthGuard dg(*this, p->loc);
     TypePtr st = pruneType(scrutinee);
     p->type = st;
     switch (p->kind) {

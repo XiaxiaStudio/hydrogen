@@ -10,7 +10,7 @@
 > 版本策略：所有版本保持 `0.x` 预开发编号，完全成型前不发布 1.0；所有 GitHub Release 均标记为 pre-release。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
 > 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；单一原生后端）
-> 测试：主干 `0.5.0-dev` 当前 **297 项**端到端检查全部通过（见第 6 节）；另有运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
+> 测试：主干 `0.5.0-dev` 当前 **298 项**端到端检查全部通过（见第 6 节）；另有运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
 
 ---
 
@@ -19,7 +19,7 @@
 ```bash
 cd hydrogen
 make                    # 仅构建编译器 build/hydrogen（C++20）
-make test               # 端到端测试套件（297 项）
+make test               # 端到端测试套件（298 项）
 make examples           # 运行 examples/ 下的示例（跳过交互式 HTTP 服务/客户端）
 make bench              # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / Python / Node.js）
 make test-sanitize      # ASan/UBSan 检查（编译器 + 原生构建 + 程序管线）
@@ -57,7 +57,8 @@ cd myapp
 - **工具链**：LSP completion/documentSymbol/prepareRename/rename（作用域内局部变量/参数）
 - **>8 参数**：原生后端支持任意数量 H 函数/方法/闭包/lambda 参数（前 8 个走寄存器，超出部分经调用者栈槽传递；保持 <=8 参数 ABI 不变）；C FFI >8 参数仍受限
 - **性能**：Array<Bool> 字节紧凑表示（sieve RSS 约 78MB→10MB）、运行时字级复制、6×11-bit 基数排序（Int sort 约 613→约 104ms）、push/alloc 快路径、闭式计数求和循环、递归基例 shrink-wrap、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 局部变量寄存器提升
-- **测试与验证**：297 项端到端测试全过（移除 C++ 后端适配）；`tests/native_diff.py` 改为冻结 golden 回归审计；sanitizer/fuzz/模块自测同步去 C++ 后端依赖；基准脚本改为 native-only 口径
+- **测试与验证**：298 项端到端测试全过（移除 C++ 后端适配）；`tests/native_diff.py` 改为冻结 golden 回归审计；sanitizer/fuzz/模块自测同步去 C++ 后端依赖；基准脚本改为 native-only 口径
+- **稳定性加固**：语法嵌套深度限制（256）、语义深度限制（512）、import 深度限制（256），超限给出带位置诊断而非栈溢出崩溃；超长源码行/超长 token（数字/标识符）诊断截断到有界长度；新增 `tests/stability_smoke.py`（32 组对抗输入：深嵌套、超长 token、畸形字节/UTF-8、深 import 链、深层但合法的 build等）与 `expr_depth_too_deep` 编译失败回归测试
 
 已经实现并测试：
 
@@ -66,7 +67,7 @@ cd myapp
 - **自研原生后端（ARM64，唯一后端）**：AArch64 编码器 + ELF64 生成器（静态自包含/动态 FFI），纯系统调用运行时模块（`native_runtime`/`native_rt_{str,float,map,io,json,math,net,thread,ffi}`），完整核心语言、并发、FFI、test 模式与性能优化；`ecosystem` 见 4.20
 - **工具链**：CLI `run/build/check/test/new/init/fmt/lsp/version/help`；包/项目管理（`hydrogen.toml`、路径/git 依赖、semver、`hydrogen.lock`、缓存）；格式化器（幂等、保留注释、`--check`）；LSP（诊断、hover、definition、formatting、completion、documentSymbol、prepareRename/rename）
 - **x86-64 基础设施**：`src/x64.*` 独立编码器 + 静态 ELF64 生成器（152 指令用例/290 检查/4 ELF 夹具，经 objdump/capstone 与 qemu-x86_64 验证）；尚未接入 H 代码生成/主构建
-- **测试与质量**：297 项端到端检查（默认/运行测试 66、原生运行 66、编译失败 50、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1=297）；冻结 golden 回归审计；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
+- **测试与质量**：298 项端到端检查（默认/运行测试 66、原生运行 66、编译失败 51、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1=298）；冻结 golden 回归审计；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
 
 尚未实现/限制见第 8 节与 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -520,7 +521,7 @@ atoi = "s32"
 
 ```bash
 make                # 构建 build/hydrogen（C++20）
-make test           # 端到端测试（297 项）
+make test           # 端到端测试（298 项）
 make test-sanitize  # ASan/UBSan 检查（编译器前端 + 原生构建 + 原生程序管线）
 make fuzz           # 确定性 fuzz 冒烟（随机字节/token/示例变异 + 原生构建）
 make examples       # 运行示例（跳过需要手工交互的 HTTP 服务/客户端）
@@ -528,11 +529,11 @@ make bench          # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / 
 make clean          # 清理 build/、.hydrogen/
 ```
 
-测试套件结构（共 297 项，以 `python3 tests/run_tests.py` 输出为准）：
+测试套件结构（共 298 项，以 `python3 tests/run_tests.py` 输出为准）：
 
 - `tests/run/`（66）：默认原生后端运行测试（`.out`/`.exit`/`.err` 期望；可带 `.args`、`.in`、`.flags`）
 - `tests/test_blocks/`（1）：`hydrogen test` 测试块（原生 test 模式）
-- `tests/compile_fail/`（50）：编译失败诊断（stderr 必须包含 `.err` 子串）
+- `tests/compile_fail/`（51）：编译失败诊断（stderr 必须包含 `.err` 子串）
 - `tests/cli/`（11）：version/help/build+run（默认原生静态 ELF）、`--emit-cpp` 已移除报错、check、no main、test 目录、args/stdin、缺失文件/import、项目 `new`/`init`/`run`/`build`/`test`/依赖/lockfile/版本不匹配/git 依赖
 - `tests/native/`（19）：15 个原生运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX）+ **默认后端无 PATH/CXX 自包含 ELF** + `--backend=cpp` 被拒绝 + >8 参数（`native/many_params_supported`）成功运行
 - 原生运行测试（66）：全部 `tests/run/*.hy` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
@@ -543,7 +544,7 @@ make clean          # 清理 build/、.hydrogen/
 - `tests/tools/`：运行时模块独立自测（`rt_{str,float,map,io,json,math,net,thread,barr,sort,word}_test`、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/`）与 `x64_selftest`；测试专用参考辅助 `ref_ops.hpp` 不属于编译器/运行时
 - `tests/run_tests.py` 统一测试入口；`tests/run_sanitizers.sh` ASan/UBSan；`tests/fuzz_smoke.py` fuzz
 
-当前结果：**297 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **183/183**；`tests/run_sanitizers.sh` 通过；`tests/fuzz_smoke.py` 270 次运行 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
+当前结果：**298 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **184/184**；`tests/run_sanitizers.sh` 通过；`tests/fuzz_smoke.py` 270 次运行 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
 
 **基准工具链**：`benchmarks/run_bench.py` 会探测 `go`、`java`/`javac`、`node`；也可通过 `GO`、`JAVA`、`JAVAC` 环境变量指定，或在 `~/toolchains/go/bin/go`、`~/toolchains/jdk-*/bin/` 下查找。
 
@@ -613,6 +614,7 @@ hydrogen/
 - **并发**：`spawn`/Channel 可用（无界与有界）；无 async/await、结构化并发、任务取消/select/超时；线程栈与 Channel 节点不回收；`JoinHandle` 析构分离未 join 线程。
 - **FFI**：仅 `extern "C"` 标量/字符串参数与返回（Int/Float/Bool/String/Unit）；无结构体/枚举按值、指针类型语法、回调/函数指针、数据符号、可变参数封装、C ABI >8 参数、C++ 重载/模板解析；C `float` 不支持；头文件扫描为启发式（宏生成原型/复杂 typedef 可能跳过并回退内置表）；FFI 仅主线程；不运行 `__libc_start_main`/atexit/静态析构/flush；DSO 校验仅覆盖被调用符号，不解析符号版本。
 - **TCP/HTTP**：明文 TCP；无 TLS/DoT/DNS 缓存/search 域名；`tcp_read` 单次返回当前可用字节；`tcp_listen` 仅 IPv4；阻塞 IO；HTTP 示例仅用于演示。
+- **编译器稳定边界**：源码嵌套深度上限 256、语义递归深度上限 512、import 深度上限 256；超限以诊断退出（不崩溃）；超长单行与超长 token 的诊断信息有界截断。
 - **工具链**：格式化器保留原始换行结构（不自动重排长行）；LSP 不含顶层/跨文件重命名、code action、语义高亮、增量同步；无调试器/DWARF；包管理无 registry/发布/offline vendor；无 Windows/macOS 支持。
 - **性能承诺**：见第 3 节；当前相对手写 `-O3` C++ 仍有差距（尤其 sieve/fib），对 Go/Java 部分基准更快而非全面领先；对 Python/Node 显著更快。不承诺对所有程序更快。
 - **标准库**：无正则、TLS、加密、压缩、日期格式化、日志框架；进程/文件/环境 API 较基础。

@@ -1,8 +1,8 @@
 # Hydrogen native backend — frozen-golden regression audit
 
 - Compiler: `Hydrogen (H) 0.5.0-dev` (backend: native (only backend))
-- Binary: `build/hydrogen` (sha256 `423a414fcd8e7f8e…`)
-- Started: 2026-12-19T12:34:09+08:00
+- Binary: `build/hydrogen` (sha256 `fe712609b8a509f9…`)
+- Started: 2026-12-19T12:43:42+08:00
 - Harness: `python3 tests/native_diff.py --write-report`
 
 ## 1. Semantics of this audit
@@ -23,204 +23,205 @@ observable behavior for every selected case.
 
 ## 2. Summary
 
-**183/183 passed, 0 failed**
+**184/184 passed, 0 failed**
 
 | group | total | pass | fail |
 |---|---:|---:|---:|
 | tests/run (run golden) (`run/`) | 66 | 66 | 0 |
 | tests/native_probes (semantic probes) (`probe/`) | 48 | 48 | 0 |
 | tests/native (native backend tests) (`native/`) | 15 | 15 | 0 |
-| tests/compile_fail (diagnostics) (`compile_fail/`) | 50 | 50 | 0 |
+| tests/compile_fail (diagnostics) (`compile_fail/`) | 51 | 51 | 0 |
 | tests/native_probes/compile_fail (diagnostics) (`probe_compile_fail/`) | 4 | 4 | 0 |
-| **Total** | **183** | **183** | **0** |
+| **Total** | **184** | **184** | **0** |
 
 ## 3. Per-case results
 
 | case | status | elapsed (ms) |
 |---|---|---:|
-| `run/alias` | pass | 4.3 |
-| `run/alias2` | pass | 3.9 |
+| `run/alias` | pass | 4.2 |
+| `run/alias2` | pass | 4.0 |
 | `run/alias3` | pass | 4.0 |
-| `run/basic` | pass | 4.1 |
-| `run/bool_array` | pass | 5.3 |
-| `run/bool_array_edges` | pass | 5.9 |
+| `run/basic` | pass | 4.2 |
+| `run/bool_array` | pass | 4.7 |
+| `run/bool_array_edges` | pass | 5.7 |
 | `run/bool_array_full` | pass | 7.7 |
 | `run/bool_array_oob_read` | pass | 3.9 |
-| `run/bool_array_oob_write` | pass | 4.0 |
-| `run/bounded_channel_blocking` | pass | 4.7 |
-| `run/bounded_channel_capacity_negative` | pass | 3.8 |
+| `run/bool_array_oob_write` | pass | 6.3 |
+| `run/bounded_channel_blocking` | pass | 4.3 |
+| `run/bounded_channel_capacity_negative` | pass | 4.0 |
 | `run/bounded_channel_capacity_zero` | pass | 3.9 |
-| `run/bounded_channel_close_recv_panic` | pass | 24.4 |
-| `run/bounded_channel_close_send_panic` | pass | 24.0 |
-| `run/bounded_channel_closed_try_send_panic` | pass | 3.8 |
-| `run/bounded_channel_multi` | pass | 10.3 |
-| `run/bounded_channel_recv_closed_panic` | pass | 6.9 |
-| `run/bounded_channel_try_send` | pass | 4.2 |
-| `run/closures_loops` | pass | 4.8 |
-| `run/collections` | pass | 4.3 |
-| `run/concrete_trait_impl` | pass | 3.9 |
-| `run/const_lambda` | pass | 4.4 |
+| `run/bounded_channel_close_recv_panic` | pass | 24.1 |
+| `run/bounded_channel_close_send_panic` | pass | 24.1 |
+| `run/bounded_channel_closed_try_send_panic` | pass | 3.9 |
+| `run/bounded_channel_multi` | pass | 4.3 |
+| `run/bounded_channel_recv_closed_panic` | pass | 3.9 |
+| `run/bounded_channel_try_send` | pass | 4.1 |
+| `run/closures_loops` | pass | 3.9 |
+| `run/collections` | pass | 4.4 |
+| `run/concrete_trait_impl` | pass | 6.2 |
+| `run/const_lambda` | pass | 4.0 |
 | `run/control` | pass | 5.0 |
-| `run/errors` | pass | 7.9 |
-| `run/exit` | pass | 3.8 |
-| `run/ffi_demo` | pass | 15.8 |
+| `run/errors` | pass | 4.3 |
+| `run/exit` | pass | 3.7 |
+| `run/ffi_demo` | pass | 15.3 |
 | `run/filled` | pass | 3.9 |
-| `run/flow` | pass | 4.9 |
+| `run/flow` | pass | 4.2 |
 | `run/functions` | pass | 4.3 |
-| `run/generic_enum` | pass | 4.9 |
-| `run/generic_enum_static` | pass | 4.1 |
-| `run/generic_infer` | pass | 4.0 |
-| `run/generic_method_generic_fn` | pass | 4.1 |
+| `run/generic_enum` | pass | 4.2 |
+| `run/generic_enum_static` | pass | 4.0 |
+| `run/generic_infer` | pass | 4.1 |
+| `run/generic_method_generic_fn` | pass | 4.5 |
 | `run/generic_methods` | pass | 4.4 |
-| `run/generics` | pass | 4.5 |
-| `run/generics_more` | pass | 4.2 |
-| `run/higher_order_values` | pass | 6.4 |
-| `run/import_main` | pass | 3.9 |
-| `run/infer_literals` | pass | 3.9 |
-| `run/int_limits` | pass | 4.1 |
-| `run/io` | pass | 6.6 |
+| `run/generics` | pass | 4.7 |
+| `run/generics_more` | pass | 4.1 |
+| `run/higher_order_values` | pass | 4.1 |
+| `run/import_main` | pass | 4.0 |
+| `run/infer_literals` | pass | 5.5 |
+| `run/int_limits` | pass | 3.9 |
+| `run/io` | pass | 5.0 |
 | `run/json_builtins` | pass | 4.7 |
-| `run/main_int` | pass | 5.3 |
-| `run/many_params` | pass | 4.9 |
-| `run/many_params_methods` | pass | 4.5 |
-| `run/many_params_mixed` | pass | 4.8 |
+| `run/main_int` | pass | 3.9 |
+| `run/many_params` | pass | 5.0 |
+| `run/many_params_methods` | pass | 6.1 |
+| `run/many_params_mixed` | pass | 4.7 |
 | `run/map_fn` | pass | 3.9 |
-| `run/map_struct` | pass | 3.9 |
-| `run/match_neg` | pass | 3.8 |
-| `run/misc` | pass | 4.5 |
-| `run/more` | pass | 4.3 |
-| `run/panic` | pass | 3.9 |
-| `run/print_generic` | pass | 4.6 |
+| `run/map_struct` | pass | 4.0 |
+| `run/match_neg` | pass | 4.0 |
+| `run/misc` | pass | 4.8 |
+| `run/more` | pass | 4.6 |
+| `run/panic` | pass | 4.6 |
+| `run/print_generic` | pass | 4.0 |
 | `run/readme_sample` | pass | 4.2 |
-| `run/readme_sample2` | pass | 3.9 |
+| `run/readme_sample2` | pass | 4.1 |
 | `run/reduce_fn` | pass | 4.1 |
-| `run/slices` | pass | 3.9 |
-| `run/sys_builtins` | pass | 35.3 |
-| `run/thread_panic` | pass | 3.8 |
+| `run/slices` | pass | 4.0 |
+| `run/sys_builtins` | pass | 35.9 |
+| `run/thread_panic` | pass | 4.0 |
 | `run/threads` | pass | 4.3 |
-| `run/trait_default_methods` | pass | 6.3 |
+| `run/trait_default_methods` | pass | 5.6 |
 | `run/traits` | pass | 4.2 |
 | `run/traits_generic_more` | pass | 4.2 |
-| `run/traits_more` | pass | 4.0 |
-| `run/types_order` | pass | 4.1 |
-| `run/unbounded_channel_try_send` | pass | 4.1 |
-| `probe/array_copy_call` | pass | 4.2 |
+| `run/traits_more` | pass | 3.9 |
+| `run/types_order` | pass | 4.3 |
+| `run/unbounded_channel_try_send` | pass | 4.0 |
+| `probe/array_copy_call` | pass | 4.0 |
 | `probe/array_copy_const` | pass | 3.9 |
-| `probe/array_copy_index` | pass | 3.9 |
+| `probe/array_copy_index` | pass | 3.8 |
 | `probe/array_copy_push` | pass | 3.8 |
-| `probe/array_methods_basic` | pass | 4.1 |
-| `probe/array_methods_hof` | pass | 4.0 |
-| `probe/array_sort_int` | pass | 4.1 |
-| `probe/channel_basic` | pass | 4.1 |
+| `probe/array_methods_basic` | pass | 4.0 |
+| `probe/array_methods_hof` | pass | 3.9 |
+| `probe/array_sort_int` | pass | 3.9 |
+| `probe/channel_basic` | pass | 4.4 |
 | `probe/channel_bounded` | pass | 4.1 |
-| `probe/channel_bounded_capacity_panic` | pass | 3.9 |
-| `probe/channel_closed_panic` | pass | 3.9 |
+| `probe/channel_bounded_capacity_panic` | pass | 3.8 |
+| `probe/channel_closed_panic` | pass | 4.1 |
 | `probe/clock_epoch` | pass | 44.2 |
-| `probe/closure_capture_value` | pass | 4.1 |
+| `probe/closure_capture_value` | pass | 4.3 |
 | `probe/const_lazy_init` | pass | 3.9 |
-| `probe/enum_value_semantics` | pass | 4.0 |
+| `probe/enum_value_semantics` | pass | 4.1 |
 | `probe/eprintln_basic` | pass | 3.8 |
-| `probe/eval_order_calls` | pass | 4.1 |
-| `probe/float_mod` | pass | 4.0 |
-| `probe/float_nan_compare` | pass | 4.2 |
-| `probe/float_ops` | pass | 4.1 |
-| `probe/float_parse` | pass | 4.1 |
-| `probe/float_parse_hex` | pass | 4.2 |
+| `probe/eval_order_calls` | pass | 4.0 |
+| `probe/float_mod` | pass | 3.9 |
+| `probe/float_nan_compare` | pass | 4.0 |
+| `probe/float_ops` | pass | 4.7 |
+| `probe/float_parse` | pass | 4.7 |
+| `probe/float_parse_hex` | pass | 4.3 |
 | `probe/float_print` | pass | 4.0 |
-| `probe/format_nonliteral` | pass | 4.1 |
-| `probe/int_bounds` | pass | 4.2 |
-| `probe/int_float_convert_nan` | pass | 3.9 |
-| `probe/int_float_convert_range` | pass | 3.9 |
-| `probe/int_float_convert_valid` | pass | 3.9 |
-| `probe/int_parse_invalid_msg` | pass | 3.9 |
-| `probe/int_parse_overflow` | pass | 4.1 |
-| `probe/int_parse_valid` | pass | 4.1 |
-| `probe/int_parse_whitespace` | pass | 3.9 |
-| `probe/json_shortest_float` | pass | 6.0 |
-| `probe/loop_closed_form` | pass | 4.2 |
+| `probe/format_nonliteral` | pass | 3.9 |
+| `probe/int_bounds` | pass | 3.9 |
+| `probe/int_float_convert_nan` | pass | 3.8 |
+| `probe/int_float_convert_range` | pass | 3.8 |
+| `probe/int_float_convert_valid` | pass | 4.1 |
+| `probe/int_parse_invalid_msg` | pass | 3.8 |
+| `probe/int_parse_overflow` | pass | 3.8 |
+| `probe/int_parse_valid` | pass | 4.0 |
+| `probe/int_parse_whitespace` | pass | 3.8 |
+| `probe/json_shortest_float` | pass | 5.6 |
+| `probe/loop_closed_form` | pass | 4.0 |
 | `probe/map_value_semantics` | pass | 4.1 |
 | `probe/match_exhaustive` | pass | 4.0 |
-| `probe/math_functions` | pass | 4.2 |
+| `probe/math_functions` | pass | 3.8 |
 | `probe/nested_value_semantics` | pass | 4.8 |
-| `probe/option_result_flow` | pass | 4.2 |
-| `probe/print_eval_order` | pass | 3.9 |
-| `probe/runtime_io_edges` | pass | 7.6 |
-| `probe/string_core` | pass | 4.4 |
-| `probe/string_iteration` | pass | 4.1 |
+| `probe/option_result_flow` | pass | 4.1 |
+| `probe/print_eval_order` | pass | 3.8 |
+| `probe/runtime_io_edges` | pass | 6.3 |
+| `probe/string_core` | pass | 4.1 |
+| `probe/string_iteration` | pass | 3.8 |
 | `probe/string_methods` | pass | 4.0 |
 | `probe/struct_value_semantics` | pass | 4.0 |
-| `probe/thread_panic_join` | pass | 4.0 |
-| `probe/threads_shared` | pass | 4.4 |
+| `probe/thread_panic_join` | pass | 3.9 |
+| `probe/threads_shared` | pass | 4.2 |
 | `probe/trait_default_dispatch` | pass | 4.4 |
-| `native/args` | pass | 6.2 |
+| `native/args` | pass | 4.1 |
 | `native/arith` | pass | 4.0 |
-| `native/arrays` | pass | 4.2 |
-| `native/consts` | pass | 4.1 |
-| `native/control` | pass | 4.1 |
-| `native/exit_builtin` | pass | 3.8 |
-| `native/exit_code` | pass | 4.2 |
+| `native/arrays` | pass | 4.3 |
+| `native/consts` | pass | 4.2 |
+| `native/control` | pass | 4.0 |
+| `native/exit_builtin` | pass | 5.9 |
+| `native/exit_code` | pass | 3.8 |
 | `native/floats` | pass | 4.1 |
-| `native/funcs` | pass | 4.1 |
-| `native/panic_assert` | pass | 4.1 |
-| `native/panic_div` | pass | 4.3 |
-| `native/panic_mod` | pass | 3.9 |
-| `native/panic_oob` | pass | 4.2 |
-| `native/panic_shift` | pass | 3.9 |
-| `native/strings` | pass | 4.1 |
+| `native/funcs` | pass | 4.0 |
+| `native/panic_assert` | pass | 3.8 |
+| `native/panic_div` | pass | 4.0 |
+| `native/panic_mod` | pass | 4.2 |
+| `native/panic_oob` | pass | 3.8 |
+| `native/panic_shift` | pass | 3.8 |
+| `native/strings` | pass | 4.0 |
 | `compile_fail/ambiguous_trait_method` | pass | 1.7 |
 | `compile_fail/bool_nonexhaustive` | pass | 1.5 |
 | `compile_fail/break_outside_loop` | pass | 1.4 |
 | `compile_fail/captured_mutation` | pass | 1.4 |
-| `compile_fail/duplicate_function` | pass | 1.4 |
+| `compile_fail/duplicate_function` | pass | 1.3 |
 | `compile_fail/duplicate_method` | pass | 1.3 |
-| `compile_fail/duplicate_type` | pass | 1.2 |
-| `compile_fail/for_over_map` | pass | 1.3 |
-| `compile_fail/format_too_few` | pass | 1.3 |
-| `compile_fail/format_too_many` | pass | 1.3 |
-| `compile_fail/format_unmatched_brace` | pass | 1.5 |
-| `compile_fail/function_field_equality` | pass | 1.4 |
+| `compile_fail/duplicate_type` | pass | 1.3 |
+| `compile_fail/expr_depth_too_deep` | pass | 12.3 |
+| `compile_fail/for_over_map` | pass | 1.7 |
+| `compile_fail/format_too_few` | pass | 1.5 |
+| `compile_fail/format_too_many` | pass | 1.4 |
+| `compile_fail/format_unmatched_brace` | pass | 1.4 |
+| `compile_fail/function_field_equality` | pass | 1.3 |
 | `compile_fail/function_value_mismatch` | pass | 1.4 |
 | `compile_fail/generic_impl_bound` | pass | 1.4 |
-| `compile_fail/generic_method_bound_not_satisfied` | pass | 1.4 |
-| `compile_fail/generic_method_unbound` | pass | 1.4 |
-| `compile_fail/if_without_else_value` | pass | 1.3 |
-| `compile_fail/immutable_assignment` | pass | 1.3 |
-| `compile_fail/lambda_return_mismatch` | pass | 1.3 |
-| `compile_fail/map_bad_key` | pass | 1.3 |
-| `compile_fail/match_after_catchall` | pass | 1.3 |
+| `compile_fail/generic_method_bound_not_satisfied` | pass | 1.6 |
+| `compile_fail/generic_method_unbound` | pass | 1.6 |
+| `compile_fail/if_without_else_value` | pass | 1.5 |
+| `compile_fail/immutable_assignment` | pass | 1.5 |
+| `compile_fail/lambda_return_mismatch` | pass | 1.7 |
+| `compile_fail/map_bad_key` | pass | 1.6 |
+| `compile_fail/match_after_catchall` | pass | 1.5 |
 | `compile_fail/missing_return` | pass | 1.4 |
-| `compile_fail/missing_trait_bound` | pass | 1.4 |
-| `compile_fail/mutate_during_iteration` | pass | 1.4 |
-| `compile_fail/nested_nonexhaustive` | pass | 1.3 |
-| `compile_fail/none_unbound` | pass | 1.3 |
-| `compile_fail/nonexhaustive_match` | pass | 1.4 |
-| `compile_fail/print_function` | pass | 1.4 |
+| `compile_fail/missing_trait_bound` | pass | 1.5 |
+| `compile_fail/mutate_during_iteration` | pass | 1.5 |
+| `compile_fail/nested_nonexhaustive` | pass | 1.4 |
+| `compile_fail/none_unbound` | pass | 1.4 |
+| `compile_fail/nonexhaustive_match` | pass | 1.3 |
+| `compile_fail/print_function` | pass | 1.3 |
 | `compile_fail/range_outside_for` | pass | 1.3 |
 | `compile_fail/recursive_alias` | pass | 1.3 |
 | `compile_fail/recursive_struct` | pass | 1.3 |
-| `compile_fail/reserved_alias_name` | pass | 1.3 |
-| `compile_fail/reserved_struct_name` | pass | 1.3 |
-| `compile_fail/reserved_type_param` | pass | 1.8 |
-| `compile_fail/return_in_const` | pass | 2.0 |
-| `compile_fail/static_method_bound_not_satisfied` | pass | 1.7 |
-| `compile_fail/static_via_instance` | pass | 1.5 |
+| `compile_fail/reserved_alias_name` | pass | 1.2 |
+| `compile_fail/reserved_struct_name` | pass | 1.2 |
+| `compile_fail/reserved_type_param` | pass | 1.3 |
+| `compile_fail/return_in_const` | pass | 1.3 |
+| `compile_fail/static_method_bound_not_satisfied` | pass | 1.4 |
+| `compile_fail/static_via_instance` | pass | 1.4 |
 | `compile_fail/trait_bound_not_satisfied` | pass | 1.4 |
-| `compile_fail/trait_default_field_access` | pass | 1.4 |
-| `compile_fail/trait_default_missing_required` | pass | 1.3 |
-| `compile_fail/trait_default_override_mismatch` | pass | 1.3 |
+| `compile_fail/trait_default_field_access` | pass | 1.5 |
+| `compile_fail/trait_default_missing_required` | pass | 1.6 |
+| `compile_fail/trait_default_override_mismatch` | pass | 1.5 |
 | `compile_fail/trait_impl_duplicate` | pass | 1.4 |
 | `compile_fail/trait_missing_method` | pass | 1.3 |
-| `compile_fail/trait_signature_mismatch` | pass | 1.3 |
+| `compile_fail/trait_signature_mismatch` | pass | 1.4 |
 | `compile_fail/try_error_mismatch` | pass | 1.4 |
-| `compile_fail/type_mismatch` | pass | 1.4 |
+| `compile_fail/type_mismatch` | pass | 1.3 |
 | `compile_fail/unbound_generic` | pass | 1.4 |
 | `compile_fail/unknown_field` | pass | 1.4 |
 | `compile_fail/unknown_method` | pass | 1.3 |
-| `compile_fail/wrong_arg_count` | pass | 1.3 |
+| `compile_fail/wrong_arg_count` | pass | 1.4 |
 | `probe_compile_fail/const_cycle` | pass | 1.4 |
-| `probe_compile_fail/for_iter_modify_root` | pass | 1.3 |
+| `probe_compile_fail/for_iter_modify_root` | pass | 1.4 |
 | `probe_compile_fail/match_non_exhaustive_enum` | pass | 1.4 |
-| `probe_compile_fail/match_non_exhaustive_int` | pass | 1.4 |
+| `probe_compile_fail/match_non_exhaustive_int` | pass | 1.3 |
 
 ## 4. Known limitations at this revision (0.5.0-dev)
 

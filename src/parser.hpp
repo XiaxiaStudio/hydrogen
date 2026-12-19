@@ -15,6 +15,20 @@ private:
     bool allow_struct_lit_ = true;
     int last_line_ = 0;
     int expr_nesting_ = 0;
+    int nest_depth_ = 0;
+    static constexpr int kMaxNestDepth = 256;
+
+    struct NestGuard {
+        Parser& p;
+        explicit NestGuard(Parser& parser) : p(parser) {
+            if (++p.nest_depth_ > kMaxNestDepth) {
+                p.error(p.peek(), "code is nested too deeply (limit 256)");
+            }
+        }
+        ~NestGuard() { --p.nest_depth_; }
+        NestGuard(const NestGuard&) = delete;
+        NestGuard& operator=(const NestGuard&) = delete;
+    };
 
     const Token& peek(size_t off = 0) const;
     const Token& advance();

@@ -116,7 +116,11 @@ fs::path resolveImport(const std::string& importPath, const fs::path& importerDi
 }
 
 void loadFile(const fs::path& path, Program& prog, std::set<std::string>& loaded,
-              const std::vector<fs::path>& searchPaths) {
+              const std::vector<fs::path>& searchPaths, int importDepth = 0) {
+    if (importDepth > 256) {
+        throw CompileError(SourceLoc{path.string(), 1, 1},
+                           "import nesting too deep (limit 256)");
+    }
     std::error_code ec;
     if (!fs::exists(path, ec)) {
         throw CompileError(SourceLoc{path.string(), 1, 1}, "file not found");
@@ -139,7 +143,7 @@ void loadFile(const fs::path& path, Program& prog, std::set<std::string>& loaded
     fs::path dir = canon.parent_path();
     for (auto& imp : imports) {
         fs::path target = resolveImport(imp->path, dir, searchPaths, imp->loc);
-        loadFile(target, prog, loaded, searchPaths);
+        loadFile(target, prog, loaded, searchPaths, importDepth + 1);
     }
 }
 
