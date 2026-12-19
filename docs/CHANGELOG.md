@@ -1,5 +1,44 @@
 # Changelog
 
+> **版本策略**：项目仍处于预开发阶段，在目标完全成型、稳定之前**不发布 1.0.0**。所有版本保持 `0.x` 预开发编号，GitHub Release 均标记为 pre-release（预发布）。原编号调整：旧 `1.0.0` → `0.2.0`，旧 `1.1.0` → `0.3.0`，旧 `1.2.0` → `0.4.0`；`0.1.0` 不变。当前主干开发版本为 `0.5.0-dev`。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
+
+## 0.5.0-dev — 未发布（预开发）
+
+在 `0.4.0` 基础上补齐并增强原生后端：性能达到普通语言水平、补齐并发/网络/FFI/语言特性与工具链；尚未发布、未切换默认后端。
+
+### Added — 语言与并发
+
+- **trait 默认方法**：trait 方法可带默认函数体，impl 可省略或覆盖；支持 `Self`、泛型 trait impl、多 trait、默认方法互调；两后端（C++ 参考/原生）输出一致；新增 run/native probe/compile_fail 测试；`docs/SPEC.md` 已更新
+- **有界 Channel + `try_send`/`len`**：`channel<T>(capacity)`（capacity<=0 panic，文本两后端一致）；有界满时 `send` 阻塞等待空位、关闭时唤醒并 panic；`try_send(v)->Bool`（满返回 false，closed 与 send 一致 panic）；`len()->Int` 返回当前队列长度；C++ 后端 mutex/cv，原生后端自旋锁+FIFO+futex 事件字；无界 `channel<T>()` 兼容不变；新增 10 个 run 测试 + 2 个 native probe
+
+### Added — 原生网络与 FFI（阶段二）
+
+- **TCP DNS 解析与 IPv6 连接**：`tcp_connect` 支持 IPv6 字面量（`::1`、`[::1]`、完整 8 组、内嵌 IPv4）、`localhost` 候选 [127.0.0.1, ::1]、`/etc/hosts` A/AAAA、`/etc/resolv.conf` nameserver（可 `H_RESOLV_CONF`/`H_DNS_PORT` 注入测试）；UDP A/AAAA 查询 + CNAME 链/压缩指针/TC→TCP 重试/超时重试/多服务器回退，安全边界检查；错误文本对齐既有 `connect: cannot resolve host <host>`；`tests/tools/rt_net_test.cpp` 扩至 457 checks 全过（mock DNS/IPv6 回环）；examples 与真实主机名端到端通过
+- **FFI 头文件 ABI 推断与原型校验**：`--include`/`[ffi] includes` 真实解析常见 C 原型（嵌套引号 include、`extern "C"`、属性噪声、多行；系统头安全跳过复杂声明）；ABI 优先级 `--ffi-abi` > `[ffi.abi]` > 头文件原型 > 内置表 > 默认；映射 int/unsigned/long/size_t/double/bool/char*/void* 等；参数个数/类型/返回兼容校验并给出 H 位置 + 规范化 C 签名诊断；C `float` 明确不支持报错
+- **DSO 校验与加载**：定位 `--link` 用户库（路径/裸名/`-l`），解析 ELF64 `.dynsym/.dynamic` 校验被调用符号（含依赖闭包、libc/libm、映射标准库）；缺失报编译期错误；读取 SONAME 作为 DT_NEEDED，路径库发射 DT_RUNPATH 使产物可任意 cwd 运行；保留无 SONAME/缺失库兼容；新增 `tests/tools/ffi_stage2_test.cpp`（96 项）与 `tests/tools/ffi_stage2/run_stage2.sh`；详见 `docs/FFI_DESIGN.md` §11
+
+### Changed — 原生性能（第二轮）
+
+- **Array<Bool> 字节紧凑表示**：每元素 1 字节（普通 Array 布局不变）；新增 `h_rt_barr_*` 运行时标签并覆盖字面量/filled_array/push/pop/clear/reverse/contains/slice/join/遍历/索引/赋值/clone/==/打印/泛型/嵌套/Map keys/values；sieve 约 388→**约 180ms**，RSS 约 78MB→10MB；新增 4 个 run 测试 + `tests/tools/rt_barr_test.cpp`
+- **运行时字级优化**：`h_rt_realloc`/字符串 concat/eq/cmp 与数组克隆/slice 改为字级复制（32B 展开+8B+尾部）；`h_rt_arr_sort_int` 改为小数组插入排序 + 6×11-bit LSD 基数排序（临时缓冲 mmap/munmap）；`h_rt_arr_push` 容量足够快路径；`h_rt_alloc` 自旋锁快路径；sort 约 613→**约 104ms**（高于 C++ `std::sort` 参考）；新增 `rt_sort_test`/`rt_word_test` 自测
+- **代码生成优化**：while 循环倒置、计数求和 while 闭式归约（模 2^64 精确、INT64_MAX 回退通用循环）、递归基例 shrink-wrap（fib 约 90.7→**约 52ms**）、范围 for 直接寄存器迭代、frame slot 溢出替代动态 push/pop、`ldrReg/strReg` 数组寻址、条件分支融合泛化、死结果消除、Array/Map 局部变量寄存器提升（带预算）
+- **0.5.0-dev 非正式实测**（共享机器有负载，正式基准见后续刷新）：native `fib` ~52ms、`loop_sum` ~0.18ms（闭式）、`sieve` ~182ms、`sort` ~104ms；相对 C++ 参考 fib 1.7x/sieve 2.6x（较慢），loop_sum/sort 更快；对 Go 多数基准更快（sieve 慢约 14%），对 Java 全部更快；详细路线见 `docs/PERF_PLAN.md`
+
+### Added — 工具链
+
+- **LSP 增强**：`textDocument/completion`（局部/参数/顶层/内建/`.`/`::` 成员补全）、`textDocument/documentSymbol`、`textDocument/prepareRename` 与 `textDocument/rename`（当前支持函数内局部变量/参数的作用域感知重命名）；capabilities 更新；LSP 测试 13 项通过（新增 completion_local/completion_globals/document_symbol/prepare_rename/rename_local）
+- **版本与发布策略**：所有版本重编号为 `<1.0` 预开发版本（0.1.0 保留；原 1.0.0→0.2.0、1.1.0→0.3.0、1.2.0→0.4.0）；GitHub 旧 1.x tag/release 删除，0.3.0/0.4.0 作为预发布重建；0.1.0/0.2.0 仅保留版本记录页（源码快照未保留）；当前主干为 `0.5.0-dev`
+- **测试**：合入后 `python3 tests/run_tests.py` **291 passed, 0 failed**；更新后的 `tests/native_diff.py` 差分审计与基准待 0.5.0-dev 统一刷新
+
+### Known limitations（0.5.0-dev）
+
+- 默认后端仍是 C++ 参考后端，`hydrogen test` 默认仍走 C++ 后端；C++ 后端/`h_runtime.hpp`/embed 流程尚未删除；`--backend=native` 下 `hydrogen test` 可用
+- 原生 TCP 仅 client 支持 IPv6，`tcp_listen` 仍 IPv4 0.0.0.0；无 TLS/DoT/DNS 缓存/search 域名；每 nameserver 查询超时 2s（阻塞）
+- FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
+- 性能：sieve 仍明显慢于 `-O3` C++（约 2.6x；字节打包已完成，位打包/边界检查消除等未做）；fib 约 1.7x C++；Array<Bool> 非位打包
+- 新功能仍未做：`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、运算符重载、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等
+- x86-64 Linux 原生后端仅编码器/ELF 基础设施（`src/x64.*`）未接入代码生成；x86-64 Windows（PE64）未实现；未自举
+
 ## 0.4.0 — 2026-12-19
 
 原生后端补全并发、C/C++ FFI 与 test 模式，运行时语义与 C++ 参考对齐，并进行第一轮架构级性能优化；官方测试矩阵 **249 项全部通过**（native run 48/48、语义探针 44/44、编译失败探针 4/4、native test 3 项）；差分审计 96/96 全通过（0 mismatch/0 unsupported）。C++ 后端仍为默认/参考后端，最终移除工作留待后续版本（见 ROADMAP）。

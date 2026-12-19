@@ -1,8 +1,22 @@
 # Hydrogen 路线图
 
-状态更新：2026-12-19（0.4.0 发布；原生并发/FFI/test 模式与运行时对齐完成，性能优化进行中）。
+状态更新：2026-12-19（当前开发版本 `0.5.0-dev`，预开发未发布；完全成型前保持 0.x，不发布 1.0.0）。
 
-## 0.4.0 — 当前版本（2026-12-19）
+## 0.5.0-dev — 当前开发版本（预开发，未发布）
+
+在 `0.4.0` 基础上完成：
+
+- **语言/并发**：trait 默认方法；有界 Channel（`channel<T>(capacity)`）+ `try_send`/`len`/阻塞 send/close 唤醒；两后端一致测试
+- **网络/FFI**：原生 TCP DNS 解析与 IPv6 client 连接（/etc/hosts、resolv.conf、UDP/TCP 回退、超时重试、mock DNS 457 checks）；FFI 阶段二（头文件 ABI 推断/原型校验、`[ffi.abi]`、DSO 符号校验、SONAME/DT_RUNPATH、ffi_stage2_test 96 项）
+- **性能**：Array<Bool> 字节紧凑（sieve ~388→~182ms、RSS ~78→10MB）；运行时字复制、6×11-bit 基数排序（sort ~613→~104ms）、push/alloc 快路径；闭式求和循环（loop_sum ~0.18ms）、递归基例 shrink-wrap（fib ~90.7→~52ms）、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 指针局部提升
+- **工具链**：LSP completion/documentSymbol/prepareRename/rename（局部变量）；版本重编号与发布策略调整
+- **测试**：**291 passed, 0 failed**；差异审计/正式基准/文档在 0.5.0 发布前统一刷新
+
+**仍属后续版本（0.5.x）**：默认后端切原生并彻底移除 C++ 后端；更多新功能（dyn Trait/递归类型/标准库等）；x86-64 Linux/Windows；持续性能优化（Array<Bool> 位打包、边界检查消除、Map 哈希等）；自举。
+
+---
+
+## 0.4.0 — 上一版本（2026-12-19）
 
 在 0.3.0 基础上补全原生后端可用性并启动性能优化；官方测试 **249 项全部通过**（48/48 run 测试原生通过，44/44 探针，4/4 编译失败探针，native test 3 项）；全量差分审计 96/96 通过（0 mismatch/0 unsupported）。已完成：
 
