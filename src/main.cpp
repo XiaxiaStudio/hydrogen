@@ -207,13 +207,8 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
         (void)ffiAbi;
         (void)ffiSearchPaths;
         const bool windows = target == kTargetX86_64Windows;
-        if (testMode) {
-            throw NativeUnsupported(SourceLoc{}, windows
-                                                      ? "test mode is not supported by the x86_64-windows target yet"
-                                                      : "test mode is not supported by the x64 backend yet");
-        }
         X64Codegen xg(prog, result);
-        return xg.generate(false,
+        return xg.generate(testMode,
                            windows ? x64::X64Target::Windows : x64::X64Target::Linux);
     }
     NativeFfiOptions ffi;
@@ -667,10 +662,6 @@ int cmdTest(const std::vector<std::string>& args) {
         paths.push_back(a);
     }
     TargetValue target = resolveTarget(opts.target);
-    if (target == kTargetX86_64) {
-        std::cerr << "x64 backend: test mode not yet supported\n";
-        return 1;
-    }
     if (target == kTargetX86_64Windows) {
         std::cerr << "x64 backend: test mode not yet supported for the x86_64-windows target\n";
         return 1;

@@ -223,6 +223,10 @@ public:
     void mov(int dst, int src);                 // mov dst, src
     void mov(int dst, const Mem& src);          // mov dst, [mem]
     void mov(const Mem& dst, int src);          // mov [mem], src
+    // Atomic exchange of the 64-bit memory operand with reg (xchg r/m64, r64,
+    // 0x87 /r; an xchg with a memory destination is implicitly LOCKed). Used
+    // by the thread runtime's spinlocks and the join error claim.
+    void xchg(const Mem& dst, int src);
     void movLoad(int dst, int base, int32_t disp = 0);
     void movStore(int base, int32_t disp, int src);
     // 32-bit moves; like all x86-64 r32 writes they zero-extend to 64 bits.

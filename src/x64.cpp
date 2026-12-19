@@ -340,6 +340,13 @@ void Asm::mov(const Mem& dst, int src) {
     emitOp(0x89, true, false, src, 0, &dst);  // mov r/m64, r64
 }
 
+void Asm::xchg(const Mem& dst, int src) {
+    checkGpr(src, "xchg src");
+    // XCHG r/m64, r64 (0x87 /r). With a memory operand this is implicitly
+    // atomic (LOCK semantics); the CPU provides a full memory barrier.
+    emitOp(0x87, true, false, src, 0, &dst);
+}
+
 void Asm::movLoad(int dst, int base, int32_t disp) { mov(dst, Mem::at(base, disp)); }
 
 void Asm::movStore(int base, int32_t disp, int src) { mov(Mem::at(base, disp), src); }
