@@ -1,0 +1,14 @@
+idx=x y z
+var_idx=y
+expr_idx=l
+len=2 b0=1 b1=1 joined=true
+eq=true false
+field=b arr=c
+acc=xyz
+trim=[hi] len=2
+trim_empty=[]
+contains=true true false
+starts=true false ends=true false
+case=ABC123 abc123
+chain=true
+slice=bcd snap=abc

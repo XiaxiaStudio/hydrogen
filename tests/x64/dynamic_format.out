@@ -1,0 +1,17 @@
+x=1 y=2
+x={} y={}
+x={} y={}-3
+x=4 y=5
+{}=z {x}
+{}=1 {x}
+[]
+eval fmt t
+eval arg 1
+eval arg 2
+r=10:20
+eval fmt p
+eval arg 3
+eval arg 4
+30:40
+42 false str ()
+stdout stays clean

@@ -1,0 +1,5 @@
+single arg
+plain error
+num=7 bool=true str=e unit=()
+1 true x ()
+dyn=a 2

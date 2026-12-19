@@ -1,4 +1,0 @@
-fn main() {
-    let s = "  hi  "
-    println("[{}]", s.trim())
-}

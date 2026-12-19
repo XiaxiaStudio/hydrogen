@@ -64,8 +64,16 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
     data.msgUnwrapNone = a.addString("unwrap() called on None");
     data.msgUnwrapErr = a.addString("unwrap() called on Err");
     data.msgUnwrapErrOnOk = a.addString("unwrap_err() called on Ok");
+    data.msgStrOob = a.addString("string index out of bounds");
+    data.msgFmtNotEnough = a.addString("not enough arguments for format string");
+    data.msgFmtTooMany = a.addString("too many arguments for format string");
+    data.msgFmtUnmatchedOpen = a.addString("invalid format string: unmatched '{'");
+    data.msgFmtUnmatchedClose = a.addString("invalid format string: unmatched '}'");
     a.addGlobal("h_heap_ptr", 0);
     a.addGlobal("h_heap_end", 0);
+    // Process arguments captured from the initial stack pointer in _start.
+    a.addGlobal("h_argc", 0);
+    a.addGlobal("h_argv", 0);
 
     // ------------------------------------------------------------------
     // h_rt_write(fd=RDI, buf=RSI, len=RDX) -> RAX
@@ -829,14 +837,493 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
         a.ret();
     }
 
-    // h_rt_build_args is optional in the MVP and intentionally not emitted yet.
+    // ------------------------------------------------------------------
+    // h_rt_print_err_str(RDI=String) -> writes to stderr (fd=2).
+    // ------------------------------------------------------------------
+    {
+        a.bind("h_rt_print_err_str");
+        a.mov(RSI, RDI);
+        a.mov(RDX, Mem::at(RDI, -8));
+        a.movImm(RDI, 2);
+        a.jmp("h_rt_write");
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_cstr_to_str(RDI=NUL-terminated bytes) -> RAX = new H String.
+    // Leaf; tail-calls h_rt_str_from_buf (same stack alignment contract).
+    // ------------------------------------------------------------------
+    {
+        a.bind("h_rt_cstr_to_str");
+        std::string loop = a.newLabel("cstr_loop");
+        std::string done = a.newLabel("cstr_done");
+        a.mov(R8, RDI);      // src
+        a.movImm(RSI, 0);    // len
+        a.bind(loop);
+        a.ldrb(RAX, Mem::indexed(R8, RSI, 1, 0));
+        a.test(RAX, RAX);
+        a.jcc(E, done);
+        a.inc(RSI);
+        a.jmp(loop);
+        a.bind(done);
+        a.mov(RDI, R8);
+        a.jmp("h_rt_str_from_buf");
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_build_args() -> Array<String>: builds argv[0..argc-1] from the
+    // argc/argv captured by _start into h_argc/h_argv.
+    // ------------------------------------------------------------------
+    {
+        a.bind("h_rt_build_args");
+        std::string loop = a.newLabel("args_loop");
+        std::string done = a.newLabel("args_done");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.movSymbol(R8, "h_argc");
+        a.mov(Mem::at(RBP, -8), R8);    // argc
+        a.movSymbol(R9, "h_argv");
+        a.mov(Mem::at(RBP, -16), R9);   // argv
+        a.mov(RDI, R8);
+        a.call("h_rt_arr_new");
+        a.mov(Mem::at(RBP, -24), RAX);  // array
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(RBP, -32), RAX);  // idx = 0
+        a.bind(loop);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.mov(R9, Mem::at(RBP, -8));
+        a.cmp(R8, R9);
+        a.jcc(AE, done);
+        a.mov(R10, Mem::at(RBP, -16));
+        a.mov(RDI, Mem::indexed(R10, R8, 8, 0));
+        a.call("h_rt_cstr_to_str");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.call("h_rt_arr_push");
+        a.mov(Mem::at(RBP, -24), RAX);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, -32), R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.mov(RAX, Mem::at(RBP, -24));
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_format_args(RDI=fmt String, RSI=Array<String> args) -> String.
+    // Runtime counterpart of h::format for non-literal format strings:
+    //   {{ -> '{', }} -> '}', {} -> next argument string.
+    // Mirrors the ARM64 runtime parser, including panic diagnostics for
+    // unmatched braces and argument-count mismatches.
+    // ------------------------------------------------------------------
+    {
+        std::string emptyStr = a.addString("");
+        a.bind("h_rt_format_args");
+        std::string loop = a.newLabel("fmt_loop");
+        std::string openB = a.newLabel("fmt_open");
+        std::string closeB = a.newLabel("fmt_close");
+        std::string litScan = a.newLabel("fmt_litscan");
+        std::string litDone = a.newLabel("fmt_litdone");
+        std::string openLit = a.newLabel("fmt_openlit");
+        std::string done = a.newLabel("fmt_done");
+        std::string notEnough = a.newLabel("fmt_notenough");
+        std::string tooMany = a.newLabel("fmt_toomany");
+        std::string unmatchedOpen = a.newLabel("fmt_uopen");
+        std::string unmatchedClose = a.newLabel("fmt_ucls");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        a.mov(Mem::at(RBP, -8), RDI);   // fmt
+        a.mov(Mem::at(RBP, -16), RSI);  // args array
+        a.mov(R8, Mem::at(RDI, -8));    // fmt.len
+        a.mov(Mem::at(RBP, -24), R8);   // len
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(RBP, -32), RAX);  // i = 0
+        a.mov(Mem::at(RBP, -40), RAX);  // argi = 0
+        loadStrChars(a, RAX, emptyStr);
+        a.mov(Mem::at(RBP, -48), RAX);  // acc = ""
+
+        auto concatToAcc = [&]() {
+            // RAX = string to append to acc.
+            a.mov(RSI, RAX);
+            a.mov(RDI, Mem::at(RBP, -48));
+            a.call("h_rt_str_concat");
+            a.mov(Mem::at(RBP, -48), RAX);
+        };
+
+        a.bind(loop);
+        a.mov(R8, Mem::at(RBP, -32));   // i
+        a.mov(R9, Mem::at(RBP, -24));   // len
+        a.cmp(R8, R9);
+        a.jcc(AE, done);
+        a.mov(R10, Mem::at(RBP, -8));   // fmt
+        a.ldrb(RAX, Mem::indexed(R10, R8, 1, 0));
+        a.cmpImm(RAX, 123);             // '{'
+        a.jcc(E, openB);
+        a.cmpImm(RAX, 125);             // '}'
+        a.jcc(E, closeB);
+        // Literal run: scan j from i until '{', '}' or end.
+        a.mov(R8, Mem::at(RBP, -32));
+        a.mov(Mem::at(RBP, -56), R8);   // j = i
+        a.bind(litScan);
+        a.mov(R8, Mem::at(RBP, -56));   // j
+        a.mov(R9, Mem::at(RBP, -24));   // len
+        a.cmp(R8, R9);
+        a.jcc(AE, litDone);
+        a.mov(R10, Mem::at(RBP, -8));
+        a.ldrb(RAX, Mem::indexed(R10, R8, 1, 0));
+        a.cmpImm(RAX, 123);
+        a.jcc(E, litDone);
+        a.cmpImm(RAX, 125);
+        a.jcc(E, litDone);
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBP, -56), R8);
+        a.jmp(litScan);
+        a.bind(litDone);
+        a.mov(R8, Mem::at(RBP, -32));   // i
+        a.mov(R9, Mem::at(RBP, -56));   // j
+        a.cmp(R8, R9);
+        a.jcc(GE, loop);                // empty run (defensive)
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.mov(RSI, R8);
+        a.mov(RDX, R9);
+        a.call("h_rt_str_slice");
+        concatToAcc();
+        a.mov(R8, Mem::at(RBP, -56));
+        a.mov(Mem::at(RBP, -32), R8);   // i = j
+        a.jmp(loop);
+
+        a.bind(openB);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.addImm(R8, 1);                // j = i + 1
+        a.mov(Mem::at(RBP, -56), R8);
+        a.mov(R9, Mem::at(RBP, -24));
+        a.cmp(R8, R9);
+        a.jcc(AE, unmatchedOpen);
+        a.mov(R10, Mem::at(RBP, -8));
+        a.ldrb(RAX, Mem::indexed(R10, R8, 1, 0));
+        a.cmpImm(RAX, 123);
+        a.jcc(E, openLit);
+        a.cmpImm(RAX, 125);
+        a.jcc(NE, unmatchedOpen);
+        // Placeholder {}: fetch args[argi].
+        a.mov(R8, Mem::at(RBP, -40));   // argi
+        a.mov(R9, Mem::at(RBP, -16));   // args array
+        a.mov(R10, Mem::at(R9, 0));     // args.len
+        a.cmp(R8, R10);
+        a.jcc(AE, notEnough);
+        a.mov(RAX, Mem::indexed(R9, R8, 8, 16));
+        concatToAcc();
+        a.mov(R8, Mem::at(RBP, -40));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBP, -40), R8);   // argi++
+        a.mov(R8, Mem::at(RBP, -32));
+        a.addImm(R8, 2);
+        a.mov(Mem::at(RBP, -32), R8);   // i += 2
+        a.jmp(loop);
+
+        a.bind(openLit);
+        // "{{": emit the second '{' (slice j..j+1) and advance past both.
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.mov(RSI, Mem::at(RBP, -56));
+        a.mov(RDX, Mem::at(RBP, -56));
+        a.addImm(RDX, 1);
+        a.call("h_rt_str_slice");
+        concatToAcc();
+        a.mov(R8, Mem::at(RBP, -56));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBP, -32), R8);
+        a.jmp(loop);
+
+        a.bind(closeB);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBP, -56), R8);
+        a.mov(R9, Mem::at(RBP, -24));
+        a.cmp(R8, R9);
+        a.jcc(AE, unmatchedClose);
+        a.mov(R10, Mem::at(RBP, -8));
+        a.ldrb(RAX, Mem::indexed(R10, R8, 1, 0));
+        a.cmpImm(RAX, 125);
+        a.jcc(NE, unmatchedClose);
+        // "}}": emit the second '}'.
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.mov(RSI, Mem::at(RBP, -56));
+        a.mov(RDX, Mem::at(RBP, -56));
+        a.addImm(RDX, 1);
+        a.call("h_rt_str_slice");
+        concatToAcc();
+        a.mov(R8, Mem::at(RBP, -56));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBP, -32), R8);
+        a.jmp(loop);
+
+        a.bind(done);
+        a.mov(R8, Mem::at(RBP, -40));   // argi
+        a.mov(R9, Mem::at(RBP, -16));
+        a.mov(R10, Mem::at(R9, 0));     // args.len
+        a.cmp(R8, R10);
+        a.jcc(NE, tooMany);
+        a.mov(RAX, Mem::at(RBP, -48));
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+
+        auto emitFmtPanic = [&](const std::string& label, const std::string& msg) {
+            a.bind(label);
+            loadStrChars(a, RDI, msg);
+            a.call("h_rt_panic");
+            a.ud2();
+        };
+        emitFmtPanic(notEnough, data.msgFmtNotEnough);
+        emitFmtPanic(tooMany, data.msgFmtTooMany);
+        emitFmtPanic(unmatchedOpen, data.msgFmtUnmatchedOpen);
+        emitFmtPanic(unmatchedClose, data.msgFmtUnmatchedClose);
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_str_trim(RDI=String) -> new String with ASCII whitespace
+    // (0x20 and 0x09..0x0D) removed from both ends.
+    // ------------------------------------------------------------------
+    {
+        a.bind("h_rt_str_trim");
+        std::string l1 = a.newLabel("trim_l1");
+        std::string a1 = a.newLabel("trim_a1");
+        std::string d1 = a.newLabel("trim_d1");
+        std::string l2 = a.newLabel("trim_l2");
+        std::string dec2 = a.newLabel("trim_dec2");
+        std::string d2 = a.newLabel("trim_d2");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        a.mov(Mem::at(RBP, -8), RDI);   // s
+        a.mov(R8, Mem::at(RDI, -8));
+        a.mov(Mem::at(RBP, -16), R8);   // b = len
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(RBP, -24), RAX);  // a = 0
+        a.bind(l1);
+        a.mov(R8, Mem::at(RBP, -24));   // a
+        a.mov(R9, Mem::at(RBP, -16));   // b
+        a.cmp(R8, R9);
+        a.jcc(GE, d1);
+        a.mov(R10, Mem::at(RBP, -8));
+        a.ldrb(RAX, Mem::indexed(R10, R8, 1, 0));
+        a.cmpImm(RAX, 32);
+        a.jcc(E, a1);
+        a.cmpImm(RAX, 9);
+        a.jcc(B, d1);
+        a.cmpImm(RAX, 13);
+        a.jcc(A, d1);
+        a.bind(a1);
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBP, -24), R8);
+        a.jmp(l1);
+        a.bind(d1);
+        a.bind(l2);
+        a.mov(R8, Mem::at(RBP, -16));   // b
+        a.mov(R9, Mem::at(RBP, -24));   // a
+        a.cmp(R8, R9);
+        a.jcc(LE, d2);
+        a.mov(R10, Mem::at(RBP, -8));
+        a.mov(R11, R8);
+        a.subImm(R11, 1);
+        a.ldrb(RAX, Mem::indexed(R10, R11, 1, 0));
+        a.cmpImm(RAX, 32);
+        a.jcc(E, dec2);
+        a.cmpImm(RAX, 9);
+        a.jcc(B, d2);
+        a.cmpImm(RAX, 13);
+        a.jcc(A, d2);
+        a.bind(dec2);
+        a.subImm(R8, 1);
+        a.mov(Mem::at(RBP, -16), R8);
+        a.jmp(l2);
+        a.bind(d2);
+        a.mov(R8, Mem::at(RBP, -16));
+        a.mov(R9, Mem::at(RBP, -24));
+        a.sub(R8, R9);                  // new length = b - a
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.add(RDI, R9);                 // src = s + a
+        a.mov(RSI, R8);
+        a.call("h_rt_str_from_buf");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_str_to_upper / h_rt_str_to_lower(RDI=String) -> new String with
+    // ASCII a-z / A-Z case folded (matches the ARM64 runtime).
+    // ------------------------------------------------------------------
+    for (int upper = 1; upper >= 0; --upper) {
+        std::string loop = a.newLabel(upper ? "up_loop" : "lo_loop");
+        std::string skip = a.newLabel(upper ? "up_skip" : "lo_skip");
+        std::string done = a.newLabel(upper ? "up_done" : "lo_done");
+        a.bind(upper ? "h_rt_str_to_upper" : "h_rt_str_to_lower");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        a.mov(Mem::at(RBP, -8), RDI);   // s
+        a.mov(R8, Mem::at(RDI, -8));
+        a.mov(Mem::at(RBP, -16), R8);   // len
+        a.mov(RSI, R8);
+        a.call("h_rt_str_from_buf");    // RDI = s still
+        a.mov(Mem::at(RBP, -24), RAX);  // dst
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(RBP, -32), RAX);  // i = 0
+        a.bind(loop);
+        a.mov(R8, Mem::at(RBP, -32));   // i
+        a.mov(R9, Mem::at(RBP, -16));   // len
+        a.cmp(R8, R9);
+        a.jcc(AE, done);
+        a.mov(R10, Mem::at(RBP, -24));
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        if (upper) {
+            a.cmpImm(RAX, 97);
+            a.jcc(B, skip);
+            a.cmpImm(RAX, 122);
+            a.jcc(A, skip);
+            a.subImm(RAX, 32);
+        } else {
+            a.cmpImm(RAX, 65);
+            a.jcc(B, skip);
+            a.cmpImm(RAX, 90);
+            a.jcc(A, skip);
+            a.addImm(RAX, 32);
+        }
+        a.bind(skip);
+        a.strb(RAX, Mem::at(R10, 0));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBP, -32), R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.mov(RAX, Mem::at(RBP, -24));
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_str_contains(RDI=s, RSI=sub) -> 0/1 (byte substring; empty sub
+    // is always contained). Leaf.
+    // ------------------------------------------------------------------
+    {
+        a.bind("h_rt_str_contains");
+        std::string outer = a.newLabel("sc_outer");
+        std::string inner = a.newLabel("sc_inner");
+        std::string nextI = a.newLabel("sc_nexti");
+        std::string found = a.newLabel("sc_found");
+        std::string notFound = a.newLabel("sc_notfound");
+        a.mov(RDX, Mem::at(RDI, -8));   // slen
+        a.mov(RCX, Mem::at(RSI, -8));   // sublen
+        a.test(RCX, RCX);
+        a.jcc(E, found);
+        a.cmp(RCX, RDX);
+        a.jcc(A, notFound);             // sublen > slen
+        a.mov(R8, RDX);
+        a.sub(R8, RCX);                 // limit = slen - sublen
+        a.movImm(R9, 0);                // i
+        a.bind(outer);
+        a.cmp(R9, R8);
+        a.jcc(A, notFound);
+        a.movImm(R10, 0);               // j
+        a.bind(inner);
+        a.cmp(R10, RCX);
+        a.jcc(AE, found);
+        a.mov(R11, R9);
+        a.add(R11, R10);
+        a.ldrb(RAX, Mem::indexed(RDI, R11, 1, 0));
+        a.ldrb(R11, Mem::indexed(RSI, R10, 1, 0));
+        a.cmp(RAX, R11);
+        a.jcc(NE, nextI);
+        a.addImm(R10, 1);
+        a.jmp(inner);
+        a.bind(nextI);
+        a.addImm(R9, 1);
+        a.jmp(outer);
+        a.bind(found);
+        a.movImm(RAX, 1);
+        a.ret();
+        a.bind(notFound);
+        a.movImm(RAX, 0);
+        a.ret();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_str_starts_with / h_rt_str_ends_with(RDI=s, RSI=affix) -> 0/1.
+    // Leaf helpers (byte prefix/suffix).
+    // ------------------------------------------------------------------
+    {
+        a.bind("h_rt_str_starts_with");
+        std::string l1 = a.newLabel("sw_loop");
+        std::string t1 = a.newLabel("sw_true");
+        std::string f1 = a.newLabel("sw_false");
+        a.mov(RDX, Mem::at(RDI, -8));   // slen
+        a.mov(RCX, Mem::at(RSI, -8));   // plen
+        a.cmp(RCX, RDX);
+        a.jcc(A, f1);
+        a.movImm(R8, 0);
+        a.bind(l1);
+        a.cmp(R8, RCX);
+        a.jcc(AE, t1);
+        a.ldrb(RAX, Mem::indexed(RDI, R8, 1, 0));
+        a.ldrb(R9, Mem::indexed(RSI, R8, 1, 0));
+        a.cmp(RAX, R9);
+        a.jcc(NE, f1);
+        a.addImm(R8, 1);
+        a.jmp(l1);
+        a.bind(t1);
+        a.movImm(RAX, 1);
+        a.ret();
+        a.bind(f1);
+        a.movImm(RAX, 0);
+        a.ret();
+    }
+    {
+        a.bind("h_rt_str_ends_with");
+        std::string l2 = a.newLabel("ew_loop");
+        std::string t2 = a.newLabel("ew_true");
+        std::string f2 = a.newLabel("ew_false");
+        a.mov(RDX, Mem::at(RDI, -8));   // slen
+        a.mov(RCX, Mem::at(RSI, -8));   // suflen
+        a.cmp(RDX, RCX);
+        a.jcc(B, f2);                   // slen < suflen
+        a.mov(R10, RDX);
+        a.sub(R10, RCX);                // offset = slen - suflen
+        a.movImm(R8, 0);                // i
+        a.bind(l2);
+        a.cmp(R8, RCX);
+        a.jcc(AE, t2);
+        a.mov(R9, R10);
+        a.add(R9, R8);
+        a.ldrb(RAX, Mem::indexed(RDI, R9, 1, 0));
+        a.ldrb(R9, Mem::indexed(RSI, R8, 1, 0));
+        a.cmp(RAX, R9);
+        a.jcc(NE, f2);
+        a.addImm(R8, 1);
+        a.jmp(l2);
+        a.bind(t2);
+        a.movImm(RAX, 1);
+        a.ret();
+        a.bind(f2);
+        a.movImm(RAX, 0);
+        a.ret();
+    }
 }
 
 void emitX64Start(Asm& a) {
     a.bind("_start");
-    // Linux x86-64 process entry: RSP is 16-byte aligned and points at argc;
-    // no arguments are passed to main in the MVP. Normalise RSP and call the
-    // generated main; its RAX result (0 for Unit) becomes the exit status.
+    // Linux x86-64 process entry: [RSP] = argc, RSP+8 = argv. Capture them in
+    // globals for args() before normalising RSP; the ELF ABI guarantees RSP is
+    // 16-byte aligned at entry, and `and rsp, -16` preserves that alignment.
+    a.mov(R8, Mem::at(RSP, 0));
+    a.lea(R9, Mem::at(RSP, 8));
+    a.movSymbolStore("h_argc", R8);
+    a.movSymbolStore("h_argv", R9);
     a.andImm(RSP, -16);
     a.call("h_main");
     a.mov(RDI, RAX);

@@ -150,3 +150,40 @@
 - ARM64 回归（合并 match-guards + phase2 后）：`python3 tests/run_tests.py` **316 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **196/196**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
 - ASan/UBSan：阶段二夹具在临时 sanitizer 编译器下 **73/73 通过**（无报告）；合并 guard/or-pattern 与最终验证的 `tests/run_sanitizers.sh` 将包含 x64 75 项并记录在 docs/STABILITY.md。
 - 交叉验证局限同阶段一：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成，未在真实 x86-64 主机本地执行。
+
+## 10. 阶段三 a 实施状态：迭代、字符串索引、`args()` 与动态格式化（0.5.0-dev）
+
+> 本节记录阶段三 a 的增量；`src/x64.*`（编码器/ELF 生成器）与 ARM64 后端未改动。§9.4 中 `for` over 数组/字符串、String 索引、`args()`、动态格式串、`eprintln` 与部分 String 方法已由本节支持；其余不支持项不变。
+
+### 10.1 运行时新增
+
+- `_start` 在规范化 RSP 前从初始栈读取 `[RSP]=argc`、`RSP+8=argv` 存入全局 `h_argc`/`h_argv`。
+- `src/x64_runtime.*` 新增固定标签（均遵守 §3 调用约定，保持 RBX/RBP/R12-R15，调用前 RSP 16 字节对齐）：
+  - `h_rt_print_err_str(RDI=String)`：写 stderr（fd=2，经 `h_rt_write`）。
+  - `h_rt_cstr_to_str(RDI=NUL 结尾字节)`：新 String（尾调用 `h_rt_str_from_buf`）。
+  - `h_rt_build_args()`：由 `h_argc`/`h_argv` 构造 `Array<String>`（含 `argv[0]`）。
+  - `h_rt_format_args(RDI=fmt String, RSI=Array<String>)`：运行期 `{}`/`{{`/`}}` 解析器；与 ARM64 相同的 "not enough arguments for format string" / "too many arguments for format string" / "invalid format string: unmatched '{'" / "invalid format string: unmatched '}'" panic。
+  - `h_rt_str_trim`、`h_rt_str_to_upper`/`h_rt_str_to_lower`（ASCII 大小写）、`h_rt_str_contains`/`h_rt_str_starts_with`/`h_rt_str_ends_with`。
+- 新增数据文案：`string index out of bounds` 及上述 4 条格式串 panic 文案。
+
+### 10.2 语言覆盖（阶段三 a）
+
+- **`for x in arr`**：数组表达式只求值一次；每次迭代从数组头重读长度（sema 已禁止修改被迭代根变量）并读取 8 字节元素槽（Float 原始位模式 / 聚合指针），支持空数组、`break`/`continue`、嵌套循环、循环变量遮蔽、元素为 String/Struct/Enum/Option/Array/Float 的数组；元素变量为只读视图，x64 在 `let`/赋值/实参/返回/结构体字段/数组元素等所有拥有值位置深克隆，保持 H 值语义（如 `var copy = row; copy.push(9)` 不影响被迭代数组元素）。**`for c in str`**：表达式只求值一次并在循环开始时快照长度；每次迭代分配 9 字节（8 字节长度头 + 1 字节）并产出长度为 1 的 String（UTF-8 字节语义）。range `for i in a..b`/`a..=b` 路径未改动。sema 的“不可在迭代期间修改被迭代根变量”诊断保持不变（`tests/native_probes/compile_fail/for_iter_modify_root.hy` 两目标同样拒绝）。
+- **String 索引 `s[i]`**：按字节索引，返回新分配的 1 字节 String；`i < 0` 或 `i >= len` 运行期 `panic: string index out of bounds`（exit 101，与 ARM64 相同）；对 String 索引赋值仍由 sema 拒绝。
+- **`args()`**：返回 `Array<String>`，内容为 `argv[0..argc-1]`（`argv[0]` 为被执行的程序路径/名称）。支持无参数（len=1）、多个参数（含空串与含空格参数），以及 `hydrogen run ... -- a b` 经 qemu/本机转发参数。
+- **动态格式串与 `eprintln`**：`print`/`println`/`eprintln`/`format` 的首参数为任意 String 表达式（非字面量）且参数 >=2 时，先求值格式串，再从左到右求值并转换每个参数（Int/Bool/String/Unit），构造 `Array<String>` 后调用 `h_rt_format_args`；与 ARM64 一致的 `{{`/`}}` 转义、`{}` 替换、参数数量不匹配及未配对花括号 panic。单参数 `print`/`println`/`eprintln` 直接输出值本身（即使该 String 含花括号，不解析占位符）；`format(fmt)` 单参数直接返回该 String；`eprintln` 始终追加换行并写 fd 2；零参数 `println()`/`eprintln()` 只写换行。字面量格式路径保持原有编译期校验与求值顺序。Float 与聚合类型格式化（含作为动态格式参数）仍报清晰 `NativeUnsupported`。
+- **String 核心方法**：新增 `trim()`（ASCII 0x20/0x09–0x0D 两端裁剪）、`contains(sub)`（字节子串，空子串为 true）、`starts_with`/`ends_with`、`to_upper()`/`to_lower()`（ASCII）；输出与 ARM64 逐字节一致。仍不支持：`split`/`chars`/`replace`/`repeat`/`parse_int`/`parse_float`（清晰 `String method '...' is not supported by the x64 backend yet`）。
+
+### 10.3 仍不支持（清晰 `NativeUnsupported`，`x64 backend: ...` 且不写半成品二进制）
+
+- 与阶段二相同：结构体/枚举/trait 方法、静态方法、结构体函数字段、闭包/函数值、`Option.map`/`and_then`/`map_err`、Map/Json、IO/时间/进程/网络/线程、FFI/`extern "C"`、`test` 模式、泛型函数/方法、const、Float 格式化、聚合格式化、范围模式、结构体模式。
+- 本阶段新增路径的限制：上述未实现的 String 方法；Float 与聚合类型的动态格式参数仍为编译期清晰 `NativeUnsupported`；非数组/字符串可迭代对象由 sema 拒绝。
+
+### 10.4 验证
+
+- `make -j4`：成功，`-Wall -Wextra` 无警告。
+- `python3 tests/x64/run_x64_tests.py`：**86 passed, 0 failed**（55 个正向/panic 夹具 + 14 个不支持负例 + 17 项 CLI/ELF 检查）。新增正向/panic 夹具：`for_loops`、`string_index`、`dynamic_format`、`eprintln`、`args`、`panic_string_oob`、`panic_string_oob_neg`、`panic_fmt_not_enough`、`panic_fmt_too_many`、`panic_fmt_unmatched_open`、`panic_fmt_unmatched_close`（期望输出/退出码/stderr 均由 ARM64 `./build/hydrogen run` 生成并核对）；移除已支持的负例 `for_array`/`string_index`/`args`/`dynamic_format`/`trim`，新增负例 `string_split`、`dynamic_format_float`、`dynamic_format_struct`。CLI 新增 `cli/args-with-arguments`（经 qemu/本机传入 `alpha`、`beta gamma`、空串 3 个参数）与 `cli/run-with-program-args`（`run --target=x86_64-linux -- alpha "beta gamma"`，交叉主机经 `$HYDROGEN_QEMU`）。另对 32 组动态格式边界输入及 String 方法边界输入做了与 ARM64 的逐字节差分，全部一致。
+- 全量语言用例审计（`tests/run` + `tests/native` + `tests/native_probes` 共 135 个 `.hy` 以 `--target=x86_64-linux` 构建并在 qemu 下运行）：**41 个编译成功，41/41 与 golden stdout/exit/stderr 一致**（阶段二为 34 个；新增 `tests/native/args`、`native_probes/eprintln_basic`、`format_nonliteral`、`string_iteration`、`loop_closed_form`、`match_exhaustive`、`tests/run/match_or_patterns`，均因数组 `for`、`args()`、动态格式串或 `eprintln` 而解锁）；94 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**。
+- ARM64 回归：`python3 tests/run_tests.py` **316 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **196/196**（仅时间戳/哈希/耗时变化，报告已还原）；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
+- ASan/UBSan：`bash tests/run_sanitizers.sh` 通过（sanitizer 编译器下 x64 86/86，无 ASan/UBSan 报告）。
+- 交叉验证局限同阶段一/二：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成；x86-64 主机本地执行路径已实现，但本环境无 x86-64 主机，未实机运行。

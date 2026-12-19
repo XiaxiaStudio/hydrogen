@@ -29,7 +29,9 @@ The runner also exercises the CLI surface: --target aliases and rejection of
 unknown targets, the host-appropriate default target, `check --target`,
 the clear x64 `test`-mode error, and `run` either executing directly or
 through $HYDROGEN_QEMU (with a clear error when the emulator is absent on a
-non-x86-64 host).
+non-x86-64 host).  Process arguments are covered too: `args()` is checked
+with real argv values (including empty and space-containing arguments), and
+`run --target=x86_64-linux -- a b` is verified to forward program arguments.
 
 qemu discovery order: $QEMU_X86_64, /tmp/x64tools/qstatic/usr/bin/
 qemu-x86_64-static, qemu-x86_64-static on PATH, qemu-x86_64 on PATH.  On an
@@ -257,6 +259,14 @@ def diff_text(expected: str, actual: str) -> str:
     return "\n".join(lines[:12])
 
 
+def args_prog_output(argv: list[str]) -> str:
+    """Expected stdout of tests/x64/args.hy when invoked with `argv`."""
+    lines = [f"len={len(argv) + 1}", "has_prog=true", f"rest={len(argv)}"]
+    for i, a in enumerate(argv, start=1):
+        lines.append(f"arg[{i}]=[{a}]")
+    return "\n".join(lines) + "\n"
+
+
 def test_positive(
     res: Results, tmp: pathlib.Path, qemu: Optional[str]
 ) -> None:
@@ -478,6 +488,44 @@ def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
                 p.returncode != 0 and "no-such-qemu" in p.stderr,
                 f"exit={p.returncode} stderr={p.stderr!r}",
             )
+
+    # --- args(): real process arguments reach the x64 binary ---
+    args_hy = X64_DIR / "args.hy"
+    args_bin = tmp / "args.bin"
+    p = run_cmd(
+        [str(HYDROGEN), "build", str(args_hy), f"--target={TARGET}", "-o", str(args_bin)],
+        cwd=tmp,
+        env=env,
+    )
+    if p.returncode != 0 or not args_bin.exists():
+        res.check("cli/args-with-arguments", False, f"build failed (exit {p.returncode}): {p.stderr}")
+    else:
+        argv = ["alpha", "beta gamma", ""]
+        cmd = ([qemu] if qemu else []) + [str(args_bin)] + argv
+        proc = run_cmd(cmd, cwd=tmp, env=minimal_env(), timeout=30)
+        expected_args = args_prog_output(argv)
+        res.check(
+            "cli/args-with-arguments",
+            proc.returncode == 0 and proc.stdout == expected_args and proc.stderr == "",
+            f"exit={proc.returncode} stdout={proc.stdout!r} expected={expected_args!r} "
+            f"stderr={proc.stderr!r}",
+        )
+
+    # --- run ... -- a b forwards program arguments (via qemu on cross hosts) ---
+    run_argv = ["alpha", "beta gamma"]
+    expected_run = args_prog_output(run_argv)
+    run_env = minimal_env() if on_x86_host else minimal_env({"HYDROGEN_QEMU": qemu or ""})
+    p = run_cmd(
+        [str(HYDROGEN), "run", str(args_hy), f"--target={TARGET}", "--", *run_argv],
+        cwd=tmp,
+        env=run_env,
+        timeout=30,
+    )
+    res.check(
+        "cli/run-with-program-args",
+        p.returncode == 0 and p.stdout == expected_run and p.stderr == "",
+        f"exit={p.returncode} stdout={p.stdout!r} expected={expected_run!r} stderr={p.stderr!r}",
+    )
 
 
 def main(argv: list[str]) -> int:

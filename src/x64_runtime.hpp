@@ -36,6 +36,11 @@ struct X64RuntimeData {
     std::string msgUnwrapNone;     // "unwrap() called on None"
     std::string msgUnwrapErr;      // "unwrap() called on Err"
     std::string msgUnwrapErrOnOk;  // "unwrap_err() called on Ok"
+    std::string msgStrOob;         // "string index out of bounds"
+    std::string msgFmtNotEnough;   // "not enough arguments for format string"
+    std::string msgFmtTooMany;     // "too many arguments for format string"
+    std::string msgFmtUnmatchedOpen;   // "invalid format string: unmatched '{'"
+    std::string msgFmtUnmatchedClose;  // "invalid format string: unmatched '}'"
 };
 
 // Emit the runtime helpers and their static data/globals. Emits labels:
@@ -45,6 +50,18 @@ struct X64RuntimeData {
 //   h_rt_str_concat, h_rt_str_slice, h_rt_arr_new, h_rt_arr_push,
 // plus the internal helpers h_rt_str_from_buf, h_rt_arr_filled,
 // h_rt_arr_clone and h_rt_str_parse_int (RAX=value, RDX=0 ok / 1 invalid).
+//
+// Phase 3a additions:
+//   h_rt_print_err_str(RDI=String)  write to stderr (fd=2), RAX = h_rt_write result
+//   h_rt_cstr_to_str(RDI=NUL-terminated bytes) -> new String
+//   h_rt_build_args() -> Array<String> (argv[0..argc-1] captured at _start)
+//   h_rt_format_args(RDI=fmt String, RSI=Array<String>) -> formatted String
+//       (runtime {} / {{ / }} parser; panics like ARM64 on malformed format
+//        strings and argument-count mismatches)
+//   h_rt_str_trim / h_rt_str_to_upper / h_rt_str_to_lower (RDI=String -> String)
+//   h_rt_str_contains / h_rt_str_starts_with / h_rt_str_ends_with
+//       (RDI=String, RSI=String -> 0/1)
+// `_start` stores argc/argv in the globals h_argc/h_argv before aligning RSP.
 //
 // Value aggregates (Struct/Enum/Array of aggregates) additionally use
 // per-concrete-type clone/equality helpers emitted by x64_codegen (labels
