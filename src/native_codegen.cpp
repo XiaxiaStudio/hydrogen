@@ -613,6 +613,44 @@ const NativeCodegen::VarLoc* NativeCodegen::lookupVar(const std::string& name) c
     return nullptr;
 }
 
+void NativeCodegen::loadCallerStackArgBits(int dstReg, size_t paramIndex, size_t paramCount) {
+    // The caller stages all n arguments in 16-byte slots in declaration order
+    // (left-to-right evaluation, SP decremented per argument), so argument i
+    // is at [entry SP + 16*(n-1-i)]. The callee's frame pointer is entry
+    // SP - 16 (stp x29, x30, [sp, #-16]!), hence the +16 below.
+    uint32_t off = static_cast<uint32_t>(16 + 16 * (paramCount - 1 - paramIndex));
+    if (off <= 32760) {
+        asm_.ldr(dstReg, X29, off);
+    } else {
+        int scratch = (dstReg == X16) ? X17 : X16;
+        asm_.movImm(scratch, off);
+        asm_.add(scratch, X29, scratch);
+        asm_.ldr(dstReg, scratch, 0);
+    }
+}
+
+void NativeCodegen::storeParamFromCall(const TypePtr& pt, int slot, size_t paramIndex,
+                                       size_t paramCount, int& xi, int& di) {
+    if (isFloatT(pt)) {
+        if (di < 8) {
+            asm_.fmovXD(X16, D0 + di);
+            stLocal(X16, slot);
+        } else {
+            loadCallerStackArgBits(X16, paramIndex, paramCount);
+            stLocal(X16, slot);
+        }
+        ++di;
+    } else {
+        if (xi < 8) {
+            stLocal(X0 + xi, slot);
+        } else {
+            loadCallerStackArgBits(X16, paramIndex, paramCount);
+            stLocal(X16, slot);
+        }
+        ++xi;
+    }
+}
+
 void NativeCodegen::stLocal(int reg, int slot) {
     auto it = slotReg_.find(slot);
     if (it != slotReg_.end()) {
@@ -1843,22 +1881,7 @@ size_t NativeCodegen::emitPrologueAndParams(const std::vector<std::string>& para
             requireConcrete(pt, SourceLoc{}, "parameter '" + paramNames[i] + "'");
             int slot = allocSlot();
             declareLocal(paramNames[i], slot, pt);
-            if (isFloatT(pt)) {
-                if (di >= 8) {
-                    unsupported(SourceLoc{}, "more than 8 Float parameters are not supported by the native "
-                                             "backend yet");
-                }
-                asm_.fmovXD(X16, D0 + di);
-                stLocal(X16, slot);
-                ++di;
-            } else {
-                if (xi >= 8) {
-                    unsupported(SourceLoc{}, "more than 8 integer/pointer parameters are not supported "
-                                             "by the native backend yet");
-                }
-                stLocal(X0 + xi, slot);
-                ++xi;
-            }
+            storeParamFromCall(pt, slot, i, paramNames.size(), xi, di);
         }
         return frameAt;
     }
@@ -1872,22 +1895,7 @@ size_t NativeCodegen::emitPrologueAndParams(const std::vector<std::string>& para
         requireConcrete(pt, SourceLoc{}, "parameter '" + paramNames[i] + "'");
         int slot = allocSlot();
         declareLocal(paramNames[i], slot, pt);
-        if (isFloatT(pt)) {
-            if (di >= 8) {
-                unsupported(SourceLoc{}, "more than 8 Float parameters are not supported by the native "
-                                         "backend yet");
-            }
-            asm_.fmovXD(X16, D0 + di);
-            stLocal(X16, slot);
-            ++di;
-        } else {
-            if (xi >= 8) {
-                unsupported(SourceLoc{}, "more than 8 integer/pointer parameters are not supported "
-                                         "by the native backend yet");
-            }
-            stLocal(X0 + xi, slot);
-            ++xi;
-        }
+        storeParamFromCall(pt, slot, i, paramNames.size(), xi, di);
     }
     return frameAt;
 }
@@ -1945,7 +1953,10 @@ void NativeCodegen::emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArg
     // removes prologue/epilogue and callee-saved spills from the base-case
     // calls (e.g. fib/factorial) while keeping the general path unchanged.
     bool shrinkWrapped = false;
-    bool allIntBoolParams = !ptypes.empty();
+    // The shrink-wrap fast path reads parameters straight from x0..x7 and
+    // assumes parameter i lives in Xi, so it only applies when every
+    // parameter is register-passed (at most 8 integer-category parameters).
+    bool allIntBoolParams = !ptypes.empty() && ptypes.size() <= 8;
     for (auto& pt : ptypes) {
         TypePtr c = concrete(pt);
         if (!c || !(c->kind == TypeKind::Int || c->kind == TypeKind::Bool)) {
@@ -2331,16 +2342,7 @@ void NativeCodegen::emitLambdaBody(const ExprPtr& lambda,
         requireConcrete(pt, lambda->loc, "lambda parameter");
         int slot = allocSlot();
         declareLocal(lambda->lambda_params[i].name, slot, pt);
-        if (isFloatT(pt)) {
-            if (di >= 8) unsupported(lambda->loc, "more than 8 Float lambda parameters are not supported");
-            asm_.fmovXD(X16, D0 + di);
-            stLocal(X16, slot);
-            ++di;
-        } else {
-            if (xi >= 8) unsupported(lambda->loc, "more than 8 lambda parameters are not supported");
-            stLocal(X0 + xi, slot);
-            ++xi;
-        }
+        storeParamFromCall(pt, slot, i, paramTypes.size(), xi, di);
     }
     if (lambda->lambda_is_block) {
         evalBlock(lambda->block);
@@ -4428,23 +4430,18 @@ void NativeCodegen::emitArgSetup(const std::vector<TypePtr>& paramTypes,
     if (args.size() != paramTypes.size()) {
         unsupported(args.empty() ? SourceLoc{} : args[0]->loc, "argument count mismatch");
     }
-    int xi = 0, di = 0;
     std::vector<TypePtr> ptypes;
+    ptypes.reserve(paramTypes.size());
     for (auto& ptIn : paramTypes) {
         TypePtr pt = concrete(ptIn);
-        if (!pt) continue;
-        if (pt->kind == TypeKind::Float) ++di;
-        else ++xi;
         ptypes.push_back(pt);
     }
-    if (xi > 8 || di > 8) {
-        unsupported(args.empty() ? SourceLoc{} : args[0]->loc,
-                    "calls with more than 8 integer/pointer or 8 Float arguments are not "
-                    "supported by the native backend yet");
-    }
-    // Match the reference C++ backend (g++ on AArch64, verified empirically):
-    // call arguments are evaluated left-to-right. Earlier arguments end up
-    // deepest on the stack, so argument i lives at [SP + 16*(n-1-i)].
+    // H calling convention: arguments are evaluated left-to-right and every
+    // argument is staged in a 16-byte slot on the caller's stack, with earlier
+    // arguments deeper, so argument i of n lives at [SP + 16*(n-1-i)]. The
+    // first 8 of each category are then loaded into registers by loadCallRegs;
+    // any excess arguments stay in their staging slots for the callee to read
+    // relative to x29 (see loadCallerStackArgBits).
     for (size_t i = 0; i < args.size(); ++i) {
         TypePtr pt = i < ptypes.size() ? ptypes[i] : concrete(paramTypes[i]);
         if (pt && (pt->kind == TypeKind::Json || pt->kind == TypeKind::Channel ||
@@ -4472,11 +4469,18 @@ void NativeCodegen::loadCallRegs(const std::vector<TypePtr>& paramTypes) {
         TypePtr pt = concrete(paramTypes[i]);
         size_t off = 16 * (n - 1 - i);
         if (pt && pt->kind == TypeKind::Float) {
-            asm_.ldr(X16, SP, static_cast<uint32_t>(off));
-            asm_.fmovDX(D0 + rdi, X16);
+            // Arguments beyond the 8th Float stay on the stack for the callee.
+            if (rdi < 8) {
+                asm_.ldr(X16, SP, static_cast<uint32_t>(off));
+                asm_.fmovDX(D0 + rdi, X16);
+            }
             ++rdi;
         } else {
-            asm_.ldr(X0 + ri, SP, static_cast<uint32_t>(off));
+            // Arguments beyond the 8th integer/pointer stay on the stack for
+            // the callee.
+            if (ri < 8) {
+                asm_.ldr(X0 + ri, SP, static_cast<uint32_t>(off));
+            }
             ++ri;
         }
     }
@@ -4788,9 +4792,10 @@ void NativeCodegen::emitCallWithReceiver(const std::string& label,
     if (paramTypes.empty() || args.size() + 1 != paramTypes.size()) {
         unsupported(recv ? recv->loc : SourceLoc{}, "internal error: method call argument mismatch");
     }
-    // Reference order (g++ on AArch64): receiver first, then arguments
-    // left-to-right. Evaluate into frame slots, then push in reverse so the
-    // stack holds param 0 at SP+0 and param j at SP+16*j.
+    // Receiver first, then arguments left-to-right. Evaluate into frame slots,
+    // then stage receiver + arguments in declaration order (receiver first) so
+    // the stack layout matches the unified H convention: param j of n sits at
+    // [SP + 16*(n-1-j)]. Excess parameters remain staged for the callee.
     TypePtr selfT = concrete(paramTypes[0]);
     int recvSlot = allocSlot();
     evalExpr(recv);
@@ -4817,25 +4822,13 @@ void NativeCodegen::emitCallWithReceiver(const std::string& label,
         }
         argSlots.push_back(slot);
     }
-    for (size_t k = args.size(); k-- > 0;) {
+    ldLocal(X0, recvSlot);
+    pushX(X0);
+    for (size_t k = 0; k < args.size(); ++k) {
         ldLocal(X0, argSlots[k]);
         pushX(X0);
     }
-    ldLocal(X0, recvSlot);
-    pushX(X0);
-    int ri = 0, rdi = 0;
-    for (size_t j = 0; j < paramTypes.size(); ++j) {
-        TypePtr pt = concrete(paramTypes[j]);
-        size_t off = 16 * j;
-        if (pt && pt->kind == TypeKind::Float) {
-            asm_.ldr(X16, SP, static_cast<uint32_t>(off));
-            asm_.fmovDX(D0 + rdi, X16);
-            ++rdi;
-        } else {
-            asm_.ldr(X0 + ri, SP, static_cast<uint32_t>(off));
-            ++ri;
-        }
-    }
+    loadCallRegs(paramTypes);
     asm_.bl(label);
     asm_.addi(SP, SP, static_cast<uint32_t>(16 * paramTypes.size()));
 }

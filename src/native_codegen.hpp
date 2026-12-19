@@ -46,12 +46,22 @@ struct NativeUnsupported : std::runtime_error {
 //             pointer (closure pointer + 8) for the hidden environment.
 //   Unit:     x0 = 0
 //
-// Calling convention (all generated functions, closures, and helpers):
-//   non-Float arguments in x0..x7, Float arguments in d0..d7 (in declaration
-//   order per category); return value in x0, or d0 for Float. Generated code
+// Calling convention (H-to-H calls: functions, methods, closures, lambdas):
+//   the first 8 non-Float arguments are passed in x0..x7 and the first 8
+//   Float arguments in d0..d7 (in declaration order per category); return
+//   value in x0, or d0 for Float. Any argument beyond the 8th of its category
+//   is passed on the caller's stack: the caller evaluates all arguments
+//   left-to-right and stages every argument in a 16-byte slot, so argument i
+//   of n sits at [caller SP + 16*(n-1-i)] (parameter index includes `self` for
+//   methods). The callee saves x29/x30 with `stp x29, x30, [sp, #-16]!`,
+//   sets x29 = sp, then reads excess arguments at
+//   [x29 + 16 + 16*(n-1-i)] (i.e. [entry SP + 16*(n-1-i)]). The caller
+//   releases the whole staging area after the call returns. Generated code
 //   may clobber x0-x18 and x30 (saved via the standard frame) and uses SP
 //   within its frame; x19-x28 are never touched by generated code, so they
-//   stay preserved for callers/runtime helpers.
+//   stay preserved for callers/runtime helpers. Closure calls additionally
+//   pass x8 = closure environment pointer. C `extern "C"` calls keep the C
+//   ABI and its own (register-only) argument limit.
 //
 // Ownership / value semantics:
 //   Heap aggregates (Array, Struct, Enum, Map) are copied on binding,
@@ -316,6 +326,13 @@ private:
                          const TypePtr& fnType);
     void emitArgSetup(const std::vector<TypePtr>& paramTypes, const std::vector<ExprPtr>& args);
     void loadCallRegs(const std::vector<TypePtr>& paramTypes);
+    // Callee-side helpers for the stack-passed excess arguments described in
+    // the calling-convention comment: `storeParamFromCall` stores parameter
+    // `paramIndex` of `paramCount` from its argument register or from the
+    // caller's staging slot into a local frame slot.
+    void loadCallerStackArgBits(int dstReg, size_t paramIndex, size_t paramCount);
+    void storeParamFromCall(const TypePtr& pt, int slot, size_t paramIndex, size_t paramCount,
+                            int& xi, int& di);
     void emitCallLabel(const std::string& label, const std::vector<TypePtr>& paramTypes,
                        const std::vector<ExprPtr>& args);
     // FFI (extern "C"): registers the import (ABI table/overrides + PLT label),
