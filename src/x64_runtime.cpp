@@ -60,6 +60,10 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
     data.msgShiftRange = a.addString("shift count out of range (expected 0..63)");
     data.msgNonFiniteFloat = a.addString("cannot convert non-finite Float to Int");
     data.msgFloatRange = a.addString("Float value is out of Int range");
+    data.msgNonExhaustive = a.addString("non-exhaustive match");
+    data.msgUnwrapNone = a.addString("unwrap() called on None");
+    data.msgUnwrapErr = a.addString("unwrap() called on Err");
+    data.msgUnwrapErrOnOk = a.addString("unwrap_err() called on Ok");
     a.addGlobal("h_heap_ptr", 0);
     a.addGlobal("h_heap_end", 0);
 

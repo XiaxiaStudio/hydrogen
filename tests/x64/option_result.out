@@ -1,0 +1,19 @@
+true false false
+true false
+4 99 4
+4 6
+true false true
+true false false true
+8 77 8
+8 bad
+true true false
+false false
+true true true
+true 7 true
+opt payload len 2
+after unwrap 2 3
+3 true
+5 4 5
+err payload 2 3
+6 7 true
+0

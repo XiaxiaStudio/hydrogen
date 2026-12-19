@@ -1,5 +1,6 @@
 #include "x64_codegen.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -121,7 +122,23 @@ struct X64Codegen::Impl {
     std::string retLabel_;
     int slots_ = 0;
 
+    // Per-concrete-type helper functions emitted after the user functions.
+    // Clone helpers: RDI = value -> RAX = deep copy. Equality helpers:
+    // RDI = a, RSI = b -> RAX = 0/1. Labels are generated in a private
+    // namespace ("h_clone_T<n>" / "h_eq_T<n>") so they cannot collide with
+    // user function labels ("h_fn_*") or runtime labels ("h_rt_*").
+    std::unordered_map<std::string, std::string> cloneLabels_;
+    std::unordered_map<std::string, std::string> eqLabels_;
+    std::vector<std::pair<std::string, TypePtr>> cloneQueue_;
+    std::vector<std::pair<std::string, TypePtr>> eqQueue_;
+    int nextHelperId_ = 0;
+
     struct VarLoc {
+        int slot = -1;
+        TypePtr type;
+    };
+    struct PatternBinding {
+        std::string name;
         int slot = -1;
         TypePtr type;
     };
@@ -157,12 +174,17 @@ struct X64Codegen::Impl {
         return c && (c->kind == TypeKind::Int || c->kind == TypeKind::Bool);
     }
 
-    // MVP values: Int, Float, Bool, String, Unit, and Arrays of those (nested
-    // arrays are representable with the uniform 8-byte element slot layout).
-    void requireValueType(const TypePtr& tIn, const SourceLoc& loc,
-                          const std::string& what) const {
+    // Value types supported by the x64 backend: Int, Float, Bool, String,
+    // Unit, Never, Struct (of value types), Enum (of value payloads, including
+    // Option/Result) and Array of value types. Generic type parameters must
+    // have been substituted with concrete arguments by sema.
+    void checkValueType(const TypePtr& tIn, const SourceLoc& loc,
+                        const std::string& what, int depth) const {
         TypePtr t = concrete(tIn);
         if (!t) return;
+        if (depth > 128) {
+            unsupported(loc, what + ": type is nested too deeply for the x64 backend");
+        }
         switch (t->kind) {
             case TypeKind::Int:
             case TypeKind::Float:
@@ -175,20 +197,41 @@ struct X64Codegen::Impl {
                 if (t->args.empty()) {
                     unsupported(loc, what + ": array element type is unknown");
                 }
-                {
-                    TypePtr elem = concrete(t->args[0]);
-                    bool ok = elem && (elem->kind == TypeKind::Int ||
-                                       elem->kind == TypeKind::Float ||
-                                       elem->kind == TypeKind::Bool ||
-                                       elem->kind == TypeKind::String);
-                    if (!ok) {
-                        unsupported(loc, what + ": array element type '" +
-                                             typeToString(elem ? elem : t->args[0]) +
-                                             "' is not supported by the x64 backend yet "
-                                             "(Int, Float, Bool, String only)");
+                checkValueType(t->args[0], loc, what, depth + 1);
+                return;
+            case TypeKind::Struct: {
+                if (!t->sdef) {
+                    unsupported(loc, what + ": struct type is unknown");
+                }
+                auto fields = structFieldTypes(t);
+                if (fields.size() != t->sdef->fields.size()) {
+                    unsupported(loc, what + ": struct '" + t->sdef->name +
+                                         "' has unresolved fields");
+                }
+                for (size_t i = 0; i < fields.size(); ++i) {
+                    checkValueType(fields[i], loc,
+                                   what + " (field '" + t->sdef->fields[i].name + "' of struct '" +
+                                       t->sdef->name + "')",
+                                   depth + 1);
+                }
+                return;
+            }
+            case TypeKind::Enum: {
+                if (!t->edef) {
+                    unsupported(loc, what + ": enum type is unknown");
+                }
+                for (size_t v = 0; v < t->edef->variants.size(); ++v) {
+                    auto pts = variantPayloadTypes(t, static_cast<int>(v));
+                    for (size_t i = 0; i < pts.size(); ++i) {
+                        checkValueType(pts[i], loc,
+                                       what + " (payload of variant '" +
+                                           t->edef->variants[v].name + "' of enum '" +
+                                           t->edef->name + "')",
+                                       depth + 1);
                     }
                 }
                 return;
+            }
             case TypeKind::TypeParam:
             case TypeKind::TypeVar:
                 unsupported(loc, what + ": generics are not supported by the x64 backend yet");
@@ -196,6 +239,131 @@ struct X64Codegen::Impl {
                 unsupported(loc, what + ": values of type '" + typeToString(t) +
                                      "' are not supported by the x64 backend yet");
         }
+    }
+
+    void requireValueType(const TypePtr& tIn, const SourceLoc& loc,
+                          const std::string& what) const {
+        checkValueType(tIn, loc, what, 0);
+    }
+
+    // Concrete field types of a struct instantiation (type arguments
+    // substituted), mirroring the ARM64 backend's layout helpers.
+    std::vector<TypePtr> structFieldTypes(const TypePtr& structT) const {
+        TypePtr t = concrete(structT);
+        std::vector<TypePtr> out;
+        if (!t || t->kind != TypeKind::Struct || !t->sdef) return out;
+        StructDecl* sd = t->sdef;
+        std::unordered_map<long long, TypePtr> sub;
+        for (size_t i = 0; i < t->args.size(); ++i) {
+            sub[typeParamKey(sd->owner_id, static_cast<int>(i))] = t->args[i];
+        }
+        for (auto& ft : sd->resolved_field_types) {
+            out.push_back(pruneType(substituteType(ft, sub)));
+        }
+        return out;
+    }
+
+    // Concrete payload types of enum variant `variantIdx`.
+    std::vector<TypePtr> variantPayloadTypes(const TypePtr& enumT, int variantIdx) const {
+        TypePtr t = concrete(enumT);
+        std::vector<TypePtr> out;
+        if (!t || t->kind != TypeKind::Enum || !t->edef) return out;
+        EnumDecl* ed = t->edef;
+        if (variantIdx < 0 || variantIdx >= static_cast<int>(ed->variants.size())) return out;
+        std::unordered_map<long long, TypePtr> sub;
+        for (size_t i = 0; i < t->args.size(); ++i) {
+            sub[typeParamKey(ed->owner_id, static_cast<int>(i))] = t->args[i];
+        }
+        for (auto& ft : ed->variants[variantIdx].resolved_types) {
+            out.push_back(pruneType(substituteType(ft, sub)));
+        }
+        return out;
+    }
+
+    // Number of payload slots in an enum value (max payload count over all
+    // variants); Value layout: [0]=tag, [8+8*i]=payload slot i.
+    int enumSlots(const TypePtr& enumT) const {
+        TypePtr t = concrete(enumT);
+        if (!t || t->kind != TypeKind::Enum || !t->edef) return 0;
+        int n = 0;
+        for (size_t i = 0; i < t->edef->variants.size(); ++i) {
+            n = std::max(n, static_cast<int>(t->edef->variants[i].resolved_types.size()));
+        }
+        return n;
+    }
+
+    // Deep-copy requirement: Arrays, Structs and Enums have H value
+    // semantics; primitives (and Float bit patterns) are copied by value.
+    bool needsClone(const TypePtr& tIn) const {
+        TypePtr t = concrete(tIn);
+        if (!t) return false;
+        return t->kind == TypeKind::Array || t->kind == TypeKind::Struct ||
+               t->kind == TypeKind::Enum;
+    }
+
+    // Canonical structural key for a concrete type (used to deduplicate
+    // emitted helpers; pointer identity distinguishes distinct type decls).
+    std::string typeKey(const TypePtr& tIn) const {
+        TypePtr t = concrete(tIn);
+        if (!t) return "z";
+        switch (t->kind) {
+            case TypeKind::Int: return "i";
+            case TypeKind::Float: return "f";
+            case TypeKind::Bool: return "b";
+            case TypeKind::String: return "s";
+            case TypeKind::Unit: return "u";
+            case TypeKind::Never: return "n";
+            case TypeKind::Array:
+                return "a[" +
+                       (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::Struct: {
+                std::string k = "S" +
+                                std::to_string(reinterpret_cast<uintptr_t>(t->sdef)) + "<";
+                for (auto& a : t->args) k += typeKey(a) + ",";
+                return k + ">";
+            }
+            case TypeKind::Enum: {
+                std::string k = "E" +
+                                std::to_string(reinterpret_cast<uintptr_t>(t->edef)) + "<";
+                for (auto& a : t->args) k += typeKey(a) + ",";
+                return k + ">";
+            }
+            default:
+                return "x" + std::to_string(static_cast<int>(t->kind));
+        }
+    }
+
+    std::string ensureCloneHelper(const TypePtr& tIn) {
+        TypePtr t = concrete(tIn);
+        if (!t || !needsClone(t)) return "";
+        std::string key = typeKey(t);
+        auto it = cloneLabels_.find(key);
+        if (it != cloneLabels_.end()) return it->second;
+        std::string label = "h_clone_T" + std::to_string(nextHelperId_++);
+        cloneLabels_[key] = label;
+        cloneQueue_.emplace_back(label, t);
+        return label;
+    }
+
+    std::string ensureEqHelper(const TypePtr& tIn) {
+        TypePtr t = concrete(tIn);
+        if (!t) return "";
+        std::string key = typeKey(t);
+        auto it = eqLabels_.find(key);
+        if (it != eqLabels_.end()) return it->second;
+        std::string label = "h_eq_T" + std::to_string(nextHelperId_++);
+        eqLabels_[key] = label;
+        eqQueue_.emplace_back(label, t);
+        return label;
+    }
+
+    // Replace the aggregate value currently in RAX with a deep copy.
+    void maybeCloneValue(const TypePtr& tIn) {
+        TypePtr t = concrete(tIn);
+        if (!t || !needsClone(t)) return;
+        std::string label = ensureCloneHelper(t);
+        a_.mov(RDI, RAX);
+        a_.call(label);
     }
 
     // ------------------------------------------------------------------
@@ -250,16 +418,6 @@ struct X64Codegen::Impl {
     void loadStrValue(int reg, const std::string& text) {
         std::string label = a_.addString(text);
         loadStrChars(reg, label);
-    }
-
-    // Arrays have value semantics in H. Store contexts (let/var binding,
-    // assignment, return, array element storage) copy the array; the
-    // currently evaluated value is in RAX and is replaced by a fresh copy.
-    void maybeCloneOwnedArray(const TypePtr& tIn) {
-        TypePtr t = concrete(tIn);
-        if (!t || t->kind != TypeKind::Array) return;
-        a_.mov(RDI, RAX);
-        a_.call("h_rt_arr_clone");
     }
 
     void panicWithLabel(const SourceLoc& loc, const std::string& msgLabel) {
@@ -428,17 +586,21 @@ struct X64Codegen::Impl {
             case Expr::Kind::Range:
                 unsupported(e->loc, "range expressions are only supported directly in for loops");
             case Expr::Kind::Field:
-                unsupported(e->loc, "struct fields are not supported by the x64 backend yet");
+                evalField(e);
+                return;
             case Expr::Kind::MapLit:
                 unsupported(e->loc, "Map values are not supported by the x64 backend yet");
             case Expr::Kind::StructInit:
-                unsupported(e->loc, "struct literals are not supported by the x64 backend yet");
+                evalStructInit(e);
+                return;
             case Expr::Kind::Lambda:
                 unsupported(e->loc, "closures/lambdas are not supported by the x64 backend yet");
             case Expr::Kind::Match:
-                unsupported(e->loc, "match expressions are not supported by the x64 backend yet");
+                evalMatch(e);
+                return;
             case Expr::Kind::Try:
-                unsupported(e->loc, "the '?' operator (Option/Result) is not supported by the x64 backend yet");
+                evalTry(e);
+                return;
         }
         unsupported(e->loc, "unsupported expression kind");
     }
@@ -474,8 +636,14 @@ struct X64Codegen::Impl {
                 unsupported(e->loc, "using function '" + name +
                                         "' as a value (function values/closures) is not supported by the "
                                         "x64 backend yet");
-            case RefKind::EnumCtor:
-                unsupported(e->loc, "enums/Option/Result are not supported by the x64 backend yet");
+            case RefKind::EnumCtor: {
+                TypePtr et = concrete(e->type);
+                if (!et || et->kind != TypeKind::Enum || !et->edef) {
+                    unsupported(e->loc, "internal error: enum constructor without enum type");
+                }
+                emitEnumCtor(et->edef, e->ref_variant, et, {}, e->loc);
+                return;
+            }
             case RefKind::StaticMethod:
                 unsupported(e->loc, "static methods are not supported by the x64 backend yet");
             case RefKind::None:
@@ -605,6 +773,29 @@ struct X64Codegen::Impl {
             a_.movImm(RAX, op == "==" ? 1 : 0);
             return;
         }
+        if ((lt->kind == TypeKind::Struct || lt->kind == TypeKind::Enum ||
+             lt->kind == TypeKind::Array) &&
+            lt->kind == rt->kind) {
+            if (op != "==" && op != "!=") {
+                unsupported(e->loc, "ordering comparison on type '" + typeToString(lt) +
+                                        "' is not supported by the x64 backend yet");
+            }
+            requireValueType(lt, e->loc, "comparison");
+            std::string eq = ensureEqHelper(lt);
+            evalExpr(e->a);
+            int slot = allocSlot();
+            a_.mov(slotMem(slot), RAX);
+            evalExpr(e->b);
+            a_.mov(RSI, RAX);
+            a_.mov(RDI, slotMem(slot));
+            a_.call(eq);
+            if (op == "!=") {
+                a_.test(RAX, RAX);
+                a_.setcc(E, RAX);
+                a_.movzx8(RAX, RAX);
+            }
+            return;
+        }
         unsupported(e->loc, "comparison '" + op + "' on types '" + typeToString(lt) + "' and '" +
                                 typeToString(rt) + "' is not supported by the x64 backend yet");
     }
@@ -700,6 +891,122 @@ struct X64Codegen::Impl {
                                 typeToString(rt) + "' is not supported by the x64 backend yet");
     }
 
+    // Store a value into the 8-byte slot at the address held in addrSlot.
+    // `tt` is the target type (Float bit patterns are kept in slots).
+    void emitAssignToAddress(const ExprPtr& e, const TypePtr& tt, int addrSlot) {
+        const std::string& op = e->op;
+        if (op == "=") {
+            evalExpr(e->b);
+            maybeCloneValue(tt);
+            a_.mov(R8, slotMem(addrSlot));
+            if (isFloatType(tt)) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(Mem::at(R8, 0), R11);
+            } else {
+                if (!tt || tt->kind == TypeKind::Unit || tt->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(Mem::at(R8, 0), RAX);
+            }
+            return;
+        }
+        if (op.empty() || op.back() != '=') {
+            unsupported(e->loc, "unsupported assignment operator '" + op + "'");
+        }
+        std::string base = op.substr(0, op.size() - 1);
+        int lhsSlot = allocSlot();
+        a_.mov(R8, slotMem(addrSlot));
+        a_.mov(R11, Mem::at(R8, 0));
+        a_.mov(slotMem(lhsSlot), R11);
+        evalExpr(e->b);
+        if (isFloatType(tt)) {
+            a_.mov(R11, slotMem(lhsSlot));
+            a_.movqToXmm(XMM1, R11);
+            applyFloatBinary(base, e->loc);
+            a_.movqFromXmm(R11, XMM0);
+            a_.mov(R8, slotMem(addrSlot));
+            a_.mov(Mem::at(R8, 0), R11);
+        } else if (tt && tt->kind == TypeKind::String) {
+            if (base != "+") {
+                unsupported(e->loc, "String operator '" + base +
+                                        "' is not supported by the x64 backend yet");
+            }
+            a_.mov(RSI, RAX);
+            a_.mov(RDI, slotMem(lhsSlot));
+            a_.call("h_rt_str_concat");
+            a_.mov(R8, slotMem(addrSlot));
+            a_.mov(Mem::at(R8, 0), RAX);
+        } else if (isIntOrBool(tt)) {
+            a_.mov(RSI, RAX);
+            a_.mov(RDI, slotMem(lhsSlot));
+            applyIntBinary(base, e->loc);
+            a_.mov(R8, slotMem(addrSlot));
+            a_.mov(Mem::at(R8, 0), RAX);
+        } else {
+            unsupported(e->loc, "compound assignment on type '" + typeToString(tt) +
+                                    "' is not supported by the x64 backend yet");
+        }
+    }
+
+    // Compute the address of a mutable place (local variable slot, struct
+    // field slot, or array element slot) into RAX. Used by mutating builtin
+    // methods such as Array.push on fields/elements.
+    void emitLValueAddr(const ExprPtr& target) {
+        if (!target) unsupported(SourceLoc{}, "internal error: empty assignment target");
+        if (target->kind == Expr::Kind::Ident) {
+            std::string name = target->ref_name.empty() ? target->str_value : target->ref_name;
+            const VarLoc* v = lookupVar(name);
+            if (!v) unsupported(target->loc, "assignment to unknown variable '" + name + "'");
+            a_.lea(RAX, slotMem(v->slot));
+            return;
+        }
+        if (target->kind == Expr::Kind::Field) {
+            TypePtr bt = concrete(target->a ? target->a->type : nullptr);
+            if (!bt || bt->kind != TypeKind::Struct || !bt->sdef) {
+                unsupported(target->loc,
+                            "field assignment is only supported on struct values by the x64 backend yet");
+            }
+            int idx = -1;
+            for (size_t i = 0; i < bt->sdef->fields.size(); ++i) {
+                if (bt->sdef->fields[i].name == target->op) {
+                    idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (idx < 0) unsupported(target->loc, "unknown struct field '" + target->op + "'");
+            evalExpr(target->a);
+            if (idx > 0) a_.addImm(RAX, idx * 8);
+            return;
+        }
+        if (target->kind == Expr::Kind::Index) {
+            TypePtr bt = concrete(target->a ? target->a->type : nullptr);
+            if (!bt || bt->kind != TypeKind::Array) {
+                unsupported(target->loc,
+                            "indexed assignment is only supported for arrays by the x64 backend yet");
+            }
+            TypePtr et = concrete(bt->args.empty() ? nullptr : bt->args[0]);
+            requireValueType(et, target->loc, "array element");
+            evalExpr(target->a);
+            int arrSlot = allocSlot();
+            a_.mov(slotMem(arrSlot), RAX);
+            evalExpr(target->b);
+            int idxSlot = allocSlot();
+            a_.mov(slotMem(idxSlot), RAX);
+            a_.mov(R8, slotMem(arrSlot));
+            a_.mov(RCX, slotMem(idxSlot));
+            a_.mov(RDX, Mem::at(R8, 0));
+            a_.cmp(RCX, RDX);
+            std::string ok = newLabel("place_idx_ok");
+            a_.jcc(B, ok);
+            a_.call("h_rt_panic_oob");
+            a_.bind(ok);
+            a_.lea(R9, Mem::at(R8, 16));
+            a_.lea(RAX, Mem::indexed(R9, RCX, 8, 0));
+            return;
+        }
+        unsupported(target->loc, "this assignment target is not supported by the x64 backend yet");
+    }
+
     void evalAssign(const ExprPtr& e) {
         ExprPtr target = e->a;
         const std::string& op = e->op;
@@ -709,9 +1016,10 @@ struct X64Codegen::Impl {
             std::string name = target->ref_name.empty() ? target->str_value : target->ref_name;
             const VarLoc* v = lookupVar(name);
             if (!v) unsupported(e->loc, "assignment to unknown variable '" + name + "'");
+            requireValueType(tt, e->loc, "variable '" + name + "'");
             if (op == "=") {
                 evalExpr(e->b);
-                maybeCloneOwnedArray(tt);
+                maybeCloneValue(tt);
                 if (tt && tt->kind == TypeKind::Never) a_.movImm(RAX, 0);
                 storeResult(v->slot, tt);
             } else {
@@ -754,13 +1062,49 @@ struct X64Codegen::Impl {
             a_.movImm(RAX, 0);
             return;
         }
+        if (target->kind == Expr::Kind::Field) {
+            TypePtr bt = concrete(target->a ? target->a->type : nullptr);
+            if (bt && bt->kind == TypeKind::Never) {
+                evalExpr(target->a);
+                a_.movImm(RAX, 0);
+                return;
+            }
+            if (!bt || bt->kind != TypeKind::Struct || !bt->sdef) {
+                unsupported(e->loc,
+                            "field assignment is only supported on struct values by the x64 backend yet");
+            }
+            int idx = -1;
+            for (size_t i = 0; i < bt->sdef->fields.size(); ++i) {
+                if (bt->sdef->fields[i].name == target->op) {
+                    idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (idx < 0) unsupported(e->loc, "unknown struct field '" + target->op + "'");
+            requireValueType(tt, e->loc, "struct field '" + target->op + "'");
+            // Evaluate the base (which also resolves nested fields/indices)
+            // once, then compute the field slot address.
+            evalExpr(target->a);
+            if (idx > 0) a_.addImm(RAX, idx * 8);
+            int addrSlot = allocSlot();
+            a_.mov(slotMem(addrSlot), RAX);
+            emitAssignToAddress(e, tt, addrSlot);
+            a_.movImm(RAX, 0);
+            return;
+        }
         if (target->kind == Expr::Kind::Index) {
             TypePtr bt = concrete(target->a ? target->a->type : nullptr);
+            if (bt && bt->kind == TypeKind::Never) {
+                evalExpr(target->a);
+                a_.movImm(RAX, 0);
+                return;
+            }
             if (!bt || bt->kind != TypeKind::Array) {
                 unsupported(e->loc, "indexed assignment is only supported for arrays by the x64 backend yet");
             }
             TypePtr et = concrete(bt->args.empty() ? nullptr : bt->args[0]);
             requireValueType(et, e->loc, "array element");
+            requireValueType(tt, e->loc, "array element");
             evalExpr(target->a);
             int arrSlot = allocSlot();
             a_.mov(slotMem(arrSlot), RAX);
@@ -780,56 +1124,7 @@ struct X64Codegen::Impl {
             a_.lea(R10, Mem::indexed(R9, RCX, 8, 0));
             int addrSlot = allocSlot();
             a_.mov(slotMem(addrSlot), R10);
-            if (op == "=") {
-                evalExpr(e->b);
-                maybeCloneOwnedArray(tt);
-                a_.mov(R8, slotMem(addrSlot));
-                if (isFloatType(et)) {
-                    a_.movqFromXmm(R11, XMM0);
-                    a_.mov(Mem::at(R8, 0), R11);
-                } else {
-                    if (!et || et->kind == TypeKind::Unit || et->kind == TypeKind::Never) {
-                        a_.movImm(RAX, 0);
-                    }
-                    a_.mov(Mem::at(R8, 0), RAX);
-                }
-            } else {
-                if (op.empty() || op.back() != '=') {
-                    unsupported(e->loc, "unsupported assignment operator '" + op + "'");
-                }
-                std::string base = op.substr(0, op.size() - 1);
-                int lhsSlot = allocSlot();
-                a_.mov(R8, slotMem(addrSlot));
-                a_.mov(R11, Mem::at(R8, 0));
-                a_.mov(slotMem(lhsSlot), R11);
-                evalExpr(e->b);
-                if (isFloatType(et)) {
-                    a_.mov(R11, slotMem(lhsSlot));
-                    a_.movqToXmm(XMM1, R11);
-                    applyFloatBinary(base, e->loc);
-                    a_.movqFromXmm(R11, XMM0);
-                    a_.mov(R8, slotMem(addrSlot));
-                    a_.mov(Mem::at(R8, 0), R11);
-                } else if (et && et->kind == TypeKind::String) {
-                    if (base != "+") {
-                        unsupported(e->loc, "String operator '" + base + "' is not supported by the x64 backend yet");
-                    }
-                    a_.mov(RSI, RAX);
-                    a_.mov(RDI, slotMem(lhsSlot));
-                    a_.call("h_rt_str_concat");
-                    a_.mov(R8, slotMem(addrSlot));
-                    a_.mov(Mem::at(R8, 0), RAX);
-                } else if (et && (et->kind == TypeKind::Int || et->kind == TypeKind::Bool)) {
-                    a_.mov(RSI, RAX);
-                    a_.mov(RDI, slotMem(lhsSlot));
-                    applyIntBinary(base, e->loc);
-                    a_.mov(R8, slotMem(addrSlot));
-                    a_.mov(Mem::at(R8, 0), RAX);
-                } else {
-                    unsupported(e->loc, "compound assignment on type '" + typeToString(et) +
-                                            "' is not supported by the x64 backend yet");
-                }
-            }
+            emitAssignToAddress(e, tt, addrSlot);
             a_.movImm(RAX, 0);
             return;
         }
@@ -839,6 +1134,11 @@ struct X64Codegen::Impl {
     void evalIndex(const ExprPtr& e) {
         TypePtr bt = concrete(e->a ? e->a->type : nullptr);
         if (!bt) unsupported(e->loc, "internal error: unknown indexed base type");
+        if (bt->kind == TypeKind::Never) {
+            evalExpr(e->a);
+            a_.movImm(RAX, 0);
+            return;
+        }
         if (bt->kind == TypeKind::String) {
             unsupported(e->loc, "String indexing is not supported by the x64 backend yet");
         }
@@ -866,6 +1166,145 @@ struct X64Codegen::Impl {
         if (isFloatType(et)) a_.movqToXmm(XMM0, RAX);
     }
 
+    // ------------------------------------------------------------------
+    // Structs and enums (value aggregates)
+    // ------------------------------------------------------------------
+
+    // Field read: evaluate the struct expression (pointer in RAX), load the
+    // 8-byte field slot at [8*fieldIndex] (Float fields move to XMM0).
+    void evalField(const ExprPtr& e) {
+        TypePtr bt = concrete(e->a ? e->a->type : nullptr);
+        if (bt && bt->kind == TypeKind::Never) {
+            evalExpr(e->a);
+            a_.movImm(RAX, 0);
+            return;
+        }
+        if (!bt || bt->kind != TypeKind::Struct || !bt->sdef) {
+            unsupported(e->loc, "field access is only supported on struct values by the x64 backend yet");
+        }
+        int idx = -1;
+        for (size_t i = 0; i < bt->sdef->fields.size(); ++i) {
+            if (bt->sdef->fields[i].name == e->op) {
+                idx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (idx < 0) unsupported(e->loc, "unknown struct field '" + e->op + "'");
+        TypePtr ft = concrete(e->type);
+        requireValueType(ft, e->loc, "struct field '" + e->op + "'");
+        evalExpr(e->a);
+        a_.mov(RAX, Mem::at(RAX, idx * 8));
+        if (isFloatType(ft)) a_.movqToXmm(XMM0, RAX);
+    }
+
+    void evalStructInit(const ExprPtr& e) {
+        TypePtr st = concrete(e->type);
+        if (!st || st->kind != TypeKind::Struct || !st->sdef) {
+            unsupported(e->loc, "internal error: struct literal without struct type");
+        }
+        StructDecl* sd = st->sdef;
+        auto fields = structFieldTypes(st);
+        if (fields.size() != sd->fields.size()) {
+            unsupported(e->loc, "struct '" + sd->name + "' has unresolved fields");
+        }
+        if (fields.size() > 0x0FFFFFFFFFFFFFFFULL) {
+            unsupported(e->loc, "struct '" + sd->name + "' is too large for the x64 backend");
+        }
+        // Eagerly validate every field type (even fields whose expression
+        // diverges) so unsupported layouts fail at compile time.
+        for (size_t i = 0; i < fields.size(); ++i) {
+            requireValueType(fields[i], e->loc,
+                             "struct field '" + sd->fields[i].name + "' of '" + sd->name + "'");
+        }
+        int ptrSlot = allocSlot();
+        a_.movImm(RDI, static_cast<uint64_t>(fields.size()) * 8);
+        a_.call("h_rt_alloc");
+        a_.mov(slotMem(ptrSlot), RAX);
+        // Fields are evaluated in literal order; each value is cloned into
+        // the freshly allocated struct (value semantics).
+        for (auto& f : e->fields) {
+            int idx = -1;
+            for (size_t i = 0; i < sd->fields.size(); ++i) {
+                if (sd->fields[i].name == f.first) {
+                    idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (idx < 0) unsupported(e->loc, "unknown struct field '" + f.first + "'");
+            TypePtr ft = fields[static_cast<size_t>(idx)];
+            evalExpr(f.second);
+            maybeCloneValue(ft);
+            if (isFloatType(ft)) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(R8, slotMem(ptrSlot));
+                a_.mov(Mem::at(R8, idx * 8), R11);
+            } else {
+                if (!ft || ft->kind == TypeKind::Unit || ft->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(R8, slotMem(ptrSlot));
+                a_.mov(Mem::at(R8, idx * 8), RAX);
+            }
+        }
+        a_.mov(RAX, slotMem(ptrSlot));
+    }
+
+    // Enum layout: [0]=variant index, [8+8*i]=payload slot i; the value is
+    // allocated with 8 + 8*nslots bytes where nslots is the maximum payload
+    // count over all variants.
+    void emitEnumCtor(EnumDecl* edefIn, int vidx, const TypePtr& enumTypeIn,
+                      const std::vector<ExprPtr>& args, const SourceLoc& loc) {
+        TypePtr et = concrete(enumTypeIn);
+        if (!et || et->kind != TypeKind::Enum || !et->edef) {
+            unsupported(loc, "internal error: enum constructor without enum type");
+        }
+        EnumDecl* edef = et->edef;
+        (void)edefIn;
+        if (vidx < 0 || vidx >= static_cast<int>(edef->variants.size())) {
+            unsupported(loc, "internal error: enum variant index out of range");
+        }
+        auto pts = variantPayloadTypes(et, vidx);
+        if (pts.size() != args.size()) {
+            unsupported(loc, "enum variant '" + edef->variants[vidx].name + "' expects " +
+                                 std::to_string(pts.size()) + " payload value(s), got " +
+                                 std::to_string(args.size()));
+        }
+        for (size_t i = 0; i < pts.size(); ++i) {
+            requireValueType(pts[i], loc,
+                             "enum payload '" + edef->variants[vidx].name + "' of '" +
+                                 edef->name + "'");
+        }
+        int nslots = enumSlots(et);
+        if (nslots < 0) {
+            unsupported(loc, "enum '" + edef->name + "' is too large for the x64 backend");
+        }
+        size_t size = 8 + static_cast<size_t>(nslots) * 8;
+        a_.movImm(RDI, size);
+        a_.call("h_rt_alloc");
+        int ptrSlot = allocSlot();
+        a_.mov(slotMem(ptrSlot), RAX);
+        a_.movImm(RAX, static_cast<uint64_t>(vidx));
+        a_.mov(R8, slotMem(ptrSlot));
+        a_.mov(Mem::at(R8, 0), RAX);
+        for (size_t i = 0; i < args.size(); ++i) {
+            TypePtr pt = pts[i];
+            evalExpr(args[i]);
+            maybeCloneValue(pt);
+            if (isFloatType(pt)) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(R8, slotMem(ptrSlot));
+                a_.mov(Mem::at(R8, static_cast<int32_t>(8 + 8 * i)), R11);
+            } else {
+                if (!pt || pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(R8, slotMem(ptrSlot));
+                a_.mov(Mem::at(R8, static_cast<int32_t>(8 + 8 * i)), RAX);
+            }
+        }
+        a_.mov(RAX, slotMem(ptrSlot));
+    }
+
     void evalArrayLit(const ExprPtr& e) {
         TypePtr at = concrete(e->type);
         if (!at || at->kind != TypeKind::Array) {
@@ -882,7 +1321,7 @@ struct X64Codegen::Impl {
         a_.mov(Mem::at(RAX, 0), RDX);  // len = n
         for (size_t i = 0; i < n; ++i) {
             evalExpr(e->args[i]);
-            maybeCloneOwnedArray(et);
+            maybeCloneValue(et);
             a_.mov(R8, slotMem(arrSlot));
             if (isFloatType(et)) {
                 a_.movqFromXmm(RDX, XMM0);
@@ -926,6 +1365,180 @@ struct X64Codegen::Impl {
     }
 
     // ------------------------------------------------------------------
+    // Pattern matching
+    // ------------------------------------------------------------------
+
+    // Emit the test for pattern `p` against the value in stack slot `valSlot`
+    // (of type valTIn). On mismatch jump to `failLabel`; on success append
+    // any variable bindings (slot + type) to `bindings`. Enum variant
+    // payloads are extracted into fresh frame slots and matched recursively,
+    // so nested patterns work without extra heap allocation.
+    void emitPatternMatch(const PatternPtr& p, const TypePtr& valTIn, int valSlot,
+                          const std::string& failLabel,
+                          std::vector<PatternBinding>& bindings) {
+        if (!p) return;
+        TypePtr vt = concrete(valTIn);
+        switch (p->kind) {
+            case Pattern::Kind::Wildcard:
+                return;
+            case Pattern::Kind::Binding: {
+                PatternBinding b;
+                b.name = p->name;
+                b.slot = valSlot;
+                b.type = concrete(p->type);
+                bindings.push_back(b);
+                return;
+            }
+            case Pattern::Kind::IntLit: {
+                a_.mov(RAX, slotMem(valSlot));
+                a_.movImm(R11, static_cast<uint64_t>(p->int_value));
+                a_.cmp(RAX, R11);
+                a_.jcc(NE, failLabel);
+                return;
+            }
+            case Pattern::Kind::BoolLit: {
+                a_.mov(RAX, slotMem(valSlot));
+                a_.cmpImm(RAX, p->bool_value ? 1 : 0);
+                a_.jcc(NE, failLabel);
+                return;
+            }
+            case Pattern::Kind::StringLit: {
+                a_.mov(RDI, slotMem(valSlot));
+                loadStrValue(RSI, p->str_value);
+                a_.call("h_rt_str_eq");
+                a_.test(RAX, RAX);
+                a_.jcc(E, failLabel);
+                return;
+            }
+            case Pattern::Kind::EnumVariant: {
+                TypePtr et = concrete(p->type);
+                if (!et || et->kind != TypeKind::Enum || !et->edef) {
+                    unsupported(p->loc, "internal error: enum pattern without enum type");
+                }
+                int vidx = p->variant_index;
+                if (vidx < 0 || vidx >= static_cast<int>(et->edef->variants.size())) {
+                    unsupported(p->loc, "internal error: invalid enum variant pattern");
+                }
+                auto pts = variantPayloadTypes(et, vidx);
+                if (p->args.size() != pts.size()) {
+                    unsupported(p->loc, "internal error: enum pattern payload count mismatch");
+                }
+                a_.mov(RAX, slotMem(valSlot));
+                a_.mov(RAX, Mem::at(RAX, 0));
+                a_.cmpImm(RAX, vidx);
+                a_.jcc(NE, failLabel);
+                for (size_t i = 0; i < p->args.size(); ++i) {
+                    int subSlot = allocSlot();
+                    a_.mov(R8, slotMem(valSlot));
+                    a_.mov(RAX, Mem::at(R8, static_cast<int32_t>(8 + 8 * i)));
+                    a_.mov(slotMem(subSlot), RAX);
+                    emitPatternMatch(p->args[i], pts[i], subSlot, failLabel, bindings);
+                }
+                return;
+            }
+        }
+        unsupported(p->loc, "this pattern kind is not supported by the x64 backend yet");
+    }
+
+    void evalMatch(const ExprPtr& e) {
+        TypePtr st = concrete(e->a ? e->a->type : nullptr);
+        if (!st) unsupported(e->loc, "internal error: match without scrutinee type");
+        if (st->kind == TypeKind::Never) {
+            evalExpr(e->a);
+            a_.movImm(RAX, 0);
+            return;
+        }
+        requireValueType(st, e->loc, "match scrutinee");
+        int scrutSlot = allocSlot();
+        evalExpr(e->a);
+        storeResult(scrutSlot, st);
+        TypePtr rt = concrete(e->type);
+        std::string endLabel = newLabel("match_end");
+        for (auto& arm : e->arms) {
+            std::string nextArm = newLabel("match_next");
+            std::vector<PatternBinding> bindings;
+            emitPatternMatch(arm.pattern, st, scrutSlot, nextArm, bindings);
+            pushScope();
+            for (auto& b : bindings) {
+                declareLocal(b.name, b.slot, b.type);
+            }
+            if (arm.body) {
+                evalExpr(arm.body);
+            } else {
+                a_.movImm(RAX, 0);
+            }
+            popScope();
+            a_.jmp(endLabel);
+            a_.bind(nextArm);
+        }
+        // Sema proves exhaustiveness for the supported pattern language; this
+        // runtime trap keeps an unmatched value from falling through if that
+        // guarantee is ever weakened (e.g. by guards/or-patterns).
+        loadStrChars(RDI, rt_.msgNonExhaustive);
+        a_.call("h_rt_panic");
+        a_.bind(endLabel);
+        if (!rt || rt->kind == TypeKind::Unit || rt->kind == TypeKind::Never) {
+            a_.movImm(RAX, 0);
+        }
+    }
+
+    // `expr?`: `Some(v)`/`Ok(v)` yield the cloned payload; `None`/`Err(e)`
+    // clone the failure value and jump to the enclosing function's return
+    // label. Sema has already verified the enclosing return type.
+    void evalTry(const ExprPtr& e) {
+        TypePtr ot = concrete(e->a ? e->a->type : nullptr);
+        if (ot && ot->kind == TypeKind::Never) {
+            evalExpr(e->a);
+            a_.movImm(RAX, 0);
+            return;
+        }
+        if (!ot || ot->kind != TypeKind::Enum || !ot->edef ||
+            (ot->edef != sem_.option_def && ot->edef != sem_.result_def)) {
+            unsupported(e->loc, "'?' is only supported for Option and Result by the x64 backend");
+        }
+        requireValueType(ot, e->loc, "'?' operand");
+        bool isOption = (ot->edef == sem_.option_def);
+        TypePtr rt = concrete(retType_);
+        if (!rt || rt->kind != TypeKind::Enum || !rt->edef ||
+            (isOption ? rt->edef != sem_.option_def : rt->edef != sem_.result_def)) {
+            unsupported(e->loc,
+                        "'?' requires the enclosing function to return Option/Result in the x64 "
+                        "backend");
+        }
+        if (retLabel_.empty()) {
+            unsupported(e->loc, "'?' is only supported inside a function by the x64 backend");
+        }
+        TypePtr payloadT = concrete(e->type);
+        evalExpr(e->a);
+        int ptrSlot = allocSlot();
+        a_.mov(slotMem(ptrSlot), RAX);
+        std::string ok = newLabel("try_ok");
+        a_.mov(R8, slotMem(ptrSlot));
+        a_.mov(RAX, Mem::at(R8, 0));
+        a_.test(RAX, RAX);
+        a_.jcc(E, ok);
+        // None / Err: clone the failure value (its layout matches the
+        // enclosing Option/Result return value) and return it early.
+        a_.mov(RDI, slotMem(ptrSlot));
+        if (needsClone(ot)) {
+            std::string cl = ensureCloneHelper(ot);
+            a_.call(cl);
+        } else {
+            a_.mov(RAX, RDI);
+        }
+        a_.jmp(retLabel_);
+        a_.bind(ok);
+        a_.mov(R8, slotMem(ptrSlot));
+        a_.mov(RAX, Mem::at(R8, 8));
+        if (payloadT && needsClone(payloadT)) {
+            std::string cl = ensureCloneHelper(payloadT);
+            a_.mov(RDI, RAX);
+            a_.call(cl);
+        }
+        if (isFloatType(payloadT)) a_.movqToXmm(XMM0, RAX);
+    }
+
+    // ------------------------------------------------------------------
     // Calls and builtins
     // ------------------------------------------------------------------
 
@@ -945,12 +1558,16 @@ struct X64Codegen::Impl {
         if (n > 0) a_.subImm(RSP, stageBytes);
         for (size_t i = 0; i < n; ++i) {
             TypePtr pt = concrete(paramTypes[i]);
+            requireValueType(pt, loc, "argument");
             evalExpr(args[i]);
             int32_t off = static_cast<int32_t>(16 * (n - 1 - i));
             if (pt && pt->kind == TypeKind::Float) {
                 a_.movqFromXmm(R11, XMM0);
                 a_.mov(Mem::at(RSP, off), R11);
             } else {
+                // H value semantics: aggregate arguments are passed by value
+                // (the callee owns its copy).
+                maybeCloneValue(pt);
                 if (!pt || pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never) {
                     a_.movImm(RAX, 0);
                 }
@@ -1010,7 +1627,18 @@ struct X64Codegen::Impl {
                 return;
             }
             if (callee->ref_kind == RefKind::EnumCtor) {
-                unsupported(e->loc, "enums/Option/Result are not supported by the x64 backend yet");
+                TypePtr et = concrete(e->type);
+                if (et && et->kind == TypeKind::Never) {
+                    // A diverging payload argument: evaluate for side effects.
+                    for (auto& a : e->args) evalExpr(a);
+                    a_.movImm(RAX, 0);
+                    return;
+                }
+                if (!et || et->kind != TypeKind::Enum || !et->edef) {
+                    unsupported(e->loc, "internal error: enum constructor without enum type");
+                }
+                emitEnumCtor(et->edef, callee->ref_variant, et, e->args, e->loc);
+                return;
             }
             if (callee->ref_kind == RefKind::StaticMethod) {
                 unsupported(e->loc, "static methods are not supported by the x64 backend yet");
@@ -1020,9 +1648,125 @@ struct X64Codegen::Impl {
         unsupported(e->loc, "calling function values/closures is not supported by the x64 backend yet");
     }
 
+    // Built-in Option/Result methods that do not need function values:
+    // is_some/is_none/is_ok/is_err, unwrap/unwrap_err, unwrap_or, expect.
+    // map/and_then/map_err take closures and remain unsupported.
+    void emitOptionResultMethod(const ExprPtr& e, const TypePtr& rt, const std::string& name) {
+        bool isResult = (rt->edef == sem_.result_def);
+        auto need = [&](size_t n) {
+            if (e->args.size() != n) {
+                unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                        " argument(s), got " + std::to_string(e->args.size()));
+            }
+        };
+        if (rt->args.empty() || (isResult && rt->args.size() < 2)) {
+            unsupported(e->loc, "internal error: Option/Result type is missing type arguments");
+        }
+        TypePtr T = concrete(rt->args[0]);
+        TypePtr ErrT = isResult ? concrete(rt->args[1]) : nullptr;
+        requireValueType(rt, e->loc, "method receiver");
+        if (name == "is_some" || name == "is_none" || name == "is_ok" || name == "is_err") {
+            need(0);
+            evalExpr(e->a);
+            a_.mov(RAX, Mem::at(RAX, 0));
+            a_.test(RAX, RAX);
+            bool wantZero = (name == "is_some" || name == "is_ok");
+            a_.setcc(wantZero ? E : NE, RAX);
+            a_.movzx8(RAX, RAX);
+            return;
+        }
+        if (name == "unwrap" || name == "unwrap_err") {
+            need(0);
+            if (name == "unwrap_err" && !isResult) {
+                unsupported(e->loc, "unwrap_err() is only available on Result");
+            }
+            int ptrSlot = allocSlot();
+            evalExpr(e->a);
+            a_.mov(slotMem(ptrSlot), RAX);
+            std::string ok = newLabel("unwrap_ok");
+            a_.mov(R8, slotMem(ptrSlot));
+            a_.mov(RAX, Mem::at(R8, 0));
+            if (name == "unwrap") {
+                a_.cmpImm(RAX, 0);
+                a_.jcc(E, ok);
+                loadStrChars(RDI, isResult ? rt_.msgUnwrapErr : rt_.msgUnwrapNone);
+                a_.call("h_rt_panic");
+            } else {
+                a_.cmpImm(RAX, 1);
+                a_.jcc(E, ok);
+                loadStrChars(RDI, rt_.msgUnwrapErrOnOk);
+                a_.call("h_rt_panic");
+            }
+            a_.bind(ok);
+            a_.mov(R8, slotMem(ptrSlot));
+            a_.mov(RAX, Mem::at(R8, 8));
+            TypePtr payload = (name == "unwrap") ? T : ErrT;
+            if (!payload) unsupported(e->loc, "internal error: missing Option/Result payload type");
+            maybeCloneValue(payload);
+            if (isFloatType(payload)) a_.movqToXmm(XMM0, RAX);
+            return;
+        }
+        if (name == "unwrap_or") {
+            need(1);
+            int ptrSlot = allocSlot();
+            evalExpr(e->a);
+            a_.mov(slotMem(ptrSlot), RAX);
+            int defSlot = allocSlot();
+            // The default argument is evaluated eagerly (H semantics; matches
+            // the ARM64 backend), and owned as a value.
+            evalExpr(e->args[0]);
+            maybeCloneValue(T);
+            storeResult(defSlot, T);
+            std::string someL = newLabel("unw_or_some");
+            std::string doneL = newLabel("unw_or_done");
+            a_.mov(R8, slotMem(ptrSlot));
+            a_.mov(RAX, Mem::at(R8, 0));
+            a_.test(RAX, RAX);
+            a_.jcc(E, someL);
+            a_.mov(RAX, slotMem(defSlot));
+            a_.jmp(doneL);
+            a_.bind(someL);
+            a_.mov(R8, slotMem(ptrSlot));
+            a_.mov(RAX, Mem::at(R8, 8));
+            maybeCloneValue(T);
+            a_.bind(doneL);
+            if (isFloatType(T)) a_.movqToXmm(XMM0, RAX);
+            return;
+        }
+        if (name == "expect") {
+            need(1);
+            int ptrSlot = allocSlot();
+            evalExpr(e->a);
+            a_.mov(slotMem(ptrSlot), RAX);
+            int msgSlot = allocSlot();
+            evalExpr(e->args[0]);
+            a_.mov(slotMem(msgSlot), RAX);
+            std::string ok = newLabel("expect_ok");
+            a_.mov(R8, slotMem(ptrSlot));
+            a_.mov(RAX, Mem::at(R8, 0));
+            a_.test(RAX, RAX);
+            a_.jcc(E, ok);
+            a_.mov(RDI, slotMem(msgSlot));
+            a_.call("h_rt_panic");
+            a_.bind(ok);
+            a_.mov(R8, slotMem(ptrSlot));
+            a_.mov(RAX, Mem::at(R8, 8));
+            maybeCloneValue(T);
+            if (isFloatType(T)) a_.movqToXmm(XMM0, RAX);
+            return;
+        }
+        unsupported(e->loc, "method '" + name +
+                                "' on Option/Result is not supported by the x64 backend yet");
+    }
+
     void evalMethodCall(const ExprPtr& e) {
         TypePtr rt = concrete(e->a ? e->a->type : nullptr);
         if (!rt) unsupported(e->loc, "internal error: unknown method receiver type");
+        if (rt->kind == TypeKind::Never) {
+            evalExpr(e->a);
+            a_.movImm(RAX, 0);
+            return;
+        }
         const std::string& name = e->op;
         if (e->method_kind != MethodKind::Builtin) {
             unsupported(e->loc, "method '" + name + "' is not supported by the x64 backend yet");
@@ -1087,14 +1831,16 @@ struct X64Codegen::Impl {
             }
             if (name == "push") {
                 need(1);
-                if (!e->a || e->a->kind != Expr::Kind::Ident) {
-                    unsupported(e->loc, "Array.push() is only supported on local variables by the x64 backend yet");
-                }
-                std::string recvName = e->a->ref_name.empty() ? e->a->str_value : e->a->ref_name;
-                const VarLoc* v = lookupVar(recvName);
-                if (!v) unsupported(e->loc, "Array.push() on unknown variable '" + recvName + "'");
+                if (!e->a) unsupported(e->loc, "Array.push() without a receiver");
+                requireValueType(et, e->loc, "array element");
+                // Receiver place is evaluated once; growth may replace the
+                // array pointer, so the new pointer is written back to the
+                // variable/field/element slot.
+                int addrSlot = allocSlot();
+                emitLValueAddr(e->a);
+                a_.mov(slotMem(addrSlot), RAX);
                 evalExpr(e->args[0]);
-                maybeCloneOwnedArray(et);
+                maybeCloneValue(et);
                 int valSlot = allocSlot();
                 if (isFloatType(et)) {
                     a_.movqFromXmm(R11, XMM0);
@@ -1105,14 +1851,21 @@ struct X64Codegen::Impl {
                     }
                     a_.mov(slotMem(valSlot), RAX);
                 }
-                a_.mov(RDI, slotMem(v->slot));
+                a_.mov(R8, slotMem(addrSlot));
+                a_.mov(RDI, Mem::at(R8, 0));
                 a_.mov(RSI, slotMem(valSlot));
                 a_.call("h_rt_arr_push");
-                a_.mov(slotMem(v->slot), RAX);  // growth may move the array
+                a_.mov(R8, slotMem(addrSlot));
+                a_.mov(Mem::at(R8, 0), RAX);  // growth may move the array
                 a_.movImm(RAX, 0);              // Unit result
                 return;
             }
             unsupported(e->loc, "Array method '" + name + "' is not supported by the x64 backend yet");
+        }
+        if (rt->kind == TypeKind::Enum && rt->edef &&
+            (rt->edef == sem_.option_def || rt->edef == sem_.result_def)) {
+            emitOptionResultMethod(e, rt, name);
+            return;
         }
         unsupported(e->loc, "method '" + name + "' on type '" + typeToString(rt) +
                                 "' is not supported by the x64 backend yet");
@@ -1426,7 +2179,11 @@ struct X64Codegen::Impl {
         }
         if (name == "filled_array") {
             need(2);
-            TypePtr vt = concrete(e->args[0]->type);
+            TypePtr resT = concrete(e->type);
+            TypePtr vt = (resT && resT->kind == TypeKind::Array && !resT->args.empty())
+                             ? concrete(resT->args[0])
+                             : concrete(e->args[0]->type);
+            requireValueType(vt, e->loc, "filled_array element");
             evalExpr(e->args[0]);
             int valSlot = allocSlot();
             if (vt && vt->kind == TypeKind::Float) {
@@ -1439,9 +2196,52 @@ struct X64Codegen::Impl {
                 a_.mov(slotMem(valSlot), RAX);
             }
             evalExpr(e->args[1]);
-            a_.mov(RSI, RAX);
+            if (!needsClone(vt)) {
+                a_.mov(RSI, RAX);
+                a_.mov(RDI, slotMem(valSlot));
+                a_.call("h_rt_arr_filled");
+                return;
+            }
+            // Aggregate elements: every slot gets its own deep copy. The
+            // count is checked before allocating (negative count panics with
+            // the same message as the runtime helper).
+            int cntSlot = allocSlot();
+            a_.mov(slotMem(cntSlot), RAX);
+            std::string nonneg = newLabel("fill_nonneg");
+            a_.test(RAX, RAX);
+            a_.jcc(NS, nonneg);
+            loadStrChars(RDI, rt_.msgFilled);
+            a_.call("h_rt_panic");
+            a_.bind(nonneg);
+            a_.mov(RDI, slotMem(cntSlot));
+            a_.call("h_rt_arr_new");
+            int arrSlot = allocSlot();
+            a_.mov(slotMem(arrSlot), RAX);
+            a_.mov(R8, slotMem(arrSlot));
+            a_.mov(R9, slotMem(cntSlot));
+            a_.mov(Mem::at(R8, 0), R9);  // len = count
+            int idxSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(idxSlot), RAX);
+            std::string loop = newLabel("fill_loop");
+            std::string done = newLabel("fill_done");
+            std::string cl = ensureCloneHelper(vt);
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(cntSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, done);
             a_.mov(RDI, slotMem(valSlot));
-            a_.call("h_rt_arr_filled");
+            a_.call(cl);
+            a_.mov(R8, slotMem(arrSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(Mem::indexed(R8, R10, 8, 16), RAX);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.addImm(R9, 1);
+            a_.mov(slotMem(idxSlot), R9);
+            a_.jmp(loop);
+            a_.bind(done);
+            a_.mov(RAX, slotMem(arrSlot));
             return;
         }
         if (name == "abs") {
@@ -1481,13 +2281,20 @@ struct X64Codegen::Impl {
                 evalExpr(e->args[1]);  // XMM0 = b
                 a_.mov(R11, slotMem(slot));
                 a_.movqToXmm(XMM1, R11);  // XMM1 = a
-                a_.ucomisd(XMM1, XMM0);
                 std::string chooseA = newLabel("mm_a");
                 std::string endLabel = newLabel("mm_end");
+                // H semantics: min(a, b) = a < b ? a : b and
+                // max(a, b) = a > b ? a : b (NaN comparisons are false, so
+                // an unordered pair selects the second operand b). The
+                // "above" condition (CF=0 && ZF=0) is false for unordered
+                // ucomisd results, so compare in the direction that makes
+                // the select condition exactly the ordered comparison:
                 if (name == "min") {
-                    a_.jcc(B, chooseA);  // a < b
+                    a_.ucomisd(XMM0, XMM1);   // b > a  <=>  a < b (ordered)
+                    a_.jcc(A, chooseA);
                 } else {
-                    a_.jcc(A, chooseA);  // a > b
+                    a_.ucomisd(XMM1, XMM0);   // a > b (ordered)
+                    a_.jcc(A, chooseA);
                 }
                 a_.jmp(endLabel);
                 a_.bind(chooseA);
@@ -1628,7 +2435,7 @@ struct X64Codegen::Impl {
                 requireValueType(vt, s->loc, "variable '" + s->name + "'");
                 if (s->expr) {
                     evalExpr(s->expr);
-                    maybeCloneOwnedArray(vt);
+                    maybeCloneValue(vt);
                 } else if (isFloatType(vt)) {
                     a_.movImm(R11, 0);
                     a_.movqToXmm(XMM0, R11);
@@ -1648,7 +2455,7 @@ struct X64Codegen::Impl {
             case Stmt::Kind::Return: {
                 if (s->expr) {
                     evalExpr(s->expr);
-                    maybeCloneOwnedArray(retType_);
+                    maybeCloneValue(retType_);
                     if (retType_ && retType_->kind == TypeKind::Never) a_.movImm(RAX, 0);
                 } else if (isFloatType(retType_)) {
                     a_.movImm(R11, 0);
@@ -1695,6 +2502,331 @@ struct X64Codegen::Impl {
             a_.movImm(RAX, 0);
         }
         popScope();
+    }
+
+    // ------------------------------------------------------------------
+    // Per-type clone/equality helper emission
+    // ------------------------------------------------------------------
+
+    size_t helperPrologue() {
+        a_.push(RBP);
+        a_.mov(RBP, RSP);
+        return a_.emitFrameSubPlaceholder();
+    }
+
+    void helperEpilogue(size_t frameAt) {
+        a_.mov(RSP, RBP);
+        a_.pop(RBP);
+        a_.ret();
+        long long frame = (static_cast<long long>(slots_) * 8 + 15) / 16 * 16;
+        if (frame > 0x7FFFFFF0LL) {
+            unsupported(SourceLoc{}, "x64 helper uses too many temporaries");
+        }
+        a_.patchFrameSub(frameAt, static_cast<uint32_t>(frame));
+    }
+
+    // h_clone_T<n>(RDI = value) -> RAX = deep value copy. Arrays are rebuilt
+    // with h_rt_arr_new (overflow-checked) and each element cloned; structs
+    // are allocated with 8*fields bytes and each field cloned; enums with
+    // 8 + 8*nslots bytes, copying the tag and deep-cloning the active
+    // variant's payload slots. Primitive/Float slots are copied bitwise.
+    void emitCloneHelper(const TypePtr& tIn, const std::string& label) {
+        TypePtr t = concrete(tIn);
+        a_.bind(label);
+        if (!t || !needsClone(t)) {
+            a_.ret();
+            return;
+        }
+        int savedSlots = slots_;
+        slots_ = 0;
+        size_t frameAt = helperPrologue();
+        int srcSlot = allocSlot();
+        a_.mov(slotMem(srcSlot), RDI);
+        if (t->kind == TypeKind::Array) {
+            TypePtr elem = concrete(t->args.empty() ? nullptr : t->args[0]);
+            std::string elemClone = elem ? ensureCloneHelper(elem) : "";
+            int lenSlot = allocSlot();
+            a_.mov(R8, slotMem(srcSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(lenSlot), R9);
+            a_.mov(RDI, R9);
+            a_.call("h_rt_arr_new");
+            int dstSlot = allocSlot();
+            a_.mov(slotMem(dstSlot), RAX);
+            a_.mov(R8, slotMem(dstSlot));
+            a_.mov(R9, slotMem(lenSlot));
+            a_.mov(Mem::at(R8, 0), R9);  // dst.len = len
+            int idxSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(idxSlot), RAX);
+            std::string loop = newLabel("arrclone_loop");
+            std::string done = newLabel("arrclone_done");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, done);
+            a_.mov(R8, slotMem(srcSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(RAX, Mem::indexed(R8, R10, 8, 16));
+            if (!elemClone.empty()) {
+                a_.mov(RDI, RAX);
+                a_.call(elemClone);
+            }
+            a_.mov(R8, slotMem(dstSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(Mem::indexed(R8, R10, 8, 16), RAX);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.addImm(R9, 1);
+            a_.mov(slotMem(idxSlot), R9);
+            a_.jmp(loop);
+            a_.bind(done);
+            a_.mov(RAX, slotMem(dstSlot));
+        } else if (t->kind == TypeKind::Struct) {
+            auto fields = structFieldTypes(t);
+            if (fields.size() > 0x0FFFFFFFFFFFFFFFULL) {
+                unsupported(SourceLoc{}, "struct is too large for the x64 backend");
+            }
+            std::vector<std::string> clones;
+            for (auto& ft : fields) {
+                clones.push_back(needsClone(ft) ? ensureCloneHelper(ft) : "");
+            }
+            a_.movImm(RDI, static_cast<uint64_t>(fields.size()) * 8);
+            a_.call("h_rt_alloc");
+            int dstSlot = allocSlot();
+            a_.mov(slotMem(dstSlot), RAX);
+            for (size_t i = 0; i < fields.size(); ++i) {
+                int32_t off = static_cast<int32_t>(i * 8);
+                a_.mov(R8, slotMem(srcSlot));
+                if (clones[i].empty()) {
+                    a_.mov(RAX, Mem::at(R8, off));
+                } else {
+                    a_.mov(RDI, Mem::at(R8, off));
+                    a_.call(clones[i]);
+                }
+                a_.mov(R8, slotMem(dstSlot));
+                a_.mov(Mem::at(R8, off), RAX);
+            }
+            a_.mov(RAX, slotMem(dstSlot));
+        } else {
+            // Enum
+            int nslots = enumSlots(t);
+            if (nslots < 0) {
+                unsupported(SourceLoc{}, "enum is too large for the x64 backend");
+            }
+            size_t size = 8 + static_cast<size_t>(nslots) * 8;
+            a_.movImm(RDI, size);
+            a_.call("h_rt_alloc");
+            int dstSlot = allocSlot();
+            a_.mov(slotMem(dstSlot), RAX);
+            a_.mov(R8, slotMem(srcSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(R10, slotMem(dstSlot));
+            a_.mov(Mem::at(R10, 0), R9);  // tag
+            struct VariantCloneInfo {
+                int variant = 0;
+                std::vector<std::pair<size_t, std::string>> payloads;
+            };
+            std::vector<VariantCloneInfo> vinfos;
+            for (size_t v = 0; v < t->edef->variants.size(); ++v) {
+                auto pts = variantPayloadTypes(t, static_cast<int>(v));
+                if (pts.empty()) continue;
+                VariantCloneInfo info;
+                info.variant = static_cast<int>(v);
+                for (size_t i = 0; i < pts.size(); ++i) {
+                    // Every payload slot of the active variant is copied;
+                    // aggregate payloads are replaced by their deep clone.
+                    info.payloads.emplace_back(
+                        i, needsClone(pts[i]) ? ensureCloneHelper(pts[i]) : std::string());
+                }
+                vinfos.push_back(std::move(info));
+            }
+            if (!vinfos.empty()) {
+                std::string done = newLabel("enumclone_done");
+                for (auto& info : vinfos) {
+                    std::string next = newLabel("enumclone_next");
+                    a_.mov(R8, slotMem(srcSlot));
+                    a_.mov(R9, Mem::at(R8, 0));
+                    a_.cmpImm(R9, info.variant);
+                    a_.jcc(NE, next);
+                    for (auto& p : info.payloads) {
+                        int32_t off = static_cast<int32_t>(8 + 8 * p.first);
+                        if (p.second.empty()) {
+                            a_.mov(R8, slotMem(srcSlot));
+                            a_.mov(RAX, Mem::at(R8, off));
+                        } else {
+                            a_.mov(R8, slotMem(srcSlot));
+                            a_.mov(RDI, Mem::at(R8, off));
+                            a_.call(p.second);
+                        }
+                        a_.mov(R8, slotMem(dstSlot));
+                        a_.mov(Mem::at(R8, off), RAX);
+                    }
+                    a_.jmp(done);
+                    a_.bind(next);
+                }
+                a_.bind(done);
+            }
+            a_.mov(RAX, slotMem(dstSlot));
+        }
+        helperEpilogue(frameAt);
+        slots_ = savedSlots;
+    }
+
+    // h_eq_T<n>(RDI = a, RSI = b) -> RAX = 0/1. Float equality is ordered
+    // (NaN != NaN); aggregates compare structurally (tag + active payload for
+    // enums, field-by-field for structs, element-by-element for arrays).
+    void emitEqHelper(const TypePtr& tIn, const std::string& label) {
+        TypePtr t = concrete(tIn);
+        a_.bind(label);
+        if (!t) {
+            a_.movImm(RAX, 0);
+            a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::Int || t->kind == TypeKind::Bool) {
+            a_.cmp(RDI, RSI);
+            a_.setcc(E, RAX);
+            a_.movzx8(RAX, RAX);
+            a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::String) {
+            a_.jmp("h_rt_str_eq");
+            return;
+        }
+        if (t->kind == TypeKind::Float) {
+            a_.movqToXmm(XMM0, RDI);
+            a_.movqToXmm(XMM1, RSI);
+            a_.ucomisd(XMM0, XMM1);
+            a_.setcc(E, RAX);
+            a_.movzx8(RAX, RAX);
+            a_.setcc(NP, R11);
+            a_.movzx8(R11, R11);
+            a_.and_(RAX, R11);
+            a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::Unit) {
+            a_.movImm(RAX, 1);
+            a_.ret();
+            return;
+        }
+        if (t->kind != TypeKind::Array && t->kind != TypeKind::Struct &&
+            t->kind != TypeKind::Enum) {
+            unsupported(SourceLoc{}, "equality for type '" + typeToString(t) +
+                                         "' is not supported by the x64 backend yet");
+        }
+        int savedSlots = slots_;
+        slots_ = 0;
+        size_t frameAt = helperPrologue();
+        int aSlot = allocSlot();
+        a_.mov(slotMem(aSlot), RDI);
+        int bSlot = allocSlot();
+        a_.mov(slotMem(bSlot), RSI);
+        std::string trueLabel = newLabel("eq_true");
+        std::string falseLabel = newLabel("eq_false");
+        std::string endLabel = newLabel("eq_end");
+        if (t->kind == TypeKind::Array) {
+            TypePtr elem = concrete(t->args.empty() ? nullptr : t->args[0]);
+            std::string elemEq = ensureEqHelper(elem);
+            int lenSlot = allocSlot();
+            a_.mov(R8, slotMem(aSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(lenSlot), R9);
+            a_.mov(R10, slotMem(bSlot));
+            a_.mov(R11, Mem::at(R10, 0));
+            a_.cmp(R9, R11);
+            a_.jcc(NE, falseLabel);
+            int idxSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(idxSlot), RAX);
+            std::string loop = newLabel("eqarr_loop");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, trueLabel);
+            a_.mov(R8, slotMem(aSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(RDI, Mem::indexed(R8, R10, 8, 16));
+            a_.mov(R8, slotMem(bSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(RSI, Mem::indexed(R8, R10, 8, 16));
+            a_.call(elemEq);
+            a_.test(RAX, RAX);
+            a_.jcc(E, falseLabel);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.addImm(R9, 1);
+            a_.mov(slotMem(idxSlot), R9);
+            a_.jmp(loop);
+        } else if (t->kind == TypeKind::Struct) {
+            auto fields = structFieldTypes(t);
+            for (size_t i = 0; i < fields.size(); ++i) {
+                std::string feq = ensureEqHelper(fields[i]);
+                int32_t off = static_cast<int32_t>(i * 8);
+                a_.mov(R8, slotMem(aSlot));
+                a_.mov(RDI, Mem::at(R8, off));
+                a_.mov(R8, slotMem(bSlot));
+                a_.mov(RSI, Mem::at(R8, off));
+                a_.call(feq);
+                a_.test(RAX, RAX);
+                a_.jcc(E, falseLabel);
+            }
+            a_.jmp(trueLabel);
+        } else {
+            // Enum: tags must match, then compare the active variant payload.
+            a_.mov(R8, slotMem(aSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(R10, slotMem(bSlot));
+            a_.mov(R11, Mem::at(R10, 0));
+            a_.cmp(R9, R11);
+            a_.jcc(NE, falseLabel);
+            for (size_t v = 0; v < t->edef->variants.size(); ++v) {
+                auto pts = variantPayloadTypes(t, static_cast<int>(v));
+                if (pts.empty()) continue;
+                std::string next = newLabel("eqenum_next");
+                a_.mov(R8, slotMem(aSlot));
+                a_.mov(R9, Mem::at(R8, 0));
+                a_.cmpImm(R9, static_cast<int32_t>(v));
+                a_.jcc(NE, next);
+                for (size_t i = 0; i < pts.size(); ++i) {
+                    std::string feq = ensureEqHelper(pts[i]);
+                    int32_t off = static_cast<int32_t>(8 + 8 * i);
+                    a_.mov(R8, slotMem(aSlot));
+                    a_.mov(RDI, Mem::at(R8, off));
+                    a_.mov(R8, slotMem(bSlot));
+                    a_.mov(RSI, Mem::at(R8, off));
+                    a_.call(feq);
+                    a_.test(RAX, RAX);
+                    a_.jcc(E, falseLabel);
+                }
+                a_.jmp(trueLabel);
+                a_.bind(next);
+            }
+            a_.jmp(trueLabel);
+        }
+        a_.bind(trueLabel);
+        a_.movImm(RAX, 1);
+        a_.jmp(endLabel);
+        a_.bind(falseLabel);
+        a_.movImm(RAX, 0);
+        a_.bind(endLabel);
+        helperEpilogue(frameAt);
+        slots_ = savedSlots;
+    }
+
+    void emitPendingHelpers() {
+        for (size_t i = 0; i < cloneQueue_.size(); ++i) {
+            TypePtr t = cloneQueue_[i].second;
+            std::string label = cloneQueue_[i].first;
+            emitCloneHelper(t, label);
+        }
+        for (size_t i = 0; i < eqQueue_.size(); ++i) {
+            TypePtr t = eqQueue_[i].second;
+            std::string label = eqQueue_[i].first;
+            emitEqHelper(t, label);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1768,7 +2900,7 @@ struct X64Codegen::Impl {
         }
 
         genBlock(fn->body);
-        if (fn->body && fn->body->tail) maybeCloneOwnedArray(rt);
+        if (fn->body && fn->body->tail) maybeCloneValue(rt);
         if (rt->kind == TypeKind::Unit) a_.movImm(RAX, 0);
         a_.bind(retLabel_);
         a_.mov(RSP, RBP);
@@ -1815,6 +2947,7 @@ struct X64Codegen::Impl {
         for (FnDecl* fn : sem_.top_functions) {
             emitFunction(fn);
         }
+        emitPendingHelpers();
         emitX64Start(a_);
         auto img = a_.buildElf("_start");
         return img.bytes;

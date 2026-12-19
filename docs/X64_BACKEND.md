@@ -109,3 +109,44 @@
 - ARM64 回归（后续合并 match guards 后）：`python3 tests/run_tests.py` **316/316**；`python3 tests/native_diff.py --write-report` **196/196**；`./build/hydrogen fmt --check --quiet` 通过；`python3 tests/stability_smoke.py` **44/44**；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
 - `panic_oom` 夹具在 x64 下稳定输出 `panic: out of memory` 并退出 101；ARM64 后端随后亦已修复同一极端输入（容量/分配溢出检查，`tests/run/oom_filled` 回归），两目标均不再段错误。
 - 交叉验证局限：所有 x64 验证均在 ARM64 主机 + qemu-x86_64-static 上完成；x86-64 主机本地直接执行与默认目标路径已实现，但本环境无 x86-64 主机，尚未实机运行。
+
+## 9. 阶段二实施状态：值聚合与模式匹配（0.5.0-dev）
+
+> 本节记录阶段二的增量；`src/x64.*`（编码器/ELF 生成器）未改动，运行时固定标签集合不变，仅新增 4 条 panic 文案。§6/§8 中"struct/enum/Option/Result/match 暂不支持"的条目由本节更新。
+
+### 9.1 值与内存布局（沿用 §2）
+
+- `Struct`：堆指针，字段 `i` 位于 `[8*i]`，分配大小 `8 * 字段数`；`Enum`：堆指针，`[0]=variant index`，`[8+8*i]=payload 槽 i`，分配大小 `8 + 8 * max_payload_count`。`Option` 即内置枚举（`Some=0, None=1`），`Result` 即内置枚举（`Ok=0, Err=1`）；两者都占 2 个 8 字节槽。
+- `Array` 布局不变。所有值在寄存器/栈槽中仍占 8 字节：Float 存 IEEE-754 位模式，聚合值以指针传递，但 H 值语义要求在所有"拥有值"的位置深拷贝（见 9.3）。嵌套 `Array`/`Struct`/`Enum`/`String` 字段均自然支持。
+- 结构体/枚举分配统一走 `h_rt_alloc`（OOM、过大/溢出尺寸 panic `out of memory`）；数组构造/克隆走 `h_rt_arr_new`（容量上限与乘法溢出检查）；结构体字段数、枚举 payload 槽数在编译期做尺寸检查（异常大时报 `NativeUnsupported`）。
+
+### 9.2 ABI 与新增代码生成辅助
+
+- 运行时固定标签仍为 §4 所列；`src/x64_runtime.*` 仅新增四条 panic 文案数据：`non-exhaustive match`、`unwrap() called on None`、`unwrap() called on Err`、`unwrap_err() called on Ok`。原 `h_rt_arr_clone`（浅拷贝）保留为内部兼容辅助；代码生成器现在使用按具体类型发射的深克隆辅助以处理嵌套聚合。
+- 代码生成器在用户函数之后按需发射两类辅助函数（标签命名空间 `h_clone_T<n>` / `h_eq_T<n>`，不与 `h_fn_*` / `h_rt_*` 冲突），遵循 §3 的 H 调用约定并保持 RBX/RBP/R12-R15 不变、调用前 RSP 16 字节对齐：
+  - `h_clone_T<n>(RDI = value) -> RAX = deep copy`：Array 用 `h_rt_arr_new(len)` 重建并逐元素克隆；Struct 分配 `8*fields` 并逐字段复制/克隆；Enum 分配 `8+8*nslots`，复制 tag，并对**活动变体**的全部 payload 槽按位复制（原始类型/Float/String 指针）或递归克隆（Array/Struct/Enum）；原始类型不生成克隆辅助。
+  - `h_eq_T<n>(RDI = a, RSI = b) -> RAX = 0/1`：支持 Int/Bool/String/Float/Unit/Struct/Enum/Array；Float 使用有序相等（NaN != NaN）；Enum 先比较 tag 再比较活动变体 payload；Struct/Array 递归比较（数组长度不同直接不等）。`!=` 在调用点对结果取反。
+
+### 9.3 语言覆盖（阶段二）
+
+- **结构体**：声明、字面量（字段顺序任意，按字面量书写顺序求值后写入声明槽位）、字段读取（含嵌套字段、数组元素字段、Float 字段）、字段简单赋值与复合赋值、字段整体赋值（深拷贝）、结构体相等/不等、空结构体、泛型数据结构体（如 `Box<Int>` / `Box<Box<Int>>`，无需泛型函数/方法）；结构体作为函数参数/返回值、数组元素、`filled_array` 元素与 `Array.push` 元素。
+- **枚举 + Option/Result**：用户枚举 unit/单负载/多负载/嵌套负载构造（`E::V` 与 `E::V()`、`E::V(args)`）、泛型数据枚举、`Option::Some/None`、`Result::Ok/Err`；枚举相等（tag + 活动负载，含 Option/Result 及 Float NaN 语义）；构造器对聚合负载深拷贝；`?` 运算符（Option 的 None / Result 的 Err 提前返回，成功负载克隆，失败值克隆，可用于块、if/match 分支与循环内）；Option/Result 内建方法 `is_some`/`is_none`/`is_ok`/`is_err`/`unwrap`/`unwrap_err`/`unwrap_or`/`expect`（panic 文案与 ARM64 一致；`unwrap_or` 的默认参数急切求值，与 ARM64 相同）。
+- **match**：Bool/Int（含负数字面量）/String 字面量模式、`_` 通配、标识符绑定（可遮蔽外层，绑定是 scrutinee 负载槽的只读视图，逃逸到 let/赋值/返回/实参/元素时按值深拷贝）、枚举变体模式及**嵌套**负载模式（如 `Wrap::W(Inner::Big(a, b))`、`Wrap::X(Option::Some(v))`）；按 arm 顺序求值并短路；表达式/块 arm；match 作为表达式支持 Int/Bool/String/Float/Struct/Enum/Array/Unit 结果；arm 中的 `return`/`break`/`continue` 正常工作；sema 穷尽性检查未覆盖的运行时兜底为 `panic: non-exhaustive match`（当前合法程序不可达，为后续守卫/or-pattern 留安全网）。未实现守卫/or-pattern/范围/结构体模式（本分支 AST 亦无这些模式）。
+- **运算符/内建修正**：数组 `==`/`!=`（含嵌套数组、Float NaN 语义）现已支持；Float `min`/`max` 修正为 H 语义 `min(a,b) = a < b ? a : b`、`max(a,b) = a > b ? a : b`（使用有序比较选择，NaN 参与时选择第二个操作数；与 ARM64 golden `tests/native_probes/float_nan_compare` 一致）。`Array.push` 接收者从仅局部变量扩展为任意可变位置（局部变量、结构体字段、数组元素），增长后写回原位置。
+- **值语义克隆位置**：`let`/`var` 绑定、赋值、函数实参、函数返回值（`return` 与尾表达式）、结构体字面量字段、枚举构造器负载、数组字面量元素、数组下标赋值、`Array.push` 元素、`filled_array` 每个元素、`Option`/`Result` 的 `unwrap`/`unwrap_err`/`unwrap_or`/`?` 成功负载；所有嵌套聚合递归深拷贝。String 不可变，按指针复制；Float/原始类型按位复制。
+
+### 9.4 仍不支持（清晰 `NativeUnsupported`，诊断以 `x64 backend: ...` 输出且不写半成品二进制）
+
+- 结构体/枚举/trait 的实例方法、静态方法（如 `p.sum()`、`Point::origin()`），以及结构体函数字段调用/闭包型方法（`Option.map`/`and_then`/`map_err`）；闭包/lambda/函数值整体仍不支持。
+- 结构体/枚举/Option/Result 的格式化输出（`println("{}", p)`、`str(p)` 等）；Float 格式化、动态格式串同阶段一。
+- 与阶段一相同的其余限制：Map/Json、IO/时间/进程/网络/线程、FFI/`extern "C"`、`test` 模式、泛型函数/泛型方法、const、字符串索引、`for` over 数组/字符串、`args()` 等。
+- 本分支不支持的 match 扩展：守卫、or-pattern、范围模式、结构体模式（由后续并行工作另行加入 AST/sema）。
+
+### 9.5 验证
+
+- `make -j4`：成功，`-Wall -Wextra` 无警告。
+- `python3 tests/x64/run_x64_tests.py`：**73 passed, 0 failed**（42 个正向/panic 夹具 + 16 个不支持负例 + 15 项 CLI/ELF 检查；原 56 项全部保留且通过）。新增正向/panic 夹具：`structs`、`struct_clone`、`enums`、`match`、`option_result`、`try_op`、`array_compare`（原不支持负例改为正向）、`float_nan_compare`（NaN 比较与 `min`/`max` 回归，期望与 `tests/native_probes` golden 一致）、`cond_shortcircuit`、`cond_shortcircuit_panic`、`oom_filled`（拷贝自 ARM64 回归用例）、`panic_unwrap_none`、`panic_unwrap_err`、`panic_expect_none`、`panic_unwrap_err_on_ok`。不支持负例：移除已支持的 `struct`/`enum`/`array_compare`，新增 `struct_method`、`struct_static`、`struct_fn_field`、`struct_format`、`option_map`。
+- 全量语言用例审计（`tests/run` + `tests/native` + `tests/native_probes` 共 132 个 `.hy` 以 `--target=x86_64-linux` 构建并在 qemu 下运行）：**33 个编译成功，33/33 与 golden stdout/exit/stderr 一致**；99 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**。其中含 `tests/native_probes/option_result_flow`（`?`、`Option`/`Result` 方法、match）与 `float_nan_compare`。
+- ARM64 回归：`python3 tests/run_tests.py` **304 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **187/187**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
+- ASan/UBSan：用与 `tests/run_sanitizers.sh` 相同的 `-O1 -g -fsanitize=address,undefined` 参数构建临时编译器 `build/hydrogen_asan`（未提交），`ASAN_OPTIONS=detect_leaks=0 HYDROGEN_BIN=... python3 tests/x64/run_x64_tests.py` **73/73 通过**（覆盖全部新夹具的编译与运行；编译器端无 ASan/UBSan 报告）。
+- 交叉验证局限同阶段一：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成，未在真实 x86-64 主机本地执行。
