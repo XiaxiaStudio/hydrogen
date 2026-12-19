@@ -3211,6 +3211,11 @@ void emitNativeTcpRuntime(Asm& a) {
         a.mov(X19, X0);  // host String (for the error message)
         a.mov(X20, X1);  // port
         a.addi(X21, SP, 0);  // ws
+        // The resolver workspace is a reusable stack frame: clear the
+        // candidate count so a later tcp_connect resolves fresh.  Without
+        // this, candidates from an earlier call survive (and can wrongly
+        // satisfy a later lookup once 16 stale entries accumulate).
+        a.str(XZR, X21, kOffCands);
         std::string badPort = a.newLabel("tcn_badport");
         std::string badHost = a.newLabel("tcn_badhost");
         std::string k2 = a.newLabel("tcn_k2");

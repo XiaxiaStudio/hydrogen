@@ -27,11 +27,31 @@
 ### Fixed — x86-64 聚合实参过度克隆（O(n²) 内存）
 
 - x64 代码生成在函数/方法/闭包调用边界对每个聚合实参调用深克隆（ARM64 不克隆实参）；递归传递数组实参时按调用次数复制整数组，如 70,000 元素数组递归/join 发生 OOM（`game_codecs` 在 x64 语料被信号杀死）。现移除调用边界克隆：参数与 self 只读，值语义由 let/赋值/return/聚合字面量/闭包捕获/`?`/可变更新等所有权边界克隆保证；`game_codecs` 在 x64 语料通过（匹配 129/157），新增 `tests/x64/recursive_array_args.hy` 回归（30,000 元素数组递归 30,000 次，修正前 ~7GB/被杀）；x64 套件 **139/139**、语料 **157 = 129/28/0**。
+### Added — x86-64 Linux 原生后端阶段三 e：TCP/DNS/IPv6 网络
+
+- 运行时（`src/x64_runtime.cpp` 新增 `emitX64NetRuntime`，仅在 Linux 目标发射）：纯系统调用（socket/connect/bind/listen/accept/sendto/recvfrom/setsockopt/ppoll/openat/read/close/getrandom/clock_gettime/getpid）；`tcp_connect`/`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close` 语义/错误文本与 ARM64 逐字节一致：端口校验、listen 0.0.0.0 + SO_REUSEADDR + backlog 128、read 默认 4096/1 MiB 上限/EINTR 重试/EOF `Ok("")`、write MSG_NOSIGNAL 循环、connect 规范化与分类（IPv4/IPv6 字面量、`[..]`、localhost 候选 [127.0.0.1, ::1]、主机名）、/etc/hosts 扫描、DNS 配置（/proc/self/environ 的 `H_RESOLV_CONF`/`H_DNS_PORT` 测试钩子、/etc/resolv.conf 解析、默认 127.0.0.1 与 8.8.8.8）、connected-UDP + ppoll 1 s 超时 ×2 尝试 ×4 次接收、短包/错 ID 丢弃、TC→DNS-over-TCP（2 字节 framing + SO_RCVTIMEO）、压缩名（16 跳/255 字节）、CNAME 链 ≤8、A 后 AAAA、NXDOMAIN 停止、errno→glibc 文本表。
+- 代码生成（`src/x64_codegen.cpp`）：六个 `tcp_*` 内建在 `evalBuiltinCall` 接入（参数求值顺序同 ARM64）；Windows 目标逐项明确报 `... not supported by the x86_64-windows target yet (planned for W3)`，且不发射任何 Linux 网络辅助代码到 PE。
+- 测试：移除 `tests/x64/unsupported/tcp.*`；新增 `tcp.hy` + 14 个网络夹具（loopback/bulk/peer_closed/errors/numeric_hosts/resolv_missing/resolv_empty/dns_a/dns_cname/dns_multi/dns_tc/dns_retry/dns_v6/dns_errors）与 `.env`/`.dns` 环境注入；`tests/x64/run_x64_tests.py` 增加回环 `MockDnsServer`（UDP+TCP 同端口：A、大小写/尾点、CNAME、两跳 CNAME、TC→TCP、错 ID 重试、AAAA ::1、NXDOMAIN、截断应答）与端口 39311–39322 串行夹具。x64 套件 **172 passed, 0 failed**（149 正向/panic + 2 unsupported + 21 CLI/ELF）；语料 162 = 148 匹配 / 14 不支持 / 0 失败（无 TCP 语料夹具）；`run_tests` 428、golden 286/286、stability 44、Windows 本地 174、sanitizer 通过（分支 x64 152/152；合并后复测见 docs/X64_BACKEND.md §18）。
+- 兼容性发现：ARM64 `tcp_connect` 从未清零候选数组 `kOffCands`，同一进程多次 connect 会累积陈旧候选（16 个后丢弃新候选），导致后续解析结果依赖历史；x64 每次 connect 重置候选（参考语义，单次连接/新状态逐字节一致）；随后已在 ARM64 `h_rt_tcp_connect` 入口清零 `ws+kOffCands` 修复（见 Fixed 条）。另两者都保留 ARM64 的数字判定 quirk（`999.1.1.1` 等因含 `.` 视为主机名）。
+- 限制：`tcp_listen` 仅 IPv4 0.0.0.0；IPv6 仅客户端连接；无 TLS/search 域/DNS 缓存；单次 recvfrom；Windows/Winsock 属 W3。
+
+### Added — ARM64 迭代器协议（`Iterator<T>`、惰性适配器、`for x in it`）
+
+- 新 `TypeKind::Iterator` 与预注册内建类型 `Iterator<T>`（前导，保留名）：8 字节堆状态机节点 `[next_fn, clone_fn, state...]`，按迭代器种类与具体元素类型发射专用 next/clone 辅助函数（Array/Range/String/Map/Filter/FilterMap/Take/Skip/Zip/Enumerate/Chain/Rev）。
+- 源：`Array.iter()/into_iter()`（快照）、`String.iter()/into_iter()`（字节→1 字节 String）、`(a..b)`/`(a..=b)` 的 `.iter()/into_iter()`、`Map.iter()/into_iter()`→`Iterator<IterPair<K,V>>`、`Map.keys_iter()/values_iter()`；`Iterator.into_iter()` 返回快照。
+- 惰性适配器：`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`（`rev` 为急切：收集-反转-返回数组迭代器）；`take(0)` 不拉取、take/skip 不过度消费、zip 最短、enumerate 0 基、chain 先左后右。
+- 消费：`next`→`Option<T>`、`collect`→`Array<T>`、`count`、`any`/`all`/`find`（短路不多拉取）、`fold`/`reduce`、`last`、`nth`（负/OOB→None）。
+- 内建结构体 `IterPair<A,B>{first,second}`（zip/Map.iter）与 `Indexed<T>{index,value}`（enumerate），支持字段访问/字面量/结构体模式/克隆/相等/str；`Iterator<T>` 可用于局部/字段/数组/Map/Option/Result/参数返回/泛型（含 trait 约束）/闭包捕获（只读快照），并像 `Box<T>` 一样断开值递归环；`for` 仍不接受用户 struct/enum。
+- 值语义：每次复制（let/赋值/for/适配器）深克隆为独立快照；`next()` 只在可变 place 原地推进（var 变量/字段/元素），不可变变量与临时值编译错误（`cannot mutate receiver of mutating method 'next'...`）。
+- 测试：+4 run（iterators_core/iterators_consumers/iterators_for_control/iterators_semantics）、+10 compile_fail（非可迭代 for、不可变/临时 next、适配器类型、非 bool filter、未知方法、非迭代器 zip、chain 类型不匹配、collect 期望类型、Iterator 元数）、fmt messy 覆盖；`run_tests` **428**、golden **286/286**、x64 套件 **172/0**、语料 **162 = 148/14/0**（4 个 iterator run 夹具在 x64 计为不支持）；LSP 方法 hover；SPEC 新 §8.1。
+- 限制：不支持用户自定义 `Iterator`/`IntoIterator` trait（缺关联类型/泛型 trait 方法/mutating 接收者；由内建状态机覆盖，已在 SPEC 说明）；`rev` 急切；无 `sum/min/max/flat_map/peekable/step_by/take_while/skip_while`；`collect` 仅 `Array<T>`；Iterator 不可相等/格式化/Map 键/dyn 载荷；bump 分配不回收；LSP 无定义跳转（内建无源码声明点）。
+- 未解决：无（所有列出的验证均通过）。
+
 ### Added — x86-64 Linux 原生后端阶段三 e：线程/JoinHandle、Channel/TLS、panic 传播与 `test` 模式
 
 - 运行时（`src/x64_runtime.*`）：裸 `clone`(56)+`mmap`(9) 每线程 1 MiB 栈+`futex`(202)+`exit`(60)/`exit_group`(231)；线程身份走 FS base（`arch_prctl(ARCH_SET_FS)`/`CLONE_SETTLS`；worker FS=`ThreadState*`，主线程 `_start` 清 0）；`h_rt_panic` 线程感知（主线程原路径，worker 记录 error+done futex 唤醒并 `exit(60)`）；`h_rt_alloc` 经 `xchg` 自旋锁线程安全；`h_rt_thread_spawn`（closure ABI：R10=env=closure+8、RAX 调用；失败 panic `failed to create thread`）、`h_rt_thread_join_capture`（futex 等待 + 取出 error，二次 join 返回 0）、`h_rt_thread_join`（在调用者上重新 panic，主线程 exit 101）、嵌套 spawn/join；`h_rt_channel_*`（无界/有界 FIFO 链表、`send`/`recv` 阻塞、`try_send` 0/1、`try_recv` Option、`len`/`is_empty`/`is_closed`/`close` 唤醒全部；panic 文本与 ARM64 逐字节一致；`xchg` 新增 `Asm::xchg(Mem, reg)`）。
 - 代码生成（`src/x64_codegen.cpp`、`src/main.cpp`）：`Channel<T>`/`JoinHandle<T>` 类型、`spawn`/`channel`/`channel_bounded` 内建、Channel 与 JoinHandle 方法/内建、Float/聚合/闭包值语义（经 `h_clone_T`/回调克隆）；`test` 模式 `generate(testMode=true)`（每 test 发射 `h_test_<index>`，`h_main` 用 spawn/join_capture 运行并输出 `test <name> ... ok`/`FAILED: <msg>`/`<passed> passed, <failed> failed`/`no tests found`，退出码与 ARM64 逐字节一致）；`hydrogen test --target=x86_64-linux` 可用；Windows 目标继续拒绝 `test` 模式（明确诊断）且不发射线程运行时（`spawn`/`Channel`/`JoinHandle` 清晰 `x86_64-windows target yet` 诊断）。
-- 测试：`tests/x64` **158 passed, 0 failed**（134 正向/panic + 3 unsupported + 21 CLI/ELF；原 `channel.hy`/`thread_handle.hy` 负例转正，新增 threads/thread_panic/thread_panic_join/threads_shared/channel_basic/channel_bounded/channel_bounded_capacity_panic/channel_closed_panic/unbounded_channel_try_send/bounded_channel_* 等 17 夹具与 `channel_values` 克隆语义、`tests/x64/test_blocks/{core,fail,panic,empty}` 与 5 项 test-mode CLI 检查）；跨目标语料 **157 = 147 匹配 / 10 不支持 / 0 失败**（解锁 18 个 Channel/线程用例；剩余 Box 3、dyn Trait 4、ffi_demo、range/struct 模式 2）；`tests/run_tests.py` 410、`native_diff` 271/271、stability 44、windows 本地 174、sanitizer（分支 x64 157/157）通过；合并 main 后复测（含聚合实参共享）全绿。
+- 测试：`tests/x64` **158 passed, 0 failed**（134 正向/panic + 3 unsupported + 21 CLI/ELF；原 `channel.hy`/`thread_handle.hy` 负例转正，新增 threads/thread_panic/thread_panic_join/threads_shared/channel_basic/channel_bounded/channel_bounded_capacity_panic/channel_closed_panic/unbounded_channel_try_send/bounded_channel_* 等 17 夹具与 `channel_values` 克隆语义、`tests/x64/test_blocks/{core,fail,panic,empty}` 与 5 项 test-mode CLI 检查）；跨目标语料 **157 = 148 匹配 / 10 不支持 / 0 失败**（解锁 18 个 Channel/线程用例；剩余 Box 3、dyn Trait 4、ffi_demo、range/struct 模式 2）；`tests/run_tests.py` 410、`native_diff` 271/271、stability 44、windows 本地 174、sanitizer（分支 x64 157/157）通过；合并 main 后复测（含聚合实参共享）全绿。
 - 限制：固定 1 MiB 栈无 guard page；无线程 detach/取消/超时/select；bump 分配器不回收（线程栈/队列节点不释放）；单 `seq` futex 字惊群无害；无真实 x86-64 裸机验证（qemu-x86_64-static；WSL/Windows 待主机开机）。
 
 ### Added — x86-64 Linux 原生后端阶段三 e：IO/时间/进程/环境与 JSON
@@ -55,6 +75,11 @@
 - 真实 Windows 11 主机 `win` 验证（2026-12-19，用户已将 `F:\H` 设为 360 信任区，测试目录 `F:/H/hydrogen-remote`；不关闭/绕过安全软件）：`tests/windows` 全部 142 项通过（hello/panic 101/assert/exit 7/eprintln/UTF-8/空/纯语言/196 KiB 大输出）；`tests/x64`（除 `args`）**106/106** 通过并与 Linux golden 逐字节一致；`remote_run.py` 自测 22 项（含 Windows 传输与 PE64 导入冒烟）。
 - PE 元数据加固（`src/pe64.*`）：确定性 PE CheckSum（16 位折叠和 + 文件长度，写入 `opt+64`）；默认生成 `.rsrc` 章节（RT_VERSION id 1：VS_VERSION_INFO 1.0.0.0 + 字符串；RT_MANIFEST id 1：asInvoker/uiAccess=false/supportedOS Win7–11/dpiAware/longPathAware 清单）；`Options::addDefaultResources`/`computeChecksum`/版本四元组可配置；资源目录树/校验和可独立解析验证。`make test-pe64` **1082 C++ / 3802 Python / 10 夹具**；`pe_checksum`/资源树/清单/toggle/确定性测试；PE 自测含 6→10 golden（旧夹具关闭资源以保持字节稳定）。
 - 合并后 Windows 目标：共享 `Json` 运行时可用（`tests/windows/json.hy`）；IO/时间/进程 builtin 明确拒绝（W1 待做）；`tests/tools/x64_pe_test.cpp` 60 项、`run_windows_tests.py` 本地 **174 passed**（含 `json.hy` 夹具）；真实 Windows 复验待主机开机（PE 加固与 JSON 夹具在真机上待验）。
+
+### Fixed — ARM64 `tcp_connect` 候选列表跨调用污染
+
+- ARM64 `h_rt_tcp_connect` 的解析工作区位于复用栈帧，从未清零 `ws+kOffCands` 计数：同一进程多次 `tcp_connect` 时旧候选累积（16 个后丢弃新候选），可导致后续主机名/IPv6-only 连接错误命中先前候选（复现：先连接 `127.0.0.1:39417` 到 IPv4 监听器，再连接 `[::1]:39417` 本应 `connect: Connection refused`，却返回 ok 连接到旧 IPv4 候选）。
+- 修复：函数入口 `str xzr, [x21, #kOffCands]` 清零候选计数（与 x64 实现一致；每次连接重新解析，hosts/DNS 候选顺序与单次连接行为逐字节不变）。新增回归 `tests/run/tcp_repeated_connect.hy`（c1 ok / c2 refused / c3 ok）；`run_tests` **430**、golden **286/286**、语料 **162 = 148 匹配 / 14 不支持 / 0 失败**、x64 套件 172/0。`tests/tools/rt_net_test.cpp` 既有用例全部通过。
 
 ### Fixed — ARM64 快速路径大立即数减法
 
@@ -252,7 +277,7 @@
 - FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数的 C ABI 调用、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
 - 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；普通数组容量上限 2^28、单次分配上限 4GiB（超限 OOM panic）；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
 - 稳定性：见上「Stability — 编译器抗崩溃加固」与 `docs/STABILITY.md`；用户程序无界递归/极深递归仍可能耗尽栈并由信号终止，bump allocator 不回收内存
-- 新功能仍未做：关联类型、泛型 trait 方法、`impl Trait`、迭代器协议、同步原语、运算符重载、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等；`dyn Trait`、`Box<T>`/递归类型与 range/struct 模式已在 ARM64 实现，x64/Windows 尚未接入
+- 新功能仍未做：关联类型、泛型 trait 方法、`impl Trait`、用户自定义迭代器/`IntoIterator` trait（内建 `Iterator<T>` 协议已在 ARM64 实现）、同步原语、运算符重载、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等；`dyn Trait`、`Box<T>`/递归类型与 range/struct 模式已在 ARM64 实现，x64/Windows 尚未接入
 - 运行时堆来自 bump allocator 不回收；线程栈 1MiB 不回收；每线程创建有固定内存成本
 
 ## 0.4.0 — 2026-12-19
