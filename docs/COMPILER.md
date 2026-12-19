@@ -246,6 +246,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 稳定性保障、边界与验证记录见 [STABILITY.md](STABILITY.md)。
 
+- 发布门禁脚本：`tests/release_check.py`（`--full` 追加 sanitizer/fuzz/x64 数学/PE64 自测；`--remote-host win` 追加真实 WSL x64 与远程运行器自测；`--require-remote` 把远程失败计入门禁；生成 `tests/release_check_report.md`（不入库））。2026-12-19 在 main 实跑：9/9 步通过（run-tests 364、golden 237、x64 130、corpus 118/27/0、stability 44、large-frame 20、x64-selftest）。
 - 端到端测试：`tests/run_tests.py`（当前 **364 passed, 0 failed**）
   - `tests/run/*.hy`（79）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
   - `tests/test_blocks/*.hy`（1）：`hydrogen test`（原生 test 模式）。
