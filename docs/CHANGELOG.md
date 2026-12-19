@@ -129,7 +129,7 @@
 ### Verification — real x86-64, real Windows PE64 imports, SSH/WSL remote runner (2026-12-19)
 
 - 新增 `tests/tools/remote_run.py`（SSH 远程夹具运行器：Linux/Windows/WSL 三种传输；`--suite x64|run|probes|corpus|all`、`--fixture`、`--filter`、`--keep`、`--dry-run`、`--transport-test`、`--exe/--expect-exit/--expect-out`、`.win.*` golden 覆盖、args/stdin/env/`.hydrogen`/`noexec_fixture` 准备）与 `tests/tools/remote_run_selftest.py`（23 项通过：fake-ssh Linux 协议、真实 Windows 文件捕获、PE64 导入冒烟、WSL x64 子集）
-- **真实 x86-64 验证**：`--platform wsl` 经 `win` 主机上的 WSL2（真实 Linux x86-64 内核）运行 `tests/x64` 全部正向/panic 夹具 **98 passed, 0 failed**（此前仅 qemu 用户态）；裸机 x86-64 主机仍不可用
+- **真实 x86-64 验证**：`--platform wsl` 经 `win` 主机上的 WSL2（真实 Linux x86-64 内核）运行 `tests/x64` 全部正向/panic 夹具 **98 passed, 0 failed**；`--suite corpus`（run+probes）**90 passed, 0 failed, 38 skipped**（跳过项均为 x64 明确不支持：Map/Json/Channel/线程/IO/时钟）；合计 188 个 x64 支持夹具在真实 x86-64 Linux 上全部通过（此前仅 qemu 用户态）；裸机 x86-64 主机仍不可用
 - **真实 Windows 验证**：`tests/tools/pe64_run_smoke.cpp` 生成的 PE64（导入 KERNEL32 `GetStdHandle`/`WriteFile`/`ExitProcess`）在真实 Windows 上输出 `Hello from PE64 on Windows!`、退出码 7；PE64 写入器导入表/IAT/`FF 25` stub/Win64 入口实测工作；`docs/PE64_DESIGN.md` 更新验证结论与未验证项
 - `docs/CROSS_PLATFORM.md` §6.10/§8、`docs/STABILITY.md`、`docs/COMPILER.md` 记录上述验证与 WSL 传输设计
 

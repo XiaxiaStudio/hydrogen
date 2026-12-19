@@ -287,7 +287,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 
 > **实现状态（2026-12-19）**：`tests/tools/remote_run.py` 与 `tests/tools/remote_run_selftest.py` 已实现并合入 main（`8615d5b`/`4f25e2d`/`26dbce5` 及后续）。传输模式：**Linux**（本地/远程 ssh 主机）、**Windows**（OpenSSH Server + PowerShell 文件捕获）、**WSL**（经 Windows SSH 主机在 WSL 发行版中执行 Linux 二进制）。验证结果：
 > - 协议自测（`remote_run_selftest.py --windows-host win --wsl-host win`）：**23 项通过**——fake `ssh`/`scp` 的 Linux 全流程（参数/标准输入、run/probes/x64 子集、不匹配失败、`--keep`、`--dry-run`、runtime_io_edges 准备）、真实 Windows 文件捕获传输、真实 Windows 上 PE64 `minimal.exe` 与导入冒烟、WSL x64 子集；
-> - **真实 x86-64 验证**：通过 `win` 主机上的 WSL2（`docker-desktop` 发行版，Linux x86-64 内核）运行 `tests/x64` 全部正向/panic 夹具：**98 passed, 0 failed**（`--platform wsl`；8 个 unsupported 负例为编译期检查，不远程执行）；裸机 x86-64 主机仍不可用；
+> - **真实 x86-64 验证**：通过 `win` 主机上的 WSL2（`docker-desktop` 发行版，Linux x86-64 内核）运行 `tests/x64` 全部正向/panic 夹具：**98 passed, 0 failed**；另运行 `--suite corpus`（run+probes）：**90 passed, 0 failed, 38 skipped**（跳过项均为 x64 明确 `x64 backend:` 不支持：Map/Json/Channel/线程/IO/时钟等）；合计 188 个 x64 支持的夹具在真实 x86-64 Linux 上全部通过；裸机 x86-64 主机仍不可用；
 > - **真实 Windows 验证**：`tests/tools/pe64_run_smoke.cpp` 生成的 PE64（导入 KERNEL32 `GetStdHandle`/`WriteFile`/`ExitProcess`）在 `win` 上实测 stdout=`Hello from PE64 on Windows!`、退出码 7——PE64 写入器的导入表/IAT/`FF 25` stub/Win64 入口在真实 Windows 加载器下工作。
 > H 的 Windows 后端（W0）尚未接入，因此还没有用 H 生成的 `.exe` 做远程夹具测试；`--transport-test --exe ... --expect-exit/--expect-out` 可复验任意 PE。
 
