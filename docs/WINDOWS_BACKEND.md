@@ -1,6 +1,6 @@
 # x86-64 Windows 后端实施设计（PE64 / Win64）
 
-> 状态：**W0 已实现并在真实 Windows 上验证**（2026-12-19）；W1–W5 待做。当前已有：独立 PE64 写入器 `src/pe64.*`、PE64 目标构建器 `x64::Asm::buildPe64()`（`src/x64_win.cpp`）、`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）、Win64 运行时的 `h_rt_write`/`h_rt_exit`/`h_rt_alloc` 与入口 `h_entry`、`tests/windows/` 夹具与本地结构测试 `tests/windows/run_windows_tests.py`、SSH 远程夹具运行器 `tests/tools/remote_run.py`（Windows 文件捕获 + WSL 传输）。真实 Windows 上 hello/panic/assert/exit/eprintln/UTF-8/空输出/纯语言运行时/196 KiB 大输出全部通过；`tests/x64/*.hy` 中除 `args.hy` 外的 106 个夹具已在 `win` 上跑通（详见 §7）。目标机 `win`：Windows 11 专业工作站版、OpenSSH Server、PowerShell 5.1、WSL2（`docker-desktop` x86-64）。
+> 状态：**W0 已实现并在真实 Windows 上验证**（2026-12-19）；W1–W5 待做。当前已有：独立 PE64 写入器 `src/pe64.*`、PE64 目标构建器 `x64::Asm::buildPe64()`（`src/x64_win.cpp`）、`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）、Win64 运行时的 `h_rt_write`/`h_rt_exit`/`h_rt_alloc` 与入口 `h_entry`、`tests/windows/` 夹具与本地结构测试 `tests/windows/run_windows_tests.py`、SSH 远程夹具运行器 `tests/tools/remote_run.py`（Windows 文件捕获 + WSL 传输）。真实 Windows 上 `tests/windows/` 全部夹具（hello/panic/assert/exit/eprintln/UTF-8/空输出/纯语言运行时/196 KiB 大输出）通过；另抽测了 19 个 `tests/x64` 纯语言夹具（首轮 18 个通过，`panic_oob` 重试后通过；见 §7）。完整 `tests/x64` 套件**未**在 Windows 上跑完（W0 不要求；且主机安全软件 360 会对新建未签名 EXE 报毒/隔离，详见 §6、§7）。目标机 `win`：Windows 11 专业工作站版、OpenSSH Server、PowerShell 5.1、WSL2（`docker-desktop` x86-64）。
 >
 > 相关：[CROSS_PLATFORM.md](CROSS_PLATFORM.md)（§4 ABI、§5 平台抽象、§6 SSH→Windows 验证、§7 W0–W5）、[PE64_DESIGN.md](PE64_DESIGN.md)、[X64_BACKEND.md](X64_BACKEND.md)、[1.0_PLAN.md](1.0_PLAN.md)。
 
@@ -60,6 +60,7 @@
 - `WriteFile` 对控制台句柄可能发生部分写/字符转换（控制台按当前代码页解释字节）；测试用文件重定向（`remote_run.py` 捕获 `stdout.bin`/`stderr.bin`）验证字节输出；`run --stream` 的终端显示受代码页影响，文档说明。
 - `VirtualAlloc` 失败返回 NULL（非负 errno）；OOM 判断改为 NULL/溢出检查；堆上限与 Linux 对齐（`panic: out of memory`）。
 - panic 退出码 101、普通退出码 `h_main` 返回值（0/1 等）与 Linux 一致；`h_rt_exit` 不再返回。
+- 退出码宽度：Windows 进程退出码是传给 `ExitProcess` 的 32 位 `UINT`（`h_main` 返回值/`exit(code)` 的低 32 位，完整保留）；Linux shell 的 `wait` 状态只保留低 8 位。W0 测试值 0/7/42/101 在两边一致。
 - 线程/同步（W2）：`CreateThread`/`WaitForSingleObject`/`GetExitCodeThread`；TLS 用 `TlsAlloc`/`TlsGetValue`/`TlsSetValue`（线程身份/panic 状态/FFI 桥）；Channel 用 `SRWLOCK`+`CONDITION_VARIABLE` 或 `CRITICAL_SECTION`+`SleepConditionVariableCS`；`JoinHandle` 等待线程句柄并重抛 panic。
 - 网络（W3）：`ws2_32`（`WSAStartup`、`getaddrinfo`、`socket/connect/send/recv/bind/listen/accept/closesocket`、`WSAGetLastError`）；DNS 交系统 `getaddrinfo`（与 Linux 自研 DNS 的差异文档化）；回环测试优先。
 - 文件（W1）：`CreateFileW`/`ReadFile`/`WriteFile`/`SetFilePointerEx`/`GetFileSizeEx`/`CloseHandle`/`DeleteFileW`/`GetFileAttributesW`；UTF-8↔UTF-16 转换（非法 UTF-8 策略明确）；错误映射到现有错误文本。
@@ -73,7 +74,7 @@
 - **纯语言夹具**：`tests/x64/*.hy` 在 Windows 上应输出与 Linux 一致（argv 数量/内容、panic 文本、退出码一致）；用 `remote_run.py --platform windows --target x86_64-windows --suite x64` 在真实 Windows 运行；必要时用 `.win.out/.win.exit/.win.err` 覆盖（须记录理由）。
 - **平台内建夹具**（路径/环境/进程/时间/网络/文件权限）：Windows 语义不同的用 `.win.*` 覆盖或单独 `tests/windows/` 夹具；不弱化 Linux golden。
 - **结构验证**（已实现）：`tests/windows/run_windows_tests.py` 在 Linux 本地构建全部 `tests/windows/*.hy`，独立解析 PE：头/节/导入目录/ILT/IAT/Hint-Name/KERNEL32 四个函数/`FF 25 rel32` 桩与 IAT 目标/`h_entry` 指令序列与 ExitProcess 调用/无重定位与非 ASLR/段大小；并检查 CLI（`--target` 别名、默认 `.exe`、Linux ELF 不变、`run`/`test`/`args()`/FFI/未知目标诊断），再编译运行 `tests/tools/x64_pe_test.cpp`（`buildPe64` 单测，含 Abs64+DIR64、未对齐拒绝、RIP 相对 `movAbs`、重复/未定义 import 等 58 项）。`--host win` 额外用 `remote_run.py` 在真实 Windows 上跑全部夹具（含 196608 字节单次写出的大输出，经 `--expect-out-file` 比较）。
-- **真实运行在 `win` 上做（Windows 11）**：`remote_run.py --host win --target x86_64-windows --platform windows --fixture tests/windows/hello.hy` 等；`--suite x64` 可跑整个 `tests/x64/*.hy`（需排除 `args`，W1 才支持）。
+- **真实运行在 `win` 上做（Windows 11）**：`remote_run.py --host win --target x86_64-windows --platform windows --fixture tests/windows/hello.hy` 等；`--suite x64` 可跑整个 `tests/x64/*.hy`（需排除 `args`，W1 才支持）。**注意**：主机上的 360 Safe 会把部分新构建的未签名 EXE 判为病毒并拦截/隔离（现象见 §7.3），测试前需与用户协调把远程测试目录（`%TEMP%/hydrogen-remote` 或 `HYDROGEN_REMOTE_DIR`）加入白名单；不要关闭或绕过安全软件，也不要在报毒期间反复执行新 EXE。
 - **真实 Windows 验证**：`win` 主机（OpenSSH + PowerShell 5.1）；`remote_run.py --transport-test --exe ... --expect-exit/--expect-out` 可用于任意 PE 冒烟；`pe64_run_smoke` 已实测导入/退出码。
 - **非目标**：Windows ARM64（1.x）、DLL 导出、SEH/C++ 异常、`.pdata` 展开（调试/回溯 L1 可选）、MSVC CRT/libc 依赖、图形驱动/GPU；不依赖 Wine。
 
@@ -93,9 +94,59 @@
 - Win64 ABI 细节（shadow space/对齐/callee-saved/参数映射）→ 用 `pe64_run_smoke` 级小步骤与反汇编/真机断言逐项验证；W0 先只做 4 个 import。
 - 入口/退出码/panic 文本不一致 → 复用现有 panic 逻辑并真机比对 `.exit/.err`。
 - 控制台/UTF-8 编码、argv 引号规则 → 文件捕获协议 + `CommandLineToArgvW`/`GetCommandLineW` 与 Linux 语义对齐测试（含空格/引号/Unicode 参数）。
-- Windows 防御策略/EDR 拦截 → `HYDROGEN_REMOTE_DIR` 可配置；失败诊断明确；不自动关闭安全软件。
+- Windows 防御策略/EDR/杀毒软件拦截（**已实测**：主机 `win` 上的 360 Safe 对新建未签名 PE 报毒）→ 观察到 `Start-Process` 抛“拒绝访问”、`run.ps1` 未写出 `rc.txt`、上传的 `prog.exe` 从远程临时目录消失；同一夹具重试有时可通过。`HYDROGEN_REMOTE_DIR` 可配置；失败诊断明确；**不关闭/不绕过安全软件**；需与用户协调白名单测试目录，并考虑后续加固 PE 元数据（校验和/版本资源/清单、更接近常规工具链的节布局）以降低误报。W0 的 `tests/windows/` 夹具在 360 告警出现之前已全部真机通过（见 §7.2–§7.3）。
 - 代码量较大 → 分 W0–W5 提交/合并，每个阶段保持 ARM64/Linux x64 全绿；`docs/X64_BACKEND.md` 或新章节记录阶段结果。
 
 ---
 
 *本文件随实施更新；完成后结果并入 [X64_BACKEND.md](X64_BACKEND.md) 的 Windows 章节与 CHANGELOG。*
+
+## 7. W0 实施结果（2026-12-19）
+
+### 7.1 提交与文件
+
+分支 `feat/win64-w0`（基线 `ad8c69e`，并合并了 `main` 的 Box<T>/release_check 更新以做本地门禁；未 push）：
+
+- `src/x64.hpp`：`X64Target`、`Pe64ImportSlot`/`Pe64Image`、`Asm::buildPe64()` 声明、`setRipRelativeAbs()`；`#include "pe64.hpp"`。
+- `src/x64.cpp`：`movAbs()` 在 `setRipRelativeAbs(true)` 时发射 `lea reg,[rip+sym]`（默认关闭，ELF 输出逐字节不变）。
+- `src/x64_win.cpp`（新）：`Asm::buildPe64()` 实现（`.text`+8 字节对齐 import 桩槽、`.data`、`pe64::Builder`、fixup 回填、`__imp_<fn>` 合成标签、Abs64/DIR64 对齐支持、错误路径）。
+- `src/x64_runtime.hpp/.cpp`：`X64Target` 参数；Windows 版 `h_rt_write`/`h_rt_exit`/`h_rt_alloc`（`emitX64WinWrite/Exit/Alloc`）与 `h_entry`（`emitX64Start`）；Linux 实现与其余运行时标签原样保留。
+- `src/x64_codegen.hpp/.cpp`：`generate(testMode, target)`；`target_` 状态；Windows 下启用 RIP 相对 `movAbs`、`args()` 清晰拒绝、FFI/test 模式诊断带 `x86_64-windows`；`run()` 末尾走 `buildPe64("h_entry", {KERNEL32: ExitProcess, WriteFile, GetStdHandle, VirtualAlloc})`。
+- `src/main.cpp`：`x86_64-windows` 及别名解析、默认 `.exe` 输出、`run`/`test` 的 Windows 诊断、`x64 backend:` 前缀、帮助文本。
+- `Makefile`、`tests/run_sanitizers.sh`：链接/编译 `src/x64_win.cpp`、`src/pe64.cpp`。
+- `tests/tools/remote_run.py`：`--expect-out-file`（大输出比较）；`tests/tools/x64_pe_test.cpp`（新，`buildPe64` 单测 58 项）；`tests/windows/`（9 个 `.hy` 夹具 + golden + `run_windows_tests.py`）；`docs/WINDOWS_BACKEND.md`、`docs/X64_BACKEND.md` §15。
+
+### 7.2 本地验证（ARM64 Linux 主机，合并 `main` 后）
+
+- `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
+- `python3 tests/run_tests.py`：**380 passed, 0 failed**。
+- `python3 tests/native_diff.py --write-report`：**250/250 passed, 0 failed**（报告仅 churn，已恢复）。
+- `python3 tests/x64/run_x64_tests.py`：**130 passed, 0 failed**（Linux ELF 路径与 CLI 不变）。
+- `python3 tests/x64_corpus_audit.py`：**total=148 matched=118 unsupported=30 failures=0**。
+- `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过。
+- `X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**（152 指令用例/4 ELF 夹具，`buildElf` 编码逐字节不变）；`python3 tests/x64_large_frame_diff.py` **cases=20 failures=0**；`make test-x64-math` **10873 cases, 0 mismatches**。
+- `python3 tests/windows/run_windows_tests.py`（仅本地）：**140 passed, 0 failed**（9 个夹具的 PE 结构检查、12 项 CLI/诊断检查、`x64_pe_test` 58 项且零编译警告）。
+- `python3 tests/tools/remote_run_selftest.py`（不带 `--windows-host`）：**20 passed, 0 failed**；此前带 `--windows-host win`：**22 passed, 0 failed**（`make test-pe64` 后；含 Windows transport + `pe64_run_smoke` 导入冒烟）。
+- `bash tests/run_sanitizers.sh`：本 agent 在最终验证期间被临时 429 中断；由 lead 在合并后的 main 上重跑并记录（见 docs/X64_BACKEND.md §15 与提交报告）。
+
+### 7.3 真实 Windows 验证（主机 `win`；在 360 告警出现前完成）
+
+- `python3 tests/windows/run_windows_tests.py --host win`：**142 passed, 0 failed**。全部 `tests/windows/` 夹具经 `remote_run.py`（PowerShell 文件重定向捕获 stdout/stderr/rc）逐字节比对通过：
+  - `hello`（多行 println + print 无换行）、`panic`（stdout `before panic\n`，stderr `panic: boom\n`，退出码 101）、`assert`（stderr `panic: custom assert message`，退出码 101）、`exit_code`（退出码 7）、`eprintln`（stdout/stderr 分流，格式参数）、`utf8`（`héllo, 世界, 🚀, αβγδ` 字节一致，`"café".len()==5`）、`empty`（空输出，退出码 0）、`pure`（字符串/数组/格式化/数学/parse/struct/闭包/泛型/Map/Option/Result，输出与 ARM64/Linux golden 一致）、`large`（196608 字节单次写出，`--expect-out-file` 比较通过）。
+- 抽测 `tests/x64/*.hy` 纯语言夹具（19 个：hello、arith、control、for_loops、funcs、cond_shortcircuit、strings、arrays、array_methods、map、closures、generics_advanced、traits_dispatch、float_math、dynamic_format、option_result、panic_plain、panic_oob、eprintln）：首轮 **18 passed, 1 failed**（`panic_oob` 因主机拦截未产出 `rc.txt`）；随后 `panic_oob` 重试通过。另测 `panic_div`、`panic_string_oob`、`panic_assert`、`panic_fmt_not_enough` 首轮通过；`panic_oob_neg` 第 2 次通过、`panic_oom` 第 3 次通过（首轮均为同一主机拦截现象）。这些结果说明复用运行时（字符串/数组/Map/闭包/泛型/trait/Float 数学/格式化/panic 101 与 stderr）在真实 Windows 上行为与 Linux golden 一致。
+- **完整 `tests/x64` 套件未在 Windows 上跑完**：按 lead 指示停止（W0 不要求；W1+ 的 args/IO/时间/线程/网络/FFI/test 模式本来就不属于 W0）。在停止前已确认除 `args.hy`（`args()` 被清晰拒绝）外的 106 个正向夹具均可在 Linux 上交叉编译为 PE（本地构建验证），但未全部在 Windows 真机执行。
+
+### 7.4 主机安全软件（360 Safe）观察
+
+用户报告主机上的 360 Safe（`D:\Program Files (x86)\360\360Safe\360tray.exe`）会把测试 EXE 报为病毒；本 agent 未直接看到 360 弹窗/日志，也未尝试关闭、绕过或修改任何安全软件。运行中可直接观察到的现象：
+
+- PowerShell `Start-Process` 失败：`Start-Process : 无法进行此操作: 拒绝访问。`（SSH 输出为 GBK 乱码，stderr 形如 `�ܾ����ʡ�`）；`cmd` 运行同一 EXE 也报 `拒绝访问。`（Access is denied）。
+- 远程运行目录里 `run.ps1`、`out.bin`、`err.bin` 存在，但上传的 `prog.exe` 消失且 `rc.txt` 未生成，例如 `C:/Users/Xiaxia212/AppData/Local/Temp/hydrogen-remote/1797683064-345878-1ab02a/panic_oob/`（`--keep` 后检查）；`scp` 下载报 `rc.txt: No such file or directory`。
+- 同一夹具/同类小程序（数组字面量、越界、OOM panic）重试多次后可通过，具有间歇性；`tests/windows/` 全部夹具在告警出现前一次性通过。未捕获到隔离区路径（未读取 360 日志；`Get-MpThreat*` 为空，因为主机使用的是 360 而非 Defender）。
+- 处置：收到 lead 指示后**已停止所有新的真实 Windows 运行**；不自动关闭/绕过安全软件；后续需与用户协调白名单远程测试目录，并加固 PE 元数据（校验和/版本资源/清单、常规节布局等）以降低误报后再继续真机测试。
+
+### 7.5 偏差与剩余限制
+
+- **实现偏差**：`buildPe64` 位于 `src/x64_win.cpp`（而不是 `src/x64.cpp`），避免既有只链接 `x64.cpp` 的测试/工具需要额外链接 `pe64.cpp`；`Asm::buildPe64` 声明仍在 `x64.hpp`。Windows 目标用 RIP 相对 `lea` 取代 `movabs`，W0 生成物无 `.reloc`/非 ASLR；对齐 Abs64 + DIR64 路径已实现但仅做了本地结构单测，**未**在真实 Windows 上验证 ASLR 重定位加载。
+- **W0 未覆盖（W1+）**：`args()`（编译期清晰拒绝；入口不捕获命令行）、stdin/`read_line`、环境变量、文件 IO、`clock`/`monotonic_ms`/`sleep`、`exec`、堆上限细调、线程/TLS/Channel/JoinHandle、test 模式、Winsock/JSON、FFI/LoadLibrary/回调、图形/音频。`hydrogen run/test --target=x86_64-windows` 仅给出清晰错误（编译器本身尚未移植到 Windows）。
+- **其他**：无 `.pdata`/SEH 展开（W0 不需要）；交互控制台 UTF-8 显示受代码页影响（重定向字节正确）；PE 校验和为 0、无版本资源/清单，可能加剧杀毒误报（后续加固）；真实 Windows 仅在 Windows 11 主机 `win` 上验证。
