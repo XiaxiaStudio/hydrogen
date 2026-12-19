@@ -23,6 +23,7 @@ enum class TypeKind {
     Struct,
     Enum,
     Array,
+    Box,
     Map,
     Function,
     TypeParam,
@@ -60,6 +61,7 @@ struct Type {
 
 TypePtr makePrimType(TypeKind kind);
 TypePtr makeArrayType(const TypePtr& elem);
+TypePtr makeBoxType(const TypePtr& elem);
 TypePtr makeMapType(const TypePtr& key, const TypePtr& value);
 TypePtr makeFunctionType(const std::vector<TypePtr>& params, const TypePtr& ret);
 TypePtr makeTypeVarType(int id);

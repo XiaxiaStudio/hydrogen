@@ -37,6 +37,13 @@ TypePtr makeArrayType(const TypePtr& elem) {
     return t;
 }
 
+TypePtr makeBoxType(const TypePtr& elem) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::Box;
+    t->args = {elem};
+    return t;
+}
+
 TypePtr makeMapType(const TypePtr& key, const TypePtr& value) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Map;
@@ -111,7 +118,7 @@ bool containsUnboundTypeVar(const TypePtr& tIn) {
     TypePtr t = pruneType(tIn);
     if (!t) return false;
     if (t->kind == TypeKind::TypeVar) return true;
-    if (t->kind == TypeKind::Array || t->kind == TypeKind::Map ||
+    if (t->kind == TypeKind::Array || t->kind == TypeKind::Box || t->kind == TypeKind::Map ||
         t->kind == TypeKind::Channel ||
         t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
         for (auto& a : t->args) if (containsUnboundTypeVar(a)) return true;
@@ -127,7 +134,7 @@ bool typeHasTypeParam(const TypePtr& tIn) {
     TypePtr t = pruneType(tIn);
     if (!t) return false;
     if (t->kind == TypeKind::TypeParam) return true;
-    if (t->kind == TypeKind::Array || t->kind == TypeKind::Map ||
+    if (t->kind == TypeKind::Array || t->kind == TypeKind::Box || t->kind == TypeKind::Map ||
         t->kind == TypeKind::Channel ||
         t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
         for (auto& a : t->args) if (typeHasTypeParam(a)) return true;
@@ -165,6 +172,7 @@ std::string typeToString(const TypePtr& tIn) {
         case TypeKind::Json: return "Json";
         case TypeKind::Channel: return "Channel" + typeArgsToString(t->args);
         case TypeKind::Array: return "Array" + typeArgsToString(t->args);
+        case TypeKind::Box: return "Box" + typeArgsToString(t->args);
         case TypeKind::Map: return "Map" + typeArgsToString(t->args);
         case TypeKind::Struct:
             return (t->sdef ? t->sdef->name : "<struct>") +
@@ -217,6 +225,8 @@ TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, T
         }
         case TypeKind::Array:
             return makeArrayType(substituteType(t->args[0], subst));
+        case TypeKind::Box:
+            return makeBoxType(substituteType(t->args[0], subst));
         case TypeKind::Channel:
             return makeChannelType(substituteType(t->args[0], subst));
         case TypeKind::Map:

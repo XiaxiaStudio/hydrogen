@@ -278,6 +278,9 @@ bool Sema::isHashableType(const TypePtr& tIn) const {
 bool Sema::isPrintableType(const TypePtr& tIn) const {
     TypePtr t = pruneType(tIn);
     if (!t) return false;
+    if (t->kind == TypeKind::Box) {
+        return !t->args.empty() && isPrintableType(t->args[0]);
+    }
     if (t->kind == TypeKind::Function || t->kind == TypeKind::Range ||
         t->kind == TypeKind::Never || t->kind == TypeKind::TypeVar ||
         t->kind == TypeKind::Channel || t->kind == TypeKind::JoinHandle) {
@@ -287,7 +290,16 @@ bool Sema::isPrintableType(const TypePtr& tIn) const {
 }
 
 bool Sema::isEqualityComparable(const TypePtr& tIn) const {
-    std::function<bool(const TypePtr&)> check = [&](const TypePtr& tIn) -> bool {
+    // Recursive types (through Box<T>) make this traversal cyclic: e.g.
+    // `struct Node { next: Option<Box<Node>> }`. Track the struct/enum
+    // instantiations currently being checked and treat a re-entry as
+    // comparable (the cycle is only reachable through Box, so the comparison
+    // itself is well-founded on finite values). The depth guard covers
+    // polymorphic recursion through Box (e.g. Box<W<Array<T>>>) where every
+    // unrolling is a new type; those are conservatively rejected.
+    std::unordered_set<std::string> active;
+    std::function<bool(const TypePtr&, int)> check = [&](const TypePtr& tIn, int depth) -> bool {
+        if (depth > 256) return false;
         TypePtr t = pruneType(tIn);
         if (!t) return false;
         switch (t->kind) {
@@ -299,30 +311,45 @@ bool Sema::isEqualityComparable(const TypePtr& tIn) const {
             case TypeKind::Json:
                 return true;
             case TypeKind::Array:
-                return check(t->args[0]);
+                return check(t->args[0], depth + 1);
+            case TypeKind::Box:
+                return check(t->args[0], depth + 1);
             case TypeKind::Map:
-                return check(t->args[0]) && check(t->args[1]);
+                return check(t->args[0], depth + 1) && check(t->args[1], depth + 1);
             case TypeKind::Struct: {
+                if (!t->sdef) return false;
+                std::string key = typeToString(t);
+                if (active.count(key)) return true;
+                active.insert(key);
                 std::unordered_map<long long, TypePtr> subst;
                 for (size_t i = 0; i < t->args.size(); ++i) {
                     subst[typeParamKey(t->sdef->owner_id, static_cast<int>(i))] = t->args[i];
                 }
+                bool ok = true;
                 for (auto& ft : t->sdef->resolved_field_types) {
-                    if (!check(substituteType(ft, subst))) return false;
+                    if (!check(substituteType(ft, subst), depth + 1)) { ok = false; break; }
                 }
-                return true;
+                active.erase(key);
+                return ok;
             }
             case TypeKind::Enum: {
+                if (!t->edef) return false;
+                std::string key = typeToString(t);
+                if (active.count(key)) return true;
+                active.insert(key);
                 std::unordered_map<long long, TypePtr> subst;
                 for (size_t i = 0; i < t->args.size(); ++i) {
                     subst[typeParamKey(t->edef->owner_id, static_cast<int>(i))] = t->args[i];
                 }
+                bool ok = true;
                 for (auto& v : t->edef->variants) {
                     for (auto& ft : v.resolved_types) {
-                        if (!check(substituteType(ft, subst))) return false;
+                        if (!check(substituteType(ft, subst), depth + 1)) { ok = false; break; }
                     }
+                    if (!ok) break;
                 }
-                return true;
+                active.erase(key);
+                return ok;
             }
             case TypeKind::TypeParam:
                 return false;
@@ -330,7 +357,7 @@ bool Sema::isEqualityComparable(const TypePtr& tIn) const {
                 return false;
         }
     };
-    return check(tIn);
+    return check(tIn, 0);
 }
 
 bool Sema::isOrderable(const TypePtr& tIn) const {
@@ -406,6 +433,17 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
                               std::to_string(te->args.size()));
         }
         return makeArrayType(resolveTypeExpr(te->args[0], tparams, false));
+    }
+    // Built-in Box<T> is a prelude-like type: a user-declared struct, enum or
+    // alias named `Box` shadows it for the whole program (this keeps existing
+    // programs that define their own `struct Box<T>` working unchanged).
+    if (name == "Box" && !res_.structs.count("Box") && !res_.enums.count("Box") &&
+        !alias_decls_.count("Box")) {
+        if (te->args.size() != 1) {
+            fail(te->loc, "type 'Box' expects 1 type argument, got " +
+                              std::to_string(te->args.size()));
+        }
+        return makeBoxType(resolveTypeExpr(te->args[0], tparams, false));
     }
     if (name == "Channel") {
         if (te->args.size() != 1) {
@@ -508,6 +546,9 @@ bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
         case TypeKind::Array:
             if (a->args.size() != 1 || b->args.size() != 1) return false;
             return unify(a->args[0], b->args[0]);
+        case TypeKind::Box:
+            if (a->args.size() != 1 || b->args.size() != 1) return false;
+            return unify(a->args[0], b->args[0]);
         case TypeKind::Channel:
             if (a->args.size() != 1 || b->args.size() != 1) return false;
             return unify(a->args[0], b->args[0]);
@@ -589,6 +630,7 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
             if (pattern->edef != concrete->edef) return false;
             break;
         case TypeKind::Array:
+        case TypeKind::Box:
         case TypeKind::Map:
         case TypeKind::Channel:
         case TypeKind::Function:
@@ -783,6 +825,13 @@ void Sema::checkRecursiveTypes() {
     collect = [&](const TypePtr& tIn, std::vector<void*>& out) {
         TypePtr t = pruneType(tIn);
         if (!t) return;
+        // Box<T> is a heap indirection: it breaks value containment, so a type
+        // that only reaches itself through Box<T> has a finite layout and is
+        // allowed (e.g. `struct Node { next: Option<Box<Node>> }`).
+        // Everything else (direct fields, enum payloads, arrays, maps,
+        // Option/Result without Box, aliases to those) still counts as
+        // by-value containment and is rejected below.
+        if (t->kind == TypeKind::Box) return;
         if (t->kind == TypeKind::Struct) {
             if (t->sdef) out.push_back(t->sdef);
         } else if (t->kind == TypeKind::Enum) {
@@ -798,7 +847,7 @@ void Sema::checkRecursiveTypes() {
             SourceLoc loc;
             for (auto& sp : prog_.structs) if ((void*)sp.get() == node) loc = sp->loc;
             for (auto& ep : prog_.enums) if ((void*)ep.get() == node) loc = ep->loc;
-            fail(loc, "recursive value type is not supported (use a non-recursive layout)");
+            fail(loc, "recursive value type is not supported (break the cycle with Box<T>)");
         }
         if (st == 2) return;
         st = 1;
@@ -819,7 +868,7 @@ void Sema::checkRecursiveTypes() {
                 SourceLoc loc;
                 for (auto& sp : prog_.structs) if ((void*)sp.get() == node) loc = sp->loc;
                 for (auto& ep : prog_.enums) if ((void*)ep.get() == node) loc = ep->loc;
-                fail(loc, "recursive value type is not supported (use a non-recursive layout)");
+                fail(loc, "recursive value type is not supported (break the cycle with Box<T>)");
             }
             if (state[d] == 0) visit(d, stack);
         }
@@ -1036,7 +1085,8 @@ void Sema::registerImpls() {
             if (!info->sdef && !info->edef) {
                 TypePtr t = pruneType(target);
                 if (t->kind == TypeKind::Int || t->kind == TypeKind::Float ||
-                    t->kind == TypeKind::Bool || t->kind == TypeKind::String) {
+                    t->kind == TypeKind::Bool || t->kind == TypeKind::String ||
+                    t->kind == TypeKind::Box) {
                     supported = true;
                 }
             }
@@ -2136,6 +2186,12 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
         if (suffix.find("::") != std::string::npos) {
             fail(e->loc, "invalid qualified name '" + name + "'");
         }
+        bool builtinBox = prefix == "Box" && !res_.structs.count("Box") &&
+                          !res_.enums.count("Box") && !alias_decls_.count("Box");
+        if (builtinBox) {
+            if (suffix == "new") fail(e->loc, "static method 'Box::new' must be called");
+            fail(e->loc, "type 'Box' has no static method '" + suffix + "'");
+        }
         auto eit = res_.enums.find(prefix);
         if (eit != res_.enums.end()) {
             return checkEnumConstructor(e, eit->second, suffix, false, expected);
@@ -3215,6 +3271,37 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                 if (suffix.find("::") != std::string::npos) {
                     fail(e->loc, "invalid qualified name '" + name + "'");
                 }
+                bool builtinBox = prefix == "Box" && !res_.structs.count("Box") &&
+                                  !res_.enums.count("Box") && !alias_decls_.count("Box");
+                if (builtinBox) {
+                    if (suffix != "new") {
+                        fail(e->loc, "type 'Box' has no static method '" + suffix + "'");
+                    }
+                    if (e->args.size() != 1) {
+                        fail(e->loc, "Box::new expects 1 argument, got " +
+                                         std::to_string(e->args.size()));
+                    }
+                    // When the expected type is Box<U>, check the argument
+                    // against U so payload inference works (e.g.
+                    // `let b: Box<Option<Int>> = Box::new(Option::None)`).
+                    TypePtr payloadExpected;
+                    if (expected) {
+                        TypePtr ex = pruneType(expected);
+                        if (ex->kind == TypeKind::Box && ex->args.size() == 1) {
+                            payloadExpected = ex->args[0];
+                        }
+                    }
+                    TypePtr at = pruneType(checkExpr(e->args[0], payloadExpected));
+                    callee->ref_kind = RefKind::BuiltinFunc;
+                    callee->ref_name = "Box::new";
+                    callee->type = makeFunctionType({at}, makeBoxType(at));
+                    if (at->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+                    if (containsUnboundTypeVar(at)) {
+                        fail(e->loc, "cannot infer the type of the Box::new payload; "
+                                     "add a type annotation");
+                    }
+                    return makeBoxType(at);
+                }
                 auto eit = res_.enums.find(prefix);
                 if (eit != res_.enums.end()) {
                     bool hasVariant = false;
@@ -3410,6 +3497,9 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
     }
     const std::string& name = e->op;
 
+    if (rt->kind == TypeKind::Box && (name == "get" || name == "set")) {
+        return checkBuiltinMethod(e, rt, name, expected);
+    }
     if (rt->kind == TypeKind::Array || rt->kind == TypeKind::Map ||
         isOptionType(rt) || isResultType(rt) ||
         rt->kind == TypeKind::Channel || rt->kind == TypeKind::JoinHandle ||
@@ -4108,6 +4198,21 @@ TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
         if (name == "len") { needArgs(0); return finish(intT()); }
         if (name == "to_string" || name == "to_pretty") { needArgs(0); return finish(strT()); }
         fail(e->loc, "Json has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Box) {
+        TypePtr T = rt->args.empty() ? nullptr : rt->args[0];
+        if (name == "get") {
+            needArgs(0);
+            return finish(T);
+        }
+        if (name == "set") {
+            needArgs(1);
+            requireMutable();
+            arg(0, T);
+            return finish(unitT());
+        }
+        fail(e->loc, "Box has no method '" + name + "'");
     }
 
     if (rt->kind == TypeKind::Array) {

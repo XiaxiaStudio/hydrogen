@@ -53,3 +53,14 @@ fn pattern_demo(n: Int, p: Point) -> Int {
     }
     a + b
 }
+struct BoxNode { value: Int, next: Option<Box<BoxNode>> }
+fn box_demo(n: Int) -> Int {
+    var b = Box::new(n)
+    let c: Box<Int> = b
+    b.set(7)
+    var p: Box<Box<Int>> = Box::new(Box::new(3))
+    let node = BoxNode { value: 5, next: Option::Some(Box::new(BoxNode { value: 6, next: Option::None })) }
+    let total = b.get() + p.get().get() + node.next.unwrap().get().value
+    println("{}", Box::new(total))
+    total
+}
