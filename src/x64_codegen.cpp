@@ -5089,6 +5089,55 @@ struct X64Codegen::Impl {
             a_.call("h_rt_channel_new");
             return;
         }
+        if (name == "tcp_listen" || name == "tcp_accept" || name == "tcp_read" ||
+            name == "tcp_write" || name == "tcp_close" || name == "tcp_connect") {
+            // Networking is Linux-only: the Windows target's runtime has no
+            // Winsock implementation and must never emit Linux syscall
+            // helpers into a PE image (planned for W3).
+            if (target_ == X64Target::Windows) {
+                unsupported(e->loc, "builtin '" + name +
+                                        "' is not supported by the x86_64-windows target yet (planned for W3)");
+            }
+            if (name == "tcp_listen") {
+                need(1);
+                evalExpr(e->args[0]);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_tcp_listen");
+                return;
+            }
+            if (name == "tcp_accept") {
+                need(1);
+                evalExpr(e->args[0]);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_tcp_accept");
+                return;
+            }
+            if (name == "tcp_close") {
+                need(1);
+                evalExpr(e->args[0]);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_tcp_close");
+                return;
+            }
+            if (name == "tcp_read" || name == "tcp_write" || name == "tcp_connect") {
+                need(2);
+                int firstSlot = allocSlot();
+                evalExpr(e->args[0]);
+                a_.mov(slotMem(firstSlot), RAX);
+                evalExpr(e->args[1]);
+                a_.mov(RSI, RAX);
+                a_.mov(RDI, slotMem(firstSlot));
+                if (name == "tcp_read") {
+                    a_.call("h_rt_tcp_read");
+                } else if (name == "tcp_write") {
+                    a_.call("h_rt_tcp_write");
+                } else {
+                    a_.call("h_rt_tcp_connect");
+                }
+                return;
+            }
+        }
+
         unsupported(e->loc, "builtin '" + name + "' is not supported by the x64 backend yet");
     }
 

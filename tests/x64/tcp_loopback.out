@@ -1,0 +1,21 @@
+listen: ok
+listen duplicate: err bind: Address already in use
+connect localhost: ok
+accept: ok
+write 11: ok
+read 5: ok [hello]
+read rest: ok [ world]
+close client: ok
+read eof: ok []
+write empty: ok
+close server: ok
+close listener: ok
+relisten: ok
+connect 127.0.0.1: ok
+accept2: ok
+write 3: ok
+read zero-max: ok [abc]
+close server2: ok
+read eof2: ok []
+close client2: ok
+close listener2: ok

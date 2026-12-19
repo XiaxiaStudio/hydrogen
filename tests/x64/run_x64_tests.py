@@ -26,6 +26,20 @@ Fixtures:
                               and PATH=/usr/bin:/bin (so exec() fixtures can
                               resolve standard commands).  The compiler itself
                               is still invoked with PATH=/nonexistent.
+                              Optional .env (KEY=VALUE lines) adds environment
+                              variables to the program's run environment; an
+                              empty `empty_resolv.conf` file is pre-created in
+                              the scratch directory for H_RESOLV_CONF tests.
+                              Optional .dns starts a loopback mock DNS server
+                              (UDP + TCP on one ephemeral port) and runs the
+                              fixture with H_RESOLV_CONF=<scratch>/mock_resolv.conf
+                              (`nameserver 127.0.0.1`) and H_DNS_PORT=<port>:
+                              mock.test/a.mock.test -> A 127.0.0.1,
+                              cname.test and multi.test -> CNAME chain -> A,
+                              tc.mock.test -> UDP TC=1 -> DNS-over-TCP A,
+                              flaky.test -> first UDP reply has a wrong ID,
+                              v6.mock.test -> AAAA ::1, badreply.test -> truncated
+                              answer, other names -> NXDOMAIN.
   tests/x64/unsupported/*.hy  negative tests; must fail to compile with exit
                               status 1 and an "x64 backend: ..." diagnostic
                               containing the .err substring, without writing a
@@ -61,6 +75,9 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from typing import Optional
+import select
+import socket
+import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HYDROGEN = pathlib.Path(os.environ.get("HYDROGEN_BIN", str(ROOT / "build" / "hydrogen")))
@@ -280,6 +297,151 @@ def args_prog_output(argv: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+class MockDnsServer:
+    """Loopback DNS server (UDP + TCP on one port) for tests/x64/*.dns."""
+
+    def __init__(self) -> None:
+        self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._udp.bind(("127.0.0.1", 0))
+        self.port = self._udp.getsockname()[1]
+        self._tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._tcp.bind(("127.0.0.1", self.port))
+        self._tcp.listen(8)
+        self._stop = threading.Event()
+        self._wrong_id_sent = False
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        for sock in (self._udp, self._tcp):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                ready, _, _ = select.select([self._udp, self._tcp], [], [], 0.1)
+            except (OSError, ValueError):
+                return
+            for sock in ready:
+                if sock is self._udp:
+                    try:
+                        msg, addr = self._udp.recvfrom(4096)
+                    except OSError:
+                        continue
+                    reply = self._handle(msg, "udp")
+                    if reply is not None:
+                        try:
+                            self._udp.sendto(reply, addr)
+                        except OSError:
+                            pass
+                else:
+                    try:
+                        conn, _ = self._tcp.accept()
+                    except OSError:
+                        continue
+                    with conn:
+                        conn.settimeout(1.0)
+                        try:
+                            hdr = self._recv_exact(conn, 2)
+                            if hdr is None:
+                                continue
+                            body = self._recv_exact(conn, struct.unpack(">H", hdr)[0])
+                            if body is None:
+                                continue
+                            reply = self._handle(body, "tcp")
+                            if reply is not None:
+                                conn.sendall(struct.pack(">H", len(reply)) + reply)
+                        except OSError:
+                            pass
+
+    @staticmethod
+    def _recv_exact(conn: socket.socket, n: int) -> Optional[bytes]:
+        buf = b""
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return buf
+
+    @staticmethod
+    def _encode_name(name: str) -> bytes:
+        labels = name.split(".")
+        return b"".join(bytes([len(l)]) + l.encode("ascii") for l in labels) + b"\x00"
+
+    def _handle(self, msg: bytes, transport: str) -> Optional[bytes]:
+        if len(msg) < 12:
+            return None
+        qid = msg[0:2]
+        off = 12
+        labels: list[str] = []
+        while off < len(msg):
+            ln = msg[off]
+            if ln == 0:
+                off += 1
+                break
+            if ln & 0xC0:
+                return None
+            labels.append(msg[off + 1: off + 1 + ln].decode("ascii", "replace").lower())
+            off += 1 + ln
+        if off + 4 > len(msg):
+            return None
+        name = ".".join(labels)
+        qtype = struct.unpack(">H", msg[off:off + 2])[0]
+        question = msg[12:off + 4]
+
+        def rr(owner: Optional[str], rtype: int, rdata: bytes) -> bytes:
+            owner_bytes = b"\xc0\x0c" if owner is None else self._encode_name(owner)
+            return owner_bytes + struct.pack(">HHIH", rtype, 1, 60, len(rdata)) + rdata
+
+        a_record = socket.inet_aton("127.0.0.1")
+        aaaa_record = socket.inet_pton(socket.AF_INET6, "::1")
+        flags = 0x8180  # QR|RD|RA, NOERROR
+        answers: list[bytes] = []
+        if name == "flaky.test" and qtype == 1 and transport == "udp" and not self._wrong_id_sent:
+            # Wrong transaction ID: the resolver must drop it and retry.
+            self._wrong_id_sent = True
+            bad_qid = bytes([qid[0] ^ 0xFF, qid[1] ^ 0xFF])
+            return (bad_qid + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + question
+                    + rr(None, 1, a_record))
+        if name == "badreply.test":
+            # ANCOUNT=1 but no answer record follows (truncated reply).
+            return qid + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + question
+        if name in ("mock.test", "a.mock.test"):
+            if qtype == 1:
+                answers.append(rr(None, 1, a_record))
+        elif name == "cname.test":
+            if qtype == 1:
+                answers.append(rr(None, 5, self._encode_name("target.test")))
+                answers.append(rr("target.test", 1, a_record))
+        elif name == "multi.test":
+            if qtype == 1:
+                answers.append(rr(None, 5, self._encode_name("mid.test")))
+                answers.append(rr("mid.test", 5, self._encode_name("target.test")))
+                answers.append(rr("target.test", 1, a_record))
+        elif name == "tc.mock.test":
+            if transport == "udp":
+                flags = 0x8380  # QR|TC|RD|RA: force DNS-over-TCP fallback
+            elif qtype == 1:
+                answers.append(rr(None, 1, a_record))
+        elif name == "flaky.test":
+            if qtype == 1:
+                answers.append(rr(None, 1, a_record))
+        elif name == "v6.mock.test":
+            if qtype == 28:
+                answers.append(rr(None, 28, aaaa_record))
+        else:
+            flags = 0x8183  # NXDOMAIN
+        return (qid + struct.pack(">HHHHH", flags, 1, len(answers), 0, 0)
+                + question + b"".join(answers))
+
+
 def test_positive(
     res: Results, tmp: pathlib.Path, qemu: Optional[str]
 ) -> None:
@@ -291,6 +453,8 @@ def test_positive(
     noexec = tmp / "noexec_fixture"
     noexec.write_text('echo noexec_fallback "$@"\n', encoding="utf-8")
     noexec.chmod(0o755)
+    (tmp / "empty_resolv.conf").write_text("", encoding="utf-8")
+    mock_dns: Optional[MockDnsServer] = None
     for hy in sorted(X64_DIR.glob("*.hy")):
         name = f"x64/{hy.name}"
         base = hy.with_suffix("")
@@ -331,6 +495,27 @@ def test_positive(
         # containing only standard system directories so exec() fixtures can
         # resolve /bin and /usr/bin commands.
         run_env = minimal_env({"PATH": "/usr/bin:/bin"})
+        env_file = base.with_suffix(".env")
+        if env_file.exists():
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                key, sep, val = line.partition("=")
+                if sep:
+                    run_env[key.strip()] = val.strip()
+        if base.with_suffix(".dns").exists():
+            if mock_dns is None:
+                mock_dns = MockDnsServer()
+            resolv = tmp / "mock_resolv.conf"
+            if not resolv.exists():
+                resolv.write_text("# mock resolver for tests/x64/*.dns fixtures\n"
+                                  "search example.test\n"
+                                  "nameserver 127.0.0.1\n"
+                                  "options timeout:1 attempts:2\n",
+                                  encoding="utf-8")
+            run_env["H_RESOLV_CONF"] = str(resolv)
+            run_env["H_DNS_PORT"] = str(mock_dns.port)
         if qemu:
             run_args = [qemu, str(binary)] + prog_args
         else:
@@ -352,6 +537,8 @@ def test_positive(
             good = False
             detail += f"unexpected stderr: {proc.stderr!r}\n"
         res.check(name, good, detail)
+    if mock_dns is not None:
+        mock_dns.close()
 
 
 def test_unsupported(res: Results, tmp: pathlib.Path) -> None:

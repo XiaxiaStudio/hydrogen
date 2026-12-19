@@ -7537,6 +7537,3664 @@ void emitX64ThreadRuntime(Asm& a, X64RuntimeData& data) {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// TCP / DNS / IPv6 networking runtime (Linux syscalls only; no libc).
+//
+// Port of the ARM64 module in src/native_rt_net.cpp; see
+// src/native_rt_net.hpp for the full contract, error texts, resolver policy
+// and limitations.  Only Linux x86-64 syscalls and the shared core helpers
+// h_rt_alloc / h_rt_str_concat / h_rt_i64_to_str are used.  Calling
+// convention: H args in RDI, RSI, RDX, RCX, R8, R9; result in RAX, second
+// integer result in RDX; RBX/RBP/R12-R15 and RSP preserved.  All syscalls use
+// the x86-64 numbers and argument registers (RDI, RSI, RDX, R10, R8, R9).
+//
+// Labels: h_rt_tcp_* (public/helpers, same names and ABI as ARM64) and
+// h_net_* (read-only data), mirroring src/native_rt_net.cpp.
+// ---------------------------------------------------------------------------
+struct NetErrnoText {
+    int err;
+    const char* name;
+    const char* text;
+};
+
+constexpr NetErrnoText kNetErrnoTexts[] = {
+    {1, "eperm", "Operation not permitted"},
+    {2, "enoent", "No such file or directory"},
+    {4, "eintr", "Interrupted system call"},
+    {5, "eio", "Input/output error"},
+    {9, "ebadf", "Bad file descriptor"},
+    {11, "eagain", "Resource temporarily unavailable"},
+    {12, "enomem", "Cannot allocate memory"},
+    {13, "eacces", "Permission denied"},
+    {14, "efault", "Bad address"},
+    {16, "ebusy", "Device or resource busy"},
+    {17, "eexist", "File exists"},
+    {20, "enotdir", "Not a directory"},
+    {21, "eisdir", "Is a directory"},
+    {22, "einval", "Invalid argument"},
+    {23, "enfile", "Too many open files in system"},
+    {24, "emfile", "Too many open files"},
+    {27, "efbig", "File too large"},
+    {28, "enospc", "No space left on device"},
+    {30, "erofs", "Read-only file system"},
+    {32, "epipe", "Broken pipe"},
+    {36, "enametoolong", "File name too long"},
+    {40, "eloop", "Too many levels of symbolic links"},
+    {88, "enotsock", "Socket operation on non-socket"},
+    {89, "edestaddrreq", "Destination address required"},
+    {90, "emsgsize", "Message too long"},
+    {91, "eprototype", "Protocol wrong type for socket"},
+    {92, "enoprotoopt", "Protocol not available"},
+    {93, "eprotonosupport", "Protocol not supported"},
+    {94, "esocktnosupport", "Socket type not supported"},
+    {95, "eopnotsupp", "Operation not supported"},
+    {96, "epfnosupport", "Protocol family not supported"},
+    {97, "eafnosupport", "Address family not supported by protocol"},
+    {98, "eaddrinuse", "Address already in use"},
+    {99, "eaddrnotavail", "Cannot assign requested address"},
+    {100, "enetdown", "Network is down"},
+    {101, "enetunreach", "Network is unreachable"},
+    {102, "enetreset", "Network dropped connection on reset"},
+    {103, "econnaborted", "Software caused connection abort"},
+    {104, "econnreset", "Connection reset by peer"},
+    {105, "enobufs", "No buffer space available"},
+    {106, "eisconn", "Transport endpoint is already connected"},
+    {107, "enotconn", "Transport endpoint is not connected"},
+    {108, "eshutdown", "Cannot send after transport endpoint shutdown"},
+    {110, "etimedout", "Connection timed out"},
+    {111, "econnrefused", "Connection refused"},
+    {112, "ehostdown", "Host is down"},
+    {113, "ehostunreach", "No route to host"},
+    {114, "ealready", "Operation already in progress"},
+    {115, "einprogress", "Operation now in progress"},
+    {125, "ecanceled", "Operation canceled"},
+};
+
+// Linux x86-64 syscall numbers used by the networking runtime.
+constexpr uint64_t kX64SysRead = 0;
+constexpr uint64_t kX64SysClose = 3;
+constexpr uint64_t kX64SysGetpid = 39;
+constexpr uint64_t kX64SysSocket = 41;
+constexpr uint64_t kX64SysConnect = 42;
+constexpr uint64_t kX64SysAccept = 43;
+constexpr uint64_t kX64SysSendto = 44;
+constexpr uint64_t kX64SysRecvfrom = 45;
+constexpr uint64_t kX64SysBind = 49;
+constexpr uint64_t kX64SysListen = 50;
+constexpr uint64_t kX64SysSetsockopt = 54;
+constexpr uint64_t kX64SysClockGettime = 228;
+constexpr uint64_t kX64SysOpenat = 257;
+constexpr uint64_t kX64SysPpoll = 271;
+constexpr uint64_t kX64SysGetrandom = 318;
+
+// Resolver workspace layout (inside h_rt_tcp_connect's 7168-byte frame),
+// identical to the ARM64 module.
+constexpr int32_t kNetOffServers = 0;      // 4 * 24: u64 family, 16-byte addr
+constexpr int32_t kNetOffSrvCnt = 96;      // u64
+constexpr int32_t kNetOffDnsPort = 104;    // u64
+constexpr int32_t kNetOffHost = 368;       // 256 bytes (normalized lowercase)
+constexpr int32_t kNetOffHostLen = 624;    // u64
+constexpr int32_t kNetOffKind = 632;       // u64: 1=v4, 2=v6, 3=localhost, 4=hostname
+constexpr int32_t kNetOffLitAddr = 640;    // 16 bytes
+constexpr int32_t kNetOffQuery = 656;      // 512 bytes
+constexpr int32_t kNetOffResp = 1168;      // 4096 bytes
+constexpr int32_t kNetOffCurName = 5264;   // 256 bytes
+constexpr int32_t kNetOffCname = 5520;     // 256 bytes
+constexpr int32_t kNetOffScratch = 5776;   // 256 bytes
+constexpr int32_t kNetOffCands = 6544;     // u64 count + 16 * 24 candidates
+constexpr uint64_t kNetMaxCands = 16;
+constexpr uint64_t kNetDnsAttempts = 2;
+constexpr uint64_t kNetMaxCnameChain = 8;
+constexpr uint64_t kNetMsgNoSignal = 0x4000;
+constexpr uint64_t kNetMaxRead = 1u << 20;
+constexpr uint64_t kNetAtFdcwd = static_cast<uint64_t>(-100);
+
+// Emits a read-only H String (u64 length header + bytes + trailing NUL)
+// under an explicit data label.
+std::string addNetString(Asm& a, const std::string& label, const std::string& s) {
+    a.dataAlign(8);
+    a.dataBind(label);
+    uint64_t len = s.size();
+    a.dataDword(static_cast<uint32_t>(len & 0xFFFFFFFFu));
+    a.dataDword(static_cast<uint32_t>(len >> 32));
+    for (unsigned char c : s) a.data.push_back(c);
+    a.data.push_back(0);
+    return label;
+}
+
+static void emitX64NetRuntime(Asm& a) {
+    using namespace x64;
+
+    // -----------------------------------------------------------------------
+    // Static data (all labels prefixed h_net_).
+    // -----------------------------------------------------------------------
+    const std::string sEmpty = addNetString(a, "h_net_empty_str", "");
+    const std::string sLocalhost = addNetString(a, "h_net_localhost", "localhost");
+    const std::string sInvalidPort = addNetString(a, "h_net_msg_invalid_port", "invalid port");
+    const std::string sConnInvalidPort =
+        addNetString(a, "h_net_msg_connect_invalid_port", "connect: invalid port");
+    const std::string sCannotResolve =
+        addNetString(a, "h_net_prefix_cannot_resolve", "connect: cannot resolve host ");
+    const std::string sSocketPrefix = addNetString(a, "h_net_prefix_socket", "socket: ");
+    const std::string sBindPrefix = addNetString(a, "h_net_prefix_bind", "bind: ");
+    const std::string sListenPrefix = addNetString(a, "h_net_prefix_listen", "listen: ");
+    const std::string sAcceptPrefix = addNetString(a, "h_net_prefix_accept", "accept: ");
+    const std::string sReadPrefix = addNetString(a, "h_net_prefix_read", "read: ");
+    const std::string sWritePrefix = addNetString(a, "h_net_prefix_write", "write: ");
+    const std::string sClosePrefix = addNetString(a, "h_net_prefix_close", "close: ");
+    const std::string sConnectPrefix = addNetString(a, "h_net_prefix_connect", "connect: ");
+    const std::string sUnknownError =
+        addNetString(a, "h_net_msg_unknown_error", "Unknown error ");
+    const std::string sEtcHosts = addNetString(a, "h_net_path_etc_hosts", "/etc/hosts");
+    const std::string sResolvConf =
+        addNetString(a, "h_net_path_resolv_conf", "/etc/resolv.conf");
+    const std::string sProcEnviron =
+        addNetString(a, "h_net_path_proc_environ", "/proc/self/environ");
+    const std::string sEnvResolvConf =
+        addNetString(a, "h_net_env_resolv_conf", "H_RESOLV_CONF");
+    const std::string sEnvDnsPort = addNetString(a, "h_net_env_dns_port", "H_DNS_PORT");
+    const std::string sKeywordNameserver =
+        addNetString(a, "h_net_keyword_nameserver", "nameserver");
+    // Loopback addresses (16 bytes, zero padded) for the "localhost" alias.
+    a.dataAlign(8);
+    a.dataBind("h_net_addr_v4_loopback");
+    for (unsigned char c : {127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+        a.data.push_back(c);
+    a.dataAlign(8);
+    a.dataBind("h_net_addr_v6_loopback");
+    for (int i = 0; i < 15; ++i) a.data.push_back(0);
+    a.data.push_back(1);
+
+    std::vector<std::pair<int, std::string>> errnoLabels;
+    errnoLabels.reserve(std::size(kNetErrnoTexts));
+    for (const NetErrnoText& e : kNetErrnoTexts) {
+        std::string label = std::string("h_net_errmsg_") + e.name;
+        addNetString(a, label, e.text);
+        errnoLabels.emplace_back(e.err, std::move(label));
+    }
+
+    auto hstr = [&](int reg, const std::string& header) {
+        a.leaSymbol(reg, header);
+        a.addImm(reg, 8);
+    };
+    // Raw Linux x86-64 syscall: syscall number in RAX, result in RAX.
+    auto sys = [&](uint64_t nr) {
+        a.movImm(RAX, nr);
+        a.syscall();
+    };
+    // Frame-relative locals for the current function (RBP frame pointer).
+    auto M = [&](int off) { return Mem::at(RBP, off); };
+
+    // =======================================================================
+    // Internal helpers
+    // =======================================================================
+
+    // h_rt_tcp_make_block(RDI=tag, RSI=payload) -> RAX = 16-byte Result block
+    {
+        a.bind("h_rt_tcp_make_block");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.movImm(RDI, 16);
+        a.call("h_rt_alloc");
+        a.mov(R8, M(-8));
+        a.mov(Mem::at(RAX, 0), R8);
+        a.mov(R9, M(-16));
+        a.mov(Mem::at(RAX, 8), R9);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_make_err1(RDI=message String) -> RAX = Result Err(message)
+    {
+        a.bind("h_rt_tcp_make_err1");
+        a.mov(RSI, RDI);
+        a.movImm(RDI, 1);
+        a.jmp("h_rt_tcp_make_block");
+    }
+
+    // h_rt_tcp_errno_msg(RDI=positive errno) -> RAX = H String (strerror text)
+    {
+        a.bind("h_rt_tcp_errno_msg");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        a.mov(M(-8), RDI);
+        std::string fallback = a.newLabel("em_fallback");
+        std::string ret = a.newLabel("em_ret");
+        std::vector<std::string> targets;
+        targets.reserve(errnoLabels.size());
+        for (const auto& entry : errnoLabels) {
+            std::string t = a.newLabel("em_e" + std::to_string(entry.first));
+            a.cmpImm(RDI, entry.first);
+            a.jcc(E, t);
+            targets.push_back(std::move(t));
+        }
+        a.jmp(fallback);
+        for (size_t i = 0; i < errnoLabels.size(); ++i) {
+            a.bind(targets[i]);
+            hstr(RAX, errnoLabels[i].second);
+            a.jmp(ret);
+        }
+        a.bind(fallback);
+        // "Unknown error " + decimal(errno)
+        a.mov(RDI, M(-8));
+        a.call("h_rt_i64_to_str");
+        a.mov(M(-16), RAX);
+        hstr(RDI, sUnknownError);
+        a.mov(RSI, M(-16));
+        a.call("h_rt_str_concat");
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_make_errno(RDI=prefix String, RSI=negative errno)
+    //     -> RAX = Result Err(prefix + strerror(-errno))
+    {
+        a.bind("h_rt_tcp_make_errno");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        a.mov(M(-8), RDI);
+        a.mov(RAX, RSI);
+        a.neg(RAX);
+        a.mov(RDI, RAX);
+        a.call("h_rt_tcp_errno_msg");
+        a.mov(RSI, RAX);
+        a.mov(RDI, M(-8));
+        a.call("h_rt_str_concat");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 1);
+        a.call("h_rt_tcp_make_block");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_str_from_buf(RDI=src, RSI=len) -> RAX = copied H String
+    {
+        a.bind("h_rt_tcp_str_from_buf");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(RDI, RSI);
+        a.addImm(RDI, 8);
+        a.call("h_rt_alloc");
+        a.mov(M(-24), RAX);
+        a.mov(RCX, M(-16));
+        a.mov(Mem::at(RAX, 0), RCX);
+        a.mov(RDI, RAX);
+        a.addImm(RDI, 8);
+        a.mov(RSI, M(-8));
+        a.mov(RCX, M(-16));
+        emitCopyBytes(a, RSI, RDI, RCX, RDX);
+        a.mov(RAX, M(-24));
+        a.addImm(RAX, 8);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_parse_host(RDI=host String) -> RAX=packed IPv4, RDX=ok(0/1)
+    // Legacy helper: accepts exact "localhost" and strict dotted-quad IPv4.
+    {
+        a.bind("h_rt_tcp_parse_host");
+        std::string notLocal = a.newLabel("ph_notlocal");
+        std::string localOk = a.newLabel("ph_localok");
+        std::string lhLoop = a.newLabel("ph_lh_loop");
+        std::string octOuter = a.newLabel("ph_oct_outer");
+        std::string octDigits = a.newLabel("ph_oct_digits");
+        std::string octEnd = a.newLabel("ph_oct_end");
+        std::string atDot = a.newLabel("ph_at_dot");
+        std::string fail = a.newLabel("ph_fail");
+        std::string ret = a.newLabel("ph_ret");
+        // RDI = host bytes, RSI = host length
+        a.mov(RSI, Mem::at(RDI, -8));
+        // "localhost" (exact, 9 bytes) -> 127.0.0.1
+        a.cmpImm(RSI, 9);
+        a.jcc(NE, notLocal);
+        hstr(RDX, sLocalhost);
+        a.xor_(R8, R8);
+        a.bind(lhLoop);
+        a.cmpImm(R8, 9);
+        a.jcc(GE, localOk);
+        a.mov(RAX, RDI);
+        a.add(RAX, R8);
+        a.ldrb(RAX, Mem::at(RAX, 0));
+        a.mov(RCX, RDX);
+        a.add(RCX, R8);
+        a.ldrb(RCX, Mem::at(RCX, 0));
+        a.cmp(RAX, RCX);
+        a.jcc(NE, notLocal);
+        a.inc(R8);
+        a.jmp(lhLoop);
+        a.bind(localOk);
+        a.movImm(RAX, 0x0100007FULL);
+        a.movImm(RDX, 1);
+        a.jmp(ret);
+
+        a.bind(notLocal);
+        a.xor_(R8, R8);    // i
+        a.xor_(R9, R9);    // packed address
+        a.xor_(R10, R10);  // octet index
+        a.bind(octOuter);
+        a.xor_(R11, R11);  // digit count
+        a.xor_(RAX, RAX);  // octet value
+        a.bind(octDigits);
+        a.cmp(R8, RSI);
+        a.jcc(GE, octEnd);
+        a.mov(RCX, RDI);
+        a.add(RCX, R8);
+        a.ldrb(RCX, Mem::at(RCX, 0));
+        a.cmpImm(RCX, 46);  // '.'
+        a.jcc(E, octEnd);
+        a.cmpImm(RCX, 48);
+        a.jcc(L, fail);
+        a.cmpImm(RCX, 57);
+        a.jcc(G, fail);
+        a.cmpImm(R11, 3);
+        a.jcc(GE, fail);
+        a.imulImm(RAX, 10);
+        a.subImm(RCX, 48);
+        a.add(RAX, RCX);
+        a.cmpImm(RAX, 255);
+        a.jcc(G, fail);
+        a.inc(R11);
+        a.inc(R8);
+        a.jmp(octDigits);
+        a.bind(octEnd);
+        a.test(R11, R11);
+        a.jcc(E, fail);  // empty octet
+        a.mov(RCX, R10);
+        a.shlImm(RCX, 3);  // CL = 8 * octet index
+        a.mov(RDX, RAX);
+        a.shlCl(RDX);
+        a.or_(R9, RDX);
+        a.inc(R10);
+        a.cmp(R8, RSI);
+        a.jcc(NE, atDot);
+        a.cmpImm(R10, 4);
+        a.jcc(NE, fail);
+        a.mov(RAX, R9);
+        a.movImm(RDX, 1);
+        a.jmp(ret);
+        a.bind(atDot);
+        a.cmpImm(R10, 4);
+        a.jcc(GE, fail);
+        a.inc(R8);
+        a.jmp(octOuter);
+        a.bind(fail);
+        a.xor_(RAX, RAX);
+        a.xor_(RDX, RDX);
+        a.bind(ret);
+        a.ret();
+    }
+
+    // h_rt_tcp_memeq(RDI=a, RSI=b, RDX=len) -> RAX = 1 equal / 0 different
+    {
+        a.bind("h_rt_tcp_memeq");
+        std::string loop = a.newLabel("meq_loop");
+        std::string diff = a.newLabel("meq_diff");
+        std::string done = a.newLabel("meq_done");
+        a.xor_(R8, R8);
+        a.bind(loop);
+        a.cmp(R8, RDX);
+        a.jcc(GE, done);
+        a.ldrb(R9, Mem::indexed(RDI, R8, 1, 0));
+        a.ldrb(R10, Mem::indexed(RSI, R8, 1, 0));
+        a.cmp(R9, R10);
+        a.jcc(NE, diff);
+        a.inc(R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.movImm(RAX, 1);
+        a.ret();
+        a.bind(diff);
+        a.xor_(RAX, RAX);
+        a.ret();
+    }
+
+    // h_rt_tcp_memeq_ci(RDI=a, RSI=b, RDX=len) -> RAX = 1 equal / 0 different
+    {
+        a.bind("h_rt_tcp_memeq_ci");
+        std::string loop = a.newLabel("meqi_loop");
+        std::string diff = a.newLabel("meqi_diff");
+        std::string done = a.newLabel("meqi_done");
+        std::string noUpA = a.newLabel("meqi_noupa");
+        std::string noUpB = a.newLabel("meqi_noupb");
+        a.xor_(R8, R8);
+        a.bind(loop);
+        a.cmp(R8, RDX);
+        a.jcc(GE, done);
+        a.ldrb(R9, Mem::indexed(RDI, R8, 1, 0));
+        a.ldrb(R10, Mem::indexed(RSI, R8, 1, 0));
+        a.cmpImm(R9, 65);
+        a.jcc(L, noUpA);
+        a.cmpImm(R9, 90);
+        a.jcc(G, noUpA);
+        a.addImm(R9, 32);
+        a.bind(noUpA);
+        a.cmpImm(R10, 65);
+        a.jcc(L, noUpB);
+        a.cmpImm(R10, 90);
+        a.jcc(G, noUpB);
+        a.addImm(R10, 32);
+        a.bind(noUpB);
+        a.cmp(R9, R10);
+        a.jcc(NE, diff);
+        a.inc(R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.movImm(RAX, 1);
+        a.ret();
+        a.bind(diff);
+        a.xor_(RAX, RAX);
+        a.ret();
+    }
+
+    // h_rt_tcp_memcpy(RDI=dst, RSI=src, RDX=len) -> RAX = dst
+    {
+        a.bind("h_rt_tcp_memcpy");
+        a.mov(R8, RDI);
+        emitCopyBytes(a, RSI, RDI, RDX, RCX);
+        a.mov(RAX, R8);
+        a.ret();
+    }
+
+    // h_rt_tcp_memzero(RDI=dst, RSI=len)
+    {
+        a.bind("h_rt_tcp_memzero");
+        std::string loop = a.newLabel("mz_loop");
+        std::string done = a.newLabel("mz_done");
+        a.xor_(R8, R8);
+        a.xor_(RAX, RAX);
+        a.bind(loop);
+        a.cmp(R8, RSI);
+        a.jcc(GE, done);
+        a.strb(RAX, Mem::indexed(RDI, R8, 1, 0));
+        a.inc(R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.ret();
+    }
+
+    // h_rt_tcp_parse_ipv4(RDI=ptr, RSI=len, RDX=out4) -> RAX = 1 ok / 0 fail
+    // Strict dotted-quad, exactly four decimal octets 0..255 (1-3 digits,
+    // leading zeros decimal), no trailing dot, length 1..15; network order.
+    {
+        a.bind("h_rt_tcp_parse_ipv4");
+        std::string outer = a.newLabel("pi4_outer");
+        std::string digits = a.newLabel("pi4_digits");
+        std::string octEnd = a.newLabel("pi4_octend");
+        std::string atDot = a.newLabel("pi4_atdot");
+        std::string fail = a.newLabel("pi4_fail");
+        std::string ok = a.newLabel("pi4_ok");
+        std::string ret = a.newLabel("pi4_ret");
+        // RDI ptr, RSI len, RDX out; R8 i, R9 octet idx, R10 digit count,
+        // R11 octet value, RAX byte, RCX temp.
+        a.test(RSI, RSI);
+        a.jcc(E, fail);
+        a.cmpImm(RSI, 15);
+        a.jcc(G, fail);
+        a.xor_(R8, R8);
+        a.xor_(R9, R9);
+        a.bind(outer);
+        a.xor_(R10, R10);
+        a.xor_(R11, R11);
+        a.bind(digits);
+        a.cmp(R8, RSI);
+        a.jcc(GE, octEnd);
+        a.ldrb(RAX, Mem::indexed(RDI, R8, 1, 0));
+        a.cmpImm(RAX, 46);
+        a.jcc(E, octEnd);
+        a.cmpImm(RAX, 48);
+        a.jcc(L, fail);
+        a.cmpImm(RAX, 57);
+        a.jcc(G, fail);
+        a.cmpImm(R10, 3);
+        a.jcc(GE, fail);
+        a.imulImm(R11, 10);
+        a.subImm(RAX, 48);
+        a.add(R11, RAX);
+        a.cmpImm(R11, 255);
+        a.jcc(G, fail);
+        a.inc(R10);
+        a.inc(R8);
+        a.jmp(digits);
+        a.bind(octEnd);
+        a.test(R10, R10);
+        a.jcc(E, fail);
+        a.cmpImm(R9, 4);
+        a.jcc(GE, fail);
+        a.mov(RCX, RDX);
+        a.add(RCX, R9);
+        a.strb(R11, Mem::at(RCX, 0));
+        a.inc(R9);
+        a.cmp(R8, RSI);
+        a.jcc(NE, atDot);
+        a.cmpImm(R9, 4);
+        a.jcc(NE, fail);
+        a.jmp(ok);
+        a.bind(atDot);
+        a.inc(R8);
+        a.cmp(R8, RSI);
+        a.jcc(L, outer);
+        a.jmp(fail);
+        a.bind(ok);
+        a.movImm(RAX, 1);
+        a.jmp(ret);
+        a.bind(fail);
+        a.xor_(RAX, RAX);
+        a.bind(ret);
+        a.ret();
+    }
+
+    // h_rt_tcp_hexval(RDI=byte) -> RAX = 0..15 or -1
+    {
+        a.bind("h_rt_tcp_hexval");
+        std::string alpha = a.newLabel("hv_alpha");
+        std::string lower = a.newLabel("hv_lower");
+        std::string fail = a.newLabel("hv_fail");
+        a.cmpImm(RDI, 48);
+        a.jcc(L, fail);
+        a.cmpImm(RDI, 57);
+        a.jcc(G, alpha);
+        a.mov(RAX, RDI);
+        a.subImm(RAX, 48);
+        a.ret();
+        a.bind(alpha);
+        a.cmpImm(RDI, 65);
+        a.jcc(L, fail);
+        a.cmpImm(RDI, 70);
+        a.jcc(G, lower);
+        a.mov(RAX, RDI);
+        a.subImm(RAX, 55);
+        a.ret();
+        a.bind(lower);
+        a.cmpImm(RDI, 97);
+        a.jcc(L, fail);
+        a.cmpImm(RDI, 102);
+        a.jcc(G, fail);
+        a.mov(RAX, RDI);
+        a.subImm(RAX, 87);
+        a.ret();
+        a.bind(fail);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.ret();
+    }
+
+    // h_rt_tcp_parse_ipv6(RDI=ptr, RSI=len, RDX=out16) -> RAX = 1 ok / 0 fail
+    // inet_pton-style: up to 8 groups, at most one "::", optional embedded
+    // dotted-quad tail, upper/lowercase hex; no scope/zone suffixes.
+    {
+        a.bind("h_rt_tcp_parse_ipv6");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 176);
+        // slots: -8 ptr, -16 len, -24 out, -32 i, -40 n, -48 seenDouble,
+        // -56 dpos, -64 scan, -72 val, -80 nDigits, -88 zeroCount.
+        // groups[8] at RBP-176 (64 bytes), v4 temp at RBP-112 (4 bytes).
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(M(-24), RDX);
+        std::string fail = a.newLabel("pi6_fail");
+        std::string loop = a.newLabel("pi6_loop");
+        std::string scan = a.newLabel("pi6_scan");
+        std::string scanEnd = a.newLabel("pi6_scanend");
+        std::string isV4 = a.newLabel("pi6_isv4");
+        std::string hexLoop = a.newLabel("pi6_hexloop");
+        std::string hexEnd = a.newLabel("pi6_hexend");
+        std::string groupStore = a.newLabel("pi6_groupstore");
+        std::string loopDone = a.newLabel("pi6_loopdone");
+        std::string singleColon = a.newLabel("pi6_singlecolon");
+        std::string seenDoubleL = a.newLabel("pi6_seendouble");
+        std::string expand = a.newLabel("pi6_expand");
+        std::string gLoop = a.newLabel("pi6_gloop");
+        std::string gDone = a.newLabel("pi6_gdone");
+        std::string noShift = a.newLabel("pi6_noshift");
+        std::string ok = a.newLabel("pi6_ok");
+        std::string ret = a.newLabel("pi6_ret");
+        std::string startCheck = a.newLabel("pi6_start");
+        a.xor_(RAX, RAX);
+        a.mov(M(-112), RAX);
+        a.mov(M(-104), RAX);
+        a.mov(M(-32), RAX);  // i
+        a.mov(M(-40), RAX);  // n
+        a.mov(M(-48), RAX);  // seenDouble
+        a.mov(M(-56), RAX);  // dpos
+        a.mov(RSI, M(-16));
+        a.cmpImm(RSI, 2);
+        a.jcc(L, fail);
+        a.mov(RDI, M(-8));
+        a.ldrb(RAX, Mem::at(RDI, 0));
+        a.cmpImm(RAX, 58);
+        a.jcc(NE, startCheck);
+        a.ldrb(RAX, Mem::at(RDI, 1));
+        a.cmpImm(RAX, 58);
+        a.jcc(NE, fail);
+        a.movImm(RAX, 1);
+        a.mov(M(-48), RAX);  // seenDouble = 1
+        a.xor_(RAX, RAX);
+        a.mov(M(-56), RAX);  // dpos = 0
+        a.movImm(RAX, 2);
+        a.mov(M(-32), RAX);  // i = 2
+        a.cmp(RAX, RSI);
+        a.jcc(E, loopDone);
+        a.jmp(loop);
+        a.bind(startCheck);
+        a.cmpImm(RAX, 58);
+        a.jcc(E, fail);
+        a.bind(loop);
+        a.mov(RAX, M(-32));
+        a.mov(M(-64), RAX);  // scan = i
+        a.bind(scan);
+        a.mov(RCX, M(-64));
+        a.mov(RSI, M(-16));
+        a.cmp(RCX, RSI);
+        a.jcc(GE, scanEnd);
+        a.mov(RDI, M(-8));
+        a.ldrb(RAX, Mem::indexed(RDI, RCX, 1, 0));
+        a.cmpImm(RAX, 58);
+        a.jcc(E, scanEnd);
+        a.cmpImm(RAX, 46);
+        a.jcc(E, isV4);
+        a.inc(RCX);
+        a.mov(M(-64), RCX);
+        a.jmp(scan);
+        a.bind(scanEnd);
+        a.xor_(RAX, RAX);
+        a.mov(M(-72), RAX);  // val = 0
+        a.mov(M(-80), RAX);  // nDigits = 0
+        a.bind(hexLoop);
+        a.mov(RCX, M(-32));
+        a.mov(RSI, M(-16));
+        a.cmp(RCX, RSI);
+        a.jcc(GE, hexEnd);
+        a.mov(RDI, M(-8));
+        a.ldrb(RDI, Mem::indexed(RDI, RCX, 1, 0));
+        a.call("h_rt_tcp_hexval");
+        a.cmpImm(RAX, 0);
+        a.jcc(L, hexEnd);
+        a.mov(RCX, M(-80));
+        a.cmpImm(RCX, 4);
+        a.jcc(GE, fail);
+        a.mov(R8, M(-72));
+        a.shlImm(R8, 4);
+        a.or_(R8, RAX);
+        a.mov(M(-72), R8);
+        a.inc(RCX);
+        a.mov(M(-80), RCX);
+        a.mov(R8, M(-32));
+        a.inc(R8);
+        a.mov(M(-32), R8);
+        a.jmp(hexLoop);
+        a.bind(hexEnd);
+        a.mov(RCX, M(-80));
+        a.test(RCX, RCX);
+        a.jcc(E, fail);
+        a.mov(RCX, M(-32));
+        a.mov(RSI, M(-16));
+        a.cmp(RCX, RSI);
+        a.jcc(E, groupStore);
+        a.mov(RDI, M(-8));
+        a.ldrb(RAX, Mem::indexed(RDI, RCX, 1, 0));
+        a.cmpImm(RAX, 58);
+        a.jcc(NE, fail);
+        a.bind(groupStore);
+        a.mov(R8, M(-40));
+        a.cmpImm(R8, 8);
+        a.jcc(GE, fail);
+        a.mov(RDX, R8);
+        a.shlImm(RDX, 3);
+        a.lea(R9, RBP, -176);
+        a.add(R9, RDX);
+        a.mov(RAX, M(-72));
+        a.mov(Mem::at(R9, 0), RAX);
+        a.inc(R8);
+        a.mov(M(-40), R8);  // n
+        a.mov(RCX, M(-32));
+        a.mov(RSI, M(-16));
+        a.cmp(RCX, RSI);
+        a.jcc(E, loopDone);
+        a.mov(RDX, RCX);
+        a.inc(RDX);
+        a.cmp(RDX, RSI);
+        a.jcc(GE, fail);
+        a.mov(RDI, M(-8));
+        a.ldrb(RAX, Mem::indexed(RDI, RDX, 1, 0));
+        a.cmpImm(RAX, 58);
+        a.jcc(NE, singleColon);
+        a.mov(RAX, M(-48));
+        a.test(RAX, RAX);
+        a.jcc(NE, fail);
+        a.movImm(RAX, 1);
+        a.mov(M(-48), RAX);  // seenDouble = 1
+        a.mov(M(-56), R8);   // dpos = n
+        a.addImm(RCX, 2);
+        a.mov(M(-32), RCX);
+        a.cmp(RCX, RSI);
+        a.jcc(E, loopDone);
+        a.jmp(loop);
+        a.bind(singleColon);
+        a.inc(RCX);
+        a.mov(M(-32), RCX);
+        a.jmp(loop);
+        a.bind(isV4);
+        a.mov(R8, M(-40));
+        a.cmpImm(R8, 6);
+        a.jcc(G, fail);
+        a.mov(RDI, M(-8));
+        a.mov(RCX, M(-32));
+        a.add(RDI, RCX);
+        a.mov(RSI, M(-16));
+        a.sub(RSI, RCX);
+        a.lea(RDX, RBP, -112);
+        a.call("h_rt_tcp_parse_ipv4");
+        a.test(RAX, RAX);
+        a.jcc(E, fail);
+        a.ldrb(RAX, M(-112));
+        a.shlImm(RAX, 8);
+        a.ldrb(RCX, M(-111));
+        a.or_(RAX, RCX);
+        a.ldrb(RDX, M(-110));
+        a.shlImm(RDX, 8);
+        a.ldrb(RCX, M(-109));
+        a.or_(RDX, RCX);
+        a.mov(R8, M(-40));
+        a.mov(RCX, R8);
+        a.shlImm(RCX, 3);
+        a.lea(R9, RBP, -176);
+        a.add(R9, RCX);
+        a.mov(Mem::at(R9, 0), RAX);
+        a.mov(Mem::at(R9, 8), RDX);
+        a.addImm(R8, 2);
+        a.mov(M(-40), R8);
+        a.jmp(loopDone);
+        a.bind(loopDone);
+        a.mov(RAX, M(-48));
+        a.test(RAX, RAX);
+        a.jcc(NE, seenDoubleL);
+        a.mov(RAX, M(-40));
+        a.cmpImm(RAX, 8);
+        a.jcc(NE, fail);
+        a.xor_(RAX, RAX);
+        a.mov(M(-88), RAX);  // zeroCount = 0
+        a.jmp(expand);
+        a.bind(seenDoubleL);
+        a.mov(RAX, M(-40));
+        a.cmpImm(RAX, 8);
+        a.jcc(GE, fail);
+        a.movImm(RCX, 8);
+        a.sub(RCX, RAX);
+        a.mov(M(-88), RCX);  // zeroCount = 8 - n
+        a.bind(expand);
+        a.mov(R9, M(-24));
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(R9, 0), RAX);
+        a.mov(Mem::at(R9, 8), RAX);
+        a.xor_(R10, R10);  // idx
+        a.bind(gLoop);
+        a.mov(R11, M(-40));
+        a.cmp(R10, R11);
+        a.jcc(GE, gDone);
+        a.mov(R8, R10);  // srcGroup
+        a.mov(RAX, M(-48));
+        a.test(RAX, RAX);
+        a.jcc(E, noShift);
+        a.mov(RCX, M(-56));
+        a.cmp(R10, RCX);
+        a.jcc(L, noShift);
+        a.mov(RCX, M(-88));
+        a.add(R8, RCX);
+        a.bind(noShift);
+        a.mov(R9, R8);
+        a.shlImm(R9, 1);
+        a.mov(RDX, M(-24));
+        a.add(R9, RDX);
+        a.mov(RCX, R10);
+        a.shlImm(RCX, 3);
+        a.lea(R11, RBP, -176);
+        a.add(R11, RCX);
+        a.mov(R11, Mem::at(R11, 0));
+        a.mov(RAX, R11);
+        a.shrImm(RAX, 8);
+        a.strb(RAX, Mem::at(R9, 0));
+        a.strb(R11, Mem::at(R9, 1));
+        a.inc(R10);
+        a.jmp(gLoop);
+        a.bind(gDone);
+        a.movImm(RAX, 1);
+        a.jmp(ret);
+        a.bind(fail);
+        a.xor_(RAX, RAX);
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_add_cand(RDI=ws, RSI=family, RDX=addrPtr)
+    // Appends a 24-byte candidate {u64 family; 16-byte addr} after the u64
+    // count at ws+kNetOffCands (IPv4 zero padded); silent once 16 exist.
+    {
+        a.bind("h_rt_tcp_add_cand");
+        std::string done = a.newLabel("ac_done");
+        std::string copy16 = a.newLabel("ac_copy16");
+        std::string afterCopy = a.newLabel("ac_after");
+        a.mov(RAX, Mem::at(RDI, kNetOffCands));
+        a.cmpImm(RAX, static_cast<int32_t>(kNetMaxCands));
+        a.jcc(GE, done);
+        a.imulImm(RAX, 24);
+        a.lea(R8, RDI, kNetOffCands + 8);
+        a.add(R8, RAX);
+        a.mov(Mem::at(R8, 0), RSI);
+        a.lea(R9, R8, 8);
+        a.cmpImm(RSI, 4);
+        a.jcc(NE, copy16);
+        a.xor_(R10, R10);
+        a.mov(Mem::at(R9, 0), R10);
+        a.mov(Mem::at(R9, 8), R10);
+        for (int k = 0; k < 4; ++k) {
+            a.ldrb(R10, Mem::at(RDX, k));
+            a.strb(R10, Mem::at(R9, k));
+        }
+        a.jmp(afterCopy);
+        a.bind(copy16);
+        a.mov(R10, Mem::at(RDX, 0));
+        a.mov(R11, Mem::at(RDX, 8));
+        a.mov(Mem::at(R9, 0), R10);
+        a.mov(Mem::at(R9, 8), R11);
+        a.bind(afterCopy);
+        a.mov(R10, Mem::at(RDI, kNetOffCands));
+        a.inc(R10);
+        a.mov(Mem::at(RDI, kNetOffCands), R10);
+        a.bind(done);
+        a.ret();
+    }
+
+    // h_rt_tcp_prepare_host(RDI=ws, RSI=hostPtr, RDX=hostLen) -> RAX=1 ok/0 fail
+    // Normalizes the host into ws+kNetOffHost (lowercase, optional trailing
+    // dot and [brackets] stripped) and classifies it at ws+kNetOffKind.
+    {
+        a.bind("h_rt_tcp_prepare_host");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        // slots: -8 ws, -16 hostPtr, -24 hostLen, -32 start, -40 len,
+        // -48 idx, -56 bracket, -64 labelLen.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(M(-24), RDX);
+        std::string fail = a.newLabel("ph2_fail");
+        std::string ok = a.newLabel("ph2_ok");
+        std::string ret = a.newLabel("ph2_ret");
+        std::string noBracket = a.newLabel("ph2_nobracket");
+        std::string copyDone = a.newLabel("ph2_copydone");
+        std::string noUp = a.newLabel("ph2_noup");
+        std::string noStrip = a.newLabel("ph2_nostrip");
+        std::string bracketPath = a.newLabel("ph2_bracket");
+        std::string scanColon = a.newLabel("ph2_scancolon");
+        std::string noColon = a.newLabel("ph2_nocolon");
+        std::string hasColon = a.newLabel("ph2_hascolon");
+        std::string notV4 = a.newLabel("ph2_notv4");
+        std::string notLocal = a.newLabel("ph2_notlocal");
+        std::string numCheck = a.newLabel("ph2_numcheck");
+        std::string numDot = a.newLabel("ph2_numdot");
+        std::string numBreak = a.newLabel("ph2_numbreak");
+        std::string validLoop = a.newLabel("ph2_validloop");
+        std::string validChar = a.newLabel("ph2_validchar");
+        std::string validOther = a.newLabel("ph2_validother");
+        std::string validPunct = a.newLabel("ph2_validpunct");
+        std::string validAccept = a.newLabel("ph2_validaccept");
+        std::string validEnd = a.newLabel("ph2_validend");
+        a.mov(RSI, M(-24));
+        a.test(RSI, RSI);
+        a.jcc(E, fail);
+        a.cmpImm(RSI, 255);
+        a.jcc(G, fail);
+        a.xor_(RAX, RAX);
+        a.mov(M(-32), RAX);  // start
+        a.mov(M(-40), RSI);  // len
+        a.mov(M(-56), RAX);  // bracket
+        a.mov(RDI, M(-16));
+        a.ldrb(RAX, Mem::at(RDI, 0));
+        a.cmpImm(RAX, 91);  // '['
+        a.jcc(NE, noBracket);
+        a.cmpImm(RSI, 3);
+        a.jcc(L, fail);
+        a.mov(R8, RDI);
+        a.add(R8, RSI);
+        a.dec(R8);
+        a.ldrb(RAX, Mem::at(R8, 0));
+        a.cmpImm(RAX, 93);  // ']'
+        a.jcc(NE, fail);
+        a.movImm(RAX, 1);
+        a.mov(M(-56), RAX);
+        a.mov(M(-32), RAX);  // start = 1
+        a.subImm(RSI, 2);
+        a.mov(M(-40), RSI);  // len = hostLen - 2
+        a.bind(noBracket);
+        a.xor_(RAX, RAX);
+        a.mov(M(-48), RAX);  // idx = 0
+        std::string copyLoop = a.newLabel("ph2_copy");
+        a.bind(copyLoop);
+        a.mov(R8, M(-48));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, copyDone);
+        a.mov(R10, M(-32));
+        a.add(R10, R8);
+        a.mov(R11, M(-16));
+        a.add(R11, R10);
+        a.ldrb(RAX, Mem::at(R11, 0));
+        a.cmpImm(RAX, 65);
+        a.jcc(L, noUp);
+        a.cmpImm(RAX, 90);
+        a.jcc(G, noUp);
+        a.addImm(RAX, 32);
+        a.bind(noUp);
+        a.cmpImm(RAX, 32);
+        a.jcc(LE, fail);
+        a.cmpImm(RAX, 126);
+        a.jcc(G, fail);
+        a.mov(R11, M(-8));
+        a.add(R11, R8);
+        a.strb(RAX, Mem::at(R11, kNetOffHost));
+        a.inc(R8);
+        a.mov(M(-48), R8);
+        a.jmp(copyLoop);
+        a.bind(copyDone);
+        a.mov(R9, M(-40));
+        a.test(R9, R9);
+        a.jcc(E, fail);
+        a.mov(R10, M(-8));
+        a.add(R10, R9);
+        a.dec(R10);
+        a.ldrb(RAX, Mem::at(R10, kNetOffHost));
+        a.cmpImm(RAX, 46);  // '.'
+        a.jcc(NE, noStrip);
+        a.dec(R9);
+        a.mov(M(-40), R9);
+        a.test(R9, R9);
+        a.jcc(E, fail);
+        a.bind(noStrip);
+        a.mov(R10, M(-8));
+        a.mov(Mem::at(R10, kNetOffHostLen), R9);
+        a.mov(RAX, M(-56));
+        a.test(RAX, RAX);
+        a.jcc(NE, bracketPath);
+        a.jmp(scanColon);
+        a.bind(bracketPath);
+        a.mov(RDI, M(-8));
+        a.addImm(RDI, kNetOffHost);
+        a.mov(RDX, M(-8));
+        a.addImm(RDX, kNetOffLitAddr);
+        a.call("h_rt_tcp_parse_ipv6");
+        a.test(RAX, RAX);
+        a.jcc(E, fail);
+        a.mov(R9, M(-8));
+        a.movImm(RAX, 2);
+        a.mov(Mem::at(R9, kNetOffKind), RAX);
+        a.jmp(ok);
+        a.bind(scanColon);
+        a.xor_(RAX, RAX);
+        a.mov(M(-48), RAX);
+        std::string scanLoop = a.newLabel("ph2_scanloop");
+        a.bind(scanLoop);
+        a.mov(R8, M(-48));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, noColon);
+        a.mov(R10, M(-8));
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, kNetOffHost));
+        a.cmpImm(RAX, 58);
+        a.jcc(E, hasColon);
+        a.inc(R8);
+        a.mov(M(-48), R8);
+        a.jmp(scanLoop);
+        a.bind(hasColon);
+        a.mov(RDI, M(-8));
+        a.addImm(RDI, kNetOffHost);
+        a.mov(RSI, M(-40));
+        a.mov(RDX, M(-8));
+        a.addImm(RDX, kNetOffLitAddr);
+        a.call("h_rt_tcp_parse_ipv6");
+        a.test(RAX, RAX);
+        a.jcc(E, fail);
+        a.mov(R9, M(-8));
+        a.movImm(RAX, 2);
+        a.mov(Mem::at(R9, kNetOffKind), RAX);
+        a.jmp(ok);
+        a.bind(noColon);
+        a.mov(RDI, M(-8));
+        a.addImm(RDI, kNetOffHost);
+        a.mov(RSI, M(-40));
+        a.mov(RDX, M(-8));
+        a.addImm(RDX, kNetOffLitAddr);
+        a.call("h_rt_tcp_parse_ipv4");
+        a.test(RAX, RAX);
+        a.jcc(E, notV4);
+        a.mov(R9, M(-8));
+        a.movImm(RAX, 1);
+        a.mov(Mem::at(R9, kNetOffKind), RAX);
+        a.jmp(ok);
+        a.bind(notV4);
+        a.mov(R9, M(-40));
+        a.cmpImm(R9, 9);
+        a.jcc(NE, notLocal);
+        a.mov(RDI, M(-8));
+        a.addImm(RDI, kNetOffHost);
+        hstr(RSI, sLocalhost);
+        a.movImm(RDX, 9);
+        a.call("h_rt_tcp_memeq");
+        a.test(RAX, RAX);
+        a.jcc(E, notLocal);
+        a.mov(R9, M(-8));
+        a.movImm(RAX, 3);
+        a.mov(Mem::at(R9, kNetOffKind), RAX);
+        a.jmp(ok);
+        a.bind(notLocal);
+        a.xor_(RAX, RAX);
+        a.mov(M(-48), RAX);
+        a.bind(numCheck);
+        a.mov(R8, M(-48));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, fail);
+        a.mov(R10, M(-8));
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, kNetOffHost));
+        a.cmpImm(RAX, 48);
+        a.jcc(L, numBreak);
+        a.cmpImm(RAX, 57);
+        a.jcc(G, numDot);
+        a.inc(R8);
+        a.mov(M(-48), R8);
+        a.jmp(numCheck);
+        a.bind(numDot);
+        a.cmpImm(RAX, 46);
+        a.jcc(NE, numBreak);
+        a.inc(R8);
+        a.mov(M(-48), R8);
+        a.jmp(numCheck);
+        a.bind(numBreak);
+        a.cmpImm(R9, 253);
+        a.jcc(G, fail);
+        a.xor_(RAX, RAX);
+        a.mov(M(-48), RAX);  // idx
+        a.mov(M(-64), RAX);  // labelLen
+        a.bind(validLoop);
+        a.mov(R8, M(-48));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, validEnd);
+        a.mov(R10, M(-8));
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, kNetOffHost));
+        a.cmpImm(RAX, 46);
+        a.jcc(NE, validChar);
+        a.mov(R11, M(-64));
+        a.test(R11, R11);
+        a.jcc(E, fail);
+        a.xor_(R11, R11);
+        a.mov(M(-64), R11);
+        a.inc(R8);
+        a.mov(M(-48), R8);
+        a.jmp(validLoop);
+        a.bind(validChar);
+        a.cmpImm(RAX, 97);
+        a.jcc(L, validOther);
+        a.cmpImm(RAX, 122);
+        a.jcc(LE, validAccept);
+        a.bind(validOther);
+        a.cmpImm(RAX, 48);
+        a.jcc(L, validPunct);
+        a.cmpImm(RAX, 57);
+        a.jcc(LE, validAccept);
+        a.bind(validPunct);
+        a.cmpImm(RAX, 45);
+        a.jcc(E, validAccept);
+        a.cmpImm(RAX, 95);
+        a.jcc(NE, fail);
+        a.bind(validAccept);
+        a.mov(R11, M(-64));
+        a.inc(R11);
+        a.mov(M(-64), R11);
+        a.cmpImm(R11, 63);
+        a.jcc(G, fail);
+        a.inc(R8);
+        a.mov(M(-48), R8);
+        a.jmp(validLoop);
+        a.bind(validEnd);
+        a.mov(R11, M(-64));
+        a.test(R11, R11);
+        a.jcc(E, fail);
+        a.mov(R9, M(-8));
+        a.movImm(RAX, 4);
+        a.mov(Mem::at(R9, kNetOffKind), RAX);
+        a.bind(ok);
+        a.movImm(RAX, 1);
+        a.jmp(ret);
+        a.bind(fail);
+        a.xor_(RAX, RAX);
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_connect_candidates(RDI=ws, RSI=port) -> RAX=fd or -1, RDX=errno
+    // Tries every candidate in order (IPv4 first, then IPv6) until connect()
+    // succeeds; failed sockets are closed.  socket() errors are recorded only
+    // when no earlier connect error exists.
+    {
+        a.bind("h_rt_tcp_connect_candidates");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 128);
+        // slots: -8 ws, -16 port, -24 count, -32 i, -40 errno, -48 fd,
+        // -56 candPtr, -64 addrlen, -72 family.  sockaddr at RBP-128.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(RAX, Mem::at(RDI, kNetOffCands));
+        a.mov(M(-24), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(M(-32), RAX);
+        a.mov(M(-40), RAX);
+        std::string iLoop = a.newLabel("cc_loop");
+        std::string iNext = a.newLabel("cc_next");
+        std::string allFailed = a.newLabel("cc_allfail");
+        std::string success = a.newLabel("cc_success");
+        std::string isV6 = a.newLabel("cc_isv6");
+        std::string doSocket = a.newLabel("cc_socket");
+        std::string socketFail = a.newLabel("cc_sockfail");
+        std::string haveErr = a.newLabel("cc_haveerr");
+        std::string ret = a.newLabel("cc_ret");
+        a.bind(iLoop);
+        a.mov(R8, M(-32));
+        a.mov(R9, M(-24));
+        a.cmp(R8, R9);
+        a.jcc(GE, allFailed);
+        a.mov(RAX, R8);
+        a.imulImm(RAX, 24);
+        a.mov(R10, M(-8));
+        a.lea(R10, R10, kNetOffCands + 8);
+        a.add(R10, RAX);
+        a.mov(M(-56), R10);  // candPtr
+        a.mov(R11, Mem::at(R10, 0));
+        a.mov(M(-72), R11);  // family
+        // zero sockaddr (32 bytes at RBP-128)
+        a.xor_(RAX, RAX);
+        a.mov(M(-128), RAX);
+        a.mov(M(-120), RAX);
+        a.mov(M(-112), RAX);
+        a.mov(M(-104), RAX);
+        a.cmpImm(R11, 4);
+        a.jcc(NE, isV6);
+        a.movImm(RAX, 2);
+        a.strb(RAX, M(-128));
+        a.movImm(RAX, 16);
+        a.mov(M(-64), RAX);  // addrlen
+        a.mov(RAX, M(-16));
+        a.shrImm(RAX, 8);
+        a.strb(RAX, M(-126));
+        a.mov(RAX, M(-16));
+        a.andImm(RAX, 255);
+        a.strb(RAX, M(-125));
+        for (int k = 0; k < 4; ++k) {
+            a.mov(R8, M(-56));
+            a.ldrb(RAX, Mem::at(R8, 8 + k));
+            a.strb(RAX, M(-124 + k));
+        }
+        a.movImm(RAX, 2);
+        a.mov(M(-72), RAX);
+        a.jmp(doSocket);
+        a.bind(isV6);
+        a.movImm(RAX, 10);
+        a.strb(RAX, M(-128));
+        a.movImm(RAX, 28);
+        a.mov(M(-64), RAX);
+        a.mov(RAX, M(-16));
+        a.shrImm(RAX, 8);
+        a.strb(RAX, M(-126));
+        a.mov(RAX, M(-16));
+        a.andImm(RAX, 255);
+        a.strb(RAX, M(-125));
+        a.mov(R8, M(-56));
+        a.mov(R11, Mem::at(R8, 8));
+        a.mov(M(-120), R11);
+        a.mov(R11, Mem::at(R8, 16));
+        a.mov(M(-112), R11);
+        a.movImm(RAX, 10);
+        a.mov(M(-72), RAX);
+        a.bind(doSocket);
+        // socket(family, SOCK_STREAM=1, 0)
+        a.mov(RDI, M(-72));
+        a.movImm(RSI, 1);
+        a.xor_(RDX, RDX);
+        sys(kX64SysSocket);
+        a.test(RAX, RAX);
+        a.jcc(S, socketFail);
+        a.mov(M(-48), RAX);  // fd
+        // connect(fd, sockaddr, addrlen)
+        a.mov(RDI, RAX);
+        a.lea(RSI, RBP, -128);
+        a.mov(RDX, M(-64));
+        sys(kX64SysConnect);
+        a.test(RAX, RAX);
+        a.jcc(NS, success);
+        a.neg(RAX);
+        a.mov(M(-40), RAX);  // errno
+        a.mov(RDI, M(-48));
+        sys(kX64SysClose);
+        a.jmp(iNext);
+        a.bind(socketFail);
+        a.neg(RAX);
+        a.mov(R8, RAX);
+        a.mov(R9, M(-40));
+        a.test(R9, R9);
+        a.jcc(NE, iNext);
+        a.mov(M(-40), R8);
+        a.bind(iNext);
+        a.mov(R8, M(-32));
+        a.inc(R8);
+        a.mov(M(-32), R8);
+        a.jmp(iLoop);
+        a.bind(success);
+        a.mov(RAX, M(-48));
+        a.xor_(RDX, RDX);
+        a.jmp(ret);
+        a.bind(allFailed);
+        a.mov(RDX, M(-40));
+        a.test(RDX, RDX);
+        a.jcc(NE, haveErr);
+        a.movImm(RDX, 111);
+        a.bind(haveErr);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_read_file(RDI=pathPtr, RSI=pathLen, RDX=destBuf, RCX=cap)
+    //     -> RAX = bytes read, or -1 on any failure
+    {
+        a.bind("h_rt_tcp_read_file");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 560);
+        // slots: -8 pathPtr, -16 pathLen, -24 dest, -32 cap, -40 fd,
+        // -48 total.  Path buffer (512 bytes) at RBP-560.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(M(-24), RDX);
+        a.mov(M(-32), RCX);
+        std::string fail = a.newLabel("rf_fail");
+        std::string copy = a.newLabel("rf_copy");
+        std::string copyDone = a.newLabel("rf_copydone");
+        std::string readLoop = a.newLabel("rf_readloop");
+        std::string readDone = a.newLabel("rf_readdone");
+        std::string readErr = a.newLabel("rf_readerr");
+        std::string readAdvance = a.newLabel("rf_readadv");
+        std::string ret = a.newLabel("rf_ret");
+        a.cmpImm(RSI, 500);
+        a.jcc(G, fail);
+        a.xor_(R8, R8);
+        a.bind(copy);
+        a.mov(R9, M(-16));
+        a.cmp(R8, R9);
+        a.jcc(GE, copyDone);
+        a.mov(R10, M(-8));
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.lea(R11, RBP, -560);
+        a.add(R11, R8);
+        a.strb(RAX, Mem::at(R11, 0));
+        a.inc(R8);
+        a.jmp(copy);
+        a.bind(copyDone);
+        a.lea(R11, RBP, -560);
+        a.add(R11, R9);
+        a.xor_(RAX, RAX);
+        a.strb(RAX, Mem::at(R11, 0));
+        // openat(AT_FDCWD, path, O_RDONLY, 0)
+        a.movImm(RDI, kNetAtFdcwd);
+        a.lea(RSI, RBP, -560);
+        a.xor_(RDX, RDX);
+        a.xor_(R10, R10);
+        sys(kX64SysOpenat);
+        a.test(RAX, RAX);
+        a.jcc(S, fail);
+        a.mov(M(-40), RAX);  // fd
+        a.xor_(RAX, RAX);
+        a.mov(M(-48), RAX);  // total
+        a.bind(readLoop);
+        a.mov(R8, M(-48));
+        a.mov(R9, M(-32));
+        a.cmp(R8, R9);
+        a.jcc(GE, readDone);
+        a.mov(RDI, M(-40));
+        a.mov(RSI, M(-24));
+        a.add(RSI, R8);
+        a.mov(RDX, R9);
+        a.sub(RDX, R8);
+        sys(kX64SysRead);
+        a.test(RAX, RAX);
+        a.jcc(G, readAdvance);
+        a.jcc(E, readDone);
+        a.neg(RAX);
+        a.cmpImm(RAX, 4);
+        a.jcc(E, readLoop);
+        a.jmp(readErr);
+        a.bind(readAdvance);
+        a.mov(R8, M(-48));
+        a.add(R8, RAX);
+        a.mov(M(-48), R8);
+        a.jmp(readLoop);
+        a.bind(readDone);
+        a.mov(RDI, M(-40));
+        sys(kX64SysClose);
+        a.mov(RAX, M(-48));
+        a.jmp(ret);
+        a.bind(readErr);
+        a.mov(RDI, M(-40));
+        sys(kX64SysClose);
+        a.bind(fail);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_getenv(RDI=namePtr, RSI=nameLen, RDX=dest, RCX=cap)
+    //     -> RAX = value length (>=0), or -1 if unset / unreadable / too big
+    // Reads /proc/self/environ (process environment snapshot).
+    {
+        a.bind("h_rt_tcp_getenv");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16464);
+        // slots: -8 namePtr, -16 nameLen, -24 dest, -32 cap, -40 fileLen,
+        // -48 entryStart, -56 scan, -64 segLen, -72 valueStart, -80 valueLen.
+        // Environment buffer (16384 bytes) at RBP-16464.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(M(-24), RDX);
+        a.mov(M(-32), RCX);
+        std::string fail = a.newLabel("ge_fail");
+        std::string ret = a.newLabel("ge_ret");
+        std::string entryLoop = a.newLabel("ge_entryloop");
+        std::string entryEnd = a.newLabel("ge_entryend");
+        std::string findNul = a.newLabel("ge_findnul");
+        std::string nextEntry = a.newLabel("ge_next");
+        std::string cmpLoop = a.newLabel("ge_cmploop");
+        std::string nameOk = a.newLabel("ge_nameok");
+        std::string copyLoop = a.newLabel("ge_copyloop");
+        std::string valueOk = a.newLabel("ge_valueok");
+        hstr(RDI, sProcEnviron);
+        a.movImm(RSI, 18);
+        a.lea(RDX, RBP, -16464);
+        a.movImm(RCX, 16384);
+        a.call("h_rt_tcp_read_file");
+        a.test(RAX, RAX);
+        a.jcc(S, fail);
+        a.mov(M(-40), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(M(-48), RAX);
+        a.bind(entryLoop);
+        a.mov(R8, M(-48));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, fail);
+        a.mov(R10, R8);  // scan
+        a.bind(findNul);
+        a.cmp(R10, R9);
+        a.jcc(GE, entryEnd);
+        a.lea(R11, RBP, -16464);
+        a.add(R11, R10);
+        a.ldrb(RAX, Mem::at(R11, 0));
+        a.test(RAX, RAX);
+        a.jcc(E, entryEnd);
+        a.inc(R10);
+        a.jmp(findNul);
+        a.bind(entryEnd);
+        a.mov(M(-56), R10);  // scan
+        a.mov(R11, R10);
+        a.sub(R11, R8);
+        a.mov(M(-64), R11);  // segLen
+        a.mov(RCX, M(-16));
+        a.cmp(R11, RCX);
+        a.jcc(LE, nextEntry);
+        // envbuf[entryStart + nameLen] == '='
+        a.lea(R11, RBP, -16464);
+        a.add(R11, R8);
+        a.add(R11, RCX);
+        a.ldrb(RAX, Mem::at(R11, 0));
+        a.cmpImm(RAX, 61);
+        a.jcc(NE, nextEntry);
+        a.xor_(R10, R10);
+        a.bind(cmpLoop);
+        a.cmp(R10, RCX);
+        a.jcc(GE, nameOk);
+        a.lea(R11, RBP, -16464);
+        a.add(R11, R8);
+        a.add(R11, R10);
+        a.ldrb(RAX, Mem::at(R11, 0));
+        a.mov(RDX, M(-8));
+        a.add(RDX, R10);
+        a.ldrb(RDX, Mem::at(RDX, 0));
+        a.cmp(RAX, RDX);
+        a.jcc(NE, nextEntry);
+        a.inc(R10);
+        a.jmp(cmpLoop);
+        a.bind(nameOk);
+        a.mov(R10, R8);
+        a.add(R10, RCX);
+        a.inc(R10);
+        a.mov(M(-72), R10);  // valueStart
+        a.mov(R11, M(-64));
+        a.sub(R11, RCX);
+        a.dec(R11);  // valueLen
+        a.mov(RDX, M(-32));
+        a.cmp(R11, RDX);
+        a.jcc(G, fail);
+        a.mov(M(-80), R11);
+        a.xor_(R10, R10);
+        a.bind(copyLoop);
+        a.mov(R11, M(-80));
+        a.cmp(R10, R11);
+        a.jcc(GE, valueOk);
+        a.mov(RDX, M(-72));
+        a.add(RDX, R10);
+        a.lea(RAX, RBP, -16464);
+        a.add(RAX, RDX);
+        a.ldrb(RAX, Mem::at(RAX, 0));
+        a.mov(RDX, M(-24));
+        a.add(RDX, R10);
+        a.strb(RAX, Mem::at(RDX, 0));
+        a.inc(R10);
+        a.jmp(copyLoop);
+        a.bind(valueOk);
+        a.mov(RAX, M(-80));
+        a.jmp(ret);
+        a.bind(nextEntry);
+        a.mov(R8, M(-56));
+        a.inc(R8);
+        a.mov(M(-48), R8);
+        a.jmp(entryLoop);
+        a.bind(fail);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_dns_config(RDI=ws): parse resolv.conf and H_DNS_PORT into ws.
+    // Nameserver entries (up to 4) are stored as {family, 16-byte addr};
+    // H_RESOLV_CONF is authoritative when set, otherwise a missing/empty
+    // /etc/resolv.conf falls back to 127.0.0.1 and 8.8.8.8.
+    {
+        a.bind("h_rt_tcp_dns_config");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 2704);
+        // slots: -8 ws, -16 envSet, -24 pathLen, -32 pathPtr, -40 fileLen,
+        // -48 srvcnt, -56 pos, -64 kwStart, -72 kwLen, -80 tokenStart,
+        // -88 tokenLen, -96 dnsPort, -104 srvPtr.
+        // ENV path buffer (512) at RBP-616, resolv.conf (2048) at RBP-2664,
+        // H_DNS_PORT value buffer (32) at RBP-2696.
+        a.mov(M(-8), RDI);
+        std::string useDefault = a.newLabel("dc_usedefault");
+        std::string pathReady = a.newLabel("dc_pathready");
+        std::string parseDone = a.newLabel("dc_parsedone");
+        std::string lineLoop = a.newLabel("dc_lineloop");
+        std::string skipChar = a.newLabel("dc_skipchar");
+        std::string skipLine = a.newLabel("dc_skipline");
+        std::string keyword = a.newLabel("dc_keyword");
+        std::string kwLoop = a.newLabel("dc_kwloop");
+        std::string kwEnd = a.newLabel("dc_kwend");
+        std::string wsSkip = a.newLabel("dc_wsskip");
+        std::string wsAdv = a.newLabel("dc_wsadv");
+        std::string tokenStart = a.newLabel("dc_tokenstart");
+        std::string tokLoop = a.newLabel("dc_tokloop");
+        std::string tokEnd = a.newLabel("dc_tokend");
+        std::string nextLine = a.newLabel("dc_nextline");
+        std::string srvV4 = a.newLabel("dc_srvv4");
+        std::string tryV6 = a.newLabel("dc_tryv6");
+        std::string srvAdded = a.newLabel("dc_srvadded");
+        std::string nlFound = a.newLabel("dc_nlfound");
+        std::string haveServers = a.newLabel("dc_haveservers");
+        std::string portLoop = a.newLabel("dc_portloop");
+        std::string portOk = a.newLabel("dc_portok");
+        std::string storePort = a.newLabel("dc_storeport");
+        // H_RESOLV_CONF
+        a.xor_(RAX, RAX);
+        a.mov(M(-16), RAX);  // envSet = 0
+        hstr(RDI, sEnvResolvConf);
+        a.movImm(RSI, 13);
+        a.lea(RDX, RBP, -616);
+        a.movImm(RCX, 512);
+        a.call("h_rt_tcp_getenv");
+        a.test(RAX, RAX);
+        a.jcc(LE, useDefault);
+        a.movImm(R8, 1);
+        a.mov(M(-16), R8);  // envSet = 1
+        a.mov(M(-24), RAX); // pathLen
+        a.lea(R8, RBP, -616);
+        a.mov(M(-32), R8);  // pathPtr = ENV buffer
+        a.jmp(pathReady);
+        a.bind(useDefault);
+        a.movImm(R8, 17);
+        a.mov(M(-24), R8);
+        hstr(R8, sResolvConf);
+        a.mov(M(-32), R8);
+        a.bind(pathReady);
+        a.mov(RDI, M(-32));
+        a.mov(RSI, M(-24));
+        a.lea(RDX, RBP, -2664);
+        a.movImm(RCX, 2048);
+        a.call("h_rt_tcp_read_file");
+        a.mov(M(-40), RAX);  // fileLen
+        a.xor_(R8, R8);
+        a.mov(M(-48), R8);   // srvcnt = 0
+        a.mov(M(-56), R8);   // pos = 0
+        a.test(RAX, RAX);
+        a.jcc(S, parseDone);
+        a.bind(lineLoop);
+        a.mov(R8, M(-56));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, parseDone);
+        a.lea(R10, RBP, -2664);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 32);
+        a.jcc(E, skipChar);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, skipChar);
+        a.cmpImm(RAX, 13);
+        a.jcc(E, skipChar);
+        a.cmpImm(RAX, 10);
+        a.jcc(E, skipChar);
+        a.cmpImm(RAX, 35);
+        a.jcc(E, skipLine);
+        a.cmpImm(RAX, 59);
+        a.jcc(E, skipLine);
+        a.jmp(keyword);
+        a.bind(skipChar);
+        a.inc(R8);
+        a.mov(M(-56), R8);
+        a.jmp(lineLoop);
+        a.bind(skipLine);
+        a.inc(R8);
+        a.mov(M(-56), R8);
+        a.cmp(R8, R9);
+        a.jcc(GE, lineLoop);
+        a.lea(R10, RBP, -2664);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 10);
+        a.jcc(NE, skipLine);
+        a.inc(R8);
+        a.mov(M(-56), R8);
+        a.jmp(lineLoop);
+        a.bind(keyword);
+        a.mov(R8, M(-56));
+        a.mov(M(-64), R8);  // kwStart
+        a.bind(kwLoop);
+        a.mov(R8, M(-56));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, kwEnd);
+        a.lea(R10, RBP, -2664);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 32);
+        a.jcc(E, kwEnd);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, kwEnd);
+        a.cmpImm(RAX, 10);
+        a.jcc(E, kwEnd);
+        a.cmpImm(RAX, 13);
+        a.jcc(E, kwEnd);
+        a.inc(R8);
+        a.mov(M(-56), R8);
+        a.jmp(kwLoop);
+        a.bind(kwEnd);
+        a.mov(R8, M(-56));
+        a.mov(R9, M(-64));
+        a.sub(R8, R9);
+        a.mov(M(-72), R8);  // kwLen
+        a.bind(wsSkip);
+        a.mov(R8, M(-56));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, tokenStart);
+        a.lea(R10, RBP, -2664);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 32);
+        a.jcc(E, wsAdv);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, wsAdv);
+        a.jmp(tokenStart);
+        a.bind(wsAdv);
+        a.inc(R8);
+        a.mov(M(-56), R8);
+        a.jmp(wsSkip);
+        a.bind(tokenStart);
+        a.mov(R8, M(-56));
+        a.mov(M(-80), R8);  // tokenStart
+        a.bind(tokLoop);
+        a.mov(R8, M(-56));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, tokEnd);
+        a.lea(R10, RBP, -2664);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 32);
+        a.jcc(E, tokEnd);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, tokEnd);
+        a.cmpImm(RAX, 10);
+        a.jcc(E, tokEnd);
+        a.cmpImm(RAX, 13);
+        a.jcc(E, tokEnd);
+        a.cmpImm(RAX, 35);
+        a.jcc(E, tokEnd);
+        a.cmpImm(RAX, 59);
+        a.jcc(E, tokEnd);
+        a.inc(R8);
+        a.mov(M(-56), R8);
+        a.jmp(tokLoop);
+        a.bind(tokEnd);
+        a.mov(R8, M(-56));
+        a.mov(R9, M(-80));
+        a.sub(R8, R9);
+        a.mov(M(-88), R8);  // tokenLen
+        a.mov(R8, M(-72));
+        a.cmpImm(R8, 10);
+        a.jcc(NE, nextLine);
+        a.mov(R8, M(-88));
+        a.test(R8, R8);
+        a.jcc(LE, nextLine);
+        a.mov(R8, M(-48));
+        a.cmpImm(R8, 4);
+        a.jcc(GE, nextLine);
+        a.lea(RDI, RBP, -2664);
+        a.mov(RAX, M(-64));
+        a.add(RDI, RAX);
+        hstr(RSI, sKeywordNameserver);
+        a.movImm(RDX, 10);
+        a.call("h_rt_tcp_memeq");
+        a.test(RAX, RAX);
+        a.jcc(E, nextLine);
+        a.mov(RAX, M(-48));
+        a.imulImm(RAX, 24);
+        a.mov(R8, M(-8));
+        a.addImm(R8, kNetOffServers);
+        a.add(R8, RAX);
+        a.mov(M(-104), R8);  // srvPtr
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(R8, 8), RAX);
+        a.mov(Mem::at(R8, 16), RAX);
+        a.lea(RDI, RBP, -2664);
+        a.mov(RAX, M(-80));
+        a.add(RDI, RAX);
+        a.mov(RSI, M(-88));
+        a.mov(RDX, M(-104));
+        a.addImm(RDX, 8);
+        a.call("h_rt_tcp_parse_ipv4");
+        a.test(RAX, RAX);
+        a.jcc(NE, srvV4);
+        a.lea(RDI, RBP, -2664);
+        a.mov(RAX, M(-80));
+        a.add(RDI, RAX);
+        a.mov(RSI, M(-88));
+        a.ldrb(RAX, Mem::at(RDI, 0));
+        a.cmpImm(RAX, 91);
+        a.jcc(NE, tryV6);
+        a.mov(R9, RDI);
+        a.add(R9, RSI);
+        a.dec(R9);
+        a.ldrb(RAX, Mem::at(R9, 0));
+        a.cmpImm(RAX, 93);
+        a.jcc(NE, nextLine);
+        a.inc(RDI);
+        a.subImm(RSI, 2);
+        a.bind(tryV6);
+        a.mov(RDX, M(-104));
+        a.addImm(RDX, 8);
+        a.call("h_rt_tcp_parse_ipv6");
+        a.test(RAX, RAX);
+        a.jcc(E, nextLine);
+        a.mov(R8, M(-104));
+        a.movImm(RAX, 6);
+        a.mov(Mem::at(R8, 0), RAX);
+        a.jmp(srvAdded);
+        a.bind(srvV4);
+        a.mov(R8, M(-104));
+        a.movImm(RAX, 4);
+        a.mov(Mem::at(R8, 0), RAX);
+        a.bind(srvAdded);
+        a.mov(R8, M(-48));
+        a.inc(R8);
+        a.mov(M(-48), R8);
+        a.bind(nextLine);
+        a.mov(R8, M(-56));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, lineLoop);
+        a.lea(R10, RBP, -2664);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 10);
+        a.jcc(E, nlFound);
+        a.inc(R8);
+        a.mov(M(-56), R8);
+        a.jmp(nextLine);
+        a.bind(nlFound);
+        a.inc(R8);
+        a.mov(M(-56), R8);
+        a.jmp(lineLoop);
+        a.bind(parseDone);
+        a.mov(R8, M(-48));
+        a.test(R8, R8);
+        a.jcc(NE, haveServers);
+        a.mov(R8, M(-16));
+        a.test(R8, R8);
+        a.jcc(NE, haveServers);
+        // Fallback 1: 127.0.0.1
+        a.mov(R8, M(-8));
+        a.movImm(R9, 4);
+        a.mov(Mem::at(R8, kNetOffServers), R9);
+        a.xor_(R9, R9);
+        a.mov(Mem::at(R8, kNetOffServers + 8), R9);
+        a.mov(Mem::at(R8, kNetOffServers + 16), R9);
+        a.movImm(R9, 127);
+        a.strb(R9, Mem::at(R8, kNetOffServers + 8));
+        a.movImm(R9, 1);
+        a.strb(R9, Mem::at(R8, kNetOffServers + 11));
+        // Fallback 2: 8.8.8.8
+        a.movImm(R9, 4);
+        a.mov(Mem::at(R8, kNetOffServers + 24), R9);
+        a.xor_(R9, R9);
+        a.mov(Mem::at(R8, kNetOffServers + 32), R9);
+        a.mov(Mem::at(R8, kNetOffServers + 40), R9);
+        a.movImm(R9, 8);
+        a.strb(R9, Mem::at(R8, kNetOffServers + 32));
+        a.strb(R9, Mem::at(R8, kNetOffServers + 33));
+        a.strb(R9, Mem::at(R8, kNetOffServers + 34));
+        a.strb(R9, Mem::at(R8, kNetOffServers + 35));
+        a.movImm(R9, 2);
+        a.mov(M(-48), R9);
+        a.bind(haveServers);
+        a.mov(R8, M(-8));
+        a.mov(R9, M(-48));
+        a.mov(Mem::at(R8, kNetOffSrvCnt), R9);
+        // H_DNS_PORT (default 53)
+        a.movImm(RAX, 53);
+        a.mov(M(-96), RAX);
+        hstr(RDI, sEnvDnsPort);
+        a.movImm(RSI, 10);
+        a.lea(RDX, RBP, -2696);
+        a.movImm(RCX, 32);
+        a.call("h_rt_tcp_getenv");
+        a.test(RAX, RAX);
+        a.jcc(LE, storePort);
+        a.mov(R10, RAX);  // len
+        a.xor_(R8, R8);   // idx
+        a.xor_(R9, R9);   // acc
+        a.bind(portLoop);
+        a.cmp(R8, R10);
+        a.jcc(GE, portOk);
+        a.lea(R11, RBP, -2696);
+        a.add(R11, R8);
+        a.ldrb(RAX, Mem::at(R11, 0));
+        a.cmpImm(RAX, 48);
+        a.jcc(L, storePort);
+        a.cmpImm(RAX, 57);
+        a.jcc(G, storePort);
+        a.subImm(RAX, 48);
+        a.imulImm(R9, 10);
+        a.add(R9, RAX);
+        a.cmpImm(R9, 65535);
+        a.jcc(G, storePort);
+        a.inc(R8);
+        a.jmp(portLoop);
+        a.bind(portOk);
+        a.mov(M(-96), R9);
+        a.bind(storePort);
+        a.mov(R8, M(-8));
+        a.mov(R9, M(-96));
+        a.mov(Mem::at(R8, kNetOffDnsPort), R9);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_hosts_lookup(RDI=ws): scan /etc/hosts for the normalized ws
+    // host (kind 4) and append matching A/AAAA entries to the candidate list
+    // in file order, ASCII case-insensitively.
+    {
+        a.bind("h_rt_tcp_hosts_lookup");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16480);
+        // slots: -8 ws, -16 hostPtr, -24 hostLen, -32 pos, -40 fileLen,
+        // -48 addrStart, -56 addrLen, -64 family, -72 nameStart, -80 nameLen.
+        // hosts buffer (16384) at RBP-16464; temp address (16) at RBP-16480.
+        a.mov(M(-8), RDI);
+        a.mov(RAX, RDI);
+        a.addImm(RAX, kNetOffHost);
+        a.mov(M(-16), RAX);
+        a.mov(RDX, Mem::at(RDI, kNetOffHostLen));
+        a.mov(M(-24), RDX);
+        std::string hlDone = a.newLabel("hl_done");
+        std::string lineLoop = a.newLabel("hl_lineloop");
+        std::string skipWs = a.newLabel("hl_skipws");
+        std::string skipEol = a.newLabel("hl_skipeol");
+        std::string skipComment = a.newLabel("hl_skipcomment");
+        std::string skipCommentNl = a.newLabel("hl_skipcommentnl");
+        std::string addrToken = a.newLabel("hl_addrtoken");
+        std::string addrScan = a.newLabel("hl_addrscan");
+        std::string addrEnd = a.newLabel("hl_addrend");
+        std::string addrV4 = a.newLabel("hl_addrv4");
+        std::string namesCheck = a.newLabel("hl_namescheck");
+        std::string namesLoop = a.newLabel("hl_namesloop");
+        std::string nameWs = a.newLabel("hl_namews");
+        std::string nameCheck = a.newLabel("hl_namecheck");
+        std::string nameScan = a.newLabel("hl_namescan");
+        std::string nameEnd = a.newLabel("hl_nameend");
+        hstr(RDI, sEtcHosts);
+        a.movImm(RSI, 10);
+        a.lea(RDX, RBP, -16464);
+        a.movImm(RCX, 16384);
+        a.call("h_rt_tcp_read_file");
+        a.test(RAX, RAX);
+        a.jcc(S, hlDone);
+        a.mov(M(-40), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(M(-32), RAX);
+        a.bind(lineLoop);
+        a.mov(R8, M(-32));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, hlDone);
+        a.lea(R10, RBP, -16464);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 32);
+        a.jcc(E, skipWs);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, skipWs);
+        a.cmpImm(RAX, 13);
+        a.jcc(E, skipWs);
+        a.cmpImm(RAX, 10);
+        a.jcc(E, skipEol);
+        a.cmpImm(RAX, 35);
+        a.jcc(E, skipComment);
+        a.jmp(addrToken);
+        a.bind(skipWs);
+        a.inc(R8);
+        a.mov(M(-32), R8);
+        a.jmp(lineLoop);
+        a.bind(skipEol);
+        a.inc(R8);
+        a.mov(M(-32), R8);
+        a.jmp(lineLoop);
+        a.bind(skipComment);
+        a.mov(R8, M(-32));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, hlDone);
+        a.lea(R10, RBP, -16464);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 10);
+        a.jcc(E, skipCommentNl);
+        a.inc(R8);
+        a.mov(M(-32), R8);
+        a.jmp(skipComment);
+        a.bind(skipCommentNl);
+        a.inc(R8);
+        a.mov(M(-32), R8);
+        a.jmp(lineLoop);
+        a.bind(addrToken);
+        a.mov(R8, M(-32));
+        a.mov(M(-48), R8);  // addrStart
+        a.bind(addrScan);
+        a.mov(R8, M(-32));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, addrEnd);
+        a.lea(R10, RBP, -16464);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 32);
+        a.jcc(E, addrEnd);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, addrEnd);
+        a.cmpImm(RAX, 13);
+        a.jcc(E, addrEnd);
+        a.cmpImm(RAX, 10);
+        a.jcc(E, addrEnd);
+        a.cmpImm(RAX, 35);
+        a.jcc(E, addrEnd);
+        a.inc(R8);
+        a.mov(M(-32), R8);
+        a.jmp(addrScan);
+        a.bind(addrEnd);
+        a.mov(R8, M(-32));
+        a.mov(R9, M(-48));
+        a.sub(R8, R9);
+        a.mov(M(-56), R8);  // addrLen
+        a.xor_(RAX, RAX);
+        a.mov(M(-16480), RAX);
+        a.mov(M(-16472), RAX);
+        a.mov(M(-64), RAX);  // family = 0
+        a.lea(RDI, RBP, -16464);
+        a.mov(RAX, M(-48));
+        a.add(RDI, RAX);
+        a.mov(RSI, M(-56));
+        a.lea(RDX, RBP, -16480);
+        a.call("h_rt_tcp_parse_ipv4");
+        a.test(RAX, RAX);
+        a.jcc(NE, addrV4);
+        a.lea(RDI, RBP, -16464);
+        a.mov(RAX, M(-48));
+        a.add(RDI, RAX);
+        a.mov(RSI, M(-56));
+        a.lea(RDX, RBP, -16480);
+        a.call("h_rt_tcp_parse_ipv6");
+        a.test(RAX, RAX);
+        a.jcc(E, namesCheck);
+        a.movImm(RAX, 6);
+        a.mov(M(-64), RAX);
+        a.jmp(namesCheck);
+        a.bind(addrV4);
+        a.movImm(RAX, 4);
+        a.mov(M(-64), RAX);
+        a.bind(namesCheck);
+        a.bind(namesLoop);
+        a.mov(R8, M(-32));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, hlDone);
+        a.lea(R10, RBP, -16464);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 32);
+        a.jcc(E, nameWs);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, nameWs);
+        a.cmpImm(RAX, 13);
+        a.jcc(E, nameWs);
+        a.jmp(nameCheck);
+        a.bind(nameWs);
+        a.inc(R8);
+        a.mov(M(-32), R8);
+        a.jmp(namesLoop);
+        a.bind(nameCheck);
+        a.cmpImm(RAX, 10);
+        a.jcc(E, skipEol);
+        a.cmpImm(RAX, 35);
+        a.jcc(E, skipComment);
+        a.mov(R8, M(-32));
+        a.mov(M(-72), R8);  // nameStart
+        a.bind(nameScan);
+        a.mov(R8, M(-32));
+        a.mov(R9, M(-40));
+        a.cmp(R8, R9);
+        a.jcc(GE, nameEnd);
+        a.lea(R10, RBP, -16464);
+        a.add(R10, R8);
+        a.ldrb(RAX, Mem::at(R10, 0));
+        a.cmpImm(RAX, 32);
+        a.jcc(E, nameEnd);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, nameEnd);
+        a.cmpImm(RAX, 13);
+        a.jcc(E, nameEnd);
+        a.cmpImm(RAX, 10);
+        a.jcc(E, nameEnd);
+        a.cmpImm(RAX, 35);
+        a.jcc(E, nameEnd);
+        a.inc(R8);
+        a.mov(M(-32), R8);
+        a.jmp(nameScan);
+        a.bind(nameEnd);
+        a.mov(R8, M(-32));
+        a.mov(R9, M(-72));
+        a.sub(R8, R9);
+        a.mov(M(-80), R8);  // nameLen
+        a.mov(RAX, M(-64));
+        a.test(RAX, RAX);
+        a.jcc(E, namesLoop);
+        a.mov(RAX, M(-80));
+        a.mov(RCX, M(-24));
+        a.cmp(RAX, RCX);
+        a.jcc(NE, namesLoop);
+        a.lea(RDI, RBP, -16464);
+        a.mov(RAX, M(-72));
+        a.add(RDI, RAX);
+        a.mov(RSI, M(-16));
+        a.mov(RDX, M(-80));
+        a.call("h_rt_tcp_memeq_ci");
+        a.test(RAX, RAX);
+        a.jcc(E, namesLoop);
+        a.mov(RDI, M(-8));
+        a.mov(RSI, M(-64));
+        a.lea(RDX, RBP, -16480);
+        a.call("h_rt_tcp_add_cand");
+        a.jmp(namesLoop);
+        a.bind(hlDone);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_dns_build_query(RDI=qbuf, RSI=hostPtr, RDX=hostLen,
+    //     RCX=qtype, R8=qid) -> RAX = query length, or -1 on error
+    // Recursive (RD=1) single-question query for a normalized lowercase host.
+    {
+        a.bind("h_rt_tcp_dns_build_query");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        // slots: -8 qbuf, -16 hostPtr, -24 hostLen, -32 qtype, -40 qid.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(M(-24), RDX);
+        a.mov(M(-32), RCX);
+        a.mov(M(-40), R8);
+        std::string qLoop = a.newLabel("bq_loop");
+        std::string lblScan = a.newLabel("bq_lblscan");
+        std::string lblEnd = a.newLabel("bq_lblend");
+        std::string cpLoop = a.newLabel("bq_cploop");
+        std::string cpDone = a.newLabel("bq_cpdone");
+        std::string moreLabels = a.newLabel("bq_more");
+        std::string labelsDone = a.newLabel("bq_done");
+        std::string qFail = a.newLabel("bq_fail");
+        std::string qRet = a.newLabel("bq_ret");
+        // header: ID, flags RD=1, QDCOUNT=1, AN/NS/AR=0
+        a.mov(RDI, M(-8));
+        a.mov(RAX, M(-40));  // qid
+        a.mov(RCX, RAX);
+        a.shrImm(RCX, 8);
+        a.strb(RCX, Mem::at(RDI, 0));
+        a.strb(RAX, Mem::at(RDI, 1));
+        a.movImm(RAX, 1);
+        a.strb(RAX, Mem::at(RDI, 2));
+        a.xor_(RAX, RAX);
+        a.strb(RAX, Mem::at(RDI, 3));
+        a.mov(Mem::at(RDI, 4), RAX);
+        a.movImm(RAX, 1);
+        a.strb(RAX, Mem::at(RDI, 5));
+        a.movImm(R8, 12);  // off
+        a.xor_(R9, R9);    // labelStart
+        a.bind(qLoop);
+        a.mov(R10, R9);  // scan
+        a.bind(lblScan);
+        a.mov(RDX, M(-24));
+        a.cmp(R10, RDX);
+        a.jcc(GE, lblEnd);
+        a.mov(RSI, M(-16));
+        a.ldrb(RAX, Mem::indexed(RSI, R10, 1, 0));
+        a.cmpImm(RAX, 46);
+        a.jcc(E, lblEnd);
+        a.inc(R10);
+        a.jmp(lblScan);
+        a.bind(lblEnd);
+        a.mov(R11, R10);
+        a.sub(R11, R9);  // labelLen
+        a.test(R11, R11);
+        a.jcc(E, qFail);
+        a.cmpImm(R11, 63);
+        a.jcc(G, qFail);
+        // (off - 12) + labelLen + 2 > 255 -> fail
+        a.mov(RAX, R8);
+        a.subImm(RAX, 12);
+        a.add(RAX, R11);
+        a.addImm(RAX, 2);
+        a.cmpImm(RAX, 255);
+        a.jcc(G, qFail);
+        a.mov(RDI, M(-8));
+        a.mov(RCX, R8);
+        a.add(RCX, RDI);
+        a.strb(R11, Mem::at(RCX, 0));
+        a.inc(R8);
+        a.xor_(RCX, RCX);
+        a.bind(cpLoop);
+        a.cmp(RCX, R11);
+        a.jcc(GE, cpDone);
+        a.mov(RSI, M(-16));
+        a.mov(RAX, R9);
+        a.add(RAX, RCX);
+        a.ldrb(RAX, Mem::indexed(RSI, RAX, 1, 0));
+        a.mov(RDI, M(-8));
+        a.mov(RDX, R8);
+        a.add(RDX, RDI);
+        a.strb(RAX, Mem::at(RDX, 0));
+        a.inc(R8);
+        a.inc(RCX);
+        a.jmp(cpLoop);
+        a.bind(cpDone);
+        a.mov(RSI, M(-24));
+        a.cmp(R10, RSI);
+        a.jcc(NE, moreLabels);
+        a.jmp(labelsDone);
+        a.bind(moreLabels);
+        a.mov(R9, R10);
+        a.inc(R9);
+        a.cmp(R9, RSI);
+        a.jcc(GE, qFail);
+        a.jmp(qLoop);
+        a.bind(labelsDone);
+        a.mov(RDI, M(-8));
+        a.mov(RCX, R8);
+        a.add(RCX, RDI);
+        a.xor_(RAX, RAX);
+        a.strb(RAX, Mem::at(RCX, 0));
+        a.inc(R8);
+        a.mov(RDI, M(-8));
+        a.mov(RCX, R8);
+        a.add(RCX, RDI);
+        a.mov(RAX, M(-32));  // qtype
+        a.mov(RDX, RAX);
+        a.shrImm(RDX, 8);
+        a.strb(RDX, Mem::at(RCX, 0));
+        a.strb(RAX, Mem::at(RCX, 1));
+        a.xor_(RAX, RAX);
+        a.strb(RAX, Mem::at(RCX, 2));
+        a.movImm(RAX, 1);
+        a.strb(RAX, Mem::at(RCX, 3));
+        a.addImm(R8, 4);
+        a.cmpImm(R8, 512);
+        a.jcc(G, qFail);
+        a.mov(RAX, R8);
+        a.jmp(qRet);
+        a.bind(qFail);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.bind(qRet);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_dns_name(RDI=msg, RSI=msgLen, RDX=off, RCX=out, R8=cap)
+    //     -> RAX = offset just past the name (or -1), RDX = lowercase dotted
+    //        name length (or -1).  Compression pointers: 16 jumps, 255 bytes.
+    {
+        a.bind("h_rt_tcp_dns_name");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 80);
+        // slots: -8 msg, -16 msgLen, -24 off, -32 out, -40 cap, -48 outLen,
+        // -56 jumps, -64 total, -72 nextOff, -80 haveNext.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(M(-24), RDX);
+        a.mov(M(-32), RCX);
+        a.mov(M(-40), R8);
+        a.xor_(RAX, RAX);
+        a.mov(M(-48), RAX);
+        a.mov(M(-56), RAX);
+        a.mov(M(-64), RAX);
+        a.mov(M(-72), RAX);
+        a.mov(M(-80), RAX);
+        std::string nameLoop = a.newLabel("dn_loop");
+        std::string nameZero = a.newLabel("dn_zero");
+        std::string isPtr = a.newLabel("dn_ptr");
+        std::string ptrNext = a.newLabel("dn_ptrnext");
+        std::string noSep = a.newLabel("dn_nosep");
+        std::string labLoop = a.newLabel("dn_labloop");
+        std::string labNoUp = a.newLabel("dn_labnoup");
+        std::string labDone = a.newLabel("dn_labdone");
+        std::string zeroHaveNext = a.newLabel("dn_zerohavenext");
+        std::string nameFail = a.newLabel("dn_fail");
+        std::string nameRet = a.newLabel("dn_ret");
+        a.bind(nameLoop);
+        a.mov(R8, M(-24));   // off
+        a.mov(R9, M(-16));   // msgLen
+        a.cmp(R8, R9);
+        a.jcc(GE, nameFail);
+        a.mov(R10, M(-8));   // msg
+        a.ldrb(RAX, Mem::indexed(R10, R8, 1, 0));
+        a.test(RAX, RAX);
+        a.jcc(E, nameZero);
+        a.mov(RCX, RAX);
+        a.andImm(RCX, 0xC0);
+        a.cmpImm(RCX, 0xC0);
+        a.jcc(E, isPtr);
+        a.test(RCX, RCX);
+        a.jcc(NE, nameFail);
+        a.cmpImm(RAX, 63);
+        a.jcc(G, nameFail);
+        a.mov(RDX, R8);
+        a.add(RDX, RAX);
+        a.inc(RDX);
+        a.cmp(RDX, R9);
+        a.jcc(G, nameFail);
+        a.mov(RDX, M(-64));
+        a.add(RDX, RAX);
+        a.inc(RDX);
+        a.cmpImm(RDX, 255);
+        a.jcc(G, nameFail);
+        a.mov(M(-64), RDX);
+        a.mov(RDX, M(-48));  // outLen
+        a.test(RDX, RDX);
+        a.jcc(E, noSep);
+        a.mov(RCX, RDX);
+        a.inc(RCX);
+        a.mov(RSI, M(-40));
+        a.cmp(RCX, RSI);
+        a.jcc(G, nameFail);
+        a.mov(R11, M(-32));
+        a.add(R11, RDX);
+        a.movImm(RCX, 46);
+        a.strb(RCX, Mem::at(R11, 0));
+        a.inc(RDX);
+        a.mov(M(-48), RDX);
+        a.bind(noSep);
+        a.mov(RDX, M(-48));
+        a.add(RDX, RAX);
+        a.mov(RSI, M(-40));
+        a.cmp(RDX, RSI);
+        a.jcc(G, nameFail);
+        a.xor_(R11, R11);
+        a.bind(labLoop);
+        a.cmp(R11, RAX);
+        a.jcc(GE, labDone);
+        a.mov(RCX, R8);
+        a.add(RCX, R11);
+        a.inc(RCX);
+        a.add(RCX, R10);
+        a.ldrb(RCX, Mem::at(RCX, 0));
+        a.cmpImm(RCX, 65);
+        a.jcc(L, labNoUp);
+        a.cmpImm(RCX, 90);
+        a.jcc(G, labNoUp);
+        a.addImm(RCX, 32);
+        a.bind(labNoUp);
+        a.mov(RDX, M(-48));
+        a.add(RDX, R11);
+        a.mov(RSI, M(-32));
+        a.add(RSI, RDX);
+        a.strb(RCX, Mem::at(RSI, 0));
+        a.inc(R11);
+        a.jmp(labLoop);
+        a.bind(labDone);
+        a.mov(RDX, M(-48));
+        a.add(RDX, RAX);
+        a.mov(M(-48), RDX);
+        a.mov(RDX, R8);
+        a.add(RDX, RAX);
+        a.inc(RDX);
+        a.mov(M(-24), RDX);
+        a.mov(RCX, M(-80));
+        a.test(RCX, RCX);
+        a.jcc(NE, nameLoop);
+        a.mov(M(-72), RDX);
+        a.jmp(nameLoop);
+        a.bind(isPtr);
+        a.mov(RDX, R8);
+        a.inc(RDX);
+        a.cmp(RDX, R9);
+        a.jcc(GE, nameFail);
+        a.mov(RCX, M(-80));
+        a.test(RCX, RCX);
+        a.jcc(NE, ptrNext);
+        a.mov(RDX, R8);
+        a.addImm(RDX, 2);
+        a.mov(M(-72), RDX);
+        a.movImm(RCX, 1);
+        a.mov(M(-80), RCX);
+        a.bind(ptrNext);
+        a.mov(RCX, M(-56));
+        a.inc(RCX);
+        a.cmpImm(RCX, 16);
+        a.jcc(G, nameFail);
+        a.mov(M(-56), RCX);
+        a.mov(RCX, RAX);
+        a.andImm(RCX, 0x3F);
+        a.shlImm(RCX, 8);
+        a.mov(RDX, R8);
+        a.inc(RDX);
+        a.ldrb(RDX, Mem::indexed(R10, RDX, 1, 0));
+        a.or_(RCX, RDX);
+        a.cmp(RCX, R9);
+        a.jcc(GE, nameFail);
+        a.mov(M(-24), RCX);
+        a.jmp(nameLoop);
+        a.bind(nameZero);
+        a.mov(RCX, M(-80));
+        a.test(RCX, RCX);
+        a.jcc(NE, zeroHaveNext);
+        a.mov(RDX, R8);
+        a.inc(RDX);
+        a.mov(M(-72), RDX);
+        a.bind(zeroHaveNext);
+        a.mov(RAX, M(-72));
+        a.mov(RDX, M(-48));
+        a.jmp(nameRet);
+        a.bind(nameFail);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.movImm(RDX, static_cast<uint64_t>(-1));
+        a.bind(nameRet);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_dns_exchange_tcp(RDI=ws, RSI=serverIdx, RDX=queryLen)
+    //     -> RAX = response length, or -1.  DNS-over-TCP fallback (2-byte
+    // length framing, SO_RCVTIMEO 1 s, response clamped to 4096 bytes).
+    {
+        a.bind("h_rt_tcp_dns_exchange_tcp");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 672);
+        // slots: -8 ws, -16 idx, -24 qlen, -32 srvPtr, -40 addrlen,
+        // -48 family, -56 port, -64 fd, -72 sendTotal, -80 pos, -88 respLen.
+        // sndbuf (528) at RBP-608; sockaddr (32) at RBP-640;
+        // timeval (16) at RBP-656; 2-byte length header at RBP-664.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(M(-24), RDX);
+        std::string tcpV6 = a.newLabel("dt_tcpv6");
+        std::string tcpSocket = a.newLabel("dt_socket");
+        std::string tcpConnected = a.newLabel("dt_connected");
+        std::string sendLoop = a.newLabel("dt_sendloop");
+        std::string sendAdvance = a.newLabel("dt_sendadv");
+        std::string sendDone = a.newLabel("dt_senddone");
+        std::string readHdr = a.newLabel("dt_readhdr");
+        std::string hdrAdv = a.newLabel("dt_hdradv");
+        std::string hdrDone = a.newLabel("dt_hdrdone");
+        std::string bodyLoop = a.newLabel("dt_bodyloop");
+        std::string bodyAdv = a.newLabel("dt_bodyadv");
+        std::string bodyDone = a.newLabel("dt_bodydone");
+        std::string tcpCloseFail = a.newLabel("dt_closefail");
+        std::string tcpFail = a.newLabel("dt_fail");
+        std::string tcpRet = a.newLabel("dt_ret");
+        a.mov(RAX, M(-16));
+        a.imulImm(RAX, 24);
+        a.mov(R8, M(-8));
+        a.addImm(R8, kNetOffServers);
+        a.add(R8, RAX);
+        a.mov(M(-32), R8);  // srvPtr
+        a.mov(RCX, Mem::at(R8, 0));
+        a.mov(M(-48), RCX);  // family
+        a.mov(RDX, M(-8));
+        a.mov(RDX, Mem::at(RDX, kNetOffDnsPort));
+        a.mov(M(-56), RDX);  // port
+        a.xor_(RAX, RAX);
+        a.mov(M(-640), RAX);
+        a.mov(M(-632), RAX);
+        a.mov(M(-624), RAX);
+        a.mov(M(-616), RAX);
+        a.cmpImm(RCX, 4);
+        a.jcc(NE, tcpV6);
+        a.movImm(RAX, 2);
+        a.strb(RAX, M(-640));
+        a.movImm(RAX, 16);
+        a.mov(M(-40), RAX);
+        a.mov(RAX, M(-56));
+        a.shrImm(RAX, 8);
+        a.strb(RAX, M(-638));
+        a.mov(RAX, M(-56));
+        a.andImm(RAX, 255);
+        a.strb(RAX, M(-637));
+        for (int k = 0; k < 4; ++k) {
+            a.mov(R8, M(-32));
+            a.ldrb(RAX, Mem::at(R8, 8 + k));
+            a.strb(RAX, M(-636 + k));
+        }
+        a.movImm(RAX, 2);
+        a.mov(M(-48), RAX);
+        a.jmp(tcpSocket);
+        a.bind(tcpV6);
+        a.movImm(RAX, 10);
+        a.strb(RAX, M(-640));
+        a.movImm(RAX, 28);
+        a.mov(M(-40), RAX);
+        a.mov(RAX, M(-56));
+        a.shrImm(RAX, 8);
+        a.strb(RAX, M(-638));
+        a.mov(RAX, M(-56));
+        a.andImm(RAX, 255);
+        a.strb(RAX, M(-637));
+        a.mov(R8, M(-32));
+        a.mov(RCX, Mem::at(R8, 8));
+        a.mov(M(-632), RCX);
+        a.mov(RCX, Mem::at(R8, 16));
+        a.mov(M(-624), RCX);
+        a.movImm(RAX, 10);
+        a.mov(M(-48), RAX);
+        a.bind(tcpSocket);
+        // socket(family, SOCK_STREAM=1, 0)
+        a.mov(RDI, M(-48));
+        a.movImm(RSI, 1);
+        a.xor_(RDX, RDX);
+        sys(kX64SysSocket);
+        a.test(RAX, RAX);
+        a.jcc(S, tcpFail);
+        a.mov(M(-64), RAX);  // fd
+        // SO_RCVTIMEO = 1 s
+        a.movImm(RAX, 1);
+        a.mov(M(-656), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(M(-648), RAX);
+        a.mov(RDI, M(-64));
+        a.movImm(RSI, 1);
+        a.movImm(RDX, 20);
+        a.lea(R10, RBP, -656);
+        a.movImm(R8, 16);
+        sys(kX64SysSetsockopt);
+        // connect(fd, sockaddr, addrlen)
+        a.mov(RDI, M(-64));
+        a.lea(RSI, RBP, -640);
+        a.mov(RDX, M(-40));
+        sys(kX64SysConnect);
+        a.test(RAX, RAX);
+        a.jcc(NS, tcpConnected);
+        a.mov(RDI, M(-64));
+        sys(kX64SysClose);
+        a.jmp(tcpFail);
+        a.bind(tcpConnected);
+        // [u16 qlen][query] into sndbuf
+        a.mov(RAX, M(-24));
+        a.mov(RCX, RAX);
+        a.shrImm(RCX, 8);
+        a.strb(RCX, M(-608));
+        a.strb(RAX, M(-607));
+        a.lea(RDI, RBP, -606);
+        a.mov(RSI, M(-8));
+        a.addImm(RSI, kNetOffQuery);
+        a.mov(RDX, M(-24));
+        a.call("h_rt_tcp_memcpy");
+        a.mov(RAX, M(-24));
+        a.addImm(RAX, 2);
+        a.mov(M(-72), RAX);  // sendTotal
+        a.xor_(RAX, RAX);
+        a.mov(M(-80), RAX);  // pos
+        a.bind(sendLoop);
+        a.mov(R8, M(-80));
+        a.mov(R9, M(-72));
+        a.cmp(R8, R9);
+        a.jcc(GE, sendDone);
+        a.mov(RDI, M(-64));
+        a.lea(RSI, RBP, -608);
+        a.add(RSI, R8);
+        a.mov(RDX, R9);
+        a.sub(RDX, R8);
+        a.movImm(R10, kNetMsgNoSignal);
+        a.xor_(R8, R8);
+        a.xor_(R9, R9);
+        sys(kX64SysSendto);
+        a.test(RAX, RAX);
+        a.jcc(G, sendAdvance);
+        a.jcc(E, tcpCloseFail);
+        a.neg(RAX);
+        a.cmpImm(RAX, 4);
+        a.jcc(E, sendLoop);
+        a.jmp(tcpCloseFail);
+        a.bind(sendAdvance);
+        a.mov(R8, M(-80));
+        a.add(R8, RAX);
+        a.mov(M(-80), R8);
+        a.jmp(sendLoop);
+        a.bind(sendDone);
+        a.xor_(RAX, RAX);
+        a.mov(M(-80), RAX);  // pos
+        a.bind(readHdr);
+        a.mov(R8, M(-80));
+        a.cmpImm(R8, 2);
+        a.jcc(GE, hdrDone);
+        a.mov(RDI, M(-64));
+        a.lea(RSI, RBP, -664);
+        a.add(RSI, R8);
+        a.movImm(RDX, 2);
+        a.sub(RDX, R8);
+        a.xor_(R10, R10);
+        a.xor_(R8, R8);
+        a.xor_(R9, R9);
+        sys(kX64SysRecvfrom);
+        a.test(RAX, RAX);
+        a.jcc(G, hdrAdv);
+        a.jcc(E, tcpCloseFail);
+        a.neg(RAX);
+        a.cmpImm(RAX, 4);
+        a.jcc(E, readHdr);
+        a.jmp(tcpCloseFail);
+        a.bind(hdrAdv);
+        a.mov(R8, M(-80));
+        a.add(R8, RAX);
+        a.mov(M(-80), R8);
+        a.jmp(readHdr);
+        a.bind(hdrDone);
+        a.ldrb(RAX, M(-664));
+        a.shlImm(RAX, 8);
+        a.ldrb(RCX, M(-663));
+        a.or_(RAX, RCX);
+        a.mov(M(-88), RAX);  // respLen
+        a.test(RAX, RAX);
+        a.jcc(E, tcpCloseFail);
+        a.cmpImm(RAX, 4096);
+        a.jcc(G, tcpCloseFail);
+        a.xor_(RAX, RAX);
+        a.mov(M(-80), RAX);  // pos
+        a.bind(bodyLoop);
+        a.mov(R8, M(-80));
+        a.mov(R9, M(-88));
+        a.cmp(R8, R9);
+        a.jcc(GE, bodyDone);
+        a.mov(RDI, M(-64));
+        a.mov(RSI, M(-8));
+        a.addImm(RSI, kNetOffResp);
+        a.add(RSI, R8);
+        a.mov(RDX, R9);
+        a.sub(RDX, R8);
+        a.xor_(R10, R10);
+        a.xor_(R8, R8);
+        a.xor_(R9, R9);
+        sys(kX64SysRecvfrom);
+        a.test(RAX, RAX);
+        a.jcc(G, bodyAdv);
+        a.jcc(E, tcpCloseFail);
+        a.neg(RAX);
+        a.cmpImm(RAX, 4);
+        a.jcc(E, bodyLoop);
+        a.jmp(tcpCloseFail);
+        a.bind(bodyAdv);
+        a.mov(R8, M(-80));
+        a.add(R8, RAX);
+        a.mov(M(-80), R8);
+        a.jmp(bodyLoop);
+        a.bind(bodyDone);
+        a.mov(RDI, M(-64));
+        sys(kX64SysClose);
+        a.mov(RAX, M(-88));
+        a.jmp(tcpRet);
+        a.bind(tcpCloseFail);
+        a.mov(RDI, M(-64));
+        sys(kX64SysClose);
+        a.bind(tcpFail);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.bind(tcpRet);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_random_id() -> RAX = 16-bit DNS transaction ID (never 0)
+    // getrandom(2 bytes) with a clock_gettime/pid fallback.
+    {
+        a.bind("h_rt_tcp_random_id");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        std::string fallback = a.newLabel("ri_fallback");
+        std::string done = a.newLabel("ri_done");
+        std::string ret = a.newLabel("ri_ret");
+        a.lea(RDI, RBP, -16);
+        a.movImm(RSI, 2);
+        a.xor_(RDX, RDX);
+        sys(kX64SysGetrandom);
+        a.cmpImm(RAX, 2);
+        a.jcc(NE, fallback);
+        a.ldrb(RAX, M(-16));
+        a.shlImm(RAX, 8);
+        a.ldrb(RCX, M(-15));
+        a.or_(RAX, RCX);
+        a.jmp(done);
+        a.bind(fallback);
+        a.movImm(RDI, 1);
+        a.lea(RSI, RBP, -16);
+        sys(kX64SysClockGettime);
+        sys(kX64SysGetpid);
+        a.mov(RCX, RAX);
+        a.shlImm(RCX, 16);
+        a.mov(RDX, M(-8));
+        a.xor_(RDX, RCX);
+        a.lea(RAX, RBP, -16);
+        a.xor_(RDX, RAX);
+        a.andImm(RDX, 0xFFFF);
+        a.mov(RAX, RDX);
+        a.bind(done);
+        a.test(RAX, RAX);
+        a.jcc(NE, ret);
+        a.movImm(RAX, 1);
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_dns_exchange(RDI=ws, RSI=serverIdx, RDX=queryLen)
+    //     -> RAX = response length (>=0), or -1 on failure.
+    // Connected UDP socket, 1 s ppoll wait, 2 send attempts, drops replies
+    // shorter than 12 bytes or with a mismatched ID, TCP fallback on TC.
+    {
+        a.bind("h_rt_tcp_dns_exchange");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 160);
+        // slots: -8 ws, -16 idx, -24 qlen, -32 srvPtr, -40 addrlen,
+        // -48 family, -56 port, -64 fd, -72 attempt, -80 recvCount,
+        // -88 recvLen.  sockaddr at RBP-152; pollfd at RBP-120;
+        // timespec at RBP-112.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(M(-24), RDX);
+        std::string exV6 = a.newLabel("dx_v6");
+        std::string exSocket = a.newLabel("dx_socket");
+        std::string exStart = a.newLabel("dx_start");
+        std::string exAttempt = a.newLabel("dx_attempt");
+        std::string exSent = a.newLabel("dx_sent");
+        std::string exRecvLoop = a.newLabel("dx_recvloop");
+        std::string exPollReady = a.newLabel("dx_pollready");
+        std::string exRecvErr = a.newLabel("dx_recverr");
+        std::string exMoreRecv = a.newLabel("dx_morerecv");
+        std::string exTruncated = a.newLabel("dx_truncated");
+        std::string exNextAttempt = a.newLabel("dx_nextattempt");
+        std::string exCloseFail = a.newLabel("dx_closefail");
+        std::string exFail = a.newLabel("dx_fail");
+        std::string exRet = a.newLabel("dx_ret");
+        a.mov(RAX, M(-16));
+        a.imulImm(RAX, 24);
+        a.mov(R8, M(-8));
+        a.addImm(R8, kNetOffServers);
+        a.add(R8, RAX);
+        a.mov(M(-32), R8);  // srvPtr
+        a.mov(RCX, Mem::at(R8, 0));
+        a.mov(M(-48), RCX);  // family
+        a.mov(RDX, M(-8));
+        a.mov(RDX, Mem::at(RDX, kNetOffDnsPort));
+        a.mov(M(-56), RDX);  // port
+        a.xor_(RAX, RAX);
+        a.mov(M(-152), RAX);
+        a.mov(M(-144), RAX);
+        a.mov(M(-136), RAX);
+        a.mov(M(-128), RAX);
+        a.cmpImm(RCX, 4);
+        a.jcc(NE, exV6);
+        a.movImm(RAX, 2);
+        a.strb(RAX, M(-152));
+        a.movImm(RAX, 16);
+        a.mov(M(-40), RAX);
+        a.mov(RAX, M(-56));
+        a.shrImm(RAX, 8);
+        a.strb(RAX, M(-150));
+        a.mov(RAX, M(-56));
+        a.andImm(RAX, 255);
+        a.strb(RAX, M(-149));
+        for (int k = 0; k < 4; ++k) {
+            a.mov(R8, M(-32));
+            a.ldrb(RAX, Mem::at(R8, 8 + k));
+            a.strb(RAX, M(-148 + k));
+        }
+        a.movImm(RAX, 2);
+        a.mov(M(-48), RAX);
+        a.jmp(exSocket);
+        a.bind(exV6);
+        a.movImm(RAX, 10);
+        a.strb(RAX, M(-152));
+        a.movImm(RAX, 28);
+        a.mov(M(-40), RAX);
+        a.mov(RAX, M(-56));
+        a.shrImm(RAX, 8);
+        a.strb(RAX, M(-150));
+        a.mov(RAX, M(-56));
+        a.andImm(RAX, 255);
+        a.strb(RAX, M(-149));
+        a.mov(R8, M(-32));
+        a.mov(RCX, Mem::at(R8, 8));
+        a.mov(M(-144), RCX);
+        a.mov(RCX, Mem::at(R8, 16));
+        a.mov(M(-136), RCX);
+        a.movImm(RAX, 10);
+        a.mov(M(-48), RAX);
+        a.bind(exSocket);
+        // socket(family, SOCK_DGRAM=2, 0)
+        a.mov(RDI, M(-48));
+        a.movImm(RSI, 2);
+        a.xor_(RDX, RDX);
+        sys(kX64SysSocket);
+        a.test(RAX, RAX);
+        a.jcc(S, exFail);
+        a.mov(M(-64), RAX);  // fd
+        // connect(fd, sockaddr, addrlen)
+        a.mov(RDI, RAX);
+        a.lea(RSI, RBP, -152);
+        a.mov(RDX, M(-40));
+        sys(kX64SysConnect);
+        a.test(RAX, RAX);
+        a.jcc(NS, exStart);
+        a.mov(RDI, M(-64));
+        sys(kX64SysClose);
+        a.jmp(exFail);
+        a.bind(exStart);
+        a.xor_(RAX, RAX);
+        a.mov(M(-72), RAX);  // attempt = 0
+        a.bind(exAttempt);
+        // sendto(fd, ws+kOffQuery, qlen, 0, NULL, NULL)
+        a.mov(RDI, M(-64));
+        a.mov(RSI, M(-8));
+        a.addImm(RSI, kNetOffQuery);
+        a.mov(RDX, M(-24));
+        a.xor_(R10, R10);
+        a.xor_(R8, R8);
+        a.xor_(R9, R9);
+        sys(kX64SysSendto);
+        a.test(RAX, RAX);
+        a.jcc(NS, exSent);
+        a.neg(RAX);
+        a.cmpImm(RAX, 4);
+        a.jcc(E, exAttempt);
+        a.jmp(exNextAttempt);
+        a.bind(exSent);
+        a.xor_(RAX, RAX);
+        a.mov(M(-80), RAX);  // recvCount = 0
+        a.bind(exRecvLoop);
+        // pollfd: fd, POLLIN(1)
+        a.mov(RAX, M(-64));
+        a.movImm(RCX, 0x100000000ULL);
+        a.or_(RAX, RCX);
+        a.mov(M(-120), RAX);
+        // timespec: 1 s
+        a.movImm(RAX, 1);
+        a.mov(M(-112), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(M(-104), RAX);
+        a.lea(RDI, RBP, -120);
+        a.movImm(RSI, 1);
+        a.lea(RDX, RBP, -112);
+        a.xor_(R10, R10);
+        sys(kX64SysPpoll);
+        a.test(RAX, RAX);
+        a.jcc(G, exPollReady);
+        a.jcc(E, exNextAttempt);
+        a.neg(RAX);
+        a.cmpImm(RAX, 4);
+        a.jcc(E, exRecvLoop);
+        a.jmp(exNextAttempt);
+        a.bind(exPollReady);
+        // recvfrom(fd, ws+kOffResp, 4096, 0, NULL, NULL)
+        a.mov(RDI, M(-64));
+        a.mov(RSI, M(-8));
+        a.addImm(RSI, kNetOffResp);
+        a.movImm(RDX, 4096);
+        a.xor_(R10, R10);
+        a.xor_(R8, R8);
+        a.xor_(R9, R9);
+        sys(kX64SysRecvfrom);
+        a.test(RAX, RAX);
+        a.jcc(S, exRecvErr);
+        a.mov(M(-88), RAX);  // recvLen
+        a.cmpImm(RAX, 12);
+        a.jcc(L, exMoreRecv);
+        a.mov(R8, M(-8));
+        a.ldrb(RAX, Mem::at(R8, kNetOffQuery));
+        a.ldrb(RCX, Mem::at(R8, kNetOffResp));
+        a.cmp(RAX, RCX);
+        a.jcc(NE, exMoreRecv);
+        a.ldrb(RAX, Mem::at(R8, kNetOffQuery + 1));
+        a.ldrb(RCX, Mem::at(R8, kNetOffResp + 1));
+        a.cmp(RAX, RCX);
+        a.jcc(NE, exMoreRecv);
+        a.ldrb(RAX, Mem::at(R8, kNetOffResp + 2));
+        a.andImm(RAX, 2);
+        a.test(RAX, RAX);
+        a.jcc(NE, exTruncated);
+        // success
+        a.mov(RDI, M(-64));
+        sys(kX64SysClose);
+        a.mov(RAX, M(-88));
+        a.jmp(exRet);
+        a.bind(exRecvErr);
+        a.neg(RAX);
+        a.cmpImm(RAX, 4);
+        a.jcc(E, exRecvLoop);
+        a.jmp(exNextAttempt);
+        a.bind(exMoreRecv);
+        a.mov(R8, M(-80));
+        a.inc(R8);
+        a.mov(M(-80), R8);
+        a.cmpImm(R8, 4);
+        a.jcc(L, exRecvLoop);
+        a.jmp(exNextAttempt);
+        a.bind(exTruncated);
+        a.mov(RDI, M(-64));
+        sys(kX64SysClose);
+        a.mov(RDI, M(-8));
+        a.mov(RSI, M(-16));
+        a.mov(RDX, M(-24));
+        a.call("h_rt_tcp_dns_exchange_tcp");
+        a.jmp(exRet);
+        a.bind(exNextAttempt);
+        a.mov(R8, M(-72));
+        a.inc(R8);
+        a.mov(M(-72), R8);
+        a.cmpImm(R8, static_cast<int32_t>(kNetDnsAttempts));
+        a.jcc(L, exAttempt);
+        a.jmp(exCloseFail);
+        a.bind(exCloseFail);
+        a.mov(RDI, M(-64));
+        sys(kX64SysClose);
+        a.bind(exFail);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.bind(exRet);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_dns_parse(RDI=ws, RSI=msgLen, RDX=qtype, RCX=qid)
+    //     -> RAX >= 0: number of addresses appended; -1 malformed/bad ID,
+    //        -2 NXDOMAIN, -4 other RCODE.
+    {
+        a.bind("h_rt_tcp_dns_parse");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 160);
+        // slots: -8 ws, -16 msgLen, -24 qtype, -32 qid, -40 respPtr,
+        // -48 count, -56 ansOff, -64 recIdx, -72 nextOff, -80 nameLen,
+        // -88 ANCOUNT, -96 chainCount, -104 followed, -112 rdataOff,
+        // -120 rdlength, -128 curNameLen, -136 cnameLen, -144 qdIndex,
+        // -152 qdCount.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(M(-24), RDX);
+        a.mov(M(-32), RCX);
+        a.mov(RAX, RDI);
+        a.addImm(RAX, kNetOffResp);
+        a.mov(M(-40), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(M(-48), RAX);
+        std::string qdLoop = a.newLabel("dp_qdloop");
+        std::string qdDone = a.newLabel("dp_qddone");
+        std::string chainLoop = a.newLabel("dp_chainloop");
+        std::string recLoop = a.newLabel("dp_recloop");
+        std::string chainScanDone = a.newLabel("dp_chainscandone");
+        std::string notCname = a.newLabel("dp_notcname");
+        std::string checkAAAA = a.newLabel("dp_checkaaaa");
+        std::string recNext = a.newLabel("dp_recnext");
+        std::string dpDone = a.newLabel("dp_done");
+        std::string dpZero = a.newLabel("dp_zero");
+        std::string dpNx = a.newLabel("dp_nx");
+        std::string dpOther = a.newLabel("dp_other");
+        std::string dpBad = a.newLabel("dp_bad");
+        std::string dpRet = a.newLabel("dp_ret");
+        a.mov(R9, M(-16));
+        a.cmpImm(R9, 12);
+        a.jcc(L, dpBad);
+        a.mov(R11, M(-40));
+        // ID
+        a.ldrb(RAX, Mem::at(R11, 0));
+        a.shlImm(RAX, 8);
+        a.ldrb(RCX, Mem::at(R11, 1));
+        a.or_(RAX, RCX);
+        a.mov(RDX, M(-32));
+        a.cmp(RAX, RDX);
+        a.jcc(NE, dpBad);
+        // flags: QR=1, opcode=0, TC=0
+        a.ldrb(R8, Mem::at(R11, 2));
+        a.mov(RAX, R8);
+        a.andImm(RAX, 0x80);
+        a.test(RAX, RAX);
+        a.jcc(E, dpBad);
+        a.mov(RAX, R8);
+        a.andImm(RAX, 0x78);
+        a.test(RAX, RAX);
+        a.jcc(NE, dpBad);
+        a.mov(RAX, R8);
+        a.andImm(RAX, 0x02);
+        a.test(RAX, RAX);
+        a.jcc(NE, dpBad);
+        // RCODE
+        a.ldrb(R9, Mem::at(R11, 3));
+        a.mov(RAX, R9);
+        a.andImm(RAX, 0x0F);
+        a.cmpImm(RAX, 3);
+        a.jcc(E, dpNx);
+        a.test(RAX, RAX);
+        a.jcc(NE, dpOther);
+        // QDCOUNT <= 8
+        a.ldrb(RAX, Mem::at(R11, 4));
+        a.shlImm(RAX, 8);
+        a.ldrb(RCX, Mem::at(R11, 5));
+        a.or_(RAX, RCX);
+        a.cmpImm(RAX, 8);
+        a.jcc(G, dpBad);
+        a.mov(M(-152), RAX);
+        a.movImm(RAX, 12);
+        a.mov(M(-56), RAX);  // ansOff = 12
+        a.xor_(RAX, RAX);
+        a.mov(M(-144), RAX);  // qdIndex = 0
+        a.bind(qdLoop);
+        a.mov(R8, M(-144));
+        a.mov(R9, M(-152));
+        a.cmp(R8, R9);
+        a.jcc(GE, qdDone);
+        a.mov(RDI, M(-40));
+        a.mov(RSI, M(-16));
+        a.mov(RDX, M(-56));
+        a.mov(RCX, M(-8));
+        a.addImm(RCX, kNetOffScratch);
+        a.movImm(R8, 256);
+        a.call("h_rt_tcp_dns_name");
+        a.cmpImm(RAX, 0);
+        a.jcc(L, dpBad);
+        a.addImm(RAX, 4);
+        a.mov(M(-56), RAX);
+        a.mov(R9, M(-16));
+        a.cmp(RAX, R9);
+        a.jcc(G, dpBad);
+        a.mov(R8, M(-144));
+        a.inc(R8);
+        a.mov(M(-144), R8);
+        a.jmp(qdLoop);
+        a.bind(qdDone);
+        // ANCOUNT <= 64
+        a.mov(R11, M(-40));
+        a.ldrb(RAX, Mem::at(R11, 6));
+        a.shlImm(RAX, 8);
+        a.ldrb(RCX, Mem::at(R11, 7));
+        a.or_(RAX, RCX);
+        a.cmpImm(RAX, 64);
+        a.jcc(G, dpBad);
+        a.mov(M(-88), RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, dpZero);
+        a.mov(RCX, M(-8));
+        a.mov(RDX, Mem::at(RCX, kNetOffHostLen));
+        a.mov(M(-128), RDX);  // curNameLen
+        a.mov(RDI, RCX);
+        a.addImm(RDI, kNetOffCurName);
+        a.mov(RSI, RCX);
+        a.addImm(RSI, kNetOffHost);
+        a.call("h_rt_tcp_memcpy");
+        a.xor_(RAX, RAX);
+        a.mov(M(-96), RAX);  // chainCount = 0
+        a.bind(chainLoop);
+        a.xor_(RAX, RAX);
+        a.mov(M(-104), RAX);  // followed = 0
+        a.xor_(RAX, RAX);
+        a.mov(M(-64), RAX);  // recIdx = 0
+        a.bind(recLoop);
+        a.mov(R8, M(-64));
+        a.mov(R9, M(-88));
+        a.cmp(R8, R9);
+        a.jcc(GE, chainScanDone);
+        a.mov(RDI, M(-40));
+        a.mov(RSI, M(-16));
+        a.mov(RDX, M(-56));
+        a.mov(RCX, M(-8));
+        a.addImm(RCX, kNetOffScratch);
+        a.movImm(R8, 256);
+        a.call("h_rt_tcp_dns_name");
+        a.cmpImm(RAX, 0);
+        a.jcc(L, dpBad);
+        a.mov(M(-72), RAX);  // nextOff
+        a.mov(M(-80), RDX);  // nameLen
+        a.mov(R9, RAX);
+        a.addImm(R9, 10);
+        a.mov(R10, M(-16));
+        a.cmp(R9, R10);
+        a.jcc(G, dpBad);
+        a.mov(R11, M(-40));
+        a.add(R11, RAX);  // record header pointer
+        // class
+        a.ldrb(R8, Mem::at(R11, 2));
+        a.shlImm(R8, 8);
+        a.ldrb(RCX, Mem::at(R11, 3));
+        a.or_(R8, RCX);
+        // rdlength
+        a.ldrb(R9, Mem::at(R11, 8));
+        a.shlImm(R9, 8);
+        a.ldrb(RCX, Mem::at(R11, 9));
+        a.or_(R9, RCX);
+        a.mov(M(-120), R9);
+        a.mov(RAX, M(-72));
+        a.addImm(RAX, 10);
+        a.mov(M(-112), RAX);  // rdataOff
+        a.mov(RCX, RAX);
+        a.add(RCX, R9);
+        a.mov(RSI, M(-16));
+        a.cmp(RCX, RSI);
+        a.jcc(G, dpBad);
+        a.cmpImm(R8, 1);
+        a.jcc(NE, recNext);
+        // owner name: nameLen == curNameLen and case-insensitive equal
+        a.mov(R8, M(-80));
+        a.mov(R9, M(-128));
+        a.cmp(R8, R9);
+        a.jcc(NE, recNext);
+        a.mov(RDI, M(-8));
+        a.addImm(RDI, kNetOffScratch);
+        a.mov(RSI, M(-8));
+        a.addImm(RSI, kNetOffCurName);
+        a.mov(RDX, R8);
+        a.call("h_rt_tcp_memeq");
+        a.test(RAX, RAX);
+        a.jcc(E, recNext);
+        // reload record type
+        a.mov(R11, M(-40));
+        a.mov(RAX, M(-72));
+        a.add(R11, RAX);
+        a.ldrb(R8, Mem::at(R11, 0));
+        a.shlImm(R8, 8);
+        a.ldrb(RAX, Mem::at(R11, 1));
+        a.or_(R8, RAX);
+        a.cmpImm(R8, 5);
+        a.jcc(NE, notCname);
+        // CNAME: decode RDATA name and follow
+        a.mov(RDI, M(-40));
+        a.mov(RSI, M(-16));
+        a.mov(RDX, M(-112));
+        a.mov(RCX, M(-8));
+        a.addImm(RCX, kNetOffCname);
+        a.movImm(R8, 256);
+        a.call("h_rt_tcp_dns_name");
+        a.cmpImm(RAX, 0);
+        a.jcc(L, dpBad);
+        a.mov(R9, RDX);  // cnameLen
+        a.test(R9, R9);
+        a.jcc(E, dpBad);
+        a.cmpImm(R9, 253);
+        a.jcc(G, dpBad);
+        a.mov(M(-136), R9);
+        a.mov(RDI, M(-8));
+        a.addImm(RDI, kNetOffCurName);
+        a.mov(RSI, M(-8));
+        a.addImm(RSI, kNetOffCname);
+        a.mov(RDX, R9);
+        a.call("h_rt_tcp_memcpy");
+        a.mov(R9, M(-136));
+        a.mov(M(-128), R9);  // curNameLen
+        a.movImm(RAX, 1);
+        a.mov(M(-104), RAX);  // followed = 1
+        a.jmp(chainScanDone);
+        a.bind(notCname);
+        a.mov(R9, M(-24));
+        a.cmp(R8, R9);
+        a.jcc(NE, recNext);
+        a.cmpImm(R8, 1);
+        a.jcc(NE, checkAAAA);
+        a.mov(R9, M(-120));
+        a.cmpImm(R9, 4);
+        a.jcc(NE, recNext);
+        a.mov(RDI, M(-8));
+        a.movImm(RSI, 4);
+        a.mov(RDX, M(-40));
+        a.mov(R10, M(-112));
+        a.add(RDX, R10);
+        a.call("h_rt_tcp_add_cand");
+        a.mov(R8, M(-48));
+        a.inc(R8);
+        a.mov(M(-48), R8);
+        a.jmp(recNext);
+        a.bind(checkAAAA);
+        a.cmpImm(R8, 28);
+        a.jcc(NE, recNext);
+        a.mov(R9, M(-120));
+        a.cmpImm(R9, 16);
+        a.jcc(NE, recNext);
+        a.mov(RDI, M(-8));
+        a.movImm(RSI, 6);
+        a.mov(RDX, M(-40));
+        a.mov(R10, M(-112));
+        a.add(RDX, R10);
+        a.call("h_rt_tcp_add_cand");
+        a.mov(R8, M(-48));
+        a.inc(R8);
+        a.mov(M(-48), R8);
+        a.bind(recNext);
+        a.mov(RAX, M(-112));
+        a.mov(RCX, M(-120));
+        a.add(RAX, RCX);
+        a.mov(M(-56), RAX);  // ansOff = rdataOff + rdlength
+        a.mov(R8, M(-64));
+        a.inc(R8);
+        a.mov(M(-64), R8);
+        a.jmp(recLoop);
+        a.bind(chainScanDone);
+        a.mov(R8, M(-104));
+        a.test(R8, R8);
+        a.jcc(E, dpDone);
+        a.mov(R8, M(-96));
+        a.inc(R8);
+        a.mov(M(-96), R8);
+        a.cmpImm(R8, static_cast<int32_t>(kNetMaxCnameChain));
+        a.jcc(L, chainLoop);
+        a.jmp(dpBad);
+        a.bind(dpDone);
+        a.mov(RAX, M(-48));
+        a.jmp(dpRet);
+        a.bind(dpZero);
+        a.xor_(RAX, RAX);
+        a.jmp(dpRet);
+        a.bind(dpNx);
+        a.movImm(RAX, static_cast<uint64_t>(-2));
+        a.jmp(dpRet);
+        a.bind(dpOther);
+        a.movImm(RAX, static_cast<uint64_t>(-4));
+        a.jmp(dpRet);
+        a.bind(dpBad);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.bind(dpRet);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_dns_resolve(RDI=ws): resolve ws host (kind 4) via DNS, A then
+    // AAAA; NXDOMAIN on A stops; if no server answered A at all, skip AAAA.
+    {
+        a.bind("h_rt_tcp_dns_resolve");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        // slots: -8 ws, -16 qid, -24 qtype, -32 srvIdx, -40 anyAnswer,
+        // -48 qlen, -56 stop.
+        a.mov(M(-8), RDI);
+        std::string typeLoop = a.newLabel("dr_typeloop");
+        std::string serverLoop = a.newLabel("dr_serverloop");
+        std::string nextServer = a.newLabel("dr_nextserver");
+        std::string gotNx = a.newLabel("dr_gotnx");
+        std::string parseGood = a.newLabel("dr_parsegood");
+        std::string serversDone = a.newLabel("dr_serversdone");
+        std::string resolveDone = a.newLabel("dr_done");
+        a.call("h_rt_tcp_random_id");
+        a.mov(M(-16), RAX);
+        a.movImm(RAX, 1);
+        a.mov(M(-24), RAX);  // qtype = A
+        a.bind(typeLoop);
+        a.xor_(RAX, RAX);
+        a.mov(M(-56), RAX);  // stop = 0
+        a.mov(M(-40), RAX);  // anyAnswer = 0
+        a.mov(M(-32), RAX);  // srvIdx = 0
+        a.mov(RDI, M(-8));
+        a.addImm(RDI, kNetOffQuery);
+        a.mov(RSI, M(-8));
+        a.addImm(RSI, kNetOffHost);
+        a.mov(RDX, M(-8));
+        a.mov(RDX, Mem::at(RDX, kNetOffHostLen));
+        a.mov(RCX, M(-24));
+        a.mov(R8, M(-16));
+        a.call("h_rt_tcp_dns_build_query");
+        a.cmpImm(RAX, 0);
+        a.jcc(L, resolveDone);
+        a.mov(M(-48), RAX);  // qlen
+        a.bind(serverLoop);
+        a.mov(R8, M(-32));
+        a.mov(R9, M(-8));
+        a.mov(R9, Mem::at(R9, kNetOffSrvCnt));
+        a.cmp(R8, R9);
+        a.jcc(GE, serversDone);
+        a.mov(RDI, M(-8));
+        a.mov(RSI, R8);
+        a.mov(RDX, M(-48));
+        a.call("h_rt_tcp_dns_exchange");
+        a.cmpImm(RAX, 0);
+        a.jcc(L, nextServer);
+        a.mov(RSI, RAX);
+        a.mov(RDI, M(-8));
+        a.mov(RDX, M(-24));
+        a.mov(RCX, M(-16));
+        a.call("h_rt_tcp_dns_parse");
+        a.cmpImm(RAX, 0);
+        a.jcc(GE, parseGood);
+        a.mov(RCX, RAX);
+        a.movImm(RDX, static_cast<uint64_t>(-2));
+        a.cmp(RCX, RDX);
+        a.jcc(E, gotNx);
+        a.jmp(nextServer);
+        a.bind(gotNx);
+        a.movImm(RAX, 1);
+        a.mov(M(-40), RAX);  // anyAnswer = 1
+        a.mov(M(-56), RAX);  // stop = 1
+        a.jmp(serversDone);
+        a.bind(parseGood);
+        a.movImm(RAX, 1);
+        a.mov(M(-40), RAX);
+        a.jmp(serversDone);
+        a.bind(nextServer);
+        a.mov(R8, M(-32));
+        a.inc(R8);
+        a.mov(M(-32), R8);
+        a.jmp(serverLoop);
+        a.bind(serversDone);
+        a.mov(R8, M(-56));
+        a.test(R8, R8);
+        a.jcc(NE, resolveDone);
+        a.mov(R8, M(-24));
+        a.cmpImm(R8, 1);
+        a.jcc(NE, resolveDone);
+        a.mov(R8, M(-40));
+        a.test(R8, R8);
+        a.jcc(E, resolveDone);
+        a.movImm(R8, 28);
+        a.mov(M(-24), R8);
+        a.jmp(typeLoop);
+        a.bind(resolveDone);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // =======================================================================
+    // Public builtins (same names/semantics/error texts as ARM64)
+    // =======================================================================
+
+    // h_rt_tcp_listen(RDI=port Int) -> RAX = Result<Int, String>
+    // Port range 0..65535; socket(AF_INET, SOCK_STREAM); SO_REUSEADDR;
+    // bind 0.0.0.0:port; listen(fd, 128).
+    {
+        a.bind("h_rt_tcp_listen");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        // slots: -8 port, -16 fd; sockaddr_in at RBP-32; one at RBP-40.
+        a.mov(M(-8), RDI);
+        std::string invalid = a.newLabel("tl_invalid");
+        std::string socketFail = a.newLabel("tl_socketfail");
+        std::string bindFail = a.newLabel("tl_bindfail");
+        std::string listenFail = a.newLabel("tl_listenfail");
+        std::string ret = a.newLabel("tl_ret");
+        a.test(RDI, RDI);
+        a.jcc(S, invalid);
+        a.cmpImm(RDI, 65535);
+        a.jcc(G, invalid);
+        // socket(AF_INET=2, SOCK_STREAM=1, 0)
+        a.movImm(RDI, 2);
+        a.movImm(RSI, 1);
+        a.xor_(RDX, RDX);
+        sys(kX64SysSocket);
+        a.test(RAX, RAX);
+        a.jcc(S, socketFail);
+        a.mov(M(-16), RAX);  // fd
+        // one = 1; setsockopt(fd, SOL_SOCKET=1, SO_REUSEADDR=2, &one, 4)
+        a.movImm(RAX, 1);
+        a.mov(M(-40), RAX);
+        a.mov(RDI, M(-16));
+        a.movImm(RSI, 1);
+        a.movImm(RDX, 2);
+        a.lea(R10, RBP, -40);
+        a.movImm(R8, 4);
+        sys(kX64SysSetsockopt);
+        // sockaddr_in: 0.0.0.0:port
+        a.xor_(RAX, RAX);
+        a.mov(M(-32), RAX);
+        a.mov(M(-24), RAX);
+        a.movImm(RAX, 2);
+        a.strb(RAX, M(-32));
+        a.mov(RAX, M(-8));
+        a.shrImm(RAX, 8);
+        a.strb(RAX, M(-30));
+        a.mov(RAX, M(-8));
+        a.andImm(RAX, 255);
+        a.strb(RAX, M(-29));
+        // bind(fd, &addr, 16)
+        a.mov(RDI, M(-16));
+        a.lea(RSI, RBP, -32);
+        a.movImm(RDX, 16);
+        sys(kX64SysBind);
+        a.test(RAX, RAX);
+        a.jcc(S, bindFail);
+        // listen(fd, 128)
+        a.mov(RDI, M(-16));
+        a.movImm(RSI, 128);
+        sys(kX64SysListen);
+        a.test(RAX, RAX);
+        a.jcc(S, listenFail);
+        // Ok(fd)
+        a.mov(RSI, M(-16));
+        a.xor_(RDI, RDI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(ret);
+        a.bind(invalid);
+        hstr(RDI, sInvalidPort);
+        a.call("h_rt_tcp_make_err1");
+        a.jmp(ret);
+        a.bind(socketFail);
+        a.mov(RSI, RAX);
+        hstr(RDI, sSocketPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(ret);
+        a.bind(bindFail);
+        a.mov(M(-8), RAX);  // negative errno
+        a.mov(RDI, M(-16));
+        sys(kX64SysClose);
+        a.mov(RSI, M(-8));
+        hstr(RDI, sBindPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(ret);
+        a.bind(listenFail);
+        a.mov(M(-8), RAX);
+        a.mov(RDI, M(-16));
+        sys(kX64SysClose);
+        a.mov(RSI, M(-8));
+        hstr(RDI, sListenPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_accept(RDI=listener Int) -> RAX = Result<Int, String>
+    {
+        a.bind("h_rt_tcp_accept");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        std::string fail = a.newLabel("ta_fail");
+        std::string ret = a.newLabel("ta_ret");
+        a.xor_(RSI, RSI);
+        a.xor_(RDX, RDX);
+        sys(kX64SysAccept);
+        a.test(RAX, RAX);
+        a.jcc(S, fail);
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(ret);
+        a.bind(fail);
+        a.mov(RSI, RAX);
+        hstr(RDI, sAcceptPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.bind(ret);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_read(RDI=fd Int, RSI=maxBytes Int) -> RAX = Result<String, String>
+    // maxBytes <= 0 -> 4096; clamp to 1 MiB; one recvfrom (EINTR retried).
+    // n == 0 (EOF) -> Ok(""); n > 0 -> Ok(copy of n bytes); error -> Err.
+    {
+        a.bind("h_rt_tcp_read");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        // slots: -8 fd, -16 maxBytes, -24 buf, -32 n.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        std::string positive = a.newLabel("tr_positive");
+        std::string doRead = a.newLabel("tr_doread");
+        std::string loop = a.newLabel("tr_loop");
+        std::string recvOk = a.newLabel("tr_recvok");
+        std::string recvZero = a.newLabel("tr_recvzero");
+        std::string recvFail = a.newLabel("tr_recvfail");
+        std::string ret = a.newLabel("tr_ret");
+        a.cmpImm(RSI, 0);
+        a.jcc(G, positive);
+        a.movImm(RAX, 4096);
+        a.mov(M(-16), RAX);
+        a.bind(positive);
+        a.mov(RAX, M(-16));
+        a.cmpImm(RAX, static_cast<int32_t>(kNetMaxRead));
+        a.jcc(LE, doRead);
+        a.movImm(RAX, kNetMaxRead);
+        a.mov(M(-16), RAX);
+        a.bind(doRead);
+        a.mov(RDI, M(-16));
+        a.call("h_rt_alloc");
+        a.mov(M(-24), RAX);  // receive buffer
+        a.bind(loop);
+        a.mov(RDI, M(-8));
+        a.mov(RSI, M(-24));
+        a.mov(RDX, M(-16));
+        a.xor_(R10, R10);
+        a.xor_(R8, R8);
+        a.xor_(R9, R9);
+        sys(kX64SysRecvfrom);
+        a.test(RAX, RAX);
+        a.jcc(G, recvOk);
+        a.jcc(E, recvZero);
+        a.cmpImm(RAX, -4);
+        a.jcc(E, loop);
+        a.jmp(recvFail);
+        a.bind(recvOk);
+        a.mov(M(-32), RAX);
+        a.mov(RDI, M(-24));
+        a.mov(RSI, M(-32));
+        a.call("h_rt_tcp_str_from_buf");
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(ret);
+        a.bind(recvZero);
+        hstr(RSI, sEmpty);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(ret);
+        a.bind(recvFail);
+        a.mov(RSI, RAX);
+        hstr(RDI, sReadPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_write(RDI=fd Int, RSI=data String) -> RAX = Result<Unit, String>
+    // Loops sendto(MSG_NOSIGNAL) until all bytes are sent; partial writes
+    // continue, EINTR is retried, sendto == 0 ends the loop as Ok(Unit).
+    {
+        a.bind("h_rt_tcp_write");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        // slots: -8 fd, -16 dataPtr, -24 len, -32 off.
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        a.mov(RAX, Mem::at(RSI, -8));
+        a.mov(M(-24), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(M(-32), RAX);
+        std::string loop = a.newLabel("tw_loop");
+        std::string done = a.newLabel("tw_done");
+        std::string sentPos = a.newLabel("tw_pos");
+        std::string fail = a.newLabel("tw_fail");
+        std::string ret = a.newLabel("tw_ret");
+        a.bind(loop);
+        a.mov(R8, M(-32));
+        a.mov(R9, M(-24));
+        a.cmp(R8, R9);
+        a.jcc(GE, done);
+        a.mov(RDI, M(-8));
+        a.mov(RSI, M(-16));
+        a.add(RSI, R8);
+        a.mov(RDX, R9);
+        a.sub(RDX, R8);
+        a.movImm(R10, kNetMsgNoSignal);
+        a.xor_(R8, R8);
+        a.xor_(R9, R9);
+        sys(kX64SysSendto);
+        a.test(RAX, RAX);
+        a.jcc(G, sentPos);
+        a.jcc(E, done);
+        a.cmpImm(RAX, -4);
+        a.jcc(E, loop);
+        a.jmp(fail);
+        a.bind(sentPos);
+        a.mov(R8, M(-32));
+        a.add(R8, RAX);
+        a.mov(M(-32), R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.xor_(RDI, RDI);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(ret);
+        a.bind(fail);
+        a.mov(RSI, RAX);
+        hstr(RDI, sWritePrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_close(RDI=fd Int) -> RAX = Result<Unit, String>
+    {
+        a.bind("h_rt_tcp_close");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        std::string fail = a.newLabel("tc_fail");
+        std::string ret = a.newLabel("tc_ret");
+        sys(kX64SysClose);
+        a.test(RAX, RAX);
+        a.jcc(S, fail);
+        a.xor_(RDI, RDI);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(ret);
+        a.bind(fail);
+        a.mov(RSI, RAX);
+        hstr(RDI, sClosePrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.bind(ret);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_connect(RDI=host String, RSI=port Int) -> RAX = Result<Int, String>
+    // 7168-byte resolver workspace at RBP-7200; slots: -8 host, -16 port,
+    // -24 ws pointer.
+    {
+        a.bind("h_rt_tcp_connect");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 7200);
+        a.mov(M(-8), RDI);
+        a.mov(M(-16), RSI);
+        std::string badPort = a.newLabel("tcn_badport");
+        std::string badHost = a.newLabel("tcn_badhost");
+        std::string k2 = a.newLabel("tcn_k2");
+        std::string k3 = a.newLabel("tcn_k3");
+        std::string k4 = a.newLabel("tcn_k4");
+        std::string resolved = a.newLabel("tcn_resolved");
+        std::string connFail = a.newLabel("tcn_connfail");
+        std::string ret = a.newLabel("tcn_ret");
+        a.test(RSI, RSI);
+        a.jcc(S, badPort);
+        a.cmpImm(RSI, 65535);
+        a.jcc(G, badPort);
+        a.lea(RAX, RBP, -7200);
+        a.mov(M(-24), RAX);
+        // Fresh resolver workspace: clear the candidate count (the stack
+        // frame is reused across tcp_connect calls).
+        a.xor_(RCX, RCX);
+        a.mov(Mem::at(RAX, kNetOffCands), RCX);
+        // prepare_host(ws, host bytes, host length)
+        a.mov(RDI, RAX);
+        a.mov(RSI, M(-8));
+        a.mov(RDX, M(-8));
+        a.mov(RDX, Mem::at(RDX, -8));
+        a.call("h_rt_tcp_prepare_host");
+        a.test(RAX, RAX);
+        a.jcc(E, badHost);
+        a.mov(R8, M(-24));
+        a.mov(R9, Mem::at(R8, kNetOffKind));
+        a.cmpImm(R9, 1);
+        a.jcc(NE, k2);
+        a.mov(RDI, R8);
+        a.movImm(RSI, 4);
+        a.mov(RDX, R8);
+        a.addImm(RDX, kNetOffLitAddr);
+        a.call("h_rt_tcp_add_cand");
+        a.jmp(resolved);
+        a.bind(k2);
+        a.cmpImm(R9, 2);
+        a.jcc(NE, k3);
+        a.mov(RDI, R8);
+        a.movImm(RSI, 6);
+        a.mov(RDX, R8);
+        a.addImm(RDX, kNetOffLitAddr);
+        a.call("h_rt_tcp_add_cand");
+        a.jmp(resolved);
+        a.bind(k3);
+        a.cmpImm(R9, 3);
+        a.jcc(NE, k4);
+        a.mov(RDI, R8);
+        a.movImm(RSI, 4);
+        a.leaSymbol(RDX, "h_net_addr_v4_loopback");
+        a.call("h_rt_tcp_add_cand");
+        a.mov(RDI, M(-24));
+        a.movImm(RSI, 6);
+        a.leaSymbol(RDX, "h_net_addr_v6_loopback");
+        a.call("h_rt_tcp_add_cand");
+        a.jmp(resolved);
+        a.bind(k4);
+        a.mov(RDI, R8);
+        a.call("h_rt_tcp_hosts_lookup");
+        a.mov(R8, M(-24));
+        a.mov(RAX, Mem::at(R8, kNetOffCands));
+        a.test(RAX, RAX);
+        a.jcc(NE, resolved);
+        a.mov(RDI, R8);
+        a.call("h_rt_tcp_dns_config");
+        a.mov(R8, M(-24));
+        a.mov(RAX, Mem::at(R8, kNetOffSrvCnt));
+        a.test(RAX, RAX);
+        a.jcc(E, badHost);
+        a.mov(RDI, R8);
+        a.call("h_rt_tcp_dns_resolve");
+        a.mov(R8, M(-24));
+        a.mov(RAX, Mem::at(R8, kNetOffCands));
+        a.test(RAX, RAX);
+        a.jcc(E, badHost);
+        a.bind(resolved);
+        a.mov(RDI, M(-24));
+        a.mov(RSI, M(-16));
+        a.call("h_rt_tcp_connect_candidates");
+        a.test(RAX, RAX);
+        a.jcc(S, connFail);
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(ret);
+        a.bind(connFail);
+        a.mov(RSI, RDX);
+        a.neg(RSI);
+        hstr(RDI, sConnectPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(ret);
+        a.bind(badPort);
+        hstr(RDI, sConnInvalidPort);
+        a.call("h_rt_tcp_make_err1");
+        a.jmp(ret);
+        a.bind(badHost);
+        hstr(RDI, sCannotResolve);
+        a.mov(RSI, M(-8));
+        a.call("h_rt_str_concat");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 1);
+        a.call("h_rt_tcp_make_block");
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+}
+
 }  // namespace
 
 void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
@@ -13053,6 +16711,11 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
     if (target != X64Target::Windows) {
         emitX64ThreadRuntime(a, data);
     }
+
+    // TCP / DNS / IPv6 networking helpers (see emitX64NetRuntime above).
+    // Linux syscalls only; the Windows target rejects the tcp_* builtins at
+    // code-generation time and never emits these helpers.
+    if (target != X64Target::Windows) emitX64NetRuntime(a);
 }
 
 void emitX64Start(Asm& a, X64Target target) {

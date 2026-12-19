@@ -1,0 +1,30 @@
+listen negative: err invalid port
+listen too big: err invalid port
+connect negative port: err connect: invalid port
+connect too-big port: err connect: invalid port
+connect refused ipv4: err connect: Connection refused
+connect refused localhost: err connect: Connection refused
+connect refused localhost dot: err connect: Connection refused
+connect refused LOCALHOST: err connect: Connection refused
+connect refused ipv6: err connect: Connection refused
+connect refused bracket ipv6: err connect: Connection refused
+connect refused full ipv6: err connect: Connection refused
+connect refused mapped ipv6: err connect: Connection refused
+connect host with space: err connect: cannot resolve host bad host
+connect empty host: err connect: cannot resolve host 
+connect bad ipv6 digit: err connect: cannot resolve host ::g
+connect double double-colon: err connect: cannot resolve host 1::2::3
+connect unclosed bracket: err connect: cannot resolve host [::1
+connect bracket ipv4: err connect: cannot resolve host [127.0.0.1]
+connect numeric host: err connect: cannot resolve host 1234
+listen: ok
+listen duplicate: err bind: Address already in use
+close listener: ok
+accept closed: err accept: Bad file descriptor
+write closed: err write: Bad file descriptor
+read closed: err read: Bad file descriptor
+close closed: err close: Bad file descriptor
+accept bad fd: err accept: Bad file descriptor
+write bad fd: err write: Bad file descriptor
+read bad fd: err read: Bad file descriptor
+close bad fd: err close: Bad file descriptor
