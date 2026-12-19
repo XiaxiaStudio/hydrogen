@@ -924,7 +924,8 @@ def test_lsp(res: Results) -> None:
             and caps.get("hoverProvider") is True
             and caps.get("definitionProvider") is True
             and caps.get("completionProvider", {}).get("resolveProvider") is False
-            and caps.get("documentSymbolProvider") is True,
+            and caps.get("documentSymbolProvider") is True
+            and caps.get("renameProvider", {}).get("prepareProvider") is True,
             _json.dumps(init),
         )
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
@@ -1020,6 +1021,32 @@ def test_lsp(res: Results) -> None:
             "lsp/document_symbol",
             fn_syms.get("add") == 12 and fn_syms.get("main") == 12,
             _json.dumps(syms)[:400],
+        )
+
+        send({
+            "jsonrpc": "2.0", "id": 53, "method": "textDocument/prepareRename",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 7, "character": 14}},
+        })
+        pr = read_msg()
+        res.check(
+            "lsp/prepare_rename",
+            (pr.get("result") or {}).get("placeholder") == "x",
+            _json.dumps(pr)[:400],
+        )
+        send({
+            "jsonrpc": "2.0", "id": 54, "method": "textDocument/rename",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 7, "character": 14},
+                       "newName": "value"},
+        })
+        rn = read_msg()
+        ch = (rn.get("result") or {}).get("changes") or {}
+        edits = next(iter(ch.values()), [])
+        lines = sorted(e.get("range", {}).get("start", {}).get("line") for e in edits)
+        res.check(
+            "lsp/rename_local",
+            len(edits) == 3 and lines == [6, 7, 12]
+            and all(e.get("newText") == "value" for e in edits),
+            _json.dumps(rn)[:600],
         )
 
         send({

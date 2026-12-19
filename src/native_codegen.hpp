@@ -131,10 +131,13 @@ private:
     // The thread runtime identifies the current thread via TPIDR_EL0, so
     // X19-X28 are all available as general callee-saved registers here.
     bool promoteEnabled_ = false;
+    int ptrPromoteBudget_ = 0;
     std::vector<int> regPool_;
     std::unordered_map<int, int> slotReg_;
     std::vector<std::pair<int, int>> savedRegs_;
     bool isScalarLocalType(const TypePtr& t) const;
+    bool isPointerLocalType(const TypePtr& t) const;
+    int countPointerLocals(const BlockPtr& b) const;
     int countScalarLocals(const BlockPtr& b) const;
 
     // Fast paths for promoted locals / simple operands.

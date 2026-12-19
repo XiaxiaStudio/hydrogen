@@ -509,6 +509,39 @@ bool NativeCodegen::isScalarLocalType(const TypePtr& t) const {
     }
 }
 
+bool NativeCodegen::isPointerLocalType(const TypePtr& t) const {
+    TypePtr c = concrete(t);
+    if (!c) return false;
+    return c->kind == TypeKind::Array || c->kind == TypeKind::Map;
+}
+
+int NativeCodegen::countPointerLocals(const BlockPtr& b) const {
+    if (!b) return 0;
+    int n = 0;
+    for (auto& s : b->stmts) {
+        if (!s) continue;
+        switch (s->kind) {
+            case Stmt::Kind::Let:
+            case Stmt::Kind::Var:
+                if (isPointerLocalType(s->resolved_type)) ++n;
+                break;
+            case Stmt::Kind::While:
+            case Stmt::Kind::Loop:
+            case Stmt::Kind::Block:
+                n += countPointerLocals(s->block);
+                break;
+            case Stmt::Kind::For: {
+                if (isPointerLocalType(s->iter_type)) ++n;
+                n += countPointerLocals(s->block);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    return n;
+}
+
 int NativeCodegen::countScalarLocals(const BlockPtr& b) const {
     if (!b) return 0;
     int n = 0;
@@ -550,11 +583,14 @@ void NativeCodegen::declareLocal(const std::string& name, int slot, const TypePt
     v.slot = slot;
     v.isEnv = false;
     v.type = concrete(type);
-    if (allowPromote && promoteEnabled_ && !slotReg_.count(slot) &&
-        isScalarLocalType(v.type) && !regPool_.empty()) {
+    bool numeric = allowPromote && promoteEnabled_ && isScalarLocalType(v.type);
+    bool pointer = allowPromote && promoteEnabled_ && isPointerLocalType(v.type) &&
+                   ptrPromoteBudget_ > 0;
+    if ((numeric || pointer) && !slotReg_.count(slot) && !regPool_.empty()) {
         int r = regPool_.front();
         regPool_.erase(regPool_.begin());
         slotReg_[slot] = r;
+        if (pointer && !numeric) --ptrPromoteBudget_;
     }
     scopes_.back()[name] = v;
 }
@@ -1778,12 +1814,19 @@ size_t NativeCodegen::emitPrologueAndParams(const std::vector<std::string>& para
     promoteEnabled_ = false;
     if (fn_) {
         static const int kRegs[] = {19, 20, 21, 22, 23, 24, 25, 26, 27, 28};
-        int plan = 0;
+        int numericPlan = 0, pointerPlan = 0;
         for (auto& pt : paramTypes) {
-            if (isScalarLocalType(pt)) ++plan;
+            if (isScalarLocalType(pt)) ++numericPlan;
+            else if (isPointerLocalType(pt)) ++pointerPlan;
         }
-        plan += countScalarLocals(fn_->body);
-        if (plan > 10) plan = 10;
+        numericPlan += countScalarLocals(fn_->body);
+        pointerPlan += countPointerLocals(fn_->body);
+        int ptrBudget = 0;
+        if (numericPlan <= 10 && pointerPlan > 0) {
+            ptrBudget = std::min(pointerPlan, 10 - numericPlan);
+        }
+        int plan = std::min(10, numericPlan) + ptrBudget;
+        ptrPromoteBudget_ = ptrBudget;
         for (int i = 0; i < plan; ++i) regPool_.push_back(kRegs[i]);
         promoteEnabled_ = plan > 0;
         asm_.stpPre(X29, X30, SP, -16);
@@ -1861,6 +1904,7 @@ void NativeCodegen::finishFunction(size_t frameAt, bool mainUnitZero, const Type
     slotReg_.clear();
     regPool_.clear();
     promoteEnabled_ = false;
+    ptrPromoteBudget_ = 0;
     asm_.addi(SP, X29, 0);
     asm_.ldpPost(X29, X30, SP, 16);
     asm_.ret();
@@ -2327,9 +2371,11 @@ void NativeCodegen::genStmt(const StmtPtr& s) {
             requireConcrete(vt, s->loc, "variable '" + s->name + "'");
             evalOwned(s->expr, vt);
             int slot = allocSlot();
-            int r = (promoteEnabled_ && isScalarLocalType(vt) && !regPool_.empty())
-                        ? regPool_.front()
-                        : -1;
+            bool ptrLocal = isPointerLocalType(vt);
+            bool canPromote = promoteEnabled_ && !regPool_.empty() &&
+                              (isScalarLocalType(vt) || (ptrLocal && ptrPromoteBudget_ > 0));
+            int r = canPromote ? regPool_.front() : -1;
+            if (r >= 0 && ptrLocal && !isScalarLocalType(vt)) --ptrPromoteBudget_;
             if (r >= 0) {
                 // Move the fresh value into the promoted register before
                 // declareLocal consumes it from the pool.

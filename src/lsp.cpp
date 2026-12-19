@@ -901,6 +901,278 @@ Json handleCompletion(const Json& params, std::map<std::string, std::string>& do
     return jarrv(std::move(out));
 }
 
+struct RenameCtx {
+    const std::string* text = nullptr;
+    std::string path;
+    std::map<long long, int> locBinding;  // (line,col) -> binding id
+    std::vector<std::string> names;      // binding id -> name
+};
+
+struct RenameWalker {
+    RenameCtx& ctx;
+    std::vector<std::unordered_map<std::string, int>> scopes;
+
+    void pushScope() { scopes.emplace_back(); }
+    void popScope() { scopes.pop_back(); }
+    int resolve(const std::string& n) const {
+        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+            auto f = it->find(n);
+            if (f != it->end()) return f->second;
+        }
+        return -1;
+    }
+    int bindName(const std::string& n, const SourceLoc& loc) {
+        int id = static_cast<int>(ctx.names.size());
+        ctx.names.push_back(n);
+        if (!scopes.empty()) scopes.back()[n] = id;
+        SourceLoc nl = findNameLoc(loc, n, *ctx.text);
+        if (!locInFile(nl, ctx.path)) nl.file = ctx.path;
+        ctx.locBinding[keyOf(nl.line, nl.col)] = id;
+        return id;
+    }
+    void recordIdent(const ExprPtr& e) {
+        if (!e || e->kind != Expr::Kind::Ident) return;
+        std::string n = e->ref_name.empty() ? e->str_value : e->ref_name;
+        int id = resolve(n);
+        if (id >= 0) {
+            long long k = keyOf(e->loc.line, e->loc.col);
+            if (!ctx.locBinding.count(k)) ctx.locBinding[k] = id;
+        }
+    }
+    void walkPattern(const PatternPtr& p) {
+        if (!p) return;
+        if (p->kind == Pattern::Kind::Binding) {
+            bindName(p->name, p->loc);
+        } else if (p->kind == Pattern::Kind::EnumVariant) {
+            for (auto& a : p->args) walkPattern(a);
+        }
+    }
+    void walkBlock(const BlockPtr& b, bool newScope = true) {
+        if (!b) return;
+        if (newScope) pushScope();
+        for (auto& st : b->stmts) walkStmt(st);
+        if (b->tail) walkExpr(b->tail);
+        if (newScope) popScope();
+    }
+    void walkStmt(const StmtPtr& s) {
+        if (!s) return;
+        switch (s->kind) {
+            case Stmt::Kind::Let:
+            case Stmt::Kind::Var:
+                walkExpr(s->expr);
+                bindName(s->name, s->loc);
+                break;
+            case Stmt::Kind::Expr:
+                walkExpr(s->expr);
+                break;
+            case Stmt::Kind::Assign:
+                walkExpr(s->target);
+                walkExpr(s->value);
+                break;
+            case Stmt::Kind::Return:
+                walkExpr(s->expr);
+                break;
+            case Stmt::Kind::While:
+                walkExpr(s->expr);
+                walkBlock(s->block);
+                break;
+            case Stmt::Kind::For:
+                walkExpr(s->iter_expr);
+                pushScope();
+                if (!s->iter_name.empty()) bindName(s->iter_name, s->loc);
+                walkBlock(s->block, false);
+                popScope();
+                break;
+            case Stmt::Kind::Loop:
+            case Stmt::Kind::Block:
+                walkBlock(s->block);
+                break;
+            default:
+                break;
+        }
+    }
+    void walkExpr(const ExprPtr& e) {
+        if (!e) return;
+        switch (e->kind) {
+            case Expr::Kind::Ident:
+                recordIdent(e);
+                break;
+            case Expr::Kind::Unary:
+            case Expr::Kind::Field:
+            case Expr::Kind::Try:
+                walkExpr(e->a);
+                break;
+            case Expr::Kind::Binary:
+            case Expr::Kind::Assign:
+            case Expr::Kind::Index:
+            case Expr::Kind::Range:
+                walkExpr(e->a);
+                walkExpr(e->b);
+                break;
+            case Expr::Kind::Call:
+                walkExpr(e->a);
+                for (auto& arg : e->args) walkExpr(arg);
+                break;
+            case Expr::Kind::MethodCall:
+                walkExpr(e->a);
+                for (auto& arg : e->args) walkExpr(arg);
+                break;
+            case Expr::Kind::ArrayLit:
+                for (auto& arg : e->args) walkExpr(arg);
+                break;
+            case Expr::Kind::MapLit:
+                for (auto& pr : e->pairs) {
+                    walkExpr(pr.first);
+                    walkExpr(pr.second);
+                }
+                break;
+            case Expr::Kind::Block:
+                walkBlock(e->block);
+                break;
+            case Expr::Kind::If:
+                walkExpr(e->a);
+                walkBlock(e->block);
+                walkExpr(e->c);
+                break;
+            case Expr::Kind::Lambda: {
+                pushScope();
+                for (auto& lp : e->lambda_params) {
+                    SourceLoc ll = lp.loc;
+                    if (!locInFile(ll, ctx.path)) ll.file = ctx.path;
+                    bindName(lp.name, ll);
+                }
+                if (e->lambda_is_block && e->block) walkBlock(e->block, false);
+                else walkExpr(e->lambda_body);
+                popScope();
+                break;
+            }
+            case Expr::Kind::Match:
+                walkExpr(e->a);
+                for (auto& arm : e->arms) {
+                    pushScope();
+                    walkPattern(arm.pattern);
+                    walkExpr(arm.body);
+                    popScope();
+                }
+                break;
+            case Expr::Kind::StructInit:
+                for (auto& f : e->fields) walkExpr(f.second);
+                break;
+            default:
+                break;
+        }
+    }
+};
+
+struct RenameTarget {
+    bool found = false;
+    int binding = -1;
+    std::string name;
+    std::vector<std::pair<int, int>> positions;  // line, col (1-based)
+};
+
+RenameTarget findRenameTarget(std::map<std::string, std::string>& docs, const Json& params) {
+    RenameTarget out;
+    std::string uri;
+    if (auto td = jget(params, "textDocument")) uri = jstrOr(*td, "uri");
+    auto pos = jget(params, "position");
+    int line0 = pos ? static_cast<int>(jintOr(*pos, "line")) : 0;
+    int ch0 = pos ? static_cast<int>(jintOr(*pos, "character")) : 0;
+    std::string text = docTextFor(uri, docs);
+    if (text.empty()) return out;
+    TokenHit hit = tokenAt(text, line0, ch0);
+    if (!hit.found || hit.kind != TokKind::Ident) return out;
+    std::string path = normalizePath(uriToPath(uri));
+    auto a = analyzeDocument(path, text);
+    const Program& prog = a->prog;
+    const FnDecl* enclosing = nullptr;
+    for (auto& fp : prog.functions) {
+        const FnDecl* fn = fp.get();
+        if (!locInFile(fn->loc, path)) continue;
+        if (locLE(fn->loc, line0 + 1, ch0 + 1)) {
+            if (!enclosing || fn->loc.line > enclosing->loc.line ||
+                (fn->loc.line == enclosing->loc.line && fn->loc.col > enclosing->loc.col)) {
+                enclosing = fn;
+            }
+        }
+    }
+    if (!enclosing) return out;
+    RenameCtx ctx;
+    ctx.text = &text;
+    ctx.path = path;
+    RenameWalker w{ctx, {}};
+    w.pushScope();
+    for (auto& p : enclosing->params) {
+        if (p.is_self) continue;
+        SourceLoc pl = p.loc;
+        if (!locInFile(pl, path)) pl.file = path;
+        w.bindName(p.name, pl);
+    }
+    w.walkBlock(enclosing->body, true);
+    w.popScope();
+    auto it = ctx.locBinding.find(keyOf(hit.line, hit.col));
+    if (it == ctx.locBinding.end()) return out;
+    int id = it->second;
+    out.found = true;
+    out.binding = id;
+    out.name = ctx.names[id];
+    for (auto& kv : ctx.locBinding) {
+        if (kv.second != id) continue;
+        int line = static_cast<int>(kv.first >> 32);
+        int col = static_cast<int>(static_cast<unsigned int>(kv.first & 0xffffffffu));
+        out.positions.push_back({line, col});
+    }
+    return out;
+}
+
+Json handlePrepareRename(const Json& params, std::map<std::string, std::string>& docs) {
+    RenameTarget t = findRenameTarget(docs, params);
+    if (!t.found || t.positions.empty()) return jnull();
+    std::string uri;
+    if (auto td = jget(params, "textDocument")) uri = jstrOr(*td, "uri");
+    // Pick the edit range at the requested token itself.
+    auto pos = jget(params, "position");
+    int line = pos ? static_cast<int>(jintOr(*pos, "line")) + 1 : 1;
+    int col = pos ? static_cast<int>(jintOr(*pos, "character")) + 1 : 1;
+    std::pair<int, int> best = t.positions.front();
+    int bestDist = 1 << 30;
+    for (auto& p : t.positions) {
+        int d = std::abs(p.first - line) * 10000 + std::abs(p.second - col);
+        if (d < bestDist) { bestDist = d; best = p; }
+    }
+    (void)uri;
+    return jobj({{"range", makeRange(best.first - 1, best.second - 1,
+                                     best.second - 1 + static_cast<int>(t.name.size()))},
+                 {"placeholder", jstr(t.name)}});
+}
+
+Json handleRename(const Json& params, std::map<std::string, std::string>& docs) {
+    RenameTarget t = findRenameTarget(docs, params);
+    if (!t.found) return jnull();
+    std::string newName = jstrOr(params, "newName");
+    if (newName.empty()) return jnull();
+    if (!((newName[0] >= 'a' && newName[0] <= 'z') || (newName[0] >= 'A' && newName[0] <= 'Z') ||
+          newName[0] == '_')) {
+        return jnull();
+    }
+    for (char c : newName) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+            return jnull();
+    }
+    std::string uri;
+    if (auto td = jget(params, "textDocument")) uri = jstrOr(*td, "uri");
+    std::string path = normalizePath(uriToPath(uri));
+    // Deterministic order: ascending line/col.
+    std::sort(t.positions.begin(), t.positions.end());
+    std::vector<Json> edits;
+    for (auto& p : t.positions) {
+        int c = p.second - 1;
+        edits.push_back(jobj({{"range", makeRange(p.first - 1, c, c + static_cast<int>(t.name.size()))},
+                              {"newText", jstr(newName)}}));
+    }
+    return jobj({{"changes", jobj({{pathToUri(path), jarrv(std::move(edits))}})}});
+}
+
 Json handleDocumentSymbol(const Json& params, std::map<std::string, std::string>& docs) {
     std::string uri;
     if (auto td = jget(params, "textDocument")) uri = jstrOr(*td, "uri");
@@ -1122,6 +1394,7 @@ int runLspServer() {
                     {"completionProvider", jobj({{"resolveProvider", jbool(false)},
                                                  {"triggerCharacters", jarr({jstr("."), jstr(":"), jstr("<")})}})},
                     {"documentSymbolProvider", jbool(true)},
+                    {"renameProvider", jobj({{"prepareProvider", jbool(true)}})},
                 })},
                 {"serverInfo", jobj({{"name", jstr("hydrogen-lsp")}, {"version", jstr("0.4.0")}})},
             }));
@@ -1160,6 +1433,10 @@ int runLspServer() {
             sendResult(id, handleCompletion(params, docs));
         } else if (method == "textDocument/documentSymbol") {
             sendResult(id, handleDocumentSymbol(params, docs));
+        } else if (method == "textDocument/prepareRename") {
+            sendResult(id, handlePrepareRename(params, docs));
+        } else if (method == "textDocument/rename") {
+            sendResult(id, handleRename(params, docs));
         } else if (method == "textDocument/formatting") {
             sendResult(id, handleFormatting(params, docs));
         } else if (method == "initialized" || method == "$/cancelRequest" ||
