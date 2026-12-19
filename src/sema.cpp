@@ -63,6 +63,7 @@ static bool isReservedTypeName(const std::string& name) {
     static const std::unordered_set<std::string> reserved = {
         "Int", "Float", "Bool", "String", "Unit", "Never",
         "Array", "Map", "Option", "Result", "Channel", "JoinHandle", "Json",
+        "Iterator", "IterPair", "Indexed",
         "Self",
     };
     return reserved.count(name) != 0;
@@ -213,6 +214,37 @@ void Sema::registerBuiltinEnums() {
     res_.result_def = result.get();
     res_.enums[result->name] = result.get();
     res_.owned_enums.push_back(result);
+
+    // Built-in generic structs for iterator adapters (prelude types; the names
+    // are reserved so user declarations cannot shadow them). They behave like
+    // ordinary structs everywhere else (field access, patterns, clone/equality/
+    // formatting helpers, generic inference).
+    auto pair = std::make_shared<StructDecl>();
+    pair->name = "IterPair";
+    pair->owner_id = freshOwnerId();
+    pair->type_params.push_back(TypeParamDecl{"A", {}, SourceLoc{}});
+    pair->type_params.push_back(TypeParamDecl{"B", {}, SourceLoc{}});
+    pair->type_param_count = 2;
+    pair->fields.push_back(StructField{"first", nullptr, SourceLoc{}});
+    pair->fields.push_back(StructField{"second", nullptr, SourceLoc{}});
+    pair->resolved_field_types = {makeTypeParamType(pair->owner_id, 0, "A"),
+                                  makeTypeParamType(pair->owner_id, 1, "B")};
+    res_.iter_pair_def = pair.get();
+    res_.structs[pair->name] = pair.get();
+    res_.owned_structs.push_back(pair);
+
+    auto indexed = std::make_shared<StructDecl>();
+    indexed->name = "Indexed";
+    indexed->owner_id = freshOwnerId();
+    indexed->type_params.push_back(TypeParamDecl{"T", {}, SourceLoc{}});
+    indexed->type_param_count = 1;
+    indexed->fields.push_back(StructField{"index", nullptr, SourceLoc{}});
+    indexed->fields.push_back(StructField{"value", nullptr, SourceLoc{}});
+    indexed->resolved_field_types = {makePrimType(TypeKind::Int),
+                                     makeTypeParamType(indexed->owner_id, 0, "T")};
+    res_.indexed_def = indexed.get();
+    res_.structs[indexed->name] = indexed.get();
+    res_.owned_structs.push_back(indexed);
 }
 
 SemaResult Sema::run() {
@@ -261,6 +293,14 @@ TypePtr Sema::enumTypeFromDef(EnumDecl* edef, const std::vector<TypePtr>& args) 
     return makeEnumType(edef, args);
 }
 
+TypePtr Sema::iterPairType(const TypePtr& a, const TypePtr& b) const {
+    return makeStructType(res_.iter_pair_def, {a, b});
+}
+
+TypePtr Sema::indexedType(const TypePtr& t) const {
+    return makeStructType(res_.indexed_def, {t});
+}
+
 bool Sema::isHashableType(const TypePtr& tIn) const {
     TypePtr t = pruneType(tIn);
     if (!t) return false;
@@ -284,7 +324,8 @@ bool Sema::isPrintableType(const TypePtr& tIn) const {
     }
     if (t->kind == TypeKind::Function || t->kind == TypeKind::Range ||
         t->kind == TypeKind::Never || t->kind == TypeKind::TypeVar ||
-        t->kind == TypeKind::Channel || t->kind == TypeKind::JoinHandle) {
+        t->kind == TypeKind::Channel || t->kind == TypeKind::JoinHandle ||
+        t->kind == TypeKind::Iterator) {
         return false;
     }
     return true;
@@ -408,6 +449,9 @@ TypePtr Sema::resolveTypeName(const std::string& name, const SourceLoc& loc,
         if (!allow_never) fail(loc, "type 'Never' is only allowed as a return type");
         return makePrimType(TypeKind::Never);
     }
+    if (name == "Iterator") {
+        fail(loc, "type 'Iterator' expects 1 type argument, got 0");
+    }
     auto sit = res_.structs.find(name);
     if (sit != res_.structs.end()) return makeStructType(sit->second, {});
     auto eit = res_.enums.find(name);
@@ -472,6 +516,13 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
                               std::to_string(te->args.size()));
         }
         return makeChannelType(resolveTypeExpr(te->args[0], tparams, false));
+    }
+    if (name == "Iterator") {
+        if (te->args.size() != 1) {
+            fail(te->loc, "type 'Iterator' expects 1 type argument, got " +
+                              std::to_string(te->args.size()));
+        }
+        return makeIteratorType(resolveTypeExpr(te->args[0], tparams, false));
     }
     if (name == "JoinHandle") {
         if (!te->args.empty()) fail(te->loc, "type 'JoinHandle' takes no type arguments");
@@ -578,6 +629,9 @@ bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
         case TypeKind::Channel:
             if (a->args.size() != 1 || b->args.size() != 1) return false;
             return unify(a->args[0], b->args[0]);
+        case TypeKind::Iterator:
+            if (a->args.size() != 1 || b->args.size() != 1) return false;
+            return unify(a->args[0], b->args[0]);
         case TypeKind::JoinHandle:
             return true;
         case TypeKind::Map:
@@ -659,6 +713,7 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
         case TypeKind::Box:
         case TypeKind::Map:
         case TypeKind::Channel:
+        case TypeKind::Iterator:
         case TypeKind::Function:
             break;
         case TypeKind::TypeParam:
@@ -919,11 +974,13 @@ void Sema::checkRecursiveTypes() {
         if (!t) return;
         // Box<T> is a heap indirection: it breaks value containment, so a type
         // that only reaches itself through Box<T> has a finite layout and is
-        // allowed (e.g. `struct Node { next: Option<Box<Node>> }`).
+        // allowed (e.g. `struct Node { next: Option<Box<Node>> }`). Iterator<T>
+        // is likewise an opaque heap state-machine pointer whose layout does
+        // not contain T, so it does not contribute to value containment either.
         // Everything else (direct fields, enum payloads, arrays, maps,
-        // Option/Result without Box, aliases to those) still counts as
-        // by-value containment and is rejected below.
-        if (t->kind == TypeKind::Box) return;
+        // Option/Result without Box, builtin IterPair/Indexed, aliases to
+        // those) still counts as by-value containment and is rejected below.
+        if (t->kind == TypeKind::Box || t->kind == TypeKind::Iterator) return;
         if (t->kind == TypeKind::Struct) {
             if (t->sdef) out.push_back(t->sdef);
         } else if (t->kind == TypeKind::Enum) {
@@ -949,6 +1006,11 @@ void Sema::checkRecursiveTypes() {
                 for (auto& ft : sp->resolved_field_types) collect(ft, deps);
             }
         }
+        for (auto& sp : res_.owned_structs) {
+            if ((void*)sp.get() == node) {
+                for (auto& ft : sp->resolved_field_types) collect(ft, deps);
+            }
+        }
         for (auto& ep : prog_.enums) {
             if ((void*)ep.get() == node) {
                 for (auto& v : ep->variants)
@@ -970,6 +1032,7 @@ void Sema::checkRecursiveTypes() {
 
     std::vector<void*> order;
     for (auto& sp : prog_.structs) if (!state[(void*)sp.get()]) visit(sp.get(), order);
+    for (auto& sp : res_.owned_structs) if (!state[(void*)sp.get()]) visit(sp.get(), order);
     for (auto& ep : prog_.enums) if (!state[(void*)ep.get()]) visit(ep.get(), order);
 }
 
@@ -1858,16 +1921,19 @@ void Sema::checkStmt(const StmtPtr& s) {
                 if (it->kind == TypeKind::Never) fail(s->loc, "for iterable cannot have type Never");
                 if (it->kind == TypeKind::Array) elem = it->args[0];
                 else if (it->kind == TypeKind::String) elem = makePrimType(TypeKind::String);
+                else if (it->kind == TypeKind::Iterator && !it->args.empty()) elem = it->args[0];
                 else if (it->kind == TypeKind::Range) {
                     fail(s->loc, "range expressions are only allowed directly in for loops");
                 } else {
-                    fail(s->loc, "for loop expects an Array, String, or range, found " +
-                                     typeToString(it));
+                    fail(s->loc, "for loop expects an Array, String, or range (or an Iterator), "
+                                 "found " + typeToString(it));
                 }
             }
             s->iter_type = elem;
             std::string protectedRoot;
-            if (!(s->iter_expr && s->iter_expr->kind == Expr::Kind::Range)) {
+            TypePtr iterableT = s->iter_expr ? pruneType(s->iter_expr->type) : nullptr;
+            bool snapshotIter = iterableT && iterableT->kind == TypeKind::Iterator;
+            if (!(s->iter_expr && s->iter_expr->kind == Expr::Kind::Range) && !snapshotIter) {
                 ExprPtr p = s->iter_expr;
                 while (p && (p->kind == Expr::Kind::Field || p->kind == Expr::Kind::Index)) {
                     p = p->a;
@@ -3618,17 +3684,33 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
 }
 
 TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
+    const std::string& name = e->op;
+    // Range expressions are not first-class values; the one supported use
+    // outside `for ... in lo..hi` is the IntoIterator conversion
+    // `(lo..hi).iter()` / `.into_iter()`, which yields a lazy Range iterator.
+    if (e->a && e->a->kind == Expr::Kind::Range && (name == "iter" || name == "into_iter")) {
+        TypePtr st = pruneType(checkExpr(e->a->a, makePrimType(TypeKind::Int)));
+        TypePtr en = pruneType(checkExpr(e->a->b, makePrimType(TypeKind::Int)));
+        if (st->kind == TypeKind::Never || en->kind == TypeKind::Never) {
+            fail(e->loc, "range bounds cannot have type Never");
+        }
+        e->a->type = makeRangeType();
+        e->method_kind = MethodKind::Builtin;
+        e->method_builtin = "iter";
+        e->method_mutating = false;
+        return makeIteratorType(makePrimType(TypeKind::Int));
+    }
     TypePtr rt = pruneType(checkExpr(e->a));
     if (rt->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
     if (rt->kind == TypeKind::TypeVar) {
         fail(e->loc, "cannot call method '" + e->op + "' on a value with an unknown type");
     }
-    const std::string& name = e->op;
 
     if (rt->kind == TypeKind::Box && (name == "get" || name == "set")) {
         return checkBuiltinMethod(e, rt, name, expected);
     }
     if (rt->kind == TypeKind::Array || rt->kind == TypeKind::Map ||
+        rt->kind == TypeKind::Iterator || rt->kind == TypeKind::Range ||
         isOptionType(rt) || isResultType(rt) ||
         rt->kind == TypeKind::Channel || rt->kind == TypeKind::JoinHandle ||
         rt->kind == TypeKind::Json) {
@@ -3638,7 +3720,7 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         static const std::unordered_set<std::string> stringMethods = {
             "len", "is_empty", "trim", "split", "contains", "starts_with",
             "ends_with", "replace", "to_upper", "to_lower", "repeat",
-            "parse_int", "parse_float", "slice", "chars",
+            "parse_int", "parse_float", "slice", "chars", "iter", "into_iter",
         };
         if (stringMethods.count(name)) {
             return checkBuiltinMethod(e, rt, name, expected);
@@ -4501,6 +4583,10 @@ TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
             arg(0, makeFunctionType({T}, boolT()));
             return finish(opt(T));
         }
+        if (name == "iter" || name == "into_iter") {
+            needArgs(0);
+            return finish(makeIteratorType(T));
+        }
         fail(e->loc, "Array has no method '" + name + "'");
     }
 
@@ -4542,6 +4628,10 @@ TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
             return finish(strT());
         }
         if (name == "chars") { needArgs(0); return finish(makeArrayType(strT())); }
+        if (name == "iter" || name == "into_iter") {
+            needArgs(0);
+            return finish(makeIteratorType(strT()));
+        }
         fail(e->loc, "String has no method '" + name + "'");
     }
 
@@ -4580,7 +4670,139 @@ TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
         }
         if (name == "keys") { needArgs(0); return finish(makeArrayType(K)); }
         if (name == "values") { needArgs(0); return finish(makeArrayType(V)); }
+        if (name == "iter" || name == "into_iter") {
+            needArgs(0);
+            return finish(makeIteratorType(iterPairType(K, V)));
+        }
+        if (name == "keys_iter") { needArgs(0); return finish(makeIteratorType(K)); }
+        if (name == "values_iter") { needArgs(0); return finish(makeIteratorType(V)); }
         fail(e->loc, "Map has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Range) {
+        if (name == "iter" || name == "into_iter") {
+            needArgs(0);
+            return finish(makeIteratorType(intT()));
+        }
+        fail(e->loc, "Range has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Iterator) {
+        TypePtr T = rt->args.empty() ? nullptr : rt->args[0];
+        if (!T) fail(e->loc, "internal error: Iterator without an element type");
+        if (name == "next") {
+            needArgs(0);
+            requireMutable();
+            return finish(opt(T));
+        }
+        if (name == "map") {
+            needArgs(1);
+            TypePtr U = freshTypeVar();
+            constrainExpected(makeIteratorType(U));
+            arg(0, makeFunctionType({T}, U));
+            if (anyNever) return finish(unitT());
+            TypePtr u = pruneType(U);
+            if (u->kind == TypeKind::TypeVar) {
+                fail(e->loc,
+                     "cannot infer the result type of iterator map(); add a type annotation");
+            }
+            return finish(makeIteratorType(u));
+        }
+        if (name == "filter") {
+            needArgs(1);
+            arg(0, makeFunctionType({T}, boolT()));
+            return finish(makeIteratorType(T));
+        }
+        if (name == "filter_map") {
+            needArgs(1);
+            TypePtr U = freshTypeVar();
+            constrainExpected(makeIteratorType(U));
+            arg(0, makeFunctionType({T}, opt(U)));
+            if (anyNever) return finish(unitT());
+            TypePtr u = pruneType(U);
+            if (u->kind == TypeKind::TypeVar) {
+                fail(e->loc,
+                     "cannot infer the result type of iterator filter_map(); add a type annotation");
+            }
+            return finish(makeIteratorType(u));
+        }
+        if (name == "take" || name == "skip") {
+            needArgs(1);
+            arg(0, intT());
+            return finish(makeIteratorType(T));
+        }
+        if (name == "zip") {
+            needArgs(1);
+            TypePtr ot = pruneType(arg(0));
+            if (anyNever) return finish(unitT());
+            if (ot->kind != TypeKind::Iterator || ot->args.empty()) {
+                fail(e->loc, "zip() expects an Iterator, found " + typeToString(ot));
+            }
+            return finish(makeIteratorType(iterPairType(T, ot->args[0])));
+        }
+        if (name == "enumerate") {
+            needArgs(0);
+            return finish(makeIteratorType(indexedType(T)));
+        }
+        if (name == "chain") {
+            needArgs(1);
+            TypePtr ot = pruneType(arg(0));
+            if (anyNever) return finish(unitT());
+            if (ot->kind != TypeKind::Iterator || ot->args.empty()) {
+                fail(e->loc, "chain() expects an Iterator, found " + typeToString(ot));
+            }
+            if (!unify(ot->args[0], T)) {
+                fail(e->loc, "chain() requires matching element types: expected " +
+                                 typeToString(T) + ", found " + typeToString(ot->args[0]));
+            }
+            return finish(makeIteratorType(T));
+        }
+        if (name == "rev" || name == "into_iter") {
+            needArgs(0);
+            return finish(makeIteratorType(T));
+        }
+        if (name == "collect") {
+            needArgs(0);
+            return finish(makeArrayType(T));
+        }
+        if (name == "count") {
+            needArgs(0);
+            return finish(intT());
+        }
+        if (name == "any" || name == "all") {
+            needArgs(1);
+            arg(0, makeFunctionType({T}, boolT()));
+            return finish(boolT());
+        }
+        if (name == "find") {
+            needArgs(1);
+            arg(0, makeFunctionType({T}, boolT()));
+            return finish(opt(T));
+        }
+        if (name == "fold" || name == "reduce") {
+            needArgs(2);
+            TypePtr U = freshTypeVar();
+            constrainExpected(U);
+            arg(0, U);
+            arg(1, makeFunctionType({U, T}, U));
+            if (anyNever) return finish(unitT());
+            TypePtr u = pruneType(U);
+            if (u->kind == TypeKind::TypeVar) {
+                fail(e->loc, "cannot infer the result type of iterator " + name +
+                                 "(); add a type annotation");
+            }
+            return finish(u);
+        }
+        if (name == "last") {
+            needArgs(0);
+            return finish(opt(T));
+        }
+        if (name == "nth") {
+            needArgs(1);
+            arg(0, intT());
+            return finish(opt(T));
+        }
+        fail(e->loc, "Iterator has no method '" + name + "'");
     }
 
     if (isOptionType(rt)) {

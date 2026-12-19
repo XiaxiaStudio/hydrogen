@@ -177,6 +177,7 @@ bool NativeCodegen::needsClone(const TypePtr& tIn) const {
         case TypeKind::Map:
         case TypeKind::Box:
         case TypeKind::Dyn:
+        case TypeKind::Iterator:
             return true;
         default:
             return false;
@@ -328,6 +329,8 @@ void NativeCodegen::requireConcrete(const TypePtr& tIn, const SourceLoc& loc,
         requireConcrete(t->args[0], loc, what);
     } else if (t->kind == TypeKind::Channel && !t->args.empty()) {
         requireConcrete(t->args[0], loc, what);
+    } else if (t->kind == TypeKind::Iterator && !t->args.empty()) {
+        requireConcrete(t->args[0], loc, what);
     } else if (t->kind == TypeKind::Map && t->args.size() == 2) {
         requireConcrete(t->args[0], loc, what);
         requireConcrete(t->args[1], loc, what);
@@ -377,6 +380,8 @@ std::string NativeCodegen::mangleType(const TypePtr& tIn) const {
         }
         case TypeKind::Channel:
             return "C" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::Iterator:
+            return "I" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
         case TypeKind::Dyn: {
             TraitDecl* tr = t->tdef;
             return "D" + std::to_string(tr ? tr->name.size() : 0) + "_" +
@@ -611,6 +616,43 @@ std::string NativeCodegen::ensureCloneHelper(const TypePtr& tIn) {
     helperLabels_[key] = label;
     pushWork([this, t, label]() { emitCloneHelper(t, label); });
     return label;
+}
+
+std::string NativeCodegen::iterSpecKey(const IterSpec& spec) const {
+    std::string tag;
+    switch (spec.kind) {
+        case IterSpec::Kind::Array: tag = "A"; break;
+        case IterSpec::Kind::Range: tag = "R"; break;
+        case IterSpec::Kind::String: tag = "S"; break;
+        case IterSpec::Kind::Map: tag = "M"; break;
+        case IterSpec::Kind::Filter: tag = "F"; break;
+        case IterSpec::Kind::FilterMap: tag = "FM"; break;
+        case IterSpec::Kind::Take: tag = "T"; break;
+        case IterSpec::Kind::Skip: tag = "K"; break;
+        case IterSpec::Kind::Zip: tag = "Z"; break;
+        case IterSpec::Kind::Enumerate: tag = "E"; break;
+        case IterSpec::Kind::Chain: tag = "C"; break;
+    }
+    auto m = [&](const TypePtr& t) { return t ? mangleType(t) : std::string("z"); };
+    return tag + "_" + m(spec.elem) + "_" + m(spec.inner) + "_" + m(spec.second);
+}
+
+std::string NativeCodegen::ensureIterHelper(const IterSpec& spec, bool clone) {
+    std::string key = std::string(clone ? "itc:" : "itn:") + iterSpecKey(spec);
+    auto it = helperLabels_.find(key);
+    if (it != helperLabels_.end()) return it->second;
+    std::string label = std::string(clone ? "h_itc_" : "h_itn_") + iterSpecKey(spec);
+    helperLabels_[key] = label;
+    if (clone) pushWork([this, spec, label]() { emitIterClone(spec, label); });
+    else pushWork([this, spec, label]() { emitIterNext(spec, label); });
+    return label;
+}
+
+std::pair<std::string, std::string> NativeCodegen::ensureIterHelpers(const IterSpec& spec) {
+    if (spec.elem) checkInstantiationType(spec.elem, SourceLoc{}, "iterator element");
+    if (spec.inner) checkInstantiationType(spec.inner, SourceLoc{}, "iterator element");
+    if (spec.second) checkInstantiationType(spec.second, SourceLoc{}, "iterator element");
+    return {ensureIterHelper(spec, false), ensureIterHelper(spec, true)};
 }
 
 std::string NativeCodegen::ensureEqHelper(const TypePtr& tIn) {
@@ -1135,7 +1177,7 @@ void NativeCodegen::emitToStrBits(const TypePtr& t) {
         return;
     }
     if (c->kind == TypeKind::Channel || c->kind == TypeKind::JoinHandle ||
-        c->kind == TypeKind::Range) {
+        c->kind == TypeKind::Range || c->kind == TypeKind::Iterator) {
         unsupported(SourceLoc{}, "cannot format a value of type '" + typeToString(c) + "'");
     }
     std::string l = ensureStrHelper(c);
@@ -1439,6 +1481,20 @@ void NativeCodegen::emitCloneHelper(const TypePtr& tIn, const std::string& label
         ldLocal(X1, dstSlot);
         asm_.str(X0, X1, 0);
         ldLocal(X0, dstSlot);
+        helperEpilogue(frameAt);
+        return;
+    }
+
+    if (t->kind == TypeKind::Iterator) {
+        // Iterator<T> values are heap state-machine nodes whose header stores
+        // a specialized clone function (node[8]); cloning deep-copies the
+        // node, its child iterators and any array it owns (closures are
+        // immutable and shared). Copying an iterator value therefore never
+        // shares mutable state.
+        ldLocal(X1, srcSlot);
+        asm_.ldr(X9, X1, 8);
+        asm_.mov(X0, X1);
+        asm_.blr(X9);
         helperEpilogue(frameAt);
         return;
     }
@@ -3571,6 +3627,32 @@ void NativeCodegen::evalFor(const StmtPtr& s) {
             ldLocal(X0, idxSlot);
             asm_.addi(X0, X0, 1);
             stLocal(X0, idxSlot);
+            asm_.b(head);
+            asm_.bind(end);
+            asm_.movz(X0, 0);
+        } else if (it->kind == TypeKind::Iterator) {
+            // The iterable is evaluated once into a loop-local iterator value
+            // (places are deep-cloned, fresh iterator values moved) and each
+            // iteration calls the node's next_fn. `break`/`continue` jump to
+            // the same labels as the other for forms.
+            TypePtr elemT = concrete(s->iter_type);
+            requireConcrete(elemT, s->loc, "for-loop element");
+            evalOwned(s->iter_expr, it);
+            int iterSlot = allocSlot();
+            stLocal(X0, iterSlot);
+            int varSlot = allocSlot();
+            declareLocal(s->iter_name, varSlot, elemT);
+            std::string head = newLabel("forit");
+            std::string inc = newLabel("foritinc");
+            std::string end = newLabel("endforit");
+            asm_.bind(head);
+            emitIterNextCall(iterSlot);
+            asm_.cbz(X1, end);
+            stLocal(X0, varSlot);
+            loops_.push_back({end, inc});
+            emitLoopBody(s->block);
+            loops_.pop_back();
+            asm_.bind(inc);
             asm_.b(head);
             asm_.bind(end);
             asm_.movz(X0, 0);
@@ -6819,6 +6901,15 @@ void NativeCodegen::emitStringMethod(const ExprPtr& e, const TypePtr& recvT,
         asm_.bl("h_rt_str_slice");
         return;
     }
+    if (name == "iter" || name == "into_iter") {
+        need(0);
+        int strSlot = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, strSlot);
+        int node = emitMakeStringIterNode(strSlot);
+        ldLocal(X0, node);
+        return;
+    }
     unsupported(e->loc, "String method '" + name + "' is not supported by the native backend yet");
 }
 
@@ -6953,6 +7044,59 @@ void NativeCodegen::emitMapMethod(const ExprPtr& e, const TypePtr& recvT, const 
         asm_.bind(foundL);
         emitMakeOptResult(concrete(e->type), true, valSlot);
         asm_.bind(doneL);
+        return;
+    }
+    if (name == "keys_iter" || name == "values_iter" || name == "iter" ||
+        name == "into_iter") {
+        need(0);
+        int mapSlot = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, mapSlot);
+        // Map iterators are snapshots: the runtime helpers build fresh arrays
+        // of deep-cloned keys/values, so later map mutations cannot affect an
+        // iterator that was already created.
+        auto mapArray = [&](bool keys) -> int {
+            TypePtr et = keys ? K : V;
+            std::string cl = needsClone(et) ? ensureCloneHelper(et) : "";
+            ldLocal(X0, mapSlot);
+            if (cl.empty()) asm_.movz(X1, 0);
+            else asm_.movAbs(X1, cl);
+            asm_.bl(keys ? "h_rt_map_keys" : "h_rt_map_values");
+            if (isBoolElem(et)) emitBoolArrayFromSlots();
+            int s = allocSlot();
+            stLocal(X0, s);
+            return s;
+        };
+        if (name == "keys_iter") {
+            int arrSlot = mapArray(true);
+            int node = emitMakeArrayIterNode(K, arrSlot);
+            ldLocal(X0, node);
+            return;
+        }
+        if (name == "values_iter") {
+            int arrSlot = mapArray(false);
+            int node = emitMakeArrayIterNode(V, arrSlot);
+            ldLocal(X0, node);
+            return;
+        }
+        int kArr = mapArray(true);
+        int vArr = mapArray(false);
+        int kNode = emitMakeArrayIterNode(K, kArr);
+        int vNode = emitMakeArrayIterNode(V, vArr);
+        TypePtr pairT = concrete(e->type)->args[0];
+        IterSpec spec;
+        spec.kind = IterSpec::Kind::Zip;
+        spec.elem = pairT;
+        spec.inner = K;
+        spec.second = V;
+        auto labels = ensureIterHelpers(spec);
+        int node = allocIterNode(32, labels.first, labels.second);
+        ldLocal(X1, kNode);
+        ldLocal(X2, node);
+        asm_.str(X1, X2, 16);
+        ldLocal(X1, vNode);
+        asm_.str(X1, X2, 24);
+        ldLocal(X0, node);
         return;
     }
     unsupported(e->loc, "Map method '" + name + "' is not supported by the native backend yet");
@@ -7205,6 +7349,17 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
         return;
     }
     if (e->method_kind == MethodKind::Builtin) {
+        if (rt->kind == TypeKind::Iterator) {
+            emitIteratorMethod(e, rt, name);
+            return;
+        }
+        if (rt->kind == TypeKind::Range) {
+            if (name == "iter" || name == "into_iter") {
+                emitRangeIter(e);
+                return;
+            }
+            unsupported(e->loc, "Range has no method '" + name + "'");
+        }
         if (rt->kind == TypeKind::Box) {
             TypePtr elem = rt->args.empty() ? nullptr : concrete(rt->args[0]);
             if (!elem) unsupported(e->loc, "internal error: Box without a payload type");
@@ -7486,6 +7641,910 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
 // ---------------------------------------------------------------------------
 // Builtin methods: Array
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Iterator protocol (`Iterator<T>`, adapters, consumers)
+// ---------------------------------------------------------------------------
+//
+// An iterator value is a pointer to a heap-allocated state-machine node:
+//
+//   node[0]  next_fn(node = x0)  -> x0 = element bits, x1 = has_value (0/1)
+//   node[8]  clone_fn(node = x0) -> x0 = deep copy of the node
+//   node[16..] kind-specific state (child iterator nodes, closures, array
+//              pointers, counters); every field is an 8-byte H value slot, so
+//              Float elements travel as raw IEEE-754 bit patterns.
+//
+// `next_fn` returns an owned element value: leaf iterators (array/map/string)
+// clone aggregates out of the state they keep, and adapters pass that value
+// along or move it into the IterPair/Indexed struct they build. `clone_fn`
+// deep-copies child iterators and owned arrays; captured closures are
+// immutable and copied as pointers. Every node is therefore an independent
+// value, which is what makes copying an iterator follow H value semantics.
+
+void NativeCodegen::emitIterNext(const IterSpec& spec, const std::string& label) {
+    asm_.bind(label);
+    size_t frameAt = helperPrologue();
+    int nodeSlot = allocSlot();
+    stLocal(X0, nodeSlot);
+    std::string noneL = newLabel("itn_none");
+    std::string doneL = newLabel("itn_done");
+    auto callNode = [&](int ptrSlot) {
+        ldLocal(X0, ptrSlot);
+        asm_.ldr(X9, X0, 0);
+        asm_.blr(X9);
+    };
+    auto nodeField = [&](int off) -> int {
+        int s = allocSlot();
+        ldLocal(X1, nodeSlot);
+        asm_.ldr(X0, X1, static_cast<uint32_t>(off));
+        stLocal(X0, s);
+        return s;
+    };
+    auto finishYield = [&]() {
+        asm_.movz(X1, 1);
+        asm_.b(doneL);
+    };
+    switch (spec.kind) {
+        case IterSpec::Kind::Array: {
+            int arrSlot = nodeField(16);
+            int idxSlot = nodeField(24);
+            ldLocal(X1, idxSlot);
+            ldLocal(X2, arrSlot);
+            asm_.ldr(X2, X2, 0);
+            asm_.cmp(X1, X2);
+            asm_.bcond(GE, noneL);
+            ldLocal(X0, arrSlot);
+            ldLocal(X1, idxSlot);
+            emitLoadElem(X0, X1, X2, spec.inner);
+            ldLocal(X1, idxSlot);
+            asm_.addi(X1, X1, 1);
+            ldLocal(X3, nodeSlot);
+            asm_.str(X1, X3, 24);
+            asm_.mov(X0, X2);
+            if (spec.inner && needsClone(spec.inner)) emitCloneValue(spec.inner);
+            finishYield();
+            break;
+        }
+        case IterSpec::Kind::Range: {
+            int curSlot = nodeField(16);
+            int endSlot = nodeField(24);
+            int incSlot = nodeField(32);
+            {
+                int doneSlot = nodeField(40);
+                ldLocal(X0, doneSlot);
+                asm_.cbnz(X0, noneL);
+            }
+            std::string checkL = newLabel("itn_range_check");
+            std::string yieldL = newLabel("itn_range_yield");
+            ldLocal(X4, incSlot);
+            asm_.cbz(X4, checkL);
+            ldLocal(X2, curSlot);
+            ldLocal(X3, endSlot);
+            asm_.cmp(X2, X3);
+            asm_.bcond(GT, noneL);
+            asm_.b(yieldL);
+            asm_.bind(checkL);
+            ldLocal(X2, curSlot);
+            ldLocal(X3, endSlot);
+            asm_.cmp(X2, X3);
+            asm_.bcond(GE, noneL);
+            asm_.bind(yieldL);
+            ldLocal(X2, curSlot);
+            ldLocal(X3, endSlot);
+            ldLocal(X4, incSlot);
+            asm_.addi(X5, X2, 1);
+            ldLocal(X6, nodeSlot);
+            asm_.str(X5, X6, 16);
+            std::string skipDone = newLabel("itn_range_skip_done");
+            asm_.cbz(X4, skipDone);
+            asm_.cmp(X2, X3);
+            asm_.bcond(NE, skipDone);
+            // Inclusive range reached end (possibly INT64_MAX): stop here so
+            // the counter can never wrap around into a non-empty range.
+            asm_.movImm(X5, 1);
+            asm_.str(X5, X6, 40);
+            asm_.bind(skipDone);
+            asm_.mov(X0, X2);
+            finishYield();
+            break;
+        }
+        case IterSpec::Kind::String: {
+            int strSlot = nodeField(16);
+            int lenSlot = nodeField(24);
+            int idxSlot = nodeField(32);
+            ldLocal(X2, idxSlot);
+            ldLocal(X3, lenSlot);
+            asm_.cmp(X2, X3);
+            asm_.bcond(GE, noneL);
+            ldLocal(X1, strSlot);
+            asm_.add(X1, X1, X2);
+            asm_.ldrb(X2, X1, 0);
+            int byteSlot = allocSlot();
+            stLocal(X2, byteSlot);
+            ldLocal(X1, nodeSlot);
+            asm_.ldr(X2, X1, 32);
+            asm_.addi(X2, X2, 1);
+            asm_.str(X2, X1, 32);
+            asm_.movImm(X0, 9);
+            asm_.bl("h_rt_alloc");
+            asm_.movImm(X1, 1);
+            asm_.str(X1, X0, 0);
+            ldLocal(X2, byteSlot);
+            asm_.strb(X2, X0, 8);
+            asm_.addi(X0, X0, 8);
+            finishYield();
+            break;
+        }
+        case IterSpec::Kind::Map: {
+            int childSlot = nodeField(16);
+            int clSlot = nodeField(24);
+            callNode(childSlot);
+            asm_.cbz(X1, noneL);
+            int argSlot = allocSlot();
+            stLocal(X0, argSlot);
+            emitClosureCallSlot(clSlot, {spec.inner}, {argSlot});
+            if (isFloatT(spec.elem)) asm_.fmovXD(X0, D0);
+            finishYield();
+            break;
+        }
+        case IterSpec::Kind::Filter: {
+            int childSlot = nodeField(16);
+            int clSlot = nodeField(24);
+            int argSlot = allocSlot();
+            std::string loop = newLabel("itn_filt_loop");
+            std::string found = newLabel("itn_filt_found");
+            asm_.bind(loop);
+            callNode(childSlot);
+            asm_.cbz(X1, noneL);
+            stLocal(X0, argSlot);
+            emitClosureCallSlot(clSlot, {spec.elem}, {argSlot});
+            asm_.cbnz(X0, found);
+            asm_.b(loop);
+            asm_.bind(found);
+            ldLocal(X0, argSlot);
+            finishYield();
+            break;
+        }
+        case IterSpec::Kind::FilterMap: {
+            int childSlot = nodeField(16);
+            int clSlot = nodeField(24);
+            int argSlot = allocSlot();
+            std::string loop = newLabel("itn_fmap_loop");
+            asm_.bind(loop);
+            callNode(childSlot);
+            asm_.cbz(X1, noneL);
+            stLocal(X0, argSlot);
+            emitClosureCallSlot(clSlot, {spec.inner}, {argSlot});
+            // Option<U>: tag 0 = Some(payload), tag 1 = None.
+            asm_.ldr(X1, X0, 0);
+            asm_.cbnz(X1, loop);
+            asm_.ldr(X2, X0, 8);
+            asm_.mov(X0, X2);
+            finishYield();
+            break;
+        }
+        case IterSpec::Kind::Take: {
+            int childSlot = nodeField(16);
+            int remSlot = nodeField(24);
+            ldLocal(X2, remSlot);
+            asm_.cmpi(X2, 0);
+            asm_.bcond(LE, noneL);
+            callNode(childSlot);
+            std::string exhausted = newLabel("itn_take_done");
+            asm_.cbz(X1, exhausted);
+            ldLocal(X2, remSlot);
+            asm_.subi(X2, X2, 1);
+            ldLocal(X3, nodeSlot);
+            asm_.str(X2, X3, 24);
+            finishYield();
+            asm_.bind(exhausted);
+            ldLocal(X2, nodeSlot);
+            asm_.movz(X3, 0);
+            asm_.str(X3, X2, 24);
+            asm_.movz(X0, 0);
+            asm_.movz(X1, 0);
+            asm_.b(doneL);
+            break;
+        }
+        case IterSpec::Kind::Skip: {
+            int childSlot = nodeField(16);
+            int remSlot = nodeField(24);
+            std::string loop = newLabel("itn_skip_loop");
+            std::string takeL = newLabel("itn_skip_take");
+            std::string childDone = newLabel("itn_skip_done");
+            asm_.bind(loop);
+            ldLocal(X2, remSlot);
+            asm_.cmpi(X2, 0);
+            asm_.bcond(LE, takeL);
+            callNode(childSlot);
+            asm_.cbz(X1, childDone);
+            ldLocal(X2, remSlot);
+            asm_.subi(X2, X2, 1);
+            stLocal(X2, remSlot);
+            ldLocal(X3, nodeSlot);
+            asm_.str(X2, X3, 24);
+            asm_.b(loop);
+            asm_.bind(childDone);
+            ldLocal(X3, nodeSlot);
+            asm_.movz(X2, 0);
+            asm_.str(X2, X3, 24);
+            asm_.movz(X0, 0);
+            asm_.movz(X1, 0);
+            asm_.b(doneL);
+            asm_.bind(takeL);
+            callNode(childSlot);
+            asm_.cbz(X1, noneL);
+            finishYield();
+            break;
+        }
+        case IterSpec::Kind::Zip: {
+            int leftSlot = nodeField(16);
+            int rightSlot = nodeField(24);
+            callNode(leftSlot);
+            asm_.cbz(X1, noneL);
+            int leftVal = allocSlot();
+            stLocal(X0, leftVal);
+            callNode(rightSlot);
+            asm_.cbz(X1, noneL);
+            int rightVal = allocSlot();
+            stLocal(X0, rightVal);
+            int pairSlot = allocSlot();
+            asm_.movImm(X0, 16);
+            asm_.bl("h_rt_alloc");
+            stLocal(X0, pairSlot);
+            ldLocal(X1, leftVal);
+            asm_.str(X1, X0, 0);
+            ldLocal(X1, rightVal);
+            asm_.str(X1, X0, 8);
+            ldLocal(X0, pairSlot);
+            finishYield();
+            break;
+        }
+        case IterSpec::Kind::Enumerate: {
+            int childSlot = nodeField(16);
+            callNode(childSlot);
+            asm_.cbz(X1, noneL);
+            int valSlot = allocSlot();
+            stLocal(X0, valSlot);
+            int pairSlot = allocSlot();
+            asm_.movImm(X0, 16);
+            asm_.bl("h_rt_alloc");
+            stLocal(X0, pairSlot);
+            ldLocal(X1, nodeSlot);
+            asm_.ldr(X2, X1, 24);  // current index
+            ldLocal(X0, pairSlot);
+            asm_.str(X2, X0, 0);
+            ldLocal(X2, valSlot);
+            asm_.str(X2, X0, 8);
+            ldLocal(X1, nodeSlot);
+            asm_.ldr(X2, X1, 24);
+            asm_.addi(X2, X2, 1);
+            asm_.str(X2, X1, 24);
+            ldLocal(X0, pairSlot);
+            finishYield();
+            break;
+        }
+        case IterSpec::Kind::Chain: {
+            int firstSlot = nodeField(16);
+            int secondSlot = nodeField(24);
+            int stateSlot = nodeField(32);
+            std::string secondL = newLabel("itn_chain_second");
+            std::string hasL = newLabel("itn_chain_has");
+            ldLocal(X2, stateSlot);
+            asm_.cbnz(X2, secondL);
+            callNode(firstSlot);
+            asm_.cbnz(X1, hasL);
+            ldLocal(X3, nodeSlot);
+            asm_.movImm(X4, 1);
+            asm_.str(X4, X3, 32);
+            asm_.bind(secondL);
+            callNode(secondSlot);
+            asm_.cbz(X1, noneL);
+            asm_.bind(hasL);
+            finishYield();
+            break;
+        }
+    }
+    asm_.bind(noneL);
+    asm_.movz(X0, 0);
+    asm_.movz(X1, 0);
+    asm_.bind(doneL);
+    helperEpilogue(frameAt);
+}
+
+void NativeCodegen::emitIterClone(const IterSpec& spec, const std::string& label) {
+    asm_.bind(label);
+    size_t frameAt = helperPrologue();
+    int srcSlot = allocSlot();
+    stLocal(X0, srcSlot);
+    size_t size = 32;
+    if (spec.kind == IterSpec::Kind::Range) size = 48;
+    else if (spec.kind == IterSpec::Kind::String || spec.kind == IterSpec::Kind::Chain) size = 40;
+    int dstSlot = allocSlot();
+    asm_.movImm(X0, size);
+    asm_.bl("h_rt_alloc");
+    stLocal(X0, dstSlot);
+    // Copy the header (next_fn / clone_fn pointers).
+    ldLocal(X1, srcSlot);
+    asm_.ldr(X0, X1, 0);
+    ldLocal(X2, dstSlot);
+    asm_.str(X0, X2, 0);
+    ldLocal(X1, srcSlot);
+    asm_.ldr(X0, X1, 8);
+    ldLocal(X2, dstSlot);
+    asm_.str(X0, X2, 8);
+    auto copyWords = [&](int fromOff, int count) {
+        for (int i = 0; i < count; ++i) {
+            ldLocal(X1, srcSlot);
+            asm_.ldr(X0, X1, static_cast<uint32_t>(fromOff + i * 8));
+            ldLocal(X2, dstSlot);
+            asm_.str(X0, X2, static_cast<uint32_t>(fromOff + i * 8));
+        }
+    };
+    auto cloneChildAt = [&](int off) {
+        ldLocal(X1, srcSlot);
+        asm_.ldr(X0, X1, static_cast<uint32_t>(off));
+        asm_.ldr(X9, X0, 8);
+        asm_.blr(X9);
+        ldLocal(X2, dstSlot);
+        asm_.str(X0, X2, static_cast<uint32_t>(off));
+    };
+    switch (spec.kind) {
+        case IterSpec::Kind::Array: {
+            ldLocal(X1, srcSlot);
+            asm_.ldr(X0, X1, 16);
+            emitCloneValue(makeArrayType(spec.inner));
+            ldLocal(X2, dstSlot);
+            asm_.str(X0, X2, 16);
+            copyWords(24, 1);
+            break;
+        }
+        case IterSpec::Kind::Range:
+            copyWords(16, 4);
+            break;
+        case IterSpec::Kind::String:
+            copyWords(16, 3);
+            break;
+        case IterSpec::Kind::Map:
+        case IterSpec::Kind::Filter:
+        case IterSpec::Kind::FilterMap:
+            cloneChildAt(16);
+            copyWords(24, 1);
+            break;
+        case IterSpec::Kind::Take:
+        case IterSpec::Kind::Skip:
+            cloneChildAt(16);
+            copyWords(24, 1);
+            break;
+        case IterSpec::Kind::Zip:
+            cloneChildAt(16);
+            cloneChildAt(24);
+            break;
+        case IterSpec::Kind::Enumerate:
+            cloneChildAt(16);
+            copyWords(24, 1);
+            break;
+        case IterSpec::Kind::Chain:
+            cloneChildAt(16);
+            cloneChildAt(24);
+            copyWords(32, 1);
+            break;
+    }
+    ldLocal(X0, dstSlot);
+    helperEpilogue(frameAt);
+}
+
+int NativeCodegen::allocIterNode(size_t bytes, const std::string& nextLabel,
+                                 const std::string& cloneLabel) {
+    asm_.movImm(X0, bytes);
+    asm_.bl("h_rt_alloc");
+    int slot = allocSlot();
+    stLocal(X0, slot);
+    asm_.movAbs(X1, nextLabel);
+    asm_.str(X1, X0, 0);
+    asm_.movAbs(X1, cloneLabel);
+    asm_.str(X1, X0, 8);
+    return slot;
+}
+
+int NativeCodegen::emitMakeArrayIterNode(const TypePtr& elemT, int arrSlot) {
+    IterSpec spec;
+    spec.kind = IterSpec::Kind::Array;
+    spec.elem = elemT;
+    spec.inner = elemT;
+    auto labels = ensureIterHelpers(spec);
+    int node = allocIterNode(32, labels.first, labels.second);
+    ldLocal(X1, arrSlot);
+    ldLocal(X2, node);
+    asm_.str(X1, X2, 16);
+    asm_.movz(X1, 0);
+    asm_.str(X1, X2, 24);
+    return node;
+}
+
+int NativeCodegen::emitMakeStringIterNode(int strSlot) {
+    IterSpec spec;
+    spec.kind = IterSpec::Kind::String;
+    spec.elem = makePrimType(TypeKind::String);
+    spec.inner = spec.elem;
+    auto labels = ensureIterHelpers(spec);
+    int node = allocIterNode(40, labels.first, labels.second);
+    ldLocal(X1, strSlot);
+    ldLocal(X2, node);
+    asm_.str(X1, X2, 16);
+    ldLocal(X0, strSlot);
+    asm_.ldur(X1, X0, -8);  // String length header sits at [ptr - 8]
+    asm_.str(X1, X2, 24);
+    asm_.movz(X1, 0);
+    asm_.str(X1, X2, 32);
+    return node;
+}
+
+void NativeCodegen::emitIterNextCall(int nodeSlot) {
+    ldLocal(X0, nodeSlot);
+    asm_.ldr(X9, X0, 0);
+    asm_.blr(X9);
+}
+
+void NativeCodegen::emitOptionFromSlots(const TypePtr& optT, int hasSlot, int valSlot) {
+    (void)optT;
+    asm_.movImm(X0, 16);
+    asm_.bl("h_rt_alloc");
+    int optSlot = allocSlot();
+    stLocal(X0, optSlot);
+    ldLocal(X2, hasSlot);
+    asm_.cmpi(X2, 0);
+    asm_.cset(X2, EQ);  // tag 1 = None, tag 0 = Some
+    ldLocal(X3, optSlot);
+    asm_.str(X2, X3, 0);
+    ldLocal(X2, valSlot);
+    asm_.str(X2, X3, 8);
+    ldLocal(X0, optSlot);
+}
+
+int NativeCodegen::emitIterCollectToArraySlot(int nodeSlot, const TypePtr& elemT) {
+    int arrSlot = allocSlot();
+    asm_.movz(X0, 0);
+    emitArrayNew(elemT);
+    stLocal(X0, arrSlot);
+    std::string loop = newLabel("it_collect_loop");
+    std::string done = newLabel("it_collect_done");
+    asm_.bind(loop);
+    emitIterNextCall(nodeSlot);
+    asm_.cbz(X1, done);
+    asm_.mov(X1, X0);
+    ldLocal(X0, arrSlot);
+    emitArrayPush(elemT);
+    stLocal(X0, arrSlot);
+    asm_.b(loop);
+    asm_.bind(done);
+    return arrSlot;
+}
+
+void NativeCodegen::emitReverseArraySlot(int arrSlot, const TypePtr& elemT) {
+    int iSlot = allocSlot();
+    int jSlot = allocSlot();
+    int tmpSlot = allocSlot();
+    asm_.movz(X0, 0);
+    stLocal(X0, iSlot);
+    ldLocal(X1, arrSlot);
+    asm_.ldr(X0, X1, 0);
+    asm_.subi(X0, X0, 1);
+    stLocal(X0, jSlot);
+    std::string loop = newLabel("it_rev_loop");
+    std::string done = newLabel("it_rev_done");
+    asm_.bind(loop);
+    ldLocal(X1, iSlot);
+    ldLocal(X2, jSlot);
+    asm_.cmp(X1, X2);
+    asm_.bcond(GE, done);
+    ldLocal(X0, arrSlot);
+    ldLocal(X1, iSlot);
+    emitLoadElem(X0, X1, X2, elemT);
+    stLocal(X2, tmpSlot);
+    ldLocal(X0, arrSlot);
+    ldLocal(X1, jSlot);
+    emitLoadElem(X0, X1, X2, elemT);
+    ldLocal(X3, arrSlot);
+    ldLocal(X4, iSlot);
+    emitStoreElem(X3, X4, X2, elemT);
+    ldLocal(X3, arrSlot);
+    ldLocal(X4, jSlot);
+    ldLocal(X2, tmpSlot);
+    emitStoreElem(X3, X4, X2, elemT);
+    ldLocal(X1, iSlot);
+    asm_.addi(X1, X1, 1);
+    stLocal(X1, iSlot);
+    ldLocal(X1, jSlot);
+    asm_.subi(X1, X1, 1);
+    stLocal(X1, jSlot);
+    asm_.b(loop);
+    asm_.bind(done);
+}
+
+void NativeCodegen::emitRangeIter(const ExprPtr& e) {
+    // `(lo..hi).iter()` / `(lo..=hi).iter()`: the Range expression itself is
+    // never a first-class value; its bounds are evaluated left-to-right and
+    // stored in a fresh RangeIter node.
+    ExprPtr r = e->a;
+    int startSlot = allocSlot();
+    evalExpr(r->a);
+    stLocal(X0, startSlot);
+    int endSlot = allocSlot();
+    evalExpr(r->b);
+    stLocal(X0, endSlot);
+    IterSpec spec;
+    spec.kind = IterSpec::Kind::Range;
+    spec.elem = makePrimType(TypeKind::Int);
+    spec.inner = spec.elem;
+    auto labels = ensureIterHelpers(spec);
+    int node = allocIterNode(48, labels.first, labels.second);
+    ldLocal(X1, startSlot);
+    ldLocal(X2, node);
+    asm_.str(X1, X2, 16);
+    ldLocal(X1, endSlot);
+    asm_.str(X1, X2, 24);
+    asm_.movImm(X1, r->inclusive ? 1 : 0);
+    asm_.str(X1, X2, 32);
+    asm_.movz(X1, 0);
+    asm_.str(X1, X2, 40);
+    ldLocal(X0, node);
+}
+
+void NativeCodegen::emitIteratorMethod(const ExprPtr& e, const TypePtr& recvT,
+                                       const std::string& name) {
+    TypePtr T = recvT->args.empty() ? nullptr : concrete(recvT->args[0]);
+    if (!T) unsupported(e->loc, "internal error: iterator without an element type");
+    requireConcrete(T, e->loc, "iterator element");
+    auto need = [&](size_t n) {
+        if (e->args.size() != n) {
+            unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                    " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    // Snapshot/move the receiver: places are deep-cloned (value semantics),
+    // fresh iterator values (calls, `next`, adapters) are moved.
+    auto evalRecvOwned = [&]() -> int {
+        int s = allocSlot();
+        evalOwned(e->a, recvT);
+        stLocal(X0, s);
+        return s;
+    };
+    auto evalClosureArg = [&](size_t i) -> int {
+        int s = allocSlot();
+        evalExpr(e->args[i]);
+        stLocal(X0, s);
+        return s;
+    };
+    auto makeNode = [&](const IterSpec& spec, size_t bytes) -> int {
+        auto labels = ensureIterHelpers(spec);
+        return allocIterNode(bytes, labels.first, labels.second);
+    };
+    auto storeNodeField = [&](int nodeSlot, int off, int srcSlot) {
+        ldLocal(X1, srcSlot);
+        ldLocal(X2, nodeSlot);
+        asm_.str(X1, X2, static_cast<uint32_t>(off));
+    };
+
+    if (name == "next") {
+        need(0);
+        // `next` advances the receiver in place; sema requires a mutable place.
+        int nodeSlot = allocSlot();
+        evalExpr(e->a);
+        stLocal(X0, nodeSlot);
+        emitIterNextCall(nodeSlot);
+        int valSlot = allocSlot();
+        int hasSlot = allocSlot();
+        stLocal(X0, valSlot);
+        stLocal(X1, hasSlot);
+        emitOptionFromSlots(concrete(e->type), hasSlot, valSlot);
+        return;
+    }
+    if (name == "into_iter") {
+        need(0);
+        evalOwned(e->a, recvT);
+        return;
+    }
+    if (name == "collect") {
+        need(0);
+        int nodeSlot = evalRecvOwned();
+        int arrSlot = emitIterCollectToArraySlot(nodeSlot, T);
+        ldLocal(X0, arrSlot);
+        return;
+    }
+    if (name == "count") {
+        need(0);
+        int nodeSlot = evalRecvOwned();
+        int countSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, countSlot);
+        std::string loop = newLabel("it_count_loop");
+        std::string done = newLabel("it_count_done");
+        asm_.bind(loop);
+        emitIterNextCall(nodeSlot);
+        asm_.cbz(X1, done);
+        ldLocal(X0, countSlot);
+        asm_.addi(X0, X0, 1);
+        stLocal(X0, countSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, countSlot);
+        return;
+    }
+    if (name == "any" || name == "all") {
+        need(1);
+        int nodeSlot = evalRecvOwned();
+        int clSlot = evalClosureArg(0);
+        int valSlot = allocSlot();
+        std::string loop = newLabel("it_any_loop");
+        std::string verdict = newLabel("it_any_verdict");
+        std::string exhausted = newLabel("it_any_done");
+        std::string done = newLabel("it_any_out");
+        asm_.bind(loop);
+        emitIterNextCall(nodeSlot);
+        asm_.cbz(X1, exhausted);
+        stLocal(X0, valSlot);
+        emitClosureCallSlot(clSlot, {T}, {valSlot});
+        if (name == "any") asm_.cbnz(X0, verdict);
+        else asm_.cbz(X0, verdict);
+        asm_.b(loop);
+        asm_.bind(verdict);
+        asm_.movz(X0, name == "any" ? 1 : 0);
+        asm_.b(done);
+        asm_.bind(exhausted);
+        asm_.movz(X0, name == "any" ? 0 : 1);
+        asm_.bind(done);
+        return;
+    }
+    if (name == "find") {
+        need(1);
+        int nodeSlot = evalRecvOwned();
+        int clSlot = evalClosureArg(0);
+        int valSlot = allocSlot();
+        std::string loop = newLabel("it_find_loop");
+        std::string found = newLabel("it_find_found");
+        std::string notFound = newLabel("it_find_none");
+        std::string done = newLabel("it_find_done");
+        asm_.bind(loop);
+        emitIterNextCall(nodeSlot);
+        asm_.cbz(X1, notFound);
+        stLocal(X0, valSlot);
+        emitClosureCallSlot(clSlot, {T}, {valSlot});
+        asm_.cbnz(X0, found);
+        asm_.b(loop);
+        asm_.bind(found);
+        emitMakeOptResult(concrete(e->type), true, valSlot);
+        asm_.b(done);
+        asm_.bind(notFound);
+        emitMakeOptResult(concrete(e->type), false, -1);
+        asm_.bind(done);
+        return;
+    }
+    if (name == "last") {
+        need(0);
+        int nodeSlot = evalRecvOwned();
+        int lastSlot = allocSlot();
+        int hasSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, lastSlot);
+        stLocal(X0, hasSlot);
+        std::string loop = newLabel("it_last_loop");
+        std::string done = newLabel("it_last_done");
+        asm_.bind(loop);
+        emitIterNextCall(nodeSlot);
+        asm_.cbz(X1, done);
+        stLocal(X0, lastSlot);
+        asm_.movImm(X0, 1);
+        stLocal(X0, hasSlot);
+        asm_.b(loop);
+        asm_.bind(done);
+        emitOptionFromSlots(concrete(e->type), hasSlot, lastSlot);
+        return;
+    }
+    if (name == "nth") {
+        need(1);
+        int nodeSlot = evalRecvOwned();
+        int nSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, nSlot);
+        std::string noneL = newLabel("it_nth_none");
+        std::string loop = newLabel("it_nth_loop");
+        std::string finalL = newLabel("it_nth_final");
+        std::string doneL = newLabel("it_nth_done");
+        ldLocal(X1, nSlot);
+        asm_.cmpi(X1, 0);
+        asm_.bcond(LT, noneL);
+        int iSlot = allocSlot();
+        asm_.movz(X0, 0);
+        stLocal(X0, iSlot);
+        asm_.bind(loop);
+        ldLocal(X1, iSlot);
+        ldLocal(X2, nSlot);
+        asm_.cmp(X1, X2);
+        asm_.bcond(GE, finalL);
+        emitIterNextCall(nodeSlot);
+        asm_.cbz(X1, noneL);
+        ldLocal(X1, iSlot);
+        asm_.addi(X1, X1, 1);
+        stLocal(X1, iSlot);
+        asm_.b(loop);
+        asm_.bind(finalL);
+        emitIterNextCall(nodeSlot);
+        asm_.cbz(X1, noneL);
+        int valSlot = allocSlot();
+        stLocal(X0, valSlot);
+        emitMakeOptResult(concrete(e->type), true, valSlot);
+        asm_.b(doneL);
+        asm_.bind(noneL);
+        emitMakeOptResult(concrete(e->type), false, -1);
+        asm_.bind(doneL);
+        return;
+    }
+    if (name == "fold" || name == "reduce") {
+        need(2);
+        TypePtr U = concrete(e->type);
+        int nodeSlot = evalRecvOwned();
+        int accSlot = allocSlot();
+        evalOwned(e->args[0], U);
+        if (isFloatT(U)) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, accSlot);
+        } else {
+            stLocal(X0, accSlot);
+        }
+        int clSlot = evalClosureArg(1);
+        int valSlot = allocSlot();
+        std::string loop = newLabel("it_fold_loop");
+        std::string done = newLabel("it_fold_done");
+        asm_.bind(loop);
+        emitIterNextCall(nodeSlot);
+        asm_.cbz(X1, done);
+        stLocal(X0, valSlot);
+        emitClosureCallSlot(clSlot, {U, T}, {accSlot, valSlot});
+        if (isFloatT(U)) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, accSlot);
+        } else {
+            stLocal(X0, accSlot);
+        }
+        asm_.b(loop);
+        asm_.bind(done);
+        ldLocal(X0, accSlot);
+        if (isFloatT(U)) asm_.fmovDX(D0, X0);
+        return;
+    }
+    if (name == "map") {
+        need(1);
+        int nodeSlot = evalRecvOwned();
+        int clSlot = evalClosureArg(0);
+        TypePtr U = concrete(e->type)->args[0];
+        requireConcrete(U, e->loc, "iterator map result");
+        IterSpec spec;
+        spec.kind = IterSpec::Kind::Map;
+        spec.elem = U;
+        spec.inner = T;
+        int node = makeNode(spec, 32);
+        storeNodeField(node, 16, nodeSlot);
+        storeNodeField(node, 24, clSlot);
+        ldLocal(X0, node);
+        return;
+    }
+    if (name == "filter") {
+        need(1);
+        int nodeSlot = evalRecvOwned();
+        int clSlot = evalClosureArg(0);
+        IterSpec spec;
+        spec.kind = IterSpec::Kind::Filter;
+        spec.elem = T;
+        spec.inner = T;
+        int node = makeNode(spec, 32);
+        storeNodeField(node, 16, nodeSlot);
+        storeNodeField(node, 24, clSlot);
+        ldLocal(X0, node);
+        return;
+    }
+    if (name == "filter_map") {
+        need(1);
+        int nodeSlot = evalRecvOwned();
+        int clSlot = evalClosureArg(0);
+        TypePtr U = concrete(e->type)->args[0];
+        requireConcrete(U, e->loc, "iterator filter_map result");
+        IterSpec spec;
+        spec.kind = IterSpec::Kind::FilterMap;
+        spec.elem = U;
+        spec.inner = T;
+        int node = makeNode(spec, 32);
+        storeNodeField(node, 16, nodeSlot);
+        storeNodeField(node, 24, clSlot);
+        ldLocal(X0, node);
+        return;
+    }
+    if (name == "take" || name == "skip") {
+        need(1);
+        int nodeSlot = evalRecvOwned();
+        int nSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, nSlot);
+        IterSpec spec;
+        spec.kind = name == "take" ? IterSpec::Kind::Take : IterSpec::Kind::Skip;
+        spec.elem = T;
+        spec.inner = T;
+        int node = makeNode(spec, 32);
+        storeNodeField(node, 16, nodeSlot);
+        storeNodeField(node, 24, nSlot);
+        ldLocal(X0, node);
+        return;
+    }
+    if (name == "zip") {
+        need(1);
+        int leftSlot = evalRecvOwned();
+        TypePtr otherT = concrete(e->args[0]->type);
+        int rightSlot = allocSlot();
+        evalOwned(e->args[0], otherT);
+        stLocal(X0, rightSlot);
+        TypePtr B = otherT->args.empty() ? nullptr : concrete(otherT->args[0]);
+        if (!B) unsupported(e->loc, "internal error: zip argument is not an iterator");
+        TypePtr pairT = concrete(e->type)->args[0];
+        IterSpec spec;
+        spec.kind = IterSpec::Kind::Zip;
+        spec.elem = pairT;
+        spec.inner = T;
+        spec.second = B;
+        int node = makeNode(spec, 32);
+        storeNodeField(node, 16, leftSlot);
+        storeNodeField(node, 24, rightSlot);
+        ldLocal(X0, node);
+        return;
+    }
+    if (name == "enumerate") {
+        need(0);
+        int childSlot = evalRecvOwned();
+        TypePtr elemT = concrete(e->type)->args[0];
+        IterSpec spec;
+        spec.kind = IterSpec::Kind::Enumerate;
+        spec.elem = elemT;
+        spec.inner = T;
+        int node = makeNode(spec, 32);
+        storeNodeField(node, 16, childSlot);
+        ldLocal(X1, node);
+        asm_.movz(X2, 0);
+        asm_.str(X2, X1, 24);
+        ldLocal(X0, node);
+        return;
+    }
+    if (name == "chain") {
+        need(1);
+        int firstSlot = evalRecvOwned();
+        TypePtr otherT = concrete(e->args[0]->type);
+        int secondSlot = allocSlot();
+        evalOwned(e->args[0], otherT);
+        stLocal(X0, secondSlot);
+        IterSpec spec;
+        spec.kind = IterSpec::Kind::Chain;
+        spec.elem = T;
+        spec.inner = T;
+        int node = makeNode(spec, 40);
+        storeNodeField(node, 16, firstSlot);
+        storeNodeField(node, 24, secondSlot);
+        ldLocal(X1, node);
+        asm_.movz(X2, 0);
+        asm_.str(X2, X1, 32);
+        ldLocal(X0, node);
+        return;
+    }
+    if (name == "rev") {
+        need(0);
+        // `rev()` materializes the (finite) iterator into a fresh array and
+        // returns an array iterator over the reversed elements.
+        int nodeSlot = evalRecvOwned();
+        int arrSlot = emitIterCollectToArraySlot(nodeSlot, T);
+        emitReverseArraySlot(arrSlot, T);
+        int node = emitMakeArrayIterNode(T, arrSlot);
+        ldLocal(X0, node);
+        return;
+    }
+    unsupported(e->loc, "Iterator method '" + name + "' is not supported by the native backend yet");
+}
 
 void NativeCodegen::emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& recvT,
                                              const std::string& name) {
@@ -8299,6 +9358,15 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         asm_.b(loop);
         asm_.bind(done);
         ldLocal(X0, accSlot);
+        return;
+    }
+    if (name == "iter" || name == "into_iter") {
+        need(0);
+        int arrSlot = allocSlot();
+        evalOwned(e->a, recvT);  // snapshot the array (value semantics)
+        stLocal(X0, arrSlot);
+        int node = emitMakeArrayIterNode(T, arrSlot);
+        ldLocal(X0, node);
         return;
     }
     if (name == "map" || name == "filter" || name == "reduce" || name == "any" ||

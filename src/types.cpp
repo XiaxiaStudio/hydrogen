@@ -103,6 +103,13 @@ TypePtr makeChannelType(const TypePtr& elem) {
 
 TypePtr makeJoinHandleType() { return primSingleton(TypeKind::JoinHandle); }
 
+TypePtr makeIteratorType(const TypePtr& elem) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::Iterator;
+    t->args = {elem};
+    return t;
+}
+
 TypePtr makeDynType(TraitDecl* trait) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Dyn;
@@ -126,7 +133,7 @@ bool containsUnboundTypeVar(const TypePtr& tIn) {
     if (!t) return false;
     if (t->kind == TypeKind::TypeVar) return true;
     if (t->kind == TypeKind::Array || t->kind == TypeKind::Box || t->kind == TypeKind::Map ||
-        t->kind == TypeKind::Channel ||
+        t->kind == TypeKind::Channel || t->kind == TypeKind::Iterator ||
         t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
         for (auto& a : t->args) if (containsUnboundTypeVar(a)) return true;
     }
@@ -142,7 +149,7 @@ bool typeHasTypeParam(const TypePtr& tIn) {
     if (!t) return false;
     if (t->kind == TypeKind::TypeParam) return true;
     if (t->kind == TypeKind::Array || t->kind == TypeKind::Box || t->kind == TypeKind::Map ||
-        t->kind == TypeKind::Channel ||
+        t->kind == TypeKind::Channel || t->kind == TypeKind::Iterator ||
         t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
         for (auto& a : t->args) if (typeHasTypeParam(a)) return true;
     }
@@ -179,6 +186,7 @@ std::string typeToString(const TypePtr& tIn) {
         case TypeKind::Json: return "Json";
         case TypeKind::Dyn: return "dyn " + (t->tdef ? t->tdef->name : std::string("<trait>"));
         case TypeKind::Channel: return "Channel" + typeArgsToString(t->args);
+        case TypeKind::Iterator: return "Iterator" + typeArgsToString(t->args);
         case TypeKind::Array: return "Array" + typeArgsToString(t->args);
         case TypeKind::Box: return "Box" + typeArgsToString(t->args);
         case TypeKind::Map: return "Map" + typeArgsToString(t->args);
@@ -237,6 +245,8 @@ TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, T
             return makeBoxType(substituteType(t->args[0], subst));
         case TypeKind::Channel:
             return makeChannelType(substituteType(t->args[0], subst));
+        case TypeKind::Iterator:
+            return makeIteratorType(substituteType(t->args[0], subst));
         case TypeKind::Map:
             return makeMapType(substituteType(t->args[0], subst),
                                substituteType(t->args[1], subst));
