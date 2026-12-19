@@ -42,8 +42,18 @@ enum class TypeKind {
     Condvar,
     Once,
     Pointer,
+    // Builtin atomic handle types (`AtomicBool`, `AtomicU8`, ..., `AtomicUsize`)
+    // and the memory-ordering scalar type (`Ordering`). Atomics are shared
+    // heap handles like Mutex/Channel: copying one copies the pointer to an
+    // 8-byte bump-allocated cell; `atomic_kind` selects the width/kind.
+    Atomic,
+    Ordering,
     Projection,
 };
+
+// Which builtin atomic type a `TypeKind::Atomic` type is. The cell is always
+// 8 bytes / 8-byte aligned; the access width is 1 (Bool/U8), 2, 4, or 8 bytes.
+enum class AtomicKind { Bool, U8, U16, U32, U64, Usize };
 
 struct Type {
     TypeKind kind = TypeKind::Unit;
@@ -72,6 +82,9 @@ struct Type {
 
     // Raw pointer (`*mut T` when isMut, else `*const T`); args[0] = pointee.
     bool isMut = false;
+
+    // TypeKind::Atomic: selects AtomicBool/AtomicU8/.../AtomicUsize.
+    AtomicKind atomic_kind = AtomicKind::U32;
 
     // Associated type projection `base::assoc_name` declared by trait `tdef`
     // (`assoc_index` is the declaration index inside `tdef->assoc_types`).
@@ -103,6 +116,12 @@ TypePtr makeRwReadGuardType(const TypePtr& elem);
 TypePtr makeRwWriteGuardType(const TypePtr& elem);
 TypePtr makeCondvarType();
 TypePtr makeOnceType();
+TypePtr makeAtomicType(AtomicKind kind);
+TypePtr makeOrderingType();
+// Canonical name ("AtomicU32", "Ordering", ...) / inverse lookup (returns
+// false when `name` is not a builtin atomic type name).
+const char* atomicKindName(AtomicKind kind);
+bool atomicKindFromName(const std::string& name, AtomicKind* out);
 TypePtr makeIteratorType(const TypePtr& elem);
 TypePtr makePointerType(const TypePtr& pointee, bool isMut);
 TypePtr makeDynType(TraitDecl* trait);

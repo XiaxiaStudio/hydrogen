@@ -165,3 +165,17 @@ fn systems_demo(x: Int) -> Int {
     let same = back == p
     if same && !zero.is_null() { total + local } else { total }
 }
+fn atomic_demo() -> Int {
+    let a = AtomicU32::new(1)
+    let b = AtomicBool::new(false)
+    let o: Ordering = Ordering::SeqCst
+    a.store(2, Ordering::Release)
+    let v = a.swap(3, o)
+    let old = a.fetch_add(1, Ordering::Relaxed)
+    let r = a.compare_exchange(old + 1, 9, Ordering::AcqRel, Ordering::Acquire)
+    let c = a.load(Ordering::Acquire)
+    fence(Ordering::SeqCst)
+    compiler_fence(Ordering::AcqRel)
+    if b.load(Ordering::Relaxed) { a.fetch_sub(1, Ordering::Relaxed) } else { a.fetch_or(1, o) }
+    a.load(o) + v + c + b.load(Ordering::Relaxed).to_int()
+}

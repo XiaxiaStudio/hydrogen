@@ -145,6 +145,93 @@ TypePtr makeRwWriteGuardType(const TypePtr& elem) {
 TypePtr makeCondvarType() { return primSingleton(TypeKind::Condvar); }
 TypePtr makeOnceType() { return primSingleton(TypeKind::Once); }
 
+const char* atomicKindName(AtomicKind kind) {
+    switch (kind) {
+        case AtomicKind::Bool: return "AtomicBool";
+        case AtomicKind::U8: return "AtomicU8";
+        case AtomicKind::U16: return "AtomicU16";
+        case AtomicKind::U32: return "AtomicU32";
+        case AtomicKind::U64: return "AtomicU64";
+        case AtomicKind::Usize: return "AtomicUsize";
+    }
+    return "AtomicU32";
+}
+
+bool atomicKindFromName(const std::string& name, AtomicKind* out) {
+    static const struct {
+        const char* name;
+        AtomicKind kind;
+    } table[] = {
+        {"AtomicBool", AtomicKind::Bool},   {"AtomicU8", AtomicKind::U8},
+        {"AtomicU16", AtomicKind::U16},     {"AtomicU32", AtomicKind::U32},
+        {"AtomicU64", AtomicKind::U64},     {"AtomicUsize", AtomicKind::Usize},
+    };
+    for (const auto& entry : table) {
+        if (name == entry.name) {
+            if (out) *out = entry.kind;
+            return true;
+        }
+    }
+    return false;
+}
+
+TypePtr makeAtomicType(AtomicKind kind) {
+    static TypePtr boolT = [] {
+        auto t = std::make_shared<Type>();
+        t->kind = TypeKind::Atomic;
+        t->atomic_kind = AtomicKind::Bool;
+        return t;
+    }();
+    static TypePtr u8T = [] {
+        auto t = std::make_shared<Type>();
+        t->kind = TypeKind::Atomic;
+        t->atomic_kind = AtomicKind::U8;
+        return t;
+    }();
+    static TypePtr u16T = [] {
+        auto t = std::make_shared<Type>();
+        t->kind = TypeKind::Atomic;
+        t->atomic_kind = AtomicKind::U16;
+        return t;
+    }();
+    static TypePtr u32T = [] {
+        auto t = std::make_shared<Type>();
+        t->kind = TypeKind::Atomic;
+        t->atomic_kind = AtomicKind::U32;
+        return t;
+    }();
+    static TypePtr u64T = [] {
+        auto t = std::make_shared<Type>();
+        t->kind = TypeKind::Atomic;
+        t->atomic_kind = AtomicKind::U64;
+        return t;
+    }();
+    static TypePtr usizeT = [] {
+        auto t = std::make_shared<Type>();
+        t->kind = TypeKind::Atomic;
+        t->atomic_kind = AtomicKind::Usize;
+        return t;
+    }();
+    switch (kind) {
+        case AtomicKind::Bool: return boolT;
+        case AtomicKind::U8: return u8T;
+        case AtomicKind::U16: return u16T;
+        case AtomicKind::U32: return u32T;
+        case AtomicKind::U64: return u64T;
+        case AtomicKind::Usize: return usizeT;
+    }
+    return u32T;
+}
+
+TypePtr makeOrderingType() {
+    static TypePtr orderingT = [] {
+        auto t = std::make_shared<Type>();
+        t->kind = TypeKind::Ordering;
+        return t;
+    }();
+    return orderingT;
+}
+
 TypePtr makeIteratorType(const TypePtr& elem) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Iterator;
@@ -263,6 +350,8 @@ std::string typeToString(const TypePtr& tIn) {
         case TypeKind::RwWriteGuard: return "RwWriteGuard" + typeArgsToString(t->args);
         case TypeKind::Condvar: return "Condvar";
         case TypeKind::Once: return "Once";
+        case TypeKind::Atomic: return atomicKindName(t->atomic_kind);
+        case TypeKind::Ordering: return "Ordering";
         case TypeKind::Json: return "Json";
         case TypeKind::Dyn: return "dyn " + (t->tdef ? t->tdef->name : std::string("<trait>"));
         case TypeKind::Projection: {
@@ -516,6 +605,8 @@ long long typeSizeOf(const TypePtr& tIn) {
         case TypeKind::RwWriteGuard:
         case TypeKind::Condvar:
         case TypeKind::Once:
+        case TypeKind::Atomic:
+        case TypeKind::Ordering:
         case TypeKind::Pointer:
         case TypeKind::Enum:
             return 8;
@@ -558,6 +649,8 @@ long long typeAlignOf(const TypePtr& tIn) {
         case TypeKind::RwWriteGuard:
         case TypeKind::Condvar:
         case TypeKind::Once:
+        case TypeKind::Atomic:
+        case TypeKind::Ordering:
         case TypeKind::Pointer:
         case TypeKind::Enum:
             return 8;

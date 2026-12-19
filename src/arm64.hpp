@@ -100,6 +100,11 @@ public:
     void strReg(int rt, int rn, int rm);          // [rn + rm*8]
     void ldrb(int rt, int rn, uint32_t off = 0);
     void strb(int rt, int rn, uint32_t off = 0);
+    // 32-bit word and 16-bit halfword loads/stores (unsigned scaled offset).
+    void ldrW(int rt, int rn, uint32_t off = 0);
+    void strW(int rt, int rn, uint32_t off = 0);
+    void ldrh(int rt, int rn, uint32_t off = 0);
+    void strh(int rt, int rn, uint32_t off = 0);
     void stpPre(int rt, int rt2, int rn, int32_t off);
     void ldpPost(int rt, int rt2, int rn, int32_t off);
     // Loads a full 64-bit absolute address of a code or data label into rd.
@@ -115,7 +120,31 @@ public:
     void stxr(int rs, int rt, int rn);   // STXR Ws, Xt, [Xn] (plain exclusive store)
     void ldar(int rt, int rn);           // LDAR Xt, [Xn]   (load-acquire)
     void stlr(int rt, int rn);           // STLR Xt, [Xn]   (store-release)
+    // Byte/halfword/32-bit acquire/release single-copy atomics (used by the
+    // AtomicU8/U16/U32 load/store paths).
+    void ldarb(int rt, int rn);          // LDARB Wt, [Xn]
+    void ldarh(int rt, int rn);          // LDARH Wt, [Xn]
+    void ldarW(int rt, int rn);          // LDAR Wt, [Xn]
+    void stlrb(int rt, int rn);          // STLRB Wt, [Xn]
+    void stlrh(int rt, int rn);          // STLRH Wt, [Xn]
+    void stlrW(int rt, int rn);          // STLR Wt, [Xn]
+    // Byte/halfword/32-bit exclusive load/store pairs (native atomic RMW
+    // loops for AtomicU8/U16/U32; the 64-bit forms are above).
+    void ldxrb(int rt, int rn);          // LDXRB Wt, [Xn]
+    void stxrb(int rs, int rt, int rn);  // STXRB Ws, Wt, [Xn]
+    void ldaxrb(int rt, int rn);         // LDAXRB Wt, [Xn]
+    void stlxrb(int rs, int rt, int rn); // STLXRB Ws, Wt, [Xn]
+    void ldxrh(int rt, int rn);          // LDXRH Wt, [Xn]
+    void stxrh(int rs, int rt, int rn);  // STXRH Ws, Wt, [Xn]
+    void ldaxrh(int rt, int rn);         // LDAXRH Wt, [Xn]
+    void stlxrh(int rs, int rt, int rn); // STLXRH Ws, Wt, [Xn]
+    void ldxrW(int rt, int rn);          // LDXR Wt, [Xn]
+    void stxrW(int rs, int rt, int rn);  // STXR Ws, Wt, [Xn]
+    void ldaxrW(int rt, int rn);         // LDAXR Wt, [Xn]
+    void stlxrW(int rs, int rt, int rn); // STLXR Ws, Wt, [Xn]
     void dmbIsh();                       // DMB ISH  (full barrier, inner shareable)
+    void dmbIshld();                     // DMB ISHLD (load-load/store barrier, inner shareable)
+    void dmbIshst();                     // DMB ISHST (store-store barrier, inner shareable)
     void dmbSy();                        // DMB SY   (full system barrier)
     void dmbLd();                        // DMB LD   (load-load/store barrier)
     void dmbSt();                        // DMB ST   (store-store barrier)

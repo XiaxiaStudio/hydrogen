@@ -1,0 +1,5 @@
+handshake 1234567890123 true
+fence handshake 777 true
+waiters 404 4242
+fences ok
+seqcst 300

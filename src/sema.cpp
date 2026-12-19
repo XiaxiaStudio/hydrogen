@@ -22,7 +22,60 @@ void Sema::initBuiltins() {
         "json_parse", "json_stringify", "json_stringify_pretty", "json_null", "json_bool",
         "json_int", "json_float", "json_string", "json_array", "json_object",
         "addr_of", "addr_of_mut", "size_of", "align_of", "offset_of",
+        "fence", "compiler_fence",
     };
+}
+
+const char* orderingValueName(int value) {
+    switch (value) {
+        case kOrderingRelaxed: return "Relaxed";
+        case kOrderingAcquire: return "Acquire";
+        case kOrderingRelease: return "Release";
+        case kOrderingAcqRel: return "AcqRel";
+        case kOrderingSeqCst: return "SeqCst";
+        default: return "?";
+    }
+}
+
+// True when `t` is an Atomic* handle or contains one (Array/Box/Map/Option/
+// struct/...). Used to reject `const` items holding atomic handles: there is
+// no static/const atomic initialization (the cell must be created at runtime
+// with `Atomic*::new`), and the lazy global-constant initializer is not
+// synchronized across threads.
+static bool typeContainsAtomic(const TypePtr& tIn, int depth = 0) {
+    if (depth > 128) return false;
+    TypePtr t = pruneType(tIn);
+    if (!t) return false;
+    if (t->kind == TypeKind::Atomic) return true;
+    for (const auto& a : t->args) {
+        if (typeContainsAtomic(a, depth + 1)) return true;
+    }
+    if (t->kind == TypeKind::Function && typeContainsAtomic(t->ret, depth + 1)) return true;
+    return false;
+}
+
+bool orderingConstantValue(const ExprPtr& e, int* out) {
+    if (!e || e->kind != Expr::Kind::Ident || e->ref_kind != RefKind::BuiltinConst) {
+        return false;
+    }
+    const std::string& n = e->ref_name.empty() ? e->str_value : e->ref_name;
+    static const struct {
+        const char* name;
+        int value;
+    } table[] = {
+        {"Ordering::Relaxed", kOrderingRelaxed},
+        {"Ordering::Acquire", kOrderingAcquire},
+        {"Ordering::Release", kOrderingRelease},
+        {"Ordering::AcqRel", kOrderingAcqRel},
+        {"Ordering::SeqCst", kOrderingSeqCst},
+    };
+    for (const auto& entry : table) {
+        if (n == entry.name) {
+            if (out) *out = entry.value;
+            return true;
+        }
+    }
+    return false;
 }
 
 [[noreturn]] void Sema::fail(const SourceLoc& loc, const std::string& msg) const {
@@ -73,6 +126,8 @@ static bool isReservedTypeName(const std::string& name) {
         "Iterator", "IterPair", "Indexed",
         "Mutex", "MutexGuard", "RwLock", "RwReadGuard", "RwWriteGuard",
         "Condvar", "Once",
+        "AtomicBool", "AtomicU8", "AtomicU16", "AtomicU32", "AtomicU64",
+        "AtomicUsize", "Ordering",
         "Self",
     };
     return reserved.count(name) != 0;
@@ -344,7 +399,8 @@ bool Sema::isPrintableType(const TypePtr& tIn) {
         t->kind == TypeKind::MutexGuard || t->kind == TypeKind::RwLock ||
         t->kind == TypeKind::RwReadGuard || t->kind == TypeKind::RwWriteGuard ||
         t->kind == TypeKind::Condvar || t->kind == TypeKind::Once ||
-        t->kind == TypeKind::Pointer) {
+        t->kind == TypeKind::Pointer || t->kind == TypeKind::Atomic ||
+        t->kind == TypeKind::Ordering) {
         return false;
     }
     return true;
@@ -484,6 +540,10 @@ static bool matchImplTarget(const TypePtr& patternIn, const TypePtr& concreteIn,
             break;
         case TypeKind::Dyn:
             return pattern->tdef == concrete->tdef;
+        case TypeKind::Atomic:
+            return pattern->atomic_kind == concrete->atomic_kind;
+        case TypeKind::Ordering:
+            return true;
         case TypeKind::Projection:
             if (pattern->tdef != concrete->tdef ||
                 pattern->assoc_name != concrete->assoc_name) {
@@ -1090,6 +1150,19 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
         if (!te->args.empty()) fail(te->loc, "type 'Once' takes no type arguments");
         return makeOnceType();
     }
+    {
+        AtomicKind ak = AtomicKind::U32;
+        if (atomicKindFromName(name, &ak)) {
+            if (!te->args.empty()) {
+                fail(te->loc, "type '" + name + "' takes no type arguments");
+            }
+            return makeAtomicType(ak);
+        }
+    }
+    if (name == "Ordering") {
+        if (!te->args.empty()) fail(te->loc, "type 'Ordering' takes no type arguments");
+        return makeOrderingType();
+    }
     if (name == "Map") {
         if (te->args.size() != 2) {
             fail(te->loc, "type 'Map' expects 2 type arguments, got " +
@@ -1206,6 +1279,10 @@ bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
         case TypeKind::Condvar:
         case TypeKind::Once:
             return true;
+        case TypeKind::Atomic:
+            return a->atomic_kind == b->atomic_kind;
+        case TypeKind::Ordering:
+            return true;
         case TypeKind::Mutex:
         case TypeKind::MutexGuard:
         case TypeKind::RwLock:
@@ -1287,6 +1364,9 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
             break;
         case TypeKind::Enum:
             if (pattern->edef != concrete->edef) return false;
+            break;
+        case TypeKind::Atomic:
+            if (pattern->atomic_kind != concrete->atomic_kind) return false;
             break;
         case TypeKind::Array:
         case TypeKind::Box:
@@ -1606,7 +1686,8 @@ void Sema::checkRecursiveTypes() {
             t->kind == TypeKind::Mutex || t->kind == TypeKind::MutexGuard ||
             t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
             t->kind == TypeKind::RwWriteGuard || t->kind == TypeKind::Condvar ||
-            t->kind == TypeKind::Once || t->kind == TypeKind::Pointer) {
+            t->kind == TypeKind::Once || t->kind == TypeKind::Pointer ||
+            t->kind == TypeKind::Atomic) {
             return;
         }
         if (t->kind == TypeKind::Projection) {
@@ -1919,6 +2000,10 @@ void Sema::registerImpls() {
             }
             if (!info->sdef && !info->edef) {
                 TypePtr t = pruneType(target);
+                if (t->kind == TypeKind::Atomic || t->kind == TypeKind::Ordering) {
+                    fail(d->loc, "cannot implement traits for builtin type '" +
+                                     typeToString(t) + "'");
+                }
                 if (t->kind == TypeKind::Int || t->kind == TypeKind::Float ||
                     t->kind == TypeKind::Bool || t->kind == TypeKind::String ||
                     t->kind == TypeKind::Box) {
@@ -2404,6 +2489,11 @@ void Sema::checkConst(ConstDecl* c) {
         }
         requireResolved(t, c->loc, "constant '" + c->name + "'");
         c->resolved_type = t;
+    }
+    if (typeContainsAtomic(c->resolved_type)) {
+        fail(c->loc, "constant '" + c->name +
+                         "' cannot have a type containing an atomic (create Atomic* values at "
+                         "runtime with Atomic*::new; const Ordering values are allowed)");
     }
 
     current_ret_ = savedRet;
@@ -3211,6 +3301,27 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
         e->ref_name = "PI";
         return makePrimType(TypeKind::Float);
     }
+    if (name.rfind("Ordering::", 0) == 0) {
+        static const struct {
+            const char* name;
+            int value;
+        } orders[] = {
+            {"Ordering::Relaxed", kOrderingRelaxed},
+            {"Ordering::Acquire", kOrderingAcquire},
+            {"Ordering::Release", kOrderingRelease},
+            {"Ordering::AcqRel", kOrderingAcqRel},
+            {"Ordering::SeqCst", kOrderingSeqCst},
+        };
+        for (const auto& entry : orders) {
+            if (name == entry.name) {
+                e->ref_kind = RefKind::BuiltinConst;
+                e->ref_name = entry.name;
+                return makeOrderingType();
+            }
+        }
+        fail(e->loc, "type 'Ordering' has no associated constant '" + name.substr(10) +
+                         "' (expected Relaxed, Acquire, Release, AcqRel, or SeqCst)");
+    }
     auto cit = res_.consts.find(name);
     if (cit != res_.consts.end()) {
         checkConst(cit->second);
@@ -3281,6 +3392,15 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
                 fail(e->loc, "static method '" + name + "' must be called");
             }
             fail(e->loc, "type '" + prefix + "' has no static method '" + suffix + "'");
+        }
+        {
+            AtomicKind ak = AtomicKind::U32;
+            if (atomicKindFromName(prefix, &ak)) {
+                if (suffix == "new") {
+                    fail(e->loc, "static method '" + name + "' must be called");
+                }
+                fail(e->loc, "type '" + prefix + "' has no static method '" + suffix + "'");
+            }
         }
         auto eit = res_.enums.find(prefix);
         if (eit != res_.enums.end()) {
@@ -4457,6 +4577,49 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                     callee->type = makeFunctionType({at}, rt);
                     return rt;
                 }
+                {
+                    AtomicKind ak = AtomicKind::U32;
+                    if (atomicKindFromName(prefix, &ak)) {
+                        if (suffix != "new") {
+                            fail(e->loc, "type '" + prefix + "' has no static method '" +
+                                             suffix + "'");
+                        }
+                        if (e->args.size() != 1) {
+                            fail(e->loc, prefix + "::new expects 1 argument, got " +
+                                             std::to_string(e->args.size()));
+                        }
+                        TypePtr want = makePrimType(ak == AtomicKind::Bool ? TypeKind::Bool
+                                                                           : TypeKind::Int);
+                        TypePtr at = pruneType(checkExpr(e->args[0], want));
+                        if (at->kind == TypeKind::Never) {
+                            callee->ref_kind = RefKind::BuiltinFunc;
+                            callee->ref_name = prefix + "::new";
+                            callee->type =
+                                makeFunctionType({at}, makePrimType(TypeKind::Never));
+                            return makePrimType(TypeKind::Never);
+                        }
+                        if (!unify(want, at)) {
+                            fail(e->loc, prefix + "::new expects " + typeToString(want) +
+                                             ", found " + typeToString(at));
+                        }
+                        TypePtr rt = makeAtomicType(ak);
+                        callee->ref_kind = RefKind::BuiltinFunc;
+                        callee->ref_name = prefix + "::new";
+                        callee->type = makeFunctionType({want}, rt);
+                        return rt;
+                    }
+                    if (prefix == "Ordering") {
+                        if (suffix == "Relaxed" || suffix == "Acquire" ||
+                            suffix == "Release" || suffix == "AcqRel" ||
+                            suffix == "SeqCst") {
+                            fail(e->loc, "Ordering::" + suffix +
+                                             " is a constant, not a function");
+                        }
+                        fail(e->loc, "type 'Ordering' has no associated constant '" + suffix +
+                                         "' (expected Relaxed, Acquire, Release, AcqRel, or "
+                                         "SeqCst)");
+                    }
+                }
                 if (builtinBox) {
                     if (suffix != "new") {
                         fail(e->loc, "type 'Box' has no static method '" + suffix + "'");
@@ -4722,6 +4885,7 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         rt->kind == TypeKind::MutexGuard || rt->kind == TypeKind::RwLock ||
         rt->kind == TypeKind::RwReadGuard || rt->kind == TypeKind::RwWriteGuard ||
         rt->kind == TypeKind::Condvar || rt->kind == TypeKind::Once ||
+        rt->kind == TypeKind::Atomic || rt->kind == TypeKind::Ordering ||
         rt->kind == TypeKind::Pointer) {
         return checkBuiltinMethod(e, rt, name, expected);
     }
@@ -5296,6 +5460,13 @@ TypePtr Sema::checkBuiltinCall(const ExprPtr& e, const std::string& name,
         return makePointerType(pointee, wantMut);
     }
 
+    if (name == "fence" || name == "compiler_fence") {
+        needArgs(1);
+        arg(0, makeOrderingType());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return unit();
+    }
+
     if (name == "print" || name == "println" || name == "eprintln") {
         if (e->args.size() >= 2) {
             TypePtr fmt = arg(0, strT());
@@ -5652,6 +5823,102 @@ TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
                              typeToString(target));
         }
     };
+
+    if (rt->kind == TypeKind::Ordering) {
+        fail(e->loc, "Ordering has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Atomic) {
+        const bool isBool = rt->atomic_kind == AtomicKind::Bool;
+        const TypePtr elem = makePrimType(isBool ? TypeKind::Bool : TypeKind::Int);
+        // Validate one ordering argument. `allowed`: 0 = any of Relaxed,
+        // Acquire, Release, AcqRel, SeqCst; 1 = load (Relaxed/Acquire/SeqCst);
+        // 2 = store (Relaxed/Release/SeqCst); 3 = compare_exchange failure
+        // (Relaxed/Acquire/SeqCst). Constant orderings are diagnosed here;
+        // dynamic ones are validated at runtime by the codegen.
+        auto orderArg = [&](size_t i, int allowed) -> int {
+            arg(i, makeOrderingType());
+            if (anyNever) return -1;
+            int ov = -1;
+            if (!orderingConstantValue(e->args[i], &ov)) return -1;
+            bool ok = true;
+            if (allowed == 1 || allowed == 3) {
+                ok = ov == kOrderingRelaxed || ov == kOrderingAcquire ||
+                     ov == kOrderingSeqCst;
+            } else if (allowed == 2) {
+                ok = ov == kOrderingRelaxed || ov == kOrderingRelease ||
+                     ov == kOrderingSeqCst;
+            }
+            if (!ok) {
+                std::string msg;
+                if (allowed == 1) {
+                    msg = "invalid ordering for atomic load: '" +
+                          std::string(orderingValueName(ov)) +
+                          "' (load allows Relaxed, Acquire, or SeqCst)";
+                } else if (allowed == 2) {
+                    msg = "invalid ordering for atomic store: '" +
+                          std::string(orderingValueName(ov)) +
+                          "' (store allows Relaxed, Release, or SeqCst)";
+                } else {
+                    msg = "invalid ordering for compare_exchange failure: '" +
+                          std::string(orderingValueName(ov)) +
+                          "' (failure must be Relaxed, Acquire, or SeqCst)";
+                }
+                fail(e->args[i]->loc, msg);
+            }
+            return ov;
+        };
+        if (name == "load") {
+            needArgs(1);
+            orderArg(0, 1);
+            return finish(elem);
+        }
+        if (name == "store") {
+            needArgs(2);
+            arg(0, elem);
+            orderArg(1, 2);
+            return finish(unitT());
+        }
+        if (name == "swap") {
+            needArgs(2);
+            arg(0, elem);
+            orderArg(1, 0);
+            return finish(elem);
+        }
+        if (name == "compare_exchange" || name == "compare_exchange_weak") {
+            needArgs(4);
+            arg(0, elem);
+            arg(1, elem);
+            int succ = orderArg(2, 0);
+            int failOrd = orderArg(3, 3);
+            if (succ >= 0 && failOrd >= 0) {
+                bool ok = true;
+                if (failOrd == kOrderingAcquire) {
+                    ok = succ == kOrderingAcquire || succ == kOrderingRelease ||
+                         succ == kOrderingAcqRel || succ == kOrderingSeqCst;
+                } else if (failOrd == kOrderingSeqCst) {
+                    ok = succ == kOrderingSeqCst;
+                }
+                if (!ok) {
+                    fail(e->args[3]->loc,
+                         "failure ordering '" +
+                             std::string(orderingValueName(failOrd)) +
+                             "' cannot be stronger than success ordering '" +
+                             orderingValueName(succ) + "'");
+                }
+            }
+            return finish(res(elem, elem));
+        }
+        if (name == "fetch_add" || name == "fetch_sub" || name == "fetch_and" ||
+            name == "fetch_or" || name == "fetch_xor") {
+            if (isBool) fail(e->loc, "AtomicBool has no method '" + name + "'");
+            needArgs(2);
+            arg(0, elem);
+            orderArg(1, 0);
+            return finish(elem);
+        }
+        fail(e->loc, typeToString(rt) + " has no method '" + name + "'");
+    }
 
     if (rt->kind == TypeKind::Pointer) {
         TypePtr pointee = rt->args.empty() ? nullptr : rt->args[0];

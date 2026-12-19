@@ -131,6 +131,100 @@ std::string compoundBaseOp(const std::string& op) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// Atomic access width / instruction helpers (AArch64, LSE-free)
+//
+// Atomic cells are 8-byte bump-allocated handles (8-byte aligned), so the
+// naturally aligned byte/halfword/word/doubleword accesses below are valid.
+// The per-ordering instruction selection is shared by the constructor path
+// (plain narrow store) and emitAtomicMethod:
+//   Relaxed load/store     plain LDR*/STR* (zero-extending narrow loads)
+//   Acquire load           LDAR/LDARB/LDARH
+//   Release store          STLR/STLRB/STLRH
+//   RMW load-exclusive     LDAXR* when acquire is requested, else LDXR*
+//   RMW store-exclusive    STLXR* when release is requested, else STXR*
+//   SeqCst                 DMB ISH before/after RMW, after load, after store
+// ---------------------------------------------------------------------------
+namespace {
+
+int atomicWidthBytes(AtomicKind kind) {
+    switch (kind) {
+        case AtomicKind::Bool:
+        case AtomicKind::U8:
+            return 1;
+        case AtomicKind::U16:
+            return 2;
+        case AtomicKind::U32:
+            return 4;
+        case AtomicKind::U64:
+        case AtomicKind::Usize:
+            return 8;
+    }
+    return 8;
+}
+
+void emitAtomicPlainLoad(Asm& a, int rt, int rn, int width) {
+    if (width == 1) a.ldrb(rt, rn, 0);
+    else if (width == 2) a.ldrh(rt, rn, 0);
+    else if (width == 4) a.ldrW(rt, rn, 0);
+    else a.ldr(rt, rn, 0);
+}
+
+void emitAtomicPlainStore(Asm& a, int rt, int rn, int width) {
+    if (width == 1) a.strb(rt, rn, 0);
+    else if (width == 2) a.strh(rt, rn, 0);
+    else if (width == 4) a.strW(rt, rn, 0);
+    else a.str(rt, rn, 0);
+}
+
+void emitAtomicAcquireLoad(Asm& a, int rt, int rn, int width) {
+    if (width == 1) a.ldarb(rt, rn);
+    else if (width == 2) a.ldarh(rt, rn);
+    else if (width == 4) a.ldarW(rt, rn);
+    else a.ldar(rt, rn);
+}
+
+void emitAtomicReleaseStore(Asm& a, int rt, int rn, int width) {
+    if (width == 1) a.stlrb(rt, rn);
+    else if (width == 2) a.stlrh(rt, rn);
+    else if (width == 4) a.stlrW(rt, rn);
+    else a.stlr(rt, rn);
+}
+
+void emitAtomicLoadExclusive(Asm& a, int rt, int rn, int width, bool acquire) {
+    if (width == 1) {
+        if (acquire) a.ldaxrb(rt, rn);
+        else a.ldxrb(rt, rn);
+    } else if (width == 2) {
+        if (acquire) a.ldaxrh(rt, rn);
+        else a.ldxrh(rt, rn);
+    } else if (width == 4) {
+        if (acquire) a.ldaxrW(rt, rn);
+        else a.ldxrW(rt, rn);
+    } else {
+        if (acquire) a.ldaxr(rt, rn);
+        else a.ldxr(rt, rn);
+    }
+}
+
+void emitAtomicStoreExclusive(Asm& a, int rs, int rt, int rn, int width, bool release) {
+    if (width == 1) {
+        if (release) a.stlxrb(rs, rt, rn);
+        else a.stxrb(rs, rt, rn);
+    } else if (width == 2) {
+        if (release) a.stlxrh(rs, rt, rn);
+        else a.stxrh(rs, rt, rn);
+    } else if (width == 4) {
+        if (release) a.stlxrW(rs, rt, rn);
+        else a.stxrW(rs, rt, rn);
+    } else {
+        if (release) a.stlxr(rs, rt, rn);
+        else a.stxr(rs, rt, rn);
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
 // Construction and diagnostics
 // ---------------------------------------------------------------------------
 
@@ -409,6 +503,17 @@ std::string NativeCodegen::mangleType(const TypePtr& tIn) const {
             return "Y" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
         case TypeKind::Condvar: return "V";
         case TypeKind::Once: return "O";
+        case TypeKind::Atomic:
+            switch (t->atomic_kind) {
+                case AtomicKind::Bool: return "Tb";
+                case AtomicKind::U8: return "Te";
+                case AtomicKind::U16: return "Th";
+                case AtomicKind::U32: return "Tw";
+                case AtomicKind::U64: return "Td";
+                case AtomicKind::Usize: return "Tz";
+            }
+            return "Tz";
+        case TypeKind::Ordering: return "Q";
         case TypeKind::Dyn: {
             TraitDecl* tr = t->tdef;
             return "D" + std::to_string(tr ? tr->name.size() : 0) + "_" +
@@ -692,6 +797,10 @@ std::string NativeCodegen::ensureEqHelper(const TypePtr& tIn) {
     TypePtr t = concrete(tIn);
     if (!t) return "";
     checkInstantiationType(t, SourceLoc{}, "ensureEqHelper");
+    if (t->kind == TypeKind::Atomic || t->kind == TypeKind::Ordering) {
+        unsupported(SourceLoc{},
+                    "equality for type '" + typeToString(t) + "' is not supported");
+    }
     if (t->kind == TypeKind::Dyn) ensureDynHelpers();
     std::string key = "eq:" + mangleType(t);
     auto it = helperLabels_.find(key);
@@ -707,6 +816,10 @@ std::string NativeCodegen::ensureStrHelper(const TypePtr& tIn) {
     if (!t) return "";
     checkInstantiationType(t, SourceLoc{}, "ensureStrHelper");
     if (t->kind == TypeKind::Never) return "";
+    if (t->kind == TypeKind::Atomic || t->kind == TypeKind::Ordering) {
+        unsupported(SourceLoc{},
+                    "cannot format a value of type '" + typeToString(t) + "'");
+    }
     if (t->kind == TypeKind::Dyn) ensureDynHelpers();
     std::string key = "str:" + mangleType(t);
     auto it = helperLabels_.find(key);
@@ -4041,6 +4154,15 @@ void NativeCodegen::evalExprCore(const ExprPtr& e) {
                     break;
                 }
                 case RefKind::BuiltinConst: {
+                    if (e->ref_name.rfind("Ordering::", 0) == 0) {
+                        int ov = -1;
+                        if (orderingConstantValue(e, &ov)) {
+                            asm_.movImm(X0, static_cast<uint64_t>(ov));
+                            break;
+                        }
+                        unsupported(e->loc, "internal error: unknown Ordering constant '" +
+                                                e->ref_name + "'");
+                    }
                     double pi = 3.14159265358979323846;
                     uint64_t bits = 0;
                     std::memcpy(&bits, &pi, 8);
@@ -6229,6 +6351,24 @@ void NativeCodegen::evalCall(const ExprPtr& e) {
                 asm_.bl("h_rt_once_new");
                 return;
             }
+            {
+                AtomicKind ak = AtomicKind::U32;
+                const std::string& rn = callee->ref_name;
+                if (rn.size() > 5 && rn.compare(rn.size() - 5, 5, "::new") == 0 &&
+                    atomicKindFromName(rn.substr(0, rn.size() - 5), &ak)) {
+                    // Atomic*::new(v): allocate an 8-byte (8-byte aligned)
+                    // cell and store the initial value with a plain narrow
+                    // store (the value is truncated to the atomic's width).
+                    int valSlot = allocSlot();
+                    evalExpr(e->args[0]);
+                    stLocal(X0, valSlot);
+                    asm_.movImm(X0, 8);
+                    asm_.bl("h_rt_alloc");
+                    ldLocal(X1, valSlot);
+                    emitAtomicPlainStore(asm_, X1, X0, atomicWidthBytes(ak));
+                    return;
+                }
+            }
             evalBuiltinCall(callee->ref_name, e);
             return;
         }
@@ -6687,6 +6827,48 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
                                     " argument(s), got " + std::to_string(e->args.size()));
         }
     };
+    if (name == "fence" || name == "compiler_fence") {
+        need(1);
+        int ov = -1;
+        bool known = orderingConstantValue(e->args[0], &ov);
+        if (name == "compiler_fence") {
+            // Compiler-only barrier: the native backend emits memory accesses
+            // in source order and performs no cross-statement reordering or
+            // dead-store elimination, so no machine instruction is required.
+            // The argument is still evaluated when it is a dynamic expression.
+            if (!known) evalExpr(e->args[0]);
+            asm_.movz(X0, 0);
+            return;
+        }
+        if (known) {
+            // Relaxed: no instruction. Acquire: DMB ISHLD; Release: DMB ISHST;
+            // AcqRel/SeqCst: full DMB ISH.
+            if (ov == kOrderingAcquire) asm_.dmbIshld();
+            else if (ov == kOrderingRelease) asm_.dmbIshst();
+            else if (ov == kOrderingAcqRel || ov == kOrderingSeqCst) asm_.dmbIsh();
+            asm_.movz(X0, 0);
+            return;
+        }
+        evalExpr(e->args[0]);
+        std::string done = newLabel("fence_done");
+        std::string acq = newLabel("fence_acq");
+        std::string rel = newLabel("fence_rel");
+        asm_.cbz(X0, done);
+        asm_.cmpi(X0, static_cast<uint32_t>(kOrderingAcquire));
+        asm_.bcond(EQ, acq);
+        asm_.cmpi(X0, static_cast<uint32_t>(kOrderingRelease));
+        asm_.bcond(EQ, rel);
+        asm_.dmbIsh();
+        asm_.b(done);
+        asm_.bind(acq);
+        asm_.dmbIshld();
+        asm_.b(done);
+        asm_.bind(rel);
+        asm_.dmbIshst();
+        asm_.bind(done);
+        asm_.movz(X0, 0);
+        return;
+    }
     if (name == "size_of" || name == "align_of" || name == "offset_of") {
         // Compile-time layout constants computed by Sema (stored in int_value).
         asm_.movImm(X0, static_cast<uint64_t>(e->int_value));
@@ -7624,6 +7806,360 @@ void NativeCodegen::emitJsonMethod(const ExprPtr& e, const std::string& name) {
     unsupported(e->loc, "Json method '" + name + "' is not supported by the native backend yet");
 }
 
+// ---------------------------------------------------------------------------
+// Atomic handle methods (AtomicBool / AtomicU8 / AtomicU16 / AtomicU32 /
+// AtomicU64 / AtomicUsize).
+//
+// An atomic value is an 8-byte heap pointer (bump-allocated, 8-byte aligned,
+// never freed). Copying the handle copies the pointer, so all copies share the
+// same cell. Value arguments are truncated to the atomic's width by the narrow
+// store instructions; loads zero-extend to Int (AtomicBool yields Bool 0/1).
+//
+// Ordering scheme (AArch64, LSE-free, passed by memory order):
+//   load  Relaxed -> LDR*, Acquire -> LDAR*, SeqCst -> LDAR* + DMB ISH
+//   store Relaxed -> STR*, Release -> STLR*, SeqCst -> STLR* + DMB ISH
+//   swap/fetch_*: LDXR*/STXR* exclusive loop; LDXR* is replaced by LDAXR*
+//         when the ordering has acquire semantics and STXR* by STLXR* when it
+//         has release semantics; SeqCst adds DMB ISH before and after the loop.
+//   compare_exchange(_weak): LDAXR*/LDXR* load part (acquire if success or
+//         failure requires it), STLXR*/STXR* store part (release if success
+//         requires it), CLREX on the mismatch path; SeqCst adds DMB ISH before
+//         the loop and after the successful store / failed load.
+// Dynamic orderings (variables/constants, not direct Ordering::X arguments)
+// are validated at runtime and dispatched to the same instruction sequences
+// (RMW uses the acquire+release exclusive pair, with conditional DMB ISH for
+// SeqCst). Runtime panics: "invalid ordering for atomic load (load allows
+// Relaxed, Acquire, or SeqCst)", "... atomic store ...", "invalid failure
+// ordering for compare_exchange (failure must be Relaxed, Acquire, or
+// SeqCst)", "failure ordering cannot be stronger than success ordering",
+// "invalid memory ordering value".
+// ---------------------------------------------------------------------------
+void NativeCodegen::emitAtomicMethod(const ExprPtr& e, const TypePtr& rt,
+                                     const std::string& name) {
+    const AtomicKind kind = rt->atomic_kind;
+    const int width = atomicWidthBytes(kind);
+    const bool isBool = kind == AtomicKind::Bool;
+    auto need = [&](size_t n) {
+        if (e->args.size() != n) {
+            unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                    " argument(s), got " + std::to_string(e->args.size()));
+        }
+    };
+    auto evalSlot = [&](size_t i) -> int {
+        int s = allocSlot();
+        evalExpr(e->args[i]);
+        stLocal(X0, s);
+        return s;
+    };
+    // Build a Result<T, T> handle: tag 0 = Ok, tag 1 = Err; payload at +8.
+    auto emitResultHandle = [&](uint64_t tag, int valReg) {
+        int valSlot = allocSlot();
+        stLocal(valReg, valSlot);
+        asm_.movImm(X0, 16);
+        asm_.bl("h_rt_alloc");
+        int ptrSlot = allocSlot();
+        stLocal(X0, ptrSlot);
+        ldLocal(X2, valSlot);
+        ldLocal(X3, ptrSlot);
+        asm_.movImm(X1, tag);
+        asm_.str(X1, X3, 0);
+        asm_.str(X2, X3, 8);
+        asm_.mov(X0, X3);
+    };
+
+    // Receiver is always evaluated first.
+    int hSlot = allocSlot();
+    evalExpr(e->a);
+    stLocal(X0, hSlot);
+
+    if (name == "load") {
+        need(1);
+        int oSlot = evalSlot(0);
+        ldLocal(X0, hSlot);
+        int ov = -1;
+        if (orderingConstantValue(e->args[0], &ov)) {
+            if (ov == kOrderingRelaxed) {
+                emitAtomicPlainLoad(asm_, X1, X0, width);
+            } else if (ov == kOrderingAcquire) {
+                emitAtomicAcquireLoad(asm_, X1, X0, width);
+            } else if (ov == kOrderingSeqCst) {
+                emitAtomicAcquireLoad(asm_, X1, X0, width);
+                asm_.dmbIsh();
+            } else {
+                unsupported(e->args[0]->loc, "invalid ordering for atomic load");
+            }
+            asm_.mov(X0, X1);
+            return;
+        }
+        ldLocal(X2, oSlot);
+        std::string bad = newLabel("atomic_ld_bad");
+        std::string after = newLabel("atomic_ld_after");
+        std::string relaxedL = newLabel("atomic_ld_relaxed");
+        std::string doneL = newLabel("atomic_ld_done");
+        asm_.cmpi(X2, 4);
+        asm_.bcond(HI, bad);
+        asm_.movz(X3, 2);
+        asm_.and_(X3, X2, X3);
+        asm_.cbnz(X3, bad);
+        asm_.cbz(X2, relaxedL);
+        emitAtomicAcquireLoad(asm_, X1, X0, width);
+        asm_.cmpi(X2, 4);
+        asm_.bcond(NE, doneL);
+        asm_.dmbIsh();
+        asm_.b(doneL);
+        asm_.bind(relaxedL);
+        emitAtomicPlainLoad(asm_, X1, X0, width);
+        asm_.bind(doneL);
+        asm_.mov(X0, X1);
+        asm_.b(after);
+        asm_.bind(bad);
+        panicString("invalid ordering for atomic load (load allows Relaxed, Acquire, or SeqCst)");
+        asm_.bind(after);
+        return;
+    }
+
+    if (name == "store") {
+        need(2);
+        int vSlot = evalSlot(0);
+        int oSlot = evalSlot(1);
+        ldLocal(X0, hSlot);
+        ldLocal(X1, vSlot);
+        int ov = -1;
+        if (orderingConstantValue(e->args[1], &ov)) {
+            if (ov == kOrderingRelaxed) {
+                emitAtomicPlainStore(asm_, X1, X0, width);
+            } else if (ov == kOrderingRelease) {
+                emitAtomicReleaseStore(asm_, X1, X0, width);
+            } else if (ov == kOrderingSeqCst) {
+                emitAtomicReleaseStore(asm_, X1, X0, width);
+                asm_.dmbIsh();
+            } else {
+                unsupported(e->args[1]->loc, "invalid ordering for atomic store");
+            }
+            asm_.movz(X0, 0);
+            return;
+        }
+        ldLocal(X2, oSlot);
+        std::string bad = newLabel("atomic_st_bad");
+        std::string after = newLabel("atomic_st_after");
+        std::string relaxedL = newLabel("atomic_st_relaxed");
+        std::string doneL = newLabel("atomic_st_done");
+        asm_.cmpi(X2, 4);
+        asm_.bcond(HI, bad);
+        asm_.movz(X3, 1);
+        asm_.and_(X3, X2, X3);
+        asm_.cbnz(X3, bad);
+        asm_.cbz(X2, relaxedL);
+        emitAtomicReleaseStore(asm_, X1, X0, width);
+        asm_.cmpi(X2, 4);
+        asm_.bcond(NE, doneL);
+        asm_.dmbIsh();
+        asm_.b(doneL);
+        asm_.bind(relaxedL);
+        emitAtomicPlainStore(asm_, X1, X0, width);
+        asm_.bind(doneL);
+        asm_.movz(X0, 0);
+        asm_.b(after);
+        asm_.bind(bad);
+        panicString("invalid ordering for atomic store (store allows Relaxed, Release, or SeqCst)");
+        asm_.bind(after);
+        return;
+    }
+
+    if (name == "swap" || name == "fetch_add" || name == "fetch_sub" ||
+        name == "fetch_and" || name == "fetch_or" || name == "fetch_xor") {
+        need(2);
+        int vSlot = evalSlot(0);
+        int oSlot = evalSlot(1);
+        int ov = -1;
+        bool known = orderingConstantValue(e->args[1], &ov);
+        ldLocal(X0, hSlot);
+        ldLocal(X4, vSlot);
+        auto computeNew = [&](int newReg) {
+            if (name == "swap") asm_.mov(newReg, X4);
+            else if (name == "fetch_add") asm_.add(newReg, X2, X4);
+            else if (name == "fetch_sub") asm_.sub(newReg, X2, X4);
+            else if (name == "fetch_and") asm_.and_(newReg, X2, X4);
+            else if (name == "fetch_or") asm_.orr(newReg, X2, X4);
+            else asm_.eor(newReg, X2, X4);
+        };
+        if (known) {
+            bool acq = ov == kOrderingAcquire || ov == kOrderingAcqRel ||
+                       ov == kOrderingSeqCst;
+            bool rel = ov == kOrderingRelease || ov == kOrderingAcqRel ||
+                       ov == kOrderingSeqCst;
+            bool seq = ov == kOrderingSeqCst;
+            if (ov < 0 || ov > 4) unsupported(e->args[1]->loc, "invalid memory ordering value");
+            if (seq) asm_.dmbIsh();
+            std::string loop = newLabel("atomic_rmw");
+            asm_.bind(loop);
+            emitAtomicLoadExclusive(asm_, X2, X0, width, acq);
+            computeNew(X1);
+            emitAtomicStoreExclusive(asm_, X3, X1, X0, width, rel);
+            asm_.cbnz(X3, loop);
+            if (seq) asm_.dmbIsh();
+            asm_.mov(X0, X2);
+            return;
+        }
+        ldLocal(X5, oSlot);
+        std::string bad = newLabel("atomic_rmw_bad");
+        std::string after = newLabel("atomic_rmw_after");
+        std::string noPre = newLabel("atomic_rmw_nopre");
+        std::string noPost = newLabel("atomic_rmw_nopost");
+        std::string loop = newLabel("atomic_rmw");
+        asm_.cmpi(X5, 4);
+        asm_.bcond(HI, bad);
+        asm_.cmpi(X5, 4);
+        asm_.bcond(NE, noPre);
+        asm_.dmbIsh();
+        asm_.bind(noPre);
+        asm_.bind(loop);
+        emitAtomicLoadExclusive(asm_, X2, X0, width, true);
+        computeNew(X1);
+        emitAtomicStoreExclusive(asm_, X3, X1, X0, width, true);
+        asm_.cbnz(X3, loop);
+        asm_.cmpi(X5, 4);
+        asm_.bcond(NE, noPost);
+        asm_.dmbIsh();
+        asm_.bind(noPost);
+        asm_.mov(X0, X2);
+        asm_.b(after);
+        asm_.bind(bad);
+        panicString("invalid memory ordering value");
+        asm_.bind(after);
+        return;
+    }
+
+    if (name == "compare_exchange" || name == "compare_exchange_weak") {
+        need(4);
+        int curSlot = evalSlot(0);
+        int newSlot = evalSlot(1);
+        int succSlot = evalSlot(2);
+        int failSlot = evalSlot(3);
+        int succOv = -1;
+        int failOv = -1;
+        bool succKnown = orderingConstantValue(e->args[2], &succOv);
+        bool failKnown = orderingConstantValue(e->args[3], &failOv);
+        auto maskExpected = [&]() {
+            if (isBool || width >= 8) return;
+            uint64_t mask = width == 1 ? 0xFFULL : (width == 2 ? 0xFFFFULL : 0xFFFFFFFFULL);
+            asm_.movImm(X6, mask);
+            asm_.and_(X5, X5, X6);
+        };
+        if (succKnown && failKnown) {
+            bool succAcq = succOv == kOrderingAcquire || succOv == kOrderingAcqRel ||
+                           succOv == kOrderingSeqCst;
+            bool succRel = succOv == kOrderingRelease || succOv == kOrderingAcqRel ||
+                           succOv == kOrderingSeqCst;
+            bool failAcq = failOv == kOrderingAcquire || failOv == kOrderingSeqCst;
+            bool seq = succOv == kOrderingSeqCst || failOv == kOrderingSeqCst;
+            bool loadAcq = succAcq || failAcq;
+            bool storeRel = succRel;
+            ldLocal(X0, hSlot);
+            ldLocal(X4, newSlot);
+            ldLocal(X5, curSlot);
+            maskExpected();
+            if (seq) asm_.dmbIsh();
+            std::string loop = newLabel("atomic_cas");
+            std::string mismatch = newLabel("atomic_cas_mismatch");
+            std::string after = newLabel("atomic_cas_after");
+            asm_.bind(loop);
+            emitAtomicLoadExclusive(asm_, X2, X0, width, loadAcq);
+            asm_.cmp(X2, X5);
+            asm_.bcond(NE, mismatch);
+            emitAtomicStoreExclusive(asm_, X3, X4, X0, width, storeRel);
+            asm_.cbnz(X3, loop);
+            if (seq) asm_.dmbIsh();
+            emitResultHandle(0, X2);
+            asm_.b(after);
+            asm_.bind(mismatch);
+            asm_.clrex();
+            if (seq) asm_.dmbIsh();
+            emitResultHandle(1, X2);
+            asm_.bind(after);
+            return;
+        }
+        // Dynamic ordering path: validate both orderings and the
+        // success/failure combination at runtime, then use the
+        // acquire+release exclusive pair with conditional SeqCst barriers.
+        ldLocal(X5, succSlot);  // success ordering
+        ldLocal(X6, failSlot);  // failure ordering
+        std::string badValue = newLabel("atomic_cas_badval");
+        std::string badFailure = newLabel("atomic_cas_badfail");
+        std::string badStrength = newLabel("atomic_cas_badstrength");
+        std::string after = newLabel("atomic_cas_after");
+        std::string setSeq = newLabel("atomic_cas_setseq");
+        std::string seqReady = newLabel("atomic_cas_seqready");
+        std::string noPre = newLabel("atomic_cas_nopre");
+        std::string noPostS = newLabel("atomic_cas_noposts");
+        std::string noPostF = newLabel("atomic_cas_nopostf");
+        std::string loop = newLabel("atomic_cas");
+        std::string mismatch = newLabel("atomic_cas_mismatch");
+        std::string strSeq = newLabel("atomic_cas_strseq");
+        std::string ordersOk = newLabel("atomic_cas_ordersok");
+        asm_.cmpi(X5, 4);
+        asm_.bcond(HI, badValue);
+        asm_.cmpi(X6, 4);
+        asm_.bcond(HI, badValue);
+        asm_.movz(X7, 2);
+        asm_.and_(X7, X6, X7);
+        asm_.cbnz(X7, badFailure);
+        asm_.cmpi(X6, 1);
+        asm_.bcond(NE, strSeq);
+        asm_.cbz(X5, badStrength);
+        asm_.bind(strSeq);
+        asm_.cmpi(X6, 4);
+        asm_.bcond(NE, ordersOk);
+        asm_.cmpi(X5, 4);
+        asm_.bcond(NE, badStrength);
+        asm_.bind(ordersOk);
+        asm_.movz(X7, 0);
+        asm_.cmpi(X5, 4);
+        asm_.bcond(EQ, setSeq);
+        asm_.cmpi(X6, 4);
+        asm_.bcond(NE, seqReady);
+        asm_.bind(setSeq);
+        asm_.movz(X7, 1);
+        asm_.bind(seqReady);
+        asm_.cbz(X7, noPre);
+        asm_.dmbIsh();
+        asm_.bind(noPre);
+        ldLocal(X0, hSlot);
+        ldLocal(X4, newSlot);
+        ldLocal(X5, curSlot);
+        maskExpected();
+        asm_.bind(loop);
+        emitAtomicLoadExclusive(asm_, X2, X0, width, true);
+        asm_.cmp(X2, X5);
+        asm_.bcond(NE, mismatch);
+        emitAtomicStoreExclusive(asm_, X3, X4, X0, width, true);
+        asm_.cbnz(X3, loop);
+        asm_.cbz(X7, noPostS);
+        asm_.dmbIsh();
+        asm_.bind(noPostS);
+        emitResultHandle(0, X2);
+        asm_.b(after);
+        asm_.bind(mismatch);
+        asm_.clrex();
+        asm_.cbz(X7, noPostF);
+        asm_.dmbIsh();
+        asm_.bind(noPostF);
+        emitResultHandle(1, X2);
+        asm_.b(after);
+        asm_.bind(badValue);
+        panicString("invalid memory ordering value");
+        asm_.bind(badFailure);
+        panicString("invalid failure ordering for compare_exchange (failure must be Relaxed, "
+                    "Acquire, or SeqCst)");
+        asm_.bind(badStrength);
+        panicString("failure ordering cannot be stronger than success ordering");
+        asm_.bind(after);
+        return;
+    }
+
+    unsupported(e->loc, typeToString(rt) + " has no method '" + name + "'");
+}
+
 void NativeCodegen::emitSyncMethod(const ExprPtr& e, const TypePtr& rt,
                                    const std::string& name) {
     auto guardPayload = [&](const char* what) -> TypePtr {
@@ -8041,6 +8577,10 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
                 return;
             }
             unsupported(e->loc, "JoinHandle has no method '" + name + "'");
+        }
+        if (rt->kind == TypeKind::Atomic) {
+            emitAtomicMethod(e, rt, name);
+            return;
         }
         if (rt->kind == TypeKind::Mutex || rt->kind == TypeKind::MutexGuard ||
             rt->kind == TypeKind::RwLock || rt->kind == TypeKind::RwReadGuard ||
