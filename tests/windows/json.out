@@ -1,0 +1,21 @@
+{"n":3,"name":"hydrogen","nil":null,"ok":true,"pi":1.5,"tags":["fast","light"]}
+name=hydrogen
+sum=4
+pi=1.5
+tags=2
+ok=true nil=true
+built={"a":[true,"x",null,1.5],"b":2}
+eq=true
+pretty={
+  "n": 3,
+  "name": "hydrogen",
+  "nil": null,
+  "ok": true,
+  "pi": 1.5,
+  "tags": [
+    "fast",
+    "light"
+  ]
+}
+bad_err=JSON parse error at byte 1: expected object key string
+u=hé 😀

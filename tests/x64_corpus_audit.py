@@ -12,6 +12,15 @@ For every `.hy` under tests/run, tests/native_probes and tests/native:
 
 This catches miscompiles and backend crashes as x64 coverage grows.  Exit 0
 only when every source is accounted for with zero failures.
+
+Like tests/native_diff.py, the run step prepares a scratch working directory
+(`.hydrogen/x64_audit_io/`) containing an executable noexec_fixture script and
+runs tests/native_probes/runtime_io_edges there (so its ENOEXEC /bin/sh
+fallback and "./noexec_fixture" lookups match the golden).  Builds run with the
+minimal environment (PATH=/nonexistent, proving no external toolchain); the
+compiled programs run with HYDROGEN_TEST_ENV=yes and PATH=/usr/bin:/bin so
+exec("echo") fixtures can resolve standard commands.  `tests/run/io.hy` also
+needs a `.hydrogen/` directory in the working directory, which is created here.
 """
 from __future__ import annotations
 
@@ -65,6 +74,14 @@ def main() -> int:
     for key in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"):
         if key in os.environ:
             env[key] = os.environ[key]
+    run_env = dict(env)
+    run_env["PATH"] = "/usr/bin:/bin"
+    (ROOT / ".hydrogen").mkdir(exist_ok=True)
+    io_cwd = ROOT / ".hydrogen" / "x64_audit_io"
+    io_cwd.mkdir(parents=True, exist_ok=True)
+    noexec = io_cwd / "noexec_fixture"
+    noexec.write_text('echo noexec_fallback "$@"\n', encoding="utf-8")
+    noexec.chmod(0o755)
     if runner is None:
         run_prefix: list[str] = []
     else:
@@ -113,8 +130,9 @@ def main() -> int:
             if base.with_suffix(".args").exists():
                 args += shlex.split(base.with_suffix(".args").read_text())
             inp = base.with_suffix(".in").read_bytes() if base.with_suffix(".in").exists() else None
+            cwd = io_cwd if rel == "tests/native_probes/runtime_io_edges.hy" else ROOT
             try:
-                rr = subprocess.run(args, cwd=str(ROOT), input=inp, capture_output=True, timeout=10, env=env)
+                rr = subprocess.run(args, cwd=str(cwd), input=inp, capture_output=True, timeout=10, env=run_env)
             except subprocess.TimeoutExpired:
                 failures.append(f"{rel}: run timeout")
                 continue

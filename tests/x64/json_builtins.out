@@ -1,0 +1,21 @@
+{"name":"hydrogen","nothing":null,"ok":true,"pi":3.5,"tags":["fast","light"],"version":1}
+name=hydrogen ver=1 pi=3.5
+tags=2 first=fast no=true
+ok=true null=true
+pretty:
+{
+  "name": "hydrogen",
+  "nothing": null,
+  "ok": true,
+  "pi": 3.5,
+  "tags": [
+    "fast",
+    "light"
+  ],
+  "version": 1
+}
+built={"a":[true,"x",null,1.5],"b":2}
+eq=true
+bad_err=JSON parse error at byte 1: expected object key string
+sum=6 len=3
+u=hé 😀

@@ -50,9 +50,11 @@ TARGET = "x86_64-windows"
 
 FIXTURES = [
     "hello", "panic", "assert", "exit_code", "eprintln", "utf8", "empty", "pure", "large",
+    "json",
 ]
 GOLDEN_FIXTURES = [
     "hello", "panic", "assert", "exit_code", "eprintln", "utf8", "empty", "pure",
+    "json",
 ]
 LARGE_BODY = b"0123456789abcdef" * 12288  # matches tests/windows/large.hy
 

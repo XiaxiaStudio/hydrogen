@@ -17,6 +17,15 @@ Fixtures:
                               .exit = expected exit status (default 0),
                               .err = required stderr substring (default none,
                               in which case stderr must be empty).
+                              Optional .args (shlex-split argv passed to the
+                              program) and .in (stdin text).  The run working
+                              directory is a scratch directory that contains a
+                              pre-created `.hydrogen/` directory and an
+                              executable `noexec_fixture` shell-fallback script,
+                              and the program runs with HYDROGEN_TEST_ENV=yes
+                              and PATH=/usr/bin:/bin (so exec() fixtures can
+                              resolve standard commands).  The compiler itself
+                              is still invoked with PATH=/nonexistent.
   tests/x64/unsupported/*.hy  negative tests; must fail to compile with exit
                               status 1 and an "x64 backend: ..." diagnostic
                               containing the .err substring, without writing a
@@ -43,6 +52,7 @@ from __future__ import annotations
 import os
 import pathlib
 import platform
+import shlex
 import shutil
 import struct
 import subprocess
@@ -224,12 +234,14 @@ def run_cmd(
     cwd: pathlib.Path,
     env: dict[str, str],
     timeout: int = 60,
+    input_text: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
             args,
             cwd=str(cwd),
             env=env,
+            input=input_text,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -270,12 +282,22 @@ def args_prog_output(argv: list[str]) -> str:
 def test_positive(
     res: Results, tmp: pathlib.Path, qemu: Optional[str]
 ) -> None:
+    # Program-run working directory contents shared by all positive fixtures:
+    # `.hydrogen/` (used by io.hy) and an executable text script without a
+    # shebang (so exec("./noexec_fixture") exercises the /bin/sh ENOEXEC
+    # fallback, matching the ARM64 runtime_io_edges probe).
+    (tmp / ".hydrogen").mkdir(exist_ok=True)
+    noexec = tmp / "noexec_fixture"
+    noexec.write_text('echo noexec_fallback "$@"\n', encoding="utf-8")
+    noexec.chmod(0o755)
     for hy in sorted(X64_DIR.glob("*.hy")):
         name = f"x64/{hy.name}"
         base = hy.with_suffix("")
         out_file = base.with_suffix(".out")
         err_file = base.with_suffix(".err")
         exit_file = base.with_suffix(".exit")
+        args_file = base.with_suffix(".args")
+        in_file = base.with_suffix(".in")
         if not out_file.exists():
             res.check(name, False, f"missing expected output file {out_file.name}")
             continue
@@ -284,6 +306,8 @@ def test_positive(
         if err_file.exists():
             expected_err = err_file.read_text(encoding="utf-8").strip()
         expected_exit = int(exit_file.read_text().strip()) if exit_file.exists() else 0
+        prog_args = shlex.split(args_file.read_text(encoding="utf-8")) if args_file.exists() else []
+        stdin_text = in_file.read_text(encoding="utf-8") if in_file.exists() else ""
         binary = tmp / (hy.stem + ".bin")
         if binary.exists():
             binary.unlink()
@@ -302,14 +326,15 @@ def test_positive(
         if not ok:
             res.check(name, False, f"ELF check failed: {why}")
             continue
-        # Run in a minimal environment as well: no PATH, no CXX, no libc.
+        # Run in a minimal environment as well: no CXX, no libc, and a PATH
+        # containing only standard system directories so exec() fixtures can
+        # resolve /bin and /usr/bin commands.
+        run_env = minimal_env({"PATH": "/usr/bin:/bin"})
         if qemu:
-            run_args = [qemu, str(binary)]
-            run_env = minimal_env()
+            run_args = [qemu, str(binary)] + prog_args
         else:
-            run_args = [str(binary)]
-            run_env = minimal_env()
-        proc = run_cmd(run_args, cwd=tmp, env=run_env, timeout=30)
+            run_args = [str(binary)] + prog_args
+        proc = run_cmd(run_args, cwd=tmp, env=run_env, timeout=30, input_text=stdin_text)
         detail = ""
         good = True
         if proc.returncode != expected_exit:

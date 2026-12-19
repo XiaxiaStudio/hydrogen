@@ -1,0 +1,6 @@
+argc=3 arg1=foo
+write ok
+read: hello hydrogen
+missing is_err=true
+line=Some(stdin line)
+env=Some(yes)

@@ -1,0 +1,5 @@
+slept=true
+now_positive=true
+exec_ok=hello hydrogen
+false_err=command failed with exit code 1
+parts=3 first=one last=three
