@@ -21,11 +21,18 @@ void Sema::initBuiltins() {
         "tcp_listen", "tcp_accept", "tcp_read", "tcp_write", "tcp_close", "tcp_connect",
         "json_parse", "json_stringify", "json_stringify_pretty", "json_null", "json_bool",
         "json_int", "json_float", "json_string", "json_array", "json_object",
+        "addr_of", "addr_of_mut", "size_of", "align_of", "offset_of",
     };
 }
 
 [[noreturn]] void Sema::fail(const SourceLoc& loc, const std::string& msg) const {
     throw CompileError(loc, msg);
+}
+
+void Sema::requireUnsafe(const SourceLoc& loc, const std::string& what) const {
+    if (unsafe_depth_ <= 0) {
+        fail(loc, what + " is unsafe and requires an unsafe block or unsafe fn");
+    }
 }
 
 static bool checkFormatLiteral(const std::string& fmt, size_t argCount, std::string& err) {
@@ -114,6 +121,9 @@ static ExprPtr cloneExprNode(const ExprPtr& e) {
     n->a = cloneExprNode(e->a);
     n->b = cloneExprNode(e->b);
     n->c = cloneExprNode(e->c);
+    n->is_unsafe = e->is_unsafe;
+    n->cast_type = e->cast_type;
+    for (auto& ta : e->call_type_args) n->call_type_args.push_back(ta);
     for (auto& a : e->args) n->args.push_back(cloneExprNode(a));
     for (auto& pr : e->pairs) {
         n->pairs.push_back({cloneExprNode(pr.first), cloneExprNode(pr.second)});
@@ -172,6 +182,7 @@ static FnDeclPtr cloneTraitDefaultMethod(const FnDeclPtr& src) {
     fn->params = src->params;
     fn->ret_type = src->ret_type;
     fn->body = cloneBlockNode(src->body);
+    fn->is_unsafe = src->is_unsafe;
     return fn;
 }
 
@@ -332,7 +343,8 @@ bool Sema::isPrintableType(const TypePtr& tIn) {
         t->kind == TypeKind::Iterator || t->kind == TypeKind::Mutex ||
         t->kind == TypeKind::MutexGuard || t->kind == TypeKind::RwLock ||
         t->kind == TypeKind::RwReadGuard || t->kind == TypeKind::RwWriteGuard ||
-        t->kind == TypeKind::Condvar || t->kind == TypeKind::Once) {
+        t->kind == TypeKind::Condvar || t->kind == TypeKind::Once ||
+        t->kind == TypeKind::Pointer) {
         return false;
     }
     return true;
@@ -363,6 +375,9 @@ bool Sema::isEqualityComparable(const TypePtr& tIn) {
                 // concrete payload is equality-comparable. Comparing two trait
                 // objects with the same concrete type whose payload is not
                 // comparable raises a controlled runtime panic.
+                return true;
+            case TypeKind::Pointer:
+                // Raw pointers compare by address (`==` / `!=` only).
                 return true;
             case TypeKind::Array:
                 return check(t->args[0], depth + 1);
@@ -992,6 +1007,11 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
         TypePtr r = resolveTypeExpr(te->ret, tparams, true);
         return makeFunctionType(ps, r);
     }
+    if (te->kind == TypeExpr::Kind::Pointer) {
+        if (te->args.size() != 1) fail(te->loc, "raw pointer type expects a pointee type");
+        TypePtr pointee = resolveTypeExpr(te->args[0], tparams, false);
+        return makePointerType(pointee, te->name == "mut");
+    }
     if (te->kind == TypeExpr::Kind::Projection) {
         return resolveProjectionType(te, tparams);
     }
@@ -1169,6 +1189,10 @@ bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
         case TypeKind::Array:
             if (a->args.size() != 1 || b->args.size() != 1) return false;
             return unify(a->args[0], b->args[0]);
+        case TypeKind::Pointer:
+            if (a->args.size() != 1 || b->args.size() != 1) return false;
+            if (a->isMut != b->isMut) return false;
+            return unify(a->args[0], b->args[0]);
         case TypeKind::Box:
             if (a->args.size() != 1 || b->args.size() != 1) return false;
             return unify(a->args[0], b->args[0]);
@@ -1267,6 +1291,7 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
         case TypeKind::Array:
         case TypeKind::Box:
         case TypeKind::Map:
+        case TypeKind::Pointer:
         case TypeKind::Channel:
         case TypeKind::Iterator:
         case TypeKind::Mutex:
@@ -1439,6 +1464,15 @@ void Sema::preregisterTraitNames() {
 void Sema::registerTypes() {
     for (auto& sp : prog_.structs) {
         StructDecl* d = sp.get();
+        if (d->reprC && d->reprPacked) {
+            fail(d->loc, "conflicting representation hints: 'C' and 'packed'");
+        }
+        if (d->reprPacked && d->reprAlign > 0) {
+            fail(d->loc, "conflicting representation hints: 'packed' and 'align'");
+        }
+        if (d->reprAlign > 0 && (d->reprAlign & (d->reprAlign - 1)) != 0) {
+            fail(d->loc, "repr(align(N)) requires a positive power-of-two alignment");
+        }
         if (isReservedTypeName(d->name)) {
             fail(d->loc, "type name '" + d->name + "' is reserved");
         }
@@ -1464,6 +1498,9 @@ void Sema::registerTypes() {
     }
     for (auto& ep : prog_.enums) {
         EnumDecl* d = ep.get();
+        if (d->reprC || d->reprPacked || d->reprAlign > 0) {
+            fail(d->loc, "repr attributes are only supported on structs (not enums)");
+        }
         if (isReservedTypeName(d->name)) {
             fail(d->loc, "type name '" + d->name + "' is reserved");
         }
@@ -1569,7 +1606,7 @@ void Sema::checkRecursiveTypes() {
             t->kind == TypeKind::Mutex || t->kind == TypeKind::MutexGuard ||
             t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
             t->kind == TypeKind::RwWriteGuard || t->kind == TypeKind::Condvar ||
-            t->kind == TypeKind::Once) {
+            t->kind == TypeKind::Once || t->kind == TypeKind::Pointer) {
             return;
         }
         if (t->kind == TypeKind::Projection) {
@@ -2344,12 +2381,14 @@ void Sema::checkConst(ConstDecl* c) {
     auto savedTypeParams = current_type_params_;
     int savedLambdaDepth = current_lambda_depth_;
     int savedLoopDepth = loop_depth_;
+    int savedUnsafeDepth = unsafe_depth_;
     bool savedAllowReturn = allow_return_;
 
     current_ret_ = makePrimType(TypeKind::Unit);
     current_type_params_.clear();
     current_lambda_depth_ = 0;
     loop_depth_ = 0;
+    unsafe_depth_ = 0;
     allow_return_ = false;
 
     TypePtr expected = c->resolved_type;
@@ -2371,6 +2410,7 @@ void Sema::checkConst(ConstDecl* c) {
     current_type_params_ = savedTypeParams;
     current_lambda_depth_ = savedLambdaDepth;
     loop_depth_ = savedLoopDepth;
+    unsafe_depth_ = savedUnsafeDepth;
     allow_return_ = savedAllowReturn;
 
     state = 2;
@@ -2386,12 +2426,14 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
     auto savedTypeParams = current_type_params_;
     int savedLambdaDepth = current_lambda_depth_;
     int savedLoopDepth = loop_depth_;
+    int savedUnsafeDepth = unsafe_depth_;
     bool savedAllowReturn = allow_return_;
     TraitDecl* savedTraitCtx = current_trait_ctx_;
 
     current_ret_ = method ? method->ret_type : fn->resolved_ret;
     current_lambda_depth_ = 0;
     loop_depth_ = 0;
+    unsafe_depth_ = (fn && fn->is_unsafe) ? 1 : 0;
     allow_return_ = true;
     current_type_params_.clear();
 
@@ -2463,6 +2505,7 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
     current_type_params_ = savedTypeParams;
     current_lambda_depth_ = savedLambdaDepth;
     loop_depth_ = savedLoopDepth;
+    unsafe_depth_ = savedUnsafeDepth;
     allow_return_ = savedAllowReturn;
     current_trait_ctx_ = savedTraitCtx;
 }
@@ -2824,6 +2867,27 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
         case Expr::Kind::Binary:
             t = checkBinary(e, expected);
             break;
+        case Expr::Kind::Cast: {
+            TypePtr from = pruneType(checkExpr(e->a));
+            TypePtr to = pruneType(resolveTypeExpr(e->cast_type, current_type_params_, false));
+            if (from->kind == TypeKind::Never) {
+                t = makePrimType(TypeKind::Never);
+                break;
+            }
+            bool fromPtr = from->kind == TypeKind::Pointer;
+            bool toPtr = to->kind == TypeKind::Pointer;
+            bool ok = false;
+            if (from->kind == TypeKind::Int && (toPtr || to->kind == TypeKind::Int)) ok = true;
+            else if (fromPtr && (to->kind == TypeKind::Int || toPtr)) ok = true;
+            if (!ok) {
+                fail(e->loc, "cannot cast '" + typeToString(from) + "' to '" +
+                                 typeToString(to) +
+                                 "' (supported casts: integer <-> raw pointer, "
+                                 "raw pointer <-> raw pointer, Int <-> Int)");
+            }
+            t = to;
+            break;
+        }
         case Expr::Kind::Assign:
             t = checkAssign(e, expected);
             break;
@@ -2993,7 +3057,9 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
             break;
         }
         case Expr::Kind::Block:
+            if (e->is_unsafe) ++unsafe_depth_;
             checkBlock(e->block, expected, true);
+            if (e->is_unsafe) --unsafe_depth_;
             t = e->block->type;
             break;
         case Expr::Kind::If:
@@ -3100,7 +3166,15 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
             if (!unify(ex, t)) {
                 // Expected-type-driven coercion from a concrete type (or a
                 // bounded type parameter) to a trait object.
-                if (ex->kind == TypeKind::Dyn && t->kind != TypeKind::Dyn &&
+                if (ex->kind == TypeKind::Pointer && t->kind == TypeKind::Pointer &&
+                    ex->args.size() == 1 && t->args.size() == 1 && !ex->isMut &&
+                    t->isMut && unify(ex->args[0], t->args[0])) {
+                    // `*mut T` coerces implicitly to `*const T` (the address
+                    // value is copied unchanged).
+                    TypePtr coerced = makePointerType(pruneType(t->args[0]), false);
+                    e->type = coerced;
+                    t = coerced;
+                } else if (ex->kind == TypeKind::Dyn && t->kind != TypeKind::Dyn &&
                     typeImplementsTrait(t, ex->tdef)) {
                     e->coerce_from = t;
                     e->type = ex;
@@ -3149,6 +3223,10 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
         FnDecl* fn = fit->second;
         e->ref_kind = RefKind::Function;
         e->ref_name = name;
+        if (fn->is_unsafe) {
+            fail(e->loc, "cannot use unsafe function '" + name +
+                             "' as a value; call it inside an unsafe block or unsafe fn");
+        }
         if (fn->type_param_count == 0) {
             return makeFunctionType(fn->resolved_params, fn->resolved_ret);
         }
@@ -3334,6 +3412,16 @@ TypePtr Sema::checkEnumConstructor(const ExprPtr& e, EnumDecl* edef,
 }
 
 TypePtr Sema::checkUnary(const ExprPtr& e, const TypePtr& expected) {
+    if (e->op == "*") {
+        TypePtr ot = pruneType(checkExpr(e->a));
+        if (ot->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+        if (ot->kind != TypeKind::Pointer || ot->args.empty()) {
+            fail(e->loc, "cannot dereference a value of type " + typeToString(ot) +
+                             " (raw pointer '*const T' or '*mut T' required)");
+        }
+        requireUnsafe(e->loc, "dereferencing a raw pointer");
+        return ot->args[0];
+    }
     TypePtr ot = pruneType(checkExpr(e->a));
     if (ot->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
     if (e->op == "-") {
@@ -3410,7 +3498,8 @@ TypePtr Sema::checkBinary(const ExprPtr& e, const TypePtr& expected) {
 
 bool Sema::isLValueKind(const ExprPtr& e) const {
     return e && (e->kind == Expr::Kind::Ident || e->kind == Expr::Kind::Field ||
-                 e->kind == Expr::Kind::Index);
+                 e->kind == Expr::Kind::Index ||
+                 (e->kind == Expr::Kind::Unary && e->op == "*"));
 }
 
 bool Sema::isMutablePlace(const ExprPtr& e, const SourceLoc& loc, const std::string& what) {
@@ -3439,6 +3528,15 @@ bool Sema::isMutablePlace(const ExprPtr& e, const SourceLoc& loc, const std::str
     if (e->kind == Expr::Kind::Field || e->kind == Expr::Kind::Index) {
         return isMutablePlace(e->a, loc, what);
     }
+    if (e->kind == Expr::Kind::Unary && e->op == "*") {
+        TypePtr pt = e->a ? pruneType(e->a->type) : nullptr;
+        if (pt && pt->kind == TypeKind::Pointer) {
+            if (pt->isMut) return true;
+            fail(loc, "cannot mutate " + what +
+                          ": cannot write through a '*const' pointer (use a '*mut' pointer)");
+        }
+        fail(loc, "cannot mutate " + what + ": expression is not a mutable place");
+    }
     fail(loc, "cannot mutate " + what + ": expression is not a mutable place");
 }
 
@@ -3454,6 +3552,12 @@ TypePtr Sema::checkAssign(const ExprPtr& e, const TypePtr& expected) {
         TypePtr base = pruneType(e->a->a->type);
         if (base->kind == TypeKind::String) {
             fail(e->loc, "strings are immutable; cannot assign to a string index");
+        }
+    }
+    if (e->a->kind == Expr::Kind::Unary && e->a->op == "*") {
+        TypePtr pt = e->a->a ? pruneType(e->a->a->type) : nullptr;
+        if (pt && pt->kind == TypeKind::Pointer && !pt->isMut) {
+            fail(e->loc, "cannot assign through a '*const' pointer; use a '*mut' pointer");
         }
     }
     isMutablePlace(e->a, e->loc, "assignment target");
@@ -4211,6 +4315,15 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
 
     if (callee->kind == Expr::Kind::Ident) {
         const std::string& name = callee->str_value;
+        if (!e->call_type_args.empty()) {
+            if (name != "size_of" && name != "align_of" && name != "offset_of") {
+                fail(e->loc, "explicit type arguments are only supported for size_of, "
+                             "align_of, and offset_of (got '" + name + "')");
+            }
+            callee->ref_kind = RefKind::BuiltinFunc;
+            callee->ref_name = name;
+            return checkBuiltinCall(e, name, expected);
+        }
         bool isLocal = lookupVar(name) != nullptr;
         bool isConst = res_.consts.count(name) != 0;
         if (!isLocal && !isConst) {
@@ -4219,6 +4332,9 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                 FnDecl* fn = fit->second;
                 callee->ref_kind = RefKind::Function;
                 callee->ref_name = name;
+                if (fn->is_unsafe) {
+                    requireUnsafe(e->loc, "calling unsafe function '" + name + "'");
+                }
                 size_t n = fn->resolved_params.size();
                 if (e->args.size() != n) {
                     fail(e->loc, "function '" + name + "' expects " + std::to_string(n) +
@@ -4475,6 +4591,10 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
             fail(e->loc, "method '" + typeName + "::" + methodName +
                              "' requires a receiver; call it as value." + methodName + "(...)");
         }
+        if (m.decl && m.decl->is_unsafe) {
+            requireUnsafe(e->loc, "calling unsafe function '" + typeName + "::" +
+                                      methodName + "'");
+        }
         foundImpl = impl;
         found = &m;
         break;
@@ -4601,7 +4721,8 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         rt->kind == TypeKind::Json || rt->kind == TypeKind::Mutex ||
         rt->kind == TypeKind::MutexGuard || rt->kind == TypeKind::RwLock ||
         rt->kind == TypeKind::RwReadGuard || rt->kind == TypeKind::RwWriteGuard ||
-        rt->kind == TypeKind::Condvar || rt->kind == TypeKind::Once) {
+        rt->kind == TypeKind::Condvar || rt->kind == TypeKind::Once ||
+        rt->kind == TypeKind::Pointer) {
         return checkBuiltinMethod(e, rt, name, expected);
     }
     if (rt->kind == TypeKind::String) {
@@ -4641,6 +4762,9 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             fail(e->loc, "no method '" + name + "' on trait object '" + typeToString(rt) +
                              "' (only methods declared by trait '" + tr->name +
                              "' can be called dynamically)");
+        }
+        if (found->is_unsafe) {
+            requireUnsafe(e->loc, "calling unsafe method '" + name + "'");
         }
         std::unordered_map<long long, TypePtr> subst;
         subst[typeParamKey(tr->owner_id, 0)] = rt;
@@ -4687,6 +4811,9 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
                 fail(e->loc, "method '" + name + "' is static; call it as " +
                                  (rt->sdef ? rt->sdef->name : rt->edef->name) + "::" + name +
                                  "(...)");
+            }
+            if (m.decl && m.decl->is_unsafe) {
+                requireUnsafe(e->loc, "calling unsafe method '" + name + "'");
             }
             std::unordered_map<long long, TypePtr> binds;
             if (!matchTypePattern(impl->target, rt, binds)) continue;
@@ -4757,6 +4884,9 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         ImplInfo* timpl = findTraitImplForMethod(rt, name, &trait, e->loc);
         if (timpl) {
             MethodInfo& m = timpl->methods[timpl->method_index[name]];
+            if (m.decl && m.decl->is_unsafe) {
+                requireUnsafe(e->loc, "calling unsafe method '" + name + "'");
+            }
             std::unordered_map<long long, TypePtr> binds;
             if (!matchTypePattern(timpl->target, rt, binds)) {
                 fail(e->loc, "internal error: trait impl target did not match receiver");
@@ -4887,6 +5017,9 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             fail(e->loc, "no method '" + name + "' on type '" + typeToString(rt) +
                              "' (the bounds of the associated type declare no such method)");
         }
+        if (foundMethod->is_unsafe) {
+            requireUnsafe(e->loc, "calling unsafe method '" + name + "'");
+        }
         std::unordered_map<long long, TypePtr> subst;
         subst[typeParamKey(foundTrait->owner_id, 0)] = rt;
         std::vector<TypePtr> freshMethodArgs;
@@ -4942,6 +5075,9 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
     ImplInfo* timpl = findTraitImplForMethod(rt, name, &trait, e->loc);
     if (timpl) {
         MethodInfo& m = timpl->methods[timpl->method_index[name]];
+        if (m.decl && m.decl->is_unsafe) {
+            requireUnsafe(e->loc, "calling unsafe method '" + name + "'");
+        }
         std::unordered_map<long long, TypePtr> binds;
         if (!matchTypePattern(timpl->target, rt, binds)) {
             fail(e->loc, "internal error: trait impl target did not match receiver");
@@ -5050,6 +5186,115 @@ TypePtr Sema::checkBuiltinCall(const ExprPtr& e, const std::string& name,
     auto floatT = [&]() { return makePrimType(TypeKind::Float); };
     auto boolT = [&]() { return makePrimType(TypeKind::Bool); };
     auto strT = [&]() { return makePrimType(TypeKind::String); };
+
+    if (name == "size_of" || name == "align_of" || name == "offset_of") {
+        if (name == "offset_of") {
+            needArgs(1);
+        } else {
+            needArgs(0);
+        }
+        if (e->call_type_args.size() != 1) {
+            fail(e->loc, "builtin '" + name + "' expects 1 type argument, got " +
+                             std::to_string(e->call_type_args.size()));
+        }
+        TypePtr t = normalizeType(
+            resolveTypeExpr(e->call_type_args[0], current_type_params_, false), true, e->loc);
+        if (name == "offset_of") {
+            if (t->kind != TypeKind::Struct || !t->sdef) {
+                fail(e->loc, "offset_of requires a struct type, found '" + typeToString(t) + "'");
+            }
+            if (e->args[0]->kind != Expr::Kind::StringLit) {
+                fail(e->args[0]->loc, "offset_of requires a field name string literal");
+            }
+            checkExpr(e->args[0], strT());
+            const std::string fieldName = e->args[0]->str_value;
+            int idx = -1;
+            for (size_t i = 0; i < t->sdef->fields.size(); ++i) {
+                if (t->sdef->fields[i].name == fieldName) {
+                    idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (idx < 0) {
+                fail(e->loc, "struct '" + t->sdef->name + "' has no field '" + fieldName + "'");
+            }
+            if (typeSizeOf(t) < 0) {
+                fail(e->loc, "cannot compute offset_of for type '" + typeToString(t) +
+                                 "' at compile time (type must be concrete and sized)");
+            }
+            StructLayout layout = computeStructLayout(t->sdef, t->args);
+            if (idx >= static_cast<int>(layout.offsets.size())) {
+                fail(e->loc, "cannot compute offset_of for field '" + fieldName +
+                                 "' of struct '" + t->sdef->name + "'");
+            }
+            e->int_value = layout.offsets[static_cast<size_t>(idx)];
+            return intT();
+        }
+        long long v = name == "size_of" ? typeSizeOf(t) : typeAlignOf(t);
+        if (v < 0) {
+            fail(e->loc, "cannot compute " + name + " of type '" + typeToString(t) +
+                             "' at compile time (type must be concrete and sized)");
+        }
+        e->int_value = v;
+        return intT();
+    }
+
+    if (name == "addr_of" || name == "addr_of_mut") {
+        needArgs(1);
+        bool wantMut = name == "addr_of_mut";
+        ExprPtr place = e->args[0];
+        TypePtr pointee;
+        if (place->kind == Expr::Kind::Unary && place->op == "*") {
+            TypePtr pt = pruneType(checkExpr(place->a));
+            if (pt->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+            if (pt->kind != TypeKind::Pointer || pt->args.empty()) {
+                fail(place->loc, "cannot take the address of a dereference of type " +
+                                     typeToString(pt) + " (raw pointer required)");
+            }
+            if (wantMut && !pt->isMut) {
+                fail(place->loc, "cannot take a mutable raw pointer through a '*const' "
+                                 "pointer; use a '*mut' pointer");
+            }
+            pointee = pt->args[0];
+            place->type = pointee;
+        } else {
+            if (place->kind != Expr::Kind::Ident && place->kind != Expr::Kind::Field &&
+                place->kind != Expr::Kind::Index) {
+                fail(place->loc, name + " requires a place expression (variable, field, "
+                                        "array element, or dereference)");
+            }
+            pointee = pruneType(checkExpr(place));
+            if (pointee->kind == TypeKind::Never) return makePrimType(TypeKind::Never);
+            if (place->kind == Expr::Kind::Ident && place->ref_kind != RefKind::Local) {
+                fail(place->loc, "cannot take the address of '" + place->str_value +
+                                     "' (not a variable or place)");
+            }
+            if (wantMut) isMutablePlace(place, e->loc, name + " argument");
+            if (place->kind == Expr::Kind::Ident) {
+                VarInfo* v = lookupVar(place->str_value);
+                if (v && v->lambda_depth != current_lambda_depth_) {
+                    fail(place->loc, "cannot take the address of variable '" +
+                                         place->str_value +
+                                         "' captured by value in a closure");
+                }
+            }
+            if (place->kind == Expr::Kind::Index && place->a) {
+                TypePtr base = pruneType(place->a->type);
+                if (base->kind == TypeKind::String) {
+                    fail(place->loc, "cannot take the address of a string element");
+                }
+                if (base->kind == TypeKind::Map) {
+                    fail(place->loc, "cannot take the address of a map element");
+                }
+                if (base->kind == TypeKind::Array && !base->args.empty() &&
+                    pruneType(base->args[0])->kind == TypeKind::Bool) {
+                    fail(place->loc, "cannot take the address of a Bool array element "
+                                     "(Bool arrays are bit-packed)");
+                }
+            }
+        }
+        return makePointerType(pointee, wantMut);
+    }
 
     if (name == "print" || name == "println" || name == "eprintln") {
         if (e->args.size() >= 2) {
@@ -5407,6 +5652,41 @@ TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
                              typeToString(target));
         }
     };
+
+    if (rt->kind == TypeKind::Pointer) {
+        TypePtr pointee = rt->args.empty() ? nullptr : rt->args[0];
+        if (!pointee) fail(e->loc, "internal error: raw pointer without pointee type");
+        if (name == "is_null") {
+            needArgs(0);
+            return finish(boolT());
+        }
+        if (name == "add" || name == "sub" || name == "offset" ||
+            name == "byte_add" || name == "byte_sub") {
+            needArgs(1);
+            requireUnsafe(e->loc, "pointer arithmetic on a raw pointer");
+            arg(0, intT());
+            return finish(rt);
+        }
+        if (name == "read" || name == "read_volatile") {
+            needArgs(0);
+            requireUnsafe(e->loc, name == "read_volatile"
+                                      ? "volatile read through a raw pointer"
+                                      : "reading through a raw pointer");
+            return finish(pointee);
+        }
+        if (name == "write" || name == "write_volatile") {
+            needArgs(1);
+            if (!rt->isMut) {
+                fail(e->loc, "cannot write through a '*const' pointer; use a '*mut' pointer");
+            }
+            requireUnsafe(e->loc, name == "write_volatile"
+                                      ? "volatile write through a raw pointer"
+                                      : "writing through a raw pointer");
+            arg(0, pointee);
+            return finish(unitT());
+        }
+        fail(e->loc, "no method '" + name + "' on raw pointer type '" + typeToString(rt) + "'");
+    }
 
     if (rt->kind == TypeKind::Json) {
         auto jsonT = [&]() { return makePrimType(TypeKind::Json); };

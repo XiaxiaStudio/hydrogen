@@ -35,10 +35,12 @@ using TestDeclPtr = std::shared_ptr<TestDecl>;
 // ---------------------------------------------------------------------------
 
 struct TypeExpr {
-    enum class Kind { Named, Function, Dyn, Projection };
+    enum class Kind { Named, Function, Dyn, Projection, Pointer };
     Kind kind = Kind::Named;
     SourceLoc loc;
     std::string name;
+    // Pointer type syntax `*const T` / `*mut T`: `name` is "const" or "mut"
+    // and args[0] is the pointee type.
     std::vector<std::shared_ptr<TypeExpr>> args;
     std::vector<std::shared_ptr<TypeExpr>> params;
     std::shared_ptr<TypeExpr> ret;
@@ -175,6 +177,7 @@ struct Expr {
         Ident,
         Unary,
         Binary,
+        Cast,
         Assign,
         Call,
         MethodCall,
@@ -211,6 +214,16 @@ struct Expr {
     ExprPtr a;
     ExprPtr b;
     ExprPtr c;  // else branch for If
+
+    // `unsafe { ... }` block expression: the block is evaluated in unsafe
+    // context (raw pointer dereference, pointer arithmetic, volatile access).
+    bool is_unsafe = false;
+    // `expr as Type` cast target (only integer <-> raw pointer and pointer
+    // <-> pointer casts are allowed; see semantics in docs/SPEC.md).
+    TypeExprPtr cast_type;
+    // Explicit type arguments from turbofish syntax (`size_of::<T>()`); only
+    // valid on the layout builtins size_of/align_of/offset_of.
+    std::vector<TypeExprPtr> call_type_args;
 
     std::vector<ExprPtr> args;
     std::vector<std::pair<ExprPtr, ExprPtr>> pairs;  // map literal
@@ -305,6 +318,7 @@ struct FnDecl {
     std::vector<Param> params;
     TypeExprPtr ret_type;  // nullptr means Unit
     BlockPtr body;         // nullptr for trait method signatures
+    bool is_unsafe = false;
 
     // Filled by semantic analysis.
     int owner_id = -1;
@@ -329,6 +343,10 @@ struct StructDecl {
     SourceLoc loc;
     std::vector<TypeParamDecl> type_params;
     std::vector<StructField> fields;
+    // `#[repr(C)]`, `#[repr(packed)]`, `#[repr(align(N))]` attributes.
+    bool reprC = false;
+    bool reprPacked = false;
+    int reprAlign = 0;
 
     int owner_id = -1;
     int type_param_count = 0;
@@ -348,6 +366,11 @@ struct EnumDecl {
     std::vector<TypeParamDecl> type_params;
     std::vector<EnumVariant> variants;
     bool builtin = false;
+    // Parsed `#[repr(...)]` hints; rejected for enums by Sema (clear
+    // "only supported on structs" diagnostic).
+    bool reprC = false;
+    bool reprPacked = false;
+    int reprAlign = 0;
 
     int owner_id = -1;
     int type_param_count = 0;

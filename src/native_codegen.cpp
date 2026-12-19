@@ -271,6 +271,8 @@ bool NativeCodegen::isDynComparable(const TypePtr& tIn, int depth) const {
             case TypeKind::Json:
             case TypeKind::Dyn:
                 return true;
+            case TypeKind::Pointer:
+                return true;
             case TypeKind::Array:
             case TypeKind::Box:
                 return !t->args.empty() && check(t->args[0], d + 1);
@@ -342,6 +344,8 @@ void NativeCodegen::requireConcrete(const TypePtr& tIn, const SourceLoc& loc,
                 t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
                 t->kind == TypeKind::RwWriteGuard) && !t->args.empty()) {
         requireConcrete(t->args[0], loc, what);
+    } else if (t->kind == TypeKind::Pointer && !t->args.empty()) {
+        requireConcrete(t->args[0], loc, what);
     } else if (t->kind == TypeKind::Map && t->args.size() == 2) {
         requireConcrete(t->args[0], loc, what);
         requireConcrete(t->args[1], loc, what);
@@ -411,6 +415,9 @@ std::string NativeCodegen::mangleType(const TypePtr& tIn) const {
                    (tr ? tr->name : std::string("?")) + "Z";
         }
         case TypeKind::JoinHandle: return "H";
+        case TypeKind::Pointer:
+            return std::string("P") + (t->isMut ? "m" : "c") +
+                   (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
         case TypeKind::Projection:
             unsupported(SourceLoc{}, "native backend: unresolved associated type projection '" +
                                          typeToString(t) + "' in type mangling");
@@ -765,6 +772,7 @@ bool NativeCodegen::isScalarLocalType(const TypePtr& t) const {
         case TypeKind::Bool:
         case TypeKind::Float:
         case TypeKind::String:
+        case TypeKind::Pointer:
             return true;
         default:
             return false;
@@ -808,6 +816,7 @@ void walkExprBlocks(const ExprPtr& e, const Fn& visitBlock) {
         case Expr::Kind::Call:
         case Expr::Kind::MethodCall:
         case Expr::Kind::Unary:
+        case Expr::Kind::Cast:
         case Expr::Kind::Binary:
         case Expr::Kind::Assign:
         case Expr::Kind::Index:
@@ -833,6 +842,46 @@ void walkExprBlocks(const ExprPtr& e, const Fn& visitBlock) {
         default:
             break;
     }
+}
+
+// True when an expression tree mentions `addr_of(x)` / `addr_of_mut(x)`.
+// Functions that take addresses of locals cannot keep those locals in
+// callee-saved registers (the address must be a real stack slot), so the
+// register-promotion plan is disabled for the whole function.
+static bool exprUsesAddrOf(const ExprPtr& e);
+static bool blockUsesAddrOf(const BlockPtr& b) {
+    if (!b) return false;
+    for (auto& s : b->stmts) {
+        if (!s) continue;
+        if (exprUsesAddrOf(s->expr) || exprUsesAddrOf(s->target) ||
+            exprUsesAddrOf(s->value) || exprUsesAddrOf(s->iter_expr) ||
+            blockUsesAddrOf(s->block)) {
+            return true;
+        }
+    }
+    return exprUsesAddrOf(b->tail);
+}
+static bool exprUsesAddrOf(const ExprPtr& e) {
+    if (!e) return false;
+    if (e->kind == Expr::Kind::Call && e->a && e->a->kind == Expr::Kind::Ident &&
+        (e->a->str_value == "addr_of" || e->a->str_value == "addr_of_mut")) {
+        return true;
+    }
+    if (exprUsesAddrOf(e->a) || exprUsesAddrOf(e->b) || exprUsesAddrOf(e->c)) return true;
+    for (auto& a : e->args) {
+        if (exprUsesAddrOf(a)) return true;
+    }
+    for (auto& kv : e->pairs) {
+        if (exprUsesAddrOf(kv.first) || exprUsesAddrOf(kv.second)) return true;
+    }
+    for (auto& f : e->fields) {
+        if (exprUsesAddrOf(f.second)) return true;
+    }
+    for (auto& arm : e->arms) {
+        if (exprUsesAddrOf(arm.guard) || exprUsesAddrOf(arm.body)) return true;
+    }
+    if (blockUsesAddrOf(e->block)) return true;
+    return exprUsesAddrOf(e->lambda_body);
 }
 
 int NativeCodegen::countPointerLocals(const BlockPtr& b) const {
@@ -1223,6 +1272,128 @@ void NativeCodegen::evalToStrBits(const ExprPtr& e) {
     emitToStrBits(c);
 }
 
+// Width-aware field access. `off` is a byte offset inside a struct object;
+// 8-byte loads/stores may be unaligned for repr(packed) fields, so fall back
+// to computing the address when the offset is not a legal scaled offset.
+void NativeCodegen::emitLoadBitsAt(int baseReg, long long off, int widthBytes, int dstReg) {
+    auto scratchFor = [&]() {
+        if (baseReg != X16 && dstReg != X16) return X16;
+        if (baseReg != X17 && dstReg != X17) return X17;
+        if (baseReg != X18 && dstReg != X18) return X18;
+        return X15;
+    };
+    if (widthBytes == 1 && off >= 0 && off <= 4095) {
+        asm_.ldrb(dstReg, baseReg, static_cast<uint32_t>(off));
+        return;
+    }
+    if (widthBytes == 8 && off >= 0 && off % 8 == 0 && off <= 32760) {
+        asm_.ldr(dstReg, baseReg, static_cast<uint32_t>(off));
+        return;
+    }
+    int tmp = scratchFor();
+    if (off == 0) {
+        if (tmp != baseReg) asm_.mov(tmp, baseReg);
+    } else if (off > 0 && off <= 4095) {
+        asm_.addi(tmp, baseReg, static_cast<uint32_t>(off));
+    } else {
+        asm_.movImm(tmp, static_cast<uint64_t>(off));
+        asm_.add(tmp, baseReg, tmp);
+    }
+    if (widthBytes == 1) asm_.ldrb(dstReg, tmp, 0);
+    else asm_.ldr(dstReg, tmp, 0);
+}
+
+void NativeCodegen::emitStoreBitsAt(int baseReg, long long off, int widthBytes, int srcReg) {
+    auto scratchFor = [&]() {
+        if (baseReg != X16 && srcReg != X16) return X16;
+        if (baseReg != X17 && srcReg != X17) return X17;
+        if (baseReg != X18 && srcReg != X18) return X18;
+        return X15;
+    };
+    if (widthBytes == 1 && off >= 0 && off <= 4095) {
+        asm_.strb(srcReg, baseReg, static_cast<uint32_t>(off));
+        return;
+    }
+    if (widthBytes == 8 && off >= 0 && off % 8 == 0 && off <= 32760) {
+        asm_.str(srcReg, baseReg, static_cast<uint32_t>(off));
+        return;
+    }
+    int tmp = scratchFor();
+    if (off == 0) {
+        if (tmp != baseReg) asm_.mov(tmp, baseReg);
+    } else if (off > 0 && off <= 4095) {
+        asm_.addi(tmp, baseReg, static_cast<uint32_t>(off));
+    } else {
+        asm_.movImm(tmp, static_cast<uint64_t>(off));
+        asm_.add(tmp, baseReg, tmp);
+    }
+    if (widthBytes == 1) asm_.strb(srcReg, tmp, 0);
+    else asm_.str(srcReg, tmp, 0);
+}
+
+void NativeCodegen::emitLoadField(int baseReg, const TypePtr& structT, int idx,
+                                  const TypePtr& fieldT, int dstReg) {
+    TypePtr st = concrete(structT);
+    TypePtr ft = concrete(fieldT);
+    long long off = 0;
+    if (st && st->kind == TypeKind::Struct && st->sdef) {
+        StructLayout layout = computeStructLayout(st->sdef, st->args);
+        if (idx >= 0 && idx < static_cast<int>(layout.offsets.size())) {
+            off = layout.offsets[static_cast<size_t>(idx)];
+        }
+    }
+    if (ft && ft->kind == TypeKind::Unit) {
+        asm_.movz(dstReg, 0);
+        return;
+    }
+    bool isByte = ft && ft->kind == TypeKind::Bool;
+    emitLoadBitsAt(baseReg, off, isByte ? 1 : 8, dstReg);
+}
+
+void NativeCodegen::emitStoreField(int baseReg, const TypePtr& structT, int idx,
+                                   const TypePtr& fieldT, int srcReg) {
+    TypePtr st = concrete(structT);
+    TypePtr ft = concrete(fieldT);
+    if (ft && ft->kind == TypeKind::Unit) return;
+    long long off = 0;
+    if (st && st->kind == TypeKind::Struct && st->sdef) {
+        StructLayout layout = computeStructLayout(st->sdef, st->args);
+        if (idx >= 0 && idx < static_cast<int>(layout.offsets.size())) {
+            off = layout.offsets[static_cast<size_t>(idx)];
+        }
+    }
+    bool isByte = ft && ft->kind == TypeKind::Bool;
+    emitStoreBitsAt(baseReg, off, isByte ? 1 : 8, srcReg);
+}
+
+void NativeCodegen::emitLoadPtrValue(const TypePtr& pointeeIn) {
+    TypePtr t = concrete(pointeeIn);
+    if (!t || t->kind == TypeKind::Unit) {
+        asm_.movz(X0, 0);
+        return;
+    }
+    if (t->kind == TypeKind::Bool) {
+        asm_.ldrb(X0, X0, 0);
+        return;
+    }
+    if (t->kind == TypeKind::Float) {
+        asm_.ldr(X16, X0, 0);
+        asm_.fmovDX(D0, X16);
+        return;
+    }
+    asm_.ldr(X0, X0, 0);
+}
+
+void NativeCodegen::emitStorePtrValue(int addrReg, const TypePtr& pointeeIn, int valReg) {
+    TypePtr t = concrete(pointeeIn);
+    if (!t || t->kind == TypeKind::Unit) return;
+    if (t->kind == TypeKind::Bool) {
+        asm_.strb(valReg, addrReg, 0);
+        return;
+    }
+    asm_.str(valReg, addrReg, 0);
+}
+
 void NativeCodegen::emitPlaceAddr(const ExprPtr& e) {
     if (!e) unsupported(SourceLoc{}, "internal error: empty assignment target");
     if (e->kind == Expr::Kind::Ident) {
@@ -1248,7 +1419,25 @@ void NativeCodegen::emitPlaceAddr(const ExprPtr& e) {
         }
         if (idx < 0) unsupported(e->loc, "unknown struct field '" + e->op + "'");
         evalExpr(e->a);
-        if (idx > 0) asm_.addi(X0, X0, static_cast<uint32_t>(idx * 8));
+        {
+            StructLayout layout = computeStructLayout(bt->sdef, bt->args);
+            long long off = idx >= 0 && idx < static_cast<int>(layout.offsets.size())
+                                ? layout.offsets[static_cast<size_t>(idx)]
+                                : 0;
+            if (off != 0) {
+                if (off > 0 && off <= 4095) {
+                    asm_.addi(X0, X0, static_cast<uint32_t>(off));
+                } else {
+                    asm_.movImm(X16, static_cast<uint64_t>(off));
+                    asm_.add(X0, X0, X16);
+                }
+            }
+        }
+        return;
+    }
+    if (e->kind == Expr::Kind::Unary && e->op == "*") {
+        // `*p` as a place: the address is the pointer value itself.
+        evalExpr(e->a);
         return;
     }
     if (e->kind == Expr::Kind::Index) {
@@ -1404,6 +1593,7 @@ void NativeCodegen::emitCloneHelper(const TypePtr& tIn, const std::string& label
 
     if (t->kind == TypeKind::Struct) {
         auto fields = structFieldTypes(t);
+        StructLayout layout = computeStructLayout(t->sdef, t->args);
         std::vector<std::string> clones;
         bool deep = false;
         for (auto& f : fields) {
@@ -1412,21 +1602,21 @@ void NativeCodegen::emitCloneHelper(const TypePtr& tIn, const std::string& label
         }
         if (!deep) {
             ldLocal(X0, srcSlot);
-            asm_.movImm(X1, static_cast<uint64_t>(fields.size()) * 8);
+            asm_.movImm(X1, static_cast<uint64_t>(layout.size));
             asm_.bl(ensureCopyBlockHelper());
             helperEpilogue(frameAt);
             return;
         }
         int dstSlot = allocSlot();
-        asm_.movImm(X0, static_cast<uint64_t>(fields.size()) * 8);
+        asm_.movImm(X0, static_cast<uint64_t>(layout.size));
         asm_.bl("h_rt_alloc");
         stLocal(X0, dstSlot);
         for (size_t i = 0; i < fields.size(); ++i) {
             ldLocal(X1, srcSlot);
-            asm_.ldr(X0, X1, static_cast<uint32_t>(i * 8));
+            emitLoadField(X1, t, static_cast<int>(i), fields[i], X0);
             if (!clones[i].empty()) asm_.bl(clones[i]);
             ldLocal(X1, dstSlot);
-            asm_.str(X0, X1, static_cast<uint32_t>(i * 8));
+            emitStoreField(X1, t, static_cast<int>(i), fields[i], X0);
         }
         ldLocal(X0, dstSlot);
         helperEpilogue(frameAt);
@@ -1546,7 +1736,8 @@ void NativeCodegen::emitEqHelper(const TypePtr& tIn, const std::string& label) {
         asm_.b("h_dyn_eq");
         return;
     }
-    if (t->kind == TypeKind::Int || t->kind == TypeKind::Bool) {
+    if (t->kind == TypeKind::Int || t->kind == TypeKind::Bool ||
+        t->kind == TypeKind::Pointer) {
         asm_.cmp(X0, X1);
         asm_.cset(X0, EQ);
         asm_.ret();
@@ -1629,9 +1820,9 @@ void NativeCodegen::emitEqHelper(const TypePtr& tIn, const std::string& label) {
         for (size_t i = 0; i < fields.size(); ++i) {
             std::string feq = ensureEqHelper(fields[i]);
             ldLocal(X1, aSlot);
-            asm_.ldr(X0, X1, static_cast<uint32_t>(i * 8));
+            emitLoadField(X1, t, static_cast<int>(i), fields[i], X0);
             ldLocal(X1, bSlot);
-            asm_.ldr(X1, X1, static_cast<uint32_t>(i * 8));
+            emitLoadField(X1, t, static_cast<int>(i), fields[i], X1);
             asm_.bl(feq);
             asm_.cbz(X0, falseLabel);
         }
@@ -2183,7 +2374,10 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
         setAcc(sname + " {");
         for (size_t i = 0; i < fields.size(); ++i) {
             appendConst(std::string(i == 0 ? " " : ", ") + t->sdef->fields[i].name + ": ");
-            int fs = loadAt(static_cast<int>(i * 8));
+            int fs = allocSlot();
+            ldLocal(X1, vSlot);
+            emitLoadField(X1, t, static_cast<int>(i), fields[i], X0);
+            stLocal(X0, fs);
             appendValueSlot(fs, fields[i]);
         }
         appendConst(" }");
@@ -2703,6 +2897,12 @@ size_t NativeCodegen::emitPrologueAndParams(const std::vector<std::string>& para
         }
         numericPlan += countScalarLocals(fn_->body);
         pointerPlan += countPointerLocals(fn_->body);
+        if (blockUsesAddrOf(fn_->body)) {
+            // Taking the address of a local requires it to live in its stack
+            // slot, so skip register promotion for this function entirely.
+            numericPlan = 0;
+            pointerPlan = 0;
+        }
         int ptrBudget = 0;
         if (numericPlan <= 10 && pointerPlan > 0) {
             ptrBudget = std::min(pointerPlan, 10 - numericPlan);
@@ -3733,11 +3933,16 @@ bool NativeCodegen::isFreshExpr(const ExprPtr& e) const {
         case Expr::Kind::StructInit:
         case Expr::Kind::Call:
         case Expr::Kind::MethodCall:
-        case Expr::Kind::Unary:
+        case Expr::Kind::Cast:
         case Expr::Kind::Binary:
         case Expr::Kind::Assign:
         case Expr::Kind::Try:
         case Expr::Kind::Range:
+            return true;
+        case Expr::Kind::Unary:
+            // A dereference of a raw pointer borrows the pointee memory, so
+            // aggregate values must be cloned by evalOwned like other places.
+            if (e->op == "*") return !needsClone(e->type);
             return true;
         case Expr::Kind::Ident:
             return e->ref_kind == RefKind::EnumCtor || e->ref_kind == RefKind::BuiltinConst;
@@ -3881,6 +4086,9 @@ void NativeCodegen::evalExprCore(const ExprPtr& e) {
         case Expr::Kind::Binary:
             evalBinary(e);
             break;
+        case Expr::Kind::Cast:
+            evalExpr(e->a);
+            break;
         case Expr::Kind::Assign:
             evalAssign(e);
             break;
@@ -3901,7 +4109,7 @@ void NativeCodegen::evalExprCore(const ExprPtr& e) {
             }
             if (idx < 0) unsupported(e->loc, "unknown struct field '" + e->op + "'");
             evalExpr(e->a);
-            asm_.ldr(X0, X0, static_cast<uint32_t>(idx * 8));
+            emitLoadField(X0, bt, idx, e->type, X0);
             if (isFloatT(e->type)) asm_.fmovDX(D0, X0);
             break;
         }
@@ -3943,6 +4151,12 @@ void NativeCodegen::evalExprCore(const ExprPtr& e) {
 // ---------------------------------------------------------------------------
 
 void NativeCodegen::evalUnary(const ExprPtr& e) {
+    if (e->op == "*") {
+        evalExpr(e->a);
+        TypePtr pt = concrete(e->type);
+        emitLoadPtrValue(pt);
+        return;
+    }
     TypePtr ot = concrete(e->a->type);
     evalExpr(e->a);
     if (!ot || ot->kind == TypeKind::Never) {
@@ -4926,11 +5140,15 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
     if (op == "=") {
         evalOwned(e->b, tt);
         ldLocal(X1, addrSlot);
-        if (isFloatT(tt)) {
+        if (tt && tt->kind == TypeKind::Unit) {
+            // Unit-typed struct fields are zero-sized; a generic array element
+            // still occupies an 8-byte slot, so store the zero value there.
+            if (target->kind == Expr::Kind::Index) asm_.str(X0, X1, 0);
+        } else if (isFloatT(tt)) {
             asm_.fmovXD(X16, D0);
-            asm_.str(X16, X1, 0);
+            emitStorePtrValue(X1, tt, X16);
         } else {
-            asm_.str(X0, X1, 0);
+            emitStorePtrValue(X1, tt, X0);
         }
     } else {
         std::string bop = compoundBaseOp(op);
@@ -5161,8 +5379,9 @@ void NativeCodegen::evalStructInit(const ExprPtr& e) {
     }
     StructDecl* sd = st->sdef;
     auto fields = structFieldTypes(st);
+    StructLayout layout = computeStructLayout(sd, st->args);
     int ptrSlot = allocSlot();
-    asm_.movImm(X0, static_cast<uint64_t>(fields.size()) * 8);
+    asm_.movImm(X0, static_cast<uint64_t>(layout.size));
     asm_.bl("h_rt_alloc");
     stLocal(X0, ptrSlot);
     for (auto& f : e->fields) {
@@ -5176,9 +5395,9 @@ void NativeCodegen::evalStructInit(const ExprPtr& e) {
         ldLocal(X1, ptrSlot);
         if (isFloatT(ft)) {
             asm_.fmovXD(X16, D0);
-            asm_.str(X16, X1, static_cast<uint32_t>(idx * 8));
+            emitStoreField(X1, st, idx, ft, X16);
         } else {
-            asm_.str(X0, X1, static_cast<uint32_t>(idx * 8));
+            emitStoreField(X1, st, idx, ft, X0);
         }
     }
     ldLocal(X0, ptrSlot);
@@ -5373,7 +5592,7 @@ void NativeCodegen::emitPatternMatch(const PatternPtr& p, const TypePtr& valTIn,
             for (size_t i = 0; i < p->args.size(); ++i) {
                 int subSlot = allocSlot();
                 ldLocal(X1, valSlot);
-                asm_.ldr(X0, X1, static_cast<uint32_t>(i * 8));
+                emitLoadField(X1, st, static_cast<int>(i), fields[i], X0);
                 stLocal(X0, subSlot);
                 emitPatternMatch(p->args[i], fields[i], subSlot, failLabel, bindings);
             }
@@ -6468,6 +6687,21 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
                                     " argument(s), got " + std::to_string(e->args.size()));
         }
     };
+    if (name == "size_of" || name == "align_of" || name == "offset_of") {
+        // Compile-time layout constants computed by Sema (stored in int_value).
+        asm_.movImm(X0, static_cast<uint64_t>(e->int_value));
+        return;
+    }
+    if (name == "addr_of" || name == "addr_of_mut") {
+        need(1);
+        ExprPtr place = e->args[0];
+        if (place->kind == Expr::Kind::Unary && place->op == "*") {
+            evalExpr(place->a);
+        } else {
+            emitPlaceAddr(place);
+        }
+        return;
+    }
     if (name == "print" || name == "println") {
         emitPrintLike(e, name == "println");
         return;
@@ -7640,6 +7874,71 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
         return;
     }
     if (e->method_kind == MethodKind::Builtin) {
+        if (rt->kind == TypeKind::Pointer) {
+            TypePtr pointee = rt->args.empty() ? nullptr : concrete(rt->args[0]);
+            if (!pointee) {
+                unsupported(e->loc, "internal error: raw pointer without a pointee type");
+            }
+            if (name == "is_null") {
+                evalExpr(recv);
+                asm_.cmpi(X0, 0);
+                asm_.cset(X0, EQ);
+                return;
+            }
+            if (name == "add" || name == "sub" || name == "offset" ||
+                name == "byte_add" || name == "byte_sub") {
+                long long scale = (name == "byte_add" || name == "byte_sub")
+                                      ? 1
+                                      : typeSizeOf(pointee);
+                if (scale < 0) {
+                    unsupported(e->loc, "cannot compute pointer arithmetic scale for type '" +
+                                            typeToString(pointee) + "'");
+                }
+                evalExpr(recv);
+                pushX(X0);
+                evalExpr(e->args[0]);
+                popX(X1);  // X1 = pointer, X0 = count
+                if (scale == 0) {
+                    // Zero-sized pointee (`Unit`): pointer arithmetic is a
+                    // no-op (the address is unchanged).
+                    asm_.mov(X0, X1);
+                    return;
+                }
+                if (scale > 1) {
+                    asm_.movImm(X2, static_cast<uint64_t>(scale));
+                    asm_.mul(X0, X0, X2);
+                }
+                if (name == "sub" || name == "byte_sub") asm_.sub(X0, X1, X0);
+                else asm_.add(X0, X1, X0);
+                return;
+            }
+            if (name == "read" || name == "read_volatile") {
+                // Volatile reads lower to exactly one ldr/ldrb with no
+                // compiler-side reordering or DCE (the native backend never
+                // optimises memory accesses away).
+                evalExpr(recv);
+                emitLoadPtrValue(pointee);
+                if (needsClone(pointee)) emitCloneValue(pointee);
+                return;
+            }
+            if (name == "write" || name == "write_volatile") {
+                int addrSlot = allocSlot();
+                evalExpr(recv);
+                stLocal(X0, addrSlot);
+                evalOwned(e->args[0], pointee);
+                int valReg = X0;
+                if (isFloatT(pointee)) {
+                    asm_.fmovXD(X16, D0);
+                    valReg = X16;
+                }
+                ldLocal(X1, addrSlot);
+                emitStorePtrValue(X1, pointee, valReg);
+                asm_.movz(X0, 0);
+                return;
+            }
+            unsupported(e->loc, "raw pointer method '" + name +
+                                    "' is not supported by the native backend yet");
+        }
         if (rt->kind == TypeKind::Iterator) {
             emitIteratorMethod(e, rt, name);
             return;
@@ -7925,7 +8224,7 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
         }
         int clSlot = allocSlot();
         evalExpr(recv);
-        asm_.ldr(X0, X0, static_cast<uint32_t>(idx * 8));
+        emitLoadField(X0, rt, idx, ft, X0);
         stLocal(X0, clSlot);
         emitArgSetup(ft->args, e->args);
         loadCallRegs(ft->args);

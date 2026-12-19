@@ -106,6 +106,10 @@ private:
     TypePtr current_ret_;
     int current_lambda_depth_ = 0;
     int loop_depth_ = 0;
+    // > 0 while checking the body of an `unsafe fn` or an `unsafe { ... }`
+    // block. Raw pointer dereference / pointer arithmetic / volatile accesses
+    // and calls to unsafe functions are only allowed in unsafe context.
+    int unsafe_depth_ = 0;
     bool allow_return_ = false;
     std::vector<std::unordered_set<std::string>*> active_lambda_captures_;
     std::vector<std::string> protected_iter_roots_;
@@ -136,6 +140,7 @@ private:
 
     // Utilities
     [[noreturn]] void fail(const SourceLoc& loc, const std::string& msg) const;
+    void requireUnsafe(const SourceLoc& loc, const std::string& what) const;
     int freshOwnerId() { return next_owner_id_++; }
     TypePtr freshTypeVar() { return makeTypeVarType(next_var_id_++); }
 

@@ -133,6 +133,25 @@ bool Parser::consumeTypeGt() {
 
 TypeExprPtr Parser::parseType() {
     NestGuard ng(*this);
+    // Raw pointer type: `*const T` / `*mut T`.
+    if (check(TokKind::Star)) {
+        const Token& star = advance();
+        bool isMut = false;
+        if (match(TokKind::KwConst)) {
+            isMut = false;
+        } else if (checkIdent("mut")) {
+            advance();
+            isMut = true;
+        } else {
+            errorHere("expected 'const' or 'mut' after '*' in a raw pointer type");
+        }
+        auto pointee = parseType();
+        auto t = newTypeExpr(star.loc);
+        t->kind = TypeExpr::Kind::Pointer;
+        t->name = isMut ? "mut" : "const";
+        t->args.push_back(pointee);
+        return t;
+    }
     bool fnPrefix = match(TokKind::KwFn);
     if (fnPrefix || check(TokKind::LParen)) {
         SourceLoc loc = peek().loc;
@@ -294,16 +313,101 @@ std::vector<Param> Parser::parseParams() {
     return params;
 }
 
+Parser::ReprAttrs Parser::parseAttributes() {
+    ReprAttrs attrs;
+    while (check(TokKind::Hash)) {
+        const Token& hash = advance();
+        attrs.any = true;
+        attrs.loc = hash.loc;
+        expect(TokKind::LBracket, "'[' after '#'");
+        const Token& name = expectIdent("attribute name");
+        if (name.text != "repr") {
+            error(name, "unknown attribute '" + name.text +
+                            "' (only #[repr(...)] is supported)");
+        }
+        expect(TokKind::LParen, "'(' after 'repr'");
+        if (check(TokKind::RParen)) {
+            errorHere("expected a repr hint such as 'C', 'packed', or 'align(N)'");
+        }
+        while (true) {
+            const Token& hint = expectIdent("repr hint");
+            if (hint.text == "C") {
+                if (attrs.c) error(hint, "duplicate representation hint 'C'");
+                attrs.c = true;
+            } else if (hint.text == "packed") {
+                if (check(TokKind::LParen)) {
+                    errorHere("repr(packed(N)) is not supported; use 'repr(packed)'");
+                }
+                if (attrs.packed) error(hint, "duplicate representation hint 'packed'");
+                attrs.packed = true;
+            } else if (hint.text == "align") {
+                if (!check(TokKind::LParen)) {
+                    errorHere("expected '(' after 'align' in repr attribute");
+                }
+                advance();
+                if (!check(TokKind::IntLit)) {
+                    errorHere("expected an integer alignment in repr(align(N))");
+                }
+                const Token& num = advance();
+                long long v = num.int_value;
+                if (v <= 0 || (v & (v - 1)) != 0 || v > 4096) {
+                    error(num, "repr(align(N)) requires a positive power-of-two alignment "
+                               "(1, 2, 4, ... up to 4096)");
+                }
+                expect(TokKind::RParen, "')' after alignment in repr(align(N))");
+                if (attrs.align != 0) error(hint, "duplicate 'align' repr hint");
+                attrs.align = static_cast<int>(v);
+            } else {
+                error(hint, "unknown repr hint '" + hint.text +
+                                "' (expected 'C', 'packed', or 'align(N)')");
+            }
+            if (match(TokKind::Comma)) continue;
+            break;
+        }
+        expect(TokKind::RParen, "')' to close #[repr(...)]");
+        expect(TokKind::RBracket, "']' to close attribute");
+        // Conflicting / nonsensical combinations are diagnosed by Sema so the
+        // formatter and LSP can still parse such declarations.
+    }
+    return attrs;
+}
+
 void Parser::parseItem(Program& prog) {
     if (checkIdent("pub")) {
         advance();
+    }
+    ReprAttrs attrs = parseAttributes();
+    if (attrs.any && !check(TokKind::KwStruct) && !check(TokKind::KwEnum)) {
+        error(peek(), "attributes are only supported on struct and enum declarations");
+    }
+    if (checkIdent("unsafe")) {
+        if (peek(1).kind != TokKind::KwFn) {
+            errorHere("expected 'fn' after 'unsafe' at top level "
+                      "(unsafe blocks are expressions: 'unsafe { ... }')");
+        }
+        prog.functions.push_back(parseFnDecl(true));
+        return;
     }
     switch (peek().kind) {
         case TokKind::KwImport: prog.imports.push_back(parseImport()); break;
         case TokKind::KwFn: prog.functions.push_back(parseFnDecl(true)); break;
         case TokKind::KwExtern: prog.functions.push_back(parseExternFnDecl()); break;
-        case TokKind::KwStruct: prog.structs.push_back(parseStructDecl()); break;
-        case TokKind::KwEnum: prog.enums.push_back(parseEnumDecl()); break;
+        case TokKind::KwStruct: {
+            auto d = parseStructDecl();
+            d->reprC = attrs.c;
+            d->reprPacked = attrs.packed;
+            d->reprAlign = attrs.align;
+            prog.structs.push_back(d);
+            break;
+        }
+        case TokKind::KwEnum: {
+            auto d = parseEnumDecl();
+            d->reprC = attrs.c;
+            d->reprPacked = attrs.packed;
+            d->reprAlign = attrs.align;
+            prog.enums.push_back(d);
+            break;
+        }
         case TokKind::KwImpl: prog.impls.push_back(parseImplDecl()); break;
         case TokKind::KwTrait: prog.traits.push_back(parseTraitDecl()); break;
         case TokKind::KwConst: prog.consts.push_back(parseConstDecl()); break;
@@ -340,11 +444,17 @@ ImportDeclPtr Parser::parseImport() {
 }
 
 FnDeclPtr Parser::parseFnDecl(bool require_body) {
+    bool isUnsafe = false;
+    if (checkIdent("unsafe")) {
+        advance();
+        isUnsafe = true;
+    }
     const Token& kw = expect(TokKind::KwFn);
     const Token& name = expectIdent("function name");
     auto fn = std::make_shared<FnDecl>();
     fn->name = name.text;
     fn->loc = kw.loc;
+    fn->is_unsafe = isUnsafe;
     fn->type_params = parseGenericParams();
     fn->params = parseParams();
     if (match(TokKind::Arrow)) {
@@ -955,22 +1065,35 @@ ExprPtr Parser::parseAdd() {
 }
 
 ExprPtr Parser::parseMul() {
-    ExprPtr left = parseUnary();
+    ExprPtr left = parseCast();
     while (exprContinue() &&
            (check(TokKind::Star) || check(TokKind::Slash) || check(TokKind::Percent))) {
         const Token& op = advance();
         auto e = newExpr(Expr::Kind::Binary, op.loc);
         e->op = op.text;
         e->a = left;
-        e->b = parseUnary();
+        e->b = parseCast();
         left = e;
     }
     return left;
 }
 
+ExprPtr Parser::parseCast() {
+    ExprPtr e = parseUnary();
+    while (checkIdent("as")) {
+        const Token& asTok = advance();
+        auto cast = newExpr(Expr::Kind::Cast, asTok.loc);
+        cast->a = e;
+        cast->cast_type = parseType();
+        e = cast;
+    }
+    return e;
+}
+
 ExprPtr Parser::parseUnary() {
     NestGuard ng(*this);
-    if (check(TokKind::Minus) || check(TokKind::Bang) || check(TokKind::Tilde)) {
+    if (check(TokKind::Minus) || check(TokKind::Bang) || check(TokKind::Tilde) ||
+        check(TokKind::Star)) {
         const Token& op = advance();
         auto e = newExpr(Expr::Kind::Unary, op.loc);
         e->op = op.text;
@@ -1079,11 +1202,45 @@ ExprPtr Parser::parsePrimary() {
             return e;
         }
         case TokKind::Ident: {
+            // `unsafe { ... }` block expression (contextual keyword).
+            if (checkIdent("unsafe") && peek(1).kind == TokKind::LBrace) {
+                const Token& kw = advance();
+                auto e = newExpr(Expr::Kind::Block, kw.loc);
+                e->is_unsafe = true;
+                e->block = parseBlock();
+                return e;
+            }
             SourceLoc loc = tok.loc;
             std::string path = advance().text;
-            while (match(TokKind::ColonColon)) {
+            while (check(TokKind::ColonColon) && peek(1).kind != TokKind::Lt) {
+                advance();
                 const Token& part = expectIdent("name after '::'");
                 path += "::" + part.text;
+            }
+            // Explicit type arguments (turbofish): `size_of::<T>()`.
+            if (check(TokKind::ColonColon) && peek(1).kind == TokKind::Lt) {
+                advance();  // '::'
+                if (!consumeTypeLt()) errorHere("expected '<' after '::'");
+                if (check(TokKind::Gt) || check(TokKind::GtGt)) {
+                    errorHere("expected type argument");
+                }
+                std::vector<TypeExprPtr> typeArgs;
+                while (true) {
+                    typeArgs.push_back(parseType());
+                    if (match(TokKind::Comma)) continue;
+                    break;
+                }
+                if (!consumeTypeGt()) errorHere("expected '>' to close type arguments");
+                if (!check(TokKind::LParen)) {
+                    errorHere("expected '(' after explicit type arguments");
+                }
+                auto call = newExpr(Expr::Kind::Call, loc);
+                auto callee = newExpr(Expr::Kind::Ident, loc);
+                callee->str_value = path;
+                call->a = callee;
+                call->call_type_args = std::move(typeArgs);
+                call->args = parseArgList();
+                return call;
             }
             if (allow_struct_lit_ && check(TokKind::LBrace)) {
                 if (path == "Map") {

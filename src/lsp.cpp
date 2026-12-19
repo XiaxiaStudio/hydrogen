@@ -782,8 +782,8 @@ const std::unordered_map<std::string, std::string>& builtinTable() {
         {"RwLock::new", "fn RwLock::new<T>(value: T) -> RwLock<T>"},
         {"RwReadGuard", "type RwReadGuard<T>  // shared read guard: .get(), .unlock()"},
         {"RwWriteGuard", "type RwWriteGuard<T>  // exclusive write guard: .get(), .set(value), .unlock()"},
-        {"read", "fn read(self) -> RwReadGuard<T>  // RwLock<T>: shared read lock"},
-        {"write", "fn write(self) -> RwWriteGuard<T>  // RwLock<T>: exclusive write lock"},
+        {"read", "fn read(self) -> RwReadGuard<T>  // RwLock<T>: shared read lock; raw pointer read (unsafe)"},
+        {"write", "fn write(self) -> RwWriteGuard<T>  // RwLock<T>: exclusive write lock; raw pointer write (unsafe)"},
         {"try_read", "fn try_read(self) -> Option<RwReadGuard<T>>  // RwLock<T>: non-blocking read lock"},
         {"try_write", "fn try_write(self) -> Option<RwWriteGuard<T>>  // RwLock<T>: non-blocking write lock"},
         {"Condvar", "type Condvar  // condition variable: Condvar::new(), .wait(guard), .notify_one(), .notify_all()"},
@@ -795,6 +795,22 @@ const std::unordered_map<std::string, std::string>& builtinTable() {
         {"Once::new", "fn Once::new() -> Once"},
         {"call_once", "fn call_once(self, f: fn() -> Unit) -> Unit  // Once: run f exactly once across threads"},
         {"is_done", "fn is_done(self) -> Bool  // Once: whether the initializer finished"},
+        {"unsafe", "unsafe { ... } / unsafe fn  // explicit unsafe context for raw pointers, volatile access, and calls to unsafe functions"},
+        {"as", "expr as Type  // cast: integer <-> raw pointer (*const T / *mut T), raw pointer <-> raw pointer, Int <-> Int"},
+        {"mut", "*mut T  // mutable raw pointer type (paired with *const T)"},
+        {"addr_of", "fn addr_of<T>(place: T) -> *const T  // raw pointer to a place (safe to create; deref/arithmetic require unsafe)"},
+        {"addr_of_mut", "fn addr_of_mut<T>(place: T) -> *mut T  // mutable raw pointer to a mutable place"},
+        {"size_of", "fn size_of<T>() -> Int  // compile-time byte size of T (Bool = 1, Int/Float/pointers = 8)"},
+        {"align_of", "fn align_of<T>() -> Int  // compile-time alignment of T"},
+        {"offset_of", "fn offset_of<T>(field: String) -> Int  // compile-time byte offset of a struct field"},
+        {"is_null", "fn is_null(self) -> Bool  // raw pointer: address == 0"},
+        {"add", "fn add(self, n: Int) -> *T  // raw pointer arithmetic: pointer + n * size_of::<T>() (unsafe)"},
+        {"sub", "fn sub(self, n: Int) -> *T  // raw pointer arithmetic: pointer - n * size_of::<T>() (unsafe)"},
+        {"offset", "fn offset(self, n: Int) -> *T  // raw pointer offset: pointer + n * size_of::<T>() (unsafe)"},
+        {"byte_add", "fn byte_add(self, n: Int) -> *T  // raw pointer arithmetic by n bytes (unsafe)"},
+        {"byte_sub", "fn byte_sub(self, n: Int) -> *T  // raw pointer arithmetic by n bytes (unsafe)"},
+        {"read_volatile", "fn read_volatile(self) -> T  // raw pointer volatile load (unsafe; emits a real ldr/ldrb)"},
+        {"write_volatile", "fn write_volatile(self, v: T) -> Unit  // raw pointer volatile store (unsafe; emits a real str/strb)"},
         {"now_ms", "fn now_ms() -> Int"},
         {"monotonic_ms", "fn monotonic_ms() -> Int"},
         {"sleep_ms", "fn sleep_ms(ms: Int) -> Unit"},
@@ -1072,7 +1088,7 @@ Json handleCompletion(const Json& params, std::map<std::string, std::string>& do
         static const char* kKeywords[] = {
             "fn", "let", "var", "if", "else", "while", "for", "in", "loop", "break",
             "continue", "return", "match", "struct", "enum", "impl", "trait", "import",
-            "const", "type", "true", "false", "test", "extern", "self",
+            "const", "type", "true", "false", "test", "extern", "self", "unsafe", "as", "mut",
         };
         for (const char* kw : kKeywords) addUnique(kw, 14, "keyword");
     }
@@ -1187,6 +1203,7 @@ struct RenameWalker {
                 recordIdent(e);
                 break;
             case Expr::Kind::Unary:
+            case Expr::Kind::Cast:
             case Expr::Kind::Field:
             case Expr::Kind::Try:
                 walkExpr(e->a);

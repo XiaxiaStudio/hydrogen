@@ -41,6 +41,7 @@ enum class TypeKind {
     RwWriteGuard,
     Condvar,
     Once,
+    Pointer,
     Projection,
 };
 
@@ -68,6 +69,9 @@ struct Type {
     // TypeVar
     int var_id = -1;
     std::shared_ptr<TypeVarInfo> var;
+
+    // Raw pointer (`*mut T` when isMut, else `*const T`); args[0] = pointee.
+    bool isMut = false;
 
     // Associated type projection `base::assoc_name` declared by trait `tdef`
     // (`assoc_index` is the declaration index inside `tdef->assoc_types`).
@@ -100,6 +104,7 @@ TypePtr makeRwWriteGuardType(const TypePtr& elem);
 TypePtr makeCondvarType();
 TypePtr makeOnceType();
 TypePtr makeIteratorType(const TypePtr& elem);
+TypePtr makePointerType(const TypePtr& pointee, bool isMut);
 TypePtr makeDynType(TraitDecl* trait);
 TypePtr makeProjectionType(const TypePtr& base, TraitDecl* trait,
                            const std::string& assocName, int assocIndex,
@@ -114,3 +119,28 @@ std::string typeToString(const TypePtr& t);
 long long typeParamKey(int owner_id, int index);
 TypePtr substituteType(const TypePtr& t,
                        const std::unordered_map<long long, TypePtr>& subst);
+
+// ---------------------------------------------------------------------------
+// Memory layout (size_of / align_of / offset_of)
+// ---------------------------------------------------------------------------
+// The layout model is the logical storage layout of H values:
+//   Int/Float 8/8; Bool 1/1; Unit 0/1; String/Array/Box/Map/dyn/Iterator/
+//   sync handles/Pointers/Functions 8/8; enums are 8-byte heap handles.
+// A struct's layout depends on its repr attribute:
+//   default    : fields are 8-byte value cells in declaration order
+//                (offset i*8, size n*8, align 8) -- unchanged from before;
+//   repr(C)    : declaration order with C-like alignment/padding (a Bool
+//                field occupies 1 byte, every other field 8 bytes);
+//   repr(packed): alignment 1, fields packed at their storage size;
+//   repr(align(N)): raises the struct alignment (and size) to N.
+struct StructLayout {
+    long long size = 0;
+    long long align = 1;
+    std::vector<long long> offsets;
+};
+
+StructLayout computeStructLayout(const StructDecl* sd, const std::vector<TypePtr>& typeArgs);
+// Return -1 when the type is not concrete / has no computable layout (type
+// parameters, projections, Never, ...).
+long long typeSizeOf(const TypePtr& t);
+long long typeAlignOf(const TypePtr& t);

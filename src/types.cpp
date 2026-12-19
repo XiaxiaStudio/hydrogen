@@ -152,6 +152,14 @@ TypePtr makeIteratorType(const TypePtr& elem) {
     return t;
 }
 
+TypePtr makePointerType(const TypePtr& pointee, bool isMut) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::Pointer;
+    t->isMut = isMut;
+    t->args = {pointee};
+    return t;
+}
+
 TypePtr makeDynType(TraitDecl* trait) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Dyn;
@@ -193,7 +201,7 @@ bool containsUnboundTypeVar(const TypePtr& tIn) {
         t->kind == TypeKind::Channel || t->kind == TypeKind::Iterator ||
         t->kind == TypeKind::Mutex || t->kind == TypeKind::MutexGuard ||
         t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
-        t->kind == TypeKind::RwWriteGuard ||
+        t->kind == TypeKind::RwWriteGuard || t->kind == TypeKind::Pointer ||
         t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
         for (auto& a : t->args) if (containsUnboundTypeVar(a)) return true;
     }
@@ -213,7 +221,7 @@ bool typeHasTypeParam(const TypePtr& tIn) {
         t->kind == TypeKind::Channel || t->kind == TypeKind::Iterator ||
         t->kind == TypeKind::Mutex || t->kind == TypeKind::MutexGuard ||
         t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
-        t->kind == TypeKind::RwWriteGuard ||
+        t->kind == TypeKind::RwWriteGuard || t->kind == TypeKind::Pointer ||
         t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
         for (auto& a : t->args) if (typeHasTypeParam(a)) return true;
     }
@@ -263,6 +271,9 @@ std::string typeToString(const TypePtr& tIn) {
         }
         case TypeKind::Channel: return "Channel" + typeArgsToString(t->args);
         case TypeKind::Iterator: return "Iterator" + typeArgsToString(t->args);
+        case TypeKind::Pointer:
+            return std::string(t->isMut ? "*mut " : "*const ") +
+                   (t->args.empty() ? std::string("<unknown>") : typeToString(t->args[0]));
         case TypeKind::Array: return "Array" + typeArgsToString(t->args);
         case TypeKind::Box: return "Box" + typeArgsToString(t->args);
         case TypeKind::Map: return "Map" + typeArgsToString(t->args);
@@ -333,6 +344,9 @@ TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, T
             return makeRwWriteGuardType(substituteType(t->args[0], subst));
         case TypeKind::Iterator:
             return makeIteratorType(substituteType(t->args[0], subst));
+        case TypeKind::Pointer:
+            return makePointerType(substituteType(t->args.empty() ? nullptr : t->args[0], subst),
+                                   t->isMut);
         case TypeKind::Map:
             return makeMapType(substituteType(t->args[0], subst),
                                substituteType(t->args[1], subst));
@@ -349,5 +363,205 @@ TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, T
         }
         default:
             return t;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memory layout (size_of / align_of / offset_of)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+long long layoutAlignUp(long long v, long long a) {
+    if (a <= 1) return v;
+    long long r = v % a;
+    return r == 0 ? v : v + (a - r);
+}
+
+std::vector<TypePtr> concreteStructFieldTypes(const StructDecl* sd,
+                                              const std::vector<TypePtr>& typeArgs) {
+    std::vector<TypePtr> out;
+    if (!sd) return out;
+    std::unordered_map<long long, TypePtr> sub;
+    for (size_t i = 0; i < typeArgs.size() && i < sd->type_params.size(); ++i) {
+        sub[typeParamKey(sd->owner_id, static_cast<int>(i))] = typeArgs[i];
+    }
+    for (auto& ft : sd->resolved_field_types) {
+        out.push_back(pruneType(substituteType(ft, sub)));
+    }
+    return out;
+}
+
+// Storage size/alignment of one struct field in the C/packed layout model.
+// Bool occupies a single byte; Unit is zero-sized; every other H value
+// (including strings, pointers, aggregates and handles) is one 8-byte cell.
+long long fieldStorageSize(const TypePtr& tIn) {
+    TypePtr t = pruneType(tIn);
+    if (!t) return 8;
+    if (t->kind == TypeKind::Bool) return 1;
+    if (t->kind == TypeKind::Unit) return 0;
+    return 8;
+}
+
+long long fieldStorageAlign(const TypePtr& tIn) {
+    TypePtr t = pruneType(tIn);
+    if (!t) return 8;
+    if (t->kind == TypeKind::Bool || t->kind == TypeKind::Unit) return 1;
+    return 8;
+}
+
+bool hasUnresolvedLayout(const TypePtr& tIn, int depth = 0) {
+    if (depth > 64) return true;
+    TypePtr t = pruneType(tIn);
+    if (!t) return true;
+    switch (t->kind) {
+        case TypeKind::TypeParam:
+        case TypeKind::TypeVar:
+        case TypeKind::Projection:
+        case TypeKind::Never:
+        case TypeKind::Range:
+            return true;
+        case TypeKind::Struct:
+        case TypeKind::Enum: {
+            for (auto& a : t->args) {
+                if (hasUnresolvedLayout(a, depth + 1)) return true;
+            }
+            return false;
+        }
+        default:
+            for (auto& a : t->args) {
+                if (hasUnresolvedLayout(a, depth + 1)) return true;
+            }
+            if (t->kind == TypeKind::Function && t->ret &&
+                hasUnresolvedLayout(t->ret, depth + 1)) {
+                return true;
+            }
+            return false;
+    }
+}
+
+}  // namespace
+
+StructLayout computeStructLayout(const StructDecl* sd, const std::vector<TypePtr>& typeArgs) {
+    StructLayout out;
+    if (!sd) return out;
+    auto fields = concreteStructFieldTypes(sd, typeArgs);
+    size_t n = fields.size();
+    out.offsets.assign(n, 0);
+    if (!sd->reprC && !sd->reprPacked) {
+        // Default H layout: every field is one 8-byte value cell, slot i at
+        // byte offset i*8. Existing programs are unaffected.
+        long long align = n > 0 ? 8 : 1;
+        if (sd->reprAlign > align) align = sd->reprAlign;
+        out.align = align;
+        for (size_t i = 0; i < n; ++i) out.offsets[i] = static_cast<long long>(i) * 8;
+        out.size = layoutAlignUp(static_cast<long long>(n) * 8, out.align);
+        return out;
+    }
+    if (sd->reprPacked) {
+        long long cur = 0;
+        for (size_t i = 0; i < n; ++i) {
+            out.offsets[i] = cur;
+            cur += fieldStorageSize(fields[i]);
+        }
+        out.align = 1;
+        out.size = cur;
+        return out;
+    }
+    // repr(C): declaration order with C-like alignment and padding.
+    long long cur = 0;
+    long long maxAlign = 1;
+    for (size_t i = 0; i < n; ++i) {
+        long long sz = fieldStorageSize(fields[i]);
+        long long al = fieldStorageAlign(fields[i]);
+        cur = layoutAlignUp(cur, al);
+        out.offsets[i] = cur;
+        cur += sz;
+        if (al > maxAlign) maxAlign = al;
+    }
+    long long align = maxAlign;
+    if (sd->reprAlign > align) align = sd->reprAlign;
+    if (align < 1) align = 1;
+    out.align = align;
+    out.size = layoutAlignUp(cur, align);
+    return out;
+}
+
+long long typeSizeOf(const TypePtr& tIn) {
+    TypePtr t = pruneType(tIn);
+    if (!t) return -1;
+    if (hasUnresolvedLayout(t)) return -1;
+    switch (t->kind) {
+        case TypeKind::Int:
+        case TypeKind::Float:
+            return 8;
+        case TypeKind::Bool:
+            return 1;
+        case TypeKind::Unit:
+            return 0;
+        case TypeKind::String:
+        case TypeKind::Array:
+        case TypeKind::Box:
+        case TypeKind::Map:
+        case TypeKind::Function:
+        case TypeKind::Dyn:
+        case TypeKind::Channel:
+        case TypeKind::JoinHandle:
+        case TypeKind::Json:
+        case TypeKind::Iterator:
+        case TypeKind::Mutex:
+        case TypeKind::MutexGuard:
+        case TypeKind::RwLock:
+        case TypeKind::RwReadGuard:
+        case TypeKind::RwWriteGuard:
+        case TypeKind::Condvar:
+        case TypeKind::Once:
+        case TypeKind::Pointer:
+        case TypeKind::Enum:
+            return 8;
+        case TypeKind::Struct:
+            if (!t->sdef) return -1;
+            return computeStructLayout(t->sdef, t->args).size;
+        default:
+            return -1;
+    }
+}
+
+long long typeAlignOf(const TypePtr& tIn) {
+    TypePtr t = pruneType(tIn);
+    if (!t) return -1;
+    if (hasUnresolvedLayout(t)) return -1;
+    switch (t->kind) {
+        case TypeKind::Int:
+        case TypeKind::Float:
+            return 8;
+        case TypeKind::Bool:
+        case TypeKind::Unit:
+            return 1;
+        case TypeKind::Struct:
+            if (!t->sdef) return -1;
+            return computeStructLayout(t->sdef, t->args).align;
+        case TypeKind::String:
+        case TypeKind::Array:
+        case TypeKind::Box:
+        case TypeKind::Map:
+        case TypeKind::Function:
+        case TypeKind::Dyn:
+        case TypeKind::Channel:
+        case TypeKind::JoinHandle:
+        case TypeKind::Json:
+        case TypeKind::Iterator:
+        case TypeKind::Mutex:
+        case TypeKind::MutexGuard:
+        case TypeKind::RwLock:
+        case TypeKind::RwReadGuard:
+        case TypeKind::RwWriteGuard:
+        case TypeKind::Condvar:
+        case TypeKind::Once:
+        case TypeKind::Pointer:
+        case TypeKind::Enum:
+            return 8;
+        default:
+            return -1;
     }
 }
