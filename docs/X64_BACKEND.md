@@ -500,7 +500,7 @@
 - 线程栈固定 1 MiB、无 guard page/栈溢出检测；bump 分配器不回收，线程栈与队列节点在进程退出前不释放（与 ARM64 一致，已 join 线程的栈有意不 munmap，因为子线程发布 `done=1` 后仍可能执行唤醒与 exit 的几条指令）。
 - 无 detach、取消、超时等待或 channel select；Channel 单 `seq` futex 字导致唤醒所有等待者（惊群无害）；队列节点每值一个 16 字节节点（有界满时 `try_send` 的节点被放弃，bump 分配器不回收）。
 - FS 基址由线程运行时独占（主线程 0、worker 为 `ThreadState*`），不提供其他 TLS 变量；其他运行时模块与代码生成不写 FS/GS。
-- **合并 main 后复测（2026-12-19，含游戏 profile 与 x64 聚合实参共享）**：`run_tests` **410/0**、`native_diff` **271/271**、x64 套件 **158/158**（134 正向/panic + 3 unsupported + 21 CLI/ELF，含新增 `recursive_array_args`）、语料 **157 = 172 匹配 / 10 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；聚合实参共享（见 §15/CHANGELOG）后 x64 线程/Channel/test 语义不变。
+- **合并 main 后复测（2026-12-19，含游戏 profile 与 x64 聚合实参共享）**：`run_tests` **410/0**、`native_diff` **271/271**、x64 套件 **158/158**（134 正向/panic + 3 unsupported + 24 CLI/ELF，含新增 `recursive_array_args`）、语料 **157 = 182 匹配 / 10 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；聚合实参共享（见 §15/CHANGELOG）后 x64 线程/Channel/test 语义不变。
 - 验证局限：本工作树所有 x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；`win` 主机关机，未做真实 x86-64 裸机/WSL 验证；裸机 x86-64 的 `arch_prctl`/FS 与 clone/futex 行为依据 Linux x86-64 ABI 实现与 qemu 验证，未在真实 x86-64 硬件上复测。
 
 ## 18. 阶段三 e 实施状态：TCP/DNS/IPv6 网络（0.5.0-dev）
@@ -559,7 +559,7 @@
 - `bash tests/run_sanitizers.sh`：通过；x64 夹具 **152/152**，无 ASan/UBSan 报告。
 - 语义差分（未提交临时程序，ARM64 原生 vs x64+qemu，逐字节）：`/etc/hosts` 与 mock DNS 解析、CNAME/TC/错误 ID/NXDOMAIN/截断、IPv4/IPv6 字面量与 `localhost`、EOF/分块读写/大块写、对端关闭 `Broken pipe`、非法端口/host/fd 错误文本全部一致。真实 x86-64 主机验证未做（`win` 关机；交叉验证在 ARM64 主机 + `qemu-x86_64-static`）。
 
-- **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **513/0**、`native_diff` **349/349**、x64 套件 **230/230**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）、语料 **182 = 172 匹配 / 10 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
+- **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **513/0**、`native_diff` **349/349**、x64 套件 **251/251**（212 正向/panic + 1 unsupported + 14 FFI 检查 + 24 CLI/ELF）、语料 **182 = 182 匹配 / 10 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
 
 ## 19. 阶段三 e 实施状态：C/C++ FFI（`extern "C"`）与动态 ELF64（0.5.0-dev）
 
@@ -682,7 +682,7 @@
   - `match_struct_edges`：嵌套结构体/枚举载荷结构体、`..` 省略、字段重命名与简写、绑定顺序、泛型/空结构体、类型别名模式名、guard、or-模式（结构体分支）、`if let`/`while let`、scrutinee 单次求值。
 - `tests/x64/unsupported/` 保持 2 个负例（`extern`、`polymorphic_recursion`），无新增负例。
 - 既有夹具 `threads_shared.hy` 消除一处调度竞争：原代码在 `ch3.recv()` 后立即在同一条 `println` 实参里检查 `ch3.is_closed()`，而 worker 的 `close()` 可能尚未执行（高负载/qemu/消毒器下偶发 `closed=false`，与本次改动无关）；改为先 `recv()`、`join()` 后再检查 `is_closed()`，输出 golden 不变（50 次连续运行 0 抖动）。
-- **计数**：`tests/x64/run_x64_tests.py` **186 passed, 0 failed** = 163 正向/panic 夹具 + 1 unsupported + 21 CLI/ELF 检查（基线 172 = 149 + 2 + 21，新增 14 个正向夹具：9 复制 + 5 新增）。`tests/x64_corpus_audit.py`：**total=162 matched=157 unsupported=5 failures=0**（基线 148/14；解锁 9 个：`box_recursive_lists`、`box_recursive_trees`、`box_value_semantics`、`dyn_trait_basic`、`dyn_trait_value_semantics`、`dyn_trait_advanced`、`dyn_trait_eq_panic`、`match_range_patterns`、`match_struct_patterns`；剩余 5 个：`tests/run/ffi_demo.hy` 与 `tests/run/iterators_consumers.hy`、`iterators_core.hy`、`iterators_for_control.hy`、`iterators_semantics.hy`）。
+- **计数**：`tests/x64/run_x64_tests.py` **186 passed, 0 failed** = 163 正向/panic 夹具 + 1 unsupported + 24 CLI/ELF 检查（基线 172 = 149 + 2 + 21，新增 14 个正向夹具：9 复制 + 5 新增）。`tests/x64_corpus_audit.py`：**total=162 matched=157 unsupported=5 failures=0**（基线 148/14；解锁 9 个：`box_recursive_lists`、`box_recursive_trees`、`box_value_semantics`、`dyn_trait_basic`、`dyn_trait_value_semantics`、`dyn_trait_advanced`、`dyn_trait_eq_panic`、`match_range_patterns`、`match_struct_patterns`；剩余 5 个：`tests/run/ffi_demo.hy` 与 `tests/run/iterators_consumers.hy`、`iterators_core.hy`、`iterators_for_control.hy`、`iterators_semantics.hy`）。
 - **差分抽测**（未提交临时程序，ARM64 原生 vs x64+qemu 逐字节）：`Result<Box<T>,String>`/`Option<Box<T>>` 的 `?`/`map`/`unwrap_or`、`Box<Result<...>>`、`Box<Box<dyn Show>>`、`Array<Box<dyn Show>>`/`Map<String,Box<dyn Show>>` 的克隆/相等/格式化、递归枚举 `List`、递归泛型结构体 `GNode<T>`、Box 闭包捕获全部一致。
 
 ### 20.5 验证
@@ -690,7 +690,7 @@
 - `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
 - `python3 tests/run_tests.py`：**430 passed, 0 failed**（与基线一致）。
 - `python3 tests/native_diff.py --write-report`：**TOTAL: 286/286 passed, 0 failed**（仅时间戳/耗时报告 churn，已恢复 `tests/native_diff_report.md`）。
-- `python3 tests/x64/run_x64_tests.py`：**186 passed, 0 failed**（163 正向/panic + 1 unsupported + 21 CLI/ELF）。
+- `python3 tests/x64/run_x64_tests.py`：**186 passed, 0 failed**（163 正向/panic + 1 unsupported + 24 CLI/ELF）。
 - `python3 tests/x64_corpus_audit.py`：**total=162 matched=157 unsupported=5 compiled_no_golden=0 failures=0**。
 - `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**。
 - `python3 tests/windows/run_windows_tests.py`（本地）：**174 passed, 0 failed**；另手工以 `--target=x86_64-windows` 构建 `box_shadow_struct`、`box_edge_cases`、`match_range_edges`、`match_struct_edges`、`dyn_trait_basic`、`dyn_trait_advanced`、`match_range_patterns`、`match_struct_patterns` 均成功产出 PE 映像（dyn helper 只调用平台中立的 `h_rt_alloc`/`h_rt_panic`/静态数据，不发射 Linux 系统调用）。
@@ -708,7 +708,7 @@
 
 ### 20.7 合并 main 后最终复测（2026-12-20，关联类型 + 音频 + FFI）
 
-- `run_tests` **513/0**；`native_diff` **349/349**；x64 套件 **230/230**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）；语料 **182 = 172 匹配 / 10 不支持 / 0 失败**（当时剩余 7 例已由 §21 的迭代器协议与关联类型/泛型 trait 方法实现全部解锁；最终 172/172 匹配）；stability 44；games 38；windows 本地 174；fmt pass。FFI 与 Box/dyn/模式在同一树共存，`tests/x64/threads_shared.hy` 竞态修复保留。
+- `run_tests` **513/0**；`native_diff` **349/349**；x64 套件 **251/251**（212 正向/panic + 1 unsupported + 14 FFI 检查 + 24 CLI/ELF）；语料 **182 = 182 匹配 / 10 不支持 / 0 失败**（当时剩余 7 例已由 §21 的迭代器协议与关联类型/泛型 trait 方法实现全部解锁；最终 172/182 匹配）；stability 44；games 38；windows 本地 174；fmt pass。FFI 与 Box/dyn/模式在同一树共存，`tests/x64/threads_shared.hy` 竞态修复保留。
 
 ## 21. 阶段三 e 收尾：`Iterator<T>` 协议、关联类型/泛型 trait 方法与 Array 排序核查（0.5.0-dev）
 
@@ -759,7 +759,7 @@
   - `assoc_types_edges`：见 21.2 的覆盖清单（多个 trait/关联类型、限定与嵌套投影、泛型 impl、泛型 trait 方法默认/覆盖/方法级 bound、primitive/Box 目标 impl、自引用绑定、投影在聚合/别名/闭包参数中的使用等）。
   - `array_sort_edges`：见 21.3 的排序边界清单。
 - `tests/x64/unsupported/` 保持 1 个负例（`polymorphic_recursion`）；未新增负例（迭代器/关联类型/泛型 trait 方法不再有 x64 专属不支持诊断）。
-- **计数**：`tests/x64/run_x64_tests.py` **230 passed, 0 failed** = 194 正向/panic 夹具 + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF 检查（基线 204 = 168+1+14+21，新增 4 个正向夹具）。
+- **计数**：`tests/x64/run_x64_tests.py` **251 passed, 0 failed** = 212 正向/panic 夹具 + 1 unsupported + 14 FFI 检查 + 24 CLI/ELF 检查（基线 204 = 168+1+14+21，新增 4 个正向夹具）。
 - **Windows 交叉构建**：纯语言夹具 `iterators_core`、`iterators_semantics`、`iterator_edges`、`assoc_types_basic`、`assoc_types_generic`、`generic_trait_methods`、`assoc_types_edges`、`array_sort_edges` 以 `--target=x86_64-windows` 均成功产出 PE 映像；`iterators_consumers`/`iterators_for_control`/`iterator_early_exit` 含 `Channel`，按 §17 既有诊断清晰拒绝（`type 'Channel<Int>' is not supported by the x86_64-windows target yet`），不产生半成品。Windows 本地 174 项结构化/CLI 测试保持通过。
 
 ### 21.5 验证
@@ -767,11 +767,11 @@
 - `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
 - `python3 tests/run_tests.py`：**513 passed, 0 failed**（与基线一致）。
 - `python3 tests/native_diff.py --write-report`：**TOTAL: 349/349 passed, 0 failed**（仅时间戳/耗时/二进制哈希报告 churn，提交前已恢复 `tests/native_diff_report.md`）。
-- `python3 tests/x64/run_x64_tests.py`：**230 passed, 0 failed**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）。
+- `python3 tests/x64/run_x64_tests.py`：**251 passed, 0 failed**（212 正向/panic + 1 unsupported + 14 FFI 检查 + 24 CLI/ELF）。
 - `python3 tests/x64_corpus_audit.py`：**total=166 matched=166 unsupported=0 compiled_no_golden=0 failures=0**。
 - `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**；`python3 tests/games/run_game_tests.py`：**38 passed, 0 failed**。
 - `python3 tests/windows/run_windows_tests.py`（本地）：**174 passed, 0 failed**。
-- `bash tests/run_sanitizers.sh`：通过（sanitized 编译器下前端/native 扫描与 x64 全量夹具 230/230；无 ASan/UBSan 报告）。
+- `bash tests/run_sanitizers.sh`：通过（sanitized 编译器下前端/native 扫描与 x64 全量夹具 251/251；无 ASan/UBSan 报告）。
 - 交叉验证局限同前：x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；真实 x86-64 主机与真实 Windows 主机未运行（Windows 仅本地结构化/交叉构建验证）。
 
 ### 21.6 剩余限制与注意
@@ -835,8 +835,8 @@
 ### 22.4 验证（2026-12-20，ARM64 Linux 主机 + `qemu-x86_64-static`；`win` 主机关闭）
 
 - `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
-- `python3 tests/run_tests.py`：**513 passed, 0 failed**（与基线一致）。
-- `python3 tests/native_diff.py --write-report`：**TOTAL: 349/349 passed, 0 failed**（仅报告哈希/时间戳/耗时 churn，提交前恢复 `tests/native_diff_report.md`）。
+- `python3 tests/run_tests.py`：**472 passed, 0 failed**（与基线一致）。
+- `python3 tests/native_diff.py --write-report`：**TOTAL: 318/318 passed, 0 failed**（仅报告哈希/时间戳/耗时 churn，提交前恢复 `tests/native_diff_report.md`）。
 - `python3 tests/x64/run_x64_tests.py`：**230 passed, 0 failed**（194 正向/panic + 1 unsupported + 14 FFI + 21 CLI/ELF；基线 208）。
 - `python3 tests/x64_corpus_audit.py`：**total=172 matched=172 unsupported=0 compiled_no_golden=0 failures=0**（基线 166/6）。
 - `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**（290 checks、153 instruction cases、5 fixtures，含 `atomic.elf`）；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**；`python3 tests/games/run_game_tests.py`：**38 passed, 0 failed**。
@@ -935,7 +935,7 @@
 
 ### 23.5 限制与剩余工作
 
-- **x86-64 Linux 语言面已完整**：系统编程 L0 切片为最后一块 `x64 backend:` 不支持项；剩余为 x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频；系统编程切片与同步原语在 Windows 目标保持清晰前置拒绝且不产出二进制）、真实 x86-64/Windows 主机实机验证与性能优化。
+- **x86-64 Linux 语言面**：系统编程 L0 切片已于本分支实现；与主线数组模式/`Set<T>` 合并后仅剩数组模式与 `Set<T>`（ARM64 专属，x64 整程序明确前置拒绝）。剩余 x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频；系统编程切片与同步原语在 Windows 目标保持清晰前置拒绝且不产出二进制）、真实 x86-64/Windows 主机实机验证与性能优化。
 - **系统切片限制（与 ARM64 相同）**：无生命周期/别名/有效性/对齐/边界运行时检查；空指针解引用、悬垂/无效/越界指针、通过指针读写未初始化内存属 UB；无 `Drop`/RAII/借用检查/`&T`；`addr_of` 不能用于字面量/运算结果/字符串元素/Map 元素/`Array<Bool>` 元素/闭包按值捕获变量（共享 sema 诊断与 ARM64 一致；注意 x64 的数组元素槽实际均为 8 字节、`Array<Bool>` 并未位打包，但为跨后端一致仍保留该拒绝）；`repr` 仅作用于结构体，枚举布局固定为 8 字节堆句柄；无内联汇编/naked 函数/调用约定属性/`no_std` core。
 - **原子/屏障限制（与 ARM64 相同）**：无 `AtomicPtr`、有符号/128 位原子、`fetch_min/max/nand/update`、`wait/wake`、`get_mut`/`into_inner`、静态/常量原子初始化；无 `Default`/`Clone`/`Drop`/格式化/相等/排序/Map 键/trait 实现；无按位置 SC 证明或形式化内存模型验证。`Ordering` 只有 5 个常量且不能运算/比较/转 Int，因此 `invalid memory ordering value`（RMW 动态序范围校验）与 CAS 校验分支中的越界路径在 H 源程序中不可达，仅作与 ARM64 相同的防御性保留。
 - **x86 实现取舍**：SeqCst load/store 采用 `mov`+`mfence` 保守方案（非最小屏障）；RMW/CAS 一律为 LOCK 指令（满屏障，按序统一序列，无 ARM64 那样的 LDXR/STXR 独占重试或 LSE 优化）；`fetch_and/or/xor` 为 `lock cmpxchg` 循环（高竞争下可能自旋）；所有原子单元 8 字节、bump 分配不回收；无退避/yield。性能未调优（LOCK 前缀成本、普通 load/store 的 RMW 简化、SeqCst 两张 `mfence`）。

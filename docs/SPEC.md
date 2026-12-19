@@ -724,7 +724,7 @@ fn apply_twice<T: Mapper>(m: T, delta: Int) -> Int { m.map_with(|v| v + delta) }
 - 仅静态分派：带关联类型或方法级泛型参数的 trait 不能用作 `dyn Trait`（对象安全诊断见 §7.1）；泛型 trait 参数（`trait T<X>`）仍不支持。
 - 没有关联类型默认值、没有 `where` 子句或关联类型等式约束、没有高阶类型；没有显式类型实参语法（`x.map::<Int>(...)` 不可用），类型实参完全由实参与期望类型推断。
 - 关联类型不能用于 `dyn Trait`；投影不能以 `dyn Trait` 为基类型。
-- x86-64 后端不支持：`x64 backend: associated types in traits are not supported by the x64 backend yet`、`x64 backend: generic trait methods are not supported by the x64 backend yet`（编译期诊断，不生成代码）。
+- x86-64 后端已支持关联类型与泛型 trait 方法（见 docs/X64_BACKEND.md §21）。
 - 关联类型与泛型 trait 方法是用户自定义 `Iterator`/`IntoIterator` 协议的前置基础；H 目前仍缺 mutating 接收者方法（`next` 需要可变位置）与 `for` 协议集成，因此 `Iterator<T>` 仍为内建状态机（§8.1）。
 
 ## 8. 内建类型方法
@@ -804,7 +804,7 @@ fn main() {
 - `Iterator<T>` 不实现 `==`/`!=`（不能比较）、不能 `str`/`println("{}")` 格式化、不能作为 `Map` 键、不能作为 `dyn Trait` 负载（不支持为用户类型以外实现 trait；内建 `Iterator` 不支持 trait 实现）。
 - 无法从外部构造 `Iterator<T>` 的值（没有构造器字面量），只能由内建源/适配器产生；`next()` 不能用于临时值（如 `[1, 2].iter().next()` 报可变位置错误，需要先绑定 `var`），与 `Array.pop()` 等 mutating 内建方法规则一致。
 - 迭代器状态机节点、`IterPair`/`Indexed` 值由 bump 分配器分配且不回收（同 `Box`/闭包）；每次深克隆复制状态与源数组。
-- x86-64 后端不支持迭代器协议：`Iterator<T>` 类型值、`iter()`/`into_iter()`、迭代器方法及 `for x in it` 给出 `x64 backend: ...` 诊断（不生成代码）。
+- x86-64 后端已支持迭代器协议（见 docs/X64_BACKEND.md §21）。
 
 ### Box<T>
 
@@ -840,7 +840,7 @@ impl<T: Show> Show for Box<T> {
 ```
 
   `impl<T: Show> Show for Box<T>` 后 `show_twice(Box::new(42))` 等泛型约束（`T: Show`）调用可正常工作。
-- 限制：x64 后端不支持 `Box<T>`/`Box::new`，给出清晰的 `x64 backend:` 诊断；只有 ARM64 原生后端实现。用户显式声明的 `struct Box<T>` 等会遮蔽内建类型，此时程序不能在同一文件中使用内建 `Box<T>` 递归。
+- x86-64 后端已支持 `Box<T>`/`Box::new`（见 docs/X64_BACKEND.md §20）。用户显式声明的 `struct Box<T>` 等会遮蔽内建类型，此时程序不能在同一文件中使用内建 `Box<T>` 递归。
 
 ### Array<T>
 
@@ -1116,13 +1116,13 @@ fn main() {
 
 ## 12. 运行时与平台
 
-- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端阶段三 e 完成（Map、IO/时间/进程/环境 + JSON、线程/JoinHandle/Channel/TLS/panic 传播/`test` 模式、TCP/DNS/IPv6 网络、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型、`dyn Trait` trait 对象、Int 范围/结构体模式、`Iterator<T>` 协议、trait 关联类型/泛型 trait 方法均已支持；FFI 用 `--include`/`--ffi-abi`/`--link` 与 SysV ABI 含栈参数，见 docs/X64_BACKEND.md §16–§21；标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Json、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；除 ARM64 独有的数组模式与 `Set<T>` 外，x64 语言面已无 `x64 backend:` 不支持项（`Array.sort` 与 ARM64 一致无用户比较器；新增的数组模式/Set 语料夹具计为 unsupported）；同步原语 Mutex/RwLock/Condvar/Once 在 ARM64 与 x86-64 Linux 已支持（docs/X64_BACKEND.md §22；Windows 明确不支持）；x64 运行验证在 ARM64+qemu 与 WSL2 真实内核完成、裸机 x86-64 待测）；x86-64 Windows 原生目标 W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据加固、共享 JSON 运行时；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 纯语言夹具通过；IO/线程/网络/FFI/test 模式等 W1–W5 待做，IO 类 builtin 明确报“planned for W1”；Box/dyn/范围/结构体模式代码生成已随共享 x64 后端加入）。
+- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端阶段三 e 完成（Map、IO/时间/进程/环境 + JSON、线程/JoinHandle/Channel/TLS/panic 传播/`test` 模式、TCP/DNS/IPv6 网络、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型、`dyn Trait` trait 对象、Int 范围/结构体模式、`Iterator<T>` 协议、trait 关联类型/泛型 trait 方法、同步原语 Mutex/RwLock/Condvar/Once、系统编程切片 unsafe/裸指针/volatile/布局/repr/原子/Ordering/fence 均已支持；FFI 用 `--include`/`--ffi-abi`/`--link` 与 SysV ABI 含栈参数，见 docs/X64_BACKEND.md §16–§23；x64 对数组模式与 `Set<T>` 明确不支持、Windows 目标对同步原语/系统编程切片明确不支持；x64 运行验证在 ARM64+qemu 与 WSL2 真实内核完成、裸机 x86-64 待测）；x86-64 Windows 原生目标 W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据加固、共享 JSON 运行时；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 纯语言夹具通过（旧基线，W1–W5 推进中复验）；IO/线程/网络/FFI/test 模式等 W1–W5 待做，IO 类 builtin 明确报“planned for W1”；Box/dyn/范围/结构体模式/迭代器/关联类型/同步原语/系统编程切片代码生成随共享 x64 后端加入，但同步原语与系统编程切片对 Windows 明示不支持）。
 - **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式、数组模式、`Set<T>` 集合、`Box<T>` 递归类型、`dyn Trait` trait 对象、关联类型/泛型 trait 方法、迭代器协议与游戏无头/音频库；x86-64 Linux 阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法，经 `--target=x86_64-linux` 选择；x86-64 Windows W0：PE64 生成，经 `--target=x86_64-windows` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（ARM64 `/lib/ld-linux-aarch64.so.1`；x64 Linux `/lib64/ld-linux-x86-64.so.2` + C/C++ 库，eager binding）。
 - 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0`（ARM64）/FS base（x64）线程身份、文件、时钟、execve、socket、DNS 等 Linux 系统调用；x64 FFI 用动态 ELF 的 PLT/GOT + FS 桥接 glibc TCB；Windows 目标仅 Win64 运行时子集）。覆盖完整核心语言（含 trait 默认方法、递归类型/`Box<T>`、`dyn Trait` trait 对象与 vtable 动态分派）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
 - 无后台线程（除非用户 `spawn`）、无 JIT、无 tracing GC；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
-- 系统编程切片（`unsafe` 块/函数、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、volatile 读写、原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering`、`fence`/`compiler_fence`）仅在 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 目标在编译前整体拒绝并给出清晰诊断（`x64 backend: unsafe blocks/functions, raw pointers, volatile access, layout queries, and repr attributes are not supported by the x64 backend yet` 与 `x64 backend: atomic types/memory ordering are not supported by the x64 backend yet`，Windows 为 `... are not supported by the x86_64-windows target yet`），不生成任何输出。LSP 为 `unsafe`/`as`/`mut`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`is_null`/`add`/`sub`/`offset`/`byte_add`/`byte_sub`/`read`/`write`/`read_volatile`/`write_volatile` 提供 hover 文本（`Atomic*`/`Ordering`/`fence` 的 hover 尚未添加，见 §14.5）。
+- 系统编程切片（`unsafe` 块/函数、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、volatile 读写、原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering`、`fence`/`compiler_fence`）在 ARM64 与 x86-64 Linux 原生后端实现（x64 细节见 docs/X64_BACKEND.md §23）；x86-64 Windows 目标在生成代码前整体拒绝（`... not supported by the x86_64-windows target yet`），不产生输出。
 - 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。`Set<T>` 集合（集合头 32 字节 + 元素数组，容量按 4/8/16… 增长，`remove`/`clear` 只调整长度不释放旧缓冲）同样由 bump 分配器分配且不回收。迭代器状态机节点（32–48 字节/个，外加深克隆的子节点/数组与 `IterPair`/`Indexed` 值）同样由 bump 分配器分配且不回收。Channel 支持无界与有界（容量 >0）；同步原语单元（Mutex 32 字节/RwLock 24 字节/Condvar、Once 16 字节）同样由 bump 分配且不回收；原子单元（每个 `Atomic*::new` 分配 8 字节，§14.5）同样由 bump 分配且不回收；当前无 select/取消/任务超时/条件变量定时等待/锁 poisoning；FFI 仅主线程。
 - 未支持/限制：FFI 的上述边界（含 C ABI >8 参数）；TLS；协议/标准库高级能力见第 13 节。H 函数/方法/闭包参数数量本身不受 8 个限制（前 8 个走寄存器，超出经调用者栈传递）。
 - 实现限制（编译器稳定边界）：源码语法嵌套深度上限 256、语义递归深度上限 512、import 嵌套深度上限 256、泛型/helper 实例化总量上限 8192、实例化类型深度上限 32（递归多态递归在编译期报错）；超限给出带位置诊断而非崩溃。超长源码行与超长 token 的诊断消息做有界截断。
@@ -1136,14 +1136,14 @@ fn main() {
 - 类型系统/语言：泛型 trait 参数（`trait T<X>`）、关联类型默认值与 `where`/关联类型等式约束、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。系统编程 §4.1 后续：有符号原子 `AtomicI*`/`AtomicPtr`、`Atomic*` 的 `wait`/`wake`/`fetch_min`/`fetch_max`/`get_mut`/`into_inner`、静态/常量原子初始化、内联汇编、naked 函数、调用约定/extern 符号、`no_std` 风格 core、自定义分配器；原子/`Ordering`/`fence` 与 `unsafe`/裸指针/volatile/布局/`repr` 的 x64 与 Windows 实现（当前仅 ARM64）。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。同步原语后续：锁 poisoning、条件变量定时等待、锁公平性/写者优先、`RwLock` 升级/降级、`Mutex` 可重入或编译期借用检查（RAII 守卫）、x86-64/Windows 实现；当前无 Drop，守卫需显式 `unlock()` 或 `Mutex.with`。
 - 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
-- 平台：x86-64 Linux 原生后端语言面已完成（166/166 语料匹配；新增的 ARM64 独有数组模式与 `Set<T>` 夹具在 x64 上明确报 unsupported，不生成输出）；待真实 x86-64 裸机验证记录（WSL2 已验）；x86-64 Windows 补齐 W1–W5（IO/线程/网络/FFI/test 模式/Winsock/User32+GDI32+WinMM 图形音频，真实 Windows 上 W0 已验）。
+- 平台：x86-64 Linux 原生后端除数组模式与 `Set<T>` 外全部完成（`tests/x64` 251 项；语料 189 = 182 匹配 / 7 不支持（ARM64 独有数组模式与 `Set<T>` 夹具在 x64 上明确报 unsupported，不生成输出））；待真实 x86-64 裸机验证记录（WSL2 已验）；x86-64 Windows 补齐 W1–W5（IO/线程/网络/FFI/test 模式/Winsock/User32+GDI32+WinMM 图形音频，真实 Windows 上 W0 已验）。
 - 自举。
 
 ---
 
 ## 14. 系统编程：`unsafe`、裸指针、volatile 与内存布局
 
-H 提供"安全默认、显式底层"的系统编程能力（1.0_PLAN §4.1 的 L0 切片；ARM64 原生后端实现，x86-64/Windows 明确不支持）。safe 代码的规则完全不变；所有原始内存访问都必须写在显式 `unsafe` 边界内。本节覆盖 `unsafe`/裸指针/volatile/内存布局（§14.1–§14.4）与原子类型/内存序/屏障（§14.5；**安全操作，不需要 `unsafe`**）；内联汇编、naked 函数、调用约定与 `no_std` core 仍属后续工作（见 §13）。
+H 提供"安全默认、显式底层"的系统编程能力（1.0_PLAN §4.1 的 L0 切片；ARM64 与 x86-64 Linux 原生后端实现，Windows 目标明确不支持）。safe 代码的规则完全不变；所有原始内存访问都必须写在显式 `unsafe` 边界内。本节覆盖 `unsafe`/裸指针/volatile/内存布局（§14.1–§14.4）与原子类型/内存序/屏障（§14.5；**安全操作，不需要 `unsafe`**）；x64 的指令方案与差异见 docs/X64_BACKEND.md §23。
 
 ### 14.1 `unsafe` 块与 `unsafe fn`
 
@@ -1371,7 +1371,7 @@ offset_of::<T>("field")     // 结构体 T 的字段 field 的字节偏移；字
 
 **限制（原子与屏障）**：
 
-- 仅 ARM64 原生后端支持；x86-64 Linux 与 x86-64 Windows 目标在生成代码前整体拒绝：`x64 backend: atomic types/memory ordering are not supported by the x64 backend yet`（Windows：`... are not supported by the x86_64-windows target yet`），不产生输出。检查覆盖声明（函数签名/字段/枚举负载/常量/类型别名/测试块）与函数体（构造、方法调用、`Ordering::*`、`fence`/`compiler_fence`；只要程序任何位置提到原子/序类型即拒绝）。
+- ARM64 与 x86-64 Linux 原生后端支持；x86-64 Windows 目标在生成代码前整体拒绝：`x64 backend: atomic types/memory ordering are not supported by the x86_64-windows target yet`，不产生输出。检查覆盖声明（函数签名/字段/枚举负载/常量/类型别名/测试块）与函数体（构造、方法调用、`Ordering::*`、`fence`/`compiler_fence`；只要程序任何位置提到原子/序类型即拒绝）。
 - 无 `AtomicPtr`；无有符号原子（`AtomicI8`/`AtomicI16`/`AtomicI32`/`AtomicI64`/`AtomicIsize`）；无 128 位原子；无 `fetch_min`/`fetch_max`/`fetch_nand`/`fetch_update`；无 `wait`/`wake`（阻塞等待用 `Mutex`/`Condvar` 或自旋）；无 `get_mut`/`into_inner`/`as_ptr`/`from_ptr`；无静态/常量原子初始化：`const` 项的类型不能是/包含 `Atomic*`（报 `constant 'COUNTER' cannot have a type containing an atomic (create Atomic* values at runtime with Atomic*::new; const Ordering values are allowed)`；`Atomic*::new` 只能在运行时调用；`const O: Ordering = Ordering::Relaxed` 可用）；无 `Default`/`Clone`/`Drop`/格式化/相等/排序/`Map` 键/trait 实现；无 LSE 或 ARMv8.1 原子优化（不使用 `ldadd`/`cas`/`ldapr`）；无按位置的 SC 证明或形式化内存模型验证（方案如上，保守但正确）。
 - `Ordering` 值不能在 H 中比较/格式化/打印/算术/转成 `Int`（只能作为原子方法、`fence`/`compiler_fence` 的参数传递或存入变量/字段/常量）；`fence`/`compiler_fence` 只能以 `Ordering` 为参数，不能作为函数值。
 - 性能/资源：RMW 为独占监视器重试循环（高竞争时自旋，无退避/`yield`）；SeqCst 的额外 `dmb ish` 比 ARMv8 最小方案保守；每个 `Atomic*::new` 分配 8 字节且永不回收（bump 分配器）；原子单元零初始化来自全新 mmap 页（`h_rt_alloc` 不回收旧块）。
@@ -1379,10 +1379,10 @@ offset_of::<T>("field")     // 结构体 T 的字段 field 的字节偏移；字
 
 ### 14.6 限制与后端说明（ARM64）
 
-- 仅在 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 目标在生成代码前整体拒绝：`x64 backend: unsafe blocks/functions, raw pointers, volatile access, layout queries, and repr attributes are not supported by the x64 backend yet`（Windows 目标为 `... not supported by the x86_64-windows target yet`），不产生可执行文件。`x64 backend: ...` 诊断仍被 x64 语料审计计为 unsupported。新增的 run 夹具因此使 x64 语料 `unsupported` 数量增加。
+- 在 ARM64 与 x86-64 Linux 原生后端实现；x86-64 Windows 目标在生成代码前整体拒绝：`x64 backend: unsafe blocks/functions, raw pointers, volatile access, layout queries, and repr attributes are not supported by the x86_64-windows target yet`（不产生可执行文件）。x64 的 `--target=x86_64-linux` 已支持这些特性（见 docs/X64_BACKEND.md §23）；新增的数组模式/`Set<T>` 夹具在 x64 语料审计中计为 unsupported。
 - 不跟踪生命周期/别名/有效性；无运行时空指针/对齐/边界检查（§14.2 契约；`addr_of` 之后的 `read`/`write` 不做检查）。
 - 无 `Drop`/RAII、无引用借用检查、无 `&T`/`&mut T`；`unsafe` 上下文传播进闭包（不是逐闭包的独立检查）。
-- 原子类型/内存序/屏障（`fence`/`compiler_fence`）见 §14.5（仅 ARM64；有符号原子、`AtomicPtr`、`wait`/`wake`、`fetch_min`/`fetch_max`、静态初始化未支持；x64 Linux 与 Windows 目标整体拒绝：`x64 backend: atomic types/memory ordering are not supported by the x64 backend yet`，Windows 为 `... not supported by the x86_64-windows target yet`）；其余未支持：内联汇编、naked 函数、调用约定属性、`no_std` core；volatile 只保证访问不被优化掉，不自行提供硬件屏障（需要屏障时配合 `fence`/原子）。
+- 原子类型/内存序/屏障（`fence`/`compiler_fence`）见 §14.5（ARM64 与 x86-64 Linux 支持，x64 采用 mov+lock/mfence 方案；有符号原子、`AtomicPtr`、`wait`/`wake`、`fetch_min`/`fetch_max`、静态初始化未支持；x86-64 Windows 目标整体拒绝：`x64 backend: atomic types/memory ordering are not supported by the x86_64-windows target yet`）；其余未支持：内联汇编、naked 函数、调用约定属性、`no_std` core；volatile 只保证访问不被优化掉，不自行提供硬件屏障（需要屏障时配合 `fence`/原子）。
 - `addr_of`/`addr_of_mut` 不支持对 `Array<Bool>` 元素、字符串元素、常量/函数、被闭包按值捕获的变量取地址；`Array<Bool>` 的位打包表示没有字节地址。
 - 裸指针不能格式化、不能排序、不能作 `Map` 键；没有指针→`Float`/`Bool` 转换；没有 `null_ptr::<T>()` 内建（用 `0 as *const T`）。
 - 为支持取地址，包含 `addr_of`/`addr_of_mut` 调用的函数关闭标量局部变量的寄存器提升（性能影响仅限这类函数）。
