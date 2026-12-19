@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev，进行中）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）已完成并独立验证；**代码生成与运行时移植**正在实施。当前只有 ARM64 原生后端完整可用；x86-64 通过 `--target=x86_64-linux` 显式选择（交叉编译产物用 `qemu-x86_64-static` 验证），在未完成全部功能前不改变 ARM64 默认行为，也尚未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**MVP 系统调用运行时**（`src/x64_runtime.*`）与 **MVP 代码生成器**（`src/x64_codegen.*`）已完成；x86-64 通过 `--target=x86_64-linux` 选择（在 ARM64 主机上交叉编译产物用 `qemu-x86_64-static` 验证），在 x86-64 主机上 `auto`/默认目标即 x86-64。ARM64 仍是 ARM64 主机的默认目标且行为不变；x86-64 尚未覆盖全部语言特性（见 §8），也尚未发布。
 
 ## 1. 目标与约束
 
@@ -85,3 +85,26 @@
 - `tests/x64/`：x86-64 专用用例（`.hy` + `.out`/`.exit`/`.err`）与 `tests/x64/run_x64_tests.py`：用 `build/hydrogen build --target=x86_64-linux` 构建，用 `QEMU_X86_64` 环境变量或自动探测 `/tmp/x64tools/qstatic/usr/bin/qemu-x86_64-static`、`qemu-x86_64-static`、`qemu-x86_64` 运行；校验 stdout/exit/stderr；验证产物为 EM_X86_64、无 PT_INTERP（无 FFI），并验证构建时 `PATH=/nonexistent`/无 CXX 也成功。
 - 现有 ARM64 测试（`python3 tests/run_tests.py`，297 项）、冻结 golden 审计（183 项）与 `fmt --check` 必须继续通过。
 - x86-64 在真实 x86-64 Linux 主机/容器的验证在后续阶段加入（可用 Windows 侧 Docker 构建编译器并运行 x64 测试）。
+
+## 8. 实施状态（MVP，0.5.0-dev）
+
+`src/x64_runtime.*` 已按 §4 发射全部核心标签（`h_rt_write`（整缓冲写入、重试 EINTR、返回 0 或负 errno）、`h_rt_exit`、`h_rt_panic`、`h_rt_panic_oob`、`h_rt_assert_fail`、`h_rt_alloc`（mmap bump、16 字节对齐、16 字节块头、负数/超大/溢出与 mmap 失败均 `panic: out of memory`）、`h_rt_i64_to_str`（含 INT64_MIN）、`h_rt_bool_to_str`、`h_rt_print_str`、`h_rt_print_bool`、`h_rt_str_len`、`h_rt_str_eq`、`h_rt_str_cmp`、`h_rt_str_concat`、`h_rt_str_slice`（越界钳制）、`h_rt_arr_new`、`h_rt_arr_push`），并额外提供内部辅助 `h_rt_str_from_buf`、`h_rt_arr_filled`、`h_rt_arr_clone`、`h_rt_str_parse_int`。`h_rt_build_args` 暂未实现（`args()` 报 `NativeUnsupported`）。运行时只使用 caller-saved 寄存器与自有栈帧，保持 RBX/RBP/R12-R15 不变；调用前 RSP 保持 16 字节对齐。
+
+`src/x64_codegen.*` 按 §3 约定（RDI..R9 / XMM0-7、RAX/XMM0 返回、调用者 16 字节槽暂存、被调用者 `[rbp+16+16*(n-1-i)]` 读取栈参数、16 字节栈对齐）把 Sema 后的 AST 直接编译为静态 ELF64。MVP 已覆盖：
+
+- 值类型：`Int`、`Float`、`Bool`、`String`、`Unit`；`let`/`var`、遮蔽、赋值、复合赋值（`+= -= *= /= %= &= |= ^= <<= >>=` 及浮点 `+= -= *= /=`）。
+- 表达式：整数/浮点/布尔/字符串字面量（含转义与 `\u{...}`）、变量、一元 `- ! ~ +`、算术/位运算/比较/逻辑短路、字符串 `+`/比较、`if/else` 与 `else if`、块表达式、函数调用（含递归、`return`）、数组字面量/索引读写。
+- 语句与控制流：`while`、`for i in a..b` / `a..=b`（含 INT64_MAX 边界防溢出）、`loop`、`break`、`continue`、块、表达式语句。
+- 内建：`print`/`println`（字面量格式串与 `{}`，支持 Int/Bool/String/Unit，`{{`/`}}` 转义；单参数直接格式化）、`format`（字面量格式串）、`str`（Int/Bool/String/Unit）、`int`（Int/Bool/Float/String，字符串与浮点带 H 语义的 panic 诊断）、`float`（Int/Float）、`abs`/`min`/`max`（Int/Float）、`sqrt`/`floor`/`ceil`、`len`、`filled_array`、`assert`（1/2 参数）、`panic`、`exit`。
+- 函数：普通函数声明/调用/递归、0..N 参数（>6 个整数与 >8 个 Float 均经 16 字节栈槽传递，两个类别独立计数）、Float 参数/返回值、`Unit` 返回、`main() -> Int` 退出码。
+- 数组：`Array<Int|Float|Bool|String>` 字面量、`filled_array`、索引读写（含负索引/越界的 `panic: array index out of bounds`）、`len`/`len()`/`is_empty()`、`push`（自动增长）；绑定/赋值/返回/元素存储时按 H 值语义克隆（`h_rt_arr_clone`），元素按 8 字节槽存放。
+- 字符串方法：`len()`、`is_empty()`、`slice(start, end)`（钳制语义同 ARM64）。
+- 诊断：不支持的构造抛出带源码位置的 `NativeUnsupported`，CLI 以 `x64 backend: ...` 输出并以非零码退出（不崩溃、不写出半成品二进制）；已覆盖 struct/enum/match、闭包/lambda、Map、泛型/常量、`for` over 数组/字符串、String 索引、数组比较、Float 格式化、动态格式串、FFI/`extern "C"`、`args()` 等负例。
+
+已知限制（阶段二及以后）：§6 明确未支持的构造（struct/enum/Option/Result/match、闭包/函数值、泛型、trait、Map/Json、IO/时间/进程/网络/线程、FFI、`test` 模式）以及 Float `%`、`round`/`pow`/三角/对数/指数、`eprintln`、String 索引、`for` over 数组/字符串、嵌套数组、运行时 `args()` 均未实现；`str`/`println` 不支持 Float 格式化；数组仅支持 Int/Float/Bool/String 元素。`x86_64-linux` 的 `test` 模式会报 `x64 backend: test mode not yet supported`。
+
+验证（ARM64 主机交叉编译 + qemu-x86_64-static）：
+
+- `python3 tests/x64/run_x64_tests.py`：56 项全部通过（27 个正向/panic 夹具 + 14 个不支持负例 + 15 项 CLI/ELF 检查）。正向夹具在 `PATH=/nonexistent CXX=/nonexistent` 下编译与运行，并校验 ELF64/EM_X86_64/ET_EXEC、无 PT_INTERP、恰好两个 PT_LOAD（R|X、R|W）、构造 `--target` 各别名、未知目标拒绝、`check --target`、x64 test 模式诊断、`run` 在交叉主机上缺 `HYDROGEN_QEMU` 的明确报错、设置 `HYDROGEN_QEMU` 时的执行，以及宿主默认目标。
+- ARM64 回归：`python3 tests/run_tests.py` 297/297；`python3 tests/native_diff.py` 183/183；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
+- `panic_oom` 夹具在 x64 下稳定输出 `panic: out of memory` 并退出 101（当前 ARM64 后端对同一极端输入会段错误，不在本次修改范围内）。

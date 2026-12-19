@@ -9,6 +9,7 @@ SRCS := src/lexer.cpp src/parser.cpp src/types.cpp src/sema.cpp src/common.cpp \
 	src/manifest.cpp src/arm64.cpp src/native_runtime.cpp src/native_rt_str.cpp \
 	src/native_rt_float.cpp src/native_rt_map.cpp src/native_rt_io.cpp src/native_rt_json.cpp src/native_rt_net.cpp src/native_rt_math.cpp src/native_rt_thread.cpp src/native_codegen.cpp src/fmt.cpp \
 	src/native_ffi.cpp src/native_rt_ffi.cpp \
+	src/x64.cpp src/x64_runtime.cpp src/x64_codegen.cpp \
 	src/lsp.cpp src/main.cpp
 OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS))
 HEADERS := $(wildcard src/*.hpp)
