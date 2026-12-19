@@ -146,6 +146,11 @@ bool NativeCodegen::isFloatT(const TypePtr& t) const {
     return c && c->kind == TypeKind::Float;
 }
 
+bool NativeCodegen::isBoolElem(const TypePtr& elemType) const {
+    TypePtr c = concrete(elemType);
+    return c && c->kind == TypeKind::Bool;
+}
+
 bool NativeCodegen::needsClone(const TypePtr& tIn) const {
     TypePtr t = concrete(tIn);
     if (!t) return false;
@@ -663,14 +668,71 @@ void NativeCodegen::emitMul8(int dst, int src) {
     asm_.add(dst, dst, dst);
 }
 
-void NativeCodegen::emitLoadElem(int arrReg, int idxReg, int dstReg) {
+void NativeCodegen::emitLoadElem(int arrReg, int idxReg, int dstReg, const TypePtr& elemType) {
     asm_.addi(X16, arrReg, 16);
-    asm_.ldrReg(dstReg, X16, idxReg);
+    if (isBoolElem(elemType)) {
+        asm_.add(X16, X16, idxReg);
+        asm_.ldrb(dstReg, X16, 0);
+    } else {
+        asm_.ldrReg(dstReg, X16, idxReg);
+    }
 }
 
-void NativeCodegen::emitStoreElem(int arrReg, int idxReg, int valReg) {
+void NativeCodegen::emitStoreElem(int arrReg, int idxReg, int valReg, const TypePtr& elemType) {
     asm_.addi(X16, arrReg, 16);
-    asm_.strReg(valReg, X16, idxReg);
+    if (isBoolElem(elemType)) {
+        asm_.add(X16, X16, idxReg);
+        asm_.strb(valReg, X16, 0);
+    } else {
+        asm_.strReg(valReg, X16, idxReg);
+    }
+}
+
+void NativeCodegen::emitArrayNew(const TypePtr& elemType) {
+    asm_.bl(isBoolElem(elemType) ? "h_rt_barr_new" : "h_rt_arr_new");
+}
+
+void NativeCodegen::emitArrayPush(const TypePtr& elemType) {
+    asm_.bl(isBoolElem(elemType) ? "h_rt_barr_push" : "h_rt_arr_push");
+}
+
+void NativeCodegen::emitArrayFilled(const TypePtr& elemType) {
+    asm_.bl(isBoolElem(elemType) ? "h_rt_barr_filled" : "h_rt_arr_filled");
+}
+
+void NativeCodegen::emitBoolArrayFromSlots() {
+    asm_.bl("h_rt_barr_from_slots");
+}
+
+bool NativeCodegen::tryLoadLocalDirect(const ExprPtr& e, int dstReg) {
+    if (!e || e->kind != Expr::Kind::Ident || e->ref_kind != RefKind::Local) return false;
+    const VarLoc* v = lookupVar(e->ref_name.empty() ? e->str_value : e->ref_name);
+    if (!v || v->isEnv) return false;
+    ldLocal(dstReg, v->slot);
+    return true;
+}
+
+int NativeCodegen::emitSimpleValueToReg(const ExprPtr& e, int scratchReg) {
+    if (e && e->kind == Expr::Kind::Ident && e->ref_kind == RefKind::Local) {
+        const VarLoc* v = lookupVar(e->ref_name.empty() ? e->str_value : e->ref_name);
+        if (v && !v->isEnv) {
+            auto it = slotReg_.find(v->slot);
+            if (it != slotReg_.end()) return it->second;
+            ldLocal(scratchReg, v->slot);
+            return scratchReg;
+        }
+    }
+    if (e && e->kind == Expr::Kind::BoolLit) {
+        asm_.movz(scratchReg, e->bool_value ? 1 : 0);
+        return scratchReg;
+    }
+    if (e && e->kind == Expr::Kind::IntLit) {
+        asm_.movImm(scratchReg, static_cast<uint64_t>(e->int_value));
+        return scratchReg;
+    }
+    evalExpr(e);
+    if (scratchReg != X0) asm_.mov(scratchReg, X0);
+    return scratchReg;
 }
 
 void NativeCodegen::emitCloneValue(const TypePtr& t) {
@@ -738,6 +800,7 @@ void NativeCodegen::emitPlaceAddr(const ExprPtr& e) {
         if (!bt || bt->kind != TypeKind::Array) {
             unsupported(e->loc, "indexed assignment is only supported for arrays here");
         }
+        TypePtr elemT = bt->args.empty() ? nullptr : concrete(bt->args[0]);
         evalExpr(e->a);
         pushX(X0);
         evalExpr(e->b);
@@ -748,9 +811,14 @@ void NativeCodegen::emitPlaceAddr(const ExprPtr& e) {
         asm_.bcond(CC, ok);
         panicString("array index out of bounds");
         asm_.bind(ok);
-        emitMul8(X2, X0);
-        asm_.addi(X0, X1, 16);
-        asm_.add(X0, X0, X2);
+        if (isBoolElem(elemT)) {
+            asm_.addi(X16, X1, 16);
+            asm_.add(X0, X16, X0);
+        } else {
+            emitMul8(X2, X0);
+            asm_.addi(X0, X1, 16);
+            asm_.add(X0, X0, X2);
+        }
         return;
     }
     unsupported(e->loc, "this assignment target is not supported by the native backend yet");
@@ -841,7 +909,7 @@ void NativeCodegen::emitCloneHelper(const TypePtr& tIn, const std::string& label
         asm_.ldr(X2, X1, 0);
         stLocal(X2, lenSlot);
         asm_.mov(X0, X2);
-        asm_.bl("h_rt_arr_new");
+        emitArrayNew(elem);
         int dstSlot = allocSlot();
         stLocal(X0, dstSlot);
         ldLocal(X1, lenSlot);
@@ -858,11 +926,11 @@ void NativeCodegen::emitCloneHelper(const TypePtr& tIn, const std::string& label
         asm_.cmp(X1, X2);
         asm_.bcond(GE, done);
         ldLocal(X3, srcSlot);
-        emitLoadElem(X3, X1, X0);
+        emitLoadElem(X3, X1, X0, elem);
         if (!elemClone.empty()) asm_.bl(elemClone);
         ldLocal(X4, idxSlot);
         ldLocal(X5, dstSlot);
-        emitStoreElem(X5, X4, X0);
+        emitStoreElem(X5, X4, X0, elem);
         ldLocal(X4, idxSlot);
         asm_.addi(X4, X4, 1);
         stLocal(X4, idxSlot);
@@ -1048,9 +1116,9 @@ void NativeCodegen::emitEqHelper(const TypePtr& tIn, const std::string& label) {
         asm_.cmp(X1, X2);
         asm_.bcond(GE, trueLabel);
         ldLocal(X3, aSlot);
-        emitLoadElem(X3, X1, X0);
+        emitLoadElem(X3, X1, X0, elem);
         ldLocal(X3, bSlot);
-        emitLoadElem(X3, X1, X1);
+        emitLoadElem(X3, X1, X1, elem);
         asm_.bl(elemEq);
         asm_.cbz(X0, falseLabel);
         ldLocal(X1, idxSlot);
@@ -1098,8 +1166,10 @@ void NativeCodegen::emitEqHelper(const TypePtr& tIn, const std::string& label) {
         }
         asm_.b(trueLabel);
     } else if (t->kind == TypeKind::Map) {
-        std::string eqKey = ensureEqHelper(t->args[0]);
-        std::string eqVal = ensureEqHelper(t->args[1]);
+        TypePtr kt = concrete(t->args[0]);
+        TypePtr vt = concrete(t->args[1]);
+        std::string eqKey = ensureEqHelper(kt);
+        std::string eqVal = ensureEqHelper(vt);
         // length compare
         ldLocal(X0, aSlot);
         asm_.bl("h_rt_map_len");
@@ -1114,6 +1184,7 @@ void NativeCodegen::emitEqHelper(const TypePtr& tIn, const std::string& label) {
         ldLocal(X0, aSlot);
         asm_.movz(X1, 0);
         asm_.bl("h_rt_map_keys");
+        if (isBoolElem(kt)) emitBoolArrayFromSlots();
         int keysSlot = allocSlot();
         stLocal(X0, keysSlot);
         int keySlot = allocSlot();
@@ -1128,7 +1199,7 @@ void NativeCodegen::emitEqHelper(const TypePtr& tIn, const std::string& label) {
         asm_.cmp(X1, X2);
         asm_.bcond(GE, trueLabel);
         ldLocal(X3, keysSlot);
-        emitLoadElem(X3, X1, X0);
+        emitLoadElem(X3, X1, X0, kt);
         stLocal(X0, keySlot);
         // get from b
         ldLocal(X0, bSlot);
@@ -1538,6 +1609,7 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
 
     if (t->kind == TypeKind::Array) {
         TypePtr elem = t->args.empty() ? nullptr : t->args[0];
+        elem = concrete(elem);
         setAcc("[");
         int lenSlot = allocSlot();
         ldLocal(X1, vSlot);
@@ -1561,7 +1633,7 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
         int eSlot = allocSlot();
         ldLocal(X1, vSlot);
         ldLocal(X2, idxSlot);
-        emitLoadElem(X1, X2, X0);
+        emitLoadElem(X1, X2, X0, elem);
         stLocal(X0, eSlot);
         appendValueSlot(eSlot, elem);
         ldLocal(X4, idxSlot);
@@ -1629,17 +1701,19 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
     }
 
     if (t->kind == TypeKind::Map) {
-        TypePtr kt = t->args[0], vt = t->args[1];
+        TypePtr kt = concrete(t->args[0]), vt = concrete(t->args[1]);
         setAcc("{");
         int keysSlot = allocSlot();
         ldLocal(X0, vSlot);
         asm_.movz(X1, 0);
         asm_.bl("h_rt_map_keys");
+        if (isBoolElem(kt)) emitBoolArrayFromSlots();
         stLocal(X0, keysSlot);
         int valsSlot = allocSlot();
         ldLocal(X0, vSlot);
         asm_.movz(X1, 0);
         asm_.bl("h_rt_map_values");
+        if (isBoolElem(vt)) emitBoolArrayFromSlots();
         stLocal(X0, valsSlot);
         int lenSlot = allocSlot();
         ldLocal(X1, keysSlot);
@@ -1663,14 +1737,14 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
         int ks = allocSlot();
         ldLocal(X1, keysSlot);
         ldLocal(X2, idxSlot);
-        emitLoadElem(X1, X2, X0);
+        emitLoadElem(X1, X2, X0, kt);
         stLocal(X0, ks);
         appendValueSlot(ks, kt);
         appendConst(": ");
         int vs = allocSlot();
         ldLocal(X1, valsSlot);
         ldLocal(X2, idxSlot);
-        emitLoadElem(X1, X2, X0);
+        emitLoadElem(X1, X2, X0, vt);
         stLocal(X0, vs);
         appendValueSlot(vs, vt);
         ldLocal(X4, idxSlot);
@@ -2293,7 +2367,7 @@ void NativeCodegen::evalFor(const StmtPtr& s) {
             asm_.ldr(X2, X1, 0);
             asm_.cmp(X0, X2);
             asm_.bcond(GE, end);
-            emitLoadElem(X1, X0, X2);
+            emitLoadElem(X1, X0, X2, elemT);
             stLocal(X2, varSlot);
             loops_.push_back({end, inc});
             emitLoopBody(s->block);
@@ -3243,6 +3317,12 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
     requireConcrete(tt, target->loc, "assignment target");
     bool discard = discardResult_;
     discardResult_ = false;
+    bool byteElemTarget = false;
+    if (target->kind == Expr::Kind::Index) {
+        TypePtr bt = concrete(target->a->type);
+        byteElemTarget = bt && bt->kind == TypeKind::Array && !bt->args.empty() &&
+                         isBoolElem(bt->args[0]);
+    }
     auto doneUnit = [&]() {
         if (!discard) asm_.movz(X0, 0);
     };
@@ -3363,6 +3443,50 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
     // Fast path: array element assignment with simple index and RHS (scalars/strings).
     if (target->kind == Expr::Kind::Index) {
         TypePtr bt = concrete(target->a->type);
+        // Compact Bool array element store: byte store, bounds failure branches
+        // straight to the cold panic helper, promoted index/value registers are
+        // used directly, and `= false` stores the zero register.
+        if (bt && bt->kind == TypeKind::Array && !bt->args.empty() &&
+            isBoolElem(bt->args[0]) && op == "=" && isSimpleOperand(target->b) &&
+            isSimpleOperand(e->b)) {
+            if (!tryLoadLocalDirect(target->a, X1)) {
+                evalExpr(target->a);
+                asm_.mov(X1, X0);
+            }
+            int idxReg = emitSimpleValueToReg(target->b, X0);
+            asm_.ldr(X2, X1, 0);
+            asm_.cmp(idxReg, X2);
+            asm_.bcond(CS, "h_rt_panic_oob");
+            asm_.addi(X3, X1, 16);
+            asm_.add(X3, X3, idxReg);
+            bool valueDone = false;
+            if (e->b->kind == Expr::Kind::BoolLit) {
+                if (e->b->bool_value) {
+                    asm_.movz(X0, 1);
+                    asm_.strb(X0, X3, 0);
+                } else {
+                    asm_.strb(XZR, X3, 0);
+                }
+                valueDone = true;
+            } else if (e->b->kind == Expr::Kind::Ident &&
+                       e->b->ref_kind == RefKind::Local) {
+                const VarLoc* vv = lookupVar(e->b->ref_name.empty() ? e->b->str_value
+                                                                    : e->b->ref_name);
+                if (vv && !vv->isEnv) {
+                    auto it = slotReg_.find(vv->slot);
+                    if (it != slotReg_.end()) {
+                        asm_.strb(it->second, X3, 0);
+                        valueDone = true;
+                    }
+                }
+            }
+            if (!valueDone) {
+                evalExpr(e->b);
+                asm_.strb(X0, X3, 0);
+            }
+            doneUnit();
+            return;
+        }
         if (bt && bt->kind == TypeKind::Array && isSimpleOperand(target->b) &&
             isSimpleOperand(e->b) && !needsClone(tt)) {
             evalExpr(target->a);
@@ -3399,9 +3523,12 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
             // simple RHS evaluation only clobbers X0/X16.
             asm_.mov(X2, X0);
             asm_.addi(X3, X1, 16);
+            if (byteElemTarget) asm_.add(X3, X3, X2);
             if (op == "=") {
                 evalExpr(e->b);
-                if (isFloatT(tt)) {
+                if (byteElemTarget) {
+                    asm_.strb(X0, X3, 0);
+                } else if (isFloatT(tt)) {
                     asm_.fmovXD(X16, D0);
                     asm_.strReg(X16, X3, X2);
                 } else {
@@ -3409,7 +3536,12 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
                 }
             } else {
                 std::string bop = compoundBaseOp(op);
-                if (isFloatT(tt)) {
+                if (byteElemTarget) {
+                    asm_.ldrb(X1, X3, 0);
+                    evalExpr(e->b);
+                    applyBinaryOp(bop, tt);
+                    asm_.strb(X0, X3, 0);
+                } else if (isFloatT(tt)) {
                     asm_.ldrReg(X16, X3, X2);
                     asm_.fmovDX(D1, X16);
                     evalExpr(e->b);
@@ -3436,6 +3568,8 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
         if (isFloatT(tt)) {
             asm_.fmovXD(X16, D0);
             asm_.str(X16, X1, 0);
+        } else if (byteElemTarget) {
+            asm_.strb(X0, X1, 0);
         } else {
             asm_.str(X0, X1, 0);
         }
@@ -3450,7 +3584,8 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
             asm_.fmovDX(D1, X1);
             applyBinaryOp(bop, tt);
         } else {
-            asm_.ldr(X0, X1, 0);
+            if (byteElemTarget) asm_.ldrb(X0, X1, 0);
+            else asm_.ldr(X0, X1, 0);
             pushX(X0);
             evalExpr(e->b);
             popX(X1);
@@ -3460,6 +3595,8 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
         if (isFloatT(tt)) {
             asm_.fmovXD(X16, D0);
             asm_.str(X16, X1, 0);
+        } else if (byteElemTarget) {
+            asm_.strb(X0, X1, 0);
         } else {
             asm_.str(X0, X1, 0);
         }
@@ -3477,6 +3614,32 @@ void NativeCodegen::evalIndex(const ExprPtr& e) {
     if (bt->kind == TypeKind::Array) {
         TypePtr et = concrete(bt->args[0]);
         requireConcrete(et, e->loc, "array element");
+        if (isBoolElem(et)) {
+            // Byte-packed Bool array read fast path: one-byte load, bounds
+            // check branches directly to the out-of-line panic helper, and
+            // promoted locals are used without round-tripping through X0.
+            int idxReg = X0;
+            if (isSimpleOperand(e->b)) {
+                if (!tryLoadLocalDirect(e->a, X1)) {
+                    evalExpr(e->a);
+                    asm_.mov(X1, X0);
+                }
+                idxReg = emitSimpleValueToReg(e->b, X0);
+            } else {
+                evalExpr(e->a);
+                pushX(X0);
+                evalExpr(e->b);
+                popX(X1);
+                idxReg = X0;
+            }
+            asm_.ldr(X2, X1, 0);
+            asm_.cmp(idxReg, X2);
+            asm_.bcond(CS, "h_rt_panic_oob");
+            asm_.addi(X16, X1, 16);
+            asm_.add(X16, X16, idxReg);
+            asm_.ldrb(X0, X16, 0);
+            return;
+        }
         if (isSimpleOperand(e->b)) {
             evalExpr(e->a);
             asm_.mov(X1, X0);
@@ -3502,7 +3665,7 @@ void NativeCodegen::evalIndex(const ExprPtr& e) {
         asm_.bcond(CC, ok);
         panicString("array index out of bounds");
         asm_.bind(ok);
-        emitLoadElem(X1, X0, X0);
+        emitLoadElem(X1, X0, X0, et);
         if (isFloatT(et)) asm_.fmovDX(D0, X0);
         return;
     }
@@ -3536,7 +3699,7 @@ void NativeCodegen::evalArrayLit(const ExprPtr& e) {
     requireConcrete(et, e->loc, "array element");
     size_t n = e->args.size();
     asm_.movImm(X0, n);
-    asm_.bl("h_rt_arr_new");
+    emitArrayNew(et);
     int arrSlot = allocSlot();
     stLocal(X0, arrSlot);
     ldLocal(X1, arrSlot);
@@ -3545,10 +3708,12 @@ void NativeCodegen::evalArrayLit(const ExprPtr& e) {
     for (size_t i = 0; i < n; ++i) {
         evalOwned(e->args[i], et);
         ldLocal(X1, arrSlot);
-        uint32_t off = static_cast<uint32_t>(16 + i * 8);
+        uint32_t off = static_cast<uint32_t>(isBoolElem(et) ? 16 + i : 16 + i * 8);
         asm_.movImm(X16, off);
         asm_.add(X1, X1, X16);
-        if (isFloatT(et)) {
+        if (isBoolElem(et)) {
+            asm_.strb(X0, X1, 0);
+        } else if (isFloatT(et)) {
             asm_.fmovXD(X16, D0);
             asm_.str(X16, X1, 0);
         } else {
@@ -5158,7 +5323,7 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
             panicString("filled_array count must be non-negative");
             asm_.bind(ok);
             ldLocal(X0, nSlot);
-            asm_.bl("h_rt_arr_new");
+            emitArrayNew(elem);
             int arrSlot = allocSlot();
             stLocal(X0, arrSlot);
             ldLocal(X1, arrSlot);
@@ -5178,7 +5343,7 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
             emitCloneValue(elem);
             ldLocal(X1, arrSlot);
             ldLocal(X2, idxSlot);
-            emitStoreElem(X1, X2, X0);
+            emitStoreElem(X1, X2, X0, elem);
             ldLocal(X1, idxSlot);
             asm_.addi(X1, X1, 1);
             stLocal(X1, idxSlot);
@@ -5196,7 +5361,7 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
             evalExpr(e->args[1]);
             asm_.mov(X1, X0);
             popX(X0);
-            asm_.bl("h_rt_arr_filled");
+            emitArrayFilled(elem);
         }
         return;
     }
@@ -5398,6 +5563,7 @@ void NativeCodegen::emitMapMethod(const ExprPtr& e, const TypePtr& recvT, const 
         if (cl.empty()) asm_.movz(X1, 0);
         else asm_.movAbs(X1, cl);
         asm_.bl(name == "keys" ? "h_rt_map_keys" : "h_rt_map_values");
+        if (isBoolElem(et)) emitBoolArrayFromSlots();
         return;
     }
     if (name == "get") {
@@ -5967,7 +6133,7 @@ void NativeCodegen::emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& re
         stLocal(X0, clSlot);
         int dstSlot = allocSlot();
         ldLocal(X0, lenSlot);
-        asm_.bl("h_rt_arr_new");
+        emitArrayNew(payloadT);
         stLocal(X0, dstSlot);
         ldLocal(X1, dstSlot);
         ldLocal(X0, lenSlot);
@@ -5981,16 +6147,16 @@ void NativeCodegen::emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& re
         asm_.bcond(GE, done);
         ldLocal(X0, arrSlot);
         ldLocal(X1, idxSlot);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         stLocal(X2, eSlot);
         emitClosureCallSlot(clSlot, {T}, {eSlot});
         ldLocal(X1, dstSlot);
         ldLocal(X2, idxSlot);
         if (isFloatT(payloadT)) {
             asm_.fmovXD(X3, D0);
-            emitStoreElem(X1, X2, X3);
+            emitStoreElem(X1, X2, X3, payloadT);
         } else {
-            emitStoreElem(X1, X2, X0);
+            emitStoreElem(X1, X2, X0, payloadT);
         }
         ldLocal(X1, idxSlot);
         asm_.addi(X1, X1, 1);
@@ -6006,7 +6172,7 @@ void NativeCodegen::emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& re
         stLocal(X0, clSlot);
         int dstSlot = allocSlot();
         asm_.movz(X0, 0);
-        asm_.bl("h_rt_arr_new");
+        emitArrayNew(T);
         stLocal(X0, dstSlot);
         std::string loop = newLabel("arr_filter");
         std::string skip = newLabel("arr_filter_skip");
@@ -6018,7 +6184,7 @@ void NativeCodegen::emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& re
         asm_.bcond(GE, done);
         ldLocal(X0, arrSlot);
         ldLocal(X1, idxSlot);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         stLocal(X2, eSlot);
         emitClosureCallSlot(clSlot, {T}, {eSlot});
         asm_.cbz(X0, skip);
@@ -6026,7 +6192,7 @@ void NativeCodegen::emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& re
         if (needsClone(T)) emitCloneValue(T);
         asm_.mov(X1, X0);
         ldLocal(X0, dstSlot);
-        asm_.bl("h_rt_arr_push");
+        emitArrayPush(T);
         stLocal(X0, dstSlot);
         asm_.bind(skip);
         ldLocal(X1, idxSlot);
@@ -6059,7 +6225,7 @@ void NativeCodegen::emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& re
         asm_.bcond(GE, done);
         ldLocal(X0, arrSlot);
         ldLocal(X1, idxSlot);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         stLocal(X2, eSlot);
         emitClosureCallSlot(clSlot, {U, T}, {accSlot, eSlot});
         if (isFloatT(U)) {
@@ -6093,7 +6259,7 @@ void NativeCodegen::emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& re
         else asm_.bcond(GE, trueL);
         ldLocal(X0, arrSlot);
         ldLocal(X1, idxSlot);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         stLocal(X2, eSlot);
         emitClosureCallSlot(clSlot, {T}, {eSlot});
         if (name == "any") asm_.cbnz(X0, trueL);
@@ -6126,7 +6292,7 @@ void NativeCodegen::emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& re
         asm_.bcond(GE, notFound);
         ldLocal(X0, arrSlot);
         ldLocal(X1, idxSlot);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         stLocal(X2, eSlot);
         emitClosureCallSlot(clSlot, {T}, {eSlot});
         asm_.cbnz(X0, found);
@@ -6290,13 +6456,18 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
                 std::string done = newLabel("push_done");
                 asm_.bcond(GE, slow);
                 asm_.addi(X17, X2, 16);
-                asm_.strReg(X1, X17, X0);
+                if (isBoolElem(T)) {
+                    asm_.add(X17, X17, X0);
+                    asm_.strb(X1, X17, 0);
+                } else {
+                    asm_.strReg(X1, X17, X0);
+                }
                 asm_.addi(X0, X0, 1);
                 asm_.str(X0, X2, 0);
                 asm_.b(done);
                 asm_.bind(slow);
                 ldLocal(X0, v->slot);
-                asm_.bl("h_rt_arr_push");
+                emitArrayPush(T);
                 stLocal(X0, v->slot);
                 asm_.bind(done);
                 asm_.movz(X0, 0);
@@ -6312,7 +6483,7 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
             asm_.mov(X1, X0);
         }
         loadArrSlot(arrSlot);
-        asm_.bl("h_rt_arr_push");
+        emitArrayPush(T);
         commitArr(arrSlot);
         asm_.movz(X0, 0);
         return;
@@ -6330,7 +6501,7 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         asm_.str(X2, X1, 0);
         ldLocal(X0, arrSlot);
         asm_.mov(X1, X2);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         stLocal(X2, valSlot);
         ldLocal(X0, arrSlot);
         commitArr(arrSlot);
@@ -6368,7 +6539,7 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         // grow by one
         ldLocal(X0, arrSlot);
         asm_.movz(X1, 0);
-        asm_.bl("h_rt_arr_push");
+        emitArrayPush(T);
         stLocal(X0, arrSlot);
         // j = old len = new len - 1
         int jSlot = allocSlot();
@@ -6386,10 +6557,10 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         ldLocal(X0, arrSlot);
         ldLocal(X1, jSlot);
         asm_.subi(X1, X1, 1);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         ldLocal(X0, arrSlot);
         ldLocal(X1, jSlot);
-        emitStoreElem(X0, X1, X2);
+        emitStoreElem(X0, X1, X2, T);
         ldLocal(X1, jSlot);
         asm_.subi(X1, X1, 1);
         stLocal(X1, jSlot);
@@ -6398,7 +6569,7 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         ldLocal(X0, arrSlot);
         ldLocal(X1, idxSlot);
         ldLocal(X2, valSlot);
-        emitStoreElem(X0, X1, X2);
+        emitStoreElem(X0, X1, X2, T);
         ldLocal(X0, arrSlot);
         commitArr(arrSlot);
         asm_.movz(X0, 0);
@@ -6427,7 +6598,7 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         int valSlot = allocSlot();
         ldLocal(X0, arrSlot);
         ldLocal(X1, idxSlot);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         stLocal(X2, valSlot);
         int lenSlot = allocSlot();
         ldLocal(X0, arrSlot);
@@ -6446,11 +6617,11 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         asm_.bcond(GE, done);
         ldLocal(X0, arrSlot);
         ldLocal(X1, jSlot);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         ldLocal(X0, arrSlot);
         ldLocal(X1, jSlot);
         asm_.subi(X1, X1, 1);
-        emitStoreElem(X0, X1, X2);
+        emitStoreElem(X0, X1, X2, T);
         ldLocal(X1, jSlot);
         asm_.addi(X1, X1, 1);
         stLocal(X1, jSlot);
@@ -6496,16 +6667,16 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         asm_.cmp(X1, X2);
         asm_.bcond(GE, done);
         ldLocal(X0, arrSlot);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         ldLocal(X3, arrSlot);
         ldLocal(X4, jSlot);
-        emitLoadElem(X3, X4, X5);
+        emitLoadElem(X3, X4, X5, T);
         ldLocal(X0, arrSlot);
         ldLocal(X1, iSlot);
-        emitStoreElem(X0, X1, X5);
+        emitStoreElem(X0, X1, X5, T);
         ldLocal(X0, arrSlot);
         ldLocal(X1, jSlot);
-        emitStoreElem(X0, X1, X2);
+        emitStoreElem(X0, X1, X2, T);
         ldLocal(X1, iSlot);
         asm_.addi(X1, X1, 1);
         stLocal(X1, iSlot);
@@ -6522,13 +6693,21 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
     if (name == "sort") {
         need(0);
         if (!T || (T->kind != TypeKind::Int && T->kind != TypeKind::Float &&
-                   T->kind != TypeKind::String)) {
+                   T->kind != TypeKind::String && T->kind != TypeKind::Bool)) {
             unsupported(e->loc, "sort() only supports Int, Float, or String elements");
         }
         int arrSlot = beginMut();
         if (T->kind == TypeKind::Int) {
             ldLocal(X0, arrSlot);
             asm_.bl("h_rt_arr_sort_int");
+            ldLocal(X0, arrSlot);
+            commitArr(arrSlot);
+            asm_.movz(X0, 0);
+            return;
+        }
+        if (T->kind == TypeKind::Bool) {
+            ldLocal(X0, arrSlot);
+            asm_.bl("h_rt_barr_sort");
             ldLocal(X0, arrSlot);
             commitArr(arrSlot);
             asm_.movz(X0, 0);
@@ -6562,7 +6741,7 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         asm_.cmp(X1, X2);
         asm_.bcond(GE, done);
         ldLocal(X0, arrSlot);
-        emitLoadElem(X0, X1, X0);
+        emitLoadElem(X0, X1, X0, T);
         ldLocal(X1, argSlot);
         asm_.bl(eq);
         asm_.cbnz(X0, found);
@@ -6600,7 +6779,7 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         }
         ldLocal(X0, arrSlot);
         ldLocal(X1, idxSlot);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         stLocal(X2, valSlot);
         if (needsClone(T)) {
             ldLocal(X0, valSlot);
@@ -6661,7 +6840,7 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         asm_.sub(X0, X0, X1);
         stLocal(X0, nSlot);
         int dstSlot = allocSlot();
-        asm_.bl("h_rt_arr_new");
+        emitArrayNew(T);
         stLocal(X0, dstSlot);
         ldLocal(X1, dstSlot);
         ldLocal(X0, nSlot);
@@ -6679,11 +6858,11 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         ldLocal(X0, arrSlot);
         ldLocal(X2, startSlot);
         asm_.add(X1, X1, X2);
-        emitLoadElem(X0, X1, X0);
+        emitLoadElem(X0, X1, X0, T);
         if (needsClone(T)) emitCloneValue(T);
         ldLocal(X1, dstSlot);
         ldLocal(X2, idxSlot);
-        emitStoreElem(X1, X2, X0);
+        emitStoreElem(X1, X2, X0, T);
         ldLocal(X1, idxSlot);
         asm_.addi(X1, X1, 1);
         stLocal(X1, idxSlot);
@@ -6725,7 +6904,7 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
         asm_.bind(nocomma);
         ldLocal(X0, arrSlot);
         ldLocal(X1, idxSlot);
-        emitLoadElem(X0, X1, X2);
+        emitLoadElem(X0, X1, X2, T);
         asm_.mov(X1, X2);
         ldLocal(X0, accSlot);
         asm_.bl("h_rt_str_concat");

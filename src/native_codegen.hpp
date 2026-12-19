@@ -156,6 +156,10 @@ private:
     // ------------------------------------------------------------------
     TypePtr concrete(const TypePtr& t) const;
     bool isFloatT(const TypePtr& t) const;
+    // True iff the (concrete) element type is Bool. Array<Bool> uses the
+    // compact byte-per-element representation (`h_rt_barr_*` helpers, byte
+    // loads/stores) instead of the default 8-byte element slots.
+    bool isBoolElem(const TypePtr& elemType) const;
     bool needsClone(const TypePtr& t) const;
     std::string mangleType(const TypePtr& tIn) const;
     std::vector<TypePtr> structFieldTypes(const TypePtr& structT) const;
@@ -199,8 +203,28 @@ private:
     void loadStringPtr(int reg, const std::string& value);
     void panicString(const std::string& msg);
     void emitMul8(int dst, int src);
-    void emitLoadElem(int arrReg, int idxReg, int dstReg);
-    void emitStoreElem(int arrReg, int idxReg, int valReg);
+    // Element accesses are element-type aware: Bool arrays store/load one
+    // byte per element at data + idx; all other element types use 8-byte
+    // slots at data + idx*8.
+    void emitLoadElem(int arrReg, int idxReg, int dstReg, const TypePtr& elemType);
+    void emitStoreElem(int arrReg, int idxReg, int valReg, const TypePtr& elemType);
+    // Bool-array fast-path helpers: tryLoadLocalDirect loads a non-env local
+    // into dstReg without going through X0; emitSimpleValueToReg returns a
+    // register holding a simple operand (promoted local reg, literal, or
+    // scratch after evaluation).
+    bool tryLoadLocalDirect(const ExprPtr& e, int dstReg);
+    int emitSimpleValueToReg(const ExprPtr& e, int scratchReg);
+    // Array allocation / growth / fill dispatch on the element representation:
+    //   emitArrayNew(elem):    x0 = capacity -> x0 = fresh array (h_rt_[b]arr_new)
+    //   emitArrayPush(elem):   x0 = arr, x1 = value -> x0 = arr (h_rt_[b]arr_push)
+    //   emitArrayFilled(elem): x0 = value, x1 = count -> x0 = arr (h_rt_[b]arr_filled)
+    void emitArrayNew(const TypePtr& elemType);
+    void emitArrayPush(const TypePtr& elemType);
+    void emitArrayFilled(const TypePtr& elemType);
+    // Converts an ordinary 8-byte-slot array into a compact Bool array
+    // (h_rt_barr_from_slots; used for Map<Bool, _>.keys()/values() results
+    // produced by the runtime map helpers).
+    void emitBoolArrayFromSlots();
     void emitFrameAddr(int dstReg, int slot);
     void emitPlaceAddr(const ExprPtr& e);
     void emitCloneValue(const TypePtr& t);
