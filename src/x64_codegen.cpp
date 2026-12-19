@@ -334,6 +334,9 @@ struct X64Codegen::Impl {
             case TypeKind::Box:
                 unsupported(loc, what + ": Box type '" + typeToString(t) +
                                      "' is not supported by the x64 backend yet");
+            case TypeKind::Dyn:
+                unsupported(loc, what + ": trait object type '" + typeToString(t) +
+                                     "' is not supported by the x64 backend yet");
             default:
                 unsupported(loc, what + ": values of type '" + typeToString(t) +
                                      "' are not supported by the x64 backend yet");

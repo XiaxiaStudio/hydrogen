@@ -97,6 +97,11 @@ private:
     bool allow_return_ = false;
     std::vector<std::unordered_set<std::string>*> active_lambda_captures_;
     std::vector<std::string> protected_iter_roots_;
+    // `dyn Trait` uses seen before the trait's methods were resolved (struct/
+    // enum fields, aliases); object-safety is validated once registerTraits
+    // has resolved every trait signature.
+    std::vector<std::pair<TraitDecl*, SourceLoc>> pendingDynChecks_;
+    bool traitsResolved_ = false;
 
     // Builtins
     std::unordered_set<std::string> builtin_funcs_;
@@ -136,6 +141,7 @@ private:
                           std::unordered_map<long long, TypePtr>& binds);
 
     // Registration passes
+    void preregisterTraitNames();
     void registerTypes();
     void registerAliases();
     void resolveTypeDefinitions();
@@ -162,6 +168,7 @@ private:
                           const std::vector<TypePtr>& typeArgs,
                           const SourceLoc& loc);
     bool typeImplementsTrait(const TypePtr& concrete, TraitDecl* trait);
+    void checkObjectSafety(TraitDecl* trait, const SourceLoc& loc);
     ImplInfo* findTraitImplForMethod(const TypePtr& receiver, const std::string& method,
                                      TraitDecl** outTrait, const SourceLoc& loc);
 

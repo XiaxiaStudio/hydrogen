@@ -140,6 +140,13 @@ private:
     std::unordered_map<std::string, std::string> constGlobals_;
     std::unordered_map<std::string, std::string> helperLabels_;
     bool copyBlockHelperScheduled_ = false;
+    // `dyn Trait` trait objects: shared runtime helpers (clone/eq/str) are
+    // emitted once on first use; each coercion site builds a vtable for its
+    // concrete payload type. Type ids make equality work across separately
+    // built vtables of the same concrete type.
+    bool dynHelpersScheduled_ = false;
+    std::unordered_map<std::string, uint64_t> dynTypeIds_;
+    uint64_t nextDynTypeId_ = 1;
 
     // Per-function / per-helper state.
     const FnDecl* fn_ = nullptr;
@@ -195,6 +202,11 @@ private:
     // with one bit per element) instead of the default 8-byte element slots.
     bool isBoolElem(const TypePtr& elemType) const;
     bool needsClone(const TypePtr& t) const;
+    // Payload capabilities recorded in trait-object vtables: a null eq/str
+    // thunk means the payload is not equality-comparable / not printable.
+    bool isDynComparable(const TypePtr& t, int depth = 0) const;
+    bool isDynPrintable(const TypePtr& t) const;
+    uint64_t dynTypeIdFor(const TypePtr& t);
     std::string mangleType(const TypePtr& tIn) const;
     std::vector<TypePtr> structFieldTypes(const TypePtr& structT) const;
     std::vector<TypePtr> variantPayloadTypes(const TypePtr& enumT, int variantIdx) const;
@@ -203,6 +215,10 @@ private:
     ImplInfo* resolveTraitImpl(const TypePtr& recvType, const std::string& traitName,
                                const std::string& methodName,
                                std::vector<TypePtr>& implArgs) const;
+    // Same trait-impl lookup without requiring a specific method (used when
+    // building a trait object's vtable, including for method-less traits).
+    ImplInfo* resolveTraitImplType(const TypePtr& recvType, const std::string& traitName,
+                                   std::vector<TypePtr>& implArgs) const;
 
     std::string ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs);
     std::string ensureMethod(ImplInfo* impl, int methodIdx, const std::vector<TypePtr>& typeArgs);
@@ -215,6 +231,15 @@ private:
     std::string ensureFormatHelper();
     std::string ensureCopyBlockHelper();
     void ensureMain();
+    void ensureDynHelpers();
+    void emitDynHelpers();
+    // Wrap the value of `from` currently in X0 (or D0 for Float) into a fresh
+    // trait-object cell for `dynT`; from == dynT is a no-op pass-through.
+    void emitDynBox(const TypePtr& from, const TypePtr& dynT);
+    void emitDynMethodCall(const ExprPtr& e, const TypePtr& rt, const std::string& name);
+    std::string ensureDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& from);
+    void emitDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& from,
+                            const std::string& label);
 
     // ------------------------------------------------------------------
     // Frame, locals, and small machine-code utilities
@@ -303,6 +328,7 @@ private:
     bool isSimpleOperand(const ExprPtr& e) const;
     void evalOwned(const ExprPtr& e, const TypePtr& t);
     void evalExpr(const ExprPtr& e);
+    void evalExprCore(const ExprPtr& e);
     void evalUnary(const ExprPtr& e);
     void evalBinary(const ExprPtr& e);
     void applyBinaryOp(const std::string& op, const TypePtr& operandType);

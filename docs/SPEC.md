@@ -76,8 +76,11 @@ import    := 'import' (String | Ident) ';'?
 ```ebnf
 type := '(' [type (',' type)*] ')' '->' type
       | 'fn' '(' [type (',' type)*] ')' '->' type
+      | 'dyn' Ident
       | Ident ['<' type (',' type)* '>']
 ```
+
+- `dyn Trait` 是 trait 对象类型（见 §7.1）。`dyn` 是上下文关键字：仅在类型位置后面紧跟一个标识符时解析为 trait 对象，否则仍按普通类型名解析（兼容旧代码中名为 `dyn` 的用户类型）。
 
 | 类型 | 语义 |
 |---|---|
@@ -89,6 +92,7 @@ type := '(' [type (',' type)*] ')' '->' type
 | `Never` | 发散类型；只允许作为函数/闭包返回类型或表达式类型 |
 | `Array<T>` | 动态数组 |
 | `Box<T>` | 内建堆装箱：单个 8 字节堆单元，持有 `T` 负载；用于递归类型与显式堆间接（值语义，复制时深克隆） |
+| `dyn Trait` | trait 对象：堆单元持有 vtable 指针与负载，支持动态分派；见 §7.1 |
 | `Map<K, V>` | 哈希表；`K` 应为可哈希类型（`Int`/`Float`/`Bool`/`String`） |
 | `Option<T>` | 内建泛型枚举，`Some(T)` / `None` |
 | `Result<T, E>` | 内建泛型枚举，`Ok(T)` / `Err(E)` |
@@ -198,7 +202,7 @@ impl Greeter for Point {
 - 实例方法和静态方法都可以带自身泛型参数（`impl<T> Wrapper<T> { fn map<U>(...) }`）；trait 实现中的方法暂不支持自身泛型参数。
 - 每个类型的方法名不能重复（跨多个 impl 也如此）。
 - 静态方法名不能与枚举变体名冲突。
-- trait 方法必须带 `self`，不支持关联类型、泛型 trait 方法、`dyn Trait`。
+- trait 方法必须带 `self`，不支持关联类型、泛型 trait、泛型 trait 方法；`dyn Trait` 支持见 §7.1。
 - trait 方法可以只写签名（必须由每个实现提供），也可以带函数体（默认方法）。实现可以省略带默认体的方法，也可以提供同名方法覆盖它；覆盖方法的签名必须与 trait 声明一致。缺少没有默认体的方法仍报错。
 - 默认方法体可访问 `self`、调用同一 trait 的其他方法（默认方法或必须实现的方法）、使用参数/返回类型以及 `Self`（表示实现类型）；默认方法体在 trait 自身的抽象 `Self` 上做类型检查，不能访问具体实现的字段或固有方法。
 - 省略默认方法时，语义分析会按每个 impl 的目标类型替换 `Self` 与 impl 泛型参数，为该 impl 生成默认方法的副本，其分派与代码生成方式与普通 trait 实现方法相同；默认方法的调用点解析（包括 `T: Trait` 泛型约束上的调用）与 trait 声明方法一致。
@@ -463,11 +467,119 @@ match value {
   2. 接收者为用户结构体/枚举：先找固有方法，再找 trait 实现；
   3. 接收者为原始类型：先找内建数值/布尔/字符串方法（如果存在），再找 trait 实现；
   4. 多个 trait 提供同名方法且无法区分时，报歧义错误。
-- 分派是静态的：`show_twice<T: Show>(x)` 在实例化时选择 `T` 的 `Show` 实现；不会生成虚表。
-- `impl Show for Point` 的方法不能通过 `dyn Show` 调用（没有该特性）。
+- 除 `dyn Trait` 外，分派是静态的：`show_twice<T: Show>(x)` 在实例化时选择 `T` 的 `Show` 实现；`dyn Trait` 的 trait 对象分派见 §7.1。
+- `impl Show for Point` 的方法（以及默认方法体）可通过 `dyn Show` 动态调用（见 §7.1）；`dyn Trait` 上只能调用该 trait 声明的方法。
 - 内建方法名优先于同名 trait 方法（例如 `String.len` 优先于 `impl SomeTrait for String { fn len... }`）。
 
 ---
+
+### 7.1 `dyn Trait` 特征对象
+
+`dyn Trait` 是 trait 对象类型：值的具体类型在编译期被擦除，方法调用通过 vtable 在运行期动态分派。
+
+**语法与类型位置**
+
+- `dyn Trait` 可用于所有类型位置：局部变量（`let`/`var`）、函数/方法/闭包/lambda 参数与返回值、结构体/枚举字段、枚举变体负载、`Array<dyn Trait>`、`Map<K, dyn Trait>` 值、`Option<dyn Trait>`、`Result<dyn Trait, E>`、`Box<dyn Trait>`、类型别名（`type AnyShow = dyn Show`）、泛型实参（如 `Wrap<dyn Show>`）、函数类型（`fn(dyn Show) -> String`）以及嵌套（`dyn` 负载内可再含 `dyn` 字段/返回值）。
+- trait 名不能直接当类型使用：`let d: Show = ...` 报 `trait 'Show' cannot be used as a type; use 'dyn Show'`；`dyn` 后的名字必须是已声明的 trait，否则报 `unknown trait 'X' in 'dyn X'`。
+- `dyn Trait` 不能作为 `Map` 键（报 `map key type must be ... (got dyn Trait)`），也不能用于 `< <= > >=` 排序（报 `operator '<' requires matching Int, Float, or String operands, found dyn Trait and dyn Trait`）。`==`/`!=` 的规则见下。
+- `dyn Trait` 值可用于 `==`/`!=`、`str`/`println`/`format`/`{}`/动态格式/`eprintln`；可赋给同类型 `dyn Trait`；不能直接与具体类型比较或相互转换到另一个 `dyn` trait。`dyn` 递归值类型是允许的（负载经堆单元间接，不参与值递归检查），例如 `struct Node { v: Int, next: Option<dyn Show> }` 且 `impl Show for Node`。
+
+**强制转换（coercion）**
+
+- 从实现 `Trait` 的具体类型 `T` 到 `dyn Trait` 的转换由**期望类型驱动**，支持所有期望类型为 `dyn Trait` 的位置：`let d: dyn Trait = x`、`var d: dyn Trait = x`、赋值 `d = x`、函数/方法/闭包实参、`return`、结构体字面量字段、枚举构造负载、数组字面量元素、Map 字面量值/索引赋值、`Option::Some(x)`/`Result::Ok(x)`/`Result::Err` 的负载、`Box::new(x)`（期望 `Box<dyn Trait>` 时驱动 `dyn` 负载）等。
+- 要求 `T` 实现了 `Trait`（包括泛型 impl、`impl<T: Trait> Trait for Box<T>` 之类的实现、来自默认方法的实现）；若 `T` 是带 `Trait` 约束的类型参数（`T: Trait`）也可以转换（在单态化时按实际类型生成 vtable；若实际类型参数本身就是同一个 `dyn Trait`，则原样传递）。
+- 类型不满足时报 `type 'T' does not implement trait 'Trait'; cannot coerce to 'dyn Trait'`。
+- 没有 `as` 或强制转换语法，也不做隐式推断：`let d = x`（`x` 为具体类型）推断为 `x` 的具体类型而不是 `dyn Trait`；必须写类型标注或处于期望类型为 `dyn Trait` 的上下文。对无标注的具体类型变量仍然静态找方法/固有方法。
+- 具体类型到 `dyn Trait`、`dyn Trait` 到同一 `dyn Trait`、`dyn Trait` 到自身（经变量/参数/返回）都支持；不支持 `dyn A` 到 `dyn B` 的向上/交叉转换（`cannot coerce trait object 'dyn A' to 'dyn B'`）。
+
+**表示与 vtable 布局（ARM64 原生后端）**
+
+- trait 对象值是一个 8 字节堆指针（bump 分配，不回收），指向对象单元：`[0] = vtable 指针`，`[8] = 负载槽`。负载槽使用具体类型 `T` 的普通 8 字节值表示（`Int`/`Bool` 原始值、`Float` 位模式、`String`/结构体/枚举/数组/Map 为指针、`Box` 为单元指针等）。
+- 每次 coercion 点按具体负载类型在编译期生成 vtable（相同具体负载类型的 vtable 可能重复生成，但共享同一个类型 id）：`[0] = 类型 id`（每个具体负载类型唯一）、`[1] = clone thunk`（`x0=负载 -> x0=深克隆负载`）、`[2] = eq thunk`（`x0=a, x1=b -> Bool`；`0` 表示负载不可比较）、`[3] = str thunk`（`x0=负载 -> String`；`0` 表示不可打印）、`[4+i] = trait 中第 i 个声明方法的调用入口`（按声明顺序，含默认方法）。
+- 方法入口即该 trait 对具体类型 `T` 的实现的编译结果（默认方法按 impl 目标替换 `Self`/泛型后的副本）；接收者为 `Float` 时调用约定不同（具体方法从 `D0` 取 `self`，trait 对象调用把负载放 `X0`），编译器为该组合生成转发 thunk 重排参数；其它类型直接使用方法标签。`dyn Trait` 的克隆/相等/格式化由运行期共享 helper 按 vtable 槽分派。
+
+**动态分派**
+
+- 接收者静态类型为 `dyn Trait` 时，`d.method(args...)` 在 trait 声明的方法（抽象或默认）中按名字查找并按声明顺序的 vtable 槽调用；支持任意参数/返回类型：`Int`/`Float`/`Bool`/`String`/`Unit`、结构体/枚举等聚合、`Array`/`Map`、`Option`/`Result`、闭包/函数值、`Json`、其他 `dyn Trait` 对象、`Box` 等（与具体方法支持的类型一致）。
+- trait 默认方法体中对 `self.other()`（同 trait 抽象方法或默认方法）的调用同样按动态分派执行；默认方法返回 `dyn Trait`（自身或其它 trait）也可用（例如 `fn as_dyn(self) -> dyn ThisTrait { self }`）。
+- 同一类型可实现多个 trait，各自拥有独立 vtable；两个 trait 声明同名方法时通过接收者的静态类型 `dyn T1` / `dyn T2` 区分；trait 对象上只可见其 trait 声明的方法，其它方法（含具体类型固有方法、mutating 方法、其他 trait 的方法）报 `no method 'x' on trait object 'dyn Trait' (only methods declared by trait 'Trait' can be called dynamically)`。
+- 泛型函数带 trait 约束时可被实例化为 `dyn Trait`（`fn twice<T: Show>(x: T) -> String` 调用 `twice(d)`，`T = dyn Show`；`fn show_all<T: Show>(items: Array<T>)` 可传 `Array<dyn Show>`）；实例化后的方法调用走动态分派。反之 `dyn Trait` 也可传给期望 `dyn Trait` 的普通函数、存入闭包捕获、经 `Array.map`/`Option.map`/`Option.unwrap`/Map 值操作流动。
+- 接收者按引用传入 trait 方法（参数传递规则与普通方法一致）；`self` 在 trait 方法体内不可变，不能通过 trait 对象修改其负载。
+
+**值语义与克隆**
+
+- trait 对象遵循值语义：所有复制路径都会深克隆 trait 对象单元与负载，副本之间不共享负载。coercion 时若源表达式表示已有位置（变量/字段/索引等），先把负载深克隆进新对象单元；字面量/构造/调用等新值直接移动入单元。
+- 复制/存储/返回路径包括 `let`/`var` 初始化、赋值、函数/方法/闭包实参（存储/返回时）、`return`/函数尾表达式、结构体字面量字段、枚举构造负载、数组/Map 字面量元素与索引赋值、`Option::Some`/`Result::Ok`、`Option`/`Result` 方法与模式绑定逃逸、`Option.map`/`Array.map` 结果、`Box` 的单元克隆与 `Box::new`/`get`/`set`、闭包捕获、`const`/常量读取、trait 方法返回值等。
+- `let copy = d` 产生独立对象单元与负载；标量/String 负载 clone thunk 为直通（String 不可变，共享字节安全）；聚合/枚举/`Box`/`Array`/`Map` 等用其深克隆 helper；负载内嵌套的 `dyn` 字段通过其 vtable clone thunk 递归克隆。
+
+**相等（`==` / `!=`）**
+
+- 两边必须都是同一个 `dyn Trait` 类型（`dyn` 与具体类型或不同 `dyn Trait` 比较是编译错误）；也可用于含 `dyn` 字段/元素的结构体/枚举/数组/Map（递归按上述规则）。
+- 运行期按 vtable 类型 id 比较：两侧具体负载类型不同 → `==` 为 `false`、`!=` 为 `true`（不要求负载可比较）。
+- 两侧具体负载类型相同且负载可比较（基本类型、String、Json、`Box`、结构体/枚举/数组/Map 的所有组成部分可比较，包括嵌套 `dyn` 字段）→ 调用 eq thunk 做结构相等。
+- 两侧具体负载类型相同但负载不可比较（例如结构体/枚举包含函数字段，或嵌套 `dyn` 负载不可比较）→ 运行期受控 panic：`cannot compare trait objects: concrete payload type is not equality-comparable`（退出码 101，不会返回随意的布尔值；同一个对象与自身比较同样 panic）；不同具体类型之间比较不会 panic。
+
+**格式化**
+
+- `str`/`println`/`format`/`{}`/动态格式/`eprintln` 输出负载具体类型的正常格式化结果（不加前缀）：例如 `let d: dyn Show = Dog { name: "Rex", age: 3 }` 打印 `Dog { name: "Rex", age: 3 }` 的结构体格式 `Dog { name: Rex, age: 3 }`，`dyn Show` 负载 `42` 打印 `42`，枚举负载打印其变体形式；`str(d)`、`format("{}", d)` 同样。
+- 若具体负载类型不可打印（如结构体/枚举包含 `Channel`/`JoinHandle`/`Range` 等没有字符串 helper 的字段），vtable 的 str thunk 为空，输出字面量 `<unprintable>`（不崩溃）；嵌套在负载结构体中的函数字段按普通结构体格式化规则输出 `<unprintable>`；顶层函数类型不能实现 trait。嵌套 `dyn` 字段按其自身动态 str thunk 格式化。
+
+**对象安全（object safety）**
+
+- trait 声明本身的要求（所有 trait 一致，与是否用作 `dyn` 无关）：
+  - 不支持泛型 trait 参数：`trait T<X>` 报 `generic traits are not supported yet`。
+  - 每个方法必须以 `self` 为第一个参数（trait 方法不能是关联函数/静态方法）：`fn f()` 报 `trait method 'f' must take self as its first parameter`。
+  - 方法自身不能带泛型参数：报 `generic trait methods are not supported yet`。
+  - 不支持关联类型：`trait T { type Item ... }` 报 `associated types in traits are not supported yet`。
+- 仅当 trait 被用作 `dyn Trait` 时需要对象安全（未用作 `dyn` 的 trait 可有 `-> Self` 等方法并继续静态/泛型分派）；在 trait 方法签名全部解析后检查，不满足时报 `trait 'T' is not object safe: ...`：
+  - 方法的非 `self` 参数类型不能提及 `Self`：`fn merge(self, other: Self) -> String` 报 `... method 'merge' parameter 2 uses Self; only the self receiver may be Self`。
+  - 方法返回类型不能提及 `Self` 或包含 `Self` 的类型（如 `-> Self`、`-> Option<Self>`、`-> Array<Self>`）：报 `... method 'x' returns Self (or a type mentioning Self); a trait object cannot dispatch to a method whose result type depends on the concrete type`。
+  - 默认方法体内部可以临时使用 `Self`（只要签名不含 `Self`，如 `let copy: Self = self`）。
+- 关联函数：trait 中不存在无 `self` 的方法，因此 `Trait::func(...)` 或 `let f = Trait::func` 报 `trait 'Trait' has no associated functions: trait methods take self and are called on a 'dyn Trait' value`；`dyn` 值只可调用 trait 声明的方法（无该方法时报 `no method 'x' on trait object 'dyn Trait' ...`），具体类型的静态/固有方法不能通过 `dyn` 调用。
+- 变异规则：trait 方法的 `self` 按值且不可变，与普通函数参数一样不能在方法体内修改：对 `self` 字段赋值报 `cannot mutate assignment target: 'self' is immutable`，在 `self` 上调用 mutating 内建方法（如 `self.items.push(x)`、`self.box.set(x)`）报 `cannot mutate receiver of mutating method '...': 'self' is immutable`；`var d: dyn Trait` 只能整体重新赋值 `d = other`（不能修改负载字段）。不提供 `&mut self` / mutating trait 方法；`Box<dyn Trait>` 的 `set` 按 Box 规则要求可变接收者。因此 trait 对象不会暴露负载的可变别名。
+
+**限制（ARM64 原生后端）**
+
+- `dyn Trait` 仅在 ARM64 原生后端实现；x86-64 后端对 `dyn Trait` 类型/负载给出 `x64 backend: ...: trait object type 'dyn Trait' is not supported by the x64 backend yet`。
+- 不支持：关联类型、泛型 trait、泛型 trait 方法、supertrait/向上转换（`dyn Sub` 不能当 `dyn Super`）、`impl Trait`、把 `dyn Trait` 作为 Map 键或排序、无期望类型标注的隐式推导、trait 方法与 `self` 之外使用 `Self` 的方法、通过 `dyn` 调用固有/静态/mutating 方法、`dyn Trait` 作为 `impl` 目标。
+- trait 对象单元与 vtable 由 bump 分配器分配且不回收（同 `Box`/闭包等）；`var d = ...; d = ...` 旧对象不回收。
+- 对象只按 trait 声明的 vtable 槽分派，不提供 `dyn Trait` 到具体类型的向下转换；`Box<dyn Trait>` 只能通过 `get()`/`set()` 整体读写负载。
+
+```hydrogen
+trait Show { fn show(self) -> String }
+trait Greeter {
+    fn name(self) -> String
+    fn greet(self) -> String { "Hello, " + self.name() + "!" }
+}
+struct Dog { name: String, age: Int }
+struct Cat { name: String }
+impl Show for Dog { fn show(self) -> String { self.name + ":" + str(self.age) } }
+impl Show for Cat { fn show(self) -> String { "cat " + self.name } }
+impl Greeter for Dog { fn name(self) -> String { "Dog " + self.name } }
+impl Show for Int { fn show(self) -> String { "i" + str(self) } }
+
+fn show_all(xs: Array<dyn Show>) -> String {
+    var out = ""
+    for x in xs { out = out + x.show() + ";" }
+    out
+}
+fn make_greeter(n: Int) -> dyn Greeter { Dog { name: "D" + str(n), age: n } }
+
+fn main() {
+    let a: dyn Show = Dog { name: "Rex", age: 3 }
+    let b: dyn Show = Cat { name: "Mog" }
+    let c: dyn Show = 7
+    println("{}", a.show())              // Rex:3
+    println("{}", b)                     // Cat { name: Mog }
+    println("{}", show_all([a, b, 9]))   // Rex:3;cat Mog;i9;
+    println("{}", make_greeter(2).greet()) // Hello, Dog D2!
+    let g: dyn Greeter = Dog { name: "Fido", age: 5 }
+    println("{}", g.greet())             // Hello, Dog Fido!
+    println("{} {} {}", a == a, a == b, a == c) // true false false
+    let copy: dyn Show = a               // 独立深浅克隆
+    println("{}", copy.show())
+}
+```
 
 ## 8. 内建类型方法
 
@@ -491,7 +603,7 @@ let p = cell.get()                // 返回负载的深克隆
 - 值语义：所有复制路径都会深克隆 Box 单元及其负载——`let`/`var` 初始化、赋值、函数/方法/闭包参数（接收者按引用传递但被调用方不可修改，参数不可变）、返回、结构体字面量字段、枚举构造负载、数组字面量元素、`filled_array`、Map 字面量/插入值、闭包捕获、常量读取（`const` 使用）、`Option`/`Result` 的 payload 操作（`unwrap`/`map`/`and_then`/`?`/模式绑定逃逸等）。因此对同一个 Box 的 `set` 绝不会影响它的任何副本（`var c = b; c.set(1)` 后 `b` 不变）。通过 `b.get()` 得到的是副本，不能借它修改原 Box。
 - 相等：`Box<T>` 的 `==`/`!=` 按负载结构比较，要求 `T` 可比较相等。泛型上下文中的未约束类型参数（如 `fn eq<T>(a: Box<T>, b: Box<T>) -> Bool { a == b }`）与普通相等规则一致，报 `operator '==' is not defined for Box<T> and Box<T>`。
 - 格式化：`str`/`println`/`format`/动态 `{}`/`eprintln` 输出规范形式 `Box(<payload>)`，`<payload>` 为负载类型的正常格式化，例如 `Box(42)`、`Box(hello)`、`Box([1, 2])`、`Box(Point { x: 1, y: 2 })`、`Box(Node { value: 1, next: Some(Box(Node { value: 2, next: None })) })`、`Box(Box(1))`。负载不可打印（如函数类型）时与普通不可打印类型一样报 `cannot be formatted`。
-- 类型位置：`Box<T>` 可用于结构体/枚举字段、函数/方法/lambda 参数与返回值、局部类型标注、`Array<Box<T>>`、`Map<K, Box<T>>` 值、`Option<Box<T>>`/`Result<Box<T>, E>`、泛型参数/实参、类型别名以及嵌套（`Box<Box<T>>`、`Box<Option<Box<Node>>>`）。不能作为 `Map` 键（不可哈希）；不能索引或访问字段（只能整体绑定或 `.get()` 取负载）。
+- 类型位置：`Box<T>` 可用于结构体/枚举字段、函数/方法/lambda 参数与返回值、局部类型标注、`Array<Box<T>>`、`Map<K, Box<T>>` 值、`Option<Box<T>>`/`Result<Box<T>, E>`、泛型参数/实参、类型别名以及嵌套（`Box<Box<T>>`、`Box<Option<Box<Node>>>`）。不能作为 `Map` 键（不可哈希）；不能索引或访问字段（只能整体绑定或 `.get()` 取负载）。`Box<dyn Trait>` 同样可用：`Box::new(d)` 深克隆 trait 对象负载；`get()` 返回独立的 trait 对象克隆；`set(new_d)`（mutating，要求可变位置）用克隆替换整个 trait 对象负载；`Box<dyn Trait>` 本身也可以作为实现了 `Trait` 的负载再被 `dyn Trait` 装箱（若存在 `impl<T: Trait> Trait for Box<T>`）。
 - 泛型与辅助函数：`Box<T>` 像其它聚合类型一样按具体实例化生成 `h_clone_*`、`h_eq_*`、`h_str_*` 辅助函数（如 `Box<Int>` 为 `h_clone_BiZ`/`h_eq_BiZ`/`h_str_BiZ`，命名与其它类型共用同一实例化队列/上限）；递归类型通过 `Box` 形成的辅助函数环在编译期按“先注册标签再生成”的方式处理，可正常生成且运行时只遍历有限值。
 - 递归规则：只有 `Box` 能打断值包含环；直接按值递归（包括经 `Array`/`Map`/`Option`/`Result` 或别名）仍报 `recursive value type is not supported (break the cycle with Box<T>)`。多态递归（类型实参每层增长的递归，如 `Box<W<Array<T>>>`）受实例化类型深度上限 32 约束。
 - 循环不可构造：`Box` 单元的内容只能通过 `Box::new`（克隆/移动负载）和 `set`（克隆参数）写入；`get` 返回负载的克隆；`Box` 值不暴露单元地址，也没有引用/指针。因此无法让单元引用自身或已被其它 Box 拥有的单元，运行时不会出现环；递归结构（链表/树）的 `clone`/`==`/格式化只在有限值上递归并正确终止。`Box` 单元由 bump 分配器分配且不回收。
@@ -610,7 +722,7 @@ impl<T: Show> Show for Box<T> {
 
 - 所有 H 值具有值语义；赋值、传参、返回不共享可变状态（实现可使用移动/常量引用优化）。
 - 没有引用、指针、`null`；不存在悬垂引用。
-- 没有 tracing GC；内存由作用域和 C++ RAII 自动释放。
+- 没有 tracing GC；内存由作用域和 C++ RAII 自动释放（原生后端对 `dyn Trait` 对象单元/vtable 与 `Box` 单元使用 bump 分配器，不回收）。
 - 闭包按值捕获，不能修改捕获变量；闭包内部可以有局部可变状态。
 - `Box<T>` 单元由原生后端的 bump 分配器分配且不回收（与线程栈、Channel 节点相同）；Box 在每次复制时深克隆单元与负载，因此没有共享的可变单元，也不存在引用计数/GC 需求。`Box` 不暴露单元地址且写入只来自克隆/移动，无法构造引用环。
 - 当前没有循环引用问题，因为不能创建引用环。
@@ -619,9 +731,9 @@ impl<T: Show> Show for Box<T> {
 
 ## 12. 运行时与平台
 
-- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 e（Map 已完成：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；Json/IO/网络/线程/FFI/test/自定义比较器、Int 范围/struct 模式与 `Box<T>`/`Box::new` 的 x64 代码生成仍为清晰 `x64 backend:` 不支持诊断；范围模式、结构体模式与 `Box<T>` 递归类型在 ARM64 已实现，x64 后端尚未代码生成并给出明确 `x64 backend:` 不支持诊断；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）仅有独立映像写入器基础，尚未接入后端。
-- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式与 `Box<T>` 递归类型；x86-64 Linux 阶段三 e，Map 已完成，经 `--target=x86_64-linux` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
-- 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。覆盖完整核心语言（含 trait 默认方法、递归类型/`Box<T>`）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
+- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 e（Map 已完成：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；Json/IO/网络/线程/FFI/test/自定义比较器、Int 范围/struct 模式、`Box<T>`/`Box::new` 与 `dyn Trait` trait 对象的 x64 代码生成仍为清晰 `x64 backend:` 不支持诊断；范围模式、结构体模式与 `Box<T>` 递归类型在 ARM64 已实现，x64 后端尚未代码生成并给出明确 `x64 backend:` 不支持诊断；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）仅有独立映像写入器基础，尚未接入后端。
+- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式、`Box<T>` 递归类型与 `dyn Trait` trait 对象；x86-64 Linux 阶段三 e，Map 已完成，经 `--target=x86_64-linux` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
+- 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。覆盖完整核心语言（含 trait 默认方法、递归类型/`Box<T>`、`dyn Trait` trait 对象与 vtable 动态分派）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
 - 无后台线程（除非用户 `spawn`）、无 JIT、无 tracing GC；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
@@ -633,10 +745,10 @@ impl<T: Show> Show for Box<T> {
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
 
-- 类型系统/语言：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、迭代器协议；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。
+- 类型系统/语言：关联类型、泛型 trait/trait 泛型方法、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、迭代器协议；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。
 - 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
-- 平台：x86-64 Linux 原生后端补齐剩余运行时（Json、IO/时间/进程/网络/线程/FFI/test、自定义比较器；Int 范围/struct 模式与 `Box<T>`/`Box::new` 的代码生成尚未接入 x64 后端，当前给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证（WSL2 已验，裸机待测）；x86-64 Windows PE64（接入后端/ABI/运行时并实机验证）。
+- 平台：x86-64 Linux 原生后端补齐剩余运行时（Json、IO/时间/进程/网络/线程/FFI/test、自定义比较器；Int 范围/struct 模式、`Box<T>`/`Box::new` 与 `dyn Trait` 的代码生成尚未接入 x64 后端，当前给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证（WSL2 已验，裸机待测）；x86-64 Windows PE64（接入后端/ABI/运行时并实机验证）。
 - 自举。
