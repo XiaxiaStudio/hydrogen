@@ -4,9 +4,16 @@
 > `--target` 或 x64 代码生成；`src/x64*`、运行时、测试框架与本文件之外的任何文件均未改动。
 > 对应实现：`src/pe64.hpp` / `src/pe64.cpp`；自测：`tests/tools/pe64_selftest.cpp` +
 > `tests/tools/pe64_selftest.py` + `tests/tools/pe64_selftest.ref`。
-> 验证环境：x86-64 Linux 主机（g++ 14.2、Python 3.13、file 5.46）；**没有** Windows/Wine、
-> w64-mingw32 工具链或支持 `pei-x86-64` 的 objdump/llvm-readobj。因此产物只做了结构级验证，
-> **没有在 Windows 加载器或 Wine 下实际执行**（见 §5、§6）。
+> 验证环境：x86-64 Linux 主机（g++ 14.2、Python 3.13、file 5.46）；本机**没有** Windows/Wine、
+> w64-mingw32 工具链或支持 `pei-x86-64` 的 objdump/llvm-readobj，结构级验证在 Linux 上完成。
+> **2026-12-19 更新**：已通过 SSH 在真实 Windows 主机（`win`，OpenSSH Server + PowerShell 5.1，
+> `Microsoft Windows [版本 10.0.26300.9818]`）上实测运行本写入器生成的 PE64：
+> `minimal.exe`（入口返回，退出码 0）与 `tests/tools/pe64_run_smoke.cpp` 生成的 hello
+> （导入 KERNEL32 `GetStdHandle`/`WriteFile`/`ExitProcess`，stdout 输出
+> `Hello from PE64 on Windows!`，退出码 7）。导入目录/IAT/`FF 25` stub、Win64 入口栈对齐与
+> 退出码在真实 Windows 加载器下工作；重定位（非首选基址/ASLR）、TEB/PEB、更多系统 DLL 与
+> DLL 导出校验仍未实测（见 §5、§6）。远程传输协议与 `--transport-test` 见
+> [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §6。
 
 ## 1. 范围与结论
 
@@ -265,12 +272,18 @@ Python 端（1640 项检查）：
 7. 黄金哈希：`tests/tools/pe64_selftest.ref` 记录 6 个夹具的字节数与 SHA-256；`--write-ref` 可
    在有意变更后重生成，便于 review diff。当前哈希：见该文件。
 
-**未验证项**：文件在真实 Windows 加载器/Wine 下的加载、导入解析、重定位修正、TEB/PEB 访问、
-TEB/PEB 依赖的 ABI 适配、入口执行与退出码均**未实测**；Windows 版本兼容性、SmartScreen/签名、
-`file` 以外的第三方解析器（如 dumpbin/llvm-readobj）也尚未在本机运行。首次上 Windows/Wine 时应
-补：加载并运行 `minimal.exe`/`imports_*.exe`（调用 `ExitProcess` 返回确定退出码）、核对导入函数
-解析成功、在非首选基址强制加载以验证 DIR64 修正（例如改 `ImageBase` 或使用 ASLR）、用
-`objdump -p`/`llvm-readobj`/`dumpbin` 交叉核对。
+**已在真实 Windows 验证（2026-12-19，经 SSH 远程）**：Windows 加载器加载 PE64、导入解析
+（KERNEL32 `GetStdHandle`/`WriteFile`/`ExitProcess`）、`FF 25` IAT stub、Win64 入口调用约定
+（16 字节栈对齐 + 32 字节 shadow space + 第 5 参数栈槽）、stdout 文件捕获与 `ExitProcess`
+退出码（`minimal.exe` 退出 0；hello 退出 7、stdout 精确匹配）。复现：
+`tests/tools/remote_run.py --host win --target x86_64-windows --platform windows
+--transport-test`（minimal）与 `remote_run_selftest.py --windows-host win`
+（含 `pe64_run_smoke` 导入冒烟，22 项检查）。
+
+**仍未验证项**：非首选基址加载/ASLR 下的 DIR64 重定位修正、TEB/PEB 访问及相关 ABI 适配、
+Windows 版本兼容性矩阵、SmartScreen/签名、`file` 以外的第三方解析器（dumpbin/llvm-readobj）
+与 DLL 导出表校验（当前仅按名导入）；Windows 上的线程/文件/时间/Winsock/控制台输入等运行时
+尚未接入（见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) W0–W5）。
 
 ## 6. 限制与后续步骤
 

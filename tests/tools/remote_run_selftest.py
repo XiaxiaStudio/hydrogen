@@ -233,6 +233,36 @@ def test_windows_transport(res: Results, host: str) -> None:
               p.stdout + p.stderr)
 
 
+def test_windows_pe64_imports(res: Results, host: str) -> None:
+    """Run the hand-assembled PE64 hello (kernel32 imports) on the Windows host."""
+    src = TOOLS / "pe64_run_smoke.cpp"
+    if not src.exists() or not shutil.which("g++"):
+        print("SKIP  windows/pe64-import-smoke (source or g++ missing)")
+        return
+    with tempfile.TemporaryDirectory(prefix="hydrogen-pe64-smoke-") as td:
+        exe = pathlib.Path(td) / "pe64_hello.exe"
+        tool = pathlib.Path(td) / "pe64_run_smoke"
+        b = subprocess.run(["g++", "-std=gnu++20", "-O1", "-Isrc", str(src),
+                            "src/pe64.cpp", "-o", str(tool)],
+                           cwd=ROOT, capture_output=True, text=True, timeout=120)
+        if b.returncode != 0:
+            res.check("windows/pe64-import-smoke", False, "compile failed: " + b.stderr)
+            return
+        g = subprocess.run([str(tool), "--out", str(exe), "--exit-code", "7"],
+                           cwd=ROOT, capture_output=True, text=True, timeout=60)
+        if g.returncode != 0:
+            res.check("windows/pe64-import-smoke", False, "generator failed: " + g.stderr)
+            return
+        p = subprocess.run([sys.executable, str(TOOLS / "remote_run.py"), "--host", host,
+                            "--target", "x86_64-windows", "--platform", "windows",
+                            "--transport-test", "--exe", str(exe), "--expect-exit", "7",
+                            "--expect-out", "Hello from PE64 on Windows!\n"],
+                           cwd=ROOT, capture_output=True, text=True, timeout=300)
+        res.check("windows/pe64-import-smoke",
+                  p.returncode == 0 and "PASS  transport-test" in p.stdout,
+                  p.stdout + p.stderr)
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Self-test for remote_run.py")
     ap.add_argument("--windows-host", default=None,
@@ -243,6 +273,7 @@ def main(argv: list[str]) -> int:
     test_linux_protocol(res)
     if args.windows_host:
         test_windows_transport(res, args.windows_host)
+        test_windows_pe64_imports(res, args.windows_host)
     return res.summary()
 
 

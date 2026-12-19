@@ -285,7 +285,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 
 ### 6.10 实施阶段（远程验证）
 
-> **实现状态（2026-12-19）**：`tests/tools/remote_run.py` 与 `tests/tools/remote_run_selftest.py` 已实现并合入 main（`8615d5b`）。Linux 协议经 fake `ssh`/`scp` 端到端自测（21 项：参数/标准输入、run/probes/x64 子集、不匹配失败、`--keep`、`--dry-run`、runtime_io_edges 准备）；Windows 文件捕获协议在真实主机 `win`（`192.168.1.11`，OpenSSH Server + PowerShell 5.1）上用 PE64 `minimal.exe` 验证通过（上传 → `run.ps1` → 捕获 `out.bin`/`err.bin`/`rc.txt` → rc=0 → 清理）。H 的 Windows 后端（W0）尚未接入，因此还没有用 H 生成的 `.exe` 做远程夹具测试；`--transport-test` 可随时复验传输。
+> **实现状态（2026-12-19）**：`tests/tools/remote_run.py` 与 `tests/tools/remote_run_selftest.py` 已实现并合入 main（`8615d5b` 及后续）。Linux 协议经 fake `ssh`/`scp` 端到端自测（参数/标准输入、run/probes/x64 子集、不匹配失败、`--keep`、`--dry-run`、runtime_io_edges 准备）；Windows 文件捕获协议在真实主机 `win`（`192.168.1.11`，OpenSSH Server + PowerShell 5.1）上验证通过（上传 → `run.ps1` → 捕获 `out.bin`/`err.bin`/`rc.txt` → rc=0 → 清理）。另外用 `tests/tools/pe64_run_smoke.cpp` 生成导入 KERNEL32 `GetStdHandle`/`WriteFile`/`ExitProcess` 的 PE64 hello，在 `win` 上实测 stdout=`Hello from PE64 on Windows!`、退出码 7——PE64 写入器的导入表/IAT/`FF 25` stub/Win64 入口在真实 Windows 加载器下工作（`remote_run_selftest.py --windows-host win` 共 22 项检查通过）。H 的 Windows 后端（W0）尚未接入，因此还没有用 H 生成的 `.exe` 做远程夹具测试；`--transport-test --exe ... --expect-exit/--expect-out` 可复验任意 PE。
 
 
 | 阶段 | 内容 | 验收 |

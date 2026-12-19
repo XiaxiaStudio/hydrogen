@@ -669,7 +669,12 @@ def transport_test(args: argparse.Namespace, res: Results) -> None:
             script = local_tmp / "run.ps1"
             script.write_text(windows_run_script(run_dir, False, False), encoding="utf-8-sig")
             uploads.append(script)
-            expected_exit, expected_out, expected_err = 0, b"", ""
+            if args.exe:
+                expected_exit = args.expect_exit
+                expected_out = (args.expect_out or "").encode("utf-8")
+            else:
+                expected_exit, expected_out = 0, b""
+            expected_err = ""
         else:
             src = local_tmp / "transport.hy"
             src.write_text('fn main() {\n    println("transport-ok")\n}\n', encoding="utf-8")
@@ -698,7 +703,7 @@ def transport_test(args: argparse.Namespace, res: Results) -> None:
             problems.append(f"stdout expected {expected_out!r}, got {out!r}")
         if expected_err and expected_err not in err_bytes.decode("utf-8", "replace"):
             problems.append(f"stderr expected to contain {expected_err!r}, got {err_bytes!r}")
-        if rc == 0 and out == expected_out:
+        if not problems:
             res.pass_("transport-test")
         else:
             res.fail("transport-test", "\n".join(problems))
@@ -744,6 +749,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--transport-test", action="store_true",
                     help="validate SSH transport + file capture (no H Windows backend needed)")
     ap.add_argument("--exe", default=None, help="with --transport-test on Windows: use this .exe")
+    ap.add_argument("--expect-exit", type=int, default=0,
+                    help="expected exit code for --transport-test --exe (default 0)")
+    ap.add_argument("--expect-out", default=None,
+                    help="expected stdout for --transport-test --exe (default empty)")
     args = ap.parse_args(argv)
     if not args.host:
         ap.error("--host or HYDROGEN_SSH_HOST is required")
