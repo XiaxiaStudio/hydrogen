@@ -136,6 +136,13 @@ void emitBarrStoreBit(Asm& a, int arrReg, int idxReg, int valReg, int t0, int t1
 }  // namespace
 
 NativeRuntime emitNativeRuntime(Asm& a) {
+    // Hard bounds for allocation arithmetic: every ordinary Array element is
+    // an 8-byte slot, so cap * 8 + 16 stays below 2^32 with this cap.  Larger
+    // requests (including negative/huge values interpreted unsigned) panic
+    // "out of memory" before any arithmetic can wrap or a huge write loop can
+    // start.  h_rt_alloc additionally rejects single allocations over 4 GiB.
+    constexpr uint64_t kMaxArrCap = 1ULL << 28;          // 268,435,456 elements
+    constexpr uint64_t kMaxAllocBytes = 4ULL << 30;      // 4 GiB per allocation
     NativeRuntime rt;
     rt.emptyStr = a.addString("");
     rt.trueStr = a.addString("true");
@@ -573,6 +580,16 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     // OOM path releases the lock BEFORE panicking.
     {
         a.bind("h_rt_alloc");
+        {
+            std::string sizeOk = a.newLabel("alloc_sizeok");
+            a.movImm(X9, kMaxAllocBytes);
+            a.cmp(X0, X9);
+            a.bcond(LS, sizeOk);
+            a.movAbs(X0, rt.msgOom);
+            a.addi(X0, X0, 8);
+            a.b("h_rt_panic");
+            a.bind(sizeOk);
+        }
         a.addi(X1, X0, 31);
         a.movz(X2, 4);
         a.lsrv(X1, X1, X2);
@@ -761,6 +778,16 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.bind("h_rt_arr_new");
         saveRegs(a, {X19});
         a.mov(X19, X0);
+        {
+            std::string capOk = a.newLabel("arr_new_capok");
+            a.movImm(X9, kMaxArrCap);
+            a.cmp(X19, X9);
+            a.bcond(LS, capOk);
+            a.movAbs(X0, rt.msgOom);
+            a.addi(X0, X0, 8);
+            a.b("h_rt_panic");
+            a.bind(capOk);
+        }
         a.movz(X1, 8);
         a.mul(X0, X19, X1);
         a.addi(X0, X0, 16);
@@ -795,7 +822,27 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         std::string capZero = a.newLabel("push_capzero");
         std::string capSet = a.newLabel("push_capset");
         a.cbz(X22, capZero);
+        a.movImm(X9, kMaxArrCap);
+        a.cmp(X22, X9);
+        {
+            std::string growOk = a.newLabel("push_capgrow_ok");
+            a.bcond(LT, growOk);  // cap < kMaxArrCap: doubling can still exceed
+            a.movAbs(X0, rt.msgOom);
+            a.addi(X0, X0, 8);
+            a.b("h_rt_panic");
+            a.bind(growOk);
+        }
         a.add(X22, X22, X22);  // cap * 2
+        {
+            std::string doubledOk = a.newLabel("push_capdouble_ok");
+            a.movImm(X9, kMaxArrCap);
+            a.cmp(X22, X9);
+            a.bcond(LS, doubledOk);
+            a.movAbs(X0, rt.msgOom);
+            a.addi(X0, X0, 8);
+            a.b("h_rt_panic");
+            a.bind(doubledOk);
+        }
         a.b(capSet);
         a.bind(capZero);
         a.movz(X22, 4);
@@ -829,6 +876,16 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.addi(X0, X0, 8);
         a.b("h_rt_panic");
         a.bind(ok);
+        {
+            std::string capOk = a.newLabel("fill_capok");
+            a.movImm(X9, kMaxArrCap);
+            a.cmp(X20, X9);
+            a.bcond(LS, capOk);
+            a.movAbs(X0, rt.msgOom);
+            a.addi(X0, X0, 8);
+            a.b("h_rt_panic");
+            a.bind(capOk);
+        }
         a.mov(X0, X20);
         a.bl("h_rt_arr_new");
         a.mov(X21, X0);

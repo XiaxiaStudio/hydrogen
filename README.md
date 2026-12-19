@@ -2,15 +2,15 @@
 
 **Hydrogen（H）是一个轻量、静态类型、无追踪 GC、AOT 编译的通用编程语言。**
 
-编译器用 C++20 从零实现，**唯一后端为自研原生后端（ARM64）**：直接生成 AArch64 机器码、ELF64 可执行文件和纯系统调用运行时，**不调用 C/C++ 编译器、汇编器或链接器**。无 `extern` 的程序生成完全自包含的静态 ELF（不依赖 libc/libm）；含 `extern "C"` 的程序生成动态链接 ELF 以调用 C/C++ 库。覆盖完整核心语言（含 trait 默认方法）、并发（线程、无界/有界 Channel）、C/C++ FFI（头文件 ABI 推断、原型校验、DSO 校验、SONAME/RUNPATH）、JSON、文件/环境/时间/进程/TCP（IPv4、DNS 解析、IPv6 客户端）、数学内建、`test` 模式与 LSP（诊断/hover/definition/formatting/completion/documentSymbol/局部重命名）。
+编译器用 C++20 从零实现，**后端为自研原生后端**（唯一后端族）：ARM64 目标完整实现；x86-64 Linux 目标已完成 MVP（`--target=x86_64-linux`，核心语言子集 + 纯系统调用运行时，qemu 验证 56 项，剩余语言/运行时模块补齐中）。两者都直接生成机器码、ELF64 可执行文件和纯系统调用运行时，**不调用 C/C++ 编译器、汇编器或链接器**。无 `extern` 的程序生成完全自包含的静态 ELF（不依赖 libc/libm）；含 `extern "C"` 的程序生成动态链接 ELF 以调用 C/C++ 库。覆盖完整核心语言（含 trait 默认方法）、并发（线程、无界/有界 Channel）、C/C++ FFI（头文件 ABI 推断、原型校验、DSO 校验、SONAME/RUNPATH）、JSON、文件/环境/时间/进程/TCP（IPv4、DNS 解析、IPv6 客户端）、数学内建、`test` 模式与 LSP（诊断/hover/definition/formatting/completion/documentSymbol/局部重命名）。
 
 > **0.5.0-dev 已彻底移除原 C++ 后端**（`src/codegen.*`、`runtime/h_runtime.hpp`、构建期嵌入运行时流程）：H 程序不再生成 C++，构建与运行不再需要 `g++`/汇编器/链接器/libc/libm（FFI 程序按需动态链接 C/C++ 库）。编译器自身仍以 C++20 实现，因此构建编译器需要 C++20 编译器。
 
 > 版本：0.5.0-dev（预开发，未发布；完全成型前保持 0.x，不发布 1.0）
 > 版本策略：所有版本保持 `0.x` 预开发编号，完全成型前不发布 1.0；所有 GitHub Release 均标记为 pre-release。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
-> 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；单一原生后端）
-> 测试：主干 `0.5.0-dev` 当前 **298 项**端到端检查全部通过（见第 6 节）；另有运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
+> 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；原生后端：ARM64 完整 + x86-64 Linux MVP）
+> 测试：主干 `0.5.0-dev` 当前 **304 项**端到端检查全部通过（见第 6 节）；另有 **56 项** x86-64 qemu 测试、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
 
 ---
 
@@ -19,7 +19,7 @@
 ```bash
 cd hydrogen
 make                    # 仅构建编译器 build/hydrogen（C++20）
-make test               # 端到端测试套件（298 项）
+make test               # 端到端测试套件（304 项）
 make examples           # 运行 examples/ 下的示例（跳过交互式 HTTP 服务/客户端）
 make bench              # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / Python / Node.js）
 make test-sanitize      # ASan/UBSan 检查（编译器 + 原生构建 + 程序管线）
@@ -30,9 +30,11 @@ make fuzz               # 确定性 fuzz 冒烟测试
 ./build/hydrogen build examples/hello.hy -o hello --release
 ./build/hydrogen run examples/http_server.hy 8080      # HTTP 服务（Ctrl-C 退出）
 ./build/hydrogen run examples/http_client.hy 127.0.0.1 8080 /
+./build/hydrogen build examples/hello.hy --target=x86_64-linux -o hello_x64   # 交叉编译 x86-64 静态 ELF
+qemu-x86_64-static ./hello_x64      # 在 ARM64 主机上可用 qemu 验证；x86-64 主机可直接运行
 ```
 
-构建出的 H 程序是自包含原生 ELF：运行/构建 H 程序不需要 `g++` 或其他工具链（`--backend=native` 仍可作为兼容参数，默认已是原生且是唯一后端）。
+构建出的 H 程序是自包含原生 ELF：运行/构建 H 程序不需要 `g++` 或其他工具链（`--backend=native` 仍可作为兼容参数，默认已是原生且是唯一后端）。ARM64 主机默认目标为 `aarch64-linux`，x86-64 主机默认目标为 `x86_64-linux`；跨目标用 `--target` 显式选择（如 ARM64 上 `--target=x86_64-linux` + `qemu-x86_64-static`）。
 
 项目模式（详见第 5 节）：
 
@@ -52,12 +54,14 @@ cd myapp
 `0.5.0-dev` 相对 `0.4.0` 的主要变化：
 
 - **单一原生后端**：彻底移除 C++ 后端与生成 C++ 运行时；原生后端成为默认且唯一后端；`--backend=cpp|auto`、`--emit-cpp` 明确拒绝；`hydrogen test` 默认走原生 test 模式
+- **x86-64 Linux 原生后端 MVP**：新增 `--target`（`auto/host/aarch64-linux/x86_64-linux` 及别名）、`src/x64_runtime.*` 与 `src/x64_codegen.*`；覆盖 Int/Float/Bool/String/Unit、变量/控制流/函数/递归/>6 参数、字符串/数组基础与 len/is_empty/slice、`print/println/format` 字面量、`assert/panic/exit`、部分内建；`test` 模式/结构体/枚举/match/闭包/泛型/Map/JSON/IO/网络/线程/FFI 给出明确 `x64 backend: ...` 不支持诊断。`tests/x64/run_x64_tests.py` **56 passed, 0 failed**（qemu-x86-64；27 正向/panic + 14 负例 + 15 CLI/ELF）
+- **正确性/稳定性修复（本轮）**：修复 ARM64 条件融合短路语义 bug（`if (1+1==3) && (1/0==0)` 曾错误进入 then 分支；现 `canFuseCond` 与 `emitCondBranch` 精确一致，复合条件回退通用求值）；修复运行时普通数组/`filled_array` 容量整数溢出（`filled_array(1, INT64_MAX)` 曾 SIGSEGV；现数组容量上限 2^28、单次分配上限 4GiB，超限 `panic: out of memory` 退出 101）；`rt_barr` 位打包、x64 均验证通过
 - **语言/并发**：trait 默认方法（`Self`/泛型 impl/多 trait/覆盖）；有界 `channel<T>(capacity)` + `try_send`/`len`、满时阻塞与 close 唤醒
 - **网络/FFI**：TCP DNS 解析（`/etc/hosts`、`/etc/resolv.conf`、UDP A/AAAA、TCP 回退/重试）与 IPv6 客户端连接；FFI 阶段二（头文件原型解析/ABI 推断/兼容性校验、`[ffi.abi]`、DSO `.dynsym` 符号校验、SONAME/`DT_RUNPATH`）
 - **工具链**：LSP completion/documentSymbol/prepareRename/rename（作用域内局部变量/参数）
 - **>8 参数**：原生后端支持任意数量 H 函数/方法/闭包/lambda 参数（前 8 个走寄存器，超出部分经调用者栈槽传递；保持 <=8 参数 ABI 不变）；C FFI >8 参数仍受限
 - **性能**：Array<Bool> 位打包（1 bit/元素；sieve 约 176→约 113ms、RSS 约 9.7→5.9MB，较字节紧凑布局 1.65x）、运行时字级复制、6×11-bit 基数排序（Int sort 约 613→约 118ms）、push/alloc 快路径、闭式计数求和循环、递归基例 shrink-wrap、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 局部变量寄存器提升
-- **测试与验证**：298 项端到端测试全过（移除 C++ 后端适配）；`tests/native_diff.py` 改为冻结 golden 回归审计；sanitizer/fuzz/模块自测同步去 C++ 后端依赖；基准脚本改为 native-only 口径
+- **测试与验证**：304 项端到端测试全过（新增 short-circuit 回归、OOM 溢出回归与 x64 相关用例）；`tests/native_diff.py` 冻结 golden 回归审计 187/187；`tests/x64/run_x64_tests.py` 56/56；sanitizer/fuzz/模块自测同步去 C++ 后端依赖；基准脚本改为 native-only 口径
 - **稳定性加固**：语法嵌套深度限制（256）、语义深度限制（512）、import 深度限制（256），超限给出带位置诊断而非栈溢出崩溃；超长源码行/超长 token（数字/标识符）诊断截断到有界长度；新增 `tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节/UTF-8、深 import 链、深层合法 build、并发/JSON/panic 压力、递归多态实例化）、`expr_depth_too_deep` 编译失败回归测试与 LSP/格式化器鲁棒性用例
 
 已经实现并测试：
@@ -66,8 +70,8 @@ cd myapp
 - **系统与并发**：`spawn(fn)`/`JoinHandle.join()`（worker 内 panic 在 join 时重抛）；`Channel<T>`（`send`/`recv`/`try_recv`/`try_send`/`len`/`close`/`is_closed`/`is_empty`；无界与有界容量、FIFO、多生产者/消费者、close 唤醒）；C/C++ FFI（详见 4.17）；JSON、时间、`exec`、TCP
 - **自研原生后端（ARM64，唯一后端）**：AArch64 编码器 + ELF64 生成器（静态自包含/动态 FFI），纯系统调用运行时模块（`native_runtime`/`native_rt_{str,float,map,io,json,math,net,thread,ffi}`），完整核心语言、并发、FFI、test 模式与性能优化；`ecosystem` 见 4.20
 - **工具链**：CLI `run/build/check/test/new/init/fmt/lsp/version/help`；包/项目管理（`hydrogen.toml`、路径/git 依赖、semver、`hydrogen.lock`、缓存）；格式化器（幂等、保留注释、`--check`）；LSP（诊断、hover、definition、formatting、completion、documentSymbol、prepareRename/rename）
-- **x86-64 基础设施**：`src/x64.*` 独立编码器 + 静态 ELF64 生成器（152 指令用例/290 检查/4 ELF 夹具，经 objdump/capstone 与 qemu-x86_64 验证）；尚未接入 H 代码生成/主构建
-- **测试与质量**：298 项端到端检查（默认/运行测试 66、原生运行 66、编译失败 51、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1=298）；冻结 golden 回归审计；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
+- **x86-64 Linux 原生后端（MVP）**：`src/x64.*`（编码器 + ELF64 生成器，152 指令用例/290 检查/4 ELF 夹具经 objdump/capstone/qemu 验证）、`src/x64_runtime.*`（纯系统调用核心运行时）、`src/x64_codegen.*`（核心子集代码生成）与 `--target` 驱动；`tests/x64` 56 项测试通过；剩余语言特性与运行时模块（struct/enum/match/闭包/泛型/Map/JSON/IO/网络/线程/FFI/test）待后续阶段补齐
+- **测试与质量**：304 项端到端检查（默认/运行测试 69、原生运行 69、编译失败 51、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1=304）；冻结 golden 回归审计 187/187；x64 专项测试 56/56；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
 
 尚未实现/限制见第 8 节与 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -452,7 +456,7 @@ match j {
 - `tcp_read(fd, maxBytes<=0)` 按 4096 字节读取（上限 1 MiB）；`tcp_listen` 当前仅 IPv4 绑定；无 TLS/DoT/DNS 缓存/search 域名；阻塞 IO。
 - 示例：`examples/http_server.hy`（`/`、`/health`、404，支持 `--once`）、`examples/http_client.hy`、`examples/json_tool.hy`。
 
-### 4.20 原生后端支持范围（唯一后端，ARM64）
+### 4.20 自研原生后端支持范围（ARM64 完整；x86-64 Linux MVP）
 
 原生后端直接用 AArch64 机器码与 ELF64 输出可执行文件，不调用任何外部工具链；无 `extern` 的程序为静态自包含 ELF（不依赖 libc/libm），含 `extern` 的程序为动态链接 ELF（调用 C/C++ 库）。运行时由编译器发射的纯系统调用机器码模块构成。当前覆盖：
 
@@ -462,16 +466,17 @@ match j {
 - **test 模式**：`hydrogen test`（默认原生）；每项测试在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续，输出/退出码对齐规范
 - **运行时内建**：JSON、`env/read_line/read_file/write_file`、时间、`exec`、DNS/IPv6/TCP、数学
 - **性能优化**：标量/Array/Map 局部变量寄存器提升、整数快速路径、while/if 条件分支融合、循环倒置、范围 for 直接寄存器、计数求和 while 闭式归约（严格 2^64 回绕语义）、递归基例 shrink-wrap、frame-slot 溢出、Array<Bool> 位打包（1 bit/元素）、运行时字级复制、Int 数组 LSD 基数排序（6×11-bit）、push/alloc 快路径
-- **限制**：FFI 主线程/C float/按值结构体/回调/数据符号/变参/C ABI >8 参数；数学极端参数非全面 bit-exact；bump allocator 不回收堆与线程栈；TCP 无 TLS/DoT/缓存/超时取消且 listen 仅 IPv4；无 async/select；x86-64 H 后端与 Windows 未实现；未自举
+- **限制（ARM64）**：FFI 主线程/C float/按值结构体/回调/数据符号/变参/C ABI >8 参数；数学极端参数非全面 bit-exact；bump allocator 不回收堆与线程栈；TCP 无 TLS/DoT/缓存/超时取消且 listen 仅 IPv4；无 async/select；Windows PE64 未实现；未自举
+- **x86-64 Linux 目标（MVP，`--target=x86_64-linux`）**：`src/x64.*` 直接生成静态 ET_EXEC ELF64（无 PT_INTERP、无 libc/libm）；`src/x64_runtime.*` 发射系统调用运行时（`h_rt_write/exit/panic/alloc/i64_to_str/str_*/arr_*` 等，OOM 走 `panic: out of memory`）；`src/x64_codegen.*` 已覆盖 Int/Float/Bool/String/Unit、变量/控制流/函数（含递归与 >6 整数 / >8 浮点栈参数）、数组（Int/Float/Bool/String 元素）基础与字符串 len/slice、`print/println/format` 字面量、`assert/panic/exit` 等核心子集。**尚未支持**（明确 `x64 backend:` 诊断）：struct/enum/Option/Result/`match`、闭包/函数值、泛型/trait/常量、Map、Json、`for` over 数组/字符串、String 索引、Float 格式化/高级数学、动态格式串、eprintln、IO/时间/进程/网络/线程/FFI/`test` 模式、`args()`。`tests/x64/run_x64_tests.py` 56 项通过（ARM64 交叉 + qemu-x86_64-static）；真实 x86-64 主机可直接执行但本环境未实机运行；详见 [docs/X64_BACKEND.md](docs/X64_BACKEND.md)
 - **示例**：`examples/` 全部 9 个示例均由原生后端运行（`make examples` 跳过需要交互的 HTTP server/client）
 
 ## 5. 命令行
 
 ```text
-hydrogen run [file.hy] [--release|--debug] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k] [-- program-args...]
-hydrogen build [file.hy] [-o output] [--release|--debug] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k]
+hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux] [--release|--debug] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k] [-- program-args...]
+hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux] [--release|--debug] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k]
 hydrogen check [file.hy]
-hydrogen test [file.hy|dir ...] [--release|--debug] [--backend native] [--include hdr] [--link lib]
+hydrogen test [file.hy|dir ...] [--target auto|aarch64-linux|x86_64-linux] [--release|--debug] [--backend native] [--include hdr] [--link lib]
 hydrogen new <name>
 hydrogen init
 hydrogen fmt [--check] [--quiet] [file.hy|dir ...]
@@ -481,9 +486,10 @@ hydrogen help
 ```
 
 - **项目模式**：未给输入文件时，`run`/`build`/`check`/`test` 使用最近的 `hydrogen.toml`（向上查找），入口默认为 `src/main.hy`；`build` 默认输出 `target/<package name>`；`test` 默认使用 `tests/test_blocks` 或 `tests`；依赖通过项目 `src/` 作为导入搜索路径。
+- **`--target <t>`**：选择原生后端目标：`auto`/`host`（默认，ARM64 主机→`aarch64-linux`，x86-64 主机→`x86_64-linux`）、`aarch64`/`arm64`/`aarch64-linux`、`x86_64`/`x86-64`/`x64`/`x86_64-linux`；未知值报错。`check`/`fmt` 与目标无关。当前只有 x86-64 的 MVP 核心子集；不支持构造报 `x64 backend: ...` 并以非零退出。
 - **`--backend`**：仅有原生后端；`--backend=native`/`--backend native` 为兼容参数（默认已是原生）。`--backend=cpp`、`--backend=auto`、`--emit-cpp` 会报错提示 C++ 后端已移除。`--release`/`--debug` 保留兼容为无操作（输出始终为优化的原生机器码）。
 - **`--include <h>` / `--link <lib>` / `--ffi-abi name=kind`**：C/C++ FFI 配置（动态 ELF；头文件 ABI 推断/校验、DSO 校验/SONAME/RUNPATH；`--ffi-abi` 覆盖返回宽度，如 `atoi=s32`/`foo=u64`/`bar=cstr`）。
-- **`run`**：编译并执行；`--` 之后的参数传给程序（`args()` 可见）。
+- **`run`**：编译并执行；`--` 之后的参数传给程序（`args()` 可见）。在 ARM64 主机上 `run --target=x86_64-linux` 需要 `HYDROGEN_QEMU` 指向 `qemu-x86_64-static`（否则报明确错误）；x86-64 主机直接执行；x86-64 `test` 模式暂报不支持。
 - **`build`**：`-o` 指定输出；默认输出 `<input stem>` 或项目 `target/<name>`；直接写 ELF，无需外部工具链；输出 `built <path>`。
 - **`check`**：只做词法/语法/类型与 FFI 前端校验（不生成机器码）。
 - **`test`**：编译并运行测试块（原生 test 模式，每个 test 在 worker 线程执行）；支持目录递归查找 `.hy` 文件。
@@ -513,7 +519,7 @@ atoi = "s32"
   - 版本约束：精确版本、`^x.y.z`、`~x.y.z`、`*`；不满足时构建失败。
   - git 依赖克隆到 `.hydrogen/deps/`；`hydrogen.lock` 记录 source/version/rev/commit，后续构建复用锁定的 commit；变更 `rev`/`source` 会重新解析。
   - 当前限制：无 registry/发布命令；git 依赖需要系统 `git`；依赖冲突仅做同名不同源/版本检查。
-- **环境变量**：H 构建/运行不需要 `CXX`/`PATH` 中的外部工具链；编译器自身构建由 `make` 使用 C++20 编译器。`H_RESOLV_CONF`/`H_DNS_PORT` 可用于 DNS 测试注入。
+- **环境变量**：H 构建/运行不需要 `CXX`/`PATH` 中的外部工具链；编译器自身构建由 `make` 使用 C++20 编译器。`H_RESOLV_CONF`/`H_DNS_PORT` 可用于 DNS 测试注入；`HYDROGEN_QEMU` 供交叉目标 `run`/`test` 指定模拟器。
 - 构建产物在 `.hydrogen/` 下（运行缓存、项目依赖缓存）；编译器不再生成 C++ 源码或运行时头文件；`build` 直接输出 ELF 二进制。
 
 ---
@@ -522,30 +528,34 @@ atoi = "s32"
 
 ```bash
 make                # 构建 build/hydrogen（C++20）
-make test           # 端到端测试（298 项）
+make test           # 端到端测试（304 项）
 make test-sanitize  # ASan/UBSan 检查（编译器前端 + 原生构建 + 原生程序管线）
+python3 tests/x64/run_x64_tests.py   # x86-64 MVP 专项测试（qemu-x86_64-static；56 项）
+python3 tests/stability_smoke.py     # 稳定性对抗/压力冒烟（44 组）
 make fuzz           # 确定性 fuzz 冒烟（随机字节/token/示例变异 + 原生构建）
 make examples       # 运行示例（跳过需要手工交互的 HTTP 服务/客户端）
 make bench          # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / Python / Node.js）
 make clean          # 清理 build/、.hydrogen/
 ```
 
-测试套件结构（共 298 项，以 `python3 tests/run_tests.py` 输出为准）：
+测试套件结构（共 304 项，以 `python3 tests/run_tests.py` 输出为准；另有独立 x64 56 项）：
 
-- `tests/run/`（66）：默认原生后端运行测试（`.out`/`.exit`/`.err` 期望；可带 `.args`、`.in`、`.flags`）
+- `tests/run/`（69）：默认原生后端运行测试（`.out`/`.exit`/`.err` 期望；可带 `.args`、`.in`、`.flags`）
 - `tests/test_blocks/`（1）：`hydrogen test` 测试块（原生 test 模式）
 - `tests/compile_fail/`（51）：编译失败诊断（stderr 必须包含 `.err` 子串）
 - `tests/cli/`（11）：version/help/build+run（默认原生静态 ELF）、`--emit-cpp` 已移除报错、check、no main、test 目录、args/stdin、缺失文件/import、项目 `new`/`init`/`run`/`build`/`test`/依赖/lockfile/版本不匹配/git 依赖
 - `tests/native/`（19）：15 个原生运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX）+ **默认后端无 PATH/CXX 自包含 ELF** + `--backend=cpp` 被拒绝 + >8 参数（`native/many_params_supported`）成功运行
-- 原生运行测试（66）：全部 `tests/run/*.hy` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
+- 原生运行测试（69）：全部 `tests/run/*.hy` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
 - 语义探针（48）：`tests/native_probes/*.hy` 逐项比对 `.out/.exit/.err`（并发/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO/clock、DNS/TCP 等）
 - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`
 - `tests/fmt/`（8）、`tests/http/`（4）、`tests/lsp/`（13）：格式化器/HTTP 示例/LSP（含 completion、documentSymbol、prepareRename/rename）
+- `tests/x64/`（独立脚本 56）：x86-64 MVP 正向/panic 夹具、unsupported 负例（14）与 CLI/ELF 检查（15）；构建时 `PATH=/nonexistent CXX=/nonexistent`，校验 ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD，qemu 运行比对
+- 回归新增：`cond_shortcircuit`（`&&`/`||` 复合比较短路与副作用）、`cond_shortcircuit_panic`（应触发除零 panic）、`oom_filled`（数组容量溢出应 `panic: out of memory` exit 101）
 - `tests/native_diff.py`：冻结 golden 的原生后端回归审计（不再构建 C++ 参考），生成 `tests/native_diff_report.md`
 - `tests/tools/`：运行时模块独立自测（`rt_{str,float,map,io,json,math,net,thread,barr,sort,word}_test`、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/`）与 `x64_selftest`；测试专用参考辅助 `ref_ops.hpp` 不属于编译器/运行时
 - `tests/run_tests.py` 统一测试入口；`tests/run_sanitizers.sh` ASan/UBSan；`tests/fuzz_smoke.py` fuzz
 
-当前结果：**298 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **184/184**；`tests/run_sanitizers.sh` 通过；`tests/fuzz_smoke.py` 270 次运行 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
+当前结果：**304 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **187/187**；x64 专项 **56/56**；`tests/run_sanitizers.sh` 通过；`tests/fuzz_smoke.py` 270 次运行 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
 
 **基准工具链**：`benchmarks/run_bench.py` 会探测 `go`、`java`/`javac`、`node`；也可通过 `GO`、`JAVA`、`JAVAC` 环境变量指定，或在 `~/toolchains/go/bin/go`、`~/toolchains/jdk-*/bin/` 下查找。
 
@@ -576,7 +586,9 @@ hydrogen/
 │   ├── lsp.hpp/.cpp     LSP 服务器（JSON-RPC over stdio）
 │   ├── hjson.hpp        编译器内部 JSON 值/解析（供 LSP 使用）
 │   ├── arm64.hpp/.cpp   AArch64 机器码编码器 + 静态/动态 ELF64 生成器
-│   ├── x64.hpp/.cpp     x86-64 机器码编码器 + ELF64 生成器（独立交付，未接入 H 代码生成/主构建）
+│   ├── x64.hpp/.cpp     x86-64 机器码编码器 + ELF64 生成器（已接入 x64 MVP）
+│   ├── x64_runtime.hpp/.cpp x86-64 纯系统调用核心运行时（MVP）
+│   ├── x64_codegen.hpp/.cpp x86-64 AST→机器码代码生成（MVP 核心子集）
 │   ├── native_runtime.hpp/.cpp 原生基础纯系统调用运行时
 │   ├── native_rt_str.hpp/.cpp   原生字符串/数组/排序辅助运行时
 │   ├── native_rt_float.hpp/.cpp 原生 Float 格式化运行时
@@ -588,11 +600,11 @@ hydrogen/
 │   ├── native_rt_thread.hpp/.cpp 原生线程/Channel/JoinHandle 运行时
 │   ├── native_ffi.hpp/.cpp      原生 FFI 头文件解析/ABI/DSO 校验
 │   ├── native_rt_ffi.hpp/.cpp   原生 FFI 字符串辅助
-│   ├── native_codegen.hpp/.cpp  原生后端代码生成（唯一后端）
+│   ├── native_codegen.hpp/.cpp  ARM64 原生后端代码生成（完整语言）
 │   └── main.cpp         CLI 与驱动
 ├── examples/            示例程序（hello/fizzbuzz/fib/shapes/errors/word_count/json_tool/http_server/http_client + data.json）
 ├── benchmarks/          基准程序（.hy/.cpp/.go/.java/.py/.js）、运行脚本、RESULTS.md、latest_results.json
-└── tests/               端到端测试（run/compile_fail/cli/native/native_probes/native_diff/fmt/http/lsp/test_blocks/fuzz/sanitizer/tools）
+└── tests/               端到端测试（run/compile_fail/cli/native/native_probes/native_diff/fmt/http/lsp/test_blocks/fuzz/sanitizer/tools/x64/stability_smoke）
 ```
 
 说明：不再存在 C++ 代码生成器、生成 C++ 运行时头文件或 `runtime/`、`tools/embed_runtime.py`；`tests/tools/` 下的 C++ 文件只是运行时模块自测程序与编码器自测，不是 H 程序的后端或运行时。
@@ -601,8 +613,8 @@ hydrogen/
 
 ## 8. 已知限制
 
-- **平台/后端**：唯一后端为自研原生后端，仅 ARM64 Linux 完整实现；x86-64 仅有独立编码器/ELF 基础设施（`src/x64.*`，未接入 H 代码生成）；x86-64 Linux 原生后端、x86-64 Windows PE64 未实现；尚未自举。
-- **原生后端**：数学极端参数/NaN payload 非全面 bit-exact（见 4.20/docs）；bump allocator 不回收堆内存，线程栈 1 MiB 不回收；未做边界检查消除、SSA/内联/循环优化等进阶优化；当前性能见 `benchmarks/RESULTS.md`。
+- **平台/后端**：后端为自研原生后端。ARM64 Linux 完整实现；x86-64 Linux 为 MVP（核心子集 + 56 项 qemu 测试，struct/enum/match/闭包/泛型/Map/JSON/IO/网络/线程/FFI/`test` 等未支持并明确报 `x64 backend: ...`）；x86-64 Windows PE64 未实现；尚未自举。
+- **原生后端（ARM64）**：数学极端参数/NaN payload 非全面 bit-exact（见 4.20/docs）；bump allocator 不回收堆内存，线程栈 1 MiB 不回收；单个普通数组容量上限 2^28 元素、单次分配上限 4 GiB（超限 `panic: out of memory`，避免算术回绕）；未做边界检查消除、SSA/内联/循环优化等进阶优化；当前性能见 `benchmarks/RESULTS.md`。
 - **类型系统**：无递归值类型（可用 `Json` 处理递归数据）；无 `dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、宏、反射、`unsafe`。（trait 默认方法已支持。）
 - **闭包**：按值捕获，不能修改捕获变量；没有引用捕获。
 - **泛型**：无显式类型实参语法；无 const 泛型；结构体/枚举类型参数不能带 trait 约束；`Map` 的泛型键需在实例化时是可哈希类型；泛型构造器（如 `Option::None`）需要类型上下文。
@@ -617,7 +629,7 @@ hydrogen/
 - **TCP/HTTP**：明文 TCP；无 TLS/DoT/DNS 缓存/search 域名；`tcp_read` 单次返回当前可用字节；`tcp_listen` 仅 IPv4；阻塞 IO；HTTP 示例仅用于演示。
 - **编译器稳定边界**：源码嵌套深度上限 256、语义递归深度上限 512、import 深度上限 256；泛型/helper 实例化总量上限 8192 且实例化类型深度上限 32（递归多态递归如 `fn f<T>(x:T){ f([x]) }` 在编译期报错而不是无限展开/挂起）；超限以诊断退出（不崩溃）；超长单行与超长 token 的诊断信息有界截断。
 - **工具链**：格式化器保留原始换行结构（不自动重排长行）；LSP 不含顶层/跨文件重命名、code action、语义高亮、增量同步；无调试器/DWARF；包管理无 registry/发布/offline vendor；无 Windows/macOS 支持。
-- **稳定性**：编译器对嵌套/import/泛型实例化设上限并给出有界诊断，运行时错误以 panic 退出；证据见 [docs/STABILITY.md](docs/STABILITY.md)。用户程序无界递归可耗尽栈并以 SIGSEGV 终止；bump allocator 不回收内存。
+- **稳定性**：编译器对嵌套/import/泛型实例化设上限并给出有界诊断，运行时错误以 panic 退出；证据见 [docs/STABILITY.md](docs/STABILITY.md)。用户程序无界递归可耗尽栈并以 SIGSEGV 终止；bump allocator 不回收内存。运行/编译器崩溃防护与本轮修复（条件短路、数组容量溢出）详见 [docs/STABILITY.md](docs/STABILITY.md)。
 - **性能承诺**：见第 3 节；当前相对手写 `-O3` C++ 仍有差距（尤其 sieve/fib），对 Go/Java 部分基准更快而非全面领先；对 Python/Node 显著更快。不承诺对所有程序更快。
 - **标准库**：无正则、TLS、加密、压缩、日期格式化、日志框架；进程/文件/环境 API 较基础。
 
@@ -645,7 +657,7 @@ Hydrogen 的目标不是“功能最多的语言”，而是：
 2. **可预测**：AOT、无 JIT、无 tracing GC、无隐藏线程（并发显式 `spawn`/`channel`）。
 3. **安全默认**：不可变优先、无空指针、无未定义行为（在 H 语义层面）；错误用 `Option`/`Result` 表达。
 4. **够快**：通过静态类型、值语义、无 GC、单一自研原生后端与持续性能优化，达到普通语言水平并对 Go/Java 具备竞争力；具体数字以 `benchmarks/RESULTS.md` 为准。
-5. **自主可控**：唯一后端完全自研（AArch64 机器码 + ELF + 纯系统调用运行时），不依赖外部语言后端或工具链；0.5.0-dev 已彻底移除 C++ 后端。后续接入 x86-64 代码生成/PE64、扩展语言与标准库并探索自举。
+5. **自主可控**：后端完全自研，不依赖外部语言后端或工具链；0.5.0-dev 已彻底移除 C++ 后端，ARM64 完整、x86-64 Linux MVP 已可运行。后续补齐 x86-64 全部语言/运行时特性、Windows PE64、扩展语言与标准库并探索自举。
 6. **可验证**：每个语言特性都有端到端测试；性能用基准说话，不用营销数字；已知限制明确记录。
 
 `benchmarks/RESULTS.md` 记录当前实测与解释：与手写 `-O3` C++ 参考互有胜负（sort 更快，sieve/fib 仍较慢），对 Go/Java 多数基准更快，对 Python/Node 显著更快；不接受脱离基准的“全面最快”宣传。

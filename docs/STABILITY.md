@@ -27,14 +27,16 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 
 - **纯系统调用运行时**：非 FFI 程序不依赖 libc/libm；堆由 mmap bump allocator 提供，分配失败（OOM）先释放锁再 panic；线程栈 mmap/clone 失败同样 panic 而非继续损坏状态。
 - **并发**：`Channel` 有界/无界实现使用自旋锁 + FIFO + futex 事件字；`send` 等待期间 close 会被唤醒并 panic，不会丢唤醒；worker panic 在 join 时重抛；`h_rt_alloc` 线程安全。
-- **边界检查**：数组/字符串索引、切片、除零/模零、移位范围、`filled_array`/容量等按语言规范检查并 panic；原生 sort 使用 mmap 临时缓冲失败时回退原地堆排序。
+- **边界检查**：数组/字符串索引、切片、除零/模零、移位范围、`filled_array`/容量等按语言规范检查并 panic；普通数组容量上限 2^28 元素、单次分配上限 4GiB，`h_rt_alloc`/`h_rt_arr_new`/`h_rt_arr_filled`/push 增长在算术前拦截回绕与超大请求（`filled_array(1, INT64_MAX)` 曾 SIGSEGV，现 `panic: out of memory` exit 101）；原生 sort 使用 mmap 临时缓冲失败时回退原地堆排序。
+- **短路求值（条件融合）**：`&&`/`||` 仅在两侧均为可融合的简单比较/变量/字面量时走分支融合；复合表达式回退通用短路求值。修复 `if (1+1==3) && (1/0==0)` 误入 then、`if (1+1==2) && (1/0==0)` 不触发除零的 bug；`cond_shortcircuit*` 回归覆盖副作用与 while 条件。
+- **x86-64 Linux MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；`tests/x64/run_x64_tests.py` 56 项通过（qemu-x86-64），x64 编译器 ASan/UBSan 通过。
 - **无共享可变状态**：值语义与按值捕获减少数据竞争面；`spawn` 是唯一创建线程的方式。
 - **Array<Bool> 位打包（0.5.0-dev）**：`[len, cap, 64-bit words...]`（LSB-first），容量上限 2^48 并对增长/越界/负容量/尾部位清零做检查；`rt_barr_test` 覆盖 0..130 与 63/64/65 边界、panic 消息与 ASan/UBSan，`bool_array_edges` 覆盖切片/反转/克隆/Map 值转换等；sieve 176.42→107.21ms（配对 1.65x）、RSS 9.7→5.9MB（正式 3-run 基准 113.12ms）。
 
 ## 4. 已验证结果（0.5.0-dev 当前提交）
 
-- **端到端测试**：`python3 tests/run_tests.py` → **298 passed, 0 failed**（运行 66、原生运行 66、编译失败 51、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1）。
-- **冻结 golden 回归审计**：`python3 tests/native_diff.py --write-report` → **184/184 passed**（run 66 + probe 48 + native 15 + compile_fail 51 + probe_compile_fail 4）。
+- **端到端测试**：`python3 tests/run_tests.py` → **304 passed, 0 failed**（运行 69、原生运行 69、编译失败 51、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1）。
+- **冻结 golden 回归审计**：`python3 tests/native_diff.py --write-report` → **187/187 passed**（run 69 + probe 48 + native 15 + compile_fail 51 + probe_compile_fail 4）。
 - **稳定性冒烟（ASan 编译器亦通过）**：`python3 tests/stability_smoke.py` → **44 cases, 0 failures**：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/递归多态/超大单行格式化/畸形 LSP 帧/并发与 JSON/panic 运行时压力；每项检查超时、信号终止、stderr 上限。
 - **fuzz**：`python3 tests/fuzz_smoke.py` → 270 次编译器运行 0 失败；另执行 20,000 例变异的 `hydrogen check` 对抗 fuzz 与 3,000 例前缀 fuzz，0 崩溃、0 挂起、0 超时。
 - **ASan/UBSan**：`bash tests/run_sanitizers.sh` 覆盖前端扫描、原生构建扫描与代表性程序管线（通过）；`HYDROGEN_BIN=build/hydrogen_asan python3 tests/stability_smoke.py` 44 cases 通过；`rt_barr_test` 亦在 ASan/UBSan 下通过。

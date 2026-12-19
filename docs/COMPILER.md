@@ -58,7 +58,9 @@ NativeCodegen（AST → AArch64 机器码；唯一的 H 后端）
 | `src/native_rt_thread.hpp/.cpp` | 原生线程/Channel/JoinHandle 运行时（clone/futex/TPIDR_EL0；无界与有界 channel、try_send/len/阻塞 send/close 唤醒） |
 | `src/native_ffi.hpp/.cpp` | 原生 FFI 头文件原型解析/ABI 推断/原型校验、DSO 符号校验、`--link`/`--include`/`--ffi-abi`/`[ffi.abi]`、SONAME/RUNPATH、PLT 标签 |
 | `src/native_rt_ffi.hpp/.cpp` | 原生 FFI 运行时辅助（`h_rt_str_to_cstr`；仅 FFI 路径发射） |
-| `src/x64.hpp/.cpp` | x86-64 机器码编码器 + 静态 ELF64 生成器（独立交付，未接入 H 代码生成/主构建） |
+| `src/x64.hpp/.cpp` | x86-64 机器码编码器 + 静态 ELF64 生成器（已接入 x64 后端） |
+| `src/x64_runtime.hpp/.cpp` | x86-64 纯系统调用核心运行时（write/exit/panic/alloc/i64_to_str/str_*/arr_* 等） |
+| `src/x64_codegen.hpp/.cpp` | x86-64 原生后端代码生成（MVP 核心子集：Int/Float/Bool/String/Unit、控制流、函数/递归/栈参数、字符串/数组基础、内建） |
 | `src/native_codegen.hpp/.cpp` | 原生后端代码生成：AST → AArch64 机器码（值模型、泛型单态化、闭包、值语义、内建/方法、辅助函数按需发射、性能优化） |
 | `src/main.cpp` | CLI、import 加载、构建目录管理、项目模式、原生后端驱动（直接写 ELF）、运行/测试子进程 |
 | `src/x64.cpp` 等 | 见上表；无其他语言后端 |
@@ -243,23 +245,24 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 稳定性保障、边界与验证记录见 [STABILITY.md](STABILITY.md)。
 
-- 端到端测试：`tests/run_tests.py`（当前 **298 passed, 0 failed**）
-  - `tests/run/*.hy`（66）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
+- 端到端测试：`tests/run_tests.py`（当前 **304 passed, 0 failed**）
+  - `tests/run/*.hy`（69）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
   - `tests/test_blocks/*.hy`（1）：`hydrogen test`（原生 test 模式）。
   - `tests/compile_fail/*.hy`（51）：必须失败，且诊断包含 `.err` 中的子串。
   - CLI 检查（11）：version/help/build/默认原生输出、`--emit-cpp` 已移除报错、check/no-main/test 目录/args+stdin/缺失文件/缺失 import。
   - 项目检查（8）：`new`、`run`、`build`、`test`、`init`、路径依赖+lockfile、版本不匹配、git 依赖+缓存。
   - 原生后端检查（19）：15 个 `tests/native/*.hy` 运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX、ELF64 AArch64、无 PT_INTERP）+ **默认后端（不传 `--backend`）无 PATH/CXX 仍生成静态 ELF** + 已移除的 `--backend=cpp` 被拒绝 + >8 参数（many_params_supported）成功运行。
-  - 原生运行测试（66）：全部 `tests/run/*.hy`（含 `ffi_demo`、`threads`、`thread_panic`、`bounded channel` 等）由原生后端运行并逐字节比对 golden 输出。
+  - 原生运行测试（69）：全部 `tests/run/*.hy`（含 `ffi_demo`、`threads`、`thread_panic`、`bounded channel` 等）由原生后端运行并逐字节比对 golden 输出。
   - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`（失败/panic 捕获后继续并 exit 1）。
   - 语义探针（48）：`tests/native_probes/*.hy` 逐项与 `.out/.exit/.err` 比对（并发/Channel/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO 边界、clock 纪元、DNS/TCP 探针等）；`tests/native_probes/compile_fail/` 4 个诊断探针。
   - 格式化器检查（8，含仓库整体 `fmt --check`）、HTTP 示例检查（4）、LSP 检查（新增 completion/documentSymbol/prepareRename/rename 后共 13 项）。
-- `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**184/184 passed**（run 66 + probes 48 + native 15 + compile_fail 51 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
+- `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**187/187 passed**（run 69 + probes 48 + native 15 + compile_fail 51 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
+- `tests/x64/run_x64_tests.py`（独立）：**56 passed**（27 正向/panic + 14 unsupported 负例 + 15 CLI/ELF；交叉构建 `PATH/CXX=/nonexistent`、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD 校验、qemu-x86_64 运行）；
 - `tests/tools/`：运行时模块独立自测（`rt_str_test`、`rt_float_test`、`rt_map_test`、`rt_io_test`、`rt_json_test`、`rt_math_test`、`rt_net_test`、`rt_thread_test`、`rt_barr_test`、`rt_sort_test`、`rt_word_test`）、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/` 与 x86-64 编码器自测（`x64_selftest`）；测试专用参考辅助在 `tests/tools/ref_ops.hpp`，不属于编译器或生成程序运行时。
 - **稳定性测试**：`tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节、深 import、递归多态实例化、并发/JSON/panic 运行时压力；检查超时/信号/stderr 大小）；Parser/Sema/import 深度保护与泛型实例化总量/类型深度上限防止栈溢出/无限展开崩溃；`formatDiagnostic` 截断超长消息与源码行
 - `make test-sanitize`：用 ASan/UBSan 构建编译器，扫描前端检查、原生构建与代表性程序运行管线（通过）；`make fuzz`：`tests/fuzz_smoke.py` 确定性随机字节/token/示例变异（含原生构建，270 次运行 0 失败）。
 - 基准：`benchmarks/run_bench.py`（native-only；对比手写 C++ `-O3` 参考及 Go/Java/Python/Node.js），结果写入 `benchmarks/RESULTS.md` 与 `benchmarks/latest_results.json`。
-- 尚无 C++ 单测框架/覆盖率/CI 配置；x86-64 H 后端尚未接入测试矩阵。
+- 尚无 C++ 单测框架/覆盖率/CI 配置；x86-64 已纳入独立测试脚本（56 项），尚未覆盖完整语言/运行时。
 
 ---
 
@@ -326,16 +329,28 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - **test 模式**：`generate(true)` 不要求用户 `main`；每个 `test` 块发射为 `h_test_<index>` 函数（普通无边参数 ABI）；`h_main` 为测试运行器：分配 8B 闭包槽填入测试函数地址 → `h_rt_thread_spawn` → `h_rt_thread_join_capture`；成功打印 `test <name> ... ok`，失败打印 `test <name> ... FAILED: <msg>` 到 stderr 并继续；结束打印 `N passed, M failed`，有失败返回 1；无测试打印 `no tests found` 返回 0；输出格式对齐 C++ 参考。
 - **错误与限制**：未支持构造抛 `NativeUnsupported`（带位置，顶层诊断 `native backend: ...`）；没有回退后端。当前已知限制包括 FFI 主线程/C float/按值结构体/回调/数据符号/C ABI >8 参数等；详见 README 第 8 节与 `tests/native_diff_report.md`。
 
-### 8.4 x86-64 编码器与 ELF 生成器（`src/x64.*`，独立交付）
+### 8.4 x86-64 编码器与 ELF 生成器（`src/x64.*`，已接入 x64 MVP）
 
 - `x64::Asm`：完整 x86-64 整数/控制流指令、常用 SSE2 浮点（`movsd/addsd/subsd/mulsd/divsd/sqrtsd/ucomisd/cvtsi2sd/cvttsd2si` 等）、RIP 相对/SIB/符号寻址、分支与绝对地址 fixup、帧占位回填；`x64::Image buildElf` 生成静态 ET_EXEC ELF64（两个 `PT_LOAD`：RX、RW；支持 4 KB/64 KB/2 MB 页对齐，无 `PT_INTERP`）。
 - 独立自测：`tests/tools/x64_selftest.cpp`（152 指令用例/251 条指令、290 项结构/金字节/ELF/错误检查与 4 个 ELF 夹具）与 `x64_selftest.py`（objdump+capstone 反汇编比对、readelf/自解析 ELF、可选 qemu-x86_64 实际执行；本机借助 `/tmp` 外部工具验证通过：290 checks 0 failures、4 个 ELF 夹具在 qemu 下运行正确）。
-- **尚未接入 H 编译器**：H 的 x86-64 后端（`native_codegen` 的 x86-64 版本及 x86-64 运行时）尚未实现；`x64.*` 当前不进主构建。完整 API、未实现指令与移植指南见 `tests/tools/x64_notes.md`。
+- **已接入 H 编译器**：`x64.*` 进入主构建，供 `src/x64_runtime.*` 与 `src/x64_codegen.*` 生成 x86-64 静态 ELF（见 8.6）。完整 API、未实现指令与移植指南见 `tests/tools/x64_notes.md`。
 
 ### 8.5 验证与基准
 
 - 测试见第 6 节：`tests/native/` 19 项、`native_run_parity` 48 项、`tests/native_probes/` 44 项、`native_test` 3 项、`tests/native_diff.py` 冻结 golden 审计、各运行时模块独立自测（含线程/FFI/DNS）、sanitizer/fuzz。
 - 基准（ARM64，对比见 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md)）：原生后端是唯一后端（不再有生成的 C++ 列），C++ 列仅为手写 `-O3` 参考；0.5.0-dev 位打包后：fib 53.89ms、loop_sum 0.22ms、sieve 113.12ms、sort 118.51ms；对 C++ sort/loop_sum 更快、fib/sieve 约 1.6–1.8x 慢，对 Java 全胜、对 Go 本轮 4 项均不慢（fib 接近持平）；详见 RESULTS.md。
+
+### 8.6 x86-64 Linux 原生后端 MVP（`x64_runtime.*`、`x64_codegen.*`）
+
+0.5.0-dev 新增，`--target=x86_64-linux`（ARM64 主机交叉编译 + qemu-x86_64-static 验证；x86-64 主机默认目标即 x86-64）。完整 ABI/布局/范围契约见 [X64_BACKEND.md](X64_BACKEND.md)。
+
+- **ABI**：与 §8.3 的 8 字节槽值模型/内存布局一致；整数/指针参数 `RDI,RSI,RDX,RCX,R8,R9`（6 个），Float 参数 `XMM0..XMM7`（8 个），返回 `RAX`/`XMM0`，闭包环境预留 `R10`；超出寄存器的参数由调用者按 16B 栈槽从右到左布局、被调用者按 `[rbp+16+16*(n-1-i)]` 读取；调用前 RSP 16 字节对齐；`RBX/RBP/R12-R15` 由被调用者保持。
+- **运行时**：`x64_runtime.*` 纯系统调用（write/exit_group/mmap 等；`syscall` 破坏 RCX/R11），发射 `h_rt_write/exit/panic/panic_oob/assert_fail/alloc/i64_to_str/bool_to_str/print_str/print_bool/str_len/str_eq/str_cmp/str_concat/str_slice/arr_new/arr_push` 及内部辅助（`h_rt_arr_filled/arr_clone/str_from_buf/str_parse_int`）；`h_rt_alloc` 使用 mmap bump + 16B 块头，负数/超过 4GiB/溢出/mmap 失败均 `panic: out of memory`；`h_rt_write` 处理部分写与 EINTR；负容量/`filled_array` 超大 count 在算术前拒绝（不会回绕）。
+- **代码生成**：`x64_codegen.*` 覆盖 Int/Float/Bool/String/Unit 字面量/变量/运算/比较/逻辑短路、`if/else`/`while`/`for range`/`loop`/`break`/`continue`/`return`、函数/递归/Unit 返回/>6 整数与 >8 Float 栈参数、`print/println/format` 字面量、`str/int/float/abs/min/max/sqrt/floor/ceil/len/filled_array/assert/panic/exit`、`Array<Int|Float|Bool|String>` 字面量/索引（越界 panic）/len/is_empty/push/值语义克隆、`String.len/is_empty/slice`；不支持的构造抛 `NativeUnsupported`（`x64 backend: ...`，不写半成品）。`x86_64-linux` 的 `test` 模式暂不支持。
+- **阶段未覆盖**：struct/enum/Option/Result/`match`、闭包/函数指针、泛型/trait/常量、Map/Json、Float 格式化与高级数学、动态格式串、eprintln、IO/时间/进程/网络/线程/FFI、`args()`、数组 `sort`/比较/for 迭代、String 索引、嵌套数组；集合仅支持 4 种标量元素。
+- **验证**：`tests/x64/run_x64_tests.py` **56 passed, 0 failed**（27 正向/panic 夹具 + 14 unsupported + 15 CLI/ELF；含 `PATH/CXX=/nonexistent` 构建、ELF 头/段校验、`HYDROGEN_QEMU` 正反例、目标别名/未知目标/默认目标、x64 test 模式诊断）；x64 编译器在 ASan/UBSan 下跑该脚本 56/56 无报告；其余 11 个 `tests/native` 夹具用 x64 目标 + qemu 复跑输出/退出码一致。当前交叉验证在 ARM64+qemu 上完成，真实 x86-64 主机直接执行路径已实现但本环境未实机验证。
+
+---
 
 ## 9. 工具链模块
 
@@ -369,7 +384,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 见 [ROADMAP.md](ROADMAP.md)。0.5.0-dev 已完成：C++ 后端移除、原生唯一后端、并发（含 trait 默认方法/有界 Channel）、TCP DNS/IPv6、FFI 阶段二、LSP 补全/符号/局部重命名、主要性能优化（Array<Bool> 位打包、基数排序、寄存器提升、闭式循环/递归 shrink-wrap、范围 for/循环倒置等）。后续优先级：
 
-1. 原生后端补齐：x86-64 Linux 原生后端（复用 `x64.*` 编码器/ELF 生成器，补齐 x86-64 代码生成与运行时）→ x86-64 Windows PE64。
+1. x86-64 后端补齐：在 MVP（核心子集 56 项测试）基础上补齐完整语言特性与运行时模块（struct/enum/match/闭包/泛型/Map/JSON/IO/网络/线程/FFI/test/数组与字符串完整方法/浮点格式化/数学），并在真实 x86-64 主机验证 → x86-64 Windows PE64。
 2. 性能：fib/调用优化、边界检查消除/目标导向代码生成、内联/循环优化、Map 哈希、字符串构建器、进一步 runtime 快路径；保持对 Go/Java 的优势并缩小与 C++ 的差距。
 3. 新功能（默认顺序）：语言特性（`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、迭代器协议、async/结构化并发）→ 标准库（正则、TLS、HTTP 高级封装、日期时间、压缩、日志）→ 工具链（LSP 顶层重命名/code action、DWARF 调试、包注册表）。
 4. FFI 扩展：线程内 FFI、`--ffi-symbol`、数据符号、回调、可变参数、结构体/枚举按值映射。

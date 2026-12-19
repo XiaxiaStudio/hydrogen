@@ -33,7 +33,22 @@
 
 - **LSP 增强**：`textDocument/completion`（局部/参数/顶层/内建/`.`/`::` 成员补全）、`textDocument/documentSymbol`、`textDocument/prepareRename` 与 `textDocument/rename`（当前支持函数内局部变量/参数的作用域感知重命名）；capabilities 更新；LSP 测试 13 项通过（新增 completion_local/completion_globals/document_symbol/prepare_rename/rename_local）
 - **版本与发布策略**：全部版本保持 `0.x` 预开发编号（当前主干 `0.5.0-dev`）；GitHub Release 全部标记为 pre-release（预发布）；0.1.0/0.2.0 仅保留版本记录页（源码快照未保留），0.3.0/0.4.0 提供源码包
-- **测试**：`python3 tests/run_tests.py` **298 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **184/184 passed**（run 66 + probes 48 + native 15 + compile_fail 51 + probe_compile_fail 4）；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
+- **测试**：`python3 tests/run_tests.py` **304 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **187/187 passed**（run 69 + probes 48 + native 15 + compile_fail 51 + probe_compile_fail 4）；`python3 tests/x64/run_x64_tests.py` **56/56**；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
+
+### Added — x86-64 Linux 原生后端 MVP
+
+- 新增 `src/x64_runtime.hpp/.cpp`（纯系统调用核心运行时）与 `src/x64_codegen.hpp/.cpp`（AST → x86-64 机器码 → 静态 ELF64）；接入 `src/x64.*` 编码器/ELF 生成器与 Makefile
+- CLI 新增 `--target auto|host|aarch64|arm64|aarch64-linux|x86_64|x86-64|x64|x86_64-linux`（build/run/test；默认按主机 `#if defined(__x86_64__)` 选择）；未知目标报错；`HYDROGEN_QEMU` 支持交叉 `run/test`；x64 `test` 模式明确报不支持
+- ABI/运行时：SysV 风格参数寄存器（RDI..R9 + XMM0-7）、16B 调用者栈槽传参、16B 栈对齐、callee-saved 保持；`h_rt_write`（部分写/EINTR）、`h_rt_exit`、`h_rt_panic`、`h_rt_alloc`（mmap bump、16B 块头、溢出/超限 OOM panic）、`h_rt_i64_to_str`（INT64_MIN）、字符串/数组核心辅助等
+- 语言覆盖（MVP）：Int/Float/Bool/String/Unit、let/var/赋值/复合赋值、算术/比较/逻辑短路、if/while/for range/loop/break/continue/return、函数/递归/>6 整数与 >8 浮点栈参数、print/println/format 字面量、str/int/float/abs/min/max/sqrt/floor/ceil/len/filled_array/assert/panic/exit、Array<Int|Float|Bool|String> 基础与 String len/is_empty/slice
+- 测试：`tests/x64/run_x64_tests.py` **56 passed, 0 failed**（27 正向/panic 夹具 + 14 unsupported 负例 + 15 CLI/ELF；`PATH/CXX=/nonexistent` 构建、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD、qemu 运行）；x64 编译器 ASan/UBSan 跑 56/56 无报告；11 个 `tests/native` 夹具以 x64 目标 + qemu 复跑一致
+- 限制：struct/enum/Option/Result/match、闭包/函数值、泛型/trait/常量、Map/Json、Float 格式化与高级数学、动态格式串、eprintln、IO/时间/进程/网络/线程/FFI、args()、数组 sort/比较/for 迭代等未支持（给出 `x64 backend: ...`）；仅 ARM64 主机交叉 + qemu 验证，未在真实 x86-64 主机实机运行
+
+### Fixed — 正确性与运行时稳定性
+
+- **条件融合短路 bug**：`&&`/`||` 当两侧为可融合简单比较时才走条件融合；此前 `canFuseCond` 未要求操作数简单，导致 `if (1+1==3) && (1/0==0)` 错误输出 1、`if (1+1==2) && (1/0==0)` 不触发除零 panic（跳过 RHS 求值）。修复 `canFuseCond` 与 `emitCondBranch` 一致性并增加防御性检查；`tests/run/cond_shortcircuit`（副作用 + while 复合条件）与 `cond_shortcircuit_panic`（除零 panic）回归通过
+- **数组容量整数溢出**：`h_rt_arr_new` 在 `cap * 8 + 16` 回绕时可能小分配后写越界（`filled_array(1, 9223372036854775807)` 曾 SIGSEGV）。现普通数组容量上限 2^28、push 增长检查、`h_rt_alloc` 单次分配上限 4GiB，全部超限 `panic: out of memory` 退出 101（与 x64 行为一致）；新增 `tests/run/oom_filled`
+- 文档：`docs/STABILITY.md` 记录编译器/运行时保证、已修复崩溃、明确边界（用户无界递归仍可耗尽栈）与复现方式；`docs/X64_BACKEND.md` 记录 ABI/范围/验证
 
 ### Stability — 编译器抗崩溃加固
 
@@ -43,7 +58,7 @@
 - **有界诊断**：`formatDiagnostic` 对超长错误消息（>400 字符）与超长源码行（>240 字符）做窗口化截断，避免超大字面量/标识符输出百万级字节；caret 仍指向原位置
 - **LSP/格式化器加固**：LSP `Content-Length` 严格数字校验、上限 64MiB，负数/超长/非法长度/坏 JSON/垃圾帧不再抛 `basic_string::_M_create` 异常或崩溃；`formatDiagnostic` 消息截断
 - **稳定性测试**：新增 `tests/stability_smoke.py`（44 组：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/深层合法 build/空输入等，检查超时、信号退出、stderr 大小与 ASan/UBSan 报告）与 `tests/compile_fail/expr_depth_too_deep`；`make fuzz` 270 次编译器运行 0 失败
-- 相关测试与审计计数：`run_tests.py` **298 passed, 0 failed**；冻结 golden 审计 **184/184**（compile_fail 51）
+- 相关测试与审计计数：`run_tests.py` **304 passed, 0 failed**；冻结 golden 审计 **187/187**（compile_fail 51）；`tests/x64/run_x64_tests.py` **56/56**
 
 ### Removed — C++ 后端彻底移除
 
@@ -51,15 +66,15 @@
 - 原生后端成为默认且唯一后端；`--backend=cpp`、`--backend=auto`、`--emit-cpp` 明确拒绝并给出“C++ backend removed”诊断；`--backend=native` 保留兼容为无操作；`--release`/`--debug` 保留兼容为无操作（原生输出始终优化）
 - `hydrogen test` 默认走原生 test 模式（worker 线程 + panic 捕获）；`hydrogen run/build` 默认产出原生静态/动态 ELF
 - LSP 改用独立 `src/hjson.hpp` 处理 JSON-RPC，不再依赖生成代码运行时
-- CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **298 passed, 0 failed**
+- CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **304 passed, 0 failed**
 - `tests/native_diff.py` 改为冻结 golden 回归审计（不再构建 C++ 参考）；`benchmarks/run_bench.py` 改为 native-only 口径（C++ 列仅手写参考程序）；sanitizer/fuzz/工具脚本同步移除 C++ 后端依赖
 
 ### Known limitations（0.5.0-dev）
 
-- x86-64 Linux 仅编码器/ELF 基础设施未接入代码生成；x86-64 Windows（PE64）未实现；未自举
+- x86-64 Linux 为 MVP（核心子集，56 项 qemu 测试；struct/enum/match/闭包/泛型/Map/Json/IO/网络/线程/FFI/test 等未支持并明确报错；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）未实现；未自举
 - 原生 TCP 仅 client 支持 IPv6，`tcp_listen` 仍 IPv4 0.0.0.0；无 TLS/DoT/DNS 缓存/search 域名；阻塞式超时重试（每 nameserver 2s）
 - FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数的 C ABI 调用、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
-- 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
+- 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；普通数组容量上限 2^28、单次分配上限 4GiB（超限 OOM panic）；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
 - 稳定性：见上「Stability — 编译器抗崩溃加固」与 `docs/STABILITY.md`；用户程序无界递归/极深递归仍可能耗尽栈并由信号终止，bump allocator 不回收内存
 - 新功能仍未做：`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、运算符重载、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等
 - 运行时堆来自 bump allocator 不回收；线程栈 1MiB 不回收；每线程创建有固定内存成本

@@ -3443,8 +3443,8 @@ bool NativeCodegen::emitCondBranch(const ExprPtr& e, const std::string& label,
     if (e->kind == Expr::Kind::Binary && (e->op == "&&" || e->op == "||")) {
         bool shortCircuit = (e->op == "&&" && !jumpIfTrue) || (e->op == "||" && jumpIfTrue);
         if (shortCircuit && canFuseCond(e->a) && canFuseCond(e->b)) {
-            emitCondBranch(e->a, label, jumpIfTrue);
-            emitCondBranch(e->b, label, jumpIfTrue);
+            if (!emitCondBranch(e->a, label, jumpIfTrue)) return false;
+            if (!emitCondBranch(e->b, label, jumpIfTrue)) return false;
             return true;
         }
         return false;
@@ -3549,8 +3549,28 @@ bool NativeCodegen::canFuseCond(const ExprPtr& e) const {
         if (!fastOpCond(e->op, c)) return false;
         TypePtr lt = concrete(e->a ? e->a->type : nullptr);
         TypePtr rt = concrete(e->b ? e->b->type : nullptr);
-        return lt && rt && (lt->kind == TypeKind::Int || lt->kind == TypeKind::Bool) &&
-               (rt->kind == TypeKind::Int || rt->kind == TypeKind::Bool);
+        if (!lt || !rt || !(lt->kind == TypeKind::Int || lt->kind == TypeKind::Bool) ||
+            !(rt->kind == TypeKind::Int || rt->kind == TypeKind::Bool)) {
+            return false;
+        }
+        // Must mirror emitCondBranch's fast binary path exactly: it only
+        // emits a branch when BOTH operands are literals or simple local
+        // identifiers.  Compound comparison operands (e.g. (1+1==3)) fall
+        // back to general evaluation, so && / || must not be marked fuseable
+        // (doing so previously skipped the whole condition and miscompiled
+        // short-circuiting conditions).
+        auto simpleOperand = [&](const ExprPtr& x) -> bool {
+            if (!x) return false;
+            if (x->kind == Expr::Kind::IntLit || x->kind == Expr::Kind::BoolLit) return true;
+            if (x->kind == Expr::Kind::Ident) {
+                const VarLoc* v = lookupVar(x->ref_name.empty() ? x->str_value : x->ref_name);
+                if (!v || v->isEnv) return false;
+                TypePtr vt = concrete(v->type);
+                return vt && (vt->kind == TypeKind::Int || vt->kind == TypeKind::Bool);
+            }
+            return false;
+        };
+        return simpleOperand(e->a) && simpleOperand(e->b);
     }
     return false;
 }

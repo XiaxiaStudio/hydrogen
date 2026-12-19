@@ -106,5 +106,6 @@
 验证（ARM64 主机交叉编译 + qemu-x86_64-static）：
 
 - `python3 tests/x64/run_x64_tests.py`：56 项全部通过（27 个正向/panic 夹具 + 14 个不支持负例 + 15 项 CLI/ELF 检查）。正向夹具在 `PATH=/nonexistent CXX=/nonexistent` 下编译与运行，并校验 ELF64/EM_X86_64/ET_EXEC、无 PT_INTERP、恰好两个 PT_LOAD（R|X、R|W）、构造 `--target` 各别名、未知目标拒绝、`check --target`、x64 test 模式诊断、`run` 在交叉主机上缺 `HYDROGEN_QEMU` 的明确报错、设置 `HYDROGEN_QEMU` 时的执行，以及宿主默认目标。
-- ARM64 回归：`python3 tests/run_tests.py` 297/297；`python3 tests/native_diff.py` 183/183；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
-- `panic_oom` 夹具在 x64 下稳定输出 `panic: out of memory` 并退出 101（当前 ARM64 后端对同一极端输入会段错误，不在本次修改范围内）。
+- ARM64 回归（合并到 main 后）：`python3 tests/run_tests.py` **304/304**；`python3 tests/native_diff.py --write-report` **187/187**；`./build/hydrogen fmt --check --quiet` 通过；`python3 tests/stability_smoke.py` **44/44**；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
+- `panic_oom` 夹具在 x64 下稳定输出 `panic: out of memory` 并退出 101；ARM64 后端随后亦已修复同一极端输入（容量/分配溢出检查，`tests/run/oom_filled` 回归），两目标均不再段错误。
+- 交叉验证局限：所有 x64 验证均在 ARM64 主机 + qemu-x86_64-static 上完成；x86-64 主机本地直接执行与默认目标路径已实现，但本环境无 x86-64 主机，尚未实机运行。

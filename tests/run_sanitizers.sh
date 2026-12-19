@@ -13,8 +13,8 @@ g++ -std=gnu++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fw
     src/native_rt_float.cpp src/native_rt_map.cpp src/native_rt_io.cpp \
     src/native_rt_json.cpp src/native_rt_math.cpp src/native_rt_net.cpp \
     src/native_rt_thread.cpp src/native_ffi.cpp src/native_rt_ffi.cpp \
-    src/native_codegen.cpp src/fmt.cpp \
-    src/lsp.cpp src/main.cpp \
+    src/native_codegen.cpp src/x64.cpp src/x64_runtime.cpp src/x64_codegen.cpp \
+    src/fmt.cpp src/lsp.cpp src/main.cpp \
     -o build/hydrogen_asan
 
 echo "[2/3] frontend scan ..."
@@ -70,5 +70,16 @@ for t in "${runtime_tests[@]}"; do
         exit 1
     fi
 done
+
+echo "[3b/3] x86-64 MVP via sanitized compiler + qemu ..."
+if [ -f tests/x64/run_x64_tests.py ]; then
+    if ! HYDROGEN_BIN="$PWD/build/hydrogen_asan" ASAN_OPTIONS=detect_leaks=0 \
+        python3 tests/x64/run_x64_tests.py >/tmp/hydrogen_x64_sanitize.log 2>&1; then
+        echo "X64 SANITIZER TEST FAILURE"
+        tail -n 40 /tmp/hydrogen_x64_sanitize.log
+        exit 1
+    fi
+    tail -n 2 /tmp/hydrogen_x64_sanitize.log
+fi
 
 echo "sanitizer checks passed"
