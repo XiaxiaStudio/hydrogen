@@ -40,8 +40,14 @@ struct ImplInfo {
 struct SemaResult {
     Program* program = nullptr;
     std::vector<EnumDeclPtr> owned_enums;
+    std::vector<StructDeclPtr> owned_structs;
     EnumDecl* option_def = nullptr;
     EnumDecl* result_def = nullptr;
+    // Built-in generic structs produced by iterator adapters:
+    //   IterPair<A, B> { first: A, second: B }   (zip)
+    //   Indexed<T> { index: Int, value: T }      (enumerate)
+    StructDecl* iter_pair_def = nullptr;
+    StructDecl* indexed_def = nullptr;
 
     std::unordered_map<std::string, FnDecl*> functions;
     std::unordered_map<std::string, StructDecl*> structs;
@@ -97,6 +103,8 @@ private:
     bool allow_return_ = false;
     std::vector<std::unordered_set<std::string>*> active_lambda_captures_;
     std::vector<std::string> protected_iter_roots_;
+    TypePtr iterPairType(const TypePtr& a, const TypePtr& b) const;
+    TypePtr indexedType(const TypePtr& t) const;
     // `dyn Trait` uses seen before the trait's methods were resolved (struct/
     // enum fields, aliases); object-safety is validated once registerTraits
     // has resolved every trait signature.

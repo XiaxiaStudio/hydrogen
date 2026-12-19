@@ -89,3 +89,14 @@ out = out+it.shout()
 }
 out+str(d == h.item)
 }
+fn iter_demo(xs:Array<Int>)->Int{
+let it=xs.iter().map(|x|x*2).filter(|x|x>2)
+var cursor=it
+let first=cursor.next()
+for x in cursor{println("{}",x)}
+let m=Map{"a":1}
+let pairs=m.iter().map(|p|p.first+":"+str(p.second)).collect()
+let z=xs.iter().enumerate().zip((0..3).iter()).map(|p|p.first.value+p.second).collect()
+let r=[1,2,3].iter().skip(1).take(2).rev().collect()
+it.collect().len()+pairs.len()+z.len()+r.len()+xs.into_iter().count()+first.unwrap_or(0)
+}

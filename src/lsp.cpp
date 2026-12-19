@@ -391,6 +391,46 @@ void addBlockHover(const BlockPtr& b, HoverCtx& ctx, const std::string& text) {
     if (b->tail) addExprTypes(b->tail, ctx);
 }
 
+// Hover text for the built-in iterator protocol methods (on `Iterator<T>`
+// receivers) and for the IntoIterator conversion methods on Array / String /
+// Map / Range. The method name token sits at the dot's position + 1.
+std::string iteratorMethodHover(const std::string& name, const TypePtr& recvIn) {
+    TypePtr recv = pruneType(recvIn);
+    if (!recv) return "";
+    if (recv->kind == TypeKind::Iterator) {
+        static const std::unordered_map<std::string, std::string> table = {
+            {"next", "fn next(self) -> Option<T>  // advances a mutable iterator"},
+            {"map", "fn map<U>(self, f: fn(T) -> U) -> Iterator<U>"},
+            {"filter", "fn filter(self, f: fn(T) -> Bool) -> Iterator<T>"},
+            {"filter_map", "fn filter_map<U>(self, f: fn(T) -> Option<U>) -> Iterator<U>"},
+            {"take", "fn take(self, n: Int) -> Iterator<T>  // lazy; at most n items"},
+            {"skip", "fn skip(self, n: Int) -> Iterator<T>  // lazy; drops the first n items"},
+            {"zip", "fn zip<U>(self, other: Iterator<U>) -> Iterator<IterPair<T, U>>"},
+            {"enumerate", "fn enumerate(self) -> Iterator<Indexed<T>>"},
+            {"chain", "fn chain(self, other: Iterator<T>) -> Iterator<T>"},
+            {"rev", "fn rev(self) -> Iterator<T>  // materializes the iterator and reverses it"},
+            {"into_iter", "fn into_iter(self) -> Iterator<T>  // snapshot copy"},
+            {"collect", "fn collect(self) -> Array<T>"},
+            {"count", "fn count(self) -> Int"},
+            {"any", "fn any(self, f: fn(T) -> Bool) -> Bool"},
+            {"all", "fn all(self, f: fn(T) -> Bool) -> Bool"},
+            {"find", "fn find(self, f: fn(T) -> Bool) -> Option<T>"},
+            {"fold", "fn fold<U>(self, init: U, f: fn(U, T) -> U) -> U"},
+            {"reduce", "fn reduce<U>(self, init: U, f: fn(U, T) -> U) -> U"},
+            {"last", "fn last(self) -> Option<T>"},
+            {"nth", "fn nth(self, n: Int) -> Option<T>"},
+        };
+        auto it = table.find(name);
+        return it == table.end() ? "" : it->second;
+    }
+    if (name != "iter" && name != "into_iter") return "";
+    if (recv->kind == TypeKind::Array || recv->kind == TypeKind::String ||
+        recv->kind == TypeKind::Map || recv->kind == TypeKind::Range) {
+        return "fn " + name + "(self) -> Iterator<T>  // IntoIterator: lazy iterator snapshot";
+    }
+    return "";
+}
+
 void addExprTypes(const ExprPtr& e, HoverCtx& ctx) {
     if (!e) return;
     if (e->type) {
@@ -419,6 +459,14 @@ void addExprTypes(const ExprPtr& e, HoverCtx& ctx) {
                 }
                 break;
             }
+        }
+    }
+    if (e->kind == Expr::Kind::MethodCall && e->a && e->a->type) {
+        TypePtr rt = pruneType(e->a->type);
+        std::string hov = iteratorMethodHover(e->op, rt);
+        if (!hov.empty()) {
+            long long key = keyOf(e->loc.line, e->loc.col + 1);
+            if (!ctx.declHover.count(key)) ctx.declHover[key] = hov;
         }
     }
     addExprTypes(e->a, ctx);

@@ -351,6 +351,9 @@ struct X64Codegen::Impl {
                 unsupported(loc, what + ": type parameter '" + t->name +
                                      "' was not resolved to a concrete type (unsupported "
                                      "generic instantiation)");
+            case TypeKind::Iterator:
+                unsupported(loc, what + ": iterator type '" + typeToString(t) +
+                                     "' is not supported by the x64 backend yet");
             case TypeKind::Box:
                 unsupported(loc, what + ": Box type '" + typeToString(t) +
                                      "' is not supported by the x64 backend yet");
@@ -3283,6 +3286,14 @@ struct X64Codegen::Impl {
             for (auto& a : e->args) evalExpr(a);
             a_.movImm(RAX, 0);
             return;
+        }
+        if (rt->kind == TypeKind::Iterator) {
+            unsupported(e->loc, "iterator method '" + name + "' on '" + typeToString(rt) +
+                                    "' is not supported by the x64 backend yet");
+        }
+        if (rt->kind == TypeKind::Range) {
+            unsupported(e->loc, "Range method '" + name +
+                                    "' (iterator protocol) is not supported by the x64 backend yet");
         }
         if (e->method_kind == MethodKind::Inherent) {
             if (e->method_impl < 0 || e->method_impl >= static_cast<int>(sem_.impls.size())) {

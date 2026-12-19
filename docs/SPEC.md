@@ -99,6 +99,9 @@ type := '(' [type (',' type)*] ')' '->' type
 | `Json` | 内建 JSON 值类型（null/bool/int/float/string/array/object） |
 | `Channel<T>` | 线程安全的多生产者/多消费者队列（内建；无界或有界） |
 | `JoinHandle` | `spawn()` 返回的线程句柄（内建） |
+| `Iterator<T>` | 内建惰性迭代器值（堆状态机；`next()` 产出 `Option<T>`，见 §8.1） |
+| `IterPair<A, B>` | 内建泛型结构体 `{ first: A, second: B }`（`zip`/`Map.iter()` 的元素类型，见 §8.1） |
+| `Indexed<T>` | 内建泛型结构体 `{ index: Int, value: T }`（`enumerate` 的元素类型，见 §8.1） |
 | `(A, B) -> R` / `fn(A, B) -> R` | 函数类型 |
 | `struct` / `enum` | 用户定义类型 |
 | 类型别名 | `type Name = Type`；可用于类型标注、构造、静态方法调用和模式匹配；不支持泛型别名 |
@@ -106,7 +109,7 @@ type := '(' [type (',' type)*] ')' '->' type
 - 没有隐式数值转换；`Int` 和 `Float` 不互通。
 - 没有 `null`。
 - `Never` 可以赋给任意类型（在 `return`、分支、`panic` 等上下文）；`panic()`、`exit()`、不返回的函数具有 `Never`。
-- 递归值类型（结构体/枚举通过字段/枚举负载按值直接或间接包含自身，包括经由 `Array`/`Map`/`Option`/`Result` 等不带 Box 的容器以及类型别名）不支持，报错 `recursive value type is not supported (break the cycle with Box<T>)`。只有通过 `Box<T>` 的堆间接才能形成递归类型，例如 `struct Node { value: Int, next: Option<Box<Node>> }`：`Box<T>` 的负载在每个单元中固定占 8 字节槽（聚合类型按值槽存堆指针），类型布局始终有限。`Box<Never>` 非法（`Never` 仅允许作为返回类型）。
+- 递归值类型（结构体/枚举通过字段/枚举负载按值直接或间接包含自身，包括经由 `Array`/`Map`/`Option`/`Result`/内建 `IterPair`/`Indexed` 等不带 Box 的容器以及类型别名）不支持，报错 `recursive value type is not supported (break the cycle with Box<T>)`。只有通过 `Box<T>` 或 `Iterator<T>` 的堆间接才能形成递归类型（`Iterator<T>` 是不透明的堆状态机指针，其布局不包含 `T`，因此 `struct Node { v: Int, it: Iterator<Node> }` 合法），例如 `struct Node { value: Int, next: Option<Box<Node>> }`：`Box<T>` 的负载在每个单元中固定占 8 字节槽（聚合类型按值槽存堆指针），类型布局始终有限。`Box<Never>` 非法（`Never` 仅允许作为返回类型）。
 - 兼容性：如果程序自己声明了名为 `Box` 的结构体、枚举或类型别名（例如旧代码中的 `struct Box<T> { value: T }`），该声明会在整个程序中遮蔽内建 `Box<T>`（`Box::new`、`Box<T>` 等都解析到用户类型）；只有未声明同名类型时 `Box<T>` 才表示内建堆装箱类型。
 - `Map` 的键类型在类型检查阶段检查具体类型；泛型键（如 `Map<T, Int>`）在实例化时必须支持相等比较，否则类型检查报错（Map 按结构相等线性扫描，不要求哈希）。
 
@@ -319,9 +322,10 @@ extern "C" fn sin(x: Float) -> Float;
 - `for i in a..b { ... }`：`Int`，不含 `b`；`a..=b` 含 `b`。
 - `for x in array { ... }`：遍历 `Array<T>` 元素。
 - `for c in string { ... }`：遍历字符串的每个字节，元素是单字节 `String`。
+- `for x in it { ... }`：`it` 是 `Iterator<T>` 值时每次迭代调用其状态机的 `next` 并绑定元素（类型 `T`）；`break`/`continue`/`return`/`?` 与其他循环一致，可嵌套。可迭代表达式只求值一次；若它表示已有位置（变量/字段/数组元素等），循环使用其**快照副本**（深克隆），因此循环不会消耗原迭代器，也允许在循环体内修改源变量（例如向被 `iter()` 的数组 `push`）。`for` 循环本身也接受 `Array`/`String`/range 直接迭代（原有语义不变）；`Iterator<T>` 只有在用 `iter()`/`into_iter()`/适配器显式构造后才会出现在 `for` 中（`for x in array` 不会隐式复制数组）。
 - `loop { ... }`：无限循环；没有 `break` 时类型为 `Never`。
 - `break`/`continue` 只在循环内有效；lambda 内的 `break` 不能跳出外层循环。
-- 在 `for x in array/string` 的循环体内不能修改被迭代的变量（或其根变量，例如 `obj.arr` 中的 `obj`），否则报错；需要修改时先复制，例如 `for x in arr.slice(0, arr.len())`。
+- 在 `for x in array/string` 的循环体内不能修改被迭代的变量（或其根变量，例如 `obj.arr` 中的 `obj`），否则报错；需要修改时先复制，例如 `for x in arr.slice(0, arr.len())`。（对 `Iterator<T>` 可迭代值不适用：循环使用快照副本。）
 
 ### 5.4 `match`
 
@@ -583,6 +587,82 @@ fn main() {
 
 ## 8. 内建类型方法
 
+### 8.1 迭代器协议（`Iterator<T>`）
+
+H 的迭代器是**内建惰性状态机**：`Iterator<T>` 值是一个 8 字节堆指针，指向一条链式迭代器状态（源迭代器或适配器），每次 `next()` 产出一个 `Option<T>`。H 目前没有关联类型、泛型 trait 与 mutating 接收者方法，因此迭代器**不是**用户可实现的 trait：`Iterator<T>` 是预置类型（名字保留，不能再声明同名类型），`IntoIterator` 语义由 `Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()` 方法以及 `for` 循环直接接受 `Iterator<T>` 提供。用户定义类型的迭代器暂时不支持（见“限制”）。
+
+**构造（源迭代器）**
+
+- `Array<T>.iter() -> Iterator<T>`（`into_iter()` 同义）：对数组的**快照**（深克隆）做惰性迭代；`Array<Bool>` 的位打包表示同样支持。
+- `String.iter() -> Iterator<String>`（`into_iter()` 同义）：按 UTF-8 字节迭代，每项是新分配的单字节 `String`（与 `for c in string` 一致）。
+- `(a..b).iter()` / `(a..=b).iter()`（`into_iter()` 同义）：惰性整数范围迭代器，含/不含右端点与 `for i in a..b` 一致；range 表达式本身仍不是一等值（只能直接用于 `for` 或紧跟 `.iter()`/`.into_iter()`），不能保存到变量。
+- `Map<K, V>.iter() -> Iterator<IterPair<K, V>>`（`into_iter()` 同义）：按未指定顺序产出键值对 `{ first: K, second: V }`；`Map.keys_iter() -> Iterator<K>`、`Map.values_iter() -> Iterator<V>` 分别只产出键/值。Map 迭代器在创建时通过 `keys()`/`values()` 的等价路径复制键值（快照），之后修改 Map 不影响已创建的迭代器。
+- `it.into_iter()`（`it: Iterator<T>`）：返回 `it` 的快照副本（值语义复制；原始迭代器状态不变）。
+
+**惰性适配器**（均返回新的 `Iterator<...>`，不推进/不消耗接收者；接收者为位置时先深克隆快照，为临时值（调用/适配器结果）时移动）
+
+| 方法 | 结果 | 语义 |
+|---|---|---|
+| `map(f: fn(T) -> U) -> Iterator<U>` | 元素一一映射；`U` 由闭包返回类型或期望类型推断 |
+| `filter(f: fn(T) -> Bool) -> Iterator<T>` | 仅保留 `f` 为 `true` 的元素 |
+| `filter_map(f: fn(T) -> Option<U>) -> Iterator<U>` | `Some(v)` 产出 `v`，`None` 跳过 |
+| `take(n: Int) -> Iterator<T>` | 最多产出前 `n` 项；`n <= 0` 立即为空且**不会**从子迭代器拉取任何元素；子迭代器先结束后不再拉取 |
+| `skip(n: Int) -> Iterator<T>` | 惰性跳过前 `n` 项（`n <= 0` 不跳过）；跳过动作在首次 `next` 时发生，不会多拉取 |
+| `zip(other: Iterator<U>) -> Iterator<IterPair<T, U>>` | 以较短一方结束；每轮先取左再取右（右方为空时左方已前进一项，与常见 zip 语义一致） |
+| `enumerate() -> Iterator<Indexed<T>>` | 每项 `{ index: Int, value: T }`，下标从 0 开始 |
+| `chain(other: Iterator<T>) -> Iterator<T>` | 先产出左方全部元素，再产出右方（要求元素类型相同） |
+| `rev() -> Iterator<T>` | **急切**物化：把（有限）迭代器收集为新数组、原地反转后返回数组迭代器；副作用在调用 `rev()` 时发生，作用于快照副本 |
+
+`IterPair<A, B>` 与 `Indexed<T>` 是普通的内建泛型结构体：支持字段访问（`p.first`/`p.second`、`e.index`/`e.value`）、结构体字面量构造、结构体模式匹配（`match e { Indexed { index, value } => ... }`）、克隆、`==`/`!=`（元素可比较时）与格式化。其名字保留，用户不能声明同名类型。
+
+**消费操作**
+
+| 方法 | 结果 | 语义 |
+|---|---|---|
+| `next() -> Option<T>` | `Some(item)` / `None` | 唯一会**原地推进**接收者的方法；要求接收者为可变位置（`var` 变量、可变字段/元素等），否则报 `cannot mutate receiver of mutating method 'next': ...`（与 `Array.pop`/`Box.set` 一致） |
+| `collect() -> Array<T>` | 消费全部元素 | 返回新数组；元素类型即 `Iterator<T>` 的 `T`，期望类型可驱动外层推断（如 `let xs: Array<Int> = it.collect()`） |
+| `count() -> Int` | 消费全部元素 | 元素个数 |
+| `any(f: fn(T) -> Bool) -> Bool` | 短路 | 任一元素满足即 `true`，否则 `false`（空迭代器为 `false`） |
+| `all(f: fn(T) -> Bool) -> Bool` | 短路 | 所有元素满足为 `true`（空迭代器为 `true`） |
+| `find(f: fn(T) -> Bool) -> Option<T>` | 短路 | 第一个满足条件的元素 |
+| `fold(init: U, f: fn(U, T) -> U) -> U`（`reduce` 同义） | 消费全部元素 | 以 `init` 为初值从左到右累积；空迭代器返回 `init` |
+| `last() -> Option<T>` | 消费全部元素 | 最后一个元素（空迭代器 `None`） |
+| `nth(n: Int) -> Option<T>` | 短路 | 第 `n` 个元素（从 0 开始）；`n < 0` 或越界返回 `None` |
+
+**值语义与所有权**
+
+- 迭代器值遵循 H 值语义：复制（`let`/`var` 初始化、赋值、传参、返回、存入结构体/数组/Option/Map 等）会深克隆状态机——子迭代器递归深克隆、源迭代器持有的数组深克隆；适配器捕获的闭包本身不可变，按指针共享。
+- 因此任意两个迭代器值互不影响：`var b = a; a.next()` 不推进 `b`；`for x in a` 不消耗 `a`；`a.map(f)`/`a.collect()` 等不改变 `a`（快照语义）。手动推进只能通过 `next()`（需要可变位置）。
+- 惰性适配器只在消费时拉取子迭代器；`take`/`skip`/`any`/`all`/`find`/`nth` 在满足条件后立即停止拉取（`take(0)` 完全不拉取），短路不会多产生副作用。
+- `Iterator<T>` 可用于局部变量、函数/方法/lambda 参数与返回值、结构体/枚举字段、`Array<Iterator<T>>`、`Map<K, Iterator<T>>`、`Option<Iterator<T>>`、`Result<Iterator<T>, E>`、泛型实参（如 `fn drain<T>(it: Iterator<T>)`、`Wrapper<Iterator<Int>>`）与类型别名；泛型上下文按具体实例单态化，`Iterator<T>` 中的类型参数随泛型替换。
+- 克隆/移动规则与其它聚合类型一致：从已有位置读取并存储/传参/返回时深克隆，新构造的迭代器值（`.iter()`/适配器/`next` 结果直接传入）直接移动。闭包按值捕获迭代器时同样深克隆，捕获的迭代器只读（不能在闭包内调用 `next()`；可在闭包内用 `for x in captured_it`，它使用快照副本）。
+
+```hydrogen
+fn main() {
+    let xs = [1, 2, 3, 4, 5]
+    let evens = xs.iter().filter(|x| x % 2 == 0).map(|x| x * 10).collect()
+    println("{}", evens)                              // [20, 40]
+    println("{}", (0..5).iter().skip(1).take(2).collect()) // [1, 2]
+    let pairs = ["a", "b"].iter().zip([1, 2].iter()).collect()
+    for p in pairs { println("{}={}", p.first, p.second) }
+    for e in "hi".iter().enumerate() { println("{} {}", e.index, e.value) }
+    var it = xs.iter()
+    while let Option::Some(v) = it.next() { println("next {}", v) }
+    let total = [1, 2, 3].iter().fold(0, |acc, x| acc + x)
+    println("{}", total)                              // 6
+}
+```
+
+**限制（ARM64 原生后端）**
+
+- 不支持用户自定义迭代器/`IntoIterator` trait 实现（没有关联类型与 mutating 方法，无法安全表达 `next`）；`Iterator<T>` 只能是内建状态机。循环/迭代只覆盖内建源与适配器；用户结构体可作为元素类型、迭代器容器或闭包捕获。
+- 不支持 `DoubleEndedIterator`/惰性反向迭代：`rev()` 会先物化（要求有限迭代器）；`rev` 对无限或带副作用且被提前终止的链会先消费完。
+- 没有 `sum`/`min`/`max`/`flat_map`/`peekable`/`step_by`/`position`/`take_while`/`skip_while` 等其它适配器；`collect` 只收集为 `Array<T>`（不支持收集为 `Map`/`String` 等）。
+- `Iterator<T>` 不实现 `==`/`!=`（不能比较）、不能 `str`/`println("{}")` 格式化、不能作为 `Map` 键、不能作为 `dyn Trait` 负载（不支持为用户类型以外实现 trait；内建 `Iterator` 不支持 trait 实现）。
+- 无法从外部构造 `Iterator<T>` 的值（没有构造器字面量），只能由内建源/适配器产生；`next()` 不能用于临时值（如 `[1, 2].iter().next()` 报可变位置错误，需要先绑定 `var`），与 `Array.pop()` 等 mutating 内建方法规则一致。
+- 迭代器状态机节点、`IterPair`/`Indexed` 值由 bump 分配器分配且不回收（同 `Box`/闭包）；每次深克隆复制状态与源数组。
+- x86-64 后端不支持迭代器协议：`Iterator<T>` 类型值、`iter()`/`into_iter()`、迭代器方法及 `for x in it` 给出 `x64 backend: ...` 诊断（不生成代码）。
+
 ### Box<T>
 
 `Box<T>` 是内建堆装箱类型（未声明同名用户类型时生效，见 §3），用于递归类型与显式堆间接。`Box<T>` 的值是一个 8 字节堆单元（bump 分配，不回收），单元内存放负载的 8 字节值槽（与后端正常的值表示一致：`Int`/`Bool` 原始值、`Float` 位模式、`String`/聚合/枚举/数组/Map 为指针或对象表示）。
@@ -732,12 +812,12 @@ impl<T: Show> Show for Box<T> {
 ## 12. 运行时与平台
 
 - 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 e（Map 已完成：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；Json/IO/网络/线程/FFI/test/自定义比较器、Int 范围/struct 模式、`Box<T>`/`Box::new` 与 `dyn Trait` trait 对象的 x64 代码生成仍为清晰 `x64 backend:` 不支持诊断；范围模式、结构体模式与 `Box<T>` 递归类型在 ARM64 已实现，x64 后端尚未代码生成并给出明确 `x64 backend:` 不支持诊断；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）仅有独立映像写入器基础，尚未接入后端。
-- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式、`Box<T>` 递归类型与 `dyn Trait` trait 对象；x86-64 Linux 阶段三 e，Map 已完成，经 `--target=x86_64-linux` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
+- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式、`Box<T>` 递归类型、`dyn Trait` trait 对象与迭代器协议；x86-64 Linux 阶段三 e，Map 已完成，经 `--target=x86_64-linux` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
 - 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。覆盖完整核心语言（含 trait 默认方法、递归类型/`Box<T>`、`dyn Trait` trait 对象与 vtable 动态分派）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
 - 无后台线程（除非用户 `spawn`）、无 JIT、无 tracing GC；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
-- 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。Channel 支持无界与有界（容量 >0）；当前无 select/取消/任务超时；FFI 仅主线程。
+- 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。迭代器状态机节点（32–48 字节/个，外加深克隆的子节点/数组与 `IterPair`/`Indexed` 值）同样由 bump 分配器分配且不回收。Channel 支持无界与有界（容量 >0）；当前无 select/取消/任务超时；FFI 仅主线程。
 - 未支持/限制：FFI 的上述边界（含 C ABI >8 参数）；TLS；协议/标准库高级能力见第 13 节。H 函数/方法/闭包参数数量本身不受 8 个限制（前 8 个走寄存器，超出经调用者栈传递）。
 - 实现限制（编译器稳定边界）：源码语法嵌套深度上限 256、语义递归深度上限 512、import 嵌套深度上限 256、泛型/helper 实例化总量上限 8192、实例化类型深度上限 32（递归多态递归在编译期报错）；超限给出带位置诊断而非崩溃。超长源码行与超长 token 的诊断消息做有界截断。
 
@@ -745,10 +825,10 @@ impl<T: Show> Show for Box<T> {
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、迭代器协议（ARM64 后端；`Iterator<T>` 内建惰性状态机、`Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()`、`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`/`rev` 适配器、`next`/`collect`/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth` 消费操作、`for x in it` 与快照值语义、`IterPair`/`Indexed` 内建结构体、LSP 方法 hover；x64 明确不支持诊断）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
 
-- 类型系统/语言：关联类型、泛型 trait/trait 泛型方法、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、迭代器协议；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。
+- 类型系统/语言：关联类型、泛型 trait/trait 泛型方法、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。
 - 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
-- 平台：x86-64 Linux 原生后端补齐剩余运行时（Json、IO/时间/进程/网络/线程/FFI/test、自定义比较器；Int 范围/struct 模式、`Box<T>`/`Box::new` 与 `dyn Trait` 的代码生成尚未接入 x64 后端，当前给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证（WSL2 已验，裸机待测）；x86-64 Windows PE64（接入后端/ABI/运行时并实机验证）。
+- 平台：x86-64 Linux 原生后端补齐剩余运行时（Json、IO/时间/进程/网络/线程/FFI/test、自定义比较器；Int 范围/struct 模式、`Box<T>`/`Box::new`、`dyn Trait` 与迭代器协议的代码生成尚未接入 x64 后端，当前给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证（WSL2 已验，裸机待测）；x86-64 Windows PE64（接入后端/ABI/运行时并实机验证）。
 - 自举。

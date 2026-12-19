@@ -101,6 +101,16 @@ private:
         int slot = -1;
         TypePtr type;
     };
+    // Description of one concrete iterator state-machine node, used to emit
+    // its specialized next/clone helper functions. See the iterator protocol
+    // section in docs/SPEC.md and the comment above emitIterNext().
+    struct IterSpec {
+        enum class Kind { Array, Range, String, Map, Filter, FilterMap, Take, Skip, Zip, Enumerate, Chain };
+        Kind kind = Kind::Array;
+        TypePtr elem;    // yielded element type T
+        TypePtr inner;   // array element / child element / zip left / map key
+        TypePtr second;  // map result element / zip right / map value
+    };
     struct Runtime;
 
     Program& prog_;
@@ -224,6 +234,11 @@ private:
     std::string ensureMethod(ImplInfo* impl, int methodIdx, const std::vector<TypePtr>& typeArgs);
     std::string ensureConst(ConstDecl* c);
     std::string ensureCloneHelper(const TypePtr& t);
+    std::string ensureIterHelper(const IterSpec& spec, bool clone);
+    std::pair<std::string, std::string> ensureIterHelpers(const IterSpec& spec);
+    std::string iterSpecKey(const IterSpec& spec) const;
+    void emitIterNext(const IterSpec& spec, const std::string& label);
+    void emitIterClone(const IterSpec& spec, const std::string& label);
     std::string ensureEqHelper(const TypePtr& t);
     std::string ensureStrHelper(const TypePtr& t);
     std::string ensureCmpHelper(const TypePtr& t);
@@ -393,6 +408,15 @@ private:
     void emitStrFromSlot(int slot, const TypePtr& t);
     void emitConversion(const TypePtr& from, const ExprPtr& arg, const std::string& kind);
     void emitArrayMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name);
+    void emitIteratorMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name);
+    void emitRangeIter(const ExprPtr& e);
+    int allocIterNode(size_t bytes, const std::string& nextLabel, const std::string& cloneLabel);
+    int emitMakeArrayIterNode(const TypePtr& elemT, int arrSlot);
+    int emitMakeStringIterNode(int strSlot);
+    int emitIterCollectToArraySlot(int nodeSlot, const TypePtr& elemT);
+    void emitReverseArraySlot(int arrSlot, const TypePtr& elemT);
+    void emitIterNextCall(int nodeSlot);
+    void emitOptionFromSlots(const TypePtr& optT, int hasSlot, int valSlot);
     void emitStringMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name);
     void emitMapMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name);
     void emitOptionResultMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name,

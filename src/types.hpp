@@ -33,6 +33,7 @@ enum class TypeKind {
     Channel,
     JoinHandle,
     Json,
+    Iterator,
 };
 
 struct Type {
@@ -73,6 +74,7 @@ TypePtr makeEnumType(EnumDecl* def, const std::vector<TypePtr>& args = {});
 TypePtr makeRangeType();
 TypePtr makeChannelType(const TypePtr& elem);
 TypePtr makeJoinHandleType();
+TypePtr makeIteratorType(const TypePtr& elem);
 TypePtr makeDynType(TraitDecl* trait);
 
 TypePtr pruneType(const TypePtr& t);

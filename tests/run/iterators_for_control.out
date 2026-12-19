@@ -1,0 +1,13 @@
+sum 13
+first 5
+first none true
+sum_nonzero 6
+count_all 20
+for 3 next 0
+acc 6 arr [1, 2, 3, 10, 20, 30]
+nested 663
+map sum 3
+keys ok
+chars h.i.
+last 4 pulled 3
+ret 4
