@@ -542,7 +542,7 @@ atoi = "s32"
 ```bash
 make                # 构建 build/hydrogen（C++20）
 make test           # 端到端测试（410 项）
-python3 tests/release_check.py   # 发布门禁（本地全套检查；--full 追加 sanitizer/fuzz/x64-math/PE64）
+python3 tests/release_check.py   # 发布门禁（12 步本地检查，含 games/Windows 结构/remote selftest；--full 追加 sanitizer/fuzz/x64-math/PE64）
 make test-sanitize  # ASan/UBSan 检查（编译器前端 + 原生构建 + 原生程序管线）
 python3 tests/x64/run_x64_tests.py   # x86-64 专项测试（qemu-x86_64-static；139 项）
 python3 tests/x64_corpus_audit.py   # 跨目标审计 157 个语言用例（129 金标一致 / 28 明确不支持 / 0 崩溃）

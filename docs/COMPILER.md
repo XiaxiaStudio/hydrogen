@@ -246,7 +246,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 稳定性保障、边界与验证记录见 [STABILITY.md](STABILITY.md)。
 
-- 发布门禁脚本：`tests/release_check.py`（`--full` 追加 sanitizer/fuzz/x64 数学/PE64 自测；`--remote-host win` 追加真实 WSL x64 与远程运行器自测；`--require-remote` 把远程失败计入门禁；生成 `tests/release_check_report.md`（不入库））。2026-12-19 在 main 实跑：9/9 步通过（run-tests 410、golden 271、x64 139、corpus 129/28/0、stability 44、large-frame 20、x64-selftest）。
+- 发布门禁脚本：`tests/release_check.py`（`--full` 追加 sanitizer/fuzz/x64 数学/PE64 自测；`--remote-host win` 追加真实 WSL x64 与远程运行器自测；`--require-remote` 把远程失败计入门禁；生成 `tests/release_check_report.md`（不入库））。门禁步骤（2026-12-19 扩充后 12 步）：build、fmt-check、run-tests、golden-audit、x64-suite、x64-corpus、stability、large-frame、games（28 项）、win-structural（174 项）、remote-selftest（20 项，fake ssh）、x64-selftest；`--full` 追加 sanitizers、fuzz-smoke、x64-math、pe64-selftest；`--remote-host win` 追加真实 WSL/Windows 检查。。
 - 端到端测试：`tests/run_tests.py`（当前 **410 passed, 0 failed**）
   - `tests/run/*.hy`（91）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
   - `tests/test_blocks/*.hy`（1）：`hydrogen test`（原生 test 模式）。

@@ -84,6 +84,9 @@ def main(argv: list[str]) -> int:
         ("x64-corpus", [py, "tests/x64_corpus_audit.py"], {"timeout": 900}),
         ("stability", [py, "tests/stability_smoke.py"], {"timeout": 600}),
         ("large-frame", [py, "tests/x64_large_frame_diff.py"], {"timeout": 600}),
+        ("games", [py, "tests/games/run_game_tests.py"], {"timeout": 900}),
+        ("win-structural", [py, "tests/windows/run_windows_tests.py"], {"timeout": 900}),
+        ("remote-selftest", [py, "tests/tools/remote_run_selftest.py"], {"timeout": 900}),
     ]
     x64tools = pathlib.Path("/tmp/x64tools")
     qemu = x64tools / "qstatic" / "usr" / "bin" / "qemu-x86_64-static"
