@@ -1,0 +1,39 @@
+crc32(123456789)=3421780262 empty=0 adler(Wikipedia)=300286872 adler_empty=1
+crc32_parts=3421780262
+zlib 0: payload=0 comp=11 eq=true first=-1 last=-1 crc=0 adler=1
+zlib 1: payload=1 comp=12 eq=true first=42 last=42 crc=163128923 adler=2818091
+zlib 5: payload=5 comp=16 eq=true first=1 last=5 crc=1191942644 adler=2621456
+zlib 300: payload=300 comp=311 eq=true first=0 last=144 crc=190798690 adler=1414762593
+zlib 70000: payload=70000 comp=70016 eq=true first=0 last=116 crc=2719495515 adler=3318494328
+zlib bad adler: zlib: Adler-32 checksum mismatch
+zlib truncated: zlib: truncated stored block payload
+zlib bad len: zlib: output exceeds expected size
+zlib short: zlib: truncated stream (need at least 6 bytes)
+zlib bad hdr: zlib: unsupported compression method 1 (deflate required)
+img: hash=5f72d8cc96e87d19
+png encode: bytes=213 sig_ok=true
+png decode: 7x5 hash=5f72d8cc96e87d19 eq=true
+png rgb decode: 7x5 bytes=178 hash=7123efbc96e87d19
+png bad sig: png: bad signature (not a PNG file)
+png truncated: png: truncated IDAT chunk
+png bad crc: png: CRC mismatch in IDAT chunk
+png no iend: png: missing IEND chunk
+bmp24 decode: 7x5 bytes=174 hash=7123efbc96e87d19
+bmp32 decode: 7x5 bytes=262 hash=5f72d8cc96e87d19 eq=true
+bmp bad sig: bmp: bad signature (not a BMP file)
+bmp truncated: bmp: truncated pixel data (need 120 bytes at offset 54, file is 87)
+bmp16: bmp: unsupported bits per pixel 16 (8, 24 and 32 are supported)
+bmp empty: bmp: truncated file header
+wav mono: rate=44100 ch=1 bits=16 n=8 frames=8 first=0 last=0 sum=511109599943539
+wav stereo: rate=48000 ch=2 n=6 frames=3 l0=1 r2=-32768
+wav floats: n=6 f0_neg=true f4_pos=true
+wav bad sig: wav: bad RIFF signature (not a WAV file)
+wav truncated: wav: truncated 'data' chunk
+wav 8bit: wav: unsupported bits per sample 8 (16-bit PCM only)
+wav float: wav: unsupported audio format 3 (PCM format 1 required)
+wav 3ch: wav: unsupported channel count 3 (mono or stereo only)
+ppm: bytes=116
+ppm header bytes: 80 54 10 55 32 53 10 50 53 53 10
+sniff png: hash=5f72d8cc96e87d19
+sniff bmp: hash=7123efbc96e87d19
+sniff unknown: image: unsupported or unknown image format (PNG and BMP are supported)

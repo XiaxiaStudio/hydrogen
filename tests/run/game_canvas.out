@@ -1,0 +1,25 @@
+rgb=4279383126 r=18 g=52 b=86 a=255
+rgba_clamp=3372155008 r=255 g=0 b=128 a=200
+constants: 4278190080 4294967295 4294901760 0
+blend: 4286578815 4294901760 4278190335
+fade=2164195328 with_alpha=1090453504 lerp=4284756505 4278850590
+font: glyphA_row1=32 pixelA=false pixelA_off=false widthHi=16 widthUTF8=48 glyphs=3
+font: space_row=0 placeholder_row0=248 glyph_for_e_acute=95 height=24
+canvas1: 32x24 hash=3faeffd7b983dbc1
+samples: p(2,2)=4294901760 p(0,0)=4294967295 p(31,23)=4294967295 p(5,5)=4278255615 p(20,12)=4294967040 oob=0 inb=true
+canvas2: hash=2ddae471106292e1 rows=4286578688 4282417152 4282417152 4286578688
+canvas3: hash=0d940050a5b12033 corner=4278190080 inside=4294967295 edge=4278190080 clip=(3,3,4,4)
+canvas4: hash=3cc68b5d5acf6533 corner=4278255360
+sprite: hash=566fa2fb9e258dc8 p(0,0)=0 p(1,1)=2164260863
+blit: hash=62f228c56a6de9cf p(2,1)=4280299584 p(3,2)=4287666336 p(4,3)=4287666336 p(7,4)=4287666336 p(8,5)=4287666336
+scaled: hash=2d06717bcc24c85b p(0,0)=4278190080 p(1,1)=4278190080 p(5,5)=4278190080 p(6,2)=4278190080
+text: hash=13b2efb91a690be4 p(1,1)=4278190080 p(9,5)=4294967295 p(10,12)=4294967295 p(2,12)=4294901760
+roundtrip: hash=62f228c56a6de9cf eq=true
+render: hash=3faeffd7b983dbc1 same_as_canvas=true
+render_hash=3faeffd7b983dbc1 same=true
+render2: hash=351d6657dfb03327 p(2,2)=4279246896 p(5,5)=4287139992 p(8,1)=4279246896 p(10,6)=4289113266
+anim frame=0 hash=2671d9b80417617c
+anim frame=1 hash=279d49e40f6df4e5
+anim frame=2 hash=758a8fbc3217828f
+image: hash=459b147254dfa92d p(2,1)=4289379276 p(0,0)=67174915 oob=0 eq=true inb=true
+transparent: hash=0f0977a0ed7db8f3 pixel=0

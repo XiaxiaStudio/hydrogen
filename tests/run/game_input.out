@@ -1,0 +1,62 @@
+key up -> 1002
+key down -> 1003
+key left -> 1000
+key right -> 1001
+key enter -> 13
+key esc -> 27
+key space -> 32
+key tab -> 9
+key backspace -> 8
+key shift -> 1004
+key ctrl -> 1005
+key alt -> 1006
+key home -> 1007
+key end -> 1008
+key pgup -> 1009
+key pgdn -> 1010
+key a -> 65
+key R -> 82
+key + -> 43
+key 450 -> -1
+horizon=40 groups=7
+f=5 bits=7 mouse=(0,0) btn1=false mp=false mr=false wheel=0 quit=false chars=1 rel=0
+f=6 bits=5 mouse=(0,0) btn1=false mp=false mr=false wheel=0 quit=false chars=0 rel=0
+f=7 bits=5 mouse=(0,0) btn1=false mp=false mr=false wheel=0 quit=false chars=0 rel=0
+f=8 bits=5 mouse=(10,20) btn1=true mp=true mr=false wheel=0 quit=false chars=0 rel=0
+f=9 bits=5 mouse=(10,20) btn1=true mp=false mr=false wheel=0 quit=false chars=0 rel=0
+f=10 bits=5 mouse=(10,20) btn1=true mp=false mr=false wheel=-1 quit=false chars=0 rel=0
+f=11 bits=5 mouse=(10,20) btn1=true mp=false mr=false wheel=0 quit=false chars=0 rel=0
+f=12 bits=4 mouse=(10,20) btn1=true mp=false mr=false wheel=0 quit=false chars=0 rel=1
+f=13 bits=4 mouse=(10,20) btn1=true mp=false mr=false wheel=0 quit=false chars=0 rel=0
+f=14 bits=4 mouse=(10,20) btn1=true mp=false mr=false wheel=0 quit=false chars=0 rel=0
+f=15 bits=24 mouse=(10,20) btn1=true mp=false mr=false wheel=0 quit=false chars=0 rel=1
+f=16 bits=16 mouse=(10,20) btn1=true mp=false mr=false wheel=0 quit=false chars=0 rel=0
+f=17 bits=16 mouse=(10,20) btn1=true mp=false mr=false wheel=0 quit=false chars=0 rel=0
+f=18 bits=16 mouse=(10,20) btn1=true mp=false mr=false wheel=0 quit=false chars=0 rel=0
+f=19 bits=16 mouse=(10,20) btn1=true mp=false mr=false wheel=0 quit=false chars=0 rel=0
+f=20 bits=16 mouse=(10,20) btn1=false mp=false mr=true wheel=0 quit=true chars=0 rel=0
+f=21 bits=16 mouse=(10,20) btn1=false mp=false mr=false wheel=0 quit=true chars=0 rel=0
+f=22 bits=16 mouse=(10,20) btn1=false mp=false mr=false wheel=0 quit=true chars=0 rel=0
+right@5 down=true pressed=true
+right@6 down=true pressed=false
+right@7 down=true pressed=false
+right@8 down=true pressed=false
+right@9 down=true pressed=false
+right@10 down=true pressed=false
+multi: mouse=(5,6) btn2=true wheel=3 enter=true k999=true chars=0 quit=false
+bad [frame 0 jump]: input script line 1: unknown action 'jump'
+bad [frame x keydown a]: input script line 1: expected frame number, got 'x'
+bad [frame 0 keydown nope]: input script line 1: unknown key 'nope'
+bad [frame 1 mousedown 9]: input script line 1: mouse button must be 1, 2 or 3
+bad [frame 1 mousedown]: input script line 1: mousedown expects one button (1=left 2=middle 3=right)
+bad [frame 1 mousemove 3]: input script line 1: mousemove expects x and y
+bad [frame 1 wheel x]: input script line 1: expected wheel delta, got 'x'
+bad [frame -1 keydown a]: input script line 1: frame number must be >= 0
+bad [frames -2]: input script line 1: frame count must be >= 0
+bad [frames abc]: input script line 1: expected frame count, got 'abc'
+bad [frames 1 2]: input script line 1: 'frames' expects one number
+bad [frame 0 quit now]: input script line 1: quit takes no arguments
+bad [hello world]: input script line 1: expected 'frame' or 'frames', got 'hello'
+bad [frame 2000000 keydown a]: input script line 1: frame number too large (limit 1000000)
+empty: horizon=0 groups=0
+edges: before char=1 wheel=3 after char=0 wheel=0 held=true char2=1 quit=true

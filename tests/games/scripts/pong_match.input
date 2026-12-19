@@ -1,0 +1,14 @@
+# Pong test script (seed 5): CPU wins the first match 5-0, R restarts, the
+# player wiggles the left paddle, and the CPU wins the second match as well.
+frame 280 keydown R
+frame 281 keyup R
+frame 300 keydown up
+frame 310 keyup up
+frame 320 keydown down
+frame 330 keyup down
+frame 340 keydown up
+frame 350 keyup up
+frame 360 keydown down
+frame 380 keyup down
+frame 420 keydown R
+frame 421 keyup R

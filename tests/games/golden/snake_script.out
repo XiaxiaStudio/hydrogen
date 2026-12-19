@@ -1,0 +1,12 @@
+frame=0 size=288x208 hash=36bbb4a8ffb8b28b
+frame=5 size=288x208 hash=1164f3037e1b1543
+frame=20 size=288x208 hash=258d385249322943
+gameover frame=35 score=10
+frame=36 size=288x208 hash=4dfb856beffc0ce3
+restart frame=40 score=0
+frame=42 size=288x208 hash=0cfdd2cd9a858b8b
+frame=60 size=288x208 hash=58e1c8b7ac23ea0b
+gameover frame=79 score=0
+frame=80 size=288x208 hash=21843e8d3c6bf74b
+frame=99 size=288x208 hash=21843e8d3c6bf74b
+final frame=99 score=0 alive=false eaten=0 gameovers=2

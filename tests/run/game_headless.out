@@ -1,0 +1,25 @@
+pad: 0000 007 12345 9
+hex: 0000000000000000 0000000000000001 0123456789abcdef 7fffffffffffffff
+all: len=4 [0 1 2 3]
+subset: len=3 [0 2 3]
+none: len=0
+bad [5]: checkpoint: frame 5 outside 0..2
+bad [-1]: checkpoint: frame -1 outside 0..2
+bad [x]: checkpoint: invalid frame number 'x'
+bad [1,,2]: checkpoint: empty frame number in '1,,2'
+bad [3, 99]: checkpoint: frame 3 outside 0..2
+bad [1.5]: checkpoint: invalid frame number '1.5'
+paths: snake-0005.png | out/snake-0012.png | out/p-0003.png
+capture: frame=42 size=320x200 hash=0123456789abcdef png=dir/f-0042.png
+capture2: frame=0 size=8x8 hash=0000000000000000
+frame=0 size=64x48 hash=7e9c81f9de3cd943 score=0 x=6 y=12
+frame=4 size=64x48 hash=52ed1357ffdb3452 score=1 x=10 y=12
+frame=9 size=64x48 hash=615ee5f073fe16ea score=1 x=10 y=18
+final score=1 x=10 y=18 frames=10
+frame=0 size=64x48 hash=7e9c81f9de3cd943 score=0 x=6 y=12
+frame=4 size=64x48 hash=52ed1357ffdb3452 score=1 x=10 y=12
+frame=9 size=64x48 hash=615ee5f073fe16ea score=1 x=10 y=18
+final score=1 x=10 y=18 frames=10
+deterministic: true hashes=3
+render_hash: 04cd6956effef919 same=true canvas_eq=true
+widths: 0 48 16

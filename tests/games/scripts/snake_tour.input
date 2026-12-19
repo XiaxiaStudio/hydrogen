@@ -1,0 +1,6 @@
+# Snake test script (seed 27): eat the first food, hit the right wall, restart
+# with R, then steer up and hit the top wall.
+frame 40 keydown R
+frame 41 keyup R
+frame 55 keydown up
+frame 56 keyup up

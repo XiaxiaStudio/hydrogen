@@ -1,0 +1,10 @@
+frame=0 size=320x200 hash=4424db1bb19ccfab
+frame=40 size=320x200 hash=41df0d37e73b1f1b
+goal frame=54 side=right score=0-1
+frame=80 size=320x200 hash=4d157fd48824cd1f
+goal frame=109 side=right score=0-2
+frame=120 size=320x200 hash=3cd4ecc29bbe2fdf
+frame=160 size=320x200 hash=72829ac2333cd757
+goal frame=164 side=right score=0-3
+frame=199 size=320x200 hash=1e67036a8c4b2793
+final frame=199 score=0-3 alive=true goals=3 gameovers=0
