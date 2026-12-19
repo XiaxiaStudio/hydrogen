@@ -1,0 +1,8 @@
+workers=6 counter=1560
+try_while_locked=true true
+guard=1561
+try_after=true
+doubled=3122
+alias=3127 returned=3127
+float=3 returned=3 now=3.25
+array=[1, 2, 3, 4] returned=[1, 2, 3, 4]

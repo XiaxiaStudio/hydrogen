@@ -102,6 +102,12 @@ type := '(' [type (',' type)*] ')' '->' type
 | `Json` | 内建 JSON 值类型（null/bool/int/float/string/array/object） |
 | `Channel<T>` | 线程安全的多生产者/多消费者队列（内建；无界或有界） |
 | `JoinHandle` | `spawn()` 返回的线程句柄（内建） |
+| `Mutex<T>` | 互斥锁共享句柄（内建；堆单元：futex 锁字/持有者线程 id/负载槽；复制句柄共享同一把锁） |
+| `MutexGuard<T>` | 已加锁的互斥锁句柄（`m.lock()`/`cv.wait(g)` 返回；`get()`/`set(v)`/`unlock()`） |
+| `RwLock<T>` | 读写锁共享句柄（内建；多个并发读者或一个写者） |
+| `RwReadGuard<T>` / `RwWriteGuard<T>` | 读/写守卫句柄（`get()`/`unlock()`；写守卫另有 `set(v)`） |
+| `Condvar` | 条件变量共享句柄（内建） |
+| `Once` | 一次性初始化单元共享句柄（内建） |
 | `Iterator<T>` | 内建惰性迭代器值（堆状态机；`next()` 产出 `Option<T>`，见 §8.1） |
 | `IterPair<A, B>` | 内建泛型结构体 `{ first: A, second: B }`（`zip`/`Map.iter()` 的元素类型，见 §8.1） |
 | `Indexed<T>` | 内建泛型结构体 `{ index: Int, value: T }`（`enumerate` 的元素类型，见 §8.1） |
@@ -116,6 +122,7 @@ type := '(' [type (',' type)*] ')' '->' type
 - 递归值类型（结构体/枚举通过字段/枚举负载按值直接或间接包含自身，包括经由 `Array`/`Map`/`Option`/`Result`/内建 `IterPair`/`Indexed` 等不带 Box 的容器以及类型别名）不支持，报错 `recursive value type is not supported (break the cycle with Box<T>)`。只有通过 `Box<T>` 或 `Iterator<T>` 的堆间接才能形成递归类型（`Iterator<T>` 是不透明的堆状态机指针，其布局不包含 `T`，因此 `struct Node { v: Int, it: Iterator<Node> }` 合法），例如 `struct Node { value: Int, next: Option<Box<Node>> }`：`Box<T>` 的负载在每个单元中固定占 8 字节槽（聚合类型按值槽存堆指针），类型布局始终有限。`Box<Never>` 非法（`Never` 仅允许作为返回类型）。
 - 兼容性：如果程序自己声明了名为 `Box` 的结构体、枚举或类型别名（例如旧代码中的 `struct Box<T> { value: T }`），该声明会在整个程序中遮蔽内建 `Box<T>`（`Box::new`、`Box<T>` 等都解析到用户类型）；只有未声明同名类型时 `Box<T>` 才表示内建堆装箱类型。
 - `Map` 的键类型在类型检查阶段检查具体类型；泛型键（如 `Map<T, Int>`）在实例化时必须支持相等比较，否则类型检查报错（Map 按结构相等线性扫描，不要求哈希）。
+- 同步原语句柄 `Mutex<T>`/`MutexGuard<T>`/`RwLock<T>`/`RwReadGuard<T>`/`RwWriteGuard<T>`/`Condvar`/`Once` 是共享堆句柄（与 `Channel`/`JoinHandle` 类似）：复制只复制指针，不深克隆锁/负载、也不会再次加锁；详见 §8“同步原语”。
 
 ---
 
@@ -552,7 +559,7 @@ match value {
 **格式化**
 
 - `str`/`println`/`format`/`{}`/动态格式/`eprintln` 输出负载具体类型的正常格式化结果（不加前缀）：例如 `let d: dyn Show = Dog { name: "Rex", age: 3 }` 打印 `Dog { name: "Rex", age: 3 }` 的结构体格式 `Dog { name: Rex, age: 3 }`，`dyn Show` 负载 `42` 打印 `42`，枚举负载打印其变体形式；`str(d)`、`format("{}", d)` 同样。
-- 若具体负载类型不可打印（如结构体/枚举包含 `Channel`/`JoinHandle`/`Range` 等没有字符串 helper 的字段），vtable 的 str thunk 为空，输出字面量 `<unprintable>`（不崩溃）；嵌套在负载结构体中的函数字段按普通结构体格式化规则输出 `<unprintable>`；顶层函数类型不能实现 trait。嵌套 `dyn` 字段按其自身动态 str thunk 格式化。
+- 若具体负载类型不可打印（如结构体/枚举包含 `Channel`/`JoinHandle`/`Range` 或同步原语句柄 `Mutex`/`RwLock`/`Condvar`/`Once`/守卫等没有字符串 helper 的字段），vtable 的 str thunk 为空，输出字面量 `<unprintable>`（不崩溃）；嵌套在负载结构体中的函数字段按普通结构体格式化规则输出 `<unprintable>`；顶层函数类型不能实现 trait。嵌套 `dyn` 字段按其自身动态 str thunk 格式化。负载结构体含同步原语句柄时，深克隆共享句柄（不深克隆锁），其 vtable 的 eq thunk 为空（`==` 在运行时按不可比较 trait 对象规则 panic）。
 
 **对象安全（object safety）**
 
@@ -862,6 +869,92 @@ impl<T: Show> Show for Box<T> {
 
 `join() -> Unit`：等待线程结束；线程内未捕获的 panic 在 `join()` 时重新抛出。
 
+### 同步原语（Mutex / RwLock / Condvar / Once）
+
+L0 同步原语（ARM64 原生后端；x86-64/Windows 明确不支持，见本节末）。所有锁/条件变量/Once 均为共享句柄：`let m2 = m`、赋值、传参、返回、闭包捕获、放入 `Array`/`Map`/结构体/`Box` 或 `dyn Trait` 负载等只复制指向堆上同步单元的指针，**不会**深克隆负载、重新初始化锁或复制出独立锁。因此同一把锁/条件变量/Once 可在多个 `spawn` 线程间共享；负载按值语义存放在锁单元内，通过守卫 `get()`/`set()` 或 `with()` 读写（聚合负载在 `get`/`set`/`with` 边界深克隆，Float 存位模式，Unit 存 0）。
+
+```hydrogen
+fn main() {
+    let counter = Mutex::new(0)
+    let once = Once::new()
+    var hs: Array<JoinHandle> = []
+    for w in 0..4 {
+        hs.push(spawn(|| {
+            once.call_once(|| { println("init once") })
+            for i in 0..100 {
+                let _v = counter.with(|v| v + 1)
+            }
+        }))
+    }
+    for h in hs { h.join() }
+    println("counter={}", counter.with(|v| v)) // counter=400
+
+    let rw = RwLock::new([1, 2])
+    let r = rw.read()
+    println("read={}", r.get())
+    r.unlock()
+    var w = rw.write()
+    w.set([3, 4])
+    w.unlock()
+
+    let flag = Mutex::new(false)
+    let cv = Condvar::new()
+    let t = spawn(|| {
+        sleep_ms(10)
+        var g = flag.lock()
+        g.set(true)
+        g.unlock()
+        cv.notify_all()
+    })
+    var g = flag.lock()
+    while !g.get() { g = cv.wait(g) }
+    g.unlock()
+    t.join()
+}
+```
+
+**`Mutex<T>` / `MutexGuard<T>`**
+
+- `Mutex::new(value) -> Mutex<T>`：分配锁单元并存入 `value`（借用的聚合值深克隆，新值移动；`Float`/`Unit`/聚合/闭包/句柄/`dyn Trait` 均可作为 `T`）。`T` 由实参推断，或由期望类型推断负载（如 `let m: Mutex<Option<Int>> = Mutex::new(Option::None)`）；无法推断时报错 `cannot infer the type of the Mutex::new payload; add a type annotation`。`Mutex::new` 必须被调用，不能作为函数值。
+- `m.lock() -> MutexGuard<T>`：阻塞直到获得互斥锁（快速路径原子 `ldaxr/stlxr`，竞争路径在锁字上 `futex(FUTEX_WAIT)` 休眠并由解锁者唤醒；支持任意多等待者）。同一线程重复锁定同一把锁会 panic `cannot lock a Mutex already held by this thread`（检测到自死锁）。
+- `m.try_lock() -> Option<MutexGuard<T>>`：非阻塞；成功返回 `Some(guard)`，被占用返回 `None`。
+- `m.with(f: fn(T) -> T) -> T`：等价于 `lock` → 把负载的深克隆传给 `f` → 把 `f` 的返回值存回锁单元 → `unlock` → 返回新负载的拥有副本（聚合值再深克隆一份）。闭包必须返回与负载相同的类型；`T` 为 `Float` 或 `Unit` 时同样可用。适合计数器自增：`m.with(|v| v + 1)`。注意闭包体在锁内执行；若在工作线程中 panic，线程直接退出且锁保持锁定（无回滚/解锁，见“限制”）。
+- `MutexGuard<T>` 是已加锁的凭据（表示内部保存锁指针，不单独分配内存）：`g.get() -> T`（返回负载深克隆）；`g.set(v)`（**mutating 方法**：`g` 必须是可变位置，如 `var g = m.lock()`；把 `v` 的拥有副本存入负载）；`g.unlock() -> Unit`（释放互斥锁，非 mutating，可直接对 `let g = m.lock()` 调用）。守卫是句柄：复制守卫（`let g2 = g`）得到指向同一把已持有锁的第二个句柄，不会再次加锁；逻辑上只应解锁一次。解锁后继续使用旧守卫属于用户错误（无借用检查器；锁可能已被其他线程获取）。未持有锁的线程调用 `unlock()`（包括重复解锁）panic `cannot unlock a Mutex not held by this thread`。
+- 值语义与所有权：复制 `Mutex<T>` 永不克隆负载；`g.get()` 返回的聚合副本修改后不影响锁内负载，需 `g.set(...)`/`m.with(...)` 写回。`Box::new(m)`、结构体字段、`Array<Mutex<T>>`、`Map<K, Mutex<T>>` 中的句柄同样共享同一把锁。
+
+**`RwLock<T>` / `RwReadGuard<T>` / `RwWriteGuard<T>`**
+
+- `RwLock::new(value) -> RwLock<T>`：语义同 `Mutex::new`（负载拥有存储、期望类型可驱动推断、无法推断时同类报错）。
+- `rw.read() -> RwReadGuard<T>`：共享读锁；无写者时多个读者可同时持有；写者持有期间阻塞。同一线程已持有该锁写锁时再 `read()` 会 panic `cannot read-lock a RwLock while this thread holds its write lock`（检测到自死锁）。
+- `rw.write() -> RwWriteGuard<T>`：独占写锁；等待所有读者与写者释放后获得。同一线程重复 `write()`（或自己持有读锁时 `write()`）不会立即返回——**持有写锁时重复写会 panic** `cannot write-lock a RwLock already held by this thread`；**自己持有读锁时再请求写锁属于未检测的自死锁**（文档化限制，见下）。
+- `rw.try_read() -> Option<RwReadGuard<T>>`、`rw.try_write() -> Option<RwWriteGuard<T>>`：非阻塞尝试（`try_write` 要求当前无读者、无写者）。
+- `RwReadGuard<T>`：`get() -> T`（深克隆）、`unlock() -> Unit`。`RwWriteGuard<T>`：`get() -> T`、`set(v)`（mutating，要求 `var` 守卫，深克隆存入）、`unlock() -> Unit`。
+- 解除读锁时若最后一个读者离开（计数归 0）唤醒全部等待者；解除写锁总是唤醒全部等待者（`FUTEX_WAKE INT_MAX`），因此唤醒不会丢失，但无写者优先策略（持续有新读者时等待的写者可能饥饿）。非法解锁 panic：`cannot unlock a RwLock not held for reading` / `cannot unlock a RwLock not held for writing`（读解锁在锁空闲或处于写锁状态时可检测；若在其它读者仍持锁时重复释放读守卫，则无法检测且会破坏读者计数——属用户错误。写解锁总是校验本线程是否为当前写者）。
+- 读锁**不排斥**同线程的其它读锁（同线程可多次 `read()`，需逐个 `unlock()`）；写锁与任何读/写锁互斥。`RwLock` 句柄复制共享同一把读写锁。
+
+**`Condvar`**
+
+- `Condvar::new() -> Condvar`；`cv.wait(guard: MutexGuard<T>) -> MutexGuard<T>`：`guard` 必须是 `MutexGuard<T>`（来自某把 `m.lock()`；`RwLock` 守卫、Int 等类型在编译期报 `Condvar.wait expects a MutexGuard, found ...`）。`wait` 在持有 `m` 时快照条件变量序号，释放 `m`，在序号字上 futex 等待（`notify_*` 改变序号，关闭丢失唤醒窗口；允许虚假唤醒），被唤醒后重新获得 `m` 并返回重新加锁的守卫句柄（即传入的同一把锁）。调用方必须在 `while` 循环中重新检查谓词（`while !cond { g = cv.wait(g) }`），离开临界区前 `g.unlock()`。若传入未持有的/属于其它状态的守卫，解锁检查会 panic（`cannot unlock a Mutex not held by this thread` 等）。
+- `cv.notify_one() -> Unit`：序号原子加一并 `FUTEX_WAKE(1)`（唤醒至多一个等待者）；`cv.notify_all() -> Unit`：序号原子加一并 `FUTEX_WAKE(INT_MAX)`（唤醒全部等待者）。可在持锁或不持锁时调用（推荐在持锁修改谓词后调用；不持锁调用也不丢失唤醒，但谓词同步由调用方负责）。没有 `wait_timeout`/定时等待。
+
+**`Once`**
+
+- `Once::new() -> Once`；`once.call_once(f: fn() -> Unit) -> Unit`：跨线程保证 `f` 恰好执行一次。首个调用者以原子 `ldaxr/stlxr` 把状态从 fresh 改为 running 并执行 `f`（闭包 ABI：无参数，`X9`=闭包对象、`X8`=捕获区）；其它并发调用者在状态字上 futex 等待，`f` 返回后首个调用者以 release 发布 done 并唤醒全部等待者，所有调用返回。`f` 必须返回 `Unit`（否则类型检查报 `type mismatch: expected Unit, found ...`）；`f` 内按值捕获句柄/不可变数据（闭包本身不可修改捕获变量）。已完成后的再次 `call_once` 直接返回、不再执行 `f`。
+- `once.is_done() -> Bool`：acquire 读取状态是否为 done（`Once::new()` 后为 `false`；初始化完成后为 `true`）。多个 `Once`/被闭包捕获的 `Once` 句柄共享同一单元（复制句柄不复制状态）。
+
+**限制与约定（ARM64）**
+
+- 无 `Drop`/RAII：H 没有析构器，守卫必须显式 `unlock()` 或用 `Mutex.with(...)` 自动释放；`Once`/锁单元与线程栈一样由 bump 分配器分配且永不回收（`Mutex<T>` 单元 32 字节、`RwLock<T>` 24 字节、`Condvar`/`Once` 16 字节；守卫即锁指针，无额外分配）。
+- 无 poisoning：负载没有 poisoned 标记；工作线程在持锁（或 `Mutex.with`/`Once.call_once`/`Condvar.wait` 重加锁）期间 panic 时 `h_rt_panic` 直接退出该线程而不展开，锁保持锁定（其它等待者可能永远阻塞）；`Once` 初始化 panic 时状态停留在 running，后续 `call_once` 永久阻塞。主线程 panic 退出整个进程（退出码 101）。请避免在临界区/初始化闭包内 panic。
+- 非重入：`Mutex` 不可重入；同线程重锁会 panic（若锁已被自己持有）；跨锁顺序死锁、`RwLock` 持读锁请求写锁、`Condvar.wait` 未持锁等由用户负责（后两者中前者未检测会阻塞、后者在解锁检查处 panic）。
+- 不支持：定时等待/超时、`try_wait`、`Condvar` 与 `RwLock` 配合等待、读写锁升级/降级、优先级/公平性保证、线程取消、`Mutex::take`/`deref` 借用；`MutexGuard`/`RwReadGuard`/`RwWriteGuard` 不能逃逸为更长生命周期的借用（守卫离开作用域不会自动释放，仍是显式句柄）。句柄与守卫不实现 `==`/`!=`、不能比较/排序、不能格式化（`str`/`println` 报 `value of type ... cannot be formatted`）、不能作为 `Map` 键、不能作为 trait 实现目标（`impl Trait for Mutex<T>` 等编译错误）；`T` 在整个程序中在编译期单态化为具体类型（泛型函数/结构体中的 `Mutex<T>` 在实例化时展开）。
+- 递归值类型：同步原语句柄是堆间接，和 `Box<T>`/`Iterator<T>` 一样不参与按值包含关系（可用于打断递归，如 `struct Node { next: Mutex<Option<Node>> }` 合法；但锁/守卫本身不能比较或格式化）。`dyn Trait` 负载结构体中的同步句柄按共享句柄克隆（不深克隆锁），该负载在 vtable 中不可比较（动态 `==` 时 panic）且不可打印（`<unprintable>`）。
+- x86-64 与 Windows 目标：未实现同步原语，给出清晰诊断且不生成代码：
+  - `x64 backend: variable 'm': type 'Mutex<Int>' is not supported by the x64 backend yet`（值/变量/参数/字段/返回类型等触发；Windows 目标为 `... not supported by the x86_64-windows target yet`）；
+  - `x64 backend: sync primitives (Mutex/RwLock/Condvar/Once) are not supported by the x64 backend yet`（构造器 `Mutex::new`/`RwLock::new`/`Condvar::new`/`Once::new`；Windows 目标为 `... by the x86_64-windows target yet`）；
+  - `x64 backend: sync primitive method 'lock' on 'Mutex<Int>' is not supported by the x64 backend yet`（临时值上的方法调用）。
+- LSP 为 `Mutex`/`MutexGuard`/`RwLock`/`RwReadGuard`/`RwWriteGuard`/`Condvar`/`Once`、构造器 `Mutex::new`/`RwLock::new`/`Condvar::new`/`Once::new` 与方法 `lock`/`try_lock`/`with`/`unlock`/`read`/`write`/`try_read`/`try_write`/`wait`/`notify_one`/`notify_all`/`call_once`/`is_done` 提供 hover 文本。
+
 ### 数值/布尔方法
 
 - `Int`: `abs`, `to_float`, `to_string`
@@ -898,6 +991,7 @@ impl<T: Show> Show for Box<T> {
 
 - 可恢复错误：`Option<T>` / `Result<T, E>` + `?`。
 - 不可恢复错误：`panic(msg)`、`assert` 失败、越界、除零、Map 缺失键、`unwrap` 失败、格式字符串错误等，触发 `PanicError`。
+- 同步原语 panic 消息（稳定）：`cannot lock a Mutex already held by this thread`、`cannot unlock a Mutex not held by this thread`、`cannot read-lock a RwLock while this thread holds its write lock`、`cannot write-lock a RwLock already held by this thread`、`cannot unlock a RwLock not held for reading`、`cannot unlock a RwLock not held for writing`。无 poisoning：负载不带中毒状态；worker 线程持锁期间 panic 会直接退出并使锁保持锁定（其他等待者可能永久阻塞，见 §8 同步原语限制）。
 - 普通程序未捕获 panic 时打印 `panic: <msg>` 到 stderr，退出码 101。
 - 测试框架捕获 panic 并继续执行其他测试。
 - `exit(n)` 直接以 `n` 退出。
@@ -913,18 +1007,19 @@ impl<T: Show> Show for Box<T> {
 - 闭包按值捕获，不能修改捕获变量；闭包内部可以有局部可变状态。
 - `Box<T>` 单元由原生后端的 bump 分配器分配且不回收（与线程栈、Channel 节点相同）；Box 在每次复制时深克隆单元与负载，因此没有共享的可变单元，也不存在引用计数/GC 需求。`Box` 不暴露单元地址且写入只来自克隆/移动，无法构造引用环。
 - 当前没有循环引用问题，因为不能创建引用环。
+- 同步原语单元由原生后端 bump 分配器分配且不回收：`Mutex<T>` 32 字节（锁字/持有者 id/保留/负载槽）、`RwLock<T>` 24 字节（状态字/写者 id/负载槽）、`Condvar` 16 字节（序号）、`Once` 16 字节（状态）；守卫值就是锁指针（无独立分配）。`Mutex<T>` 负载在单元内占 8 字节槽，聚合负载保存堆指针并按值语义在 `get`/`set`/`with` 时深克隆；复制 `Mutex`/`RwLock`/`Condvar`/`Once`/守卫句柄只复制指针，因此它们是显式共享的可变单元（唯一的显式共享状态例外，与 `Channel` 相同）。H 没有析构/Drop，守卫需显式 `unlock()`（或使用 `Mutex.with`）；守卫复制不重新加锁，重复解锁 panic。
 
 ---
 
 ## 12. 运行时与平台
 
-- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端阶段三 e 完成（Map、IO/时间/进程/环境 + JSON、线程/JoinHandle/Channel/TLS/panic 传播/`test` 模式、TCP/DNS/IPv6 网络、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型、`dyn Trait` trait 对象、Int 范围/结构体模式、`Iterator<T>` 协议、trait 关联类型/泛型 trait 方法均已支持；FFI 用 `--include`/`--ffi-abi`/`--link` 与 SysV ABI 含栈参数，见 docs/X64_BACKEND.md §16–§21；标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Json、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；x64 语言面已无 `x64 backend:` 不支持项（`Array.sort` 与 ARM64 一致无用户比较器；语料 166/166 金标一致）；x64 运行验证在 ARM64+qemu 与 WSL2 真实内核完成、裸机 x86-64 待测）；x86-64 Windows 原生目标 W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据加固、共享 JSON 运行时；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 纯语言夹具通过；IO/线程/网络/FFI/test 模式等 W1–W5 待做，IO 类 builtin 明确报“planned for W1”；Box/dyn/范围/结构体模式代码生成已随共享 x64 后端加入）。
+- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端阶段三 e 完成（Map、IO/时间/进程/环境 + JSON、线程/JoinHandle/Channel/TLS/panic 传播/`test` 模式、TCP/DNS/IPv6 网络、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型、`dyn Trait` trait 对象、Int 范围/结构体模式、`Iterator<T>` 协议、trait 关联类型/泛型 trait 方法均已支持；FFI 用 `--include`/`--ffi-abi`/`--link` 与 SysV ABI 含栈参数，见 docs/X64_BACKEND.md §16–§21；标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Json、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；x64 语言面已无 `x64 backend:` 不支持项（`Array.sort` 与 ARM64 一致无用户比较器；语料 166/166 金标一致）；同步原语 Mutex/RwLock/Condvar/Once 仅 ARM64（x64/Windows 给出明确不支持诊断）；x64 运行验证在 ARM64+qemu 与 WSL2 真实内核完成、裸机 x86-64 待测）；x86-64 Windows 原生目标 W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据加固、共享 JSON 运行时；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 纯语言夹具通过；IO/线程/网络/FFI/test 模式等 W1–W5 待做，IO 类 builtin 明确报“planned for W1”；Box/dyn/范围/结构体模式代码生成已随共享 x64 后端加入）。
 - **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式、`Box<T>` 递归类型、`dyn Trait` trait 对象、关联类型/泛型 trait 方法、迭代器协议与游戏无头/音频库；x86-64 Linux 阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法，经 `--target=x86_64-linux` 选择；x86-64 Windows W0：PE64 生成，经 `--target=x86_64-windows` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（ARM64 `/lib/ld-linux-aarch64.so.1`；x64 Linux `/lib64/ld-linux-x86-64.so.2` + C/C++ 库，eager binding）。
 - 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0`（ARM64）/FS base（x64）线程身份、文件、时钟、execve、socket、DNS 等 Linux 系统调用；x64 FFI 用动态 ELF 的 PLT/GOT + FS 桥接 glibc TCB；Windows 目标仅 Win64 运行时子集）。覆盖完整核心语言（含 trait 默认方法、递归类型/`Box<T>`、`dyn Trait` trait 对象与 vtable 动态分派）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
 - 无后台线程（除非用户 `spawn`）、无 JIT、无 tracing GC；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
-- 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。迭代器状态机节点（32–48 字节/个，外加深克隆的子节点/数组与 `IterPair`/`Indexed` 值）同样由 bump 分配器分配且不回收。Channel 支持无界与有界（容量 >0）；当前无 select/取消/任务超时；FFI 仅主线程。
+- 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。迭代器状态机节点（32–48 字节/个，外加深克隆的子节点/数组与 `IterPair`/`Indexed` 值）同样由 bump 分配器分配且不回收。Channel 支持无界与有界（容量 >0）；同步原语单元（Mutex 32 字节/RwLock 24 字节/Condvar、Once 16 字节）同样由 bump 分配且不回收；当前无 select/取消/任务超时/条件变量定时等待/锁 poisoning；FFI 仅主线程。
 - 未支持/限制：FFI 的上述边界（含 C ABI >8 参数）；TLS；协议/标准库高级能力见第 13 节。H 函数/方法/闭包参数数量本身不受 8 个限制（前 8 个走寄存器，超出经调用者栈传递）。
 - 实现限制（编译器稳定边界）：源码语法嵌套深度上限 256、语义递归深度上限 512、import 嵌套深度上限 256、泛型/helper 实例化总量上限 8192、实例化类型深度上限 32（递归多态递归在编译期报错）；超限给出带位置诊断而非崩溃。超长源码行与超长 token 的诊断消息做有界截断。
 
@@ -932,10 +1027,10 @@ impl<T: Show> Show for Box<T> {
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、关联类型与泛型 trait 方法（ARM64 后端；`type Item;`/`type Item: Show;` 关联类型声明、impl `type Item = ...;` 绑定、`Self::Item`/`T::Item`/`<T as Trait>::Item`/嵌套投影、具体基类型归一化与统一、默认方法、方法级泛型参数与推断/单态化、dyn 对象安全诊断、LSP hover/definition 支持；x64 明确不支持诊断）、迭代器协议（ARM64 后端；`Iterator<T>` 内建惰性状态机、`Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()`、`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`/`rev` 适配器、`next`/`collect`/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth` 消费操作、`for x in it` 与快照值语义、`IterPair`/`Indexed` 内建结构体、LSP 方法 hover；x64 明确不支持诊断）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、x86-64 Linux 后端（阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF64、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法全部接入；语料 166/166 金标一致）与 x86-64 Windows W0（PE64 生成 + Win64 运行时 write/exit/alloc/entry + PE 元数据；共享 JSON 运行时与 Box/dyn/范围/结构体模式代码生成可用；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过；W1–W5 待做）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、关联类型与泛型 trait 方法（ARM64 后端；`type Item;`/`type Item: Show;` 关联类型声明、impl `type Item = ...;` 绑定、`Self::Item`/`T::Item`/`<T as Trait>::Item`/嵌套投影、具体基类型归一化与统一、默认方法、方法级泛型参数与推断/单态化、dyn 对象安全诊断、LSP hover/definition 支持；x64 明确不支持诊断）、迭代器协议（ARM64 后端；`Iterator<T>` 内建惰性状态机、`Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()`、`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`/`rev` 适配器、`next`/`collect`/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth` 消费操作、`for x in it` 与快照值语义、`IterPair`/`Indexed` 内建结构体、LSP 方法 hover；x64 明确不支持诊断）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、x86-64 Linux 后端（阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF64、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法全部接入；语料 166/166 金标一致）、同步原语 Mutex/RwLock/Condvar/Once（ARM64；futex/原子原语、guard 句柄、with、Condvar 等待/通知、Once 初始化；x64 明确不支持）与 x86-64 Windows W0（PE64 生成 + Win64 运行时 write/exit/alloc/entry + PE 元数据；共享 JSON 运行时与 Box/dyn/范围/结构体模式代码生成可用；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过；W1–W5 待做）。仍需后续版本：
 
 - 类型系统/语言：泛型 trait 参数（`trait T<X>`）、关联类型默认值与 `where`/关联类型等式约束、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。
-- 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。
+- 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。同步原语后续：锁 poisoning、条件变量定时等待、原子类型/内存序/屏障、锁公平性/写者优先、`RwLock` 升级/降级、`Mutex` 可重入或编译期借用检查（RAII 守卫）、x86-64/Windows 实现；当前无 Drop，守卫需显式 `unlock()` 或 `Mutex.with`。
 - 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
 - 平台：x86-64 Linux 原生后端语言面已完成（166/166 语料匹配）；待真实 x86-64 裸机验证记录（WSL2 已验）；x86-64 Windows 补齐 W1–W5（IO/线程/网络/FFI/test 模式/Winsock/User32+GDI32+WinMM 图形音频，真实 Windows 上 W0 已验）。
 - 自举。

@@ -1,0 +1,15 @@
+guard_copy=Pair { a: 10, b: 2 }
+alias=Pair { a: 10, b: 2 }
+with_array=[1, 2, 3] returned=[1, 2, 3]
+boxed=6 mi=6
+holder=8
+array=11 2
+map=7
+generic=5 11 22
+cell=x z
+generic_float=1.75
+unit=()
+dyn=e:1
+dyn_after=e:2 2
+dyn_fmt=<unprintable>
+workers=4

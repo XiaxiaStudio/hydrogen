@@ -11,6 +11,8 @@ static TypePtr primSingleton(TypeKind kind) {
     static TypePtr rangeT = [] { auto t = std::make_shared<Type>(); t->kind = TypeKind::Range; return t; }();
     static TypePtr joinT = [] { auto t = std::make_shared<Type>(); t->kind = TypeKind::JoinHandle; return t; }();
     static TypePtr jsonT = [] { auto t = std::make_shared<Type>(); t->kind = TypeKind::Json; return t; }();
+    static TypePtr condvarT = [] { auto t = std::make_shared<Type>(); t->kind = TypeKind::Condvar; return t; }();
+    static TypePtr onceT = [] { auto t = std::make_shared<Type>(); t->kind = TypeKind::Once; return t; }();
     switch (kind) {
         case TypeKind::Int: return intT;
         case TypeKind::Float: return floatT;
@@ -21,6 +23,8 @@ static TypePtr primSingleton(TypeKind kind) {
         case TypeKind::Range: return rangeT;
         case TypeKind::JoinHandle: return joinT;
         case TypeKind::Json: return jsonT;
+        case TypeKind::Condvar: return condvarT;
+        case TypeKind::Once: return onceT;
         default: break;
     }
     auto t = std::make_shared<Type>();
@@ -103,6 +107,44 @@ TypePtr makeChannelType(const TypePtr& elem) {
 
 TypePtr makeJoinHandleType() { return primSingleton(TypeKind::JoinHandle); }
 
+TypePtr makeMutexType(const TypePtr& elem) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::Mutex;
+    t->args = {elem};
+    return t;
+}
+
+TypePtr makeMutexGuardType(const TypePtr& elem) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::MutexGuard;
+    t->args = {elem};
+    return t;
+}
+
+TypePtr makeRwLockType(const TypePtr& elem) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::RwLock;
+    t->args = {elem};
+    return t;
+}
+
+TypePtr makeRwReadGuardType(const TypePtr& elem) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::RwReadGuard;
+    t->args = {elem};
+    return t;
+}
+
+TypePtr makeRwWriteGuardType(const TypePtr& elem) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::RwWriteGuard;
+    t->args = {elem};
+    return t;
+}
+
+TypePtr makeCondvarType() { return primSingleton(TypeKind::Condvar); }
+TypePtr makeOnceType() { return primSingleton(TypeKind::Once); }
+
 TypePtr makeIteratorType(const TypePtr& elem) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Iterator;
@@ -149,6 +191,9 @@ bool containsUnboundTypeVar(const TypePtr& tIn) {
     if (t->kind == TypeKind::TypeVar) return true;
     if (t->kind == TypeKind::Array || t->kind == TypeKind::Box || t->kind == TypeKind::Map ||
         t->kind == TypeKind::Channel || t->kind == TypeKind::Iterator ||
+        t->kind == TypeKind::Mutex || t->kind == TypeKind::MutexGuard ||
+        t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
+        t->kind == TypeKind::RwWriteGuard ||
         t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
         for (auto& a : t->args) if (containsUnboundTypeVar(a)) return true;
     }
@@ -166,6 +211,9 @@ bool typeHasTypeParam(const TypePtr& tIn) {
     if (t->kind == TypeKind::TypeParam) return true;
     if (t->kind == TypeKind::Array || t->kind == TypeKind::Box || t->kind == TypeKind::Map ||
         t->kind == TypeKind::Channel || t->kind == TypeKind::Iterator ||
+        t->kind == TypeKind::Mutex || t->kind == TypeKind::MutexGuard ||
+        t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
+        t->kind == TypeKind::RwWriteGuard ||
         t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
         for (auto& a : t->args) if (typeHasTypeParam(a)) return true;
     }
@@ -200,6 +248,13 @@ std::string typeToString(const TypePtr& tIn) {
         case TypeKind::Never: return "Never";
         case TypeKind::Range: return "Range";
         case TypeKind::JoinHandle: return "JoinHandle";
+        case TypeKind::Mutex: return "Mutex" + typeArgsToString(t->args);
+        case TypeKind::MutexGuard: return "MutexGuard" + typeArgsToString(t->args);
+        case TypeKind::RwLock: return "RwLock" + typeArgsToString(t->args);
+        case TypeKind::RwReadGuard: return "RwReadGuard" + typeArgsToString(t->args);
+        case TypeKind::RwWriteGuard: return "RwWriteGuard" + typeArgsToString(t->args);
+        case TypeKind::Condvar: return "Condvar";
+        case TypeKind::Once: return "Once";
         case TypeKind::Json: return "Json";
         case TypeKind::Dyn: return "dyn " + (t->tdef ? t->tdef->name : std::string("<trait>"));
         case TypeKind::Projection: {
@@ -266,6 +321,16 @@ TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, T
             return makeBoxType(substituteType(t->args[0], subst));
         case TypeKind::Channel:
             return makeChannelType(substituteType(t->args[0], subst));
+        case TypeKind::Mutex:
+            return makeMutexType(substituteType(t->args[0], subst));
+        case TypeKind::MutexGuard:
+            return makeMutexGuardType(substituteType(t->args[0], subst));
+        case TypeKind::RwLock:
+            return makeRwLockType(substituteType(t->args[0], subst));
+        case TypeKind::RwReadGuard:
+            return makeRwReadGuardType(substituteType(t->args[0], subst));
+        case TypeKind::RwWriteGuard:
+            return makeRwWriteGuardType(substituteType(t->args[0], subst));
         case TypeKind::Iterator:
             return makeIteratorType(substituteType(t->args[0], subst));
         case TypeKind::Map:

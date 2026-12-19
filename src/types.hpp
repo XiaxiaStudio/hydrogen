@@ -34,6 +34,13 @@ enum class TypeKind {
     JoinHandle,
     Json,
     Iterator,
+    Mutex,
+    MutexGuard,
+    RwLock,
+    RwReadGuard,
+    RwWriteGuard,
+    Condvar,
+    Once,
     Projection,
 };
 
@@ -85,6 +92,13 @@ TypePtr makeEnumType(EnumDecl* def, const std::vector<TypePtr>& args = {});
 TypePtr makeRangeType();
 TypePtr makeChannelType(const TypePtr& elem);
 TypePtr makeJoinHandleType();
+TypePtr makeMutexType(const TypePtr& elem);
+TypePtr makeMutexGuardType(const TypePtr& elem);
+TypePtr makeRwLockType(const TypePtr& elem);
+TypePtr makeRwReadGuardType(const TypePtr& elem);
+TypePtr makeRwWriteGuardType(const TypePtr& elem);
+TypePtr makeCondvarType();
+TypePtr makeOnceType();
 TypePtr makeIteratorType(const TypePtr& elem);
 TypePtr makeDynType(TraitDecl* trait);
 TypePtr makeProjectionType(const TypePtr& base, TraitDecl* trait,

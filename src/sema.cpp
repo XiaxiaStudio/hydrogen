@@ -64,6 +64,8 @@ static bool isReservedTypeName(const std::string& name) {
         "Int", "Float", "Bool", "String", "Unit", "Never",
         "Array", "Map", "Option", "Result", "Channel", "JoinHandle", "Json",
         "Iterator", "IterPair", "Indexed",
+        "Mutex", "MutexGuard", "RwLock", "RwReadGuard", "RwWriteGuard",
+        "Condvar", "Once",
         "Self",
     };
     return reserved.count(name) != 0;
@@ -327,7 +329,10 @@ bool Sema::isPrintableType(const TypePtr& tIn) {
     if (t->kind == TypeKind::Function || t->kind == TypeKind::Range ||
         t->kind == TypeKind::Never || t->kind == TypeKind::TypeVar ||
         t->kind == TypeKind::Channel || t->kind == TypeKind::JoinHandle ||
-        t->kind == TypeKind::Iterator) {
+        t->kind == TypeKind::Iterator || t->kind == TypeKind::Mutex ||
+        t->kind == TypeKind::MutexGuard || t->kind == TypeKind::RwLock ||
+        t->kind == TypeKind::RwReadGuard || t->kind == TypeKind::RwWriteGuard ||
+        t->kind == TypeKind::Condvar || t->kind == TypeKind::Once) {
         return false;
     }
     return true;
@@ -514,14 +519,24 @@ static TypePtr normalizeTypeCore(const TypePtr& tIn, const SemaResult& res,
         case TypeKind::Array:
         case TypeKind::Box:
         case TypeKind::Channel:
-        case TypeKind::Iterator: {
+        case TypeKind::Iterator:
+        case TypeKind::Mutex:
+        case TypeKind::MutexGuard:
+        case TypeKind::RwLock:
+        case TypeKind::RwReadGuard:
+        case TypeKind::RwWriteGuard: {
             if (t->args.empty()) return t;
             TypePtr na = normalizeTypeCore(t->args[0], res, stack, depth + 1, errOut, errLoc);
             if (na == t->args[0]) return t;
             if (t->kind == TypeKind::Array) return makeArrayType(na);
             if (t->kind == TypeKind::Box) return makeBoxType(na);
             if (t->kind == TypeKind::Channel) return makeChannelType(na);
-            return makeIteratorType(na);
+            if (t->kind == TypeKind::Iterator) return makeIteratorType(na);
+            if (t->kind == TypeKind::Mutex) return makeMutexType(na);
+            if (t->kind == TypeKind::MutexGuard) return makeMutexGuardType(na);
+            if (t->kind == TypeKind::RwLock) return makeRwLockType(na);
+            if (t->kind == TypeKind::RwReadGuard) return makeRwReadGuardType(na);
+            return makeRwWriteGuardType(na);
         }
         case TypeKind::Map: {
             if (t->args.size() != 2) return t;
@@ -1034,6 +1049,27 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
         if (!te->args.empty()) fail(te->loc, "type 'JoinHandle' takes no type arguments");
         return makeJoinHandleType();
     }
+    if (name == "Mutex" || name == "MutexGuard" || name == "RwLock" ||
+        name == "RwReadGuard" || name == "RwWriteGuard") {
+        if (te->args.size() != 1) {
+            fail(te->loc, "type '" + name + "' expects 1 type argument, got " +
+                              std::to_string(te->args.size()));
+        }
+        TypePtr inner = resolveTypeExpr(te->args[0], tparams, false);
+        if (name == "Mutex") return makeMutexType(inner);
+        if (name == "MutexGuard") return makeMutexGuardType(inner);
+        if (name == "RwLock") return makeRwLockType(inner);
+        if (name == "RwReadGuard") return makeRwReadGuardType(inner);
+        return makeRwWriteGuardType(inner);
+    }
+    if (name == "Condvar") {
+        if (!te->args.empty()) fail(te->loc, "type 'Condvar' takes no type arguments");
+        return makeCondvarType();
+    }
+    if (name == "Once") {
+        if (!te->args.empty()) fail(te->loc, "type 'Once' takes no type arguments");
+        return makeOnceType();
+    }
     if (name == "Map") {
         if (te->args.size() != 2) {
             fail(te->loc, "type 'Map' expects 2 type arguments, got " +
@@ -1143,7 +1179,16 @@ bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
             if (a->args.size() != 1 || b->args.size() != 1) return false;
             return unify(a->args[0], b->args[0]);
         case TypeKind::JoinHandle:
+        case TypeKind::Condvar:
+        case TypeKind::Once:
             return true;
+        case TypeKind::Mutex:
+        case TypeKind::MutexGuard:
+        case TypeKind::RwLock:
+        case TypeKind::RwReadGuard:
+        case TypeKind::RwWriteGuard:
+            if (a->args.size() != 1 || b->args.size() != 1) return false;
+            return unify(a->args[0], b->args[0]);
         case TypeKind::Map:
             if (a->args.size() != 2 || b->args.size() != 2) return false;
             return unify(a->args[0], b->args[0]) && unify(a->args[1], b->args[1]);
@@ -1224,6 +1269,11 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
         case TypeKind::Map:
         case TypeKind::Channel:
         case TypeKind::Iterator:
+        case TypeKind::Mutex:
+        case TypeKind::MutexGuard:
+        case TypeKind::RwLock:
+        case TypeKind::RwReadGuard:
+        case TypeKind::RwWriteGuard:
         case TypeKind::Function:
             break;
         case TypeKind::TypeParam:
@@ -1515,7 +1565,13 @@ void Sema::checkRecursiveTypes() {
         // Everything else (direct fields, enum payloads, arrays, maps,
         // Option/Result without Box, builtin IterPair/Indexed, aliases to
         // those) still counts as by-value containment and is rejected below.
-        if (t->kind == TypeKind::Box || t->kind == TypeKind::Iterator) return;
+        if (t->kind == TypeKind::Box || t->kind == TypeKind::Iterator ||
+            t->kind == TypeKind::Mutex || t->kind == TypeKind::MutexGuard ||
+            t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
+            t->kind == TypeKind::RwWriteGuard || t->kind == TypeKind::Condvar ||
+            t->kind == TypeKind::Once) {
+            return;
+        }
         if (t->kind == TypeKind::Projection) {
             collect(t->base, out);
             return;
@@ -3138,6 +3194,16 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
             if (suffix == "new") fail(e->loc, "static method 'Box::new' must be called");
             fail(e->loc, "type 'Box' has no static method '" + suffix + "'");
         }
+        if (prefix == "Mutex" || prefix == "RwLock" || prefix == "Condvar" ||
+            prefix == "Once" || prefix == "MutexGuard" || prefix == "RwReadGuard" ||
+            prefix == "RwWriteGuard") {
+            bool hasCtor = prefix == "Mutex" || prefix == "RwLock" ||
+                           prefix == "Condvar" || prefix == "Once";
+            if (hasCtor && suffix == "new") {
+                fail(e->loc, "static method '" + name + "' must be called");
+            }
+            fail(e->loc, "type '" + prefix + "' has no static method '" + suffix + "'");
+        }
         auto eit = res_.enums.find(prefix);
         if (eit != res_.enums.end()) {
             return checkEnumConstructor(e, eit->second, suffix, false, expected);
@@ -4229,6 +4295,52 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                 }
                 bool builtinBox = prefix == "Box" && !res_.structs.count("Box") &&
                                   !res_.enums.count("Box") && !alias_decls_.count("Box");
+                bool builtinSync = prefix == "Mutex" || prefix == "RwLock" ||
+                                   prefix == "Condvar" || prefix == "Once";
+                if (builtinSync) {
+                    if (suffix != "new") {
+                        fail(e->loc, "type '" + prefix + "' has no static method '" + suffix + "'");
+                    }
+                    if (prefix == "Condvar" || prefix == "Once") {
+                        if (!e->args.empty()) {
+                            fail(e->loc, prefix + "::new expects no arguments, got " +
+                                             std::to_string(e->args.size()));
+                        }
+                        callee->ref_kind = RefKind::BuiltinFunc;
+                        callee->ref_name = prefix + "::new";
+                        TypePtr rt = prefix == "Condvar" ? makeCondvarType() : makeOnceType();
+                        callee->type = makeFunctionType({}, rt);
+                        return rt;
+                    }
+                    if (e->args.size() != 1) {
+                        fail(e->loc, prefix + "::new expects 1 argument, got " +
+                                         std::to_string(e->args.size()));
+                    }
+                    TypePtr payloadExpected;
+                    if (expected) {
+                        TypePtr ex = pruneType(expected);
+                        if ((prefix == "Mutex" && ex->kind == TypeKind::Mutex) ||
+                            (prefix == "RwLock" && ex->kind == TypeKind::RwLock)) {
+                            if (ex->args.size() == 1) payloadExpected = ex->args[0];
+                        }
+                    }
+                    TypePtr at = pruneType(checkExpr(e->args[0], payloadExpected));
+                    if (at->kind == TypeKind::Never) {
+                        callee->ref_kind = RefKind::BuiltinFunc;
+                        callee->ref_name = prefix + "::new";
+                        callee->type = makeFunctionType({at}, makePrimType(TypeKind::Never));
+                        return makePrimType(TypeKind::Never);
+                    }
+                    if (containsUnboundTypeVar(at)) {
+                        fail(e->loc, "cannot infer the type of the " + prefix +
+                                         "::new payload; add a type annotation");
+                    }
+                    TypePtr rt = prefix == "Mutex" ? makeMutexType(at) : makeRwLockType(at);
+                    callee->ref_kind = RefKind::BuiltinFunc;
+                    callee->ref_name = prefix + "::new";
+                    callee->type = makeFunctionType({at}, rt);
+                    return rt;
+                }
                 if (builtinBox) {
                     if (suffix != "new") {
                         fail(e->loc, "type 'Box' has no static method '" + suffix + "'");
@@ -4486,7 +4598,10 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         rt->kind == TypeKind::Iterator || rt->kind == TypeKind::Range ||
         isOptionType(rt) || isResultType(rt) ||
         rt->kind == TypeKind::Channel || rt->kind == TypeKind::JoinHandle ||
-        rt->kind == TypeKind::Json) {
+        rt->kind == TypeKind::Json || rt->kind == TypeKind::Mutex ||
+        rt->kind == TypeKind::MutexGuard || rt->kind == TypeKind::RwLock ||
+        rt->kind == TypeKind::RwReadGuard || rt->kind == TypeKind::RwWriteGuard ||
+        rt->kind == TypeKind::Condvar || rt->kind == TypeKind::Once) {
         return checkBuiltinMethod(e, rt, name, expected);
     }
     if (rt->kind == TypeKind::String) {
@@ -5788,6 +5903,87 @@ TypePtr Sema::checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
     if (rt->kind == TypeKind::JoinHandle) {
         if (name == "join") { needArgs(0); return finish(unitT()); }
         fail(e->loc, "JoinHandle has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Mutex) {
+        TypePtr T = rt->args[0];
+        if (name == "lock") { needArgs(0); return finish(makeMutexGuardType(T)); }
+        if (name == "try_lock") { needArgs(0); return finish(opt(makeMutexGuardType(T))); }
+        if (name == "with") {
+            needArgs(1);
+            arg(0, makeFunctionType({T}, T));
+            return finish(T);
+        }
+        fail(e->loc, "Mutex has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::MutexGuard) {
+        TypePtr T = rt->args[0];
+        if (name == "get") { needArgs(0); return finish(T); }
+        if (name == "set") {
+            needArgs(1);
+            requireMutable();
+            arg(0, T);
+            return finish(unitT());
+        }
+        if (name == "unlock") { needArgs(0); return finish(unitT()); }
+        fail(e->loc, "MutexGuard has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::RwLock) {
+        TypePtr T = rt->args[0];
+        if (name == "read") { needArgs(0); return finish(makeRwReadGuardType(T)); }
+        if (name == "write") { needArgs(0); return finish(makeRwWriteGuardType(T)); }
+        if (name == "try_read") { needArgs(0); return finish(opt(makeRwReadGuardType(T))); }
+        if (name == "try_write") { needArgs(0); return finish(opt(makeRwWriteGuardType(T))); }
+        fail(e->loc, "RwLock has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::RwReadGuard) {
+        TypePtr T = rt->args[0];
+        if (name == "get") { needArgs(0); return finish(T); }
+        if (name == "unlock") { needArgs(0); return finish(unitT()); }
+        fail(e->loc, "RwReadGuard has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::RwWriteGuard) {
+        TypePtr T = rt->args[0];
+        if (name == "get") { needArgs(0); return finish(T); }
+        if (name == "set") {
+            needArgs(1);
+            requireMutable();
+            arg(0, T);
+            return finish(unitT());
+        }
+        if (name == "unlock") { needArgs(0); return finish(unitT()); }
+        fail(e->loc, "RwWriteGuard has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Condvar) {
+        if (name == "wait") {
+            needArgs(1);
+            TypePtr gt = arg(0);
+            if (gt->kind != TypeKind::MutexGuard || gt->args.size() != 1) {
+                fail(e->args[0]->loc, "Condvar.wait expects a MutexGuard, found " +
+                                          typeToString(gt));
+            }
+            return finish(makeMutexGuardType(gt->args[0]));
+        }
+        if (name == "notify_one" || name == "notify_all") {
+            needArgs(0);
+            return finish(unitT());
+        }
+        fail(e->loc, "Condvar has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Once) {
+        if (name == "call_once") {
+            needArgs(1);
+            arg(0, makeFunctionType({}, unitT()));
+            return finish(unitT());
+        }
+        if (name == "is_done") { needArgs(0); return finish(boolT()); }
+        fail(e->loc, "Once has no method '" + name + "'");
     }
 
     if (rt->kind == TypeKind::Int) {

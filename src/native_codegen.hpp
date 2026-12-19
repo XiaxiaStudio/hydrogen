@@ -424,4 +424,5 @@ private:
     void emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& recvType,
                                   const std::string& name);
     void emitJsonMethod(const ExprPtr& e, const std::string& name);
+    void emitSyncMethod(const ExprPtr& e, const TypePtr& rt, const std::string& name);
 };

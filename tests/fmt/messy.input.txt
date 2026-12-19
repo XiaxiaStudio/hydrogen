@@ -116,3 +116,28 @@ fn seq_bind(w:SeqWrap)->Int{
 let x:SeqWrap::Item=w.first().unwrap()
 x+1
 }
+fn sync_demo(){
+let m=Mutex::new(0)
+let cv=Condvar::new()
+let rw:RwLock<Array<Int>> = RwLock::new([1,2])
+var g=m.lock()
+let v=g.get()
+g.set(v+1)
+g.unlock()
+let a=m.with(|x|x*2)
+let r=rw.read()
+let b=r.get()
+r.unlock()
+var w=rw.write()
+w.set([3,4])
+w.unlock()
+let once=Once::new()
+once.call_once(||{let r2=m.with(|x|x+1)})
+cv.notify_all()
+let cv2=Condvar::new()
+let t=spawn(||{cv2.notify_one()})
+t.join()
+let r3=m.try_lock()
+if r3.is_some(){r3.unwrap().unlock()}
+println("{}",a+b.len()+m.with(|x|x))
+}
