@@ -45,6 +45,7 @@ struct X64RuntimeData {
     std::string msgInsertOob;          // "insert index out of bounds"
     std::string msgRemoveOob;          // "remove index out of bounds"
     std::string msgRepeat;             // "repeat count must be non-negative"
+    std::string msgKeyNotFound;        // "key not found"
 };
 
 // Emit the runtime helpers and their static data/globals. Emits labels:
@@ -84,6 +85,26 @@ struct X64RuntimeData {
 //       module emits software IEEE-754 FMA helpers x64_fma/x64_fmsub
 //       (192-bit exact accumulator + sticky, single round-to-nearest-even)
 //       so every FMA step matches AArch64 hardware FMA bit-for-bit.)
+//
+// Phase 3e Map additions (layout matches ARM64's native_rt_map.cpp: a 32-byte
+// header [0]=len,[8]=cap,[16]=entries,[24]=reserved and 16-byte (key,value)
+// entries; linear scan with equality/clone callbacks):
+//   h_rt_map_new(RDI=cap_hint) -> RAX=map
+//   h_rt_map_len(RDI=map) -> RAX=len
+//   h_rt_map_clear(RDI=map) -> len=0 (keeps cap/entries)
+//   h_rt_map_get(RDI=map, RSI=key, RDX=eq_fn) -> RAX=value, RDX=found(0/1)
+//   h_rt_map_contains(RDI=map, RSI=key, RDX=eq_fn) -> RAX=0/1
+//   h_rt_map_set(RDI=map, RSI=key, RDX=value, RCX=eq_fn)
+//       -> RAX=old value, RDX=replaced(0/1) (insert-or-assign semantics)
+//   h_rt_map_remove(RDI=map, RSI=key, RDX=eq_fn)
+//       -> RAX=old value, RDX=found(0/1) (last entry fills the hole)
+//   h_rt_map_keys / h_rt_map_values (RDI=map, RSI=clone_fn_or_0) -> RAX=Array
+//   h_rt_map_clone(RDI=map, RSI=eq_fn, RDX=clone_key_fn, RCX=clone_val_fn)
+//       -> RAX=new deep-copied map (eq_fn accepted for ABI symmetry, unused)
+// Callbacks follow the H x64 calling convention: eq_fn(RDI=stored key,
+// RSI=query key) -> RAX != 0 when equal; clone_fn(RDI=slot) -> RAX = cloned
+// slot (0 callback = identity).  The second integer result is returned in
+// RDX (the x64 ABI has a single integer result register).
 //
 // Value aggregates (Struct/Enum/Array of aggregates) additionally use
 // per-concrete-type clone/equality helpers emitted by x64_codegen (labels

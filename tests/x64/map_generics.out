@@ -1,0 +1,27 @@
+b={a: 1, b: 2} b2={a: 10, b: 2, c: 3} total=15 get={a: 10, b: 2, c: 3}
+p=Pair { a: {x: 1}, b: [{y: 2}] } p2=Pair { a: {x: 9}, b: [{y: 8}] }
+two {i: 100} {i: 2}
+w_eq=true
+w3=One({i: 9}) weq=true
+ids={k: 5} {k: v} {k: 1.5} {k: [1, 2]}
+pairs={key: 7} {1.5: one} {true: [1]}
+ig={a: 1, b: 2}
+km={Key { a: 1, b: x }: 42} km2={Key { a: 1, b: x }: 42, Key { a: 2, b: y }: 43} get=Some(42) pair=Some(42)
+akm={[1, 2]: arr} get=Some(arr)
+show=Named(x, {a: 1})
+call=6
+closure_map={n: 5}
+apply={a: 30}
+am=[{i: 1}, {i: 2}, {i: 3}]
+filtered=[{i: 2}, {i: 3}]
+reduced=6
+found=Some({a: 2})
+any=true all=true
+om2=Some({o: 1, x: 2}) andthen=Some({z: 2})
+orr2=Ok({r: 1, y: 3}) orr4=Err(e!)
+tryopt=Some({v: 1, w: 2, extra: 9}) None tryres=Ok({v: 3, extra: 9}) Err(bad)
+iflet={v: 1, w: 2}
+iflet none
+whilelet i=0 m={n: 1}
+whilelet i=1 m={n: 2}
+guard_hit={g: 1}

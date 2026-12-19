@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 d：在阶段三 a/b/c 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法之上，新增泛型函数单态化、泛型 struct/enum 的实例与静态方法、trait impl 与默认方法静态分派、trait bound 泛型调用、方法级类型参数、方法接收者按值 ABI，以及经泛型/函数类型上下文到达的 `str(fn)`（`<unprintable>`）。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与剩余限制见 §13，未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回）。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与剩余限制见 §14，未发布。
 
 ## 1. 目标与约束
 
@@ -228,6 +228,40 @@
 - ARM64 回归：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **198/198**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
 - ASan/UBSan：`bash tests/run_sanitizers.sh`（sanitizer 编译器下前端扫描、native 与 x64 全部夹具）通过，x64 **102/102**、无 ASan/UBSan 报告。
 - 交叉验证局限同前：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成，未在真实 x86-64 主机本地执行。
+
+## 14. 阶段三 e 实施状态：`Map<K, V>`（0.5.0-dev）
+
+> 本节记录阶段三 e 的增量。**只改动 `src/x64_codegen.{hpp,cpp}` 与 `src/x64_runtime.{hpp,cpp}`**（以及本文件与 `tests/x64/**`）；`src/x64.*`（编码器/ELF 生成器）、ARM64 后端（`src/native_*`）、解析/语义分析与既有测试脚本均未改动。§13.3 中的 `Map` 限制由本节解除，§13.3 其余限制保持不变（`Json`/`Channel`/线程/IO/时间/网络/FFI/`test` 模式）。
+
+### 14.1 运行时（`src/x64_runtime.*`）
+
+- 新增标签（语义与布局与 ARM64 `src/native_rt_map.cpp` 一致）：`h_rt_map_new`、`h_rt_map_len`、`h_rt_map_clear`、`h_rt_map_get`、`h_rt_map_contains`、`h_rt_map_set`、`h_rt_map_remove`、`h_rt_map_keys`、`h_rt_map_values`、`h_rt_map_clone`，以及内部 `h_rt_map__eq`/`h_rt_map__find`/`h_rt_map__reserve`/`h_rt_map__push_entry`。
+- 布局：32 字节 header `[0]=len, [8]=cap, [16]=entries, [24]=reserved`；entry 为 16 字节 `(key, value)`；线性扫描 + 相等回调 `eq_fn(RDI=stored_key, RSI=query_key) -> RAX != 0`；容量按 `0 -> 4 -> 8 -> 16 ...` 翻倍，新缓冲由 `h_rt_alloc` 分配并复制活动 entry（旧缓冲不回收；`cap*16` 溢出/超限前以 `panic: out of memory` 退出）；`clone_fn(RDI=slot) -> RAX=cloned`（0 表示按位复制）。
+- x64 单整数返回值约定下第二个结果放 `RDX`：`get`/`remove` 返回 `RAX=value, RDX=found`；`set` 返回 `RAX=old_value, RDX=replaced`。`keys`/`values` 返回按当前存储顺序填充的新 Array（`clone_fn != 0` 时逐项克隆）；`clone` 保留顺序并用每类型克隆回调深拷贝 key/value（`eq` 参数仅为与 ARM64 ABI 对齐，未使用）。全部 helper 遵守 §3：保留 RBX/RBP/R12–R15，调用回调/运行时前 RSP 16 字节对齐，跨回调状态保存在自身栈帧。
+- 新增 panic 文案 `key not found`（`X64RuntimeData::msgKeyNotFound`）。
+
+### 14.2 语言覆盖（`src/x64_codegen.*`）
+
+- **字面量与索引**：`Map { k: v, ... }`（重复键保留首次存储的 key 槽与顺序、只替换 value；空 `Map {}` 需类型标注）；`m[k]` 读（缺失 key 运行期 `panic: key not found`，exit 101）；`m[k] = v`；复合赋值 `+= -= *= /= %= &= |= ^= <<= >>=`（与 ARM64 相同求值顺序：map → key → 读旧值（缺失先 panic）→ 右侧表达式；Int/Float/String/Bool 规则与普通变量一致）；`len(m)` 内建。
+- **内建方法**（sema 的完整集合）：`len`、`is_empty`、`insert`（set 语义：已存在 key 只替换值）、`get`（返回 `Option<V>`，Some 负载对聚合深克隆）、`contains_key`、`remove`（返回 `Option<V>`，被移除值所有权移入 Some，不再克隆；其余 entry 顺序按“末项填洞”改变）、`clear`（len=0，保留容量与 entry 缓冲）、`keys`、`values`（新数组，按当前存储顺序；聚合值/聚合 key 逐项深克隆）。
+- **key 类型**：`String`/`Int`/`Bool`/`Float`（Float 使用有序相等：`-0.0 == 0.0`、`NaN` 永不命中，`-0.0` 作为存储 key 时格式化保留 `-0`）；泛型实例化可达成的聚合 key（struct/enum/Array/Map）按结构相等与深克隆工作，与 ARM64 一致。
+- **value 类型**：任意 x64 值类型——Int/Float/Bool/String/Unit、struct、enum、Option/Result、Array、嵌套 Map、函数值/闭包；`str`/`println`/`eprintln`/`format`/动态格式串格式化 `{k: v, ...}`（当前存储顺序、递归格式化，函数值输出 `<unprintable>`，与 ARM64 一致）；`==`/`!=` 为顺序无关结构相等（长度相等 + 每个 key 在对方中存在且值相等）。
+- **值语义**：`let`/赋值/实参/返回值/结构体字段/枚举负载/数组元素/`filled_array`/闭包捕获等拥有位置深克隆 Map（独立 entry 缓冲、聚合值递归克隆）；`get` 的 Some 负载克隆、`remove` 所有权转移；`const` Map 按需惰性初始化且读取后在使用位置克隆；`m[k]` 读返回只读视图，后续拥有位置克隆。Map 的相等/克隆/字符串化辅助按具体类型生成（`h_eq_T*`/`h_clone_T*`/`h_str_T*`，键含嵌套类型），与既有泛型/闭包/trait 辅助共用同一命名空间和队列。
+- **组合场景**：Map 作为函数参数/返回值、泛型函数/方法与泛型 struct/enum 的类型实参或字段、trait 方法/关联函数、闭包参数/返回值/捕获、`Option`/`Result` 负载（`?`、`if let`/`while let`、`match` 与 guard、`map`/`and_then`/`map_err`）、Array 高阶方法（`map`/`filter`/`reduce`/`find`/`any`/`all`）、`const` 初始化（含数组值）全部工作。经 `map[key].push/insert/pop/clear/reverse/sort` 修改 Map 中的数组时，`push`/`insert` 的数组增长结果按 `h_rt_map_set` 写回（缺失 key panic `key not found`），其余原地修改；`map[key].field = ...` 与 `map[key].arr.push(...)` 等链式位置同样工作。Map 作为 `for` 迭代对象由 sema 拒绝（与 ARM64 相同）。
+
+### 14.3 仍不支持（清晰 `x64 backend: ...`，exit 1 且不写半成品）
+
+- `Json`、`Channel`/线程/`JoinHandle`、IO/文件/时间/进程/网络/TCP、FFI/`extern "C"`、`test` 模式；其余同 §10.3/§11.3/§12.3/§13.3。Map 本身已无专属负例：`tests/x64/unsupported/` 保留 6 个真负例（`channel`、`extern`、`io`、`json_value`、`polymorphic_recursion`、`thread_handle`）；`generic_map` 与 `map` 已转为正向夹具。
+
+### 14.4 验证
+
+- `make -j4`：成功，`-Wall -Wextra` 无警告。
+- `python3 tests/x64/run_x64_tests.py`：**130 passed, 0 failed**（107 个正向/panic 夹具 + 6 个不支持负例 + 17 项 CLI/ELF 检查）。阶段三 e 将 `map`、`generic_map` 两个负例转为正向（期望输出取自 ARM64 后端）；新增正向夹具 `map_methods`、`map_value_semantics`、`map_generics`，新增 panic 夹具 `panic_map_missing_key`、`panic_map_assign_missing`、`panic_map_push_missing`、`panic_map_field_missing`（`.out`/`.err`/`.exit` 均由 ARM64 `./build/hydrogen build` + 直接运行生成并逐字节核对）。
+- 全量语言用例审计（`python3 tests/x64_corpus_audit.py`，143 个 `.hy`）：**118 个编译成功且 118/118 与 golden stdout/exit/stderr 一致**；25 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**。阶段三 d 基线为 105 个 golden 一致 / 38 个不支持；本阶段解锁 13 个 Map 用例：`tests/run/basic`、`bool_array_edges`、`bool_array_full`、`closures_loops`、`collections`、`control`、`infer_literals`、`many_params`、`map_fn`、`map_struct`、`misc`，以及 `tests/native_probes/map_value_semantics`、`nested_value_semantics`。剩余 25 个全部因 Json/Channel/线程/IO/时间/FFI 保持清晰 NativeUnsupported。
+- ARM64 回归：`python3 tests/run_tests.py` **340 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **215/215**（报告仅时间戳/哈希/耗时变化，已恢复以免无意义 churn）；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）；`python3 tests/x64_large_frame_diff.py` **cases=20 failures=0**。
+- 语义差分（未提交的临时程序：ARM64 `./build/hydrogen build` + 直接运行 vs x64 build + `qemu-x86_64-static`，逐字节比较 stdout/stderr/exit code）：覆盖 Map 字面量/重复键/顺序、索引读写/复合求值顺序（含 key/value/map 表达式的副作用顺序）、全部内建方法、String/Int/Bool/Float 与聚合 key（含 `-0.0`/NaN 及聚合 key 深克隆）、聚合/嵌套/函数值/闭包值、Map 在 struct/enum/Option/Result/Array、`const`、参数/返回/泛型、泛型 struct/enum/trait/方法、`?`/`if let`/`while let`/match guard、闭包捕获/HOF、经 map index 的数组 `push`/`insert`/`pop`/`clear`/`reverse`/`sort` 与增长写回、大表（300 项）增长/删除/重插、动态格式串与 `eprintln`、以及 panic 路径（缺失 key 读、缺失 key 复合赋值、缺失 key 的数组 `push`/`insert`、缺失 key 的字段赋值、`get`/`remove` 的 None `unwrap`）等，stdout/stderr/exit code 全部一致。
+- ASan/UBSan：`bash tests/run_sanitizers.sh` 通过（sanitizer 编译器下前端扫描、native 后端构建扫描、native 程序管线扫描与 x64 全部夹具），x64 **130/130**，无 ASan/UBSan 报告。
+- 交叉验证局限同前：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成；本环境无真实 x86-64 主机，未实机运行。
 
 ## 12. 阶段三 c 实施状态：闭包/函数值与高阶方法（0.5.0-dev）
 
