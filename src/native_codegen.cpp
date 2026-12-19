@@ -718,8 +718,13 @@ void NativeCodegen::ldLocal(int reg, int slot) {
     if (off <= 256) {
         asm_.ldur(reg, X29, -off);
     } else {
-        asm_.subi(X16, X29, static_cast<uint32_t>(off));
-        asm_.ldr(reg, X16, 0);
+        // Compute the address in the destination register itself. The old
+        // code used X16 as an address scratch, which silently clobbered a
+        // live value held in X16 by callers (e.g. the LHS of a fast integer
+        // arithmetic op/comparison when both operands were stack locals
+        // beyond the 256-byte LDUR range).
+        asm_.subi(reg, X29, static_cast<uint32_t>(off));
+        asm_.ldr(reg, reg, 0);
     }
 }
 

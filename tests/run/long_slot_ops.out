@@ -1,0 +1,3 @@
+arith=10 4 21 2 1 3 7 4
+cmp=false false false true true true
+checks=4 i=6 tail=118

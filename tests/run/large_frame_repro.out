@@ -1,0 +1,10 @@
+sum=6
+acc=8
+lens=6
+fsum_ok=true
+names=RGB
+one 1 2
+two 2 3
+total=10 nested0=2
+grid=30
+shadow=33
