@@ -34,7 +34,7 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **x86-64 Linux 阶段三 b MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；值聚合按具体类型深克隆/相等；guard 匹配后求值/false 落入下一分支；or-pattern 左到右短路；数组/字符串 for 与索引边界检查；动态格式串 panic 与 ARM64 一致；NaN min/max 与 ARM64 golden 一致；- **x86-64 Linux 阶段三 b MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；值聚合按具体类型深克隆/相等；guard 匹配后求值/false 落入下一分支；or-pattern 左到右短路；数组/字符串 for 与索引边界检查；动态格式串 panic 与 ARM64 一致；NaN min/max 与 ARM64 golden 一致；Float 格式化/位精确数学（软件 FMA）与 ARM64 逐位一致；String/Array 方法边界与 panic 一致；`tests/x64/run_x64_tests.py` **102 项通过**；跨目标审计（`tests/x64_corpus_audit.py`）137 用例 **65 金标一致 / 72 明确不支持 / 0 崩溃超时**。
 - **无共享可变状态**：值语义与按值捕获减少数据竞争面；`spawn` 是唯一创建线程的方式。
 - **match guard/or-pattern**：带 guard 分支不计入穷尽性；模式矩阵步数预算 500,000（超限诊断而非指数挂起）；or-pattern 暂禁变量绑定以防绑定不一致；Parser/Sema 深度保护覆盖新模式递归。
-- **Array<Bool> 位打包（0.5.0-dev）**：`[len, cap, 64-bit words...]`（LSB-first），容量上限 2^48 并对增长/越界/负容量/尾部位清零做检查；`rt_barr_test` 覆盖 0..130 与 63/64/65 边界、panic 消息与 ASan/UBSan，`bool_array_edges` 覆盖切片/反转/克隆/Map 值转换等；sieve 176.42→107.21ms（配对 1.65x）、RSS 9.7→5.9MB（正式 3-run 基准 113.12ms）。
+- **Array<Bool> 位打包（0.5.0-dev）**：`[len, cap, 64-bit words...]`（LSB-first），容量上限 2^48 并对增长/越界/负容量/尾部位清零做检查；`rt_barr_test` 覆盖 0..130 与 63/64/65 边界、panic 消息与 ASan/UBSan，`bool_array_edges` 覆盖切片/反转/克隆/Map 值转换等；sieve 176.42→79.32ms（位打包 → 常量存储特化 → 表达式内块寄存器提升；配对 107.48→78.76ms）、RSS 9.7→5.9MB。
 
 ## 4. 已验证结果（0.5.0-dev 当前提交）
 

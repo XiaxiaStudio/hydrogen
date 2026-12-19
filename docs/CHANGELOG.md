@@ -22,7 +22,7 @@
 - **Array<Bool> 位打包（1 bit/元素）**：由字节紧凑（1B/元素）升级为 `[len, cap, 64-bit words...]` 位布局（LSB-first；容量上限 2^48，增长/清零/越界/panic 检查）；普通 `Array<T>` 布局不变；`h_rt_barr_*` 与 `native_codegen` 的加载/存储/克隆/相等/切片/插入/删除/反转/遍历/打印/Map 转换全部 bit-aware；`rt_barr_test` 28,428 字节追踪与 ASan/UBSan 通过，`bool_array_edges` 增加 0..130/64 边界/尾部位/Map 值/切片/反转/插入删除等 132 行输出断言；sieve 同机配对实测 **176.42→107.21ms（1.65x）**、RSS **9.7→5.9MB**（正式 3-run 基准 113.12ms，随机器负载波动）；原字节布局曾把 sieve 从 ~388ms 降到 ~180ms、RSS 78→10MB
 - **运行时字级优化**：`h_rt_realloc`/字符串 concat/eq/cmp 与数组克隆/slice 改为字级复制（32B 展开+8B+尾部）；`h_rt_arr_sort_int` 改为小数组插入排序 + 6×11-bit LSD 基数排序（临时缓冲 mmap/munmap）；`h_rt_arr_push` 容量足够快路径；`h_rt_alloc` 自旋锁快路径；sort 约 613→**约 104ms**（高于 C++ `std::sort` 参考）；新增 `rt_sort_test`/`rt_word_test` 自测
 - **代码生成优化**：while 循环倒置、计数求和 while 闭式归约（模 2^64 精确、INT64_MAX 回退通用循环）、递归基例 shrink-wrap（fib 约 90.7→**约 52ms**）、范围 for 直接寄存器迭代、frame slot 溢出替代动态 push/pop、`ldrReg/strReg` 数组寻址、条件分支融合泛化、死结果消除、Array/Map 局部变量寄存器提升（带预算）
-- **官方基准（0.5.0-dev，native-only，位打包后，3 次中位数，`benchmarks/RESULTS.md`）**：`fib` 53.89ms、`loop_sum` 0.22ms（闭式）、`sieve` 113.12ms、`sort` 118.51ms；相对手写 C++ `-O3` 参考：sort 快 1.58x、loop_sum 快 5.65x、sieve 慢约 1.61x、fib 慢约 1.79x；对 Go 本轮 4 项均不慢（loop_sum 166.82x、sort 2.09x、sieve 1.90x、fib 1.05x 接近持平，短基准受共享机器负载/频率波动影响）；对 Java 全部更快（最低 1.63x）；编译约 3.6–4.0ms、ELF 约 69KB。配对基准：sieve 176.42→107.21ms（1.65x），RSS 9.7→5.9MB。详见 `benchmarks/RESULTS.md` 与 `docs/STABILITY.md`
+- **官方基准（0.5.0-dev，native-only，Bool 常量存储特化 + 表达式内块寄存器提升后，3 次中位数，`benchmarks/RESULTS.md`）**：`fib` 51.86ms、`loop_sum` 0.16ms（闭式）、`sieve` 79.32ms、`sort` 103.00ms；相对手写 C++ `-O3` 参考：sort 快 1.78x、loop_sum 快 5.72x、sieve 慢约 1.15x（0.87x）、fib 慢约 1.73x（0.58x）；对 Go：fib 1.09x、sieve 2.16x、sort 2.40x、loop_sum 217.77x 均更快；对 Java 全部更快（最低 1.58x）；编译约 3.5–3.9ms、ELF 约 69KB。配对基准：sieve 107.48→78.76ms（Bool 常量存储 107→87ms + 寄存器提升 87→79ms），位打包配对 176.42→107.21ms。详见 `benchmarks/RESULTS.md` 与 `docs/STABILITY.md`
 
 ### Added — >8 参数支持（原生后端）
 
@@ -103,6 +103,12 @@
 - **修复**：长偏移加载改为在目标寄存器自身计算地址（`subi reg, X29, off; ldr reg, [reg]`），不触及其他寄存器；保留短偏移 `ldur`
 - **回归**：新增 `tests/run/long_slot_ops`（显式覆盖 + - * / % & | ^ 与比较/条件/while）和 `tests/run/large_frame_repro`（原始混合大函数）；修复前必现错误，修复后与 x64 golden 逐字节一致；全量 320 tests/198 golden 通过
 - **验证/计数**：`run_tests.py` **320 passed, 0 failed**；冻结 golden 审计 **198/198**（run 74 + probe 48 + native 15 + compile_fail 57 + probe_compile_fail 4）；x64 专项 **102/102**；跨目标审计 **137 用例：65 金标一致 / 72 明确不支持 / 0 崩溃**；
+
+### Perf — Bool 常量存储特化与表达式内块寄存器提升（ARM64）
+
+- **Bool 数组常量存储特化**：`arr[i] = true/false`（字面量）走专用 `emitStoreBoolConst`：一次计算 word 选择器并保留在 X16，true 用单条 `orr`、false 用 `mvn+and`，省去通用路径的 `cmp/csel` 规范化与重复索引计算；sieve 标记内循环每轮少 4–5 条指令。配对实测 sieve 107.48→87.06ms。
+- **表达式内块局部变量纳入寄存器提升计划**：`countScalarLocals`/`countPointerLocals` 仅遍历语句块，遗漏 if/else、match 分支、块表达式里声明的局部变量（这些变量仍会被 `declareLocal` 提升），导致按函数统计的寄存器计划低估、按声明顺序靠后的局部变量（如 count_primes 的 range-for 迭代变量 i）拿不到寄存器而留在栈槽。新增 `walkExprBlocks` 递归遍历表达式中的块，修正计数；配对 sieve 87.06→78.76ms（`i` 提升到 X24，循环计数每轮省去多次栈访问），sort 118.51→103.00ms。
+- 回归：320 tests/198 golden/44 stability/x64 102 全部通过；`tests/run_{tests,native_diff}.py` 与 fmt 通过；配对基准在同机交替运行 7 次中位数（共享机器）。
 
 ### Stability — 编译器抗崩溃加固
 

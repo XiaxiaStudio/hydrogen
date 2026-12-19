@@ -62,7 +62,7 @@ cd myapp
 - **网络/FFI**：TCP DNS 解析（`/etc/hosts`、`/etc/resolv.conf`、UDP A/AAAA、TCP 回退/重试）与 IPv6 客户端连接；FFI 阶段二（头文件原型解析/ABI 推断/兼容性校验、`[ffi.abi]`、DSO `.dynsym` 符号校验、SONAME/`DT_RUNPATH`）
 - **工具链**：LSP completion/documentSymbol/prepareRename/rename（作用域内局部变量/参数）
 - **>8 参数**：原生后端支持任意数量 H 函数/方法/闭包/lambda 参数（前 8 个走寄存器，超出部分经调用者栈槽传递；保持 <=8 参数 ABI 不变）；C FFI >8 参数仍受限
-- **性能**：Array<Bool> 位打包（1 bit/元素；sieve 约 176→约 113ms、RSS 约 9.7→5.9MB，较字节紧凑布局 1.65x）、运行时字级复制、6×11-bit 基数排序（Int sort 约 613→约 118ms）、push/alloc 快路径、闭式计数求和循环、递归基例 shrink-wrap、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 局部变量寄存器提升
+- **性能**：Array<Bool> 位打包（1 bit/元素）+ Bool 数组常量存储特化（sieve 约 176→约 79ms，RSS 约 9.7→5.9MB）、表达式内块局部变量纳入寄存器提升、运行时字级复制、6×11-bit 基数排序（Int sort 约 613→约 103ms）、push/alloc 快路径、闭式计数求和循环、递归基例 shrink-wrap、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 局部变量寄存器提升
 - **测试与验证**：320 项端到端测试全过；`tests/native_diff.py` 冻结 golden 回归审计 **198/198**；`tests/x64/run_x64_tests.py` **102/102**；`tests/x64_corpus_audit.py` 137 用例 **65 金标一致 / 72 明确不支持 / 0 失败**；`tests/tools/x64_math_test.cpp` 默认 10,873 例（累计 111,188 例）与 ARM64 逐位一致；`tests/x64_large_frame_diff.py` 20 例 ARM64 vs x64 0 差异；sanitizer/fuzz/模块自测通过；基准脚本 native-only 口径
 - **ARM64 大帧长偏移误编译修复**：`ldLocal` 在栈槽偏移 >256 字节时用 X16 计算地址，覆盖了调用方仍在 X16 中的 LHS（大函数中 `a*b`/比较产生栈地址垃圾）；现改为在目标寄存器自身计算地址，新增 `long_slot_ops` 与 `large_frame_repro` 回归（修复前必现错误、修复后与 x64 输出一致）
 - **稳定性加固**：语法嵌套深度限制（256）、语义深度限制（512）、import 深度限制（256），超限给出带位置诊断而非栈溢出崩溃；超长源码行/超长 token（数字/标识符）诊断截断到有界长度；新增 `tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节/UTF-8、深 import 链、深层合法 build、并发/JSON/panic 压力、递归多态实例化）、`expr_depth_too_deep` 编译失败回归测试与 LSP/格式化器鲁棒性用例
@@ -85,42 +85,42 @@ cd myapp
 
 基准环境：ARM64 Linux（Raspberry Pi / Cortex-A76 类，4 核，16 KB 页内核），g++ 14.2，Go 1.27.5，OpenJDK 21.0.13（Corretto），Python 3.13，Node.js 26；3 次全新进程运行的中位数，输出经跨语言校验一致（`benchmarks/run_bench.py`，结果写入 [benchmarks/RESULTS.md](benchmarks/RESULTS.md) 与 `latest_results.json`）。共享机器负载会造成短基准波动，相对结论以同一轮同机数据为准。
 
-### 3.1 当前基准（0.5.0-dev，唯一原生后端；Array<Bool> 位打包后）
+### 3.1 当前基准（0.5.0-dev，唯一原生后端；Bool 常量存储特化与表达式内块寄存器提升后）
 
 | benchmark | H (ms) | 手写 C++ 参考 (ms) | Go (ms) | Java (ms) | Python (ms) | Node.js (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| fib(35) | 53.89 | 30.04 | 56.81 | 87.86 | 2096.80 | 210.59 |
-| loop_sum(5e7) | 0.22 | 1.22 | 35.99 | 72.60 | 7584.86 | 465.72 |
-| sieve(1e7) | 113.12 | 70.46 | 214.75 | 262.91 | 281.85 | 267.46 |
-| sort(2e6) | 118.51 | 187.29 | 247.54 | 371.10 | 3112.36 | 2920.17 |
+| fib(35) | 51.86 | 29.92 | 56.74 | 82.17 | 2098.55 | 210.65 |
+| loop_sum(5e7) | 0.16 | 0.94 | 35.84 | 71.58 | 7568.06 | 467.19 |
+| sieve(1e7) | 79.32 | 68.76 | 171.35 | 237.96 | 311.29 | 220.23 |
+| sort(2e6) | 103.00 | 183.16 | 247.27 | 332.97 | 3066.91 | 2665.30 |
 
 时间比 `X/H`（X 时间 / H 时间；**>1 表示 H 更快**）：
 
 | benchmark | C++/H | Go/H | Java/H | Python/H | Node.js/H |
 |---|---:|---:|---:|---:|---:|
-| fib | 0.56x | 1.05x | 1.63x | 38.91x | 3.91x |
-| loop_sum | 5.65x | 166.82x | 336.53x | 35160.51x | 2158.91x |
-| sieve | 0.62x | 1.90x | 2.32x | 2.49x | 2.36x |
-| sort | 1.58x | 2.09x | 3.13x | 26.26x | 24.64x |
+| fib | 0.58x | 1.09x | 1.58x | 40.47x | 4.06x |
+| loop_sum | 5.72x | 217.77x | 434.97x | 45986.60x | 2838.84x |
+| sieve | 0.87x | 2.16x | 3.00x | 3.92x | 2.78x |
+| sort | 1.78x | 2.40x | 3.23x | 29.78x | 25.88x |
 
 构建开销（H 原生后端；编译只写 ELF，不调用外部工具链）：
 
 | benchmark | 编译 (ms) | ELF (KB) |
 |---|---:|---:|
-| fib | 4.0 | 68.9 |
-| loop_sum | 3.9 | 68.9 |
+| fib | 3.9 | 68.9 |
+| loop_sum | 3.5 | 68.9 |
 | sieve | 3.8 | 68.9 |
-| sort | 3.6 | 69.0 |
+| sort | 3.9 | 69.0 |
 
 ### 3.2 如何理解这些数字（诚实说明）
 
 - H **只有自研原生后端**；表中 C++ 列是手写 C++ 参考程序经 `g++ -O3` 编译的结果，仅用于对照，不是 H 生成的代码。
-- 对 C++：`sort` 快 1.58x、`loop_sum` 快 5.65x（两者都做闭式归约），但 `fib` 慢约 1.79x（0.56x）、`sieve` 慢约 1.61x（0.62x）；整体互有胜负。Array<Bool> 位打包（1 bit/元素，替换原字节布局）把 sieve 从约 176ms 降到约 113ms（同机配对实测约 1.65x，RSS 约 9.7→5.9MB）。
-- 对 Go：本轮 4 个基准均不慢于 Go（`loop_sum` 166.82x、`sort` 2.09x、`sieve` 1.90x、`fib` 1.05x 接近持平）；其中 `fib` 与 `sieve` 受机器负载/频率波动较大，不宜解读为稳定大幅领先。
-- 对 Java：4 个基准全部更快（最低 1.63x）。短基准包含 Go 进程启动/JVM 启动时间；Go/Java 执行真实循环，而 `loop_sum` 的闭式归约仅 H/C++。
-- 对 Python/Node.js：约 2.36x–35160x，主要来自 AOT 编译与无解释/JIT 预热；`sieve` 因同样执行栅栏筛选，优势最小（约 2.4–2.5x）。
-- 0.5.0-dev 的原生优化：Array<Bool> 位打包（1 bit/元素）、运行时字级复制、Int 数组 6×11-bit LSD 基数排序、Array/Map 局部变量寄存器提升、标量寄存器提升（X19–X28）、循环倒置、计数求和 while 闭式归约、递归基例 shrink-wrap、条件/分支融合、范围 for 直接寄存器、frame-slot 溢出、>8 参数调用者栈传参。
-- 仍未做：通用边界检查消除、SSA/内联/循环优化框架、Map 哈希、字符串构建器、fib 调用/递归进一步优化；性能目标仍是接近 C++ 并在更多场景快于 Go/Java，不宣称“全面最快”。路线见 [docs/PERF_PLAN.md](docs/PERF_PLAN.md)。
+- 对 C++：`sort` 快 1.78x、`loop_sum` 快 5.72x（两者都做闭式归约），`sieve` 慢约 1.15x（0.87x，同机配对已接近 C++）、`fib` 慢约 1.73x（0.58x）；整体互有胜负。本轮新增：Bool 数组常量存储特化（`arr[i] = true/false` 走单条 and/orr 位操作）与表达式内块局部变量计入寄存器提升计划，sieve 配对从约 107–113ms 降到约 79–88ms，sort 从约 118ms 降到约 103ms。
+- 对 Go：本轮 4 个基准均快于 Go（`fib` 1.09x、`sieve` 2.16x、`sort` 2.40x、`loop_sum` 217.77x）；其中 `fib` 与 `sieve` 受共享机器负载/频率波动影响，`fib` 的领先幅度较小。
+- 对 Java：4 个基准全部更快（最低 1.58x）。短基准包含 Go 进程启动/JVM 启动时间；Go/Java 执行真实循环，而 `loop_sum` 的闭式归约仅 H/C++。
+- 对 Python/Node.js：约 2.78x–45986x，主要来自 AOT 编译与无解释/JIT 预热；`sieve` 因同样执行栅栏筛选，优势最小（约 2.8–3.9x）。
+- 0.5.0-dev 的原生优化：Array<Bool> 位打包（1 bit/元素）、Bool 数组常量存储特化、运行时字级复制、Int 数组 6×11-bit LSD 基数排序、Array/Map 局部变量寄存器提升、标量寄存器提升（X19–X28，含 if/else/match 等表达式内块声明的局部变量）、循环倒置、计数求和 while 闭式归约、递归基例 shrink-wrap、条件/分支融合、范围 for 直接寄存器、frame-slot 溢出、>8 参数调用者栈传参。
+- 仍未做：通用边界检查消除、SSA/内联/循环优化框架、Map 哈希、字符串构建器、fib 递归转迭代等调用/递归优化；性能目标是在多数场景达到或超过 Go/Java 并接近 C++，不宣称“全面最快”。路线见 [docs/PERF_PLAN.md](docs/PERF_PLAN.md)。
 - 基准方法：同一算法、同一输入、全新进程、包含启动时间；C++ 参考实现 `-O3 -DNDEBUG`；先热身一次，再取 3 次中位数；所有语言输出必须一致。
 
 ### 3.3 轻量指标（当前）
