@@ -4052,7 +4052,11 @@ bool NativeCodegen::emitFastIntArith(const ExprPtr& e, const std::string& op) {
             asm_.subi(X0, lr, static_cast<uint32_t>(-v));
             return true;
         }
-        asm_.movImm(X17, static_cast<uint64_t>(static_cast<int64_t>(op == "+" ? R.imm : -R.imm)));
+        // Large immediate (or any value outside the 12-bit addi/subi range):
+        // load the ORIGINAL RHS and apply the operator.  (Negating the RHS here
+        // and still emitting `sub` would compute lr + R.imm: a silent wrong
+        // answer for `x - 4096` etc.)
+        asm_.movImm(X17, static_cast<uint64_t>(R.imm));
         if (op == "+") asm_.add(X0, lr, X17);
         else asm_.sub(X0, lr, X17);
         return true;
@@ -4111,7 +4115,9 @@ bool NativeCodegen::emitFastIntCompoundAssign(const VarLoc* v, const ExprPtr& rh
                 asm_.subi(lr, lr, static_cast<uint32_t>(-val));
                 return true;
             }
-            asm_.movImm(X16, static_cast<uint64_t>(val));
+            // Same rule as the binary path: load the original RHS, not `val`
+            // (negating it here and then subtracting would add R.imm).
+            asm_.movImm(X16, static_cast<uint64_t>(R.imm));
             if (op == "+=") asm_.add(lr, lr, X16);
             else asm_.sub(lr, lr, X16);
             return true;
