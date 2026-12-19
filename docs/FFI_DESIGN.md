@@ -1,5 +1,7 @@
 # Hydrogen 原生后端 C/C++ FFI（动态链接）设计与原型
 
+> **0.5.0-dev 备注**：本文第 0–10 节记录 FFI 设计演进历史，其中“C++ 参考后端”相关内容仅作历史背景；该后端已在 0.5.0-dev 彻底移除，当前唯一后端为自研原生后端（ARM64）。FFI 当前实现、优先级与限制以第 11 节（及后续更新）为准。
+
 > 状态：设计草案 + 独立原型已在 ARM64 Linux 实跑验证。
 > 范围：本文件 + `tests/tools/ffi_proto/`；**不修改**生产 `src/`、`Makefile`、`tests/run_tests.py`。
 > 目标用例：`tests/run/ffi_demo.hy`（`extern "C" strlen/atoi/abs/sin/cos`，

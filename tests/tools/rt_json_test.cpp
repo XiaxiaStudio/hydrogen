@@ -77,7 +77,7 @@
 #include <vector>
 
 #include "arm64.hpp"
-#include "../../runtime/h_runtime.hpp"
+#include "../../src/hjson.hpp"
 #include "native_rt_float.hpp"
 #include "native_rt_json.hpp"
 #include "native_rt_map.hpp"

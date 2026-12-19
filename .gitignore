@@ -1,7 +1,6 @@
 build/
 .hydrogen/
 target/
-src/runtime_embedded.hpp
 benchmarks/*.bin
 examples/*_bin
 *.o

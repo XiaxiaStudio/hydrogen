@@ -49,7 +49,7 @@
 #include "arm64.hpp"
 #include "native_rt_str.hpp"
 #include "native_runtime.hpp"
-#include "../../runtime/h_runtime.hpp"
+#include "ref_ops.hpp"
 
 namespace {
 

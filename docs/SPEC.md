@@ -262,9 +262,10 @@ extern "C" fn sin(x: Float) -> Float;
 - 仅支持 `extern "C"`；声明没有函数体，以 `;` 或换行结束。
 - 参数类型支持 `Int`、`Float`、`Bool`、`String`；返回类型另可为 `Unit`；不支持泛型、结构体、枚举、指针或函数类型。
 - `String` 参数转换为 C 字符串指针（`c_str()`）；返回 `String` 时复制返回的 `const char*`（`NULL` 转为空串）。
-- 调用点需要可见的 C 头文件：通过 `--include <header>`、`hydrogen.toml` 的 `[ffi] includes` 提供；链接库通过 `--link <lib>` 或 `[ffi] libs` 提供。
-- 编译后端为每个 `extern` 函数生成 C ABI 包装：C++ 后端生成 C++ 调用包装；原生后端生成动态链接 ELF（仅含 `extern` 的程序），通过 ld.so/PLT/GOT 调用 C/C++ 库。原生后端支持 `--include`（非空校验）与 `--link`（libc/libm 默认；m/stdc++/gcc_s/pthread/dl/rt 映射；用户 `.so` 名/路径）；C ABI 返回宽度默认按内置表（如 atoi/abs 为 s32、strlen 为 u64）并可用 `--ffi-abi name=kind` 覆盖，未登记的 `Int` 返回默认按 64 位 raw。
-- 原生后端的 C FFI 通过 `extern "C"` 声明调用 C 函数或用 `extern "C"` 包装导出的 C++ 共享库（`--link stdc++ --link <libfoo.so>`）；C++ 异常不得穿越 H 帧（包装层须 catch 并返回错误码/哨兵）；H 不使用 `__libc_start_main`，不运行 atexit/C++ 静态析构/stdio flush；FFI 调用目前仅保证主线程安全。
+- 调用点需要可见的 C 头文件：通过 `--include <header>`、`hydrogen.toml` 的 `[ffi] includes` 提供；链接库通过 `--link <lib>` 或 `[ffi] libs` 提供。头文件用轻量 C 原型扫描器解析（支持嵌套引号 include、`extern "C"`、属性噪声、多行声明；跳过宏生成/模板/结构体按值等复杂构造）；`--include` 非空校验仍保留。
+- 唯一后端（原生）对每个含 `extern` 的程序生成动态链接 ELF（ld.so/PLT/GOT），无 `extern` 时保持静态自包含 ELF。`--link` 支持 `libc`/`libm` 默认及 `m/stdc++/gcc_s/pthread/dl/rt` 映射、用户 `.so` 名/路径/`-l<name>`；定位到的用户库解析 ELF64 `.dynsym` 校验被调用符号（缺失报编译错误）、读取 SONAME 写入 `DT_NEEDED`、路径库写入 `DT_RUNPATH`。
+- ABI 优先级：CLI `--ffi-abi name=kind` > `hydrogen.toml` 的 `[ffi.abi]` > 头文件可映射原型 > 内置表（`strlen` u64、`atoi/abs` s32、`sin/cos` f64 等）> 默认（`Int` raw 64、`Float` f64、`Bool` bool、`String` cstr、`Unit` void）。可映射类型：int/long/size_t/uint32_t/uint64_t/pid_t 等整数、double、bool、`char*`/`const char*`、`void`、void*/其他指针（按 H 的 `Int` 句柄）；C `float`、long double、`__int128` 及未知按值 typedef 报错/跳过并回退。原型不兼容（参数个数、Int↔非 char* 整数/指针、Float↔double、Bool↔bool、String↔char*、Unit↔void、变参前缀）报带位置的编译错误（含规范化 C 签名与头文件位置）。
+- C/C++ 互操作：C 函数直接调用；C++ 共享库用 `extern "C"` 包装导出（参数/返回用 `int64_t`/`double`/`bool`/`const char*`，对象用 `int64_t` 句柄；异常必须在包装内 catch 并转为错误码），也可直接用修饰名字面名调用；`--link stdc++ --link <libfoo.so>`。异常不得穿越 H 帧；H 不使用 `__libc_start_main`，不运行 atexit/C++ 静态析构/stdio flush；FFI 调用目前仅保证主线程安全；>8 参数、结构体/枚举按值、回调/函数指针、数据符号不跨 FFI。
 - `extern` 函数名优先于同名内建函数（例如可覆盖 `sin`）。
 
 ---
@@ -542,20 +543,23 @@ match value {
 
 ## 12. 运行时与平台
 
-- 目标平台：Linux ARM64（当前开发与测试平台）与 Linux x86-64（C++ 后端支持；原生后端目前仅 ARM64）。
-- **C++ 后端（默认）**：生成 C++20（GNU 扩展语句表达式），使用 `g++`/`$CXX` 编译；运行时是 header-only 的 `h_runtime.hpp`（约 1,700 行），构建时嵌入编译器二进制并写入构建目录；产物动态链接 libstdc++/libc；`spawn` 需要 pthread（已默认启用 `-pthread`）。
-- **原生后端（`--backend=native`，ARM64）**：编译器直接生成 AArch64 机器码与 ELF64 可执行文件，无解释器、无汇编器/链接器；无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，无 libc/libm），含 `extern` 的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。运行时由编译器发射的机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。0.4.0 起覆盖完整核心语言（含泛型/trait/闭包/结构体/枚举/match/Map/字符串与数组完整方法/浮点格式化）、并发（`spawn`/`JoinHandle`/`Channel`）、JSON、文件/环境/时间/进程、TCP（IPv4/`localhost`）与 C/C++ FFI；`hydrogen test --backend=native` 可用。尚未支持 TCP DNS/IPv6；FFI 仅主线程；`--backend=auto` 在原生后端不支持时回退 C++ 后端（0.4.0 后仅极少数限制性场景，如 >8 参数）。
-- 无 background 线程（除非用户调用 `spawn`）、无 JIT、无 tracing GC。
-- C++ 后端默认无外部运行时依赖（除 C++ 标准库和 libc）；原生后端除 Linux 系统调用外无依赖。
-- 网络/进程/JSON/时间功能在 C++ 后端由 `h_runtime.hpp` 提供；原生后端由 `native_rt_{io,json,net,string,map,math,thread,ffi}` 等纯机器码运行时模块提供（0.4.0 已对齐 `clock()` 首调用纪元、JSON 最短往返浮点、`parse_float` hex/下溢、`tcp_read(<=0)`、`read_file` 目录、`exec` ENOEXEC 与数学 NaN 传播等；剩余差异：`tcp_connect` 仅 IPv4 字面量与 `localhost`、FFI 仅主线程、bump 分配器不回收线程栈与 Channel 节点、无取消/select/超时）。
+- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 目前仅有独立编码器/ELF 基础设施（未接入 H 代码生成）；x86-64 Windows（PE64）尚未实现。
+- **唯一后端：自研原生后端（ARM64）**，默认且唯一；编译器直接生成 AArch64 机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
+- 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。覆盖完整核心语言（含 trait 默认方法）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
+- **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
+- **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
+- 无后台线程（除非用户 `spawn`）、无 JIT、无 tracing GC；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
+- 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。Channel 支持无界与有界（容量 >0）；当前无 select/取消/任务超时；FFI 仅主线程。
+- 未支持/限制：>8 个函数参数（原生后端待补齐）；FFI 的上述边界；TLS；协议/标准库高级能力见第 13 节。
 
 ---
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。0.4.0 已包含：包管理/项目模式、格式化器、基础 LSP、C/C++ FFI（原生动态 ELF + C++ 包装互操作）、线程/Channel（原生 clone/futex）、JSON、时间/进程/TCP（IPv4/localhost）、ARM64 原生后端（完整核心语言 + 运行时模块 + 并发 + test 模式）、x86-64 编码器/ELF 生成器（未接入 H 后端）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
 
-- 原生后端：TCP DNS/IPv6；FFI 阶段二/三（[ffi] abi、头文件解析/校验、数据符号与回调、`--ffi-symbol`、线程内 FFI）；性能优化（Array<Bool> 位打包、排序内联/内省排序、运行时字复制、寄存器/目标导向代码生成、内联/循环优化等，见 docs/PERF_PLAN.md）；默认后端切换与彻底移除 C++ 后端/外部语言工具链；x86-64 Linux 原生后端（`src/x64.*` 编码器/ELF 已就绪但未接入代码生成）与 x86-64 Windows 目标（PE64）；自举
-- 类型系统：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型/Box、迭代器协议
-- 工具链：调试器/DWARF、LSP 补全/重命名/文档符号、包注册表与发布、正则/TLS/加密/压缩标准库、Windows/macOS 支持
-- 语言：宏、反射、`unsafe` 块、async/await、结构化并发、channel select/超时/取消
+- 类型系统/语言：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型/Box、迭代器协议；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。
+- 原生后端：>8 参数支持；进一步性能优化（Array<Bool> 位打包、边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。
+- 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
+- 平台：x86-64 Linux 原生后端（复用 `src/x64.*`，需 x86-64 运行时与代码生成）；x86-64 Windows PE64。
+- 自举。

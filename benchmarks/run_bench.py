@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""Hydrogen benchmark harness.
+"""Hydrogen benchmark harness (native-only compiler).
 
-Builds each H benchmark with `hydrogen build --release` (C++ reference
-backend), builds the C++ reference with g++ -O3, and runs Python, Node.js,
-Go, and Java versions when their toolchains are available. Every measured run
-is a fresh process, so interpreter/JIT/startup costs are included.
-
-A separate section measures the self-contained native backend
-(`--backend=native`, direct AArch64 ELF; no C++ compiler, assembler, linker,
-or libc involved).
+Builds each H benchmark with `hydrogen build --release` (the native AArch64
+backend — the only backend; no C++/assembler/linker/libc involved), builds the
+hand-written C++ reference with g++ -O3 for comparison, and runs Python,
+Node.js, Go, and Java versions when their toolchains are available. Every
+measured run is a fresh process, so interpreter/JIT/startup costs are included.
 """
 from __future__ import annotations
 
@@ -86,16 +83,18 @@ def version_line(cmd):
 
 
 def build_h(name):
+    """Build with the native backend (default and only backend)."""
     binary = OUT_DIR / f"{name}_h"
     start = time.perf_counter()
     p = run([str(HYDROGEN), "build", str(BENCH_DIR / f"{name}.hy"), "--release", "-o", str(binary)])
     elapsed = time.perf_counter() - start
     if p.returncode != 0:
         raise RuntimeError(f"H build failed for {name}:\n{p.stdout}\n{p.stderr}")
-    return binary, elapsed
+    return binary, elapsed, binary.stat().st_size
 
 
 def build_cpp(name):
+    """Build the hand-written C++ reference (comparison baseline only)."""
     binary = OUT_DIR / f"{name}_cpp"
     cmd = ["g++", "-O3", "-DNDEBUG", "-std=gnu++20", "-fwrapv", str(BENCH_DIR / f"{name}.cpp"),
            "-o", str(binary)]
@@ -162,10 +161,12 @@ def main() -> int:
 
     results = {}
     h_compile_ms = {}
+    h_sizes_bytes = {}
     for name in BENCHMARKS:
         print(f"building {name} ...", flush=True)
-        h_bin, compile_s = build_h(name)
+        h_bin, compile_s, h_size = build_h(name)
         h_compile_ms[name] = compile_s * 1000.0
+        h_sizes_bytes[name] = h_size
         cpp_bin = build_cpp(name)
 
         ref_ms, ref_out = measure([str(cpp_bin)])
@@ -196,27 +197,6 @@ def main() -> int:
                              for lang in languages if lang != "H"}
         results[name] = row
 
-    native_times = {}
-    native_compile_ms = {}
-    native_sizes = {}
-    native_ok = True
-    native_error = ""
-    for name in BENCHMARKS:
-        binary = OUT_DIR / f"{name}_native"
-        start = time.perf_counter()
-        p = run([str(HYDROGEN), "build", str(BENCH_DIR / f"{name}.hy"),
-                 "--backend=native", "-o", str(binary)])
-        native_compile_ms[name] = (time.perf_counter() - start) * 1000.0
-        if p.returncode != 0:
-            native_ok = False
-            native_error = p.stderr.strip()
-            break
-        ms, out = measure([str(binary)])
-        if out != results[name]["output"]:
-            raise RuntimeError(f"{name}: native output {out!r} != C++ output {results[name]['output']!r}")
-        native_times[name] = ms
-        native_sizes[name] = binary.stat().st_size
-
     versions = {
         "hydrogen": version_line([str(HYDROGEN), "version"]),
         "g++": version_line(["g++", "--version"]),
@@ -226,12 +206,13 @@ def main() -> int:
         "java": version_line([JAVA, "-version"]) if JAVA else "not available",
         "platform": platform.platform(),
         "runs": RUNS,
+        "backend": "native (only backend)",
     }
 
-    # Console table
+    # Console tables
     print()
     print(f"Hydrogen benchmarks — median wall-clock ms over {RUNS} runs (fresh process each run)")
-    cols = ["benchmark"] + [f"{l} ms" for l in languages] + [f"H/{l}" for l in languages if l != "H"]
+    cols = ["benchmark"] + [f"{l} ms" for l in languages] + [f"{l}/H" for l in languages if l != "H"]
     widths = [10] + [11] * (len(languages)) + [8] * (len(languages) - 1)
     header = " ".join(f"{c:>{w}}" for c, w in zip(cols, widths))
     print(header)
@@ -249,18 +230,10 @@ def main() -> int:
             parts.append(f"{s[lang]:>7.2f}x")
         print(" ".join(parts))
     print()
-    print("H compile time (including generated C++ compilation), ms:")
+    print("Hydrogen native backend compile time and binary size:")
+    print(f"  {'benchmark':<10} {'compile ms':>11} {'ELF KB':>8}")
     for name in BENCHMARKS:
-        print(f"  {name:<10} {h_compile_ms[name]:.1f}")
-    if native_ok:
-        print()
-        print("Self-contained native backend (AArch64 ELF, no external toolchain), ms:")
-        print(f"  {'benchmark':<10} {'run ms':>9} {'H-nat/C++':>10} {'compile ms':>11} {'ELF KB':>8}")
-        for name in BENCHMARKS:
-            print(f"  {name:<10} {native_times[name]:>9.2f} {native_times[name] / results[name]['timings_ms']['C++']:>9.2f}x "
-                  f"{native_compile_ms[name]:>11.1f} {native_sizes[name] / 1024.0:>8.1f}")
-    else:
-        print(f"\nNative backend benchmark skipped: {native_error}")
+        print(f"  {name:<10} {h_compile_ms[name]:>11.1f} {h_sizes_bytes[name] / 1024.0:>8.1f}")
     print()
     print("Speedup > 1.0 means Hydrogen is faster. Outputs were verified identical across languages.")
     print(f"Versions: {versions['hydrogen']}; {versions['g++']}; Go {versions['go']}; "
@@ -268,15 +241,10 @@ def main() -> int:
 
     payload = {
         "versions": versions,
+        "backend": "native",
         "compile_ms": h_compile_ms,
+        "sizes_bytes": h_sizes_bytes,
         "benchmarks": results,
-        "native": {
-            "available": native_ok,
-            "error": native_error,
-            "times_ms": native_times,
-            "compile_ms": native_compile_ms,
-            "sizes_bytes": native_sizes,
-        },
     }
     (BENCH_DIR / "latest_results.json").write_text(json.dumps(payload, indent=2) + "\n")
 
@@ -287,7 +255,9 @@ def main() -> int:
         "# Hydrogen benchmark results",
         "",
         f"Median wall-clock time in milliseconds over {RUNS} fresh-process runs; "
-        "outputs verified identical across languages. Speedup > 1 means Hydrogen is faster.",
+        "outputs verified identical across languages. Ratio columns X/H are X-time/H-time; > 1 means Hydrogen is faster.",
+        "",
+        f"Hydrogen version/backend: `{versions['hydrogen']}` ({versions['backend']}).",
         "",
         "| " + " | ".join(md_cols) + " |",
         "|" + "|".join(md_align) + "|",
@@ -297,30 +267,26 @@ def main() -> int:
         t = row["timings_ms"]
         cells = [name] + [f"{t[l]:.2f}" for l in languages]
         lines.append("| " + " | ".join(cells) + " |")
-    lines += ["", "## Speedups (H is faster when > 1)", ""]
-    ratio_cols = ["benchmark"] + [f"H / {l}" for l in languages if l != "H"]
+    lines += ["", "## Speed ratios (X/H; > 1 means Hydrogen is faster)", ""]
+    ratio_cols = ["benchmark"] + [f"{l}/H" for l in languages if l != "H"]
     lines.append("| " + " | ".join(ratio_cols) + " |")
     lines.append("|" + "|".join(["---"] + ["---:"] * (len(languages) - 1)) + "|")
     for name in BENCHMARKS:
         s = results[name]["speedup_vs"]
         cells = [name] + [f"{s[l]:.2f}x" for l in languages if l != "H"]
         lines.append("| " + " | ".join(cells) + " |")
-    if native_ok:
-        lines += [
-            "",
-            "## Self-contained native backend",
-            "",
-            "`--backend=native` emits AArch64 machine code, ELF headers, and its own syscall-only",
-            "runtime directly (no C/C++ compiler, assembler, linker, libc, or libm).",
-            "",
-            "| benchmark | native (ms) | native / C++ | compile (ms) | ELF (KB) |",
-            "|---|---:|---:|---:|---:|",
-        ]
-        for name in BENCHMARKS:
-            lines.append(
-                f"| {name} | {native_times[name]:.2f} | "
-                f"{native_times[name] / results[name]['timings_ms']['C++']:.2f}x | "
-                f"{native_compile_ms[name]:.1f} | {native_sizes[name] / 1024.0:.1f} |")
+    lines += [
+        "",
+        "## Hydrogen native backend build cost",
+        "",
+        "The compiler emits AArch64 machine code, ELF64 headers and its own syscall-only runtime",
+        "directly: no C/C++ compiler, assembler, linker, libc or libm is involved for these programs.",
+        "",
+        "| benchmark | compile (ms) | ELF (KB) |",
+        "|---|---:|---:|",
+    ]
+    for name in BENCHMARKS:
+        lines.append(f"| {name} | {h_compile_ms[name]:.1f} | {h_sizes_bytes[name] / 1024.0:.1f} |")
     lines += [
         "",
         "## Environment",
@@ -333,28 +299,18 @@ def main() -> int:
         f"- Node.js {versions['node']}",
         f"- {versions['platform']}",
         "",
-        "## H compile times (C++ backend, including the generated C++ compile)",
-        "",
-        "| benchmark | compile ms |",
-        "|---|---:|",
-    ]
-    for name in BENCHMARKS:
-        lines.append(f"| {name} | {h_compile_ms[name]:.1f} |")
-    lines += [
-        "",
         "Notes:",
-        "- The C++ column is a hand-written C++ reference compiled with `-O3`; Hydrogen's default",
-        "  backend compiles to C++20 and therefore tracks the C++ reference closely.",
-        "- Go and Java were measured with the toolchains listed above (installed for this run).",
-        "  Short benchmarks include process/JVM startup; `loop_sum` in C++ benefits from loop",
-        "  closed-form optimization, while interpreted/JIT runtimes execute the real loop.",
-        "- The native backend is a self-contained AArch64 code generator covering the full core",
-        "  language plus threads/FFI/JSON/IO/time/TCP; 0.4.0 adds scalar-local register promotion",
-        "  (X19-X28), integer fast paths/branch fusion/call fast paths and an Int-sort fast path.",
-        "  It still lacks Array<Bool> bit-packing, SSA/inlining/loop optimizations and deeper",
-        "  runtime tuning, and is 3.0x-5.7x slower than `-O3` C++ on fib/sieve/sort (excluding",
-        "  `loop_sum`, where C++ folds the loop to a closed form; the real-loop variant is ~29 ms",
-        "  C++ vs ~42 ms native).",
+        "- Hydrogen has a single self-contained native backend (ARM64); the C++ column is a",
+        "  hand-written reference program compiled with `-O3` for comparison only, not generated by H.",
+        "- Go and Java were measured with the toolchains listed above. Short benchmarks include",
+        "  process/JVM startup; `loop_sum` is reduced to a closed form by both H and the C++ reference",
+        "  (H's closed form handles 64-bit wrap), while interpreted/JIT runtimes execute the real loop.",
+        "- 0.5.0-dev native optimization: Array<Bool> byte-compact layout, word-level runtime copies,",
+        "  LSD radix sort for Int arrays, scalar/Array/Map local register promotion, loop inversion,",
+        "  closed-form counting loops, recursive base-case shrink-wrap, branch/condition fusion.",
+        "- Remaining known gaps: no bit-packed Array<Bool>, no general bounds-check elimination or",
+        "  SSA/inlining framework yet, and a few features (e.g. >8 parameters) are still rejected by",
+        "  the native backend; see docs/PERF_PLAN.md and docs/ROADMAP.md.",
         "",
     ]
     (BENCH_DIR / "RESULTS.md").write_text("\n".join(lines))

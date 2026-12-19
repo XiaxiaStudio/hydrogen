@@ -30,7 +30,7 @@ $(BUILD_DIR):
 	mkdir -p $@
 
 clean:
-	rm -rf $(BUILD_DIR) src/runtime_embedded.hpp .hydrogen
+	rm -rf $(BUILD_DIR) .hydrogen
 
 test: $(BIN)
 	python3 tests/run_tests.py

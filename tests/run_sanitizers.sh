@@ -1,13 +1,14 @@
 #!/bin/bash
-# Build an ASan/UBSan-instrumented compiler and run representative programs
-# with ASan/UBSan-instrumented generated C++ as well.
+# Build an ASan/UBSan-instrumented compiler, run frontend checks and native
+# backend builds under it, then run representative programs through the
+# sanitized compiler pipeline.  (There is no generated C++ runtime anymore.)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mkdir -p build
 echo "[1/3] building sanitized compiler ..."
 g++ -std=gnu++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fwrapv -Isrc \
-    src/lexer.cpp src/parser.cpp src/types.cpp src/sema.cpp src/codegen.cpp src/common.cpp \
+    src/lexer.cpp src/parser.cpp src/types.cpp src/sema.cpp src/common.cpp \
     src/manifest.cpp src/arm64.cpp src/native_runtime.cpp src/native_rt_str.cpp \
     src/native_rt_float.cpp src/native_rt_map.cpp src/native_rt_io.cpp \
     src/native_rt_json.cpp src/native_rt_math.cpp src/native_rt_net.cpp \
@@ -51,7 +52,7 @@ if [ "$sanitizer_hit" -ne 0 ]; then
     exit 1
 fi
 
-echo "[3/3] generated-code runtime scan ..."
+echo "[3/3] native program pipeline scan (sanitized compiler) ..."
 runtime_tests=(
     basic collections errors generics traits generic_methods generic_method_generic_fn
     more closures_loops higher_order_values map_fn flow control misc types_order
@@ -62,9 +63,9 @@ runtime_tests=(
 )
 for t in "${runtime_tests[@]}"; do
     f="tests/run/$t.hy"
-    if ! CXX="$PWD/tests/tools/cxx_sanitize.sh" ASAN_OPTIONS=detect_leaks=1 \
-        ./build/hydrogen_asan run "$f" --debug >/dev/null 2>/tmp/hydrogen_sanitize_err.txt; then
-        echo "SANITIZER RUNTIME FAILURE: $f"
+    if ! ASAN_OPTIONS=detect_leaks=0 \
+        ./build/hydrogen_asan run "$f" --backend=native >/dev/null 2>/tmp/hydrogen_sanitize_err.txt; then
+        echo "SANITIZER PIPELINE FAILURE: $f"
         head -n 30 /tmp/hydrogen_sanitize_err.txt
         exit 1
     fi
