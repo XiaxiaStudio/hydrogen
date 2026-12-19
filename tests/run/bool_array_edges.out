@@ -28,3 +28,136 @@ from_int=[false, true, true] from_str=[false, true, true]
 pick=true first0=true
 assign_unit=() seq2=[false, true, true]
 map_index_assign=2
+n=0 ca=0 sa=0 cb=0 sb=0 pop_has=false pop_bit=false eqb=true s1=0 s2=0 s3=0 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=1 ca=0 sa=0 cb=0 sb=0 pop_has=true pop_bit=false eqb=true s1=1 s2=1 s3=1 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=2 ca=0 sa=0 cb=2 sb=3 pop_has=true pop_bit=false eqb=false s1=2 s2=1 s3=2 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=3 ca=1 sa=3 cb=1 sb=1 pop_has=true pop_bit=true eqb=false s1=3 s2=2 s3=3 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=4 ca=1 sa=3 cb=3 sb=8 pop_has=true pop_bit=false eqb=false s1=4 s2=2 s3=4 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=5 ca=1 sa=3 cb=3 sb=9 pop_has=true pop_bit=false eqb=false s1=5 s2=3 s3=5 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=6 ca=2 sa=9 cb=2 sb=4 pop_has=true pop_bit=true eqb=false s1=6 s2=3 s3=6 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=7 ca=3 sa=16 cb=3 sb=10 pop_has=true pop_bit=true eqb=false s1=7 s2=4 s3=7 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=8 ca=3 sa=16 cb=5 sb=25 pop_has=true pop_bit=false eqb=false s1=8 s2=4 s3=8 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=9 ca=3 sa=16 cb=5 sb=26 pop_has=true pop_bit=false eqb=false s1=9 s2=5 s3=9 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=10 ca=4 sa=26 cb=4 sb=17 pop_has=true pop_bit=true eqb=false s1=10 s2=5 s3=10 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=11 ca=4 sa=26 cb=6 sb=38 pop_has=true pop_bit=false eqb=false s1=11 s2=6 s3=11 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=12 ca=4 sa=26 cb=6 sb=39 pop_has=true pop_bit=false eqb=false s1=12 s2=6 s3=12 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=13 ca=5 sa=39 cb=5 sb=27 pop_has=true pop_bit=true eqb=false s1=13 s2=7 s3=13 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=14 ca=6 sa=53 cb=6 sb=40 pop_has=true pop_bit=true eqb=false s1=14 s2=7 s3=14 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=15 ca=6 sa=53 cb=8 sb=69 pop_has=true pop_bit=false eqb=false s1=15 s2=8 s3=15 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=16 ca=6 sa=53 cb=8 sb=70 pop_has=true pop_bit=false eqb=false s1=16 s2=8 s3=16 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=17 ca=7 sa=70 cb=7 sb=54 pop_has=true pop_bit=true eqb=false s1=17 s2=9 s3=17 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=18 ca=7 sa=70 cb=9 sb=89 pop_has=true pop_bit=false eqb=false s1=18 s2=9 s3=18 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=19 ca=7 sa=70 cb=9 sb=90 pop_has=true pop_bit=false eqb=false s1=19 s2=10 s3=19 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=20 ca=8 sa=90 cb=8 sb=71 pop_has=true pop_bit=true eqb=false s1=20 s2=10 s3=20 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=21 ca=9 sa=111 cb=9 sb=91 pop_has=true pop_bit=true eqb=false s1=21 s2=11 s3=21 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=22 ca=9 sa=111 cb=11 sb=134 pop_has=true pop_bit=false eqb=false s1=22 s2=11 s3=22 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=23 ca=9 sa=111 cb=11 sb=135 pop_has=true pop_bit=false eqb=false s1=23 s2=12 s3=23 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=24 ca=10 sa=135 cb=10 sb=112 pop_has=true pop_bit=true eqb=false s1=24 s2=12 s3=24 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=25 ca=10 sa=135 cb=12 sb=161 pop_has=true pop_bit=false eqb=false s1=25 s2=13 s3=25 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=26 ca=10 sa=135 cb=12 sb=162 pop_has=true pop_bit=false eqb=false s1=26 s2=13 s3=26 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=27 ca=11 sa=162 cb=11 sb=136 pop_has=true pop_bit=true eqb=false s1=27 s2=14 s3=27 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=28 ca=12 sa=190 cb=12 sb=163 pop_has=true pop_bit=true eqb=false s1=28 s2=14 s3=28 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=29 ca=12 sa=190 cb=14 sb=220 pop_has=true pop_bit=false eqb=false s1=29 s2=15 s3=29 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=30 ca=12 sa=190 cb=14 sb=221 pop_has=true pop_bit=false eqb=false s1=30 s2=15 s3=30 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=31 ca=13 sa=221 cb=13 sb=191 pop_has=true pop_bit=true eqb=false s1=31 s2=16 s3=31 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=32 ca=13 sa=221 cb=15 sb=254 pop_has=true pop_bit=false eqb=false s1=32 s2=16 s3=32 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=33 ca=13 sa=221 cb=15 sb=255 pop_has=true pop_bit=false eqb=false s1=33 s2=17 s3=33 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=34 ca=14 sa=255 cb=14 sb=222 pop_has=true pop_bit=true eqb=false s1=34 s2=17 s3=34 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=35 ca=15 sa=290 cb=15 sb=256 pop_has=true pop_bit=true eqb=false s1=35 s2=18 s3=35 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=36 ca=15 sa=290 cb=17 sb=327 pop_has=true pop_bit=false eqb=false s1=36 s2=18 s3=36 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=37 ca=15 sa=290 cb=17 sb=328 pop_has=true pop_bit=false eqb=false s1=37 s2=19 s3=37 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=38 ca=16 sa=328 cb=16 sb=291 pop_has=true pop_bit=true eqb=false s1=38 s2=19 s3=38 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=39 ca=16 sa=328 cb=18 sb=368 pop_has=true pop_bit=false eqb=false s1=39 s2=20 s3=39 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=40 ca=16 sa=328 cb=18 sb=369 pop_has=true pop_bit=false eqb=false s1=40 s2=20 s3=40 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=41 ca=17 sa=369 cb=17 sb=329 pop_has=true pop_bit=true eqb=false s1=41 s2=21 s3=41 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=42 ca=18 sa=411 cb=18 sb=370 pop_has=true pop_bit=true eqb=false s1=42 s2=21 s3=42 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=43 ca=18 sa=411 cb=20 sb=455 pop_has=true pop_bit=false eqb=false s1=43 s2=22 s3=43 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=44 ca=18 sa=411 cb=20 sb=456 pop_has=true pop_bit=false eqb=false s1=44 s2=22 s3=44 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=45 ca=19 sa=456 cb=19 sb=412 pop_has=true pop_bit=true eqb=false s1=45 s2=23 s3=45 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=46 ca=19 sa=456 cb=21 sb=503 pop_has=true pop_bit=false eqb=false s1=46 s2=23 s3=46 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=47 ca=19 sa=456 cb=21 sb=504 pop_has=true pop_bit=false eqb=false s1=47 s2=24 s3=47 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=48 ca=20 sa=504 cb=20 sb=457 pop_has=true pop_bit=true eqb=false s1=48 s2=24 s3=48 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=49 ca=21 sa=553 cb=21 sb=505 pop_has=true pop_bit=true eqb=false s1=49 s2=25 s3=49 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=50 ca=21 sa=553 cb=23 sb=604 pop_has=true pop_bit=false eqb=false s1=50 s2=25 s3=50 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=51 ca=21 sa=553 cb=23 sb=605 pop_has=true pop_bit=false eqb=false s1=51 s2=26 s3=51 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=52 ca=22 sa=605 cb=22 sb=554 pop_has=true pop_bit=true eqb=false s1=52 s2=26 s3=52 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=53 ca=22 sa=605 cb=24 sb=659 pop_has=true pop_bit=false eqb=false s1=53 s2=27 s3=53 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=54 ca=22 sa=605 cb=24 sb=660 pop_has=true pop_bit=false eqb=false s1=54 s2=27 s3=54 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=55 ca=23 sa=660 cb=23 sb=606 pop_has=true pop_bit=true eqb=false s1=55 s2=28 s3=55 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=56 ca=24 sa=716 cb=24 sb=661 pop_has=true pop_bit=true eqb=false s1=56 s2=28 s3=56 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=57 ca=24 sa=716 cb=26 sb=774 pop_has=true pop_bit=false eqb=false s1=57 s2=29 s3=57 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=58 ca=24 sa=716 cb=26 sb=775 pop_has=true pop_bit=false eqb=false s1=58 s2=29 s3=58 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=59 ca=25 sa=775 cb=25 sb=717 pop_has=true pop_bit=true eqb=false s1=59 s2=30 s3=59 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=60 ca=25 sa=775 cb=27 sb=836 pop_has=true pop_bit=false eqb=false s1=60 s2=30 s3=60 s4=0 s60=[] s65=[] eqs=true rev=true ins=true
+n=61 ca=25 sa=775 cb=27 sb=837 pop_has=true pop_bit=false eqb=false s1=61 s2=31 s3=61 s4=0 s60=[false] s65=[] eqs=true rev=true ins=true
+n=62 ca=26 sa=837 cb=26 sb=776 pop_has=true pop_bit=true eqb=false s1=62 s2=31 s3=62 s4=0 s60=[false, true] s65=[] eqs=true rev=true ins=true
+n=63 ca=27 sa=900 cb=27 sb=838 pop_has=true pop_bit=true eqb=false s1=63 s2=32 s3=63 s4=0 s60=[false, true, true] s65=[] eqs=true rev=true ins=true
+n=64 ca=27 sa=900 cb=29 sb=965 pop_has=true pop_bit=false eqb=false s1=64 s2=32 s3=64 s4=0 s60=[false, true, true, false] s65=[] eqs=true rev=true ins=true
+n=65 ca=27 sa=900 cb=29 sb=966 pop_has=true pop_bit=false eqb=false s1=65 s2=33 s3=65 s4=0 s60=[false, true, true, false, false] s65=[] eqs=true rev=true ins=true
+n=66 ca=28 sa=966 cb=28 sb=901 pop_has=true pop_bit=true eqb=false s1=66 s2=33 s3=66 s4=0 s60=[false, true, true, false, false, true] s65=[true] eqs=true rev=true ins=true
+n=67 ca=28 sa=966 cb=30 sb=1034 pop_has=true pop_bit=false eqb=false s1=67 s2=34 s3=67 s4=0 s60=[false, true, true, false, false, true, false] s65=[true, false] eqs=true rev=true ins=true
+n=68 ca=28 sa=966 cb=30 sb=1035 pop_has=true pop_bit=false eqb=false s1=68 s2=34 s3=68 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false] eqs=true rev=true ins=true
+n=69 ca=29 sa=1035 cb=29 sb=967 pop_has=true pop_bit=true eqb=false s1=69 s2=35 s3=69 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true] eqs=true rev=true ins=true
+n=70 ca=30 sa=1105 cb=30 sb=1036 pop_has=true pop_bit=true eqb=false s1=70 s2=35 s3=70 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=71 ca=30 sa=1105 cb=32 sb=1177 pop_has=true pop_bit=false eqb=false s1=71 s2=36 s3=71 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=72 ca=30 sa=1105 cb=32 sb=1178 pop_has=true pop_bit=false eqb=false s1=72 s2=36 s3=72 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=73 ca=31 sa=1178 cb=31 sb=1106 pop_has=true pop_bit=true eqb=false s1=73 s2=37 s3=73 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=74 ca=31 sa=1178 cb=33 sb=1253 pop_has=true pop_bit=false eqb=false s1=74 s2=37 s3=74 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=75 ca=31 sa=1178 cb=33 sb=1254 pop_has=true pop_bit=false eqb=false s1=75 s2=38 s3=75 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=76 ca=32 sa=1254 cb=32 sb=1179 pop_has=true pop_bit=true eqb=false s1=76 s2=38 s3=76 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=77 ca=33 sa=1331 cb=33 sb=1255 pop_has=true pop_bit=true eqb=false s1=77 s2=39 s3=77 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=78 ca=33 sa=1331 cb=35 sb=1410 pop_has=true pop_bit=false eqb=false s1=78 s2=39 s3=78 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=79 ca=33 sa=1331 cb=35 sb=1411 pop_has=true pop_bit=false eqb=false s1=79 s2=40 s3=79 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=80 ca=34 sa=1411 cb=34 sb=1332 pop_has=true pop_bit=true eqb=false s1=80 s2=40 s3=80 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=81 ca=34 sa=1411 cb=36 sb=1493 pop_has=true pop_bit=false eqb=false s1=81 s2=41 s3=81 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=82 ca=34 sa=1411 cb=36 sb=1494 pop_has=true pop_bit=false eqb=false s1=82 s2=41 s3=82 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=83 ca=35 sa=1494 cb=35 sb=1412 pop_has=true pop_bit=true eqb=false s1=83 s2=42 s3=83 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=84 ca=36 sa=1578 cb=36 sb=1495 pop_has=true pop_bit=true eqb=false s1=84 s2=42 s3=84 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=85 ca=36 sa=1578 cb=38 sb=1664 pop_has=true pop_bit=false eqb=false s1=85 s2=43 s3=85 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=86 ca=36 sa=1578 cb=38 sb=1665 pop_has=true pop_bit=false eqb=false s1=86 s2=43 s3=86 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=87 ca=37 sa=1665 cb=37 sb=1579 pop_has=true pop_bit=true eqb=false s1=87 s2=44 s3=87 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=88 ca=37 sa=1665 cb=39 sb=1754 pop_has=true pop_bit=false eqb=false s1=88 s2=44 s3=88 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=89 ca=37 sa=1665 cb=39 sb=1755 pop_has=true pop_bit=false eqb=false s1=89 s2=45 s3=89 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=90 ca=38 sa=1755 cb=38 sb=1666 pop_has=true pop_bit=true eqb=false s1=90 s2=45 s3=90 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=91 ca=39 sa=1846 cb=39 sb=1756 pop_has=true pop_bit=true eqb=false s1=91 s2=46 s3=91 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=92 ca=39 sa=1846 cb=41 sb=1939 pop_has=true pop_bit=false eqb=false s1=92 s2=46 s3=92 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=93 ca=39 sa=1846 cb=41 sb=1940 pop_has=true pop_bit=false eqb=false s1=93 s2=47 s3=93 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=94 ca=40 sa=1940 cb=40 sb=1847 pop_has=true pop_bit=true eqb=false s1=94 s2=47 s3=94 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=95 ca=40 sa=1940 cb=42 sb=2036 pop_has=true pop_bit=false eqb=false s1=95 s2=48 s3=95 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=96 ca=40 sa=1940 cb=42 sb=2037 pop_has=true pop_bit=false eqb=false s1=96 s2=48 s3=96 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=97 ca=41 sa=2037 cb=41 sb=1941 pop_has=true pop_bit=true eqb=false s1=97 s2=49 s3=97 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=98 ca=42 sa=2135 cb=42 sb=2038 pop_has=true pop_bit=true eqb=false s1=98 s2=49 s3=98 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=99 ca=42 sa=2135 cb=44 sb=2235 pop_has=true pop_bit=false eqb=false s1=99 s2=50 s3=99 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=100 ca=42 sa=2135 cb=44 sb=2236 pop_has=true pop_bit=false eqb=false s1=100 s2=50 s3=100 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=101 ca=43 sa=2236 cb=43 sb=2136 pop_has=true pop_bit=true eqb=false s1=101 s2=51 s3=101 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=102 ca=43 sa=2236 cb=45 sb=2339 pop_has=true pop_bit=false eqb=false s1=102 s2=51 s3=102 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=103 ca=43 sa=2236 cb=45 sb=2340 pop_has=true pop_bit=false eqb=false s1=103 s2=52 s3=103 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=104 ca=44 sa=2340 cb=44 sb=2237 pop_has=true pop_bit=true eqb=false s1=104 s2=52 s3=104 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=105 ca=45 sa=2445 cb=45 sb=2341 pop_has=true pop_bit=true eqb=false s1=105 s2=53 s3=105 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=106 ca=45 sa=2445 cb=47 sb=2552 pop_has=true pop_bit=false eqb=false s1=106 s2=53 s3=106 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=107 ca=45 sa=2445 cb=47 sb=2553 pop_has=true pop_bit=false eqb=false s1=107 s2=54 s3=107 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=108 ca=46 sa=2553 cb=46 sb=2446 pop_has=true pop_bit=true eqb=false s1=108 s2=54 s3=108 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=109 ca=46 sa=2553 cb=48 sb=2663 pop_has=true pop_bit=false eqb=false s1=109 s2=55 s3=109 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=110 ca=46 sa=2553 cb=48 sb=2664 pop_has=true pop_bit=false eqb=false s1=110 s2=55 s3=110 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=111 ca=47 sa=2664 cb=47 sb=2554 pop_has=true pop_bit=true eqb=false s1=111 s2=56 s3=111 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=112 ca=48 sa=2776 cb=48 sb=2665 pop_has=true pop_bit=true eqb=false s1=112 s2=56 s3=112 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=113 ca=48 sa=2776 cb=50 sb=2890 pop_has=true pop_bit=false eqb=false s1=113 s2=57 s3=113 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=114 ca=48 sa=2776 cb=50 sb=2891 pop_has=true pop_bit=false eqb=false s1=114 s2=57 s3=114 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=115 ca=49 sa=2891 cb=49 sb=2777 pop_has=true pop_bit=true eqb=false s1=115 s2=58 s3=115 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=116 ca=49 sa=2891 cb=51 sb=3008 pop_has=true pop_bit=false eqb=false s1=116 s2=58 s3=116 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=117 ca=49 sa=2891 cb=51 sb=3009 pop_has=true pop_bit=false eqb=false s1=117 s2=59 s3=117 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=118 ca=50 sa=3009 cb=50 sb=2892 pop_has=true pop_bit=true eqb=false s1=118 s2=59 s3=118 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=119 ca=51 sa=3128 cb=51 sb=3010 pop_has=true pop_bit=true eqb=false s1=119 s2=60 s3=119 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=120 ca=51 sa=3128 cb=53 sb=3249 pop_has=true pop_bit=false eqb=false s1=120 s2=60 s3=120 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=121 ca=51 sa=3128 cb=53 sb=3250 pop_has=true pop_bit=false eqb=false s1=121 s2=61 s3=121 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=122 ca=52 sa=3250 cb=52 sb=3129 pop_has=true pop_bit=true eqb=false s1=122 s2=61 s3=122 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=123 ca=52 sa=3250 cb=54 sb=3374 pop_has=true pop_bit=false eqb=false s1=123 s2=62 s3=123 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=124 ca=52 sa=3250 cb=54 sb=3375 pop_has=true pop_bit=false eqb=false s1=124 s2=62 s3=124 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=125 ca=53 sa=3375 cb=53 sb=3251 pop_has=true pop_bit=true eqb=false s1=125 s2=63 s3=125 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=126 ca=54 sa=3501 cb=54 sb=3376 pop_has=true pop_bit=true eqb=false s1=126 s2=63 s3=126 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=127 ca=54 sa=3501 cb=56 sb=3629 pop_has=true pop_bit=false eqb=false s1=127 s2=64 s3=127 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=128 ca=54 sa=3501 cb=56 sb=3630 pop_has=true pop_bit=false eqb=false s1=128 s2=64 s3=128 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=129 ca=55 sa=3630 cb=55 sb=3502 pop_has=true pop_bit=true eqb=false s1=129 s2=65 s3=129 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+n=130 ca=55 sa=3630 cb=57 sb=3761 pop_has=true pop_bit=false eqb=false s1=130 s2=65 s3=130 s4=0 s60=[false, true, true, false, false, true, false, false] s65=[true, false, false, true, true] eqs=true rev=true ins=true
+boundary pops=[false, false, true, false, false, true, true, false, false, true, false, false] len=75 restored=true sum=1178
+map_values100 len=100 count=42 eq=true any=true all=false

@@ -784,23 +784,50 @@ void NativeCodegen::emitMul8(int dst, int src) {
 }
 
 void NativeCodegen::emitLoadElem(int arrReg, int idxReg, int dstReg, const TypePtr& elemType) {
-    asm_.addi(X16, arrReg, 16);
     if (isBoolElem(elemType)) {
-        asm_.add(X16, X16, idxReg);
-        asm_.ldrb(dstReg, X16, 0);
-    } else {
-        asm_.ldrReg(dstReg, X16, idxReg);
+        // Bit-packed Bool array: element i = word i>>6, bit i&63 (LSB-first)
+        // in the inline payload at [arr+16]. Clobbers only X16/X17; dstReg
+        // may alias arrReg or idxReg (both are consumed before dst is written).
+        asm_.movImm(X16, 6);
+        asm_.lsrv(X16, idxReg, X16);
+        asm_.addi(X16, X16, 2);  // word selector: [arr + (word + 2)*8]
+        asm_.movImm(X17, 63);
+        asm_.and_(X17, idxReg, X17);
+        asm_.ldrReg(dstReg, arrReg, X16);
+        asm_.lsrv(dstReg, dstReg, X17);
+        asm_.movImm(X16, 1);
+        asm_.and_(dstReg, dstReg, X16);
+        return;
     }
+    asm_.addi(X16, arrReg, 16);
+    asm_.ldrReg(dstReg, X16, idxReg);
 }
 
 void NativeCodegen::emitStoreElem(int arrReg, int idxReg, int valReg, const TypePtr& elemType) {
-    asm_.addi(X16, arrReg, 16);
     if (isBoolElem(elemType)) {
-        asm_.add(X16, X16, idxReg);
-        asm_.strb(valReg, X16, 0);
-    } else {
-        asm_.strReg(valReg, X16, idxReg);
+        // Bit-packed Bool array store, canonicalising any non-zero value to
+        // bit 1. Preserves arrReg/idxReg/valReg; clobbers only X16-X18.
+        asm_.movImm(X16, 6);
+        asm_.lsrv(X16, idxReg, X16);
+        asm_.addi(X16, X16, 2);
+        asm_.ldrReg(X18, arrReg, X16);  // old word
+        asm_.movImm(X16, 63);
+        asm_.and_(X17, idxReg, X16);    // bit index
+        asm_.movImm(X16, 1);
+        asm_.lslv(X16, X16, X17);       // mask = 1 << bit
+        asm_.mvn(X17, X16);
+        asm_.and_(X18, X18, X17);       // clear target bit
+        asm_.cmpi(valReg, 0);
+        asm_.csel(X17, X16, XZR, NE);   // mask if true, else 0
+        asm_.orr(X18, X18, X17);
+        asm_.movImm(X16, 6);
+        asm_.lsrv(X16, idxReg, X16);
+        asm_.addi(X16, X16, 2);
+        asm_.strReg(X18, arrReg, X16);
+        return;
     }
+    asm_.addi(X16, arrReg, 16);
+    asm_.strReg(valReg, X16, idxReg);
 }
 
 void NativeCodegen::emitArrayNew(const TypePtr& elemType) {
@@ -927,13 +954,14 @@ void NativeCodegen::emitPlaceAddr(const ExprPtr& e) {
         panicString("array index out of bounds");
         asm_.bind(ok);
         if (isBoolElem(elemT)) {
-            asm_.addi(X16, X1, 16);
-            asm_.add(X0, X16, X0);
-        } else {
-            emitMul8(X2, X0);
-            asm_.addi(X0, X1, 16);
-            asm_.add(X0, X0, X2);
+            // Bit-packed Bool elements are not addressable byte slots;
+            // evalAssign handles every Bool element store explicitly above
+            // and no mutating array method can have a Bool receiver.
+            unsupported(e->loc, "cannot take the address of a Bool array element");
         }
+        emitMul8(X2, X0);
+        asm_.addi(X0, X1, 16);
+        asm_.add(X0, X0, X2);
         return;
     }
     unsupported(e->loc, "this assignment target is not supported by the native backend yet");
@@ -3753,12 +3781,6 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
     requireConcrete(tt, target->loc, "assignment target");
     bool discard = discardResult_;
     discardResult_ = false;
-    bool byteElemTarget = false;
-    if (target->kind == Expr::Kind::Index) {
-        TypePtr bt = concrete(target->a->type);
-        byteElemTarget = bt && bt->kind == TypeKind::Array && !bt->args.empty() &&
-                         isBoolElem(bt->args[0]);
-    }
     auto doneUnit = [&]() {
         if (!discard) asm_.movz(X0, 0);
     };
@@ -3881,12 +3903,14 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
     // Fast path: array element assignment with simple index and RHS (scalars/strings).
     if (target->kind == Expr::Kind::Index) {
         TypePtr bt = concrete(target->a->type);
-        // Compact Bool array element store: byte store, bounds failure branches
-        // straight to the cold panic helper, promoted index/value registers are
-        // used directly, and `= false` stores the zero register.
+        // Bit-packed Bool array element store fast path: bounds failure
+        // branches straight to the cold panic helper, promoted index/value
+        // registers are used directly, and the bit is written with the same
+        // bit-helper semantics as the general path (any non-zero -> true).
         if (bt && bt->kind == TypeKind::Array && !bt->args.empty() &&
             isBoolElem(bt->args[0]) && op == "=" && isSimpleOperand(target->b) &&
             isSimpleOperand(e->b)) {
+            TypePtr et = bt->args[0];
             if (!tryLoadLocalDirect(target->a, X1)) {
                 evalExpr(target->a);
                 asm_.mov(X1, X0);
@@ -3895,16 +3919,13 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
             asm_.ldr(X2, X1, 0);
             asm_.cmp(idxReg, X2);
             asm_.bcond(CS, "h_rt_panic_oob");
-            asm_.addi(X3, X1, 16);
-            asm_.add(X3, X3, idxReg);
             bool valueDone = false;
+            int valReg = X0;
             if (e->b->kind == Expr::Kind::BoolLit) {
-                if (e->b->bool_value) {
-                    asm_.movz(X0, 1);
-                    asm_.strb(X0, X3, 0);
-                } else {
-                    asm_.strb(XZR, X3, 0);
-                }
+                // Use X3, not X0: the index register may be X0 (literal or
+                // non-promoted local index) and must survive until the store.
+                asm_.movz(X3, e->b->bool_value ? 1 : 0);
+                valReg = X3;
                 valueDone = true;
             } else if (e->b->kind == Expr::Kind::Ident &&
                        e->b->ref_kind == RefKind::Local) {
@@ -3913,14 +3934,66 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
                 if (vv && !vv->isEnv) {
                     auto it = slotReg_.find(vv->slot);
                     if (it != slotReg_.end()) {
-                        asm_.strb(it->second, X3, 0);
+                        valReg = it->second;
                         valueDone = true;
                     }
                 }
             }
             if (!valueDone) {
+                // Evaluating any non-trivial RHS may clobber X0/X1, so keep
+                // the already-evaluated base and index in frame slots first.
+                int arrSave = allocSlot();
+                stLocal(X1, arrSave);
+                int idxSave = allocSlot();
+                stLocal(idxReg, idxSave);
                 evalExpr(e->b);
-                asm_.strb(X0, X3, 0);
+                ldLocal(X1, arrSave);
+                ldLocal(X2, idxSave);
+                emitStoreElem(X1, X2, X0, et);
+            } else {
+                emitStoreElem(X1, idxReg, valReg, et);
+            }
+            doneUnit();
+            return;
+        }
+        // General Bool array element store (non-simple index/RHS, or a
+        // compound assignment if one ever becomes well-typed): evaluate the
+        // base and index once, bounds-check, then load/store the bit through
+        // the bit helpers so evaluation order matches other element targets.
+        if (bt && bt->kind == TypeKind::Array && !bt->args.empty() &&
+            isBoolElem(bt->args[0])) {
+            TypePtr et = bt->args[0];
+            int arrSlot = allocSlot();
+            evalExpr(target->a);
+            stLocal(X0, arrSlot);
+            int idxSlot = allocSlot();
+            evalExpr(target->b);
+            stLocal(X0, idxSlot);
+            std::string ok = newLabel("assign_bidx_ok");
+            ldLocal(X1, arrSlot);
+            ldLocal(X2, idxSlot);
+            asm_.ldr(X3, X1, 0);
+            asm_.cmp(X2, X3);
+            asm_.bcond(CC, ok);
+            panicString("array index out of bounds");
+            asm_.bind(ok);
+            if (op == "=") {
+                evalOwned(e->b, tt);
+                ldLocal(X1, arrSlot);
+                ldLocal(X2, idxSlot);
+                emitStoreElem(X1, X2, X0, et);
+            } else {
+                std::string bop = compoundBaseOp(op);
+                ldLocal(X1, arrSlot);
+                ldLocal(X2, idxSlot);
+                emitLoadElem(X1, X2, X0, et);
+                pushX(X0);
+                evalExpr(e->b);
+                popX(X1);
+                applyBinaryOp(bop, tt);
+                ldLocal(X1, arrSlot);
+                ldLocal(X2, idxSlot);
+                emitStoreElem(X1, X2, X0, et);
             }
             doneUnit();
             return;
@@ -3961,12 +4034,9 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
             // simple RHS evaluation only clobbers X0/X16.
             asm_.mov(X2, X0);
             asm_.addi(X3, X1, 16);
-            if (byteElemTarget) asm_.add(X3, X3, X2);
             if (op == "=") {
                 evalExpr(e->b);
-                if (byteElemTarget) {
-                    asm_.strb(X0, X3, 0);
-                } else if (isFloatT(tt)) {
+                if (isFloatT(tt)) {
                     asm_.fmovXD(X16, D0);
                     asm_.strReg(X16, X3, X2);
                 } else {
@@ -3974,12 +4044,7 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
                 }
             } else {
                 std::string bop = compoundBaseOp(op);
-                if (byteElemTarget) {
-                    asm_.ldrb(X1, X3, 0);
-                    evalExpr(e->b);
-                    applyBinaryOp(bop, tt);
-                    asm_.strb(X0, X3, 0);
-                } else if (isFloatT(tt)) {
+                if (isFloatT(tt)) {
                     asm_.ldrReg(X16, X3, X2);
                     asm_.fmovDX(D1, X16);
                     evalExpr(e->b);
@@ -4006,8 +4071,6 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
         if (isFloatT(tt)) {
             asm_.fmovXD(X16, D0);
             asm_.str(X16, X1, 0);
-        } else if (byteElemTarget) {
-            asm_.strb(X0, X1, 0);
         } else {
             asm_.str(X0, X1, 0);
         }
@@ -4022,8 +4085,7 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
             asm_.fmovDX(D1, X1);
             applyBinaryOp(bop, tt);
         } else {
-            if (byteElemTarget) asm_.ldrb(X0, X1, 0);
-            else asm_.ldr(X0, X1, 0);
+            asm_.ldr(X0, X1, 0);
             pushX(X0);
             evalExpr(e->b);
             popX(X1);
@@ -4033,8 +4095,6 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
         if (isFloatT(tt)) {
             asm_.fmovXD(X16, D0);
             asm_.str(X16, X1, 0);
-        } else if (byteElemTarget) {
-            asm_.strb(X0, X1, 0);
         } else {
             asm_.str(X0, X1, 0);
         }
@@ -4053,9 +4113,10 @@ void NativeCodegen::evalIndex(const ExprPtr& e) {
         TypePtr et = concrete(bt->args[0]);
         requireConcrete(et, e->loc, "array element");
         if (isBoolElem(et)) {
-            // Byte-packed Bool array read fast path: one-byte load, bounds
-            // check branches directly to the out-of-line panic helper, and
-            // promoted locals are used without round-tripping through X0.
+            // Bit-packed Bool array read fast path: bounds check branches
+            // directly to the out-of-line panic helper, promoted locals are
+            // used without round-tripping through X0, then the element bit is
+            // extracted from its 64-bit word.
             int idxReg = X0;
             if (isSimpleOperand(e->b)) {
                 if (!tryLoadLocalDirect(e->a, X1)) {
@@ -4073,9 +4134,7 @@ void NativeCodegen::evalIndex(const ExprPtr& e) {
             asm_.ldr(X2, X1, 0);
             asm_.cmp(idxReg, X2);
             asm_.bcond(CS, "h_rt_panic_oob");
-            asm_.addi(X16, X1, 16);
-            asm_.add(X16, X16, idxReg);
-            asm_.ldrb(X0, X16, 0);
+            emitLoadElem(X1, idxReg, X0, et);
             return;
         }
         if (isSimpleOperand(e->b)) {
@@ -4146,12 +4205,16 @@ void NativeCodegen::evalArrayLit(const ExprPtr& e) {
     for (size_t i = 0; i < n; ++i) {
         evalOwned(e->args[i], et);
         ldLocal(X1, arrSlot);
-        uint32_t off = static_cast<uint32_t>(isBoolElem(et) ? 16 + i : 16 + i * 8);
+        if (isBoolElem(et)) {
+            // Bit-packed Bool array literal: store bit i in the zeroed words.
+            asm_.movImm(X2, static_cast<uint64_t>(i));
+            emitStoreElem(X1, X2, X0, et);
+            continue;
+        }
+        uint32_t off = static_cast<uint32_t>(16 + i * 8);
         asm_.movImm(X16, off);
         asm_.add(X1, X1, X16);
-        if (isBoolElem(et)) {
-            asm_.strb(X0, X1, 0);
-        } else if (isFloatT(et)) {
+        if (isFloatT(et)) {
             asm_.fmovXD(X16, D0);
             asm_.str(X16, X1, 0);
         } else {
@@ -6908,11 +6971,11 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
                 std::string slow = newLabel("push_slow");
                 std::string done = newLabel("push_done");
                 asm_.bcond(GE, slow);
-                asm_.addi(X17, X2, 16);
                 if (isBoolElem(T)) {
-                    asm_.add(X17, X17, X0);
-                    asm_.strb(X1, X17, 0);
+                    // Bit-packed Bool push: write the bit at index len.
+                    emitStoreElem(X2, X0, X1, T);
                 } else {
+                    asm_.addi(X17, X2, 16);
                     asm_.strReg(X1, X17, X0);
                 }
                 asm_.addi(X0, X0, 1);
