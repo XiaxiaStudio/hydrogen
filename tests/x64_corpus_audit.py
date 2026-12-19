@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Cross-target audit: compile committed H corpus for x86-64 Linux and run it.
+
+For every `.hy` under tests/run, tests/native_probes and tests/native:
+  * build with `--target=x86_64-linux` (temp output, no external toolchain);
+  * accept either
+      - a successful build whose binary (run under qemu-x86_64 or natively)
+        matches the committed golden .out/.exit/.err, or
+      - a clean `x64 backend: ...` unsupported diagnostic (exit 1, no signal),
+  * fail on compiler crashes/timeouts, other diagnostics, mismatches, or
+    runtime crashes/timeouts.
+
+This catches miscompiles and backend crashes as x64 coverage grows.  Exit 0
+only when every source is accounted for with zero failures.
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+HYDROGEN = pathlib.Path(os.environ.get("HYDROGEN_BIN", str(ROOT / "build" / "hydrogen")))
+TARGET = "x86_64-linux"
+TARGET_ERR = "x64 backend:"
+
+
+def find_runner() -> list[str] | None:
+    """Return command prefix for running x86-64 binaries, or None (native)."""
+    if platform.machine().lower() in ("x86_64", "amd64", "x64"):
+        return None
+    cands = []
+    if os.environ.get("QEMU_X86_64"):
+        cands.append(os.environ["QEMU_X86_64"])
+    cands += [
+        "/tmp/x64tools/qstatic/usr/bin/qemu-x86_64-static",
+        "/tmp/x64tools/qemu/usr/bin/qemu-x86_64-static",
+        "/tmp/x64tools/qstatic/usr/bin/qemu-x86_64",
+    ]
+    for name in ("qemu-x86_64-static", "qemu-x86_64"):
+        found = shutil.which(name)
+        if found:
+            cands.append(found)
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return [c]
+    return None
+
+
+def main() -> int:
+    if not HYDROGEN.exists():
+        print("compiler not found; run `make` first", file=sys.stderr)
+        return 2
+    runner = find_runner()
+    env = {
+        "PATH": "/nonexistent", "CXX": "/nonexistent",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "HYDROGEN_TEST_ENV": "yes", "LC_ALL": "C.UTF-8",
+    }
+    for key in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    if runner is None:
+        run_prefix: list[str] = []
+    else:
+        run_prefix = runner
+    files: list[pathlib.Path] = []
+    for d in ("tests/run", "tests/native_probes", "tests/native"):
+        files += sorted((ROOT / d).glob("*.hy"))
+    total = unsupported = matched = compiled_no_golden = 0
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="h_x64_audit_") as td:
+        binpath = pathlib.Path(td) / "prog"
+        for p in files:
+            total += 1
+            rel = str(p.relative_to(ROOT))
+            base = p.with_suffix("")
+            if binpath.exists():
+                binpath.unlink()
+            flags = shlex.split(base.with_suffix(".flags").read_text()) if base.with_suffix(".flags").exists() else []
+            try:
+                br = subprocess.run(
+                    [str(HYDROGEN), "build", str(p), f"--target={TARGET}", *flags, "-o", str(binpath)],
+                    cwd=str(ROOT), capture_output=True, text=True, timeout=15, env=env,
+                )
+            except subprocess.TimeoutExpired:
+                failures.append(f"{rel}: build timeout")
+                continue
+            if br.returncode < 0:
+                failures.append(f"{rel}: build killed by signal {-br.returncode}")
+                continue
+            if br.returncode == 1 and TARGET_ERR in br.stderr:
+                if binpath.exists():
+                    failures.append(f"{rel}: unsupported but wrote a binary")
+                else:
+                    unsupported += 1
+                continue
+            if br.returncode != 0:
+                failures.append(f"{rel}: unexpected build failure rc={br.returncode}: {br.stderr.strip()[:160]}")
+                continue
+            if not base.with_suffix(".out").exists():
+                compiled_no_golden += 1
+                continue
+            if runner is not None and runner[0].endswith("qemu-x86_64-static") and not os.access(runner[0], os.X_OK):
+                failures.append("qemu runner not executable")
+                break
+            args = run_prefix + [str(binpath)]
+            if base.with_suffix(".args").exists():
+                args += shlex.split(base.with_suffix(".args").read_text())
+            inp = base.with_suffix(".in").read_bytes() if base.with_suffix(".in").exists() else None
+            try:
+                rr = subprocess.run(args, cwd=str(ROOT), input=inp, capture_output=True, timeout=10, env=env)
+            except subprocess.TimeoutExpired:
+                failures.append(f"{rel}: run timeout")
+                continue
+            if rr.returncode < 0:
+                failures.append(f"{rel}: run killed by signal {-rr.returncode}")
+                continue
+            exp_out = base.with_suffix(".out").read_bytes()
+            exp_exit = int(base.with_suffix(".exit").read_text().strip()) if base.with_suffix(".exit").exists() else 0
+            exp_err = base.with_suffix(".err").read_text().strip() if base.with_suffix(".err").exists() else None
+            problems = []
+            if rr.returncode != exp_exit:
+                problems.append(f"exit {rr.returncode}!={exp_exit}")
+            if rr.stdout != exp_out:
+                problems.append("stdout mismatch")
+            if exp_err is not None and exp_err.encode() not in rr.stderr:
+                problems.append(f"stderr missing {exp_err!r}")
+            elif exp_err is None and rr.stderr.strip():
+                problems.append(f"unexpected stderr {rr.stderr[:80]!r}")
+            if problems:
+                failures.append(f"{rel}: {'; '.join(problems)}")
+            else:
+                matched += 1
+    print(f"x64 corpus audit: total={total} matched={matched} unsupported={unsupported} "
+          f"compiled_no_golden={compiled_no_golden} failures={len(failures)}"
+          + ("" if runner is not None else " (native)"))
+    for f in failures:
+        print("FAIL", f)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

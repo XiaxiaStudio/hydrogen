@@ -14,7 +14,7 @@ SRCS := src/lexer.cpp src/parser.cpp src/types.cpp src/sema.cpp src/common.cpp \
 OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS))
 HEADERS := $(wildcard src/*.hpp)
 
-.PHONY: all clean test test-sanitize test-x64 fuzz fuzz-campaign examples bench install
+.PHONY: all clean test test-sanitize test-x64 test-x64-audit fuzz fuzz-campaign examples bench install
 
 all: $(BIN)
 
@@ -47,6 +47,9 @@ fuzz-campaign:
 
 test-x64: $(BIN)
 	python3 tests/x64/run_x64_tests.py
+
+test-x64-audit: $(BIN)
+	python3 tests/x64_corpus_audit.py
 
 examples: $(BIN)
 	@for f in examples/*.hy; do \

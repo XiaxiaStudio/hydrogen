@@ -532,6 +532,7 @@ make                # 构建 build/hydrogen（C++20）
 make test           # 端到端测试（316 项）
 make test-sanitize  # ASan/UBSan 检查（编译器前端 + 原生构建 + 原生程序管线）
 python3 tests/x64/run_x64_tests.py   # x86-64 专项测试（qemu-x86_64-static；75 项）
+python3 tests/x64_corpus_audit.py   # 跨目标审计 135 个语言用例（34 金标一致 / 101 明确不支持 / 0 崩溃）
 python3 tests/stability_smoke.py     # 稳定性对抗/压力冒烟（44 组）
 make fuzz           # 确定性 fuzz 冒烟（随机字节/token/示例变异 + 原生构建）
 make examples       # 运行示例（跳过需要手工交互的 HTTP 服务/客户端）
@@ -550,6 +551,7 @@ make clean          # 清理 build/、.hydrogen/
 - 语义探针（48）：`tests/native_probes/*.hy` 逐项比对 `.out/.exit/.err`（并发/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO/clock、DNS/TCP 等）
 - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`
 - `tests/fmt/`（8）、`tests/http/`（4）、`tests/lsp/`（13）：格式化器/HTTP 示例/LSP（含 completion、documentSymbol、prepareRename/rename）
+- `tests/x64_corpus_audit.py`（跨目标审计）：135 个 `tests/run`+`native_probes`+`native` 用例以 `--target=x86_64-linux` 构建，34 个成功且与 ARM64 golden 一致、101 个明确 `x64 backend:` 不支持、0 崩溃/超时/其他诊断
 - `tests/x64/`（独立脚本 75）：x86-64 阶段二正向/panic 夹具（44）、unsupported 负例（16）与 CLI/ELF 检查（15）；构建时 `PATH=/nonexistent CXX=/nonexistent`，校验 ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD，qemu 运行比对
 - 语言特性新增：`match_guards` / `match_or_patterns` / `match_guard_panic`（guard 求值顺序/副作用/panic、模式绑定、嵌套 or-pattern、穷尽性）与 6 个 compile_fail；
 - 正确性回归：`cond_shortcircuit`（`&&`/`||` 复合比较短路与副作用）、`cond_shortcircuit_panic`（应触发除零 panic）、`oom_filled`（数组容量溢出应 `panic: out of memory` exit 101）
