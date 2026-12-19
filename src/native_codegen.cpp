@@ -5692,6 +5692,13 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
         return;
     }
     if (name == "channel") {
+        // channel<T>() = unbounded; channel<T>(capacity) = bounded when the
+        // runtime Int capacity is > 0 (h_rt_channel_new_cap validates it).
+        if (e->args.size() == 1) {
+            evalExpr(e->args[0]);
+            asm_.bl("h_rt_channel_new_cap");
+            return;
+        }
         need(0);
         asm_.bl("h_rt_channel_new");
         return;
@@ -6258,7 +6265,7 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
     if (e->method_kind == MethodKind::Builtin) {
         if (rt->kind == TypeKind::Channel) {
             TypePtr elemT = rt->args.empty() ? nullptr : concrete(rt->args[0]);
-            if (name == "send") {
+            if (name == "send" || name == "try_send") {
                 int chSlot = allocSlot();
                 evalExpr(recv);
                 stLocal(X0, chSlot);
@@ -6272,8 +6279,9 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
                     asm_.movz(X2, 0);
                 }
                 ldLocal(X0, chSlot);
-                asm_.bl("h_rt_channel_send");
-                asm_.movz(X0, 0);
+                asm_.bl(name == "send" ? "h_rt_channel_send" : "h_rt_channel_try_send");
+                // send returns Unit (0); try_send returns Bool (0/1) in X0.
+                if (name == "send") asm_.movz(X0, 0);
                 return;
             }
             if (name == "recv") {
@@ -6300,6 +6308,11 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
             if (name == "is_empty") {
                 evalExpr(recv);
                 asm_.bl("h_rt_channel_is_empty");
+                return;
+            }
+            if (name == "len") {
+                evalExpr(recv);
+                asm_.bl("h_rt_channel_len");
                 return;
             }
             unsupported(e->loc, "Channel has no method '" + name + "'");

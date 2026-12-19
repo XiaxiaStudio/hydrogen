@@ -1072,7 +1072,9 @@ std::string Codegen::builtinCall(const ExprPtr& e, const std::string& name) {
         if (t->kind != TypeKind::Channel) {
             throw CompileError(e->loc, "internal error: channel result is not a Channel");
         }
-        return "h::make_channel<" + cppType(t->args[0]) + ">()";
+        std::string make = "h::make_channel<" + cppType(t->args[0]) + ">";
+        if (args.empty()) return make + "()";
+        return make + "(" + a0 + ")";
     }
     if (name == "str") return "h::to_string_value(" + a0 + ")";
     if (name == "int") return "h::to_int(" + a0 + ")";
@@ -1232,11 +1234,13 @@ std::string Codegen::builtinMethod(const ExprPtr& e, const std::string& name) {
     if (rt->kind == TypeKind::Channel) {
         std::string recv = "(" + r + ")";
         if (name == "send") return recv + ".send(" + a0 + ")";
+        if (name == "try_send") return recv + ".try_send(" + a0 + ")";
         if (name == "recv") return recv + ".recv()";
         if (name == "try_recv") return recv + ".try_recv()";
         if (name == "close") return recv + ".close()";
         if (name == "is_closed") return recv + ".is_closed()";
         if (name == "is_empty") return recv + ".is_empty()";
+        if (name == "len") return recv + ".len()";
     }
     if (rt->kind == TypeKind::JoinHandle) {
         if (name == "join") return "(" + r + ").join()";

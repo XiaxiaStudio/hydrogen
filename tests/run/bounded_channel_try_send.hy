@@ -1,0 +1,21 @@
+fn main() {
+    let ch: Channel<Int> = channel(2)
+    println("init len={} empty={} closed={}", ch.len(), ch.is_empty(), ch.is_closed())
+    let s1 = ch.try_send(1)
+    let s2 = ch.try_send(2)
+    let s3 = ch.try_send(3)
+    println("try_send={} {} {} len={}", s1, s2, s3, ch.len())
+    println("recv={} len={}", ch.recv(), ch.len())
+    let s4 = ch.try_send(4)
+    println("resend={} len={}", s4, ch.len())
+    println("drain={} {} none={}", ch.try_recv(), ch.try_recv(), ch.try_recv())
+    println("empty={} len={}", ch.is_empty(), ch.len())
+    let cap = 1 + 1
+    let c2: Channel<String> = channel(cap)
+    let t1 = c2.try_send("a")
+    let t2 = c2.try_send("b")
+    let t3 = c2.try_send("c")
+    println("runtime cap={} {} {} {} len={}", cap, t1, t2, t3, c2.len())
+    c2.close()
+    println("closed={} recv1={} recv2={}", c2.is_closed(), c2.recv(), c2.recv())
+}

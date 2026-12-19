@@ -82,17 +82,27 @@
 //   [48] u64 reserved    always 0
 //   [56] u64 reserved    always 0
 //
-// Channel layout (H_CH_*, 48 bytes, allocated with h_rt_alloc and never moved)
+// Channel layout (H_CH_*, 56 bytes, allocated with h_rt_alloc and never moved)
 // ---------------------------------------------------------------------------
 //   [ 0] u64 lock       spinlock word (0 free, 1 held; ldaxr/stlxr + stlr)
 //   [ 8] u64 head       FIFO queue head node (0 when empty)
 //   [16] u64 tail       FIFO queue tail node (0 when empty)
 //   [24] u64 closed     0 open, 1 closed
 //   [32] u64 seq        event sequence; incremented under the lock on every
-//                       send and on close. recv reads it under the lock,
-//                       unlocks, then futex-waits for *seq != observed, which
-//                       closes the lost-wakeup window.
-//   [40] u64 reserved   always 0
+//                       send, on close, and on every dequeue from a bounded
+//                       channel (cap != 0). Receivers blocked on an empty
+//                       channel AND bounded senders blocked on a full channel
+//                       snapshot it under the lock, unlock, then futex-wait for
+//                       *seq != observed, which closes the lost-wakeup window.
+//                       Unbounded channels never block senders, so their
+//                       recv/try_recv skip the seq bump and wake.
+//   [40] u64 cap        capacity: 0 = unbounded, > 0 = bounded (max queued
+//                       values). Set once at creation by h_rt_channel_new_cap
+//                       (which panics when capacity <= 0); the legacy
+//                       h_rt_channel_new leaves it 0.
+//   [48] u64 count      number of values currently queued (0 <= count <= cap
+//                       for bounded channels); maintained under the lock and
+//                       returned by h_rt_channel_len.
 // Queue node (16 bytes payload, allocated with h_rt_alloc):
 //   [ 0] u64 value      H slot (cloned by send's clone_fn when non-zero)
 //   [ 8] u64 next       next node or 0
@@ -121,25 +131,48 @@
 //       or 0 if the thread succeeded / the error was already claimed.
 //       Repeated calls return 0. Used by the native test mode.
 //   h_rt_channel_new() -> x0 = Channel pointer
-//       Allocates a zero-initialised, empty, open channel (unbounded FIFO).
+//       Legacy ABI (kept for existing callers): allocates a zero-initialised,
+//       empty, open UNBOUNDED channel (cap = 0). Ignores X0; implemented as
+//       h_rt_channel_new_cap(0).
+//   h_rt_channel_new_cap(x0 = capacity) -> x0 = Channel pointer
+//       capacity <= 0: panics("channel capacity must be positive") with no
+//       lock held. capacity > 0: allocates an empty bounded channel whose
+//       queue may hold at most capacity values. Codegen uses this label for
+//       channel<T>(capacity); channel<T>() keeps using h_rt_channel_new.
 //   h_rt_channel_send(x0 = ch, x1 = value, x2 = clone_fn) -> (void)
 //       clone_fn != 0: calls clone_fn(value) *before* taking the channel lock
 //       and enqueues the returned slot; clone_fn == 0 stores value as-is.
-//       The queue node is allocated before taking the lock. If the channel is
-//       closed, releases the lock and panics("send() on a closed channel").
+//       The queue node is allocated before taking the lock (and reused across
+//       blocking retries). On a bounded channel that is full, blocks until a
+//       receiver (recv/try_recv) frees a slot or the channel closes: snapshots
+//       seq under the lock, unlocks, futex-waits for seq to change, re-checks.
+//       If the channel is closed before or while waiting, releases the lock
+//       and panics("send() on a closed channel") (close bumps seq and wakes
+//       all waiters, so a blocked send can never sleep through a close).
 //       Wakes any receiver blocked in recv.
+//   h_rt_channel_try_send(x0 = ch, x1 = value, x2 = clone_fn) -> x0 = 0/1
+//       Non-blocking send: 1 when enqueued, 0 when a bounded channel is full.
+//       clone_fn and node allocation behave like send. A closed channel
+//       panics exactly like send ("send() on a closed channel"), even if full.
+//       Wakes a receiver blocked in recv when it enqueues.
 //   h_rt_channel_recv(x0 = ch) -> x0 = value
 //       Blocks until a value is queued or the channel is closed and empty.
 //       Pops the oldest value (FIFO) and returns it. If closed and empty,
 //       releases the lock and panics("recv() on a closed empty channel").
+//       On a bounded channel the dequeue bumps seq and wakes all waiters so a
+//       sender blocked on a full queue resumes.
 //   h_rt_channel_try_recv(x0 = ch) -> x0 = Option block [tag,payload]
 //       Non-blocking: tag 0 (Some) with the popped value, or tag 1 (None).
 //       A closed channel with values still queued yields Some until drained.
+//       On a bounded channel a successful pop also wakes blocked senders.
 //   h_rt_channel_close(x0 = ch) -> (void)
-//       Sets closed = 1, bumps seq and futex-wakes all waiters. Idempotent.
+//       Sets closed = 1, bumps seq and futex-wakes all waiters (receivers and
+//       bounded senders; blocked senders then panic on re-check). Idempotent.
 //       Values already queued remain receivable.
 //   h_rt_channel_is_closed(x0 = ch) -> x0 = 0/1
 //   h_rt_channel_is_empty(x0 = ch) -> x0 = 0/1
+//   h_rt_channel_len(x0 = ch) -> x0 = number of values currently queued
+//       0 when empty; never exceeds cap on a bounded channel.
 //
 // Panic/locking invariants
 // -------------------------
@@ -172,9 +205,13 @@
 //   A joined thread's stack is deliberately NOT unmapped because the child
 //   may still be executing the few instructions after publishing done=1
 //   (futex wake + exit); it is reclaimed only when the process exits.
-// * The queue is unbounded (one 16-byte node per send) and the channel has a
-//   single sequence word, so send/close wake all receivers (thundering herd
-//   is harmless for correctness).
+// * The queue is a linked list with one 16-byte node per queued value, so
+//   memory grows with the number of queued values even for bounded channels
+//   (a full try_send abandons its node; the bump allocator never frees). The
+//   channel has a single sequence word shared by receivers and senders, so
+//   send/dequeue/close wake all waiters (thundering herd is harmless for
+//   correctness). Bounded channels block senders rather than dropping
+//   values; there is no send timeout and no channel select.
 // * Stacks are a fixed 1 MiB with no guard page / stack-overflow detection.
 // * No cancellation, no timed waits, no channel select.
 // * TPIDR_EL0 is owned by the thread runtime: codegen and other runtime
@@ -201,7 +238,9 @@ inline constexpr uint32_t H_CH_HEAD = 8;
 inline constexpr uint32_t H_CH_TAIL = 16;
 inline constexpr uint32_t H_CH_CLOSED = 24;
 inline constexpr uint32_t H_CH_SEQ = 32;
-inline constexpr uint32_t H_CH_SIZE = 48;
+inline constexpr uint32_t H_CH_CAP = 40;
+inline constexpr uint32_t H_CH_COUNT = 48;
+inline constexpr uint32_t H_CH_SIZE = 56;
 
 inline constexpr uint32_t H_NODE_VALUE = 0;
 inline constexpr uint32_t H_NODE_NEXT = 8;

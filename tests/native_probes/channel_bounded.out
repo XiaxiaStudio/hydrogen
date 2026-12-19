@@ -1,0 +1,7 @@
+armed=armed len=1 full=false
+first=1
+second=2
+sent=sent
+empty=true len=0
+ts=true true false len=2
+drain=Some(10) Some(11) none=None closed=true
