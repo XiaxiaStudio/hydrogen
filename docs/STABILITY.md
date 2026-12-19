@@ -38,7 +38,7 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **端到端测试**：`python3 tests/run_tests.py` → **304 passed, 0 failed**（运行 69、原生运行 69、编译失败 51、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1）。
 - **冻结 golden 回归审计**：`python3 tests/native_diff.py --write-report` → **187/187 passed**（run 69 + probe 48 + native 15 + compile_fail 51 + probe_compile_fail 4）。
 - **稳定性冒烟（ASan 编译器亦通过）**：`python3 tests/stability_smoke.py` → **44 cases, 0 failures**：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/递归多态/超大单行格式化/畸形 LSP 帧/并发与 JSON/panic 运行时压力；每项检查超时、信号终止、stderr 上限。
-- **fuzz**：`python3 tests/fuzz_smoke.py` → 270 次编译器运行 0 失败；可复现的大规模变异 fuzz `python3 tests/fuzz_campaign.py`（默认 5,000 例；`--cases/--seed` 可调）→ 5,000 例 + 2,000 例两轮 0 失败；`fuzz_smoke` 另以新种子 450 次运行 0 失败；此前 20,000 例变异 `hydrogen check` 与 3,000 例前缀 fuzz 0 崩溃、0 挂起、0 超时。
+- **fuzz**：`python3 tests/fuzz_smoke.py` → 270 次编译器运行 0 失败；可复现的大规模变异 fuzz `python3 tests/fuzz_campaign.py`（默认 5,000 例；`--cases/--seed` 可调）→ 5,000 例 + 2,000 例两轮 0 失败；`fuzz_smoke` 另以新种子 450 次运行 0 失败；此前 20,000 例变异 `hydrogen check` 与 3,000 例前缀 fuzz 0 崩溃、0 挂起、0 超时；ASan/UBSan 编译器下 `fuzz_campaign` 亦跑 2,000 例（`HYDROGEN_BIN=build/hydrogen_asan`）0 失败。
 - **ASan/UBSan**：`bash tests/run_sanitizers.sh` 覆盖前端扫描、原生构建扫描与代表性程序管线（通过）；`HYDROGEN_BIN=build/hydrogen_asan python3 tests/stability_smoke.py` 44 cases 通过；`rt_barr_test` 亦在 ASan/UBSan 下通过。
 - **格式化**：`./build/hydrogen fmt --check --quiet` 通过（含仓库全部 `.hy`）。
 - **运行时模块自测**：`rt_net` 457 checks、`rt_str` 857 cases、`rt_word` 184、`rt_sort` 29、`rt_barr`、`rt_thread`、`rt_float`、`rt_map`、`rt_io`、`rt_json`、`rt_math`、`ffi_stage2` 96、`ffi_prod`。

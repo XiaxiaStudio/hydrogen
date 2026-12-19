@@ -12,13 +12,14 @@ and write bounded stderr.  Intended for periodic stability checks:
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import random
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-HYDROGEN = ROOT / "build" / "hydrogen"
+HYDROGEN = pathlib.Path(os.environ.get("HYDROGEN_BIN", str(ROOT / "build" / "hydrogen")))
 CORPUS_DIRS = [
     "tests/run", "tests/compile_fail", "tests/native", "tests/native_probes",
     "tests/test_blocks", "tests/fmt", "examples",
@@ -96,11 +97,14 @@ def main() -> int:
             (work / f"timeout_{i}.hy").write_bytes(bytes(s))
             print(f"FAIL timeout case {i} saved to timeout_{i}.hy")
             continue
-        if r.returncode not in (0, 1) or len(r.stderr) > args.max_stderr:
+        err = r.stderr
+        sanitizer = (b"AddressSanitizer" in err or b"UndefinedBehaviorSanitizer" in err
+                     or b"runtime error:" in err)
+        if r.returncode not in (0, 1) or len(err) > args.max_stderr or sanitizer:
             failures += 1
             (work / f"crash_{i}.hy").write_bytes(bytes(s))
-            print(f"FAIL case {i}: rc={r.returncode} stderr={len(r.stderr)} bytes "
-                  f"(saved crash_{i}.hy)")
+            print(f"FAIL case {i}: rc={r.returncode} stderr={len(err)} bytes "
+                  f"sanitizer={sanitizer} (saved crash_{i}.hy)")
             if failures >= 10:
                 break
     print(f"fuzz campaign: cases={args.cases} seed={args.seed} failures={failures}")
