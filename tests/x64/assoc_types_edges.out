@@ -1,0 +1,35 @@
+first=i7 false swrap
+tag:news false i42
+empty true true
+swrap:first=i7 i42:tag:news
+named named-wrap named-wrap named-wrap
+q 10 nn bb bb
+qual 7 bx named-wrap
+boxed boxed-i5 boxed-shi boxed-true
+bfirst 5 hi true
+bdesc first=i5 first=shi first=true
+bmeta sboxed-i5 sboxed-shi sboxed-true
+bshow i5 shi true
+boxed_tag i5 shi
+getor 8 77 hi
+geneach i6 sthi false|false
+allfirsts [1, 2] [a, b] []
+mapfirst i15 s[hi] none
+nested deep first=sdeep sboxed-sdeep
+nestedw 9 first=i9 swrap
+selfref 5 4
+inc 50 7 c:i6:i5 mi15 {msq5}
+dec 60 -38 c:sd4:i-4 oi-24 {osq-8}
+bm 7 c:sz:i7 mi21 {msq7}
+outs 6 d4 d4 z
+combine abab 42
+wrap_item i8 sv7/sv7
+tag_item stnews i4/i4
+box_item i8 true/true
+3 3 4 5 str 6 nested named tag
+W 1
+T t
+S s
+B bx
+prim first=i12 int 12
+boxprim first=i33 33

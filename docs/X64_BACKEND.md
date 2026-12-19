@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64 与 `Box<T>`/递归类型/`dyn Trait`/Int 范围/结构体模式：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与剩余限制见 §14–§20（剩余：`Iterator<T>` 协议、关联类型/泛型 trait 方法、Array 自定义比较器），未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64 与 `Box<T>`/递归类型/`dyn Trait`/Int 范围/结构体模式：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与完整限制见 §14–§21：x86-64 Linux 语言面已无 `x64 backend:` 不支持项（跨目标审计 166/166 全部与 ARM64 golden 一致；`Iterator<T>` 协议、关联类型/泛型 trait 方法与 `Array.sort` 边界均逐字节一致；语言中并不存在用户自定义排序比较器——`sort()` 仅支持 Int/Float/String，与 ARM64 一致，详见 §21.3），剩余仅为 x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频）、真实 x86-64/Windows 主机实机验证与性能优化，未发布。
 
 ## 1. 目标与约束
 
@@ -709,3 +709,77 @@
 ### 20.7 合并 main 后最终复测（2026-12-20，关联类型 + 音频 + FFI）
 
 - `run_tests` **450/0**；`native_diff` **302/302**；x64 套件 **204/204**（168 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）；语料 **166 = 159 匹配 / 7 不支持 / 0 失败**（剩余：迭代器协议 4 = `iterators_core`/`iterators_consumers`/`iterators_for_control`/`iterators_semantics`，关联类型/泛型 trait 方法 3 = `assoc_types_basic`/`assoc_types_generic`/`generic_trait_methods`）；stability 44；games 38；windows 本地 174；fmt pass。FFI 与 Box/dyn/模式在同一树共存，`tests/x64/threads_shared.hy` 竞态修复保留。
+
+## 21. 阶段三 e 收尾：`Iterator<T>` 协议、关联类型/泛型 trait 方法与 Array 排序核查（0.5.0-dev）
+
+> 本节记录 x64 后端最后三个语言面差距的关闭：内建 `Iterator<T>` 协议、trait 关联类型/泛型 trait 方法，以及文档中遗留的“Array 自定义比较器”。改动只集中在 `src/x64_codegen.cpp`：`src/x64_runtime.*`、`src/x64.*`、`src/x64_win.cpp`、`src/pe64.*`、`src/main.cpp`、ARM64 后端、解析/语义/类型层均未改动，也没有新增运行时标签（迭代器与 trait 派发全部复用既有 `h_rt_alloc`/`h_rt_arr_new`/`h_rt_arr_push`/`h_rt_map_keys`/`h_rt_map_values`/`h_rt_option_some`/`h_rt_option_none`/`h_rt_str_len` 与闭包间接调用 ABI）。§20 末尾剩余的 4 个迭代器语料与 3 个关联类型/泛型 trait 方法语料由本节解锁，跨目标审计达到 **166/166 全部金标一致、0 不支持、0 失败**。
+
+### 21.1 `Iterator<T>` 协议
+
+- **表示与状态机节点（与 ARM64 同构）**：迭代器值是 `h_rt_alloc` 分配的 8 字节槽堆指针，节点布局 `node[0]=next_fn`、`node[8]=clone_fn`、`node[16..]` 为各 kind 的状态槽（全部 8 字节 H 值槽，Float 元素以 IEEE-754 位模式传递）：
+  - `next_fn(RDI=node) -> RAX=元素位模式, RDX=has_value(0/1)`：叶子迭代器从自身状态克隆出拥有所有权的元素（Array/Map 快照中的聚合元素深克隆），适配器把元素传给闭包或移动进 `IterPair`/`Indexed`；
+  - `clone_fn(RDI=node) -> RAX=深拷贝节点`：递归克隆子迭代器、深克隆 Array 源持有的数组并复制计数器/剩余计数/状态标记；闭包（函数值）不可变，按指针共享。因此任意迭代器值在 `let`/赋值/返回/结构体与枚举/数组/Map/Option/Result/闭包捕获/泛型实例中的复制都得到独立状态机（值语义），`next` 只推进接收者本身（sema 要求可变 place，x64 不做快照克隆）。
+  - 节点尺寸：Array/Map/Filter/FilterMap/Take/Skip/Zip/Enumerate 32 字节；String/Chain 40 字节；Range 48 字节（含 inclusive 标志与“已到末端”防回绕标记，使 `(INT64_MAX..=INT64_MAX).iter()` 只产出一次且永不溢出回绕）。
+- **类型系统接线**：`checkValueTypeRec` 接受 `TypeKind::Iterator` 并递归校验元素类型；`needsClone(Iterator)=true`；`typeKey` 增加 `t[<elem>]`；`emitCloneHelper` 的 Iterator 分支调用节点 `[8]` 的 `clone_fn`（`mov RAX,[RDI+8]; call RAX`）。`Iterator` 自身仍与 ARM64 一样不可格式化、不可相等比较（sema 拒绝；若含 Iterator 字段的聚合到达格式化 helper，`emitStrHelper` 补上与 ARM64 一致的清晰诊断 `cannot format a value of type 'Iterator<...>'`，而不是输出空串）。
+- **源**：`Array.iter()/into_iter()` 先对数组做深克隆快照（`evalOwned` 语义；`Array` 在迭代开始后被 `push`/索引赋值修改不影响迭代器，迭代器内部的元素聚合保持独立）；`String.iter()/into_iter()` 保存 String 指针、长度快照与字节下标，逐字节产出 1 字节 String（UTF-8 多字节按字节迭代，与 ARM64 相同）；`Map.keys_iter()/values_iter()/iter()/into_iter()` 通过既有 `h_rt_map_keys`/`h_rt_map_values`（带 clone 回调）构造快照数组，再包装为 Array 迭代器或两者的 Zip（元素为 `IterPair<K,V>`）；`(lo..hi).iter()/into_iter()`、`(lo..=hi).iter()` 左到右求值边界并构造 Range 迭代器。`for x in map` 仍由 sema 拒绝（与 ARM64 一致），只能经 `map.iter()`/`keys_iter()`/`values_iter()`。
+- **适配器**（全部由队列按需发射按 `(kind, elem, inner, second)` 去重的专用 `next_fn`/`clone_fn`，标签 `.x64itn_N`/`.x64itc_N`）：
+  - `map(f)`：保存子迭代器与闭包，`next` 调用子 `next_fn`，把子元素（owned）传给闭包，闭包结果（Float 从 XMM0 取位模式）作为新元素；元素类型可为任意值类型（含聚合/迭代器）。
+  - `filter(f)`：循环拉取子元素直到闭包返回 true；`filter_map(f)`：循环拉取并把闭包返回的 `Option<U>` 的 Some payload 作为元素，None 继续（若子迭代器提前耗尽则结束）。
+  - `take(n)`/`skip(n)`：`n<=0` 时 take 不拉取直接空、skip 不跳过直接传递（与 ARM64 相同；测试含负数）；take 在子迭代器提前耗尽时把剩余计数清 0 并结束；skip 计数同步在节点槽中。
+  - `zip(other)`：每次 `next` 先后拉取左右；任一侧耗尽即结束（左先被拉取，因此右侧较短时左侧会多拉取并丢弃一个元素、左侧较短时右侧不再拉取；测试用 Channel 侧效应钉死该顺序，与 ARM64 逐字节一致）。
+  - `enumerate()`：保存子迭代器与当前下标，每次产出 `Indexed<T>{index, value}` 并自增。
+  - `chain(other)`：保存两个子迭代器与阶段标记；先耗尽 first，再切换到 second（不提前拉取 second）。
+  - `rev()`：**急切语义**——先把（有限）迭代器完整 collect 进新数组，原地交换元素槽反转，再返回该数组的 Array 迭代器；因此 `rev()` 调用时即触发源上的全部副作用（Channel 测试确认），`rev().take(0)` 仍会完整物化源；`rev().rev()` 恢复原顺序。空/单元素/字符串/过滤后/链式 rev 均按此语义工作。
+- **消费操作**：`next()` 返回 `Option<T>`（`h_rt_option_some`/`h_rt_option_none`，Float payload 以位模式存入并在 `unwrap` 时转回 XMM0）；`collect() -> Array<T>`（空数组起步逐个 `h_rt_arr_push`，元素按 owned 槽写入）；`count()`；`any(f)`/`all(f)`/`find(f)`（短路，空迭代器上 any=false、all=true、find=None）；`fold(init, f)`/`reduce(init, f)`（初始值先深克隆/拥有，闭包逐次产出新累加器；Float 累加器经 XMM0 往返，聚合/String 累加器正常持有；空迭代器返回初始值）；`last()`；`nth(n)`（`n<0` 直接 None；快照消费，不影响原迭代器；空或越界 None）。所有快照型消费者都先克隆接收者（见上），因此对同一迭代器多次 `collect`/`nth`/`last` 互不影响，只有 `next` 原地推进。
+- **`for x in it`**：求值一次可迭代表达式并克隆为循环局部状态机（字段/变量/数组元素/Map 值位置均快照），每轮调用 `next_fn` 并把元素位模式存入循环变量（Float 元素在读取时转 XMM0）；`break`/`continue`/`return`/`?` 复用既有循环/返回标签，嵌套循环与适配器链（`rev`/`zip`/`enumerate`/`chain`/`filter` 等）均工作；`while let Option::Some(v) = it.next()` 同步工作。`for x in it` 不推进原变量，循环结束后原迭代器仍在起始位置（与 ARM64 相同）。
+- **内建结构与聚合**：`IterPair<A,B>{first, second}` 与 `Indexed<T>{index, value}` 由 sema 注册为普通内置泛型结构体，x64 通过普通 struct clone/eq/str/字段访问/模式匹配路径处理（`zip` 与 `enumerate` 的 `next_fn` 直接 `h_rt_alloc(16)` 写入两个 8 字节槽）。迭代器值可放入 struct 字段（含泛型 struct `ItBox<T>`）、`Array<Iterator<T>>`、`Map<String, Iterator<T>>`、`Option`/`Result`/`Box`、枚举 payload、闭包捕获与返回值、泛型函数参数/返回值；所有拥有位置经 Iterator clone helper 深拷贝，节点不释放（bump 分配器）。
+- **闭包调用与帧**：`next_fn`/`clone_fn` 由 `helperPrologue`/`helperEpilogue` 生成标准帧；闭包经既有 `emitClosureCallWithArgSlots`（R10=env、RAX=code、实参按 x64 H 调用约定暂存到 16 字节槽并装载 RDI..R9/XMM0..XMM7）调用，Float 结果/实参在 XMM0 与位模式槽之间转换。辅助函数按需进入既有工作队列（受 8192 实例化预算约束），其请求的 clone helper 进入既有队列随后由 `emitPendingHelpers` 发射。
+- **Windows**：迭代器节点/辅助函数只调用平台中立的 `h_rt_alloc`/`h_rt_arr_new`/`h_rt_arr_push`/`h_rt_map_keys`/`h_rt_map_values`/`h_rt_option_some`/`h_rt_option_none`/`h_rt_str_len` 与静态字符串/闭包调用，不含系统调用；`movAbs` 在 Windows 目标自动走 RIP 相对 `lea`，因此 `Iterator<T>` 协议在 PE 目标同样可用（纯语言夹具 `iterators_core`、`iterators_semantics`、`iterator_edges` 已验证可产出 PE 映像；使用 `Channel` 的测试仍按 §17 给出既有的 Windows 不支持诊断）。
+
+### 21.2 关联类型与泛型 trait 方法
+
+- **移除入口守卫**：删除 `X64Codegen::run()` 开头对“含关联类型的 trait / 含泛型方法的 trait”的一揽子 `NativeUnsupported` 检查；所有 trait 都按既有静态分派路径编译。
+- **投影归一化**：`concrete()` 在按当前 `subst_` 替换类型参数后调用 sema 的 `normalizeProjectionType(out, sem_)`，与 ARM64 `NativeCodegen::concrete()` 一致：单态化后的 `T::Item`、`T::Inner::Item`、`<T as Trait>::Item`、具体 `Wrap::Item`/`Boxed<String>::Item`、嵌套投影在每次布局/克隆/相等/格式化/参数类型查询前归一化为实现绑定的具体类型（泛型 impl 的绑定会继续代入 impl 类型实参）；符号投影（仍带未绑定 `TypeParam`）保持符号直到单态化。若仍有未归一的 `Projection`（语义层本应拒绝）到达代码生成，`checkValueTypeRec`/`typeKey` 给出清晰的 `unresolved associated type projection '...'` 诊断（对齐 ARM64 行为）。
+- **trait 静态分派与泛型方法单态化**：`evalMethodCall` 的 `MethodKind::Trait` 分支（非 `dyn`）按 ARM64 的实现补齐：`typeArgs = implArgs + e->method_type_args`；校验方法类型实参数量与 `mi.method_type_params` 一致；用 impl 全部类型实参（impl 自身类型参数 + 方法级类型参数）构造 `msub` 代入方法签名参数类型，再经 `concrete()` 归一化；`ensureMethod(impl, mIdx, typeArgs)` 以 impl + 类型实参 + 方法类型实参为键单态化发射方法体（`emitMethod` 将 impl 类型参数绑定到 `owner_id` 的前 `type_param_count` 个索引、方法级参数绑定到后续索引，与 sema 的 `owner_id` 编号一致）。默认方法由 sema 克隆进每个 trait impl 的 `methods`；默认方法体中对 `Self::Item` 的引用与对自身/其它 trait 方法（含被 impl 覆盖的方法）的调用在具体 impl 的静态分派下解析，泛型 impl（如 `impl<T: Show> Container for Boxed<T>`）与泛型 trait 方法（如 `fn map_item<U: Show>(self, f: fn(Self::Item)->U)`）组合时按 `implArgs + [U]` 分别单态化。对象安全限制不变：带关联类型或泛型方法的 trait 不能被 `dyn`（sema 拒绝）。
+- **impl 目标匹配**：`resolveTraitImpl` 的递归匹配规则补充 `TypeKind::Iterator`/`TypeKind::Channel`（与 `Array`/`Box`/`Map`/`Function` 一样递归匹配类型实参），使 Box/原始类型/泛型 struct 的 trait impl（测试覆盖 `impl Container for Int`、`impl Container for Box<Int>`、`impl<T: Show> Container for Boxed<T>` 等）正确绑定 `implArgs`；trait impl 目标本身仍受 sema 限制（struct/enum/Int/Float/Bool/String/Box）。
+- **测试覆盖**：`assoc_types_basic`/`assoc_types_generic`/`generic_trait_methods` 三个语料解锁；新增 `assoc_types_edges` 覆盖自引用绑定 `type A = Self::B`、同一类型多 trait 同名关联类型的限定投影 `<Wrap as Container>::Item` vs `<Wrap as Named>::Item`、嵌套符号投影 `T::Inner::Item`/`<T::Inner as Container>::Meta`、关联类型出现在 struct 字段/数组/Option/Map/枚举 payload/类型别名/函数参数与返回/闭包参数类型、泛型 impl 的关联类型绑定为类型参数、泛型 trait 方法默认实现/覆盖/方法级 bound、默认方法链式调用被覆盖方法、原始类型与 Box 目标的 trait impl、关联类型上的 bound 直接方法调用（`v.show()` 经 `Item: Show`）等；与 ARM64 golden 逐字节一致。
+
+### 21.3 Array `sort` 与“自定义比较器”核查
+
+- **核查结论：语言中不存在用户自定义比较器**。`docs/SPEC.md` 的 Array 方法表写明 `sort` 无参数且只支持 `Int`/`Float`/`String` 元素；sema 的 `Array.sort` 分支为 `needArgs(0)` + `isOrderable(T)`（仅 Int/Float/String），对带比较器/闭包实参的调用在语义层直接报参数个数错误，对 struct/enum 等元素类型报 `sort() requires Int, Float, or String elements`；解析器也没有 `sort_by` 或比较器语法。ARM64 后端没有任何用户比较器代码路径：`sort` 只按元素类型选择 `h_rt_arr_sort_int`（Int）、`h_rt_barr_sort`（Bool，但 sema 不允许 Bool 排序）或 `h_rt_arr_sort` + `ensureCmpHelper(T)`（Float/String）。此前 README/SPEC 中“Array 自定义比较器”只是早期阶段计划条目的遗留措辞，从未成为语言特性；x64 后端也不存在对应的拒绝分支（本次未找到任何 `x64 backend:` 自定义比较器诊断）。
+- **x64 现状与 ARM64 对照**：`x64_codegen` 的 `sort` 分支同样无参数，使用 `h_rt_arr_sort(RDI=arr, RSI=cmp)` 与 `ensureCmpHelper` 生成的按类型比较函数：Int 按有符号序、Float 按有序比较（unordered/NaN 返回 0）、String 字节序、Bool 按 0/1（sema 层与 ARM64 一样拒绝 Bool 排序）；`h_rt_arr_sort` 与 ARM64 参考实现同为原地堆排序。`array_sort_edges` 夹具对空数组/单元素/重复值/INT64 极值/已排序/逆序/70 元素混合、Float 负数/大数/NaN/±0.0（用 `1.0 / x` 观察 ±inf 证实 -0.0 与 0.0 的排序相对次序与 ARM64 一致）、String 字节序（含空串、前缀、大小写、UTF-8 多字节）、`orig` 与拷贝/别名的值语义、结构体字段与 Map 值中的数组排序、迭代器/`chars()`/Map `values_iter` 产出的数组排序、先 `push`/`insert`/`remove` 再排序等全部与 ARM64 逐字节一致（输出含 NaN 的具体位置）。既有 `array_methods`/`map_methods` 等排序夹具也保持通过。
+- **保持现状**：未改动既有 `sort()` 行为与比较 helper；没有新增语言/sema/AST 支持以避免与 ARM64 行为分叉（ARM64 也不支持自定义比较器）。
+
+### 21.4 测试与夹具（`tests/x64/**`、`tests/x64_corpus_audit.py`）
+
+- **解锁语料（7 个）**：`tests/run/iterators_core`、`iterators_consumers`、`iterators_for_control`、`iterators_semantics`、`assoc_types_basic`、`assoc_types_generic`、`generic_trait_methods` 均以 x64 编译并经 qemu 运行与 ARM64 golden 逐字节一致。跨目标审计：**total=166 matched=166 unsupported=0 compiled_no_golden=0 failures=0**（基线 159/7）。
+- **新增 `tests/x64` 夹具（4 个；`.out` 均由 ARM64 原生后端在相同最小环境下运行采集，并与 `--target=x86_64-linux` + `qemu-x86_64-static` 的 stdout/exit/空 stderr 逐字节比对一致后落盘；均无 `.exit`/`.err`）**：
+  - `iterator_edges`：纯语言（不依赖 Channel/IO，可交叉编译到 Windows PE）的迭代器语义边界——数组/Map/struct/Option/Result/枚举 payload/Array/Map 值与闭包捕获的快照与复制独立性、`ItBox<T>`/`PairBox<A,B>` 泛型结构体字段、函数返回/泛型 `wrap`/`isolate`、`map` 返回 `Slot` 枚举与嵌套迭代器 `Array<Iterator<Int>>`、`take(0)`/负数 `take`/`skip`/超界、`zip` 两侧最短、`chain` 多种来源、`enumerate`+`zip`、`rev` 空/单元素/字符串/过滤/二次反转、`nth` 快照与负/越界、空迭代器上 `last`/`nth`/`find`/`any`/`all`/`count`/`fold`/`reduce`、String/Float/Bool/聚合元素经全部适配器/消费者、`(INT64_MAX..=INT64_MAX)`/`(INT64_MIN..=INT64_MIN+1)` 与负/逆范围、字符串 UTF-8 字节迭代、`for` over `rev().enumerate()`/`zip`/`skip().take()`/Map 值快照/结构体字段快照、嵌套循环、`while let`、`return`/`?`/`break`/`continue`、闭包捕获/返回/参数迭代器、`for x in h.it` 快照等。
+  - `iterator_early_exit`：用 `Channel` 记录源闭包侧效应，验证 `take(0)` 不拉取、`skip(n).take(m)`、`find`/`any`/`all`/`nth` 短路与精确拉取次数、`filter_map` 首个匹配、`rev()` 急切物化（消费前已拉完；`rev().take(0)` 仍物化）、`zip` 左右侧的精确拉取（右侧短时左侧多拉取一个并丢弃、左侧短时右侧不多拉取、`zip(take(0))` 左侧拉一次右侧零次）、`chain` 切换时机、`for`+`break`、`count`/`fold`/`last` 全量消费、空源不拉取（输出与 ARM64 逐字节一致）。
+  - `assoc_types_edges`：见 21.2 的覆盖清单（多个 trait/关联类型、限定与嵌套投影、泛型 impl、泛型 trait 方法默认/覆盖/方法级 bound、primitive/Box 目标 impl、自引用绑定、投影在聚合/别名/闭包参数中的使用等）。
+  - `array_sort_edges`：见 21.3 的排序边界清单。
+- `tests/x64/unsupported/` 保持 1 个负例（`polymorphic_recursion`）；未新增负例（迭代器/关联类型/泛型 trait 方法不再有 x64 专属不支持诊断）。
+- **计数**：`tests/x64/run_x64_tests.py` **208 passed, 0 failed** = 172 正向/panic 夹具 + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF 检查（基线 204 = 168+1+14+21，新增 4 个正向夹具）。
+- **Windows 交叉构建**：纯语言夹具 `iterators_core`、`iterators_semantics`、`iterator_edges`、`assoc_types_basic`、`assoc_types_generic`、`generic_trait_methods`、`assoc_types_edges`、`array_sort_edges` 以 `--target=x86_64-windows` 均成功产出 PE 映像；`iterators_consumers`/`iterators_for_control`/`iterator_early_exit` 含 `Channel`，按 §17 既有诊断清晰拒绝（`type 'Channel<Int>' is not supported by the x86_64-windows target yet`），不产生半成品。Windows 本地 174 项结构化/CLI 测试保持通过。
+
+### 21.5 验证
+
+- `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
+- `python3 tests/run_tests.py`：**450 passed, 0 failed**（与基线一致）。
+- `python3 tests/native_diff.py --write-report`：**TOTAL: 302/302 passed, 0 failed**（仅时间戳/耗时/二进制哈希报告 churn，提交前已恢复 `tests/native_diff_report.md`）。
+- `python3 tests/x64/run_x64_tests.py`：**208 passed, 0 failed**（172 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）。
+- `python3 tests/x64_corpus_audit.py`：**total=166 matched=166 unsupported=0 compiled_no_golden=0 failures=0**。
+- `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**；`python3 tests/games/run_game_tests.py`：**38 passed, 0 failed**。
+- `python3 tests/windows/run_windows_tests.py`（本地）：**174 passed, 0 failed**。
+- `bash tests/run_sanitizers.sh`：通过（sanitized 编译器下前端/native 扫描与 x64 全量夹具 208/208；无 ASan/UBSan 报告）。
+- 交叉验证局限同前：x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；真实 x86-64 主机与真实 Windows 主机未运行（Windows 仅本地结构化/交叉构建验证）。
+
+### 21.6 剩余限制与注意
+
+- **语言面已无剩余 `x64 backend:` 不支持项**（x86-64 Linux）：迭代器协议、关联类型/泛型 trait 方法、Array `sort`（Int/Float/String）与既有全部特性均可编译运行；语料 166/166 一致。剩余工作仅为 x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频；含 `Channel`/线程的迭代器测试在 Windows 目标仍按 §17 清晰拒绝）、真实主机验证与性能优化。
+- **`Array.sort` 没有用户比较器**：`sort()` 仅接受 0 个实参且元素限 Int/Float/String（与 sema/SPEC/ARM64 一致）；没有 `sort_by` 语法。不要把“Array 自定义比较器”当作 x64 缺失项；若未来语言层新增比较器，需要 parser/sema/ARM64/x64 同步设计。
+- 迭代器 clone 保守：x64 对所有拥有位置统一深克隆（包括 fresh 表达式结果，如链式适配器的中间临时值），语义与 ARM64 一致但多常数级分配；节点与克隆不回收（bump 分配器）。`rev()` 需物化整个有限迭代器到数组（内存 O(n)，与 ARM64 一致）。
+- 迭代器辅助函数的种类×元素类型组合计入既有 8192 工作队列预算，且类型深度上限 32（与 ARM64 对齐）；极端多元素类型的程序会得到清晰的 `too many generic/helper instantiations` 诊断。
+- `zip` 在右侧较短时会先拉取并丢弃左侧一个元素，`skip`/`take` 的负数语义为 take 空、skip 不跳过，`rev` 急切物化，`for` 对迭代器变量/字段做快照——这些都与 ARM64 逐字节一致并被新夹具钉死，不能按“更直观”的语义随意更改。
+- `Iterator<T>` 自身不可格式化/相等比较（sema 拒绝，与 ARM64 一致）；含 Iterator 字段的聚合的格式化在代码生成阶段以 `cannot format a value of type 'Iterator<...>'` 清晰诊断（对齐 ARM64 报错文本，仅前缀为 `x64 backend:`）。
+- 真实 Windows 主机执行未验证（`win` 关机）；本地 174 项 Windows 测试与纯语言夹具的 PE 构建通过，PE 映像未在本机执行。
