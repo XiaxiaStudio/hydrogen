@@ -2163,15 +2163,12 @@ struct X64Codegen::Impl {
                 }
                 a_.mov(RAX, Mem::indexed(R8, R9, 8, 16));
                 maybeCloneValue(et);
-                if (isFloatType(et)) {
-                    a_.movqFromXmm(R11, XMM0);
-                    a_.mov(RDI, R11);
-                } else {
-                    if (!et || et->kind == TypeKind::Unit || et->kind == TypeKind::Never) {
-                        a_.movImm(RAX, 0);
-                    }
-                    a_.mov(RDI, RAX);
+                if (!et || et->kind == TypeKind::Unit || et->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
                 }
+                // Element is loaded from memory as raw 8-byte bits (including
+                // Float bit patterns), so pass RAX directly; XMM0 is stale.
+                a_.mov(RDI, RAX);
                 a_.call("h_rt_option_some");
                 a_.jmp(doneL);
                 a_.bind(emptyL);
@@ -2194,15 +2191,11 @@ struct X64Codegen::Impl {
                 a_.mov(Mem::at(R8, 0), R9);
                 a_.mov(RAX, Mem::indexed(R8, R9, 8, 16));
                 maybeCloneValue(et);
-                if (isFloatType(et)) {
-                    a_.movqFromXmm(R11, XMM0);
-                    a_.mov(RDI, R11);
-                } else {
-                    if (!et || et->kind == TypeKind::Unit || et->kind == TypeKind::Never) {
-                        a_.movImm(RAX, 0);
-                    }
-                    a_.mov(RDI, RAX);
+                if (!et || et->kind == TypeKind::Unit || et->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
                 }
+                // Raw element bits (including Float bit patterns) live in RAX.
+                a_.mov(RDI, RAX);
                 a_.call("h_rt_option_some");
                 a_.jmp(doneL);
                 a_.bind(emptyL);
@@ -2709,6 +2702,49 @@ struct X64Codegen::Impl {
         return argSlots;
     }
 
+    // Evaluate arguments 1..n-1 of `e` left-to-right, storing their raw
+    // values (Float bit patterns included; no conversion and no cloning) in
+    // fresh frame slots.  Literal-format print/println/format convert these
+    // slots after all arguments have been evaluated, matching the ARM64
+    // backend's observable behaviour when an array argument is mutated by a
+    // later argument (e.g. println("{} {}", a, a.pop())).
+    std::vector<int> evalRawFormatArgs(const ExprPtr& e) {
+        std::vector<int> argSlots;
+        for (size_t k = 1; k < e->args.size(); ++k) {
+            evalExpr(e->args[k]);
+            TypePtr t = concrete(e->args[k]->type);
+            int slot = allocSlot();
+            if (t && t->kind == TypeKind::Float) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(slot), R11);
+            } else if (!t || t->kind == TypeKind::Unit || t->kind == TypeKind::Never) {
+                a_.movImm(RAX, 0);
+                a_.mov(slotMem(slot), RAX);
+            } else {
+                a_.mov(slotMem(slot), RAX);
+            }
+            argSlots.push_back(slot);
+        }
+        return argSlots;
+    }
+
+    // Load a raw value previously stored by evalRawFormatArgs and convert it
+    // to a String pointer in RAX.
+    void emitRawArgToStr(int slot, const TypePtr& tIn, const SourceLoc& loc) {
+        TypePtr t = concrete(tIn);
+        if (t && t->kind == TypeKind::Float) {
+            a_.mov(R11, slotMem(slot));
+            a_.movqToXmm(XMM0, R11);
+            emitValueToStr(t, loc);
+        } else if (!t || t->kind == TypeKind::Unit || t->kind == TypeKind::Never) {
+            a_.movImm(RAX, 0);
+            emitValueToStr(t, loc);
+        } else {
+            a_.mov(RAX, slotMem(slot));
+            emitValueToStr(t, loc);
+        }
+    }
+
     // Dynamic format string (non-literal fmt): evaluate the format expression
     // first, then every argument left-to-right, and let the runtime parser
     // h_rt_format_args produce the final String in RAX ({{ / }} / {} plus
@@ -2742,9 +2778,9 @@ struct X64Codegen::Impl {
         }
         if (e->args.size() >= 2) {
             if (e->args[0]->kind == Expr::Kind::StringLit) {
-                // Literal format: evaluate and convert every argument
-                // left-to-right before writing (matches ARM64).
-                std::vector<int> argSlots = evalFormatArgs(e);
+                // Literal format: evaluate every argument left-to-right into
+                // raw slots first, then convert and write (matches ARM64).
+                std::vector<int> argSlots = evalRawFormatArgs(e);
                 std::string ferr =
                     validateFormatLiteral(e->args[0]->str_value, e->args.size() - 1);
                 if (!ferr.empty()) unsupported(e->args[0]->loc, "invalid format string: " + ferr);
@@ -2754,7 +2790,10 @@ struct X64Codegen::Impl {
                         if (p.argIndex < 0 || static_cast<size_t>(p.argIndex) >= argSlots.size()) {
                             unsupported(e->loc, "format string argument index out of range");
                         }
-                        a_.mov(RDI, slotMem(argSlots[static_cast<size_t>(p.argIndex)]));
+                        size_t idx = static_cast<size_t>(p.argIndex);
+                        emitRawArgToStr(argSlots[idx], e->args[idx + 1]->type,
+                                        e->args[idx + 1]->loc);
+                        a_.mov(RDI, RAX);
                     } else {
                         if (p.text.empty()) continue;
                         loadStrValue(RDI, p.text);
@@ -2793,7 +2832,7 @@ struct X64Codegen::Impl {
             evalDynamicFormatCall(e);
             return;
         }
-        std::vector<int> argSlots = evalFormatArgs(e);
+        std::vector<int> argSlots = evalRawFormatArgs(e);
         std::string ferr = validateFormatLiteral(e->args[0]->str_value, e->args.size() - 1);
         if (!ferr.empty()) unsupported(e->args[0]->loc, "invalid format string: " + ferr);
         auto pieces = parseFormatPieces(e->args[0]->str_value);
@@ -2805,7 +2844,8 @@ struct X64Codegen::Impl {
                 if (p.argIndex < 0 || static_cast<size_t>(p.argIndex) >= argSlots.size()) {
                     unsupported(e->loc, "format string argument index out of range");
                 }
-                a_.mov(RAX, slotMem(argSlots[static_cast<size_t>(p.argIndex)]));
+                size_t idx = static_cast<size_t>(p.argIndex);
+                emitRawArgToStr(argSlots[idx], e->args[idx + 1]->type, e->args[idx + 1]->loc);
             } else {
                 if (p.text.empty()) continue;
                 loadStrValue(RAX, p.text);

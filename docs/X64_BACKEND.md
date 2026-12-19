@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段二：标量/控制流/函数/数组/字符串基础 + struct/enum/Option/Result/`?`/match/guard/or-pattern/值语义深克隆与相等。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；其余语言/运行时特性见 §9.4，未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 b：标量/控制流/函数/数组/字符串基础 + struct/enum/Option/Result/`?`/match/guard/or-pattern/值语义深克隆与相等 + 迭代/字符串索引/动态格式串 + Float 格式化与数学内置（与 ARM64 逐位一致）、聚合格式化、String 完整方法集、Array 非闭包方法、`const` 惰性初始化。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与剩余限制见 §11，未发布。
 
 ## 1. 目标与约束
 
@@ -187,3 +187,44 @@
 - ARM64 回归：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **198/198**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过。合并后修复 ARM64 `ldLocal` 长偏移覆盖 X16 的误编译（新增 `tests/run/long_slot_ops`、`large_frame_repro`；x64 输出与 ARM64/golden 一致）。
 - ASan/UBSan：`bash tests/run_sanitizers.sh` 通过（sanitizer 编译器下 x64 86/86，无 ASan/UBSan 报告）。
 - 交叉验证局限同阶段一/二：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成；x86-64 主机本地执行路径已实现，但本环境无 x86-64 主机，未实机运行。
+
+## 11. 阶段三 b 实施状态：Float 数学/格式化、聚合格式化、String/Array 方法与 `const`（0.5.0-dev）
+
+> 本节记录阶段三 b 的增量；`src/x64.*`（编码器/ELF 生成器）与 ARM64 后端未改动。§10.3 中“Float 格式化、聚合格式化、String `split`/`chars`/`replace`/`repeat`/`parse_int`/`parse_float`、Array 非闭包方法、`const`”已由本节支持，§10.3 其余限制保持不变。
+
+### 11.1 运行时与数学（与 ARM64 逐位一致）
+
+- `src/x64_runtime.*` 新增标签（均遵守 §3 调用约定，保持 RBX/RBP/R12-R15 与 RSP，调用前 RSP 16 字节对齐）：
+  - `h_rt_float_to_str(RDI=double bits) -> String`：与 ARM64 运行时一致的 15 位有效数字 `%g` 风格格式化（固定/科学计数阈值、去尾零、`0`/`-0`/`inf`/`-inf`/`nan`）。
+  - `h_rt_fmod(RDI=a bits, RSI=b bits) -> bits`：精确 IEEE-754 fmod（二进制定点长除），服务 Float `%`。
+  - `h_rt_sin`/`h_rt_cos`/`h_rt_tan`/`h_rt_log`/`h_rt_exp`/`h_rt_pow`：ARM64 参考算法（`src/native_rt_math.cpp`）的逐步骤移植。sin/cos/tan 使用 Cody-Waite（三分量 pi/2，FMA 约减）+ 修正循环，`|x| >= 2^52` 切换到 Payne-Hanek（只读 1344-bit 2/pi 表、32-bit limb 乘法、62-bit 小数窗口），随后同一组 19/18 阶 Taylor 多项式与象限对称；log 归一化 m∈[sqrt(1/2),sqrt(2))，u=(m-1)/(m+1) 的 11 项 atanh 级数 + 两段 ln2；exp 用两段 ln2 约减 + 14 阶多项式 + `2^k` 及次正规/上溢两段缩放；pow 完整实现 ARM64 的特殊值、静默/信号 NaN 传播、整数指数二进制幂、负指数溢出回退与 `exp(y*ln x)` 一般路径。
+  - x86-64 基线无 FMA3，因此模块内发射软件 IEEE-754 FMA 辅助 `x64_fma(a,b,c)` / `x64_fmsub(a,b,c)`：106-bit 精确乘积 + 192-bit 对齐累加器 + sticky 位，单次 round-to-nearest-even（含次正规、溢出、符号零、NaN/Inf、tie-to-even）。ARM64 源码中的每个 `fmadd`/`fmsub` 在 x64 端都有唯一对应的 `x64_fma`/`x64_fmsub` 调用，故结果**逐位**一致（不是 1-2 ulp 近似）。辅助函数只用基准 SSE2/整数指令并保持被调用者保存寄存器，不破坏 XMM 值。
+  - 其余：`h_rt_option_some`/`h_rt_option_none`（Option 构造）、`h_rt_str_split`/`chars`/`replace`/`repeat`/`parse_int_opt`/`parse_float`、`h_rt_arr_sort`（Int/Float/String 元素按比较辅助原地排序）；`Array` 的 contains/first/last/pop/clear/reverse/slice/insert/remove/join 由 codegen 组合既有运行时与比较/克隆辅助实现。
+  - 新增 panic 文案：`insert index out of bounds`、`remove index out of bounds`、`repeat count must be non-negative`；`int()`/`float()` 转换的 `invalid Int string: "..."` / `invalid Float string: "..."` 与边界 panic 沿用既有标签。
+
+### 11.2 语言覆盖（阶段三 b）
+
+- **Float 格式化与数学**：`{}`/`str`/`format`/动态格式串/`eprintln` 均可打印 Float（包括 `0`/`-0`/`inf`/`nan`/极大极小子正规量级）；`int`/`float`/`to_int`/`to_float`；Float `%`（fmod）、`round`/`sqrt`/`floor`/`ceil`/`abs`/`min`/`max` 与 `sin`/`cos`/`tan`/`log`/`exp`/`pow`。大角度三角与 pow 精度与 ARM64 逐位一致（如 `sin(1e10)`、`pow(0.5, 0.3)`、`pow(10, 308)`/`pow(10, -309)`）。`min`/`max` 保持 H 的 NaN 选择语义（`a < b ? a : b` / `a > b ? a : b`）。
+- **聚合格式化**：Struct（`Point { x: 1, y: 2.5 }`）、Enum（`Circle(1.5)`、`Rect(2, 3)`、unit 变体 `Dot`）、Option/Result（嵌套 `Some(Some(3))`/`Some(None)`/`Ok(Err(inner))`）、Array（`[1, 2, 3]`，元素递归、嵌套数组、含字符串不加引号）、Unit（`()`）在 `print`/`println`/`eprintln`/`format`/`str`、字面量与动态格式串中的输出；`str(aggregate)` 与 ARM64 逐字节一致。
+- **String 方法**：`split`（空分隔符按 UTF-8 字节拆分、多字节分隔符、重叠/连续/首尾分隔符、空串）、`chars`（逐字节单字节 String）、`replace`（空 `from` 返回原串、重叠匹配从左到右）、`repeat`（0 → 空串，n<0 panic）、`parse_int`（整串必须消耗：拒绝前导/尾随空白、符号后无数字、尾随字符、空串、hex/下划线；接受 `+`/`-`、前导零；INT64_MIN/MAX 边界；溢出或非法返回 `None`）、`parse_float`（整串必须消耗：十进制/小数/指数、`inf`/`infinity`/`nan` 大小写不敏感、hex float `0x1.8p1`；溢出/非零下溢/非法返回 `None`；`-0.0` 保留符号）；以及既有 `trim`/`contains`/`starts_with`/`ends_with`/`to_upper`/`to_lower`/`slice`/索引。
+- **Array 非闭包方法**（`Int`/`Float`/`String`/`Bool` 元素）：`len`/`is_empty`/`push`/`contains`（用按具体类型的相等辅助，含 NaN 语义与聚合元素）/`first`/`last`/`pop`（返回 `Option<T>`）/`clear`/`reverse`/`slice`（负起点/终点钳制到 0、end 钳制到 len、start>end 得空数组）/`insert`/`remove`（越界或负索引以 `insert/remove index out of bounds` panic，exit 101）/`sort`（仅 Int/Float/String，升序，比较辅助处理 Float 的 -0.0/0.0 与 NaN）/`join`（仅 `Array<String>`，空/多字符分隔符、空数组得空串）。数组赋值/传参/返回/嵌套元素仍保持值语义深克隆；`Array<Array<T>>` 打印/相等正常。
+- **`const`**：模块级常量按需惰性初始化且仅求值一次（读取时若全局 cell 为空则求值一次并写入 8 字节 cell）；支持跨常量前向引用、调用函数初始化、`Float`/`String`/`Struct`/`Array`/`Enum` 值；读取常量后在使用位置按值语义克隆（与 ARM64 一致，首用前不产生初始化副作用）。
+- **参数求值与打印语义**：字面量格式的 `print`/`println`/`eprintln`/`format` 先从左到右求值全部参数到原始槽，再按格式串转换与输出，因此 `println("{} {}", a, a.pop())` 等数组别名场景与 ARM64 一致；动态格式串、单参数打印与 `str()` 维持 ARM64 的立即求值/转换顺序。`Array.first`/`last`/`pop` 对 Float 数组返回正确位模式（修复 WIP 中误读 XMM0 残留值的问题）。
+
+### 11.3 仍不支持（清晰 `x64 backend: ...`，exit 1 且不写半成品二进制）
+
+- 闭包/lambda/函数值整体（含 `Option.map`/`and_then`/`map_err`、结构体函数字段、高阶 `Array.map`/`filter`/`reduce`/自定义比较器）。
+- 泛型函数/泛型方法与 trait/impl 实例方法、trait 默认方法、静态方法（含枚举静态方法）；`Option`/`Result` 的 `map` 等闭包方法。
+- `Map`/`Json`、IO/文件/时间/进程/网络/TCP/线程/Channel、FFI/`extern "C"`、`test` 模式。
+- match 范围模式与结构体模式（守卫/or-pattern 已支持）；其余同 §10.3。
+- 运行时仍为单线程主线程模型；堆为 bump allocator（不回收/无 GC）。交叉验证仍限于 ARM64 主机 + `qemu-x86_64-static`（本环境无真实 x86-64 主机）。
+
+### 11.4 验证
+
+- `make -j4`：成功，`-Wall -Wextra` 无警告。
+- `python3 tests/x64/run_x64_tests.py`：**102 passed, 0 failed**（72 个正向/panic 夹具 + 13 个不支持负例 + 17 项 CLI/ELF 检查）。阶段三 b 将 6 个原不支持负例转为正向：`const`、`float_format`、`dynamic_format_float`、`struct_format`、`dynamic_format_struct`、`string_split`（期望由 ARM64 后端生成并逐字节核对）；新增正向夹具 `float_math`（大角度三角 `sin/cos/tan(1e10)`、`pow(0.5, 0.3)`、log/exp/pow/round/sqrt/floor/ceil/fmod/NaN 边界）、`float_format_edges`、`aggregate_format`、`string_methods`、`array_methods`、`const_lazy`；新增 panic 夹具 `panic_array_insert`、`panic_array_insert_neg`、`panic_array_remove`、`panic_array_remove_neg`、`panic_string_repeat`（`.exit=101`、panic 文案均取自 ARM64）；新增不支持负例 `array_map`、`array_filter`、`trait_method`、`json_value`、`thread_handle`，保留 `closure`/`extern`/`generic`/`map`/`option_map`/`struct_fn_field`/`struct_method`/`struct_static`。
+- 数学位级差分：`tests/tools/x64_math_test.cpp` 将同一批 `[op,a,b,c]` 用例分别编译成 x64 ELF 与 ARM64 ELF 并比较原始 64 位结果（sin/cos/tan/log/exp/pow 对 ARM64；软件 FMA 对宿主 `std::fma`）：默认 **10,873 例 0 不一致**；另跑 3 组随机种子 × `--count 500` 共 **36,877 例 0 不一致**，4 组随机种子 × `--count 1000` 共 **63,438 例 0 不一致**（合计 111,188 例；每组 FMA 覆盖 8,000 组边界三元组加随机三元组）。独立 C++ 原型另对软件 FMA 做 603,375 组随机/特殊值（含次正规、抵消、tie、NaN/Inf、溢出）与 `std::fma` 位级对比，0 不一致。另以临时差分 H 程序核对 199 个 Float 格式化值与 432 行随机 String/Array 方法输出，x64 与 ARM64 逐字节一致。
+- 全量语言用例审计（`python3 tests/x64_corpus_audit.py`，137 个 `.hy`：`tests/run` + `tests/native_probes` + `tests/native`）：**65 个编译成功且 65/65 与 golden stdout/exit/stderr 一致**；72 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**（阶段三 a 为 43/94，阶段三 b 解锁 22 个用例）。
+- ARM64 回归：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **198/198**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
+- ASan/UBSan：`bash tests/run_sanitizers.sh`（sanitizer 编译器下前端扫描、native 与 x64 全部夹具）通过，x64 **102/102**、无 ASan/UBSan 报告。
+- 交叉验证局限同前：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成，未在真实 x86-64 主机本地执行。

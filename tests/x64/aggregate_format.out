@@ -1,0 +1,12 @@
+Point { x: 1, y: 2.5 } Pair { a: -3, b: hi }
+Dot Circle(1.5) Rect(2, 3) Named(x, true)
+Some(5) None Ok(ok) Err(7)
+[1, 2, 3] [1.5, 2.5] [a, b]
+[true, false] [Point { x: 1, y: 2.5 }, Point { x: 2, y: 0.5 }]
+[[1, 2], [3]] [Some(1), None]
+Some(Some(3)) Ok(9) Err(bad) Ok(Err(inner)) Some(3)
+() Point { x: 1, y: 2.5 }
+Rect(1, 2)
+[Some(1), None] Point { x: 1, y: 2.5 } [1, 2]
+Point { x: 1, y: 2.5 } Circle(2.25) [Some(3), None] 0.3
+1.5 2.5

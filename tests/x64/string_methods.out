@@ -1,0 +1,41 @@
+3 [a, b, c] a c
+3 [a, b, c]
+[a, b, c]
+[abc]
+[]
+3 [a, b, c] 0
+baNANA bbbbbb abc
+ababab   x
+int[42]=Some(42)
+int[  -17  ]=None
+int[+8]=Some(8)
+int[0]=Some(0)
+int[007]=Some(7)
+int[9223372036854775807]=Some(9223372036854775807)
+int[-9223372036854775808]=Some(-9223372036854775808)
+int[9223372036854775808]=None
+int[-9223372036854775809]=None
+int[12x]=None
+int[x12]=None
+int[]=None
+int[   ]=None
+int[1 2]=None
+int[0x10]=None
+float[3.5]=Some(3.5)
+float[  -2.25e2 ]=None
+float[1e3]=Some(1000)
+float[.5]=Some(0.5)
+float[5.]=Some(5)
+float[inf]=Some(inf)
+float[-inf]=Some(-inf)
+float[infinity]=Some(inf)
+float[NaN]=Some(nan)
+float[nan]=Some(nan)
+float[0x1.8p1]=Some(3)
+float[1e999]=None
+float[1e-999]=None
+float[abc]=None
+float[]=None
+float[1.2.3]=None
+float[+0.0]=Some(0)
+float[-0.0]=Some(-0)

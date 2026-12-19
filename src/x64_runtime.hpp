@@ -78,7 +78,12 @@ struct X64RuntimeData {
 //   h_rt_option_some(RDI=payload) / h_rt_option_none() -> Option pointer
 //   h_rt_arr_sort(RDI=arr, RSI=cmp_fn) -> sorts 8-byte slots in place
 //   h_rt_sin / h_rt_cos / h_rt_tan / h_rt_log / h_rt_exp / h_rt_pow
-//       (RDI=double bits -> RAX=double bits)
+//       (RDI=double bits -> RAX=double bits; exact ports of the AArch64
+//       reference algorithms: Cody-Waite + Payne-Hanek trig, atanh log,
+//       polynomial exp, C99 pow.  Because x86-64 has no baseline FMA3, the
+//       module emits software IEEE-754 FMA helpers x64_fma/x64_fmsub
+//       (192-bit exact accumulator + sticky, single round-to-nearest-even)
+//       so every FMA step matches AArch64 hardware FMA bit-for-bit.)
 //
 // Value aggregates (Struct/Enum/Array of aggregates) additionally use
 // per-concrete-type clone/equality helpers emitted by x64_codegen (labels

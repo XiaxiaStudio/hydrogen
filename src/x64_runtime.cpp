@@ -37,6 +37,1121 @@ constexpr uint64_t kPushCapLimit = 0x0FFFFFFFFFFFFFFEULL;   // 2*cap*8+16 fits u
 constexpr uint64_t kMmapThreshold = 16ULL * 1024 * 1024;
 constexpr uint64_t kMmapErrorLimit = 0xFFFFFFFFFFFFF000ULL;
 
+// ---------------------------------------------------------------------------
+// Software IEEE-754 binary64 fused multiply-add helper (x64_fma).
+//
+// x64_fma(RDI = a bits, RSI = b bits, RDX = c bits) -> RAX = fma(a, b, c),
+// rounded once to nearest-even.  x64_fmsub(a, b, c) computes fma(a, -b, c)
+// (i.e. c - a*b).  Both follow the H calling convention: RBX/RBP/R12-R15 and
+// RSP are preserved; only caller-saved GPRs are clobbered (no XMM registers
+// are touched).  The helper works on the exact 106-bit product and a 192-bit
+// aligned accumulator with an extra sticky bit, so it is bit-exact with the
+// hardware FMA used by the AArch64 runtime (including subnormals, overflow,
+// signed zeros and NaN/infinity rules).
+//
+// The implementation is a direct translation of the integer reference
+// algorithm:
+//   a = ma*2^ea, b = mb*2^eb, c = mc*2^ec (significands normalized to bit 52);
+//   product P = ma*mb (128-bit) with exponent ep = ea+eb;
+//   align both operands to a 192-bit window whose top bit is bit 191, with
+//   the top exponent top = max(ep+msb(P), ec+52); bits shifted below bit 0
+//   are folded into a sticky tail flag.  Add/subtract the magnitudes (with
+//   the tail handled as -1/+eps for subtraction), normalize, and round to
+//   53 bits (or to the subnormal grid) with round-to-nearest-even.
+// ---------------------------------------------------------------------------
+void emitX64FmaHelper(Asm& a) {
+    using namespace x64;
+    int slotCount = 0;
+    auto slot = [&]() { return -8 * (++slotCount); };
+    const int S_A = slot(), S_B = slot(), S_C = slot();
+    const int S_SA = slot(), S_SB = slot(), S_SC = slot();
+    const int S_AABS = slot(), S_BABS = slot(), S_CABS = slot();
+    const int S_AEXP = slot(), S_BEXP = slot(), S_CEXP = slot();
+    const int S_AFRAC = slot(), S_BFRAC = slot(), S_CFRAC = slot();
+    const int S_AZERO = slot(), S_BZERO = slot(), S_CZERO = slot();
+    const int S_MA = slot(), S_MB = slot(), S_MC = slot();
+    const int S_EA = slot(), S_EB = slot(), S_EC = slot();
+    const int S_SP = slot();
+    const int S_PLO = slot(), S_PHI = slot(), S_EP = slot(), S_HP = slot();
+    const int S_TOPP = slot(), S_TOPC = slot(), S_TOP = slot();
+    const int S_PW0 = slot(), S_PW1 = slot(), S_PW2 = slot(), S_PTAIL = slot();
+    const int S_CW0 = slot(), S_CW1 = slot(), S_CW2 = slot(), S_CTAIL = slot();
+    const int S_PCMP = slot();
+    const int S_L0 = slot(), S_L1 = slot(), S_L2 = slot();
+    const int S_S0 = slot(), S_S1 = slot(), S_S2 = slot();
+    const int S_STAIL = slot(), S_SL = slot(), S_SS = slot();
+    const int S_W0 = slot(), S_W1 = slot(), S_W2 = slot();
+    const int S_TAIL = slot(), S_RSIGN = slot();
+    const int S_H = slot(), S_ETOP = slot(), S_P = slot(), S_KEEP = slot();
+    const int S_GUARD = slot(), S_STICKY = slot(), S_EF = slot();
+    const int S_TMP0 = slot(), S_TMP1 = slot();
+    const int frame = ((slotCount * 8 + 15) / 16) * 16;
+
+    auto Ld = [&](int reg, int sl) { a.mov(reg, Mem::at(RBP, sl)); };
+    auto St = [&](int sl, int reg) { a.mov(Mem::at(RBP, sl), reg); };
+    auto J = [&](const char* p) { return a.newLabel(p); };
+
+    // Raw baseline x86-64 instructions not exposed by x64::Asm.
+    auto rawMul = [&](int reg) {  // RDX:RAX = RAX * reg (unsigned)
+        a.code.push_back(static_cast<uint8_t>(0x48 | ((reg >= 8) ? 1 : 0)));
+        a.code.push_back(0xF7);
+        a.code.push_back(static_cast<uint8_t>(0xC0 | (4 << 3) | (reg & 7)));
+    };
+    auto rawAdcRR = [&](int dst, int src) {  // adc dst, src
+        a.code.push_back(static_cast<uint8_t>(0x48 | ((src >= 8) ? 4 : 0) | ((dst >= 8) ? 1 : 0)));
+        a.code.push_back(0x11);
+        a.code.push_back(static_cast<uint8_t>(0xC0 | ((src & 7) << 3) | (dst & 7)));
+    };
+    auto rawSbbRR = [&](int dst, int src) {  // sbb dst, src
+        a.code.push_back(static_cast<uint8_t>(0x48 | ((src >= 8) ? 4 : 0) | ((dst >= 8) ? 1 : 0)));
+        a.code.push_back(0x19);
+        a.code.push_back(static_cast<uint8_t>(0xC0 | ((src & 7) << 3) | (dst & 7)));
+    };
+    auto rawSbbImm8 = [&](int dst, uint8_t imm) {  // sbb dst, imm8
+        a.code.push_back(static_cast<uint8_t>(0x48 | ((dst >= 8) ? 1 : 0)));
+        a.code.push_back(0x83);
+        a.code.push_back(static_cast<uint8_t>(0xC0 | (3 << 3) | (dst & 7)));
+        a.code.push_back(imm);
+    };
+    auto rawBsr = [&](int dst, int src) {  // bsr dst, src (src != 0)
+        a.code.push_back(static_cast<uint8_t>(0x48 | ((src >= 8) ? 1 : 0) | ((dst >= 8) ? 4 : 0)));
+        a.code.push_back(0x0F);
+        a.code.push_back(0xBD);
+        a.code.push_back(static_cast<uint8_t>(0xC0 | ((dst & 7) << 3) | (src & 7)));
+    };
+    auto setBool = [&](Cond c, int reg) { a.setcc(c, reg); a.movzx8(reg, reg); };
+
+    // Emit: register = low 64 bits of (W >> shift), shift in [0, 191].
+    // Clobbers RAX, RCX, RDX, R9, R10 and dstReg.
+    auto shiftWRight = [&](int shiftSlot, int dstReg) {
+        std::string l0 = J("fma_sw0"), l1 = J("fma_sw1"), l2 = J("fma_sw2");
+        std::string l0s = J("fma_sw0s"), l1s = J("fma_sw1s"), l2s = J("fma_sw2s");
+        std::string ldone = J("fma_swdone");
+        Ld(RAX, shiftSlot);
+        a.mov(R9, RAX);
+        a.shrImm(R9, 6);  // limb
+        a.movImm(RCX, 63);
+        a.and_(RAX, RCX);  // sh
+        a.cmpImm(R9, 0);
+        a.jcc(E, l0);
+        a.cmpImm(R9, 1);
+        a.jcc(E, l1);
+        a.jmp(l2);
+        a.bind(l0);
+        Ld(RDX, S_W0);
+        a.test(RAX, RAX);
+        a.jcc(E, l0s);
+        a.mov(RCX, RAX);
+        a.shrCl(RDX);
+        a.movImm(R10, 64);
+        a.sub(R10, RCX);
+        a.mov(RCX, R10);
+        Ld(R9, S_W1);
+        a.shlCl(R9);
+        a.or_(RDX, R9);
+        a.bind(l0s);
+        a.mov(dstReg, RDX);
+        a.jmp(ldone);
+        a.bind(l1);
+        Ld(RDX, S_W1);
+        a.test(RAX, RAX);
+        a.jcc(E, l1s);
+        a.mov(RCX, RAX);
+        a.shrCl(RDX);
+        a.movImm(R10, 64);
+        a.sub(R10, RCX);
+        a.mov(RCX, R10);
+        Ld(R9, S_W2);
+        a.shlCl(R9);
+        a.or_(RDX, R9);
+        a.bind(l1s);
+        a.mov(dstReg, RDX);
+        a.jmp(ldone);
+        a.bind(l2);
+        Ld(RDX, S_W2);
+        a.test(RAX, RAX);
+        a.jcc(E, l2s);
+        a.mov(RCX, RAX);
+        a.shrCl(RDX);
+        a.bind(l2s);
+        a.mov(dstReg, RDX);
+        a.bind(ldone);
+    };
+
+    // Emit: RAX = 1 if any bit of W at index < posSlot (posSlot >= 0) is set,
+    // else 0.  Clobbers RAX, RCX, RDX, R9, R10, R11.
+    auto anyWBelow = [&](int posSlot) {
+        std::string lchk = J("fma_awchk"), lsel = J("fma_awsel");
+        std::string lv0 = J("fma_awv0"), lv1 = J("fma_awv1"), lhave = J("fma_awhave");
+        std::string ldone = J("fma_awdone");
+        a.xor_(R11, R11);
+        Ld(RAX, posSlot);
+        a.test(RAX, RAX);
+        a.jcc(LE, ldone);
+        a.mov(R9, RAX);
+        a.shrImm(R9, 6);  // limb
+        a.movImm(RCX, 63);
+        a.and_(RAX, RCX);  // sh
+        a.cmpImm(R9, 0);
+        a.jcc(E, lchk);
+        Ld(RDX, S_W0);
+        a.test(RDX, RDX);
+        a.jcc(E, lchk);
+        a.movImm(R11, 1);
+        a.jmp(ldone);
+        a.bind(lchk);
+        a.test(RAX, RAX);
+        a.jcc(E, ldone);
+        a.cmpImm(R9, 2);
+        a.jcc(B, lsel);
+        Ld(RDX, S_W1);
+        a.test(RDX, RDX);
+        a.jcc(E, lsel);
+        a.movImm(R11, 1);
+        a.jmp(ldone);
+        a.bind(lsel);
+        a.cmpImm(R9, 0);
+        a.jcc(E, lv0);
+        a.cmpImm(R9, 1);
+        a.jcc(E, lv1);
+        Ld(RDX, S_W2);
+        a.jmp(lhave);
+        a.bind(lv0);
+        Ld(RDX, S_W0);
+        a.jmp(lhave);
+        a.bind(lv1);
+        Ld(RDX, S_W1);
+        a.bind(lhave);
+        a.mov(RCX, RAX);
+        a.movImm(R9, 1);
+        a.shlCl(R9);
+        a.dec(R9);
+        a.and_(RDX, R9);
+        a.test(RDX, RDX);
+        a.jcc(E, ldone);
+        a.movImm(R11, 1);
+        a.bind(ldone);
+        a.mov(RAX, R11);
+    };
+
+    a.bind("x64_fma");
+    a.push(RBP);
+    a.mov(RBP, RSP);
+    a.subImm(RSP, frame);
+    St(S_A, RDI);
+    St(S_B, RSI);
+    St(S_C, RDX);
+
+    // ---- classify a, b, c ------------------------------------------------
+    auto classify = [&](int bits, int sign, int absS, int expfS, int fracS, int zeroS) {
+        Ld(RAX, bits);
+        a.mov(RCX, RAX);
+        a.shrImm(RCX, 63);
+        St(sign, RCX);
+        a.movImm(RDX, 0x7FFFFFFFFFFFFFFFULL);
+        a.mov(R8, RAX);
+        a.and_(R8, RDX);
+        St(absS, R8);
+        a.mov(R8, RAX);
+        a.shrImm(R8, 52);
+        a.andImm(R8, 0x7FF);
+        St(expfS, R8);
+        Ld(R9, absS);
+        a.movImm(RDX, 0x000FFFFFFFFFFFFFULL);
+        a.and_(R9, RDX);
+        St(fracS, R9);
+        Ld(R9, absS);
+        a.test(R9, R9);
+        setBool(E, R10);
+        St(zeroS, R10);
+    };
+    classify(S_A, S_SA, S_AABS, S_AEXP, S_AFRAC, S_AZERO);
+    classify(S_B, S_SB, S_BABS, S_BEXP, S_BFRAC, S_BZERO);
+    classify(S_C, S_SC, S_CABS, S_CEXP, S_CFRAC, S_CZERO);
+
+    // NaN check (any operand NaN -> canonical quiet NaN).
+    auto nanCheck = [&](int expfS, int fracS, const std::string& nanLabel) {
+        std::string cont = J("fma_notnan");
+        Ld(RAX, expfS);
+        a.cmpImm(RAX, 0x7FF);
+        a.jcc(NE, cont);
+        Ld(RAX, fracS);
+        a.test(RAX, RAX);
+        a.jcc(NE, nanLabel);
+        a.bind(cont);
+    };
+    std::string l_qnan = J("fma_qnan");
+    std::string l_ret = J("fma_ret");
+    std::string l_inf = J("fma_inf");
+    std::string l_zero_prod = J("fma_zeroprod");
+    std::string l_ret_c = J("fma_retc");
+    std::string l_ret_inf = J("fma_retinf");
+    nanCheck(S_AEXP, S_AFRAC, l_qnan);
+    nanCheck(S_BEXP, S_BFRAC, l_qnan);
+    nanCheck(S_CEXP, S_CFRAC, l_qnan);
+
+    // sp = sa ^ sb
+    Ld(RAX, S_SA);
+    Ld(RCX, S_SB);
+    a.xor_(RAX, RCX);
+    a.andImm(RAX, 1);
+    St(S_SP, RAX);
+
+    // a_inf / b_inf (NaNs already excluded, so expf == 0x7FF means infinity)
+    Ld(RAX, S_AEXP);
+    a.cmpImm(RAX, 0x7FF);
+    a.jcc(E, l_inf);
+    Ld(RAX, S_BEXP);
+    a.cmpImm(RAX, 0x7FF);
+    a.jcc(E, l_inf);
+    Ld(RAX, S_CEXP);
+    a.cmpImm(RAX, 0x7FF);
+    a.jcc(E, l_ret_c);
+    Ld(RAX, S_AZERO);
+    a.test(RAX, RAX);
+    a.jcc(NE, l_zero_prod);
+    Ld(RAX, S_BZERO);
+    a.test(RAX, RAX);
+    a.jcc(NE, l_zero_prod);
+
+    // ---- extract finite non-zero a, b; c unless zero ---------------------
+    auto extract = [&](int expfS, int fracS, int mSlot, int eSlot) {
+        std::string lsub = J("fma_sub"), ldone = J("fma_extdone");
+        Ld(RAX, expfS);
+        a.test(RAX, RAX);
+        a.jcc(E, lsub);
+        Ld(RDX, fracS);
+        a.movImm(RCX, 0x0010000000000000ULL);
+        a.or_(RDX, RCX);
+        St(mSlot, RDX);
+        Ld(RDX, expfS);
+        a.subImm(RDX, 1075);
+        St(eSlot, RDX);
+        a.jmp(ldone);
+        a.bind(lsub);
+        Ld(RAX, fracS);
+        rawBsr(RCX, RAX);
+        a.movImm(R10, 52);
+        a.sub(R10, RCX);
+        a.mov(RCX, R10);
+        Ld(RAX, fracS);
+        a.shlCl(RAX);
+        St(mSlot, RAX);
+        a.movImm(RAX, static_cast<uint64_t>(static_cast<int64_t>(-1074)));
+        a.sub(RAX, R10);
+        St(eSlot, RAX);
+        a.bind(ldone);
+    };
+    // c zero handling: sc = sp, skip extraction.
+    {
+        std::string l_cset = J("fma_cset"), l_cdone = J("fma_cdone0");
+        Ld(RAX, S_CZERO);
+        a.test(RAX, RAX);
+        a.jcc(E, l_cset);
+        Ld(RAX, S_SP);
+        St(S_SC, RAX);
+        a.bind(l_cset);
+        a.bind(l_cdone);
+    }
+    extract(S_AEXP, S_AFRAC, S_MA, S_EA);
+    extract(S_BEXP, S_BFRAC, S_MB, S_EB);
+    {
+        std::string l_skip = J("fma_cskip");
+        Ld(RAX, S_CZERO);
+        a.test(RAX, RAX);
+        a.jcc(NE, l_skip);
+        extract(S_CEXP, S_CFRAC, S_MC, S_EC);
+        a.bind(l_skip);
+    }
+
+    // ---- product P = ma * mb --------------------------------------------
+    Ld(RAX, S_MA);
+    Ld(RCX, S_MB);
+    rawMul(RCX);
+    St(S_PLO, RAX);
+    St(S_PHI, RDX);
+    Ld(RAX, S_EA);
+    Ld(RCX, S_EB);
+    a.add(RAX, RCX);
+    St(S_EP, RAX);
+    Ld(RDX, S_PHI);
+    rawBsr(RCX, RDX);
+    a.addImm(RCX, 64);
+    St(S_HP, RCX);
+    Ld(RAX, S_EP);
+    a.add(RAX, RCX);
+    St(S_TOPP, RAX);
+    {
+        std::string l_ctop = J("fma_ctop"), l_top = J("fma_topp");
+        std::string l_cdone = J("fma_ctopdone"), l_topdone = J("fma_topdone");
+        Ld(RAX, S_CZERO);
+        a.test(RAX, RAX);
+        a.jcc(NE, l_ctop);
+        Ld(RAX, S_EC);
+        a.addImm(RAX, 52);
+        St(S_TOPC, RAX);
+        a.jmp(l_cdone);
+        a.bind(l_ctop);
+        a.movImm(RAX, static_cast<uint64_t>(static_cast<int64_t>(-100000)));
+        St(S_TOPC, RAX);
+        a.bind(l_cdone);
+        Ld(RAX, S_TOPP);
+        Ld(RCX, S_TOPC);
+        a.cmp(RAX, RCX);
+        a.jcc(G, l_top);
+        St(S_TOP, RCX);
+        a.jmp(l_topdone);
+        a.bind(l_top);
+        St(S_TOP, RAX);
+        a.bind(l_topdone);
+    }
+
+    // ---- place P into the 192-bit window (top-relative) ------------------
+    {
+        std::string l_nonneg = J("fma_pnonneg"), l_zero = J("fma_pzero");
+        std::string l_ge64 = J("fma_pge64"), l_ge128 = J("fma_pge128");
+        std::string l_k0 = J("fma_pk0"), l_neg = J("fma_pneg");
+        std::string l_r64 = J("fma_pr64"), l_r64k0 = J("fma_pr64k0");
+        std::string l_done = J("fma_pdone");
+        a.xor_(RAX, RAX);
+        St(S_PW0, RAX);
+        St(S_PW1, RAX);
+        St(S_PW2, RAX);
+        St(S_PTAIL, RAX);
+        Ld(RAX, S_EP);
+        a.addImm(RAX, 191);
+        Ld(RCX, S_TOP);
+        a.sub(RAX, RCX);
+        a.test(RAX, RAX);
+        a.jcc(NS, l_nonneg);
+        a.jmp(l_neg);
+        a.bind(l_nonneg);
+        a.cmpImm(RAX, 64);
+        a.jcc(GE, l_ge64);
+        a.test(RAX, RAX);
+        a.jcc(E, l_zero);
+        // 0 < s < 64
+        a.mov(RCX, RAX);
+        Ld(RDX, S_PLO);
+        a.shlCl(RDX);
+        St(S_PW0, RDX);
+        Ld(RDX, S_PHI);
+        a.shlCl(RDX);
+        a.movImm(R8, 64);
+        a.sub(R8, RCX);
+        a.mov(RCX, R8);
+        Ld(R9, S_PLO);
+        a.shrCl(R9);
+        a.or_(RDX, R9);
+        St(S_PW1, RDX);
+        Ld(RDX, S_PHI);
+        a.shrCl(RDX);
+        St(S_PW2, RDX);
+        a.jmp(l_done);
+        a.bind(l_zero);
+        Ld(RDX, S_PLO);
+        St(S_PW0, RDX);
+        Ld(RDX, S_PHI);
+        St(S_PW1, RDX);
+        a.jmp(l_done);
+        a.bind(l_ge64);
+        a.cmpImm(RAX, 128);
+        a.jcc(GE, l_ge128);
+        a.subImm(RAX, 64);
+        a.test(RAX, RAX);
+        a.jcc(E, l_k0);
+        a.mov(RCX, RAX);
+        Ld(RDX, S_PLO);
+        a.shlCl(RDX);
+        St(S_PW1, RDX);
+        Ld(RDX, S_PHI);
+        a.shlCl(RDX);
+        a.movImm(R8, 64);
+        a.sub(R8, RCX);
+        a.mov(RCX, R8);
+        Ld(R9, S_PLO);
+        a.shrCl(R9);
+        a.or_(RDX, R9);
+        St(S_PW2, RDX);
+        a.jmp(l_done);
+        a.bind(l_k0);
+        Ld(RDX, S_PLO);
+        St(S_PW1, RDX);
+        Ld(RDX, S_PHI);
+        St(S_PW2, RDX);
+        a.jmp(l_done);
+        a.bind(l_ge128);
+        a.movImm(RAX, 1);
+        St(S_PTAIL, RAX);
+        a.jmp(l_done);
+        a.bind(l_neg);
+        a.neg(RAX);
+        a.cmpImm(RAX, 128);
+        a.jcc(GE, l_ge128);
+        a.cmpImm(RAX, 64);
+        a.jcc(GE, l_r64);
+        // 1 <= r <= 63
+        a.mov(RCX, RAX);
+        Ld(RDX, S_PLO);
+        a.shrCl(RDX);
+        a.movImm(R8, 64);
+        a.sub(R8, RCX);
+        a.mov(RCX, R8);
+        Ld(R9, S_PHI);
+        a.shlCl(R9);
+        a.or_(RDX, R9);
+        St(S_PW0, RDX);
+        a.mov(RCX, RAX);
+        Ld(RDX, S_PHI);
+        a.shrCl(RDX);
+        St(S_PW1, RDX);
+        a.mov(RCX, RAX);
+        a.movImm(RDX, 1);
+        a.shlCl(RDX);
+        a.dec(RDX);
+        Ld(R9, S_PLO);
+        a.and_(R9, RDX);
+        a.test(R9, R9);
+        setBool(NE, R10);
+        St(S_PTAIL, R10);
+        a.jmp(l_done);
+        a.bind(l_r64);
+        a.subImm(RAX, 64);
+        a.mov(RCX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, l_r64k0);
+        Ld(RDX, S_PHI);
+        a.shrCl(RDX);
+        St(S_PW0, RDX);
+        a.mov(RCX, RAX);
+        a.movImm(RDX, 1);
+        a.shlCl(RDX);
+        a.dec(RDX);
+        Ld(R9, S_PHI);
+        a.and_(R9, RDX);
+        Ld(RDX, S_PLO);
+        a.or_(R9, RDX);
+        a.test(R9, R9);
+        setBool(NE, R10);
+        St(S_PTAIL, R10);
+        a.jmp(l_done);
+        a.bind(l_r64k0);
+        Ld(RDX, S_PHI);
+        St(S_PW0, RDX);
+        Ld(R9, S_PLO);
+        a.test(R9, R9);
+        setBool(NE, R10);
+        St(S_PTAIL, R10);
+        a.bind(l_done);
+    }
+
+    // ---- place C into the 192-bit window ---------------------------------
+    {
+        std::string l_done = J("fma_cdone"), l_skip = J("fma_cskip2");
+        std::string l_nonneg = J("fma_cnonneg"), l_zero = J("fma_czero");
+        std::string l_ge64 = J("fma_cge64"), l_ge128 = J("fma_cge128");
+        std::string l_k0 = J("fma_ck0"), l_neg = J("fma_cneg");
+        std::string l_rge64 = J("fma_crge64");
+        a.xor_(RAX, RAX);
+        St(S_CW0, RAX);
+        St(S_CW1, RAX);
+        St(S_CW2, RAX);
+        St(S_CTAIL, RAX);
+        Ld(RAX, S_CZERO);
+        a.test(RAX, RAX);
+        a.jcc(NE, l_skip);
+        Ld(RAX, S_EC);
+        a.addImm(RAX, 191);
+        Ld(RCX, S_TOP);
+        a.sub(RAX, RCX);
+        a.test(RAX, RAX);
+        a.jcc(NS, l_nonneg);
+        a.jmp(l_neg);
+        a.bind(l_nonneg);
+        a.cmpImm(RAX, 64);
+        a.jcc(GE, l_ge64);
+        a.test(RAX, RAX);
+        a.jcc(E, l_zero);
+        a.mov(RCX, RAX);
+        Ld(RDX, S_MC);
+        a.shlCl(RDX);
+        St(S_CW0, RDX);
+        a.movImm(R8, 64);
+        a.sub(R8, RCX);
+        a.mov(RCX, R8);
+        Ld(RDX, S_MC);
+        a.shrCl(RDX);
+        St(S_CW1, RDX);
+        a.jmp(l_skip);
+        a.bind(l_zero);
+        Ld(RDX, S_MC);
+        St(S_CW0, RDX);
+        a.jmp(l_skip);
+        a.bind(l_ge64);
+        a.cmpImm(RAX, 128);
+        a.jcc(GE, l_ge128);
+        a.subImm(RAX, 64);
+        a.test(RAX, RAX);
+        a.jcc(E, l_k0);
+        a.mov(RCX, RAX);
+        Ld(RDX, S_MC);
+        a.shlCl(RDX);
+        St(S_CW1, RDX);
+        a.movImm(R8, 64);
+        a.sub(R8, RCX);
+        a.mov(RCX, R8);
+        Ld(RDX, S_MC);
+        a.shrCl(RDX);
+        St(S_CW2, RDX);
+        a.jmp(l_skip);
+        a.bind(l_k0);
+        Ld(RDX, S_MC);
+        St(S_CW1, RDX);
+        a.jmp(l_skip);
+        a.bind(l_ge128);
+        a.subImm(RAX, 128);
+        a.mov(RCX, RAX);
+        Ld(RDX, S_MC);
+        a.shlCl(RDX);
+        St(S_CW2, RDX);
+        a.jmp(l_skip);
+        a.bind(l_neg);
+        a.neg(RAX);
+        a.cmpImm(RAX, 64);
+        a.jcc(GE, l_rge64);
+        a.mov(RCX, RAX);
+        Ld(RDX, S_MC);
+        a.shrCl(RDX);
+        St(S_CW0, RDX);
+        a.mov(RCX, RAX);
+        a.movImm(RDX, 1);
+        a.shlCl(RDX);
+        a.dec(RDX);
+        Ld(R9, S_MC);
+        a.and_(R9, RDX);
+        a.test(R9, R9);
+        setBool(NE, R10);
+        St(S_CTAIL, R10);
+        a.jmp(l_skip);
+        a.bind(l_rge64);
+        a.movImm(RAX, 1);
+        St(S_CTAIL, RAX);
+        a.jmp(l_skip);
+        a.bind(l_skip);
+        a.bind(l_done);
+    }
+
+    // ---- compare |P| vs |C| ---------------------------------------------
+    {
+        std::string l_gt = J("fma_cmpgt"), l_lt = J("fma_cmplt"), l_done = J("fma_cmpdone");
+        auto cmpSlot = [&](int p, int c) {
+            Ld(RAX, p);
+            Ld(RCX, c);
+            a.cmp(RAX, RCX);
+        };
+        cmpSlot(S_PW2, S_CW2);
+        a.jcc(A, l_gt);
+        a.jcc(B, l_lt);
+        cmpSlot(S_PW1, S_CW1);
+        a.jcc(A, l_gt);
+        a.jcc(B, l_lt);
+        cmpSlot(S_PW0, S_CW0);
+        a.jcc(A, l_gt);
+        a.jcc(B, l_lt);
+        a.xor_(RAX, RAX);
+        St(S_PCMP, RAX);
+        a.jmp(l_done);
+        a.bind(l_gt);
+        a.movImm(RAX, 1);
+        St(S_PCMP, RAX);
+        a.jmp(l_done);
+        a.bind(l_lt);
+        a.movImm(RAX, static_cast<uint64_t>(static_cast<int64_t>(-1)));
+        St(S_PCMP, RAX);
+        a.bind(l_done);
+    }
+
+    // ---- select larger (L) and smaller (S) ------------------------------
+    {
+        std::string l_c = J("fma_selc"), l_done = J("fma_sdone");
+        Ld(RAX, S_PCMP);
+        a.test(RAX, RAX);
+        a.jcc(S, l_c);
+        // P >= C: L = P, S = C
+        auto copy = [&](int src, int dst) {
+            Ld(RAX, src);
+            St(dst, RAX);
+        };
+        copy(S_PW0, S_L0);
+        copy(S_PW1, S_L1);
+        copy(S_PW2, S_L2);
+        copy(S_CW0, S_S0);
+        copy(S_CW1, S_S1);
+        copy(S_CW2, S_S2);
+        copy(S_CTAIL, S_STAIL);
+        copy(S_SP, S_SL);
+        copy(S_SC, S_SS);
+        a.jmp(l_done);
+        a.bind(l_c);
+        auto copy2 = [&](int src, int dst) {
+            Ld(RAX, src);
+            St(dst, RAX);
+        };
+        copy2(S_CW0, S_L0);
+        copy2(S_CW1, S_L1);
+        copy2(S_CW2, S_L2);
+        copy2(S_PW0, S_S0);
+        copy2(S_PW1, S_S1);
+        copy2(S_PW2, S_S2);
+        copy2(S_PTAIL, S_STAIL);
+        copy2(S_SC, S_SL);
+        copy2(S_SP, S_SS);
+        a.bind(l_done);
+    }
+
+    // ---- add / subtract ----------------------------------------------------
+    {
+        std::string l_add = J("fma_add"), l_poszero = J("fma_poszero");
+        std::string l_arithdone = J("fma_arithdone"), l_notail = J("fma_notail");
+        Ld(RAX, S_SL);
+        Ld(RCX, S_SS);
+        a.cmp(RAX, RCX);
+        a.jcc(E, l_add);
+        // opposite signs: if pcmp == 0 -> +0
+        Ld(RAX, S_PCMP);
+        a.test(RAX, RAX);
+        a.jcc(E, l_poszero);
+        // W = L - S
+        Ld(RAX, S_L0);
+        Ld(RCX, S_S0);
+        a.sub(RAX, RCX);
+        St(S_W0, RAX);
+        Ld(RAX, S_L1);
+        Ld(RCX, S_S1);
+        rawSbbRR(RAX, RCX);
+        St(S_W1, RAX);
+        Ld(RAX, S_L2);
+        Ld(RCX, S_S2);
+        rawSbbRR(RAX, RCX);
+        St(S_W2, RAX);
+        Ld(RDX, S_STAIL);
+        a.test(RDX, RDX);
+        a.jcc(E, l_notail);
+        Ld(RAX, S_W0);
+        a.sub(RAX, RDX);
+        St(S_W0, RAX);
+        Ld(RAX, S_W1);
+        rawSbbImm8(RAX, 0);
+        St(S_W1, RAX);
+        Ld(RAX, S_W2);
+        rawSbbImm8(RAX, 0);
+        St(S_W2, RAX);
+        a.bind(l_notail);
+        Ld(RAX, S_STAIL);
+        St(S_TAIL, RAX);
+        Ld(RAX, S_SL);
+        St(S_RSIGN, RAX);
+        a.jmp(l_arithdone);
+        a.bind(l_poszero);
+        a.xor_(RAX, RAX);
+        a.jmp(l_ret);
+        a.bind(l_add);
+        Ld(RAX, S_L0);
+        Ld(RCX, S_S0);
+        a.add(RAX, RCX);
+        St(S_W0, RAX);
+        Ld(RAX, S_L1);
+        Ld(RCX, S_S1);
+        rawAdcRR(RAX, RCX);
+        St(S_W1, RAX);
+        Ld(RAX, S_L2);
+        Ld(RCX, S_S2);
+        rawAdcRR(RAX, RCX);
+        St(S_W2, RAX);
+        setBool(CS, R8);
+        St(S_TMP1, R8);
+        Ld(RAX, S_STAIL);
+        St(S_TAIL, RAX);
+        Ld(RAX, S_SL);
+        St(S_RSIGN, RAX);
+        Ld(RAX, S_TMP1);
+        a.test(RAX, RAX);
+        a.jcc(E, l_arithdone);
+        // carry out of bit 191: fold W0's low bit into tail, shift right 1,
+        // set bit 191 from carry, top += 1.
+        Ld(RAX, S_W0);
+        a.mov(RCX, RAX);
+        a.andImm(RCX, 1);
+        Ld(RDX, S_TAIL);
+        a.or_(RDX, RCX);
+        St(S_TAIL, RDX);
+        Ld(R8, S_W0);
+        Ld(R9, S_W1);
+        Ld(R10, S_W2);
+        a.mov(RAX, R8);
+        a.shrImm(RAX, 1);
+        a.mov(RCX, R9);
+        a.shlImm(RCX, 63);
+        a.or_(RAX, RCX);
+        St(S_W0, RAX);
+        a.mov(RAX, R9);
+        a.shrImm(RAX, 1);
+        a.mov(RCX, R10);
+        a.shlImm(RCX, 63);
+        a.or_(RAX, RCX);
+        St(S_W1, RAX);
+        a.mov(RAX, R10);
+        a.shrImm(RAX, 1);
+        Ld(RCX, S_TMP1);
+        a.shlImm(RCX, 63);
+        a.or_(RAX, RCX);
+        St(S_W2, RAX);
+        Ld(RAX, S_TOP);
+        a.inc(RAX);
+        St(S_TOP, RAX);
+        a.bind(l_arithdone);
+    }
+
+    // ---- normalize: find msb of W ---------------------------------------
+    {
+        std::string l_w1 = J("fma_hw1"), l_w0 = J("fma_hw0"), l_wzero = J("fma_hwzero");
+        std::string l_hdone = J("fma_hdone");
+        const char* l_normal = "fma_normal";
+        const char* l_sub = "fma_subnormal";
+        Ld(RAX, S_W2);
+        a.test(RAX, RAX);
+        a.jcc(E, l_w1);
+        rawBsr(RCX, RAX);
+        a.addImm(RCX, 128);
+        St(S_H, RCX);
+        a.jmp(l_hdone);
+        a.bind(l_w1);
+        Ld(RAX, S_W1);
+        a.test(RAX, RAX);
+        a.jcc(E, l_w0);
+        rawBsr(RCX, RAX);
+        a.addImm(RCX, 64);
+        St(S_H, RCX);
+        a.jmp(l_hdone);
+        a.bind(l_w0);
+        Ld(RAX, S_W0);
+        a.test(RAX, RAX);
+        a.jcc(E, l_wzero);
+        rawBsr(RCX, RAX);
+        St(S_H, RCX);
+        a.jmp(l_hdone);
+        a.bind(l_wzero);
+        a.xor_(RAX, RAX);
+        a.jmp(l_ret);
+        a.bind(l_hdone);
+        // e_top = top - 191 + h
+        Ld(RAX, S_TOP);
+        a.subImm(RAX, 191);
+        Ld(RCX, S_H);
+        a.add(RAX, RCX);
+        St(S_ETOP, RAX);
+        a.cmpImm(RAX, 1023);
+        a.jcc(G, l_ret_inf);
+        a.cmpImm(RAX, -1022);
+        a.jcc(GE, l_normal);
+        a.jmp(l_sub);
+    }
+
+    // ---- normal rounding -------------------------------------------------
+    {
+        std::string l_pneg = J("fma_npneg");
+        std::string l_guard0 = J("fma_guard0"), l_guarddone = J("fma_guarddone");
+        std::string l_stickydone = J("fma_stickydone");
+        std::string l_noround = J("fma_noround"), l_nocarry = J("fma_nocarry");
+        std::string l_p0 = J("fma_sticky_p0");
+        a.bind("fma_normal");
+        Ld(RAX, S_H);
+        a.subImm(RAX, 52);
+        St(S_P, RAX);
+        a.test(RAX, RAX);
+        a.jcc(S, l_pneg);
+        shiftWRight(S_P, R11);
+        a.movImm(RCX, (1ULL << 53) - 1);
+        a.and_(R11, RCX);
+        St(S_KEEP, R11);
+        // guard bit (P-1), or 0 when P == 0
+        Ld(RAX, S_P);
+        a.test(RAX, RAX);
+        a.jcc(E, l_guard0);
+        a.dec(RAX);
+        St(S_TMP0, RAX);
+        shiftWRight(S_TMP0, R11);
+        a.movImm(RCX, 1);
+        a.and_(R11, RCX);
+        St(S_GUARD, R11);
+        a.jmp(l_guarddone);
+        a.bind(l_guard0);
+        a.xor_(RAX, RAX);
+        St(S_GUARD, RAX);
+        a.bind(l_guarddone);
+        // sticky = tail | any W bits below P-1
+        Ld(RAX, S_TAIL);
+        St(S_STICKY, RAX);
+        Ld(RAX, S_P);
+        a.test(RAX, RAX);
+        a.jcc(E, l_stickydone);
+        a.dec(RAX);
+        a.test(RAX, RAX);
+        a.jcc(LE, l_stickydone);
+        St(S_TMP0, RAX);
+        anyWBelow(S_TMP0);
+        Ld(RCX, S_STICKY);
+        a.or_(RCX, RAX);
+        St(S_STICKY, RCX);
+        a.bind(l_stickydone);
+        // round up?
+        Ld(RAX, S_GUARD);
+        a.test(RAX, RAX);
+        a.jcc(E, l_noround);
+        Ld(RAX, S_STICKY);
+        Ld(RCX, S_KEEP);
+        a.andImm(RCX, 1);
+        a.or_(RAX, RCX);
+        a.test(RAX, RAX);
+        a.jcc(E, l_noround);
+        Ld(RAX, S_KEEP);
+        a.inc(RAX);
+        St(S_KEEP, RAX);
+        a.bind(l_noround);
+        Ld(RAX, S_ETOP);
+        a.addImm(RAX, 1023);
+        St(S_EF, RAX);
+        Ld(RAX, S_KEEP);
+        a.movImm(RCX, 1ULL << 53);
+        a.cmp(RAX, RCX);
+        a.jcc(NE, l_nocarry);
+        a.shrImm(RAX, 1);
+        St(S_KEEP, RAX);
+        Ld(RAX, S_EF);
+        a.inc(RAX);
+        St(S_EF, RAX);
+        a.bind(l_nocarry);
+        Ld(RAX, S_EF);
+        a.cmpImm(RAX, 2047);
+        a.jcc(GE, l_ret_inf);
+        Ld(RAX, S_RSIGN);
+        a.shlImm(RAX, 63);
+        Ld(RCX, S_EF);
+        a.shlImm(RCX, 52);
+        a.or_(RAX, RCX);
+        Ld(RCX, S_KEEP);
+        a.movImm(RDX, 0x000FFFFFFFFFFFFFULL);
+        a.and_(RCX, RDX);
+        a.or_(RAX, RCX);
+        a.jmp(l_ret);
+        // P < 0 (not expected for values produced by this algorithm; keep a
+        // correct fallback: shift the low word up, no rounding bits).
+        a.bind(l_pneg);
+        Ld(RAX, S_P);
+        a.neg(RAX);
+        a.mov(RCX, RAX);
+        Ld(RAX, S_W0);
+        a.shlCl(RAX);
+        a.movImm(RDX, 0x000FFFFFFFFFFFFFULL);
+        a.and_(RAX, RDX);
+        a.mov(R8, RAX);
+        Ld(RAX, S_ETOP);
+        a.addImm(RAX, 1023);
+        a.shlImm(RAX, 52);
+        a.or_(RAX, R8);
+        Ld(RCX, S_RSIGN);
+        a.shlImm(RCX, 63);
+        a.or_(RAX, RCX);
+        a.jmp(l_ret);
+    }
+
+    // ---- subnormal rounding ---------------------------------------------
+    {
+        std::string l_p192 = J("fma_subp192"), l_pneg = J("fma_subpneg");
+        std::string l_guard0 = J("fma_sguard0"), l_guarddone = J("fma_sguarddone");
+        std::string l_stickydone = J("fma_sstickydone");
+        std::string l_noround = J("fma_snoround");
+        std::string l_szero = J("fma_szero");
+        std::string l_p192z = J("fma_subp192z");
+        a.bind("fma_subnormal");
+        // P = -883 - top
+        Ld(RAX, S_TOP);
+        a.movImm(RCX, static_cast<uint64_t>(static_cast<int64_t>(-883)));
+        a.sub(RCX, RAX);
+        St(S_P, RCX);
+        a.cmpImm(RCX, 192);
+        a.jcc(G, l_szero);
+        a.jcc(E, l_p192);
+        a.test(RCX, RCX);
+        a.jcc(S, l_pneg);
+        // 0 <= P <= 191
+        shiftWRight(S_P, R11);
+        a.movImm(RCX, (1ULL << 52) - 1);
+        a.and_(R11, RCX);
+        St(S_KEEP, R11);
+        Ld(RAX, S_P);
+        a.test(RAX, RAX);
+        a.jcc(E, l_guard0);
+        a.dec(RAX);
+        St(S_TMP0, RAX);
+        shiftWRight(S_TMP0, R11);
+        a.movImm(RCX, 1);
+        a.and_(R11, RCX);
+        St(S_GUARD, R11);
+        a.jmp(l_guarddone);
+        a.bind(l_guard0);
+        a.xor_(RAX, RAX);
+        St(S_GUARD, RAX);
+        a.bind(l_guarddone);
+        Ld(RAX, S_TAIL);
+        St(S_STICKY, RAX);
+        Ld(RAX, S_P);
+        a.test(RAX, RAX);
+        a.jcc(E, l_stickydone);
+        a.dec(RAX);
+        a.test(RAX, RAX);
+        a.jcc(LE, l_stickydone);
+        St(S_TMP0, RAX);
+        anyWBelow(S_TMP0);
+        Ld(RCX, S_STICKY);
+        a.or_(RCX, RAX);
+        St(S_STICKY, RCX);
+        a.bind(l_stickydone);
+        Ld(RAX, S_GUARD);
+        a.test(RAX, RAX);
+        a.jcc(E, l_noround);
+        Ld(RAX, S_STICKY);
+        Ld(RCX, S_KEEP);
+        a.andImm(RCX, 1);
+        a.or_(RAX, RCX);
+        a.test(RAX, RAX);
+        a.jcc(E, l_noround);
+        Ld(RAX, S_KEEP);
+        a.inc(RAX);
+        St(S_KEEP, RAX);
+        a.bind(l_noround);
+        // result = signbit | keep (keep == 2^52 encodes the smallest normal)
+        Ld(RAX, S_RSIGN);
+        a.shlImm(RAX, 63);
+        Ld(RCX, S_KEEP);
+        a.or_(RAX, RCX);
+        a.jmp(l_ret);
+        // P > 192: rounds to signed zero
+        a.bind(l_szero);
+        Ld(RAX, S_RSIGN);
+        a.shlImm(RAX, 63);
+        a.jmp(l_ret);
+        a.bind(l_p192);
+        Ld(RAX, S_W2);
+        a.shrImm(RAX, 63);
+        St(S_GUARD, RAX);
+        Ld(RAX, S_TAIL);
+        Ld(RCX, S_W2);
+        a.movImm(RDX, 0x7FFFFFFFFFFFFFFFULL);
+        a.and_(RCX, RDX);
+        a.or_(RAX, RCX);
+        Ld(RCX, S_W1);
+        a.or_(RAX, RCX);
+        Ld(RCX, S_W0);
+        a.or_(RAX, RCX);
+        a.test(RAX, RAX);
+        setBool(NE, R11);
+        St(S_STICKY, R11);
+        Ld(RAX, S_GUARD);
+        a.test(RAX, RAX);
+        a.jcc(E, l_p192z);
+        Ld(RAX, S_STICKY);
+        a.test(RAX, RAX);
+        a.jcc(E, l_p192z);
+        Ld(RAX, S_RSIGN);
+        a.shlImm(RAX, 63);
+        a.orImm(RAX, 1);
+        a.jmp(l_ret);
+        a.bind(l_p192z);
+        Ld(RAX, S_RSIGN);
+        a.shlImm(RAX, 63);
+        a.jmp(l_ret);
+        a.bind(l_pneg);
+        Ld(RAX, S_P);
+        a.neg(RAX);
+        a.mov(RCX, RAX);
+        Ld(RAX, S_W0);
+        a.shlCl(RAX);
+        a.movImm(RDX, (1ULL << 52) - 1);
+        a.and_(RAX, RDX);
+        Ld(RCX, S_RSIGN);
+        a.shlImm(RCX, 63);
+        a.or_(RAX, RCX);
+        a.jmp(l_ret);
+    }
+
+    // ---- special result labels ------------------------------------------
+    a.bind(l_ret_c);
+    Ld(RAX, S_C);
+    a.jmp(l_ret);
+    a.bind(l_qnan);
+    a.movImm(RAX, 0x7FF8000000000000ULL);
+    a.jmp(l_ret);
+    a.bind(l_ret_inf);
+    Ld(RAX, S_RSIGN);
+    a.shlImm(RAX, 63);
+    a.movImm(RCX, 0x7FF0000000000000ULL);
+    a.or_(RAX, RCX);
+    a.jmp(l_ret);
+    a.bind(l_inf);
+    {
+        std::string l_ok = J("fma_infok"), l_z = J("fma_infz"), l_nan = J("fma_infnan");
+        Ld(RAX, S_AZERO);
+        a.test(RAX, RAX);
+        a.jcc(NE, l_nan);
+        Ld(RAX, S_BZERO);
+        a.test(RAX, RAX);
+        a.jcc(NE, l_nan);
+        Ld(RAX, S_CEXP);
+        a.cmpImm(RAX, 0x7FF);
+        a.jcc(NE, l_ok);
+        Ld(RAX, S_SC);
+        Ld(RCX, S_SP);
+        a.cmp(RAX, RCX);
+        a.jcc(E, l_ok);
+        a.bind(l_nan);
+        a.movImm(RAX, 0x7FF8000000000000ULL);
+        a.jmp(l_ret);
+        a.bind(l_ok);
+        Ld(RAX, S_SP);
+        a.shlImm(RAX, 63);
+        a.movImm(RCX, 0x7FF0000000000000ULL);
+        a.or_(RAX, RCX);
+        a.jmp(l_ret);
+    }
+    a.bind(l_zero_prod);
+    {
+        std::string l_pos = J("fma_zpos");
+        Ld(RAX, S_CZERO);
+        a.test(RAX, RAX);
+        a.jcc(E, l_ret_c);
+        Ld(RAX, S_SP);
+        Ld(RCX, S_SC);
+        a.cmp(RAX, RCX);
+        a.jcc(NE, l_pos);
+        a.shlImm(RAX, 63);
+        a.jmp(l_ret);
+        a.bind(l_pos);
+        a.xor_(RAX, RAX);
+        a.jmp(l_ret);
+    }
+    a.bind(l_ret);
+    a.mov(RSP, RBP);
+    a.pop(RBP);
+    a.ret();
+
+    // x64_fmsub(a, b, c) = fma(a, -b, c)
+    a.bind("x64_fmsub");
+    a.movImm(R10, 0x8000000000000000ULL);
+    a.xor_(RSI, R10);
+    a.jmp("x64_fma");
+}
+
 }  // namespace
 
 void emitX64Runtime(Asm& a, X64RuntimeData& data) {
@@ -2764,130 +3879,347 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
     // SSE2 arithmetic (no libm, no x87).
     // ------------------------------------------------------------------
     {
-        auto loadD = [&](int xmm, uint64_t bits) {
-            a.movImm(R11, bits);
-            a.movqToXmm(xmm, R11);
-        };
-        // sin/cos core: RDI = bits -> RAX = sin bits, RDX = cos bits.
-        const uint64_t kSin[9] = {
-            0xBFC5555555555555ULL, 0x3F81111111111111ULL, 0xBF2A01A01A01A01AULL,
-            0x3EC71DE3A556C734ULL, 0xBE5AE64567F544E4ULL, 0x3DE6124613A86D09ULL,
-            0xBD6AE7F3E733B81FULL, 0x3CE952C77030AD4AULL, 0xBC62F49B46814157ULL};
-        const uint64_t kCos[9] = {
-            0xBFE0000000000000ULL, 0x3FA5555555555555ULL, 0xBF56C16C16C16C17ULL,
-            0x3EFA01A01A01A01AULL, 0xBE927E4FB7789F5CULL, 0x3E21EED8EFF8D898ULL,
-            0xBDA93974A8C07C9DULL, 0x3D2AE7F3E733B81FULL, 0xBCA6827863B97D97ULL};
+        emitX64FmaHelper(a);
+        // ------------------------------------------------------------------
+        // sin / cos / tan: exact port of the AArch64 reference algorithm
+        // (Cody-Waite + Payne-Hanek reduction, degree-19/18 Taylor
+        // polynomials, all FMA steps via x64_fma/x64_fmsub).  Internal
+        // x64_sincos_core returns RAX = sin bits, RDX = cos bits.
+        // ------------------------------------------------------------------
         {
-            std::string lZero = a.newLabel("sc_zero");
-            std::string lNonFinite = a.newLabel("sc_nonfinite");
-            std::string lInf = a.newLabel("sc_inf");
-            std::string lq0 = a.newLabel("sc_q0");
-            std::string lq1 = a.newLabel("sc_q1");
-            std::string lq2 = a.newLabel("sc_q2");
-            std::string lqdone = a.newLabel("sc_qdone");
+            const uint64_t kInvPio2 = 0x3FE45F306DC9C883ULL;
+            const uint64_t kPio2_1 = 0x3FF921FB54442D18ULL;
+            const uint64_t kPio2_2 = 0x3C91A62633145C07ULL;
+            const uint64_t kPio2_3 = 0xB91F1976B7ED8FBCULL;
+            const uint64_t kPio4 = 0x3FE921FB54442D18ULL;
+            const uint64_t kNegPio4 = 0xBFE921FB54442D18ULL;
+            const uint64_t kHalf = 0x3FE0000000000000ULL;
+            const uint64_t kNegHalf = 0xBFE0000000000000ULL;
+            const uint64_t kOne = 0x3FF0000000000000ULL;
+            const uint64_t kSignBit = 0x8000000000000000ULL;
+            const uint64_t kSin[9] = {
+                0xBFC5555555555555ULL, 0x3F81111111111111ULL, 0xBF2A01A01A01A01AULL,
+                0x3EC71DE3A556C734ULL, 0xBE5AE64567F544E4ULL, 0x3DE6124613A86D09ULL,
+                0xBD6AE7F3E733B81FULL, 0x3CE952C77030AD4AULL, 0xBC62F49B46814157ULL};
+            const uint64_t kCos[9] = {
+                0xBFE0000000000000ULL, 0x3FA5555555555555ULL, 0xBF56C16C16C16C17ULL,
+                0x3EFA01A01A01A01AULL, 0xBE927E4FB7789F5CULL, 0x3E21EED8EFF8D898ULL,
+                0xBDA93974A8C07C9DULL, 0x3D2AE7F3E733B81FULL, 0xBCA6827863B97D97ULL};
+            const uint64_t kTwoOverPiWords[21] = {
+                0x28BE60DB9391054AULL, 0x7F09D5F47D4D3770ULL, 0x36D8A5664F10E410ULL,
+                0x7F9458EAF7AEF158ULL, 0x6DC91B8E909374B8ULL, 0x01924BBA82746487ULL,
+                0x3F877AC72C4A69CFULL, 0xBA208D7D4BAED121ULL, 0x3A671C09AD17DF90ULL,
+                0x4E64758E60D4CE7DULL, 0x272117E2EF7E4A0EULL, 0xC7FE25FFF7816603ULL,
+                0xFBCBC462D6829B47ULL, 0xDB4D9FB3C9F2C26DULL, 0xD3D18FD9A797FA8BULL,
+                0x5D49EEB1FAF97C5EULL, 0xCF41CE7DE294A4BAULL, 0x9AFED7EC47E35742ULL,
+                0x1580CC11BF1EDAEAULL, 0xFC33EF0826BD0D87ULL, 0x4000000000000000ULL};
+            std::string tableBytes;
+            tableBytes.resize(sizeof(kTwoOverPiWords));
+            for (size_t i = 0; i < sizeof(kTwoOverPiWords) / sizeof(kTwoOverPiWords[0]); ++i) {
+                uint64_t w = kTwoOverPiWords[i];
+                for (int j = 0; j < 8; ++j)
+                    tableBytes[i * 8 + static_cast<size_t>(j)] = static_cast<char>((w >> (8 * j)) & 0xFF);
+            }
+            std::string twoOverPiLabel = a.addBytes(tableBytes);
+
+            int nslots = 0;
+            auto S = [&]() { return -8 * (++nslots); };
+            const int sX = S(), sAbs = S(), sK = S(), sKd = S(), sR = S(), sQ = S(), sTmpD = S();
+            const int sSign = S(), sE = S(), sM = S(), sM0 = S(), sM1 = S(), sB = S();
+            const int sXhi = S(), sXlo = S(), sU0 = S(), sU1 = S(), sU2 = S(), sU3 = S();
+            const int sCarry = S(), sLimb0 = S(), sLimb1 = S(), sLimb2 = S(), sLimb3 = S();
+            const int sQraw = S(), sQabs = S(), sFrac = S(), sRabs = S();
+            const int sT = S(), sV = S(), sPS = S(), sPC = S(), sS0 = S(), sC0 = S();
+            const int sSin = S(), sCos = S(), sNegS = S(), sNegC = S();
+            const int cInvPio2 = S(), cPio2_1 = S(), cPio2_2 = S(), cPio2_3 = S();
+            const int cPio4 = S(), cNegPio4 = S(), cHalf = S(), cNegHalf = S(), cOne = S(), c2m62 = S();
+            int cSin[9], cCos[9];
+            for (int i = 0; i < 9; ++i) cSin[i] = S();
+            for (int i = 0; i < 9; ++i) cCos[i] = S();
+            const int frame = ((nslots * 8 + 15) / 16) * 16;
+
+            auto Ld = [&](int reg, int sl) { a.mov(reg, Mem::at(RBP, sl)); };
+            auto St = [&](int sl, int reg) { a.mov(Mem::at(RBP, sl), reg); };
+            auto setC = [&](int sl, uint64_t bits) { a.movImm(RAX, bits); St(sl, RAX); };
+            auto xld = [&](int xmm, int sl) { Ld(RAX, sl); a.movqToXmm(xmm, RAX); };
+            auto xst = [&](int sl, int xmm) { a.movqFromXmm(RAX, xmm); St(sl, RAX); };
+            auto xmov = [&](int dst, int src) { Ld(RAX, src); St(dst, RAX); };
+            auto adds = [&](int dst, int x, int y) {
+                xld(XMM0, x); xld(XMM1, y); a.addsd(XMM0, XMM1); xst(dst, XMM0);
+            };
+            auto subs = [&](int dst, int x, int y) {
+                xld(XMM0, x); xld(XMM1, y); a.subsd(XMM0, XMM1); xst(dst, XMM0);
+            };
+            auto muls = [&](int dst, int x, int y) {
+                xld(XMM0, x); xld(XMM1, y); a.mulsd(XMM0, XMM1); xst(dst, XMM0);
+            };
+            auto fmaS = [&](int dst, int n, int m, int add) {
+                Ld(RDI, n); Ld(RSI, m); Ld(RDX, add); a.call("x64_fma"); St(dst, RAX);
+            };
+            auto fmsS = [&](int dst, int n, int m, int sub) {
+                Ld(RDI, n); Ld(RSI, m); Ld(RDX, sub); a.call("x64_fmsub"); St(dst, RAX);
+            };
+            auto emitFrinta = [&](int ySlot, int kSlot, int kdSlot) {
+                std::string lUp = a.newLabel("fr_up"), lDown = a.newLabel("fr_down");
+                std::string lDone = a.newLabel("fr_done");
+                xld(XMM0, ySlot);
+                a.cvttsd2si(RAX, XMM0);
+                a.cvtsi2sd(XMM1, RAX);
+                a.subsd(XMM0, XMM1);
+                a.movImm(R11, kHalf); a.movqToXmm(XMM2, R11);
+                a.ucomisd(XMM0, XMM2);
+                a.jcc(AE, lUp);
+                a.movImm(R11, kNegHalf); a.movqToXmm(XMM2, R11);
+                a.ucomisd(XMM2, XMM0);
+                a.jcc(AE, lDown);
+                a.jmp(lDone);
+                a.bind(lUp);
+                a.inc(RAX);
+                a.jmp(lDone);
+                a.bind(lDown);
+                a.dec(RAX);
+                a.bind(lDone);
+                St(kSlot, RAX);
+                a.cvtsi2sd(XMM1, RAX);
+                xst(kdSlot, XMM1);
+            };
+            auto mulStep = [&](int uSlot, int prevSlot, bool hasPrev, int outSlot) {
+                Ld(RAX, sM0); Ld(RCX, uSlot); a.imul(RAX, RCX);
+                if (hasPrev) {
+                    Ld(RDX, sM1); Ld(R8, prevSlot); a.imul(RDX, R8);
+                    a.mov(R9, RAX); a.add(R9, RDX);
+                    a.setcc(B, R10); a.movzx8(R10, R10);
+                    Ld(R8, sCarry); a.mov(R11, R9); a.add(R11, R8);
+                    a.setcc(B, R8); a.movzx8(R8, R8);
+                    a.or_(R10, R8);
+                    a.mov(RAX, R11);
+                } else {
+                    Ld(R8, sCarry); a.add(RAX, R8);
+                    a.setcc(B, R10); a.movzx8(R10, R10);
+                }
+                a.mov(RDX, RAX);
+                a.movImm(RCX, 0xFFFFFFFFULL);
+                a.and_(RDX, RCX);
+                St(outSlot, RDX);
+                a.shrImm(RAX, 32);
+                a.shlImm(R10, 32);
+                a.or_(RAX, R10);
+                St(sCarry, RAX);
+            };
+
             a.bind("x64_sincos_core");
-            a.mov(R8, RDI);  // bits
-            a.mov(R9, R8);
-            a.shrImm(R9, 63);
-            a.movImm(R10, 0x7FFFFFFFFFFFFFFFULL);
-            a.mov(R11, R8);
-            a.and_(R11, R10);  // abs
-            a.test(R11, R11);
+            a.push(RBP);
+            a.mov(RBP, RSP);
+            a.subImm(RSP, frame);
+            St(sX, RDI);
+            a.movImm(RAX, 0x7FFFFFFFFFFFFFFFULL);
+            a.mov(RCX, RDI);
+            a.and_(RCX, RAX);
+            St(sAbs, RCX);
+            // constants
+            setC(cInvPio2, kInvPio2);
+            setC(cPio2_1, kPio2_1);
+            setC(cPio2_2, kPio2_2);
+            setC(cPio2_3, kPio2_3);
+            setC(cPio4, kPio4);
+            setC(cNegPio4, kNegPio4);
+            setC(cHalf, kHalf);
+            setC(cNegHalf, kNegHalf);
+            setC(cOne, kOne);
+            setC(c2m62, 0x3C10000000000000ULL);
+            for (int i = 0; i < 9; ++i) setC(cSin[i], kSin[i]);
+            for (int i = 0; i < 9; ++i) setC(cCos[i], kCos[i]);
+
+            const std::string lZero = a.newLabel("sc_zero");
+            const std::string lNonFinite = a.newLabel("sc_nonfinite");
+            const std::string lNanIn = a.newLabel("sc_nanin");
+            const std::string lPh = a.newLabel("sc_ph");
+            const std::string lPhB0 = a.newLabel("sc_phb0");
+            const std::string lPhShiftDone = a.newLabel("sc_phshift");
+            const std::string lPhNoAdj = a.newLabel("sc_phnoadj");
+            const std::string lPhAdj = a.newLabel("sc_phadj");
+            const std::string lPhNeg = a.newLabel("sc_phneg");
+            const std::string lAdj = a.newLabel("sc_adj");
+            const std::string lAdjPos = a.newLabel("sc_adjpos");
+            const std::string lAdjNeg = a.newLabel("sc_adjneg");
+            const std::string lAdjDone = a.newLabel("sc_adjdone");
+            const std::string lComputeSC = a.newLabel("sc_compute");
+            const std::string lBit1 = a.newLabel("sc_bit1");
+            const std::string lDoneSC = a.newLabel("sc_donesc");
+            const std::string lEpilogue = a.newLabel("sc_epilogue");
+
+            // zero / nonfinite checks
+            Ld(RAX, sAbs);
+            a.test(RAX, RAX);
             a.jcc(E, lZero);
-            a.movImm(R10, 0x7FF0000000000000ULL);
-            a.cmp(R11, R10);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
             a.jcc(AE, lNonFinite);
-            a.movqToXmm(XMM0, R8);
-            loadD(XMM1, 0x3FE45F306DC9C883ULL);  // 2/pi
-            a.mulsd(XMM1, XMM0);
-            a.roundsd(XMM1, XMM1, RoundMode::Nearest);
-            a.cvttsd2si(R8, XMM1);  // k
-            a.cvtsi2sd(XMM2, R8);   // kd
-            loadD(XMM3, 0x3FF921FB54442D18ULL);
-            a.mulsd(XMM3, XMM2);
-            a.subsd(XMM0, XMM3);
-            loadD(XMM3, 0x3C91A62633145C07ULL);
-            a.mulsd(XMM3, XMM2);
-            a.subsd(XMM0, XMM3);
-            loadD(XMM3, 0xB91F1976B7ED8FBCULL);
-            a.mulsd(XMM3, XMM2);
-            a.subsd(XMM0, XMM3);  // r in XMM0
-            a.movsd(XMM6, XMM0);
-            a.mulsd(XMM6, XMM0);  // r2
-            loadD(XMM7, kSin[8]);
-            for (int i = 7; i >= 0; --i) {
-                loadD(XMM3, kSin[i]);
-                a.mulsd(XMM7, XMM6);
-                a.addsd(XMM7, XMM3);
-            }
-            a.movsd(XMM4, XMM0);  // r
-            a.movsd(XMM3, XMM0);
-            a.mulsd(XMM3, XMM6);
-            a.mulsd(XMM3, XMM7);
-            a.addsd(XMM4, XMM3);  // sinr
-            loadD(XMM7, kCos[8]);
-            for (int i = 7; i >= 0; --i) {
-                loadD(XMM3, kCos[i]);
-                a.mulsd(XMM7, XMM6);
-                a.addsd(XMM7, XMM3);
-            }
-            loadD(XMM5, 0x3FF0000000000000ULL);
-            a.movsd(XMM3, XMM6);
-            a.mulsd(XMM3, XMM7);
-            a.addsd(XMM5, XMM3);  // cosr
-            a.mov(R9, R8);
-            a.andImm(R9, 3);
-            a.cmpImm(R9, 0);
-            a.jcc(E, lq0);
-            a.cmpImm(R9, 1);
-            a.jcc(E, lq1);
-            a.cmpImm(R9, 2);
-            a.jcc(E, lq2);
-            // q3: sin = -cosr, cos = sinr
-            loadD(XMM2, 0x8000000000000000ULL);
-            a.movsd(XMM0, XMM5);
-            a.xorpd(XMM0, XMM2);
-            a.movsd(XMM1, XMM4);
-            a.jmp(lqdone);
-            a.bind(lq0);
-            a.movsd(XMM0, XMM4);
-            a.movsd(XMM1, XMM5);
-            a.jmp(lqdone);
-            a.bind(lq1);
-            loadD(XMM2, 0x8000000000000000ULL);
-            a.movsd(XMM0, XMM5);
-            a.movsd(XMM1, XMM4);
-            a.xorpd(XMM1, XMM2);
-            a.jmp(lqdone);
-            a.bind(lq2);
-            loadD(XMM2, 0x8000000000000000ULL);
-            a.movsd(XMM0, XMM4);
-            a.xorpd(XMM0, XMM2);
-            a.movsd(XMM1, XMM5);
-            a.xorpd(XMM1, XMM2);
-            a.bind(lqdone);
-            a.movqFromXmm(RAX, XMM0);
-            a.movqFromXmm(RDX, XMM1);
-            a.ret();
+            a.movImm(RCX, 0x4330000000000000ULL);  // 2^52
+            a.cmp(RAX, RCX);
+            a.jcc(AE, lPh);
+
+            // ---- Cody-Waite ----
+            xld(XMM0, sX);
+            xld(XMM1, cInvPio2);
+            a.mulsd(XMM0, XMM1);
+            xst(sTmpD, XMM0);
+            emitFrinta(sTmpD, sK, sKd);
+            fmsS(sR, sKd, cPio2_1, sX);
+            fmsS(sR, sKd, cPio2_2, sR);
+            fmsS(sR, sKd, cPio2_3, sR);
+            a.bind(lAdj);
+            xld(XMM0, sR); xld(XMM1, cPio4);
+            a.ucomisd(XMM0, XMM1); a.jcc(A, lAdjPos);
+            xld(XMM0, sR); xld(XMM1, cNegPio4);
+            a.ucomisd(XMM1, XMM0); a.jcc(A, lAdjNeg);
+            a.jmp(lAdjDone);
+            a.bind(lAdjPos);
+            subs(sR, sR, cPio2_1);
+            subs(sR, sR, cPio2_2);
+            Ld(RAX, sK); a.inc(RAX); St(sK, RAX);
+            a.jmp(lAdj);
+            a.bind(lAdjNeg);
+            adds(sR, sR, cPio2_1);
+            adds(sR, sR, cPio2_2);
+            Ld(RAX, sK); a.dec(RAX); St(sK, RAX);
+            a.jmp(lAdj);
+            a.bind(lAdjDone);
+            Ld(RAX, sK); a.andImm(RAX, 3); St(sQ, RAX);
+            a.jmp(lComputeSC);
+
+            // ---- Payne-Hanek (|x| >= 2^52) ----
+            a.bind(lPh);
+            Ld(RAX, sX); a.shrImm(RAX, 63); St(sSign, RAX);
+            Ld(RAX, sAbs); a.shrImm(RAX, 52); a.andImm(RAX, 0x7FF);
+            a.subImm(RAX, 1075); St(sE, RAX);
+            Ld(RCX, sAbs); a.movImm(RDX, 0x000FFFFFFFFFFFFFULL); a.and_(RCX, RDX);
+            a.movImm(RDX, 0x0010000000000000ULL); a.or_(RCX, RDX); St(sM, RCX);
+            a.mov(RDX, RCX); a.movImm(RAX, 0xFFFFFFFFULL); a.and_(RDX, RAX); St(sM0, RDX);
+            a.shrImm(RCX, 32); St(sM1, RCX);
+            // w = E >> 6; b = E & 63
+            Ld(RAX, sE); a.mov(RCX, RAX); a.shrImm(RCX, 6);
+            a.andImm(RAX, 63); St(sB, RAX);
+            a.movAbs(RDX, twoOverPiLabel);
+            a.lea(RDX, Mem::indexed(RDX, RCX, 8, 0));
+            a.mov(R8, Mem::at(RDX, 0));
+            a.mov(R9, Mem::at(RDX, 8));
+            a.mov(R10, Mem::at(RDX, 16));
+            Ld(RAX, sB); a.test(RAX, RAX); a.jcc(E, lPhB0);
+            // Xhi = (A << b) | (B >> (64-b))
+            Ld(RAX, sB); a.mov(RCX, RAX);
+            a.mov(RDX, R8); a.shlCl(RDX);
+            a.movImm(R11, 64); a.sub(R11, RCX); a.mov(RCX, R11);
+            a.mov(R11, R9); a.shrCl(R11); a.or_(RDX, R11); St(sXhi, RDX);
+            // Xlo = (B << b) | (C >> (64-b))
+            Ld(RAX, sB); a.mov(RCX, RAX);
+            a.mov(RDX, R9); a.shlCl(RDX);
+            a.movImm(R11, 64); a.sub(R11, RCX); a.mov(RCX, R11);
+            a.mov(R11, R10); a.shrCl(R11); a.or_(RDX, R11); St(sXlo, RDX);
+            a.jmp(lPhShiftDone);
+            a.bind(lPhB0);
+            St(sXhi, R8);
+            St(sXlo, R9);
+            a.bind(lPhShiftDone);
+            // 32-bit limbs u0..u3
+            a.movImm(R9, 0xFFFFFFFFULL);
+            Ld(R8, sXlo);
+            a.mov(RAX, R8); a.and_(RAX, R9); St(sU0, RAX);
+            a.mov(RAX, R8); a.shrImm(RAX, 32); St(sU1, RAX);
+            Ld(R8, sXhi);
+            a.mov(RAX, R8); a.and_(RAX, R9); St(sU2, RAX);
+            a.mov(RAX, R8); a.shrImm(RAX, 32); St(sU3, RAX);
+            a.xor_(RAX, RAX); St(sCarry, RAX);
+            mulStep(sU0, -1, false, sLimb0);
+            mulStep(sU1, sU0, true, sLimb1);
+            mulStep(sU2, sU1, true, sLimb2);
+            mulStep(sU3, sU2, true, sLimb3);
+            // q_raw = (limb3 >> 30) & 3
+            Ld(RAX, sLimb3); a.shrImm(RAX, 30); a.andImm(RAX, 3); St(sQraw, RAX);
+            // frac = (((limb3 & 0x3FFFFFFF) << 32) | limb2) * 2^-62
+            Ld(RAX, sLimb3); a.movImm(RCX, 0x3FFFFFFFULL); a.and_(RAX, RCX);
+            a.shlImm(RAX, 32);
+            Ld(RCX, sLimb2); a.or_(RAX, RCX);
+            a.cvtsi2sd(XMM0, RAX);
+            xld(XMM1, c2m62);
+            a.mulsd(XMM0, XMM1);
+            xld(XMM1, cHalf);  // frac vs 0.5
+            a.ucomisd(XMM0, XMM1);
+            a.jcc(A, lPhAdj);
+            a.jmp(lPhNoAdj);
+            a.bind(lPhAdj);
+            xld(XMM1, cOne);
+            a.subsd(XMM0, XMM1);
+            Ld(RAX, sQraw); a.inc(RAX); St(sQraw, RAX);
+            a.bind(lPhNoAdj);
+            xst(sFrac, XMM0);
+            Ld(RAX, sQraw); a.andImm(RAX, 3); St(sQabs, RAX);
+            muls(sRabs, sFrac, cPio2_1);
+            fmaS(sRabs, sFrac, cPio2_2, sRabs);
+            Ld(RAX, sSign); a.test(RAX, RAX); a.jcc(NE, lPhNeg);
+            Ld(RAX, sQabs); St(sQ, RAX);
+            Ld(RAX, sRabs); St(sR, RAX);
+            a.jmp(lComputeSC);
+            a.bind(lPhNeg);
+            Ld(RAX, sRabs); a.movImm(RCX, kSignBit); a.xor_(RAX, RCX); St(sR, RAX);
+            Ld(RAX, sQabs); a.neg(RAX); a.andImm(RAX, 3); St(sQ, RAX);
+            a.jmp(lComputeSC);
+
+            // ---- common: sin(r), cos(r), quadrant symmetry ----
+            a.bind(lComputeSC);
+            muls(sT, sR, sR);
+            muls(sV, sR, sT);
+            xmov(sPS, cSin[8]);
+            for (int i = 7; i >= 0; --i) fmaS(sPS, sPS, sT, cSin[i]);
+            fmaS(sS0, sV, sPS, sR);
+            xmov(sPC, cCos[8]);
+            for (int i = 7; i >= 0; --i) fmaS(sPC, sPC, sT, cCos[i]);
+            fmaS(sC0, sT, sPC, cOne);
+            // neg_s = s0 ^ signbit; neg_c = c0 ^ signbit
+            Ld(RAX, sS0); a.movImm(RCX, kSignBit); a.xor_(RAX, RCX); St(sNegS, RAX);
+            Ld(RAX, sC0); a.movImm(RCX, kSignBit); a.xor_(RAX, RCX); St(sNegC, RAX);
+            // bit0 select
+            xmov(sSin, sS0);
+            xmov(sCos, sC0);
+            Ld(RAX, sQ); a.andImm(RAX, 1);
+            a.test(RAX, RAX);
+            a.jcc(E, lBit1);
+            xmov(sSin, sC0);
+            xmov(sCos, sNegS);
+            a.bind(lBit1);
+            Ld(RAX, sQ); a.shrImm(RAX, 1); a.andImm(RAX, 1);
+            a.test(RAX, RAX);
+            a.jcc(E, lDoneSC);
+            a.movImm(R8, kSignBit);
+            Ld(RAX, sSin); a.xor_(RAX, R8); St(sSin, RAX);
+            Ld(RAX, sCos); a.xor_(RAX, R8); St(sCos, RAX);
+            a.bind(lDoneSC);
+            a.jmp(lEpilogue);
+
+            // ---- special values / epilogue ----
             a.bind(lZero);
-            a.mov(RAX, R8);
-            a.movImm(R11, 0x3FF0000000000000ULL);
-            a.mov(RDX, R11);
-            a.ret();
+            Ld(RAX, sX); St(sSin, RAX);
+            a.movImm(RAX, kOne); St(sCos, RAX);
+            a.jmp(lEpilogue);
             a.bind(lNonFinite);
-            a.movImm(R10, 0x7FF0000000000000ULL);
-            a.cmp(R11, R10);
-            a.jcc(E, lInf);
-            a.movImm(R11, 0x0008000000000000ULL);
-            a.mov(RAX, R8);
-            a.or_(RAX, R11);
-            a.mov(RDX, RAX);
-            a.ret();
-            a.bind(lInf);
-            a.movImm(RAX, 0x7FF8000000000000ULL);
-            a.mov(RDX, RAX);
+            Ld(RAX, sAbs);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(NE, lNanIn);
+            a.movImm(RAX, 0x7FF8000000000000ULL); St(sSin, RAX); St(sCos, RAX);
+            a.jmp(lEpilogue);
+            a.bind(lNanIn);
+            Ld(RAX, sX); a.movImm(RCX, 0x0008000000000000ULL); a.or_(RAX, RCX);
+            St(sSin, RAX); St(sCos, RAX);
+            a.bind(lEpilogue);
+            Ld(RAX, sSin);
+            Ld(RDX, sCos);
+            a.mov(RSP, RBP);
+            a.pop(RBP);
             a.ret();
         }
+
+        // Public wrappers.
         a.bind("h_rt_sin");
         a.push(RBP);
         a.mov(RBP, RSP);
@@ -2906,7 +4238,6 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
         a.bind("h_rt_tan");
         a.push(RBP);
         a.mov(RBP, RSP);
-        a.subImm(RSP, 16);
         a.call("x64_sincos_core");
         a.movqToXmm(XMM0, RAX);
         a.movqToXmm(XMM1, RDX);
@@ -2916,353 +4247,700 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
         a.pop(RBP);
         a.ret();
 
-        // ---- h_rt_log ----
+        // ------------------------------------------------------------------
+        // h_rt_log: exact port of the AArch64 reference algorithm.
+        // ------------------------------------------------------------------
         {
-            const uint64_t kLogC[10] = {
+            const uint64_t kLogCoeffs[11] = {
                 0x3FF0000000000000ULL, 0x3FD5555555555555ULL, 0x3FC999999999999AULL,
                 0x3FC2492492492492ULL, 0x3FBC71C71C71C71CULL, 0x3FB745D1745D1746ULL,
                 0x3FB3B13B13B13B14ULL, 0x3FB1111111111111ULL, 0x3FAE1E1E1E1E1E1EULL,
-                0x3FAAF286BCA1AF28ULL};
-            std::string lZero = a.newLabel("log_zero");
-            std::string lNeg = a.newLabel("log_neg");
-            std::string lPosInf = a.newLabel("log_posinf");
-            std::string lNanIn = a.newLabel("log_nanin");
-            std::string lNonFinite = a.newLabel("log_nonfinite");
-            std::string lNormal = a.newLabel("log_normal");
-            std::string lHaveE = a.newLabel("log_havee");
-            std::string lBigM = a.newLabel("log_bigm");
-            std::string lMulOk = a.newLabel("log_mulok");
+                0x3FAAF286BCA1AF28ULL, 0x3FA8618618618618ULL};
+            int nslots = 0;
+            auto S = [&]() { return -8 * (++nslots); };
+            const int sX = S(), sAbs = S(), sEf = S(), sE = S(), sEd = S(), sMbits = S();
+            const int sU = S(), sT = S(), sP = S(), sLnm = S(), sPhi = S(), sS = S(), sRes = S();
+            const int cOne = S(), cSqrt2 = S(), cHalf = S(), cLn2Hi = S(), cLn2Lo = S();
+            int cLog[11];
+            for (int i = 0; i < 11; ++i) cLog[i] = S();
+            const int frame = ((nslots * 8 + 15) / 16) * 16;
+
+            auto Ld = [&](int reg, int sl) { a.mov(reg, Mem::at(RBP, sl)); };
+            auto St = [&](int sl, int reg) { a.mov(Mem::at(RBP, sl), reg); };
+            auto setC = [&](int sl, uint64_t bits) { a.movImm(RAX, bits); St(sl, RAX); };
+            auto xld = [&](int xmm, int sl) { Ld(RAX, sl); a.movqToXmm(xmm, RAX); };
+            auto xst = [&](int sl, int xmm) { a.movqFromXmm(RAX, xmm); St(sl, RAX); };
+            auto xmov = [&](int dst, int src) { Ld(RAX, src); St(dst, RAX); };
+            auto adds = [&](int dst, int x, int y) {
+                xld(XMM0, x); xld(XMM1, y); a.addsd(XMM0, XMM1); xst(dst, XMM0);
+            };
+            auto muls = [&](int dst, int x, int y) {
+                xld(XMM0, x); xld(XMM1, y); a.mulsd(XMM0, XMM1); xst(dst, XMM0);
+            };
+            auto fmaS = [&](int dst, int n, int m, int add) {
+                Ld(RDI, n); Ld(RSI, m); Ld(RDX, add); a.call("x64_fma"); St(dst, RAX);
+            };
+
+            const std::string lNegInf = a.newLabel("log_neginf");
+            const std::string lNan = a.newLabel("log_nan");
+            const std::string lNanIn = a.newLabel("log_nanin");
+            const std::string lNonFinite = a.newLabel("log_nonfinite");
+            const std::string lHaveE = a.newLabel("log_havee");
+            const std::string lMOk = a.newLabel("log_mok");
+            const std::string lRetRes = a.newLabel("log_retres");
+            const std::string lEpilogue = a.newLabel("log_epilogue");
+
             a.bind("h_rt_log");
-            a.mov(R8, RDI);
-            a.mov(R9, R8);
-            a.shrImm(R9, 63);  // sign
-            a.movImm(R10, 0x7FFFFFFFFFFFFFFFULL);
-            a.mov(R11, R8);
-            a.and_(R11, R10);  // abs
-            a.test(R11, R11);
-            a.jcc(E, lZero);
-            a.movImm(R10, 0x7FF0000000000000ULL);
-            a.cmp(R11, R10);
+            a.push(RBP);
+            a.mov(RBP, RSP);
+            a.subImm(RSP, frame);
+            St(sX, RDI);
+            a.movImm(RCX, 0x7FFFFFFFFFFFFFFFULL);
+            Ld(RAX, sX);
+            a.and_(RAX, RCX);
+            St(sAbs, RAX);
+            a.test(RAX, RAX);
+            a.jcc(E, lNegInf);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
             a.jcc(AE, lNonFinite);
-            a.test(R9, R9);
-            a.jcc(NE, lNeg);
-            a.movqToXmm(XMM0, R8);
-            a.mov(RSI, R8);
-            a.shrImm(RSI, 52);
-            a.andImm(RSI, 0x7ff);
-            a.test(RSI, RSI);
-            a.jcc(NE, lNormal);
-            loadD(XMM1, 0x4330000000000000ULL);  // 2^52
+            Ld(RAX, sX);
+            a.shrImm(RAX, 63);
+            a.test(RAX, RAX);
+            a.jcc(NE, lNan);
+
+            setC(cOne, 0x3FF0000000000000ULL);
+            setC(cSqrt2, 0x3FF6A09E667F3BCDULL);
+            setC(cHalf, 0x3FE0000000000000ULL);
+            setC(cLn2Hi, 0x3FE62E42FEFA3800ULL);
+            setC(cLn2Lo, 0x3D2EF35793C76730ULL);
+            for (int i = 0; i < 11; ++i) setC(cLog[i], kLogCoeffs[i]);
+
+            Ld(RAX, sX);
+            a.shrImm(RAX, 52);
+            a.andImm(RAX, 0x7FF);
+            St(sEf, RAX);
+            a.mov(RCX, RAX);
+            a.subImm(RCX, 1023);
+            St(sE, RCX);
+            a.test(RAX, RAX);
+            a.jcc(NE, lHaveE);
+            // subnormal: scale by 2^52 (exact), then re-extract
+            xld(XMM0, sX);
+            a.movImm(R11, 0x4330000000000000ULL);
+            a.movqToXmm(XMM1, R11);
             a.mulsd(XMM0, XMM1);
-            a.movqFromXmm(R8, XMM0);
-            a.mov(RSI, R8);
-            a.shrImm(RSI, 52);
-            a.andImm(RSI, 0x7ff);
-            a.mov(RAX, RSI);
+            xst(sX, XMM0);
+            Ld(RAX, sX);
+            a.shrImm(RAX, 52);
+            a.andImm(RAX, 0x7FF);
             a.subImm(RAX, 1075);
-            a.jmp(lHaveE);
-            a.bind(lNormal);
-            a.mov(RAX, RSI);
-            a.subImm(RAX, 1023);
+            St(sE, RAX);
             a.bind(lHaveE);
-            // build m = mantissa with exponent field 1023
-            a.movImm(RDX, 0x000FFFFFFFFFFFFFULL);
-            a.mov(R9, R8);
-            a.and_(R9, RDX);
-            a.movImm(RDX, 0x3FF0000000000000ULL);
-            a.or_(R9, RDX);
-            a.movqToXmm(XMM1, R9);               // m
-            loadD(XMM2, 0x3FF6A09E667F3BCDULL);  // sqrt(2)
-            a.ucomisd(XMM1, XMM2);
-            a.jcc(A, lBigM);
-            a.jmp(lMulOk);
-            a.bind(lBigM);
-            loadD(XMM2, 0x3FE0000000000000ULL);
+            // m bits = 1.frac (normalized)
+            Ld(RAX, sX);
+            a.movImm(RCX, 0x000FFFFFFFFFFFFFULL);
+            a.and_(RAX, RCX);
+            a.movImm(RCX, 0x3FF0000000000000ULL);
+            a.or_(RAX, RCX);
+            St(sMbits, RAX);
+            // if m > sqrt2: m *= 0.5, e += 1
+            xld(XMM1, sMbits);
+            xld(XMM2, cSqrt2);
+            a.ucomisd(XMM2, XMM1);
+            a.jcc(AE, lMOk);
+            xld(XMM1, sMbits);
+            xld(XMM2, cHalf);
             a.mulsd(XMM1, XMM2);
+            xst(sMbits, XMM1);
+            Ld(RAX, sE);
             a.inc(RAX);
-            a.bind(lMulOk);
-            loadD(XMM2, 0x3FF0000000000000ULL);
-            a.movsd(XMM3, XMM1);
-            a.subsd(XMM3, XMM2);  // m - 1
-            a.addsd(XMM1, XMM2);  // m + 1
-            a.divsd(XMM3, XMM1);  // t
-            a.movsd(XMM4, XMM3);
-            a.mulsd(XMM4, XMM3);  // t2
-            loadD(XMM6, kLogC[9]);
-            for (int i = 8; i >= 0; --i) {
-                loadD(XMM5, kLogC[i]);
-                a.mulsd(XMM6, XMM4);
-                a.addsd(XMM6, XMM5);
-            }
-            a.mulsd(XMM3, XMM6);
-            a.addsd(XMM3, XMM3);    // logm
-            a.cvtsi2sd(XMM5, RAX);  // e
-            loadD(XMM6, 0x3D2EF35793C76730ULL);  // ln2_lo
-            a.movsd(XMM7, XMM5);
-            a.mulsd(XMM7, XMM6);
-            a.addsd(XMM3, XMM7);
-            loadD(XMM6, 0x3FE62E42FEFA3800ULL);  // ln2_hi
-            a.mulsd(XMM5, XMM6);
-            a.addsd(XMM5, XMM3);
-            a.movqFromXmm(RAX, XMM5);
-            a.ret();
-            a.bind(lZero);
+            St(sE, RAX);
+            a.bind(lMOk);
+            // u = (m-1)/(m+1), t = u^2
+            xld(XMM0, sMbits);
+            xld(XMM1, cOne);
+            a.movsd(XMM2, XMM0);
+            a.subsd(XMM2, XMM1);
+            a.movsd(XMM3, XMM0);
+            a.addsd(XMM3, XMM1);
+            a.divsd(XMM2, XMM3);
+            xst(sU, XMM2);
+            a.movsd(XMM3, XMM2);
+            a.mulsd(XMM3, XMM2);
+            xst(sT, XMM3);
+            // P(t) = sum_{k=0..10} t^k/(2k+1)
+            xmov(sP, cLog[10]);
+            for (int i = 9; i >= 0; --i) fmaS(sP, sP, sT, cLog[i]);
+            adds(sLnm, sU, sU);
+            muls(sLnm, sLnm, sP);
+            Ld(RAX, sE);
+            a.cvtsi2sd(XMM0, RAX);
+            xst(sEd, XMM0);
+            muls(sPhi, sEd, cLn2Hi);
+            fmaS(sS, sEd, cLn2Lo, sLnm);
+            adds(sRes, sPhi, sS);
+            a.jmp(lRetRes);
+
+            a.bind(lNegInf);
             a.movImm(RAX, 0xFFF0000000000000ULL);
-            a.ret();
-            a.bind(lNeg);
+            a.jmp(lEpilogue);
+            a.bind(lNan);
             a.movImm(RAX, 0x7FF8000000000000ULL);
-            a.ret();
-            a.bind(lPosInf);
-            a.movImm(RAX, 0x7FF0000000000000ULL);
-            a.ret();
+            a.jmp(lEpilogue);
             a.bind(lNanIn);
-            a.mov(RAX, R8);
-            a.movImm(R11, 0x0008000000000000ULL);
-            a.or_(RAX, R11);
-            a.ret();
+            Ld(RAX, sX);
+            a.movImm(RCX, 0x0008000000000000ULL);
+            a.or_(RAX, RCX);
+            a.jmp(lEpilogue);
             a.bind(lNonFinite);
-            a.movImm(R10, 0x7FF0000000000000ULL);
-            a.cmp(R11, R10);
-            a.jcc(E, lPosInf);
-            a.jmp(lNanIn);
+            Ld(RAX, sAbs);
+            a.movImm(RCX, 0x000FFFFFFFFFFFFFULL);
+            a.and_(RAX, RCX);
+            a.test(RAX, RAX);
+            a.jcc(NE, lNanIn);
+            Ld(RAX, sX);
+            a.shrImm(RAX, 63);
+            a.test(RAX, RAX);
+            a.jcc(NE, lNan);
+            a.movImm(RAX, 0x7FF0000000000000ULL);
+            a.jmp(lEpilogue);
+            a.bind(lRetRes);
+            Ld(RAX, sRes);
+            a.bind(lEpilogue);
+            a.mov(RSP, RBP);
+            a.pop(RBP);
+            a.ret();
         }
 
-        // ---- h_rt_exp ----
+        // ------------------------------------------------------------------
+        // h_rt_exp: exact port of the AArch64 reference algorithm.
+        // ------------------------------------------------------------------
         {
-            const uint64_t kExpC[17] = {
+            const uint64_t kExpCoeffs[15] = {
                 0x3FF0000000000000ULL, 0x3FF0000000000000ULL, 0x3FE0000000000000ULL,
                 0x3FC5555555555555ULL, 0x3FA5555555555555ULL, 0x3F81111111111111ULL,
                 0x3F56C16C16C16C17ULL, 0x3F2A01A01A01A01AULL, 0x3EFA01A01A01A01AULL,
                 0x3EC71DE3A556C734ULL, 0x3E927E4FB7789F5CULL, 0x3E5AE64567F544E4ULL,
-                0x3E21EED8EFF8D898ULL, 0x3DE6124613A86D09ULL, 0x3DA93974A8C07C9DULL,
-                0x3D6AE7F3E733B81FULL, 0x3D2AE7F3E733B81FULL};
-            std::string lNanIn = a.newLabel("exp_nanin");
-            std::string lInfPath = a.newLabel("exp_infpath");
-            std::string lInf = a.newLabel("exp_inf");
-            std::string lZero = a.newLabel("exp_zero");
-            std::string lSubScale = a.newLabel("exp_subscale");
-            std::string lPowOk = a.newLabel("exp_powok");
+                0x3E21EED8EFF8D898ULL, 0x3DE6124613A86D09ULL, 0x3DA93974A8C07C9DULL};
+            int nslots = 0;
+            auto S = [&]() { return -8 * (++nslots); };
+            const int sX = S(), sAbs = S(), sY = S(), sK = S(), sKd = S(), sR = S();
+            const int sPoly = S(), sRes = S();
+            const int c710 = S(), cNeg746 = S(), cLog2E = S(), cLn2Hi = S(), cLn2Lo = S();
+            const int cHalf = S(), cNegHalf = S(), c2m1022 = S();
+            int cExp[15];
+            for (int i = 0; i < 15; ++i) cExp[i] = S();
+            const int frame = ((nslots * 8 + 15) / 16) * 16;
+
+            auto Ld = [&](int reg, int sl) { a.mov(reg, Mem::at(RBP, sl)); };
+            auto St = [&](int sl, int reg) { a.mov(Mem::at(RBP, sl), reg); };
+            auto setC = [&](int sl, uint64_t bits) { a.movImm(RAX, bits); St(sl, RAX); };
+            auto xld = [&](int xmm, int sl) { Ld(RAX, sl); a.movqToXmm(xmm, RAX); };
+            auto xst = [&](int sl, int xmm) { a.movqFromXmm(RAX, xmm); St(sl, RAX); };
+            auto xmov = [&](int dst, int src) { Ld(RAX, src); St(dst, RAX); };
+            auto muls = [&](int dst, int x, int y) {
+                xld(XMM0, x); xld(XMM1, y); a.mulsd(XMM0, XMM1); xst(dst, XMM0);
+            };
+            auto fmaS = [&](int dst, int n, int m, int add) {
+                Ld(RDI, n); Ld(RSI, m); Ld(RDX, add); a.call("x64_fma"); St(dst, RAX);
+            };
+            auto fmsS = [&](int dst, int n, int m, int sub) {
+                Ld(RDI, n); Ld(RSI, m); Ld(RDX, sub); a.call("x64_fmsub"); St(dst, RAX);
+            };
+            auto emitFrinta = [&](int ySlot, int kSlot, int kdSlot) {
+                std::string lUp = a.newLabel("efr_up"), lDown = a.newLabel("efr_down");
+                std::string lDone = a.newLabel("efr_done");
+                xld(XMM0, ySlot);
+                a.cvttsd2si(RAX, XMM0);
+                a.cvtsi2sd(XMM1, RAX);
+                a.subsd(XMM0, XMM1);
+                // Load the half constants without clobbering RAX (holds t).
+                a.movImm(R11, 0x3FE0000000000000ULL);
+                a.movqToXmm(XMM2, R11);
+                a.ucomisd(XMM0, XMM2);
+                a.jcc(AE, lUp);
+                a.movImm(R11, 0xBFE0000000000000ULL);
+                a.movqToXmm(XMM2, R11);
+                a.ucomisd(XMM2, XMM0);
+                a.jcc(AE, lDown);
+                a.jmp(lDone);
+                a.bind(lUp);
+                a.inc(RAX);
+                a.jmp(lDone);
+                a.bind(lDown);
+                a.dec(RAX);
+                a.bind(lDone);
+                St(kSlot, RAX);
+                a.cvtsi2sd(XMM1, RAX);
+                xst(kdSlot, XMM1);
+            };
+
+            const std::string lNonFinite = a.newLabel("exp_nonfinite");
+            const std::string lPosInf = a.newLabel("exp_posinf");
+            const std::string lZero = a.newLabel("exp_zero");
+            const std::string lKBig = a.newLabel("exp_kbig");
+            const std::string lKSmall = a.newLabel("exp_ksmall");
+            const std::string lNan = a.newLabel("exp_nan");
+            const std::string lRet = a.newLabel("exp_ret");
+
             a.bind("h_rt_exp");
-            a.mov(R8, RDI);
-            a.mov(R9, R8);
-            a.shrImm(R9, 63);
-            a.movImm(R10, 0x7FFFFFFFFFFFFFFFULL);
-            a.mov(R11, R8);
-            a.and_(R11, R10);
-            a.movImm(R10, 0x7FF0000000000000ULL);
-            a.cmp(R11, R10);
-            a.jcc(A, lNanIn);
-            a.jcc(E, lInfPath);
-            a.movqToXmm(XMM0, R8);
-            loadD(XMM1, 0x40862E42FEFA39EFULL);  // ~709.78
+            a.push(RBP);
+            a.mov(RBP, RSP);
+            a.subImm(RSP, frame);
+            St(sX, RDI);
+            a.movImm(RCX, 0x7FFFFFFFFFFFFFFFULL);
+            Ld(RAX, sX);
+            a.and_(RAX, RCX);
+            St(sAbs, RAX);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(AE, lNonFinite);
+            setC(c710, 0x4086300000000000ULL);
+            setC(cNeg746, 0xC087500000000000ULL);
+            setC(cLog2E, 0x3FF71547652B82FEULL);
+            setC(cLn2Hi, 0x3FE62E42FEFA3800ULL);
+            setC(cLn2Lo, 0x3D2EF35793C76730ULL);
+            setC(cHalf, 0x3FE0000000000000ULL);
+            setC(cNegHalf, 0xBFE0000000000000ULL);
+            setC(c2m1022, 0x0010000000000000ULL);
+            for (int i = 0; i < 15; ++i) setC(cExp[i], kExpCoeffs[i]);
+
+            xld(XMM0, sX);
+            xld(XMM1, c710);
             a.ucomisd(XMM0, XMM1);
-            a.jcc(A, lInf);
-            loadD(XMM1, 0xC0874910D52D3051ULL);  // ~-745.13
-            a.ucomisd(XMM0, XMM1);
-            a.jcc(B, lZero);
-            loadD(XMM1, 0x3FF71547652B82FEULL);  // 1/ln2
+            a.jcc(A, lPosInf);
+            xld(XMM1, cNeg746);
+            a.ucomisd(XMM1, XMM0);
+            a.jcc(A, lZero);
+            // k = frinta(x / ln2), r = x - k*LN2_HI - k*LN2_LO
+            muls(sY, sX, cLog2E);
+            emitFrinta(sY, sK, sKd);
+            fmsS(sR, sKd, cLn2Hi, sX);
+            fmsS(sR, sKd, cLn2Lo, sR);
+            xmov(sPoly, cExp[14]);
+            for (int i = 13; i >= 0; --i) fmaS(sPoly, sPoly, sR, cExp[i]);
+            // scale by 2^k
+            Ld(RAX, sK);
+            a.cmpImm(RAX, 1024);
+            a.jcc(GE, lKBig);
+            a.cmpImm(RAX, -1022);
+            a.jcc(L, lKSmall);
+            a.addImm(RAX, 1023);
+            a.shlImm(RAX, 52);
+            a.movqToXmm(XMM0, RAX);
+            xld(XMM1, sPoly);
             a.mulsd(XMM1, XMM0);
-            a.roundsd(XMM1, XMM1, RoundMode::Nearest);
-            a.cvttsd2si(R10, XMM1);  // k
-            a.cvtsi2sd(XMM2, R10);   // kd
-            loadD(XMM3, 0x3FE62E42FEFA3800ULL);  // ln2_hi
-            a.mulsd(XMM3, XMM2);
-            a.subsd(XMM0, XMM3);
-            loadD(XMM3, 0x3D2EF35793C76730ULL);  // ln2_lo
-            a.mulsd(XMM3, XMM2);
-            a.subsd(XMM0, XMM3);  // r
-            loadD(XMM6, kExpC[16]);
-            for (int i = 15; i >= 0; --i) {
-                loadD(XMM5, kExpC[i]);
-                a.mulsd(XMM6, XMM0);
-                a.addsd(XMM6, XMM5);
-            }
-            a.cmpImm(R10, 1024);
-            a.jcc(G, lInf);
-            a.cmpImm(R10, -1075);
+            xst(sRes, XMM1);
+            a.jmp(lRet);
+            a.bind(lKBig);
+            Ld(RAX, sK);
+            a.cmpImm(RAX, 1024);
+            a.jcc(GT, lPosInf);
+            // k == 1024: (poly + poly) * 2^1023
+            xld(XMM1, sPoly);
+            a.addsd(XMM1, XMM1);
+            a.movImm(R11, 0x7FE0000000000000ULL);
+            a.movqToXmm(XMM0, R11);
+            a.mulsd(XMM1, XMM0);
+            xst(sRes, XMM1);
+            a.jmp(lRet);
+            a.bind(lKSmall);
+            Ld(RAX, sK);
+            a.cmpImm(RAX, -1075);
             a.jcc(L, lZero);
-            a.mov(RDX, R10);
-            a.addImm(RDX, 1023);
-            a.cmpImm(R10, -1022);
-            a.jcc(L, lSubScale);
-            a.bind(lPowOk);
-            a.shlImm(RDX, 52);
-            a.movqToXmm(XMM4, RDX);
-            a.mulsd(XMM6, XMM4);
-            a.movqFromXmm(RAX, XMM6);
-            a.ret();
-            a.bind(lSubScale);
-            a.mov(RDX, R10);
-            a.addImm(RDX, 2023);
-            a.shlImm(RDX, 52);
-            a.movqToXmm(XMM4, RDX);
-            a.mulsd(XMM6, XMM4);
-            loadD(XMM4, 0x0170000000000000ULL);  // 2^-1000
-            a.mulsd(XMM6, XMM4);
-            a.movqFromXmm(RAX, XMM6);
-            a.ret();
-            a.bind(lInf);
+            // (poly * 2^-1022) * 2^(k + 1022)
+            xld(XMM1, sPoly);
+            xld(XMM2, c2m1022);
+            a.mulsd(XMM1, XMM2);
+            Ld(RAX, sK);
+            a.addImm(RAX, 2045);
+            a.shlImm(RAX, 52);
+            a.movqToXmm(XMM0, RAX);
+            a.mulsd(XMM1, XMM0);
+            xst(sRes, XMM1);
+            a.jmp(lRet);
+            a.bind(lPosInf);
             a.movImm(RAX, 0x7FF0000000000000ULL);
-            a.ret();
+            a.jmp(lRet);
             a.bind(lZero);
-            a.movImm(RAX, 0);
-            a.ret();
-            a.bind(lNanIn);
-            a.mov(RAX, R8);
-            a.movImm(R11, 0x0008000000000000ULL);
-            a.or_(RAX, R11);
-            a.ret();
-            a.bind(lInfPath);
-            a.test(R9, R9);
+            a.xor_(RAX, RAX);
+            a.jmp(lRet);
+            a.bind(lNonFinite);
+            Ld(RAX, sAbs);
+            a.movImm(RCX, 0x000FFFFFFFFFFFFFULL);
+            a.and_(RAX, RCX);
+            a.test(RAX, RAX);
+            a.jcc(NE, lNan);
+            Ld(RAX, sX);
+            a.shrImm(RAX, 63);
+            a.test(RAX, RAX);
             a.jcc(NE, lZero);
-            a.jmp(lInf);
+            a.jmp(lPosInf);
+            a.bind(lNan);
+            Ld(RAX, sX);
+            a.movImm(RCX, 0x0008000000000000ULL);
+            a.or_(RAX, RCX);
+            a.jmp(lRet);
+            a.bind(lRet);
+            a.mov(RSP, RBP);
+            a.pop(RBP);
+            a.ret();
         }
 
-        // ---- h_rt_pow ----
+        // ------------------------------------------------------------------
+        // h_rt_pow: exact port of the AArch64 reference algorithm.
+        // ------------------------------------------------------------------
         {
-            std::string lYNotZero = a.newLabel("pow_ynz");
-            std::string lXNotOne = a.newLabel("pow_xno");
-            std::string lSqrt = a.newLabel("pow_sqrt");
-            std::string lInvSqrt = a.newLabel("pow_invsqrt");
-            std::string lNotInt = a.newLabel("pow_notint");
-            std::string lPosN = a.newLabel("pow_posn");
-            std::string lIntLoop = a.newLabel("pow_intloop");
-            std::string lSkipMul = a.newLabel("pow_skipmul");
-            std::string lIntDone = a.newLabel("pow_intdone");
-            std::string lIntRet = a.newLabel("pow_intret");
-            std::string lNan = a.newLabel("pow_nan");
-            std::string lZeroBase = a.newLabel("pow_zerobase");
-            std::string lInfRet = a.newLabel("pow_infret");
+            int nslots = 0;
+            auto S = [&]() { return -8 * (++nslots); };
+            const int sX = S(), sY = S(), sAbsX = S(), sAbsY = S(), sSign = S(), sN = S();
+            const int sYint = S(), sYodd = S(), sYsmall = S(), sYneg = S();
+            const int sNsigned = S(), sNabs = S(), sBase = S(), sRes = S();
+            const int cOne = S();
+            const int frame = ((nslots * 8 + 15) / 16) * 16;
+
+            auto Ld = [&](int reg, int sl) { a.mov(reg, Mem::at(RBP, sl)); };
+            auto St = [&](int sl, int reg) { a.mov(Mem::at(RBP, sl), reg); };
+            auto setZero = [&](int sl) { a.xor_(RAX, RAX); St(sl, RAX); };
+            auto xld = [&](int xmm, int sl) { Ld(RAX, sl); a.movqToXmm(xmm, RAX); };
+            auto xst = [&](int sl, int xmm) { a.movqFromXmm(RAX, xmm); St(sl, RAX); };
+            auto xmov = [&](int dst, int src) { Ld(RAX, src); St(dst, RAX); };
+            auto muls = [&](int dst, int x, int y) {
+                xld(XMM0, x); xld(XMM1, y); a.mulsd(XMM0, XMM1); xst(dst, XMM0);
+            };
+
+            const std::string lChkYSnan = a.newLabel("pow_chkysnan");
+            const std::string lNotSnan = a.newLabel("pow_notsnan");
+            const std::string lOne = a.newLabel("pow_one");
+            const std::string lNanX = a.newLabel("pow_nanx");
+            const std::string lNanY = a.newLabel("pow_nany");
+            const std::string lNan = a.newLabel("pow_nan");
+            const std::string lNoM1 = a.newLabel("pow_nom1");
+            const std::string lYHuge = a.newLabel("pow_yhuge");
+            const std::string lYNonInt = a.newLabel("pow_ynonint");
+            const std::string lYDone = a.newLabel("pow_ydone");
+            const std::string lXZero = a.newLabel("pow_xzero");
+            const std::string lXZeroPos = a.newLabel("pow_xzeropos");
+            const std::string lXInf = a.newLabel("pow_xinf");
+            const std::string lXInfPos = a.newLabel("pow_xinfpos");
+            const std::string lYInf = a.newLabel("pow_yinf");
+            const std::string lYInfGt1 = a.newLabel("pow_yinfgt1");
+            const std::string lXNegBase = a.newLabel("pow_xneg");
+            const std::string lBaseReady = a.newLabel("pow_baseready");
+            const std::string lGeneral = a.newLabel("pow_general");
+            const std::string lNAbsOk = a.newLabel("pow_nabsok");
+            const std::string lIntLoop = a.newLabel("pow_intloop");
+            const std::string lSkipMul = a.newLabel("pow_skipmul");
+            const std::string lIntDone = a.newLabel("pow_intdone");
+            const std::string lIntPos = a.newLabel("pow_intpos");
+            const std::string lIntRecip = a.newLabel("pow_intrecip");
+            const std::string lIntLoop2 = a.newLabel("pow_intloop2");
+            const std::string lSkipMul2 = a.newLabel("pow_skipmul2");
+            const std::string lIntDone2 = a.newLabel("pow_intdone2");
+            const std::string lApplySign = a.newLabel("pow_applysign");
+            const std::string lP0 = a.newLabel("pow_p0");
+            const std::string lN0 = a.newLabel("pow_n0");
+            const std::string lPInf = a.newLabel("pow_pinf");
+            const std::string lNInf = a.newLabel("pow_ninf");
+            const std::string lRet = a.newLabel("pow_ret");
+
             a.bind("h_rt_pow");
             a.push(RBP);
             a.mov(RBP, RSP);
-            a.subImm(RSP, 48);
-            a.mov(Mem::at(RBP, -8), RDI);
-            a.mov(Mem::at(RBP, -16), RSI);
-            auto finish = [&]() {
-                a.mov(RSP, RBP);
-                a.pop(RBP);
-                a.ret();
-            };
-            // y == 0 -> 1
-            a.mov(R8, RSI);
-            a.shlImm(R8, 1);
+            a.subImm(RSP, frame);
+            St(sX, RDI);
+            St(sY, RSI);
+            a.movImm(RCX, 0x7FFFFFFFFFFFFFFFULL);
+            Ld(RAX, sX); a.and_(RAX, RCX); St(sAbsX, RAX);
+            Ld(RAX, sY); a.and_(RAX, RCX); St(sAbsY, RAX);
+            a.movImm(RAX, 0x3FF0000000000000ULL); St(cOne, RAX);
+
+            // ---- signaling NaN handling (before any special-case shortcut) ----
+            Ld(RAX, sAbsX);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(LE, lChkYSnan);
+            Ld(RAX, sAbsX);
+            a.movImm(RDX, 0x0008000000000000ULL);
+            a.mov(R8, RAX); a.and_(R8, RDX);
             a.test(R8, R8);
-            a.jcc(NE, lYNotZero);
-            a.movImm(RAX, 0x3FF0000000000000ULL);
-            finish();
-            a.bind(lYNotZero);
-            // x == 1 -> 1
-            a.movImm(R8, 0x3FF0000000000000ULL);
-            a.cmp(RDI, R8);
-            a.jcc(NE, lXNotOne);
-            a.movImm(RAX, 0x3FF0000000000000ULL);
-            finish();
-            a.bind(lXNotOne);
-            // y == +-0.5
-            a.movImm(R8, 0x3FE0000000000000ULL);
-            a.cmp(RSI, R8);
-            a.jcc(E, lSqrt);
-            a.movImm(R8, 0xBFE0000000000000ULL);
-            a.cmp(RSI, R8);
-            a.jcc(E, lInvSqrt);
-            // integer y (|y| < 2^53, y == trunc(y))
-            a.movqToXmm(XMM0, RSI);
-            loadD(XMM1, 0x4340000000000000ULL);  // 2^53
-            a.movsd(XMM2, XMM0);
-            loadD(XMM3, 0x7FFFFFFFFFFFFFFFULL);
-            a.andpd(XMM2, XMM3);
-            a.ucomisd(XMM2, XMM1);
-            a.jcc(AE, lNotInt);
-            a.roundsd(XMM3, XMM0, RoundMode::Trunc);
-            a.ucomisd(XMM3, XMM0);
-            a.jcc(NE, lNotInt);
-            a.cvttsd2si(R10, XMM0);
-            a.movImm(RDI, 0);  // negative exponent flag (R11 is loadD scratch)
-            a.test(R10, R10);
-            a.jcc(NS, lPosN);
-            a.movImm(RDI, 1);
-            a.neg(R10);
-            a.bind(lPosN);
-            a.mov(R8, Mem::at(RBP, -8));
-            a.movqToXmm(XMM4, R8);  // base
-            loadD(XMM5, 0x3FF0000000000000ULL);
+            a.jcc(NE, lChkYSnan);
+            Ld(RAX, sX); a.or_(RAX, RDX);
+            a.jmp(lRet);
+            a.bind(lChkYSnan);
+            Ld(RAX, sAbsY);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(LE, lNotSnan);
+            a.movImm(RDX, 0x0008000000000000ULL);
+            a.mov(R8, RAX); a.and_(R8, RDX);
+            a.test(R8, R8);
+            a.jcc(NE, lNotSnan);
+            Ld(RAX, sY); a.or_(RAX, RDX);
+            a.jmp(lRet);
+            a.bind(lNotSnan);
+
+            // pow(x, ±0) = 1
+            Ld(RAX, sAbsY);
+            a.test(RAX, RAX);
+            a.jcc(E, lOne);
+            // pow(1, y) = 1
+            Ld(RAX, sX);
+            a.movImm(RCX, 0x3FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(E, lOne);
+            // quiet NaN propagation: x first, then y
+            Ld(RAX, sAbsX);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(GT, lNanX);
+            Ld(RAX, sAbsY);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(GT, lNanY);
+            // pow(-1, ±inf) = 1
+            Ld(RAX, sX);
+            a.movImm(RCX, 0xBFF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(NE, lNoM1);
+            Ld(RAX, sAbsY);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(E, lOne);
+            a.bind(lNoM1);
+
+            // ---- classify y ----
+            Ld(RAX, sAbsY);
+            a.movImm(RCX, 0x4340000000000000ULL);  // 2^53
+            a.cmp(RAX, RCX);
+            a.jcc(AE, lYHuge);
+            xld(XMM0, sY);
+            a.cvttsd2si(RAX, XMM0);
+            St(sN, RAX);
+            a.cvtsi2sd(XMM1, RAX);
+            a.ucomisd(XMM1, XMM0);
+            a.jcc(NE, lYNonInt);
+            a.movImm(RAX, 1); St(sYint, RAX);
+            Ld(RAX, sN); a.andImm(RAX, 1); St(sYodd, RAX);
+            a.movImm(RAX, 1); St(sYsmall, RAX);
+            a.jmp(lYDone);
+            a.bind(lYHuge);
+            a.movImm(RAX, 1); St(sYint, RAX);
+            setZero(sYodd);
+            setZero(sYsmall);
+            a.jmp(lYDone);
+            a.bind(lYNonInt);
+            setZero(sYint);
+            setZero(sYodd);
+            setZero(sYsmall);
+            a.bind(lYDone);
+            Ld(RAX, sY); a.shrImm(RAX, 63); St(sYneg, RAX);
+
+            // ---- pow(±0, y) / pow(±inf, y) / pow(x, ±inf) ----
+            Ld(RAX, sAbsX);
+            a.test(RAX, RAX);
+            a.jcc(E, lXZero);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(E, lXInf);
+            Ld(RAX, sAbsY);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(E, lYInf);
+
+            // ---- finite non-zero x, finite y (x != ±1) ----
+            Ld(RAX, sX);
+            a.movImm(RCX, 0x8000000000000000ULL);
+            a.mov(RDX, RAX); a.and_(RDX, RCX);
+            a.test(RDX, RDX);
+            a.jcc(NE, lXNegBase);
+            setZero(sSign);
+            a.jmp(lBaseReady);
+            a.bind(lXNegBase);
+            Ld(RAX, sYint);
+            a.test(RAX, RAX);
+            a.jcc(E, lNan);
+            Ld(RAX, sYodd); St(sSign, RAX);
+            Ld(RAX, sX); a.movImm(RCX, 0x7FFFFFFFFFFFFFFFULL); a.and_(RAX, RCX); St(sX, RAX);
+            a.bind(lBaseReady);
+            Ld(RAX, sYsmall);
+            a.test(RAX, RAX);
+            a.jcc(E, lGeneral);
+            // integer exponent: binary exponentiation
+            Ld(RAX, sX); St(sBase, RAX);
+            Ld(RAX, cOne); St(sRes, RAX);
+            Ld(RAX, sN); St(sNsigned, RAX);
+            a.test(RAX, RAX);
+            a.jcc(NS, lNAbsOk);
+            a.neg(RAX);
+            St(sN, RAX);
+            a.bind(lNAbsOk);
+            Ld(RAX, sN); St(sNabs, RAX);
             a.bind(lIntLoop);
-            a.test(R10, R10);
+            Ld(RAX, sN);
+            a.test(RAX, RAX);
             a.jcc(E, lIntDone);
-            a.testImm(R10, 1);
+            a.mov(RCX, RAX); a.andImm(RCX, 1);
+            a.test(RCX, RCX);
             a.jcc(E, lSkipMul);
-            a.mulsd(XMM5, XMM4);
+            muls(sRes, sRes, sBase);
             a.bind(lSkipMul);
-            a.mulsd(XMM4, XMM4);
-            a.shrImm(R10, 1);
+            Ld(RAX, sN); a.shrImm(RAX, 1); St(sN, RAX);
+            a.test(RAX, RAX);
+            a.jcc(E, lIntDone);
+            muls(sBase, sBase, sBase);
             a.jmp(lIntLoop);
             a.bind(lIntDone);
-            a.test(RDI, RDI);
-            a.jcc(E, lIntRet);
-            loadD(XMM6, 0x3FF0000000000000ULL);
-            a.divsd(XMM6, XMM5);
-            a.movsd(XMM5, XMM6);
-            a.bind(lIntRet);
-            a.movqFromXmm(RAX, XMM5);
-            finish();
-            a.bind(lNotInt);
-            // NaN inputs?
-            a.mov(R8, Mem::at(RBP, -8));
-            a.mov(R9, R8);
-            a.shlImm(R9, 1);
-            a.movImm(R10, 0xFFE0000000000000ULL);
-            a.cmp(R9, R10);
-            a.jcc(A, lNan);
-            a.mov(R9, Mem::at(RBP, -16));
-            a.shlImm(R9, 1);
-            a.cmp(R9, R10);
-            a.jcc(A, lNan);
-            // x == 0?
-            a.mov(R9, R8);
-            a.shlImm(R9, 1);
-            a.test(R9, R9);
-            a.jcc(E, lZeroBase);
-            // x < 0 -> NaN
-            a.test(R8, R8);
-            a.jcc(S, lNan);
-            // general: exp(y * log(x))
-            a.mov(RDI, R8);
+            Ld(RAX, sNsigned);
+            a.test(RAX, RAX);
+            a.jcc(NS, lIntPos);
+            // negative exponent
+            Ld(RAX, sRes);
+            a.movImm(RCX, 0x7FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(NE, lIntRecip);
+            Ld(RAX, sNabs);
+            a.cmpImm(RAX, 4096);
+            a.jcc(GT, lGeneral);
+            // recompute with base = 1/|x|
+            xld(XMM0, sX);
+            xld(XMM1, cOne);
+            a.divsd(XMM1, XMM0);
+            xst(sBase, XMM1);
+            xmov(sRes, cOne);
+            Ld(RAX, sNabs); St(sN, RAX);
+            a.bind(lIntLoop2);
+            Ld(RAX, sN);
+            a.test(RAX, RAX);
+            a.jcc(E, lIntDone2);
+            a.mov(RCX, RAX); a.andImm(RCX, 1);
+            a.test(RCX, RCX);
+            a.jcc(E, lSkipMul2);
+            muls(sRes, sRes, sBase);
+            a.bind(lSkipMul2);
+            Ld(RAX, sN); a.shrImm(RAX, 1); St(sN, RAX);
+            a.test(RAX, RAX);
+            a.jcc(E, lIntDone2);
+            muls(sBase, sBase, sBase);
+            a.jmp(lIntLoop2);
+            a.bind(lIntDone2);
+            a.jmp(lApplySign);
+            a.bind(lIntRecip);
+            xld(XMM0, sRes);
+            xld(XMM1, cOne);
+            a.divsd(XMM1, XMM0);
+            xst(sRes, XMM1);
+            a.jmp(lApplySign);
+            a.bind(lIntPos);
+            a.jmp(lApplySign);
+            a.bind(lGeneral);
+            Ld(RDI, sX);
             a.call("h_rt_log");
             a.movqToXmm(XMM0, RAX);
-            a.mov(R8, Mem::at(RBP, -16));
-            a.movqToXmm(XMM1, R8);
+            xld(XMM1, sY);
             a.mulsd(XMM0, XMM1);
             a.movqFromXmm(RDI, XMM0);
             a.call("h_rt_exp");
-            finish();
-            a.bind(lZeroBase);
-            a.mov(R8, Mem::at(RBP, -16));
-            a.test(R8, R8);
-            a.jcc(S, lInfRet);
-            a.movImm(RAX, 0);
-            finish();
+            St(sRes, RAX);
+            a.jmp(lApplySign);
+            a.bind(lApplySign);
+            Ld(RAX, sRes);
+            Ld(RCX, sSign);
+            a.test(RCX, RCX);
+            a.jcc(E, lRet);
+            a.movImm(RDX, 0x8000000000000000ULL);
+            a.xor_(RAX, RDX);
+            a.jmp(lRet);
+
+            // ---- pow(±0, y) ----
+            a.bind(lXZero);
+            Ld(RAX, sX);
+            a.movImm(RCX, 0x8000000000000000ULL);
+            a.mov(RDX, RAX); a.and_(RDX, RCX);
+            a.test(RDX, RDX);
+            a.jcc(E, lXZeroPos);
+            Ld(RAX, sYodd);
+            a.test(RAX, RAX);
+            a.jcc(E, lXZeroPos);
+            Ld(RAX, sYneg);
+            a.test(RAX, RAX);
+            a.jcc(NE, lNInf);
+            a.jmp(lN0);
+            a.bind(lXZeroPos);
+            Ld(RAX, sYneg);
+            a.test(RAX, RAX);
+            a.jcc(NE, lPInf);
+            a.jmp(lP0);
+            // ---- pow(±inf, y) ----
+            a.bind(lXInf);
+            Ld(RAX, sX);
+            a.movImm(RCX, 0x8000000000000000ULL);
+            a.mov(RDX, RAX); a.and_(RDX, RCX);
+            a.test(RDX, RDX);
+            a.jcc(E, lXInfPos);
+            Ld(RAX, sYodd);
+            a.test(RAX, RAX);
+            a.jcc(E, lXInfPos);
+            Ld(RAX, sYneg);
+            a.test(RAX, RAX);
+            a.jcc(NE, lN0);
+            a.jmp(lNInf);
+            a.bind(lXInfPos);
+            Ld(RAX, sYneg);
+            a.test(RAX, RAX);
+            a.jcc(NE, lP0);
+            a.jmp(lPInf);
+            // ---- pow(x, ±inf) ----
+            a.bind(lYInf);
+            Ld(RAX, sAbsX);
+            a.movImm(RCX, 0x3FF0000000000000ULL);
+            a.cmp(RAX, RCX);
+            a.jcc(A, lYInfGt1);
+            Ld(RAX, sYneg);
+            a.test(RAX, RAX);
+            a.jcc(NE, lPInf);
+            a.jmp(lP0);
+            a.bind(lYInfGt1);
+            Ld(RAX, sYneg);
+            a.test(RAX, RAX);
+            a.jcc(NE, lP0);
+            a.jmp(lPInf);
+
+            // ---- special results ----
+            a.bind(lOne);
+            a.movImm(RAX, 0x3FF0000000000000ULL);
+            a.jmp(lRet);
             a.bind(lNan);
             a.movImm(RAX, 0x7FF8000000000000ULL);
-            finish();
-            a.bind(lInfRet);
+            a.jmp(lRet);
+            a.bind(lNanX);
+            Ld(RAX, sX);
+            a.movImm(RCX, 0x0008000000000000ULL);
+            a.or_(RAX, RCX);
+            a.jmp(lRet);
+            a.bind(lNanY);
+            Ld(RAX, sY);
+            a.movImm(RCX, 0x0008000000000000ULL);
+            a.or_(RAX, RCX);
+            a.jmp(lRet);
+            a.bind(lP0);
+            a.xor_(RAX, RAX);
+            a.jmp(lRet);
+            a.bind(lN0);
+            a.movImm(RAX, 0x8000000000000000ULL);
+            a.jmp(lRet);
+            a.bind(lPInf);
             a.movImm(RAX, 0x7FF0000000000000ULL);
-            finish();
-            a.bind(lSqrt);
-            a.mov(R8, Mem::at(RBP, -8));
-            a.movqToXmm(XMM0, R8);
-            a.sqrtsd(XMM0, XMM0);
-            a.movqFromXmm(RAX, XMM0);
-            finish();
-            a.bind(lInvSqrt);
-            a.mov(R8, Mem::at(RBP, -8));
-            a.movqToXmm(XMM0, R8);
-            a.sqrtsd(XMM0, XMM0);
-            loadD(XMM1, 0x3FF0000000000000ULL);
-            a.divsd(XMM1, XMM0);
-            a.movqFromXmm(RAX, XMM1);
-            finish();
+            a.jmp(lRet);
+            a.bind(lNInf);
+            a.movImm(RAX, 0xFFF0000000000000ULL);
+            a.bind(lRet);
+            a.mov(RSP, RBP);
+            a.pop(RBP);
+            a.ret();
         }
+
     }
     // ------------------------------------------------------------------
     // h_rt_str_parse_float(RDI=String) -> Option<Float>.

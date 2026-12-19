@@ -1,0 +1,6 @@
+start
+init MARK
+a=10 b=2 mark=7 4
+again mark=7 a=10
+twopi=6.28318530717959 origin=Point { x: 1, y: 2.5 } nums=[1, 2, 3]
+1 2 2.5
