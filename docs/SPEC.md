@@ -88,6 +88,7 @@ type := '(' [type (',' type)*] ')' '->' type
 | `Unit` | 单元类型 |
 | `Never` | 发散类型；只允许作为函数/闭包返回类型或表达式类型 |
 | `Array<T>` | 动态数组 |
+| `Box<T>` | 内建堆装箱：单个 8 字节堆单元，持有 `T` 负载；用于递归类型与显式堆间接（值语义，复制时深克隆） |
 | `Map<K, V>` | 哈希表；`K` 应为可哈希类型（`Int`/`Float`/`Bool`/`String`） |
 | `Option<T>` | 内建泛型枚举，`Some(T)` / `None` |
 | `Result<T, E>` | 内建泛型枚举，`Ok(T)` / `Err(E)` |
@@ -101,7 +102,8 @@ type := '(' [type (',' type)*] ')' '->' type
 - 没有隐式数值转换；`Int` 和 `Float` 不互通。
 - 没有 `null`。
 - `Never` 可以赋给任意类型（在 `return`、分支、`panic` 等上下文）；`panic()`、`exit()`、不返回的函数具有 `Never`。
-- 递归值类型（结构体/枚举通过值直接或间接包含自身）不支持，会报错。
+- 递归值类型（结构体/枚举通过字段/枚举负载按值直接或间接包含自身，包括经由 `Array`/`Map`/`Option`/`Result` 等不带 Box 的容器以及类型别名）不支持，报错 `recursive value type is not supported (break the cycle with Box<T>)`。只有通过 `Box<T>` 的堆间接才能形成递归类型，例如 `struct Node { value: Int, next: Option<Box<Node>> }`：`Box<T>` 的负载在每个单元中固定占 8 字节槽（聚合类型按值槽存堆指针），类型布局始终有限。`Box<Never>` 非法（`Never` 仅允许作为返回类型）。
+- 兼容性：如果程序自己声明了名为 `Box` 的结构体、枚举或类型别名（例如旧代码中的 `struct Box<T> { value: T }`），该声明会在整个程序中遮蔽内建 `Box<T>`（`Box::new`、`Box<T>` 等都解析到用户类型）；只有未声明同名类型时 `Box<T>` 才表示内建堆装箱类型。
 - `Map` 的键类型在类型检查阶段检查具体类型；泛型键（如 `Map<T, Int>`）在实例化时必须支持相等比较，否则类型检查报错（Map 按结构相等线性扫描，不要求哈希）。
 
 ---
@@ -174,11 +176,11 @@ impl Point {
     fn origin() -> Point { Point { x: 0.0, y: 0.0 } }
 }
 
-impl<T> Box<T> { ... }              // 泛型固有实现
+impl<T> Wrapper<T> { ... }          // 泛型固有实现
 
 trait Show { fn show(self) -> String }
 impl Show for Point { fn show(self) -> String { ... } }
-impl<T: Show> Show for Box<T> { ... }
+impl<T: Show> Show for Wrapper<T> { ... }
 
 trait Greeter {
     fn name(self) -> String
@@ -193,7 +195,7 @@ impl Greeter for Point {
 - 固有方法/静态方法用 `impl Type { ... }`。
 - trait 实现用 `impl Trait for Type { ... }` 或 `impl<...> Trait for Type { ... }`。
 - 实例方法有 `self`；没有 `self` 的是静态方法，通过 `Type::method(...)` 调用。
-- 实例方法和静态方法都可以带自身泛型参数（`impl<T> Box<T> { fn map<U>(...) }`）；trait 实现中的方法暂不支持自身泛型参数。
+- 实例方法和静态方法都可以带自身泛型参数（`impl<T> Wrapper<T> { fn map<U>(...) }`）；trait 实现中的方法暂不支持自身泛型参数。
 - 每个类型的方法名不能重复（跨多个 impl 也如此）。
 - 静态方法名不能与枚举变体名冲突。
 - trait 方法必须带 `self`，不支持关联类型、泛型 trait 方法、`dyn Trait`。
@@ -202,7 +204,8 @@ impl Greeter for Point {
 - 省略默认方法时，语义分析会按每个 impl 的目标类型替换 `Self` 与 impl 泛型参数，为该 impl 生成默认方法的副本，其分派与代码生成方式与普通 trait 实现方法相同；默认方法的调用点解析（包括 `T: Trait` 泛型约束上的调用）与 trait 声明方法一致。
 - trait 实现中的方法必须与 trait 声明签名一致，且不能多出方法。
 - trait 实现自身可带泛型参数和约束；trait 实现中的方法不能带额外类型参数。
-- 一个 trait 对同一个类型定义只能实现一次（包括泛型实现，例如 `impl<T> Show for Box<T>` 后不能再为 `Box<Int>` 单独实现）。
+- 一个 trait 对同一个类型定义只能实现一次（包括泛型实现，例如 `impl<T> Show for Wrapper<T>` 后不能再为 `Wrapper<Int>` 单独实现）。
+- trait 实现目标可以是结构体、枚举、原始类型（`Int`/`Float`/`Bool`/`String`），或内建 `Box<T>`（如 `impl<T: Show> Show for Box<T>`）；同一 trait 对内建 `Box` 只能有一个实现（通常写成泛型实现）。内建 `Box<T>` 不支持用户编写固有 `impl Box<T>`（`Box` 仅提供内建 `get`/`set`；需要额外方法时可实现 trait）。
 
 ### 4.6 类型别名与常量
 
@@ -418,7 +421,7 @@ match value {
 | `- * / %` | `Int` 或 `Float`（两边同类型） | 同类型 |
 | `& \| ^ << >>` | `Int` | `Int` |
 | `< <= > >=` | `Int` / `Float` / `String`（两边同类型） | `Bool` |
-| `== !=` | 可比较类型（基本类型、String、Array、Map、结构体、枚举；两边同类型） | `Bool` |
+| `== !=` | 可比较类型（基本类型、String、Array、Map、结构体、枚举、`Box<T>`；两边同类型；`Box<T>` 按负载结构比较） | `Bool` |
 | `&& \|\|` | `Bool` | `Bool`（短路） |
 | 一元 `-` | `Int` / `Float` | 同类型 |
 | 一元 `!` | `Bool` | `Bool` |
@@ -467,6 +470,42 @@ match value {
 ---
 
 ## 8. 内建类型方法
+
+### Box<T>
+
+`Box<T>` 是内建堆装箱类型（未声明同名用户类型时生效，见 §3），用于递归类型与显式堆间接。`Box<T>` 的值是一个 8 字节堆单元（bump 分配，不回收），单元内存放负载的 8 字节值槽（与后端正常的值表示一致：`Int`/`Bool` 原始值、`Float` 位模式、`String`/聚合/枚举/数组/Map 为指针或对象表示）。
+
+```hydrogen
+let b = Box::new(42)              // Box<Int>
+let s = Box::new("hello")         // Box<String>
+let nested: Box<Box<Int>> = Box::new(Box::new(1))
+var cell = Box::new(Point { x: 1, y: 2 })
+cell.set(Point { x: 3, y: 4 })    // 要求 cell 是可变位置
+let p = cell.get()                // 返回负载的深克隆
+```
+
+- 构造：`Box::new(expr)`。`T` 从 `expr` 推断，也可由期望类型（如 `let b: Box<Option<Int>> = Box::new(Option::None)`、函数参数/返回值）驱动推断；无法推断时报错。`expr` 表示已有位置时深克隆入新单元，新值（字面量、构造、调用结果等）直接移动。`Box::new` 不是普通函数值，不能不带调用使用（`let f = Box::new` 报错）。
+- `b.get() -> T`：返回负载的深克隆；修改返回值不影响 Box 内部。聚合与 `String` 负载按值语义拷贝（`String` 不可变，共享字节是安全的）。
+- `b.set(v) -> Unit`：用 `v` 的深克隆替换单元负载。`set` 是 mutating 方法：接收者必须是可变位置（`var` 变量、可变结构体字段/数组元素/Map 元素；`let` 变量、参数、常量、闭包按值捕获的变量、临时值如 `Box::new(1).set(2)` 或 `b.get().set(...)` 都不允许，报 `cannot mutate receiver of mutating method 'set': ...`）。
+- 不提供 `take()`；`get()` 返回克隆，`set` 覆盖负载。
+- 值语义：所有复制路径都会深克隆 Box 单元及其负载——`let`/`var` 初始化、赋值、函数/方法/闭包参数（接收者按引用传递但被调用方不可修改，参数不可变）、返回、结构体字面量字段、枚举构造负载、数组字面量元素、`filled_array`、Map 字面量/插入值、闭包捕获、常量读取（`const` 使用）、`Option`/`Result` 的 payload 操作（`unwrap`/`map`/`and_then`/`?`/模式绑定逃逸等）。因此对同一个 Box 的 `set` 绝不会影响它的任何副本（`var c = b; c.set(1)` 后 `b` 不变）。通过 `b.get()` 得到的是副本，不能借它修改原 Box。
+- 相等：`Box<T>` 的 `==`/`!=` 按负载结构比较，要求 `T` 可比较相等。泛型上下文中的未约束类型参数（如 `fn eq<T>(a: Box<T>, b: Box<T>) -> Bool { a == b }`）与普通相等规则一致，报 `operator '==' is not defined for Box<T> and Box<T>`。
+- 格式化：`str`/`println`/`format`/动态 `{}`/`eprintln` 输出规范形式 `Box(<payload>)`，`<payload>` 为负载类型的正常格式化，例如 `Box(42)`、`Box(hello)`、`Box([1, 2])`、`Box(Point { x: 1, y: 2 })`、`Box(Node { value: 1, next: Some(Box(Node { value: 2, next: None })) })`、`Box(Box(1))`。负载不可打印（如函数类型）时与普通不可打印类型一样报 `cannot be formatted`。
+- 类型位置：`Box<T>` 可用于结构体/枚举字段、函数/方法/lambda 参数与返回值、局部类型标注、`Array<Box<T>>`、`Map<K, Box<T>>` 值、`Option<Box<T>>`/`Result<Box<T>, E>`、泛型参数/实参、类型别名以及嵌套（`Box<Box<T>>`、`Box<Option<Box<Node>>>`）。不能作为 `Map` 键（不可哈希）；不能索引或访问字段（只能整体绑定或 `.get()` 取负载）。
+- 泛型与辅助函数：`Box<T>` 像其它聚合类型一样按具体实例化生成 `h_clone_*`、`h_eq_*`、`h_str_*` 辅助函数（如 `Box<Int>` 为 `h_clone_BiZ`/`h_eq_BiZ`/`h_str_BiZ`，命名与其它类型共用同一实例化队列/上限）；递归类型通过 `Box` 形成的辅助函数环在编译期按“先注册标签再生成”的方式处理，可正常生成且运行时只遍历有限值。
+- 递归规则：只有 `Box` 能打断值包含环；直接按值递归（包括经 `Array`/`Map`/`Option`/`Result` 或别名）仍报 `recursive value type is not supported (break the cycle with Box<T>)`。多态递归（类型实参每层增长的递归，如 `Box<W<Array<T>>>`）受实例化类型深度上限 32 约束。
+- 循环不可构造：`Box` 单元的内容只能通过 `Box::new`（克隆/移动负载）和 `set`（克隆参数）写入；`get` 返回负载的克隆；`Box` 值不暴露单元地址，也没有引用/指针。因此无法让单元引用自身或已被其它 Box 拥有的单元，运行时不会出现环；递归结构（链表/树）的 `clone`/`==`/格式化只在有限值上递归并正确终止。`Box` 单元由 bump 分配器分配且不回收。
+- 用户 `impl`：内建 `Box<T>` 不支持固有 `impl Box<T>`；trait 实现受支持，例如：
+
+```hydrogen
+trait Show { fn show(self) -> String }
+impl<T: Show> Show for Box<T> {
+    fn show(self) -> String { "Box<" + self.get().show() + ">" }
+}
+```
+
+  `impl<T: Show> Show for Box<T>` 后 `show_twice(Box::new(42))` 等泛型约束（`T: Show`）调用可正常工作。
+- 限制：x64 后端不支持 `Box<T>`/`Box::new`，给出清晰的 `x64 backend:` 诊断；只有 ARM64 原生后端实现。用户显式声明的 `struct Box<T>` 等会遮蔽内建类型，此时程序不能在同一文件中使用内建 `Box<T>` 递归。
 
 ### Array<T>
 
@@ -573,19 +612,20 @@ match value {
 - 没有引用、指针、`null`；不存在悬垂引用。
 - 没有 tracing GC；内存由作用域和 C++ RAII 自动释放。
 - 闭包按值捕获，不能修改捕获变量；闭包内部可以有局部可变状态。
+- `Box<T>` 单元由原生后端的 bump 分配器分配且不回收（与线程栈、Channel 节点相同）；Box 在每次复制时深克隆单元与负载，因此没有共享的可变单元，也不存在引用计数/GC 需求。`Box` 不暴露单元地址且写入只来自克隆/移动，无法构造引用环。
 - 当前没有循环引用问题，因为不能创建引用环。
 
 ---
 
 ## 12. 运行时与平台
 
-- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 e（Map 已完成：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；Json/IO/网络/线程/FFI/test/自定义比较器与 Int 范围/struct 模式 x64 代码生成仍为清晰 `x64 backend:` 不支持诊断；范围模式与结构体模式在 ARM64 已实现，x64 后端尚未代码生成并给出明确 `x64 backend:` 不支持诊断；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）仅有独立映像写入器基础，尚未接入后端。
-- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式；x86-64 Linux 阶段三 e，Map 已完成，经 `--target=x86_64-linux` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
-- 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。覆盖完整核心语言（含 trait 默认方法）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
+- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端处于阶段三 e（Map 已完成：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；Json/IO/网络/线程/FFI/test/自定义比较器、Int 范围/struct 模式与 `Box<T>`/`Box::new` 的 x64 代码生成仍为清晰 `x64 backend:` 不支持诊断；范围模式、结构体模式与 `Box<T>` 递归类型在 ARM64 已实现，x64 后端尚未代码生成并给出明确 `x64 backend:` 不支持诊断；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）仅有独立映像写入器基础，尚未接入后端。
+- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式与 `Box<T>` 递归类型；x86-64 Linux 阶段三 e，Map 已完成，经 `--target=x86_64-linux` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。
+- 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。覆盖完整核心语言（含 trait 默认方法、递归类型/`Box<T>`）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
 - 无后台线程（除非用户 `spawn`）、无 JIT、无 tracing GC；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
-- 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。Channel 支持无界与有界（容量 >0）；当前无 select/取消/任务超时；FFI 仅主线程。
+- 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。Channel 支持无界与有界（容量 >0）；当前无 select/取消/任务超时；FFI 仅主线程。
 - 未支持/限制：FFI 的上述边界（含 C ABI >8 参数）；TLS；协议/标准库高级能力见第 13 节。H 函数/方法/闭包参数数量本身不受 8 个限制（前 8 个走寄存器，超出经调用者栈传递）。
 - 实现限制（编译器稳定边界）：源码语法嵌套深度上限 256、语义递归深度上限 512、import 嵌套深度上限 256、泛型/helper 实例化总量上限 8192、实例化类型深度上限 32（递归多态递归在编译期报错）；超限给出带位置诊断而非崩溃。超长源码行与超长 token 的诊断消息做有界截断。
 
@@ -593,10 +633,10 @@ match value {
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
 
-- 类型系统/语言：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型/Box、迭代器协议；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。
+- 类型系统/语言：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、迭代器协议；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。
 - 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
-- 平台：x86-64 Linux 原生后端补齐剩余运行时（Json、IO/时间/进程/网络/线程/FFI/test、自定义比较器；Int 范围/struct 模式代码生成尚未接入 x64 后端，当前给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证（WSL2 已验，裸机待测）；x86-64 Windows PE64（接入后端/ABI/运行时并实机验证）。
+- 平台：x86-64 Linux 原生后端补齐剩余运行时（Json、IO/时间/进程/网络/线程/FFI/test、自定义比较器；Int 范围/struct 模式与 `Box<T>`/`Box::new` 的代码生成尚未接入 x64 后端，当前给出明确 `x64 backend:` 诊断）并在真实 x86-64 主机实机验证（WSL2 已验，裸机待测）；x86-64 Windows PE64（接入后端/ABI/运行时并实机验证）。
 - 自举。

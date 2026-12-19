@@ -327,6 +327,9 @@ struct X64Codegen::Impl {
                 unsupported(loc, what + ": type parameter '" + t->name +
                                      "' was not resolved to a concrete type (unsupported "
                                      "generic instantiation)");
+            case TypeKind::Box:
+                unsupported(loc, what + ": Box type '" + typeToString(t) +
+                                     "' is not supported by the x64 backend yet");
             default:
                 unsupported(loc, what + ": values of type '" + typeToString(t) +
                                      "' are not supported by the x64 backend yet");
@@ -2508,6 +2511,17 @@ struct X64Codegen::Impl {
     void evalCall(const ExprPtr& e) {
         ExprPtr callee = e->a;
         if (!callee) unsupported(e->loc, "internal error: call without callee");
+        // Built-in Box<T> (recursive types / heap indirection) is ARM64-only
+        // for now; reject `Box::new` with a clear diagnostic before argument
+        // evaluation (including diverging arguments) can reach other paths.
+        // Only the built-in Box::new is rejected here; a user-declared
+        // `struct Box<T> { ... fn new(...) }` shadows it and is an ordinary
+        // static method call (ref_kind StaticMethod), which x64 supports.
+        if (callee->kind == Expr::Kind::Ident &&
+            callee->ref_kind == RefKind::BuiltinFunc &&
+            callee->str_value == "Box::new") {
+            unsupported(e->loc, "Box::new / Box<T> is not supported by the x64 backend yet");
+        }
         // A diverging argument (or callee) makes the whole call Never: only
         // evaluate the subexpressions for their side effects. This also keeps
         // generic calls whose type arguments could not be inferred (because
