@@ -150,3 +150,13 @@
 - **实现偏差**：`buildPe64` 位于 `src/x64_win.cpp`（而不是 `src/x64.cpp`），避免既有只链接 `x64.cpp` 的测试/工具需要额外链接 `pe64.cpp`；`Asm::buildPe64` 声明仍在 `x64.hpp`。Windows 目标用 RIP 相对 `lea` 取代 `movabs`，W0 生成物无 `.reloc`/非 ASLR；对齐 Abs64 + DIR64 路径已实现但仅做了本地结构单测，**未**在真实 Windows 上验证 ASLR 重定位加载。
 - **W0 未覆盖（W1+）**：`args()`（编译期清晰拒绝；入口不捕获命令行）、stdin/`read_line`、环境变量、文件 IO、`clock`/`monotonic_ms`/`sleep`、`exec`、堆上限细调、线程/TLS/Channel/JoinHandle、test 模式、Winsock/JSON、FFI/LoadLibrary/回调、图形/音频。`hydrogen run/test --target=x86_64-windows` 仅给出清晰错误（编译器本身尚未移植到 Windows）。
 - **其他**：无 `.pdata`/SEH 展开（W0 不需要）；交互控制台 UTF-8 显示受代码页影响（重定向字节正确）；PE 校验和为 0、无版本资源/清单，可能加剧杀毒误报（后续加固）；真实 Windows 仅在 Windows 11 主机 `win` 上验证。
+
+
+## 8. 远程测试目录与杀毒软件信任区（2026-12-19 更新）
+
+- 主机 `win` 上的 360 Safe 主动防御会对从 `%TEMP%` 经 PowerShell 启动的全新未签名 EXE 弹窗/拦截。**不关闭、不绕过安全软件。**
+- 用户已把 `F:\H`（即 `F:/H`）设为 360 信任区。真实 Windows 测试统一使用 `F:/H/hydrogen-remote` 作为远端基础目录：
+  `python3 tests/tools/remote_run.py --host win --target x86_64-windows --platform windows --suite x64 --exclude args --remote-dir F:/H/hydrogen-remote`
+  或 `python3 tests/windows/run_windows_tests.py --host win --remote-dir F:/H/hydrogen-remote`；也可设 `HYDROGEN_REMOTE_DIR=F:/H/hydrogen-remote`。
+- 在 `F:/H/hydrogen-remote` 下重跑 `tests/windows/` 全部夹具：通过，360 ESG 日志无新 HIPS 事件（此前从 `%TEMP%` 运行时反复出现）。每次运行使用独立 run-id 子目录并在成功后清理。
+- 该目录属于用户机器本机配置，不写入代码默认值；其他主机使用 `--remote-dir`/`HYDROGEN_REMOTE_DIR` 选择受信任目录。

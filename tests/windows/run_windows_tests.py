@@ -450,11 +450,14 @@ def test_pe_unit(res: Results, tmp: pathlib.Path) -> None:
     res.check("unit/x64_pe_test", ok, (r.stdout + r.stderr).strip()[-1500:])
 
 
-def test_windows(res: Results, tmp: pathlib.Path, host: str, fixtures: list[str]) -> None:
+def test_windows(res: Results, tmp: pathlib.Path, host: str, fixtures: list[str],
+                 remote_dir: str = "") -> None:
     golden = [n for n in GOLDEN_FIXTURES if n in fixtures]
     if golden:
         cmd = [sys.executable, str(REMOTE_RUN), "--host", host, "--target", TARGET,
                "--platform", "windows"]
+        if remote_dir:
+            cmd += ["--remote-dir", remote_dir]
         for n in golden:
             cmd += ["--fixture", str(HERE / f"{n}.hy")]
         try:
@@ -477,6 +480,8 @@ def test_windows(res: Results, tmp: pathlib.Path, host: str, fixtures: list[str]
             cmd = [sys.executable, str(REMOTE_RUN), "--host", host, "--target", TARGET,
                    "--platform", "windows", "--transport-test", "--exe", str(exe),
                    "--expect-exit", "0", "--expect-out-file", str(expected)]
+            if remote_dir:
+                cmd += ["--remote-dir", remote_dir]
             try:
                 q = run(cmd, timeout=300)
             except subprocess.TimeoutExpired:
@@ -494,6 +499,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--filter", default="", help="regex on fixture names")
     ap.add_argument("--no-local", action="store_true", help="skip local structural checks")
     ap.add_argument("--keep", action="store_true", help="keep the temporary build directory")
+    ap.add_argument("--remote-dir", default="",
+                    help="remote base dir on the Windows host (avoids AV popups; e.g. F:/H/hydrogen-remote)")
     args = ap.parse_args(argv)
 
     fixtures = FIXTURES
@@ -507,7 +514,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             test_pe_unit(res, tmp)
             test_local(res, tmp, fixtures)
         if args.host:
-            test_windows(res, tmp, args.host, fixtures)
+            test_windows(res, tmp, args.host, fixtures, args.remote_dir)
         elif not args.no_local:
             print("note: --host not given; real-Windows execution skipped")
         return res.summary()
