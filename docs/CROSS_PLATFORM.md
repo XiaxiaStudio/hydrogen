@@ -285,6 +285,9 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 
 ### 6.10 实施阶段（远程验证）
 
+> **实现状态（2026-12-19）**：`tests/tools/remote_run.py` 与 `tests/tools/remote_run_selftest.py` 已实现并合入 main（`8615d5b`）。Linux 协议经 fake `ssh`/`scp` 端到端自测（21 项：参数/标准输入、run/probes/x64 子集、不匹配失败、`--keep`、`--dry-run`、runtime_io_edges 准备）；Windows 文件捕获协议在真实主机 `win`（`192.168.1.11`，OpenSSH Server + PowerShell 5.1）上用 PE64 `minimal.exe` 验证通过（上传 → `run.ps1` → 捕获 `out.bin`/`err.bin`/`rc.txt` → rc=0 → 清理）。H 的 Windows 后端（W0）尚未接入，因此还没有用 H 生成的 `.exe` 做远程夹具测试；`--transport-test` 可随时复验传输。
+
+
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | **R0 手工冒烟** | `ssh winbox` 可用；本地构建最小 PE64 `hello.exe`（在 Windows 后端 W1 之后）→ scp → PowerShell 执行 → 回传 stdout/rc | 真机输出 `hello`，退出码 0；文档记录步骤 |
