@@ -33,7 +33,14 @@
 
 - **LSP 增强**：`textDocument/completion`（局部/参数/顶层/内建/`.`/`::` 成员补全）、`textDocument/documentSymbol`、`textDocument/prepareRename` 与 `textDocument/rename`（当前支持函数内局部变量/参数的作用域感知重命名）；capabilities 更新；LSP 测试 13 项通过（新增 completion_local/completion_globals/document_symbol/prepare_rename/rename_local）
 - **版本与发布策略**：全部版本保持 `0.x` 预开发编号（当前主干 `0.5.0-dev`）；GitHub Release 全部标记为 pre-release（预发布）；0.1.0/0.2.0 仅保留版本记录页（源码快照未保留），0.3.0/0.4.0 提供源码包
-- **测试**：`python3 tests/run_tests.py` **304 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **187/187 passed**（run 69 + probes 48 + native 15 + compile_fail 51 + probe_compile_fail 4）；`python3 tests/x64/run_x64_tests.py` **56/56**；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
+- **测试**：`python3 tests/run_tests.py` **316 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **196/196 passed**（run 72 + probes 48 + native 15 + compile_fail 57 + probe_compile_fail 4）；`python3 tests/x64/run_x64_tests.py` **56/56**；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
+
+### Added — match guard 与 or-pattern（ARM64 原生后端）
+
+- 语法：`match` 分支支持 guard `pattern if expr => body`（表达式按 `parseExprAllowStruct`，类型须为 `Bool`/`Never`）与 or-pattern `p1 | p2 | ...`（分支顶层及枚举参数内嵌套，如 `Option::Some(0 | 1)`、`Pair::P(0 | 1, 2 | 3)`；暂不支持 or-pattern 内变量绑定，明确报错 `or-pattern bindings are not supported yet; ...`）
+- 语义：guard 仅在模式匹配后求值一次，`false` 继续下一分支（绑定不泄漏；or-pattern 先整体匹配再求 guard）；带 guard 分支不计入穷尽性；仅未守卫 catch-all 使后续分支不可达；or-pattern 展开参与穷尽性/不可达分析（修复 `patternsCover` 丢弃空行导致 `match Option { _ => ... }` 误报不穷尽的相邻问题）
+- 稳定性：模式矩阵复杂度预算 500,000，超限报 `match patterns are too complex to check exhaustiveness`；Parser 复用现有嵌套深度保护；guard 表达式、or-pattern 递归检查纳入既有深度/预算保护
+- 测试：`match_guards`、`match_or_patterns`、`match_guard_panic` 三个运行测试 + 6 个 compile_fail（guard 类型/仅 guard 不穷尽/部分覆盖/catch-all 后分支/ or-pattern 绑定限制）；`tests/fmt/messy` 覆盖格式化；`docs/SPEC.md` 更新语法与语义。计数：316 项端到端、196/196 golden 审计
 
 ### Added — x86-64 Linux 原生后端 MVP
 
@@ -58,7 +65,7 @@
 - **有界诊断**：`formatDiagnostic` 对超长错误消息（>400 字符）与超长源码行（>240 字符）做窗口化截断，避免超大字面量/标识符输出百万级字节；caret 仍指向原位置
 - **LSP/格式化器加固**：LSP `Content-Length` 严格数字校验、上限 64MiB，负数/超长/非法长度/坏 JSON/垃圾帧不再抛 `basic_string::_M_create` 异常或崩溃；`formatDiagnostic` 消息截断
 - **稳定性测试**：新增 `tests/stability_smoke.py`（44 组：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/深层合法 build/空输入等，检查超时、信号退出、stderr 大小与 ASan/UBSan 报告）与 `tests/compile_fail/expr_depth_too_deep`；`make fuzz` 270 次编译器运行 0 失败
-- 相关测试与审计计数：`run_tests.py` **304 passed, 0 failed**；冻结 golden 审计 **187/187**（compile_fail 51）；`tests/x64/run_x64_tests.py` **56/56**
+- 相关测试与审计计数：`run_tests.py` **316 passed, 0 failed**；冻结 golden 审计 **196/196**（compile_fail 57）；`tests/x64/run_x64_tests.py` **56/56**
 
 ### Removed — C++ 后端彻底移除
 
@@ -66,7 +73,7 @@
 - 原生后端成为默认且唯一后端；`--backend=cpp`、`--backend=auto`、`--emit-cpp` 明确拒绝并给出“C++ backend removed”诊断；`--backend=native` 保留兼容为无操作；`--release`/`--debug` 保留兼容为无操作（原生输出始终优化）
 - `hydrogen test` 默认走原生 test 模式（worker 线程 + panic 捕获）；`hydrogen run/build` 默认产出原生静态/动态 ELF
 - LSP 改用独立 `src/hjson.hpp` 处理 JSON-RPC，不再依赖生成代码运行时
-- CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **304 passed, 0 failed**
+- CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **316 passed, 0 failed**
 - `tests/native_diff.py` 改为冻结 golden 回归审计（不再构建 C++ 参考）；`benchmarks/run_bench.py` 改为 native-only 口径（C++ 列仅手写参考程序）；sanitizer/fuzz/工具脚本同步移除 C++ 后端依赖
 
 ### Known limitations（0.5.0-dev）

@@ -245,18 +245,18 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 稳定性保障、边界与验证记录见 [STABILITY.md](STABILITY.md)。
 
-- 端到端测试：`tests/run_tests.py`（当前 **304 passed, 0 failed**）
-  - `tests/run/*.hy`（69）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
+- 端到端测试：`tests/run_tests.py`（当前 **316 passed, 0 failed**）
+  - `tests/run/*.hy`（72）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
   - `tests/test_blocks/*.hy`（1）：`hydrogen test`（原生 test 模式）。
-  - `tests/compile_fail/*.hy`（51）：必须失败，且诊断包含 `.err` 中的子串。
+  - `tests/compile_fail/*.hy`（57）：必须失败，且诊断包含 `.err` 中的子串（含 match guard/or-pattern 规则）。
   - CLI 检查（11）：version/help/build/默认原生输出、`--emit-cpp` 已移除报错、check/no-main/test 目录/args+stdin/缺失文件/缺失 import。
   - 项目检查（8）：`new`、`run`、`build`、`test`、`init`、路径依赖+lockfile、版本不匹配、git 依赖+缓存。
   - 原生后端检查（19）：15 个 `tests/native/*.hy` 运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX、ELF64 AArch64、无 PT_INTERP）+ **默认后端（不传 `--backend`）无 PATH/CXX 仍生成静态 ELF** + 已移除的 `--backend=cpp` 被拒绝 + >8 参数（many_params_supported）成功运行。
-  - 原生运行测试（69）：全部 `tests/run/*.hy`（含 `ffi_demo`、`threads`、`thread_panic`、`bounded channel` 等）由原生后端运行并逐字节比对 golden 输出。
+  - 原生运行测试（72）：全部 `tests/run/*.hy`（含 `ffi_demo`、`threads`、`thread_panic`、`bounded channel` 等）由原生后端运行并逐字节比对 golden 输出。
   - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`（失败/panic 捕获后继续并 exit 1）。
   - 语义探针（48）：`tests/native_probes/*.hy` 逐项与 `.out/.exit/.err` 比对（并发/Channel/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO 边界、clock 纪元、DNS/TCP 探针等）；`tests/native_probes/compile_fail/` 4 个诊断探针。
   - 格式化器检查（8，含仓库整体 `fmt --check`）、HTTP 示例检查（4）、LSP 检查（新增 completion/documentSymbol/prepareRename/rename 后共 13 项）。
-- `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**187/187 passed**（run 69 + probes 48 + native 15 + compile_fail 51 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
+- `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**196/196 passed**（run 72 + probes 48 + native 15 + compile_fail 57 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
 - `tests/x64/run_x64_tests.py`（独立）：**56 passed**（27 正向/panic + 14 unsupported 负例 + 15 CLI/ELF；交叉构建 `PATH/CXX=/nonexistent`、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD 校验、qemu-x86_64 运行）；
 - `tests/tools/`：运行时模块独立自测（`rt_str_test`、`rt_float_test`、`rt_map_test`、`rt_io_test`、`rt_json_test`、`rt_math_test`、`rt_net_test`、`rt_thread_test`、`rt_barr_test`、`rt_sort_test`、`rt_word_test`）、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/` 与 x86-64 编码器自测（`x64_selftest`）；测试专用参考辅助在 `tests/tools/ref_ops.hpp`，不属于编译器或生成程序运行时。
 - **稳定性测试**：`tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节、深 import、递归多态实例化、并发/JSON/panic 运行时压力；检查超时/信号/stderr 大小）；Parser/Sema/import 深度保护与泛型实例化总量/类型深度上限防止栈溢出/无限展开崩溃；`formatDiagnostic` 截断超长消息与源码行

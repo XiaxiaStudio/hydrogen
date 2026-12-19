@@ -10,7 +10,7 @@
 > 版本策略：所有版本保持 `0.x` 预开发编号，完全成型前不发布 1.0；所有 GitHub Release 均标记为 pre-release。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
 > 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；原生后端：ARM64 完整 + x86-64 Linux MVP）
-> 测试：主干 `0.5.0-dev` 当前 **304 项**端到端检查全部通过（见第 6 节）；另有 **56 项** x86-64 qemu 测试、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
+> 测试：主干 `0.5.0-dev` 当前 **316 项**端到端检查全部通过（见第 6 节）；另有 **56 项** x86-64 qemu 测试、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
 
 ---
 
@@ -19,7 +19,7 @@
 ```bash
 cd hydrogen
 make                    # 仅构建编译器 build/hydrogen（C++20）
-make test               # 端到端测试套件（304 项）
+make test               # 端到端测试套件（316 项）
 make examples           # 运行 examples/ 下的示例（跳过交互式 HTTP 服务/客户端）
 make bench              # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / Python / Node.js）
 make test-sanitize      # ASan/UBSan 检查（编译器 + 原生构建 + 程序管线）
@@ -62,17 +62,17 @@ cd myapp
 - **工具链**：LSP completion/documentSymbol/prepareRename/rename（作用域内局部变量/参数）
 - **>8 参数**：原生后端支持任意数量 H 函数/方法/闭包/lambda 参数（前 8 个走寄存器，超出部分经调用者栈槽传递；保持 <=8 参数 ABI 不变）；C FFI >8 参数仍受限
 - **性能**：Array<Bool> 位打包（1 bit/元素；sieve 约 176→约 113ms、RSS 约 9.7→5.9MB，较字节紧凑布局 1.65x）、运行时字级复制、6×11-bit 基数排序（Int sort 约 613→约 118ms）、push/alloc 快路径、闭式计数求和循环、递归基例 shrink-wrap、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 局部变量寄存器提升
-- **测试与验证**：304 项端到端测试全过（新增 short-circuit 回归、OOM 溢出回归与 x64 相关用例）；`tests/native_diff.py` 冻结 golden 回归审计 187/187；`tests/x64/run_x64_tests.py` 56/56；sanitizer/fuzz/模块自测同步去 C++ 后端依赖；基准脚本改为 native-only 口径
+- **测试与验证**：316 项端到端测试全过（新增 match guards/or-patterns 运行与编译失败用例、short-circuit 回归、OOM 溢出回归与 x64 相关用例）；`tests/native_diff.py` 冻结 golden 回归审计 196/196；`tests/x64/run_x64_tests.py` 56/56；sanitizer/fuzz/模块自测同步去 C++ 后端依赖；基准脚本改为 native-only 口径
 - **稳定性加固**：语法嵌套深度限制（256）、语义深度限制（512）、import 深度限制（256），超限给出带位置诊断而非栈溢出崩溃；超长源码行/超长 token（数字/标识符）诊断截断到有界长度；新增 `tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节/UTF-8、深 import 链、深层合法 build、并发/JSON/panic 压力、递归多态实例化）、`expr_depth_too_deep` 编译失败回归测试与 LSP/格式化器鲁棒性用例
 
 已经实现并测试：
 
-- **语言核心**：词法/语法/诊断（文件:行:列 + 源码片段）；静态类型、局部推断、泛型单态化、trait 静态分派与默认方法；`Int`/`Float`/`Bool`/`String`/`Unit`/`Never`/`Json`；`Array<T>`/`Map<K,V>`/`struct`/`enum`（带负载）/`Option<T>`/`Result<T,E>`/`Channel<T>`/`JoinHandle`/函数类型；不可变 `let`、`var`、复合赋值、可变性检查；函数/递归/泛型函数/泛型结构体与枚举/泛型方法/静态方法；闭包与高阶函数（按值捕获）；`if`/`else` 表达式、`while`、`for`（`a..b`/`a..=b`/数组/字符串）、`loop`、`break`/`continue`；`match`（嵌套模式、穷尽性、不可达分支检查）；`?`；trait 声明/`impl`/约束/默认方法；`import`；常量、类型别名、`test` 块
+- **语言核心**：词法/语法/诊断（文件:行:列 + 源码片段）；静态类型、局部推断、泛型单态化、trait 静态分派与默认方法；`Int`/`Float`/`Bool`/`String`/`Unit`/`Never`/`Json`；`Array<T>`/`Map<K,V>`/`struct`/`enum`（带负载）/`Option<T>`/`Result<T,E>`/`Channel<T>`/`JoinHandle`/函数类型；不可变 `let`、`var`、复合赋值、可变性检查；函数/递归/泛型函数/泛型结构体与枚举/泛型方法/静态方法；闭包与高阶函数（按值捕获）；`if`/`else` 表达式、`while`、`for`（`a..b`/`a..=b`/数组/字符串）、`loop`、`break`/`continue`；`match`（嵌套模式、穷尽性、不可达分支检查、guard、or-pattern）；`?`；trait 声明/`impl`/约束/默认方法；`import`；常量、类型别名、`test` 块
 - **系统与并发**：`spawn(fn)`/`JoinHandle.join()`（worker 内 panic 在 join 时重抛）；`Channel<T>`（`send`/`recv`/`try_recv`/`try_send`/`len`/`close`/`is_closed`/`is_empty`；无界与有界容量、FIFO、多生产者/消费者、close 唤醒）；C/C++ FFI（详见 4.17）；JSON、时间、`exec`、TCP
 - **自研原生后端（ARM64，唯一后端）**：AArch64 编码器 + ELF64 生成器（静态自包含/动态 FFI），纯系统调用运行时模块（`native_runtime`/`native_rt_{str,float,map,io,json,math,net,thread,ffi}`），完整核心语言、并发、FFI、test 模式与性能优化；`ecosystem` 见 4.20
 - **工具链**：CLI `run/build/check/test/new/init/fmt/lsp/version/help`；包/项目管理（`hydrogen.toml`、路径/git 依赖、semver、`hydrogen.lock`、缓存）；格式化器（幂等、保留注释、`--check`）；LSP（诊断、hover、definition、formatting、completion、documentSymbol、prepareRename/rename）
 - **x86-64 Linux 原生后端（MVP）**：`src/x64.*`（编码器 + ELF64 生成器，152 指令用例/290 检查/4 ELF 夹具经 objdump/capstone/qemu 验证）、`src/x64_runtime.*`（纯系统调用核心运行时）、`src/x64_codegen.*`（核心子集代码生成）与 `--target` 驱动；`tests/x64` 56 项测试通过；剩余语言特性与运行时模块（struct/enum/match/闭包/泛型/Map/JSON/IO/网络/线程/FFI/test）待后续阶段补齐
-- **测试与质量**：304 项端到端检查（默认/运行测试 69、原生运行 69、编译失败 51、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1=304）；冻结 golden 回归审计 187/187；x64 专项测试 56/56；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
+- **测试与质量**：316 项端到端检查（默认/运行测试 72、原生运行 72、编译失败 57、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1=316）；冻结 golden 回归审计 196/196；x64 专项测试 56/56；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
 
 尚未实现/限制见第 8 节与 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -216,7 +216,7 @@ fn area(s: Shape) -> Float {
 ```
 
 - 变体可带负载；模式支持通配符 `_`、绑定、Int/Bool/String 字面量、`Enum::Variant(...)` 与嵌套模式。
-- `match` 必须穷尽（模式矩阵检查）；不支持 guard、or-pattern、范围模式、结构体模式。
+- `match` 必须穷尽（模式矩阵检查，模式复杂度/分支上有界）；支持 **guard**（`pat if expr =>`，仅在模式匹配后求值，false 继续下一分支；带 guard 的分支不计入穷尽性）与 **or-pattern**（`p1 | p2`，顶层及枚举参数嵌套；or-pattern 内暂不支持变量绑定，会明确报错）；不支持范围模式、结构体模式。
 - `Option<T>`：`Option::Some(v)` / `Option::None`；`Result<T, E>`：`Result::Ok(v)` / `Result::Err(e)`。
 - `?` 用于 Option/Result 提前返回；Result 的错误类型必须与外层返回类型一致。
 
@@ -529,7 +529,7 @@ atoi = "s32"
 
 ```bash
 make                # 构建 build/hydrogen（C++20）
-make test           # 端到端测试（304 项）
+make test           # 端到端测试（316 项）
 make test-sanitize  # ASan/UBSan 检查（编译器前端 + 原生构建 + 原生程序管线）
 python3 tests/x64/run_x64_tests.py   # x86-64 MVP 专项测试（qemu-x86_64-static；56 项）
 python3 tests/stability_smoke.py     # 稳定性对抗/压力冒烟（44 组）
@@ -539,24 +539,25 @@ make bench          # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / 
 make clean          # 清理 build/、.hydrogen/
 ```
 
-测试套件结构（共 304 项，以 `python3 tests/run_tests.py` 输出为准；另有独立 x64 56 项）：
+测试套件结构（共 316 项，以 `python3 tests/run_tests.py` 输出为准；另有独立 x64 56 项）：
 
-- `tests/run/`（69）：默认原生后端运行测试（`.out`/`.exit`/`.err` 期望；可带 `.args`、`.in`、`.flags`）
+- `tests/run/`（72）：默认原生后端运行测试（`.out`/`.exit`/`.err` 期望；可带 `.args`、`.in`、`.flags`）
 - `tests/test_blocks/`（1）：`hydrogen test` 测试块（原生 test 模式）
-- `tests/compile_fail/`（51）：编译失败诊断（stderr 必须包含 `.err` 子串）
+- `tests/compile_fail/`（57）：编译失败诊断（含 guard 类型/仅 guard 不穷尽/unreachable/or-pattern 绑定限制）（stderr 必须包含 `.err` 子串）
 - `tests/cli/`（11）：version/help/build+run（默认原生静态 ELF）、`--emit-cpp` 已移除报错、check、no main、test 目录、args/stdin、缺失文件/import、项目 `new`/`init`/`run`/`build`/`test`/依赖/lockfile/版本不匹配/git 依赖
 - `tests/native/`（19）：15 个原生运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX）+ **默认后端无 PATH/CXX 自包含 ELF** + `--backend=cpp` 被拒绝 + >8 参数（`native/many_params_supported`）成功运行
-- 原生运行测试（69）：全部 `tests/run/*.hy` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
+- 原生运行测试（72）：全部 `tests/run/*.hy` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
 - 语义探针（48）：`tests/native_probes/*.hy` 逐项比对 `.out/.exit/.err`（并发/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO/clock、DNS/TCP 等）
 - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`
 - `tests/fmt/`（8）、`tests/http/`（4）、`tests/lsp/`（13）：格式化器/HTTP 示例/LSP（含 completion、documentSymbol、prepareRename/rename）
 - `tests/x64/`（独立脚本 56）：x86-64 MVP 正向/panic 夹具、unsupported 负例（14）与 CLI/ELF 检查（15）；构建时 `PATH=/nonexistent CXX=/nonexistent`，校验 ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD，qemu 运行比对
-- 回归新增：`cond_shortcircuit`（`&&`/`||` 复合比较短路与副作用）、`cond_shortcircuit_panic`（应触发除零 panic）、`oom_filled`（数组容量溢出应 `panic: out of memory` exit 101）
+- 语言特性新增：`match_guards` / `match_or_patterns` / `match_guard_panic`（guard 求值顺序/副作用/panic、模式绑定、嵌套 or-pattern、穷尽性）与 6 个 compile_fail；
+- 正确性回归：`cond_shortcircuit`（`&&`/`||` 复合比较短路与副作用）、`cond_shortcircuit_panic`（应触发除零 panic）、`oom_filled`（数组容量溢出应 `panic: out of memory` exit 101）
 - `tests/native_diff.py`：冻结 golden 的原生后端回归审计（不再构建 C++ 参考），生成 `tests/native_diff_report.md`
 - `tests/tools/`：运行时模块独立自测（`rt_{str,float,map,io,json,math,net,thread,barr,sort,word}_test`、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/`）与 `x64_selftest`；测试专用参考辅助 `ref_ops.hpp` 不属于编译器/运行时
 - `tests/run_tests.py` 统一测试入口；`tests/run_sanitizers.sh` ASan/UBSan；`tests/fuzz_smoke.py` fuzz
 
-当前结果：**304 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **187/187**；x64 专项 **56/56**；`tests/run_sanitizers.sh` 通过；`tests/fuzz_smoke.py` 270 次运行 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
+当前结果：**316 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **196/196**；x64 专项 **56/56**；`tests/run_sanitizers.sh` 通过；`tests/fuzz_smoke.py` 270 次运行 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
 
 **基准工具链**：`benchmarks/run_bench.py` 会探测 `go`、`java`/`javac`、`node`；也可通过 `GO`、`JAVA`、`JAVAC` 环境变量指定，或在 `~/toolchains/go/bin/go`、`~/toolchains/jdk-*/bin/` 下查找。
 

@@ -31,12 +31,13 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **短路求值（条件融合）**：`&&`/`||` 仅在两侧均为可融合的简单比较/变量/字面量时走分支融合；复合表达式回退通用短路求值。修复 `if (1+1==3) && (1/0==0)` 误入 then、`if (1+1==2) && (1/0==0)` 不触发除零的 bug；`cond_shortcircuit*` 回归覆盖副作用与 while 条件。
 - **x86-64 Linux MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；`tests/x64/run_x64_tests.py` 56 项通过（qemu-x86-64），x64 编译器 ASan/UBSan 通过。
 - **无共享可变状态**：值语义与按值捕获减少数据竞争面；`spawn` 是唯一创建线程的方式。
+- **match guard/or-pattern**：带 guard 分支不计入穷尽性；模式矩阵步数预算 500,000（超限诊断而非指数挂起）；or-pattern 暂禁变量绑定以防绑定不一致；Parser/Sema 深度保护覆盖新模式递归。
 - **Array<Bool> 位打包（0.5.0-dev）**：`[len, cap, 64-bit words...]`（LSB-first），容量上限 2^48 并对增长/越界/负容量/尾部位清零做检查；`rt_barr_test` 覆盖 0..130 与 63/64/65 边界、panic 消息与 ASan/UBSan，`bool_array_edges` 覆盖切片/反转/克隆/Map 值转换等；sieve 176.42→107.21ms（配对 1.65x）、RSS 9.7→5.9MB（正式 3-run 基准 113.12ms）。
 
 ## 4. 已验证结果（0.5.0-dev 当前提交）
 
-- **端到端测试**：`python3 tests/run_tests.py` → **304 passed, 0 failed**（运行 69、原生运行 69、编译失败 51、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1）。
-- **冻结 golden 回归审计**：`python3 tests/native_diff.py --write-report` → **187/187 passed**（run 69 + probe 48 + native 15 + compile_fail 51 + probe_compile_fail 4）。
+- **端到端测试**：`python3 tests/run_tests.py` → **316 passed, 0 failed**（运行 72、原生运行 72、编译失败 57、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1）。
+- **冻结 golden 回归审计**：`python3 tests/native_diff.py --write-report` → **196/196 passed**（run 72 + probe 48 + native 15 + compile_fail 57 + probe_compile_fail 4）。
 - **稳定性冒烟（ASan 编译器亦通过）**：`python3 tests/stability_smoke.py` → **44 cases, 0 failures**：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/递归多态/超大单行格式化/畸形 LSP 帧/并发与 JSON/panic 运行时压力；每项检查超时、信号终止、stderr 上限。
 - **fuzz**：`python3 tests/fuzz_smoke.py` → 270 次编译器运行 0 失败；可复现的大规模变异 fuzz `python3 tests/fuzz_campaign.py`（默认 5,000 例；`--cases/--seed` 可调）→ 5,000 例 + 2,000 例两轮 0 失败；`fuzz_smoke` 另以新种子 450 次运行 0 失败；此前 20,000 例变异 `hydrogen check` 与 3,000 例前缀 fuzz 0 崩溃、0 挂起、0 超时；ASan/UBSan 编译器下 `fuzz_campaign` 亦跑 2,000 例（`HYDROGEN_BIN=build/hydrogen_asan`）0 失败。
 - **ASan/UBSan**：`bash tests/run_sanitizers.sh` 覆盖前端扫描、原生构建扫描与代表性程序管线（通过）；`HYDROGEN_BIN=build/hydrogen_asan python3 tests/stability_smoke.py` 44 cases 通过；`rt_barr_test` 亦在 ASan/UBSan 下通过。
