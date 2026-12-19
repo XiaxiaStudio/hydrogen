@@ -69,7 +69,17 @@ struct LambdaParam {
 // ---------------------------------------------------------------------------
 
 struct Pattern {
-    enum class Kind { Wildcard, Binding, IntLit, BoolLit, StringLit, EnumVariant, Or };
+    enum class Kind {
+        Wildcard,
+        Binding,
+        IntLit,
+        BoolLit,
+        StringLit,
+        EnumVariant,
+        Or,
+        IntRange,
+        Struct,
+    };
     Kind kind = Kind::Wildcard;
     SourceLoc loc;
 
@@ -78,12 +88,34 @@ struct Pattern {
     bool bool_value = false;
     std::string str_value;
 
+    // Integer range pattern (`lo..hi`, `lo..=hi`, `..hi`, `..=hi`, `lo..`).
+    // Bounds are signed Int literals; a missing bound means that side of the
+    // Int domain is open. `range_inclusive` applies to the upper bound.
+    // `range_lo_is_int` / `range_hi_is_int` are false when the parser saw a
+    // non-integer bound (identifier, string, bool, float); Sema rejects those
+    // with "range pattern bounds must be integer literals" so the source still
+    // parses for the formatter and LSP.
+    bool range_has_lo = true;
+    bool range_has_hi = true;
+    bool range_inclusive = false;
+    bool range_lo_is_int = true;
+    bool range_hi_is_int = true;
+    int64_t range_lo = 0;
+    int64_t range_hi = 0;
+
     // Enum variant pattern: path is "Enum::Variant" (or "Variant").
     std::string path;
     // Enum variant arguments, or alternatives for an `Or` pattern
     // (`pattern | pattern`). Or-pattern arguments are never bindings.
+    // For a `Struct` pattern this holds the field patterns in declaration
+    // order once Sema has resolved them (omitted fields are wildcards).
     std::vector<PatternPtr> args;
     bool has_parens = false;
+
+    // Struct pattern (`Point { x, y: pattern, .. }`), source form. Sema checks
+    // the names (unknown/duplicate/missing) and fills `args` above.
+    std::vector<std::pair<std::string, PatternPtr>> struct_fields;
+    bool has_rest = false;
 
     // Filled by semantic analysis.
     EnumDecl* enum_def = nullptr;
