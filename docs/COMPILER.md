@@ -258,14 +258,14 @@ Struct Enum Array Map Function TypeParam TypeVar Range
   - 语义探针（51）：`tests/native_probes/*.hy` 逐项与 `.out/.exit/.err` 比对（并发/Channel/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO 边界、clock 纪元、DNS/TCP 探针等）；`tests/native_probes/compile_fail/` 4 个诊断探针。
   - 格式化器检查（8，含仓库整体 `fmt --check`）、HTTP 示例检查（4）、LSP 检查（新增 completion/documentSymbol/prepareRename/rename 后共 13 项）。
 - `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**215/215 passed**（run 77 + probes 51 + native 15 + compile_fail 68 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
-- `tests/x64_corpus_audit.py`：143 个语言用例跨目标审计（79 金标一致、64 明确不支持、0 崩溃/其他失败）；`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时逐位比对（默认 10,873 例，0 不一致）；
-- `tests/x64/run_x64_tests.py`（独立）：**110 passed**（84 正向/panic + 9 unsupported 负例 + 17 CLI/ELF；交叉构建 `PATH/CXX=/nonexistent`、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD 校验、qemu-x86_64 运行；覆盖聚合/枚举/match/guard/or-pattern、数组/字符串迭代与方法、Float/聚合格式化与位精确数学、String 完整方法、Array 非闭包方法、闭包/函数值/高阶方法、const、args、动态格式、eprintln、if let/while let）；
+- `tests/x64_corpus_audit.py`：143 个语言用例跨目标审计（105 金标一致、38 明确不支持、0 崩溃/其他失败）；`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时逐位比对（默认 10,873 例，0 不一致）；
+- `tests/x64/run_x64_tests.py`（独立）：**123 passed**（98 正向/panic + 8 unsupported 负例 + 17 CLI/ELF；交叉构建 `PATH/CXX=/nonexistent`、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD 校验、qemu-x86_64 运行；覆盖聚合/枚举/match/guard/or-pattern、数组/字符串迭代与方法、Float/聚合格式化与位精确数学、String 完整方法、Array 非闭包方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发/默认方法、实例/静态方法、const、args、动态格式、eprintln、if let/while let）；
 - `tests/tools/pe64_selftest.{cpp,py}`（独立 PE64 写入器测试：654 C++ 检查、1640 Python 检查、6 夹具）；
 - `tests/tools/`：运行时模块独立自测（`rt_str_test`、`rt_float_test`、`rt_map_test`、`rt_io_test`、`rt_json_test`、`rt_math_test`、`rt_net_test`、`rt_thread_test`、`rt_barr_test`、`rt_sort_test`、`rt_word_test`）、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/` 与 x86-64 编码器自测（`x64_selftest`）；测试专用参考辅助在 `tests/tools/ref_ops.hpp`，不属于编译器或生成程序运行时。
 - **稳定性测试**：`tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节、深 import、递归多态实例化、并发/JSON/panic 运行时压力；检查超时/信号/stderr 大小）；Parser/Sema/import 深度保护与泛型实例化总量/类型深度上限防止栈溢出/无限展开崩溃；`formatDiagnostic` 截断超长消息与源码行
 - `make test-sanitize`：用 ASan/UBSan 构建编译器，扫描前端检查、原生构建与代表性程序运行管线（通过）；`make fuzz`：`tests/fuzz_smoke.py` 确定性随机字节/token/示例变异（含原生构建，270 次运行 0 失败）。
 - 基准：`benchmarks/run_bench.py`（native-only；对比手写 C++ `-O3` 参考及 Go/Java/Python/Node.js），结果写入 `benchmarks/RESULTS.md` 与 `benchmarks/latest_results.json`。
-- 尚无 C++ 单测框架/覆盖率/CI 配置；x86-64 已纳入独立测试脚本（110 项）、跨目标审计与数学逐位差分；尚未覆盖完整语言/运行时。
+- 尚无 C++ 单测框架/覆盖率/CI 配置；x86-64 已纳入独立测试脚本（123 项）、跨目标审计与数学逐位差分；尚未覆盖完整语言/运行时。
 
 ---
 
@@ -361,8 +361,9 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - **阶段三 a（已合入）**：数组/字符串 `for` 迭代（值语义、break/continue、嵌套/遮蔽）；String 字节索引（`panic: string index out of bounds`）与 `trim`/`contains`/`starts_with`/`ends_with`/`to_upper`/`to_lower`；`args()`（`_start` 捕获 argc/argv + `h_rt_build_args`，支持 run 转发参数）；动态格式串（`print`/`println`/`eprintln`/`format` 的运行时 `{}`/`{{`/`}}` 解析与 4 条 panic，单参数直出规则）与 `eprintln`（fd 2）；仍不支持 `split`/`chars`/`replace`/`repeat`/`parse_int`/`parse_float`、Float/聚合格式化和动态格式的 Float/聚合参数。
 
 - **阶段三 b（已合入）**：Float 格式化与聚合格式化（struct/enum/Option/Result/Array 嵌套）、Float `%`/round/sqrt/floor/ceil/abs/sin/cos/tan/log/exp/pow（移植 ARM64 算法 + 软件 IEEE-754 FMA，结果逐位一致）、String `split`/`chars`/`replace`/`repeat`/`parse_int`/`parse_float`、Array `contains`/`first`/`last`/`pop`/`clear`/`reverse`/`slice`/`insert`/`remove`/`sort`/`join`、`const` 惰性初始化一次；修复 Float 数组 `first/last/pop` 位模式与字面量格式参数从左到右原始求值顺序。仍不支持闭包/函数值、泛型函数/trait/impl/静态方法、Map/Json、IO/时间/进程/网络/线程/FFI、`test` 模式、Array 高阶方法/自定义比较器、range/struct 模式。
+- **阶段三 d（已合入）**：泛型函数单态化（`ensureFunction` 按 fn + 具体类型结构键实例化；泛型调用泛型/递归/互递归/嵌套 `Array<T>`/Option/Result/struct/enum；泛型体内闭包/lambda、`?`/match（guard/or）/`if let`/`while let`/for；泛型函数作为值、函数类型类型参数、HOF、const 初始化）、泛型 struct/enum 的实例/关联/静态方法与方法级类型参数（含 trait 约束）、impl 实例方法与静态/关联函数（接收者作为第 0 参数、聚合调用边界克隆、求值顺序）、trait 静态分派（具体接收者与 `T: Trait` 约束）、默认方法（注入/覆盖、默认调用默认/被覆盖方法、`Self` 参数/返回、泛型 impl、多 trait 同名按约束选择、inherent 优先）、泛型 `str(fn)` 输出 `<unprintable>`；统一 FIFO 工作队列（函数/方法/lambda 按需发射，lambda 携带外层 subst 快照）；实例化深度 32 / 队列预算 8192（与 ARM64 对齐，超限清晰诊断，无挂起）。仍不支持：Map/Json、IO/时间/进程/网络/线程/FFI、`test` 模式、自定义比较器；range/struct 模式为语言层尚未实现。
 - **阶段三 c（已合入）**：闭包/lambda（表达式体/块体、零参/多参、嵌套/返回、按值捕获、聚合深克隆、循环内捕获当次值、`return`/`?`/`break`/`continue`）、命名函数作为值（变量/参数/返回/结构体字段/数组/枚举/Option/Result/`const`/`filled_array`）与函数类型、间接调用 ABI（堆块 `[fn_ptr, capture...]`，`R11` 闭包、`RAX` 代码地址、`R10=closure+8` 隐藏环境参数，用户参数沿用 §3）、Array `map`/`filter`/`reduce`/`any`/`all`/`find`（空数组、短路、值语义克隆）与 Option/Result `map`/`and_then`/`map_err`；`if let`/`while let` 经 parser 脱糖复用 match/loop（无需 x64 改动，x64 跨目标运行与 ARM64 金标一致）。仍不支持：泛型函数/方法、trait/实例/静态方法、Map/Json、IO/时间/进程/网络/线程/FFI、`test` 模式、自定义比较器、range/struct 模式。
-- **验证**：`tests/x64/run_x64_tests.py` **110 passed, 0 failed**（84 正向/panic + 9 unsupported + 17 CLI/ELF）；含 `PATH/CXX=/nonexistent` 构建、ELF 头/段校验、`HYDROGEN_QEMU` 正反例、目标别名/未知/默认目标、x64 test 模式诊断；跨目标审计 `tests/x64_corpus_audit.py`：143 用例 **79 金标一致 / 64 明确 `x64 backend:` 不支持 / 0 崩溃超时**；`tests/tools/x64_math_test.cpp` 默认 10,873 例（累计 111,188 例）与 ARM64 逐位一致；ASan/UBSan（`tests/run_sanitizers.sh` 含 x64 110 项）通过；ARM64 340/215 回归不变。当前交叉验证在 ARM64+qemu 上完成，真实 x86-64 主机直接执行路径已实现但本环境未实机验证。
+- **验证**：`tests/x64/run_x64_tests.py` **123 passed, 0 failed**（98 正向/panic + 8 unsupported + 17 CLI/ELF）；含 `PATH/CXX=/nonexistent` 构建、ELF 头/段校验、`HYDROGEN_QEMU` 正反例、目标别名/未知/默认目标、x64 test 模式诊断；跨目标审计 `tests/x64_corpus_audit.py`：143 用例 **105 金标一致 / 38 明确 `x64 backend:` 不支持 / 0 崩溃超时**；`tests/tools/x64_math_test.cpp` 默认 10,873 例（累计 111,188 例）与 ARM64 逐位一致；ASan/UBSan（`tests/run_sanitizers.sh` 含 x64 123 项）通过；ARM64 340/215 回归不变。当前交叉验证在 ARM64+qemu 上完成，真实 x86-64 主机直接执行路径已实现但本环境未实机验证。
 
 ---
 
@@ -398,7 +399,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 见 [ROADMAP.md](ROADMAP.md)。0.5.0-dev 已完成：C++ 后端移除、原生唯一后端、并发（含 trait 默认方法/有界 Channel）、TCP DNS/IPv6、FFI 阶段二、LSP 补全/符号/局部重命名、主要性能优化（Array<Bool> 位打包、基数排序、寄存器提升、闭式循环/递归 shrink-wrap、范围 for/循环倒置等）。后续优先级：
 
-1. x86-64 后端补齐：在阶段三 c MVP（110 项测试；聚合/枚举/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、Float/聚合格式化、位精确数学、String 完整方法、Array 非闭包方法、const、args、动态格式、eprintln、if let/while let）基础上补齐剩余语言特性与运行时模块（泛型函数/方法、trait/impl/静态方法、Map/JSON/IO/时间/进程/网络/线程/FFI/test、自定义比较器、range/struct 模式），并在真实 x86-64 主机验证 → x86-64 Windows PE64。
+1. x86-64 后端补齐：在阶段三 d MVP（123 项测试；聚合/枚举/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发/默认方法、实例/静态方法、Float/聚合格式化、位精确数学、String 完整方法、Array 非闭包方法、const、args、动态格式、eprintln、if let/while let）基础上补齐剩余运行时（Map/JSON/IO/时间/进程/网络/线程/FFI/test、自定义比较器；range/struct 模式属语言层未实现），并在真实 x86-64 主机验证 → x86-64 Windows PE64。
 2. 性能：fib/调用优化、边界检查消除/目标导向代码生成、内联/循环优化、Map 哈希、字符串构建器、进一步 runtime 快路径；保持对 Go/Java 的优势并缩小与 C++ 的差距。
 3. 新功能（默认顺序）：语言特性（`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、迭代器协议、async/结构化并发）→ 标准库（正则、TLS、HTTP 高级封装、日期时间、压缩、日志）→ 工具链（LSP 顶层重命名/code action、DWARF 调试、包注册表）。
 4. FFI 扩展：线程内 FFI、`--ffi-symbol`、数据符号、回调、可变参数、结构体/枚举按值映射。

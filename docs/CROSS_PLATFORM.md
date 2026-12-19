@@ -2,7 +2,7 @@
 
 > 状态：**规划/设计文档**（2026-12-19）。相关：[1.0_PLAN.md](1.0_PLAN.md)、[X64_BACKEND.md](X64_BACKEND.md)、[PE64_DESIGN.md](PE64_DESIGN.md)、[ROADMAP.md](ROADMAP.md)、[COMPILER.md](COMPILER.md)。
 >
-> 当前实现：Linux ARM64 完整（Tier 1）；Linux x86-64 阶段三 c（闭包/函数值/高阶方法，qemu 验证），阶段三 d（泛型/trait/方法）进行中；Windows x86-64 仅有独立 PE64 写入器（`src/pe64.*`，未接入后端）。本文定义从当前状态到 1.0 的跨平台架构与验证方案，其中 **Windows 真机验证通过 SSH 远程执行**（用户指定方向）。
+> 当前实现：Linux ARM64 完整（Tier 1）；Linux x86-64 阶段三 d（闭包/函数值/高阶方法 + 泛型/trait/实例与静态方法，123 项 x64 测试，qemu 验证），阶段三 e（Map/JSON/IO/线程/网络/FFI/test）进行中；Windows x86-64 仅有独立 PE64 写入器（`src/pe64.*`，未接入后端）。本文定义从当前状态到 1.0 的跨平台架构与验证方案，其中 **Windows 真机验证通过 SSH 远程执行**（用户指定方向）。
 
 ## 1. 目标与原则
 
@@ -20,8 +20,8 @@
 
 | 目标（`--target`） | 架构/ABI | 对象格式 | 入口/系统接口 | 当前状态 | 1.0 层级 |
 |---|---|---|---|---|---|
-| `aarch64-linux`（别名 `arm64-linux`） | AArch64 / AAPCS64（H 内部 ABI 见 §4） | ELF64 静态 ET_EXEC（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **Tier 1 完成**（340 tests/215 golden/110 x64 等） | Tier 1 |
-| `x86_64-linux` | x86-64 / SysV | ELF64 静态（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **阶段三 c**（110 x64 测试；阶段三 d 进行中） | Tier 1（1.0 前完整 + 真机） |
+| `aarch64-linux`（别名 `arm64-linux`） | AArch64 / AAPCS64（H 内部 ABI 见 §4） | ELF64 静态 ET_EXEC（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **Tier 1 完成**（340 tests/215 golden/123 x64 等） | Tier 1 |
+| `x86_64-linux` | x86-64 / SysV | ELF64 静态（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **阶段三 d**（123 x64 测试；阶段三 e 进行中） | Tier 1（1.0 前完整 + 真机） |
 | `x86_64-windows` | x86-64 / Win64 | PE32+ EXE（控制台子系统） | PE 入口 `h_entry` → `h_main`；kernel32/ntdll 导入 | **规划**（PE64 写入器基础已有） | **Tier 1（1.0 必须）** |
 | `aarch64-windows` | AArch64 / ARM64 Windows ABI | PE32+ | 同上 | 未规划 | Tier 2（1.x） |
 | `wasm32-unknown` | WASM | `.wasm` | 无 OS | 1.x | Tier 3 |
@@ -58,7 +58,7 @@
 - `extern "C"` FFI（按目标 C ABI 编译调用点/回调）；
 - 进程入口（PE 入口由 Windows 加载器以无参方式调用，H 入口 stub 负责获取命令行并调用 `h_main`，随后 `ExitProcess`）。
 
-理由：最大化复用已有两后端代码生成与 110+ x64 测试；Win64 差异集中在少量 thunk/运行时函数，可用反汇编与真机测试覆盖。代价：Windows 上每次 H→OS 调用多一次薄跳转（与运行时的系统调用成本相比可忽略）。备选方案（全后端切换 Win64 ABI）会让 H↔H 调用、闭包环境寄存器、现有测试期望全部变化，成本更高，不推荐。
+理由：最大化复用已有两后端代码生成与 123+ x64 测试；Win64 差异集中在少量 thunk/运行时函数，可用反汇编与真机测试覆盖。代价：Windows 上每次 H→OS 调用多一次薄跳转（与运行时的系统调用成本相比可忽略）。备选方案（全后端切换 Win64 ABI）会让 H↔H 调用、闭包环境寄存器、现有测试期望全部变化，成本更高，不推荐。
 
 ### 4.2 Win64 C ABI 要点（供 thunk/FFI/运行时使用）
 
@@ -338,7 +338,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 | 环境 | 能力 | 套件 | 触发 |
 |---|---|---|---|
 | Linux ARM64 开发机（真实硬件） | 完整语言/运行时/工具链/性能 | `make test`（340）、`native_diff`（215）、stability、ASan/UBSan、fuzz、bench | 每次提交/本地 |
-| Linux x86-64（qemu，本地） | x64 后端语义 | `tests/x64/run_x64_tests.py`（110+）、跨目标审计、数学差分、large-frame | 每次提交/本地 |
+| Linux x86-64（qemu，本地） | x64 后端语义 | `tests/x64/run_x64_tests.py`（123+）、跨目标审计、数学差分、large-frame | 每次提交/本地 |
 | Linux x86-64（真实主机，SSH/直连） | x64 真机 ABI/运行时 | 远程套件（R1/R2）、跨目标审计、性能 | 发布前/定时 |
 | Windows x86-64（真实主机，SSH） | Win64 ABI/PE64/kernel32/Winsock/线程/FFI | R1–R4 远程套件、PE 结构、平台差异覆盖 | 发布前/定时/CI |
 | 无头图形/游戏（本地与远程 SSH，三平台） | 2D 画布/输入/PNG/BMP/WAV/像素 golden | `tests/games`（无头帧/像素哈希/资源边界）、远程套件 | 每次提交（本地）/发布前（远程） |
