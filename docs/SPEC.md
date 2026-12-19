@@ -99,6 +99,7 @@ type := '(' [type (',' type)*] ')' '->' type
 | `Box<T>` | 内建堆装箱：单个 8 字节堆单元，持有 `T` 负载；用于递归类型与显式堆间接（值语义，复制时深克隆） |
 | `dyn Trait` | trait 对象：堆单元持有 vtable 指针与负载，支持动态分派；见 §7.1 |
 | `Map<K, V>` | 哈希表；`K` 应为可哈希类型（`Int`/`Float`/`Bool`/`String`） |
+| `Set<T>` | 插入顺序确定的去重集合（内建；堆句柄；`T` 必须可结构相等且可深克隆；构造 `Set { ... }` / `Set::new()`；见 §8“Set<T>”） |
 | `Option<T>` | 内建泛型枚举，`Some(T)` / `None` |
 | `Result<T, E>` | 内建泛型枚举，`Ok(T)` / `Err(E)` |
 | `Json` | 内建 JSON 值类型（null/bool/int/float/string/array/object） |
@@ -124,9 +125,10 @@ type := '(' [type (',' type)*] ')' '->' type
 - 没有隐式数值转换；`Int` 和 `Float` 不互通。
 - 没有 `null`。
 - `Never` 可以赋给任意类型（在 `return`、分支、`panic` 等上下文）；`panic()`、`exit()`、不返回的函数具有 `Never`。
-- 递归值类型（结构体/枚举通过字段/枚举负载按值直接或间接包含自身，包括经由 `Array`/`Map`/`Option`/`Result`/内建 `IterPair`/`Indexed` 等不带 Box 的容器以及类型别名）不支持，报错 `recursive value type is not supported (break the cycle with Box<T>)`。只有通过堆间接——`Box<T>`、`Iterator<T>`、`Channel<T>`、同步原语（`Mutex<T>`/`RwLock<T>`/守卫等）或 `Atomic*` 共享句柄——才能形成递归类型（`Iterator<T>` 是不透明的堆状态机指针，其布局不包含 `T`，因此 `struct Node { v: Int, it: Iterator<Node> }` 合法；`struct Node { next: Mutex<Option<Node>> }` 同样合法），例如 `struct Node { value: Int, next: Option<Box<Node>> }`：`Box<T>` 的负载在每个单元中固定占 8 字节槽（聚合类型按值槽存堆指针），类型布局始终有限。`Atomic*` 是固定宽度句柄、不参与按值包含（且不是泛型，不能写成 `Atomic<Node>`）。`Box<Never>` 非法（`Never` 仅允许作为返回类型）。
+- 递归值类型（结构体/枚举通过字段/枚举负载按值直接或间接包含自身，包括经由 `Array`/`Map`/`Set`/`Option`/`Result`/内建 `IterPair`/`Indexed` 等不带 Box 的容器以及类型别名）不支持，报错 `recursive value type is not supported (break the cycle with Box<T>)`。只有通过堆间接——`Box<T>`、`Iterator<T>`、`Channel<T>`、同步原语（`Mutex<T>`/`RwLock<T>`/守卫等）或 `Atomic*` 共享句柄——才能形成递归类型（`Iterator<T>` 是不透明的堆状态机指针，其布局不包含 `T`，因此 `struct Node { v: Int, it: Iterator<Node> }` 合法；`struct Node { next: Mutex<Option<Node>> }` 同样合法），例如 `struct Node { value: Int, next: Option<Box<Node>> }`：`Box<T>` 的负载在每个单元中固定占 8 字节槽（聚合类型按值槽存堆指针），类型布局始终有限。`Atomic*` 是固定宽度句柄、不参与按值包含（且不是泛型，不能写成 `Atomic<Node>`）。`Box<Never>` 非法（`Never` 仅允许作为返回类型）。
 - 兼容性：如果程序自己声明了名为 `Box` 的结构体、枚举或类型别名（例如旧代码中的 `struct Box<T> { value: T }`），该声明会在整个程序中遮蔽内建 `Box<T>`（`Box::new`、`Box<T>` 等都解析到用户类型）；只有未声明同名类型时 `Box<T>` 才表示内建堆装箱类型。
 - `Map` 的键类型在类型检查阶段检查具体类型；泛型键（如 `Map<T, Int>`）在实例化时必须支持相等比较，否则类型检查报错（Map 按结构相等线性扫描，不要求哈希）。
+- `Set<T>` 的元素类型在类型检查阶段检查：支持 `Int`/`Float`/`Bool`/`String`/`Unit`/`Json`/裸指针/`dyn Trait`，以及由支持类型组成的 `Array`/`Box`/`Map`/`Set`/结构体/枚举（`Option`/`Result` 递归检查）；函数、`Iterator`、`Channel`、`JoinHandle`、同步原语、原子类型/`Ordering`、`Range`、`Never` 等被拒绝，报 `Set element type must be equality-comparable and cloneable (got ...)`。`Set` 是保留的内建类型名（不能声明同名用户类型）。`Set<T>` 仅在 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 目标在生成代码前整体拒绝（见 §8“Set<T>”）。
 - 同步原语句柄 `Mutex<T>`/`MutexGuard<T>`/`RwLock<T>`/`RwReadGuard<T>`/`RwWriteGuard<T>`/`Condvar`/`Once` 是共享堆句柄（与 `Channel`/`JoinHandle` 类似）：复制只复制指针，不深克隆锁/负载、也不会再次加锁；详见 §8“同步原语”。
 
 ---
@@ -383,13 +385,20 @@ match value {
     - `lo`/`hi` 必须是带可选负号的整数字面量（如 `-5..-1`、`-5..=9`）；标识符、字符串、布尔、Float 等简单边界记法会报 `range pattern bounds must be integer literals`（错误位置指向范围模式起始处）；无法解析为简单边界的写法（如括号/运算表达式）报语法错误。
     - 只允许匹配 `Int`；对 String/Bool/枚举等类型使用报 `range pattern cannot match value of type ...`。边界按有符号 64 位整数比较（`>= lo` 且 `< hi` / `<= hi`）。
     - 反向或空范围报 `range pattern has reversed or empty bounds`：`lo..=hi` 要求 `lo <= hi`，`lo..hi` 要求 `lo < hi`；`..hi` 在 `hi` 为 `Int` 最小值时也为空。开区间边界按完整 `Int` 域（`INT64_MIN..=INT64_MAX`）解释。
-    - 范围模式可出现在分支顶层、枚举负载、结构体字段、or-pattern 备选以及 `if let`/`while let`（脱糖后的 `match`）中；`..` 单独出现不是合法模式（只作为结构体模式的 rest 字段）。
+    - 范围模式可出现在分支顶层、枚举负载、结构体字段、or-pattern 备选以及 `if let`/`while let`（脱糖后的 `match`）中；`..` 单独出现不是合法模式（只作为结构体模式的 rest 字段或数组模式的 rest 元素）。
   - 结构体模式：`TypeName { x, y: pattern, .. }`。
     - `TypeName` 必须是结构体类型名，或解析到同一结构体的类型别名；scrutinee 不是结构体时报 `struct pattern cannot match value of type ...`，名字不匹配时报 `struct pattern 'B' does not match struct 'A'`。没有 `::` 限定的 `Name { ... }` 被解析为结构体模式。
     - 字段可写简写 `x`（绑定该字段，等价于 `x: x`）或 `x: pattern`（字段模式可任意嵌套：字面量、范围、or-pattern、枚举负载、嵌套结构体模式等）；字段书写顺序任意。
     - `..` 忽略其余字段，必须位于字段列表最后（允许其后有一个尾逗号）；如 `Point { x, .. }`、`Point { .. }`。未写 `..` 时必须列出全部字段，否则报 `missing field 'y' in struct pattern for 'Point' (add '..' to ignore the remaining fields)`；未知字段报 `struct 'Point' has no field 'z'`；重复字段报 `duplicate field 'x' in struct pattern for 'Point'`。
     - 字段模式按结构体声明顺序检查，绑定只读、作用域与普通模式相同；泛型结构体按实例化后的字段类型检查；空结构体写 `Empty {}`；带 `..` 的模式中未列出的字段等价于 `_`。
     - 结构体模式可嵌套在枚举负载、结构体字段、or-pattern 备选以及 `if let`/`while let` 中。
+  - 数组模式：`[p1, p2, ...]`，可选取 rest 元素 `..` / `..name`，例如 `[a, b]`、`[first, ..rest]`、`[..init, last]`、`[a, .., z]`、`[..]`。
+    - 语法：方括号内是以逗号分隔的元素模式（元素模式可为任意嵌套模式：字面量、范围、or-pattern、绑定、结构体模式、枚举模式、嵌套数组模式等）以及至多一个 rest 元素 `..` 或 `..name`；允许尾逗号。rest 元素可位于任意位置：`..` 之前是前缀模式、之后是后缀模式，分别匹配数组开头/结尾的固定长度元素，中间剩余切片由 rest 覆盖（`[first, ..rest]` 绑定除首元素外的尾部；`[..init, last]` 绑定除末元素外的头部；`[a, .., z]` 忽略中间元素）。`..name` 把中间切片绑定为新的 `Array<T>` 快照（元素深克隆），裸 `..` 忽略中间切片，`.._` 等价于裸 `..`。`[..]`（或 `[..rest]`）匹配任意长度数组，`[..]` 对所有 `Array<T>` 不可反驳。
+    - 解析：`..` 仅当后跟 `,`、`]` 或“标识符 + `,`/`]`”时作为 rest 解析（因此 `[..rest]`、`[..init, last]`、`[a, .., z]` 是 rest）；`..5`、`..=5`、`..hi`、`lo..hi` 仍按范围模式解析。`[..x]` 是 rest 绑定而 `[..5]` 是开区间范围模式。
+    - 类型检查：被匹配值必须是 `Array<T>`，否则报 `array pattern cannot match value of type ...`；每个元素模式按元素类型 `T` 检查（嵌套规则同普通模式），rest 绑定变量类型为 `Array<T>`。固定长度模式 `[p1, ..., pn]` 要求数组长度恰为 n；带 rest 的模式要求长度至少为前缀数 + 后缀数；`[..]` 不检查长度。
+    - 绑定：元素绑定/rest 绑定只读、作用域与普通模式相同，可在 guard 与分支体中使用；重名报 `duplicate pattern binding 'x'`（rest 绑定与元素绑定同名同样报错）；多个 rest 报 `an array pattern may contain at most one rest pattern '..'`。
+    - 值语义：模式匹配不消耗、不修改被匹配数组；元素绑定与 rest 绑定都是深克隆（绑定出的结构体/数组/枚举等聚合与源数组元素互不影响，反之亦然）。匹配按“长度检查 → 前缀元素 → 后缀元素 → rest 绑定”的顺序进行。
+    - 可用位置：`match`、`if let`/`while let`（解析期脱糖为 `match`）、guard（绑定在 guard 中可见）、结构体/枚举/`Option`/`Result` 负载、嵌套数组模式、泛型函数/结构体（实例化后按具体 `T` 检查）；or-pattern 备选同样可包含数组模式（但不允许其中出现绑定，规则同其它 or-pattern）。
   - `Enum::Variant` 或 `Enum::Variant(p1, p2, ...)`，可嵌套；
   - or-pattern：`p1 | p2 | ...`，可用于分支顶层（`0 | 1 => ...`）和枚举参数内部（`Option::Some(0 | 1)`、`Pair::P(0 | 1, 2 | 3)`）；备选按从左到右尝试，第一个匹配的备选生效。
   - 同一套模式语法也用于 `if let` 与 `while let`（见 5.2、5.3）；它们没有 guard，且隐式带一个 `_` 通配分支（`else`/`break`）。
@@ -399,13 +408,21 @@ match value {
   - 守卫只在 `pattern` 匹配成功后才求值；守卫为 `false` 时继续尝试后面的分支（不执行该分支 body，模式绑定不会泄漏到后续分支）；为 `true` 时才执行 body。守卫表达式可以产生副作用或 panic，且对一次成功的模式匹配只求值一次（or-pattern 的多个备选匹配成功后也只求值一次）。
   - 该分支模式绑定的变量在守卫和 body 中都可见；绑定只在当前分支作用域内有效，不会遮蔽后续分支或 `match` 之外的变量。
   - 守卫不影响穷尽性：带守卫的分支不计入穷尽性检查，未带守卫的分支仍必须覆盖所有情况。例如 `match x { _ if true => 1 }` 报 non-exhaustive；`match b { true if c => 1, false => 2 }`（`b: Bool`）也报 non-exhaustive，因为 `true` 分支带守卫。
-- 穷尽性由模式矩阵算法检查（`sema.cpp` 的 `patternsCover`），并对范围模式与结构体模式做了扩展：
+- 穷尽性由模式矩阵算法检查（`sema.cpp` 的 `patternsCover`），并对范围模式、结构体模式与数组模式做了扩展：
   - 通配符/绑定覆盖剩余情况；or-pattern 展开为多个备选参与检查（例如 Bool 上 `true | false` 穷尽，`Option<Bool>` 上 `Option::Some(true | false)` + `Option::None` 穷尽；嵌套在枚举参数中的 or-pattern 同样参与）。
   - `Int` 列按有符号 64 位域做精确区间划分：字面量视为单点，`lo..hi` 为 `[lo, hi-1]`、`lo..=hi` 为 `[lo, hi]`、`..hi` 为 `< hi`、`..=hi` 为 `<= hi`、`lo..` 为 `>= lo`。仅当每个取值都被未带守卫的分支覆盖（存在后续结构体/枚举字段时，要求该取值下剩余列也被覆盖）才通过。因此 `..0 => ..., 0.. => ...`、`..=9 => ..., 10.. => ...`、`0..=9 => ..., 10..=19 => ..., _ => ...` 都穷尽（前两者不需要 `_`）；`0..=9 => ...` 或 `0..=9 => ..., 10..=19 => ...` 单独出现报 non-exhaustive（负数以及 `>= 20` 未覆盖）；`..=9223372036854775807 => ...` 覆盖整个 `Int` 域，因而无需 `_`。
   - 结构体列按乘积类型展开为每个字段一列（声明顺序；由 `..` 省略的字段是通配符）：所有字段都不可反驳的结构体模式（如 `Point { x, y }`、`Point { x, y: _ }`、`Point { .. }`）等价于通配符；含可反驳字段的结构体模式必须与其他分支/通配符一起覆盖所有情况。例如 `Point { x: 0, y } => ..., Point { x: _, y } => ...` 穷尽；只用 `Point { x: 0, y } => ...` 报 non-exhaustive；嵌套结构体/枚举字段、结构体中的范围字段与 or-pattern 同样按列展开（如 `Point { x: 1.., y: 1.. }`、`Point { x: ..0, y: 0 }` 等 9 个分支覆盖 `{x<0,x=0,x>0} × {y<0,y=0,y>0}` 时无需通配符）。
+  - 数组列按长度与元素模式检查：固定长度模式只覆盖该长度；rest 模式 `[pre, .., suf]` 覆盖所有长度 `>= pre+suf`，并对前缀/后缀位置施加元素约束（中间元素无约束）。算法对每个有限长度 `L < tailStart` 展开为 L 个元素列递归检查；`tailStart` 之后的全部长度合并为“前 K 列 + 后 M 列”（K/M 为最大前缀/后缀数；足够长时中间无约束列不影响覆盖）。数组列位于结构体/枚举展开后的多列矩阵中时，剩余列仍按矩阵规则一并检查。因此：
+    - `[a, ..rest]` 单独出现**不**穷尽（长度 0 未覆盖）；固定长度/rest 模式未能覆盖所有长度时必须加 `_` 或 `[..]`。`[] => ..., [a, ..rest] => ...` 对任意 `Array<T>` 穷尽（长度 0 与长度 >=1 分别覆盖）。
+    - `[] => 0, [true, ..rest] => ..., [false, ..rest] => ...` 对 `Array<Bool>` 穷尽（长度 0；长度 >=1 的首元素 true/false 覆盖，rest 元素任意）。
+    - `[] => ..., [_] => ..., [true, true] => ..., [true, false] => ..., [false, true] => ..., [false, false] => ..., [_, _, _] => ..., [_, _, _, ..] => ...` 对 `Array<Bool>` 穷尽（长度 0/1/3 固定；长度 2 的 4 种 Bool 组合；长度 >=4 的 rest）。
+    - `[0, ..]`、`[1..=9, ..]`、`[_, ..]`、`[]` 对 `Array<Int>` 穷尽。
+    - `[..]` 与 `[..name]`（无元素模式的 rest 数组模式）是数组上的不可反驳模式，等价于通配符（`[..name]` 同时绑定整个数组的快照）。
+    - 为控制矩阵规模，有限长度最多展开 512 个（超过时保守地报 non-exhaustive，不会误报穷尽）；矩阵/区间/长度展开受有界预算保护，超限报 `match patterns are too complex to check exhaustiveness`。
+  - 数组匹配的 non-exhaustive 诊断保留 `non-exhaustive match; add a wildcard '_' arm or cover every case` 前缀，并追加 `(array patterns require a '_' catch-all arm unless every length and element is covered)`。
   - 带守卫的分支不计入穷尽性（规则与之前一致）：例如 `..=9 if cond => ..., 10.. => ...` 仍报 non-exhaustive。
   - 枚举负载中嵌套结构体/范围模式在对应变体分支展开后按上述规则继续检查（如 `Option::Some(..0)`、`Option::Some(0..=9)`、`Option::Some(10..)`、`Option::None` 穷尽）。矩阵/区间划分受有界预算保护，超限报 `match patterns are too complex to check exhaustiveness`。
-- 不可达分支诊断：不带守卫的通配符/绑定（包括由通配符/绑定组成的 or-pattern，如 `_ | 1`）以及所有字段都不可反驳的结构体模式（如 `Point { x, y }`、`Point { x, y: _ }`、`Point { .. }`，以及包含它们的 or-pattern）之后的分支不可达，报错；带守卫的通配符/结构体模式分支（`_ if c`、`Point { .. } if c`）不会使后续分支不可达，因为守卫可能为 `false`。范围模式即使覆盖整个 `Int` 域（如 `..=9223372036854775807`）当前也不作为 catch-all 触发后续分支的不可达诊断（保守，不影响穷尽性）。当前仍不检查重复字面量、重复/重叠范围或重复结构体模式造成的不可达（例如 `0..=9 => ..., 5..=15 => ..., _ => ...` 可通过，按分支顺序优先匹配）。
+- 不可达分支诊断：不带守卫的通配符/绑定（包括由通配符/绑定组成的 or-pattern，如 `_ | 1`）以及所有字段都不可反驳的结构体模式（如 `Point { x, y }`、`Point { x, y: _ }`、`Point { .. }`，以及包含它们的 or-pattern）、无元素模式的 rest 数组模式（`[..]`、`[..name]`，以及包含它们的 or-pattern）之后的分支不可达，报错；带守卫的通配符/结构体模式/数组模式分支（`_ if c`、`Point { .. } if c`、`[..] if c`）不会使后续分支不可达，因为守卫可能为 `false`。固定长度数组模式或带元素约束的 rest 数组模式（如 `[a]`、`[a, ..rest]`）不是 catch-all，不会触发后续分支的不可达诊断。范围模式即使覆盖整个 `Int` 域（如 `..=9223372036854775807`）当前也不作为 catch-all 触发后续分支的不可达诊断（保守，不影响穷尽性）。当前仍不检查重复字面量、重复/重叠范围或重复结构体模式造成的不可达（例如 `0..=9 => ..., 5..=15 => ..., _ => ...` 可通过，按分支顺序优先匹配）。
 - `match` 是表达式；分支体是表达式，可以是块。
 
 ### 5.5 lambda
@@ -722,6 +739,7 @@ H 的迭代器是**内建惰性状态机**：`Iterator<T>` 值是一个 8 字节
 - `String.iter() -> Iterator<String>`（`into_iter()` 同义）：按 UTF-8 字节迭代，每项是新分配的单字节 `String`（与 `for c in string` 一致）。
 - `(a..b).iter()` / `(a..=b).iter()`（`into_iter()` 同义）：惰性整数范围迭代器，含/不含右端点与 `for i in a..b` 一致；range 表达式本身仍不是一等值（只能直接用于 `for` 或紧跟 `.iter()`/`.into_iter()`），不能保存到变量。
 - `Map<K, V>.iter() -> Iterator<IterPair<K, V>>`（`into_iter()` 同义）：按未指定顺序产出键值对 `{ first: K, second: V }`；`Map.keys_iter() -> Iterator<K>`、`Map.values_iter() -> Iterator<V>` 分别只产出键/值。Map 迭代器在创建时通过 `keys()`/`values()` 的等价路径复制键值（快照），之后修改 Map 不影响已创建的迭代器。
+- `Set<T>.iter() -> Iterator<T>`（`into_iter()` 同义）：按**插入顺序**产出集合元素；迭代器在创建时通过 `values()` 的等价路径深克隆元素（快照），之后修改 Set 不影响已创建的迭代器。
 - `it.into_iter()`（`it: Iterator<T>`）：返回 `it` 的快照副本（值语义复制；原始迭代器状态不变）。
 
 **惰性适配器**（均返回新的 `Iterator<...>`，不推进/不消耗接收者；接收者为位置时先深克隆快照，为临时值（调用/适配器结果）时移动）
@@ -782,7 +800,7 @@ fn main() {
 
 - 不支持用户自定义迭代器/`IntoIterator` trait 实现（关联类型与泛型 trait 方法已具备，但仍缺 mutating 接收者方法，无法安全表达 `next`，且 `for` 只识别内建 `Iterator<T>` 状态机）；`Iterator<T>` 只能是内建状态机。循环/迭代只覆盖内建源与适配器；用户结构体可作为元素类型、迭代器容器或闭包捕获。
 - 不支持 `DoubleEndedIterator`/惰性反向迭代：`rev()` 会先物化（要求有限迭代器）；`rev` 对无限或带副作用且被提前终止的链会先消费完。
-- 没有 `sum`/`min`/`max`/`flat_map`/`peekable`/`step_by`/`position`/`take_while`/`skip_while` 等其它适配器；`collect` 只收集为 `Array<T>`（不支持收集为 `Map`/`String` 等）。
+- 没有 `sum`/`min`/`max`/`flat_map`/`peekable`/`step_by`/`position`/`take_while`/`skip_while` 等其它适配器；`collect` 只收集为 `Array<T>`（不支持收集为 `Map`/`Set`/`String` 等）。
 - `Iterator<T>` 不实现 `==`/`!=`（不能比较）、不能 `str`/`println("{}")` 格式化、不能作为 `Map` 键、不能作为 `dyn Trait` 负载（不支持为用户类型以外实现 trait；内建 `Iterator` 不支持 trait 实现）。
 - 无法从外部构造 `Iterator<T>` 的值（没有构造器字面量），只能由内建源/适配器产生；`next()` 不能用于临时值（如 `[1, 2].iter().next()` 报可变位置错误，需要先绑定 `var`），与 `Array.pop()` 等 mutating 内建方法规则一致。
 - 迭代器状态机节点、`IterPair`/`Indexed` 值由 bump 分配器分配且不回收（同 `Box`/闭包）；每次深克隆复制状态与源数组。
@@ -849,6 +867,79 @@ impl<T: Show> Show for Box<T> {
 - `insert` 覆盖已有键；`remove` 返回被删除值的 `Option`。
 - `keys`/`values` 顺序未指定。
 - 索引 `m[k]` 读取不存在的键触发 panic；`m.get(k)` 安全返回 `Option`。
+
+### Set<T>
+
+`Set<T>` 是内建的**插入顺序确定的去重集合**：元素唯一、按插入顺序遍历，堆句柄（bump 分配，不回收），像 `Map`/`Array` 一样遵循 H 值语义（所有复制路径深克隆集合及其元素）。仅在 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 目标在生成代码前整体拒绝（见本节末）。
+
+**元素类型**
+
+- `T` 必须可结构相等且可深克隆：`Int`、`Float`、`Bool`、`String`、`Unit`、`Json`、裸指针 `*const T`/`*mut T`、`dyn Trait`，以及由这些类型组成的 `Array`/`Box`/`Map`/`Set`/结构体/枚举（`Option`/`Result` 的负载递归检查；泛型 `Set<T>` 中未约束的类型参数在泛型体内允许，实例化后按具体类型检查）。
+- 被拒绝的类型：函数类型、`Iterator<T>`、`Channel<T>`、`JoinHandle`、`Mutex`/`MutexGuard`/`RwLock`/`RwReadGuard`/`RwWriteGuard`/`Condvar`/`Once`、`Atomic*`/`Ordering`、`Range`、`Never`，以及字段/负载中包含这些类型的结构体/枚举；诊断统一为 `Set element type must be equality-comparable and cloneable (got <type>)`（嵌套结构体/枚举字段中的不支持元素在程序类型定义解析完成后同样递归拒绝）。
+- `Set` 是保留的内建类型名（与 `Map` 一样不能声明同名用户结构体/枚举/类型别名）。
+
+**构造**
+
+- 字面量：`Set {}`（空集，需要期望类型或类型标注，否则报 `cannot infer the type of an empty set; add a type annotation`）、`Set { 1, 2, 3 }`（元素类型由元素或期望类型推断；重复元素只保留第一次出现，插入顺序为源顺序中首次出现的顺序）。
+- `Set::new()`：空集，`T` 由期望类型推断（如 `let s: Set<Int> = Set::new()`、`fn f() -> Set<Int> { Set::new() }`）；无期望类型时报 `cannot infer the element type of Set::new(); add a type annotation (e.g. let s: Set<Int> = Set::new())`。也支持 turbofish `Set::new::<Int>()`。
+- `Set::new` 是静态构造器而非函数值：单独写 `Set::new` 报 `static method 'Set::new' must be called`。
+
+**方法**
+
+| 方法 | 结果 | 语义 |
+|---|---|---|
+| `insert(v)` | `Bool` | 新元素追加到末尾并返回 `true`；按元素相等已存在时不修改、返回 `false`。mutating 方法，接收者必须是可变位置（同 `Map.insert`；`let` 变量/参数/临时值报 `cannot mutate receiver of mutating method 'insert': ...`）。 |
+| `remove(v)` | `Bool` | 删除相等元素并返回 `true`，后续元素前移以保持插入顺序；不存在返回 `false`。mutating。 |
+| `contains(v)` | `Bool` | 按元素相等查找。 |
+| `len()` | `Int` | 元素个数。 |
+| `is_empty()` | `Bool` | 是否为空。 |
+| `clear()` | `Unit` | 清空（`len = 0`，保留内部缓冲）。mutating。 |
+| `values()` | `Array<T>` | 按插入顺序返回元素数组的深克隆快照。 |
+| `iter()` / `into_iter()` | `Iterator<T>` | 按插入顺序的快照迭代器（元素深克隆，可继续 `.map`/`.filter`/`.collect` 等适配器/消费操作；创建后修改原 Set 不影响迭代器）。 |
+
+- 内建 `len(set)` 函数同样返回元素个数。
+- 不直接支持 `for x in set`：`for` 的可迭代表达式只接受 `Array`/`String`/`Iterator`/range；请用 `set.values()` 或 `set.iter()`（`for v in s.values()`、`for v in s.iter()` 或 `while let Option::Some(v) = it.next()`）。
+
+**相等、顺序与格式化**
+
+- `==`/`!=`：集合语义的无序相等——两边长度相等，且一边的每个元素都能在另一边按结构相等找到；插入顺序不影响结果（`Set { 1, 2, 3 } == Set { 3, 2, 1, 1 }` 为 `true`）。`Set<T>` 与其它类型比较不是合法运算（报类型错误）。
+- 元素相等规则与 `Map` 键一致：`Float` 用 IEEE 比较（`+0.0 == -0.0`；`NaN != NaN`，因此 NaN 元素永远查不到/删不掉，重复插入 NaN 会追加新槽，`Set { nan } == Set { nan }` 为 `false`）；`String` 按内容；结构体/枚举/数组/Map/Set 递归结构相等；`dyn Trait` 使用 vtable 的 eq thunk（不可比较的具体负载在运行时报可控 panic，与普通 `dyn` 比较一致）。
+- 顺序确定：`insert` 追加到末尾，`remove` 保持其余元素相对顺序，`clear` 重置；`values()`/`iter()`/格式化都按该插入顺序产出。
+- 格式化：`str`/`println`/`format`/`eprintln`/动态 `{}` 输出 `Set([e1, e2, ...])`（空集为 `Set([])`；元素按各自类型格式化，如 `Set([Point { x: 1, y: 2 }])`）。元素类型不可格式化时（如裸指针）报 `value of type Set<...> cannot be formatted`（`isPrintableType` 递归检查元素类型）。
+
+**值语义与容器位置**
+
+- 所有复制路径都深克隆集合及其元素：`let`/`var` 初始化、赋值、函数/方法/闭包参数、返回、结构体/枚举字段、数组字面量元素、`Map` 字面量值/插入、`Option::Some`/`Result::Ok`/`Result::Err` 负载、`Box::new`/`Box.set`、闭包按值捕获、`const` 读取。`let b = a; b.insert(x)` 不影响 `a`；`insert(v)`/`Set { ... }` 对来自已有位置的元素深克隆（对临时值移动）；`values()`/`iter()` 返回独立快照。
+- `Set<T>` 可用于结构体/枚举字段、`Array<Set<T>>`、`Map<K, Set<T>>`、`Option<Set<T>>`、`Result<Set<T>, E>`、`Box<Set<T>>`、泛型参数/实参、类型别名、函数/方法/lambda 参数与返回值、`const` 初始化（`const DEFAULTS: Set<Int> = Set { 5, 6 }`；与其它 const 一样不能包含原子/同步类型）。嵌套 `Set<Set<T>>` 支持克隆、相等与格式化（`Set([Set([1, 2]), Set([3])])`）。
+- 递归值类型检查把 `Set<T>` 视为按值包含（与 `Map` 相同）：`struct Node { s: Set<Node> }` 报 `recursive value type is not supported (break the cycle with Box<T>)`；可用 `Box` 打破环。
+
+**限制（ARM64）**
+
+- 线性扫描（无哈希）：`insert`/`contains`/`remove` 为 O(n)；与 `Map` 一样以正确性优先。
+- 内存来自 bump allocator 且不回收：集合头 32 字节 + 元素数组（容量 4/8/16… 增长，旧缓冲不释放）；`remove`/`clear` 只调整长度。
+- 不提供集合代数运算（`union`/`intersection`/`difference`/`is_subset`/`from_iter`/`map`/`filter` 等），也不支持排序/有序比较（`<`/`>` 报错）；`Set<T>` 不能作为 `Map` 键（`Map` 键只接受 `Int`/`Float`/`Bool`/`String`，报 `map key type must be ...`）；不能用 `for x in set` 直接迭代；没有 `dyn Trait` 的内建 `impl`（用户不能为内建 `Set` 声明 `impl`）。
+- 泛型：`Set<T>` 在内建函数/方法/结构体/枚举/lambda 中随具体实例化单态化；泛型上下文中的 `Set<T>` 相等/格式化依赖实例化后的 `T`。
+
+**x86-64 / Windows**
+
+- `Set<T>` 仅在 ARM64 原生后端实现。x86-64 Linux 与 x86-64 Windows 目标在生成代码前整体拒绝：`x64 backend: Set<T> is not supported by the x64 backend yet`（Windows：`x64 backend: Set<T> is not supported by the x86_64-windows target yet`），不产生任何输出文件。检查覆盖类型声明（参数/返回/字段/枚举负载/常量/类型别名）、`Set { ... }` 字面量、`Set::new()`/`Set::new::<T>()` 以及函数体/测试块中的任何 `Set` 使用；`x64 backend: ...` 诊断被 x64 语料审计计为 unsupported。
+
+```hydrogen
+struct Point { x: Int, y: Int }
+
+fn main() {
+    var s = Set { 3, 1, 2, 1 }          // Set<Int>, 插入顺序 [3, 1, 2]
+    println("{}", s)                    // Set([3, 1, 2])
+    println("{} {}", s.insert(4), s.insert(1))  // true false
+    println("{} {} {}", s.contains(2), s.remove(3), s.remove(9))  // true true false
+    println("{}", s.values())           // [1, 2, 4]
+    let empty: Set<Int> = Set::new()
+    println("{} {}", empty.is_empty(), s == Set { 4, 2, 1 })  // true true
+    var pts: Set<Point> = Set::new()
+    pts.insert(Point { x: 1, y: 2 })
+    println("{} {}", pts.contains(Point { x: 1, y: 2 }), pts)  // true Set([Point { x: 1, y: 2 }])
+}
+```
 
 ### Option<T>
 
@@ -1025,14 +1116,14 @@ fn main() {
 
 ## 12. 运行时与平台
 
-- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端阶段三 e 完成（Map、IO/时间/进程/环境 + JSON、线程/JoinHandle/Channel/TLS/panic 传播/`test` 模式、TCP/DNS/IPv6 网络、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型、`dyn Trait` trait 对象、Int 范围/结构体模式、`Iterator<T>` 协议、trait 关联类型/泛型 trait 方法均已支持；FFI 用 `--include`/`--ffi-abi`/`--link` 与 SysV ABI 含栈参数，见 docs/X64_BACKEND.md §16–§21；标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Json、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；x64 语言面已无 `x64 backend:` 不支持项（`Array.sort` 与 ARM64 一致无用户比较器；语料 172/172 金标一致）；同步原语 Mutex/RwLock/Condvar/Once 在 ARM64 与 x86-64 Linux 已支持（docs/X64_BACKEND.md §22；Windows 明确不支持）；x64 运行验证在 ARM64+qemu 与 WSL2 真实内核完成、裸机 x86-64 待测）；x86-64 Windows 原生目标 W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据加固、共享 JSON 运行时；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 纯语言夹具通过；IO/线程/网络/FFI/test 模式等 W1–W5 待做，IO 类 builtin 明确报“planned for W1”；Box/dyn/范围/结构体模式代码生成已随共享 x64 后端加入）。
-- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式、`Box<T>` 递归类型、`dyn Trait` trait 对象、关联类型/泛型 trait 方法、迭代器协议与游戏无头/音频库；x86-64 Linux 阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法，经 `--target=x86_64-linux` 选择；x86-64 Windows W0：PE64 生成，经 `--target=x86_64-windows` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（ARM64 `/lib/ld-linux-aarch64.so.1`；x64 Linux `/lib64/ld-linux-x86-64.so.2` + C/C++ 库，eager binding）。
+- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端阶段三 e 完成（Map、IO/时间/进程/环境 + JSON、线程/JoinHandle/Channel/TLS/panic 传播/`test` 模式、TCP/DNS/IPv6 网络、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型、`dyn Trait` trait 对象、Int 范围/结构体模式、`Iterator<T>` 协议、trait 关联类型/泛型 trait 方法均已支持；FFI 用 `--include`/`--ffi-abi`/`--link` 与 SysV ABI 含栈参数，见 docs/X64_BACKEND.md §16–§21；标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Json、Float/聚合格式化、位精确数学、`const`、args、动态格式、eprintln、`if let`/`while let`；除 ARM64 独有的数组模式与 `Set<T>` 外，x64 语言面已无 `x64 backend:` 不支持项（`Array.sort` 与 ARM64 一致无用户比较器；新增的数组模式/Set 语料夹具计为 unsupported）；同步原语 Mutex/RwLock/Condvar/Once 在 ARM64 与 x86-64 Linux 已支持（docs/X64_BACKEND.md §22；Windows 明确不支持）；x64 运行验证在 ARM64+qemu 与 WSL2 真实内核完成、裸机 x86-64 待测）；x86-64 Windows 原生目标 W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据加固、共享 JSON 运行时；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 纯语言夹具通过；IO/线程/网络/FFI/test 模式等 W1–W5 待做，IO 类 builtin 明确报“planned for W1”；Box/dyn/范围/结构体模式代码生成已随共享 x64 后端加入）。
+- **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式、数组模式、`Set<T>` 集合、`Box<T>` 递归类型、`dyn Trait` trait 对象、关联类型/泛型 trait 方法、迭代器协议与游戏无头/音频库；x86-64 Linux 阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法，经 `--target=x86_64-linux` 选择；x86-64 Windows W0：PE64 生成，经 `--target=x86_64-windows` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern "C"` 声明的程序为动态链接 ELF（ARM64 `/lib/ld-linux-aarch64.so.1`；x64 Linux `/lib64/ld-linux-x86-64.so.2` + C/C++ 库，eager binding）。
 - 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0`（ARM64）/FS base（x64）线程身份、文件、时钟、execve、socket、DNS 等 Linux 系统调用；x64 FFI 用动态 ELF 的 PLT/GOT + FS 桥接 glibc TCB；Windows 目标仅 Win64 运行时子集）。覆盖完整核心语言（含 trait 默认方法、递归类型/`Box<T>`、`dyn Trait` trait 对象与 vtable 动态分派）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
 - 无后台线程（除非用户 `spawn`）、无 JIT、无 tracing GC；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
 - 系统编程切片（`unsafe` 块/函数、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、volatile 读写、原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering`、`fence`/`compiler_fence`）仅在 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 目标在编译前整体拒绝并给出清晰诊断（`x64 backend: unsafe blocks/functions, raw pointers, volatile access, layout queries, and repr attributes are not supported by the x64 backend yet` 与 `x64 backend: atomic types/memory ordering are not supported by the x64 backend yet`，Windows 为 `... are not supported by the x86_64-windows target yet`），不生成任何输出。LSP 为 `unsafe`/`as`/`mut`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`is_null`/`add`/`sub`/`offset`/`byte_add`/`byte_sub`/`read`/`write`/`read_volatile`/`write_volatile` 提供 hover 文本（`Atomic*`/`Ordering`/`fence` 的 hover 尚未添加，见 §14.5）。
-- 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。迭代器状态机节点（32–48 字节/个，外加深克隆的子节点/数组与 `IterPair`/`Indexed` 值）同样由 bump 分配器分配且不回收。Channel 支持无界与有界（容量 >0）；同步原语单元（Mutex 32 字节/RwLock 24 字节/Condvar、Once 16 字节）同样由 bump 分配且不回收；原子单元（每个 `Atomic*::new` 分配 8 字节，§14.5）同样由 bump 分配且不回收；当前无 select/取消/任务超时/条件变量定时等待/锁 poisoning；FFI 仅主线程。
+- 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。`Set<T>` 集合（集合头 32 字节 + 元素数组，容量按 4/8/16… 增长，`remove`/`clear` 只调整长度不释放旧缓冲）同样由 bump 分配器分配且不回收。迭代器状态机节点（32–48 字节/个，外加深克隆的子节点/数组与 `IterPair`/`Indexed` 值）同样由 bump 分配器分配且不回收。Channel 支持无界与有界（容量 >0）；同步原语单元（Mutex 32 字节/RwLock 24 字节/Condvar、Once 16 字节）同样由 bump 分配且不回收；原子单元（每个 `Atomic*::new` 分配 8 字节，§14.5）同样由 bump 分配且不回收；当前无 select/取消/任务超时/条件变量定时等待/锁 poisoning；FFI 仅主线程。
 - 未支持/限制：FFI 的上述边界（含 C ABI >8 参数）；TLS；协议/标准库高级能力见第 13 节。H 函数/方法/闭包参数数量本身不受 8 个限制（前 8 个走寄存器，超出经调用者栈传递）。
 - 实现限制（编译器稳定边界）：源码语法嵌套深度上限 256、语义递归深度上限 512、import 嵌套深度上限 256、泛型/helper 实例化总量上限 8192、实例化类型深度上限 32（递归多态递归在编译期报错）；超限给出带位置诊断而非崩溃。超长源码行与超长 token 的诊断消息做有界截断。
 
@@ -1040,12 +1131,12 @@ fn main() {
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、关联类型与泛型 trait 方法（ARM64 后端；`type Item;`/`type Item: Show;` 关联类型声明、impl `type Item = ...;` 绑定、`Self::Item`/`T::Item`/`<T as Trait>::Item`/嵌套投影、具体基类型归一化与统一、默认方法、方法级泛型参数与推断/单态化、dyn 对象安全诊断、LSP hover/definition 支持；x64 明确不支持诊断）、迭代器协议（ARM64 后端；`Iterator<T>` 内建惰性状态机、`Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()`、`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`/`rev` 适配器、`next`/`collect`/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth` 消费操作、`for x in it` 与快照值语义、`IterPair`/`Indexed` 内建结构体、LSP 方法 hover；x64 明确不支持诊断）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、x86-64 Linux 后端（阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF64、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法全部接入；语料 172/172 金标一致）、同步原语 Mutex/RwLock/Condvar/Once（ARM64/x64；futex/原子原语、guard 句柄、with、Condvar 等待/通知、Once 初始化；Windows 明确不支持、系统编程 L0 切片（ARM64：`unsafe` 块/`unsafe fn`、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、解引用/指针算术/空指针/整数↔指针转换、volatile 读写、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering` 常量与 `fence`/`compiler_fence`（load/store/swap/compare_exchange(-weak)/fetch_add/sub/and/or/xor；ARM64 无 LSE 的 LDR/LDAR/STLR/LDAXR/STLXR + DMB ISH 方案）；x64/Windows 明确不支持诊断；见 §14）与 x86-64 Windows W0（PE64 生成 + Win64 运行时 write/exit/alloc/entry + PE 元数据；共享 JSON 运行时与 Box/dyn/范围/结构体模式代码生成可用；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过；W1–W5 待做）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、数组模式（ARM64 后端；固定长度/rest/嵌套/guard/or-pattern/`if let`/`while let`/泛型；rest 绑定为 `Array<T>` 深克隆快照；参与模式矩阵长度+元素穷尽性检查；x64/Windows 明确不支持诊断）、`Set<T>` 集合（ARM64 后端；`Set { ... }`/`Set::new()`/`Set::new::<T>()`、`insert`/`remove`/`contains`/`len`/`is_empty`/`clear`/`values`/`iter`/`into_iter`、插入顺序确定、无序集合相等、`Set([...])` 格式化、深克隆值语义、泛型/结构体/枚举/数组/Map/Option 元素、`==`/`!=`、`len()` 与 `const` 支持；线性扫描、无哈希；x64/Windows 明确不支持诊断）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、关联类型与泛型 trait 方法（ARM64 后端；`type Item;`/`type Item: Show;` 关联类型声明、impl `type Item = ...;` 绑定、`Self::Item`/`T::Item`/`<T as Trait>::Item`/嵌套投影、具体基类型归一化与统一、默认方法、方法级泛型参数与推断/单态化、dyn 对象安全诊断、LSP hover/definition 支持；x64 明确不支持诊断）、迭代器协议（ARM64 后端；`Iterator<T>` 内建惰性状态机、`Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()`、`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`/`rev` 适配器、`next`/`collect`/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth` 消费操作、`for x in it` 与快照值语义、`IterPair`/`Indexed` 内建结构体、LSP 方法 hover；x64 明确不支持诊断）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、x86-64 Linux 后端（阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF64、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法全部接入；语料 172/172 金标一致）、同步原语 Mutex/RwLock/Condvar/Once（ARM64/x64；futex/原子原语、guard 句柄、with、Condvar 等待/通知、Once 初始化；Windows 明确不支持、系统编程 L0 切片（ARM64：`unsafe` 块/`unsafe fn`、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、解引用/指针算术/空指针/整数↔指针转换、volatile 读写、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering` 常量与 `fence`/`compiler_fence`（load/store/swap/compare_exchange(-weak)/fetch_add/sub/and/or/xor；ARM64 无 LSE 的 LDR/LDAR/STLR/LDAXR/STLXR + DMB ISH 方案）；x64/Windows 明确不支持诊断；见 §14）与 x86-64 Windows W0（PE64 生成 + Win64 运行时 write/exit/alloc/entry + PE 元数据；共享 JSON 运行时与 Box/dyn/范围/结构体模式代码生成可用；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过；W1–W5 待做）。仍需后续版本：
 
 - 类型系统/语言：泛型 trait 参数（`trait T<X>`）、关联类型默认值与 `where`/关联类型等式约束、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。系统编程 §4.1 后续：有符号原子 `AtomicI*`/`AtomicPtr`、`Atomic*` 的 `wait`/`wake`/`fetch_min`/`fetch_max`/`get_mut`/`into_inner`、静态/常量原子初始化、内联汇编、naked 函数、调用约定/extern 符号、`no_std` 风格 core、自定义分配器；原子/`Ordering`/`fence` 与 `unsafe`/裸指针/volatile/布局/`repr` 的 x64 与 Windows 实现（当前仅 ARM64）。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。同步原语后续：锁 poisoning、条件变量定时等待、锁公平性/写者优先、`RwLock` 升级/降级、`Mutex` 可重入或编译期借用检查（RAII 守卫）、x86-64/Windows 实现；当前无 Drop，守卫需显式 `unlock()` 或 `Mutex.with`。
 - 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
-- 平台：x86-64 Linux 原生后端语言面已完成（166/166 语料匹配）；待真实 x86-64 裸机验证记录（WSL2 已验）；x86-64 Windows 补齐 W1–W5（IO/线程/网络/FFI/test 模式/Winsock/User32+GDI32+WinMM 图形音频，真实 Windows 上 W0 已验）。
+- 平台：x86-64 Linux 原生后端语言面已完成（166/166 语料匹配；新增的 ARM64 独有数组模式与 `Set<T>` 夹具在 x64 上明确报 unsupported，不生成输出）；待真实 x86-64 裸机验证记录（WSL2 已验）；x86-64 Windows 补齐 W1–W5（IO/线程/网络/FFI/test 模式/Winsock/User32+GDI32+WinMM 图形音频，真实 Windows 上 W0 已验）。
 - 自举。
 
 ---

@@ -87,6 +87,7 @@ struct Pattern {
         Or,
         IntRange,
         Struct,
+        Array,
     };
     Kind kind = Kind::Wildcard;
     SourceLoc loc;
@@ -124,6 +125,20 @@ struct Pattern {
     // the names (unknown/duplicate/missing) and fills `args` above.
     std::vector<std::pair<std::string, PatternPtr>> struct_fields;
     bool has_rest = false;
+
+    // Array pattern (`[p1, p2, ..rest]`): `args` holds the element patterns
+    // (prefix followed by suffix, excluding the rest element). `has_rest` is
+    // also used here: the optional `..` may appear at any position;
+    // `rest_pos` is the number of element patterns before it (so prefix =
+    // rest_pos, suffix = args.size() - rest_pos). `rest_has_binding` is true
+    // for `..name` (rest_name holds the name; "_" means ignore) and false for
+    // a bare `..`. For non-rest array patterns rest_pos stays -1.
+    int rest_pos = -1;
+    bool rest_has_binding = false;
+    std::string rest_name;
+    // Set when the parser saw more than one `..` in an array pattern; Sema
+    // reports the diagnostic so the source still parses (formatter/LSP).
+    bool rest_duplicate = false;
 
     // Filled by semantic analysis.
     EnumDecl* enum_def = nullptr;
@@ -185,6 +200,7 @@ struct Expr {
         Index,
         ArrayLit,
         MapLit,
+        SetLit,
         Block,
         If,
         Lambda,

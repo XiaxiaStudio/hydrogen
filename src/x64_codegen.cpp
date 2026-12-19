@@ -1338,6 +1338,12 @@ struct X64Codegen::Impl {
             case Expr::Kind::MapLit:
                 evalMapLit(e);
                 return;
+            case Expr::Kind::SetLit:
+                unsupported(e->loc, std::string("Set<T> is not supported by the ") +
+                                         (target_ == X64Target::Windows
+                                              ? "x86_64-windows target"
+                                              : "x64 backend") +
+                                         " yet");
             case Expr::Kind::StructInit:
                 evalStructInit(e);
                 return;
@@ -2541,6 +2547,12 @@ struct X64Codegen::Impl {
                 }
                 return;
             }
+            case Pattern::Kind::Array:
+                unsupported(p->loc, std::string("array patterns are not supported by the ") +
+                                         (target_ == X64Target::Windows
+                                              ? "x86_64-windows target"
+                                              : "x64 backend") +
+                                         " yet");
         }
         unsupported(p->loc, "this pattern kind is not supported by the x64 backend yet");
     }
@@ -9354,7 +9366,14 @@ struct X64Codegen::Impl {
     bool exprMentionsSystems(const ExprPtr& e, int depth = 0) const {
         if (!e || depth > 256) return false;
         if (e->kind == Expr::Kind::Cast || e->is_unsafe) return true;
-        if (!e->call_type_args.empty()) return true;
+        if (!e->call_type_args.empty()) {
+            // Explicit type arguments are only used by the layout builtins
+            // (systems slice) and by Set::new::<T>() (rejected separately as
+            // an unsupported collection), so do not misclassify the latter.
+            bool isSetNew = e->kind == Expr::Kind::Call && e->a &&
+                            e->a->kind == Expr::Kind::Ident && e->a->str_value == "Set::new";
+            if (!isSetNew) return true;
+        }
         if (e->type && typeMentionsSystems(e->type)) return true;
         if (e->kind == Expr::Kind::Call && e->a && e->a->kind == Expr::Kind::Ident) {
             const std::string& n = e->a->str_value;
@@ -9404,6 +9423,208 @@ struct X64Codegen::Impl {
             if (blockMentionsSystems(s->block, depth + 1)) return true;
         }
         return exprMentionsSystems(b->tail, depth + 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Array patterns and the builtin `Set<T>` collection are ARM64-only
+    // (like the atomics/systems slices). Scan the resolved program up front
+    // so any use -- including unreachable declarations -- rejects the whole
+    // program with one clear diagnostic before code emission. Kept
+    // self-contained so it can be dropped once x64 implements the features.
+    // ------------------------------------------------------------------
+    bool typeMentionsSet(const TypePtr& tIn, int depth = 0) const {
+        if (depth > 128) return false;
+        TypePtr t = pruneType(tIn);
+        if (!t) return false;
+        if (t->kind == TypeKind::Set) return true;
+        for (auto& a : t->args) {
+            if (typeMentionsSet(a, depth + 1)) return true;
+        }
+        if (t->kind == TypeKind::Function && typeMentionsSet(t->ret, depth + 1)) {
+            return true;
+        }
+        return false;
+    }
+
+    bool patternMentionsArray(const PatternPtr& p, int depth = 0) const {
+        if (!p || depth > 128) return false;
+        if (p->kind == Pattern::Kind::Array) return true;
+        for (auto& a : p->args) {
+            if (patternMentionsArray(a, depth + 1)) return true;
+        }
+        for (auto& f : p->struct_fields) {
+            if (patternMentionsArray(f.second, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    bool exprMentionsArrayPatterns(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 256) return false;
+        for (auto& arm : e->arms) {
+            if (patternMentionsArray(arm.pattern, 0)) return true;
+            if (exprMentionsArrayPatterns(arm.guard, depth + 1) ||
+                exprMentionsArrayPatterns(arm.body, depth + 1)) {
+                return true;
+            }
+        }
+        if (exprMentionsArrayPatterns(e->a, depth + 1) ||
+            exprMentionsArrayPatterns(e->b, depth + 1) ||
+            exprMentionsArrayPatterns(e->c, depth + 1)) {
+            return true;
+        }
+        for (auto& a : e->args) {
+            if (exprMentionsArrayPatterns(a, depth + 1)) return true;
+        }
+        for (auto& kv : e->pairs) {
+            if (exprMentionsArrayPatterns(kv.first, depth + 1) ||
+                exprMentionsArrayPatterns(kv.second, depth + 1)) {
+                return true;
+            }
+        }
+        for (auto& f : e->fields) {
+            if (exprMentionsArrayPatterns(f.second, depth + 1)) return true;
+        }
+        if (blockMentionsArrayPatterns(e->block, depth + 1)) return true;
+        return exprMentionsArrayPatterns(e->lambda_body, depth + 1);
+    }
+
+    bool stmtMentionsArrayPatterns(const StmtPtr& s, int depth) const {
+        if (!s || depth > 256) return false;
+        if (exprMentionsArrayPatterns(s->expr, depth + 1) ||
+            exprMentionsArrayPatterns(s->target, depth + 1) ||
+            exprMentionsArrayPatterns(s->value, depth + 1) ||
+            exprMentionsArrayPatterns(s->iter_expr, depth + 1)) {
+            return true;
+        }
+        return blockMentionsArrayPatterns(s->block, depth + 1);
+    }
+
+    bool blockMentionsArrayPatterns(const BlockPtr& b, int depth = 0) const {
+        if (!b || depth > 256) return false;
+        for (auto& s : b->stmts) {
+            if (stmtMentionsArrayPatterns(s, depth)) return true;
+        }
+        return exprMentionsArrayPatterns(b->tail, depth + 1);
+    }
+
+    bool exprMentionsSet(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 256) return false;
+        if (typeMentionsSet(e->type)) return true;
+        if (e->kind == Expr::Kind::SetLit) return true;
+        if (e->kind == Expr::Kind::Call && e->a && e->a->kind == Expr::Kind::Ident &&
+            e->a->ref_kind == RefKind::BuiltinFunc && e->a->ref_name == "Set::new") {
+            return true;
+        }
+        if (exprMentionsSet(e->a, depth + 1) || exprMentionsSet(e->b, depth + 1) ||
+            exprMentionsSet(e->c, depth + 1)) {
+            return true;
+        }
+        for (auto& a : e->args) {
+            if (exprMentionsSet(a, depth + 1)) return true;
+        }
+        for (auto& kv : e->pairs) {
+            if (exprMentionsSet(kv.first, depth + 1) ||
+                exprMentionsSet(kv.second, depth + 1)) {
+                return true;
+            }
+        }
+        for (auto& f : e->fields) {
+            if (exprMentionsSet(f.second, depth + 1)) return true;
+        }
+        for (auto& arm : e->arms) {
+            if (exprMentionsSet(arm.guard, depth + 1) ||
+                exprMentionsSet(arm.body, depth + 1)) {
+                return true;
+            }
+        }
+        if (blockMentionsSet(e->block, depth + 1)) return true;
+        return exprMentionsSet(e->lambda_body, depth + 1);
+    }
+
+    bool stmtMentionsSet(const StmtPtr& s, int depth) const {
+        if (!s || depth > 256) return false;
+        if ((s->resolved_type && typeMentionsSet(s->resolved_type)) ||
+            (s->iter_type && typeMentionsSet(s->iter_type))) {
+            return true;
+        }
+        if (exprMentionsSet(s->expr, depth + 1) || exprMentionsSet(s->target, depth + 1) ||
+            exprMentionsSet(s->value, depth + 1) || exprMentionsSet(s->iter_expr, depth + 1)) {
+            return true;
+        }
+        return blockMentionsSet(s->block, depth + 1);
+    }
+
+    bool blockMentionsSet(const BlockPtr& b, int depth = 0) const {
+        if (!b || depth > 256) return false;
+        for (auto& s : b->stmts) {
+            if (stmtMentionsSet(s, depth)) return true;
+        }
+        return exprMentionsSet(b->tail, depth + 1);
+    }
+
+    void rejectArrayPatternsAndSet() const {
+        const std::string target = target_ == X64Target::Windows ? "x86_64-windows target"
+                                                                 : "x64 backend";
+        const std::string arrayMsg = "array patterns are not supported by the " + target + " yet";
+        const std::string setMsg = "Set<T> is not supported by the " + target + " yet";
+        // 1) Array patterns anywhere in executable bodies / test blocks / const
+        //    initializers.
+        auto checkFnArray = [&](FnDecl* fp) {
+            if (!fp) return;
+            if (blockMentionsArrayPatterns(fp->body, 0)) unsupported(fp->loc, arrayMsg);
+        };
+        for (auto& tp : prog_.traits) {
+            for (auto& mp : tp->methods) checkFnArray(mp.get());
+        }
+        for (auto& ip : prog_.impls) {
+            for (auto& mp : ip->methods) checkFnArray(mp.get());
+        }
+        for (auto& cp : prog_.consts) {
+            if (exprMentionsArrayPatterns(cp->value, 0)) unsupported(cp->loc, arrayMsg);
+        }
+        for (auto& tp : prog_.tests) {
+            if (blockMentionsArrayPatterns(tp->body, 0)) unsupported(tp->loc, arrayMsg);
+        }
+        for (FnDecl* fn : sem_.top_functions) checkFnArray(fn);
+        // 2) Set<T> in declared types, expressions, literals or constructors.
+        auto checkFnSet = [&](FnDecl* fp) {
+            if (!fp) return;
+            for (auto& pt : fp->resolved_params) {
+                if (typeMentionsSet(pt)) unsupported(fp->loc, setMsg);
+            }
+            if (typeMentionsSet(fp->resolved_ret)) unsupported(fp->loc, setMsg);
+            if (blockMentionsSet(fp->body, 0)) unsupported(fp->loc, setMsg);
+        };
+        for (auto& sp : prog_.structs) {
+            for (auto& ft : sp->resolved_field_types) {
+                if (typeMentionsSet(ft)) unsupported(sp->loc, setMsg);
+            }
+        }
+        for (auto& ep : prog_.enums) {
+            for (auto& v : ep->variants) {
+                for (auto& pt : v.resolved_types) {
+                    if (typeMentionsSet(pt)) unsupported(ep->loc, setMsg);
+                }
+            }
+        }
+        for (auto& tp : prog_.traits) {
+            for (auto& mp : tp->methods) checkFnSet(mp.get());
+        }
+        for (auto& ip : prog_.impls) {
+            for (auto& mp : ip->methods) checkFnSet(mp.get());
+        }
+        for (auto& cp : prog_.consts) {
+            if (typeMentionsSet(cp->resolved_type) || exprMentionsSet(cp->value, 0)) {
+                unsupported(cp->loc, setMsg);
+            }
+        }
+        for (auto& ap : prog_.aliases) {
+            if (typeMentionsSet(ap->resolved_type)) unsupported(ap->loc, setMsg);
+        }
+        for (auto& tp : prog_.tests) {
+            if (blockMentionsSet(tp->body, 0)) unsupported(tp->loc, setMsg);
+        }
+        for (FnDecl* fn : sem_.top_functions) checkFnSet(fn);
     }
 
     void rejectSystemsConstructs() const {
@@ -9599,6 +9820,7 @@ struct X64Codegen::Impl {
         const bool windows = target_ == X64Target::Windows;
         rejectAtomicConstructs();
         rejectSystemsConstructs();
+        rejectArrayPatternsAndSet();
         if (testMode && windows) {
             unsupported(SourceLoc{}, "test mode is not supported by the x86_64-windows target yet");
         }

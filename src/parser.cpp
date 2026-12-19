@@ -1258,6 +1258,18 @@ ExprPtr Parser::parsePrimary() {
                     expect(TokKind::RBrace, "'}' after map literal");
                     return e;
                 }
+                if (path == "Set") {
+                    const Token& open = advance();
+                    auto e = newExpr(Expr::Kind::SetLit, open.loc);
+                    ++expr_nesting_;
+                    while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
+                        e->args.push_back(parseExprAllowStruct());
+                        if (!match(TokKind::Comma)) break;
+                    }
+                    --expr_nesting_;
+                    expect(TokKind::RBrace, "'}' after set literal");
+                    return e;
+                }
                 const Token& open = advance();
                 auto e = newExpr(Expr::Kind::StructInit, open.loc);
                 e->op = path;
@@ -1491,6 +1503,58 @@ PatternPtr Parser::parsePatternAtom() {
     const Token& tok = peek();
     auto p = std::make_shared<Pattern>();
     p->loc = tok.loc;
+    // Array pattern `[p1, p2, ..rest]` / `[p1, .., pn]` / `[..]`. The optional
+    // rest element `..` may appear at most once and anywhere in the list;
+    // `..name` binds the remaining slice as an Array snapshot, a bare `..`
+    // ignores it. `..hi` / `..=hi` / `lo..hi` stay range patterns (the rest
+    // form is recognised only when `..` is followed by `,`, `]`, or by an
+    // identifier that is directly followed by `,`/`]`).
+    if (tok.kind == TokKind::LBracket) {
+        advance();
+        p->kind = Pattern::Kind::Array;
+        if (!check(TokKind::RBracket)) {
+            while (true) {
+                bool restHere = false;
+                if (check(TokKind::DotDot)) {
+                    TokKind next = peek(1).kind;
+                    TokKind next2 = peek(2).kind;
+                    if (next == TokKind::Comma || next == TokKind::RBracket) {
+                        restHere = true;
+                    } else if (next == TokKind::Ident &&
+                               (next2 == TokKind::Comma || next2 == TokKind::RBracket)) {
+                        restHere = true;
+                    }
+                }
+                if (restHere) {
+                    const Token& dots = advance();
+                    (void)dots;
+                    if (p->has_rest) {
+                        // Keep parsing so the formatter/LSP still see a valid
+                        // source file; Sema reports the duplicate-rest error.
+                        p->rest_duplicate = true;
+                        if (peek().kind == TokKind::Ident) advance();
+                    } else {
+                        p->has_rest = true;
+                        p->rest_pos = static_cast<int>(p->args.size());
+                        if (peek().kind == TokKind::Ident) {
+                            const Token& rname = advance();
+                            p->rest_has_binding = true;
+                            p->rest_name = rname.text;
+                        }
+                    }
+                } else {
+                    p->args.push_back(parsePattern());
+                }
+                if (match(TokKind::Comma)) {
+                    if (check(TokKind::RBracket)) break;
+                    continue;
+                }
+                break;
+            }
+        }
+        expect(TokKind::RBracket, "']' after array pattern elements");
+        return p;
+    }
     // Integer literal (optionally negated) at the current position.
     auto startsIntLiteral = [this]() {
         return check(TokKind::IntLit) ||

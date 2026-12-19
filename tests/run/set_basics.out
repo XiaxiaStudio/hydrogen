@@ -1,0 +1,17 @@
+Set([]) 0 true
+ins true true true
+dup false false 3
+Set([3, 1, 2])
+contains true false false
+values [3, 1, 2] Set([3, 1, 2])
+s Set([3, 1, 2]) s2 Set([3, 2, 4]) copy Set([3, 1, 2])
+eq true false true
+rm true false false Set([3, 1])
+ord Set([10, 30, 40, 20]) [10, 30, 40, 20]
+iter [10, 30, 40, 20]
+collect [10, 30, 40, 20]
+new Set([]) 0 true
+new2 Set([]) true
+clear Set([]) 0 true
+holder Set([1, 2, 3]) before Set([1, 2])
+returned Set([7, 8])

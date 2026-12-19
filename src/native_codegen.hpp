@@ -44,6 +44,7 @@ struct NativeUnsupported : std::runtime_error {
 //   Struct:   heap pointer: [i*8]=field i (all fields are 8-byte slots)
 //   Enum:     heap pointer: [0]=variant index, [8+i*8]=payload slot i
 //   Map:      heap pointer (runtime-owned layout, see native_rt_map.hpp)
+//   Set:      heap pointer (runtime-owned layout, see native_rt_map.hpp)
 //   Box<T>:   heap pointer to a single 8-byte payload slot (the normal value
 //             representation of T); Box values are deep-cloned on every copy
 //             (new cell + cloned payload), and Box::new/get/set are emitted
@@ -364,6 +365,7 @@ private:
     void evalIndex(const ExprPtr& e);
     void evalArrayLit(const ExprPtr& e);
     void evalMapLit(const ExprPtr& e);
+    void evalSetLit(const ExprPtr& e);
     void evalIf(const ExprPtr& e);
     void evalBlock(const BlockPtr& b);
     void evalWhile(const StmtPtr& s);
@@ -432,6 +434,7 @@ private:
     void emitOptionFromSlots(const TypePtr& optT, int hasSlot, int valSlot);
     void emitStringMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name);
     void emitMapMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name);
+    void emitSetMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name);
     void emitOptionResultMethod(const ExprPtr& e, const TypePtr& recvType, const std::string& name,
                                 bool isResult);
     void emitArrayMapFilterReduce(const ExprPtr& e, const TypePtr& recvType,

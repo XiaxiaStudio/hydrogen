@@ -106,3 +106,62 @@
 //   mutate the map currently being traversed by keys/values/clone.
 // ---------------------------------------------------------------------------
 void emitNativeMapRuntime(a64::Asm& a);
+
+// ---------------------------------------------------------------------------
+// Hydrogen native backend: Set<T> runtime (AArch64 machine code).
+//
+// Emits the h_rt_set_* labels. Call after emitNativeMapRuntime(a) (set
+// helpers use h_rt_map__eq for equality callbacks and h_rt_arr_new /
+// h_rt_arr_push for values(); the shared h_rt_alloc / h_rt_realloc /
+// h_rt_panic helpers come from emitNativeRuntime).
+//
+// Object layout
+// -------------
+// Set header (32 bytes, bump allocated, never moves):
+//   [ 0] u64 len       number of live elements (0..cap)
+//   [ 8] u64 cap       element capacity (0, 4, 8, 16, ...)
+//   [16] u64 entries   pointer to element array (0 while cap == 0)
+//   [24] u64 reserved  always 0
+//
+// Entries: `cap` entries of 8 bytes each (one raw H value slot).
+//
+// Semantics: a linear-scan ordered set. Elements are unique under the
+// equality callback eq_fn (x0 = stored, x1 = query -> 0/1); Float equality is
+// the native fcmp EQ (so +0.0 == -0.0 and NaN is unequal to itself, exactly
+// like Map keys). Insertion order is preserved: insert appends a new element
+// at the end, remove closes the hole by shifting later elements left, and
+// values()/iter() yield elements in that order. Bias toward correctness:
+// O(n) lookup, no hashing.
+//
+// Public labels (all emitted by emitNativeSetRuntime)
+// ---------------------------------------------------
+//   h_rt_set_new(x0 = cap_hint) -> x0 = set
+//       Empty set; cap_hint > 0 preallocates entry slots (negative = 0,
+//       absurd hints clamped to 2^36 entries like Map).
+//   h_rt_set_len(x0 = set) -> x0 = len
+//   h_rt_set_clear(x0 = set) -> (void)
+//       len = 0; keeps cap and the entry buffer.
+//   h_rt_set_contains(x0 = set, x1 = value, x2 = eq_fn) -> x0 = 0/1
+//   h_rt_set_insert(x0 = set, x1 = value, x2 = eq_fn) -> x0 = inserted(0/1)
+//       If an equal element exists nothing changes and 0 is returned;
+//       otherwise the slot is appended and 1 is returned. Values are stored
+//       as-is (no clone callback: the caller passes an owned/cloned value).
+//   h_rt_set_remove(x0 = set, x1 = value, x2 = eq_fn) -> x0 = removed(0/1)
+//       Removes the matching entry and shifts later entries left (order is
+//       preserved). Not found: 0. Duplicate-free invariant: at most one match.
+//   h_rt_set_values(x0 = set, x1 = clone_fn_or_0) -> x0 = Array
+//       New ordinary 8-byte-slot Array holding the elements in insertion
+//       order, each passed through clone_fn when non-zero. (Bool sets are
+//       converted to the bit-packed representation by codegen, like
+//       Map.keys() for Map<Bool, _>.)
+//   h_rt_set_clone(x0 = set, x1 = clone_fn_or_0) -> x0 = new set
+//       Deep copy preserving insertion order. The new set's entry buffer is
+//       independent; elements are cloned when clone_fn is non-zero. Since the
+//       source has unique elements, entries are appended directly without
+//       equality checks.
+//
+// Limitations: memory is never freed (bump allocator); linear scan (no
+// hashing); the eq/clone callbacks are raw code addresses that must preserve
+// x19-x30 and SP; callbacks must not mutate the set being traversed.
+// ---------------------------------------------------------------------------
+void emitNativeSetRuntime(a64::Asm& a);

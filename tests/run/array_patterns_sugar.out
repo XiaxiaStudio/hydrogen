@@ -1,0 +1,10 @@
+iflet 1 2 3 [3, 4, 5]
+iflet miss
+while 10 [11] 0
+while 20 [] 1
+while 30 [31, 32] 2
+Item { value: 1, tags: [1, 2] } [Item { value: 2, tags: [3] }] 99 [1, 2, 7]
+all=[[1, 2], [3, 4, 5]] nested=[[1, 2, 9], [3, 4, 5]]
+1 [2] 3 [1, 2, 3, 4]
+8
+5
