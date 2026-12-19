@@ -1836,7 +1836,16 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
     auto appendValueSlot = [&](int srcSlot, const TypePtr& ft) {
         std::string sl = ensureStrHelper(ft);
         ldLocal(X0, srcSlot);
-        asm_.bl(sl);
+        if (sl.empty()) {
+            // Never has no string helper (e.g. Array<Never> produced by
+            // `a.map(|x| panic(...))`): the element can never be observed at
+            // runtime, but the helper still has to assemble. Print a
+            // placeholder instead of branching to an empty symbol if this
+            // impossible path were ever reached.
+            loadStringPtr(X0, "<never>");
+        } else {
+            asm_.bl(sl);
+        }
         asm_.mov(X1, X0);
         ldLocal(X0, accSlot);
         asm_.bl("h_rt_str_concat");
