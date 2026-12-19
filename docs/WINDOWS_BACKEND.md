@@ -98,3 +98,24 @@
 ---
 
 *本文件随实施更新；完成后结果并入 [X64_BACKEND.md](X64_BACKEND.md) 的 Windows 章节与 CHANGELOG。*
+
+## 7. AV 启发式加固：默认 PE 元数据（CheckSum + `.rsrc`）
+
+Windows 上 360 Safe 等安全软件会对从 `%TEMP%` 新生成、无版本信息/无清单/校验和为 0 的未签名
+EXE 弹出 HIPS 提示（并非扫描报毒）。**不要关闭、绕过或削弱安全软件**；除把远程运行目录固定到
+`%USERPROFILE%\hydrogen-remote`（`HYDROGEN_REMOTE_DIR` 可覆盖，避开 `%TEMP%`）外，PE64 写出器
+默认补充正常应用元数据以降低启发式误报（详见 [PE64_DESIGN.md](PE64_DESIGN.md) §3.4）：
+
+- `OptionalHeader.CheckSum`：`build()` 计算标准 PE 校验和（`Options::computeChecksum=true`，默认）。
+- `.rsrc`（`Options::addDefaultResources=true`，默认，位于 `.idata` 与 `.reloc` 之间，目录 2）：
+  `RT_VERSION` id 1 的 `VS_VERSION_INFO`（FileDescription "Hydrogen program"、ProductName "Hydrogen"、
+  CompanyName "Hydrogen Project"、OriginalFilename "program.exe"、FileVersion/ProductVersion 默认
+  `1.0.0.0`，`Options::versionMajor/Minor/Patch/Build` 可配）与 `RT_MANIFEST` id 1 的 UTF-8
+  `asInvoker` 应用清单（supportedOS Windows 7/8/8.1/10/11、`dpiAware`、`longPathAware`）。
+- 低层测试/诊断可用 `addDefaultResources=false` / `computeChecksum=false` 关闭；W0 的
+  `x64::Asm::buildPe64` 使用默认 `pe64::Options` 即自动获得上述元数据（该接入在合并 W0 分支后生效；
+  新增 `.rsrc` 会改变 H Windows 可执行文件的节数/`SizeOfHeaders`/`SizeOfInitializedData`，相关结构
+  测试断言需同步更新）。
+- 限制：元数据不能替代代码签名与信誉，新生成的未签名二进制仍可能弹出提示；不要在未与用户确认时
+  在真实 Windows 主机上运行新生成的 EXE。真实 `win` 主机复测（含 `F:\H` 白名单）由 lead 在合并后
+  统一执行。

@@ -14,6 +14,13 @@
 > 退出码在真实 Windows 加载器下工作；重定位（非首选基址/ASLR）、TEB/PEB、更多系统 DLL 与
 > DLL 导出校验仍未实测（见 §5、§6）。远程传输协议与 `--transport-test` 见
 > [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §6。
+>
+> **2026-12-19 元数据加固（分支 `feat/pe64-metadata`）**：`pe64` 默认在 `build()` 中计算
+> 标准 PE `CheckSum`，并自动生成只读 `.rsrc`（`RT_VERSION` 版本资源 + `RT_MANIFEST`
+> 应用清单），使输出看起来像正常 Windows 应用、降低 AV/HIPS 启发式误报。两项都可用
+> `Options::computeChecksum` / `Options::addDefaultResources` 关闭。本分支未改 `src/x64*`；
+> 合并到含 W0 的主线后 `x64::Asm::buildPe64` 会自动沿用默认值（见 §3.4、§5）。自测更新为
+> 10 个夹具、1082 项 C++ 检查、3802 项 Python 检查。
 
 ## 1. 范围与结论
 
@@ -36,6 +43,8 @@ PE/COFF 头、OptionalHeader64、节表、原始节内容、`.idata`（导入目
 | 导入桩 | `makeImportStub(stubRva, iatRva)` / `Layout::importStub(...)` 生成 6 字节 `FF 25 rel32`（`jmp qword ptr [rip+disp]`，rel32 指向 IAT 槽）。 |
 | 基址重定位 | `addReloc(section, offset)` / `addRelocRva(rva)` 声明 8 字节对齐的 DIR64 字段；`.reloc` 按 4 KiB 页分块，块内偏移升序，奇数项用 `IMAGE_REL_BASED_ABSOLUTE` 补 4 字节对齐；`DataDirectory[5]`。无重定位时不生成 `.reloc`，自动清 `DYNAMIC_BASE|HIGH_ENTROPY_VA`。 |
 | 布局辅助 | `plan()` 在代码发射前/后返回全部 RVA/尺寸/导入槽；`sectionData()` 原地补丁；`Layout::preferredVa(rva)` = ImageBase+RVA；`ripRelativeDisplacement(nextRva, targetRva)` 带范围检查的 rel32 计算。 |
+| 校验和 | `Options::computeChecksum`（默认 `true`）时，`build()` 计算标准 PE CheckSum（16 位小端字求和、`OptionalHeader.CheckSum` 字段视为 0、每步进位折叠、最后加文件长度）并写入 `opt+64`；`computePeChecksum(image)` 可独立计算/校验；`computeChecksum=false` 时保持 0。 |
+| 资源与清单 | `Options::addDefaultResources`（默认 `true`）时，在 `.idata` 之后、`.reloc` 之前生成只读已初始化 `.rsrc`（`DataDirectory[2]`）：`RT_VERSION(16)` id 1 的 `VS_VERSION_INFO`（`VS_FIXEDFILEINFO` + `StringFileInfo 040904B0` + `VarFileInfo Translation(0x0409,1200)`）与 `RT_MANIFEST(24)` id 1 的 UTF-8 `asInvoker`/`dpiAware` 应用清单；`Options::versionMajor/Minor/Patch/Build` 控制文件/产品版本（默认 `1.0.0.0`）。`addDefaultResources=false` 时不生成 `.rsrc`、目录 2 为 0，并允许调用方自建 `.rsrc` 节。 |
 | 校验 | 选项/对齐、节名（≤8、保留名、重复、NUL）、空节、虚拟/原始尺寸、`.bss` 标志一致性、导入名（≤255/≤1023、NUL、空）、入口位于代码节已初始化字节、重定位位置必须在调用方节的已初始化字节内且 8 字节对齐、重复重定位、32 位 RVA/文件偏移/SizeOfImage/ImageBase 溢出、节数超过头部空间等。 |
 
 ## 2. Windows 目标契约与 ABI 假设
@@ -90,7 +99,8 @@ PE/COFF 头、OptionalHeader64、节表、原始节内容、`.idata`（导入目
 默认 `ImageBase=0x140000000`、`SectionAlignment=0x1000`、`FileAlignment=0x200`、
 `Subsystem=3`（CUI）、`DllCharacteristics=0x0160`（`HIGH_ENTROPY_VA|DYNAMIC_BASE|NX_COMPAT`）、
 OS 6.0 / Subsystem 6.0 / Image 0.0 / Linker 1.0、栈 1 MiB（commit 4 KiB）、堆 1 MiB（commit 4 KiB）、
-`CheckSum=0`、`TimeDateStamp=0`。
+`computeChecksum=true`（`build()` 写标准 CheckSum）、`addDefaultResources=true`（生成 `.rsrc`，
+版本 `1.0.0.0`）、`TimeDateStamp=0`。
 
 ```
 文件偏移 0x000   DOS 头（64B；"MZ"，e_lfanew@0x3C=0x80）
@@ -99,7 +109,7 @@ OS 6.0 / Subsystem 6.0 / Image 0.0 / Linker 1.0、栈 1 MiB（commit 4 KiB）、
 文件偏移 0x188   节表（每项 40B）；其后零填充到 SizeOfHeaders（FileAlignment 对齐，且 <= SectionAlignment）
 文件偏移 SizeOfHeaders  各节原始数据，按 RVA 顺序、FileAlignment 对齐
 
-RVA 0x1000 + k*SectionAlignment：调用方节（注册顺序）→ .idata（有导入时）→ .reloc（有重定位时）
+RVA 0x1000 + k*SectionAlignment：调用方节（注册顺序）→ .idata（有导入时）→ .rsrc（默认）→ .reloc（有重定位时）
 ```
 
 - `VirtualSize` = 声明的虚拟大小（≥ 已初始化字节数）；`SizeOfRawData` = 已初始化字节数向上取整到
@@ -110,10 +120,13 @@ RVA 0x1000 + k*SectionAlignment：调用方节（注册顺序）→ .idata（有
 - `SizeOfCode` = 所有 `CNT_CODE` 节的 `SizeOfRawData` 之和；`SizeOfInitializedData` = 所有
   `CNT_INITIALIZED_DATA` 节的 `SizeOfRawData` 之和；`SizeOfUninitializedData` = 所有
   `CNT_UNINITIALIZED_DATA` 节的 `VirtualSize` 之和；`BaseOfCode` = 第一个代码节 RVA。
-- `DataDirectory[1]` = 导入描述符表 `{RVA, 20*(DLL数+1)}`；`DataDirectory[5]` = `.reloc`
+- `DataDirectory[1]` = 导入描述符表 `{RVA, 20*(DLL数+1)}`；`DataDirectory[2]` = `.rsrc`
+  `{RVA, 实际资源字节}`（默认 `addDefaultResources=true`，否则为 0）；`DataDirectory[5]` = `.reloc`
   实际字节 `{RVA, 块总字节}`；`DataDirectory[12]` = 全部 IAT `{首 IAT RVA, 所有 IAT（含每 DLL 终止项）字节数}`；
-  其余目录（Export/Resource/Exception/Certificate/Debug/Architecture/GlobalPtr/TLS/LoadConfig/
-  BoundImport 等）为 0。**不生成** `.pdata`/异常目录、TLS、资源、导出、调试信息、LoadConfig。
+  其余目录（Export/Exception/Certificate/Debug/Architecture/GlobalPtr/TLS/LoadConfig/
+  BoundImport 等）为 0。**不生成** `.pdata`/异常目录、TLS、导出、调试信息、LoadConfig。
+- `OptionalHeader.CheckSum`（opt+64）：默认由 `build()` 计算并写入（§3.4）；`plan()` 阶段
+  尚不知道最终文件字节，故 `Layout::checksum` 为 0，`Image::layout.checksum` 为最终值。
 - 无重定位时：不生成 `.reloc`，COFF 置 `RELOCS_STRIPPED`，`DllCharacteristics` 自动清除
   `DYNAMIC_BASE|HIGH_ENTROPY_VA`（默认变成 0x0100，即 `NX_COMPAT`）。有重定位时按配置保留；默认
   允许 ASLR，加载器在非首选基址时对每个 DIR64 字段加 `(实际基址 - ImageBase)`。
@@ -154,7 +167,113 @@ align8                        DLL 0..n-1 的 ILT（OriginalFirstThunk）：各 (
   所有绝对 64 位指针/立即数都要保持 8 字节对齐并全部登记，否则 ASLR 重定位后会指向错误地址。
 - `.reloc` 标志为 `CNT_INITIALIZED_DATA|MEM_DISCARDABLE|MEM_READ`（0x42000040）。
 
-### 3.4 C++ API（`namespace pe64`）
+### 3.4 元数据：`CheckSum`、`.rsrc` 版本资源与应用清单
+
+两项元数据默认开启，只依赖 `Options` 与节字节，输出完全确定（无时间戳/随机数），
+因此重复构建逐字节一致。低层夹具/测试可用 `computeChecksum=false`、
+`addDefaultResources=false` 关闭。
+
+#### 3.4.1 `OptionalHeader.CheckSum`
+
+- `build()` 在写完全部头/节字节、生成 `.idata`/`.rsrc`/`.reloc` 之后计算并写入
+  `opt+64`（PE32/PE32+ 相同偏移）。`plan()` 不知道最终文件长度与字节，故
+  `Layout::checksum` 在 `plan()` 为 0；`Image::layout.checksum` 为写入值。
+- 算法（标准 PE/ImageHlp 校验和）：把完整文件视为 16 位小端字序列，**计算时把
+  `opt+64..opt+67` 的 `CheckSum` 字段当作 0**；逐字累加到 64 位和，每加一个字做一次
+  `sum = (sum & 0xFFFF) + (sum >> 16)` 进位折叠；文件长度为奇数时最后一个字节按低 8 位
+  加入并再折叠一次；最后再折叠一次并加上文件字节数 `fileSize`，取低 32 位。
+- `Options::computeChecksum=true`（默认）：写入上述值；`false`：字段保持 0（非驱动
+  用户态映像合法），`Layout::checksum=0`。校验和计入全部文件字节（含 DOS 头/桩、头填充、
+  节填充与资源），因此任何字节变化都会改变它。
+- `computePeChecksum(image)`：对给定完整 PE 字节用同一算法独立计算（忽略字段现值），
+  不修改输入；校验 DOS 头最小长度、`e_lfanew`、`PE\0\0`、OptionalHeader magic
+  （0x10B/0x20B）及 `CheckSum` 字段范围，失败抛 `std::invalid_argument("pe64: ...")`。
+
+#### 3.4.2 `.rsrc` 节与资源目录树
+
+`Options::addDefaultResources=true`（默认）时，`Builder` 在 `.idata` 之后、`.reloc`
+之前追加生成的 `.rsrc`：
+
+- 节名 `.rsrc`、Characteristics `0x40000040`（`CNT_INITIALIZED_DATA | MEM_READ`，
+  只读）、`VirtualSize` = 资源字节总数、`SizeOfRawData` 向上取整到 `FileAlignment`、
+  末尾零填充；`DataDirectory[2]` = `{rva, VirtualSize}`。该节计入
+  `SizeOfInitializedData` 与 `SizeOfImage`；默认（无导入/重定位）时布局为
+  `.text` 0x1000、`.rsrc` 0x2000。
+- 资源目录树（自节首相对偏移）按 `type → id → language` 三层，**所有目录项/数据项
+  4 字节对齐**，ID 升序、确定性、无命名字符串项（`NumberOfNamedEntries=0`）：
+
+  ```
+  目录 / 记录                大小   说明
+  IMAGE_RESOURCE_DIRECTORY   16B    Characteristics=0, TimeDateStamp=0, Major/Minor=0,
+                                    NumberOfNamedEntries=0, NumberOfIdEntries=n
+  IMAGE_RESOURCE_DIRECTORY_ENTRY 8B Name(u32 整数 ID), OffsetToData(u32)
+                                    高位置 1 = 子目录（偏移相对 .rsrc 首）、清 0 = 数据项
+  IMAGE_RESOURCE_DATA_ENTRY  16B    OffsetToData(RVA), Size, CodePage, Reserved=0
+  数据块                     变长  紧随全部目录/数据项之后，逐块 4 字节对齐
+  ```
+
+  默认两个资源（均 language `0x0409` / en-US）：`RT_VERSION`（类型 16）id 1、`RT_MANIFEST`
+  （类型 24）id 1。默认偏移（版本字符串 7 字符时）：根目录 @0x00（2 项 → 类型目录
+  @0x20、@0x38）→ 各类型目录 1 项（id 1 → ID 目录 @0x50、@0x68）→ 各 ID 目录 1 项
+  （language 0x0409 → 数据项 @0x80、@0x90）→ 版本数据 @0xA0（628 字节）、清单数据
+  @0x314（1343 字节），节共 `0x853` 字节。版本字符串变长时后续偏移与节大小相应变化，
+  目录树结构/对齐规则不变。
+- `RT_VERSION` 数据项：`CodePage=1200`（Unicode）。资源体为 `VS_VERSION_INFO`
+  （UTF-16LE，块头 `WORD wLength, WORD wValueLength, WORD wType, WCHAR szKey[]`，每块
+  4 字节对齐；`wLength` 不包含与下一兄弟之间的对齐填充；字符串值
+  `wValueLength` = 含结尾 NUL 的 WCHAR 数；二进制值 `wValueLength` = 字节数）：
+  - 根块 key `VS_VERSION_INFO`、`wType=0`、`wValueLength=52`；值为 13 个 DWORD 的
+    `VS_FIXEDFILEINFO`：`dwSignature=0xFEEF04BD`、`dwStrucVersion=0x00010000`、
+    `dwFileVersionMS = Major<<16 | Minor`、`dwFileVersionLS = Patch<<16 | Build`、
+    `dwProductVersionMS/LS` 同文件版本、`dwFileFlagsMask=0x3F`、`dwFileFlags=0`、
+    `dwFileOS=0x00040004`（`VOS_NT_WINDOWS32`）、`dwFileType=1`（`VFT_APP`）、
+    `dwFileSubtype=0`、`dwFileDateMS/LS=0`。默认版本 `1.0.0.0`，由
+    `Options::versionMajor/Minor/Patch/Build`（`uint16_t`，默认 1/0/0/0）决定。
+  - `StringFileInfo`（`wType=1`，空值）→ `StringTable` key `"040904B0"`（lang 0x0409、
+    code page 0x04B0=1200）→ 按键名升序的 7 个字符串块（`wType=1`，UTF-16LE + NUL）：
+    `CompanyName="Hydrogen Project"`、`FileDescription="Hydrogen program"`、
+    `FileVersion="major.minor.patch.build"`、`InternalName="program"`、
+    `OriginalFilename="program.exe"`、`ProductName="Hydrogen"`、
+    `ProductVersion="major.minor.patch.build"`。
+  - `VarFileInfo`（`wType=1`，空值）→ `Translation`（`wType=0`、`wValueLength=4`、
+    `wLength=0x24`），值 `WORD lang=0x0409, WORD codePage=1200`。
+- `RT_MANIFEST` 数据项：`CodePage=65001`（UTF-8）。数据为无 BOM、LF 换行的 UTF-8 XML
+  应用清单：
+
+  ```xml
+  <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+  <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+    <assemblyIdentity type="win32" name="Hydrogen.Program" version="1.0.0.0" processorArchitecture="amd64"/>
+    <description>Hydrogen program</description>
+    <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+      <security><requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges></security>
+    </trustInfo>
+    <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application>
+      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>  <!-- Windows 7 -->
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>  <!-- Windows 8 -->
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>  <!-- Windows 8.1 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>  <!-- Windows 10/11 -->
+    </application></compatibility>
+    <application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings></application>
+  </assembly>
+  ```
+
+  实际输出为逐行缩进的等价格式（无注释，见 `buildManifest()`）；`assemblyIdentity`
+  的 `version` 与版本资源一致（默认 `1.0.0.0`）。
+- 校验/限制：`Blocks` 的 `wLength` 必须 ≤ 0xFFFF（超出抛 `std::invalid_argument`）；
+  资源目录偏移为 31 位（高 bit 表示子目录），`sectionRva + 资源尺寸` 须在 32 位 RVA
+  空间内；资源尺寸/节原始尺寸溢出 32 位会报错。`addDefaultResources=true` 时调用方
+  不得再注册 `.rsrc` 节名（保留名错误）；为 `false` 时 `.rsrc` 可作为普通调用方节名，
+  写出器不生成资源目录、`DataDirectory[2]=0`。
+- 不提供任意资源树 API（图标、字符串表、对话框、多语言等）：`.rsrc` 仅包含上述
+  `RT_VERSION` + `RT_MANIFEST`。资源数据/目录不含重定位，节为只读。
+
+### 3.5 C++ API（`namespace pe64`）
 
 ```cpp
 pe64::Options opt;                       // 可改 ImageBase/对齐/Subsystem/DllCharacteristics/版本/栈堆
@@ -175,33 +294,56 @@ b.addReloc(data, 8);                     // 登记 DIR64 字段
 pe64::Image img = b.build();             // img.bytes 为完整 PE；img.layout 为最终布局
 ```
 
-- 节顺序 = `addSection`/`addBss` 顺序；`.idata`/`.reloc` 是保留名，由写出器追加在最后。
+- 节顺序 = `addSection`/`addBss` 顺序 → 生成 `.idata`（有导入时）→ 生成 `.rsrc`
+  （`addDefaultResources=true`，默认）→ 生成 `.reloc`（有重定位时）。`.idata`/`.reloc`
+  始终是保留名；`.rsrc` 仅在 `addDefaultResources=true` 时为保留名（`false` 时调用方可
+  自建 `.rsrc` 节，写出器不生成资源目录）。
 - `plan()` 可重复调用。**RVA 稳定性**：在不改变节集合、节数据大小和导入集合的前提下，后加的
   `addReloc()`/`addRelocRva()` 只会把 `.reloc` 追加到最后，`layout.sectionRva()`、`iatRva()`、
   `entryRva`、`preferredVa()` 结果不变；`SizeOfHeaders`、原始文件偏移、`SizeOfImage`、`relocDir*`
-  以最终 `build()` 的 `Image::layout` 为准。若改变节/导入/数据大小（如 `sectionData().push_back`），
-  必须重新 `plan()`；`addSection`/`addBss` 会使既有节数据引用失效。
+  以最终 `build()` 的 `Image::layout` 为准。`plan()` 的 `Layout::checksum` 始终为 0；
+  `build()` 返回的 `Image::layout.checksum` 为最终写入 `opt+64` 的值（禁用时为 0）。
+  若改变节/导入/数据大小（如 `sectionData().push_back`），必须重新 `plan()`；
+  `addSection`/`addBss` 会使既有节数据引用失效。
 - `Layout` 查询：`section(name)`（缺失抛错）、`sectionRva(name)`、`iatRva(dll, func)`（DLL 大小写不敏感、
   函数精确）、`importStub(stubRva, dll, func)`、`preferredVa(rva)`；`imports` 列出每个槽的
-  `library/function/iatRva/hintNameRva`。
+  `library/function/iatRva/hintNameRva`；`resourceDirRva`/`resourceDirSize` 为
+  `DataDirectory[2]`（无资源为 0）；`checksum` 见上。
+- 元数据选项（`Options`，默认全部开启）：`computeChecksum=true`、
+  `addDefaultResources=true`、`versionMajor/Minor/Patch/Build = 1/0/0/0`（`uint16_t`，
+  写入 `VS_FIXEDFILEINFO`、`FileVersion`/`ProductVersion` 字符串与清单版本）。
+  **W0 接入**：`x64::Asm::buildPe64` 传入的 `pe64::Options` 默认值即可自动带上
+  CheckSum 与 `.rsrc`；无需额外调用，若想关闭则在传入的 `Options` 设置相应字段为
+  `false`。真实 Windows 运行回归由 lead 在合并 W0 分支后重跑。
 - 独立工具：`buildBaseRelocSection(rvas)`（排序、分页、奇数项 ABSOLUTE 填充、重复/对齐校验）、
-  `makeImportStub(stubRva, iatRva)`、`ripRelativeDisplacement(nextRva, targetRva)`（rel32 范围检查）。
+  `makeImportStub(stubRva, iatRva)`、`ripRelativeDisplacement(nextRva, targetRva)`（rel32 范围检查）、
+  `computePeChecksum(image)`（独立重算 CheckSum，校验 PE 头，错误抛 `std::invalid_argument`）、
+  `buildDefaultResourceSection(sectionRva, options)`（生成默认 `.rsrc` 字节，`Builder` 内部
+  使用同一函数，可用于独立结构校验/测试）。
 - 可选常量：`kScn*`、`kText/Rdata/Data/Bss/Idata/RelocCharacteristics`、`kFile*`、`kDll*`、
-  `kSubsystem*`、`kRelBased*`、`kMaxSectionNameLength=8`、`kMaxDllNameLength=255`、
-  `kMaxImportNameLength=1023`、`kPeHeaderOffset=0x80`。
+  `kSubsystem*`、`kRelBased*`、`kRsrcCharacteristics`、`kRsrcTypeVersion=16`、
+  `kRsrcTypeManifest=24`、`kRsrcVersionId=1`、`kRsrcManifestId=1`、`kRsrcLanguageEnUs=0x0409`、
+  `kRsrcCodePageUnicode=1200`、`kRsrcCodePageUtf8=65001`、`kMaxSectionNameLength=8`、
+  `kMaxDllNameLength=255`、`kMaxImportNameLength=1023`、`kPeHeaderOffset=0x80`。
 
-### 3.5 错误与限制摘要
+### 3.6 错误与限制摘要
 
 - 错误：全部为 `std::invalid_argument`，消息前缀 `pe64: `；内部写越界/不变量失败为 `std::logic_error`
   （测试与 ASan/UBSan 未触发）。不会因错误写出部分文件。
-- 仅 PE32+ **EXE**：不支持 `IMAGE_FILE_DLL`、导出、TLS、资源、异常目录/`.pdata`、调试目录、
-  LoadConfig、延迟导入、序号导入/转发器、32 位重定位（HIGHLOW 等）、PE32（32 位）。
-- `CheckSum=0`（非驱动映像加载器不校验）；`TimeDateStamp=0`；节名 ≤8 字节；RVA、文件偏移、
-  `SizeOfImage` 均须在 32 位内；DLL/函数名仅支持 ASCII/UTF-8 字节且不含 NUL。
+- 仅 PE32+ **EXE**：不支持 `IMAGE_FILE_DLL`、导出、TLS、异常目录/`.pdata`、调试目录、
+  LoadConfig、延迟导入、序号导入/转发器、32 位重定位（HIGHLOW 等）、PE32（32 位）；
+  资源仅支持默认生成的 `.rsrc`（`RT_VERSION` id 1 + `RT_MANIFEST` id 1），不提供图标/
+  字符串表/任意资源树 API。
+- `CheckSum` 默认计算（`computeChecksum=true`），`false` 时为 0（非驱动映像加载器不校验）；
+  `TimeDateStamp=0`；节名 ≤8 字节；RVA、文件偏移、`SizeOfImage` 均须在 32 位内；DLL/函数名
+  仅支持 ASCII/UTF-8 字节且不含 NUL。
+- 资源错误路径：`addDefaultResources=true` 时注册 `.rsrc` 节名报保留名错误；版本块
+  `wLength` 超过 16 位、资源类型/id 超过 31 位、资源节尺寸或 RVA 溢出 32 位报
+  `std::invalid_argument`；`computePeChecksum()` 对过短/坏签名/不支持的 magic 报错。
 - `SectionAlignment` 必须 ≥0x1000 且为 2 的幂；`FileAlignment` 在 0x200..0x10000、2 的幂且 ≤
   `SectionAlignment`；`ImageBase` 非零且 64 KiB 对齐；Subsystem 取文档值集合；`DllCharacteristics`
   只允许掩码 0xFFE0 内的位；栈/堆 commit ≤ reserve。
-- 没有校验和、Rich 头、调试符号、PDB、重定位后的实际加载结果。
+- 没有 Rich 头、调试符号、PDB、证书/代码签名、重定位后的实际加载结果。
 
 ## 4. TEB/PEB 访问、系统调用与 kernel32 路线
 
@@ -234,18 +376,22 @@ pe64::Image img = b.build();             // img.bytes 为完整 PE；img.layout 
 
 ```
 g++ -std=gnu++20 -O2 -Wall -Wextra -Isrc tests/tools/pe64_selftest.cpp src/pe64.cpp -o /tmp/pe64_selftest
-  -> 无任何警告；/tmp/pe64_selftest --dump <dir> -> "pe64_selftest: 654 checks, 0 failures"
+  -> 无任何警告；/tmp/pe64_selftest --dump <dir> -> "pe64_selftest: 1082 checks, 0 failures"
 python3 tests/tools/pe64_selftest.py
-  -> PASS: 6 fixtures, 1640 Python checks, 0 failures
+  -> PASS: 10 fixtures, 3802 Python checks, 0 failures
 ```
 
-C++ 自测（654 项）覆盖：DIR64 块构造（奇数/偶数项、ABSOLUTE 填充、跨页、满页 512 项、顶端 RVA
+C++ 自测（1082 项）覆盖：DIR64 块构造（奇数/偶数项、ABSOLUTE 填充、跨页、满页 512 项、顶端 RVA
 0xFFFFFFF8、未对齐/重复错误）；`makeImportStub`/`ripRelativeDisplacement`（正/负/边界 INT32_MIN、
-0x7FFFFFFF、越界/未对齐/顶端无空间）；六个夹具的布局、导入/桩字节、首选 VA 指针、头部字段与节表；
+0x7FFFFFFF、越界/未对齐/顶端无空间）；十个夹具的布局、导入/桩字节、首选 VA 指针、头部字段与节表；
 `plan()` 在 `addReloc` 前后的 RVA 稳定性与重复 `build()` 确定性；导入归一化（DLL 大小写合并、函数
-去重、顺序、失败调用的事务性）；以及大量错误路径（选项、节名/内容/标志、`.bss`、32 位溢出、节数
-超出头部空间、导入名、入口、重定位位置/重复/越界/`.bss`/虚拟尾部/生成节、查询缺失、`sectionData`
-扩容生效等）。夹具（`tests/tools/pe64_selftest.cpp` 生成，Python 独立解析）：
+去重、顺序、失败调用的事务性）；`computePeChecksum`（奇偶长度、进位折叠、CheckSum 字段忽略、
+PE32/PE32+、错误条件）；`buildDefaultResourceSection`（目录树、VS_VERSION_INFO/VS_FIXEDFILEINFO/
+字符串/Translation 字节、版本变长、RVA 平移、确定性、溢出）；Builder 元数据选项（默认生成、
+版本传播、禁用资源/校验和、`.rsrc` 保留名、`.idata`→`.rsrc`→`.reloc` 顺序）；以及大量错误路径
+（选项、节名/内容/标志、`.bss`、32 位溢出、节数超出头部空间、导入名、入口、重定位位置/重复/
+越界/`.bss`/虚拟尾部/生成节、查询缺失、`sectionData` 扩容生效等）。夹具
+（`tests/tools/pe64_selftest.cpp` 生成，Python 独立解析）：
 
 | 夹具 | 内容 | 关键点 |
 |---|---|---|
@@ -255,21 +401,33 @@ C++ 自测（654 项）覆盖：DIR64 块构造（奇数/偶数项、ABSOLUTE �
 | `reloc_basic.exe` | `.text/.rdata/.data/.bss` + 2 导入 + 4 个 DIR64 项 | `.bss` VirtualSize 0x1234 无原始数据；两页各奇数项（ABS 填充）；首选 VA 指针；`DYNAMIC_BASE` 保留 |
 | `reloc_even.exe` | `.text` + `.data`（VirtualSize 0x1000 / 原始 16B）+ 2 项重定位 | 同页偶数项无填充；无导入；`plan()` 前后 RVA 稳定 |
 | `options_custom.exe` | ImageBase 0x180000000、SA 0x2000、FA 0x400、GUI(2)、自定义版本/栈堆/Linker 2.7、1 导入 1 重定位 | 非默认对齐与全部头字段传播 |
+| `default_resources.exe` | 默认选项：`.text` + 生成 `.rsrc`，1.0.0.0 | 2 节、SizeOfHeaders 0x200、SizeOfImage 0x3000、`.rsrc` 0x853 字节、非零 CheckSum、目录 2 |
+| `resources_custom.exe` | `.text/.data/.idata/.rsrc/.reloc`，版本 2.3.4.5，1 导入 1 DIR64 | `.rsrc` 位于 `.idata` 与 `.reloc` 之间；大小不变（单字符版本）；版本字段/字符串/清单版本 2.3.4.5 |
+| `no_resources.exe` | `addDefaultResources=false, computeChecksum=false` 的 `.text` | 1 节、无目录 2、CheckSum 字段 0（与旧 `minimal.exe` 字节相同）；`computePeChecksum` 仍能算出非零值 |
+| `resources_no_checksum.exe` | `computeChecksum=false`，默认 `.rsrc` | 有 `.rsrc`/目录 2、CheckSum 字段 0；`.rsrc` 字节与 `default_resources.exe` 相同 |
 
-Python 端（1640 项检查）：
+（原六个低层夹具显式设置 `addDefaultResources=false`，其余默认含 CheckSum 计算；它们验证
+CheckSum 带来的字节/哈希变化不影响既有布局断言。）
+
+Python 端（3802 项检查）：
 1. 编译并运行 C++ 自测两次（两个临时目录），校验全部夹具逐字节一致（跨进程确定性）。
 2. 独立 `struct` 解析每个 `.exe`：DOS 头/桩、PE/COFF、OptionalHeader64 全字段、16 个数据目录、
    节表/对齐/无重叠/零填充、原始节内容（内容 + 填充逐字节）、导入描述符/ILT/IAT/Hint-Name/DLL 名、
-   IAT 目录连续性、`.reloc` 块/项/填充规则、COFF/DllCharacteristics 与重定位存在性的联动。
+   IAT 目录连续性、`.reloc` 块/项/填充规则、COFF/DllCharacteristics 与重定位存在性的联动；
+   `.rsrc` 目录树（根→类型→ID→语言→数据项，ID 升序、对齐、数据块不重叠且在节内）、
+   `VS_VERSION_INFO` 逐块解析（定长结构、字符串表、Translation）、UTF-8 清单 XML 解析
+   （assemblyIdentity/asInvoker/uiAccess/supportedOS/dpiAware/longPathAware），以及
+   `pe_checksum()` 独立重算 CheckSum（字段为 0 时按标准算法重算并与存储值比较）。
 3. 由夹具规格独立计算期望布局（各节 RVA/尺寸/偏移、`.idata` 完整序列化、`.reloc` 完整字节、
-   导入槽、被打补丁的桩与首选 VA 指针），与解析结果和原始字节逐项比较。
-4. `file` 外部校验：6/6 识别为 `PE32+ executable ... x86-64`，控制台/GUI 子系统与节数一致。
+   `.rsrc` 完整字节、导入槽、被打补丁的桩与首选 VA 指针），并序列化期望映像以独立推导
+   CheckSum，与解析结果和原始字节逐项比较。
+4. `file` 外部校验：10/10 识别为 `PE32+ executable ... x86-64`，控制台/GUI 子系统与节数一致。
 5. 可选工具：`objdump`（需 `-i` 含 `pei-x86-64`，或 `PE64_OBJDUMP`）与 `llvm-readobj`（或
    `PE64_LLVM_READOBJ`）在本机不存在 → 打印 SKIP；脚本已实现调用路径，但**本机未实际跑过**
    （不能声称已验证）。可执行性（Windows/Wine）同样 SKIP。
 6. 额外手工验证：用 `g++ -fsanitize=address,undefined` 与 `-D_GLIBCXX_DEBUG` 构建自测并运行，均
-   654 项通过、产物与普通构建逐字节一致。
-7. 黄金哈希：`tests/tools/pe64_selftest.ref` 记录 6 个夹具的字节数与 SHA-256；`--write-ref` 可
+   1082 项通过、产物与普通构建逐字节一致。
+7. 黄金哈希：`tests/tools/pe64_selftest.ref` 记录 10 个夹具的字节数与 SHA-256；`--write-ref` 可
    在有意变更后重生成，便于 review diff。当前哈希：见该文件。
 
 **已在真实 Windows 验证（2026-12-19，经 SSH 远程）**：Windows 加载器加载 PE64、导入解析
@@ -284,13 +442,18 @@ Python 端（1640 项检查）：
 Windows 版本兼容性矩阵、SmartScreen/签名、`file` 以外的第三方解析器（dumpbin/llvm-readobj）
 与 DLL 导出表校验（当前仅按名导入）；Windows 上的线程/文件/时间/Winsock/控制台输入等运行时
 尚未接入（见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) W0–W5）。
+**元数据加固的 Windows 实测状态**：上段真实 Windows 结果来自元数据加固之前；本分支新增的
+CheckSum/`.rsrc`/清单已在 Linux 上用 Python 独立解析与 `file` 验证，但尚未在真实 Windows
+加载器上复测（`pe64_run_smoke` 使用默认 `Builder`，重新构建后会带 `.rsrc` 与 CheckSum，需在
+合并 W0 分支后由 lead 统一在 `win` 主机（含 `F:\H` 白名单）复测）。
 
 ## 6. 限制与后续步骤
 
 限制（当前基础件）：
 
-- 仅 EXE、x64；无 DLL/导出、TLS、资源、`.pdata`/UNWIND_INFO、调试、LoadConfig、延迟导入、
-  序号导入、转发器、证书、校验和。
+- 仅 EXE、x64；资源仅限默认生成的 `.rsrc`（`RT_VERSION` id 1 + `RT_MANIFEST` id 1），不支持
+  图标/字符串表/对话框/任意资源树，也无 DLL/导出、TLS、`.pdata`/UNWIND_INFO、调试、LoadConfig、
+  延迟导入、序号导入、转发器、证书；无代码签名（签名/信誉仍影响 SmartScreen/AV 提示）。
 - 绝对地址必须由调用方以首选 VA 写入并逐项登记 DIR64；写出器不扫描/不自动发现绝对引用；
   RIP 相对/绝对/重定位的补丁逻辑仍需未来代码生成器实现（`ripRelativeDisplacement`/
   `preferredVa`/`importStub` 提供基础）。
@@ -308,6 +471,8 @@ Windows 版本兼容性矩阵、SmartScreen/签名、`file` 以外的第三方�
 3. 运行时：`kernel32.dll` 导入版 `write/exit/alloc/args`；随后按需引入 ntdll/直接系统调用、
    `GetCommandLineW`、异常/栈回溯（`.pdata`）与线程/TLS。
 4. FFI：未来从 `.lib/.def` 或显式 DLL+函数声明收集导入（当前 API 已支持任意多 DLL/函数）。
-5. 可选增强：把 `.idata` 合并进 `.rdata`、生成 `.pdata`、`CheckSum` 计算、DLL/导出、Wine/Windows
-   CI 上的执行与重定位测试；在安装 `llvm-readobj`/`objdump` 支持 `pei-x86-64` 的机器上跑通
-   `pe64_selftest.py` 的可选外部校验路径。
+5. 可选增强：把 `.idata` 合并进 `.rdata`、生成 `.pdata`、更多资源类型/自定义资源树接口、
+   DLL/导出、Wine/Windows CI 上的执行与重定位测试；在安装 `llvm-readobj`/`objdump` 支持
+   `pei-x86-64` 的机器上跑通 `pe64_selftest.py` 的可选外部校验路径；合并 W0 分支后更新
+   `tests/tools/x64_pe_test.cpp` 与 `tests/windows/run_windows_tests.py` 对新增 `.rsrc`/节数/
+   SizeOfHeaders/SizeOfInitializedData 的断言，并在真实 Windows 上复测带元数据的映像。
