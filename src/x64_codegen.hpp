@@ -20,6 +20,14 @@
 // every call. RBX, RBP and R12-R15 are callee-saved and never used as
 // scratch registers by generated code.
 //
+// Function values/closures are heap pointers to a block
+// [fn_ptr, capture_0, ...]; named functions used as values allocate an
+// 8-byte block holding only the code address. An indirect call loads the
+// code pointer from [closure] and passes R10 = closure + 8 as the hidden
+// environment argument; lambda bodies save R10 on entry and read captures
+// (deep-cloned at creation time) as immutable slots. See
+// docs/X64_BACKEND.md §12.
+//
 // The MVP implementation is deliberately simple: every local and temporary
 // lives in an 8-byte stack slot and every expression evaluates into RAX (or
 // XMM0 for Float). Unsupported language constructs throw NativeUnsupported

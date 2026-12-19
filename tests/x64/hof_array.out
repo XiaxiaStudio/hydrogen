@@ -1,0 +1,31 @@
+[] [] 7 false true None
+[2, 4, 6, 8, 10] [11, 12, 13, 14, 15]
+[2, 4] [3, 4, 5]
+12345
+true false
+Some(3) None
+[3, 5, 7]
+[2.5, 3.5]
+7.5
+true true
+2.5
+rows=[[1, 2], [3]] m=[[1, 2, 99], [3]]
+rows=[[1, 2], [3]] filt=[[1, 2, 77]]
+rows=[[1, 2], [3]] fnd=[3, 55]
+built=[0, 1, 4, 9, 16, 25]
+nested=[[2, 3], [4, 5]]
+flat=10
+any 1
+any 2
+all 1
+all 2
+all 3
+true false
+[Pair { a: 10, b: 3 }, Pair { a: 30, b: 5 }] [Pair { a: 1, b: 2 }, Pair { a: 3, b: 4 }]
+Pair { a: 4, b: 6 }
+[0, 3, 3] [Line(3), Rect(1, 2)]
+[a!, bb!, ccc!] [bb, ccc]
+abbccc
+Some(bb)
+[false, true, false] [true, true] true false Some(false)
+11 12 13
