@@ -62,8 +62,112 @@ static bool isReservedTypeName(const std::string& name) {
     static const std::unordered_set<std::string> reserved = {
         "Int", "Float", "Bool", "String", "Unit", "Never",
         "Array", "Map", "Option", "Result", "Channel", "JoinHandle", "Json",
+        "Self",
     };
     return reserved.count(name) != 0;
+}
+
+// ---------------------------------------------------------------------------
+// Deep cloning of default trait method bodies.
+//
+// A default method declared in a trait is cloned for every trait impl that
+// does not override it, so that semantic analysis can re-check the body with
+// `Self` and the impl's generic parameters substituted. Only syntactic fields
+// are copied; semantic annotations (resolved types, refs, method kinds) start
+// empty and are filled during the normal impl-method checking pass.
+// ---------------------------------------------------------------------------
+
+static PatternPtr clonePatternNode(const PatternPtr& p);
+static ExprPtr cloneExprNode(const ExprPtr& e);
+static StmtPtr cloneStmtNode(const StmtPtr& s);
+static BlockPtr cloneBlockNode(const BlockPtr& b);
+
+static PatternPtr clonePatternNode(const PatternPtr& p) {
+    if (!p) return nullptr;
+    auto n = std::make_shared<Pattern>();
+    n->kind = p->kind;
+    n->loc = p->loc;
+    n->name = p->name;
+    n->int_value = p->int_value;
+    n->bool_value = p->bool_value;
+    n->str_value = p->str_value;
+    n->path = p->path;
+    n->has_parens = p->has_parens;
+    for (auto& a : p->args) n->args.push_back(clonePatternNode(a));
+    return n;
+}
+
+static ExprPtr cloneExprNode(const ExprPtr& e) {
+    if (!e) return nullptr;
+    auto n = std::make_shared<Expr>();
+    n->kind = e->kind;
+    n->loc = e->loc;
+    n->int_value = e->int_value;
+    n->float_value = e->float_value;
+    n->bool_value = e->bool_value;
+    n->str_value = e->str_value;
+    n->op = e->op;
+    n->a = cloneExprNode(e->a);
+    n->b = cloneExprNode(e->b);
+    n->c = cloneExprNode(e->c);
+    for (auto& a : e->args) n->args.push_back(cloneExprNode(a));
+    for (auto& pr : e->pairs) {
+        n->pairs.push_back({cloneExprNode(pr.first), cloneExprNode(pr.second)});
+    }
+    for (auto& f : e->fields) {
+        n->fields.push_back({f.first, cloneExprNode(f.second)});
+    }
+    for (auto& arm : e->arms) {
+        MatchArm na;
+        na.pattern = clonePatternNode(arm.pattern);
+        na.body = cloneExprNode(arm.body);
+        na.loc = arm.loc;
+        n->arms.push_back(std::move(na));
+    }
+    n->lambda_params = e->lambda_params;
+    n->block = cloneBlockNode(e->block);
+    n->lambda_body = cloneExprNode(e->lambda_body);
+    n->lambda_is_block = e->lambda_is_block;
+    n->lambda_ret = e->lambda_ret;
+    n->inclusive = e->inclusive;
+    return n;
+}
+
+static StmtPtr cloneStmtNode(const StmtPtr& s) {
+    if (!s) return nullptr;
+    auto n = std::make_shared<Stmt>();
+    n->kind = s->kind;
+    n->loc = s->loc;
+    n->name = s->name;
+    n->type_ann = s->type_ann;
+    n->expr = cloneExprNode(s->expr);
+    n->target = cloneExprNode(s->target);
+    n->value = cloneExprNode(s->value);
+    n->op = s->op;
+    n->block = cloneBlockNode(s->block);
+    n->iter_name = s->iter_name;
+    n->iter_expr = cloneExprNode(s->iter_expr);
+    return n;
+}
+
+static BlockPtr cloneBlockNode(const BlockPtr& b) {
+    if (!b) return nullptr;
+    auto n = std::make_shared<Block>();
+    n->loc = b->loc;
+    for (auto& s : b->stmts) n->stmts.push_back(cloneStmtNode(s));
+    n->tail = cloneExprNode(b->tail);
+    return n;
+}
+
+static FnDeclPtr cloneTraitDefaultMethod(const FnDeclPtr& src) {
+    auto fn = std::make_shared<FnDecl>();
+    fn->name = src->name;
+    fn->loc = src->loc;
+    fn->type_params = src->type_params;
+    fn->params = src->params;
+    fn->ret_type = src->ret_type;
+    fn->body = cloneBlockNode(src->body);
+    return fn;
 }
 
 void Sema::registerBuiltinEnums() {
@@ -737,6 +841,9 @@ void Sema::registerTraits() {
         }
         t->owner_id = freshOwnerId();
         TypePtr selfType = makeTypeParamType(t->owner_id, 0, "Self");
+        // `Self` is known to implement its own trait; this lets default method
+        // bodies call other methods of the same trait on `self`.
+        selfType->bounds.push_back(t);
         std::unordered_map<std::string, TypePtr> tscope;
         tscope["Self"] = selfType;
         std::unordered_set<std::string> methodNames;
@@ -957,6 +1064,20 @@ void Sema::registerImpls() {
             }
         }
 
+        // Trait default methods: any trait method with a body that this impl
+        // does not override is injected as an implicit impl method. The body is
+        // deep-cloned so each impl gets its own copy checked and emitted with
+        // `Self` and impl generics substituted for that target type.
+        if (info->is_trait && info->trait) {
+            std::unordered_set<std::string> provided;
+            for (auto& mp : d->methods) provided.insert(mp->name);
+            for (auto& tmp : info->trait->methods) {
+                if (!tmp->body) continue;
+                if (provided.count(tmp->name)) continue;
+                d->methods.push_back(cloneTraitDefaultMethod(tmp));
+            }
+        }
+
         // Every impl type parameter must occur in the target type.
         std::function<bool(const TypePtr&, int, int)> usesParam;
         usesParam = [&](const TypePtr& tIn, int owner, int index) -> bool {
@@ -1005,6 +1126,7 @@ void Sema::registerImpls() {
             mi.trait = info->is_trait ? info->trait : nullptr;
             mi.is_trait_method = info->is_trait;
             std::unordered_map<std::string, TypePtr> mscope = tscope;
+            if (info->is_trait) mscope["Self"] = target;
             std::unordered_set<std::string> mtypeNames;
             for (auto& tp : d->type_params) mtypeNames.insert(tp.name);
             for (size_t ti = 0; ti < m->type_params.size(); ++ti) {
@@ -1107,6 +1229,12 @@ void Sema::registerImpls() {
                     if (m.name == tm->name) { found = &m; break; }
                 }
                 if (!found) {
+                    if (tm->body) {
+                        // Default methods are injected above, so this should be
+                        // unreachable.
+                        fail(d->loc, "internal error: default trait method '" + tm->name +
+                                         "' was not injected");
+                    }
                     fail(d->loc, "trait impl for '" + info->trait->name +
                                      "' is missing method '" + tm->name + "'");
                 }
@@ -1249,10 +1377,17 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
             current_type_params_[impl->decl->type_params[i].name] = impl->type_params[i];
         }
         if (method) {
+            if (impl->is_trait) current_type_params_["Self"] = impl->target;
             for (size_t i = 0; i < method->method_type_params.size(); ++i) {
                 current_type_params_[method->decl->type_params[i].name] =
                     method->method_type_params[i];
             }
+        }
+    } else if (method && method->is_trait_method && method->trait) {
+        // Standalone check of a trait default method body: `Self` is the
+        // trait's own abstract Self type.
+        if (!method->param_types.empty()) {
+            current_type_params_["Self"] = method->param_types[0];
         }
     } else {
         for (size_t i = 0; i < fn->resolved_type_params.size(); ++i) {
@@ -1303,6 +1438,28 @@ void Sema::checkAllBodies() {
     for (FnDecl* fn : res_.top_functions) {
         if (fn->is_extern) continue;
         checkFunctionBody(fn, nullptr, nullptr);
+    }
+    // Check trait default method bodies once against the trait's abstract Self
+    // type. This catches errors even for traits without impls and prevents
+    // default bodies from depending on concrete impl details (e.g. fields or
+    // inherent methods of the implementing type).
+    for (auto& tp : prog_.traits) {
+        TraitDecl* t = tp.get();
+        for (auto& mp : t->methods) {
+            FnDecl* m = mp.get();
+            if (!m->body) continue;
+            MethodInfo tmp;
+            tmp.decl = m;
+            tmp.name = m->name;
+            tmp.has_self = !m->params.empty() && m->params[0].is_self;
+            tmp.params = m->params;
+            tmp.param_types = m->resolved_params;
+            tmp.self_type = m->resolved_params.empty() ? nullptr : m->resolved_params[0];
+            tmp.ret_type = m->resolved_ret;
+            tmp.is_trait_method = true;
+            tmp.trait = t;
+            checkFunctionBody(m, nullptr, &tmp);
+        }
     }
     for (auto& ip : res_.impls) {
         ImplInfo* impl = ip.get();

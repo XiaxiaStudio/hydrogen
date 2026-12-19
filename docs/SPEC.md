@@ -179,6 +179,15 @@ impl<T> Box<T> { ... }              // 泛型固有实现
 trait Show { fn show(self) -> String }
 impl Show for Point { fn show(self) -> String { ... } }
 impl<T: Show> Show for Box<T> { ... }
+
+trait Greeter {
+    fn name(self) -> String
+    fn greet(self) -> String { "Hello, " + self.name() + "!" }
+}
+impl Greeter for Point {
+    fn name(self) -> String { "Point" }
+    // greet 可省略，使用默认实现
+}
 ```
 
 - 固有方法/静态方法用 `impl Type { ... }`。
@@ -187,7 +196,10 @@ impl<T: Show> Show for Box<T> { ... }
 - 实例方法和静态方法都可以带自身泛型参数（`impl<T> Box<T> { fn map<U>(...) }`）；trait 实现中的方法暂不支持自身泛型参数。
 - 每个类型的方法名不能重复（跨多个 impl 也如此）。
 - 静态方法名不能与枚举变体名冲突。
-- trait 方法必须带 `self`，不支持 trait 默认方法、关联类型、泛型 trait 方法、`dyn Trait`。
+- trait 方法必须带 `self`，不支持关联类型、泛型 trait 方法、`dyn Trait`。
+- trait 方法可以只写签名（必须由每个实现提供），也可以带函数体（默认方法）。实现可以省略带默认体的方法，也可以提供同名方法覆盖它；覆盖方法的签名必须与 trait 声明一致。缺少没有默认体的方法仍报错。
+- 默认方法体可访问 `self`、调用同一 trait 的其他方法（默认方法或必须实现的方法）、使用参数/返回类型以及 `Self`（表示实现类型）；默认方法体在 trait 自身的抽象 `Self` 上做类型检查，不能访问具体实现的字段或固有方法。
+- 省略默认方法时，语义分析会按每个 impl 的目标类型替换 `Self` 与 impl 泛型参数，为该 impl 生成默认方法的副本，其分派与代码生成方式与普通 trait 实现方法相同；默认方法的调用点解析（包括 `T: Trait` 泛型约束上的调用）与 trait 声明方法一致。
 - trait 实现中的方法必须与 trait 声明签名一致，且不能多出方法。
 - trait 实现自身可带泛型参数和约束；trait 实现中的方法不能带额外类型参数。
 - 一个 trait 对同一个类型定义只能实现一次（包括泛型实现，例如 `impl<T> Show for Box<T>` 后不能再为 `Box<Int>` 单独实现）。
@@ -403,7 +415,9 @@ match value {
 
 ## 7. Trait 与分派
 
-- trait 方法声明只写签名；实现必须提供所有方法。
+- trait 方法声明可以只写签名（必须实现）或带默认方法体（实现可省略或覆盖）。
+- 默认方法体可调用同 trait 的其他方法（含其他默认方法）以及 `Self`；默认方法在 `Self` 抽象类型上独立检查，因此不能依赖某个实现的字段或固有方法。
+- 省略的默认方法会按 impl 目标替换 `Self`/impl 泛型后参与静态分派与代码生成，覆盖的方法优先于默认实现。
 - 方法调用解析：
   1. 接收者为类型参数：在其约束 trait 中查找方法；
   2. 接收者为用户结构体/枚举：先找固有方法，再找 trait 实现；
@@ -537,6 +551,6 @@ match value {
 见 [ROADMAP.md](ROADMAP.md)。0.4.0 已包含：包管理/项目模式、格式化器、基础 LSP、C/C++ FFI（原生动态 ELF + C++ 包装互操作）、线程/Channel（原生 clone/futex）、JSON、时间/进程/TCP（IPv4/localhost）、ARM64 原生后端（完整核心语言 + 运行时模块 + 并发 + test 模式）、x86-64 编码器/ELF 生成器（未接入 H 后端）。仍需后续版本：
 
 - 原生后端：TCP DNS/IPv6；FFI 阶段二/三（[ffi] abi、头文件解析/校验、数据符号与回调、`--ffi-symbol`、线程内 FFI）；性能优化（Array<Bool> 位打包、排序内联/内省排序、运行时字复制、寄存器/目标导向代码生成、内联/循环优化等，见 docs/PERF_PLAN.md）；默认后端切换与彻底移除 C++ 后端/外部语言工具链；x86-64 Linux 原生后端（`src/x64.*` 编码器/ELF 已就绪但未接入代码生成）与 x86-64 Windows 目标（PE64）；自举
-- 类型系统：`dyn Trait`、trait 默认方法、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型/Box、迭代器协议
+- 类型系统：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型/Box、迭代器协议
 - 工具链：调试器/DWARF、LSP 补全/重命名/文档符号、包注册表与发布、正则/TLS/加密/压缩标准库、Windows/macOS 支持
 - 语言：宏、反射、`unsafe` 块、async/await、结构化并发/有界 channel
