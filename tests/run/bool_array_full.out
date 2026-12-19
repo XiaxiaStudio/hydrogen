@@ -1,0 +1,53 @@
+a=[true, false, true, true] len=4 idx=true str=[true, false, true, true] fmt=[true, false, true, true]
+a2=[false, true, false, true]
+on=2 wsum=2
+empty=[] is_empty=true len=0
+v=[true, false, true, false, true, false, true, false, true, false, true, false] len=12
+pops=Some(false) Some(true) Some(false) rest=[true, false, true, false, true, false, true, false, true]
+rem=true v=[true, true, false, true, false, true, false, true, false, true, false]
+rev=[false, true, false, true, false, true, false, true, false, true, true]
+contains=true true false
+slices=[] [true, false, true] [false, true, false, true, false, true, false, true, false, true, true] []
+first_last=Some(false) Some(true) None None
+cleared=[] len=0 is_empty=true
+filled=[true, true, true, true, true] [false, false, false] [true, true, true, true] []
+orig=[true, true] copy=[false, true]
+after_mutate orig=[true, true] mutated=[false, true, true]
+ret=[false, false, true]
+assigned=[true, false] orig=[true, true]
+closure cap=[false, false] cfn0=true mk=[true, true, true] capmap=[false, true]
+inv=[false, true, false, true, false] mapped_int=[1, 0, 1, 0, 1] filtered=[true, true, true]
+sum=3 red_bool=false mapped_bools=[true, false, true, false, true] nested_map=[[true, false], [false, true], [true, false], [false, true], [true, false]]
+any=true all=false any_false=true all_empty=true
+all_true=true find=Some(false) find_none=None
+eq=true true true false false
+s1=Flags { name: a, bits: [true, false] } s2=Flags { name: a, bits: [true, false] } s3=Flags { name: a, bits: [false, false, true] }
+s_eq=true true desc=Flags(a, [true, false])
+field=[true, true] pop=Some(false)
+grid=[[true, true], [false, true], [], [true, true, true]] len=4 g01=true
+grid=[[false, true], [false, true], [], [true, true, true]]
+gcopy=[[true, true], [false, true], [], [true, true, true]] geq=false
+g3=[[true, true], [true], [], [true, true, true]] glast=Some([true, true, true]) gfirst=Some([true, true]) gslice=[[false, true], []]
+2 1 0 3 
+m_a=[true, false, true] m_b=[false] meq=true mlen=2 mkeys_len=2 mkeys_has=true
+m1={only: [true]}
+vals_len=2 any=true all=false count=1
+mone={k: true} get=false
+bk_len=2 has_t=true has_f=true get_t=yes get_f=no
+bv_len=2 any=true all=false count=1
+bt_one={true: false} bb_eq=true
+os=Some([true, false]) on=None eq=true true
+os=Some([true, false]) oa=[false, false]
+osmap=Some(2) known=true def=[false, true]
+ob=Some(false) unwrap=false eq=true
+rr=Ok([true, true]) re=Err(nope)
+rr_eq=true true
+state=Set([true, false, true]) Unset true
+ga=[true] gb=[true, false]
+box=[true, false] len=2 add=[true, false, true]
+box2=[true, false, false] 3
+all_of=true false make_filled=[false, false]
+bit=1 0 false true
+tdescribe=Flags(tr, [true, false, false]) boxdesc=Box([true, false])
+mixed=Flags { name: fmt, bits: [false, true] } nested=[Flags { name: x, bits: [true] }]
+fmt_args=[true, false] Some([false]) {z: [true]}

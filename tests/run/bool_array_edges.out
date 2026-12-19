@@ -1,0 +1,30 @@
+sg=[true] [false] 1
+ap=[true, false, true, false]
+s=Flags { name: x, bits: [false, true] }
+m_a=[true] mv=[true, false]
+got=Some([true]) missing=None
+m_a=[true] gotv=[false]
+m_a=[true] sl=[false]
+grid=[[true]] row=[false]
+empty pop=None first=None last=None
+after clear push=[false] cap? len=1
+osmap=Some([true, false]) andthen=Some(2)
+os=Some([true, false]) os2=Some([true, false]) osu=[false, false]
+matched=[true, false]
+nested_eq=true to_str=[[true], []] fmt=[true]
+map_bool_keys=2
+klen=2 sum=1
+full=[true, false, true, false, false]
+litpop=Some(false) lit=[true]
+mb2_len=2 false true
+loop br=2
+rmap=Ok([true, false]) rmap2=Err(e)
+nested2=true
+bool_eq=true false
+m_a=[true] mcopy_a=[true, false]
+mba={true: [true, false]} mba_val=[true, false] vals_len=1 vals0=[true, false]
+first_bit=Some(true) None
+from_int=[false, true, true] from_str=[false, true, true]
+pick=true first0=true
+assign_unit=() seq2=[false, true, true]
+map_index_assign=2
