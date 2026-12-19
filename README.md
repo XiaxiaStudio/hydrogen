@@ -25,6 +25,7 @@ make bench              # 基准测试（H 原生 / 手写 C++ 参考 / Go / Jav
 make test-sanitize      # ASan/UBSan 检查（编译器 + 原生构建 + 程序管线）
 make fuzz               # 确定性 fuzz 冒烟测试
 make fuzz-campaign      # 可复现大规模变异 fuzz campaign（--cases/--seed）
+make test-large-frame   # 随机大帧程序 ARM64 vs x64 差分验证
 
 ./build/hydrogen run examples/hello.hy
 ./build/hydrogen run examples/fizzbuzz.hy

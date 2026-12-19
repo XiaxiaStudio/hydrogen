@@ -14,7 +14,7 @@ SRCS := src/lexer.cpp src/parser.cpp src/types.cpp src/sema.cpp src/common.cpp \
 OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS))
 HEADERS := $(wildcard src/*.hpp)
 
-.PHONY: all clean test test-sanitize test-x64 test-x64-audit fuzz fuzz-campaign examples bench install
+.PHONY: all clean test test-sanitize test-x64 test-x64-audit test-large-frame fuzz fuzz-campaign examples bench install
 
 all: $(BIN)
 
@@ -50,6 +50,9 @@ test-x64: $(BIN)
 
 test-x64-audit: $(BIN)
 	python3 tests/x64_corpus_audit.py
+
+test-large-frame: $(BIN)
+	python3 tests/x64_large_frame_diff.py
 
 examples: $(BIN)
 	@for f in examples/*.hy; do \
