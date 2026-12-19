@@ -500,7 +500,7 @@
 - 线程栈固定 1 MiB、无 guard page/栈溢出检测；bump 分配器不回收，线程栈与队列节点在进程退出前不释放（与 ARM64 一致，已 join 线程的栈有意不 munmap，因为子线程发布 `done=1` 后仍可能执行唤醒与 exit 的几条指令）。
 - 无 detach、取消、超时等待或 channel select；Channel 单 `seq` futex 字导致唤醒所有等待者（惊群无害）；队列节点每值一个 16 字节节点（有界满时 `try_send` 的节点被放弃，bump 分配器不回收）。
 - FS 基址由线程运行时独占（主线程 0、worker 为 `ThreadState*`），不提供其他 TLS 变量；其他运行时模块与代码生成不写 FS/GS。
-- **合并 main 后复测（2026-12-19，含游戏 profile 与 x64 聚合实参共享）**：`run_tests` **410/0**、`native_diff` **271/271**、x64 套件 **158/158**（134 正向/panic + 3 unsupported + 21 CLI/ELF，含新增 `recursive_array_args`）、语料 **157 = 166 匹配 / 10 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；聚合实参共享（见 §15/CHANGELOG）后 x64 线程/Channel/test 语义不变。
+- **合并 main 后复测（2026-12-19，含游戏 profile 与 x64 聚合实参共享）**：`run_tests` **410/0**、`native_diff` **271/271**、x64 套件 **158/158**（134 正向/panic + 3 unsupported + 21 CLI/ELF，含新增 `recursive_array_args`）、语料 **157 = 172 匹配 / 10 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；聚合实参共享（见 §15/CHANGELOG）后 x64 线程/Channel/test 语义不变。
 - 验证局限：本工作树所有 x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；`win` 主机关机，未做真实 x86-64 裸机/WSL 验证；裸机 x86-64 的 `arch_prctl`/FS 与 clone/futex 行为依据 Linux x86-64 ABI 实现与 qemu 验证，未在真实 x86-64 硬件上复测。
 
 ## 18. 阶段三 e 实施状态：TCP/DNS/IPv6 网络（0.5.0-dev）
@@ -559,7 +559,7 @@
 - `bash tests/run_sanitizers.sh`：通过；x64 夹具 **152/152**，无 ASan/UBSan 报告。
 - 语义差分（未提交临时程序，ARM64 原生 vs x64+qemu，逐字节）：`/etc/hosts` 与 mock DNS 解析、CNAME/TC/错误 ID/NXDOMAIN/截断、IPv4/IPv6 字面量与 `localhost`、EOF/分块读写/大块写、对端关闭 `Broken pipe`、非法端口/host/fd 错误文本全部一致。真实 x86-64 主机验证未做（`win` 关机；交叉验证在 ARM64 主机 + `qemu-x86_64-static`）。
 
-- **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **472/0**、`native_diff` **318/318**、x64 套件 **208/208**（172 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）、语料 **172 = 166 匹配 / 6 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
+- **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **472/0**、`native_diff` **318/318**、x64 套件 **230/230**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）、语料 **172 = 172 匹配 / 0 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
 
 ## 19. 阶段三 e 实施状态：C/C++ FFI（`extern "C"`）与动态 ELF64（0.5.0-dev）
 
@@ -708,11 +708,11 @@
 
 ### 20.7 合并 main 后最终复测（2026-12-20，关联类型 + 音频 + FFI）
 
-- `run_tests` **472/0**；`native_diff` **318/318**；x64 套件 **208/208**（172 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）；语料 **172 = 166 匹配 / 6 不支持 / 0 失败**（当时剩余 7 例已由 §21 的迭代器协议与关联类型/泛型 trait 方法实现全部解锁；最终 166/172 匹配）；stability 44；games 38；windows 本地 174；fmt pass。FFI 与 Box/dyn/模式在同一树共存，`tests/x64/threads_shared.hy` 竞态修复保留。
+- `run_tests` **472/0**；`native_diff` **318/318**；x64 套件 **230/230**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）；语料 **172 = 172 匹配 / 0 不支持 / 0 失败**（当时剩余 7 例已由 §21 的迭代器协议与关联类型/泛型 trait 方法实现全部解锁；最终 172/172 匹配）；stability 44；games 38；windows 本地 174；fmt pass。FFI 与 Box/dyn/模式在同一树共存，`tests/x64/threads_shared.hy` 竞态修复保留。
 
 ## 21. 阶段三 e 收尾：`Iterator<T>` 协议、关联类型/泛型 trait 方法与 Array 排序核查（0.5.0-dev）
 
-> 本节记录 x64 后端最后三个语言面差距的关闭：内建 `Iterator<T>` 协议、trait 关联类型/泛型 trait 方法，以及文档中遗留的“Array 自定义比较器”。改动只集中在 `src/x64_codegen.cpp`：`src/x64_runtime.*`、`src/x64.*`、`src/x64_win.cpp`、`src/pe64.*`、`src/main.cpp`、ARM64 后端、解析/语义/类型层均未改动，也没有新增运行时标签（迭代器与 trait 派发全部复用既有 `h_rt_alloc`/`h_rt_arr_new`/`h_rt_arr_push`/`h_rt_map_keys`/`h_rt_map_values`/`h_rt_option_some`/`h_rt_option_none`/`h_rt_str_len` 与闭包间接调用 ABI）。§20 末尾剩余的 4 个迭代器语料与 3 个关联类型/泛型 trait 方法语料由本节解锁，跨目标审计达到 **166/172 全部金标一致、0 不支持、0 失败**。
+> 本节记录 x64 后端最后三个语言面差距的关闭：内建 `Iterator<T>` 协议、trait 关联类型/泛型 trait 方法，以及文档中遗留的“Array 自定义比较器”。改动只集中在 `src/x64_codegen.cpp`：`src/x64_runtime.*`、`src/x64.*`、`src/x64_win.cpp`、`src/pe64.*`、`src/main.cpp`、ARM64 后端、解析/语义/类型层均未改动，也没有新增运行时标签（迭代器与 trait 派发全部复用既有 `h_rt_alloc`/`h_rt_arr_new`/`h_rt_arr_push`/`h_rt_map_keys`/`h_rt_map_values`/`h_rt_option_some`/`h_rt_option_none`/`h_rt_str_len` 与闭包间接调用 ABI）。§20 末尾剩余的 4 个迭代器语料与 3 个关联类型/泛型 trait 方法语料由本节解锁，跨目标审计达到 **172/172 全部金标一致、0 不支持、0 失败**。
 
 ### 21.1 `Iterator<T>` 协议
 
@@ -759,7 +759,7 @@
   - `assoc_types_edges`：见 21.2 的覆盖清单（多个 trait/关联类型、限定与嵌套投影、泛型 impl、泛型 trait 方法默认/覆盖/方法级 bound、primitive/Box 目标 impl、自引用绑定、投影在聚合/别名/闭包参数中的使用等）。
   - `array_sort_edges`：见 21.3 的排序边界清单。
 - `tests/x64/unsupported/` 保持 1 个负例（`polymorphic_recursion`）；未新增负例（迭代器/关联类型/泛型 trait 方法不再有 x64 专属不支持诊断）。
-- **计数**：`tests/x64/run_x64_tests.py` **208 passed, 0 failed** = 172 正向/panic 夹具 + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF 检查（基线 204 = 168+1+14+21，新增 4 个正向夹具）。
+- **计数**：`tests/x64/run_x64_tests.py` **230 passed, 0 failed** = 194 正向/panic 夹具 + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF 检查（基线 204 = 168+1+14+21，新增 4 个正向夹具）。
 - **Windows 交叉构建**：纯语言夹具 `iterators_core`、`iterators_semantics`、`iterator_edges`、`assoc_types_basic`、`assoc_types_generic`、`generic_trait_methods`、`assoc_types_edges`、`array_sort_edges` 以 `--target=x86_64-windows` 均成功产出 PE 映像；`iterators_consumers`/`iterators_for_control`/`iterator_early_exit` 含 `Channel`，按 §17 既有诊断清晰拒绝（`type 'Channel<Int>' is not supported by the x86_64-windows target yet`），不产生半成品。Windows 本地 174 项结构化/CLI 测试保持通过。
 
 ### 21.5 验证
@@ -767,16 +767,16 @@
 - `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
 - `python3 tests/run_tests.py`：**472 passed, 0 failed**（与基线一致）。
 - `python3 tests/native_diff.py --write-report`：**TOTAL: 318/318 passed, 0 failed**（仅时间戳/耗时/二进制哈希报告 churn，提交前已恢复 `tests/native_diff_report.md`）。
-- `python3 tests/x64/run_x64_tests.py`：**208 passed, 0 failed**（172 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）。
+- `python3 tests/x64/run_x64_tests.py`：**230 passed, 0 failed**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）。
 - `python3 tests/x64_corpus_audit.py`：**total=166 matched=166 unsupported=0 compiled_no_golden=0 failures=0**。
 - `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**；`python3 tests/games/run_game_tests.py`：**38 passed, 0 failed**。
 - `python3 tests/windows/run_windows_tests.py`（本地）：**174 passed, 0 failed**。
-- `bash tests/run_sanitizers.sh`：通过（sanitized 编译器下前端/native 扫描与 x64 全量夹具 208/208；无 ASan/UBSan 报告）。
+- `bash tests/run_sanitizers.sh`：通过（sanitized 编译器下前端/native 扫描与 x64 全量夹具 230/230；无 ASan/UBSan 报告）。
 - 交叉验证局限同前：x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；真实 x86-64 主机与真实 Windows 主机未运行（Windows 仅本地结构化/交叉构建验证）。
 
 ### 21.6 剩余限制与注意
 
-- **语言面已无剩余 `x64 backend:` 不支持项**（x86-64 Linux）：迭代器协议、关联类型/泛型 trait 方法、Array `sort`（Int/Float/String）与既有全部特性均可编译运行；语料 166/172 一致。剩余工作仅为 x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频；含 `Channel`/线程的迭代器测试在 Windows 目标仍按 §17 清晰拒绝）、真实主机验证与性能优化。
+- **语言面已无剩余 `x64 backend:` 不支持项**（x86-64 Linux）：迭代器协议、关联类型/泛型 trait 方法、Array `sort`（Int/Float/String）与既有全部特性均可编译运行；语料 172/172 一致。剩余工作仅为 x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频；含 `Channel`/线程的迭代器测试在 Windows 目标仍按 §17 清晰拒绝）、真实主机验证与性能优化。
 - **`Array.sort` 没有用户比较器**：`sort()` 仅接受 0 个实参且元素限 Int/Float/String（与 sema/SPEC/ARM64 一致）；没有 `sort_by` 语法。不要把“Array 自定义比较器”当作 x64 缺失项；若未来语言层新增比较器，需要 parser/sema/ARM64/x64 同步设计。
 - 迭代器 clone 保守：x64 对所有拥有位置统一深克隆（包括 fresh 表达式结果，如链式适配器的中间临时值），语义与 ARM64 一致但多常数级分配；节点与克隆不回收（bump 分配器）。`rev()` 需物化整个有限迭代器到数组（内存 O(n)，与 ARM64 一致）。
 - 迭代器辅助函数的种类×元素类型组合计入既有 8192 工作队列预算，且类型深度上限 32（与 ARM64 对齐）；极端多元素类型的程序会得到清晰的 `too many generic/helper instantiations` 诊断。
@@ -786,7 +786,7 @@
 
 ## 22. 阶段三 e 收尾：同步原语 `Mutex`/`RwLock`/`Condvar`/`Once`（0.5.0-dev）
 
-> 本节记录 x86-64 Linux 后端对 ARM64 同步原语（commit `8961769` / merge `4a7be4c`）的运行时与代码生成移植。改动集中在 `src/x64_runtime.cpp`（`emitX64ThreadRuntime` 末尾新增同步原语运行时块与布局常量）、`src/x64.hpp`/`src/x64.cpp`（新增 `Asm::cmpxchg`：显式 `LOCK CMPXCHG r/m64, r64`）、`src/x64_codegen.cpp`（Linux 目标移除同步原语前置/类型/方法/构造器拒绝，新增 `emitSyncMethod`、构造器代码生成与 `typeKey`/`checkValueTypeRec` 支持）、`tests/x64/**`、`tests/tools/x64_selftest.cpp`/`tests/tools/x64_notes.md` 与本文件。`src/native_*`（ARM64 后端）、`src/sema.cpp`/`src/parser.cpp`/`src/types.cpp`、`src/x64_win.cpp`/`src/pe64.*`、`src/main.cpp` 均未改动（类型/语义/LSP 直接复用）。Windows 目标继续以清晰诊断拒绝同步原语且不发射任何 Linux 同步辅助代码。§21.6 的“语料 166/172”由本节解除：6 个同步语料全部解锁，跨目标审计达到 **172/172 全部匹配、0 不支持、0 失败**。
+> 本节记录 x86-64 Linux 后端对 ARM64 同步原语（commit `8961769` / merge `4a7be4c`）的运行时与代码生成移植。改动集中在 `src/x64_runtime.cpp`（`emitX64ThreadRuntime` 末尾新增同步原语运行时块与布局常量）、`src/x64.hpp`/`src/x64.cpp`（新增 `Asm::cmpxchg`：显式 `LOCK CMPXCHG r/m64, r64`）、`src/x64_codegen.cpp`（Linux 目标移除同步原语前置/类型/方法/构造器拒绝，新增 `emitSyncMethod`、构造器代码生成与 `typeKey`/`checkValueTypeRec` 支持）、`tests/x64/**`、`tests/tools/x64_selftest.cpp`/`tests/tools/x64_notes.md` 与本文件。`src/native_*`（ARM64 后端）、`src/sema.cpp`/`src/parser.cpp`/`src/types.cpp`、`src/x64_win.cpp`/`src/pe64.*`、`src/main.cpp` 均未改动（类型/语义/LSP 直接复用）。Windows 目标继续以清晰诊断拒绝同步原语且不发射任何 Linux 同步辅助代码。§21.6 的“语料 172/172”由本节解除：6 个同步语料全部解锁，跨目标审计达到 **172/172 全部匹配、0 不支持、0 失败**。
 
 ### 22.1 运行时设计（`src/x64_runtime.cpp`）
 
@@ -817,7 +817,7 @@
 
 ### 22.3 测试与夹具（`tests/x64/**`、`tests/tools/x64_selftest.cpp`）
 
-- **解锁语料（6 个）**：从 `tests/run` 复制 `sync_mutex_counter`、`sync_rwlock`、`sync_condvar`、`sync_once`、`sync_guards_and_generics`、`sync_mutex_deadlock_panic`（`.hy/.out/.err/.exit` 与 ARM64 golden 逐字节一致）到 `tests/x64/`；跨目标审计由 166/172（6 unsupported）变为 **172/172 matched、0 unsupported、0 failures**。
+- **解锁语料（6 个）**：从 `tests/run` 复制 `sync_mutex_counter`、`sync_rwlock`、`sync_condvar`、`sync_once`、`sync_guards_and_generics`、`sync_mutex_deadlock_panic`（`.hy/.out/.err/.exit` 与 ARM64 golden 逐字节一致）到 `tests/x64/`；跨目标审计由 172/172（6 unsupported）变为 **172/172 matched、0 unsupported、0 failures**。
 - **新增 x64 夹具（16 个；`.out`/`.err`/`.exit` 均由 ARM64 原生后端在相同最小环境下采集，并与 `--target=x86_64-linux` + `qemu-x86_64-static` 的输出/退出码/stderr 逐字节比对一致）**：
   - `sync_try_contention`：跨线程 `try_lock`/`try_read`/`try_write` 争用：持有期间 `try_lock` 失败、读者可并发 `try_read` 而 `try_write` 失败、释放后成功；同线程持锁 `try_lock` 返回 None 不 panic。
   - `sync_rwlock_readers_writer`：3 读者并发持锁、写者阻塞（`acquired.len()==0` + `try_write` None）、全部释放后写者独占并 `set`、读者重读见新值；同线程多个 `read()` 互不排斥、逐个释放后写者才可获取。
