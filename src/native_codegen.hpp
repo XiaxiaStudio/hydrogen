@@ -238,6 +238,9 @@ private:
     // 0/1 values); all other element types use 8-byte slots at data + idx*8.
     void emitLoadElem(int arrReg, int idxReg, int dstReg, const TypePtr& elemType);
     void emitStoreElem(int arrReg, int idxReg, int valReg, const TypePtr& elemType);
+    // Bit-packed Bool array store of a compile-time constant (arrReg/idxReg preserved;
+    // clobbers only X16-X18). Avoids the general canonicalisation and re-indexing.
+    void emitStoreBoolConst(int arrReg, int idxReg, bool value);
     // Bool-array fast-path helpers: tryLoadLocalDirect loads a non-env local
     // into dstReg without going through X0; emitSimpleValueToReg returns a
     // register holding a simple operand (promoted local reg, literal, or
