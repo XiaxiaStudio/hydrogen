@@ -26,6 +26,7 @@
 // The pointer helpers at the top (x11_ptr_*) are unsafe and exist only for this
 // backend and its tests: they read/write raw C memory on little-endian Linux.
 import "gfx.hy"
+import "cptr.hy"
 
 // --- Xlib (prototypes in x11_min.h) ----------------------------------------
 extern "C" fn XOpenDisplay(name: Int) -> Int;
@@ -58,15 +59,6 @@ extern "C" fn XLookupString(event: Int, buffer: Int, nbytes: Int, keysym: Int, s
 extern "C" fn XInternAtom(display: Int, name: String, only_if_exists: Int) -> Int;
 extern "C" fn XSetWMProtocols(display: Int, window: Int, protocols: Int, count: Int) -> Int;
 extern "C" fn XDestroyWindow(display: Int, window: Int) -> Int;
-
-// --- libc (not in x11_min.h; default raw-64 ABI) ---------------------------
-extern "C" fn malloc(n: Int) -> Int;
-extern "C" fn free(p: Int) -> Unit;
-extern "C" fn memset(dst: Int, c: Int, n: Int) -> Int;
-extern "C" fn memcpy(dst: Int, src: String, n: Int) -> Int;
-// memmove returns its destination pointer, declared as String so the FFI copies
-// the bytes at `dst` (a small NUL-terminated scratch window) into an H string.
-extern "C" fn memmove(dst: Int, src: Int, n: Int) -> String;
 
 // X11 event type numbers (X11/X.h).
 const X11_EVENT_KEY_PRESS: Int = 2

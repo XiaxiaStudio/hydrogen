@@ -1,0 +1,19 @@
+clip: tone frames=4410 len=4410 hash=21ffb3bd056eaab2 same=true
+clip: beep frames=2205 hash=0d889bb017f0a3d7
+clip: noise frames=4410 hash=1f4d5e57739d9d9c nonsilent=true
+clip: notes frames=7938 hash=0d047c1cb50489f8
+clip: wav_mono frames=16 len=16 rate=44100 ch=1 hash=22a27a69475d2d21
+mix: wav_mono hash=40ed430d6b4f84d9 voices_left=0
+clip: wav_stereo frames=12 len=24 rate=48000 ch=2 hash=7b062524fdf50cd7
+mix: wav_stereo_48k first=-5000 last=-2700 voices_left=0 hash=3fd1afd4ebdbbd83
+mix: wav_stereo_44k hash=4d33fff51a4282fb voices_left=0
+mix: deterministic frames=200 h1=1a532918f971d8dc h2=1a532918f971d8dc eq=true
+mix: volume full=1000 half=500 zero=0
+mix: pan left_l=1000 left_r=0 center_l=1000 center_r=1000 right_l=0 right_r=1000
+mix: clip single=30000 hi=32767 lo=-32768 pos_hash=4bdb14ba9ba9403f neg_hash=77b40ecb5e1245f3
+mix: loop eq=true voices_left=1 hash=088a485c0f5b922b
+mix: fade_in first=0 first_r=0 peak=1000 voices_left=0
+mix: fade_out peak=1000 last=0 last_r=0 voices_left=0
+mix: rate r200_eq=true r50_eq=true h200=6cdee254723be323 h50=4e945b4bd107c923
+sink: frames=200 writes=2 len=400 pcm_len=800 hash=08b0de620983c511 direct_hash=08b0de620983c511 eq=true hash_eq=true
+hash: samples=088a485c0f5b922b empty=14650fb0739d0383 init=14650fb0739d0383

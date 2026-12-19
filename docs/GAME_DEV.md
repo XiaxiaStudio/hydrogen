@@ -2,35 +2,40 @@
 
 This guide covers the pure-H 2D game library in `stdlib/gfx/`, the example games
 in `examples/games/`, the deterministic headless workflow, the optional X11
-window backend, and the limits of the current implementation.
+window backend, the optional ALSA audio backend, and the limits of the current
+implementation.
 
 Everything in `stdlib/gfx/` is plain Hydrogen source (no compiler changes, no
-third-party libraries, no FFI except the optional X11 module). The library is
-imported with relative paths because H resolves imports relative to the
-importing file:
+third-party libraries, no FFI except the optional `x11.hy` and `alsa.hy`
+modules). The library is imported with relative paths because H resolves
+imports relative to the importing file:
 
 ```hydrogen
 // from examples/games/*.hy or tests/run/*.hy
 import "../../stdlib/gfx/gfx.hy"
 ```
 
-`gfx.hy` is the umbrella import (all pure modules). `x11.hy` is imported
-separately and requires C FFI build flags (see [X11 backend](#x11-backend)).
+`gfx.hy` is the umbrella import (all pure modules, including `audio.hy`).
+`x11.hy` and `alsa.hy` are imported separately and require C FFI build flags
+(see [X11 backend](#x11-backend) and [Audio](#8-audio-audiohy-alsahy-alsa_minh)).
 
 Quick start (deterministic headless run of an example game):
 
 ```sh
 make -j4
 ./build/hydrogen run examples/games/snake.hy \
-    --include stdlib/gfx/x11_min.h --link X11 -- --headless --frames 90
-python3 tests/games/run_game_tests.py      # assets, codecs, examples, PNG/X11 checks
+    --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h \
+    --link X11 --link asound -- --headless --frames 90
+python3 tests/games/run_game_tests.py      # assets, codecs, examples, PNG/X11/audio checks
 ```
 
-> The example games import `x11.hy`, so their builds always pass
-> `--include stdlib/gfx/x11_min.h --link X11`. Headless mode never opens a
-> display; the dynamic ELF only links `libX11.so.6` when a display is actually
-> opened. The pure library and the `tests/run/game_*.hy` tests need no FFI
-> flags at all.
+> The example games import `x11.hy` directly and `alsa.hy` via `game_common.hy`,
+> so their builds always pass `--include stdlib/gfx/x11_min.h --include
+> stdlib/gfx/alsa_min.h --link X11 --link asound`. Headless mode never opens a
+> display and never opens an audio device unless `--audio` is given; the
+> dynamic ELF links `libX11.so.6` and `libasound.so.2`. The pure library
+> (`gfx.hy` including `audio.hy`) and the `tests/run/game_*.hy` tests need no
+> FFI flags at all.
 
 ---
 
@@ -442,6 +447,8 @@ machines.
 | `--script PATH` | headless input script (otherwise a built-in demo script) |
 | `--seed N` | deterministic RNG seed (snake 7, tetris 3, pong 5) |
 | `--fps N` | interactive frame rate (default 30) |
+| `--audio` | enable generated SFX through ALSA (default off; never opens a device without it) |
+| `--audio-device NAME` | ALSA PCM device for `--audio` (default `"default"`; `"null"` for tests; implies `--audio`) |
 | `--help` | usage text |
 
 Game behavior (all deterministic, integer-only):
@@ -459,6 +466,14 @@ Game behavior (all deterministic, integer-only):
   wins, `R` restarts. Output events: `goal frame=N side=left|right score=L-R`,
   `gameover frame=N winner=... score=L-R`, `restart ...`, `final ...`.
 
+With `--audio` the examples also play generated SFX (pure-H tones/noise/note
+sequences; no audio files): snake eat/game over/restart; tetris line
+clear/move/rotate/soft drop/game over/restart; pong paddle bounce/goal/win/
+lose/restart.  Audio is strictly additive: without `--audio` no device is
+opened and every stdout line and pixel hash is unchanged.  With `--audio` a
+headless run prints one trailing `audio frames=N hash=<16 hex>` line; see
+[Audio](#8-audio-audiohy-alsahy-alsa_minh) for details and the ALSA flags.
+
 Interactive controls: Snake/Tetris Arrows or WASD, Pong Up/Down or W/S; `R`
 restart after game over; `Esc` quits. Closing the window via the window manager
 sends `WM_DELETE_WINDOW`, which becomes `InputEvent::Quit`.
@@ -473,20 +488,24 @@ needed; `stdlib/gfx/x11_min.h` contains minimal prototypes that the FFI
 scanner reads).
 
 Build/run (the presence of `extern` declarations makes the program a dynamic
-ELF linked against `libX11.so.6`, `libc.so.6` and `libm.so.6`):
+ELF linked against `libX11.so.6`, `libasound.so.2`, `libc.so.6` and
+`libm.so.6` — the example games also import `alsa.hy` via `game_common.hy`):
 
 ```sh
-# headless (still passes FFI flags because the example imports x11.hy)
+# headless (still passes FFI flags because the example imports x11.hy/alsa.hy)
 ./build/hydrogen run examples/games/snake.hy \
-    --include stdlib/gfx/x11_min.h --link X11 -- --headless --frames 90
+    --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h \
+    --link X11 --link asound -- --headless --frames 90
 
 # interactive window (needs DISPLAY / XWayland)
 ./build/hydrogen run examples/games/snake.hy \
-    --include stdlib/gfx/x11_min.h --link X11 -- --interactive
+    --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h \
+    --link X11 --link asound -- --interactive
 
 # compile-only check (no display needed)
 ./build/hydrogen build examples/games/tetris.hy -o /tmp/tetris \
-    --include stdlib/gfx/x11_min.h --link X11
+    --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h \
+    --link X11 --link asound
 ```
 
 `--link X11` resolves `libX11.so.6` from the standard library directories (on
@@ -568,7 +587,7 @@ Automated CI cannot open a real window, so perform this on a Linux desktop
 session (X11 or XWayland) and record the result:
 
 1. `make -j4`, then
-   `./build/hydrogen run examples/games/snake.hy --include stdlib/gfx/x11_min.h --link X11 -- --interactive`
+   `./build/hydrogen run examples/games/snake.hy --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- --interactive`
    * a 288x208 window titled "Hydrogen Snake" opens and is immediately painted
      (dark background, HUD text, border, snake, food);
    * Arrow keys / WASD steer; the snake cannot reverse into itself;
@@ -583,6 +602,9 @@ session (X11 or XWayland) and record the result:
 3. Repeat for `pong.hy --interactive` (Window "Hydrogen Pong"): Up/Down moves
    the cyan left paddle, the red CPU paddle follows the ball, goals update the
    score, reaching 5 shows the winner overlay, `R` restarts, Esc quits.
+   Add `--audio` to each command, or see the separate
+   [manual desktop audio checklist](#manual-desktop-audio-checklist) for
+   sound output.
 4. Check that the window repaints correctly after being covered/uncovered
    (the examples redraw every frame; no Expose handling is needed).
 5. Run each example `--headless --frames 90 --out /tmp/gfx-frames`, open a
@@ -596,7 +618,267 @@ session (X11 or XWayland) and record the result:
 
 ---
 
-## 8. Build, import and test layout
+## 8. Audio (`audio.hy`, `alsa.hy`, `alsa_min.h`)
+
+Audio has two layers: a pure-H deterministic mixer (part of `gfx.hy`, no FFI
+flags) and an optional ALSA output backend (`alsa.hy`, imported separately and
+requiring FFI flags).
+
+### Mixer (`audio.hy`)
+
+Everything in `audio.hy` is integer-only H (Q15 fixed point, no Float, no
+device I/O), so mixed output is byte-identical across runs and machines.
+
+* **`AudioClip`** — immutable PCM16 clip: `rate` (Hz), `channels` (1 mono or 2
+  stereo), `frames`, `samples: Array<Int>` (signed 16-bit; interleaved L,R for
+  stereo).
+  * `gfx_audio_clip_from_wav(wav)` / `gfx_audio_load_wav(path) -> Result<AudioClip, String>`
+    convert a decoded WAV (`wav.hy`, PCM16 mono/stereo) into a clip.
+  * Generated clips (44.1 kHz mono; `_at` variants take an explicit sample rate
+    and validate 8000..192000 Hz, frequency 0..rate/2, volume 0..100):
+    * `gfx_audio_tone(freq, ms, volume, fade_ms)` / `gfx_audio_tone_at(rate, ...)`
+      — sine wave with linear fade in/out;
+    * `gfx_audio_beep(freq, ms)` — 44.1 kHz, 50% volume, 4 ms fades;
+    * `gfx_audio_noise(ms, seed, volume, fade_ms)` / `gfx_audio_noise_at(...)`
+      — deterministic LCG noise;
+    * `gfx_audio_notes([freq, ...], note_ms, volume, fade_ms)` / `..._at(...)`
+      — note sequence (0 = rest) for jingles.
+  * `gfx_audio_clip_hash(clip)` — deterministic 63-bit FNV-1a hash of rate,
+    channels, frames and samples.
+
+* **`AudioVoice`** — one playing instance:
+
+  | Field | Meaning |
+  |---|---|
+  | `clip` | index into the clip array passed to `render` |
+  | `pos` | source frame position in Q16.16 (65536 = one frame) |
+  | `rate` | playback rate in percent, clamped 25..400 (100 = original; 200 = octave up / half length; 50 = octave down / double length). Also resamples clips whose `rate` differs from the mixer rate. Nearest-neighbour, no interpolation/anti-aliasing. |
+  | `volume` | 0..100 (linear) |
+  | `pan` | -100 (left only) .. 0 (both channels at full gain) .. +100 (right only), linear balance |
+  | `looping` | loop the clip when it reaches the end (stays active until removed) |
+  | `fade_in` | output frames of linear fade-in from 0 at the start of the voice |
+  | `fade_out` | output frames of linear fade-out at the end of a non-looping voice (the final frame is 0); ignored for looping voices |
+  | `played` | output frames rendered so far (drives fades; reset by `gfx_audio_voice_seek`) |
+  | `done` | set when the voice finished; finished voices are dropped by `render` |
+
+  Constructors/helpers: `gfx_audio_voice_new(clip, volume, pan, looping)`,
+  `gfx_audio_voice_tuned(clip, volume, pan, looping, rate, fade_in, fade_out)`,
+  `gfx_audio_voice_seek(v, frame)` and `mixer.voice(clip, volume, pan, looping)`.
+  Voices are plain values: tweak fields on a `var v = ...`.
+
+* **`AudioMixer`** — output sample rate + active voices. The clips live in a
+  separate array owned by the caller and are passed read-only to `render`
+  (this matters for the bump allocator: a read-only argument is borrowed, so
+  the PCM arrays are not cloned on every render call).
+
+  | Function | Description |
+  |---|---|
+  | `AudioMixer::new()` | 44100 Hz, no voices |
+  | `AudioMixer::with_rate(rate)` | explicit output rate 8000..192000 Hz (panics otherwise), no voices |
+  | `mixer.voice(clip, volume, pan, looping)` | new `AudioVoice` at rate 100 with no fades |
+  | `mixer.register(v)` | returns a mixer with `v` added (only the small voice list is copied) |
+  | `mixer.clear_voices()` | returns a mixer with no voices |
+  | `mixer.render(clips, frames)` | mixes `frames` stereo output frames and returns `AudioRender { samples, mixer }`: `samples` holds `2 * frames` interleaved `L, R` signed 16-bit Ints (`-32768..32767`), `mixer` is the updated mixer (voices advanced, finished voices removed). Extra voices sum and saturate (no wrap). Deterministic Q15 integer arithmetic: voice gain = volume * 32768 / 100, pan gains, linear fades, `acc >> 15`, then clamp. |
+
+  Typical loop (see `examples/games/game_common.hy`):
+
+  ```hydrogen
+  var clips: Array<AudioClip> = []
+  clips.push(gfx_audio_tone(880, 70, 55, 4))       // or gfx_audio_load_wav(path)
+  var mixer = AudioMixer::new()
+  mixer = mixer.register(gfx_audio_voice_new(0, 80, 0, false))
+  let out = mixer.render(clips, 1470)             // 1470 frames = 33.3 ms at 44.1 kHz
+  mixer = out.mixer
+  // out.samples -> gfx_audio_alsa_write(handle, out.samples)   (ALSA path)
+  // or AudioSoftSink.write / gfx_audio_pcm16_bytes for tests and files
+  ```
+
+  `AudioSoftSink` records rendered audio for tests/headless runs:
+  `AudioSoftSink::new(mixer)`, `sink.write(clips, frames)` (returns the updated
+  sink, appending samples), `sink.pcm16()` (recorded samples as PCM16LE bytes),
+  `sink.hash_value()` (63-bit FNV-1a of all recorded samples), fields `frames`,
+  `writes`, `samples`, `hash`.  Hash helpers: `gfx_audio_hash_init()`,
+  `gfx_audio_hash_update(h, samples)`, `gfx_audio_hash_samples(samples)`;
+  `gfx_audio_pcm16_bytes(samples)` converts interleaved samples to a
+  little-endian PCM16 byte string (2 bytes/sample, 4 bytes per stereo frame;
+  handy for tests/files, but not used by the ALSA write path, which fills a C
+  buffer directly — see below).
+
+  `AudioMixer::render` never mutates `clips`; keep the clip array in a local
+  and pass it to `render` each time.  Avoid copying `AudioClip` *values* in the
+  audio loop (`let c = clips[i]` deep-clones `samples` — value semantics, see
+  [Performance notes](#11-performance-notes)).
+
+### ALSA backend (`alsa.hy`, `alsa_min.h`)
+
+`alsa.hy` is an optional `extern "C"` FFI module against `libasound.so.2`
+(no ALSA development headers are needed; `alsa_min.h` contains minimal
+prototypes read by the FFI scanner, and `cptr.hy` holds the shared
+`malloc/free/memset/memcpy/memmove` declarations used by both `x11.hy` and
+`alsa.hy`).  The API used is deliberately small and fits the 8-argument C FFI
+limit: `snd_pcm_open`, `snd_pcm_set_params` (7 arguments: S16_LE = 2,
+RW_INTERLEAVED = 3, 2 channels, rate, soft_resample = 1, latency in µs),
+`snd_pcm_writei`, `snd_pcm_recover`, `snd_pcm_drain`, `snd_pcm_close` and
+`snd_strerror`.  Output is fixed to stereo signed 16-bit little-endian
+interleaved at the mixer rate, with ALSA soft resampling enabled.
+
+Build/run any program importing `alsa.hy` with:
+
+```sh
+./build/hydrogen run <prog.hy> --include stdlib/gfx/alsa_min.h --link asound -- <args>
+./build/hydrogen build examples/games/snake.hy -o /tmp/snake \
+    --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound
+```
+
+`--link asound` resolves `libasound.so.2` from the standard library
+directories (on this machine `/lib/aarch64-linux-gnu/libasound.so.2`); an
+explicit path (`--link /lib/aarch64-linux-gnu/libasound.so.2`) also works.
+`--include` paths are resolved relative to the current working directory, so
+run from the repository root or pass absolute paths.  The example games import
+`alsa.hy` through `game_common.hy`; tests that only mix audio
+(`tests/run/game_audio.hy`, `tests/games/audio_selftest.hy`) need no flags.
+
+| Function | Description |
+|---|---|
+| `gfx_audio_alsa_open(device, rate, latency_ms) -> Result<AlsaOut, String>` | open a PCM playback device (stereo S16_LE, interleaved, soft resample, latency clamped 10..5000 ms). `device` is an ALSA PCM name (`"default"`, `"null"`, `"hw:0,0"`, ...). Returns a clear `Err("alsa: cannot open PCM device '...': <snd_strerror> (code N; is an audio device available?)")` when no device is usable — it never panics. |
+| `gfx_audio_alsa_open_default()` | `"default"`, 44100 Hz, 80 ms latency |
+| `gfx_audio_alsa_write(handle, samples) -> Result<Int, String>` | convert interleaved stereo PCM16 samples to S16_LE bytes in a temporary `malloc`'d C buffer (filled byte-by-byte with `memset` Int-only FFI calls, so no H heap allocation per sample) and write every frame; partial writes continue from the current offset, underruns/errors go through `snd_pcm_recover` and retry (bounded); returns frames written.  `snd_pcm_writei` is declared with `void *buffer` and receives the C buffer address as an Int handle. |
+| `gfx_audio_alsa_write_bytes(handle, bytes, frames) -> Result<Int, String>` | copy raw S16_LE interleaved stereo bytes (`frames` frames = 4 * frames bytes) into a temporary C buffer with one `memcpy` (preserving embedded NULs) and write them |
+| `gfx_audio_alsa_drain(handle) -> Result<Unit, String>` | wait until queued frames have played (safe on a closed handle) |
+| `gfx_audio_alsa_close(handle)` | close the PCM handle; `AlsaOut` copies share the handle, so close once |
+| `gfx_audio_alsa_strerror(rc) -> String` | `snd_strerror` text for an ALSA return code |
+
+`AlsaOut` is a small handle struct `{ pcm: Int, rate: Int }`.  Without a usable
+device `open` returns `Err`; headless/example runs without `--audio` never call
+ALSA at all and remain silent.  In this development environment `/dev/snd`
+lists `vc4-hdmi` cards, but opening `"default"` fails with ALSA error -524, so
+real speaker output is not exercised by automated tests; the ALSA `"null"`
+plugin (device name `"null"`) accepts the full open → set_params → writei →
+drain → close path and is used for tests.
+
+### Game integration (`--audio`, `--audio-device`)
+
+Audio is opt-in: without `--audio` (or `--audio-device`) the example games
+never open a device, never touch the mixer and their stdout, checkpoint pixel
+hashes and PNGs are byte-identical to the pre-audio goldens.  With `--audio`
+(or `--audio-device NAME`, which implies `--audio`) each game:
+
+* opens `--audio-device` (default `"default"`) at 44100 Hz with 80 ms latency
+  before running the game; a failure prints `snake: alsa: cannot open PCM
+  device ...` (game name prefix) on stdout and exits 1 — no panic;
+* queues generated SFX voices (`game_common.hy`: `game_sfx_bank()`,
+  `GAME_SFX_*` indices) on game events;
+* pumps `44100 / fps` stereo output frames per game frame in headless runs
+  (interactive runs pump the number of frames covering the elapsed wall-clock
+  time) through `mixer.render(clips, ...)` → `gfx_audio_alsa_write`, updating a
+  running FNV-1a hash of the mixed samples;
+* drains and closes the device on exit; a headless run prints one deterministic
+  trailing line `audio frames=<N> hash=<16 hex>` (frames actually written,
+  63-bit hash of all rendered samples).  Interactive runs print nothing extra
+  on success.
+
+SFX hooks (all generated in `game_common.hy`; no audio files):
+
+| Game | Events (clip) |
+|---|---|
+| Snake | eat (`GAME_SFX_EAT` 880 Hz blip), game over (`GAME_SFX_LOSE` descending notes), restart (`GAME_SFX_MOVE` 440 Hz blip) |
+| Tetris | line clear (`GAME_SFX_CLEAR` noise burst), move/rotate/soft drop (`GAME_SFX_MOVE`), game over (`GAME_SFX_OVER` low tone), restart (`GAME_SFX_MOVE`) |
+| Pong | paddle bounce (`GAME_SFX_PADDLE` 620 Hz blip, panned left/right), goal (`GAME_SFX_PADDLE` panned toward the conceding side), win/lose (`GAME_SFX_WIN` / `GAME_SFX_LOSE` note sequences), restart (`GAME_SFX_MOVE`) |
+
+`GameAudio` (`game_common.hy`) holds the ALSA handle, mixer, frame count, hash
+and error state; `game_audio_setup(args)`, `game_audio_play(a, clip, pan)`,
+`game_audio_pump(a, clips, frames)`, `game_audio_finish(a)` and
+`game_audio_summary(a)` wrap the lifecycle.  `clips` (the `game_sfx_bank()`
+array) is kept outside `GameAudio` and passed read-only to `pump` so the PCM
+samples are not copied per frame.
+
+### Manual desktop audio checklist
+
+Automated tests use the ALSA `null` device and cannot verify real speaker
+output.  On a Linux desktop with working ALSA output (and X11/XWayland for the
+interactive checks):
+
+1. `make -j4`, then
+   `./build/hydrogen run examples/games/snake.hy --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- --interactive --audio`
+   * a short 880 Hz blip plays when the snake eats food;
+   * a descending chime plays on game over; a 440 Hz blip on `R` restart;
+   * `Esc` quits cleanly (device drained and closed, no ALSA error output).
+2. Run `tetris.hy ... --interactive --audio`: 440 Hz blips on move/rotate/
+   soft drop, a noise burst on line clear, a low tone on game over.
+3. Run `pong.hy ... --interactive --audio`: a 620 Hz blip on paddle bounces
+   (panned left/right), a panned blip on goals, the ascending chime when the
+   player reaches 5 and the descending one when the CPU wins.
+4. `./build/hydrogen run examples/games/snake.hy <flags> -- --headless --frames 90 --audio`
+   prints `audio frames=132300 hash=...` and plays the demo script's sounds.
+5. Verify the same command **without** `--audio` opens no device (works on a
+   machine with no sound card; stdout is unchanged from the golden).
+6. `--audio --audio-device hydrogen_no_such_device` prints
+   `snake: alsa: cannot open PCM device 'hydrogen_no_such_device': ...` and
+   exits 1 (no panic).  ALSA/libasound may itself print diagnostic lines to
+   stderr for unknown PCM names — that is normal ALSA behaviour.
+7. `--audio-device null` runs the whole game with the ALSA null plugin (no
+   hardware, no audible sound) and the same deterministic audio summary.
+
+### Audio limitations
+
+* **No sound device in this environment** — automated coverage is headless:
+  the full ALSA call path is exercised with the `"null"` plugin and clean error
+  paths are verified; real playback was only desk-checked and needs the manual
+  desktop checklist above.
+* **Windows WinMM is not implemented** (W5 in the Windows target plan); this
+  backend is Linux/ALSA only.  Headless/pure mixing (`audio.hy`) is portable.
+* **ARM64 C FFI limits**: at most 8 integer/pointer arguments per C call;
+  `snd_pcm_open`'s pointer-to-pointer out parameter is handled by passing a
+  malloc'd 8-byte slot and reading the handle byte-by-byte via `memmove`
+  (`cptr.hy`), assuming little-endian 64-bit Linux.  No callbacks, structs by
+  value, or variadic ALSA calls are used.
+* **No hardware mixing / device management**: one blocking PCM device per
+  process, stereo S16_LE only, no device enumeration, no per-stream volume
+  (only mixer gains), no latency tuning beyond `snd_pcm_set_params`, no
+  non-blocking/poll mode, no xrun statistics.
+* **Resampling is nearest-neighbour only** (rate conversion and pitch/rate
+  changes; no interpolation filter, so large upsamples alias).  Fades are
+  linear; looping voices ignore `fade_out`.
+* **Bump allocator (no reclaim)**: `render` allocates a fresh sample array,
+  which is copied once into the returned `AudioRender`; ALSA writes use a
+  temporary C buffer (`malloc`/`free`, not the H heap) filled with `memset`, so
+  they do not grow the H heap; `AudioSoftSink.write` appends into a flat array
+  (O(n) per write — use few large writes), and `gfx_audio_pcm16_bytes` builds a
+  2-bytes-per-sample array of one-byte strings joined by `gfx_join_strings`
+  (O(n log n) bytes; test/helper use only).  Keep the clip array read-only in
+  the loop; copying an `AudioClip` deep-clones its samples, and copying an
+  `AudioVoice` value in a per-frame loop also allocates (the mixer updates
+  voice fields in place with direct field assignments instead).  Per-frame
+  allocations are small and linear in `frames * active_voices`, never
+  quadratic in clip length; a 30 fps game with `--audio` grows the H heap by
+  roughly 50 KB per rendered frame (about 1.5 MB/s).
+* **Headless `--audio`** mixes all frames as fast as the device accepts them
+  (no real-time pacing: a headless run pumps `frames * 44100 / fps` frames
+  deterministically).  Interactive mode pumps enough frames to cover the
+  elapsed wall-clock time (`monotonic_ms`, 1..500 ms per iteration) and sleeps
+  `1000 / fps` ms, so audio follows the device clock; output latency is roughly
+  the ALSA buffer (80 ms) plus one frame.  Low-latency streaming is a 1.x item.
+
+### Audio tests
+
+* `tests/run/game_audio.hy` (+ `.out`): auto-run by `tests/run_tests.py` and
+  checked by the x64 corpus audit (pure H: generated clips, in-memory WAV →
+  mixer, determinism, volume/pan/clip, loop/fade/rate, soft sink, hashes).
+* `tests/games/audio_selftest.hy` (+ `golden/audio_selftest.out`): pure mixer
+  self-test using the committed WAV assets via `gfx_audio_load_wav`.
+* `tests/games/alsa_selftest.hy`: built with
+  `--include stdlib/gfx/alsa_min.h --link asound` and run with `null`
+  (open/set_params/writei/drain/close, bad device, bad rate, closed-handle
+  errors); `run_game_tests.py` skips the ALSA checks when `libasound.so.2` is
+  absent or `HGFX_SKIP_ALSA=1`.
+* `tests/games/run_game_tests.py`: 38 checks in total, including 10 audio
+  checks (selftest golden + properties, ALSA compile/roundtrip, headless
+  `--audio --audio-device null` determinism for all examples, audio CLI/device
+  error paths).
+
+---
+
+## 9. Build, import and test layout
 
 ```
 stdlib/gfx/
@@ -614,33 +896,42 @@ stdlib/gfx/
   input.hy        keys, events, InputState, script parser
   headless.hy     checkpoints, capture helpers, hex formatting
   assets.hy       file load/save helpers, format sniffing
+  audio.hy        pure-H audio: clips, voices, mixer, soft sink, hashes
+  cptr.hy         shared libc heap/pointer externs for the FFI backends
   x11.hy          optional X11 window backend (FFI)
   x11_min.h       minimal X11 prototypes for the FFI scanner
+  alsa.hy         optional ALSA PCM output backend (FFI)
+  alsa_min.h      minimal ALSA prototypes for the FFI scanner
   tools/          gen_font.py, gen_bytes.py (regenerate data tables)
 
 examples/games/
-  game_common.hy  shared CLI/script/checkpoint helpers
-  snake.hy  tetris.hy  pong.hy
+  game_common.hy  shared CLI/script/checkpoint helpers + GameAudio/SFX bank
+  snake.hy  tetris.hy  pong.hy   (optional --audio / --audio-device hooks)
 
 tests/run/game_*.hy (+ .out)     auto-run by tests/run_tests.py (pure, no FFI flags)
 tests/games/
-  run_game_tests.py              heavier runner (assets, codecs, examples, PNG/X11)
+  run_game_tests.py              heavier runner (assets, codecs, examples, PNG/X11/audio)
   make_assets.py                 deterministic asset + corrupt-fixture generator
   assets/                        committed fixtures (PNG/BMP/WAV/corrupt)
   scripts/                       committed input scripts for the example goldens
-  golden/                        expected outputs for the asset and example runs
-  game_assets.hy  x11_selftest.hy
+  golden/                        expected outputs for asset/example/audio self-tests
+  game_assets.hy  x11_selftest.hy  audio_selftest.hy  alsa_selftest.hy
 ```
 
 Import notes:
 
 * Imports are resolved relative to the importing file and share a flat
-  namespace. Library symbols are prefixed (`gfx_*`, `x11_*`, `GFX_*`, `X11_*`,
-  `Canvas`, `Image`, `GfxCmd`, `InputState`, `InputEvent`, `InputScript`, `Wav`,
-  `FrameCapture`); avoid reusing those names in games.
-* `tests/run/game_*.hy` import `../../stdlib/gfx/gfx.hy`.
+  namespace. Library symbols are prefixed (`gfx_*`, `gfx_audio_*`, `x11_*`,
+  `alsa_*`, `GFX_*`, `X11_*`, `ALSA_*`, `AUDIO_*`, `GAME_*`, `Canvas`, `Image`,
+  `GfxCmd`, `InputState`, `InputEvent`, `InputScript`, `Wav`, `FrameCapture`,
+  `AudioClip`, `AudioVoice`, `AudioMixer`, `AudioRender`, `AudioSoftSink`,
+  `AlsaOut`, `GameAudio`); avoid reusing those names in games.
+* `tests/run/game_*.hy` import `../../stdlib/gfx/gfx.hy` (which includes
+  `audio.hy`), so they need no FFI flags.
 * `examples/games/*.hy` import `../../stdlib/gfx/gfx.hy`, `x11.hy` and
-  `game_common.hy`.
+  `game_common.hy` (which imports `alsa.hy`), so they are built with
+  `--include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11
+  --link asound`.
 * Regenerate data tables with `python3 stdlib/gfx/tools/gen_font.py` and
   `python3 stdlib/gfx/tools/gen_bytes.py` (`--check` verifies them);
   regenerate fixtures with `python3 tests/games/make_assets.py --check`.
@@ -650,11 +941,11 @@ Import notes:
 ```sh
 make -j4
 python3 tests/run_tests.py                 # includes tests/run/game_*.hy goldens
-python3 tests/games/run_game_tests.py      # assets, codecs, examples, PNG/X11 cross-checks
+python3 tests/games/run_game_tests.py      # assets, codecs, examples, PNG/X11/audio cross-checks
 ./build/hydrogen fmt --check --quiet
 ```
 
-`tests/games/run_game_tests.py` (about 8 s) checks: committed assets match the
+`tests/games/run_game_tests.py` (about 10 s) checks: committed assets match the
 generator; `game_assets.hy` golden (PNG color types/filters/compression styles,
 BMP 8/24/32 + top-down, WAV mono/stereo + corrupt inputs, all error messages);
 the three games' default and scripted headless runs against goldens; every
@@ -662,7 +953,14 @@ saved checkpoint PNG is decoded by an independent pure-Python PNG decoder and
 its recomputed FNV hash must equal the hash printed by H; determinism;
 argument error handling; X11 compile-only builds of all examples, the compiled
 binary running headless, `x11_selftest.hy` (pointer helpers and synthetic
-XEvent decoding), and the clean `--interactive` failure without `DISPLAY`.
+XEvent decoding), and the clean `--interactive` failure without `DISPLAY`;
+audio: `audio_selftest.hy` golden + mixer property checks (determinism,
+volume/pan/clip, loop/fade/rate, WAV clip → mixer, soft sink),
+`alsa_selftest.hy` compile + `null`-device roundtrip and error paths,
+headless `--audio --audio-device null` determinism for all three examples
+(frame lines unchanged), and audio CLI/device error paths.  38 checks total
+(10 audio); audio/ALSA checks are skipped with `HGFX_SKIP_ALSA=1` or when
+`libasound.so.2` is missing (the examples themselves still link `asound`).
 
 To exercise a game with a custom script:
 
@@ -672,13 +970,15 @@ frame 4 keydown right
 frame 8 keyup right
 frame 20 keydown R
 EOF
-./build/hydrogen run examples/games/snake.hy --include stdlib/gfx/x11_min.h --link X11 -- \
+./build/hydrogen run examples/games/snake.hy \
+    --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h \
+    --link X11 --link asound -- \
     --headless --frames 120 --seed 27 --script /tmp/demo.input --out /tmp/frames
 ```
 
 ---
 
-## 9. Game loop example
+## 10. Game loop example
 
 A minimal deterministic + interactive game loop (the pattern used by the
 examples):
@@ -740,7 +1040,7 @@ errors and exit 1.)
 
 ---
 
-## 10. Performance notes
+## 11. Performance notes
 
 Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
 0.5.0-dev native backend, bump allocator (memory is never freed):
@@ -784,8 +1084,27 @@ Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
   XFillRectangle requests and are cheap; image blits fall back to one
   XFillRectangle per source pixel (see limitations), so avoid large blits in
   X11 mode until the XImage path is enabled.
+* **Audio mixing** (`audio.hy`) is Q15 integer math, linear in
+  `frames * active_voices`; a 30 fps game pumps 1470 stereo frames per frame
+  (2940 samples).  `mixer.render(clips, frames)` borrows `clips` (a read-only
+  argument is not cloned), fills a preallocated sample array, wraps it in
+  `AudioRender` (one copy), and drops finished voices.  Avoid copying
+  `AudioClip` values in the audio loop: `let c = clips[i]` deep-clones the PCM
+  array; likewise avoid copying whole `AudioVoice` values per frame (direct
+  field assignments `vs[i].pos = vs[i].pos + step` allocate nothing, whereas
+  `let v = vs[i]` allocates a struct copy per iteration).  The ALSA write path
+  fills a `malloc`'d C buffer with `memset` (Int-only FFI calls, no H heap
+  growth).  `gfx_audio_pcm16_bytes` (tests/helpers) is more expensive: it
+  allocates a 2-bytes-per-sample array of one-byte strings joined with
+  `gfx_join_strings` (O(n log n) bytes); `AudioSoftSink.write` appends into a
+  flat array (O(n) per write).  The bump allocator never frees, so a long
+  interactive session with `--audio` grows memory by the render output arrays
+  and `AudioRender` copy — roughly 50 KB per 30 fps frame (about 1.5 MB/s)
+  with short SFX; without `--audio` the audio engine is not called at all.
 * **Interactive pacing** uses `sleep_ms(1000 / fps)` after each frame (no
-  vsync); the examples target 30 fps.
+  vsync); the examples target 30 fps.  With `--audio` each frame also blocks
+  in `snd_pcm_writei` if the ALSA buffer is full, so audio pacing roughly
+  follows the device clock.
 * **Known compiler quirks to avoid** (reported; do not rely on them until
   fixed):
   * `expr - <literal >= 4096>` (and `var -= <literal >= 4096>`) currently
@@ -803,10 +1122,14 @@ Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
 
 ---
 
-## 11. Not in 1.0 (1.x items)
+## 12. Not in 1.0 (1.x items)
 
-* Audio playback (ALSA via FFI, WinMM): WAV decoding is implemented; output is
-  silent/headless only. No mixer, streaming, or low-latency audio.
+* Audio: Windows WinMM output (W5; Linux ALSA playback and the pure-H mixer
+  are implemented in `audio.hy`/`alsa.hy`), high-quality resampling
+  (interpolation, anti-aliasing), hardware mixing / multiple devices, music
+  streaming/compressed formats (MP3/OGG), MIDI, recording/capture, 3D/spatial
+  audio, low-latency streaming and real-time xrun feedback.  `fade_out` on
+  looping voices and non-linear fade curves are also future work.
 * X11: XImage/XPutImage presentation path (blocked by the 8-argument FFI
   limit), hardware-accelerated or shared-memory presentation, XKB detectable
   auto-repeat, IME/text input, window resize/scaling, cursor control, native
@@ -832,10 +1155,23 @@ Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
 
 ---
 
-## 12. Troubleshooting
+## 13. Troubleshooting
 
 * **`extern function ... requires at least one header`** — pass
-  `--include stdlib/gfx/x11_min.h` (any program importing `x11.hy` needs it).
+  `--include stdlib/gfx/x11_min.h` (programs importing `x11.hy`) and/or
+  `--include stdlib/gfx/alsa_min.h` (programs importing `alsa.hy`, including
+  the examples via `game_common.hy`); add `--link X11` / `--link asound`.
+* **`alsa: cannot open PCM device 'default': ...`** — no usable sound device
+  (or the process cannot access `/dev/snd`).  Without `--audio` the examples
+  stay silent and work; with `--audio` they print the ALSA error and exit 1.
+  Use `--audio-device null` to exercise the audio path without hardware.
+* **`cannot find library` / `--link asound`** — `libasound.so.2` (not the
+  `libasound.so` development symlink) is resolved from the standard library
+  directories; if it lives elsewhere pass the explicit path
+  (`--link /path/to/libasound.so.2`).
+* **Double free / crash on exit after closing audio** — `AlsaOut` copies share
+  the PCM handle; call `gfx_audio_alsa_close` once (the example helper
+  `game_audio_finish` does).
 * **`cannot resolve import`** — imports are relative to the importing file;
   keep the repository layout or adjust the import path.
 * **`x11: cannot open display`** — `DISPLAY` is unset or no X server is
