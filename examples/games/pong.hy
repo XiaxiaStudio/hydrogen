@@ -232,7 +232,7 @@ const PONG_DEFAULT_SCRIPT: String = "frames 200\n" + "frame 10 keydown up\n" + "
     "frame 130 keyup up\n"
 
 const PONG_USAGE: String = "Hydrogen Pong -- gfx example\n" +
-    "usage: hydrogen run examples/games/pong.hy --include stdlib/gfx/x11_min.h --link X11 -- [options]\n" +
+    "usage: hydrogen run examples/games/pong.hy --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- [options]\n" +
     "  --headless             run without a window (default)\n" +
     "  --interactive          open an X11 window (Up/Down or W/S, R restart, Esc quit)\n" +
     "  --frames N             headless frame count (default 200)\n" +
@@ -241,6 +241,8 @@ const PONG_USAGE: String = "Hydrogen Pong -- gfx example\n" +
     "  --script PATH          headless input script (see docs/GAME_DEV.md)\n" +
     "  --seed N               deterministic RNG seed (default 5)\n" +
     "  --fps N                interactive frame rate (default 30)\n" +
+    "  --audio                enable generated SFX through ALSA (default off)\n" +
+    "  --audio-device NAME    ALSA PCM device (default \"default\"; \"null\" for tests)\n" +
     "  --help                 show this help\n"
 
 fn pong_run_headless(args: GameArgs, script: InputScript) -> Int {
@@ -251,6 +253,17 @@ fn pong_run_headless(args: GameArgs, script: InputScript) -> Int {
             return 1
         }
     }
+    var ga = match game_audio_setup(args) {
+        Result::Ok(a) => a,
+        Result::Err(e) => {
+            println("pong: {}", e)
+            return 1
+        }
+    }
+    var sfx: Array<AudioClip> = []
+    if args.audio {
+        sfx = game_sfx_bank()
+    }
     var g = pong_init(args.seed)
     var input = gfx_input_state_new()
     var f = 0
@@ -260,16 +273,44 @@ fn pong_run_headless(args: GameArgs, script: InputScript) -> Int {
         g = pong_step(g, input)
         if g.score_l > before.score_l {
             println("goal frame={} side=left score={}-{}", f, g.score_l, g.score_r)
+            if args.audio {
+                ga = game_audio_play(ga, GAME_SFX_PADDLE, 40)
+            }
         }
         if g.score_r > before.score_r {
             println("goal frame={} side=right score={}-{}", f, g.score_l, g.score_r)
+            if args.audio {
+                ga = game_audio_play(ga, GAME_SFX_PADDLE,-40)
+            }
         }
         if before.alive && !g.alive {
             let side = if g.winner == 1 { "left" } else { "right" }
             println("gameover frame={} winner={} score={}-{}", f, side, g.score_l, g.score_r)
+            if args.audio {
+                let clip = if g.winner == 1 { GAME_SFX_WIN } else { GAME_SFX_LOSE }
+                ga = game_audio_play(ga, clip, 0)
+            }
         }
         if !before.alive && g.alive {
             println("restart frame={} score={}-{}", f, g.score_l, g.score_r)
+            if args.audio {
+                ga = game_audio_play(ga, GAME_SFX_MOVE, 0)
+            }
+        }
+        if args.audio {
+            // Paddle bounce: serve direction is unchanged only when no goal
+            // was scored this frame.
+            let no_goal = g.score_l == before.score_l && g.score_r == before.score_r
+            if g.alive == before.alive && no_goal && g.vx != before.vx {
+                let pan = if g.ball_x < PONG_W / 2 {-50 } else { 50 }
+                ga = game_audio_play(ga, GAME_SFX_PADDLE, pan)
+            }
+            ga = game_audio_pump(ga, sfx, game_audio_frames_per_tick(args))
+            if ga.failed {
+                let fin = game_audio_finish(ga)
+                println("pong: {}", ga.error)
+                return 1
+            }
         }
         if gfx_in_checkpoints(checkpoints, f) {
             let canvas = pong_render(g)
@@ -285,16 +326,36 @@ fn pong_run_headless(args: GameArgs, script: InputScript) -> Int {
     }
     println("final frame={} score={}-{} alive={} goals={} gameovers={}", args.frames - 1, g.score_l,
         g.score_r, g.alive, g.goals, g.gameovers)
+    if args.audio {
+        let fin = game_audio_finish(ga)
+        if fin.len() > 0 {
+            println("pong: {}", fin)
+            return 1
+        }
+        println("{}", game_audio_summary(ga))
+    }
     0
 }
 
 fn pong_run_interactive(args: GameArgs) -> Int {
+    var ga = match game_audio_setup(args) {
+        Result::Ok(a) => a,
+        Result::Err(e) => {
+            println("pong: {}", e)
+            return 1
+        }
+    }
+    var sfx: Array<AudioClip> = []
+    if args.audio {
+        sfx = game_sfx_bank()
+    }
     match x11_open("Hydrogen Pong", PONG_W, PONG_H) {
         Result::Ok(win) => {
             var g = pong_init(args.seed)
             var input = gfx_input_state_new()
             let noimg: Array<Image> = []
             let frame_ms = 1000 / args.fps
+            var last_audio_ms = monotonic_ms()
             var running = true
             while running {
                 let evs = x11_poll_events(win)
@@ -303,15 +364,50 @@ fn pong_run_interactive(args: GameArgs) -> Int {
                 if input.quit || gfx_key_down(input, GFX_KEY_ESC) {
                     running = false
                 } else {
+                    let before = g
                     g = pong_step(g, input)
+                    if args.audio {
+                        if g.score_l > before.score_l {
+                            ga = game_audio_play(ga, GAME_SFX_PADDLE, 40)
+                        } else if g.score_r > before.score_r {
+                            ga = game_audio_play(ga, GAME_SFX_PADDLE,-40)
+                        } else if before.alive && !g.alive {
+                            let clip = if g.winner == 1 { GAME_SFX_WIN } else { GAME_SFX_LOSE }
+                            ga = game_audio_play(ga, clip, 0)
+                        } else if !before.alive && g.alive {
+                            ga = game_audio_play(ga, GAME_SFX_MOVE, 0)
+                        } else if g.vx != before.vx {
+                            let pan = if g.ball_x < PONG_W / 2 {-50 } else { 50 }
+                            ga = game_audio_play(ga, GAME_SFX_PADDLE, pan)
+                        }
+                    }
                     x11_present(win, PONG_BG, pong_scene(g), noimg)
+                    if args.audio {
+                        let now_ms = monotonic_ms()
+                        let nframes = game_audio_frames_for_ms(now_ms - last_audio_ms)
+                        last_audio_ms = now_ms
+                        ga = game_audio_pump(ga, sfx, nframes)
+                        if ga.failed {
+                            running = false
+                        }
+                    }
                 }
                 sleep_ms(frame_ms)
             }
             x11_close(win)
+            if args.audio {
+                let fin = game_audio_finish(ga)
+                if fin.len() > 0 {
+                    println("pong: {}", fin)
+                    return 1
+                }
+            }
             0
         }
         Result::Err(e) => {
+            if args.audio {
+                let fin = game_audio_finish(ga)
+            }
             println("pong: {}", e)
             1
         }

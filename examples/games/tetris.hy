@@ -336,7 +336,7 @@ const TETRIS_DEFAULT_SCRIPT: String = "frames 120\n" + "frame 4 keydown left\n" 
     "frame 88 keydown down\n" + "frame 92 keydown down\n" + "frame 96 keydown down\n"
 
 const TETRIS_USAGE: String = "Hydrogen Tetris -- gfx example\n" +
-    "usage: hydrogen run examples/games/tetris.hy --include stdlib/gfx/x11_min.h --link X11 -- [options]\n" +
+    "usage: hydrogen run examples/games/tetris.hy --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- [options]\n" +
     "  --headless             run without a window (default)\n" +
     "  --interactive          open an X11 window (arrows/WASD, R restart, Esc quit)\n" +
     "  --frames N             headless frame count (default 120)\n" +
@@ -345,6 +345,8 @@ const TETRIS_USAGE: String = "Hydrogen Tetris -- gfx example\n" +
     "  --script PATH          headless input script (see docs/GAME_DEV.md)\n" +
     "  --seed N               deterministic RNG seed (default 3)\n" +
     "  --fps N                interactive frame rate (default 30)\n" +
+    "  --audio                enable generated SFX through ALSA (default off)\n" +
+    "  --audio-device NAME    ALSA PCM device (default \"default\"; \"null\" for tests)\n" +
     "  --help                 show this help\n"
 
 fn tetris_run_headless(args: GameArgs, script: InputScript) -> Int {
@@ -355,6 +357,17 @@ fn tetris_run_headless(args: GameArgs, script: InputScript) -> Int {
             return 1
         }
     }
+    var ga = match game_audio_setup(args) {
+        Result::Ok(a) => a,
+        Result::Err(e) => {
+            println("tetris: {}", e)
+            return 1
+        }
+    }
+    var sfx: Array<AudioClip> = []
+    if args.audio {
+        sfx = game_sfx_bank()
+    }
     var g = tetris_init(args.seed)
     var input = gfx_input_state_new()
     var f = 0
@@ -364,9 +377,30 @@ fn tetris_run_headless(args: GameArgs, script: InputScript) -> Int {
         g = tetris_step(g, input)
         if before.alive && !g.alive {
             println("gameover frame={} score={} lines={}", f, g.score, g.lines)
+            if args.audio {
+                ga = game_audio_play(ga, GAME_SFX_OVER, 0)
+            }
         }
         if !before.alive && g.alive {
             println("restart frame={} score={}", f, g.score)
+            if args.audio {
+                ga = game_audio_play(ga, GAME_SFX_MOVE, 0)
+            }
+        }
+        if args.audio {
+            if g.lines > before.lines {
+                ga = game_audio_play(ga, GAME_SFX_CLEAR, 0)
+            } else if g.score > before.score && g.alive == before.alive {
+                ga = game_audio_play(ga, GAME_SFX_MOVE, 0)
+            } else if before.alive && g.alive && (g.rot != before.rot || g.px != before.px) {
+                ga = game_audio_play(ga, GAME_SFX_MOVE,-20)
+            }
+            ga = game_audio_pump(ga, sfx, game_audio_frames_per_tick(args))
+            if ga.failed {
+                let fin = game_audio_finish(ga)
+                println("tetris: {}", ga.error)
+                return 1
+            }
         }
         if gfx_in_checkpoints(checkpoints, f) {
             let canvas = tetris_render(g)
@@ -382,16 +416,36 @@ fn tetris_run_headless(args: GameArgs, script: InputScript) -> Int {
     }
     println("final frame={} score={} lines={} alive={} gameovers={}", args.frames - 1, g.score,
         g.lines, g.alive, g.gameovers)
+    if args.audio {
+        let fin = game_audio_finish(ga)
+        if fin.len() > 0 {
+            println("tetris: {}", fin)
+            return 1
+        }
+        println("{}", game_audio_summary(ga))
+    }
     0
 }
 
 fn tetris_run_interactive(args: GameArgs) -> Int {
+    var ga = match game_audio_setup(args) {
+        Result::Ok(a) => a,
+        Result::Err(e) => {
+            println("tetris: {}", e)
+            return 1
+        }
+    }
+    var sfx: Array<AudioClip> = []
+    if args.audio {
+        sfx = game_sfx_bank()
+    }
     match x11_open("Hydrogen Tetris", TETRIS_W, TETRIS_H) {
         Result::Ok(win) => {
             var g = tetris_init(args.seed)
             var input = gfx_input_state_new()
             let noimg: Array<Image> = []
             let frame_ms = 1000 / args.fps
+            var last_audio_ms = monotonic_ms()
             var running = true
             while running {
                 let evs = x11_poll_events(win)
@@ -400,15 +454,46 @@ fn tetris_run_interactive(args: GameArgs) -> Int {
                 if input.quit || gfx_key_down(input, GFX_KEY_ESC) {
                     running = false
                 } else {
+                    let before = g
                     g = tetris_step(g, input)
+                    if args.audio {
+                        if before.alive && !g.alive {
+                            ga = game_audio_play(ga, GAME_SFX_OVER, 0)
+                        } else if !before.alive && g.alive {
+                            ga = game_audio_play(ga, GAME_SFX_MOVE, 0)
+                        } else if g.lines > before.lines {
+                            ga = game_audio_play(ga, GAME_SFX_CLEAR, 0)
+                        } else if g.score > before.score || g.rot != before.rot || g.px != before.px {
+                            ga = game_audio_play(ga, GAME_SFX_MOVE,-20)
+                        }
+                    }
                     x11_present(win, TETRIS_BG, tetris_scene(g), noimg)
+                    if args.audio {
+                        let now_ms = monotonic_ms()
+                        let nframes = game_audio_frames_for_ms(now_ms - last_audio_ms)
+                        last_audio_ms = now_ms
+                        ga = game_audio_pump(ga, sfx, nframes)
+                        if ga.failed {
+                            running = false
+                        }
+                    }
                 }
                 sleep_ms(frame_ms)
             }
             x11_close(win)
+            if args.audio {
+                let fin = game_audio_finish(ga)
+                if fin.len() > 0 {
+                    println("tetris: {}", fin)
+                    return 1
+                }
+            }
             0
         }
         Result::Err(e) => {
+            if args.audio {
+                let fin = game_audio_finish(ga)
+            }
             println("tetris: {}", e)
             1
         }

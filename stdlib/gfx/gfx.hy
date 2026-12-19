@@ -18,8 +18,11 @@
 //   input.hy    InputState, InputEvent, scripted headless input
 //   headless.hy deterministic checkpoints, PNG capture, hash lines
 //   assets.hy   load/save helpers
+//   audio.hy    pure-H PCM audio: clips, voices, mixer, soft sink
 //   x11.hy      optional X11 window backend via extern "C" (import separately:
 //               requires --include stdlib/gfx/x11_min.h --link X11)
+//   alsa.hy     optional ALSA PCM output backend via extern "C" (import
+//               separately: requires --include stdlib/gfx/alsa_min.h --link asound)
 import "color.hy"
 import "bytes.hy"
 import "font.hy"
@@ -32,3 +35,4 @@ import "canvas.hy"
 import "input.hy"
 import "headless.hy"
 import "assets.hy"
+import "audio.hy"
