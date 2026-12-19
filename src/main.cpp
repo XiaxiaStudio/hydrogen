@@ -36,8 +36,10 @@ struct BuildOptions {
     std::string output;
     std::vector<std::string> includes;
     std::vector<std::string> libs;
-    std::vector<std::string> ffiAbi;   // --ffi-abi name=kind overrides (native FFI)
+    std::vector<std::string> ffiAbi;          // --ffi-abi name=kind overrides (native FFI)
+    std::vector<std::string> manifestFfiAbi;  // [ffi.abi] entries (lower priority than CLI)
     std::vector<fs::path> searchPaths;
+    std::vector<fs::path> ffiSearchPaths;     // project root/include roots for headers + DSOs
 };
 
 struct CompileOutput {
@@ -47,9 +49,14 @@ struct CompileOutput {
 };
 
 void applyProjectOptions(const Project& p, BuildOptions& opts) {
-    for (auto& root : p.includeRoots) opts.searchPaths.push_back(root);
+    for (auto& root : p.includeRoots) {
+        opts.searchPaths.push_back(root);
+        opts.ffiSearchPaths.push_back(root);
+    }
+    opts.ffiSearchPaths.push_back(p.root);
     for (auto& inc : p.manifest.ffiIncludes) opts.includes.push_back(inc);
     for (auto& lib : p.manifest.ffiLibs) opts.libs.push_back(lib);
+    for (auto& abi : p.manifest.ffiAbi) opts.manifestFfiAbi.push_back(abi);
 }
 
 std::optional<Project> findProjectFromCwd() {
@@ -168,7 +175,8 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
                                      bool testMode = false,
                                      const std::vector<std::string>& includes = {},
                                      const std::vector<std::string>& libs = {},
-                                     const std::vector<std::string>& ffiAbi = {}) {
+                                     const std::vector<std::string>& ffiAbi = {},
+                                     const std::vector<fs::path>& ffiSearchPaths = {}) {
     Program prog;
     std::set<std::string> loaded;
     loadFile(input, prog, loaded, searchPaths);
@@ -178,6 +186,26 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
     ffi.includes = includes;
     ffi.libs = libs;
     ffi.abiOverrides = ffiAbi;
+    // Resolution order for headers/libraries: project root and entry/include
+    // roots, then the directory of the source file, then cwd and system dirs
+    // (handled inside native_ffi).
+    for (auto& p : ffiSearchPaths) {
+        std::string s = fs::absolute(p).lexically_normal().string();
+        if (std::find(ffi.searchPaths.begin(), ffi.searchPaths.end(), s) == ffi.searchPaths.end()) {
+            ffi.searchPaths.push_back(s);
+        }
+    }
+    {
+        std::error_code ec;
+        fs::path absInput = fs::absolute(input, ec);
+        fs::path dir = absInput.parent_path();
+        if (!dir.empty()) {
+            std::string s = dir.lexically_normal().string();
+            if (std::find(ffi.searchPaths.begin(), ffi.searchPaths.end(), s) == ffi.searchPaths.end()) {
+                ffi.searchPaths.push_back(s);
+            }
+        }
+    }
     NativeCodegen ng(prog, result, std::move(ffi));
     return ng.generate(testMode);
 }
@@ -276,8 +304,11 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
     bool wantNative = (opts.backend == "native" || opts.backend == "auto") && !opts.emit_cpp;
     if (wantNative) {
         try {
+            std::vector<std::string> abi = opts.manifestFfiAbi;
+            abi.insert(abi.end(), opts.ffiAbi.begin(), opts.ffiAbi.end());
             std::vector<uint8_t> image = compileToNative(input, opts.searchPaths, testMode,
-                                                         opts.includes, opts.libs, opts.ffiAbi);
+                                                         opts.includes, opts.libs, abi,
+                                                         opts.ffiSearchPaths);
             writeBinaryFile(bin, image);
             br.status = 0;
             return br;
@@ -335,9 +366,10 @@ void printUsage(std::ostream& os) {
        << "With no input file, build/run/check/test use the nearest hydrogen.toml.\n\n"
        << "Environment:\n"
        << "  CXX   C++ compiler used by the generated-code backend (default: g++)\n"
-       << "FFI (native backend): --include <hdr> selects C headers (presence check), --link <lib>\n"
-       << "maps to DT_NEEDED (m/stdc++/c/... or a .so name/path), --ffi-abi name=kind overrides\n"
-       << "the C return ABI (s32|u32|s64|u64|f64|cstr|bool|void|raw).\n";
+       << "FFI (native backend): --include <hdr> selects C headers (parsed for prototypes and ABI\n"
+       << "inference), --link <lib> maps to DT_NEEDED (m/stdc++/c/... or a .so name/path; located\n"
+       << "DSOs are validated and get DT_RUNPATH), --ffi-abi name=kind overrides the C return ABI\n"
+       << "(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n";
 }
 
 bool parseBuildFlag(const std::string& arg, BuildOptions& opts) {

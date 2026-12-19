@@ -35,9 +35,13 @@ enum class CAbiRet {
 };
 
 struct NativeFfiOptions {
-    std::vector<std::string> includes;      // --include / [ffi] includes (non-empty check only in phase 1)
+    std::vector<std::string> includes;      // --include / [ffi] includes
     std::vector<std::string> libs;          // --link / [ffi] libs (raw values)
-    std::vector<std::string> abiOverrides;  // --ffi-abi name=kind entries
+    std::vector<std::string> abiOverrides;  // --ffi-abi name=kind entries (also [ffi.abi])
+    // Project roots / source directory used to resolve relative --include and
+    // --link entries (header and DSO search). The current directory and the
+    // standard system directories are always searched after these.
+    std::vector<std::string> searchPaths;
 };
 
 // One imported C/C++ symbol for the dynamic ELF builder.
@@ -79,3 +83,134 @@ std::string ffiPltLabel(const std::string& symbol);
 // True for C integer kinds that are passed in full 64-bit registers (used when
 // normalising a C `bool`-like result: 64-bit kinds must test x0, not w0).
 bool cAbiIsWideInt(CAbiRet ret);
+
+// ---------------------------------------------------------------------------
+// Phase 2: C header prototype parsing, ABI inference and signature checks
+// ---------------------------------------------------------------------------
+
+// Classification of a C parameter/return type as seen in a header prototype.
+// Only the scalar/pointer subset the native FFI can pass or receive is
+// classified; anything else (structs by value, function pointers, references,
+// long double, ...) causes the declaration to be skipped.
+enum class CTypeKind {
+    Unknown,
+    Void,
+    Bool,
+    Float32,    // C float: NOT compatible with H Float (which is an IEEE double)
+    Double,
+    SInt32,     // int, signed int, int32_t, pid_t...
+    UInt32,     // unsigned int, uint32_t...
+    SInt64,     // long, long long, ssize_t, int64_t, ptrdiff_t, time_t...
+    UInt64,     // unsigned long, unsigned long long, size_t, uint64_t...
+    SIntSmall,  // char, signed char, short, int8_t, int16_t
+    UIntSmall,  // unsigned char, unsigned short, uint8_t, uint16_t
+    CharPtr,    // char*, const char*
+    VoidPtr,    // void* (and const void*)
+    Ptr,        // any other pointer type (handle convention with H Int)
+};
+
+struct CProtoType {
+    CTypeKind kind = CTypeKind::Unknown;
+    std::string text;  // normalized spelling, e.g. "const char *" / "unsigned int"
+    bool isConst = false;
+};
+
+struct CFunctionProto {
+    std::string name;
+    CProtoType ret;
+    std::vector<CProtoType> params;
+    bool variadic = false;
+    bool zeroParams = false;  // `f(void)` / `f()`
+    std::string header;       // resolved header file path
+    int line = 0;             // line of the function name in the header
+
+    // Human-readable prototype, e.g. "int add(int, int)".
+    std::string signature() const;
+};
+
+struct HeaderParseOutcome {
+    std::vector<CFunctionProto> prototypes;
+    std::vector<std::string> parsedFiles;
+    std::vector<std::string> missingHeaders;
+};
+
+// Resolves a --include value to a readable header file. Strips <...>/"...",
+// searches relativeToDir (for nested quoted includes), the project search
+// paths, the current directory, /usr/local/include and /usr/include. Returns
+// nullopt when no candidate exists.
+std::optional<std::string> resolveFfiHeaderPath(const std::string& include,
+                                                const std::vector<std::string>& searchPaths,
+                                                const std::string& relativeToDir = {});
+
+// Best-effort parser for C/C++ headers: strips comments and preprocessor
+// lines, follows quoted #include directives (depth-limited), handles
+// extern "C" blocks, attributes and multi-line declarations, skips anything
+// it does not understand safely, and keeps the first parseable prototype per
+// function name.
+HeaderParseOutcome parseFfiHeaders(const std::vector<std::string>& includes,
+                                   const std::vector<std::string>& searchPaths);
+
+// Maps a C return type to the native FFI return ABI kind. Returns nullopt for
+// types without a safe mapping (C float, char/short integer returns): callers
+// fall back to the built-in table/override/default raw.
+std::optional<CAbiRet> inferAbiFromCProto(const CProtoType& ret);
+
+// Hydrogen-side extern parameter/return categories.
+enum class FfiHType { Int, Float, Bool, String, Unit };
+
+// Compares an H extern declaration against a parsed C prototype. Returns an
+// empty string when compatible, otherwise a human-readable diagnostic naming
+// the offending parameter/return type and including the C signature and
+// header location. Variadic prototypes accept H parameter counts >= the
+// named parameters (only the named prefix is type-checked).
+std::string checkFfiSignature(const std::vector<FfiHType>& params, FfiHType ret,
+                              const CFunctionProto& proto);
+
+// ---------------------------------------------------------------------------
+// Phase 2: DSO validation and link metadata
+// ---------------------------------------------------------------------------
+
+struct ElfLibraryInfo {
+    std::string path;
+    std::string soname;
+    std::vector<std::string> needed;
+    std::vector<std::string> runpaths;        // own DT_RUNPATH/DT_RPATH entries (split on ':')
+    std::vector<std::string> definedSymbols;  // global/weak defined .dynsym names
+    bool symbolTableValid = false;            // false when .dynsym could not be enumerated
+};
+
+struct FfiResolvedLibrary {
+    std::string spec;      // original --link / [ffi] libs entry
+    std::string needed;    // DT_NEEDED name emitted for it
+    std::string path;      // located file path (empty when not found)
+    std::string soname;    // DT_SONAME if the located file had one
+    bool located = false;  // located and parsed as ELF64
+};
+
+struct FfiLinkPlan {
+    std::vector<FfiResolvedLibrary> libs;       // explicit libraries in order
+    std::vector<std::string> needed;            // final DT_NEEDED list (defaults appended)
+    std::vector<std::string> runpaths;          // final DT_RUNPATH directories
+    std::vector<ElfLibraryInfo> symbolSources;  // located explicit libs + deps + libc/libm
+    bool canValidateSymbols = false;            // false if any explicit lib was not locatable
+};
+
+// Reads ELF64 .dynsym/.dynstr/.dynamic from an existing DSO or executable.
+bool readElfLibraryInfo(const std::string& path, ElfLibraryInfo& out, std::string& error);
+
+// Resolves --link / [ffi] libs values: maps known names (c/m/stdc++/gcc_s/
+// pthread/dl/rt), locates user libraries (searching project search paths, cwd,
+// LD_LIBRARY_PATH and standard library dirs), uses DT_SONAME (or the file
+// basename) for DT_NEEDED and adds the library directory as a DT_RUNPATH
+// entry. Unlocatable bare names are kept verbatim for backwards compatibility;
+// unlocatable -l<name> values are an error; static archives are rejected.
+bool resolveFfiLibraries(const std::vector<std::string>& libs,
+                         const std::vector<std::string>& searchPaths, FfiLinkPlan& plan,
+                         std::string& error);
+
+// Checks imported symbols against the plan's symbol sources. Returns true when
+// every symbol is defined or when validation is unavailable (a linked library
+// could not be located/parsed). On failure sets `missing` and fills `searched`
+// with the inspected libraries.
+bool validateFfiSymbols(const std::vector<std::string>& symbols, const FfiLinkPlan& plan,
+                        std::string& missing, std::string& searched);

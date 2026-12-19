@@ -169,7 +169,11 @@ public:
     };
     struct DynamicElfOptions {
         std::vector<DynamicImport> imports;
-        std::vector<std::string> needed;  // DT_NEEDED order, already mapped/deduped
+        std::vector<std::string> needed;    // DT_NEEDED order, already mapped/deduped
+        // Optional DT_RUNPATH directories (emitted as one colon-separated
+        // DT_RUNPATH string, e.g. the directories containing linked user
+        // libraries). Empty means no DT_RUNPATH entry is produced.
+        std::vector<std::string> runpaths;
     };
     // Assemble the code and data into a static, self-contained Linux AArch64
     // ELF executable. `entryLabel` must be a code label.

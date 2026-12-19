@@ -18,6 +18,9 @@ struct Manifest {
     std::vector<DepSpec> deps;
     std::vector<std::string> ffiIncludes;
     std::vector<std::string> ffiLibs;
+    // `[ffi.abi] key = "kind"` entries, normalized as "key=kind" specs in
+    // manifest order (sorted by key); CLI --ffi-abi is applied after these.
+    std::vector<std::string> ffiAbi;
 };
 
 struct LockEntry {

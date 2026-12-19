@@ -98,9 +98,19 @@ private:
     NativeFfiOptions ffi_;
     bool ffiMode_ = false;
     std::vector<std::string> ffiNeeded_;
+    std::vector<std::string> ffiRunpaths_;
     std::vector<FfiImport> ffiImports_;
     std::unordered_map<std::string, size_t> ffiImportIndex_;
     std::unordered_map<std::string, CAbiRet> ffiAbiOverrides_;
+    // Parsed C header prototypes (name -> prototype), filled once in
+    // generate() when FFI mode is active. Used for prototype validation and
+    // ABI inference (precedence: explicit override > header > built-in table
+    // > default from the H declaration).
+    std::unordered_map<std::string, CFunctionProto> ffiProtos_;
+    // Link plan (DT_NEEDED, DT_RUNPATH, located DSO symbol sources) used for
+    // compile-time symbol validation.
+    FfiLinkPlan ffiLinkPlan_;
+    std::optional<CAbiRet> lookupEffectiveCAbi(const std::string& symbol) const;
 
     // Lazy emission bookkeeping.
     std::deque<std::function<void()>> work_;
