@@ -24,6 +24,7 @@ make examples           # 运行 examples/ 下的示例（跳过交互式 HTTP �
 make bench              # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / Python / Node.js）
 make test-sanitize      # ASan/UBSan 检查（编译器 + 原生构建 + 程序管线）
 make fuzz               # 确定性 fuzz 冒烟测试
+make fuzz-campaign      # 可复现大规模变异 fuzz campaign（--cases/--seed）
 
 ./build/hydrogen run examples/hello.hy
 ./build/hydrogen run examples/fizzbuzz.hy
