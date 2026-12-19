@@ -43,21 +43,58 @@ void restoreRegs(Asm& a, std::initializer_list<int> regs) {
     a.ldpPost(X29, X30, SP, 16);
 }
 
-// dst[0..len) = src[0..len).  Clobbers x9, x10, x11.  The register arguments
-// must be pairwise distinct and must not be x9/x10/x11.
+// dst[0..len) = src[0..len), 8 bytes per load/store with a 32-byte unrolled
+// main loop and byte tails for non-multiple-of-8 lengths.  Clobbers only x9,
+// x10, x11, x15, x16 and x17; srcReg, dstReg and lenReg are preserved and
+// must not be one of those scratch registers.  (x12-x14 are deliberately left
+// untouched because callers pass arguments in them and may rely on them
+// staying live across the copy.)  Zero length is a no-op and both buffers may
+// have any alignment (AArch64 Linux permits unaligned LDR/STR).  The
+// destination is always freshly allocated memory (array clone/slice, string
+// replace/repeat, array join), so source and destination never overlap and
+// this is a memcpy, not a memmove.
 void emitMemcpy(Asm& a, int srcReg, int dstReg, int lenReg) {
-    std::string loop = a.newLabel("mc_loop");
-    std::string done = a.newLabel("mc_done");
-    a.movz(X9, 0);
-    a.bind(loop);
-    a.cmp(X9, lenReg);
-    a.bcond(GE, done);
-    a.add(X10, srcReg, X9);
-    a.ldrb(X11, X10, 0);
-    a.add(X10, dstReg, X9);
-    a.strb(X11, X10, 0);
+    std::string loop32 = a.newLabel("mc32");
+    std::string loop8 = a.newLabel("mc8");
+    std::string tail = a.newLabel("mctail");
+    std::string tloop = a.newLabel("mctloop");
+    std::string done = a.newLabel("mcdone");
+    a.mov(X9, srcReg);
+    a.mov(X10, dstReg);
+    a.mov(X11, lenReg);
+    a.bind(loop32);
+    a.cmpi(X11, 32);
+    a.bcond(CC, loop8);
+    a.ldr(X15, X9, 0);
+    a.ldr(X16, X9, 8);
+    a.str(X15, X10, 0);
+    a.str(X16, X10, 8);
+    a.ldr(X15, X9, 16);
+    a.ldr(X16, X9, 24);
+    a.str(X15, X10, 16);
+    a.str(X16, X10, 24);
+    a.addi(X9, X9, 32);
+    a.addi(X10, X10, 32);
+    a.subi(X11, X11, 32);
+    a.b(loop32);
+    a.bind(loop8);
+    a.cmpi(X11, 8);
+    a.bcond(CC, tail);
+    a.ldr(X15, X9, 0);
+    a.str(X15, X10, 0);
+    a.addi(X9, X9, 8);
+    a.addi(X10, X10, 8);
+    a.subi(X11, X11, 8);
+    a.b(loop8);
+    a.bind(tail);
+    a.cbz(X11, done);
+    a.bind(tloop);
+    a.ldrb(X15, X9, 0);
+    a.strb(X15, X10, 0);
     a.addi(X9, X9, 1);
-    a.b(loop);
+    a.addi(X10, X10, 1);
+    a.subi(X11, X11, 1);
+    a.cbnz(X11, tloop);
     a.bind(done);
 }
 
@@ -166,19 +203,14 @@ void emitArrCloneShallow(Asm& a) {
     a.bl("h_rt_arr_new");
     a.mov(X21, X0);
     a.str(X20, X21, 0);
-    a.addi(X9, X19, 16);
-    a.addi(X10, X21, 16);
-    a.movz(X11, 0);
-    std::string loop = a.newLabel("clone_loop");
-    std::string done = a.newLabel("clone_done");
-    a.bind(loop);
-    a.cmp(X11, X20);
-    a.bcond(GE, done);
-    a.ldrReg(X12, X9, X11);
-    a.strReg(X12, X10, X11);
-    a.addi(X11, X11, 1);
-    a.b(loop);
-    a.bind(done);
+    // Slots are 8 bytes each: copy len * 8 bytes in bulk.  emitMemcpy leaves
+    // x12-x14 untouched, so caller-saved x12-x14 carry the arguments without
+    // touching the callee-saved x22-x28.
+    a.addi(X12, X19, 16);
+    a.addi(X13, X21, 16);
+    a.movz(X14, 8);
+    a.mul(X14, X20, X14);
+    emitMemcpy(a, X12, X13, X14);
     a.mov(X0, X21);
     restoreRegs(a, {X19, X20, X21});
     a.ret();
@@ -216,20 +248,16 @@ void emitArrSlice(Asm& a) {
     a.bl("h_rt_arr_new");
     a.mov(X22, X0);  // new arr
     a.str(X23, X22, 0);
-    a.addi(X10, X19, 16);
-    a.addi(X11, X22, 16);
-    a.movz(X9, 0);
-    std::string loop = a.newLabel("asl_loop");
-    std::string done = a.newLabel("asl_done");
-    a.bind(loop);
-    a.cmp(X9, X23);
-    a.bcond(GE, done);
-    a.add(X12, X20, X9);
-    a.ldrReg(X13, X10, X12);
-    a.strReg(X13, X11, X9);
-    a.addi(X9, X9, 1);
-    a.b(loop);
-    a.bind(done);
+    // Copy (end - start) 8-byte slots in bulk.  emitMemcpy leaves x12-x14
+    // untouched, so x12-x14 carry the arguments without needing x24.
+    a.movz(X14, 8);
+    a.mul(X14, X20, X14);
+    a.addi(X12, X19, 16);
+    a.add(X12, X12, X14);  // src = arr + 16 + start * 8
+    a.addi(X13, X22, 16);
+    a.movz(X14, 8);
+    a.mul(X14, X23, X14);
+    emitMemcpy(a, X12, X13, X14);
     a.mov(X0, X22);
     restoreRegs(a, {X19, X20, X21, X22, X23});
     a.ret();
