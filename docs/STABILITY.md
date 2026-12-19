@@ -29,7 +29,7 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **并发**：`Channel` 有界/无界实现使用自旋锁 + FIFO + futex 事件字；`send` 等待期间 close 会被唤醒并 panic，不会丢唤醒；worker panic 在 join 时重抛；`h_rt_alloc` 线程安全。
 - **边界检查**：数组/字符串索引、切片、除零/模零、移位范围、`filled_array`/容量等按语言规范检查并 panic；普通数组容量上限 2^28 元素、单次分配上限 4GiB，`h_rt_alloc`/`h_rt_arr_new`/`h_rt_arr_filled`/push 增长在算术前拦截回绕与超大请求（`filled_array(1, INT64_MAX)` 曾 SIGSEGV，现 `panic: out of memory` exit 101）；原生 sort 使用 mmap 临时缓冲失败时回退原地堆排序。
 - **短路求值（条件融合）**：`&&`/`||` 仅在两侧均为可融合的简单比较/变量/字面量时走分支融合；复合表达式回退通用短路求值。修复 `if (1+1==3) && (1/0==0)` 误入 then、`if (1+1==2) && (1/0==0)` 不触发除零的 bug；`cond_shortcircuit*` 回归覆盖副作用与 while 条件。
-- **x86-64 Linux MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；`tests/x64/run_x64_tests.py` 56 项通过（qemu-x86-64），x64 编译器 ASan/UBSan 通过。
+- **x86-64 Linux 阶段二 MVP**：`x64_codegen/x64_runtime` 采用与 ARM64 相同的栈槽暂存/16B 对齐/callee-saved 约定；OOM/负容量/溢出先行校验；不支持构造抛 `x64 backend: ...`；值聚合按具体类型深克隆/相等，guard 仅在模式匹配后求值、false 落入下一分支，or-pattern 左到右短路；NaN `min/max` 与 ARM64 golden 一致；`tests/x64/run_x64_tests.py` **75 项通过**（qemu-x86-64；含 `match_guards_or`、`match_guard_panic`、`float_nan_compare`、`cond_shortcircuit*`、`oom_filled`）；135 个语言用例跨目标审计 34/34 金标一致、101 个明确不支持、0 崩溃/超时。
 - **无共享可变状态**：值语义与按值捕获减少数据竞争面；`spawn` 是唯一创建线程的方式。
 - **match guard/or-pattern**：带 guard 分支不计入穷尽性；模式矩阵步数预算 500,000（超限诊断而非指数挂起）；or-pattern 暂禁变量绑定以防绑定不一致；Parser/Sema 深度保护覆盖新模式递归。
 - **Array<Bool> 位打包（0.5.0-dev）**：`[len, cap, 64-bit words...]`（LSB-first），容量上限 2^48 并对增长/越界/负容量/尾部位清零做检查；`rt_barr_test` 覆盖 0..130 与 63/64/65 边界、panic 消息与 ASan/UBSan，`bool_array_edges` 覆盖切片/反转/克隆/Map 值转换等；sieve 176.42→107.21ms（配对 1.65x）、RSS 9.7→5.9MB（正式 3-run 基准 113.12ms）。
@@ -51,7 +51,7 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **编译期资源**：编译器没有内置超时/内存硬上限（由操作系统与调用方控制）；已对已知递归/展开路径设置上述结构上限，但不能证明任意恶意输入的最坏复杂度。
 - **FFI 边界**：FFI 仅保证主线程安全；C `float`、按值结构体/枚举、回调、数据符号、可变参数、C ABI >8 参数、C++ 重载/模板不支持；不运行 `__libc_start_main`/atexit/静态析构/flush。
 - **并发能力边界**：无 async/await、select、任务取消/超时、结构化并发；线程栈与队列节点不回收。
-- **平台**：ARM64 Linux 完整；x86-64 Linux 为 MVP（核心子集，`--target=x86_64-linux` 显式选择；56 项 qemu 测试）；完整语言/运行时特性与真实 x86-64 主机验证待补齐；x86-64 Windows 未实现。
+- **平台**：ARM64 Linux 完整；x86-64 Linux 为阶段二 MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern，`--target=x86_64-linux` 显式选择；75 项 qemu 测试）；完整语言/运行时特性与真实 x86-64 主机验证待补齐；x86-64 Windows 未实现。
 - **验证方法**：以上为端到端测试、冻结 golden、确定性稳定性冒烟、随机 fuzz 与 sanitizer 的实证结果，不构成形式化证明；尚无覆盖率门禁与 CI 自动化。
 - **未实现语言特性**（`dyn Trait`、递归类型/Box、关联类型、泛型 trait 方法、`impl Trait`、宏/反射/`unsafe`、async 等）以明确诊断拒绝，不保证与未来版本行为兼容。
 

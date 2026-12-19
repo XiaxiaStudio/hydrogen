@@ -1389,6 +1389,22 @@ struct X64Codegen::Impl {
                 bindings.push_back(b);
                 return;
             }
+            case Pattern::Kind::Or: {
+                // Alternatives are tried left-to-right; the first matching
+                // alternative wins. Sema rejects bindings inside or-patterns,
+                // so no per-alternative binding state is merged.
+                if (p->args.empty()) return;
+                std::string okLabel = newLabel("pat_or_ok");
+                for (size_t i = 0; i + 1 < p->args.size(); ++i) {
+                    std::string nextAlt = newLabel("pat_or_next");
+                    emitPatternMatch(p->args[i], valTIn, valSlot, nextAlt, bindings);
+                    a_.jmp(okLabel);
+                    a_.bind(nextAlt);
+                }
+                emitPatternMatch(p->args.back(), valTIn, valSlot, failLabel, bindings);
+                a_.bind(okLabel);
+                return;
+            }
             case Pattern::Kind::IntLit: {
                 a_.mov(RAX, slotMem(valSlot));
                 a_.movImm(R11, static_cast<uint64_t>(p->int_value));
@@ -1461,6 +1477,13 @@ struct X64Codegen::Impl {
             pushScope();
             for (auto& b : bindings) {
                 declareLocal(b.name, b.slot, b.type);
+            }
+            if (arm.guard) {
+                // Pattern matched: evaluate the guard once in the arm's
+                // binding scope; a false guard falls through to the next arm.
+                evalExpr(arm.guard);
+                a_.test(RAX, RAX);
+                a_.jcc(E, nextArm);
             }
             if (arm.body) {
                 evalExpr(arm.body);

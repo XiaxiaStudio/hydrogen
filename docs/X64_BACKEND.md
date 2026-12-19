@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**MVP 系统调用运行时**（`src/x64_runtime.*`）与 **MVP 代码生成器**（`src/x64_codegen.*`）已完成；x86-64 通过 `--target=x86_64-linux` 选择（在 ARM64 主机上交叉编译产物用 `qemu-x86_64-static` 验证），在 x86-64 主机上 `auto`/默认目标即 x86-64。ARM64 仍是 ARM64 主机的默认目标且行为不变；x86-64 尚未覆盖全部语言特性（见 §8），也尚未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段二：标量/控制流/函数/数组/字符串基础 + struct/enum/Option/Result/`?`/match/guard/or-pattern/值语义深克隆与相等。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；其余语言/运行时特性见 §9.4，未发布。
 
 ## 1. 目标与约束
 
@@ -78,7 +78,7 @@
 - 语句：`let`/`var`、赋值、`while`、`for i in a..b`/`a..=b`、`loop`、`break`、`continue`、块、表达式语句。
 - 内建：`print`/`println`（字面量与 `{}` 占位符，参数支持 Int/Bool/String，简单格式 `{{`/`}}`）、`str`/`int`/`bool` 基础转换、`assert`（单/双参数）、`panic`、`exit`；`String.len`/`concat`（若时间允许再含 slice/trim/contains）。
 - 数组：`Array<Int>` 字面量/`filled_array`/索引读写/`len`/`push`（若运行时 `arr_*` 已提供）。
-- 明确暂不支持（阶段二起）：`struct`/`enum`/`Option`/`Result`/`match`、闭包/函数值、泛型、trait、Map、`for` over 字符串/数组、JSON/IO/时间/进程/TCP、`extern "C"`/FFI、线程/Channel、`test` 模式。程序用到这些应给出清晰 `NativeUnsupported` 而非崩溃。
+- 阶段一暂不支持（阶段二已支持 struct/enum/Option/Result/`match`，其余见 §9.4）：闭包/函数值、泛型函数/trait、Map、`for` over 字符串/数组、JSON/IO/时间/进程/TCP、`extern "C"`/FFI、线程/Channel、`test` 模式。程序用到这些应给出清晰 `NativeUnsupported` 而非崩溃。
 
 ## 7. 验证
 
@@ -101,11 +101,11 @@
 - 字符串方法：`len()`、`is_empty()`、`slice(start, end)`（钳制语义同 ARM64）。
 - 诊断：不支持的构造抛出带源码位置的 `NativeUnsupported`，CLI 以 `x64 backend: ...` 输出并以非零码退出（不崩溃、不写出半成品二进制）；已覆盖 struct/enum/match、闭包/lambda、Map、泛型/常量、`for` over 数组/字符串、String 索引、数组比较、Float 格式化、动态格式串、FFI/`extern "C"`、`args()` 等负例。
 
-已知限制（阶段二及以后）：§6 明确未支持的构造（struct/enum/Option/Result/match、闭包/函数值、泛型、trait、Map/Json、IO/时间/进程/网络/线程、FFI、`test` 模式）以及 Float `%`、`round`/`pow`/三角/对数/指数、`eprintln`、String 索引、`for` over 数组/字符串、嵌套数组、运行时 `args()` 均未实现；`str`/`println` 不支持 Float 格式化；数组仅支持 Int/Float/Bool/String 元素。`x86_64-linux` 的 `test` 模式会报 `x64 backend: test mode not yet supported`。
+阶段一已知限制（阶段二更新见 §9）：struct/enum/Option/Result/match 已在阶段二支持；闭包/函数值、泛型函数、trait、Map/Json、IO/时间/进程/网络/线程、FFI、`test` 模式，以及 Float `%`、`round`/`pow`/三角/对数/指数、`eprintln`、String 索引、`for` over 数组/字符串、嵌套数组、运行时 `args()` 仍未实现；`str`/`println` 不支持 Float/聚合格式化；数组仅支持 Int/Float/Bool/String 元素。`x86_64-linux` 的 `test` 模式报 `x64 backend: test mode not yet supported`。
 
 验证（ARM64 主机交叉编译 + qemu-x86_64-static）：
 
-- `python3 tests/x64/run_x64_tests.py`：56 项全部通过（27 个正向/panic 夹具 + 14 个不支持负例 + 15 项 CLI/ELF 检查）。正向夹具在 `PATH=/nonexistent CXX=/nonexistent` 下编译与运行，并校验 ELF64/EM_X86_64/ET_EXEC、无 PT_INTERP、恰好两个 PT_LOAD（R|X、R|W）、构造 `--target` 各别名、未知目标拒绝、`check --target`、x64 test 模式诊断、`run` 在交叉主机上缺 `HYDROGEN_QEMU` 的明确报错、设置 `HYDROGEN_QEMU` 时的执行，以及宿主默认目标。
+- `python3 tests/x64/run_x64_tests.py`（阶段一）：56 项全部通过（27 个正向/panic 夹具 + 14 个不支持负例 + 15 项 CLI/ELF 检查；阶段二扩展为 75 项，见 §9.5）。正向夹具在 `PATH=/nonexistent CXX=/nonexistent` 下编译与运行，并校验 ELF64/EM_X86_64/ET_EXEC、无 PT_INTERP、恰好两个 PT_LOAD（R|X、R|W）、构造 `--target` 各别名、未知目标拒绝、`check --target`、x64 test 模式诊断、`run` 在交叉主机上缺 `HYDROGEN_QEMU` 的明确报错、设置 `HYDROGEN_QEMU` 时的执行，以及宿主默认目标。
 - ARM64 回归（后续合并 match guards 后）：`python3 tests/run_tests.py` **316/316**；`python3 tests/native_diff.py --write-report` **196/196**；`./build/hydrogen fmt --check --quiet` 通过；`python3 tests/stability_smoke.py` **44/44**；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
 - `panic_oom` 夹具在 x64 下稳定输出 `panic: out of memory` 并退出 101；ARM64 后端随后亦已修复同一极端输入（容量/分配溢出检查，`tests/run/oom_filled` 回归），两目标均不再段错误。
 - 交叉验证局限：所有 x64 验证均在 ARM64 主机 + qemu-x86_64-static 上完成；x86-64 主机本地直接执行与默认目标路径已实现，但本环境无 x86-64 主机，尚未实机运行。
@@ -131,7 +131,7 @@
 
 - **结构体**：声明、字面量（字段顺序任意，按字面量书写顺序求值后写入声明槽位）、字段读取（含嵌套字段、数组元素字段、Float 字段）、字段简单赋值与复合赋值、字段整体赋值（深拷贝）、结构体相等/不等、空结构体、泛型数据结构体（如 `Box<Int>` / `Box<Box<Int>>`，无需泛型函数/方法）；结构体作为函数参数/返回值、数组元素、`filled_array` 元素与 `Array.push` 元素。
 - **枚举 + Option/Result**：用户枚举 unit/单负载/多负载/嵌套负载构造（`E::V` 与 `E::V()`、`E::V(args)`）、泛型数据枚举、`Option::Some/None`、`Result::Ok/Err`；枚举相等（tag + 活动负载，含 Option/Result 及 Float NaN 语义）；构造器对聚合负载深拷贝；`?` 运算符（Option 的 None / Result 的 Err 提前返回，成功负载克隆，失败值克隆，可用于块、if/match 分支与循环内）；Option/Result 内建方法 `is_some`/`is_none`/`is_ok`/`is_err`/`unwrap`/`unwrap_err`/`unwrap_or`/`expect`（panic 文案与 ARM64 一致；`unwrap_or` 的默认参数急切求值，与 ARM64 相同）。
-- **match**：Bool/Int（含负数字面量）/String 字面量模式、`_` 通配、标识符绑定（可遮蔽外层，绑定是 scrutinee 负载槽的只读视图，逃逸到 let/赋值/返回/实参/元素时按值深拷贝）、枚举变体模式及**嵌套**负载模式（如 `Wrap::W(Inner::Big(a, b))`、`Wrap::X(Option::Some(v))`）；按 arm 顺序求值并短路；表达式/块 arm；match 作为表达式支持 Int/Bool/String/Float/Struct/Enum/Array/Unit 结果；arm 中的 `return`/`break`/`continue` 正常工作；sema 穷尽性检查未覆盖的运行时兜底为 `panic: non-exhaustive match`（当前合法程序不可达，为后续守卫/or-pattern 留安全网）。未实现守卫/or-pattern/范围/结构体模式（本分支 AST 亦无这些模式）。
+- **match**：Bool/Int（含负数字面量）/String 字面量模式、`_` 通配、标识符绑定（可遮蔽外层，绑定是 scrutinee 负载槽的只读视图，逃逸到 let/赋值/返回/实参/元素时按值深拷贝）、枚举变体模式及**嵌套**负载模式（如 `Wrap::W(Inner::Big(a, b))`、`Wrap::X(Option::Some(v))`）；按 arm 顺序求值并短路；表达式/块 arm；match 作为表达式支持 Int/Bool/String/Float/Struct/Enum/Array/Unit 结果；arm 中的 `return`/`break`/`continue` 正常工作；sema 穷尽性检查未覆盖的运行时兜底为 `panic: non-exhaustive match`。**guard 与 or-pattern（合并 match-guards 后支持）**：`pat if expr` 仅在模式匹配后求值，false 继续下一 arm（绑定在 arm 作用域内，不泄漏）；or-pattern `p1 | p2` 左到右短路，顶层及枚举参数内嵌套可用，暂禁变量绑定（与 ARM64 同一 sema 规则）；守卫不计入穷尽性；新增 `tests/x64/match_guards_or` 与 `match_guard_panic` 夹具（与 ARM64 输出一致）。仍未实现范围模式、结构体模式。
 - **运算符/内建修正**：数组 `==`/`!=`（含嵌套数组、Float NaN 语义）现已支持；Float `min`/`max` 修正为 H 语义 `min(a,b) = a < b ? a : b`、`max(a,b) = a > b ? a : b`（使用有序比较选择，NaN 参与时选择第二个操作数；与 ARM64 golden `tests/native_probes/float_nan_compare` 一致）。`Array.push` 接收者从仅局部变量扩展为任意可变位置（局部变量、结构体字段、数组元素），增长后写回原位置。
 - **值语义克隆位置**：`let`/`var` 绑定、赋值、函数实参、函数返回值（`return` 与尾表达式）、结构体字面量字段、枚举构造器负载、数组字面量元素、数组下标赋值、`Array.push` 元素、`filled_array` 每个元素、`Option`/`Result` 的 `unwrap`/`unwrap_err`/`unwrap_or`/`?` 成功负载；所有嵌套聚合递归深拷贝。String 不可变，按指针复制；Float/原始类型按位复制。
 
@@ -140,13 +140,13 @@
 - 结构体/枚举/trait 的实例方法、静态方法（如 `p.sum()`、`Point::origin()`），以及结构体函数字段调用/闭包型方法（`Option.map`/`and_then`/`map_err`）；闭包/lambda/函数值整体仍不支持。
 - 结构体/枚举/Option/Result 的格式化输出（`println("{}", p)`、`str(p)` 等）；Float 格式化、动态格式串同阶段一。
 - 与阶段一相同的其余限制：Map/Json、IO/时间/进程/网络/线程、FFI/`extern "C"`、`test` 模式、泛型函数/泛型方法、const、字符串索引、`for` over 数组/字符串、`args()` 等。
-- 本分支不支持的 match 扩展：守卫、or-pattern、范围模式、结构体模式（由后续并行工作另行加入 AST/sema）。
+- 本分支不支持的 match 扩展：范围模式、结构体模式（守卫与 or-pattern 已随 match-guards 合并支持）。
 
 ### 9.5 验证
 
 - `make -j4`：成功，`-Wall -Wextra` 无警告。
-- `python3 tests/x64/run_x64_tests.py`：**73 passed, 0 failed**（42 个正向/panic 夹具 + 16 个不支持负例 + 15 项 CLI/ELF 检查；原 56 项全部保留且通过）。新增正向/panic 夹具：`structs`、`struct_clone`、`enums`、`match`、`option_result`、`try_op`、`array_compare`（原不支持负例改为正向）、`float_nan_compare`（NaN 比较与 `min`/`max` 回归，期望与 `tests/native_probes` golden 一致）、`cond_shortcircuit`、`cond_shortcircuit_panic`、`oom_filled`（拷贝自 ARM64 回归用例）、`panic_unwrap_none`、`panic_unwrap_err`、`panic_expect_none`、`panic_unwrap_err_on_ok`。不支持负例：移除已支持的 `struct`/`enum`/`array_compare`，新增 `struct_method`、`struct_static`、`struct_fn_field`、`struct_format`、`option_map`。
-- 全量语言用例审计（`tests/run` + `tests/native` + `tests/native_probes` 共 132 个 `.hy` 以 `--target=x86_64-linux` 构建并在 qemu 下运行）：**33 个编译成功，33/33 与 golden stdout/exit/stderr 一致**；99 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**。其中含 `tests/native_probes/option_result_flow`（`?`、`Option`/`Result` 方法、match）与 `float_nan_compare`。
-- ARM64 回归：`python3 tests/run_tests.py` **304 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **187/187**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
-- ASan/UBSan：用与 `tests/run_sanitizers.sh` 相同的 `-O1 -g -fsanitize=address,undefined` 参数构建临时编译器 `build/hydrogen_asan`（未提交），`ASAN_OPTIONS=detect_leaks=0 HYDROGEN_BIN=... python3 tests/x64/run_x64_tests.py` **73/73 通过**（覆盖全部新夹具的编译与运行；编译器端无 ASan/UBSan 报告）。
+- `python3 tests/x64/run_x64_tests.py`：**75 passed, 0 failed**（44 个正向/panic 夹具 + 16 个不支持负例 + 15 项 CLI/ELF 检查；原 56 项全部保留且通过；合并后新增 `match_guards_or`、`match_guard_panic`）。新增正向/panic 夹具：`structs`、`struct_clone`、`enums`、`match`、`option_result`、`try_op`、`array_compare`（原不支持负例改为正向）、`float_nan_compare`（NaN 比较与 `min`/`max` 回归，期望与 `tests/native_probes` golden 一致）、`cond_shortcircuit`、`cond_shortcircuit_panic`、`oom_filled`（拷贝自 ARM64 回归用例）、`panic_unwrap_none`、`panic_unwrap_err`、`panic_expect_none`、`panic_unwrap_err_on_ok`。不支持负例：移除已支持的 `struct`/`enum`/`array_compare`，新增 `struct_method`、`struct_static`、`struct_fn_field`、`struct_format`、`option_map`。
+- 全量语言用例审计（`tests/run` + `tests/native` + `tests/native_probes` 共 135 个 `.hy` 以 `--target=x86_64-linux` 构建并在 qemu 下运行）：**34 个编译成功，34/34 与 golden stdout/exit/stderr 一致**；101 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**。其中含 `tests/native_probes/option_result_flow`（`?`、`Option`/`Result` 方法、match）与 `float_nan_compare`。
+- ARM64 回归（合并 match-guards + phase2 后）：`python3 tests/run_tests.py` **316 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **196/196**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
+- ASan/UBSan：阶段二夹具在临时 sanitizer 编译器下 **73/73 通过**（无报告）；合并 guard/or-pattern 与最终验证的 `tests/run_sanitizers.sh` 将包含 x64 75 项并记录在 docs/STABILITY.md。
 - 交叉验证局限同阶段一：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成，未在真实 x86-64 主机本地执行。
