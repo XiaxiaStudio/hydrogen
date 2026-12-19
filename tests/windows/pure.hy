@@ -10,11 +10,11 @@ fn add(a: Int, b: Int) -> Int {
     a + b
 }
 
-fn make_adder(n: Int) -> fn(Int) -> Int {
-    |x| x + n
+fn make_adder(n: Int) -> fn (Int) -> Int {
+        |x| x + n
 }
 
-fn apply_twice(f: fn(Int) -> Int, x: Int) -> Int {
+fn apply_twice(f: fn (Int) -> Int, x: Int) -> Int {
     f(f(x))
 }
 
@@ -28,7 +28,7 @@ fn main() {
     println("[{}]", s.trim())
     println("{} {} {}", s.trim().to_upper(), s.trim().to_lower(), s.contains("Win"))
     println("{} {} {}", "hello".len(), "abc" + "def", "a,b,c".split(",").len())
-    println("{} {} {}", "abc".repeat(3), "banana".replace("na", "NA"), "xyz"[1])
+    println("{} {} {}", "abc".repeat(3), "banana".replace("na", "NA"), "xyz" [1])
     println("{} {} {}", "left", 42, format("{}-{}", "a", 1))
 
     // Arrays and higher-order methods.
@@ -50,7 +50,7 @@ fn main() {
     println("{} {} {}", p.x, p.y, p)
     let add5 = make_adder(5)
     println("{} {}", add5(10), apply_twice(add5, 1))
-    println("{}", first(["a", "b", "c"]))
+    println("{}", first( ["a", "b", "c"]))
 
     // Map, Option, Result.
     let m: Map<String, Int> = Map { "one": 1, "two": 2 }
