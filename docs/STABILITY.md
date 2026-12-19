@@ -1,0 +1,66 @@
+# Hydrogen 稳定性（Stability）
+
+Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；稳定性与功能、性能同等优先。本文记录当前的稳定性保障、验证方式、已验证结果与明确不作为保证的边界。
+
+## 1. 设计原则
+
+1. **编译器绝不因输入而崩溃或挂起**：任何畸形/超大/深嵌套输入都必须以带位置的 `CompileError`（退出码 1）或正常成功结束，而不是信号终止、栈溢出或无限编译。
+2. **诊断有界**：错误消息与源码片段长度有上限；超长单行、超长 token、超深嵌套不会产生无界输出。
+3. **运行时错误显式 panic**：越界、除零/模零、非法移位、`assert`、`panic`、非法 channel 操作等以固定格式 `panic: <msg>` 输出到 stderr 并退出 101；不静默继续。
+4. **测试与验证先于发布**：每个语言特性/修复必须有端到端测试；破坏性重构必须通过完整回归、冻结 golden、sanitizer 与 fuzz。
+5. **未实现特性显式报错**：未支持的构造给出 `NativeUnsupported`（`native backend: ...` / `x64 backend: ...`）诊断，不生成错误代码、不回退到其他语言后端。
+
+## 2. 编译器防崩溃措施
+
+| 风险 | 措施 |
+|---|---|
+| 深层括号/块/if/数组/类型/模式导致解析器栈溢出 | Parser `NestGuard` 限制语法嵌套深度 **256**，超限报 `code is nested too deeply (limit 256)` |
+| 超长左结合表达式链/深层 AST 导致 Sema 栈溢出 | Sema `DepthGuard` 限制递归深度 **512**（表达式/语句/块/类型/模式），超限报 `code is nested too deeply (limit 512)` |
+| 深层 import 链导致加载递归栈溢出 | `loadFile` 限制 import 嵌套深度 **256**，超限报 `import nesting too deep (limit 256)` |
+| 递归多态实例化导致无限代码生成/挂起 | 原生代码生成 `pushWork` 总量上限 **8192**，实例化类型深度上限 **32**；递归多态递归（如 `fn f<T>(x: T) { f([x]) }`）在编译期快速报错 |
+| 超大字面量/标识符/源码行导致巨大诊断 | `formatDiagnostic` 限制消息长度 400 字符、源码行窗口 240 字符并加 `...`，caret 仍指向原位置 |
+| 巨长语句/多函数/多局部变量 | 线性迭代处理或给出明确上限诊断（如原生帧 >4080 字节报错）；不会崩溃 |
+| LSP 非法 `Content-Length`/坏 JSON/垃圾帧 | 严格数字校验、64 MiB 上限、坏帧忽略；畸形输入不抛未捕获异常 |
+| 格式化器面对大文件/超深输入 | 超大单行 O(n) 处理；超深嵌套由 Parser 深度保护给出诊断 |
+
+## 3. 运行时稳定性
+
+- **纯系统调用运行时**：非 FFI 程序不依赖 libc/libm；堆由 mmap bump allocator 提供，分配失败（OOM）先释放锁再 panic；线程栈 mmap/clone 失败同样 panic 而非继续损坏状态。
+- **并发**：`Channel` 有界/无界实现使用自旋锁 + FIFO + futex 事件字；`send` 等待期间 close 会被唤醒并 panic，不会丢唤醒；worker panic 在 join 时重抛；`h_rt_alloc` 线程安全。
+- **边界检查**：数组/字符串索引、切片、除零/模零、移位范围、`filled_array`/容量等按语言规范检查并 panic；原生 sort 使用 mmap 临时缓冲失败时回退原地堆排序。
+- **无共享可变状态**：值语义与按值捕获减少数据竞争面；`spawn` 是唯一创建线程的方式。
+
+## 4. 已验证结果（0.5.0-dev 当前提交）
+
+- **端到端测试**：`python3 tests/run_tests.py` → **298 passed, 0 failed**（运行 66、原生运行 66、编译失败 51、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1）。
+- **冻结 golden 回归审计**：`python3 tests/native_diff.py --write-report` → **184/184 passed**（run 66 + probe 48 + native 15 + compile_fail 51 + probe_compile_fail 4）。
+- **稳定性冒烟**：`python3 tests/stability_smoke.py` → **44 cases, 0 failures**：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/递归多态/超大单行格式化/畸形 LSP 帧/并发与 JSON/panic 运行时压力；每项检查超时、信号终止、stderr 上限。
+- **fuzz**：`python3 tests/fuzz_smoke.py` → 270 次编译器运行 0 失败；另执行 20,000 例变异的 `hydrogen check` 对抗 fuzz 与 3,000 例前缀 fuzz，0 崩溃、0 挂起、0 超时。
+- **ASan/UBSan**：`bash tests/run_sanitizers.sh` 覆盖前端扫描、原生构建扫描与代表性程序管线。
+- **格式化**：`./build/hydrogen fmt --check --quiet` 通过（含仓库全部 `.hy`）。
+- **运行时模块自测**：`rt_net` 457 checks、`rt_str` 857 cases、`rt_word` 184、`rt_sort` 29、`rt_barr`、`rt_thread`、`rt_float`、`rt_map`、`rt_io`、`rt_json`、`rt_math`、`ffi_stage2` 96、`ffi_prod`。
+
+## 5. 明确的边界（不作为保证）
+
+- **用户程序无限递归/过深递归**：原生程序使用系统/线程栈，超过栈容量会由内核以 SIGSEGV 终止（与 C/Rust 等原生语言相同）；不会转为 H panic。请避免无界递归；线程栈固定 1 MiB。
+- **bump allocator 不回收内存**：长期运行或大量分配/线程的程序 RSS 会增长；没有 GC。OOM 路径会 panic，但不能保证在系统内存耗尽时仍可运行。
+- **编译期资源**：编译器没有内置超时/内存硬上限（由操作系统与调用方控制）；已对已知递归/展开路径设置上述结构上限，但不能证明任意恶意输入的最坏复杂度。
+- **FFI 边界**：FFI 仅保证主线程安全；C `float`、按值结构体/枚举、回调、数据符号、可变参数、C ABI >8 参数、C++ 重载/模板不支持；不运行 `__libc_start_main`/atexit/静态析构/flush。
+- **并发能力边界**：无 async/await、select、任务取消/超时、结构化并发；线程栈与队列节点不回收。
+- **平台**：ARM64 Linux 完整；x86-64 Linux 处于分阶段实现（MVP 进行中，`--target=x86_64-linux` 显式选择）；x86-64 Windows 未实现。
+- **验证方法**：以上为端到端测试、冻结 golden、确定性稳定性冒烟、随机 fuzz 与 sanitizer 的实证结果，不构成形式化证明；尚无覆盖率门禁与 CI 自动化。
+- **未实现语言特性**（`dyn Trait`、递归类型/Box、关联类型、泛型 trait 方法、`impl Trait`、宏/反射/`unsafe`、async 等）以明确诊断拒绝，不保证与未来版本行为兼容。
+
+## 6. 复现与扩展
+
+```bash
+make -j4
+python3 tests/run_tests.py
+python3 tests/native_diff.py --write-report
+python3 tests/stability_smoke.py
+python3 tests/fuzz_smoke.py                 # 可用 FUZZ_SEED/FUZZ_ITERS 扩大
+bash tests/run_sanitizers.sh                # 较慢：ASan/UBSan 编译器+扫描
+./build/hydrogen fmt --check --quiet
+```
+
+稳定性回归流程：任何涉及 Parser/Sema/代码生成/运行时的修改都应同时运行上述命令；对新增错误路径补充 `tests/compile_fail` 或 `tests/run`（panic 用 `.exit=101` + `.err`）或 `tests/stability_smoke.py` 用例。

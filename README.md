@@ -616,6 +616,7 @@ hydrogen/
 - **TCP/HTTP**：明文 TCP；无 TLS/DoT/DNS 缓存/search 域名；`tcp_read` 单次返回当前可用字节；`tcp_listen` 仅 IPv4；阻塞 IO；HTTP 示例仅用于演示。
 - **编译器稳定边界**：源码嵌套深度上限 256、语义递归深度上限 512、import 深度上限 256；泛型/helper 实例化总量上限 8192 且实例化类型深度上限 32（递归多态递归如 `fn f<T>(x:T){ f([x]) }` 在编译期报错而不是无限展开/挂起）；超限以诊断退出（不崩溃）；超长单行与超长 token 的诊断信息有界截断。
 - **工具链**：格式化器保留原始换行结构（不自动重排长行）；LSP 不含顶层/跨文件重命名、code action、语义高亮、增量同步；无调试器/DWARF；包管理无 registry/发布/offline vendor；无 Windows/macOS 支持。
+- **稳定性**：编译器对嵌套/import/泛型实例化设上限并给出有界诊断，运行时错误以 panic 退出；证据见 [docs/STABILITY.md](docs/STABILITY.md)。用户程序无界递归可耗尽栈并以 SIGSEGV 终止；bump allocator 不回收内存。
 - **性能承诺**：见第 3 节；当前相对手写 `-O3` C++ 仍有差距（尤其 sieve/fib），对 Go/Java 部分基准更快而非全面领先；对 Python/Node 显著更快。不承诺对所有程序更快。
 - **标准库**：无正则、TLS、加密、压缩、日期格式化、日志框架；进程/文件/环境 API 较基础。
 
@@ -628,7 +629,8 @@ hydrogen/
 - [路线图](docs/ROADMAP.md)
 - [版本记录](docs/CHANGELOG.md)
 - [基准结果](benchmarks/RESULTS.md)
-- [原生后端差分审计报告](tests/native_diff_report.md)
+- [稳定性说明与验证结果](docs/STABILITY.md)
+- [冻结 golden 回归审计报告](tests/native_diff_report.md)
 - [x86-64 编码器说明与移植指南](tests/tools/x64_notes.md)
 - 运行时模块说明与自测：`tests/tools/rt_{str,float,map,io,json,math,net}_test.cpp`、`x64_selftest.cpp`
 

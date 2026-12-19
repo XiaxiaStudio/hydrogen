@@ -4,6 +4,8 @@
 
 ## 0.5.0-dev — 当前开发版本（预开发，未发布）
 
+稳定性保障与验证矩阵见 [STABILITY.md](STABILITY.md)。
+
 在 `0.4.0` 基础上完成：
 
 - **语言/并发**：trait 默认方法；有界 Channel（`channel<T>(capacity)`）+ `try_send`/`len`/阻塞 send/close 唤醒；两后端一致测试

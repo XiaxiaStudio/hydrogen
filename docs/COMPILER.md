@@ -241,6 +241,8 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 ## 6. 测试与验证
 
+稳定性保障、边界与验证记录见 [STABILITY.md](STABILITY.md)。
+
 - 端到端测试：`tests/run_tests.py`（当前 **298 passed, 0 failed**）
   - `tests/run/*.hy`（66）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
   - `tests/test_blocks/*.hy`（1）：`hydrogen test`（原生 test 模式）。
