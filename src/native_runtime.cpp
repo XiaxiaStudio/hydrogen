@@ -27,6 +27,59 @@ void restoreRegs(Asm& a, const std::vector<int>& regs) {
     a.ldpPost(X29, X30, SP, 16);
 }
 
+// dst[0..len) = src[0..len), copying 8 bytes per load/store with a 32-byte
+// unrolled main loop and byte tails for non-multiple-of-8 lengths.
+// Clobbers only x9-x15; srcReg, dstReg and lenReg are preserved and must not
+// be one of x9-x15.  Both buffers may have any alignment (AArch64 Linux
+// permits unaligned LDR/STR), and zero length is a no-op.  All callers copy
+// into freshly allocated (non-overlapping) memory: h_rt_realloc's new block,
+// h_rt_str_concat's result and array clone/slice buffers; this is not a
+// memmove (overlapping forward copies are not supported).
+void emitWordCopy(Asm& a, int srcReg, int dstReg, int lenReg) {
+    std::string loop32 = a.newLabel("wc32");
+    std::string loop8 = a.newLabel("wc8");
+    std::string tail = a.newLabel("wctail");
+    std::string tloop = a.newLabel("wctloop");
+    std::string done = a.newLabel("wcdone");
+    a.mov(X9, srcReg);
+    a.mov(X10, dstReg);
+    a.mov(X11, lenReg);
+    a.bind(loop32);
+    a.cmpi(X11, 32);
+    a.bcond(CC, loop8);
+    a.ldr(X12, X9, 0);
+    a.ldr(X13, X9, 8);
+    a.ldr(X14, X9, 16);
+    a.ldr(X15, X9, 24);
+    a.str(X12, X10, 0);
+    a.str(X13, X10, 8);
+    a.str(X14, X10, 16);
+    a.str(X15, X10, 24);
+    a.addi(X9, X9, 32);
+    a.addi(X10, X10, 32);
+    a.subi(X11, X11, 32);
+    a.b(loop32);
+    a.bind(loop8);
+    a.cmpi(X11, 8);
+    a.bcond(CC, tail);
+    a.ldr(X12, X9, 0);
+    a.str(X12, X10, 0);
+    a.addi(X9, X9, 8);
+    a.addi(X10, X10, 8);
+    a.subi(X11, X11, 8);
+    a.b(loop8);
+    a.bind(tail);
+    a.cbz(X11, done);
+    a.bind(tloop);
+    a.ldrb(X12, X9, 0);
+    a.strb(X12, X10, 0);
+    a.addi(X9, X9, 1);
+    a.addi(X10, X10, 1);
+    a.subi(X11, X11, 1);
+    a.cbnz(X11, tloop);
+    a.bind(done);
+}
+
 }  // namespace
 
 NativeRuntime emitNativeRuntime(Asm& a) {
@@ -245,23 +298,62 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.bind("h_rt_str_eq");
         std::string ne = a.newLabel("eq_ne");
         std::string eq = a.newLabel("eq_eq");
-        std::string loop = a.newLabel("eq_loop");
+        std::string loop32 = a.newLabel("eq_loop32");
+        std::string loop8 = a.newLabel("eq_loop8");
+        std::string tail = a.newLabel("eq_tail");
+        std::string tloop = a.newLabel("eq_tloop");
         a.ldur(X2, X0, -8);
         a.ldur(X3, X1, -8);
         a.cmp(X2, X3);
         a.bcond(NE, ne);
-        a.movz(X4, 0);
-        a.bind(loop);
-        a.cmp(X4, X2);
-        a.bcond(GE, eq);
-        a.add(X6, X0, X4);
-        a.ldrb(X5, X6, 0);
-        a.add(X7, X1, X4);
-        a.ldrb(X8, X7, 0);
-        a.cmp(X5, X8);
+        a.mov(X4, X0);  // p
+        a.mov(X5, X1);  // q
+        a.mov(X6, X2);  // remaining bytes
+        a.bind(loop32);
+        a.cmpi(X6, 32);
+        a.bcond(CC, loop8);
+        a.ldr(X7, X4, 0);
+        a.ldr(X8, X5, 0);
+        a.cmp(X7, X8);
+        a.bcond(NE, ne);
+        a.ldr(X7, X4, 8);
+        a.ldr(X8, X5, 8);
+        a.cmp(X7, X8);
+        a.bcond(NE, ne);
+        a.ldr(X7, X4, 16);
+        a.ldr(X8, X5, 16);
+        a.cmp(X7, X8);
+        a.bcond(NE, ne);
+        a.ldr(X7, X4, 24);
+        a.ldr(X8, X5, 24);
+        a.cmp(X7, X8);
+        a.bcond(NE, ne);
+        a.addi(X4, X4, 32);
+        a.addi(X5, X5, 32);
+        a.subi(X6, X6, 32);
+        a.b(loop32);
+        a.bind(loop8);
+        a.cmpi(X6, 8);
+        a.bcond(CC, tail);
+        a.ldr(X7, X4, 0);
+        a.ldr(X8, X5, 0);
+        a.cmp(X7, X8);
+        a.bcond(NE, ne);
+        a.addi(X4, X4, 8);
+        a.addi(X5, X5, 8);
+        a.subi(X6, X6, 8);
+        a.b(loop8);
+        a.bind(tail);
+        a.cbz(X6, eq);
+        a.bind(tloop);
+        a.ldrb(X7, X4, 0);
+        a.ldrb(X8, X5, 0);
+        a.cmp(X7, X8);
         a.bcond(NE, ne);
         a.addi(X4, X4, 1);
-        a.b(loop);
+        a.addi(X5, X5, 1);
+        a.subi(X6, X6, 1);
+        a.cbnz(X6, tloop);
         a.bind(eq);
         a.movz(X0, 1);
         a.ret();
@@ -275,29 +367,62 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.bind("h_rt_str_cmp");
         std::string lt = a.newLabel("cmp_lt");
         std::string gt = a.newLabel("cmp_gt");
-        std::string loop = a.newLabel("cmp_loop");
+        std::string loop8 = a.newLabel("cmp_loop8");
+        std::string tail = a.newLabel("cmp_tail");
+        std::string tloop = a.newLabel("cmp_tloop");
+        std::string diff8 = a.newLabel("cmp_diff8");
+        std::string dloop = a.newLabel("cmp_dloop");
+        std::string cmpbytes = a.newLabel("cmp_bytes");
         std::string done = a.newLabel("cmp_done");
-        a.ldur(X2, X0, -8);  // lenA
+        a.ldur(X2, X0, -8);  // lenA (kept for the length tie-break)
         a.ldur(X3, X1, -8);  // lenB
         a.cmp(X2, X3);
         a.csel(X9, X2, X3, LS);  // min len
-        a.movz(X4, 0);
-        a.bind(loop);
-        a.cmp(X4, X9);
-        a.bcond(GE, done);
-        a.add(X6, X0, X4);
-        a.ldrb(X5, X6, 0);
-        a.add(X7, X1, X4);
-        a.ldrb(X8, X7, 0);
-        a.cmp(X5, X8);
-        a.bcond(LT, lt);
-        a.bcond(GT, gt);
+        a.mov(X4, X0);  // p
+        a.mov(X5, X1);  // q
+        a.mov(X6, X9);  // remaining bytes
+        a.bind(loop8);
+        a.cmpi(X6, 8);
+        a.bcond(CC, tail);
+        a.ldr(X7, X4, 0);
+        a.ldr(X8, X5, 0);
+        a.cmp(X7, X8);
+        a.bcond(NE, diff8);
+        a.addi(X4, X4, 8);
+        a.addi(X5, X5, 8);
+        a.subi(X6, X6, 8);
+        a.b(loop8);
+        // The 8-byte words differ: find and compare the first differing byte.
+        a.bind(diff8);
+        a.bind(dloop);
+        a.ldrb(X10, X4, 0);
+        a.ldrb(X11, X5, 0);
+        a.cmp(X10, X11);
+        a.bcond(NE, cmpbytes);
         a.addi(X4, X4, 1);
-        a.b(loop);
+        a.addi(X5, X5, 1);
+        a.b(dloop);
+        a.bind(tail);
+        a.cbz(X6, done);
+        a.bind(tloop);
+        a.ldrb(X10, X4, 0);
+        a.ldrb(X11, X5, 0);
+        a.cmp(X10, X11);
+        a.bcond(NE, cmpbytes);
+        a.addi(X4, X4, 1);
+        a.addi(X5, X5, 1);
+        a.subi(X6, X6, 1);
+        a.cbnz(X6, tloop);
         a.bind(done);
         a.cmp(X2, X3);
         a.bcond(LT, lt);
         a.bcond(GT, gt);
+        a.movz(X0, 0);
+        a.ret();
+        a.bind(cmpbytes);
+        a.cmp(X10, X11);
+        a.bcond(CC, lt);
+        a.bcond(HI, gt);
         a.movz(X0, 0);
         a.ret();
         a.bind(lt);
@@ -385,31 +510,23 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     // OOM path releases the lock BEFORE panicking.
     {
         a.bind("h_rt_alloc");
-        a.addi(X1, X0, 16);
-        a.addi(X1, X1, 15);
-        a.movImm(X2, 0xFFFFFFFFFFFFFFF0ULL);
-        a.and_(X1, X1, X2);  // total = align16(size + 16)
+        a.addi(X1, X0, 31);
+        a.movz(X2, 4);
+        a.lsrv(X1, X1, X2);
+        a.lslv(X1, X1, X2);  // total = (size + 16 + 15) & ~15
         a.mov(X15, X1);       // keep total across the mmap syscall (X1 is length)
         // ---- acquire global alloc lock (X10 = lock address) --------------
         a.movAbs(X10, H_RT_ALLOC_LOCK);
         std::string lockTry = a.newLabel("alloc_lock_try");
         std::string lockBusy = a.newLabel("alloc_lock_busy");
-        std::string lockGot = a.newLabel("alloc_lock_got");
         a.movz(X11, 1);
         a.bind(lockTry);
         a.ldaxr(X12, X10);
         a.cbnz(X12, lockBusy);
         a.stlxr(X13, X11, X10);
         a.cbnz(X13, lockTry);
-        a.b(lockGot);
-        a.bind(lockBusy);
-        a.clrex();
-        a.yield();
-        a.ldr(X12, X10, 0);
-        a.cbnz(X12, lockBusy);
-        a.b(lockTry);
-        a.bind(lockGot);
         // ---- critical section --------------------------------------------
+        // X10 still holds the lock address; no syscall has happened yet.
         a.movAbs(X2, "h_heap_ptr");
         a.ldr(X3, X2, 0);
         a.movAbs(X4, "h_heap_end");
@@ -440,25 +557,28 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.str(X3, X2, 0);
         a.movAbs(X4, "h_heap_end");
         a.str(X5, X4, 0);
-        a.bind(have);
-        a.movAbs(X2, "h_heap_ptr");
         a.add(X6, X3, X15);
+        // The mmap syscall may clobber caller-saved registers: recompute the
+        // lock address before releasing it on this (rare) expansion path.
+        a.movAbs(X10, H_RT_ALLOC_LOCK);
+        a.bind(have);
         a.str(X6, X2, 0);
         a.addi(X9, X3, 8);
         a.str(X15, X9, 0);   // store total at [ret-8]
         a.addi(X0, X3, 16);
-        // ---- release (reload the lock address; do not rely on X10 across
-        // the mmap syscall, even though Linux preserves it) ----------------
-        a.movAbs(X10, H_RT_ALLOC_LOCK);
-        a.movz(X11, 0);
-        a.stlr(X11, X10);
+        a.stlr(XZR, X10);    // release the alloc lock (store 0)
         a.ret();
+        a.bind(lockBusy);
+        a.clrex();
+        a.yield();
+        a.ldr(X12, X10, 0);
+        a.cbnz(X12, lockBusy);
+        a.b(lockTry);
         a.bind(oom);
         // Release the lock before panicking: a worker-thread panic exits the
         // thread, and other threads must not find the allocator locked forever.
         a.movAbs(X10, H_RT_ALLOC_LOCK);
-        a.movz(X11, 0);
-        a.stlr(X11, X10);
+        a.stlr(XZR, X10);
         a.movAbs(X0, rt.msgOom);
         a.addi(X0, X0, 8);
         a.b("h_rt_panic");
@@ -467,40 +587,25 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     // h_rt_realloc(x0 = old ptr, x1 = newsize) -> x0
     {
         a.bind("h_rt_realloc");
+        std::string noOld = a.newLabel("re_noold");
+        a.cbz(X0, noOld);
         saveRegs(a, {X19, X20, X21});
         a.mov(X19, X0);
-        a.mov(X20, X1);
-        std::string noOld = a.newLabel("re_noold");
-        a.cbz(X19, noOld);
         a.ldur(X21, X19, -8);  // old total
-        a.mov(X0, X20);
+        a.mov(X0, X1);
         a.bl("h_rt_alloc");
-        a.mov(X20, X0);
+        a.mov(X20, X0);        // new ptr (kept for the return value)
         a.ldur(X9, X20, -8);  // new total
         a.cmp(X21, X9);
-        a.csel(X10, X21, X9, LS);  // min total
-        a.subi(X10, X10, 16);      // bytes of payload to copy
-        a.movz(X11, 0);
-        std::string copyLoop = a.newLabel("re_copy");
-        std::string copyDone = a.newLabel("re_copydone");
-        a.bind(copyLoop);
-        a.cmp(X11, X10);
-        a.bcond(GE, copyDone);
-        a.add(X12, X19, X11);
-        a.ldrb(X13, X12, 0);
-        a.add(X14, X20, X11);
-        a.strb(X13, X14, 0);
-        a.addi(X11, X11, 1);
-        a.b(copyLoop);
-        a.bind(copyDone);
+        a.csel(X16, X21, X9, LS);  // min total
+        a.subi(X16, X16, 16);      // bytes of payload to copy
+        emitWordCopy(a, X19, X20, X16);
         a.mov(X0, X20);
         restoreRegs(a, {X19, X20, X21});
         a.ret();
         a.bind(noOld);
-        a.mov(X0, X20);
-        a.bl("h_rt_alloc");
-        restoreRegs(a, {X19, X20, X21});
-        a.ret();
+        a.mov(X0, X1);
+        a.b("h_rt_alloc");
     }
 
     // h_rt_i64_to_str(x0) -> string ptr
@@ -569,7 +674,7 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     // h_rt_str_concat(x0 = a, x1 = b) -> new string
     {
         a.bind("h_rt_str_concat");
-        saveRegs(a, {X19, X20, X21, X22, X23, X24});
+        saveRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26});
         a.mov(X19, X0);
         a.mov(X20, X1);
         a.ldur(X21, X19, -8);
@@ -579,36 +684,12 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.bl("h_rt_alloc");
         a.mov(X24, X0);
         a.str(X23, X24, 0);
-        a.addi(X9, X24, 8);
-        std::string la = a.newLabel("cat_la");
-        std::string laDone = a.newLabel("cat_ladone");
-        std::string lb = a.newLabel("cat_lb");
-        std::string lbDone = a.newLabel("cat_lbdone");
-        a.movz(X10, 0);
-        a.bind(la);
-        a.cmp(X10, X21);
-        a.bcond(GE, laDone);
-        a.add(X11, X19, X10);
-        a.ldrb(X12, X11, 0);
-        a.add(X13, X9, X10);
-        a.strb(X12, X13, 0);
-        a.addi(X10, X10, 1);
-        a.b(la);
-        a.bind(laDone);
-        a.add(X14, X9, X21);  // dst for b
-        a.movz(X10, 0);
-        a.bind(lb);
-        a.cmp(X10, X22);
-        a.bcond(GE, lbDone);
-        a.add(X11, X20, X10);
-        a.ldrb(X12, X11, 0);
-        a.add(X13, X14, X10);
-        a.strb(X12, X13, 0);
-        a.addi(X10, X10, 1);
-        a.b(lb);
-        a.bind(lbDone);
-        a.addi(X0, X24, 8);
-        restoreRegs(a, {X19, X20, X21, X22, X23, X24});
+        a.addi(X25, X24, 8);  // destination data pointer
+        emitWordCopy(a, X19, X25, X21);
+        a.add(X26, X25, X21);  // second destination = data + len(a)
+        emitWordCopy(a, X20, X26, X22);
+        a.mov(X0, X25);
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26});
         a.ret();
     }
 
@@ -631,16 +712,25 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     // h_rt_arr_push(x0 = arr, x1 = value bits) -> arr
     {
         a.bind("h_rt_arr_push");
+        // Fast path: len < cap, no call and no callee-saved registers touched.
+        std::string slow = a.newLabel("push_slow");
+        a.ldr(X2, X0, 0);  // len
+        a.ldr(X3, X0, 8);  // cap
+        a.cmp(X2, X3);
+        a.bcond(CS, slow);  // len >= cap (normally len == cap) -> grow
+        a.addi(X9, X0, 16);
+        a.strReg(X1, X9, X2);
+        a.addi(X2, X2, 1);
+        a.str(X2, X0, 0);
+        a.ret();
+        a.bind(slow);
         saveRegs(a, {X19, X20, X21, X22});
         a.mov(X19, X0);
         a.mov(X20, X1);
-        a.ldr(X21, X19, 0);  // len
+        a.ldr(X21, X19, 0);  // len (== cap here)
         a.ldr(X22, X19, 8);  // cap
-        std::string haveCap = a.newLabel("push_havecap");
         std::string capZero = a.newLabel("push_capzero");
         std::string capSet = a.newLabel("push_capset");
-        a.cmp(X21, X22);
-        a.bcond(NE, haveCap);
         a.cbz(X22, capZero);
         a.add(X22, X22, X22);  // cap * 2
         a.b(capSet);
@@ -654,7 +744,6 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.bl("h_rt_realloc");
         a.mov(X19, X0);
         a.str(X22, X19, 8);
-        a.bind(haveCap);
         a.addi(X9, X19, 16);
         a.strReg(X20, X9, X21);
         a.addi(X21, X21, 1);
@@ -730,16 +819,175 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.ret();
     }
 
-    // h_rt_arr_sort_int(x0 = array): iterative heapsort
+    // h_rt_arr_sort_int(x0 = array): signed Int64 sort, in place.
+    //   * n <= 128: insertion sort (no calls, caller-saved regs only).
+    //   * n > 128: 6-pass LSD radix sort over 11-bit digits (shifts 0, 11,
+    //     22, 33, 44, 55; the 11-bit mask 0x7FF also covers the top 9-bit
+    //     digit).  Signed order is obtained by flipping the sign bit, which
+    //     only affects the final pass (bit 63 -> bit 8 of the 11-bit digit).
+    //     The temp buffer (n * 8 bytes) comes from mmap(2) and is released
+    //     with munmap(2) (215); the 2048 x 8-byte digit counters live on the
+    //     stack (16 KiB).  The sort is stable.  If mmap fails it falls back
+    //     to the previous in-place heapsort.
+    // Array layout: [0]=len, [8]=cap, [16..]=8-byte elements.
+    // ABI: x0=array; preserves x19-x30 and SP (only x0-x18 are clobbered on
+    // return; the radix path saves/restores the callee-saved regs it uses).
     {
         a.bind("h_rt_arr_sort_int");
+        std::string ret = a.newLabel("sort_ret");
+        std::string radix = a.newLabel("sort_radix");
+        std::string insOuter = a.newLabel("sort_ins_outer");
+        std::string insInner = a.newLabel("sort_ins_inner");
+        std::string insPlace = a.newLabel("sort_ins_place");
         a.ldr(X1, X0, 0);
         a.cmpi(X1, 2);
-        std::string done = a.newLabel("sort_done");
-        a.bcond(LT, done);
+        a.bcond(LT, ret);
+        a.cmpi(X1, 128);
+        a.bcond(GT, radix);
+        // ---- insertion sort (2 <= n <= 128) ------------------------------
+        a.addi(X2, X0, 16);  // data
+        a.movz(X3, 1);       // i
+        a.bind(insOuter);
+        a.cmp(X3, X1);
+        a.bcond(GE, ret);
+        a.ldrReg(X4, X2, X3);  // key = data[i]
+        a.subi(X5, X3, 1);     // j = i - 1
+        a.bind(insInner);
+        a.cmpi(X5, 0);
+        a.bcond(LT, insPlace);
+        a.ldrReg(X6, X2, X5);
+        a.cmp(X6, X4);
+        a.bcond(LE, insPlace);
+        a.addi(X7, X5, 1);
+        a.strReg(X6, X2, X7);
+        a.subi(X5, X5, 1);
+        a.b(insInner);
+        a.bind(insPlace);
+        a.addi(X7, X5, 1);
+        a.strReg(X4, X2, X7);
+        a.addi(X3, X3, 1);
+        a.b(insOuter);
+        a.bind(ret);
+        a.ret();
+
+        // ---- LSD radix sort (n > 128) ------------------------------------
+        a.bind(radix);
+        saveRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28});
+        a.addi(X20, X0, 16);  // data
+        a.mov(X21, X1);       // n
+        // temp = mmap(NULL, n * 8, PROT_READ|PROT_WRITE,
+        //             MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+        a.movz(X9, 8);
+        a.mul(X1, X21, X9);
+        a.movz(X0, 0);
+        a.movz(X2, 3);
+        a.movz(X3, 0x22);
+        a.movImm(X4, 0xFFFFFFFFFFFFFFFFULL);
+        a.movz(X5, 0);
+        a.movz(X8, 222);
+        a.svc(0);
+        a.movImm(X9, 0xFFFFFFFFFFFFF000ULL);
+        a.cmp(X0, X9);
+        std::string mmapFail = a.newLabel("sort_mmapfail");
+        a.bcond(CS, mmapFail);
+        a.mov(X19, X0);       // temp base (for munmap)
+        a.mov(X22, X20);      // src = data
+        a.mov(X23, X0);       // dst = temp
+        a.movz(X24, 0);       // shift = 0, 11, ..., 55
+        a.movz(X25, 0x7FF);   // digit mask (11 bits)
+        // 2048 x 8-byte counters on the stack (16 KiB).
+        for (int i = 0; i < 8; ++i) a.subi(SP, SP, 2048);
+        std::string passLoop = a.newLabel("sort_pass");
+        std::string noFlip = a.newLabel("sort_noflip");
+        std::string zeroLoop = a.newLabel("sort_zero");
+        std::string countLoop = a.newLabel("sort_count");
+        std::string countDone = a.newLabel("sort_countdone");
+        std::string prefixLoop = a.newLabel("sort_prefix");
+        std::string prefixDone = a.newLabel("sort_prefixdone");
+        std::string scatterLoop = a.newLabel("sort_scatter");
+        std::string scatterDone = a.newLabel("sort_scatterdone");
+        a.bind(passLoop);
+        // Flip bit 63 only in the final pass; after the >> 55 shift it is
+        // bit 8 of the digit (0x100).
+        a.movz(X17, 0);
+        a.cmpi(X24, 55);
+        a.bcond(NE, noFlip);
+        a.movImm(X17, 0x8000000000000000ULL);
+        a.bind(noFlip);
+        // Zero counters.
+        a.movz(X27, 0);
+        a.bind(zeroLoop);
+        a.strReg(XZR, SP, X27);
+        a.addi(X27, X27, 1);
+        a.cmpi(X27, 2048);
+        a.bcond(LT, zeroLoop);
+        // Count digits.
+        a.movz(X27, 0);
+        a.bind(countLoop);
+        a.cmp(X27, X21);
+        a.bcond(GE, countDone);
+        a.ldrReg(X0, X22, X27);
+        a.eor(X1, X0, X17);
+        a.lsrv(X1, X1, X24);
+        a.and_(X1, X1, X25);
+        a.ldrReg(X2, SP, X1);
+        a.addi(X2, X2, 1);
+        a.strReg(X2, SP, X1);
+        a.addi(X27, X27, 1);
+        a.b(countLoop);
+        a.bind(countDone);
+        // Exclusive prefix sum: counters become output positions.
+        a.movz(X9, 0);
+        a.movz(X10, 0);
+        a.bind(prefixLoop);
+        a.cmpi(X10, 2048);
+        a.bcond(GE, prefixDone);
+        a.ldrReg(X11, SP, X10);
+        a.strReg(X9, SP, X10);
+        a.add(X9, X9, X11);
+        a.addi(X10, X10, 1);
+        a.b(prefixLoop);
+        a.bind(prefixDone);
+        // Stable scatter.
+        a.movz(X27, 0);
+        a.bind(scatterLoop);
+        a.cmp(X27, X21);
+        a.bcond(GE, scatterDone);
+        a.ldrReg(X12, X22, X27);
+        a.eor(X0, X12, X17);
+        a.lsrv(X1, X0, X24);
+        a.and_(X1, X1, X25);
+        a.ldrReg(X2, SP, X1);
+        a.strReg(X12, X23, X2);
+        a.addi(X2, X2, 1);
+        a.strReg(X2, SP, X1);
+        a.addi(X27, X27, 1);
+        a.b(scatterLoop);
+        a.bind(scatterDone);
+        // Swap src/dst and advance to the next 11-bit digit.
+        a.mov(X9, X22);
+        a.mov(X22, X23);
+        a.mov(X23, X9);
+        a.addi(X24, X24, 11);
+        a.cmpi(X24, 66);
+        a.bcond(LT, passLoop);
+        // Release the temp buffer with munmap(2).
+        a.mov(X0, X19);
+        a.movz(X9, 8);
+        a.mul(X1, X21, X9);
+        a.movz(X8, 215);
+        a.svc(0);
+        for (int i = 0; i < 8; ++i) a.addi(SP, SP, 2048);
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28});
+        a.ret();
+
+        // ---- mmap failure fallback: previous in-place heapsort ------------
+        a.bind(mmapFail);
+        a.subi(X0, X20, 16);  // arr = data - 16
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28});
         saveRegs(a, {X19, X20, X21});
         a.addi(X19, X0, 16);  // data
-        a.mov(X20, X1);       // n
+        a.ldr(X20, X0, 0);    // n
         a.movz(X9, 1);
         a.lsrv(X21, X20, X9);
         a.subi(X21, X21, 1);  // start = n/2 - 1
@@ -773,7 +1021,6 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.b(extLoop);
         a.bind(extDone);
         restoreRegs(a, {X19, X20, X21});
-        a.bind(done);
         a.ret();
     }
 
