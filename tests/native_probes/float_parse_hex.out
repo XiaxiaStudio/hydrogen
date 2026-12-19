@@ -1,0 +1,7 @@
+basic=true true true
+neg_case=true true
+hex_sub=true true true
+dec_sub_none=false min_normal=true
+under_over=false false false
+bad=false false false false
+builtin=true true true

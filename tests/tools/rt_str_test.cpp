@@ -1267,6 +1267,24 @@ void testParseFloat(Harness& h) {
         "1e+0005", "1e-0005", "0e-0", "000000000000000000000000000000000000000000e5",
         "123456789012345678901234567890.0e-30", "1e-307", "2.225073858507201383e-308",
         "2.225073858507201384e-308",
+        // Hex-float literals: std::stod/strtod accept 0x/0X mantissas with an
+        // optional binary p/P exponent (the JSON parser does not; see
+        // rt_json_test).
+        "0x1p2", "0x1.8p1", "0x10", "0X1P+2", "0x.8p1", "0x1.", "-0x0p0",
+        "0x0p-2000", "0x1p0", "0x1e3", "0x1E3", "0x1.8P-1", "0X.8P1",
+        "0x1p-1022", "0x1.fffffffffffffp-1023", "0x1p-1073", "0x1.8p-1073",
+        "0x1.7p-1073", "0x1p-1074", "0x2p-1074", "0x1.8p-1074",
+        "0x1.0000000000001p-1074", "0x1p-1075", "0x1.8p-1075",
+        "0x1.0000000000001p-1075", "0x1p-1076", "0x1.fffffffffffffp-1075",
+        "0x0.8p-1074", "-0x1p-1074", "0x1.fffffffffffffp1023",
+        "0x1.fffffffffffff8p1023", "0x1p1024", "-0x1p1024", "0x1p-2000",
+        "0x1p2000", "0x123456789abcdefp1000", "0x1.23456789abcdefp-100",
+        "0x1.23456789abcdef012345p0", "0x123456789abcdef0123456789p-80",
+        "0xFFFFFFFFFFFFFp-52", "0x1FFFFFFFFFFFFFp-52", "0xFFFFFFFFFFFFFFp-52",
+        "  0x1p2", "  +0x1.8p1", "0x1p2 ", "\t0X1P-1074\t",
+        "0x", "0x1p", "0x1p+", "0x1p-", "0x.p1", "0x1.2.3p0", "0x1p2x",
+        "0x1p 2", "0xg", "0x1g", "0x1p+2x", "- 0x1p2", "+0x", "0x1p99999999999999999999",
+        "0x1p-99999999999999999999", "0x0p99999999999999999999",
     };
     {
         std::mt19937_64 rng(20240607);
@@ -1277,6 +1295,25 @@ void testParseFloat(Harness& h) {
         h.argStr(X0, s);
         h.a.bl("h_rt_str_parse_float");
         h.resOptFloat(h::str_parse_float(s));
+        h.end();
+    }
+
+    // Known limitation (asserted): the decimal -> binary conversion keeps the
+    // first 19 significant decimal digits exactly and folds the rest into a
+    // sticky bit.  For inputs with >19 significant digits the result can be
+    // 1 ulp off near a rounding tie, and an exact-but-long subnormal such as
+    // the 1076-digit decimal expansion of 2^-1074 is reported as None
+    // (underflow/inexact) whereas glibc strtod returns the exact subnormal.
+    // The module's current behaviour is pinned here so the limitation stays
+    // intentional until full big-integer significand accumulation is added.
+    {
+        static const std::string exactDblTrueMin = "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004940656458412465441765687928682213723650598026143247644255856825006755072702087518652998363616359923797965646954457177309266567103559397963987747960107818781263007131903114045278458171678489821036887186360569987307230500063874091535649843873124733972731696151400317153853980741262385655911710266585566867681870395603106249319452715914924553293054565444011274801297099995419319894090804165633245247571478690147267801593552386115501348035264934720193790268107107491703332226844753335720832431936092382893458368060106011506169809753078342277318329247904982524730776375927247874656084778203734469699533647017972677717585125660551199131504891101451037862738167250955837389733598993664809941164205702637090279242767544565229087538682506419718265533447265625";
+        // Reference (std::stod) returns Some(5e-324); the module returns None.
+        h.begin("parse_float(exact 2^-1074 decimal) [known >19-digit limitation]");
+        h.argStr(X0, exactDblTrueMin);
+        h.a.bl("h_rt_str_parse_float");
+        h.a.bl("t_emit_opt_float");
+        h.expOptFloat(h::Option<double>::h_make_None());
         h.end();
     }
 }

@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.4.0 — 2026-12-19
+
+原生后端补全并发、C/C++ FFI 与 test 模式，运行时语义与 C++ 参考对齐，并进行第一轮架构级性能优化；官方测试矩阵 **249 项全部通过**（native run 48/48、语义探针 44/44、编译失败探针 4/4、native test 3 项）；差分审计 96/96 全通过（0 mismatch/0 unsupported）。C++ 后端仍为默认/参考后端，最终移除工作留待后续版本（见 ROADMAP）。
+
+### Added — 原生并发（ARM64）
+
+- `src/native_rt_thread.*`：纯系统调用 AArch64 线程/Channel 运行时（仅 clone/futex/mmap/exit 等 Linux 系统调用）；独立 1MiB 线程栈；`h_rt_thread_spawn/join/join_capture`、`h_rt_channel_new/send/recv/try_recv/close/is_closed/is_empty`；Channel 自旋锁 + FIFO 链表 + futex 事件字（无 lost wakeup）；闭包 ABI 兼容现有 codegen
+- **TLS 线程身份**：`arm64.*` 新增 `ldaxr/stlxr/ldxr/stxr/ldar/stlr/dmb/clrex/yield/mrs TPIDR_EL0/msr TPIDR_EL0` 编码；主线程 `_start` 清零 TPIDR_EL0，worker 通过 `clone(CLONE_SETTLS)` 安装 ThreadState（arm64 clone tls 参数在 x3），`h_rt_panic` 读 TPIDR_EL0 区分主/worker 线程并在 worker 内捕获消息、唤醒 joiner 后 `exit(93)`（不终止进程）
+- **线程安全分配器**：`h_rt_alloc` 全局自旋锁保护 bump/扩区，OOM 先解锁；`join_capture` 原子取走并清零错误，重复 join 返回 0
+- codegen：`spawn`/`channel` 内建、`Channel<T>` 全方法、`JoinHandle.join()`；Channel 元素按类型提供 clone 回调；`tests/run/threads.hy`、`thread_panic.hy` 原生输出/退出码与参考逐字节一致
+- 自测 `tests/tools/rt_thread_test.cpp`：并发 spawn/join、4×100 Channel 求和、String/Try/Option、Worker panic 捕获、多 worker 独立 panic、并发 alloc 压力、ABI（x19-x28/SP/TPIDR_EL0）等全部通过
+
+### Added — 原生 test 模式
+
+- `NativeCodegen::generate(testMode)`：每个 `test` 块生成独立函数，`h_main` 为测试运行器；每个测试在 worker 线程执行（`h_rt_thread_spawn` + `join_capture`），panic/assert 被捕获为 `test <name> ... FAILED: <msg>`，其余测试继续；输出格式对齐 C++ 参考（`test ... ok`、`N passed, M failed`、`no tests found`、失败 exit 1）
+- `hydrogen test --backend=native` 与 `--backend=auto` 可用（`--emit-cpp` 仍仅 C++）；`tests/run_tests.py` 新增 `native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture` 3 项
+
+### Added — 原生 C/C++ FFI
+
+- **动态 ELF**（仅当程序存在 `extern` 声明时启用；无 extern 程序继续静态自包含 ELF）：`src/arm64.*` 抽出 `resolveFixups` 并新增 `buildDynamicElf`：ET_EXEC（LOAD_BASE=0x400000），6 个 phdr（PT_PHDR/PT_INTERP=/lib/ld-linux-aarch64.so.1/两个 PT_LOAD/PT_DYNAMIC/PT_GNU_STACK），数据段 64K 对齐；PT_DYNAMIC（DT_NEEDED/DT_HASH/DT_STRTAB/DT_SYMTAB/DT_PLTGOT/DT_JMPREL/DT_RELA/DF_BIND_NOW 等）；GOT + 16B PLT 桩（adrp/ldr/br x16/nop）；R_AARCH64_JUMP_SLOT；eager 绑定
+- `src/native_ffi.*`：C ABI 返回表（strlen=u64、atoi/abs=s32→sxtw、sin/cos=f64、atol/labs/llabs/atof/strcmp/memcmp/getpid/rand/read/write/open/close/sqrt/pow/fabs/floor/ceil/exp/log/getenv/puts/putchar/time 等）、`--ffi-abi name=kind` 覆盖、`--link` 映射（默认 libc+libm；m/stdc++/gcc_s/pthread/dl/rt→对应 DSO；未知裸名报错并提示 `.so`/路径）
+- `src/native_rt_ffi.*`：`h_rt_str_to_cstr`（H String→NUL 结尾 C 字符串副本）；`src/native_codegen.*`：extern 调用（String 参数转换、返回值 s32/sxtw、u64、Bool 归一化、Float d0、char*→H String（NULL→空串）、Unit）、import 表与 PLT 标签、`NativeFfiOptions`（includes/libs/ffiAbi）、动态/静态分支
+- **TLS 桥接**：FFI 动态 ELF 入口为 `h_ffi_entry`（保存 ld.so 装好的 glibc TCB 到 `h_ffi_tcb` 后跳 `_start`）；每次调用 C/C++ 前保存 H 线程状态并把 TCB 装入 TPIDR_EL0，返回后恢复；H 运行时/panic 语义不变；**FFI 仅保证主线程**
+- `src/main.cpp`：`compileToNative` 透传 includes/libs/ffiAbi/testMode；`--ffi-abi` CLI；`--include` 非空校验（错误文本与 C++ 参考一致）；项目模式 `[ffi] includes/libs` 透传
+- C/C++ 互操作：C 函数、`extern "C"` 包装的 C++ 共享库（`--link stdc++ --link libfoo.so`，`std::string`/异常捕获/全局构造实测通过）；直接 Itanium 修饰名可用字面名调用（阶段二拟提供 `--ffi-symbol` 别名）；异常不得穿越 H 帧；H 不使用 `__libc_start_main`（不运行 atexit/C++ 静态析构/stdio flush，库包装需自行 flush）
+- 自测 `tests/tools/ffi_prod_test.cpp` 与 `docs/FFI_DESIGN.md`（设计/布局/ABI/TLS 桥/限制）
+
+### Changed — 运行时语义对齐（C++ 参考）
+
+- `tcp_read(fd, maxBytes<=0)` 改为 4096（对齐 C++ 参考）；`clock()` 改为“首次调用为纪元”的单调秒（对齐 `clock_seconds`）；`read_file` 目录→`Ok("")`；`write_file` 创建模式 0666；`exec` 实现 ENOEXEC `/bin/sh` 回退、fork/pipe/wait 错误文本对齐
+- `parse_float`：支持 hex-float（含次正规/溢出/ERANGE 语义）；新增 `h_rt_str_parse_float_core`/`_json`（JSON 接受下溢/次正规）；`int(String)` 边界/错误文本对齐
+- **JSON 浮点最短往返序列化**：精确十进制展开 + round-trip 搜索 + libstdc++ `to_chars` 的 fixed/scientific 规则；2000+ 随机/边界 double 与 `std::to_chars` 逐字节一致
+- 数学：NaN 传播按 glibc 规则（qNaN C99 特例、sNaN 优先 quieted、pow(x,NaN) 选择顺序、保留 NaN 符号/payload）；新增 53 个 bit-exact NaN 用例
+
+### Changed — 性能（第一轮）
+
+- 标量局部变量提升到 callee-saved 寄存器 X19–X28（10 个；TPIDR_EL0 承担线程身份后 X20 可用；按函数预存/恢复）；表达式/赋值快速路径：
+  - 整数复合赋值（`+=/-=/*=/&=|=|^=/=/=/%/<=/>>=`）直接操作寄存器（小立即数用 addi/subi）
+  - 整数二元运算/比较直接寄存器操作；while/if 条件与整数比较分支融合（不再物化 0/1）
+  - 函数调用：0/1 参数直接调用、多参数叶子直接装入 x0-x7/d0-d7（免栈搬运）；Int 数组 `sort()` 直连 `h_rt_arr_sort_int`（无比较器回调）
+- 原生基准初步实测（非正式）：fib 159.78→约 91ms、loop_sum 135.85→约 42ms、sort 716.15→约 593ms、sieve 422.12→约 383ms；正式结果见 `benchmarks/RESULTS.md`（运行 `make bench` 后刷新）
+- 性能剖析与后续路线：`docs/PERF_PLAN.md`（指令/周期级热点分解：Array<Bool> 位打包、排序内联/内省排序、运行时字复制、调用/条件优化、Map 哈希、字符串构建器等）
+
+### Tests / docs
+
+- `tests/run_tests.py`：**249 passed, 0 failed**（48 运行 + 1 测试块 + 47 编译失败 + 11 CLI + 8 项目 + 19 原生 + 48 原生运行差分 + 44 语义探针 + 3 原生 test 模式 + 8 格式化 + 4 HTTP + 8 LSP）；`tests/native_diff.py` 96 用例（run 48 + probes 44 + compile_fail 4）全部 native-pass，0 mismatch/0 unsupported；`NATIVE_UNSUPPORTED_RUN` 清空（全部 run 测试原生通过）
+- `tests/tools/`：`rt_thread_test.cpp`、`ffi_prod_test.cpp`、`perf_probe/`、`ffi_proto/` 新增/扩展；`rt_str/io/json/net/math` 自测更新；`tests/native_probes/` 新增 8 个探针（channel_basic、threads_shared、thread_panic_join、channel_closed_panic、json_shortest_float、float_parse_hex、runtime_io_edges、clock_epoch）
+- 文档：README/SPEC/COMPILER/ROADMAP/CHANGELOG 更新到 0.4.0；`docs/FFI_DESIGN.md`、`docs/PERF_PLAN.md`、`tests/tools/x64_notes.md`
+- GitHub：公开仓库 https://github.com/XiaxiaStudio/hydrogen（v0.3.0 为基础备份；0.4.0 提交另行推送）
+
+### Known limitations（0.4.0）
+
+- 原生尚未支持：TCP DNS/IPv6（仍仅 IPv4 字面量与 `localhost`）；FFI 仅主线程；FFI 无头文件解析/ABI 自动推断（依赖内置表与 `--ffi-abi`）、无 `.rela.dyn`/数据符号/回调/>8 参数/可变参数；`--include` 仅非空校验；`_start`+`exit_group` 不运行 atexit/libc 静态析构；C++ 后端仍为默认/参考后端（尚未删除）；`hydrogen test` 默认仍走 C++ 后端（`--backend=native` 可用）
+- 原生与 C++ 参考剩余差异：数学极端参数/NaN payload 已按 glibc 规则改进但仍非全面 bit-exact；TCP 错误文本/行为（DNS/IPv6 缺失）；bump 分配器不回收；线程栈/Channel 无界无回收、无取消/select/有界通道
+- 性能：原生仍慢于 `-O3` C++（fib 约 3.1x、sieve 约 5.6x、sort 约 3.2x；`loop_sum` 约 43x 因 C++ 闭式折叠；真实循环与 Go 接近）；未做 Array<Bool> 位打包、内联/内省排序、SSA/寄存器分配等 P0/P1 项
+- 新功能（`dyn Trait`/默认方法/关联类型/递归类型/宏/async/正则/TLS 等）、x86-64 H 后端、Windows 目标、自举仍未实现
+
+---
+
 ## 0.3.0 — 2026-12-19
 
 原生后端从“核心子集”升级为**完整核心语言 + 主要运行时内建**；交付 x86-64 编码器/ELF 基础设施；补充语义探针与全量差分审计；基础性能优化。

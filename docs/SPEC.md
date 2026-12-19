@@ -1,6 +1,6 @@
-# Hydrogen (H) 语言规范 v0.3.0
+# Hydrogen (H) 语言规范 v0.4.0
 
-本文档描述 Hydrogen 0.3.0 已实现的语法和语义。未标注“计划”的内容均已有端到端测试覆盖。
+本文档描述 Hydrogen 0.4.0 已实现的语法和语义。未标注“计划”的内容均已有端到端测试覆盖。
 
 > 示例片段为了简洁可能省略外层 `fn`；实际程序中 `let`/`var`/表达式语句只能出现在函数、方法、测试块或块表达式内部，顶层只能放声明。
 
@@ -251,7 +251,8 @@ extern "C" fn sin(x: Float) -> Float;
 - 参数类型支持 `Int`、`Float`、`Bool`、`String`；返回类型另可为 `Unit`；不支持泛型、结构体、枚举、指针或函数类型。
 - `String` 参数转换为 C 字符串指针（`c_str()`）；返回 `String` 时复制返回的 `const char*`（`NULL` 转为空串）。
 - 调用点需要可见的 C 头文件：通过 `--include <header>`、`hydrogen.toml` 的 `[ffi] includes` 提供；链接库通过 `--link <lib>` 或 `[ffi] libs` 提供。
-- 编译后端为每个 `extern` 函数生成 C ABI 包装（C++ 后端生成调用包装；原生后端暂不支持）。
+- 编译后端为每个 `extern` 函数生成 C ABI 包装：C++ 后端生成 C++ 调用包装；原生后端生成动态链接 ELF（仅含 `extern` 的程序），通过 ld.so/PLT/GOT 调用 C/C++ 库。原生后端支持 `--include`（非空校验）与 `--link`（libc/libm 默认；m/stdc++/gcc_s/pthread/dl/rt 映射；用户 `.so` 名/路径）；C ABI 返回宽度默认按内置表（如 atoi/abs 为 s32、strlen 为 u64）并可用 `--ffi-abi name=kind` 覆盖，未登记的 `Int` 返回默认按 64 位 raw。
+- 原生后端的 C FFI 通过 `extern "C"` 声明调用 C 函数或用 `extern "C"` 包装导出的 C++ 共享库（`--link stdc++ --link <libfoo.so>`）；C++ 异常不得穿越 H 帧（包装层须 catch 并返回错误码/哨兵）；H 不使用 `__libc_start_main`，不运行 atexit/C++ 静态析构/stdio flush；FFI 调用目前仅保证主线程安全。
 - `extern` 函数名优先于同名内建函数（例如可覆盖 `sin`）。
 
 ---
@@ -524,18 +525,18 @@ match value {
 
 - 目标平台：Linux ARM64（当前开发与测试平台）与 Linux x86-64（C++ 后端支持；原生后端目前仅 ARM64）。
 - **C++ 后端（默认）**：生成 C++20（GNU 扩展语句表达式），使用 `g++`/`$CXX` 编译；运行时是 header-only 的 `h_runtime.hpp`（约 1,700 行），构建时嵌入编译器二进制并写入构建目录；产物动态链接 libstdc++/libc；`spawn` 需要 pthread（已默认启用 `-pthread`）。
-- **原生后端（`--backend=native`，ARM64，实验性）**：编译器直接生成 AArch64 机器码与 ELF64 可执行文件，静态、无解释器、无 libc/libm/汇编器/链接器依赖；运行时由编译器发射的机器码模块实现（`write`/`mmap`/`exit_group`、文件、时钟、clone/execve、socket 等 Linux 系统调用）。0.3.0 起覆盖完整核心语言（含泛型/trait/闭包/结构体/枚举/match/Map/字符串与数组完整方法/浮点格式化）以及 JSON、文件/环境/时间/进程、TCP（IPv4/`localhost`）内建；线程/Channel、C FFI、TCP DNS/IPv6 尚未支持。`--backend=auto` 在原生后端不支持时回退 C++ 后端。
+- **原生后端（`--backend=native`，ARM64）**：编译器直接生成 AArch64 机器码与 ELF64 可执行文件，无解释器、无汇编器/链接器；无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，无 libc/libm），含 `extern` 的程序为动态链接 ELF（`/lib/ld-linux-aarch64.so.1` + C/C++ 库）。运行时由编译器发射的机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0` 线程身份、文件、时钟、execve、socket 等 Linux 系统调用）。0.4.0 起覆盖完整核心语言（含泛型/trait/闭包/结构体/枚举/match/Map/字符串与数组完整方法/浮点格式化）、并发（`spawn`/`JoinHandle`/`Channel`）、JSON、文件/环境/时间/进程、TCP（IPv4/`localhost`）与 C/C++ FFI；`hydrogen test --backend=native` 可用。尚未支持 TCP DNS/IPv6；FFI 仅主线程；`--backend=auto` 在原生后端不支持时回退 C++ 后端（0.4.0 后仅极少数限制性场景，如 >8 参数）。
 - 无 background 线程（除非用户调用 `spawn`）、无 JIT、无 tracing GC。
 - C++ 后端默认无外部运行时依赖（除 C++ 标准库和 libc）；原生后端除 Linux 系统调用外无依赖。
-- 网络/进程/JSON/时间功能在 C++ 后端由 `h_runtime.hpp` 提供；原生后端由 `native_rt_io/json/net/float/str/map` 等纯机器码运行时模块提供（已知差异：`clock()` 在原生后端返回开机单调秒；JSON 浮点序列化在原生后端用 15 位有效数字；原生 `tcp_connect` 仅支持 IPv4 字面量与 `localhost`）。
+- 网络/进程/JSON/时间功能在 C++ 后端由 `h_runtime.hpp` 提供；原生后端由 `native_rt_{io,json,net,string,map,math,thread,ffi}` 等纯机器码运行时模块提供（0.4.0 已对齐 `clock()` 首调用纪元、JSON 最短往返浮点、`parse_float` hex/下溢、`tcp_read(<=0)`、`read_file` 目录、`exec` ENOEXEC 与数学 NaN 传播等；剩余差异：`tcp_connect` 仅 IPv4 字面量与 `localhost`、FFI 仅主线程、bump 分配器不回收、线程/Channel 无界无取消）。
 
 ---
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。0.3.0 已包含：包管理/项目模式、格式化器、基础 LSP、FFI、线程与 channel、JSON、时间/进程/TCP、ARM64 原生后端（完整核心语言 + JSON/IO/时间/exec/TCP 内建，纯系统调用运行时）、x86-64 编码器/ELF 生成器（未接入 H 后端）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。0.4.0 已包含：包管理/项目模式、格式化器、基础 LSP、C/C++ FFI（原生动态 ELF + C++ 包装互操作）、线程/Channel（原生 clone/futex）、JSON、时间/进程/TCP（IPv4/localhost）、ARM64 原生后端（完整核心语言 + 运行时模块 + 并发 + test 模式）、x86-64 编码器/ELF 生成器（未接入 H 后端）。仍需后续版本：
 
-- 原生后端：并发（线程/Channel）、C FFI、剩余运行时限制（TCP DNS/IPv6、JSON 浮点最短往返、数学精度范围等）、深度优化（寄存器分配/SSA/内联/循环）、x86-64 H 后端（`src/x64.*` 编码器/ELF 已就绪但未接入代码生成）、自举
-- 类型系统：`dyn Trait`、trait 默认方法、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型
+- 原生后端：TCP DNS/IPv6；FFI 阶段二/三（[ffi] abi、头文件解析/校验、数据符号与回调、`--ffi-symbol`、线程内 FFI）；性能优化（Array<Bool> 位打包、排序内联/内省排序、运行时字复制、寄存器/目标导向代码生成、内联/循环优化等，见 docs/PERF_PLAN.md）；默认后端切换与彻底移除 C++ 后端/外部语言工具链；x86-64 Linux 原生后端（`src/x64.*` 编码器/ELF 已就绪但未接入代码生成）与 x86-64 Windows 目标（PE64）；自举
+- 类型系统：`dyn Trait`、trait 默认方法、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型/Box、迭代器协议
 - 工具链：调试器/DWARF、LSP 补全/重命名/文档符号、包注册表与发布、正则/TLS/加密/压缩标准库、Windows/macOS 支持
-- 语言：宏、反射、`unsafe` 块、async/await、结构化并发
+- 语言：宏、反射、`unsafe` 块、async/await、结构化并发/有界 channel

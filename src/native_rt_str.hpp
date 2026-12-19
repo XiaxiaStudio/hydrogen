@@ -70,18 +70,44 @@
 //         Equivalent to std::stod(s, &idx) with idx == s.size() and no
 //         exception thrown (i.e. h::str_parse_float).  Accepts leading
 //         whitespace (C isspace: space \t \n \v \f \r), optional sign,
-//         decimal / fractional / exponent forms, and case-insensitive
-//         inf / infinity / nan / nan(n-char-sequence).  Returns None for
-//         malformed input, trailing characters, overflow (value rounds to
-//         infinity) and underflow (any exact non-zero value below DBL_MIN --
-//         glibc sets ERANGE there and std::stod throws std::out_of_range).
+//         decimal / fractional / exponent forms, hex-float literals
+//         ("0x1p2", "0x1.8p-1074", "0X10", optional p/P binary exponent),
+//         and case-insensitive inf / infinity / nan / nan(n-char-sequence).
+//         Returns None for malformed input, trailing characters, overflow
+//         (value rounds to infinity) and inexact underflow.  The ERANGE rule
+//         matches glibc strtod as observed through std::stod: a value below
+//         DBL_MIN returns None when the conversion was inexact (e.g. 1e-323,
+//         2.225073858507201383e-308) but Some when the value is exactly
+//         representable (e.g. the exact decimal expansion of 2^-1074) or is
+//         +/-0 from an all-zero significand ("0e-999").
 //         Decimal -> binary conversion uses exact big-integer arithmetic
 //         (h_rt_big_* helpers below): up to 19 significant decimal digits are
-//         kept exactly and any further non-zero digit becomes a sticky bit.
-//         Known limits: hex-float literals ("0x1p3") return None; inputs with
-//         more than 19 significant digits can be 1 ulp off in ~0.1% of cases
-//         and the Some/None decision right at the DBL_MIN or overflow
-//         boundary may differ for such long inputs.
+//         kept exactly and any further non-zero digit becomes a sticky bit;
+//         subnormal results are rounded to nearest-even and overflow/inexact
+//         underflow are classified as described above.  Hex floats are
+//         converted by exact bit arithmetic (15 significant hex digits plus
+//         a sticky digit, IEEE-754 round-to-nearest-even; subnormal/overflow
+//         handled; exact subnormals are Some, inexact ones None).
+//         Known limits: inputs with more than 19 significant decimal digits
+//         can be 1 ulp off in ~0.1% of cases near a rounding tie, and an
+//         exact-but-long subnormal (e.g. the 1076-digit decimal expansion of
+//         2^-1074) is reported as None because the digits past the 19th are
+//         folded into a sticky bit (glibc returns Some).  The Some/None
+//         decision right at the DBL_MIN/overflow boundary may likewise differ
+//         for such long inputs.  (rt_str_test.cpp pins this limitation.)
+//
+//   Internal parsing entry points (same ABI; used by the JSON module):
+//     h_rt_str_parse_float_core(x0=s) -> x0=status, x1=bits
+//         status 0 = OK finite normal/zero/exact subnormal, or explicit
+//         inf/nan literals; 1 = numeric overflow to infinity; 2 = inexact
+//         underflow below DBL_MIN (x1 holds the correctly rounded zero /
+//         subnormal / DBL_MIN bits); 3 = invalid syntax / trailing chars.
+//     h_rt_str_parse_float_json(x0=s) -> x0=Option<Float>
+//         strtod-finite semantics used by JSON parsing: accepts status 0 and
+//         2 (so "1e-400" -> Some(0.0), "4.9e-324" -> Some(5e-324), DBL_MAX
+//         accepted) and returns None for overflow (status 1) and invalid
+//         syntax (status 3) -- matching the C++ reference JSON parser's
+//         strtod + isfinite check.
 //
 // Callback conventions for the array helpers:
 //     eq_fn(x0=a, x1=b) -> x0=0/1      (used by h_rt_arr_contains)

@@ -11,6 +11,8 @@
 #include "native_rt_json.hpp"
 #include "native_rt_net.hpp"
 #include "native_rt_math.hpp"
+#include "native_rt_ffi.hpp"
+#include "native_rt_thread.hpp"
 #include "native_rt_str.hpp"
 #include "native_runtime.hpp"
 
@@ -116,8 +118,8 @@ std::string compoundBaseOp(const std::string& op) {
 // Construction and diagnostics
 // ---------------------------------------------------------------------------
 
-NativeCodegen::NativeCodegen(Program& program, SemaResult& sema)
-    : prog_(program), sem_(sema), rt_(std::make_unique<Runtime>()) {}
+NativeCodegen::NativeCodegen(Program& program, SemaResult& sema, NativeFfiOptions ffi)
+    : prog_(program), sem_(sema), rt_(std::make_unique<Runtime>()), ffi_(std::move(ffi)) {}
 
 NativeCodegen::~NativeCodegen() = default;
 
@@ -165,11 +167,9 @@ void NativeCodegen::requireConcrete(const TypePtr& tIn, const SourceLoc& loc,
     if (t->kind == TypeKind::TypeParam || t->kind == TypeKind::TypeVar) {
         unsupported(loc, what + ": unresolved type parameter '" + typeToString(t) + "'");
     }
-    if (t->kind == TypeKind::Channel || t->kind == TypeKind::JoinHandle) {
-        unsupported(loc, what + ": type '" + typeToString(t) +
-                             "' is not supported by the native backend yet");
-    }
     if (t->kind == TypeKind::Array && !t->args.empty()) {
+        requireConcrete(t->args[0], loc, what);
+    } else if (t->kind == TypeKind::Channel && !t->args.empty()) {
         requireConcrete(t->args[0], loc, what);
     } else if (t->kind == TypeKind::Map && t->args.size() == 2) {
         requireConcrete(t->args[0], loc, what);
@@ -333,7 +333,11 @@ ImplInfo* NativeCodegen::resolveTraitImpl(const TypePtr& recvTypeIn,
 
 std::string NativeCodegen::ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgsIn) {
     if (fn->is_extern) {
-        unsupported(fn->loc, "extern \"C\" functions are not supported by the native backend yet");
+        // Direct calls are intercepted by evalCall -> emitExternCall. Reaching
+        // here means the extern function was used as a first-class value; that
+        // is not supported natively yet (auto mode falls back to C++).
+        unsupported(fn->loc, "extern \"C\" function '" + fn->name +
+                                 "' cannot be used as a value by the native backend yet");
     }
     std::vector<TypePtr> typeArgs;
     for (auto& a : typeArgsIn) {
@@ -486,12 +490,67 @@ void NativeCodegen::popScope() {
     if (!scopes_.empty()) scopes_.pop_back();
 }
 
-void NativeCodegen::declareLocal(const std::string& name, int slot, const TypePtr& type) {
+bool NativeCodegen::isScalarLocalType(const TypePtr& t) const {
+    TypePtr c = concrete(t);
+    if (!c) return false;
+    switch (c->kind) {
+        case TypeKind::Int:
+        case TypeKind::Bool:
+        case TypeKind::Float:
+        case TypeKind::String:
+            return true;
+        default:
+            return false;
+    }
+}
+
+int NativeCodegen::countScalarLocals(const BlockPtr& b) const {
+    if (!b) return 0;
+    int n = 0;
+    for (auto& s : b->stmts) {
+        if (!s) continue;
+        switch (s->kind) {
+            case Stmt::Kind::Let:
+            case Stmt::Kind::Var:
+                if (isScalarLocalType(s->resolved_type)) ++n;
+                break;
+            case Stmt::Kind::While:
+            case Stmt::Kind::Loop:
+            case Stmt::Kind::Block:
+                n += countScalarLocals(s->block);
+                break;
+            case Stmt::Kind::For: {
+                TypePtr it = concrete(s->iter_expr ? s->iter_expr->type : nullptr);
+                bool scalar = false;
+                if (it && (it->kind == TypeKind::Range || it->kind == TypeKind::String)) {
+                    scalar = true;
+                } else if (isScalarLocalType(s->iter_type)) {
+                    scalar = true;
+                }
+                if (scalar) ++n;
+                n += countScalarLocals(s->block);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    return n;
+}
+
+void NativeCodegen::declareLocal(const std::string& name, int slot, const TypePtr& type,
+                                 bool allowPromote) {
     if (scopes_.empty()) pushScope();
     VarLoc v;
     v.slot = slot;
     v.isEnv = false;
     v.type = concrete(type);
+    if (allowPromote && promoteEnabled_ && !slotReg_.count(slot) &&
+        isScalarLocalType(v.type) && !regPool_.empty()) {
+        int r = regPool_.front();
+        regPool_.erase(regPool_.begin());
+        slotReg_[slot] = r;
+    }
     scopes_.back()[name] = v;
 }
 
@@ -514,6 +573,11 @@ const NativeCodegen::VarLoc* NativeCodegen::lookupVar(const std::string& name) c
 }
 
 void NativeCodegen::stLocal(int reg, int slot) {
+    auto it = slotReg_.find(slot);
+    if (it != slotReg_.end()) {
+        if (it->second != reg) asm_.mov(it->second, reg);
+        return;
+    }
     int off = slot * 8;
     if (off <= 256) {
         asm_.stur(reg, X29, -off);
@@ -525,6 +589,11 @@ void NativeCodegen::stLocal(int reg, int slot) {
 }
 
 void NativeCodegen::ldLocal(int reg, int slot) {
+    auto it = slotReg_.find(slot);
+    if (it != slotReg_.end()) {
+        if (it->second != reg) asm_.mov(reg, it->second);
+        return;
+    }
     int off = slot * 8;
     if (off <= 256) {
         asm_.ldur(reg, X29, -off);
@@ -647,6 +716,9 @@ void NativeCodegen::emitPlaceAddr(const ExprPtr& e) {
         if (!v || v->isEnv) {
             unsupported(e->loc, "cannot assign to '" + e->str_value +
                                     "': only local variables are assignable");
+        }
+        if (slotReg_.count(v->slot)) {
+            unsupported(e->loc, "cannot take the address of a register-resident local");
         }
         emitFrameAddr(X0, v->slot);
         return;
@@ -1630,6 +1702,53 @@ size_t NativeCodegen::emitPrologueAndParams(const std::vector<std::string>& para
     loops_.clear();
     slots_ = 0;
     envSlot_ = -1;
+    slotReg_.clear();
+    savedRegs_.clear();
+    regPool_.clear();
+    promoteEnabled_ = false;
+    if (fn_) {
+        static const int kRegs[] = {19, 20, 21, 22, 23, 24, 25, 26, 27, 28};
+        int plan = 0;
+        for (auto& pt : paramTypes) {
+            if (isScalarLocalType(pt)) ++plan;
+        }
+        plan += countScalarLocals(fn_->body);
+        if (plan > 10) plan = 10;
+        for (int i = 0; i < plan; ++i) regPool_.push_back(kRegs[i]);
+        promoteEnabled_ = plan > 0;
+        asm_.stpPre(X29, X30, SP, -16);
+        asm_.addi(X29, SP, 0);
+        size_t frameAt = asm_.emitFrameSubPlaceholder();
+        for (int i = 0; i < plan; ++i) {
+            int saveSlot = allocSlot();
+            savedRegs_.push_back({saveSlot, kRegs[i]});
+            stLocal(kRegs[i], saveSlot);
+        }
+        int xi = 0, di = 0;
+        for (size_t i = 0; i < paramNames.size(); ++i) {
+            TypePtr pt = concrete(paramTypes[i]);
+            requireConcrete(pt, SourceLoc{}, "parameter '" + paramNames[i] + "'");
+            int slot = allocSlot();
+            declareLocal(paramNames[i], slot, pt);
+            if (isFloatT(pt)) {
+                if (di >= 8) {
+                    unsupported(SourceLoc{}, "more than 8 Float parameters are not supported by the native "
+                                             "backend yet");
+                }
+                asm_.fmovXD(X16, D0 + di);
+                stLocal(X16, slot);
+                ++di;
+            } else {
+                if (xi >= 8) {
+                    unsupported(SourceLoc{}, "more than 8 integer/pointer parameters are not supported "
+                                             "by the native backend yet");
+                }
+                stLocal(X0 + xi, slot);
+                ++xi;
+            }
+        }
+        return frameAt;
+    }
     pushScope();
     asm_.stpPre(X29, X30, SP, -16);
     asm_.addi(X29, SP, 0);
@@ -1665,6 +1784,13 @@ void NativeCodegen::finishFunction(size_t frameAt, bool mainUnitZero, const Type
     (void)mainUnitZero;
     if (!rt || rt->kind == TypeKind::Unit) asm_.movz(X0, 0);
     asm_.bind(retLabel_);
+    for (auto& sr : savedRegs_) {
+        ldLocal(sr.second, sr.first);
+    }
+    savedRegs_.clear();
+    slotReg_.clear();
+    regPool_.clear();
+    promoteEnabled_ = false;
     asm_.addi(SP, X29, 0);
     asm_.ldpPost(X29, X30, SP, 16);
     asm_.ret();
@@ -1708,6 +1834,98 @@ void NativeCodegen::emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArg
         }
     }
     finishFunction(frameAt, isMain, ret_);
+    fn_ = nullptr;
+    subst_.clear();
+}
+
+void NativeCodegen::emitTestFunction(TestDecl* t, const std::string& label) {
+    fn_ = nullptr;
+    isMain_ = false;
+    subst_.clear();
+    ret_ = makePrimType(TypeKind::Unit);
+    retLabel_ = newLabel("ret");
+    asm_.bind(label);
+    size_t frameAt = emitPrologueAndParams({}, {});
+    evalBlock(t->body);
+    finishFunction(frameAt, false, ret_);
+    fn_ = nullptr;
+    subst_.clear();
+}
+
+void NativeCodegen::emitTestWriteStatic(int fd, const std::string& text) {
+    loadStringPtr(X1, text);
+    asm_.ldur(X2, X1, -8);
+    asm_.movz(X0, fd);
+    asm_.bl("h_rt_write");
+}
+
+void NativeCodegen::emitTestMain() {
+    // `hydrogen test` works without a user `main`; h_main is the test runner.
+    // Each test runs in a worker thread (using the native thread runtime) so a
+    // panic can be captured per test and reported as FAILED without killing
+    // the runner.  Output format mirrors the C++ reference test harness.
+    fn_ = nullptr;
+    isMain_ = false;
+    subst_.clear();
+    ret_ = makePrimType(TypeKind::Int);
+    retLabel_ = newLabel("testmain_ret");
+    asm_.bind("h_main");
+    size_t frameAt = emitPrologueAndParams({}, {});
+    int passedSlot = allocSlot();
+    int failedSlot = allocSlot();
+    int closureSlot = allocSlot();
+    int errSlot = allocSlot();
+    asm_.movz(X0, 0);
+    stLocal(X0, passedSlot);
+    stLocal(X0, failedSlot);
+    if (sem_.tests.empty()) {
+        loadStringPtr(X0, "no tests found\n");
+        asm_.bl("h_rt_print_str");
+    } else {
+        for (TestDecl* t : sem_.tests) {
+            std::string okL = newLabel("test_ok");
+            std::string nextL = newLabel("test_next");
+            asm_.movImm(X0, 8);
+            asm_.bl("h_rt_alloc");
+            stLocal(X0, closureSlot);
+            ldLocal(X1, closureSlot);
+            asm_.movAbs(X2, "h_test_" + std::to_string(t->index));
+            asm_.str(X2, X1, 0);
+            ldLocal(X0, closureSlot);
+            asm_.bl("h_rt_thread_spawn");
+            asm_.bl("h_rt_thread_join_capture");
+            asm_.cbz(X0, okL);
+            stLocal(X0, errSlot);
+            emitTestWriteStatic(2, "test " + t->name + " ... FAILED: ");
+            ldLocal(X1, errSlot);
+            asm_.ldur(X2, X1, -8);
+            asm_.movz(X0, 2);
+            asm_.bl("h_rt_write");
+            emitTestWriteStatic(2, "\n");
+            ldLocal(X0, failedSlot);
+            asm_.addi(X0, X0, 1);
+            stLocal(X0, failedSlot);
+            asm_.b(nextL);
+            asm_.bind(okL);
+            emitTestWriteStatic(1, "test " + t->name + " ... ok\n");
+            ldLocal(X0, passedSlot);
+            asm_.addi(X0, X0, 1);
+            stLocal(X0, passedSlot);
+            asm_.bind(nextL);
+        }
+        ldLocal(X0, passedSlot);
+        asm_.bl("h_rt_i64_to_str");
+        asm_.bl("h_rt_print_str");
+        emitTestWriteStatic(1, " passed, ");
+        ldLocal(X0, failedSlot);
+        asm_.bl("h_rt_i64_to_str");
+        asm_.bl("h_rt_print_str");
+        emitTestWriteStatic(1, " failed\n");
+    }
+    ldLocal(X0, failedSlot);
+    asm_.cmpi(X0, 0);
+    asm_.cset(X0, NE);
+    finishFunction(frameAt, false, ret_);
     fn_ = nullptr;
     subst_.clear();
 }
@@ -1834,6 +2052,10 @@ void NativeCodegen::emitLambdaBody(const ExprPtr& lambda,
     loops_.clear();
     slots_ = 0;
     envSlot_ = -1;
+    slotReg_.clear();
+    savedRegs_.clear();
+    regPool_.clear();
+    promoteEnabled_ = false;
     pushScope();
     asm_.stpPre(X29, X30, SP, -16);
     asm_.addi(X29, SP, 0);
@@ -1889,7 +2111,25 @@ void NativeCodegen::genStmt(const StmtPtr& s) {
             requireConcrete(vt, s->loc, "variable '" + s->name + "'");
             evalOwned(s->expr, vt);
             int slot = allocSlot();
-            storeResultToSlot(slot, vt);
+            int r = (promoteEnabled_ && isScalarLocalType(vt) && !regPool_.empty())
+                        ? regPool_.front()
+                        : -1;
+            int savedResult = 0;
+            (void)savedResult;
+            if (r >= 0) {
+                // Move the fresh value into the promoted register before
+                // declareLocal consumes it from the pool.
+                if (isFloatT(vt)) {
+                    asm_.fmovXD(X16, D0);
+                    asm_.mov(r, X16);
+                } else {
+                    asm_.mov(r, X0);
+                }
+                regPool_.erase(regPool_.begin());
+                slotReg_[slot] = r;
+            } else {
+                storeResultToSlot(slot, vt);
+            }
             declareLocal(s->name, slot, vt);
             break;
         }
@@ -1951,8 +2191,10 @@ void NativeCodegen::evalWhile(const StmtPtr& s) {
     std::string head = newLabel("while");
     std::string end = newLabel("endwhile");
     asm_.bind(head);
-    evalExpr(s->expr);
-    asm_.cbz(X0, end);
+    if (!emitCondBranch(s->expr, end, false)) {
+        evalExpr(s->expr);
+        asm_.cbz(X0, end);
+    }
     loops_.push_back({end, head});
     genBlock(s->block);
     loops_.pop_back();
@@ -2397,6 +2639,319 @@ void NativeCodegen::applyBinaryOp(const std::string& op, const TypePtr& operandT
     }
 }
 
+// Fast paths for comparisons/arithmetic on scalar locals that were promoted
+// to callee-saved registers, plus small intra-block condition fusion.
+
+namespace {
+struct FastIntOpnd {
+    int kind = -1;  // 0 = promoted reg, 1 = stack slot, 2 = immediate
+    int reg = -1;
+    int slot = -1;
+    int64_t imm = 0;
+};
+
+bool fastOpCond(const std::string& op, a64::Cond& out) {
+    if (op == "==") { out = a64::EQ; return true; }
+    if (op == "!=") { out = a64::NE; return true; }
+    if (op == "<") { out = a64::LT; return true; }
+    if (op == "<=") { out = a64::LE; return true; }
+    if (op == ">") { out = a64::GT; return true; }
+    if (op == ">=") { out = a64::GE; return true; }
+    return false;
+}
+
+}  // namespace
+
+bool NativeCodegen::emitFastIntCompare(const ExprPtr& e, const std::string& op) {
+    a64::Cond cond;
+    if (!fastOpCond(op, cond)) return false;
+    TypePtr lt = concrete(e->a ? e->a->type : nullptr);
+    TypePtr rt = concrete(e->b ? e->b->type : nullptr);
+    if (!lt || !rt) return false;
+    if (!(lt->kind == TypeKind::Int || lt->kind == TypeKind::Bool)) return false;
+    if (!(rt->kind == TypeKind::Int || rt->kind == TypeKind::Bool)) return false;
+    auto get = [&](const ExprPtr& x, FastIntOpnd& o) -> bool {
+        if (!x) return false;
+        if (x->kind == Expr::Kind::IntLit) {
+            o.kind = 2; o.imm = x->int_value; return true;
+        }
+        if (x->kind == Expr::Kind::BoolLit) {
+            o.kind = 2; o.imm = x->bool_value ? 1 : 0; return true;
+        }
+        if (x->kind == Expr::Kind::Ident) {
+            const VarLoc* v = lookupVar(x->ref_name.empty() ? x->str_value : x->ref_name);
+            if (!v || v->isEnv) return false;
+            TypePtr vt = concrete(v->type);
+            if (!vt || !(vt->kind == TypeKind::Int || vt->kind == TypeKind::Bool)) return false;
+            auto it = slotReg_.find(v->slot);
+            if (it != slotReg_.end()) {
+                o.kind = 0; o.reg = it->second;
+            } else {
+                o.kind = 1; o.slot = v->slot;
+            }
+            return true;
+        }
+        return false;
+    };
+    FastIntOpnd L, R;
+    if (!get(e->a, L) || !get(e->b, R)) return false;
+    auto materialize = [&](const FastIntOpnd& o, int tmp) -> int {
+        if (o.kind == 0) return o.reg;
+        if (o.kind == 1) {
+            ldLocal(tmp, o.slot);
+            return tmp;
+        }
+        if (o.kind == 2) {
+            if (o.imm >= 0 && o.imm <= 4095 && tmp != X16) {
+                asm_.movImm(tmp, static_cast<uint64_t>(o.imm));
+            } else {
+                asm_.movImm(tmp, static_cast<uint64_t>(o.imm));
+            }
+            return tmp;
+        }
+        return tmp;
+    };
+    // Fast compare with immediate RHS.
+    if (L.kind == 0 && R.kind == 2 && R.imm >= 0 && R.imm <= 4095) {
+        asm_.cmpi(L.reg, static_cast<uint32_t>(R.imm));
+        asm_.cset(X0, cond);
+        return true;
+    }
+    int lr = materialize(L, X16);
+    int rr;
+    if (R.kind == 0) rr = R.reg;
+    else if (R.kind == 1) { ldLocal(X17, R.slot); rr = X17; }
+    else { asm_.movImm(X17, static_cast<uint64_t>(R.imm)); rr = X17; }
+    asm_.cmp(lr, rr);
+    asm_.cset(X0, cond);
+    return true;
+}
+
+bool NativeCodegen::emitFastIntArith(const ExprPtr& e, const std::string& op) {
+    if (!(op == "+" || op == "-" || op == "*" || op == "&" || op == "|" || op == "^")) {
+        return false;
+    }
+    TypePtr lt = concrete(e->a ? e->a->type : nullptr);
+    TypePtr rt = concrete(e->b ? e->b->type : nullptr);
+    if (!lt || !rt || lt->kind != TypeKind::Int || rt->kind != TypeKind::Int) return false;
+    auto get = [&](const ExprPtr& x, FastIntOpnd& o) -> bool {
+        if (!x) return false;
+        if (x->kind == Expr::Kind::IntLit) {
+            o.kind = 2; o.imm = x->int_value; return true;
+        }
+        if (x->kind == Expr::Kind::Ident) {
+            const VarLoc* v = lookupVar(x->ref_name.empty() ? x->str_value : x->ref_name);
+            if (!v || v->isEnv) return false;
+            TypePtr vt = concrete(v->type);
+            if (!vt || vt->kind != TypeKind::Int) return false;
+            auto it = slotReg_.find(v->slot);
+            if (it != slotReg_.end()) {
+                o.kind = 0; o.reg = it->second;
+            } else {
+                o.kind = 1; o.slot = v->slot;
+            }
+            return true;
+        }
+        return false;
+    };
+    FastIntOpnd L, R;
+    if (!get(e->a, L) || !get(e->b, R)) return false;
+    auto loadL = [&]() -> int {
+        if (L.kind == 0) return L.reg;
+        if (L.kind == 1) { ldLocal(X16, L.slot); return X16; }
+        asm_.movImm(X16, static_cast<uint64_t>(L.imm));
+        return X16;
+    };
+    // Add/sub with immediate RHS can use a single addi/subi.
+    if ((op == "+" || op == "-") && R.kind == 2) {
+        int64_t v = R.imm;
+        int lr = loadL();
+        if (op == "-") v = -v;
+        if (v >= 0 && v <= 4095) {
+            asm_.addi(X0, lr, static_cast<uint32_t>(v));
+            return true;
+        }
+        if (v < 0 && v >= -4095) {
+            asm_.subi(X0, lr, static_cast<uint32_t>(-v));
+            return true;
+        }
+        asm_.movImm(X17, static_cast<uint64_t>(static_cast<int64_t>(op == "+" ? R.imm : -R.imm)));
+        if (op == "+") asm_.add(X0, lr, X17);
+        else asm_.sub(X0, lr, X17);
+        return true;
+    }
+    int lr = loadL();
+    int rr;
+    if (R.kind == 0) rr = R.reg;
+    else if (R.kind == 1) { ldLocal(X17, R.slot); rr = X17; }
+    else { asm_.movImm(X17, static_cast<uint64_t>(R.imm)); rr = X17; }
+    if (op == "+") asm_.add(X0, lr, rr);
+    else if (op == "-") asm_.sub(X0, lr, rr);
+    else if (op == "*") asm_.mul(X0, lr, rr);
+    else if (op == "&") asm_.and_(X0, lr, rr);
+    else if (op == "|") asm_.orr(X0, lr, rr);
+    else asm_.eor(X0, lr, rr);
+    return true;
+}
+
+bool NativeCodegen::emitFastIntCompoundAssign(const VarLoc* v, const ExprPtr& rhs,
+                                              const std::string& op) {
+    if (!v || v->isEnv || !promoteEnabled_) return false;
+    auto itL = slotReg_.find(v->slot);
+    if (itL == slotReg_.end()) return false;
+    TypePtr vt = concrete(v->type);
+    if (!vt || vt->kind != TypeKind::Int) return false;
+    if (!rhs) return false;
+    FastIntOpnd R;
+    if (rhs->kind == Expr::Kind::IntLit) {
+        R.kind = 2; R.imm = rhs->int_value;
+    } else if (rhs->kind == Expr::Kind::Ident) {
+        const VarLoc* rv = lookupVar(rhs->ref_name.empty() ? rhs->str_value : rhs->ref_name);
+        if (!rv || rv->isEnv) return false;
+        TypePtr rt = concrete(rv->type);
+        if (!rt || rt->kind != TypeKind::Int) return false;
+        auto itR = slotReg_.find(rv->slot);
+        if (itR != slotReg_.end()) { R.kind = 0; R.reg = itR->second; }
+        else { R.kind = 1; R.slot = rv->slot; }
+    } else {
+        return false;
+    }
+    int lr = itL->second;
+    auto loadR = [&]() -> int {
+        if (R.kind == 0) return R.reg;
+        if (R.kind == 1) { ldLocal(X16, R.slot); return X16; }
+        asm_.movImm(X16, static_cast<uint64_t>(R.imm));
+        return X16;
+    };
+    if (op == "+=" || op == "-=") {
+        if (R.kind == 2) {
+            int64_t val = (op == "+=") ? R.imm : -R.imm;
+            if (val >= 0 && val <= 4095) {
+                asm_.addi(lr, lr, static_cast<uint32_t>(val));
+                return true;
+            }
+            if (val < 0 && val >= -4095) {
+                asm_.subi(lr, lr, static_cast<uint32_t>(-val));
+                return true;
+            }
+            asm_.movImm(X16, static_cast<uint64_t>(val));
+            if (op == "+=") asm_.add(lr, lr, X16);
+            else asm_.sub(lr, lr, X16);
+            return true;
+        }
+        int rr = loadR();
+        if (op == "+=") asm_.add(lr, lr, rr);
+        else asm_.sub(lr, lr, rr);
+        return true;
+    }
+    if (op == "*=" || op == "&=" || op == "|=" || op == "^=") {
+        int rr = loadR();
+        if (op == "*=") asm_.mul(lr, lr, rr);
+        else if (op == "&=") asm_.and_(lr, lr, rr);
+        else if (op == "|=") asm_.orr(lr, lr, rr);
+        else asm_.eor(lr, lr, rr);
+        return true;
+    }
+    if (op == "/=" || op == "%=") {
+        int rr = loadR();
+        std::string ok = newLabel(op == "/=" ? "divok" : "modok");
+        asm_.cbnz(rr, ok);
+        panicString(op == "/=" ? "division by zero" : "modulo by zero");
+        asm_.bind(ok);
+        if (op == "/=") {
+            asm_.sdiv(lr, lr, rr);
+        } else {
+            asm_.sdiv(X17, lr, rr);
+            asm_.msub(lr, X17, rr, lr);
+        }
+        return true;
+    }
+    if (op == "<<=" || op == ">>=") {
+        int rr = loadR();
+        std::string ok = newLabel("shiftok");
+        asm_.cmpi(rr, 64);
+        asm_.bcond(a64::CC, ok);
+        panicString("shift count out of range (expected 0..63)");
+        asm_.bind(ok);
+        if (op == "<<=") asm_.lslv(lr, lr, rr);
+        else asm_.asrv(lr, lr, rr);
+        return true;
+    }
+    return false;
+}
+
+bool NativeCodegen::emitCondBranch(const ExprPtr& e, const std::string& label,
+                                   bool jumpIfTrue) {
+    if (!e) return false;
+    if (e->kind == Expr::Kind::Unary && e->op == "!") {
+        return emitCondBranch(e->a, label, !jumpIfTrue);
+    }
+    if (e->kind == Expr::Kind::BoolLit || e->kind == Expr::Kind::IntLit) {
+        int64_t v = e->kind == Expr::Kind::BoolLit ? (e->bool_value ? 1 : 0) : e->int_value;
+        bool take = (v != 0) == jumpIfTrue;
+        if (take) asm_.b(label);
+        return true;
+    }
+    if (e->kind == Expr::Kind::Ident) {
+        const VarLoc* v = lookupVar(e->ref_name.empty() ? e->str_value : e->ref_name);
+        if (!v || v->isEnv) return false;
+        TypePtr vt = concrete(v->type);
+        if (!vt || !(vt->kind == TypeKind::Int || vt->kind == TypeKind::Bool)) return false;
+        auto it = slotReg_.find(v->slot);
+        int r;
+        if (it != slotReg_.end()) r = it->second;
+        else { ldLocal(X16, v->slot); r = X16; }
+        if (jumpIfTrue) asm_.cbnz(r, label);
+        else asm_.cbz(r, label);
+        return true;
+    }
+    if (e->kind == Expr::Kind::Binary) {
+        a64::Cond cond;
+        if (!fastOpCond(e->op, cond)) return false;
+        TypePtr lt = concrete(e->a ? e->a->type : nullptr);
+        TypePtr rt = concrete(e->b ? e->b->type : nullptr);
+        if (!lt || !rt) return false;
+        if (!(lt->kind == TypeKind::Int || lt->kind == TypeKind::Bool)) return false;
+        if (!(rt->kind == TypeKind::Int || rt->kind == TypeKind::Bool)) return false;
+        auto get = [&](const ExprPtr& x, FastIntOpnd& o) -> bool {
+            if (!x) return false;
+            if (x->kind == Expr::Kind::IntLit) { o.kind = 2; o.imm = x->int_value; return true; }
+            if (x->kind == Expr::Kind::BoolLit) { o.kind = 2; o.imm = x->bool_value ? 1 : 0; return true; }
+            if (x->kind == Expr::Kind::Ident) {
+                const VarLoc* v = lookupVar(x->ref_name.empty() ? x->str_value : x->ref_name);
+                if (!v || v->isEnv) return false;
+                TypePtr vt = concrete(v->type);
+                if (!vt || !(vt->kind == TypeKind::Int || vt->kind == TypeKind::Bool)) return false;
+                auto it = slotReg_.find(v->slot);
+                if (it != slotReg_.end()) { o.kind = 0; o.reg = it->second; }
+                else { o.kind = 1; o.slot = v->slot; }
+                return true;
+            }
+            return false;
+        };
+        FastIntOpnd L, R;
+        if (!get(e->a, L) || !get(e->b, R)) return false;
+        a64::Cond br = jumpIfTrue ? cond : a64::invertCond(cond);
+        if (L.kind == 0 && R.kind == 2 && R.imm >= 0 && R.imm <= 4095) {
+            asm_.cmpi(L.reg, static_cast<uint32_t>(R.imm));
+            asm_.bcond(br, label);
+            return true;
+        }
+        int lr;
+        if (L.kind == 0) lr = L.reg;
+        else if (L.kind == 1) { ldLocal(X16, L.slot); lr = X16; }
+        else { asm_.movImm(X16, static_cast<uint64_t>(L.imm)); lr = X16; }
+        int rr;
+        if (R.kind == 0) rr = R.reg;
+        else if (R.kind == 1) { ldLocal(X17, R.slot); rr = X17; }
+        else { asm_.movImm(X17, static_cast<uint64_t>(R.imm)); rr = X17; }
+        asm_.cmp(lr, rr);
+        asm_.bcond(br, label);
+        return true;
+    }
+    return false;
+}
+
 bool NativeCodegen::isSimpleOperand(const ExprPtr& e) const {
     if (!e) return false;
     switch (e->kind) {
@@ -2465,6 +3020,14 @@ void NativeCodegen::evalBinary(const ExprPtr& e) {
     }
 
     bool rhsSimple = isSimpleOperand(e->b);
+
+    if (isCmp && (lt->kind == TypeKind::Int || lt->kind == TypeKind::Bool) &&
+        (rt->kind == TypeKind::Int || rt->kind == TypeKind::Bool)) {
+        if (emitFastIntCompare(e, op)) return;
+    }
+    if (!isCmp && lt->kind == TypeKind::Int && rt->kind == TypeKind::Int) {
+        if (emitFastIntArith(e, op)) return;
+    }
 
     if (isCmp && lt->kind == TypeKind::String) {
         Cond cond = EQ;
@@ -2681,6 +3244,11 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
             if (op == "=") {
                 evalOwned(e->b, tt);
                 storeResultToSlot(slot, tt);
+                asm_.movz(X0, 0);
+                return;
+            }
+            if (tt && tt->kind == TypeKind::Int &&
+                emitFastIntCompoundAssign(v, e->b, op)) {
                 asm_.movz(X0, 0);
                 return;
             }
@@ -2950,11 +3518,13 @@ void NativeCodegen::evalIf(const ExprPtr& e) {
     }
     TypePtr rt = concrete(e->type);
     bool unit = !rt || rt->kind == TypeKind::Unit;
-    evalExpr(e->a);
     std::string elseLabel = newLabel("else");
     std::string endLabel = newLabel("endif");
     if (e->c) {
-        asm_.cbz(X0, elseLabel);
+        if (!emitCondBranch(e->a, elseLabel, false)) {
+            evalExpr(e->a);
+            asm_.cbz(X0, elseLabel);
+        }
         evalBlock(e->block);
         if (unit) asm_.movz(X0, 0);
         asm_.b(endLabel);
@@ -2963,7 +3533,10 @@ void NativeCodegen::evalIf(const ExprPtr& e) {
         if (unit) asm_.movz(X0, 0);
         asm_.bind(endLabel);
     } else {
-        asm_.cbz(X0, endLabel);
+        if (!emitCondBranch(e->a, endLabel, false)) {
+            evalExpr(e->a);
+            asm_.cbz(X0, endLabel);
+        }
         evalBlock(e->block);
         asm_.bind(endLabel);
         if (unit) asm_.movz(X0, 0);
@@ -3157,7 +3730,7 @@ void NativeCodegen::evalMatch(const ExprPtr& e) {
         std::vector<BindInfo> bindings;
         emitPatternMatch(arm.pattern, st, scrutSlot, nextArm, bindings);
         pushScope();
-        for (auto& b : bindings) declareLocal(b.name, b.slot, b.type);
+        for (auto& b : bindings) declareLocal(b.name, b.slot, b.type, false);
         evalExpr(arm.body);
         popScope();
         asm_.b(endLabel);
@@ -3265,10 +3838,289 @@ void NativeCodegen::loadCallRegs(const std::vector<TypePtr>& paramTypes) {
 void NativeCodegen::emitCallLabel(const std::string& label,
                                   const std::vector<TypePtr>& paramTypes,
                                   const std::vector<ExprPtr>& args) {
+    if (args.empty()) {
+        asm_.bl(label);
+        return;
+    }
+    if (args.size() == 1 && paramTypes.size() == 1) {
+        TypePtr pt = concrete(paramTypes[0]);
+        evalExpr(args[0]);
+        if (pt && (pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never)) {
+            asm_.movz(X0, 0);
+        }
+        asm_.bl(label);
+        return;
+    }
+    // Leaf-argument fast path: load simple arguments directly into the
+    // argument registers without pushing them onto the stack first.
+    bool leafOk = true;
+    int xi = 0, di = 0;
+    for (size_t i = 0; i < args.size() && leafOk; ++i) {
+        TypePtr pt = concrete(i < paramTypes.size() ? paramTypes[i] : nullptr);
+        if (!pt || pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never) {
+            leafOk = false;
+            break;
+        }
+        ExprPtr a = args[i];
+        if (!a) { leafOk = false; break; }
+        if (pt->kind == TypeKind::Float) {
+            if (di >= 8) { leafOk = false; break; }
+            ++di;
+            if (a->kind == Expr::Kind::FloatLit) continue;
+            if (a->kind == Expr::Kind::Ident &&
+                a->ref_kind == RefKind::Local) {
+                const VarLoc* v = lookupVar(a->ref_name.empty() ? a->str_value : a->ref_name);
+                if (v && !v->isEnv) continue;
+            }
+            leafOk = false;
+        } else {
+            if (xi >= 8) { leafOk = false; break; }
+            ++xi;
+            if (a->kind == Expr::Kind::IntLit || a->kind == Expr::Kind::BoolLit ||
+                a->kind == Expr::Kind::StringLit) continue;
+            if (a->kind == Expr::Kind::Ident && a->ref_kind == RefKind::Local) {
+                const VarLoc* v = lookupVar(a->ref_name.empty() ? a->str_value : a->ref_name);
+                if (v && !v->isEnv) continue;
+            }
+            leafOk = false;
+        }
+    }
+    if (leafOk) {
+        int xr = 0, dr = 0;
+        for (size_t i = 0; i < args.size(); ++i) {
+            TypePtr pt = concrete(paramTypes[i]);
+            ExprPtr a = args[i];
+            if (pt->kind == TypeKind::Float) {
+                if (a->kind == Expr::Kind::FloatLit) {
+                    uint64_t bits = 0;
+                    std::memcpy(&bits, &a->float_value, 8);
+                    asm_.movImm(X16, bits);
+                } else {
+                    const VarLoc* v = lookupVar(a->ref_name.empty() ? a->str_value : a->ref_name);
+                    auto it = slotReg_.find(v->slot);
+                    if (it != slotReg_.end()) {
+                        if (it->second != X16) asm_.mov(X16, it->second);
+                    } else {
+                        ldLocal(X16, v->slot);
+                    }
+                }
+                asm_.fmovDX(D0 + dr, X16);
+                ++dr;
+            } else if (a->kind == Expr::Kind::IntLit) {
+                asm_.movImm(X0 + xr, static_cast<uint64_t>(a->int_value));
+                ++xr;
+            } else if (a->kind == Expr::Kind::BoolLit) {
+                asm_.movImm(X0 + xr, a->bool_value ? 1 : 0);
+                ++xr;
+            } else if (a->kind == Expr::Kind::StringLit) {
+                loadStringPtr(X0 + xr, a->str_value);
+                ++xr;
+            } else {
+                const VarLoc* v = lookupVar(a->ref_name.empty() ? a->str_value : a->ref_name);
+                auto it = slotReg_.find(v->slot);
+                if (it != slotReg_.end()) {
+                    if (it->second != X0 + xr) asm_.mov(X0 + xr, it->second);
+                } else {
+                    ldLocal(X0 + xr, v->slot);
+                }
+                ++xr;
+            }
+        }
+        asm_.bl(label);
+        return;
+    }
     emitArgSetup(paramTypes, args);
     loadCallRegs(paramTypes);
     asm_.bl(label);
     if (!args.empty()) asm_.addi(SP, SP, static_cast<uint32_t>(16 * args.size()));
+}
+
+// ---------------------------------------------------------------------------
+// extern "C" (FFI) calls
+// ---------------------------------------------------------------------------
+
+FfiImport& NativeCodegen::ensureFfiImport(FnDecl* fn) {
+    auto it = ffiImportIndex_.find(fn->name);
+    if (it != ffiImportIndex_.end()) return ffiImports_[it->second];
+
+    TypePtr rt = pruneType(fn->resolved_ret);
+    if (!rt) unsupported(fn->loc, "internal error: extern function '" + fn->name + "' has no return type");
+    if (rt->kind != TypeKind::Int && rt->kind != TypeKind::Float && rt->kind != TypeKind::Bool &&
+        rt->kind != TypeKind::String && rt->kind != TypeKind::Unit) {
+        unsupported(fn->loc, "type '" + typeToString(rt) +
+                                 "' is not supported as an extern function return type by the native backend");
+    }
+
+    // C-side return metadata: --ffi-abi override first, then the built-in
+    // libc/libm table. If the symbol is unregistered, the H return type picks
+    // the default: Int -> Raw (64-bit register value), Float -> double,
+    // Bool -> bool/int normalisation, String -> char*, Unit -> void.
+    std::optional<CAbiRet> table = lookupCAbi(fn->name, ffiAbiOverrides_);
+    CAbiRet ret = CAbiRet::Raw;
+    if (table) {
+        ret = *table;
+        bool ok = true;
+        switch (rt->kind) {
+            case TypeKind::Int:
+                ok = ret == CAbiRet::S32 || ret == CAbiRet::U32 || ret == CAbiRet::S64 ||
+                     ret == CAbiRet::U64 || ret == CAbiRet::Bool || ret == CAbiRet::Raw;
+                break;
+            case TypeKind::Float:
+                ok = ret == CAbiRet::F64;
+                break;
+            case TypeKind::Bool:
+                ok = ret == CAbiRet::S32 || ret == CAbiRet::U32 || ret == CAbiRet::S64 ||
+                     ret == CAbiRet::U64 || ret == CAbiRet::Bool || ret == CAbiRet::Raw;
+                break;
+            case TypeKind::String:
+                ok = ret == CAbiRet::CStr;
+                break;
+            case TypeKind::Unit:
+                ok = true;  // C++ wrapper ignores the C result; so do we
+                break;
+            default:
+                ok = false;
+                break;
+        }
+        if (!ok) {
+            unsupported(fn->loc,
+                        "extern function '" + fn->name +
+                            "' has C ABI return metadata that conflicts with its Hydrogen return "
+                            "type (use --ffi-abi name=kind to override)");
+        }
+    } else {
+        switch (rt->kind) {
+            case TypeKind::Int: ret = CAbiRet::Raw; break;
+            case TypeKind::Float: ret = CAbiRet::F64; break;
+            case TypeKind::Bool: ret = CAbiRet::Bool; break;
+            case TypeKind::String: ret = CAbiRet::CStr; break;
+            case TypeKind::Unit: ret = CAbiRet::Void; break;
+            default: break;
+        }
+    }
+
+    FfiImport imp;
+    imp.symbol = fn->name;
+    imp.pltLabel = ffiPltLabel(fn->name);
+    imp.ret = ret;
+    for (const FfiImport& existing : ffiImports_) {
+        if (existing.pltLabel == imp.pltLabel) {
+            unsupported(fn->loc, "extern function '" + fn->name +
+                                     "' has a PLT label collision with '" + existing.symbol + "'");
+        }
+    }
+    size_t index = ffiImports_.size();
+    ffiImportIndex_[fn->name] = index;
+    ffiImports_.push_back(imp);
+    return ffiImports_.back();
+}
+
+void NativeCodegen::emitExternCall(FnDecl* fn, const std::vector<TypePtr>& paramTypes,
+                                   const std::vector<ExprPtr>& args) {
+    if (args.size() != paramTypes.size()) {
+        unsupported(args.empty() ? fn->loc : args[0]->loc, "argument count mismatch");
+    }
+    FfiImport& imp = ensureFfiImport(fn);
+
+    int xi = 0, di = 0;
+    for (const TypePtr& ptIn : paramTypes) {
+        TypePtr pt = concrete(ptIn);
+        if (!pt) continue;
+        if (pt->kind == TypeKind::Float) ++di;
+        else ++xi;
+    }
+    if (xi > 8 || di > 8) {
+        unsupported(args.empty() ? fn->loc : args[0]->loc,
+                    "calls with more than 8 integer/pointer or 8 Float arguments are not "
+                    "supported by the native backend yet");
+    }
+
+    // Evaluate arguments left-to-right and push 16-byte slots (same convention
+    // as emitArgSetup, so SP stays 16-byte aligned at the call). A String
+    // argument is converted to a fresh NUL-terminated copy after evaluation;
+    // arguments already pushed live on the stack and are unaffected by the
+    // helper call (which preserves x19-x28).
+    for (size_t i = 0; i < args.size(); ++i) {
+        TypePtr pt = concrete(i < paramTypes.size() ? paramTypes[i] : nullptr);
+        if (pt && pt->kind == TypeKind::Float) {
+            evalExpr(args[i]);
+            asm_.fmovXD(X16, D0);
+            pushX(X16);
+        } else if (pt && pt->kind == TypeKind::String) {
+            evalExpr(args[i]);
+            asm_.bl("h_rt_str_to_cstr");
+            pushX(X0);
+        } else {
+            evalExpr(args[i]);
+            if (pt && (pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never)) {
+                asm_.movz(X0, 0);
+            }
+            pushX(X0);
+        }
+    }
+    // The native thread runtime uses TPIDR_EL0 to hold its per-thread state
+    // (0 on the main thread) and emitNativeStart clears it at _start, which
+    // would clobber the glibc TCB that ld.so installed for the main thread.
+    // FFI mode saves the TCB in h_ffi_tcb (see the h_ffi_entry wrapper in
+    // generate()). Around each C call we temporarily switch TPIDR_EL0 to the
+    // glibc TCB so libc/libstdc++ TLS/errno accesses work, then restore the
+    // H thread state (0 on the main thread) so h_rt_panic and the H thread
+    // runtime keep seeing the value they expect. FFI calls are only supported
+    // on the main thread; spawned H threads have no glibc TLS.
+    if (!args.empty()) loadCallRegs(paramTypes);
+    asm_.mrsTpidrEl0(X16);
+    asm_.movAbs(X17, "h_ffi_prev_state");
+    asm_.str(X16, X17, 0);
+    asm_.movAbs(X17, "h_ffi_tcb");
+    asm_.ldr(X16, X17, 0);
+    asm_.msrTpidrEl0(X16);
+    asm_.bl(imp.pltLabel);
+    asm_.movAbs(X17, "h_ffi_prev_state");
+    asm_.ldr(X16, X17, 0);
+    asm_.msrTpidrEl0(X16);
+    if (!args.empty()) asm_.addi(SP, SP, static_cast<uint32_t>(16 * args.size()));
+
+    // Convert the C return value to the H representation.
+    TypePtr rt = pruneType(fn->resolved_ret);
+    if (!rt) unsupported(fn->loc, "internal error: extern function has no return type");
+    switch (rt->kind) {
+        case TypeKind::Int:
+            if (imp.ret == CAbiRet::S32) asm_.sxtw(X0, X0);
+            else if (imp.ret == CAbiRet::U32 || imp.ret == CAbiRet::Bool) asm_.zeroExtendW(X0, X0);
+            // S64/U64/Raw: the value is already a 64-bit register value.
+            break;
+        case TypeKind::Bool: {
+            if (cAbiIsWideInt(imp.ret)) asm_.cmp(X0, XZR);  // 64-bit long/size_t result
+            else asm_.cmpZeroW(X0);                         // bool/int result (low 32 bits)
+            asm_.cset(X0, NE);
+            break;
+        }
+        case TypeKind::Float:
+            // C double is returned in d0, which is exactly where H expects a
+            // Float result; the bit pattern is preserved.
+            break;
+        case TypeKind::String: {
+            // C char*: NULL -> empty H String, otherwise copy the NUL-terminated
+            // bytes via the existing runtime helper (matches the C++ wrapper's
+            // `r ? std::string(r) : std::string()`).
+            std::string nonNull = newLabel("ffi_cstr");
+            std::string done = newLabel("ffi_cstr_done");
+            asm_.cbnz(X0, nonNull);
+            asm_.movAbs(X0, rt_->r.emptyStr);
+            asm_.addi(X0, X0, 8);
+            asm_.b(done);
+            asm_.bind(nonNull);
+            asm_.bl("h_rt_cstr_to_str");
+            asm_.bind(done);
+            break;
+        }
+        case TypeKind::Unit:
+            asm_.movz(X0, 0);
+            break;
+        default:
+            unsupported(fn->loc, "type '" + typeToString(rt) +
+                                     "' is not supported as an extern function return type");
+    }
 }
 
 void NativeCodegen::emitCallWithReceiver(const std::string& label,
@@ -3445,6 +4297,14 @@ void NativeCodegen::evalCall(const ExprPtr& e) {
                 unsupported(e->loc, "internal error: unknown function '" + callee->str_value + "'");
             }
             FnDecl* fn = it->second;
+            if (fn->is_extern) {
+                // extern "C" call: PLT/GOT import, String conversions and C ABI
+                // return handling live in emitExternCall.
+                std::vector<TypePtr> paramTypes;
+                for (auto& pt : fn->resolved_params) paramTypes.push_back(concrete(pt));
+                emitExternCall(fn, paramTypes, e->args);
+                return;
+            }
             std::vector<TypePtr> typeArgs;
             for (auto& a : callee->ref_type_args) typeArgs.push_back(concrete(a));
             if (fn->type_param_count != static_cast<int>(typeArgs.size())) {
@@ -4178,6 +5038,17 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
         asm_.bl("h_rt_tcp_connect");
         return;
     }
+    if (name == "spawn") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_thread_spawn");
+        return;
+    }
+    if (name == "channel") {
+        need(0);
+        asm_.bl("h_rt_channel_new");
+        return;
+    }
     if (name == "filled_array") {
         need(2);
         TypePtr t = concrete(e->type);
@@ -4737,6 +5608,62 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
         return;
     }
     if (e->method_kind == MethodKind::Builtin) {
+        if (rt->kind == TypeKind::Channel) {
+            TypePtr elemT = rt->args.empty() ? nullptr : concrete(rt->args[0]);
+            if (name == "send") {
+                int chSlot = allocSlot();
+                evalExpr(recv);
+                stLocal(X0, chSlot);
+                evalExpr(e->args[0]);
+                if (elemT && isFloatT(elemT)) asm_.fmovXD(X1, D0);
+                else asm_.mov(X1, X0);
+                if (elemT && needsClone(elemT)) {
+                    std::string cl = ensureCloneHelper(elemT);
+                    asm_.movAbs(X2, cl);
+                } else {
+                    asm_.movz(X2, 0);
+                }
+                ldLocal(X0, chSlot);
+                asm_.bl("h_rt_channel_send");
+                asm_.movz(X0, 0);
+                return;
+            }
+            if (name == "recv") {
+                evalExpr(recv);
+                asm_.bl("h_rt_channel_recv");
+                if (elemT && isFloatT(elemT)) asm_.fmovDX(D0, X0);
+                return;
+            }
+            if (name == "try_recv") {
+                evalExpr(recv);
+                asm_.bl("h_rt_channel_try_recv");
+                return;
+            }
+            if (name == "close") {
+                evalExpr(recv);
+                asm_.bl("h_rt_channel_close");
+                return;
+            }
+            if (name == "is_closed") {
+                evalExpr(recv);
+                asm_.bl("h_rt_channel_is_closed");
+                return;
+            }
+            if (name == "is_empty") {
+                evalExpr(recv);
+                asm_.bl("h_rt_channel_is_empty");
+                return;
+            }
+            unsupported(e->loc, "Channel has no method '" + name + "'");
+        }
+        if (rt->kind == TypeKind::JoinHandle) {
+            if (name == "join") {
+                evalExpr(recv);
+                asm_.bl("h_rt_thread_join");
+                return;
+            }
+            unsupported(e->loc, "JoinHandle has no method '" + name + "'");
+        }
         if (rt->kind == TypeKind::Array) {
             emitArrayMethod(e, rt, name);
             return;
@@ -5497,6 +6424,14 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
             unsupported(e->loc, "sort() only supports Int, Float, or String elements");
         }
         int arrSlot = beginMut();
+        if (T->kind == TypeKind::Int) {
+            ldLocal(X0, arrSlot);
+            asm_.bl("h_rt_arr_sort_int");
+            ldLocal(X0, arrSlot);
+            commitArr(arrSlot);
+            asm_.movz(X0, 0);
+            return;
+        }
         std::string cmp = ensureCmpHelper(T);
         ldLocal(X0, arrSlot);
         asm_.movAbs(X1, cmp);
@@ -5713,7 +6648,39 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
 // Program entry
 // ---------------------------------------------------------------------------
 
-std::vector<uint8_t> NativeCodegen::generate() {
+std::vector<uint8_t> NativeCodegen::generate(bool testMode) {
+    // FFI mode is chosen solely by the presence of extern "C" declarations.
+    // Programs without externs keep the exact static ELF path (buildElf below)
+    // and emit no FFI runtime helpers or dynamic tables.
+    FnDecl* firstExtern = nullptr;
+    for (FnDecl* fn : sem_.top_functions) {
+        if (fn->is_extern) {
+            firstExtern = fn;
+            break;
+        }
+    }
+    if (firstExtern) {
+        if (ffi_.includes.empty()) {
+            // Same requirement/message as the C++ reference backend (Codegen).
+            unsupported(firstExtern->loc,
+                        "extern function '" + firstExtern->name +
+                            "' requires at least one header (use --include <header> or [ffi] "
+                            "includes in hydrogen.toml)");
+        }
+        std::string err;
+        if (!parseFfiAbiOverrides(ffi_.abiOverrides, ffiAbiOverrides_, err)) {
+            unsupported(firstExtern->loc, "native FFI: " + err);
+        }
+        if (!computeNeededLibs(ffi_.libs, ffiNeeded_, err)) {
+            unsupported(firstExtern->loc, "native FFI: " + err);
+        }
+        // Globals used by the FFI TLS bridge (see emitExternCall and the
+        // h_ffi_entry wrapper below): ld.so's glibc TCB for the main thread,
+        // and the H thread state saved around each C call.
+        asm_.addGlobal("h_ffi_tcb", 0);
+        asm_.addGlobal("h_ffi_prev_state", 0);
+        ffiMode_ = true;
+    }
     rt_->r = emitNativeRuntime(asm_);
     emitNativeStrRuntime(asm_);
     emitNativeFloatRuntime(asm_);
@@ -5722,13 +6689,54 @@ std::vector<uint8_t> NativeCodegen::generate() {
     emitNativeJsonRuntime(asm_);
     emitNativeTcpRuntime(asm_);
     emitNativeMathRuntime(asm_);
-    ensureMain();
+    emitNativeThreadRuntime(asm_);
+    // FFI-only helper: h_rt_str_to_cstr. Emitted only when the program has
+    // extern declarations so static binaries' code/data remain unchanged.
+    if (ffiMode_) emitNativeFfiRuntime(asm_);
+    if (testMode) {
+        if (sem_.tests.empty()) {
+            // Still emit the runner: it prints "no tests found" and exits 0.
+            emitTestMain();
+        } else {
+            for (TestDecl* t : sem_.tests) {
+                std::string label = "h_test_" + std::to_string(t->index);
+                work_.push_back([this, t, label]() { emitTestFunction(t, label); });
+            }
+            emitTestMain();
+        }
+    } else {
+        ensureMain();
+    }
     while (!work_.empty()) {
         auto task = std::move(work_.front());
         work_.pop_front();
         task();
     }
     emitNativeStart(asm_);
+    if (ffiMode_) {
+        // emitNativeStart clears TPIDR_EL0 (the native thread runtime's
+        // per-thread state pointer) at `_start`, but ld.so installed the
+        // glibc TCB there before jumping to the entry point. Capture the TCB
+        // in h_ffi_tcb first, then enter the normal `_start`. emitExternCall
+        // switches TPIDR_EL0 to the TCB only for the duration of a C call.
+        asm_.bind("h_ffi_entry");
+        asm_.mrsTpidrEl0(X9);
+        asm_.movAbs(X10, "h_ffi_tcb");
+        asm_.str(X9, X10, 0);
+        asm_.b("_start");
+
+        a64::Asm::DynamicElfOptions opts;
+        opts.imports.reserve(ffiImports_.size());
+        for (const FfiImport& imp : ffiImports_) {
+            a64::Asm::DynamicImport di;
+            di.symbol = imp.symbol;
+            di.pltLabel = imp.pltLabel;
+            opts.imports.push_back(std::move(di));
+        }
+        opts.needed = ffiNeeded_;
+        auto img = asm_.buildDynamicElf("h_ffi_entry", opts);
+        return img.bytes;
+    }
     auto img = asm_.buildElf("_start");
     return img.bytes;
 }

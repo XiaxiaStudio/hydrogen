@@ -4,6 +4,7 @@
 #include "lsp.hpp"
 #include "manifest.hpp"
 #include "native_codegen.hpp"
+#include "native_ffi.hpp"
 #include "parser.hpp"
 #include "runtime_embedded.hpp"
 #include "sema.hpp"
@@ -35,6 +36,7 @@ struct BuildOptions {
     std::string output;
     std::vector<std::string> includes;
     std::vector<std::string> libs;
+    std::vector<std::string> ffiAbi;   // --ffi-abi name=kind overrides (native FFI)
     std::vector<fs::path> searchPaths;
 };
 
@@ -162,14 +164,22 @@ CompileOutput compileToCpp(const fs::path& input, bool testMode,
 }
 
 std::vector<uint8_t> compileToNative(const fs::path& input,
-                                     const std::vector<fs::path>& searchPaths) {
+                                     const std::vector<fs::path>& searchPaths,
+                                     bool testMode = false,
+                                     const std::vector<std::string>& includes = {},
+                                     const std::vector<std::string>& libs = {},
+                                     const std::vector<std::string>& ffiAbi = {}) {
     Program prog;
     std::set<std::string> loaded;
     loadFile(input, prog, loaded, searchPaths);
     Sema sema(prog);
     SemaResult result = sema.run();
-    NativeCodegen ng(prog, result);
-    return ng.generate();
+    NativeFfiOptions ffi;
+    ffi.includes = includes;
+    ffi.libs = libs;
+    ffi.abiOverrides = ffiAbi;
+    NativeCodegen ng(prog, result, std::move(ffi));
+    return ng.generate(testMode);
 }
 
 void writeBinaryFile(const fs::path& path, const std::vector<uint8_t>& bytes) {
@@ -265,29 +275,22 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 
     bool wantNative = (opts.backend == "native" || opts.backend == "auto") && !opts.emit_cpp;
     if (wantNative) {
-        if (testMode) {
+        try {
+            std::vector<uint8_t> image = compileToNative(input, opts.searchPaths, testMode,
+                                                         opts.includes, opts.libs, opts.ffiAbi);
+            writeBinaryFile(bin, image);
+            br.status = 0;
+            return br;
+        } catch (const NativeUnsupported& e) {
             if (opts.backend == "native") {
-                std::cerr << "hydrogen: --backend=native does not support test mode yet\n";
+                SourceLoc loc = e.loc;
+                if (loc.file.empty()) loc.file = "<native>";
+                std::cerr << formatDiagnostic(CompileError{
+                    loc, std::string("native backend: ") + e.what()});
                 br.status = 1;
                 return br;
             }
-        } else {
-            try {
-                std::vector<uint8_t> image = compileToNative(input, opts.searchPaths);
-                writeBinaryFile(bin, image);
-                br.status = 0;
-                return br;
-            } catch (const NativeUnsupported& e) {
-                if (opts.backend == "native") {
-                    SourceLoc loc = e.loc;
-                    if (loc.file.empty()) loc.file = "<native>";
-                    std::cerr << formatDiagnostic(CompileError{
-                        loc, std::string("native backend: ") + e.what()});
-                    br.status = 1;
-                    return br;
-                }
-                // --backend=auto: fall through to the C++ backend.
-            }
+            // --backend=auto: fall through to the C++ backend.
         }
     }
 
@@ -314,7 +317,7 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 }
 
 void printUsage(std::ostream& os) {
-    os << "Hydrogen (H) 0.3.0 — a lightweight compiled language\n\n"
+    os << "Hydrogen (H) 0.4.0 — a lightweight compiled language\n\n"
        << "Usage:\n"
        << "  hydrogen run [file.hy] [--release|--debug] [--backend cpp|native|auto] [--include hdr] [--link lib] [-- program-args...]\n"
        << "  hydrogen build [file.hy] [-o output] [--release|--debug] [--emit-cpp] [--backend cpp|native|auto] [--include hdr] [--link lib]\n"
@@ -331,7 +334,10 @@ void printUsage(std::ostream& os) {
        << "language + JSON/IO/time/exec, experimental), auto (native when supported, else cpp).\n"
        << "With no input file, build/run/check/test use the nearest hydrogen.toml.\n\n"
        << "Environment:\n"
-       << "  CXX   C++ compiler used by the generated-code backend (default: g++)\n";
+       << "  CXX   C++ compiler used by the generated-code backend (default: g++)\n"
+       << "FFI (native backend): --include <hdr> selects C headers (presence check), --link <lib>\n"
+       << "maps to DT_NEEDED (m/stdc++/c/... or a .so name/path), --ffi-abi name=kind overrides\n"
+       << "the C return ABI (s32|u32|s64|u64|f64|cstr|bool|void|raw).\n";
 }
 
 bool parseBuildFlag(const std::string& arg, BuildOptions& opts) {
@@ -368,6 +374,26 @@ bool parseSharedOption(const std::vector<std::string>& args, size_t& i, BuildOpt
     if (a == "--link") {
         if (i + 1 >= args.size()) throw std::runtime_error("--link requires a library name");
         opts.libs.push_back(args[++i]);
+        return true;
+    }
+    if (a == "--ffi-abi") {
+        if (i + 1 >= args.size())
+            throw std::runtime_error("--ffi-abi requires name=s32|u32|s64|u64|f64|cstr|bool|void|raw");
+        std::string value = args[++i];
+        std::string symbol;
+        CAbiRet ret = CAbiRet::Raw;
+        std::string err;
+        if (!parseFfiAbiOverride(value, symbol, ret, err)) throw std::runtime_error(err);
+        opts.ffiAbi.push_back(value);
+        return true;
+    }
+    if (a.rfind("--ffi-abi=", 0) == 0) {
+        std::string value = a.substr(10);
+        std::string symbol;
+        CAbiRet ret = CAbiRet::Raw;
+        std::string err;
+        if (!parseFfiAbiOverride(value, symbol, ret, err)) throw std::runtime_error(err);
+        opts.ffiAbi.push_back(value);
         return true;
     }
     return false;
@@ -737,7 +763,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (cmd == "version" || cmd == "--version" || cmd == "-V") {
-            std::cout << "Hydrogen (H) 0.3.0\n";
+            std::cout << "Hydrogen (H) 0.4.0\n";
             return 0;
         }
         std::vector<std::string> rest(args.begin() + 1, args.end());

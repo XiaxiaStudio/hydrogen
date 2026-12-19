@@ -1,0 +1,48 @@
+== [1/7] build prototype generator ==
+== [2/7] build C++ test shared library (user FFI target) ==
+== [3/7] generate dynamic ELF for ffi_demo (libc/libm) ==
+generated tests/tools/ffi_proto/build/ffi_demo_dynamic.elf
+  mode          : ffi (tests/run/ffi_demo.hy equivalent)
+  size          : 66827 bytes
+  code base     : 0x400190 (file offset 0x190, 756 bytes, incl. 5 PLT stubs)
+  data base     : 0x4100e0 (file offset 0x100e0, 1067 bytes)
+  DT_NEEDED     : libc.so.6 libm.so.6
+  imports       : strlen atoi abs sin cos
+  DT_JMPREL     : 5 R_AARCH64_JUMP_SLOT entries, DT_PLTGOT at data+0x178, DT_DYNAMIC at data+0x320 (15 entries), PT_INTERP at data+0x410
+== [4/7] run ffi_demo equivalent ==
+strlen=8
+atoi=83
+abs=7 sin=0 cos=1
+ffi_demo output matches tests/run/ffi_demo.out
+== [5/7] generate and run C++ shared-library program ==
+generated tests/tools/ffi_proto/build/ffi_cpp_dynamic.elf
+  mode          : cpp (C++ shared library through extern "C" wrappers + one mangled C++ symbol)
+  size          : 67019 bytes
+  code base     : 0x400190 (file offset 0x190, 852 bytes, incl. 5 PLT stubs)
+  data base     : 0x4100e0 (file offset 0x100e0, 1259 bytes)
+  DT_NEEDED     : libc.so.6 libm.so.6 libstdc++.so.6 libffi_proto_cpp.so
+  imports       : cpp_add cpp_str_len _ZN4demo5scaleEl cpp_throw_caught cpp_static_init_ran
+  DT_JMPREL     : 5 R_AARCH64_JUMP_SLOT entries, DT_PLTGOT at data+0x1c0, DT_DYNAMIC at data+0x3c0 (17 entries), PT_INTERP at data+0x4d0
+cpp_add=42
+cpp_add_neg=-17
+cpp_str_len=8
+cpp_scale=21
+cpp_catch=-1
+cpp_init=1
+C++ shared-library output matches expected
+== [6/7] negative control: cpp-noext (no sxtw on C int returns) ==
+expected cpp_add_neg=-17 cpp_catch=-1, but without the C ABI extension the
+callee's zero-extended w0 is read as a 64-bit Int:
+cpp_add=42
+cpp_add_neg=4294967279
+cpp_str_len=8
+cpp_scale=21
+cpp_catch=4294967295
+cpp_init=1
+== [7/7] exception-crossing probe (expected: std::terminate, no unwinding through H) ==
+throw probe exit code: -6 (-6 = SIGABRT)
+throw probe stderr:
+  terminate called after throwing an instance of 'std::runtime_error'
+    what():  boom
+the C++ exception cannot unwind through the H/_start frame (no .eh_frame)
+== prototype OK ==

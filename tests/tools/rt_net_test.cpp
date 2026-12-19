@@ -13,7 +13,8 @@
 //     payload, a small payload, a >64 KiB payload, and a payload larger than
 //     the 1 MiB tcp_read clamp (1 MiB + 12345 bytes);
 //   * multiple reads/writes per connection and small maxBytes chunking;
-//   * EOF -> Ok("") and tcp_read maxBytes == 0 / negative / huge clamping;
+//   * EOF -> Ok("") and tcp_read maxBytes == 0 / negative (both map to
+//     4096, like runtime/h_runtime.hpp) / huge clamping;
 //   * tcp_connect to 127.0.0.1 and "localhost", native write/read/close;
 //   * connection refused, invalid host, invalid port;
 //   * bind on an occupied port -> Err("bind: Address already in use");
@@ -679,8 +680,9 @@ std::vector<uint8_t> buildMiscProbe(uint64_t occupiedPort, uint64_t refusedPort)
         p.hstr(X1, p.sEmpty);
         a.bl("h_rt_tcp_write");
     });
-    // tcp_read clamp: 0 / negative -> Ok("") without a syscall; 1<<55 -> clamp
-    // to 1 MiB, allocate the buffer, then recvfrom on fd -1 fails EBADF.
+    // tcp_read clamp: 0 / negative -> 4096 (a real recvfrom on fd -1 fails
+    // EBADF); 1<<55 -> clamp to 1 MiB, allocate the buffer, then recvfrom on
+    // fd -1 fails EBADF.
     p.probe("read_zero_badfd", 2, [&] {
         a.movImm(X0, static_cast<uint64_t>(-1));
         a.movz(X1, 0);
@@ -930,10 +932,15 @@ std::vector<uint8_t> buildReuseProbe(uint64_t port) {
     return p.finish();
 }
 
-// tcp_read maxBytes probe: 0 and negative must return Ok("") without
-// consuming queued data; a huge maxBytes (1<<55) must clamp to 1 MiB and read
-// the data instead of panicking/OOMing.  Host flow: send "abc" -> expect "abc"
-// echoed -> send "def" + EOF -> expect "def" echoed -> EOF.
+// tcp_read maxBytes probe: matches the C++ reference, which maps maxBytes
+// <= 0 to 4096.  A read with maxBytes 0 / -5 must actually read data (not
+// return Ok("")), and a single read must never return more than 4096 bytes.
+// A huge maxBytes (1<<55) must clamp to 1 MiB and read the data instead of
+// panicking/OOMing.  Host flow: send "abc" -> expect "abc" echoed -> "def" ->
+// "def" -> "ghij" -> "ghij" -> "klm" -> "klm" -> send a 10000-byte pattern
+// and half-close; the native side reads it in a loop alternating maxBytes 0
+// and -5, echoing every chunk and reporting each chunk length, then the total
+// and chunk count.
 std::vector<uint8_t> buildReadZeroProbe(uint64_t port) {
     TestProg p;
     auto& a = p.a;
@@ -989,13 +996,81 @@ std::vector<uint8_t> buildReadZeroProbe(uint64_t port) {
         a.bind(ok);
     };
 
+    // Small sequential phase: each read gets a short chunk that was sent
+    // before it, so maxBytes 0 / -5 / 10 / (1<<55) all return it.
     readCheck("read0", 0);
-    readCheck("readneg", static_cast<uint64_t>(-5));
-    readCheck("readabc", 10);
     writeBack("writeabc");
-    readCheck("readhuge", 1ULL << 55);
+    readCheck("readneg", static_cast<uint64_t>(-5));
     writeBack("writedef");
-    readCheck("readeof", 10);
+    readCheck("readabc", 10);
+    writeBack("writeghij");
+    readCheck("readhuge", 1ULL << 55);
+    writeBack("writeklm");
+
+    // Large phase: alternate maxBytes 0 and -5; every chunk must be <= 4096
+    // bytes (if <= 0 were clamped to a larger value, a single read of the
+    // queued 10000-byte payload could exceed 4096).
+    const std::string totalName = "t_n_bigtotal";
+    const std::string chunksName = "t_n_bigchunks";
+    p.addStr(totalName, "big_total");
+    p.addStr(chunksName, "big_chunks");
+    a.movz(X26, 0);  // total bytes
+    a.movz(X27, 0);  // chunks
+    a.movz(X28, 0);  // parity: 0 -> maxBytes 0, 1 -> maxBytes -5
+    std::string bigLoop = a.newLabel("rz_bigloop");
+    std::string bigDone = a.newLabel("rz_bigdone");
+    std::string bigOdd = a.newLabel("rz_bigodd");
+    std::string bigHave = a.newLabel("rz_bighave");
+    std::string bigCheck = a.newLabel("rz_bigcheck");
+    std::string bigOk = a.newLabel("rz_bigok");
+    std::string bigSizeOk = a.newLabel("rz_bigsizeok");
+    std::string bigWriteOk = a.newLabel("rz_bigwriteok");
+    a.bind(bigLoop);
+    a.cbnz(X28, bigOdd);
+    a.movz(X25, 0);
+    a.b(bigHave);
+    a.bind(bigOdd);
+    a.movImm(X25, static_cast<uint64_t>(-5));
+    a.bind(bigHave);
+    p.probeSave("readbig", 2, X24, [&] {
+        a.mov(X0, X20);
+        a.mov(X1, X25);
+        a.bl("h_rt_tcp_read");
+    });
+    a.ldr(X9, X24, 0);
+    a.cbz(X9, bigOk);
+    p.emitExit(6);
+    a.bind(bigOk);
+    a.ldr(X21, X24, 8);      // payload
+    a.ldur(X22, X21, -8);    // length
+    a.cbz(X22, bigDone);
+    a.movImm(X9, 4096);
+    a.cmp(X22, X9);
+    a.bcond(LE, bigSizeOk);
+    p.emitExit(7);
+    a.bind(bigSizeOk);
+    a.mov(X0, X20);
+    a.mov(X1, X21);
+    a.bl("h_rt_tcp_write");
+    a.mov(X24, X0);
+    a.ldr(X9, X24, 0);
+    a.cbz(X9, bigWriteOk);
+    p.emitExit(8);
+    a.bind(bigWriteOk);
+    a.add(X26, X26, X22);
+    a.addi(X27, X27, 1);
+    a.movz(X9, 1);
+    a.eor(X28, X28, X9);
+    a.b(bigLoop);
+    a.bind(bigDone);
+    a.movAbs(X0, totalName);
+    a.addi(X0, X0, 8);
+    a.mov(X1, X26);
+    a.bl("t_print_int");
+    a.movAbs(X0, chunksName);
+    a.addi(X0, X0, 8);
+    a.mov(X1, X27);
+    a.bl("t_print_int");
 
     a.mov(X0, X20);
     a.bl("h_rt_tcp_close");
@@ -1003,7 +1078,7 @@ std::vector<uint8_t> buildReadZeroProbe(uint64_t port) {
     std::string ccOk = a.newLabel("rz_ccok");
     a.ldr(X9, X24, 0);
     a.cbz(X9, ccOk);
-    p.emitExit(6);
+    p.emitExit(9);
     a.bind(ccOk);
 
     a.mov(X0, X19);
@@ -1012,7 +1087,7 @@ std::vector<uint8_t> buildReadZeroProbe(uint64_t port) {
     std::string clOk = a.newLabel("rz_clok");
     a.ldr(X9, X24, 0);
     a.cbz(X9, clOk);
-    p.emitExit(7);
+    p.emitExit(10);
     a.bind(clOk);
 
     p.emitExit(0);
@@ -1693,7 +1768,8 @@ void testEchoChunkedMaxRead(const TempDir& dir) {
     check(nonzero >= 2, ctx + ": 10 bytes with maxBytes 7 should require at least 2 reads");
 }
 
-// tcp_read maxBytes == 0 / negative / huge clamp on a live connection.
+// tcp_read maxBytes 0 / negative (mapped to 4096) / huge clamp on a live
+// connection.
 void testReadZeroAndClamp(const TempDir& dir) {
     const std::string ctx = "read_zero_clamp";
     int port = pickFreePort(INADDR_ANY);
@@ -1703,31 +1779,71 @@ void testReadZeroAndClamp(const TempDir& dir) {
 
     int fd = connectWithRetry(port);
     sendAll(fd, "abc");
-    // The native side does tcp_read(fd,0), tcp_read(fd,-5), then tcp_read(fd,10).
-    // If 0/negative had consumed "abc" (or blocked), this echo would never
-    // arrive and recvExact would time out.
     std::string echo1 = recvExact(fd, 3, 10000, ctx + " first echo");
     check(echo1 == "abc", ctx + ": first echo got [" + echo1 + "] expected [abc]");
     sendAll(fd, "def");
+    std::string echo2 = recvExact(fd, 3, 10000, ctx + " second echo");
+    check(echo2 == "def", ctx + ": second echo got [" + echo2 + "] expected [def]");
+    sendAll(fd, "ghij");
+    std::string echo3 = recvExact(fd, 4, 10000, ctx + " third echo");
+    check(echo3 == "ghij", ctx + ": third echo got [" + echo3 + "] expected [ghij]");
+    sendAll(fd, "klm");
+    std::string echo4 = recvExact(fd, 3, 10000, ctx + " fourth echo");
+    check(echo4 == "klm", ctx + ": fourth echo got [" + echo4 + "] expected [klm]");
+
+    const std::string big = patternData(10000, 29);
+    sendAll(fd, big);
     shutdown(fd, SHUT_WR);
-    std::string echo2 = recvUntilEof(fd, 10000, ctx + " second echo");
-    check(echo2 == "def", ctx + ": second echo got [" + describeOutput(echo2) + "] expected [def]");
+    std::string echoBig = recvUntilEof(fd, 10000, ctx + " big echo");
+    check(echoBig == big, ctx + ": big echo mismatch (" + std::to_string(echoBig.size()) +
+                               " bytes, expected 10000); got [" +
+                               describeOutput(echoBig.substr(0, 40)) + "...]");
     close(fd);
 
-    std::vector<std::string> patterns = {
+    std::vector<std::string> prefix = {
         "listen=ok:#",
         "accept=ok:#",
-        "read0=ok:len=0",
-        "readneg=ok:len=0",
-        "readabc=ok:len=3",
+        "read0=ok:len=3",
         "writeabc=ok",
-        "readhuge=ok:len=3",
+        "readneg=ok:len=3",
         "writedef=ok",
-        "readeof=ok:len=0",
-        "close_c=ok",
-        "close_l=ok",
+        "readabc=ok:len=4",
+        "writeghij=ok",
+        "readhuge=ok:len=3",
+        "writeklm=ok",
     };
-    expectExactLines(child, patterns, ctx);
+    for (const auto& pat : prefix) expectLineMatches(child, pat, ctx);
+
+    size_t total = 0;
+    int chunks = 0;
+    for (;;) {
+        std::string line = child.readLine();
+        const std::string pre = "readbig=ok:len=";
+        check(line.compare(0, pre.size(), pre) == 0,
+              ctx + ": expected readbig line, got [" + line + "]");
+        size_t len = static_cast<size_t>(std::stoull(line.substr(pre.size())));
+        check(len <= 4096, ctx + ": chunk of " + std::to_string(len) +
+                               " bytes exceeds 4096 (maxBytes 0/-5 must map to 4096)");
+        if (len == 0) break;
+        total += len;
+        ++chunks;
+    }
+    check(total == 10000, ctx + ": total echoed bytes " + std::to_string(total) + " != 10000");
+    check(chunks >= 3, ctx + ": expected at least 3 chunks for 10000 bytes at <=4096 each, got " +
+                           std::to_string(chunks));
+    std::string totalLine = child.readLine();
+    check(totalLine == "big_total=" + std::to_string(total),
+          ctx + ": got [" + totalLine + "] expected [big_total=" + std::to_string(total) + "]");
+    std::string chunksLine = child.readLine();
+    check(chunksLine == "big_chunks=" + std::to_string(chunks),
+          ctx + ": got [" + chunksLine + "] expected [big_chunks=" + std::to_string(chunks) + "]");
+    std::string closeLine = child.readLine();
+    check(closeLine == "close_c=ok", ctx + ": got [" + closeLine + "] expected [close_c=ok]");
+    closeLine = child.readLine();
+    check(closeLine == "close_l=ok", ctx + ": got [" + closeLine + "] expected [close_l=ok]");
+    child.finish();
+    check(child.exitCode() == 0, ctx + ": child " + child.description() + "; output=[" +
+                                     describeOutput(child.out) + "]");
 }
 
 // SO_REUSEADDR: immediate re-listen after an active close on the same port.
@@ -1932,8 +2048,8 @@ void testMiscProbe(const TempDir& dir) {
         "close_zero=ok",
         "close_zero_again=err:close: Bad file descriptor",
         "write_empty=ok",
-        "read_zero_badfd=ok:len=0",
-        "read_neg_badfd=ok:len=0",
+        "read_zero_badfd=err:read: Bad file descriptor",
+        "read_neg_badfd=err:read: Bad file descriptor",
         "read_huge_badfd=err:read: Bad file descriptor",
     };
     expectExactLines(child, patterns, ctx, 0);

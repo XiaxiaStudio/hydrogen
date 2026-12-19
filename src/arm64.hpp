@@ -73,6 +73,13 @@ public:
     void cmpi(int rn, uint32_t imm12);
     void cset(int rd, Cond c);
     void csel(int rd, int rn, int rm, Cond c);
+    // Sign-extend the low 32 bits of wn into xd (C `int` return values).
+    void sxtw(int xd, int wn);
+    // Zero-extend the low 32 bits of wn into xd (mov wd, wm; writes wd clear xd[63:32]).
+    void zeroExtendW(int xd, int wn);
+    // Compare wn against zero using a 32-bit SUBS (sets the same NZCV a C caller
+    // gets from `cmp w0, #0`), for normalising C `bool`/`int` returns.
+    void cmpZeroW(int rn);
 
     void b(const std::string& label);
     void bl(const std::string& label);
@@ -97,6 +104,29 @@ public:
     void ldpPost(int rt, int rt2, int rn, int32_t off);
     // Loads a full 64-bit absolute address of a code or data label into rd.
     void movAbs(int rd, const std::string& symbol);
+
+    // Atomics and memory ordering (64-bit, base register only; no offsets).
+    // Used by the native thread/channel runtime to build spinlocks and
+    // release/acquire handshakes without libc atomics.
+    void ldaxr(int rt, int rn);          // LDAXR Xt, [Xn]  (load-acquire exclusive)
+    void stlxr(int rs, int rt, int rn);  // STLXR Ws, Xt, [Xn] (store-release exclusive;
+                                         //   Ws is set to 0 on success, 1 on failure)
+    void ldxr(int rt, int rn);           // LDXR Xt, [Xn]   (plain exclusive load)
+    void stxr(int rs, int rt, int rn);   // STXR Ws, Xt, [Xn] (plain exclusive store)
+    void ldar(int rt, int rn);           // LDAR Xt, [Xn]   (load-acquire)
+    void stlr(int rt, int rn);           // STLR Xt, [Xn]   (store-release)
+    void dmbIsh();                       // DMB ISH  (full barrier, inner shareable)
+    void dmbSy();                        // DMB SY   (full system barrier)
+    void dmbLd();                        // DMB LD   (load-load/store barrier)
+    void dmbSt();                        // DMB ST   (store-store barrier)
+    void clrex();                        // CLREX    (clear exclusive monitor)
+    void yield();                        // YIELD    (spin-wait hint)
+    // User thread pointer (TPIDR_EL0). The thread runtime stores the current
+    // ThreadState* here for spawned workers via clone(CLONE_SETTLS) (0 on the
+    // main thread), so h_rt_panic identifies the current thread independently
+    // of which GPRs a runtime module currently has live.
+    void mrsTpidrEl0(int rt);            // MRS Xt, TPIDR_EL0 (0xD53BD040 | Rt)
+    void msrTpidrEl0(int rt);            // MSR TPIDR_EL0, Xt (XZR allowed; 0xD51BD040 | Rt)
 
     // Floating point (double precision)
     void fmovDX(int d, int x);   // d = bits(x)
@@ -128,9 +158,31 @@ public:
         uint64_t codeBase = 0;
         uint64_t dataBase = 0;
     };
+    // One imported C/C++ symbol for a dynamically linked executable. `symbol`
+    // is the name placed in .dynsym/.dynstr (and used for DT_NEEDED lookup);
+    // `pltLabel` is the code label the generated `bl` instruction targets. The
+    // dynamic ELF builder binds that label to a 16-byte PLT stub and appends one
+    // R_AARCH64_JUMP_SLOT relocation for it (in vector order; GOT slot 3+i).
+    struct DynamicImport {
+        std::string symbol;
+        std::string pltLabel;
+    };
+    struct DynamicElfOptions {
+        std::vector<DynamicImport> imports;
+        std::vector<std::string> needed;  // DT_NEEDED order, already mapped/deduped
+    };
     // Assemble the code and data into a static, self-contained Linux AArch64
     // ELF executable. `entryLabel` must be a code label.
     Image buildElf(const std::string& entryLabel, uint64_t loadBase = 0x400000);
+    // Assemble the code and data into a dynamically linked ET_EXEC that uses
+    // the system dynamic linker (PT_INTERP), eager R_AARCH64_JUMP_SLOT binding
+    // and one PLT stub per import. The data segment is 64 KiB aligned. The
+    // code/data bytes already emitted are unchanged apart from appended PLT
+    // stubs at the end of the code segment; fixups are resolved against the
+    // dynamic layout. If `options.imports` is empty, no PLT/JMPREL is emitted
+    // but the PT_NEEDED libraries and dynamic tables are still produced.
+    Image buildDynamicElf(const std::string& entryLabel, const DynamicElfOptions& options,
+                          uint64_t loadBase = 0x400000);
 
 private:
     struct Fixup {
@@ -143,6 +195,10 @@ private:
     std::vector<Fixup> fixups_;
     int labelCounter_ = 0;
     size_t here() const { return code.size() * 4; }
+    // Patches branch/ABS fixups in `code` for the given layout. Shared by
+    // buildElf (static) and buildDynamicElf (dynamic); the static path's
+    // behaviour is identical to the original inline loop.
+    void resolveFixups(uint64_t codeBase, uint64_t dataBase);
     uint64_t resolveSymbol(const std::string& symbol, uint64_t codeBase, uint64_t dataBase,
                            size_t codeSize, size_t dataFileOffset) const;
     void emit(uint32_t word) { code.push_back(word); }

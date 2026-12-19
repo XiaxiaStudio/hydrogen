@@ -435,6 +435,172 @@ a64::Asm::Image buildAbiImage() {
     return a.buildElf("_start");
 }
 
+// ---------------------------------------------------------------------------
+// NaN propagation (bit-exact) check
+// ---------------------------------------------------------------------------
+// glibc/libm propagates NaN inputs by quieting them (sign and payload bits
+// preserved); domain errors and +/-inf arguments produce a canonical positive
+// quiet NaN.  The module now matches this, so compare result bits exactly.
+struct NanCall {
+    int op;
+    uint64_t a;
+    uint64_t b;
+};
+
+static const NanCall kNanCalls[] = {
+    // trig: NaN inputs propagated (qNaN, negative qNaN, payloads, sNaN)
+    {OP_SIN, 0x7FF8000000000000ULL, 0}, {OP_SIN, 0xFFF8000000000000ULL, 0},
+    {OP_SIN, 0x7FF123456789ABCDULL, 0}, {OP_SIN, 0xFFF123456789ABCDULL, 0},
+    {OP_SIN, 0x7FF0000000000001ULL, 0},
+    {OP_SIN, 0x7FF8000000000001ULL, 0}, {OP_SIN, 0xFFF8000000000002ULL, 0},
+    {OP_COS, 0x7FF123456789ABCDULL, 0}, {OP_COS, 0xFFF123456789ABCDULL, 0},
+    {OP_COS, 0x7FF8000000000001ULL, 0}, {OP_COS, 0xFFF8000000000002ULL, 0},
+    {OP_TAN, 0x7FF123456789ABCDULL, 0}, {OP_TAN, 0xFFF123456789ABCDULL, 0},
+    // trig: +/-inf -> canonical qNaN
+    {OP_SIN, kPosInfBits, 0}, {OP_COS, kPosInfBits, 0}, {OP_TAN, kPosInfBits, 0},
+    {OP_SIN, kNegInfBits, 0}, {OP_COS, kNegInfBits, 0}, {OP_TAN, kNegInfBits, 0},
+    // log: NaN input propagated; negative finite / -inf -> canonical qNaN
+    {OP_LOG, 0x7FF123456789ABCDULL, 0}, {OP_LOG, 0xFFF123456789ABCDULL, 0},
+    {OP_LOG, 0xFFF8000000000000ULL, 0}, {OP_LOG, 0x7FF0000000000001ULL, 0},
+    {OP_LOG, bitsOf(-1.0), 0}, {OP_LOG, bitsOf(-2.5), 0}, {OP_LOG, kNegInfBits, 0},
+    // exp: NaN input propagated
+    {OP_EXP, 0x7FF123456789ABCDULL, 0}, {OP_EXP, 0xFFF123456789ABCDULL, 0},
+    {OP_EXP, 0xFFF8000000000000ULL, 0}, {OP_EXP, 0x7FF0000000000001ULL, 0},
+    // pow: quiet NaN operands follow C99 special cases (y == 0 / x == 1 -> 1),
+    // otherwise x's NaN wins over y's (glibc returns the base NaN).
+    {OP_POW, 0x7FF8000000000001ULL, bitsOf(0.0)},
+    {OP_POW, 0x7FF8000000000001ULL, bitsOf(-0.0)},
+    {OP_POW, bitsOf(1.0), 0x7FF8000000000001ULL},
+    {OP_POW, 0x7FF8000000000001ULL, bitsOf(2.0)},
+    {OP_POW, bitsOf(2.0), 0x7FF8000000000001ULL},
+    {OP_POW, 0x7FF8000000000001ULL, 0xFFF8000000000002ULL},
+    {OP_POW, 0xFFF8000000000002ULL, 0x7FF8000000000001ULL},
+    {OP_POW, bitsOf(-1.0), 0x7FF8000000000001ULL},
+    {OP_POW, 0x7FF8000000000001ULL, kPosInfBits},
+    {OP_POW, kPosInfBits, 0x7FF8000000000001ULL},
+    {OP_POW, 0x7FF8000000000001ULL, kNegInfBits},
+    // pow: signaling NaN operands are quieted and returned before any special
+    // case (y == 0 / x == 1 do not apply); first sNaN (x before y) wins.
+    {OP_POW, 0x7FF0000000000001ULL, bitsOf(0.0)},
+    {OP_POW, 0x7FF0000000000001ULL, bitsOf(-0.0)},
+    {OP_POW, bitsOf(1.0), 0x7FF0000000000001ULL},
+    {OP_POW, 0x7FF123456789ABCDULL, bitsOf(2.0)},
+    {OP_POW, bitsOf(2.0), 0x7FF123456789ABCDULL},
+    {OP_POW, 0x7FF0000000000001ULL, 0xFFF0000000000002ULL},
+    {OP_POW, 0xFFF0000000000002ULL, 0x7FF0000000000001ULL},
+    {OP_POW, 0x7FF0000000000001ULL, 0xFFF8000000000002ULL},
+    {OP_POW, 0x7FF8000000000001ULL, 0xFFF0000000000002ULL},
+    // pow: negative base with non-integer exponent -> canonical qNaN
+    {OP_POW, bitsOf(-2.0), bitsOf(0.5)},
+    {OP_POW, bitsOf(-2.0), 0x7FF0AAAAAAAAAAAAULL},
+    {OP_POW, bitsOf(-8.0), bitsOf(1.0 / 3.0)},
+};
+
+a64::Asm::Image buildNanImage() {
+    a64::Asm a;
+    emitNativeRuntime(a);
+    emitNativeMathRuntime(a);
+    using namespace a64;
+    const size_t n = sizeof(kNanCalls) / sizeof(kNanCalls[0]);
+    const uint32_t frame = static_cast<uint32_t>(((n * 8 + 15) / 16) * 16);
+    a.bind("_start");
+    a.subi(SP, SP, frame);
+    for (size_t i = 0; i < n; ++i) {
+        const NanCall& c = kNanCalls[i];
+        a.movImm(X0, c.a);
+        if (c.op == OP_POW) a.movImm(X1, c.b);
+        const char* fn = "h_rt_sin";
+        switch (c.op) {
+            case OP_SIN: fn = "h_rt_sin"; break;
+            case OP_COS: fn = "h_rt_cos"; break;
+            case OP_TAN: fn = "h_rt_tan"; break;
+            case OP_LOG: fn = "h_rt_log"; break;
+            case OP_EXP: fn = "h_rt_exp"; break;
+            case OP_POW: fn = "h_rt_pow"; break;
+            default: break;
+        }
+        a.bl(fn);
+        a.str(X0, SP, static_cast<uint32_t>(i * 8));
+    }
+    a.movz(X0, 1);
+    a.addi(X1, SP, 0);
+    a.movImm(X2, n * 8);
+    a.bl("h_rt_write");
+    a.movz(X0, 0);
+    a.bl("h_rt_exit");
+    return a.buildElf("_start");
+}
+
+uint64_t nanExpected(const NanCall& c) {
+    double x = 0.0, y = 0.0;
+    std::memcpy(&x, &c.a, sizeof x);
+    std::memcpy(&y, &c.b, sizeof y);
+    // volatile function pointers prevent constant folding / builtin rewrites
+    static double (*volatile fsin)(double) = std::sin;
+    static double (*volatile fcos)(double) = std::cos;
+    static double (*volatile ftan)(double) = std::tan;
+    static double (*volatile flog)(double) = std::log;
+    static double (*volatile fexp)(double) = std::exp;
+    static double (*volatile fpow)(double, double) = std::pow;
+    double r = 0.0;
+    switch (c.op) {
+        case OP_SIN: r = fsin(x); break;
+        case OP_COS: r = fcos(x); break;
+        case OP_TAN: r = ftan(x); break;
+        case OP_LOG: r = flog(x); break;
+        case OP_EXP: r = fexp(x); break;
+        case OP_POW: r = fpow(x, y); break;
+        default: break;
+    }
+    uint64_t b = 0;
+    std::memcpy(&b, &r, sizeof b);
+    return b;
+}
+
+bool runNanPropagationCheck() {
+    a64::Asm::Image img;
+    try {
+        img = buildNanImage();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "NaN propagation check error: %s\n", e.what());
+        return false;
+    }
+    std::vector<uint8_t> out;
+    std::string err;
+    if (!writeAndRun(img, out, err)) {
+        std::fprintf(stderr, "NaN propagation check error: %s\n", err.c_str());
+        return false;
+    }
+    const size_t n = sizeof(kNanCalls) / sizeof(kNanCalls[0]);
+    if (out.size() != n * 8) {
+        std::fprintf(stderr, "NaN propagation check FAILED: got %zu bytes, expected %zu\n",
+                     out.size(), n * 8);
+        return false;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t got = 0;
+        for (int j = 0; j < 8; ++j)
+            got |= static_cast<uint64_t>(out[i * 8 + j]) << (8 * j);
+        uint64_t exp = nanExpected(kNanCalls[i]);
+        if (got != exp) {
+            ok = false;
+            std::fprintf(stderr,
+                         "NaN propagation FAILED [%zu] %s a=0x%016llx b=0x%016llx: got 0x%016llx "
+                         "expected 0x%016llx\n",
+                         i, opName(kNanCalls[i].op),
+                         static_cast<unsigned long long>(kNanCalls[i].a),
+                         static_cast<unsigned long long>(kNanCalls[i].b),
+                         static_cast<unsigned long long>(got),
+                         static_cast<unsigned long long>(exp));
+        }
+    }
+    if (ok) {
+        std::printf("[NaN propagation] OK: %zu bit-exact NaN input/domain/inf cases match glibc\n", n);
+    }
+    return ok;
+}
+
 // Self-contained image: emits ONLY emitNativeMathRuntime (no base runtime,
 // no other modules) and uses raw Linux syscalls for write/exit.  Calls four
 // routines and writes their raw result bits; proves the math module has no
@@ -1386,6 +1552,7 @@ int main(int argc, char** argv) {
     std::printf("== Native math runtime test (seed=%llu) ==\n", static_cast<unsigned long long>(seed));
     if (!runSelfContainedCheck()) return 1;
     if (!skipAbi && !runAbiCheck()) return 1;
+    if (!runNanPropagationCheck()) return 1;
 
     std::vector<TestCase> cases = buildCases(seed);
     size_t perOp[OP_COUNT] = {0};

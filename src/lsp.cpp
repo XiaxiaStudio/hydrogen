@@ -869,7 +869,7 @@ int runLspServer() {
                     {"hoverProvider", jbool(true)},
                     {"definitionProvider", jbool(true)},
                 })},
-                {"serverInfo", jobj({{"name", jstr("hydrogen-lsp")}, {"version", jstr("0.3.0")}})},
+                {"serverInfo", jobj({{"name", jstr("hydrogen-lsp")}, {"version", jstr("0.4.0")}})},
             }));
         } else if (method == "shutdown") {
             shutdown = true;

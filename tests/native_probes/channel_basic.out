@@ -1,0 +1,6 @@
+empty=true closed=false
+empty2=false fifo=Some(1) Some(2) Some(3)
+none=None
+closed=true empty=true
+after=None None
+drain=Some(x) Some(y) None

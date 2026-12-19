@@ -94,11 +94,13 @@ RUN_SOURCE_CATEGORIES = [
 # Display order for probe feature tags (sidecars) and core semantic tags.
 FEATURE_ORDER = [
     "数组值语义", "函数传参/返回", "值语义", "常量惰性初始化", "求值顺序",
-    "打印求值顺序", "整数解析", "数值转换", "整数边界", "浮点解析", "浮点运算",
-    "浮点比较(NaN)", "浮点取模", "浮点打印/格式化", "数学函数", "字符串核心",
-    "字符串迭代", "String 方法", "非字面量格式字符串", "eprintln", "数组方法",
-    "数组高阶方法", "结构体", "枚举", "match", "闭包/函数值", "Option/Result",
-    "Map", "for 迭代约束", "match 穷尽性", "常量循环依赖", "sema 编译错误",
+    "打印求值顺序", "整数解析", "数值转换", "整数边界", "浮点解析", "浮点解析(hex)",
+    "浮点运算", "浮点比较(NaN)", "浮点取模", "浮点打印/格式化", "数学函数",
+    "字符串核心", "字符串迭代", "String 方法", "非字面量格式字符串", "eprintln",
+    "数组方法", "数组高阶方法", "结构体", "枚举", "match", "闭包/函数值",
+    "Option/Result", "Map", "JSON", "JSON 最短浮点", "并发/Channel",
+    "线程/JoinHandle", "线程 panic", "panic 语义", "系统内建边界", "exec/ENOEXEC",
+    "时钟纪元", "for 迭代约束", "match 穷尽性", "常量循环依赖", "sema 编译错误",
 ]
 
 # Curated hints for known native-mismatch probes (based on the current
@@ -140,8 +142,8 @@ MISMATCH_HINTS = {
 # priority recommendation section of the Markdown report.
 FEATURE_ADVICE = {
     "线程/Channel":
-        "实现 spawn/JoinHandle 与 Channel<T>；thread_panic 要求线程内 panic 在 join() 重新抛出"
-        "（退出 101、stderr 含 `thread boom`），threads 覆盖多生产者、关闭与 try_recv 语义。",
+        "0.4.0 已集成（clone/futex/TPIDR_EL0 线程、Channel、JoinHandle）；若回归 unsupported/mismatch，"
+        "检查 worker panic 经 join 重抛（退出 101、stderr）、Channel FIFO/close/try_recv 与 join 清理。",
     "系统内建":
         "rt-io 已集成；若回归 unsupported/mismatch，检查 read_line（stdin/EOF/换行）、文件、环境、"
         "monotonic_ms/now_ms/sleep_ms 与 exec 的标签及错误文本是否与参考一致。",
@@ -149,17 +151,43 @@ FEATURE_ADVICE = {
         "rt-json 已集成；若回归 unsupported/mismatch，检查 parse 错误消息字节偏移、对象键字典序、"
         "Unicode 代理对、非有限浮点输出 null、构造器复制语义等。",
     "FFI":
-        "extern \"C\" 调用与 --include/--link 传参；ffi_demo 覆盖 strlen/atoi/abs/sin/cos，"
-        "需要链接 libc/libm 并遵守当前调用约定。",
+        "0.4.0 已集成（动态 ELF/PLT、--include/--link、内置 ABI 宽度表与 --ffi-abi、H String↔C 字符串）；"
+        "若回归，检查 FFI 仅主线程约束、C ABI 返回宽度、>8 参数/回调等限制。",
     "数学函数":
-        "rt-math（sin/cos/tan/log/exp/pow，含方法调用）待集成/合入；probe/math_functions 以 Bool 比较"
-        "覆盖常用点。若合入后仍 unsupported，确认运行时标签已接入；若 mismatch，检查特殊值与精度。",
+        "0.4.0 已集成 rt-math（sin/cos/tan/log/exp/pow，含方法调用、glibc 规则 NaN 传播）；"
+        "若回归，检查特殊值/大参数范围与 `probe/math_functions`。",
     "非字面量格式字符串":
-        "println/format 在 fmt 为运行期 String 且带参数时仍报 unsupported；可复用现有字面量解析"
-        "规则实现运行时版本（{{/}}/{} 转义、参数不足 panic 语义与参考一致）。",
-    "eprintln": "eprintln 已支持；无需额外工作。",
+        "0.4.0 已支持运行期格式字符串（{{/}}/{} 转义、参数不足 panic 语义）；若回归检查 `format_nonliteral` 探针。",
+    "eprintln": "0.4.0 已支持；若回归检查 stdout/stderr 分离与参数求值顺序。",
 }
 DEFAULT_ADVICE = "按对应 run 用例与探针补齐实现，保持值语义、错误信息与参考一致。"
+
+# Known non-differential limitations / uncovered areas as of the 0.4.0 audit
+# (sourced from README.md / docs/CHANGELOG.md / docs/ROADMAP.md / task brief).
+KNOWN_LIMITS_120 = [
+    ("TCP / rt-net",
+     "仅 IPv4 字面量与 `localhost`，无 DNS/IPv6/TLS；`tests/run` 无 TCP 用例，由 "
+     "`examples/http_server.hy`/`http_client.hy`（rt-net 已集成，原生端到端验证）与 "
+     "`tests/tools/rt_net_test.cpp` 覆盖。"),
+    ("C/C++ FFI",
+     "仅主线程（H `spawn` 线程内调用 libc/C++ 不安全）；无头文件解析/自动 ABI 推断/数据符号/回调/可变参数，"
+     ">8 参数不支持；`--include` 仅非空校验；不运行 atexit、C++ 静态析构与 stdio flush；"
+     "C ABI 返回宽度依赖内置表或 `--ffi-abi`；>8 参数等限制下 `--backend=auto` 可能回退 C++。"),
+    ("性能优化",
+     "0.4.0 已加入标量局部寄存器提升（X19–X28）、整数快速路径、分支融合、调用去栈与 Int 排序快路径，"
+     "但仍慢于 `-O3` C++；无数组位打包、SSA、内联、循环优化（计划见 `docs/PERF_PLAN.md`）。"),
+    ("后端切换 / x86-64",
+     "C++ 后端仍为默认/参考后端，尚未移除；`hydrogen test` 默认仍走 C++（`--backend=native` 可用）；"
+     "`src/x64.*` 编码器/ELF 基础设施已就绪，但未接入 H 代码生成（H 的 x86-64 后端未实现）。"),
+    ("运行时边界",
+     "bump 分配器不回收；线程栈与 Channel 无界且无取消/select；`tcp_read` 单次返回当前可用字节需自行组包；"
+     "数学极端参数/NaN payload 非全面 bit-exact；>8 参数函数调用仍不支持。"),
+    ("差分未覆盖项",
+     "`--backend=native` test 模式（由 `tests/run_tests.py` 的 3 个 native_test 项覆盖）、TCP（run 无 TCP 用例）、"
+     "FFI 专用探针（由 `run/ffi_demo` 与 `tests/tools/ffi_prod_test.cpp` 覆盖；脚本支持探针 `.flags` 但按任务约定未加）、"
+     "`examples/`、benchmarks、性能与内存。另：`probe/runtime_io_edges` 依赖脚本在 "
+     "`.hydrogen/native_diff/work/noexec_fixture` 准备的无 shebang 0755 文本（供 exec ENOEXEC 回退）。"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -693,6 +721,12 @@ def prepare_artifacts() -> None:
         shutil.rmtree(ARTIFACT_ROOT)
     for d in (WORK_DIR, REF_BIN_DIR, NATIVE_BIN_DIR):
         d.mkdir(parents=True, exist_ok=True)
+    # Fixture for probe/runtime_io_edges.hy: a 0755 text script WITHOUT a
+    # shebang line, so execve() returns ENOEXEC and glibc execvp() falls back
+    # to /bin/sh (the native runtime implements the same fallback).
+    fixture = WORK_DIR / "noexec_fixture"
+    fixture.write_text('echo noexec_fallback "$@"\n', encoding="utf-8")
+    fixture.chmod(0o755)
 
 
 def _run_build(case: Case, backend: str, out_bin: pathlib.Path, timeout: float) -> BackendResult:
@@ -1351,6 +1385,16 @@ PROBE_COVERAGE = [
      "probe/match_exhaustive、probe/option_result_flow、compile_fail/match_non_exhaustive_int、compile_fail/match_non_exhaustive_enum"),
     ("常量直接循环依赖（前端诊断）", "compile_fail/const_cycle"),
     ("eprintln、非字面量格式字符串", "probe/eprintln_basic、probe/format_nonliteral"),
+    ("并发：Channel FIFO/try_recv/close/排空；多 worker 共享 Channel + 闭包捕获 + JoinHandle join；"
+     "线程 panic 经 join 传播；向已关闭 Channel 发送 panic",
+     "probe/channel_basic、probe/threads_shared、probe/thread_panic_join、probe/channel_closed_panic"),
+    ("运行时对齐：JSON 最短往返浮点/-0.0/整数值 .0/非有限→null/解析相等；parse_float hex/次正规 ERANGE/溢出/非法；"
+     "read_file 目录、write_file 目录错误、exec 缺失/目录/ENOEXEC shell 回退；clock 首调用纪元与单调性",
+     "probe/json_shortest_float、probe/float_parse_hex、probe/runtime_io_edges、probe/clock_epoch"),
+    ("FFI（未新增专用探针；由 run/ffi_demo 与 tests/tools 覆盖）", "run/ffi_demo、tests/tools/ffi_prod_test.cpp"),
+    ("native test 模式（差分脚本不运行 test 模式；由 run_tests.py 覆盖）", "tests/run_tests.py native_test ×3"),
+    ("TCP（run 无 TCP 用例；由 examples 与 tests/tools 另行验证）",
+     "examples/http_server.hy、examples/http_client.hy、tests/tools/rt_net_test.cpp"),
 ]
 
 
@@ -1396,7 +1440,15 @@ def build_recommendations(results: list[CaseResult]) -> list[tuple[str, str]]:
         ))
         n += 1
     if not recs:
-        recs.append(("当前无缺口", "选中的 run 测试、探针与 compile-fail 探针全部 native-pass；继续用 `--write-report` 回归即可。"))
+        counts = {k: sum(1 for r in results if r.case.kind == k and r.status == "native-pass")
+                  for k in ("run", "probe", "compile_fail")}
+        totals = {k: sum(1 for r in results if r.case.kind == k) for k in ("run", "probe", "compile_fail")}
+        recs.append((
+            "P0 — 无（本次全部用例 native-pass）",
+            f"共 {len(results)} 个用例全部 native-pass（run {counts['run']}/{totals['run']}、"
+            f"probe {counts['probe']}/{totals['probe']}、compile_fail {counts['compile_fail']}/{totals['compile_fail']}）；"
+            "mismatch/unsupported/ref-fail 均为 0。保持 `--write-report` 回归；0.4.0 已知非差分限制与未覆盖项见 6.4。",
+        ))
     return recs
 
 
@@ -1460,6 +1512,12 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any],
     add("- **限制**：探针 `.out` 为按语言规范/参考语义人工核对写入（可反向校验参考）；run 测试的“源码推断特性”为启发式正则；"
         "mismatch 的最小复现以探针源码给出（run 测试给路径与首次差异，未做自动语句级缩减）；"
         "若运行期间 `build/hydrogen` 被重建，末尾 sha256 检查会警告但本次结果可能混合版本。")
+    add("- **覆盖边界**：差分范围为 `tests/run`（48）+ `tests/native_probes`（含 compile_fail）；"
+        "不运行 `--backend=native` test 模式（由 `tests/run_tests.py` 的 native_test ×3 覆盖）、"
+        "`examples/`、benchmarks、性能/内存；TCP 因 run 无 TCP 用例未纳入（由 examples 与 `tests/tools/rt_net_test.cpp` 另行验证）；"
+        "FFI 未加专用探针（由 `run/ffi_demo` 与 `tests/tools/ffi_prod_test.cpp` 覆盖；探针运行器支持 `.flags`/`.args`/`.in`，"
+        "按任务约定本轮未加 FFI 探针）。`probe/runtime_io_edges` 依赖脚本在 `.hydrogen/native_diff/work/noexec_fixture` "
+        "准备的 0755 无 shebang 文本（exec ENOEXEC shell 回退）。")
     add("- **脚本与维护**：`tests/native_diff.py` 为单文件（仅 Python 标准库），自动发现 `tests/run/*.hy`、"
         "`tests/native_probes/*.hy` 与 `compile_fail/*.hy`；报告中的汇总、分组、mismatch 差异/最小复现、"
         "优先级（P0/Pn）全部由本次结果计算，避免硬编码结果。新增探针只需放入 `.hy` 并配套同名 "
@@ -1522,9 +1580,11 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any],
         ["rt-io（文件/环境/时间/进程内建）", mod_state(["run/io", "run/sys_builtins"]), "`run/io`、`run/sys_builtins`"],
         ["rt-json（JSON 解析/序列化/构造器）", mod_state(["run/json_builtins"]), "`run/json_builtins`"],
         ["rt-math（sin/cos/tan/log/exp/pow）", mod_state(["probe/math_functions"]), "`probe/math_functions`"],
-        ["rt-net / TCP", "未覆盖（`tests/run` 无 TCP 用例）", "建议用 `examples/http_server.hy`/`http_client.hy` 原生构建运行另行验证"],
-        ["线程/Channel", mod_state(["run/threads", "run/thread_panic"]), "`run/threads`、`run/thread_panic`"],
-        ["FFI（extern \"C\"）", mod_state(["run/ffi_demo"]), "`run/ffi_demo`"],
+        ["rt-net / TCP", "差分未覆盖（`tests/run` 无 TCP 用例；rt-net 已集成，由 examples/tests/tools 另行验证）",
+         "`examples/http_server.hy`/`http_client.hy`、`tests/tools/rt_net_test.cpp`"],
+        ["线程/Channel（rt-thread）", mod_state(["run/threads", "run/thread_panic"]), "`run/threads`、`run/thread_panic`"],
+        ["FFI（rt-ffi，动态 ELF）", mod_state(["run/ffi_demo"]), "`run/ffi_demo`"],
+        ["native test 模式", "差分未覆盖（本脚本不运行 test 模式；由 run_tests.py 覆盖）", "`tests/run_tests.py` native_test ×3"],
     ]
     add("")
     add("**关键模块集成状态（由本次用例结果动态推断，截至生成本报告时）：**")
@@ -1538,8 +1598,15 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any],
         notes.append("rt-json 已集成，`run/json_builtins` native-pass")
     if by_name.get("probe/math_functions") and by_name["probe/math_functions"].status == "native-pass":
         notes.append("rt-math 已集成，`probe/math_functions` native-pass")
+    if all(by_name.get(n) and by_name[n].status == "native-pass" for n in ("run/threads", "run/thread_panic")):
+        notes.append("线程/Channel 已集成，`run/threads` 与 `run/thread_panic` native-pass")
+    if by_name.get("run/ffi_demo") and by_name["run/ffi_demo"].status == "native-pass":
+        notes.append("FFI 已集成，`run/ffi_demo` native-pass")
     if run_unsupported:
         notes.append("剩余 unsupported run 测试：" + "、".join(f"`{r.case.name}`" for r in run_unsupported))
+    else:
+        notes.append("本次无 unsupported run 测试")
+    notes.append("rt-net/TCP 与 native test 模式不在本差分脚本覆盖范围（见 6.4）")
     if notes:
         add("**模块结论（as-of）**：" + "；".join(notes) + "。")
         add("")
@@ -1559,7 +1626,9 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any],
     add("")
     add("探针位于 `tests/native_probes/`：`.out`/`.exit`/`.err` 声明参考期望，`.features` 标注覆盖特性；"
         "脚本用 C++ 参考后端校验期望后再与原生差分。`compile_fail/*.hy` 为前端诊断探针"
-        "（for 迭代约束、match 穷尽性、常量循环依赖）。")
+        "（for 迭代约束、match 穷尽性、常量循环依赖）。0.4.0 新增 8 个并发/运行时对齐探针；"
+        "FFI 专用探针未添加（由 `run/ffi_demo` 与 `tests/tools/ffi_prod_test.cpp` 覆盖）；"
+        "`native test` 模式与 TCP 不在本差分脚本覆盖范围（见 6.4）。")
     add("")
     probe_rows: list[list[str]] = []
     for r in probe_results:
@@ -1646,9 +1715,10 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any],
     L.extend(md_table(["源码推断特性", "测试数", "测试列表"], rows))
     add("")
     add("注：源码推断是正则启发式，仅用于估计依赖面；精确当前阻断以 5.1/5.2 为准。"
-        "`TCP` 在 `tests/run` 中无直接用例（TCP/HTTP 示例在 `examples/`；rt-net 集成后可用 "
-        "`examples/http_server.hy`/`http_client.hy` 原生运行另行验证，本脚本默认不运行 examples）；"
-        "`JSON` 仅 `json_builtins`；`FFI` 仅 `ffi_demo`；`线程/Channel` 为 `threads`/`thread_panic`。")
+        "`TCP` 在 `tests/run` 中无直接用例（TCP/HTTP 示例在 `examples/`；rt-net 已集成，由 "
+        "`examples/http_server.hy`/`http_client.hy` 与 `tests/tools/rt_net_test.cpp` 另行验证，本脚本默认不运行 examples）；"
+        "`JSON` 仅 `json_builtins`；`FFI` 仅 `ffi_demo`；`线程/Channel` 为 `threads`/`thread_panic`；"
+        "`native test` 模式由 `tests/run_tests.py` 的 native_test ×3 覆盖（本脚本不运行 test 模式）。")
     add("")
 
     # 6. Gap analysis & recommendations
@@ -1696,10 +1766,17 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any],
         add(f"- **{title}**：{advice}")
     add("")
     add("> 排序逻辑：先修复全部已支持子集上的 mismatch；再按 run 测试首个阻断数量/依赖补齐未支持特性；"
-        "仅探针暴露的缺口（如数学函数）排在 run 缺口之后。"
-        "若后续 run 测试出现 mismatch，重跑后会自动进入 P0；源码推断表（5.3）可用于预判下一层依赖。")
+        "仅探针暴露的缺口排在 run 缺口之后。当前 0.4.0 快照无 mismatch / unsupported；"
+        "若后续改动引入 mismatch，重跑后自动进入 P0；非差分限制与未覆盖项见 6.4。")
     add("")
-    add("### 6.4 后续验证命令")
+    add("### 6.4 0.4.0 剩余限制与非差分覆盖项（as-of；非本次差分失败）")
+    add("")
+    add("以下来自 0.4.0 的 README/CHANGELOG/ROADMAP 与本次审计范围核对，**不属于** `native-mismatch` 或 "
+        "`native-unsupported`（本轮二者均为 0）；列出以避免把“差分全 pass”误解为“无已知限制”。")
+    add("")
+    L.extend(md_table(["方面", "0.4.0 现状 / 剩余限制"], [[f"**{a}**", b] for a, b in KNOWN_LIMITS_120]))
+    add("")
+    add("### 6.5 后续验证命令")
     add("")
     add("```bash")
     add("# 全量审计（仅 unsupported 时退出 0；存在 mismatch/ref-fail 时退出 1）")

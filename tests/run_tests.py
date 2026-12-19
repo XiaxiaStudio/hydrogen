@@ -498,19 +498,22 @@ def test_native(res: Results) -> None:
         f"exit={p.returncode}\n{p.stdout}\n{p.stderr}\nelf={info}",
     )
 
-    # auto mode: unsupported program (threads/channels runtime) falls back to
-    # the C++ backend; native-only features such as structs are native now.
+    # auto mode: a program using a still-unsupported native feature (more than
+    # 8 integer parameters) falls back to the C++ backend.
     fb = outdir / "fallback.hy"
-    fb.write_text('fn main() {\n    let ch: Channel<Int> = channel()\n'
-                  '    let h = spawn(|| { ch.send(7) })\n'
-                  '    println("{}", ch.recv())\n    h.join()\n}\n')
+    fb.write_text(
+        'fn add9(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int {\n'
+        '    a + b + c + d + e + f + g + h + i\n'
+        '}\n'
+        'fn main() {\n    println("{}", add9(1, 2, 3, 4, 5, 6, 7, 8, 9))\n}\n'
+    )
     fb_bin = outdir / "auto_fallback"
     p = run_cmd([hy, "build", str(fb), "--backend=auto", "-o", str(fb_bin)])
     ok = p.returncode == 0 and fb_bin.exists()
     detail = p.stdout + p.stderr
     if ok:
         q = subprocess.run([str(fb_bin)], capture_output=True, text=True)
-        ok = q.returncode == 0 and q.stdout == "7\n"
+        ok = q.returncode == 0 and q.stdout == "45\n"
         detail += q.stdout + q.stderr
     res.check("native/auto_fallback", ok, detail)
 
@@ -523,11 +526,7 @@ def test_native(res: Results) -> None:
     )
 
 
-NATIVE_UNSUPPORTED_RUN = {
-    "ffi_demo",      # extern "C" requires dynamic linking to C libraries
-    "threads",       # spawn/channel runtime (not implemented natively yet)
-    "thread_panic",
-}
+NATIVE_UNSUPPORTED_RUN: set[str] = set()
 
 NATIVE_UNSUPPORTED_PROBES: set[str] = set()
 
@@ -590,6 +589,13 @@ def test_native_probes(res: Results) -> None:
     probe_dir = ROOT / "tests" / "native_probes"
     if not probe_dir.is_dir():
         return
+    # runtime_io_edges needs an executable text script without a shebang so
+    # execve() fails with ENOEXEC and the /bin/sh fallback is exercised.
+    io_cwd = ROOT / ".hydrogen" / "native_probe_io"
+    io_cwd.mkdir(parents=True, exist_ok=True)
+    noexec = io_cwd / "noexec_fixture"
+    noexec.write_text('echo noexec_fallback "$@"\n')
+    noexec.chmod(0o755)
     for hy_file in sorted(probe_dir.glob("*.hy")):
         if hy_file.stem in NATIVE_UNSUPPORTED_PROBES:
             continue
@@ -608,8 +614,9 @@ def test_native_probes(res: Results) -> None:
             if prog_args:
                 args += ["--"] + prog_args
         input_text = base.with_suffix(".in").read_text() if base.with_suffix(".in").exists() else None
+        cwd = str(io_cwd) if hy_file.stem == "runtime_io_edges" else None
         try:
-            p = run_cmd(args, input_text=input_text, timeout=60)
+            p = run_cmd(args, input_text=input_text, timeout=60, cwd=cwd)
         except subprocess.TimeoutExpired:
             res.check(name, False, "timed out")
             continue
@@ -627,6 +634,51 @@ def test_native_probes(res: Results) -> None:
                 ok = False
                 detail += f"stderr should contain {err_file.read_text().strip()!r}, got {p.stderr!r}\n"
         res.check(name, ok, detail)
+
+
+def test_native_test_mode(res: Results) -> None:
+    """`hydrogen test` must work with the self-written native backend: test
+    blocks run in worker threads so a failing assert/panic is reported per
+    test without killing the runner."""
+    hy = str(HYDROGEN)
+    core = TEST_BLOCK_DIR / "core.hy"
+    p = run_cmd([hy, "test", str(core), "--backend=native"], timeout=60)
+    ok = (
+        p.returncode == 0
+        and "test addition ... ok" in p.stdout
+        and "4 passed, 0 failed" in p.stdout
+        and "all test files passed" in p.stdout
+    )
+    res.check("native_test/test_blocks", ok, f"exit={p.returncode}\nstdout:\n{p.stdout}\nstderr:\n{p.stderr}")
+
+    p_dir = run_cmd([hy, "test", str(TEST_BLOCK_DIR), "--backend=native"], timeout=60)
+    ok_dir = (
+        p_dir.returncode == 0
+        and "no tests found" in p_dir.stdout
+        and "all test files passed" in p_dir.stdout
+    )
+    res.check(
+        "native_test/directory",
+        ok_dir,
+        f"exit={p_dir.returncode}\nstdout:\n{p_dir.stdout}\nstderr:\n{p_dir.stderr}",
+    )
+
+    fail_file = ROOT / ".hydrogen" / "native_test_fail.hy"
+    fail_file.parent.mkdir(parents=True, exist_ok=True)
+    fail_file.write_text('test "bad" {\n    assert(false)\n}\n\ntest "good" {\n    assert(true)\n}\n')
+    p_fail = run_cmd([hy, "test", str(fail_file), "--backend=native"], timeout=60)
+    ok_fail = (
+        p_fail.returncode != 0
+        and "test good ... ok" in p_fail.stdout
+        and "1 passed, 1 failed" in p_fail.stdout
+        and "test bad ... FAILED:" in p_fail.stderr
+        and "assertion failed" in p_fail.stderr
+    )
+    res.check(
+        "native_test/failure_capture",
+        ok_fail,
+        f"exit={p_fail.returncode}\nstdout:\n{p_fail.stdout}\nstderr:\n{p_fail.stderr}",
+    )
 
 
 def test_fmt(res: Results) -> None:
@@ -967,6 +1019,7 @@ def main() -> int:
     test_projects(res)
     test_native(res)
     test_native_run_parity(res)
+    test_native_test_mode(res)
     test_native_probes(res)
     test_fmt(res)
     test_http(res)

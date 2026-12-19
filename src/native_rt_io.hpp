@@ -86,18 +86,26 @@
 //     h_rt_read_file(x0=path String) -> x0=Result<String,String>
 //         openat(AT_FDCWD, path, O_RDONLY, 0), read(2) until EOF into a growing
 //         buffer, close(2).  On success Ok(content) (empty file -> Ok("")).
+//         A read on a directory (EISDIR) is treated as end of file, so
+//         read_file(<directory>) returns Ok("") -- matching libstdc++
+//         std::ifstream in runtime/h_runtime.hpp.
 //         Errors:
 //           open failure : Err("cannot open file: " + path)
 //           read failure : Err("failed to read file: " + path)
 //         (Same texts as runtime/h_runtime.hpp read_file.)
 //     h_rt_write_file(x0=path String, x1=content String) -> x0=Result<Unit,String>
-//         openat(AT_FDCWD, path, O_WRONLY|O_CREAT|O_TRUNC = 577, 0644 = 420),
+//         openat(AT_FDCWD, path, O_WRONLY|O_CREAT|O_TRUNC = 577, 0666 = 438),
 //         write(2) all bytes (looping on partial writes / EINTR), close(2).
 //         On success Ok(Unit) (tag 0, payload 0).
 //         Errors:
 //           open failure : Err("cannot open file for writing: " + path)
 //           write/close failure : Err("failed to write file: " + path)
-//         (Same texts as runtime/h_runtime.hpp write_file.)
+//         (Same texts as runtime/h_runtime.hpp write_file.  Creation mode
+//          0666 matches std::ofstream/fopen; the process umask applies.  The
+//          native backend reports write(2)/close(2) failures immediately,
+//          whereas the C++ ofstream is buffered and may miss a small write
+//          error that only surfaces at destruction, e.g. small writes to
+//          /dev/full.)
 //
 //   Time
 //     h_rt_now_ms() -> x0=Int
@@ -108,9 +116,12 @@
 //         ms <= 0 returns immediately.  Otherwise nanosleep({ms/1000,
 //         (ms%1000)*1e6}); EINTR (-4) restarts the sleep.  Returns 0.
 //     h_rt_clock() -> x0=Float bits
-//         Double-precision monotonic seconds (h_rt_monotonic_ms() / 1000.0).
-//         NOTE: this is monotonic time since boot, not since process start
-//         (the task explicitly allows returning monotonic seconds).
+//         Double-precision CLOCK_MONOTONIC seconds elapsed since the FIRST
+//         call to h_rt_clock (the first call captures the epoch lazily in
+//         global h_io_clock_start_ns and returns ~0.0).  This matches the
+//         C++ runtime's clock_seconds(), whose function-local static
+//         steady_clock epoch is initialised on first call.  The stored epoch
+//         is not reset, so all later calls measure from that first call.
 //
 //   Subprocesses
 //     h_rt_exec(x0=cmd String, x1=args Array<String>) -> x0=Result<String,String>
@@ -119,18 +130,20 @@
 //         environment (see above).  If `cmd` contains '/', it is executed
 //         directly; otherwise every `PATH` component (default "/bin:/usr/bin"
 //         when PATH is unset; an empty component means ".") is tried in order
-//         with execve(2), like execvp.  If nothing can be executed the child
-//         exits with status 127.
+//         with execve(2), like execvp.  If execve fails with ENOEXEC (e.g. an
+//         executable script without a "#!" line), the child retries with
+//         ["/bin/sh", candidate, args..., NULL], matching glibc execvp; if
+//         nothing can be executed the child exits with status 127.
 //         The parent reads the pipe to EOF, closes it, reaps the child with
 //         wait4(2) (retrying EINTR), and reports:
 //           exited with code 0 : Ok(stdout bytes)
 //           exited with code N : Err("command failed with exit code N")
 //           killed by signal S : Err("command failed with signal S")
-//           wait4 failure      : Err("wait failed: errno E")
-//           pipe2 failure      : Err("pipe failed: errno E")
-//           clone failure      : Err("fork failed: errno E")
-//         (The first three match runtime/h_runtime.hpp exec_capture; the
-//          errno variants replace strerror(errno) with the numeric errno.)
+//           pipe2 failure      : Err("pipe: <strerror(errno)>")
+//           clone failure      : Err("fork: <strerror(errno)>")
+//         (These match runtime/h_runtime.hpp exec_capture, including its
+//          strerror(errno) texts.  A wait4 failure other than EINTR leaves
+//          status == 0 like the reference, which then reports Ok(output).)
 //         Uses: pipe2(59), clone(220, SIGCHLD), dup3(24), close(57), read(63),
 //         wait4(260), execve(221), exit_group(94).
 //
@@ -150,6 +163,10 @@
 //     h_rt_io_build_candidates(x0=cmd C string, x1=cmdLen) -> x0=NULL-terminated
 //         char* array of execve candidate paths (PATH search when no '/')
 //     h_rt_io_clock_ms(x0=clockid) -> x0=ms
+//     h_rt_io_clock_ns(x0=clockid) -> x0=ns (used by h_rt_clock)
+//     h_rt_io_errno_str(x0=positive errno) -> x0=H String (glibc strerror
+//         text for the errnos pipe2/clone commonly return; unknown errnos
+//         become "Unknown error <N>" like glibc strerror)
 //
 // Globals (data labels) defined by this module:
 //     h_io_envp        8-byte cached envp pointer (0 = not yet derived)
@@ -163,21 +180,29 @@
 //     "command failed with exit code " + N
 //     "command failed with signal " + S
 //     "command failed"
-//     "pipe failed: errno " + E
-//     "fork failed: errno " + E
-//     "wait failed: errno " + E
+//     "pipe: " + strerror(E)
+//     "fork: " + strerror(E)
+//     "Unknown error " + N          (h_rt_io_errno_str fallback)
 //
 // Limitations:
-//   * execve does not implement the ENOEXEC "/bin/sh script" fallback of
-//     glibc execvp; a non-ELF, non-shebang file fails and the child exits 127.
 //   * EACCES vs ENOENT is not distinguished after all candidates fail: the
-//     child always exits 127.
+//     child always exits 127 (same observable result as the C++ reference).
+//   * h_rt_clock() captures its epoch in a plain global without locking; two
+//     threads racing on the very first call can observe slightly different
+//     zero points (each still monotonic).  Programs are expected to call
+//     clock() from the main thread first.
+//   * h_rt_write_file reports write(2)/close(2) errors immediately, whereas
+//     the C++ ofstream buffers and can ignore a small write error that only
+//     surfaces at destruction (e.g. a small write to /dev/full returns Ok in
+//     the reference but Err here).  Small successful writes are identical.
 //   * PATH components are taken literally (no tilde/quote expansion).
 //   * h_rt_env compares raw bytes; names/values are not decoded as UTF-8.
-//   * read_file on a directory opens successfully on Linux, then read(2)
-//     fails with EISDIR, so it returns Err("failed to read file: " + path).
-//     The C++ reference (libstdc++ std::ifstream) happens to return Ok("")
-//     for directories; other open/read failures match the reference texts.
+//   * A read error other than EISDIR on a file returns Err("failed to read
+//     file: " + path); libstdc++ may report some such errors as a short/empty
+//     successful read depending on stream state.
+//   * h_rt_io_errno_str covers the common errnos (1, 2, 9, 11, 12, 13, 22,
+//     23, 24, 38); other errnos use "Unknown error <N>" (glibc prints the
+//     same for unknown values, but a few rare errnos have specific texts).
 //   * read_file/write_file use a plain blocking loop; no O_CLOEXEC is set
 //     (fds are closed before returning, and between clone and execve the
 //     child inherits any other open parent descriptors, as with fork).

@@ -302,6 +302,10 @@ struct Expected {
             raw(err);
         }
     }
+    void strVal(const std::string& s) {
+        tagged(2, s.size());
+        raw(s);
+    }
     void doubleBits(uint64_t bits) { tagged(5, bits); }
 };
 
@@ -414,8 +418,8 @@ struct Driver {
     //   1: now_ms
     //   2: monotonic_ms before sleep_ms(120)
     //   3: monotonic_ms after  sleep_ms(120)
-    //   4: clock() bits (monotonic seconds) before sleep_ms(60)
-    //   5: clock() bits after sleep_ms(60)
+    //   4: clock() bits before sleep_ms(60) (first call -> ~0.0)
+    //   5: clock() bits after sleep_ms(60) (~0.06)
     //   6: monotonic_ms before sleep_ms(-5)
     //   7: monotonic_ms after  sleep_ms(-5)
     //   8: monotonic_ms before sleep_ms(0)
@@ -503,6 +507,8 @@ BuiltElf buildMainElf(const std::string& tmpDir, const std::string& envPath, con
     emitNativeStart(d.a);
 
     const std::string toolPath = tmpDir + "/bin/mytool";
+    const std::string plainTool = tmpDir + "/bin/plain";
+    const std::string plainExit = tmpDir + "/bin/plainexit";
     const std::string fRound = tmpDir + "/roundtrip.txt";
     const std::string fEmpty = tmpDir + "/empty.txt";
     const std::string fLong = tmpDir + "/long.txt";
@@ -590,7 +596,9 @@ BuiltElf buildMainElf(const std::string& tmpDir, const std::string& envPath, con
 
     // Error cases.
     d.readFile(fMissing, false, "cannot open file: " + fMissing);
-    d.readFile(fDir, false, "failed to read file: " + fDir);  // open ok, read EISDIR
+    // A directory reads as Ok("") (read(2) returns EISDIR; libstdc++ ifstream
+    // also reports an empty successful read), see runtime/h_runtime.hpp.
+    d.readFile(fDir, true, "");
     d.writeFile(fBadDir, "x", false, "cannot open file for writing: " + fBadDir);
     d.writeFile(fDir, "x", false, "cannot open file for writing: " + fDir);
     d.readFile("", false, "cannot open file: ");
@@ -609,6 +617,11 @@ BuiltElf buildMainElf(const std::string& tmpDir, const std::string& envPath, con
     d.execCheck("printf", {"%s", "abc"}, true, "abc");  // PATH search, no trailing newline
     d.execCheck("mytool", {"alpha", "beta gamma"}, true, "mytool:alpha:beta gamma\n");  // custom PATH dir
     d.execCheck(toolPath, {"direct", "x"}, true, "mytool:direct:x\n");  // contains '/': direct execve
+    // ENOEXEC shell fallback (glibc execvp): scripts without a "#!" line run
+    // through /bin/sh with the script path as $0 and args as $1...
+    d.execCheck(plainTool, {"direct"}, true, "plain:direct\n");  // contains '/'
+    d.execCheck("plain", {"viapath"}, true, "plain:viapath\n");  // PATH search
+    d.execCheck(plainExit, {}, false, "command failed with exit code 3");
     d.execCheck("/bin/true", {}, true, "");
     d.execCheck("/bin/false", {}, false, "command failed with exit code 1");
     d.execCheck("/bin/sh", {"-c", "exit 42"}, false, "command failed with exit code 42");
@@ -623,6 +636,28 @@ BuiltElf buildMainElf(const std::string& tmpDir, const std::string& envPath, con
                 std::string(102400, '\0'));
     // Repeated invocations: checks pipe/fd cleanup and state across calls.
     for (int i = 0; i < 5; ++i) d.execCheck("echo", {"loop"}, true, "loop\n");
+
+    // ---------------- errno -> strerror texts (h_rt_io_errno_str) ----------
+    {
+        struct ErrCase {
+            uint64_t code;
+            const char* text;
+        };
+        const ErrCase errs[] = {
+            {1, "Operation not permitted"},   {2, "No such file or directory"},
+            {9, "Bad file descriptor"},       {11, "Resource temporarily unavailable"},
+            {12, "Cannot allocate memory"},   {13, "Permission denied"},
+            {22, "Invalid argument"},         {23, "Too many open files in system"},
+            {24, "Too many open files"},      {38, "Function not implemented"},
+            {9999, "Unknown error 9999"},
+        };
+        for (const auto& e : errs) {
+            d.a.movImm(X0, e.code);
+            d.a.bl("h_rt_io_errno_str");
+            d.a.bl("t_emit_str");
+            d.expected.strVal(e.text);
+        }
+    }
 
     // ---------------- time / sleep / clock (dynamic suffix) ----------------
     d.emitTimeTests();
@@ -939,19 +974,25 @@ bool checkTimeSuffix(const std::string& suffix, uint64_t hostT0, uint64_t hostT1
         return fail("sleep_ms(120) took " + std::to_string(sleep120) + "ms (expected ~120ms)");
     }
 
-    // h_rt_clock(): monotonic seconds as IEEE-754 double.
+    // h_rt_clock(): seconds since the first h_rt_clock() call, matching the
+    // C++ reference clock_seconds() (first call returns ~0, later calls
+    // measure monotonic elapsed time from that call).
     if (!std::isfinite(clockBefore) || !std::isfinite(clockAfter)) return fail("clock() returned non-finite");
-    if (clockBefore <= 0.0 || clockAfter < clockBefore) {
-        return fail("clock() not positive/monotonic: before=" + std::to_string(clockBefore) +
+    if (clockBefore < 0.0 || clockAfter < clockBefore) {
+        return fail("clock() not non-negative/monotonic: before=" + std::to_string(clockBefore) +
                     " after=" + std::to_string(clockAfter));
+    }
+    if (clockBefore > 0.5) {
+        return fail("clock() first call = " + std::to_string(clockBefore) +
+                    "s (expected ~0: epoch must start at first call, not boot)");
     }
     const double clockDelta = clockAfter - clockBefore;
     if (clockDelta < 0.045 || clockDelta > 5.0) {
         return fail("clock() delta over sleep_ms(60) = " + std::to_string(clockDelta) + "s (expected ~0.06s)");
     }
-    if (std::fabs(clockBefore - static_cast<double>(monoAfter) / 1000.0) > 2.0) {
-        return fail("clock()=" + std::to_string(clockBefore) + " disagrees with monotonic_ms/1000=" +
-                    std::to_string(static_cast<double>(monoAfter) / 1000.0));
+    if (clockAfter > 1.0) {
+        return fail("clock() after 60ms sleep = " + std::to_string(clockAfter) +
+                    "s (expected < 1s: epoch must be the first call)");
     }
 
     // sleep_ms with non-positive arguments must return immediately.
@@ -981,7 +1022,11 @@ int main() {
     // ---- prepare temp dir, script and permission-test files ----
     bool prepOk = (mkdir(tmpDir.c_str(), 0755) == 0) && (mkdir((tmpDir + "/bin").c_str(), 0755) == 0) &&
                   (mkdir((tmpDir + "/adir").c_str(), 0755) == 0) &&
-                  writeFileHost(toolPath, kScriptContent) && (chmod(toolPath.c_str(), 0755) == 0);
+                  writeFileHost(toolPath, kScriptContent) && (chmod(toolPath.c_str(), 0755) == 0) &&
+                  writeFileHost(tmpDir + "/bin/plain", "printf 'plain:%s\\n' \"$1\"\n") &&
+                  (chmod((tmpDir + "/bin/plain").c_str(), 0755) == 0) &&
+                  writeFileHost(tmpDir + "/bin/plainexit", "echo bye\nexit 3\n") &&
+                  (chmod((tmpDir + "/bin/plainexit").c_str(), 0755) == 0);
     if (prepOk && unprivileged) {
         const std::string ro = tmpDir + "/readonly.txt";
         const std::string nr = tmpDir + "/noread.txt";
@@ -1045,6 +1090,24 @@ int main() {
                     ++failures;
                 }
             }
+        }
+    }
+
+    // write_file creation mode: 0666 & ~umask (matches std::ofstream/fopen).
+    {
+        const std::string modePath = tmpDir + "/mode.txt";
+        struct stat st {};
+        mode_t mask = umask(0);
+        umask(mask);
+        const mode_t want = static_cast<mode_t>(0666 & ~mask);
+        if (stat(modePath.c_str(), &st) != 0) {
+            std::fprintf(stderr, "FAIL [file mode]: stat %s failed: %s\n", modePath.c_str(),
+                         std::strerror(errno));
+            ++failures;
+        } else if ((st.st_mode & 0777) != want) {
+            std::fprintf(stderr, "FAIL [file mode]: got %04o expected %04o (umask %04o)\n",
+                         st.st_mode & 0777, want, mask);
+            ++failures;
         }
     }
 

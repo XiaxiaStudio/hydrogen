@@ -80,6 +80,8 @@ struct JsonData {
     std::string litTrue;   // "true"
     std::string litFalse;  // "false"
     std::string dotZero;   // ".0"
+    std::string zeroFloat;     // "0.0"
+    std::string negZeroFloat;  // "-0.0"
 };
 
 JsonData emitData(Asm& a) {
@@ -116,6 +118,8 @@ JsonData emitData(Asm& a) {
     d.litTrue = a.addString("true");
     d.litFalse = a.addString("false");
     d.dotZero = a.addString(".0");
+    d.zeroFloat = a.addString("0.0");
+    d.negZeroFloat = a.addString("-0.0");
     return d;
 }
 
@@ -830,7 +834,7 @@ void emitParseNumber(Asm& a, const JsonData& d) {
     a.b(retNode);
     a.bind(tryFloat);
     a.mov(X0, X25);
-    a.bl("h_rt_str_parse_float");
+    a.bl("h_rt_str_parse_float_json");
     a.mov(X26, X0);
     a.ldr(X9, X26, 0);
     a.cbnz(X9, failRange);
@@ -1276,53 +1280,981 @@ void emitParse(Asm& a, const JsonData& d) {
 // ---------------------------------------------------------------------------
 
 // h_rt_json__format_double(x0 = double bits) -> x0 = String
-// Non-finite -> "null"; otherwise h_rt_float_to_str(bits), appending ".0"
-// when the result has none of '.', 'e', 'E'.
+//
+// Shortest round-trip formatting matching libstdc++ std::to_chars(double)
+// (chars_format::general) followed by the JSON rule "append .0 when the
+// result contains none of '.', 'e', 'E'".
+//
+// Non-finite -> "null"; +/-0 -> "0.0" / "-0.0".
+//
+// Algorithm (all exact integer arithmetic, no libm):
+//   1. Decompose |v| = m * 2^e (subnormals use e = -1074) and build the exact
+//      decimal integer M with |v| = M * 10^-f (M = m << e or M = m * 5^-e),
+//      exactly as h_rt_float_to_str does.  M's decimal digits d[0..D-1]
+//      (most significant first) have decimal exponent k = D - 1 - f.
+//   2. Find the smallest precision p in [1, 17] whose correctly rounded
+//      (round-half-even) p-digit decimal round-trips to the same bits:
+//      p is monotone (a p+1-digit rounding is never farther from |v| than the
+//      p-digit one), so binary search with ~5 tests.  Each test builds the
+//      candidate "<p digits>e<exp>" as a stack H String and calls
+//      h_rt_str_parse_float_core (exact for <= 17 digits, including
+//      subnormals), comparing the returned bits to |v|.
+//   3. Also test the floor (truncated) and ceil (floor + 1) candidates at
+//      p-1: a nearest rounding can fall outside the asymmetric rounding
+//      interval of a double at a power-of-two boundary while an adjacent
+//      p-1-digit decimal does not; if either round-trips, p decreases by 1.
+//   4. Format like libstdc++: scientific if strictly shorter than fixed
+//      (ties choose fixed); exponent is "e+NN"/"e-NN" with at least two
+//      digits.  In fixed notation when all shortest digits lie in the integer
+//      part (k >= 0, pd <= k+1), libstdc++ prints the exact integer digits of
+//      the double (d[0..k]) rather than the shortest digits padded with
+//      zeros, so this module does the same.
+//
+// The exact-digit machinery is a copy of the method used by
+// h_rt_float_to_str (96 32-bit limbs in 8-byte slots, base-10^9 chunks).
 void emitFormatDouble(Asm& a, const JsonData& d) {
+    constexpr int LIMBS_OFF = 0;
+    constexpr int CHUNKS_OFF = 768;
+    constexpr int DIGITS_OFF = 1536;  // 768 bytes, one decimal digit per byte
+    constexpr int CAND_OFF = 2304;    // candidate H String: len at +0, bytes +8
+    constexpr int OUT_OFF = 2360;     // output bytes (<= ~312)
+    constexpr int ABS_OFF = 2704;
+    constexpr int TMP1_OFF = 2712;
+    constexpr int TRYKK_OFF = 2720;
+    constexpr int BESTP_OFF = 2728;
+    constexpr int BESTK_OFF = 2736;
+    constexpr int CURD_OFF = 2744;    // 24 bytes: current rounded digits
+    constexpr int BESTD_OFF = 2768;   // 24 bytes: best digits
+    constexpr int RET1_OFF = 2792;    // saved x30 for fmt_try
+    constexpr int RET2_OFF = 2800;    // saved x30 for fmt_test
+    constexpr int FRAME = 2816;
+    constexpr int SLOTS = 96;
+
+    // ---- subroutines used only by h_rt_json__format_double ----------------
+    // They assume SP is the caller's frame (called with bl/ret) and preserve
+    // x19-x28 (only x0-x18 are scratch).
+
+    // h_rt_json__fmt_round(x0 = p) -> x0 = kk; CURD[0..p-1] = p-digit
+    // round-half-even rounding of the exact digits d[0..D-1] (zero padded if
+    // p > D).  kk = k, or k+1 when rounding carries (999..9 -> 1000..0).
+    {
+        a.bind("h_rt_json__fmt_round");
+        a.mov(X9, X0);  // p
+        a.cmp(X9, X23);
+        a.csel(X11, X9, X23, LT);  // min(p, D)
+        a.movz(X10, 0);
+        std::string cp = a.newLabel("jfr_cp");
+        std::string cpDone = a.newLabel("jfr_cpdone");
+        a.bind(cp);
+        a.cmp(X10, X11);
+        a.bcond(GE, cpDone);
+        a.add(X12, X28, X10);
+        a.ldrb(X13, X12, 0);
+        a.addi(X14, SP, CURD_OFF);
+        a.add(X14, X14, X10);
+        a.strb(X13, X14, 0);
+        a.addi(X10, X10, 1);
+        a.b(cp);
+        a.bind(cpDone);
+        std::string pad = a.newLabel("jfr_pad");
+        std::string padDone = a.newLabel("jfr_paddone");
+        a.bind(pad);
+        a.cmp(X10, X9);
+        a.bcond(GE, padDone);
+        a.addi(X14, SP, CURD_OFF);
+        a.add(X14, X14, X10);
+        a.strb(XZR, X14, 0);
+        a.addi(X10, X10, 1);
+        a.b(pad);
+        a.bind(padDone);
+        a.mov(X15, X22);  // kk = k
+        std::string ret = a.newLabel("jfr_ret");
+        a.cmp(X9, X23);
+        a.bcond(GE, ret);  // p >= D: exact, no rounding
+        a.add(X12, X28, X9);
+        a.ldrb(X13, X12, 0);  // nxt = d[p]
+        std::string haveUp = a.newLabel("jfr_haveup");
+        std::string noUp = a.newLabel("jfr_noup");
+        std::string incStart = a.newLabel("jfr_incstart");
+        a.cmpi(X13, 5);
+        a.bcond(GT, haveUp);
+        a.bcond(LT, noUp);
+        a.addi(X10, X9, 1);
+        std::string rest = a.newLabel("jfr_rest");
+        std::string restDone = a.newLabel("jfr_restdone");
+        a.bind(rest);
+        a.cmp(X10, X23);
+        a.bcond(GE, restDone);
+        a.add(X12, X28, X10);
+        a.ldrb(X13, X12, 0);
+        a.cbnz(X13, haveUp);
+        a.addi(X10, X10, 1);
+        a.b(rest);
+        a.bind(restDone);
+        // exact tie: round half to even (last kept digit odd -> up)
+        a.subi(X10, X9, 1);
+        a.addi(X14, SP, CURD_OFF);
+        a.add(X14, X14, X10);
+        a.ldrb(X12, X14, 0);
+        a.movz(X13, 1);
+        a.and_(X12, X12, X13);
+        a.cbnz(X12, haveUp);
+        a.b(noUp);
+        a.bind(haveUp);
+        a.movz(X16, 1);
+        a.b(incStart);
+        a.bind(noUp);
+        a.movz(X16, 0);
+        a.bind(incStart);
+        std::string incSkip = a.newLabel("jfr_incskip");
+        a.cbz(X16, incSkip);
+        a.subi(X10, X9, 1);
+        std::string carryLoop = a.newLabel("jfr_carry");
+        std::string carryInc = a.newLabel("jfr_carryinc");
+        std::string allNine = a.newLabel("jfr_allnine");
+        std::string carryDone = a.newLabel("jfr_carrydone");
+        a.bind(carryLoop);
+        a.addi(X14, SP, CURD_OFF);
+        a.add(X14, X14, X10);
+        a.ldrb(X12, X14, 0);
+        a.cmpi(X12, 9);
+        a.bcond(NE, carryInc);
+        a.strb(XZR, X14, 0);
+        a.cbz(X10, allNine);
+        a.subi(X10, X10, 1);
+        a.b(carryLoop);
+        a.bind(carryInc);
+        a.addi(X12, X12, 1);
+        a.strb(X12, X14, 0);
+        a.b(carryDone);
+        a.bind(allNine);
+        a.addi(X12, SP, CURD_OFF);
+        a.movz(X13, 1);
+        a.strb(X13, X12, 0);
+        a.movz(X10, 1);
+        std::string zloop = a.newLabel("jfr_zl");
+        std::string zdone = a.newLabel("jfr_zldone");
+        a.bind(zloop);
+        a.cmp(X10, X9);
+        a.bcond(GE, zdone);
+        a.addi(X14, SP, CURD_OFF);
+        a.add(X14, X14, X10);
+        a.strb(XZR, X14, 0);
+        a.addi(X10, X10, 1);
+        a.b(zloop);
+        a.bind(zdone);
+        a.addi(X15, X15, 1);  // kk++
+        a.b(carryDone);
+        a.bind(incSkip);
+        a.bind(carryDone);
+        a.bind(ret);
+        a.mov(X0, X15);
+        a.ret();
+    }
+
+    // h_rt_json__fmt_test(x0 = p, x1 = kk) -> x0 = 1 if the p-digit decimal
+    // in CURD with exponent kk round-trips to |v| (ABS_OFF), else 0.
+    // Stores kk in TRYKK_OFF and clobbers the stack candidate buffer.
+    {
+        a.bind("h_rt_json__fmt_test");
+        a.str(X30, SP, RET2_OFF);
+        a.str(X1, SP, TRYKK_OFF);
+        a.subi(X10, X0, 1);
+        a.sub(X9, X1, X10);  // E = kk - (p - 1)
+        a.addi(X11, SP, CAND_OFF + 8);
+        a.movz(X12, 0);
+        std::string cp = a.newLabel("jft_cp");
+        std::string cpDone = a.newLabel("jft_cpdone");
+        a.bind(cp);
+        a.cmp(X12, X0);
+        a.bcond(GE, cpDone);
+        a.addi(X14, SP, CURD_OFF);
+        a.add(X14, X14, X12);
+        a.ldrb(X13, X14, 0);
+        a.addi(X13, X13, 48);  // digit value -> ASCII
+        a.add(X15, X11, X12);
+        a.strb(X13, X15, 0);
+        a.addi(X12, X12, 1);
+        a.b(cp);
+        a.bind(cpDone);
+        a.add(X11, X11, X12);  // cursor
+        a.movz(X13, 101);  // 'e'
+        a.strb(X13, X11, 0);
+        a.addi(X11, X11, 1);
+        std::string epos = a.newLabel("jft_epos");
+        a.cmpi(X9, 0);
+        a.bcond(GE, epos);
+        a.movz(X13, 45);  // '-'
+        a.strb(X13, X11, 0);
+        a.addi(X11, X11, 1);
+        a.neg(X9, X9);
+        a.bind(epos);
+        std::string under100 = a.newLabel("jft_u100");
+        a.movImm(X12, 100);
+        a.cmp(X9, X12);
+        a.bcond(LT, under100);
+        a.udiv(X13, X9, X12);
+        a.mul(X14, X13, X12);
+        a.sub(X9, X9, X14);
+        a.addi(X13, X13, 48);
+        a.strb(X13, X11, 0);
+        a.addi(X11, X11, 1);
+        a.bind(under100);
+        a.movz(X12, 10);
+        a.udiv(X13, X9, X12);
+        a.mul(X14, X13, X12);
+        a.sub(X9, X9, X14);
+        a.addi(X13, X13, 48);
+        a.strb(X13, X11, 0);
+        a.addi(X11, X11, 1);
+        a.addi(X9, X9, 48);
+        a.strb(X9, X11, 0);
+        a.addi(X11, X11, 1);
+        // store length header and call the exact parser core
+        a.addi(X12, SP, CAND_OFF + 8);
+        a.sub(X13, X11, X12);
+        a.str(X13, SP, CAND_OFF);
+        a.mov(X0, X12);
+        a.bl("h_rt_str_parse_float_core");
+        std::string chk = a.newLabel("jft_chk");
+        std::string no = a.newLabel("jft_no");
+        std::string exitLbl = a.newLabel("jft_exit");
+        a.cmpi(X0, 0);
+        a.bcond(EQ, chk);
+        a.cmpi(X0, 2);
+        a.bcond(NE, no);
+        a.bind(chk);
+        a.ldr(X9, SP, ABS_OFF);
+        a.cmp(X1, X9);
+        a.bcond(NE, no);
+        a.movz(X0, 1);
+        a.b(exitLbl);
+        a.bind(no);
+        a.movz(X0, 0);
+        a.bind(exitLbl);
+        a.ldr(X30, SP, RET2_OFF);
+        a.ret();
+    }
+
+    // h_rt_json__fmt_try(x0 = p) -> x0 = 1/0; leaves CURD and TRYKK_OFF.
+    {
+        a.bind("h_rt_json__fmt_try");
+        a.str(X30, SP, RET1_OFF);
+        a.str(X0, SP, TMP1_OFF);
+        a.bl("h_rt_json__fmt_round");
+        a.mov(X1, X0);
+        a.ldr(X0, SP, TMP1_OFF);
+        a.bl("h_rt_json__fmt_test");
+        a.ldr(X30, SP, RET1_OFF);
+        a.ret();
+    }
+
+    // h_rt_json__fmt_trunc(x0 = p) -> x0 = k; CURD = first p digits (zero
+    // padded), no rounding.
+    {
+        a.bind("h_rt_json__fmt_trunc");
+        a.mov(X9, X0);
+        a.cmp(X9, X23);
+        a.csel(X11, X9, X23, LT);
+        a.movz(X10, 0);
+        std::string cp = a.newLabel("jfu_cp");
+        std::string cpDone = a.newLabel("jfu_cpdone");
+        a.bind(cp);
+        a.cmp(X10, X11);
+        a.bcond(GE, cpDone);
+        a.add(X12, X28, X10);
+        a.ldrb(X13, X12, 0);
+        a.addi(X14, SP, CURD_OFF);
+        a.add(X14, X14, X10);
+        a.strb(X13, X14, 0);
+        a.addi(X10, X10, 1);
+        a.b(cp);
+        a.bind(cpDone);
+        std::string pad = a.newLabel("jfu_pad");
+        std::string padDone = a.newLabel("jfu_paddone");
+        a.bind(pad);
+        a.cmp(X10, X9);
+        a.bcond(GE, padDone);
+        a.addi(X14, SP, CURD_OFF);
+        a.add(X14, X14, X10);
+        a.strb(XZR, X14, 0);
+        a.addi(X10, X10, 1);
+        a.b(pad);
+        a.bind(padDone);
+        a.mov(X0, X22);
+        a.ret();
+    }
+
+    // h_rt_json__fmt_inc(x0 = p, x1 = kk) -> x0 = new kk; CURD[0..p-1] += 1
+    // as a p-digit decimal (all 9s -> 100..0 and kk++).
+    {
+        a.bind("h_rt_json__fmt_inc");
+        a.mov(X9, X0);
+        a.mov(X10, X1);
+        a.subi(X11, X9, 1);
+        std::string loop = a.newLabel("jfi_loop");
+        std::string inc = a.newLabel("jfi_inc");
+        std::string all9 = a.newLabel("jfi_all9");
+        std::string done = a.newLabel("jfi_done");
+        a.bind(loop);
+        a.addi(X12, SP, CURD_OFF);
+        a.add(X12, X12, X11);
+        a.ldrb(X13, X12, 0);
+        a.cmpi(X13, 9);
+        a.bcond(NE, inc);
+        a.strb(XZR, X12, 0);
+        a.cbz(X11, all9);
+        a.subi(X11, X11, 1);
+        a.b(loop);
+        a.bind(inc);
+        a.addi(X13, X13, 1);
+        a.strb(X13, X12, 0);
+        a.b(done);
+        a.bind(all9);
+        a.addi(X12, SP, CURD_OFF);
+        a.movz(X13, 1);
+        a.strb(X13, X12, 0);
+        a.movz(X11, 1);
+        std::string zl = a.newLabel("jfi_zl");
+        std::string zld = a.newLabel("jfi_zld");
+        a.bind(zl);
+        a.cmp(X11, X9);
+        a.bcond(GE, zld);
+        a.addi(X12, SP, CURD_OFF);
+        a.add(X12, X12, X11);
+        a.strb(XZR, X12, 0);
+        a.addi(X11, X11, 1);
+        a.b(zl);
+        a.bind(zld);
+        a.addi(X10, X10, 1);
+        a.bind(done);
+        a.mov(X0, X10);
+        a.ret();
+    }
+
+    // ---- h_rt_json__format_double ----------------------------------------
     a.bind("h_rt_json__format_double");
-    saveRegs(a, {X19, X20, X21});
-    a.mov(X19, X0);
+    saveRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28});
+    a.subi(SP, SP, FRAME);
+
+    std::string retLabel = a.newLabel("jfd_ret");
+    // Non-finite -> "null".
     a.movImm(X9, 0x7FF0000000000000ULL);
-    a.and_(X10, X19, X9);
+    a.and_(X10, X0, X9);
     a.cmp(X10, X9);
-    const std::string finite = a.newLabel("jfd_finite");
-    const std::string hasDot = a.newLabel("jfd_hasdot");
-    const std::string append = a.newLabel("jfd_append");
-    const std::string scan = a.newLabel("jfd_scan");
+    std::string finite = a.newLabel("jfd_finite");
     a.bcond(NE, finite);
     a.movAbs(X0, d.litNull);
     a.addi(X0, X0, 8);
-    restoreRegs(a, {X19, X20, X21});
-    a.ret();
+    a.b(retLabel);
     a.bind(finite);
-    a.mov(X0, X19);
-    a.bl("h_rt_float_to_str");
-    a.mov(X20, X0);
-    a.ldur(X21, X20, -8);  // len
-    a.movz(X9, 0);         // i
-    a.bind(scan);
-    a.cmp(X9, X21);
-    a.bcond(GE, append);
-    a.add(X10, X20, X9);
+    // Zero -> "0.0" / "-0.0".
+    a.movImm(X9, 0x7FFFFFFFFFFFFFFFULL);
+    a.and_(X10, X0, X9);
+    std::string nonzero = a.newLabel("jfd_nonzero");
+    a.cbnz(X10, nonzero);
+    a.movz(X9, 63);
+    a.lsrv(X10, X0, X9);
+    std::string zpos = a.newLabel("jfd_zpos");
+    a.cbz(X10, zpos);
+    a.movAbs(X0, d.negZeroFloat);
+    a.addi(X0, X0, 8);
+    a.b(retLabel);
+    a.bind(zpos);
+    a.movAbs(X0, d.zeroFloat);
+    a.addi(X0, X0, 8);
+    a.b(retLabel);
+    a.bind(nonzero);
+    a.str(X10, SP, ABS_OFF);  // |v| bits
+
+    a.addi(X26, SP, LIMBS_OFF);
+    a.addi(X27, SP, CHUNKS_OFF);
+    a.addi(X28, SP, DIGITS_OFF);
+
+    // ---- unpack: X19 = sign (0/1), m in X11, f in X20, shift in X13 ----
+    a.movz(X16, 63);
+    a.lsrv(X19, X0, X16);  // sign
+    a.movz(X16, 52);
+    a.lsrv(X9, X10, X16);  // expField
+    a.movImm(X17, 0x000FFFFFFFFFFFFFULL);
+    a.and_(X10, X10, X17);  // frac
+    std::string subnormal = a.newLabel("jfd_subnormal");
+    std::string unpacked = a.newLabel("jfd_unpacked");
+    std::string negE = a.newLabel("jfd_nege");
+    a.cbz(X9, subnormal);
+    a.movImm(X17, 1ULL << 52);
+    a.orr(X11, X10, X17);  // m = frac | 2^52
+    a.movImm(X17, 1075);
+    a.sub(X12, X9, X17);  // e = expField - 1075
+    a.cmpi(X12, 0);
+    a.bcond(LT, negE);
+    a.movz(X20, 0);  // f = 0
+    a.mov(X13, X12);  // shift = e
+    a.b(unpacked);
+    a.bind(negE);
+    a.neg(X20, X12);
+    a.movz(X13, 0);
+    a.b(unpacked);
+    a.bind(subnormal);
+    a.mov(X11, X10);
+    a.movImm(X20, 1074);
+    a.movz(X13, 0);
+    a.bind(unpacked);
+
+    // ---- M = m * 2^e (e >= 0) or m * 5^f (e < 0), 96 32-bit limbs ----
+    a.movImm(X17, 0xFFFFFFFFULL);
+    a.and_(X9, X11, X17);
+    a.str(X9, X26, 0);
+    a.movz(X16, 32);
+    a.lsrv(X9, X11, X16);
+    a.str(X9, X26, 8);
+    a.movz(X9, 0);
+    for (int i = 2; i < SLOTS; ++i) a.str(X9, X26, static_cast<uint32_t>(i * 8));
+
+    auto emitMulSmall = [&]() {
+        const std::string loop = a.newLabel("jfd_ms");
+        a.movz(X9, 0);
+        a.movz(X10, 0);
+        a.bind(loop);
+        a.ldrReg(X11, X26, X10);
+        a.mul(X11, X11, X15);
+        a.add(X11, X11, X9);
+        a.and_(X12, X11, X17);
+        a.strReg(X12, X26, X10);
+        a.lsrv(X9, X11, X16);
+        a.addi(X10, X10, 1);
+        a.cmpi(X10, SLOTS);
+        a.bcond(LT, loop);
+    };
+
+    std::string shiftChk = a.newLabel("jfd_shiftchk");
+    std::string m13 = a.newLabel("jfd_m13");
+    std::string m1 = a.newLabel("jfd_m1");
+    std::string mulDone = a.newLabel("jfd_muldone");
+    std::string extract = a.newLabel("jfd_extract");
+    a.cbz(X20, shiftChk);
+    a.mov(X14, X20);
+    a.movImm(X15, 1220703125ULL);
+    a.movz(X16, 32);
+    a.movImm(X17, 0xFFFFFFFFULL);
+    a.bind(m13);
+    a.cmpi(X14, 13);
+    a.bcond(LT, m1);
+    emitMulSmall();
+    a.subi(X14, X14, 13);
+    a.b(m13);
+    a.bind(m1);
+    a.cbz(X14, mulDone);
+    a.movz(X15, 5);
+    emitMulSmall();
+    a.subi(X14, X14, 1);
+    a.b(m1);
+    a.bind(mulDone);
+    a.b(extract);
+
+    a.bind(shiftChk);
+    a.cbz(X13, extract);
+    a.movz(X16, 5);
+    a.lsrv(X14, X13, X16);
+    a.movImm(X17, 31);
+    a.and_(X15, X13, X17);
+    a.movImm(X17, 0xFFFFFFFFULL);
+    a.movz(X9, SLOTS - 1);
+    std::string shiftLoop = a.newLabel("jfd_shiftloop");
+    std::string noSrc = a.newLabel("jfd_nosrc");
+    std::string storeV = a.newLabel("jfd_storev");
+    a.bind(shiftLoop);
+    a.sub(X10, X9, X14);
+    a.cmpi(X10, 0);
+    a.bcond(LT, noSrc);
+    a.ldrReg(X11, X26, X10);
+    a.lslv(X11, X11, X15);
+    a.cmpi(X15, 0);
+    a.bcond(EQ, storeV);
+    a.cmpi(X10, 0);
+    a.bcond(EQ, storeV);
+    a.subi(X12, X10, 1);
+    a.ldrReg(X12, X26, X12);
+    a.movz(X16, 32);
+    a.sub(X16, X16, X15);
+    a.lsrv(X12, X12, X16);
+    a.orr(X11, X11, X12);
+    a.b(storeV);
+    a.bind(noSrc);
+    a.movz(X11, 0);
+    a.bind(storeV);
+    a.and_(X11, X11, X17);
+    a.strReg(X11, X26, X9);
+    a.cbz(X9, extract);
+    a.subi(X9, X9, 1);
+    a.b(shiftLoop);
+
+    // ---- extract base-10^9 chunks of M ----
+    a.bind(extract);
+    a.movz(X9, SLOTS);
+    std::string findTop = a.newLabel("jfd_findtop");
+    std::string findTopDone = a.newLabel("jfd_findtopdone");
+    a.bind(findTop);
+    a.cbz(X9, findTopDone);
+    a.subi(X10, X9, 1);
+    a.ldrReg(X11, X26, X10);
+    a.cbnz(X11, findTopDone);
+    a.subi(X9, X9, 1);
+    a.b(findTop);
+    a.bind(findTopDone);
+    a.mov(X24, X9);
+    a.movz(X21, 0);
+    a.movImm(X15, 1000000000ULL);
+    std::string divChunk = a.newLabel("jfd_divchunk");
+    std::string divLimb = a.newLabel("jfd_divlimb");
+    std::string divLimbDone = a.newLabel("jfd_divlimbdone");
+    std::string shrinkTop = a.newLabel("jfd_shrinktop");
+    std::string extractDone = a.newLabel("jfd_extractdone");
+    a.bind(divChunk);
+    a.movz(X9, 0);
+    a.subi(X10, X24, 1);
+    a.movz(X16, 32);
+    a.bind(divLimb);
+    a.lslv(X11, X9, X16);
+    a.ldrReg(X12, X26, X10);
+    a.orr(X11, X11, X12);
+    a.udiv(X12, X11, X15);
+    a.mul(X13, X12, X15);
+    a.sub(X9, X11, X13);
+    a.strReg(X12, X26, X10);
+    a.cbz(X10, divLimbDone);
+    a.subi(X10, X10, 1);
+    a.b(divLimb);
+    a.bind(divLimbDone);
+    a.strReg(X9, X27, X21);
+    a.addi(X21, X21, 1);
+    a.bind(shrinkTop);
+    a.cbz(X24, extractDone);
+    a.subi(X10, X24, 1);
+    a.ldrReg(X11, X26, X10);
+    a.cbnz(X11, divChunk);
+    a.subi(X24, X24, 1);
+    a.b(shrinkTop);
+    a.bind(extractDone);
+
+    // ---- digits of M, most significant first ----
+    a.subi(X9, X21, 1);
+    a.ldrReg(X11, X27, X9);
+    a.movImm(X14, 1);
+    a.mov(X12, X11);
+    a.movz(X15, 10);
+    std::string msLoop = a.newLabel("jfd_msloop");
+    std::string msDone = a.newLabel("jfd_msdone");
+    a.bind(msLoop);
+    a.cmpi(X12, 10);
+    a.bcond(LT, msDone);
+    a.udiv(X12, X12, X15);
+    a.addi(X14, X14, 1);
+    a.b(msLoop);
+    a.bind(msDone);
+    a.mov(X24, X14);
+    a.subi(X9, X21, 1);
+    a.movz(X10, 9);
+    a.mul(X23, X9, X10);
+    a.add(X23, X23, X14);  // D
+    a.mov(X14, X23);       // pos = D
+    a.movz(X10, 0);        // j
+    a.movz(X15, 10);
+    std::string fillChunk = a.newLabel("jfd_fillchunk");
+    std::string fillCntOk = a.newLabel("jfd_fillcntok");
+    std::string fillDigit = a.newLabel("jfd_filldigit");
+    std::string fillNext = a.newLabel("jfd_fillnext");
+    std::string fillDone = a.newLabel("jfd_filldone");
+    a.bind(fillChunk);
+    a.cmp(X10, X21);
+    a.bcond(GE, fillDone);
+    a.ldrReg(X11, X27, X10);
+    a.movz(X12, 9);
+    a.addi(X13, X10, 1);
+    a.cmp(X13, X21);
+    a.bcond(NE, fillCntOk);
+    a.mov(X12, X24);
+    a.bind(fillCntOk);
+    a.movz(X13, 0);
+    a.bind(fillDigit);
+    a.cmp(X13, X12);
+    a.bcond(GE, fillNext);
+    a.udiv(X16, X11, X15);
+    a.msub(X17, X16, X15, X11);
+    a.mov(X11, X16);
+    a.subi(X14, X14, 1);
+    a.add(X16, X28, X14);
+    a.strb(X17, X16, 0);
+    a.addi(X13, X13, 1);
+    a.b(fillDigit);
+    a.bind(fillNext);
+    a.addi(X10, X10, 1);
+    a.b(fillChunk);
+    a.bind(fillDone);
+
+    // k = D - 1 - f; reload |v| into X20.  Now: X19 = sign, X20 = |v| bits,
+    // X22 = k, X23 = D, X28 = digits.
+    a.subi(X9, X23, 1);
+    a.sub(X22, X9, X20);
+    a.ldr(X20, SP, ABS_OFF);
+
+    // ---- binary search for the shortest round-tripping precision p in [1,17]
+    a.movz(X24, 1);   // lo
+    a.movz(X25, 17);  // hi
+    std::string bsLoop = a.newLabel("jfd_bsloop");
+    std::string bsFail = a.newLabel("jfd_bsfail");
+    std::string bsDone = a.newLabel("jfd_bsdone");
+    a.bind(bsLoop);
+    a.cmp(X24, X25);
+    a.bcond(GE, bsDone);
+    a.add(X26, X24, X25);
+    a.movz(X9, 1);
+    a.lsrv(X26, X26, X9);  // mid
+    a.mov(X0, X26);
+    a.bl("h_rt_json__fmt_try");
+    a.cbz(X0, bsFail);
+    a.mov(X25, X26);
+    a.b(bsLoop);
+    a.bind(bsFail);
+    a.addi(X24, X26, 1);
+    a.b(bsLoop);
+    a.bind(bsDone);
+    // X24 = p0; materialise its digits and exponent into BESTD/BESTK/BESTP.
+    a.mov(X0, X24);
+    a.bl("h_rt_json__fmt_try");
+    a.str(X24, SP, BESTP_OFF);
+    a.ldr(X9, SP, TRYKK_OFF);
+    a.str(X9, SP, BESTK_OFF);
+    a.addi(X13, SP, BESTD_OFF);
+    a.movz(X10, 0);
+    std::string cp1 = a.newLabel("jfd_cp1");
+    std::string cp1Done = a.newLabel("jfd_cp1done");
+    a.bind(cp1);
+    a.cmp(X10, X24);
+    a.bcond(GE, cp1Done);
+    a.addi(X14, SP, CURD_OFF);
+    a.add(X14, X14, X10);
+    a.ldrb(X11, X14, 0);
+    a.add(X12, X13, X10);
+    a.strb(X11, X12, 0);
+    a.addi(X10, X10, 1);
+    a.b(cp1);
+    a.bind(cp1Done);
+
+    // ---- also try floor/ceil at p0-1 (asymmetric interval edge cases) ----
+    std::string prevDone = a.newLabel("jfd_prevdone");
+    a.cmpi(X24, 1);
+    a.bcond(LE, prevDone);
+    a.subi(X25, X24, 1);  // p = p0 - 1
+    a.mov(X0, X25);
+    a.bl("h_rt_json__fmt_trunc");  // x0 = k, CURD = truncated digits
+    a.mov(X1, X0);
+    a.mov(X0, X25);
+    a.bl("h_rt_json__fmt_test");
+    std::string prevTruncOk = a.newLabel("jfd_prevtruncok");
+    std::string prevCeilTry = a.newLabel("jfd_prevceiltry");
+    a.cbnz(X0, prevTruncOk);
+    // ceil = floor + 1
+    a.mov(X0, X25);
+    a.mov(X1, X22);
+    a.bl("h_rt_json__fmt_inc");  // x0 = new kk, CURD modified
+    a.mov(X1, X0);
+    a.mov(X0, X25);
+    a.bl("h_rt_json__fmt_test");
+    a.cbz(X0, prevDone);
+    a.b(prevTruncOk);
+    a.bind(prevTruncOk);
+    a.ldr(X9, SP, TRYKK_OFF);
+    a.str(X9, SP, BESTK_OFF);
+    a.str(X25, SP, BESTP_OFF);
+    a.addi(X13, SP, BESTD_OFF);
+    a.movz(X10, 0);
+    std::string cp2 = a.newLabel("jfd_cp2");
+    std::string cp2Done = a.newLabel("jfd_cp2done");
+    a.bind(cp2);
+    a.cmp(X10, X25);
+    a.bcond(GE, cp2Done);
+    a.addi(X14, SP, CURD_OFF);
+    a.add(X14, X14, X10);
+    a.ldrb(X11, X14, 0);
+    a.add(X12, X13, X10);
+    a.strb(X11, X12, 0);
+    a.addi(X10, X10, 1);
+    a.b(cp2);
+    a.bind(cp2Done);
+    a.bind(prevDone);
+
+    // ---- trim trailing zeros; X21 = pd, X22 = kk ----
+    a.ldr(X21, SP, BESTP_OFF);
+    a.ldr(X22, SP, BESTK_OFF);
+    std::string trim = a.newLabel("jfd_trim");
+    std::string trimDone = a.newLabel("jfd_trimdone");
+    a.bind(trim);
+    a.cmpi(X21, 1);
+    a.bcond(LE, trimDone);
+    a.subi(X9, X21, 1);
+    a.addi(X10, SP, BESTD_OFF);
+    a.add(X10, X10, X9);
     a.ldrb(X11, X10, 0);
-    a.cmpi(X11, 46);  // '.'
-    a.bcond(EQ, hasDot);
-    a.cmpi(X11, 101);  // 'e'
-    a.bcond(EQ, hasDot);
-    a.cmpi(X11, 69);  // 'E'
-    a.bcond(EQ, hasDot);
+    a.cbnz(X11, trimDone);
+    a.mov(X21, X9);
+    a.b(trim);
+    a.bind(trimDone);
+
+    // ---- choose fixed vs scientific (tie -> fixed) ----
+    std::string fixedEnd = a.newLabel("jfd_fixedend");
+    a.addi(X26, SP, OUT_OFF);  // output cursor
+    std::string noSign = a.newLabel("jfd_nosign");
+    a.cbz(X19, noSign);
+    a.movz(X9, 45);
+    a.strb(X9, X26, 0);
+    a.addi(X26, X26, 1);
+    a.bind(noSign);
+    // fixedLen in X9
+    std::string fixedNeg = a.newLabel("jfd_fixedneg");
+    std::string fixedInt = a.newLabel("jfd_fixedint");
+    std::string fixedLenDone = a.newLabel("jfd_fixedlendone");
+    a.cmpi(X22, 0);
+    a.bcond(LT, fixedNeg);
+    a.addi(X11, X22, 1);  // kk + 1
+    a.cmp(X21, X11);
+    a.bcond(LE, fixedInt);
+    a.addi(X9, X21, 1);  // pd + '.'
+    a.b(fixedLenDone);
+    a.bind(fixedInt);
+    a.mov(X9, X11);
+    a.b(fixedLenDone);
+    a.bind(fixedNeg);
+    a.sub(X9, X21, X22);
     a.addi(X9, X9, 1);
-    a.b(scan);
-    a.bind(hasDot);
-    a.mov(X0, X20);
-    restoreRegs(a, {X19, X20, X21});
-    a.ret();
-    a.bind(append);
-    a.mov(X0, X20);
-    a.movAbs(X1, d.dotZero);
-    a.addi(X1, X1, 8);
-    a.bl("h_rt_str_concat");
-    restoreRegs(a, {X19, X20, X21});
+    a.bind(fixedLenDone);
+    // sciLen in X10
+    a.mov(X10, X21);
+    std::string noPt = a.newLabel("jfd_nopt");
+    a.cmpi(X21, 1);
+    a.bcond(LE, noPt);
+    a.addi(X10, X10, 1);
+    a.bind(noPt);
+    a.addi(X10, X10, 2);
+    a.mov(X11, X22);
+    std::string absOk = a.newLabel("jfd_absok");
+    a.cmpi(X11, 0);
+    a.bcond(GE, absOk);
+    a.neg(X11, X11);
+    a.bind(absOk);
+    a.movImm(X12, 100);
+    a.movz(X13, 2);
+    a.movz(X14, 3);
+    a.cmp(X11, X12);
+    a.csel(X13, X14, X13, GE);  // exp digits: 3 if |kk| >= 100 else 2
+    a.add(X10, X10, X13);
+    a.cmp(X9, X10);
+    std::string sciPath = a.newLabel("jfd_sci");
+    a.bcond(GT, sciPath);
+
+    // ---- fixed notation ----
+    a.cmpi(X22, 0);
+    std::string fixedPos = a.newLabel("jfd_fixedpos");
+    a.bcond(GE, fixedPos);
+    // "0." + (-kk-1) zeros + digits
+    a.movz(X9, 48);
+    a.strb(X9, X26, 0);
+    a.addi(X26, X26, 1);
+    a.movz(X9, 46);
+    a.strb(X9, X26, 0);
+    a.addi(X26, X26, 1);
+    a.neg(X9, X22);
+    a.subi(X9, X9, 1);  // zeros
+    a.movz(X10, 0);
+    std::string zloop = a.newLabel("jfd_fz");
+    std::string zdone = a.newLabel("jfd_fzdone");
+    a.bind(zloop);
+    a.cmp(X10, X9);
+    a.bcond(GE, zdone);
+    a.movz(X11, 48);
+    a.strb(X11, X26, 0);
+    a.addi(X26, X26, 1);
+    a.addi(X10, X10, 1);
+    a.b(zloop);
+    a.bind(zdone);
+    a.addi(X13, SP, BESTD_OFF);
+    a.movz(X10, 0);
+    std::string fnegOut = a.newLabel("jfd_fnegout");
+    std::string fnegDone = a.newLabel("jfd_fnegdone");
+    a.bind(fnegOut);
+    a.cmp(X10, X21);
+    a.bcond(GE, fnegDone);
+    a.add(X11, X13, X10);
+    a.ldrb(X12, X11, 0);
+    a.addi(X12, X12, 48);
+    a.strb(X12, X26, 0);
+    a.addi(X26, X26, 1);
+    a.addi(X10, X10, 1);
+    a.b(fnegOut);
+    a.bind(fnegDone);
+    a.b(fixedEnd);
+
+    a.bind(fixedPos);
+    // kk >= 0
+    a.addi(X11, X22, 1);  // kk + 1
+    a.cmp(X21, X11);
+    std::string fixedInt2 = a.newLabel("jfd_fixedint2");
+    std::string fixedFrac = a.newLabel("jfd_fixedfrac");
+    a.bcond(LE, fixedInt2);
+    // digits[0..kk], '.', digits[kk+1..pd-1]
+    a.addi(X13, SP, BESTD_OFF);
+    a.movz(X10, 0);
+    std::string fIntLoop = a.newLabel("jfd_fint");
+    std::string fIntDone = a.newLabel("jfd_fintdone");
+    a.bind(fIntLoop);
+    a.cmp(X10, X11);
+    a.bcond(GE, fIntDone);
+    a.add(X12, X13, X10);
+    a.ldrb(X14, X12, 0);
+    a.addi(X14, X14, 48);
+    a.strb(X14, X26, 0);
+    a.addi(X26, X26, 1);
+    a.addi(X10, X10, 1);
+    a.b(fIntLoop);
+    a.bind(fIntDone);
+    a.movz(X14, 46);
+    a.strb(X14, X26, 0);
+    a.addi(X26, X26, 1);
+    std::string fFracLoop = a.newLabel("jfd_ffrac");
+    std::string fFracDone = a.newLabel("jfd_ffracdone");
+    a.bind(fFracLoop);
+    a.cmp(X10, X21);
+    a.bcond(GE, fFracDone);
+    a.add(X12, X13, X10);
+    a.ldrb(X14, X12, 0);
+    a.addi(X14, X14, 48);
+    a.strb(X14, X26, 0);
+    a.addi(X26, X26, 1);
+    a.addi(X10, X10, 1);
+    a.b(fFracLoop);
+    a.bind(fFracDone);
+    a.b(fixedFrac);
+    a.bind(fixedInt2);
+    // exact integer digits d[0..kk] from X28; then ".0"
+    a.addi(X9, X22, 1);
+    a.movz(X10, 0);
+    std::string exactLoop = a.newLabel("jfd_exactint");
+    std::string exactDone = a.newLabel("jfd_exactdone");
+    a.bind(exactLoop);
+    a.cmp(X10, X9);
+    a.bcond(GE, exactDone);
+    a.add(X11, X28, X10);
+    a.ldrb(X12, X11, 0);
+    a.addi(X12, X12, 48);
+    a.strb(X12, X26, 0);
+    a.addi(X26, X26, 1);
+    a.addi(X10, X10, 1);
+    a.b(exactLoop);
+    a.bind(exactDone);
+    a.movz(X9, 46);
+    a.strb(X9, X26, 0);
+    a.addi(X26, X26, 1);
+    a.movz(X9, 48);
+    a.strb(X9, X26, 0);
+    a.addi(X26, X26, 1);
+    a.bind(fixedFrac);
+    a.b(fixedEnd);
+
+    // ---- scientific notation ----
+    a.bind(sciPath);
+    a.addi(X13, SP, BESTD_OFF);
+    a.ldrb(X12, X13, 0);
+    a.addi(X12, X12, 48);
+    a.strb(X12, X26, 0);
+    a.addi(X26, X26, 1);
+    std::string sciNoPt = a.newLabel("jfd_scinopt");
+    a.cmpi(X21, 1);
+    a.bcond(LE, sciNoPt);
+    a.movz(X9, 46);
+    a.strb(X9, X26, 0);
+    a.addi(X26, X26, 1);
+    a.movz(X10, 1);
+    std::string sciLoop = a.newLabel("jfd_sciloop");
+    std::string sciDone = a.newLabel("jfd_scidone");
+    a.bind(sciLoop);
+    a.cmp(X10, X21);
+    a.bcond(GE, sciDone);
+    a.add(X11, X13, X10);
+    a.ldrb(X12, X11, 0);
+    a.addi(X12, X12, 48);
+    a.strb(X12, X26, 0);
+    a.addi(X26, X26, 1);
+    a.addi(X10, X10, 1);
+    a.b(sciLoop);
+    a.bind(sciDone);
+    a.bind(sciNoPt);
+    a.movz(X9, 101);  // 'e'
+    a.strb(X9, X26, 0);
+    a.addi(X26, X26, 1);
+    a.mov(X11, X22);
+    std::string expPos = a.newLabel("jfd_exppos");
+    std::string expAbs = a.newLabel("jfd_expabs");
+    a.cmpi(X11, 0);
+    a.bcond(GE, expPos);
+    a.movz(X9, 45);
+    a.strb(X9, X26, 0);
+    a.addi(X26, X26, 1);
+    a.neg(X11, X11);
+    a.b(expAbs);
+    a.bind(expPos);
+    a.movz(X9, 43);
+    a.strb(X9, X26, 0);
+    a.addi(X26, X26, 1);
+    a.bind(expAbs);
+    std::string exp2 = a.newLabel("jfd_exp2");
+    a.movImm(X12, 100);
+    a.cmp(X11, X12);
+    a.bcond(LT, exp2);
+    a.udiv(X13, X11, X12);
+    a.mul(X14, X13, X12);
+    a.sub(X11, X11, X14);
+    a.addi(X13, X13, 48);
+    a.strb(X13, X26, 0);
+    a.addi(X26, X26, 1);
+    a.bind(exp2);
+    a.movz(X12, 10);
+    a.udiv(X13, X11, X12);
+    a.mul(X14, X13, X12);
+    a.sub(X11, X11, X14);
+    a.addi(X13, X13, 48);
+    a.strb(X13, X26, 0);
+    a.addi(X26, X26, 1);
+    a.addi(X11, X11, 48);
+    a.strb(X11, X26, 0);
+    a.addi(X26, X26, 1);
+
+    // ---- copy the stack output into a heap H String ----
+    a.bind(fixedEnd);
+    a.addi(X9, SP, OUT_OFF);
+    a.sub(X27, X26, X9);  // length
+    a.addi(X0, X27, 8);
+    a.bl("h_rt_alloc");
+    a.str(X27, X0, 0);
+    a.addi(X25, X0, 8);
+    a.addi(X9, SP, OUT_OFF);
+    a.movz(X10, 0);
+    std::string ocopy = a.newLabel("jfd_ocopy");
+    std::string ocopyDone = a.newLabel("jfd_ocopydone");
+    a.bind(ocopy);
+    a.cmp(X10, X27);
+    a.bcond(GE, ocopyDone);
+    a.add(X11, X9, X10);
+    a.ldrb(X12, X11, 0);
+    a.add(X13, X25, X10);
+    a.strb(X12, X13, 0);
+    a.addi(X10, X10, 1);
+    a.b(ocopy);
+    a.bind(ocopyDone);
+    a.mov(X0, X25);
+
+    a.bind(retLabel);
+    a.addi(SP, SP, FRAME);
+    restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28});
     a.ret();
 }
 

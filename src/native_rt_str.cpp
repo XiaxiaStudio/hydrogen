@@ -1456,7 +1456,18 @@ void emitParseFloat(Asm& a, const StrData& d) {
     constexpr uint32_t DS_BUF = 960;
     constexpr int NSLOTS = 40;  // 40 * 8 = 320 bytes per buffer
 
-    a.bind("h_rt_str_parse_float");
+    // Shared core: returns status in x0 and, for status 0/2, the double bits
+    // in x1:
+    //   0 = OK (finite normal/zero/subnormal exactly representable, or the
+    //       explicit "inf"/"nan" literals)
+    //   1 = overflow (a numeric value rounds to infinity)
+    //   2 = underflow/inexact (exact value is below DBL_MIN and was rounded;
+    //       x1 still holds the correctly rounded zero/subnormal/DBL_MIN bits)
+    //   3 = invalid syntax, trailing characters, or malformed literal
+    // Public wrappers below turn this into Option<Float>: h_rt_str_parse_float
+    // matches std::stod/strtod ERANGE rules, h_rt_str_parse_float_json matches
+    // the JSON parser's strtod-finite rule (accepts status 2).
+    a.bind("h_rt_str_parse_float_core");
     saveRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28});
     a.subi(SP, SP, FRAME);
     a.mov(X19, X0);        // s
@@ -1466,8 +1477,11 @@ void emitParseFloat(Asm& a, const StrData& d) {
     a.movImm(X1, 4 * NSLOTS);
     a.bl("h_rt_big_zero");
 
-    std::string none = a.newLabel("pf_none");
-    std::string retSome = a.newLabel("pf_retsome");
+    std::string none = a.newLabel("pf_invalid");
+    std::string retOk = a.newLabel("pf_retok");
+    std::string retUnder = a.newLabel("pf_retunder");
+    std::string retOver = a.newLabel("pf_retover");
+    std::string retUnderZero = a.newLabel("pf_retunderzero");
     std::string retLbl = a.newLabel("pf_ret");
 
     // --- leading whitespace ---
@@ -1562,7 +1576,7 @@ void emitParseFloat(Asm& a, const StrData& d) {
             a.bind(infGo);
             a.movImm(X9, 0x7FF0000000000000ULL);
             a.orr(X0, X22, X9);
-            a.b(retSome);
+            a.b(retOk);
         }
 
         // ---- nan / nan(n-char-sequence) ----
@@ -1703,15 +1717,307 @@ void emitParseFloat(Asm& a, const StrData& d) {
             a.movImm(X9, 0x7FF8000000000000ULL);
             a.orr(X0, X22, X9);
             a.orr(X0, X0, X15);
-            a.b(retSome);
+            a.b(retOk);
             a.bind(nanPlain);
             a.movImm(X0, 0x7FF8000000000000ULL);
             a.orr(X0, X0, X22);
-            a.b(retSome);
+            a.b(retOk);
         }
 
-        // ---- decimal ----
+        // ---- decimal / hex float ----
         a.bind(tryDec);
+        {
+            // Hex-float literal: 0x/0X prefix, optional '.', optional p/P
+            // binary exponent (strtod / std::stod accept these).  Conversion
+            // is exact bit arithmetic: 15 significant hex digits (60 bits)
+            // plus a sticky digit, then IEEE-754 round-to-nearest-even with
+            // subnormal and overflow handling (same status conventions as
+            // the decimal path).
+            std::string decimalStart = a.newLabel("pf_decstart");
+            std::string hexGo = a.newLabel("pf_hexgo");
+            a.add(X9, X19, X21);
+            a.ldrb(X10, X9, 0);
+            a.cmpi(X10, 48);  // '0'
+            a.bcond(NE, decimalStart);
+            a.addi(X11, X21, 1);
+            a.cmp(X11, X20);
+            a.bcond(GE, decimalStart);
+            a.add(X9, X19, X11);
+            a.ldrb(X10, X9, 0);
+            a.cmpi(X10, 120);  // 'x'
+            a.bcond(EQ, hexGo);
+            a.cmpi(X10, 88);  // 'X'
+            a.bcond(NE, decimalStart);
+
+            a.bind(hexGo);
+            a.addi(X21, X21, 2);  // skip "0x"
+            a.movz(X23, 0);  // m
+            a.movz(X24, 0);  // k: significant hex digits accumulated
+            a.movz(X25, 0);  // t: total hex digits seen
+            a.movz(X26, 0);  // I: integer digit count
+            a.movz(X27, 0);  // firstIdx: index of first non-zero digit
+            a.movz(X28, 0);  // tail sticky flag
+            a.movz(X15, 0);  // afterDot flag
+            std::string hxLoop = a.newLabel("hx_loop");
+            std::string hxDigit = a.newLabel("hx_digit");
+            std::string hxHexOk = a.newLabel("hx_hexok");
+            std::string hxNotLead = a.newLabel("hx_notlead");
+            std::string hxTail = a.newLabel("hx_tail");
+            std::string hxNext = a.newLabel("hx_next");
+            std::string hxDone = a.newLabel("hx_done");
+            std::string hxHaveI = a.newLabel("hx_havei");
+            a.bind(hxLoop);
+            a.cmp(X21, X20);
+            a.bcond(GE, hxDone);
+            a.add(X9, X19, X21);
+            a.ldrb(X10, X9, 0);
+            a.cmpi(X10, 46);  // '.'
+            a.bcond(NE, hxDigit);
+            a.cbnz(X15, hxDone);  // second dot ends the mantissa
+            a.movz(X15, 1);
+            a.mov(X26, X25);  // I = digits before the dot
+            a.addi(X21, X21, 1);
+            a.b(hxLoop);
+            a.bind(hxDigit);
+            a.subi(X11, X10, 48);
+            a.cmpi(X11, 9);
+            a.bcond(LS, hxHexOk);
+            emitLowerAscii(a, X10);
+            a.subi(X11, X10, 97);
+            a.cmpi(X11, 5);
+            a.bcond(HI, hxDone);
+            a.addi(X11, X11, 10);
+            a.bind(hxHexOk);
+            a.addi(X21, X21, 1);
+            a.cbnz(X24, hxNotLead);
+            a.cbz(X11, hxNext);  // leading zero
+            a.mov(X23, X11);
+            a.movz(X24, 1);
+            a.mov(X27, X25);  // firstIdx = t
+            a.b(hxNext);
+            a.bind(hxNotLead);
+            a.cmpi(X24, 15);
+            a.bcond(GE, hxTail);
+            a.movz(X9, 4);
+            a.lslv(X23, X23, X9);
+            a.add(X23, X23, X11);
+            a.addi(X24, X24, 1);
+            a.b(hxNext);
+            a.bind(hxTail);
+            a.cbz(X11, hxNext);
+            a.movz(X28, 1);
+            a.bind(hxNext);
+            a.addi(X25, X25, 1);
+            a.b(hxLoop);
+            a.bind(hxDone);
+            a.cbz(X25, none);  // "0x" with no hex digits is invalid
+            a.cbnz(X15, hxHaveI);
+            a.mov(X26, X25);  // no dot: I = total digits
+            a.bind(hxHaveI);
+
+            // Optional binary exponent "p"/"P" [+-] digits (saturated).
+            a.movz(X14, 0);  // exponent magnitude
+            std::string hxNoExp = a.newLabel("hx_noexp");
+            std::string hxExpSeen = a.newLabel("hx_expseen");
+            std::string hxExpSign = a.newLabel("hx_expsign");
+            std::string hxExpDigits = a.newLabel("hx_expdigits");
+            std::string hxExpLoop = a.newLabel("hx_exploop");
+            std::string hxExpDone = a.newLabel("hx_expdone");
+            std::string hxExpSkip = a.newLabel("hx_expskip");
+            a.cmp(X21, X20);
+            a.bcond(GE, hxNoExp);
+            a.add(X9, X19, X21);
+            a.ldrb(X10, X9, 0);
+            a.cmpi(X10, 112);  // 'p'
+            a.bcond(EQ, hxExpSeen);
+            a.cmpi(X10, 80);  // 'P'
+            a.bcond(NE, hxNoExp);
+            a.bind(hxExpSeen);
+            a.addi(X21, X21, 1);
+            a.movz(X15, 0);  // exponent negative flag
+            a.cmp(X21, X20);
+            a.bcond(GE, none);
+            a.add(X9, X19, X21);
+            a.ldrb(X10, X9, 0);
+            a.cmpi(X10, 45);
+            a.bcond(NE, hxExpSign);
+            a.movz(X15, 1);
+            a.addi(X21, X21, 1);
+            a.b(hxExpDigits);
+            a.bind(hxExpSign);
+            a.cmpi(X10, 43);
+            a.bcond(NE, hxExpDigits);
+            a.addi(X21, X21, 1);
+            a.bind(hxExpDigits);
+            a.movz(X16, 0);  // digit count
+            a.movImm(X17, 1000000);
+            a.bind(hxExpLoop);
+            a.cmp(X21, X20);
+            a.bcond(GE, hxExpDone);
+            a.add(X9, X19, X21);
+            a.ldrb(X10, X9, 0);
+            a.subi(X11, X10, 48);
+            a.cmpi(X11, 9);
+            a.bcond(HI, hxExpDone);
+            a.cmp(X14, X17);
+            a.bcond(CS, hxExpSkip);
+            a.movz(X12, 10);
+            a.mul(X9, X14, X12);
+            a.add(X14, X9, X11);
+            a.cmp(X14, X17);
+            a.bcond(LS, hxExpSkip);
+            a.mov(X14, X17);
+            a.bind(hxExpSkip);
+            a.addi(X16, X16, 1);
+            a.addi(X21, X21, 1);
+            a.b(hxExpLoop);
+            a.bind(hxExpDone);
+            a.cbz(X16, none);
+            a.cbz(X15, hxNoExp);
+            a.neg(X14, X14);
+            a.bind(hxNoExp);
+            a.cmp(X21, X20);
+            a.bcond(NE, none);  // trailing characters
+
+            // Zero significand -> signed zero, exact.
+            std::string hxNonzero = a.newLabel("hx_nonzero");
+            a.cbnz(X23, hxNonzero);
+            a.mov(X0, X22);
+            a.b(retOk);
+            a.bind(hxNonzero);
+
+            // L = bitlen(m), 1..60.
+            a.mov(X9, X23);
+            a.movz(X10, 0);
+            std::string hxBl = a.newLabel("hx_bl");
+            std::string hxBlDone = a.newLabel("hx_bldone");
+            a.bind(hxBl);
+            a.cbz(X9, hxBlDone);
+            a.movz(X11, 1);
+            a.lsrv(X9, X9, X11);
+            a.addi(X10, X10, 1);
+            a.b(hxBl);
+            a.bind(hxBlDone);
+            // e2 = 4 * (I - firstIdx - k) + exponent
+            a.sub(X11, X26, X27);
+            a.sub(X11, X11, X24);
+            a.movz(X12, 2);
+            a.lslv(X11, X11, X12);
+            a.add(X11, X11, X14);
+            // msb = L - 1 + e2
+            a.subi(X12, X10, 1);
+            a.add(X12, X12, X11);
+            a.movImm(X13, 1023);
+            a.cmp(X12, X13);
+            a.bcond(GT, retOver);
+            std::string hxSub = a.newLabel("hx_sub");
+            a.movImm(X13, 0xFFFFFFFFFFFFFC02ULL);  // -1022
+            a.cmp(X12, X13);
+            a.bcond(LT, hxSub);
+
+            // Normal: round m (with sticky tail) to 53 significant bits.
+            std::string hxNormBig = a.newLabel("hx_normbig");
+            std::string hxNormReady = a.newLabel("hx_normready");
+            std::string hxNormUp = a.newLabel("hx_normup");
+            std::string hxNormNoUp = a.newLabel("hx_normnoup");
+            std::string hxNormNoCarry = a.newLabel("hx_normnocarry");
+            a.cmpi(X10, 53);
+            a.bcond(GT, hxNormBig);
+            a.movz(X13, 53);
+            a.sub(X13, X13, X10);
+            a.lslv(X14, X23, X13);
+            a.b(hxNormReady);
+            a.bind(hxNormBig);
+            a.subi(X13, X10, 53);  // s
+            a.lsrv(X14, X23, X13);  // mant
+            a.subi(X15, X13, 1);
+            a.lsrv(X16, X23, X15);
+            a.movz(X17, 1);
+            a.and_(X16, X16, X17);  // guard
+            a.lslv(X17, X17, X15);
+            a.subi(X17, X17, 1);
+            a.and_(X17, X23, X17);
+            a.cmpi(X17, 0);
+            a.cset(X17, NE);
+            a.orr(X17, X17, X28);  // sticky
+            a.cbz(X16, hxNormNoUp);
+            a.cbnz(X17, hxNormUp);
+            a.movz(X18, 1);
+            a.and_(X18, X14, X18);
+            a.cbz(X18, hxNormNoUp);
+            a.bind(hxNormUp);
+            a.addi(X14, X14, 1);
+            a.bind(hxNormNoUp);
+            a.bind(hxNormReady);
+            a.movImm(X13, 0x0020000000000000ULL);
+            a.cmp(X14, X13);
+            a.bcond(NE, hxNormNoCarry);
+            a.movz(X13, 1);
+            a.lsrv(X14, X14, X13);
+            a.addi(X12, X12, 1);
+            a.bind(hxNormNoCarry);
+            a.movImm(X13, 1023);
+            a.cmp(X12, X13);
+            a.bcond(GT, retOver);
+            a.addi(X13, X12, 1023);
+            a.movz(X15, 52);
+            a.lslv(X13, X13, X15);
+            a.movImm(X15, 0x000FFFFFFFFFFFFFULL);
+            a.and_(X14, X14, X15);
+            a.orr(X0, X13, X14);
+            a.orr(X0, X0, X22);
+            a.b(retOk);
+
+            // Subnormal / underflow: S = value * 2^1074 = m * 2^(1074+e2).
+            std::string hxSubNeg = a.newLabel("hx_subneg");
+            std::string hxSubSmall = a.newLabel("hx_subsmall");
+            std::string hxSubUp = a.newLabel("hx_subup");
+            std::string hxSubDown = a.newLabel("hx_subdown");
+            std::string hxSubInexact = a.newLabel("hx_subinexact");
+            a.bind(hxSub);
+            a.addi(X13, X11, 1074);  // shift
+            a.cmpi(X13, 0);
+            a.bcond(LT, hxSubNeg);
+            // shift >= 0 (only when k < 15, hence exact): M = m << shift
+            a.lslv(X14, X23, X13);
+            a.orr(X0, X22, X14);
+            a.b(retOk);
+            a.bind(hxSubNeg);
+            a.neg(X13, X13);  // sh
+            a.cmpi(X13, 64);
+            a.bcond(LT, hxSubSmall);
+            a.mov(X0, X22);
+            a.b(retUnder);
+            a.bind(hxSubSmall);
+            a.lsrv(X14, X23, X13);  // mant
+            a.movz(X15, 1);
+            a.lslv(X15, X15, X13);
+            a.subi(X15, X15, 1);
+            a.and_(X15, X23, X15);  // rem
+            a.subi(X16, X13, 1);
+            a.movz(X17, 1);
+            a.lslv(X17, X17, X16);  // half
+            a.cmp(X15, X17);
+            a.bcond(GT, hxSubUp);
+            a.bcond(LT, hxSubDown);
+            a.cbnz(X28, hxSubUp);
+            a.movz(X16, 1);
+            a.and_(X16, X14, X16);
+            a.cbnz(X16, hxSubUp);
+            a.b(hxSubDown);
+            a.bind(hxSubUp);
+            a.addi(X14, X14, 1);
+            a.bind(hxSubDown);
+            a.cbnz(X28, hxSubInexact);
+            a.cbnz(X15, hxSubInexact);
+            a.orr(X0, X22, X14);
+            a.b(retOk);
+            a.bind(hxSubInexact);
+            a.orr(X0, X22, X14);
+            a.b(retUnder);
+
+            a.bind(decimalStart);
+        }
     }
 
     // We arrive here with pos at the first mantissa character.
@@ -1857,7 +2163,7 @@ void emitParseFloat(Asm& a, const StrData& d) {
         a.b(afterZero);
         a.bind(retZero);
         a.mov(X0, X22);
-        a.b(retSome);
+        a.b(retOk);
         a.bind(afterZero);
     }
     // e10 = exp - fracLen + max(0, sigCount - 19)
@@ -1885,9 +2191,9 @@ void emitParseFloat(Asm& a, const StrData& d) {
             std::string noRound = a.newLabel("pf_noround");
             std::string doRound = a.newLabel("pf_doround");
             std::string noCarry = a.newLabel("pf_nocarry");
-            // e10 > 308 => value >= 10^309 > DBL_MAX => overflow (None).
+            // e10 > 308 => value >= 10^309 > DBL_MAX => overflow.
             a.cmpi(X24, 308);
-            a.bcond(GT, none);
+            a.bcond(GT, retOver);
             // N = m * 5^e10
             a.addi(X0, SP, N_BUF);
             a.mov(X1, X23);
@@ -1913,7 +2219,7 @@ void emitParseFloat(Asm& a, const StrData& d) {
             a.subi(X28, X28, 1);
             a.movImm(X9, 1023);
             a.cmp(X28, X9);
-            a.bcond(GT, none);
+            a.bcond(GT, retOver);
             // s = L - 53
             a.subi(X23, X27, 53);
             a.cmpi(X23, 0);
@@ -1960,7 +2266,7 @@ void emitParseFloat(Asm& a, const StrData& d) {
             a.bind(noCarry);
             a.movImm(X9, 1023);
             a.cmp(X28, X9);
-            a.bcond(GT, none);
+            a.bcond(GT, retOver);
             a.addi(X9, X28, 1023);
             a.movz(X10, 52);
             a.lslv(X9, X9, X10);
@@ -1968,7 +2274,7 @@ void emitParseFloat(Asm& a, const StrData& d) {
             a.and_(X19, X19, X10);
             a.orr(X0, X9, X19);
             a.orr(X0, X0, X22);
-            a.b(retSome);
+            a.b(retOk);
         }
 
         // ================= e10 < 0: value = m / (5^k * 2^k) ===============
@@ -1976,7 +2282,6 @@ void emitParseFloat(Asm& a, const StrData& d) {
         {
             std::string dLoop = a.newLabel("pf_dloop");
             std::string dDone = a.newLabel("pf_ddone");
-            std::string noUf = a.newLabel("pf_nouf");
             std::string divLoop = a.newLabel("pf_divloop");
             std::string divDone = a.newLabel("pf_divdone");
             std::string noSub = a.newLabel("pf_nosub");
@@ -1984,9 +2289,16 @@ void emitParseFloat(Asm& a, const StrData& d) {
             std::string noRound2 = a.newLabel("pf_noround2");
             std::string doRound2 = a.newLabel("pf_doround2");
             std::string noCarry2 = a.newLabel("pf_nocarry2");
+            std::string subPath = a.newLabel("pf_subpath");
+            std::string subSmall = a.newLabel("pf_subsmall");
+            std::string subRoundUp = a.newLabel("pf_subup");
+            std::string subRoundDown = a.newLabel("pf_subdown");
+            std::string subInexact = a.newLabel("pf_subinexact");
             a.neg(X19, X24);  // k
-            a.cmpi(X19, 340);
-            a.bcond(GT, none);
+            // k > 342: even the largest 19-digit m gives value < 2^-1075, so
+            // the result rounds to signed zero and is inexact (underflow).
+            a.cmpi(X19, 342);
+            a.bcond(GT, retUnderZero);
             a.mov(X21, X23);  // m
             // D = 5^k
             a.addi(X0, SP, D_BUF);
@@ -2008,30 +2320,6 @@ void emitParseFloat(Asm& a, const StrData& d) {
             a.mov(X1, X20);
             a.bl("h_rt_big_bitlen");
             a.mov(X23, X0);  // LD
-            // Exact underflow test for k in [301, 340]:
-            // value < 2^-1022  <=>  m * 2^(1022-k) < 5^k.
-            // For k <= 300, m*10^-k >= 10^-300 > 2^-1022 always.
-            a.cmpi(X19, 301);
-            a.bcond(LT, noUf);
-            a.addi(X0, SP, N_BUF);
-            a.mov(X1, X21);
-            a.bl("h_rt_big_from_u64");
-            a.addi(X0, SP, R_BUF);
-            a.movImm(X1, NSLOTS);
-            a.bl("h_rt_big_zero");
-            a.addi(X0, SP, R_BUF);
-            a.addi(X1, SP, N_BUF);
-            a.movz(X2, 2);
-            a.movImm(X3, 1022);
-            a.sub(X3, X3, X19);
-            a.bl("h_rt_big_shl");
-            a.addi(X0, SP, R_BUF);
-            a.addi(X1, SP, D_BUF);
-            a.movImm(X2, NSLOTS);
-            a.bl("h_rt_big_cmp");
-            a.cmpi(X0, 0);
-            a.bcond(LT, none);
-            a.bind(noUf);
             // Lm = bitlen(m) (put m temporarily into R)
             a.addi(X0, SP, R_BUF);
             a.movImm(X1, NSLOTS);
@@ -2116,10 +2404,10 @@ void emitParseFloat(Asm& a, const StrData& d) {
             a.subi(X9, X9, 1);
             a.movImm(X10, 1023);
             a.cmp(X9, X10);
-            a.bcond(GT, none);
+            a.bcond(GT, retOver);
             a.movImm(X10, 0xFFFFFFFFFFFFFC02ULL);  // -1022
             a.cmp(X9, X10);
-            a.bcond(LT, none);
+            a.bcond(LT, subPath);
             // s = L - 53; mant = Q >> s; guard = bit(s-1); stickyN = low bits
             a.subi(X10, X27, 53);
             a.lsrv(X11, X24, X10);
@@ -2150,7 +2438,7 @@ void emitParseFloat(Asm& a, const StrData& d) {
             a.bind(noCarry2);
             a.movImm(X14, 1023);
             a.cmp(X9, X14);
-            a.bcond(GT, none);
+            a.bcond(GT, retOver);
             a.addi(X9, X9, 1023);
             a.movz(X14, 52);
             a.lslv(X9, X9, X14);
@@ -2158,19 +2446,124 @@ void emitParseFloat(Asm& a, const StrData& d) {
             a.and_(X11, X11, X14);
             a.orr(X0, X9, X11);
             a.orr(X0, X0, X22);
-            a.b(retSome);
+            a.b(retOk);
+
+            // ---- subnormal / underflow: exact value < 2^-1022 ------------
+            // S = value * 2^1074 = (Q + frac) * 2^(-sh) with
+            // sh = B + k - 1074 = L - msb - 1075 (in [10, ...]); rounding S
+            // to the nearest integer (ties to even) gives the subnormal
+            // mantissa M, and bits = sign | M (M == 2^52 is DBL_MIN).
+            a.bind(subPath);
+            a.add(X10, X23, X19);      // B + k
+            a.movImm(X11, 1074);
+            a.sub(X10, X10, X11);      // sh
+            a.cmpi(X10, 64);
+            a.bcond(LT, subSmall);
+            // sh >= 64: far below half of the smallest subnormal -> 0.
+            a.mov(X0, X22);
+            a.b(retUnder);
+            a.bind(subSmall);
+            a.lsrv(X21, X24, X10);     // mant = Q >> sh
+            a.movz(X11, 1);
+            a.lslv(X11, X11, X10);
+            a.subi(X11, X11, 1);
+            a.and_(X11, X24, X11);     // rem = Q & ((1<<sh)-1)
+            a.subi(X12, X10, 1);
+            a.movz(X13, 1);
+            a.lslv(X13, X13, X12);     // half = 1 << (sh-1)
+            a.cmp(X11, X13);
+            a.bcond(GT, subRoundUp);
+            a.bcond(LT, subRoundDown);
+            // rem == half: > half when the remainder/truncated digits are
+            // non-zero, otherwise an exact tie -> round to even.
+            a.cbnz(X28, subRoundUp);
+            a.movz(X12, 1);
+            a.and_(X12, X21, X12);
+            a.cbnz(X12, subRoundUp);
+            a.b(subRoundDown);
+            a.bind(subRoundUp);
+            a.addi(X21, X21, 1);
+            a.bind(subRoundDown);
+            // Exact only when no bits were dropped (rem == 0) and no
+            // remainder/decimal-sticky bits exist (stickyQ == 0).
+            a.cbnz(X28, subInexact);
+            a.cbnz(X11, subInexact);
+            a.orr(X0, X22, X21);
+            a.b(retOk);
+            a.bind(subInexact);
+            a.orr(X0, X22, X21);
+            a.b(retUnder);
         }
     }
 
+    // Exit paths of the core.
+    a.bind(retUnderZero);
+    a.mov(X0, X22);  // signed zero
+    a.b(retUnder);
     a.bind(none);
-    a.bl("h_rt_str_make_none");
+    a.movz(X0, 3);
+    a.movz(X1, 0);
     a.b(retLbl);
-    a.bind(retSome);
-    a.bl("h_rt_str_make_some");
+    a.bind(retOk);
+    a.mov(X1, X0);
+    a.movz(X0, 0);
+    a.b(retLbl);
+    a.bind(retUnder);
+    a.mov(X1, X0);
+    a.movz(X0, 2);
+    a.b(retLbl);
+    a.bind(retOver);
+    a.movz(X0, 1);
+    a.movz(X1, 0);
     a.bind(retLbl);
     a.addi(SP, SP, FRAME);
     restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28});
     a.ret();
+
+    // h_rt_str_parse_float(x0=s) -> Option<Float> (std::stod semantics).
+    // Some(bits) only for status 0; overflow / underflow / invalid -> None.
+    {
+        a.bind("h_rt_str_parse_float");
+        a.stpPre(X29, X30, SP, -16);
+        a.bl("h_rt_str_parse_float_core");
+        std::string retNone = a.newLabel("pfw_none");
+        std::string ret = a.newLabel("pfw_ret");
+        a.cbnz(X0, retNone);
+        a.mov(X0, X1);
+        a.bl("h_rt_str_make_some");
+        a.b(ret);
+        a.bind(retNone);
+        a.bl("h_rt_str_make_none");
+        a.bind(ret);
+        a.ldpPost(X29, X30, SP, 16);
+        a.ret();
+    }
+
+    // h_rt_str_parse_float_json(x0=s) -> Option<Float> for the JSON parser.
+    // Accepts status 0 and 2 (underflow/subnormals round like strtod), rejects
+    // overflow (status 1) and invalid syntax (status 3) with None.
+    {
+        a.bind("h_rt_str_parse_float_json");
+        a.stpPre(X29, X30, SP, -16);
+        a.bl("h_rt_str_parse_float_core");
+        std::string retSome = a.newLabel("pfj_some");
+        std::string retNone = a.newLabel("pfj_none");
+        std::string ret = a.newLabel("pfj_ret");
+        a.cmpi(X0, 0);
+        a.bcond(EQ, retSome);
+        a.cmpi(X0, 2);
+        a.bcond(EQ, retSome);
+        a.b(retNone);
+        a.bind(retSome);
+        a.mov(X0, X1);
+        a.bl("h_rt_str_make_some");
+        a.b(ret);
+        a.bind(retNone);
+        a.bl("h_rt_str_make_none");
+        a.bind(ret);
+        a.ldpPost(X29, X30, SP, 16);
+        a.ret();
+    }
 }
 
 // ---------------------------------------------------------------------------

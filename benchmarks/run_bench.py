@@ -349,9 +349,12 @@ def main() -> int:
         "  Short benchmarks include process/JVM startup; `loop_sum` in C++ benefits from loop",
         "  closed-form optimization, while interpreted/JIT runtimes execute the real loop.",
         "- The native backend is a self-contained AArch64 code generator covering the full core",
-        "  language plus JSON/IO/time/TCP; it has basic fast paths but no register allocation, SSA,",
-        "  inlining or loop optimizations, and is 3.9x-6.2x slower than `-O3` C++ (excluding",
-        "  `loop_sum`, where C++ folds the loop to a closed form).",
+        "  language plus threads/FFI/JSON/IO/time/TCP; 0.4.0 adds scalar-local register promotion",
+        "  (X19-X28), integer fast paths/branch fusion/call fast paths and an Int-sort fast path.",
+        "  It still lacks Array<Bool> bit-packing, SSA/inlining/loop optimizations and deeper",
+        "  runtime tuning, and is 3.0x-5.7x slower than `-O3` C++ on fib/sieve/sort (excluding",
+        "  `loop_sum`, where C++ folds the loop to a closed form; the real-loop variant is ~29 ms",
+        "  C++ vs ~42 ms native).",
         "",
     ]
     (BENCH_DIR / "RESULTS.md").write_text("\n".join(lines))

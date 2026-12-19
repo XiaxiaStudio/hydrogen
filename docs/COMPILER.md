@@ -1,6 +1,6 @@
 # Hydrogen 编译器架构与实现
 
-本文档说明 Hydrogen 0.3.0 的实现方式，以及若干关键设计决策。语言语义见 [SPEC.md](SPEC.md)。
+本文档说明 Hydrogen 0.4.0 的实现方式，以及若干关键设计决策。语言语义见 [SPEC.md](SPEC.md)。
 
 ---
 
@@ -34,7 +34,7 @@ Sema（名称解析、类型检查、类型推断、trait 检查、模式穷尽�
 - 语言目标包含泛型、ADT/模式匹配、trait、闭包、字符串/数组/Map、Option/Result、错误处理等。用纯 C 实现这些需要自行实现大量运行时数据结构、类型擦除/单态化代码生成、内存管理、闭包环境、变体分发等，工程量会显著拖慢语言和工具链的交付。
 - 生成 C++20 可以直接复用 C++ 的模板（泛型实例化）、`std::variant`（带标签联合）、`std::function`（闭包）、`std::string`/`std::vector`/`std::unordered_map`、RAII 内存管理和成熟的优化器，从而在较短时间内得到一个功能完整、性能接近 C++ 的实现。
 - 生成的代码仍然是“C 系”的、可由系统 C++ 编译器直接编译为原生代码，没有解释器/JIT/VM 运行时。
-- 代价是依赖系统 C++ 编译器、生成代码使用 GNU 语句表达式扩展、以及编译时间受 g++ 影响。纯 C 后端不再单独推进；无外部工具链的目标由自研原生后端承担（ARM64 已在 0.3.0 覆盖完整核心语言与主要运行时，x86-64 编码器/ELF 已就绪、待接入代码生成）。
+- 代价是依赖系统 C++ 编译器、生成代码使用 GNU 语句表达式扩展、以及编译时间受 g++ 影响。纯 C 后端不再单独推进；无外部工具链的目标由自研原生后端承担（ARM64 已在 0.4.0 覆盖完整核心语言、并发、C/C++ FFI、test 模式与主要运行时；x86-64 编码器/ELF 已就绪、待接入代码生成）。
 
 当前后端可以看作“C 后端路线”的 C++ 变体；它生成的代码不是用户手写的 C++，而是带有统一命名和运行时约定的内部代码。
 
@@ -54,7 +54,7 @@ Sema（名称解析、类型检查、类型推断、trait 检查、模式穷尽�
 | `src/manifest.hpp/.cpp` | `hydrogen.toml` 解析（TOML 子集）、路径/git 依赖解析与版本约束、`hydrogen.lock`、缓存、`new`/`init` 骨架 |
 | `src/fmt.hpp/.cpp` | 格式化器：词法 + 语法校验、注释扫描、基于 token 的逐行布局、缩进/空格规范化、幂等输出 |
 | `src/lsp.hpp/.cpp` | LSP 服务器：stdio JSON-RPC、文档分析（复用 Lexer/Parser/Sema）、诊断、hover、definition、formatting |
-| `src/arm64.hpp/.cpp` | 自研 AArch64 机器码编码器（约 100 条指令形态、标签/fixup）与 ELF64 生成器（双 PT_LOAD、64 KB 段对齐） |
+| `src/arm64.hpp/.cpp` | 自研 AArch64 机器码编码器（含原子/TLS 指令、FMA、约 120 条指令形态、标签/fixup）、静态 ELF64 生成器（双 PT_LOAD、64 KB 对齐）与动态 ELF 生成器（PT_INTERP/PT_DYNAMIC/DT_HASH/PLT/GOT/eager binding） |
 | `src/native_runtime.hpp/.cpp` | 原生后端基础运行时：纯系统调用机器码（write/mmap/exit_group、打印、分配器、字符串/数组基础、args、panic） |
 | `src/native_rt_str.hpp/.cpp` | 原生运行时字符串/数组辅助（完整 String/Array 方法、parse_int/parse_float、堆排序） |
 | `src/native_rt_float.hpp/.cpp` | 原生 Float 格式化（精确 15 位有效数字 `%g`） |
@@ -62,14 +62,17 @@ Sema（名称解析、类型检查、类型推断、trait 检查、模式穷尽�
 | `src/native_rt_io.hpp/.cpp` | 原生 env/read_line/文件/时钟/sleep/exec 运行时 |
 | `src/native_rt_json.hpp/.cpp` | 原生 JSON 运行时（parse/stringify/pretty/eq/访问器） |
 | `src/native_rt_math.hpp/.cpp` | 原生数学函数（sin/cos/tan/log/exp/pow） |
-| `src/native_rt_net.hpp/.cpp` | 原生 TCP 运行时（listen/accept/read/write/close/connect） |
+| `src/native_rt_net.hpp/.cpp` | 原生 TCP 运行时（listen/accept/read/write/close/connect；IPv4/localhost） |
+| `src/native_rt_thread.hpp/.cpp` | 原生线程/Channel/JoinHandle 运行时（clone/futex/TPIDR_EL0、TPIDR 线程身份、panic 捕获与 join 重抛） |
+| `src/native_ffi.hpp/.cpp` | 原生 FFI ABI 表（C 返回宽度）、`--link`→DSO 映射、PLT 标签、`--ffi-abi` 覆盖 |
+| `src/native_rt_ffi.hpp/.cpp` | 原生 FFI 运行时辅助（`h_rt_str_to_cstr`；仅 FFI 路径发射） |
 | `src/x64.hpp/.cpp` | x86-64 机器码编码器 + 静态 ELF64 生成器（独立交付，未接入主构建） |
 | `src/native_codegen.hpp/.cpp` | 原生后端代码生成 v2：AST → AArch64 机器码（8 字节值槽、泛型单态化、闭包、值语义、内建全套、辅助函数按需发射） |
 | `src/main.cpp` | CLI、import 加载、构建目录管理、项目模式、C++ 后端驱动、原生后端驱动（直接写 ELF）、运行/测试子进程 |
 | `runtime/h_runtime.hpp` | header-only 运行时（约 1,700 行）：`Option`/`Result`、`Unit`/`Bottom`、打印/格式化、集合/字符串/数值、I/O、panic、线程/channel、时间/进程/TCP、JSON |
 | `tools/embed_runtime.py` | 把运行时头文件写成 C++ raw string 字面量 `src/runtime_embedded.hpp` |
 
-编译器 release 构建产物 `build/hydrogen` 约 1.7 MB（1,689,424 字节，含嵌入的运行时头文件、格式化器、LSP 与原生后端的运行时发射器/代码生成）；原生后端运行时发射器与代码生成合计约 15,000 行 C++。
+编译器 release 构建产物 `build/hydrogen` 约 1.8 MB（1,828,664 字节，含嵌入的 C++ 运行时头文件、格式化器、LSP 与原生后端运行时/代码生成）；原生后端编码器、运行时发射器与代码生成合计约 19,200 行 C++，全项目 `src/` 约 35,400 行（含生成的嵌入运行时）。
 
 ---
 
@@ -437,12 +440,13 @@ const T& h_const_X() {
   - CLI 检查（11）：version/help/build/emit-cpp/check/no-main/test 目录/args+stdin/缺失文件/缺失 import。
   - 项目检查（8）：`new`、`run`、`build`、`test`、`init`、路径依赖+lockfile、版本不匹配、git 依赖+缓存。
   - 原生后端检查（19）：15 个 `tests/native/*.hy` 运行测试 + 自包含 ELF 验证（无 PATH/CXX、ELF64 AArch64、无 PT_INTERP）+ `auto` 使用原生/回退 + 不支持错误。
-  - 原生运行测试差分（45）：对 `tests/run/*.hy`（48 个）中除 3 个明确未支持项（`ffi_demo`、`threads`、`thread_panic`）外的全部用例，用 `--backend=native` 运行并与 `.out/.exit/.err` 逐字节比较。
-  - 语义探针（36）：`tests/native_probes/*.hy` 逐项与 `.out/.exit/.err` 比对；另有 `tests/native_probes/compile_fail/` 4 个诊断一致探针（由 `tests/native_diff.py` 覆盖）。
+  - 原生运行测试差分（48）：全部 `tests/run/*.hy`（48 个，含 `ffi_demo`、`threads`、`thread_panic`）用 `--backend=native` 运行并与 `.out/.exit/.err` 逐字节比较。
+  - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`（失败/panic 捕获后继续并 exit 1）。
+  - 语义探针（44）：`tests/native_probes/*.hy` 逐项与 `.out/.exit/.err` 比对（含 0.4.0 新增并发/线程 panic/JSON 最短浮点/parse_float hex/运行时 IO/clock 探针）；另有 `tests/native_probes/compile_fail/` 4 个诊断一致探针（由 `tests/native_diff.py` 覆盖）。
   - 格式化器检查（8，含仓库整体 `fmt --check`）、HTTP 示例检查（4）、LSP 检查（8）。
 - `tests/native_diff.py`：全量差分/审计脚本（参考 `--backend=cpp` 与 `--backend=native`；run 48 + probe 36 + compile_fail 4），可生成 `tests/native_diff_report.md` 与 JSON 结果；`--only` 可复现单项。
-- `tests/tools/`：运行时模块独立自测（`rt_str_test`、`rt_float_test`、`rt_map_test`、`rt_io_test`、`rt_json_test`、`rt_math_test`、`rt_net_test`）与 x86-64 编码器自测（`x64_selftest`）。
-- 当前通过：**235 项**（48+1+47+11+8+19+45+36+8+4+8）；另有 4 个原生编译失败探针与独立模块自测通过（以 `python3 tests/run_tests.py` 输出为准）。
+- `tests/tools/`：运行时模块独立自测（`rt_str_test`、`rt_float_test`、`rt_map_test`、`rt_io_test`、`rt_json_test`、`rt_math_test`、`rt_net_test`、`rt_thread_test`）、`ffi_prod_test`、`ffi_proto/`、`perf_probe/` 与 x86-64 编码器自测（`x64_selftest`）。
+- 当前通过：**249 项**（48+1+47+11+8+19+48+44+3+8+4+8）；另有 4 个原生编译失败探针与独立模块自测通过（以 `python3 tests/run_tests.py` 输出为准）。
 - `make test-sanitize`：用 ASan/UBSan 构建编译器（包含新增模块），扫描所有测试/示例的前端，构建全部原生测试，并用带 sanitizer 的生成代码运行代表性程序（含 JSON/系统内建/并发）；当前通过。
 - `make fuzz`：`tests/fuzz_smoke.py`，确定性随机字节/token 流/示例变异（含原生后端构建），当前 270 次编译器运行 0 失败。
 - 基准：`benchmarks/run_bench.py`，覆盖 fib/loop_sum/sieve/sort，对比 C++/Go/Java/Python/Node.js，并测量原生后端；输出校验一致；结果写入 `benchmarks/RESULTS.md` 和 `benchmarks/latest_results.json`。
@@ -467,7 +471,7 @@ const T& h_const_X() {
 
 ## 10. 自研原生后端（ARM64）
 
-原生后端位于 `src/arm64.*`、`src/native_runtime.*`、`src/native_rt_*.{hpp,cpp}` 与 `src/native_codegen.*`，不依赖任何外部工具链生成可执行文件。0.3.0 起覆盖完整核心语言与 JSON/文件/环境/时间/进程/TCP 内建。
+原生后端位于 `src/arm64.*`、`src/native_runtime.*`、`src/native_rt_*.{hpp,cpp}`、`src/native_ffi.*` 与 `src/native_codegen.*`，不依赖任何外部工具链生成可执行文件。0.4.0 起覆盖完整核心语言、并发（线程/Channel）、C/C++ FFI、test 模式以及 JSON/文件/环境/时间/进程/TCP/数学内建。
 
 ### 10.1 机器码编码器与 ELF 生成器（`arm64.*`）
 
@@ -482,27 +486,33 @@ const T& h_const_X() {
 每个模块由独立 C++ 文件发射 AArch64 机器码，遵守统一 ABI：参数 `x0..`/`d0..`，结果 `x0`/`d0`，保留 `x19–x30` 与 `SP`，堆内存只来自基础 bump allocator；模块间按需互相调用（标签在 ELF 构建期解析）。各模块均带独立自测（`tests/tools/rt_*_test.cpp`，生成 ELF 运行并对照 `runtime/h_runtime.hpp` 或宿主参考实现）。
 
 - **`native_runtime.*`（基础运行时）**：`h_rt_write`、`h_rt_exit`、`h_rt_panic`（`panic: <msg>` 到 stderr，退出 101）、`h_rt_i64_to_str`/`h_rt_bool_to_str`、`h_rt_str_concat/str_eq/str_cmp`、`h_rt_alloc/realloc`（bump allocator，`mmap` 16 MB region；0.3.0 修复了分配总大小跨 `mmap` 调用被长度覆盖、导致每次分配重复 mmap 与 `realloc` 复制 16 MB 的缺陷）、`h_rt_arr_new/push/filled`、`h_rt_build_args`、`h_rt_print_str` 等。
-- **`native_rt_str.*`**：String/Array 辅助标签：`h_rt_arr_clone_shallow/slice/contains/sort/reverse/clear/join/pop/insert/remove`（排序为原地堆排序 O(n log n)，比较函数由 codegen 生成）；`h_rt_str_slice/trim/contains/starts_with/ends_with/replace/to_upper/to_lower/repeat/split/chars/hash`；`h_rt_str_parse_int`、`h_rt_str_parse_float`（纯整数大数精确十进制转 double，对齐 `std::stod` 的整串语义；≤19 位有效数字精确，>19 位约 0.13% 随机输入有 1 ulp 差、不接受 hex-float，已记录为限制）。
+- **`native_rt_str.*`**：String/Array 辅助标签：`h_rt_arr_clone_shallow/slice/contains/sort/reverse/clear/join/pop/insert/remove`（排序为原地堆排序 O(n log n)，比较函数由 codegen 生成）；`h_rt_str_slice/trim/contains/starts_with/ends_with/replace/to_upper/to_lower/repeat/split/chars/hash`；`h_rt_str_parse_int`、`h_rt_str_parse_float`（0.4.0 新增 hex-float、精确次正规舍入与 ERANGE 分类；核心 `h_rt_str_parse_float_core` + stod 语义/JSON 语义包装；仍保留十进制 >19 位有效数字的极少数 1 ulp 限制与超长精确次正规返回 None 的限制）。
 - **`native_rt_float.*`**：`h_rt_float_to_str(x0=bits)` 精确十进制 15 位有效数字 `%g` 格式化（大整数精确提取、round-half-even、±0/inf/nan、科学计数与 `%g` 阈值）；40 万+ 随机/边界用例与 glibc/C++ `setprecision(15)` 逐字节 0 差异。
 - **`native_rt_map.*`**：`Map` 头 32B `[len, cap, entries, 0]`，entries 16B `[key,value]` 线性扫描；`new/len/clear/get/set/remove/contains/keys/values/clone`；`eq_fn`/`clone_fn` 回调；Map 键序与 C++ 参考的 `unordered_map` 一致不作保证（JSON 序列化单独按键排序）。
-- **`native_rt_io.*`**：`env`、`read_line`、`read_file`、`write_file`、`now_ms`、`monotonic_ms`、`sleep_ms`、`clock`（开机单调秒，非进程启动相对值）、`exec`（`pipe2`+`clone`+`dup3`+`execve`+`wait4` 捕获 stdout；PATH 搜索；无 ENOEXEC shell 回退）；envp 通过 `h_argv`/`h_argc` 惰性推导，也可由自写 `_start` 调 `h_rt_init_env`。
-- **`native_rt_json.*`**：JSON 节点为 16 字节 `[tag,payload]`（Null/Bool/Int/Float/String/Array/Map）；`h_rt_json_*` 构造器、`parse`（错误消息与字节位置对齐 C++ `JsonParser`，含 `\uXXXX`/代理对/UTF-8）、`stringify`/`stringify_pretty`（对象键排序、2 空格缩进、转义）、`eq`、`is_*`/`as_*`（`as_float` 接受 Int）、`get/at/len`。已知差异：浮点序列化使用 15 位有效数字而非 `to_chars` 最短往返；`parse_float` 对下溢返回 `None` 而 C++ JSON 解析器得 0.0；>19 位有效数字的 parse_float 等同 str 限制。
-- **`native_rt_math.*`**：`h_rt_sin/cos/tan/log/exp/pow` 双精度实现（纯机器码约 990 条指令 + 168B 2/pi 表）：sin/cos 为 Cody-Waite+FMA 三部分缩减与 19/18 阶多项式，|x|≥2^52 走 Payne-Hanek；tan=sin/cos；log 用 m∈[√½,√2)+atanh 级数（次正规先归一化）；exp 用 2-part ln2 缩减+14 阶多项式+分段 2^k 缩放（含次正规/溢出边界）；pow 实现 C99 特殊值语义、整数二进制幂、负指数倒数与 exp/log 回退。独立测试 11092 用例、20+ seeds 通过；常规误差 sin/cos ≤1 ulp、tan ≤3、log ≤2、exp ≤1、pow 普通 ≤~1e-14 相对；大参数/NaN payload/pow 极端指数等限制见头文件。
-- **`native_rt_net.*`**：`h_rt_tcp_listen/accept/read/write/close/connect`；错误文本尽量对齐参考（`socket: ...`/`bind: ...`/`connect: ...` 等）；`connect` 仅支持 IPv4 字面量与 `localhost`（无 DNS/IPv6/TLS），`write` 使用 `MSG_NOSIGNAL` 避免 SIGPIPE；`tcp_read` 对 `maxBytes<=0` 返回 `Ok("")`（C++ 参考映射为 4096，示例/测试均传正值）；已验证 `examples/http_server.hy`、`http_client.hy` 端到端原生运行。
+- **`native_rt_io.*`**：`env`、`read_line`、`read_file`（0.4.0 对齐：目录 → `Ok("")`）、`write_file`（创建模式 0666，对齐 ofstream/fopen）、`now_ms`、`monotonic_ms`、`sleep_ms`、`clock`（0.4.0 对齐：首次调用为纪元、返回自首次调用的单调秒）、`exec`（`pipe2`+`clone`+`dup3`+`execve`+`wait4` 捕获 stdout；PATH 搜索；0.4.0 增加 ENOEXEC `/bin/sh` 回退与 fork/pipe/wait 错误文本对齐）；envp 通过 `h_argv`/`h_argc` 惰性推导，也可由自写 `_start` 调 `h_rt_init_env`。
+- **`native_rt_json.*`**：JSON 节点为 16 字节 `[tag,payload]`（Null/Bool/Int/Float/String/Array/Map）；`h_rt_json_*` 构造器、`parse`（错误消息与字节位置对齐 C++ `JsonParser`，含 `\uXXXX`/代理对/UTF-8；浮点解析用 `h_rt_str_parse_float_json`，对齐 strtod-finite 的下溢/次正规）、`stringify`/`stringify_pretty`（对象键排序、2 空格缩进、转义）、`eq`、`is_*`/`as_*`（`as_float` 接受 Int）、`get/at/len`。0.4.0 起浮点序列化实现**最短往返**（精确十进制展开 + round-trip 搜索 + libstdc++ to_chars 的 fixed/scientific 规则，与 `std::to_chars` 逐字节一致；1500+ 随机/定向与 11594 个离线值 0 mismatch）；不再依赖 float 模块。
+- **`native_rt_math.*`**：`h_rt_sin/cos/tan/log/exp/pow` 双精度实现（纯机器码约 990 条指令 + 168B 2/pi 表）：sin/cos 为 Cody-Waite+FMA 三部分缩减与 19/18 阶多项式，|x|≥2^52 走 Payne-Hanek；tan=sin/cos；log 用 m∈[√½,√2)+atanh 级数（次正规先归一化）；exp 用 2-part ln2 缩减+14 阶多项式+分段 2^k 缩放（含次正规/溢出边界）；pow 实现 C99 特殊值语义、整数二进制幂、负指数倒数与 exp/log 回退。0.4.0 起 NaN 传播按 glibc 规则（一元 NaN 保留符号/payload 并 quiet；定义域错误/±inf → 规范 qNaN；pow 特殊值/NaN 顺序与 libm 逐位一致，新增 53 个 bit-exact 用例）。独立测试 11092 数值用例 + 20+ seeds + NaN 用例通过；常规误差 sin/cos ≤1 ulp、tan ≤3、log ≤2、exp ≤1、pow 普通 ≤~1e-14 相对；大参数/极端指数等限制见头文件。
+- **`native_rt_net.*`**：`h_rt_tcp_listen/accept/read/write/close/connect`；错误文本对齐参考；`connect` 仅支持 IPv4 字面量与 `localhost`（无 DNS/IPv6/TLS）；`write` 使用 `MSG_NOSIGNAL` 避免 SIGPIPE；0.4.0 起 `tcp_read(maxBytes<=0)` 对齐 C++ 参考映射为 4096（再 clamp 1MiB）；已验证 `examples/http_server.hy`、`http_client.hy` 端到端原生运行。
+- **`native_rt_thread.*`**：纯系统调用 AArch64 线程/Channel 运行时。`clone`（tls 参数在 x3 → `CLONE_SETTLS`）创建线程，独立 1MiB mmap 栈；`TPIDR_EL0` 保存当前线程状态（主线程 `_start` 清 0、worker = ThreadState*），`h_rt_panic` 据此在线程内捕获消息、置 done、futex wake、`exit(93)` 而不终止进程；`JoinHandle` 共享状态，`join` 在主线程重抛，`join_capture` 返回消息指针；`Channel<T>` 为自旋锁 + FIFO 链表 + futex 事件字（正确 EAGAIN/EINTR/lost-wakeup），`send` 可按类型 clone_fn 深拷贝；`h_rt_alloc` 全局自旋锁线程安全。独立自测 `tests/tools/rt_thread_test.cpp`。
+- **`native_ffi.*` / `native_rt_ffi.*`**：C ABI 返回宽度表（`atoi/abs` s32→sxtw、`strlen` u64、`sin/cos` f64、`atol/labs/...` 等，未登记 Int 默认 raw 64 位）与 `--ffi-abi name=kind` 覆盖；`--link`→DSO 映射（默认 libc+libm，m/stdc++/gcc_s/pthread/dl/rt，用户 `.so`/路径，未知裸名报错）；`h_rt_str_to_cstr` 生成 NUL 结尾副本（仅 FFI 路径发射）。`src/arm64.*` 的 `buildDynamicElf` 生成 ET_EXEC 动态 ELF（6 phdr、PT_DYNAMIC/DT_HASH/JUMP_SLOT/PLT/GOT、eager binding、数据段 64K 对齐）。FFI 模式入口 `h_ffi_entry` 先保存 ld.so 建立的 glibc TCB 到 `h_ffi_tcb` 再跳 `_start`，每次 C 调用前在 `h_ffi_prev_state` 与 TPIDR_EL0 间切换，返回后恢复；无 extern 的静态路径不发射这些代码。详细设计见 `docs/FFI_DESIGN.md`。
 
 ### 10.3 代码生成（`native_codegen.*`）
 
-0.3.0 重写为 v2 值模型/调用约定：
+0.3.0 重写为 v2 值模型/调用约定；0.4.0 增加并发/FFI/test 模式与性能快速路径：
 
 - **值模型**：统一 8 字节槽；Int/Bool 原始值；Float IEEE-754 位模式；String 指针（长度在 `[ptr-8]`）；Array `[len,cap,data...]`；Struct 字段槽；Enum/Option/Result/Json 16 字节标签块（tag+payload 槽）；Map 运行期头指针；Closure `[code_ptr, captures...]`；Unit=0。
-- **调用约定**：非 Float 参数依次 `x0–x7`，Float 参数依次 `d0–d7`；返回 `x0`/`d0`；闭包环境指针放 `x8`；生成代码可用 `x0–x18`/`x29`/`x30`/`SP`，不碰 `x19–x28`（运行时按 AAPCS 保留）。
+- **调用约定**：非 Float 参数依次 `x0–x7`，Float 参数依次 `d0–d7`；返回 `x0`/`d0`；闭包环境指针放 `x8`；0.3.0 生成代码不碰 `x19–x28`（运行时按 AAPCS 保留）；0.4.0 起标量局部变量可提升到 `x19–x28`（共 10 个，含原 X20；线程身份改用 TPIDR_EL0），函数按需保存/恢复这些 callee-saved 寄存器。
 - **泛型/方法**：泛型函数、方法、结构体/枚举、trait impl 单态化；类型替换表 `subst_`；按需实例化队列 `work_`；trait 静态分派解析 `trait_impls`；内建方法、固有/静态方法、trait 方法、字段函数调用。
 - **值语义**：`needsClone`（Array/Struct/Enum/Map）+ `isFreshExpr` 判定；参数/self 借用，逃逸/赋值/返回时克隆；`evalOwned`；数组/映射方法对元素按需克隆；结构体/枚举嵌套复制经 `h_copy_block`/clone helper。
 - **辅助函数按需发射**：clone/eq/str/cmp/fmod/format 等 helper 通过工作队列生成；String/Int/Float/Bool/Json 等格式与比较 helper 复用运行时标签；动态格式字符串由生成代码构造参数数组并调用 `h_rt_format_args`（对齐 `h::format` 的 `{}`/`{{`/`}}`/错误消息）。
 - **语言覆盖**：`let`/`var`、块、`if`/`else`、`while`、`loop`、`for`（范围/数组/字符串）、`break`/`continue`/`return`/`?`、`match`（含嵌套）、结构体、枚举、泛型、trait、闭包/函数值（按值捕获、嵌套 lambda、const lambda、字段函数）、`Array`/`String`/`Map`/`Option`/`Result`/`Int`/`Float`/`Bool`/`Json` 的完整方法与内建、`eprintln`、`print/println/format`（字面量与动态）、`str/int/float` 转换、panic/assert/exit、`args`、`env/read_line/read_file/write_file/now_ms/monotonic_ms/sleep_ms/clock/exec`、JSON 全套、TCP 全套、数学函数。
 - **求值顺序**：与 g++ 参考后端实测一致：调用参数/接收者/`println`/`format` 参数自左到右；二元运算左侧先求值；`println` 参数先全部求值存槽再按格式输出（从而保持引用可见性，如 `println("{} {}", a2, a2.pop())` 与参考一致）。
 - **常量**：惰性初始化一次并缓存（数据段全局指针槽 → 首次使用求值、堆槽保存、后续直接读取）。
-- **优化（0.3.0 基础轮）**：简单右操作数（字面量/局部变量/一元）直接寄存器运算避免栈往返；局部变量 `=`/复合赋值直接槽操作；局部数组 `push`/变更方法直接槽写回；数组索引读写快速路径；方法接收者先求值后参数；`Array.sort` 改走运行时 O(n log n) 堆排序；按需 helper 避免重复代码；动态格式单次拼接。未做：寄存器分配、SSA、内联、常量折叠、死代码消除、循环优化。
+- **优化（0.3.0 基础轮）**：简单右操作数（字面量/局部变量/一元）直接寄存器运算避免栈往返；局部变量 `=`/复合赋值直接槽操作；局部数组 `push`/变更方法直接槽写回；数组索引读写快速路径；方法接收者先求值后参数；`Array.sort` 改走运行时 O(n log n) 堆排序；按需 helper 避免重复代码；动态格式单次拼接。
+- **优化（0.4.0 第一轮）**：标量局部变量（Int/Bool/Float/String，含参数/let/var/for 迭代变量）按函数静态计数提升到 `x19–x28`（10 个 callee-saved 寄存器，按需在序言保存/尾声恢复；`ldLocal`/`stLocal` 透明重定向到寄存器；模式绑定/闭包/聚合变量不入寄存器）；整数复合赋值（`+=/-=/*=/&=|=|^=/=/=/%/<=/>>=`）直接寄存器操作（小立即数用 addi/subi，除/模/移位保留零与范围检查 panic 语义）；整数二元算术/比较与 while/if 整数条件分支融合（免物化 0/1）；0/1 参数调用直接 `bl`，多参数叶子直接装入 x0–x7/d0–d7（免栈搬运）；Int 数组 `sort` 直连运行时 `h_rt_arr_sort_int`（免比较器回调）。未做：Array<Bool> 位打包、排序内联/内省排序、运行时字复制、SSA/图着色、内联、循环优化（见 `docs/PERF_PLAN.md`）。
+- **并发**：`spawn`/`channel` 内建与 `Channel<T>` 方法、`JoinHandle.join()` 直接调用运行时 `h_rt_thread_spawn/join` 与 `h_rt_channel_*`；`send` 按元素类型传 clone 回调；闭包作为 `spawn` 参数使用现有 `evalLambda` 堆闭包。
+- **FFI**：`NativeCodegen` 增加 `NativeFfiOptions`（includes/libs/ffiAbi）；存在 `extern` 声明时 `generate()` 走动态 ELF 分支：收集 import、按 ABI 表决定返回扩展、生成 PLT 标签、String 参数经 `h_rt_str_to_cstr`、返回值按 S32/U32/Bool/Float/CStr/Unit 处理；调用点 `bl h_plt_<sym>`；入口 `h_ffi_entry` + `h_ffi_tcb`/`h_ffi_prev_state` 完成 glibc TCB 与 H 线程状态切换；无 extern 程序走原静态 ELF 路径（不发射 FFI 辅助）。
+- **test 模式**：`generate(true)` 不要求用户 `main`；每个 `test` 块发射为 `h_test_<index>` 函数（普通无边参数 ABI）；`h_main` 为测试运行器：分配 8B 闭包槽填入测试函数地址 → `h_rt_thread_spawn` → `h_rt_thread_join_capture`；成功打印 `test <name> ... ok`，失败打印 `test <name> ... FAILED: <msg>` 到 stderr 并继续；结束打印 `N passed, M failed`，有失败返回 1；无测试打印 `no tests found` 返回 0；输出格式对齐 C++ 参考。
 - **错误与限制**：未支持构造抛 `NativeUnsupported`（带位置，`--backend=native` 报 `native backend: ...`，`auto` 回退 C++）。已知限制见 README 4.20/8 与 `tests/native_diff_report.md`。
 
 ### 10.4 x86-64 编码器与 ELF 生成器（`src/x64.*`，独立交付）
@@ -513,8 +523,8 @@ const T& h_const_X() {
 
 ### 10.5 验证与基准
 
-- 测试见第 8 节：`tests/native/` 19 项、`native_run_parity` 45 项、`tests/native_probes/` 36 项、`tests/native_diff.py` 差分审计、各运行时模块独立自测、sanitizer/fuzz。
-- 基准（ARM64，对比见 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md)）：原生后端 0.2 的 5.3–7.9x C++ 差距在 0.3 中缩小到约 3.9–6.2x（`fib` 5.40x、`sieve` 6.18x、`sort` 3.91x；`loop_sum` 受 C++ 闭式优化影响不具可比性），编译约 2.8–3.1 ms、ELF 约 68 KB。
+- 测试见第 8 节：`tests/native/` 19 项、`native_run_parity` 48 项、`tests/native_probes/` 44 项、`native_test` 3 项、`tests/native_diff.py` 差分审计、各运行时模块独立自测（含线程/FFI）、sanitizer/fuzz。
+- 基准（ARM64，对比见 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md)）：0.4.0 第一轮优化后原生与 `-O3` C++ 的差距进一步缩小（fib 约 3.1x、sieve 约 5.6x、sort 约 3.2x；`loop_sum` 受 C++ 闭式优化影响不具可比性；真实循环接近 Go），编译约 3 ms、ELF 约 69 KB；剩余优化见 `docs/PERF_PLAN.md`。
 
 ## 11. 工具链模块
 
@@ -547,10 +557,10 @@ const T& h_const_X() {
 
 ## 12. 后续工作
 
-见 [ROADMAP.md](ROADMAP.md)。0.3.0 之后优先级：
+见 [ROADMAP.md](ROADMAP.md)。0.4.0 之后优先级：
 
-1. 原生后端：并发（clone/futex）与 FFI、剩余运行时限制、寄存器分配/SSA/内联/循环优化（目标 ≤2x C++）、x86-64 H 后端（复用 `x64.*`）、自举。
-2. 类型系统：`dyn Trait`、trait 默认方法/关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型。
-3. 工具链：调试器/DWARF、LSP 补全/重命名/文档符号、包注册表/发布、正则/TLS/加密/压缩标准库、Windows/macOS。
-4. 语言：宏、反射、`unsafe`、async/await、结构化并发。
-5. 质量：C++ 单元测试、覆盖率、CI 矩阵、差分测试与持续基准。
+1. 原生后端补全与性能：TCP DNS/IPv6；FFI 阶段二/三（[ffi] abi、头文件解析/校验、数据符号/回调、`--ffi-symbol`、线程内 FFI）；按 `docs/PERF_PLAN.md` 实施 P0/P1（Array<Bool> 位打包、排序内联/内省排序、运行时字复制、Array.push 内联、Map 哈希、字符串构建器、目标导向代码生成等）；性能目标接近 C++ 参考并快于 Go/Java。
+2. 切换默认后端并彻底移除 C++ 后端/外部语言工具链（固化 golden、删除 `codegen.*`/`h_runtime.hpp`/embed 流程；编译器自身仍用 C++20 构建直到自举）。
+3. 新功能（默认顺序）：语言特性（trait 默认方法、`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、迭代器协议、有界 channel/结构化并发）→ 标准库（正则、HTTP 高级封装、日期时间、压缩、日志）→ 工具链（LSP 补全/重命名、调试器 DWARF、包注册表）。
+4. x86-64 Linux 原生后端（复用 `x64.*`，Windows Docker 实机验证）→ x86-64 Windows 目标（PE64）。
+5. 自举与质量：CI 矩阵、持续基准、差分测试、覆盖率。

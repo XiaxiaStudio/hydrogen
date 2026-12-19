@@ -1,5 +1,7 @@
 #include "native_runtime.hpp"
 
+#include "native_rt_thread.hpp"
+
 namespace {
 
 using namespace a64;
@@ -46,6 +48,9 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     a.addGlobal("h_argv", 0);
     a.addGlobal("h_heap_ptr", 0);
     a.addGlobal("h_heap_end", 0);
+    // Global allocator spinlock shared with the thread runtime (h_rt_alloc and
+    // the thread module's channel/spawn paths both allocate concurrently).
+    a.addGlobal(H_RT_ALLOC_LOCK, 0);
 
     auto strPtr = [&](int reg, const std::string& headerLabel) {
         a.movAbs(reg, headerLabel);
@@ -85,8 +90,25 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     }
 
     // h_rt_panic(msg=x0)
+    // Thread-aware via TPIDR_EL0 (the user thread pointer register):
+    //   * X16 = TPIDR_EL0 == 0  -> main thread: original behaviour, write
+    //     "panic: <msg>\n" to stderr and exit_group(101).
+    //   * X16 != 0              -> worker thread: state = X16; store the message
+    //     data pointer in state->error, publish done=1, futex-wake joiners and
+    //     terminate only this thread with exit(93) (never exit_group). The
+    //     process keeps running; a later join()/join_capture() observes the
+    //     error (join re-panics on the joining thread).
+    // TPIDR_EL0 is per-thread kernel context state: spawn(2) installs it with
+    // clone(CLONE_SETTLS) and emitNativeStart clears it for the main thread.
+    // The worker path takes no locks and uses no heap, and this routine only
+    // touches caller-saved registers (X0-X17) so X19-X30 and SP are preserved.
     {
         a.bind("h_rt_panic");
+        std::string worker = a.newLabel("panic_worker");
+        std::string workerHalt = a.newLabel("panic_worker_halt");
+        a.mrsTpidrEl0(X16);
+        a.cbnz(X16, worker);
+        // ---- main-thread panic: stderr + exit_group(101) ------------------
         saveRegs(a, {X19});
         a.mov(X19, X0);
         a.movz(X0, 2);
@@ -105,6 +127,26 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.bl("h_rt_exit");
         restoreRegs(a, {X19});
         a.ret();
+        // ---- worker-thread panic: X16 = ThreadState*, no locks/heap ------
+        a.bind(worker);
+        a.str(X0, X16, H_TS_ERROR);  // error = H string data pointer
+        a.dmbIsh();                  // publish error before done
+        a.movz(X1, 1);
+        a.addi(X17, X16, H_TS_DONE);
+        a.stlr(X1, X17);             // done = 1, release (futex word)
+        a.addi(X0, X16, H_TS_DONE);
+        a.movz(X1, 1);  // FUTEX_WAKE
+        a.movImm(X2, 0x7FFFFFFFULL);
+        a.movz(X3, 0);
+        a.movz(X4, 0);
+        a.movz(X5, 0);
+        a.movz(X8, 98);  // futex
+        a.svc(0);
+        a.movz(X0, 0);
+        a.movz(X8, 93);  // exit_thread: only the calling thread ends
+        a.svc(0);
+        a.bind(workerHalt);
+        a.b(workerHalt);
     }
 
     // h_rt_print_int(x0 = int64)
@@ -336,6 +378,11 @@ NativeRuntime emitNativeRuntime(Asm& a) {
 
     // h_rt_alloc(x0 = size) -> x0; bump allocator backed by mmap.
     // Layout: chunk header 16 bytes; total at [chunk+8]; user ptr = chunk+16.
+    // Thread-safe: the whole bump/region-expansion sequence is protected by a
+    // global test-and-test-and-set spinlock (ldaxr/stlxr acquire, stlr release)
+    // so concurrent allocations from several threads never hand out the same
+    // block. Only caller-saved registers are used (no saveRegs needed); the
+    // OOM path releases the lock BEFORE panicking.
     {
         a.bind("h_rt_alloc");
         a.addi(X1, X0, 16);
@@ -343,6 +390,26 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.movImm(X2, 0xFFFFFFFFFFFFFFF0ULL);
         a.and_(X1, X1, X2);  // total = align16(size + 16)
         a.mov(X15, X1);       // keep total across the mmap syscall (X1 is length)
+        // ---- acquire global alloc lock (X10 = lock address) --------------
+        a.movAbs(X10, H_RT_ALLOC_LOCK);
+        std::string lockTry = a.newLabel("alloc_lock_try");
+        std::string lockBusy = a.newLabel("alloc_lock_busy");
+        std::string lockGot = a.newLabel("alloc_lock_got");
+        a.movz(X11, 1);
+        a.bind(lockTry);
+        a.ldaxr(X12, X10);
+        a.cbnz(X12, lockBusy);
+        a.stlxr(X13, X11, X10);
+        a.cbnz(X13, lockTry);
+        a.b(lockGot);
+        a.bind(lockBusy);
+        a.clrex();
+        a.yield();
+        a.ldr(X12, X10, 0);
+        a.cbnz(X12, lockBusy);
+        a.b(lockTry);
+        a.bind(lockGot);
+        // ---- critical section --------------------------------------------
         a.movAbs(X2, "h_heap_ptr");
         a.ldr(X3, X2, 0);
         a.movAbs(X4, "h_heap_end");
@@ -380,8 +447,18 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.addi(X9, X3, 8);
         a.str(X15, X9, 0);   // store total at [ret-8]
         a.addi(X0, X3, 16);
+        // ---- release (reload the lock address; do not rely on X10 across
+        // the mmap syscall, even though Linux preserves it) ----------------
+        a.movAbs(X10, H_RT_ALLOC_LOCK);
+        a.movz(X11, 0);
+        a.stlr(X11, X10);
         a.ret();
         a.bind(oom);
+        // Release the lock before panicking: a worker-thread panic exits the
+        // thread, and other threads must not find the allocator locked forever.
+        a.movAbs(X10, H_RT_ALLOC_LOCK);
+        a.movz(X11, 0);
+        a.stlr(X11, X10);
         a.movAbs(X0, rt.msgOom);
         a.addi(X0, X0, 8);
         a.b("h_rt_panic");
@@ -787,6 +864,12 @@ NativeRuntime emitNativeRuntime(Asm& a) {
 void emitNativeStart(a64::Asm& a) {
     using namespace a64;
     a.bind("_start");
+    // TPIDR_EL0 holds the current thread's ThreadState pointer (0 = main
+    // thread) and h_rt_panic reads it with `mrs`. The kernel starts a fresh
+    // process with TPIDR_EL0 == 0, but clear it explicitly at _start: the main
+    // thread's state must be 0 before anything can panic. Worker threads get
+    // their state installed by clone(CLONE_SETTLS) in h_rt_thread_spawn.
+    a.msrTpidrEl0(XZR);
     // Linux AArch64 process entry: sp -> argc, argv[].
     a.ldr(X0, SP, 0);
     a.addi(X1, SP, 8);

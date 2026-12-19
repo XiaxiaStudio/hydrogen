@@ -53,14 +53,29 @@ void emitNativeIoRuntime(Asm& a) {
     const std::string sReadFail = a.addString("failed to read file: ");
     const std::string sWriteOpen = a.addString("cannot open file for writing: ");
     const std::string sWriteFail = a.addString("failed to write file: ");
-    const std::string sPipeErr = a.addString("pipe failed: errno ");
-    const std::string sForkErr = a.addString("fork failed: errno ");
-    const std::string sWaitErr = a.addString("wait failed: errno ");
+    const std::string sPipeErr = a.addString("pipe: ");
+    const std::string sForkErr = a.addString("fork: ");
+    const std::string sShell = a.addString("/bin/sh");
+    const std::string sUnknownErr = a.addString("Unknown error ");
     const std::string sExitPrefix = a.addString("command failed with exit code ");
     const std::string sSigPrefix = a.addString("command failed with signal ");
     const std::string sCmdFailed = a.addString("command failed");
+    const std::string sErrPerm = a.addString("Operation not permitted");
+    const std::string sErrNoent = a.addString("No such file or directory");
+    const std::string sErrBadf = a.addString("Bad file descriptor");
+    const std::string sErrAgain = a.addString("Resource temporarily unavailable");
+    const std::string sErrNomem = a.addString("Cannot allocate memory");
+    const std::string sErrAcces = a.addString("Permission denied");
+    const std::string sErrInval = a.addString("Invalid argument");
+    const std::string sErrNfile = a.addString("Too many open files in system");
+    const std::string sErrMfile = a.addString("Too many open files");
+    const std::string sErrNosys = a.addString("Function not implemented");
     a.addGlobal("h_io_envp", 0);        // cached envp; 0 = derive lazily
     a.addGlobal("h_io_empty_envp", 0);  // NULL envp entry for empty environment
+    // h_rt_clock() epoch: CLOCK_MONOTONIC nanoseconds captured on the first
+    // call (0 = not yet captured).  Matches the C++ reference, whose
+    // clock_seconds() starts its steady_clock epoch at first call.
+    a.addGlobal("h_io_clock_start_ns", 0);
 
     // Loads an H-string pointer (header label + 8) into reg.
     auto hstr = [&](int reg, const std::string& header) {
@@ -408,6 +423,43 @@ void emitNativeIoRuntime(Asm& a) {
         a.ret();
     }
 
+    // h_rt_io_errno_str(x0=positive errno) -> x0=H String (glibc strerror text)
+    // Covers the errnos that pipe2/clone can return (and a few common ones);
+    // unknown values become "Unknown error <N>" like glibc strerror.
+    {
+        a.bind("h_rt_io_errno_str");
+        a.stpPre(X29, X30, SP, -16);
+        a.stpPre(X19, X20, SP, -16);
+        a.mov(X19, X0);
+        struct ErrEnt {
+            int code;
+            const std::string* text;
+        };
+        ErrEnt ents[] = {
+            {1, &sErrPerm},    {2, &sErrNoent},  {9, &sErrBadf},   {11, &sErrAgain},
+            {12, &sErrNomem},  {13, &sErrAcces}, {22, &sErrInval}, {23, &sErrNfile},
+            {24, &sErrMfile},  {38, &sErrNosys},
+        };
+        std::string done = a.newLabel("ees_done");
+        for (const auto& e : ents) {
+            std::string next = a.newLabel("ees_next");
+            a.cmpi(X19, static_cast<uint32_t>(e.code));
+            a.bcond(NE, next);
+            hstr(X0, *e.text);
+            a.b(done);
+            a.bind(next);
+        }
+        a.mov(X0, X19);
+        a.bl("h_rt_i64_to_str");
+        a.mov(X1, X0);
+        hstr(X0, sUnknownErr);
+        a.bl("h_rt_str_concat");
+        a.bind(done);
+        a.ldpPost(X19, X20, SP, 16);
+        a.ldpPost(X29, X30, SP, 16);
+        a.ret();
+    }
+
     // h_rt_io_clock_ms(x0=clockid) -> x0=ms since clock epoch (0 on syscall error)
     {
         a.bind("h_rt_io_clock_ms");
@@ -643,6 +695,9 @@ void emitNativeIoRuntime(Asm& a) {
         a.cmpi(X0, 0);
         a.bcond(GT, readPos);
         a.bcond(EQ, readOk);
+        a.movImm(X9, static_cast<uint64_t>(-21));  // EISDIR
+        a.cmp(X0, X9);
+        a.bcond(EQ, readOk);  // a directory reads as Ok(""), like std::ifstream
         a.movImm(X9, static_cast<uint64_t>(-4));
         a.cmp(X0, X9);
         a.bcond(EQ, readLoop);
@@ -695,7 +750,7 @@ void emitNativeIoRuntime(Asm& a) {
         a.movImm(X0, static_cast<uint64_t>(-100));  // AT_FDCWD
         a.mov(X1, X21);
         a.movImm(X2, 577);  // O_WRONLY|O_CREAT|O_TRUNC
-        a.movImm(X3, 420);  // 0644
+        a.movImm(X3, 438);  // 0666 (same as std::ofstream/fopen; umask applies)
         a.movz(X8, 56);     // openat
         a.svc(0);
         a.cmpi(X0, 0);
@@ -778,13 +833,49 @@ void emitNativeIoRuntime(Asm& a) {
         a.b("h_rt_io_clock_ms");
     }
 
-    // h_rt_clock() -> x0=Float bits (monotonic seconds as double)
+    // h_rt_io_clock_ns(x0=clockid) -> x0=ns since clock epoch (0 on error)
+    {
+        a.bind("h_rt_io_clock_ns");
+        a.subi(SP, SP, 16);
+        a.addi(X1, SP, 0);
+        a.movz(X8, 113);  // clock_gettime
+        a.svc(0);
+        a.cmpi(X0, 0);
+        std::string err = a.newLabel("ckn_err");
+        a.bcond(LT, err);
+        a.ldr(X9, SP, 0);   // tv_sec
+        a.ldr(X10, SP, 8);  // tv_nsec
+        a.movImm(X11, 1000000000ULL);
+        a.mul(X9, X9, X11);
+        a.add(X0, X9, X10);
+        a.addi(SP, SP, 16);
+        a.ret();
+        a.bind(err);
+        a.movz(X0, 0);
+        a.addi(SP, SP, 16);
+        a.ret();
+    }
+
+    // h_rt_clock() -> x0=Float bits
+    // Seconds of CLOCK_MONOTONIC elapsed since the first call to h_rt_clock
+    // (the first call lazily captures the epoch and returns ~0.0), matching
+    // runtime/h_runtime.hpp clock_seconds().  CLOCK_MONOTONIC nanoseconds are
+    // converted to double seconds after subtracting the stored start.
     {
         a.bind("h_rt_clock");
         a.stpPre(X29, X30, SP, -16);
-        a.bl("h_rt_monotonic_ms");
+        a.movz(X0, 1);  // CLOCK_MONOTONIC
+        a.bl("h_rt_io_clock_ns");
+        a.movAbs(X9, "h_io_clock_start_ns");
+        a.ldr(X10, X9, 0);
+        std::string haveStart = a.newLabel("clk_have");
+        a.cbnz(X10, haveStart);
+        a.str(X0, X9, 0);
+        a.mov(X10, X0);
+        a.bind(haveStart);
+        a.sub(X0, X0, X10);  // elapsed ns (unsigned, non-negative)
         a.scvtf(D0, X0);
-        a.movImm(X9, 0x408F400000000000ULL);  // 1000.0
+        a.movImm(X9, 0x41CDCD6500000000ULL);  // 1e9
         a.fmovDX(D1, X9);
         a.fdiv(D0, D0, D1);
         a.fmovXD(X0, D0);
@@ -891,6 +982,34 @@ void emitNativeIoRuntime(Asm& a) {
         a.strReg(XZR, X23, X9);  // argv[n + 1] = NULL
         a.str(X23, SP, 48);
 
+        // ENOEXEC fallback argv: ["/bin/sh", candidate, args..., NULL].
+        // glibc execvp runs /bin/sh with the script path as argv[1] and the
+        // caller's args after it; slot 1 is filled in the child per candidate.
+        a.addi(X0, X22, 3);
+        a.movz(X9, 8);
+        a.mul(X0, X0, X9);
+        a.bl("h_rt_alloc");
+        a.mov(X26, X0);
+        hstr(X9, sShell);
+        a.str(X9, X26, 0);   // fallback[0] = "/bin/sh" (NUL-terminated)
+        a.str(XZR, X26, 8);  // fallback[1] = candidate placeholder
+        a.movz(X24, 0);
+        std::string fbLoop = a.newLabel("ex_fbloop");
+        std::string fbDone = a.newLabel("ex_fbdone");
+        a.bind(fbLoop);
+        a.cmp(X24, X22);
+        a.bcond(GE, fbDone);
+        a.addi(X9, X24, 1);
+        a.ldrReg(X10, X23, X9);   // argv[i + 1] = args[i] C string
+        a.addi(X11, X24, 2);
+        a.strReg(X10, X26, X11);  // fallback[i + 2]
+        a.addi(X24, X24, 1);
+        a.b(fbLoop);
+        a.bind(fbDone);
+        a.addi(X9, X22, 2);
+        a.strReg(XZR, X26, X9);   // fallback[n + 2] = NULL
+        a.str(X26, SP, 80);
+
         // execve candidates (PATH search when cmd has no '/')
         a.ldr(X0, SP, 40);
         a.ldr(X1, SP, 72);
@@ -990,11 +1109,10 @@ void emitNativeIoRuntime(Asm& a) {
         a.movImm(X9, static_cast<uint64_t>(-4));
         a.cmp(X0, X9);
         a.bcond(EQ, waitLoop);
-        a.neg(X1, X0);
-        hstr(X0, sWaitErr);
-        a.bl("h_rt_io_err_num");
+        // Any other wait4 failure: the C++ reference leaves status == 0
+        // (WIFEXITED(0) is true, exit code 0) and returns Ok(output); match it.
         std::string epilogue = a.newLabel("ex_ret");
-        a.b(epilogue);
+        a.b(waitDone);
 
         a.bind(waitDone);
         a.ldr(X9, SP, 32);
@@ -1037,11 +1155,17 @@ void emitNativeIoRuntime(Asm& a) {
         a.bl("h_rt_io_err_num");
         a.b(epilogue);
 
-        // pipe2 / clone failures
+        // pipe2 / clone failures: "pipe: <strerror>" / "fork: <strerror>"
+        // (same texts as runtime/h_runtime.hpp exec_capture).
         a.bind(pipeFail);
-        a.neg(X1, X0);
+        a.neg(X0, X0);
+        a.bl("h_rt_io_errno_str");
+        a.mov(X1, X0);
         hstr(X0, sPipeErr);
-        a.bl("h_rt_io_err_num");
+        a.bl("h_rt_str_concat");
+        a.mov(X1, X0);
+        a.movz(X0, 1);
+        a.bl("h_rt_io_make_block");
         a.b(epilogue);
 
         a.bind(forkFail);
@@ -1052,9 +1176,14 @@ void emitNativeIoRuntime(Asm& a) {
         a.ldr(X0, SP, 16);
         a.movz(X8, 57);
         a.svc(0);
-        a.neg(X1, X25);
+        a.neg(X0, X25);
+        a.bl("h_rt_io_errno_str");
+        a.mov(X1, X0);
         hstr(X0, sForkErr);
-        a.bl("h_rt_io_err_num");
+        a.bl("h_rt_str_concat");
+        a.mov(X1, X0);
+        a.movz(X0, 1);
+        a.bl("h_rt_io_make_block");
         a.b(epilogue);
 
         // ---------------- child ----------------
@@ -1089,7 +1218,10 @@ void emitNativeIoRuntime(Asm& a) {
         a.ldr(X19, SP, 56);  // candidates
         a.ldr(X20, SP, 48);  // argv
         a.ldr(X21, SP, 64);  // envp
+        a.ldr(X22, SP, 80);  // ENOEXEC fallback argv
         std::string execLoop = a.newLabel("ex_cexec");
+        std::string execNext = a.newLabel("ex_cnext");
+        std::string execShell = a.newLabel("ex_cshell");
         a.bind(execLoop);
         a.ldr(X0, X19, 0);
         a.cbz(X0, childFail);
@@ -1097,6 +1229,18 @@ void emitNativeIoRuntime(Asm& a) {
         a.mov(X2, X21);
         a.movz(X8, 221);  // execve
         a.svc(0);
+        a.movImm(X9, static_cast<uint64_t>(-8));  // -ENOEXEC
+        a.cmp(X0, X9);
+        a.bcond(NE, execNext);
+        // execvp shell fallback: /bin/sh <candidate> <args...>
+        a.ldr(X9, X19, 0);
+        a.str(X9, X22, 8);
+        a.ldr(X0, X22, 0);
+        a.mov(X1, X22);
+        a.mov(X2, X21);
+        a.movz(X8, 221);
+        a.svc(0);
+        a.bind(execNext);
         a.addi(X19, X19, 8);
         a.b(execLoop);
         a.bind(childFail);

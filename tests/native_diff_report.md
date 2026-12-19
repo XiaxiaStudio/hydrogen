@@ -6,43 +6,43 @@
 
 | 项 | 值 |
 |---|---|
-| 生成时间 | 2026-12-19 04:01:53 +0800 |
+| 生成时间 | 2026-12-19 09:53:11 +0800 |
 | 调用命令 | `python3 tests/native_diff.py --write-report` |
-| 编译器 | `Hydrogen (H) 0.3.0`；sha256 `91b9bad71920d27822b86c739db96391f7bb93999886118ccaf254f4a9a15856`；mtime 2026-12-19 03:57:02  |
+| 编译器 | `Hydrogen (H) 0.4.0`；sha256 `90bfcc5c1a05fdf983986bd74b75ffdd11be426f1efed7220452903f65d57670`；mtime 2026-12-19 09:37:57  |
 | 编译器路径 | `build/hydrogen` |
 | 主机 | Linux / `aarch64`；Linux-6.18.65+rpt-rpi-2712-aarch64-with-glibc2.41 |
 | 后端 | 参考 `--backend=cpp`；原生 `--backend=native`（显式，不回退） |
-| 用例 | run 48 + probe 36 + compile_fail 4；`--only` 过滤：无 |
+| 用例 | run 48 + probe 44 + compile_fail 4；`--only` 过滤：无 |
 | 产物与 cwd | `.hydrogen/native_diff/{work,ref,native}`；构建/运行 cwd 为 `work/`（`io.hy` 的 `.hydrogen/io_test.txt` 在其内） |
 | 超时/环境 | 编译 60s，运行 10s；`HYDROGEN_TEST_ENV=yes`；`argv[0]=hydrogen-test`；无 `.in` 时空 EOF stdin |
 | 运行期间编译器变化 | 否 |
 | 结果时效 | 本报告为截至生成时间与编译器 sha256 的 as-of 快照；若之后重建 `build/hydrogen`（例如后续模块集成/修复）请重跑刷新，以新快照与编译器哈希为准。 |
-| 脚本规模 | `tests/native_diff.py`：1924 行 / 86.3 KB（单文件、仅标准库；早期内嵌的长篇报告文本已改为按本次结果动态生成） |
+| 脚本规模 | `tests/native_diff.py`：2001 行 / 93.0 KB（单文件、仅标准库；早期内嵌的长篇报告文本已改为按本次结果动态生成） |
 
 - **参考校验**：C++ 后端构建成功、正常退出（无信号）、退出码等于 `.exit`、stdout 等于 `.out`（若有）、stderr 满足 `.err` 子串规则（无 `.err` 时为空），否则为 `ref-fail` 且不运行原生后端。
 - **原生判定**：构建失败且 stderr 含 `native backend:` → `native-unsupported`；否则构建成功即同 args/stdin/cwd 运行并比较 stdout（逐字节）、退出码（信号归一 128+signal）、stderr（逐字节，panic 信息须一致）；超时/崩溃/非 unsupported 构建失败均判 `native-mismatch`。
 - **编译失败探针**：参考必须拒绝（非 0，且含 `.err` 子串）；原生须退出码相同且 stderr 逐字节一致，否则 mismatch。
 - **副作用与顺序**：所有用例串行执行；脚本先清空 `.hydrogen/native_diff/` 再重建产物；`--only <name>` 复现单个用例（详细加 `-v`）；`--json -` 输出机器可读结果；`--list` 列出用例名。
 - **限制**：探针 `.out` 为按语言规范/参考语义人工核对写入（可反向校验参考）；run 测试的“源码推断特性”为启发式正则；mismatch 的最小复现以探针源码给出（run 测试给路径与首次差异，未做自动语句级缩减）；若运行期间 `build/hydrogen` 被重建，末尾 sha256 检查会警告但本次结果可能混合版本。
+- **覆盖边界**：差分范围为 `tests/run`（48）+ `tests/native_probes`（含 compile_fail）；不运行 `--backend=native` test 模式（由 `tests/run_tests.py` 的 native_test ×3 覆盖）、`examples/`、benchmarks、性能/内存；TCP 因 run 无 TCP 用例未纳入（由 examples 与 `tests/tools/rt_net_test.cpp` 另行验证）；FFI 未加专用探针（由 `run/ffi_demo` 与 `tests/tools/ffi_prod_test.cpp` 覆盖；探针运行器支持 `.flags`/`.args`/`.in`，按任务约定本轮未加 FFI 探针）。`probe/runtime_io_edges` 依赖脚本在 `.hydrogen/native_diff/work/noexec_fixture` 准备的 0755 无 shebang 文本（exec ENOEXEC shell 回退）。
 - **脚本与维护**：`tests/native_diff.py` 为单文件（仅 Python 标准库），自动发现 `tests/run/*.hy`、`tests/native_probes/*.hy` 与 `compile_fail/*.hy`；报告中的汇总、分组、mismatch 差异/最小复现、优先级（P0/Pn）全部由本次结果计算，避免硬编码结果。新增探针只需放入 `.hy` 并配套同名 `.out/.exit/.err/.features`（compile_fail 用 `.err`）；`.features` 为逗号分隔标签。`--json` 输出包含 `summary`、`mismatches`、`primary_gap_run`、`source_feature_run`、`cases` 等字段，可接入 CI；完整命令见 6.4。
 
 ## 2. 汇总
 
 | 类别 | 总数 | native-pass | native-mismatch | native-unsupported | ref-fail |
 |---|---|---|---|---|---|
-| `tests/run` 运行测试 | 48 | 45 | 0 | 3 | 0 |
-| 语义探针 `tests/native_probes/*.hy` | 36 | 36 | 0 | 0 | 0 |
+| `tests/run` 运行测试 | 48 | 48 | 0 | 0 | 0 |
+| 语义探针 `tests/native_probes/*.hy` | 44 | 44 | 0 | 0 | 0 |
 | 编译失败探针 `tests/native_probes/compile_fail/*.hy` | 4 | 4 | 0 | 0 | 0 |
-| **合计** | **88** | **85** | **0** | **3** | **0** |
+| **合计** | **96** | **96** | **0** | **0** | **0** |
 
 **判定：PASS** — 退出码 `0`（`native-unsupported` 不计为失败；存在 mismatch 或 ref-fail 时为 1）。
 
 要点：
 
-- `tests/run`：`native-pass` 45/48、`native-mismatch` 0、`native-unsupported` 3、`ref-fail` 0。
-  - 通过项：`run/alias`、`run/alias2`、`run/alias3`、`run/basic`、`run/bool_array`、`run/closures_loops`、`run/collections`、`run/concrete_trait_impl`、`run/const_lambda`、`run/control`、`run/errors`、`run/exit`、`run/filled`、`run/flow`、`run/functions`、`run/generic_enum`、`run/generic_enum_static`、`run/generic_infer`、`run/generic_method_generic_fn`、`run/generic_methods`、`run/generics`、`run/generics_more`、`run/higher_order_values`、`run/import_main`、`run/infer_literals`、`run/int_limits`、`run/io`、`run/json_builtins`、`run/main_int`、`run/map_fn`、`run/map_struct`、`run/match_neg`、`run/misc`、`run/more`、`run/panic`、`run/print_generic`、`run/readme_sample`、`run/readme_sample2`、`run/reduce_fn`、`run/slices`、`run/sys_builtins`、`run/traits`、`run/traits_generic_more`、`run/traits_more`、`run/types_order`。
-  - 未支持项（按首个阻断特性）：`线程/Channel` 2 项（`run/thread_panic`、`run/threads`）；`FFI` 1 项（`run/ffi_demo`）。
-- 语义探针：`native-pass` 36/36、`native-mismatch` 0、`native-unsupported` 0、`ref-fail` 0。
+- `tests/run`：`native-pass` 48/48、`native-mismatch` 0、`native-unsupported` 0、`ref-fail` 0。
+  - 通过项：`run/alias`、`run/alias2`、`run/alias3`、`run/basic`、`run/bool_array`、`run/closures_loops`、`run/collections`、`run/concrete_trait_impl`、`run/const_lambda`、`run/control`、`run/errors`、`run/exit`、`run/ffi_demo`、`run/filled`、`run/flow`、`run/functions`、`run/generic_enum`、`run/generic_enum_static`、`run/generic_infer`、`run/generic_method_generic_fn`、`run/generic_methods`、`run/generics`、`run/generics_more`、`run/higher_order_values`、`run/import_main`、`run/infer_literals`、`run/int_limits`、`run/io`、`run/json_builtins`、`run/main_int`、`run/map_fn`、`run/map_struct`、`run/match_neg`、`run/misc`、`run/more`、`run/panic`、`run/print_generic`、`run/readme_sample`、`run/readme_sample2`、`run/reduce_fn`、`run/slices`、`run/sys_builtins`、`run/thread_panic`、`run/threads`、`run/traits`、`run/traits_generic_more`、`run/traits_more`、`run/types_order`。
+- 语义探针：`native-pass` 44/44、`native-mismatch` 0、`native-unsupported` 0、`ref-fail` 0。
 - 编译失败探针：`native-pass` 4/4（`native-pass` = 两个后端给出相同前端诊断）。
 - 本次未发现 `native-mismatch`。
 
@@ -53,11 +53,12 @@
 | rt-io（文件/环境/时间/进程内建） | native-pass（已集成） | `run/io`、`run/sys_builtins` |
 | rt-json（JSON 解析/序列化/构造器） | native-pass（已集成） | `run/json_builtins` |
 | rt-math（sin/cos/tan/log/exp/pow） | native-pass（已集成） | `probe/math_functions` |
-| rt-net / TCP | 未覆盖（`tests/run` 无 TCP 用例） | 建议用 `examples/http_server.hy`/`http_client.hy` 原生构建运行另行验证 |
-| 线程/Channel | native-unsupported（待集成） | `run/threads`、`run/thread_panic` |
-| FFI（extern "C"） | native-unsupported（待集成） | `run/ffi_demo` |
+| rt-net / TCP | 差分未覆盖（`tests/run` 无 TCP 用例；rt-net 已集成，由 examples/tests/tools 另行验证） | `examples/http_server.hy`/`http_client.hy`、`tests/tools/rt_net_test.cpp` |
+| 线程/Channel（rt-thread） | native-pass（已集成） | `run/threads`、`run/thread_panic` |
+| FFI（rt-ffi，动态 ELF） | native-pass（已集成） | `run/ffi_demo` |
+| native test 模式 | 差分未覆盖（本脚本不运行 test 模式；由 run_tests.py 覆盖） | `tests/run_tests.py` native_test ×3 |
 
-**模块结论（as-of）**：rt-io 已集成，`run/io` 与 `run/sys_builtins` native-pass；rt-json 已集成，`run/json_builtins` native-pass；rt-math 已集成，`probe/math_functions` native-pass；剩余 unsupported run 测试：`run/ffi_demo`、`run/thread_panic`、`run/threads`。
+**模块结论（as-of）**：rt-io 已集成，`run/io` 与 `run/sys_builtins` native-pass；rt-json 已集成，`run/json_builtins` native-pass；rt-math 已集成，`probe/math_functions` native-pass；线程/Channel 已集成，`run/threads` 与 `run/thread_panic` native-pass；FFI 已集成，`run/ffi_demo` native-pass；本次无 unsupported run 测试；rt-net/TCP 与 native test 模式不在本差分脚本覆盖范围（见 6.4）。
 
 ## 3. native-mismatch 详情（最高优先级）
 
@@ -65,7 +66,7 @@
 
 ## 4. 语义探针结果
 
-探针位于 `tests/native_probes/`：`.out`/`.exit`/`.err` 声明参考期望，`.features` 标注覆盖特性；脚本用 C++ 参考后端校验期望后再与原生差分。`compile_fail/*.hy` 为前端诊断探针（for 迭代约束、match 穷尽性、常量循环依赖）。
+探针位于 `tests/native_probes/`：`.out`/`.exit`/`.err` 声明参考期望，`.features` 标注覆盖特性；脚本用 C++ 参考后端校验期望后再与原生差分。`compile_fail/*.hy` 为前端诊断探针（for 迭代约束、match 穷尽性、常量循环依赖）。0.4.0 新增 8 个并发/运行时对齐探针；FFI 专用探针未添加（由 `run/ffi_demo` 与 `tests/tools/ffi_prod_test.cpp` 覆盖）；`native test` 模式与 TCP 不在本差分脚本覆盖范围（见 6.4）。
 
 | 探针 | 状态 | 覆盖特性 | 首个阻断特性 | 差异/错误摘要 | 描述 |
 |---|---|---|---|---|---|
@@ -76,6 +77,9 @@
 | `probe/array_methods_basic` | pass | `数组方法` | — | `与参考一致` | 探针：Array 常用方法（pop/insert/remove/reverse/contains/first/last/slice/join/sort） |
 | `probe/array_methods_hof` | pass | `数组方法、数组高阶方法、闭包/函数值` | — | `与参考一致` | 探针：数组高阶方法（map/filter/reduce/any/all/find） |
 | `probe/array_sort_int` | pass | `数组方法` | — | `与参考一致` | 探针：Array<Int> sort 边界（空/单元素/重复/INT64 边界） |
+| `probe/channel_basic` | pass | `并发/Channel` | — | `与参考一致` | 探针：Channel 基本语义（FIFO/try_recv Option/close/排空/多类型，单线程确定性） |
+| `probe/channel_closed_panic` | pass | `并发/Channel、panic 语义` | — | `与参考一致` | 探针：向已关闭 Channel 发送应 panic（错误信息与退出码 101 对齐参考） |
+| `probe/clock_epoch` | pass | `时钟纪元、系统内建边界` | — | `与参考一致` | 探针：clock() 首调用纪元与单调性、monotonic_ms/now_ms 基本断言（避免依赖绝对时间/不稳定断言） |
 | `probe/closure_capture_value` | pass | `闭包/函数值、值语义` | — | `与参考一致` | 探针：闭包按值捕获（外部变量之后修改不影响闭包；数组/结构体捕获独立；每次调用局部状态独立） |
 | `probe/const_lazy_init` | pass | `常量惰性初始化` | — | `与参考一致` | 探针：常量惰性初始化：未使用不求值，首次使用后才初始化且只求值一次 |
 | `probe/enum_value_semantics` | pass | `枚举、match、值语义` | — | `与参考一致` | 探针：枚举值语义（带负载枚举赋值独立、方法 self、match 解构、枚举数组） |
@@ -85,6 +89,7 @@
 | `probe/float_nan_compare` | pass | `浮点比较(NaN)、浮点运算` | — | `与参考一致` | 探针：NaN 参与浮点比较与 min/max 时的 IEEE 语义（对照 C++ 参考） |
 | `probe/float_ops` | pass | `浮点运算` | — | `与参考一致` | 探针：浮点常规语义（算术/比较/取模/无穷/舍入/sqrt/转换/复合赋值，不依赖浮点打印） |
 | `probe/float_parse` | pass | `浮点解析、数值转换` | — | `与参考一致` | 探针：float(String)/parse_float 的小数、指数、特殊值与非法输入（对照 C++ stod） |
+| `probe/float_parse_hex` | pass | `浮点解析(hex)、数值转换` | — | `与参考一致` | 探针：parse_float/float(String) 的 hex-float、次正规 ERANGE 与普通十进制语义（对照 std::stod） |
 | `probe/float_print` | pass | `浮点打印/格式化` | — | `与参考一致` | 探针：Float 打印/格式化/str 应与 C++ 参考（setprecision(15)）一致 |
 | `probe/format_nonliteral` | pass | `非字面量格式字符串` | — | `与参考一致` | 探针：运行期变量格式字符串（println/format 的 fmt 不是字面量） |
 | `probe/int_bounds` | pass | `整数边界` | — | `与参考一致` | 探针：整数边界（回绕、INT64_MIN 的 abs/neg/div/mod、str/int 往返、移位、min/max） |
@@ -95,16 +100,20 @@
 | `probe/int_parse_overflow` | pass | `整数解析` | — | `与参考一致` | 探针：int(String) 越界应 panic（参考：invalid Int string），原生不得回绕 |
 | `probe/int_parse_valid` | pass | `整数解析、数值转换` | — | `与参考一致` | 探针：int(String) 合法输入（符号/前导空格/前导零/INT64 边界） |
 | `probe/int_parse_whitespace` | pass | `整数解析` | — | `与参考一致` | 探针：int(String) 对 C++ stoll 前导空白（\t/\n/\r）的处理 |
+| `probe/json_shortest_float` | pass | `JSON 最短浮点、JSON` | — | `与参考一致` | 探针：JSON 最短往返浮点（to_chars 风格）、-0.0、整数值 .0、非有限→null、解析/相等 |
 | `probe/map_value_semantics` | pass | `Map、值语义` | — | `与参考一致` | 探针：Map 访问/复制独立性/insert/remove/keys/values/clear/非字符串键 |
 | `probe/match_exhaustive` | pass | `match、枚举、Option/Result` | — | `与参考一致` | 探针：match 穷尽/嵌套/枚举/字符串/布尔/Option 模式与表达式值 |
 | `probe/math_functions` | pass | `数学函数` | — | `与参考一致` | 探针：sin/cos/tan/log/exp/pow 等浮点数学函数 |
 | `probe/nested_value_semantics` | pass | `值语义、数组值语义、结构体、Map、枚举` | — | `与参考一致` | 探针：复合值语义（结构体含数组/嵌套结构体、结构体数组、Map 值、枚举载荷、方法 self、参数/返回复制） |
 | `probe/option_result_flow` | pass | `Option/Result、match` | — | `与参考一致` | 探针：Option/Result、unwrap_or、match 处理、? 传播、is_some/is_ok |
 | `probe/print_eval_order` | pass | `打印求值顺序` | — | `与参考一致` | 探针：println/print 的格式字面量与参数副作用求值顺序 |
+| `probe/runtime_io_edges` | pass | `系统内建边界、exec/ENOEXEC` | — | `与参考一致` | 探针：系统内建边界（read_file 目录、write_file 目录错误、exec 缺失/目录/失败/ENOEXEC shell 回退；依赖 native_diff.py 在 work cwd 准备的 noexec_fixture） |
 | `probe/string_core` | pass | `字符串核心` | — | `与参考一致` | 探针：字符串核心语义（拼接/比较/转义/Unicode 字节/format/str/合法 int 解析） |
 | `probe/string_iteration` | pass | `字符串迭代` | — | `与参考一致` | 探针：for 迭代字符串（按 UTF-8 字节给出单字节 String） |
 | `probe/string_methods` | pass | `String 方法、字符串核心` | — | `与参考一致` | 探针：String 内建方法（trim/split/contains/starts_with/ends_with/replace/大小写/chars/repeat/slice/parse） |
 | `probe/struct_value_semantics` | pass | `结构体、值语义` | — | `与参考一致` | 探针：结构体值语义（赋值/嵌套复制/方法 self 值语义/参数返回复制） |
+| `probe/thread_panic_join` | pass | `线程/JoinHandle、线程 panic` | — | `与参考一致` | 探针：worker panic 在 join() 时于主线程重抛（先收到 worker 发送值，再 join；退出 101） |
+| `probe/threads_shared` | pass | `并发/Channel、线程/JoinHandle、闭包/函数值` | — | `与参考一致` | 探针：spawn/JoinHandle 共享 Channel（多 worker 聚合排序、闭包按值捕获、worker 关闭 channel） |
 
 ### 4.1 编译失败探针
 
@@ -135,6 +144,11 @@
 | match 穷尽性（运行时 + 编译期）、Option/Result 与 `?` | probe/match_exhaustive、probe/option_result_flow、compile_fail/match_non_exhaustive_int、compile_fail/match_non_exhaustive_enum |
 | 常量直接循环依赖（前端诊断） | compile_fail/const_cycle |
 | eprintln、非字面量格式字符串 | probe/eprintln_basic、probe/format_nonliteral |
+| 并发：Channel FIFO/try_recv/close/排空；多 worker 共享 Channel + 闭包捕获 + JoinHandle join；线程 panic 经 join 传播；向已关闭 Channel 发送 panic | probe/channel_basic、probe/threads_shared、probe/thread_panic_join、probe/channel_closed_panic |
+| 运行时对齐：JSON 最短往返浮点/-0.0/整数值 .0/非有限→null/解析相等；parse_float hex/次正规 ERANGE/溢出/非法；read_file 目录、write_file 目录错误、exec 缺失/目录/ENOEXEC shell 回退；clock 首调用纪元与单调性 | probe/json_shortest_float、probe/float_parse_hex、probe/runtime_io_edges、probe/clock_epoch |
+| FFI（未新增专用探针；由 run/ffi_demo 与 tests/tools 覆盖） | run/ffi_demo、tests/tools/ffi_prod_test.cpp |
+| native test 模式（差分脚本不运行 test 模式；由 run_tests.py 覆盖） | tests/run_tests.py native_test ×3 |
+| TCP（run 无 TCP 用例；由 examples 与 tests/tools 另行验证） | examples/http_server.hy、examples/http_client.hy、tests/tools/rt_net_test.cpp |
 
 ## 5. `tests/run` 覆盖现状
 
@@ -156,7 +170,7 @@
 | `run/control` | pass | `—` | `整数解析、浮点打印/格式化、数学函数、字符串迭代、String 方法、数组方法、match、Map` | `一致` |
 | `run/errors` | pass | `—` | `整数解析、String 方法、数组方法、数组高阶方法、match、闭包/函数值、Option/Result` | `一致` |
 | `run/exit` | pass | `—` | `—` | `一致` |
-| `run/ffi_demo` | unsupported | `FFI` | `浮点打印/格式化、数学函数、FFI` | `extern "C" functions are not supported by the native backend yet` |
+| `run/ffi_demo` | pass | `—` | `浮点打印/格式化、数学函数、FFI` | `一致` |
 | `run/filled` | pass | `—` | `数组方法` | `一致` |
 | `run/flow` | pass | `—` | `match、Option/Result` | `一致` |
 | `run/functions` | pass | `—` | `数组高阶方法、闭包/函数值、泛型` | `一致` |
@@ -186,8 +200,8 @@
 | `run/reduce_fn` | pass | `—` | `数组高阶方法、闭包/函数值` | `一致` |
 | `run/slices` | pass | `—` | `String 方法、数组方法` | `一致` |
 | `run/sys_builtins` | pass | `—` | `String 方法、match、Option/Result、系统内建` | `一致` |
-| `run/thread_panic` | unsupported | `线程/Channel` | `数组方法、闭包/函数值、线程/Channel` | `variable 'h': type 'JoinHandle' is not supported by the native backend yet` |
-| `run/threads` | unsupported | `线程/Channel` | `数组方法、闭包/函数值、线程/Channel` | `variable 'ch': type 'Channel<Int>' is not supported by the native backend yet` |
+| `run/thread_panic` | pass | `—` | `数组方法、闭包/函数值、线程/Channel` | `一致` |
+| `run/threads` | pass | `—` | `数组方法、闭包/函数值、线程/Channel` | `一致` |
 | `run/traits` | pass | `—` | `结构体、泛型、Trait/方法` | `一致` |
 | `run/traits_generic_more` | pass | `—` | `结构体、泛型、Trait/方法` | `一致` |
 | `run/traits_more` | pass | `—` | `结构体、泛型、Trait/方法` | `一致` |
@@ -195,12 +209,7 @@
 
 ### 5.2 未支持 run 测试（按首个阻断特性分组）
 
-| 首个阻断特性 | 测试数 | 测试列表 |
-|---|---|---|
-| `线程/Channel` | 2 | `run/thread_panic`、`run/threads` |
-| `FFI` | 1 | `run/ffi_demo` |
-
-说明：当前 unsupported 仅表示对应特性尚未接入，不是行为错误；这些测试均已有明确的首个阻断错误。
+当前所有 `tests/run` 测试均非 unsupported。
 
 > **rt-io 状态**：`run/io` 与 `run/sys_builtins` 当前均 native-pass（args/read_line/write_file/read_file/env 与 monotonic_ms/now_ms/sleep_ms/exec 均与参考一致）。
 
@@ -233,7 +242,7 @@
 | `整数解析` | 3 | `run/control`、`run/errors`、`run/readme_sample2` |
 | `非字面量格式字符串` | 0 | — |
 
-注：源码推断是正则启发式，仅用于估计依赖面；精确当前阻断以 5.1/5.2 为准。`TCP` 在 `tests/run` 中无直接用例（TCP/HTTP 示例在 `examples/`；rt-net 集成后可用 `examples/http_server.hy`/`http_client.hy` 原生运行另行验证，本脚本默认不运行 examples）；`JSON` 仅 `json_builtins`；`FFI` 仅 `ffi_demo`；`线程/Channel` 为 `threads`/`thread_panic`。
+注：源码推断是正则启发式，仅用于估计依赖面；精确当前阻断以 5.1/5.2 为准。`TCP` 在 `tests/run` 中无直接用例（TCP/HTTP 示例在 `examples/`；rt-net 已集成，由 `examples/http_server.hy`/`http_client.hy` 与 `tests/tools/rt_net_test.cpp` 另行验证，本脚本默认不运行 examples）；`JSON` 仅 `json_builtins`；`FFI` 仅 `ffi_demo`；`线程/Channel` 为 `threads`/`thread_panic`；`native test` 模式由 `tests/run_tests.py` 的 native_test ×3 覆盖（本脚本不运行 test 模式）。
 
 ## 6. 缺口分析与优先级建议
 
@@ -243,19 +252,28 @@
 
 ### 6.2 未支持特性总览（run 首个阻断 + 探针未通过）
 
-| 特性 | run 首个阻断数 | run 测试 | unsupported 探针 |
-|---|---|---|---|
-| `线程/Channel` | 2 | `run/thread_panic`、`run/threads` | — |
-| `FFI` | 1 | `run/ffi_demo` | — |
+当前无 unsupported 用例。
 
 ### 6.3 建议推进顺序（由本次结果自动生成）
 
-- **P1 — 补齐 `线程/Channel`（当前 run 2 项：`run/thread_panic`、`run/threads`）**：实现 spawn/JoinHandle 与 Channel<T>；thread_panic 要求线程内 panic 在 join() 重新抛出（退出 101、stderr 含 `thread boom`），threads 覆盖多生产者、关闭与 try_recv 语义。
-- **P2 — 补齐 `FFI`（当前 run 1 项：`run/ffi_demo`）**：extern "C" 调用与 --include/--link 传参；ffi_demo 覆盖 strlen/atoi/abs/sin/cos，需要链接 libc/libm 并遵守当前调用约定。
+- **P0 — 无（本次全部用例 native-pass）**：共 96 个用例全部 native-pass（run 48/48、probe 44/44、compile_fail 4/4）；mismatch/unsupported/ref-fail 均为 0。保持 `--write-report` 回归；0.4.0 已知非差分限制与未覆盖项见 6.4。
 
-> 排序逻辑：先修复全部已支持子集上的 mismatch；再按 run 测试首个阻断数量/依赖补齐未支持特性；仅探针暴露的缺口（如数学函数）排在 run 缺口之后。若后续 run 测试出现 mismatch，重跑后会自动进入 P0；源码推断表（5.3）可用于预判下一层依赖。
+> 排序逻辑：先修复全部已支持子集上的 mismatch；再按 run 测试首个阻断数量/依赖补齐未支持特性；仅探针暴露的缺口排在 run 缺口之后。当前 0.4.0 快照无 mismatch / unsupported；若后续改动引入 mismatch，重跑后自动进入 P0；非差分限制与未覆盖项见 6.4。
 
-### 6.4 后续验证命令
+### 6.4 0.4.0 剩余限制与非差分覆盖项（as-of；非本次差分失败）
+
+以下来自 0.4.0 的 README/CHANGELOG/ROADMAP 与本次审计范围核对，**不属于** `native-mismatch` 或 `native-unsupported`（本轮二者均为 0）；列出以避免把“差分全 pass”误解为“无已知限制”。
+
+| 方面 | 0.4.0 现状 / 剩余限制 |
+|---|---|
+| **TCP / rt-net** | 仅 IPv4 字面量与 `localhost`，无 DNS/IPv6/TLS；`tests/run` 无 TCP 用例，由 `examples/http_server.hy`/`http_client.hy`（rt-net 已集成，原生端到端验证）与 `tests/tools/rt_net_test.cpp` 覆盖。 |
+| **C/C++ FFI** | 仅主线程（H `spawn` 线程内调用 libc/C++ 不安全）；无头文件解析/自动 ABI 推断/数据符号/回调/可变参数，>8 参数不支持；`--include` 仅非空校验；不运行 atexit、C++ 静态析构与 stdio flush；C ABI 返回宽度依赖内置表或 `--ffi-abi`；>8 参数等限制下 `--backend=auto` 可能回退 C++。 |
+| **性能优化** | 0.4.0 已加入标量局部寄存器提升（X19–X28）、整数快速路径、分支融合、调用去栈与 Int 排序快路径，但仍慢于 `-O3` C++；无数组位打包、SSA、内联、循环优化（计划见 `docs/PERF_PLAN.md`）。 |
+| **后端切换 / x86-64** | C++ 后端仍为默认/参考后端，尚未移除；`hydrogen test` 默认仍走 C++（`--backend=native` 可用）；`src/x64.*` 编码器/ELF 基础设施已就绪，但未接入 H 代码生成（H 的 x86-64 后端未实现）。 |
+| **运行时边界** | bump 分配器不回收；线程栈与 Channel 无界且无取消/select；`tcp_read` 单次返回当前可用字节需自行组包；数学极端参数/NaN payload 非全面 bit-exact；>8 参数函数调用仍不支持。 |
+| **差分未覆盖项** | `--backend=native` test 模式（由 `tests/run_tests.py` 的 3 个 native_test 项覆盖）、TCP（run 无 TCP 用例）、FFI 专用探针（由 `run/ffi_demo` 与 `tests/tools/ffi_prod_test.cpp` 覆盖；脚本支持探针 `.flags` 但按任务约定未加）、`examples/`、benchmarks、性能与内存。另：`probe/runtime_io_edges` 依赖脚本在 `.hydrogen/native_diff/work/noexec_fixture` 准备的无 shebang 0755 文本（供 exec ENOEXEC 回退）。 |
+
+### 6.5 后续验证命令
 
 ```bash
 # 全量审计（仅 unsupported 时退出 0；存在 mismatch/ref-fail 时退出 1）
@@ -274,4 +292,4 @@ python3 tests/native_diff.py --list
 
 ---
 
-*生成器：`tests/native_diff.py`；快照：2026-12-19 04:01:53 +0800；编译器：Hydrogen (H) 0.3.0（sha256 `91b9bad71920d278…`）；用例：88。*
+*生成器：`tests/native_diff.py`；快照：2026-12-19 09:53:11 +0800；编译器：Hydrogen (H) 0.4.0（sha256 `90bfcc5c1a05fdf9…`）；用例：96。*

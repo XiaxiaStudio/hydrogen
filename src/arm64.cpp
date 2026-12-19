@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace a64 {
 
@@ -19,6 +20,24 @@ void put32(std::vector<uint8_t>& b, size_t off, uint32_t v) {
 }
 void put64(std::vector<uint8_t>& b, size_t off, uint64_t v) {
     for (int i = 0; i < 8; ++i) b[off + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+}
+void append64(std::vector<uint8_t>& b, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+
+// SysV ELF hash used by DT_HASH (only emitted for completeness; the main
+// executable exports no symbols in v1, so the dynamic linker never looks up a
+// symbol in our hash table, but the table must be well formed for tools and
+// future exports).
+uint32_t elfHash(const std::string& s) {
+    uint32_t h = 0;
+    for (unsigned char c : s) {
+        h = (h << 4) + c;
+        uint32_t g = h & 0xF0000000u;
+        if (g) h ^= g >> 24;
+        h &= ~g;
+    }
+    return h;
 }
 
 }  // namespace
@@ -155,6 +174,23 @@ void Asm::csel(int rd, int rn, int rm, Cond c) {
          (static_cast<uint32_t>(rn & 31) << 5) | (rd & 31));
 }
 
+void Asm::sxtw(int xd, int wn) {
+    // SBFM Xd, Xn, #0, #31
+    emit(0x93407C00u | (static_cast<uint32_t>(wn & 31) << 5) |
+         static_cast<uint32_t>(xd & 31));
+}
+
+void Asm::zeroExtendW(int xd, int wn) {
+    // ORR Wd, WZR, Wm (mov wd, wm): writing Wd clears Xd[63:32].
+    emit(0x2A0003E0u | (static_cast<uint32_t>(wn & 31) << 16) |
+         static_cast<uint32_t>(xd & 31));
+}
+
+void Asm::cmpZeroW(int rn) {
+    // SUBS WZR, Wn, #0 (cmp wn, #0)
+    emit(0x7100001Fu | (static_cast<uint32_t>(rn & 31) << 5));
+}
+
 void Asm::b(const std::string& label) {
     fixups_.push_back(Fixup{Fixup::Kind::B26, here(), label, 0});
     emit(0x14000000u);
@@ -207,6 +243,43 @@ void Asm::ldrb(int rt, int rn, uint32_t off) {
 void Asm::strb(int rt, int rn, uint32_t off) {
     emit(0x39000000u | ((off & 0xFFF) << 10) | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
 }
+// Atomics / memory ordering. Encodings verified against GNU as:
+//   ldaxr x0,[x1]        = 0xC85FFC20     stlxr w2,x0,[x1] = 0xC802FC20
+//   ldxr  x0,[x1]        = 0xC85F7C20     stxr  w2,x0,[x1] = 0xC8027C20
+//   ldar  x0,[x1]        = 0xC8DFFC20     stlr  x0,[x1]    = 0xC89FFC20
+//   dmb ish/sy/ld/st     = 0xD5033BBF / 0xD5033FBF / 0xD5033DBF / 0xD5033EBF
+//   clrex                = 0xD5033F5F     yield            = 0xD503203F
+void Asm::ldaxr(int rt, int rn) {
+    emit(0xC85FFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stlxr(int rs, int rt, int rn) {
+    emit(0xC800FC00u | (static_cast<uint32_t>(rs & 31) << 16) |
+         (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::ldxr(int rt, int rn) {
+    emit(0xC85F7C00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stxr(int rs, int rt, int rn) {
+    emit(0xC8007C00u | (static_cast<uint32_t>(rs & 31) << 16) |
+         (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::ldar(int rt, int rn) {
+    emit(0xC8DFFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::stlr(int rt, int rn) {
+    emit(0xC89FFC00u | (static_cast<uint32_t>(rn & 31) << 5) | (rt & 31));
+}
+void Asm::dmbIsh() { emit(0xD5033BBFu); }
+void Asm::dmbSy() { emit(0xD5033FBFu); }
+void Asm::dmbLd() { emit(0xD5033DBFu); }
+void Asm::dmbSt() { emit(0xD5033EBFu); }
+void Asm::clrex() { emit(0xD5033F5Fu); }
+void Asm::yield() { emit(0xD503203Fu); }
+// MRS/MSR TPIDR_EL0: 0xD53BD049 for `mrs x9, tpidr_el0`,
+// 0xD51BD049 for `msr tpidr_el0, x9` and 0xD51BD05F for `msr tpidr_el0, xzr`.
+void Asm::mrsTpidrEl0(int rt) { emit(0xD53BD040u | (rt & 31)); }
+void Asm::msrTpidrEl0(int rt) { emit(0xD51BD040u | (rt & 31)); }
+
 void Asm::stpPre(int rt, int rt2, int rn, int32_t off) {
     assert(off % 8 == 0);
     emit(0xA9800000u | ((static_cast<uint32_t>(off / 8) & 0x7F) << 15) |
@@ -284,26 +357,7 @@ uint64_t Asm::resolveSymbol(const std::string& symbol, uint64_t codeBase, uint64
     throw std::runtime_error("native assembler: undefined symbol '" + symbol + "'");
 }
 
-Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase) {
-    const uint64_t ehdrSize = 64;
-    const uint64_t phdrSize = 56;
-    const uint64_t phnum = 2;
-    const uint64_t codeFileOff = ehdrSize + phdrSize * phnum;  // 176, 8-aligned
-    const uint64_t codeBase = loadBase + codeFileOff;
-    const uint64_t codeBytes = static_cast<uint64_t>(code.size()) * 4;
-    // Linux AArch64 kernels may use 4 KB, 16 KB, or 64 KB pages. Align the
-    // second segment to 64 KB so the code and data mappings can never share a
-    // page on any supported kernel (this Raspberry Pi kernel uses 16 KB pages).
-    const uint64_t segAlign = 0x10000;
-    const uint64_t dataFileOff = alignUp(codeFileOff + codeBytes, segAlign);
-    const uint64_t dataBase = loadBase + dataFileOff;
-    const uint64_t dataBytes = data.size();
-
-    auto entryIt = codeLabels.find(entryLabel);
-    if (entryIt == codeLabels.end()) throw std::runtime_error("native assembler: missing entry label");
-    uint64_t entry = codeBase + static_cast<uint64_t>(entryIt->second);
-
-    // Patch fixups.
+void Asm::resolveFixups(uint64_t codeBase, uint64_t dataBase) {
     for (const Fixup& f : fixups_) {
         uint64_t target = 0;
         bool targetIsCode = false;
@@ -339,6 +393,28 @@ Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase) {
             insn = (insn & ~0x001F0000u) | (chunk << 5);
         }
     }
+}
+
+Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase) {
+    const uint64_t ehdrSize = 64;
+    const uint64_t phdrSize = 56;
+    const uint64_t phnum = 2;
+    const uint64_t codeFileOff = ehdrSize + phdrSize * phnum;  // 176, 8-aligned
+    const uint64_t codeBase = loadBase + codeFileOff;
+    const uint64_t codeBytes = static_cast<uint64_t>(code.size()) * 4;
+    // Linux AArch64 kernels may use 4 KB, 16 KB, or 64 KB pages. Align the
+    // second segment to 64 KB so the code and data mappings can never share a
+    // page on any supported kernel (this Raspberry Pi kernel uses 16 KB pages).
+    const uint64_t segAlign = 0x10000;
+    const uint64_t dataFileOff = alignUp(codeFileOff + codeBytes, segAlign);
+    const uint64_t dataBase = loadBase + dataFileOff;
+    const uint64_t dataBytes = data.size();
+
+    auto entryIt = codeLabels.find(entryLabel);
+    if (entryIt == codeLabels.end()) throw std::runtime_error("native assembler: missing entry label");
+    uint64_t entry = codeBase + static_cast<uint64_t>(entryIt->second);
+
+    resolveFixups(codeBase, dataBase);
 
     // Assemble file image.
     std::vector<uint8_t> image(static_cast<size_t>(dataFileOff + dataBytes), 0);
@@ -382,6 +458,228 @@ Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase) {
     // Code
     for (size_t i = 0; i < code.size(); ++i) put32(image, codeFileOff + i * 4, code[i]);
     // Data
+    for (size_t i = 0; i < data.size(); ++i) image[dataFileOff + i] = data[i];
+
+    Image out;
+    out.bytes = std::move(image);
+    out.entry = entry;
+    out.codeBase = codeBase;
+    out.dataBase = dataBase;
+    return out;
+}
+
+Asm::Image Asm::buildDynamicElf(const std::string& entryLabel, const DynamicElfOptions& options,
+                                uint64_t loadBase) {
+    // Layout (see docs/FFI_DESIGN.md):
+    //   ELF header + 6 program headers, code (+ PLT stubs), 64 KiB aligned RW
+    //   data segment (H data + GOT + .dynstr/.dynsym/DT_HASH/.rela.plt/
+    //   PT_DYNAMIC/PT_INTERP string). No section headers are required.
+    const uint64_t ehdrSize = 64;
+    const uint64_t phdrSize = 56;
+    const uint64_t phnum = 6;  // PHDR, INTERP, LOAD RX, LOAD RW, DYNAMIC, GNU_STACK
+    const uint64_t codeFileOff = ehdrSize + phdrSize * phnum;  // 0x190
+    const uint64_t segAlign = 0x10000;
+    const size_t N = options.imports.size();
+
+    const uint64_t codeBytesBefore = static_cast<uint64_t>(code.size()) * 4;
+    uint64_t finalCodeBytes = codeBytesBefore;
+    if (N > 0) {
+        const uint64_t stubBase = alignUp(codeBytesBefore, 16);
+        while (static_cast<uint64_t>(code.size()) * 4 < stubBase) emit(0xD503201Fu);  // nop
+        finalCodeBytes = stubBase + static_cast<uint64_t>(N) * 16;
+    }
+    const uint64_t codeBase = loadBase + codeFileOff;
+    const uint64_t dataFileOff = alignUp(codeFileOff + finalCodeBytes, segAlign);
+    const uint64_t dataBase = loadBase + dataFileOff;
+
+    auto entryIt = codeLabels.find(entryLabel);
+    if (entryIt == codeLabels.end()) throw std::runtime_error("native assembler: missing entry label");
+    uint64_t entry = codeBase + static_cast<uint64_t>(entryIt->second);
+
+    // ---- Dynamic data, appended after the program's own data ----------------
+    auto alignData = [&](size_t alignment) {
+        while (data.size() % alignment != 0) data.push_back(0);
+    };
+    auto appendBytes = [&](const std::vector<uint8_t>& bytes, size_t alignment) -> size_t {
+        alignData(alignment);
+        size_t off = data.size();
+        data.insert(data.end(), bytes.begin(), bytes.end());
+        return off;
+    };
+
+    // GOT: 3 reserved slots + one JUMP_SLOT slot per import.
+    alignData(8);
+    const size_t gotOff = data.size();
+    data.insert(data.end(), (3 + N) * 8, 0);
+    const uint64_t gotV = dataBase + gotOff;
+
+    // .dynstr: leading NUL, DT_NEEDED library names, then imported symbol names.
+    std::vector<uint8_t> dynstr;
+    dynstr.push_back(0);
+    auto addDynStr = [&](const std::string& s) -> uint32_t {
+        uint32_t off = static_cast<uint32_t>(dynstr.size());
+        dynstr.insert(dynstr.end(), s.begin(), s.end());
+        dynstr.push_back(0);
+        return off;
+    };
+    std::vector<uint32_t> neededNameOff;
+    for (const std::string& lib : options.needed) neededNameOff.push_back(addDynStr(lib));
+    std::vector<uint32_t> symbolNameOff;
+    for (const DynamicImport& imp : options.imports) symbolNameOff.push_back(addDynStr(imp.symbol));
+
+    // .dynsym: null entry + one STB_GLOBAL/STT_FUNC/SHN_UNDEF entry per import.
+    std::vector<uint8_t> dynsym(24 * (N + 1), 0);
+    for (size_t i = 0; i < N; ++i) {
+        size_t e = 24 * (i + 1);
+        put32(dynsym, e + 0, symbolNameOff[i]);
+        dynsym[e + 4] = 0x12;  // (STB_GLOBAL << 4) | STT_FUNC
+    }
+
+    // SysV hash (DT_HASH): nbucket buckets + nchain chains.
+    const uint32_t nbucket = 4;
+    const uint32_t nchain = static_cast<uint32_t>(N + 1);
+    std::vector<uint32_t> buckets(nbucket, 0), chains(nchain, 0);
+    for (size_t i = 1; i <= N; ++i) {
+        uint32_t b = elfHash(options.imports[i - 1].symbol) % nbucket;
+        chains[i] = buckets[b];
+        buckets[b] = static_cast<uint32_t>(i);
+    }
+    std::vector<uint8_t> hash(8 + 4 * nbucket + 4 * nchain, 0);
+    put32(hash, 0, nbucket);
+    put32(hash, 4, nchain);
+    for (uint32_t i = 0; i < nbucket; ++i) put32(hash, 8 + 4 * i, buckets[i]);
+    for (uint32_t i = 0; i < nchain; ++i) put32(hash, 8 + 4 * nbucket + 4 * i, chains[i]);
+
+    // .rela.plt: one R_AARCH64_JUMP_SLOT per import (eagerly resolved at load).
+    std::vector<uint8_t> rela(24 * N, 0);
+    for (size_t i = 0; i < N; ++i) {
+        put64(rela, 24 * i + 0, gotV + (3 + i) * 8);
+        put64(rela, 24 * i + 8, ((static_cast<uint64_t>(i + 1)) << 32) | 1026u);
+        put64(rela, 24 * i + 16, 0);
+    }
+
+    const size_t dynstrOff = appendBytes(dynstr, 8);
+    const size_t dynsymOff = appendBytes(dynsym, 8);
+    const size_t hashOff = appendBytes(hash, 8);
+    const size_t relaOff = appendBytes(rela, 8);
+    const uint64_t dynstrV = dataBase + dynstrOff;
+    const uint64_t dynsymV = dataBase + dynsymOff;
+    const uint64_t hashV = dataBase + hashOff;
+    const uint64_t relaV = dataBase + relaOff;
+
+    // PT_DYNAMIC entries.
+    std::vector<std::pair<int64_t, uint64_t>> dyn;
+    for (size_t i = 0; i < options.needed.size(); ++i) dyn.push_back({1, neededNameOff[i]});  // DT_NEEDED
+    dyn.push_back({4, hashV});                    // DT_HASH
+    dyn.push_back({5, dynstrV});                  // DT_STRTAB
+    dyn.push_back({6, dynsymV});                  // DT_SYMTAB
+    dyn.push_back({10, dynstr.size()});           // DT_STRSZ
+    dyn.push_back({11, 24});                      // DT_SYMENT
+    dyn.push_back({3, gotV});                     // DT_PLTGOT
+    if (N > 0) {
+        dyn.push_back({2, 24 * N});               // DT_PLTRELSZ
+        dyn.push_back({20, 7});                   // DT_PLTREL = DT_RELA
+        dyn.push_back({23, relaV});               // DT_JMPREL
+    }
+    dyn.push_back({30, 0x8});                     // DT_FLAGS = DF_BIND_NOW
+    dyn.push_back({0x6ffffffb, 0x1});             // DT_FLAGS_1 = DF_1_NOW
+    dyn.push_back({24, 0});                       // DT_BIND_NOW
+    dyn.push_back({0, 0});                        // DT_NULL
+    std::vector<uint8_t> dynBytes;
+    for (const auto& kv : dyn) {
+        append64(dynBytes, static_cast<uint64_t>(kv.first));
+        append64(dynBytes, kv.second);
+    }
+    const size_t dynOff = appendBytes(dynBytes, 8);
+    const size_t dynSize = dynBytes.size();
+
+    const std::string interpPath = "/lib/ld-linux-aarch64.so.1";
+    std::vector<uint8_t> interpBytes(interpPath.begin(), interpPath.end());
+    interpBytes.push_back(0);
+    const size_t interpOff = appendBytes(interpBytes, 1);
+
+    // PLT stubs: adrp x16, page(GOT slot); ldr x16, [x16, #lo12]; br x16; nop
+    // (16 bytes each, bound at the label call sites already target). Call
+    // sites use `bl <pltLabel>`, which resolveFixups patches below.
+    for (size_t i = 0; i < N; ++i) {
+        const std::string& label = options.imports[i].pltLabel;
+        if (label.empty()) throw std::runtime_error("native assembler: empty PLT label");
+        if (codeLabels.find(label) != codeLabels.end()) {
+            throw std::runtime_error("native assembler: duplicate PLT label '" + label + "'");
+        }
+        bind(label);
+        const uint64_t stubV = codeBase + static_cast<uint64_t>(code.size()) * 4;
+        if ((stubV & 0xF) != 0) throw std::runtime_error("native assembler: unaligned PLT stub");
+        const uint64_t slotV = gotV + (3 + i) * 8;
+        if ((slotV & 7) != 0) throw std::runtime_error("native assembler: unaligned GOT slot");
+        const uint64_t pageDelta = (slotV & ~0xFFFULL) - (stubV & ~0xFFFULL);
+        if (pageDelta % 0x1000 != 0) throw std::runtime_error("native assembler: unaligned GOT page");
+        const int64_t imm = static_cast<int64_t>(pageDelta) >> 12;
+        if (imm < -(1 << 20) || imm >= (1 << 20)) {
+            throw std::runtime_error("native assembler: PLT adrp out of range");
+        }
+        const uint32_t immlo = static_cast<uint32_t>(imm & 3);
+        const uint32_t immhi = static_cast<uint32_t>((static_cast<uint64_t>(imm) >> 2) & 0x7FFFF);
+        emit(0x90000000u | (immlo << 29) | (immhi << 5) | 16u);  // adrp x16, page
+        const uint32_t lo12 = static_cast<uint32_t>((slotV & 0xFFF) >> 3);
+        emit(0xF9400000u | (lo12 << 10) | (16u << 5) | 16u);     // ldr x16, [x16, #lo12]
+        emit(0xD61F0200u);                                       // br x16
+        emit(0xD503201Fu);                                       // nop (16-byte slot)
+    }
+    if (static_cast<uint64_t>(code.size()) * 4 != finalCodeBytes) {
+        throw std::runtime_error("native assembler: internal PLT size mismatch");
+    }
+
+    resolveFixups(codeBase, dataBase);
+
+    // ---- Final image --------------------------------------------------------
+    const uint64_t dataBytes = data.size();
+    std::vector<uint8_t> image(static_cast<size_t>(dataFileOff + dataBytes), 0);
+    image[0] = 0x7F;
+    image[1] = 'E';
+    image[2] = 'L';
+    image[3] = 'F';
+    image[4] = 2;  // ELFCLASS64
+    image[5] = 1;  // ELFDATA2LSB
+    image[6] = 1;  // EV_CURRENT
+    image[7] = 0;  // ELFOSABI_NONE
+    put16(image, 16, 2);          // ET_EXEC
+    put16(image, 18, 183);        // EM_AARCH64
+    put32(image, 20, 1);          // EV_CURRENT
+    put64(image, 24, entry);
+    put64(image, 32, 64);         // e_phoff
+    put64(image, 40, 0);          // e_shoff
+    put32(image, 48, 0);          // e_flags
+    put16(image, 52, 64);         // e_ehsize
+    put16(image, 54, 56);         // e_phentsize
+    put16(image, 56, static_cast<uint16_t>(phnum));
+    put16(image, 58, 64);         // e_shentsize (no sections; conventional value)
+    put16(image, 60, 0);          // e_shnum
+    put16(image, 62, 0);          // e_shstrndx
+
+    auto writePhdr = [&](size_t idx, uint32_t type, uint32_t flags, uint64_t p_offset,
+                         uint64_t p_vaddr, uint64_t filesz, uint64_t memsz, uint64_t align) {
+        size_t off = 64 + idx * 56;
+        put32(image, off + 0, type);
+        put32(image, off + 4, flags);
+        put64(image, off + 8, p_offset);
+        put64(image, off + 16, p_vaddr);
+        put64(image, off + 24, p_vaddr);
+        put64(image, off + 32, filesz);
+        put64(image, off + 40, memsz);
+        put64(image, off + 48, align);
+    };
+    writePhdr(0, 6 /*PT_PHDR*/, 4 /*R*/, 64, loadBase + 64, phnum * phdrSize, phnum * phdrSize, 8);
+    writePhdr(1, 3 /*PT_INTERP*/, 4 /*R*/, dataFileOff + interpOff,
+              dataBase + interpOff, interpBytes.size(), interpBytes.size(), 1);
+    writePhdr(2, 1 /*PT_LOAD*/, 5 /*R|X*/, 0, loadBase, codeFileOff + finalCodeBytes,
+              codeFileOff + finalCodeBytes, segAlign);
+    writePhdr(3, 1 /*PT_LOAD*/, 6 /*R|W*/, dataFileOff, dataBase, dataBytes, dataBytes, segAlign);
+    writePhdr(4, 2 /*PT_DYNAMIC*/, 6 /*R|W*/, dataFileOff + dynOff, dataBase + dynOff,
+              dynSize, dynSize, 8);
+    writePhdr(5, 0x6474e551 /*PT_GNU_STACK*/, 6 /*R|W*/, 0, 0, 0, 0, 16);
+
+    for (size_t i = 0; i < code.size(); ++i) put32(image, codeFileOff + i * 4, code[i]);
     for (size_t i = 0; i < data.size(); ++i) image[dataFileOff + i] = data[i];
 
     Image out;

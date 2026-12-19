@@ -58,13 +58,11 @@
 //       Err("accept: <strerror>").
 //
 //   h_rt_tcp_read(x0 = fd Int, x1 = maxBytes Int) -> x0 = Result<String, String>
-//       maxBytes is clamped to [0, 1 MiB (1048576)]: values <= 0 return
-//       Ok("") immediately without a syscall, and values > 1048576 are
-//       reduced to 1048576.  Otherwise recvfrom(fd, buf, max, 0, NULL, NULL)
-//       is called once; EINTR is retried.  n == 0 (EOF) -> Ok("");
-//       n > 0 -> Ok(copy of the n bytes); n < 0 -> Err("read: <strerror>").
-//       NOTE: the <= 0 -> Ok("") rule is the contract for the native backend;
-//       runtime/h_runtime.hpp currently maps maxBytes <= 0 to 4096 instead.
+//       Matches runtime/h_runtime.hpp: maxBytes <= 0 is replaced by 4096,
+//       and values > 1048576 are clamped to 1048576.  recvfrom(fd, buf,
+//       max, 0, NULL, NULL) is called once; EINTR is retried.
+//       n == 0 (EOF) -> Ok(""); n > 0 -> Ok(copy of the n bytes);
+//       n < 0 -> Err("read: <strerror>").
 //
 //   h_rt_tcp_write(x0 = fd Int, x1 = data String) -> x0 = Result<Unit, String>
 //       Loops sendto(fd, data + off, len - off, MSG_NOSIGNAL=0x4000, NULL, 0)
@@ -144,9 +142,8 @@
 //   * No DNS, no /etc/hosts lookup beyond "localhost", no IPv6, no TLS, no
 //     abstract Unix sockets.  Only dotted-quad IPv4 and "localhost" work.
 //   * "localhost" is matched case-sensitively and must be exact.
-//   * tcp_read treats maxBytes <= 0 as Ok("") (native contract); the C++
-//     runtime substitutes 4096 for <= 0.  Positive values are clamped to
-//     1 MiB in both.
+//   * tcp_read maps maxBytes <= 0 to 4096 and clamps to 1 MiB, matching the
+//     C++ runtime.
 //   * tcp_read allocates a maxBytes-sized scratch buffer with h_rt_alloc and
 //     does not shrink/free it; the returned string is a second allocation.
 //   * tcp_listen uses a backlog of 128 (the C++ runtime uses 16); SO_REUSEADDR
@@ -164,6 +161,35 @@
 //   * Error text for invalid host uses "connect: cannot resolve host <host>"
 //     (per the native backend contract) rather than the C++ runtime's
 //     "resolve: <gai_strerror>" text.
+//
+// ---------------------------------------------------------------------------
+// Future work: DNS and IPv6 (design only; not implemented in this module)
+// ---------------------------------------------------------------------------
+//   Both are deliberately out of scope for the current pure-syscall module,
+//   but the following incremental plan keeps the existing ABI:
+//   1) IPv6 literals (small, low risk): extend parse_host to detect a host
+//      containing ':' and parse a full/compressed IPv6 literal (up to 8
+//      groups of 1-4 hex digits, at most one "::", optional embedded IPv4
+//      tail) into a 128-bit address; tcp_connect then uses AF_INET6 (10) and
+//      a 28-byte sockaddr_in6 (family u16, port be16, flowinfo u32, addr
+//      [16] be bytes, scope_id u32).  tcp_listen would need an optional
+//      family/bind-address variant to serve v6.  "localhost" should try
+//      ::1 then 127.0.0.1 (happy-eyeballs can be approximated by trying
+//      candidates sequentially, mirroring the C++ getaddrinfo loop).
+//   2) DNS resolver (larger): read /etc/resolv.conf for `nameserver` lines
+//      (fallback 127.0.0.1, honour `search`/`domain` for bare names), build
+//      an A/AAAA query (UDP to port 53, random 16-bit ID from
+//      clock_gettime/brk entropy, RD=1), send via socket(AF_INET,SOCK_DGRAM)
+//      with a 2-3 s timeout via poll, parse the response with CNAME
+//      following/loop protection, compression pointers, truncated (TC)
+//      fallback to TCP, and map answers into the candidate list used by
+//      tcp_connect.  Also consult /etc/hosts for the common local case.
+//      Error text should become "resolve: <gai error text>" to match the
+//      C++ reference once real resolution exists.
+//   3) Tests: extend rt_net_test with ::1 echo, IPv4-mapped IPv6, /etc/hosts
+//      entries, and a mock DNS server on 127.0.0.1:53 (requires no root if
+//      nameserver config is overridable via an internal env var/global for
+//      tests), plus negative/bad-packet/timeout cases.
 void emitNativeTcpRuntime(a64::Asm& a);
 
 // Alias accepted by some integration code; identical behaviour.

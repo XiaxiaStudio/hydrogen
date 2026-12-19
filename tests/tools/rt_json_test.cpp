@@ -10,14 +10,15 @@
 //      (including every parser error message and byte position), string
 //      escaping, unicode/surrogates, pretty/compact output, equality,
 //      predicates, accessors, get/at/len, clone independence, deep nesting,
-//      ABI preservation of x19-x28/SP and known float-formatting limits.
+//      ABI preservation of x19-x28/SP, and shortest-round-trip float
+//      formatting (including 1500 randomized finite doubles plus targeted
+//      subnormal / power-of-two / tie / range-boundary patterns) compared
+//      byte-for-byte with std::to_chars.
 //
 // Expected output for the trace is generated with the C++ reference
 // implementation in runtime/h_runtime.hpp (JsonParser / Json / json_write_value)
-// for every case where the reference and the native module are specified to
-// agree; float cases whose representation is a documented limitation are
-// checked against the module's specified algorithm instead.  The test aborts
-// with a harness error if a case that should agree with std::to_chars does not.
+// for every case.  The test aborts with a harness error if a case that should
+// agree with std::to_chars does not.
 //
 // Build & run (from the repository root):
 //   g++ -std=gnu++20 -O1 -Isrc tests/tools/rt_json_test.cpp
@@ -50,9 +51,13 @@
 //   * Clone independence for json_array, json_object, as_array and as_object
 //     (plus shallow element sharing).
 //   * ABI: x19-x28 and SP preserved across every public h_rt_json_* label.
-//   * Known limitations (asserted as specified behaviour, reported separately):
-//     %.15g float formatting vs std::to_chars, and h_rt_str_parse_float
-//     rejecting underflow/subnormal tokens like 1e-400 / 1e-323.
+//   * Float formatting: shortest round-trip digits via exact decimal digits
+//     and a round-trip search using h_rt_str_parse_float_core, formatted like
+//     libstdc++ std::to_chars (fixed vs scientific, exact integer digits in
+//     fixed mode) + JSON ".0" suffix.
+//   * Number parsing: integer overflow falls back to Float; underflow and
+//     subnormal tokens are accepted like strtod (h_rt_str_parse_float_json);
+//     non-finite results report "number out of range".
 
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -66,6 +71,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -86,17 +92,10 @@ namespace {
 // Reference helpers (runtime/h_runtime.hpp) and the module's specified
 // float-formatting algorithm.
 // ---------------------------------------------------------------------------
-std::string our_float_str(double v) {
-    if (!std::isfinite(v)) return "null";
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.15g", v);
-    std::string s(buf);
-    if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
-        s.find('E') == std::string::npos) {
-        s += ".0";
-    }
-    return s;
-}
+// The module now implements std::to_chars shortest-round-trip formatting
+// (matching the C++ reference json_number_to_string), so expected float text
+// is exactly the reference's.
+std::string our_float_str(double v) { return h::json_number_to_string(v); }
 
 // True when the reference json_number_to_string agrees with our_float_str on
 // every Float contained in j (recursively).  Cases used for byte-for-byte
@@ -203,7 +202,6 @@ const std::vector<std::string> kTraceGlobals = {
 struct TB {
     Asm& a;
     std::string expected;
-    std::string limitations;  // informational list of reference divergences
 
     explicit TB(Asm& asm_) : a(asm_) {}
 
@@ -286,14 +284,6 @@ struct TB {
         }
     }
 
-    // Parse case with an expected line supplied by the caller (used for
-    // documented divergences such as float underflow).
-    void parseCaseCustom(const std::string& name, const std::string& input,
-                         const std::string& expectedLine) {
-        emitParsePrint(name, input);
-        expected += expectedLine + "\n";
-    }
-
     // Pretty-print case: optional spaces around to make newlines unambiguous.
     void prettyCase(const std::string& name, const std::string& input) {
         parseG("g_res", input);
@@ -361,24 +351,6 @@ struct TB {
         double dv = 0.0;
         std::memcpy(&dv, &bits, sizeof(dv));
         stringifyNode(name, "g_node", our_float_str(dv));
-    }
-    // Float case whose representation differs from std::to_chars (documented).
-    void floatCaseLimit(const std::string& name, uint64_t bits) {
-        a.movImm(X0, bits);
-        a.bl("h_rt_json_float");
-        store("g_node", X0);
-        double dv = 0.0;
-        std::memcpy(&dv, &bits, sizeof(dv));
-        std::string ours = our_float_str(dv);
-        std::string refs = h::json_number_to_string(dv);
-        limitations += "  " + name + ": module=\"" + ours + "\" reference=\"" +
-                       refs + "\" (double bits 0x" + [&] {
-                           char b[32];
-                           std::snprintf(b, sizeof(b), "%016llx",
-                                         static_cast<unsigned long long>(bits));
-                           return std::string(b);
-                       }() + ")\n";
-        stringifyNode(name, "g_node", ours);
     }
     void stringCase(const std::string& name, const std::string& s) {
         std::string lbl = a.addString(s);
@@ -1718,90 +1690,81 @@ struct TB {
     }
 
     void sectionKnownLimits() {
-        // ---- float formatting divergences from std::to_chars (%.15g) ----
-        floatCaseLimit("lim.float_1e_4", dbits(1e-4));
-        floatCaseLimit("lim.float_1e5", dbits(1e5));
-        floatCaseLimit("lim.float_1e14", dbits(1e14));
-        floatCaseLimit("lim.float_1_2345678901234567", dbits(1.2345678901234567));
-        floatCaseLimit("lim.float_1_7976931348623157e308",
-                       dbits(1.7976931348623157e308));
-        floatCaseLimit("lim.float_2p2250738585072014em308",
-                       dbits(2.2250738585072014e-308));
-        // Parsing a huge integer that falls back to Float: token
-        // 9223372036854775808 -> Float 9223372036854775808.0; reference
-        // to_chars prints it in full, %.15g prints a 15-digit exponent form.
-        {
-            a.movImm(X0, dbits(9223372036854775808.0));
-            a.bl("h_rt_json_float");
-            store("g_node", X0);
-            std::string ours = our_float_str(9223372036854775808.0);
-            std::string refs = h::json_number_to_string(9223372036854775808.0);
-            limitations += "  lim.parse_bigint_float: module=\"" + ours +
-                           "\" reference=\"" + refs + "\"\n";
-            stringifyNode("lim.parse_bigint_float", "g_node", ours);
-        }
-        // The same via json_parse: reference parses as Ok(Float), module
-        // also parses to Float but formats differently.
-        {
-            std::string input = "9223372036854775808";
-            std::string ours = our_float_str(9223372036854775808.0);
-            parseCaseCustom("lim.parse_int_overflow_to_float", input,
-                            "lim.parse_int_overflow_to_float=OK " + ours);
-            auto r = h::json_parse(input);
-            limitations += "  lim.parse_int_overflow_to_float: module=\"" + ours +
-                           "\" reference=\"" + r.unwrap().to_string() + "\"\n";
-        }
-        // ---- extreme finite values accepted by parse_float, formatted by %.15g ----
-        {
-            struct LimitParse {
-                const char* name;
-                std::string input;
-            };
-            std::vector<LimitParse> lp = {
-                {"lim.dbl_max_parse", "1.7976931348623157e308"},
-                {"lim.dbl_min_parse", "2.2250738585072014e-308"},
-                {"lim.neg_int_overflow", "-9223372036854775809"},
-            };
-            for (auto& t : lp) {
-                auto r = h::json_parse(t.input);
-                if (!r.is_ok()) {
-                    std::cerr << "HARNESS BUG: limit parse input rejected by "
-                                 "reference: "
-                              << t.input << "\n";
-                    std::exit(2);
-                }
-                std::string ours = our_float_str(r.unwrap().f);
-                parseCaseCustom(t.name, t.input,
-                                std::string(t.name) + "=OK " + ours);
-                limitations += std::string("  ") + t.name + ": module=\"OK " +
-                               ours + "\" reference=\"OK " +
-                               r.unwrap().to_string() + "\"\n";
-            }
-        }
-        floatCaseLimit("lim.float_5e_324", dbits(5e-324));
+        // ---- shortest-round-trip float formatting vs std::to_chars ----
+        // (Previously documented divergences from %.15g; now aligned.)
+        floatCase("float.1e_4", dbits(1e-4));
+        floatCase("float.1e5", dbits(1e5));
+        floatCase("float.1e14", dbits(1e14));
+        floatCase("float.1_2345678901234567", dbits(1.2345678901234567));
+        floatCase("float.1_7976931348623157e308",
+                  dbits(1.7976931348623157e308));
+        floatCase("float.2p2250738585072014em308",
+                  dbits(2.2250738585072014e-308));
+        floatCase("float.2p63", dbits(9223372036854775808.0));
+        parseCase("parse.int_overflow_to_float", "9223372036854775808");
+        parseCase("parse.dbl_max", "1.7976931348623157e308");
+        parseCase("parse.dbl_min", "2.2250738585072014e-308");
+        parseCase("parse.neg_int_overflow", "-9223372036854775809");
+        floatCase("float.5e_324", dbits(5e-324));
 
-        // ---- float underflow / subnormal rejection (h_rt_str_parse_float) ----
-        struct UnderflowCase {
-            const char* name;
-            std::string input;
+        // ---- parsing: underflow / subnormal / range boundaries ----
+        // The JSON parser follows strtod: underflowing and subnormal tokens
+        // are accepted; overflow is rejected with "number out of range".
+        std::vector<std::string> parseInputs = {
+            "1e-400", "1e-324", "1e-323", "4.9e-324", "1e-308",
+            "2.225073858507201383e-308", "1e-999999999999999999999",
+            "0e-999", "1.7976931348623158079e308", "-0.0",
+            // parse errors must match the reference text/position exactly
+            "1e309", "-1e400", "1.7976931348623159e308",
+            "1.797693134862315808e308", "1e999999999999999999999",
+            "0x1p2", "0x10",
         };
-        std::vector<UnderflowCase> under = {
-            {"lim.underflow_1e_400", "1e-400"},
-            {"lim.underflow_1e_324", "1e-324"},
-            {"lim.subnormal_1e_323", "1e-323"},
-            {"lim.subnormal_4_9e_324", "4.9e-324"},
-            {"lim.subnormal_1e_308", "1e-308"},
+        for (const auto& in : parseInputs) parseCase("parse." + in, in);
+
+        // ---- randomized finite doubles vs std::to_chars ----
+        std::mt19937_64 rng(0x5EED1234C0FFEEULL);
+        int randCount = 0;
+        while (randCount < 1500) {
+            uint64_t bits = rng();
+            uint64_t expField = (bits >> 52) & 0x7FFULL;
+            if (expField == 0x7FFULL) continue;  // skip inf/nan
+            double v = 0.0;
+            std::memcpy(&v, &bits, sizeof(v));
+            if (!std::isfinite(v)) continue;
+            char nm[48];
+            std::snprintf(nm, sizeof(nm), "float.rand_%d", randCount++);
+            floatCase(nm, bits);
+        }
+        // Targeted patterns: subnormals, powers of two, 53-bit-boundary
+        // integers, exact decimal tie candidates, to_chars' hard cases.
+        uint64_t targeted[] = {
+            0x0000000000000001ULL, 0x0000000000000002ULL,
+            0x000FFFFFFFFFFFFFULL, 0x0010000000000000ULL,
+            0x3FF0000000000000ULL, 0x3FE0000000000000ULL,
+            0x3FF8000000000000ULL, 0x4004000000000000ULL,
+            0x4330000000000000ULL, 0x4340000000000000ULL,
+            0x433FFFFFFFFFFFFFULL, 0x4340000000000001ULL,
+            0x43E0000000000000ULL, 0x43EFFFFFFFFFFFFFULL,
+            0x44B52D02C7E14AF6ULL, 0x44B52D02C7E14AF7ULL,
+            0x44B52D02C7E14AF8ULL, 0x408F400000000000ULL,
+            0x40F86A0000000000ULL, 0x42D6BCC41E900000ULL,
+            0x430C6BF526340000ULL, 0x437B69B4BA630F35ULL,
+            0x43ABC16D674EC800ULL, 0x43E158E460913D00ULL,
+            0x3F1A36E2EB1C432DULL, 0x3F50624DD2F1A9FCULL,
+            0x3EB0C6F7A0B5ED8DULL, 0x3EE4F8B588E368F1ULL,
+            0x3FF0000000000001ULL, 0x3FF0000000000002ULL,
+            0x7FEFFFFFFFFFFFFFULL, 0xFFEFFFFFFFFFFFFFULL,
+            0x7E37E43C8800759CULL, 0x7E37E43C8800759BULL,
+            0x44B52D02C7E14AF0ULL, 0x44B52D02C7E14AF1ULL,
+            0xC3E0000000000000ULL, 0xC3EFFFFFFFFFFFFFULL,
+            0x3E7AD7F29ABCAF48ULL, 0x3E7AD7F29ABCAF49ULL,
+            0x43E0000000000001ULL, 0x43DFFFFFFFFFFFFFULL,
         };
-        for (auto& t : under) {
-            std::string err = "JSON parse error at byte " +
-                              std::to_string(t.input.size()) +
-                              ": number out of range";
-            parseCaseCustom(t.name, t.input, std::string(t.name) + "=ERR " + err);
-            auto r = h::json_parse(t.input);
-            std::string refs = r.is_ok() ? ("OK " + r.unwrap().to_string())
-                                         : ("ERR " + r.unwrap_err());
-            limitations += std::string("  ") + t.name + ": module=\"ERR " + err +
-                           "\" reference=\"" + refs + "\"\n";
+        int ti = 0;
+        for (uint64_t bits : targeted) {
+            char nm[48];
+            std::snprintf(nm, sizeof(nm), "float.target_%d", ti++);
+            floatCase(nm, bits);
         }
     }
 
@@ -2509,9 +2472,6 @@ int main(int argc, char** argv) {
             std::cout << "FAIL: rt_json_test trace\n";
             allOk = false;
         }
-        std::cout << "\nKnown limitations vs runtime/h_runtime.hpp reference "
-                     "(documented; asserted as specified module behaviour):\n"
-                  << tb.limitations;
     }
 
     if (allOk) std::cout << "\nALL PASS\n";

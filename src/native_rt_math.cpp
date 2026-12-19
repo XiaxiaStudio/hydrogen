@@ -233,6 +233,7 @@ void emitSincosCore(Asm& a, const std::string& twoOverPiLabel) {
     const std::string l_adj_done = a.newLabel("rtm_sc_adj_done");
     const std::string l_compute_sc = a.newLabel("rtm_sc_compute");
     const std::string l_epilogue = a.newLabel("rtm_sc_epilogue");
+    const std::string l_nan_in = a.newLabel("rtm_sc_nanin");
 
     // Internal: x0 = bits(x); returns x0 = bits(sin x), x1 = bits(cos x),
     // x2 = quadrant q = round(x*2/pi) mod 4.  Preserves x19-x30 and SP.
@@ -455,7 +456,18 @@ void emitSincosCore(Asm& a, const std::string& twoOverPiLabel) {
     a.movz(X2, 0);
     a.b(l_epilogue);
     a.bind(l_nonfinite);
+    // NaN input: return the input NaN quieted (sign + payload preserved, like
+    // glibc); +-inf: canonical positive quiet NaN.
+    a.movImm(X5, kExpMask);
+    a.cmp(X4, X5);
+    a.bcond(NE, l_nan_in);
     a.movImm(X0, kQuietNaN);
+    a.mov(X1, X0);
+    a.movz(X2, 0);
+    a.b(l_epilogue);
+    a.bind(l_nan_in);
+    a.movImm(X5, 0x0008000000000000ULL);  // quiet bit
+    a.orr(X0, X19, X5);
     a.mov(X1, X0);
     a.movz(X2, 0);
     a.bind(l_epilogue);
@@ -498,6 +510,7 @@ void emitLog(Asm& a) {
     const std::string l_epilogue = a.newLabel("rtm_log_epilogue");
     const std::string l_neginf = a.newLabel("rtm_log_neginf");
     const std::string l_nan = a.newLabel("rtm_log_nan");
+    const std::string l_nan_in = a.newLabel("rtm_log_nanin");
     const std::string l_nonfinite = a.newLabel("rtm_log_nonfinite");
     const std::string l_have_e = a.newLabel("rtm_log_have_e");
     const std::string l_m_ok = a.newLabel("rtm_log_m_ok");
@@ -582,11 +595,16 @@ void emitLog(Asm& a) {
     a.bind(l_nan);
     a.movImm(X0, kQuietNaN);
     a.b(l_epilogue);
+    a.bind(l_nan_in);
+    // NaN input: quieted input NaN (sign + payload preserved, like glibc).
+    a.movImm(X2, 0x0008000000000000ULL);
+    a.orr(X0, X1, X2);
+    a.b(l_epilogue);
     a.bind(l_nonfinite);
     // X3 = |bits|; NaN if mantissa != 0; -inf -> NaN; +inf -> +inf.
     a.movImm(X2, kMantMask);
     a.and_(X4, X3, X2);
-    a.cbnz(X4, l_nan);
+    a.cbnz(X4, l_nan_in);
     a.movImm(X2, 63);
     a.lsrv(X4, X1, X2);
     a.cbnz(X4, l_nan);
@@ -704,7 +722,9 @@ void emitExp(Asm& a) {
     a.cbnz(X4, l_zero);
     a.b(l_posinf);
     a.bind(l_nan);
-    a.movImm(X0, kQuietNaN);
+    // NaN input: quieted input NaN (sign + payload preserved, like glibc).
+    a.movImm(X2, 0x0008000000000000ULL);
+    a.orr(X0, X1, X2);
     a.bind(l_epilogue);
     a.ldpPost(X29, X30, SP, 16);
     a.ret();
@@ -717,6 +737,10 @@ void emitPow(Asm& a) {
     const std::vector<int> saved = {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28};
     const std::string l_one = a.newLabel("rtm_pow_one");
     const std::string l_nan = a.newLabel("rtm_pow_nan");
+    const std::string l_nan_x = a.newLabel("rtm_pow_nanx");
+    const std::string l_nan_y = a.newLabel("rtm_pow_nany");
+    const std::string l_chk_ysnan = a.newLabel("rtm_pow_chkysnan");
+    const std::string l_not_snan = a.newLabel("rtm_pow_notsnan");
     const std::string l_p0 = a.newLabel("rtm_pow_p0");
     const std::string l_n0 = a.newLabel("rtm_pow_n0");
     const std::string l_pinf = a.newLabel("rtm_pow_pinf");
@@ -759,24 +783,43 @@ void emitPow(Asm& a) {
     a.fmovDX(D0, X19);
     a.fmovDX(D1, X20);
 
-    // pow(x, ±0) = 1 for every x (including NaN and ±inf).
+    // Signaling NaN inputs: quiet and return the first sNaN (x before y)
+    // before any special-case shortcut, matching glibc/libm (so pow(sNaN, 0)
+    // and pow(1, sNaN) return the quieted NaN rather than 1).
     a.movImm(X5, kAbsMask);
     a.and_(X6, X20, X5);  // |y| bits
+    a.and_(X7, X19, X5);  // |x| bits
+    a.movImm(X5, kExpMask);
+    a.cmp(X7, X5);
+    a.bcond(LE, l_chk_ysnan);
+    a.movImm(X4, 0x0008000000000000ULL);
+    a.and_(X9, X7, X4);
+    a.cbnz(X9, l_chk_ysnan);  // x NaN with quiet bit set -> not signaling
+    a.orr(X0, X19, X4);
+    a.b(l_epilogue);
+    a.bind(l_chk_ysnan);
+    a.cmp(X6, X5);
+    a.bcond(LE, l_not_snan);
+    a.movImm(X4, 0x0008000000000000ULL);
+    a.and_(X9, X6, X4);
+    a.cbnz(X9, l_not_snan);
+    a.orr(X0, X20, X4);
+    a.b(l_epilogue);
+    a.bind(l_not_snan);
+
+    // pow(x, ±0) = 1 for every x (including qNaN and ±inf).
     a.cbz(X6, l_one);
-    // pow(1, y) = 1 for every y (including NaN and ±inf).
+    // pow(1, y) = 1 for every y (including qNaN and ±inf).
     a.movImm(X5, kOne);
     a.cmp(X19, X5);
     a.bcond(EQ, l_one);
-    // NaN propagation: pow(x, NaN) / pow(NaN, y) = NaN.
-    a.movImm(X5, kExpMask);
-    a.cmp(X6, X5);
-    a.bcond(GT, l_nan);
-    // |x| bits, then NaN check for x.
-    a.movImm(X5, kAbsMask);
-    a.and_(X7, X19, X5);
+    // Quiet NaN propagation (glibc): if x is NaN return x; else if y is NaN
+    // return y.
     a.movImm(X5, kExpMask);
     a.cmp(X7, X5);
-    a.bcond(GT, l_nan);
+    a.bcond(GT, l_nan_x);
+    a.cmp(X6, X5);
+    a.bcond(GT, l_nan_y);
     // pow(-1, ±inf) = 1.
     a.movImm(X5, 0xBFF0000000000000ULL);
     a.cmp(X19, X5);
@@ -971,6 +1014,14 @@ void emitPow(Asm& a) {
     a.b(l_epilogue);
     a.bind(l_nan);
     a.movImm(X0, kQuietNaN);
+    a.b(l_epilogue);
+    a.bind(l_nan_y);
+    a.movImm(X5, 0x0008000000000000ULL);
+    a.orr(X0, X20, X5);  // quieted exponent NaN (sign + payload preserved)
+    a.b(l_epilogue);
+    a.bind(l_nan_x);
+    a.movImm(X5, 0x0008000000000000ULL);
+    a.orr(X0, X19, X5);  // quieted base NaN (sign + payload preserved)
     a.b(l_epilogue);
     a.bind(l_p0);
     a.movz(X0, 0);

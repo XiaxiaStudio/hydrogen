@@ -16,9 +16,13 @@
 //                                  h_rt_str_concat/eq/cmp, h_rt_arr_new/push...
 //   * emitNativeStrRuntime(a)   -- h_rt_str_from_buf, h_rt_arr_clone_shallow,
 //                                  h_rt_arr_sort, h_rt_str_parse_int,
-//                                  h_rt_str_parse_float, h_rt_str_make_some/none
-//   * emitNativeFloatRuntime(a) -- h_rt_float_to_str
+//                                  h_rt_str_parse_float_json,
+//                                  h_rt_str_parse_float_core,
+//                                  h_rt_str_make_some/none
 //   * emitNativeMapRuntime(a)   -- h_rt_map_new/set/get/len/keys/clone
+//   (emitNativeFloatRuntime is no longer required by this module: JSON float
+//    formatting has its own exact shortest-round-trip converter; it is still
+//    harmless to emit.)
 //
 // Value representation
 // --------------------
@@ -82,14 +86,15 @@
 //         * Numbers are validated against the strict JSON grammar, then:
 //           without '.'/'e'/'E' the raw token is first parsed as Int with
 //           h_rt_str_parse_int; on failure (overflow) it falls back to
-//           h_rt_str_parse_float and becomes a Float; tokens with '.'/'e'/'E'
-//           go straight to h_rt_str_parse_float.  A failed float conversion
-//           reports "number out of range".  NOTE: h_rt_str_parse_float
-//           returns None for any exact non-zero value below DBL_MIN, so
-//           underflowing tokens such as "1e-400" and subnormal tokens such
-//           as "1e-323" are rejected here, whereas the C++ reference's
-//           strtod() yields 0.0 / a subnormal.  This is a documented
-//           limitation inherited from the string runtime.
+//           the Float path; tokens with '.'/'e'/'E' go straight to the Float
+//           path.  The Float path calls h_rt_str_parse_float_json, which
+//           follows strtod(): underflowing tokens such as "1e-400" yield
+//           +/-0.0, subnormal tokens such as "1e-323" / "4.9e-324" yield the
+//           correctly rounded subnormal, values up to DBL_MAX are accepted,
+//           and rounding to infinity reports "number out of range".
+//           (h_rt_str_parse_float / std::stod semantics are narrower: they
+//           reject inexact subnormal/underflow as ERANGE; the JSON parser
+//           uses the strtod-finite variant instead.)
 //         * Strings handle the standard escapes, \uXXXX, UTF-16 surrogate
 //           pairs and UTF-8 encoding, reject unescaped bytes < 0x20, and may
 //           contain embedded NUL bytes.
@@ -108,15 +113,30 @@
 //         h_rt_map_keys + h_rt_arr_sort(keys, h_rt_str_cmp).  String escaping:
 //         \" \\ \b \f \n \r \t, other bytes < 0x20 as lowercase \u00xx, all
 //         other bytes copied verbatim.  Int via h_rt_i64_to_str.
-//         Float: non-finite (inf/-inf/nan) -> "null"; otherwise
-//         h_rt_float_to_str(bits), appending ".0" when the result contains
-//         none of '.', 'e', 'E' (so -0.0 -> "-0.0").  NOTE: h_rt_float_to_str
-//         formats 15 significant digits (printf "%.15g"), whereas the C++
-//         reference uses std::to_chars shortest-round-trip.  They agree on
-//         common values (3.5, 1.5, 0.1, 1e20, 1e-5, ...), but differ for
-//         values needing > 15 significant digits and for some values where
-//         to_chars prefers scientific notation for brevity (e.g. 1e-4,
-//         1e5, 1e14).  This is a documented limitation of this module.
+//         Float: non-finite (inf/-inf/nan) -> "null"; +/-0.0 -> "0.0" /
+//         "-0.0"; otherwise shortest round-trip formatting matching libstdc++
+//         std::to_chars(double) (chars_format::general) with the JSON rule
+//         "append .0 when the text has none of '.', 'e', 'E'".  Details:
+//           - The exact decimal digits of the double are produced with the
+//             same big-integer method as h_rt_float_to_str (M = m*2^e or
+//             m*5^-e, base-10^9 extraction; up to 767 digits).
+//           - The shortest precision p in [1,17] is found by binary search:
+//             round the exact digits to p significant digits (half-to-even),
+//             build "<p digits>e<exp>" as a stack H String, and parse it back
+//             with h_rt_str_parse_float_core (exact for <= 17 digits incl.
+//             subnormals); the first p whose bits match wins.  Floor and ceil
+//             candidates at p-1 are also tried (asymmetric rounding-interval
+//             edge at powers of two).
+//           - Style matches libstdc++ to_chars: scientific only when strictly
+//             shorter than fixed (ties choose fixed; e.g. 10000 -> "10000",
+//             1e-4 -> "1e-04", 1e5 -> "1e+05"); exponent always has a sign
+//             and at least two digits.  In fixed notation, when all shortest
+//             digits are in the integer part, the exact integer digits of the
+//             double are emitted (libstdc++ behavior: 2^63 ->
+//             "9223372036854775808.0", not a 17-digit rounded form).
+//           - Verified byte-for-byte against std::to_chars on 1500 random
+//             finite doubles + targeted subnormal/tie/boundary patterns in
+//             tests/tools/rt_json_test.cpp.
 //
 //   Equality
 //     h_rt_json_eq(x0 = a, x1 = b) -> x0 = 0/1

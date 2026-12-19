@@ -541,7 +541,6 @@ void emitNativeTcpRuntime(Asm& a) {
         saveRegs(a, {X19, X20, X21, X22});
         a.mov(X19, X0);  // fd
         a.mov(X20, X1);  // maxBytes
-        std::string zero = a.newLabel("tr_zero");
         std::string doRead = a.newLabel("tr_doread");
         std::string loop = a.newLabel("tr_loop");
         std::string recvOk = a.newLabel("tr_recvok");
@@ -549,9 +548,13 @@ void emitNativeTcpRuntime(Asm& a) {
         std::string recvFail = a.newLabel("tr_recvfail");
         std::string ret = a.newLabel("tr_ret");
 
-        // Clamp maxBytes to [0, 1 MiB]; <= 0 means Ok("") without a syscall.
+        // C++ reference semantics: maxBytes <= 0 maps to 4096; then clamp to
+        // 1 MiB.  (runtime/h_runtime.hpp tcp_read.)
+        std::string positive = a.newLabel("tr_positive");
         a.cmpi(X20, 0);
-        a.bcond(LE, zero);
+        a.bcond(GT, positive);
+        a.movImm(X20, 4096);
+        a.bind(positive);
         imm(X9, kMaxRead);
         a.cmp(X20, X9);
         a.bcond(LE, doRead);
@@ -588,9 +591,8 @@ void emitNativeTcpRuntime(Asm& a) {
         a.bl("h_rt_tcp_make_block");
         a.b(ret);
 
-        // n == 0 (EOF) and maxBytes <= 0 both yield Ok("").
+        // n == 0 (EOF) yields Ok("").
         a.bind(recvZero);
-        a.bind(zero);
         hstr(X1, sEmpty);
         a.movz(X0, 0);
         a.bl("h_rt_tcp_make_block");

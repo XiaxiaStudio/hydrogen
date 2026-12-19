@@ -67,8 +67,13 @@
 //     k <= -1076 flushes to +0.  exp(+inf) = +inf, exp(-inf) = +0,
 //     exp(NaN) = NaN, exp(±0) = 1.
 //   * pow: C99/C++ special-case semantics (pow(x,±0)=1, pow(1,y)=1,
-//     pow(-1,±inf)=1, pow(±0,y)/pow(±inf,y) signs for odd integer y, NaN
-//     propagation, negative base only with integer exponent).  Integer
+//     pow(-1,±inf)=1, pow(±0,y)/pow(±inf,y) signs for odd integer y,
+//     negative base only with integer exponent).  NaN handling follows
+//     glibc/libm bit-for-bit: a signaling NaN operand is quieted and returned
+//     before any special-case shortcut (x before y); quiet NaNs obey the C99
+//     shortcuts (y==0 / x==1 -> 1) and otherwise the base NaN wins over the
+//     exponent NaN; negative-base domain errors return a canonical positive
+//     quiet NaN.  Integer
 //     exponents with |y| < 2^53 use binary exponentiation (exact for small
 //     powers such as pow(2,10)=1024, pow(4,0.5) uses the general path and
 //     yields 2).  A negative integer exponent first computes x^|y| and takes
@@ -98,8 +103,10 @@
 //     including the subnormal/underflow and overflow edges; correct specials.
 //   * pow: integer |y| < 2^53 -> <= 9 ulp (exact for small integer powers and
 //     for power-of-two subnormal cases); non-integer y / huge y -> relative
-//     error <= ~1.5e-14 for ordinary results (exp(y*ln x) amplifies the ~ulp
-//     log error by |y*ln x|; a few e-14; not guaranteed correctly rounded).
+//     error <= ~3e-14 for ordinary results (exp(y*ln x) amplifies the ~ulp
+//     log error by |y*ln x|; measured worst case ~2.96e-14 for
+//     pow(10, -309) and ~5.99e-16 for pow(10, 308); not guaranteed correctly
+//     rounded).
 //
 // Known limitations / notes:
 //   * For |x| >= 2^52, sin/cos/tan use the Payne-Hanek path whose reduced
@@ -109,12 +116,18 @@
 //     ~1e-16.  For |x| < 2^52 the FMA Cody-Waite path is accurate to ~1 ulp
 //     (tan <= 2-3 ulp, relative error ~4e-16).  Huge args are handled for
 //     all finite doubles (no "argument too large" domain error).
-//   * NaN inputs are normalized to a canonical positive quiet NaN
-//     (0x7FF8000000000000); NaN payloads/signs are not preserved.  This is
-//     also true for NaN results produced by log(negative) and invalid pow.
+//   * NaN propagation matches glibc/libm bit-for-bit for NaN inputs:
+//     sin/cos/tan/log/exp/one-arg pow return the input NaN quieted (quiet bit
+//     set, sign and payload preserved), for both quiet and signaling NaNs.
+//     Domain errors and +/-inf arguments (sin(inf), log(negative),
+//     log(-inf), pow(negative, non-integer)) return the canonical positive
+//     quiet NaN 0x7FF8000000000000, also matching glibc.  pow applies the
+//     sNaN-before-special-case and base-before-exponent ordering described
+//     above.  Verified bit-exact by the [NaN propagation] section of
+//     tests/tools/rt_math_test.cpp (53 cases against the host libm).
 //   * pow non-integer exponents use double-precision ln/exp (not a
 //     double-double log), so accuracy degrades for large |y*ln x|; measured
-//     relative error is <= ~1.5e-14 for ordinary results (a few e-14
+//     relative error is <= ~3e-14 for ordinary results (a few e-14
 //     overall), but it is not guaranteed correctly rounded.  Integer
 //     exponents are handled by binary exponentiation; subnormal results from
 //     negative integer exponents are exact for powers of two and otherwise

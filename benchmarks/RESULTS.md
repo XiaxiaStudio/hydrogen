@@ -4,19 +4,19 @@ Median wall-clock time in milliseconds over 3 fresh-process runs; outputs verifi
 
 | benchmark | H (ms) | C++ (ms) | Go (ms) | Java (ms) | Python (ms) | Node.js (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| fib | 29.57 | 29.60 | 56.63 | 88.51 | 2098.44 | 208.83 |
-| loop_sum | 0.92 | 0.97 | 35.80 | 71.16 | 7759.51 | 465.35 |
-| sieve | 52.26 | 68.31 | 159.73 | 211.03 | 222.73 | 206.82 |
-| sort | 189.76 | 182.96 | 246.83 | 339.64 | 3001.64 | 2579.66 |
+| fib | 29.67 | 29.85 | 56.60 | 81.20 | 2100.32 | 210.63 |
+| loop_sum | 0.89 | 1.01 | 35.77 | 71.45 | 7774.89 | 464.29 |
+| sieve | 52.02 | 68.62 | 159.64 | 218.13 | 222.77 | 207.04 |
+| sort | 189.45 | 182.97 | 246.80 | 345.12 | 2978.76 | 2575.17 |
 
 ## Speedups (H is faster when > 1)
 
 | benchmark | H / C++ | H / Go | H / Java | H / Python | H / Node.js |
 |---|---:|---:|---:|---:|---:|
-| fib | 1.00x | 1.91x | 2.99x | 70.96x | 7.06x |
-| loop_sum | 1.05x | 38.85x | 77.22x | 8420.92x | 505.02x |
-| sieve | 1.31x | 3.06x | 4.04x | 4.26x | 3.96x |
-| sort | 0.96x | 1.30x | 1.79x | 15.82x | 13.59x |
+| fib | 1.01x | 1.91x | 2.74x | 70.79x | 7.10x |
+| loop_sum | 1.14x | 40.27x | 80.43x | 8751.92x | 522.63x |
+| sieve | 1.32x | 3.07x | 4.19x | 4.28x | 3.98x |
+| sort | 0.97x | 1.30x | 1.82x | 15.72x | 13.59x |
 
 ## Self-contained native backend
 
@@ -25,14 +25,14 @@ runtime directly (no C/C++ compiler, assembler, linker, libc, or libm).
 
 | benchmark | native (ms) | native / C++ | compile (ms) | ELF (KB) |
 |---|---:|---:|---:|---:|
-| fib | 159.78 | 5.40x | 2.9 | 68.1 |
-| loop_sum | 135.85 | 140.57x | 2.8 | 68.1 |
-| sieve | 422.12 | 6.18x | 2.9 | 68.3 |
-| sort | 716.15 | 3.91x | 3.1 | 68.2 |
+| fib | 90.73 | 3.04x | 3.1 | 68.7 |
+| loop_sum | 41.90 | 41.35x | 3.0 | 68.7 |
+| sieve | 387.75 | 5.65x | 3.0 | 68.9 |
+| sort | 613.58 | 3.35x | 3.2 | 68.7 |
 
 ## Environment
 
-- Hydrogen (H) 0.3.0
+- Hydrogen (H) 0.4.0
 - g++ (Debian 14.2.0-19) 14.2.0
 - Go go version go1.27.5 linux/arm64
 - Java openjdk version "21.0.13.1" 2026-11-17 LTS
@@ -44,10 +44,10 @@ runtime directly (no C/C++ compiler, assembler, linker, libc, or libm).
 
 | benchmark | compile ms |
 |---|---:|
-| fib | 2503.0 |
-| loop_sum | 2472.2 |
-| sieve | 2526.2 |
-| sort | 2615.2 |
+| fib | 2574.5 |
+| loop_sum | 2469.0 |
+| sieve | 2552.6 |
+| sort | 2603.1 |
 
 Notes:
 - The C++ column is a hand-written C++ reference compiled with `-O3`; Hydrogen's default
@@ -56,6 +56,9 @@ Notes:
   Short benchmarks include process/JVM startup; `loop_sum` in C++ benefits from loop
   closed-form optimization, while interpreted/JIT runtimes execute the real loop.
 - The native backend is a self-contained AArch64 code generator covering the full core
-  language plus JSON/IO/time/TCP; it has basic fast paths but no register allocation, SSA,
-  inlining or loop optimizations, and is 3.9x-6.2x slower than `-O3` C++ (excluding
-  `loop_sum`, where C++ folds the loop to a closed form).
+  language plus threads/FFI/JSON/IO/time/TCP; 0.4.0 adds scalar-local register promotion
+  (X19-X28), integer fast paths/branch fusion/call fast paths and an Int-sort fast path.
+  It still lacks Array<Bool> bit-packing, SSA/inlining/loop optimizations and deeper
+  runtime tuning, and is 3.0x-5.7x slower than `-O3` C++ on fib/sieve/sort (excluding
+  `loop_sum`, where C++ folds the loop to a closed form; the real-loop variant is ~29 ms
+  C++ vs ~42 ms native).

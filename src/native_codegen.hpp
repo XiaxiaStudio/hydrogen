@@ -12,6 +12,7 @@
 
 #include "ast.hpp"
 #include "arm64.hpp"
+#include "native_ffi.hpp"
 #include "sema.hpp"
 
 // Thrown by the native backend when the program uses a feature it does not
@@ -22,10 +23,14 @@ struct NativeUnsupported : std::runtime_error {
         : std::runtime_error(msg), loc(l) {}
 };
 
-// Compile a type-checked program to a static, self-contained Linux AArch64
-// ELF executable. The backend emits AArch64 machine code, its own runtime,
-// and the ELF image directly; it never invokes a C/C++ compiler, assembler,
-// linker, or libc.
+// Compile a type-checked program to a Linux AArch64 ELF executable. Programs
+// without extern "C" declarations use the static, self-contained ELF path
+// (two PT_LOAD segments, syscall-only runtime, no libc). Programs with extern
+// declarations additionally emit GOT/PLT entries and a dynamically linked ELF
+// (PT_INTERP + PT_DYNAMIC + eager R_AARCH64_JUMP_SLOT relocations, resolved by
+// the system dynamic linker) so libc/libm/C++ shared libraries can be called;
+// see docs/FFI_DESIGN.md. The backend still never invokes a C/C++ compiler,
+// assembler, or linker; it emits machine code and ELF images directly.
 //
 // Value representation (uniform 8-byte slots unless noted):
 //   Int/Bool: raw 64-bit value
@@ -58,9 +63,9 @@ struct NativeUnsupported : std::runtime_error {
 //   immutable); every storage/return path clones borrowed aggregates.
 class NativeCodegen {
 public:
-    NativeCodegen(Program& program, SemaResult& sema);
+    NativeCodegen(Program& program, SemaResult& sema, NativeFfiOptions ffi = {});
     ~NativeCodegen();
-    std::vector<uint8_t> generate();
+    std::vector<uint8_t> generate(bool testMode = false);
 
 private:
     struct VarLoc {
@@ -85,6 +90,17 @@ private:
     a64::Asm asm_;
     std::unique_ptr<Runtime> rt_;
 
+    // FFI (extern "C") state. `ffiMode_` is true iff the program declares at
+    // least one extern function; only then is the dynamic ELF path used and
+    // only then is h_rt_str_to_cstr emitted. `ffiImports_` is populated lazily
+    // by emitExternCall for reachable extern calls (in GOT/PLT slot order).
+    NativeFfiOptions ffi_;
+    bool ffiMode_ = false;
+    std::vector<std::string> ffiNeeded_;
+    std::vector<FfiImport> ffiImports_;
+    std::unordered_map<std::string, size_t> ffiImportIndex_;
+    std::unordered_map<std::string, CAbiRet> ffiAbiOverrides_;
+
     // Lazy emission bookkeeping.
     std::deque<std::function<void()>> work_;
     std::unordered_map<std::string, std::string> fnLabels_;
@@ -105,7 +121,28 @@ private:
     std::vector<LoopCtx> loops_;
     std::unordered_map<long long, TypePtr> subst_;
 
+    // Lightweight callee-saved register promotion for scalar locals.
+    // The thread runtime identifies the current thread via TPIDR_EL0, so
+    // X19-X28 are all available as general callee-saved registers here.
+    bool promoteEnabled_ = false;
+    std::vector<int> regPool_;
+    std::unordered_map<int, int> slotReg_;
+    std::vector<std::pair<int, int>> savedRegs_;
+    bool isScalarLocalType(const TypePtr& t) const;
+    int countScalarLocals(const BlockPtr& b) const;
+
+    // Fast paths for promoted locals / simple operands.
+    bool emitCondBranch(const ExprPtr& e, const std::string& label, bool jumpIfTrue);
+    bool emitFastIntCompare(const ExprPtr& e, const std::string& op);
+    bool emitFastIntArith(const ExprPtr& e, const std::string& op);
+    bool emitFastIntCompoundAssign(const VarLoc* v, const ExprPtr& rhs, const std::string& op);
+
     [[noreturn]] void unsupported(const SourceLoc& loc, const std::string& msg) const;
+
+    // Test-mode helpers (`hydrogen test --backend=native`).
+    void emitTestFunction(TestDecl* t, const std::string& label);
+    void emitTestMain();
+    void emitTestWriteStatic(int fd, const std::string& text);
 
     // ------------------------------------------------------------------
     // Types and instantiation
@@ -141,7 +178,8 @@ private:
     int allocSlot();
     void pushScope();
     void popScope();
-    void declareLocal(const std::string& name, int slot, const TypePtr& type);
+    void declareLocal(const std::string& name, int slot, const TypePtr& type,
+                      bool allowPromote = true);
     void declareEnv(const std::string& name, int envIndex, const TypePtr& type);
     const VarLoc* lookupVar(const std::string& name) const;
     void stLocal(int reg, int slot);
@@ -233,6 +271,13 @@ private:
     void loadCallRegs(const std::vector<TypePtr>& paramTypes);
     void emitCallLabel(const std::string& label, const std::vector<TypePtr>& paramTypes,
                        const std::vector<ExprPtr>& args);
+    // FFI (extern "C"): registers the import (ABI table/overrides + PLT label),
+    // evaluates arguments with H String -> NUL-terminated C string conversion,
+    // calls the PLT stub and converts the C return value back to the H
+    // representation. Only reachable extern calls register imports.
+    FfiImport& ensureFfiImport(FnDecl* fn);
+    void emitExternCall(FnDecl* fn, const std::vector<TypePtr>& paramTypes,
+                        const std::vector<ExprPtr>& args);
     void emitCallWithReceiver(const std::string& label, const std::vector<TypePtr>& paramTypes,
                               const ExprPtr& recv, const std::vector<ExprPtr>& args);
     void emitClosureCallSlot(int closureSlot, const std::vector<TypePtr>& paramTypes,

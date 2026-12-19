@@ -1,0 +1,10 @@
+dir_ok=[]
+write_dir_err=cannot open file for writing: .
+missing_err=command failed with exit code 127
+true_ok=[]
+false_err=command failed with exit code 1
+dir_exec_err=command failed with exit code 127
+echo_ok=[a b c]
+noexec_ok=[noexec_fallback a b]
+noexec_empty=[noexec_fallback]
+missing_fixture_err=command failed with exit code 127

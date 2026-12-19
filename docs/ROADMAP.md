@@ -1,8 +1,30 @@
 # Hydrogen 路线图
 
-状态更新：2026-12-19（0.3.0 发布）。
+状态更新：2026-12-19（0.4.0 发布；原生并发/FFI/test 模式与运行时对齐完成，性能优化进行中）。
 
-## 0.3.0 — 当前版本（2026-12-19）
+## 0.4.0 — 当前版本（2026-12-19）
+
+在 0.3.0 基础上补全原生后端可用性并启动性能优化；官方测试 **249 项全部通过**（48/48 run 测试原生通过，44/44 探针，4/4 编译失败探针，native test 3 项）；全量差分审计 96/96 通过（0 mismatch/0 unsupported）。已完成：
+
+- **原生并发**：纯系统调用 AArch64 线程/Channel 运行时（clone/futex/TPIDR_EL0 TLS 线程身份、线程安全分配器、Channel 全方法、JoinHandle join/join_capture、worker panic 捕获与主线程重抛）；`threads`、`thread_panic` 原生通过
+- **原生 test 模式**：`hydrogen test --backend=native`，每个 test 在 worker 线程运行并捕获 panic，输出/退出码对齐参考；`native_test` 3 项检查
+- **原生 C/C++ FFI**：动态 ELF（PT_INTERP/PT_DYNAMIC/DT_HASH/DT_NEEDED/JUMP_SLOT/PLT/GOT/eager binding）、C ABI 元数据表 + `--ffi-abi`、`--link` 映射、String↔C 字符串转换、`h_ffi_entry` TLS 桥接；ffi_demo 与自建 C/C++ 共享库（extern "C" 包装、libstdc++、异常捕获）原生通过；无 extern 程序仍为静态自包含 ELF
+- **运行时对齐**：tcp_read(<=0)→4096、clock 首调用纪元、read_file 目录、write_file 0666、exec ENOEXEC 回退、parse_float hex/下溢/JSON core、JSON 浮点最短往返（对齐 to_chars）、数学 NaN 传播按 glibc 规则
+- **性能第一轮**：标量局部变量寄存器提升（X19–X28 共 10 个）、整数复合赋值/二元运算/比较直接寄存器、while/if 条件分支融合、0/1 参数与叶子参数调用去栈、Int 排序快路径（h_rt_arr_sort_int）；fib/loop_sum/sort/sieve 均有改善（详见 CHANGELOG 与 benchmarks/RESULTS.md）
+- **设计与分析**：`docs/FFI_DESIGN.md`（C/C++ FFI 完整设计与实现记录）、`docs/PERF_PLAN.md`（指令/周期级剖析与优化路线图，P0/P1 待实施）
+- **GitHub 备份**：仓库公开于 https://github.com/XiaxiaStudio/hydrogen
+
+**仍属后续版本（0.4.x / 0.5）**
+
+- 原生运行时：TCP DNS/IPv6；FFI 阶段二/三（[ffi] abi、头文件解析/校验、数据符号/回调、`--ffi-symbol`、线程内 FFI）；剩余语义差异审计
+- 性能（PERF_PLAN P0/P1/P2）：Array<Bool> 位打包、排序内联/内省排序、运行时字复制、Array.push 内联、Map 哈希、字符串构建器、更多寄存器/目标导向代码生成、内联/循环优化等；目标接近 C++ 参考并快于 Go/Java
+- 新功能（默认顺序：语言特性→标准库→工具链）：trait 默认方法、`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、迭代器协议；有界 channel/结构化并发；正则/HTTP/日期时间/压缩/日志；LSP 补全/重命名、调试器 DWARF 等
+- 切换默认后端并**彻底移除 C++ 后端**（固化 golden、删除 `codegen.cpp`/`h_runtime.hpp`/embed 流程，H 仅原生后端）
+- x86-64 Linux 原生后端（复用 `src/x64.*`；Windows Docker 实机验证）→ x86-64 Windows 目标（PE64）→ 自举
+
+---
+
+## 0.3.0 — 上一版本（2026-12-19）
 
 在 0.2.0 基础上，把自研原生后端从“核心子集”推进到**完整核心语言 + 主要运行时内建**，并完成 x86-64 编码器基础设施。已完成：
 
