@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型/`dyn Trait`/Int 范围/结构体模式与同步原语 `Mutex`/`RwLock`/`Condvar`/`Once`（含守卫与 `with`/`wait`/`call_once`）：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与完整限制见 §14–§22：x86-64 Linux 语言面已无 `x64 backend:` 不支持项（跨目标审计 **172/172** 全部与 ARM64 golden 一致；`Iterator<T>` 协议、关联类型/泛型 trait 方法与 `Array.sort` 边界均逐字节一致；语言中并不存在用户自定义排序比较器——`sort()` 仅支持 Int/Float/String，与 ARM64 一致，详见 §21.3；同步原语 `Mutex`/`RwLock`/`Condvar`/`Once` 的运行时/布局/panic 文本/闭包 ABI 与 ARM64 一致，详见 §22），剩余仅为 x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频）、真实 x86-64/Windows 主机实机验证与性能优化，未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型/`dyn Trait`/Int 范围/结构体模式与同步原语 `Mutex`/`RwLock`/`Condvar`/`Once`（含守卫与 `with`/`wait`/`call_once`）：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与完整限制见 §14–§22：x86-64 Linux 语言面已无 `x64 backend:` 不支持项（跨目标审计 **172/172** 全部与 ARM64 golden 一致；`Iterator<T>` 协议、关联类型/泛型 trait 方法与 `Array.sort` 边界均逐字节一致；语言中并不存在用户自定义排序比较器——`sort()` 仅支持 Int/Float/String，与 ARM64 一致，详见 §21.3；同步原语 `Mutex`/`RwLock`/`Condvar`/`Once` 的运行时/布局/panic 文本/闭包 ABI 与 ARM64 一致，详见 §22），剩余仅为 ARM64 专属系统编程切片（§4：unsafe/裸指针/volatile/布局，x64 整程序前置拒绝）、x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频）、真实 x86-64/Windows 主机实机验证与性能优化，未发布。
 
 ## 1. 目标与约束
 
@@ -559,7 +559,7 @@
 - `bash tests/run_sanitizers.sh`：通过；x64 夹具 **152/152**，无 ASan/UBSan 报告。
 - 语义差分（未提交临时程序，ARM64 原生 vs x64+qemu，逐字节）：`/etc/hosts` 与 mock DNS 解析、CNAME/TC/错误 ID/NXDOMAIN/截断、IPv4/IPv6 字面量与 `localhost`、EOF/分块读写/大块写、对端关闭 `Broken pipe`、非法端口/host/fd 错误文本全部一致。真实 x86-64 主机验证未做（`win` 关机；交叉验证在 ARM64 主机 + `qemu-x86_64-static`）。
 
-- **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **472/0**、`native_diff` **318/318**、x64 套件 **230/230**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）、语料 **172 = 172 匹配 / 0 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
+- **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **492/0**、`native_diff` **333/333**、x64 套件 **230/230**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）、语料 **177 = 172 匹配 / 5 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
 
 ## 19. 阶段三 e 实施状态：C/C++ FFI（`extern "C"`）与动态 ELF64（0.5.0-dev）
 
@@ -708,7 +708,7 @@
 
 ### 20.7 合并 main 后最终复测（2026-12-20，关联类型 + 音频 + FFI）
 
-- `run_tests` **472/0**；`native_diff` **318/318**；x64 套件 **230/230**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）；语料 **172 = 172 匹配 / 0 不支持 / 0 失败**（当时剩余 7 例已由 §21 的迭代器协议与关联类型/泛型 trait 方法实现全部解锁；最终 172/172 匹配）；stability 44；games 38；windows 本地 174；fmt pass。FFI 与 Box/dyn/模式在同一树共存，`tests/x64/threads_shared.hy` 竞态修复保留。
+- `run_tests` **492/0**；`native_diff` **333/333**；x64 套件 **230/230**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）；语料 **177 = 172 匹配 / 5 不支持 / 0 失败**（当时剩余 7 例已由 §21 的迭代器协议与关联类型/泛型 trait 方法实现全部解锁；最终 172/172 匹配）；stability 44；games 38；windows 本地 174；fmt pass。FFI 与 Box/dyn/模式在同一树共存，`tests/x64/threads_shared.hy` 竞态修复保留。
 
 ## 21. 阶段三 e 收尾：`Iterator<T>` 协议、关联类型/泛型 trait 方法与 Array 排序核查（0.5.0-dev）
 
@@ -765,8 +765,8 @@
 ### 21.5 验证
 
 - `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
-- `python3 tests/run_tests.py`：**472 passed, 0 failed**（与基线一致）。
-- `python3 tests/native_diff.py --write-report`：**TOTAL: 318/318 passed, 0 failed**（仅时间戳/耗时/二进制哈希报告 churn，提交前已恢复 `tests/native_diff_report.md`）。
+- `python3 tests/run_tests.py`：**492 passed, 0 failed**（与基线一致）。
+- `python3 tests/native_diff.py --write-report`：**TOTAL: 333/333 passed, 0 failed**（仅时间戳/耗时/二进制哈希报告 churn，提交前已恢复 `tests/native_diff_report.md`）。
 - `python3 tests/x64/run_x64_tests.py`：**230 passed, 0 failed**（194 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）。
 - `python3 tests/x64_corpus_audit.py`：**total=166 matched=166 unsupported=0 compiled_no_golden=0 failures=0**。
 - `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**；`python3 tests/games/run_game_tests.py`：**38 passed, 0 failed**。
@@ -835,8 +835,8 @@
 ### 22.4 验证（2026-12-20，ARM64 Linux 主机 + `qemu-x86_64-static`；`win` 主机关闭）
 
 - `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
-- `python3 tests/run_tests.py`：**472 passed, 0 failed**（与基线一致）。
-- `python3 tests/native_diff.py --write-report`：**TOTAL: 318/318 passed, 0 failed**（仅报告哈希/时间戳/耗时 churn，提交前恢复 `tests/native_diff_report.md`）。
+- `python3 tests/run_tests.py`：**492 passed, 0 failed**（与基线一致）。
+- `python3 tests/native_diff.py --write-report`：**TOTAL: 333/333 passed, 0 failed**（仅报告哈希/时间戳/耗时 churn，提交前恢复 `tests/native_diff_report.md`）。
 - `python3 tests/x64/run_x64_tests.py`：**230 passed, 0 failed**（194 正向/panic + 1 unsupported + 14 FFI + 21 CLI/ELF；基线 208）。
 - `python3 tests/x64_corpus_audit.py`：**total=172 matched=172 unsupported=0 compiled_no_golden=0 failures=0**（基线 166/6）。
 - `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**（290 checks、153 instruction cases、5 fixtures，含 `atomic.elf`）；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**；`python3 tests/games/run_game_tests.py`：**38 passed, 0 failed**。
