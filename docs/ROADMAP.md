@@ -14,6 +14,7 @@
 - **>8 参数支持**：原生后端支持任意数量 H 函数/方法/闭包/lambda 参数（前 8 个走寄存器，超出部分经调用者栈槽；C extern FFI 仍受限）
 - **工具链**：LSP completion/documentSymbol/prepareRename/rename（局部变量）；版本策略调整（全部 0.x 预开发、pre-release）；`tests/native_diff.py` 改为冻结 golden 回归审计；`benchmarks/run_bench.py` 改为 native-only 口径
 - **默认后端切换与 C++ 后端彻底移除**：删除 `src/codegen.*`、`runtime/h_runtime.hpp`、`tools/embed_runtime.py` 与构建期嵌入运行时流程；原生后端成为默认且唯一后端；`--backend=cpp|auto`、`--emit-cpp` 明确拒绝；`hydrogen test` 默认走原生 test 模式；LSP 改用独立 `src/hjson.hpp`；H 程序不再生成 C++、不再需要 g++/汇编器/链接器/libc/libm（FFI 按需动态链接 C/C++ 库）
+- **Windows PE64 映像写入器（独立基础）**：`src/pe64.*` PE32+ EXE 写入器（章节/导入表/基址重定位、`FF 25` 导入 stub）；654 C++ + 1640 Python 结构检查/6 夹具 SHA-256 通过；无 Windows/Wine 运行验证、未接入编译器/GS 段/ABI 适配；设计见 `docs/PE64_DESIGN.md`
 - **x86-64 Linux 原生后端阶段三 a MVP**：阶段一（`--target`、纯系统调用运行时、标量/控制流/函数/数组/字符串基础）+ 阶段二（struct/enum/Option/Result/`?`/match/guard/or-pattern、值语义深克隆/相等、NaN min/max）；阶段三 a 新增数组/字符串 `for`、String 字节索引与 trim/contains/starts_with/ends_with/to_upper/to_lower、`args()`、动态格式串、`eprintln`；`tests/x64/run_x64_tests.py` **86 passed**（55 正向/panic + 14 负例 + 17 CLI/ELF）；跨目标审计 137 用例：43 金标一致、94 明确 `x64 backend:` 不支持、0 崩溃；剩余闭包/泛型/trait/Map/JSON/IO/网络/线程/FFI/test/方法/格式化/split 等明确诊断，阶段三 b 补齐
 - **正确性/稳定性修复**：条件融合短路 bug（`&&`/`||` 复合比较不再误入 then 或跳过 RHS；`cond_shortcircuit*`）；数组容量整数溢出（`filled_array(1, INT64_MAX)` 曾 SIGSEGV；现容量上限 2^28、单次分配上限 4GiB，超限 `panic: out of memory`；`oom_filled`）；**ARM64 大帧长偏移 `ldLocal` 在栈槽 >256 字节时用 X16 计算地址覆盖 LHS（大函数 `a*b`/比较产生栈地址垃圾）**——改为在目标寄存器自身计算地址，新增 `long_slot_ops` 与 `large_frame_repro`（与 x64 输出一致）；match guard/or-pattern 与模式矩阵 500k 预算、相邻穷尽性空行修复
 - **match guard 与 or-pattern**：`pat if expr`（匹配后求值，不计入穷尽性，false 落入下一分支）与 `p1 | p2`（顶层/嵌套枚举参数，暂禁绑定）；模式矩阵预算 500k；相邻穷尽性空行 bug 修复；+3 运行测试 +6 compile_fail；
@@ -41,7 +42,7 @@
 - 性能（PERF_PLAN P0/P1/P2）：fib/调用与递归优化、边界检查消除、Map 哈希、字符串构建器、更多寄存器/目标导向代码生成、内联/循环优化等；目标接近 C++ 参考并在更多场景稳定快于 Go/Java（Array<Bool> 位打包已完成，见 0.5.0-dev）
 - 新功能（默认顺序：语言特性→标准库→工具链）：trait 默认方法、`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、迭代器协议；有界 channel/结构化并发；正则/HTTP/日期时间/压缩/日志；LSP 补全/重命名、调试器 DWARF 等
 - 切换默认后端并**彻底移除 C++ 后端**（固化 golden、删除 `codegen.cpp`/`h_runtime.hpp`/embed 流程，H 仅原生后端）
-- x86-64 Linux 原生后端：阶段三 a MVP 已完成（86 项 qemu 测试；聚合/枚举/match/guard/or-pattern、数组/字符串迭代、String 索引与核心方法、args()、动态格式、eprintln）；继续补齐剩余语言/运行时（闭包/泛型/trait/方法/Map/JSON/IO/网络/线程/FFI/test/格式化/split 等）并在真实 x86-64 主机验证 → x86-64 Windows 目标（PE64）→ 自举
+- x86-64 Linux 原生后端：阶段三 a MVP 已完成（86 项 qemu 测试；聚合/枚举/match/guard/or-pattern、数组/字符串迭代、String 索引与核心方法、args()、动态格式、eprintln）；继续补齐剩余语言/运行时（闭包/泛型/trait/方法/Map/JSON/IO/网络/线程/FFI/test/格式化/split 等）并在真实 x86-64 主机验证 → x86-64 Windows 目标（PE64；独立写入器基础已有，待接入 Windows 代码生成/ABI/运行时并实机验证）→ 自举
 
 ---
 

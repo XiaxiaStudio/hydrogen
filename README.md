@@ -73,6 +73,7 @@ cd myapp
 - **系统与并发**：`spawn(fn)`/`JoinHandle.join()`（worker 内 panic 在 join 时重抛）；`Channel<T>`（`send`/`recv`/`try_recv`/`try_send`/`len`/`close`/`is_closed`/`is_empty`；无界与有界容量、FIFO、多生产者/消费者、close 唤醒）；C/C++ FFI（详见 4.17）；JSON、时间、`exec`、TCP
 - **自研原生后端（ARM64，唯一后端）**：AArch64 编码器 + ELF64 生成器（静态自包含/动态 FFI），纯系统调用运行时模块（`native_runtime`/`native_rt_{str,float,map,io,json,math,net,thread,ffi}`），完整核心语言、并发、FFI、test 模式与性能优化；`ecosystem` 见 4.20
 - **工具链**：CLI `run/build/check/test/new/init/fmt/lsp/version/help`；包/项目管理（`hydrogen.toml`、路径/git 依赖、semver、`hydrogen.lock`、缓存）；格式化器（幂等、保留注释、`--check`）；LSP（诊断、hover、definition、formatting、completion、documentSymbol、prepareRename/rename）
+- **x86-64 Windows PE64 映像写入器（独立基础）**：`src/pe64.*` 支持 PE32+ EXE/章节/导入表/基址重定位生成，`tests/tools/pe64_selftest.*` 654 C++ 检查 + 1640 Python 检查 + 6 个夹具 SHA-256 结构验证通过（`file` 识别 PE32+ x86-64；无 Windows/Wine 运行验证，未接入编译器，GS 段前缀等仍待实现）；详见 [docs/PE64_DESIGN.md](docs/PE64_DESIGN.md)
 - **x86-64 Linux 原生后端（阶段三 a MVP）**：`src/x64.*`（编码器 + ELF64 生成器，152 指令用例/290 检查/4 ELF 夹具经 objdump/capstone/qemu 验证）、`src/x64_runtime.*`（纯系统调用运行时 + 聚合/格式化/args/String 辅助）、`src/x64_codegen.*`（标量 + struct/enum/Option/Result/match/guard/or-pattern、数组/字符串 for、String 索引与核心方法、args()、动态格式、eprintln、值聚合深克隆与相等、`?`）与 `--target` 驱动；`tests/x64` **86 项**测试通过；剩余（闭包/函数值、泛型函数/trait/const、Map/Json/IO/时间/进程/网络/线程/FFI/test、struct/enum 方法、Float/聚合格式化、split/chars/replace/repeat/parse_* 等）待阶段三 b 及以后补齐
 - **测试与质量**：320 项端到端检查（默认/运行测试 74、原生运行 74、编译失败 57、CLI 11、项目 8、原生后端 19、语义探针 48、原生 test 3、格式化 8、HTTP 4、LSP 13、测试块 1=320）；冻结 golden 回归审计 **198/198**；x64 专项测试 **86/86**；跨目标审计 137 用例（43 金标一致/94 明确不支持/0 崩溃）；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
 
@@ -469,7 +470,7 @@ match j {
 - **test 模式**：`hydrogen test`（默认原生）；每项测试在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续，输出/退出码对齐规范
 - **运行时内建**：JSON、`env/read_line/read_file/write_file`、时间、`exec`、DNS/IPv6/TCP、数学
 - **性能优化**：标量/Array/Map 局部变量寄存器提升、整数快速路径、while/if 条件分支融合、循环倒置、范围 for 直接寄存器、计数求和 while 闭式归约（严格 2^64 回绕语义）、递归基例 shrink-wrap、frame-slot 溢出、Array<Bool> 位打包（1 bit/元素）、运行时字级复制、Int 数组 LSD 基数排序（6×11-bit）、push/alloc 快路径
-- **限制（ARM64）**：FFI 主线程/C float/按值结构体/回调/数据符号/变参/C ABI >8 参数；数学极端参数非全面 bit-exact；bump allocator 不回收堆与线程栈；TCP 无 TLS/DoT/缓存/超时取消且 listen 仅 IPv4；无 async/select；Windows PE64 未实现；未自举
+- **限制（ARM64）**：FFI 主线程/C float/按值结构体/回调/数据符号/变参/C ABI >8 参数；数学极端参数非全面 bit-exact；bump allocator 不回收堆与线程栈；TCP 无 TLS/DoT/缓存/超时取消且 listen 仅 IPv4；无 async/select；Windows PE64 仅独立映像写入器基础、未接入后端；未自举
 - **x86-64 Linux 目标（阶段三 a MVP，`--target=x86_64-linux`）**：`src/x64.*` 直接生成静态 ET_EXEC ELF64（无 PT_INTERP、无 libc/libm）；`src/x64_runtime.*` 发射系统调用运行时（write/exit/panic/alloc/i64_to_str/str_*/arr_*、动态格式化、args/build、eprintln 等；OOM 走 `panic: out of memory`）；`src/x64_codegen.*` 已覆盖 Int/Float/Bool/String/Unit、变量/控制流/函数（递归与 >6 整数 / >8 浮点栈参数）、`for` over 数组与字符串、String 索引与 len/is_empty/slice/trim/contains/starts_with/ends_with/to_upper/to_lower、数组（Int/Float/Bool/String 元素，相等/值语义深拷贝）、struct（字段读写/嵌套/相等/深拷贝/泛型数据）、enum、Option/Result（`?` 与基础方法）、match（字面量/绑定/嵌套 payload/guard/or-pattern）、`args()`、动态格式串与 `eprintln`、`print/println/format` 字面量、`assert/panic/exit` 与基础内建。**尚未支持**（明确 `x64 backend:` 诊断）：struct/enum 方法与静态方法、struct 函数字段、Option/Result 闭包方法、闭包/函数值、泛型函数/trait/常量、Map、Json、String `split`/`chars`/`replace`/`repeat`/`parse_int`/`parse_float`、Float/聚合格式化与高级数学、动态格式的 Float/聚合参数、IO/时间/进程/网络/线程/FFI/`test` 模式。`tests/x64/run_x64_tests.py` **86 项通过**（ARM64 交叉 + qemu-x86_64-static；55 正向/panic + 14 负例 + 17 CLI/ELF）；真实 x86-64 主机可直接执行但本环境未实机运行；详见 [docs/X64_BACKEND.md](docs/X64_BACKEND.md)
 - **示例**：`examples/` 全部 9 个示例均由原生后端运行（`make examples` 跳过需要交互的 HTTP server/client）
 
@@ -536,6 +537,7 @@ make test-sanitize  # ASan/UBSan 检查（编译器前端 + 原生构建 + 原�
 python3 tests/x64/run_x64_tests.py   # x86-64 专项测试（qemu-x86_64-static；86 项）
 python3 tests/x64_corpus_audit.py   # 跨目标审计 137 个语言用例（43 金标一致 / 94 明确不支持 / 0 崩溃）
 python3 tests/stability_smoke.py     # 稳定性对抗/压力冒烟（44 组）
+make test-pe64                      # Windows PE64 映像写入器自测（独立基础设施，654 C++/1640 Python 检查）
 make fuzz           # 确定性 fuzz 冒烟（随机字节/token/示例变异 + 原生构建）
 make examples       # 运行示例（跳过需要手工交互的 HTTP 服务/客户端）
 make bench          # 基准测试（H 原生 / 手写 C++ 参考 / Go / Java / Python / Node.js）
@@ -619,7 +621,7 @@ hydrogen/
 
 ## 8. 已知限制
 
-- **平台/后端**：后端为自研原生后端。ARM64 Linux 完整实现；x86-64 Linux 为阶段三 a MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern/数组与字符串迭代/String 索引与核心方法/args/动态格式/eprintln + 86 项 qemu 测试；闭包/泛型/trait/Map/Json/IO/网络/线程/FFI/test/方法/格式化/split 等未支持并明确报 `x64 backend: ...`）；x86-64 Windows PE64 未实现；尚未自举。
+- **平台/后端**：后端为自研原生后端。ARM64 Linux 完整实现；x86-64 Linux 为阶段三 a MVP（阶段二聚合/match/guard/or-pattern + 阶段三 a 迭代/格式化/args/eprintln，86 项 qemu 测试）；x86-64 Windows 仅有**独立** PE64 映像写入器基础设施（`src/pe64.*`，结构验证通过，未接入代码生成/运行时，无 Windows/Wine 运行验证；GS 段前缀/Windows ABI/系统调用等未实现）；尚未自举。
 - **原生后端（ARM64）**：数学极端参数/NaN payload 非全面 bit-exact（见 4.20/docs）；bump allocator 不回收堆内存，线程栈 1 MiB 不回收；单个普通数组容量上限 2^28 元素、单次分配上限 4 GiB（超限 `panic: out of memory`，避免算术回绕）；未做边界检查消除、SSA/内联/循环优化等进阶优化；当前性能见 `benchmarks/RESULTS.md`。
 - **类型系统**：无递归值类型（可用 `Json` 处理递归数据）；无 `dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、宏、反射、`unsafe`。（trait 默认方法已支持。）
 - **闭包**：按值捕获，不能修改捕获变量；没有引用捕获。

@@ -75,6 +75,12 @@
 - **动态格式串与 `eprintln`**：非字面量格式串求值并左到右求参，`h_rt_format_args` 实现 `{}`/`{{`/`}}` 及 4 条 panic（not enough/too many/unmatched `{`/unmatched `}`）；单参数 print/println/eprintln 直出、`format(fmt)` 返回 fmt；`eprintln` 写 fd 2；Float/聚合格式化仍清晰不支持
 - **验证**：`tests/x64/run_x64_tests.py` **86 passed, 0 failed**（55 正向/panic + 14 unsupported + 17 CLI/ELF；新增 11 个正向/panic 与 2 个 CLI 检查）；跨目标审计 `tests/x64_corpus_audit.py`：137 用例 **43 金标一致 / 94 明确 `x64 backend:` 不支持 / 0 崩溃超时**；ARM64 320/320、golden 198/198、stability 44/44；阶段二 32 组动态格式与 String 方法边界差分与 ARM64 一致（x64 仅交叉 qemu 验证，未在真实 x86-64 主机运行）
 
+### Added — x86-64 Windows PE64 映像写入器（独立基础）
+
+- 新增 `src/pe64.hpp/.cpp`（`namespace pe64`）：PE32+ EXE 写入器（DOS/COFF/OptionalHeader64、章节 `.text/.rdata/.data/.bss`、导入目录 IDT/ILT/IAT/Hint-Name、多 DLL/去重、DELAY/重定位待扩展、DIR64 `.reloc` 块与 preferred VA 契约、导入 stub `FF 25 rel32`、错误校验；`Options` 可配 ImageBase/对齐/子系统/栈堆等）
+- 独立自测：`tests/tools/pe64_selftest.cpp` **654 checks, 0 failures**（含 ASan/UBSan 与 `_GLIBCXX_DEBUG`）+ `pe64_selftest.py` **1640 Python 检查 / 6 个夹具，0 failures**，独立结构解析、布局模型与 SHA-256 golden 校验通过；`file` 识别 6/6 为 PE32+ x86-64；无 Windows/Wine 加载器，**仅结构验证，未实机执行**
+- 限制：仅 EXE（无 DLL/TLS/资源/异常表/调试/证书/延迟导入/ordinal/forwarder/32 位重定位）；CheckSum/TimeDateStamp 为 0；绝对 VA 需调用者登记重定位；`src/x64.*` 尚无 GS 段前缀，Windows 代码生成/ABI 适配/内核接口未接入；设计契约见 `docs/PE64_DESIGN.md`
+
 ### Fixed — ARM64 大帧长偏移 `ldLocal` 覆盖 X16（大函数算术/比较误编译）
 
 - **症状**：单个大函数（如把数组/字符串循环与多个聚合块合在一起，栈槽 >32/偏移 >256 字节）中 `grid += i * j`、`i * j`、比较等输出栈地址类垃圾（每次运行变化）；小函数或移除任一前置块后正常；x64 输出正确
@@ -104,7 +110,7 @@
 
 ### Known limitations（0.5.0-dev）
 
-- x86-64 Linux 为阶段三 a MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串 for、String 索引与核心方法、args()、动态格式、eprintln，86 项 qemu 测试；闭包/泛型/trait/Map/Json/IO/网络/线程/FFI/test/方法/格式化/split 等未支持并明确报错；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）未实现；未自举
+- x86-64 Linux 为阶段三 a MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串 for、String 索引与核心方法、args()、动态格式、eprintln，86 项 qemu 测试；闭包/泛型/trait/Map/Json/IO/网络/线程/FFI/test/方法/格式化/split 等未支持并明确报错；未在真实 x86-64 主机实机验证）；x86-64 Windows 仅有独立 PE64 映像写入器基础（未接入代码生成/ABI/运行时）；未自举
 - 原生 TCP 仅 client 支持 IPv6，`tcp_listen` 仍 IPv4 0.0.0.0；无 TLS/DoT/DNS 缓存/search 域名；阻塞式超时重试（每 nameserver 2s）
 - FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数的 C ABI 调用、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
 - 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；普通数组容量上限 2^28、单次分配上限 4GiB（超限 OOM panic）；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器

@@ -60,6 +60,7 @@ NativeCodegen（AST → AArch64 机器码；唯一的 H 后端）
 | `src/native_rt_ffi.hpp/.cpp` | 原生 FFI 运行时辅助（`h_rt_str_to_cstr`；仅 FFI 路径发射） |
 | `src/x64.hpp/.cpp` | x86-64 机器码编码器 + 静态 ELF64 生成器（已接入 x64 后端） |
 | `src/x64_runtime.hpp/.cpp` | x86-64 纯系统调用核心运行时（write/exit/panic/alloc/i64_to_str/str_*/arr_* 等） |
+| `src/pe64.hpp/.cpp` | PE32+（x86-64 Windows）EXE 映像写入器（独立基础，未接入代码生成；见 §8.4b） |
 | `src/x64_codegen.hpp/.cpp` | x86-64 原生后端代码生成（阶段三 a：标量/控制流/函数/栈参数、字符串/数组基础与迭代/索引/核心方法、struct/enum/Option/Result/match/guard/or-pattern、深克隆/相等、args 与动态格式/`eprintln`） |
 | `src/native_codegen.hpp/.cpp` | 原生后端代码生成：AST → AArch64 机器码（值模型、泛型单态化、闭包、值语义、内建/方法、辅助函数按需发射、性能优化） |
 | `src/main.cpp` | CLI、import 加载、构建目录管理、项目模式、原生后端驱动（直接写 ELF）、运行/测试子进程 |
@@ -259,6 +260,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**198/198 passed**（run 74 + probes 48 + native 15 + compile_fail 57 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
 - `tests/x64_corpus_audit.py`：137 个语言用例跨目标审计（43 金标一致、94 明确不支持、0 崩溃/其他失败）；
 - `tests/x64/run_x64_tests.py`（独立）：**86 passed**（55 正向/panic + 14 unsupported 负例 + 17 CLI/ELF；交叉构建 `PATH/CXX=/nonexistent`、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD 校验、qemu-x86_64 运行；覆盖阶段二聚合/枚举/Option/Result/match/guard/or-pattern、数组相等/深克隆与 NaN 回归，及阶段三 a 数组/字符串 for、String 索引/核心方法、args()、动态格式串、eprintln）；
+- `tests/tools/pe64_selftest.{cpp,py}`（独立 PE64 写入器测试：654 C++ 检查、1640 Python 检查、6 夹具）；
 - `tests/tools/`：运行时模块独立自测（`rt_str_test`、`rt_float_test`、`rt_map_test`、`rt_io_test`、`rt_json_test`、`rt_math_test`、`rt_net_test`、`rt_thread_test`、`rt_barr_test`、`rt_sort_test`、`rt_word_test`）、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/` 与 x86-64 编码器自测（`x64_selftest`）；测试专用参考辅助在 `tests/tools/ref_ops.hpp`，不属于编译器或生成程序运行时。
 - **稳定性测试**：`tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节、深 import、递归多态实例化、并发/JSON/panic 运行时压力；检查超时/信号/stderr 大小）；Parser/Sema/import 深度保护与泛型实例化总量/类型深度上限防止栈溢出/无限展开崩溃；`formatDiagnostic` 截断超长消息与源码行
 - `make test-sanitize`：用 ASan/UBSan 构建编译器，扫描前端检查、原生构建与代表性程序运行管线（通过）；`make fuzz`：`tests/fuzz_smoke.py` 确定性随机字节/token/示例变异（含原生构建，270 次运行 0 失败）。
@@ -329,6 +331,12 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - **FFI**：`NativeCodegen` 增加 `NativeFfiOptions`（includes/libs/ffiAbi）；存在 `extern` 声明时 `generate()` 走动态 ELF 分支：收集 import、按 ABI 表决定返回扩展、生成 PLT 标签、String 参数经 `h_rt_str_to_cstr`、返回值按 S32/U32/Bool/Float/CStr/Unit 处理；调用点 `bl h_plt_<sym>`；入口 `h_ffi_entry` + `h_ffi_tcb`/`h_ffi_prev_state` 完成 glibc TCB 与 H 线程状态切换；无 extern 程序走原静态 ELF 路径（不发射 FFI 辅助）。
 - **test 模式**：`generate(true)` 不要求用户 `main`；每个 `test` 块发射为 `h_test_<index>` 函数（普通无边参数 ABI）；`h_main` 为测试运行器：分配 8B 闭包槽填入测试函数地址 → `h_rt_thread_spawn` → `h_rt_thread_join_capture`；成功打印 `test <name> ... ok`，失败打印 `test <name> ... FAILED: <msg>` 到 stderr 并继续；结束打印 `N passed, M failed`，有失败返回 1；无测试打印 `no tests found` 返回 0；输出格式对齐 C++ 参考。
 - **错误与限制**：未支持构造抛 `NativeUnsupported`（带位置，顶层诊断 `native backend: ...`）；没有回退后端。当前已知限制包括 FFI 主线程/C float/按值结构体/回调/数据符号/C ABI >8 参数等；详见 README 第 8 节与 `tests/native_diff_report.md`。
+
+### 8.4b x86-64 Windows PE32+ 映像写入器（`src/pe64.*`，独立基础）
+
+- 0.5.0-dev 新增 `pe64::Builder`：生成 PE32+ EXE（DOS/COFF/OptionalHeader64、对齐章节、`.bss`、导入表 IDT/ILT/IAT/Hint-Name、多 DLL 去重、DIR64 `.reloc` 与 preferred VA 登记、导入 stub `FF 25 rel32`）；`Layout` 提供 RVA/IAT/stub/VA 查询，确定性输出、错误以 `std::invalid_argument("pe64: ...")` 报告。
+- 验证：`make test-pe64` → C++ 654 checks；Python 独立解析/布局模型/SHA-256 golden 6 夹具 1640 检查；`file` 识别全部为 PE32+ x86-64；**无 Windows/Wine 运行验证**。
+- 尚未接入编译器/Windows ABI；`src/x64.*` 无 GS 段前缀（TEB/PEB 访问）；完整设计、ABI 对比（H 内部调用约定 + kernel32/MS ABI 适配层）与限制见 [PE64_DESIGN.md](PE64_DESIGN.md)。
 
 ### 8.4 x86-64 编码器与 ELF 生成器（`src/x64.*`，已接入 x64 MVP）
 
