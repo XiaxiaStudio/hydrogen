@@ -1,0 +1,47 @@
+#pragma once
+
+#include <string>
+
+#include "x64.hpp"
+
+// x86-64 Linux syscall-only runtime emitter for the Hydrogen native backend
+// (MVP; see docs/X64_BACKEND.md §4). Every helper follows the H calling
+// convention: integer/pointer arguments in RDI, RSI, RDX, RCX, R8, R9 and the
+// integer/pointer result in RAX. RBX, RBP, R12-R15 are preserved.
+//
+// String layout matches the ARM64 runtime: an 8-byte little-endian length
+// header immediately before the UTF-8 bytes ([ptr-8]); arrays are
+// [0]=len, [8]=cap, [16+8*i]=element slots; the bump allocator returns
+// 16-byte-aligned blocks with a 16-byte header (total size at [ptr-8]).
+struct X64RuntimeData {
+    // H string header labels (bytes start at label+8).
+    std::string panicPrefix;   // "panic: "
+    std::string newline;       // "\n"
+    std::string msgOob;        // "array index out of bounds"
+    std::string msgAssert;     // "assertion failed"
+    std::string msgOom;        // "out of memory"
+    std::string msgInvalidInt; // "invalid Int string"
+    std::string msgFilled;     // "filled_array count must be non-negative"
+    std::string strTrue;       // "true"
+    std::string strFalse;      // "false"
+    std::string strUnit;       // "()"
+    std::string invalidIntPrefix;  // "invalid Int string: \""
+    std::string quote;             // "\""
+    std::string msgDivZero;        // "division by zero"
+    std::string msgModZero;        // "modulo by zero"
+    std::string msgShiftRange;     // "shift count out of range (expected 0..63)"
+    std::string msgNonFiniteFloat; // "cannot convert non-finite Float to Int"
+    std::string msgFloatRange;     // "Float value is out of Int range"
+};
+
+// Emit the runtime helpers and their static data/globals. Emits labels:
+//   h_rt_write, h_rt_exit, h_rt_panic, h_rt_panic_oob, h_rt_assert_fail,
+//   h_rt_alloc, h_rt_i64_to_str, h_rt_bool_to_str, h_rt_print_str,
+//   h_rt_print_bool, h_rt_str_len, h_rt_str_eq, h_rt_str_cmp,
+//   h_rt_str_concat, h_rt_str_slice, h_rt_arr_new, h_rt_arr_push,
+// plus the internal helpers h_rt_str_from_buf, h_rt_arr_filled,
+// h_rt_arr_clone and h_rt_str_parse_int (RAX=value, RDX=0 ok / 1 invalid).
+void emitX64Runtime(x64::Asm& a, X64RuntimeData& data);
+
+// Emit `_start`: align RSP, call h_main, pass its RAX result to h_rt_exit.
+void emitX64Start(x64::Asm& a);

@@ -6,6 +6,7 @@
 #include "native_ffi.hpp"
 #include "parser.hpp"
 #include "sema.hpp"
+#include "x64_codegen.hpp"
 
 #include <chrono>
 #include <cerrno>
@@ -30,6 +31,7 @@ struct BuildOptions {
     bool release = false;  // accepted for CLI compatibility; native output is always optimized
     bool debug = false;
     std::string output;
+    int target = 0;  // 0=auto/host, 1=aarch64-linux, 2=x86_64-linux (see Target below)
     std::vector<std::string> includes;
     std::vector<std::string> libs;
     std::vector<std::string> ffiAbi;          // --ffi-abi name=kind overrides (native FFI)
@@ -37,6 +39,34 @@ struct BuildOptions {
     std::vector<fs::path> searchPaths;
     std::vector<fs::path> ffiSearchPaths;     // project root/include roots for headers + DSOs
 };
+
+// Native code-generation target selected with --target. Auto/host resolves to
+// the host architecture (x86-64 hosts default to x86_64-linux, ARM64 hosts to
+// aarch64-linux) so existing ARM64 behaviour is unchanged.
+enum TargetValue { kTargetAuto = 0, kTargetAarch64 = 1, kTargetX86_64 = 2 };
+
+bool hostIsX86_64() {
+#if defined(__x86_64__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+TargetValue resolveTarget(int t) {
+    if (t == kTargetAarch64) return kTargetAarch64;
+    if (t == kTargetX86_64) return kTargetX86_64;
+    return hostIsX86_64() ? kTargetX86_64 : kTargetAarch64;
+}
+
+int parseTargetValue(const std::string& v) {
+    if (v == "auto" || v == "host") return kTargetAuto;
+    if (v == "aarch64" || v == "arm64" || v == "aarch64-linux") return kTargetAarch64;
+    if (v == "x86_64" || v == "x86-64" || v == "x64" || v == "x86_64-linux") return kTargetX86_64;
+    throw std::runtime_error(
+        "unknown target '" + v +
+        "' (expected auto, host, aarch64, arm64, aarch64-linux, x86_64, x86-64, x64, or x86_64-linux)");
+}
 
 void applyProjectOptions(const Project& p, BuildOptions& opts) {
     for (auto& root : p.includeRoots) {
@@ -149,12 +179,26 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
                                      const std::vector<std::string>& includes = {},
                                      const std::vector<std::string>& libs = {},
                                      const std::vector<std::string>& ffiAbi = {},
-                                     const std::vector<fs::path>& ffiSearchPaths = {}) {
+                                     const std::vector<fs::path>& ffiSearchPaths = {},
+                                     TargetValue target = kTargetAarch64) {
     Program prog;
     std::set<std::string> loaded;
     loadFile(input, prog, loaded, searchPaths);
     Sema sema(prog);
     SemaResult result = sema.run();
+    if (target == kTargetX86_64) {
+        // FFI flags are irrelevant to the x64 MVP backend (programs declaring
+        // extern functions are rejected by the code generator itself).
+        (void)includes;
+        (void)libs;
+        (void)ffiAbi;
+        (void)ffiSearchPaths;
+        if (testMode) {
+            throw NativeUnsupported(SourceLoc{}, "test mode is not supported by the x64 backend yet");
+        }
+        X64Codegen xg(prog, result);
+        return xg.generate(false);
+    }
     NativeFfiOptions ffi;
     ffi.includes = includes;
     ffi.libs = libs;
@@ -194,17 +238,59 @@ void writeBinaryFile(const fs::path& path, const std::vector<uint8_t>& bytes) {
     ::chmod(path.c_str(), 0755);
 }
 
-int runProcess(const fs::path& binary, const std::vector<std::string>& args, bool execReplace) {
+// Returns a human-readable reason when the resolved target cannot be run on
+// this host with the current environment, or an empty string when it can.
+std::string runTargetProblem(TargetValue target) {
+    if (target == kTargetX86_64 && !hostIsX86_64()) {
+        const char* q = std::getenv("HYDROGEN_QEMU");
+        if (!q || !*q) {
+            return "cannot run an x86_64-linux binary on this aarch64 host: set "
+                   "HYDROGEN_QEMU to a qemu-x86_64-static binary, or use "
+                   "'hydrogen build --target=x86_64-linux' and run the binary under qemu";
+        }
+    }
+    if (target == kTargetAarch64 && hostIsX86_64()) {
+        return "cannot run an aarch64-linux binary on this x86_64 host "
+               "(cross-run is not supported)";
+    }
+    return "";
+}
+
+int runProcess(const fs::path& binary, const std::vector<std::string>& args, bool execReplace,
+               TargetValue target = kTargetAarch64) {
+    std::string problem = runTargetProblem(target);
+    if (!problem.empty()) {
+        std::cerr << "hydrogen: " << problem << "\n";
+        return 1;
+    }
+    // On a cross host the binary is launched through the qemu user-mode
+    // emulator named by HYDROGEN_QEMU (x86_64-linux target on an ARM64 host).
+    std::string launcher;
+    bool useQemu = false;
+    if (target == kTargetX86_64 && !hostIsX86_64()) {
+        const char* q = std::getenv("HYDROGEN_QEMU");
+        launcher = q ? q : "";
+        useQemu = true;
+    }
     if (execReplace) {
+        std::string launcherStorage = useQemu ? launcher : binary.string();
+        std::string binaryStorage = binary.string();
         std::vector<char*> argv;
-        std::string bin = binary.string();
-        argv.push_back(const_cast<char*>(bin.c_str()));
+        argv.push_back(const_cast<char*>(launcherStorage.c_str()));
+        if (useQemu) argv.push_back(const_cast<char*>(binaryStorage.c_str()));
         for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
         argv.push_back(nullptr);
         std::cout.flush();
         std::cerr.flush();
-        execv(binary.c_str(), argv.data());
-        std::cerr << "hydrogen: cannot execute " << binary << ": " << std::strerror(errno) << "\n";
+        if (useQemu) {
+            execvp(launcher.c_str(), argv.data());
+            std::cerr << "hydrogen: cannot execute HYDROGEN_QEMU=" << launcher << ": "
+                      << std::strerror(errno) << "\n";
+        } else {
+            execv(binary.c_str(), argv.data());
+            std::cerr << "hydrogen: cannot execute " << binary << ": " << std::strerror(errno)
+                      << "\n";
+        }
         return 127;
     }
     std::cout.flush();
@@ -215,12 +301,18 @@ int runProcess(const fs::path& binary, const std::vector<std::string>& args, boo
         return 1;
     }
     if (pid == 0) {
+        std::string launcherStorage = useQemu ? launcher : binary.string();
+        std::string binaryStorage = binary.string();
         std::vector<char*> argv;
-        std::string bin = binary.string();
-        argv.push_back(const_cast<char*>(bin.c_str()));
+        argv.push_back(const_cast<char*>(launcherStorage.c_str()));
+        if (useQemu) argv.push_back(const_cast<char*>(binaryStorage.c_str()));
         for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
         argv.push_back(nullptr);
-        execv(binary.c_str(), argv.data());
+        if (useQemu) {
+            execvp(launcher.c_str(), argv.data());
+        } else {
+            execv(binary.c_str(), argv.data());
+        }
         _exit(127);
     }
     int status = 0;
@@ -239,6 +331,7 @@ struct BuildResult {
 BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool testMode,
                       const std::string& cacheKind) {
     BuildResult br;
+    TargetValue target = resolveTarget(opts.target);
     std::string key = fs::absolute(input).lexically_normal().string();
     std::hash<std::string> hasher;
     std::string suffix = std::to_string(hasher(key) & 0xffffffffu);
@@ -263,15 +356,16 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
         abi.insert(abi.end(), opts.ffiAbi.begin(), opts.ffiAbi.end());
         std::vector<uint8_t> image = compileToNative(input, opts.searchPaths, testMode,
                                                      opts.includes, opts.libs, abi,
-                                                     opts.ffiSearchPaths);
+                                                     opts.ffiSearchPaths, target);
         writeBinaryFile(bin, image);
         br.status = 0;
         return br;
     } catch (const NativeUnsupported& e) {
         SourceLoc loc = e.loc;
         if (loc.file.empty()) loc.file = "<native>";
+        std::string prefix = target == kTargetX86_64 ? "x64 backend: " : "native backend: ";
         std::cerr << formatDiagnostic(CompileError{
-            loc, std::string("native backend: ") + e.what()});
+            loc, prefix + e.what()});
         br.status = 1;
         return br;
     }
@@ -280,22 +374,29 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 void printUsage(std::ostream& os) {
     os << "Hydrogen (H) 0.5.0-dev — a lightweight compiled language (pre-development)\n\n"
        << "Usage:\n"
-       << "  hydrogen run [file.hy] [--backend native] [--include hdr] [--link lib] [-- program-args...]\n"
-       << "  hydrogen build [file.hy] [-o output] [--backend native] [--include hdr] [--link lib]\n"
+       << "  hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux] [--backend native] [--include hdr] [--link lib] [-- program-args...]\n"
+       << "  hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux] [--backend native] [--include hdr] [--link lib]\n"
        << "  hydrogen check [file.hy]\n"
-       << "  hydrogen test [file.hy|dir ...] [--backend native] [--include hdr] [--link lib]\n"
+       << "  hydrogen test [file.hy|dir ...] [--target auto|aarch64-linux|x86_64-linux] [--backend native] [--include hdr] [--link lib]\n"
        << "  hydrogen new <name>\n"
        << "  hydrogen init\n"
        << "  hydrogen fmt [--check] [--quiet] [file.hy|dir ...]\n"
        << "  hydrogen lsp\n"
        << "  hydrogen version\n"
        << "  hydrogen help\n\n"
-       << "Backend: native only — self-contained AArch64 machine code + ELF64 emitted\n"
+       << "Backend: native only — self-contained AArch64 or x86-64 machine code + ELF64 emitted\n"
        << "directly (no C/C++ compiler, assembler, linker, libc or libm for programs;\n"
        << "programs with extern \"C\" declarations emit a dynamic ELF linked against C/C++\n"
        << "libraries). C++ backend and --emit-cpp have been removed; --backend native is\n"
        << "accepted for compatibility. With no input file, build/run/check/test use the\n"
        << "nearest hydrogen.toml. --release/--debug are accepted as no-ops.\n\n"
+       << "Targets: --target selects the native backend. auto/host (default) picks\n"
+       << "x86_64-linux on x86-64 build hosts and aarch64-linux otherwise; the explicit\n"
+       << "values accept aarch64/arm64/aarch64-linux and x86_64/x86-64/x64/x86_64-linux.\n"
+       << "x86-64 output is a static syscall-only ELF (MVP: no FFI, no test mode); when\n"
+       << "running an x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\n"
+       << "qemu-x86_64-static binary (otherwise run reports an error). check/fmt are\n"
+       << "target-independent and always use the syntax/sema front end.\n\n"
        << "FFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n"
        << "--link <lib> maps to DT_NEEDED (m/stdc++/c/... or a .so name/path; located DSOs\n"
        << "are validated and get DT_RUNPATH), --ffi-abi name=kind overrides the C return ABI\n"
@@ -330,6 +431,18 @@ bool parseSharedOption(const std::vector<std::string>& args, size_t& i, BuildOpt
                 throw std::runtime_error("--backend=" + v + " is no longer supported: the C++ backend has been removed; the native backend is the only backend");
             throw std::runtime_error("unknown backend '" + v + "' (expected native)");
         }
+        return true;
+    }
+    if (a == "--target") {
+        if (i + 1 >= args.size()) {
+            throw std::runtime_error(
+                "--target requires a value (auto|aarch64-linux|x86_64-linux)");
+        }
+        opts.target = parseTargetValue(args[++i]);
+        return true;
+    }
+    if (a.rfind("--target=", 0) == 0) {
+        opts.target = parseTargetValue(a.substr(9));
         return true;
     }
     if (a == "--include") {
@@ -452,9 +565,17 @@ int cmdRun(const std::vector<std::string>& args) {
         project = findProjectFromCwd();
         if (project) applyProjectOptions(*project, opts);
     }
+    TargetValue target = resolveTarget(opts.target);
+    {
+        std::string problem = runTargetProblem(target);
+        if (!problem.empty()) {
+            std::cerr << "hydrogen: " << problem << "\n";
+            return 1;
+        }
+    }
     BuildResult br = buildFile(input, opts, false, "run");
     if (br.status != 0) return br.status;
-    return runProcess(br.binary, progArgs, true);
+    return runProcess(br.binary, progArgs, true, target);
 }
 
 int cmdCheck(const std::vector<std::string>& args) {
@@ -508,6 +629,11 @@ int cmdTest(const std::vector<std::string>& args) {
         }
         paths.push_back(a);
     }
+    TargetValue target = resolveTarget(opts.target);
+    if (target == kTargetX86_64) {
+        std::cerr << "x64 backend: test mode not yet supported\n";
+        return 1;
+    }
     std::optional<Project> project = findProjectFromCwd();
     if (project) applyProjectOptions(*project, opts);
     if (paths.empty()) {
@@ -551,7 +677,7 @@ int cmdTest(const std::vector<std::string>& args) {
                 ++failures;
                 continue;
             }
-            int rc = runProcess(br.binary, {}, false);
+            int rc = runProcess(br.binary, {}, false, target);
             if (rc != 0) ++failures;
         } catch (const CompileError& e) {
             std::cerr << formatDiagnostic(e);

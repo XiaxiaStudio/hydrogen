@@ -1,0 +1,36 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "ast.hpp"
+#include "sema.hpp"
+
+// Compile a type-checked Hydrogen program to a static, self-contained
+// x86-64 Linux ELF64 executable (no libc, no external assembler/linker).
+//
+// The generated code follows the H x86-64 ABI from docs/X64_BACKEND.md:
+// integer/pointer arguments in RDI, RSI, RDX, RCX, R8, R9, Float arguments in
+// XMM0-XMM7, integer/pointer results in RAX and Float results in XMM0. All
+// arguments are staged by the caller in 16-byte stack slots at [RSP +
+// 16*(n-1-i)] before the call; the callee's standard prologue (push rbp; mov
+// rbp, rsp; sub rsp, frame) leaves argument i at [rbp + 16 + 16*(n-1-i)] for
+// arguments beyond the register categories. RSP is 16-byte aligned before
+// every call. RBX, RBP and R12-R15 are callee-saved and never used as
+// scratch registers by generated code.
+//
+// The MVP implementation is deliberately simple: every local and temporary
+// lives in an 8-byte stack slot and every expression evaluates into RAX (or
+// XMM0 for Float). Unsupported language constructs throw NativeUnsupported
+// with a source location; callers print it as "x64 backend: ...".
+class X64Codegen {
+public:
+    X64Codegen(Program& program, SemaResult& sema);
+    ~X64Codegen();
+    std::vector<uint8_t> generate(bool testMode = false);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
