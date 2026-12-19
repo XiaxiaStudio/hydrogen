@@ -1,0 +1,3 @@
+nxdomain.test: err connect: cannot resolve host nxdomain.test
+unknown.test: err connect: cannot resolve host unknown.test
+badreply.test: err connect: cannot resolve host badreply.test

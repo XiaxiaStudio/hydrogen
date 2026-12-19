@@ -1,0 +1,8 @@
+close s: ok
+write1: ok
+read1: ok len=0
+write2: err write: Broken pipe
+write3: err write: Broken pipe
+read2: ok len=0
+close c: ok
+close l: ok

@@ -433,3 +433,59 @@
 - 主机安全软件：用户报告 `win` 上的 360 Safe 把测试 EXE 报为病毒。实测现象为 `Start-Process` / `cmd` 报“拒绝访问”、远程目录中上传的 `prog.exe` 消失且 `rc.txt` 未生成、同一夹具重试有时通过（详见 [WINDOWS_BACKEND.md](WINDOWS_BACKEND.md) §7.4）。未关闭/绕过/修改安全软件；收到指示后已停止真实 Windows 运行，后续需协调白名单测试目录并加固 PE 元数据。
 - 合并后 main 上的 `bash tests/run_sanitizers.sh` 通过（x64 130/130）。
 - 局限：真实 Windows 仅 Windows 11（`win`）；控制台 UTF-8 显示受代码页影响（重定向文件字节正确）；W0 生成物不含重定位（非 ASLR），Abs64/DIR64 路径仅本地结构单测、未真机验证；无 `.pdata`/SEH；PE 校验和/版本资源/清单已加固（合并 main 后；真实 Windows 复验待主机开机）；未在 Windows 本机编译/运行编译器本体（`hydrogen run/test --target=x86_64-windows` 仅给出清晰错误）。
+
+## 17. 阶段三 e 实施状态：TCP/DNS/IPv6 网络（0.5.0-dev）
+
+> 本节记录阶段三 e 的 TCP/DNS/IPv6 网络增量。改动集中在 `src/x64_runtime.cpp`（新增 `emitX64NetRuntime`，仅 Linux 目标发射）、`src/x64_codegen.cpp`（`tcp_*` 六个内置函数接线 + Windows 目标清晰拒绝）、`tests/x64/**`（原 `unsupported/tcp.hy` 转正并新增 14 个正向夹具）、`tests/x64/run_x64_tests.py`（mock DNS 与 `.dns`/`.env` 夹具支持）与本文件。`src/native_*`（ARM64 后端）、`src/x64.*`、`src/x64_win.cpp`、`src/pe64.*`、解析/语义分析、Windows 代码生成逻辑均未改动。§15.2 中“TCP/DNS（`tcp_*`）保持 NativeUnsupported”的限制由本节解除；其余限制（`Channel`/线程/`JoinHandle`、FFI/`extern "C"`、`test` 模式、范围/结构体模式、x64 的 `Box`/`dyn Trait` 代码生成等）保持不变。
+
+### 17.1 运行时（`src/x64_runtime.cpp` 的 `emitX64NetRuntime`）
+
+- 逐函数移植 ARM64 `src/native_rt_net.cpp`（接口契约见 `src/native_rt_net.hpp`），标签、ABI、语义与错误文本同名同义：
+  - 公开：`h_rt_tcp_listen(RDI=port) -> Result<Int,String>`；`h_rt_tcp_accept(RDI=fd)`；`h_rt_tcp_read(RDI=fd, RSI=maxBytes) -> Result<String,String>`；`h_rt_tcp_write(RDI=fd, RSI=data) -> Result<Unit,String>`；`h_rt_tcp_close(RDI=fd)`；`h_rt_tcp_connect(RDI=host String, RSI=port) -> Result<Int,String>`。Result 为 16 字节 `[tag,payload]` 块（tag 0 Ok/1 Err）；H 调用约定为 §3（RDI/RSI/RDX/RCX/R8/R9），第二整数返回值经 RDX。
+  - 内部 helper 同名：`h_rt_tcp_make_block/_make_err1/_errno_msg/_make_errno/_str_from_buf/_parse_host/_memeq/_memeq_ci/_memcpy/_memzero/_parse_ipv4/_hexval/_parse_ipv6/_add_cand/_prepare_host/_connect_candidates/_read_file/_getenv/_dns_config/_hosts_lookup/_dns_build_query/_dns_name/_dns_exchange_tcp/_random_id/_dns_exchange/_dns_parse/_dns_resolve`。
+  - 数据标签同 `h_net_*`（错误前缀/文本、`/etc/hosts`、`/etc/resolv.conf`、`/proc/self/environ`、`H_RESOLV_CONF`、`H_DNS_PORT`、`nameserver`、回环地址、errno→strerror 表）。
+- 纯 Linux x86-64 系统调用（系统调用号与寄存器：第 4 参数 R10；`syscall` 破坏 RCX/R11）：`socket`/`connect`/`bind`/`listen`/`accept`/`sendto`/`recvfrom`/`setsockopt`/`ppoll`/`openat`/`read`/`close`/`getrandom`/`clock_gettime`/`getpid`；无 libc、无 getaddrinfo/解析库。核心运行时只调用既有 `h_rt_alloc`/`h_rt_str_concat`/`h_rt_i64_to_str`。
+- 语义/文本（与 ARM64 一致）：
+  - `tcp_listen`：端口 `0..65535`（否则 `Err("invalid port")`）；`socket(AF_INET, SOCK_STREAM)` + `SO_REUSEADDR`（失败忽略）+ bind `0.0.0.0:port` + `listen(fd,128)`；失败 `Err("socket: …"/"bind: …"/"listen: …")` 并在 bind/listen 失败时关闭 fd。
+  - `tcp_connect`：端口越界 `Err("connect: invalid port")`；host 规范化（去 `[]`、ASCII 小写、去一个尾随 `.`、长度 1..255、可打印 ASCII）并分类：IPv4 字面量、IPv6 字面量（含 `::` 压缩与内嵌点分四段）、`localhost` → `[127.0.0.1, ::1]`、主机名（`/etc/hosts` 按文件顺序优先，再 DNS）。规范/语法/DNS 失败统一 `Err("connect: cannot resolve host <原 host>")`；候选按序 connect，全失败报最后一个 connect errno 的 `Err("connect: <strerror>")`（socket 错误仅在尚无错误时记录；无 errno 默认 ECONNREFUSED）。
+  - `tcp_read`：`maxBytes <= 0` → 4096，上限 1 MiB；单次 `recvfrom`（EINTR 重试）；EOF → `Ok("")`；错误 `Err("read: …")`。
+  - `tcp_write`：`sendto(MSG_NOSIGNAL)` 循环写完（部分写继续、EINTR 重试、返回 0 结束为 Ok、空串不 syscall）；错误 `Err("write: …")`（对端已关闭为 `write: Broken pipe`，不触发 SIGPIPE）。
+  - `tcp_close`：`close`；错误 `Err("close: …")`；`tcp_accept` 错误 `Err("accept: …")`。
+  - DNS 策略：`H_RESOLV_CONF`（经 `/proc/self/environ` 读取；设置时权威、无 nameserver 不回退）；否则 `/etc/resolv.conf`（最多 2048 字节；注释/空白/`nameserver` 最多 4 个，IPv4 或带/不带 `[]` 的 IPv6；其它关键字忽略）；缺失或无 nameserver 时回退 `127.0.0.1` 与 `8.8.8.8`；`H_DNS_PORT` 覆盖所有 nameserver（含 TCP 回退）的端口（默认 53，非法值忽略）。查询：RD=1 单问题，随机 ID（`getrandom`，回退时钟/pid），A 先于 AAAA；连接式 UDP socket + `ppoll` 1 s 超时、每服务器 2 次发送尝试、丢弃 <12 字节或 ID 不匹配的响应（最多收 4 次）；TC 位置位时同一服务器 DNS-over-TCP（2 字节长度、`SO_RCVTIMEO` 1 s、响应截断至 4096）；名称解码支持压缩指针（16 跳/255 字节/边界检查/小写化）、CNAME 链最多 8 跳（重扫答案区），仅接受当前目标名且 IN 类 A(4)/AAAA(16)；NXDOMAIN 终止；A 查询无任何服务器应答时跳过 AAAA；候选顺序 A 后 AAAA。
+  - errno 文本表与 ARM64 完全相同（如 9 `Bad file descriptor`、32 `Broken pipe`、98 `Address already in use`、104 `Connection reset by peer`、111 `Connection refused`），未知 errno 为 `Unknown error <N>`。
+- 与 ARM64 实现的有意/已知差异：
+  - **每个 `tcp_connect` 入口清零工作区候选计数**（`ws+kOffCands`）。ARM64 版本未清零该栈上字段：同进程内多次 `tcp_connect` 会在上一次调用的候选后继续追加（`add_cand` 读到非零计数；达到 16 上限后静默丢弃新候选），导致后续主机名解析失败仍可能沿用旧候选报告 `connect: Connection refused`/`ok`（实测 ARM64 如此，C++ 参考运行时无此行为）。x64 每次解析使用全新工作区（确定性、与参考运行时一致）；单次连接/独立进程夹具与 ARM64 逐字节一致。
+  - 其余按 ARM64 实际代码精确移植，包括主机名“纯数字”检查的实际分支顺序：循环遇到 `< '0'` 的字节（含 `.`）即提前跳到 hostname 校验，因此 `999.1.1.1`/`1.2.3`/`1.2.3.4.5` 等非合法 IPv4 字面量仍作为主机名进入 `/etc/hosts`+DNS 流程，而纯数字（如 `1234`）立即失败（与 `native_rt_net.hpp` 注释“纯数字/点立即失败”的描述不同，以实际 ARM64 代码行为为准；`tcp_numeric_hosts` 夹具在 `H_RESOLV_CONF` 指向缺失文件时验证两侧一致）。
+  - `tcp_listen` 仍仅 IPv4 `0.0.0.0`；IPv6 仅客户端 connect；其它限制同 `native_rt_net.hpp`（无 TLS、无搜索域展开、无 DNS 缓存、顺序 DNS 查询等）。
+- Windows 目标：`emitX64NetRuntime` 仅在 `target != X64Target::Windows` 时发射；Windows 目标不生成任何网络运行时或 Linux syscall helper。
+
+### 17.2 代码生成（`src/x64_codegen.cpp`）
+
+- `evalBuiltinCall` 新增 `tcp_listen(port)`、`tcp_accept(fd)`、`tcp_read(fd, maxBytes)`、`tcp_write(fd, data)`、`tcp_close(fd)`、`tcp_connect(host, port)`：求值顺序/参数个数与 ARM64 `native_codegen.cpp` 相同（两参数形式先求值 fd/host 存栈槽，再求值第二参数并装入 `RSI`，首参数装入 `RDI` 后调用 `h_rt_tcp_*`）；Result 布局/类型由既有 `Result<T,String>` 代码生成处理。
+- Windows 目标在代码生成期以清晰诊断拒绝：`x64 backend: builtin 'tcp_<name>' is not supported by the x86_64-windows target yet (planned for W3)`，不写输出文件（Winsock W3 仍属未来）；手动验证 `tcp.hy`/`tcp_dns_a.hy` 在 `--target=x86_64-windows` 下均为该诊断且无 `.exe` 产物，而 `--target=x86_64-linux` 正常产出 ELF。
+
+### 17.3 测试与夹具（`tests/x64/**`、`tests/x64/run_x64_tests.py`）
+
+- 删除不支持负例 `tests/x64/unsupported/tcp.{hy,err}`，转为正向夹具 `tests/x64/tcp.hy`（`tcp_listen(0)` → `ok`）；`tests/x64/unsupported/` 现保留 4 个负例（`channel`、`extern`、`polymorphic_recursion`、`thread_handle`）。
+- TCP 正向夹具共 15 个（`tcp.hy` 由原负例转正 + 14 个新增）；`.out` 均由 ARM64 原生后端在同环境下实际运行采集，并在 `--target=x86_64-linux` + qemu 下逐字节比对 stdout/exit/stderr 一致：
+  - `tcp.hy`：`tcp_listen(0)` → `ok`。
+  - `tcp_loopback.hy`：重复 listen（`bind: Address already in use`）、`connect("localhost")`、accept、write 11 字节、分块 read（5 + 余下）、对端关闭后 EOF `Ok("")`、空 write、close；关闭监听后同端口重新 listen、`connect("127.0.0.1")`、服务端写客户端读、`tcp_read(fd, 0)`（映射 4096）。
+  - `tcp_bulk.hy`：32 KiB 写入（`repeat` 构造）、4096 字节分块循环读到 EOF、累积比对与长度、EOF、关闭。
+  - `tcp_peer_closed.hy`：对端关闭后第一次 write 成功、read EOF，随后 write 返回 `write: Broken pipe`（`MSG_NOSIGNAL`，进程不被 SIGPIPE 杀死）。
+  - `tcp_errors.hy`：端口越界文本、IPv4/IPv6 完整/方括号/映射形式的 refused、非法 host（空格/空串/非法 IPv6/双 `::`/未闭合括号/方括号 IPv4/纯数字）解析错误、重复 listen、已关闭/非法 fd 的 accept/read/write/close 错误。
+  - `tcp_numeric_hosts.hy` + `.env`（`H_RESOLV_CONF=no_such_resolv.conf`）：`999.1.1.1`、`1.2.3`、`1.2.3.4.5`、`1.2.3.999`、`1..2`、`1234`、`999.` 的确定性解析失败（不依赖宿主 DNS）。
+  - `tcp_resolv_missing.hy` + `.env`、`tcp_resolv_empty.hy` + `.env`：`H_RESOLV_CONF` 指向缺失文件/空文件（scratch 预创建 `empty_resolv.conf`）时主机名解析立即失败（权威、无回退）。
+  - `tcp_dns_a.hy`、`tcp_dns_cname.hy`、`tcp_dns_multi.hy`、`tcp_dns_tc.hy`、`tcp_dns_retry.hy`、`tcp_dns_v6.hy`、`tcp_dns_errors.hy`（各配空 `.dns` 标记）：回环 mock DNS（UDP+TCP 同端口）下 A 记录、大小写/尾点归一化、单跳/两跳 CNAME 链、TC→DNS-over-TCP 回退、错误 ID 丢弃重试（约 1 s 后成功）、AAAA `::1`（连接关闭端口 → `connect: Connection refused`）、NXDOMAIN/未知名/截断答案（`cannot resolve host`）。
+- `tests/x64/run_x64_tests.py`：新增 `MockDnsServer`（127.0.0.1 上 UDP+TCP 同临时端口；按查询名/qtype/传输返回 A/AAAA/CNAME/TC/NXDOMAIN/错误 ID/截断答案）；`.dns` 夹具启动 mock 并注入 `H_RESOLV_CONF=<scratch>/mock_resolv.conf`（含注释/`search`/`options` 行与 `nameserver 127.0.0.1`，覆盖配置解析）+ `H_DNS_PORT=<port>`；`.env` 支持 `KEY=VALUE` 额外环境变量；scratch 预创建 `empty_resolv.conf`。既有夹具环境不变。
+- 夹具使用固定回环端口 39311–39322（串行运行，无外部网络）。
+
+### 17.4 验证
+
+- `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
+- `python3 tests/run_tests.py`：**402 passed, 0 failed**；`python3 tests/native_diff.py --write-report`：**267/267 passed, 0 failed**（仅时间戳/耗时报告 churn，已恢复 `tests/native_diff_report.md`）。
+- `python3 tests/x64/run_x64_tests.py`：**152 passed, 0 failed**（131 个正向/panic 夹具 + 4 个不支持负例 + 17 项 CLI/ELF 检查；阶段三 e IO/JSON 基线 138 = 116+5+17）。
+- `python3 tests/x64_corpus_audit.py`：**total=153 matched=125 unsupported=28 failures=0**（语料无 TCP 用例，与基线一致）。
+- `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**。
+- `python3 tests/windows/run_windows_tests.py`（本地）：**174 passed, 0 failed**（真实 Windows 主机 `win` 按用户要求关机，未尝试远程运行）。
+- `bash tests/run_sanitizers.sh`：通过；x64 夹具 **152/152**，无 ASan/UBSan 报告。
+- 语义差分（未提交临时程序，ARM64 原生 vs x64+qemu，逐字节）：`/etc/hosts` 与 mock DNS 解析、CNAME/TC/错误 ID/NXDOMAIN/截断、IPv4/IPv6 字面量与 `localhost`、EOF/分块读写/大块写、对端关闭 `Broken pipe`、非法端口/host/fd 错误文本全部一致。真实 x86-64 主机验证未做（`win` 关机；交叉验证在 ARM64 主机 + `qemu-x86_64-static`）。
