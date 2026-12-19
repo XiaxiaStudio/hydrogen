@@ -134,7 +134,7 @@
 - `python3 tests/windows/run_windows_tests.py --host win`：**142 passed, 0 failed**。全部 `tests/windows/` 夹具经 `remote_run.py`（PowerShell 文件重定向捕获 stdout/stderr/rc）逐字节比对通过：
   - `hello`（多行 println + print 无换行）、`panic`（stdout `before panic\n`，stderr `panic: boom\n`，退出码 101）、`assert`（stderr `panic: custom assert message`，退出码 101）、`exit_code`（退出码 7）、`eprintln`（stdout/stderr 分流，格式参数）、`utf8`（`héllo, 世界, 🚀, αβγδ` 字节一致，`"café".len()==5`）、`empty`（空输出，退出码 0）、`pure`（字符串/数组/格式化/数学/parse/struct/闭包/泛型/Map/Option/Result，输出与 ARM64/Linux golden 一致）、`large`（196608 字节单次写出，`--expect-out-file` 比较通过）。
 - 抽测 `tests/x64/*.hy` 纯语言夹具（19 个：hello、arith、control、for_loops、funcs、cond_shortcircuit、strings、arrays、array_methods、map、closures、generics_advanced、traits_dispatch、float_math、dynamic_format、option_result、panic_plain、panic_oob、eprintln）：首轮 **18 passed, 1 failed**（`panic_oob` 因主机拦截未产出 `rc.txt`）；随后 `panic_oob` 重试通过。另测 `panic_div`、`panic_string_oob`、`panic_assert`、`panic_fmt_not_enough` 首轮通过；`panic_oob_neg` 第 2 次通过、`panic_oom` 第 3 次通过（首轮均为同一主机拦截现象）。这些结果说明复用运行时（字符串/数组/Map/闭包/泛型/trait/Float 数学/格式化/panic 101 与 stderr）在真实 Windows 上行为与 Linux golden 一致。
-- **完整 `tests/x64` 套件未在 Windows 上跑完**：按 lead 指示停止（W0 不要求；W1+ 的 args/IO/时间/线程/网络/FFI/test 模式本来就不属于 W0）。在停止前已确认除 `args.hy`（`args()` 被清晰拒绝）外的 106 个正向夹具均可在 Linux 上交叉编译为 PE（本地构建验证），但未全部在 Windows 真机执行。
+- **完整 `tests/x64` 套件（除 `args`）** 已从信任目录 `F:/H/hydrogen-remote` 在真实 Windows 上跑完：**106 passed, 0 failed**；`args` 及 W1+ 特性不属于 W0。
 
 ### 7.4 主机安全软件（360 Safe）观察
 
