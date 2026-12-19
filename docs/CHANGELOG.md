@@ -126,6 +126,13 @@
 - 语义：绑定只读、仅 then/body 可见（else 不可见）、可遮蔽外层；聚合绑定逃逸按值克隆；`break`/`continue`/`return`/`?` 正常工作；嵌套 if-let/while-let 受深度限制保护
 - 测试：`tests/run/if_let`、`while_let`；probes `if_let_probe`、`while_let_probe`、`if_let_panic`（exit 101）；11 个 compile_fail（类型不匹配、Never scrutinee、无 else 非 Unit、绑定越界/else 作用域、or-pattern 绑定、body 类型等）；`tests/fmt/messy` +21 行；x64 跨目标 2 个 run + 3 个 probe 输出与金标一致（脱糖后零 x64 改动）
 
+### Verification — real x86-64, real Windows PE64 imports, SSH/WSL remote runner (2026-12-19)
+
+- 新增 `tests/tools/remote_run.py`（SSH 远程夹具运行器：Linux/Windows/WSL 三种传输；`--suite x64|run|probes|corpus|all`、`--fixture`、`--filter`、`--keep`、`--dry-run`、`--transport-test`、`--exe/--expect-exit/--expect-out`、`.win.*` golden 覆盖、args/stdin/env/`.hydrogen`/`noexec_fixture` 准备）与 `tests/tools/remote_run_selftest.py`（23 项通过：fake-ssh Linux 协议、真实 Windows 文件捕获、PE64 导入冒烟、WSL x64 子集）
+- **真实 x86-64 验证**：`--platform wsl` 经 `win` 主机上的 WSL2（真实 Linux x86-64 内核）运行 `tests/x64` 全部正向/panic 夹具 **98 passed, 0 failed**（此前仅 qemu 用户态）；裸机 x86-64 主机仍不可用
+- **真实 Windows 验证**：`tests/tools/pe64_run_smoke.cpp` 生成的 PE64（导入 KERNEL32 `GetStdHandle`/`WriteFile`/`ExitProcess`）在真实 Windows 上输出 `Hello from PE64 on Windows!`、退出码 7；PE64 写入器导入表/IAT/`FF 25` stub/Win64 入口实测工作；`docs/PE64_DESIGN.md` 更新验证结论与未验证项
+- `docs/CROSS_PLATFORM.md` §6.10/§8、`docs/STABILITY.md`、`docs/COMPILER.md` 记录上述验证与 WSL 传输设计
+
 ### Added — x86-64 Linux 原生后端阶段三 d（泛型/trait/实例与静态方法）
 
 - **泛型函数单态化**：`ensureFunction` 按 fn + 具体类型结构键实例化；`concrete()` 在每个查询前应用当前 `subst_`（与 ARM64 对齐）；统一 FIFO 工作队列按需发射函数/方法/lambda（lambda 任务携带外层 subst 快照）；覆盖泛型调用泛型/递归/互递归、嵌套 `Array<T>`/Option/Result/struct/enum、泛型体内闭包/lambda、`?`/match（guard/or）/`if let`/`while let`/for、泛型函数作为值、函数类型类型参数、HOF、const 初始化；实例化类型深度 32 / 工作队列预算 8192（与 ARM64 相同诊断，多态递归快速拒绝、无挂起）

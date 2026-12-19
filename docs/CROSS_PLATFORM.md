@@ -285,7 +285,11 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 
 ### 6.10 实施阶段（远程验证）
 
-> **实现状态（2026-12-19）**：`tests/tools/remote_run.py` 与 `tests/tools/remote_run_selftest.py` 已实现并合入 main（`8615d5b` 及后续）。Linux 协议经 fake `ssh`/`scp` 端到端自测（参数/标准输入、run/probes/x64 子集、不匹配失败、`--keep`、`--dry-run`、runtime_io_edges 准备）；Windows 文件捕获协议在真实主机 `win`（`192.168.1.11`，OpenSSH Server + PowerShell 5.1）上验证通过（上传 → `run.ps1` → 捕获 `out.bin`/`err.bin`/`rc.txt` → rc=0 → 清理）。另外用 `tests/tools/pe64_run_smoke.cpp` 生成导入 KERNEL32 `GetStdHandle`/`WriteFile`/`ExitProcess` 的 PE64 hello，在 `win` 上实测 stdout=`Hello from PE64 on Windows!`、退出码 7——PE64 写入器的导入表/IAT/`FF 25` stub/Win64 入口在真实 Windows 加载器下工作（`remote_run_selftest.py --windows-host win` 共 22 项检查通过）。H 的 Windows 后端（W0）尚未接入，因此还没有用 H 生成的 `.exe` 做远程夹具测试；`--transport-test --exe ... --expect-exit/--expect-out` 可复验任意 PE。
+> **实现状态（2026-12-19）**：`tests/tools/remote_run.py` 与 `tests/tools/remote_run_selftest.py` 已实现并合入 main（`8615d5b`/`4f25e2d`/`26dbce5` 及后续）。传输模式：**Linux**（本地/远程 ssh 主机）、**Windows**（OpenSSH Server + PowerShell 文件捕获）、**WSL**（经 Windows SSH 主机在 WSL 发行版中执行 Linux 二进制）。验证结果：
+> - 协议自测（`remote_run_selftest.py --windows-host win --wsl-host win`）：**23 项通过**——fake `ssh`/`scp` 的 Linux 全流程（参数/标准输入、run/probes/x64 子集、不匹配失败、`--keep`、`--dry-run`、runtime_io_edges 准备）、真实 Windows 文件捕获传输、真实 Windows 上 PE64 `minimal.exe` 与导入冒烟、WSL x64 子集；
+> - **真实 x86-64 验证**：通过 `win` 主机上的 WSL2（`docker-desktop` 发行版，Linux x86-64 内核）运行 `tests/x64` 全部正向/panic 夹具：**98 passed, 0 failed**（`--platform wsl`；8 个 unsupported 负例为编译期检查，不远程执行）；裸机 x86-64 主机仍不可用；
+> - **真实 Windows 验证**：`tests/tools/pe64_run_smoke.cpp` 生成的 PE64（导入 KERNEL32 `GetStdHandle`/`WriteFile`/`ExitProcess`）在 `win` 上实测 stdout=`Hello from PE64 on Windows!`、退出码 7——PE64 写入器的导入表/IAT/`FF 25` stub/Win64 入口在真实 Windows 加载器下工作。
+> H 的 Windows 后端（W0）尚未接入，因此还没有用 H 生成的 `.exe` 做远程夹具测试；`--transport-test --exe ... --expect-exit/--expect-out` 可复验任意 PE。
 
 
 | 阶段 | 内容 | 验收 |
@@ -342,7 +346,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 |---|---|---|---|
 | Linux ARM64 开发机（真实硬件） | 完整语言/运行时/工具链/性能 | `make test`（340）、`native_diff`（215）、stability、ASan/UBSan、fuzz、bench | 每次提交/本地 |
 | Linux x86-64（qemu，本地） | x64 后端语义 | `tests/x64/run_x64_tests.py`（123+）、跨目标审计、数学差分、large-frame | 每次提交/本地 |
-| Linux x86-64（真实主机，SSH/直连） | x64 真机 ABI/运行时 | 远程套件（R1/R2）、跨目标审计、性能 | 发布前/定时 |
+| Linux x86-64（真实主机或 WSL2 真实 x86-64 内核） | x64 真机 ABI/运行时 | `remote_run.py --platform linux/wsl --suite x64`（2026-12-19：WSL 上 98/98 正向/panic 通过）、跨目标审计、性能 | 发布前/定时 |
 | Windows x86-64（真实主机，SSH） | Win64 ABI/PE64/kernel32/Winsock/线程/FFI | R1–R4 远程套件、PE 结构、平台差异覆盖 | 发布前/定时/CI |
 | 无头图形/游戏（本地与远程 SSH，三平台） | 2D 画布/输入/PNG/BMP/WAV/像素 golden | `tests/games`（无头帧/像素哈希/资源边界）、远程套件 | 每次提交（本地）/发布前（远程） |
 | 真实窗口/输入/音频（Linux、Windows 交互桌面） | X11/ALSA、User32/GDI32/WinMM | 手动清单 + 截屏/录屏记录（非 CI 自动） | 里程碑/发布前 |

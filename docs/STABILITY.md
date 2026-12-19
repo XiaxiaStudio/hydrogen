@@ -49,6 +49,7 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **运行时模块自测**：`rt_net` 457 checks、`rt_str` 857 cases、`rt_word` 184、`rt_sort` 29、`rt_barr`、`rt_thread`、`rt_float`、`rt_map`、`rt_io`、`rt_json`、`rt_math`、`ffi_stage2` 96、`ffi_prod`。
 
 - **x64 数学与格式化逐位一致**：`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时（sin/cos/tan/log/exp/pow + 软件 FMA）对同一批输入比较原始 64 位结果：默认 10,873 例 + 多种子累计 111,188 例 0 不一致；199 个 Float 格式化值、432 行随机 String/Array 方法差分与 ARM64 逐字节一致；`tests/x64_large_frame_diff.py` 20 例随机大帧差分 0 差异。
+- **真实 x86-64 验证（2026-12-19）**：经 SSH 在 `win` 主机上的 WSL2（Linux x86-64 内核）运行 `tests/x64` 全部 98 个正向/panic 夹具，**98/98 通过**（`tests/tools/remote_run.py --platform wsl --host win --suite x64`）；此前仅 qemu 用户态验证，裸机 x86-64 主机仍不可用。远程运行器自测（fake-ssh Linux 协议、真实 Windows 文件捕获、PE64 导入冒烟、WSL x64 子集）23 项通过；真实 Windows 上 PE64 导入 `GetStdHandle`/`WriteFile`/`ExitProcess` 的 hello 输出与退出码 7 实测正确。
 
 ## 5. 明确的边界（不作为保证）
 
