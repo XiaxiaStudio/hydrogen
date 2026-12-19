@@ -22,6 +22,16 @@
 - 测试：`tests/x64/run_x64_tests.py` **130 passed, 0 failed**（107 正向/panic + 6 unsupported + 17 CLI/ELF；`unsupported/map.hy` 与 `unsupported/generic_map.hy` 转正；新增 map_methods/map_value_semantics/map_generics 与 4 个 panic 夹具）；跨目标审计 **145 用例：118 金标一致 / 27 明确不支持 / 0 崩溃**（Map 解锁 13 例）；ARM64 **364 passed, 0 failed**；冻结 golden **237/237**；sanitizer x64 130/130；docs/X64_BACKEND.md §14。
 - 限制：Map 线性扫描 O(n)（不哈希），bump allocator 不回收旧 entry 缓冲；Json/IO/时间/进程/网络/线程/FFI/test、自定义比较器与 Int 范围/struct 模式 x64 接入仍待补。
 
+### Added — `Box<T>` 与递归类型（ARM64）
+
+- 内建 `Box<T>`：8 字节堆单元（bump allocator，不回收）；`Box::new(expr)`（按期望类型推断负载；聚合/String 负载深克隆入箱、临时值移动）、`b.get()`（深克隆取值）、`b.set(v)`（克隆写入，要求可变位置；`let`/参数/`const`/闭包捕获/临时量拒绝）；`==`/`!=` 结构相等；`str/println/format`/动态格式/`eprintln` 输出 `Box(<payload>)`；无 `take()`。
+- 递归类型：`struct Node { value: Int, next: Option<Box<Node>> }`、二叉树、`Box<Option<Box<T>>>` 等通过 `Box` 的递归可编译并运行；直接 by-value 递归（struct 字段、enum 负载、Array/Option/Result、别名）仍报 `recursive value type is not supported (break the cycle with Box<T>)`。
+- 值语义：`let`/赋值/实参/返回/字段/枚举负载/数组元素/`filled_array`/Map 值/闭包捕获/`const` 读取/`?`/match 绑定/Option·Result 方法全部深克隆 Box（独立单元 + 深克隆负载）；`impl<T: Show> Show for Box<T>` 等 trait impl 与泛型函数/结构体可用。
+- 兼容性：用户声明的 `struct Box<T>`/`enum`/别名在程序作用域内遮蔽内建 `Box`（既有语料 `generics.hy`/`methods`/`traits*`/`generic_*` 等保持原语义，无 golden 变更）；`impl Box<T>` inherent 仍拒绝（沿用现有目标诊断）。
+- LSP：内置 `Box`/`Box::new`/`get`/`set` hover 与 completion；`Box` 类型变量 hover/definition 可用。
+- x64：最小化明确 `x64 backend:` 不支持诊断（用户自定义 `struct Box<T>` 的 `new` 仍可编译）；新增 3 个 run 夹具在 x64 语料审计中计为不支持。
+- 测试：+3 run（box_recursive_lists/box_recursive_trees/box_value_semantics）、+10 compile_fail、fmt messy 覆盖；`run_tests.py` **380 passed, 0 failed**；冻结 golden **250/250**；`tests/x64/run_x64_tests.py` **130/130**；跨目标审计 **148 = 118 金标一致 / 30 明确不支持 / 0 失败**；ASan/UBSan 通过（x64 130/130）。限制：x64/Windows 尚未接入 Box；bump allocator 不回收；`b.get()` 返回克隆，更新需 get→改→set；`b.get().set(...)` 等临时量不可变。
+
 ### Added — Int 范围模式与结构体模式（ARM64 语言）
 
 - 语法：范围模式 `lo..hi` / `lo..=hi` 与开区间 `..hi` / `..=hi` / `lo..`（边界为可选负号的整数字面量；非整数/非字面量在 sema 报 `range pattern bounds must be integer literals`）；结构体模式 `TypeName { x, y: pattern, .. }`（shorthand、任意嵌套、字段顺序、`..` 忽略其余；类型别名解析；非 struct 错误类型诊断）。
@@ -178,7 +188,7 @@
 - **有界诊断**：`formatDiagnostic` 对超长错误消息（>400 字符）与超长源码行（>240 字符）做窗口化截断，避免超大字面量/标识符输出百万级字节；caret 仍指向原位置
 - **LSP/格式化器加固**：LSP `Content-Length` 严格数字校验、上限 64MiB，负数/超长/非法长度/坏 JSON/垃圾帧不再抛 `basic_string::_M_create` 异常或崩溃；`formatDiagnostic` 消息截断
 - **稳定性测试**：新增 `tests/stability_smoke.py`（44 组：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/深层合法 build/空输入等，检查超时、信号退出、stderr 大小与 ASan/UBSan 报告）与 `tests/compile_fail/expr_depth_too_deep`；`make fuzz` 270 次编译器运行 0 失败
-- 相关测试与审计计数：`run_tests.py` **364 passed, 0 failed**（run 79 + 原生运行 79 + compile_fail 88 + CLI 11 + 项目 8 + native 19 + probes 51 + native_test 3 + fmt 8 + HTTP 4 + LSP 13 + test_blocks 1）；冻结 golden 审计 **237/237**（run 79 + probes 51 + native 15 + compile_fail 88 + probe_compile_fail 4）；`tests/x64/run_x64_tests.py` **130/130**（107 正向/panic + 6 unsupported + 17 CLI/ELF）；跨目标审计 **145 用例：118 金标一致 / 27 明确不支持 / 0 崩溃**
+- 相关测试与审计计数：`run_tests.py` **380 passed, 0 failed**（run 82 + 原生运行 82 + compile_fail 98 + CLI 11 + 项目 8 + native 19 + probes 51 + native_test 3 + fmt 8 + HTTP 4 + LSP 13 + test_blocks 1）；冻结 golden 审计 **250/250**（run 82 + probes 51 + native 15 + compile_fail 98 + probe_compile_fail 4）；`tests/x64/run_x64_tests.py` **130/130**（107 正向/panic + 6 unsupported + 17 CLI/ELF）；跨目标审计 **148 用例：118 金标一致 / 30 明确不支持 / 0 崩溃**
 
 ### Removed — C++ 后端彻底移除
 
@@ -196,7 +206,7 @@
 - FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数的 C ABI 调用、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
 - 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；普通数组容量上限 2^28、单次分配上限 4GiB（超限 OOM panic）；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
 - 稳定性：见上「Stability — 编译器抗崩溃加固」与 `docs/STABILITY.md`；用户程序无界递归/极深递归仍可能耗尽栈并由信号终止，bump allocator 不回收内存
-- 新功能仍未做：`dyn Trait`、关联类型、递归类型/Box、泛型 trait 方法、`impl Trait`、运算符重载、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等
+- 新功能仍未做：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等；`Box<T>`/递归类型与 range/struct 模式已在 ARM64 实现，x64/Windows 尚未接入
 - 运行时堆来自 bump allocator 不回收；线程栈 1MiB 不回收；每线程创建有固定内存成本
 
 ## 0.4.0 — 2026-12-19
