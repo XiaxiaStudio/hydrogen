@@ -1,0 +1,4 @@
+sum=3
+copy=1 next=2
+shared=9 sum=9 head2=0
+wrapper_len=1 expanded=2

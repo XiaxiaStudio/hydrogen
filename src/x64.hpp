@@ -227,6 +227,15 @@ public:
     // 0x87 /r; an xchg with a memory destination is implicitly LOCKed). Used
     // by the thread runtime's spinlocks and the join error claim.
     void xchg(const Mem& dst, int src);
+    // Atomic compare-and-exchange of the 64-bit memory operand (LOCK cmpxchg
+    // r/m64, r64, F0 [REX.W] 0F B1 /r; the LOCK prefix is emitted explicitly
+    // because cmpxchg with a memory destination is NOT implicitly locked).
+    // Compares RAX (the implicit accumulator) with [dst]: when equal, [dst]
+    // is replaced by `src` and ZF=1; otherwise ZF=0 and RAX receives the old
+    // [dst] value. On success RAX still holds the expected (old) value. Used
+    // by the sync-primitive runtime (Mutex/RwLock/Condvar/Once) to mirror the
+    // ARM64 ldaxr/stlxr compare-exchange loops.
+    void cmpxchg(const Mem& dst, int src);
     void movLoad(int dst, int base, int32_t disp = 0);
     void movStore(int base, int32_t disp, int src);
     // 32-bit moves; like all x86-64 r32 writes they zero-extend to 64 bits.

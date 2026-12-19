@@ -423,14 +423,25 @@ struct X64Codegen::Impl {
             case TypeKind::RwReadGuard:
             case TypeKind::RwWriteGuard:
             case TypeKind::Condvar:
-            case TypeKind::Once:
-                // Synchronization primitives (Mutex/RwLock/Condvar/Once and
-                // their guards) are implemented on the ARM64 backend only.
-                unsupported(loc, what + ": type '" + typeToString(t) +
-                                     "' is not supported by the " +
-                                     (target_ == X64Target::Windows ? "x86_64-windows target"
-                                                                    : "x64 backend") +
-                                     " yet");
+            case TypeKind::Once: {
+                // Synchronization primitives are shared heap handles on the
+                // Linux x86-64 target (an 8-byte pointer slot; guards are the
+                // lock pointer itself), mirroring the ARM64 backend. The
+                // payload type of Mutex<T>/RwLock<T> and the guards is
+                // validated recursively; Condvar/Once have no payload. The
+                // Windows target still rejects every sync type clearly.
+                if (target_ == X64Target::Windows) {
+                    unsupported(loc, what + ": type '" + typeToString(t) +
+                                         "' is not supported by the x86_64-windows target yet");
+                }
+                if (t->kind == TypeKind::Condvar || t->kind == TypeKind::Once) return;
+                if (t->args.empty()) {
+                    unsupported(loc, what + ": lock type is missing its payload type");
+                }
+                checkValueTypeRec(t->args[0], loc, what + " (lock payload)", depth + 1,
+                                  active);
+                return;
+            }
             default:
                 unsupported(loc, what + ": values of type '" + typeToString(t) +
                                      "' are not supported by the x64 backend yet");
@@ -720,6 +731,23 @@ struct X64Codegen::Impl {
                 unsupported(SourceLoc{}, "unresolved associated type projection '" +
                                              typeToString(t) + "'");
             case TypeKind::JoinHandle: return "h";
+            case TypeKind::Mutex:
+                return "K[" +
+                       (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::MutexGuard:
+                return "G[" +
+                       (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::RwLock:
+                return "W[" +
+                       (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::RwReadGuard:
+                return "R[" +
+                       (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::RwWriteGuard:
+                return "Y[" +
+                       (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::Condvar: return "V";
+            case TypeKind::Once: return "O";
             case TypeKind::Struct: {
                 std::string k = "S" +
                                 std::to_string(reinterpret_cast<uintptr_t>(t->sdef)) + "<";
@@ -3262,6 +3290,292 @@ struct X64Codegen::Impl {
         a_.mov(Mem::at(RAX, 8), R9);
     }
 
+    // Synchronization primitive methods (Mutex/MutexGuard, RwLock and its
+    // guards, Condvar, Once). Mirrors the ARM64 emitSyncMethod: handles and
+    // guards are 8-byte pointers (a guard IS the lock pointer), payload
+    // aggregates are deep-cloned on get/with and owned on set, Float payloads
+    // travel as IEEE-754 bit patterns and Unit as 0.
+    void emitSyncMethod(const ExprPtr& e, const TypePtr& rt, const std::string& name) {
+        if (target_ == X64Target::Windows) {
+            unsupported(e->loc, "sync primitive method '" + name + "' on '" +
+                                    typeToString(rt) +
+                                    "' is not supported by the x86_64-windows target yet");
+        }
+        auto need = [&](size_t n) {
+            if (e->args.size() != n) {
+                unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                        " argument(s), got " + std::to_string(e->args.size()));
+            }
+        };
+        auto guardPayload = [&](const char* what) -> TypePtr {
+            if (rt->args.empty()) {
+                unsupported(e->loc, std::string("internal error: ") + what +
+                                        " without a payload type");
+            }
+            TypePtr T = concrete(rt->args[0]);
+            if (!T) {
+                unsupported(e->loc, std::string("internal error: ") + what +
+                                        " without a payload type");
+            }
+            requireValueType(T, e->loc, what);
+            return T;
+        };
+        // Move the value currently in RAX (or XMM0 for Float) into the raw
+        // 8-byte payload representation (Float bit pattern, Unit 0).
+        auto resultToBits = [&](const TypePtr& T) {
+            if (isFloatType(T)) {
+                a_.movqFromXmm(RAX, XMM0);
+            } else if (T && (T->kind == TypeKind::Unit || T->kind == TypeKind::Never)) {
+                a_.movImm(RAX, 0);
+            }
+        };
+        auto bitsToResult = [&](const TypePtr& T) {
+            if (isFloatType(T)) a_.movqToXmm(XMM0, RAX);
+        };
+        // Build Option<Guard> from a 0/1 acquisition flag in RAX and the lock
+        // handle stored in handleSlot.
+        auto emitTryOption = [&](int handleSlot) {
+            std::string noneL = newLabel("sync_try_none");
+            std::string doneL = newLabel("sync_try_done");
+            a_.test(RAX, RAX);
+            a_.jcc(E, noneL);
+            a_.mov(RDI, slotMem(handleSlot));
+            a_.call("h_rt_option_some");
+            a_.jmp(doneL);
+            a_.bind(noneL);
+            a_.call("h_rt_option_none");
+            a_.bind(doneL);
+        };
+
+        if (rt->kind == TypeKind::Mutex) {
+            TypePtr T = guardPayload("Mutex payload");
+            if (name == "lock") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_mutex_lock");
+                return;
+            }
+            if (name == "try_lock") {
+                need(0);
+                int mSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(mSlot), RAX);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_mutex_trylock");
+                emitTryOption(mSlot);
+                return;
+            }
+            if (name == "with") {
+                need(1);
+                // Scoped lock: lock, hand a deep clone of the payload to the
+                // closure, store the closure result back into the payload,
+                // unlock, then yield an owned copy of the new payload. There
+                // is no unwinding: a panic inside the closure leaves the lock
+                // held (documented, same as ARM64).
+                int mSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(mSlot), RAX);
+                int clSlot = allocSlot();
+                evalExpr(e->args[0]);
+                a_.mov(slotMem(clSlot), RAX);
+                a_.mov(RDI, slotMem(mSlot));
+                a_.call("h_rt_mutex_lock");
+                int gSlot = allocSlot();
+                a_.mov(slotMem(gSlot), RAX);
+                int argSlot = allocSlot();
+                a_.mov(R8, slotMem(gSlot));
+                a_.mov(RAX, Mem::at(R8, 24));  // payload bits for every T
+                maybeCloneValue(T);
+                a_.mov(slotMem(argSlot), RAX);
+                emitClosureCallWithArgSlots(clSlot, {T}, {argSlot}, e->loc);
+                resultToBits(T);
+                int resSlot = allocSlot();
+                a_.mov(slotMem(resSlot), RAX);
+                a_.mov(R8, slotMem(gSlot));
+                a_.mov(R9, slotMem(resSlot));
+                a_.mov(Mem::at(R8, 24), R9);
+                int retSlot = allocSlot();
+                a_.mov(RAX, slotMem(resSlot));
+                maybeCloneValue(T);
+                a_.mov(slotMem(retSlot), RAX);
+                a_.mov(RDI, slotMem(gSlot));
+                a_.call("h_rt_mutex_unlock");
+                a_.mov(RAX, slotMem(retSlot));
+                bitsToResult(T);
+                return;
+            }
+            unsupported(e->loc, "Mutex has no method '" + name + "'");
+        }
+
+        if (rt->kind == TypeKind::MutexGuard) {
+            TypePtr T = guardPayload("MutexGuard payload");
+            if (name == "get") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RAX, Mem::at(RAX, 24));
+                maybeCloneValue(T);
+                bitsToResult(T);
+                return;
+            }
+            if (name == "set") {
+                need(1);
+                int gSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(gSlot), RAX);
+                evalExpr(e->args[0]);
+                maybeCloneValue(T);
+                resultToBits(T);
+                a_.mov(R8, slotMem(gSlot));
+                a_.mov(Mem::at(R8, 24), RAX);
+                a_.movImm(RAX, 0);
+                return;
+            }
+            if (name == "unlock") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_mutex_unlock");
+                a_.movImm(RAX, 0);
+                return;
+            }
+            unsupported(e->loc, "MutexGuard has no method '" + name + "'");
+        }
+
+        if (rt->kind == TypeKind::RwLock) {
+            TypePtr T = guardPayload("RwLock payload");
+            (void)T;
+            if (name == "read" || name == "write") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call(name == "read" ? "h_rt_rwlock_read" : "h_rt_rwlock_write");
+                return;
+            }
+            if (name == "try_read" || name == "try_write") {
+                need(0);
+                int mSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(mSlot), RAX);
+                a_.mov(RDI, RAX);
+                a_.call(name == "try_read" ? "h_rt_rwlock_try_read"
+                                           : "h_rt_rwlock_try_write");
+                emitTryOption(mSlot);
+                return;
+            }
+            unsupported(e->loc, "RwLock has no method '" + name + "'");
+        }
+
+        if (rt->kind == TypeKind::RwReadGuard) {
+            TypePtr T = guardPayload("RwReadGuard payload");
+            if (name == "get") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RAX, Mem::at(RAX, 16));
+                maybeCloneValue(T);
+                bitsToResult(T);
+                return;
+            }
+            if (name == "unlock") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_rwlock_read_unlock");
+                a_.movImm(RAX, 0);
+                return;
+            }
+            unsupported(e->loc, "RwReadGuard has no method '" + name + "'");
+        }
+
+        if (rt->kind == TypeKind::RwWriteGuard) {
+            TypePtr T = guardPayload("RwWriteGuard payload");
+            if (name == "get") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RAX, Mem::at(RAX, 16));
+                maybeCloneValue(T);
+                bitsToResult(T);
+                return;
+            }
+            if (name == "set") {
+                need(1);
+                int gSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(gSlot), RAX);
+                evalExpr(e->args[0]);
+                maybeCloneValue(T);
+                resultToBits(T);
+                a_.mov(R8, slotMem(gSlot));
+                a_.mov(Mem::at(R8, 16), RAX);
+                a_.movImm(RAX, 0);
+                return;
+            }
+            if (name == "unlock") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_rwlock_write_unlock");
+                a_.movImm(RAX, 0);
+                return;
+            }
+            unsupported(e->loc, "RwWriteGuard has no method '" + name + "'");
+        }
+
+        if (rt->kind == TypeKind::Condvar) {
+            if (name == "wait") {
+                need(1);
+                int cvSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(cvSlot), RAX);
+                int gSlot = allocSlot();
+                evalExpr(e->args[0]);
+                a_.mov(slotMem(gSlot), RAX);
+                a_.mov(RDI, slotMem(cvSlot));
+                a_.mov(RSI, slotMem(gSlot));
+                a_.call("h_rt_condvar_wait");
+                return;
+            }
+            if (name == "notify_one" || name == "notify_all") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call(name == "notify_one" ? "h_rt_condvar_notify_one"
+                                              : "h_rt_condvar_notify_all");
+                a_.movImm(RAX, 0);
+                return;
+            }
+            unsupported(e->loc, "Condvar has no method '" + name + "'");
+        }
+
+        if (rt->kind == TypeKind::Once) {
+            if (name == "call_once") {
+                need(1);
+                int oSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(oSlot), RAX);
+                int clSlot = allocSlot();
+                evalExpr(e->args[0]);
+                a_.mov(slotMem(clSlot), RAX);
+                a_.mov(RDI, slotMem(oSlot));
+                a_.mov(RSI, slotMem(clSlot));
+                a_.call("h_rt_once_call_once");
+                a_.movImm(RAX, 0);
+                return;
+            }
+            if (name == "is_done") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_once_is_done");
+                return;
+            }
+            unsupported(e->loc, "Once has no method '" + name + "'");
+        }
+
+        unsupported(e->loc, "no builtin method '" + name + "' on type '" +
+                                typeToString(rt) + "'");
+    }
+
     // Built-in Option/Result methods: is_some/is_none/is_ok/is_err,
     // unwrap/unwrap_err, unwrap_or, expect, and the closure-taking
     // map/and_then/map_err (Option: map, and_then; Result: map, map_err).
@@ -4957,12 +5271,14 @@ struct X64Codegen::Impl {
             rt->kind == TypeKind::RwLock || rt->kind == TypeKind::RwReadGuard ||
             rt->kind == TypeKind::RwWriteGuard || rt->kind == TypeKind::Condvar ||
             rt->kind == TypeKind::Once) {
-            // Synchronization primitives are implemented on ARM64 only.
-            unsupported(e->loc, "sync primitive method '" + name + "' on '" +
-                                    typeToString(rt) + "' is not supported by the " +
-                                    (target_ == X64Target::Windows ? "x86_64-windows target"
-                                                                   : "x64 backend") +
-                                    " yet");
+            // Synchronization primitive methods are supported on the Linux
+            // target (dispatched in the builtin-method section below). The
+            // Windows target keeps the clear target-specific diagnostic.
+            if (target_ == X64Target::Windows) {
+                unsupported(e->loc, "sync primitive method '" + name + "' on '" +
+                                        typeToString(rt) +
+                                        "' is not supported by the x86_64-windows target yet");
+            }
         }
         if (e->method_kind == MethodKind::Inherent) {
             if (e->method_impl < 0 || e->method_impl >= static_cast<int>(sem_.impls.size())) {
@@ -5084,6 +5400,13 @@ struct X64Codegen::Impl {
                                         " argument(s), got " + std::to_string(e->args.size()));
             }
         };
+        if (rt->kind == TypeKind::Mutex || rt->kind == TypeKind::MutexGuard ||
+            rt->kind == TypeKind::RwLock || rt->kind == TypeKind::RwReadGuard ||
+            rt->kind == TypeKind::RwWriteGuard || rt->kind == TypeKind::Condvar ||
+            rt->kind == TypeKind::Once) {
+            emitSyncMethod(e, rt, name);
+            return;
+        }
         if (rt->kind == TypeKind::Box) {
             TypePtr elem = rt->args.empty() ? nullptr : concrete(rt->args[0]);
             if (!elem) unsupported(e->loc, "internal error: Box without a payload type");
@@ -6415,13 +6738,50 @@ struct X64Codegen::Impl {
         };
         if (name == "Mutex::new" || name == "RwLock::new" ||
             name == "Condvar::new" || name == "Once::new") {
-            // Synchronization primitives are ARM64-only; reject the builtin
-            // constructors up front with the target-specific diagnostic.
-            unsupported(e->loc, "sync primitives (Mutex/RwLock/Condvar/Once) are not supported by the " +
-                                    std::string(target_ == X64Target::Windows
-                                                    ? "x86_64-windows target"
-                                                    : "x64 backend") +
-                                    " yet");
+            // Synchronization primitive constructors. The Windows target
+            // keeps the clear target-specific diagnostic; the Linux target
+            // allocates the same heap cells as the ARM64 runtime and stores
+            // the owned payload (borrowed aggregates deep-cloned, Float bit
+            // patterns, Unit 0).
+            if (target_ == X64Target::Windows) {
+                unsupported(e->loc,
+                            "sync primitives (Mutex/RwLock/Condvar/Once) are not supported by "
+                            "the x86_64-windows target yet");
+            }
+            if (name == "Condvar::new") {
+                need(0);
+                a_.call("h_rt_condvar_new");
+                return;
+            }
+            if (name == "Once::new") {
+                need(0);
+                a_.call("h_rt_once_new");
+                return;
+            }
+            need(1);
+            bool isMutex = name == "Mutex::new";
+            TypePtr mt = concrete(e->type);
+            TypePtr elem = mt && ((isMutex && mt->kind == TypeKind::Mutex) ||
+                                  (!isMutex && mt->kind == TypeKind::RwLock)) &&
+                                   !mt->args.empty()
+                               ? concrete(mt->args[0])
+                               : nullptr;
+            if (!elem) {
+                unsupported(e->loc, "internal error: " + name + " without a lock type");
+            }
+            requireValueType(elem, e->loc, "lock payload");
+            evalExpr(e->args[0]);
+            maybeCloneValue(elem);
+            if (isFloatType(elem)) {
+                a_.movqFromXmm(RDI, XMM0);
+            } else {
+                if (elem->kind == TypeKind::Unit || elem->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(RDI, RAX);
+            }
+            a_.call(isMutex ? "h_rt_mutex_new" : "h_rt_rwlock_new");
+            return;
         }
         if (name == "Box::new") {
             // Built-in Box<T>: an 8-byte heap cell holding the payload slot.
@@ -8950,13 +9310,13 @@ struct X64Codegen::Impl {
         if (testMode && windows) {
             unsupported(SourceLoc{}, "test mode is not supported by the x86_64-windows target yet");
         }
-        // Synchronization primitives (Mutex/RwLock/Condvar/Once and their
-        // guards) are implemented on the ARM64 backend only. Scan resolved
-        // top-level signatures/fields/constants up front (mirroring the
-        // trait guard above) so even unreachable declarations reject cleanly
-        // before any code emission; codegen type checks below also reject
+        // Synchronization primitives are supported on the x86-64 Linux
+        // target (with the same layouts/ABIs as ARM64). The Windows target
+        // keeps rejecting them: scan resolved top-level signatures/fields/
+        // constants up front so even unreachable declarations reject cleanly
+        // before any code emission; the codegen type checks below also reject
         // any value use (with the per-type message).
-        {
+        if (windows) {
             std::function<bool(const TypePtr&, int)> mentionsSync =
                 [&](const TypePtr& tIn, int depth) -> bool {
                 if (depth > 128) return false;

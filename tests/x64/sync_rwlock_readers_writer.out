@@ -1,0 +1,6 @@
+writer_blocked=true try_write=true
+writes=1 readers=1 bad=0
+two_readers=7 still=7
+try_write_while_read=true
+after_one=true
+final=70

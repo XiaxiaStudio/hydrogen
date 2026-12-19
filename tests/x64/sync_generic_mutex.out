@@ -1,0 +1,13 @@
+ids=10 str 1.25
+wrapped=10 str
+generic=11 22
+after_change=5
+string=changed
+float=3
+cell=label new
+nested=111 mid=11
+array=11 2
+pair=4 t
+rw=7
+rw_set=8
+rw_string=y

@@ -6787,6 +6787,28 @@ static void emitX64JsonRuntime(Asm& a) {
 //   h_rt_channel_is_closed(RDI=ch) -> 0/1
 //   h_rt_channel_is_empty(RDI=ch) -> 0/1
 //   h_rt_channel_len(RDI=ch) -> RAX=count
+//
+// Synchronization primitives (same section, emitted for Linux with the
+// thread runtime; mirror src/native_rt_thread.{hpp,cpp}, including the cell
+// layouts, owner ids, futex protocols and panic texts):
+//   h_rt_mutex_new(RDI=payload bits) -> RAX=Mutex* (32 bytes: lock word,
+//       owner id, reserved, payload)
+//   h_rt_mutex_lock(RDI=m) -> RAX=m (blocks; self-deadlock panics)
+//   h_rt_mutex_trylock(RDI=m) -> RAX=1/0
+//   h_rt_mutex_unlock(RDI=m) -> RAX=0 (panics if not held by this thread)
+//   h_rt_rwlock_new(RDI=payload bits) -> RAX=RwLock* (24 bytes: state word,
+//       writer owner, payload; writer bit = 1<<31)
+//   h_rt_rwlock_read/try_read/read_unlock(RDI=rw) -> guard / 1/0 / 0
+//   h_rt_rwlock_write/try_write/write_unlock(RDI=rw) -> guard / 1/0 / 0
+//   h_rt_condvar_new() -> RAX=Condvar* (16 bytes: seq futex word)
+//   h_rt_condvar_wait(RDI=cv, RSI=mutex) -> RAX=mutex
+//   h_rt_condvar_notify_one/notify_all(RDI=cv) -> RAX=0
+//   h_rt_once_new() -> RAX=Once* (16 bytes: state 0 fresh / 2 running / 1 done)
+//   h_rt_once_is_done(RDI=once) -> RAX=0/1
+//   h_rt_once_call_once(RDI=once, RSI=closure) -> RAX=0 (closure ABI: code
+//       pointer at [closure], env R10=closure+8, zero arguments)
+//   internal: h_rt_sync__owner_id() -> RAX=FS base+1 (main FS=0 -> 1, worker
+//       ThreadState*+1), h_rt_sync__wake_one(RDI=futex word) (WAKE 1).
 // ---------------------------------------------------------------------------
 constexpr uint32_t X64_TS_CLOSURE = 0;
 constexpr uint32_t X64_TS_STACK_BASE = 8;
@@ -6812,6 +6834,24 @@ constexpr uint32_t X64_NODE_SIZE = 16;
 constexpr uint32_t X64_OPTION_TAG = 0;
 constexpr uint32_t X64_OPTION_PAYLOAD = 8;
 constexpr uint32_t X64_OPTION_SIZE = 16;
+
+constexpr uint32_t X64_MTX_LOCK = 0;
+constexpr uint32_t X64_MTX_OWNER = 8;
+constexpr uint32_t X64_MTX_RESERVED = 16;
+constexpr uint32_t X64_MTX_VALUE = 24;
+constexpr uint32_t X64_MTX_SIZE = 32;
+
+constexpr uint32_t X64_RW_STATE = 0;
+constexpr uint32_t X64_RW_OWNER = 8;
+constexpr uint32_t X64_RW_VALUE = 16;
+constexpr uint32_t X64_RW_SIZE = 24;
+constexpr uint64_t X64_RW_WRITER_BIT = 1ULL << 31;
+
+constexpr uint32_t X64_CV_SEQ = 0;
+constexpr uint32_t X64_CV_SIZE = 16;
+
+constexpr uint32_t X64_ONCE_STATE = 0;
+constexpr uint32_t X64_ONCE_SIZE = 16;
 
 constexpr uint64_t X64_THREAD_STACK_BYTES = 1ULL << 20;  // 1 MiB
 
@@ -7534,6 +7574,557 @@ void emitX64ThreadRuntime(Asm& a, X64RuntimeData& data) {
         a.mov(RAX, R8);
         a.pop(RBX);
         a.ret();
+    }
+
+    // =================================================================
+    // Synchronization primitives (Mutex / RwLock / Condvar / Once)
+    // =================================================================
+    // Same cell layouts, futex protocols, owner ids and panic texts as the
+    // ARM64 runtime (src/native_rt_thread.cpp). ARM64 ldaxr/stlxr loops are
+    // mirrored with cmpxchg loops (or xchg where an exchange suffices); plain
+    // loads/stores are acquire / TSO release on x86-64. The owner id is the
+    // thread's FS base + 1: the main thread has FS base 0 so its id is 1 and
+    // each worker's FS base is its ThreadState* (CLONE_SETTLS).
+    {
+        std::string msgMutexSelfDead =
+            a.addString("cannot lock a Mutex already held by this thread");
+        std::string msgMutexUnlockNotHeld =
+            a.addString("cannot unlock a Mutex not held by this thread");
+        std::string msgRwReadSelfDead =
+            a.addString("cannot read-lock a RwLock while this thread holds its write lock");
+        std::string msgRwWriteSelfDead =
+            a.addString("cannot write-lock a RwLock already held by this thread");
+        std::string msgRwReadUnlock =
+            a.addString("cannot unlock a RwLock not held for reading");
+        std::string msgRwWriteUnlock =
+            a.addString("cannot unlock a RwLock not held for writing");
+
+        // h_rt_sync__owner_id() -> RAX = thread FS base + 1.
+        // Clobbers RAX/RCX/RDI/RSI/R11 only (caller-saved); RBX/R12-R15 and
+        // R8/R9/R10 are preserved.
+        {
+            a.bind("h_rt_sync__owner_id");
+            a.subImm(RSP, 16);
+            a.movImm(RDI, X64_ARCH_GET_FS);
+            a.mov(RSI, RSP);
+            a.movImm(RAX, X64_SYS_ARCH_PRCTL);
+            a.syscall();
+            a.mov(RAX, Mem::at(RSP, 0));
+            a.addImm(RSP, 16);
+            a.inc(RAX);
+            a.ret();
+        }
+
+        // h_rt_sync__wake_one(RDI = futex word address): FUTEX_WAKE_PRIVATE, 1.
+        {
+            a.bind("h_rt_sync__wake_one");
+            a.movImm(RSI, X64_FUTEX_WAKE_PRIVATE);
+            a.movImm(RDX, 1);
+            a.movImm(R10, 0);
+            a.movImm(R8, 0);
+            a.movImm(R9, 0);
+            a.movImm(RAX, X64_SYS_FUTEX);
+            a.syscall();
+            a.ret();
+        }
+
+        // h_rt_mutex_new(RDI = payload bits) -> RAX = Mutex cell
+        {
+            a.bind("h_rt_mutex_new");
+            a.push(RBX);  // entry RSP%16==8 -> 0 (aligned before the call)
+            a.mov(RBX, RDI);
+            a.movImm(RDI, X64_MTX_SIZE);
+            a.call("h_rt_alloc");
+            a.xor_(R8, R8);
+            a.mov(Mem::at(RAX, X64_MTX_LOCK), R8);
+            a.mov(Mem::at(RAX, X64_MTX_OWNER), R8);
+            a.mov(Mem::at(RAX, X64_MTX_RESERVED), R8);
+            a.mov(Mem::at(RAX, X64_MTX_VALUE), RBX);
+            a.pop(RBX);
+            a.ret();
+        }
+
+        // h_rt_mutex_lock(RDI = m) -> RAX = m
+        // Fast path: 0 -> 1 via cmpxchg. Slow path: mark waiters (1 -> 2) and
+        // park in futex_wait(lock, 2), re-checking after every wake.
+        {
+            a.bind("h_rt_mutex_lock");
+            std::string slow = a.newLabel("mtx_slow");
+            std::string slowLoop = a.newLabel("mtx_slowloop");
+            std::string tryClaim = a.newLabel("mtx_claim");
+            std::string sleep = a.newLabel("mtx_sleep");
+            std::string selfDead = a.newLabel("mtx_selfdead");
+            a.push(RBX);
+            a.push(R12);
+            a.push(R13);  // 3 pushes keep RSP 16-byte aligned for the calls
+            a.mov(RBX, RDI);
+            a.call("h_rt_sync__owner_id");
+            a.mov(R12, RAX);
+            a.xor_(RAX, RAX);
+            a.movImm(RCX, 1);
+            a.cmpxchg(Mem::at(RBX, X64_MTX_LOCK), RCX);
+            a.jcc(NE, slow);
+            a.mov(Mem::at(RBX, X64_MTX_OWNER), R12);
+            a.mov(RAX, RBX);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.ret();
+
+            a.bind(slow);
+            // Self-deadlock: owner == this thread while the lock is held.
+            a.mov(RAX, Mem::at(RBX, X64_MTX_OWNER));
+            a.cmp(RAX, R12);
+            a.jcc(E, selfDead);
+            a.bind(slowLoop);
+            a.mov(RAX, Mem::at(RBX, X64_MTX_LOCK));
+            a.test(RAX, RAX);
+            a.jcc(E, tryClaim);
+            a.cmpImm(RAX, 1);
+            a.jcc(NE, sleep);
+            a.movImm(RCX, 2);
+            a.cmpxchg(Mem::at(RBX, X64_MTX_LOCK), RCX);
+            a.jcc(NE, slowLoop);
+            a.bind(sleep);
+            a.mov(RDI, RBX);
+            a.movImm(RSI, 2);
+            a.call("h_rt_thread__wait");
+            a.jmp(slowLoop);
+            a.bind(tryClaim);
+            // RAX == 0 from the load above; claim 0 -> 1.
+            a.movImm(RCX, 1);
+            a.cmpxchg(Mem::at(RBX, X64_MTX_LOCK), RCX);
+            a.jcc(NE, slowLoop);
+            a.mov(Mem::at(RBX, X64_MTX_OWNER), R12);
+            a.mov(RAX, RBX);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.ret();
+
+            a.bind(selfDead);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            loadStrChars(a, RDI, msgMutexSelfDead);
+            a.jmp("h_rt_panic");
+        }
+
+        // h_rt_mutex_trylock(RDI = m) -> RAX = 1 acquired / 0 held
+        {
+            a.bind("h_rt_mutex_trylock");
+            std::string fail = a.newLabel("mtx_try_fail");
+            a.push(RBX);
+            a.mov(RBX, RDI);
+            a.call("h_rt_sync__owner_id");
+            a.mov(R8, RAX);
+            a.xor_(RAX, RAX);
+            a.movImm(RCX, 1);
+            a.cmpxchg(Mem::at(RBX, X64_MTX_LOCK), RCX);
+            a.jcc(NE, fail);
+            a.mov(Mem::at(RBX, X64_MTX_OWNER), R8);
+            a.movImm(RAX, 1);
+            a.pop(RBX);
+            a.ret();
+            a.bind(fail);
+            a.xor_(RAX, RAX);
+            a.pop(RBX);
+            a.ret();
+        }
+
+        // h_rt_mutex_unlock(RDI = m) -> RAX = 0
+        // Verifies this thread owns the lock, clears the owner, atomically
+        // releases the lock word, and wakes all waiters when the old word was 2.
+        {
+            a.bind("h_rt_mutex_unlock");
+            std::string loop = a.newLabel("mtx_unlock_loop");
+            std::string noWake = a.newLabel("mtx_unlock_nowake");
+            std::string notHeld = a.newLabel("mtx_unlock_notheld");
+            a.push(RBX);
+            a.mov(RBX, RDI);
+            a.call("h_rt_sync__owner_id");
+            a.mov(RCX, Mem::at(RBX, X64_MTX_OWNER));
+            a.cmp(RAX, RCX);
+            a.jcc(NE, notHeld);
+            a.xor_(RAX, RAX);
+            a.mov(Mem::at(RBX, X64_MTX_OWNER), RAX);
+            a.bind(loop);
+            a.mov(RAX, Mem::at(RBX, X64_MTX_LOCK));
+            a.test(RAX, RAX);
+            a.jcc(E, notHeld);
+            a.xor_(RCX, RCX);
+            a.cmpxchg(Mem::at(RBX, X64_MTX_LOCK), RCX);
+            a.jcc(NE, loop);
+            a.cmpImm(RAX, 2);
+            a.jcc(NE, noWake);
+            a.mov(RDI, RBX);
+            a.call("h_rt_thread__wake");
+            a.bind(noWake);
+            a.xor_(RAX, RAX);
+            a.pop(RBX);
+            a.ret();
+            a.bind(notHeld);
+            a.pop(RBX);
+            loadStrChars(a, RDI, msgMutexUnlockNotHeld);
+            a.jmp("h_rt_panic");
+        }
+
+        // h_rt_rwlock_new(RDI = payload bits) -> RAX = RwLock cell
+        {
+            a.bind("h_rt_rwlock_new");
+            a.push(RBX);
+            a.mov(RBX, RDI);
+            a.movImm(RDI, X64_RW_SIZE);
+            a.call("h_rt_alloc");
+            a.xor_(R8, R8);
+            a.mov(Mem::at(RAX, X64_RW_STATE), R8);
+            a.mov(Mem::at(RAX, X64_RW_OWNER), R8);
+            a.mov(Mem::at(RAX, X64_RW_VALUE), RBX);
+            a.pop(RBX);
+            a.ret();
+        }
+
+        // h_rt_rwlock_read(RDI = rw) -> RAX = rw (read guard)
+        {
+            a.bind("h_rt_rwlock_read");
+            std::string loop = a.newLabel("rw_read_loop");
+            std::string blocked = a.newLabel("rw_read_blocked");
+            std::string selfDead = a.newLabel("rw_read_selfdead");
+            a.push(RBX);
+            a.push(R12);
+            a.push(R13);
+            a.mov(RBX, RDI);
+            a.call("h_rt_sync__owner_id");
+            a.mov(R12, RAX);
+            a.bind(loop);
+            a.mov(RAX, Mem::at(RBX, X64_RW_STATE));
+            a.movImm(RCX, X64_RW_WRITER_BIT);
+            a.test(RAX, RCX);
+            a.jcc(NE, blocked);
+            a.lea(RCX, RAX, 1);  // state + 1 reader
+            a.cmpxchg(Mem::at(RBX, X64_RW_STATE), RCX);
+            a.jcc(NE, loop);
+            a.mov(RAX, RBX);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.ret();
+            a.bind(blocked);
+            a.mov(R13, RAX);  // expected state (low 32 bits checked by futex)
+            a.mov(RAX, Mem::at(RBX, X64_RW_OWNER));
+            a.cmp(RAX, R12);
+            a.jcc(E, selfDead);
+            a.mov(RDI, RBX);
+            a.mov(RSI, R13);
+            a.call("h_rt_thread__wait");
+            a.jmp(loop);
+            a.bind(selfDead);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            loadStrChars(a, RDI, msgRwReadSelfDead);
+            a.jmp("h_rt_panic");
+        }
+
+        // h_rt_rwlock_try_read(RDI = rw) -> RAX = 1/0
+        {
+            a.bind("h_rt_rwlock_try_read");
+            std::string loop = a.newLabel("rw_tryread_loop");
+            std::string fail = a.newLabel("rw_tryread_fail");
+            a.bind(loop);
+            a.mov(RAX, Mem::at(RDI, X64_RW_STATE));
+            a.movImm(RCX, X64_RW_WRITER_BIT);
+            a.test(RAX, RCX);
+            a.jcc(NE, fail);
+            a.lea(RCX, RAX, 1);
+            a.cmpxchg(Mem::at(RDI, X64_RW_STATE), RCX);
+            a.jcc(NE, loop);
+            a.movImm(RAX, 1);
+            a.ret();
+            a.bind(fail);
+            a.xor_(RAX, RAX);
+            a.ret();
+        }
+
+        // h_rt_rwlock_read_unlock(RDI = rw) -> RAX = 0
+        {
+            a.bind("h_rt_rwlock_read_unlock");
+            std::string loop = a.newLabel("rw_runlock_loop");
+            std::string bad = a.newLabel("rw_runlock_bad");
+            std::string noWake = a.newLabel("rw_runlock_nowake");
+            a.push(RBX);
+            a.mov(RBX, RDI);
+            a.bind(loop);
+            a.mov(RAX, Mem::at(RBX, X64_RW_STATE));
+            a.test(RAX, RAX);
+            a.jcc(E, bad);
+            a.movImm(R8, X64_RW_WRITER_BIT);
+            a.test(RAX, R8);
+            a.jcc(NE, bad);
+            a.lea(RCX, RAX, -1);
+            a.cmpxchg(Mem::at(RBX, X64_RW_STATE), RCX);
+            a.jcc(NE, loop);
+            a.test(RCX, RCX);
+            a.jcc(NE, noWake);  // readers remain; a writer only needs waking at 0
+            a.mov(RDI, RBX);
+            a.call("h_rt_thread__wake");
+            a.bind(noWake);
+            a.xor_(RAX, RAX);
+            a.pop(RBX);
+            a.ret();
+            a.bind(bad);
+            a.pop(RBX);
+            loadStrChars(a, RDI, msgRwReadUnlock);
+            a.jmp("h_rt_panic");
+        }
+
+        // h_rt_rwlock_write(RDI = rw) -> RAX = rw (write guard)
+        {
+            a.bind("h_rt_rwlock_write");
+            std::string loop = a.newLabel("rw_write_loop");
+            std::string claim = a.newLabel("rw_write_claim");
+            std::string selfDead = a.newLabel("rw_write_selfdead");
+            a.push(RBX);
+            a.push(R12);
+            a.push(R13);
+            a.mov(RBX, RDI);
+            a.call("h_rt_sync__owner_id");
+            a.mov(R12, RAX);
+            a.bind(loop);
+            a.mov(RAX, Mem::at(RBX, X64_RW_STATE));
+            a.test(RAX, RAX);
+            a.jcc(E, claim);
+            a.mov(R13, RAX);
+            a.mov(RAX, Mem::at(RBX, X64_RW_OWNER));
+            a.cmp(RAX, R12);
+            a.jcc(E, selfDead);
+            a.mov(RDI, RBX);
+            a.mov(RSI, R13);
+            a.call("h_rt_thread__wait");
+            a.jmp(loop);
+            a.bind(claim);
+            a.movImm(RCX, X64_RW_WRITER_BIT);
+            a.cmpxchg(Mem::at(RBX, X64_RW_STATE), RCX);  // expected RAX == 0
+            a.jcc(NE, loop);
+            a.mov(Mem::at(RBX, X64_RW_OWNER), R12);
+            a.mov(RAX, RBX);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.ret();
+            a.bind(selfDead);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            loadStrChars(a, RDI, msgRwWriteSelfDead);
+            a.jmp("h_rt_panic");
+        }
+
+        // h_rt_rwlock_try_write(RDI = rw) -> RAX = 1/0
+        {
+            a.bind("h_rt_rwlock_try_write");
+            std::string fail = a.newLabel("rw_trywrite_fail");
+            a.push(RBX);
+            a.mov(RBX, RDI);
+            a.call("h_rt_sync__owner_id");
+            a.mov(R8, RAX);
+            a.xor_(RAX, RAX);
+            a.movImm(RCX, X64_RW_WRITER_BIT);
+            a.cmpxchg(Mem::at(RBX, X64_RW_STATE), RCX);
+            a.jcc(NE, fail);
+            a.mov(Mem::at(RBX, X64_RW_OWNER), R8);
+            a.movImm(RAX, 1);
+            a.pop(RBX);
+            a.ret();
+            a.bind(fail);
+            a.xor_(RAX, RAX);
+            a.pop(RBX);
+            a.ret();
+        }
+
+        // h_rt_rwlock_write_unlock(RDI = rw) -> RAX = 0
+        {
+            a.bind("h_rt_rwlock_write_unlock");
+            std::string bad = a.newLabel("rw_wunlock_bad");
+            std::string loop = a.newLabel("rw_wunlock_loop");
+            a.push(RBX);
+            a.mov(RBX, RDI);
+            a.call("h_rt_sync__owner_id");
+            a.mov(RCX, Mem::at(RBX, X64_RW_OWNER));
+            a.cmp(RAX, RCX);
+            a.jcc(NE, bad);
+            a.xor_(RAX, RAX);
+            a.mov(Mem::at(RBX, X64_RW_OWNER), RAX);
+            a.movImm(R8, X64_RW_WRITER_BIT);
+            a.bind(loop);
+            a.mov(RAX, Mem::at(RBX, X64_RW_STATE));
+            a.test(RAX, R8);
+            a.jcc(E, bad);
+            a.xor_(RCX, RCX);
+            a.cmpxchg(Mem::at(RBX, X64_RW_STATE), RCX);
+            a.jcc(NE, loop);
+            a.mov(RDI, RBX);
+            a.call("h_rt_thread__wake");
+            a.xor_(RAX, RAX);
+            a.pop(RBX);
+            a.ret();
+            a.bind(bad);
+            a.pop(RBX);
+            loadStrChars(a, RDI, msgRwWriteUnlock);
+            a.jmp("h_rt_panic");
+        }
+
+        // h_rt_condvar_new() -> RAX = Condvar cell
+        {
+            a.bind("h_rt_condvar_new");
+            a.push(RBX);  // keep RSP 16-byte aligned before the call
+            a.movImm(RDI, X64_CV_SIZE);
+            a.call("h_rt_alloc");
+            a.xor_(R8, R8);
+            a.mov(Mem::at(RAX, X64_CV_SEQ), R8);
+            a.mov(Mem::at(RAX, 8), R8);
+            a.pop(RBX);
+            a.ret();
+        }
+
+        // h_rt_condvar_wait(RDI = cv, RSI = mutex) -> RAX = mutex
+        {
+            a.bind("h_rt_condvar_wait");
+            a.push(RBX);
+            a.push(R12);
+            a.push(R13);
+            a.mov(RBX, RDI);
+            a.mov(R12, RSI);
+            a.mov(R13, Mem::at(RBX, X64_CV_SEQ));  // snapshot under held mutex
+            a.mov(RDI, R12);
+            a.call("h_rt_mutex_unlock");
+            a.mov(RDI, RBX);
+            a.mov(RSI, R13);
+            a.call("h_rt_thread__wait");
+            a.mov(RDI, R12);
+            a.call("h_rt_mutex_lock");
+            a.mov(RAX, R12);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.ret();
+        }
+
+        // h_rt_condvar_notify_one(RDI = cv) -> RAX = 0
+        {
+            a.bind("h_rt_condvar_notify_one");
+            std::string loop = a.newLabel("cv_notify1_loop");
+            a.push(RBX);
+            a.mov(RBX, RDI);
+            a.bind(loop);
+            a.mov(RAX, Mem::at(RBX, X64_CV_SEQ));
+            a.lea(RCX, RAX, 1);
+            a.cmpxchg(Mem::at(RBX, X64_CV_SEQ), RCX);
+            a.jcc(NE, loop);
+            a.mov(RDI, RBX);
+            a.call("h_rt_sync__wake_one");
+            a.xor_(RAX, RAX);
+            a.pop(RBX);
+            a.ret();
+        }
+
+        // h_rt_condvar_notify_all(RDI = cv) -> RAX = 0
+        {
+            a.bind("h_rt_condvar_notify_all");
+            std::string loop = a.newLabel("cv_notifyall_loop");
+            a.push(RBX);
+            a.mov(RBX, RDI);
+            a.bind(loop);
+            a.mov(RAX, Mem::at(RBX, X64_CV_SEQ));
+            a.lea(RCX, RAX, 1);
+            a.cmpxchg(Mem::at(RBX, X64_CV_SEQ), RCX);
+            a.jcc(NE, loop);
+            a.mov(RDI, RBX);
+            a.call("h_rt_thread__wake");
+            a.xor_(RAX, RAX);
+            a.pop(RBX);
+            a.ret();
+        }
+
+        // h_rt_once_new() -> RAX = Once cell
+        {
+            a.bind("h_rt_once_new");
+            a.push(RBX);
+            a.movImm(RDI, X64_ONCE_SIZE);
+            a.call("h_rt_alloc");
+            a.xor_(R8, R8);
+            a.mov(Mem::at(RAX, X64_ONCE_STATE), R8);
+            a.mov(Mem::at(RAX, 8), R8);
+            a.pop(RBX);
+            a.ret();
+        }
+
+        // h_rt_once_is_done(RDI = once) -> RAX = 0/1
+        {
+            a.bind("h_rt_once_is_done");
+            a.mov(RAX, Mem::at(RDI, X64_ONCE_STATE));
+            a.cmpImm(RAX, 1);
+            a.setcc(E, RAX);
+            a.movzx8(RAX, RAX);
+            a.ret();
+        }
+
+        // h_rt_once_call_once(RDI = once, RSI = closure) -> RAX = 0
+        // Closure ABI (x86-64): code pointer at [closure], env R10 = closure+8,
+        // no arguments.
+        {
+            a.bind("h_rt_once_call_once");
+            std::string loop = a.newLabel("once_loop");
+            std::string claim = a.newLabel("once_claim");
+            std::string done = a.newLabel("once_done");
+            a.push(RBX);
+            a.push(R12);
+            a.push(R13);
+            a.mov(RBX, RDI);
+            a.mov(R12, RSI);
+            a.bind(loop);
+            a.mov(RAX, Mem::at(RBX, X64_ONCE_STATE));
+            a.test(RAX, RAX);
+            a.jcc(E, claim);
+            a.cmpImm(RAX, 2);
+            a.jcc(NE, done);  // state 1: already done
+            a.mov(RDI, RBX);
+            a.movImm(RSI, 2);
+            a.call("h_rt_thread__wait");
+            a.jmp(loop);
+            a.bind(claim);
+            a.movImm(RCX, 2);
+            a.cmpxchg(Mem::at(RBX, X64_ONCE_STATE), RCX);  // expected RAX == 0
+            a.jcc(NE, loop);
+            // Run the initializer closure with zero arguments.
+            a.mov(RAX, Mem::at(R12, 0));
+            a.lea(R10, Mem::at(R12, 8));
+            a.xor_(RDI, RDI);
+            a.xor_(RSI, RSI);
+            a.xor_(RDX, RDX);
+            a.xor_(RCX, RCX);
+            a.xor_(R8, R8);
+            a.xor_(R9, R9);
+            a.xor_(R11, R11);
+            for (int x = 0; x < 8; ++x) a.movqToXmm(static_cast<int>(XMM0) + x, R11);
+            a.callReg(RAX);
+            // Publish done (release; x86 TSO store) and wake all waiters.
+            a.movImm(RAX, 1);
+            a.mov(Mem::at(RBX, X64_ONCE_STATE), RAX);
+            a.mov(RDI, RBX);
+            a.call("h_rt_thread__wake");
+            a.xor_(RAX, RAX);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.ret();
+            a.bind(done);
+            a.xor_(RAX, RAX);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.ret();
+        }
     }
 }
 
