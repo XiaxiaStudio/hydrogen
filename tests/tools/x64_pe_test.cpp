@@ -215,10 +215,14 @@ int main(int argc, char** argv) {
         check(dataDirRva(b, 1) == 0 && dataDirRva(b, 12) == 0 && dataDirRva(b, 5) == 0,
               "minimal: no import/IAT/reloc directories");
         const auto secs = sections(b);
-        check(secs.size() == 1 && secs[0].name == ".text",
-              "minimal: only .text when no data was emitted");
+        check(secs.size() == 2 && secs[0].name == ".text" && secs[1].name == ".rsrc",
+              "minimal: .text + default .rsrc resources section");
         check(secs[0].characteristics == pe64::kTextCharacteristics,
               "minimal: .text characteristics RX");
+        check(secs[1].characteristics == pe64::kRsrcCharacteristics,
+              "minimal: .rsrc characteristics initialized read-only");
+        check(dataDirRva(b, 2) != 0 && dataDirSize(b, 2) != 0,
+              "minimal: resource data directory present");
         check((r16(b, 0x80 + 4 + 18) & pe64::kFileRelocsStripped) != 0,
               "minimal: RELOCS_STRIPPED without relocations");
         check((r16(b, optOffset(b) + 70) & (pe64::kDllDynamicBase | pe64::kDllHighEntropyVa)) == 0,

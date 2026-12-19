@@ -91,6 +91,26 @@ def run(cmd: list[str], cwd: Optional[pathlib.Path] = None, timeout: int = 180):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
 
 
+def pe_checksum(data: bytes) -> int:
+    """Standard PE CheckSum: folded 16-bit sum + file length."""
+    if len(data) < 0x100 or data[:2] != b"MZ":
+        raise ValueError("not a PE image")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    opt = pe + 24
+    ck = bytearray(data)
+    struct.pack_into("<I", ck, opt + 64, 0)
+    total = 0
+    n = len(ck)
+    for i in range(0, n - 1, 2):
+        total += ck[i] | (ck[i + 1] << 8)
+        total = (total & 0xFFFF) + (total >> 16)
+    if n & 1:
+        total += ck[n - 1]
+        total = (total & 0xFFFF) + (total >> 16)
+    total = (total & 0xFFFF) + (total >> 16)
+    return (total + n) & 0xFFFFFFFF
+
+
 # ---------------------------------------------------------------------------
 # Minimal independent PE32+ parser (enough for the W0 structural checks)
 # ---------------------------------------------------------------------------
@@ -116,6 +136,7 @@ class Pe:
         self.file_alignment = struct.unpack_from("<I", data, opt + 36)[0]
         self.size_of_image = struct.unpack_from("<I", data, opt + 56)[0]
         self.size_of_headers = struct.unpack_from("<I", data, opt + 60)[0]
+        self.checksum = struct.unpack_from("<I", data, opt + 64)[0]
         self.subsystem = struct.unpack_from("<H", data, opt + 68)[0]
         self.dll_chars = struct.unpack_from("<H", data, opt + 70)[0]
         self.num_rva_and_sizes = struct.unpack_from("<I", data, opt + 108)[0]
@@ -207,23 +228,49 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
               and (pe.coff_chars & 0x0020) != 0,
               f"machine=0x{pe.machine:x} magic=0x{pe.opt_magic:x} subsystem={pe.subsystem} "
               f"coff=0x{pe.coff_chars:x}")
-    res.check(p + "alignment", pe.size_of_headers == 0x200
+    res.check(p + "alignment", pe.size_of_headers == 0x400
               and pe.size_of_headers % pe.file_alignment == 0
               and pe.size_of_image % pe.section_alignment == 0
               and pe.file_alignment == 0x200 and pe.section_alignment == 0x1000,
               f"headers=0x{pe.size_of_headers:x} image=0x{pe.size_of_image:x}")
     names = [s["name"] for s in pe.sections]
-    res.check(p + "sections", names == [".text", ".data", ".idata"],
+    res.check(p + "sections", names == [".text", ".data", ".idata", ".rsrc"],
               f"sections={names}")
     text = pe.section(".text")
     data_sec = pe.section(".data")
     idata = pe.section(".idata")
+    rsrc = pe.section(".rsrc")
     res.check(p + "section-chars",
               text is not None and text["chars"] == 0x60000020
               and data_sec is not None and data_sec["chars"] == 0xC0000040
-              and idata is not None and idata["chars"] == 0xC0000040,
+              and idata is not None and idata["chars"] == 0xC0000040
+              and rsrc is not None and rsrc["chars"] == 0x40000040,
               f"text={text and hex(text['chars'])} data={data_sec and hex(data_sec['chars'])} "
-              f"idata={idata and hex(idata['chars'])}")
+              f"idata={idata and hex(idata['chars'])} rsrc={rsrc and hex(rsrc['chars'])}")
+    # Metadata hardening: deterministic PE checksum + .rsrc (RT_VERSION + manifest).
+    try:
+        want_ck = pe_checksum(data)
+        ck_ok = pe.checksum == want_ck and pe.checksum != 0
+        ck_detail = f"file=0x{pe.checksum:x} computed=0x{want_ck:x}"
+    except ValueError as e:
+        ck_ok, ck_detail = False, str(e)
+    res.check(p + "checksum", ck_ok, ck_detail)
+    res_ok = False
+    res_detail = ""
+    try:
+        if rsrc is not None and pe.dir(2)[0] != 0 and pe.dir(2)[1] != 0:
+            raw = data[rsrc["raw_offset"]:rsrc["raw_offset"] + rsrc["raw_size"]]
+            # VS_FIXEDFILEINFO signature 0xFEEF04BD (LE) + manifest markers.
+            res_ok = (b"\xbd\x04\xef\xfe" in raw and b"asInvoker" in raw
+                      and b"Hydrogen" in raw and pe.dir(2)[0] == rsrc["rva"])
+            res_detail = (f"dir2={pe.dir(2)} rsrc_rva=0x{rsrc['rva']:x} "
+                          f"version_sig={b'\xbd\x04\xef\xfe' in raw} "
+                          f"manifest={b'asInvoker' in raw}")
+        else:
+            res_detail = f"dir2={pe.dir(2)} rsrc={rsrc is not None}"
+    except ValueError as e:
+        res_detail = str(e)
+    res.check(p + "resources", res_ok, res_detail)
     # No relocations / ASLR: the Windows target loads addresses RIP-relatively.
     res.check(p + "no-relocs",
               pe.dir(5) == (0, 0) and (pe.coff_chars & 0x0001) != 0
@@ -316,7 +363,8 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
     size_of_init = struct.unpack_from("<I", pe.data, opt + 8)[0]
     res.check(p + "sizes",
               size_of_code == text["raw_size"]
-              and size_of_init == data_sec["raw_size"] + idata["raw_size"],
+              and size_of_init == data_sec["raw_size"] + idata["raw_size"]
+              + rsrc["raw_size"],
               f"code=0x{size_of_code:x} init=0x{size_of_init:x}")
     try:
         do = pe.offset(data_sec["rva"])

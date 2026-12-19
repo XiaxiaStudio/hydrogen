@@ -262,7 +262,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**250/250 passed**（run 82 + probes 51 + native 15 + compile_fail 98 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
 - `tests/x64_corpus_audit.py`：148 个语言用例跨目标审计（118 金标一致、30 明确不支持、0 崩溃/其他失败）；`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时逐位比对（默认 10,873 例，0 不一致）；
 - `tests/x64/run_x64_tests.py`（独立）：**130 passed**（107 正向/panic + 6 unsupported 负例 + 17 CLI/ELF；交叉构建 `PATH/CXX=/nonexistent`、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD 校验、qemu-x86_64 运行；覆盖聚合/枚举/match/guard/or-pattern、数组/字符串迭代与方法、Float/聚合格式化与位精确数学、String 完整方法、Array 非闭包方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发/默认方法、实例/静态方法、const、args、动态格式、eprintln、if let/while let）；
-- `tests/tools/pe64_selftest.{cpp,py}`（独立 PE64 写入器测试：654 C++ 检查、1640 Python 检查、6 夹具）；
+- `tests/tools/pe64_selftest.{cpp,py}`（独立 PE64 写入器测试：1082 C++ 检查、3802 Python 检查、10 夹具；含确定性 CheckSum、`.rsrc` 版本资源/应用清单、禁用选项、字节级 golden）；
 - `tests/tools/`：运行时模块独立自测（`rt_str_test`、`rt_float_test`、`rt_map_test`、`rt_io_test`、`rt_json_test`、`rt_math_test`、`rt_net_test`、`rt_thread_test`、`rt_barr_test`、`rt_sort_test`、`rt_word_test`）、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/` 与 x86-64 编码器自测（`x64_selftest`）；测试专用参考辅助在 `tests/tools/ref_ops.hpp`，不属于编译器或生成程序运行时。
 - **稳定性测试**：`tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节、深 import、递归多态实例化、并发/JSON/panic 运行时压力；检查超时/信号/stderr 大小）；Parser/Sema/import 深度保护与泛型实例化总量/类型深度上限防止栈溢出/无限展开崩溃；`formatDiagnostic` 截断超长消息与源码行
 - `make test-sanitize`：用 ASan/UBSan 构建编译器，扫描前端检查、原生构建与代表性程序运行管线（通过）；`make fuzz`：`tests/fuzz_smoke.py` 确定性随机字节/token/示例变异（含原生构建，270 次运行 0 失败）。
@@ -337,7 +337,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 ### 8.4b x86-64 Windows PE32+ 映像写入器（`src/pe64.*`，独立基础）
 
 - 0.5.0-dev 新增 `pe64::Builder`：生成 PE32+ EXE（DOS/COFF/OptionalHeader64、对齐章节、`.bss`、导入表 IDT/ILT/IAT/Hint-Name、多 DLL 去重、DIR64 `.reloc` 与 preferred VA 登记、导入 stub `FF 25 rel32`）；`Layout` 提供 RVA/IAT/stub/VA 查询，确定性输出、错误以 `std::invalid_argument("pe64: ...")` 报告。
-- 验证：`make test-pe64` → C++ 654 checks；Python 独立解析/布局模型/SHA-256 golden 6 夹具 1640 检查；`file` 识别全部为 PE32+ x86-64；**无 Windows/Wine 运行验证**。
+- 验证（PE 元数据加固后）：`make test-pe64` → C++ **1082** checks；Python 独立解析/布局模型/SHA-256 golden **10 夹具 3802 检查**（含 CheckSum 重算、`.rsrc`/版本资源/清单）；`file` 识别全部为 PE32+ x86-64；**无 Windows/Wine 运行验证**。
 - 尚未接入编译器/Windows ABI；`src/x64.*` 无 GS 段前缀（TEB/PEB 访问）；完整设计、ABI 对比（H 内部调用约定 + kernel32/MS ABI 适配层）与限制见 [PE64_DESIGN.md](PE64_DESIGN.md)。
 
 ### 8.4 x86-64 编码器与 ELF 生成器（`src/x64.*`，已接入 x64 MVP）
