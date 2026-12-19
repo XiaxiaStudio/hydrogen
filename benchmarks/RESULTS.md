@@ -6,19 +6,19 @@ Hydrogen version/backend: `Hydrogen (H) 0.5.0-dev` (native (only backend)).
 
 | benchmark | H (ms) | C++ (ms) | Go (ms) | Java (ms) | Python (ms) | Node.js (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| fib | 53.89 | 30.04 | 56.81 | 87.86 | 2096.80 | 210.59 |
-| loop_sum | 0.22 | 1.22 | 35.99 | 72.60 | 7584.86 | 465.72 |
-| sieve | 113.12 | 70.46 | 214.75 | 262.91 | 281.85 | 267.46 |
-| sort | 118.51 | 187.29 | 247.54 | 371.10 | 3112.36 | 2920.17 |
+| fib | 51.86 | 29.92 | 56.74 | 82.17 | 2098.55 | 210.65 |
+| loop_sum | 0.16 | 0.94 | 35.84 | 71.58 | 7568.06 | 467.19 |
+| sieve | 79.32 | 68.76 | 171.35 | 237.96 | 311.29 | 220.23 |
+| sort | 103.00 | 183.16 | 247.27 | 332.97 | 3066.91 | 2665.30 |
 
 ## Speed ratios (X/H; > 1 means Hydrogen is faster)
 
 | benchmark | C++/H | Go/H | Java/H | Python/H | Node.js/H |
 |---|---:|---:|---:|---:|---:|
-| fib | 0.56x | 1.05x | 1.63x | 38.91x | 3.91x |
-| loop_sum | 5.65x | 166.82x | 336.53x | 35160.51x | 2158.91x |
-| sieve | 0.62x | 1.90x | 2.32x | 2.49x | 2.36x |
-| sort | 1.58x | 2.09x | 3.13x | 26.26x | 24.64x |
+| fib | 0.58x | 1.09x | 1.58x | 40.47x | 4.06x |
+| loop_sum | 5.72x | 217.77x | 434.97x | 45986.60x | 2838.84x |
+| sieve | 0.87x | 2.16x | 3.00x | 3.92x | 2.78x |
+| sort | 1.78x | 2.40x | 3.23x | 29.78x | 25.88x |
 
 ## Hydrogen native backend build cost
 
@@ -27,10 +27,10 @@ directly: no C/C++ compiler, assembler, linker, libc or libm is involved for the
 
 | benchmark | compile (ms) | ELF (KB) |
 |---|---:|---:|
-| fib | 4.0 | 68.9 |
-| loop_sum | 3.9 | 68.9 |
+| fib | 3.9 | 68.9 |
+| loop_sum | 3.5 | 68.9 |
 | sieve | 3.8 | 68.9 |
-| sort | 3.6 | 69.0 |
+| sort | 3.9 | 69.0 |
 
 ## Environment
 

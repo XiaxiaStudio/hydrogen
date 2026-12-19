@@ -556,6 +556,64 @@ bool NativeCodegen::isPointerLocalType(const TypePtr& t) const {
     return c->kind == TypeKind::Array || c->kind == TypeKind::Map;
 }
 
+// Visit every block that appears inside an expression (if/else arms, block
+// expressions, match arm bodies, nested sub-expressions).  Locals declared in
+// those blocks are still promoted to registers by declareLocal, so the
+// register-plan counters must see them; missing them under-counted the plan
+// and caused later locals (e.g. a range `for` iterator) to silently stay in
+// memory instead of a register.  Lambda bodies are skipped: they are emitted
+// as separate functions with their own register plan.
+template <typename Fn>
+void walkExprBlocks(const ExprPtr& e, const Fn& visitBlock) {
+    if (!e) return;
+    switch (e->kind) {
+        case Expr::Kind::Block:
+            if (e->block) {
+                visitBlock(e->block);
+                walkExprBlocks(e->block->tail, visitBlock);
+            }
+            break;
+        case Expr::Kind::If:
+            walkExprBlocks(e->a, visitBlock);
+            if (e->block) visitBlock(e->block);
+            walkExprBlocks(e->c, visitBlock);
+            break;
+        case Expr::Kind::Match:
+            walkExprBlocks(e->a, visitBlock);
+            for (auto& arm : e->arms) walkExprBlocks(arm.body, visitBlock);
+            break;
+        case Expr::Kind::Lambda:
+            break;  // separate function, separate plan
+        case Expr::Kind::Call:
+        case Expr::Kind::MethodCall:
+        case Expr::Kind::Unary:
+        case Expr::Kind::Binary:
+        case Expr::Kind::Assign:
+        case Expr::Kind::Index:
+        case Expr::Kind::Field:
+        case Expr::Kind::Try:
+        case Expr::Kind::Range:
+            walkExprBlocks(e->a, visitBlock);
+            walkExprBlocks(e->b, visitBlock);
+            for (auto& a : e->args) walkExprBlocks(a, visitBlock);
+            break;
+        case Expr::Kind::ArrayLit:
+            for (auto& a : e->args) walkExprBlocks(a, visitBlock);
+            break;
+        case Expr::Kind::MapLit:
+            for (auto& kv : e->pairs) {
+                walkExprBlocks(kv.first, visitBlock);
+                walkExprBlocks(kv.second, visitBlock);
+            }
+            break;
+        case Expr::Kind::StructInit:
+            for (auto& f : e->fields) walkExprBlocks(f.second, visitBlock);
+            break;
+        default:
+            break;
+    }
+}
+
 int NativeCodegen::countPointerLocals(const BlockPtr& b) const {
     if (!b) return 0;
     int n = 0;
@@ -576,6 +634,9 @@ int NativeCodegen::countPointerLocals(const BlockPtr& b) const {
                 n += countPointerLocals(s->block);
                 break;
             }
+            case Stmt::Kind::Expr:
+                walkExprBlocks(s->expr, [&](const BlockPtr& blk) { n += countPointerLocals(blk); });
+                break;
             default:
                 break;
         }
@@ -610,6 +671,9 @@ int NativeCodegen::countScalarLocals(const BlockPtr& b) const {
                 n += countScalarLocals(s->block);
                 break;
             }
+            case Stmt::Kind::Expr:
+                walkExprBlocks(s->expr, [&](const BlockPtr& blk) { n += countScalarLocals(blk); });
+                break;
             default:
                 break;
         }
@@ -806,6 +870,30 @@ void NativeCodegen::emitLoadElem(int arrReg, int idxReg, int dstReg, const TypeP
     }
     asm_.addi(X16, arrReg, 16);
     asm_.ldrReg(dstReg, X16, idxReg);
+}
+
+void NativeCodegen::emitStoreBoolConst(int arrReg, int idxReg, bool value) {
+    // Specialised bit-packed store for a compile-time Bool constant. The
+    // general emitStoreElem canonicalises any non-zero value with cmp/csel and
+    // recomputes the word selector for the store; with a known true/false we
+    // can keep the word selector live in X16 and emit a single and/orr. This
+    // is the hot path of bit-array heavy loops (e.g. the sieve marking loop).
+    // Preserves arrReg/idxReg/valReg; clobbers only X16-X18.
+    asm_.movImm(X16, 6);
+    asm_.lsrv(X16, idxReg, X16);
+    asm_.addi(X16, X16, 2);         // word selector: [arr + (word + 2)*8]
+    asm_.movImm(X17, 63);
+    asm_.and_(X17, idxReg, X17);    // bit index
+    asm_.movImm(X18, 1);
+    asm_.lslv(X18, X18, X17);       // mask = 1 << bit
+    asm_.ldrReg(X17, arrReg, X16);  // old word
+    if (value) {
+        asm_.orr(X17, X17, X18);    // set bit
+    } else {
+        asm_.mvn(X18, X18);
+        asm_.and_(X17, X17, X18);   // clear bit
+    }
+    asm_.strReg(X17, arrReg, X16);
 }
 
 void NativeCodegen::emitStoreElem(int arrReg, int idxReg, int valReg, const TypePtr& elemType) {
@@ -3947,11 +4035,11 @@ void NativeCodegen::evalAssign(const ExprPtr& e) {
             bool valueDone = false;
             int valReg = X0;
             if (e->b->kind == Expr::Kind::BoolLit) {
-                // Use X3, not X0: the index register may be X0 (literal or
-                // non-promoted local index) and must survive until the store.
-                asm_.movz(X3, e->b->bool_value ? 1 : 0);
-                valReg = X3;
-                valueDone = true;
+                // Known true/false: emit the specialised constant store and
+                // skip the canonicalisation/word re-index of the general path.
+                emitStoreBoolConst(X1, idxReg, e->b->bool_value);
+                doneUnit();
+                return;
             } else if (e->b->kind == Expr::Kind::Ident &&
                        e->b->ref_kind == RefKind::Local) {
                 const VarLoc* vv = lookupVar(e->b->ref_name.empty() ? e->b->str_value
