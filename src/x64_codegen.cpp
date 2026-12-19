@@ -1140,7 +1140,37 @@ struct X64Codegen::Impl {
             return;
         }
         if (bt->kind == TypeKind::String) {
-            unsupported(e->loc, "String indexing is not supported by the x64 backend yet");
+            // ARM64 semantics: byte indexing; the result is a freshly
+            // allocated 1-byte String. Negative and >= len indices panic
+            // with "string index out of bounds".
+            evalExpr(e->a);
+            int strSlot = allocSlot();
+            a_.mov(slotMem(strSlot), RAX);
+            evalExpr(e->b);
+            int idxSlot = allocSlot();
+            a_.mov(slotMem(idxSlot), RAX);
+            a_.mov(R8, slotMem(strSlot));
+            a_.mov(RCX, slotMem(idxSlot));
+            a_.mov(RDX, Mem::at(R8, -8));  // len
+            a_.cmp(RCX, RDX);
+            std::string ok = newLabel("stridx_ok");
+            a_.jcc(B, ok);  // unsigned idx < len (negatives fail)
+            loadStrChars(RDI, rt_.msgStrOob);
+            a_.call("h_rt_panic");
+            a_.bind(ok);
+            a_.mov(R8, slotMem(strSlot));
+            a_.mov(RCX, slotMem(idxSlot));
+            a_.ldrb(RAX, Mem::indexed(R8, RCX, 1, 0));
+            int byteSlot = allocSlot();
+            a_.mov(slotMem(byteSlot), RAX);
+            a_.movImm(RDI, 9);  // 8-byte length header + 1 byte
+            a_.call("h_rt_alloc");
+            a_.movImm(R8, 1);
+            a_.mov(Mem::at(RAX, 0), R8);
+            a_.mov(R9, slotMem(byteSlot));
+            a_.strb(R9, Mem::at(RAX, 8));
+            a_.addImm(RAX, 8);
+            return;
         }
         if (bt->kind != TypeKind::Array) {
             unsupported(e->loc, "indexing is only supported on Array and String values by the x64 backend yet");
@@ -1833,6 +1863,28 @@ struct X64Codegen::Impl {
                 a_.call("h_rt_str_slice");
                 return;
             }
+            if (name == "trim" || name == "to_upper" || name == "to_lower") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call(name == "trim" ? "h_rt_str_trim"
+                                       : (name == "to_upper" ? "h_rt_str_to_upper"
+                                                             : "h_rt_str_to_lower"));
+                return;
+            }
+            if (name == "contains" || name == "starts_with" || name == "ends_with") {
+                need(1);
+                evalExpr(e->a);
+                int strSlot = allocSlot();
+                a_.mov(slotMem(strSlot), RAX);
+                evalExpr(e->args[0]);
+                a_.mov(RSI, RAX);
+                a_.mov(RDI, slotMem(strSlot));
+                a_.call(name == "contains" ? "h_rt_str_contains"
+                                           : (name == "starts_with" ? "h_rt_str_starts_with"
+                                                                    : "h_rt_str_ends_with"));
+                return;
+            }
             unsupported(e->loc, "String method '" + name + "' is not supported by the x64 backend yet");
         }
         if (rt->kind == TypeKind::Array) {
@@ -1941,11 +1993,67 @@ struct X64Codegen::Impl {
         emitValueToStr(t, arg->loc);
     }
 
-    void evalPrintLike(const ExprPtr& e, bool newline) {
+    // Build an Array<String> on the heap from the String pointers held in
+    // argSlots (in left-to-right argument order). Returns the frame slot that
+    // holds the array pointer.
+    int buildFormatArgArray(const std::vector<int>& argSlots) {
+        size_t n = argSlots.size();
+        a_.movImm(RDI, static_cast<uint64_t>(n));
+        a_.call("h_rt_arr_new");
+        int arrSlot = allocSlot();
+        a_.mov(slotMem(arrSlot), RAX);
+        a_.movImm(R8, static_cast<uint64_t>(n));
+        a_.mov(Mem::at(RAX, 0), R8);  // len = n
+        for (size_t k = 0; k < n; ++k) {
+            a_.mov(R8, slotMem(arrSlot));
+            a_.mov(R9, slotMem(argSlots[k]));
+            a_.mov(Mem::at(R8, static_cast<int32_t>(16 + 8 * k)), R9);
+        }
+        return arrSlot;
+    }
+
+    // RDI = String pointer: write it to stdout or stderr (fd 2).
+    void emitWriteString(bool toStderr) {
+        a_.call(toStderr ? "h_rt_print_err_str" : "h_rt_print_str");
+    }
+
+    // Evaluate and convert arguments 1..n-1 of `e` left-to-right into String
+    // pointers stored in fresh frame slots.
+    std::vector<int> evalFormatArgs(const ExprPtr& e) {
+        std::vector<int> argSlots;
+        for (size_t k = 1; k < e->args.size(); ++k) {
+            evalToStr(e->args[k]);
+            int slot = allocSlot();
+            a_.mov(slotMem(slot), RAX);
+            argSlots.push_back(slot);
+        }
+        return argSlots;
+    }
+
+    // Dynamic format string (non-literal fmt): evaluate the format expression
+    // first, then every argument left-to-right, and let the runtime parser
+    // h_rt_format_args produce the final String in RAX ({{ / }} / {} plus
+    // ARM64's unmatched-brace and argument-count panic diagnostics).
+    void evalDynamicFormatCall(const ExprPtr& e) {
+        TypePtr t0 = concrete(e->args[0]->type);
+        if (!t0 || t0->kind != TypeKind::String) {
+            unsupported(e->loc, "format string must be a String");
+        }
+        evalExpr(e->args[0]);
+        int fmtSlot = allocSlot();
+        a_.mov(slotMem(fmtSlot), RAX);
+        std::vector<int> argSlots = evalFormatArgs(e);
+        int arrSlot = buildFormatArgArray(argSlots);
+        a_.mov(RDI, slotMem(fmtSlot));
+        a_.mov(RSI, slotMem(arrSlot));
+        a_.call("h_rt_format_args");
+    }
+
+    void evalPrintLike(const ExprPtr& e, bool newline, bool toStderr) {
         auto emitNewline = [&]() {
             if (newline) {
                 loadStrChars(RDI, rt_.newline);
-                a_.call("h_rt_print_str");
+                emitWriteString(toStderr);
             }
             a_.movImm(RAX, 0);
         };
@@ -1954,39 +2062,41 @@ struct X64Codegen::Impl {
             return;
         }
         if (e->args.size() >= 2) {
-            if (e->args[0]->kind != Expr::Kind::StringLit) {
-                unsupported(e->loc, "dynamic format strings are not supported by the x64 backend yet");
-            }
-            // Evaluate and convert every argument left-to-right before writing.
-            std::vector<int> argSlots;
-            for (size_t k = 1; k < e->args.size(); ++k) {
-                evalToStr(e->args[k]);
-                int slot = allocSlot();
-                a_.mov(slotMem(slot), RAX);
-                argSlots.push_back(slot);
-            }
-            std::string ferr = validateFormatLiteral(e->args[0]->str_value, e->args.size() - 1);
-            if (!ferr.empty()) unsupported(e->args[0]->loc, "invalid format string: " + ferr);
-            auto pieces = parseFormatPieces(e->args[0]->str_value);
-            for (auto& p : pieces) {
-                if (p.isArg) {
-                    if (p.argIndex < 0 || static_cast<size_t>(p.argIndex) >= argSlots.size()) {
-                        unsupported(e->loc, "format string argument index out of range");
+            if (e->args[0]->kind == Expr::Kind::StringLit) {
+                // Literal format: evaluate and convert every argument
+                // left-to-right before writing (matches ARM64).
+                std::vector<int> argSlots = evalFormatArgs(e);
+                std::string ferr =
+                    validateFormatLiteral(e->args[0]->str_value, e->args.size() - 1);
+                if (!ferr.empty()) unsupported(e->args[0]->loc, "invalid format string: " + ferr);
+                auto pieces = parseFormatPieces(e->args[0]->str_value);
+                for (auto& p : pieces) {
+                    if (p.isArg) {
+                        if (p.argIndex < 0 || static_cast<size_t>(p.argIndex) >= argSlots.size()) {
+                            unsupported(e->loc, "format string argument index out of range");
+                        }
+                        a_.mov(RDI, slotMem(argSlots[static_cast<size_t>(p.argIndex)]));
+                    } else {
+                        if (p.text.empty()) continue;
+                        loadStrValue(RDI, p.text);
                     }
-                    a_.mov(RDI, slotMem(argSlots[static_cast<size_t>(p.argIndex)]));
-                } else {
-                    if (p.text.empty()) continue;
-                    loadStrValue(RDI, p.text);
+                    emitWriteString(toStderr);
                 }
-                a_.call("h_rt_print_str");
+                emitNewline();
+                return;
             }
+            // Dynamic format string: evaluated and parsed at run time.
+            evalDynamicFormatCall(e);
+            a_.mov(RDI, RAX);
+            emitWriteString(toStderr);
             emitNewline();
             return;
         }
-        // Single argument: print the value itself (no placeholder handling).
+        // Single argument: print the value itself (no placeholder handling,
+        // even when the value is a String containing braces).
         evalToStr(e->args[0]);
         a_.mov(RDI, RAX);
-        a_.call("h_rt_print_str");
+        emitWriteString(toStderr);
         emitNewline();
     }
 
@@ -1994,19 +2104,17 @@ struct X64Codegen::Impl {
         if (e->args.empty()) unsupported(e->loc, "format() expects at least one argument");
         if (e->args[0]->kind != Expr::Kind::StringLit) {
             TypePtr t0 = concrete(e->args[0]->type);
-            if (e->args.size() == 1 && t0 && t0->kind == TypeKind::String) {
+            if (!t0 || t0->kind != TypeKind::String) {
+                unsupported(e->loc, "format() requires a String format argument");
+            }
+            if (e->args.size() == 1) {
                 evalExpr(e->args[0]);
                 return;
             }
-            unsupported(e->loc, "dynamic format strings are not supported by the x64 backend yet");
+            evalDynamicFormatCall(e);
+            return;
         }
-        std::vector<int> argSlots;
-        for (size_t k = 1; k < e->args.size(); ++k) {
-            evalToStr(e->args[k]);
-            int slot = allocSlot();
-            a_.mov(slotMem(slot), RAX);
-            argSlots.push_back(slot);
-        }
+        std::vector<int> argSlots = evalFormatArgs(e);
         std::string ferr = validateFormatLiteral(e->args[0]->str_value, e->args.size() - 1);
         if (!ferr.empty()) unsupported(e->args[0]->loc, "invalid format string: " + ferr);
         auto pieces = parseFormatPieces(e->args[0]->str_value);
@@ -2128,11 +2236,20 @@ struct X64Codegen::Impl {
             }
         };
         if (name == "print" || name == "println") {
-            evalPrintLike(e, name == "println");
+            evalPrintLike(e, name == "println", false);
+            return;
+        }
+        if (name == "eprintln") {
+            evalPrintLike(e, true, true);
             return;
         }
         if (name == "format") {
             evalFormat(e);
+            return;
+        }
+        if (name == "args") {
+            need(0);
+            a_.call("h_rt_build_args");
             return;
         }
         if (name == "len") {
@@ -2400,53 +2517,154 @@ struct X64Codegen::Impl {
     }
 
     void evalFor(const StmtPtr& s) {
-        if (!s->iter_expr || s->iter_expr->kind != Expr::Kind::Range) {
-            unsupported(s->loc, "for loops over strings or arrays are not supported by the x64 backend yet");
-        }
-        ExprPtr range = s->iter_expr;
-        int iSlot = allocSlot();
-        int endSlot = allocSlot();
-        // Sema evaluates the range bounds before bringing the iterator into scope.
-        evalExpr(range->a);
-        a_.mov(slotMem(iSlot), RAX);
-        evalExpr(range->b);
-        a_.mov(slotMem(endSlot), RAX);
-        pushScope();
-        declareLocal(s->iter_name, iSlot, makePrimType(TypeKind::Int));
-        std::string head = newLabel("for_head");
-        std::string inc = newLabel("for_inc");
-        std::string end = newLabel("for_end");
-        // guard: exit immediately when the range is empty
-        a_.mov(RDI, slotMem(iSlot));
-        a_.mov(RSI, slotMem(endSlot));
-        a_.cmp(RDI, RSI);
-        a_.jcc(range->inclusive ? G : GE, end);
-        a_.bind(head);
-        loops_.push_back(LoopCtx{end, inc});
-        genBlock(s->block);
-        loops_.pop_back();
-        a_.bind(inc);
-        if (range->inclusive) {
-            // Avoid overflowing at INT64_MAX: stop when i == end.
+        if (s->iter_expr && s->iter_expr->kind == Expr::Kind::Range) {
+            ExprPtr range = s->iter_expr;
+            int iSlot = allocSlot();
+            int endSlot = allocSlot();
+            // Sema evaluates the range bounds before bringing the iterator into scope.
+            evalExpr(range->a);
+            a_.mov(slotMem(iSlot), RAX);
+            evalExpr(range->b);
+            a_.mov(slotMem(endSlot), RAX);
+            pushScope();
+            declareLocal(s->iter_name, iSlot, makePrimType(TypeKind::Int));
+            std::string head = newLabel("for_head");
+            std::string inc = newLabel("for_inc");
+            std::string end = newLabel("for_end");
+            // guard: exit immediately when the range is empty
             a_.mov(RDI, slotMem(iSlot));
             a_.mov(RSI, slotMem(endSlot));
             a_.cmp(RDI, RSI);
-            a_.jcc(E, end);
+            a_.jcc(range->inclusive ? G : GE, end);
+            a_.bind(head);
+            loops_.push_back(LoopCtx{end, inc});
+            genBlock(s->block);
+            loops_.pop_back();
+            a_.bind(inc);
+            if (range->inclusive) {
+                // Avoid overflowing at INT64_MAX: stop when i == end.
+                a_.mov(RDI, slotMem(iSlot));
+                a_.mov(RSI, slotMem(endSlot));
+                a_.cmp(RDI, RSI);
+                a_.jcc(E, end);
+            }
+            a_.mov(RAX, slotMem(iSlot));
+            a_.addImm(RAX, 1);
+            a_.mov(slotMem(iSlot), RAX);
+            if (range->inclusive) {
+                a_.jmp(head);
+            } else {
+                a_.mov(RDI, slotMem(iSlot));
+                a_.mov(RSI, slotMem(endSlot));
+                a_.cmp(RDI, RSI);
+                a_.jcc(L, head);
+            }
+            a_.bind(end);
+            a_.movImm(RAX, 0);
+            popScope();
+            return;
         }
-        a_.mov(RAX, slotMem(iSlot));
-        a_.addImm(RAX, 1);
-        a_.mov(slotMem(iSlot), RAX);
-        if (range->inclusive) {
+        TypePtr it = concrete(s->iter_expr ? s->iter_expr->type : nullptr);
+        if (!it) unsupported(s->loc, "cannot determine for-loop iterable type");
+        if (it->kind == TypeKind::Array) {
+            // ARM64 semantics: the array expression is evaluated once; each
+            // iteration reloads the length from the array header (the root is
+            // protected against mutation by sema) and reads the element slot.
+            // Aggregate elements follow H value semantics because the loop
+            // variable is immutable and every owning transfer clones.
+            if (it->args.empty()) {
+                unsupported(s->loc, "for loop over an array with unknown element type");
+            }
+            TypePtr elemT = s->iter_type ? concrete(s->iter_type) : concrete(it->args[0]);
+            if (!elemT) elemT = concrete(it->args[0]);
+            if (!elemT) unsupported(s->loc, "for loop element type is unknown");
+            requireValueType(elemT, s->loc, "for-loop element");
+            evalExpr(s->iter_expr);
+            int arrSlot = allocSlot();
+            a_.mov(slotMem(arrSlot), RAX);
+            int idxSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(idxSlot), RAX);
+            int varSlot = allocSlot();
+            pushScope();
+            declareLocal(s->iter_name, varSlot, elemT);
+            std::string head = newLabel("forarr_head");
+            std::string inc = newLabel("forarr_inc");
+            std::string end = newLabel("forarr_end");
+            a_.bind(head);
+            a_.mov(R8, slotMem(arrSlot));
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, Mem::at(R8, 0));  // len
+            a_.cmp(R9, R10);
+            a_.jcc(AE, end);
+            a_.mov(RAX, Mem::indexed(R8, R9, 8, 16));
+            a_.mov(slotMem(varSlot), RAX);  // raw bits (Float/aggregate/primitive)
+            loops_.push_back(LoopCtx{end, inc});
+            genBlock(s->block);
+            loops_.pop_back();
+            a_.bind(inc);
+            a_.mov(RAX, slotMem(idxSlot));
+            a_.addImm(RAX, 1);
+            a_.mov(slotMem(idxSlot), RAX);
             a_.jmp(head);
-        } else {
-            a_.mov(RDI, slotMem(iSlot));
-            a_.mov(RSI, slotMem(endSlot));
-            a_.cmp(RDI, RSI);
-            a_.jcc(L, head);
+            a_.bind(end);
+            a_.movImm(RAX, 0);
+            popScope();
+            return;
         }
-        a_.bind(end);
-        a_.movImm(RAX, 0);
-        popScope();
+        if (it->kind == TypeKind::String) {
+            // ARM64 semantics: the string expression is evaluated once and
+            // its length snapshotted at loop start; each iteration yields a
+            // freshly allocated 1-byte String holding the next UTF-8 byte.
+            evalExpr(s->iter_expr);
+            int strSlot = allocSlot();
+            a_.mov(slotMem(strSlot), RAX);
+            int lenSlot = allocSlot();
+            a_.mov(R8, slotMem(strSlot));
+            a_.mov(R9, Mem::at(R8, -8));
+            a_.mov(slotMem(lenSlot), R9);
+            int idxSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(idxSlot), RAX);
+            int varSlot = allocSlot();
+            int byteSlot = allocSlot();
+            pushScope();
+            declareLocal(s->iter_name, varSlot, makePrimType(TypeKind::String));
+            std::string head = newLabel("forstr_head");
+            std::string inc = newLabel("forstr_inc");
+            std::string end = newLabel("forstr_end");
+            a_.bind(head);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, end);
+            a_.mov(R8, slotMem(strSlot));
+            a_.mov(R9, slotMem(idxSlot));
+            a_.ldrb(RAX, Mem::indexed(R8, R9, 1, 0));
+            a_.mov(slotMem(byteSlot), RAX);
+            a_.movImm(RDI, 9);  // 8-byte length header + 1 byte
+            a_.call("h_rt_alloc");
+            a_.movImm(R8, 1);
+            a_.mov(Mem::at(RAX, 0), R8);
+            a_.mov(R9, slotMem(byteSlot));
+            a_.strb(R9, Mem::at(RAX, 8));
+            a_.addImm(RAX, 8);
+            a_.mov(slotMem(varSlot), RAX);
+            loops_.push_back(LoopCtx{end, inc});
+            genBlock(s->block);
+            loops_.pop_back();
+            a_.bind(inc);
+            a_.mov(RAX, slotMem(idxSlot));
+            a_.addImm(RAX, 1);
+            a_.mov(slotMem(idxSlot), RAX);
+            a_.jmp(head);
+            a_.bind(end);
+            a_.movImm(RAX, 0);
+            popScope();
+            return;
+        }
+        unsupported(s->loc, "for loops over type '" + typeToString(it) +
+                                "' are not supported by the x64 backend yet");
     }
 
     void genStmt(const StmtPtr& s) {

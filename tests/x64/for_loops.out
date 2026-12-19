@@ -1,0 +1,18 @@
+sum=6
+acc=8
+lens=6
+fsum_ok=true
+names=RGB
+one 1 2
+two 2 3
+total=10 nested0=2
+grid=30
+shadow=33
+make_array 7
+v=7
+v=8
+tag_sum=2
+out=a.b.c.
+bytes=6 eq=true len=6
+one=1
+filtered=acd
