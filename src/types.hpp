@@ -28,6 +28,7 @@ enum class TypeKind {
     Function,
     TypeParam,
     TypeVar,
+    Dyn,
     Range,
     Channel,
     JoinHandle,
@@ -37,9 +38,10 @@ enum class TypeKind {
 struct Type {
     TypeKind kind = TypeKind::Unit;
 
-    // Struct / Enum
+    // Struct / Enum / Trait object (Dyn)
     StructDecl* sdef = nullptr;
     EnumDecl* edef = nullptr;
+    TraitDecl* tdef = nullptr;
 
     // Generic args for Struct/Enum, element for Array, key/value for Map,
     // parameter types for Function.
@@ -71,6 +73,7 @@ TypePtr makeEnumType(EnumDecl* def, const std::vector<TypePtr>& args = {});
 TypePtr makeRangeType();
 TypePtr makeChannelType(const TypePtr& elem);
 TypePtr makeJoinHandleType();
+TypePtr makeDynType(TraitDecl* trait);
 
 TypePtr pruneType(const TypePtr& t);
 bool containsUnboundTypeVar(const TypePtr& t);

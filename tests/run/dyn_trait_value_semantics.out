@@ -1,0 +1,17 @@
+1 9
+20 10 10
+3 7 107
+1 100 3
+true 11 22
+8
+7 1
+2 1 2
+15
+Cell { value: 3 } | Pair { a: 1, b: 2 } | 12
+WithFn { f: <unprintable>, n: 4 }
+<unprintable>
+4
+true false false true
+true false Holder { item: Cell { value: 4 } }
+true false 12 12
+true false

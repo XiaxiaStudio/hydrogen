@@ -176,10 +176,143 @@ bool NativeCodegen::needsClone(const TypePtr& tIn) const {
         case TypeKind::Enum:
         case TypeKind::Map:
         case TypeKind::Box:
+        case TypeKind::Dyn:
             return true;
         default:
             return false;
     }
+}
+
+// Trait-object payload capabilities. Mirrors Sema::isPrintableType /
+// Sema::isEqualityComparable for the concrete payload type after substitution.
+// Unlike Sema's top-level check (which only accepts aggregate payloads), this
+// inspects aggregate fields so that a payload whose string helper could not
+// be emitted (e.g. a struct holding a Channel) is reported as unprintable via
+// the vtable (<unprintable>) instead of failing code generation.
+bool NativeCodegen::isDynPrintable(const TypePtr& tIn) const {
+    // Recursive types through Box<T> (e.g. a linked-list struct that
+    // implements a trait) make this traversal cyclic; re-entry is treated as
+    // printable (the cycle closes through Box) and a depth bound guards
+    // polymorphic recursion.
+    std::unordered_set<std::string> active;
+    std::function<bool(const TypePtr&, int)> check = [&](const TypePtr& tRaw, int d) -> bool {
+        if (d > 256) return false;
+        TypePtr t = concrete(tRaw);
+        if (!t) return false;
+        switch (t->kind) {
+            case TypeKind::Int:
+            case TypeKind::Float:
+            case TypeKind::Bool:
+            case TypeKind::String:
+            case TypeKind::Unit:
+            case TypeKind::Json:
+            case TypeKind::Dyn:
+                return true;
+            // Function values render as <unprintable> inside aggregates; a
+            // top-level function cannot implement a trait anyway.
+            case TypeKind::Function:
+                return true;
+            case TypeKind::Array:
+                return !t->args.empty() && check(t->args[0], d + 1);
+            case TypeKind::Box:
+                return !t->args.empty() && check(t->args[0], d + 1);
+            case TypeKind::Map:
+                return t->args.size() == 2 && check(t->args[0], d + 1) &&
+                       check(t->args[1], d + 1);
+            case TypeKind::Struct: {
+                if (!t->sdef) return false;
+                std::string key = typeToString(t);
+                if (active.count(key)) return true;
+                active.insert(key);
+                bool ok = true;
+                for (auto& ft : structFieldTypes(t)) {
+                    if (!check(ft, d + 1)) { ok = false; break; }
+                }
+                active.erase(key);
+                return ok;
+            }
+            case TypeKind::Enum: {
+                if (!t->edef) return false;
+                std::string key = typeToString(t);
+                if (active.count(key)) return true;
+                active.insert(key);
+                bool ok = true;
+                for (size_t v = 0; v < t->edef->variants.size() && ok; ++v) {
+                    for (auto& pt : variantPayloadTypes(t, static_cast<int>(v))) {
+                        if (!check(pt, d + 1)) { ok = false; break; }
+                    }
+                }
+                active.erase(key);
+                return ok;
+            }
+            default:
+                return false;
+        }
+    };
+    return check(tIn, 0);
+}
+
+bool NativeCodegen::isDynComparable(const TypePtr& tIn, int depth) const {
+    std::unordered_set<std::string> active;
+    std::function<bool(const TypePtr&, int)> check = [&](const TypePtr& tRaw, int d) -> bool {
+        if (d > 256) return false;
+        TypePtr t = concrete(tRaw);
+        if (!t) return false;
+        switch (t->kind) {
+            case TypeKind::Int:
+            case TypeKind::Float:
+            case TypeKind::Bool:
+            case TypeKind::String:
+            case TypeKind::Unit:
+            case TypeKind::Json:
+            case TypeKind::Dyn:
+                return true;
+            case TypeKind::Array:
+            case TypeKind::Box:
+                return !t->args.empty() && check(t->args[0], d + 1);
+            case TypeKind::Map:
+                return t->args.size() == 2 && check(t->args[0], d + 1) &&
+                       check(t->args[1], d + 1);
+            case TypeKind::Struct: {
+                if (!t->sdef) return false;
+                std::string key = typeToString(t);
+                if (active.count(key)) return true;
+                active.insert(key);
+                bool ok = true;
+                for (auto& ft : structFieldTypes(t)) {
+                    if (!check(ft, d + 1)) { ok = false; break; }
+                }
+                active.erase(key);
+                return ok;
+            }
+            case TypeKind::Enum: {
+                if (!t->edef) return false;
+                std::string key = typeToString(t);
+                if (active.count(key)) return true;
+                active.insert(key);
+                bool ok = true;
+                for (size_t v = 0; v < t->edef->variants.size() && ok; ++v) {
+                    for (auto& pt : variantPayloadTypes(t, static_cast<int>(v))) {
+                        if (!check(pt, d + 1)) { ok = false; break; }
+                    }
+                }
+                active.erase(key);
+                return ok;
+            }
+            default:
+                return false;
+        }
+    };
+    return check(tIn, depth);
+}
+
+uint64_t NativeCodegen::dynTypeIdFor(const TypePtr& t) {
+    std::string key = mangleType(t);
+    auto it = dynTypeIds_.find(key);
+    if (it != dynTypeIds_.end()) return it->second;
+    uint64_t id = nextDynTypeId_++;
+    dynTypeIds_[key] = id;
+    return id;
 }
 
 void NativeCodegen::requireConcrete(const TypePtr& tIn, const SourceLoc& loc,
@@ -244,6 +377,11 @@ std::string NativeCodegen::mangleType(const TypePtr& tIn) const {
         }
         case TypeKind::Channel:
             return "C" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::Dyn: {
+            TraitDecl* tr = t->tdef;
+            return "D" + std::to_string(tr ? tr->name.size() : 0) + "_" +
+                   (tr ? tr->name : std::string("?")) + "Z";
+        }
         case TypeKind::JoinHandle: return "H";
         case TypeKind::TypeParam:
         case TypeKind::TypeVar:
@@ -303,7 +441,7 @@ ImplInfo* NativeCodegen::resolveTraitImpl(const TypePtr& recvTypeIn,
     if (!recv) return nullptr;
     for (ImplInfo* impl : sem_.trait_impls) {
         if (!impl->is_trait || !impl->trait || impl->trait->name != traitName) continue;
-        if (!impl->method_index.count(methodName)) continue;
+        if (!methodName.empty() && !impl->method_index.count(methodName)) continue;
         std::vector<TypePtr> binds(impl->type_param_count, nullptr);
         std::function<bool(const TypePtr&, const TypePtr&)> match =
             [&](const TypePtr& patIn, const TypePtr& conIn) -> bool {
@@ -356,6 +494,12 @@ ImplInfo* NativeCodegen::resolveTraitImpl(const TypePtr& recvTypeIn,
         return impl;
     }
     return nullptr;
+}
+
+ImplInfo* NativeCodegen::resolveTraitImplType(const TypePtr& recvTypeIn,
+                                              const std::string& traitName,
+                                              std::vector<TypePtr>& implArgs) const {
+    return resolveTraitImpl(recvTypeIn, traitName, std::string(), implArgs);
 }
 
 void NativeCodegen::pushWork(std::function<void()> fn) {
@@ -459,6 +603,7 @@ std::string NativeCodegen::ensureCloneHelper(const TypePtr& tIn) {
     if (!t) return "";
     checkInstantiationType(t, SourceLoc{}, "ensureCloneHelper");
     if (!needsClone(t)) return "";
+    if (t->kind == TypeKind::Dyn) ensureDynHelpers();
     std::string key = "clone:" + mangleType(t);
     auto it = helperLabels_.find(key);
     if (it != helperLabels_.end()) return it->second;
@@ -472,6 +617,7 @@ std::string NativeCodegen::ensureEqHelper(const TypePtr& tIn) {
     TypePtr t = concrete(tIn);
     if (!t) return "";
     checkInstantiationType(t, SourceLoc{}, "ensureEqHelper");
+    if (t->kind == TypeKind::Dyn) ensureDynHelpers();
     std::string key = "eq:" + mangleType(t);
     auto it = helperLabels_.find(key);
     if (it != helperLabels_.end()) return it->second;
@@ -486,6 +632,7 @@ std::string NativeCodegen::ensureStrHelper(const TypePtr& tIn) {
     if (!t) return "";
     checkInstantiationType(t, SourceLoc{}, "ensureStrHelper");
     if (t->kind == TypeKind::Never) return "";
+    if (t->kind == TypeKind::Dyn) ensureDynHelpers();
     std::string key = "str:" + mangleType(t);
     auto it = helperLabels_.find(key);
     if (it != helperLabels_.end()) return it->second;
@@ -1135,6 +1282,10 @@ void NativeCodegen::emitCopyBlockHelper() {
 void NativeCodegen::emitCloneHelper(const TypePtr& tIn, const std::string& label) {
     TypePtr t = concrete(tIn);
     asm_.bind(label);
+    if (t && t->kind == TypeKind::Dyn) {
+        asm_.b("h_dyn_clone");
+        return;
+    }
     if (!t || !needsClone(t)) {
         asm_.ret();
         return;
@@ -1307,6 +1458,10 @@ void NativeCodegen::emitEqHelper(const TypePtr& tIn, const std::string& label) {
     if (!t) {
         asm_.movz(X0, 0);
         asm_.ret();
+        return;
+    }
+    if (t->kind == TypeKind::Dyn) {
+        asm_.b("h_dyn_eq");
         return;
     }
     if (t->kind == TypeKind::Int || t->kind == TypeKind::Bool) {
@@ -1806,6 +1961,10 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
         asm_.ret();
         return;
     }
+    if (t->kind == TypeKind::Dyn) {
+        asm_.b("h_dyn_str");
+        return;
+    }
     if (t->kind == TypeKind::Int) {
         asm_.b("h_rt_i64_to_str");
         return;
@@ -2055,6 +2214,388 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
 
     loadStringPtr(X0, "");
     helperEpilogue(frameAt);
+}
+
+// ---------------------------------------------------------------------------
+// `dyn Trait` trait objects
+//
+// Representation (heap cells from h_rt_alloc, never freed):
+//   object: [0] = vtable pointer, [8] = payload (the normal 8-byte value
+//               representation of the concrete type; Float stored as bits)
+//   vtable: [0] = type id (unique per concrete payload type)
+//           [1] = clone thunk   (x0 = payload bits -> x0 = cloned payload bits)
+//           [2] = eq thunk      (x0 = a, x1 = b -> x0 = Bool; 0 = not comparable)
+//           [3] = str thunk     (x0 = payload bits -> x0 = String; 0 = unprintable)
+//           [4 + i] = method i of the trait, in declaration order
+// A vtable is built whenever a concrete value is coerced into a trait object;
+// method thunks are the concrete impl method labels (a forwarding thunk is
+// used only when the concrete receiver is Float, whose ABI passes `self` in
+// D0 rather than X0).  The trait-object cell itself is cloned by
+// h_dyn_clone, which calls vtable[1] to deep-clone the payload.
+// ---------------------------------------------------------------------------
+
+void NativeCodegen::ensureDynHelpers() {
+    if (dynHelpersScheduled_) return;
+    dynHelpersScheduled_ = true;
+    pushWork([this]() { emitDynHelpers(); });
+}
+
+void NativeCodegen::emitDynHelpers() {
+    // Identity "clone" for payload types that need no deep copy (Int, Bool,
+    // Float bits, String, Unit, closures).
+    asm_.bind("h_dyn_identity");
+    asm_.ret();
+
+    // h_dyn_clone(x0 = object) -> x0 = fresh object with a deep-cloned payload.
+    asm_.bind("h_dyn_clone");
+    {
+        size_t frameAt = helperPrologue();
+        int srcSlot = allocSlot();
+        stLocal(X0, srcSlot);
+        int vtSlot = allocSlot();
+        ldLocal(X1, srcSlot);
+        asm_.ldr(X2, X1, 0);
+        stLocal(X2, vtSlot);
+        int payloadSlot = allocSlot();
+        ldLocal(X1, srcSlot);
+        asm_.ldr(X0, X1, 8);
+        stLocal(X0, payloadSlot);
+        int fnSlot = allocSlot();
+        ldLocal(X1, vtSlot);
+        asm_.ldr(X1, X1, 8);  // clone thunk
+        stLocal(X1, fnSlot);
+        ldLocal(X0, payloadSlot);
+        ldLocal(X16, fnSlot);
+        asm_.blr(X16);
+        int newPayloadSlot = allocSlot();
+        stLocal(X0, newPayloadSlot);
+        asm_.movImm(X0, 16);
+        asm_.bl("h_rt_alloc");
+        int dstSlot = allocSlot();
+        stLocal(X0, dstSlot);
+        ldLocal(X1, dstSlot);
+        ldLocal(X2, vtSlot);
+        asm_.str(X2, X1, 0);
+        ldLocal(X2, newPayloadSlot);
+        asm_.str(X2, X1, 8);
+        ldLocal(X0, dstSlot);
+        helperEpilogue(frameAt);
+    }
+
+    // h_dyn_eq(x0 = a, x1 = b) -> Bool.  Objects of different concrete types
+    // are never equal; same-type payloads without an eq thunk cause a
+    // controlled runtime panic instead of an arbitrary result.
+    asm_.bind("h_dyn_eq");
+    {
+        size_t frameAt = helperPrologue();
+        int aSlot = allocSlot();
+        stLocal(X0, aSlot);
+        int bSlot = allocSlot();
+        stLocal(X1, bSlot);
+        int vtASlot = allocSlot();
+        int vtBSlot = allocSlot();
+        ldLocal(X1, aSlot);
+        asm_.ldr(X2, X1, 0);
+        stLocal(X2, vtASlot);
+        ldLocal(X1, bSlot);
+        asm_.ldr(X2, X1, 0);
+        stLocal(X2, vtBSlot);
+        std::string same = newLabel("dyn_eq_same");
+        std::string endL = newLabel("dyn_eq_end");
+        ldLocal(X1, vtASlot);
+        asm_.ldr(X2, X1, 0);
+        ldLocal(X3, vtBSlot);
+        asm_.ldr(X4, X3, 0);
+        asm_.cmp(X2, X4);
+        asm_.bcond(EQ, same);
+        asm_.movz(X0, 0);
+        asm_.b(endL);
+        asm_.bind(same);
+        int fnSlot = allocSlot();
+        ldLocal(X1, vtASlot);
+        asm_.ldr(X1, X1, 16);  // eq thunk
+        std::string hasFn = newLabel("dyn_eq_hasfn");
+        asm_.cbnz(X1, hasFn);
+        loadStringPtr(X0, "cannot compare trait objects: concrete payload type is not "
+                          "equality-comparable");
+        asm_.bl("h_rt_panic");
+        asm_.movz(X0, 0);
+        asm_.b(endL);
+        asm_.bind(hasFn);
+        stLocal(X1, fnSlot);
+        ldLocal(X1, aSlot);
+        asm_.ldr(X0, X1, 8);
+        ldLocal(X1, bSlot);
+        asm_.ldr(X1, X1, 8);
+        ldLocal(X16, fnSlot);
+        asm_.blr(X16);
+        asm_.bind(endL);
+        helperEpilogue(frameAt);
+    }
+
+    // h_dyn_str(x0 = object) -> String.  Payloads without a str thunk render
+    // as the literal "<unprintable>".
+    asm_.bind("h_dyn_str");
+    {
+        size_t frameAt = helperPrologue();
+        int objSlot = allocSlot();
+        stLocal(X0, objSlot);
+        int fnSlot = allocSlot();
+        ldLocal(X1, objSlot);
+        asm_.ldr(X2, X1, 0);
+        asm_.ldr(X2, X2, 24);  // str thunk
+        stLocal(X2, fnSlot);
+        std::string hasFn = newLabel("dyn_str_hasfn");
+        std::string endL = newLabel("dyn_str_end");
+        asm_.cbnz(X2, hasFn);
+        loadStringPtr(X0, "<unprintable>");
+        asm_.b(endL);
+        asm_.bind(hasFn);
+        ldLocal(X1, objSlot);
+        asm_.ldr(X0, X1, 8);
+        ldLocal(X16, fnSlot);
+        asm_.blr(X16);
+        asm_.bind(endL);
+        helperEpilogue(frameAt);
+    }
+}
+
+std::string NativeCodegen::ensureDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& fromIn) {
+    TypePtr from = concrete(fromIn);
+    std::string key = "dynm:" + (tr ? tr->name : std::string("?")) + ":" +
+                      std::to_string(slot) + ":" + mangleType(from);
+    auto it = helperLabels_.find(key);
+    if (it != helperLabels_.end()) return it->second;
+    std::string label = "h_dynm_" + mangleName(tr ? tr->name : std::string("t")) + "_" +
+                        std::to_string(slot) + "_" + mangleType(from);
+    helperLabels_[key] = label;
+    pushWork([this, tr, slot, from, label]() { emitDynMethodThunk(tr, slot, from, label); });
+    return label;
+}
+
+// Forwarding thunk used when the concrete receiver is Float: the trait call
+// site passes the payload in X0 (the trait object ABI treats `self` as a
+// non-Float slot), while the concrete method expects `self` in D0.  The thunk
+// receives the parameters in trait-object ABI order, re-stages them, and calls
+// the concrete method with its own parameter types.
+void NativeCodegen::emitDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& fromIn,
+                                       const std::string& label) {
+    if (!tr || slot < 0 || slot >= static_cast<int>(tr->methods.size())) {
+        unsupported(SourceLoc{}, "internal error: invalid trait method thunk");
+    }
+    FnDecl* tm = tr->methods[slot].get();
+    TypePtr from = concrete(fromIn);
+    std::vector<TypePtr> implArgs;
+    ImplInfo* impl = resolveTraitImplType(from, tr->name, implArgs);
+    if (!impl) {
+        unsupported(SourceLoc{}, "internal error: no implementation of trait '" + tr->name +
+                                     "' for type '" + typeToString(from) + "'");
+    }
+    auto mit = impl->method_index.find(tm->name);
+    if (mit == impl->method_index.end()) {
+        unsupported(SourceLoc{}, "internal error: trait impl for '" + tr->name +
+                                     "' lacks method '" + tm->name + "'");
+    }
+    int mIdx = static_cast<int>(mit->second);
+    std::string concreteLabel = ensureMethod(impl, mIdx, implArgs);
+    std::unordered_map<long long, TypePtr> sub;
+    sub[typeParamKey(tr->owner_id, 0)] = makeDynType(tr);
+    std::vector<std::string> names;
+    std::vector<TypePtr> traitParamTypes;
+    std::vector<TypePtr> concreteParamTypes;
+    names.push_back("self");
+    traitParamTypes.push_back(makeDynType(tr));
+    concreteParamTypes.push_back(from);
+    for (size_t i = 1; i < tm->resolved_params.size(); ++i) {
+        TypePtr pt = concrete(pruneType(substituteType(tm->resolved_params[i], sub)));
+        names.push_back("p" + std::to_string(i));
+        traitParamTypes.push_back(pt);
+        concreteParamTypes.push_back(pt);
+    }
+    fn_ = nullptr;
+    ret_ = nullptr;
+    isMain_ = false;
+    envSlot_ = -1;
+    subst_.clear();
+    asm_.bind(label);
+    size_t frameAt = emitPrologueAndParams(names, traitParamTypes);
+    for (size_t i = 0; i < names.size(); ++i) {
+        const VarLoc* v = lookupVar(names[i]);
+        if (!v) unsupported(SourceLoc{}, "internal error: trait method thunk parameter");
+        ldLocal(X16, v->slot);
+        pushX(X16);
+    }
+    loadCallRegs(concreteParamTypes);
+    asm_.bl(concreteLabel);
+    asm_.addi(SP, SP, static_cast<uint32_t>(16 * names.size()));
+    helperEpilogue(frameAt);
+}
+
+void NativeCodegen::emitDynBox(const TypePtr& fromIn, const TypePtr& dynTIn) {
+    TypePtr from = concrete(fromIn);
+    TypePtr dynT = concrete(dynTIn);
+    if (!dynT || dynT->kind != TypeKind::Dyn || !dynT->tdef) {
+        unsupported(SourceLoc{}, "internal error: trait-object coercion without a target trait");
+    }
+    if (!from) {
+        unsupported(SourceLoc{}, "internal error: trait-object coercion without a source type");
+    }
+    if (from->kind == TypeKind::Dyn) {
+        if (from->tdef == dynT->tdef) return;  // generic pass-through: already an object
+        unsupported(SourceLoc{}, "cannot coerce trait object '" + typeToString(from) + "' to '" +
+                                     typeToString(dynT) + "'");
+    }
+    TraitDecl* tr = dynT->tdef;
+    requireConcrete(from, SourceLoc{}, "trait-object payload");
+    std::vector<TypePtr> implArgs;
+    ImplInfo* impl = resolveTraitImplType(from, tr->name, implArgs);
+    if (!impl) {
+        unsupported(SourceLoc{}, "no implementation of trait '" + tr->name + "' for type '" +
+                                     typeToString(from) + "'");
+    }
+    ensureDynHelpers();
+    int payloadSlot = allocSlot();
+    if (from->kind == TypeKind::Float) {
+        asm_.fmovXD(X16, D0);
+        stLocal(X16, payloadSlot);
+    } else {
+        if (from->kind == TypeKind::Unit) asm_.movz(X0, 0);
+        stLocal(X0, payloadSlot);
+    }
+    size_t nslots = 4 + tr->methods.size();
+    int vtSlot = allocSlot();
+    asm_.movImm(X0, static_cast<uint64_t>(nslots * 8));
+    asm_.bl("h_rt_alloc");
+    stLocal(X0, vtSlot);
+    // [0] type id
+    ldLocal(X1, vtSlot);
+    asm_.movImm(X0, dynTypeIdFor(from));
+    asm_.str(X0, X1, 0);
+    // [1] clone thunk
+    {
+        std::string cloneLbl =
+            needsClone(from) ? ensureCloneHelper(from) : std::string("h_dyn_identity");
+        ldLocal(X1, vtSlot);
+        asm_.movAbs(X0, cloneLbl);
+        asm_.str(X0, X1, 8);
+    }
+    // [2] equality thunk (null when the payload is not equality-comparable)
+    ldLocal(X1, vtSlot);
+    if (isDynComparable(from)) {
+        std::string eqLbl = ensureEqHelper(from);
+        asm_.movAbs(X0, eqLbl);
+    } else {
+        asm_.movz(X0, 0);
+    }
+    asm_.str(X0, X1, 16);
+    // [3] str thunk (null when the payload is not printable)
+    ldLocal(X1, vtSlot);
+    if (isDynPrintable(from)) {
+        std::string strLbl = ensureStrHelper(from);
+        asm_.movAbs(X0, strLbl);
+    } else {
+        asm_.movz(X0, 0);
+    }
+    asm_.str(X0, X1, 24);
+    // [4 + i] methods in trait declaration order.
+    for (size_t i = 0; i < tr->methods.size(); ++i) {
+        FnDecl* tm = tr->methods[i].get();
+        auto mit = impl->method_index.find(tm->name);
+        if (mit == impl->method_index.end()) {
+            unsupported(SourceLoc{}, "internal error: trait impl for '" + tr->name +
+                                         "' lacks method '" + tm->name + "'");
+        }
+        int mIdx = static_cast<int>(mit->second);
+        std::string mlbl;
+        if (from->kind == TypeKind::Float) {
+            mlbl = ensureDynMethodThunk(tr, static_cast<int>(i), from);
+        } else {
+            mlbl = ensureMethod(impl, mIdx, implArgs);
+        }
+        ldLocal(X1, vtSlot);
+        asm_.movAbs(X0, mlbl);
+        asm_.str(X0, X1, static_cast<uint32_t>((4 + i) * 8));
+    }
+    int objSlot = allocSlot();
+    asm_.movImm(X0, 16);
+    asm_.bl("h_rt_alloc");
+    stLocal(X0, objSlot);
+    ldLocal(X1, objSlot);
+    ldLocal(X2, vtSlot);
+    asm_.str(X2, X1, 0);
+    ldLocal(X2, payloadSlot);
+    asm_.str(X2, X1, 8);
+    ldLocal(X0, objSlot);
+}
+
+void NativeCodegen::emitDynMethodCall(const ExprPtr& e, const TypePtr& rtIn,
+                                      const std::string& name) {
+    TypePtr rt = concrete(rtIn);
+    if (!rt || rt->kind != TypeKind::Dyn || !rt->tdef) {
+        unsupported(e->loc, "internal error: trait-object method call without a trait");
+    }
+    TraitDecl* tr = rt->tdef;
+    int slot = -1;
+    FnDecl* tm = nullptr;
+    for (size_t i = 0; i < tr->methods.size(); ++i) {
+        if (tr->methods[i]->name == name) {
+            slot = static_cast<int>(i);
+            tm = tr->methods[i].get();
+            break;
+        }
+    }
+    if (slot < 0 || !tm) {
+        unsupported(e->loc, "internal error: trait '" + tr->name + "' has no method '" + name +
+                                "'");
+    }
+    std::unordered_map<long long, TypePtr> sub;
+    sub[typeParamKey(tr->owner_id, 0)] = rt;
+    std::vector<TypePtr> paramTypes;
+    paramTypes.push_back(rt);  // receiver payload (passed as a non-Float slot)
+    for (size_t i = 1; i < tm->resolved_params.size(); ++i) {
+        paramTypes.push_back(
+            concrete(pruneType(substituteType(tm->resolved_params[i], sub))));
+    }
+    if (e->args.size() + 1 != paramTypes.size()) {
+        unsupported(e->loc, "internal error: method argument mismatch for '" + name + "'");
+    }
+    int objSlot = allocSlot();
+    evalExpr(e->a);
+    stLocal(X0, objSlot);
+    std::vector<int> argSlots;
+    for (size_t i = 0; i < e->args.size(); ++i) {
+        TypePtr pt = paramTypes[i + 1];
+        int s = allocSlot();
+        evalExpr(e->args[i]);
+        if (pt && pt->kind == TypeKind::Float) {
+            asm_.fmovXD(X16, D0);
+            stLocal(X16, s);
+        } else if (pt && (pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never)) {
+            asm_.movz(X0, 0);
+            stLocal(X0, s);
+        } else {
+            stLocal(X0, s);
+        }
+        argSlots.push_back(s);
+    }
+    int payloadSlot = allocSlot();
+    int fnSlot = allocSlot();
+    ldLocal(X1, objSlot);
+    asm_.ldr(X2, X1, 0);  // vtable
+    asm_.ldr(X0, X1, 8);  // payload bits
+    stLocal(X0, payloadSlot);
+    asm_.ldr(X2, X2, static_cast<uint32_t>((4 + slot) * 8));  // method thunk
+    stLocal(X2, fnSlot);
+    ldLocal(X0, payloadSlot);
+    pushX(X0);
+    for (int s : argSlots) {
+        ldLocal(X0, s);
+        pushX(X0);
+    }
+    loadCallRegs(paramTypes);
+    ldLocal(X17, fnSlot);
+    asm_.blr(X17);
+    asm_.addi(SP, SP, static_cast<uint32_t>(16 * paramTypes.size()));
 }
 
 // ---------------------------------------------------------------------------
@@ -3070,6 +3611,9 @@ void NativeCodegen::emitStringAt(const ExprPtr& base, const ExprPtr& idxExpr) {
 
 bool NativeCodegen::isFreshExpr(const ExprPtr& e) const {
     if (!e) return true;
+    // A coerced trait object is a freshly allocated cell whose payload was
+    // already cloned (when the source was a borrowed place) by evalExpr.
+    if (e->coerce_from) return true;
     switch (e->kind) {
         case Expr::Kind::IntLit:
         case Expr::Kind::FloatLit:
@@ -3111,6 +3655,33 @@ void NativeCodegen::evalOwned(const ExprPtr& e, const TypePtr& t) {
 }
 
 void NativeCodegen::evalExpr(const ExprPtr& e) {
+    if (!e) return;
+    if (e->coerce_from) {
+        // Evaluate the operand as its concrete source type, deep-clone a
+        // borrowed payload so the trait object owns its value, then box it.
+        TypePtr savedType = e->type;
+        TypePtr from = concrete(e->coerce_from);
+        TypePtr savedFrom = e->coerce_from;
+        if (!from) {
+            unsupported(e->loc, "internal error: trait-object coercion with an unresolved "
+                                "source type");
+        }
+        e->type = from;
+        e->coerce_from = nullptr;
+        bool fresh = isFreshExpr(e);
+        evalExprCore(e);
+        e->coerce_from = savedFrom;
+        e->type = savedType;
+        if (from->kind != TypeKind::Dyn && needsClone(from) && !fresh) {
+            emitCloneValue(from);
+        }
+        emitDynBox(from, savedType);
+        return;
+    }
+    evalExprCore(e);
+}
+
+void NativeCodegen::evalExprCore(const ExprPtr& e) {
     if (!e) return;
     switch (e->kind) {
         case Expr::Kind::IntLit:
@@ -3861,7 +4432,7 @@ void NativeCodegen::evalBinary(const ExprPtr& e) {
     if (isCmp && (lt->kind == TypeKind::Array || lt->kind == TypeKind::Struct ||
                   lt->kind == TypeKind::Enum || lt->kind == TypeKind::Map ||
                   lt->kind == TypeKind::Box || lt->kind == TypeKind::Unit ||
-                  lt->kind == TypeKind::Json)) {
+                  lt->kind == TypeKind::Json || lt->kind == TypeKind::Dyn)) {
         if (op != "==" && op != "!=") {
             unsupported(e->loc, "ordering comparison on type '" + typeToString(lt) +
                                     "' is not supported by the native backend");
@@ -6847,6 +7418,10 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
         return;
     }
     if (e->method_kind == MethodKind::Trait) {
+        if (rt && rt->kind == TypeKind::Dyn) {
+            emitDynMethodCall(e, rt, name);
+            return;
+        }
         std::vector<TypePtr> implArgs;
         ImplInfo* impl = resolveTraitImpl(rt, e->method_trait, name, implArgs);
         if (!impl) {

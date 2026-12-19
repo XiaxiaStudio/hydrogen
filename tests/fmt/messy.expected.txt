@@ -64,3 +64,28 @@ fn box_demo(n: Int) -> Int {
     println("{}", Box::new(total))
     total
 }
+trait DynShow {
+    fn show(self) -> String
+    fn shout(self) -> String { "!" + self.show() + "!" }
+}
+struct DynDog { name: String }
+impl DynShow for DynDog {
+    fn show(self) -> String { "dog " + self.name }
+}
+struct DynHolder { item: dyn DynShow }
+fn dyn_demo(flag: Bool, items: Array<dyn DynShow>) -> String {
+    var d: dyn DynShow = DynDog { name: "Rex" }
+    let h = DynHolder { item: DynDog { name: "Fay" } }
+    var b: Box<dyn DynShow> = Box::new(DynDog { name: "Box" })
+    b.set(DynDog { name: "Set" })
+    var out = d.shout() + h.item.show() + b.get().show()
+    if flag {
+        d = DynDog { name: "Alt" }
+    } else {
+        d = DynDog { name: "Other" }
+    }
+    for it in items {
+        out = out + it.shout()
+    }
+    out + str(d == h.item)
+}

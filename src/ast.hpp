@@ -35,7 +35,7 @@ using TestDeclPtr = std::shared_ptr<TestDecl>;
 // ---------------------------------------------------------------------------
 
 struct TypeExpr {
-    enum class Kind { Named, Function };
+    enum class Kind { Named, Function, Dyn };
     Kind kind = Kind::Named;
     SourceLoc loc;
     std::string name;
@@ -236,6 +236,11 @@ struct Expr {
     std::string method_builtin;
     std::vector<TypePtr> method_type_args;
     bool method_mutating = false;
+    // Set by Sema when this expression is coerced from a concrete type (or a
+    // type parameter) to a `dyn Trait` trait object. The expression's `type`
+    // is the target `dyn Trait`; codegen evaluates the operand as
+    // `coerce_from` and then builds the trait-object cell.
+    TypePtr coerce_from;
 };
 
 // ---------------------------------------------------------------------------

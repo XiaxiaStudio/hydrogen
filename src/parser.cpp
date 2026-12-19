@@ -144,6 +144,15 @@ TypeExprPtr Parser::parseType() {
     auto t = newTypeExpr(id.loc);
     t->kind = TypeExpr::Kind::Named;
     t->name = id.text;
+    // `dyn Trait` trait-object type. `dyn` is contextual: if no trait name
+    // follows, `dyn` is still parsed as an ordinary named type (so existing
+    // programs that declare a type named `dyn` keep working).
+    if (id.text == "dyn" && check(TokKind::Ident)) {
+        const Token& traitName = advance();
+        t->kind = TypeExpr::Kind::Dyn;
+        t->name = traitName.text;
+        return t;
+    }
     if (match(TokKind::Lt)) {
         if (check(TokKind::Gt) || check(TokKind::GtGt)) {
             errorHere("expected type argument");
@@ -390,9 +399,15 @@ TraitDeclPtr Parser::parseTraitDecl() {
     auto d = std::make_shared<TraitDecl>();
     d->name = name.text;
     d->loc = kw.loc;
+    if (check(TokKind::Lt)) {
+        errorHere("generic traits are not supported yet");
+    }
     expect(TokKind::LBrace, "'{' after trait name");
     while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
         if (check(TokKind::Semicolon)) { advance(); continue; }
+        if (check(TokKind::KwType)) {
+            errorHere("associated types in traits are not supported yet");
+        }
         d->methods.push_back(parseFnDecl(false));
     }
     expect(TokKind::RBrace, "'}' after trait methods");

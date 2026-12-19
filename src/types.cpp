@@ -103,6 +103,13 @@ TypePtr makeChannelType(const TypePtr& elem) {
 
 TypePtr makeJoinHandleType() { return primSingleton(TypeKind::JoinHandle); }
 
+TypePtr makeDynType(TraitDecl* trait) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::Dyn;
+    t->tdef = trait;
+    return t;
+}
+
 TypePtr pruneType(const TypePtr& t) {
     if (!t) return t;
     TypePtr cur = t;
@@ -170,6 +177,7 @@ std::string typeToString(const TypePtr& tIn) {
         case TypeKind::Range: return "Range";
         case TypeKind::JoinHandle: return "JoinHandle";
         case TypeKind::Json: return "Json";
+        case TypeKind::Dyn: return "dyn " + (t->tdef ? t->tdef->name : std::string("<trait>"));
         case TypeKind::Channel: return "Channel" + typeArgsToString(t->args);
         case TypeKind::Array: return "Array" + typeArgsToString(t->args);
         case TypeKind::Box: return "Box" + typeArgsToString(t->args);

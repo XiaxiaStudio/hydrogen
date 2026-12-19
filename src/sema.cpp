@@ -218,6 +218,7 @@ void Sema::registerBuiltinEnums() {
 SemaResult Sema::run() {
     initBuiltins();
     registerBuiltinEnums();
+    preregisterTraitNames();
     registerTypes();
     resolveTypeDefinitions();
     registerTraits();
@@ -309,6 +310,11 @@ bool Sema::isEqualityComparable(const TypePtr& tIn) const {
             case TypeKind::String:
             case TypeKind::Unit:
             case TypeKind::Json:
+            case TypeKind::Dyn:
+                // `dyn Trait`: the vtable carries an equality thunk when the
+                // concrete payload is equality-comparable. Comparing two trait
+                // objects with the same concrete type whose payload is not
+                // comparable raises a controlled runtime panic.
                 return true;
             case TypeKind::Array:
                 return check(t->args[0], depth + 1);
@@ -407,6 +413,9 @@ TypePtr Sema::resolveTypeName(const std::string& name, const SourceLoc& loc,
     auto eit = res_.enums.find(name);
     if (eit != res_.enums.end()) return makeEnumType(eit->second, {});
     if (alias_decls_.count(name)) return resolveAlias(name, loc);
+    if (res_.traits.count(name)) {
+        fail(loc, "trait '" + name + "' cannot be used as a type; use 'dyn " + name + "'");
+    }
     fail(loc, "unknown type '" + name + "'");
 }
 
@@ -420,6 +429,18 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
         for (auto& p : te->params) ps.push_back(resolveTypeExpr(p, tparams, false));
         TypePtr r = resolveTypeExpr(te->ret, tparams, true);
         return makeFunctionType(ps, r);
+    }
+    if (te->kind == TypeExpr::Kind::Dyn) {
+        auto tit = res_.traits.find(te->name);
+        if (tit == res_.traits.end()) {
+            fail(te->loc, "unknown trait '" + te->name + "' in 'dyn " + te->name + "'");
+        }
+        if (!traitsResolved_) {
+            pendingDynChecks_.push_back({tit->second, te->loc});
+        } else {
+            checkObjectSafety(tit->second, te->loc);
+        }
+        return makeDynType(tit->second);
     }
     const std::string& name = te->name;
     auto pit = tparams.find(name);
@@ -492,6 +513,9 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
         if (!te->args.empty()) fail(te->loc, "type alias '" + name + "' cannot take type arguments");
         return resolveAlias(name, te->loc);
     }
+    if (res_.traits.count(name)) {
+        fail(te->loc, "trait '" + name + "' cannot be used as a type; use 'dyn " + name + "'");
+    }
     fail(te->loc, "unknown type '" + name + "'");
 }
 
@@ -543,6 +567,8 @@ bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
             break;
         case TypeKind::TypeParam:
             return a->owner_id == b->owner_id && a->index == b->index;
+        case TypeKind::Dyn:
+            return a->tdef == b->tdef;
         case TypeKind::Array:
             if (a->args.size() != 1 || b->args.size() != 1) return false;
             return unify(a->args[0], b->args[0]);
@@ -637,6 +663,8 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
             break;
         case TypeKind::TypeParam:
             return false;
+        case TypeKind::Dyn:
+            return pattern->tdef == concrete->tdef;
         default:
             return true;
     }
@@ -650,9 +678,57 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
     return true;
 }
 
+// True when `t` mentions the trait's abstract `Self` type (type parameter
+// index 0 of the trait's owner id) anywhere in its structure.
+static bool typeMentionsSelf(const TypePtr& tIn, TraitDecl* trait) {
+    TypePtr t = pruneType(tIn);
+    if (!t) return false;
+    if (t->kind == TypeKind::TypeParam) {
+        return t->owner_id == trait->owner_id && t->index == 0;
+    }
+    for (auto& a : t->args) {
+        if (typeMentionsSelf(a, trait)) return true;
+    }
+    if (t->kind == TypeKind::Function && typeMentionsSelf(t->ret, trait)) return true;
+    return false;
+}
+
+// Object-safety checks performed when `dyn Trait` is named. The trait
+// declaration itself is validated in registerTraits (no generic methods, every
+// method takes self); here we additionally reject methods whose parameter or
+// return types depend on Self, because a vtable slot cannot be specialized per
+// concrete type at the call site.
+void Sema::checkObjectSafety(TraitDecl* trait, const SourceLoc& loc) {
+    if (!trait) return;
+    for (auto& mp : trait->methods) {
+        FnDecl* m = mp.get();
+        if (m->resolved_params.empty()) {
+            fail(loc, "trait '" + trait->name + "' is not object safe: method '" + m->name +
+                          "' is an associated function without self");
+        }
+        for (size_t i = 1; i < m->resolved_params.size(); ++i) {
+            if (typeMentionsSelf(m->resolved_params[i], trait)) {
+                fail(loc, "trait '" + trait->name + "' is not object safe: method '" +
+                              m->name + "' parameter " + std::to_string(i + 1) +
+                              " uses Self; only the self receiver may be Self");
+            }
+        }
+        if (typeMentionsSelf(m->resolved_ret, trait)) {
+            fail(loc, "trait '" + trait->name + "' is not object safe: method '" + m->name +
+                          "' returns Self (or a type mentioning Self); a trait object cannot "
+                          "dispatch to a method whose result type depends on the concrete type");
+        }
+    }
+}
+
 bool Sema::typeImplementsTrait(const TypePtr& concreteIn, TraitDecl* trait) {
     TypePtr concrete = pruneType(concreteIn);
     if (!concrete) return false;
+    if (concrete->kind == TypeKind::Dyn) {
+        // A trait object `dyn Trait` implements Trait dynamically, so generic
+        // functions bounded by Trait can be instantiated with a trait object.
+        return concrete->tdef == trait;
+    }
     if (concrete->kind == TypeKind::TypeParam) {
         for (TraitDecl* b : concrete->bounds) {
             if (b == trait) return true;
@@ -703,6 +779,22 @@ void Sema::checkTraitBounds(const std::vector<TypePtr>& typeParams,
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
+
+void Sema::preregisterTraitNames() {
+    // Traits are named types too: reserve their names before struct/enum/alias
+    // registration so fields and aliases may mention `dyn Trait` regardless of
+    // declaration order, and so duplicate type names are diagnosed uniformly.
+    for (auto& tp : prog_.traits) {
+        TraitDecl* t = tp.get();
+        if (isReservedTypeName(t->name)) {
+            fail(t->loc, "trait name '" + t->name + "' is reserved");
+        }
+        if (res_.traits.count(t->name)) {
+            fail(t->loc, "duplicate type name '" + t->name + "'");
+        }
+        res_.traits[t->name] = t;
+    }
+}
 
 void Sema::registerTypes() {
     for (auto& sp : prog_.structs) {
@@ -884,11 +976,8 @@ void Sema::checkRecursiveTypes() {
 void Sema::registerTraits() {
     for (auto& tp : prog_.traits) {
         TraitDecl* t = tp.get();
-        if (isReservedTypeName(t->name)) {
-            fail(t->loc, "trait name '" + t->name + "' is reserved");
-        }
         if (res_.structs.count(t->name) || res_.enums.count(t->name) ||
-            alias_decls_.count(t->name) || res_.traits.count(t->name)) {
+            alias_decls_.count(t->name)) {
             fail(t->loc, "duplicate type name '" + t->name + "'");
         }
         t->owner_id = freshOwnerId();
@@ -936,6 +1025,12 @@ void Sema::registerTraits() {
         }
         res_.traits[t->name] = t;
     }
+    // All trait signatures are now resolved; validate every earlier `dyn
+    // Trait` mention (struct/enum fields, aliases, trait method signatures).
+    traitsResolved_ = true;
+    auto pending = std::move(pendingDynChecks_);
+    pendingDynChecks_.clear();
+    for (auto& pc : pending) checkObjectSafety(pc.first, pc.second);
 }
 
 void Sema::resolveFunctionSignature(FnDecl* fn, const std::string& what) {
@@ -2062,7 +2157,9 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
             TypePtr st = makeStructType(sdef, freshArgs);
             if (expected) {
                 TypePtr ex = pruneType(expected);
-                if (!unify(ex, st)) {
+                // When a trait object is expected, the outer checkExpr applies
+                // the coercion after the struct type has been fully inferred.
+                if (ex->kind != TypeKind::Dyn && !unify(ex, st)) {
                     fail(e->loc, "type mismatch: expected " + typeToString(ex) +
                                      ", found " + typeToString(st));
                 }
@@ -2112,8 +2209,24 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
         TypePtr ex = pruneType(expected);
         if (t->kind != TypeKind::Never) {
             if (!unify(ex, t)) {
-                fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
-                                 typeToString(t));
+                // Expected-type-driven coercion from a concrete type (or a
+                // bounded type parameter) to a trait object.
+                if (ex->kind == TypeKind::Dyn && t->kind != TypeKind::Dyn &&
+                    typeImplementsTrait(t, ex->tdef)) {
+                    e->coerce_from = t;
+                    e->type = ex;
+                    t = ex;
+                } else if (ex->kind == TypeKind::Dyn && t->kind == TypeKind::Dyn) {
+                    fail(e->loc, "cannot coerce trait object '" + typeToString(t) + "' to '" +
+                                     typeToString(ex) + "'");
+                } else if (ex->kind == TypeKind::Dyn) {
+                    fail(e->loc, "type '" + typeToString(t) + "' does not implement trait '" +
+                                     (ex->tdef ? ex->tdef->name : std::string("?")) +
+                                     "'; cannot coerce to '" + typeToString(ex) + "'");
+                } else {
+                    fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
+                                     typeToString(t));
+                }
             }
         }
     }
@@ -2216,6 +2329,11 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
             }
             fail(e->loc, "type alias '" + prefix + "' does not name a struct or enum");
         }
+        if (res_.traits.count(prefix)) {
+            fail(e->loc, "trait '" + prefix +
+                             "' has no associated functions: trait methods take self and are "
+                             "called on a 'dyn " + prefix + "' value");
+        }
         fail(e->loc, "unknown name '" + name + "'");
     }
     fail(e->loc, "unknown identifier '" + name + "'");
@@ -2254,7 +2372,9 @@ TypePtr Sema::checkEnumConstructor(const ExprPtr& e, EnumDecl* edef,
     TypePtr enumType = makeEnumType(edef, freshArgs);
     if (expected) {
         TypePtr ex = pruneType(expected);
-        if (!unify(ex, enumType)) {
+        // A `dyn Trait` expectation is handled by the outer checkExpr after
+        // the enum's type arguments have been inferred from its payload.
+        if (ex->kind != TypeKind::Dyn && !unify(ex, enumType)) {
             fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
                              typeToString(enumType));
         }
@@ -3233,7 +3353,8 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                 }
                 if (!anyNever && expected) {
                     TypePtr ex = pruneType(expected);
-                    if (instRet->kind != TypeKind::Never && !unify(ex, instRet)) {
+                    if (instRet->kind != TypeKind::Never && !unify(ex, instRet) &&
+                        ex->kind != TypeKind::Dyn) {
                         fail(e->loc, "type mismatch: expected " + typeToString(ex) +
                                          ", found " + typeToString(instRet));
                     }
@@ -3332,6 +3453,12 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                         return checkStaticMethodCall(e, prefix, suffix, expected);
                     }
                     fail(e->loc, "type alias '" + prefix + "' does not name a struct or enum");
+                }
+                if (res_.traits.count(prefix)) {
+                    fail(e->loc, "trait '" + prefix +
+                                     "' has no associated functions: trait methods take self "
+                                     "and are called on a 'dyn " + prefix + "' value (not '" +
+                                     name + "')");
                 }
                 fail(e->loc, "unknown type or function '" + prefix + "' in '" + name + "'");
             }
@@ -3458,7 +3585,8 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
     }
     if (!anyNever && expected) {
         TypePtr ex = pruneType(expected);
-        if (instRet->kind != TypeKind::Never && !unify(ex, instRet)) {
+        if (instRet->kind != TypeKind::Never && !unify(ex, instRet) &&
+            ex->kind != TypeKind::Dyn) {
             fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
                              typeToString(instRet));
         }
@@ -3529,6 +3657,48 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         return checkBuiltinMethod(e, rt, name, expected);
     }
 
+    // Trait object receivers: dynamic dispatch through the trait's methods.
+    // `Self` in the trait signature stands for `dyn Trait` (object safety has
+    // already rejected methods whose non-receiver types mention Self).
+    if (rt->kind == TypeKind::Dyn) {
+        TraitDecl* tr = rt->tdef;
+        if (!tr) fail(e->loc, "internal error: trait object without a trait");
+        FnDecl* found = nullptr;
+        for (auto& mp : tr->methods) {
+            if (mp->name == name) { found = mp.get(); break; }
+        }
+        if (!found) {
+            fail(e->loc, "no method '" + name + "' on trait object '" + typeToString(rt) +
+                             "' (only methods declared by trait '" + tr->name +
+                             "' can be called dynamically)");
+        }
+        std::unordered_map<long long, TypePtr> subst;
+        subst[typeParamKey(tr->owner_id, 0)] = rt;
+        size_t n = found->resolved_params.size();
+        if (e->args.size() + 1 != n) {
+            fail(e->loc, "method '" + name + "' expects " + std::to_string(n - 1) +
+                             " argument(s), got " + std::to_string(e->args.size()));
+        }
+        bool anyNever = false;
+        for (size_t i = 0; i < e->args.size(); ++i) {
+            TypePtr expectedArg =
+                pruneType(substituteType(found->resolved_params[i + 1], subst));
+            TypePtr at = pruneType(checkExpr(e->args[i], expectedArg));
+            if (at->kind == TypeKind::Never) anyNever = true;
+        }
+        TypePtr retT = pruneType(substituteType(found->resolved_ret, subst));
+        if (!anyNever && expected && retT->kind != TypeKind::Never) {
+            TypePtr ex = pruneType(expected);
+            if (!unify(ex, retT) && ex->kind != TypeKind::Dyn) {
+                fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
+                                 typeToString(retT));
+            }
+        }
+        e->method_kind = MethodKind::Trait;
+        e->method_trait = tr->name;
+        return anyNever ? makePrimType(TypeKind::Never) : retT;
+    }
+
     if (rt->kind == TypeKind::Struct ||
         (rt->kind == TypeKind::Enum && rt->edef && !rt->edef->builtin)) {
         std::vector<ImplInfo*> impls;
@@ -3568,7 +3738,7 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             if (!anyNever) {
                 if (expected && retT->kind != TypeKind::Never) {
                     TypePtr ex = pruneType(expected);
-                    if (!unify(ex, retT)) {
+                    if (!unify(ex, retT) && ex->kind != TypeKind::Dyn) {
                         fail(e->loc, "type mismatch: expected " + typeToString(ex) +
                                          ", found " + typeToString(retT));
                     }
@@ -3644,7 +3814,7 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             TypePtr retT = pruneType(substituteType(m.ret_type, binds));
             if (!anyNever && expected && retT->kind != TypeKind::Never) {
                 TypePtr ex = pruneType(expected);
-                if (!unify(ex, retT)) {
+                if (!unify(ex, retT) && ex->kind != TypeKind::Dyn) {
                     fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
                                      typeToString(retT));
                 }
@@ -3723,7 +3893,7 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         TypePtr retT = pruneType(substituteType(foundMethod->resolved_ret, subst));
         if (!anyNever && expected && retT->kind != TypeKind::Never) {
             TypePtr ex = pruneType(expected);
-            if (!unify(ex, retT)) {
+            if (!unify(ex, retT) && ex->kind != TypeKind::Dyn) {
                 fail(e->loc, "type mismatch: expected " + typeToString(ex) + ", found " +
                                  typeToString(retT));
             }

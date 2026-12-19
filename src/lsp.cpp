@@ -288,6 +288,11 @@ struct HoverCtx {
     std::map<long long, std::string> exprTypes;
     std::map<long long, std::string> declHover;
     std::unordered_map<std::string, std::vector<SourceLoc>> declDefs;
+    // Dynamic-dispatch method calls on `dyn Trait`: hover text and the trait
+    // method declaration targeted by go-to-definition, keyed by the method
+    // name token (the dot's position + 1).
+    std::map<long long, SourceLoc> callDefs;
+    const Program* prog = nullptr;
     const std::string* text = nullptr;
 };
 
@@ -393,6 +398,29 @@ void addExprTypes(const ExprPtr& e, HoverCtx& ctx) {
         if (e->kind == Expr::Kind::Ident && !e->str_value.empty()) ts = e->str_value + ": " + ts;
         ctx.exprTypes[keyOf(e->loc.line, e->loc.col)] = ts;
     }
+    if (e->kind == Expr::Kind::MethodCall && e->method_kind == MethodKind::Trait &&
+        ctx.prog && e->a && e->a->type) {
+        TypePtr rt = pruneType(e->a->type);
+        if (rt && rt->kind == TypeKind::Dyn) {
+            // Hover on the method name after `dynValue.method(` shows the
+            // trait method signature; go-to-definition targets the trait's
+            // declaration (the statically known dispatch target).
+            for (auto& tp : ctx.prog->traits) {
+                if (tp->name != e->method_trait) continue;
+                for (auto& mp : tp->methods) {
+                    if (mp->name != e->op) continue;
+                    std::string text = ctx.text ? *ctx.text : "";
+                    SourceLoc ml = findNameLoc(mp->loc, mp->name, text);
+                    long long key = keyOf(e->loc.line, e->loc.col + 1);
+                    if (!ctx.declHover.count(key)) {
+                        ctx.declHover[key] = "trait " + tp->name + ": " + fnSignature(mp.get());
+                    }
+                    if (!ctx.callDefs.count(key)) ctx.callDefs[key] = ml;
+                }
+                break;
+            }
+        }
+    }
     addExprTypes(e->a, ctx);
     addExprTypes(e->b, ctx);
     addExprTypes(e->c, ctx);
@@ -416,6 +444,7 @@ void addExprTypes(const ExprPtr& e, HoverCtx& ctx) {
 void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) {
     ctx.text = &text;
     const Program& prog = a.prog;
+    ctx.prog = &prog;
     for (auto& fp : prog.functions) {
         const FnDecl* fn = fp.get();
         SourceLoc nameLoc = findNameLoc(fn->loc, fn->name, text);
@@ -705,6 +734,9 @@ Json handleHover(const Json& params, std::map<std::string, std::string>& docs) {
         }
     }
     if (value.empty() && hit.kind == TokKind::Ident) value = builtinHover(hit.text);
+    if (value.empty() && hit.kind == TokKind::Ident && hit.text == "dyn") {
+        value = "dyn Trait — trait object (vtable-based dynamic dispatch)";
+    }
     if (value.empty()) return jnull();
     return jobj({{"contents", jobj({{"kind", jstr("markdown")},
                                     {"value", jstr("```hydrogen\n" + value + "\n```")}})},
@@ -725,6 +757,13 @@ Json handleDefinition(const Json& params, std::map<std::string, std::string>& do
     auto a = analyzeDocument(path, text);
     HoverCtx ctx;
     collectHoverCtx(*a, text, ctx);
+    auto cit = ctx.callDefs.find(keyOf(hit.line, hit.col));
+    if (cit != ctx.callDefs.end()) {
+        const SourceLoc& l = cit->second;
+        int endCol = l.col - 1 + static_cast<int>(hit.text.size());
+        return jobj({{"uri", jstr(pathToUri(l.file))},
+                     {"range", makeRange(l.line - 1, l.col - 1, endCol)}});
+    }
     auto it = ctx.declDefs.find(hit.text);
     if (it == ctx.declDefs.end() || it->second.empty()) return jnull();
     // Prefer the nearest preceding declaration in the same file.
