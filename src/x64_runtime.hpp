@@ -41,6 +41,10 @@ struct X64RuntimeData {
     std::string msgFmtTooMany;     // "too many arguments for format string"
     std::string msgFmtUnmatchedOpen;   // "invalid format string: unmatched '{'"
     std::string msgFmtUnmatchedClose;  // "invalid format string: unmatched '}'"
+    std::string invalidFloatPrefix;    // "invalid Float string: \""
+    std::string msgInsertOob;          // "insert index out of bounds"
+    std::string msgRemoveOob;          // "remove index out of bounds"
+    std::string msgRepeat;             // "repeat count must be non-negative"
 };
 
 // Emit the runtime helpers and their static data/globals. Emits labels:
@@ -62,6 +66,19 @@ struct X64RuntimeData {
 //   h_rt_str_contains / h_rt_str_starts_with / h_rt_str_ends_with
 //       (RDI=String, RSI=String -> 0/1)
 // `_start` stores argc/argv in the globals h_argc/h_argv before aligning RSP.
+//
+// Phase 3b additions:
+//   h_rt_float_to_str(RDI=double bits) -> new String (glibc %.15g, shortest
+//       exact decimal with 15 significant digits; sign preserved for
+//       zero/inf/nan)
+//   h_rt_fmod(RDI=a bits, RSI=b bits) -> result bits (IEEE fmod, exact)
+//   h_rt_str_split / h_rt_str_chars / h_rt_str_replace / h_rt_str_repeat
+//   h_rt_str_parse_int_opt(RDI=String) -> Option<Int> (tag/payload heap)
+//   h_rt_str_parse_float(RDI=String) -> Option<Float>
+//   h_rt_option_some(RDI=payload) / h_rt_option_none() -> Option pointer
+//   h_rt_arr_sort(RDI=arr, RSI=cmp_fn) -> sorts 8-byte slots in place
+//   h_rt_sin / h_rt_cos / h_rt_tan / h_rt_log / h_rt_exp / h_rt_pow
+//       (RDI=double bits -> RAX=double bits)
 //
 // Value aggregates (Struct/Enum/Array of aggregates) additionally use
 // per-concrete-type clone/equality helpers emitted by x64_codegen (labels
