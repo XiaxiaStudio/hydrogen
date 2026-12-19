@@ -1,0 +1,42 @@
+some:42 none
+a=8
+b=99
+arg=15
+ok 5
+err boom
+rect 3x4
+not circle
+wrap-a 3
+wrap-b 4
+wrap-c
+empty
+ten
+minus-five
+true
+affirmative
+classify 0 -> zero
+classify 1 -> small
+classify 2 -> small
+classify 11 -> other
+classify -1 -> minus-one
+classify 200 -> big
+small-payload
+small-payload
+payload 3
+no payload
+irrefutable 42
+wildcard
+shadowed 99
+outer 1
+bound 3
+arr=[1, 2, 3] taken=[1, 2, 3, 4]
+nested 8
+field 12
+early 20 5 0
+try Some(40) Some(-1) Some(10)
+hits=2
+eval 6
+once=7
+eval 7
+once body 7
+mixed 1 10 2

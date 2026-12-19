@@ -122,6 +122,10 @@ struct MatchArm {
     ExprPtr guard;
     ExprPtr body;
     SourceLoc loc;
+    // True for the implicit wildcard arm that `if let` / `while let` lower to
+    // (the `_ => else` / `_ => break` arm). Sema skips unreachable-arm
+    // diagnostics for it: an irrefutable user pattern legitimately shadows it.
+    bool synthetic = false;
 };
 
 struct Expr {
@@ -151,6 +155,13 @@ struct Expr {
 
     Kind kind = Kind::IntLit;
     SourceLoc loc;
+
+    // Parser desugaring origin for Match nodes: `if let` lowers to
+    // `match scrutinee { pat => then, _ => else }` and `while let` lowers to
+    // `loop { match scrutinee { pat => body, _ => break } }`. Sema uses this
+    // only to mirror `if`/`while` typing and diagnostics; codegen ignores it.
+    enum class MatchSugar { None, IfLet, IfLetNoElse, WhileLet };
+    MatchSugar match_sugar = MatchSugar::None;
 
     int64_t int_value = 0;
     double float_value = 0.0;

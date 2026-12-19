@@ -51,8 +51,8 @@ let y = a
 ```
 
 - `return` 后的表达式必须在同一行；`return` 单独一行表示返回 `Unit`。
-- `if`/`match`/块表达式作为语句时可以省略分号。
-- `if`/`while`/`for`/`match` 的条件或 scrutinee 顶层不允许直接写结构体字面量（避免与块 `{` 歧义）；需要时用括号包起来，例如 `if p == (Point { x: 1, y: 2 }) { ... }`。
+- `if`/`if let`/`match`/`while let`/块表达式作为语句时可以省略分号。
+- `if`/`if let`/`while`/`while let`/`for`/`match` 的条件或 scrutinee 顶层不允许直接写结构体字面量（避免与块 `{` 歧义）；需要时用括号包起来，例如 `if p == (Point { x: 1, y: 2 }) { ... }`。
 
 ---
 
@@ -288,15 +288,27 @@ extern "C" fn sin(x: Float) -> Float;
   - 否则为 `Unit`。
 - 块中可以使用 `return`、`break`、`continue`、`?`。
 
-### 5.2 `if`
+### 5.2 `if` 与 `if let`
 
 - `if cond { ... }` 或 `if cond { ... } else { ... }` 或 `else if ...`。
 - `if` 是表达式；没有 `else` 时类型为 `Unit`，有 `else` 时分支类型必须兼容。
 - 条件必须是 `Bool`。
+- `if let pattern = expr { ... } [else { ... }]`：先求值 `expr`（scrutinee）一次，若匹配 `pattern`，在 then 块内绑定模式变量并求值 then 块；否则求值 `else` 分支（没有 `else` 时为空操作，结果为 `Unit`）。
+  - `pattern` 的语法与 `match` 完全相同（见 5.4）：通配符 `_`、绑定、Int/Bool/String 字面量、`Enum::Variant(...)` 嵌套模式、or-pattern（or-pattern 内仍不允许变量绑定）；`if let` 不支持守卫（`pattern if guard` 会报 `match guards are not supported in 'if let'`，需要守卫时请用 `match`）。
+  - 模式类型兼容性/诊断与 `match` 相同；由于隐式存在 `_ => else` 通配分支，**不要求**模式穷尽，也不报告非穷尽错误。若用户模式本身不可反驳（如 `x`、`_`），隐式通配分支只是永远不可达，不报 unreachable 错误。
+  - 模式绑定为只读变量（与 `match` 相同），仅在 then 块（及其嵌套闭包）内可见；`else` 分支不能引用这些绑定。绑定遵循值语义：聚合类型在逃逸出 then 块（赋值、返回、闭包捕获等）时按值克隆。
+  - `if let` 是表达式，可用在任意表达式位置（`let x = if let ... { ... } else { ... }`、函数参数等）。带 `else` 时两个分支类型必须兼容（与 `if` 相同）；不带 `else` 时是 `Unit`，then 块也必须为 `Unit`/`Never`（与无 else 的 `if` 相同，因此 `let x: Int = if let Option::Some(v) = o { v }` 报 `expected Unit, found Int`）。
+  - 支持 `else if let ...` 与 `else if ...` 链：`else` 后可直接跟另一个 `if let`/`if`，按顺序尝试，直到 `else { ... }`。
+  - 等价脱糖：`if let p = e { a } else { b }` ≡ `match e { p => a, _ => b }`（无 `else` 时 `_ => {}`）；因此求值顺序、绑定作用域、类型检查、`break`/`continue`/`return`/`?` 语义与 `match` 一致。诊断位置指向 `if let`/模式等原始源码位置。
 
-### 5.3 `while`、`for`、`loop`
+### 5.3 `while`、`while let`、`for`、`loop`
 
 - `while cond { ... }`：条件 `Bool`。
+- `while let pattern = expr { ... }`：每次迭代先求值 `expr`（scrutinee）一次；若匹配 `pattern`，在本次迭代体内绑定模式变量并执行循环体，然后进入下一次迭代；若不匹配则退出循环。循环体必须以 `Unit`（或 `Never`）为类型（与 `while` 相同）。
+  - 模式语法、类型兼容性/诊断、只读绑定、or-pattern 限制与 `match`/`if let` 相同；不支持守卫（报 `match guards are not supported in 'while let'`）。
+  - scrutinee 每轮重新求值一次（在循环体之前），因此可用 `var o: Option<T> = ...; while let Option::Some(x) = o { ...; o = next }` 之类的写法，或调用每轮返回 `Option`/`Result`/枚举的函数。
+  - 循环体内的 `break`/`continue`/`return`/`?` 正常工作：`break` 退出整个 `while let` 循环，`continue` 跳到下一次迭代（重新求值 scrutinee），`return`/`?` 返回到外层函数；嵌套的 `while let`/`for` 互不影响。循环体内可以遮蔽外层同名变量。
+  - 等价脱糖：`while let p = e { body }` ≡ `loop { match e { p => body, _ => break } }`。
 - `for i in a..b { ... }`：`Int`，不含 `b`；`a..=b` 含 `b`。
 - `for x in array { ... }`：遍历 `Array<T>` 元素。
 - `for c in string { ... }`：遍历字符串的每个字节，元素是单字节 `String`。
@@ -321,6 +333,7 @@ match value {
   - 整数字面量（可带负号）、布尔字面量、字符串字面量；
   - `Enum::Variant` 或 `Enum::Variant(p1, p2, ...)`，可嵌套；
   - or-pattern：`p1 | p2 | ...`，可用于分支顶层（`0 | 1 => ...`）和枚举参数内部（`Option::Some(0 | 1)`、`Pair::P(0 | 1, 2 | 3)`）；备选按从左到右尝试，第一个匹配的备选生效。
+  - 同一套模式语法也用于 `if let` 与 `while let`（见 5.2、5.3）；它们没有 guard，且隐式带一个 `_` 通配分支（`else`/`break`）。
 - 枚举变体模式必须写全 `Enum::Variant`。
 - or-pattern 的备选目前不允许包含变量绑定（`_` 通配符和字面量可以）；否则报错 `or-pattern bindings are not supported yet; use separate arms or a guard`。需要绑定变量时请拆成多个分支或使用守卫。不支持前导 `|` 或模式分组括号；备选本身只能是模式原子（字面量、通配符或枚举模式；绑定被本规则禁止）。
 - 守卫：`pattern if guard => body`，`guard` 必须是 `Bool`（或 `Never`）类型的表达式（否则类型错误）。
@@ -565,7 +578,7 @@ match value {
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、独立 x86-64 编码器/ELF 生成器（未接入 H 代码生成）。仍需后续版本：
 
 - 类型系统/语言：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、递归值类型/Box、迭代器协议；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。

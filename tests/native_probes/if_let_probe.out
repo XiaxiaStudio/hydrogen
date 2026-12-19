@@ -1,0 +1,18 @@
+some 42
+none
+expr 43 7
+ok 3
+err bad
+rect 3 4
+circle 5
+nested rect 42
+0 -> zero
+2 -> small
+11 -> other
+-1 -> minus-one
+affirmative
+bool true
+area 30
+shadow 42
+outer 1
+arr=[1, 2] copy=[1, 2, 3]

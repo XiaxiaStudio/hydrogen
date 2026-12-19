@@ -1,0 +1,14 @@
+drain=10
+drain_none=0
+cont seen=3 acc=1 cur=None
+brk seen=2 acc=5 cur=Some(4)
+total=6 r=Err(done)
+steps=5 n=0
+k=3
+nested=3
+take 2
+iter 1 2
+take 1
+iter 2 1
+take 0
+evals=2

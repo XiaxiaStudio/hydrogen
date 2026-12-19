@@ -2686,9 +2686,23 @@ void Sema::checkPattern(const PatternPtr& p, const TypePtr& scrutinee,
 }
 
 TypePtr Sema::checkMatch(const ExprPtr& e, const TypePtr& expected) {
+    // `if let` / `while let` are parsed as Match nodes (see parser.cpp). Their
+    // typing mirrors `if` / `while`: without an else branch the then-block
+    // must be Unit (or Never) and the whole expression is Unit, just like
+    // `if cond { ... }`; a `while let` body is checked against Unit like a
+    // `while` body. The implicit wildcard arm is synthetic and never reported
+    // as unreachable.
+    const bool unitArms = e->match_sugar == Expr::MatchSugar::IfLetNoElse ||
+                          e->match_sugar == Expr::MatchSugar::WhileLet;
+    TypePtr armExpected = unitArms ? makePrimType(TypeKind::Unit) : expected;
+    const char* subject = e->match_sugar == Expr::MatchSugar::WhileLet ? "while let scrutinee"
+                        : e->match_sugar == Expr::MatchSugar::IfLet ||
+                                  e->match_sugar == Expr::MatchSugar::IfLetNoElse
+                              ? "if let scrutinee"
+                              : "match value";
     TypePtr st = pruneType(checkExpr(e->a));
     if (st->kind == TypeKind::Never) {
-        fail(e->loc, "match value cannot have type Never");
+        fail(e->loc, std::string(subject) + " cannot have type Never");
     }
     if (st->kind == TypeKind::TypeVar) {
         fail(e->loc, "cannot match on a value with an unknown type");
@@ -2701,7 +2715,9 @@ TypePtr Sema::checkMatch(const ExprPtr& e, const TypePtr& expected) {
 
     for (size_t ai = 0; ai < e->arms.size(); ++ai) {
         MatchArm& arm = e->arms[ai];
-        if (catchAll) fail(arm.loc, "unreachable match arm after a catch-all pattern");
+        if (catchAll && !arm.synthetic) {
+            fail(arm.loc, "unreachable match arm after a catch-all pattern");
+        }
 
         pushScope();
         std::unordered_set<std::string> bindingNames;
@@ -2720,7 +2736,7 @@ TypePtr Sema::checkMatch(const ExprPtr& e, const TypePtr& expected) {
             catchAll = true;
         }
 
-        TypePtr bodyType = checkExpr(arm.body, expected);
+        TypePtr bodyType = checkExpr(arm.body, armExpected);
         popScope();
         if (!haveResult) {
             result = pruneType(bodyType);
@@ -2744,6 +2760,7 @@ TypePtr Sema::checkMatch(const ExprPtr& e, const TypePtr& expected) {
         fail(e->loc, "non-exhaustive match; add a wildcard '_' arm or cover every case");
     }
 
+    if (unitArms) return makePrimType(TypeKind::Unit);
     return result ? result : makePrimType(TypeKind::Unit);
 }
 

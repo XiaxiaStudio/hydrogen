@@ -91,11 +91,13 @@ private:
     ExprPtr parsePostfix();
     ExprPtr parsePrimary();
     ExprPtr parseIfExpr();
+    ExprPtr parseIfLetExpr(const Token& kw);
     ExprPtr parseMatchExpr();
     ExprPtr parseLambda();
     std::vector<ExprPtr> parseArgList();
     PatternPtr parsePattern();
     PatternPtr parsePatternAtom();
+    StmtPtr parseWhileLetStmt(const Token& kw);
 
     static bool isBlockLike(const ExprPtr& e);
     static bool isAssignOp(TokKind kind);

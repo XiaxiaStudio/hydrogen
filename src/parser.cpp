@@ -81,6 +81,23 @@ static TypeExprPtr newTypeExpr(const SourceLoc& loc) {
     return t;
 }
 
+// Synthetic `_` pattern used by the `if let` / `while let` desugaring.
+static PatternPtr newWildcardPattern(const SourceLoc& loc) {
+    auto p = std::make_shared<Pattern>();
+    p->kind = Pattern::Kind::Wildcard;
+    p->loc = loc;
+    return p;
+}
+
+// Block expression wrapper (`{ ... }`) around an already-parsed block.
+static ExprPtr newBlockExpr(const BlockPtr& block, const SourceLoc& loc) {
+    auto e = std::make_shared<Expr>();
+    e->kind = Expr::Kind::Block;
+    e->loc = loc;
+    e->block = block;
+    return e;
+}
+
 bool Parser::consumeTypeGt() {
     if (check(TokKind::Gt)) {
         advance();
@@ -542,10 +559,66 @@ StmtPtr Parser::parseContinueStmt() {
 
 StmtPtr Parser::parseWhileStmt() {
     const Token& kw = advance();
+    if (check(TokKind::KwLet)) return parseWhileLetStmt(kw);
     auto s = newStmt(Stmt::Kind::While, kw.loc);
     s->expr = parseExprNoStruct();
     s->block = parseBlock();
     return s;
+}
+
+// `while let pattern = expr { body }` desugars to
+//
+//     loop {
+//         match expr {
+//             pattern => body,
+//             _ => break,
+//         }
+//     }
+//
+// so the scrutinee is evaluated once per iteration, `break` in the body exits
+// the loop, `continue` re-evaluates the scrutinee, and `return` unwinds to the
+// enclosing function. The synthetic wildcard arm is marked `synthetic` so
+// sema does not report it as unreachable when the user pattern is irrefutable.
+StmtPtr Parser::parseWhileLetStmt(const Token& kw) {
+    advance();  // 'let'
+    PatternPtr pat = parsePattern();
+    if (check(TokKind::KwIf)) {
+        errorHere("match guards are not supported in 'while let'; use a loop and match instead");
+    }
+    expect(TokKind::Eq, "'=' after 'while let' pattern");
+    ExprPtr scrutinee = parseExprNoStruct();
+    if (check(TokKind::KwIf)) {
+        errorHere("match guards are not supported in 'while let'; use a loop and match instead");
+    }
+    BlockPtr body = parseBlock();
+
+    auto m = newExpr(Expr::Kind::Match, kw.loc);
+    m->a = scrutinee;
+    m->match_sugar = Expr::MatchSugar::WhileLet;
+    MatchArm bodyArm;
+    bodyArm.loc = pat->loc;
+    bodyArm.pattern = pat;
+    bodyArm.body = newBlockExpr(body, body->loc);
+    m->arms.push_back(std::move(bodyArm));
+
+    auto exitBlock = std::make_shared<Block>();
+    exitBlock->loc = kw.loc;
+    exitBlock->stmts.push_back(newStmt(Stmt::Kind::Break, kw.loc));
+    MatchArm exitArm;
+    exitArm.loc = kw.loc;
+    exitArm.synthetic = true;
+    exitArm.pattern = newWildcardPattern(kw.loc);
+    exitArm.body = newBlockExpr(exitBlock, kw.loc);
+    m->arms.push_back(std::move(exitArm));
+
+    auto loop = newStmt(Stmt::Kind::Loop, kw.loc);
+    auto loopBlock = std::make_shared<Block>();
+    loopBlock->loc = kw.loc;
+    auto matchStmt = newStmt(Stmt::Kind::Expr, kw.loc);
+    matchStmt->expr = m;
+    loopBlock->stmts.push_back(matchStmt);
+    loop->block = loopBlock;
+    return loop;
 }
 
 StmtPtr Parser::parseForStmt() {
@@ -984,6 +1057,7 @@ ExprPtr Parser::parsePrimary() {
 ExprPtr Parser::parseIfExpr() {
     NestGuard ng(*this);
     const Token& kw = expect(TokKind::KwIf);
+    if (check(TokKind::KwLet)) return parseIfLetExpr(kw);
     auto e = newExpr(Expr::Kind::If, kw.loc);
     e->a = parseExprNoStruct();
     e->block = parseBlock();
@@ -998,6 +1072,64 @@ ExprPtr Parser::parseIfExpr() {
         }
     }
     return e;
+}
+
+// `if let pattern = expr { then } [else { else }]` (with `else if` /
+// `else if let` chains allowed) desugars to
+//
+//     match expr {
+//         pattern => then,
+//         _ => else,        // or an empty block (Unit) when there is no else
+//     }
+//
+// Bindings live in the pattern arm only, so the else branch cannot see them;
+// the scrutinee is evaluated exactly once; the pattern grammar, type checks,
+// exhaustiveness, guards rejection and diagnostics are those of `match`.
+ExprPtr Parser::parseIfLetExpr(const Token& kw) {
+    advance();  // 'let'
+    PatternPtr pat = parsePattern();
+    if (check(TokKind::KwIf)) {
+        errorHere("match guards are not supported in 'if let'; use a match expression instead");
+    }
+    expect(TokKind::Eq, "'=' after 'if let' pattern");
+    ExprPtr scrutinee = parseExprNoStruct();
+    if (check(TokKind::KwIf)) {
+        errorHere("match guards are not supported in 'if let'; use a match expression instead");
+    }
+    BlockPtr thenBlock = parseBlock();
+
+    auto m = newExpr(Expr::Kind::Match, kw.loc);
+    m->a = scrutinee;
+    MatchArm thenArm;
+    thenArm.loc = pat->loc;
+    thenArm.pattern = pat;
+    thenArm.body = newBlockExpr(thenBlock, thenBlock->loc);
+    m->arms.push_back(std::move(thenArm));
+
+    ExprPtr elseBody;
+    if (match(TokKind::KwElse)) {
+        m->match_sugar = Expr::MatchSugar::IfLet;
+        if (check(TokKind::KwIf)) {
+            elseBody = parseIfExpr();
+        } else {
+            const Token& brace = peek();
+            auto b = newExpr(Expr::Kind::Block, brace.loc);
+            b->block = parseBlock();
+            elseBody = b;
+        }
+    } else {
+        m->match_sugar = Expr::MatchSugar::IfLetNoElse;
+        auto empty = std::make_shared<Block>();
+        empty->loc = kw.loc;
+        elseBody = newBlockExpr(empty, kw.loc);
+    }
+    MatchArm elseArm;
+    elseArm.loc = kw.loc;
+    elseArm.synthetic = true;
+    elseArm.pattern = newWildcardPattern(kw.loc);
+    elseArm.body = elseBody;
+    m->arms.push_back(std::move(elseArm));
+    return m;
 }
 
 ExprPtr Parser::parseMatchExpr() {

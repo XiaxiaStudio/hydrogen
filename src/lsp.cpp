@@ -331,6 +331,18 @@ std::string fnSignature(const FnDecl* fn) {
 void addExprTypes(const ExprPtr& e, HoverCtx& ctx);
 void addBlockHover(const BlockPtr& b, HoverCtx& ctx, const std::string& text);
 
+// Record hover / definition entries for pattern bindings (`if let`, `while let`,
+// `match` arms — the former two desugar to Match, so all share this path).
+void addPatternHover(const PatternPtr& p, HoverCtx& ctx) {
+    if (!p) return;
+    if (p->kind == Pattern::Kind::Binding) {
+        std::string ts = p->type ? typeToString(p->type) : "?";
+        ctx.declHover[keyOf(p->loc.line, p->loc.col)] = p->name + ": " + ts;
+        ctx.declDefs[p->name].push_back(p->loc);
+    }
+    for (auto& a : p->args) addPatternHover(a, ctx);
+}
+
 void addBlockHover(const BlockPtr& b, HoverCtx& ctx, const std::string& text) {
     if (!b) return;
     for (auto& s : b->stmts) {
@@ -391,6 +403,7 @@ void addExprTypes(const ExprPtr& e, HoverCtx& ctx) {
     }
     for (auto& f : e->fields) addExprTypes(f.second, ctx);
     for (auto& arm : e->arms) {
+        addPatternHover(arm.pattern, ctx);
         addExprTypes(arm.guard, ctx);
         addExprTypes(arm.body, ctx);
     }
