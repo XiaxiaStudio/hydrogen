@@ -181,7 +181,8 @@ private:
     TypePtr checkIf(const ExprPtr& e, const TypePtr& expected);
     TypePtr checkMatch(const ExprPtr& e, const TypePtr& expected);
     bool patternsCover(const std::vector<TypePtr>& types,
-                       const std::vector<std::vector<PatternPtr>>& rows) const;
+                       const std::vector<std::vector<PatternPtr>>& rows,
+                       const SourceLoc& loc, int& budget) const;
     TypePtr checkLambda(const ExprPtr& e, const TypePtr& expected);
     TypePtr checkCall(const ExprPtr& e, const TypePtr& expected);
     TypePtr checkMethodCall(const ExprPtr& e, const TypePtr& expected);

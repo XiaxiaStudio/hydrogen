@@ -69,7 +69,7 @@ struct LambdaParam {
 // ---------------------------------------------------------------------------
 
 struct Pattern {
-    enum class Kind { Wildcard, Binding, IntLit, BoolLit, StringLit, EnumVariant };
+    enum class Kind { Wildcard, Binding, IntLit, BoolLit, StringLit, EnumVariant, Or };
     Kind kind = Kind::Wildcard;
     SourceLoc loc;
 
@@ -80,6 +80,8 @@ struct Pattern {
 
     // Enum variant pattern: path is "Enum::Variant" (or "Variant").
     std::string path;
+    // Enum variant arguments, or alternatives for an `Or` pattern
+    // (`pattern | pattern`). Or-pattern arguments are never bindings.
     std::vector<PatternPtr> args;
     bool has_parens = false;
 
@@ -115,6 +117,9 @@ enum class MethodKind {
 
 struct MatchArm {
     PatternPtr pattern;
+    // Optional guard (`pattern if guard => body`), evaluated only after the
+    // pattern matches. Must have type Bool (or Never).
+    ExprPtr guard;
     ExprPtr body;
     SourceLoc loc;
 };

@@ -1010,7 +1010,14 @@ ExprPtr Parser::parseMatchExpr() {
         MatchArm arm;
         arm.loc = peek().loc;
         arm.pattern = parsePattern();
-        expect(TokKind::FatArrow, "'=>' after pattern");
+        if (match(TokKind::KwIf)) {
+            int savedNesting = expr_nesting_;
+            expr_nesting_ = 0;
+            arm.guard = parseExprAllowStruct();
+            expr_nesting_ = savedNesting;
+        }
+        expect(TokKind::FatArrow,
+               arm.guard ? "'=>' after match guard" : "'=>' after pattern");
         int savedNesting = expr_nesting_;
         expr_nesting_ = 0;
         arm.body = parseExprAllowStruct();
@@ -1063,6 +1070,19 @@ ExprPtr Parser::parseLambda() {
 
 PatternPtr Parser::parsePattern() {
     NestGuard ng(*this);
+    PatternPtr first = parsePatternAtom();
+    if (!check(TokKind::Pipe)) return first;
+    auto p = std::make_shared<Pattern>();
+    p->kind = Pattern::Kind::Or;
+    p->loc = first->loc;
+    p->args.push_back(first);
+    while (match(TokKind::Pipe)) {
+        p->args.push_back(parsePatternAtom());
+    }
+    return p;
+}
+
+PatternPtr Parser::parsePatternAtom() {
     const Token& tok = peek();
     auto p = std::make_shared<Pattern>();
     p->loc = tok.loc;

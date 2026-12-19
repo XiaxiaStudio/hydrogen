@@ -309,6 +309,8 @@ extern "C" fn sin(x: Float) -> Float;
 ```hydrogen
 match value {
     pattern => expr,
+    pattern if guard => expr,
+    pattern if guard => { ... },
     pattern => { ... },
 }
 ```
@@ -317,11 +319,17 @@ match value {
   - `_`：通配符；
   - `name`：绑定整个值；
   - 整数字面量（可带负号）、布尔字面量、字符串字面量；
-  - `Enum::Variant` 或 `Enum::Variant(p1, p2, ...)`，可嵌套。
+  - `Enum::Variant` 或 `Enum::Variant(p1, p2, ...)`，可嵌套；
+  - or-pattern：`p1 | p2 | ...`，可用于分支顶层（`0 | 1 => ...`）和枚举参数内部（`Option::Some(0 | 1)`、`Pair::P(0 | 1, 2 | 3)`）；备选按从左到右尝试，第一个匹配的备选生效。
 - 枚举变体模式必须写全 `Enum::Variant`。
-- 穷尽性由模式矩阵算法检查；通配符/绑定覆盖剩余情况。
-- 通配符/绑定之后的分支不可达，报错。
-- 不支持守卫、or-pattern、范围模式、结构体模式。
+- or-pattern 的备选目前不允许包含变量绑定（`_` 通配符和字面量可以）；否则报错 `or-pattern bindings are not supported yet; use separate arms or a guard`。需要绑定变量时请拆成多个分支或使用守卫。不支持前导 `|` 或模式分组括号；备选本身只能是模式原子（字面量、通配符或枚举模式；绑定被本规则禁止）。
+- 守卫：`pattern if guard => body`，`guard` 必须是 `Bool`（或 `Never`）类型的表达式（否则类型错误）。
+  - 守卫只在 `pattern` 匹配成功后才求值；守卫为 `false` 时继续尝试后面的分支（不执行该分支 body，模式绑定不会泄漏到后续分支）；为 `true` 时才执行 body。守卫表达式可以产生副作用或 panic，且对一次成功的模式匹配只求值一次（or-pattern 的多个备选匹配成功后也只求值一次）。
+  - 该分支模式绑定的变量在守卫和 body 中都可见；绑定只在当前分支作用域内有效，不会遮蔽后续分支或 `match` 之外的变量。
+  - 守卫不影响穷尽性：带守卫的分支不计入穷尽性检查，未带守卫的分支仍必须覆盖所有情况。例如 `match x { _ if true => 1 }` 报 non-exhaustive；`match b { true if c => 1, false => 2 }`（`b: Bool`）也报 non-exhaustive，因为 `true` 分支带守卫。
+- 穷尽性由模式矩阵算法检查；通配符/绑定覆盖剩余情况；or-pattern 展开为多个备选参与检查（例如 Bool 上 `true | false` 穷尽，`Option<Bool>` 上 `Option::Some(true | false)` + `Option::None` 穷尽；嵌套在枚举参数中的 or-pattern 同样参与）。
+- 不可达分支诊断：不带守卫的通配符/绑定（包括由通配符/绑定组成的 or-pattern，如 `_ | 1`）之后的分支不可达，报错；带守卫的通配符分支（`_ if c`）不会使后续分支不可达，因为守卫可能为 `false`。当前不检查重复字面量或重复 or-pattern 备选造成的不可达。
+- 不支持范围模式、结构体模式。
 - `match` 是表达式；分支体是表达式，可以是块。
 
 ### 5.5 lambda

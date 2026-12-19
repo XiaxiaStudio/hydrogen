@@ -1,0 +1,23 @@
+int -2 -> negative
+int 0 -> small
+int 2 -> small
+int 10 -> ten
+int 12 -> eleven-or-twelve
+int 5 -> other
+str 'yes' -> affirmative
+str 'n' -> negative
+str '' -> empty
+str 'maybe' -> unknown
+bool bool bool
+color warm warm cool
+opt zero-or-one some none
+opt-bool 1 2
+result ok err-small err
+outer a-small
+outer payload
+outer payload
+outer empty
+outer empty
+pair hit hit miss q
+guarded-or one-or-two two other
+wildcard-or catch catch

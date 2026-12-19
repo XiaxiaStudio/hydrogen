@@ -95,6 +95,7 @@ private:
     ExprPtr parseLambda();
     std::vector<ExprPtr> parseArgList();
     PatternPtr parsePattern();
+    PatternPtr parsePatternAtom();
 
     static bool isBlockLike(const ExprPtr& e);
     static bool isAssignOp(TokKind kind);

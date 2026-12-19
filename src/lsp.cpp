@@ -390,7 +390,10 @@ void addExprTypes(const ExprPtr& e, HoverCtx& ctx) {
         addExprTypes(pr.second, ctx);
     }
     for (auto& f : e->fields) addExprTypes(f.second, ctx);
-    for (auto& arm : e->arms) addExprTypes(arm.body, ctx);
+    for (auto& arm : e->arms) {
+        addExprTypes(arm.guard, ctx);
+        addExprTypes(arm.body, ctx);
+    }
     addExprTypes(e->lambda_body, ctx);
     if (e->block) {
         addBlockHover(e->block, ctx, ctx.text ? *ctx.text : "");
@@ -943,7 +946,8 @@ struct RenameWalker {
         if (!p) return;
         if (p->kind == Pattern::Kind::Binding) {
             bindName(p->name, p->loc);
-        } else if (p->kind == Pattern::Kind::EnumVariant) {
+        } else if (p->kind == Pattern::Kind::EnumVariant ||
+                   p->kind == Pattern::Kind::Or) {
             for (auto& a : p->args) walkPattern(a);
         }
     }
@@ -1051,6 +1055,7 @@ struct RenameWalker {
                 for (auto& arm : e->arms) {
                     pushScope();
                     walkPattern(arm.pattern);
+                    if (arm.guard) walkExpr(arm.guard);
                     walkExpr(arm.body);
                     popScope();
                 }

@@ -12,3 +12,10 @@ fn main(){
   }
   println("x={} y={} total={}",x,y,total)
 }
+fn classify(n:Int)->String{
+match n{
+0|1=>"small",
+v if v<0=>"neg",
+_=>"other",
+}
+}
