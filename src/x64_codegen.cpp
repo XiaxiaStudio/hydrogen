@@ -128,6 +128,24 @@ Cond condForComparison(const std::string& op) {
     return GE;
 }
 
+// Access width in bytes of an `Atomic*` cell. All atomic cells are the same
+// 8-byte, 8-byte aligned bump-allocated handle; only the access width differs.
+int atomicWidthBytes(AtomicKind kind) {
+    switch (kind) {
+        case AtomicKind::Bool:
+        case AtomicKind::U8:
+            return 1;
+        case AtomicKind::U16:
+            return 2;
+        case AtomicKind::U32:
+            return 4;
+        case AtomicKind::U64:
+        case AtomicKind::Usize:
+            return 8;
+    }
+    return 8;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -269,11 +287,184 @@ struct X64Codegen::Impl {
         return c && (c->kind == TypeKind::Int || c->kind == TypeKind::Bool);
     }
 
+    // ------------------------------------------------------------------
+    // Systems-programming slice helpers: raw pointers and struct layouts
+    // ------------------------------------------------------------------
+
+    // Struct layout for a concrete struct type (repr(C)/packed/align(N)
+    // aware; default layout is i*8 offsets, n*8 size, 8-byte alignment).
+    StructLayout layoutOfStruct(const TypePtr& structT) const {
+        TypePtr t = concrete(structT);
+        if (!t || t->kind != TypeKind::Struct || !t->sdef) return StructLayout{};
+        return computeStructLayout(t->sdef, t->args);
+    }
+
+    long long fieldOffsetOf(const TypePtr& structT, int idx) const {
+        StructLayout layout = layoutOfStruct(structT);
+        if (idx >= 0 && idx < static_cast<int>(layout.offsets.size())) {
+            return layout.offsets[static_cast<size_t>(idx)];
+        }
+        return 0;
+    }
+
+    // Storage width of a value of type `t` when addressed directly (raw
+    // pointer dereference): Bool is one byte, Unit is zero-sized, every other
+    // H value (Int/Float/String/handle/aggregate) occupies an 8-byte cell.
+    int pointerValueWidth(const TypePtr& tIn) const {
+        TypePtr t = concrete(tIn);
+        if (!t || t->kind == TypeKind::Unit || t->kind == TypeKind::Never) return 0;
+        if (t->kind == TypeKind::Bool) return 1;
+        return 8;
+    }
+
+    // Load/store a struct field using the layout offset and the field's
+    // storage width (Bool: byte load/store, Unit: zero-sized, else 8 bytes;
+    // unaligned 8-byte x86 mov is used for repr(packed) fields).
+    void emitLoadFieldBits(int baseReg, const TypePtr& structT, int idx,
+                           const TypePtr& fieldTIn, int dstReg) {
+        TypePtr ft = concrete(fieldTIn);
+        long long off = fieldOffsetOf(structT, idx);
+        if (off > 0x7FFFFFFFLL) {
+            unsupported(SourceLoc{}, "struct field offset is too large for the x64 backend");
+        }
+        if (!ft || ft->kind == TypeKind::Unit || ft->kind == TypeKind::Never) {
+            a_.movImm(dstReg, 0);
+            return;
+        }
+        if (ft->kind == TypeKind::Bool) {
+            a_.ldrb(dstReg, Mem::at(baseReg, static_cast<int32_t>(off)));
+            return;
+        }
+        a_.mov(dstReg, Mem::at(baseReg, static_cast<int32_t>(off)));
+    }
+
+    void emitStoreFieldBits(int baseReg, const TypePtr& structT, int idx,
+                            const TypePtr& fieldTIn, int srcReg) {
+        TypePtr ft = concrete(fieldTIn);
+        long long off = fieldOffsetOf(structT, idx);
+        if (off > 0x7FFFFFFFLL) {
+            unsupported(SourceLoc{}, "struct field offset is too large for the x64 backend");
+        }
+        if (!ft || ft->kind == TypeKind::Unit || ft->kind == TypeKind::Never) return;
+        if (ft->kind == TypeKind::Bool) {
+            a_.strb(srcReg, Mem::at(baseReg, static_cast<int32_t>(off)));
+            return;
+        }
+        a_.mov(Mem::at(baseReg, static_cast<int32_t>(off)), srcReg);
+    }
+
+    // Add a non-negative byte offset to `reg` (the 32-bit immediate form is
+    // sufficient for every addressable struct field; larger offsets are
+    // rejected defensively).
+    void emitAddOffset(int reg, long long off) {
+        if (off == 0) return;
+        if (off > 0 && off <= 0x7FFFFFFFLL) {
+            a_.addImm(reg, static_cast<int32_t>(off));
+            return;
+        }
+        unsupported(SourceLoc{}, "struct field offset is too large for the x64 backend");
+    }
+
+    // Load the value stored at the address in RAX through a raw pointer
+    // (Bool: ldrb; Unit: 0; Float: bits then XMM0; everything else 8 bytes).
+    void emitLoadThroughPtr(const TypePtr& pointeeIn) {
+        TypePtr t = concrete(pointeeIn);
+        if (!t || t->kind == TypeKind::Unit || t->kind == TypeKind::Never) {
+            a_.movImm(RAX, 0);
+            return;
+        }
+        if (t->kind == TypeKind::Bool) {
+            a_.ldrb(RAX, Mem::at(RAX, 0));
+            return;
+        }
+        a_.mov(RAX, Mem::at(RAX, 0));
+        if (t->kind == TypeKind::Float) a_.movqToXmm(XMM0, RAX);
+    }
+
+    // Store `valReg` at the address in `addrReg` through a raw pointer.
+    void emitStoreThroughPtr(int addrReg, const TypePtr& pointeeIn, int valReg) {
+        TypePtr t = concrete(pointeeIn);
+        if (!t || t->kind == TypeKind::Unit || t->kind == TypeKind::Never) return;
+        if (t->kind == TypeKind::Bool) {
+            a_.strb(valReg, Mem::at(addrReg, 0));
+            return;
+        }
+        a_.mov(Mem::at(addrReg, 0), valReg);
+    }
+
+    // Compute the address of a place (local slot, struct field, array element
+    // or `*p`) into RAX. Used by addr_of/addr_of_mut and by mutating builtin
+    // methods on fields/elements.
+    void emitPlaceAddr(const ExprPtr& target) {
+        if (!target) unsupported(SourceLoc{}, "internal error: empty place expression");
+        if (target->kind == Expr::Kind::Ident) {
+            std::string name = target->ref_name.empty() ? target->str_value : target->ref_name;
+            const VarLoc* v = lookupVar(name);
+            if (!v) unsupported(target->loc, "address of unknown variable '" + name + "'");
+            if (v->isEnv) {
+                unsupported(target->loc, "cannot take the address of '" + name +
+                                             "': it is captured by value in a closure");
+            }
+            a_.lea(RAX, slotMem(v->slot));
+            return;
+        }
+        if (target->kind == Expr::Kind::Field) {
+            TypePtr bt = concrete(target->a ? target->a->type : nullptr);
+            if (!bt || bt->kind != TypeKind::Struct || !bt->sdef) {
+                unsupported(target->loc,
+                            "field address is only supported on struct values by the x64 backend yet");
+            }
+            int idx = -1;
+            for (size_t i = 0; i < bt->sdef->fields.size(); ++i) {
+                if (bt->sdef->fields[i].name == target->op) {
+                    idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (idx < 0) unsupported(target->loc, "unknown struct field '" + target->op + "'");
+            evalExpr(target->a);
+            emitAddOffset(RAX, fieldOffsetOf(bt, idx));
+            return;
+        }
+        if (target->kind == Expr::Kind::Unary && target->op == "*") {
+            // `*p` as a place: the address is the pointer value itself.
+            evalExpr(target->a);
+            return;
+        }
+        if (target->kind == Expr::Kind::Index) {
+            TypePtr bt = concrete(target->a ? target->a->type : nullptr);
+            if (!bt || bt->kind != TypeKind::Array) {
+                unsupported(target->loc,
+                            "indexed address is only supported for arrays by the x64 backend yet");
+            }
+            int arrSlot = allocSlot();
+            evalExpr(target->a);
+            a_.mov(slotMem(arrSlot), RAX);
+            int idxSlot = allocSlot();
+            evalExpr(target->b);
+            a_.mov(slotMem(idxSlot), RAX);
+            a_.mov(R8, slotMem(arrSlot));
+            a_.mov(RCX, slotMem(idxSlot));
+            a_.mov(RDX, Mem::at(R8, 0));
+            a_.cmp(RCX, RDX);
+            std::string ok = newLabel("place_idx_ok");
+            a_.jcc(B, ok);
+            a_.call("h_rt_panic_oob");
+            a_.bind(ok);
+            a_.lea(R9, Mem::at(R8, 16));
+            a_.lea(RAX, Mem::indexed(R9, RCX, 8, 0));
+            return;
+        }
+        unsupported(target->loc, "this place expression is not supported by the x64 backend yet");
+    }
+
     // Value types supported by the x64 backend: Int, Float, Bool, String,
     // Unit, Never, Struct (of value types), Enum (of value payloads, including
     // Option/Result), Array/Map of value types, Box<T> (an 8-byte heap cell
-    // holding a value of type T; recursive types through Box are finite) and
-    // `dyn Trait` trait objects (an 8-byte handle to a [vtable, payload] cell).
+    // holding a value of type T; recursive types through Box are finite),
+    // `dyn Trait` trait objects (an 8-byte handle to a [vtable, payload] cell)
+    // and, on x86-64 Linux, raw pointers (8-byte addresses), atomic handles
+    // (8-byte shared heap pointers) and Ordering (8-byte Int scalar).
     // Generic type parameters must have been substituted with concrete
     // arguments by sema. `active` holds the struct/enum types currently being
     // checked so recursive types through Box terminate.
@@ -316,24 +507,29 @@ struct X64Codegen::Impl {
                 // the concrete payload type is validated at each coercion.
                 return;
             case TypeKind::Pointer:
-                // Raw pointers are part of the ARM64 systems-programming slice
-                // (unsafe/volatile/layout); the x64/x86_64-windows backends do
-                // not implement them yet.
-                unsupported(loc, what + ": type '" + typeToString(t) +
-                                     "' is not supported by the " +
-                                     (target_ == X64Target::Windows ? "x86_64-windows target"
-                                                                    : "x64 backend") +
-                                     " yet");
+                // Raw pointers are 8-byte address values on the x86-64 Linux
+                // target (unsafe/volatile/layout slice). The Windows target
+                // still rejects them cleanly.
+                if (target_ == X64Target::Windows) {
+                    unsupported(loc, what + ": type '" + typeToString(t) +
+                                         "' is not supported by the x86_64-windows target yet");
+                }
+                if (!t->args.empty()) {
+                    checkValueTypeRec(t->args[0], loc, what + " (pointer pointee)", depth + 1,
+                                      active);
+                }
+                return;
             case TypeKind::Atomic:
             case TypeKind::Ordering:
-                // Atomics/memory ordering are ARM64-only (see
-                // rejectAtomicConstructs, which normally rejects the whole
-                // program before code emission).
-                unsupported(loc,
-                            std::string("atomic types/memory ordering are not supported by the ") +
-                                (target_ == X64Target::Windows ? "x86_64-windows target"
-                                                               : "x64 backend") +
-                                " yet");
+                // Atomic handles are shared 8-byte heap pointers and Ordering
+                // is an 8-byte Int scalar (0..4) on the x86-64 Linux target.
+                // The Windows target keeps the upfront whole-program reject.
+                if (target_ == X64Target::Windows) {
+                    unsupported(loc,
+                                "atomic types/memory ordering are not supported by the "
+                                "x86_64-windows target yet");
+                }
+                return;
             case TypeKind::Map: {
                 // Map keys are restricted by sema to Int/Float/Bool/String;
                 // values may be any value type (including nested maps).
@@ -767,6 +963,20 @@ struct X64Codegen::Impl {
                        (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
             case TypeKind::Condvar: return "V";
             case TypeKind::Once: return "O";
+            case TypeKind::Pointer:
+                return std::string("P") + (t->isMut ? "m" : "c") +
+                       (t->args.empty() ? std::string("z") : typeKey(t->args[0])) + "Z";
+            case TypeKind::Atomic:
+                switch (t->atomic_kind) {
+                    case AtomicKind::Bool: return "Tb";
+                    case AtomicKind::U8: return "Te";
+                    case AtomicKind::U16: return "Th";
+                    case AtomicKind::U32: return "Tw";
+                    case AtomicKind::U64: return "Td";
+                    case AtomicKind::Usize: return "Tz";
+                }
+                return "Tz";
+            case TypeKind::Ordering: return "Q";
             case TypeKind::Struct: {
                 std::string k = "S" +
                                 std::to_string(reinterpret_cast<uintptr_t>(t->sdef)) + "<";
@@ -955,6 +1165,9 @@ struct X64Codegen::Impl {
                 case TypeKind::Unit:
                 case TypeKind::Json:
                 case TypeKind::Dyn:
+                    return true;
+                case TypeKind::Pointer:
+                    // Raw pointers compare by address.
                     return true;
                 case TypeKind::Array:
                 case TypeKind::Box:
@@ -1288,12 +1501,19 @@ struct X64Codegen::Impl {
                 return;
             }
             case Expr::Kind::Cast:
-                unsupported(e->loc,
-                            "raw pointer / unsafe casts are not supported by the " +
-                                std::string(target_ == X64Target::Windows
-                                                ? "x86_64-windows target"
-                                                : "x64 backend") +
-                                " yet");
+                // Supported casts are Int <-> raw pointer, raw pointer <->
+                // raw pointer and Int <-> Int. Int and raw pointers both
+                // occupy the full 64-bit RAX value, so every allowed cast is
+                // bit-preserving (ARM64 parity: the native backend also just
+                // evaluates the operand).
+                evalExpr(e->a);
+                {
+                    TypePtr to = concrete(e->type);
+                    if (!to || to->kind == TypeKind::Unit || to->kind == TypeKind::Never) {
+                        a_.movImm(RAX, 0);
+                    }
+                }
+                return;
             case Expr::Kind::BoolLit:
                 a_.movImm(RAX, e->bool_value ? 1 : 0);
                 return;
@@ -1388,6 +1608,15 @@ struct X64Codegen::Impl {
                 return;
             }
             case RefKind::BuiltinConst: {
+                if (e->ref_name.rfind("Ordering::", 0) == 0) {
+                    int ov = -1;
+                    if (orderingConstantValue(e, &ov)) {
+                        a_.movImm(RAX, static_cast<uint64_t>(ov));
+                        return;
+                    }
+                    unsupported(e->loc, "internal error: unknown Ordering constant '" +
+                                           e->ref_name + "'");
+                }
                 double pi = 3.14159265358979323846;
                 uint64_t bits = 0;
                 std::memcpy(&bits, &pi, 8);
@@ -1488,6 +1717,16 @@ struct X64Codegen::Impl {
     }
 
     void evalUnary(const ExprPtr& e) {
+        if (e->op == "*") {
+            // Raw pointer dereference: read the pointee value from the
+            // address in RAX. Aggregate reads yield the stored handle (a
+            // borrowed view; owning positions deep-clone it, exactly like
+            // other place reads).
+            TypePtr pt = concrete(e->type);
+            evalExpr(e->a);
+            emitLoadThroughPtr(pt);
+            return;
+        }
         TypePtr ot = concrete(e->a ? e->a->type : nullptr);
         const std::string& op = e->op;
         if (op == "+") {
@@ -1540,6 +1779,24 @@ struct X64Codegen::Impl {
     void evalCompare(const ExprPtr& e, const std::string& op, const TypePtr& lt,
                      const TypePtr& rt) {
         if (isIntOrBool(lt) && isIntOrBool(rt)) {
+            evalExpr(e->a);
+            int slot = allocSlot();
+            a_.mov(slotMem(slot), RAX);
+            evalExpr(e->b);
+            a_.mov(RSI, RAX);
+            a_.mov(RDI, slotMem(slot));
+            a_.cmp(RDI, RSI);
+            a_.setcc(condForComparison(op), RAX);
+            a_.movzx8(RAX, RAX);
+            return;
+        }
+        if (lt->kind == TypeKind::Pointer && rt->kind == TypeKind::Pointer) {
+            // Raw pointers compare by address. Only `==` / `!=` are accepted
+            // by Sema; ordering comparisons are rejected here defensively.
+            if (op != "==" && op != "!=") {
+                unsupported(e->loc, "ordering comparison on type '" + typeToString(lt) +
+                                        "' is not supported by the x64 backend yet");
+            }
             evalExpr(e->a);
             int slot = allocSlot();
             a_.mov(slotMem(slot), RAX);
@@ -1728,22 +1985,34 @@ struct X64Codegen::Impl {
                                 typeToString(rt) + "' is not supported by the x64 backend yet");
     }
 
-    // Store a value into the 8-byte slot at the address held in addrSlot.
-    // `tt` is the target type (Float bit patterns are kept in slots).
-    void emitAssignToAddress(const ExprPtr& e, const TypePtr& tt, int addrSlot) {
+    // Store a value at the address held in addrSlot. `tt` is the target type
+    // and `widthBytes` the storage width at that address: 1 for a Bool
+    // field/deref (byte store), 0 for a zero-sized Unit place (no store), 8
+    // for array element slots and every other H value (Float bit patterns
+    // are kept in slots).
+    void emitAssignToAddress(const ExprPtr& e, const TypePtr& tt, int addrSlot,
+                             int widthBytes) {
         const std::string& op = e->op;
         if (op == "=") {
             evalExpr(e->b);
             maybeCloneValue(tt);
             a_.mov(R8, slotMem(addrSlot));
+            if (widthBytes == 0) {
+                if (!tt || tt->kind == TypeKind::Unit || tt->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                return;
+            }
             if (isFloatType(tt)) {
                 a_.movqFromXmm(R11, XMM0);
-                a_.mov(Mem::at(R8, 0), R11);
+                if (widthBytes == 1) a_.strb(R11, Mem::at(R8, 0));
+                else a_.mov(Mem::at(R8, 0), R11);
             } else {
                 if (!tt || tt->kind == TypeKind::Unit || tt->kind == TypeKind::Never) {
                     a_.movImm(RAX, 0);
                 }
-                a_.mov(Mem::at(R8, 0), RAX);
+                if (widthBytes == 1) a_.strb(RAX, Mem::at(R8, 0));
+                else a_.mov(Mem::at(R8, 0), RAX);
             }
             return;
         }
@@ -1753,8 +2022,16 @@ struct X64Codegen::Impl {
         std::string base = op.substr(0, op.size() - 1);
         int lhsSlot = allocSlot();
         a_.mov(R8, slotMem(addrSlot));
-        a_.mov(R11, Mem::at(R8, 0));
-        a_.mov(slotMem(lhsSlot), R11);
+        if (widthBytes == 1) {
+            a_.ldrb(R11, Mem::at(R8, 0));
+            a_.mov(slotMem(lhsSlot), R11);
+        } else if (widthBytes == 0) {
+            a_.movImm(R11, 0);
+            a_.mov(slotMem(lhsSlot), R11);
+        } else {
+            a_.mov(R11, Mem::at(R8, 0));
+            a_.mov(slotMem(lhsSlot), R11);
+        }
         evalExpr(e->b);
         if (isFloatType(tt)) {
             a_.mov(R11, slotMem(lhsSlot));
@@ -1762,7 +2039,8 @@ struct X64Codegen::Impl {
             applyFloatBinary(base, e->loc);
             a_.movqFromXmm(R11, XMM0);
             a_.mov(R8, slotMem(addrSlot));
-            a_.mov(Mem::at(R8, 0), R11);
+            if (widthBytes == 1) a_.strb(R11, Mem::at(R8, 0));
+            else if (widthBytes > 0) a_.mov(Mem::at(R8, 0), R11);
         } else if (tt && tt->kind == TypeKind::String) {
             if (base != "+") {
                 unsupported(e->loc, "String operator '" + base +
@@ -1772,13 +2050,15 @@ struct X64Codegen::Impl {
             a_.mov(RDI, slotMem(lhsSlot));
             a_.call("h_rt_str_concat");
             a_.mov(R8, slotMem(addrSlot));
-            a_.mov(Mem::at(R8, 0), RAX);
+            if (widthBytes == 1) a_.strb(RAX, Mem::at(R8, 0));
+            else if (widthBytes > 0) a_.mov(Mem::at(R8, 0), RAX);
         } else if (isIntOrBool(tt)) {
             a_.mov(RSI, RAX);
             a_.mov(RDI, slotMem(lhsSlot));
             applyIntBinary(base, e->loc);
             a_.mov(R8, slotMem(addrSlot));
-            a_.mov(Mem::at(R8, 0), RAX);
+            if (widthBytes == 1) a_.strb(RAX, Mem::at(R8, 0));
+            else if (widthBytes > 0) a_.mov(Mem::at(R8, 0), RAX);
         } else {
             unsupported(e->loc, "compound assignment on type '" + typeToString(tt) +
                                     "' is not supported by the x64 backend yet");
@@ -1786,7 +2066,7 @@ struct X64Codegen::Impl {
     }
 
     // Compute the address of a mutable place (local variable slot, struct
-    // field slot, or array element slot) into RAX. Used by mutating builtin
+    // field, array element or `*p`) into RAX. Used by mutating builtin
     // methods such as Array.push on fields/elements.
     void emitLValueAddr(const ExprPtr& target) {
         if (!target) unsupported(SourceLoc{}, "internal error: empty assignment target");
@@ -1816,7 +2096,12 @@ struct X64Codegen::Impl {
             }
             if (idx < 0) unsupported(target->loc, "unknown struct field '" + target->op + "'");
             evalExpr(target->a);
-            if (idx > 0) a_.addImm(RAX, idx * 8);
+            emitAddOffset(RAX, fieldOffsetOf(bt, idx));
+            return;
+        }
+        if (target->kind == Expr::Kind::Unary && target->op == "*") {
+            // `*p` as a mutable place: the address is the pointer value.
+            evalExpr(target->a);
             return;
         }
         if (target->kind == Expr::Kind::Index) {
@@ -1927,13 +2212,26 @@ struct X64Codegen::Impl {
             }
             if (idx < 0) unsupported(e->loc, "unknown struct field '" + target->op + "'");
             requireValueType(tt, e->loc, "struct field '" + target->op + "'");
+            auto fields = structFieldTypes(bt);
+            TypePtr ft = idx < static_cast<int>(fields.size()) ? concrete(fields[idx]) : tt;
             // Evaluate the base (which also resolves nested fields/indices)
-            // once, then compute the field slot address.
+            // once, then compute the field address from the repr layout.
             evalExpr(target->a);
-            if (idx > 0) a_.addImm(RAX, idx * 8);
+            emitAddOffset(RAX, fieldOffsetOf(bt, idx));
             int addrSlot = allocSlot();
             a_.mov(slotMem(addrSlot), RAX);
-            emitAssignToAddress(e, tt, addrSlot);
+            emitAssignToAddress(e, tt, addrSlot, pointerValueWidth(ft));
+            a_.movImm(RAX, 0);
+            return;
+        }
+        if (target->kind == Expr::Kind::Unary && target->op == "*") {
+            // `*p = v`, `*p += v`, ...: the target address is the pointer
+            // value; Bool writes one byte and Unit is a no-op.
+            requireValueType(tt, e->loc, "pointer target");
+            evalExpr(target->a);
+            int addrSlot = allocSlot();
+            a_.mov(slotMem(addrSlot), RAX);
+            emitAssignToAddress(e, tt, addrSlot, pointerValueWidth(tt));
             a_.movImm(RAX, 0);
             return;
         }
@@ -2063,7 +2361,9 @@ struct X64Codegen::Impl {
             a_.lea(R10, Mem::indexed(R9, RCX, 8, 0));
             int addrSlot = allocSlot();
             a_.mov(slotMem(addrSlot), R10);
-            emitAssignToAddress(e, tt, addrSlot);
+            // Array elements always occupy one full 8-byte slot on x64 (even
+            // Bool/Unit elements; arrays are not bit-packed here).
+            emitAssignToAddress(e, tt, addrSlot, 8);
             a_.movImm(RAX, 0);
             return;
         }
@@ -2177,7 +2477,8 @@ struct X64Codegen::Impl {
     // ------------------------------------------------------------------
 
     // Field read: evaluate the struct expression (pointer in RAX), load the
-    // 8-byte field slot at [8*fieldIndex] (Float fields move to XMM0).
+    // field at its repr layout offset / storage width (Bool: byte, Unit: 0,
+    // otherwise 8 bytes; Float bits move to XMM0).
     void evalField(const ExprPtr& e) {
         TypePtr bt = concrete(e->a ? e->a->type : nullptr);
         if (bt && bt->kind == TypeKind::Never) {
@@ -2199,7 +2500,7 @@ struct X64Codegen::Impl {
         TypePtr ft = concrete(e->type);
         requireValueType(ft, e->loc, "struct field '" + e->op + "'");
         evalExpr(e->a);
-        a_.mov(RAX, Mem::at(RAX, idx * 8));
+        emitLoadFieldBits(RAX, bt, idx, ft, RAX);
         if (isFloatType(ft)) a_.movqToXmm(XMM0, RAX);
     }
 
@@ -2213,6 +2514,7 @@ struct X64Codegen::Impl {
         if (fields.size() != sd->fields.size()) {
             unsupported(e->loc, "struct '" + sd->name + "' has unresolved fields");
         }
+        StructLayout layout = layoutOfStruct(st);
         if (fields.size() > 0x0FFFFFFFFFFFFFFFULL) {
             unsupported(e->loc, "struct '" + sd->name + "' is too large for the x64 backend");
         }
@@ -2223,7 +2525,7 @@ struct X64Codegen::Impl {
                              "struct field '" + sd->fields[i].name + "' of '" + sd->name + "'");
         }
         int ptrSlot = allocSlot();
-        a_.movImm(RDI, static_cast<uint64_t>(fields.size()) * 8);
+        a_.movImm(RDI, static_cast<uint64_t>(layout.size));
         a_.call("h_rt_alloc");
         a_.mov(slotMem(ptrSlot), RAX);
         // Fields are evaluated in literal order; each value is cloned into
@@ -2240,16 +2542,15 @@ struct X64Codegen::Impl {
             TypePtr ft = fields[static_cast<size_t>(idx)];
             evalExpr(f.second);
             maybeCloneValue(ft);
+            a_.mov(R8, slotMem(ptrSlot));
             if (isFloatType(ft)) {
                 a_.movqFromXmm(R11, XMM0);
-                a_.mov(R8, slotMem(ptrSlot));
-                a_.mov(Mem::at(R8, idx * 8), R11);
+                emitStoreFieldBits(R8, st, idx, ft, R11);
             } else {
                 if (!ft || ft->kind == TypeKind::Unit || ft->kind == TypeKind::Never) {
                     a_.movImm(RAX, 0);
                 }
-                a_.mov(R8, slotMem(ptrSlot));
-                a_.mov(Mem::at(R8, idx * 8), RAX);
+                emitStoreFieldBits(R8, st, idx, ft, RAX);
             }
         }
         a_.mov(RAX, slotMem(ptrSlot));
@@ -2488,13 +2789,14 @@ struct X64Codegen::Impl {
                                 "internal error: struct pattern field count mismatch");
                 }
                 // The scrutinee slot holds a pointer to the struct value; field
-                // i lives at byte offset i*8. Extract the field into a fresh
-                // frame slot (raw 64-bit bits, same representation as enum
-                // payloads) and match the nested pattern against it.
+                // i lives at its layout offset with its storage width.
+                // Extract the field into a fresh frame slot (raw 64-bit bits,
+                // same representation as enum payloads) and match the nested
+                // pattern against it.
                 for (size_t i = 0; i < p->args.size(); ++i) {
                     int subSlot = allocSlot();
                     a_.mov(R8, slotMem(valSlot));
-                    a_.mov(RAX, Mem::at(R8, static_cast<int32_t>(i * 8)));
+                    emitLoadFieldBits(R8, st, static_cast<int>(i), fields[i], RAX);
                     a_.mov(slotMem(subSlot), RAX);
                     emitPatternMatch(p->args[i], fields[i], subSlot, failLabel, bindings);
                 }
@@ -3326,6 +3628,408 @@ struct X64Codegen::Impl {
             a_.movImm(R9, 0);
         }
         a_.mov(Mem::at(RAX, 8), R9);
+    }
+
+    // ------------------------------------------------------------------
+    // Raw pointer methods (is_null/add/sub/offset/byte_add/byte_sub/
+    // read/write/read_volatile/write_volatile)
+    // ------------------------------------------------------------------
+    void emitPointerMethod(const ExprPtr& e, const TypePtr& rt, const std::string& name) {
+        if (target_ == X64Target::Windows) {
+            unsupported(e->loc, "raw pointer method '" + name +
+                                    "' is not supported by the x86_64-windows target yet");
+        }
+        auto need = [&](size_t n) {
+            if (e->args.size() != n) {
+                unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                        " argument(s), got " + std::to_string(e->args.size()));
+            }
+        };
+        TypePtr pointee = rt->args.empty() ? nullptr : concrete(rt->args[0]);
+        if (!pointee) unsupported(e->loc, "internal error: raw pointer without a pointee type");
+        if (name == "is_null") {
+            need(0);
+            evalExpr(e->a);
+            a_.test(RAX, RAX);
+            a_.setcc(E, RAX);
+            a_.movzx8(RAX, RAX);
+            return;
+        }
+        if (name == "add" || name == "sub" || name == "offset" ||
+            name == "byte_add" || name == "byte_sub") {
+            need(1);
+            long long scale = (name == "byte_add" || name == "byte_sub")
+                                  ? 1
+                                  : typeSizeOf(pointee);
+            if (scale < 0) {
+                unsupported(e->loc, "cannot compute pointer arithmetic scale for type '" +
+                                        typeToString(pointee) + "'");
+            }
+            int ptrSlot = allocSlot();
+            evalExpr(e->a);
+            a_.mov(slotMem(ptrSlot), RAX);
+            evalExpr(e->args[0]);
+            if (scale == 0) {
+                // Zero-sized pointee (Unit): pointer arithmetic is a no-op
+                // (the address is unchanged) but the count is still evaluated.
+                a_.mov(RAX, slotMem(ptrSlot));
+                return;
+            }
+            if (scale > 1) {
+                a_.movImm(R11, static_cast<uint64_t>(scale));
+                a_.imul(RAX, R11);
+            }
+            a_.mov(R8, slotMem(ptrSlot));
+            if (name == "sub" || name == "byte_sub") a_.sub(R8, RAX);
+            else a_.add(R8, RAX);
+            a_.mov(RAX, R8);
+            return;
+        }
+        if (name == "read" || name == "read_volatile") {
+            need(0);
+            // Volatile reads lower to exactly one load instruction (no
+            // compiler-side reordering or DCE in the x64 backend).
+            evalExpr(e->a);
+            emitLoadThroughPtr(pointee);
+            // `read` yields an owned value: aggregate pointees are cloned.
+            if (needsClone(pointee)) maybeCloneValue(pointee);
+            return;
+        }
+        if (name == "write" || name == "write_volatile") {
+            need(1);
+            int addrSlot = allocSlot();
+            evalExpr(e->a);
+            a_.mov(slotMem(addrSlot), RAX);
+            evalExpr(e->args[0]);
+            maybeCloneValue(pointee);
+            bool fp = isFloatType(pointee);
+            if (fp) {
+                a_.movqFromXmm(R11, XMM0);
+            } else if (!pointee || pointee->kind == TypeKind::Unit ||
+                       pointee->kind == TypeKind::Never) {
+                a_.movImm(RAX, 0);
+            }
+            a_.mov(R8, slotMem(addrSlot));
+            emitStoreThroughPtr(R8, pointee, fp ? R11 : RAX);
+            a_.movImm(RAX, 0);  // Unit result
+            return;
+        }
+        unsupported(e->loc,
+                    "raw pointer method '" + name + "' is not supported by the x64 backend yet");
+    }
+
+    // ------------------------------------------------------------------
+    // Atomic handle methods (AtomicBool / AtomicU8 / AtomicU16 / AtomicU32 /
+    // AtomicU64 / AtomicUsize).
+    //
+    // Cells are 8-byte, 8-byte aligned bump-allocated handles (h_rt_alloc is
+    // 16-byte aligned); copying the handle copies the pointer, so all copies
+    // share the cell. Value arguments are truncated to the access width by
+    // the narrow instructions; loads zero-extend (AtomicBool yields Bool 0/1).
+    //
+    // x86-64 instruction scheme (TSO):
+    //   load  Relaxed/Acquire -> typed mov/movzx  (x86 loads are acquire)
+    //         SeqCst           -> typed mov + mfence (conservative, mirrors
+    //                             the ARM64 extra DMB after a SeqCst load)
+    //   store Relaxed/Release -> typed mov        (x86 stores are release)
+    //         SeqCst           -> typed mov + mfence
+    //   swap                  -> xchg r/m<w>, r   (implicitly LOCKed, full
+    //                             barrier, returns old value in r)
+    //   fetch_add/sub         -> LOCK xadd r/m<w>, r (old value in r;
+    //                             fetch_sub adds the negated operand mod 2^w)
+    //   fetch_and/or/xor      -> LOCK cmpxchg loop returning the old value
+    //   compare_exchange(_weak) -> single LOCK cmpxchg r/m<w>, r: expected in
+    //                             AL/AX/EAX/RAX; success -> Result::Ok(old),
+    //                             failure -> RAX = actual -> Result::Err(actual)
+    // Every LOCKed x86 instruction is a full barrier and participates in the
+    // global SeqCst order, so all orderings of an RMW/CAS run the same locked
+    // sequence (Acquire/Release/Relaxed/AcqRel/SeqCst are all at least as
+    // strong as required). Dynamic Ordering values are validated at runtime
+    // with the same panic messages as the ARM64 backend.
+    // ------------------------------------------------------------------
+    void emitAtomicMethod(const ExprPtr& e, const TypePtr& rt, const std::string& name) {
+        if (target_ == X64Target::Windows) {
+            unsupported(e->loc, "atomic method '" + name + "' on '" + typeToString(rt) +
+                                    "' is not supported by the x86_64-windows target yet");
+        }
+        const AtomicKind kind = rt->atomic_kind;
+        const int width = atomicWidthBytes(kind);
+        auto need = [&](size_t n) {
+            if (e->args.size() != n) {
+                unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                        " argument(s), got " + std::to_string(e->args.size()));
+            }
+        };
+        auto evalSlot = [&](size_t i) -> int {
+            int s = allocSlot();
+            evalExpr(e->args[i]);
+            a_.mov(slotMem(s), RAX);
+            return s;
+        };
+        auto panicMsg = [&](const std::string& msg) {
+            loadStrValue(RDI, msg);
+            a_.call("h_rt_panic");
+        };
+        auto maskToWidth = [&](int reg) {
+            if (width == 1) a_.movzx8(reg, reg);
+            else if (width == 2) a_.movzx16(reg, reg);
+            else if (width == 4) a_.mov32(reg, reg);
+        };
+        auto loadWidth = [&](int dst, int base, int32_t disp) {
+            if (width == 1) a_.ldrb(dst, Mem::at(base, disp));
+            else if (width == 2) a_.ldrh(dst, Mem::at(base, disp));
+            else if (width == 4) a_.mov32(dst, Mem::at(base, disp));
+            else a_.mov(dst, Mem::at(base, disp));
+        };
+        auto storeWidth = [&](int src, int base, int32_t disp) {
+            if (width == 1) a_.strb(src, Mem::at(base, disp));
+            else if (width == 2) a_.strh(src, Mem::at(base, disp));
+            else if (width == 4) a_.mov32(Mem::at(base, disp), src);
+            else a_.mov(Mem::at(base, disp), src);
+        };
+        auto xchgWidth = [&](int base, int reg) {
+            if (width == 1) a_.xchg8(Mem::at(base, 0), reg);
+            else if (width == 2) a_.xchg16(Mem::at(base, 0), reg);
+            else if (width == 4) a_.xchg32(Mem::at(base, 0), reg);
+            else a_.xchg(Mem::at(base, 0), reg);
+        };
+        auto xaddWidth = [&](int base, int reg) {
+            if (width == 1) a_.xadd8(Mem::at(base, 0), reg);
+            else if (width == 2) a_.xadd16(Mem::at(base, 0), reg);
+            else if (width == 4) a_.xadd32(Mem::at(base, 0), reg);
+            else a_.xadd64(Mem::at(base, 0), reg);
+        };
+        auto cmpxchgWidth = [&](int base, int reg) {
+            if (width == 1) a_.cmpxchg8(Mem::at(base, 0), reg);
+            else if (width == 2) a_.cmpxchg16(Mem::at(base, 0), reg);
+            else if (width == 4) a_.cmpxchg32(Mem::at(base, 0), reg);
+            else a_.cmpxchg(Mem::at(base, 0), reg);
+        };
+
+        // The receiver (the atomic handle) is always evaluated first.
+        int hSlot = allocSlot();
+        evalExpr(e->a);
+        a_.mov(slotMem(hSlot), RAX);
+
+        if (name == "load") {
+            need(1);
+            int oSlot = evalSlot(0);
+            int ov = -1;
+            if (orderingConstantValue(e->args[0], &ov)) {
+                if (ov == kOrderingRelaxed || ov == kOrderingAcquire ||
+                    ov == kOrderingSeqCst) {
+                    a_.mov(R8, slotMem(hSlot));
+                    loadWidth(RAX, R8, 0);
+                    if (ov == kOrderingSeqCst) a_.mfence();
+                    return;
+                }
+                unsupported(e->args[0]->loc, "invalid ordering for atomic load");
+            }
+            std::string bad = newLabel("atomic_ld_bad");
+            std::string done = newLabel("atomic_ld_done");
+            a_.mov(RCX, slotMem(oSlot));
+            a_.cmpImm(RCX, 4);
+            a_.jcc(A, bad);
+            a_.testImm(RCX, 2);  // Release(2) / AcqRel(3) invalid for load
+            a_.jcc(NE, bad);
+            a_.mov(R8, slotMem(hSlot));
+            loadWidth(RAX, R8, 0);
+            a_.cmpImm(RCX, 4);
+            a_.jcc(NE, done);
+            a_.mfence();
+            a_.jmp(done);
+            a_.bind(bad);
+            panicMsg("invalid ordering for atomic load (load allows Relaxed, Acquire, or SeqCst)");
+            a_.bind(done);
+            return;
+        }
+
+        if (name == "store") {
+            need(2);
+            int vSlot = evalSlot(0);
+            int oSlot = evalSlot(1);
+            int ov = -1;
+            if (orderingConstantValue(e->args[1], &ov)) {
+                if (ov == kOrderingRelaxed || ov == kOrderingRelease ||
+                    ov == kOrderingSeqCst) {
+                    a_.mov(R8, slotMem(hSlot));
+                    a_.mov(RAX, slotMem(vSlot));
+                    storeWidth(RAX, R8, 0);
+                    if (ov == kOrderingSeqCst) a_.mfence();
+                    a_.movImm(RAX, 0);
+                    return;
+                }
+                unsupported(e->args[1]->loc, "invalid ordering for atomic store");
+            }
+            std::string bad = newLabel("atomic_st_bad");
+            std::string done = newLabel("atomic_st_done");
+            a_.mov(RCX, slotMem(oSlot));
+            a_.cmpImm(RCX, 4);
+            a_.jcc(A, bad);
+            a_.testImm(RCX, 1);  // Acquire(1) / AcqRel(3) invalid for store
+            a_.jcc(NE, bad);
+            a_.mov(R8, slotMem(hSlot));
+            a_.mov(RAX, slotMem(vSlot));
+            storeWidth(RAX, R8, 0);
+            a_.cmpImm(RCX, 4);
+            a_.jcc(NE, done);
+            a_.mfence();
+            a_.jmp(done);
+            a_.bind(bad);
+            panicMsg("invalid ordering for atomic store (store allows Relaxed, Release, or SeqCst)");
+            a_.bind(done);
+            a_.movImm(RAX, 0);
+            return;
+        }
+
+        if (name == "swap" || name == "fetch_add" || name == "fetch_sub" ||
+            name == "fetch_and" || name == "fetch_or" || name == "fetch_xor") {
+            need(2);
+            int vSlot = evalSlot(0);
+            int oSlot = evalSlot(1);
+            int ov = -1;
+            bool known = orderingConstantValue(e->args[1], &ov);
+            if (known) {
+                if (ov < 0 || ov > 4) {
+                    unsupported(e->args[1]->loc, "invalid memory ordering value");
+                }
+                // Any ordering is satisfied by the LOCKed sequence below.
+            } else {
+                std::string ok = newLabel("atomic_rmw_ok");
+                a_.mov(RCX, slotMem(oSlot));
+                a_.cmpImm(RCX, 4);
+                a_.jcc(BE, ok);  // unsigned <= 4
+                panicMsg("invalid memory ordering value");
+                a_.bind(ok);
+            }
+            if (name == "swap") {
+                a_.mov(R8, slotMem(hSlot));
+                a_.mov(RAX, slotMem(vSlot));
+                maskToWidth(RAX);
+                xchgWidth(R8, RAX);
+                maskToWidth(RAX);
+                return;
+            }
+            if (name == "fetch_add" || name == "fetch_sub") {
+                a_.mov(R8, slotMem(hSlot));
+                a_.mov(RAX, slotMem(vSlot));
+                maskToWidth(RAX);
+                if (name == "fetch_sub") {
+                    a_.neg(RAX);
+                    maskToWidth(RAX);
+                }
+                xaddWidth(R8, RAX);  // RAX = old value
+                maskToWidth(RAX);
+                return;
+            }
+            // fetch_and / fetch_or / fetch_xor: compare-exchange loop returning
+            // the previous value.
+            a_.mov(R8, slotMem(hSlot));
+            a_.mov(RCX, slotMem(vSlot));
+            maskToWidth(RCX);
+            loadWidth(RAX, R8, 0);
+            std::string loop = newLabel("atomic_fetch_loop");
+            std::string done = newLabel("atomic_fetch_done");
+            a_.bind(loop);
+            a_.mov(RDX, RAX);
+            if (name == "fetch_and") a_.and_(RDX, RCX);
+            else if (name == "fetch_or") a_.or_(RDX, RCX);
+            else a_.xor_(RDX, RCX);
+            cmpxchgWidth(R8, RDX);
+            a_.jcc(E, done);
+            maskToWidth(RAX);  // zero-extend the actual value for 8/16-bit forms
+            a_.jmp(loop);
+            a_.bind(done);
+            maskToWidth(RAX);
+            return;
+        }
+
+        if (name == "compare_exchange" || name == "compare_exchange_weak") {
+            need(4);
+            int curSlot = evalSlot(0);
+            int newSlot = evalSlot(1);
+            int succSlot = evalSlot(2);
+            int failSlot = evalSlot(3);
+            int succOv = -1;
+            int failOv = -1;
+            bool succKnown = orderingConstantValue(e->args[2], &succOv);
+            bool failKnown = orderingConstantValue(e->args[3], &failOv);
+            if (!succKnown || !failKnown) {
+                // Runtime validation of both orderings and the
+                // success/failure combination (mirrors the ARM64 order and
+                // panic strings). x86 LOCK CMPXCHG is already sequentially
+                // consistent, so every valid ordering runs the same code.
+                std::string badValue = newLabel("atomic_cas_badval");
+                std::string badFailure = newLabel("atomic_cas_badfail");
+                std::string badStrength = newLabel("atomic_cas_badstrength");
+                std::string strSeq = newLabel("atomic_cas_strseq");
+                std::string ordersOk = newLabel("atomic_cas_ordersok");
+                std::string casGo = newLabel("atomic_cas_go");
+                a_.mov(RAX, slotMem(succSlot));
+                a_.cmpImm(RAX, 4);
+                a_.jcc(A, badValue);
+                a_.mov(RAX, slotMem(failSlot));
+                a_.cmpImm(RAX, 4);
+                a_.jcc(A, badValue);
+                a_.testImm(RAX, 2);
+                a_.jcc(NE, badFailure);
+                a_.cmpImm(RAX, 1);  // fail == Acquire requires success != Relaxed
+                a_.jcc(NE, strSeq);
+                a_.mov(RCX, slotMem(succSlot));
+                a_.test(RCX, RCX);
+                a_.jcc(E, badStrength);
+                a_.jmp(ordersOk);
+                a_.bind(strSeq);
+                a_.cmpImm(RAX, 4);  // fail == SeqCst requires success == SeqCst
+                a_.jcc(NE, ordersOk);
+                a_.mov(RCX, slotMem(succSlot));
+                a_.cmpImm(RCX, 4);
+                a_.jcc(NE, badStrength);
+                a_.bind(ordersOk);
+                a_.jmp(casGo);
+                a_.bind(badValue);
+                panicMsg("invalid memory ordering value");
+                a_.bind(badFailure);
+                panicMsg("invalid failure ordering for compare_exchange (failure must be "
+                         "Relaxed, Acquire, or SeqCst)");
+                a_.bind(badStrength);
+                panicMsg("failure ordering cannot be stronger than success ordering");
+                a_.bind(casGo);
+            } else if (succOv < 0 || succOv > 4 || failOv < 0 || failOv > 4) {
+                unsupported(e->loc, "invalid memory ordering value");
+            }
+            // Single atomic compare-exchange attempt. On failure RAX holds the
+            // actual value (zero-extend 8/16-bit forms) and Result::Err is
+            // built; on success RAX still holds the expected (= old) value
+            // and Result::Ok is built.
+            a_.mov(R8, slotMem(hSlot));
+            a_.mov(RAX, slotMem(curSlot));
+            maskToWidth(RAX);
+            a_.mov(R9, slotMem(newSlot));
+            maskToWidth(R9);
+            cmpxchgWidth(R8, R9);
+            std::string failL = newLabel("atomic_cas_fail");
+            std::string doneL = newLabel("atomic_cas_done");
+            a_.jcc(NE, failL);
+            maskToWidth(RAX);
+            {
+                int valSlot = allocSlot();
+                a_.mov(slotMem(valSlot), RAX);
+                emitMakeTagged(0, valSlot);
+            }
+            a_.jmp(doneL);
+            a_.bind(failL);
+            maskToWidth(RAX);
+            {
+                int valSlot = allocSlot();
+                a_.mov(slotMem(valSlot), RAX);
+                emitMakeTagged(1, valSlot);
+            }
+            a_.bind(doneL);
+            return;
+        }
+
+        unsupported(e->loc, typeToString(rt) + " has no method '" + name + "'");
     }
 
     // Synchronization primitive methods (Mutex/MutexGuard, RwLock and its
@@ -5410,7 +6114,7 @@ struct X64Codegen::Impl {
             }
             int clSlot = allocSlot();
             evalExpr(e->a);
-            a_.mov(RAX, Mem::at(RAX, idx * 8));
+            emitLoadFieldBits(RAX, rt, idx, ft, RAX);
             a_.mov(slotMem(clSlot), RAX);
             std::vector<int> argSlots;
             argSlots.reserve(e->args.size());
@@ -5443,6 +6147,14 @@ struct X64Codegen::Impl {
             rt->kind == TypeKind::RwWriteGuard || rt->kind == TypeKind::Condvar ||
             rt->kind == TypeKind::Once) {
             emitSyncMethod(e, rt, name);
+            return;
+        }
+        if (rt->kind == TypeKind::Pointer) {
+            emitPointerMethod(e, rt, name);
+            return;
+        }
+        if (rt->kind == TypeKind::Atomic) {
+            emitAtomicMethod(e, rt, name);
             return;
         }
         if (rt->kind == TypeKind::Box) {
@@ -6774,6 +7486,93 @@ struct X64Codegen::Impl {
                                         " argument(s), got " + std::to_string(e->args.size()));
             }
         };
+        if (name == "size_of" || name == "align_of" || name == "offset_of") {
+            // Compile-time layout constants computed by Sema (int_value),
+            // including generic instantiations; emit as an Int immediate.
+            a_.movImm(RAX, static_cast<uint64_t>(e->int_value));
+            return;
+        }
+        if (name == "addr_of" || name == "addr_of_mut") {
+            need(1);
+            ExprPtr place = e->args[0];
+            if (place && place->kind == Expr::Kind::Unary && place->op == "*") {
+                // `addr_of(*p)` is the pointer value itself.
+                evalExpr(place->a);
+            } else {
+                emitPlaceAddr(place);
+            }
+            return;
+        }
+        if (name == "fence" || name == "compiler_fence") {
+            need(1);
+            int ov = -1;
+            bool known = orderingConstantValue(e->args[0], &ov);
+            if (name == "compiler_fence") {
+                // The x64 backend emits memory accesses in source order and
+                // performs no cross-statement reordering/dead-store
+                // elimination, so no machine instruction is needed. A dynamic
+                // argument is still evaluated.
+                if (!known) evalExpr(e->args[0]);
+                a_.movImm(RAX, 0);
+                return;
+            }
+            if (known) {
+                // Relaxed: no-op; Acquire: lfence; Release: sfence;
+                // AcqRel/SeqCst: full mfence.
+                if (ov == kOrderingAcquire) a_.lfence();
+                else if (ov == kOrderingRelease) a_.sfence();
+                else if (ov == kOrderingAcqRel || ov == kOrderingSeqCst) a_.mfence();
+                a_.movImm(RAX, 0);
+                return;
+            }
+            evalExpr(e->args[0]);
+            std::string done = newLabel("fence_done");
+            std::string acq = newLabel("fence_acq");
+            std::string rel = newLabel("fence_rel");
+            a_.test(RAX, RAX);
+            a_.jcc(E, done);
+            a_.cmpImm(RAX, static_cast<int32_t>(kOrderingAcquire));
+            a_.jcc(E, acq);
+            a_.cmpImm(RAX, static_cast<int32_t>(kOrderingRelease));
+            a_.jcc(E, rel);
+            a_.mfence();
+            a_.jmp(done);
+            a_.bind(acq);
+            a_.lfence();
+            a_.jmp(done);
+            a_.bind(rel);
+            a_.sfence();
+            a_.bind(done);
+            a_.movImm(RAX, 0);
+            return;
+        }
+        {
+            // Atomic*::new(v): allocate an 8-byte (16-byte aligned from the
+            // bump allocator) cell and store the initial value with a plain
+            // narrow store, truncating to the atomic width.
+            AtomicKind ak = AtomicKind::U32;
+            if (name.size() > 5 && name.compare(name.size() - 5, 5, "::new") == 0 &&
+                atomicKindFromName(name.substr(0, name.size() - 5), &ak)) {
+                if (target_ == X64Target::Windows) {
+                    unsupported(e->loc,
+                                "atomic types/memory ordering are not supported by the "
+                                "x86_64-windows target yet");
+                }
+                need(1);
+                int valSlot = allocSlot();
+                evalExpr(e->args[0]);
+                a_.mov(slotMem(valSlot), RAX);
+                a_.movImm(RDI, 8);
+                a_.call("h_rt_alloc");
+                a_.mov(R8, slotMem(valSlot));
+                int w = atomicWidthBytes(ak);
+                if (w == 1) a_.strb(R8, Mem::at(RAX, 0));
+                else if (w == 2) a_.strh(R8, Mem::at(RAX, 0));
+                else if (w == 4) a_.mov32(Mem::at(RAX, 0), R8);
+                else a_.mov(Mem::at(RAX, 0), R8);
+                return;
+            }
+        }
         if (name == "Mutex::new" || name == "RwLock::new" ||
             name == "Condvar::new" || name == "Once::new") {
             // Synchronization primitive constructors. The Windows target
@@ -7717,6 +8516,7 @@ struct X64Codegen::Impl {
             a_.mov(RAX, slotMem(dstSlot));
         } else if (t->kind == TypeKind::Struct) {
             auto fields = structFieldTypes(t);
+            StructLayout layout = layoutOfStruct(t);
             if (fields.size() > 0x0FFFFFFFFFFFFFFFULL) {
                 unsupported(SourceLoc{}, "struct is too large for the x64 backend");
             }
@@ -7724,21 +8524,20 @@ struct X64Codegen::Impl {
             for (auto& ft : fields) {
                 clones.push_back(needsClone(ft) ? ensureCloneHelper(ft) : "");
             }
-            a_.movImm(RDI, static_cast<uint64_t>(fields.size()) * 8);
+            a_.movImm(RDI, static_cast<uint64_t>(layout.size));
             a_.call("h_rt_alloc");
             int dstSlot = allocSlot();
             a_.mov(slotMem(dstSlot), RAX);
             for (size_t i = 0; i < fields.size(); ++i) {
-                int32_t off = static_cast<int32_t>(i * 8);
                 a_.mov(R8, slotMem(srcSlot));
                 if (clones[i].empty()) {
-                    a_.mov(RAX, Mem::at(R8, off));
+                    emitLoadFieldBits(R8, t, static_cast<int>(i), fields[i], RAX);
                 } else {
-                    a_.mov(RDI, Mem::at(R8, off));
+                    emitLoadFieldBits(R8, t, static_cast<int>(i), fields[i], RDI);
                     a_.call(clones[i]);
                 }
                 a_.mov(R8, slotMem(dstSlot));
-                a_.mov(Mem::at(R8, off), RAX);
+                emitStoreFieldBits(R8, t, static_cast<int>(i), fields[i], RAX);
             }
             a_.mov(RAX, slotMem(dstSlot));
         } else if (t->kind == TypeKind::Map) {
@@ -7869,7 +8668,8 @@ struct X64Codegen::Impl {
             a_.jmp("h_dyn_eq");
             return;
         }
-        if (t->kind == TypeKind::Int || t->kind == TypeKind::Bool) {
+        if (t->kind == TypeKind::Int || t->kind == TypeKind::Bool ||
+            t->kind == TypeKind::Pointer) {
             a_.cmp(RDI, RSI);
             a_.setcc(E, RAX);
             a_.movzx8(RAX, RAX);
@@ -8016,11 +8816,10 @@ struct X64Codegen::Impl {
             auto fields = structFieldTypes(t);
             for (size_t i = 0; i < fields.size(); ++i) {
                 std::string feq = ensureEqHelper(fields[i]);
-                int32_t off = static_cast<int32_t>(i * 8);
                 a_.mov(R8, slotMem(aSlot));
-                a_.mov(RDI, Mem::at(R8, off));
+                emitLoadFieldBits(R8, t, static_cast<int>(i), fields[i], RDI);
                 a_.mov(R8, slotMem(bSlot));
-                a_.mov(RSI, Mem::at(R8, off));
+                emitLoadFieldBits(R8, t, static_cast<int>(i), fields[i], RSI);
                 a_.call(feq);
                 a_.test(RAX, RAX);
                 a_.jcc(E, falseLabel);
@@ -8710,8 +9509,8 @@ struct X64Codegen::Impl {
                     }
                     int fs = allocSlot();
                     a_.mov(R8, slotMem(vSlot));
-                    a_.mov(R9, Mem::at(R8, static_cast<int32_t>(i * 8)));
-                    a_.mov(slotMem(fs), R9);
+                    emitLoadFieldBits(R8, t, static_cast<int>(i), fields[i], RAX);
+                    a_.mov(slotMem(fs), RAX);
                     appendValueSlot(fs, fields[i]);
                 }
                 appendConst(" }");
@@ -9344,10 +10143,10 @@ struct X64Codegen::Impl {
 
     // ------------------------------------------------------------------
     // Systems-programming slice (unsafe blocks/functions, raw pointers,
-    // volatile accesses, layout queries, repr attributes) is ARM64-only for
-    // now. Scan the resolved program up front and reject it with one clear
-    // diagnostic before any code emission. Kept self-contained so it can be
-    // dropped once the x64 backend implements these constructs.
+    // volatile accesses, layout queries, repr attributes) is implemented for
+    // x86-64 Linux; the x86-64 Windows target still rejects it. Scan the
+    // resolved program up front and reject it with one clear diagnostic
+    // before any code emission (no output binary).
     // ------------------------------------------------------------------
     bool typeMentionsSystems(const TypePtr& tIn, int depth = 0) const {
         if (depth > 128) return false;
@@ -9683,10 +10482,9 @@ struct X64Codegen::Impl {
 
     // ------------------------------------------------------------------
     // Atomic types, `Ordering` values, and the fence/compiler_fence builtins
-    // are part of the ARM64 systems-programming slice and are not implemented
-    // by the x64 backend (Linux or Windows). Scan the resolved program up
-    // front and reject it with one clear diagnostic before any code emission;
-    // kept self-contained so it can be dropped once x64 implements atomics.
+    // are implemented for x86-64 Linux; the x86-64 Windows target still
+    // rejects them. Scan the resolved program up front and reject it with one
+    // clear diagnostic before any code emission (no output binary).
     // ------------------------------------------------------------------
     bool typeMentionsAtomics(const TypePtr& tIn, int depth = 0) const {
         if (depth > 128) return false;
@@ -9818,9 +10616,15 @@ struct X64Codegen::Impl {
     std::vector<uint8_t> run(bool testMode, X64Target target) {
         target_ = target;
         const bool windows = target_ == X64Target::Windows;
-        rejectAtomicConstructs();
-        rejectSystemsConstructs();
         rejectArrayPatternsAndSet();
+        // The systems-programming slice (unsafe/raw pointers/volatile/layout/
+        // repr and atomics/Ordering/fence) is implemented for x86-64 Linux.
+        // The x86_64-windows target keeps the clear upfront whole-program
+        // reject before any code emission (no output binary).
+        if (windows) {
+            rejectAtomicConstructs();
+            rejectSystemsConstructs();
+        }
         if (testMode && windows) {
             unsupported(SourceLoc{}, "test mode is not supported by the x86_64-windows target yet");
         }

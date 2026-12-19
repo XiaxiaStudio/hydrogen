@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型/`dyn Trait`/Int 范围/结构体模式与同步原语 `Mutex`/`RwLock`/`Condvar`/`Once`（含守卫与 `with`/`wait`/`call_once`）：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与完整限制见 §14–§22：x86-64 Linux 语言面已无 `x64 backend:` 不支持项（跨目标审计 **172/172** 全部与 ARM64 golden 一致；`Iterator<T>` 协议、关联类型/泛型 trait 方法与 `Array.sort` 边界均逐字节一致；语言中并不存在用户自定义排序比较器——`sort()` 仅支持 Int/Float/String，与 ARM64 一致，详见 §21.3；同步原语 `Mutex`/`RwLock`/`Condvar`/`Once` 的运行时/布局/panic 文本/闭包 ABI 与 ARM64 一致，详见 §22），剩余仅为 ARM64 专属的数组模式/`Set<T>` 与系统编程切片（§4：unsafe/裸指针/volatile/布局/原子，x64 整程序前置拒绝）、x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频）、真实 x86-64/Windows 主机实机验证与性能优化，未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型/`dyn Trait`/Int 范围/结构体模式、同步原语 `Mutex`/`RwLock`/`Condvar`/`Once`（含守卫与 `with`/`wait`/`call_once`），以及系统编程 L0 切片（`unsafe`/裸指针/`addr_of`/volatile/`size_of`/`align_of`/`offset_of`/`#[repr(C|packed|align(N))]`、原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering`、`fence`/`compiler_fence`）：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与完整限制见 §14–§23：x86-64 Linux 语言面已无 `x64 backend:` 不支持项（跨目标审计 **189 用例：182 匹配 / 7 不支持**，已支持项全部与 ARM64 golden 一致；`Iterator<T>` 协议、关联类型/泛型 trait 方法与 `Array.sort` 边界均逐字节一致；语言中并不存在用户自定义排序比较器——`sort()` 仅支持 Int/Float/String，与 ARM64 一致，详见 §21.3；同步原语 `Mutex`/`RwLock`/`Condvar`/`Once` 的运行时/布局/panic 文本/闭包 ABI 与 ARM64 一致，详见 §22；系统编程切片 `unsafe`/裸指针/volatile/布局/repr 与原子/Ordering/fence 的运行时/布局/panic 文本/指令语义与 ARM64 一致，详见 §23），剩余为 ARM64 专属的数组模式/`Set<T>`（x64 整程序前置拒绝）、x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频；系统编程切片与同步原语在 Windows 目标保持清晰前置拒绝且不产出二进制）、真实 x86-64/Windows 主机实机验证与性能优化，未发布。
 
 ## 1. 目标与约束
 
@@ -854,3 +854,90 @@
 - 与 ARM64 的唯一实现差异是原子指令序列（x86-64 使用显式 `LOCK CMPXCHG` + TSO 普通加载/存储，而非 `ldaxr/stlxr/ldar/stlr`）与线程身份来源（`arch_prctl(ARCH_GET_FS)+1` 而非 `TPIDR_EL0+1`）；布局、futex 值/唤醒次数、panic 文本、闭包 ABI（初始化闭包无参数、x64 `R10=closure+8`）与语义一致。
 - 性能注意：每次需要持有者 id 的操作（`lock`/`try_lock`/`unlock`、RwLock 读/写/解锁、`once` 之外的 `Condvar.wait` 重加锁等）都会调用一次 `arch_prctl(ARCH_GET_FS)` 读取 FS 基址并 +1（x86-64 基线指令集没有 `rdfsbase`；未使用 FSGSBASE 以避免额外 CPU 特性依赖）。语义正确、测试均在预算内，但临界区固定开销高于 ARM64 的 `TPIDR_EL0` 读取，属后续性能优化项（例如仅在需要 owner 校验的路径读取、或用 `rdfsbase` 探测/缓存线程 id）。
 - 验证局限：本工作树所有 x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；真实 x86-64 硬件/WSL2 与 Windows 主机未运行；`Asm::cmpxchg` 为新增编码器指令（`LOCK` 前缀 + `0F B1 /r`），已由 objdump/capstone 与 `atomic.elf` 验证，但未在真实 x86-64 CPU 上实测。
+
+## 23. 系统编程 L0 切片：`unsafe`/裸指针/volatile/布局/repr 与原子/Ordering/fence（0.5.0-dev）
+
+> 本节记录 x86-64 Linux 后端对 ARM64 系统编程 L0 切片（commit `390ed1f` / merge `4519d38`：unsafe/裸指针/volatile/布局/repr；commit `63f237b` / merge `466371b`：原子/Ordering/fence）的代码生成移植。改动集中在 `src/x64_codegen.cpp`、`src/x64.hpp`/`src/x64.cpp`、`tests/x64/**`、`tests/x64/run_x64_tests.py` 与本文件；`src/native_*`、`src/parser.cpp`、`src/sema.cpp`、`src/types.cpp`、`src/ast.hpp`、`src/x64_runtime.*`、`src/x64_win.cpp`、`src/pe64.*`、`src/main.cpp` 均未改动（语法、类型检查、布局计算、LSP、格式化全部复用共享实现）。`src/x64_runtime.*` 无需新增运行时辅助：bump 分配器 `h_rt_alloc` 已返回 16 字节对齐（因此原子单元 8 字节对齐）且永不回收、零初始化；`h_rt_panic` 已提供统一 panic 文本/exit 101。x86-64 Linux 语言面至此已无 `x64 backend:` 不支持项；`x86_64-windows` 目标继续在生成代码前整体拒绝系统编程切片（保留 `... are not supported by the x86_64-windows target yet` 诊断且不产出文件）。§22.4 的跨目标审计“172/172”由本节解除：10 个系统/原子语料全部解锁，达到 **182/182 matched、0 unsupported、0 failures**。
+
+### 23.1 裸指针、`unsafe`、volatile 与 repr 布局（`src/x64_codegen.cpp`）
+
+- **指针表示**：`*const T`/`*mut T` 是 64 位地址，活值在 RAX（与 Int 相同），栈槽/数组元素/结构体字段/枚举负载/Map 值均为 8 字节。`needsClone` 对指针为 false（复制地址，不深克隆所指对象）；`typeKey` 新增 `P(m|c)<pointee>Z`。`checkValueTypeRec` 在 Linux 目标递归校验 pointee 并接受指针（递归类型经指针断开，如 `struct Node { next: *const Node }` 由既有 `active` 集合截断），Windows 目标仍报 `type '...' is not supported by the x86_64-windows target yet`。
+- **取地址**（`addr_of`/`addr_of_mut` 内建，`emitPlaceAddr`）：局部变量取 `lea RAX, [rbp-8*slot]`（即保存该变量 8 字节值/结构体句柄的槽地址，与 SPEC §14.2 一致）；结构体字段 = 求值基址（结构体句柄）+ `computeStructLayout` 偏移；数组元素 = 数组头 `arr+16+idx*8`（带无符号越界检查，越界 `panic: array index out of bounds`）；`*p` 直接返回指针值（`addr_of(*p)` 与 `p` 同址）。x64 后端原本就把所有局部变量和临时值放在 8 字节栈槽中，**没有任何标量寄存器提升**，因此取地址天然稳定，无需像 ARM64 那样为含 `addr_of` 的函数关闭提升。
+- **解引用与写**：`Unary "*"` 读（`emitLoadThroughPtr`）：Bool `movzx8`，Float 读位模式进 XMM0，Unit 返回 0，其余（Int/指针/聚合句柄）8 字节 `mov`；聚合读返回借用句柄，所有所有权位置（let/赋值/返回/聚合字面量/闭包捕获/写指针等）仍由既有的 `maybeCloneValue` 按值深克隆，`p.read()` 则按 ARM64 显式克隆聚合。`*p = v`/`*p += v` 等复合赋值与 `p.write(v)` 按 `pointerValueWidth`（Bool 1 字节 `strb`、Unit 0 字节 no-op、其余 8 字节；Float 位模式 8 字节）写回；`read`/`read_volatile` 各发射恰好一条加载、`write`/`write_volatile` 各发射恰好一条存储（聚合为句柄加载/存储 + 克隆），编译器不做 DCE/重排。`(*p).field`、`arr[i].field`、`*p` 作为可变 place 均接入 `emitAssignToAddress`/`emitLValueAddr`。
+- **指针方法**（`emitPointerMethod`）：`is_null`（地址==0，`sete`+`movzx8`）、`add`/`sub`/`offset`/`byte_add`/`byte_sub`（按 `n*typeSizeOf(pointee)` 或 1 字节缩放；pointee 为 `Unit` 时 no-op 但计数仍求值；负偏移按二进制补码）、`read`/`read_volatile`/`write`/`write_volatile`。求值顺序与 ARM64 相同（接收者先于参数；`write` 先地址后值）。
+- **转换与比较**：`expr as Type` 求值操作数即完成——支持的 `Int`↔裸指针、裸指针↔裸指针、`Int`↔`Int` 在 x64 上都是保留 64 位位模式（无符号/截断语义与 ARM64 的 no-op 一致；H 只有 64 位 Int）。`*mut T`→`*const T` 隐式转换由共享 sema 改类型，代码生成原样传递地址。指针 `==`/`!=` 在 `evalCompare` 与 `emitEqHelper` 中按地址 `cmp`（结构体/数组/枚举内嵌指针字段的相等、trait 对象相等 thunk 也经此路径）；`isDynComparable` 对指针返回 true，与 ARM64 一致。
+- **全类型位置**：指针可作为局部/参数/返回/结构体/枚举/Array/Map 值/Option/Result/Box/闭包捕获/泛型实参与 type key；代码生成的 `requireValueType`/`typeKey`/`checkInstantiationType` 均接受。指针不可格式化/排序/作 Map 键（共享 sema 拒绝；结构体内嵌指针在格式化辅助函数发射时报 `cannot format a value of type '...'`，与 ARM64 相同）。
+- **布局/repr**：所有 x64 结构体字段访问改为 `computeStructLayout(sdef, args)`（`src/types.cpp` 共享，支持 `#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`/组合与泛型实参实例化；默认布局保持 i*8、n*8、align 8、空结构体 0/1 不变）。字段存储宽度：Bool 1 字节、Unit 0 字节、其余 8 字节；偏移来自布局（`emitLoadFieldBits`/`emitStoreFieldBits`/`emitAddOffset`）。x86 允许非对齐 8 字节 `mov`，因此 `repr(packed)` 字段直接按偏移读写、无需拆分。已接入的**全部**结构体处理路径：
+  - 字段读/写/复合赋值（`evalField`、`evalAssign`、`emitAssignToAddress`、`emitLValueAddr`、`emitPlaceAddr`）；
+  - 结构体字面量（`evalStructInit` 按 `layout.size` 分配、按偏移/宽度存字段；`Addr_of` 字段偏移与 `offset_of` 一致）；
+  - 深克隆辅助函数（`emitCloneHelper` 按 `layout.size` 分配并逐字段宽读写/克隆）；
+  - 相等辅助函数（`emitEqHelper`）、格式化辅助函数（`emitStrHelper`）；
+  - 结构体模式匹配（`emitPatternMatch` 按偏移/宽度取字段到临时槽）；
+  - 函数字段调用（`FieldFunction` 分支按偏移/宽度取闭包句柄）；
+  - `dyn Trait` 包装（vtable 的 clone/eq/str thunk 分别调用上述结构体辅助函数；`Box<dyn>`/`Array<dyn>` 等按动态克隆走同一路径）；
+  - 数组/Box/Map/Option/Result/泛型/闭包内的结构体值（句柄为 8 字节，解引用路径经上述字段/克隆/相等/格式化辅助函数）。
+- **布局查询**：`size_of::<T>()`/`align_of::<T>()`/`offset_of::<T>("field")` 由共享 sema 在编译期求值（含泛型实参实例化、指针 8/8、Atomic/Ordering 8/8、枚举句柄 8/8），x64 `evalBuiltinCall` 直接发射 `e->int_value` 立即数，无运行时计算。
+- **限制**：字段偏移/结构体大小超 32 位（>2 GiB）的极端声明被明确拒绝（`struct field offset is too large for the x64 backend`，实际不可分配）；其余语义/UB 契约与 ARM64 一致（无生命周期/别名/空指针/对齐检查）。
+
+### 23.2 原子类型、`Ordering` 与屏障（`src/x64_codegen.cpp`、`src/x64.hpp`/`src/x64.cpp`）
+
+- **类型与句柄**：`checkValueTypeRec` 在 Linux 目标接受 `Atomic`/`Ordering`；`typeKey` 为 `Tb/Te/Th/Tw/Td/Tz`（Bool/U8/U16/U32/U64/Usize）与 `Q`；`needsClone=false`（复制句柄）。`Atomic*::new(v)`（`evalBuiltinCall`）求值后调用 `h_rt_alloc(8)`（16 字节对齐 bump 分配、零初始化、永不回收）得到 8 字节单元，并用普通窄存储（`strb`/`strh`/`mov32`/`mov`）写入截断后的初始值（`AtomicBool` 0/1）。句柄在结构体/Array/Map/Option/Result/Box/Mutex/dyn 负载/闭包捕获/递归类型中均按指针复制共享同一单元；`Ordering` 是 8 字节 Int 标量（0..4），`Ordering::Relaxed/Acquire/Release/AcqRel/SeqCst` 在 `evalIdent` 的 `BuiltinConst` 分支发射立即数；`const O: Ordering = ...` 经既有惰性常量路径存为 8 字节值。
+- **宽度/截断/零扩展**：`AtomicBool`/`AtomicU8` 1 字节、`AtomicU16` 2 字节、`AtomicU32` 4 字节、`AtomicU64`/`AtomicUsize` 8 字节。值参数（`new`/`store`/`swap`/`compare_exchange` 的 current/new/`fetch_*` 操作数）经窄存储或寄存器掩码截断到宽度；加载用 `movzx8`/`ldrh`/`mov32`（零扩展）/`mov` 64 位；`AtomicU64`/`Usize` 读回完整位模式（高位为 1 时为负 Int）。`AtomicBool` 只支持 load/store/swap/CAS/weak，`fetch_*` 由共享 sema 拒绝。
+- **x86-64 指令方案**（单元 8 字节对齐；`<w>` 为 1/2/4/8 字节，分别使用 AL/AX/EAX/RAX 与 8/16/32/64 位内存操作数；x86 TSO 下普通加载即 acquire、普通存储即 release）：
+
+| 操作 / 序 | Relaxed | Acquire | Release | AcqRel | SeqCst |
+|---|---|---|---|---|---|
+| `load` | 类型化 `mov`/`movzx` | 同左（TSO 加载即 acquire） | —（sema 拒绝） | —（sema 拒绝） | 类型化 `mov` + `mfence`（保守，对应 ARM64 SeqCst load 后额外 DMB） |
+| `store` | 类型化 `mov` | —（sema 拒绝） | 同左（TSO 存储即 release） | —（sema 拒绝） | 类型化 `mov` + `mfence` |
+| `swap` | `xchg r/m<w>, r`（内存目标隐含 LOCK，满屏障） | 同左 | 同左 | 同左 | 同左 |
+| `fetch_add`/`fetch_sub` | `lock xadd r/m<w>, r`（旧值在 r；`sub` 加二进制补码取负的操作数，均按模 2^宽度回绕） | 同左 | 同左 | 同左 | 同左 |
+| `fetch_and`/`or`/`xor` | `lock cmpxchg r/m<w>, r` 循环（期望在累加器；失败取实际值重试；返回旧值） | 同左 | 同左 | 同左 | 同左 |
+| `compare_exchange(_weak)` | 单次 `lock cmpxchg r/m<w>, r`（期望在 AL/AX/EAX/RAX；成功 `Result::Ok(旧值)`，失败累加器=实际值→`Result::Err(实际值)`） | 同左 | 同左 | 同左 | 同左 |
+
+  - 所有带 LOCK 的 x86 指令本身是满内存屏障并参与全局 SeqCst 序；因此所有序的 RMW/CAS 使用同一 LOCK 序列（强于 Relaxed/Acquire/Release/AcqRel 所需，且满足 SeqCst），无需额外 `mfence`。`load`/`store` 的 SeqCst 额外加 `mfence` 是保守方案（简单且与 ARM64 保守 DMB 方案对应；x86 上 SeqCst load 其实可用普通 `mov`，SeqCst store 也可用 `xchg`，本实现选择 `mov`+`mfence`）。
+  - `compare_exchange_weak` 与强版本相同（x86 单次 `lock cmpxchg` 不会虚假失败，弱版本直接等价于强版本，符合 SPEC 契约）。
+  - `fetch_and/or/xor` 用 `lock cmpxchg` 循环而非“lock and/or/xor”是因为 x86 的 `and`/`or`/`xor` 不返回旧值（且 `lock and/or/xor` 不产生旧值）；循环每次从当前值计算新值（两侧均已零扩展/截断到宽度）并 `cmpxchg`，失败时把实际值零扩展后重试。`fetch_add/sub` 用 `lock xadd` 直接返回旧值；`swap` 用隐含 LOCK 的 `xchg` 返回旧值。
+  - **动态序值校验**：非直接 `Ordering::X` 实参走运行时路径，指令序列与常量序相同（RMW/CAS 同 LOCK 序列；load/store 分支到类型化加载/存储并在 `==4` 时 `mfence`）。校验与 panic 文本逐字节镜像 ARM64：`load` 仅允许 0/1/4，否则 `invalid ordering for atomic load (load allows Relaxed, Acquire, or SeqCst)`；`store` 仅允许 0/2/4，否则 `invalid ordering for atomic store (store allows Relaxed, Release, or SeqCst)`；RMW 允许 0..4，否则 `invalid memory ordering value`；CAS 先校验两个序值范围（`invalid memory ordering value`），再校验 failure 仅允许 0/1/4（`invalid failure ordering for compare_exchange (failure must be Relaxed, Acquire, or SeqCst)`），最后校验 `failure=Acquire` 要求 success≠Relaxed、`failure=SeqCst` 要求 success=SeqCst（`failure ordering cannot be stronger than success ordering`），校验顺序与 ARM64 一致。
+  - `fence(order)`：常量 `Relaxed` 不发指令、`Acquire`→`lfence`、`Release`→`sfence`、`AcqRel`/`SeqCst`→`mfence`；动态序在运行时判 0/1/2，其余（3/4）走 `mfence`（与 ARM64 动态分支一致）。`compiler_fence(order)`：五种序均合法、不发射机器指令（动态实参仍求值），仅返回 Unit=0。
+  - **内存模型契约**：x86-64 TSO 下普通加载为 acquire、普通存储为 release；`lock xadd`/`lock cmpxchg`/`xchg` 为满屏障且构成全局 SC 序；SeqCst 的 load/store 追加 `mfence`；`fence` 语义如上。据此 Relaxed 访问 + `fence(Release)`/`fence(Acquire)`、Release/Acquire 原子对提供 happens-before（与 ARM64 相同的用户契约）；H 不做数据竞争检测。
+- **新增 `Asm` 指令**（`src/x64.hpp`/`src/x64.cpp`；与既有 `cmpxchg`/`xchg` 并存）：
+  - `ldrh`/`movzx16`（`0F B7 /r` + REX.W；`ldrh` 内存形式零扩展）、`strh`（`66 89 /r`）；`mov32(dst, Mem)`（`8B /r`，零扩展）与 `mov32(Mem, src)`（`89 /r`，截断低 32 位）；
+  - `xchg8`（`86 /r`）、`xchg16`（`66 87 /r`）、`xchg32`（`87 /r`）；8 位寄存器的 4..7 号（SPL/BPL/SIL/DIL）按需强制 REX 前缀；
+  - `xadd8`（`F0 0F C0 /r`）、`xadd16`（`66 F0 0F C1 /r`）、`xadd32`（`F0 0F C1 /r`）、`xadd64`（`F0 48 0F C1 /r`，REX.B/R 按需）；
+  - `cmpxchg8`（`F0 0F B0 /r`）、`cmpxchg16`（`66 F0 0F B1 /r`）、`cmpxchg32`（`F0 0F B1 /r`）；既有 64 位 `cmpxchg` 为 `F0 48 0F B1 /r`；
+  - `lfence`（`0F AE E8`）、`sfence`（`0F AE F8`）、`mfence`（`0F AE F0`）。
+  - 所有新编码已用 capstone 5 与 GNU `x86_64-linux-gnu-objdump` 双反汇编逐条核对（前缀顺序：legacy `66`/`F0` 在 REX 之前；`lock xadd`/`lock cmpxchg` 显式 `F0`；`xchg` 内存目标不加 `F0` 因隐含 LOCK）；`tests/tools/x64_selftest.cpp` 未在本次改动范围内，既有 selftest 仍全过，新指令由 x64 原子夹具在 qemu 下实际执行验证。
+- **Windows 目标**：`run()` 仅对 `x86_64-windows` 调用 `rejectSystemsConstructs`/`rejectAtomicConstructs`（保留原诊断：`unsafe blocks/functions, raw pointers, volatile access, layout queries, and repr attributes are not supported by the x86_64-windows target yet` 与 `atomic types/memory ordering are not supported by the x86_64-windows target yet`），不产出 PE 文件；`checkValueTypeRec`/构造器/方法层也保留 Windows 拒绝分支。纯语言 Windows 夹具行为不变。
+
+### 23.3 测试与夹具（`tests/x64/**`、`tests/x64/run_x64_tests.py`）
+
+- **解锁语料（10 个）**：从 `tests/run` 复制 5 个 `systems_*`（`systems_raw_ptr_basic`、`systems_raw_ptr_layout`、`systems_volatile`、`systems_layout_queries`、`systems_ptr_generics`）与 5 个 `systems_atomic_*`（`systems_atomic_counter`、`systems_atomic_cas`、`systems_atomic_widths`、`systems_atomic_fence_order`、`systems_atomic_handles`）的 `.hy`/`.out` 到 `tests/x64/`，golden 与 ARM64 逐字节一致；跨目标审计由 **172 matched / 10 unsupported** 变为 **total=182 matched=182 unsupported=0 failures=0**（`compiled_no_golden=0`）。
+- **新增 x64 夹具（8 个；`.out`/`.err`/`.exit` 均由 ARM64 原生后端采集，并在相同最小环境下与 `--target=x86_64-linux` + `qemu-x86_64-static` 输出/退出码/stderr 逐字节比对）**：
+  - `systems_ptr_repr_edges`：repr(C)/packed/align(N)/嵌套/泛型结构体布局查询与指针偏移字段改写（含 unaligned 8 字节读写、对齐字段、`addr_of` 字段相对句柄偏移校验）；指针负偏移（`sub`/`offset(-1)`/`byte_sub`）、`Int` 往返（含 `-1 as *mut Int`）、指针↔指针转换、`*mut→*const` 隐式转换（含函数参数）、空指针/is_null、`Unit` 指针算术 no-op；packed 结构体指针缩放（`add(2)` = 2*size_of::<Packed>()）与 Bool 指针缩放、`*p` 复合赋值/读写/`read`/`write`、聚合解引用克隆语义、`addr_of_mut` 数组元素与 `addr_of(*p)`/`addr_of_mut(*p)`；volatile Bool/Int/Float 与 packed/聚合 volatile；指针在 repr(C) 结构体/Array/Map/Box/Option/闭包/泛型函数中；repr 结构体格式化/相等/克隆/模式匹配/数组元素克隆/Box repr 结构体；`*mut` 指针经 `ptr_id` 传参的隐式 coercion。
+  - `systems_repr_dyn`：`dyn Trait` 负载为 repr(C) 与 repr(packed) 结构体时的 vtable clone/eq/str thunk（值语义克隆、动态相等、格式化、数组/Box 元素深克隆）。
+  - `systems_atomic_edges`：AtomicBool/U8/U16/U32/U64/Usize 全部宽度截断/回绕/零扩展、`fetch_add/sub/and/or/xor` 旧值、swap、CAS/weak 成功与失败 `Result` 值、五种 `Ordering` 常量分别用于 load/store/swap/fetch/CAS、动态 Ordering 合法路径（load/store/swap/fetch/CAS 含动态 success/failure 组合）、`fence`/`compiler_fence` 全部常量与动态参数、Atomic 在 repr(C) 结构体/泛型结构体/Array 中共享句柄。
+  - `systems_atomic_threads`：4 线程 `fetch_add`/`fetch_sub` 计数、3 线程 CAS 自旋计数、Release/Acquire + SeqCst fence 消息传递、跨线程共享结构体原子字段、3 线程 SeqCst `fetch_add`、Mutex 负载中的原子句柄共享。
+  - 4 个动态序 panic 夹具（`.exit`=101，`.out` 为空，`.err` 与 ARM64 panic 输出逐字节一致）：`systems_ordering_panic_load`（`panic: invalid ordering for atomic load (load allows Relaxed, Acquire, or SeqCst)`）、`systems_ordering_panic_store`（`panic: invalid ordering for atomic store (store allows Relaxed, Release, or SeqCst)`）、`systems_ordering_panic_cas_fail`（`panic: invalid failure ordering for compare_exchange (failure must be Relaxed, Acquire, or SeqCst)`）、`systems_ordering_panic_cas_strength`（`panic: failure ordering cannot be stronger than success ordering`）。
+- **Windows 拒绝检查（3 项 CLI 检查，`run_x64_tests.py::test_windows_systems_reject`）**：`windows-target-reject-pointers`（`systems_raw_ptr_basic.hy`）、`windows-target-reject-repr`（`systems_raw_ptr_layout.hy`）期望 systems 总诊断，`windows-target-reject-atomics`（`systems_atomic_widths.hy`）期望 atomic 总诊断；均要求退出码 1、stderr 含目标专属诊断且不写输出文件。
+- **夹具计数**：`tests/x64/run_x64_tests.py` **251 passed, 0 failed** = **212** 正向/panic 夹具（194 基线 + 18 新增：10 语料复制 + 8 新夹具）+ 1 unsupported + 14 FFI 检查 + **24** CLI/ELF（21 + 3 Windows 拒绝）。
+
+### 23.4 验证（2026-12-20，ARM64 Linux 主机 + `qemu-x86_64-static`；Windows 主机关闭）
+
+- `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
+- `python3 tests/run_tests.py`：**546 passed, 0 failed**（与基线一致；含 `fmt/repo_clean`，新增夹具均已 `hydrogen fmt` 格式化）。
+- `python3 tests/native_diff.py --write-report`：**TOTAL: 349/349 passed, 0 failed**（ARM64 后端未改动；仅报告哈希/时间 churn，提交前恢复 `tests/native_diff_report.md` 避免无关改动）。
+- `python3 tests/x64/run_x64_tests.py`：**251 passed, 0 failed**（212 正向/panic + 1 unsupported + 14 FFI + 24 CLI/ELF；基线 230）。
+- `python3 tests/x64_corpus_audit.py`：**total=182 matched=182 unsupported=0 compiled_no_golden=0 failures=0**（基线 172 matched / 10 unsupported）。
+- `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**；`python3 tests/games/run_game_tests.py`：**38 passed, 0 failed**。
+- `python3 tests/windows/run_windows_tests.py`（本地）：**174 passed, 0 failed**（Windows 目标对系统编程切片/原子保持清晰拒绝且 PE 输出不变）。
+- `bash tests/run_sanitizers.sh`：通过（sanitized 编译器下前端/native 扫描 + x64 全量夹具 **251/251**，无 ASan/UBSan 报告）。
+- 跨实现差分：18 个新增/复制的系统与原子夹具的 ARM64 原生后端 stdout/stderr/退出码与 x64+qemu 逐字节一致；多线程夹具（`systems_atomic_threads`）在 x64 下重复运行 3 次输出稳定。
+
+### 23.5 限制与剩余工作
+
+- **x86-64 Linux 语言面已完整**：系统编程 L0 切片为最后一块 `x64 backend:` 不支持项；剩余为 x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频；系统编程切片与同步原语在 Windows 目标保持清晰前置拒绝且不产出二进制）、真实 x86-64/Windows 主机实机验证与性能优化。
+- **系统切片限制（与 ARM64 相同）**：无生命周期/别名/有效性/对齐/边界运行时检查；空指针解引用、悬垂/无效/越界指针、通过指针读写未初始化内存属 UB；无 `Drop`/RAII/借用检查/`&T`；`addr_of` 不能用于字面量/运算结果/字符串元素/Map 元素/`Array<Bool>` 元素/闭包按值捕获变量（共享 sema 诊断与 ARM64 一致；注意 x64 的数组元素槽实际均为 8 字节、`Array<Bool>` 并未位打包，但为跨后端一致仍保留该拒绝）；`repr` 仅作用于结构体，枚举布局固定为 8 字节堆句柄；无内联汇编/naked 函数/调用约定属性/`no_std` core。
+- **原子/屏障限制（与 ARM64 相同）**：无 `AtomicPtr`、有符号/128 位原子、`fetch_min/max/nand/update`、`wait/wake`、`get_mut`/`into_inner`、静态/常量原子初始化；无 `Default`/`Clone`/`Drop`/格式化/相等/排序/Map 键/trait 实现；无按位置 SC 证明或形式化内存模型验证。`Ordering` 只有 5 个常量且不能运算/比较/转 Int，因此 `invalid memory ordering value`（RMW 动态序范围校验）与 CAS 校验分支中的越界路径在 H 源程序中不可达，仅作与 ARM64 相同的防御性保留。
+- **x86 实现取舍**：SeqCst load/store 采用 `mov`+`mfence` 保守方案（非最小屏障）；RMW/CAS 一律为 LOCK 指令（满屏障，按序统一序列，无 ARM64 那样的 LDXR/STXR 独占重试或 LSE 优化）；`fetch_and/or/xor` 为 `lock cmpxchg` 循环（高竞争下可能自旋）；所有原子单元 8 字节、bump 分配不回收；无退避/yield。性能未调优（LOCK 前缀成本、普通 load/store 的 RMW 简化、SeqCst 两张 `mfence`）。
+- **新增编码器指令验证范围**：`ldrh`/`strh`/`movzx16`/`mov32(mem)`/`xchg8/16/32`/`xadd8/16/32/64`/`cmpxchg8/16/32`/`lfence`/`sfence`/`mfence` 已由 capstone 与 GNU x86-64 objdump 反汇编核对并经 qemu 下原子夹具执行；`tests/tools/x64_selftest.cpp` 未修改（不在本次写入范围），真实 x86-64 CPU 上尚未实测；`Asm` 原有 `xchg`/`cmpxchg` 编码不变。
+- **验证局限**：所有 x64 运行验证在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；真实 x86-64 硬件/WSL2 与 Windows 主机未运行（`win` 主机关闭）。`x86_64-windows` 目标仅验证了清晰拒绝与无输出，未实现系统编程切片/原子（属 W1–W5 之后的 Windows 语言面工作）。

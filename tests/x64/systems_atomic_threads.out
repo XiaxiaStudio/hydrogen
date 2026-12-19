@@ -1,0 +1,6 @@
+counter 600
+cas 450
+handshake 1234567890123 true
+shared 15 15 true
+seqcst 300
+mutex 9

@@ -1322,6 +1322,36 @@ def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
     )
 
 
+def test_windows_systems_reject(res: Results, tmp: pathlib.Path) -> None:
+    """The systems L0 slices are implemented for x86-64 Linux only; the
+    x86_64-windows target keeps its clear upfront whole-program rejects (and
+    must not write an output binary)."""
+    env = minimal_env()
+    msg_sys = ("unsafe blocks/functions, raw pointers, volatile access, layout queries, "
+               "and repr attributes are not supported by the x86_64-windows target yet")
+    msg_atomic = "atomic types/memory ordering are not supported by the x86_64-windows target yet"
+    cases = [
+        ("windows-target-reject-pointers", "systems_raw_ptr_basic.hy", msg_sys),
+        ("windows-target-reject-repr", "systems_raw_ptr_layout.hy", msg_sys),
+        ("windows-target-reject-atomics", "systems_atomic_widths.hy", msg_atomic),
+    ]
+    for name, fixture, needle in cases:
+        out = tmp / f"{name}.exe"
+        if out.exists():
+            out.unlink()
+        p = run_cmd(
+            [str(HYDROGEN), "build", str(X64_DIR / fixture), "--target=x86_64-windows",
+             "-o", str(out)],
+            cwd=tmp,
+            env=env,
+        )
+        res.check(
+            name,
+            p.returncode == 1 and needle in p.stderr and not out.exists(),
+            f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={out.exists()}",
+        )
+
+
 def main(argv: list[str]) -> int:
     qemu_arg = None
     i = 0
@@ -1361,6 +1391,7 @@ def main(argv: list[str]) -> int:
         test_ffi(res, tmp, qemu)
         test_unsupported(res, tmp)
         test_cli(res, tmp, qemu)
+        test_windows_systems_reject(res, tmp)
     return res.summary()
 
 

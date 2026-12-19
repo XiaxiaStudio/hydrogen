@@ -1,0 +1,39 @@
+lay 24 8 16
+lay2 8 8 8
+bool false false true
+bool2 false false
+boolcas false true true
+b2 ok false
+u8 ops 250 4 250 10 58 -> 197
+u8 swap 197 -> 44
+u8 store-1 255
+u8 cas1 Err(255) 255
+u8 cas2 Ok(255) 44
+u8 wrap 0 255 254 -> 255
+u16 ops 65530 4 65530 65280 65290 -> 61685
+u16 swap 61685 -> 4464
+u16 store-1 65535
+u16 cas1 Err(65535) 65535
+u16 cas2 Ok(65535) 4464
+u16 wrap 0 65535
+u32 ops 4294967290 4 4294967295 255 255 -> 207
+u32 trunc 5
+u32 cas1 Ok(5) 9
+u32 cas2 Ok(9) Err(10) 10
+u32 wrap 0 4294967295
+u64 ops 4294967296 8589934592 8589934593 8589934592 -> -8589934593
+u64 -1 -1 -1 0
+u64 cas1 Ok(0)
+u64 cas2 Ok(-2) -3
+usize 0 5 42 2 3 -> 1
+ordl 7 7 7
+ords 10 11
+ordrmw 20 21 20 20 23 -> 22
+ordcas Ok(40) Ok(41) Ok(42) Ok(43) Ok(44) Err(45)
+ordfinal 45
+dyn 3 3 3 4 5 Ok(5) Ok(6) -> 7 9
+dynfinal 8
+fences ok
+af false 1 false 16
+ag 8 8 t
+aa 4 9

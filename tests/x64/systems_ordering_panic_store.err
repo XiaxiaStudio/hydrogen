@@ -1,0 +1,1 @@
+panic: invalid ordering for atomic store (store allows Relaxed, Release, or SeqCst)

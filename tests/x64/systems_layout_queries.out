@@ -1,0 +1,9 @@
+prims 1 1 8 0 1
+handles 8 8 8 8 8
+ptrs 8 8 8 8
+empty 0 1
+default 16 8 0 8 8
+slot 16 16 0 8
+pair 2 1 0 1
+pair-int 16 8 0 8
+path 24 8 0 8 16

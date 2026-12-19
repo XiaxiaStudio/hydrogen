@@ -1,0 +1,8 @@
+dyn 7 7 9
+fmt CItem { flag: true, n: 7, label: c } | CItem { flag: true, n: 7, label: c }
+eq true true false
+pdyn 41 41 42
+pfmt PItem { tag: false, n: 41 } | PItem { tag: false, n: 41 }
+peq true true
+arrdyn 3 4 true
+boxdyn 6 5
