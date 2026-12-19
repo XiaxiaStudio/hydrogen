@@ -1,0 +1,17 @@
+f_with=3
+f_now=3.25 f_get=3.25
+nan_not_self=true nan_fmt=nan
+s=alpha-beta-gamma s1=alpha-beta sfin=alpha-beta-gamma
+p_before=Point { x: 1, y: 2 } after=Point { x: 10, y: 2 } with=Point { x: 12, y: 8 }
+arr=[1, 2, 3, 4] ret=[1, 2, 3, 4]
+map_len=2 ins_len=2
+enum=A(5) enum2=B(beta)
+opt_none=0
+opt_some=4
+bool=false now=false
+unit=()
+rwf=2.5 w=3.75 now=3.75
+rws=s now=s!
+rwp=Point { x: 3, y: 4 } now=Point { x: 30, y: 4 }
+guard_copy=Point { x: 1, y: 2 } Point { x: 1, y: 2 }
+alias_guard=Point { x: 1, y: 2 }

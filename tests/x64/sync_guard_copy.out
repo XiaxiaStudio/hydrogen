@@ -1,0 +1,8 @@
+copy_sees=Point { x: 10, y: 2 } orig_sees=Point { x: 10, y: 2 }
+relock=Point { x: 10, y: 2 }
+read=5
+after_finish=6
+arr_guard=7
+arr_relock=7
+ret_guard=42
+ret_rguard=abc

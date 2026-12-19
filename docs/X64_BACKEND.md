@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64 与 `Box<T>`/递归类型/`dyn Trait`/Int 范围/结构体模式：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与完整限制见 §14–§21：x86-64 Linux 语言面已无 `x64 backend:` 不支持项（跨目标审计 166/172 全部与 ARM64 golden 一致；`Iterator<T>` 协议、关联类型/泛型 trait 方法与 `Array.sort` 边界均逐字节一致；语言中并不存在用户自定义排序比较器——`sort()` 仅支持 Int/Float/String，与 ARM64 一致，详见 §21.3），剩余仅为同步原语 Mutex/RwLock/Condvar/Once 的 x64 接入（当前清晰前置拒绝）、x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频）、真实 x86-64/Windows 主机实机验证与性能优化，未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型/`dyn Trait`/Int 范围/结构体模式与同步原语 `Mutex`/`RwLock`/`Condvar`/`Once`（含守卫与 `with`/`wait`/`call_once`）：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与完整限制见 §14–§22：x86-64 Linux 语言面已无 `x64 backend:` 不支持项（跨目标审计 **172/172** 全部与 ARM64 golden 一致；`Iterator<T>` 协议、关联类型/泛型 trait 方法与 `Array.sort` 边界均逐字节一致；语言中并不存在用户自定义排序比较器——`sort()` 仅支持 Int/Float/String，与 ARM64 一致，详见 §21.3；同步原语 `Mutex`/`RwLock`/`Condvar`/`Once` 的运行时/布局/panic 文本/闭包 ABI 与 ARM64 一致，详见 §22），剩余仅为 x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频）、真实 x86-64/Windows 主机实机验证与性能优化，未发布。
 
 ## 1. 目标与约束
 
@@ -783,3 +783,74 @@
 - `zip` 在右侧较短时会先拉取并丢弃左侧一个元素，`skip`/`take` 的负数语义为 take 空、skip 不跳过，`rev` 急切物化，`for` 对迭代器变量/字段做快照——这些都与 ARM64 逐字节一致并被新夹具钉死，不能按“更直观”的语义随意更改。
 - `Iterator<T>` 自身不可格式化/相等比较（sema 拒绝，与 ARM64 一致）；含 Iterator 字段的聚合的格式化在代码生成阶段以 `cannot format a value of type 'Iterator<...>'` 清晰诊断（对齐 ARM64 报错文本，仅前缀为 `x64 backend:`）。
 - 真实 Windows 主机执行未验证（`win` 关机）；本地 174 项 Windows 测试与纯语言夹具的 PE 构建通过，PE 映像未在本机执行。
+
+## 22. 阶段三 e 收尾：同步原语 `Mutex`/`RwLock`/`Condvar`/`Once`（0.5.0-dev）
+
+> 本节记录 x86-64 Linux 后端对 ARM64 同步原语（commit `8961769` / merge `4a7be4c`）的运行时与代码生成移植。改动集中在 `src/x64_runtime.cpp`（`emitX64ThreadRuntime` 末尾新增同步原语运行时块与布局常量）、`src/x64.hpp`/`src/x64.cpp`（新增 `Asm::cmpxchg`：显式 `LOCK CMPXCHG r/m64, r64`）、`src/x64_codegen.cpp`（Linux 目标移除同步原语前置/类型/方法/构造器拒绝，新增 `emitSyncMethod`、构造器代码生成与 `typeKey`/`checkValueTypeRec` 支持）、`tests/x64/**`、`tests/tools/x64_selftest.cpp`/`tests/tools/x64_notes.md` 与本文件。`src/native_*`（ARM64 后端）、`src/sema.cpp`/`src/parser.cpp`/`src/types.cpp`、`src/x64_win.cpp`/`src/pe64.*`、`src/main.cpp` 均未改动（类型/语义/LSP 直接复用）。Windows 目标继续以清晰诊断拒绝同步原语且不发射任何 Linux 同步辅助代码。§21.6 的“语料 166/172”由本节解除：6 个同步语料全部解锁，跨目标审计达到 **172/172 全部匹配、0 不支持、0 失败**。
+
+### 22.1 运行时设计（`src/x64_runtime.cpp`）
+
+- **布局与语义逐字段镜像 ARM64**（`src/native_rt_thread.hpp`/`native_rt_thread.cpp`）：
+  - `Mutex<T>` 32 字节：`[0]` 锁字（futex 字：0 空闲 / 1 已锁无等待者 / 2 已锁且有等待者）、`[8]` 持有者 id、`[16]` 保留、`[24]` 负载槽。
+  - `RwLock<T>` 24 字节：`[0]` 状态字（0 空闲；k>0 为读者数；`1<<31` 为写者位）、`[8]` 写者 id、`[16]` 负载槽。
+  - `Condvar` 16 字节：`[0]` 序号 futex 字；`Once` 16 字节：`[0]` 状态（0 fresh / 2 running / 1 done）。
+  - 守卫值就是锁指针本身（不额外分配）；同步单元由 bump 分配器分配且不回收。
+- **线程身份/持有者 id**：`h_rt_sync__owner_id()` 以 `arch_prctl(ARCH_GET_FS, &slot)` 读取当前线程 FS 基址并 +1：主线程 FS=0 → id 1；worker 的 FS=`ThreadState*`（`clone(CLONE_SETTLS)` 安装）→ id `ThreadState*+1`（唯一且非 0）。与 ARM64 的 `TPIDR_EL0+1` 一一对应。
+- **原子原语**：ARM64 的 `ldaxr/stlxr` 比较交换循环在 x86-64 上以 `LOCK CMPXCHG`（`Asm::cmpxchg`，显式 `F0` 前缀）实现；`ldar/stlr` 由 x86 TSO 的普通加载/存储承担；顺序（先清 owner 再释放锁字；旧锁字为 2 才 `FUTEX_WAKE`）与 ARM64 相同。**实现要点**：`XCHG` 内存目标隐含 LOCK，而 `CMPXCHG` 内存目标**不会**自动加锁——`Asm::cmpxchg` 显式发射 `F0 [REX.W] 0F B1 /r`；缺少该前缀会导致竞争下互斥失效（开发中实际观察到 `cannot unlock ... not held`/跨线程 owner 错乱，修复后 20 次并发压力测试全过）。`futex` 复用既有 `h_rt_thread__wait`（`FUTEX_WAIT_PRIVATE`）与 `h_rt_thread__wake`（`FUTEX_WAKE_PRIVATE, INT_MAX`）；`notify_one` 使用内部 `h_rt_sync__wake_one`（`FUTEX_WAKE_PRIVATE, 1`）。
+- **公有标签**（H x64 调用约定：参数 RDI/RSI，结果 RAX；保留 RBX/RBP/R12–R15）：
+  - `h_rt_mutex_new(RDI=payload bits) -> RAX=Mutex*`、`h_rt_mutex_lock(RDI=m) -> RAX=m`、`h_rt_mutex_trylock(RDI=m) -> RAX=1/0`、`h_rt_mutex_unlock(RDI=m) -> RAX=0`
+  - `h_rt_rwlock_new(RDI=payload bits) -> RAX=RwLock*`、`h_rt_rwlock_read/try_read/read_unlock(RDI=rw)`、`h_rt_rwlock_write/try_write/write_unlock(RDI=rw)`
+  - `h_rt_condvar_new() -> RAX=Condvar*`、`h_rt_condvar_wait(RDI=cv, RSI=mutex) -> RAX=mutex`、`h_rt_condvar_notify_one/notify_all(RDI=cv) -> RAX=0`
+  - `h_rt_once_new() -> RAX=Once*`、`h_rt_once_is_done(RDI=once) -> RAX=0/1`、`h_rt_once_call_once(RDI=once, RSI=closure) -> RAX=0`
+- **协议要点**：Mutex 快速路径 `cmpxchg 0->1`，竞争路径 `1->2` 后 `futex_wait(2)`；`try_lock` 仅 CAS 0→1（自锁返回 0，不 panic）；`unlock` 校验 owner、清 owner、释放锁字并在旧值 2 时唤醒全部等待者。RwLock 读者 CAS 递增、写者 CAS 0→`1<<31` 并记录 owner；读解锁减 1，归 0 时 `FUTEX_WAKE INT_MAX`；写解锁校验 owner、清状态后唤醒全部；同线程读锁不互斥；持写锁再 `read`/`write` → panic；持读锁请求写锁为未检测自死锁（与 ARM64 一致，文档化限制）。Condvar `wait` 在持锁时快照 seq、解锁、`FUTEX_WAIT(seq)`、重新加锁并返回同一守卫句柄（允许虚假唤醒，调用方在 `while` 中重查谓词）；`notify_one/all` 原子递增 seq 后分别 `WAKE 1`/`WAKE INT_MAX`。Once 以 CAS 0→2 认领，其他调用者在状态 2 上 futex 等待并重查；认领者以 `R10=closure+8`、`RAX=closure[0]`、零参数调用初始化闭包（x64 闭包 ABI），完成后以 TSO 发布状态 1 并唤醒全部；`is_done` 返回状态==1。
+- **panic 文本**（与 ARM64 逐字节一致；主线程 panic 输出 `panic: <msg>` 并 exit 101，worker panic 经 join 重抛）：`cannot lock a Mutex already held by this thread`、`cannot unlock a Mutex not held by this thread`、`cannot read-lock a RwLock while this thread holds its write lock`、`cannot write-lock a RwLock already held by this thread`、`cannot unlock a RwLock not held for reading`、`cannot unlock a RwLock not held for writing`。无 poisoning；bump 分配器不回收；无超时等待/`try_wait`/读写锁升级/公平性保证。
+- **发射范围**：同步原语运行时位于 `emitX64ThreadRuntime`（仅 Linux 目标发射）；Windows 目标不发射任何同步/线程辅助代码；`Asm::cmpxchg` 为平台中立指令编码。
+
+### 22.2 代码生成（`src/x64_codegen.cpp`）
+
+- **类型检查**：`checkValueTypeRec` 在 Linux 目标接受 `Mutex<T>`/`MutexGuard<T>`/`RwLock<T>`/`RwReadGuard<T>`/`RwWriteGuard<T>`（递归校验负载类型，支持 `dyn Trait`/聚合/闭包/嵌套句柄）与 `Condvar`/`Once`；Mutex/RwLock/守卫是 8 字节共享堆句柄，`needsClone=false` 按指针复制（负载不克隆、不重新加锁）；递归值类型可经同步句柄断开（如 `struct Node { next: Mutex<Option<Node>> }` 与 `struct Wrapper { items: Mutex<Array<Wrapper>> }`）。Windows 目标仍以 `... is not supported by the x86_64-windows target yet` 拒绝。
+- **`typeKey`**：新增 `K[...]`/`G[...]`/`W[...]`/`R[...]`/`Y[...]`/`V`/`O`，使泛型单态化与辅助函数键区分 `Mutex<T>`/`RwLock<T>` 的负载类型（避免 `Mutex<Int>` 与 `Mutex<String>` 共用同一实例）。
+- **构造器**（`evalBuiltinCall`）：`Mutex::new(v)`/`RwLock::new(v)` 求值负载并拥有（借用聚合深克隆，Float 存位模式，Unit 存 0）后调用 `h_rt_mutex_new`/`h_rt_rwlock_new`；`Condvar::new()`/`Once::new()` 调用对应分配器。期望类型可驱动 `Mutex::new(Option::None)` 等负载推断（sema 既有行为）。
+- **方法**（`emitSyncMethod`）：`Mutex.lock/try_lock/with`（`with` 顺序与 ARM64 相同：求值接收者→求值闭包→加锁→负载深克隆→调用闭包→写回→再克隆返回值→解锁→返回拥有副本；闭包参数/返回值按 x64 H 调用约定，Float 经 XMM0/位模式转换）、`MutexGuard.get/set/unlock`、`RwLock.read/write/try_read/try_write`、`RwReadGuard.get/unlock`、`RwWriteGuard.get/set/unlock`、`Condvar.wait/notify_one/notify_all`、`Once.call_once/is_done`；`try_*` 返回 `Option`（`h_rt_option_some`/`none`）；`get` 深克隆聚合/`dyn` 负载，`set` 存入拥有副本；`unlock`/`notify_*`/`call_once`/`set` 返回 Unit=0；`wait` 返回重加锁的守卫句柄。
+- **拒绝面**：Linux 上前置扫描（`run()`）、`checkValueTypeRec`、构造器与 `evalMethodCall` 的同步拒绝均移除或仅保留 Windows 分支；Windows 目标仍为：顶层签名/字段/常量前置扫描 `sync primitives (Mutex/RwLock/Condvar/Once) are not supported by the x86_64-windows target yet`；类型/变量/字段 `type '<T>' is not supported by the x86_64-windows target yet`；构造器为同一总诊断；临时值方法 `sync primitive method '<m>' on '<T>' is not supported by the x86_64-windows target yet`。含同步原语的 Windows 构建不产生 PE 产物；纯语言夹具的 PE 构建不受影响。
+- **其它代码路径**：`isDynPrintable`/`isDynComparable` 对同步句柄返回 false（负载结构体含句柄时 vtable 的 str thunk 为空 → `<unprintable>`、eq thunk 为空 → 动态 `==` panic）；`emitCloneHelper` 对含同步句柄字段的结构体按指针复制字段（不深克隆锁）；`emitStrHelper` 对直接格式化同步句柄给出 `cannot format a value of type '...'`（sema 通常已先拒绝）；格式化/相等/Map 键/trait impl 目标等限制沿用 sema 与 ARM64 一致。
+
+### 22.3 测试与夹具（`tests/x64/**`、`tests/tools/x64_selftest.cpp`）
+
+- **解锁语料（6 个）**：从 `tests/run` 复制 `sync_mutex_counter`、`sync_rwlock`、`sync_condvar`、`sync_once`、`sync_guards_and_generics`、`sync_mutex_deadlock_panic`（`.hy/.out/.err/.exit` 与 ARM64 golden 逐字节一致）到 `tests/x64/`；跨目标审计由 166/172（6 unsupported）变为 **172/172 matched、0 unsupported、0 failures**。
+- **新增 x64 夹具（16 个；`.out`/`.err`/`.exit` 均由 ARM64 原生后端在相同最小环境下采集，并与 `--target=x86_64-linux` + `qemu-x86_64-static` 的输出/退出码/stderr 逐字节比对一致）**：
+  - `sync_try_contention`：跨线程 `try_lock`/`try_read`/`try_write` 争用：持有期间 `try_lock` 失败、读者可并发 `try_read` 而 `try_write` 失败、释放后成功；同线程持锁 `try_lock` 返回 None 不 panic。
+  - `sync_rwlock_readers_writer`：3 读者并发持锁、写者阻塞（`acquired.len()==0` + `try_write` None）、全部释放后写者独占并 `set`、读者重读见新值；同线程多个 `read()` 互不排斥、逐个释放后写者才可获取。
+  - `sync_condvar_waiters`：5 等待者 `notify_all` 全部唤醒并检查谓词；3 等待者每 token 一次 `notify_one` 恰好唤醒一个（`remaining=0`）；同一互斥锁上两个 Condvar，错误 Condvar 的 `notify_all` 不会唤醒等待者，正确 Condvar 才释放。
+  - `sync_once_many`：24 线程 `call_once`（初始化 `sleep_ms(10)` 后计数 1、24 次观测和为 24）；完成后再次 `call_once` 不再执行；`Once` 放在结构体中经拷贝/共享闭包/8 线程使用（计数 1）；两个独立 `Once` 互不共享。
+  - `sync_payloads`：Mutex/RwLock 的 Float（含 NaN 位模式）、String、struct、Array、Map、enum、Option（含期望类型驱动的 `Mutex::new(Option::None)` 推断）、Bool、Unit 负载；`with` 深克隆/写回/返回副本；`get` 返回克隆修改不影响锁内负载；`set` 拥有存储；RwLock 读写守卫 get/set；守卫拷贝共享锁指针。
+  - `sync_generic_mutex`：泛型函数 `make/id/wrap/with_lock/change/snapshot/rw_get/rw_set` 与泛型结构体 `Cell<T>`/`Pair<A,B>` 对 `Mutex<T>`/`RwLock<T>` 的单态化；`Mutex<Int>`/`Mutex<String>`/`Mutex<Float>` 作为类型实参经同一泛型函数与数组返回（验证 `typeKey` 区分负载）；`Mutex<Mutex<Int>>` 外层负载为内层句柄（复制共享内层单元）；`Array<Mutex<Int>>`、`Pair<Mutex<Int>, Mutex<String>>`、`RwLock<T>` 泛型读写。
+  - `sync_mutex_dyn`：`Mutex<dyn Show>` 构造（期望类型驱动）、`get`/`with` 深克隆 trait 对象（负载结构体中的 Mutex 字段仍共享句柄，外部递增后 `d.show()` 可见）、`set` 经定向强制转换替换负载、trait 对象作为函数参数/返回值、负载结构体含 Mutex 时格式化为 `<unprintable>`。
+  - `sync_recursion_handle`：`struct Node { next: Mutex<Option<Node>> }` 递归值类型与递归遍历/取值函数；拷贝结构体共享 `next` 锁单元但 `value` 独立；`struct Wrapper { items: Mutex<Array<Wrapper>> }` 经句柄递归的 `with` 深克隆/增长。
+  - `sync_guard_copy`：守卫复制不重新加锁；`get`/`set` 经不同守卫拷贝共享同一锁与负载；拷贝解锁后别名可重新加锁；守卫作为函数参数（`read_guard`/`finish`）、由函数返回（`lock_it`/`read_it`）与作为 `Array<MutexGuard<Int>>` 元素共享同一锁指针。
+  - 7 个 panic 夹具（`.err` 为完整稳定 panic 文本，`.exit`=101，`.out` 为 panic 前输出；与 ARM64 逐字节一致）：`sync_mutex_double_unlock_panic`（守卫拷贝二次解锁 `cannot unlock a Mutex not held by this thread`）、`sync_mutex_unlock_not_owner_panic`（worker 解锁主线程持有的锁，join 重抛同一文本）、`sync_rwlock_read_while_write_panic`（`cannot read-lock a RwLock while this thread holds its write lock`）、`sync_rwlock_write_while_write_panic`（`cannot write-lock a RwLock already held by this thread`）、`sync_rwlock_read_unlock_panic`（`cannot unlock a RwLock not held for reading`）、`sync_rwlock_write_unlock_panic`（`cannot unlock a RwLock not held for writing`）、`sync_condvar_wait_not_held_panic`（`cv.wait` 于已释放守卫 `cannot unlock a Mutex not held by this thread`）。
+- **汇编器自测**：`tests/tools/x64_selftest.cpp` 新增 `xchg / lock cmpxchg memory` 反汇编用例（objdump+capstone 校验 `lock cmpxchg` 前缀与内存操作数）与 `atomic.elf` 夹具（qemu 中验证 `xchg` 旧值、`cmpxchg` 成功/失败时 ZF/RAX/内存结果及 CAS 自增循环，成功退出 13）；`tests/tools/x64_notes.md` 同步修正未实现指令说明。
+- **回归计数**：`tests/x64/run_x64_tests.py` **230 passed, 0 failed** = **194** 正向/panic 夹具（172 + 22）+ 1 unsupported + 14 FFI 检查 + 21 CLI/ELF。
+
+### 22.4 验证（2026-12-20，ARM64 Linux 主机 + `qemu-x86_64-static`；`win` 主机关闭）
+
+- `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
+- `python3 tests/run_tests.py`：**472 passed, 0 failed**（与基线一致）。
+- `python3 tests/native_diff.py --write-report`：**TOTAL: 318/318 passed, 0 failed**（仅报告哈希/时间戳/耗时 churn，提交前恢复 `tests/native_diff_report.md`）。
+- `python3 tests/x64/run_x64_tests.py`：**230 passed, 0 failed**（194 正向/panic + 1 unsupported + 14 FFI + 21 CLI/ELF；基线 208）。
+- `python3 tests/x64_corpus_audit.py`：**total=172 matched=172 unsupported=0 compiled_no_golden=0 failures=0**（基线 166/6）。
+- `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**（290 checks、153 instruction cases、5 fixtures，含 `atomic.elf`）；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**；`python3 tests/games/run_game_tests.py`：**38 passed, 0 failed**。
+- `python3 tests/windows/run_windows_tests.py`（本地）：**174 passed, 0 failed**；Windows 目标仍以既有诊断拒绝同步原语且 PE 输出不变。
+- `bash tests/run_sanitizers.sh`：通过（sanitized 编译器下前端/native 扫描 + x64 全量夹具 **230/230**，无 ASan/UBSan 报告）。
+- 并发稳定性：全部 22 个同步夹具各重复运行 10 次（220 次）全部通过；`sync_mutex_counter` 等争用夹具在 `qemu-x86_64-static` 下无偶发失败。
+- 跨实现差分：22 个同步夹具（含 6 个语料复制）的 ARM64 原生后端输出（stdout/stderr/退出码）与 x64+qemu 逐字节一致。
+
+### 22.5 剩余限制与注意
+
+- **x86-64 Linux 语言面已无剩余 `x64 backend:` 不支持项**（同步原语为最后一块）；剩余为 x86-64 Windows 的 W1–W5（IO/线程/网络/FFI/test 模式/图形音频；同步原语在 Windows 目标保持清晰拒绝）、真实 x86-64 主机（含 WSL2/裸机）与真实 Windows 主机验证、性能优化。
+- 同步原语无 poisoning（worker 在持锁/`with`/`call_once`/`Condvar.wait` 重加锁期间 panic 会让锁保持锁定或 Once 停在 running，其他等待者可能永久阻塞）；无 `Drop`/RAII，守卫需显式 `unlock()` 或 `Mutex.with`；无定时等待、`try_wait`、读写锁升级/降级、公平性保证；`RwLock` 写者可能饥饿；`Condvar` 只与 `Mutex` 配合。
+- 守卫是裸锁指针：`MutexGuard`/`RwReadGuard`/`RwWriteGuard` 复制不重新加锁；`RwReadGuard` 拷贝重复解锁在仍有其它读者时无法检测且会破坏读者计数（与 ARM64 一致，属用户错误）；`Condvar.wait` 传入未持有的守卫会在解锁校验处 panic。
+- 所有同步单元与线程栈由 bump 分配器分配且不回收（`Mutex<T>` 32B、`RwLock<T>` 24B、`Condvar`/`Once` 16B）；`Once` 初始化 panic 时状态停在 running，后续 `call_once` 永久阻塞；`with`/`call_once` 无回滚。
+- 与 ARM64 的唯一实现差异是原子指令序列（x86-64 使用显式 `LOCK CMPXCHG` + TSO 普通加载/存储，而非 `ldaxr/stlxr/ldar/stlr`）与线程身份来源（`arch_prctl(ARCH_GET_FS)+1` 而非 `TPIDR_EL0+1`）；布局、futex 值/唤醒次数、panic 文本、闭包 ABI（初始化闭包无参数、x64 `R10=closure+8`）与语义一致。
+- 性能注意：每次需要持有者 id 的操作（`lock`/`try_lock`/`unlock`、RwLock 读/写/解锁、`once` 之外的 `Condvar.wait` 重加锁等）都会调用一次 `arch_prctl(ARCH_GET_FS)` 读取 FS 基址并 +1（x86-64 基线指令集没有 `rdfsbase`；未使用 FSGSBASE 以避免额外 CPU 特性依赖）。语义正确、测试均在预算内，但临界区固定开销高于 ARM64 的 `TPIDR_EL0` 读取，属后续性能优化项（例如仅在需要 owner 校验的路径读取、或用 `rdfsbase` 探测/缓存线程 id）。
+- 验证局限：本工作树所有 x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；真实 x86-64 硬件/WSL2 与 Windows 主机未运行；`Asm::cmpxchg` 为新增编码器指令（`LOCK` 前缀 + `0F B1 /r`），已由 objdump/capstone 与 `atomic.elf` 验证，但未在真实 x86-64 CPU 上实测。

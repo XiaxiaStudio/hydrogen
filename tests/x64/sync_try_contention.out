@@ -1,0 +1,8 @@
+held_try=true true
+free_try=true
+after=6
+self_try=true
+readers=true true
+writer_blocked=true
+write_blocked=true true
+after_write=15

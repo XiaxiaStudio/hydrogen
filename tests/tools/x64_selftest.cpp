@@ -235,6 +235,17 @@ void buildCases(Asm& a, std::vector<TestCase>& cases) {
                 a.movLoad(RAX, RDI, 24);
                 a.movStore(RSI, 24, RAX);
             });
+    addCase("xchg / lock cmpxchg memory",
+            {"xchg qword ptr [rbx], rax",
+             "lock cmpxchg qword ptr [rbx], rcx",
+             "lock cmpxchg qword ptr [rbx + 0x8], r8",
+             "lock cmpxchg qword ptr [r12 + 0x10], r9"},
+            [&] {
+                a.xchg(Mem::at(RBX, 0), RAX);
+                a.cmpxchg(Mem::at(RBX, 0), RCX);
+                a.cmpxchg(Mem::at(RBX, 8), R8);
+                a.cmpxchg(Mem::at(R12, 16), R9);
+            });
     addCase("lea reg,[rbx+8]", {"lea rax, [rbx + 0x8]"},
             [&] { a.lea(RAX, RBX, 8); });
     addCase("lea reg,[rbp-0x10]", {"lea r10, [rbp - 0x10]"},
@@ -1403,6 +1414,88 @@ FixtureMeta buildMinimalFixture() {
     return makeFixture("minimal.elf", a, "_start", 0x400000, 0x1000, {}, run);
 }
 
+// atomic.elf: xchg and lock cmpxchg semantics (old-value result, ZF on
+// success/failure, RAX loading the current memory value on failure, and a
+// compare-exchange increment loop). Exits 13 on success, or the failing check
+// id (1..4) in R14 on failure.
+FixtureMeta buildAtomicFixture() {
+    Asm a;
+    const std::string msg = a.addString("atomic-ok\n");
+    a.addGlobal("atom_word", 3);
+    a.bind("_start");
+    const std::string fail = a.newLabel("atom_fail");
+    const std::string loop = a.newLabel("atom_loop");
+    const std::string done = a.newLabel("atom_done");
+    // xchg: RAX=5, [word]=3 -> RAX=3, [word]=5.
+    a.movImm(R14, 1);
+    a.movImm(RAX, 5);
+    a.xchg(Mem::ripSym("atom_word"), RAX);
+    a.cmpImm(RAX, 3);
+    a.jcc(NE, fail);
+    a.movSymbol(RAX, "atom_word");
+    a.cmpImm(RAX, 5);
+    a.jcc(NE, fail);
+    // cmpxchg success: expected RAX=5 matches, src RCX=9 -> ZF=1, RAX=5,
+    // [word]=9.
+    a.movImm(R14, 2);
+    a.movImm(RAX, 5);
+    a.movImm(RCX, 9);
+    a.cmpxchg(Mem::ripSym("atom_word"), RCX);
+    a.jcc(NE, fail);
+    a.cmpImm(RAX, 5);
+    a.jcc(NE, fail);
+    a.movSymbol(RAX, "atom_word");
+    a.cmpImm(RAX, 9);
+    a.jcc(NE, fail);
+    // cmpxchg failure: expected RAX=4 != 9 -> ZF=0, RAX=9, [word]=9.
+    a.movImm(R14, 3);
+    a.movImm(RAX, 4);
+    a.movImm(RCX, 11);
+    a.cmpxchg(Mem::ripSym("atom_word"), RCX);
+    a.jcc(E, fail);
+    a.cmpImm(RAX, 9);
+    a.jcc(NE, fail);
+    a.movSymbol(RAX, "atom_word");
+    a.cmpImm(RAX, 9);
+    a.jcc(NE, fail);
+    // CAS increment loop: [word] 9 -> 19, one by one.
+    a.movImm(R14, 4);
+    a.movSymbol(RAX, "atom_word");
+    a.bind(loop);
+    a.cmpImm(RAX, 19);
+    a.jcc(E, done);
+    a.lea(RCX, RAX, 1);
+    a.cmpxchg(Mem::ripSym("atom_word"), RCX);
+    a.jcc(NE, loop);  // failure: RAX reloaded with the current value
+    a.addImm(RAX, 1);  // success: RAX still holds the old value
+    a.jmp(loop);
+    a.bind(done);
+    a.movSymbol(RAX, "atom_word");
+    a.cmpImm(RAX, 19);
+    a.jcc(NE, fail);
+    // Write "atomic-ok\n" and exit 13.
+    a.movImm(RAX, 1);
+    a.movImm(RDI, 1);
+    a.leaSymbol(RSI, msg);
+    a.addImm(RSI, 8);
+    a.movSymbol(RDX, msg);
+    a.syscall();
+    a.movImm(RAX, 231);
+    a.movImm(RDI, 13);
+    a.syscall();
+    a.bind(fail);
+    a.movImm(RAX, 231);
+    a.mov(RDI, R14);
+    a.syscall();
+    a.ud2();
+    RunExpect run;
+    run.enabled = true;
+    run.stdOut = "atomic-ok\n";
+    run.exitCode = 13;
+    return makeFixture("atomic.elf", a, "_start", 0x400000, 0x1000,
+                       {{msg, "atomic-ok\n"}}, run);
+}
+
 // layout.elf: custom loadBase (0x10000000) and 64 KiB page alignment, a
 // non-zero entry offset, RIP-relative leaSymbol/movSymbol/movSymbolStore to
 // data symbols (crossing the 64 KiB segment gap), an H string and a global.
@@ -2194,6 +2287,7 @@ int main(int argc, char** argv) {
         fixtures.push_back(buildMinimalFixture());
         fixtures.push_back(buildHelloFixture());
         fixtures.push_back(buildLayoutFixture());
+        fixtures.push_back(buildAtomicFixture());
         fixtures.push_back(buildProgFixture());
 
         // --- Dump ----------------------------------------------------------

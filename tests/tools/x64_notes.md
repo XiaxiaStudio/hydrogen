@@ -641,7 +641,7 @@ $ readelf -h -l /tmp/x64cases/hello.elf
 
 ### 5.4 覆盖审计
 
-* 所有**已实现的指令发射方法**都在 152 个反汇编用例或 ELF/结构测试中出现并被验证；所有公开 API 至少被一个测试调用。
+* 所有**已实现的指令发射方法**都在 153 个反汇编用例或 ELF/结构测试中出现并被验证；所有公开 API 至少被一个测试调用。
 * 运行时覆盖（qemu）：整数/控制/内存/字符串/调用/栈/SSE2/roundsd 的主要语义；`int3` 仅用于对齐填充（不执行）、`ud2` 仅不可达路径、`cdq` 验证了 EDX→RDX 的零扩展行为、`align` 仅结构/反汇编验证。
 * 未在 qemu 中直接执行的组合：`pageAlign=0x200000` 仅结构测试（64 KiB 在 qemu 中运行）；`Branch32` 越界（需 >2 GiB 代码，无法在测试中构造；同一范围检查代码路径已由 `Rip32` 越界测试覆盖）；`align` 填充区未执行；`setcc`/`strb` 的 SPL/BPL 仅反汇编验证（R8B/DIL 有运行时验证）。
 
@@ -651,11 +651,11 @@ $ readelf -h -l /tmp/x64cases/hello.elf
 
 ### 6.1 指令 / 编码范围（明确未实现）
 
-* **16 位操作数**（`movzx16`、16 位 ALU/加载/存储、`xchg` 等）；也不支持 **AH/CH/DH/BH** 高字节寄存器（字节操作数只能寻址低字节；RSP/RBP/RSI/RDI 低字节经 REX 编码为 SPL/BPL/SIL/DIL）。
+* **16 位操作数**（`movzx16`、16 位 ALU/加载/存储等）；也不支持 **AH/CH/DH/BH** 高字节寄存器（字节操作数只能寻址低字节；RSP/RBP/RSI/RDI 低字节经 REX 编码为 SPL/BPL/SIL/DIL）。
 * **32 位 ALU/移位/乘除/条件移动/加载存储**：仅 `mov32`/`mov32Imm`/`movsx32` 与 `strb`/`ldrb`/`movzx8`/`movsx8` 等跨宽度形式；没有 `add32`、`mov r32, [mem]`、`mov [mem], r32`、`movd` 等。Hydrogen 当前原生后端全部值槽为 8 字节，故不影响主路径；若未来需要 32 位位运算/窄类型再补。
 * **内存操作数形式的 ALU/移位/乘法/除法/inc/dec/neg/not**：`add/sub/and/or/xor/cmp/test/imul/idiv/div/...` 仅支持寄存器操作数；没有 `add [mem], reg`、`imul reg, [mem]` 等（`mov`/`lea`/`ldrb`/`strb`/`movsd` 及符号 RIP 形式可用内存操作数）。
 * **SSE/AVX**：仅标量 double 的 SSE2 子集 + 1 条 SSE4.1 `roundsd`；没有 128 位向量加载/存储（`movaps`/`movdqu`）、打包运算、`minss/maxss/minsd/maxsd`、`comisd`、`cvtsd2si`/`cvtsi2sd` 32 位形式、`movd`、`movapd`、`pxor`、`andps`/`orps`、AVX/AVX-512、float32、FMA；没有 `frinta`（C `round`）语义封装、`fneg`/`fabs` 语义封装（用 §4.5 的 `xorpd`/`andpd` 序列）。
-* **字符串/原子/系统指令**：无 `rep movsb`/`stos`、`xchg`/`cmpxchg`/`lock`、`cpuid`/`rdtsc`、`int`/`iret`、`enter`/`leave`、`lahf`/`sahf`、`bswap`、BMI/`popcnt`/`tzcnt`。
+* **字符串/原子/系统指令**：无 `rep movsb`/`stos`、`cpuid`/`rdtsc`、`int`/`iret`、`enter`/`leave`、`lahf`/`sahf`、`bswap`、BMI/`popcnt`/`tzcnt`（原子操作仅有内存目标 `xchg`（隐含 LOCK）与 `lock cmpxchg`；见 §5 的 `xchg`/`lock cmpxchg` 用例与 `atomic.elf`）。
 * **短分支/分支松弛**：`jmp/jcc/call` 固定 rel32（无 rel8 短跳），代码体积略大；`align` 仅单字节填充（无多字节 NOP）；无自动 short jump 优化。
 * **外部符号/动态链接**：不支持 `extern` 标签、重定位、PLT/GOT、共享库、PIE；只能全部代码+数据在同一个 `Asm` 内自包含（与现有 ARM64 原生后端一致）。`movAbs` 只能指向本 `Asm` 内标签。
 

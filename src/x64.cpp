@@ -366,6 +366,17 @@ void Asm::xchg(const Mem& dst, int src) {
     emitOp(0x87, true, false, src, 0, &dst);
 }
 
+void Asm::cmpxchg(const Mem& dst, int src) {
+    checkGpr(src, "cmpxchg src");
+    // LOCK CMPXCHG r/m64, r64 (F0 0F B1 /r): compares RAX with [dst]; if
+    // equal, [dst] = src and ZF=1, else RAX = [dst] and ZF=0. Unlike XCHG,
+    // CMPXCHG with a memory destination is NOT implicitly locked, so the
+    // LOCK prefix is emitted explicitly (full atomic barrier).
+    static const uint8_t lock = 0xF0;
+    static const uint8_t op[2] = {0x0F, 0xB1};
+    emitInsn(&lock, 1, op, 2, true, false, src, 0, &dst);
+}
+
 void Asm::movLoad(int dst, int base, int32_t disp) { mov(dst, Mem::at(base, disp)); }
 
 void Asm::movStore(int base, int32_t disp, int src) { mov(Mem::at(base, disp), src); }
