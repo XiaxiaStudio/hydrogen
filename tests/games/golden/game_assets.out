@@ -1,0 +1,39 @@
+png_rgba.png: 16x12 hash=00a5b1ec6c2b87af
+png_rgba_stored.png: 16x12 hash=00a5b1ec6c2b87af
+png_rgba_split.png: 16x12 hash=00a5b1ec6c2b87af
+png_rgb.png: 16x12 hash=4e9422b9082b87af
+png_rgb_fixed.png: 16x12 hash=4e9422b9082b87af
+png_gray.png: 16x12 hash=127036dc04423b0f
+png_la.png: 16x12 hash=206a7a968f423b0f
+png_palette.png: 16x12 hash=0b5154e13f46023f
+bmp24.bmp: 13x9 hash=7c2007f3c694ea52
+bmp24_topdown.bmp: 13x9 hash=7c2007f3c694ea52
+bmp32.bmp: 13x9 hash=15af85d29294ea52
+bmp8.bmp: 13x9 hash=775043a8feb1ec45
+bad_png_sig.png: err image: unsupported or unknown image format (PNG and BMP are supported)
+trunc_png.png: err png: truncated IDAT chunk
+bad_png_crc.png: err png: CRC mismatch in IDAT chunk
+png_16bit.png: err png: unsupported bit depth 16 (only 8-bit PNG is supported)
+png_interlaced.png: err png: interlaced PNG is not supported
+bad_bmp_sig.bmp: err image: unsupported or unknown image format (PNG and BMP are supported)
+trunc_bmp.bmp: err bmp: truncated pixel data (need 360 bytes at offset 54, file is 207)
+bmp16.bmp: err bmp: unsupported bits per pixel 16 (8, 24 and 32 are supported)
+bmp_rle.bmp: err bmp: unsupported compression 1 (uncompressed BMP only)
+empty.bin: err image: unsupported or unknown image format (PNG and BMP are supported)
+wav_mono.wav: rate=44100 ch=1 bits=16 samples=16 frames=16 min=-32768 max=32767 sum=1466973442431357359
+wav_stereo.wav: rate=48000 ch=2 bits=16 samples=24 frames=12 min=-5000 max=6000 sum=7635709435931279480
+bad_wav_sig.wav: err wav: bad RIFF signature (not a WAV file)
+trunc_wav.wav: err wav: truncated 'data' chunk
+wav_8bit.wav: err wav: unsupported bits per sample 8 (16-bit PCM only)
+wav_float.wav: err wav: unsupported audio format 3 (PCM format 1 required)
+loaded png_rgba hash=00a5b1ec6c2b87af
+rt png: bytes=848 hash=00a5b1ec6c2b87af eq=true
+rt png_rgb: bytes=656 hash=4e9422b9082b87af
+rt bmp24: bytes=630 hash=4e9422b9082b87af
+rt bmp32: bytes=890 hash=00a5b1ec6c2b87af eq=true
+rt ppm: bytes=589 header_ok=true
+file png: bytes=848 hash=00a5b1ec6c2b87af eq=true
+file bmp: bytes=630 hash=4e9422b9082b87af
+file ppm: bytes=589
+loaded bmp24 hash=7c2007f3c694ea52
+tiny hash=6a7a9c448825da5a p(1,1)=4278190335 oob=0

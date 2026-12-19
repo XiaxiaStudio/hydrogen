@@ -1,0 +1,36 @@
+ptr: u32@0=1432778632 i32@4=287454020 u64@0=1234605616436508552 u64@8=723685415333072913 byte@0=136 byte@1=119
+ptr: neg_i32=-5 neg_bytes=251 255 255 255
+ptr: memmove_len=2 b0=136 b1=119
+key 0x000000000000ff1b -> 27
+key 0x000000000000ff0d -> 13
+key 0x000000000000ff09 -> 9
+key 0x000000000000ff08 -> 8
+key 0x000000000000ff51 -> 1000
+key 0x000000000000ff52 -> 1001
+key 0x000000000000ff53 -> 1002
+key 0x000000000000ff54 -> 1003
+key 0x000000000000ffe1 -> 1004
+key 0x000000000000ffe3 -> 1005
+key 0x000000000000ffe9 -> 1006
+key 0x000000000000ff50 -> 1007
+key 0x000000000000ff57 -> 1008
+key 0x000000000000ff55 -> 1009
+key 0x000000000000ff56 -> 1010
+key 0x0000000000000020 -> 32
+key 0x0000000000000061 -> 65
+key 0x000000000000007a -> 90
+key 0x0000000000000041 -> 65
+key 0x000000000000002b -> 43
+key 0x000000000000000a -> -1
+key 0x0000000000000030 -> 48
+key 0x0000000001000000 -> -1
+motion: n=1 mouse=(123,45) left=false right=false wheel=0 quit=false
+press1: n=2 mouse=(10,20) left=true right=false wheel=0 quit=false
+release1: n=2 mouse=(10,20) left=false right=false wheel=0 quit=false
+wheel_up: n=2 mouse=(0,0) left=false right=false wheel=1 quit=false
+wheel_down: n=2 mouse=(0,0) left=false right=false wheel=-1 quit=false
+wm_delete: n=1 mouse=(0,0) left=false right=false wheel=0 quit=true
+wm_other: n=0 mouse=(0,0) left=false right=false wheel=0 quit=false
+destroy: n=1 mouse=(0,0) left=false right=false wheel=0 quit=true
+expose: n=0 mouse=(0,0) left=false right=false wheel=0 quit=false
+open: x11: cannot open display (is DISPLAY set and an X server running?)

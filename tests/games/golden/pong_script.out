@@ -1,0 +1,22 @@
+frame=0 size=320x200 hash=4424db1bb19ccfab
+goal frame=54 side=right score=0-1
+frame=54 size=320x200 hash=148226eab3df4a8f
+goal frame=109 side=right score=0-2
+goal frame=164 side=right score=0-3
+frame=200 size=320x200 hash=002c7508dc5f701b
+goal frame=219 side=right score=0-4
+goal frame=274 side=right score=0-5
+gameover frame=274 winner=right score=0-5
+frame=274 size=320x200 hash=3061031569ceabf3
+restart frame=280 score=0-0
+frame=290 size=320x200 hash=23b1c6a37ef3f18b
+goal frame=335 side=right score=0-1
+goal frame=390 side=right score=0-2
+frame=400 size=320x200 hash=16d35b9f0b3cfb7f
+goal frame=445 side=right score=0-3
+goal frame=500 side=right score=0-4
+frame=500 size=320x200 hash=6162b46de8034a3f
+goal frame=555 side=right score=0-5
+gameover frame=555 winner=right score=0-5
+frame=699 size=320x200 hash=25c2ef86477692d3
+final frame=699 score=0-5 alive=false goals=10 gameovers=2

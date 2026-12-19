@@ -138,7 +138,10 @@ fn gfx_wav_decode(data: String) -> Result<Wav, String> {
         let hi = gfx_byte_value(data[data_start + i * 2 + 1])
         var v = lo | (hi << 8)
         if v >= 32768 {
-            v = v - 65536
+            // NOTE: keep the constant in a local; `v - 65536` with a literal
+            // >= 4096 triggers a current ARM64 codegen bug (reported; see GAME_DEV.md).
+            let wrap: Int = 65536
+            v = v - wrap
         }
         samples.push(v)
         i += 1

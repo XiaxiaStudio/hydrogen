@@ -290,7 +290,13 @@ fn gfx_input_key_name(tok: String) -> Int {
         return GFX_KEY_PGDN
     }
     if tok.len() == 1 {
-        return gfx_byte_value(tok[0])
+        let b = gfx_byte_value(tok[0])
+        // Normalize letters to uppercase logical keys (matches the X11 backend,
+        // which maps both 'a' and 'A' keysyms to 'A').
+        if b >= 97 && b <= 122 {
+            return b - 32
+        }
+        return b
     }
         -1
 }
