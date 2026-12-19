@@ -224,16 +224,18 @@ def test_linux_protocol(res: Results) -> None:
                   p.stdout + p.stderr)
 
 
-def test_windows_transport(res: Results, host: str) -> None:
-    p = subprocess.run([sys.executable, str(TOOLS / "remote_run.py"), "--host", host,
-                        "--target", "x86_64-windows", "--platform", "windows",
-                        "--transport-test"],
-                       cwd=ROOT, capture_output=True, text=True, timeout=300)
+def test_windows_transport(res: Results, host: str, remote_dir: str = "") -> None:
+    cmd = [sys.executable, str(TOOLS / "remote_run.py"), "--host", host,
+           "--target", "x86_64-windows", "--platform", "windows",
+           "--transport-test"]
+    if remote_dir:
+        cmd += ["--remote-dir", remote_dir]
+    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=300)
     res.check("windows/transport-test", p.returncode == 0 and "PASS  transport-test" in p.stdout,
               p.stdout + p.stderr)
 
 
-def test_windows_pe64_imports(res: Results, host: str) -> None:
+def test_windows_pe64_imports(res: Results, host: str, remote_dir: str = "") -> None:
     """Run the hand-assembled PE64 hello (kernel32 imports) on the Windows host."""
     src = TOOLS / "pe64_run_smoke.cpp"
     if not src.exists() or not shutil.which("g++"):
@@ -253,11 +255,13 @@ def test_windows_pe64_imports(res: Results, host: str) -> None:
         if g.returncode != 0:
             res.check("windows/pe64-import-smoke", False, "generator failed: " + g.stderr)
             return
-        p = subprocess.run([sys.executable, str(TOOLS / "remote_run.py"), "--host", host,
-                            "--target", "x86_64-windows", "--platform", "windows",
-                            "--transport-test", "--exe", str(exe), "--expect-exit", "7",
-                            "--expect-out", "Hello from PE64 on Windows!\n"],
-                           cwd=ROOT, capture_output=True, text=True, timeout=300)
+        cmd = [sys.executable, str(TOOLS / "remote_run.py"), "--host", host,
+               "--target", "x86_64-windows", "--platform", "windows",
+               "--transport-test", "--exe", str(exe), "--expect-exit", "7",
+               "--expect-out", "Hello from PE64 on Windows!\n"]
+        if remote_dir:
+            cmd += ["--remote-dir", remote_dir]
+        p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=300)
         res.check("windows/pe64-import-smoke",
                   p.returncode == 0 and "PASS  transport-test" in p.stdout,
                   p.stdout + p.stderr)
@@ -281,14 +285,16 @@ def main(argv: list[str]) -> int:
                     help="optional real Windows SSH host for the transport test")
     ap.add_argument("--wsl-host", default=None,
                     help="optional SSH host with a WSL x86-64 distro for Linux x64 fixtures")
+    ap.add_argument("--windows-remote-dir", default="",
+                    help="trusted (AV-whitelisted) remote dir for Windows runs, e.g. F:/H/hydrogen-remote")
     ap.add_argument("--wsl-distro", default="docker-desktop")
     args = ap.parse_args(argv)
     res = Results()
     test_helpers(res)
     test_linux_protocol(res)
     if args.windows_host:
-        test_windows_transport(res, args.windows_host)
-        test_windows_pe64_imports(res, args.windows_host)
+        test_windows_transport(res, args.windows_host, args.windows_remote_dir)
+        test_windows_pe64_imports(res, args.windows_host, args.windows_remote_dir)
     if args.wsl_host:
         test_wsl_protocol(res, args.wsl_host, args.wsl_distro)
     return res.summary()
