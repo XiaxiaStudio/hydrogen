@@ -64,7 +64,7 @@
 - **match**：Bool/Int（含负）/String 字面量、`_`、标识符绑定（可遮蔽，逃逸时深拷贝）、enum/嵌套负载模式；分支顺序与短路、表达式/块分支、聚合/Float 结果、`return/break/continue`；未匹配兜底 `panic: non-exhaustive match`；**guard**（`pat if expr`，匹配后求值一次，false 落入下一分支）与 **or-pattern**（`p1 | p2`，嵌套枚举参数，暂禁绑定）由 x64 生成器与 ARM64 语义对齐，含 `tests/x64/match_guards_or` 与 `match_guard_panic`
 - **值语义与相等**：按具体类型生成深克隆 `h_clone_T<n>` 与相等 `h_eq_T<n>`，覆盖嵌套 struct/enum/Array（Float 有序、String 字节）；数组 `==`/`!=` 支持（原 unsupported 负例转正）；`push` 支持可变字段/元素
 - **NaN `min/max` 修复**：`min(a,b)=a<b?a:b`、`max(a,b)=a>b?a:b`，与 ARM64 golden 一致（`tests/x64/float_nan_compare`）；新增 `cond_shortcircuit*` 与 `oom_filled` x64 回归
-- **验证**：`tests/x64/run_x64_tests.py` **75 passed, 0 failed**（44 正向/panic + 16 不支持负例 + 15 CLI/ELF）；135 个 `tests/run`+`tests/native`+`tests/native_probes` 用例跨目标：34 编译且 34/34 金标一致、101 个明确 `x64 backend:` 不支持、0 崩溃/超时；ARM64 回归 316/316、golden 196/196、stability 44/44；ASan/UBSan x64 测试通过（最终完整 sanitizer 复验随合并后运行）
+- **验证**：`tests/x64/run_x64_tests.py` **75 passed, 0 failed**（44 正向/panic + 16 不支持负例 + 15 CLI/ELF）；135 个 `tests/run`+`tests/native`+`tests/native_probes` 用例跨目标：34 编译且 34/34 金标一致、101 个明确 `x64 backend:` 不支持、0 崩溃/超时；ARM64 回归 316/316、golden 196/196、stability 44/44；ASan/UBSan 通过（`tests/run_sanitizers.sh` 含 x64 75/75 无报告）
 - **仍不支持**（明确 `x64 backend:`）：struct/enum 方法与静态方法、struct 函数字段、Option/Result 闭包方法（map/and_then/map_err）、闭包/函数值、泛型函数/trait/常量、Map/Json、Float/聚合格式化与高级数学、动态格式串、String 索引、`for` over 数组/字符串、嵌套数组、IO/时间/进程/网络/线程/FFI、`test` 模式、`args()`；真实 x86-64 主机未实机验证；克隆保守（非所有权优化），分配次数高于优化实现
 
 ### Stability — 编译器抗崩溃加固

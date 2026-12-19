@@ -557,7 +557,7 @@ make clean          # 清理 build/、.hydrogen/
 - `tests/tools/`：运行时模块独立自测（`rt_{str,float,map,io,json,math,net,thread,barr,sort,word}_test`、`ffi_prod_test`、`ffi_stage2_test`、`ffi_proto/`、`perf_probe/`）与 `x64_selftest`；测试专用参考辅助 `ref_ops.hpp` 不属于编译器/运行时
 - `tests/run_tests.py` 统一测试入口；`tests/run_sanitizers.sh` ASan/UBSan；`tests/fuzz_smoke.py` fuzz
 
-当前结果：**316 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **196/196**；x64 专项 **75/75**；`tests/run_sanitizers.sh` 通过；`tests/fuzz_smoke.py` 270 次运行 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
+当前结果：**316 passed, 0 failed**（`python3 tests/run_tests.py`）；冻结 golden 回归审计 **196/196**；x64 专项 **75/75**；`tests/run_sanitizers.sh`（含 x64 75/75）通过；`tests/fuzz_smoke.py` 270 次运行 0 失败；运行时模块自测（rt_net 457 checks、rt_thread、rt_barr、rt_sort、rt_word、rt_str 857、rt_json、ffi_stage2 96、ffi_prod）通过。
 
 **基准工具链**：`benchmarks/run_bench.py` 会探测 `go`、`java`/`javac`、`node`；也可通过 `GO`、`JAVA`、`JAVAC` 环境变量指定，或在 `~/toolchains/go/bin/go`、`~/toolchains/jdk-*/bin/` 下查找。
 
