@@ -32,6 +32,10 @@ struct X64RuntimeData {
     std::string msgShiftRange;     // "shift count out of range (expected 0..63)"
     std::string msgNonFiniteFloat; // "cannot convert non-finite Float to Int"
     std::string msgFloatRange;     // "Float value is out of Int range"
+    std::string msgNonExhaustive;  // "non-exhaustive match"
+    std::string msgUnwrapNone;     // "unwrap() called on None"
+    std::string msgUnwrapErr;      // "unwrap() called on Err"
+    std::string msgUnwrapErrOnOk;  // "unwrap_err() called on Ok"
 };
 
 // Emit the runtime helpers and their static data/globals. Emits labels:
@@ -41,6 +45,13 @@ struct X64RuntimeData {
 //   h_rt_str_concat, h_rt_str_slice, h_rt_arr_new, h_rt_arr_push,
 // plus the internal helpers h_rt_str_from_buf, h_rt_arr_filled,
 // h_rt_arr_clone and h_rt_str_parse_int (RAX=value, RDX=0 ok / 1 invalid).
+//
+// Value aggregates (Struct/Enum/Array of aggregates) additionally use
+// per-concrete-type clone/equality helpers emitted by x64_codegen (labels
+// h_clone_T<n> / h_eq_T<n>), which follow the same H calling convention:
+//   h_clone_T<n>(RDI = value) -> RAX = deep value copy
+//   h_eq_T<n>(RDI = a, RSI = b) -> RAX = 0/1 (IEEE ordered equality for Float)
+// Both use only h_rt_alloc and the fixed runtime panic helpers above.
 void emitX64Runtime(x64::Asm& a, X64RuntimeData& data);
 
 // Emit `_start`: align RSP, call h_main, pass its RAX result to h_rt_exit.

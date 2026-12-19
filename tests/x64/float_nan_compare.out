@@ -1,0 +1,4 @@
+1<nan=false 1<=nan=false 1>nan=false 1>=nan=false 1==nan=false 1!=nan=true
+nan<1=false nan<=1=false nan>1=false nan>=1=false nan==1=false nan!=1=true
+nan<nan=false nan<=nan=false nan>nan=false nan>=nan=false nan==nan=false nan!=nan=true
+min(nan,1)==1=true min(1,nan)!=1=true max(nan,1)==1=true max(1,nan)!=1=true
