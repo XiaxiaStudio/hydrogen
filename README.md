@@ -69,7 +69,7 @@ cd myapp
 
 已经实现并测试：
 
-- **语言核心**：词法/语法/诊断（文件:行:列 + 源码片段）；静态类型、局部推断、泛型单态化、trait 静态分派与默认方法；`Int`/`Float`/`Bool`/`String`/`Unit`/`Never`/`Json`；`Array<T>`/`Map<K,V>`/`struct`/`enum`（带负载）/`Option<T>`/`Result<T,E>`/`Channel<T>`/`JoinHandle`/函数类型；不可变 `let`、`var`、复合赋值、可变性检查；函数/递归/泛型函数/泛型结构体与枚举/泛型方法/静态方法；闭包与高阶函数（按值捕获）；`if`/`else` 表达式、`while`、`for`（`a..b`/`a..=b`/数组/字符串）、`loop`、`break`/`continue`；`match`（嵌套模式、穷尽性、不可达分支检查、guard、or-pattern）；`?`；trait 声明/`impl`/约束/默认方法；`import`；常量、类型别名、`test` 块
+- **语言核心**：词法/语法/诊断（文件:行:列 + 源码片段）；静态类型、局部推断、泛型单态化、trait 静态分派与默认方法；`Int`/`Float`/`Bool`/`String`/`Unit`/`Never`/`Json`；`Array<T>`/`Map<K,V>`/`struct`/`enum`（带负载）/`Option<T>`/`Result<T,E>`/`Channel<T>`/`JoinHandle`/函数类型；不可变 `let`、`var`、复合赋值、可变性检查；函数/递归/泛型函数/泛型结构体与枚举/泛型方法/静态方法；闭包与高阶函数（按值捕获）；`if`/`else` 表达式、`if let`/`while let`（模式绑定条件/循环，复用 match 模式）、`while`、`for`（`a..b`/`a..=b`/数组/字符串）、`loop`、`break`/`continue`；`match`（嵌套模式、穷尽性、不可达分支检查、guard、or-pattern）；`?`；trait 声明/`impl`/约束/默认方法；`import`；常量、类型别名、`test` 块
 - **系统与并发**：`spawn(fn)`/`JoinHandle.join()`（worker 内 panic 在 join 时重抛）；`Channel<T>`（`send`/`recv`/`try_recv`/`try_send`/`len`/`close`/`is_closed`/`is_empty`；无界与有界容量、FIFO、多生产者/消费者、close 唤醒）；C/C++ FFI（详见 4.17）；JSON、时间、`exec`、TCP
 - **自研原生后端（ARM64，唯一后端）**：AArch64 编码器 + ELF64 生成器（静态自包含/动态 FFI），纯系统调用运行时模块（`native_runtime`/`native_rt_{str,float,map,io,json,math,net,thread,ffi}`），完整核心语言、并发、FFI、test 模式与性能优化；`ecosystem` 见 4.20
 - **工具链**：CLI `run/build/check/test/new/init/fmt/lsp/version/help`；包/项目管理（`hydrogen.toml`、路径/git 依赖、semver、`hydrogen.lock`、缓存）；格式化器（幂等、保留注释、`--check`）；LSP（诊断、hover、definition、formatting、completion、documentSymbol、prepareRename/rename）
@@ -219,7 +219,7 @@ fn area(s: Shape) -> Float {
 ```
 
 - 变体可带负载；模式支持通配符 `_`、绑定、Int/Bool/String 字面量、`Enum::Variant(...)` 与嵌套模式。
-- `match` 必须穷尽（模式矩阵检查，模式复杂度/分支上有界）；支持 **guard**（`pat if expr =>`，仅在模式匹配后求值，false 继续下一分支；带 guard 的分支不计入穷尽性）与 **or-pattern**（`p1 | p2`，顶层及枚举参数嵌套；or-pattern 内暂不支持变量绑定，会明确报错）；不支持范围模式、结构体模式。
+- `match` 必须穷尽（模式矩阵检查，模式复杂度/分支上有界）；支持 **guard**（`pat if expr =>`，仅在模式匹配后求值，false 继续下一分支；带 guard 的分支不计入穷尽性）与 **or-pattern**（`p1 | p2`，顶层及枚举参数嵌套；or-pattern 内暂不支持变量绑定，会明确报错）；不支持范围模式、结构体模式；同一套模式语法也用于 `if let`/`while let`（见 4.11）。
 - `Option<T>`：`Option::Some(v)` / `Option::None`；`Result<T, E>`：`Result::Ok(v)` / `Result::Err(e)`。
 - `?` 用于 Option/Result 提前返回；Result 的错误类型必须与外层返回类型一致。
 
@@ -284,6 +284,7 @@ test "addition" {
 ### 4.11 控制流
 
 - `if cond { ... } else { ... }` 是表达式；没有 `else` 时类型为 `Unit`。
+- `if let pattern = expr { ... } [else { ... }]` 是表达式/语句：scrutinee 求值一次，匹配则绑定模式变量并执行 then 块（绑定只读、仅 then 块可见、else 不可见、聚合值逃逸克隆），否则执行 `else`；支持 `else if let ...`/`else if ...` 链；无 `else` 时为 `Unit`，模式不要求穷尽；不支持 guard（用 `match`）。`while let pattern = expr { ... }` 每轮重新求值 scrutinee，匹配则绑定并执行循环体，否则退出；`break`/`continue`/`return` 正常工作。
 - `while cond { ... }`、`loop { ... }`、`for x in iterable { ... }` 是语句。
 - `for` 支持：`for i in a..b`、`for i in a..=b`（边界 `Int`）、`for x in array`、`for c in string`（UTF-8 字节对应的单字节 `String`）。
 - `loop` 若没有 `break`，类型为 `Never`。
