@@ -34,6 +34,7 @@ fn main() {
             ch3.send(42)
             ch3.close()
         })
-    println("closed_recv={} closed={}", ch3.recv(), ch3.is_closed())
+    let v3 = ch3.recv()
     h3.join()
+    println("closed_recv={} closed={}", v3, ch3.is_closed())
 }

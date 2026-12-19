@@ -1,0 +1,68 @@
+classify -200 -> large
+classify -100 -> negative
+classify -1 -> negative
+classify 0 -> zero
+classify 1 -> small
+classify 9 -> small
+classify 10 -> medium
+classify 19 -> medium
+classify 20 -> large
+edges -11 -> other
+edges -10 -> other
+edges -1 -> other
+edges 0 -> 0-4
+edges 4 -> 0-4
+edges 5 -> 5-9
+edges 9 -> 5-9
+edges 10 -> other
+neg-edges -101 -> other
+neg-edges -100 -> neg
+neg-edges -11 -> neg
+neg-edges -10 -> tiny-neg
+neg-edges -1 -> tiny-neg
+neg-edges 0 -> other
+mixed -1 -> hit
+mixed 0 -> hit
+mixed 9 -> hit
+mixed 10 -> miss
+mixed 100 -> hit
+mixed 109 -> hit
+mixed 110 -> miss
+sign -> neg
+sign -> neg
+sign -> small
+sign -> small
+sign -> big
+sign -> big
+sign -> none
+upto-max -> max
+upto-max -> rest
+upto-max -> rest
+upto-max -> none
+nested -> neg
+nested -> small
+nested -> small
+nested -> big
+nested -> none
+nested -> wrap-none
+guarded guarded-skip small other
+guarded2 big-unguarded other
+  observe 4
+guard-once 4 -> even-small
+  observe 5
+guard-once 5 -> other
+  observe 12
+guard-once 12 -> ten-ish
+guard-once 30 -> other
+  eval 7
+scrutinee -> small
+iflet -1 -> other
+iflet 0 -> small
+iflet 9 -> small
+iflet 10 -> medium
+iflet 19 -> medium
+iflet 20 -> other
+open -5 -> neg
+open 0 -> small
+open 10 -> big
+while 6 11 0

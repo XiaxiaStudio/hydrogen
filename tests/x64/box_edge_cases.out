@@ -1,0 +1,20 @@
+float: f=Box(2.5) get=2.5 copy=Box(1.25) eq=true
+float_nan: eq_self=false eq_other=false fmt=Box(nan)
+float_zero: eq=true fmt=Box(-0)
+string: s=Box(beta) copy=Box(alpha) get=beta eq=true neq=true
+bool: b=Box(false) copy=Box(true) eq=true
+nested: nn=Box(Box(7)) copy=Box(Box(1)) eq=true inner=7
+box_option: none=Box(None) some=Box(Some(3)) eq=true neq=false
+box_option_box: deep=Box(Some(Box(9))) inner=9 eq=true
+option_box: unwrap_box=41 none=-1
+if_let: 41
+field_set: h=Holder { tag: h, cell: Box(3.75), opt: Box(Some(2)) } copy=Holder { tag: h, cell: Box(0.5), opt: Box(Some(1)) }
+array_set: arr=[Box(11), Box(20)] copy=[Box(10), Box(20)]
+map_set: m={a: Box(100), b: Box(2)} copy={a: Box(1), b: Box(2)} eq=true
+enum: slot=Full(Box(full)) eq=true
+pair: Pair { left: Box(L), right: Box(R) } true
+const: seed=Box(99) SEED=Box(11)
+show: B(i5) B(B(i6)) Box(7.5)
+fmt: Box(s) Box(Some(8))
+box_array: ba=Box([1, 2, 3]) copy=Box([1, 2]) eq=true
+box_map: bm=Box({k: 5}) copy=Box({k: 1}) eq=true

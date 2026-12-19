@@ -1,0 +1,36 @@
+describe (0,0) -> origin
+describe (0,5) -> on-y 5
+describe (7,0) -> on-x 7
+describe (3,3) -> diag 3
+describe (3,4) -> point 3,4
+quadrant 1 2 3 4 5 6 7 8 9
+nested -> both 5,7
+nested -> other
+nested -> a-x 7
+nested -> b-y 2
+shape -> pt-small 4
+shape -> pt-big 99
+shape -> pair-zero 7
+shape -> pair-y0 5
+shape -> pair 1,8
+shape -> empty
+shape-or -> zero-or-empty
+shape-or -> zero-or-empty
+shape-or -> pt
+shape-or -> pair-axis
+shape-or -> pair-axis
+shape-or -> pair
+boxed small big 40
+empty 1
+guarded strict-diag positive positive rest
+iflet (0,5) -> y 5
+iflet (0,0) -> y 0
+iflet (7,0) -> x 7
+iflet (7,8) -> none
+while 3 30 0
+eq true false true
+inside items [1, 2, 3] x 4
+after items=[1, 2, 3] copied=[1, 2, 3, 4] x=4
+  make 0
+  make 1
+scrutinee -> origin other
