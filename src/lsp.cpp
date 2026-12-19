@@ -449,6 +449,16 @@ void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) 
             SourceLoc ml = findNameLoc(m->loc, m->name, text);
             ctx.declHover[keyOf(ml.line, ml.col)] = fnSignature(m);
             ctx.declDefs[m->name].push_back(ml);
+            for (size_t i = 0; i < m->params.size(); ++i) {
+                const Param& p = m->params[i];
+                if (i < m->resolved_params.size()) {
+                    std::string nm = p.is_self ? "self" : p.name;
+                    ctx.declHover[keyOf(p.loc.line, p.loc.col)] =
+                        nm + ": " + typeToString(m->resolved_params[i]);
+                    ctx.declDefs[nm].push_back(p.loc);
+                }
+            }
+            addBlockHover(m->body, ctx, text);
         }
     }
     for (auto& sp : prog.structs) {

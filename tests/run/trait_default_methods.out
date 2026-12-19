@@ -1,0 +1,29 @@
+Hello, Ada!
+Hello, Ada! / Hello, Ada!
+Hello, Ada!
+Ada+Ada
+Ada+Bob:Hello, Bob!
+Hello, Ada! | Hello, Ada! / Hello, Ada! | Hello, Ada!
+(low) some
+report: Person Ada
+report: Person Ada
+Beep, R7
+Beep, R7 / Beep, R7
+Beep, R7 | Beep, R7 / Beep, R7 | Beep, R7
+[green]
+Hello, green!
+green+blue:Hello, blue!
+[green] [green][green]
+Hello, green! | Hello, green! / Hello, green! | Hello, green!
+report: Color green
+Hello, int:5!
+Hello, int:5!
+Hello, int:5! | Hello, int:5! / Hello, int:5! | Hello, int:5!
+(high) some
+(zero) zero
+Hello, Box(Bob)!
+Box(Bob)+Box(Zoe):Hello, Box(Zoe)!
+Hello, Box(Bob)! | Hello, Box(Bob)! / Hello, Box(Bob)! | Hello, Box(Bob)!
+Hello, Box(Box(R9))!
+Hello, Box(Box(R9))! | Hello, Box(Box(R9))! / Hello, Box(Box(R9))! | Hello, Box(Box(R9))!
+Ada

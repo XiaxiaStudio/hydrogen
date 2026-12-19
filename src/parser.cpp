@@ -256,9 +256,9 @@ FnDeclPtr Parser::parseFnDecl(bool require_body) {
         fn->body = parseBlock();
     } else {
         if (check(TokKind::LBrace)) {
-            errorHere("trait methods cannot have a body");
-        }
-        if (!match(TokKind::Semicolon) && !atLineEnd()) {
+            // Trait methods may provide a default implementation body.
+            fn->body = parseBlock();
+        } else if (!match(TokKind::Semicolon) && !atLineEnd()) {
             errorHere("expected ';' or a newline after trait method signature");
         }
     }
