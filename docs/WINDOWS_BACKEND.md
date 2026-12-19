@@ -125,7 +125,7 @@
 - `python3 tests/x64_corpus_audit.py`：**total=148 matched=118 unsupported=30 failures=0**。
 - `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过。
 - `X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**（152 指令用例/4 ELF 夹具，`buildElf` 编码逐字节不变）；`python3 tests/x64_large_frame_diff.py` **cases=20 failures=0**；`make test-x64-math` **10873 cases, 0 mismatches**。
-- `python3 tests/windows/run_windows_tests.py`（仅本地）：**158 passed, 0 failed**（9 个夹具的 PE 结构/校验和/资源清单检查、12 项 CLI/诊断检查、`x64_pe_test` 60 项且零编译警告）；`make test-pe64` **1082 C++ / 3802 Python / 10 fixtures, 0 failures**（PE 元数据加固合并后）。
+- `python3 tests/windows/run_windows_tests.py`（仅本地，合并 x64 IO/JSON + dyn Trait 后）：**174 passed, 0 failed**（10 个夹具含 `json` 的 PE 结构/校验和/资源清单检查、12 项 CLI/诊断检查、`x64_pe_test` 60 项且零编译警告）；`make test-pe64` **1082 C++ / 3802 Python / 10 fixtures, 0 failures**（PE 元数据加固合并后）。
 - `python3 tests/tools/remote_run_selftest.py`（不带 `--windows-host`）：**20 passed, 0 failed**；此前带 `--windows-host win`：**22 passed, 0 failed**（`make test-pe64` 后；含 Windows transport + `pe64_run_smoke` 导入冒烟）。
 - `bash tests/run_sanitizers.sh`：合并后的 main 上重跑通过（x64 130/130，ARM64 全绿；2026-12-19）。
 
@@ -149,7 +149,7 @@
 
 - **实现偏差**：`buildPe64` 位于 `src/x64_win.cpp`（而不是 `src/x64.cpp`），避免既有只链接 `x64.cpp` 的测试/工具需要额外链接 `pe64.cpp`；`Asm::buildPe64` 声明仍在 `x64.hpp`。Windows 目标用 RIP 相对 `lea` 取代 `movabs`，W0 生成物无 `.reloc`/非 ASLR；对齐 Abs64 + DIR64 路径已实现但仅做了本地结构单测，**未**在真实 Windows 上验证 ASLR 重定位加载。
 - **W0 未覆盖（W1+）**：`args()`（编译期清晰拒绝；入口不捕获命令行）、stdin/`read_line`、环境变量、文件 IO、`clock`/`monotonic_ms`/`sleep`、`exec`、堆上限细调、线程/TLS/Channel/JoinHandle、test 模式、Winsock/JSON、FFI/LoadLibrary/回调、图形/音频。`hydrogen run/test --target=x86_64-windows` 仅给出清晰错误（编译器本身尚未移植到 Windows）。
-- **其他**：无 `.pdata`/SEH 展开（W0 不需要）；交互控制台 UTF-8 显示受代码页影响（重定向字节正确）；PE 元数据加固已合入（确定性 CheckSum、`.rsrc` 版本资源/清单；本地结构检查 158 项通过；真实 Windows 复验待主机开机）；真实 Windows 仅在 Windows 11 主机 `win` 上验证。
+- **其他**：无 `.pdata`/SEH 展开（W0 不需要）；交互控制台 UTF-8 显示受代码页影响（重定向字节正确）；PE 元数据加固已合入（确定性 CheckSum、`.rsrc` 版本资源/清单；本地结构检查 174 项通过；真实 Windows 复验待主机开机）。**合并后的运行时边界**：`Json` 共享运行时（无 OS 调用）在 Windows 目标可用，新增 `tests/windows/json.hy`；`read_file`/`write_file`/`env`/`read_line`/`exec`/`now_ms`/`monotonic_ms`/`sleep_ms`/`clock` 等 Linux syscall 实现在 Windows 目标上由代码生成明确拒绝（`... not supported by the x86_64-windows target yet (planned for W1)`），不会生成带 Linux syscall 的 PE。；真实 Windows 仅在 Windows 11 主机 `win` 上验证。
 
 
 ## 8. 远程测试目录与杀毒软件信任区（2026-12-19 更新）

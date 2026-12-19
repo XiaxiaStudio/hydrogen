@@ -15,6 +15,33 @@
 - **应用与游戏开发纳入 1.0（用户确认）**：`docs/1.0_PLAN.md` 新增 §11 应用与游戏 profile——窗口/键鼠输入、2D 软件画布/精灵/位图字体、PNG/BMP/WAV 资源与 PNG 截图、音频基础、游戏循环、无头渲染测试、示例小游戏（贪吃蛇/俄罗斯方块/乒乓球）；`docs/CROSS_PLATFORM.md` 新增 §5.3 图形/窗口/输入/音频后端（Linux X11/ALSA via FFI、Windows User32/GDI32/WinMM、所有目标无头帧缓冲；SSH Session 0 只验无头渲染/逻辑，真实窗口/音频在交互桌面手动验证）与 Windows W5、测试矩阵/里程碑/风险更新；3D/引擎/着色器/物理/主机与移动游戏平台属 1.x
 
 
+### Added — x86-64 Linux 原生后端阶段三 e：IO/时间/进程/环境与 JSON
+
+- 运行时（`src/x64_runtime.*`）：`read_file`/`write_file`（openat/read/write/close，EISDIR→Ok("")、部分写/EINTR、错误文本与 ARM64 一致）、`env`、`read_line`（stdin，去 `\n` 留 `\r`，EOF/剩余、嵌入 NUL）、`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`（nanosleep/EINTR）、`exec`（pipe2+clone(SIGCHLD)+dup3+PATH 搜索+ENOEXEC `/bin/sh` 回退+wait4；退出码/信号/错误文本对齐）、`h_rt_realloc`、`h_rt_init_env`；`Json` 运行时（16 字节 `[tag,payload]` 不可变节点；构造器/解析（转义、`\uXXXX` 代理对、严格数字、深度>512、重复键 last-wins、精确 `JSON parse error at byte <pos>: ...`）/序列化/pretty/最短往返浮点/结构相等/访问器）。
+- 代码生成（`src/x64_codegen.cpp`）：全部 IO/时间/进程/环境 builtin、`Json` 类型与方法、相等/格式化（含 struct/enum/Option/Result/Array/Map 内 Json）、`?`/match/unwrap/str/print 集成；无性能退化回归。
+- 测试：x64 套件 **138 passed, 0 failed**（116 正向/panic + 5 unsupported + 17 CLI/ELF；`io`/`json_value` 转正，新增 io/sys_builtins/runtime_io_edges/clock_epoch/json_builtins/json_shortest_float/json_types/json_parse_errors 夹具，unsupported 新增 tcp）；跨目标审计分支上 145 = 124 匹配 / 21 不支持（解锁 io、json_builtins、sys_builtins、clock_epoch、json_shortest_float、runtime_io_edges +6）；真实 x86-64 WSL：x64 116/116、run+probes 109/109 支持项；sanitizer 通过（x64 138/138）。合并 main 后：run_tests **402**、golden **267/267**、x64 **138/138**、语料 **153 = 125 匹配 / 28 不支持 / 0 失败**。
+- 限制：x64 仍不支持 Channel/线程/JoinHandle、TCP/DNS、FFI、`test` 模式、自定义比较器、Box/dyn/range/struct 模式代码生成（清晰 `x64 backend:` 诊断）；`Json` 共享运行时在 Windows 目标可用，IO/时间/进程 builtin 在 Windows 目标明确报“planned for W1”（不会生成 Linux syscall PE）。
+
+### Added — ARM64 `dyn Trait` 特征对象（vtable 动态分发）
+
+- `dyn Trait` 类型与期望类型驱动的强制转换（要求具体类型实现该 trait；`let d = x` 需显式类型标注；跨 trait 拒绝）；解析期预注册 trait 名，字段/别名可前向引用 `dyn Trait`。
+- 堆对象 cell `[vtable, payload]` + 每转换点 vtable（type id、clone、eq、str thunk + 按 trait 声明顺序的方法槽）；动态分发支持默认方法/多 trait/`Float` 接收者/>8 参数/泛型 `T: Trait` 以 `dyn Trait` 实例化。
+- 值语义深克隆（let/赋值/实参/返回/字段/枚举负载/数组/Map/闭包捕获/const/`Box<dyn>` get/set）；`==`/`!=` 仅限同一 `dyn Trait` 类型（不同具体类型 id 不相等；同类型不可比较负载受控 panic `cannot compare trait objects: ...`）；格式化经 vtable（不可打印 `<unprintable>`）。
+- 对象安全/诊断：泛型 trait、泛型 trait 方法、无 self 方法、关联类型；`dyn Trait` 时参数/返回含 `Self`、trait 名作类型、trait 静态调用、trait 对象上固有/其他 trait/可变方法、顺序比较；LSP：`dyn`/trait 方法 hover 与 definition。
+- 测试：+4 run（dyn_trait_basic/value_semantics/advanced/eq_panic）、+12 compile_fail、fmt 覆盖、SPEC §7.1；`run_tests.py` **402 passed, 0 failed**；golden **267/267**；x64 **138/0**；语料 **153 = 125/28/0**（4 个 dyn run 夹具在 x64 计为不支持）；sanitizer 通过（x64 130/130 时点，后合并仍通过）。
+
+### Added — Windows W0 + PE64 元数据加固（在真实 Windows 验证）
+
+- `--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）生成 PE32+ 控制台 EXE：`src/x64_win.cpp` 的 `Asm::buildPe64()`、Win64 运行时边界（`h_rt_write`=GetStdHandle+WriteFile、`h_rt_exit`=ExitProcess、`h_rt_alloc`=VirtualAlloc bump、入口 `h_entry`），其余运行时复用现有 x64 运行时；`tests/windows/` 9 夹具 + golden；本地结构/CLI 测试 140 项（元数据加固后 158→174 项，含 `json` 夹具）。
+- 真实 Windows 11 主机 `win` 验证（2026-12-19，用户已将 `F:\H` 设为 360 信任区，测试目录 `F:/H/hydrogen-remote`；不关闭/绕过安全软件）：`tests/windows` 全部 142 项通过（hello/panic 101/assert/exit 7/eprintln/UTF-8/空/纯语言/196 KiB 大输出）；`tests/x64`（除 `args`）**106/106** 通过并与 Linux golden 逐字节一致；`remote_run.py` 自测 22 项（含 Windows 传输与 PE64 导入冒烟）。
+- PE 元数据加固（`src/pe64.*`）：确定性 PE CheckSum（16 位折叠和 + 文件长度，写入 `opt+64`）；默认生成 `.rsrc` 章节（RT_VERSION id 1：VS_VERSION_INFO 1.0.0.0 + 字符串；RT_MANIFEST id 1：asInvoker/uiAccess=false/supportedOS Win7–11/dpiAware/longPathAware 清单）；`Options::addDefaultResources`/`computeChecksum`/版本四元组可配置；资源目录树/校验和可独立解析验证。`make test-pe64` **1082 C++ / 3802 Python / 10 夹具**；`pe_checksum`/资源树/清单/toggle/确定性测试；PE 自测含 6→10 golden（旧夹具关闭资源以保持字节稳定）。
+- 合并后 Windows 目标：共享 `Json` 运行时可用（`tests/windows/json.hy`）；IO/时间/进程 builtin 明确拒绝（W1 待做）；`tests/tools/x64_pe_test.cpp` 60 项、`run_windows_tests.py` 本地 **174 passed**；真实 Windows 复验待主机开机（PE 加固与 JSON 夹具在真机上待验）。
+
+### Fixed — ARM64 快速路径大立即数减法
+
+- `x - <literal>` 且字面量 ≥ 4096（超出 `addi/subi` 12 位立即数范围）时，寄存器提升快速路径回退错误地先取负再发射 `sub`，实际计算 `x + literal`（如 `100 - 4096` 得 4196）；`x -= <literal>` 的 fallback 同样双重取负（`y -= 5000` 得 105000）。现在回退分支加载原始 RHS 后执行运算符；负数字面量/`+=`/小立即数/浮点不受影响。新增 `tests/run/large_literal_sub.hy` 回归（含变量、const、复合赋值、负数、int64 边界）；`run_tests` 402、golden 267；x64 路径对照通过（qemu 与 WSL）。
+- 备注：由游戏 profile agent 在实现 WAV PCM16 符号扩展时发现；已复查类似 `-R.imm` 模式仅此两处。
+
 ### Added — x86-64 Linux 原生后端阶段三 e：`Map<K,V>`
 
 - 运行时（`src/x64_runtime.*`）：32 字节 header/16 字节 entry、线性扫描 + 相等/克隆回调；`new/len/clear/get/contains/set/remove/keys/values/clone`；`get/remove` 以 RDX 返回 found；缺失 key panic `key not found`；增长前溢出/超限 OOM 校验。
@@ -206,7 +233,7 @@
 - FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数的 C ABI 调用、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
 - 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；普通数组容量上限 2^28、单次分配上限 4GiB（超限 OOM panic）；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
 - 稳定性：见上「Stability — 编译器抗崩溃加固」与 `docs/STABILITY.md`；用户程序无界递归/极深递归仍可能耗尽栈并由信号终止，bump allocator 不回收内存
-- 新功能仍未做：`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、运算符重载、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等；`Box<T>`/递归类型与 range/struct 模式已在 ARM64 实现，x64/Windows 尚未接入
+- 新功能仍未做：关联类型、泛型 trait 方法、`impl Trait`、迭代器协议、同步原语、运算符重载、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等；`dyn Trait`、`Box<T>`/递归类型与 range/struct 模式已在 ARM64 实现，x64/Windows 尚未接入
 - 运行时堆来自 bump allocator 不回收；线程栈 1MiB 不回收；每线程创建有固定内存成本
 
 ## 0.4.0 — 2026-12-19
