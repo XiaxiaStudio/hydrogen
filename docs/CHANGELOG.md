@@ -1,6 +1,6 @@
 # Changelog
 
-> **版本策略**：项目仍处于预开发阶段，在目标完全成型、稳定之前**不发布 1.0.0**。所有版本保持 `0.x` 预开发编号，GitHub Release 均标记为 pre-release（预发布）。原编号调整：旧 `1.0.0` → `0.2.0`，旧 `1.1.0` → `0.3.0`，旧 `1.2.0` → `0.4.0`；`0.1.0` 不变。当前主干开发版本为 `0.5.0-dev`。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
+> **版本策略**：项目仍处于预开发阶段，在目标完全成型、稳定之前**不发布 1.0**。所有版本保持 `0.x` 预开发编号，GitHub Release 均标记为 pre-release（预发布）。当前主干开发版本为 `0.5.0-dev`。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
 ## 0.5.0-dev — 未发布（预开发）
 
@@ -27,7 +27,7 @@
 ### Added — 工具链
 
 - **LSP 增强**：`textDocument/completion`（局部/参数/顶层/内建/`.`/`::` 成员补全）、`textDocument/documentSymbol`、`textDocument/prepareRename` 与 `textDocument/rename`（当前支持函数内局部变量/参数的作用域感知重命名）；capabilities 更新；LSP 测试 13 项通过（新增 completion_local/completion_globals/document_symbol/prepare_rename/rename_local）
-- **版本与发布策略**：所有版本重编号为 `<1.0` 预开发版本（0.1.0 保留；原 1.0.0→0.2.0、1.1.0→0.3.0、1.2.0→0.4.0）；GitHub 旧 1.x tag/release 删除，0.3.0/0.4.0 作为预发布重建；0.1.0/0.2.0 仅保留版本记录页（源码快照未保留）；当前主干为 `0.5.0-dev`
+- **版本与发布策略**：全部版本保持 `0.x` 预开发编号（当前主干 `0.5.0-dev`）；GitHub Release 全部标记为 pre-release（预发布）；0.1.0/0.2.0 仅保留版本记录页（源码快照未保留），0.3.0/0.4.0 提供源码包
 - **测试**：合入后 `python3 tests/run_tests.py` **291 passed, 0 failed**；更新后的 `tests/native_diff.py` 差分审计与基准待 0.5.0-dev 统一刷新
 
 ### Known limitations（0.5.0-dev）

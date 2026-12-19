@@ -5,7 +5,7 @@ LDFLAGS ?=
 
 BUILD_DIR := build
 BIN := $(BUILD_DIR)/hydrogen
-SRCS := src/lexer.cpp src/parser.cpp src/types.cpp src/sema.cpp src/codegen.cpp src/common.cpp \
+SRCS := src/lexer.cpp src/parser.cpp src/types.cpp src/sema.cpp src/common.cpp \
 	src/manifest.cpp src/arm64.cpp src/native_runtime.cpp src/native_rt_str.cpp \
 	src/native_rt_float.cpp src/native_rt_map.cpp src/native_rt_io.cpp src/native_rt_json.cpp src/native_rt_net.cpp src/native_rt_math.cpp src/native_rt_thread.cpp src/native_codegen.cpp src/fmt.cpp \
 	src/native_ffi.cpp src/native_rt_ffi.cpp \
@@ -17,14 +17,11 @@ HEADERS := $(wildcard src/*.hpp)
 
 all: $(BIN)
 
-$(BUILD_DIR)/obj/%.o: src/%.cpp $(HEADERS) src/runtime_embedded.hpp | $(BUILD_DIR)/obj
+$(BUILD_DIR)/obj/%.o: src/%.cpp $(HEADERS) | $(BUILD_DIR)/obj
 	$(CXX) $(CXXFLAGS) -Isrc -c $< -o $@
 
 $(BIN): $(OBJS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ $(LDFLAGS)
-
-src/runtime_embedded.hpp: runtime/h_runtime.hpp tools/embed_runtime.py
-	python3 tools/embed_runtime.py runtime/h_runtime.hpp src/runtime_embedded.hpp
 
 $(BUILD_DIR)/obj:
 	mkdir -p $@

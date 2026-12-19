@@ -194,11 +194,11 @@ def test_cli(res: Results) -> None:
             detail += f"\nbinary exit={q.returncode}\n" + diff_text(expected, q.stdout)
     res.check("cli/build_and_execute", ok, detail)
 
-    # emit C++
+    # C++ backend / --emit-cpp removed
     p = run_cmd([str(HYDROGEN), "build", str(RUN_DIR / "basic.hy"), "--emit-cpp"])
     res.check(
-        "cli/emit_cpp",
-        p.returncode == 0 and '#include "h_runtime.hpp"' in p.stdout and "h_fn_main" in p.stdout,
+        "cli/emit_cpp_removed",
+        p.returncode != 0 and "removed" in p.stderr and "C++ backend" in p.stderr,
         (p.stdout[:200] + p.stderr),
     )
 
@@ -358,7 +358,7 @@ def test_projects(res: Results) -> None:
         glib = base / "gitlib"
         (glib / "src").mkdir(parents=True)
         (glib / "hydrogen.toml").write_text(
-            '[package]\nname = "gitlib"\nversion = "1.2.3"\nentry = "src/main.hy"\n'
+            '[package]\nname = "gitlib"\nversion = "0.9.3"\nentry = "src/main.hy"\n'
         )
         (glib / "src" / "gitlib.hy").write_text("fn answer() -> Int { 42 }\n")
         (glib / "src" / "main.hy").write_text('fn main() { println("{}", answer()) }\n')
@@ -370,7 +370,7 @@ def test_projects(res: Results) -> None:
         (gapp / "src").mkdir(parents=True)
         (gapp / "hydrogen.toml").write_text(
             '[package]\nname = "gitapp"\nversion = "0.1.0"\nentry = "src/main.hy"\n\n'
-            '[dependencies]\ngitlib = { git = "' + str(glib) + '", rev = "main", version = "^1.2.0" }\n'
+            '[dependencies]\ngitlib = { git = "' + str(glib) + '", rev = "main", version = "^0.9.0" }\n'
         )
         (gapp / "src" / "main.hy").write_text(
             'import "gitlib.hy"\nfn main() { println("{}", answer()) }\n'
@@ -488,18 +488,33 @@ def test_native(res: Results) -> None:
             detail += f"run exit={q.returncode}, out matches={q.stdout == expected}"
     res.check("native/self_contained_elf", ok, detail)
 
-    # auto mode: supported program -> native static ELF.
-    auto_bin = outdir / "auto_native"
-    p = run_cmd([hy, "build", str(fizz), "--backend=auto", "-o", str(auto_bin)])
-    info = elf_info(auto_bin)
+    # Default backend is the native backend: no --backend flag, no PATH/CXX,
+    # still produces a static self-contained ELF.
+    def_bin = outdir / "default_native"
+    p = subprocess.run(
+        [hy, "build", str(fizz), "-o", str(def_bin)],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+    )
+    info = elf_info(def_bin)
+    ok = p.returncode == 0 and info is not None and info["machine"] == 183 and not info["interp"]
+    detail = f"exit={p.returncode}\n{p.stdout}\n{p.stderr}\nelf={info}"
+    if ok:
+        q = subprocess.run([str(def_bin)], capture_output=True, text=True, env=env)
+        ok = q.returncode == 0 and q.stdout == expected
+        if not ok:
+            detail += f"\nrun exit={q.returncode}, out matches={q.stdout == expected}"
+    res.check("native/default_backend_self_contained", ok, detail)
+
+    # Removed C++ backend / auto fallback flags are rejected explicitly.
+    p = run_cmd([hy, "build", str(fizz), "--backend=cpp", "-o", str(outdir / "rejected")])
     res.check(
-        "native/auto_uses_native",
-        p.returncode == 0 and info is not None and info["machine"] == 183 and not info["interp"],
-        f"exit={p.returncode}\n{p.stdout}\n{p.stderr}\nelf={info}",
+        "native/removed_backend_rejected",
+        p.returncode != 0 and "C++ backend" in p.stderr and "removed" in p.stderr,
+        p.stdout + p.stderr,
     )
 
-    # auto mode: a program using a still-unsupported native feature (more than
-    # 8 integer parameters) falls back to the C++ backend.
+    # Explicit native on a program using a still-unsupported native feature
+    # (more than 8 integer parameters) reports a clear error; no fallback.
     fb = outdir / "fallback.hy"
     fb.write_text(
         'fn add9(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int {\n'
@@ -507,17 +522,6 @@ def test_native(res: Results) -> None:
         '}\n'
         'fn main() {\n    println("{}", add9(1, 2, 3, 4, 5, 6, 7, 8, 9))\n}\n'
     )
-    fb_bin = outdir / "auto_fallback"
-    p = run_cmd([hy, "build", str(fb), "--backend=auto", "-o", str(fb_bin)])
-    ok = p.returncode == 0 and fb_bin.exists()
-    detail = p.stdout + p.stderr
-    if ok:
-        q = subprocess.run([str(fb_bin)], capture_output=True, text=True)
-        ok = q.returncode == 0 and q.stdout == "45\n"
-        detail += q.stdout + q.stderr
-    res.check("native/auto_fallback", ok, detail)
-
-    # explicit native on unsupported program reports a clear error.
     p = run_cmd([hy, "build", str(fb), "--backend=native", "-o", str(outdir / "nope")])
     res.check(
         "native/unsupported_error",

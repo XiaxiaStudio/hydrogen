@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../runtime/h_runtime.hpp"
+#include "hjson.hpp"
 #include "common.hpp"
 #include "fmt.hpp"
 #include "lexer.hpp"

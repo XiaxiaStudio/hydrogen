@@ -1,4 +1,3 @@
-#include "codegen.hpp"
 #include "fmt.hpp"
 #include "lexer.hpp"
 #include "lsp.hpp"
@@ -6,7 +5,6 @@
 #include "native_codegen.hpp"
 #include "native_ffi.hpp"
 #include "parser.hpp"
-#include "runtime_embedded.hpp"
 #include "sema.hpp"
 
 #include <chrono>
@@ -29,10 +27,8 @@ namespace fs = std::filesystem;
 namespace {
 
 struct BuildOptions {
-    bool release = false;
+    bool release = false;  // accepted for CLI compatibility; native output is always optimized
     bool debug = false;
-    bool emit_cpp = false;
-    std::string backend = "cpp";  // cpp | native | auto
     std::string output;
     std::vector<std::string> includes;
     std::vector<std::string> libs;
@@ -40,12 +36,6 @@ struct BuildOptions {
     std::vector<std::string> manifestFfiAbi;  // [ffi.abi] entries (lower priority than CLI)
     std::vector<fs::path> searchPaths;
     std::vector<fs::path> ffiSearchPaths;     // project root/include roots for headers + DSOs
-};
-
-struct CompileOutput {
-    std::string cpp;
-    Program program;
-    SemaResult sema;
 };
 
 void applyProjectOptions(const Project& p, BuildOptions& opts) {
@@ -153,23 +143,6 @@ void loadFile(const fs::path& path, Program& prog, std::set<std::string>& loaded
     }
 }
 
-CompileOutput compileToCpp(const fs::path& input, bool testMode,
-                           const std::vector<fs::path>& searchPaths,
-                           const std::vector<std::string>& includes) {
-    Program prog;
-    std::set<std::string> loaded;
-    loadFile(input, prog, loaded, searchPaths);
-    Sema sema(prog);
-    SemaResult result = sema.run();
-    Codegen cg(prog, result, includes);
-    std::string cpp = cg.generate(testMode);
-    CompileOutput out;
-    out.cpp = std::move(cpp);
-    out.program = std::move(prog);
-    out.sema = std::move(result);
-    return out;
-}
-
 std::vector<uint8_t> compileToNative(const fs::path& input,
                                      const std::vector<fs::path>& searchPaths,
                                      bool testMode = false,
@@ -219,22 +192,6 @@ void writeBinaryFile(const fs::path& path, const std::vector<uint8_t>& bytes) {
     if (!out) throw std::runtime_error("failed to write file: " + path.string());
     out.close();
     ::chmod(path.c_str(), 0755);
-}
-
-std::string compilerCommand(const fs::path& cppFile, const fs::path& includeDir,
-                            const fs::path& output, const BuildOptions& opts) {
-    const char* envCxx = std::getenv("CXX");
-    std::string cxx = envCxx && *envCxx ? envCxx : "g++";
-    std::string flags = "-std=gnu++20 -fwrapv -w -pthread";
-    if (opts.release) flags += " -O3 -DNDEBUG";
-    else if (opts.debug) flags += " -O0 -g";
-    else flags += " -O2";
-    std::ostringstream cmd;
-    cmd << shellQuote(cxx) << " " << flags << " -I" << shellQuote(includeDir.string()) << " "
-        << shellQuote(cppFile.string());
-    for (auto& lib : opts.libs) cmd << " -l" << shellQuote(lib);
-    cmd << " -o " << shellQuote(output.string());
-    return cmd.str();
 }
 
 int runProcess(const fs::path& binary, const std::vector<std::string>& args, bool execReplace) {
@@ -301,101 +258,78 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
         fs::create_directories(bin.parent_path(), ec);
     }
 
-    bool wantNative = (opts.backend == "native" || opts.backend == "auto") && !opts.emit_cpp;
-    if (wantNative) {
-        try {
-            std::vector<std::string> abi = opts.manifestFfiAbi;
-            abi.insert(abi.end(), opts.ffiAbi.begin(), opts.ffiAbi.end());
-            std::vector<uint8_t> image = compileToNative(input, opts.searchPaths, testMode,
-                                                         opts.includes, opts.libs, abi,
-                                                         opts.ffiSearchPaths);
-            writeBinaryFile(bin, image);
-            br.status = 0;
-            return br;
-        } catch (const NativeUnsupported& e) {
-            if (opts.backend == "native") {
-                SourceLoc loc = e.loc;
-                if (loc.file.empty()) loc.file = "<native>";
-                std::cerr << formatDiagnostic(CompileError{
-                    loc, std::string("native backend: ") + e.what()});
-                br.status = 1;
-                return br;
-            }
-            // --backend=auto: fall through to the C++ backend.
-        }
-    }
-
-    CompileOutput co = compileToCpp(input, testMode, opts.searchPaths, opts.includes);
-    writeTextFile(br.buildDir / "h_runtime.hpp", kHydrogenRuntimeHeader);
-    writeTextFile(br.buildDir / "program.cpp", co.cpp);
-
-    if (opts.emit_cpp) {
-        std::cout << co.cpp;
+    try {
+        std::vector<std::string> abi = opts.manifestFfiAbi;
+        abi.insert(abi.end(), opts.ffiAbi.begin(), opts.ffiAbi.end());
+        std::vector<uint8_t> image = compileToNative(input, opts.searchPaths, testMode,
+                                                     opts.includes, opts.libs, abi,
+                                                     opts.ffiSearchPaths);
+        writeBinaryFile(bin, image);
         br.status = 0;
         return br;
-    }
-
-    std::string cmd = compilerCommand(br.buildDir / "program.cpp", br.buildDir, bin, opts);
-    int rc = std::system(cmd.c_str());
-    if (rc != 0) {
-        std::cerr << "hydrogen: C++ compiler failed\n";
-        std::cerr << "  command: " << cmd << "\n";
+    } catch (const NativeUnsupported& e) {
+        SourceLoc loc = e.loc;
+        if (loc.file.empty()) loc.file = "<native>";
+        std::cerr << formatDiagnostic(CompileError{
+            loc, std::string("native backend: ") + e.what()});
         br.status = 1;
-    } else {
-        br.status = 0;
+        return br;
     }
-    return br;
 }
 
 void printUsage(std::ostream& os) {
     os << "Hydrogen (H) 0.5.0-dev — a lightweight compiled language (pre-development)\n\n"
        << "Usage:\n"
-       << "  hydrogen run [file.hy] [--release|--debug] [--backend cpp|native|auto] [--include hdr] [--link lib] [-- program-args...]\n"
-       << "  hydrogen build [file.hy] [-o output] [--release|--debug] [--emit-cpp] [--backend cpp|native|auto] [--include hdr] [--link lib]\n"
+       << "  hydrogen run [file.hy] [--backend native] [--include hdr] [--link lib] [-- program-args...]\n"
+       << "  hydrogen build [file.hy] [-o output] [--backend native] [--include hdr] [--link lib]\n"
        << "  hydrogen check [file.hy]\n"
-       << "  hydrogen test [file.hy|dir ...] [--release|--debug] [--include hdr] [--link lib]\n"
+       << "  hydrogen test [file.hy|dir ...] [--backend native] [--include hdr] [--link lib]\n"
        << "  hydrogen new <name>\n"
        << "  hydrogen init\n"
        << "  hydrogen fmt [--check] [--quiet] [file.hy|dir ...]\n"
        << "  hydrogen lsp\n"
        << "  hydrogen version\n"
        << "  hydrogen help\n\n"
-       << "Backends: cpp (default, full language + stdlib, needs a C++ compiler), native\n"
-       << "(self-contained AArch64 ELF + syscall-only runtime emitted directly; complete core\n"
-       << "language + JSON/IO/time/exec, experimental), auto (native when supported, else cpp).\n"
-       << "With no input file, build/run/check/test use the nearest hydrogen.toml.\n\n"
-       << "Environment:\n"
-       << "  CXX   C++ compiler used by the generated-code backend (default: g++)\n"
-       << "FFI (native backend): --include <hdr> selects C headers (parsed for prototypes and ABI\n"
-       << "inference), --link <lib> maps to DT_NEEDED (m/stdc++/c/... or a .so name/path; located\n"
-       << "DSOs are validated and get DT_RUNPATH), --ffi-abi name=kind overrides the C return ABI\n"
+       << "Backend: native only — self-contained AArch64 machine code + ELF64 emitted\n"
+       << "directly (no C/C++ compiler, assembler, linker, libc or libm for programs;\n"
+       << "programs with extern \"C\" declarations emit a dynamic ELF linked against C/C++\n"
+       << "libraries). C++ backend and --emit-cpp have been removed; --backend native is\n"
+       << "accepted for compatibility. With no input file, build/run/check/test use the\n"
+       << "nearest hydrogen.toml. --release/--debug are accepted as no-ops.\n\n"
+       << "FFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n"
+       << "--link <lib> maps to DT_NEEDED (m/stdc++/c/... or a .so name/path; located DSOs\n"
+       << "are validated and get DT_RUNPATH), --ffi-abi name=kind overrides the C return ABI\n"
        << "(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n";
 }
 
 bool parseBuildFlag(const std::string& arg, BuildOptions& opts) {
     if (arg == "--release") { opts.release = true; return true; }
     if (arg == "--debug") { opts.debug = true; return true; }
-    if (arg == "--emit-cpp") { opts.emit_cpp = true; return true; }
+    if (arg == "--emit-cpp") {
+        throw std::runtime_error("--emit-cpp is no longer supported: the C++ backend has been removed");
+    }
     return false;
 }
 
 bool parseSharedOption(const std::vector<std::string>& args, size_t& i, BuildOptions& opts) {
     const std::string& a = args[i];
     if (a == "--backend") {
-        if (i + 1 >= args.size()) throw std::runtime_error("--backend requires a value (cpp|native|auto)");
+        if (i + 1 >= args.size()) throw std::runtime_error("--backend requires a value (native)");
         std::string v = args[++i];
-        if (v != "cpp" && v != "native" && v != "auto") {
-            throw std::runtime_error("unknown backend '" + v + "' (expected cpp, native, or auto)");
+        if (v != "native") {
+            if (v == "cpp" || v == "auto")
+                throw std::runtime_error("--backend=" + v + " is no longer supported: the C++ backend has been removed; the native backend is the only backend");
+            throw std::runtime_error("unknown backend '" + v + "' (expected native)");
         }
-        opts.backend = v;
         return true;
     }
     if (a.rfind("--backend=", 0) == 0) {
         std::string v = a.substr(10);
-        if (v != "cpp" && v != "native" && v != "auto") {
-            throw std::runtime_error("unknown backend '" + v + "' (expected cpp, native, or auto)");
+        if (v != "native") {
+            if (v == "cpp" || v == "auto")
+                throw std::runtime_error("--backend=" + v + " is no longer supported: the C++ backend has been removed; the native backend is the only backend");
+            throw std::runtime_error("unknown backend '" + v + "' (expected native)");
         }
-        opts.backend = v;
         return true;
     }
     if (a == "--include") {
@@ -463,21 +397,19 @@ int cmdBuild(const std::vector<std::string>& args) {
         }
         input = project->entryPath().string();
         applyProjectOptions(*project, opts);
-        if (opts.output.empty() && !opts.emit_cpp) {
+        if (opts.output.empty()) {
             opts.output = (project->root / "target" / project->manifest.name).string();
         }
     } else {
         project = findProjectFromCwd();
         if (project) applyProjectOptions(*project, opts);
-        if (opts.output.empty() && !opts.emit_cpp) {
+        if (opts.output.empty()) {
             opts.output = fs::path(input).stem().string();
         }
     }
     BuildResult br = buildFile(input, opts, false, "build");
     if (br.status != 0) return br.status;
-    if (!opts.emit_cpp) {
-        std::cout << "built " << br.binary.string() << "\n";
-    }
+    std::cout << "built " << br.binary.string() << "\n";
     return 0;
 }
 
@@ -498,10 +430,6 @@ int cmdRun(const std::vector<std::string>& args) {
         }
         if (parseSharedOption(args, i, opts)) continue;
         if (parseBuildFlag(a, opts)) {
-            if (opts.emit_cpp) {
-                std::cerr << "hydrogen: --emit-cpp is not supported with run\n";
-                return 2;
-            }
             continue;
         }
         if (!a.empty() && a[0] == '-') {
@@ -574,10 +502,6 @@ int cmdTest(const std::vector<std::string>& args) {
         const std::string& a = args[i];
         if (parseSharedOption(args, i, opts)) continue;
         if (parseBuildFlag(a, opts)) continue;
-        if (a == "--emit-cpp") {
-            std::cerr << "hydrogen: --emit-cpp is not supported with test\n";
-            return 2;
-        }
         if (!a.empty() && a[0] == '-') {
             std::cerr << "hydrogen: unknown test option '" << a << "'\n";
             return 2;
