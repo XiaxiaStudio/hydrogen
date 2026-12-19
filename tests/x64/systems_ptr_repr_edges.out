@@ -1,0 +1,45 @@
+sizes 24 10 16 32
+aligns 8 1 16 32
+offsets 0 8 16 1 9
+nested 16 8 0 8 16
+generic 2 1 16 8 8
+default 16 8 0 8
+header 2 true 64 offmatch true
+hdrfmt Header { kind: 2, flags: true, size: 64 }
+packed true 75 true raw 75
+scale true true true
+aligned true 55 true 55
+aligned32 1 22 8 32
+nested 44 33 1 false
+fmt Packed { flag: true, value: 123, tag: false }
+eq true false true
+pat true 123 false
+arrstruct 9 1 2
+boxstruct 4 6 7 | Box(Header { kind: 4, flags: true, size: 5 })
+gpair true false true
+gpat true false
+neg 20 30 10
+cast true true false
+ptrcast true true
+coerce true true
+null false false
+unitptr true false
+deref2 11 true 11
+rw 20 20 20 true 20
+read_or 77
+clone 5 true 9 6
+readclone 6 7 7
+writeagg 8 true 12
+vol true false 123 2.5 false
+volpacked true 321
+volagg false 654 true 1
+arraddr true 22 true true
+arr [1, 22, 3]
+cptr true true 5 5
+cpat true true 5
+ptreq true false true
+arrp 10 20 true
+map p true
+boxp 99
+cap 30
+optp 99

@@ -236,11 +236,38 @@ public:
     // by the sync-primitive runtime (Mutex/RwLock/Condvar/Once) to mirror the
     // ARM64 ldaxr/stlxr compare-exchange loops.
     void cmpxchg(const Mem& dst, int src);
+    // Width-specific atomic exchange (XCHG r/m, r; a memory destination is
+    // implicitly LOCKed and returns the old value in `src`). 8/16/32-bit
+    // forms only read/write the low byte/word/dword of the destination.
+    void xchg8(const Mem& dst, int src);
+    void xchg16(const Mem& dst, int src);
+    void xchg32(const Mem& dst, int src);
+    // Width-specific LOCK XADD r/m, r (0F C0 /r for 8-bit, 0F C1 /r with 66
+    // prefix for 16-bit, without REX.W for 32-bit and with REX.W for 64-bit).
+    // Adds `src` into [dst] (mod 2^width) and leaves the old value in `src`.
+    void xadd8(const Mem& dst, int src);
+    void xadd16(const Mem& dst, int src);
+    void xadd32(const Mem& dst, int src);
+    void xadd64(const Mem& dst, int src);
+    // Width-specific LOCK CMPXCHG r/m, r (0F B0 /r for 8-bit, 0F B1 /r with
+    // 66 for 16-bit, no REX.W for 32-bit, REX.W for 64-bit; the 64-bit form
+    // is `cmpxchg` above).  Compares the accumulator (AL/AX/EAX/RAX) with
+    // [dst]; on equality stores `src` (low width) and sets ZF, otherwise loads
+    // the actual value into the accumulator (low width) and clears ZF.
+    void cmpxchg8(const Mem& dst, int src);
+    void cmpxchg16(const Mem& dst, int src);
+    void cmpxchg32(const Mem& dst, int src);
+    // Memory fences (0F AE E8/F0/F8).
+    void lfence();
+    void sfence();
+    void mfence();
     void movLoad(int dst, int base, int32_t disp = 0);
     void movStore(int base, int32_t disp, int src);
     // 32-bit moves; like all x86-64 r32 writes they zero-extend to 64 bits.
     void mov32(int dst, int src);               // mov dst32, src32
     void mov32Imm(int dst, uint32_t value);     // mov dst32, imm32
+    void mov32(int dst, const Mem& src);        // mov dst32, [mem] (zero-extends)
+    void mov32(const Mem& dst, int src);        // mov [mem], src32 (truncates)
     // movabs dst, symbol (absolute 64-bit address, patched by buildElf).
     void movAbs(int dst, const std::string& symbol);
     // RIP-relative symbolic load/store of a qword (globals, data labels).
@@ -262,12 +289,19 @@ public:
     void ldrb(int dst, const Mem& m);
     void strb(int src, int base, int32_t disp = 0);  // mov byte [base+disp], src
     void strb(int src, const Mem& m);
+    // Halfword load (zero-extended to 64 bits) / halfword store (low word).
+    void ldrh(int dst, int base, int32_t disp = 0);  // movzx dst, word [base+disp]
+    void ldrh(int dst, const Mem& m);
+    void strh(int src, int base, int32_t disp = 0);  // mov word [base+disp], src
+    void strh(int src, const Mem& m);
 
     // Extend moves to 64 bits.  movzx8: zero-extend byte; movsx8: sign-extend
     // byte; movsx32: sign-extend dword (movsxd).  (Zero-extending a dword is
     // just mov32(), because any r32 write clears the upper 32 bits.)
     void movzx8(int dst, int src);          // movzx dst, src8   (low byte of src)
     void movzx8(int dst, const Mem& m);     // movzx dst, byte [mem]
+    void movzx16(int dst, int src);         // movzx dst, src16  (low word of src)
+    void movzx16(int dst, const Mem& m);    // movzx dst, word [mem]
     void movsx8(int dst, int src);          // movsx dst, src8
     void movsx8(int dst, const Mem& m);     // movsx dst, byte [mem]
     void movsx32(int dst, int src);         // movsxd dst, src32

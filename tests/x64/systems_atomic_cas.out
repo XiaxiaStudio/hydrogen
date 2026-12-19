@@ -1,0 +1,11 @@
+ok old=10
+err cur=20
+a=20
+weak ok 20
+weak err 21
+a=21
+counter=800
+next=900
+u8 ok 255 -> 44
+u8 ok2 44
+bool err true

@@ -377,6 +377,101 @@ void Asm::cmpxchg(const Mem& dst, int src) {
     emitInsn(&lock, 1, op, 2, true, false, src, 0, &dst);
 }
 
+void Asm::xchg8(const Mem& dst, int src) {
+    checkGpr(src, "xchg8 src");
+    // XCHG r/m8, r8 (0x86 /r). Low-byte registers 4..7 require a REX prefix
+    // so they address SPL/BPL/SIL/DIL rather than AH/CH/DH/BH.
+    const bool forceRex = src >= 4 && src <= 7;
+    emitOp(0x86, false, forceRex, src, 0, &dst);
+}
+
+void Asm::xchg16(const Mem& dst, int src) {
+    checkGpr(src, "xchg16 src");
+    // 66 87 /r: XCHG r/m16, r16.
+    static const uint8_t p66 = 0x66;
+    static const uint8_t op = 0x87;
+    emitInsn(&p66, 1, &op, 1, false, false, src, 0, &dst);
+}
+
+void Asm::xchg32(const Mem& dst, int src) {
+    checkGpr(src, "xchg32 src");
+    // 87 /r without REX.W: XCHG r/m32, r32.
+    emitOp(0x87, false, false, src, 0, &dst);
+}
+
+void Asm::xadd8(const Mem& dst, int src) {
+    checkGpr(src, "xadd8 src");
+    // F0 0F C0 /r: LOCK XADD r/m8, r8.
+    static const uint8_t lock = 0xF0;
+    static const uint8_t op[2] = {0x0F, 0xC0};
+    const bool forceRex = src >= 4 && src <= 7;
+    emitInsn(&lock, 1, op, 2, false, forceRex, src, 0, &dst);
+}
+
+void Asm::xadd16(const Mem& dst, int src) {
+    checkGpr(src, "xadd16 src");
+    // 66 F0 0F C1 /r: LOCK XADD r/m16, r16.
+    static const uint8_t legacy[2] = {0x66, 0xF0};
+    static const uint8_t op[2] = {0x0F, 0xC1};
+    emitInsn(legacy, 2, op, 2, false, false, src, 0, &dst);
+}
+
+void Asm::xadd32(const Mem& dst, int src) {
+    checkGpr(src, "xadd32 src");
+    // F0 0F C1 /r: LOCK XADD r/m32, r32.
+    static const uint8_t lock = 0xF0;
+    static const uint8_t op[2] = {0x0F, 0xC1};
+    emitInsn(&lock, 1, op, 2, false, false, src, 0, &dst);
+}
+
+void Asm::xadd64(const Mem& dst, int src) {
+    checkGpr(src, "xadd64 src");
+    // F0 48 0F C1 /r: LOCK XADD r/m64, r64.
+    static const uint8_t lock = 0xF0;
+    static const uint8_t op[2] = {0x0F, 0xC1};
+    emitInsn(&lock, 1, op, 2, true, false, src, 0, &dst);
+}
+
+void Asm::cmpxchg8(const Mem& dst, int src) {
+    checkGpr(src, "cmpxchg8 src");
+    // F0 0F B0 /r: LOCK CMPXCHG r/m8, r8 (compares AL with [dst]).
+    static const uint8_t lock = 0xF0;
+    static const uint8_t op[2] = {0x0F, 0xB0};
+    const bool forceRex = src >= 4 && src <= 7;
+    emitInsn(&lock, 1, op, 2, false, forceRex, src, 0, &dst);
+}
+
+void Asm::cmpxchg16(const Mem& dst, int src) {
+    checkGpr(src, "cmpxchg16 src");
+    // 66 F0 0F B1 /r: LOCK CMPXCHG r/m16, r16 (compares AX with [dst]).
+    static const uint8_t legacy[2] = {0x66, 0xF0};
+    static const uint8_t op[2] = {0x0F, 0xB1};
+    emitInsn(legacy, 2, op, 2, false, false, src, 0, &dst);
+}
+
+void Asm::cmpxchg32(const Mem& dst, int src) {
+    checkGpr(src, "cmpxchg32 src");
+    // F0 0F B1 /r: LOCK CMPXCHG r/m32, r32 (compares EAX with [dst]).
+    static const uint8_t lock = 0xF0;
+    static const uint8_t op[2] = {0x0F, 0xB1};
+    emitInsn(&lock, 1, op, 2, false, false, src, 0, &dst);
+}
+
+void Asm::lfence() {
+    static const uint8_t op[3] = {0x0F, 0xAE, 0xE8};
+    emitBytes(op, 3);
+}
+
+void Asm::sfence() {
+    static const uint8_t op[3] = {0x0F, 0xAE, 0xF8};
+    emitBytes(op, 3);
+}
+
+void Asm::mfence() {
+    static const uint8_t op[3] = {0x0F, 0xAE, 0xF0};
+    emitBytes(op, 3);
+}
+
 void Asm::movLoad(int dst, int base, int32_t disp) { mov(dst, Mem::at(base, disp)); }
 
 void Asm::movStore(int base, int32_t disp, int src) { mov(Mem::at(base, disp), src); }
@@ -392,6 +487,18 @@ void Asm::mov32Imm(int dst, uint32_t value) {
     if (dst >= 8) emitU8(0x41);  // REX.B
     emitU8(static_cast<uint8_t>(0xB8 + (dst & 7)));
     emitU32(value);
+}
+
+void Asm::mov32(int dst, const Mem& src) {
+    checkGpr(dst, "mov32 dst");
+    // 8B /r without REX.W: mov r32, r/m32 (zero-extends to 64 bits).
+    emitOp(0x8B, false, false, dst, 0, &src);
+}
+
+void Asm::mov32(const Mem& dst, int src) {
+    checkGpr(src, "mov32 src");
+    // 89 /r without REX.W: mov r/m32, r32.
+    emitOp(0x89, false, false, src, 0, &dst);
 }
 
 void Asm::movAbs(int dst, const std::string& symbol) {
@@ -451,6 +558,25 @@ void Asm::strb(int src, const Mem& m) {
     emitOp(0x88, false, forceRex, src, 0, &m);
 }
 
+void Asm::ldrh(int dst, int base, int32_t disp) { ldrh(dst, Mem::at(base, disp)); }
+
+void Asm::ldrh(int dst, const Mem& m) {
+    checkGpr(dst, "ldrh dst");
+    // 0F B7 /r with REX.W: movzx r64, word [mem] (zero-extends).
+    static const uint8_t op[2] = {0x0F, 0xB7};
+    emitInsn(nullptr, 0, op, 2, true, false, dst, 0, &m);
+}
+
+void Asm::strh(int src, int base, int32_t disp) { strh(src, Mem::at(base, disp)); }
+
+void Asm::strh(int src, const Mem& m) {
+    checkGpr(src, "strh src");
+    // 66 89 /r: mov word [mem], r16 (stores the low 16 bits).
+    static const uint8_t p66 = 0x66;
+    static const uint8_t op = 0x89;
+    emitInsn(&p66, 1, &op, 1, false, false, src, 0, &m);
+}
+
 void Asm::movzx8(int dst, int src) {
     checkGpr(dst, "movzx8 dst");
     checkGpr(src, "movzx8 src");
@@ -463,6 +589,21 @@ void Asm::movzx8(int dst, int src) {
 void Asm::movzx8(int dst, const Mem& m) {
     checkGpr(dst, "movzx8 dst");
     static const uint8_t op[2] = {0x0F, 0xB6};
+    emitInsn(nullptr, 0, op, 2, true, false, dst, 0, &m);
+}
+
+void Asm::movzx16(int dst, int src) {
+    checkGpr(dst, "movzx16 dst");
+    checkGpr(src, "movzx16 src");
+    // 0F B7 /r with REX.W: movzx r64, r16 (low word of src).
+    static const uint8_t op[2] = {0x0F, 0xB7};
+    emitInsn(nullptr, 0, op, 2, true, false, dst, src, nullptr);
+}
+
+void Asm::movzx16(int dst, const Mem& m) {
+    checkGpr(dst, "movzx16 dst");
+    // 0F B7 /r with REX.W: movzx r64, word [mem].
+    static const uint8_t op[2] = {0x0F, 0xB7};
     emitInsn(nullptr, 0, op, 2, true, false, dst, 0, &m);
 }
 

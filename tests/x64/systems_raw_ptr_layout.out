@@ -1,0 +1,9 @@
+prims 8 8 1 0 8
+aligns 8 8 1 8
+mixed 24 8 0 8 16
+packed 10 1 0 1 9
+aligned 16 16 0
+header 24 0 8 16
+raw fields 2 true 64
+header 2 true 64
+packed fields true 70 true
