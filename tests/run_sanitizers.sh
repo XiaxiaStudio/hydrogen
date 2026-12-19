@@ -13,7 +13,8 @@ g++ -std=gnu++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fw
     src/native_rt_float.cpp src/native_rt_map.cpp src/native_rt_io.cpp \
     src/native_rt_json.cpp src/native_rt_math.cpp src/native_rt_net.cpp \
     src/native_rt_thread.cpp src/native_ffi.cpp src/native_rt_ffi.cpp \
-    src/native_codegen.cpp src/x64.cpp src/x64_runtime.cpp src/x64_codegen.cpp \
+    src/native_codegen.cpp src/x64.cpp src/x64_win.cpp src/x64_runtime.cpp \
+    src/x64_codegen.cpp src/pe64.cpp \
     src/fmt.cpp src/lsp.cpp src/main.cpp \
     -o build/hydrogen_asan
 

@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "pe64.hpp"
+
 // A small, self-contained x86-64 (System V / Linux) machine-code assembler and
 // static ELF64 executable writer for the Hydrogen native backend.  No external
 // assembler, linker, C compiler, or libc is required: the compiler emits
@@ -80,6 +82,12 @@
 // with dataAlign(16) (e.g. SSE masks) are suitably aligned.
 
 namespace x64 {
+
+// Code-generation target for the shared x86-64 runtime/codegen emitters:
+// Linux emits a static ELF64 image (buildElf), Windows emits a PE32+ image
+// (buildPe64).  The H-to-H calling convention is identical on both; only the
+// small OS boundary in the runtime (write/exit/alloc/entry) differs.
+enum class X64Target { Linux, Windows };
 
 // 64-bit general purpose registers in x86 encoding order.
 enum Reg : int {
@@ -390,6 +398,59 @@ public:
     Image buildElf(const std::string& entryLabel, uint64_t loadBase = 0x400000,
                    uint64_t pageAlign = 0x1000);
 
+    // -----------------------------------------------------------------------
+    // PE64 (x86-64 Windows) output
+    // -----------------------------------------------------------------------
+    // One imported function: the DLL and function name together with the
+    // 8-byte import stub slot reserved at the end of .text.
+    struct Pe64ImportSlot {
+        std::string library;
+        std::string function;
+        uint32_t stubOffset = 0;  // offset from the start of .text
+        uint32_t stubRva = 0;
+        uint32_t iatRva = 0;
+    };
+    // Result of buildPe64(): complete PE32+ file bytes plus the layout facts
+    // that tests/diagnostics need (all RVAs are image-relative).
+    struct Pe64Image {
+        std::vector<uint8_t> bytes;
+        uint64_t entry = 0;       // preferred VA of entryLabel
+        uint32_t entryRva = 0;
+        uint32_t textRva = 0;
+        uint32_t textSize = 0;    // code + padding + 8-byte import stub slots
+        uint32_t dataRva = 0;     // 0 when no data was emitted
+        uint32_t dataSize = 0;
+        uint32_t importDirRva = 0;
+        uint32_t importDirSize = 0;
+        uint32_t relocDirRva = 0;
+        uint32_t relocDirSize = 0;
+        std::vector<Pe64ImportSlot> imports;
+    };
+    // Assemble the emitted code/data into a PE32+ console executable:
+    //   .text = code + padding to 8 bytes + one 8-byte `FF 25 rel32` import
+    //           stub slot per imported function;
+    //   .data = data (RW) when non-empty;
+    //   imports are registered with pe64::Builder::addImports, entry = RVA of
+    //   `entryLabel`, and every fixup is resolved against the PE RVAs
+    //   (Branch32/Rip32 via section RVAs, Abs64 via preferred VA + DIR64
+    //   relocation when 8-byte aligned).
+    // Each imported function gets the synthetic code label
+    // `__imp_<function>` at its stub slot, so `call("__imp_ExitProcess")`
+    // resolves to the stub; the stub jumps through the IAT slot built by
+    // pe64.  When setRipRelativeAbs(true) is enabled, movAbs() emits a
+    // RIP-relative `lea` instead, so no ABS64 fixups (and no relocations)
+    // are produced.  Duplicate function names across DLLs are rejected.
+    // Does not modify the assembler state; like buildElf it expects all
+    // labels to be bound before the first call.
+    Pe64Image buildPe64(const std::string& entryLabel,
+                        const std::vector<pe64::ImportLibrary>& imports,
+                        const pe64::Options& options = {});
+    // Emit movAbs() as a position-independent RIP-relative `lea`.  Off by
+    // default so Linux ELF output is byte-identical; the Windows target
+    // enables it so absolute addresses need no DIR64 relocations.
+    void setRipRelativeAbs(bool on) { ripRelativeAbs_ = on; }
+    bool ripRelativeAbs() const { return ripRelativeAbs_; }
+
 private:
     struct Fixup {
         enum class Kind {
@@ -403,6 +464,7 @@ private:
     };
     std::vector<Fixup> fixups_;
     int labelCounter_ = 0;
+    bool ripRelativeAbs_ = false;
 
     // Core REX + legacy prefix + opcode + ModRM/SIB/disp emitter.
     //   legacy/legacyLen: mandatory prefix bytes (e.g. 0x66, 0xF2) (optional)
