@@ -1,0 +1,22 @@
+m={a: 1, b: 2} len=2 a=1 b=2
+dup={a: 3, b: 2} len=2 a=3
+assign={a: 11, b: 2, c: 3}
+insert={a: 11, b: 20, c: 3, d: 4} len=4 empty=false
+get=Some(3) None contains=true false
+removed=Some(20) len=3 m={a: 11, d: 4, c: 3}
+missing_remove=None len=3
+keys=[a, d, c] values=[11, 4, 3]
+cleared={} len=0 empty=true
+reuse={again: 9}
+empty={} len=0 is_empty=true eq=true keys=[] values=[]
+bool={true: yes, false: no} yes Some(no) keys=[true, false]
+int={1: one, 2: two!} get=Some(one) vals=[one, two!]
+float={1.5: x, -0: z} x z
+str={s: hi!, t: new}
+swap={k1: 1, k4: 4, k3: 3} rv=Some(2)
+swap_keys=[k1, k4, k3] swap_vals=[1, 4, 3]
+growth len=40 sum=20540 has=true false
+after_removes len=20 sum=10660 keys0=[39, 1, 29, 3, 37, 5, 21, 7, 35, 9, 25, 11, 33, 13, 23, 15, 31, 17, 27, 19]
+ma={a: [0, 1, 2], b: [3]} popped=Some(4)
+vals=[[0, 1, 2], [3]] len=2
+eq=true true true

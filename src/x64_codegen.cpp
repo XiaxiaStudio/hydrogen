@@ -263,6 +263,16 @@ struct X64Codegen::Impl {
                 }
                 checkValueType(t->args[0], loc, what, depth + 1);
                 return;
+            case TypeKind::Map: {
+                // Map keys are restricted by sema to Int/Float/Bool/String;
+                // values may be any value type (including nested maps).
+                if (t->args.size() < 2) {
+                    unsupported(loc, what + ": map type is missing type arguments");
+                }
+                checkValueType(t->args[0], loc, what + " (map key)", depth + 1);
+                checkValueType(t->args[1], loc, what + " (map value)", depth + 1);
+                return;
+            }
             case TypeKind::Struct: {
                 if (!t->sdef) {
                     unsupported(loc, what + ": struct type is unknown");
@@ -554,7 +564,7 @@ struct X64Codegen::Impl {
         TypePtr t = concrete(tIn);
         if (!t) return false;
         return t->kind == TypeKind::Array || t->kind == TypeKind::Struct ||
-               t->kind == TypeKind::Enum;
+               t->kind == TypeKind::Enum || t->kind == TypeKind::Map;
     }
 
     // Canonical structural key for a concrete type (used to deduplicate
@@ -572,6 +582,10 @@ struct X64Codegen::Impl {
             case TypeKind::Array:
                 return "a[" +
                        (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
+            case TypeKind::Map:
+                return "m[" +
+                       (t->args.size() > 0 ? typeKey(t->args[0]) : std::string("?")) + "," +
+                       (t->args.size() > 1 ? typeKey(t->args[1]) : std::string("?")) + "]";
             case TypeKind::Struct: {
                 std::string k = "S" +
                                 std::to_string(reinterpret_cast<uintptr_t>(t->sdef)) + "<";
@@ -920,7 +934,8 @@ struct X64Codegen::Impl {
                 evalField(e);
                 return;
             case Expr::Kind::MapLit:
-                unsupported(e->loc, "Map values are not supported by the x64 backend yet");
+                evalMapLit(e);
+                return;
             case Expr::Kind::StructInit:
                 evalStructInit(e);
                 return;
@@ -1186,7 +1201,7 @@ struct X64Codegen::Impl {
             return;
         }
         if ((lt->kind == TypeKind::Struct || lt->kind == TypeKind::Enum ||
-             lt->kind == TypeKind::Array) &&
+             lt->kind == TypeKind::Array || lt->kind == TypeKind::Map) &&
             lt->kind == rt->kind) {
             if (op != "==" && op != "!=") {
                 unsupported(e->loc, "ordering comparison on type '" + typeToString(lt) +
@@ -1519,6 +1534,100 @@ struct X64Codegen::Impl {
                 a_.movImm(RAX, 0);
                 return;
             }
+            if (bt && bt->kind == TypeKind::Map) {
+                // Map index assignment has set semantics and is not a plain
+                // slot store (mirrors ARM64): evaluate the map, then the key,
+                // then (for "=") the value or (for compound ops) look up the
+                // old value first (panicking "key not found" when absent) and
+                // evaluate the right-hand side afterwards.
+                if (bt->args.size() < 2) {
+                    unsupported(e->loc, "internal error: map type is missing type arguments");
+                }
+                TypePtr kt = concrete(bt->args[0]);
+                TypePtr vt = concrete(bt->args[1]);
+                requireValueType(kt, e->loc, "map key");
+                requireValueType(vt, e->loc, "map value");
+                std::string eq = ensureEqHelper(kt);
+                int mapSlot = allocSlot();
+                evalExpr(target->a);
+                a_.mov(slotMem(mapSlot), RAX);
+                int keySlot = allocSlot();
+                evalExpr(target->b);
+                maybeCloneValue(kt);
+                if (isFloatType(kt)) {
+                    a_.movqFromXmm(R11, XMM0);
+                    a_.mov(slotMem(keySlot), R11);
+                } else {
+                    if (!kt || kt->kind == TypeKind::Unit || kt->kind == TypeKind::Never) {
+                        a_.movImm(RAX, 0);
+                    }
+                    a_.mov(slotMem(keySlot), RAX);
+                }
+                int valSlot = allocSlot();
+                if (op == "=") {
+                    evalExpr(e->b);
+                    maybeCloneValue(vt);
+                    if (isFloatType(vt)) {
+                        a_.movqFromXmm(R11, XMM0);
+                        a_.mov(slotMem(valSlot), R11);
+                    } else {
+                        if (!vt || vt->kind == TypeKind::Unit || vt->kind == TypeKind::Never) {
+                            a_.movImm(RAX, 0);
+                        }
+                        a_.mov(slotMem(valSlot), RAX);
+                    }
+                } else {
+                    if (op.empty() || op.back() != '=') {
+                        unsupported(e->loc, "unsupported assignment operator '" + op + "'");
+                    }
+                    std::string bop = op.substr(0, op.size() - 1);
+                    a_.mov(RDI, slotMem(mapSlot));
+                    a_.mov(RSI, slotMem(keySlot));
+                    a_.movAbs(RDX, eq);
+                    a_.call("h_rt_map_get");
+                    std::string found = newLabel("mapassign_found");
+                    a_.test(RDX, RDX);
+                    a_.jcc(NE, found);
+                    loadStrChars(RDI, rt_.msgKeyNotFound);
+                    a_.call("h_rt_panic");
+                    a_.bind(found);
+                    int oldSlot = allocSlot();
+                    a_.mov(slotMem(oldSlot), RAX);  // raw bits (Float included)
+                    evalExpr(e->b);
+                    if (isFloatType(vt)) {
+                        a_.mov(R11, slotMem(oldSlot));
+                        a_.movqToXmm(XMM1, R11);
+                        applyFloatBinary(bop, e->loc);
+                        a_.movqFromXmm(R11, XMM0);
+                        a_.mov(slotMem(valSlot), R11);
+                    } else if (vt && vt->kind == TypeKind::String) {
+                        if (bop != "+") {
+                            unsupported(e->loc, "String operator '" + bop +
+                                                    "' is not supported by the x64 backend yet");
+                        }
+                        a_.mov(RSI, RAX);
+                        a_.mov(RDI, slotMem(oldSlot));
+                        a_.call("h_rt_str_concat");
+                        a_.mov(slotMem(valSlot), RAX);
+                    } else if (isIntOrBool(vt)) {
+                        a_.mov(RSI, RAX);
+                        a_.mov(RDI, slotMem(oldSlot));
+                        applyIntBinary(bop, e->loc);
+                        a_.mov(slotMem(valSlot), RAX);
+                    } else {
+                        unsupported(e->loc, "compound assignment on type '" +
+                                                typeToString(vt) +
+                                                "' is not supported by the x64 backend yet");
+                    }
+                }
+                a_.mov(RDI, slotMem(mapSlot));
+                a_.mov(RSI, slotMem(keySlot));
+                a_.mov(RDX, slotMem(valSlot));
+                a_.movAbs(RCX, eq);
+                a_.call("h_rt_map_set");
+                a_.movImm(RAX, 0);
+                return;
+            }
             if (!bt || bt->kind != TypeKind::Array) {
                 unsupported(e->loc, "indexed assignment is only supported for arrays by the x64 backend yet");
             }
@@ -1592,8 +1701,45 @@ struct X64Codegen::Impl {
             a_.addImm(RAX, 8);
             return;
         }
+        if (bt->kind == TypeKind::Map) {
+            // ARM64 semantics: map lookup; a missing key panics
+            // "key not found".  The returned value is a read-only view; H
+            // value semantics clone it at the owning positions (let/assign/
+            // arguments/return/fields/elements).
+            if (bt->args.size() < 2) {
+                unsupported(e->loc, "internal error: map type is missing type arguments");
+            }
+            TypePtr kt = concrete(bt->args[0]);
+            TypePtr vt = concrete(bt->args[1]);
+            requireValueType(kt, e->loc, "map key");
+            requireValueType(vt, e->loc, "map value");
+            std::string eq = ensureEqHelper(kt);
+            evalExpr(e->a);
+            int mapSlot = allocSlot();
+            a_.mov(slotMem(mapSlot), RAX);
+            evalExpr(e->b);
+            int keySlot = allocSlot();
+            if (isFloatType(kt)) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(keySlot), R11);
+            } else {
+                a_.mov(slotMem(keySlot), RAX);
+            }
+            a_.mov(RDI, slotMem(mapSlot));
+            a_.mov(RSI, slotMem(keySlot));
+            a_.movAbs(RDX, eq);
+            a_.call("h_rt_map_get");
+            std::string ok = newLabel("mapidx_ok");
+            a_.test(RDX, RDX);
+            a_.jcc(NE, ok);
+            loadStrChars(RDI, rt_.msgKeyNotFound);
+            a_.call("h_rt_panic");
+            a_.bind(ok);
+            if (isFloatType(vt)) a_.movqToXmm(XMM0, RAX);
+            return;
+        }
         if (bt->kind != TypeKind::Array) {
-            unsupported(e->loc, "indexing is only supported on Array and String values by the x64 backend yet");
+            unsupported(e->loc, "indexing is only supported on Array, String, and Map values by the x64 backend yet");
         }
         TypePtr et = concrete(bt->args.empty() ? nullptr : bt->args[0]);
         requireValueType(et, e->loc, "array element");
@@ -1784,6 +1930,56 @@ struct X64Codegen::Impl {
             a_.mov(Mem::at(R8, static_cast<int32_t>(16 + 8 * i)), RDX);
         }
         a_.mov(RAX, slotMem(arrSlot));
+    }
+
+    // Map literal `Map { k: v, ... }`: allocate an empty map and insert each
+    // pair with set semantics (duplicate keys keep the first stored key and
+    // storage position while the value is replaced, matching ARM64).  Keys
+    // and values are evaluated left-to-right, pair by pair, and aggregate
+    // values are deep-cloned so the map owns its storage.
+    void evalMapLit(const ExprPtr& e) {
+        TypePtr mt = concrete(e->type);
+        if (!mt || mt->kind != TypeKind::Map || mt->args.size() < 2) {
+            unsupported(e->loc, "internal error: map literal is not a Map type");
+        }
+        TypePtr kt = concrete(mt->args[0]);
+        TypePtr vt = concrete(mt->args[1]);
+        requireValueType(kt, e->loc, "map key");
+        requireValueType(vt, e->loc, "map value");
+        std::string eq = ensureEqHelper(kt);
+        a_.movImm(RDI, 0);
+        a_.call("h_rt_map_new");
+        int mapSlot = allocSlot();
+        a_.mov(slotMem(mapSlot), RAX);
+        int keySlot = allocSlot();
+        for (auto& pr : e->pairs) {
+            evalExpr(pr.first);
+            maybeCloneValue(kt);
+            if (isFloatType(kt)) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(keySlot), R11);
+            } else {
+                if (!kt || kt->kind == TypeKind::Unit || kt->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(slotMem(keySlot), RAX);
+            }
+            evalExpr(pr.second);
+            maybeCloneValue(vt);
+            if (isFloatType(vt)) {
+                a_.movqFromXmm(RDX, XMM0);
+            } else {
+                if (!vt || vt->kind == TypeKind::Unit || vt->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(RDX, RAX);
+            }
+            a_.mov(RDI, slotMem(mapSlot));
+            a_.mov(RSI, slotMem(keySlot));
+            a_.movAbs(RCX, eq);
+            a_.call("h_rt_map_set");
+        }
+        a_.mov(RAX, slotMem(mapSlot));
     }
 
     void evalIf(const ExprPtr& e) {
@@ -2854,6 +3050,172 @@ struct X64Codegen::Impl {
         a_.bind(done);
     }
 
+    // Built-in Map methods: len, is_empty, insert, get, contains_key, remove,
+    // clear, keys, values.  Semantics mirror ARM64: insert uses set semantics
+    // (replaces the value, keeps the stored key slot and position); get
+    // returns Option<V> with an aggregate payload deep-cloned; remove moves
+    // ownership of the removed value into Some (no clone); keys/values return
+    // fresh arrays (aggregate values cloned).
+    void emitMapMethod(const ExprPtr& e, const TypePtr& rt, const std::string& name) {
+        if (rt->args.size() < 2) {
+            unsupported(e->loc, "internal error: map type is missing type arguments");
+        }
+        TypePtr K = concrete(rt->args[0]);
+        TypePtr V = concrete(rt->args[1]);
+        requireValueType(K, e->loc, "map key");
+        requireValueType(V, e->loc, "map value");
+        std::string eq = ensureEqHelper(K);
+        auto need = [&](size_t n) {
+            if (e->args.size() != n) {
+                unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                        " argument(s), got " + std::to_string(e->args.size()));
+            }
+        };
+        auto evalMap = [&]() -> int {
+            int s = allocSlot();
+            evalExpr(e->a);
+            a_.mov(slotMem(s), RAX);
+            return s;
+        };
+        auto evalKeySlot = [&](const ExprPtr& ke) -> int {
+            int s = allocSlot();
+            evalExpr(ke);
+            maybeCloneValue(K);
+            if (isFloatType(K)) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(s), R11);
+            } else {
+                if (!K || K->kind == TypeKind::Unit || K->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(slotMem(s), RAX);
+            }
+            return s;
+        };
+        if (name == "len") {
+            need(0);
+            evalMap();
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_map_len");
+            return;
+        }
+        if (name == "is_empty") {
+            need(0);
+            evalMap();
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_map_len");
+            a_.test(RAX, RAX);
+            a_.setcc(E, RAX);
+            a_.movzx8(RAX, RAX);
+            return;
+        }
+        if (name == "insert") {
+            need(2);
+            int mapSlot = evalMap();
+            int keySlot = evalKeySlot(e->args[0]);
+            evalExpr(e->args[1]);
+            maybeCloneValue(V);
+            int valSlot = allocSlot();
+            if (isFloatType(V)) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(valSlot), R11);
+            } else {
+                if (!V || V->kind == TypeKind::Unit || V->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(slotMem(valSlot), RAX);
+            }
+            a_.mov(RDI, slotMem(mapSlot));
+            a_.mov(RSI, slotMem(keySlot));
+            a_.mov(RDX, slotMem(valSlot));
+            a_.movAbs(RCX, eq);
+            a_.call("h_rt_map_set");
+            a_.movImm(RAX, 0);
+            return;
+        }
+        if (name == "contains_key") {
+            need(1);
+            int mapSlot = evalMap();
+            int keySlot = evalKeySlot(e->args[0]);
+            a_.mov(RDI, slotMem(mapSlot));
+            a_.mov(RSI, slotMem(keySlot));
+            a_.movAbs(RDX, eq);
+            a_.call("h_rt_map_contains");
+            return;
+        }
+        if (name == "clear") {
+            need(0);
+            evalMap();
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_map_clear");
+            a_.movImm(RAX, 0);
+            return;
+        }
+        if (name == "keys" || name == "values") {
+            need(0);
+            int mapSlot = evalMap();
+            TypePtr et = (name == "keys") ? K : V;
+            std::string cl = needsClone(et) ? ensureCloneHelper(et) : "";
+            a_.mov(RDI, slotMem(mapSlot));
+            if (cl.empty()) {
+                a_.movImm(RSI, 0);
+            } else {
+                a_.movAbs(RSI, cl);
+            }
+            a_.call(name == "keys" ? "h_rt_map_keys" : "h_rt_map_values");
+            return;
+        }
+        if (name == "get") {
+            need(1);
+            int mapSlot = evalMap();
+            int keySlot = evalKeySlot(e->args[0]);
+            a_.mov(RDI, slotMem(mapSlot));
+            a_.mov(RSI, slotMem(keySlot));
+            a_.movAbs(RDX, eq);
+            a_.call("h_rt_map_get");
+            int valSlot = allocSlot();
+            a_.mov(slotMem(valSlot), RAX);
+            std::string foundL = newLabel("mapget_found");
+            std::string doneL = newLabel("mapget_done");
+            a_.test(RDX, RDX);
+            a_.jcc(NE, foundL);
+            emitMakeTagged(1, -1);
+            a_.jmp(doneL);
+            a_.bind(foundL);
+            if (needsClone(V)) {
+                a_.mov(RDI, slotMem(valSlot));
+                std::string cl = ensureCloneHelper(V);
+                a_.call(cl);
+                a_.mov(slotMem(valSlot), RAX);
+            }
+            emitMakeTagged(0, valSlot);
+            a_.bind(doneL);
+            return;
+        }
+        if (name == "remove") {
+            need(1);
+            int mapSlot = evalMap();
+            int keySlot = evalKeySlot(e->args[0]);
+            a_.mov(RDI, slotMem(mapSlot));
+            a_.mov(RSI, slotMem(keySlot));
+            a_.movAbs(RDX, eq);
+            a_.call("h_rt_map_remove");
+            int valSlot = allocSlot();
+            a_.mov(slotMem(valSlot), RAX);
+            std::string foundL = newLabel("maprm_found");
+            std::string doneL = newLabel("maprm_done");
+            a_.test(RDX, RDX);
+            a_.jcc(NE, foundL);
+            emitMakeTagged(1, -1);
+            a_.jmp(doneL);
+            a_.bind(foundL);
+            emitMakeTagged(0, valSlot);
+            a_.bind(doneL);
+            return;
+        }
+        unsupported(e->loc, "Map method '" + name + "' is not supported by the x64 backend yet");
+    }
+
     void evalMethodCall(const ExprPtr& e) {
         TypePtr rt = concrete(e->a ? e->a->type : nullptr);
         if (!rt) unsupported(e->loc, "internal error: unknown method receiver type");
@@ -3108,6 +3470,87 @@ struct X64Codegen::Impl {
                     a_.mov(slotMem(slot), RAX);
                 }
             };
+            // Mutating receivers (`push`, `insert`): the receiver is either a
+            // mutable place (local slot, struct field, array element) or a
+            // map index `map[key]`.  A map index has no addressable value
+            // slot: the array pointer is read from the map, mutated, and
+            // written back through h_rt_map_set because a growth may move
+            // the array.  beginMut() evaluates the receiver and returns a
+            // slot holding the current array pointer; commitArr(arrSlot)
+            // writes a possibly moved pointer back and refreshes the slot.
+            bool mapRecv = false;
+            int mapSlot = -1;
+            int keySlot = -1;
+            int addrSlot = -1;
+            std::string mapEq;
+            auto beginMut = [&]() -> int {
+                mapRecv = false;
+                mapSlot = keySlot = addrSlot = -1;
+                mapEq.clear();
+                if (e->a && e->a->kind == Expr::Kind::Index) {
+                    TypePtr bt = concrete(e->a->a ? e->a->a->type : nullptr);
+                    if (bt && bt->kind == TypeKind::Map) {
+                        if (bt->args.size() < 2) {
+                            unsupported(e->loc,
+                                        "internal error: map type is missing type arguments");
+                        }
+                        TypePtr kt = concrete(bt->args[0]);
+                        requireValueType(kt, e->loc, "map key");
+                        mapRecv = true;
+                        mapEq = ensureEqHelper(kt);
+                        mapSlot = allocSlot();
+                        evalExpr(e->a->a);
+                        a_.mov(slotMem(mapSlot), RAX);
+                        keySlot = allocSlot();
+                        evalExpr(e->a->b);
+                        maybeCloneValue(kt);
+                        if (isFloatType(kt)) {
+                            a_.movqFromXmm(R11, XMM0);
+                            a_.mov(slotMem(keySlot), R11);
+                        } else {
+                            if (!kt || kt->kind == TypeKind::Unit ||
+                                kt->kind == TypeKind::Never) {
+                                a_.movImm(RAX, 0);
+                            }
+                            a_.mov(slotMem(keySlot), RAX);
+                        }
+                        int arrSlot = allocSlot();
+                        a_.mov(RDI, slotMem(mapSlot));
+                        a_.mov(RSI, slotMem(keySlot));
+                        a_.movAbs(RDX, mapEq);
+                        a_.call("h_rt_map_get");
+                        std::string ok = newLabel("mutmap_ok");
+                        a_.test(RDX, RDX);
+                        a_.jcc(NE, ok);
+                        loadStrChars(RDI, rt_.msgKeyNotFound);
+                        a_.call("h_rt_panic");
+                        a_.bind(ok);
+                        a_.mov(slotMem(arrSlot), RAX);
+                        return arrSlot;
+                    }
+                }
+                addrSlot = allocSlot();
+                emitLValueAddr(e->a);
+                a_.mov(slotMem(addrSlot), RAX);
+                int arrSlot = allocSlot();
+                a_.mov(R8, slotMem(addrSlot));
+                a_.mov(RAX, Mem::at(R8, 0));
+                a_.mov(slotMem(arrSlot), RAX);
+                return arrSlot;
+            };
+            auto commitArr = [&](int arrSlot) {
+                a_.mov(slotMem(arrSlot), RAX);
+                if (mapRecv) {
+                    a_.mov(RDX, RAX);
+                    a_.mov(RDI, slotMem(mapSlot));
+                    a_.mov(RSI, slotMem(keySlot));
+                    a_.movAbs(RCX, mapEq);
+                    a_.call("h_rt_map_set");
+                } else {
+                    a_.mov(R8, slotMem(addrSlot));
+                    a_.mov(Mem::at(R8, 0), RAX);
+                }
+            };
             if (name == "len") {
                 need(0);
                 evalExpr(e->a);
@@ -3129,10 +3572,8 @@ struct X64Codegen::Impl {
                 requireValueType(et, e->loc, "array element");
                 // Receiver place is evaluated once; growth may replace the
                 // array pointer, so the new pointer is written back to the
-                // variable/field/element slot.
-                int addrSlot = allocSlot();
-                emitLValueAddr(e->a);
-                a_.mov(slotMem(addrSlot), RAX);
+                // variable/field/element slot (or the map entry).
+                int arrSlot = beginMut();
                 evalExpr(e->args[0]);
                 maybeCloneValue(et);
                 int valSlot = allocSlot();
@@ -3145,12 +3586,10 @@ struct X64Codegen::Impl {
                     }
                     a_.mov(slotMem(valSlot), RAX);
                 }
-                a_.mov(R8, slotMem(addrSlot));
-                a_.mov(RDI, Mem::at(R8, 0));
+                a_.mov(RDI, slotMem(arrSlot));
                 a_.mov(RSI, slotMem(valSlot));
                 a_.call("h_rt_arr_push");
-                a_.mov(R8, slotMem(addrSlot));
-                a_.mov(Mem::at(R8, 0), RAX);  // growth may move the array
+                commitArr(arrSlot);
                 a_.movImm(RAX, 0);              // Unit result
                 return;
             }
@@ -3384,14 +3823,11 @@ struct X64Codegen::Impl {
                 a_.mov(slotMem(idxSlot), RAX);
                 int valSlot = allocSlot();
                 evalElemIntoSlot(e->args[1], valSlot);
-                int addrSlot = allocSlot();
-                emitLValueAddr(e->a);
-                a_.mov(slotMem(addrSlot), RAX);
+                int arrSlot = beginMut();
                 std::string ok0 = newLabel("ins_ok0");
                 std::string ok1 = newLabel("ins_ok1");
                 std::string panicL = newLabel("ins_panic");
-                a_.mov(R8, slotMem(addrSlot));
-                a_.mov(R9, Mem::at(R8, 0));  // arr
+                a_.mov(R9, slotMem(arrSlot));  // arr
                 a_.mov(R10, slotMem(idxSlot));
                 a_.test(R10, R10);
                 a_.jcc(NS, ok0);
@@ -3405,10 +3841,10 @@ struct X64Codegen::Impl {
                 a_.mov(RDI, R9);
                 a_.xor_(RSI, RSI);
                 a_.call("h_rt_arr_push");
-                a_.mov(R8, slotMem(addrSlot));
-                a_.mov(Mem::at(R8, 0), RAX);  // writeback new array pointer
+                commitArr(arrSlot);
                 int lenSlot = allocSlot();
-                a_.mov(R9, Mem::at(RAX, 0));
+                a_.mov(R8, slotMem(arrSlot));
+                a_.mov(R9, Mem::at(R8, 0));
                 a_.mov(slotMem(lenSlot), R9);
                 a_.mov(R10, R9);
                 a_.dec(R10);  // j = newlen - 1
@@ -3418,8 +3854,7 @@ struct X64Codegen::Impl {
                 a_.mov(R11, slotMem(idxSlot));
                 a_.cmp(R10, R11);
                 a_.jcc(LE, done);
-                a_.mov(R8, slotMem(addrSlot));
-                a_.mov(R8, Mem::at(R8, 0));
+                a_.mov(R8, slotMem(arrSlot));
                 a_.mov(R9, R10);
                 a_.dec(R9);
                 a_.mov(RSI, Mem::indexed(R8, R9, 8, 16));
@@ -3427,8 +3862,7 @@ struct X64Codegen::Impl {
                 a_.dec(R10);
                 a_.jmp(loop);
                 a_.bind(done);
-                a_.mov(R8, slotMem(addrSlot));
-                a_.mov(R8, Mem::at(R8, 0));
+                a_.mov(R8, slotMem(arrSlot));
                 a_.mov(R9, slotMem(idxSlot));
                 a_.mov(R10, slotMem(valSlot));
                 a_.mov(Mem::indexed(R8, R9, 8, 16), R10);
@@ -3559,6 +3993,10 @@ struct X64Codegen::Impl {
                 return;
             }
             unsupported(e->loc, "Array method '" + name + "' is not supported by the x64 backend yet");
+        }
+        if (rt->kind == TypeKind::Map) {
+            emitMapMethod(e, rt, name);
+            return;
         }
         if (rt->kind == TypeKind::Enum && rt->edef &&
             (rt->edef == sem_.option_def || rt->edef == sem_.result_def)) {
@@ -3704,7 +4142,8 @@ struct X64Codegen::Impl {
                 return;
             case TypeKind::Array:
             case TypeKind::Struct:
-            case TypeKind::Enum: {
+            case TypeKind::Enum:
+            case TypeKind::Map: {
                 requireValueType(t, loc, "formatting");
                 std::string sl = ensureStrHelper(t);
                 a_.mov(RDI, RAX);
@@ -4070,7 +4509,12 @@ struct X64Codegen::Impl {
                 a_.mov(RAX, Mem::at(RAX, 0));
                 return;
             }
-            unsupported(e->loc, "len() is only supported for arrays and strings by the x64 backend yet");
+            if (at && at->kind == TypeKind::Map) {
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_map_len");
+                return;
+            }
+            unsupported(e->loc, "len() is only supported for arrays, strings, and maps by the x64 backend yet");
         }
         if (name == "str") {
             need(1);
@@ -4686,6 +5130,32 @@ struct X64Codegen::Impl {
                 a_.mov(Mem::at(R8, off), RAX);
             }
             a_.mov(RAX, slotMem(dstSlot));
+        } else if (t->kind == TypeKind::Map) {
+            // Deep copy through h_rt_map_clone: the runtime creates a fresh
+            // map and appends each entry, cloning aggregate values with the
+            // per-type clone helper; keys are hashable primitives.
+            TypePtr kt = concrete(t->args.size() > 0 ? t->args[0] : nullptr);
+            TypePtr vt = concrete(t->args.size() > 1 ? t->args[1] : nullptr);
+            std::string eq = kt ? ensureEqHelper(kt) : "";
+            std::string ck = (kt && needsClone(kt)) ? ensureCloneHelper(kt) : "";
+            std::string cv = (vt && needsClone(vt)) ? ensureCloneHelper(vt) : "";
+            a_.mov(RDI, slotMem(srcSlot));
+            if (!eq.empty()) {
+                a_.movAbs(RSI, eq);
+            } else {
+                a_.movImm(RSI, 0);
+            }
+            if (!ck.empty()) {
+                a_.movAbs(RDX, ck);
+            } else {
+                a_.movImm(RDX, 0);
+            }
+            if (!cv.empty()) {
+                a_.movAbs(RCX, cv);
+            } else {
+                a_.movImm(RCX, 0);
+            }
+            a_.call("h_rt_map_clone");
         } else {
             // Enum
             int nslots = enumSlots(t);
@@ -4795,7 +5265,7 @@ struct X64Codegen::Impl {
                                          "' is not supported by the x64 backend yet");
         }
         if (t->kind != TypeKind::Array && t->kind != TypeKind::Struct &&
-            t->kind != TypeKind::Enum) {
+            t->kind != TypeKind::Enum && t->kind != TypeKind::Map) {
             unsupported(SourceLoc{}, "equality for type '" + typeToString(t) +
                                          "' is not supported by the x64 backend yet");
         }
@@ -4809,7 +5279,65 @@ struct X64Codegen::Impl {
         std::string trueLabel = newLabel("eq_true");
         std::string falseLabel = newLabel("eq_false");
         std::string endLabel = newLabel("eq_end");
-        if (t->kind == TypeKind::Array) {
+        if (t->kind == TypeKind::Map) {
+            // Order-independent map equality (mirrors ARM64): same length,
+            // every key of a exists in b with an equal value (keys are unique
+            // in a, so the lengths plus every membership check are enough).
+            TypePtr kt = concrete(t->args.size() > 0 ? t->args[0] : nullptr);
+            TypePtr vt = concrete(t->args.size() > 1 ? t->args[1] : nullptr);
+            std::string eqKey = kt ? ensureEqHelper(kt) : "";
+            std::string eqVal = vt ? ensureEqHelper(vt) : "";
+            int lenSlot = allocSlot();
+            a_.mov(R8, slotMem(aSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(lenSlot), R9);
+            a_.mov(R10, slotMem(bSlot));
+            a_.mov(R11, Mem::at(R10, 0));
+            a_.cmp(R9, R11);
+            a_.jcc(NE, falseLabel);
+            int keysSlot = allocSlot();
+            a_.mov(RDI, slotMem(aSlot));
+            a_.movImm(RSI, 0);
+            a_.call("h_rt_map_keys");
+            a_.mov(slotMem(keysSlot), RAX);
+            int keySlot = allocSlot();
+            int valBSlot = allocSlot();
+            int idxSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(idxSlot), RAX);
+            std::string loop = newLabel("eq_map");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, trueLabel);
+            a_.mov(R8, slotMem(keysSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(RAX, Mem::indexed(R8, R10, 8, 16));
+            a_.mov(slotMem(keySlot), RAX);
+            // Look up the key in b.
+            a_.mov(RDI, slotMem(bSlot));
+            a_.mov(RSI, slotMem(keySlot));
+            a_.movAbs(RDX, eqKey);
+            a_.call("h_rt_map_get");
+            a_.test(RDX, RDX);
+            a_.jcc(E, falseLabel);
+            a_.mov(slotMem(valBSlot), RAX);
+            // Look up the same key in a and compare the two values.
+            a_.mov(RDI, slotMem(aSlot));
+            a_.mov(RSI, slotMem(keySlot));
+            a_.movAbs(RDX, eqKey);
+            a_.call("h_rt_map_get");
+            a_.mov(RDI, RAX);
+            a_.mov(RSI, slotMem(valBSlot));
+            a_.call(eqVal);
+            a_.test(RAX, RAX);
+            a_.jcc(E, falseLabel);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.inc(R9);
+            a_.mov(slotMem(idxSlot), R9);
+            a_.jmp(loop);
+        } else if (t->kind == TypeKind::Array) {
             TypePtr elem = concrete(t->args.empty() ? nullptr : t->args[0]);
             std::string elemEq = ensureEqHelper(elem);
             int lenSlot = allocSlot();
@@ -5074,6 +5602,61 @@ struct X64Codegen::Impl {
             }
             setAcc("?");
             a_.bind(done);
+            a_.mov(RAX, slotMem(accSlot));
+        } else if (t->kind == TypeKind::Map) {
+            // Map formatting (mirrors ARM64): "{k: v, ...}" in current
+            // storage order; keys/values are converted recursively.
+            TypePtr kt = concrete(t->args.size() > 0 ? t->args[0] : nullptr);
+            TypePtr vt = concrete(t->args.size() > 1 ? t->args[1] : nullptr);
+            setAcc("{");
+            int keysSlot = allocSlot();
+            a_.mov(RDI, slotMem(vSlot));
+            a_.movImm(RSI, 0);
+            a_.call("h_rt_map_keys");
+            a_.mov(slotMem(keysSlot), RAX);
+            int valsSlot = allocSlot();
+            a_.mov(RDI, slotMem(vSlot));
+            a_.movImm(RSI, 0);
+            a_.call("h_rt_map_values");
+            a_.mov(slotMem(valsSlot), RAX);
+            int lenSlot = allocSlot();
+            a_.mov(R8, slotMem(keysSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(lenSlot), R9);
+            int idxSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(idxSlot), RAX);
+            std::string loop = newLabel("str_map");
+            std::string done = newLabel("str_map_done");
+            std::string nocomma = newLabel("str_map_nocomma");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, done);
+            a_.test(R9, R9);
+            a_.jcc(E, nocomma);
+            appendConst(", ");
+            a_.bind(nocomma);
+            int ks = allocSlot();
+            a_.mov(R8, slotMem(keysSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(RAX, Mem::indexed(R8, R10, 8, 16));
+            a_.mov(slotMem(ks), RAX);
+            appendValueSlot(ks, kt);
+            appendConst(": ");
+            int vs = allocSlot();
+            a_.mov(R8, slotMem(valsSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(RAX, Mem::indexed(R8, R10, 8, 16));
+            a_.mov(slotMem(vs), RAX);
+            appendValueSlot(vs, vt);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.inc(R9);
+            a_.mov(slotMem(idxSlot), R9);
+            a_.jmp(loop);
+            a_.bind(done);
+            appendConst("}");
             a_.mov(RAX, slotMem(accSlot));
         } else {
             loadStrValue(RAX, "");

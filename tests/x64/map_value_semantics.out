@@ -1,0 +1,24 @@
+m={a: [1, 2], b: [3]} m2={a: [1, 2, 9], b: [7, 8], c: [5]}
+m_get={a: [1, 2], b: [3]} got=Some([1, 2]) gv=[1, 2, 100]
+m_rem={a: [1, 2]} removed=Some([3]) rv=[3, 55]
+m_vals={a: [1, 2]} vals=[[1, 2]] v0=[1, 2, 77]
+nm={k: {x: 1, y: 2}} n2={k: {x: 5, y: 2, z: 3}} eq=true
+nm_get={k: {x: 1, y: 2}} ng=Some({x: 1, y: 2})
+nm_rem={} nr=Some({x: 1, y: 2}) nrm={x: 99, y: 2}
+pm={p: P { x: 1, y: [1, 2] }} pc={p: P { x: 9, y: [1, 2, 3] }} pg=Some(P { x: 1, y: [1, 2] }) pgv=P { x: 50, y: [1, 2, 99] }
+arr=[{a: 1}, {a: 2}] arr2=[{a: 10, b: 11}, {a: 2}]
+hp=Holder { m: {h: 1}, name: h } hp2=Holder { m: {h: 2, i: 3}, name: h }
+en_b={e: 1}
+en_eq=true en_ne=true
+opt=Some({o: 1}) true Some(1)
+res=Ok({r: 1}) eq=true
+CM={x: 1, y: 2} cm={x: 1, y: 2, z: 9} CA={a: [1, 2]} ca={a: [1, 2, 3]} ck=[x, y]
+const_eq=true const_get=Some(2) const_len=2
+src={a: 1} ret={a: 1, t: 100}
+made={p: [1, 2], q: [3]}
+fm={inc: <unprintable>, double: <unprintable>}
+fm_calls=6 10 11
+fm2_calls=7 18 14
+clo=1 cap={c: 2}
+fa=[{k: 10}, {k: 0, x: 1}]
+um={u: ()} eq=true

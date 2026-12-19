@@ -1152,6 +1152,555 @@ void emitX64FmaHelper(Asm& a) {
     a.jmp("x64_fma");
 }
 
+// ---------------------------------------------------------------------------
+// Map<K, V> runtime (x86-64 machine code).
+//
+// Layout and semantics mirror src/native_rt_map.cpp: the map header is 32
+// bytes ([0]=len, [8]=cap, [16]=entries, [24]=reserved) and each entry is a
+// 16-byte (key, value) pair.  Growth doubles the capacity (0 -> 4 -> 8 ...)
+// into a fresh h_rt_alloc buffer; the old buffer is leaked (bump allocator)
+// and the header never moves.  Lookup is a linear scan using an equality
+// callback:
+//   eq_fn(RDI = stored key, RSI = query key) -> RAX = 0/1 (non-zero = equal)
+//   clone_fn(RDI = slot) -> RAX = cloned slot   (0 callback = identity)
+// Helpers preserve RBX/RBP/R12-R15, keep RSP 16-byte aligned before calls and
+// return a second result in RDX (the H x64 ABI has a single integer result):
+//   h_rt_map_get/remove: RAX = value, RDX = found(0/1)
+//   h_rt_map_set:        RAX = old value, RDX = replaced(0/1)
+// Public labels: h_rt_map_new, h_rt_map_len, h_rt_map_clear,
+// h_rt_map_get, h_rt_map_contains, h_rt_map_set, h_rt_map_remove,
+// h_rt_map_keys, h_rt_map_values, h_rt_map_clone.
+// ---------------------------------------------------------------------------
+void emitX64MapRuntime(Asm& a, X64RuntimeData& data) {
+    using namespace x64;
+    auto Ld = [&](int reg, int off) { a.mov(reg, Mem::at(RBP, off)); };
+    auto St = [&](int off, int reg) { a.mov(Mem::at(RBP, off), reg); };
+    auto epilogue = [&]() {
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    };
+
+    // h_rt_map__eq(RDI = a, RSI = b, RDX = eq_fn_or_0) -> RAX = 0/1
+    {
+        std::string raw = a.newLabel("map_eq_raw");
+        a.bind("h_rt_map__eq");
+        a.test(RDX, RDX);
+        a.jcc(E, raw);
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        a.callReg(RDX);
+        a.test(RAX, RAX);
+        a.setcc(NE, RAX);
+        a.movzx8(RAX, RAX);
+        epilogue();
+        a.bind(raw);
+        a.cmp(RDI, RSI);
+        a.setcc(E, RAX);
+        a.movzx8(RAX, RAX);
+        a.ret();
+    }
+
+    // h_rt_map__find(RDI = map, RSI = key, RDX = eq_fn) -> RAX = index or -1
+    {
+        a.bind("h_rt_map__find");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 80);
+        // -8 map, -16 key, -24 eq, -32 i, -40 len, -48 entries
+        St(-8, RDI);
+        St(-16, RSI);
+        St(-24, RDX);
+        a.mov(RAX, Mem::at(RDI, 0));
+        St(-40, RAX);
+        a.mov(RAX, Mem::at(RDI, 16));
+        St(-48, RAX);
+        a.movImm(RAX, 0);
+        St(-32, RAX);
+        std::string loop = a.newLabel("mapfind_loop");
+        std::string found = a.newLabel("mapfind_found");
+        std::string nf = a.newLabel("mapfind_nf");
+        a.bind(loop);
+        Ld(RAX, -32);
+        Ld(RCX, -40);
+        a.cmp(RAX, RCX);
+        a.jcc(AE, nf);
+        Ld(R8, -48);
+        Ld(R9, -32);
+        a.shlImm(R9, 4);
+        a.add(R8, R9);
+        a.mov(RDI, Mem::at(R8, 0));
+        Ld(RSI, -16);
+        Ld(RDX, -24);
+        a.call("h_rt_map__eq");
+        a.test(RAX, RAX);
+        a.jcc(NE, found);
+        Ld(RAX, -32);
+        a.inc(RAX);
+        St(-32, RAX);
+        a.jmp(loop);
+        a.bind(found);
+        Ld(RAX, -32);
+        epilogue();
+        a.bind(nf);
+        a.movImm(RAX, 0xFFFFFFFFFFFFFFFFULL);
+        epilogue();
+    }
+
+    // h_rt_map__reserve(RDI = map, RSI = needed_cap): grow entries so that
+    // cap >= needed (0 -> 4, then doubling).  Copies the live entries into a
+    // freshly allocated buffer; the old buffer is not freed.
+    {
+        a.bind("h_rt_map__reserve");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 96);
+        // -8 map, -16 needed, -24 cap, -32 old, -40 new, -48 len, -56 i, -64 bytes
+        St(-8, RDI);
+        St(-16, RSI);
+        a.mov(RAX, Mem::at(RDI, 8));
+        St(-24, RAX);
+        a.cmp(RAX, RSI);
+        std::string done = a.newLabel("mapres_done");
+        std::string have = a.newLabel("mapres_have");
+        std::string loop = a.newLabel("mapres_loop");
+        std::string grow = a.newLabel("mapres_grow");
+        std::string copyLoop = a.newLabel("mapres_copy");
+        std::string copyDone = a.newLabel("mapres_copydone");
+        std::string oom = a.newLabel("mapres_oom");
+        a.jcc(AE, done);
+        a.test(RAX, RAX);
+        a.jcc(NE, have);
+        a.movImm(RAX, 4);
+        a.bind(have);
+        a.bind(loop);
+        Ld(RCX, -16);
+        a.cmp(RAX, RCX);
+        a.jcc(AE, grow);
+        // Guard the doubling so cap * 16 can never wrap; allocation of an
+        // absurd capacity panics "out of memory" like ARM64.
+        a.movImm(RDX, 0x0800000000000000ULL);
+        a.cmp(RAX, RDX);
+        a.jcc(AE, oom);
+        a.add(RAX, RAX);
+        a.jmp(loop);
+        a.bind(grow);
+        St(-24, RAX);
+        a.mov(RDX, RAX);
+        a.shlImm(RDX, 4);
+        St(-64, RDX);
+        Ld(RCX, -8);
+        a.mov(R8, Mem::at(RCX, 16));
+        St(-32, R8);
+        a.mov(R9, Mem::at(RCX, 0));
+        St(-48, R9);
+        a.mov(RDI, RDX);
+        a.call("h_rt_alloc");
+        St(-40, RAX);
+        a.movImm(RAX, 0);
+        St(-56, RAX);
+        a.bind(copyLoop);
+        Ld(R8, -56);
+        Ld(R9, -48);
+        a.cmp(R8, R9);
+        a.jcc(AE, copyDone);
+        Ld(R10, -32);
+        a.test(R10, R10);
+        a.jcc(E, copyDone);
+        a.mov(R11, R8);
+        a.shlImm(R11, 4);
+        a.add(R10, R11);
+        Ld(R11, -40);
+        a.mov(RDX, R8);
+        a.shlImm(RDX, 4);
+        a.add(R11, RDX);
+        a.mov(RAX, Mem::at(R10, 0));
+        a.mov(Mem::at(R11, 0), RAX);
+        a.mov(RAX, Mem::at(R10, 8));
+        a.mov(Mem::at(R11, 8), RAX);
+        Ld(R8, -56);
+        a.inc(R8);
+        St(-56, R8);
+        a.jmp(copyLoop);
+        a.bind(copyDone);
+        Ld(RCX, -8);
+        Ld(RAX, -40);
+        a.mov(Mem::at(RCX, 16), RAX);
+        Ld(RAX, -24);
+        a.mov(Mem::at(RCX, 8), RAX);
+        a.bind(done);
+        epilogue();
+        a.bind(oom);
+        // Leave the frame before tail-calling the panic helper so its entry
+        // stack alignment matches a normal `call`.
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        loadStrChars(a, RDI, data.msgOom);
+        a.jmp("h_rt_panic");
+    }
+
+    // h_rt_map__push_entry(RDI = map, RSI = key, RDX = value)
+    {
+        a.bind("h_rt_map__push_entry");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        // -8 map, -16 key, -24 value
+        St(-8, RDI);
+        St(-16, RSI);
+        St(-24, RDX);
+        a.mov(RAX, Mem::at(RDI, 0));
+        a.addImm(RAX, 1);
+        a.mov(RSI, RAX);
+        Ld(RDI, -8);
+        a.call("h_rt_map__reserve");
+        Ld(R8, -8);
+        a.mov(R9, Mem::at(R8, 0));
+        a.mov(R10, Mem::at(R8, 16));
+        a.mov(R11, R9);
+        a.shlImm(R11, 4);
+        a.add(R10, R11);
+        Ld(RAX, -16);
+        a.mov(Mem::at(R10, 0), RAX);
+        Ld(RAX, -24);
+        a.mov(Mem::at(R10, 8), RAX);
+        a.addImm(R9, 1);
+        a.mov(Mem::at(R8, 0), R9);
+        epilogue();
+    }
+
+    // h_rt_map_new(RDI = cap_hint) -> RAX = map
+    {
+        a.bind("h_rt_map_new");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        // -8 hint, -16 header
+        a.mov(RAX, RDI);
+        a.test(RAX, RAX);
+        std::string nonneg = a.newLabel("mapnew_nonneg");
+        std::string hintOk = a.newLabel("mapnew_hintok");
+        std::string done = a.newLabel("mapnew_done");
+        a.jcc(NS, nonneg);
+        a.movImm(RAX, 0);
+        a.bind(nonneg);
+        a.movImm(RCX, 0x1000000000ULL);  // clamp to 2^36 entries
+        a.cmp(RAX, RCX);
+        a.jcc(LE, hintOk);
+        a.mov(RAX, RCX);
+        a.bind(hintOk);
+        St(-8, RAX);
+        a.movImm(RDI, 32);
+        a.call("h_rt_alloc");
+        St(-16, RAX);
+        a.movImm(RCX, 0);
+        a.mov(Mem::at(RAX, 0), RCX);
+        a.mov(Mem::at(RAX, 16), RCX);
+        a.mov(Mem::at(RAX, 24), RCX);
+        Ld(R8, -8);
+        a.mov(Mem::at(RAX, 8), R8);
+        a.test(R8, R8);
+        a.jcc(E, done);
+        a.mov(RDI, R8);
+        a.shlImm(RDI, 4);
+        a.call("h_rt_alloc");
+        Ld(R9, -16);
+        a.mov(Mem::at(R9, 16), RAX);
+        a.bind(done);
+        Ld(RAX, -16);
+        epilogue();
+    }
+
+    // h_rt_map_len(RDI = map) -> RAX = len
+    {
+        a.bind("h_rt_map_len");
+        a.mov(RAX, Mem::at(RDI, 0));
+        a.ret();
+    }
+
+    // h_rt_map_clear(RDI = map): len = 0, keeps cap and the entry buffer.
+    {
+        a.bind("h_rt_map_clear");
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(RDI, 0), RAX);
+        a.ret();
+    }
+
+    // h_rt_map_get(RDI = map, RSI = key, RDX = eq_fn)
+    //   -> RAX = value (0 when missing), RDX = found(0/1)
+    {
+        a.bind("h_rt_map_get");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        // -8 map
+        St(-8, RDI);
+        a.call("h_rt_map__find");
+        std::string nf = a.newLabel("mapget_nf");
+        std::string done = a.newLabel("mapget_done");
+        a.test(RAX, RAX);
+        a.jcc(S, nf);
+        a.shlImm(RAX, 4);
+        Ld(R8, -8);
+        a.mov(R9, Mem::at(R8, 16));
+        a.add(R9, RAX);
+        a.mov(RAX, Mem::at(R9, 8));
+        a.movImm(RDX, 1);
+        a.jmp(done);
+        a.bind(nf);
+        a.movImm(RAX, 0);
+        a.movImm(RDX, 0);
+        a.bind(done);
+        epilogue();
+    }
+
+    // h_rt_map_contains(RDI = map, RSI = key, RDX = eq_fn) -> RAX = 0/1
+    {
+        a.bind("h_rt_map_contains");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        a.call("h_rt_map__find");
+        a.test(RAX, RAX);
+        a.setcc(NS, RAX);
+        a.movzx8(RAX, RAX);
+        epilogue();
+    }
+
+    // h_rt_map_set(RDI = map, RSI = key, RDX = value, RCX = eq_fn)
+    //   -> RAX = old value, RDX = replaced(0/1)
+    {
+        a.bind("h_rt_map_set");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        // -8 map, -16 key, -24 value, -32 eq
+        St(-8, RDI);
+        St(-16, RSI);
+        St(-24, RDX);
+        St(-32, RCX);
+        a.mov(RDX, RCX);
+        a.call("h_rt_map__find");
+        std::string nf = a.newLabel("mapset_nf");
+        std::string done = a.newLabel("mapset_done");
+        a.test(RAX, RAX);
+        a.jcc(S, nf);
+        a.shlImm(RAX, 4);
+        Ld(R8, -8);
+        a.mov(R9, Mem::at(R8, 16));
+        a.add(R9, RAX);
+        a.mov(RAX, Mem::at(R9, 8));
+        Ld(R10, -24);
+        a.mov(Mem::at(R9, 8), R10);
+        a.movImm(RDX, 1);
+        a.jmp(done);
+        a.bind(nf);
+        Ld(RDI, -8);
+        Ld(RSI, -16);
+        Ld(RDX, -24);
+        a.call("h_rt_map__push_entry");
+        a.movImm(RAX, 0);
+        a.movImm(RDX, 0);
+        a.bind(done);
+        epilogue();
+    }
+
+    // h_rt_map_remove(RDI = map, RSI = key, RDX = eq_fn)
+    //   -> RAX = old value, RDX = found(0/1).  Moves the last entry into the
+    // hole (storage order of the remaining entries is not preserved).
+    {
+        a.bind("h_rt_map_remove");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 80);
+        // -8 map, -16 key, -24 eq, -32 index, -40 newlen, -48 entries, -56 old
+        St(-8, RDI);
+        St(-16, RSI);
+        St(-24, RDX);
+        a.call("h_rt_map__find");
+        std::string nf = a.newLabel("maprem_nf");
+        std::string lastCase = a.newLabel("maprem_last");
+        std::string done = a.newLabel("maprem_done");
+        a.test(RAX, RAX);
+        a.jcc(S, nf);
+        St(-32, RAX);
+        Ld(R8, -8);
+        a.mov(R9, Mem::at(R8, 0));
+        a.dec(R9);
+        St(-40, R9);
+        a.mov(R10, Mem::at(R8, 16));
+        St(-48, R10);
+        a.mov(R11, RAX);
+        a.shlImm(R11, 4);
+        a.add(R11, R10);
+        a.mov(RAX, Mem::at(R11, 8));
+        St(-56, RAX);
+        Ld(RCX, -32);
+        Ld(RDX, -40);
+        a.cmp(RCX, RDX);
+        a.jcc(E, lastCase);
+        Ld(R8, -48);
+        Ld(R9, -40);
+        a.shlImm(R9, 4);
+        a.add(R8, R9);
+        a.mov(RAX, Mem::at(R8, 0));
+        a.mov(Mem::at(R11, 0), RAX);
+        a.mov(RAX, Mem::at(R8, 8));
+        a.mov(Mem::at(R11, 8), RAX);
+        a.bind(lastCase);
+        Ld(R8, -8);
+        Ld(R9, -40);
+        a.mov(Mem::at(R8, 0), R9);
+        Ld(RAX, -56);
+        a.movImm(RDX, 1);
+        a.jmp(done);
+        a.bind(nf);
+        a.movImm(RAX, 0);
+        a.movImm(RDX, 0);
+        a.bind(done);
+        epilogue();
+    }
+
+    // h_rt_map_keys(RDI = map, RSI = clone_key_fn_or_0) -> RAX = Array
+    // h_rt_map_values(RDI = map, RSI = clone_val_fn_or_0) -> RAX = Array
+    // New arrays hold the slots in current storage order.
+    for (int which = 0; which < 2; ++which) {
+        const bool isKeys = (which == 0);
+        const std::string fnName = isKeys ? "h_rt_map_keys" : "h_rt_map_values";
+        const std::string pfx = isKeys ? "mapkeys" : "mapvals";
+        const int fieldOff = isKeys ? 0 : 8;
+        a.bind(fnName);
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 80);
+        // -8 map, -16 clone_fn, -24 len, -32 arr, -40 i
+        St(-8, RDI);
+        St(-16, RSI);
+        a.mov(R8, Mem::at(RDI, 0));
+        St(-24, R8);
+        a.mov(RDI, R8);
+        a.call("h_rt_arr_new");
+        St(-32, RAX);
+        a.movImm(RAX, 0);
+        St(-40, RAX);
+        std::string loop = a.newLabel(pfx + "_loop");
+        std::string raw = a.newLabel(pfx + "_raw");
+        std::string have = a.newLabel(pfx + "_have");
+        std::string done = a.newLabel(pfx + "_done");
+        a.bind(loop);
+        Ld(R8, -40);
+        Ld(R9, -24);
+        a.cmp(R8, R9);
+        a.jcc(AE, done);
+        Ld(R10, -8);
+        a.mov(R11, Mem::at(R10, 16));
+        a.mov(RAX, R8);
+        a.shlImm(RAX, 4);
+        a.add(R11, RAX);
+        a.mov(RDI, Mem::at(R11, fieldOff));
+        Ld(RDX, -16);
+        a.test(RDX, RDX);
+        a.jcc(E, raw);
+        a.callReg(RDX);
+        a.jmp(have);
+        a.bind(raw);
+        a.mov(RAX, RDI);
+        a.bind(have);
+        Ld(R8, -32);
+        Ld(R9, -40);
+        a.mov(Mem::indexed(R8, R9, 8, 16), RAX);
+        Ld(R8, -40);
+        a.inc(R8);
+        St(-40, R8);
+        a.jmp(loop);
+        a.bind(done);
+        Ld(R8, -32);
+        Ld(R9, -24);
+        a.mov(Mem::at(R8, 0), R9);
+        a.mov(RAX, R8);
+        epilogue();
+    }
+
+    // h_rt_map_clone(RDI = map, RSI = eq_fn, RDX = clone_key_fn,
+    //                RCX = clone_val_fn) -> RAX = new map
+    // Deep copy: a new map with capacity len; each key/value is passed through
+    // the corresponding clone callback when non-zero (eq_fn is unused, as in
+    // ARM64, because entries are appended directly).  Order is preserved.
+    {
+        a.bind("h_rt_map_clone");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 96);
+        // -8 src, -16 clone_key, -24 clone_val, -32 len, -40 dst, -48 i, -56 newkey
+        St(-8, RDI);
+        St(-16, RDX);
+        St(-24, RCX);
+        a.mov(R8, Mem::at(RDI, 0));
+        St(-32, R8);
+        a.mov(RDI, R8);
+        a.call("h_rt_map_new");
+        St(-40, RAX);
+        a.movImm(RAX, 0);
+        St(-48, RAX);
+        std::string loop = a.newLabel("mapclone_loop");
+        std::string keyRaw = a.newLabel("mapclone_keyraw");
+        std::string keyDone = a.newLabel("mapclone_keydone");
+        std::string valRaw = a.newLabel("mapclone_valraw");
+        std::string valDone = a.newLabel("mapclone_valdone");
+        std::string done = a.newLabel("mapclone_done");
+        a.bind(loop);
+        Ld(R8, -48);
+        Ld(R9, -32);
+        a.cmp(R8, R9);
+        a.jcc(AE, done);
+        // clone key
+        Ld(R10, -8);
+        a.mov(R11, Mem::at(R10, 16));
+        a.mov(RAX, R8);
+        a.shlImm(RAX, 4);
+        a.add(R11, RAX);
+        a.mov(RDI, Mem::at(R11, 0));
+        Ld(RDX, -16);
+        a.test(RDX, RDX);
+        a.jcc(E, keyRaw);
+        a.callReg(RDX);
+        a.jmp(keyDone);
+        a.bind(keyRaw);
+        a.mov(RAX, RDI);
+        a.bind(keyDone);
+        St(-56, RAX);
+        // clone value (reload the source entries pointer: a clone callback
+        // may itself allocate and grow other maps, but never this one)
+        Ld(R8, -48);
+        Ld(R10, -8);
+        a.mov(R11, Mem::at(R10, 16));
+        a.mov(RAX, R8);
+        a.shlImm(RAX, 4);
+        a.add(R11, RAX);
+        a.mov(RDI, Mem::at(R11, 8));
+        Ld(RDX, -24);
+        a.test(RDX, RDX);
+        a.jcc(E, valRaw);
+        a.callReg(RDX);
+        a.jmp(valDone);
+        a.bind(valRaw);
+        a.mov(RAX, RDI);
+        a.bind(valDone);
+        a.mov(RDX, RAX);
+        Ld(RSI, -56);
+        Ld(RDI, -40);
+        a.call("h_rt_map__push_entry");
+        Ld(R8, -48);
+        a.inc(R8);
+        St(-48, R8);
+        a.jmp(loop);
+        a.bind(done);
+        Ld(RAX, -40);
+        epilogue();
+    }
+}
+
 }  // namespace
 
 void emitX64Runtime(Asm& a, X64RuntimeData& data) {
@@ -1188,6 +1737,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
     data.msgInsertOob = a.addString("insert index out of bounds");
     data.msgRemoveOob = a.addString("remove index out of bounds");
     data.msgRepeat = a.addString("repeat count must be non-negative");
+    data.msgKeyNotFound = a.addString("key not found");
     a.addGlobal("h_heap_ptr", 0);
     a.addGlobal("h_heap_end", 0);
     // Process arguments captured from the initial stack pointer in _start.
@@ -6477,6 +7027,9 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             a.ret();
         }
     }
+
+    // Map<K, V> runtime helpers (see emitX64MapRuntime above).
+    emitX64MapRuntime(a, data);
 }
 
 void emitX64Start(Asm& a) {
