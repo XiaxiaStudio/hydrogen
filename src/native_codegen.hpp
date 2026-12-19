@@ -120,6 +120,11 @@ private:
     std::vector<std::unordered_map<std::string, VarLoc>> scopes_;
     std::vector<LoopCtx> loops_;
     std::unordered_map<long long, TypePtr> subst_;
+    // True while evaluating a top-level assignment expression statement whose
+    // Unit result is discarded (avoids a dead `movz x0, 0` per loop iteration).
+    bool discardResult_ = false;
+    bool silentBlock_ = false;
+    const Block* silentRoot_ = nullptr;
 
     // Lightweight callee-saved register promotion for scalar locals.
     // The thread runtime identifies the current thread via TPIDR_EL0, so
@@ -133,6 +138,7 @@ private:
 
     // Fast paths for promoted locals / simple operands.
     bool emitCondBranch(const ExprPtr& e, const std::string& label, bool jumpIfTrue);
+    bool canFuseCond(const ExprPtr& e) const;
     bool emitFastIntCompare(const ExprPtr& e, const std::string& op);
     bool emitFastIntArith(const ExprPtr& e, const std::string& op);
     bool emitFastIntCompoundAssign(const VarLoc* v, const ExprPtr& rhs, const std::string& op);
@@ -143,6 +149,7 @@ private:
     void emitTestFunction(TestDecl* t, const std::string& label);
     void emitTestMain();
     void emitTestWriteStatic(int fd, const std::string& text);
+    void emitLoopBody(const BlockPtr& b);
 
     // ------------------------------------------------------------------
     // Types and instantiation
