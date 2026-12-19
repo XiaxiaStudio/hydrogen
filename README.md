@@ -58,7 +58,7 @@ cd myapp
 - **>8 参数**：原生后端支持任意数量 H 函数/方法/闭包/lambda 参数（前 8 个走寄存器，超出部分经调用者栈槽传递；保持 <=8 参数 ABI 不变）；C FFI >8 参数仍受限
 - **性能**：Array<Bool> 字节紧凑表示（sieve RSS 约 78MB→10MB）、运行时字级复制、6×11-bit 基数排序（Int sort 约 613→约 104ms）、push/alloc 快路径、闭式计数求和循环、递归基例 shrink-wrap、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 局部变量寄存器提升
 - **测试与验证**：298 项端到端测试全过（移除 C++ 后端适配）；`tests/native_diff.py` 改为冻结 golden 回归审计；sanitizer/fuzz/模块自测同步去 C++ 后端依赖；基准脚本改为 native-only 口径
-- **稳定性加固**：语法嵌套深度限制（256）、语义深度限制（512）、import 深度限制（256），超限给出带位置诊断而非栈溢出崩溃；超长源码行/超长 token（数字/标识符）诊断截断到有界长度；新增 `tests/stability_smoke.py`（32 组对抗输入：深嵌套、超长 token、畸形字节/UTF-8、深 import 链、深层但合法的 build等）与 `expr_depth_too_deep` 编译失败回归测试
+- **稳定性加固**：语法嵌套深度限制（256）、语义深度限制（512）、import 深度限制（256），超限给出带位置诊断而非栈溢出崩溃；超长源码行/超长 token（数字/标识符）诊断截断到有界长度；新增 `tests/stability_smoke.py`（38 组对抗输入：深嵌套、超长 token、畸形字节/UTF-8、深 import 链、深层合法 build、并发/JSON/panic 压力、递归多态实例化）与 `expr_depth_too_deep` 编译失败回归测试
 
 已经实现并测试：
 
@@ -614,7 +614,7 @@ hydrogen/
 - **并发**：`spawn`/Channel 可用（无界与有界）；无 async/await、结构化并发、任务取消/select/超时；线程栈与 Channel 节点不回收；`JoinHandle` 析构分离未 join 线程。
 - **FFI**：仅 `extern "C"` 标量/字符串参数与返回（Int/Float/Bool/String/Unit）；无结构体/枚举按值、指针类型语法、回调/函数指针、数据符号、可变参数封装、C ABI >8 参数、C++ 重载/模板解析；C `float` 不支持；头文件扫描为启发式（宏生成原型/复杂 typedef 可能跳过并回退内置表）；FFI 仅主线程；不运行 `__libc_start_main`/atexit/静态析构/flush；DSO 校验仅覆盖被调用符号，不解析符号版本。
 - **TCP/HTTP**：明文 TCP；无 TLS/DoT/DNS 缓存/search 域名；`tcp_read` 单次返回当前可用字节；`tcp_listen` 仅 IPv4；阻塞 IO；HTTP 示例仅用于演示。
-- **编译器稳定边界**：源码嵌套深度上限 256、语义递归深度上限 512、import 深度上限 256；超限以诊断退出（不崩溃）；超长单行与超长 token 的诊断信息有界截断。
+- **编译器稳定边界**：源码嵌套深度上限 256、语义递归深度上限 512、import 深度上限 256；泛型/helper 实例化总量上限 8192 且实例化类型深度上限 32（递归多态递归如 `fn f<T>(x:T){ f([x]) }` 在编译期报错而不是无限展开/挂起）；超限以诊断退出（不崩溃）；超长单行与超长 token 的诊断信息有界截断。
 - **工具链**：格式化器保留原始换行结构（不自动重排长行）；LSP 不含顶层/跨文件重命名、code action、语义高亮、增量同步；无调试器/DWARF；包管理无 registry/发布/offline vendor；无 Windows/macOS 支持。
 - **性能承诺**：见第 3 节；当前相对手写 `-O3` C++ 仍有差距（尤其 sieve/fib），对 Go/Java 部分基准更快而非全面领先；对 Python/Node 显著更快。不承诺对所有程序更快。
 - **标准库**：无正则、TLS、加密、压缩、日期格式化、日志框架；进程/文件/环境 API 较基础。

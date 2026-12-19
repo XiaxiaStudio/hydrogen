@@ -124,6 +124,9 @@ private:
 
     // Lazy emission bookkeeping.
     std::deque<std::function<void()>> work_;
+    size_t scheduledWork_ = 0;
+    void pushWork(std::function<void()> fn);
+    void checkInstantiationType(const TypePtr& t, const SourceLoc& loc, const char* what);
     std::unordered_map<std::string, std::string> fnLabels_;
     std::unordered_map<std::string, std::string> methodLabels_;
     std::unordered_map<std::string, std::string> constLabels_;

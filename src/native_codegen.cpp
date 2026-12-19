@@ -33,6 +33,22 @@ std::string mangleName(const std::string& name) {
     return out;
 }
 
+// Guard against infinite type expansion from polymorphic recursion (e.g.
+// `fn f<T>(x: T) { f([x]) }`): each instantiation wraps the type argument one
+// level deeper. Real programs stay far below this bound.
+constexpr int kMaxInstantiationTypeDepth = 32;
+constexpr size_t kMaxScheduledWork = 8192;
+
+bool typeTooDeep(const TypePtr& t, int depth = 0) {
+    if (!t) return false;
+    if (depth >= kMaxInstantiationTypeDepth) return true;
+    for (const auto& a : t->args) {
+        if (typeTooDeep(a, depth + 1)) return true;
+    }
+    if (t->ret && typeTooDeep(t->ret, depth + 1)) return true;
+    return false;
+}
+
 struct FmtPiece {
     bool isArg = false;
     std::string text;
@@ -336,6 +352,25 @@ ImplInfo* NativeCodegen::resolveTraitImpl(const TypePtr& recvTypeIn,
     return nullptr;
 }
 
+void NativeCodegen::pushWork(std::function<void()> fn) {
+    if (scheduledWork_ >= kMaxScheduledWork) {
+        throw NativeUnsupported(SourceLoc{},
+            "too many generic/helper instantiations (limit " + std::to_string(kMaxScheduledWork) +
+            "); recursive polymorphic recursion or excessive generic expansion is not supported");
+    }
+    ++scheduledWork_;
+    work_.push_back(std::move(fn));
+}
+
+void NativeCodegen::checkInstantiationType(const TypePtr& t, const SourceLoc& loc, const char* what) {
+    if (typeTooDeep(t)) {
+        unsupported(loc, std::string(what) +
+                             " type is nested too deeply (limit " +
+                             std::to_string(kMaxInstantiationTypeDepth) +
+                             "); recursive polymorphic recursion is not supported");
+    }
+}
+
 std::string NativeCodegen::ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgsIn) {
     if (fn->is_extern) {
         // Direct calls are intercepted by evalCall -> emitExternCall. Reaching
@@ -354,6 +389,7 @@ std::string NativeCodegen::ensureFunction(FnDecl* fn, const std::vector<TypePtr>
         unsupported(fn->loc, "cannot instantiate function '" + fn->name + "' with " +
                                  std::to_string(typeArgs.size()) + " type argument(s)");
     }
+    for (auto& a : typeArgs) checkInstantiationType(a, fn->loc, "generic function instantiation");
     std::string key = "fn:" + fn->name + "|";
     for (auto& a : typeArgs) key += mangleType(a) + ",";
     auto it = fnLabels_.find(key);
@@ -366,7 +402,7 @@ std::string NativeCodegen::ensureFunction(FnDecl* fn, const std::vector<TypePtr>
         for (auto& a : typeArgs) label += "__" + mangleType(a);
     }
     fnLabels_[key] = label;
-    work_.push_back([this, fn, typeArgs, label, isMain]() {
+    pushWork([this, fn, typeArgs, label, isMain]() {
         emitFunction(fn, typeArgs, label, isMain);
     });
     return label;
@@ -389,6 +425,7 @@ std::string NativeCodegen::ensureMethod(ImplInfo* impl, int methodIdx,
         unsupported(m.decl->loc, "cannot instantiate method '" + m.name + "' with " +
                                      std::to_string(typeArgs.size()) + " type argument(s)");
     }
+    for (auto& a : typeArgs) checkInstantiationType(a, m.decl->loc, "generic method instantiation");
     std::string key = "m:" + std::to_string(impl->index) + ":" + std::to_string(methodIdx) + "|";
     for (auto& a : typeArgs) key += mangleType(a) + ",";
     auto it = methodLabels_.find(key);
@@ -396,7 +433,7 @@ std::string NativeCodegen::ensureMethod(ImplInfo* impl, int methodIdx,
     std::string label = "h_m_" + std::to_string(impl->index) + "_" + mangleName(m.name);
     for (auto& a : typeArgs) label += "__" + mangleType(a);
     methodLabels_[key] = label;
-    work_.push_back([this, impl, methodIdx, typeArgs, label]() {
+    pushWork([this, impl, methodIdx, typeArgs, label]() {
         emitMethod(impl, methodIdx, typeArgs, label);
     });
     return label;
@@ -407,57 +444,61 @@ std::string NativeCodegen::ensureConst(ConstDecl* c) {
     if (it != constLabels_.end()) return it->second;
     std::string label = "h_const_" + mangleName(c->name);
     constLabels_[c->name] = label;
-    work_.push_back([this, c, label]() { emitConstFn(c, label); });
+    pushWork([this, c, label]() { emitConstFn(c, label); });
     return label;
 }
 
 std::string NativeCodegen::ensureCloneHelper(const TypePtr& tIn) {
     TypePtr t = concrete(tIn);
     if (!t) return "";
+    checkInstantiationType(t, SourceLoc{}, "ensureCloneHelper");
     if (!needsClone(t)) return "";
     std::string key = "clone:" + mangleType(t);
     auto it = helperLabels_.find(key);
     if (it != helperLabels_.end()) return it->second;
     std::string label = "h_clone_" + mangleType(t);
     helperLabels_[key] = label;
-    work_.push_back([this, t, label]() { emitCloneHelper(t, label); });
+    pushWork([this, t, label]() { emitCloneHelper(t, label); });
     return label;
 }
 
 std::string NativeCodegen::ensureEqHelper(const TypePtr& tIn) {
     TypePtr t = concrete(tIn);
     if (!t) return "";
+    checkInstantiationType(t, SourceLoc{}, "ensureEqHelper");
     std::string key = "eq:" + mangleType(t);
     auto it = helperLabels_.find(key);
     if (it != helperLabels_.end()) return it->second;
     std::string label = "h_eq_" + mangleType(t);
     helperLabels_[key] = label;
-    work_.push_back([this, t, label]() { emitEqHelper(t, label); });
+    pushWork([this, t, label]() { emitEqHelper(t, label); });
     return label;
 }
 
 std::string NativeCodegen::ensureStrHelper(const TypePtr& tIn) {
     TypePtr t = concrete(tIn);
     if (!t) return "";
+    checkInstantiationType(t, SourceLoc{}, "ensureStrHelper");
     if (t->kind == TypeKind::Never) return "";
     std::string key = "str:" + mangleType(t);
     auto it = helperLabels_.find(key);
     if (it != helperLabels_.end()) return it->second;
     std::string label = "h_str_" + mangleType(t);
     helperLabels_[key] = label;
-    work_.push_back([this, t, label]() { emitStrHelper(t, label); });
+    pushWork([this, t, label]() { emitStrHelper(t, label); });
     return label;
 }
 
 std::string NativeCodegen::ensureCmpHelper(const TypePtr& tIn) {
     TypePtr t = concrete(tIn);
     if (!t) return "";
+    checkInstantiationType(t, SourceLoc{}, "ensureCmpHelper");
     std::string key = "cmp:" + mangleType(t);
     auto it = helperLabels_.find(key);
     if (it != helperLabels_.end()) return it->second;
     std::string label = "h_cmp_" + mangleType(t);
     helperLabels_[key] = label;
-    work_.push_back([this, t, label]() { emitCmpHelper(t, label); });
+    pushWork([this, t, label]() { emitCmpHelper(t, label); });
     return label;
 }
 
@@ -471,7 +512,7 @@ std::string NativeCodegen::strOfTypeLabel(const TypePtr& t) {
 std::string NativeCodegen::ensureCopyBlockHelper() {
     if (!copyBlockHelperScheduled_) {
         copyBlockHelperScheduled_ = true;
-        work_.push_back([this]() { emitCopyBlockHelper(); });
+        pushWork([this]() { emitCopyBlockHelper(); });
     }
     return "h_copy_block";
 }
@@ -1306,7 +1347,7 @@ std::string NativeCodegen::ensureFmodHelper() {
     if (it != helperLabels_.end()) return it->second;
     std::string label = "h_fmod";
     helperLabels_["fmod"] = label;
-    work_.push_back([this, label]() { emitFmodHelper(label); });
+    pushWork([this, label]() { emitFmodHelper(label); });
     return label;
 }
 
@@ -1315,7 +1356,7 @@ std::string NativeCodegen::ensureFormatHelper() {
     if (it != helperLabels_.end()) return it->second;
     std::string label = "h_rt_format_args";
     helperLabels_["fmtargs"] = label;
-    work_.push_back([this, label]() { emitFormatHelper(label); });
+    pushWork([this, label]() { emitFormatHelper(label); });
     return label;
 }
 
@@ -4301,7 +4342,7 @@ void NativeCodegen::evalLambda(const ExprPtr& e) {
     }
     ldLocal(X0, closureSlot);
     auto substCopy = subst_;
-    work_.push_back([this, e, ptypes, retT, capNames, capTypes, lbl, substCopy]() {
+    pushWork([this, e, ptypes, retT, capNames, capTypes, lbl, substCopy]() {
         emitLambdaBody(e, ptypes, retT, capNames, capTypes, lbl, substCopy);
     });
 }
@@ -7449,7 +7490,7 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode) {
         } else {
             for (TestDecl* t : sem_.tests) {
                 std::string label = "h_test_" + std::to_string(t->index);
-                work_.push_back([this, t, label]() { emitTestFunction(t, label); });
+                pushWork([this, t, label]() { emitTestFunction(t, label); });
             }
             emitTestMain();
         }

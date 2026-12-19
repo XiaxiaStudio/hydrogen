@@ -164,6 +164,80 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             failures.append(f"{tok_name}: TIMEOUT")
 
+    # --- runtime robustness: concurrency, parser depth, panics, recursion ---
+    runtime_cases = [
+        ("rt_bounded_stress", """fn main() {
+    let ch: Channel<Int> = channel(3)
+    let hs = [
+        spawn(|| { for i in 0..1000 { ch.send(i) } }),
+        spawn(|| { for i in 0..1000 { ch.send(i+1) } }),
+        spawn(|| { for i in 0..1000 { ch.send(i+2) } }),
+        spawn(|| { for i in 0..1000 { ch.send(i+3) } }),
+    ]
+    var sum = 0
+    for _ in 0..4000 { sum += ch.recv() }
+    for h in hs { h.join() }
+    println("sum={} len={}", sum, ch.len())
+}
+""", 0, "sum=2004000 len=0", ""),
+        ("rt_json_deep_reject", """fn main() {
+    var s = ""
+    for _ in 0..2000 { s = s + "[" }
+    for _ in 0..2000 { s = s + "]" }
+    let r = json_parse(s)
+    println("is_err={}", r.is_err())
+}
+""", 0, "is_err=true", ""),
+        ("rt_oob_panic", """fn main() {
+    let a = [1, 2, 3]
+    let i = 9223372036854775807
+    println("{}", a[i])
+}
+""", 101, "", "panic: array index out of bounds"),
+        ("rt_div_zero_panic", """fn main() { let x = 1; let y = 0; println("{}", x / y) }
+""", 101, "", "panic: division by zero"),
+        ("rt_deep_recursion_ok", """fn f(n: Int) -> Int { if n <= 0 { 0 } else { 1 + f(n - 1) } }
+fn main() { println("{}", f(20000)) }
+""", 0, "20000", ""),
+    ]
+    for name, src, want_exit, want_out, want_err in runtime_cases:
+        count += 1
+        p = WORK / f"{name}.hy"
+        p.write_text(src)
+        binary = WORK / f"{name}.bin"
+        try:
+            b = run([str(HYDROGEN), "build", str(p), "--backend=native", "-o", str(binary)], timeout=30)
+            if b.returncode != 0:
+                failures.append(f"{name}: build failed rc={b.returncode}: {b.stderr[:200]!r}")
+                continue
+            r = run([str(binary)], timeout=15)
+        except subprocess.TimeoutExpired:
+            failures.append(f"{name}: TIMEOUT")
+            continue
+        if r.returncode < 0:
+            failures.append(f"{name}: killed by signal {-r.returncode}")
+        elif r.returncode != want_exit:
+            failures.append(f"{name}: exit {r.returncode} != {want_exit} (stderr={r.stderr[:120]!r})")
+        if r.stdout.decode(errors="replace").strip() != want_out:
+            failures.append(f"{name}: stdout {r.stdout[:120]!r} != {want_out!r}")
+        if want_err and want_err.encode() not in r.stderr:
+            failures.append(f"{name}: stderr missing {want_err!r}: {r.stderr[:160]!r}")
+
+    # --- unbounded generic instantiation must fail fast with a diagnostic ---
+    count += 1
+    poly = WORK / "polymorphic_recursion.hy"
+    poly.write_text("fn f<T>(x: T) -> Int { f([x]) }\nfn main() { println(\"{}\", f(1)) }\n")
+    try:
+        r = run([str(HYDROGEN), "build", str(poly), "--backend=native", "-o", str(WORK / "poly.bin")], timeout=15)
+        if r.returncode < 0:
+            failures.append(f"generic_polymorphic_recursion: killed by signal {-r.returncode}")
+        elif r.returncode == 0:
+            failures.append("generic_polymorphic_recursion: unexpectedly succeeded")
+        elif b"generic/helper instantiations" not in r.stderr and b"nested too deeply" not in r.stderr:
+            failures.append(f"generic_polymorphic_recursion: unclear diagnostic {r.stderr[:200]!r}")
+    except subprocess.TimeoutExpired:
+        failures.append("generic_polymorphic_recursion: TIMEOUT")
+
     print(f"stability smoke: {count} cases, {len(failures)} failures")
     for f in failures:
         print("FAIL:", f)
