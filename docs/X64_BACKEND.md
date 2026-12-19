@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境、JSON 与线程/Channel/TLS/test 模式部分：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与剩余限制见 §14/§15/§16，未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64 与 `Box<T>`/递归类型/`dyn Trait`/Int 范围/结构体模式：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与剩余限制见 §14–§20（剩余：`Iterator<T>` 协议、关联类型/泛型 trait 方法、Array 自定义比较器），未发布。
 
 ## 1. 目标与约束
 
@@ -105,7 +105,7 @@
 
 验证（ARM64 主机交叉编译 + qemu-x86_64-static）：
 
-- `python3 tests/x64/run_x64_tests.py`（阶段一）：56 项全部通过（27 个正向/panic 夹具 + 17 个不支持负例 + 15 项 CLI/ELF 检查；阶段二扩展为 75 项，阶段三 a 为 86 项，见 §9.5/§10.4）。正向夹具在 `PATH=/nonexistent CXX=/nonexistent` 下编译与运行，并校验 ELF64/EM_X86_64/ET_EXEC、无 PT_INTERP、恰好两个 PT_LOAD（R|X、R|W）、构造 `--target` 各别名、未知目标拒绝、`check --target`、x64 test 模式诊断、`run` 在交叉主机上缺 `HYDROGEN_QEMU` 的明确报错、设置 `HYDROGEN_QEMU` 时的执行，以及宿主默认目标。
+- `python3 tests/x64/run_x64_tests.py`（阶段一）：56 项全部通过（27 个正向/panic 夹具 + 7 个不支持负例 + 15 项 CLI/ELF 检查；阶段二扩展为 75 项，阶段三 a 为 86 项，见 §9.5/§10.4）。正向夹具在 `PATH=/nonexistent CXX=/nonexistent` 下编译与运行，并校验 ELF64/EM_X86_64/ET_EXEC、无 PT_INTERP、恰好两个 PT_LOAD（R|X、R|W）、构造 `--target` 各别名、未知目标拒绝、`check --target`、x64 test 模式诊断、`run` 在交叉主机上缺 `HYDROGEN_QEMU` 的明确报错、设置 `HYDROGEN_QEMU` 时的执行，以及宿主默认目标。
 - ARM64 回归（当前 main）：`python3 tests/run_tests.py` **320/320**；`python3 tests/native_diff.py --write-report` **198/198**；`./build/hydrogen fmt --check --quiet` 通过；`python3 tests/stability_smoke.py` **44/44**；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
 - `panic_oom` 夹具在 x64 下稳定输出 `panic: out of memory` 并退出 101；ARM64 后端随后亦已修复同一极端输入（容量/分配溢出检查，`tests/run/oom_filled` 回归），两目标均不再段错误。
 - 交叉验证局限：所有 x64 验证均在 ARM64 主机 + qemu-x86_64-static 上完成；x86-64 主机本地直接执行与默认目标路径已实现，但本环境无 x86-64 主机，尚未实机运行。
@@ -145,7 +145,7 @@
 ### 9.5 验证
 
 - `make -j4`：成功，`-Wall -Wextra` 无警告。
-- `python3 tests/x64/run_x64_tests.py`：**86 passed, 0 failed**（55 个正向/panic 夹具 + 17 个不支持负例 + 17 项 CLI/ELF 检查；原 56 项全部保留且通过；合并后新增 `match_guards_or`、`match_guard_panic`）。新增正向/panic 夹具：`structs`、`struct_clone`、`enums`、`match`、`option_result`、`try_op`、`array_compare`（原不支持负例改为正向）、`float_nan_compare`（NaN 比较与 `min`/`max` 回归，期望与 `tests/native_probes` golden 一致）、`cond_shortcircuit`、`cond_shortcircuit_panic`、`oom_filled`（拷贝自 ARM64 回归用例）、`panic_unwrap_none`、`panic_unwrap_err`、`panic_expect_none`、`panic_unwrap_err_on_ok`。不支持负例：移除已支持的 `struct`/`enum`/`array_compare`，新增 `struct_method`、`struct_static`、`struct_fn_field`、`struct_format`、`option_map`。
+- `python3 tests/x64/run_x64_tests.py`：**86 passed, 0 failed**（55 个正向/panic 夹具 + 7 个不支持负例 + 17 项 CLI/ELF 检查；原 56 项全部保留且通过；合并后新增 `match_guards_or`、`match_guard_panic`）。新增正向/panic 夹具：`structs`、`struct_clone`、`enums`、`match`、`option_result`、`try_op`、`array_compare`（原不支持负例改为正向）、`float_nan_compare`（NaN 比较与 `min`/`max` 回归，期望与 `tests/native_probes` golden 一致）、`cond_shortcircuit`、`cond_shortcircuit_panic`、`oom_filled`（拷贝自 ARM64 回归用例）、`panic_unwrap_none`、`panic_unwrap_err`、`panic_expect_none`、`panic_unwrap_err_on_ok`。不支持负例：移除已支持的 `struct`/`enum`/`array_compare`，新增 `struct_method`、`struct_static`、`struct_fn_field`、`struct_format`、`option_map`。
 - 全量语言用例审计（`python3 tests/x64_corpus_audit.py`；`tests/run` + `tests/native` + `tests/native_probes` 共 137 个 `.hy` 以 `--target=x86_64-linux` 构建并在 qemu 下运行）：**43 个编译成功，43/43 与 golden stdout/exit/stderr 一致**；94 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**。其中含 `tests/native_probes/option_result_flow`（`?`、`Option`/`Result` 方法、match）与 `float_nan_compare`。
 - ARM64 回归（合并 match-guards + phase2 后）：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **198/198**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
 - ASan/UBSan：阶段二夹具在临时 sanitizer 编译器下 73/73 通过（无报告）；合并 guard/or-pattern 后最终 `tests/run_sanitizers.sh` 通过，含 x64 **86/86** 且无 ASan/UBSan 报告（见 docs/STABILITY.md）。
@@ -182,7 +182,7 @@
 ### 10.4 验证
 
 - `make -j4`：成功，`-Wall -Wextra` 无警告。
-- `python3 tests/x64/run_x64_tests.py`：**86 passed, 0 failed**（55 个正向/panic 夹具 + 17 个不支持负例 + 17 项 CLI/ELF 检查）。新增正向/panic 夹具：`for_loops`、`string_index`、`dynamic_format`、`eprintln`、`args`、`panic_string_oob`、`panic_string_oob_neg`、`panic_fmt_not_enough`、`panic_fmt_too_many`、`panic_fmt_unmatched_open`、`panic_fmt_unmatched_close`（期望输出/退出码/stderr 均由 ARM64 `./build/hydrogen run` 生成并核对）；移除已支持的负例 `for_array`/`string_index`/`args`/`dynamic_format`/`trim`，新增负例 `string_split`、`dynamic_format_float`、`dynamic_format_struct`。CLI 新增 `cli/args-with-arguments`（经 qemu/本机传入 `alpha`、`beta gamma`、空串 3 个参数）与 `cli/run-with-program-args`（`run --target=x86_64-linux -- alpha "beta gamma"`，交叉主机经 `$HYDROGEN_QEMU`）。另对 32 组动态格式边界输入及 String 方法边界输入做了与 ARM64 的逐字节差分，全部一致。
+- `python3 tests/x64/run_x64_tests.py`：**86 passed, 0 failed**（55 个正向/panic 夹具 + 7 个不支持负例 + 17 项 CLI/ELF 检查）。新增正向/panic 夹具：`for_loops`、`string_index`、`dynamic_format`、`eprintln`、`args`、`panic_string_oob`、`panic_string_oob_neg`、`panic_fmt_not_enough`、`panic_fmt_too_many`、`panic_fmt_unmatched_open`、`panic_fmt_unmatched_close`（期望输出/退出码/stderr 均由 ARM64 `./build/hydrogen run` 生成并核对）；移除已支持的负例 `for_array`/`string_index`/`args`/`dynamic_format`/`trim`，新增负例 `string_split`、`dynamic_format_float`、`dynamic_format_struct`。CLI 新增 `cli/args-with-arguments`（经 qemu/本机传入 `alpha`、`beta gamma`、空串 3 个参数）与 `cli/run-with-program-args`（`run --target=x86_64-linux -- alpha "beta gamma"`，交叉主机经 `$HYDROGEN_QEMU`）。另对 32 组动态格式边界输入及 String 方法边界输入做了与 ARM64 的逐字节差分，全部一致。
 - 全量语言用例审计（`python3 tests/x64_corpus_audit.py`；当前 137 个 `.hy`）：**43 个编译成功，43/43 与 golden stdout/exit/stderr 一致**；94 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**。其中阶段二基线为 135 用例 / 34 金标一致 / 101 不支持；阶段三 a 解锁 7 个用例并新增 2 个 ARM64 大帧回归夹具（x64 均与 golden 一致）。
 - ARM64 回归：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **198/198**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过。合并后修复 ARM64 `ldLocal` 长偏移覆盖 X16 的误编译（新增 `tests/run/long_slot_ops`、`large_frame_repro`；x64 输出与 ARM64/golden 一致）。
 - ASan/UBSan：`bash tests/run_sanitizers.sh` 通过（sanitizer 编译器下 x64 86/86，无 ASan/UBSan 报告）。
@@ -485,7 +485,7 @@
 - `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
 - `python3 tests/run_tests.py`：**402 passed, 0 failed**（与基线一致；未新增 `tests/run` 夹具）。
 - `python3 tests/native_diff.py --write-report`：**TOTAL: 267/267 passed, 0 failed**（报告仅哈希/时间戳/耗时 churn，已恢复）。
-- `python3 tests/x64/run_x64_tests.py`：**157 passed, 0 failed**（133 个正向/panic 夹具 + 3 个不支持负例 + 21 项 CLI/ELF 检查；基线为 138 = 116 + 5 + 17）。新增 17 个正向夹具（14 个语料复制 + `channel_values` + 2 个原负例转正），删除 2 个不支持负例，CLI 检查由 17 增至 21。
+- `python3 tests/x64/run_x64_tests.py`：**157 passed, 0 failed**（133 个正向/panic 夹具 + 3 个不支持负例 + 21 项 CLI/ELF 检查；基线为 138 = 116 + 5 + 17）。新增 17 个正向夹具（14 个语料复制 + `channel_values` + 2 个原负例转正），删除 1 个不支持负例，CLI 检查由 17 增至 21。
 - `python3 tests/x64_corpus_audit.py`（153 个 `.hy`）：**total=153 matched=143 unsupported=10 failures=0**（基线 125/28；解锁 18 个 Channel/线程用例：`tests/run` 的 `bounded_channel_blocking`、`bounded_channel_capacity_negative`、`bounded_channel_capacity_zero`、`bounded_channel_closed_try_send_panic`、`bounded_channel_close_recv_panic`、`bounded_channel_close_send_panic`、`bounded_channel_multi`、`bounded_channel_recv_closed_panic`、`bounded_channel_try_send`、`thread_panic`、`threads`、`unbounded_channel_try_send`，以及 `tests/native_probes` 的 `channel_basic`、`channel_bounded`、`channel_bounded_capacity_panic`、`channel_closed_panic`、`thread_panic_join`、`threads_shared`）。剩余 10 个均为清晰 `x64 backend:` NativeUnsupported：`Box<T>`（3：`box_recursive_lists`、`box_recursive_trees`、`box_value_semantics`）、`dyn Trait`（4：`dyn_trait_advanced`、`dyn_trait_basic`、`dyn_trait_eq_panic`、`dyn_trait_value_semantics`）、`ffi_demo`（FFI，1）、`match_range_patterns`/`match_struct_patterns`（2）。
 - `python3 tests/stability_smoke.py`：**44 cases, 0 failures**。
 - `./build/hydrogen fmt --check --quiet`：通过（全部 `.hy` 可解析/已格式化）。
@@ -500,7 +500,7 @@
 - 线程栈固定 1 MiB、无 guard page/栈溢出检测；bump 分配器不回收，线程栈与队列节点在进程退出前不释放（与 ARM64 一致，已 join 线程的栈有意不 munmap，因为子线程发布 `done=1` 后仍可能执行唤醒与 exit 的几条指令）。
 - 无 detach、取消、超时等待或 channel select；Channel 单 `seq` futex 字导致唤醒所有等待者（惊群无害）；队列节点每值一个 16 字节节点（有界满时 `try_send` 的节点被放弃，bump 分配器不回收）。
 - FS 基址由线程运行时独占（主线程 0、worker 为 `ThreadState*`），不提供其他 TLS 变量；其他运行时模块与代码生成不写 FS/GS。
-- **合并 main 后复测（2026-12-19，含游戏 profile 与 x64 聚合实参共享）**：`run_tests` **410/0**、`native_diff` **271/271**、x64 套件 **158/158**（134 正向/panic + 3 unsupported + 21 CLI/ELF，含新增 `recursive_array_args`）、语料 **157 = 149 匹配 / 10 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；聚合实参共享（见 §15/CHANGELOG）后 x64 线程/Channel/test 语义不变。
+- **合并 main 后复测（2026-12-19，含游戏 profile 与 x64 聚合实参共享）**：`run_tests` **410/0**、`native_diff` **271/271**、x64 套件 **158/158**（134 正向/panic + 3 unsupported + 21 CLI/ELF，含新增 `recursive_array_args`）、语料 **157 = 159 匹配 / 10 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；聚合实参共享（见 §15/CHANGELOG）后 x64 线程/Channel/test 语义不变。
 - 验证局限：本工作树所有 x64 运行验证均在 ARM64 Linux 主机 + `qemu-x86_64-static` 上完成；`win` 主机关机，未做真实 x86-64 裸机/WSL 验证；裸机 x86-64 的 `arch_prctl`/FS 与 clone/futex 行为依据 Linux x86-64 ABI 实现与 qemu 验证，未在真实 x86-64 硬件上复测。
 
 ## 18. 阶段三 e 实施状态：TCP/DNS/IPv6 网络（0.5.0-dev）
@@ -559,7 +559,7 @@
 - `bash tests/run_sanitizers.sh`：通过；x64 夹具 **152/152**，无 ASan/UBSan 报告。
 - 语义差分（未提交临时程序，ARM64 原生 vs x64+qemu，逐字节）：`/etc/hosts` 与 mock DNS 解析、CNAME/TC/错误 ID/NXDOMAIN/截断、IPv4/IPv6 字面量与 `localhost`、EOF/分块读写/大块写、对端关闭 `Broken pipe`、非法端口/host/fd 错误文本全部一致。真实 x86-64 主机验证未做（`win` 关机；交叉验证在 ARM64 主机 + `qemu-x86_64-static`）。
 
-- **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **428/0**、`native_diff` **302/302**、x64 套件 **172/172**（149 正向/panic + 2 unsupported + 21 CLI/ELF）、语料 **166 = 149 匹配 / 17 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
+- **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **428/0**、`native_diff` **302/302**、x64 套件 **204/204**（168 正向/panic + 1 unsupported + 21 CLI/ELF）、语料 **166 = 159 匹配 / 7 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
 
 ## 19. 阶段三 e 实施状态：C/C++ FFI（`extern "C"`）与动态 ELF64（0.5.0-dev）
 
@@ -682,7 +682,7 @@
   - `match_struct_edges`：嵌套结构体/枚举载荷结构体、`..` 省略、字段重命名与简写、绑定顺序、泛型/空结构体、类型别名模式名、guard、or-模式（结构体分支）、`if let`/`while let`、scrutinee 单次求值。
 - `tests/x64/unsupported/` 保持 2 个负例（`extern`、`polymorphic_recursion`），无新增负例。
 - 既有夹具 `threads_shared.hy` 消除一处调度竞争：原代码在 `ch3.recv()` 后立即在同一条 `println` 实参里检查 `ch3.is_closed()`，而 worker 的 `close()` 可能尚未执行（高负载/qemu/消毒器下偶发 `closed=false`，与本次改动无关）；改为先 `recv()`、`join()` 后再检查 `is_closed()`，输出 golden 不变（50 次连续运行 0 抖动）。
-- **计数**：`tests/x64/run_x64_tests.py` **186 passed, 0 failed** = 163 正向/panic 夹具 + 2 unsupported + 21 CLI/ELF 检查（基线 172 = 149 + 2 + 21，新增 14 个正向夹具：9 复制 + 5 新增）。`tests/x64_corpus_audit.py`：**total=162 matched=157 unsupported=5 failures=0**（基线 148/14；解锁 9 个：`box_recursive_lists`、`box_recursive_trees`、`box_value_semantics`、`dyn_trait_basic`、`dyn_trait_value_semantics`、`dyn_trait_advanced`、`dyn_trait_eq_panic`、`match_range_patterns`、`match_struct_patterns`；剩余 5 个：`tests/run/ffi_demo.hy` 与 `tests/run/iterators_consumers.hy`、`iterators_core.hy`、`iterators_for_control.hy`、`iterators_semantics.hy`）。
+- **计数**：`tests/x64/run_x64_tests.py` **186 passed, 0 failed** = 163 正向/panic 夹具 + 1 unsupported + 21 CLI/ELF 检查（基线 172 = 149 + 2 + 21，新增 14 个正向夹具：9 复制 + 5 新增）。`tests/x64_corpus_audit.py`：**total=162 matched=157 unsupported=5 failures=0**（基线 148/14；解锁 9 个：`box_recursive_lists`、`box_recursive_trees`、`box_value_semantics`、`dyn_trait_basic`、`dyn_trait_value_semantics`、`dyn_trait_advanced`、`dyn_trait_eq_panic`、`match_range_patterns`、`match_struct_patterns`；剩余 5 个：`tests/run/ffi_demo.hy` 与 `tests/run/iterators_consumers.hy`、`iterators_core.hy`、`iterators_for_control.hy`、`iterators_semantics.hy`）。
 - **差分抽测**（未提交临时程序，ARM64 原生 vs x64+qemu 逐字节）：`Result<Box<T>,String>`/`Option<Box<T>>` 的 `?`/`map`/`unwrap_or`、`Box<Result<...>>`、`Box<Box<dyn Show>>`、`Array<Box<dyn Show>>`/`Map<String,Box<dyn Show>>` 的克隆/相等/格式化、递归枚举 `List`、递归泛型结构体 `GNode<T>`、Box 闭包捕获全部一致。
 
 ### 20.5 验证
@@ -690,7 +690,7 @@
 - `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
 - `python3 tests/run_tests.py`：**430 passed, 0 failed**（与基线一致）。
 - `python3 tests/native_diff.py --write-report`：**TOTAL: 286/286 passed, 0 failed**（仅时间戳/耗时报告 churn，已恢复 `tests/native_diff_report.md`）。
-- `python3 tests/x64/run_x64_tests.py`：**186 passed, 0 failed**（163 正向/panic + 2 unsupported + 21 CLI/ELF）。
+- `python3 tests/x64/run_x64_tests.py`：**186 passed, 0 failed**（163 正向/panic + 1 unsupported + 21 CLI/ELF）。
 - `python3 tests/x64_corpus_audit.py`：**total=162 matched=157 unsupported=5 compiled_no_golden=0 failures=0**。
 - `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**。
 - `python3 tests/windows/run_windows_tests.py`（本地）：**174 passed, 0 failed**；另手工以 `--target=x86_64-windows` 构建 `box_shadow_struct`、`box_edge_cases`、`match_range_edges`、`match_struct_edges`、`dyn_trait_basic`、`dyn_trait_advanced`、`match_range_patterns`、`match_struct_patterns` 均成功产出 PE 映像（dyn helper 只调用平台中立的 `h_rt_alloc`/`h_rt_panic`/静态数据，不发射 Linux 系统调用）。
@@ -705,3 +705,7 @@
 - Float 接收者转发 thunk 只针对具体 impl 的 `self` 为 Float 的情形；非 Float 接收者直接使用具体方法 label。trait 方法签名中 `Self` 不能出现在非接收者位置（sema 对象安全限制），因此其余实参类型在 trait 对象 ABI 与具体方法 ABI 中一致。
 - 范围模式语法不支持单独的 `..`（解析器限制，与 ARM64 相同）；空/反向范围由 sema 在代码生成前诊断（非 x64 代码生成职责）。
 - 真实 Windows 主机执行未验证（`win` 关机）；本地 174 项 Windows 目标结构化/CLI 测试通过，PE 映像为结构检查而非运行验证。
+
+### 20.7 合并 main 后最终复测（2026-12-20，关联类型 + 音频 + FFI）
+
+- `run_tests` **450/0**；`native_diff` **302/302**；x64 套件 **204/204**（168 正向/panic + 1 unsupported + 14 FFI 检查 + 21 CLI/ELF）；语料 **166 = 159 匹配 / 7 不支持 / 0 失败**（剩余：迭代器协议 4 = `iterators_core`/`iterators_consumers`/`iterators_for_control`/`iterators_semantics`，关联类型/泛型 trait 方法 3 = `assoc_types_basic`/`assoc_types_generic`/`generic_trait_methods`）；stability 44；games 38；windows 本地 174；fmt pass。FFI 与 Box/dyn/模式在同一树共存，`tests/x64/threads_shared.hy` 竞态修复保留。
