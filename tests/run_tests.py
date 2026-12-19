@@ -1082,6 +1082,19 @@ def test_lsp(res: Results) -> None:
             proc.kill()
 
 
+def test_lsp_extended(res: Results) -> None:
+    import importlib.util
+
+    path = ROOT / "tests" / "lsp" / "run_lsp_tests.py"
+    spec = importlib.util.spec_from_file_location("hydrogen_lsp_runner", path)
+    if spec is None or spec.loader is None:
+        res.check("lsp/ext_runner", False, f"cannot load {path}")
+        return
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.run_lsp_extended_tests(res, str(HYDROGEN), str(ROOT))
+
+
 def main() -> int:
     if not HYDROGEN.exists():
         print(f"compiler not found: {HYDROGEN} (run `make` first)", file=sys.stderr)
@@ -1099,6 +1112,7 @@ def main() -> int:
     test_fmt(res)
     test_http(res)
     test_lsp(res)
+    test_lsp_extended(res)
     return res.summary()
 
 
