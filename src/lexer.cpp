@@ -82,6 +82,7 @@ std::string tokenKindName(TokKind kind) {
         case TokKind::LtLtEq: return "'<<='";
         case TokKind::GtGtEq: return "'>>='";
         case TokKind::Question: return "'?'";
+        case TokKind::Hash: return "'#'";
     }
     return "token";
 }
@@ -365,6 +366,7 @@ std::vector<Token> Lexer::tokenize() {
             case ',': emit(TokKind::Comma, ",", 1); break;
             case ';': emit(TokKind::Semicolon, ";", 1); break;
             case '?': emit(TokKind::Question, "?", 1); break;
+            case '#': emit(TokKind::Hash, "#", 1); break;
             case '~': emit(TokKind::Tilde, "~", 1); break;
             case ':':
                 if (peek(1) == ':') emit(TokKind::ColonColon, "::", 2);

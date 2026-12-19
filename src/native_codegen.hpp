@@ -304,6 +304,19 @@ private:
     void emitBoolArrayFromSlots();
     void emitFrameAddr(int dstReg, int slot);
     void emitPlaceAddr(const ExprPtr& e);
+    // Struct layout helpers (repr-aware): default structs keep 8-byte field
+    // slots; repr(C)/repr(packed)/repr(align(N)) structs use computeStructLayout
+    // offsets with 1-byte Bool fields and 8-byte cells for everything else.
+    void emitLoadBitsAt(int baseReg, long long off, int widthBytes, int dstReg);
+    void emitStoreBitsAt(int baseReg, long long off, int widthBytes, int srcReg);
+    void emitLoadField(int baseReg, const TypePtr& structT, int idx, const TypePtr& fieldT,
+                       int dstReg);
+    void emitStoreField(int baseReg, const TypePtr& structT, int idx, const TypePtr& fieldT,
+                        int srcReg);
+    // Raw pointer dereference helpers: load/store the value of `pointee` at
+    // the address in X0 / addrReg (1 byte for Bool, 8 bytes otherwise).
+    void emitLoadPtrValue(const TypePtr& pointee);
+    void emitStorePtrValue(int addrReg, const TypePtr& pointee, int valReg);
     void emitCloneValue(const TypePtr& t);
     void emitToStrBits(const TypePtr& t);
     void evalToStrBits(const ExprPtr& e);

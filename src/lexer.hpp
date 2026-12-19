@@ -83,6 +83,7 @@ enum class TokKind {
     LtLtEq,
     GtGtEq,
     Question,
+    Hash,
 };
 
 struct Token {

@@ -133,7 +133,6 @@ bool isLineStarterContinuation(TokKind k) {
         case TokKind::Dot:
         case TokKind::Plus:
         case TokKind::Minus:
-        case TokKind::Star:
         case TokKind::Slash:
         case TokKind::Percent:
         case TokKind::EqEq:
@@ -214,6 +213,8 @@ bool isGenericLt(const std::vector<TokKind>& kinds, size_t i) {
             case TokKind::RBracket:
             case TokKind::Arrow:
             case TokKind::KwFn:
+            case TokKind::Star:
+            case TokKind::KwConst:
                 break;
             default:
                 return false;
@@ -230,7 +231,8 @@ struct Layout {
     std::vector<bool> genericClose;
 };
 
-Layout computeLayout(const std::vector<TokKind>& kinds) {
+Layout computeLayout(const std::vector<TokKind>& kinds,
+                     const std::vector<std::string>& texts) {
     size_t n = kinds.size();
     Layout out;
     out.spaceBefore.assign(n, false);
@@ -283,9 +285,37 @@ Layout computeLayout(const std::vector<TokKind>& kinds) {
             case TokKind::LBracket:
                 space = hasPrev && !(prev == TokKind::Ident || prev == TokKind::RParen ||
                                      prev == TokKind::RBracket || prev == TokKind::Question ||
-                                     prevGenericOpen || prevUnary || prevClosureOpenPipe ||
-                                     prevClosureClosePipe);
+                                     prev == TokKind::Hash || prevGenericOpen || prevUnary ||
+                                     prevClosureOpenPipe || prevClosureClosePipe);
                 break;
+            case TokKind::Hash:
+                space = hasPrev && prev != TokKind::LParen && prev != TokKind::LBracket;
+                break;
+            case TokKind::Star: {
+                // `*const T` / `*mut T` (pointer type) is written without a
+                // space after '*'; a leading '*' in expression position is a
+                // raw-pointer dereference (unary); otherwise binary multiply.
+                bool pointerStar =
+                    i + 1 < n &&
+                    (kinds[i + 1] == TokKind::KwConst ||
+                     (kinds[i + 1] == TokKind::Ident && i + 1 < texts.size() &&
+                      texts[i + 1] == "mut"));
+                if (pointerStar) {
+                    unary = true;
+                    space = hasPrev && !(prev == TokKind::LParen || prev == TokKind::LBracket ||
+                                         prev == TokKind::LBrace ||
+                                         prev == TokKind::ColonColon ||
+                                         (prev == TokKind::Lt && i > 0 && out.genericLt[i - 1]));
+                } else if (unaryContext(hasPrev, prev, prevUnary)) {
+                    unary = true;
+                    space = hasPrev && !prevUnary && !prevGenericOpen && !prevClosureOpenPipe &&
+                            !isOpenDelim(prev) && prev != TokKind::ColonColon &&
+                            prev != TokKind::Colon;
+                } else {
+                    space = true;
+                }
+                break;
+            }
             case TokKind::LBrace:
                 if (!hasPrev) space = false;
                 else if (prev == TokKind::LParen || prev == TokKind::LBracket ||
@@ -638,7 +668,11 @@ std::string formatHydrogenSource(const std::string& source, const std::string& f
                 kinds.push_back(items[i].kind);
             }
         }
-        Layout layout = computeLayout(kinds);
+        std::vector<std::string> texts;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (!items[i].isComment) texts.push_back(items[i].text);
+        }
+        Layout layout = computeLayout(kinds, texts);
 
         int indent = brace + (paren > 0 ? 1 : 0);
         bool curStartsCont = false;

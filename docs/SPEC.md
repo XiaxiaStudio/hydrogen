@@ -29,6 +29,8 @@ match struct enum impl trait import const type true false test extern
 && || ! & | ^ ~ << >> += -= *= /= %= &= |= ^= <<= >>= ? _
 ```
 
+- `#` 用于属性语法（`#[repr(C)]` 等，见 §4.3）；`unsafe`、`as`、`mut` 是上下文关键字（只在 `unsafe { ... }`/`unsafe fn`、`expr as Type`、`*mut T` 等特定位置按关键字解析，仍可作为普通标识符使用）。
+
 ### 1.1 语句终止与换行
 
 - 语句可以用 `;` 结束，也可以在行尾/`}` 前省略分号。
@@ -112,6 +114,7 @@ type := '(' [type (',' type)*] ')' '->' type
 | `IterPair<A, B>` | 内建泛型结构体 `{ first: A, second: B }`（`zip`/`Map.iter()` 的元素类型，见 §8.1） |
 | `Indexed<T>` | 内建泛型结构体 `{ index: Int, value: T }`（`enumerate` 的元素类型，见 §8.1） |
 | `(A, B) -> R` / `fn(A, B) -> R` | 函数类型 |
+| `*const T` / `*mut T` | 裸指针（原始地址，8 字节）；`*const T` 只读、`*mut T` 可写；见 §14 |
 | `Base::Assoc` / `<Base as Trait>::Assoc` | 关联类型投影；归一化为匹配 trait impl 的绑定类型（见 §7.2） |
 | `struct` / `enum` | 用户定义类型 |
 | 类型别名 | `type Name = Type`；可用于类型标注、构造、静态方法调用和模式匹配；不支持泛型别名 |
@@ -145,7 +148,7 @@ var w: Float = 1.0
 ### 4.2 函数
 
 ```ebnf
-fn := 'fn' Ident generic_params? '(' params ')' ('->' type)? block
+fn := 'unsafe'? 'fn' Ident generic_params? '(' params ')' ('->' type)? block
 params := [param (',' param)* ','?]
 param := 'var'? Ident ':' type | 'self'
 ```
@@ -154,6 +157,7 @@ param := 'var'? Ident ':' type | 'self'
 - `self` 只能作为方法/ trait 方法的第一个参数。
 - 没有函数重载；顶层函数名必须唯一。
 - `main` 不能有参数，返回 `Unit` 或 `Int`。
+- `unsafe fn` 的函数体是 unsafe 上下文（可做裸指针解引用/指针算术/volatile 访问/调用 unsafe 函数）；在 safe 代码中调用 `unsafe fn`（或 unsafe 方法）是编译错误，见 §14。
 
 ### 4.3 结构体
 
@@ -163,6 +167,7 @@ struct Empty {}
 ```
 
 - 字段必须有类型；不能重复。
+- 结构体声明前可写 `#[repr(C)]`、`#[repr(packed)]`、`#[repr(align(N))]`（可组合 `#[repr(C, align(16))]`）控制内存布局；默认布局保持不变；详见 §14.4。属性只支持结构体/枚举声明（枚举上的 `repr` 会报错）。
 - 结构体字面量必须给出全部字段（顺序任意）：
 
 ```hydrogen
@@ -464,6 +469,10 @@ match value {
 | 一元 `-` | `Int` / `Float` | 同类型 |
 | 一元 `!` | `Bool` | `Bool` |
 | 一元 `~` | `Int` | `Int` |
+| 一元 `*` | `*const T` / `*mut T`（需 unsafe） | `T`（裸指针解引用） |
+| `expr as Type` | `Int` ↔ `*const T`/`*mut T`，指针 ↔ 指针，`Int` ↔ `Int` | `Type`（显式转换；无隐式数值转换） |
+
+- `as` 转换的优先级介于一元运算符与乘除之间（`-x as Int` 是 `(-x) as Int`，`*p as Int` 是 `(*p) as Int`）；`*const T`/`*mut T` 见 §14。`*mut T` 在期望类型为 `*const T` 的位置可隐式转换（地址值复制）。
 
 数值语义：
 
@@ -1002,7 +1011,7 @@ fn main() {
 ## 11. 内存模型
 
 - 所有 H 值具有值语义；赋值、传参、返回不共享可变状态（实现可使用移动/常量引用优化）。
-- 没有引用、指针、`null`；不存在悬垂引用。
+- 没有引用与 `null`；不存在悬垂引用。裸指针（`*const T`/`*mut T`）是显式 unsafe 边界的地址值：复制只复制地址、不深克隆也不改变所指内存的别名关系；其有效性/对齐/别名由调用者保证（编译器不跟踪生命周期，也不做借用检查），详见 §14。
 - 没有 tracing GC；内存由作用域和 C++ RAII 自动释放（原生后端对 `dyn Trait` 对象单元/vtable 与 `Box` 单元使用 bump 分配器，不回收）。
 - 闭包按值捕获，不能修改捕获变量；闭包内部可以有局部可变状态。
 - `Box<T>` 单元由原生后端的 bump 分配器分配且不回收（与线程栈、Channel 节点相同）；Box 在每次复制时深克隆单元与负载，因此没有共享的可变单元，也不存在引用计数/GC 需求。`Box` 不暴露单元地址且写入只来自克隆/移动，无法构造引用环。
@@ -1019,6 +1028,7 @@ fn main() {
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
 - 无后台线程（除非用户 `spawn`）、无 JIT、无 tracing GC；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
+- 系统编程切片（`unsafe` 块/函数、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、volatile 读写）仅在 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 目标在编译前整体拒绝并给出清晰诊断（`x64 backend: unsafe blocks/functions, raw pointers, volatile access, layout queries, and repr attributes are not supported by the x64 backend yet`，Windows 为 `... are not supported by the x86_64-windows target yet`），不生成任何输出。LSP 为 `unsafe`/`as`/`mut`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`is_null`/`add`/`sub`/`offset`/`byte_add`/`byte_sub`/`read`/`write`/`read_volatile`/`write_volatile` 提供 hover 文本。
 - 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。迭代器状态机节点（32–48 字节/个，外加深克隆的子节点/数组与 `IterPair`/`Indexed` 值）同样由 bump 分配器分配且不回收。Channel 支持无界与有界（容量 >0）；同步原语单元（Mutex 32 字节/RwLock 24 字节/Condvar、Once 16 字节）同样由 bump 分配且不回收；当前无 select/取消/任务超时/条件变量定时等待/锁 poisoning；FFI 仅主线程。
 - 未支持/限制：FFI 的上述边界（含 C ABI >8 参数）；TLS；协议/标准库高级能力见第 13 节。H 函数/方法/闭包参数数量本身不受 8 个限制（前 8 个走寄存器，超出经调用者栈传递）。
 - 实现限制（编译器稳定边界）：源码语法嵌套深度上限 256、语义递归深度上限 512、import 嵌套深度上限 256、泛型/helper 实例化总量上限 8192、实例化类型深度上限 32（递归多态递归在编译期报错）；超限给出带位置诊断而非崩溃。超长源码行与超长 token 的诊断消息做有界截断。
@@ -1027,10 +1037,186 @@ fn main() {
 
 ## 13. 未实现/计划中的特性
 
-见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、关联类型与泛型 trait 方法（ARM64 后端；`type Item;`/`type Item: Show;` 关联类型声明、impl `type Item = ...;` 绑定、`Self::Item`/`T::Item`/`<T as Trait>::Item`/嵌套投影、具体基类型归一化与统一、默认方法、方法级泛型参数与推断/单态化、dyn 对象安全诊断、LSP hover/definition 支持；x64 明确不支持诊断）、迭代器协议（ARM64 后端；`Iterator<T>` 内建惰性状态机、`Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()`、`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`/`rev` 适配器、`next`/`collect`/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth` 消费操作、`for x in it` 与快照值语义、`IterPair`/`Indexed` 内建结构体、LSP 方法 hover；x64 明确不支持诊断）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、x86-64 Linux 后端（阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF64、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法全部接入；语料 166/166 金标一致）、同步原语 Mutex/RwLock/Condvar/Once（ARM64；futex/原子原语、guard 句柄、with、Condvar 等待/通知、Once 初始化；x64 明确不支持）与 x86-64 Windows W0（PE64 生成 + Win64 运行时 write/exit/alloc/entry + PE 元数据；共享 JSON 运行时与 Box/dyn/范围/结构体模式代码生成可用；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过；W1–W5 待做）。仍需后续版本：
+见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion/documentSymbol/作用域内局部重命名）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 后端且参与模式矩阵穷尽性检查）、`Box<T>` 递归类型与堆间接（ARM64 后端；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 后端；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、关联类型与泛型 trait 方法（ARM64 后端；`type Item;`/`type Item: Show;` 关联类型声明、impl `type Item = ...;` 绑定、`Self::Item`/`T::Item`/`<T as Trait>::Item`/嵌套投影、具体基类型归一化与统一、默认方法、方法级泛型参数与推断/单态化、dyn 对象安全诊断、LSP hover/definition 支持；x64 明确不支持诊断）、迭代器协议（ARM64 后端；`Iterator<T>` 内建惰性状态机、`Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()`、`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`/`rev` 适配器、`next`/`collect`/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth` 消费操作、`for x in it` 与快照值语义、`IterPair`/`Indexed` 内建结构体、LSP 方法 hover；x64 明确不支持诊断）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、x86-64 Linux 后端（阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF64、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法全部接入；语料 166/166 金标一致）、同步原语 Mutex/RwLock/Condvar/Once（ARM64；futex/原子原语、guard 句柄、with、Condvar 等待/通知、Once 初始化；x64 明确不支持）、系统编程 L0 切片（ARM64：`unsafe` 块/`unsafe fn`、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、解引用/指针算术/空指针/整数↔指针转换、volatile 读写、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`；x64/Windows 明确不支持诊断；见 §14）与 x86-64 Windows W0（PE64 生成 + Win64 运行时 write/exit/alloc/entry + PE 元数据；共享 JSON 运行时与 Box/dyn/范围/结构体模式代码生成可用；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过；W1–W5 待做）。仍需后续版本：
 
-- 类型系统/语言：泛型 trait 参数（`trait T<X>`）、关联类型默认值与 `where`/关联类型等式约束、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、`unsafe` 块、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。
+- 类型系统/语言：泛型 trait 参数（`trait T<X>`）、关联类型默认值与 `where`/关联类型等式约束、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。系统编程 §4.1 后续：原子类型/内存序/屏障、`fence`、调用约定/extern 符号、内联汇编、naked 函数、`no_std` 风格 core、自定义分配器；`unsafe`/裸指针/volatile/布局/`repr` 的 x64 与 Windows 实现（当前仅 ARM64）。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。同步原语后续：锁 poisoning、条件变量定时等待、原子类型/内存序/屏障、锁公平性/写者优先、`RwLock` 升级/降级、`Mutex` 可重入或编译期借用检查（RAII 守卫）、x86-64/Windows 实现；当前无 Drop，守卫需显式 `unlock()` 或 `Mutex.with`。
 - 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
 - 平台：x86-64 Linux 原生后端语言面已完成（166/166 语料匹配）；待真实 x86-64 裸机验证记录（WSL2 已验）；x86-64 Windows 补齐 W1–W5（IO/线程/网络/FFI/test 模式/Winsock/User32+GDI32+WinMM 图形音频，真实 Windows 上 W0 已验）。
 - 自举。
+
+---
+
+## 14. 系统编程：`unsafe`、裸指针、volatile 与内存布局
+
+H 提供"安全默认、显式底层"的系统编程能力（1.0_PLAN §4.1 的第一批 L0 切片；ARM64 原生后端实现，x86-64/Windows 明确不支持）。safe 代码的规则完全不变；所有原始内存访问都必须写在显式 `unsafe` 边界内。本节的 `unsafe` 只覆盖裸指针/volatile/布局；原子类型、内存屏障、内联汇编、naked 函数、调用约定与 `no_std` core 仍属后续工作（见 §13）。
+
+### 14.1 `unsafe` 块与 `unsafe fn`
+
+```hydrogen
+unsafe fn read(p: *const Int) -> Int {
+    *p
+}
+
+fn main() {
+    var x = 1
+    let v = unsafe {
+        let p: *mut Int = addr_of_mut(x)
+        *p = *p + 1
+        read(p)
+    }
+    println("{} {}", x, v)   // 2 2
+}
+```
+
+- `unsafe { ... }` 是块表达式（值/类型规则与普通块相同），块内是 unsafe 上下文；可作为语句或任意表达式（`let v = unsafe { ... }`、`return unsafe { ... }` 等）。
+- `unsafe fn name(...)`（顶层函数、`impl`/trait 方法均可）的函数体是 unsafe 上下文。
+- 以下操作是 unsafe 操作，只允许在 unsafe 上下文（`unsafe` 块、`unsafe fn` 函数体，或其中定义的闭包/块）中出现，否则编译错误：
+  - 裸指针解引用 `*p`（读）与解引用赋值 `*p = v`/`*p += v`（写）；
+  - 裸指针算术 `p.add(n)`/`p.sub(n)`/`p.offset(n)`/`p.byte_add(n)`/`p.byte_sub(n)`；
+  - 裸指针 `p.read()`/`p.write(v)`/`p.read_volatile()`/`p.write_volatile(v)`；
+  - 调用 `unsafe fn` / unsafe 方法（`calling unsafe function 'f' is unsafe and requires an unsafe block or unsafe fn`）。
+- 安全代码中可以：声明/复制/传参/返回/存储裸指针，`addr_of`/`addr_of_mut` 取地址，整数↔指针/指针↔指针转换，`is_null()`，同类型指针的 `==`/`!=`。
+- 诊断消息（稳定前缀）：`dereferencing a raw pointer is unsafe and requires an unsafe block or unsafe fn`、`pointer arithmetic on a raw pointer is unsafe and requires an unsafe block or unsafe fn`、`volatile read through a raw pointer is unsafe and requires an unsafe block or unsafe fn`、`reading through a raw pointer is unsafe ...`、`writing through a raw pointer is unsafe ...`、`calling unsafe function 'f' is unsafe ...`、`calling unsafe method 'm' is unsafe ...`。
+- unsafe 上下文会传播进在 `unsafe` 块/`unsafe fn` 内定义的闭包（闭包体仍可做 unsafe 操作）；`unsafe` 是上下文关键字，`unsafe` 仍可作为标识符。
+
+### 14.2 裸指针类型与操作
+
+**类型**：`*const T`（只读）与 `*mut T`（可写），`T` 可为任意类型（基本类型、`String`、聚合、`Box`、`dyn Trait`、其他指针、泛型参数等）。可用于局部变量、参数/返回值、结构体/枚举字段、`Array`/`Map` 值、`Option`/`Result`、`Box`、闭包捕获、泛型实参与类型别名。
+
+- 指针值是一个 8 字节地址（复制地址，不深克隆所指对象）；`*const T` 与 `*mut T` 是不同的类型，`*mut T` 在期望类型为 `*const T` 的位置可隐式转换（地址值原样复制），反向或跨 `T` 转换需要显式 `as`。
+- `==`/`!=` 仅用于同类型裸指针，按地址比较；不支持 `< <= > >=` 排序、不能作为 `Map` 键、不能用 `str`/`println`/`format` 格式化（`value of type ... cannot be formatted`）。
+
+**取地址**：
+
+```hydrogen
+var x = 1
+let p: *mut Int = addr_of_mut(x)   // 指向 x 的 8 字节存储单元
+let q: *const Int = addr_of(x)     // addr_of_mut 的结果也可隐式转 *const
+let r: *const Int = 0 as *const Int // 空指针（地址 0）
+```
+
+- `addr_of(place)` 返回 `*const T`，`addr_of_mut(place)` 返回 `*mut T`；`place` 必须是变量（`addr_of_mut` 要求可变变量）、结构体字段、数组元素或裸指针解引用（`addr_of(*p)` 返回 `p` 的 `*const` 版本、`addr_of_mut(*p)` 要求 `p: *mut T`）。创建指针本身是安全操作。
+- 不能对字面量/运算结果（`addr_of(1 + 2)` 报 `addr_of requires a place expression ...`）、字符串元素、`Array<Bool>` 元素（位打包无字节地址）或被闭包按值捕获的变量取地址。
+- 指针的"值单元"布局：`Bool` 占 1 字节、`Unit` 占 0 字节、其余类型占 8 字节（`Int`/`Float`/`String`/指针/聚合句柄等）；`*const Bool` 的读写使用 `ldrb`/`strb`，其余使用 8 字节 `ldr`/`str`。H 的局部变量与数组元素仍是 8 字节槽（`Unit` 数组元素槽 8 字节；`Bool` 数组按位打包，元素不可取地址）。
+
+**解引用与写入**：
+
+```hydrogen
+unsafe {
+    let v = *q            // 读 T（对聚合类型按值克隆）
+    *p = 42               // 写 T（要求 *mut T）
+    *p += 1
+    let w = p.read()      // 等价于 *p（显式方法形式）
+    p.write(7)            // 等价于 *p = 7
+}
+```
+
+- `*p` 的类型是 `T`；读聚合类型（结构体/枚举/数组/Map/Box/dyn/迭代器等）返回独立的值语义副本。对 `*p` 赋任意可赋值类型 `T` 的值（借用值按值语义克隆/移动）；`*p = v` 与 `*p += v` 等复合赋值可用（`T` 的复合赋值规则同普通变量）。
+- 通过 `*const T` 写入是编译错误：`cannot assign through a '*const' pointer; use a '*mut' pointer`（`(*p).field = ...` 同）；`p.write(v)`/`p.write_volatile(v)` 也只允许 `*mut T`（`cannot write through a '*const' pointer; use a '*mut' pointer`）。
+- 指针方法（`MethodKind::Builtin`）：
+  - `p.is_null() -> Bool`：地址是否为 0（安全，任意指针）。
+  - `p.add(n) -> *T`、`p.sub(n) -> *T`、`p.offset(n) -> *T`：按 `n * size_of::<T>()` 字节移动（`offset` 接受有符号 `n`；`add`/`sub` 的 `n` 也按二进制补码参与乘法；`T` 为 `Unit` 时 no-op）；需要 unsafe。
+  - `p.byte_add(n)`/`p.byte_sub(n) -> *T`：按 `n` 字节移动；需要 unsafe。
+  - `p.read() -> T`（`*const`/`*mut` 均可）、`p.write(v)`（仅 `*mut`）：非 volatile 读写；需要 unsafe。
+  - `p.read_volatile() -> T`、`p.write_volatile(v)`（仅 `*mut`）：volatile 读写；需要 unsafe。
+  - 其他方法名报 `no method '...' on raw pointer type '...'`；在非指针类型上调用这些方法按普通"无此方法"报错（如 `no method 'add' on type 'Int'`）。
+
+**转换**：
+
+```hydrogen
+let p: *mut Int = addr_of_mut(x)
+let addr: Int = p as Int
+let back: *mut Int = addr as *mut Int
+let bytes: *mut Bool = back as *mut Bool
+let raw: *const Int = p            // 隐式 *mut -> *const
+```
+
+- `expr as Type` 仅支持：`Int` ↔ `*const T`/`*mut T`（`0 as *const T` 得到空指针）、裸指针 ↔ 裸指针（任意 `T`/可变性）、`Int` ↔ `Int`。其他组合报 `cannot cast 'A' to 'B' (supported casts: ...)`。没有隐式数值转换、没有指针↔`Float`/`Bool`/`String` 转换。
+- `p as Int` 得到地址位模式；`(p as Int) as *mut T` 得到同一地址（与 `p == back` 为 `true`）；负整数转指针同样按位保留。
+
+**空指针与未定义行为（契约）**：
+
+- 对空指针解引用/读写、对无效/悬垂/未对齐（除布局允许的 1 字节 `Bool`、packed 字段非对齐访问外）地址解引用、越界指针算术、通过指针读取未初始化内存、同时创建冲突的 `*mut` 别名都是**未定义行为**；编译器不插入运行时空指针/对齐/边界检查（`null` 解引用可能崩溃或读到任意值）。`read`/`write` 不检查地址有效性。
+- 不跟踪生命周期/借用：编译器不阻止悬垂指针、释放后使用或别名冲突；这些属于调用者契约。`addr_of_mut` 只做可变性检查（要求可变变量/可变字段根），不是借用检查。
+- 指针与 `addr_of` 的结果指向真实内存：`repr(C)`/`repr(packed)` 结构体对象按 §14.4 的字节偏移实际分配和访问字段，因此 `addr_of_mut(s.field)` 得到的地址与 `offset_of::<S>("field")` 一致；对结构体局部变量 `addr_of(s)` 得到的是保存结构体句柄的 8 字节槽地址（不是字段区），要访问字段请用 `addr_of(s.field)`。数组元素的 `addr_of(arr[i])` 指向该元素 8 字节槽（`Array<Bool>` 不可取地址）。
+
+### 14.3 volatile 读写
+
+```hydrogen
+var reg = 0
+unsafe {
+    let p: *mut Int = addr_of_mut(reg)
+    p.write_volatile(0x1234)
+    let a = p.read_volatile()
+    p.write_volatile(a + 1)
+}
+```
+
+- `p.read_volatile() -> T` 与 `p.write_volatile(v)` 生成实际的内存访问指令：每个 `read_volatile` 恰好发射一次 `ldr`/`ldrb`，每个 `write_volatile` 恰好发射一次 `str`/`strb`（`Float` 用 8 字节 `ldr/str` 搬位模式；`Bool` 用 1 字节；`Unit` 为空操作；聚合类型 `read_volatile` 返回克隆、`write_volatile` 存储克隆/移动的句柄）。native 后端不做死代码消除/重排/缓存，因此编译器不会删除或合并 volatile 访问。
+- 仅保证"不省略、不重排的可见读写"；**不**附带硬件内存屏障/原子性/缓存属性（MMIO 的 device-memory 属性、DMA 顺序、多核可见性需后续原子/屏障能力，见 §13）。需要与设备寄存器交互时，请让每个 volatile 访问恰好一次。
+- 与普通 `read`/`write`/解引用一样要求 unsafe 上下文；`write_volatile` 只允许 `*mut T`。
+
+### 14.4 内存布局：`repr` 与 `size_of`/`align_of`/`offset_of`
+
+```hydrogen
+#[repr(C)]
+struct Header { kind: Int, flags: Bool, size: Int }
+
+#[repr(packed)]
+struct Packed { flag: Bool, value: Int, tag: Bool }
+
+#[repr(C, align(16))]
+struct Aligned { x: Int }
+
+fn main() {
+    println("{} {} {}", size_of::<Header>(), align_of::<Header>(), offset_of::<Header>("size"))  // 24 8 16
+    println("{} {} {}", size_of::<Packed>(), align_of::<Packed>(), offset_of::<Packed>("value")) // 10 1 1
+    println("{} {}", size_of::<Aligned>(), align_of::<Aligned>())                              // 16 16
+}
+```
+
+**属性语法**：`#[repr(...)]` 写在 `struct`（或 `enum`，但枚举被拒绝）声明前；支持 `C`、`packed`、`align(N)`，逗号分隔可组合 `#[repr(C, align(16))]`。`align(N)` 的 `N` 必须是 1..4096 的正的 2 的幂（否则 `repr(align(N)) requires a positive power-of-two alignment ...`）；`#[repr(C, packed)]` 报 `conflicting representation hints: 'C' and 'packed'`；`#[repr(packed, align(N))]` 同样冲突；`#[repr(packed(N))]` 报 `repr(packed(N)) is not supported; use 'repr(packed)'`；未知 hint 报 `unknown repr hint '...'`；属性只能出现在 `struct`/`enum` 前（`attributes are only supported on struct and enum declarations`）。枚举上的任何 `repr` 报 `repr attributes are only supported on structs (not enums)`。
+
+**布局模型**：查询结果是编译期 `Int` 常量（不生成运行时计算），描述 H 值的逻辑存储布局（同时是 `repr(C)`/`repr(packed)` 结构体的实际运行时内存布局）：
+
+| 类型 | `size_of` | `align_of` | 说明 |
+|---|---|---|---|
+| `Int` / `Float` | 8 | 8 | 值单元 8 字节 |
+| `Bool` | 1 | 1 | 单字节 0/1 |
+| `Unit` | 0 | 1 | 零大小 |
+| `String`/`Array<T>`/`Map<K,V>`/`Box<T>`/`dyn Trait`/`Iterator<T>`/`Channel<T>`/`JoinHandle`/`Json`/同步原语/函数值/任意裸指针 | 8 | 8 | 堆句柄或地址 |
+| 枚举（含 `Option`/`Result`） | 8 | 8 | 枚举值是堆句柄（payload 布局不影响 `size_of`） |
+| 结构体 | 见下 | 见下 | 由 `repr` 决定 |
+
+- **默认布局（无 `repr`）保持不变**：字段 i 位于字节偏移 `i*8`（每个字段一个 8 字节值槽）；`size_of = n*8`、`align_of = 8`（空结构体 `0/1`）。已有程序的行为/内存布局/金标完全不变。
+- **`#[repr(C)]`**：字段按声明顺序做 C 风格布局——`Bool` 字段占 1 字节、对齐 1，`Unit` 字段占 0 字节、对齐 1，其余字段（含嵌套结构体/枚举/字符串/指针等值句柄）占 8 字节、对齐 8；每个字段前按该字段对齐向上取整插入填充；结构体对齐 = 最大字段对齐（至少 1）；结构体大小按该对齐向上取整。例：`{ flag: Bool, value: Int, tag: Bool }` → 偏移 0/8/16，`size 24 align 8`。
+- **`#[repr(packed)]`**：结构体对齐 1，字段不做对齐填充，按各自存储大小（`Bool` 1、`Unit` 0、其余 8）紧挨排列，结构体大小 = 各字段大小之和。例：`{ flag: Bool, value: Int, tag: Bool }` → 偏移 0/1/9，`size 10 align 1`。packed 字段可能非对齐：运行时字段访问使用按字节计算的地址 + 普通 `ldr`/`str`/`ldrb`/`strb`（AArch64 普通内存支持非对齐访问；`Bool` 始终单字节）。
+- **`#[repr(align(N))]`**：把结构体对齐提升为 `max(布局对齐, N)`，并据此向上取整结构体大小（可与 `C` 组合；不能与 `packed` 组合）。无 `C`/`packed` 时字段槽位不变，只提升对齐/大小。
+- **泛型结构体**：布局查询按具体实参实例化后计算（如 `size_of::<Pair<Bool>>()` 走 `repr(C)` 的 `Bool` 规则得 2；`size_of::<Slot<Int>>()` 默认布局得 16）。布局查询要求类型在编译期完全具体：含未实例化类型参数/类型变量/关联类型投影/`Never` 时报 `cannot compute size_of of type 'T' at compile time (type must be concrete and sized)`（`align_of` 类似；`offset_of` 同样拒绝并报 `cannot compute offset_of ...`）。
+- **运行时一致性**：`repr(C)`/`repr(packed)` 结构体对象按其布局大小分配、字段按布局偏移/宽度读写（`Bool` 1 字节，其余 8 字节），因此 `addr_of_mut(s.field)` 得到的地址与 `offset_of::<S>("field")` 完全一致；`offset_of` 对默认布局返回 `i*8`。`clone`/`==`/`str`/模式匹配/字段读写全部走同一布局。`size_of::<Struct>()` 是结构体对象布局大小（不是保存其句柄的 8 字节槽）；`*mut Struct` 解引用读取的是 8 字节句柄值单元，指针算术按 `size_of::<Struct>()` 缩放（对结构体对象指针通常直接使用 `addr_of_mut(s.field)`、`byte_add(offset_of::<S>(...))` 或字段指针）。
+
+**布局查询内建**：
+
+```hydrogen
+size_of::<T>()              // T 的字节大小；T 为具体类型
+align_of::<T>()             // T 的对齐；T 为具体类型
+offset_of::<T>("field")     // 结构体 T 的字段 field 的字节偏移；字段名必须是字符串字面量
+```
+
+- 语法使用 turbofish `::<T>()`（目前显式类型实参只允许这三个内建；用于用户函数报 `explicit type arguments are only supported for size_of, align_of, and offset_of (got 'f')`）。类型实参可含泛型实参、指针、嵌套结构体（如 `offset_of::<Pair<Int>>("right")`、`size_of::<*const Int>()`）。
+- `offset_of` 要求 `T` 是结构体（否则 `offset_of requires a struct type, found 'Int'`）、参数是字符串字面量（否则 `offset_of requires a field name string literal`）、字段存在（`struct 'Point' has no field 'z'`）。
+- 三个内建结果都是编译期常量（可用于 `const` 初始化、数组长度表达式等普通 `Int` 表达式位置），不是函数值。
+- 未支持：`repr` 于枚举、`repr(packed(N))`、位域/位操作内建、自定义对齐字段（`align` 只作用于整个结构体）、`offset_of` 嵌套路径（如 `"a.b"`）、布局查询的运行时类型参数。结构体/枚举字段布局在泛型替换后确定；`size_of::<dyn Trait>()` 返回 8（句柄），不查询具体负载。
+
+### 14.5 限制与后端说明（ARM64）
+
+- 仅在 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 目标在生成代码前整体拒绝：`x64 backend: unsafe blocks/functions, raw pointers, volatile access, layout queries, and repr attributes are not supported by the x64 backend yet`（Windows 目标为 `... not supported by the x86_64-windows target yet`），不产生可执行文件。`x64 backend: ...` 诊断仍被 x64 语料审计计为 unsupported。新增的 run 夹具因此使 x64 语料 `unsupported` 数量增加。
+- 不跟踪生命周期/别名/有效性；无运行时空指针/对齐/边界检查（§14.2 契约；`addr_of` 之后的 `read`/`write` 不做检查）。
+- 无 `Drop`/RAII、无引用借用检查、无 `&T`/`&mut T`；`unsafe` 上下文传播进闭包（不是逐闭包的独立检查）。
+- 无原子类型/内存序/屏障（`fence`）、内联汇编、naked 函数、调用约定属性、`no_std` core；volatile 只保证访问不被优化掉，不提供硬件屏障。
+- `addr_of`/`addr_of_mut` 不支持对 `Array<Bool>` 元素、字符串元素、常量/函数、被闭包按值捕获的变量取地址；`Array<Bool>` 的位打包表示没有字节地址。
+- 裸指针不能格式化、不能排序、不能作 `Map` 键；没有指针→`Float`/`Bool` 转换；没有 `null_ptr::<T>()` 内建（用 `0 as *const T`）。
+- 为支持取地址，包含 `addr_of`/`addr_of_mut` 调用的函数关闭标量局部变量的寄存器提升（性能影响仅限这类函数）。
+- `repr` 属性只作用于结构体；枚举布局固定为 8 字节堆句柄。
+- LSP hover 支持 `unsafe`/`as`/`mut`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`is_null`/`add`/`sub`/`offset`/`byte_add`/`byte_sub`/`read`/`write`/`read_volatile`/`write_volatile`（`read`/`write` 同时保留 RwLock 方法说明）；格式化器支持 `#[repr(...)]`、`*const`/`*mut`、`*p` 解引用、`as` 转换与 turbofish，且幂等。

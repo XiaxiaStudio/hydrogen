@@ -315,6 +315,15 @@ struct X64Codegen::Impl {
                 // Trait objects are opaque 8-byte handles ([vtable, payload]);
                 // the concrete payload type is validated at each coercion.
                 return;
+            case TypeKind::Pointer:
+                // Raw pointers are part of the ARM64 systems-programming slice
+                // (unsafe/volatile/layout); the x64/x86_64-windows backends do
+                // not implement them yet.
+                unsupported(loc, what + ": type '" + typeToString(t) +
+                                     "' is not supported by the " +
+                                     (target_ == X64Target::Windows ? "x86_64-windows target"
+                                                                    : "x64 backend") +
+                                     " yet");
             case TypeKind::Map: {
                 // Map keys are restricted by sema to Int/Float/Bool/String;
                 // values may be any value type (including nested maps).
@@ -1240,6 +1249,13 @@ struct X64Codegen::Impl {
                 a_.movqToXmm(XMM0, R11);
                 return;
             }
+            case Expr::Kind::Cast:
+                unsupported(e->loc,
+                            "raw pointer / unsafe casts are not supported by the " +
+                                std::string(target_ == X64Target::Windows
+                                                ? "x86_64-windows target"
+                                                : "x64 backend") +
+                                " yet");
             case Expr::Kind::BoolLit:
                 a_.movImm(RAX, e->bool_value ? 1 : 0);
                 return;
@@ -8944,9 +8960,140 @@ struct X64Codegen::Impl {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Systems-programming slice (unsafe blocks/functions, raw pointers,
+    // volatile accesses, layout queries, repr attributes) is ARM64-only for
+    // now. Scan the resolved program up front and reject it with one clear
+    // diagnostic before any code emission. Kept self-contained so it can be
+    // dropped once the x64 backend implements these constructs.
+    // ------------------------------------------------------------------
+    bool typeMentionsSystems(const TypePtr& tIn, int depth = 0) const {
+        if (depth > 128) return false;
+        TypePtr t = pruneType(tIn);
+        if (!t) return false;
+        if (t->kind == TypeKind::Pointer) return true;
+        for (auto& a : t->args) {
+            if (typeMentionsSystems(a, depth + 1)) return true;
+        }
+        if (t->kind == TypeKind::Function && typeMentionsSystems(t->ret, depth + 1)) {
+            return true;
+        }
+        return false;
+    }
+
+    bool exprMentionsSystems(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 256) return false;
+        if (e->kind == Expr::Kind::Cast || e->is_unsafe) return true;
+        if (!e->call_type_args.empty()) return true;
+        if (e->type && typeMentionsSystems(e->type)) return true;
+        if (e->kind == Expr::Kind::Call && e->a && e->a->kind == Expr::Kind::Ident) {
+            const std::string& n = e->a->str_value;
+            if (n == "addr_of" || n == "addr_of_mut" || n == "size_of" ||
+                n == "align_of" || n == "offset_of") {
+                return true;
+            }
+        }
+        if (exprMentionsSystems(e->a, depth + 1) || exprMentionsSystems(e->b, depth + 1) ||
+            exprMentionsSystems(e->c, depth + 1)) {
+            return true;
+        }
+        for (auto& a : e->args) {
+            if (exprMentionsSystems(a, depth + 1)) return true;
+        }
+        for (auto& kv : e->pairs) {
+            if (exprMentionsSystems(kv.first, depth + 1) ||
+                exprMentionsSystems(kv.second, depth + 1)) {
+                return true;
+            }
+        }
+        for (auto& f : e->fields) {
+            if (exprMentionsSystems(f.second, depth + 1)) return true;
+        }
+        for (auto& arm : e->arms) {
+            if (exprMentionsSystems(arm.guard, depth + 1) ||
+                exprMentionsSystems(arm.body, depth + 1)) {
+                return true;
+            }
+        }
+        if (blockMentionsSystems(e->block, depth + 1)) return true;
+        return exprMentionsSystems(e->lambda_body, depth + 1);
+    }
+
+    bool blockMentionsSystems(const BlockPtr& b, int depth = 0) const {
+        if (!b || depth > 256) return false;
+        for (auto& s : b->stmts) {
+            if (!s) continue;
+            if (s->resolved_type && typeMentionsSystems(s->resolved_type)) return true;
+            if (s->iter_type && typeMentionsSystems(s->iter_type)) return true;
+            if (exprMentionsSystems(s->expr, depth + 1) ||
+                exprMentionsSystems(s->target, depth + 1) ||
+                exprMentionsSystems(s->value, depth + 1) ||
+                exprMentionsSystems(s->iter_expr, depth + 1)) {
+                return true;
+            }
+            if (blockMentionsSystems(s->block, depth + 1)) return true;
+        }
+        return exprMentionsSystems(b->tail, depth + 1);
+    }
+
+    void rejectSystemsConstructs() const {
+        const std::string target = target_ == X64Target::Windows ? "x86_64-windows target"
+                                                                 : "x64 backend";
+        const std::string msg =
+            "unsafe blocks/functions, raw pointers, volatile access, layout queries, "
+            "and repr attributes are not supported by the " + target + " yet";
+        auto checkFn = [&](FnDecl* fp) {
+            if (!fp) return;
+            if (fp->is_unsafe) unsupported(fp->loc, msg);
+            for (auto& pt : fp->resolved_params) {
+                if (typeMentionsSystems(pt)) unsupported(fp->loc, msg);
+            }
+            if (typeMentionsSystems(fp->resolved_ret)) unsupported(fp->loc, msg);
+            if (blockMentionsSystems(fp->body)) unsupported(fp->loc, msg);
+        };
+        for (auto& sp : prog_.structs) {
+            if (sp->reprC || sp->reprPacked || sp->reprAlign > 0) {
+                unsupported(sp->loc, msg);
+            }
+            for (auto& ft : sp->resolved_field_types) {
+                if (typeMentionsSystems(ft)) unsupported(sp->loc, msg);
+            }
+        }
+        for (auto& ep : prog_.enums) {
+            if (ep->reprC || ep->reprPacked || ep->reprAlign > 0) {
+                unsupported(ep->loc, msg);
+            }
+            for (auto& v : ep->variants) {
+                for (auto& pt : v.resolved_types) {
+                    if (typeMentionsSystems(pt)) unsupported(ep->loc, msg);
+                }
+            }
+        }
+        for (auto& tp : prog_.traits) {
+            for (auto& mp : tp->methods) checkFn(mp.get());
+        }
+        for (auto& ip : prog_.impls) {
+            for (auto& mp : ip->methods) checkFn(mp.get());
+        }
+        for (auto& cp : prog_.consts) {
+            if (typeMentionsSystems(cp->resolved_type) ||
+                exprMentionsSystems(cp->value)) {
+                unsupported(cp->loc, msg);
+            }
+        }
+        for (auto& ap : prog_.aliases) {
+            if (typeMentionsSystems(ap->resolved_type)) unsupported(ap->loc, msg);
+        }
+        for (auto& tp : prog_.tests) {
+            if (blockMentionsSystems(tp->body)) unsupported(tp->loc, msg);
+        }
+        for (FnDecl* fn : sem_.top_functions) checkFn(fn);
+    }
+
     std::vector<uint8_t> run(bool testMode, X64Target target) {
         target_ = target;
         const bool windows = target_ == X64Target::Windows;
+        rejectSystemsConstructs();
         if (testMode && windows) {
             unsupported(SourceLoc{}, "test mode is not supported by the x86_64-windows target yet");
         }

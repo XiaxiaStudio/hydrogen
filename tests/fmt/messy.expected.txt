@@ -141,3 +141,27 @@ fn sync_demo() {
     if r3.is_some() { r3.unwrap().unlock() }
     println("{}", a + b.len() + m.with(|x| x))
 }
+#[repr(C)]
+struct SysHeader { kind: Int, flags: Bool, size: Int }
+#[repr(packed)]
+struct SysPacked { a: Bool, b: Int }
+struct SysNode { value: Int, next: *const SysNode }
+unsafe fn sys_read(p: *const Int) -> Int {*p }
+unsafe fn sys_write(p: *mut Int, v: Int) {*p = v }
+fn systems_demo(x: Int) -> Int {
+    var local = x
+    let p: *mut Int = addr_of_mut(local)
+    unsafe {
+        *p = *p + 1
+        sys_write(p, sys_read(p) + 2)
+    }
+    let n = p as Int
+    let back = n as *mut Int
+    let zero: *const Int = 0 as *const Int
+    let h = SysHeader { kind: 1, flags: true, size: 0 }
+    let pk = SysPacked { a: true, b: 7 }
+    let node = SysNode { value: local, next: zero as *const SysNode }
+    let total = size_of::<SysHeader>() + align_of::<SysHeader>() + offset_of::<SysHeader>("size") + size_of::<SysPacked>() + offset_of::<SysPacked>("b") + size_of::<*const Int>()
+    let same = back == p
+    if same && !zero.is_null() { total + local } else { total }
+}

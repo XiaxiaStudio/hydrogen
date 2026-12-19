@@ -50,6 +50,14 @@ private:
     std::vector<Param> parseParams();
 
     // Items
+    struct ReprAttrs {
+        bool any = false;
+        bool c = false;
+        bool packed = false;
+        int align = 0;
+        SourceLoc loc;
+    };
+    ReprAttrs parseAttributes();
     void parseItem(Program& prog);
     ImportDeclPtr parseImport();
     FnDeclPtr parseFnDecl(bool require_body);
@@ -88,6 +96,7 @@ private:
     ExprPtr parseShift();
     ExprPtr parseAdd();
     ExprPtr parseMul();
+    ExprPtr parseCast();
     ExprPtr parseUnary();
     ExprPtr parsePostfix();
     ExprPtr parsePrimary();
