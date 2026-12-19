@@ -560,3 +560,85 @@
 - 语义差分（未提交临时程序，ARM64 原生 vs x64+qemu，逐字节）：`/etc/hosts` 与 mock DNS 解析、CNAME/TC/错误 ID/NXDOMAIN/截断、IPv4/IPv6 字面量与 `localhost`、EOF/分块读写/大块写、对端关闭 `Broken pipe`、非法端口/host/fd 错误文本全部一致。真实 x86-64 主机验证未做（`win` 关机；交叉验证在 ARM64 主机 + `qemu-x86_64-static`）。
 
 - **合并 main 后复测（2026-12-19，线程/Channel/TLS/test、游戏 profile、聚合实参共享与迭代器协议）**：`run_tests` **428/0**、`native_diff` **302/302**、x64 套件 **172/172**（149 正向/panic + 2 unsupported + 21 CLI/ELF）、语料 **166 = 149 匹配 / 17 不支持 / 0 失败**、stability 44、games 38、windows 本地 174、fmt pass；Windows 目标仍以 W3 明确诊断拒绝 `tcp_*` 且不发射 Linux 网络辅助代码。
+
+## 19. 阶段三 e 实施状态：C/C++ FFI（`extern "C"`）与动态 ELF64（0.5.0-dev）
+
+> 本节记录阶段三 e 的 FFI 增量。改动集中在 `src/x64.hpp` / `src/x64.cpp`（动态 ELF64 构建器、PLT/GOT、`jmpIndirect` 编码）、`src/x64_codegen.hpp` / `src/x64_codegen.cpp`（`extern "C"` 调用求值、System V x86-64 参数/返回 ABI、FFI 运行时 helper、signature/DSO 校验接线）、`src/main.cpp`（把 `--include`/`--link`/`--ffi-abi`/搜索路径透传给 `X64Codegen`；ARM64 逻辑等价前移）、`src/native_ffi.cpp`（仅 `standardLibraryDirs()` 追加 `/usr/lib/x86_64-linux-gnu`、`/lib/x86_64-linux-gnu`，AArch64 路径保持在前）、`tests/x64/**`、`tests/x64/run_x64_tests.py`、`tests/x64_corpus_audit.py` 与本文件。`src/x64_runtime.*`、`src/x64_win.cpp`、`src/pe64.*` 未改动；ARM64 后端（`src/native_*` 其余文件）语义/输出不变。§14/§15/§17 中“FFI/`extern "C"` 不支持”的限制由本节解除；剩余限制见 §19.6。
+
+### 19.1 动态 ELF64 构建器（`src/x64.*`）
+
+- **触发条件**：程序中存在至少一个 `extern "C"` 声明时进入 FFI 模式（与 ARM64 一致），由 `Asm::buildDynamicElf("h_ffi_entry", opts)` 输出动态链接的非 PIE `ET_EXEC`；没有 `extern` 的程序继续走 `buildElf("_start")` 的两段式静态 ELF，不发射任何 FFI helper/全局/动态表。改动前后无 extern 的 `tests/x64/hello.hy` 产物 SHA-256 逐字节相同；`buildElf` 只把 fixup 回填循环抽成共享的 `patchFixups(codeBase, dataBase)`（语义不变）。
+- **镜像布局**（`loadBase=0x400000`、`pageAlign=0x1000` 与静态路径一致）：ELF64 头 + 6 个程序头（`PT_PHDR`、`PT_INTERP`、`PT_LOAD R|X`、`PT_LOAD R|W`、`PT_DYNAMIC`、`PT_GNU_STACK`），代码紧接程序头之后（`codeFileOff=0x190`，`codeBase=0x400190`），RW 段按 4 KB 页对齐；无 section 头。
+- **PT_INTERP**：`/lib64/ld-linux-x86-64.so.2`（x86-64 glibc 标准解释器路径），字符串放在 RW 段并由 `PT_INTERP` 指向。
+- **PT_DYNAMIC**（顺序与 ARM64 构建器一致，按 x86-64 语义适配）：`DT_NEEDED`（每个解析后的库；默认追加 `libc.so.6`、`libm.so.6`）、`DT_RUNPATH`（有定位到的用户库时，冒号连接的绝对目录）、SysV `DT_HASH`、`DT_STRTAB`/`DT_SYMTAB`/`DT_STRSZ`/`DT_SYMENT=24`、`DT_PLTGOT`、`DT_PLTRELSZ`/`DT_PLTREL=DT_RELA(7)`/`DT_JMPREL`（有导入时）、`DT_FLAGS=DF_BIND_NOW`、`DT_FLAGS_1=DF_1_NOW`、`DT_BIND_NOW`、`DT_NULL`。
+- **GOT / `.rela.plt` / PLT**：GOT 放在 RW 段（程序自身数据之后）：3 个保留槽（`DT_PLTGOT` 指向其首址）+ 每导入符号一个 8 字节槽。`.rela.plt` 每项 24 字节：`r_offset = GOT 槽虚址`、`r_info = (symidx << 32) | R_X86_64_JUMP_SLOT(7)`（`symidx = i+1`，`.dynsym[0]` 为 null 项，其余 `STB_GLOBAL|STT_FUNC`/`SHN_UNDEF`）、`r_addend = 0`。因启用 eager 绑定（`DF_BIND_NOW`/`DF_1_NOW`/`DT_BIND_NOW`），`ld.so` 在入口前把所有 GOT 槽写成解析后的绝对地址，无需 lazy resolver 桩、也不依赖 `GOT[1]/GOT[2]`。PLT 桩为 16 字节槽：`jmp qword ptr [rip + got_slot]`（`FF 25 rel32`）+ NOP 填充，标签 `h_plt_<symbol>`（由共享 `ffiPltLabel` 生成），调用点 `call h_plt_<symbol>`；`src/x64.*` 为此新增 `Asm::jmpIndirect(Mem)`（`FF /4`）与 `Asm::buildDynamicElf`，`Rip32` fixup 同时支持代码/数据标签。
+- **DSO 解析与校验复用共享代码**：`parseFfiHeaders`、`checkFfiSignature`、`parseFfiAbiOverrides`、`resolveFfiLibraries`、`validateFfiSymbols`（`src/native_ffi.cpp`）。`--link` 标准映射（`c`/`m`/`stdc++`/`gcc_s`/`pthread`/`dl`/`rt` 与 `-l<name>`）及用户 `.so`/路径定位、SONAME→`DT_NEEDED`、库目录→`DT_RUNPATH`、`.dynsym` 符号校验与错误文本与 ARM64 相同；缺失符号为 `CompileError`：`extern "C" function '<name>' is not defined by the linked libraries (searched: ...)`（带 H 源位置，exit 1 且不写二进制）。为让 x86-64 主机（以及本 ARM64 主机上的交叉校验）都能定位 libc/libm，`standardLibraryDirs()` 同时搜索 AArch64 与 x86-64 multiarch 目录；校验只看符号名/SONAME，与库的目标架构无关。
+- **Windows 目标**：`--target=x86_64-windows` 仍以既有诊断 `extern "C" functions / FFI are not supported by the x86_64-windows target yet` 拒绝（exit 1、无 `.exe`、不生成 PE 动态导入），PE64 路径与 `tests/windows` 保持原样。
+
+### 19.2 System V x86-64 ABI 与代码生成（`src/x64_codegen.cpp`）
+
+- **参数分类**（与 ARM64 的两类独立计数一致）：非 Float（`Int`/`Bool`/`String`/指针）依次进 `RDI, RSI, RDX, RCX, R8, R9`，第 7 个起进栈；`Float`（C `double`）依次进 `XMM0..XMM7`，第 9 个起进栈。栈参数按声明顺序写入 8 字节槽（`[RSP+0]` 为第一个栈参数），整个栈参数区向上取整到 16 字节，保证 `call` 前 `RSP % 16 == 0`；`call` 压入返回地址后被调方在 `[rsp+8]` 看到第一个栈参数。**x64 支持任意多个整数/Float 参数**（ARM64 目前仍拒绝 >8；x64 是 X11 等后续能力的基础）。
+- **求值与暂存**：参数从左到右求值，先存入 8 字节帧槽：`String` 调 `h_rt_str_to_cstr` 得到 NUL 结尾副本；`Float` 保留位模式；`Unit`/`Never` 置 0。随后把栈参数拷到调用栈参数区，`h_rt_ffi_enter` 切换 FS，再装载寄存器参数并 `call` PLT 桩，`h_rt_ffi_leave` 恢复 FS，最后回收栈参数区。
+- **返回处理**（与 ARM64 逐条对齐）：
+  - `Int`：`s32` → `movsxd rax, eax` 符号扩展；`u32`/`bool` → `mov eax, eax` 零扩展；`s64`/`u64`/`raw` → 原样 64 位。
+  - `Bool`：`bool`/`int`/`raw` 结果按低 32 位判零（`mov eax,eax; test rax,rax; setne al; movzx rax,al`）；`s64`/`u64` 按完整 64 位判零（`cAbiIsWideInt`）。自定义 DSO 夹具验证了返回 2 → `true`、高 32 位为 1 而低 32 位为 0（`0x100000000`）→ `false`。
+  - `Float`：C `double` 在 `XMM0`，与 H 表示一致，原样保留位模式。
+  - `String`：C `char*` 为 NULL → 空 H 字符串（静态 `""` 的 `label+8`），否则 `RDI=rax; call h_rt_cstr_to_str` 复制 NUL 前字节为 H String（`h_rt_cstr_to_str` 复用 `src/x64_runtime.cpp` 既有实现）。
+  - `Unit`：忽略 C 返回值，`rax=0`。
+- **C ABI 元数据优先级**：`--ffi-abi name=kind` > `hydrogen.toml [ffi.abi]` > `--include` 头文件可映射原型 > 内置表（`strlen` u64、`atoi/abs` s32、`sin/cos` f64 等）> H 声明默认（`Int`→raw、`Float`→f64、`Bool`→bool 归一化、`String`→cstr、`Unit`→void）。全部复用共享代码，冲突/不兼容诊断文本与 ARM64 相同（如 `has C ABI return metadata that conflicts with its Hydrogen return type (use --ffi-abi name=kind to override)`）；头文件原型不兼容抛 `CompileError`（含 C 规范化签名与头文件位置，无 `x64 backend:` 前缀，与 ARM64 相同）；`--include` 缺失报 `x64 backend: extern function '<name>' requires at least one header (...)`；`-l` 找不到库/静态库报 `x64 backend: native FFI: ...`（内层文本与 ARM64 相同）。
+- **未调用/未导入**：只有实际被调用的 extern 才登记 PLT 导入并参与符号校验（与 ARM64 一致）；`extern` 用作函数值仍清晰拒绝（`extern "C" function '...' as a value is not supported by the x64 backend yet`）。
+
+### 19.3 FFI 运行时 helper 与 FS/TLS 桥（`emitFfiRuntime`，仅 FFI 模式发射）
+
+- `h_rt_str_to_cstr(RDI=H String) -> RAX=char*`：H 字符串长度在 `[ptr-8]`、不保证 NUL 结尾（concat/slice 只分配 `len+8`），分配 `len+1` 字节 bump 内存、逐字节复制并补 NUL；空 H 指针按空串处理；副本归 H 堆所有（C 不得 `free`）。
+- FS 基址桥（与 ARM64 的 `TPIDR_EL0` 方案对应）：H 线程运行时用 FS 基址区分主线程（0）与 worker（`ThreadState*`），而 `emitX64Start` 的 `_start` 会 `arch_prctl(ARCH_SET_FS, 0)`。动态 ELF 入口改为 `h_ffi_entry`：先 `arch_prctl(ARCH_GET_FS)` 把 `ld.so` 安装的 glibc TCB 存入全局 `h_ffi_tcb`，再跳 `_start`；每次 C 调用前 `h_rt_ffi_enter` 把当前 FS（主线程为 0）存入 `h_ffi_prev_state` 并 `ARCH_SET_FS` 切到 TCB，调用后 `h_rt_ffi_leave` 恢复并保留 `RAX`/`XMM0` 返回值。这样 `getenv`/`strerror` 等依赖 glibc TLS/`errno` 的函数可用，同时 H 的 `h_rt_panic`/线程状态判定不受影响（`tests/x64/ffi_string.hy` 与 `ffi_dso.hy` 验证）。
+- 全局 `h_ffi_tcb`、`h_ffi_prev_state` 与上述 helper 只在 FFI 模式发射，静态产物不变。
+
+### 19.4 测试与夹具（`tests/x64/**`、`run_x64_tests.py`、`x64_corpus_audit.py`）
+
+- `tests/x64/unsupported/extern.{hy,err}` 转为正向夹具 `tests/x64/extern.hy`（`.flags: --include stdlib.h`，`.out: 3`）；`tests/x64/unsupported/` 仅剩 `polymorphic_recursion`。
+- 系统 libc/libm 正向夹具（`tests/x64/*.hy` + `.flags`，由 `test_positive` 自动构建/检查/运行）：
+  - `extern.hy`：`abs(-3)`（头文件 `int abs(int)` → s32）。
+  - `ffi_libc.hy`：`strlen`（String 参数/`size_t` u64）、`atoi`/`abs`（s32）、`labs`（s64）、`strcmp`/`strncmp`（String 多参数 + s32）、H 运行时拼接产生的非 NUL 字符串与 UTF-8 字符串的 `char*` 转换。
+  - `ffi_float.hy`：`sin`/`cos`/`sqrt`/`pow`/`fabs`/`floor`/`ceil`（内置表 f64）与 `fma`/`ldexp`（未登记符号按默认 double；`ldexp` 混合 Float+Int 寄存器分类）。
+  - `ffi_string.hy`（+`.env` 设 `HFFI_PROBE_VAR=hello world`）：`strerror` 返回 C 字符串、`getenv` 命中与 NULL（→空串）、拼接字符串长度。
+  - `ffi_abi_override.hy`：`--include stdlib.h --ffi-abi atoi=u32` 覆盖头文件/内置表 → `atoi_u32=4294967256`。
+- 自定义 DSO 夹具目录 `tests/x64/ffi/`：
+  - `ffi_dso.s`：手写 x86-64 System V 汇编（无 libc、无重定位；整数函数用 32 位运算以复现 C `int` 返回高 32 位清零），经交叉 `as`/`ld` 一次性构建为已提交的 `libhffi_dso.so`（带 `DT_SONAME=libhffi_dso.so`）与 `libhffi_dso_nosoname.so`（无 SONAME）；测试期不需要 C 编译器、链接器或网络。`ffi_dso.h` 给出全部 C 原型（并声明未实现的 `hf_declared_only`）。
+  - `ffi_dso.hy`：`--include ffi_dso.h --link libhffi_dso.so`，覆盖头文件 ABI 推断（int→s32、unsigned int→u32、long long→s64、size_t→u64、double→f64、bool→bool、`const char*`→cstr、void→void）、负数、`utf8`/拼接 String 参数、C 字符串返回与 NULL、Bool 归一化（含低 32 位规则）、`Unit`、混合整数/浮点寄存器、6 个整数参数、10 个整数参数（4 个栈参数）、9 个 double 参数（1 个栈参数）、7 整数 + 9 double 的混合栈参数顺序（`[rsp+8]`/`[rsp+16]`）。
+  - `ffi_override.hy`：头文件声明 `int hf_neg(int)` + `--ffi-abi hf_neg=u32`（CLI 覆盖头文件 → `4294967289`），`hf_add` 仍用头文件 s32（`-17`）。
+  - `ffi_missing.hy` + `.err`：调用头文件声明但 DSO 未定义的 `hf_declared_only` → `extern "C" function 'hf_declared_only' is not defined by the linked libraries (searched: libhffi_dso.so (...), libc.so.6, libm.so.6)`，exit 1 且无二进制。
+  - `ffi_bad_sig.hy` + `.err`：H `Int` 参数对 C `double` → `parameter 1 has Hydrogen type 'Int', which is not compatible with C type 'double' in header prototype 'double hf_scale(double, double)'`（`CompileError`）。
+  - `.flags` 中的 `{FFI_DIR}` 由 `tests/x64/run_x64_tests.py` 替换为绝对夹具目录。
+- `tests/x64/run_x64_tests.py`：
+  - `test_positive` 支持 `.flags`，按源码是否含 `extern "C"` 选择 `check_x64_elf`（静态）或新的 `check_dynamic_x64_elf`；动态夹具在 qemu 下运行时把 `QEMU_LD_PREFIX` 指向检测到的 x86-64 sysroot（`$X64_SYSROOT` 或 `/tmp/x64tools/x86root`；x86-64 主机直接运行系统 ld.so/libc）。
+  - `parse_dynamic_x64_elf` 独立解析并校验：`ET_EXEC`/`EM_X86_64`、恰好 2 个 `PT_LOAD`（R|X + R|W）与页对齐同余、入口在 R|X 内、6 个程序头、`PT_PHDR`、`PT_INTERP == /lib64/ld-linux-x86-64.so.2`、`PT_DYNAMIC`（R|W）、`PT_GNU_STACK`（R|W）、`DT_HASH`、`DT_STRTAB`/`DT_STRSZ`/`DT_SYMTAB`/`DT_SYMENT=24`、`DT_NEEDED` 含 `libc.so.6`/`libm.so.6`、eager 绑定（`DF_BIND_NOW`/`DF_1_NOW`/`DT_BIND_NOW`）、`DT_PLTREL=7`、`DT_PLTGOT` 位于 RW 段、每个 `.rela.plt` 项为 `R_X86_64_JUMP_SLOT`、`r_addend=0`、GOT 槽 8 字节对齐且在 RW 段且不与 3 个保留槽重叠、符号项为 `STB_GLOBAL|STT_FUNC`/`SHN_UNDEF` 且名字非空。
+  - `test_ffi`：运行 `tests/x64/ffi/*.hy`（`.out` 正向 / `.err` 负向），外加检查：`ffi/dso-elf-metadata`（`DT_NEEDED == [libhffi_dso.so, libc.so.6, libm.so.6]`、`DT_RUNPATH == <fixture dir>`、17 个导入符号齐全）、`ffi/raw-default-abi`（无原型/无覆盖时 `hf_neg(7)=4294967289`、`hf_add(-20,3)=4294967279`）、`ffi/ffi-abi-s32-override`（显式 `s32` → `-7`/`-17`）、`ffi/dso-run-from-other-cwd`（从无关 cwd 经 `DT_RUNPATH` 运行）、`ffi/dso-no-soname-fallback`（无 SONAME 时 `DT_NEEDED` 取 basename + RUNPATH）、`ffi/link-m-mapping`（`--link m` → `libm.so.6`）、`ffi/missing-library`、`ffi/static-archive-rejected`、`ffi/include-required`、`ffi/windows-target-unsupported`。无 x86-64 sysroot 的交叉主机只做构建 + 动态 ELF 结构检查并打印跳过说明（不误报失败）。
+  - 套件计数：**190 passed, 0 failed**（154 正向/panic 夹具 = 原 149 + 5 个系统 FFI 夹具；1 个 unsupported；14 项 FFI 检查 = 4 个 `tests/x64/ffi` 夹具 + 10 个专项；21 项既有 CLI/ELF 检查）。
+- `tests/x64_corpus_audit.py`：语料 `ffi_demo` 解锁为匹配项；在 qemu 交叉运行时检测 x86-64 sysroot 并设置 `QEMU_LD_PREFIX`；无 sysroot 时动态产物计为 `skipped_dynamic`（不失败）。结果：**total=162 matched=149 unsupported=13 compiled_no_golden=0 failures=0**（基线 148 匹配 / 14 不支持；`ffi_demo` 由不支持转为匹配）。
+- 本地运行环境说明：本工作树在 ARM64 Linux 主机 + `qemu-x86_64-static` 上验证；动态 FFI 夹具需要 x86-64 `ld.so`+libc，使用 `/tmp/x64tools/x86root`（Debian amd64 `libc6` 解包 + `lib64`/`lib` 符号链接，`X64_SYSROOT` 可覆盖）作为 `QEMU_LD_PREFIX`。该 sysroot 仅用于本地交叉运行，测试本身不联网、不需要外部工具链（`HYDROGEN` 构建在 `PATH=/nonexistent` 下完成）。
+
+### 19.5 验证
+
+- `make clean && make -j4`：成功，`-Wall -Wextra` **0 警告**。
+- `python3 tests/run_tests.py`：**430 passed, 0 failed**（既有基线不变；`ffi_demo` 以 ARM64 原生路径照常通过）。
+- `python3 tests/native_diff.py --write-report`：**286/286 passed, 0 failed**（仅报告时间戳/耗时 churn，已恢复）。
+- `python3 tests/x64/run_x64_tests.py`：**190 passed, 0 failed**（见 §19.4）。
+- `python3 tests/x64_corpus_audit.py`：**total=162 matched=149 unsupported=13 compiled_no_golden=0 failures=0**。
+- `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**。
+- `python3 tests/windows/run_windows_tests.py`（本地）：**174 passed, 0 failed**（`cli/extern-rejected` 仍通过；`win` 主机关机，未做远程运行）。
+- `bash tests/run_sanitizers.sh`：通过（含 x64 套件 **190/190**，无 ASan/UBSan 报告）。
+- 额外手工烟测（未提交）：FFI 程序 `args()` 在动态 ELF 下仍读到 `argc/argv`（`argc=3`）；`--link` 相对路径 DSO 可定位；`hydrogen.toml` 的 `[ffi] includes/libs` + `[ffi.abi]` 在 x64 生效且 CLI `--ffi-abi` 覆盖之；`__errno_location()` 在 FS 桥下返回非空 TLS 指针；`hydrogen test --target=x86_64-linux` 的 FFI 测试块以 `HYDROGEN_QEMU`+`QEMU_LD_PREFIX` 运行通过；带 `--include/--link` 的无 extern 程序仍为逐字节相同的静态 ELF（无 `PT_INTERP`）。
+- 顺带修复既有 `tests/x64/threads_shared.hy` 的测试竞态（worker 在 `send` 后 `close`，主线程在 `join` 之前检查 `is_closed()`；重负载/sanitizer 下偶发 `closed=false`，原树与并行工作树均复现，普通编译器下 20 次运行失败 2 次；改为先 `h3.join()` 再打印，输出黄金不变，修复后 20/20 一致）。与 FFI 实现无关。
+- 真实 x86-64 主机本地运行未做（`win` 主机按要求关机；本机为 ARM64 + qemu）。
+
+### 19.6 限制与注意
+
+- **仅主线程安全**：FFI 调用只保证主线程；`spawn` 出的 H worker 调用 C 时仍会切到主线程保存的 glibc TCB（`errno`/TLS 不按 worker 隔离，且全局 `h_ffi_prev_state` 不可重入），并发 FFI 调用不受支持（与 ARM64 相同）。
+- 不运行 `__libc_start_main`/`atexit`/stdio flush/C++ 静态析构；`exit_group` 直接退出。`ld.so` 会在入口前运行依赖库的 `DT_INIT`/`INIT_ARRAY`（C++ 全局构造会执行），但析构不会执行。
+- 类型边界同 ARM64：C `float`/`long double`/`__int128`、结构体/联合/枚举按值、C++ 引用、回调/函数指针、数据符号（`GLOB_DAT`/`RELATIVE` 重定位）、多返回值不支持；`--include` 解析为启发式扫描（宏生成原型如 `math.h` 的 `sin/cos` 依赖内置表/默认）。
+- 可变参数：仅做头文件命名前缀校验（共享代码）；x64 **不设置 `AL`**（SysV 对可变参数函数要求 `AL` = 使用的向量寄存器数），因此直接把 H 调用接到 `printf` 等 C 变参函数不安全；应通过 `extern "C"` 包装层（同 ARM64 限制）。
+- 动态产物为非 PIE `ET_EXEC`（固定 `0x400000`，与静态路径一致），不支持 PIE/ASLR 重定位；`DT_RUNPATH` 使用构建时绝对目录，不生成 `$ORIGIN`。
+- `.dynsym` 仅含未定义函数导入（无导出/无版本符号）；DSO 符号校验只看符号名与 `DT_SONAME`，不校验目标架构/版本；交叉在 ARM64 主机上校验时使用宿主 `libc.so.6`/`libm.so.6` 的符号表（符号名与架构无关）。
+- `tests/x64/ffi/*.so` 是已提交的 x86-64 夹具二进制（由 `ffi_dso.s` 用交叉 binutils 构建），仅在 x86-64 目标测试中使用；`--link stdc++` 等映射代码路径共享且已由 ARM64 测试覆盖，但本机无 x86-64 `libstdc++`，未做 x64 C++ 共享库端到端运行验证。
+- 非 x86-64 主机上若既无 x86-64 sysroot 又用 qemu 交叉运行：FFI 夹具只做构建 + 动态 ELF 结构校验并跳过执行（打印 `note:`），语料审计对应项计入 `skipped_dynamic`；在 `X64_SYSROOT` 或 `/tmp/x64tools/x86root` 可用（或 x86-64 主机直跑）时执行完整比对。

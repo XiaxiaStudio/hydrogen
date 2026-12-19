@@ -1648,7 +1648,13 @@ std::vector<std::string> environmentLibraryDirs() {
 }
 
 std::vector<std::string> standardLibraryDirs() {
-    return {"/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu", "/usr/local/lib",
+    // Both Linux targets are supported by the same compiler binary, so both
+    // multiarch library directories are searched (the symbols/SONAMEs of
+    // libc/libm are target-independent for validation; missing directories
+    // are simply skipped).  AArch64 paths stay first to keep ARM64 behaviour
+    // unchanged.
+    return {"/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
+            "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/local/lib",
             "/usr/lib", "/lib", "/usr/lib64", "/lib64"};
 }
 

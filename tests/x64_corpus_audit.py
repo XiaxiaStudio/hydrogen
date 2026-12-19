@@ -29,6 +29,7 @@ import pathlib
 import platform
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,46 @@ def find_runner() -> list[str] | None:
     return None
 
 
+def find_x86_sysroot() -> pathlib.Path | None:
+    """Optional x86-64 Linux sysroot for running dynamic FFI binaries (extern
+    "C") under qemu on a non-x86-64 host: $X64_SYSROOT or the local test
+    tooling directory /tmp/x64tools/x86root."""
+    cands = []
+    env = os.environ.get("X64_SYSROOT")
+    if env:
+        cands.append(pathlib.Path(env))
+    cands.append(pathlib.Path("/tmp/x64tools/x86root"))
+    for cand in cands:
+        loader = cand / "lib64" / "ld-linux-x86-64.so.2"
+        libc = cand / "lib" / "x86_64-linux-gnu" / "libc.so.6"
+        if not libc.exists():
+            libc = cand / "usr" / "lib" / "x86_64-linux-gnu" / "libc.so.6"
+        if loader.exists() and libc.exists():
+            return cand
+    return None
+
+
+def elf_has_interp(path: pathlib.Path) -> bool:
+    """True when the ELF64 image has a PT_INTERP program header (dynamically
+    linked FFI executable)."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+        return False
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    phentsize = struct.unpack_from("<H", data, 54)[0]
+    phnum = struct.unpack_from("<H", data, 56)[0]
+    if phentsize < 56 or phoff + phentsize * phnum > len(data):
+        return False
+    for i in range(phnum):
+        p_type = struct.unpack_from("<I", data, phoff + i * phentsize)[0]
+        if p_type == 3:  # PT_INTERP
+            return True
+    return False
+
+
 def main() -> int:
     if not HYDROGEN.exists():
         print("compiler not found; run `make` first", file=sys.stderr)
@@ -76,6 +117,10 @@ def main() -> int:
             env[key] = os.environ[key]
     run_env = dict(env)
     run_env["PATH"] = "/usr/bin:/bin"
+    sysroot = find_x86_sysroot() if runner is not None else None
+    if runner is not None and sysroot is not None:
+        # Dynamic FFI binaries (corpus: ffi_demo) need an x86-64 ld.so + libc.
+        run_env["QEMU_LD_PREFIX"] = str(sysroot)
     (ROOT / ".hydrogen").mkdir(exist_ok=True)
     io_cwd = ROOT / ".hydrogen" / "x64_audit_io"
     io_cwd.mkdir(parents=True, exist_ok=True)
@@ -89,7 +134,7 @@ def main() -> int:
     files: list[pathlib.Path] = []
     for d in ("tests/run", "tests/native_probes", "tests/native"):
         files += sorted((ROOT / d).glob("*.hy"))
-    total = unsupported = matched = compiled_no_golden = 0
+    total = unsupported = matched = compiled_no_golden = skipped_dynamic = 0
     failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="h_x64_audit_") as td:
         binpath = pathlib.Path(td) / "prog"
@@ -126,6 +171,11 @@ def main() -> int:
             if runner is not None and runner[0].endswith("qemu-x86_64-static") and not os.access(runner[0], os.X_OK):
                 failures.append("qemu runner not executable")
                 break
+            if runner is not None and sysroot is None and elf_has_interp(binpath):
+                # Dynamic FFI binary and no x86-64 sysroot for qemu: the build
+                # and dynamic-ELF checks already passed, but it cannot run.
+                skipped_dynamic += 1
+                continue
             args = run_prefix + [str(binpath)]
             if base.with_suffix(".args").exists():
                 args += shlex.split(base.with_suffix(".args").read_text())
@@ -157,6 +207,7 @@ def main() -> int:
                 matched += 1
     print(f"x64 corpus audit: total={total} matched={matched} unsupported={unsupported} "
           f"compiled_no_golden={compiled_no_golden} failures={len(failures)}"
+          + (f" skipped_dynamic={skipped_dynamic}" if skipped_dynamic else "")
           + ("" if runner is not None else " (native)"))
     for f in failures:
         print("FAIL", f)

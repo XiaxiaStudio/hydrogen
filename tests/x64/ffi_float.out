@@ -1,0 +1,5 @@
+sin0=0 cos0=1
+sqrt=2 pow=1024
+fabs=3.5 floor=2 ceil=3
+fma=10
+ldexp=12

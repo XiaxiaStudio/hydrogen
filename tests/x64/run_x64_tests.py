@@ -40,6 +40,22 @@ Fixtures:
                               flaky.test -> first UDP reply has a wrong ID,
                               v6.mock.test -> AAAA ::1, badreply.test -> truncated
                               answer, other names -> NXDOMAIN.
+                              Optional .flags (shlex-split extra build flags,
+                              e.g. --include/--link/--ffi-abi).  Fixtures whose
+                              source declares extern "C" functions are dynamic
+                              ELF64 images: they are checked with
+                              check_dynamic_x64_elf (PT_INTERP, PT_DYNAMIC,
+                              DT_NEEDED/DT_RUNPATH, eager binding,
+                              R_X86_64_JUMP_SLOT relocations, .dynsym) instead
+                              of the static two-PT_LOAD check.
+  tests/x64/ffi/*.hy          FFI fixtures linked against the committed
+                              freestanding x86-64 DSO tests/x64/ffi/
+                              libhffi_dso.so (assembled from ffi_dso.s; no C
+                              compiler/linker needed at test time).  `.out` =
+                              positive golden (build + dynamic ELF check + run),
+                              `.err` = expected compile diagnostic substring
+                              (exit 1, no binary).  `{FFI_DIR}` in a .flags file
+                              expands to the absolute fixture directory.
   tests/x64/unsupported/*.hy  negative tests; must fail to compile with exit
                               status 1 and an "x64 backend: ..." diagnostic
                               containing the .err substring, without writing a
@@ -47,6 +63,13 @@ Fixtures:
 
 Set HYDROGEN_BIN to test a different compiler binary (for example a
 sanitizer build); the default is build/hydrogen.
+
+Dynamic FFI fixtures need a real x86-64 ld.so + libc to execute.  On x86-64
+hosts the system runtime is used directly; when cross-running under qemu on
+another host an x86-64 sysroot is located via $X64_SYSROOT or
+/tmp/x64tools/x86root (Debian amd64 libc6 extraction) and passed to qemu as
+QEMU_LD_PREFIX.  Without one, FFI fixtures are still built and structurally
+checked and their execution is skipped with a note (no failure).
 
 The runner also exercises the CLI surface: --target aliases and rejection of
 unknown targets, the host-appropriate default target, `check --target`,
@@ -67,6 +90,7 @@ from __future__ import annotations
 import os
 import pathlib
 import platform
+import re
 import shlex
 import shutil
 import struct
@@ -83,13 +107,33 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 HYDROGEN = pathlib.Path(os.environ.get("HYDROGEN_BIN", str(ROOT / "build" / "hydrogen")))
 X64_DIR = pathlib.Path(__file__).resolve().parent
 UNSUPPORTED_DIR = X64_DIR / "unsupported"
+FFI_DIR = X64_DIR / "ffi"
 TARGET = "x86_64-linux"
 
 EM_X86_64 = 62
 EM_AARCH64 = 183
 ET_EXEC = 2
 PT_LOAD = 1
+PT_DYNAMIC = 2
 PT_INTERP = 3
+PT_PHDR = 6
+PT_GNU_STACK = 0x6474E551
+R_X86_64_JUMP_SLOT = 7
+DT_NULL = 0
+DT_NEEDED = 1
+DT_PLTRELSZ = 2
+DT_PLTGOT = 3
+DT_HASH = 4
+DT_STRTAB = 5
+DT_SYMTAB = 6
+DT_STRSZ = 10
+DT_SYMENT = 11
+DT_PLTREL = 20
+DT_JMPREL = 23
+DT_BIND_NOW = 24
+DT_RUNPATH = 29
+DT_FLAGS = 30
+DT_FLAGS_1 = 0x6FFFFFFB
 
 QEMU_FALLBACKS = [
     "/tmp/x64tools/qstatic/usr/bin/qemu-x86_64-static",
@@ -244,6 +288,221 @@ def check_x64_elf(path: pathlib.Path) -> tuple[bool, str]:
     if rx and not (rx[0]["vaddr"] <= info.entry < rx[0]["vaddr"] + rx[0]["filesz"]):
         problems.append(f"entry 0x{info.entry:x} is outside the R|X segment")
     return (not problems), "; ".join(problems)
+
+
+def find_x64_sysroot() -> Optional[pathlib.Path]:
+    """Locate an optional x86-64 Linux sysroot for running dynamic FFI
+    binaries under qemu on a non-x86-64 host.
+
+    Emulated x86-64 binaries need a real glibc ld.so + libc; on x86-64 hosts
+    the system runtime is used directly.  Candidates: $X64_SYSROOT and the
+    local test tooling directory /tmp/x64tools/x86root (a Debian amd64 libc6
+    extraction with `lib64/ld-linux-x86-64.so.2` and
+    `lib/x86_64-linux-gnu/libc.so.6`)."""
+    candidates: list[pathlib.Path] = []
+    env = os.environ.get("X64_SYSROOT")
+    if env:
+        candidates.append(pathlib.Path(env))
+    candidates.append(pathlib.Path("/tmp/x64tools/x86root"))
+    for cand in candidates:
+        loader = cand / "lib64" / "ld-linux-x86-64.so.2"
+        libc = cand / "lib" / "x86_64-linux-gnu" / "libc.so.6"
+        if not libc.exists():
+            libc = cand / "usr" / "lib" / "x86_64-linux-gnu" / "libc.so.6"
+        if loader.exists() and libc.exists():
+            return cand
+    return None
+
+
+def parse_dynamic_x64_elf(path: pathlib.Path) -> tuple[list[str], dict]:
+    """Independently parse the dynamic ELF64 executable emitted for FFI
+    programs (extern "C").  Returns (problems, info) where info carries the
+    DT_NEEDED list, DT_RUNPATH string and imported .dynsym symbol names.
+
+    Checks: ET_EXEC/EM_X86_64, two PT_LOAD (R|X + R|W), PT_INTERP equal to
+    /lib64/ld-linux-x86-64.so.2, PT_PHDR, PT_DYNAMIC (R|W), PT_GNU_STACK,
+    eager binding (DF_BIND_NOW / DT_FLAGS_1 DF_1_NOW / DT_BIND_NOW), DT_HASH,
+    .dynstr/.dynsym sanity, and every R_X86_64_JUMP_SLOT relocation pointing
+    at an 8-byte-aligned GOT slot inside the RW segment with a global
+    undefined FUNC symbol in .dynsym."""
+    problems: list[str] = []
+    info: dict = {"needed": [], "runpath": None, "symbols": [], "relocs": 0}
+    elf = inspect_elf(path)
+    if not elf.ok:
+        return [elf.error], info
+    if elf.e_type != ET_EXEC:
+        problems.append(f"e_type={elf.e_type} (expected ET_EXEC={ET_EXEC})")
+    if elf.e_machine != EM_X86_64:
+        problems.append(f"e_machine={elf.e_machine} (expected EM_X86_64={EM_X86_64})")
+    data = path.read_bytes()
+    loads = [p for p in elf.phdrs if p["type"] == PT_LOAD]
+    rx = [p for p in loads if p["flags"] == 5]
+    rw = [p for p in loads if p["flags"] == 6]
+    if len(loads) != 2 or len(rx) != 1 or len(rw) != 1:
+        problems.append(
+            f"expected two PT_LOAD (R|X + R|W), got {len(loads)} "
+            f"({len(rx)} R|X, {len(rw)} R|W)"
+        )
+    for p in loads:
+        if p["align"] < 0x1000 or (p["vaddr"] % p["align"]) != (p["offset"] % p["align"]):
+            problems.append("PT_LOAD vaddr/offset not congruent modulo p_align")
+    if rx and not (rx[0]["vaddr"] <= elf.entry < rx[0]["vaddr"] + rx[0]["filesz"]):
+        problems.append(f"entry 0x{elf.entry:x} is outside the R|X segment")
+
+    def vaddr_to_off(v: int) -> Optional[int]:
+        for p in loads:
+            if p["vaddr"] <= v < p["vaddr"] + p["filesz"]:
+                return p["offset"] + (v - p["vaddr"])
+        return None
+
+    phdr_types = [p["type"] for p in elf.phdrs]
+    if len(elf.phdrs) != 6:
+        problems.append(f"{len(elf.phdrs)} program headers (expected 6)")
+    if phdr_types.count(PT_PHDR) != 1:
+        problems.append("missing/duplicate PT_PHDR")
+    if phdr_types.count(PT_INTERP) != 1:
+        problems.append("missing/duplicate PT_INTERP")
+    else:
+        ip = next(p for p in elf.phdrs if p["type"] == PT_INTERP)
+        raw = data[ip["offset"]: ip["offset"] + ip["filesz"]]
+        if raw != b"/lib64/ld-linux-x86-64.so.2\x00":
+            problems.append(f"PT_INTERP is {raw!r}, expected /lib64/ld-linux-x86-64.so.2")
+    stacks = [p for p in elf.phdrs if p["type"] == PT_GNU_STACK]
+    if len(stacks) != 1 or stacks[0]["flags"] != 6:
+        problems.append("missing PT_GNU_STACK (R|W)")
+    dyns = [p for p in elf.phdrs if p["type"] == PT_DYNAMIC]
+    if len(dyns) != 1:
+        problems.append("missing/duplicate PT_DYNAMIC")
+        return problems, info
+    dp = dyns[0]
+    if dp["flags"] != 6:
+        problems.append(f"PT_DYNAMIC flags {dp['flags']} (expected R|W)")
+    tags: dict[int, list[int]] = {}
+    off = dp["offset"]
+    end = dp["offset"] + dp["filesz"]
+    while off + 16 <= end:
+        tag, val = struct.unpack_from("<qQ", data, off)
+        off += 16
+        if tag == DT_NULL:
+            break
+        tags.setdefault(tag, []).append(val)
+    strtab_v = tags.get(DT_STRTAB, [None])[0]
+    strsz = tags.get(DT_STRSZ, [None])[0]
+    symtab_v = tags.get(DT_SYMTAB, [None])[0]
+    syment = tags.get(DT_SYMENT, [None])[0]
+    stroff = vaddr_to_off(strtab_v) if strtab_v is not None else None
+    symoff = vaddr_to_off(symtab_v) if symtab_v is not None else None
+    if stroff is None or strsz is None or stroff + strsz > len(data):
+        problems.append("DT_STRTAB/DT_STRSZ missing or out of range")
+        stroff, strsz = None, 0
+    if symoff is None or syment != 24 or symoff + 24 > len(data):
+        problems.append("DT_SYMTAB/DT_SYMENT missing or invalid")
+        symoff = None
+    if DT_HASH not in tags:
+        problems.append("missing DT_HASH")
+
+    def get_str(idx: int) -> Optional[str]:
+        if stroff is None or idx <= 0 or idx >= strsz or stroff + idx >= len(data):
+            return None
+        stop = data.find(b"\x00", stroff + idx)
+        if stop < 0:
+            return None
+        return data[stroff + idx: stop].decode("utf-8", "replace")
+
+    for o in tags.get(DT_NEEDED, []):
+        name = get_str(o)
+        if name is None:
+            problems.append("DT_NEEDED name offset out of range")
+        else:
+            info["needed"].append(name)
+    rp = tags.get(DT_RUNPATH, [])
+    if rp:
+        info["runpath"] = get_str(rp[0])
+        if info["runpath"] is None:
+            problems.append("DT_RUNPATH offset out of range")
+
+    flags = tags.get(DT_FLAGS, [0])[0]
+    flags1 = tags.get(DT_FLAGS_1, [0])[0]
+    if not ((flags & 0x8) or (flags1 & 0x1) or (DT_BIND_NOW in tags)):
+        problems.append("no eager binding (DF_BIND_NOW / DF_1_NOW / DT_BIND_NOW)")
+
+    pltgot_v = tags.get(DT_PLTGOT, [None])[0]
+    jmprel_v = tags.get(DT_JMPREL, [None])[0]
+    pltrelsz = tags.get(DT_PLTRELSZ, [None])[0]
+    pltrel = tags.get(DT_PLTREL, [None])[0]
+    if pltgot_v is not None:
+        got_off = vaddr_to_off(pltgot_v)
+        if got_off is None or (pltgot_v % 8) != 0:
+            problems.append("DT_PLTGOT does not point into a loaded segment")
+        elif rw and not (rw[0]["vaddr"] <= pltgot_v < rw[0]["vaddr"] + rw[0]["filesz"]):
+            problems.append("DT_PLTGOT is not in the RW segment")
+    if jmprel_v is not None or pltrelsz is not None:
+        if pltrel != 7:
+            problems.append(f"DT_PLTREL={pltrel} (expected DT_RELA=7)")
+        if jmprel_v is None or pltrelsz is None:
+            problems.append("DT_JMPREL/DT_PLTRELSZ incomplete")
+        else:
+            joff = vaddr_to_off(jmprel_v)
+            if pltrelsz % 24 != 0:
+                problems.append(f"DT_PLTRELSZ={pltrelsz} not a multiple of 24")
+            if joff is None or joff + pltrelsz > len(data):
+                problems.append("DT_JMPREL out of range")
+            elif symoff is None:
+                pass
+            else:
+                n = pltrelsz // 24
+                info["relocs"] = n
+                got_slots: set[int] = set()
+                for i in range(n):
+                    r_offset, r_info, r_addend = struct.unpack_from("<QQq", data, joff + 24 * i)
+                    rtype = r_info & 0xFFFFFFFF
+                    symidx = r_info >> 32
+                    if rtype != R_X86_64_JUMP_SLOT:
+                        problems.append(f"rela[{i}] type {rtype} != R_X86_64_JUMP_SLOT (7)")
+                    if r_addend != 0:
+                        problems.append(f"rela[{i}] addend {r_addend} != 0")
+                    if r_offset % 8 != 0:
+                        problems.append(f"rela[{i}] GOT offset 0x{r_offset:x} not 8-byte aligned")
+                    if rw and not (rw[0]["vaddr"] <= r_offset < rw[0]["vaddr"] + rw[0]["filesz"]):
+                        problems.append(f"rela[{i}] GOT slot 0x{r_offset:x} outside RW segment")
+                    if pltgot_v is not None and r_offset < pltgot_v + 24:
+                        problems.append(f"rela[{i}] GOT slot overlaps reserved PLT GOT slots")
+                    if r_offset in got_slots:
+                        problems.append(f"rela[{i}] duplicate GOT slot 0x{r_offset:x}")
+                    got_slots.add(r_offset)
+                    if symidx == 0 or symoff + 24 * symidx + 24 > len(data):
+                        problems.append(f"rela[{i}] symbol index {symidx} out of range")
+                        continue
+                    eoff = symoff + 24 * symidx
+                    st_name = struct.unpack_from("<I", data, eoff)[0]
+                    st_info = data[eoff + 4]
+                    st_shndx = struct.unpack_from("<H", data, eoff + 6)[0]
+                    sym = get_str(st_name)
+                    if sym is None:
+                        problems.append(f"rela[{i}] symbol name offset out of range")
+                        continue
+                    info["symbols"].append(sym)
+                    if st_info != 0x12:
+                        problems.append(f"rela[{i}] {sym}: st_info=0x{st_info:02x} (expected 0x12)")
+                    if st_shndx != 0:
+                        problems.append(f"rela[{i}] {sym}: st_shndx={st_shndx} (expected SHN_UNDEF)")
+    elif pltgot_v is None:
+        problems.append("missing DT_PLTGOT")
+    return problems, info
+
+
+def check_dynamic_x64_elf(path: pathlib.Path) -> tuple[bool, str]:
+    problems, info = parse_dynamic_x64_elf(path)
+    if not problems:
+        if "libc.so.6" not in info["needed"]:
+            problems.append("DT_NEEDED lacks libc.so.6")
+        if "libm.so.6" not in info["needed"]:
+            problems.append("DT_NEEDED lacks libm.so.6")
+    return (not problems), "; ".join(problems)
+
+
+def substitute_ffi_dir(flags: list[str], ffi_dir: pathlib.Path) -> list[str]:
+    return [f.replace("{FFI_DIR}", str(ffi_dir)) for f in flags]
 
 
 def run_cmd(
@@ -455,6 +714,13 @@ def test_positive(
     noexec.chmod(0o755)
     (tmp / "empty_resolv.conf").write_text("", encoding="utf-8")
     mock_dns: Optional[MockDnsServer] = None
+    on_x86_host = host_is_x86_64()
+    sysroot = find_x64_sysroot()
+    # Dynamic FFI binaries (extern "C" declarations) need a real x86-64 ld.so
+    # + libc to execute.  On x86-64 hosts that is the system runtime; under
+    # qemu on another host an x86-64 sysroot is required (see find_x64_sysroot).
+    dynamic_runtime_ok = on_x86_host or (qemu is not None and sysroot is not None)
+    warned_dynamic_skip = False
     for hy in sorted(X64_DIR.glob("*.hy")):
         name = f"x64/{hy.name}"
         base = hy.with_suffix("")
@@ -463,6 +729,9 @@ def test_positive(
         exit_file = base.with_suffix(".exit")
         args_file = base.with_suffix(".args")
         in_file = base.with_suffix(".in")
+        flags_file = base.with_suffix(".flags")
+        flags = shlex.split(flags_file.read_text(encoding="utf-8")) if flags_file.exists() else []
+        is_dynamic = bool(re.search(r'extern\s*"C"', hy.read_text(encoding="utf-8")))
         if not out_file.exists():
             res.check(name, False, f"missing expected output file {out_file.name}")
             continue
@@ -477,7 +746,7 @@ def test_positive(
         if binary.exists():
             binary.unlink()
         build = run_cmd(
-            [str(HYDROGEN), "build", str(hy), f"--target={TARGET}", "-o", str(binary)],
+            [str(HYDROGEN), "build", str(hy), f"--target={TARGET}", *flags, "-o", str(binary)],
             cwd=tmp,
             env=minimal_env(),
         )
@@ -487,14 +756,26 @@ def test_positive(
         if not binary.exists():
             res.check(name, False, "build reported success but wrote no binary")
             continue
-        ok, why = check_x64_elf(binary)
+        if is_dynamic:
+            ok, why = check_dynamic_x64_elf(binary)
+        else:
+            ok, why = check_x64_elf(binary)
         if not ok:
             res.check(name, False, f"ELF check failed: {why}")
+            continue
+        if is_dynamic and not dynamic_runtime_ok:
+            if not warned_dynamic_skip:
+                warned_dynamic_skip = True
+                print("      note: no x86-64 sysroot for qemu (set X64_SYSROOT); "
+                      "dynamic FFI fixtures are build+ELF checked only")
+            res.check(name, True)
             continue
         # Run in a minimal environment as well: no CXX, no libc, and a PATH
         # containing only standard system directories so exec() fixtures can
         # resolve /bin and /usr/bin commands.
         run_env = minimal_env({"PATH": "/usr/bin:/bin"})
+        if is_dynamic and qemu and not on_x86_host and sysroot is not None:
+            run_env["QEMU_LD_PREFIX"] = str(sysroot)
         env_file = base.with_suffix(".env")
         if env_file.exists():
             for line in env_file.read_text(encoding="utf-8").splitlines():
@@ -573,6 +854,258 @@ def test_unsupported(res: Results, tmp: pathlib.Path) -> None:
             good = False
             detail += "compiler wrote an output binary for an unsupported program\n"
         res.check(name, good, detail)
+
+
+def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
+    """FFI tests beyond the system libc/libm fixtures in tests/x64/*.hy.
+
+    tests/x64/ffi/*.hy link against the committed freestanding x86-64 DSO
+    tests/x64/ffi/libhffi_dso.so (assembled from ffi_dso.s; no C compiler,
+    linker or network is needed at test time).  A `{FFI_DIR}` placeholder in
+    the fixture's .flags is replaced with the absolute fixture directory.
+    Fixtures with a .out golden are built, structurally checked as dynamic
+    ELF64 images and run; fixtures with a .err file must fail to compile with
+    exit 1, that diagnostic substring and no output binary.
+
+    Extra checks cover DSO metadata (SONAME -> DT_NEEDED, directory ->
+    DT_RUNPATH, .dynsym imports), --ffi-abi precedence (CLI override > header
+    prototype > raw default), no-SONAME DSO fallback, missing library, static
+    archive, the --include requirement, running from another cwd via
+    DT_RUNPATH, and x86_64-windows FFI staying unsupported.
+    """
+    ffi_dir = FFI_DIR
+    dso = ffi_dir / "libhffi_dso.so"
+    hdr = ffi_dir / "ffi_dso.h"
+    noso_dso = ffi_dir / "libhffi_dso_nosoname.so"
+    on_x86_host = host_is_x86_64()
+    sysroot = find_x64_sysroot()
+    dynamic_runtime_ok = on_x86_host or (qemu is not None and sysroot is not None)
+    run_env = minimal_env({"PATH": "/usr/bin:/bin"})
+    if qemu and not on_x86_host and sysroot is not None:
+        run_env["QEMU_LD_PREFIX"] = str(sysroot)
+
+    def run_bin(binary: pathlib.Path, cwd: pathlib.Path = tmp):
+        cmd = ([qemu] if qemu else []) + [str(binary)]
+        return run_cmd(cmd, cwd=cwd, env=run_env, timeout=30)
+
+    def build_with(hy: pathlib.Path, binary: pathlib.Path, args: list[str]):
+        if binary.exists():
+            binary.unlink()
+        return run_cmd(
+            [str(HYDROGEN), "build", str(hy), f"--target={TARGET}", *args, "-o", str(binary)],
+            cwd=tmp,
+            env=minimal_env(),
+        )
+
+    def fixture_flags(hy: pathlib.Path) -> list[str]:
+        flags_file = hy.with_suffix(".flags")
+        if not flags_file.exists():
+            return []
+        return substitute_ffi_dir(shlex.split(flags_file.read_text(encoding="utf-8")), ffi_dir)
+
+    def check_run(name: str, build, binary: pathlib.Path, expected: str,
+                  cwd: pathlib.Path = tmp) -> None:
+        if build.returncode != 0:
+            res.check(name, False, f"build failed (exit {build.returncode}):\n{build.stderr}")
+            return
+        if not binary.exists():
+            res.check(name, False, "build reported success but wrote no binary")
+            return
+        ok, why = check_dynamic_x64_elf(binary)
+        if not ok:
+            res.check(name, False, f"dynamic ELF check failed: {why}")
+            return
+        if not dynamic_runtime_ok:
+            print(f"      note: no x86-64 sysroot for qemu; {name} build+ELF only")
+            res.check(name, True)
+            return
+        proc = run_bin(binary, cwd=cwd)
+        detail = ""
+        good = True
+        if proc.returncode != 0:
+            good = False
+            detail += f"exit code expected 0, got {proc.returncode}\n"
+        if proc.stdout != expected:
+            good = False
+            detail += "stdout differs:\n" + diff_text(expected, proc.stdout) + "\n"
+        if proc.stderr.strip():
+            good = False
+            detail += f"unexpected stderr: {proc.stderr!r}\n"
+        res.check(name, good, detail)
+
+    # --- fixtures in tests/x64/ffi: positives (.out) and negatives (.err) ---
+    for hy in sorted(ffi_dir.glob("*.hy")):
+        base = hy.with_suffix("")
+        name = f"x64/ffi/{hy.name}"
+        binary = tmp / ("ffi_" + hy.stem + ".bin")
+        flags = fixture_flags(hy)
+        if base.with_suffix(".out").exists():
+            expected = base.with_suffix(".out").read_text(encoding="utf-8")
+            build = build_with(hy, binary, flags)
+            check_run(name, build, binary, expected)
+        elif base.with_suffix(".err").exists():
+            expected_err = base.with_suffix(".err").read_text(encoding="utf-8").strip()
+            if binary.exists():
+                binary.unlink()
+            build = build_with(hy, binary, flags)
+            detail = ""
+            good = True
+            if build.returncode != 1:
+                good = False
+                detail += f"exit code expected 1 (compile error), got {build.returncode}\n"
+            if expected_err not in build.stderr:
+                good = False
+                detail += f"stderr should contain {expected_err!r}, got {build.stderr!r}\n"
+            if binary.exists():
+                good = False
+                detail += "compiler wrote an output binary for a rejected program\n"
+            res.check(name, good, detail)
+        else:
+            res.check(name, False, "missing .out or .err for tests/x64/ffi fixture")
+
+    # --- DSO metadata: SONAME -> DT_NEEDED, library dir -> DT_RUNPATH,
+    # imported symbols present in .dynsym with JUMP_SLOT relocations ---
+    meta_bin = tmp / "ffi_dso_meta.bin"
+    p = build_with(ffi_dir / "ffi_dso.hy", meta_bin, fixture_flags(ffi_dir / "ffi_dso.hy"))
+    if p.returncode != 0 or not meta_bin.exists():
+        res.check("ffi/dso-elf-metadata", False, f"build failed: {p.stderr}")
+    else:
+        problems, info = parse_dynamic_x64_elf(meta_bin)
+        want_needed = ["libhffi_dso.so", "libc.so.6", "libm.so.6"]
+        if info["needed"] != want_needed:
+            problems.append(f"DT_NEEDED {info['needed']!r} (expected {want_needed!r})")
+        if info["runpath"] != str(ffi_dir):
+            problems.append(f"DT_RUNPATH {info['runpath']!r} (expected {str(ffi_dir)!r})")
+        want_symbols = [
+            "hf_add", "hf_big", "hf_greeting", "hf_is_even", "hf_lowzero", "hf_mix",
+            "hf_mix_stack", "hf_neg", "hf_noop", "hf_null_cstr", "hf_scale", "hf_strlen",
+            "hf_sum6", "hf_sum10", "hf_sum9d", "hf_truthy", "hf_umul",
+        ]
+        missing = [s for s in want_symbols if s not in info["symbols"]]
+        if missing:
+            problems.append(f".dynsym imports missing {missing!r}")
+        res.check("ffi/dso-elf-metadata", not problems, "; ".join(problems))
+
+    # --- --ffi-abi precedence: --include header prototype (s32/u32/s64/...)
+    # > builtin table > raw default; CLI --ffi-abi overrides the header ---
+    ov_hy = ffi_dir / "ffi_override.hy"
+    raw_expected = "neg=4294967289\nadd=4294967279\n"
+    raw_bin = tmp / "ffi_raw_abi.bin"
+    check_run(
+        "ffi/raw-default-abi",
+        build_with(ov_hy, raw_bin, ["--include", "stdlib.h", "--link", str(dso)]),
+        raw_bin,
+        raw_expected,
+    )
+    s32_bin = tmp / "ffi_s32_abi.bin"
+    check_run(
+        "ffi/ffi-abi-s32-override",
+        build_with(
+            ov_hy,
+            s32_bin,
+            ["--include", "stdlib.h", "--link", str(dso),
+             "--ffi-abi", "hf_neg=s32", "--ffi-abi", "hf_add=s32"],
+        ),
+        s32_bin,
+        "neg=-7\nadd=-17\n",
+    )
+
+    # --- --link standard mapping: m -> libm.so.6 (deduped with the default
+    # libc.so.6/libm.so.6 entries) ---
+    math_bin = tmp / "ffi_link_m.bin"
+    check_run(
+        "ffi/link-m-mapping",
+        build_with(X64_DIR / "ffi_float.hy", math_bin, ["--include", "math.h", "--link", "m"]),
+        math_bin,
+        (X64_DIR / "ffi_float.out").read_text(encoding="utf-8"),
+    )
+
+    # --- DT_RUNPATH makes the DSO discoverable from an unrelated cwd ---
+    other_cwd = tmp / "ffi_other_cwd"
+    other_cwd.mkdir(exist_ok=True)
+    cwd_bin = tmp / "ffi_dso_cwd.bin"
+    check_run(
+        "ffi/dso-run-from-other-cwd",
+        build_with(ffi_dir / "ffi_dso.hy", cwd_bin, fixture_flags(ffi_dir / "ffi_dso.hy")),
+        cwd_bin,
+        (ffi_dir / "ffi_dso.out").read_text(encoding="utf-8"),
+        cwd=other_cwd,
+    )
+
+    # --- no-SONAME DSO: DT_NEEDED falls back to the file basename, RUNPATH
+    # is still added ---
+    noso_bin = tmp / "ffi_nosoname.bin"
+    p = build_with(
+        ov_hy,
+        noso_bin,
+        ["--include", "stdlib.h", "--link", str(noso_dso),
+         "--ffi-abi", "hf_neg=s32", "--ffi-abi", "hf_add=s32"],
+    )
+    if p.returncode != 0 or not noso_bin.exists():
+        res.check("ffi/dso-no-soname-fallback", False, f"build failed: {p.stderr}")
+    else:
+        problems, info = parse_dynamic_x64_elf(noso_bin)
+        if info["needed"][:1] != ["libhffi_dso_nosoname.so"]:
+            problems.append(f"DT_NEEDED {info['needed']!r} lacks basename fallback")
+        if info["runpath"] != str(ffi_dir):
+            problems.append(f"DT_RUNPATH {info['runpath']!r} (expected {str(ffi_dir)!r})")
+        if dynamic_runtime_ok and not problems:
+            proc = run_bin(noso_bin)
+            if proc.returncode != 0 or proc.stdout != "neg=-7\nadd=-17\n" or proc.stderr.strip():
+                problems.append(
+                    f"run failed: exit={proc.returncode} stdout={proc.stdout!r} "
+                    f"stderr={proc.stderr!r}"
+                )
+        res.check("ffi/dso-no-soname-fallback", not problems, "; ".join(problems))
+
+    # --- negative library / header diagnostics (compile errors, exit 1) ---
+    probe_hy = ffi_dir / "ffi_dso.hy"
+    neg_cases = [
+        ("ffi/missing-library",
+         ["--include", str(hdr), "--link", "-lnope_hffi"],
+         "x64 backend: native FFI: cannot find library '-lnope_hffi'"),
+        ("ffi/static-archive-rejected",
+         ["--include", str(hdr), "--link", str(ffi_dir / "fake.a")],
+         "static library"),
+        ("ffi/include-required",
+         ["--link", str(dso)],
+         "requires at least one header"),
+    ]
+    for name, args, needle in neg_cases:
+        out_bin = tmp / (name.replace("/", "_") + ".bin")
+        if out_bin.exists():
+            out_bin.unlink()
+        p = build_with(probe_hy, out_bin, args)
+        detail = ""
+        good = True
+        if p.returncode != 1:
+            good = False
+            detail += f"exit code expected 1, got {p.returncode}\n"
+        if needle not in p.stderr:
+            good = False
+            detail += f"stderr should contain {needle!r}, got {p.stderr!r}\n"
+        if out_bin.exists():
+            good = False
+            detail += "compiler wrote an output binary for a rejected program\n"
+        res.check(name, good, detail)
+
+    # --- x86_64-windows FFI stays clearly unsupported (no PE change) ---
+    win_bin = tmp / "ffi_win.exe"
+    if win_bin.exists():
+        win_bin.unlink()
+    p = run_cmd(
+        [str(HYDROGEN), "build", str(X64_DIR / "extern.hy"), "--target=x86_64-windows",
+         "--include", "stdlib.h", "-o", str(win_bin)],
+        cwd=tmp,
+        env=minimal_env(),
+    )
+    res.check(
+        "ffi/windows-target-unsupported",
+        p.returncode == 1
+        and 'extern "C" functions / FFI are not supported by the x86_64-windows target yet' in p.stderr
+        and not win_bin.exists(),
+        f"exit={p.returncode} stderr={p.stderr!r}",
+    )
 
 
 def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
@@ -825,6 +1358,7 @@ def main(argv: list[str]) -> int:
     with tempfile.TemporaryDirectory(prefix="hydrogen-x64-tests-") as tmpdir:
         tmp = pathlib.Path(tmpdir)
         test_positive(res, tmp, qemu)
+        test_ffi(res, tmp, qemu)
         test_unsupported(res, tmp)
         test_cli(res, tmp, qemu)
     return res.summary()

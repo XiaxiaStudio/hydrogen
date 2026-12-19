@@ -141,6 +141,21 @@ struct X64Codegen::Impl {
     // --target=x86_64-windows).  Set by run() before any emission.
     X64Target target_ = X64Target::Linux;
 
+    // FFI (extern "C") state, mirroring the ARM64 NativeCodegen.  ffiMode_ is
+    // true iff the program declares at least one extern function; only then
+    // are the FFI runtime helpers, globals and dynamic ELF tables emitted, so
+    // programs without extern keep the byte-identical static ELF path.
+    NativeFfiOptions ffi_;
+    bool ffiMode_ = false;
+    std::vector<std::string> ffiNeeded_;
+    std::vector<std::string> ffiRunpaths_;
+    std::vector<FfiImport> ffiImports_;
+    std::unordered_map<std::string, size_t> ffiImportIndex_;
+    std::unordered_map<std::string, CAbiRet> ffiAbiOverrides_;
+    std::unordered_map<std::string, CFunctionProto> ffiProtos_;
+    FfiLinkPlan ffiLinkPlan_;
+    std::string emptyStrLabel_;  // cached H "" header label (CStr NULL return)
+
     TypePtr retType_;
     std::string retLabel_;
     int slots_ = 0;
@@ -213,7 +228,8 @@ struct X64Codegen::Impl {
     };
     std::vector<LoopCtx> loops_;
 
-    Impl(Program& program, SemaResult& sema) : prog_(program), sem_(sema) {}
+    Impl(Program& program, SemaResult& sema, NativeFfiOptions ffi)
+        : prog_(program), sem_(sema), ffi_(std::move(ffi)) {}
 
     [[noreturn]] void unsupported(const SourceLoc& loc, const std::string& msg) const {
         throw NativeUnsupported(loc, msg);
@@ -2548,6 +2564,242 @@ struct X64Codegen::Impl {
         pushWork([this, task = std::move(task)]() { emitLambdaBody(task); });
     }
 
+    // ------------------------------------------------------------------
+    // extern "C" (FFI) calls: System V AMD64 ABI
+    // ------------------------------------------------------------------
+
+    std::optional<CAbiRet> lookupEffectiveCAbi(const std::string& symbol) const {
+        auto oit = ffiAbiOverrides_.find(symbol);
+        if (oit != ffiAbiOverrides_.end()) return oit->second;
+        auto pit = ffiProtos_.find(symbol);
+        if (pit != ffiProtos_.end()) {
+            if (auto inferred = inferAbiFromCProto(pit->second.ret)) return inferred;
+        }
+        return lookupBuiltinCAbi(symbol);
+    }
+
+    // Resolve the C-side return metadata for one extern declaration and
+    // register its PLT import.  Mirrors NativeCodegen::ensureFfiImport
+    // (priority: --ffi-abi override > parsed prototype > built-in table >
+    // H-declared default) with the same diagnostics.
+    FfiImport& ensureFfiImport(FnDecl* fn) {
+        auto it = ffiImportIndex_.find(fn->name);
+        if (it != ffiImportIndex_.end()) return ffiImports_[it->second];
+
+        TypePtr rt = pruneType(fn->resolved_ret);
+        if (!rt) {
+            unsupported(fn->loc, "internal error: extern function '" + fn->name + "' has no return type");
+        }
+        if (rt->kind != TypeKind::Int && rt->kind != TypeKind::Float && rt->kind != TypeKind::Bool &&
+            rt->kind != TypeKind::String && rt->kind != TypeKind::Unit) {
+            unsupported(fn->loc, "type '" + typeToString(rt) +
+                                     "' is not supported as an extern function return type by the native backend");
+        }
+
+        std::optional<CAbiRet> table = lookupEffectiveCAbi(fn->name);
+        CAbiRet ret = CAbiRet::Raw;
+        if (table) {
+            ret = *table;
+            bool ok = true;
+            switch (rt->kind) {
+                case TypeKind::Int:
+                    ok = ret == CAbiRet::S32 || ret == CAbiRet::U32 || ret == CAbiRet::S64 ||
+                         ret == CAbiRet::U64 || ret == CAbiRet::Bool || ret == CAbiRet::Raw;
+                    break;
+                case TypeKind::Float:
+                    ok = ret == CAbiRet::F64;
+                    break;
+                case TypeKind::Bool:
+                    ok = ret == CAbiRet::S32 || ret == CAbiRet::U32 || ret == CAbiRet::S64 ||
+                         ret == CAbiRet::U64 || ret == CAbiRet::Bool || ret == CAbiRet::Raw;
+                    break;
+                case TypeKind::String:
+                    ok = ret == CAbiRet::CStr;
+                    break;
+                case TypeKind::Unit:
+                    ok = true;  // C++ wrapper ignores the C result; so do we
+                    break;
+                default:
+                    ok = false;
+                    break;
+            }
+            if (!ok) {
+                unsupported(fn->loc,
+                            "extern function '" + fn->name +
+                                "' has C ABI return metadata that conflicts with its Hydrogen return "
+                                "type (use --ffi-abi name=kind to override)");
+            }
+        } else {
+            switch (rt->kind) {
+                case TypeKind::Int: ret = CAbiRet::Raw; break;
+                case TypeKind::Float: ret = CAbiRet::F64; break;
+                case TypeKind::Bool: ret = CAbiRet::Bool; break;
+                case TypeKind::String: ret = CAbiRet::CStr; break;
+                case TypeKind::Unit: ret = CAbiRet::Void; break;
+                default: break;
+            }
+        }
+
+        FfiImport imp;
+        imp.symbol = fn->name;
+        imp.pltLabel = ffiPltLabel(fn->name);
+        imp.ret = ret;
+        for (const FfiImport& existing : ffiImports_) {
+            if (existing.pltLabel == imp.pltLabel) {
+                unsupported(fn->loc, "extern function '" + fn->name +
+                                         "' has a PLT label collision with '" + existing.symbol + "'");
+            }
+        }
+        size_t index = ffiImports_.size();
+        ffiImportIndex_[fn->name] = index;
+        ffiImports_.push_back(imp);
+        return ffiImports_.back();
+    }
+
+    // Emit a call to a C function.  System V AMD64 ABI:
+    //   * integer/pointer args: RDI, RSI, RDX, RCX, R8, R9 then the stack;
+    //   * Float (C double) args: XMM0..XMM7 then the stack;
+    //   * returns: RAX (integers/pointers) or XMM0 (double);
+    //   * RSP must be 16-byte aligned at the call instruction.  Overflow
+    //     arguments are placed in an 8-byte-slot stack area in source order
+    //     ([RSP] = first stack argument); the area is padded to 16 bytes.
+    // All arguments are evaluated left-to-right into 8-byte frame slots first
+    // (String args become NUL-terminated copies, Float args keep their bit
+    // pattern), then staged; h_rt_ffi_enter switches FS to the glibc TCB saved
+    // at entry and h_rt_ffi_leave restores the H value (0 on the main thread).
+    void emitExternCall(FnDecl* fn, const std::vector<TypePtr>& paramTypes,
+                        const std::vector<ExprPtr>& args) {
+        if (args.size() != paramTypes.size()) {
+            unsupported(args.empty() ? fn->loc : args[0]->loc, "argument count mismatch");
+        }
+        FfiImport& imp = ensureFfiImport(fn);
+
+        std::vector<int> argSlots;
+        argSlots.reserve(args.size());
+        for (size_t i = 0; i < args.size(); ++i) {
+            TypePtr pt = concrete(i < paramTypes.size() ? paramTypes[i] : nullptr);
+            int slot = allocSlot();
+            evalExpr(args[i]);
+            if (pt && pt->kind == TypeKind::Float) {
+                a_.movqFromXmm(RAX, XMM0);
+            } else if (pt && pt->kind == TypeKind::String) {
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_str_to_cstr");
+            } else if (pt && (pt->kind == TypeKind::Unit || pt->kind == TypeKind::Never)) {
+                a_.movImm(RAX, 0);
+            }
+            a_.mov(slotMem(slot), RAX);
+            argSlots.push_back(slot);
+        }
+
+        // Assign register/stack slots in declaration order.  Integer and SSE
+        // register files are counted independently.
+        struct RegArg {
+            int reg;
+            int slot;
+            bool isFloat;
+        };
+        std::vector<RegArg> regArgs;
+        std::vector<int> stackSlots;
+        int xi = 0;
+        int di = 0;
+        for (size_t i = 0; i < args.size(); ++i) {
+            TypePtr pt = concrete(paramTypes[i]);
+            if (pt && pt->kind == TypeKind::Float) {
+                if (di < kFloatArgRegCount) {
+                    regArgs.push_back(RegArg{static_cast<int>(XMM0) + di, argSlots[i], true});
+                } else {
+                    stackSlots.push_back(argSlots[i]);
+                }
+                ++di;
+            } else {
+                if (xi < kIntArgRegCount) {
+                    regArgs.push_back(RegArg{kIntArgRegs[xi], argSlots[i], false});
+                } else {
+                    stackSlots.push_back(argSlots[i]);
+                }
+                ++xi;
+            }
+        }
+        int32_t stackBytes = 0;
+        if (!stackSlots.empty()) {
+            stackBytes = static_cast<int32_t>(((stackSlots.size() * 8 + 15) / 16) * 16);
+            a_.subImm(RSP, stackBytes);
+            for (size_t k = 0; k < stackSlots.size(); ++k) {
+                a_.mov(RAX, slotMem(stackSlots[k]));
+                a_.mov(Mem::at(RSP, static_cast<int32_t>(8 * k)), RAX);
+            }
+        }
+        // Switch FS to the glibc TCB (clobbers caller-saved GPRs only, so it
+        // must precede the argument register loads).
+        a_.call("h_rt_ffi_enter");
+        for (const RegArg& r : regArgs) {
+            if (r.isFloat) {
+                a_.movsd(r.reg, Mem::at(RBP, -8 * r.slot));
+            } else {
+                a_.mov(r.reg, slotMem(r.slot));
+            }
+        }
+        a_.call(imp.pltLabel);
+        // Restore the H FS state; preserves RAX and XMM0 (the C return value).
+        a_.call("h_rt_ffi_leave");
+        if (stackBytes) a_.addImm(RSP, stackBytes);
+
+        // Convert the C return value to the H representation (same rules as
+        // the ARM64 backend).
+        TypePtr rt = pruneType(fn->resolved_ret);
+        if (!rt) unsupported(fn->loc, "internal error: extern function has no return type");
+        switch (rt->kind) {
+            case TypeKind::Int:
+                if (imp.ret == CAbiRet::S32) {
+                    a_.movsx32(RAX, RAX);  // sign-extend the C int result
+                } else if (imp.ret == CAbiRet::U32 || imp.ret == CAbiRet::Bool) {
+                    a_.mov32(RAX, RAX);    // zero-extend the low 32 bits
+                }
+                // S64/U64/Raw: already a 64-bit register value.
+                break;
+            case TypeKind::Bool: {
+                if (cAbiIsWideInt(imp.ret)) {
+                    a_.test(RAX, RAX);  // 64-bit long/size_t result
+                } else {
+                    a_.mov32(RAX, RAX);  // bool/int result: test the low 32 bits
+                    a_.test(RAX, RAX);
+                }
+                a_.setcc(NE, RAX);
+                a_.movzx8(RAX, RAX);
+                break;
+            }
+            case TypeKind::Float:
+                // C double is returned in XMM0, exactly where H expects a
+                // Float result; the bit pattern is preserved.
+                break;
+            case TypeKind::String: {
+                // C char*: NULL -> empty H String, otherwise copy the
+                // NUL-terminated bytes via the runtime helper (matches the
+                // ARM64 backend / C++ wrapper `r ? std::string(r) : std::string()`).
+                if (emptyStrLabel_.empty()) emptyStrLabel_ = a_.addString("");
+                std::string nonNull = newLabel("ffi_cstr");
+                std::string done = newLabel("ffi_cstr_done");
+                a_.test(RAX, RAX);
+                a_.jcc(NE, nonNull);
+                a_.leaSymbol(RAX, emptyStrLabel_);
+                a_.addImm(RAX, 8);
+                a_.jmp(done);
+                a_.bind(nonNull);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_cstr_to_str");
+                a_.bind(done);
+                break;
+            }
+            case TypeKind::Unit:
+                a_.movImm(RAX, 0);
+                break;
+            default:
+                unsupported(fn->loc, "type '" + typeToString(rt) +
+                                         "' is not supported as an extern function return type");
+        }
+    }
+
     void evalCall(const ExprPtr& e) {
         ExprPtr callee = e->a;
         if (!callee) unsupported(e->loc, "internal error: call without callee");
@@ -2592,8 +2844,13 @@ struct X64Codegen::Impl {
                 }
                 FnDecl* fn = it->second;
                 if (fn->is_extern) {
-                    unsupported(e->loc, "extern \"C\" function '" + name +
-                                            "' is not supported by the x64 backend yet");
+                    // Direct extern "C" call: PLT/GOT import, String
+                    // conversions and C ABI return handling.
+                    std::vector<TypePtr> paramTypes;
+                    paramTypes.reserve(fn->resolved_params.size());
+                    for (auto& pt : fn->resolved_params) paramTypes.push_back(concrete(pt));
+                    emitExternCall(fn, paramTypes, e->args);
+                    return;
                 }
                 if (fn->is_method || fn->is_self_method) {
                     unsupported(e->loc, "method '" + name +
@@ -6221,7 +6478,10 @@ struct X64Codegen::Impl {
     // symbol; callers bind type arguments into subst_ beforehand.
     void emitFunctionBody(FnDecl* fn, const std::string& label) {
         if (fn->is_extern) {
-            unsupported(fn->loc, "extern \"C\" functions / FFI are not supported by the x64 backend yet");
+            // Direct calls go through evalCall -> emitExternCall; an extern
+            // declaration has no Hydrogen body to emit.
+            unsupported(fn->loc, "internal error: extern function '" + fn->name +
+                                     "' has no Hydrogen body");
         }
         if (!fn->body) {
             unsupported(fn->loc, "function '" + fn->name + "' has no body");
@@ -6474,6 +6734,109 @@ struct X64Codegen::Impl {
     // Entry point
     // ------------------------------------------------------------------
 
+    // FFI-only runtime helpers (emitted only when the program declares at
+    // least one extern "C" function, so the static ELF path is untouched):
+    //   h_rt_str_to_cstr(RDI = H String) -> RAX = NUL-terminated copy
+    //   h_rt_ffi_enter()  : save FS base, switch FS to the glibc TCB
+    //   h_rt_ffi_leave()  : restore FS base (preserves RAX/XMM0)
+    //   h_ffi_entry       : dynamic-ELF entry; captures the ld.so TCB, then
+    //                       jumps to _start (which clears FS for the H runtime)
+    void emitFfiRuntime() {
+        // h_rt_str_to_cstr: H strings keep their length at [ptr-8] and are not
+        // guaranteed NUL-terminated (concat/slice allocate len+8 bytes), so
+        // copy len bytes to a fresh bump-allocated buffer and append NUL.  A
+        // null H pointer behaves like the empty string.  The copy is owned by
+        // the H heap (C must not free it).
+        {
+            a_.bind("h_rt_str_to_cstr");
+            a_.push(RBP);
+            a_.mov(RBP, RSP);
+            a_.subImm(RSP, 32);  // stack stays 16-byte aligned
+            // [rbp-8]=src, [rbp-16]=len, [rbp-24]=dst, [rbp-32]=i
+            a_.mov(Mem::at(RBP, -8), RDI);
+            a_.movImm(RAX, 0);
+            a_.mov(Mem::at(RBP, -16), RAX);
+            std::string haveLen = newLabel("ffi_cstr_len");
+            a_.test(RDI, RDI);
+            a_.jcc(E, haveLen);
+            a_.mov(RAX, Mem::at(RDI, -8));
+            a_.mov(Mem::at(RBP, -16), RAX);
+            a_.bind(haveLen);
+            a_.mov(RDI, Mem::at(RBP, -16));
+            a_.addImm(RDI, 1);
+            a_.call("h_rt_alloc");
+            a_.mov(Mem::at(RBP, -24), RAX);
+            a_.movImm(RAX, 0);
+            a_.mov(Mem::at(RBP, -32), RAX);
+            std::string loop = newLabel("ffi_cstr_loop");
+            std::string done = newLabel("ffi_cstr_done");
+            a_.bind(loop);
+            a_.mov(R8, Mem::at(RBP, -32));
+            a_.mov(R9, Mem::at(RBP, -16));
+            a_.cmp(R8, R9);
+            a_.jcc(AE, done);
+            a_.mov(R9, Mem::at(RBP, -8));
+            a_.ldrb(R10, Mem::indexed(R9, R8, 1, 0));
+            a_.mov(R9, Mem::at(RBP, -24));
+            a_.strb(R10, Mem::indexed(R9, R8, 1, 0));
+            a_.inc(R8);
+            a_.mov(Mem::at(RBP, -32), R8);
+            a_.jmp(loop);
+            a_.bind(done);
+            a_.mov(R9, Mem::at(RBP, -24));
+            a_.mov(R8, Mem::at(RBP, -16));
+            a_.movImm(R10, 0);
+            a_.strb(R10, Mem::indexed(R9, R8, 1, 0));
+            a_.mov(RAX, Mem::at(RBP, -24));
+            a_.mov(RSP, RBP);
+            a_.pop(RBP);
+            a_.ret();
+        }
+        // h_rt_ffi_enter: read the current FS base (the H thread state: 0 on
+        // the main thread) into h_ffi_prev_state, then install the glibc TCB
+        // captured by h_ffi_entry.  arch_prctl(158) / ARCH_GET_FS=0x1003 /
+        // ARCH_SET_FS=0x1002; only caller-saved GPRs are clobbered, so the
+        // call site runs this before loading the argument registers.
+        {
+            a_.bind("h_rt_ffi_enter");
+            a_.movImm(RDI, 0x1003);
+            a_.leaSymbol(RSI, "h_ffi_prev_state");
+            a_.movImm(RAX, 158);
+            a_.syscall();
+            a_.movImm(RDI, 0x1002);
+            a_.movSymbol(RSI, "h_ffi_tcb");
+            a_.movImm(RAX, 158);
+            a_.syscall();
+            a_.ret();
+        }
+        // h_rt_ffi_leave: restore the H FS base saved by h_rt_ffi_enter.  The
+        // C return value in RAX is preserved (syscall clobbers only RCX/R11,
+        // and RAX is parked in R10 around the ARCH_SET_FS call); XMM0 is
+        // untouched.
+        {
+            a_.bind("h_rt_ffi_leave");
+            a_.mov(R10, RAX);
+            a_.movImm(RDI, 0x1002);
+            a_.movSymbol(RSI, "h_ffi_prev_state");
+            a_.movImm(RAX, 158);
+            a_.syscall();
+            a_.mov(RAX, R10);
+            a_.ret();
+        }
+        // Dynamic-ELF entry point: ld.so installed the glibc TCB in FS before
+        // jumping here.  Save it in h_ffi_tcb, then enter the normal _start,
+        // which clears FS to 0 so the H runtime still recognises the main
+        // thread (h_rt_panic / thread state checks).
+        {
+            a_.bind("h_ffi_entry");
+            a_.movImm(RDI, 0x1003);
+            a_.leaSymbol(RSI, "h_ffi_tcb");
+            a_.movImm(RAX, 158);
+            a_.syscall();
+            a_.jmp("_start");
+        }
+    }
+
     std::vector<uint8_t> run(bool testMode, X64Target target) {
         target_ = target;
         const bool windows = target_ == X64Target::Windows;
@@ -6495,12 +6858,94 @@ struct X64Codegen::Impl {
                 }
             }
         }
+        // FFI mode is chosen solely by the presence of extern "C" declarations.
+        // Programs without externs keep the exact static ELF path (buildElf at
+        // the end) and emit no FFI runtime helpers, globals or dynamic tables.
+        FnDecl* firstExtern = nullptr;
         for (FnDecl* fn : sem_.top_functions) {
             if (fn->is_extern) {
-                unsupported(fn->loc, windows
-                                         ? "extern \"C\" functions / FFI are not supported by the x86_64-windows target yet"
-                                         : "extern \"C\" functions / FFI are not supported by the x64 backend yet");
+                firstExtern = fn;
+                break;
             }
+        }
+        if (firstExtern && windows) {
+            unsupported(firstExtern->loc,
+                        "extern \"C\" functions / FFI are not supported by the x86_64-windows target yet");
+        }
+        if (firstExtern) {
+            if (ffi_.includes.empty()) {
+                // Same requirement/message as the ARM64 native backend.
+                unsupported(firstExtern->loc,
+                            "extern function '" + firstExtern->name +
+                                "' requires at least one header (use --include <header> or [ffi] "
+                                "includes in hydrogen.toml)");
+            }
+            std::string err;
+            if (!parseFfiAbiOverrides(ffi_.abiOverrides, ffiAbiOverrides_, err)) {
+                unsupported(firstExtern->loc, "native FFI: " + err);
+            }
+            // Parse the requested headers (best effort) and keep the first
+            // prototype per function name; prototypes drive ABI inference and
+            // signature validation (shared native_ffi code).
+            HeaderParseOutcome headers = parseFfiHeaders(ffi_.includes, ffi_.searchPaths);
+            ffiProtos_.clear();
+            for (CFunctionProto& proto : headers.prototypes) {
+                ffiProtos_.emplace(proto.name, std::move(proto));
+            }
+            // Validate every extern declaration that has a parsed prototype;
+            // mismatches are user errors (CompileError, like ARM64).
+            for (FnDecl* fn : sem_.top_functions) {
+                if (!fn->is_extern) continue;
+                auto pit = ffiProtos_.find(fn->name);
+                if (pit == ffiProtos_.end()) continue;
+                std::vector<FfiHType> hparams;
+                for (const TypePtr& ptIn : fn->resolved_params) {
+                    TypePtr pt = pruneType(ptIn);
+                    FfiHType ht = FfiHType::Unit;
+                    if (pt) {
+                        switch (pt->kind) {
+                            case TypeKind::Int: ht = FfiHType::Int; break;
+                            case TypeKind::Float: ht = FfiHType::Float; break;
+                            case TypeKind::Bool: ht = FfiHType::Bool; break;
+                            case TypeKind::String: ht = FfiHType::String; break;
+                            case TypeKind::Unit: ht = FfiHType::Unit; break;
+                            default: ht = FfiHType::Unit; break;
+                        }
+                    }
+                    hparams.push_back(ht);
+                }
+                TypePtr rt = pruneType(fn->resolved_ret);
+                FfiHType hret = FfiHType::Unit;
+                if (rt) {
+                    switch (rt->kind) {
+                        case TypeKind::Int: hret = FfiHType::Int; break;
+                        case TypeKind::Float: hret = FfiHType::Float; break;
+                        case TypeKind::Bool: hret = FfiHType::Bool; break;
+                        case TypeKind::String: hret = FfiHType::String; break;
+                        case TypeKind::Unit: hret = FfiHType::Unit; break;
+                        default: hret = FfiHType::Unit; break;
+                    }
+                }
+                std::string problem = checkFfiSignature(hparams, hret, pit->second);
+                if (!problem.empty()) {
+                    throw CompileError(fn->loc, "extern \"C\" function '" + fn->name + "': " + problem);
+                }
+            }
+            // Resolve --link / [ffi] libs: locate user DSOs, read DT_SONAME and
+            // build DT_NEEDED + DT_RUNPATH.  Unlocatable -l<name> values and
+            // static archives are reported as unsupported (same messages as
+            // ARM64: "native FFI: ...").
+            if (!resolveFfiLibraries(ffi_.libs, ffi_.searchPaths, ffiLinkPlan_, err)) {
+                unsupported(firstExtern->loc, "native FFI: " + err);
+            }
+            ffiNeeded_ = ffiLinkPlan_.needed;
+            ffiRunpaths_ = ffiLinkPlan_.runpaths;
+            // Globals used by the FFI FS-base bridge (see emitExternCall and
+            // the h_ffi_entry wrapper): ld.so's glibc TCB for the main thread,
+            // and the H thread state saved around each C call.
+            a_.addGlobal("h_ffi_tcb", 0);
+            a_.addGlobal("h_ffi_prev_state", 0);
+            ffiMode_ = true;
         }
         auto mainIt = sem_.functions.find("main");
         if (!testMode && mainIt == sem_.functions.end()) {
@@ -6514,10 +6959,12 @@ struct X64Codegen::Impl {
         // behaviour, so unsupported constructs in unreachable functions are
         // still diagnosed). Generic functions and methods are emitted on
         // demand from ensureFunction/ensureMethod, once per concrete
-        // type-argument set.
+        // type-argument set.  extern "C" declarations have no H body and are
+        // only reached through evalCall -> emitExternCall.
         if (!testMode) {
             for (FnDecl* fn : sem_.top_functions) {
                 if (fn->type_param_count != 0 || !fn->type_params.empty()) continue;
+                if (fn->is_extern) continue;
                 ensureFunction(fn, {});
             }
         }
@@ -6540,6 +6987,7 @@ struct X64Codegen::Impl {
         }
         subst_.clear();
         emitPendingHelpers();
+        if (ffiMode_) emitFfiRuntime();
         emitX64Start(a_, target_);
         if (windows) {
             // W0 imports: exactly the kernel32 entry points used by the
@@ -6551,6 +6999,41 @@ struct X64Codegen::Impl {
             auto img = a_.buildPe64("h_entry", imports, options);
             return img.bytes;
         }
+        if (ffiMode_) {
+            // Compile-time DSO symbol validation: every imported symbol must be
+            // defined (global/weak) in a located linked library or its
+            // dependency closure (including libc/libm).  Skipped when a linked
+            // library could not be located/parsed, so we never reject a
+            // program that ld.so can still resolve via LD_LIBRARY_PATH.
+            std::vector<std::string> symbols;
+            symbols.reserve(ffiImports_.size());
+            for (const FfiImport& imp : ffiImports_) symbols.push_back(imp.symbol);
+            std::string missing, searched;
+            if (!validateFfiSymbols(symbols, ffiLinkPlan_, missing, searched)) {
+                SourceLoc loc{};
+                for (FnDecl* fn : sem_.top_functions) {
+                    if (fn->is_extern && fn->name == missing) {
+                        loc = fn->loc;
+                        break;
+                    }
+                }
+                throw CompileError(loc, "extern \"C\" function '" + missing +
+                                            "' is not defined by the linked libraries (searched: " +
+                                            searched + ")");
+            }
+            x64::Asm::DynamicElfOptions opts;
+            opts.imports.reserve(ffiImports_.size());
+            for (const FfiImport& imp : ffiImports_) {
+                x64::Asm::DynamicImport di;
+                di.symbol = imp.symbol;
+                di.pltLabel = imp.pltLabel;
+                opts.imports.push_back(std::move(di));
+            }
+            opts.needed = ffiNeeded_;
+            opts.runpaths = ffiRunpaths_;
+            auto img = a_.buildDynamicElf("h_ffi_entry", opts);
+            return img.bytes;
+        }
         auto img = a_.buildElf("_start");
         return img.bytes;
     }
@@ -6560,8 +7043,8 @@ struct X64Codegen::Impl {
 // Public interface
 // ---------------------------------------------------------------------------
 
-X64Codegen::X64Codegen(Program& program, SemaResult& sema)
-    : impl_(std::make_unique<Impl>(program, sema)) {}
+X64Codegen::X64Codegen(Program& program, SemaResult& sema, NativeFfiOptions ffi)
+    : impl_(std::make_unique<Impl>(program, sema, std::move(ffi))) {}
 
 X64Codegen::~X64Codegen() = default;
 
