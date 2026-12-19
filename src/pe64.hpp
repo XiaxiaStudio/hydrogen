@@ -241,7 +241,7 @@ struct Options {
     uint16_t subsystemMinorVersion = 0;
     uint8_t linkerMajorVersion = 1;
     uint8_t linkerMinorVersion = 0;
-    uint64_t stackReserve = 0x100000;
+    uint64_t stackReserve = 0x800000;
     uint64_t stackCommit = 0x1000;
     uint64_t heapReserve = 0x100000;
     uint64_t heapCommit = 0x1000;

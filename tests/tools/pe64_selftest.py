@@ -180,7 +180,7 @@ DEFAULTS = {
     "subsystem_minor": 0,
     "linker_major": 1,
     "linker_minor": 0,
-    "stack_reserve": 0x100000,
+    "stack_reserve": 0x800000,
     "stack_commit": 0x1000,
     "heap_reserve": 0x100000,
     "heap_commit": 0x1000,
