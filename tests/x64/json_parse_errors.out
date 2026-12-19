@@ -1,0 +1,48 @@
+empty: err JSON parse error at byte 0: unexpected end of input
+space: err JSON parse error at byte 3: unexpected end of input
+badstr: err JSON parse error at byte 4: unterminated string
+badesc: err JSON parse error at byte 4: invalid escape sequence
+untermesc: err JSON parse error at byte 3: unterminated escape sequence
+ctrl: err JSON parse error at byte 3: unescaped control character in string
+u1: ok "é"
+u2: ok "😀"
+u3: err JSON parse error at byte 7: unpaired high surrogate
+u4: err JSON parse error at byte 7: unpaired low surrogate
+u5: err JSON parse error at byte 13: invalid low surrogate
+u6: err JSON parse error at byte 3: incomplete unicode escape
+u7: err JSON parse error at byte 6: invalid hex digit in unicode escape
+neg: ok -1
+negf: ok -0.0015
+lead0: err JSON parse error at byte 1: leading zero in number
+badnum: err JSON parse error at byte 1: invalid number
+badfrac: err JSON parse error at byte 2: invalid fraction
+badexp: err JSON parse error at byte 2: invalid exponent
+badexp2: err JSON parse error at byte 3: invalid exponent
+trail: err JSON parse error at byte 2: unexpected trailing characters
+lit: err JSON parse error at byte 0: invalid literal
+lit2: err JSON parse error at byte 0: invalid literal
+lit3: err JSON parse error at byte 5: unexpected trailing characters
+arrbad: err JSON parse error at byte 3: expected ',' or ']' in array
+arrunterm: err JSON parse error at byte 3: unexpected end of input
+objbad: err JSON parse error at byte 1: expected object key string
+objcol: err JSON parse error at byte 5: expected ':' after object key
+objsep: err JSON parse error at byte 7: expected ',' or '}' in object
+objunterm: err JSON parse error at byte 6: unterminated object
+over: err JSON parse error at byte 5: number out of range
+over2: ok 1.2345678901234568e+29
+under: ok 0.0
+sub: ok 5e-324
+sub2: ok 2.2250738585072014e-308
+min: ok 2.225073858507201e-308
+max: ok 1.7976931348623157e+308
+maxover: err JSON parse error at byte 22: number out of range
+dup: ok {"a":2}
+esc: ok "a\"b\\c/d\b\f\n\r\t"
+nul: ok "a\u0000b"
+bigint: ok 9223372036854775807
+mint: ok -9223372036854775808
+bigintover: ok 9223372036854775808.0
+obj: ok {"a":2,"m":3,"z":1}
+arr: ok [1,2.5,"x",true,false,null,[],{}]
+float0: ok -0.0
+float0b: ok 0.0

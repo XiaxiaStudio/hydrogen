@@ -1,0 +1,42 @@
+is false false false false false false true
+as true true true
+get_a 1 get_z true
+at0 true at9 true
+float_int 1 1.5
+arr 2 2
+obj 1 1
+strlen 1 1
+len_scalar 0
+pretty:
+{
+  "a": 1,
+  "b": "s",
+  "c": [
+    1,
+    2
+  ],
+  "d": {
+    "x": true
+  },
+  "e": 1.5,
+  "f": null,
+  "g": 2
+}
+built={"a":[true,"x",null,1.5,7],"b":2}
+builtp:
+{
+  "a": [
+    true,
+    "x",
+    null,
+    1.5,
+    7
+  ],
+  "b": 2
+}
+eq=true ne=true
+eq2=false
+nan=false
+arr2=[1, "q", null]
+map={k: false}
+str={"n":3}

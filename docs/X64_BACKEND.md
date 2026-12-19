@@ -1,6 +1,6 @@
 # Hydrogen x86-64 Linux 原生后端（设计契约与实施状态）
 
-> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map 部分：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回）。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与剩余限制见 §14，未发布。
+> 状态（0.5.0-dev）：x86-64 **编码器/ELF 生成器**（`src/x64.*`）、**系统调用运行时**（`src/x64_runtime.*`）与 **代码生成器**（`src/x64_codegen.*`）已完成阶段三 e 的 Map、IO/时间/进程/环境与 JSON 部分：在阶段三 a/b/c/d 的标量/控制流/函数/数组/字符串、struct/enum/Option/Result/`?`/match/guard/or-pattern、Float 格式化与数学、聚合格式化、String/Array 方法、`const` 惰性初始化、闭包/lambda 与函数值、Array/Option/Result 高阶方法、泛型单态化、trait/impl 方法与静态方法之上，新增 `Map<K, V>` 运行时（`src/x64_runtime.*` 的 `h_rt_map_*`，布局/语义与 ARM64 `src/native_rt_map.cpp` 一致）与代码生成（字面量、索引读写/复合赋值、全部内建方法、格式化、相等、深克隆与值语义、`Map` 作为泛型类型实参/聚合字段/`const`、经 `map[key]` 的数组增长写回），并新增 IO/文件/时间/进程/环境运行时（`h_rt_env`/`h_rt_read_line`/`h_rt_read_file`/`h_rt_write_file`/`h_rt_now_ms`/`h_rt_monotonic_ms`/`h_rt_clock`/`h_rt_sleep_ms`/`h_rt_exec`，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 逐字节一致）与 `Json` 运行时（`h_rt_json_*`，布局/解析/序列化/最短往返浮点/相等/访问器与 ARM64 `src/native_rt_json.cpp` 逐字节一致）及其代码生成接线。x86-64 通过 `--target=x86_64-linux` 选择（ARM64 主机交叉编译 + `qemu-x86_64-static` 验证；x86-64 主机为默认目标）。ARM64 默认目标与行为不变；当前覆盖与剩余限制见 §14/§15，未发布。
 
 ## 1. 目标与约束
 
@@ -228,6 +228,59 @@
 - ARM64 回归：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **198/198**；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）。
 - ASan/UBSan：`bash tests/run_sanitizers.sh`（sanitizer 编译器下前端扫描、native 与 x64 全部夹具）通过，x64 **102/102**、无 ASan/UBSan 报告。
 - 交叉验证局限同前：所有 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成，未在真实 x86-64 主机本地执行。
+
+## 15. 阶段三 e 实施状态：IO/时间/进程/环境与 JSON（0.5.0-dev）
+
+> 本节记录阶段三 e 的 IO/JSON 增量。改动集中在 `src/x64_runtime.{hpp,cpp}`（新增 IO/时间/进程运行时与 JSON 运行时，`h_rt_str_parse_float` 拆出核心与 JSON 包装，新增 `h_rt_realloc`）、`src/x64_codegen.cpp`（内置函数/Json 类型/方法/格式化/相等接线）、`tests/x64/**`、`tests/x64_corpus_audit.py` 与本文件。`src/x64.*`（编码器/ELF 生成器）、ARM64 后端（`src/native_*`）、解析/语义分析均未改动。§14.3 中 `Json`、IO/文件/时间/进程限制由本节解除；§14.3 其余限制（`Channel`/线程/`JoinHandle`、TCP/网络、FFI/`extern "C"`、`test` 模式、范围模式、结构体模式）保持不变。
+
+### 15.1 运行时（`src/x64_runtime.*`）
+
+- 新增 `emitX64IoRuntime`（全部为 Linux 系统调用，语义/错误文本与 ARM64 `src/native_rt_io.cpp` 一致）：
+  - `h_rt_realloc(RDI=old, RSI=newsize)`：bump 分配新块并复制 `min(oldTotal,newTotal)-16` 字节负载（供 `read_line`/`read_file`/`exec` 管道与 JSON 写入缓冲增长）。
+  - 文件：`h_rt_read_file`（`openat`/`read`/`close`；目录读取的 EISDIR 视为 EOF 得 `Ok("")`；错误 `cannot open file: ` / `failed to read file: `）、`h_rt_write_file`（`O_WRONLY|O_CREAT|O_TRUNC`、0666；循环写/重试 EINTR；错误 `cannot open file for writing: ` / `failed to write file: `）。
+  - 环境/标准输入：`h_rt_env`（envp 由 `h_argc`/`h_argv` 惰性推导，精确匹配 `NAME=value`，空前缀/空值/未设置语义同 ARM64）、`h_rt_read_line`（逐字节 `read(0)`；剥离 `\n`、保留 `\r`；空行 `Some("")`；EOF 返回剩余字节或 `None`；EINTR 重试；内嵌 NUL 保留）。
+  - 时间：`h_rt_now_ms`（CLOCK_REALTIME 毫秒）、`h_rt_monotonic_ms`（CLOCK_MONOTONIC 毫秒）、`h_rt_clock`（首次调用捕获 monotonic 纪元并返回 Float 秒，与 ARM64/`clock_epoch` 一致）、`h_rt_sleep_ms`（`nanosleep`，EINTR 重试，`ms <= 0` 立即返回）。
+  - 进程：`h_rt_exec(cmd, args)`（`pipe2` + `clone(SIGCHLD)` fork 语义 + `dup3` 重定向子进程 stdout + `execve` PATH 搜索（空 PATH 分量视为 `.`，PATH 未设置默认 `/bin:/usr/bin`）+ ENOEXEC `/bin/sh` 回退 + `wait4`；返回 `Ok(stdout)` / `command failed with exit code N` / `command failed with signal S` / `pipe: `、`fork: ` + glibc strerror 文本）。
+  - 内部辅助 `h_rt_io_make_block/_make_err1/_make_err2/_err_num/_to_cstr/_get_envp/_env_value_cstr/_build_candidates/_errno_str/_clock_ms/_clock_ns` 与 `h_rt_init_env(argc, argv)`。
+- 新增 `emitX64JsonRuntime`（标签、布局、语义、错误文本与输出与 ARM64 `src/native_rt_json.cpp` 一致）：
+  - 布局：Json = 8 字节指针指向 16 字节堆节点 `[tag, payload]`（0 Null / 1 Bool / 2 Int / 3 Float / 4 String / 5 Array / 6 Object = `Map<String,Json>`）；节点不可变，Json 值语义为共享指针（不克隆，与 ARM64 `needsClone` 相同）；`Result<Json,String>` / `Option<T>` 复用 16 字节 `[tag, payload]` 块。
+  - 构造器 `h_rt_json_null/bool/int/float/string/array/object`：bool 规范化为 0/1；`array` 经 `h_rt_arr_clone` 浅拷贝元素槽；`object` 经 `h_rt_map_clone(map, h_rt_str_eq, 0, 0)` 复制 map。
+  - 解析 `h_rt_json_parse`：ARM64 解析器逐步移植——字符串转义/`\uXXXX`/UTF-16 代理对/UTF-8 编码、拒绝未转义控制字符、严格 JSON 数字语法、整数优先（`h_rt_str_parse_int`）溢出回退 Float（`h_rt_str_parse_float_json`）、嵌套深度 >512 报错、重复对象 key 后者覆盖、错误格式 `JSON parse error at byte <pos>: <msg>` 与全部消息文本（含 `unexpected character 'c'`）与 ARM64 逐字节一致。
+  - 序列化 `h_rt_json_stringify` / `h_rt_json_stringify_pretty`（别名 `to_string`/`to_pretty`）：对象键经 `h_rt_map_keys` + `h_rt_arr_sort(keys, h_rt_str_cmp)` 按字节序排序；字符串转义 `\" \\ \b \f \n \r \t`、其他 <0x20 字节为小写 `\u00xx`；Int 经 `h_rt_i64_to_str`；Float 经 `h_rt_json__format_double`——ARM64 最短往返格式化算法的逐步移植（精确大整数十进制数字提取、1..17 位精度二分查找、p-1 的 floor/ceil 边界检查、libstdc++ `to_chars` 风格固定/科学计数选择、JSON `.0` 规则；非有限 -> `null`、±0 -> `0.0`/`-0.0`），往返测试调用 `h_rt_str_parse_float_core`。
+  - 相等 `h_rt_json_eq`（tag 必须相同，Int != Float；Float 有序 `==`（NaN 不等、±0 相等）；数组长度+逐元素；对象长度+每个 key 在对方存在且值相等（顺序无关））；谓词 `h_rt_json_is_*`；访问器 `h_rt_json_as_*`（`as_float` 接受 Int 并转换；`as_array`/`as_object` 返回拷贝）；`h_rt_json_get`/`h_rt_json_at`/`h_rt_json_len`。
+- `h_rt_str_parse_float` 拆分为核心 `h_rt_str_parse_float_core(RDI=String) -> RAX=status(0 ok / 1 overflow / 2 underflow-inexact / 3 invalid), RDX=bits` 与既有 `h_rt_str_parse_float` 包装（仅 status 0 -> Some，保持 `std::stod`/ERANGE 语义不变）；新增 `h_rt_str_parse_float_json`（status 0/2 -> Some，strtod-finite 语义）。全部新 helper 遵守 §3 调用约定（保留 RBX/RBP/R12-R15，调用/系统调用前 RSP 16 字节对齐）。
+
+### 15.2 代码生成（`src/x64_codegen.cpp`）
+
+- `Json` 成为受支持值类型：`checkValueType` 接受 `TypeKind::Json`、`typeKey` 为 `j`、`needsClone` 保持 false（不可变节点共享，与 ARM64 一致），可作为局部/参数/返回值/字段/数组元素/Map 值/泛型类型实参/`const`。
+- 内置函数：`env`、`read_line`、`read_file`、`write_file`、`now_ms`、`monotonic_ms`、`sleep_ms`、`exec`、`clock`（返回 XMM0 Float）、`json_parse`、`json_stringify`、`json_stringify_pretty`、`json_null`、`json_bool`、`json_int`、`json_float`、`json_string`、`json_array`、`json_object`。
+- Json 方法：`is_null/is_bool/is_int/is_float/is_string/is_array/is_object`、`as_bool/as_int/as_float/as_string/as_array/as_object`、`get`、`at`、`len`、`to_string`、`to_pretty`（参数个数与类型由 sema 检查，未知方法给 `Json method '...' is not supported by the x64 backend yet`）。
+- 相等：`==`/`!=` 走按类型 `h_eq_T*` 辅助（Json 辅助直接跳 `h_rt_json_eq`），嵌套在 struct/enum/Option/Result/Array/Map 中同样工作。
+- 格式化：`print/println/eprintln/format/str`、字面量与动态格式串、聚合内嵌 Json、Array/Map 中的 Json 均经 `h_rt_json_stringify`（与 ARM64 一致：Json 输出紧凑 JSON；嵌套聚合中同样如此）。
+- 值语义：Json 节点不可变，绑定/赋值/传参/返回/字段/元素共享节点指针；`Map<String,Json>`、`Array<Json>`、`json_object`/`json_array` 按 ARM64 规则复制容器并共享节点；`?`、`match`、`unwrap`、闭包捕获、`const` 等路径自然工作。
+- 保持 `x64 backend:` NativeUnsupported：`Channel`/`spawn`/`JoinHandle`/线程、TCP/DNS（`tcp_*`）、FFI/`extern "C"`、`test` 模式、范围模式、结构体模式、多态递归深度/实例化上限等。
+
+### 15.3 测试与夹具（`tests/x64/**`、`tests/x64_corpus_audit.py`）
+
+- 原不支持负例 `io.hy`、`json_value.hy` 转为正向夹具（删除 `tests/x64/unsupported/io.{hy,err}`、`json_value.{hy,err}`）；新增不支持负例 `tcp.hy`（`tcp_listen` 清晰 NativeUnsupported）。`tests/x64/unsupported/` 现保留 5 个负例（`channel`、`extern`、`polymorphic_recursion`、`tcp`、`thread_handle`）。
+- 新增正向夹具（`.out`/`.exit`/`.err` 均取自 ARM64 后端实际运行结果，逐字节核对）：
+  - `io`（移植 `tests/run/io.hy`：`args()`、`write_file`/`read_file`、缺失文件、`read_line()`、`env("HYDROGEN_TEST_ENV")`、`.hydrogen` 目录；附 `.args`/`.in`）
+  - `sys_builtins`（移植 `tests/run/sys_builtins.hy`：`monotonic_ms`/`sleep_ms`/`now_ms`/`exec("echo")`/`exec("/bin/false")`）
+  - `runtime_io_edges`（移植 `tests/native_probes/runtime_io_edges.hy`：目录 read/write 错误、缺失命令、`/bin/true`、`/bin/false`、`/tmp`、ENOEXEC `./noexec_fixture` 的 `/bin/sh` 回退、缺失脚本）
+  - `clock_epoch`（移植 `tests/native_probes/clock_epoch.hy`）
+  - `json_builtins`（移植 `tests/run/json_builtins.hy`）、`json_shortest_float`（移植 `tests/native_probes/json_shortest_float.hy`）、`json_value`（构造/解析/打印）、`json_types`（谓词/访问器/相等/pretty/嵌套 Array/Map/struct）、`json_parse_errors`（48 条解析错误与数字/字符串/unicode 边界）
+- `tests/x64/run_x64_tests.py`：为正向夹具增加最小 `.args`（shlex 切分）与 `.in`（stdin）支持；运行工作目录预先创建 `.hydrogen/` 与可执行 `noexec_fixture`（无 shebang 的文本脚本，供 ENOEXEC 回退测试）；程序运行环境为 `HYDROGEN_TEST_ENV=yes`、`PATH=/usr/bin:/bin`（编译器构建仍用 `PATH=/nonexistent` 证明无外部工具链）。`tests/x64_corpus_audit.py` 同步：为 `tests/native_probes/runtime_io_edges.hy` 准备 `.hydrogen/x64_audit_io/noexec_fixture` 工作目录，运行期设置 `PATH=/usr/bin:/bin`，并创建 `.hydrogen/`（供 `tests/run/io.hy` 使用）。
+- 差分核验（未提交的临时程序，ARM64 直接运行 vs x64 build + `qemu-x86_64-static`，逐字节比较 stdout/stderr/exit code）：IO 边界（env 空前缀/空值/未设置、read_line 空行/无换行/EOF、空文件/16 KB 文件/`/dev/full`/缺失目录、exec NUL 输出/6 KB 输出/退出码 42/信号 15/绝对路径/ENOEXEC/目录）；JSON（解析错误与数字/字符串/unicode 边界约 50 例、1000+ 随机与边界 double 的解析-反向格式化往返、深度 512/513 嵌套、300 元素数组、200 键对象、以及解析/格式化/访问器/构造器/pretty/Map/Array/struct/Option/Result/`?`/`str` 集成场景），全部逐字节一致。
+
+### 15.4 验证
+
+- `make -j4`（clean）：成功，`-Wall -Wextra` 无警告。
+- `python3 tests/x64/run_x64_tests.py`：**138 passed, 0 failed**（116 个正向/panic 夹具 + 5 个不支持负例 + 17 项 CLI/ELF 检查；阶段三 e Map 基线为 130）。新增 7 个正向夹具（`sys_builtins`、`runtime_io_edges`、`clock_epoch`、`json_builtins`、`json_shortest_float`、`json_types`、`json_parse_errors`），2 个原负例（`io`、`json_value`）转为正向，新增 1 个不支持负例（`tcp`）。
+- 全量语言用例审计（`python3 tests/x64_corpus_audit.py`，145 个 `.hy`）：**124 个编译成功且 124/124 与 golden stdout/exit/stderr 一致**；21 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**（阶段三 e Map 基线 118/27；本阶段解锁 `tests/run/io`、`json_builtins`、`sys_builtins` 与 `tests/native_probes/clock_epoch`、`json_shortest_float`、`runtime_io_edges` 共 6 例）。剩余 21 个为 Channel/线程/FFI/范围模式/结构体模式的清晰 NativeUnsupported。
+- ARM64/合并后回归：`python3 tests/run_tests.py` **364 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **237/237**（报告仅时间戳/哈希/耗时变化，已恢复以免无意义 churn）；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）；`python3 tests/x64_large_frame_diff.py` **cases=20 failures=0**。
+- 真实 x86-64 验证（WSL2）：`remote_run.py --host win --target x86_64-linux --platform wsl --suite x64` **116 passed, 0 failed, 0 skipped**；`--suite corpus`（run + probes 共 130 个夹具）**109 passed, 0 failed, 21 skipped**（21 个为清晰的 `x64 backend:` NativeUnsupported 构建诊断，与本地 corpus 审计一致）。
+- ASan/UBSan：`bash tests/run_sanitizers.sh` 通过（sanitizer 编译器下前端扫描、native 后端构建扫描、native 程序管线扫描与 x64 全部夹具），x64 **138/138**，无 ASan/UBSan 报告。
+- 交叉验证局限同前：除 WSL2 真实 x86-64 验证外，其余 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成；裸机 x86-64 主机仍不可用。
 
 ## 14. 阶段三 e 实施状态：`Map<K, V>`（0.5.0-dev）
 

@@ -256,6 +256,7 @@ struct X64Codegen::Impl {
             case TypeKind::String:
             case TypeKind::Unit:
             case TypeKind::Never:
+            case TypeKind::Json:
                 return;
             case TypeKind::Array:
                 if (t->args.empty()) {
@@ -579,6 +580,7 @@ struct X64Codegen::Impl {
             case TypeKind::String: return "s";
             case TypeKind::Unit: return "u";
             case TypeKind::Never: return "n";
+            case TypeKind::Json: return "j";
             case TypeKind::Array:
                 return "a[" +
                        (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
@@ -1201,7 +1203,8 @@ struct X64Codegen::Impl {
             return;
         }
         if ((lt->kind == TypeKind::Struct || lt->kind == TypeKind::Enum ||
-             lt->kind == TypeKind::Array || lt->kind == TypeKind::Map) &&
+             lt->kind == TypeKind::Array || lt->kind == TypeKind::Map ||
+             lt->kind == TypeKind::Json) &&
             lt->kind == rt->kind) {
             if (op != "==" && op != "!=") {
                 unsupported(e->loc, "ordering comparison on type '" + typeToString(lt) +
@@ -4102,6 +4105,56 @@ struct X64Codegen::Impl {
                 return;
             }
         }
+        if (rt->kind == TypeKind::Json) {
+            // Json methods mirror ARM64 emitJsonMethod: predicates/accessors
+            // and to_string/to_pretty take no arguments; len takes none; get
+            // (key) and at (index) pass the receiver + argument to the runtime.
+            if (name == "is_null" || name == "is_bool" || name == "is_int" ||
+                name == "is_float" || name == "is_string" || name == "is_array" ||
+                name == "is_object" || name == "as_bool" || name == "as_int" ||
+                name == "as_float" || name == "as_string" || name == "as_array" ||
+                name == "as_object") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_json_" + name);
+                return;
+            }
+            if (name == "to_string") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_json_to_string");
+                return;
+            }
+            if (name == "to_pretty") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_json_to_pretty");
+                return;
+            }
+            if (name == "len") {
+                need(0);
+                evalExpr(e->a);
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_json_len");
+                return;
+            }
+            if (name == "get" || name == "at") {
+                need(1);
+                int recvSlot = allocSlot();
+                evalExpr(e->a);
+                a_.mov(slotMem(recvSlot), RAX);
+                evalExpr(e->args[0]);
+                a_.mov(RSI, RAX);
+                a_.mov(RDI, slotMem(recvSlot));
+                a_.call(name == "get" ? "h_rt_json_get" : "h_rt_json_at");
+                return;
+            }
+            unsupported(e->loc, "Json method '" + name +
+                                    "' is not supported by the x64 backend yet");
+        }
         unsupported(e->loc, "method '" + name + "' on type '" + typeToString(rt) +
                                 "' is not supported by the x64 backend yet");
     }
@@ -4137,6 +4190,10 @@ struct X64Codegen::Impl {
                 a_.call("h_rt_float_to_str");
                 return;
             }
+            case TypeKind::Json:
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_json_stringify");
+                return;
             case TypeKind::Function:
                 // Matches ARM64: `str` of a function value (only reachable
                 // through `str()`/dynamic formatting on a generic or
@@ -4498,6 +4555,106 @@ struct X64Codegen::Impl {
         if (name == "args") {
             need(0);
             a_.call("h_rt_build_args");
+            return;
+        }
+        if (name == "env") {
+            need(1);
+            evalExpr(e->args[0]);
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_env");
+            return;
+        }
+        if (name == "read_line") {
+            need(0);
+            a_.call("h_rt_read_line");
+            return;
+        }
+        if (name == "read_file") {
+            need(1);
+            evalExpr(e->args[0]);
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_read_file");
+            return;
+        }
+        if (name == "write_file") {
+            need(2);
+            evalExpr(e->args[0]);
+            int pathSlot = allocSlot();
+            a_.mov(slotMem(pathSlot), RAX);
+            evalExpr(e->args[1]);
+            a_.mov(RSI, RAX);
+            a_.mov(RDI, slotMem(pathSlot));
+            a_.call("h_rt_write_file");
+            return;
+        }
+        if (name == "now_ms") {
+            need(0);
+            a_.call("h_rt_now_ms");
+            return;
+        }
+        if (name == "monotonic_ms") {
+            need(0);
+            a_.call("h_rt_monotonic_ms");
+            return;
+        }
+        if (name == "sleep_ms") {
+            need(1);
+            evalExpr(e->args[0]);
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_sleep_ms");
+            a_.movImm(RAX, 0);
+            return;
+        }
+        if (name == "exec") {
+            need(2);
+            evalExpr(e->args[0]);
+            int cmdSlot = allocSlot();
+            a_.mov(slotMem(cmdSlot), RAX);
+            evalExpr(e->args[1]);
+            a_.mov(RSI, RAX);
+            a_.mov(RDI, slotMem(cmdSlot));
+            a_.call("h_rt_exec");
+            return;
+        }
+        if (name == "clock") {
+            need(0);
+            a_.call("h_rt_clock");
+            a_.movqToXmm(XMM0, RAX);
+            return;
+        }
+        if (name == "json_parse") {
+            need(1);
+            evalExpr(e->args[0]);
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_json_parse");
+            return;
+        }
+        if (name == "json_stringify" || name == "json_stringify_pretty") {
+            need(1);
+            evalExpr(e->args[0]);
+            a_.mov(RDI, RAX);
+            a_.call(name == "json_stringify" ? "h_rt_json_stringify"
+                                             : "h_rt_json_stringify_pretty");
+            return;
+        }
+        if (name == "json_null") {
+            need(0);
+            a_.call("h_rt_json_null");
+            return;
+        }
+        if (name == "json_float") {
+            need(1);
+            evalExpr(e->args[0]);
+            a_.movqFromXmm(RDI, XMM0);
+            a_.call("h_rt_json_float");
+            return;
+        }
+        if (name == "json_bool" || name == "json_int" || name == "json_string" ||
+            name == "json_array" || name == "json_object") {
+            need(1);
+            evalExpr(e->args[0]);
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_json_" + name.substr(5));
             return;
         }
         if (name == "len") {
@@ -5264,6 +5421,10 @@ struct X64Codegen::Impl {
             a_.ret();
             return;
         }
+        if (t->kind == TypeKind::Json) {
+            a_.jmp("h_rt_json_eq");
+            return;
+        }
         if (t->kind == TypeKind::Function) {
             unsupported(SourceLoc{}, "equality for type '" + typeToString(t) +
                                          "' is not supported by the x64 backend yet");
@@ -5463,6 +5624,12 @@ struct X64Codegen::Impl {
         if (!t) {
             loadStrValue(RAX, "");
             a_.ret();
+            return;
+        }
+        if (t->kind == TypeKind::Json) {
+            // JSON aggregates format as their compact JSON encoding
+            // (matches ARM64 emitStrHelper: tail-call h_rt_json_stringify).
+            a_.jmp("h_rt_json_stringify");
             return;
         }
         if (t->kind == TypeKind::Function) {

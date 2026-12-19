@@ -1701,6 +1701,4863 @@ void emitX64MapRuntime(Asm& a, X64RuntimeData& data) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// IO / time / process runtime (x86-64 machine code).
+//
+// Mirrors src/native_rt_io.cpp and src/native_rt_io.hpp (Linux syscalls only,
+// no libc): environment lookup (envp derived lazily from h_argc/h_argv),
+// read_line, read_file/write_file, now_ms/monotonic_ms/clock, sleep_ms and
+// fork+execvp-style subprocess capture with a pipe.
+//
+// Calling convention (same as the rest of the x64 runtime): integer/pointer
+// arguments in RDI, RSI, RDX, RCX, R8, R9 and the result in RAX (second result
+// RDX).  RBX/RBP/R12-R15 and RSP are preserved; helper frames keep RSP
+// 16-byte aligned before every call/syscall.
+//
+// Labels emitted:
+//   h_rt_realloc(RDI=old ptr, RSI=newsize) -> RAX=new ptr
+//   h_rt_env(RDI=name String) -> RAX=Option<String>
+//   h_rt_init_env(RDI=argc, RSI=argv)
+//   h_rt_read_line() -> RAX=Option<String>
+//   h_rt_read_file(RDI=path String) -> RAX=Result<String,String>
+//   h_rt_write_file(RDI=path String, RSI=content String) -> RAX=Result<Unit,String>
+//   h_rt_now_ms() -> RAX=Int (CLOCK_REALTIME ms)
+//   h_rt_monotonic_ms() -> RAX=Int (CLOCK_MONOTONIC ms)
+//   h_rt_clock() -> RAX=Float bits (monotonic seconds since first call)
+//   h_rt_sleep_ms(RDI=ms) -> RAX=0
+//   h_rt_exec(RDI=cmd String, RSI=args Array<String>) -> RAX=Result<String,String>
+// Internal helpers: h_rt_io_make_block/_make_err1/_make_err2/_err_num/
+//   _to_cstr/_get_envp/_env_value_cstr/_build_candidates/_errno_str/
+//   _clock_ms/_clock_ns.
+// ---------------------------------------------------------------------------
+void emitX64IoRuntime(Asm& a) {
+    using namespace x64;
+    auto St = [&](int off, int reg) { a.mov(Mem::at(RBP, off), reg); };
+    auto epilogue = [&]() {
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    };
+
+    // Static data: H strings (len header + bytes + NUL) and globals.
+    const std::string sPath = a.addString("PATH");
+    const std::string sDefaultPath = a.addString("/bin:/usr/bin");
+    const std::string sReadOpen = a.addString("cannot open file: ");
+    const std::string sReadFail = a.addString("failed to read file: ");
+    const std::string sWriteOpen = a.addString("cannot open file for writing: ");
+    const std::string sWriteFail = a.addString("failed to write file: ");
+    const std::string sPipeErr = a.addString("pipe: ");
+    const std::string sForkErr = a.addString("fork: ");
+    const std::string sShell = a.addString("/bin/sh");
+    const std::string sUnknownErr = a.addString("Unknown error ");
+    const std::string sExitPrefix = a.addString("command failed with exit code ");
+    const std::string sSigPrefix = a.addString("command failed with signal ");
+    const std::string sCmdFailed = a.addString("command failed");
+    const std::string sErrPerm = a.addString("Operation not permitted");
+    const std::string sErrNoent = a.addString("No such file or directory");
+    const std::string sErrBadf = a.addString("Bad file descriptor");
+    const std::string sErrAgain = a.addString("Resource temporarily unavailable");
+    const std::string sErrNomem = a.addString("Cannot allocate memory");
+    const std::string sErrAcces = a.addString("Permission denied");
+    const std::string sErrInval = a.addString("Invalid argument");
+    const std::string sErrNfile = a.addString("Too many open files in system");
+    const std::string sErrMfile = a.addString("Too many open files");
+    const std::string sErrNosys = a.addString("Function not implemented");
+    a.addGlobal("h_io_envp", 0);
+    a.addGlobal("h_io_empty_envp", 0);
+    a.addGlobal("h_io_clock_start_ns", 0);
+
+    auto hstr = [&](int reg, const std::string& header) {
+        a.movAbs(reg, header);
+        a.addImm(reg, 8);
+    };
+
+    // ------------------------------------------------------------------
+    // h_rt_realloc(RDI=old ptr, RSI=newsize) -> RAX=new ptr.
+    // Allocates a new block (h_rt_alloc; OOM panics) and copies the payload
+    // bytes (the smaller of the old/new total minus the 16-byte header).
+    // A null old pointer just allocates.
+    // ------------------------------------------------------------------
+    {
+        std::string lNoOld = a.newLabel("re_noold");
+        std::string lDone = a.newLabel("re_done");
+        std::string lLoop = a.newLabel("re_loop");
+        std::string lCopied = a.newLabel("re_copied");
+        a.bind("h_rt_realloc");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.test(RDI, RDI);
+        a.jcc(E, lNoOld);
+        St(-8, RDI);  // old
+        a.mov(R8, Mem::at(RDI, -8));
+        St(-16, R8);  // old total
+        a.mov(RDI, RSI);
+        a.call("h_rt_alloc");
+        St(-24, RAX);  // new ptr
+        a.mov(R9, Mem::at(RAX, -8));  // new total
+        a.mov(R8, Mem::at(RBP, -16));
+        a.cmp(R8, R9);
+        a.cmov(A, R8, R9);  // R8 = min(oldTotal, newTotal)
+        a.subImm(R8, 16);   // payload bytes to copy
+        a.test(R8, R8);
+        a.jcc(LE, lDone);
+        a.mov(RSI, Mem::at(RBP, -8));
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.bind(lLoop);
+        a.mov(RAX, Mem::at(RSI, 0));
+        a.mov(Mem::at(RDI, 0), RAX);
+        a.subImm(R8, 8);
+        a.jcc(LE, lCopied);
+        a.addImm(RSI, 8);
+        a.addImm(RDI, 8);
+        a.jmp(lLoop);
+        a.bind(lCopied);
+        a.bind(lDone);
+        a.mov(RAX, Mem::at(RBP, -24));
+        epilogue();
+        a.bind(lNoOld);
+        a.mov(RDI, RSI);
+        a.call("h_rt_alloc");
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // Internal helpers
+    // ------------------------------------------------------------------
+
+    // h_rt_io_make_block(RDI=tag, RSI=payload) -> RAX = 16-byte block
+    {
+        a.bind("h_rt_io_make_block");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        St(-8, RDI);
+        St(-16, RSI);
+        a.movImm(RDI, 16);
+        a.call("h_rt_alloc");
+        a.mov(R8, Mem::at(RBP, -8));
+        a.mov(Mem::at(RAX, 0), R8);
+        a.mov(R8, Mem::at(RBP, -16));
+        a.mov(Mem::at(RAX, 8), R8);
+        epilogue();
+    }
+
+    // h_rt_io_make_err1(RDI=msg String) -> Result Err(msg)
+    {
+        a.bind("h_rt_io_make_err1");
+        a.mov(RSI, RDI);
+        a.movImm(RDI, 1);
+        a.jmp("h_rt_io_make_block");
+    }
+
+    // h_rt_io_make_err2(RDI=prefix String, RSI=arg String) -> Result Err(prefix+arg)
+    {
+        a.bind("h_rt_io_make_err2");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        St(-8, RDI);
+        St(-16, RSI);
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.call("h_rt_str_concat");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 1);
+        a.call("h_rt_io_make_block");
+        epilogue();
+    }
+
+    // h_rt_io_err_num(RDI=prefix String, RSI=Int) -> Result Err(prefix+decimal(x))
+    {
+        a.bind("h_rt_io_err_num");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        St(-8, RDI);
+        a.mov(RDI, RSI);
+        a.call("h_rt_i64_to_str");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.call("h_rt_str_concat");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 1);
+        a.call("h_rt_io_make_block");
+        epilogue();
+    }
+
+    // h_rt_io_to_cstr(RDI=String) -> RAX = heap char* with trailing NUL
+    {
+        const int S_SRC = -8, S_LEN = -16, S_DST = -24, S_I = -32;
+        std::string lLoop = a.newLabel("c2s_loop");
+        std::string lDone = a.newLabel("c2s_done");
+        a.bind("h_rt_io_to_cstr");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        St(S_SRC, RDI);
+        a.mov(R8, Mem::at(RDI, -8));
+        St(S_LEN, R8);
+        a.mov(RDI, R8);
+        a.inc(RDI);
+        a.call("h_rt_alloc");
+        St(S_DST, RAX);
+        a.movImm(R8, 0);
+        St(S_I, R8);
+        a.bind(lLoop);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.cmp(R8, R9);
+        a.jcc(AE, lDone);
+        a.mov(R10, Mem::at(RBP, S_SRC));
+        a.add(R10, R8);
+        a.ldrb(R11, R10, 0);
+        a.mov(R10, Mem::at(RBP, S_DST));
+        a.add(R10, R8);
+        a.strb(R11, R10, 0);
+        a.inc(R8);
+        St(S_I, R8);
+        a.jmp(lLoop);
+        a.bind(lDone);
+        a.mov(R10, Mem::at(RBP, S_DST));
+        a.mov(R8, Mem::at(RBP, S_LEN));
+        a.add(R10, R8);
+        a.movImm(R11, 0);
+        a.strb(R11, R10, 0);
+        a.mov(RAX, Mem::at(RBP, S_DST));
+        epilogue();
+    }
+
+    // h_rt_io_get_envp() -> RAX = envp (lazy derivation from h_argc/h_argv)
+    {
+        std::string lHave = a.newLabel("ge_have");
+        std::string lEmpty = a.newLabel("ge_empty");
+        a.bind("h_rt_io_get_envp");
+        a.movSymbol(RAX, "h_io_envp");
+        a.test(RAX, RAX);
+        a.jcc(NE, lHave);
+        a.movSymbol(R8, "h_argc");
+        a.movSymbol(R9, "h_argv");
+        a.test(R9, R9);
+        a.jcc(E, lEmpty);
+        a.addImm(R8, 1);
+        a.shlImm(R8, 3);
+        a.add(R8, R9);
+        a.mov(RAX, R8);
+        a.movSymbolStore("h_io_envp", RAX);
+        a.jmp(lHave);
+        a.bind(lHave);
+        a.ret();
+        a.bind(lEmpty);
+        a.movAbs(RAX, "h_io_empty_envp");
+        a.ret();
+    }
+
+    // h_rt_io_env_value_cstr(RDI=name C string) -> RAX = value C string or 0
+    {
+        const int S_NAME = -8, S_CUR = -16, S_ENTRY = -24, S_I = -32;
+        std::string lLoop = a.newLabel("ev_loop");
+        std::string lCmp = a.newLabel("ev_cmp");
+        std::string lEq = a.newLabel("ev_eq");
+        std::string lNext = a.newLabel("ev_next");
+        std::string lNone = a.newLabel("ev_none");
+        a.bind("h_rt_io_env_value_cstr");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        St(S_NAME, RDI);
+        a.call("h_rt_io_get_envp");
+        St(S_CUR, RAX);
+        a.bind(lLoop);
+        a.mov(R8, Mem::at(RBP, S_CUR));
+        a.mov(R9, Mem::at(R8, 0));
+        a.test(R9, R9);
+        a.jcc(E, lNone);
+        St(S_ENTRY, R9);
+        a.movImm(R10, 0);
+        St(S_I, R10);
+        a.bind(lCmp);
+        a.mov(R10, Mem::at(RBP, S_I));
+        a.mov(R8, Mem::at(RBP, S_NAME));
+        a.add(R8, R10);
+        a.ldrb(R11, R8, 0);
+        a.test(R11, R11);
+        a.jcc(E, lEq);
+        a.mov(R9, Mem::at(RBP, S_ENTRY));
+        a.add(R9, R10);
+        a.ldrb(RAX, R9, 0);
+        a.cmp(R11, RAX);
+        a.jcc(NE, lNext);
+        a.inc(R10);
+        St(S_I, R10);
+        a.jmp(lCmp);
+        a.bind(lEq);
+        a.mov(R10, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_ENTRY));
+        a.add(R9, R10);
+        a.ldrb(RAX, R9, 0);
+        a.cmpImm(RAX, 61);  // '='
+        a.jcc(NE, lNext);
+        a.mov(RAX, R9);
+        a.addImm(RAX, 1);
+        epilogue();
+        a.bind(lNext);
+        a.mov(R8, Mem::at(RBP, S_CUR));
+        a.addImm(R8, 8);
+        St(S_CUR, R8);
+        a.jmp(lLoop);
+        a.bind(lNone);
+        a.xor_(RAX, RAX);
+        epilogue();
+    }
+
+    // h_rt_io_build_candidates(RDI=cmd C string, RSI=cmdLen) -> RAX = NULL-
+    // terminated char* array of execve candidate paths (PATH search).
+    {
+        const int S_CMD = -8, S_LEN = -16, S_PATH = -24, S_COUNT = -32, S_ARR = -40,
+                  S_OUT = -48, S_CUR = -56, S_COMPLEN = -64, S_NEXT = -72,
+                  S_CAND = -88;
+        std::string lSlashLoop = a.newLabel("bc_slash");
+        std::string lHasSlash = a.newLabel("bc_hasslash");
+        std::string lNoSlash = a.newLabel("bc_noslash");
+        std::string lDone = a.newLabel("bc_done");
+        std::string lPathOk = a.newLabel("bc_pathok");
+        std::string lCntLoop = a.newLabel("bc_cnt");
+        std::string lCntNext = a.newLabel("bc_cntnext");
+        std::string lCntDone = a.newLabel("bc_cntdone");
+        std::string lCompLoop = a.newLabel("bc_comp");
+        std::string lScanLoop = a.newLabel("bc_scan");
+        std::string lScanEnd = a.newLabel("bc_scanend");
+        std::string lHaveLen = a.newLabel("bc_havelen");
+        std::string lCopyComp = a.newLabel("bc_copycomp");
+        std::string lCopyCompLoop = a.newLabel("bc_copycomploop");
+        std::string lCopyCompDone = a.newLabel("bc_copycompdone");
+        std::string lCopySep = a.newLabel("bc_copysep");
+        std::string lCmdCopyLoop = a.newLabel("bc_cmdloop");
+        std::string lCmdCopyDone = a.newLabel("bc_cmddone");
+        std::string lCompDone = a.newLabel("bc_compdone");
+        a.bind("h_rt_io_build_candidates");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 112);
+        St(S_CMD, RDI);
+        St(S_LEN, RSI);
+        a.movImm(R8, 0);
+        a.bind(lSlashLoop);
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.cmp(R8, R9);
+        a.jcc(AE, lNoSlash);
+        a.mov(R10, Mem::at(RBP, S_CMD));
+        a.add(R10, R8);
+        a.ldrb(R11, R10, 0);
+        a.cmpImm(R11, 47);  // '/'
+        a.jcc(E, lHasSlash);
+        a.inc(R8);
+        a.jmp(lSlashLoop);
+        a.bind(lHasSlash);
+        a.movImm(RDI, 16);
+        a.call("h_rt_alloc");
+        a.mov(R8, Mem::at(RBP, S_CMD));
+        a.mov(Mem::at(RAX, 0), R8);
+        a.movImm(R8, 0);
+        a.mov(Mem::at(RAX, 8), R8);
+        a.jmp(lDone);
+        a.bind(lNoSlash);
+        hstr(RDI, sPath);
+        a.call("h_rt_io_env_value_cstr");
+        a.test(RAX, RAX);
+        a.jcc(NE, lPathOk);
+        hstr(RAX, sDefaultPath);
+        a.bind(lPathOk);
+        St(S_PATH, RAX);
+        // Count ':'-separated components.
+        a.movImm(R8, 1);
+        a.mov(R9, RAX);
+        a.bind(lCntLoop);
+        a.ldrb(R10, R9, 0);
+        a.test(R10, R10);
+        a.jcc(E, lCntDone);
+        a.cmpImm(R10, 58);  // ':'
+        a.jcc(NE, lCntNext);
+        a.inc(R8);
+        a.bind(lCntNext);
+        a.inc(R9);
+        a.jmp(lCntLoop);
+        a.bind(lCntDone);
+        St(S_COUNT, R8);
+        a.mov(RDI, R8);
+        a.addImm(RDI, 1);
+        a.shlImm(RDI, 3);
+        a.call("h_rt_alloc");
+        St(S_ARR, RAX);
+        a.movImm(R8, 0);
+        St(S_OUT, R8);
+        a.mov(R8, Mem::at(RBP, S_PATH));
+        St(S_CUR, R8);
+        a.bind(lCompLoop);
+        a.mov(R8, Mem::at(RBP, S_CUR));
+        a.bind(lScanLoop);
+        a.ldrb(R9, R8, 0);
+        a.test(R9, R9);
+        a.jcc(E, lScanEnd);
+        a.cmpImm(R9, 58);  // ':'
+        a.jcc(E, lScanEnd);
+        a.inc(R8);
+        a.jmp(lScanLoop);
+        a.bind(lScanEnd);
+        a.mov(R10, Mem::at(RBP, S_CUR));
+        a.mov(R11, R8);
+        a.sub(R11, R10);  // compLen
+        St(S_COMPLEN, R11);
+        St(S_NEXT, R8);
+        a.test(R11, R11);
+        a.jcc(NE, lHaveLen);
+        a.movImm(R11, 1);
+        a.bind(lHaveLen);
+        a.mov(RDI, R11);
+        a.addImm(RDI, 1);
+        a.mov(RDX, Mem::at(RBP, S_LEN));
+        a.add(RDI, RDX);
+        a.call("h_rt_alloc");
+        St(S_CAND, RAX);
+        a.mov(R9, Mem::at(RBP, S_CUR));
+        a.mov(R10, Mem::at(RBP, S_COMPLEN));
+        a.test(R10, R10);
+        a.jcc(NE, lCopyComp);
+        // Empty component -> ".".
+        a.movImm(R11, 46);
+        a.strb(R11, RAX, 0);
+        a.addImm(RAX, 1);
+        a.jmp(lCopySep);
+        a.bind(lCopyComp);
+        a.mov(R11, RAX);  // dst
+        a.movImm(R8, 0);
+        a.bind(lCopyCompLoop);
+        a.cmp(R8, R10);
+        a.jcc(AE, lCopyCompDone);
+        a.mov(RSI, R9);
+        a.add(RSI, R8);
+        a.ldrb(RAX, RSI, 0);
+        a.mov(RSI, R11);
+        a.add(RSI, R8);
+        a.strb(RAX, RSI, 0);
+        a.inc(R8);
+        a.jmp(lCopyCompLoop);
+        a.bind(lCopyCompDone);
+        a.mov(RAX, R11);
+        a.add(RAX, R10);
+        a.bind(lCopySep);
+        a.movImm(R11, 47);
+        a.strb(R11, RAX, 0);
+        a.inc(RAX);
+        // Append the command bytes.
+        a.mov(R9, Mem::at(RBP, S_CMD));
+        a.mov(R10, Mem::at(RBP, S_LEN));
+        a.movImm(R8, 0);
+        a.bind(lCmdCopyLoop);
+        a.cmp(R8, R10);
+        a.jcc(AE, lCmdCopyDone);
+        a.mov(RSI, R9);
+        a.add(RSI, R8);
+        a.ldrb(R11, RSI, 0);
+        a.mov(RSI, RAX);
+        a.add(RSI, R8);
+        a.strb(R11, RSI, 0);
+        a.inc(R8);
+        a.jmp(lCmdCopyLoop);
+        a.bind(lCmdCopyDone);
+        a.add(RAX, R10);
+        a.movImm(R11, 0);
+        a.strb(R11, RAX, 0);
+        a.mov(R8, Mem::at(RBP, S_ARR));
+        a.mov(R9, Mem::at(RBP, S_OUT));
+        a.mov(R10, Mem::at(RBP, S_CAND));
+        a.mov(Mem::indexed(R8, R9, 8, 0), R10);
+        a.inc(R9);
+        St(S_OUT, R9);
+        a.mov(R8, Mem::at(RBP, S_NEXT));
+        a.ldrb(R9, R8, 0);
+        a.test(R9, R9);
+        a.jcc(E, lCompDone);
+        a.inc(R8);
+        St(S_CUR, R8);
+        a.jmp(lCompLoop);
+        a.bind(lCompDone);
+        a.mov(R8, Mem::at(RBP, S_ARR));
+        a.mov(R9, Mem::at(RBP, S_OUT));
+        a.movImm(R10, 0);
+        a.mov(Mem::indexed(R8, R9, 8, 0), R10);
+        a.mov(RAX, R8);
+        a.bind(lDone);
+        epilogue();
+    }
+
+    // h_rt_io_errno_str(RDI=positive errno) -> RAX = H String (glibc text)
+    {
+        struct ErrEnt {
+            int code;
+            const std::string* text;
+        };
+        ErrEnt ents[] = {
+            {1, &sErrPerm},   {2, &sErrNoent},  {9, &sErrBadf},   {11, &sErrAgain},
+            {12, &sErrNomem}, {13, &sErrAcces}, {22, &sErrInval}, {23, &sErrNfile},
+            {24, &sErrMfile}, {38, &sErrNosys},
+        };
+        std::string lDone = a.newLabel("ees_done");
+        a.bind("h_rt_io_errno_str");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        St(-8, RDI);
+        for (const auto& e : ents) {
+            std::string lNext = a.newLabel("ees_next");
+            a.cmpImm(RDI, e.code);
+            a.jcc(NE, lNext);
+            hstr(RAX, *e.text);
+            a.jmp(lDone);
+            a.bind(lNext);
+        }
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.call("h_rt_i64_to_str");
+        a.mov(RSI, RAX);
+        hstr(RDI, sUnknownErr);
+        a.call("h_rt_str_concat");
+        a.bind(lDone);
+        epilogue();
+    }
+
+    // h_rt_io_clock_ms(RDI=clockid) -> RAX = ms since clock epoch (0 on error)
+    {
+        std::string lErr = a.newLabel("ck_err");
+        a.bind("h_rt_io_clock_ms");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        a.lea(RSI, Mem::at(RBP, -16));
+        a.movImm(RAX, 228);  // clock_gettime
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, lErr);
+        a.mov(R8, Mem::at(RBP, -16));  // tv_sec
+        a.mov(R9, Mem::at(RBP, -8));   // tv_nsec
+        a.movImm(R10, 1000);
+        a.imul(R8, R10);
+        a.mov(RAX, R9);
+        a.xor_(RDX, RDX);
+        a.movImm(R10, 1000000);
+        a.div(R10);
+        a.add(RAX, R8);
+        epilogue();
+        a.bind(lErr);
+        a.xor_(RAX, RAX);
+        epilogue();
+    }
+
+    // h_rt_io_clock_ns(RDI=clockid) -> RAX = ns since clock epoch (0 on error)
+    {
+        std::string lErr = a.newLabel("ckn_err");
+        a.bind("h_rt_io_clock_ns");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        a.lea(RSI, Mem::at(RBP, -16));
+        a.movImm(RAX, 228);  // clock_gettime
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, lErr);
+        a.mov(R8, Mem::at(RBP, -16));  // tv_sec
+        a.mov(R9, Mem::at(RBP, -8));   // tv_nsec
+        a.movImm(R10, 1000000000ULL);
+        a.imul(R8, R10);
+        a.add(R8, R9);
+        a.mov(RAX, R8);
+        epilogue();
+        a.bind(lErr);
+        a.xor_(RAX, RAX);
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // Public: environment
+    // ------------------------------------------------------------------
+
+    // h_rt_env(RDI=name String) -> RAX = Option<String>
+    {
+        const int S_NAME = -8, S_NAMELEN = -16, S_CUR = -24, S_ENTRY = -32, S_I = -40;
+        std::string lLoop = a.newLabel("env_loop");
+        std::string lCmp = a.newLabel("env_cmp");
+        std::string lEq = a.newLabel("env_eq");
+        std::string lNext = a.newLabel("env_next");
+        std::string lNone = a.newLabel("env_none");
+        a.bind("h_rt_env");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        St(S_NAME, RDI);
+        a.mov(R8, Mem::at(RDI, -8));
+        St(S_NAMELEN, R8);
+        a.call("h_rt_io_get_envp");
+        St(S_CUR, RAX);
+        a.bind(lLoop);
+        a.mov(R8, Mem::at(RBP, S_CUR));
+        a.mov(R9, Mem::at(R8, 0));
+        a.test(R9, R9);
+        a.jcc(E, lNone);
+        St(S_ENTRY, R9);
+        a.movImm(R10, 0);
+        St(S_I, R10);
+        a.bind(lCmp);
+        a.mov(R10, Mem::at(RBP, S_I));
+        a.mov(R11, Mem::at(RBP, S_NAMELEN));
+        a.cmp(R10, R11);
+        a.jcc(AE, lEq);
+        a.mov(R8, Mem::at(RBP, S_NAME));
+        a.add(R8, R10);
+        a.ldrb(R9, R8, 0);
+        a.mov(R8, Mem::at(RBP, S_ENTRY));
+        a.add(R8, R10);
+        a.ldrb(RAX, R8, 0);
+        a.cmp(R9, RAX);
+        a.jcc(NE, lNext);
+        a.inc(R10);
+        St(S_I, R10);
+        a.jmp(lCmp);
+        a.bind(lEq);
+        a.mov(R10, Mem::at(RBP, S_I));
+        a.mov(R8, Mem::at(RBP, S_ENTRY));
+        a.add(R8, R10);
+        a.ldrb(RAX, R8, 0);
+        a.cmpImm(RAX, 61);  // '='
+        a.jcc(NE, lNext);
+        a.mov(RDI, R8);
+        a.addImm(RDI, 1);
+        a.call("h_rt_cstr_to_str");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 0);  // Some
+        a.call("h_rt_io_make_block");
+        epilogue();
+        a.bind(lNext);
+        a.mov(R8, Mem::at(RBP, S_CUR));
+        a.addImm(R8, 8);
+        St(S_CUR, R8);
+        a.jmp(lLoop);
+        a.bind(lNone);
+        a.movImm(RDI, 1);  // None
+        a.movImm(RSI, 0);
+        a.call("h_rt_io_make_block");
+        epilogue();
+    }
+
+    // h_rt_init_env(RDI=argc, RSI=argv): explicit startup init.
+    {
+        std::string lClear = a.newLabel("ie_clear");
+        a.bind("h_rt_init_env");
+        a.movSymbolStore("h_argc", RDI);
+        a.movSymbolStore("h_argv", RSI);
+        a.test(RSI, RSI);
+        a.jcc(E, lClear);
+        a.addImm(RDI, 1);
+        a.shlImm(RDI, 3);
+        a.add(RDI, RSI);
+        a.movSymbolStore("h_io_envp", RDI);
+        a.ret();
+        a.bind(lClear);
+        a.movImm(R8, 0);
+        a.movSymbolStore("h_io_envp", R8);
+        a.ret();
+    }
+
+    // ------------------------------------------------------------------
+    // Public: read_line
+    // ------------------------------------------------------------------
+
+    // h_rt_read_line() -> RAX = Option<String>
+    {
+        const int S_BUF = -8, S_CAP = -16, S_LEN = -24, S_BYTE = -32;
+        std::string lLoop = a.newLabel("rl_loop");
+        std::string lGot = a.newLabel("rl_got");
+        std::string lEof = a.newLabel("rl_eof");
+        std::string lSome = a.newLabel("rl_some");
+        std::string lNone = a.newLabel("rl_none");
+        std::string lNoGrow = a.newLabel("rl_nogrow");
+        a.bind("h_rt_read_line");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.movImm(RDI, 64);
+        a.call("h_rt_alloc");
+        St(S_BUF, RAX);
+        a.movImm(R8, 64);
+        St(S_CAP, R8);
+        a.movImm(R8, 0);
+        St(S_LEN, R8);
+        a.bind(lLoop);
+        a.xor_(RDI, RDI);  // fd 0
+        a.lea(RSI, Mem::at(RBP, S_BYTE));
+        a.movImm(RDX, 1);
+        a.movImm(RAX, 0);  // read
+        a.syscall();
+        a.cmpImm(RAX, 1);
+        a.jcc(E, lGot);
+        a.test(RAX, RAX);
+        a.jcc(E, lEof);
+        a.cmpImm(RAX, -4);  // -EINTR
+        a.jcc(E, lLoop);
+        a.jmp(lNone);
+        a.bind(lGot);
+        a.ldrb(R8, Mem::at(RBP, S_BYTE));
+        a.cmpImm(R8, 10);  // '\n'
+        a.jcc(E, lSome);
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.mov(R10, Mem::at(RBP, S_CAP));
+        a.cmp(R9, R10);
+        a.jcc(B, lNoGrow);
+        a.mov(R10, Mem::at(RBP, S_CAP));
+        a.shlImm(R10, 1);
+        St(S_CAP, R10);
+        a.mov(RDI, Mem::at(RBP, S_BUF));
+        a.mov(RSI, R10);
+        a.mov(Mem::at(RBP, -40), R8);
+        a.call("h_rt_realloc");
+        St(S_BUF, RAX);
+        a.mov(R8, Mem::at(RBP, -40));
+        a.bind(lNoGrow);
+        a.mov(R9, Mem::at(RBP, S_BUF));
+        a.mov(R10, Mem::at(RBP, S_LEN));
+        a.add(R9, R10);
+        a.strb(R8, R9, 0);
+        a.inc(R10);
+        St(S_LEN, R10);
+        a.jmp(lLoop);
+        a.bind(lEof);
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.test(R9, R9);
+        a.jcc(E, lNone);
+        a.bind(lSome);
+        a.mov(RDI, Mem::at(RBP, S_BUF));
+        a.mov(RSI, Mem::at(RBP, S_LEN));
+        a.call("h_rt_str_from_buf");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 0);  // Some
+        a.call("h_rt_io_make_block");
+        epilogue();
+        a.bind(lNone);
+        a.movImm(RDI, 1);  // None
+        a.movImm(RSI, 0);
+        a.call("h_rt_io_make_block");
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // Public: files
+    // ------------------------------------------------------------------
+
+    // h_rt_read_file(RDI=path String) -> RAX = Result<String,String>
+    {
+        const int S_PATH = -8, S_CSTR = -16, S_FD = -24, S_BUF = -32, S_LEN = -40,
+                  S_CAP = -48;
+        std::string lReadLoop = a.newLabel("rf_loop");
+        std::string lSpace = a.newLabel("rf_space");
+        std::string lPos = a.newLabel("rf_pos");
+        std::string lOk = a.newLabel("rf_ok");
+        std::string lFail = a.newLabel("rf_fail");
+        std::string lOpenFail = a.newLabel("rf_openfail");
+        std::string lRet = a.newLabel("rf_ret");
+        a.bind("h_rt_read_file");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        St(S_PATH, RDI);
+        a.call("h_rt_io_to_cstr");
+        St(S_CSTR, RAX);
+        a.movImm(RDI, -100);  // AT_FDCWD
+        a.mov(RSI, RAX);
+        a.xor_(RDX, RDX);  // O_RDONLY
+        a.xor_(R10, R10);
+        a.movImm(RAX, 257);  // openat
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, lOpenFail);
+        St(S_FD, RAX);
+        a.movImm(RDI, 4096);
+        a.call("h_rt_alloc");
+        St(S_BUF, RAX);
+        a.movImm(R8, 0);
+        St(S_LEN, R8);
+        a.movImm(R8, 4096);
+        St(S_CAP, R8);
+        a.bind(lReadLoop);
+        a.mov(R8, Mem::at(RBP, S_LEN));
+        a.mov(R9, Mem::at(RBP, S_CAP));
+        a.cmp(R8, R9);
+        a.jcc(B, lSpace);
+        a.mov(R9, Mem::at(RBP, S_CAP));
+        a.shlImm(R9, 1);
+        St(S_CAP, R9);
+        a.mov(RDI, Mem::at(RBP, S_BUF));
+        a.mov(RSI, R9);
+        a.call("h_rt_realloc");
+        St(S_BUF, RAX);
+        a.bind(lSpace);
+        a.mov(RDI, Mem::at(RBP, S_FD));
+        a.mov(RSI, Mem::at(RBP, S_BUF));
+        a.mov(R8, Mem::at(RBP, S_LEN));
+        a.add(RSI, R8);
+        a.mov(RDX, Mem::at(RBP, S_CAP));
+        a.sub(RDX, R8);
+        a.movImm(RAX, 0);  // read
+        a.syscall();
+        a.cmpImm(RAX, 0);
+        a.jcc(G, lPos);
+        a.jcc(E, lOk);
+        a.cmpImm(RAX, -21);  // -EISDIR: directory reads as Ok("")
+        a.jcc(E, lOk);
+        a.cmpImm(RAX, -4);   // -EINTR
+        a.jcc(E, lReadLoop);
+        a.jmp(lFail);
+        a.bind(lPos);
+        a.mov(R8, Mem::at(RBP, S_LEN));
+        a.add(R8, RAX);
+        St(S_LEN, R8);
+        a.jmp(lReadLoop);
+        a.bind(lOk);
+        a.mov(RDI, Mem::at(RBP, S_FD));
+        a.movImm(RAX, 3);  // close
+        a.syscall();
+        a.mov(RDI, Mem::at(RBP, S_BUF));
+        a.mov(RSI, Mem::at(RBP, S_LEN));
+        a.call("h_rt_str_from_buf");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 0);  // Ok
+        a.call("h_rt_io_make_block");
+        a.jmp(lRet);
+        a.bind(lFail);
+        a.mov(RDI, Mem::at(RBP, S_FD));
+        a.movImm(RAX, 3);
+        a.syscall();
+        hstr(RDI, sReadFail);
+        a.mov(RSI, Mem::at(RBP, S_PATH));
+        a.call("h_rt_io_make_err2");
+        a.jmp(lRet);
+        a.bind(lOpenFail);
+        hstr(RDI, sReadOpen);
+        a.mov(RSI, Mem::at(RBP, S_PATH));
+        a.call("h_rt_io_make_err2");
+        a.bind(lRet);
+        epilogue();
+    }
+
+    // h_rt_write_file(RDI=path String, RSI=content String) -> Result<Unit,String>
+    {
+        const int S_PATH = -8, S_CONTENT = -16, S_CSTR = -24, S_FD = -32,
+                  S_CLEN = -40, S_WRITTEN = -48;
+        std::string lWriteLoop = a.newLabel("wf_loop");
+        std::string lPos = a.newLabel("wf_pos");
+        std::string lDone = a.newLabel("wf_done");
+        std::string lFail = a.newLabel("wf_fail");
+        std::string lOpenFail = a.newLabel("wf_openfail");
+        std::string lRet = a.newLabel("wf_ret");
+        a.bind("h_rt_write_file");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        St(S_PATH, RDI);
+        St(S_CONTENT, RSI);
+        a.call("h_rt_io_to_cstr");
+        St(S_CSTR, RAX);
+        a.movImm(RDI, -100);  // AT_FDCWD
+        a.mov(RSI, RAX);
+        a.movImm(RDX, 577);   // O_WRONLY|O_CREAT|O_TRUNC
+        a.movImm(R10, 438);   // 0666
+        a.movImm(RAX, 257);   // openat
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, lOpenFail);
+        St(S_FD, RAX);
+        a.mov(R8, Mem::at(RBP, S_CONTENT));
+        a.mov(R8, Mem::at(R8, -8));
+        St(S_CLEN, R8);
+        a.movImm(R8, 0);
+        St(S_WRITTEN, R8);
+        a.bind(lWriteLoop);
+        a.mov(R8, Mem::at(RBP, S_WRITTEN));
+        a.mov(R9, Mem::at(RBP, S_CLEN));
+        a.cmp(R8, R9);
+        a.jcc(AE, lDone);
+        a.mov(RDI, Mem::at(RBP, S_FD));
+        a.mov(RSI, Mem::at(RBP, S_CONTENT));
+        a.add(RSI, R8);
+        a.mov(RDX, R9);
+        a.sub(RDX, R8);
+        a.movImm(RAX, 1);  // write
+        a.syscall();
+        a.cmpImm(RAX, 0);
+        a.jcc(G, lPos);
+        a.cmpImm(RAX, -4);  // -EINTR
+        a.jcc(E, lWriteLoop);
+        a.jmp(lFail);
+        a.bind(lPos);
+        a.mov(R8, Mem::at(RBP, S_WRITTEN));
+        a.add(R8, RAX);
+        St(S_WRITTEN, R8);
+        a.jmp(lWriteLoop);
+        a.bind(lDone);
+        a.mov(RDI, Mem::at(RBP, S_FD));
+        a.movImm(RAX, 3);  // close
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, lFail);
+        a.movImm(RDI, 0);  // Ok(Unit)
+        a.movImm(RSI, 0);
+        a.call("h_rt_io_make_block");
+        a.jmp(lRet);
+        a.bind(lFail);
+        a.mov(RDI, Mem::at(RBP, S_FD));
+        a.movImm(RAX, 3);
+        a.syscall();
+        hstr(RDI, sWriteFail);
+        a.mov(RSI, Mem::at(RBP, S_PATH));
+        a.call("h_rt_io_make_err2");
+        a.jmp(lRet);
+        a.bind(lOpenFail);
+        hstr(RDI, sWriteOpen);
+        a.mov(RSI, Mem::at(RBP, S_PATH));
+        a.call("h_rt_io_make_err2");
+        a.bind(lRet);
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // Public: time
+    // ------------------------------------------------------------------
+
+    // h_rt_now_ms() -> RAX = CLOCK_REALTIME milliseconds
+    {
+        a.bind("h_rt_now_ms");
+        a.xor_(RDI, RDI);
+        a.jmp("h_rt_io_clock_ms");
+    }
+
+    // h_rt_monotonic_ms() -> RAX = CLOCK_MONOTONIC milliseconds
+    {
+        a.bind("h_rt_monotonic_ms");
+        a.movImm(RDI, 1);
+        a.jmp("h_rt_io_clock_ms");
+    }
+
+    // h_rt_clock() -> RAX = Float bits: CLOCK_MONOTONIC seconds elapsed since
+    // the first call (the first call lazily captures the epoch and returns
+    // ~0.0), matching the ARM64 runtime / C++ clock_seconds.
+    {
+        std::string lHave = a.newLabel("clk_have");
+        a.bind("h_rt_clock");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        a.movImm(RDI, 1);  // CLOCK_MONOTONIC
+        a.call("h_rt_io_clock_ns");
+        a.mov(R9, RAX);  // ns
+        a.movSymbol(R8, "h_io_clock_start_ns");
+        a.test(R8, R8);
+        a.jcc(NE, lHave);
+        a.movSymbolStore("h_io_clock_start_ns", R9);
+        a.mov(R8, R9);
+        a.bind(lHave);
+        a.sub(R9, R8);
+        a.cvtsi2sd(XMM0, R9);
+        a.movImm(R11, 0x41CDCD6500000000ULL);  // 1e9
+        a.movqToXmm(XMM1, R11);
+        a.divsd(XMM0, XMM1);
+        a.movqFromXmm(RAX, XMM0);
+        epilogue();
+    }
+
+    // h_rt_sleep_ms(RDI=ms) -> RAX = 0 (Unit)
+    {
+        std::string lZero = a.newLabel("sl_zero");
+        std::string lLoop = a.newLabel("sl_loop");
+        a.bind("h_rt_sleep_ms");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        a.test(RDI, RDI);
+        a.jcc(LE, lZero);
+        a.mov(RAX, RDI);
+        a.xor_(RDX, RDX);
+        a.movImm(R10, 1000);
+        a.div(R10);  // sec = ms / 1000, rem = ms % 1000
+        a.mov(Mem::at(RBP, -16), RAX);  // tv_sec
+        a.movImm(R10, 1000000);
+        a.imul(RDX, R10);
+        a.mov(Mem::at(RBP, -8), RDX);   // tv_nsec
+        a.bind(lLoop);
+        a.lea(RDI, Mem::at(RBP, -16));
+        a.xor_(RSI, RSI);
+        a.movImm(RAX, 35);  // nanosleep
+        a.syscall();
+        a.cmpImm(RAX, -4);
+        a.jcc(E, lLoop);
+        a.bind(lZero);
+        a.xor_(RAX, RAX);
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // Public: exec (fork + execvp semantics, capture stdout)
+    // ------------------------------------------------------------------
+    {
+        const int S_CMDSTR = -8, S_ARGS = -16, S_CMDLEN = -24, S_CMDCSTR = -32,
+                  S_ENVP = -40, S_ARGV = -48, S_FALLBACK = -56, S_CAND = -64,
+                  S_READFD = -72, S_WRITEFD = -80, S_PID = -88, S_STATUS = -96,
+                  S_FDS = -112, S_OUTBUF = -120, S_OUTLEN = -128, S_OUTCAP = -136,
+                  S_N = -144, S_I = -152, S_ERRSAVE = -160;
+        std::string lArgvLoop = a.newLabel("ex_argv");
+        std::string lArgvDone = a.newLabel("ex_argvdone");
+        std::string lFbLoop = a.newLabel("ex_fbloop");
+        std::string lFbDone = a.newLabel("ex_fbdone");
+        std::string lPipeFail = a.newLabel("ex_pipefail");
+        std::string lForkFail = a.newLabel("ex_forkfail");
+        std::string lChild = a.newLabel("ex_child");
+        std::string lPReadLoop = a.newLabel("ex_pread");
+        std::string lPSpace = a.newLabel("ex_pspace");
+        std::string lPPos = a.newLabel("ex_ppos");
+        std::string lPDone = a.newLabel("ex_pdone");
+        std::string lWaitLoop = a.newLabel("ex_wait");
+        std::string lWaitDone = a.newLabel("ex_waitdone");
+        std::string lSignaled = a.newLabel("ex_sig");
+        std::string lExitNonzero = a.newLabel("ex_exitnz");
+        std::string lSigMsg = a.newLabel("ex_sigmsg");
+        std::string lEpilogue = a.newLabel("ex_ret");
+        std::string lChildNoDup = a.newLabel("ex_child_nodup");
+        std::string lChildNoClose = a.newLabel("ex_child_noclose");
+        std::string lChildFail = a.newLabel("ex_child_fail");
+        std::string lExecLoop = a.newLabel("ex_cexec");
+        std::string lExecNext = a.newLabel("ex_cnext");
+        a.bind("h_rt_exec");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 192);
+        St(S_CMDSTR, RDI);
+        St(S_ARGS, RSI);
+        a.mov(R9, Mem::at(RDI, -8));
+        St(S_CMDLEN, R9);
+        a.call("h_rt_io_get_envp");
+        St(S_ENVP, RAX);
+        a.mov(RDI, Mem::at(RBP, S_CMDSTR));
+        a.call("h_rt_io_to_cstr");
+        St(S_CMDCSTR, RAX);
+        // argv = [cmd, args..., NULL]
+        a.mov(R8, Mem::at(RBP, S_ARGS));
+        a.mov(R8, Mem::at(R8, 0));
+        St(S_N, R8);
+        a.mov(RDI, R8);
+        a.addImm(RDI, 2);
+        a.shlImm(RDI, 3);
+        a.call("h_rt_alloc");
+        St(S_ARGV, RAX);
+        a.mov(R9, Mem::at(RBP, S_CMDCSTR));
+        a.mov(Mem::at(RAX, 0), R9);
+        a.movImm(R8, 0);
+        St(S_I, R8);
+        a.bind(lArgvLoop);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_N));
+        a.cmp(R8, R9);
+        a.jcc(AE, lArgvDone);
+        a.mov(R10, Mem::at(RBP, S_ARGS));
+        a.mov(RDI, Mem::indexed(R10, R8, 8, 16));
+        a.call("h_rt_io_to_cstr");
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R10, Mem::at(RBP, S_ARGV));
+        a.mov(Mem::indexed(R10, R8, 8, 8), RAX);
+        a.inc(R8);
+        St(S_I, R8);
+        a.jmp(lArgvLoop);
+        a.bind(lArgvDone);
+        a.mov(R8, Mem::at(RBP, S_N));
+        a.mov(R10, Mem::at(RBP, S_ARGV));
+        a.movImm(R9, 0);
+        a.mov(Mem::indexed(R10, R8, 8, 8), R9);
+        // ENOEXEC fallback argv: ["/bin/sh", candidate, args..., NULL]
+        a.mov(R8, Mem::at(RBP, S_N));
+        a.mov(RDI, R8);
+        a.addImm(RDI, 3);
+        a.shlImm(RDI, 3);
+        a.call("h_rt_alloc");
+        St(S_FALLBACK, RAX);
+        hstr(R9, sShell);
+        a.mov(R10, RAX);
+        a.mov(Mem::at(R10, 0), R9);
+        a.movImm(R9, 0);
+        a.mov(Mem::at(R10, 8), R9);
+        a.movImm(R8, 0);
+        St(S_I, R8);
+        a.bind(lFbLoop);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_N));
+        a.cmp(R8, R9);
+        a.jcc(AE, lFbDone);
+        a.mov(R10, Mem::at(RBP, S_ARGV));
+        a.mov(R11, Mem::indexed(R10, R8, 8, 8));  // argv[i+1]
+        a.mov(R10, Mem::at(RBP, S_FALLBACK));
+        a.mov(Mem::indexed(R10, R8, 8, 16), R11);  // fallback[i+2]
+        a.inc(R8);
+        St(S_I, R8);
+        a.jmp(lFbLoop);
+        a.bind(lFbDone);
+        a.mov(R8, Mem::at(RBP, S_N));
+        a.mov(R10, Mem::at(RBP, S_FALLBACK));
+        a.movImm(R9, 0);
+        a.mov(Mem::indexed(R10, R8, 8, 16), R9);
+        // execve candidates (PATH search when cmd has no '/')
+        a.mov(RDI, Mem::at(RBP, S_CMDCSTR));
+        a.mov(RSI, Mem::at(RBP, S_CMDLEN));
+        a.call("h_rt_io_build_candidates");
+        St(S_CAND, RAX);
+        // pipe2(fds, 0)
+        a.lea(RDI, Mem::at(RBP, S_FDS));
+        a.xor_(RSI, RSI);
+        a.movImm(RAX, 293);
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, lPipeFail);
+        // readFd = low u32, writeFd = high u32
+        a.mov(R8, Mem::at(RBP, S_FDS));
+        a.mov32(R9, R8);
+        St(S_READFD, R9);
+        a.mov(R10, R8);
+        a.shrImm(R10, 32);
+        a.mov32(R10, R10);
+        St(S_WRITEFD, R10);
+        // clone(SIGCHLD, 0, 0, 0, 0)
+        a.movImm(RDI, 17);
+        a.xor_(RSI, RSI);
+        a.xor_(RDX, RDX);
+        a.xor_(R10, R10);
+        a.xor_(R8, R8);
+        a.movImm(RAX, 56);
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, lForkFail);
+        a.jcc(E, lChild);
+        // ---------------- parent ----------------
+        St(S_PID, RAX);
+        a.mov(RDI, Mem::at(RBP, S_WRITEFD));
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.movImm(R8, 4096);
+        St(S_OUTCAP, R8);
+        a.movImm(RDI, 4096);
+        a.call("h_rt_alloc");
+        St(S_OUTBUF, RAX);
+        a.movImm(R8, 0);
+        St(S_OUTLEN, R8);
+        a.bind(lPReadLoop);
+        a.mov(R8, Mem::at(RBP, S_OUTLEN));
+        a.mov(R9, Mem::at(RBP, S_OUTCAP));
+        a.cmp(R8, R9);
+        a.jcc(B, lPSpace);
+        a.mov(R9, Mem::at(RBP, S_OUTCAP));
+        a.shlImm(R9, 1);
+        St(S_OUTCAP, R9);
+        a.mov(RDI, Mem::at(RBP, S_OUTBUF));
+        a.mov(RSI, R9);
+        a.call("h_rt_realloc");
+        St(S_OUTBUF, RAX);
+        a.bind(lPSpace);
+        a.mov(RDI, Mem::at(RBP, S_READFD));
+        a.mov(RSI, Mem::at(RBP, S_OUTBUF));
+        a.mov(R8, Mem::at(RBP, S_OUTLEN));
+        a.add(RSI, R8);
+        a.mov(RDX, Mem::at(RBP, S_OUTCAP));
+        a.sub(RDX, R8);
+        a.movImm(RAX, 0);
+        a.syscall();
+        a.cmpImm(RAX, 0);
+        a.jcc(G, lPPos);
+        a.jcc(E, lPDone);
+        a.cmpImm(RAX, -4);
+        a.jcc(E, lPReadLoop);
+        a.jmp(lPDone);
+        a.bind(lPPos);
+        a.mov(R8, Mem::at(RBP, S_OUTLEN));
+        a.add(R8, RAX);
+        St(S_OUTLEN, R8);
+        a.jmp(lPReadLoop);
+        a.bind(lPDone);
+        a.mov(RDI, Mem::at(RBP, S_READFD));
+        a.movImm(RAX, 3);
+        a.syscall();
+        // wait4(pid, &status, 0, NULL)
+        a.movImm(R8, 0);
+        St(S_STATUS, R8);
+        a.bind(lWaitLoop);
+        a.mov(RDI, Mem::at(RBP, S_PID));
+        a.lea(RSI, Mem::at(RBP, S_STATUS));
+        a.xor_(RDX, RDX);
+        a.xor_(R10, R10);
+        a.movImm(RAX, 61);
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(NS, lWaitDone);
+        a.cmpImm(RAX, -4);
+        a.jcc(E, lWaitLoop);
+        a.bind(lWaitDone);
+        a.mov(R9, Mem::at(RBP, S_STATUS));
+        a.mov(R11, R9);
+        a.andImm(R11, 0x7f);
+        a.test(R11, R11);
+        a.jcc(NE, lSignaled);
+        // WIFEXITED: exit code = (status >> 8) & 0xff
+        a.mov(R8, R9);
+        a.shrImm(R8, 8);
+        a.andImm(R8, 0xff);
+        a.test(R8, R8);
+        a.jcc(NE, lExitNonzero);
+        // exit 0 -> Ok(output)
+        a.mov(RDI, Mem::at(RBP, S_OUTBUF));
+        a.mov(RSI, Mem::at(RBP, S_OUTLEN));
+        a.call("h_rt_str_from_buf");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 0);  // Ok
+        a.call("h_rt_io_make_block");
+        a.jmp(lEpilogue);
+        a.bind(lExitNonzero);
+        hstr(RDI, sExitPrefix);
+        a.mov(RSI, R8);
+        a.call("h_rt_io_err_num");
+        a.jmp(lEpilogue);
+        a.bind(lSignaled);
+        a.cmpImm(R11, 0x7f);
+        a.jcc(NE, lSigMsg);
+        hstr(RDI, sCmdFailed);
+        a.call("h_rt_io_make_err1");
+        a.jmp(lEpilogue);
+        a.bind(lSigMsg);
+        hstr(RDI, sSigPrefix);
+        a.mov(RSI, R11);
+        a.call("h_rt_io_err_num");
+        a.jmp(lEpilogue);
+        // pipe2 / clone failures: "pipe: <strerror>" / "fork: <strerror>"
+        a.bind(lPipeFail);
+        a.mov(RDI, RAX);
+        a.neg(RDI);
+        a.call("h_rt_io_errno_str");
+        a.mov(RSI, RAX);
+        hstr(RDI, sPipeErr);
+        a.call("h_rt_str_concat");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 1);
+        a.call("h_rt_io_make_block");
+        a.jmp(lEpilogue);
+        a.bind(lForkFail);
+        St(S_ERRSAVE, RAX);
+        a.mov(RDI, Mem::at(RBP, S_READFD));
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.mov(RDI, Mem::at(RBP, S_WRITEFD));
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.mov(RDI, Mem::at(RBP, S_ERRSAVE));
+        a.neg(RDI);
+        a.call("h_rt_io_errno_str");
+        a.mov(RSI, RAX);
+        hstr(RDI, sForkErr);
+        a.call("h_rt_str_concat");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 1);
+        a.call("h_rt_io_make_block");
+        a.jmp(lEpilogue);
+        // ---------------- child ----------------
+        a.bind(lChild);
+        a.mov(RDI, Mem::at(RBP, S_WRITEFD));
+        a.cmpImm(RDI, 1);
+        a.jcc(E, lChildNoDup);
+        a.movImm(RSI, 1);
+        a.xor_(RDX, RDX);
+        a.movImm(RAX, 292);  // dup3(writeFd, 1, 0)
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, lChildFail);
+        a.mov(RDI, Mem::at(RBP, S_WRITEFD));
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.bind(lChildNoDup);
+        a.mov(R8, Mem::at(RBP, S_READFD));
+        a.cmpImm(R8, 1);
+        a.jcc(E, lChildNoClose);
+        a.mov(RDI, R8);
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.bind(lChildNoClose);
+        a.bind(lExecLoop);
+        a.mov(R8, Mem::at(RBP, S_CAND));
+        a.mov(R9, Mem::at(R8, 0));
+        a.test(R9, R9);
+        a.jcc(E, lChildFail);
+        a.mov(RDI, R9);
+        a.mov(RSI, Mem::at(RBP, S_ARGV));
+        a.mov(RDX, Mem::at(RBP, S_ENVP));
+        a.movImm(RAX, 59);  // execve
+        a.syscall();
+        a.cmpImm(RAX, -8);  // -ENOEXEC
+        a.jcc(NE, lExecNext);
+        // execvp shell fallback: /bin/sh <candidate> <args...>
+        a.mov(R8, Mem::at(RBP, S_CAND));
+        a.mov(R9, Mem::at(R8, 0));
+        a.mov(R10, Mem::at(RBP, S_FALLBACK));
+        a.mov(Mem::at(R10, 8), R9);
+        a.mov(RDI, Mem::at(R10, 0));
+        a.mov(RSI, R10);
+        a.mov(RDX, Mem::at(RBP, S_ENVP));
+        a.movImm(RAX, 59);
+        a.syscall();
+        a.bind(lExecNext);
+        a.mov(R8, Mem::at(RBP, S_CAND));
+        a.addImm(R8, 8);
+        St(S_CAND, R8);
+        a.jmp(lExecLoop);
+        a.bind(lChildFail);
+        a.movImm(RDI, 127);
+        a.movImm(RAX, 231);  // exit_group
+        a.syscall();
+        a.ud2();
+        a.bind(lEpilogue);
+        epilogue();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON runtime (x86-64 machine code).
+//
+// Mirrors src/native_rt_json.cpp / native_rt_json.hpp byte for byte: Json is
+// an 8-byte pointer to a 16-byte heap node ([0]=tag, [8]=payload); tags are
+// 0 Null, 1 Bool, 2 Int, 3 Float, 4 String, 5 Array, 6 Object (Map<String,
+// Json>).  Result<Json,String> and Option<T> blocks share the 16-byte
+// [tag, payload] layout (0=Ok/Some, 1=Err/None).  Nodes are immutable.
+//
+// Public labels (all follow the H x64 ABI; second result in RDX where used):
+//   Constructors: h_rt_json_null/bool/int/float/string/array/object
+//   Parsing:      h_rt_json_parse(RDI=String) -> RAX=Result<Json,String>
+//   Serializing:  h_rt_json_stringify / _pretty / to_string / to_pretty
+//   Equality:     h_rt_json_eq(RDI=a, RSI=b) -> RAX=0/1
+//   Predicates:   h_rt_json_is_{null,bool,int,float,string,array,object}
+//   Accessors:    h_rt_json_as_{bool,int,float,string,array,object} -> Option
+//                 h_rt_json_get(node,key) / h_rt_json_at(node,idx) -> Option
+//                 h_rt_json_len(node) -> Int
+// Parser error strings: "JSON parse error at byte <pos>: <message>" with the
+// same byte offsets and messages as the ARM64 runtime; number parsing uses
+// h_rt_str_parse_int / h_rt_str_parse_float_json; floats are formatted with
+// the shortest-round-trip algorithm (libstdc++ std::to_chars general style
+// plus the ".0" JSON rule; non-finite -> null), using exact big-integer digit
+// extraction and h_rt_str_parse_float_core for the round-trip test.
+// ---------------------------------------------------------------------------
+struct X64JsonData {
+    std::string errPrefix;
+    std::string errColon;
+    std::string unexpectedPrefix;
+    std::string msgExpectedString;
+    std::string msgUnterminatedEscape;
+    std::string msgInvalidHex;
+    std::string msgIncompleteUnicode;
+    std::string msgUnpairedHigh;
+    std::string msgInvalidLow;
+    std::string msgUnpairedLow;
+    std::string msgInvalidEscape;
+    std::string msgUnterminatedString;
+    std::string msgUnescapedControl;
+    std::string msgInvalidNumber;
+    std::string msgLeadingZero;
+    std::string msgInvalidFraction;
+    std::string msgInvalidExponent;
+    std::string msgNumberOutOfRange;
+    std::string msgUnexpectedEnd;
+    std::string msgInvalidLiteral;
+    std::string msgUnterminatedArray;
+    std::string msgExpectedCommaBracket;
+    std::string msgExpectedObjKey;
+    std::string msgExpectedColon;
+    std::string msgUnterminatedObject;
+    std::string msgExpectedCommaBrace;
+    std::string msgNestingTooDeep;
+    std::string msgTrailing;
+    std::string litNull;
+    std::string litTrue;
+    std::string litFalse;
+    std::string dotZero;
+    std::string zeroFloat;
+    std::string negZeroFloat;
+};
+
+X64JsonData emitX64JsonData(Asm& a) {
+    X64JsonData d;
+    d.errPrefix = a.addString("JSON parse error at byte ");
+    d.errColon = a.addString(": ");
+    d.unexpectedPrefix = a.addString("unexpected character '");
+    d.msgExpectedString = a.addString("expected string");
+    d.msgUnterminatedEscape = a.addString("unterminated escape sequence");
+    d.msgInvalidHex = a.addString("invalid hex digit in unicode escape");
+    d.msgIncompleteUnicode = a.addString("incomplete unicode escape");
+    d.msgUnpairedHigh = a.addString("unpaired high surrogate");
+    d.msgInvalidLow = a.addString("invalid low surrogate");
+    d.msgUnpairedLow = a.addString("unpaired low surrogate");
+    d.msgInvalidEscape = a.addString("invalid escape sequence");
+    d.msgUnterminatedString = a.addString("unterminated string");
+    d.msgUnescapedControl = a.addString("unescaped control character in string");
+    d.msgInvalidNumber = a.addString("invalid number");
+    d.msgLeadingZero = a.addString("leading zero in number");
+    d.msgInvalidFraction = a.addString("invalid fraction");
+    d.msgInvalidExponent = a.addString("invalid exponent");
+    d.msgNumberOutOfRange = a.addString("number out of range");
+    d.msgUnexpectedEnd = a.addString("unexpected end of input");
+    d.msgInvalidLiteral = a.addString("invalid literal");
+    d.msgUnterminatedArray = a.addString("unterminated array");
+    d.msgExpectedCommaBracket = a.addString("expected ',' or ']' in array");
+    d.msgExpectedObjKey = a.addString("expected object key string");
+    d.msgExpectedColon = a.addString("expected ':' after object key");
+    d.msgUnterminatedObject = a.addString("unterminated object");
+    d.msgExpectedCommaBrace = a.addString("expected ',' or '}' in object");
+    d.msgNestingTooDeep = a.addString("nesting too deep");
+    d.msgTrailing = a.addString("unexpected trailing characters");
+    d.litNull = a.addString("null");
+    d.litTrue = a.addString("true");
+    d.litFalse = a.addString("false");
+    d.dotZero = a.addString(".0");
+    d.zeroFloat = a.addString("0.0");
+    d.negZeroFloat = a.addString("-0.0");
+    return d;
+}
+
+// Leaf H-string wrapper: load the header label+8 into reg.
+static void x64JsonHstr(Asm& a, int reg, const std::string& header) {
+    a.movAbs(reg, header);
+    a.addImm(reg, 8);
+}
+
+// h_rt_json__alloc_node(RDI=tag, RSI=payload) -> RAX = 16-byte block
+static void emitX64JsonNodeHelpers(Asm& a, const X64JsonData& d) {
+    using namespace x64;
+    // h_rt_json__alloc_node
+    {
+        a.bind("h_rt_json__alloc_node");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.mov(Mem::at(RBP, -16), RSI);
+        a.movImm(RDI, 16);
+        a.call("h_rt_alloc");
+        a.mov(R8, Mem::at(RBP, -8));
+        a.mov(Mem::at(RAX, 0), R8);
+        a.mov(R8, Mem::at(RBP, -16));
+        a.mov(Mem::at(RAX, 8), R8);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // Constructors (tail-jump to h_rt_json__alloc_node).
+    a.bind("h_rt_json_null");
+    a.xor_(RDI, RDI);
+    a.xor_(RSI, RSI);
+    a.jmp("h_rt_json__alloc_node");
+
+    a.bind("h_rt_json_bool");
+    a.test(RDI, RDI);
+    a.setcc(NE, RAX);
+    a.movzx8(RAX, RAX);
+    a.mov(RSI, RAX);
+    a.movImm(RDI, 1);
+    a.jmp("h_rt_json__alloc_node");
+
+    a.bind("h_rt_json_int");
+    a.mov(RSI, RDI);
+    a.movImm(RDI, 2);
+    a.jmp("h_rt_json__alloc_node");
+
+    a.bind("h_rt_json_float");
+    a.mov(RSI, RDI);
+    a.movImm(RDI, 3);
+    a.jmp("h_rt_json__alloc_node");
+
+    a.bind("h_rt_json_string");
+    a.mov(RSI, RDI);
+    a.movImm(RDI, 4);
+    a.jmp("h_rt_json__alloc_node");
+
+    // h_rt_json_array(RDI=Array<Json>) -> node (copies the array shallowly)
+    a.bind("h_rt_json_array");
+    a.push(RBP);
+    a.mov(RBP, RSP);
+    a.call("h_rt_arr_clone");
+    a.mov(RSI, RAX);
+    a.movImm(RDI, 5);
+    a.call("h_rt_json__alloc_node");
+    a.mov(RSP, RBP);
+    a.pop(RBP);
+    a.ret();
+
+    // h_rt_json_object(RDI=Map<String,Json>) -> node (copies the map)
+    a.bind("h_rt_json_object");
+    a.push(RBP);
+    a.mov(RBP, RSP);
+    a.movAbs(RSI, "h_rt_str_eq");
+    a.xor_(RDX, RDX);
+    a.xor_(RCX, RCX);
+    a.call("h_rt_map_clone");
+    a.mov(RSI, RAX);
+    a.movImm(RDI, 6);
+    a.call("h_rt_json__alloc_node");
+    a.mov(RSP, RBP);
+    a.pop(RBP);
+    a.ret();
+
+    // h_rt_json__fail(RDI=ctx, RSI=message String) -> RAX = 0
+    // ctx: [0]=s, [8]=len, [16]=pos, [24]=err.
+    {
+        std::string lAlready = a.newLabel("jfail_already");
+        a.bind("h_rt_json__fail");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.mov(Mem::at(RBP, -8), RDI);   // ctx
+        a.mov(Mem::at(RBP, -16), RSI);  // message
+        a.mov(R9, Mem::at(RDI, 24));
+        a.test(R9, R9);
+        a.jcc(NE, lAlready);
+        a.mov(RDI, Mem::at(RDI, 16));
+        a.call("h_rt_i64_to_str");  // RAX = posStr
+        a.mov(RSI, RAX);
+        x64JsonHstr(a, RDI, d.errPrefix);
+        a.call("h_rt_str_concat");  // "JSON parse error at byte <pos>"
+        a.mov(Mem::at(RBP, -24), RAX);
+        x64JsonHstr(a, RDI, d.errColon);
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.call("h_rt_str_concat");  // ": <msg>"
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.call("h_rt_str_concat");
+        a.mov(R8, Mem::at(RBP, -8));
+        a.mov(Mem::at(R8, 24), RAX);
+        a.bind(lAlready);
+        a.xor_(RAX, RAX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json__skipws(RDI=ctx): advances ctx->pos past JSON whitespace.
+    {
+        std::string lLoop = a.newLabel("jws_loop");
+        std::string lAdv = a.newLabel("jws_adv");
+        std::string lDone = a.newLabel("jws_done");
+        a.bind("h_rt_json__skipws");
+        a.mov(R8, Mem::at(RDI, 16));  // pos
+        a.mov(R9, Mem::at(RDI, 8));   // len
+        a.mov(R10, Mem::at(RDI, 0));  // s
+        a.bind(lLoop);
+        a.cmp(R8, R9);
+        a.jcc(GE, lDone);
+        a.mov(R11, R10);
+        a.add(R11, R8);
+        a.ldrb(R11, R11, 0);
+        a.cmpImm(R11, 32);
+        a.jcc(E, lAdv);
+        a.cmpImm(R11, 9);
+        a.jcc(E, lAdv);
+        a.cmpImm(R11, 10);
+        a.jcc(E, lAdv);
+        a.cmpImm(R11, 13);
+        a.jcc(E, lAdv);
+        a.jmp(lDone);
+        a.bind(lAdv);
+        a.inc(R8);
+        a.jmp(lLoop);
+        a.bind(lDone);
+        a.mov(Mem::at(RDI, 16), R8);
+        a.ret();
+    }
+
+    // h_rt_json__match_lit(RDI=s, RSI=pos, RDX=len, RCX=literal H String ptr)
+    //   -> RAX = 1 when s[pos..pos+litLen) == literal, else 0.
+    {
+        std::string lFail = a.newLabel("jml_fail");
+        std::string lLoop = a.newLabel("jml_loop");
+        std::string lOk = a.newLabel("jml_ok");
+        a.bind("h_rt_json__match_lit");
+        a.mov(R8, Mem::at(RCX, -8));  // litLen
+        a.mov(R9, RSI);
+        a.add(R9, R8);
+        a.cmp(R9, RDX);
+        a.jcc(GT, lFail);
+        a.movImm(R10, 0);
+        a.bind(lLoop);
+        a.cmp(R10, R8);
+        a.jcc(GE, lOk);
+        a.mov(R11, RDI);
+        a.add(R11, RSI);
+        a.add(R11, R10);
+        a.ldrb(RAX, R11, 0);
+        a.mov(R11, RCX);
+        a.add(R11, R10);
+        a.ldrb(R11, R11, 0);
+        a.cmp(RAX, R11);
+        a.jcc(NE, lFail);
+        a.inc(R10);
+        a.jmp(lLoop);
+        a.bind(lOk);
+        a.movImm(RAX, 1);
+        a.ret();
+        a.bind(lFail);
+        a.xor_(RAX, RAX);
+        a.ret();
+    }
+
+    // h_rt_json__readhex4(RDI=ctx) -> RAX = ok(0/1), RDX = value
+    {
+        const int S_CTX = -8, S_POS = -16, S_V = -24, S_K = -32;
+        std::string lHave = a.newLabel("jrh_have");
+        std::string lFailInc = a.newLabel("jrh_incomplete");
+        std::string lLoop = a.newLabel("jrh_loop");
+        std::string lDone = a.newLabel("jrh_done");
+        std::string lInvalid = a.newLabel("jrh_invalid");
+        std::string lLower = a.newLabel("jrh_lower");
+        std::string lGot = a.newLabel("jrh_got");
+        a.bind("h_rt_json__readhex4");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.mov(Mem::at(RBP, S_CTX), RDI);
+        a.mov(R8, Mem::at(RDI, 16));
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.mov(R9, Mem::at(RDI, 8));
+        a.mov(R10, R8);
+        a.addImm(R10, 4);
+        a.cmp(R10, R9);
+        a.jcc(LE, lHave);
+        a.bind(lFailInc);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        x64JsonHstr(a, RSI, d.msgIncompleteUnicode);
+        a.call("h_rt_json__fail");
+        a.xor_(RAX, RAX);
+        a.xor_(RDX, RDX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(lHave);
+        a.movImm(R8, 0);
+        a.mov(Mem::at(RBP, S_V), R8);
+        a.mov(Mem::at(RBP, S_K), R8);
+        a.bind(lLoop);
+        a.mov(R8, Mem::at(RBP, S_K));
+        a.cmpImm(R8, 4);
+        a.jcc(GE, lDone);
+        a.mov(R9, Mem::at(RBP, S_CTX));
+        a.mov(R9, Mem::at(R9, 0));  // s
+        a.mov(R10, Mem::at(RBP, S_POS));
+        a.mov(RAX, R9);
+        a.add(RAX, R10);
+        a.ldrb(R11, RAX, 0);  // c
+        a.inc(R10);
+        a.mov(Mem::at(RBP, S_POS), R10);
+        a.mov(RAX, Mem::at(RBP, S_V));
+        a.shlImm(RAX, 4);
+        a.mov(RCX, R11);
+        a.subImm(RCX, 48);
+        a.cmpImm(RCX, 9);
+        a.jcc(BE, lGot);
+        a.mov(RCX, R11);
+        a.subImm(RCX, 97);
+        a.cmpImm(RCX, 5);
+        a.jcc(BE, lLower);
+        a.mov(RCX, R11);
+        a.subImm(RCX, 65);
+        a.cmpImm(RCX, 5);
+        a.jcc(A, lInvalid);
+        a.addImm(RCX, 10);
+        a.jmp(lGot);
+        a.bind(lLower);
+        a.addImm(RCX, 10);
+        a.bind(lGot);
+        a.or_(RAX, RCX);
+        a.mov(Mem::at(RBP, S_V), RAX);
+        a.mov(R8, Mem::at(RBP, S_K));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_K), R8);
+        a.jmp(lLoop);
+        a.bind(lInvalid);
+        a.mov(R9, Mem::at(RBP, S_CTX));
+        a.mov(R10, Mem::at(RBP, S_POS));
+        a.mov(Mem::at(R9, 16), R10);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        x64JsonHstr(a, RSI, d.msgInvalidHex);
+        a.call("h_rt_json__fail");
+        a.xor_(RAX, RAX);
+        a.xor_(RDX, RDX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(lDone);
+        a.mov(R9, Mem::at(RBP, S_CTX));
+        a.mov(R10, Mem::at(RBP, S_POS));
+        a.mov(Mem::at(R9, 16), R10);
+        a.movImm(RAX, 1);
+        a.mov(RDX, Mem::at(RBP, S_V));
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json__append_utf8(RDI=codepoint, RSI=dst) -> RAX = updated dst
+    {
+        std::string l2 = a.newLabel("ju2");
+        std::string l3 = a.newLabel("ju3");
+        std::string l4 = a.newLabel("ju4");
+        a.bind("h_rt_json__append_utf8");
+        a.cmpImm(RDI, 0x7F);
+        a.jcc(A, l2);
+        a.strb(RDI, RSI, 0);
+        a.mov(RAX, RSI);
+        a.inc(RAX);
+        a.ret();
+        a.bind(l2);
+        a.cmpImm(RDI, 0x7FF);
+        a.jcc(A, l3);
+        a.mov(RAX, RDI);
+        a.shrImm(RAX, 6);
+        a.orImm(RAX, 0xC0);
+        a.strb(RAX, RSI, 0);
+        a.mov(RAX, RDI);
+        a.andImm(RAX, 0x3F);
+        a.orImm(RAX, 0x80);
+        a.strb(RAX, RSI, 1);
+        a.mov(RAX, RSI);
+        a.addImm(RAX, 2);
+        a.ret();
+        a.bind(l3);
+        a.cmpImm(RDI, 0xFFFF);
+        a.jcc(A, l4);
+        a.mov(RAX, RDI);
+        a.shrImm(RAX, 12);
+        a.orImm(RAX, 0xE0);
+        a.strb(RAX, RSI, 0);
+        a.mov(RAX, RDI);
+        a.shrImm(RAX, 6);
+        a.andImm(RAX, 0x3F);
+        a.orImm(RAX, 0x80);
+        a.strb(RAX, RSI, 1);
+        a.mov(RAX, RDI);
+        a.andImm(RAX, 0x3F);
+        a.orImm(RAX, 0x80);
+        a.strb(RAX, RSI, 2);
+        a.mov(RAX, RSI);
+        a.addImm(RAX, 3);
+        a.ret();
+        a.bind(l4);
+        a.mov(RAX, RDI);
+        a.shrImm(RAX, 18);
+        a.orImm(RAX, 0xF0);
+        a.strb(RAX, RSI, 0);
+        a.mov(RAX, RDI);
+        a.shrImm(RAX, 12);
+        a.andImm(RAX, 0x3F);
+        a.orImm(RAX, 0x80);
+        a.strb(RAX, RSI, 1);
+        a.mov(RAX, RDI);
+        a.shrImm(RAX, 6);
+        a.andImm(RAX, 0x3F);
+        a.orImm(RAX, 0x80);
+        a.strb(RAX, RSI, 2);
+        a.mov(RAX, RDI);
+        a.andImm(RAX, 0x3F);
+        a.orImm(RAX, 0x80);
+        a.strb(RAX, RSI, 3);
+        a.mov(RAX, RSI);
+        a.addImm(RAX, 4);
+        a.ret();
+    }
+
+    // h_rt_json__fail_unexpected(RDI=ctx, RSI=byte) -> RAX = 0
+    {
+        const int S_CTX = -8, S_BYTE = -16, S_BASE = -24;
+        std::string lLoop = a.newLabel("jfu_loop");
+        std::string lDone = a.newLabel("jfu_done");
+        a.bind("h_rt_json__fail_unexpected");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.mov(Mem::at(RBP, S_CTX), RDI);
+        a.mov(Mem::at(RBP, S_BYTE), RSI);
+        a.movImm(RDI, 32);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_BASE), RAX);
+        // Copy the 22-byte prefix "unexpected character '".
+        x64JsonHstr(a, R9, d.unexpectedPrefix);
+        a.mov(R10, RAX);
+        a.addImm(R10, 8);
+        a.movImm(R11, 0);
+        a.bind(lLoop);
+        a.cmpImm(R11, 22);
+        a.jcc(GE, lDone);
+        a.mov(RCX, R9);
+        a.add(RCX, R11);
+        a.ldrb(RDX, RCX, 0);
+        a.mov(RCX, R10);
+        a.add(RCX, R11);
+        a.strb(RDX, RCX, 0);
+        a.inc(R11);
+        a.jmp(lLoop);
+        a.bind(lDone);
+        a.mov(RAX, Mem::at(RBP, S_BASE));
+        a.mov(RDX, Mem::at(RBP, S_BYTE));
+        a.strb(RDX, RAX, 30);  // base + 8 + 22
+        a.movImm(RDX, 39);     // '\''
+        a.strb(RDX, RAX, 31);
+        a.movImm(RDX, 24);
+        a.mov(Mem::at(RAX, 0), RDX);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, RAX);
+        a.addImm(RSI, 8);
+        a.call("h_rt_json__fail");
+        a.xor_(RAX, RAX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+}
+
+// Parser internals (string/number/value/root).  Mirrors emitParseString /
+// emitParseNumber / emitParseValue / emitParse in native_rt_json.cpp.
+static void emitX64JsonParser(Asm& a, const X64JsonData& d) {
+    using namespace x64;
+
+    // h_rt_json__parse_string(RDI=ctx) -> RAX = String ptr, or 0 on error.
+    {
+        const int S_CTX = -8, S_S = -16, S_LEN = -24, S_POS = -32, S_BASE = -40,
+                  S_DST = -48, S_C = -56, S_LO = -64;
+        std::string lLoop = a.newLabel("jps_loop");
+        std::string lDone = a.newLabel("jps_done");
+        std::string lRetFail = a.newLabel("jps_retfail");
+        std::string lFailExpected = a.newLabel("jps_expected");
+        std::string lFailUnterm = a.newLabel("jps_unterm");
+        std::string lFailCtrl = a.newLabel("jps_ctrl");
+        std::string lFailUntermEsc = a.newLabel("jps_untermesc");
+        std::string lFailInvalidEsc = a.newLabel("jps_invalidesc");
+        std::string lFailUnpairedHigh = a.newLabel("jps_unpairedhigh");
+        std::string lFailInvalidLow = a.newLabel("jps_invalidlow");
+        std::string lFailUnpairedLow = a.newLabel("jps_unpairedlow");
+        std::string lEsc = a.newLabel("jps_esc");
+        std::string lEscSame = a.newLabel("jps_escsame");
+        std::string lEscB = a.newLabel("jps_escb");
+        std::string lEscF = a.newLabel("jps_escf");
+        std::string lEscN = a.newLabel("jps_escn");
+        std::string lEscR = a.newLabel("jps_escr");
+        std::string lEscT = a.newLabel("jps_esct");
+        std::string lEscU = a.newLabel("jps_escu");
+        std::string lCheckLow = a.newLabel("jps_checklow");
+        std::string lAppendCp = a.newLabel("jps_appendcp");
+        auto failTo = [&](const std::string& msgLabel, const std::string& target) {
+            a.mov(R8, Mem::at(RBP, S_POS));
+            a.mov(R9, Mem::at(RBP, S_CTX));
+            a.mov(Mem::at(R9, 16), R8);
+            a.mov(RDI, Mem::at(RBP, S_CTX));
+            x64JsonHstr(a, RSI, msgLabel);
+            a.call("h_rt_json__fail");
+            a.jmp(target);
+        };
+        a.bind("h_rt_json__parse_string");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 80);
+        a.mov(Mem::at(RBP, S_CTX), RDI);
+        a.mov(R8, Mem::at(RDI, 0));
+        a.mov(Mem::at(RBP, S_S), R8);
+        a.mov(R8, Mem::at(RDI, 8));
+        a.mov(Mem::at(RBP, S_LEN), R8);
+        a.mov(R8, Mem::at(RDI, 16));
+        a.mov(Mem::at(RBP, S_POS), R8);
+        // Must start with '"'.
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lFailExpected);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.cmpImm(R10, 34);
+        a.jcc(NE, lFailExpected);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        // Allocate maxOut + 8 where maxOut = len - pos.
+        a.mov(RDI, Mem::at(RBP, S_LEN));
+        a.sub(RDI, R8);
+        a.addImm(RDI, 8);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_BASE), RAX);
+        a.addImm(RAX, 8);
+        a.mov(Mem::at(RBP, S_DST), RAX);
+        a.bind(lLoop);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.cmp(R8, R9);
+        a.jcc(GE, lFailUnterm);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R8);
+        a.ldrb(R11, R10, 0);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.cmpImm(R11, 34);
+        a.jcc(E, lDone);
+        a.cmpImm(R11, 0x20);
+        a.jcc(B, lFailCtrl);
+        a.cmpImm(R11, 92);
+        a.jcc(E, lEsc);
+        // Plain byte.
+        a.mov(R10, Mem::at(RBP, S_DST));
+        a.strb(R11, R10, 0);
+        a.inc(R10);
+        a.mov(Mem::at(RBP, S_DST), R10);
+        a.jmp(lLoop);
+        // Escape sequence.
+        a.bind(lEsc);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.cmp(R8, R9);
+        a.jcc(GE, lFailUntermEsc);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R8);
+        a.ldrb(R11, R10, 0);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.cmpImm(R11, 34);
+        a.jcc(E, lEscSame);
+        a.cmpImm(R11, 92);
+        a.jcc(E, lEscSame);
+        a.cmpImm(R11, 47);
+        a.jcc(E, lEscSame);
+        a.cmpImm(R11, 98);
+        a.jcc(E, lEscB);
+        a.cmpImm(R11, 102);
+        a.jcc(E, lEscF);
+        a.cmpImm(R11, 110);
+        a.jcc(E, lEscN);
+        a.cmpImm(R11, 114);
+        a.jcc(E, lEscR);
+        a.cmpImm(R11, 116);
+        a.jcc(E, lEscT);
+        a.cmpImm(R11, 117);
+        a.jcc(E, lEscU);
+        a.jmp(lFailInvalidEsc);
+        a.bind(lEscSame);
+        a.mov(R10, Mem::at(RBP, S_DST));
+        a.strb(R11, R10, 0);
+        a.inc(R10);
+        a.mov(Mem::at(RBP, S_DST), R10);
+        a.jmp(lLoop);
+        a.bind(lEscB);
+        a.movImm(R11, 8);
+        a.jmp(lEscSame);
+        a.bind(lEscF);
+        a.movImm(R11, 12);
+        a.jmp(lEscSame);
+        a.bind(lEscN);
+        a.movImm(R11, 10);
+        a.jmp(lEscSame);
+        a.bind(lEscR);
+        a.movImm(R11, 13);
+        a.jmp(lEscSame);
+        a.bind(lEscT);
+        a.movImm(R11, 9);
+        a.jmp(lEscSame);
+        // \uXXXX with surrogate pair handling.
+        a.bind(lEscU);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(R9, Mem::at(RBP, S_CTX));
+        a.mov(Mem::at(R9, 16), R8);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__readhex4");  // RAX = ok, RDX = cp
+        a.mov(R8, Mem::at(RBP, S_CTX));
+        a.mov(R9, Mem::at(R8, 16));
+        a.mov(Mem::at(RBP, S_POS), R9);
+        a.test(RAX, RAX);
+        a.jcc(E, lRetFail);
+        a.mov(Mem::at(RBP, S_C), RDX);
+        a.cmpImm(RDX, 0xD800);
+        a.jcc(L, lCheckLow);
+        a.cmpImm(RDX, 0xDBFF);
+        a.jcc(G, lCheckLow);
+        // Need a "\uXXXX" low surrogate starting at pos.
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(R9, R8);
+        a.addImm(R9, 1);
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R9, RCX);
+        a.jcc(GE, lFailUnpairedHigh);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R8);
+        a.ldrb(R11, R10, 0);
+        a.cmpImm(R11, 92);
+        a.jcc(NE, lFailUnpairedHigh);
+        a.ldrb(R11, R10, 1);
+        a.cmpImm(R11, 117);
+        a.jcc(NE, lFailUnpairedHigh);
+        a.addImm(R8, 2);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.mov(R9, Mem::at(RBP, S_CTX));
+        a.mov(Mem::at(R9, 16), R8);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__readhex4");
+        a.mov(R8, Mem::at(RBP, S_CTX));
+        a.mov(R9, Mem::at(R8, 16));
+        a.mov(Mem::at(RBP, S_POS), R9);
+        a.test(RAX, RAX);
+        a.jcc(E, lRetFail);
+        a.mov(Mem::at(RBP, S_LO), RDX);
+        a.cmpImm(RDX, 0xDC00);
+        a.jcc(L, lFailInvalidLow);
+        a.cmpImm(RDX, 0xDFFF);
+        a.jcc(G, lFailInvalidLow);
+        // cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+        a.mov(RAX, Mem::at(RBP, S_C));
+        a.subImm(RAX, 0xD800);
+        a.shlImm(RAX, 10);
+        a.mov(RCX, Mem::at(RBP, S_LO));
+        a.subImm(RCX, 0xDC00);
+        a.add(RAX, RCX);
+        a.addImm(RAX, 0x10000);
+        a.mov(Mem::at(RBP, S_C), RAX);
+        a.jmp(lAppendCp);
+        // Lone low surrogate?
+        a.bind(lCheckLow);
+        a.cmpImm(RDX, 0xDC00);
+        a.jcc(L, lAppendCp);
+        a.cmpImm(RDX, 0xDFFF);
+        a.jcc(G, lAppendCp);
+        a.jmp(lFailUnpairedLow);
+        // Encode UTF-8.
+        a.bind(lAppendCp);
+        a.mov(RDI, Mem::at(RBP, S_C));
+        a.mov(RSI, Mem::at(RBP, S_DST));
+        a.call("h_rt_json__append_utf8");
+        a.mov(Mem::at(RBP, S_DST), RAX);
+        a.jmp(lLoop);
+        // Failure paths.
+        a.bind(lFailExpected);
+        failTo(d.msgExpectedString, lRetFail);
+        a.bind(lFailUnterm);
+        failTo(d.msgUnterminatedString, lRetFail);
+        a.bind(lFailCtrl);
+        failTo(d.msgUnescapedControl, lRetFail);
+        a.bind(lFailUntermEsc);
+        failTo(d.msgUnterminatedEscape, lRetFail);
+        a.bind(lFailInvalidEsc);
+        failTo(d.msgInvalidEscape, lRetFail);
+        a.bind(lFailUnpairedHigh);
+        failTo(d.msgUnpairedHigh, lRetFail);
+        a.bind(lFailInvalidLow);
+        failTo(d.msgInvalidLow, lRetFail);
+        a.bind(lFailUnpairedLow);
+        failTo(d.msgUnpairedLow, lRetFail);
+        a.bind(lRetFail);
+        a.xor_(RAX, RAX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(lDone);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(R9, Mem::at(RBP, S_CTX));
+        a.mov(Mem::at(R9, 16), R8);
+        a.mov(RAX, Mem::at(RBP, S_DST));
+        a.mov(R8, Mem::at(RBP, S_BASE));
+        a.sub(RAX, R8);
+        a.subImm(RAX, 8);
+        a.mov(Mem::at(R8, 0), RAX);
+        a.mov(RAX, R8);
+        a.addImm(RAX, 8);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json__parse_number(RDI=ctx) -> RAX = Json node, or 0 on error.
+    {
+        const int S_CTX = -8, S_S = -16, S_LEN = -24, S_POS = -32, S_START = -40,
+                  S_ISFLOAT = -48, S_TOKEN = -56, S_TMP = -64;
+        std::string lFailInvalid = a.newLabel("jpn_invalid");
+        std::string lFailLeadingZero = a.newLabel("jpn_leadingzero");
+        std::string lFailFraction = a.newLabel("jpn_fraction");
+        std::string lFailExponent = a.newLabel("jpn_exponent");
+        std::string lFailRange = a.newLabel("jpn_range");
+        std::string lRetFail = a.newLabel("jpn_retfail");
+        std::string lRetNode = a.newLabel("jpn_retnode");
+        std::string lAfterMinus = a.newLabel("jpn_afterminus");
+        std::string lNonzero = a.newLabel("jpn_nonzero");
+        std::string lDigLoop = a.newLabel("jpn_digloop");
+        std::string lAfterInt = a.newLabel("jpn_afterint");
+        std::string lFracLoop = a.newLabel("jpn_fracloop");
+        std::string lCheckExp = a.newLabel("jpn_checkexp");
+        std::string lExpStart = a.newLabel("jpn_expstart");
+        std::string lExpSign = a.newLabel("jpn_expsign");
+        std::string lExpDigits = a.newLabel("jpn_expdigits");
+        std::string lExpLoop = a.newLabel("jpn_exploop");
+        std::string lNumberDone = a.newLabel("jpn_numberdone");
+        std::string lTryFloat = a.newLabel("jpn_tryfloat");
+        auto failPos = [&](const std::string& msgLabel, const std::string& target) {
+            a.mov(R8, Mem::at(RBP, S_POS));
+            a.mov(R9, Mem::at(RBP, S_CTX));
+            a.mov(Mem::at(R9, 16), R8);
+            a.mov(RDI, Mem::at(RBP, S_CTX));
+            x64JsonHstr(a, RSI, msgLabel);
+            a.call("h_rt_json__fail");
+            a.jmp(target);
+        };
+        auto loadS = [&]() {
+            a.mov(R10, Mem::at(RBP, S_S));
+        };
+        (void)loadS;
+        a.bind("h_rt_json__parse_number");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 80);
+        a.mov(Mem::at(RBP, S_CTX), RDI);
+        a.mov(R8, Mem::at(RDI, 0));
+        a.mov(Mem::at(RBP, S_S), R8);
+        a.mov(R8, Mem::at(RDI, 8));
+        a.mov(Mem::at(RBP, S_LEN), R8);
+        a.mov(R8, Mem::at(RDI, 16));
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.mov(Mem::at(RBP, S_START), R8);
+        a.movImm(R9, 0);
+        a.mov(Mem::at(RBP, S_ISFLOAT), R9);
+        // Optional '-'.
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lAfterMinus);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.cmpImm(R10, 45);
+        a.jcc(NE, lAfterMinus);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.bind(lAfterMinus);
+        // Integer part: at least one digit.
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lFailInvalid);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.mov(R11, R10);
+        a.subImm(R11, 48);
+        a.cmpImm(R11, 9);
+        a.jcc(A, lFailInvalid);
+        a.cmpImm(R10, 48);
+        a.jcc(NE, lNonzero);
+        // Leading zero: consume it, then reject an immediately following digit.
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lAfterInt);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.mov(R11, R10);
+        a.subImm(R11, 48);
+        a.cmpImm(R11, 9);
+        a.jcc(BE, lFailLeadingZero);
+        a.jmp(lAfterInt);
+        a.bind(lNonzero);
+        a.bind(lDigLoop);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lAfterInt);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.mov(R11, R10);
+        a.subImm(R11, 48);
+        a.cmpImm(R11, 9);
+        a.jcc(A, lAfterInt);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.jmp(lDigLoop);
+        a.bind(lAfterInt);
+        // Optional fraction.
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lCheckExp);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.cmpImm(R10, 46);
+        a.jcc(NE, lCheckExp);
+        a.movImm(R11, 1);
+        a.mov(Mem::at(RBP, S_ISFLOAT), R11);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lFailFraction);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.mov(R11, R10);
+        a.subImm(R11, 48);
+        a.cmpImm(R11, 9);
+        a.jcc(A, lFailFraction);
+        a.bind(lFracLoop);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lCheckExp);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.mov(R11, R10);
+        a.subImm(R11, 48);
+        a.cmpImm(R11, 9);
+        a.jcc(A, lCheckExp);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.jmp(lFracLoop);
+        a.bind(lCheckExp);
+        // Optional exponent.
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lNumberDone);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.cmpImm(R10, 101);
+        a.jcc(E, lExpStart);
+        a.cmpImm(R10, 69);
+        a.jcc(NE, lNumberDone);
+        a.bind(lExpStart);
+        a.movImm(R11, 1);
+        a.mov(Mem::at(RBP, S_ISFLOAT), R11);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lFailExponent);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.cmpImm(R10, 43);
+        a.jcc(E, lExpSign);
+        a.cmpImm(R10, 45);
+        a.jcc(NE, lExpDigits);
+        a.bind(lExpSign);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.bind(lExpDigits);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lFailExponent);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.mov(R11, R10);
+        a.subImm(R11, 48);
+        a.cmpImm(R11, 9);
+        a.jcc(A, lFailExponent);
+        a.bind(lExpLoop);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R8, RCX);
+        a.jcc(GE, lNumberDone);
+        a.mov(R9, Mem::at(RBP, S_S));
+        a.add(R9, R8);
+        a.ldrb(R10, R9, 0);
+        a.mov(R11, R10);
+        a.subImm(R11, 48);
+        a.cmpImm(R11, 9);
+        a.jcc(A, lNumberDone);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        a.jmp(lExpLoop);
+        a.bind(lNumberDone);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.mov(R9, Mem::at(RBP, S_CTX));
+        a.mov(Mem::at(R9, 16), R8);
+        // token = s[start..pos)
+        a.mov(RDI, Mem::at(RBP, S_S));
+        a.mov(R9, Mem::at(RBP, S_START));
+        a.add(RDI, R9);
+        a.mov(RSI, R8);
+        a.sub(RSI, R9);
+        a.call("h_rt_str_from_buf");
+        a.mov(Mem::at(RBP, S_TOKEN), RAX);
+        // Integers first; fall back to Float on overflow.
+        a.mov(R8, Mem::at(RBP, S_ISFLOAT));
+        a.test(R8, R8);
+        a.jcc(NE, lTryFloat);
+        a.mov(RDI, Mem::at(RBP, S_TOKEN));
+        a.call("h_rt_str_parse_int");  // RAX = value, RDX = 0 ok / 1 invalid
+        a.mov(Mem::at(RBP, S_TMP), RAX);
+        a.test(RDX, RDX);
+        a.jcc(NE, lTryFloat);
+        a.movImm(RDI, 2);
+        a.mov(RSI, Mem::at(RBP, S_TMP));
+        a.call("h_rt_json__alloc_node");
+        a.jmp(lRetNode);
+        a.bind(lTryFloat);
+        a.mov(RDI, Mem::at(RBP, S_TOKEN));
+        a.call("h_rt_str_parse_float_json");  // RAX = Option<Float>
+        a.mov(R8, Mem::at(RAX, 0));
+        a.test(R8, R8);
+        a.jcc(NE, lFailRange);
+        a.mov(RSI, Mem::at(RAX, 8));
+        a.movImm(RDI, 3);
+        a.call("h_rt_json__alloc_node");
+        a.jmp(lRetNode);
+        a.bind(lFailInvalid);
+        failPos(d.msgInvalidNumber, lRetFail);
+        a.bind(lFailLeadingZero);
+        failPos(d.msgLeadingZero, lRetFail);
+        a.bind(lFailFraction);
+        failPos(d.msgInvalidFraction, lRetFail);
+        a.bind(lFailExponent);
+        failPos(d.msgInvalidExponent, lRetFail);
+        a.bind(lFailRange);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        x64JsonHstr(a, RSI, d.msgNumberOutOfRange);
+        a.call("h_rt_json__fail");
+        a.bind(lRetFail);
+        a.xor_(RAX, RAX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(lRetNode);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json__parse_value(RDI=ctx, RSI=depth) -> RAX = Json node, or 0.
+    {
+        const int S_CTX = -8, S_DEPTH = -16, S_NODE = -24, S_S = -32, S_LEN = -40,
+                  S_POS = -48, S_C = -56, S_KEY = -64, S_VAL = -72;
+        std::string lRetZero = a.newLabel("jpv_retzero");
+        std::string lRetNode = a.newLabel("jpv_retnode");
+        std::string lDepthOk = a.newLabel("jpv_depthok");
+        std::string lHaveChar = a.newLabel("jpv_havechar");
+        std::string lParseStr = a.newLabel("jpv_str");
+        std::string lParseArr = a.newLabel("jpv_arr");
+        std::string lParseObj = a.newLabel("jpv_obj");
+        std::string lParseNum = a.newLabel("jpv_num");
+        std::string lLitNull = a.newLabel("jpv_null");
+        std::string lLitTrue = a.newLabel("jpv_true");
+        std::string lLitFalse = a.newLabel("jpv_false");
+        std::string lFailLiteral = a.newLabel("jpv_faillit");
+        std::string lFailEnd = a.newLabel("jpv_failend");
+        std::string lFailDeep = a.newLabel("jpv_faildeep");
+        std::string lFailUnexpected = a.newLabel("jpv_failunexpected");
+        auto failTo = [&](const std::string& msgLabel, const std::string& target) {
+            a.mov(RDI, Mem::at(RBP, S_CTX));
+            x64JsonHstr(a, RSI, msgLabel);
+            a.call("h_rt_json__fail");
+            a.jmp(target);
+        };
+        auto reload = [&]() {
+            a.mov(R8, Mem::at(RBP, S_CTX));
+            a.mov(R9, Mem::at(R8, 0));
+            a.mov(Mem::at(RBP, S_S), R9);
+            a.mov(R9, Mem::at(R8, 8));
+            a.mov(Mem::at(RBP, S_LEN), R9);
+            a.mov(R9, Mem::at(R8, 16));
+            a.mov(Mem::at(RBP, S_POS), R9);
+        };
+        auto storePos = [&]() {
+            a.mov(R8, Mem::at(RBP, S_POS));
+            a.mov(R9, Mem::at(RBP, S_CTX));
+            a.mov(Mem::at(R9, 16), R8);
+        };
+        a.bind("h_rt_json__parse_value");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 96);
+        a.mov(Mem::at(RBP, S_CTX), RDI);
+        a.mov(Mem::at(RBP, S_DEPTH), RSI);
+        // Depth check happens before skipWs.
+        a.cmpImm(RSI, 512);
+        a.jcc(G, lFailDeep);
+        a.bind(lDepthOk);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__skipws");
+        reload();
+        a.mov(R9, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R9, RCX);
+        a.jcc(L, lHaveChar);
+        a.jmp(lFailEnd);
+        a.bind(lHaveChar);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R9);
+        a.ldrb(R11, R10, 0);
+        a.mov(Mem::at(RBP, S_C), R11);
+        a.cmpImm(R11, 110);
+        a.jcc(E, lLitNull);
+        a.cmpImm(R11, 116);
+        a.jcc(E, lLitTrue);
+        a.cmpImm(R11, 102);
+        a.jcc(E, lLitFalse);
+        a.cmpImm(R11, 34);
+        a.jcc(E, lParseStr);
+        a.cmpImm(R11, 91);
+        a.jcc(E, lParseArr);
+        a.cmpImm(R11, 123);
+        a.jcc(E, lParseObj);
+        a.cmpImm(R11, 45);
+        a.jcc(E, lParseNum);
+        a.mov(RAX, R11);
+        a.subImm(RAX, 48);
+        a.cmpImm(RAX, 9);
+        a.jcc(BE, lParseNum);
+        a.jmp(lFailUnexpected);
+        // ---- literals ----
+        auto emitLiteral = [&](const std::string& litHdr, int litLen, int tag, int payload) {
+            a.mov(RDI, Mem::at(RBP, S_S));
+            a.mov(RSI, Mem::at(RBP, S_POS));
+            a.mov(RDX, Mem::at(RBP, S_LEN));
+            x64JsonHstr(a, RCX, litHdr);
+            a.call("h_rt_json__match_lit");
+            a.test(RAX, RAX);
+            a.jcc(E, lFailLiteral);
+            a.mov(R8, Mem::at(RBP, S_POS));
+            a.addImm(R8, litLen);
+            a.mov(Mem::at(RBP, S_POS), R8);
+            a.mov(R9, Mem::at(RBP, S_CTX));
+            a.mov(Mem::at(R9, 16), R8);
+            a.movImm(RDI, tag);
+            a.movImm(RSI, payload);
+            a.call("h_rt_json__alloc_node");
+            a.jmp(lRetNode);
+        };
+        a.bind(lLitNull);
+        emitLiteral(d.litNull, 4, 0, 0);
+        a.bind(lLitTrue);
+        emitLiteral(d.litTrue, 4, 1, 1);
+        a.bind(lLitFalse);
+        emitLiteral(d.litFalse, 5, 1, 0);
+        // ---- string ----
+        a.bind(lParseStr);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__parse_string");
+        a.mov(Mem::at(RBP, S_NODE), RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lRetZero);
+        a.movImm(RDI, 4);
+        a.mov(RSI, RAX);
+        a.call("h_rt_json__alloc_node");
+        a.jmp(lRetNode);
+        // ---- number ----
+        a.bind(lParseNum);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__parse_number");
+        a.jmp(lRetNode);
+        // ---- array ----
+        a.bind(lParseArr);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        storePos();
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__skipws");
+        reload();
+        std::string lArrNonEmpty = a.newLabel("jpv_arrne");
+        std::string lArrLoop = a.newLabel("jpv_arrloop");
+        std::string lArrComma = a.newLabel("jpv_arrcomma");
+        std::string lArrClose = a.newLabel("jpv_arrclose");
+        std::string lArrUnterminated = a.newLabel("jpv_arrunterm");
+        std::string lArrExpect = a.newLabel("jpv_arrexpect");
+        std::string lArrDone = a.newLabel("jpv_arrdone");
+        a.mov(R9, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R9, RCX);
+        a.jcc(GE, lArrNonEmpty);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R9);
+        a.ldrb(R11, R10, 0);
+        a.cmpImm(R11, 93);
+        a.jcc(NE, lArrNonEmpty);
+        // Empty array.
+        a.inc(R9);
+        a.mov(Mem::at(RBP, S_POS), R9);
+        storePos();
+        a.xor_(RDI, RDI);
+        a.call("h_rt_arr_new");
+        a.mov(Mem::at(RBP, S_NODE), RAX);
+        a.movImm(RDI, 5);
+        a.mov(RSI, RAX);
+        a.call("h_rt_json__alloc_node");
+        a.jmp(lRetNode);
+        a.bind(lArrNonEmpty);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_arr_new");
+        a.mov(Mem::at(RBP, S_NODE), RAX);
+        a.bind(lArrLoop);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, Mem::at(RBP, S_DEPTH));
+        a.inc(RSI);
+        a.call("h_rt_json__parse_value");
+        a.test(RAX, RAX);
+        a.jcc(E, lRetZero);
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, S_NODE));
+        a.call("h_rt_arr_push");
+        a.mov(Mem::at(RBP, S_NODE), RAX);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__skipws");
+        reload();
+        a.mov(R9, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R9, RCX);
+        a.jcc(GE, lArrUnterminated);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R9);
+        a.ldrb(R11, R10, 0);
+        a.cmpImm(R11, 44);
+        a.jcc(E, lArrComma);
+        a.cmpImm(R11, 93);
+        a.jcc(E, lArrClose);
+        a.jmp(lArrExpect);
+        a.bind(lArrComma);
+        a.inc(R9);
+        a.mov(Mem::at(RBP, S_POS), R9);
+        storePos();
+        a.jmp(lArrLoop);
+        a.bind(lArrClose);
+        a.inc(R9);
+        a.mov(Mem::at(RBP, S_POS), R9);
+        storePos();
+        a.jmp(lArrDone);
+        a.bind(lArrUnterminated);
+        failTo(d.msgUnterminatedArray, lRetZero);
+        a.bind(lArrExpect);
+        failTo(d.msgExpectedCommaBracket, lRetZero);
+        a.bind(lArrDone);
+        a.movImm(RDI, 5);
+        a.mov(RSI, Mem::at(RBP, S_NODE));
+        a.call("h_rt_json__alloc_node");
+        a.jmp(lRetNode);
+        // ---- object ----
+        a.bind(lParseObj);
+        a.mov(R8, Mem::at(RBP, S_POS));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_POS), R8);
+        storePos();
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__skipws");
+        reload();
+        std::string lObjNonEmpty = a.newLabel("jpv_objne");
+        std::string lObjLoop = a.newLabel("jpv_objloop");
+        std::string lObjComma = a.newLabel("jpv_objcomma");
+        std::string lObjClose = a.newLabel("jpv_objclose");
+        std::string lObjUnterminated = a.newLabel("jpv_objunterm");
+        std::string lObjExpectedKey = a.newLabel("jpv_objexpkey");
+        std::string lObjExpectedColon = a.newLabel("jpv_objexpcolon");
+        std::string lObjExpectedSep = a.newLabel("jpv_objexpsep");
+        std::string lObjDone = a.newLabel("jpv_objdone");
+        a.mov(R9, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R9, RCX);
+        a.jcc(GE, lObjNonEmpty);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R9);
+        a.ldrb(R11, R10, 0);
+        a.cmpImm(R11, 125);
+        a.jcc(NE, lObjNonEmpty);
+        // Empty object.
+        a.inc(R9);
+        a.mov(Mem::at(RBP, S_POS), R9);
+        storePos();
+        a.xor_(RDI, RDI);
+        a.call("h_rt_map_new");
+        a.mov(Mem::at(RBP, S_NODE), RAX);
+        a.movImm(RDI, 6);
+        a.mov(RSI, RAX);
+        a.call("h_rt_json__alloc_node");
+        a.jmp(lRetNode);
+        a.bind(lObjNonEmpty);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_map_new");
+        a.mov(Mem::at(RBP, S_NODE), RAX);
+        a.bind(lObjLoop);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__skipws");
+        reload();
+        a.mov(R9, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R9, RCX);
+        a.jcc(GE, lObjExpectedKey);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R9);
+        a.ldrb(R11, R10, 0);
+        a.cmpImm(R11, 34);
+        a.jcc(NE, lObjExpectedKey);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__parse_string");
+        a.mov(Mem::at(RBP, S_KEY), RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lRetZero);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__skipws");
+        reload();
+        a.mov(R9, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R9, RCX);
+        a.jcc(GE, lObjExpectedColon);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R9);
+        a.ldrb(R11, R10, 0);
+        a.cmpImm(R11, 58);
+        a.jcc(NE, lObjExpectedColon);
+        a.inc(R9);
+        a.mov(Mem::at(RBP, S_POS), R9);
+        storePos();
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, Mem::at(RBP, S_DEPTH));
+        a.inc(RSI);
+        a.call("h_rt_json__parse_value");
+        a.mov(Mem::at(RBP, S_VAL), RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lRetZero);
+        a.mov(RDI, Mem::at(RBP, S_NODE));
+        a.mov(RSI, Mem::at(RBP, S_KEY));
+        a.mov(RDX, Mem::at(RBP, S_VAL));
+        a.movAbs(RCX, "h_rt_str_eq");
+        a.call("h_rt_map_set");
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__skipws");
+        reload();
+        a.mov(R9, Mem::at(RBP, S_POS));
+        a.mov(RCX, Mem::at(RBP, S_LEN));
+        a.cmp(R9, RCX);
+        a.jcc(GE, lObjUnterminated);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R9);
+        a.ldrb(R11, R10, 0);
+        a.cmpImm(R11, 44);
+        a.jcc(E, lObjComma);
+        a.cmpImm(R11, 125);
+        a.jcc(E, lObjClose);
+        a.jmp(lObjExpectedSep);
+        a.bind(lObjComma);
+        a.inc(R9);
+        a.mov(Mem::at(RBP, S_POS), R9);
+        storePos();
+        a.jmp(lObjLoop);
+        a.bind(lObjClose);
+        a.inc(R9);
+        a.mov(Mem::at(RBP, S_POS), R9);
+        storePos();
+        a.jmp(lObjDone);
+        a.bind(lObjUnterminated);
+        failTo(d.msgUnterminatedObject, lRetZero);
+        a.bind(lObjExpectedKey);
+        failTo(d.msgExpectedObjKey, lRetZero);
+        a.bind(lObjExpectedColon);
+        failTo(d.msgExpectedColon, lRetZero);
+        a.bind(lObjExpectedSep);
+        failTo(d.msgExpectedCommaBrace, lRetZero);
+        a.bind(lObjDone);
+        a.movImm(RDI, 6);
+        a.mov(RSI, Mem::at(RBP, S_NODE));
+        a.call("h_rt_json__alloc_node");
+        a.jmp(lRetNode);
+        // ---- failure paths ----
+        a.bind(lFailLiteral);
+        failTo(d.msgInvalidLiteral, lRetZero);
+        a.bind(lFailEnd);
+        failTo(d.msgUnexpectedEnd, lRetZero);
+        a.bind(lFailDeep);
+        failTo(d.msgNestingTooDeep, lRetZero);
+        a.bind(lFailUnexpected);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, Mem::at(RBP, S_C));
+        a.call("h_rt_json__fail_unexpected");
+        a.jmp(lRetZero);
+        a.bind(lRetZero);
+        a.xor_(RAX, RAX);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(lRetNode);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json_parse(RDI = input String) -> RAX = Result<Json,String>
+    {
+        const int S_IN = -8, S_CTX = -16, S_NODE = -24;
+        std::string lParsedOk = a.newLabel("jparse_ok");
+        std::string lTrailing = a.newLabel("jparse_trailing");
+        a.bind("h_rt_json_parse");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.mov(Mem::at(RBP, S_IN), RDI);
+        a.movImm(RDI, 32);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_CTX), RAX);
+        a.mov(R9, Mem::at(RBP, S_IN));
+        a.mov(Mem::at(RAX, 0), R9);
+        a.mov(R10, Mem::at(R9, -8));
+        a.mov(Mem::at(RAX, 8), R10);
+        a.movImm(R10, 0);
+        a.mov(Mem::at(RAX, 16), R10);
+        a.mov(Mem::at(RAX, 24), R10);
+        // Parse the root value at depth 0.
+        a.mov(RDI, RAX);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_json__parse_value");
+        a.mov(Mem::at(RBP, S_NODE), RAX);
+        a.test(RAX, RAX);
+        a.jcc(NE, lParsedOk);
+        // Failure: Err(ctx->err).
+        a.mov(R8, Mem::at(RBP, S_CTX));
+        a.mov(RSI, Mem::at(R8, 24));
+        a.movImm(RDI, 1);
+        a.call("h_rt_json__alloc_node");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(lParsedOk);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__skipws");
+        a.mov(R8, Mem::at(RBP, S_CTX));
+        a.mov(R9, Mem::at(R8, 16));
+        a.mov(R10, Mem::at(R8, 8));
+        a.cmp(R9, R10);
+        a.jcc(NE, lTrailing);
+        // Ok(node).
+        a.movImm(RDI, 0);
+        a.mov(RSI, Mem::at(RBP, S_NODE));
+        a.call("h_rt_json__alloc_node");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(lTrailing);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        x64JsonHstr(a, RSI, d.msgTrailing);
+        a.call("h_rt_json__fail");
+        a.mov(R8, Mem::at(RBP, S_CTX));
+        a.mov(RSI, Mem::at(R8, 24));
+        a.movImm(RDI, 1);
+        a.call("h_rt_json__alloc_node");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+}
+
+// h_rt_json__format_double(RDI = double bits) -> RAX = String.
+// Exact port of emitFormatDouble in native_rt_json.cpp (shortest round-trip
+// digits via big-integer decimal extraction + binary search over precision
+// using h_rt_str_parse_float_core; libstdc++ to_chars general style with the
+// JSON ".0" rule; non-finite -> "null"; +/-0 -> "0.0"/"-0.0").
+// RBX points at the frame during the body and is preserved for callers; the
+// internal fmt_* subroutines read the parent frame through RBX.
+static void emitX64JsonFormatDouble(Asm& a, const X64JsonData& d) {
+    using namespace x64;
+    constexpr int LIMBS_OFF = 0;
+    constexpr int CHUNKS_OFF = 768;
+    constexpr int DIGITS_OFF = 1536;
+    constexpr int CAND_OFF = 2304;
+    constexpr int OUT_OFF = 2360;
+    constexpr int ABS_OFF = 2704;
+    constexpr int TRYKK_OFF = 2720;
+    constexpr int BESTP_OFF = 2728;
+    constexpr int BESTK_OFF = 2736;
+    constexpr int CURD_OFF = 2744;
+    constexpr int BESTD_OFF = 2768;
+    constexpr int SIGN_OFF = 2816;
+    constexpr int F_OFF = 2824;
+    constexpr int K_OFF = 2840;
+    constexpr int D_OFF = 2848;
+    constexpr int T0_OFF = 2856;
+    constexpr int T1_OFF = 2864;
+    constexpr int T2_OFF = 2872;
+    constexpr int T4_OFF = 2888;
+    constexpr int T5_OFF = 2896;
+    constexpr int T6_OFF = 2904;
+    constexpr int T8_OFF = 2920;
+    constexpr int FRAME = 3072;
+
+    // ---- h_rt_json__fmt_round(RDI=p) -> RAX=kk; CURD = rounded digits ----
+    {
+        std::string lCp = a.newLabel("jfr_cp");
+        std::string lCpDone = a.newLabel("jfr_cpdone");
+        std::string lPad = a.newLabel("jfr_pad");
+        std::string lPadDone = a.newLabel("jfr_paddone");
+        std::string lRet = a.newLabel("jfr_ret");
+        std::string lHaveUp = a.newLabel("jfr_haveup");
+        std::string lNoUp = a.newLabel("jfr_noup");
+        std::string lIncStart = a.newLabel("jfr_incstart");
+        std::string lRest = a.newLabel("jfr_rest");
+        std::string lRestDone = a.newLabel("jfr_restdone");
+        std::string lCarry = a.newLabel("jfr_carry");
+        std::string lCarryInc = a.newLabel("jfr_carryinc");
+        std::string lAllNine = a.newLabel("jfr_allnine");
+        std::string lCarryDone = a.newLabel("jfr_carrydone");
+        std::string lZl = a.newLabel("jfr_zl");
+        std::string lZd = a.newLabel("jfr_zldone");
+        a.bind("h_rt_json__fmt_round");
+        a.mov(R9, RDI);
+        a.mov(R11, Mem::at(RBX, D_OFF));
+        a.cmp(R9, R11);
+        a.cmov(L, R11, R9);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, DIGITS_OFF);
+        a.mov(RDI, RBX);
+        a.addImm(RDI, CURD_OFF);
+        a.movImm(R10, 0);
+        a.bind(lCp);
+        a.cmp(R10, R11);
+        a.jcc(GE, lCpDone);
+        a.mov(RAX, RSI);
+        a.add(RAX, R10);
+        a.ldrb(RCX, RAX, 0);
+        a.mov(RAX, RDI);
+        a.add(RAX, R10);
+        a.strb(RCX, RAX, 0);
+        a.inc(R10);
+        a.jmp(lCp);
+        a.bind(lCpDone);
+        a.bind(lPad);
+        a.cmp(R10, R9);
+        a.jcc(GE, lPadDone);
+        a.mov(RAX, RDI);
+        a.add(RAX, R10);
+        a.movImm(RCX, 0);
+        a.strb(RCX, RAX, 0);
+        a.inc(R10);
+        a.jmp(lPad);
+        a.bind(lPadDone);
+        a.mov(R8, Mem::at(RBX, K_OFF));
+        a.mov(R11, Mem::at(RBX, D_OFF));
+        a.cmp(R9, R11);
+        a.jcc(GE, lRet);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, DIGITS_OFF);
+        a.mov(RAX, RSI);
+        a.add(RAX, R9);
+        a.ldrb(RCX, RAX, 0);
+        a.cmpImm(RCX, 5);
+        a.jcc(G, lHaveUp);
+        a.jcc(L, lNoUp);
+        a.mov(R10, R9);
+        a.inc(R10);
+        a.bind(lRest);
+        a.mov(R11, Mem::at(RBX, D_OFF));
+        a.cmp(R10, R11);
+        a.jcc(GE, lRestDone);
+        a.mov(RAX, RSI);
+        a.add(RAX, R10);
+        a.ldrb(RCX, RAX, 0);
+        a.test(RCX, RCX);
+        a.jcc(NE, lHaveUp);
+        a.inc(R10);
+        a.jmp(lRest);
+        a.bind(lRestDone);
+        a.mov(R10, R9);
+        a.dec(R10);
+        a.mov(RAX, RDI);
+        a.add(RAX, R10);
+        a.ldrb(RCX, RAX, 0);
+        a.testImm(RCX, 1);
+        a.jcc(NE, lHaveUp);
+        a.jmp(lNoUp);
+        a.bind(lHaveUp);
+        a.movImm(RCX, 1);
+        a.jmp(lIncStart);
+        a.bind(lNoUp);
+        a.movImm(RCX, 0);
+        a.bind(lIncStart);
+        a.test(RCX, RCX);
+        a.jcc(E, lRet);
+        a.mov(R10, R9);
+        a.dec(R10);
+        a.bind(lCarry);
+        a.mov(RAX, RDI);
+        a.add(RAX, R10);
+        a.ldrb(RCX, RAX, 0);
+        a.cmpImm(RCX, 9);
+        a.jcc(NE, lCarryInc);
+        a.movImm(RDX, 0);
+        a.strb(RDX, RAX, 0);
+        a.test(R10, R10);
+        a.jcc(E, lAllNine);
+        a.dec(R10);
+        a.jmp(lCarry);
+        a.bind(lCarryInc);
+        a.inc(RCX);
+        a.strb(RCX, RAX, 0);
+        a.jmp(lCarryDone);
+        a.bind(lAllNine);
+        a.mov(RAX, RDI);
+        a.movImm(RCX, 1);
+        a.strb(RCX, RAX, 0);
+        a.movImm(R10, 1);
+        a.bind(lZl);
+        a.cmp(R10, R9);
+        a.jcc(GE, lZd);
+        a.mov(RAX, RDI);
+        a.add(RAX, R10);
+        a.movImm(RCX, 0);
+        a.strb(RCX, RAX, 0);
+        a.inc(R10);
+        a.jmp(lZl);
+        a.bind(lZd);
+        a.inc(R8);
+        a.bind(lCarryDone);
+        a.bind(lRet);
+        a.mov(RAX, R8);
+        a.ret();
+    }
+
+    // ---- h_rt_json__fmt_test(RDI=p, RSI=kk) -> RAX = 1 if the p-digit
+    // decimal in CURD with exponent kk round-trips to |v| (ABS_OFF), else 0.
+    {
+        std::string lCp = a.newLabel("jft_cp");
+        std::string lCpDone = a.newLabel("jft_cpdone");
+        std::string lEpos = a.newLabel("jft_epos");
+        std::string lUnder100 = a.newLabel("jft_u100");
+        std::string lChk = a.newLabel("jft_chk");
+        std::string lNo = a.newLabel("jft_no");
+        std::string lExit = a.newLabel("jft_exit");
+        a.bind("h_rt_json__fmt_test");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.mov(Mem::at(RBX, TRYKK_OFF), RSI);
+        a.mov(R9, RSI);
+        a.mov(R10, RDI);
+        a.dec(R10);
+        a.sub(R9, R10);  // E = kk - (p-1)
+        a.movImm(R10, 0);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, CURD_OFF);
+        a.mov(RDI, RBX);
+        a.addImm(RDI, CAND_OFF + 8);
+        a.bind(lCp);
+        a.mov(RAX, Mem::at(RBP, -8));
+        a.cmp(R10, RAX);
+        a.jcc(GE, lCpDone);
+        a.mov(RAX, RSI);
+        a.add(RAX, R10);
+        a.ldrb(RCX, RAX, 0);
+        a.addImm(RCX, 48);
+        a.mov(RAX, RDI);
+        a.add(RAX, R10);
+        a.strb(RCX, RAX, 0);
+        a.inc(R10);
+        a.jmp(lCp);
+        a.bind(lCpDone);
+        a.mov(R11, RDI);
+        a.add(R11, R10);
+        a.movImm(RAX, 101);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.test(R9, R9);
+        a.jcc(NS, lEpos);
+        a.movImm(RAX, 45);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.neg(R9);
+        a.bind(lEpos);
+        a.movImm(R10, 100);
+        a.cmp(R9, R10);
+        a.jcc(L, lUnder100);
+        a.mov(RAX, R9);
+        a.xor_(RDX, RDX);
+        a.div(R10);
+        a.mov(RCX, RAX);
+        a.imul(RCX, R10);
+        a.sub(R9, RCX);
+        a.addImm(RAX, 48);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.bind(lUnder100);
+        a.movImm(R10, 10);
+        a.mov(RAX, R9);
+        a.xor_(RDX, RDX);
+        a.div(R10);
+        a.mov(RCX, RAX);
+        a.imul(RCX, R10);
+        a.sub(R9, RCX);
+        a.addImm(RAX, 48);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.addImm(R9, 48);
+        a.strb(R9, R11, 0);
+        a.inc(R11);
+        a.mov(R9, R11);
+        a.mov(R10, RBX);
+        a.addImm(R10, CAND_OFF + 8);
+        a.sub(R9, R10);
+        a.mov(R10, RBX);
+        a.mov(Mem::at(R10, CAND_OFF), R9);
+        a.mov(RDI, RBX);
+        a.addImm(RDI, CAND_OFF + 8);
+        a.call("h_rt_str_parse_float_core");
+        a.test(RAX, RAX);
+        a.jcc(E, lChk);
+        a.cmpImm(RAX, 2);
+        a.jcc(NE, lNo);
+        a.bind(lChk);
+        a.mov(R9, Mem::at(RBX, ABS_OFF));
+        a.cmp(RDX, R9);
+        a.jcc(NE, lNo);
+        a.movImm(RAX, 1);
+        a.jmp(lExit);
+        a.bind(lNo);
+        a.xor_(RAX, RAX);
+        a.bind(lExit);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // ---- h_rt_json__fmt_try(RDI=p) -> RAX = 1/0 ----
+    {
+        a.bind("h_rt_json__fmt_try");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.call("h_rt_json__fmt_round");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.call("h_rt_json__fmt_test");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // ---- h_rt_json__fmt_trunc(RDI=p) -> RAX=k; CURD = first p digits ----
+    {
+        std::string lCp = a.newLabel("jfu_cp");
+        std::string lCpDone = a.newLabel("jfu_cpdone");
+        std::string lPad = a.newLabel("jfu_pad");
+        std::string lPadDone = a.newLabel("jfu_paddone");
+        a.bind("h_rt_json__fmt_trunc");
+        a.mov(R9, RDI);
+        a.mov(R11, Mem::at(RBX, D_OFF));
+        a.cmp(R9, R11);
+        a.cmov(L, R11, R9);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, DIGITS_OFF);
+        a.mov(RDI, RBX);
+        a.addImm(RDI, CURD_OFF);
+        a.movImm(R10, 0);
+        a.bind(lCp);
+        a.cmp(R10, R11);
+        a.jcc(GE, lCpDone);
+        a.mov(RAX, RSI);
+        a.add(RAX, R10);
+        a.ldrb(RCX, RAX, 0);
+        a.mov(RAX, RDI);
+        a.add(RAX, R10);
+        a.strb(RCX, RAX, 0);
+        a.inc(R10);
+        a.jmp(lCp);
+        a.bind(lCpDone);
+        a.bind(lPad);
+        a.cmp(R10, R9);
+        a.jcc(GE, lPadDone);
+        a.mov(RAX, RDI);
+        a.add(RAX, R10);
+        a.movImm(RCX, 0);
+        a.strb(RCX, RAX, 0);
+        a.inc(R10);
+        a.jmp(lPad);
+        a.bind(lPadDone);
+        a.mov(RAX, Mem::at(RBX, K_OFF));
+        a.ret();
+    }
+
+    // ---- h_rt_json__fmt_inc(RDI=p, RSI=kk) -> RAX=new kk; CURD += 1 ----
+    {
+        std::string lLoop = a.newLabel("jfi_loop");
+        std::string lInc = a.newLabel("jfi_inc");
+        std::string lAll9 = a.newLabel("jfi_all9");
+        std::string lDone = a.newLabel("jfi_done");
+        std::string lZl = a.newLabel("jfi_zl");
+        std::string lZld = a.newLabel("jfi_zld");
+        a.bind("h_rt_json__fmt_inc");
+        a.mov(R9, RDI);
+        a.mov(R10, RSI);
+        a.mov(RDI, RBX);
+        a.addImm(RDI, CURD_OFF);
+        a.mov(R11, R9);
+        a.dec(R11);
+        a.bind(lLoop);
+        a.mov(RAX, RDI);
+        a.add(RAX, R11);
+        a.ldrb(RCX, RAX, 0);
+        a.cmpImm(RCX, 9);
+        a.jcc(NE, lInc);
+        a.movImm(RDX, 0);
+        a.strb(RDX, RAX, 0);
+        a.test(R11, R11);
+        a.jcc(E, lAll9);
+        a.dec(R11);
+        a.jmp(lLoop);
+        a.bind(lInc);
+        a.inc(RCX);
+        a.strb(RCX, RAX, 0);
+        a.jmp(lDone);
+        a.bind(lAll9);
+        a.movImm(RCX, 1);
+        a.strb(RCX, RDI, 0);
+        a.movImm(R11, 1);
+        a.bind(lZl);
+        a.cmp(R11, R9);
+        a.jcc(GE, lZld);
+        a.mov(RAX, RDI);
+        a.add(RAX, R11);
+        a.movImm(RDX, 0);
+        a.strb(RDX, RAX, 0);
+        a.inc(R11);
+        a.jmp(lZl);
+        a.bind(lZld);
+        a.inc(R10);
+        a.bind(lDone);
+        a.mov(RAX, R10);
+        a.ret();
+    }
+
+    // ---- h_rt_json__format_double ----
+    {
+        std::string lRet = a.newLabel("jfd_ret");
+        std::string lFinite = a.newLabel("jfd_finite");
+        std::string lNonzero = a.newLabel("jfd_nonzero");
+        std::string lZpos = a.newLabel("jfd_zpos");
+        std::string lSubnormal = a.newLabel("jfd_subnormal");
+        std::string lUnpacked = a.newLabel("jfd_unpacked");
+        std::string lNegE = a.newLabel("jfd_nege");
+        std::string lM13 = a.newLabel("jfd_m13");
+        std::string lM1 = a.newLabel("jfd_m1");
+        std::string lExtract = a.newLabel("jfd_extract");
+        std::string lShiftChk = a.newLabel("jfd_shiftchk");
+        std::string lShiftLoop = a.newLabel("jfd_shiftloop");
+        std::string lNoSrc = a.newLabel("jfd_nosrc");
+        std::string lStoreV = a.newLabel("jfd_storev");
+        std::string lFindTop = a.newLabel("jfd_findtop");
+        std::string lFindTopDone = a.newLabel("jfd_findtopdone");
+        std::string lDivChunk = a.newLabel("jfd_divchunk");
+        std::string lDivLimb = a.newLabel("jfd_divlimb");
+        std::string lDivLimbDone = a.newLabel("jfd_divlimbdone");
+        std::string lShrinkTop = a.newLabel("jfd_shrinktop");
+        std::string lExtractDone = a.newLabel("jfd_extractdone");
+        std::string lMsLoop = a.newLabel("jfd_msloop");
+        std::string lMsDone = a.newLabel("jfd_msdone");
+        std::string lFillChunk = a.newLabel("jfd_fillchunk");
+        std::string lCntOk = a.newLabel("jfd_fillcntok");
+        std::string lFillDigit = a.newLabel("jfd_filldigit");
+        std::string lFillNext = a.newLabel("jfd_fillnext");
+        std::string lFillDone = a.newLabel("jfd_filldone");
+        std::string lBsLoop = a.newLabel("jfd_bsloop");
+        std::string lBsFail = a.newLabel("jfd_bsfail");
+        std::string lBsDone = a.newLabel("jfd_bsdone");
+        std::string lCp1 = a.newLabel("jfd_cp1");
+        std::string lCp1Done = a.newLabel("jfd_cp1done");
+        std::string lPrevDone = a.newLabel("jfd_prevdone");
+        std::string lPrevTruncOk = a.newLabel("jfd_prevtruncok");
+        std::string lCp2 = a.newLabel("jfd_cp2");
+        std::string lCp2Done = a.newLabel("jfd_cp2done");
+        std::string lTrim = a.newLabel("jfd_trim");
+        std::string lTrimDone = a.newLabel("jfd_trimdone");
+        std::string lNoSign = a.newLabel("jfd_nosign");
+        std::string lFixedNeg = a.newLabel("jfd_fixedneg");
+        std::string lFixedInt = a.newLabel("jfd_fixedint");
+        std::string lFixedLenDone = a.newLabel("jfd_fixedlendone");
+        std::string lNoPt = a.newLabel("jfd_nopt");
+        std::string lAbsOk = a.newLabel("jfd_absok");
+        std::string lSciPath = a.newLabel("jfd_sci");
+        std::string lFixedPos = a.newLabel("jfd_fixedpos");
+        std::string lFixedInt2 = a.newLabel("jfd_fixedint2");
+        std::string lFz = a.newLabel("jfd_fz");
+        std::string lFzDone = a.newLabel("jfd_fzdone");
+        std::string lFnegOut = a.newLabel("jfd_fnegout");
+        std::string lFnegDone = a.newLabel("jfd_fnegdone");
+        std::string lFInt = a.newLabel("jfd_fint");
+        std::string lFIntDone = a.newLabel("jfd_fintdone");
+        std::string lFFrac = a.newLabel("jfd_ffrac");
+        std::string lExact = a.newLabel("jfd_exactint");
+        std::string lExactDone = a.newLabel("jfd_exactdone");
+        std::string lFixedEnd = a.newLabel("jfd_fixedend");
+        std::string lSciNoPt = a.newLabel("jfd_scinopt");
+        std::string lSciLoop = a.newLabel("jfd_sciloop");
+        std::string lSciDone = a.newLabel("jfd_scidone");
+        std::string lExpPos = a.newLabel("jfd_exppos");
+        std::string lExpAbs = a.newLabel("jfd_expabs");
+        std::string lExp2 = a.newLabel("jfd_exp2");
+        std::string lOCopy = a.newLabel("jfd_ocopy");
+        std::string lOCopyDone = a.newLabel("jfd_ocopydone");
+        auto emitMulSmall = [&]() {
+            const std::string lLoop = a.newLabel("jfd_ms");
+            a.mov(RSI, RBX);
+            a.addImm(RSI, LIMBS_OFF);
+            a.movImm(R8, 0);
+            a.movImm(R9, 0);
+            a.movImm(RDX, 0xFFFFFFFF);
+            a.bind(lLoop);
+            a.mov(RAX, Mem::indexed(RSI, R9, 8, 0));
+            a.mov(R10, Mem::at(RBX, T6_OFF));
+            a.imul(RAX, R10);
+            a.add(RAX, R8);
+            a.mov(R11, RAX);
+            a.and_(R11, RDX);
+            a.mov(Mem::indexed(RSI, R9, 8, 0), R11);
+            a.mov(R8, RAX);
+            a.shrImm(R8, 32);
+            a.inc(R9);
+            a.cmpImm(R9, 96);
+            a.jcc(L, lLoop);
+        };
+        a.bind("h_rt_json__format_double");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.push(RBX);
+        a.subImm(RSP, FRAME + 8);
+        a.mov(RBX, RSP);
+        a.mov(Mem::at(RBX, T8_OFF), RDI);
+        // Non-finite -> "null".
+        a.movImm(R9, 0x7FF0000000000000ULL);
+        a.mov(R10, RDI);
+        a.and_(R10, R9);
+        a.cmp(R10, R9);
+        a.jcc(NE, lFinite);
+        x64JsonHstr(a, RAX, d.litNull);
+        a.jmp(lRet);
+        a.bind(lFinite);
+        // Zero -> "0.0" / "-0.0".
+        a.movImm(R9, 0x7FFFFFFFFFFFFFFFULL);
+        a.mov(R10, RDI);
+        a.and_(R10, R9);
+        a.test(R10, R10);
+        a.jcc(NE, lNonzero);
+        a.mov(R11, RDI);
+        a.shrImm(R11, 63);
+        a.test(R11, R11);
+        a.jcc(E, lZpos);
+        x64JsonHstr(a, RAX, d.negZeroFloat);
+        a.jmp(lRet);
+        a.bind(lZpos);
+        x64JsonHstr(a, RAX, d.zeroFloat);
+        a.jmp(lRet);
+        a.bind(lNonzero);
+        a.mov(Mem::at(RBX, ABS_OFF), R10);
+        // ---- unpack ----
+        a.mov(R8, Mem::at(RBX, T8_OFF));
+        a.mov(R9, R8);
+        a.shrImm(R9, 63);
+        a.mov(Mem::at(RBX, SIGN_OFF), R9);
+        a.mov(R10, Mem::at(RBX, ABS_OFF));
+        a.mov(R11, R10);
+        a.shrImm(R11, 52);
+        a.movImm(RCX, 0x000FFFFFFFFFFFFFULL);
+        a.and_(R10, RCX);
+        a.test(R11, R11);
+        a.jcc(E, lSubnormal);
+        a.movImm(RCX, 1ULL << 52);
+        a.mov(R8, R10);
+        a.or_(R8, RCX);
+        a.mov(R9, R11);
+        a.subImm(R9, 1075);
+        a.cmpImm(R9, 0);
+        a.jcc(L, lNegE);
+        a.movImm(RCX, 0);
+        a.mov(Mem::at(RBX, F_OFF), RCX);
+        a.mov(Mem::at(RBX, T0_OFF), R9);
+        a.jmp(lUnpacked);
+        a.bind(lNegE);
+        a.mov(RCX, R9);
+        a.neg(RCX);
+        a.mov(Mem::at(RBX, F_OFF), RCX);
+        a.movImm(RCX, 0);
+        a.mov(Mem::at(RBX, T0_OFF), RCX);
+        a.jmp(lUnpacked);
+        a.bind(lSubnormal);
+        a.mov(R8, R10);
+        a.movImm(RCX, 1074);
+        a.mov(Mem::at(RBX, F_OFF), RCX);
+        a.movImm(RCX, 0);
+        a.mov(Mem::at(RBX, T0_OFF), RCX);
+        a.bind(lUnpacked);
+        a.mov(Mem::at(RBX, T5_OFF), R8);
+        // ---- M = m * 5^f or m << e, 96 32-bit limbs in 8-byte slots ----
+        a.movImm(RCX, 0xFFFFFFFF);
+        a.mov(R9, R8);
+        a.and_(R9, RCX);
+        a.mov(Mem::at(RBX, LIMBS_OFF + 0), R9);
+        a.mov(R9, R8);
+        a.shrImm(R9, 32);
+        a.mov(Mem::at(RBX, LIMBS_OFF + 8), R9);
+        a.movImm(R10, 2);
+        a.xor_(R9, R9);
+        std::string lZLimbs = a.newLabel("jfd_zlimbs");
+        std::string lZLimbsDone = a.newLabel("jfd_zlimbsdone");
+        a.bind(lZLimbs);
+        a.cmpImm(R10, 96);
+        a.jcc(GE, lZLimbsDone);
+        a.mov(RAX, RBX);
+        a.addImm(RAX, LIMBS_OFF);
+        a.mov(Mem::indexed(RAX, R10, 8, 0), R9);
+        a.inc(R10);
+        a.jmp(lZLimbs);
+        a.bind(lZLimbsDone);
+        std::string lMulDone = a.newLabel("jfd_muldone");
+        a.mov(R8, Mem::at(RBX, F_OFF));
+        a.test(R8, R8);
+        a.jcc(E, lShiftChk);
+        a.mov(Mem::at(RBX, T1_OFF), R8);  // working copy; F_OFF stays = f
+        a.bind(lM13);
+        a.mov(R8, Mem::at(RBX, T1_OFF));
+        a.cmpImm(R8, 13);
+        a.jcc(L, lM1);
+        a.movImm(R9, 1220703125);
+        a.mov(Mem::at(RBX, T6_OFF), R9);
+        emitMulSmall();
+        a.mov(R8, Mem::at(RBX, T1_OFF));
+        a.subImm(R8, 13);
+        a.mov(Mem::at(RBX, T1_OFF), R8);
+        a.jmp(lM13);
+        a.bind(lM1);
+        a.mov(R8, Mem::at(RBX, T1_OFF));
+        a.test(R8, R8);
+        a.jcc(E, lMulDone);
+        a.movImm(R9, 5);
+        a.mov(Mem::at(RBX, T6_OFF), R9);
+        emitMulSmall();
+        a.mov(R8, Mem::at(RBX, T1_OFF));
+        a.dec(R8);
+        a.mov(Mem::at(RBX, T1_OFF), R8);
+        a.jmp(lM1);
+        a.bind(lMulDone);
+        a.jmp(lExtract);
+        a.bind(lShiftChk);
+        a.mov(R8, Mem::at(RBX, T0_OFF));
+        a.test(R8, R8);
+        a.jcc(E, lExtract);
+        a.mov(R9, R8);
+        a.shrImm(R9, 5);
+        a.mov(R10, R8);
+        a.andImm(R10, 31);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, LIMBS_OFF);
+        a.movImm(R11, 95);
+        a.movImm(RDX, 0xFFFFFFFF);
+        a.bind(lShiftLoop);
+        a.mov(RAX, R11);
+        a.sub(RAX, R9);
+        a.cmpImm(RAX, 0);
+        a.jcc(L, lNoSrc);
+        a.mov(RDI, Mem::indexed(RSI, RAX, 8, 0));
+        a.mov(RCX, R10);
+        a.shlCl(RDI);
+        a.test(R10, R10);
+        a.jcc(E, lStoreV);
+        a.test(RAX, RAX);
+        a.jcc(E, lStoreV);
+        a.dec(RAX);
+        a.mov(RAX, Mem::indexed(RSI, RAX, 8, 0));
+        a.movImm(RCX, 32);
+        a.sub(RCX, R10);
+        a.shrCl(RAX);
+        a.or_(RDI, RAX);
+        a.jmp(lStoreV);
+        a.bind(lNoSrc);
+        a.xor_(RDI, RDI);
+        a.bind(lStoreV);
+        a.and_(RDI, RDX);
+        a.mov(Mem::indexed(RSI, R11, 8, 0), RDI);
+        a.test(R11, R11);
+        a.jcc(E, lExtract);
+        a.dec(R11);
+        a.jmp(lShiftLoop);
+        // ---- extract base-10^9 chunks of M ----
+        a.bind(lExtract);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, LIMBS_OFF);
+        a.movImm(R9, 96);
+        a.bind(lFindTop);
+        a.test(R9, R9);
+        a.jcc(E, lFindTopDone);
+        a.mov(RAX, R9);
+        a.dec(RAX);
+        a.mov(RCX, Mem::indexed(RSI, RAX, 8, 0));
+        a.test(RCX, RCX);
+        a.jcc(NE, lFindTopDone);
+        a.dec(R9);
+        a.jmp(lFindTop);
+        a.bind(lFindTopDone);
+        a.mov(Mem::at(RBX, T0_OFF), R9);
+        a.xor_(R10, R10);
+        a.movImm(R11, 1000000000);
+        a.mov(RDI, RBX);
+        a.addImm(RDI, CHUNKS_OFF);
+        a.bind(lDivChunk);
+        a.xor_(R8, R8);
+        a.mov(R9, Mem::at(RBX, T0_OFF));
+        a.dec(R9);
+        a.bind(lDivLimb);
+        a.mov(RAX, R8);
+        a.shlImm(RAX, 32);
+        a.mov(RCX, Mem::indexed(RSI, R9, 8, 0));
+        a.or_(RAX, RCX);
+        a.xor_(RDX, RDX);
+        a.div(R11);
+        a.mov(Mem::indexed(RSI, R9, 8, 0), RAX);
+        a.mov(R8, RDX);
+        a.test(R9, R9);
+        a.jcc(E, lDivLimbDone);
+        a.dec(R9);
+        a.jmp(lDivLimb);
+        a.bind(lDivLimbDone);
+        a.mov(Mem::indexed(RDI, R10, 8, 0), R8);
+        a.inc(R10);
+        a.bind(lShrinkTop);
+        a.mov(R9, Mem::at(RBX, T0_OFF));
+        a.test(R9, R9);
+        a.jcc(E, lExtractDone);
+        a.mov(RAX, R9);
+        a.dec(RAX);
+        a.mov(RCX, Mem::indexed(RSI, RAX, 8, 0));
+        a.test(RCX, RCX);
+        a.jcc(NE, lDivChunk);
+        a.dec(R9);
+        a.mov(Mem::at(RBX, T0_OFF), R9);
+        a.jmp(lShrinkTop);
+        a.bind(lExtractDone);
+        a.mov(Mem::at(RBX, T2_OFF), R10);
+        // ---- digits of M, most significant first ----
+        a.mov(R9, R10);
+        a.dec(R9);
+        a.mov(RDI, RBX);
+        a.addImm(RDI, CHUNKS_OFF);
+        a.mov(RAX, Mem::indexed(RDI, R9, 8, 0));
+        a.movImm(R11, 1);
+        a.bind(lMsLoop);
+        a.cmpImm(RAX, 10);
+        a.jcc(L, lMsDone);
+        a.xor_(RDX, RDX);
+        a.movImm(R10, 10);
+        a.div(R10);
+        a.inc(R11);
+        a.jmp(lMsLoop);
+        a.bind(lMsDone);
+        a.mov(Mem::at(RBX, T4_OFF), R11);
+        a.mov(R9, Mem::at(RBX, T2_OFF));
+        a.dec(R9);
+        a.mov(R10, R9);
+        a.imul(R10, R9, 9);
+        a.add(R10, R11);
+        a.mov(Mem::at(RBX, D_OFF), R10);
+        a.mov(R11, R10);
+        a.movImm(R9, 0);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, CHUNKS_OFF);
+        a.mov(RDI, RBX);
+        a.addImm(RDI, DIGITS_OFF);
+        a.bind(lFillChunk);
+        a.mov(RCX, Mem::at(RBX, T2_OFF));
+        a.cmp(R9, RCX);
+        a.jcc(GE, lFillDone);
+        a.mov(R8, Mem::indexed(RSI, R9, 8, 0));
+        a.movImm(R10, 9);
+        a.mov(RAX, R9);
+        a.inc(RAX);
+        a.mov(RCX, Mem::at(RBX, T2_OFF));
+        a.cmp(RAX, RCX);
+        a.jcc(NE, lCntOk);
+        a.mov(R10, Mem::at(RBX, T4_OFF));
+        a.bind(lCntOk);
+        a.mov(Mem::at(RBX, T5_OFF), R10);
+        a.xor_(RCX, RCX);
+        a.bind(lFillDigit);
+        a.mov(R10, Mem::at(RBX, T5_OFF));
+        a.cmp(RCX, R10);
+        a.jcc(GE, lFillNext);
+        a.movImm(R10, 10);
+        a.mov(RAX, R8);
+        a.xor_(RDX, RDX);
+        a.div(R10);
+        a.mov(R8, RAX);
+        a.dec(R11);
+        a.mov(RAX, RDI);
+        a.add(RAX, R11);
+        a.strb(RDX, RAX, 0);
+        a.inc(RCX);
+        a.jmp(lFillDigit);
+        a.bind(lFillNext);
+        a.inc(R9);
+        a.jmp(lFillChunk);
+        a.bind(lFillDone);
+        // k = D - 1 - f
+        a.mov(R9, Mem::at(RBX, D_OFF));
+        a.dec(R9);
+        a.mov(R8, Mem::at(RBX, F_OFF));
+        a.sub(R9, R8);
+        a.mov(Mem::at(RBX, K_OFF), R9);
+        // ---- binary search shortest round-tripping precision p in [1,17] ----
+        a.movImm(R9, 1);
+        a.mov(Mem::at(RBX, T0_OFF), R9);
+        a.movImm(R10, 17);
+        a.mov(Mem::at(RBX, T1_OFF), R10);
+        a.bind(lBsLoop);
+        a.mov(R9, Mem::at(RBX, T0_OFF));
+        a.mov(R10, Mem::at(RBX, T1_OFF));
+        a.cmp(R9, R10);
+        a.jcc(GE, lBsDone);
+        a.mov(RDI, R9);
+        a.add(RDI, R10);
+        a.shrImm(RDI, 1);
+        a.mov(Mem::at(RBX, T2_OFF), RDI);
+        a.call("h_rt_json__fmt_try");
+        a.mov(RDI, Mem::at(RBX, T2_OFF));
+        a.test(RAX, RAX);
+        a.jcc(E, lBsFail);
+        a.mov(Mem::at(RBX, T1_OFF), RDI);
+        a.jmp(lBsLoop);
+        a.bind(lBsFail);
+        a.mov(RDI, Mem::at(RBX, T2_OFF));
+        a.inc(RDI);
+        a.mov(Mem::at(RBX, T0_OFF), RDI);
+        a.jmp(lBsLoop);
+        a.bind(lBsDone);
+        a.mov(RDI, Mem::at(RBX, T0_OFF));
+        a.call("h_rt_json__fmt_try");
+        a.mov(R9, Mem::at(RBX, T0_OFF));
+        a.mov(Mem::at(RBX, BESTP_OFF), R9);
+        a.mov(R10, Mem::at(RBX, TRYKK_OFF));
+        a.mov(Mem::at(RBX, BESTK_OFF), R10);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, CURD_OFF);
+        a.mov(RDI, RBX);
+        a.addImm(RDI, BESTD_OFF);
+        a.movImm(R10, 0);
+        a.bind(lCp1);
+        a.cmp(R10, R9);
+        a.jcc(GE, lCp1Done);
+        a.mov(RAX, RSI);
+        a.add(RAX, R10);
+        a.ldrb(RCX, RAX, 0);
+        a.mov(RAX, RDI);
+        a.add(RAX, R10);
+        a.strb(RCX, RAX, 0);
+        a.inc(R10);
+        a.jmp(lCp1);
+        a.bind(lCp1Done);
+        // ---- also try floor/ceil at p0 - 1 ----
+        a.mov(R9, Mem::at(RBX, T0_OFF));
+        a.cmpImm(R9, 1);
+        a.jcc(LE, lPrevDone);
+        a.dec(R9);
+        a.mov(Mem::at(RBX, T1_OFF), R9);
+        a.mov(RDI, R9);
+        a.call("h_rt_json__fmt_trunc");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBX, T1_OFF));
+        a.call("h_rt_json__fmt_test");
+        a.test(RAX, RAX);
+        a.jcc(NE, lPrevTruncOk);
+        a.mov(RDI, Mem::at(RBX, T1_OFF));
+        a.mov(RSI, Mem::at(RBX, K_OFF));
+        a.call("h_rt_json__fmt_inc");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBX, T1_OFF));
+        a.call("h_rt_json__fmt_test");
+        a.test(RAX, RAX);
+        a.jcc(E, lPrevDone);
+        a.bind(lPrevTruncOk);
+        a.mov(R9, Mem::at(RBX, TRYKK_OFF));
+        a.mov(Mem::at(RBX, BESTK_OFF), R9);
+        a.mov(R9, Mem::at(RBX, T1_OFF));
+        a.mov(Mem::at(RBX, BESTP_OFF), R9);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, CURD_OFF);
+        a.mov(RDI, RBX);
+        a.addImm(RDI, BESTD_OFF);
+        a.movImm(R10, 0);
+        a.bind(lCp2);
+        a.cmp(R10, R9);
+        a.jcc(GE, lCp2Done);
+        a.mov(RAX, RSI);
+        a.add(RAX, R10);
+        a.ldrb(RCX, RAX, 0);
+        a.mov(RAX, RDI);
+        a.add(RAX, R10);
+        a.strb(RCX, RAX, 0);
+        a.inc(R10);
+        a.jmp(lCp2);
+        a.bind(lCp2Done);
+        a.bind(lPrevDone);
+        // ---- trim trailing zeros; pd -> T0, kk -> T1 ----
+        a.mov(R9, Mem::at(RBX, BESTP_OFF));
+        a.mov(R10, Mem::at(RBX, BESTK_OFF));
+        a.mov(Mem::at(RBX, T0_OFF), R9);
+        a.mov(Mem::at(RBX, T1_OFF), R10);
+        a.bind(lTrim);
+        a.mov(R9, Mem::at(RBX, T0_OFF));
+        a.cmpImm(R9, 1);
+        a.jcc(LE, lTrimDone);
+        a.mov(R10, R9);
+        a.dec(R10);
+        a.mov(RAX, RBX);
+        a.addImm(RAX, BESTD_OFF);
+        a.add(RAX, R10);
+        a.ldrb(RCX, RAX, 0);
+        a.test(RCX, RCX);
+        a.jcc(NE, lTrimDone);
+        a.mov(Mem::at(RBX, T0_OFF), R10);
+        a.jmp(lTrim);
+        a.bind(lTrimDone);
+        // ---- choose fixed vs scientific (tie -> fixed) ----
+        a.mov(R11, RBX);
+        a.addImm(R11, OUT_OFF);
+        a.mov(R8, Mem::at(RBX, SIGN_OFF));
+        a.test(R8, R8);
+        a.jcc(E, lNoSign);
+        a.movImm(RAX, 45);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.bind(lNoSign);
+        a.mov(R8, Mem::at(RBX, T1_OFF));
+        a.test(R8, R8);
+        a.jcc(S, lFixedNeg);
+        a.mov(R10, R8);
+        a.inc(R10);
+        a.mov(R9, Mem::at(RBX, T0_OFF));
+        a.cmp(R9, R10);
+        a.jcc(LE, lFixedInt);
+        a.inc(R9);
+        a.jmp(lFixedLenDone);
+        a.bind(lFixedInt);
+        a.mov(R9, R10);
+        a.jmp(lFixedLenDone);
+        a.bind(lFixedNeg);
+        a.mov(R9, Mem::at(RBX, T0_OFF));
+        a.sub(R9, R8);
+        a.inc(R9);
+        a.bind(lFixedLenDone);
+        a.mov(R10, Mem::at(RBX, T0_OFF));
+        a.cmpImm(R10, 1);
+        a.jcc(LE, lNoPt);
+        a.inc(R10);
+        a.bind(lNoPt);
+        a.addImm(R10, 2);
+        a.mov(R8, Mem::at(RBX, T1_OFF));
+        a.mov(RCX, R8);
+        a.test(RCX, RCX);
+        a.jcc(NS, lAbsOk);
+        a.neg(RCX);
+        a.bind(lAbsOk);
+        a.movImm(RAX, 100);
+        a.movImm(RDX, 2);
+        a.movImm(RSI, 3);
+        a.cmp(RCX, RAX);
+        a.cmov(GE, RDX, RSI);
+        a.add(R10, RDX);
+        a.cmp(R9, R10);
+        a.jcc(G, lSciPath);
+        // ---- fixed notation ----
+        a.mov(R8, Mem::at(RBX, T1_OFF));
+        a.test(R8, R8);
+        a.jcc(NS, lFixedPos);
+        a.movImm(RAX, 48);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.movImm(RAX, 46);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.mov(RCX, R8);
+        a.neg(RCX);
+        a.dec(RCX);
+        a.xor_(R9, R9);
+        a.bind(lFz);
+        a.cmp(R9, RCX);
+        a.jcc(GE, lFzDone);
+        a.movImm(RAX, 48);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.inc(R9);
+        a.jmp(lFz);
+        a.bind(lFzDone);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, BESTD_OFF);
+        a.mov(R10, Mem::at(RBX, T0_OFF));
+        a.xor_(R9, R9);
+        a.bind(lFnegOut);
+        a.cmp(R9, R10);
+        a.jcc(GE, lFnegDone);
+        a.mov(RAX, RSI);
+        a.add(RAX, R9);
+        a.ldrb(RCX, RAX, 0);
+        a.addImm(RCX, 48);
+        a.strb(RCX, R11, 0);
+        a.inc(R11);
+        a.inc(R9);
+        a.jmp(lFnegOut);
+        a.bind(lFnegDone);
+        a.jmp(lFixedEnd);
+        a.bind(lFixedPos);
+        a.mov(R10, R8);
+        a.inc(R10);
+        a.mov(R9, Mem::at(RBX, T0_OFF));
+        a.cmp(R9, R10);
+        a.jcc(LE, lFixedInt2);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, BESTD_OFF);
+        a.xor_(RCX, RCX);
+        a.bind(lFInt);
+        a.cmp(RCX, R10);
+        a.jcc(GE, lFIntDone);
+        a.mov(RAX, RSI);
+        a.add(RAX, RCX);
+        a.ldrb(RDX, RAX, 0);
+        a.addImm(RDX, 48);
+        a.strb(RDX, R11, 0);
+        a.inc(R11);
+        a.inc(RCX);
+        a.jmp(lFInt);
+        a.bind(lFIntDone);
+        a.movImm(RAX, 46);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.bind(lFFrac);
+        a.cmp(RCX, R9);
+        a.jcc(GE, lFixedEnd);
+        a.mov(RAX, RSI);
+        a.add(RAX, RCX);
+        a.ldrb(RDX, RAX, 0);
+        a.addImm(RDX, 48);
+        a.strb(RDX, R11, 0);
+        a.inc(R11);
+        a.inc(RCX);
+        a.jmp(lFFrac);
+        a.bind(lFixedInt2);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, DIGITS_OFF);
+        a.mov(R10, R8);
+        a.inc(R10);
+        a.xor_(RCX, RCX);
+        a.bind(lExact);
+        a.cmp(RCX, R10);
+        a.jcc(GE, lExactDone);
+        a.mov(RAX, RSI);
+        a.add(RAX, RCX);
+        a.ldrb(RDX, RAX, 0);
+        a.addImm(RDX, 48);
+        a.strb(RDX, R11, 0);
+        a.inc(R11);
+        a.inc(RCX);
+        a.jmp(lExact);
+        a.bind(lExactDone);
+        a.movImm(RAX, 46);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.movImm(RAX, 48);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.jmp(lFixedEnd);
+        // ---- scientific notation ----
+        a.bind(lSciPath);
+        a.mov(RSI, RBX);
+        a.addImm(RSI, BESTD_OFF);
+        a.ldrb(RAX, RSI, 0);
+        a.addImm(RAX, 48);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.mov(R10, Mem::at(RBX, T0_OFF));
+        a.cmpImm(R10, 1);
+        a.jcc(LE, lSciNoPt);
+        a.movImm(RAX, 46);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.movImm(R9, 1);
+        a.bind(lSciLoop);
+        a.cmp(R9, R10);
+        a.jcc(GE, lSciNoPt);
+        a.mov(RAX, RSI);
+        a.add(RAX, R9);
+        a.ldrb(RCX, RAX, 0);
+        a.addImm(RCX, 48);
+        a.strb(RCX, R11, 0);
+        a.inc(R11);
+        a.inc(R9);
+        a.jmp(lSciLoop);
+        a.bind(lSciNoPt);
+        a.movImm(RAX, 101);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.mov(R8, Mem::at(RBX, T1_OFF));
+        a.test(R8, R8);
+        a.jcc(NS, lExpPos);
+        a.movImm(RAX, 45);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.neg(R8);
+        a.jmp(lExpAbs);
+        a.bind(lExpPos);
+        a.movImm(RAX, 43);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.bind(lExpAbs);
+        a.movImm(R10, 100);
+        a.cmp(R8, R10);
+        a.jcc(L, lExp2);
+        a.mov(RAX, R8);
+        a.xor_(RDX, RDX);
+        a.div(R10);
+        a.mov(RCX, RAX);
+        a.imul(RCX, R10);
+        a.sub(R8, RCX);
+        a.addImm(RAX, 48);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.bind(lExp2);
+        a.movImm(R10, 10);
+        a.mov(RAX, R8);
+        a.xor_(RDX, RDX);
+        a.div(R10);
+        a.mov(RCX, RAX);
+        a.imul(RCX, R10);
+        a.sub(R8, RCX);
+        a.addImm(RAX, 48);
+        a.strb(RAX, R11, 0);
+        a.inc(R11);
+        a.addImm(R8, 48);
+        a.strb(R8, R11, 0);
+        a.inc(R11);
+        // ---- copy the stack output into a heap H String ----
+        a.bind(lFixedEnd);
+        a.mov(R9, RBX);
+        a.addImm(R9, OUT_OFF);
+        a.mov(R10, R11);
+        a.sub(R10, R9);
+        a.mov(Mem::at(RBX, T0_OFF), R10);
+        a.mov(Mem::at(RBX, T1_OFF), R9);
+        a.mov(RDI, R10);
+        a.addImm(RDI, 8);
+        a.call("h_rt_alloc");
+        a.mov(R10, Mem::at(RBX, T0_OFF));
+        a.mov(Mem::at(RAX, 0), R10);
+        a.mov(R9, Mem::at(RBX, T1_OFF));
+        a.mov(RSI, R9);
+        a.mov(RDI, RAX);
+        a.addImm(RDI, 8);
+        a.mov(RCX, R10);
+        a.bind(lOCopy);
+        a.test(RCX, RCX);
+        a.jcc(E, lOCopyDone);
+        a.ldrb(RDX, RSI, 0);
+        a.strb(RDX, RDI, 0);
+        a.inc(RSI);
+        a.inc(RDI);
+        a.dec(RCX);
+        a.jmp(lOCopy);
+        a.bind(lOCopyDone);
+        a.addImm(RAX, 8);
+        a.jmp(lRet);
+        a.bind(lRet);
+        a.mov(RBX, Mem::at(RBP, -8));
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+}
+
+// Writer (stringify) internals.  wctx layout: [0]=buf, [8]=len, [16]=cap,
+// [24]=reserved.  Mirrors emitWEnsure / emitWBytes / emitWByte /
+// emitWStatic / emitWStr / emitWSpaces / emitWEscaped / emitWValue /
+// emitFinish / emitWriteStart / emitStringifyAliases in native_rt_json.cpp.
+static void emitX64JsonWriter(Asm& a, const X64JsonData& d) {
+    using namespace x64;
+
+    // h_rt_json__w_ensure(RDI=wctx, RSI=extra)
+    {
+        std::string lDone = a.newLabel("jwe_done");
+        std::string lLoop = a.newLabel("jwe_loop");
+        std::string lZero = a.newLabel("jwe_zero");
+        std::string lGrow = a.newLabel("jwe_grow");
+        a.bind("h_rt_json__w_ensure");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.mov(Mem::at(RBP, -16), RSI);
+        a.mov(R8, Mem::at(RDI, 8));
+        a.add(R8, RSI);
+        a.mov(Mem::at(RBP, -24), R8);  // needed
+        a.mov(R9, Mem::at(RDI, 16));   // cap
+        a.cmp(R8, R9);
+        a.jcc(LE, lDone);
+        a.test(R9, R9);
+        a.jcc(NE, lLoop);
+        a.movImm(R9, 64);
+        a.bind(lLoop);
+        a.cmp(R8, R9);
+        a.jcc(LE, lGrow);
+        a.shlImm(R9, 1);
+        a.jmp(lLoop);
+        a.bind(lGrow);
+        a.mov(Mem::at(RBP, -32), R9);
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.mov(RDI, Mem::at(RDI, 0));
+        a.mov(RSI, R9);
+        a.call("h_rt_realloc");
+        a.mov(R8, Mem::at(RBP, -8));
+        a.mov(Mem::at(R8, 0), RAX);
+        a.mov(R9, Mem::at(RBP, -32));
+        a.mov(Mem::at(R8, 16), R9);
+        a.bind(lDone);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json__w_bytes(RDI=wctx, RSI=src, RDX=n)
+    {
+        std::string lLoop = a.newLabel("jwb_loop");
+        std::string lDone = a.newLabel("jwb_done");
+        a.bind("h_rt_json__w_bytes");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.mov(Mem::at(RBP, -16), RSI);
+        a.mov(Mem::at(RBP, -24), RDX);
+        a.mov(RSI, RDX);
+        a.call("h_rt_json__w_ensure");
+        a.mov(R8, Mem::at(RBP, -8));
+        a.mov(R9, Mem::at(R8, 0));   // buf
+        a.mov(R10, Mem::at(R8, 8));  // len
+        a.mov(RDI, Mem::at(RBP, -16));
+        a.mov(RCX, Mem::at(RBP, -24));
+        a.xor_(R11, R11);
+        a.bind(lLoop);
+        a.cmp(R11, RCX);
+        a.jcc(GE, lDone);
+        a.mov(RAX, RDI);
+        a.add(RAX, R11);
+        a.ldrb(RDX, RAX, 0);
+        a.mov(RAX, R9);
+        a.add(RAX, R10);
+        a.add(RAX, R11);
+        a.strb(RDX, RAX, 0);
+        a.inc(R11);
+        a.jmp(lLoop);
+        a.bind(lDone);
+        a.add(R10, RCX);
+        a.mov(R8, Mem::at(RBP, -8));
+        a.mov(Mem::at(R8, 8), R10);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json__w_byte(RDI=wctx, RSI=byte)
+    {
+        a.bind("h_rt_json__w_byte");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.mov(Mem::at(RBP, -16), RSI);
+        a.movImm(RSI, 1);
+        a.call("h_rt_json__w_ensure");
+        a.mov(R8, Mem::at(RBP, -8));
+        a.mov(R9, Mem::at(R8, 0));
+        a.mov(R10, Mem::at(R8, 8));
+        a.mov(RAX, R9);
+        a.add(RAX, R10);
+        a.mov(R11, Mem::at(RBP, -16));
+        a.strb(R11, RAX, 0);
+        a.inc(R10);
+        a.mov(Mem::at(R8, 8), R10);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json__w_static(RDI=wctx, RSI=static H String pointer = header+8)
+    a.bind("h_rt_json__w_static");
+    a.mov(RDX, Mem::at(RSI, -8));
+    a.jmp("h_rt_json__w_bytes");
+
+    // h_rt_json__w_str(RDI=wctx, RSI=H String ptr)
+    a.bind("h_rt_json__w_str");
+    a.mov(RDX, Mem::at(RSI, -8));
+    a.jmp("h_rt_json__w_bytes");
+
+    // h_rt_json__w_spaces(RDI=wctx, RSI=count)
+    {
+        std::string lDone = a.newLabel("jwsp_done");
+        std::string lLoop = a.newLabel("jwsp_loop");
+        std::string lFillDone = a.newLabel("jwsp_filldone");
+        a.bind("h_rt_json__w_spaces");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.mov(Mem::at(RBP, -16), RSI);
+        a.test(RSI, RSI);
+        a.jcc(LE, lDone);
+        a.call("h_rt_json__w_ensure");
+        a.mov(R8, Mem::at(RBP, -8));
+        a.mov(R9, Mem::at(R8, 0));   // buf
+        a.mov(R10, Mem::at(R8, 8));  // len
+        a.movImm(R11, 32);
+        a.xor_(RCX, RCX);
+        a.bind(lLoop);
+        a.mov(RAX, Mem::at(RBP, -16));
+        a.cmp(RCX, RAX);
+        a.jcc(GE, lFillDone);
+        a.mov(RAX, R9);
+        a.add(RAX, R10);
+        a.add(RAX, RCX);
+        a.strb(R11, RAX, 0);
+        a.inc(RCX);
+        a.jmp(lLoop);
+        a.bind(lFillDone);
+        a.mov(RAX, Mem::at(RBP, -16));
+        a.add(R10, RAX);
+        a.mov(Mem::at(R8, 8), R10);
+        a.bind(lDone);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json__w_escaped(RDI=wctx, RSI=String)
+    {
+        const int S_CTX = -8, S_S = -16, S_LEN = -24, S_I = -32, S_C = -40,
+                  S_HI = -48, S_LO = -56;
+        std::string lLoop = a.newLabel("jwec_loop");
+        std::string lDone = a.newLabel("jwec_done");
+        std::string lQuote = a.newLabel("jwec_quote");
+        std::string lBack = a.newLabel("jwec_bslash");
+        std::string lB = a.newLabel("jwec_b");
+        std::string lF = a.newLabel("jwec_f");
+        std::string lN = a.newLabel("jwec_n");
+        std::string lR = a.newLabel("jwec_r");
+        std::string lT = a.newLabel("jwec_t");
+        std::string lCtrl = a.newLabel("jwec_ctrl");
+        std::string lPair = a.newLabel("jwec_pair");
+        std::string lHiSmall = a.newLabel("jwec_hismall");
+        std::string lHiDone = a.newLabel("jwec_hidone");
+        std::string lLoSmall = a.newLabel("jwec_losmall");
+        std::string lLoDone = a.newLabel("jwec_lodone");
+        auto wbyteImm = [&](int b) {
+            a.mov(RDI, Mem::at(RBP, S_CTX));
+            a.movImm(RSI, b);
+            a.call("h_rt_json__w_byte");
+        };
+        a.bind("h_rt_json__w_escaped");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 80);
+        a.mov(Mem::at(RBP, S_CTX), RDI);
+        a.mov(Mem::at(RBP, S_S), RSI);
+        a.mov(R8, Mem::at(RSI, -8));
+        a.mov(Mem::at(RBP, S_LEN), R8);
+        a.movImm(R8, 0);
+        a.mov(Mem::at(RBP, S_I), R8);
+        wbyteImm(34);
+        a.bind(lLoop);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.cmp(R8, R9);
+        a.jcc(GE, lDone);
+        a.mov(R10, Mem::at(RBP, S_S));
+        a.add(R10, R8);
+        a.ldrb(R11, R10, 0);
+        a.mov(Mem::at(RBP, S_C), R11);
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.cmpImm(R11, 34);
+        a.jcc(E, lQuote);
+        a.cmpImm(R11, 92);
+        a.jcc(E, lBack);
+        a.cmpImm(R11, 8);
+        a.jcc(E, lB);
+        a.cmpImm(R11, 12);
+        a.jcc(E, lF);
+        a.cmpImm(R11, 10);
+        a.jcc(E, lN);
+        a.cmpImm(R11, 13);
+        a.jcc(E, lR);
+        a.cmpImm(R11, 9);
+        a.jcc(E, lT);
+        a.cmpImm(R11, 0x20);
+        a.jcc(B, lCtrl);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, R11);
+        a.call("h_rt_json__w_byte");
+        a.jmp(lLoop);
+        a.bind(lQuote);
+        a.movImm(R11, 34);
+        a.jmp(lPair);
+        a.bind(lBack);
+        a.movImm(R11, 92);
+        a.jmp(lPair);
+        a.bind(lB);
+        a.movImm(R11, 98);
+        a.jmp(lPair);
+        a.bind(lF);
+        a.movImm(R11, 102);
+        a.jmp(lPair);
+        a.bind(lN);
+        a.movImm(R11, 110);
+        a.jmp(lPair);
+        a.bind(lR);
+        a.movImm(R11, 114);
+        a.jmp(lPair);
+        a.bind(lT);
+        a.movImm(R11, 116);
+        a.bind(lPair);
+        a.mov(Mem::at(RBP, S_C), R11);
+        wbyteImm(92);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, Mem::at(RBP, S_C));
+        a.call("h_rt_json__w_byte");
+        a.jmp(lLoop);
+        a.bind(lCtrl);
+        a.mov(R8, Mem::at(RBP, S_C));
+        a.mov(R9, R8);
+        a.shrImm(R9, 4);
+        a.andImm(R9, 15);
+        a.andImm(R8, 15);
+        a.cmpImm(R9, 10);
+        a.jcc(L, lHiSmall);
+        a.addImm(R9, 87);
+        a.jmp(lHiDone);
+        a.bind(lHiSmall);
+        a.addImm(R9, 48);
+        a.bind(lHiDone);
+        a.cmpImm(R8, 10);
+        a.jcc(L, lLoSmall);
+        a.addImm(R8, 87);
+        a.jmp(lLoDone);
+        a.bind(lLoSmall);
+        a.addImm(R8, 48);
+        a.bind(lLoDone);
+        a.mov(Mem::at(RBP, S_HI), R9);
+        a.mov(Mem::at(RBP, S_LO), R8);
+        wbyteImm(92);
+        wbyteImm(117);
+        wbyteImm(48);
+        wbyteImm(48);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, Mem::at(RBP, S_HI));
+        a.call("h_rt_json__w_byte");
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, Mem::at(RBP, S_LO));
+        a.call("h_rt_json__w_byte");
+        a.jmp(lLoop);
+        a.bind(lDone);
+        wbyteImm(34);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json__w_value(RDI=wctx, RSI=node, RDX=indent, RCX=depth)
+    {
+        const int S_CTX = -8, S_NODE = -16, S_INDENT = -24, S_DEPTH = -32,
+                  S_TAG = -40, S_PAYLOAD = -48, S_N = -56, S_K = -64,
+                  S_KEYS = -72, S_KEY = -80;
+        std::string lDone = a.newLabel("jwv_done");
+        std::string lNull = a.newLabel("jwv_null");
+        std::string lBool = a.newLabel("jwv_bool");
+        std::string lBoolFalse = a.newLabel("jwv_boolfalse");
+        std::string lInt = a.newLabel("jwv_int");
+        std::string lFloat = a.newLabel("jwv_float");
+        std::string lString = a.newLabel("jwv_string");
+        std::string lArray = a.newLabel("jwv_array");
+        std::string lObject = a.newLabel("jwv_object");
+        std::string lArrNonEmpty = a.newLabel("jwv_arrne");
+        std::string lArrLoop = a.newLabel("jwv_arrloop");
+        std::string lArrNoComma = a.newLabel("jwv_arrnc");
+        std::string lArrNoIndent = a.newLabel("jwv_arrni");
+        std::string lArrAfter = a.newLabel("jwv_arrafter");
+        std::string lArrClose = a.newLabel("jwv_arrclose");
+        std::string lObjNonEmpty = a.newLabel("jwv_objne");
+        std::string lObjLoop = a.newLabel("jwv_objloop");
+        std::string lObjNoComma = a.newLabel("jwv_objnc");
+        std::string lObjNoIndent = a.newLabel("jwv_objni");
+        std::string lObjNoSpace = a.newLabel("jwv_objnsp");
+        std::string lObjAfter = a.newLabel("jwv_objafter");
+        std::string lObjClose = a.newLabel("jwv_objclose");
+        auto wbyte = [&](int b) {
+            a.mov(RDI, Mem::at(RBP, S_CTX));
+            a.movImm(RSI, b);
+            a.call("h_rt_json__w_byte");
+        };
+        a.bind("h_rt_json__w_value");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 128);
+        a.mov(Mem::at(RBP, S_CTX), RDI);
+        a.mov(Mem::at(RBP, S_NODE), RSI);
+        a.mov(Mem::at(RBP, S_INDENT), RDX);
+        a.mov(Mem::at(RBP, S_DEPTH), RCX);
+        a.mov(R8, Mem::at(RSI, 0));
+        a.mov(Mem::at(RBP, S_TAG), R8);
+        a.mov(R8, Mem::at(RSI, 8));
+        a.mov(Mem::at(RBP, S_PAYLOAD), R8);
+        a.mov(R8, Mem::at(RBP, S_TAG));
+        a.cmpImm(R8, 0);
+        a.jcc(E, lNull);
+        a.cmpImm(R8, 1);
+        a.jcc(E, lBool);
+        a.cmpImm(R8, 2);
+        a.jcc(E, lInt);
+        a.cmpImm(R8, 3);
+        a.jcc(E, lFloat);
+        a.cmpImm(R8, 4);
+        a.jcc(E, lString);
+        a.cmpImm(R8, 5);
+        a.jcc(E, lArray);
+        a.cmpImm(R8, 6);
+        a.jcc(E, lObject);
+        a.jmp(lDone);
+        a.bind(lNull);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        x64JsonHstr(a, RSI, d.litNull);
+        a.call("h_rt_json__w_static");
+        a.jmp(lDone);
+        a.bind(lBool);
+        a.mov(R8, Mem::at(RBP, S_PAYLOAD));
+        a.test(R8, R8);
+        a.jcc(E, lBoolFalse);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        x64JsonHstr(a, RSI, d.litTrue);
+        a.call("h_rt_json__w_static");
+        a.jmp(lDone);
+        a.bind(lBoolFalse);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        x64JsonHstr(a, RSI, d.litFalse);
+        a.call("h_rt_json__w_static");
+        a.jmp(lDone);
+        a.bind(lInt);
+        a.mov(RDI, Mem::at(RBP, S_PAYLOAD));
+        a.call("h_rt_i64_to_str");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__w_str");
+        a.jmp(lDone);
+        a.bind(lFloat);
+        a.mov(RDI, Mem::at(RBP, S_PAYLOAD));
+        a.call("h_rt_json__format_double");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.call("h_rt_json__w_str");
+        a.jmp(lDone);
+        a.bind(lString);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, Mem::at(RBP, S_PAYLOAD));
+        a.call("h_rt_json__w_escaped");
+        a.jmp(lDone);
+        // ---- array ----
+        a.bind(lArray);
+        a.mov(R8, Mem::at(RBP, S_PAYLOAD));
+        a.mov(R9, Mem::at(R8, 0));
+        a.mov(Mem::at(RBP, S_N), R9);
+        a.test(R9, R9);
+        a.jcc(NE, lArrNonEmpty);
+        wbyte(91);
+        wbyte(93);
+        a.jmp(lDone);
+        a.bind(lArrNonEmpty);
+        wbyte(91);
+        a.movImm(R8, 0);
+        a.mov(Mem::at(RBP, S_K), R8);
+        a.bind(lArrLoop);
+        a.mov(R8, Mem::at(RBP, S_K));
+        a.mov(R9, Mem::at(RBP, S_N));
+        a.cmp(R8, R9);
+        a.jcc(GE, lArrAfter);
+        a.test(R8, R8);
+        a.jcc(E, lArrNoComma);
+        wbyte(44);
+        a.bind(lArrNoComma);
+        a.mov(R8, Mem::at(RBP, S_INDENT));
+        a.test(R8, R8);
+        a.jcc(E, lArrNoIndent);
+        wbyte(10);
+        a.mov(R9, Mem::at(RBP, S_DEPTH));
+        a.inc(R9);
+        a.mov(R10, Mem::at(RBP, S_INDENT));
+        a.imul(R9, R10);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, R9);
+        a.call("h_rt_json__w_spaces");
+        a.bind(lArrNoIndent);
+        a.mov(R8, Mem::at(RBP, S_PAYLOAD));
+        a.mov(R9, Mem::at(RBP, S_K));
+        a.mov(RAX, Mem::indexed(R8, R9, 8, 16));
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, RAX);
+        a.mov(RDX, Mem::at(RBP, S_INDENT));
+        a.mov(RCX, Mem::at(RBP, S_DEPTH));
+        a.inc(RCX);
+        a.call("h_rt_json__w_value");
+        a.mov(R8, Mem::at(RBP, S_K));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_K), R8);
+        a.jmp(lArrLoop);
+        a.bind(lArrAfter);
+        a.mov(R8, Mem::at(RBP, S_INDENT));
+        a.test(R8, R8);
+        a.jcc(E, lArrClose);
+        wbyte(10);
+        a.mov(R9, Mem::at(RBP, S_DEPTH));
+        a.mov(R10, Mem::at(RBP, S_INDENT));
+        a.imul(R9, R10);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, R9);
+        a.call("h_rt_json__w_spaces");
+        a.bind(lArrClose);
+        wbyte(93);
+        a.jmp(lDone);
+        // ---- object ----
+        a.bind(lObject);
+        a.mov(R8, Mem::at(RBP, S_PAYLOAD));
+        a.mov(R9, Mem::at(R8, 0));
+        a.mov(Mem::at(RBP, S_N), R9);
+        a.test(R9, R9);
+        a.jcc(NE, lObjNonEmpty);
+        wbyte(123);
+        wbyte(125);
+        a.jmp(lDone);
+        a.bind(lObjNonEmpty);
+        a.mov(RDI, Mem::at(RBP, S_PAYLOAD));
+        a.xor_(RSI, RSI);
+        a.call("h_rt_map_keys");
+        a.mov(Mem::at(RBP, S_KEYS), RAX);
+        a.mov(RDI, RAX);
+        a.movAbs(RSI, "h_rt_str_cmp");
+        a.call("h_rt_arr_sort");
+        wbyte(123);
+        a.movImm(R8, 0);
+        a.mov(Mem::at(RBP, S_K), R8);
+        a.bind(lObjLoop);
+        a.mov(R8, Mem::at(RBP, S_K));
+        a.mov(R9, Mem::at(RBP, S_N));
+        a.cmp(R8, R9);
+        a.jcc(GE, lObjAfter);
+        a.test(R8, R8);
+        a.jcc(E, lObjNoComma);
+        wbyte(44);
+        a.bind(lObjNoComma);
+        a.mov(R8, Mem::at(RBP, S_INDENT));
+        a.test(R8, R8);
+        a.jcc(E, lObjNoIndent);
+        wbyte(10);
+        a.mov(R9, Mem::at(RBP, S_DEPTH));
+        a.inc(R9);
+        a.mov(R10, Mem::at(RBP, S_INDENT));
+        a.imul(R9, R10);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, R9);
+        a.call("h_rt_json__w_spaces");
+        a.bind(lObjNoIndent);
+        a.mov(R8, Mem::at(RBP, S_KEYS));
+        a.mov(R9, Mem::at(RBP, S_K));
+        a.mov(RAX, Mem::indexed(R8, R9, 8, 16));
+        a.mov(Mem::at(RBP, S_KEY), RAX);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, RAX);
+        a.call("h_rt_json__w_escaped");
+        wbyte(58);
+        a.mov(R8, Mem::at(RBP, S_INDENT));
+        a.test(R8, R8);
+        a.jcc(E, lObjNoSpace);
+        wbyte(32);
+        a.bind(lObjNoSpace);
+        a.mov(RDI, Mem::at(RBP, S_PAYLOAD));
+        a.mov(RSI, Mem::at(RBP, S_KEY));
+        a.movAbs(RDX, "h_rt_str_eq");
+        a.call("h_rt_map_get");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RDX, Mem::at(RBP, S_INDENT));
+        a.mov(RCX, Mem::at(RBP, S_DEPTH));
+        a.inc(RCX);
+        a.call("h_rt_json__w_value");
+        a.mov(R8, Mem::at(RBP, S_K));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_K), R8);
+        a.jmp(lObjLoop);
+        a.bind(lObjAfter);
+        a.mov(R8, Mem::at(RBP, S_INDENT));
+        a.test(R8, R8);
+        a.jcc(E, lObjClose);
+        wbyte(10);
+        a.mov(R9, Mem::at(RBP, S_DEPTH));
+        a.mov(R10, Mem::at(RBP, S_INDENT));
+        a.imul(R9, R10);
+        a.mov(RDI, Mem::at(RBP, S_CTX));
+        a.mov(RSI, R9);
+        a.call("h_rt_json__w_spaces");
+        a.bind(lObjClose);
+        wbyte(125);
+        a.bind(lDone);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json__finish(RDI=wctx) -> RAX = String (copies the buffer)
+    a.bind("h_rt_json__finish");
+    a.mov(RSI, Mem::at(RDI, 8));
+    a.mov(RDI, Mem::at(RDI, 0));
+    a.jmp("h_rt_str_from_buf");
+
+    // h_rt_json__write_start(RDI=node, RSI=indent) -> RAX = String
+    {
+        a.bind("h_rt_json__write_start");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.mov(Mem::at(RBP, -16), RSI);
+        a.movImm(RDI, 32);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, -24), RAX);
+        a.movImm(RDI, 64);
+        a.call("h_rt_alloc");
+        a.mov(R8, Mem::at(RBP, -24));
+        a.mov(Mem::at(R8, 0), RAX);
+        a.movImm(R9, 0);
+        a.mov(Mem::at(R8, 8), R9);
+        a.movImm(R9, 64);
+        a.mov(Mem::at(R8, 16), R9);
+        a.movImm(R9, 0);
+        a.mov(Mem::at(R8, 24), R9);
+        a.mov(RDI, R8);
+        a.mov(RSI, Mem::at(RBP, -8));
+        a.mov(RDX, Mem::at(RBP, -16));
+        a.xor_(RCX, RCX);
+        a.call("h_rt_json__w_value");
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.call("h_rt_json__finish");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json_stringify / h_rt_json_to_string -> compact
+    a.bind("h_rt_json_stringify");
+    a.bind("h_rt_json_to_string");
+    a.xor_(RSI, RSI);
+    a.jmp("h_rt_json__write_start");
+    // h_rt_json_stringify_pretty / h_rt_json_to_pretty -> 2-space indent
+    a.bind("h_rt_json_stringify_pretty");
+    a.bind("h_rt_json_to_pretty");
+    a.movImm(RSI, 2);
+    a.jmp("h_rt_json__write_start");
+}
+
+// Equality, predicates, accessors and length (mirrors emitEq / emitPredicates
+// / emitAccessors in native_rt_json.cpp).
+static void emitX64JsonEqAccessors(Asm& a) {
+    using namespace x64;
+
+    // h_rt_json__eq(RDI=a, RSI=b) -> RAX = 0/1
+    {
+        const int S_A = -8, S_B = -16, S_TA = -24, S_TB = -32, S_ARRA = -40,
+                  S_ARRB = -48, S_LEN = -56, S_I = -64, S_MAPA = -72, S_MAPB = -80,
+                  S_KEY = -88, S_VALA = -96;
+        std::string lTrue = a.newLabel("jeq_true");
+        std::string lFalse = a.newLabel("jeq_false");
+        std::string lDone = a.newLabel("jeq_done");
+        std::string lScalar = a.newLabel("jeq_scalar");
+        std::string lFloat = a.newLabel("jeq_float");
+        std::string lStr = a.newLabel("jeq_str");
+        std::string lArr = a.newLabel("jeq_arr");
+        std::string lObj = a.newLabel("jeq_obj");
+        std::string lArrLoop = a.newLabel("jeq_arrloop");
+        std::string lObjLoop = a.newLabel("jeq_objloop");
+        a.bind("h_rt_json__eq");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 112);
+        a.mov(Mem::at(RBP, S_A), RDI);
+        a.mov(Mem::at(RBP, S_B), RSI);
+        a.mov(R8, Mem::at(RDI, 0));
+        a.mov(Mem::at(RBP, S_TA), R8);
+        a.mov(R9, Mem::at(RSI, 0));
+        a.mov(Mem::at(RBP, S_TB), R9);
+        a.cmp(R8, R9);
+        a.jcc(NE, lFalse);
+        a.cmpImm(R8, 0);
+        a.jcc(E, lTrue);
+        a.cmpImm(R8, 1);
+        a.jcc(E, lScalar);
+        a.cmpImm(R8, 2);
+        a.jcc(E, lScalar);
+        a.cmpImm(R8, 3);
+        a.jcc(E, lFloat);
+        a.cmpImm(R8, 4);
+        a.jcc(E, lStr);
+        a.cmpImm(R8, 5);
+        a.jcc(E, lArr);
+        a.cmpImm(R8, 6);
+        a.jcc(E, lObj);
+        a.jmp(lFalse);
+        a.bind(lScalar);
+        a.mov(R8, Mem::at(RBP, S_A));
+        a.mov(R8, Mem::at(R8, 8));
+        a.mov(R9, Mem::at(RBP, S_B));
+        a.mov(R9, Mem::at(R9, 8));
+        a.cmp(R8, R9);
+        a.jcc(E, lTrue);
+        a.jmp(lFalse);
+        a.bind(lFloat);
+        a.mov(R8, Mem::at(RBP, S_A));
+        a.mov(R8, Mem::at(R8, 8));
+        a.mov(R9, Mem::at(RBP, S_B));
+        a.mov(R9, Mem::at(R9, 8));
+        a.movqToXmm(XMM0, R8);
+        a.movqToXmm(XMM1, R9);
+        a.ucomisd(XMM0, XMM1);
+        a.setcc(E, RAX);
+        a.movzx8(RAX, RAX);
+        a.setcc(NP, R11);
+        a.movzx8(R11, R11);
+        a.and_(RAX, R11);
+        a.jmp(lDone);
+        a.bind(lStr);
+        a.mov(RDI, Mem::at(RBP, S_A));
+        a.mov(RDI, Mem::at(RDI, 8));
+        a.mov(RSI, Mem::at(RBP, S_B));
+        a.mov(RSI, Mem::at(RSI, 8));
+        a.call("h_rt_str_eq");
+        a.jmp(lDone);
+        a.bind(lArr);
+        a.mov(R8, Mem::at(RBP, S_A));
+        a.mov(R8, Mem::at(R8, 8));
+        a.mov(Mem::at(RBP, S_ARRA), R8);
+        a.mov(R9, Mem::at(RBP, S_B));
+        a.mov(R9, Mem::at(R9, 8));
+        a.mov(Mem::at(RBP, S_ARRB), R9);
+        a.mov(R10, Mem::at(R8, 0));
+        a.mov(Mem::at(RBP, S_LEN), R10);
+        a.mov(R11, Mem::at(R9, 0));
+        a.cmp(R10, R11);
+        a.jcc(NE, lFalse);
+        a.movImm(R8, 0);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.bind(lArrLoop);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.cmp(R8, R9);
+        a.jcc(GE, lTrue);
+        a.mov(R10, Mem::at(RBP, S_ARRA));
+        a.mov(RDI, Mem::indexed(R10, R8, 8, 16));
+        a.mov(R11, Mem::at(RBP, S_ARRB));
+        a.mov(RSI, Mem::indexed(R11, R8, 8, 16));
+        a.call("h_rt_json__eq");
+        a.test(RAX, RAX);
+        a.jcc(E, lFalse);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.jmp(lArrLoop);
+        a.bind(lObj);
+        a.mov(R8, Mem::at(RBP, S_A));
+        a.mov(R8, Mem::at(R8, 8));
+        a.mov(Mem::at(RBP, S_MAPA), R8);
+        a.mov(R9, Mem::at(RBP, S_B));
+        a.mov(R9, Mem::at(R9, 8));
+        a.mov(Mem::at(RBP, S_MAPB), R9);
+        a.mov(R10, Mem::at(R8, 0));
+        a.mov(Mem::at(RBP, S_LEN), R10);
+        a.mov(R11, Mem::at(R9, 0));
+        a.cmp(R10, R11);
+        a.jcc(NE, lFalse);
+        a.movImm(R8, 0);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.bind(lObjLoop);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.cmp(R8, R9);
+        a.jcc(GE, lTrue);
+        a.mov(R10, Mem::at(RBP, S_MAPA));
+        a.mov(R10, Mem::at(R10, 16));
+        a.mov(R11, R8);
+        a.shlImm(R11, 4);
+        a.add(R10, R11);
+        a.mov(RAX, Mem::at(R10, 0));
+        a.mov(Mem::at(RBP, S_KEY), RAX);
+        a.mov(RAX, Mem::at(R10, 8));
+        a.mov(Mem::at(RBP, S_VALA), RAX);
+        a.mov(RDI, Mem::at(RBP, S_MAPB));
+        a.mov(RSI, Mem::at(RBP, S_KEY));
+        a.movAbs(RDX, "h_rt_str_eq");
+        a.call("h_rt_map_get");
+        a.test(RDX, RDX);
+        a.jcc(E, lFalse);
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, S_VALA));
+        a.call("h_rt_json__eq");
+        a.test(RAX, RAX);
+        a.jcc(E, lFalse);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.jmp(lObjLoop);
+        a.bind(lTrue);
+        a.movImm(RAX, 1);
+        a.jmp(lDone);
+        a.bind(lFalse);
+        a.xor_(RAX, RAX);
+        a.bind(lDone);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind("h_rt_json_eq");
+        a.jmp("h_rt_json__eq");
+    }
+
+    // Predicates: h_rt_json_is_null/bool/int/float/string/array/object
+    {
+        static const char* names[7] = {
+            "h_rt_json_is_null",  "h_rt_json_is_bool",  "h_rt_json_is_int",
+            "h_rt_json_is_float", "h_rt_json_is_string", "h_rt_json_is_array",
+            "h_rt_json_is_object",
+        };
+        for (int tag = 0; tag < 7; ++tag) {
+            a.bind(names[tag]);
+            a.mov(R8, Mem::at(RDI, 0));
+            a.cmpImm(R8, tag);
+            a.setcc(E, RAX);
+            a.movzx8(RAX, RAX);
+            a.ret();
+        }
+    }
+
+    // h_rt_json_as_bool(RDI=node) -> Option<Bool>
+    {
+        std::string lNone = a.newLabel("jasb_none");
+        a.bind("h_rt_json_as_bool");
+        a.mov(R8, Mem::at(RDI, 0));
+        a.cmpImm(R8, 1);
+        a.jcc(NE, lNone);
+        a.mov(RDI, Mem::at(RDI, 8));
+        a.jmp("h_rt_option_some");
+        a.bind(lNone);
+        a.jmp("h_rt_option_none");
+    }
+
+    // h_rt_json_as_int(RDI=node) -> Option<Int>
+    {
+        std::string lNone = a.newLabel("jasi_none");
+        a.bind("h_rt_json_as_int");
+        a.mov(R8, Mem::at(RDI, 0));
+        a.cmpImm(R8, 2);
+        a.jcc(NE, lNone);
+        a.mov(RDI, Mem::at(RDI, 8));
+        a.jmp("h_rt_option_some");
+        a.bind(lNone);
+        a.jmp("h_rt_option_none");
+    }
+
+    // h_rt_json_as_float(RDI=node) -> Option<Float> (Float or Int)
+    {
+        std::string lFloat = a.newLabel("jasf_float");
+        std::string lInt = a.newLabel("jasf_int");
+        a.bind("h_rt_json_as_float");
+        a.mov(R8, Mem::at(RDI, 0));
+        a.cmpImm(R8, 3);
+        a.jcc(E, lFloat);
+        a.cmpImm(R8, 2);
+        a.jcc(E, lInt);
+        a.jmp("h_rt_option_none");
+        a.bind(lFloat);
+        a.mov(RDI, Mem::at(RDI, 8));
+        a.jmp("h_rt_option_some");
+        a.bind(lInt);
+        a.mov(R8, Mem::at(RDI, 8));
+        a.cvtsi2sd(XMM0, R8);
+        a.movqFromXmm(RDI, XMM0);
+        a.jmp("h_rt_option_some");
+    }
+
+    // h_rt_json_as_string(RDI=node) -> Option<String>
+    {
+        std::string lNone = a.newLabel("jass_none");
+        a.bind("h_rt_json_as_string");
+        a.mov(R8, Mem::at(RDI, 0));
+        a.cmpImm(R8, 4);
+        a.jcc(NE, lNone);
+        a.mov(RDI, Mem::at(RDI, 8));
+        a.jmp("h_rt_option_some");
+        a.bind(lNone);
+        a.jmp("h_rt_option_none");
+    }
+
+    // h_rt_json_as_array(RDI=node) -> Option<Array<Json>> (copy)
+    {
+        std::string lNone = a.newLabel("jasa_none");
+        a.bind("h_rt_json_as_array");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.mov(R8, Mem::at(RDI, 0));
+        a.cmpImm(R8, 5);
+        a.jcc(NE, lNone);
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.mov(RDI, Mem::at(RDI, 8));
+        a.call("h_rt_arr_clone");
+        a.mov(RDI, RAX);
+        a.call("h_rt_option_some");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(lNone);
+        a.call("h_rt_option_none");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json_as_object(RDI=node) -> Option<Map<String,Json>> (copy)
+    {
+        std::string lNone = a.newLabel("jaso_none");
+        a.bind("h_rt_json_as_object");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.mov(R8, Mem::at(RDI, 0));
+        a.cmpImm(R8, 6);
+        a.jcc(NE, lNone);
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.mov(RDI, Mem::at(RDI, 8));
+        a.movAbs(RSI, "h_rt_str_eq");
+        a.xor_(RDX, RDX);
+        a.xor_(RCX, RCX);
+        a.call("h_rt_map_clone");
+        a.mov(RDI, RAX);
+        a.call("h_rt_option_some");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(lNone);
+        a.call("h_rt_option_none");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json_get(RDI=node, RSI=key String) -> Option<Json>
+    {
+        std::string lNone = a.newLabel("jasg_none");
+        a.bind("h_rt_json_get");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        a.mov(Mem::at(RBP, -8), RDI);
+        a.mov(Mem::at(RBP, -16), RSI);
+        a.mov(R8, Mem::at(RDI, 0));
+        a.cmpImm(R8, 6);
+        a.jcc(NE, lNone);
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.mov(RDI, Mem::at(RDI, 8));
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.movAbs(RDX, "h_rt_str_eq");
+        a.call("h_rt_map_get");
+        a.test(RDX, RDX);
+        a.jcc(E, lNone);
+        a.mov(RDI, RAX);
+        a.call("h_rt_option_some");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+        a.bind(lNone);
+        a.call("h_rt_option_none");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_json_at(RDI=node, RSI=idx Int) -> Option<Json>
+    {
+        std::string lNone = a.newLabel("jasa2_none");
+        a.bind("h_rt_json_at");
+        a.mov(R8, Mem::at(RDI, 0));
+        a.cmpImm(R8, 5);
+        a.jcc(NE, lNone);
+        a.cmpImm(RSI, 0);
+        a.jcc(L, lNone);
+        a.mov(R9, Mem::at(RDI, 8));
+        a.mov(R10, Mem::at(R9, 0));
+        a.cmp(RSI, R10);
+        a.jcc(GE, lNone);
+        a.mov(RDI, Mem::indexed(R9, RSI, 8, 16));
+        a.jmp("h_rt_option_some");
+        a.bind(lNone);
+        a.jmp("h_rt_option_none");
+    }
+
+    // h_rt_json_len(RDI=node) -> Int
+    {
+        std::string lStr = a.newLabel("jlen_str");
+        std::string lArr = a.newLabel("jlen_arr");
+        std::string lObj = a.newLabel("jlen_obj");
+        a.bind("h_rt_json_len");
+        a.mov(R8, Mem::at(RDI, 0));
+        a.cmpImm(R8, 4);
+        a.jcc(E, lStr);
+        a.cmpImm(R8, 5);
+        a.jcc(E, lArr);
+        a.cmpImm(R8, 6);
+        a.jcc(E, lObj);
+        a.xor_(RAX, RAX);
+        a.ret();
+        a.bind(lStr);
+        a.mov(R8, Mem::at(RDI, 8));
+        a.mov(RAX, Mem::at(R8, -8));
+        a.ret();
+        a.bind(lArr);
+        a.mov(R8, Mem::at(RDI, 8));
+        a.mov(RAX, Mem::at(R8, 0));
+        a.ret();
+        a.bind(lObj);
+        a.mov(R8, Mem::at(RDI, 8));
+        a.mov(RAX, Mem::at(R8, 0));
+        a.ret();
+    }
+}
+
+// Top-level JSON runtime emitter: all static strings/globals plus every
+// h_rt_json_* label listed in the section comment above.
+static void emitX64JsonRuntime(Asm& a) {
+    X64JsonData d = emitX64JsonData(a);
+    emitX64JsonNodeHelpers(a, d);
+    emitX64JsonParser(a, d);
+    emitX64JsonFormatDouble(a, d);
+    emitX64JsonWriter(a, d);
+    emitX64JsonEqAccessors(a);
+}
+
 }  // namespace
 
 void emitX64Runtime(Asm& a, X64RuntimeData& data) {
@@ -5516,7 +10373,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
         const int N_OFF = -544, D_OFF = -864, R_OFF = -1184, DS_OFF = -1504, PFRAME = 1520;
         auto LD = [&](int reg, int off) { a.mov(reg, Mem::at(RBP, off)); };
         auto ST = [&](int off, int reg) { a.mov(Mem::at(RBP, off), reg); };
-        a.bind("h_rt_str_parse_float");
+        a.bind("h_rt_str_parse_float_core");
         a.push(RBP);
         a.mov(RBP, RSP);
         a.subImm(RSP, PFRAME);
@@ -5532,6 +10389,9 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
 
         std::string lInvalid = a.newLabel("pf_invalid");
         std::string lRetSome = a.newLabel("pf_retsome");
+        std::string lRetOver = a.newLabel("pf_retover");
+        std::string lRetUnder = a.newLabel("pf_retunder");
+        std::string lRetUnderZero = a.newLabel("pf_retunderzero");
         std::string lEpilogue = a.newLabel("pf_epilogue");
         std::string lDone = a.newLabel("pf_done");
         a.mov(Mem::at(RBP, P_S), RDI);
@@ -5949,7 +10809,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             ST(H_E2 + 8, R11);  // NOTE: H_E2+8 = -136 collides with H_EXP; use H_L+8=-144 slot
             // (msb stored in H_E2 + 8 == -136 == H_EXP slot; exponent no longer needed)
             a.cmpImm(R11, 1023);
-            a.jcc(G, lInvalid);  // overflow
+            a.jcc(G, lRetOver);  // overflow
             a.cmpImm(R11, -1022);
             a.jcc(L, lHNoExp + "_sub");
             // normal: round m (with tail sticky) to 53 significant bits
@@ -6015,7 +10875,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             a.bind(lHNormReady + "_nocarry");
             LD(R11, H_E2 + 8);  // msb
             a.cmpImm(R11, 1023);
-            a.jcc(G, lInvalid);
+            a.jcc(G, lRetOver);
             a.addImm(R11, 1023);
             a.shlImm(R11, 52);
             a.movImm(R10, 0x000FFFFFFFFFFFFFULL);
@@ -6042,7 +10902,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             a.bind(lHNoExp + "_subneg");
             a.neg(R10);  // sh
             a.cmpImm(R10, 64);
-            a.jcc(GE, lInvalid);  // far below half min subnormal
+            a.jcc(GE, lHNoExp + "_subzero");  // far below half min subnormal
             LD(R8, H_M);
             a.mov(RCX, R10);
             a.mov(RAX, R8);
@@ -6076,13 +10936,21 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             a.bind(lHNoExp + "_subdown");
             LD(RAX, H_TAIL);
             a.test(RAX, RAX);
-            a.jcc(NE, lInvalid);
+            a.jcc(NE, lHNoExp + "_subinexact");
             a.test(R11, R11);
-            a.jcc(NE, lInvalid);
+            a.jcc(NE, lHNoExp + "_subinexact");
             LD(RAX, P_SIGN);
             a.or_(R8, RAX);
             a.mov(RAX, R8);
             a.jmp(lRetSome);
+            a.bind(lHNoExp + "_subinexact");
+            LD(RAX, P_SIGN);
+            a.or_(R8, RAX);
+            a.mov(RAX, R8);
+            a.jmp(lRetUnder);
+            a.bind(lHNoExp + "_subzero");
+            LD(RAX, P_SIGN);
+            a.jmp(lRetUnder);
 
             // ============================ decimal path ============================
             a.bind(lDecGo);
@@ -6254,7 +11122,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
 
             // ---- e10 >= 0: value = m * 5^e10 * 2^e10 ----
             a.cmpImm(R9, 308);
-            a.jcc(G, lInvalid);
+            a.jcc(G, lRetOver);
             // N = m * 5^e10
             std::string lPowLoop = a.newLabel("pf_powloop");
             std::string lPowDone = a.newLabel("pf_powdone");
@@ -6359,7 +11227,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             a.bind(lPowDone + "_nocarry");
             LD(R11, D_MSB);
             a.cmpImm(R11, 1023);
-            a.jcc(G, lInvalid);
+            a.jcc(G, lRetOver);
             a.addImm(R11, 1023);
             a.shlImm(R11, 52);
             LD(RAX, D_T2);
@@ -6375,7 +11243,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             a.neg(R9);  // k
             ST(D_K, R9);
             a.cmpImm(R9, 342);
-            a.jcc(G, lInvalid);
+            a.jcc(G, lRetUnderZero);
             // D = 5^k
             std::string lDLoop5 = a.newLabel("pf_dloop");
             std::string lDDone5 = a.newLabel("pf_ddone");
@@ -6520,7 +11388,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             a.sub(R11, R9);
             ST(D_MSB, R11);
             a.cmpImm(R11, 1023);
-            a.jcc(G, lInvalid);
+            a.jcc(G, lRetOver);
             a.cmpImm(R11, -1022);
             a.jcc(L, lDivDone + "_sub");
             // normal: s = L - 53 (9 or 10)
@@ -6570,7 +11438,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             a.bind(lDivDone + "_nocarry");
             LD(R11, D_MSB);
             a.cmpImm(R11, 1023);
-            a.jcc(G, lInvalid);
+            a.jcc(G, lRetOver);
             a.addImm(R11, 1023);
             a.shlImm(R11, 52);
             a.movImm(R10, 0x000FFFFFFFFFFFFFULL);
@@ -6587,7 +11455,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             a.add(R10, R11);
             a.subImm(R10, 1074);
             a.cmpImm(R10, 64);
-            a.jcc(GE, lInvalid);
+            a.jcc(GE, lDivDone + "_subzero");
             // mant = Q >> sh
             a.mov(R8, RBX);
             a.mov(RCX, R10);
@@ -6618,22 +11486,45 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
             a.bind(lDivDone + "_subdown");
             LD(RAX, D_T4);
             a.test(RAX, RAX);
-            a.jcc(NE, lInvalid);
+            a.jcc(NE, lDivDone + "_subinexact");
             a.test(R11, R11);
-            a.jcc(NE, lInvalid);
+            a.jcc(NE, lDivDone + "_subinexact");
             LD(RAX, P_SIGN);
             a.or_(R8, RAX);
             a.mov(RAX, R8);
             a.jmp(lRetSome);
+            a.bind(lDivDone + "_subinexact");
+            LD(RAX, P_SIGN);
+            a.or_(R8, RAX);
+            a.mov(RAX, R8);
+            a.jmp(lRetUnder);
+            a.bind(lDivDone + "_subzero");
+            LD(RAX, P_SIGN);
+            a.jmp(lRetUnder);
         }
 
-        // ---- returns ----
+        // ---- returns: RAX = status (0 ok, 1 overflow, 2 underflow/inexact,
+        // 3 invalid); RDX = bits for status 0/2 ----
         a.bind(lRetSome);
-        a.mov(RDI, RAX);
-        a.call("h_rt_option_some");
+        a.mov(RDX, RAX);
+        a.movImm(RAX, 0);
+        a.jmp(lEpilogue);
+        a.bind(lRetOver);
+        a.movImm(RAX, 1);
+        a.movImm(RDX, 0);
+        a.jmp(lEpilogue);
+        a.bind(lRetUnder);
+        a.mov(RDX, RAX);
+        a.movImm(RAX, 2);
+        a.jmp(lEpilogue);
+        a.bind(lRetUnderZero);
+        LD(RAX, P_SIGN);
+        a.mov(RDX, RAX);
+        a.movImm(RAX, 2);
         a.jmp(lEpilogue);
         a.bind(lInvalid);
-        a.call("h_rt_option_none");
+        a.movImm(RAX, 3);
+        a.movImm(RDX, 0);
         a.bind(lEpilogue);
         a.mov(RBX, Mem::at(RBP, -8));
         a.mov(R12, Mem::at(RBP, -16));
@@ -6643,6 +11534,58 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
         a.mov(RSP, RBP);
         a.pop(RBP);
         a.ret();
+
+        // h_rt_str_parse_float(RDI=String) -> Option<Float>.  std::stod/ERANGE
+        // semantics: Some(bits) only for status 0 (overflow, underflow/inexact
+        // and invalid syntax all yield None).
+        {
+            std::string lNone = a.newLabel("pfw_none");
+            std::string lRet = a.newLabel("pfw_ret");
+            a.bind("h_rt_str_parse_float");
+            a.push(RBP);
+            a.mov(RBP, RSP);
+            a.subImm(RSP, 16);
+            a.call("h_rt_str_parse_float_core");
+            a.test(RAX, RAX);
+            a.jcc(NE, lNone);
+            a.mov(RDI, RDX);
+            a.call("h_rt_option_some");
+            a.jmp(lRet);
+            a.bind(lNone);
+            a.call("h_rt_option_none");
+            a.bind(lRet);
+            a.mov(RSP, RBP);
+            a.pop(RBP);
+            a.ret();
+        }
+
+        // h_rt_str_parse_float_json(RDI=String) -> Option<Float> for the JSON
+        // parser: accepts status 0 and 2 (strtod rounding of subnormals /
+        // underflow to zero); overflow and invalid syntax yield None.
+        {
+            std::string lSome = a.newLabel("pfj_some");
+            std::string lNone = a.newLabel("pfj_none");
+            std::string lRet = a.newLabel("pfj_ret");
+            a.bind("h_rt_str_parse_float_json");
+            a.push(RBP);
+            a.mov(RBP, RSP);
+            a.subImm(RSP, 16);
+            a.call("h_rt_str_parse_float_core");
+            a.mov(Mem::at(RBP, -8), RDX);
+            a.test(RAX, RAX);
+            a.jcc(E, lSome);
+            a.cmpImm(RAX, 2);
+            a.jcc(E, lSome);
+            a.call("h_rt_option_none");
+            a.jmp(lRet);
+            a.bind(lSome);
+            a.mov(RDI, Mem::at(RBP, -8));
+            a.call("h_rt_option_some");
+            a.bind(lRet);
+            a.mov(RSP, RBP);
+            a.pop(RBP);
+            a.ret();
+        }
 
         // ==================================================================
         // Big-integer leaf helpers (32-bit limbs stored in 8-byte slots).
@@ -7030,6 +11973,12 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data) {
 
     // Map<K, V> runtime helpers (see emitX64MapRuntime above).
     emitX64MapRuntime(a, data);
+
+    // IO / time / process runtime helpers (see emitX64IoRuntime above).
+    emitX64IoRuntime(a);
+
+    // JSON runtime helpers (see emitX64JsonRuntime above).
+    emitX64JsonRuntime(a);
 }
 
 void emitX64Start(Asm& a) {

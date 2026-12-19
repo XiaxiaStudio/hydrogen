@@ -106,6 +106,43 @@ struct X64RuntimeData {
 // slot (0 callback = identity).  The second integer result is returned in
 // RDX (the x64 ABI has a single integer result register).
 //
+// Phase 3e IO/time/process additions (mirror ARM64 native_rt_io.cpp; Linux
+// syscalls only, same error texts and exit codes):
+//   h_rt_realloc(RDI=old ptr, RSI=newsize) -> RAX=new ptr
+//   h_rt_env(RDI=name String) -> RAX=Option<String>
+//   h_rt_init_env(RDI=argc, RSI=argv)
+//   h_rt_read_line() -> RAX=Option<String>
+//   h_rt_read_file(RDI=path String) -> RAX=Result<String,String>
+//   h_rt_write_file(RDI=path String, RSI=content String)
+//       -> RAX=Result<Unit,String>
+//   h_rt_now_ms() / h_rt_monotonic_ms() -> RAX=Int milliseconds
+//   h_rt_clock() -> RAX=Float bits (monotonic seconds since first call)
+//   h_rt_sleep_ms(RDI=ms) -> RAX=0
+//   h_rt_exec(RDI=cmd String, RSI=args Array<String>)
+//       -> RAX=Result<String,String> (fork+execvp semantics, captures stdout)
+// Option/Result blocks are 16-byte [tag(0=Some/Ok,1=None/Err), payload] nodes,
+// matching the runtime's existing h_rt_option_some/none layout.
+//
+// Phase 3e JSON additions (mirror ARM64 native_rt_json.cpp; byte-identical
+// parse errors, stringify output and shortest-round-trip float formatting).
+// A Json value is an 8-byte pointer to a 16-byte node [tag, payload] with
+// tags 0 Null, 1 Bool, 2 Int, 3 Float, 4 String (H String ptr), 5 Array
+// (H Array ptr), 6 Object (H Map<String,Json> ptr); nodes are immutable and
+// shared by value (no cloning):
+//   h_rt_json_null/bool/int/float/string/array/object -> RAX=Json node
+//   h_rt_json_parse(RDI=String) -> RAX=Result<Json,String>
+//   h_rt_json_stringify / _pretty / to_string / to_pretty(RDI=Json) -> String
+//   h_rt_json_eq(RDI=a, RSI=b) -> RAX=0/1
+//   h_rt_json_is_{null,bool,int,float,string,array,object}(RDI=Json) -> 0/1
+//   h_rt_json_as_{bool,int,float,string,array,object}(RDI=Json) -> Option<T>
+//   h_rt_json_get(RDI=Json, RSI=key String) -> Option<Json>  (Object only)
+//   h_rt_json_at(RDI=Json, RSI=idx Int) -> Option<Json>      (Array only)
+//   h_rt_json_len(RDI=Json) -> RAX=Int (String/Array/Object length, else 0)
+// The runtime also exposes h_rt_str_parse_float_core(RDI=String)
+//   -> RAX=status(0 ok, 1 overflow, 2 underflow/inexact, 3 invalid), RDX=bits
+// and h_rt_str_parse_float_json(RDI=String) -> Option<Float> for the JSON
+// number parser; h_rt_str_parse_float keeps its std::stod/ERANGE semantics.
+//
 // Value aggregates (Struct/Enum/Array of aggregates) additionally use
 // per-concrete-type clone/equality helpers emitted by x64_codegen (labels
 // h_clone_T<n> / h_eq_T<n>), which follow the same H calling convention:
