@@ -111,6 +111,24 @@ void appendU32(std::vector<uint8_t>& buffer, uint32_t value) {
     }
 }
 
+uint16_t readU16(const std::vector<uint8_t>& buffer, std::size_t offset) {
+    if (offset > buffer.size() || buffer.size() - offset < 2) {
+        throw std::logic_error("pe64: internal read outside the input buffer");
+    }
+    return static_cast<uint16_t>(static_cast<uint16_t>(buffer[offset]) |
+                                 static_cast<uint16_t>(static_cast<uint16_t>(buffer[offset + 1]) << 8));
+}
+
+uint32_t readU32(const std::vector<uint8_t>& buffer, std::size_t offset) {
+    if (offset > buffer.size() || buffer.size() - offset < 4) {
+        throw std::logic_error("pe64: internal read outside the input buffer");
+    }
+    return static_cast<uint32_t>(buffer[offset]) |
+           (static_cast<uint32_t>(buffer[offset + 1]) << 8) |
+           (static_cast<uint32_t>(buffer[offset + 2]) << 16) |
+           (static_cast<uint32_t>(buffer[offset + 3]) << 24);
+}
+
 // ---------------------------------------------------------------------------
 // Option / name / section validation
 // ---------------------------------------------------------------------------
@@ -350,6 +368,329 @@ ImportBuild buildImportSection(const std::vector<ImportLibrary>& libraries, uint
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Generated metadata: PE checksum, version resource, application manifest
+// ---------------------------------------------------------------------------
+
+// Sum the 16-bit little-endian words of `bytes` with the four bytes at
+// `checksumOffset` treated as zero, fold carries into 16 bits after every
+// addition and once at the end, then add the file length.  This is the
+// standard PE CheckSum algorithm (documented in docs/PE64_DESIGN.md §3.4).
+uint32_t computeChecksumAt(const std::vector<uint8_t>& bytes, std::size_t checksumOffset) {
+    if (checksumOffset > bytes.size() || bytes.size() - checksumOffset < 4) {
+        throw std::logic_error("pe64: internal checksum offset outside the output buffer");
+    }
+    auto byteAt = [&](std::size_t i) -> uint32_t {
+        return (i >= checksumOffset && i < checksumOffset + 4) ? 0u : bytes[i];
+    };
+    uint64_t sum = 0;
+    std::size_t i = 0;
+    for (; i + 1 < bytes.size(); i += 2) {
+        sum += byteAt(i) | (byteAt(i + 1) << 8);
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    if (i < bytes.size()) {  // odd file length: final byte contributes its low 8 bits
+        sum += byteAt(i);
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    sum = (sum & 0xFFFFu) + (sum >> 16);
+    sum += bytes.size();
+    return static_cast<uint32_t>(sum);
+}
+
+std::string versionString(const Options& options) {
+    return std::to_string(options.versionMajor) + "." + std::to_string(options.versionMinor) +
+           "." + std::to_string(options.versionPatch) + "." +
+           std::to_string(options.versionBuild);
+}
+
+void padTo4(std::vector<uint8_t>& out) {
+    while (out.size() % 4 != 0) out.push_back(0);
+}
+
+// The version resource is ASCII-only by construction; every code unit is a
+// UTF-16 little-endian WCHAR.
+void appendAsciiAsUtf16(std::vector<uint8_t>& out, std::string_view text) {
+    for (char c : text) {
+        out.push_back(static_cast<uint8_t>(c));
+        out.push_back(0);
+    }
+}
+
+void appendUtf16Z(std::vector<uint8_t>& out, std::string_view text) {
+    appendAsciiAsUtf16(out, text);
+    out.push_back(0);
+    out.push_back(0);
+}
+
+// VS_VERSIONINFO-style block header: WORD wLength, WORD wValueLength,
+// WORD wType, WCHAR szKey[] (NUL-terminated), padding to DWORD.  wLength is
+// patched by finishVersionBlock().  For text values (wType 1) wValueLength is
+// the number of WCHARs including the terminating NUL; for binary values it is
+// the byte count.
+std::size_t beginVersionBlock(std::vector<uint8_t>& out, std::string_view key,
+                              uint16_t valueLength, uint16_t type) {
+    padTo4(out);
+    const std::size_t start = out.size();
+    appendU16(out, 0);  // wLength placeholder
+    appendU16(out, valueLength);
+    appendU16(out, type);
+    appendUtf16Z(out, key);
+    padTo4(out);
+    return start;
+}
+
+// wLength covers the block through the end of its last child/value but not
+// the alignment padding that separates it from the next sibling.
+void finishVersionBlock(std::vector<uint8_t>& out, std::size_t start) {
+    const std::size_t length = out.size() - start;
+    if (length > 0xFFFFu) fail("version resource block exceeds the 16-bit wLength");
+    putU16(out, start, static_cast<uint16_t>(length));
+}
+
+std::vector<uint8_t> buildVersionInfo(const Options& options) {
+    const std::string fileVersion = versionString(options);
+    const uint32_t versionMs =
+        (static_cast<uint32_t>(options.versionMajor) << 16) | options.versionMinor;
+    const uint32_t versionLs =
+        (static_cast<uint32_t>(options.versionPatch) << 16) | options.versionBuild;
+
+    std::vector<uint8_t> out;
+    const std::size_t root = beginVersionBlock(out, "VS_VERSION_INFO", 52, 0);
+    appendU32(out, 0xFEEF04BDu);  // dwSignature
+    appendU32(out, 0x00010000u);  // dwStrucVersion (1.0)
+    appendU32(out, versionMs);    // dwFileVersionMS
+    appendU32(out, versionLs);    // dwFileVersionLS
+    appendU32(out, versionMs);    // dwProductVersionMS
+    appendU32(out, versionLs);    // dwProductVersionLS
+    appendU32(out, 0x0000003Fu);  // dwFileFlagsMask (DEBUG|PRERELEASE|PATCHED|PRIVATEBUILD|INFOINFERRED|SPECIALBUILD)
+    appendU32(out, 0);            // dwFileFlags
+    appendU32(out, 0x00040004u);  // dwFileOS: VOS_NT_WINDOWS32
+    appendU32(out, 0x00000001u);  // dwFileType: VFT_APP
+    appendU32(out, 0);            // dwFileSubtype: VFT2_UNKNOWN
+    appendU32(out, 0);            // dwFileDateMS
+    appendU32(out, 0);            // dwFileDateLS
+
+    const std::size_t stringFileInfo = beginVersionBlock(out, "StringFileInfo", 0, 1);
+    const std::size_t stringTable = beginVersionBlock(out, "040904B0", 0, 1);
+    struct StringEntry {
+        const char* key;
+        std::string value;
+    };
+    const StringEntry entries[] = {
+        {"CompanyName", "Hydrogen Project"},
+        {"FileDescription", "Hydrogen program"},
+        {"FileVersion", fileVersion},
+        {"InternalName", "program"},
+        {"OriginalFilename", "program.exe"},
+        {"ProductName", "Hydrogen"},
+        {"ProductVersion", fileVersion},
+    };
+    for (const StringEntry& entry : entries) {
+        const std::size_t block = beginVersionBlock(
+            out, entry.key, static_cast<uint16_t>(entry.value.size() + 1), 1);
+        appendUtf16Z(out, entry.value);
+        finishVersionBlock(out, block);
+    }
+    finishVersionBlock(out, stringTable);
+    finishVersionBlock(out, stringFileInfo);
+
+    const std::size_t varFileInfo = beginVersionBlock(out, "VarFileInfo", 0, 1);
+    const std::size_t translation = beginVersionBlock(out, "Translation", 4, 0);
+    appendU16(out, kRsrcLanguageEnUs);
+    appendU16(out, kRsrcCodePageUnicode);
+    finishVersionBlock(out, translation);
+    finishVersionBlock(out, varFileInfo);
+
+    finishVersionBlock(out, root);
+    return out;
+}
+
+// UTF-8 asInvoker console/application manifest.  All strings are fixed and
+// ASCII-only, so no XML escaping is needed; only the version is dynamic.
+std::vector<uint8_t> buildManifest(const Options& options) {
+    const std::string version = versionString(options);
+    std::string xml;
+    xml.reserve(1500);
+    xml += "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+    xml += "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n";
+    xml += "  <assemblyIdentity type=\"win32\" name=\"Hydrogen.Program\" version=\"";
+    xml += version;
+    xml += "\" processorArchitecture=\"amd64\"/>\n";
+    xml += "  <description>Hydrogen program</description>\n";
+    xml += "  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n";
+    xml += "    <security>\n";
+    xml += "      <requestedPrivileges>\n";
+    xml += "        <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>\n";
+    xml += "      </requestedPrivileges>\n";
+    xml += "    </security>\n";
+    xml += "  </trustInfo>\n";
+    xml += "  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">\n";
+    xml += "    <application>\n";
+    xml += "      <!-- Windows 7 -->\n";
+    xml += "      <supportedOS Id=\"{35138b9a-5d96-4fbd-8e2d-a2440225f93a}\"/>\n";
+    xml += "      <!-- Windows 8 -->\n";
+    xml += "      <supportedOS Id=\"{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}\"/>\n";
+    xml += "      <!-- Windows 8.1 -->\n";
+    xml += "      <supportedOS Id=\"{1f676c76-80e1-4239-95bb-83d0f6d0da78}\"/>\n";
+    xml += "      <!-- Windows 10 and Windows 11 -->\n";
+    xml += "      <supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>\n";
+    xml += "    </application>\n";
+    xml += "  </compatibility>\n";
+    xml += "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n";
+    xml += "    <windowsSettings>\n";
+    xml += "      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true</dpiAware>\n";
+    xml += "      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>\n";
+    xml += "    </windowsSettings>\n";
+    xml += "  </application>\n";
+    xml += "</assembly>\n";
+    return std::vector<uint8_t>(xml.begin(), xml.end());
+}
+
+struct ResourceSpec {
+    uint32_t type = 0;
+    uint32_t id = 0;
+    uint16_t language = 0;
+    uint16_t codePage = 0;
+    std::vector<uint8_t> data;
+};
+
+// Serialise a resource section placed at `baseRva`: sorted root -> type -> id
+// -> language directory tree, then IMAGE_RESOURCE_DATA_ENTRY records, then
+// 4-byte-aligned data blobs.  IDs are sorted ascending; all directories and
+// entries are emitted in a deterministic pre-order.
+std::vector<uint8_t> buildResourceSection(uint32_t baseRva, std::vector<ResourceSpec> resources) {
+    if (resources.empty()) fail("resource section requires at least one resource");
+    std::sort(resources.begin(), resources.end(), [](const ResourceSpec& a, const ResourceSpec& b) {
+        if (a.type != b.type) return a.type < b.type;
+        if (a.id != b.id) return a.id < b.id;
+        return a.language < b.language;
+    });
+    for (std::size_t i = 0; i < resources.size(); ++i) {
+        const ResourceSpec& r = resources[i];
+        if (r.type > 0x7FFFFFFFu || r.id > 0x7FFFFFFFu) {
+            fail("resource type/id must fit in 31 bits");
+        }
+        if (r.data.empty()) fail("resource data must not be empty");
+        if (r.data.size() > kU32Max) fail("resource data size overflows 32 bits");
+        if (i > 0) {
+            const ResourceSpec& p = resources[i - 1];
+            if (p.type == r.type && p.id == r.id && p.language == r.language) {
+                fail("duplicate resource (" + std::to_string(r.type) + ", " +
+                     std::to_string(r.id) + ", " + std::to_string(r.language) + ")");
+            }
+        }
+    }
+
+    struct IdGroup {
+        uint32_t id;
+        std::vector<std::size_t> resources;
+    };
+    struct TypeGroup {
+        uint32_t type;
+        std::vector<IdGroup> ids;
+    };
+    std::vector<TypeGroup> types;
+    for (std::size_t i = 0; i < resources.size(); ++i) {
+        if (types.empty() || types.back().type != resources[i].type) {
+            types.push_back(TypeGroup{resources[i].type, {}});
+        }
+        std::vector<IdGroup>& ids = types.back().ids;
+        if (ids.empty() || ids.back().id != resources[i].id) {
+            ids.push_back(IdGroup{resources[i].id, {}});
+        }
+        ids.back().resources.push_back(i);
+    }
+
+    // Layout: root directory, all type directories, all id directories, all
+    // data entries, then the data blobs.  Offsets are section-relative.
+    uint64_t off = 16 + 8 * static_cast<uint64_t>(types.size());
+    std::vector<uint64_t> typeDir(types.size());
+    for (std::size_t t = 0; t < types.size(); ++t) {
+        typeDir[t] = off;
+        off += 16 + 8 * static_cast<uint64_t>(types[t].ids.size());
+    }
+    std::vector<std::vector<uint64_t>> idDir(types.size());
+    for (std::size_t t = 0; t < types.size(); ++t) {
+        idDir[t].resize(types[t].ids.size());
+        for (std::size_t i = 0; i < types[t].ids.size(); ++i) {
+            idDir[t][i] = off;
+            off += 16 + 8 * static_cast<uint64_t>(types[t].ids[i].resources.size());
+        }
+    }
+    std::vector<uint64_t> dataEntry(resources.size());
+    for (std::size_t r = 0; r < resources.size(); ++r) {
+        off = alignUp(off, 4);
+        dataEntry[r] = off;
+        off += 16;
+    }
+    std::vector<uint64_t> dataOff(resources.size());
+    for (std::size_t r = 0; r < resources.size(); ++r) {
+        off = alignUp(off, 4);
+        dataOff[r] = off;
+        off += resources[r].data.size();
+    }
+    // Directory entry offsets are 31-bit (the high bit marks a subdirectory).
+    if (off > 0x7FFFFFFFu || static_cast<uint64_t>(baseRva) + off > kRvaSpaceEnd) {
+        fail("resource section (" + hex64(off) + " bytes) overflows the 32-bit RVA space");
+    }
+
+    std::vector<uint8_t> out(static_cast<std::size_t>(off), 0);
+    auto writeDirectory = [&](uint64_t dirOff,
+                              const std::vector<std::pair<uint32_t, uint32_t>>& entries) {
+        if (entries.size() > 0xFFFFu) fail("too many resource directory entries");
+        putU32(out, static_cast<std::size_t>(dirOff + 0), 0);   // Characteristics
+        putU32(out, static_cast<std::size_t>(dirOff + 4), 0);   // TimeDateStamp
+        putU16(out, static_cast<std::size_t>(dirOff + 8), 0);   // MajorVersion
+        putU16(out, static_cast<std::size_t>(dirOff + 10), 0);  // MinorVersion
+        putU16(out, static_cast<std::size_t>(dirOff + 12), 0);  // NumberOfNamedEntries
+        putU16(out, static_cast<std::size_t>(dirOff + 14),
+               static_cast<uint16_t>(entries.size()));  // NumberOfIdEntries
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            putU32(out, static_cast<std::size_t>(dirOff + 16 + 8 * i), entries[i].first);
+            putU32(out, static_cast<std::size_t>(dirOff + 16 + 8 * i + 4), entries[i].second);
+        }
+    };
+
+    {
+        std::vector<std::pair<uint32_t, uint32_t>> rootEntries;
+        for (std::size_t t = 0; t < types.size(); ++t) {
+            rootEntries.emplace_back(types[t].type,
+                                     static_cast<uint32_t>(0x80000000u | typeDir[t]));
+        }
+        writeDirectory(0, rootEntries);
+    }
+    for (std::size_t t = 0; t < types.size(); ++t) {
+        std::vector<std::pair<uint32_t, uint32_t>> entries;
+        for (std::size_t i = 0; i < types[t].ids.size(); ++i) {
+            entries.emplace_back(types[t].ids[i].id,
+                                 static_cast<uint32_t>(0x80000000u | idDir[t][i]));
+        }
+        writeDirectory(typeDir[t], entries);
+    }
+    for (std::size_t t = 0; t < types.size(); ++t) {
+        for (std::size_t i = 0; i < types[t].ids.size(); ++i) {
+            std::vector<std::pair<uint32_t, uint32_t>> entries;
+            for (std::size_t r : types[t].ids[i].resources) {
+                entries.emplace_back(resources[r].language,
+                                     static_cast<uint32_t>(dataEntry[r]));
+            }
+            writeDirectory(idDir[t][i], entries);
+        }
+    }
+    for (std::size_t r = 0; r < resources.size(); ++r) {
+        const std::size_t e = static_cast<std::size_t>(dataEntry[r]);
+        putU32(out, e + 0,
+               static_cast<uint32_t>(static_cast<uint64_t>(baseRva) + dataOff[r]));  // OffsetToData
+        putU32(out, e + 4, static_cast<uint32_t>(resources[r].data.size()));        // Size
+        putU32(out, e + 8, resources[r].codePage);                                  // CodePage
+        putU32(out, e + 12, 0);                                                     // Reserved
+        std::memcpy(out.data() + dataOff[r], resources[r].data.data(),
+                    resources[r].data.size());
+    }
+    return out;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -420,6 +761,30 @@ std::vector<uint8_t> buildBaseRelocSection(std::vector<uint32_t> rvas) {
     return out;
 }
 
+uint32_t computePeChecksum(const std::vector<uint8_t>& image) {
+    if (image.size() < 0x40) fail("image is too small to contain a DOS header");
+    const uint32_t peOffset = readU32(image, 0x3C);
+    const uint64_t optOffset = static_cast<uint64_t>(peOffset) + 4 + 20;
+    if (optOffset + 64 + 4 > image.size()) {
+        fail("image is too small to contain a PE optional header and CheckSum field");
+    }
+    if (readU32(image, peOffset) != 0x00004550u) fail("not a PE image: bad PE signature");
+    const uint16_t magic = readU16(image, static_cast<std::size_t>(optOffset));
+    if (magic != 0x10B && magic != 0x20B) {
+        fail("unsupported optional header magic " + hex64(magic));
+    }
+    return computeChecksumAt(image, static_cast<std::size_t>(optOffset) + 64);
+}
+
+std::vector<uint8_t> buildDefaultResourceSection(uint32_t sectionRva, const Options& options) {
+    std::vector<ResourceSpec> resources;
+    resources.push_back(ResourceSpec{kRsrcTypeVersion, kRsrcVersionId, kRsrcLanguageEnUs,
+                                     kRsrcCodePageUnicode, buildVersionInfo(options)});
+    resources.push_back(ResourceSpec{kRsrcTypeManifest, kRsrcManifestId, kRsrcLanguageEnUs,
+                                     kRsrcCodePageUtf8, buildManifest(options)});
+    return buildResourceSection(sectionRva, std::move(resources));
+}
+
 // ---------------------------------------------------------------------------
 // Layout queries
 // ---------------------------------------------------------------------------
@@ -455,8 +820,10 @@ std::array<uint8_t, 6> Layout::importStub(uint32_t stubRva, std::string_view lib
 struct Builder::Planned {
     Layout layout;
     std::vector<uint8_t> idata;
+    std::vector<uint8_t> resource;
     std::vector<uint8_t> reloc;
     std::size_t idataIndex = static_cast<std::size_t>(-1);
+    std::size_t resourceIndex = static_cast<std::size_t>(-1);
     std::size_t relocIndex = static_cast<std::size_t>(-1);
 };
 
@@ -471,7 +838,8 @@ void Builder::checkNewSectionName(const std::string& name) const {
     if (name.find('\0') != std::string::npos) {
         fail("section name must not contain NUL bytes: " + shortName(name));
     }
-    if (name == ".idata" || name == ".reloc") {
+    if (name == ".idata" || name == ".reloc" ||
+        (options_.addDefaultResources && name == ".rsrc")) {
         fail("section name " + name + " is reserved for writer-generated sections");
     }
     for (const UserSection& s : sections_) {
@@ -634,7 +1002,7 @@ Builder::Planned Builder::compute() const {
 
     struct Pending {
         SectionLayout layout;
-        enum class Source { User, Idata, Reloc };
+        enum class Source { User, Idata, Resource, Reloc };
         Source source = Source::User;
         std::size_t userIndex = 0;
         uint32_t initBytes = 0;  // caller-visible initialized bytes
@@ -711,6 +1079,28 @@ Builder::Planned Builder::compute() const {
         out.layout.iatDirSize = ib.iatSize;
         out.layout.imports = std::move(ib.slots);
         out.idata = std::move(ib.bytes);
+        pending.push_back(std::move(p));
+    }
+
+    // Generated .rsrc section (after .idata, before .reloc).
+    if (options_.addDefaultResources) {
+        if (nextRva > kU32Max) fail("no 32-bit RVA space left for the .rsrc section");
+        const uint32_t rsrcRva = static_cast<uint32_t>(nextRva);
+        std::vector<uint8_t> rsrc = buildDefaultResourceSection(rsrcRva, options_);
+        const uint64_t rawSize = alignUp(rsrc.size(), fileAlignment);
+        if (rawSize > kU32Max) fail(".rsrc: raw size " + hex64(rawSize) + " overflows 32 bits");
+        Pending p;
+        p.layout.name = ".rsrc";
+        p.layout.characteristics = kRsrcCharacteristics;
+        p.layout.virtualSize = static_cast<uint32_t>(rsrc.size());
+        p.layout.rawSize = static_cast<uint32_t>(rawSize);
+        p.source = Pending::Source::Resource;
+        p.initBytes = static_cast<uint32_t>(rsrc.size());
+        assignRva(p);
+        out.resourceIndex = pending.size();
+        out.layout.resourceDirRva = p.layout.rva;
+        out.layout.resourceDirSize = p.layout.virtualSize;
+        out.resource = std::move(rsrc);
         pending.push_back(std::move(p));
     }
 
@@ -969,6 +1359,10 @@ Image Builder::build() const {
         putU32(bytes, dirs + 12 * 8 + 0, layout.iatDirRva);
         putU32(bytes, dirs + 12 * 8 + 4, layout.iatDirSize);
     }
+    if (layout.resourceDirRva != 0 || layout.resourceDirSize != 0) {
+        putU32(bytes, dirs + 2 * 8 + 0, layout.resourceDirRva);
+        putU32(bytes, dirs + 2 * 8 + 4, layout.resourceDirSize);
+    }
 
     // --- Section table ------------------------------------------------------
     const std::size_t sectionTable = opt + 240;
@@ -1001,6 +1395,8 @@ Image Builder::build() const {
             content = &sections_[i].data;
         } else if (i == planned.idataIndex) {
             content = &planned.idata;
+        } else if (i == planned.resourceIndex) {
+            content = &planned.resource;
         } else if (i == planned.relocIndex) {
             content = &planned.reloc;
         } else {
@@ -1015,6 +1411,13 @@ Image Builder::build() const {
         if (!content->empty()) {
             std::memcpy(bytes.data() + s.rawOffset, content->data(), content->size());
         }
+    }
+
+    if (options_.computeChecksum) {
+        const std::size_t checksumOffset = opt + 64;
+        const uint32_t checksum = computeChecksumAt(bytes, checksumOffset);
+        putU32(bytes, checksumOffset, checksum);
+        planned.layout.checksum = checksum;
     }
 
     return Image{std::move(bytes), std::move(planned.layout)};

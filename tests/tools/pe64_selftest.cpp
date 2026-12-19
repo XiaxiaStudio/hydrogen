@@ -8,9 +8,10 @@
 //      cases) and the `FF 25 rel32` import-stub encoder.
 //   2. Layout / determinism / plan-before-relocation stability / import
 //      normalisation (DLL case folding, function deduplication, ordering).
-//   3. Six fixtures built end to end (headers, sections, imports, .bss,
-//      relocations, custom options) with structural header/layout checks and
-//      byte checks for patched import stubs, IAT slots and relocated data.
+//   3. Ten fixtures built end to end (headers, sections, imports, .bss,
+//      relocations, the default .rsrc/CheckSum metadata, custom options) with
+//      structural header/layout checks and byte checks for patched import
+//      stubs, IAT slots, relocated data and the generated resource section.
 //   4. Error handling: options, section names/content, imports, entry point,
 //      relocation sites, 32-bit RVA/file-size overflow and query failures.
 //
@@ -20,7 +21,7 @@
 // optional external PE tools when available.
 //
 // Usage: pe64_selftest [--dump <dir>]
-//   With --dump, writes the six fixture files into <dir>.
+//   With --dump, writes the ten fixture files into <dir>.
 
 #include "pe64.hpp"
 
@@ -148,6 +149,20 @@ void patchU64(std::vector<uint8_t>& buffer, std::size_t offset, uint64_t value) 
     }
 }
 
+void putU16(std::vector<uint8_t>& buffer, std::size_t offset, uint16_t value) {
+    if (offset + 2 > buffer.size()) throw std::runtime_error("putU16: test bug, offset out of range");
+    buffer[offset] = static_cast<uint8_t>(value & 0xFF);
+    buffer[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFF);
+}
+
+void putU32(std::vector<uint8_t>& buffer, std::size_t offset, uint32_t value) {
+    if (offset + 4 > buffer.size()) throw std::runtime_error("putU32: test bug, offset out of range");
+    for (int i = 0; i < 4; ++i) {
+        buffer[offset + static_cast<std::size_t>(i)] =
+            static_cast<uint8_t>((value >> (8 * i)) & 0xFF);
+    }
+}
+
 uint8_t rdU8(const std::vector<uint8_t>& b, std::size_t off) { return b.at(off); }
 
 uint16_t rdU16(const std::vector<uint8_t>& b, std::size_t off) {
@@ -186,6 +201,31 @@ std::vector<uint8_t> ascii(const std::string& s) {
 
 bool isPowerOfTwo(uint64_t v) { return v != 0 && (v & (v - 1)) == 0; }
 
+// Independent implementation of the standard PE CheckSum algorithm over a
+// complete image: sum 16-bit little-endian words with the CheckSum field
+// (OptionalHeader+64) treated as zero, fold carries after each addition and
+// once at the end, then add the file length.
+uint32_t rawPeChecksum(const std::vector<uint8_t>& b) {
+    const std::size_t pe = rdU32(b, 0x3C);
+    const std::size_t ck = pe + 4 + 20 + 64;
+    auto byteAt = [&](std::size_t i) -> uint64_t {
+        return (i >= ck && i < ck + 4) ? 0u : b[i];
+    };
+    uint64_t sum = 0;
+    std::size_t i = 0;
+    while (i + 1 < b.size()) {
+        sum += byteAt(i) | (byteAt(i + 1) << 8);
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+        i += 2;
+    }
+    if (i < b.size()) {
+        sum += byteAt(i);
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    sum = (sum & 0xFFFFu) + (sum >> 16);
+    return static_cast<uint32_t>(sum + b.size());
+}
+
 // ---------------------------------------------------------------------------
 // Fixture builders (all pure: no test side effects)
 // ---------------------------------------------------------------------------
@@ -200,9 +240,18 @@ pe64::Builder validBuilder() {
     return b;
 }
 
+// The six original low-level fixtures opt out of the generated .rsrc section
+// (all other defaults, including CheckSum computation, still apply).  The
+// default-on resource/checksum behaviour has its own fixtures below.
+pe64::Options lowLevelOptions() {
+    pe64::Options opts;
+    opts.addDefaultResources = false;
+    return opts;
+}
+
 // minimal.exe: one .text section, no imports, no relocations, one page.
 pe64::Image buildMinimal() {
-    pe64::Builder b;
+    pe64::Builder b(lowLevelOptions());
     auto text = b.addSection(".text", pe64::kTextCharacteristics,
                              hexBytes("48 83 ec 28 31 c0 48 83 c4 28 c3"));
     b.setEntry(text, 0);
@@ -212,7 +261,7 @@ pe64::Image buildMinimal() {
 // imports_single.exe: one DLL, duplicate function name in the addImports call,
 // two patched FF 25 stubs and a .rdata string.
 pe64::Image buildImportsSingle() {
-    pe64::Builder b;
+    pe64::Builder b(lowLevelOptions());
     std::vector<uint8_t> text;
     for (int i = 0; i < 2; ++i) {
         const auto slot = stubSlot();
@@ -241,7 +290,7 @@ pe64::Image buildImportsSingle() {
 // imports_multi.exe: three DLLs (one added twice with different case, with a
 // duplicate function) and four patched stubs.
 pe64::Image buildImportsMulti() {
-    pe64::Builder b;
+    pe64::Builder b(lowLevelOptions());
     std::vector<uint8_t> text;
     for (int i = 0; i < 4; ++i) {
         const auto slot = stubSlot();
@@ -272,7 +321,7 @@ pe64::Image buildImportsMulti() {
 // reloc_basic.exe: .text + .rdata + .data + .bss (virtual only) + two imports
 // + four DIR64 relocation sites (one on .rdata's page, three on .data's page).
 pe64::Image buildRelocBasic() {
-    pe64::Builder b;
+    pe64::Builder b(lowLevelOptions());
     std::vector<uint8_t> text = hexBytes(
         "ff 25 00 00 00 00 90 90 "
         "b8 2a 00 00 00 c3 "
@@ -317,7 +366,7 @@ pe64::Image buildRelocBasic() {
 // reloc_even.exe: no imports, two relocation sites on one page (even block, no
 // ABSOLUTE padding); .data has a virtual size larger than its raw bytes.
 pe64::Image buildRelocEven() {
-    pe64::Builder b;
+    pe64::Builder b(lowLevelOptions());
     auto textId = b.addSection(".text", pe64::kTextCharacteristics, hexBytes("31 c0 c3"));
     auto dataId = b.addSection(".data", pe64::kDataCharacteristics, std::vector<uint8_t>(16, 0), 0x1000);
     b.setEntry(textId, 0);
@@ -350,6 +399,7 @@ pe64::Image buildOptionsCustom() {
     opts.stackCommit = 0x2000;
     opts.heapReserve = 0x300000;
     opts.heapCommit = 0x4000;
+    opts.addDefaultResources = false;
 
     pe64::Builder b(opts);
     auto textId = b.addSection(".text", pe64::kTextCharacteristics, patternBytes(300, 7, 3));
@@ -359,6 +409,64 @@ pe64::Image buildOptionsCustom() {
     b.addReloc(dataId, 0);
     pe64::Layout layout = b.plan();
     patchU64(b.sectionData(dataId), 0, layout.preferredVa(layout.sectionRva(".text")));
+    return b.build();
+}
+
+// default_resources.exe: default Options → .text + generated .rsrc, with the
+// default 1.0.0.0 version resource, manifest and CheckSum.
+pe64::Image buildDefaultResources() {
+    pe64::Builder b;
+    auto text = b.addSection(".text", pe64::kTextCharacteristics,
+                             hexBytes("48 83 ec 28 31 c0 48 83 c4 28 c3"));
+    b.setEntry(text, 0);
+    return b.build();
+}
+
+// resources_custom.exe: custom version 2.3.4.5, one import, one DIR64 site;
+// .rsrc sits between .idata and .reloc.
+pe64::Image buildResourcesCustom() {
+    pe64::Options opts;
+    opts.versionMajor = 2;
+    opts.versionMinor = 3;
+    opts.versionPatch = 4;
+    opts.versionBuild = 5;
+    pe64::Builder b(opts);
+    std::vector<uint8_t> text = hexBytes("ff 25 00 00 00 00 90 90 b8 2a 00 00 00 c3");
+    text.resize(32, 0);
+    auto textId = b.addSection(".text", pe64::kTextCharacteristics, text);
+    auto dataId = b.addSection(".data", pe64::kDataCharacteristics, std::vector<uint8_t>(16, 0));
+    b.addImports("KERNEL32.dll", {"ExitProcess"});
+    b.setEntry(textId, 0);
+    b.addReloc(dataId, 0);
+    pe64::Layout layout = b.plan();
+    patchU64(b.sectionData(dataId), 0, layout.preferredVa(layout.sectionRva(".text")));
+    const auto stub = layout.importStub(layout.sectionRva(".text"), "KERNEL32.dll", "ExitProcess");
+    auto& code = b.sectionData(textId);
+    std::copy(stub.begin(), stub.end(), code.begin());
+    return b.build();
+}
+
+// no_resources.exe: both metadata options disabled → bare .text only, zero
+// CheckSum, no resource directory.
+pe64::Image buildNoResources() {
+    pe64::Options opts;
+    opts.addDefaultResources = false;
+    opts.computeChecksum = false;
+    pe64::Builder b(opts);
+    auto text = b.addSection(".text", pe64::kTextCharacteristics,
+                             hexBytes("48 83 ec 28 31 c0 48 83 c4 28 c3"));
+    b.setEntry(text, 0);
+    return b.build();
+}
+
+// resources_no_checksum.exe: default .rsrc but CheckSum left zero.
+pe64::Image buildResourcesNoChecksum() {
+    pe64::Options opts;
+    opts.computeChecksum = false;
+    pe64::Builder b(opts);
+    auto text = b.addSection(".text", pe64::kTextCharacteristics,
+                             hexBytes("48 83 ec 28 31 c0 48 83 c4 28 c3"));
+    b.setEntry(text, 0);
     return b.build();
 }
 
@@ -375,6 +483,10 @@ std::vector<Fixture> makeFixtures() {
         {"reloc_basic.exe", buildRelocBasic()},
         {"reloc_even.exe", buildRelocEven()},
         {"options_custom.exe", buildOptionsCustom()},
+        {"default_resources.exe", buildDefaultResources()},
+        {"resources_custom.exe", buildResourcesCustom()},
+        {"no_resources.exe", buildNoResources()},
+        {"resources_no_checksum.exe", buildResourcesNoChecksum()},
     };
 }
 
@@ -495,13 +607,18 @@ void checkCommonHeaders(const pe64::Image& img, const std::string& name) {
     checkEq(rdU32(b, kOpt + 52), 0, p + "Win32VersionValue");
     checkEq(rdU32(b, kOpt + 56), l.sizeOfImage, p + "SizeOfImage");
     checkEq(rdU32(b, kOpt + 60), l.sizeOfHeaders, p + "SizeOfHeaders");
-    checkEq(rdU32(b, kOpt + 64), 0, p + "CheckSum");
+    const uint32_t checksum = rdU32(b, kOpt + 64);
+    checkEq(checksum, l.checksum, p + "CheckSum matches layout.checksum");
+    if (checksum != 0) {
+        checkEq(checksum, rawPeChecksum(b), p + "CheckSum equals the standard PE checksum");
+    }
     check(rdU16(b, kOpt + 68) != 0, p + "Subsystem nonzero");
     checkEq(rdU16(b, kOpt + 70), l.dllCharacteristics, p + "DllCharacteristics");
     checkEq(rdU32(b, kOpt + 104), 0, p + "LoaderFlags");
     checkEq(rdU32(b, kOpt + 108), 16, p + "NumberOfRvaAndSizes");
 
-    // Data directories: only [1] import, [5] base reloc and [12] IAT are set.
+    // Data directories: only [1] import, [2] resources, [5] base reloc and
+    // [12] IAT may be set.
     bool dirsOk = true;
     for (int i = 0; i < 16; ++i) {
         uint32_t wantRva = 0;
@@ -509,6 +626,9 @@ void checkCommonHeaders(const pe64::Image& img, const std::string& name) {
         if (i == 1) {
             wantRva = l.importDirRva;
             wantSize = l.importDirSize;
+        } else if (i == 2) {
+            wantRva = l.resourceDirRva;
+            wantSize = l.resourceDirSize;
         } else if (i == 5) {
             wantRva = l.relocDirRva;
             wantSize = l.relocDirSize;
@@ -683,7 +803,7 @@ void testImportStub() {
 // plan() before adding relocations must yield the same section/IAT/entry RVAs
 // as the final build; only the appended .reloc changes SizeOfImage/raw layout.
 void testPlanStability() {
-    pe64::Builder b;
+    pe64::Builder b(lowLevelOptions());
     auto text = b.addSection(".text", pe64::kTextCharacteristics, hexBytes("31 c0 c3"));
     auto data = b.addSection(".data", pe64::kDataCharacteristics, std::vector<uint8_t>(16, 0), 0x1000);
     b.setEntry(text, 0);
@@ -1042,6 +1162,481 @@ void testFixtures(const std::vector<Fixture>& fixtures) {
         checkEq(l.preferredVa(0x2000), 0x180002000ULL, "options_custom.exe: preferredVa(0x2000)");
         check(bytesAt(b, 0x1000, hexBytes("00 40 00 00 0c 00 00 00 00 a0 00 00")),
               "options_custom.exe: .reloc block bytes");
+    }
+    // ---- default_resources.exe --------------------------------------------
+    {
+        const pe64::Image& img = fixture(fixtures, "default_resources.exe");
+        const pe64::Layout& l = img.layout;
+        const std::vector<uint8_t>& b = img.bytes;
+        checkLayoutSummary(img, "default_resources.exe", 2, 0x200, 0xE00, 0x3000, 0x1000,
+                           0x1000, 0x200, 0xA00, 0, 0x0023, 0x0100);
+        checkSection(l, 0, ".text", pe64::kTextCharacteristics, 0x1000, 11, 0x200, 0x200,
+                     "default_resources.exe");
+        checkSection(l, 1, ".rsrc", pe64::kRsrcCharacteristics, 0x2000, 0x853, 0xA00, 0x400,
+                     "default_resources.exe");
+        checkDirs(img, "default_resources.exe", 0, 0, 0, 0, 0, 0);
+        checkEq(l.resourceDirRva, 0x2000, "default_resources.exe: resource directory RVA");
+        checkEq(l.resourceDirSize, 0x853, "default_resources.exe: resource directory size");
+        check(l.imports.empty(), "default_resources.exe: no imports");
+        check(l.checksum != 0, "default_resources.exe: CheckSum computed");
+        checkEq(rdU32(b, kOpt + 64), l.checksum, "default_resources.exe: CheckSum field");
+        checkEq(pe64::computePeChecksum(b), l.checksum,
+                "default_resources.exe: computePeChecksum matches stored CheckSum");
+
+        check(bytesAt(b, 0x200, hexBytes("48 83 ec 28 31 c0 48 83 c4 28 c3")),
+              "default_resources.exe: .text bytes");
+        check(allZero(b, 0x200 + 11, 0x200 - 11), "default_resources.exe: .text padding");
+        // .rsrc content equals the standalone helper output at the same RVA.
+        const std::vector<uint8_t> expectedRsrc =
+            pe64::buildDefaultResourceSection(0x2000, pe64::Options{});
+        checkEq(expectedRsrc.size(), 0x853, "default_resources.exe: helper resource length");
+        check(std::equal(expectedRsrc.begin(), expectedRsrc.end(), b.begin() + 0x400),
+              "default_resources.exe: .rsrc bytes match buildDefaultResourceSection");
+        // Resource tree: root (2 id entries) -> type dirs -> id dirs -> data.
+        checkEq(rdU32(b, 0x400 + 0), 0, "default_resources.exe: root Characteristics");
+        checkEq(rdU32(b, 0x400 + 4), 0, "default_resources.exe: root TimeDateStamp");
+        checkEq(rdU16(b, 0x400 + 12), 0, "default_resources.exe: root named entries");
+        checkEq(rdU16(b, 0x400 + 14), 2, "default_resources.exe: root id entries");
+        checkEq(rdU32(b, 0x400 + 16 + 0), 16, "default_resources.exe: RT_VERSION type");
+        checkEq(rdU32(b, 0x400 + 16 + 4), 0x80000020u, "default_resources.exe: type dir 0 offset");
+        checkEq(rdU32(b, 0x400 + 16 + 8), 24, "default_resources.exe: RT_MANIFEST type");
+        checkEq(rdU32(b, 0x400 + 16 + 12), 0x80000038u, "default_resources.exe: type dir 1 offset");
+        checkEq(rdU32(b, 0x400 + 0x80 + 8), 1200, "default_resources.exe: version data codepage");
+        checkEq(rdU32(b, 0x400 + 0x90 + 8), 65001, "default_resources.exe: manifest data codepage");
+        // VS_VERSION_INFO header and VS_FIXEDFILEINFO (1.0.0.0).
+        checkEq(rdU16(b, 0x400 + 0xA0), 0x274, "default_resources.exe: VS_VERSION_INFO wLength");
+        checkEq(rdU16(b, 0x400 + 0xA2), 0x34, "default_resources.exe: VS_VERSION_INFO wValueLength");
+        checkEq(rdU16(b, 0x400 + 0xA4), 0, "default_resources.exe: VS_VERSION_INFO wType");
+        check(bytesAt(b, 0x400 + 0xC8, hexBytes("bd 04 ef fe")),
+              "default_resources.exe: VS_FIXEDFILEINFO signature");
+        checkEq(rdU32(b, 0x400 + 0xC8 + 8), 0x00010000u, "default_resources.exe: FileVersionMS");
+        checkEq(rdU32(b, 0x400 + 0xC8 + 12), 0, "default_resources.exe: FileVersionLS");
+        checkEq(rdU32(b, 0x400 + 0xC8 + 16), 0x00010000u, "default_resources.exe: ProductVersionMS");
+        checkEq(rdU32(b, 0x400 + 0xC8 + 32), 0x00040004u, "default_resources.exe: dwFileOS");
+        checkEq(rdU32(b, 0x400 + 0xC8 + 36), 1, "default_resources.exe: dwFileType VFT_APP");
+        // Manifest bytes.
+        check(bytesAt(b, 0x400 + 0x314, ascii("<?xml version=\"1.0\" encoding=\"UTF-8\"")),
+              "default_resources.exe: manifest XML prolog");
+        check(bytesAt(b, 0x400 + 0x853 - 12, ascii("</assembly>\n")),
+              "default_resources.exe: manifest XML closing tag");
+        check(allZero(b, 0x400 + 0x853, 0xA00 - 0x853), "default_resources.exe: .rsrc padding");
+    }
+    // ---- resources_custom.exe ---------------------------------------------
+    {
+        const pe64::Image& img = fixture(fixtures, "resources_custom.exe");
+        const pe64::Layout& l = img.layout;
+        const std::vector<uint8_t>& b = img.bytes;
+        checkLayoutSummary(img, "resources_custom.exe", 5, 0x400, 0x1600, 0x6000, 0x1000,
+                           0x1000, 0x200, 0x1000, 0, 0x0022, 0x0160);
+        checkSection(l, 0, ".text", pe64::kTextCharacteristics, 0x1000, 32, 0x200, 0x400,
+                     "resources_custom.exe");
+        checkSection(l, 1, ".data", pe64::kDataCharacteristics, 0x2000, 16, 0x200, 0x600,
+                     "resources_custom.exe");
+        checkSection(l, 2, ".idata", pe64::kIdataCharacteristics, 0x3000, 0x63, 0x200, 0x800,
+                     "resources_custom.exe");
+        checkSection(l, 3, ".rsrc", pe64::kRsrcCharacteristics, 0x4000, 0x853, 0xA00, 0xA00,
+                     "resources_custom.exe");
+        checkSection(l, 4, ".reloc", pe64::kRelocCharacteristics, 0x5000, 0xC, 0x200, 0x1400,
+                     "resources_custom.exe");
+        checkDirs(img, "resources_custom.exe", 0x3000, 0x28, 0x3038, 0x10, 0x5000, 0xC);
+        checkEq(l.resourceDirRva, 0x4000, "resources_custom.exe: resource directory RVA");
+        checkEq(l.resourceDirSize, 0x853, "resources_custom.exe: resource directory size");
+        checkEq(l.imports.size(), 1, "resources_custom.exe: import count");
+        checkImportSlot(l, 0, "KERNEL32.dll", "ExitProcess", 0x3038, 0x3048,
+                        "resources_custom.exe");
+        check(l.checksum != 0, "resources_custom.exe: CheckSum computed");
+        checkEq(rdU32(b, kOpt + 64), l.checksum, "resources_custom.exe: CheckSum field");
+        checkEq(pe64::computePeChecksum(b), l.checksum,
+                "resources_custom.exe: computePeChecksum matches");
+        const auto stub = pe64::makeImportStub(0x1000, 0x3038);
+        check(bytesAt(b, 0x400, std::vector<uint8_t>(stub.begin(), stub.end())),
+              "resources_custom.exe: ExitProcess stub");
+        check(bytesAt(b, 0x406, hexBytes("90 90 b8 2a 00 00 00 c3")),
+              "resources_custom.exe: code after stub");
+        check(allZero(b, 0x400 + 14, 0x200 - 14), "resources_custom.exe: .text padding");
+        checkEq(rdU64(b, 0x600), 0x140001000ULL,
+                "resources_custom.exe: .data preferred VA pointer");
+        check(allZero(b, 0x608, 0x200 - 8), "resources_custom.exe: .data padding");
+        check(bytesAt(b, 0x1400, hexBytes("00 20 00 00 0c 00 00 00 00 a0")),
+              "resources_custom.exe: .reloc block bytes");
+        check(allZero(b, 0x1400 + 0xC, 0x200 - 0xC), "resources_custom.exe: .reloc padding");
+        // VS_FIXEDFILEINFO 2.3.4.5 at .rsrc+0xC8.
+        checkEq(rdU32(b, 0xA00 + 0xC8 + 8), 0x00020003u, "resources_custom.exe: FileVersionMS");
+        checkEq(rdU32(b, 0xA00 + 0xC8 + 12), 0x00040005u, "resources_custom.exe: FileVersionLS");
+        checkEq(rdU32(b, 0xA00 + 0xC8 + 16), 0x00020003u, "resources_custom.exe: ProductVersionMS");
+        checkEq(rdU32(b, 0xA00 + 0xC8 + 20), 0x00040005u, "resources_custom.exe: ProductVersionLS");
+        // FileVersion / ProductVersion UTF-16 strings "2.3.4.5" (with NUL).
+        const auto utf16 = [](std::string_view s) {
+            std::vector<uint8_t> out;
+            for (char c : s) {
+                out.push_back(static_cast<uint8_t>(c));
+                out.push_back(0);
+            }
+            out.push_back(0);
+            out.push_back(0);
+            return out;
+        };
+        const std::vector<uint8_t> verStr = utf16("2.3.4.5");
+        check(std::search(b.begin() + 0xA00, b.begin() + 0xA00 + 0x853, verStr.begin(),
+                          verStr.end()) != b.begin() + 0xA00 + 0x853,
+              "resources_custom.exe: FileVersion string 2.3.4.5 present");
+        const std::vector<uint8_t> manVer = ascii("version=\"2.3.4.5\"");
+        check(std::search(b.begin() + 0xA00, b.begin() + 0xA00 + 0x853, manVer.begin(),
+                          manVer.end()) != b.begin() + 0xA00 + 0x853,
+              "resources_custom.exe: manifest assemblyIdentity version 2.3.4.5");
+    }
+    // ---- no_resources.exe -------------------------------------------------
+    {
+        const pe64::Image& img = fixture(fixtures, "no_resources.exe");
+        const pe64::Layout& l = img.layout;
+        const std::vector<uint8_t>& b = img.bytes;
+        checkLayoutSummary(img, "no_resources.exe", 1, 0x200, 0x400, 0x2000, 0x1000, 0x1000,
+                           0x200, 0, 0, 0x0023, 0x0100);
+        checkSection(l, 0, ".text", pe64::kTextCharacteristics, 0x1000, 11, 0x200, 0x200,
+                     "no_resources.exe");
+        checkDirs(img, "no_resources.exe", 0, 0, 0, 0, 0, 0);
+        checkEq(l.resourceDirRva, 0, "no_resources.exe: resource directory RVA is zero");
+        checkEq(l.resourceDirSize, 0, "no_resources.exe: resource directory size is zero");
+        checkEq(l.checksum, 0, "no_resources.exe: layout checksum zero when disabled");
+        checkEq(rdU32(b, kOpt + 64), 0, "no_resources.exe: CheckSum field zero when disabled");
+        checkEq(pe64::computePeChecksum(b), rawPeChecksum(b),
+                "no_resources.exe: computePeChecksum agrees with independent sum");
+        check(pe64::computePeChecksum(b) != 0,
+              "no_resources.exe: checksum disabled, not an invalid image");
+        check(bytesAt(b, 0x200, hexBytes("48 83 ec 28 31 c0 48 83 c4 28 c3")),
+              "no_resources.exe: .text bytes");
+    }
+    // ---- resources_no_checksum.exe ----------------------------------------
+    {
+        const pe64::Image& img = fixture(fixtures, "resources_no_checksum.exe");
+        const pe64::Layout& l = img.layout;
+        const std::vector<uint8_t>& b = img.bytes;
+        checkLayoutSummary(img, "resources_no_checksum.exe", 2, 0x200, 0xE00, 0x3000, 0x1000,
+                           0x1000, 0x200, 0xA00, 0, 0x0023, 0x0100);
+        checkSection(l, 0, ".text", pe64::kTextCharacteristics, 0x1000, 11, 0x200, 0x200,
+                     "resources_no_checksum.exe");
+        checkSection(l, 1, ".rsrc", pe64::kRsrcCharacteristics, 0x2000, 0x853, 0xA00, 0x400,
+                     "resources_no_checksum.exe");
+        checkDirs(img, "resources_no_checksum.exe", 0, 0, 0, 0, 0, 0);
+        checkEq(l.resourceDirRva, 0x2000,
+                "resources_no_checksum.exe: resource directory RVA");
+        checkEq(l.resourceDirSize, 0x853, "resources_no_checksum.exe: resource directory size");
+        checkEq(l.checksum, 0, "resources_no_checksum.exe: layout checksum zero");
+        checkEq(rdU32(b, kOpt + 64), 0, "resources_no_checksum.exe: CheckSum field zero");
+        checkEq(pe64::computePeChecksum(b), rawPeChecksum(b),
+                "resources_no_checksum.exe: computePeChecksum agrees with independent sum");
+        // Same generated .rsrc bytes as default_resources.exe (same options).
+        const pe64::Image& full = fixture(fixtures, "default_resources.exe");
+        check(std::equal(b.begin() + 0x400, b.begin() + 0x400 + 0x853, full.bytes.begin() + 0x400),
+              "resources_no_checksum.exe: .rsrc identical to default_resources.exe");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata helpers: CheckSum, default .rsrc, option defaults / interactions
+// ---------------------------------------------------------------------------
+
+void testMetadata() {
+    // --- Option defaults ---
+    const pe64::Options def;
+    check(def.computeChecksum, "metadata: computeChecksum defaults true");
+    check(def.addDefaultResources, "metadata: addDefaultResources defaults true");
+    checkEq(def.versionMajor, 1, "metadata: default versionMajor");
+    checkEq(def.versionMinor, 0, "metadata: default versionMinor");
+    checkEq(def.versionPatch, 0, "metadata: default versionPatch");
+    checkEq(def.versionBuild, 0, "metadata: default versionBuild");
+
+    // --- computePeChecksum ---
+    // Synthetic odd-length PE32+ header: only e_lfanew (0x40), the PE
+    // signature (0x4550), the optional magic (0x20B), a non-zero CheckSum
+    // field (ignored) and one trailing odd byte (0x12) contribute; plus the
+    // file length 0x9D.
+    auto makeTinyPe = [](uint16_t magic) {
+        std::vector<uint8_t> b(0x9D, 0);
+        putU32(b, 0x3C, 0x40);
+        putU32(b, 0x40, 0x00004550u);
+        putU16(b, 0x40 + 4 + 20, magic);
+        putU32(b, 0x40 + 4 + 20 + 64, 0xFFFFFFFFu);  // ignored CheckSum field
+        b[0x9C] = 0x12;  // final odd byte
+        return b;
+    };
+    {
+        const std::vector<uint8_t> tiny = makeTinyPe(0x20B);
+        const uint64_t expected = 0x40 + 0x4550 + 0x020B + 0x12 + 0x9D;  // 0x484A
+        checkEq(pe64::computePeChecksum(tiny), expected,
+                "checksum: odd-length PE32+ synthetic sum");
+        const std::vector<uint8_t> before = tiny;
+        (void)pe64::computePeChecksum(tiny);
+        check(tiny == before, "checksum: computePeChecksum does not modify input");
+        std::vector<uint8_t> zeroField = tiny;
+        putU32(zeroField, 0x40 + 4 + 20 + 64, 0);
+        checkEq(pe64::computePeChecksum(zeroField), pe64::computePeChecksum(tiny),
+                "checksum: stored CheckSum value is ignored");
+        checkEq(pe64::computePeChecksum(makeTinyPe(0x10B)), expected - 0x100,
+                "checksum: PE32 optional header magic is accepted");
+    }
+    {
+        // Even-length image with carry folding: two 0xFFFF words and a 1.
+        std::vector<uint8_t> b(0x9C, 0);
+        putU32(b, 0x3C, 0x40);
+        putU32(b, 0x40, 0x00004550u);
+        putU16(b, 0x40 + 4 + 20, 0x20B);
+        putU16(b, 0x00, 0xFFFF);
+        putU16(b, 0x02, 0xFFFF);
+        // Make every other byte zero including the CheckSum field.
+        // Contributions with a carry fold after each 16-bit word:
+        // 0xFFFF, +0xFFFF -> 0xFFFF, +0x40 -> 0x40, +0x4550 -> 0x4590,
+        // +0x20B -> 0x479B; plus the 0x9C-byte file length -> 0x4837.
+        checkEq(pe64::computePeChecksum(b), 0x4837u,
+                "checksum: carry folding and file length");
+    }
+    checkInvalid([] { (void)pe64::computePeChecksum({}); }, "checksum: empty image",
+                 "too small");
+    checkInvalid([] { (void)pe64::computePeChecksum(std::vector<uint8_t>(0x40, 0)); },
+                 "checksum: 64-byte image", "too small");
+    checkInvalid([] {
+        std::vector<uint8_t> b(0x9C, 0);
+        putU32(b, 0x3C, 0x10);
+        // e_lfanew=0x10, "PE\0\0" absent.
+        (void)pe64::computePeChecksum(b);
+    }, "checksum: bad PE signature", "bad PE signature");
+    checkInvalid([&] {
+        auto b = makeTinyPe(0x20B);
+        putU16(b, 0x40 + 4 + 20, 0x1234);
+        (void)pe64::computePeChecksum(b);
+    }, "checksum: unsupported optional magic", "unsupported optional header magic");
+    checkInvalid([&] {
+        auto b = makeTinyPe(0x20B);
+        putU32(b, 0x3C, 0x1000);
+        (void)pe64::computePeChecksum(b);
+    }, "checksum: e_lfanew beyond the file", "too small");
+
+    // --- buildDefaultResourceSection ---
+    {
+        const std::vector<uint8_t> r1 = pe64::buildDefaultResourceSection(0x2000, pe64::Options{});
+        const std::vector<uint8_t> r2 = pe64::buildDefaultResourceSection(0x2000, pe64::Options{});
+        check(r1 == r2, "resources: buildDefaultResourceSection is deterministic");
+        checkEq(r1.size(), 0x853, "resources: default section size");
+        // Directory tree: root -> 2 type dirs -> 2 id dirs -> 2 data entries.
+        checkEq(rdU16(r1, 0 + 14), 2, "resources: root has two id entries");
+        checkEq(rdU32(r1, 16 + 0), pe64::kRsrcTypeVersion, "resources: root entry 0 type");
+        checkEq(rdU32(r1, 16 + 4), 0x80000020u, "resources: root entry 0 subdir offset");
+        checkEq(rdU32(r1, 16 + 8), pe64::kRsrcTypeManifest, "resources: root entry 1 type");
+        checkEq(rdU32(r1, 16 + 12), 0x80000038u, "resources: root entry 1 subdir offset");
+        // Type dir 0 (RT_VERSION): id 1 -> id dir at 0x50.
+        checkEq(rdU16(r1, 0x20 + 14), 1, "resources: RT_VERSION has one id entry");
+        checkEq(rdU32(r1, 0x20 + 16), pe64::kRsrcVersionId, "resources: RT_VERSION id");
+        checkEq(rdU32(r1, 0x20 + 20), 0x80000050u, "resources: RT_VERSION id subdir");
+        // Type dir 1 (RT_MANIFEST): id 1 -> id dir at 0x68.
+        checkEq(rdU16(r1, 0x38 + 14), 1, "resources: RT_MANIFEST has one id entry");
+        checkEq(rdU32(r1, 0x38 + 16), pe64::kRsrcManifestId, "resources: RT_MANIFEST id");
+        checkEq(rdU32(r1, 0x38 + 20), 0x80000068u, "resources: RT_MANIFEST id subdir");
+        // Id dirs: language 0x0409 -> data entries at 0x80 / 0x90.
+        checkEq(rdU32(r1, 0x50 + 16), pe64::kRsrcLanguageEnUs, "resources: version language");
+        checkEq(rdU32(r1, 0x50 + 20), 0x80u, "resources: version data entry offset");
+        checkEq(rdU32(r1, 0x68 + 16), pe64::kRsrcLanguageEnUs, "resources: manifest language");
+        checkEq(rdU32(r1, 0x68 + 20), 0x90u, "resources: manifest data entry offset");
+        // Data entries.
+        checkEq(rdU32(r1, 0x80 + 0), 0x20A0u, "resources: version data RVA");
+        checkEq(rdU32(r1, 0x80 + 4), 628u, "resources: version data size");
+        checkEq(rdU32(r1, 0x80 + 8), pe64::kRsrcCodePageUnicode, "resources: version code page");
+        checkEq(rdU32(r1, 0x80 + 12), 0, "resources: version reserved");
+        checkEq(rdU32(r1, 0x90 + 0), 0x2314u, "resources: manifest data RVA");
+        checkEq(rdU32(r1, 0x90 + 4), 1343u, "resources: manifest data size");
+        checkEq(rdU32(r1, 0x90 + 8), pe64::kRsrcCodePageUtf8, "resources: manifest code page");
+        checkEq(rdU32(r1, 0x90 + 12), 0, "resources: manifest reserved");
+        checkEq(0xA0u + 628u, 0x314u, "resources: version data ends at 4-byte boundary");
+        checkEq(0x314u + 1343u, 0x853u, "resources: section ends after manifest data");
+        // UTF-16 keys at the start of each data blob.
+        auto utf16le = [](std::string_view s) {
+            std::vector<uint8_t> out;
+            for (char c : s) {
+                out.push_back(static_cast<uint8_t>(c));
+                out.push_back(0);
+            }
+            return out;
+        };
+        const std::vector<uint8_t> key = utf16le("VS_VERSION_INFO");
+        check(std::equal(key.begin(), key.end(), r1.begin() + 0xA0 + 6),
+              "resources: VS_VERSION_INFO key UTF-16");
+        const std::vector<uint8_t> mkey = ascii("<?xml version=\"1.0\" encoding=\"UTF-8\"");
+        check(std::equal(mkey.begin(), mkey.end(), r1.begin() + 0x314),
+              "resources: manifest starts with UTF-8 XML prolog");
+
+        // Moving sectionRva relocates only the two data entry RVAs.
+        const std::vector<uint8_t> shifted =
+            pe64::buildDefaultResourceSection(0x3000, pe64::Options{});
+        check(shifted.size() == r1.size(), "resources: RVA does not change section size");
+        checkEq(rdU32(shifted, 0x80), 0x30A0u, "resources: shifted version data RVA");
+        checkEq(rdU32(shifted, 0x90), 0x3314u, "resources: shifted manifest data RVA");
+        std::vector<uint8_t> expectShifted = r1;
+        putU32(expectShifted, 0x80, 0x30A0u);
+        putU32(expectShifted, 0x90, 0x3314u);
+        check(expectShifted == shifted,
+              "resources: only data entry RVAs depend on sectionRva");
+
+        // Non-default versions flow into VS_FIXEDFILEINFO, strings and manifest.
+        pe64::Options v;
+        v.versionMajor = 10;
+        v.versionMinor = 20;
+        v.versionPatch = 300;
+        v.versionBuild = 4000;
+        const std::vector<uint8_t> rv = pe64::buildDefaultResourceSection(0x2000, v);
+        check(rv.size() > r1.size(), "resources: longer version string grows .rsrc");
+        checkEq(rdU32(rv, 0x80 + 4), 0x294u, "resources: custom version data size");
+        checkEq(rdU32(rv, 0x80 + 0), 0x20A0u, "resources: custom version data RVA");
+        checkEq(rdU32(rv, 0xC8 + 8), (10u << 16) | 20u, "resources: custom FileVersionMS");
+        checkEq(rdU32(rv, 0xC8 + 12), (300u << 16) | 4000u, "resources: custom FileVersionLS");
+        const std::vector<uint8_t> vstr = utf16le("10.20.300.4000");
+        check(std::search(rv.begin(), rv.end(), vstr.begin(), vstr.end()) != rv.end(),
+              "resources: custom version UTF-16 string present");
+        const std::vector<uint8_t> mstr = ascii("version=\"10.20.300.4000\"");
+        check(std::search(rv.begin(), rv.end(), mstr.begin(), mstr.end()) != rv.end(),
+              "resources: custom manifest version present");
+        checkEq(rdU32(rv, 0x90 + 0), 0x20A0u + 0x294u, "resources: custom manifest data RVA");
+        checkEq(rdU32(rv, 0x90 + 4), rv.size() - (0xA0u + 0x294u),
+                "resources: custom manifest fills the section tail");
+
+        // Version fields are fixed for fixed options (determinism).
+        pe64::Options same;
+        same.versionMajor = 10;
+        same.versionMinor = 20;
+        same.versionPatch = 300;
+        same.versionBuild = 4000;
+        check(rv == pe64::buildDefaultResourceSection(0x2000, same),
+              "resources: identical custom options give identical bytes");
+
+        checkInvalid([] {
+            pe64::Options o;
+            (void)pe64::buildDefaultResourceSection(0xFFFFFF00u, o);
+        }, "resources: section RVA overflow", "overflow");
+    }
+
+    // --- Builder integration ---
+    {
+        // A plan() before build() has no CheckSum value yet but already knows
+        // the generated .rsrc layout.
+        pe64::Builder b;
+        auto text = b.addSection(".text", pe64::kTextCharacteristics, hexBytes("31 c0 c3"));
+        b.setEntry(text, 0);
+        const pe64::Layout planned = b.plan();
+        checkEq(planned.sections.size(), 2, "builder: default plan includes .rsrc");
+        checkStr(planned.sections[1].name, ".rsrc", "builder: generated .rsrc is appended");
+        checkEq(planned.sections[1].rva, 0x2000, "builder: generated .rsrc RVA");
+        checkEq(planned.sections[1].characteristics, pe64::kRsrcCharacteristics,
+                "builder: .rsrc characteristics");
+        checkEq(planned.resourceDirRva, 0x2000, "builder: planned resource dir RVA");
+        checkEq(planned.resourceDirSize, 0x853, "builder: planned resource dir size");
+        checkEq(planned.checksum, 0, "builder: plan() checksum is zero before build");
+        const pe64::Image img = b.build();
+        checkEq(img.layout.resourceDirRva, 0x2000, "builder: built resource dir RVA");
+        checkEq(img.layout.resourceDirSize, 0x853, "builder: built resource dir size");
+        check(img.layout.checksum != 0, "builder: built checksum is set");
+        checkEq(rdU32(img.bytes, kOpt + 64), img.layout.checksum,
+                "builder: built CheckSum field matches layout");
+        checkEq(pe64::computePeChecksum(img.bytes), img.layout.checksum,
+                "builder: built CheckSum recomputes");
+        const pe64::Layout rebuilt = b.plan();
+        checkEq(rebuilt.checksum, 0, "builder: plan() after build() still has checksum zero");
+        check(b.build().bytes == img.bytes, "builder: repeated build() with metadata is deterministic");
+
+        // The generated .rsrc name is reserved while default resources are on.
+        checkInvalid([] {
+            pe64::Builder b2;
+            b2.addSection(".rsrc", pe64::kRsrcCharacteristics, {0});
+        }, "builder: .rsrc reserved with default resources", "reserved");
+    }
+    {
+        // With addDefaultResources=false a caller may supply its own .rsrc
+        // section and no automatic resource directory is emitted.
+        pe64::Options opts;
+        opts.addDefaultResources = false;
+        pe64::Builder b(opts);
+        auto text = b.addSection(".text", pe64::kTextCharacteristics, hexBytes("31 c0 c3"));
+        auto rsrc = b.addSection(".rsrc", pe64::kRsrcCharacteristics, hexBytes("de ad be ef"));
+        b.setEntry(text, 0);
+        const pe64::Layout l = b.plan();
+        checkEq(l.sections.size(), 2, "builder: custom .rsrc allowed when disabled");
+        checkStr(l.sections[1].name, ".rsrc", "builder: caller .rsrc section name");
+        checkEq(l.sections[1].virtualSize, 4, "builder: caller .rsrc virtual size");
+        checkEq(l.sections[1].rva, 0x2000, "builder: caller .rsrc RVA");
+        checkEq(l.resourceDirRva, 0, "builder: no resource directory when disabled");
+        checkEq(l.resourceDirSize, 0, "builder: no resource directory size when disabled");
+        checkEq(l.checksum, 0, "builder: plan checksum zero");
+        const pe64::Image img = b.build();
+        checkEq(rdU32(img.bytes, kDirs + 2 * 8), 0, "builder: DataDirectory[2] zero when disabled");
+        checkEq(rdU32(img.bytes, kDirs + 2 * 8 + 4), 0,
+                "builder: DataDirectory[2] size zero when disabled");
+        check(bytesAt(img.bytes, 0x400, hexBytes("de ad be ef")),
+              "builder: caller .rsrc bytes preserved");
+        checkEq(rdU32(img.bytes, kOpt + 64), img.layout.checksum,
+                "builder: caller .rsrc covered by CheckSum");
+        check(img.layout.checksum != 0, "builder: CheckSum still computed");
+        (void)rsrc;
+    }
+    {
+        // computeChecksum=false leaves the field zero and does not alter any
+        // other byte relative to the computed image.
+        pe64::Options off;
+        off.computeChecksum = false;
+        pe64::Builder b(off);
+        auto text = b.addSection(".text", pe64::kTextCharacteristics, hexBytes("31 c0 c3"));
+        b.setEntry(text, 0);
+        const pe64::Image imgOff = b.build();
+        checkEq(imgOff.layout.checksum, 0, "builder: disabled checksum layout value");
+        checkEq(rdU32(imgOff.bytes, kOpt + 64), 0, "builder: disabled checksum field");
+        pe64::Builder bOn;
+        auto textOn = bOn.addSection(".text", pe64::kTextCharacteristics, hexBytes("31 c0 c3"));
+        bOn.setEntry(textOn, 0);
+        const pe64::Image imgOn = bOn.build();
+        std::vector<uint8_t> zeroed = imgOn.bytes;
+        putU32(zeroed, kOpt + 64, 0);
+        check(zeroed == imgOff.bytes,
+              "builder: checksum-off output equals checksum-on output with the field zeroed");
+        checkEq(pe64::computePeChecksum(imgOn.bytes), imgOn.layout.checksum,
+                "builder: enabled checksum equals computePeChecksum");
+
+        // Options with version fields change the resource section (and thus
+        // the checksum), but not the layout sizes for fixed-width components.
+        pe64::Options v2;
+        v2.versionMajor = 2;
+        v2.versionMinor = 3;
+        v2.versionPatch = 4;
+        v2.versionBuild = 5;
+        pe64::Builder bv(v2);
+        auto tv = bv.addSection(".text", pe64::kTextCharacteristics, hexBytes("31 c0 c3"));
+        bv.setEntry(tv, 0);
+        const pe64::Image imgV = bv.build();
+        check(imgV.bytes != imgOn.bytes, "builder: version options alter the image");
+        checkEq(imgV.layout.sections.size(), 2, "builder: version options keep section count");
+        checkEq(imgV.layout.resourceDirSize, 0x853, "builder: same-width version size");
+        check(imgV.layout.checksum != imgOn.layout.checksum,
+              "builder: version options alter the checksum");
+    }
+    {
+        // Generated .rsrc is placed between .idata and .reloc, after
+        // caller sections, and is read-only initialized data.
+        pe64::Options opts;
+        pe64::Builder b(opts);
+        auto text = b.addSection(".text", pe64::kTextCharacteristics, hexBytes("31 c0 c3"));
+        auto data = b.addSection(".data", pe64::kDataCharacteristics, std::vector<uint8_t>(8, 0));
+        b.addImports("KERNEL32.dll", {"ExitProcess"});
+        b.setEntry(text, 0);
+        pe64::Layout l = b.plan();
+        checkEq(l.sections.size(), 4, "builder: caller + .idata + .rsrc");
+        checkStr(l.sections[2].name, ".idata", "builder: .idata before .rsrc");
+        checkStr(l.sections[3].name, ".rsrc", "builder: .rsrc after .idata");
+        const uint32_t rsrcRva = l.sectionRva(".rsrc");
+        checkEq(rsrcRva, 0x4000, "builder: .rsrc follows .idata");
+        checkEq(l.resourceDirRva, rsrcRva, "builder: resource dir points at .rsrc");
+        patchU64(b.sectionData(data), 0, l.preferredVa(l.sectionRva(".text")));
+        b.addReloc(data, 0);
+        l = b.plan();
+        checkEq(l.sections.size(), 5, "builder: .reloc appended after .rsrc");
+        checkStr(l.sections[3].name, ".rsrc", "builder: .rsrc before .reloc");
+        checkStr(l.sections[4].name, ".reloc", "builder: .reloc last");
+        checkEq(l.sectionRva(".rsrc"), rsrcRva, "builder: .rsrc RVA stable across addReloc");
+        checkEq(l.resourceDirRva, rsrcRva, "builder: resource dir RVA stable");
     }
 }
 
@@ -1424,13 +2019,14 @@ int main(int argc, char** argv) {
             check(fixtures[i].image.bytes == again[i].image.bytes,
                   "determinism: " + fixtures[i].name + " is byte-identical across builds");
         }
-        checkEq(fixtures.size(), 6, "fixtures: six PE images built");
+        checkEq(fixtures.size(), 10, "fixtures: ten PE images built");
 
         testRelocBuilder();
         testRipRelative();
         testImportStub();
         testPlanStability();
         testImportNormalization();
+        testMetadata();
         testFixtures(fixtures);
 
         // Common header/section-table checks for every fixture, plus the DOS stub.

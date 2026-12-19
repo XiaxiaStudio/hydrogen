@@ -160,3 +160,13 @@
   或 `python3 tests/windows/run_windows_tests.py --host win --remote-dir F:/H/hydrogen-remote`；也可设 `HYDROGEN_REMOTE_DIR=F:/H/hydrogen-remote`。
 - 在 `F:/H/hydrogen-remote` 下重跑 `tests/windows/` 全部夹具：通过，360 ESG 日志无新 HIPS 事件（此前从 `%TEMP%` 运行时反复出现）。每次运行使用独立 run-id 子目录并在成功后清理。
 - 该目录属于用户机器本机配置，不写入代码默认值；其他主机使用 `--remote-dir`/`HYDROGEN_REMOTE_DIR` 选择受信任目录。
+
+## 9. PE 元数据 / AV 启发式加固（CheckSum + `.rsrc`，2026-12-19 更新）
+
+在 §7.4 的 360 HIPS 事件之后，`pe64` 写出器默认补充正常应用元数据以降低启发式误报（**不关闭、不绕过安全软件**；真实 Windows 测试继续使用 §8 的 `F:/H/hydrogen-remote` 信任目录）：
+
+- `OptionalHeader.CheckSum`：`build()` 计算标准 PE 校验和（`Options::computeChecksum=true`，默认）。
+- `.rsrc`（`Options::addDefaultResources=true`，默认，位于 `.idata` 与 `.reloc` 之间，`DataDirectory[2]`）：`RT_VERSION` id 1 的 `VS_VERSION_INFO`（FileDescription "Hydrogen program"、ProductName "Hydrogen"、CompanyName "Hydrogen Project"、OriginalFilename "program.exe"、FileVersion/ProductVersion 默认 `1.0.0.0`，`Options::versionMajor/Minor/Patch/Build` 可配）与 `RT_MANIFEST` id 1 的 UTF-8 `asInvoker` 应用清单（supportedOS Windows 7/8/8.1/10/11、`dpiAware`、`longPathAware`，`uiAccess=false`）。
+- 低层测试/诊断可用 `addDefaultResources=false` / `computeChecksum=false` 关闭；`x64::Asm::buildPe64` 使用默认 `pe64::Options`，合并 `feat/pe64-metadata` 后 H Windows 映像自动带 `.rsrc` 与 CheckSum。**注意**：新增 `.rsrc` 会改变 H Windows 可执行文件的节列表/`SizeOfHeaders`/`SizeOfInitializedData`（例如无重定位的 hello 由 `.text/.data/.idata` 变为 `.text/.data/.idata/.rsrc`，`SizeOfHeaders` 0x200→0x400，`SizeOfInitializedData` 增加 `.rsrc` 的原始大小 0xA00），`tests/tools/x64_pe_test.cpp` 与 `tests/windows/run_windows_tests.py` 中的相关结构断言需同步更新（由 lead 应用；`feat/pe64-metadata` 分支未改 `x64*`/`tests/windows`）。
+- 验证状态：Linux 本地结构验证通过（`make test-pe64`：C++ 1082 项、Python 3802 项、10 个夹具/黄金哈希；`file` 识别 10/10）；带元数据的 H Windows 映像已在本地由独立 Python 解析器检查节/校验和/资源/导入（见 PE64_DESIGN.md §3.4、§5）；真实 Windows 主机上的复测（含 `F:\H` 白名单）待 lead 合并后统一执行。
+- 限制：元数据不能替代代码签名与信誉，新生成的未签名二进制仍可能触发提示；不要在未与用户确认时在真实 Windows 主机上运行新生成的 EXE。
