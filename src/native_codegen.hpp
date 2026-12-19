@@ -253,6 +253,8 @@ private:
     void evalIf(const ExprPtr& e);
     void evalBlock(const BlockPtr& b);
     void evalWhile(const StmtPtr& s);
+    void emitWhileGeneric(const StmtPtr& s);
+    bool tryEmitClosedFormWhile(const StmtPtr& s);
     void evalFor(const StmtPtr& s);
     void evalLoop(const StmtPtr& s);
     void evalLambda(const ExprPtr& e);

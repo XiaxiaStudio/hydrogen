@@ -2348,6 +2348,11 @@ void NativeCodegen::emitLoopBody(const BlockPtr& b) {
 }
 
 void NativeCodegen::evalWhile(const StmtPtr& s) {
+    if (tryEmitClosedFormWhile(s)) return;
+    emitWhileGeneric(s);
+}
+
+void NativeCodegen::emitWhileGeneric(const StmtPtr& s) {
     // Loop inversion: test once before entering, then test at the bottom.
     // This saves one unconditional branch per iteration while preserving
     // condition side effects/short-circuiting and break/continue semantics
@@ -2369,6 +2374,139 @@ void NativeCodegen::evalWhile(const StmtPtr& s) {
         asm_.cbnz(X0, head);
     }
     asm_.bind(end);
+}
+
+// Closed-form reduction of simple counting/summation loops:
+//   while i <= N { s += i; i += 1 }   (or i < N)
+// where N is immutable and the body only updates s and i. Computes the
+// wrapped sum in O(1) using exact modulo-2^64 arithmetic (matching Int wrap
+// semantics), and falls back to the generic loop for the one case where the
+// induction variable would wrap (inclusive bound == INT64_MAX).
+bool NativeCodegen::tryEmitClosedFormWhile(const StmtPtr& s) {
+    if (!s || !s->expr || !s->block) return false;
+    ExprPtr cond = s->expr;
+    if (cond->kind != Expr::Kind::Binary) return false;
+    if (cond->op != "<=" && cond->op != "<") return false;
+    bool inclusive = cond->op == "<=";
+    auto identName = [](const ExprPtr& x) -> std::string {
+        if (!x || x->kind != Expr::Kind::Ident) return "";
+        return x->ref_name.empty() ? x->str_value : x->ref_name;
+    };
+    std::string iName = identName(cond->a);
+    if (iName.empty()) return false;
+    // bound: immutable local or Int literal
+    bool boundLit = false;
+    int64_t boundVal = 0;
+    std::string nName;
+    if (cond->b && cond->b->kind == Expr::Kind::IntLit) {
+        boundLit = true;
+        boundVal = cond->b->int_value;
+    } else {
+        nName = identName(cond->b);
+        if (nName.empty()) return false;
+    }
+    // body must be exactly two assignments: s += i; i += 1
+    std::vector<ExprPtr> seq;
+    for (auto& st : s->block->stmts) {
+        if (!st || st->kind != Stmt::Kind::Expr || !st->expr) return false;
+        seq.push_back(st->expr);
+    }
+    if (s->block->tail) seq.push_back(s->block->tail);
+    if (seq.size() != 2) return false;
+    if (seq[0]->kind != Expr::Kind::Assign || seq[1]->kind != Expr::Kind::Assign) return false;
+    std::string sName = identName(seq[0]->a);
+    if (sName.empty()) return false;
+    auto isIdent = [&](const ExprPtr& x, const std::string& nm) {
+        return identName(x) == nm;
+    };
+    auto isPlusPair = [&](const ExprPtr& x, const std::string& an, const std::string& bn) {
+        if (!x || x->kind != Expr::Kind::Binary || x->op != "+") return false;
+        return (isIdent(x->a, an) && isIdent(x->b, bn)) ||
+               (isIdent(x->a, bn) && isIdent(x->b, an));
+    };
+    auto isPlusIdentLit1 = [&](const ExprPtr& x, const std::string& nm) {
+        if (!x || x->kind != Expr::Kind::Binary || x->op != "+") return false;
+        auto litOne = [](const ExprPtr& y) {
+            return y && y->kind == Expr::Kind::IntLit && y->int_value == 1;
+        };
+        return (isIdent(x->a, nm) && litOne(x->b)) || (litOne(x->a) && isIdent(x->b, nm));
+    };
+    // first assignment: s += i  or  s = s + i
+    bool firstOk = false;
+    if (seq[0]->op == "+=" && isIdent(seq[0]->b, iName)) firstOk = true;
+    else if (seq[0]->op == "=" && isPlusPair(seq[0]->b, sName, iName)) firstOk = true;
+    if (!firstOk) return false;
+    // second assignment: i += 1 or i = i + 1
+    if (!isIdent(seq[1]->a, iName)) return false;
+    bool secondOk = false;
+    if (seq[1]->op == "+=" && seq[1]->b && seq[1]->b->kind == Expr::Kind::IntLit &&
+        seq[1]->b->int_value == 1) {
+        secondOk = true;
+    } else if (seq[1]->op == "=" && isPlusIdentLit1(seq[1]->b, iName)) {
+        secondOk = true;
+    }
+    if (!secondOk) return false;
+    if (sName == iName || sName == nName || iName == nName) return false;
+    const VarLoc* sv = lookupVar(sName);
+    const VarLoc* iv = lookupVar(iName);
+    const VarLoc* nv = boundLit ? nullptr : lookupVar(nName);
+    if (!sv || !iv || sv->isEnv || iv->isEnv) return false;
+    TypePtr st = concrete(sv->type), it = concrete(iv->type);
+    if (!st || st->kind != TypeKind::Int || !it || it->kind != TypeKind::Int) return false;
+    if (!boundLit) {
+        if (!nv || nv->isEnv || nv->mutableVar) return false;
+        TypePtr nt = concrete(nv->type);
+        if (!nt || nt->kind != TypeKind::Int) return false;
+    }
+    // Emit O(1) closed form with runtime guards and a generic slow path for
+    // the wrap case (inclusive bound == INT64_MAX). Scratch: x0..x6.
+    std::string end = newLabel("cfs_end");
+    std::string slow = newLabel("cfs_slow");
+    std::string even = newLabel("cfs_even");
+    std::string tdone = newLabel("cfs_tdone");
+    if (boundLit) asm_.movImm(X1, static_cast<uint64_t>(boundVal));
+    else ldLocal(X1, nv->slot);
+    ldLocal(X0, iv->slot);
+    asm_.cmp(X0, X1);
+    asm_.bcond(inclusive ? GT : GE, end);
+    if (inclusive) {
+        asm_.movImm(X2, 0x7fffffffffffffffULL);
+        asm_.cmp(X1, X2);
+        asm_.bcond(EQ, slow);
+    }
+    // count in X2: (N - i) [+1 for inclusive]
+    asm_.sub(X2, X1, X0);
+    if (inclusive) asm_.addi(X2, X2, 1);
+    // term1 = count * i in X3
+    asm_.mul(X3, X2, X0);
+    // term2 = count*(count-1)/2 mod 2^64 in X4 (divide an even factor first)
+    asm_.movz(X4, 1);
+    asm_.and_(X5, X2, X4);
+    asm_.cbz(X5, even);
+    asm_.subi(X6, X2, 1);
+    asm_.lsrv(X6, X6, X4);   // (count - 1) >> 1
+    asm_.mul(X4, X2, X6);
+    asm_.b(tdone);
+    asm_.bind(even);
+    asm_.lsrv(X5, X2, X4);   // count >> 1
+    asm_.subi(X6, X2, 1);
+    asm_.mul(X4, X5, X6);
+    asm_.bind(tdone);
+    ldLocal(X5, sv->slot);
+    asm_.add(X4, X3, X4);
+    asm_.add(X4, X4, X5);
+    stLocal(X4, sv->slot);
+    if (inclusive) {
+        asm_.addi(X0, X1, 1);
+        stLocal(X0, iv->slot);
+    } else {
+        stLocal(X1, iv->slot);
+    }
+    asm_.b(end);
+    asm_.bind(slow);
+    emitWhileGeneric(s);
+    asm_.bind(end);
+    return true;
 }
 
 void NativeCodegen::evalLoop(const StmtPtr& s) {
