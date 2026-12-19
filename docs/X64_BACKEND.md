@@ -382,11 +382,11 @@
 ### 15.4 验证
 
 - `make -j4`（clean）：成功，`-Wall -Wextra` 无警告。
-- `python3 tests/x64/run_x64_tests.py`：**138 passed, 0 failed**（116 个正向/panic 夹具 + 5 个不支持负例 + 17 项 CLI/ELF 检查；阶段三 e Map 基线为 130）。新增 7 个正向夹具（`sys_builtins`、`runtime_io_edges`、`clock_epoch`、`json_builtins`、`json_shortest_float`、`json_types`、`json_parse_errors`），2 个原负例（`io`、`json_value`）转为正向，新增 1 个不支持负例（`tcp`）。
+- `python3 tests/x64/run_x64_tests.py`：**139 passed, 0 failed**（116 个正向/panic 夹具 + 5 个不支持负例 + 17 项 CLI/ELF 检查；阶段三 e Map 基线为 130）。新增 7 个正向夹具（`sys_builtins`、`runtime_io_edges`、`clock_epoch`、`json_builtins`、`json_shortest_float`、`json_types`、`json_parse_errors`），2 个原负例（`io`、`json_value`）转为正向，新增 1 个不支持负例（`tcp`）。
 - 全量语言用例审计（`python3 tests/x64_corpus_audit.py`，145 个 `.hy`）：**124 个编译成功且 124/124 与 golden stdout/exit/stderr 一致**；21 个为清晰 `x64 backend:` NativeUnsupported（exit 1）；**0 崩溃/超时**（阶段三 e Map 基线 118/27；本阶段解锁 `tests/run/io`、`json_builtins`、`sys_builtins` 与 `tests/native_probes/clock_epoch`、`json_shortest_float`、`runtime_io_edges` 共 6 例）。剩余 21 个为 Channel/线程/FFI/范围模式/结构体模式的清晰 NativeUnsupported。
 - ARM64/合并后回归：`python3 tests/run_tests.py` **364 passed, 0 failed**；`python3 tests/native_diff.py --write-report` **237/237**（报告仅时间戳/哈希/耗时变化，已恢复以免无意义 churn）；`python3 tests/stability_smoke.py` **44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过（`src/x64.*` 未改动）；`python3 tests/x64_large_frame_diff.py` **cases=20 failures=0**。
 - 真实 x86-64 验证（WSL2）：`remote_run.py --host win --target x86_64-linux --platform wsl --suite x64` **116 passed, 0 failed, 0 skipped**；`--suite corpus`（run + probes 共 130 个夹具）**109 passed, 0 failed, 21 skipped**（21 个为清晰的 `x64 backend:` NativeUnsupported 构建诊断，与本地 corpus 审计一致）。
-- ASan/UBSan：`bash tests/run_sanitizers.sh` 通过（sanitizer 编译器下前端扫描、native 后端构建扫描、native 程序管线扫描与 x64 全部夹具），x64 **138/138**，无 ASan/UBSan 报告。
+- ASan/UBSan：`bash tests/run_sanitizers.sh` 通过（sanitizer 编译器下前端扫描、native 后端构建扫描、native 程序管线扫描与 x64 全部夹具），x64 **139/139**，无 ASan/UBSan 报告。
 - 交叉验证局限同前：除 WSL2 真实 x86-64 验证外，其余 x64 运行验证均在 ARM64 主机 + `qemu-x86_64-static` 上完成；裸机 x86-64 主机仍不可用。
 
 ## 16. x86-64 Windows W0 实施状态：PE64 目标与 Win64 运行时边界（0.5.0-dev）

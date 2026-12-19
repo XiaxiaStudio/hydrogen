@@ -15,6 +15,18 @@
 - **应用与游戏开发纳入 1.0（用户确认）**：`docs/1.0_PLAN.md` 新增 §11 应用与游戏 profile——窗口/键鼠输入、2D 软件画布/精灵/位图字体、PNG/BMP/WAV 资源与 PNG 截图、音频基础、游戏循环、无头渲染测试、示例小游戏（贪吃蛇/俄罗斯方块/乒乓球）；`docs/CROSS_PLATFORM.md` 新增 §5.3 图形/窗口/输入/音频后端（Linux X11/ALSA via FFI、Windows User32/GDI32/WinMM、所有目标无头帧缓冲；SSH Session 0 只验无头渲染/逻辑，真实窗口/音频在交互桌面手动验证）与 Windows W5、测试矩阵/里程碑/风险更新；3D/引擎/着色器/物理/主机与移动游戏平台属 1.x
 
 
+### Added — 游戏/应用 profile（Linux/ARM64，纯 H 库 `stdlib/gfx/`）
+
+- 纯 H 库（无编译器改动）：`canvas.hy`（RGBA8888 `Canvas` value 操作 + `GfxCmd` 保留命令与光栅器 `gfx_render`/`gfx_render_hash`）、`color.hy`、`font.hy`+生成 `font_data.hy`（8x8 ASCII 32..126 + UTF-8 占位）、`image.hy`、`zlib.hy`（inflate stored/fixed/dynamic + CRC32/Adler32 + stored compressor）、`png.hy`（编码 RGBA/RGB stored；解码 ct 0/2/3/4/6 深度 8、非隔行、5 种过滤、多 IDAT、CRC/Adler 校验；大小/像素/内存上限与清晰错误）、`bmp.hy`（8 调色板/24/32 编解码、top-down/bottom-up）、`wav.hy`（PCM16 单/双声道、chunk 解析与边界）、`input.hy`（键/鼠标/滚轮/退出、帧脚本解析、边沿检测）、`headless.hy`（checkpoint/帧捕获/16 位哈希）、`bytes.hy`/`bytes_data.hy`/`assets.hy`/`gfx.hy`、`x11.hy` + `x11_min.h`（FFI：XOpenDisplay/XCreateSimpleWindow/XMapWindow/XNextEvent/XLookupString/WM_DELETE_WINDOW 等；无 DISPLAY 清晰错误；呈现以 Rect/Line/Point 回退）。
+- 示例：`examples/games/snake.hy`、`tetris.hy`、`pong.hy`（`--headless`/`--interactive`、`--frames/--checkpoints/--out/--script/--seed/--fps`，确定性帧哈希输出）；`game_common.hy`。
+- 测试：`tests/run/game_{canvas,codecs,input,headless}.hy` + golden（run_tests **410**）；`tests/games/run_game_tests.py` **28 项**（资源/编码交叉核对 PNG/BMP/WAV、示例脚本化像素哈希 golden、determinism、arg 错误、X11 编译与合成事件解码、x11 无 DISPLAY 错误；约 8s）；`tests/games/assets/` 28 个测试资源（Python 生成脚本 `make_assets.py` 入库）；X11 模块编译 `--include stdlib/gfx/x11_min.h --link X11` 通过。
+- 文档：`docs/GAME_DEV.md`（API 参考、颜色/画布/字体、格式与限制、输入脚本、无头/X11 构建运行、交互桌面检查清单、游戏循环示例、性能说明、1.x）。
+- 限制：bump allocator 不回收；无音频设备输出（ALSA/WinMM 为 L1/W5 待做）；XImage blit 需 C FFI >8 参数（当前回退；`XCreateImage/XPutImage` 暂不可调用）；PNG 仅 8 位非隔行/编码 stored；WAV 仅 PCM16；真实窗口/输入/音频未在桌面环境验证（本机无 DISPLAY）。
+- 附带发现并修复 ARM64 大立即数减法错误（见上述 Fixed 条）。
+
+### Fixed — x86-64 聚合实参过度克隆（O(n²) 内存）
+
+- x64 代码生成在函数/方法/闭包调用边界对每个聚合实参调用深克隆（ARM64 不克隆实参）；递归传递数组实参时按调用次数复制整数组，如 70,000 元素数组递归/join 发生 OOM（`game_codecs` 在 x64 语料被信号杀死）。现移除调用边界克隆：参数与 self 只读，值语义由 let/赋值/return/聚合字面量/闭包捕获/`?`/可变更新等所有权边界克隆保证；`game_codecs` 在 x64 语料通过（匹配 129/157），新增 `tests/x64/recursive_array_args.hy` 回归（30,000 元素数组递归 30,000 次，修正前 ~7GB/被杀）；x64 套件 **139/139**、语料 **157 = 129/28/0**。
 ### Added — x86-64 Linux 原生后端阶段三 e：IO/时间/进程/环境与 JSON
 
 - 运行时（`src/x64_runtime.*`）：`read_file`/`write_file`（openat/read/write/close，EISDIR→Ok("")、部分写/EINTR、错误文本与 ARM64 一致）、`env`、`read_line`（stdin，去 `\n` 留 `\r`，EOF/剩余、嵌入 NUL）、`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`（nanosleep/EINTR）、`exec`（pipe2+clone(SIGCHLD)+dup3+PATH 搜索+ENOEXEC `/bin/sh` 回退+wait4；退出码/信号/错误文本对齐）、`h_rt_realloc`、`h_rt_init_env`；`Json` 运行时（16 字节 `[tag,payload]` 不可变节点；构造器/解析（转义、`\uXXXX` 代理对、严格数字、深度>512、重复键 last-wins、精确 `JSON parse error at byte <pos>: ...`）/序列化/pretty/最短往返浮点/结构相等/访问器）。
@@ -35,7 +47,7 @@
 - `--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）生成 PE32+ 控制台 EXE：`src/x64_win.cpp` 的 `Asm::buildPe64()`、Win64 运行时边界（`h_rt_write`=GetStdHandle+WriteFile、`h_rt_exit`=ExitProcess、`h_rt_alloc`=VirtualAlloc bump、入口 `h_entry`），其余运行时复用现有 x64 运行时；`tests/windows/` 9 夹具 + golden；本地结构/CLI 测试 140 项（元数据加固后 158→174 项，含 `json` 夹具）。
 - 真实 Windows 11 主机 `win` 验证（2026-12-19，用户已将 `F:\H` 设为 360 信任区，测试目录 `F:/H/hydrogen-remote`；不关闭/绕过安全软件）：`tests/windows` 全部 142 项通过（hello/panic 101/assert/exit 7/eprintln/UTF-8/空/纯语言/196 KiB 大输出）；`tests/x64`（除 `args`）**106/106** 通过并与 Linux golden 逐字节一致；`remote_run.py` 自测 22 项（含 Windows 传输与 PE64 导入冒烟）。
 - PE 元数据加固（`src/pe64.*`）：确定性 PE CheckSum（16 位折叠和 + 文件长度，写入 `opt+64`）；默认生成 `.rsrc` 章节（RT_VERSION id 1：VS_VERSION_INFO 1.0.0.0 + 字符串；RT_MANIFEST id 1：asInvoker/uiAccess=false/supportedOS Win7–11/dpiAware/longPathAware 清单）；`Options::addDefaultResources`/`computeChecksum`/版本四元组可配置；资源目录树/校验和可独立解析验证。`make test-pe64` **1082 C++ / 3802 Python / 10 夹具**；`pe_checksum`/资源树/清单/toggle/确定性测试；PE 自测含 6→10 golden（旧夹具关闭资源以保持字节稳定）。
-- 合并后 Windows 目标：共享 `Json` 运行时可用（`tests/windows/json.hy`）；IO/时间/进程 builtin 明确拒绝（W1 待做）；`tests/tools/x64_pe_test.cpp` 60 项、`run_windows_tests.py` 本地 **174 passed**；真实 Windows 复验待主机开机（PE 加固与 JSON 夹具在真机上待验）。
+- 合并后 Windows 目标：共享 `Json` 运行时可用（`tests/windows/json.hy`）；IO/时间/进程 builtin 明确拒绝（W1 待做）；`tests/tools/x64_pe_test.cpp` 60 项、`run_windows_tests.py` 本地 **174 passed**（含 `json.hy` 夹具）；真实 Windows 复验待主机开机（PE 加固与 JSON 夹具在真机上待验）。
 
 ### Fixed — ARM64 快速路径大立即数减法
 
