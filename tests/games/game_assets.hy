@@ -1,9 +1,8 @@
 // Asset codec roundtrip test for the Hydrogen gfx library.
-// Usage: hydrogen run tests/games/game_assets.hy --include ... --link X11 -- <asset_dir> <out_dir>
-// (x11 flags not needed by this file; tests/games/run_game_tests.py invokes it
-// as a pure program without FFI flags.)
-// Prints deterministic lines used by tests/games/run_game_tests.py (golden:
-// tests/games/game_assets.out).  Only basenames and hashes are printed.
+// Usage: hydrogen run tests/games/game_assets.hy -- <asset_dir> <out_dir>
+// Pure H (no FFI flags needed).  Prints deterministic lines used by
+// tests/games/run_game_tests.py (golden: tests/games/golden/game_assets.out).
+// Only asset basenames and hashes are printed.
 import "../../stdlib/gfx/gfx.hy"
 
 fn t_decode_image(dir: String, name: String) -> Unit {
