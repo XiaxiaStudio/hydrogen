@@ -33,14 +33,14 @@
 
 - **LSP 增强**：`textDocument/completion`（局部/参数/顶层/内建/`.`/`::` 成员补全）、`textDocument/documentSymbol`、`textDocument/prepareRename` 与 `textDocument/rename`（当前支持函数内局部变量/参数的作用域感知重命名）；capabilities 更新；LSP 测试 13 项通过（新增 completion_local/completion_globals/document_symbol/prepare_rename/rename_local）
 - **版本与发布策略**：全部版本保持 `0.x` 预开发编号（当前主干 `0.5.0-dev`）；GitHub Release 全部标记为 pre-release（预发布）；0.1.0/0.2.0 仅保留版本记录页（源码快照未保留），0.3.0/0.4.0 提供源码包
-- **测试**：`python3 tests/run_tests.py` **316 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **196/196 passed**（run 72 + probes 48 + native 15 + compile_fail 57 + probe_compile_fail 4）；`python3 tests/x64/run_x64_tests.py` **75/75**；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
+- **测试**：`python3 tests/run_tests.py` **320 passed, 0 failed**；`python3 tests/native_diff.py --write-report` 冻结 golden 回归审计 **198/198 passed**（run 74 + probes 48 + native 15 + compile_fail 57 + probe_compile_fail 4）；`python3 tests/x64/run_x64_tests.py` **86/86**；sanitizer、fuzz 与运行时模块自测通过；基准刷新见 `benchmarks/RESULTS.md`
 
 ### Added — match guard 与 or-pattern（ARM64 原生后端）
 
 - 语法：`match` 分支支持 guard `pattern if expr => body`（表达式按 `parseExprAllowStruct`，类型须为 `Bool`/`Never`）与 or-pattern `p1 | p2 | ...`（分支顶层及枚举参数内嵌套，如 `Option::Some(0 | 1)`、`Pair::P(0 | 1, 2 | 3)`；暂不支持 or-pattern 内变量绑定，明确报错 `or-pattern bindings are not supported yet; ...`）
 - 语义：guard 仅在模式匹配后求值一次，`false` 继续下一分支（绑定不泄漏；or-pattern 先整体匹配再求 guard）；带 guard 分支不计入穷尽性；仅未守卫 catch-all 使后续分支不可达；or-pattern 展开参与穷尽性/不可达分析（修复 `patternsCover` 丢弃空行导致 `match Option { _ => ... }` 误报不穷尽的相邻问题）
 - 稳定性：模式矩阵复杂度预算 500,000，超限报 `match patterns are too complex to check exhaustiveness`；Parser 复用现有嵌套深度保护；guard 表达式、or-pattern 递归检查纳入既有深度/预算保护
-- 测试：`match_guards`、`match_or_patterns`、`match_guard_panic` 三个运行测试 + 6 个 compile_fail（guard 类型/仅 guard 不穷尽/部分覆盖/catch-all 后分支/ or-pattern 绑定限制）；`tests/fmt/messy` 覆盖格式化；`docs/SPEC.md` 更新语法与语义。计数：316 项端到端、196/196 golden 审计
+- 测试：`match_guards`、`match_or_patterns`、`match_guard_panic` 三个运行测试 + 6 个 compile_fail（guard 类型/仅 guard 不穷尽/部分覆盖/catch-all 后分支/ or-pattern 绑定限制）；`tests/fmt/messy` 覆盖格式化；`docs/SPEC.md` 更新语法与语义。计数：320 项端到端、198/198 golden 审计
 
 ### Added — x86-64 Linux 原生后端 MVP
 
@@ -48,7 +48,7 @@
 - CLI 新增 `--target auto|host|aarch64|arm64|aarch64-linux|x86_64|x86-64|x64|x86_64-linux`（build/run/test；默认按主机 `#if defined(__x86_64__)` 选择）；未知目标报错；`HYDROGEN_QEMU` 支持交叉 `run/test`；x64 `test` 模式明确报不支持
 - ABI/运行时：SysV 风格参数寄存器（RDI..R9 + XMM0-7）、16B 调用者栈槽传参、16B 栈对齐、callee-saved 保持；`h_rt_write`（部分写/EINTR）、`h_rt_exit`、`h_rt_panic`、`h_rt_alloc`（mmap bump、16B 块头、溢出/超限 OOM panic）、`h_rt_i64_to_str`（INT64_MIN）、字符串/数组核心辅助等
 - 语言覆盖（MVP）：Int/Float/Bool/String/Unit、let/var/赋值/复合赋值、算术/比较/逻辑短路、if/while/for range/loop/break/continue/return、函数/递归/>6 整数与 >8 浮点栈参数、print/println/format 字面量、str/int/float/abs/min/max/sqrt/floor/ceil/len/filled_array/assert/panic/exit、Array<Int|Float|Bool|String> 基础与 String len/is_empty/slice
-- 测试：`tests/x64/run_x64_tests.py` 阶段一为 56 项，阶段二扩展为 **75 passed, 0 failed**（44 正向/panic 夹具 + 16 unsupported 负例 + 15 CLI/ELF；`PATH/CXX=/nonexistent` 构建、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD、qemu 运行）；阶段一 56/56 及阶段二 73/73 夹具在 ASan/UBSan 编译器下无报告；11 个 `tests/native` 夹具以 x64 目标 + qemu 复跑一致；合并 guard/or-pattern 后 75/75
+- 测试：阶段一 56 项；阶段二扩展为 **75 passed, 0 failed**（44 正向/panic 夹具 + 16 unsupported 负例 + 15 CLI/ELF；`PATH/CXX=/nonexistent` 构建、ELF64 EM_X86_64/ET_EXEC/无 PT_INTERP/双 PT_LOAD、qemu 运行）；阶段一 56/56 及阶段二 73/73 在 ASan/UBSan 编译器下无报告；11 个 `tests/native` 夹具以 x64 目标 + qemu 复跑一致（阶段三 a 进一步扩展到 86 项，见下）
 - 限制：struct/enum/Option/Result/match、闭包/函数值、泛型/trait/常量、Map/Json、Float 格式化与高级数学、动态格式串、eprintln、IO/时间/进程/网络/线程/FFI、args()、数组 sort/比较/for 迭代等未支持（给出 `x64 backend: ...`）；仅 ARM64 主机交叉 + qemu 验证，未在真实 x86-64 主机实机运行
 
 ### Fixed — 正确性与运行时稳定性
@@ -64,8 +64,24 @@
 - **match**：Bool/Int（含负）/String 字面量、`_`、标识符绑定（可遮蔽，逃逸时深拷贝）、enum/嵌套负载模式；分支顺序与短路、表达式/块分支、聚合/Float 结果、`return/break/continue`；未匹配兜底 `panic: non-exhaustive match`；**guard**（`pat if expr`，匹配后求值一次，false 落入下一分支）与 **or-pattern**（`p1 | p2`，嵌套枚举参数，暂禁绑定）由 x64 生成器与 ARM64 语义对齐，含 `tests/x64/match_guards_or` 与 `match_guard_panic`
 - **值语义与相等**：按具体类型生成深克隆 `h_clone_T<n>` 与相等 `h_eq_T<n>`，覆盖嵌套 struct/enum/Array（Float 有序、String 字节）；数组 `==`/`!=` 支持（原 unsupported 负例转正）；`push` 支持可变字段/元素
 - **NaN `min/max` 修复**：`min(a,b)=a<b?a:b`、`max(a,b)=a>b?a:b`，与 ARM64 golden 一致（`tests/x64/float_nan_compare`）；新增 `cond_shortcircuit*` 与 `oom_filled` x64 回归
-- **验证**：`tests/x64/run_x64_tests.py` **75 passed, 0 failed**（44 正向/panic + 16 不支持负例 + 15 CLI/ELF）；135 个 `tests/run`+`tests/native`+`tests/native_probes` 用例跨目标：34 编译且 34/34 金标一致、101 个明确 `x64 backend:` 不支持、0 崩溃/超时；ARM64 回归 316/316、golden 196/196、stability 44/44；ASan/UBSan 通过（`tests/run_sanitizers.sh` 含 x64 75/75 无报告）
+- **验证**：`tests/x64/run_x64_tests.py` 阶段二为 **75 passed, 0 failed**（44 正向/panic + 16 不支持负例 + 15 CLI/ELF）；135 个 `tests/run`+`tests/native`+`tests/native_probes` 用例跨目标：34 编译且 34/34 金标一致、101 个明确 `x64 backend:` 不支持、0 崩溃/超时；ARM64 回归 316/316、golden 196/196、stability 44/44；ASan/UBSan 通过
 - **仍不支持**（明确 `x64 backend:`）：struct/enum 方法与静态方法、struct 函数字段、Option/Result 闭包方法（map/and_then/map_err）、闭包/函数值、泛型函数/trait/常量、Map/Json、Float/聚合格式化与高级数学、动态格式串、String 索引、`for` over 数组/字符串、嵌套数组、IO/时间/进程/网络/线程/FFI、`test` 模式、`args()`；真实 x86-64 主机未实机验证；克隆保守（非所有权优化），分配次数高于优化实现
+
+### Added — x86-64 Linux 原生后端阶段三 a（迭代、String 索引/核心方法、args、动态格式、eprintln）
+
+- **`for` over 数组/字符串**：数组表达式只求值一次，按 header 长度迭代并读取 8B 元素槽（Float 位模式/聚合指针）；String 循环快照长度、每轮分配 1 字节 String（UTF-8 字节）；支持空、break/continue、嵌套/遮蔽、String/Float/Struct/Enum/Option/Result/Array 元素；值语义保持
+- **String 索引与核心方法**：`s[i]` 字节索引返回 1 字节 String，越界 `panic: string index out of bounds`；`trim`/`contains`/`starts_with`/`ends_with`/`to_upper`/`to_lower` 与 ARM64 逐字节一致；`split`/`chars`/`replace`/`repeat`/`parse_int`/`parse_float` 仍明确不支持
+- **`args()`**：`_start` 捕获 `argc/argv`；`h_rt_build_args`/`h_rt_cstr_to_str` 返回 `Array<String>`；支持 `run --target=x86_64-linux -- alpha "beta gamma"` 参数转发（qemu/本机）
+- **动态格式串与 `eprintln`**：非字面量格式串求值并左到右求参，`h_rt_format_args` 实现 `{}`/`{{`/`}}` 及 4 条 panic（not enough/too many/unmatched `{`/unmatched `}`）；单参数 print/println/eprintln 直出、`format(fmt)` 返回 fmt；`eprintln` 写 fd 2；Float/聚合格式化仍清晰不支持
+- **验证**：`tests/x64/run_x64_tests.py` **86 passed, 0 failed**（55 正向/panic + 14 unsupported + 17 CLI/ELF；新增 11 个正向/panic 与 2 个 CLI 检查）；跨目标审计 `tests/x64_corpus_audit.py`：137 用例 **43 金标一致 / 94 明确 `x64 backend:` 不支持 / 0 崩溃超时**；ARM64 320/320、golden 198/198、stability 44/44；阶段二 32 组动态格式与 String 方法边界差分与 ARM64 一致（x64 仅交叉 qemu 验证，未在真实 x86-64 主机运行）
+
+### Fixed — ARM64 大帧长偏移 `ldLocal` 覆盖 X16（大函数算术/比较误编译）
+
+- **症状**：单个大函数（如把数组/字符串循环与多个聚合块合在一起，栈槽 >32/偏移 >256 字节）中 `grid += i * j`、`i * j`、比较等输出栈地址类垃圾（每次运行变化）；小函数或移除任一前置块后正常；x64 输出正确
+- **根因**：`NativeCodegen::ldLocal` 栈槽偏移 >256 时用 `X16` 计算地址并 `ldr reg,[X16]`；但当加载第二个操作数 `ldLocal(X17, ...)` 时覆盖了保存第一个操作数的 `X16`（`emitFastIntArith`/`emitFastIntCompare` 及条件分支路径）
+- **修复**：长偏移加载改为在目标寄存器自身计算地址（`subi reg, X29, off; ldr reg, [reg]`），不触及其他寄存器；保留短偏移 `ldur`
+- **回归**：新增 `tests/run/long_slot_ops`（显式覆盖 + - * / % & | ^ 与比较/条件/while）和 `tests/run/large_frame_repro`（原始混合大函数）；修复前必现错误，修复后与 x64 golden 逐字节一致；全量 320 tests/198 golden 通过
+- **验证/计数**：`run_tests.py` **320 passed, 0 failed**；冻结 golden 审计 **198/198**（run 74 + probe 48 + native 15 + compile_fail 57 + probe_compile_fail 4）；x64 专项 **86/86**；跨目标审计 **137 用例：43 金标一致 / 94 明确不支持 / 0 崩溃**；
 
 ### Stability — 编译器抗崩溃加固
 
@@ -75,7 +91,7 @@
 - **有界诊断**：`formatDiagnostic` 对超长错误消息（>400 字符）与超长源码行（>240 字符）做窗口化截断，避免超大字面量/标识符输出百万级字节；caret 仍指向原位置
 - **LSP/格式化器加固**：LSP `Content-Length` 严格数字校验、上限 64MiB，负数/超长/非法长度/坏 JSON/垃圾帧不再抛 `basic_string::_M_create` 异常或崩溃；`formatDiagnostic` 消息截断
 - **稳定性测试**：新增 `tests/stability_smoke.py`（44 组：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/深层合法 build/空输入等，检查超时、信号退出、stderr 大小与 ASan/UBSan 报告）与 `tests/compile_fail/expr_depth_too_deep`；`make fuzz` 270 次编译器运行 0 失败
-- 相关测试与审计计数：`run_tests.py` **316 passed, 0 failed**；冻结 golden 审计 **196/196**（compile_fail 57）；`tests/x64/run_x64_tests.py` **75/75**
+- 相关测试与审计计数：`run_tests.py` **320 passed, 0 failed**；冻结 golden 审计 **198/198**（compile_fail 57）；`tests/x64/run_x64_tests.py` **86/86**
 
 ### Removed — C++ 后端彻底移除
 
@@ -83,12 +99,12 @@
 - 原生后端成为默认且唯一后端；`--backend=cpp`、`--backend=auto`、`--emit-cpp` 明确拒绝并给出“C++ backend removed”诊断；`--backend=native` 保留兼容为无操作；`--release`/`--debug` 保留兼容为无操作（原生输出始终优化）
 - `hydrogen test` 默认走原生 test 模式（worker 线程 + panic 捕获）；`hydrogen run/build` 默认产出原生静态/动态 ELF
 - LSP 改用独立 `src/hjson.hpp` 处理 JSON-RPC，不再依赖生成代码运行时
-- CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **316 passed, 0 failed**
+- CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **320 passed, 0 failed**
 - `tests/native_diff.py` 改为冻结 golden 回归审计（不再构建 C++ 参考）；`benchmarks/run_bench.py` 改为 native-only 口径（C++ 列仅手写参考程序）；sanitizer/fuzz/工具脚本同步移除 C++ 后端依赖
 
 ### Known limitations（0.5.0-dev）
 
-- x86-64 Linux 为阶段二 MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern，75 项 qemu 测试；闭包/泛型/trait/Map/Json/IO/网络/线程/FFI/test/结构体方法/格式化等未支持并明确报错；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）未实现；未自举
+- x86-64 Linux 为阶段三 a MVP（标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串 for、String 索引与核心方法、args()、动态格式、eprintln，86 项 qemu 测试；闭包/泛型/trait/Map/Json/IO/网络/线程/FFI/test/方法/格式化/split 等未支持并明确报错；未在真实 x86-64 主机实机验证）；x86-64 Windows（PE64）未实现；未自举
 - 原生 TCP 仅 client 支持 IPv6，`tcp_listen` 仍 IPv4 0.0.0.0；无 TLS/DoT/DNS 缓存/search 域名；阻塞式超时重试（每 nameserver 2s）
 - FFI 仍仅主线程；C `float`、结构体/枚举按值、可变参数、回调/数据符号、>8 参数的 C ABI 调用、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush
 - 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；普通数组容量上限 2^28、单次分配上限 4GiB（超限 OOM panic）；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
