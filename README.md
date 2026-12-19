@@ -58,7 +58,7 @@ cd myapp
 - **>8 参数**：原生后端支持任意数量 H 函数/方法/闭包/lambda 参数（前 8 个走寄存器，超出部分经调用者栈槽传递；保持 <=8 参数 ABI 不变）；C FFI >8 参数仍受限
 - **性能**：Array<Bool> 字节紧凑表示（sieve RSS 约 78MB→10MB）、运行时字级复制、6×11-bit 基数排序（Int sort 约 613→约 104ms）、push/alloc 快路径、闭式计数求和循环、递归基例 shrink-wrap、循环倒置、范围 for 直接寄存器、frame-slot 溢出、Array/Map 局部变量寄存器提升
 - **测试与验证**：298 项端到端测试全过（移除 C++ 后端适配）；`tests/native_diff.py` 改为冻结 golden 回归审计；sanitizer/fuzz/模块自测同步去 C++ 后端依赖；基准脚本改为 native-only 口径
-- **稳定性加固**：语法嵌套深度限制（256）、语义深度限制（512）、import 深度限制（256），超限给出带位置诊断而非栈溢出崩溃；超长源码行/超长 token（数字/标识符）诊断截断到有界长度；新增 `tests/stability_smoke.py`（38 组对抗输入：深嵌套、超长 token、畸形字节/UTF-8、深 import 链、深层合法 build、并发/JSON/panic 压力、递归多态实例化）与 `expr_depth_too_deep` 编译失败回归测试
+- **稳定性加固**：语法嵌套深度限制（256）、语义深度限制（512）、import 深度限制（256），超限给出带位置诊断而非栈溢出崩溃；超长源码行/超长 token（数字/标识符）诊断截断到有界长度；新增 `tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节/UTF-8、深 import 链、深层合法 build、并发/JSON/panic 压力、递归多态实例化）、`expr_depth_too_deep` 编译失败回归测试与 LSP/格式化器鲁棒性用例
 
 已经实现并测试：
 

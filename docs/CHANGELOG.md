@@ -41,7 +41,8 @@
 - **import 深度保护**：`loadFile` 限制 import 嵌套深度 256，超限输出 `import nesting too deep (limit 256)` 诊断；修复 8000 层 import 链崩溃
 - **泛型实例化保护**：原生代码生成调度 `pushWork` 增加总量上限 8192 与实例化类型深度上限 32；递归多态递归（如 `fn f<T>(x:T){ f([x]) }`）原先在 `build` 时无限展开挂起，现快速报 `too many generic/helper instantiations ... recursive polymorphic recursion or excessive generic expansion is not supported`
 - **有界诊断**：`formatDiagnostic` 对超长错误消息（>400 字符）与超长源码行（>240 字符）做窗口化截断，避免超大字面量/标识符输出百万级字节；caret 仍指向原位置
-- **稳定性测试**：新增 `tests/stability_smoke.py`（38 组：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/深层合法 build/空输入等，检查超时、信号退出、stderr 大小与 ASan/UBSan 报告）与 `tests/compile_fail/expr_depth_too_deep`；`make fuzz` 270 次编译器运行 0 失败
+- **LSP/格式化器加固**：LSP `Content-Length` 严格数字校验、上限 64MiB，负数/超长/非法长度/坏 JSON/垃圾帧不再抛 `basic_string::_M_create` 异常或崩溃；`formatDiagnostic` 消息截断
+- **稳定性测试**：新增 `tests/stability_smoke.py`（44 组：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/深层合法 build/空输入等，检查超时、信号退出、stderr 大小与 ASan/UBSan 报告）与 `tests/compile_fail/expr_depth_too_deep`；`make fuzz` 270 次编译器运行 0 失败
 - 相关测试与审计计数：`run_tests.py` **298 passed, 0 failed**；冻结 golden 审计 **184/184**（compile_fail 51）
 
 ### Removed — C++ 后端彻底移除

@@ -1317,6 +1317,8 @@ std::string readMessage() {
     std::string line;
     size_t contentLength = 0;
     bool sawHeader = false;
+    bool badLength = false;
+    constexpr size_t kMaxContentLength = 64u * 1024u * 1024u;
     while (std::getline(std::cin, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) {
@@ -1326,10 +1328,24 @@ std::string readMessage() {
         sawHeader = true;
         const std::string key = "Content-Length:";
         if (line.rfind(key, 0) == 0) {
-            contentLength = static_cast<size_t>(std::strtoull(line.c_str() + key.size(), nullptr, 10));
+            std::string val = line.substr(key.size());
+            size_t b = 0, e = val.size();
+            while (b < e && (val[b] == ' ' || val[b] == '\t')) ++b;
+            while (e > b && (val[e - 1] == ' ' || val[e - 1] == '\t')) --e;
+            if (b == e) { badLength = true; continue; }
+            size_t n = 0;
+            for (size_t i = b; i < e; ++i) {
+                if (val[i] < '0' || val[i] > '9') { badLength = true; break; }
+                if (n > (kMaxContentLength - (size_t)(val[i] - '0')) / 10) {
+                    badLength = true;
+                    break;
+                }
+                n = n * 10 + (size_t)(val[i] - '0');
+            }
+            if (!badLength) contentLength = n;
         }
     }
-    if (contentLength == 0) return "";
+    if (badLength || contentLength == 0) return "";
     std::string body(contentLength, '\0');
     std::cin.read(body.data(), static_cast<std::streamsize>(contentLength));
     if (std::cin.gcount() < static_cast<std::streamsize>(contentLength)) {

@@ -16,7 +16,7 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-HYDROGEN = ROOT / "build" / "hydrogen"
+HYDROGEN = pathlib.Path(os.environ.get("HYDROGEN_BIN", str(ROOT / "build" / "hydrogen")))
 WORK = ROOT / ".hydrogen" / "stability_smoke"
 TIMEOUT = 15.0
 MAX_ERR = 16 * 1024
@@ -237,6 +237,33 @@ fn main() { println("{}", f(20000)) }
             failures.append(f"generic_polymorphic_recursion: unclear diagnostic {r.stderr[:200]!r}")
     except subprocess.TimeoutExpired:
         failures.append("generic_polymorphic_recursion: TIMEOUT")
+
+    # --- LSP framing robustness (malformed Content-Length / JSON) ---
+    for name, payload in [
+        ("lsp_neg_length", b"Content-Length: -5\r\n\r\n{}"),
+        ("lsp_huge_length", b"Content-Length: 999999999999999999999999\r\n\r\n{}"),
+        ("lsp_bad_length", b"Content-Length: 12x\r\n\r\n{}"),
+        ("lsp_bad_json", b"Content-Length: 5\r\n\r\n{bad}"),
+        ("lsp_garbage", b"garbage\r\n\r\n"),
+    ]:
+        count += 1
+        try:
+            r = run([str(HYDROGEN), "lsp"], input_bytes=payload, timeout=5)
+            if r.returncode not in (0, 1) or len(r.stderr) > 1024:
+                failures.append(f"{name}: rc={r.returncode}, stderr={r.stderr[:120]!r}")
+        except subprocess.TimeoutExpired:
+            failures.append(f"{name}: TIMEOUT")
+
+    # --- formatter must stay fast/bounded on huge single-line input ---
+    count += 1
+    fmt_big = WORK / "fmt_long_line.hy"
+    fmt_big.write_text("fn main() { let x = " + " + ".join(["1"] * 50000) + " }\n")
+    try:
+        r = run([str(HYDROGEN), "fmt", "--check", str(fmt_big)], timeout=10)
+        if r.returncode not in (0, 1) or len(r.stderr) > 4096:
+            failures.append(f"fmt_long_line: rc={r.returncode}, errlen={len(r.stderr)}")
+    except subprocess.TimeoutExpired:
+        failures.append("fmt_long_line: TIMEOUT")
 
     print(f"stability smoke: {count} cases, {len(failures)} failures")
     for f in failures:
