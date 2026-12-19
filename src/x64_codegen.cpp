@@ -407,6 +407,20 @@ struct X64Codegen::Impl {
             case TypeKind::Iterator:
                 unsupported(loc, what + ": iterator type '" + typeToString(t) +
                                      "' is not supported by the x64 backend yet");
+            case TypeKind::Mutex:
+            case TypeKind::MutexGuard:
+            case TypeKind::RwLock:
+            case TypeKind::RwReadGuard:
+            case TypeKind::RwWriteGuard:
+            case TypeKind::Condvar:
+            case TypeKind::Once:
+                // Synchronization primitives (Mutex/RwLock/Condvar/Once and
+                // their guards) are implemented on the ARM64 backend only.
+                unsupported(loc, what + ": type '" + typeToString(t) +
+                                     "' is not supported by the " +
+                                     (target_ == X64Target::Windows ? "x86_64-windows target"
+                                                                    : "x64 backend") +
+                                     " yet");
             default:
                 unsupported(loc, what + ": values of type '" + typeToString(t) +
                                      "' are not supported by the x64 backend yet");
@@ -3837,6 +3851,17 @@ struct X64Codegen::Impl {
             unsupported(e->loc, "Range method '" + name +
                                     "' (iterator protocol) is not supported by the x64 backend yet");
         }
+        if (rt->kind == TypeKind::Mutex || rt->kind == TypeKind::MutexGuard ||
+            rt->kind == TypeKind::RwLock || rt->kind == TypeKind::RwReadGuard ||
+            rt->kind == TypeKind::RwWriteGuard || rt->kind == TypeKind::Condvar ||
+            rt->kind == TypeKind::Once) {
+            // Synchronization primitives are implemented on ARM64 only.
+            unsupported(e->loc, "sync primitive method '" + name + "' on '" +
+                                    typeToString(rt) + "' is not supported by the " +
+                                    (target_ == X64Target::Windows ? "x86_64-windows target"
+                                                                   : "x64 backend") +
+                                    " yet");
+        }
         if (e->method_kind == MethodKind::Inherent) {
             if (e->method_impl < 0 || e->method_impl >= static_cast<int>(sem_.impls.size())) {
                 unsupported(e->loc, "internal error: invalid method impl index");
@@ -5262,6 +5287,16 @@ struct X64Codegen::Impl {
                                         " argument(s), got " + std::to_string(e->args.size()));
             }
         };
+        if (name == "Mutex::new" || name == "RwLock::new" ||
+            name == "Condvar::new" || name == "Once::new") {
+            // Synchronization primitives are ARM64-only; reject the builtin
+            // constructors up front with the target-specific diagnostic.
+            unsupported(e->loc, "sync primitives (Mutex/RwLock/Condvar/Once) are not supported by the " +
+                                    std::string(target_ == X64Target::Windows
+                                                    ? "x86_64-windows target"
+                                                    : "x64 backend") +
+                                    " yet");
+        }
         if (name == "Box::new") {
             // Built-in Box<T>: an 8-byte heap cell holding the payload slot.
             // The payload is stored owned: borrowed arguments are deep-cloned
@@ -7750,6 +7785,62 @@ struct X64Codegen::Impl {
                     unsupported(mp->loc,
                                 "generic trait methods are not supported by the x64 backend yet");
                 }
+            }
+        }
+        // Synchronization primitives (Mutex/RwLock/Condvar/Once and their
+        // guards) are implemented on the ARM64 backend only. Scan resolved
+        // top-level signatures/fields/constants up front (mirroring the
+        // trait guard above) so even unreachable declarations reject cleanly
+        // before any code emission; codegen type checks below also reject
+        // any value use (with the per-type message).
+        {
+            std::function<bool(const TypePtr&, int)> mentionsSync =
+                [&](const TypePtr& tIn, int depth) -> bool {
+                if (depth > 128) return false;
+                TypePtr t = pruneType(tIn);
+                if (!t) return false;
+                switch (t->kind) {
+                    case TypeKind::Mutex:
+                    case TypeKind::MutexGuard:
+                    case TypeKind::RwLock:
+                    case TypeKind::RwReadGuard:
+                    case TypeKind::RwWriteGuard:
+                    case TypeKind::Condvar:
+                    case TypeKind::Once:
+                        return true;
+                    default:
+                        break;
+                }
+                for (auto& a : t->args) {
+                    if (mentionsSync(a, depth + 1)) return true;
+                }
+                if (t->kind == TypeKind::Function && mentionsSync(t->ret, depth + 1)) return true;
+                return false;
+            };
+            const std::string syncTarget = windows ? "x86_64-windows target" : "x64 backend";
+            const std::string syncMsg =
+                "sync primitives (Mutex/RwLock/Condvar/Once) are not supported by the " +
+                syncTarget + " yet";
+            for (FnDecl* fn : sem_.top_functions) {
+                for (auto& pt : fn->resolved_params) {
+                    if (mentionsSync(pt, 0)) unsupported(fn->loc, syncMsg);
+                }
+                if (mentionsSync(fn->resolved_ret, 0)) unsupported(fn->loc, syncMsg);
+            }
+            for (auto& sp : prog_.structs) {
+                for (auto& ft : sp->resolved_field_types) {
+                    if (mentionsSync(ft, 0)) unsupported(sp->loc, syncMsg);
+                }
+            }
+            for (auto& ep : prog_.enums) {
+                for (auto& v : ep->variants) {
+                    for (auto& pt : v.resolved_types) {
+                        if (mentionsSync(pt, 0)) unsupported(ep->loc, syncMsg);
+                    }
+                }
+            }
+            for (auto& cp : prog_.consts) {
+                if (mentionsSync(cp->resolved_type, 0)) unsupported(cp->loc, syncMsg);
             }
         }
         // FFI mode is chosen solely by the presence of extern "C" declarations.

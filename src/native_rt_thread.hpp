@@ -255,3 +255,140 @@ inline constexpr uint64_t H_THREAD_STACK_BYTES = 1ULL << 20;  // 1 MiB
 // Data symbol of the global allocator spinlock, emitted by emitNativeRuntime
 // and used by h_rt_alloc. Zero-initialised.
 inline constexpr const char* H_RT_ALLOC_LOCK = "h_rt__alloc_lock";
+
+// ---------------------------------------------------------------------------
+// Synchronization primitives runtime (Mutex / RwLock / Condvar / Once)
+//
+// Emitted by the same emitNativeThreadRuntime module (AArch64), so the sync
+// handles share the futex wait/wake helpers and the TPIDR_EL0 thread identity
+// with the thread runtime. Handles are 8-byte pointers to bump-allocated heap
+// cells (never freed) and have reference (shared-handle) semantics: copying a
+// Mutex/RwLock/Condvar/Once value copies the pointer, never the payload.
+//
+// Thread identity (owner id): TPIDR_EL0 + 1, so the main thread is 1
+// (TPIDR_EL0 == 0 after emitNativeStart clears it) and each spawned worker is
+// its ThreadState pointer + 1. Owner fields store 0 when the lock is free.
+//
+// Mutex cell (H_MTX_*, 32 bytes):
+//   [ 0] u64 lock word (futex word): 0 free, 1 locked no waiters, 2 locked
+//        (waiters may be parked in FUTEX_WAIT on this word)
+//   [ 8] u64 owner id (holder TPIDR_EL0 + 1; 0 when free). Doubles as
+//        self-deadlock detection: a thread that finds its own id while the
+//        lock word is held panics with
+//        "cannot lock a Mutex already held by this thread". The owner is
+//        cleared before the lock word is released so a waiter never observes
+//        a stale owner id.
+//   [16] u64 reserved (0)
+//   [24] u64 payload slot (the normal 8-byte H value representation; Float
+//        values are stored as their IEEE-754 bit pattern)
+//
+// MutexGuard<T> values are represented by the Mutex pointer itself (the
+// guard handle), so Condvar.wait can unlock/relock the mutex directly. There
+// is no destructor/drop in H: guards must be unlocked explicitly or via the
+// scoped `with` operation emitted by codegen. Copying a guard copies the
+// handle; unlocking twice panics with
+// "cannot unlock a Mutex not held by this thread".
+//
+// RwLock cell (H_RW_*, 24 bytes):
+//   [ 0] u64 state (futex word): 0 free; k > 0 = k active readers;
+//        H_RW_WRITER_BIT (1 << 31) = one active writer. The writer bit is
+//        only ever combined with a zero reader count, so the low 32 bits
+//        (what futex compares) distinguish every state.
+//   [ 8] u64 writer owner id (TPIDR_EL0 + 1; 0 when no writer). Used to
+//        detect a thread write-locking again or read-locking while it holds
+//        the write lock (panics; see below).
+//   [16] u64 payload slot.
+//   RwReadGuard<T> / RwWriteGuard<T> values are the RwLock pointer itself.
+//   Waiting readers and writers futex-wait on the state word; every writer
+//   unlock (and a reader unlock that drops the reader count to 0) wakes all
+//   waiters (FUTEX_WAKE INT_MAX), so wakeups cannot be lost. Readers are
+//   released in any order; writers are exclusive. No writer preference
+//   (readers may starve a waiting writer under continuous reader arrivals).
+//
+// Condvar cell (H_CV_*, 16 bytes):
+//   [ 0] u64 sequence word (low 32 bits are the futex word; incremented by
+//        every notify_one/notify_all with an atomic ldaxr/stlxr loop)
+//   Condvar.wait(guard) snapshots the sequence while the caller holds the
+//   Mutex, unlocks the Mutex, futex-waits for the sequence to change (a
+//   notify between the snapshot and the wait makes FUTEX_WAIT return EAGAIN,
+//   closing the lost-wakeup race), then re-locks the Mutex and returns the
+//   re-acquired guard (same Mutex handle). notify_one bumps the sequence and
+//   wakes one waiter (FUTEX_WAKE 1); notify_all bumps it and wakes all
+//   (FUTEX_WAKE INT_MAX).
+//
+// Once cell (H_ONCE_*, 16 bytes):
+//   [ 0] u64 state (futex word): 0 = fresh, 2 = initializer running,
+//        1 = done. call_once claims 0 -> 2 with ldaxr/stlxr; other threads
+//        observing 2 futex-wait for the state to change and re-check; the
+//        claimer invokes the closure (X9 = closure, X8 = closure + 8, no
+//        arguments), then publishes state = 1 (release) and wakes all
+//        waiters. is_done() is an acquire load of state == 1.
+//   If the initializer panics on a worker thread, the worker exits inside
+//   h_rt_panic without returning to call_once, so state stays 2 and later
+//   callers block forever (documented limitation; no poisoning/recovery).
+//
+// Panic messages (stable, lowercase like the rest of the runtime):
+//   "cannot lock a Mutex already held by this thread"
+//   "cannot unlock a Mutex not held by this thread"
+//   "cannot read-lock a RwLock while this thread holds its write lock"
+//   "cannot write-lock a RwLock already held by this thread"
+//   "cannot unlock a RwLock not held for reading"
+//   "cannot unlock a RwLock not held for writing"
+// All panic paths release no locks (self-deadlock/not-held paths hold none;
+// panics are raised without holding the lock's spin state) and use only
+// caller-saved registers.
+//
+// Public labels (all emitted by emitNativeThreadRuntime):
+//   h_rt_mutex_new(x0 = payload bits) -> x0 = Mutex cell (zero-initialised
+//       lock word/owner, payload stored at H_MTX_VALUE)
+//   h_rt_mutex_lock(x0 = m) -> x0 = m (blocks; futex mutex; panics on
+//       self-deadlock)
+//   h_rt_mutex_trylock(x0 = m) -> x0 = 1 when acquired, 0 when held
+//   h_rt_mutex_unlock(x0 = m) -> x0 = 0 (panics if not held by this thread)
+//   h_rt_rwlock_new(x0 = payload bits) -> x0 = RwLock cell
+//   h_rt_rwlock_read(x0 = rw) -> x0 = rw (shared read guard; blocks while a
+//       writer holds the lock; panics if this thread already holds the write
+//       lock)
+//   h_rt_rwlock_try_read(x0 = rw) -> x0 = 1/0
+//   h_rt_rwlock_read_unlock(x0 = rw) -> x0 = 0 (panics if no reader holds it)
+//   h_rt_rwlock_write(x0 = rw) -> x0 = rw (exclusive; blocks until no readers
+//       and no writer; panics if this thread already holds the write lock)
+//   h_rt_rwlock_try_write(x0 = rw) -> x0 = 1/0
+//   h_rt_rwlock_write_unlock(x0 = rw) -> x0 = 0 (panics if this thread is not
+//       the writer)
+//   h_rt_condvar_new() -> x0 = Condvar cell
+//   h_rt_condvar_wait(x0 = cv, x1 = mutex) -> x0 = mutex (releases the held
+//       mutex, waits for a notification, re-acquires the mutex, returns it)
+//   h_rt_condvar_notify_one(x0 = cv) -> x0 = 0
+//   h_rt_condvar_notify_all(x0 = cv) -> x0 = 0
+//   h_rt_once_new() -> x0 = Once cell
+//   h_rt_once_is_done(x0 = once) -> x0 = 0/1
+//   h_rt_once_call_once(x0 = once, x1 = closure) -> x0 = 0
+//
+// Limitations: no poisoning (a panicking worker holding a Mutex/RwLock leaves
+// it locked forever; no timed waits or try-wait on Condvar; no Destructor/Drop
+// so guards must be released explicitly or by `Mutex.with`); Condvar.wait
+// requires the guard's mutex to be currently locked by the calling thread;
+// handles and wait queues use the never-freed bump allocator; no reentrant
+// locks. Self-deadlock detection covers same-thread Mutex re-lock and
+// RwLock write re-lock / read-during-write; a Mutex/RwLock unlock by a
+// non-owner is detected, but RwLock writer starvation and Condvar wait on an
+// unlocked mutex are user errors (the latter panics in the unlock check).
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t H_MTX_LOCK = 0;
+inline constexpr uint32_t H_MTX_OWNER = 8;
+inline constexpr uint32_t H_MTX_RESERVED = 16;
+inline constexpr uint32_t H_MTX_VALUE = 24;
+inline constexpr uint32_t H_MTX_SIZE = 32;
+
+inline constexpr uint32_t H_RW_STATE = 0;
+inline constexpr uint32_t H_RW_OWNER = 8;
+inline constexpr uint32_t H_RW_VALUE = 16;
+inline constexpr uint32_t H_RW_SIZE = 24;
+inline constexpr uint64_t H_RW_WRITER_BIT = 1ULL << 31;
+
+inline constexpr uint32_t H_CV_SEQ = 0;
+inline constexpr uint32_t H_CV_SIZE = 16;
+
+inline constexpr uint32_t H_ONCE_STATE = 0;
+inline constexpr uint32_t H_ONCE_SIZE = 16;

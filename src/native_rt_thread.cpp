@@ -78,6 +78,15 @@ void emitNativeThreadRuntime(Asm& a) {
     std::string msgCap = a.addString("channel capacity must be positive");
     std::string msgStackFail = a.addString("out of memory");
     std::string msgCloneFail = a.addString("failed to create thread");
+    std::string msgMutexSelfDead = a.addString("cannot lock a Mutex already held by this thread");
+    std::string msgMutexUnlockNotHeld =
+        a.addString("cannot unlock a Mutex not held by this thread");
+    std::string msgRwReadSelfDead =
+        a.addString("cannot read-lock a RwLock while this thread holds its write lock");
+    std::string msgRwWriteSelfDead =
+        a.addString("cannot write-lock a RwLock already held by this thread");
+    std::string msgRwReadUnlock = a.addString("cannot unlock a RwLock not held for reading");
+    std::string msgRwWriteUnlock = a.addString("cannot unlock a RwLock not held for writing");
 
     // =====================================================================
     // Internal helpers (not part of the public ABI; only touch X0-X13)
@@ -724,6 +733,505 @@ void emitNativeThreadRuntime(Asm& a) {
         a.bl("h_rt_thread__unlock");
         a.mov(X0, X21);
         restoreRegs(a, {X19, X21});
+        a.ret();
+    }
+
+    // =====================================================================
+    // Synchronization primitives (Mutex / RwLock / Condvar / Once)
+    // =====================================================================
+    // See native_rt_thread.hpp for the cell layouts, futex protocols, owner
+    // identity (TPIDR_EL0 + 1) and panic messages. All owner/self-deadlock
+    // checks are ordered so a lock's owner field is cleared before the lock
+    // word is released; a waiter can therefore never observe a stale owner.
+    {
+        // h_rt_sync__wake_one(x0 = futex word address): FUTEX_WAKE, 1 waiter.
+        a.bind("h_rt_sync__wake_one");
+        a.movz(X1, 1);
+        a.movz(X2, 1);
+        a.movz(X3, 0);
+        a.movz(X4, 0);
+        a.movz(X5, 0);
+        a.movz(X8, 98);  // futex
+        a.svc(0);
+        a.ret();
+    }
+
+    // h_rt_mutex_new(x0 = payload bits) -> x0 = Mutex cell
+    {
+        a.bind("h_rt_mutex_new");
+        saveRegs(a, {X19});
+        a.mov(X19, X0);
+        a.movz(X0, H_MTX_SIZE);
+        a.bl("h_rt_alloc");
+        a.movz(X9, 0);
+        a.str(X9, X0, H_MTX_LOCK);
+        a.str(X9, X0, H_MTX_OWNER);
+        a.str(X9, X0, H_MTX_RESERVED);
+        a.str(X19, X0, H_MTX_VALUE);
+        restoreRegs(a, {X19});
+        a.ret();
+    }
+
+    // h_rt_mutex_lock(x0 = m) -> x0 = m
+    // Fast path: 0 -> 1 via ldaxr/stlxr. Slow path: mark waiters (1 -> 2),
+    // park in futex_wait(lock, 2), re-check after every wake.
+    {
+        a.bind("h_rt_mutex_lock");
+        saveRegs(a, {X19, X20});
+        std::string fastLoop = a.newLabel("mtx_fast");
+        std::string slow = a.newLabel("mtx_slow");
+        std::string slowLoop = a.newLabel("mtx_slowloop");
+        std::string tryClaim = a.newLabel("mtx_claim");
+        std::string sleep = a.newLabel("mtx_sleep");
+        std::string selfDead = a.newLabel("mtx_selfdead");
+        a.mov(X19, X0);
+        a.mrsTpidrEl0(X20);
+        a.addi(X20, X20, 1);  // owner id: main == 1, worker == state + 1
+        a.movz(X10, 1);
+        a.bind(fastLoop);
+        a.ldaxr(X11, X19);
+        a.cbnz(X11, slow);
+        a.stlxr(X12, X10, X19);
+        a.cbnz(X12, fastLoop);
+        a.addi(X9, X19, H_MTX_OWNER);
+        a.stlr(X20, X9);
+        a.mov(X0, X19);
+        restoreRegs(a, {X19, X20});
+        a.ret();
+
+        a.bind(slow);
+        a.clrex();
+        // Self-deadlock: owner == this thread while the lock is held.
+        a.addi(X9, X19, H_MTX_OWNER);
+        a.ldar(X11, X9);
+        a.cmp(X11, X20);
+        a.bcond(EQ, selfDead);
+        a.bind(slowLoop);
+        a.ldaxr(X11, X19);
+        a.cbz(X11, tryClaim);
+        a.cmpi(X11, 1);
+        a.bcond(NE, sleep);
+        a.movz(X12, 2);
+        a.stlxr(X13, X12, X19);
+        a.cbnz(X13, slowLoop);
+        a.bind(sleep);
+        a.clrex();
+        a.mov(X0, X19);
+        a.movz(X1, 2);
+        a.bl("h_rt_thread__wait");
+        a.b(slowLoop);
+        a.bind(tryClaim);
+        a.movz(X10, 1);  // reload: the futex wait/syscall may clobber caller-saved regs
+        a.stlxr(X13, X10, X19);
+        a.cbnz(X13, slowLoop);
+        a.addi(X9, X19, H_MTX_OWNER);
+        a.stlr(X20, X9);
+        a.mov(X0, X19);
+        restoreRegs(a, {X19, X20});
+        a.ret();
+
+        a.bind(selfDead);
+        restoreRegs(a, {X19, X20});
+        a.movAbs(X0, msgMutexSelfDead);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+    }
+
+    // h_rt_mutex_trylock(x0 = m) -> x0 = 1 acquired / 0 held
+    {
+        a.bind("h_rt_mutex_trylock");
+        std::string fail = a.newLabel("mtx_try_fail");
+        a.movz(X10, 1);
+        a.ldaxr(X11, X0);
+        a.cbnz(X11, fail);
+        a.stlxr(X12, X10, X0);
+        a.cbnz(X12, fail);
+        a.mrsTpidrEl0(X13);
+        a.addi(X13, X13, 1);
+        a.addi(X9, X0, H_MTX_OWNER);
+        a.stlr(X13, X9);
+        a.movz(X0, 1);
+        a.ret();
+        a.bind(fail);
+        a.clrex();
+        a.movz(X0, 0);
+        a.ret();
+    }
+
+    // h_rt_mutex_unlock(x0 = m) -> x0 = 0
+    // Verifies this thread owns the lock, clears the owner, atomically
+    // releases the lock word, and wakes all waiters when the old word was 2.
+    {
+        a.bind("h_rt_mutex_unlock");
+        saveRegs(a, {X19});
+        std::string loop = a.newLabel("mtx_unlock_loop");
+        std::string noWake = a.newLabel("mtx_unlock_nowake");
+        std::string notHeld = a.newLabel("mtx_unlock_notheld");
+        a.mov(X19, X0);
+        a.mrsTpidrEl0(X11);
+        a.addi(X11, X11, 1);
+        a.addi(X9, X19, H_MTX_OWNER);
+        a.ldar(X12, X9);
+        a.cmp(X12, X11);
+        a.bcond(NE, notHeld);
+        a.movz(X10, 0);
+        a.stlr(X10, X9);  // clear owner before releasing the lock word
+        a.bind(loop);
+        a.ldaxr(X11, X19);
+        a.cbz(X11, notHeld);
+        a.stlxr(X12, X10, X19);  // release lock word to 0
+        a.cbnz(X12, loop);
+        a.cmpi(X11, 2);
+        a.bcond(NE, noWake);
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__wake");
+        a.bind(noWake);
+        a.movz(X0, 0);
+        restoreRegs(a, {X19});
+        a.ret();
+        a.bind(notHeld);
+        a.clrex();
+        restoreRegs(a, {X19});
+        a.movAbs(X0, msgMutexUnlockNotHeld);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+    }
+
+    // h_rt_rwlock_new(x0 = payload bits) -> x0 = RwLock cell
+    {
+        a.bind("h_rt_rwlock_new");
+        saveRegs(a, {X19});
+        a.mov(X19, X0);
+        a.movz(X0, H_RW_SIZE);
+        a.bl("h_rt_alloc");
+        a.movz(X9, 0);
+        a.str(X9, X0, H_RW_STATE);
+        a.str(X9, X0, H_RW_OWNER);
+        a.str(X19, X0, H_RW_VALUE);
+        restoreRegs(a, {X19});
+        a.ret();
+    }
+
+    // h_rt_rwlock_read(x0 = rw) -> x0 = rw (read guard)
+    {
+        a.bind("h_rt_rwlock_read");
+        saveRegs(a, {X19, X20});
+        std::string loop = a.newLabel("rw_read_loop");
+        std::string blocked = a.newLabel("rw_read_blocked");
+        std::string selfDead = a.newLabel("rw_read_selfdead");
+        a.mov(X19, X0);
+        a.mrsTpidrEl0(X20);
+        a.addi(X20, X20, 1);
+        a.bind(loop);
+        a.movImm(X12, H_RW_WRITER_BIT);
+        a.ldaxr(X11, X19);
+        a.and_(X13, X11, X12);
+        a.cbnz(X13, blocked);
+        a.addi(X10, X11, 1);
+        a.stlxr(X13, X10, X19);
+        a.cbnz(X13, loop);
+        a.mov(X0, X19);
+        restoreRegs(a, {X19, X20});
+        a.ret();
+        a.bind(blocked);
+        a.clrex();
+        a.addi(X9, X19, H_RW_OWNER);
+        a.ldar(X14, X9);
+        a.cmp(X14, X20);
+        a.bcond(EQ, selfDead);
+        a.mov(X0, X19);
+        a.mov(X1, X11);  // expected state (low 32 bits compared by futex)
+        a.bl("h_rt_thread__wait");
+        a.b(loop);
+        a.bind(selfDead);
+        a.clrex();
+        restoreRegs(a, {X19, X20});
+        a.movAbs(X0, msgRwReadSelfDead);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+    }
+
+    // h_rt_rwlock_try_read(x0 = rw) -> x0 = 1/0
+    {
+        a.bind("h_rt_rwlock_try_read");
+        std::string loop = a.newLabel("rw_tryread_loop");
+        std::string fail = a.newLabel("rw_tryread_fail");
+        a.movImm(X12, H_RW_WRITER_BIT);
+        a.bind(loop);
+        a.ldaxr(X11, X0);
+        a.and_(X13, X11, X12);
+        a.cbnz(X13, fail);
+        a.addi(X10, X11, 1);
+        a.stlxr(X13, X10, X0);
+        a.cbnz(X13, loop);
+        a.movz(X0, 1);
+        a.ret();
+        a.bind(fail);
+        a.clrex();
+        a.movz(X0, 0);
+        a.ret();
+    }
+
+    // h_rt_rwlock_read_unlock(x0 = rw) -> x0 = 0
+    {
+        a.bind("h_rt_rwlock_read_unlock");
+        saveRegs(a, {X19});
+        std::string loop = a.newLabel("rw_runlock_loop");
+        std::string bad = a.newLabel("rw_runlock_bad");
+        std::string noWake = a.newLabel("rw_runlock_nowake");
+        a.mov(X19, X0);
+        a.movImm(X12, H_RW_WRITER_BIT);
+        a.bind(loop);
+        a.ldaxr(X11, X19);
+        a.cbz(X11, bad);
+        a.and_(X13, X11, X12);
+        a.cbnz(X13, bad);
+        a.subi(X10, X11, 1);
+        a.stlxr(X13, X10, X19);
+        a.cbnz(X13, loop);
+        a.cbnz(X10, noWake);  // readers remain; a writer only needs waking at 0
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__wake");
+        a.bind(noWake);
+        a.movz(X0, 0);
+        restoreRegs(a, {X19});
+        a.ret();
+        a.bind(bad);
+        a.clrex();
+        restoreRegs(a, {X19});
+        a.movAbs(X0, msgRwReadUnlock);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+    }
+
+    // h_rt_rwlock_write(x0 = rw) -> x0 = rw (write guard)
+    {
+        a.bind("h_rt_rwlock_write");
+        saveRegs(a, {X19, X20});
+        std::string loop = a.newLabel("rw_write_loop");
+        std::string claim = a.newLabel("rw_write_claim");
+        std::string selfDead = a.newLabel("rw_write_selfdead");
+        a.mov(X19, X0);
+        a.mrsTpidrEl0(X20);
+        a.addi(X20, X20, 1);
+        a.bind(loop);
+        a.movImm(X12, H_RW_WRITER_BIT);
+        a.ldaxr(X11, X19);
+        a.cbz(X11, claim);
+        a.clrex();
+        a.addi(X9, X19, H_RW_OWNER);
+        a.ldar(X14, X9);
+        a.cmp(X14, X20);
+        a.bcond(EQ, selfDead);
+        a.mov(X0, X19);
+        a.mov(X1, X11);
+        a.bl("h_rt_thread__wait");
+        a.b(loop);
+        a.bind(claim);
+        a.movImm(X12, H_RW_WRITER_BIT);  // reload across a possible futex wait
+        a.stlxr(X13, X12, X19);
+        a.cbnz(X13, loop);
+        a.addi(X9, X19, H_RW_OWNER);
+        a.stlr(X20, X9);
+        a.mov(X0, X19);
+        restoreRegs(a, {X19, X20});
+        a.ret();
+        a.bind(selfDead);
+        a.clrex();
+        restoreRegs(a, {X19, X20});
+        a.movAbs(X0, msgRwWriteSelfDead);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+    }
+
+    // h_rt_rwlock_try_write(x0 = rw) -> x0 = 1/0
+    {
+        a.bind("h_rt_rwlock_try_write");
+        std::string fail = a.newLabel("rw_trywrite_fail");
+        a.movImm(X12, H_RW_WRITER_BIT);
+        a.ldaxr(X11, X0);
+        a.cbnz(X11, fail);
+        a.stlxr(X13, X12, X0);
+        a.cbnz(X13, fail);
+        a.mrsTpidrEl0(X14);
+        a.addi(X14, X14, 1);
+        a.addi(X9, X0, H_RW_OWNER);
+        a.stlr(X14, X9);
+        a.movz(X0, 1);
+        a.ret();
+        a.bind(fail);
+        a.clrex();
+        a.movz(X0, 0);
+        a.ret();
+    }
+
+    // h_rt_rwlock_write_unlock(x0 = rw) -> x0 = 0
+    {
+        a.bind("h_rt_rwlock_write_unlock");
+        saveRegs(a, {X19});
+        std::string bad = a.newLabel("rw_wunlock_bad");
+        std::string loop = a.newLabel("rw_wunlock_loop");
+        a.mov(X19, X0);
+        a.mrsTpidrEl0(X11);
+        a.addi(X11, X11, 1);
+        a.addi(X9, X19, H_RW_OWNER);
+        a.ldar(X12, X9);
+        a.cmp(X12, X11);
+        a.bcond(NE, bad);
+        a.movz(X10, 0);
+        a.stlr(X10, X9);
+        a.movImm(X12, H_RW_WRITER_BIT);
+        a.bind(loop);
+        a.ldaxr(X11, X19);
+        a.and_(X13, X11, X12);
+        a.cbz(X13, bad);
+        a.stlxr(X13, X10, X19);  // X10 == 0
+        a.cbnz(X13, loop);
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__wake");
+        a.movz(X0, 0);
+        restoreRegs(a, {X19});
+        a.ret();
+        a.bind(bad);
+        a.clrex();
+        restoreRegs(a, {X19});
+        a.movAbs(X0, msgRwWriteUnlock);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+    }
+
+    // h_rt_condvar_new() -> x0 = Condvar cell
+    {
+        a.bind("h_rt_condvar_new");
+        saveRegs(a, {});
+        a.movz(X0, H_CV_SIZE);
+        a.bl("h_rt_alloc");
+        a.movz(X9, 0);
+        a.str(X9, X0, H_CV_SEQ);
+        a.str(X9, X0, 8);
+        restoreRegs(a, {});
+        a.ret();
+    }
+
+    // h_rt_condvar_wait(x0 = cv, x1 = mutex) -> x0 = mutex
+    {
+        a.bind("h_rt_condvar_wait");
+        saveRegs(a, {X19, X20, X21});
+        a.mov(X19, X0);
+        a.mov(X20, X1);
+        a.ldr(X21, X19, H_CV_SEQ);  // snapshot under the held mutex
+        a.mov(X0, X20);
+        a.bl("h_rt_mutex_unlock");
+        a.mov(X0, X19);
+        a.mov(X1, X21);
+        a.bl("h_rt_thread__wait");
+        a.mov(X0, X20);
+        a.bl("h_rt_mutex_lock");
+        a.mov(X0, X20);
+        restoreRegs(a, {X19, X20, X21});
+        a.ret();
+    }
+
+    // h_rt_condvar_notify_one(x0 = cv) -> x0 = 0
+    {
+        a.bind("h_rt_condvar_notify_one");
+        saveRegs(a, {X19});
+        std::string loop = a.newLabel("cv_notify1_loop");
+        a.mov(X19, X0);
+        a.bind(loop);
+        a.ldaxr(X9, X19);
+        a.addi(X9, X9, 1);
+        a.stlxr(X10, X9, X19);
+        a.cbnz(X10, loop);
+        a.mov(X0, X19);
+        a.bl("h_rt_sync__wake_one");
+        a.movz(X0, 0);
+        restoreRegs(a, {X19});
+        a.ret();
+    }
+
+    // h_rt_condvar_notify_all(x0 = cv) -> x0 = 0
+    {
+        a.bind("h_rt_condvar_notify_all");
+        saveRegs(a, {X19});
+        std::string loop = a.newLabel("cv_notifyall_loop");
+        a.mov(X19, X0);
+        a.bind(loop);
+        a.ldaxr(X9, X19);
+        a.addi(X9, X9, 1);
+        a.stlxr(X10, X9, X19);
+        a.cbnz(X10, loop);
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__wake");
+        a.movz(X0, 0);
+        restoreRegs(a, {X19});
+        a.ret();
+    }
+
+    // h_rt_once_new() -> x0 = Once cell
+    {
+        a.bind("h_rt_once_new");
+        saveRegs(a, {});
+        a.movz(X0, H_ONCE_SIZE);
+        a.bl("h_rt_alloc");
+        a.movz(X9, 0);
+        a.str(X9, X0, H_ONCE_STATE);
+        a.str(X9, X0, 8);
+        restoreRegs(a, {});
+        a.ret();
+    }
+
+    // h_rt_once_is_done(x0 = once) -> x0 = 0/1
+    {
+        a.bind("h_rt_once_is_done");
+        a.ldar(X9, X0);
+        a.cmpi(X9, 1);
+        a.cset(X0, EQ);
+        a.ret();
+    }
+
+    // h_rt_once_call_once(x0 = once, x1 = closure) -> x0 = 0
+    // Closure ABI: X9 = closure object, X8 = closure + 8 (capture area),
+    // code pointer at [closure]; no arguments.
+    {
+        a.bind("h_rt_once_call_once");
+        saveRegs(a, {X19, X20});
+        std::string loop = a.newLabel("once_loop");
+        std::string claim = a.newLabel("once_claim");
+        std::string done = a.newLabel("once_done");
+        a.mov(X19, X0);
+        a.mov(X20, X1);
+        a.bind(loop);
+        a.ldaxr(X9, X19);
+        a.cbz(X9, claim);
+        a.cmpi(X9, 2);
+        a.bcond(NE, done);  // state 1: already done
+        a.clrex();
+        a.mov(X0, X19);
+        a.movz(X1, 2);
+        a.bl("h_rt_thread__wait");
+        a.b(loop);
+        a.bind(claim);
+        a.movz(X10, 2);
+        a.stlxr(X11, X10, X19);
+        a.cbnz(X11, loop);
+        // Run the initializer closure.
+        a.mov(X9, X20);
+        a.addi(X8, X20, 8);
+        a.ldr(X16, X20, 0);
+        a.movz(X0, 0);
+        a.blr(X16);
+        a.movz(X9, 1);
+        a.stlr(X9, X19);  // publish done (release)
+        a.mov(X0, X19);
+        a.bl("h_rt_thread__wake");
+        a.movz(X0, 0);
+        restoreRegs(a, {X19, X20});
+        a.ret();
+        a.bind(done);
+        a.clrex();
+        a.movz(X0, 0);
+        restoreRegs(a, {X19, X20});
         a.ret();
     }
 }

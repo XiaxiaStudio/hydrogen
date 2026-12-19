@@ -338,6 +338,10 @@ void NativeCodegen::requireConcrete(const TypePtr& tIn, const SourceLoc& loc,
         requireConcrete(t->args[0], loc, what);
     } else if (t->kind == TypeKind::Iterator && !t->args.empty()) {
         requireConcrete(t->args[0], loc, what);
+    } else if ((t->kind == TypeKind::Mutex || t->kind == TypeKind::MutexGuard ||
+                t->kind == TypeKind::RwLock || t->kind == TypeKind::RwReadGuard ||
+                t->kind == TypeKind::RwWriteGuard) && !t->args.empty()) {
+        requireConcrete(t->args[0], loc, what);
     } else if (t->kind == TypeKind::Map && t->args.size() == 2) {
         requireConcrete(t->args[0], loc, what);
         requireConcrete(t->args[1], loc, what);
@@ -389,6 +393,18 @@ std::string NativeCodegen::mangleType(const TypePtr& tIn) const {
             return "C" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
         case TypeKind::Iterator:
             return "I" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::Mutex:
+            return "K" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::MutexGuard:
+            return "G" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::RwLock:
+            return "W" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::RwReadGuard:
+            return "R" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::RwWriteGuard:
+            return "Y" + (t->args.empty() ? std::string("z") : mangleType(t->args[0])) + "Z";
+        case TypeKind::Condvar: return "V";
+        case TypeKind::Once: return "O";
         case TypeKind::Dyn: {
             TraitDecl* tr = t->tdef;
             return "D" + std::to_string(tr ? tr->name.size() : 0) + "_" +
@@ -5968,6 +5984,32 @@ void NativeCodegen::evalCall(const ExprPtr& e) {
                 asm_.str(X1, X0, 0);
                 return;
             }
+            if (callee->ref_name == "Mutex::new" || callee->ref_name == "RwLock::new") {
+                TypePtr mt = concrete(e->type);
+                bool isMutex = callee->ref_name == "Mutex::new";
+                TypePtr elem = mt && ((isMutex && mt->kind == TypeKind::Mutex) ||
+                                      (!isMutex && mt->kind == TypeKind::RwLock)) &&
+                                       !mt->args.empty()
+                                   ? concrete(mt->args[0]) : nullptr;
+                if (!elem) unsupported(e->loc, "internal error: " + callee->ref_name +
+                                                    " without a lock type");
+                requireConcrete(elem, e->loc, "lock payload");
+                // Store the payload owned: borrowed arguments are deep cloned,
+                // fresh values are moved (same rule as Box::new).
+                evalOwned(e->args[0], elem);
+                if (isFloatT(elem)) asm_.fmovXD(X0, D0);
+                else if (elem->kind == TypeKind::Unit) asm_.movz(X0, 0);
+                asm_.bl(isMutex ? "h_rt_mutex_new" : "h_rt_rwlock_new");
+                return;
+            }
+            if (callee->ref_name == "Condvar::new") {
+                asm_.bl("h_rt_condvar_new");
+                return;
+            }
+            if (callee->ref_name == "Once::new") {
+                asm_.bl("h_rt_once_new");
+                return;
+            }
             evalBuiltinCall(callee->ref_name, e);
             return;
         }
@@ -7348,6 +7390,245 @@ void NativeCodegen::emitJsonMethod(const ExprPtr& e, const std::string& name) {
     unsupported(e->loc, "Json method '" + name + "' is not supported by the native backend yet");
 }
 
+void NativeCodegen::emitSyncMethod(const ExprPtr& e, const TypePtr& rt,
+                                   const std::string& name) {
+    auto guardPayload = [&](const char* what) -> TypePtr {
+        if (rt->args.empty()) unsupported(e->loc, std::string("internal error: ") + what +
+                                                      " without a payload type");
+        TypePtr T = concrete(rt->args[0]);
+        requireConcrete(T, e->loc, what);
+        return T;
+    };
+    // Convert the value in X0 (or D0 for Float) to its payload bit pattern.
+    auto resultToBits = [&](const TypePtr& T) {
+        if (isFloatT(T)) asm_.fmovXD(X0, D0);
+        else if (T->kind == TypeKind::Unit) asm_.movz(X0, 0);
+    };
+    auto bitsToResult = [&](const TypePtr& T) {
+        if (isFloatT(T)) asm_.fmovDX(D0, X0);
+    };
+
+    if (rt->kind == TypeKind::Mutex) {
+        TypePtr T = guardPayload("Mutex payload");
+        if (name == "lock") {
+            evalExpr(e->a);
+            asm_.bl("h_rt_mutex_lock");
+            return;
+        }
+        if (name == "try_lock") {
+            int mSlot = allocSlot();
+            evalExpr(e->a);
+            stLocal(X0, mSlot);
+            asm_.bl("h_rt_mutex_trylock");
+            int hasSlot = allocSlot();
+            stLocal(X0, hasSlot);
+            int valSlot = allocSlot();
+            std::string noneL = newLabel("mtx_try_none");
+            asm_.movz(X0, 0);
+            ldLocal(X1, hasSlot);
+            asm_.cbz(X1, noneL);
+            ldLocal(X0, mSlot);
+            asm_.bind(noneL);
+            stLocal(X0, valSlot);
+            emitOptionFromSlots(concrete(e->type), hasSlot, valSlot);
+            return;
+        }
+        if (name == "with") {
+            // Scoped lock: lock, pass a clone of the payload to the closure,
+            // store the closure result back into the payload, unlock, yield
+            // an owned copy of the new payload. There is no unwinding: a
+            // panic inside the closure leaves the lock held (documented).
+            int mSlot = allocSlot();
+            evalExpr(e->a);
+            stLocal(X0, mSlot);
+            int clSlot = allocSlot();
+            evalExpr(e->args[0]);
+            stLocal(X0, clSlot);
+            ldLocal(X0, mSlot);
+            asm_.bl("h_rt_mutex_lock");
+            int gSlot = allocSlot();
+            stLocal(X0, gSlot);
+            int argSlot = allocSlot();
+            ldLocal(X1, gSlot);
+            asm_.ldr(X0, X1, H_MTX_VALUE);  // X0 holds the payload bits for every T
+            if (needsClone(T)) emitCloneValue(T);
+            stLocal(X0, argSlot);
+            emitClosureCallSlot(clSlot, {T}, {argSlot});
+            resultToBits(T);
+            int resSlot = allocSlot();
+            stLocal(X0, resSlot);
+            ldLocal(X1, gSlot);
+            ldLocal(X0, resSlot);
+            asm_.str(X0, X1, H_MTX_VALUE);
+            int retSlot = allocSlot();
+            ldLocal(X0, resSlot);
+            if (needsClone(T)) emitCloneValue(T);
+            stLocal(X0, retSlot);
+            ldLocal(X0, gSlot);
+            asm_.bl("h_rt_mutex_unlock");
+            ldLocal(X0, retSlot);
+            bitsToResult(T);
+            return;
+        }
+        unsupported(e->loc, "Mutex has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::MutexGuard) {
+        TypePtr T = guardPayload("MutexGuard payload");
+        if (name == "get") {
+            evalExpr(e->a);
+            asm_.ldr(X0, X0, H_MTX_VALUE);
+            if (needsClone(T)) emitCloneValue(T);
+            bitsToResult(T);
+            return;
+        }
+        if (name == "set") {
+            int gSlot = allocSlot();
+            evalExpr(e->a);
+            stLocal(X0, gSlot);
+            evalOwned(e->args[0], T);
+            resultToBits(T);
+            ldLocal(X1, gSlot);
+            asm_.str(X0, X1, H_MTX_VALUE);
+            asm_.movz(X0, 0);
+            return;
+        }
+        if (name == "unlock") {
+            evalExpr(e->a);
+            asm_.bl("h_rt_mutex_unlock");
+            return;
+        }
+        unsupported(e->loc, "MutexGuard has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::RwLock) {
+        TypePtr T = guardPayload("RwLock payload");
+        if (name == "read") {
+            evalExpr(e->a);
+            asm_.bl("h_rt_rwlock_read");
+            return;
+        }
+        if (name == "write") {
+            evalExpr(e->a);
+            asm_.bl("h_rt_rwlock_write");
+            return;
+        }
+        if (name == "try_read" || name == "try_write") {
+            int mSlot = allocSlot();
+            evalExpr(e->a);
+            stLocal(X0, mSlot);
+            asm_.bl(name == "try_read" ? "h_rt_rwlock_try_read" : "h_rt_rwlock_try_write");
+            int hasSlot = allocSlot();
+            stLocal(X0, hasSlot);
+            int valSlot = allocSlot();
+            std::string noneL = newLabel("rw_try_none");
+            asm_.movz(X0, 0);
+            ldLocal(X1, hasSlot);
+            asm_.cbz(X1, noneL);
+            ldLocal(X0, mSlot);
+            asm_.bind(noneL);
+            stLocal(X0, valSlot);
+            emitOptionFromSlots(concrete(e->type), hasSlot, valSlot);
+            return;
+        }
+        unsupported(e->loc, "RwLock has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::RwReadGuard) {
+        TypePtr T = guardPayload("RwReadGuard payload");
+        if (name == "get") {
+            evalExpr(e->a);
+            asm_.ldr(X0, X0, H_RW_VALUE);
+            if (needsClone(T)) emitCloneValue(T);
+            bitsToResult(T);
+            return;
+        }
+        if (name == "unlock") {
+            evalExpr(e->a);
+            asm_.bl("h_rt_rwlock_read_unlock");
+            return;
+        }
+        unsupported(e->loc, "RwReadGuard has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::RwWriteGuard) {
+        TypePtr T = guardPayload("RwWriteGuard payload");
+        if (name == "get") {
+            evalExpr(e->a);
+            asm_.ldr(X0, X0, H_RW_VALUE);
+            if (needsClone(T)) emitCloneValue(T);
+            bitsToResult(T);
+            return;
+        }
+        if (name == "set") {
+            int gSlot = allocSlot();
+            evalExpr(e->a);
+            stLocal(X0, gSlot);
+            evalOwned(e->args[0], T);
+            resultToBits(T);
+            ldLocal(X1, gSlot);
+            asm_.str(X0, X1, H_RW_VALUE);
+            asm_.movz(X0, 0);
+            return;
+        }
+        if (name == "unlock") {
+            evalExpr(e->a);
+            asm_.bl("h_rt_rwlock_write_unlock");
+            return;
+        }
+        unsupported(e->loc, "RwWriteGuard has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Condvar) {
+        if (name == "wait") {
+            int cvSlot = allocSlot();
+            evalExpr(e->a);
+            stLocal(X0, cvSlot);
+            int gSlot = allocSlot();
+            evalExpr(e->args[0]);
+            stLocal(X0, gSlot);
+            ldLocal(X0, cvSlot);
+            ldLocal(X1, gSlot);
+            asm_.bl("h_rt_condvar_wait");
+            return;
+        }
+        if (name == "notify_one") {
+            evalExpr(e->a);
+            asm_.bl("h_rt_condvar_notify_one");
+            return;
+        }
+        if (name == "notify_all") {
+            evalExpr(e->a);
+            asm_.bl("h_rt_condvar_notify_all");
+            return;
+        }
+        unsupported(e->loc, "Condvar has no method '" + name + "'");
+    }
+
+    if (rt->kind == TypeKind::Once) {
+        if (name == "call_once") {
+            int oSlot = allocSlot();
+            evalExpr(e->a);
+            stLocal(X0, oSlot);
+            int clSlot = allocSlot();
+            evalExpr(e->args[0]);
+            stLocal(X0, clSlot);
+            ldLocal(X0, oSlot);
+            ldLocal(X1, clSlot);
+            asm_.bl("h_rt_once_call_once");
+            return;
+        }
+        if (name == "is_done") {
+            evalExpr(e->a);
+            asm_.bl("h_rt_once_is_done");
+            return;
+        }
+        unsupported(e->loc, "Once has no method '" + name + "'");
+    }
+
+    unsupported(e->loc, "no builtin method '" + name + "' on type '" + typeToString(rt) + "'");
+}
+
 void NativeCodegen::evalMethodCall(const ExprPtr& e) {
     ExprPtr recv = e->a;
     TypePtr rt = concrete(recv->type);
@@ -7461,6 +7742,13 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
                 return;
             }
             unsupported(e->loc, "JoinHandle has no method '" + name + "'");
+        }
+        if (rt->kind == TypeKind::Mutex || rt->kind == TypeKind::MutexGuard ||
+            rt->kind == TypeKind::RwLock || rt->kind == TypeKind::RwReadGuard ||
+            rt->kind == TypeKind::RwWriteGuard || rt->kind == TypeKind::Condvar ||
+            rt->kind == TypeKind::Once) {
+            emitSyncMethod(e, rt, name);
+            return;
         }
         if (rt->kind == TypeKind::Array) {
             emitArrayMethod(e, rt, name);
