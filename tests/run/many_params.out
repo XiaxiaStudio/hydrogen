@@ -1,0 +1,19 @@
+sum9=285
+sum12=650
+recur=20
+nested=569
+join9=abcdefghi
+bools=6
+describe=d|36|1|42|23|7|5
+describe2=e|36|0|3|9|30|30
+clone=[1, 2] [1, 2, 3]
+arg:a
+arg:b
+arg:c
+arg:d
+arg:e
+arg:f
+arg:g
+arg:h
+arg:i
+order=285
