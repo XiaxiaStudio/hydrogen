@@ -131,15 +131,16 @@ fn demo_orbit_xy(cx: Int, cy: Int, rx: Int, ry: Int, tilt: Float, theta: Float) 
     }
 }
 
-fn demo_add_ellipse(
+// Draw the orbit arc from angle `from` to `to` (radians) as a polyline.
+fn demo_add_arc(
     cmds: Array<GfxCmd>, cx: Int, cy: Int, rx: Int, ry: Int, tilt: Float, color: Int,
-    segments: Int,
+    from: Float, to: Float, segments: Int,
 ) -> Array<GfxCmd> {
     var out = cmds
-    var prev = demo_orbit_xy(cx, cy, rx, ry, tilt, 0.0)
+    var prev = demo_orbit_xy(cx, cy, rx, ry, tilt, from)
     var i = 1
     while i <= segments {
-        let t = (i.to_float() / segments.to_float()) * 2.0 * PI
+        let t = from + (to - from) * (i.to_float() / segments.to_float())
         let p = demo_orbit_xy(cx, cy, rx, ry, tilt, t)
         out.push(gfx_draw_line(prev.x, prev.y, p.x, p.y, color))
         prev = p
@@ -223,12 +224,47 @@ fn demo_scene(st: DemoState, input: InputState, elapsed_ms: Int, fps_now: Int) -
     cmds.push(gfx_text(W - 28 - gfx_text_width("v1.1.0", 1), 22, "v1.1.0", orbit_col, 1))
     cmds.push(gfx_draw_line(28, 68, W - 28, 68, GRID))
 
-    // Animated hydrogen atom on the left.
+    // Animated hydrogen atom on the left. Depth: the orbit is drawn in two
+    // passes - the back half (theta in (pi, 2*pi), sin < 0) before the H glyph
+    // and the front half (theta in (0, pi), sin >= 0) after it. Electron, its
+    // trail and the satellites pick their pass from sin(theta), so the electron
+    // really disappears behind the H on the far half of the orbit.
     let cx = 205
     let cy = 258
     let tilt = -0.35
-    cmds = demo_add_ellipse(cmds, cx, cy, 182, 64, tilt, track_col, 64)
-    cmds = demo_add_ellipse(cmds, cx, cy, 150, 52, tilt, orbit_col, 72)
+    let spin = st.frame.to_float() * 0.055
+    let sat_speed = 0.018
+
+    // Back halves of the outer track and the main orbit.
+    cmds = demo_add_arc(cmds, cx, cy, 182, 64, tilt, track_col, PI, 2.0 * PI, 32)
+    cmds = demo_add_arc(cmds, cx, cy, 150, 52, tilt, orbit_col, PI, 2.0 * PI, 36)
+
+    // Satellites behind the H.
+    var si = 0
+    while si < 3 {
+        let sa = st.frame.to_float() * sat_speed + si.to_float() * 2.0944
+        if sa.sin() < 0.0 {
+            let sp = demo_orbit_xy(cx, cy, 182, 64, tilt, sa)
+            cmds = demo_add_disc(cmds, sp.x, sp.y, 4, orbit_col)
+        }
+        si += 1
+    }
+
+    // Electron trail + electron when they are on the far (back) half.
+    var ti = 3
+    while ti >= 1 {
+        let ta = spin - ti.to_float() * 0.16
+        if ta.sin() < 0.0 {
+            let tp = demo_orbit_xy(cx, cy, 150, 52, tilt, ta)
+            cmds = demo_add_disc(cmds, tp.x, tp.y, 3 + ti, trail_col)
+        }
+        ti -= 1
+    }
+    let ep = demo_orbit_xy(cx, cy, 150, 52, tilt, spin)
+    if spin.sin() < 0.0 {
+        cmds = demo_add_disc(cmds, ep.x, ep.y, 11, elec_col)
+        cmds = demo_add_disc(cmds, ep.x - 3, ep.y - 3, 4, ELECTRON_HI)
+    }
 
     // Big "H" letter (shadow + white bars).
     cmds.push(gfx_fill_rect(cx - 66, cy - 81, 30, 170, SHADOW))
@@ -238,27 +274,35 @@ fn demo_scene(st: DemoState, input: InputState, elapsed_ms: Int, fps_now: Int) -
     cmds.push(gfx_fill_rect(cx + 40, cy - 85, 30, 170, TEXT))
     cmds.push(gfx_fill_rect(cx - 70, cy - 14, 140, 28, TEXT))
 
-    // Satellite dots slowly moving on the outer track.
-    var si = 0
+    // Front halves of the orbits (drawn over the glyph).
+    cmds = demo_add_arc(cmds, cx, cy, 182, 64, tilt, track_col, 0.0, PI, 32)
+    cmds = demo_add_arc(cmds, cx, cy, 150, 52, tilt, orbit_col, 0.0, PI, 36)
+
+    // Satellites in front of the H.
+    si = 0
     while si < 3 {
-        let ang = st.frame.to_float() * 0.018 + si.to_float() * 2.0944
-        let sp = demo_orbit_xy(cx, cy, 182, 64, tilt, ang)
-        cmds = demo_add_disc(cmds, sp.x, sp.y, 4, orbit_col)
+        let sa = st.frame.to_float() * sat_speed + si.to_float() * 2.0944
+        if sa.sin() >= 0.0 {
+            let sp = demo_orbit_xy(cx, cy, 182, 64, tilt, sa)
+            cmds = demo_add_disc(cmds, sp.x, sp.y, 4, orbit_col)
+        }
         si += 1
     }
 
-    // Electron with a short fading trail on the main orbit.
-    let ang = st.frame.to_float() * 0.055
-    var ti = 3
+    // Front trail + electron when they are on the near (front) half.
+    ti = 3
     while ti >= 1 {
-        let ta = ang - ti.to_float() * 0.16
-        let tp = demo_orbit_xy(cx, cy, 150, 52, tilt, ta)
-        cmds = demo_add_disc(cmds, tp.x, tp.y, 3 + ti, trail_col)
+        let ta = spin - ti.to_float() * 0.16
+        if ta.sin() >= 0.0 {
+            let tp = demo_orbit_xy(cx, cy, 150, 52, tilt, ta)
+            cmds = demo_add_disc(cmds, tp.x, tp.y, 3 + ti, trail_col)
+        }
         ti -= 1
     }
-    let ep = demo_orbit_xy(cx, cy, 150, 52, tilt, ang)
-    cmds = demo_add_disc(cmds, ep.x, ep.y, 11, elec_col)
-    cmds = demo_add_disc(cmds, ep.x - 3, ep.y - 3, 4, ELECTRON_HI)
+    if spin.sin() >= 0.0 {
+        cmds = demo_add_disc(cmds, ep.x, ep.y, 11, elec_col)
+        cmds = demo_add_disc(cmds, ep.x - 3, ep.y - 3, 4, ELECTRON_HI)
+    }
 
     // Telemetry panel.
     cmds.push(gfx_fill_rect(420, 92, 272, 290, PANEL_BG))
