@@ -58,6 +58,7 @@
 
 ## 6. 1.1.0（2026-12-20：源文件扩展名 `.hydro`）
 
+- [x] npm 发布：`@xiaxia212/hydrogen@1.1.0` 发布到 registry.npmjs.org（latest；tarball shasum 4ed4296e…；从 registry 安装验证 version/hello；repository/homepage/bugs 绑定 GitHub 仓库；首次发布含 npm `0.0.0-stage` 占位版本）
 - [x] 扩展名全量切换：783 个 `.hy` → `.hydro`；`src/` 中扩展名/后缀/模板/扫描/LSP 全部更新；导入自动补全为 `.hydro`（783 个 .hy → .hydro；src/ 扩展名/后缀/模板/扫描/LSP 更新；import 自动补全 .hydro）
 - [x] 本地门禁：`make clean && make -j4` 0 warnings；`tests/run_tests.py` 618/0；`tests/native_diff.py` 403/403；x64 套件 307/0；语料 200=199/1；stability 44；games 38；windows 本地 765；dwarf 272；pe64 3802；fmt 通过（make clean -j4 0 warnings；618/0；403/403；307/0；200=199/1；44；38；765；272；3802；fmt 通过）
 - [x] 远程门禁：真实 Windows `run_windows_tests.py --host win` 768/0、`run_game_tests.py --windows-host win` 51/0、`remote_run.py --suite x64` 173/0/0；WSL2 真实 x86-64 x64 220/0/0、corpus 182/0/0；（按等价远程命令逐项执行）（真实 Windows 768/0、games 51/0、remote x64 173/0/0；WSL2 x64 220/0/0、corpus 182/0/0；selftest with hosts 23/0）

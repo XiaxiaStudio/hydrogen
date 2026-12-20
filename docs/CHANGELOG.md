@@ -8,6 +8,7 @@
 
 - 新增 npm 包 `@xiaxia212/hydrogen`（`npm/`）：Node 启动器（`bin/hydrogen.js`，透传参数/IO/退出码）+ linux-arm64 预编译 `hydrogen` 二进制（`prepack` 时由 `npm/scripts/prepare-package.js` 校验版本并拷贝，`prebuilds/` 不入库）；`package.json` 的 `repository`/`homepage`/`bugs` 绑定 <https://github.com/XiaxiaStudio/hydrogen>，MIT 许可。
 - 本地验证：`npm pack`（5 文件、1.7 MB）、离线 `npm install -g xiaxia212-hydrogen-1.1.0.tgz`、`hydrogen version`/`run` 与启动器缺二进制/退出码透传路径均通过。本地 PATH 注册 = `~/.local/bin/hydrogen` 软链（源码构建）；`npm install -g @xiaxia212/hydrogen` 安装全局 `hydrogen` shim。
+- **已发布**（2026-12-20 19:40 +08）：`@xiaxia212/hydrogen@1.1.0` 发布到 registry.npmjs.org，`dist-tags.latest = 1.1.0`；tarball shasum `4ed4296e3548137602bb2a0aff88b1037333a447`（5 文件，未打包 4,078,501 字节）；从 registry 实际安装到临时 prefix 验证 `hydrogen version` = 1.1.0、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`；registry 元数据 repository/homepage/bugs 指向 GitHub 仓库。首次发布同时生成 `0.0.0-stage` 占位版本（npm staged publishing 机制，非 latest）。
 
 ### Changed（破坏性）
 
