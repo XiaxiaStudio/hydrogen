@@ -37,16 +37,10 @@
 import "audio.hy"
 import "cptr.hy"
 
-// --- ALSA (prototypes in alsa_min.h) ---------------------------------------
-extern "C" fn snd_pcm_open(ppcm: Int, name: String, stream: Int, mode: Int) -> Int;
-extern "C" fn snd_pcm_set_params(
-    pcm: Int, format: Int, access: Int, channels: Int, rate: Int, soft_resample: Int, latency: Int,
-) -> Int;
-extern "C" fn snd_pcm_writei(pcm: Int, buffer: Int, size: Int) -> Int;
-extern "C" fn snd_pcm_recover(pcm: Int, err: Int, silent: Int) -> Int;
-extern "C" fn snd_pcm_drain(pcm: Int) -> Int;
-extern "C" fn snd_pcm_close(pcm: Int) -> Int;
-extern "C" fn snd_strerror(errnum: Int) -> String;
+// The ALSA FFI declarations live in a platform-gated module (see
+// alsa_ffi.linux.hy): on x86_64-windows they become zero-returning stubs, so
+// the portable gfx backend can import alsa.hy harmlessly there.
+import "alsa_ffi.linux.hy"
 
 // ALSA enums (asoundlib.h / pcm.h): SND_PCM_STREAM_PLAYBACK = 0,
 // SND_PCM_FORMAT_S16_LE = 2, SND_PCM_ACCESS_RW_INTERLEAVED = 3.

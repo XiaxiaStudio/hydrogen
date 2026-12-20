@@ -28,37 +28,11 @@
 import "gfx.hy"
 import "cptr.hy"
 
-// --- Xlib (prototypes in x11_min.h) ----------------------------------------
-extern "C" fn XOpenDisplay(name: Int) -> Int;
-extern "C" fn XCloseDisplay(display: Int) -> Int;
-extern "C" fn XDefaultScreen(display: Int) -> Int;
-extern "C" fn XDefaultVisual(display: Int, screen: Int) -> Int;
-extern "C" fn XDefaultDepth(display: Int, screen: Int) -> Int;
-extern "C" fn XRootWindow(display: Int, screen: Int) -> Int;
-extern "C" fn XCreateSimpleWindow(
-    display: Int, parent: Int, x: Int, y: Int, w: Int, h: Int, border_width: Int, border: Int,
-) -> Int;
-extern "C" fn XStoreName(display: Int, window: Int, name: String) -> Int;
-extern "C" fn XSelectInput(display: Int, window: Int, mask: Int) -> Int;
-extern "C" fn XMapWindow(display: Int, window: Int) -> Int;
-extern "C" fn XCreateGC(display: Int, drawable: Int, mask: Int, values: Int) -> Int;
-extern "C" fn XFreeGC(display: Int, gc: Int) -> Int;
-extern "C" fn XSetForeground(display: Int, gc: Int, pixel: Int) -> Int;
-extern "C" fn XFillRectangle(
-    display: Int, drawable: Int, gc: Int, x: Int, y: Int, w: Int, h: Int,
-) -> Int;
-extern "C" fn XDrawLine(
-    display: Int, drawable: Int, gc: Int, x1: Int, y1: Int, x2: Int, y2: Int,
-) -> Int;
-extern "C" fn XDrawPoint(display: Int, drawable: Int, gc: Int, x: Int, y: Int) -> Int;
-extern "C" fn XSync(display: Int, discard: Int) -> Int;
-extern "C" fn XFlush(display: Int) -> Int;
-extern "C" fn XPending(display: Int) -> Int;
-extern "C" fn XNextEvent(display: Int, event: Int) -> Int;
-extern "C" fn XLookupString(event: Int, buffer: Int, nbytes: Int, keysym: Int, status: Int) -> Int;
-extern "C" fn XInternAtom(display: Int, name: String, only_if_exists: Int) -> Int;
-extern "C" fn XSetWMProtocols(display: Int, window: Int, protocols: Int, count: Int) -> Int;
-extern "C" fn XDestroyWindow(display: Int, window: Int) -> Int;
+// The Xlib FFI declarations live in a platform-gated module: on non-Linux
+// targets (x86_64-windows) its `extern "C"` declarations are rewritten into
+// zero-returning H stubs before Sema, so importing x11.hy is harmless there
+// (x11_open() then returns its clean "cannot open display" error).
+import "x11_ffi.linux.hy"
 
 // X11 event type numbers (X11/X.h).
 const X11_EVENT_KEY_PRESS: Int = 2
@@ -199,6 +173,25 @@ struct X11Window {
     ascii_buf: Int,
     keysym_buf: Int,
     atom_buf: Int,
+}
+
+// Zeroed handle used by the portable backend when the X11 backend is not
+// selected (the warning-free placeholder for a Win32 window).
+fn x11_dummy() -> X11Window {
+    X11Window {
+        display: 0,
+        window: 0,
+        gc: 0,
+        screen: 0,
+        width: 0,
+        height: 0,
+        wm_delete: 0,
+        event_buf: 0,
+        scratch: 0,
+        ascii_buf: 0,
+        keysym_buf: 0,
+        atom_buf: 0,
+    }
 }
 
 // Open the display and create a simple window of `w` x `h` pixels.

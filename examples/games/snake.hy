@@ -9,7 +9,7 @@
 // Controls (interactive): arrow keys / WASD to steer, R to restart after game
 // over, Esc to quit.  Headless input scripts use the same key names.
 import "../../stdlib/gfx/gfx.hy"
-import "../../stdlib/gfx/x11.hy"
+import "../../stdlib/gfx/backend.hy"
 import "game_common.hy"
 
 const SNAKE_COLS: Int = 24
@@ -252,17 +252,18 @@ const SNAKE_DEFAULT_SCRIPT: String = "frames 90\n" + "frame 6 keydown up\n" + "f
     "frame 46 keyup down\n" + "frame 62 keydown right\n" + "frame 64 keyup right\n"
 
 const SNAKE_USAGE: String = "Hydrogen Snake -- gfx example\n" +
-    "usage: hydrogen run examples/games/snake.hy --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- [options]\n" +
+    "usage (Linux): hydrogen run examples/games/snake.hy --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- [options]\n" +
+    "usage (Windows): hydrogen build --target=x86_64-windows examples/games/snake.hy -o snake.exe --include stdlib/gfx/win32_min.h --link kernel32 --link user32 --link gdi32 --link winmm\n" +
     "  --headless             run without a window (default)\n" +
-    "  --interactive          open an X11 window (arrows/WASD, R restart, Esc quit)\n" +
+    "  --interactive          open a window (X11 on Linux, User32/GDI on Windows) (arrows/WASD, R restart, Esc quit)\n" +
     "  --frames N             headless frame count (default 90)\n" +
     "  --checkpoints SPEC     frames to render, e.g. 0,15,30 or all (default 0,15,...,89)\n" +
     "  --out DIR              save checkpoint PNGs into DIR\n" +
     "  --script PATH          headless input script (see docs/GAME_DEV.md)\n" +
     "  --seed N               deterministic RNG seed (default 7)\n" +
     "  --fps N                interactive frame rate (default 30)\n" +
-    "  --audio                enable generated SFX through ALSA (default off)\n" +
-    "  --audio-device NAME    ALSA PCM device (default \"default\"; \"null\" for tests)\n" +
+    "  --audio                enable generated SFX (ALSA on Linux, WinMM on Windows; default off)\n" +
+    "  --audio-device NAME    audio device (default \"default\"; \"null\" = silent test sink)\n" +
     "  --help                 show this help\n"
 
 fn snake_run_headless(args: GameArgs, script: InputScript) -> Int {
@@ -353,7 +354,7 @@ fn snake_run_interactive(args: GameArgs) -> Int {
     if args.audio {
         sfx = game_sfx_bank()
     }
-    match x11_open("Hydrogen Snake", SNAKE_W, SNAKE_H) {
+    match gfx_window_open("Hydrogen Snake", SNAKE_W, SNAKE_H) {
         Result::Ok(win) => {
             var g = snake_init(args.seed)
             var input = gfx_input_state_new()
@@ -362,7 +363,7 @@ fn snake_run_interactive(args: GameArgs) -> Int {
             var last_audio_ms = monotonic_ms()
             var running = true
             while running {
-                let evs = x11_poll_events(win)
+                let evs = gfx_window_poll(win)
                 input = gfx_input_begin_frame(input)
                 input = gfx_input_apply(input, evs)
                 if input.quit || gfx_key_down(input, GFX_KEY_ESC) {
@@ -381,7 +382,7 @@ fn snake_run_interactive(args: GameArgs) -> Int {
                             ga = game_audio_play(ga, GAME_SFX_EAT, 0)
                         }
                     }
-                    x11_present(win, SNAKE_BG, snake_scene(g), noimg)
+                    gfx_window_present(win, SNAKE_BG, snake_scene(g), noimg)
                     if args.audio {
                         let now_ms = monotonic_ms()
                         let nframes = game_audio_frames_for_ms(now_ms - last_audio_ms)
@@ -394,7 +395,7 @@ fn snake_run_interactive(args: GameArgs) -> Int {
                 }
                 sleep_ms(frame_ms)
             }
-            x11_close(win)
+            gfx_window_close(win)
             if args.audio {
                 let fin = game_audio_finish(ga)
                 if fin.len() > 0 {

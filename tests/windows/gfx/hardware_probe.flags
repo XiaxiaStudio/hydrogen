@@ -1,0 +1,1 @@
+--include stdlib/gfx/win32_min.h --link kernel32 --link user32 --link gdi32 --link winmm
