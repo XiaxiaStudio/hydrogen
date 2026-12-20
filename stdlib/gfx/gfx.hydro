@@ -1,0 +1,38 @@
+// Hydrogen gfx library -- pure-H 2D game toolkit (headless first).
+//
+// Import this umbrella module from programs or tests, for example:
+//   import "../../stdlib/gfx/gfx.hydro"          (from tests/run/*.hydro)
+//   import "../../stdlib/gfx/gfx.hydro"          (from examples/games/*.hydro)
+//   import "stdlib/gfx/gfx.hydro"                (relative to the importing file)
+//
+// Modules (all in this directory, flat namespace):
+//   color.hydro    RGBA8888 0xAARRGGBB helpers, constants, alpha blending
+//   bytes.hydro    byte <-> one-byte string helpers for binary data
+//   font.hydro     8x8 bitmap font (ASCII 32..126 + placeholder), text metrics
+//   image.hydro    Image value type, pixel access, hashing
+//   zlib.hydro     CRC-32, Adler-32, zlib inflate (stored/fixed/dynamic), stored compressor
+//   png.hydro      PNG encoder (RGBA/RGB) and decoder
+//   bmp.hydro      BMP encoder (24/32-bit) and decoder (8/24/32-bit)
+//   wav.hydro      WAV PCM16 decoder
+//   canvas.hydro   Canvas value ops, GfxCmd command lists, software rasterizer, PPM save
+//   input.hydro    InputState, InputEvent, scripted headless input
+//   headless.hydro deterministic checkpoints, PNG capture, hash lines
+//   assets.hydro   load/save helpers
+//   audio.hydro    pure-H PCM audio: clips, voices, mixer, soft sink
+//   x11.hydro      optional X11 window backend via extern "C" (import separately:
+//               requires --include stdlib/gfx/x11_min.h --link X11)
+//   alsa.hydro     optional ALSA PCM output backend via extern "C" (import
+//               separately: requires --include stdlib/gfx/alsa_min.h --link asound)
+import "color.hydro"
+import "bytes.hydro"
+import "font.hydro"
+import "image.hydro"
+import "zlib.hydro"
+import "png.hydro"
+import "bmp.hydro"
+import "wav.hydro"
+import "canvas.hydro"
+import "input.hydro"
+import "headless.hydro"
+import "assets.hydro"
+import "audio.hydro"

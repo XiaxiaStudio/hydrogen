@@ -55,7 +55,7 @@ KIND_LABELS = {
 class Case:
     kind: str
     stem: str
-    hy: pathlib.Path
+    hydro: pathlib.Path
     dir: pathlib.Path
 
     @property
@@ -64,27 +64,27 @@ class Case:
 
     @property
     def out_path(self) -> pathlib.Path:
-        return self.hy.with_suffix(".out")
+        return self.hydro.with_suffix(".out")
 
     @property
     def err_path(self) -> pathlib.Path:
-        return self.hy.with_suffix(".err")
+        return self.hydro.with_suffix(".err")
 
     @property
     def exit_path(self) -> pathlib.Path:
-        return self.hy.with_suffix(".exit")
+        return self.hydro.with_suffix(".exit")
 
     @property
     def args_path(self) -> pathlib.Path:
-        return self.hy.with_suffix(".args")
+        return self.hydro.with_suffix(".args")
 
     @property
     def in_path(self) -> pathlib.Path:
-        return self.hy.with_suffix(".in")
+        return self.hydro.with_suffix(".in")
 
     @property
     def flags_path(self) -> pathlib.Path:
-        return self.hy.with_suffix(".flags")
+        return self.hydro.with_suffix(".flags")
 
 
 @dataclass
@@ -101,7 +101,7 @@ class CaseResult:
             "status": self.status,
             "detail": self.detail,
             "elapsed_ms": round(self.elapsed_ms, 2),
-            "source": str(self.case.hy.relative_to(ROOT)),
+            "source": str(self.case.hydro.relative_to(ROOT)),
         }
 
 
@@ -135,20 +135,20 @@ def first_diff(golden: bytes, actual: bytes) -> str:
 
 def discover_cases() -> list[Case]:
     cases: list[Case] = []
-    for path in sorted(RUN_DIR.glob("*.hy")):
+    for path in sorted(RUN_DIR.glob("*.hydro")):
         if path.with_suffix(".out").exists():
             cases.append(Case("run", path.stem, path, RUN_DIR))
-    for path in sorted(PROBE_DIR.glob("*.hy")):
+    for path in sorted(PROBE_DIR.glob("*.hydro")):
         if path.with_suffix(".out").exists():
             cases.append(Case("probe", path.stem, path, PROBE_DIR))
-    for path in sorted(NATIVE_DIR.glob("*.hy")):
+    for path in sorted(NATIVE_DIR.glob("*.hydro")):
         if path.with_suffix(".out").exists():
             cases.append(Case("native", path.stem, path, NATIVE_DIR))
-    for path in sorted(COMPILE_FAIL_DIR.glob("*.hy")):
+    for path in sorted(COMPILE_FAIL_DIR.glob("*.hydro")):
         if path.with_suffix(".err").exists():
             cases.append(Case("compile_fail", path.stem, path, COMPILE_FAIL_DIR))
     if PROBE_CF_DIR.is_dir():
-        for path in sorted(PROBE_CF_DIR.glob("*.hy")):
+        for path in sorted(PROBE_CF_DIR.glob("*.hydro")):
             if path.with_suffix(".err").exists():
                 cases.append(Case("probe_compile_fail", path.stem, path, PROBE_CF_DIR))
     return cases
@@ -229,7 +229,7 @@ def run_binary_case(case: Case, timeout: float, compile_timeout: float) -> CaseR
     start = time.perf_counter()
     binary = BIN_DIR / f"{case.kind}_{case.stem}"
     flags = shlex.split(case.flags_path.read_text()) if case.flags_path.exists() else []
-    cmd = [str(HYDROGEN), "build", str(case.hy), "--backend=native", *flags, "-o", str(binary)]
+    cmd = [str(HYDROGEN), "build", str(case.hydro), "--backend=native", *flags, "-o", str(binary)]
     try:
         p = run_cmd(cmd, timeout=compile_timeout)
     except subprocess.TimeoutExpired:
@@ -266,7 +266,7 @@ def run_compile_fail_case(case: Case, compile_timeout: float) -> CaseResult:
     import time
     start = time.perf_counter()
     try:
-        p = run_cmd([str(HYDROGEN), "check", str(case.hy)], timeout=compile_timeout)
+        p = run_cmd([str(HYDROGEN), "check", str(case.hydro)], timeout=compile_timeout)
     except subprocess.TimeoutExpired:
         return CaseResult(case, "fail", "check timed out")
     want = case.err_path.read_text().strip()
@@ -357,10 +357,10 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any]) -> str:
         "backend. This script therefore does **not** build or compare against a C++ reference",
         "implementation. Its oracle is the commit's frozen golden files:",
         "",
-        "- `tests/run/<name>.hy` vs `.out` / `.exit` / `.err` (golden outputs recorded before",
+        "- `tests/run/<name>.hydro` vs `.out` / `.exit` / `.err` (golden outputs recorded before",
         "  the custom reference backend was removed);",
-        "- `tests/native_probes/<name>.hy` vs `.out` / `.exit` / `.err`;",
-        "- `tests/native/<name>.hy` vs `.out` / `.exit` / `.err`;",
+        "- `tests/native_probes/<name>.hydro` vs `.out` / `.exit` / `.err`;",
+        "- `tests/native/<name>.hydro` vs `.out` / `.exit` / `.err`;",
         "- `tests/compile_fail/` and `tests/native_probes/compile_fail/` vs `.err` substrings.",
         "",
         "It is a frozen-golden regression audit, not a live differential comparison against a",
@@ -395,7 +395,7 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any]) -> str:
                 lines += [f"### `{r.case.name}`", "", "```text", r.detail[:4000], "```", ""]
     lines += [
         "",
-        "## 4. Known limitations at this revision (1.0.0)",
+        "## 4. Known limitations at this revision (1.1.0)",
         "",
         "The audit covers everything with committed goldens; the following limitations are",
         "known and are **not** represented as failures here:",

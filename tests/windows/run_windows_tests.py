@@ -3,8 +3,8 @@
 execution of the tests/windows fixtures on a real Windows SSH host.
 
 Local checks (no Windows needed):
-  * builds every tests/windows/*.hy fixture with
-        build/hydrogen build <file.hy> --target=x86_64-windows -o <file>.exe
+  * builds every tests/windows/*.hydro fixture with
+        build/hydrogen build <file.hydro> --target=x86_64-windows -o <file>.exe
     and parses the produced PE32+ image independently (headers, sections,
     import directory / ILT / IAT / hint-name entries, KERNEL32 + SHELL32 +
     WS2_32 functions, 8-byte `FF 25 rel32` stubs and their IAT targets, the h_entry
@@ -31,7 +31,7 @@ Local checks (no Windows needed):
 With --host HOST (or $HYDROGEN_SSH_HOST) the fixtures are additionally built
 locally and executed on that Windows host through tests/tools/remote_run.py
 (stdout bytes / exit code / stderr golden comparison), including the 196608
-byte large.hy output (expected bytes generated here, compared via
+byte large.hydro output (expected bytes generated here, compared via
 remote_run.py --expect-out-file) and the W5 `windows/gfx-hardware-probe` check
 (CreateWindowExW/DIB present/poll and WinMM waveOut open/write/drain report;
 SSH Session 0 cannot verify visible windows or audible output).  W1 fixtures
@@ -97,12 +97,12 @@ GOLDEN_FIXTURES = [
 # locally and probed on the real host, win32_selftest also has a golden).
 FFI_FIXTURES = ([n for n in FIXTURES if n.startswith("ffi/") and n in GOLDEN_FIXTURES] +
                 [n for n in FIXTURES if n.startswith("gfx/")])
-# Compile-fail fixtures: tests/windows/ffi/NAME.hy with NAME.err and no
+# Compile-fail fixtures: tests/windows/ffi/NAME.hydro with NAME.err and no
 # NAME.out (built locally only, must exit 1 with the diagnostic and no binary).
 FFI_REJECT_FIXTURES = [n for n in FIXTURES if n.startswith("ffi/") and n not in GOLDEN_FIXTURES]
 # Built with `hydrogen build --test-mode` (the test-block runner is the program).
 TESTMODE_FIXTURES = ["testmode_pass", "testmode_mixed", "testmode_empty"]
-LARGE_BODY = b"0123456789abcdef" * 12288  # matches tests/windows/large.hy
+LARGE_BODY = b"0123456789abcdef" * 12288  # matches tests/windows/large.hydro
 
 KERNEL32_IMPORTS = [
     "ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc",
@@ -482,7 +482,7 @@ def fixture_flags(name: str) -> list[str]:
 
 def build_windows(tmp: pathlib.Path, name: str,
                   extra: tuple[str, ...] = ()) -> tuple[Optional[pathlib.Path], str]:
-    hy = HERE / f"{name}.hy"
+    hy = HERE / f"{name}.hydro"
     out = tmp / f"{name}.exe"
     out.parent.mkdir(parents=True, exist_ok=True)
     flags = fixture_flags(name)
@@ -503,7 +503,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
         if name in FFI_REJECT_FIXTURES:
             # Compile-fail fixture: must exit 1 with the expected diagnostic
             # and must not write an output binary.
-            hy = HERE / f"{name}.hy"
+            hy = HERE / f"{name}.hydro"
             out = tmp / f"{name}.exe"
             if out.exists():
                 out.unlink()
@@ -538,7 +538,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
             # W5: Windows gfx PEs resolve kernel32/user32/gdi32/winmm + the
             # implicit ucrtbase through the dynamic FFI (UTF-16LE DLL names in
             # .data) and must NOT carry the Linux-only X11/ALSA DLL names
-            # (x11_ffi.linux.hy / alsa_ffi.linux.hy are platform-gated stubs).
+            # (x11_ffi.linux.hydro / alsa_ffi.linux.hydro are platform-gated stubs).
             pe = Pe(exe.read_bytes())
             dsec = pe.section(".data")
             raw = exe.read_bytes()[dsec["raw_offset"]:dsec["raw_offset"] + dsec["raw_size"]]
@@ -568,8 +568,8 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
     if "hello" in fixtures:
         cli = tmp / "cli"
         cli.mkdir()
-        hello = cli / "hello.hy"
-        hello.write_text((HERE / "hello.hy").read_text(encoding="utf-8"), encoding="utf-8")
+        hello = cli / "hello.hydro"
+        hello.write_text((HERE / "hello.hydro").read_text(encoding="utf-8"), encoding="utf-8")
         for alias in ("x86_64-windows", "win64", "x64-windows", "x86-64-windows"):
             out = cli / f"alias_{alias.replace('-', '_')}.exe"
             p = run([str(HYDROGEN), "build", str(hello), f"--target={alias}", "-o", str(out)])
@@ -577,16 +577,16 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
             res.check(f"cli/target-alias-{alias}", ok, (p.stderr or p.stdout).strip())
         # Default output name: <stem>.exe in the current directory.
         for f in cli.glob("hello*"):
-            if f.name != "hello.hy":
+            if f.name != "hello.hydro":
                 f.unlink()
-        p = run([str(HYDROGEN), "build", "hello.hy", f"--target={TARGET}"], cwd=cli)
+        p = run([str(HYDROGEN), "build", "hello.hydro", f"--target={TARGET}"], cwd=cli)
         res.check("cli/default-output-exe",
                   p.returncode == 0 and (cli / "hello.exe").exists()
                   and not (cli / "hello").exists() and (cli / "hello.exe").read_bytes()[:2] == b"MZ",
                   (p.stderr or p.stdout).strip())
         # The x86_64-linux target must keep producing an ELF with no .exe suffix.
         (cli / "hello.exe").unlink(missing_ok=True)
-        p = run([str(HYDROGEN), "build", "hello.hy", "--target=x86_64-linux"], cwd=cli)
+        p = run([str(HYDROGEN), "build", "hello.hydro", "--target=x86_64-linux"], cwd=cli)
         elf_ok = False
         if p.returncode == 0 and (cli / "hello").exists():
             b = (cli / "hello").read_bytes()
@@ -594,13 +594,13 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                       and not (cli / "hello.exe").exists())
         res.check("cli/linux-elf-unchanged", elf_ok, (p.stderr or p.stdout).strip())
         # run/test diagnostics for the Windows target.
-        p = run([str(HYDROGEN), "run", "hello.hy", f"--target={TARGET}"], cwd=cli)
+        p = run([str(HYDROGEN), "run", "hello.hydro", f"--target={TARGET}"], cwd=cli)
         res.check("cli/run-diagnostic",
                   p.returncode != 0
                   and "cannot run an x86_64-windows PE executable on this host" in p.stderr
                   and "hello from windows" not in p.stdout,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
-        p = run([str(HYDROGEN), "test", "hello.hy", f"--target={TARGET}"], cwd=cli)
+        p = run([str(HYDROGEN), "test", "hello.hydro", f"--target={TARGET}"], cwd=cli)
         res.check("cli/test-diagnostic",
                   p.returncode != 0
                   and "cannot run an x86_64-windows PE executable on this host" in p.stderr
@@ -608,7 +608,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         # W1 builtins (args/env/read_line/read_file/write_file/now_ms/
         # monotonic_ms/sleep_ms/clock/exec) build into a PE image.
-        w1_hy = cli / "uses_w1.hy"
+        w1_hy = cli / "uses_w1.hydro"
         w1_hy.write_text(
             'fn main() {\n'
             '    let a = args()\n'
@@ -631,7 +631,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   and w1_exe.read_bytes()[:2] == b"MZ",
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         # args() still builds for x86_64-linux as well.
-        args_hy = cli / "uses_args.hy"
+        args_hy = cli / "uses_args.hydro"
         args_hy.write_text('fn main() {\n    let a = args()\n    println("{}", a.len())\n}\n',
                            encoding="utf-8")
         linux_args = cli / "uses_args.bin"
@@ -642,7 +642,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         # W2 threads/Channel/JoinHandle build into PE images (test-mode builds
         # are covered by the testmode_* fixtures above).
-        spawn_hy = cli / "uses_spawn.hy"
+        spawn_hy = cli / "uses_spawn.hydro"
         spawn_hy.write_text('fn main() {\n    let h = spawn(|| { })\n    h.join()\n}\n',
                             encoding="utf-8")
         spawn_exe = cli / "uses_spawn.exe"
@@ -651,7 +651,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   p.returncode == 0 and spawn_exe.exists()
                   and spawn_exe.read_bytes()[:2] == b"MZ",
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
-        chan_hy = cli / "uses_channel.hy"
+        chan_hy = cli / "uses_channel.hydro"
         chan_hy.write_text('fn main() {\n    let ch: Channel<Int> = channel()\n'
                            '    ch.send(1)\n    println("{} {}", ch.len(), ch.try_recv())\n}\n',
                            encoding="utf-8")
@@ -663,7 +663,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         # `hydrogen build --test-mode` emits the test-block runner PE.
         tm_exe = cli / "tm.exe"
-        p = run([str(HYDROGEN), "build", str(HERE / "testmode_pass.hy"), "--test-mode",
+        p = run([str(HYDROGEN), "build", str(HERE / "testmode_pass.hydro"), "--test-mode",
                  f"--target={TARGET}", "-o", str(tm_exe)])
         tm_ok = p.returncode == 0 and tm_exe.exists() and tm_exe.read_bytes()[:2] == b"MZ"
         if tm_ok:
@@ -674,7 +674,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
         res.check("cli/test-mode-build", tm_ok,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         # Sync primitives stay clearly rejected (systems slice / later).
-        sync_hy = cli / "uses_sync.hy"
+        sync_hy = cli / "uses_sync.hydro"
         sync_hy.write_text('fn main() {\n    let m = Mutex::new(1)\n'
                            '    let g = m.lock()\n    println("{}", g.get())\n}\n',
                            encoding="utf-8")
@@ -684,7 +684,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   p.returncode != 0 and not sync_exe.exists()
                   and "not supported by the x86_64-windows target yet" in p.stderr,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
-        tcp_hy = cli / "uses_tcp.hy"
+        tcp_hy = cli / "uses_tcp.hydro"
         tcp_hy.write_text('fn main() {\n    match tcp_listen(12345) {\n'
                           '        Result::Ok(l) => { tcp_close(l); println("ok") }\n'
                           '        Result::Err(e) => println("err {}", e),\n    }\n}\n',
@@ -700,7 +700,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         # W4: extern "C" FFI builds a PE through KERNEL32 dynamic loading
         # (--include stdlib.h for the prototype; --link msvcrt -> msvcrt.dll).
-        ffi_hy = cli / "uses_ffi.hy"
+        ffi_hy = cli / "uses_ffi.hydro"
         ffi_hy.write_text(
             'extern "C" fn abs(x: Int) -> Int;\n\nfn main() {\n'
             '    println("{}", abs(-7))\n}\n', encoding="utf-8")
@@ -818,7 +818,7 @@ def test_windows(res: Results, tmp: pathlib.Path, host: str, fixtures: list[str]
         if remote_dir:
             cmd += ["--remote-dir", remote_dir]
         for n in golden:
-            cmd += ["--fixture", str(HERE / f"{n}.hy")]
+            cmd += ["--fixture", str(HERE / f"{n}.hydro")]
         try:
             p = run(cmd, timeout=900)
         except subprocess.TimeoutExpired:
@@ -829,7 +829,7 @@ def test_windows(res: Results, tmp: pathlib.Path, host: str, fixtures: list[str]
                       (p.stdout + p.stderr).strip()[-2500:])
     if "large" in fixtures:
         exe = tmp / "large.exe"
-        p = run([str(HYDROGEN), "build", str(HERE / "large.hy"), f"--target={TARGET}",
+        p = run([str(HYDROGEN), "build", str(HERE / "large.hydro"), f"--target={TARGET}",
                  "-o", str(exe)])
         if p.returncode != 0 or not exe.exists():
             res.check("windows/large-196kib", False, (p.stderr or p.stdout).strip())

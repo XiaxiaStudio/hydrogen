@@ -31,7 +31,7 @@
 - [x] 从干净工作区构建：`make clean && make -j4`（无警告）；记录编译器/环境版本（0 warnings；g++ 14.2 aarch64 主机）
 - [x] 运行全量本地与远程门禁并保存 `tests/release_check_report.md` 到发布说明附件（报告文件不入库）（本地 `tests/release_check_report.md` 已生成；文件不入库）
 - [x] 验证源码包可构建：`git archive`/GitHub tarball 在临时目录解压后 `make -j4` + 最小 smoke（2026-12-20 发布后：GitHub release 源包 `hydrogen-1.0.0.tar.gz`（2,042,228 字节）解压 → `make -j4` 成功；`hydrogen version` = 1.0.0；ARM64 hello 运行、x86-64 交叉 + qemu 运行、Windows hello.exe 真实主机 `remote_run --transport-test` 全部通过）
-- [x] 运行示例：ARM64/x64 Linux 示例、Windows 示例（远程验证）、游戏示例无头渲染（tests/run、tests/x64、tests/windows、tests/games 覆盖；`examples/hello.hy` 在发布包冒烟中验证）
+- [x] 运行示例：ARM64/x64 Linux 示例、Windows 示例（远程验证）、游戏示例无头渲染（tests/run、tests/x64、tests/windows、tests/games 覆盖；`examples/hello.hydro` 在发布包冒烟中验证）
 - [x] 版本输出：`./build/hydrogen version` = 目标版本；`hydrogen --help` 正确（`Hydrogen (H) 1.0.0`）
 
 ## 3. 打标签与发布
@@ -55,3 +55,13 @@
 - [x] 保持 `0.x` 版本号与 `--prerelease`（0.x 预发布阶段已结束；保留作历史记录）
 - [x] 不宣称“1.0 已发布/完成”；在发布说明中给出 1.0 剩余范围链接（0.x 预发布阶段已结束；保留作历史记录）
 - [x] 与上一 0.x 的变更/测试计数/验证结果对比（0.x 预发布阶段已结束；保留作历史记录）
+
+## 6. 1.1.0（2026-12-20：源文件扩展名 `.hydro`）
+
+- [x] 扩展名全量切换：783 个 `.hy` → `.hydro`；`src/` 中扩展名/后缀/模板/扫描/LSP 全部更新；导入自动补全为 `.hydro`（783 个 .hy → .hydro；src/ 扩展名/后缀/模板/扫描/LSP 更新；import 自动补全 .hydro）
+- [x] 本地门禁：`make clean && make -j4` 0 warnings；`tests/run_tests.py` 618/0；`tests/native_diff.py` 403/403；x64 套件 307/0；语料 200=199/1；stability 44；games 38；windows 本地 765；dwarf 272；pe64 3802；fmt 通过（make clean -j4 0 warnings；618/0；403/403；307/0；200=199/1；44；38；765；272；3802；fmt 通过）
+- [x] 远程门禁：真实 Windows `run_windows_tests.py --host win` 768/0、`run_game_tests.py --windows-host win` 51/0、`remote_run.py --suite x64` 173/0/0；WSL2 真实 x86-64 x64 220/0/0、corpus 182/0/0；（按等价远程命令逐项执行）（真实 Windows 768/0、games 51/0、remote x64 173/0/0；WSL2 x64 220/0/0、corpus 182/0/0；selftest with hosts 23/0）
+- [x] `tests/release_check.py --full` 全绿（含 sanitizer/fuzz/x64-math/pe64）（17/17 PASS；sanitizers 1552.8s、fuzz 270 runs、x64-math 10,873 例、pe64 3802）
+- [ ] 发布：版本号 1.1.0（`src/main.cpp`、`src/lsp.cpp`、README/SPEC/CHANGELOG/ROADMAP）、`docs/RELEASE_NOTES_1.1.0.md`；commit、tag `v1.1.0`、`gh release create v1.1.0`（非 pre-release）；GitHub 源包重建与三平台 hello 冒烟
+- [x] 1.0.0 的 `.hy` 不再接受；迁移步骤见 `docs/RELEASE_NOTES_1.1.0.md` §2 与 `docs/MIGRATION_0.x_to_1.0.md`
+- [x] 自举/x64-64 Windows 调试信息/内联汇编等 L1/1.x 项保持原记录（未纳入 1.1.0）（保持原记录，未纳入 1.1.0）

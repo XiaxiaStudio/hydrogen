@@ -3,21 +3,21 @@
 
 Runs:
   * asset regeneration check (tests/games/make_assets.py --check)
-  * tests/games/game_assets.hy golden (PNG/BMP/WAV decode, roundtrips, errors)
+  * tests/games/game_assets.hydro golden (PNG/BMP/WAV decode, roundtrips, errors)
   * example games (snake/tetris/pong) headless golden runs, default + scripted
   * cross-check of every saved frame PNG with a pure-Python decoder + hash
   * determinism (the same run twice yields identical output)
   * X11: compile-only builds of all examples with --include/--link X11,
-    x11_selftest.hy (pointer helpers + synthetic XEvent decoding, no display),
+    x11_selftest.hydro (pointer helpers + synthetic XEvent decoding, no display),
     and the clean error from --interactive when DISPLAY is unavailable
-  * audio: pure-H mixer self-test (audio_selftest.hy golden + determinism,
+  * audio: pure-H mixer self-test (audio_selftest.hydro golden + determinism,
     volume/pan/clip, loop/fade/rate, WAV clip mixing, soft sink), ALSA
-    compile-only + "null" device roundtrip (alsa_selftest.hy, skipped when
+    compile-only + "null" device roundtrip (alsa_selftest.hydro, skipped when
     libasound is absent), headless --audio runs for all examples with the null
     device (deterministic summary, non-audio output unchanged) and clean audio
     CLI/device errors
 
-The example games import both x11.hy and alsa.hy, so they are built with
+The example games import both x11.hydro and alsa.hydro, so they are built with
 --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11
 --link asound.  Audio is off unless --audio is passed; default golden runs
 never open a sound device.
@@ -56,7 +56,7 @@ GOLDEN = GAMES / "golden"
 SCRIPTS = GAMES / "scripts"
 X11_FLAGS = ["--include", "stdlib/gfx/x11_min.h", "--link", "X11"]
 AUDIO_FLAGS = ["--include", "stdlib/gfx/alsa_min.h", "--link", "asound"]
-# The example games import x11.hy and alsa.hy (via game_common.hy), so both
+# The example games import x11.hydro and alsa.hydro (via game_common.hydro), so both
 # optional backends are linked for every example build.
 GAME_FLAGS = X11_FLAGS + AUDIO_FLAGS
 
@@ -151,7 +151,7 @@ def run_windows_games(res: Results, host: str, remote_dir: str, tmp: pathlib.Pat
     built: dict[str, pathlib.Path] = {}
     for game in ("snake", "tetris", "pong"):
         exe = wtmp / f"{game}.exe"
-        bp = run([str(HYDROGEN), "build", f"examples/games/{game}.hy",
+        bp = run([str(HYDROGEN), "build", f"examples/games/{game}.hydro",
                   "--target=x86_64-windows", "-o", str(exe), *WINDOWS_FLAGS])
         ok = bp.returncode == 0 and exe.exists() and exe.read_bytes()[:2] == b"MZ"
         res.check(f"win/build/{game}", ok,
@@ -450,7 +450,7 @@ def main() -> int:
         rt_dir.mkdir()
         out, ok = run_golden(
             res, "assets/game_assets_golden",
-            [str(HYDROGEN), "run", str(GAMES / "game_assets.hy"), "--", "tests/games/assets", str(rt_dir)],
+            [str(HYDROGEN), "run", str(GAMES / "game_assets.hydro"), "--", "tests/games/assets", str(rt_dir)],
             "game_assets.out",
         )
         if ok:
@@ -491,7 +491,7 @@ def main() -> int:
         for game, label, extra, golden_name in games:
             out_dir = tmp / label
             out_dir.mkdir()
-            cmd = [str(HYDROGEN), "run", f"examples/games/{game}.hy", *GAME_FLAGS, "--", *extra,
+            cmd = [str(HYDROGEN), "run", f"examples/games/{game}.hydro", *GAME_FLAGS, "--", *extra,
                    "--out", str(out_dir)]
             out, ok = run_golden(res, f"examples/{label}", cmd, golden_name)
             if ok:
@@ -503,27 +503,27 @@ def main() -> int:
                           f"{n_frames} frames vs {n_pngs} png files")
 
         # 4. Determinism: repeating a scripted run gives identical output.
-        p1 = run([str(HYDROGEN), "run", "examples/games/snake.hy", *GAME_FLAGS, "--", "--headless",
+        p1 = run([str(HYDROGEN), "run", "examples/games/snake.hydro", *GAME_FLAGS, "--", "--headless",
                   "--frames", "60", "--seed", "27", "--checkpoints", "all"])
-        p2 = run([str(HYDROGEN), "run", "examples/games/snake.hy", *GAME_FLAGS, "--", "--headless",
+        p2 = run([str(HYDROGEN), "run", "examples/games/snake.hydro", *GAME_FLAGS, "--", "--headless",
                   "--frames", "60", "--seed", "27", "--checkpoints", "all"])
         res.check("examples/deterministic_repeat",
                   p1.returncode == 0 and p1.stdout == p2.stdout and len(p1.stdout) > 0,
                   f"rc={p1.returncode}/{p2.returncode} equal={p1.stdout == p2.stdout}")
 
         # 5. Argument errors are clean and non-fatal.
-        bad = run([str(HYDROGEN), "run", "examples/games/snake.hy", *GAME_FLAGS, "--", "--frames", "5",
+        bad = run([str(HYDROGEN), "run", "examples/games/snake.hydro", *GAME_FLAGS, "--", "--frames", "5",
                    "--checkpoints", "9"])
         res.check("examples/bad_checkpoint",
                   bad.returncode == 1 and "checkpoint" in bad.stdout and "panic" not in bad.stderr,
                   f"rc={bad.returncode}\n{bad.stdout}\n{bad.stderr}")
-        bad2 = run([str(HYDROGEN), "run", "examples/games/pong.hy", *GAME_FLAGS, "--", "--bogus"])
+        bad2 = run([str(HYDROGEN), "run", "examples/games/pong.hydro", *GAME_FLAGS, "--", "--bogus"])
         res.check("examples/bad_argument",
                   bad2.returncode == 1 and "unknown argument" in bad2.stdout,
                   f"rc={bad2.returncode}\n{bad2.stdout}\n{bad2.stderr}")
 
         # 6. Audio: pure-H mixer self-test (no FFI) + ALSA backend + example flags.
-        asr = run([str(HYDROGEN), "run", "tests/games/audio_selftest.hy"])
+        asr = run([str(HYDROGEN), "run", "tests/games/audio_selftest.hydro"])
         if asr.returncode != 0:
             res.check("audio/selftest", False,
                       f"rc={asr.returncode}\nstderr:\n{asr.stderr[:1500]}\nstdout:\n{asr.stdout[:1500]}")
@@ -630,7 +630,7 @@ def main() -> int:
         else:
             audio_dir = tmp / "audio"
             audio_dir.mkdir()
-            ab = run([str(HYDROGEN), "build", "tests/games/alsa_selftest.hy", "-o",
+            ab = run([str(HYDROGEN), "build", "tests/games/alsa_selftest.hydro", "-o",
                       str(audio_dir / "alsa_selftest"), *AUDIO_FLAGS])
             res.check("audio/alsa_compile",
                       ab.returncode == 0 and (audio_dir / "alsa_selftest").exists(),
@@ -655,7 +655,7 @@ def main() -> int:
         # Headless --audio with the null device: deterministic summary, frame
         # lines byte-identical to the run without audio; all three examples
         # drive their SFX hooks.
-        base_cmd = [str(HYDROGEN), "run", "examples/games/snake.hy", *GAME_FLAGS, "--",
+        base_cmd = [str(HYDROGEN), "run", "examples/games/snake.hydro", *GAME_FLAGS, "--",
                     "--headless", "--frames", "90", "--checkpoints", "0,45,89"]
         base_run = run(base_cmd)
         audio_cmd1 = base_cmd + ["--audio", "--audio-device", "null"]
@@ -683,7 +683,7 @@ def main() -> int:
                       "tests/games/scripts/pong_match.input", "--checkpoints", "none",
                       "--audio", "--audio-device", "null"], 700 * 1470),
         ):
-            gp = run([str(HYDROGEN), "run", f"examples/games/{game}.hy", *GAME_FLAGS, "--", *extra])
+            gp = run([str(HYDROGEN), "run", f"examples/games/{game}.hydro", *GAME_FLAGS, "--", *extra])
             glines = gp.stdout.splitlines()
             gm = re.search(r"^audio frames=(\d+) hash=([0-9a-f]{16})$", glines[-1]) if glines else None
             ok_g = (gp.returncode == 0 and not gp.stderr.strip() and gm is not None and
@@ -694,12 +694,12 @@ def main() -> int:
         res.check("audio/headless_null_deterministic", ok_headless, detail)
 
         # Audio CLI/device errors are clean (exit 1, message on stdout, no panic).
-        bad_dev = run([str(HYDROGEN), "run", "examples/games/snake.hy", *GAME_FLAGS, "--",
+        bad_dev = run([str(HYDROGEN), "run", "examples/games/snake.hydro", *GAME_FLAGS, "--",
                        "--headless", "--frames", "30", "--checkpoints", "none", "--audio",
                        "--audio-device", "hydrogen_no_such_device"])
-        missing = run([str(HYDROGEN), "run", "examples/games/snake.hy", *GAME_FLAGS, "--",
+        missing = run([str(HYDROGEN), "run", "examples/games/snake.hydro", *GAME_FLAGS, "--",
                        "--headless", "--audio-device"])
-        empty = run([str(HYDROGEN), "run", "examples/games/snake.hy", *GAME_FLAGS, "--",
+        empty = run([str(HYDROGEN), "run", "examples/games/snake.hydro", *GAME_FLAGS, "--",
                      "--headless", "--audio-device", ""])
         ok_cli = (
             bad_dev.returncode == 1 and
@@ -725,7 +725,7 @@ def main() -> int:
             build_ok = True
             details = []
             for game in ("snake", "tetris", "pong"):
-                bp = run([str(HYDROGEN), "build", f"examples/games/{game}.hy", "-o",
+                bp = run([str(HYDROGEN), "build", f"examples/games/{game}.hydro", "-o",
                           str(x11_dir / game), *GAME_FLAGS])
                 ok = bp.returncode == 0 and (x11_dir / game).exists()
                 build_ok = build_ok and ok
@@ -740,7 +740,7 @@ def main() -> int:
                           bp.returncode == 0 and "frame=9" in bp.stdout and not bp.stderr.strip(),
                           f"rc={bp.returncode}\n{bp.stdout}\n{bp.stderr}")
             # Self-test (pointer helpers + synthetic XEvent decoding, no X server needed).
-            sp = run([str(HYDROGEN), "run", "tests/games/x11_selftest.hy", *X11_FLAGS])
+            sp = run([str(HYDROGEN), "run", "tests/games/x11_selftest.hydro", *X11_FLAGS])
             got_lines = sp.stdout.splitlines()
             want_lines = (GOLDEN / "x11_selftest.out").read_text().splitlines()
             ok = sp.returncode == 0 and len(got_lines) == len(want_lines)
@@ -759,7 +759,7 @@ def main() -> int:
             res.check("x11/selftest", ok, detail)
             # Without DISPLAY, --interactive must fail cleanly (no crash/panic).
             if not os.environ.get("DISPLAY"):
-                ip = run([str(HYDROGEN), "run", "examples/games/snake.hy", *GAME_FLAGS, "--",
+                ip = run([str(HYDROGEN), "run", "examples/games/snake.hydro", *GAME_FLAGS, "--",
                           "--interactive"], timeout=20)
                 res.check("x11/interactive_without_display",
                           ip.returncode == 1 and "cannot open display" in ip.stdout and

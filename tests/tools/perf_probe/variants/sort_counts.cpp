@@ -1,5 +1,5 @@
 // Mirrors the runtime heapsort in src/native_rt_str.cpp (emitArrSort) on the
-// sort.hy input and reports the number of comparator calls and sift steps.
+// sort.hydro input and reports the number of comparator calls and sift steps.
 // This is how the instruction model in docs/PERF_PLAN.md is derived.
 #include <cstdint>
 #include <cstdio>

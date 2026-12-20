@@ -1,4 +1,4 @@
-/* Minimal X11 prototypes for the Hydrogen gfx X11 backend (x11.hy).
+/* Minimal X11 prototypes for the Hydrogen gfx X11 backend (x11.hydro).
  *
  * The X11 development headers are not required: Hydrogen's FFI scanner reads
  * this file to validate prototypes.  All pointer parameters are written as

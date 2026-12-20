@@ -29,7 +29,7 @@ while IFS= read -r f; do
         sanitizer_hit=1
     fi
     rm -f "$err"
-done < <(find tests/run tests/compile_fail tests/test_blocks tests/native tests/fmt examples -name '*.hy' | sort)
+done < <(find tests/run tests/compile_fail tests/test_blocks tests/native tests/fmt examples -name '*.hydro' | sort)
 if [ "$sanitizer_hit" -ne 0 ]; then
     echo "frontend sanitizer scan failed"
     exit 1
@@ -37,7 +37,7 @@ fi
 
 echo "[2b/3] native backend build scan (sanitized compiler) ..."
 mkdir -p .hydrogen/sanitize_native
-for f in tests/native/*.hy tests/native_probes/*.hy tests/run/*.hy; do
+for f in tests/native/*.hydro tests/native_probes/*.hydro tests/run/*.hydro; do
     err="$(mktemp)"
     ASAN_OPTIONS=detect_leaks=0 ./build/hydrogen_asan build "$f" --backend=native \
         -o .hydrogen/sanitize_native/bin >/dev/null 2>"$err" || true
@@ -63,7 +63,7 @@ runtime_tests=(
     json_builtins sys_builtins
 )
 for t in "${runtime_tests[@]}"; do
-    f="tests/run/$t.hy"
+    f="tests/run/$t.hydro"
     if ! ASAN_OPTIONS=detect_leaks=0 \
         ./build/hydrogen_asan run "$f" --backend=native >/dev/null 2>/tmp/hydrogen_sanitize_err.txt; then
         echo "SANITIZER PIPELINE FAILURE: $f"

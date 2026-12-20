@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate stdlib/gfx/font_data.hy: an original 8x8 bitmap font.
+"""Generate stdlib/gfx/font_data.hydro: an original 8x8 bitmap font.
 
 Each glyph is drawn as up to 8 rows of 5 columns (columns 0..4 of the 8x8
 cell; columns 5..7 stay blank).  Bit 7 of a row byte is the leftmost pixel.
@@ -15,7 +15,7 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-OUT = ROOT / "stdlib" / "gfx" / "font_data.hy"
+OUT = ROOT / "stdlib" / "gfx" / "font_data.hydro"
 
 # 5 columns x up to 8 rows; '#' = ink, '.' = background.
 GLYPHS: dict[str, list[str]] = {

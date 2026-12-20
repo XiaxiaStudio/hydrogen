@@ -3,7 +3,7 @@
 
 Builds every positive fixture in tests/x64 with
 
-    build/hydrogen build <file.hy> --target=x86_64-linux -o <bin>
+    build/hydrogen build <file.hydro> --target=x86_64-linux -o <bin>
 
 in a deliberately minimal environment (PATH=/nonexistent, CXX=/nonexistent) to
 prove that neither compilation nor execution shells out to an assembler,
@@ -13,7 +13,7 @@ then executed under qemu-x86_64 (or natively on an x86-64 host), checking
 stdout, exit status and (for panic fixtures) stderr.
 
 Fixtures:
-  tests/x64/*.hy              positive tests; .out = expected stdout,
+  tests/x64/*.hydro              positive tests; .out = expected stdout,
                               .exit = expected exit status (default 0),
                               .err = required stderr substring (default none,
                               in which case stderr must be empty).
@@ -48,7 +48,7 @@ Fixtures:
                               DT_NEEDED/DT_RUNPATH, eager binding,
                               R_X86_64_JUMP_SLOT relocations, .dynsym) instead
                               of the static two-PT_LOAD check.
-  tests/x64/ffi/*.hy          FFI fixtures linked against the committed
+  tests/x64/ffi/*.hydro          FFI fixtures linked against the committed
                               freestanding x86-64 DSO tests/x64/ffi/
                               libhffi_dso.so (assembled from ffi_dso.s; no C
                               compiler/linker needed at test time).  `.out` =
@@ -56,7 +56,7 @@ Fixtures:
                               `.err` = expected compile diagnostic substring
                               (exit 1, no binary).  `{FFI_DIR}` in a .flags file
                               expands to the absolute fixture directory.
-  tests/x64/unsupported/*.hy  negative tests; must fail to compile with exit
+  tests/x64/unsupported/*.hydro  negative tests; must fail to compile with exit
                               status 1 and an "x64 backend: ..." diagnostic
                               containing the .err substring, without writing a
                               binary and without crashing.
@@ -556,7 +556,7 @@ def diff_text(expected: str, actual: str) -> str:
 
 
 def args_prog_output(argv: list[str]) -> str:
-    """Expected stdout of tests/x64/args.hy when invoked with `argv`."""
+    """Expected stdout of tests/x64/args.hydro when invoked with `argv`."""
     lines = [f"len={len(argv) + 1}", "has_prog=true", f"rest={len(argv)}"]
     for i, a in enumerate(argv, start=1):
         lines.append(f"arg[{i}]=[{a}]")
@@ -712,7 +712,7 @@ def test_positive(
     res: Results, tmp: pathlib.Path, qemu: Optional[str]
 ) -> None:
     # Program-run working directory contents shared by all positive fixtures:
-    # `.hydrogen/` (used by io.hy) and an executable text script without a
+    # `.hydrogen/` (used by io.hydro) and an executable text script without a
     # shebang (so exec("./noexec_fixture") exercises the /bin/sh ENOEXEC
     # fallback, matching the ARM64 runtime_io_edges probe).
     (tmp / ".hydrogen").mkdir(exist_ok=True)
@@ -728,7 +728,7 @@ def test_positive(
     # qemu on another host an x86-64 sysroot is required (see find_x64_sysroot).
     dynamic_runtime_ok = on_x86_host or (qemu is not None and sysroot is not None)
     warned_dynamic_skip = False
-    for hy in sorted(X64_DIR.glob("*.hy")):
+    for hy in sorted(X64_DIR.glob("*.hydro")):
         name = f"x64/{hy.name}"
         base = hy.with_suffix("")
         out_file = base.with_suffix(".out")
@@ -830,7 +830,7 @@ def test_positive(
 
 
 def test_unsupported(res: Results, tmp: pathlib.Path) -> None:
-    for hy in sorted(UNSUPPORTED_DIR.glob("*.hy")):
+    for hy in sorted(UNSUPPORTED_DIR.glob("*.hydro")):
         name = f"x64/unsupported/{hy.name}"
         base = hy.with_suffix("")
         err_file = base.with_suffix(".err")
@@ -864,9 +864,9 @@ def test_unsupported(res: Results, tmp: pathlib.Path) -> None:
 
 
 def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
-    """FFI tests beyond the system libc/libm fixtures in tests/x64/*.hy.
+    """FFI tests beyond the system libc/libm fixtures in tests/x64/*.hydro.
 
-    tests/x64/ffi/*.hy link against the committed freestanding x86-64 DSO
+    tests/x64/ffi/*.hydro link against the committed freestanding x86-64 DSO
     tests/x64/ffi/libhffi_dso.so (assembled from ffi_dso.s; no C compiler,
     linker or network is needed at test time).  A `{FFI_DIR}` placeholder in
     the fixture's .flags is replaced with the absolute fixture directory.
@@ -880,8 +880,8 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
     archive, the --include requirement, running from another cwd via
     DT_RUNPATH, explicit ABI validation across targets ("sysv" rejected on
     aarch64-linux, "aapcs64"/"win64" rejected on x86_64-linux, "win64"
-    rejected everywhere; see also tests/x64/ffi/ffi_sysv_alias.hy and
-    ffi_abi_aapcs64_rejected.hy), and x86_64-windows FFI staying unsupported.
+    rejected everywhere; see also tests/x64/ffi/ffi_sysv_alias.hydro and
+    ffi_abi_aapcs64_rejected.hydro), and x86_64-windows FFI staying unsupported.
     """
     ffi_dir = FFI_DIR
     dso = ffi_dir / "libhffi_dso.so"
@@ -944,7 +944,7 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
         res.check(name, good, detail)
 
     # --- fixtures in tests/x64/ffi: positives (.out) and negatives (.err) ---
-    for hy in sorted(ffi_dir.glob("*.hy")):
+    for hy in sorted(ffi_dir.glob("*.hydro")):
         base = hy.with_suffix("")
         name = f"x64/ffi/{hy.name}"
         binary = tmp / ("ffi_" + hy.stem + ".bin")
@@ -976,7 +976,7 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
     # --- DSO metadata: SONAME -> DT_NEEDED, library dir -> DT_RUNPATH,
     # imported symbols present in .dynsym with JUMP_SLOT relocations ---
     meta_bin = tmp / "ffi_dso_meta.bin"
-    p = build_with(ffi_dir / "ffi_dso.hy", meta_bin, fixture_flags(ffi_dir / "ffi_dso.hy"))
+    p = build_with(ffi_dir / "ffi_dso.hydro", meta_bin, fixture_flags(ffi_dir / "ffi_dso.hydro"))
     if p.returncode != 0 or not meta_bin.exists():
         res.check("ffi/dso-elf-metadata", False, f"build failed: {p.stderr}")
     else:
@@ -998,7 +998,7 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
 
     # --- --ffi-abi precedence: --include header prototype (s32/u32/s64/...)
     # > builtin table > raw default; CLI --ffi-abi overrides the header ---
-    ov_hy = ffi_dir / "ffi_override.hy"
+    ov_hy = ffi_dir / "ffi_override.hydro"
     raw_expected = "neg=4294967289\nadd=4294967279\n"
     raw_bin = tmp / "ffi_raw_abi.bin"
     check_run(
@@ -1025,7 +1025,7 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
     math_bin = tmp / "ffi_link_m.bin"
     check_run(
         "ffi/link-m-mapping",
-        build_with(X64_DIR / "ffi_float.hy", math_bin, ["--include", "math.h", "--link", "m"]),
+        build_with(X64_DIR / "ffi_float.hydro", math_bin, ["--include", "math.h", "--link", "m"]),
         math_bin,
         (X64_DIR / "ffi_float.out").read_text(encoding="utf-8"),
     )
@@ -1036,7 +1036,7 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
     cwd_bin = tmp / "ffi_dso_cwd.bin"
     check_run(
         "ffi/dso-run-from-other-cwd",
-        build_with(ffi_dir / "ffi_dso.hy", cwd_bin, fixture_flags(ffi_dir / "ffi_dso.hy")),
+        build_with(ffi_dir / "ffi_dso.hydro", cwd_bin, fixture_flags(ffi_dir / "ffi_dso.hydro")),
         cwd_bin,
         (ffi_dir / "ffi_dso.out").read_text(encoding="utf-8"),
         cwd=other_cwd,
@@ -1069,7 +1069,7 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
         res.check("ffi/dso-no-soname-fallback", not problems, "; ".join(problems))
 
     # --- negative library / header diagnostics (compile errors, exit 1) ---
-    probe_hy = ffi_dir / "ffi_dso.hy"
+    probe_hy = ffi_dir / "ffi_dso.hydro"
     neg_cases = [
         ("ffi/missing-library",
          ["--include", str(hdr), "--link", "-lnope_hffi"],
@@ -1101,10 +1101,10 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
 
     # --- explicit ABI validation across targets ---
     # "C" and the target's native alias are accepted: "aapcs64" on
-    # aarch64-linux is covered by tests/run/ffi_abi_aapcs64.hy and "sysv" on
-    # x86_64-linux by tests/x64/ffi/ffi_sysv_alias.hy. Cross-ABI calls are not
+    # aarch64-linux is covered by tests/run/ffi_abi_aapcs64.hydro and "sysv" on
+    # x86_64-linux by tests/x64/ffi/ffi_sysv_alias.hydro. Cross-ABI calls are not
     # implemented: sysv is rejected for aarch64-linux, aapcs64/win64 for
-    # x86_64-linux (tests/x64/ffi/ffi_abi_aapcs64_rejected.hy), and win64 is
+    # x86_64-linux (tests/x64/ffi/ffi_abi_aapcs64_rejected.hydro), and win64 is
     # rejected everywhere.
     abi_cases = [
         ("ffi/abi-sysv-rejected-aarch64", "aarch64-linux",
@@ -1118,7 +1118,7 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
          'extern "win64" ABI is not supported yet'),
     ]
     for name, tgt, src, needle in abi_cases:
-        src_path = tmp / (name.replace("/", "_") + ".hy")
+        src_path = tmp / (name.replace("/", "_") + ".hydro")
         src_path.write_text(src, encoding="utf-8")
         out_bin = tmp / (name.replace("/", "_") + ".bin")
         if out_bin.exists():
@@ -1137,7 +1137,7 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
 
 
 def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
-    hello = X64_DIR / "hello.hy"
+    hello = X64_DIR / "hello.hydro"
     hello_out = hello.with_suffix(".out").read_text(encoding="utf-8")
     env = minimal_env()
     on_x86_host = host_is_x86_64()
@@ -1230,7 +1230,7 @@ def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
         f"exit={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}",
     )
 
-    p = run_cmd([str(HYDROGEN), "test", str(blocks / "core.hy"), f"--target={TARGET}"],
+    p = run_cmd([str(HYDROGEN), "test", str(blocks / "core.hydro"), f"--target={TARGET}"],
                 cwd=tmp, env=test_env)
     res.check(
         "cli/x64-test-mode-pass",
@@ -1242,7 +1242,7 @@ def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
         f"exit={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}",
     )
 
-    p = run_cmd([str(HYDROGEN), "test", str(blocks / "fail.hy"), f"--target={TARGET}"],
+    p = run_cmd([str(HYDROGEN), "test", str(blocks / "fail.hydro"), f"--target={TARGET}"],
                 cwd=tmp, env=test_env)
     res.check(
         "cli/x64-test-mode-failure-capture",
@@ -1252,7 +1252,7 @@ def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
         f"exit={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}",
     )
 
-    p = run_cmd([str(HYDROGEN), "test", str(blocks / "panic.hy"), f"--target={TARGET}"],
+    p = run_cmd([str(HYDROGEN), "test", str(blocks / "panic.hydro"), f"--target={TARGET}"],
                 cwd=tmp, env=test_env)
     res.check(
         "cli/x64-test-mode-panic-capture",
@@ -1262,7 +1262,7 @@ def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
         f"exit={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}",
     )
 
-    p = run_cmd([str(HYDROGEN), "test", str(blocks / "empty.hy"), f"--target={TARGET}"],
+    p = run_cmd([str(HYDROGEN), "test", str(blocks / "empty.hydro"), f"--target={TARGET}"],
                 cwd=tmp, env=test_env)
     res.check(
         "cli/x64-test-mode-empty-file",
@@ -1312,7 +1312,7 @@ def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
             )
 
     # --- args(): real process arguments reach the x64 binary ---
-    args_hy = X64_DIR / "args.hy"
+    args_hy = X64_DIR / "args.hydro"
     args_bin = tmp / "args.bin"
     p = run_cmd(
         [str(HYDROGEN), "build", str(args_hy), f"--target={TARGET}", "-o", str(args_bin)],
@@ -1363,11 +1363,11 @@ def test_windows_systems_reject(res: Results, tmp: pathlib.Path) -> None:
     msg_hooks = ("no_std-style system hooks (panic handler, global allocator, "
                  "raw_alloc/raw_free) are not supported by the x86_64-windows target yet")
     cases = [
-        ("windows-target-reject-atomics", "systems_atomic_widths.hy", msg_atomic),
-        ("windows-target-reject-array-patterns", "array_patterns_match.hy", msg_array),
-        ("windows-target-reject-set", "set_basics.hy", msg_set),
-        ("windows-target-reject-panic-handler", "systems_panic_handler.hy", msg_hooks),
-        ("windows-target-reject-raw-alloc", "systems_raw_alloc.hy", msg_hooks),
+        ("windows-target-reject-atomics", "systems_atomic_widths.hydro", msg_atomic),
+        ("windows-target-reject-array-patterns", "array_patterns_match.hydro", msg_array),
+        ("windows-target-reject-set", "set_basics.hydro", msg_set),
+        ("windows-target-reject-panic-handler", "systems_panic_handler.hydro", msg_hooks),
+        ("windows-target-reject-raw-alloc", "systems_raw_alloc.hydro", msg_hooks),
     ]
     for name, fixture, needle in cases:
         out = tmp / f"{name}.exe"
@@ -1392,13 +1392,13 @@ def test_windows_systems_builds(res: Results, tmp: pathlib.Path) -> None:
     Windows via remote_run --suite x64 must build here as PE32+ images."""
     env = minimal_env()
     cases = [
-        "systems_raw_ptr_basic.hy",
-        "systems_raw_ptr_layout.hy",
-        "systems_ptr_generics.hy",
-        "systems_ptr_repr_edges.hy",
-        "systems_repr_dyn.hy",
-        "systems_volatile.hy",
-        "systems_layout_queries.hy",
+        "systems_raw_ptr_basic.hydro",
+        "systems_raw_ptr_layout.hydro",
+        "systems_ptr_generics.hydro",
+        "systems_ptr_repr_edges.hydro",
+        "systems_repr_dyn.hydro",
+        "systems_volatile.hydro",
+        "systems_layout_queries.hydro",
     ]
     for fixture in cases:
         name = "windows-target-systems-" + fixture[:-3]
@@ -1422,11 +1422,11 @@ def test_windows_w2_builds(res: Results, tmp: pathlib.Path) -> None:
     stay clearly rejected."""
     env = minimal_env()
     cases = [
-        ("windows-target-w2-thread-handle", "thread_handle.hy", []),
-        ("windows-target-w2-channel", "channel_basic.hy", []),
-        ("windows-target-w2-worker-panic", "thread_panic_join.hy", []),
-        ("windows-target-w2-bounded-channel", "bounded_channel_multi.hy", []),
-        ("windows-target-test-mode", "test_blocks/core.hy", ["--test-mode"]),
+        ("windows-target-w2-thread-handle", "thread_handle.hydro", []),
+        ("windows-target-w2-channel", "channel_basic.hydro", []),
+        ("windows-target-w2-worker-panic", "thread_panic_join.hydro", []),
+        ("windows-target-w2-bounded-channel", "bounded_channel_multi.hydro", []),
+        ("windows-target-test-mode", "test_blocks/core.hydro", ["--test-mode"]),
     ]
     for name, fixture, flags in cases:
         out = tmp / f"{name}.exe"
@@ -1444,7 +1444,7 @@ def test_windows_w2_builds(res: Results, tmp: pathlib.Path) -> None:
     if out.exists():
         out.unlink()
     p = run_cmd(
-        [str(HYDROGEN), "build", str(X64_DIR / "sync_mutex_counter.hy"),
+        [str(HYDROGEN), "build", str(X64_DIR / "sync_mutex_counter.hydro"),
          "--target=x86_64-windows", "-o", str(out)],
         cwd=tmp,
         env=env,
@@ -1463,12 +1463,12 @@ def test_windows_w3_builds(res: Results, tmp: pathlib.Path) -> None:
     output with WS2_32 Winsock imports; no planned-for-W3 rejection left)."""
     env = minimal_env()
     cases = [
-        ("windows-target-w3-tcp", "tcp.hy"),
-        ("windows-target-w3-tcp-loopback", "tcp_loopback.hy"),
-        ("windows-target-w3-tcp-bulk", "tcp_bulk.hy"),
-        ("windows-target-w3-tcp-errors", "tcp_errors.hy"),
-        ("windows-target-w3-tcp-peer-closed", "tcp_peer_closed.hy"),
-        ("windows-target-w3-tcp-numeric-hosts", "tcp_numeric_hosts.hy"),
+        ("windows-target-w3-tcp", "tcp.hydro"),
+        ("windows-target-w3-tcp-loopback", "tcp_loopback.hydro"),
+        ("windows-target-w3-tcp-bulk", "tcp_bulk.hydro"),
+        ("windows-target-w3-tcp-errors", "tcp_errors.hydro"),
+        ("windows-target-w3-tcp-peer-closed", "tcp_peer_closed.hydro"),
+        ("windows-target-w3-tcp-numeric-hosts", "tcp_numeric_hosts.hydro"),
     ]
     for name, fixture in cases:
         out = tmp / f"{name}.exe"
@@ -1507,11 +1507,11 @@ def test_windows_ffi_builds(res: Results, tmp: pathlib.Path) -> None:
         return shlex.split(flags_file.read_text(encoding="utf-8")) if flags_file.exists() else []
 
     cases = [
-        ("windows-target-ffi-extern", X64_DIR / "extern.hy", [b"abs\x00"]),
-        ("windows-target-ffi-float", X64_DIR / "ffi_float.hy", [b"sin\x00", b"fma\x00"]),
-        ("windows-target-ffi-link-name", X64_DIR / "ffi_link_name.hy", [b"strlen\x00", b"atoi\x00"]),
-        ("windows-target-ffi-abi-override", X64_DIR / "ffi_abi_override.hy", [b"atoi\x00"]),
-        ("windows-target-ffi-string", X64_DIR / "ffi_string.hy", [b"getenv\x00", b"strerror\x00"]),
+        ("windows-target-ffi-extern", X64_DIR / "extern.hydro", [b"abs\x00"]),
+        ("windows-target-ffi-float", X64_DIR / "ffi_float.hydro", [b"sin\x00", b"fma\x00"]),
+        ("windows-target-ffi-link-name", X64_DIR / "ffi_link_name.hydro", [b"strlen\x00", b"atoi\x00"]),
+        ("windows-target-ffi-abi-override", X64_DIR / "ffi_abi_override.hydro", [b"atoi\x00"]),
+        ("windows-target-ffi-string", X64_DIR / "ffi_string.hydro", [b"getenv\x00", b"strerror\x00"]),
     ]
     for name, hy, symbols in cases:
         out = tmp / f"{name}.exe"
@@ -1537,7 +1537,7 @@ def test_windows_ffi_builds(res: Results, tmp: pathlib.Path) -> None:
     if plain.exists():
         plain.unlink()
     p = run_cmd(
-        [str(HYDROGEN), "build", str(X64_DIR / "hello.hy"), "--target=x86_64-windows",
+        [str(HYDROGEN), "build", str(X64_DIR / "hello.hydro"), "--target=x86_64-windows",
          "-o", str(plain)],
         cwd=tmp,
         env=env,
@@ -1552,7 +1552,7 @@ def test_windows_ffi_builds(res: Results, tmp: pathlib.Path) -> None:
     res.check("windows-target-nonffi-imports-unchanged", ok, detail)
 
     # --include is still required for extern declarations.
-    inc_hy = tmp / "win_ffi_include_required.hy"
+    inc_hy = tmp / "win_ffi_include_required.hydro"
     inc_hy.write_text('extern "C" fn abs(x: Int) -> Int;\n\nfn main() {\n'
                       '    println("{}", abs(-1))\n}\n', encoding="utf-8")
     inc_out = tmp / "win_ffi_include_required.exe"
@@ -1575,7 +1575,7 @@ def test_windows_ffi_builds(res: Results, tmp: pathlib.Path) -> None:
     if elf_out.exists():
         elf_out.unlink()
     p = run_cmd(
-        [str(HYDROGEN), "build", str(X64_DIR / "extern.hy"), "--target=x86_64-windows",
+        [str(HYDROGEN), "build", str(X64_DIR / "extern.hydro"), "--target=x86_64-windows",
          "--include", "stdlib.h", "--link", "libc.so.6", "-o", str(elf_out)],
         cwd=tmp,
         env=env,
@@ -1592,7 +1592,7 @@ def test_windows_ffi_builds(res: Results, tmp: pathlib.Path) -> None:
     var_h = tmp / "win_ffi_variadic.h"
     var_h.write_text("int snprintf(char *buf, unsigned long long n, const char *fmt, ...);\n",
                      encoding="utf-8")
-    var_hy = tmp / "win_ffi_variadic.hy"
+    var_hy = tmp / "win_ffi_variadic.hydro"
     var_hy.write_text(
         'extern "C" fn snprintf(buf: Int, n: Int, fmt: String) -> Int;\n\n'
         'fn main() {\n    println("{}", snprintf(0, 0, "x"))\n}\n',

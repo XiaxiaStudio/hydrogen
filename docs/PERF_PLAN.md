@@ -193,7 +193,7 @@ head: cmp x_i, x_n
 
 ### 2.5 sort：80% 在堆排序，58% 在比较器回调
 
-实测分解（`sort.hy` n=2,000,000）：
+实测分解（`sort.hydro` n=2,000,000）：
 
 | 阶段 | 动态指令 | 占比 | 说明 |
 |---|---:|---:|---|
@@ -647,10 +647,10 @@ python3 tests/tools/perf_probe/probe.py   # 指令/周期归因
 
 ### 7.3 在实现任务中补充的测试文件
 
-- `tests/native_probes/bool_array_*.hy`（位/字节打包全套，含边界长度/克隆/相等/方法）；
-- `tests/native_probes/sort_*.hy`（极值/重复/NaN/String）；
-- `tests/native_probes/regalloc_*.hy`（跨调用/地址取用/作用域/参数顺序）；
-- `tests/native/loop_fold_*.hy`（闭式/回绕/回退）与 `tests/native/tailcall_*.hy`、`multi_arg_*.hy`；
+- `tests/native_probes/bool_array_*.hydro`（位/字节打包全套，含边界长度/克隆/相等/方法）；
+- `tests/native_probes/sort_*.hydro`（极值/重复/NaN/String）；
+- `tests/native_probes/regalloc_*.hydro`（跨调用/地址取用/作用域/参数顺序）；
+- `tests/native/loop_fold_*.hydro`（闭式/回绕/回退）与 `tests/native/tailcall_*.hydro`、`multi_arg_*.hydro`；
 - 运行时自测更新：`rt_map_test`（哈希/tombstone/碰撞）、`rt_str_test`（字复制边界）、`rt_json_test`（builder 后逐字节）；
 - `tests/tools/perf_probe/probe.py` 作为性能回归辅助（不作为正确性测试门禁）。
 
@@ -668,7 +668,7 @@ python3 tests/tools/perf_probe/probe.py --section micro
 
 # 2) 手工测单文件（示例）
 gcc -O2 tests/tools/perf_probe/icount.c -o /tmp/icount
-./build/hydrogen build benchmarks/fib.hy --backend=native --release -o /tmp/fib
+./build/hydrogen build benchmarks/fib.hydro --backend=native --release -o /tmp/fib
 /tmp/icount /tmp/fib
 
 # 3) 反汇编（无节头二进制）
@@ -685,17 +685,17 @@ g++ -O3 -DNDEBUG -std=gnu++20 -fwrapv benchmarks/fib.cpp -o /tmp/fib_cpp
 |---|---|
 | `icount.c` | `perf_event_open` 子进程指令/周期计数（无 root/无 perf） |
 | `probe.py` | 一键构建并输出基准/阶段变体/C++ 对照/微基准表 |
-| `variants/sort_gen.hy` | sort 生成阶段（LCG+push） |
-| `variants/sort_nosort.hy` | 生成 + sort（无校验和） |
-| `variants/sort_pushonly.hy` | 纯 push 循环（量化 push/realloc） |
-| `variants/sieve_fill.hy` | filled_array + O(1) 写（量化填充） |
-| `variants/sieve_nocount.hy` | 填充 + 标记循环（无最终计数） |
-| `variants/loop_sum_real.hy` | 真实循环 loop_sum（args 防折叠） |
+| `variants/sort_gen.hydro` | sort 生成阶段（LCG+push） |
+| `variants/sort_nosort.hydro` | 生成 + sort（无校验和） |
+| `variants/sort_pushonly.hydro` | 纯 push 循环（量化 push/realloc） |
+| `variants/sieve_fill.hydro` | filled_array + O(1) 写（量化填充） |
+| `variants/sieve_nocount.hydro` | 填充 + 标记循环（无最终计数） |
+| `variants/loop_sum_real.hydro` | 真实循环 loop_sum（args 防折叠） |
 | `variants/sort_phases.cpp` | C++ sort 三阶段对照（gen/`+sort`/full） |
 | `variants/sieve_layout.cpp` | C++ sieve 三种 Bool 布局（u8/i64/bit）对照 |
 | `variants/loop_sum_real.cpp` | C++ `volatile n` 真实循环对照 |
 | `variants/sort_counts.cpp` | 堆排序操作计数（比较/交换/sift 步数） |
-| `micro/*.hy` | Map/clone/alloc/format/concat 运行时微基准 |
+| `micro/*.hydro` | Map/clone/alloc/format/concat 运行时微基准 |
 
 **测量注意事项**：
 - 共享机器上墙钟可因其他 agent/CPU 频率漂移 2–3x（本次写作期间 08:40 复测就出现过）；请以指令数/周期数和安静环境复测为准，并在报告中注明时间/负载。

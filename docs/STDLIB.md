@@ -4,17 +4,17 @@ This document covers the pure-H standard-library modules under `stdlib/`:
 
 | Module | Contents | Deterministic test fixture |
 |---|---|---|
-| `stdlib/regex.hy` | Small byte-oriented regular-expression engine (`Regex`, `Match`) | `tests/run/stdlib_regex.hy` |
-| `stdlib/datetime.hy` | UTC calendar math and ISO-8601 parsing/formatting (`DateTime`, `CivilDate`) | `tests/run/stdlib_datetime.hy` |
-| `stdlib/log.hy` | Leveled logger with explicit value handles and pluggable sinks (`LogLevel`, `Logger`) | `tests/run/stdlib_log.hy` |
-| `stdlib/httpc.hy` | Minimal HTTP/1.1 client over the TCP builtins (`HttpUrl`, `HttpResponse`) | `tests/run/stdlib_httpc.hy` |
+| `stdlib/regex.hydro` | Small byte-oriented regular-expression engine (`Regex`, `Match`) | `tests/run/stdlib_regex.hydro` |
+| `stdlib/datetime.hydro` | UTC calendar math and ISO-8601 parsing/formatting (`DateTime`, `CivilDate`) | `tests/run/stdlib_datetime.hydro` |
+| `stdlib/log.hydro` | Leveled logger with explicit value handles and pluggable sinks (`LogLevel`, `Logger`) | `tests/run/stdlib_log.hydro` |
+| `stdlib/httpc.hydro` | Minimal HTTP/1.1 client over the TCP builtins (`HttpUrl`, `HttpResponse`) | `tests/run/stdlib_httpc.hydro` |
 
 These modules are ordinary H source files: no compiler changes, no runtime hooks, no new
 builtins. They compile on the default native backend (ARM64 Linux) and on the x86-64 Linux
 backend (`--target=x86_64-linux`); all four fixtures are part of the x86-64 cross-target
 corpus audit and match their goldens there. They avoid features that are ARM64-only or
 rejected by the x86-64 backend (no `Set<T>`, array patterns, `unsafe`, atomics, FFI, or
-threading). `stdlib/httpc.hy` does depend on the TCP builtins, which are not available on
+threading). `stdlib/httpc.hydro` does depend on the TCP builtins, which are not available on
 the x86-64 Windows target yet (Winsock is planned); the other modules are plain H.
 
 ## Importing
@@ -25,23 +25,23 @@ with a path that resolves to the file:
 
 ```hydrogen
 // from a file in the repository root or a project using the stdlib tree
-import "stdlib/regex.hy"
-import "stdlib/datetime.hy"
+import "stdlib/regex.hydro"
+import "stdlib/datetime.hydro"
 
-// from tests/run/*.hy (the checked-in fixtures use this form)
-import "../../stdlib/regex.hy"
+// from tests/run/*.hydro (the checked-in fixtures use this form)
+import "../../stdlib/regex.hydro"
 ```
 
 Each module prefixes its private helpers (`regex_*`, `datetime_*`, `log_*`, `http_*`) so
 public names stay small, but the flat namespace still means a user declaration with the
 same name as a public type/function/constant (for example `struct Match` or `fn parse_url`)
-conflicts with the imported module. `stdlib/log.hy` imports `stdlib/datetime.hy`, so
+conflicts with the imported module. `stdlib/log.hydro` imports `stdlib/datetime.hydro`, so
 importing the logger also makes the datetime declarations visible.
 
-## `stdlib/regex.hy` — regular expressions
+## `stdlib/regex.hydro` — regular expressions
 
 ```hydrogen
-import "../../stdlib/regex.hy"
+import "../../stdlib/regex.hydro"
 
 fn main() -> Int {
     let re = match Regex::new("(\\w+)@(\\w+)\\.com") {
@@ -160,10 +160,10 @@ character is several bytes, so `.` matches one byte and `^.$` does not match `é
   `too many capture groups (limit 32)`, `pattern is nested too deeply (limit 32)`,
   `pattern is too complex (limit 4096 instructions)`
 
-## `stdlib/datetime.hy` — UTC calendar math
+## `stdlib/datetime.hydro` — UTC calendar math
 
 ```hydrogen
-import "../../stdlib/datetime.hy"
+import "../../stdlib/datetime.hydro"
 
 fn main() -> Int {
     let dt = from_unix_ms(1700000000123)
@@ -239,10 +239,10 @@ Accepted input: `YYYY-MM-DD[THH:MM:SS[.fff]][Z]`
 - `now_utc()` is the only function that reads the clock; everything else is pure and
   deterministic.
 
-## `stdlib/log.hy` — leveled logging
+## `stdlib/log.hydro` — leveled logging
 
 ```hydrogen
-import "../../stdlib/log.hy"
+import "../../stdlib/log.hydro"
 
 fn main() -> Int {
     let log = Logger::new(LogLevel::Info)       // stdout, no timestamps
@@ -311,10 +311,10 @@ fn main() -> Int {
   stderr sink, because `tests/run` fixtures must not emit unexpected stderr). The stderr
   sink itself is a one-line wrapper around `eprintln`.
 
-## `stdlib/httpc.hy` — minimal HTTP/1.1 client
+## `stdlib/httpc.hydro` — minimal HTTP/1.1 client
 
 ```hydrogen
-import "../../stdlib/httpc.hy"
+import "../../stdlib/httpc.hydro"
 
 fn main() -> Int {
     // Deterministic helpers (no network):
@@ -417,27 +417,27 @@ fn main() -> Int {
 - DNS resolution and IPv4/IPv6 connectivity are whatever `tcp_connect` provides on the
   target (the x86-64 Linux backend has TCP/DNS/IPv6 client support).
 - On the x86-64 Windows target the TCP builtins (Winsock) are not implemented yet, so
-  `stdlib/httpc.hy` is not usable there even though `parse_url`/`build_request`/
+  `stdlib/httpc.hydro` is not usable there even though `parse_url`/`build_request`/
   `parse_response` are pure H.
 
 ## Tests
 
 The four fixtures are deterministic and offline:
 
-- `tests/run/stdlib_regex.hy` — literals, `.`, quantifiers and greediness, alternation and
+- `tests/run/stdlib_regex.hydro` — literals, `.`, quantifiers and greediness, alternation and
   backtracking, groups and nested groups, replacement (`$0`, `$N`, `$$`, unmatched and
   out-of-range groups, multi-digit groups), classes and negated classes, shorthand and
   escaped literals, anchors, empty-match scanning, UTF-8 byte semantics, pathological
   nested quantifiers, and all compile-error diagnostics/limits.
-- `tests/run/stdlib_datetime.hy` — epoch and pre-epoch conversions, millisecond
+- `tests/run/stdlib_datetime.hydro` — epoch and pre-epoch conversions, millisecond
   round-trips, known dates (2000-02-29, 2038-01-19, 2099, 9999, 1900), civil-day
   conversions, weekdays, leap years and month lengths, date-only and fractional parsing,
   canonical round-trips, and every rejected-input error message.
-- `tests/run/stdlib_log.hy` — level thresholds, all four `log_*` methods, generic `log`,
+- `tests/run/stdlib_log.hydro` — level thresholds, all four `log_*` methods, generic `log`,
   stdout and custom function/closure sinks, injected fixed clocks (epoch and millisecond
   timestamps), timestamp + sink + threshold composition, level name/tag helpers, and
   stderr-logger threshold construction without emitting stderr.
-- `tests/run/stdlib_httpc.hy` — URL parsing and errors, request building (GET/HEAD/POST,
+- `tests/run/stdlib_httpc.hydro` — URL parsing and errors, request building (GET/HEAD/POST,
   header ordering, reserved-header override, IPv6 host header, CRLF-injection rejection,
   method/body validation), response parsing (CRLF/LF, Content-Length truncation/extra,
   chunked decoding incl. extensions/trailers/LF/errors, duplicate headers, HEAD handling,

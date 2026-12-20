@@ -18,7 +18,7 @@
 // Usage:
 //   ffi_demo_dynamic <ffi|cpp|throw> <output-file>
 //
-//   ffi   : tests/run/ffi_demo.hy equivalent (libc strlen/atoi/abs, libm sin/cos)
+//   ffi   : tests/run/ffi_demo.hydro equivalent (libc strlen/atoi/abs, libm sin/cos)
 //   cpp   : calls a user C++ shared library through extern "C" wrappers and
 //           through one Itanium-mangled C++ symbol (needs libffi_proto_cpp.so)
 //   cpp-noext : same as cpp but without the C `int` return sign-extension
@@ -510,7 +510,7 @@ int main(int argc, char** argv) {
                 {"cos", CRet::Double},   // double cos(double)
             };
             needed = {"libc.so.6", "libm.so.6"};
-            description = "tests/run/ffi_demo.hy equivalent";
+            description = "tests/run/ffi_demo.hydro equivalent";
 
             as.bind("_start");
             // strlen("hydrogen")

@@ -6,11 +6,12 @@
 
 > **自 0.5.0-dev 起已彻底移除原 C++ 后端**（`src/codegen.*`、`runtime/h_runtime.hpp`、构建期嵌入运行时流程）：H 程序不再生成 C++，构建与运行不再需要 `g++`/汇编器/链接器/libc/libm（FFI 程序按需动态链接 C/C++ 库）。编译器自身仍以 C++20 实现，因此构建编译器需要 C++20 编译器。
 
-> 版本：**1.0.0**（2026-12-20 正式发布；0.x 预发布历史见 [CHANGELOG.md](docs/CHANGELOG.md)）
-> 版本策略：所有版本保持 `0.x` 预开发编号，完全成型前不发布 1.0；所有 GitHub Release 均标记为 pre-release。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
+> 版本：**1.1.0**（2026-12-20 发布；1.0.0 同日正式发布；0.x 预发布历史见 [CHANGELOG.md](docs/CHANGELOG.md)）
+> **1.1.0 破坏性变更**：源文件扩展名由 `.hy` 改为 **`.hydro`**（不再接受 `.hy`）；`import` 自动补全、平台门控后缀（`.linux.hydro`/`.windows.hydro`）、默认入口 `src/main.hydro` 与全部工具/测试/文档同步更新。这样避免与 GitHub Linguist 已注册的 Hy 语言（`.hy`）冲突。详见 [RELEASE_NOTES_1.1.0.md](docs/RELEASE_NOTES_1.1.0.md)。
+> 版本策略：1.0.0 起为正式版本（按语义化版本发布；0.1.0–0.5.0-dev 为 0.x 预发布阶段）。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
-> 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；原生后端：ARM64 完整 + x86-64 Linux MVP）
-> 测试：主干 `1.0.0` 当前 **618 项**端到端检查全部通过（见第 6 节）；另有 **307 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
+> 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；原生后端：ARM64 Linux + x86-64 Linux + x86-64 Windows）
+> 测试：主干 `1.1.0` 当前 **618 项**端到端检查全部通过（见第 6 节）；另有 **307 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
 
 ---
 
@@ -27,12 +28,12 @@ make fuzz               # 确定性 fuzz 冒烟测试
 make fuzz-campaign      # 可复现大规模变异 fuzz campaign（--cases/--seed）
 make test-large-frame   # 随机大帧程序 ARM64 vs x64 差分验证
 
-./build/hydrogen run examples/hello.hy
-./build/hydrogen run examples/fizzbuzz.hy
-./build/hydrogen build examples/hello.hy -o hello --release
-./build/hydrogen run examples/http_server.hy 8080      # HTTP 服务（Ctrl-C 退出）
-./build/hydrogen run examples/http_client.hy 127.0.0.1 8080 /
-./build/hydrogen build examples/hello.hy --target=x86_64-linux -o hello_x64   # 交叉编译 x86-64 静态 ELF
+./build/hydrogen run examples/hello.hydro
+./build/hydrogen run examples/fizzbuzz.hydro
+./build/hydrogen build examples/hello.hydro -o hello --release
+./build/hydrogen run examples/http_server.hydro 8080      # HTTP 服务（Ctrl-C 退出）
+./build/hydrogen run examples/http_client.hydro 127.0.0.1 8080 /
+./build/hydrogen build examples/hello.hydro --target=x86_64-linux -o hello_x64   # 交叉编译 x86-64 静态 ELF
 qemu-x86_64-static ./hello_x64      # 在 ARM64 主机上可用 qemu 验证；x86-64 主机可直接运行
 ```
 
@@ -51,10 +52,11 @@ cd myapp
 
 ---
 
-## 2. 当前状态（1.0.0）
+## 2. 当前状态（1.1.0）
 
-`1.0.0` 相对 `0.4.0` 的主要变化：
+`1.0.0`/`1.1.0` 相对 `0.4.0` 的主要变化：
 
+- **1.1.0：源文件扩展名 `.hy` → `.hydro`（breaking）**：`.hydro` 成为唯一源文件扩展名；`import "x"` 自动补全为 `x.hydro`；平台门控模块后缀改为 `.linux.hydro`/`.windows.hydro`；默认入口 `src/main.hydro`，`hydrogen new`/`init` 模板同步；`fmt`/`test`/LSP/测试脚本/golden/文档全部跟随；1.0.0 的 `.hy` 源文件需改扩展名并更新显式 import。
 - **单一原生后端**：彻底移除 C++ 后端与生成 C++ 运行时；原生后端成为默认且唯一后端；`--backend=cpp|auto`、`--emit-cpp` 明确拒绝；`hydrogen test` 默认走原生 test 模式
 - **x86-64 Linux 原生后端阶段三 e（全语言面完成：语言/运行时/FFI/迭代器/关联类型/同步原语/系统编程切片/数组模式/Set/调用约定）**：阶段二/三 a/三 b 已补齐聚合/枚举/Option/Result/`?`/match/guard/or-pattern、数组/字符串迭代与完整 String 方法、Array 非闭包方法、`args()`/动态格式/`eprintln`/Float 与聚合格式化/位精确 Float 数学/`const` 惰性初始化；**阶段三 c 新增**闭包/lambda（按值捕获、嵌套/返回、捕获聚合深克隆）、函数值与函数类型（变量/参数/返回/结构体字段/数组/Option/Result/`const`）、Array `map`/`filter`/`reduce`/`any`/`all`/`find`、Option `map`/`and_then` 与 Result `map`/`map_err`（R10 隐藏环境参数 + RAX 间接调用 ABI，见 docs/X64_BACKEND.md §12）。**阶段三 d 新增**泛型函数单态化（泛型调用泛型/递归/嵌套泛型/闭包内泛型）、泛型 struct/enum 方法与关联函数、impl 实例/静态方法、trait 静态分派与默认方法（`Self`、泛型 impl、多 trait、默认方法互调/捕获 self）、方法级类型参数与 trait 约束（见 docs/X64_BACKEND.md §13）。**阶段三 e 新增** `Map<K,V>`（`Map {}` 字面量、`m[k]` 读/赋值/复合赋值、len/is_empty/insert/get/contains_key/remove/clear/keys/values、格式化、顺序无关相等、深克隆/值语义、泛型与聚合键、闭包/函数值、`const`、Map 内数组增长写回；见 docs/X64_BACKEND.md §14）；**IO/时间/进程/环境 + JSON**（`read_file`/`write_file`/`env`/`read_line`/`now_ms`/`monotonic_ms`/`sleep_ms`/`exec`/`clock` + `Json` 解析/序列化/最短浮点/访问器/相等/格式化，见 §15）。**线程/Channel/TLS/test 模式**（clone/futex/FS-base TLS、JoinHandle panic 传播、无界/有界 Channel 阻塞/try/关闭、`hydrogen test --target=x86_64-linux`，见 §17）；**TCP/DNS/IPv6**（`tcp_connect`/`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`，/etc/hosts + resolv.conf DNS A/AAAA + CNAME/TC→TCP/重试、IPv6 客户端连接，见 §18）。**FFI/`extern "C"` 与动态 ELF64**（SysV ABI 含 >6 整数/>8 浮点栈参数、`--include`/`--ffi-abi`/`--link`/DSO 校验、PT_INTERP/PT_DYNAMIC/PLT/GOT/DT_NEEDED/DT_RUNPATH、FS 桥接 glibc TCB；见 §19）；**`Box<T>`/递归类型、`dyn Trait` 特征对象、Int 范围模式与结构体模式**（值语义/深克隆/相等/格式化、vtable 动态分派、对象安全；见 §20）。`tests/x64/run_x64_tests.py` **307 passed, 0 failed**（234 正向/panic 夹具 + 7 `ffi/` 动态夹具 + 12 FFI 元数据/负例检查 + 21 CLI/ELF + 33 Windows 构建/拒绝检查）；跨目标审计 **200 用例：199/200 金标一致 / 1 明确 `x64 backend:` 不支持（aapcs64 ABI 夹具）/ 0 崩溃**。x64 语言面已无剩余 `x64 backend:` 不支持项（数组模式、`Set<T>`、系统钩子见 §24；调用约定/`#[link_name]` 见 SPEC §4.9；`Array.sort` 与 ARM64 一致无用户比较器）；真实 x86-64 主机（WSL2 真实内核见第 6 节）验证，裸机未实测
 - **正确性/稳定性修复（本轮）**：修复 ARM64 条件融合短路语义 bug（`if (1+1==3) && (1/0==0)` 曾错误进入 then 分支；现 `canFuseCond` 与 `emitCondBranch` 精确一致，复合条件回退通用求值）；修复运行时普通数组/`filled_array` 容量整数溢出（`filled_array(1, INT64_MAX)` 曾 SIGSEGV；现数组容量上限 2^28、单次分配上限 4GiB，超限 `panic: out of memory` 退出 101）；`rt_barr` 位打包、x64 均验证通过
@@ -68,7 +70,7 @@ cd myapp
 - **Box<T> 与递归类型（ARM64）**：内建 `Box<T>`（8 字节堆单元；`Box::new(expr)`、`get()` 深克隆取值、`set(v)` 原地替换（要求可变位置）；let/赋值/实参/返回/字段/枚举负载/数组/`filled_array`/Map 值/闭包捕获/const 全部深克隆；`==`/`!=` 结构相等；格式化 `Box(<payload>)`）；允许通过 `Box`/`Option<Box<T>>` 的递归 struct/enum（链表/二叉树），仍拒绝 by-value 递归；用户自定义同名 `Box` 类型在程序作用域内遮蔽内建（兼容既有语料）；支持 trait impl for `Box<T>`、LSP hover/completion、SPEC 更新；x64 给出明确 `x64 backend:` 不支持诊断；+3 run、+10 compile_fail、fmt 覆盖
 - **关联类型与泛型 trait 方法（ARM64）**：trait 内 `type Item;`（可带 bound）、impl `type Item = T;`（支持 `Self`/impl 泛型/关联类型），投影 `Self::Item`/`T::Item`/`Wrap::Item`/`<T as Trait>::Item` 可用于签名、字段、别名、局部注解与泛型实参；归一化/统一/推断；泛型 trait 方法（`fn map<U: Show>(self, ...)`、impl 覆盖、默认方法体、方法级 bound、调用推断）；dyn Trait 对关联类型/泛型方法报对象安全错误；LSP 关联类型与泛型 trait 方法 hover/definition；SPEC §7.2；+3 run、+12 compile_fail、fmt 覆盖；x64 整 trait 前置拒绝（`x64 backend: associated types in traits are not supported ...` / `generic trait methods ...`）。限制：仅静态分派；泛型 trait 参数、关联类型默认值、where/相等约束、supertrait、turbofish 未做；用户自定义 Iterator/IntoIterator 协议待做。
 - **dyn Trait 特征对象（ARM64）**：`dyn Trait` 类型与强制转换（具体类型须实现 trait，未实现/未知 trait/非 trait 报清晰诊断；`let d = x` 需类型标注）；堆对象 cell + vtable 动态分发（多 trait、默认方法、trait 默认方法返回 dyn、`Float` 接收者、>8 参数、泛型 `T: Trait` 以 `dyn Trait` 实例化并动态分发）；值语义深克隆（let/赋值/实参/返回/字段/枚举负载/数组/Map/闭包捕获/const/`Box<dyn>` get/set）；`==`/`!=` 仅限同一 `dyn Trait` 静态类型（不同类型 id 不相等；相同类型且负载不可比较时受控 panic `cannot compare trait objects: ...`），格式化经 vtable（不可打印 `<unprintable>`）；对象安全诊断（泛型 trait/方法、非 self 方法、参数/返回含 `Self`、关联类型、trait 名作类型、dyn 上静态/固有/可变方法）；LSP hover/定义；+4 run、+12 compile_fail、fmt 覆盖；x64 明确 `x64 backend:` 不支持
-- **游戏/应用 profile（纯 H 库，Linux ARM64/x64 + Windows W5）**：`stdlib/gfx/` —— RGBA8888 `Canvas`（value 操作）与 `GfxCmd` 保留命令+光栅器（游戏每帧渲染）、8x8 位图字体与 UTF-8 占位、PNG 编解码（zlib inflate stored/fixed/dynamic、5 种过滤、ct 0/2/3/4/6 深度 8，非隔行；尺寸/像素/内存上限与损坏输入清晰错误）、BMP 8/24/32 编解码、WAV PCM16 单/双声道解码、CRC32/Adler32/存储式 zlib、脚本输入（帧/键/鼠标/滚轮/退出）与按键边沿、无头帧捕获/哈希、X11 FFI 后端（`x11.hy` + `x11_ffi.linux.hy` + `x11_min.h`，`--link X11`）与 Windows 后端（`win32.hy` + `win32_ffi.windows.hy` + `win32_min.h`，`--link kernel32 user32 gdi32 winmm`，WndProc 为运行时 Win64 thunk）；便携 `backend.hy` 让同一游戏源码三平台构建（`--include x11_min.h --link X11` 或 `--include win32_min.h --link kernel32 --link user32 --link gdi32 --link winmm`）；无 DISPLAY 清晰错误；呈现用 Rect/Line/Point 回退，XImage blit 待 FFI >8 参数）；示例 `examples/games/{snake,tetris,pong}.hy`（无头脚本化 + `--interactive`）；`docs/GAME_DEV.md`。**音频**：`audio.hy` 纯 H Q15 混音器（AudioClip/AudioVoice/AudioMixer/AudioSoftSink；WAV 载入/合成音效、变调、音量/声像、循环/淡入淡出、饱和混音、确定性渲染）与 `alsa.hy` ALSA FFI 后端（`--link asound`；无设备清晰 Err、`null` 插件可通）；示例 `--audio`/`--audio-device`（默认静音，既有 golden 不变）；测试 38 项 + `game_audio` 夹具（x64 亦匹配）。限制：bump allocator 不回收；真实扬声器输出需交互桌面试听（本机无设备；WinMM 属 W5）；仅最近邻重采样/无硬件混音；大资源用值 Canvas 会占用较多内存；真实窗口/输入需桌面手动验证。
+- **游戏/应用 profile（纯 H 库，Linux ARM64/x64 + Windows W5）**：`stdlib/gfx/` —— RGBA8888 `Canvas`（value 操作）与 `GfxCmd` 保留命令+光栅器（游戏每帧渲染）、8x8 位图字体与 UTF-8 占位、PNG 编解码（zlib inflate stored/fixed/dynamic、5 种过滤、ct 0/2/3/4/6 深度 8，非隔行；尺寸/像素/内存上限与损坏输入清晰错误）、BMP 8/24/32 编解码、WAV PCM16 单/双声道解码、CRC32/Adler32/存储式 zlib、脚本输入（帧/键/鼠标/滚轮/退出）与按键边沿、无头帧捕获/哈希、X11 FFI 后端（`x11.hydro` + `x11_ffi.linux.hydro` + `x11_min.h`，`--link X11`）与 Windows 后端（`win32.hydro` + `win32_ffi.windows.hydro` + `win32_min.h`，`--link kernel32 user32 gdi32 winmm`，WndProc 为运行时 Win64 thunk）；便携 `backend.hydro` 让同一游戏源码三平台构建（`--include x11_min.h --link X11` 或 `--include win32_min.h --link kernel32 --link user32 --link gdi32 --link winmm`）；无 DISPLAY 清晰错误；呈现用 Rect/Line/Point 回退，XImage blit 待 FFI >8 参数）；示例 `examples/games/{snake,tetris,pong}.hydro`（无头脚本化 + `--interactive`）；`docs/GAME_DEV.md`。**音频**：`audio.hydro` 纯 H Q15 混音器（AudioClip/AudioVoice/AudioMixer/AudioSoftSink；WAV 载入/合成音效、变调、音量/声像、循环/淡入淡出、饱和混音、确定性渲染）与 `alsa.hydro` ALSA FFI 后端（`--link asound`；无设备清晰 Err、`null` 插件可通）；示例 `--audio`/`--audio-device`（默认静音，既有 golden 不变）；测试 38 项 + `game_audio` 夹具（x64 亦匹配）。限制：bump allocator 不回收；真实扬声器输出需交互桌面试听（本机无设备；WinMM 属 W5）；仅最近邻重采样/无硬件混音；大资源用值 Canvas 会占用较多内存；真实窗口/输入需桌面手动验证。
 - **系统编程 L0 切片：unsafe/裸指针/volatile/布局（ARM64 + x64）**：`unsafe { ... }` 块与 `unsafe fn`（safe 代码禁止解引用/指针算术/volatile/调用 unsafe fn，稳定诊断）；裸指针 `*const T`/`*mut T`（`addr_of`/`addr_of_mut`、`*p` 读写、`read`/`write`、`add`/`sub`/`offset`/`byte_add`/`byte_sub`、`is_null`、`as` 整数↔指针/指针↔指针转换、`*mut`→`*const` 隐式协变、地址相等）；volatile `read_volatile`/`write_volatile`（单次 `ldr`/`str`，无硬件屏障）；布局 `#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`（可组合；实际运行时字段布局/对齐/打包访问）与编译期常量 `size_of::<T>()`/`align_of::<T>()`/`offset_of::<T>("field")`（类型/字段可知校验）；LSP hover/completion；SPEC §14；+5 run、+10 compile_fail、fmt 覆盖；x64 完成（2026-12-20，§23：8 字节地址指针、按布局字段偏移/非对齐访问、指针类型键与 needsClone=false、完整语义与 ARM64 一致）；Windows 整程序前置拒绝（`x64 backend: unsafe blocks/functions, raw pointers, volatile access, layout queries, and repr attributes are not supported by the x86_64-windows target yet`）。限制：无生命周期/别名/边界/空指针运行时检查（文档化契约）；原子/屏障、调用约定属性、`no_std` core/分配器钩子、内联汇编/naked 属后续切片。
 - **系统编程 L0 钩子切片（ARM64）**：`#[panic_handler]`（顶层 `fn(String) -> Never`，静态注册；接管全部 panic/assert/运行时 panic/线程 panic/test 模式捕获，默认 `panic: <msg>`+exit 101 被抑制；处理器返回则 BRK）；内建 trait `Allocator`（`alloc(self, size: Int) -> *mut Bool` / `dealloc(self, ptr: *mut Bool, size: Int)`，`*mut Bool` 为 1 字节原始内存视图，无 realloc 钩子——`h_rt_realloc` 由 alloc+复制+dealloc 组合）；`#[global_allocator]` 标注工厂 `fn() -> T`（T 实现 `Allocator`、非泛型），入口在 `_start` 调用工厂、后续全部堆增长（String/Array/Map/Set/Box/闭包/迭代器/Channel/同步/原子/dyn/FFI）路由到钩子并零初始化，引导期分配仍走原生 bump；unsafe 内建 `raw_alloc(size: Int) -> *mut Bool`/`raw_free(ptr, size)`（匿名 mmap 页取整、16 字节对齐、零初始化，长度隐藏于头，失败返回 null 不 panic；不触碰 H 堆）；+5 run（panic handler 自定义退出、assert、OOM、自定义池分配器多线程、raw_alloc 往返/对齐/零初始化）、+10 compile_fail、fmt 覆盖；SPEC §14.7；x64/Windows 整程序前置拒绝（`x64 backend: no_std-style system hooks (panic handler, global allocator, raw_alloc/raw_free) are not supported by the x64 backend yet`；Windows `... x86_64-windows target yet`）。限制：无 freestanding/no-std libcore/固定无分配容器/输出钩子/`alloc_error_handler`/realloc 钩子/按类型或线程分配器；钩子内不可分配 H 堆值；托管运行时仍必需。
 - **数组模式（ARM64）**：`[p1, p2, ...]` 固定长度与可选 rest `..`/`..name`（任意位置；`[first, ..rest]`/`[..init, last]`/`[a, .., z]`/`[..]`/`[..all]`）；rest 绑定为 `Array<T>` 深克隆快照；元素支持完整嵌套模式（字面量/范围/or/绑定/结构体/枚举/Option/Result/嵌套数组），用于 `match`/`if let`/`while let`/guard/结构体字段/泛型/闭包；类型与重复绑定诊断、多 rest 拒绝；穷尽性按长度+元素精确判定（`[..]`/`[..name]` 不可反驳并触发不可达 arm 诊断；有限长度展开上限 512 保守非穷尽，绝不假穷尽）；x64/Windows 整程序前置拒绝（`x64 backend: array patterns are not supported by the x64 backend yet`）；SPEC §5.4；+4 run、+7 compile_fail、fmt/LSP 覆盖。
@@ -77,9 +79,9 @@ cd myapp
 - **同步原语（ARM64 + x64，1.0 L0）**：`Mutex<T>`/`MutexGuard<T>`（`Mutex::new`/`lock`/`try_lock`/`with(|v| ...)`；guard `get`/`set`/`unlock`）、`RwLock<T>`（`read`/`write`/`try_read`/`try_write`；读/写 guard）、`Condvar`（`wait(guard)->guard`/`notify_one`/`notify_all`，seq-futex 无丢失唤醒、允许虚假唤醒）、`Once`（`Once::new`/`call_once(|| ...)`/`is_done`）；句柄复制共享堆单元（bump 不回收）；futex+原子（`ldaxr/stlxr/ldar/stlr`）块/唤醒、TPIDR_EL0 持有者身份；自死锁/错误解锁有稳定 panic 文本（如 `cannot lock a Mutex already held by this thread`）；无 Drop/无 poisoning（worker panic 持锁退出则锁保持锁定，已文档化）；LSP hover；SPEC §8 同步原语；+6 run、+10 compile_fail、fmt 覆盖；x64 完成（2026-12-20，§22：`Asm::xchg`/`lock cmpxchg` 原子原语、futex/owner id=FS+1、22 个 x64 夹具、语料 6 例解锁）；Windows 前置拒绝（`... x86_64-windows target yet`）。限制：无定时等待/`try_wait`、Condvar 仅配 Mutex、无写者优先、RwLock 读中升级写/双解锁边界见 SPEC。
 - **迭代器协议（ARM64）**：预注册 `Iterator<T>` 内建惰性值（堆状态机 `[next_fn, clone_fn, state...]`，按元素类型特化 next/clone）；源：`Array.iter()/into_iter()`、`String.iter()/into_iter()`（字节 1 字节 String）、`(a..b)/(a..=b).iter()/into_iter()`、`Map.iter()/into_iter()`→`Iterator<IterPair<K,V>>`、`Map.keys_iter()/values_iter()`；惰性适配器 `map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`（`rev` 为急切：收集-反转-返回数组迭代器）；消费 `next`/`collect`（→`Array<T>`）/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth`（短路不多拉取）；内建结构体 `IterPair<A,B>`/`Indexed<T>`；值语义快照（每次复制/for/适配器深克隆，`next()` 仅在可变 place 原地推进，临时值/不可变变量报错，闭包捕获只读）；`for x in it`（break/continue/return/?、嵌套、快照、源可变不影响）；泛型/字段/数组/Map/Option/Result/闭包捕获/递归断开；LSP 方法 hover；SPEC §8.1。+4 run、+10 compile_fail、fmt 覆盖；x64 给出清晰 `x64 backend:` 不支持诊断（语料 4 个 iterator run 夹具计为不支持）。限制：无用户自定义 `Iterator`/`IntoIterator` trait、无关联类型、`rev` 急切、无 `sum/min/max/flat_map/peekable/step_by/take_while/skip_while`、collect 仅 Array<T>、Iterator 不可格式化/比较/Map 键、bump 不回收。
 - **调用约定与 `#[link_name]`（SPEC §4.9）**：`extern "C"` 之外支持显式 ABI 别名 `extern "aapcs64"`（aarch64-linux，与 C 同 ABI）与 `extern "sysv"`（x86_64-linux，与 C 同 ABI）；`extern "win64"` 与跨 ABI 调用明确拒绝；`#[link_name = "symbol"]` 将 H 名映射到 C 导入符号（仅 extern 函数、单次、非空字符串；导入符号/头文件原型/`--ffi-abi`/DSO 校验/错误信息均使用映射符号）；fmt/LSP 支持；见 SPEC §4.9。
-- **纯 H 标准库 L1 模块（`stdlib/`）**：`regex.hy`（`Regex::new`/`is_match`/`find`/`find_all`/`replace_all`，支持 `.`/`*`/`+`/`?`/`|`/分组/字符类/锚点/`\d\w\s`，失败记忆化回溯；不 lazy/`{m,n}`/反向引用/环视/Unicode 类）、`datetime.hy`（UTC 日历：`DateTime`/`from_unix_ms`/`from_unix_s`/`to_unix_ms`/`to_unix_s`/`parse_iso8601`/`format_iso8601`/Hinnant 民用日算法）、`log.hy`（`LogLevel`/`Logger` 阈值与 sink、时间戳、`log_debug/info/warn/error`；无全局可变状态）、`httpc.hy`（纯 HTTP/1.1 客户端：`parse_url`/`build_request`/`parse_response`/`http_get`/`http_head`/`http_post`，仅明文 HTTP，无 TLS/超时/重定向）；见 docs/STDLIB.md。
+- **纯 H 标准库 L1 模块（`stdlib/`）**：`regex.hydro`（`Regex::new`/`is_match`/`find`/`find_all`/`replace_all`，支持 `.`/`*`/`+`/`?`/`|`/分组/字符类/锚点/`\d\w\s`，失败记忆化回溯；不 lazy/`{m,n}`/反向引用/环视/Unicode 类）、`datetime.hydro`（UTC 日历：`DateTime`/`from_unix_ms`/`from_unix_s`/`to_unix_ms`/`to_unix_s`/`parse_iso8601`/`format_iso8601`/Hinnant 民用日算法）、`log.hydro`（`LogLevel`/`Logger` 阈值与 sink、时间戳、`log_debug/info/warn/error`；无全局可变状态）、`httpc.hydro`（纯 HTTP/1.1 客户端：`parse_url`/`build_request`/`parse_response`/`http_get`/`http_head`/`http_post`，仅明文 HTTP，无 TLS/超时/重定向）；见 docs/STDLIB.md。
 - **x86-64 系统编程/语言特性收尾（§24）**：数组模式（固定长度/rest/嵌套/guard/if let/while let/泛型/Bool 数组）、`Set<T>`（x64 运行时+代码生成/迭代/格式化/相等/深克隆）、系统钩子（`#[panic_handler]`、`#[global_allocator]`/`Allocator`、`raw_alloc`/`raw_free`，全部堆增长走钩子且 `h_rt_realloc` 组合 dealloc）；解锁语料 12 例 → x64 语料 199/200；+9 边界夹具与 12 语料复制。
-- **x64 聚合实参共享（性能）**：函数/方法/闭包调用不再克隆聚合实参（值语义在 let/赋值/return/字面量/闭包捕获/可变更新处克隆），消除数组实参递归的 O(n²) 内存/时间；`game_codecs` 在 x64 语料通过；新增 `tests/x64/recursive_array_args.hy`；x64 专项 307 项、语料 199/200 金标一致。
+- **x64 聚合实参共享（性能）**：函数/方法/闭包调用不再克隆聚合实参（值语义在 let/赋值/return/字面量/闭包捕获/可变更新处克隆），消除数组实参递归的 O(n²) 内存/时间；`game_codecs` 在 x64 语料通过；新增 `tests/x64/recursive_array_args.hydro`；x64 专项 307 项、语料 199/200 金标一致。
 - **测试与验证**：618 项端到端测试全过；`tests/native_diff.py` 冻结 golden 回归审计 **403/403**；`tests/x64/run_x64_tests.py` **307/307**；`tests/x64_corpus_audit.py` 200 用例 **199 金标一致 / 1 明确不支持 / 0 失败**；`tests/tools/x64_math_test.cpp` 默认 10,873 例（累计 111,188 例）与 ARM64 逐位一致；`tests/x64_large_frame_diff.py` 20 例 ARM64 vs x64 0 差异；sanitizer/fuzz/模块自测通过；基准脚本 native-only 口径
 - **ARM64 大帧长偏移误编译修复**：`ldLocal` 在栈槽偏移 >256 字节时用 X16 计算地址，覆盖了调用方仍在 X16 中的 LHS（大函数中 `a*b`/比较产生栈地址垃圾）；现改为在目标寄存器自身计算地址，新增 `long_slot_ops` 与 `large_frame_repro` 回归（修复前必现错误、修复后与 x64 输出一致）
 - **稳定性加固**：语法嵌套深度限制（256）、语义深度限制（512）、import 深度限制（256），超限给出带位置诊断而非栈溢出崩溃；超长源码行/超长 token（数字/标识符）诊断截断到有界长度；新增 `tests/stability_smoke.py`（44 组对抗输入：深嵌套、超长 token、畸形字节/UTF-8、深 import 链、深层合法 build、并发/JSON/panic 压力、递归多态实例化）、`expr_depth_too_deep` 编译失败回归测试与 LSP/格式化器鲁棒性用例
@@ -90,7 +92,7 @@ cd myapp
 - **系统与并发**：`spawn(fn)`/`JoinHandle.join()`（worker 内 panic 在 join 时重抛）；`Channel<T>`（`send`/`recv`/`try_recv`/`try_send`/`len`/`close`/`is_closed`/`is_empty`；无界与有界容量、FIFO、多生产者/消费者、close 唤醒）；C/C++ FFI（详见 4.17）；JSON、时间、`exec`、TCP
 - **自研原生后端（ARM64，唯一后端）**：AArch64 编码器 + ELF64 生成器（静态自包含/动态 FFI），纯系统调用运行时模块（`native_runtime`/`native_rt_{str,float,map,io,json,math,net,thread,ffi}`），完整核心语言、并发、FFI、test 模式与性能优化；`ecosystem` 见 4.20
 - **工具链**：CLI `run/build/check/test/new/init/fmt/lsp/version/help`；包/项目管理（`hydrogen.toml`、路径/git 依赖、semver、`hydrogen.lock`、缓存）；格式化器（幂等、保留注释、`--check`）；LSP（诊断、hover、definition、formatting、completion（局部/参数/顶层/内建/`.` 成员/模式绑定/结构体字段/`::` 静态与枚举变体）、嵌套 `documentSymbol`、`prepareRename`/`rename`（局部作用域 + 跨导入文件顶层符号）；见 docs/LSP.md）
-- **x86-64 Windows 原生目标 W0–W5（PE64 已接入）**：`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）直接生成 PE32+ 控制台 EXE（`src/x64_win.cpp` 的 `Asm::buildPe64()` + `src/pe64.*`）：W0 提供 Win64 运行时 write/exit/alloc/entry 与 PE 元数据；W1 新增 `args()`（GetCommandLineW+CommandLineToArgvW+LocalFree，UTF-16→UTF-8）、`read_line`（GetStdHandle+ReadFile）、`env`（GetEnvironmentVariableW）、`read_file`/`write_file`（CreateFileW/ReadFile/WriteFile/CloseHandle/GetLastError，错误文本与 Linux 逐字节一致）、`now_ms`/`monotonic_ms`/`sleep_ms`/`clock`（FILETIME/QPC/Sleep）、`exec`（CreateProcessW+管道+WaitForSingleObject/GetExitCodeProcess；POSIX 差异见 docs/WINDOWS_BACKEND.md §10.5）；导入 KERNEL32 24 个函数 + SHELL32 `CommandLineToArgvW`；默认 PE 栈保留 **8 MiB**（深递归）；`tests/windows/` 17 个夹具 + 15 项 CLI + x64_pe_test，W3 新增 Winsock2 TCP 网络（`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect`；WS2_32.dll 12 个导入：WSAStartup/socket/bind/listen/accept/recv/send/closesocket/connect/getaddrinfo/freeaddrinfo/WSAGetLastError；`getaddrinfo` 解析主机名、`localhost` 双栈、IPv4/IPv6 字面量与 `::ffff:` 映射地址转换、WSA→Linux errno 文本对齐、无 SO_REUSEADDR 以保持重复 bind 失败语义、懒初始化一次 + SRW 锁线程安全；`H_RESOLV_CONF`/`H_DNS_PORT` mock 仅 Linux）；W4 新增 `extern "C"` FFI（KERNEL32 `GetModuleHandleW`/`LoadLibraryW`/`GetProcAddress`/`FreeLibrary`，仅 FFI 构建导入这 4 个 → KERNEL32 37 + SHELL32 1 + WS2_32 12；非 FFI PE 保持 46 导入/3 DLL 逐字节不变；`h_win_ffi_entry`→`h_rt_ffi_init` 启动解析 DLL/符号，缺失时清晰 `FFI: ...` panic 退出 101；Win64 位置式参数 ABI：RCX/RDX/R8/R9 + XMM0-3 + `[RSP+32...]` 栈参数 + 32B shadow space；`--include` 原型校验、`--link` 映射 DLL（`msvcrt`/`ucrtbase`/裸名/路径）、`--ffi-abi`、`#[link_name]`；variadic 与回调明确拒绝）；W5 新增 Windows 图形/音频：纯 H `stdlib/gfx/win32.hy`（User32 窗口 + GDI32 32bpp DIB + `BitBlt` 呈现、`GetAsyncKeyState`/`GetCursorPos` 输入、WM_CLOSE/WM_DESTROY 经原生 Win64 WndProc thunk `h_win_wndproc`）、`winmm.hy`（`waveOut` 8 槽异步环 + `"null"` 静默 sink）、便携 `backend.hy`（按平台门控 `.linux.hy`/`.windows.hy` FFI 模块选择 X11/ALSA 或 Win32/WinMM）；`examples/games` 三示例改为便携 `backend.hy` 调用；Windows 目标启用 unsafe/裸指针/volatile/布局/repr（原子/同步原语/数组模式/Set/系统钩子仍拒绝）；无头 snake/tetris/pong golden 与 `--audio --audio-device null` 摘要在真实 Windows 逐字节一致，Session 0 下 `CreateWindowExW`/`CreateDIBSection`/`BitBlt`/`waveOutOpen` 均成功但窗口不可见、音频不可听（交互桌面人工验证 pending）；本地 **765 项**、真实 Windows **768 项**通过（43 个 golden 夹具经 remote_run 逐字节比对 + 196 KiB 大输出）；W2 新增线程（CreateThread，1 MiB 栈）、TLS（TlsAlloc）、`Channel<T>`/`JoinHandle`（SRW+CONDITION_VARIABLE，worker panic 捕获并在 join 重抛）、`--test-mode` 测试运行 PE 构建（`hydrogen test --target=x86_64-windows` 不能在 Linux 主机运行）与 `h_rt_alloc` 的 SRW 锁（修复多线程分配竞态）；`tests/x64` 可在 Windows 目标运行的 **173** 个夹具真机 **173/173** 通过（W1 时 132、W2 时 152、W3 时 160、W4 时 166；W5 新解锁 7 个 Windows unsafe/指针/volatile/布局夹具；含 `.win.out` 覆盖：POSIX `exec` 相关夹具在 Windows 上无 `/bin/sh`、peer-closed 读取文本差异、`ffi_libc` 的 LLP64 `long` 差异等；`tcp_dns_*` 7 个 mock DNS 夹具、同步/原子/Set/数组模式/系统钩子/系统钩子类夹具与静态/ELF 专用 FFI 夹具不在其列）；仍不支持的原子/同步原语/数组模式/Set/系统钩子编译期给出清晰 `... x86_64-windows target yet` 诊断；详见 docs/WINDOWS_BACKEND.md
+- **x86-64 Windows 原生目标 W0–W5（PE64 已接入）**：`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）直接生成 PE32+ 控制台 EXE（`src/x64_win.cpp` 的 `Asm::buildPe64()` + `src/pe64.*`）：W0 提供 Win64 运行时 write/exit/alloc/entry 与 PE 元数据；W1 新增 `args()`（GetCommandLineW+CommandLineToArgvW+LocalFree，UTF-16→UTF-8）、`read_line`（GetStdHandle+ReadFile）、`env`（GetEnvironmentVariableW）、`read_file`/`write_file`（CreateFileW/ReadFile/WriteFile/CloseHandle/GetLastError，错误文本与 Linux 逐字节一致）、`now_ms`/`monotonic_ms`/`sleep_ms`/`clock`（FILETIME/QPC/Sleep）、`exec`（CreateProcessW+管道+WaitForSingleObject/GetExitCodeProcess；POSIX 差异见 docs/WINDOWS_BACKEND.md §10.5）；导入 KERNEL32 24 个函数 + SHELL32 `CommandLineToArgvW`；默认 PE 栈保留 **8 MiB**（深递归）；`tests/windows/` 17 个夹具 + 15 项 CLI + x64_pe_test，W3 新增 Winsock2 TCP 网络（`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect`；WS2_32.dll 12 个导入：WSAStartup/socket/bind/listen/accept/recv/send/closesocket/connect/getaddrinfo/freeaddrinfo/WSAGetLastError；`getaddrinfo` 解析主机名、`localhost` 双栈、IPv4/IPv6 字面量与 `::ffff:` 映射地址转换、WSA→Linux errno 文本对齐、无 SO_REUSEADDR 以保持重复 bind 失败语义、懒初始化一次 + SRW 锁线程安全；`H_RESOLV_CONF`/`H_DNS_PORT` mock 仅 Linux）；W4 新增 `extern "C"` FFI（KERNEL32 `GetModuleHandleW`/`LoadLibraryW`/`GetProcAddress`/`FreeLibrary`，仅 FFI 构建导入这 4 个 → KERNEL32 37 + SHELL32 1 + WS2_32 12；非 FFI PE 保持 46 导入/3 DLL 逐字节不变；`h_win_ffi_entry`→`h_rt_ffi_init` 启动解析 DLL/符号，缺失时清晰 `FFI: ...` panic 退出 101；Win64 位置式参数 ABI：RCX/RDX/R8/R9 + XMM0-3 + `[RSP+32...]` 栈参数 + 32B shadow space；`--include` 原型校验、`--link` 映射 DLL（`msvcrt`/`ucrtbase`/裸名/路径）、`--ffi-abi`、`#[link_name]`；variadic 与回调明确拒绝）；W5 新增 Windows 图形/音频：纯 H `stdlib/gfx/win32.hydro`（User32 窗口 + GDI32 32bpp DIB + `BitBlt` 呈现、`GetAsyncKeyState`/`GetCursorPos` 输入、WM_CLOSE/WM_DESTROY 经原生 Win64 WndProc thunk `h_win_wndproc`）、`winmm.hydro`（`waveOut` 8 槽异步环 + `"null"` 静默 sink）、便携 `backend.hydro`（按平台门控 `.linux.hydro`/`.windows.hydro` FFI 模块选择 X11/ALSA 或 Win32/WinMM）；`examples/games` 三示例改为便携 `backend.hydro` 调用；Windows 目标启用 unsafe/裸指针/volatile/布局/repr（原子/同步原语/数组模式/Set/系统钩子仍拒绝）；无头 snake/tetris/pong golden 与 `--audio --audio-device null` 摘要在真实 Windows 逐字节一致，Session 0 下 `CreateWindowExW`/`CreateDIBSection`/`BitBlt`/`waveOutOpen` 均成功但窗口不可见、音频不可听（交互桌面人工验证 pending）；本地 **765 项**、真实 Windows **768 项**通过（43 个 golden 夹具经 remote_run 逐字节比对 + 196 KiB 大输出）；W2 新增线程（CreateThread，1 MiB 栈）、TLS（TlsAlloc）、`Channel<T>`/`JoinHandle`（SRW+CONDITION_VARIABLE，worker panic 捕获并在 join 重抛）、`--test-mode` 测试运行 PE 构建（`hydrogen test --target=x86_64-windows` 不能在 Linux 主机运行）与 `h_rt_alloc` 的 SRW 锁（修复多线程分配竞态）；`tests/x64` 可在 Windows 目标运行的 **173** 个夹具真机 **173/173** 通过（W1 时 132、W2 时 152、W3 时 160、W4 时 166；W5 新解锁 7 个 Windows unsafe/指针/volatile/布局夹具；含 `.win.out` 覆盖：POSIX `exec` 相关夹具在 Windows 上无 `/bin/sh`、peer-closed 读取文本差异、`ffi_libc` 的 LLP64 `long` 差异等；`tcp_dns_*` 7 个 mock DNS 夹具、同步/原子/Set/数组模式/系统钩子/系统钩子类夹具与静态/ELF 专用 FFI 夹具不在其列）；仍不支持的原子/同步原语/数组模式/Set/系统钩子编译期给出清晰 `... x86_64-windows target yet` 诊断；详见 docs/WINDOWS_BACKEND.md
 - **x86-64 Linux 原生后端（阶段三 e 完成，x64 语言面完整含数组模式/Set/系统钩子/调用约定）**：`src/x64.*`（编码器 + ELF64 生成器）、`src/x64_runtime.*`（纯系统调用运行时：Float 格式化/位精确数学/FMA、String 完整方法、Array 辅助、Map/JSON 运行时、IO/时间/进程/环境、格式化、args、eprintln 等）、`src/x64_codegen.*`（标量 + struct/enum/Option/Result/match/guard/or-pattern、数组/字符串迭代、String/Array 方法、闭包/函数值/间接调用、Array 与 Option/Result 高阶方法、泛型函数/泛型数据/方法、trait 派发/默认方法、实例/静态方法、Map<K,V>、Json、IO/时间/进程/环境、线程/Channel/JoinHandle/TLS/test 模式、TCP/DNS/IPv6、FFI/`extern "C"` 与动态 ELF64（§19）、`Box<T>`/递归类型、`dyn Trait` 特征对象、Int 范围/结构体模式（§20）、迭代器协议 `Iterator<T>` 与关联类型/泛型 trait 方法（§21）、args、动态格式、Float/聚合格式化、const、深克隆/相等）、数组模式与 `Set<T>`、系统钩子 `#[panic_handler]`/`#[global_allocator]`/`raw_alloc`（§24）、调用约定 ABI 字符串与 `#[link_name]`（SPEC §4.9）与 `--target` 驱动；`tests/x64` **307 项**通过；x64 语言面已无 `x64 backend:` 不支持项（199/200 语料匹配，仅 aapcs64 ABI 夹具为 x64 明确不支持；剩余为 Windows 交互桌面人工验证与真实硬件/优化项）
 - **测试与质量**：618 项端到端检查（默认/运行测试 134、原生运行 134、编译失败 199、CLI 11、项目 8、原生后端 19、语义探针 51、原生 test 3、格式化 8、HTTP 4、LSP 46、测试块 1）；冻结 golden 回归审计 **403/403**；x64 专项测试 **307/307**；跨目标审计 200 用例（199 金标一致/1 明确不支持/0 崩溃）；x64 数学逐位差分 10,873 例（默认）0 不一致；运行时模块独立自测；ASan/UBSan；fuzz 冒烟
 
@@ -104,40 +106,40 @@ cd myapp
 
 基准环境：ARM64 Linux（Raspberry Pi / Cortex-A76 类，4 核，16 KB 页内核），g++ 14.2，Go 1.27.5，OpenJDK 21.0.13（Corretto），Python 3.13，Node.js 26；3 次全新进程运行的中位数，输出经跨语言校验一致（`benchmarks/run_bench.py`，结果写入 [benchmarks/RESULTS.md](benchmarks/RESULTS.md) 与 `latest_results.json`）。共享机器负载会造成短基准波动，相对结论以同一轮同机数据为准。
 
-### 3.1 当前基准（1.0.0，唯一原生后端；Bool 常量存储特化与表达式内块寄存器提升后）
+### 3.1 当前基准（1.1.0，唯一原生后端；Bool 常量存储特化与表达式内块寄存器提升后）
 
 | benchmark | H (ms) | 手写 C++ 参考 (ms) | Go (ms) | Java (ms) | Python (ms) | Node.js (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| fib(35) | 51.86 | 29.92 | 56.74 | 82.17 | 2098.55 | 210.65 |
-| loop_sum(5e7) | 0.16 | 0.94 | 35.84 | 71.58 | 7568.06 | 467.19 |
-| sieve(1e7) | 79.32 | 68.76 | 171.35 | 237.96 | 311.29 | 220.23 |
-| sort(2e6) | 103.00 | 183.16 | 247.27 | 332.97 | 3066.91 | 2665.30 |
+| fib(35) | 51.64 | 29.89 | 56.61 | 81.10 | 2098.41 | 208.44 |
+| loop_sum(5e7) | 0.17 | 0.99 | 35.78 | 71.44 | 7355.52 | 464.57 |
+| sieve(1e7) | 78.36 | 68.21 | 159.26 | 210.09 | 218.81 | 206.05 |
+| sort(2e6) | 101.02 | 182.56 | 246.49 | 339.19 | 2916.02 | 2541.27 |
 
 时间比 `X/H`（X 时间 / H 时间；**>1 表示 H 更快**）：
 
 | benchmark | C++/H | Go/H | Java/H | Python/H | Node.js/H |
 |---|---:|---:|---:|---:|---:|
-| fib | 0.58x | 1.09x | 1.58x | 40.47x | 4.06x |
-| loop_sum | 5.72x | 217.77x | 434.97x | 45986.60x | 2838.84x |
-| sieve | 0.87x | 2.16x | 3.00x | 3.92x | 2.78x |
-| sort | 1.78x | 2.40x | 3.23x | 29.78x | 25.88x |
+| fib | 0.58x | 1.10x | 1.57x | 40.63x | 4.04x |
+| loop_sum | 5.85x | 212.03x | 423.32x | 43586.18x | 2752.86x |
+| sieve | 0.87x | 2.03x | 2.68x | 2.79x | 2.63x |
+| sort | 1.81x | 2.44x | 3.36x | 28.87x | 25.16x |
 
 构建开销（H 原生后端；编译只写 ELF，不调用外部工具链）：
 
 | benchmark | 编译 (ms) | ELF (KB) |
 |---|---:|---:|
-| fib | 3.9 | 68.9 |
-| loop_sum | 3.5 | 68.9 |
-| sieve | 3.8 | 68.9 |
-| sort | 3.9 | 69.0 |
+| fib | 7.1 | 69.3 |
+| loop_sum | 3.7 | 69.3 |
+| sieve | 3.8 | 69.3 |
+| sort | 3.9 | 69.3 |
 
 ### 3.2 如何理解这些数字（诚实说明）
 
 - H **只有自研原生后端**；表中 C++ 列是手写 C++ 参考程序经 `g++ -O3` 编译的结果，仅用于对照，不是 H 生成的代码。
-- 对 C++：`sort` 快 1.78x、`loop_sum` 快 5.72x（两者都做闭式归约），`sieve` 慢约 1.15x（0.87x，同机配对已接近 C++）、`fib` 慢约 1.73x（0.58x）；整体互有胜负。本轮新增：Bool 数组常量存储特化（`arr[i] = true/false` 走单条 and/orr 位操作）与表达式内块局部变量计入寄存器提升计划，sieve 配对从约 107–113ms 降到约 79–88ms，sort 从约 118ms 降到约 103ms。
-- 对 Go：本轮 4 个基准均快于 Go（`fib` 1.09x、`sieve` 2.16x、`sort` 2.40x、`loop_sum` 217.77x）；其中 `fib` 与 `sieve` 受共享机器负载/频率波动影响，`fib` 的领先幅度较小。
-- 对 Java：4 个基准全部更快（最低 1.58x）。短基准包含 Go 进程启动/JVM 启动时间；Go/Java 执行真实循环，而 `loop_sum` 的闭式归约仅 H/C++。
-- 对 Python/Node.js：约 2.78x–45986x，主要来自 AOT 编译与无解释/JIT 预热；`sieve` 因同样执行栅栏筛选，优势最小（约 2.8–3.9x）。
+- 对 C++：`sort` 快 1.81x、`loop_sum` 快 5.85x（两者都做闭式归约），`sieve` 慢约 1.15x（0.87x，同机配对已接近 C++）、`fib` 慢约 1.73x（0.58x）；整体互有胜负。本轮新增：Bool 数组常量存储特化（`arr[i] = true/false` 走单条 and/orr 位操作）与表达式内块局部变量计入寄存器提升计划，sieve 配对从约 107–113ms 降到约 79–88ms，sort 从约 118ms 降到约 103ms。
+- 对 Go：本轮 4 个基准均快于 Go（`fib` 1.10x、`sieve` 2.03x、`sort` 2.44x、`loop_sum` 212.03x）；其中 `fib` 与 `sieve` 受共享机器负载/频率波动影响，`fib` 的领先幅度较小。
+- 对 Java：4 个基准全部更快（最低 1.57x）。短基准包含 Go 进程启动/JVM 启动时间；Go/Java 执行真实循环，而 `loop_sum` 的闭式归约仅 H/C++。
+- 对 Python/Node.js：约 2.63x–43586x，主要来自 AOT 编译与无解释/JIT 预热；`sieve` 因同样执行栅栏筛选，优势最小（约 2.6–2.8x）。
 - 0.5.0-dev 的原生优化：Array<Bool> 位打包（1 bit/元素）、Bool 数组常量存储特化、运行时字级复制、Int 数组 6×11-bit LSD 基数排序、Array/Map 局部变量寄存器提升、标量寄存器提升（X19–X28，含 if/else/match 等表达式内块声明的局部变量）、循环倒置、计数求和 while 闭式归约、递归基例 shrink-wrap、条件/分支融合、范围 for 直接寄存器、frame-slot 溢出、>8 参数调用者栈传参。
 - 仍未做：通用边界检查消除、SSA/内联/循环优化框架、Map 哈希、字符串构建器、fib 递归转迭代等调用/递归优化；性能目标是在多数场景达到或超过 Go/Java 并接近 C++，不宣称“全面最快”。路线见 [docs/PERF_PLAN.md](docs/PERF_PLAN.md)。
 - 基准方法：同一算法、同一输入、全新进程、包含启动时间；C++ 参考实现 `-O3 -DNDEBUG`；先热身一次，再取 3 次中位数；所有语言输出必须一致。
@@ -274,7 +276,7 @@ println("{}", arr.filter(|n| n % 2 == 0).map(|n| n * n))
 ### 4.9 模块与导入
 
 ```hydrogen
-import "lib/util.hy"
+import "lib/util.hydro"
 import util2
 ```
 
@@ -478,7 +480,7 @@ match j {
 - 时间/进程：`now_ms`/`monotonic_ms`/`sleep_ms`/`clock()`（首次调用为纪元、返回单调秒）；`exec(cmd, args)` 捕获子进程 stdout，退出码 0 返回 `Ok(stdout)`，否则 `Err("command failed with exit code N")`；`exec` 实现 PATH 搜索与 ENOEXEC `/bin/sh` 回退。
 - TCP：`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect`。`tcp_connect(host, port)` 支持 IPv4 字面量、IPv6 字面量（`::1`、`[::1]`、完整/压缩形式）、`localhost` 候选（127.0.0.1/::1）、`/etc/hosts` A/AAAA 与 `/etc/resolv.conf` nameserver 的 UDP A/AAAA DNS 查询（CNAME/压缩指针/TC→TCP 重试/超时重试/多服务器回退；可用 `H_RESOLV_CONF`、`H_DNS_PORT` 注入测试）。错误文本：无法解析 `connect: cannot resolve host <host>`。
 - `tcp_read(fd, maxBytes<=0)` 按 4096 字节读取（上限 1 MiB）；`tcp_listen` 当前仅 IPv4 绑定；无 TLS/DoT/DNS 缓存/search 域名；阻塞 IO。
-- 示例：`examples/http_server.hy`（`/`、`/health`、404，支持 `--once`）、`examples/http_client.hy`、`examples/json_tool.hy`。
+- 示例：`examples/http_server.hydro`（`/`、`/health`、404，支持 `--once`）、`examples/http_client.hydro`、`examples/json_tool.hydro`。
 
 ### 4.20 自研原生后端支持范围（ARM64 完整；x86-64 Linux MVP）
 
@@ -497,28 +499,28 @@ match j {
 ## 5. 命令行
 
 ```text
-hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux] [-g|--debug] [--release] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k] [-- program-args...]
-hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux] [-g|--debug] [--release] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k]
-hydrogen check [file.hy]
-hydrogen test [file.hy|dir ...] [--target auto|aarch64-linux|x86_64-linux] [--release|--debug] [--backend native] [--include hdr] [--link lib]
+hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux] [-g|--debug] [--release] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k] [-- program-args...]
+hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux] [-g|--debug] [--release] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k]
+hydrogen check [file.hydro]
+hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux] [--release|--debug] [--backend native] [--include hdr] [--link lib]
 hydrogen new <name>
 hydrogen init
-hydrogen fmt [--check] [--quiet] [file.hy|dir ...]
+hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]
 hydrogen lsp
 hydrogen version
 hydrogen help
 ```
 
-- **项目模式**：未给输入文件时，`run`/`build`/`check`/`test` 使用最近的 `hydrogen.toml`（向上查找），入口默认为 `src/main.hy`；`build` 默认输出 `target/<package name>`；`test` 默认使用 `tests/test_blocks` 或 `tests`；依赖通过项目 `src/` 作为导入搜索路径。
+- **项目模式**：未给输入文件时，`run`/`build`/`check`/`test` 使用最近的 `hydrogen.toml`（向上查找），入口默认为 `src/main.hydro`；`build` 默认输出 `target/<package name>`；`test` 默认使用 `tests/test_blocks` 或 `tests`；依赖通过项目 `src/` 作为导入搜索路径。
 - **`--target <t>`**：选择原生后端目标：`auto`/`host`（默认，ARM64 主机→`aarch64-linux`，x86-64 主机→`x86_64-linux`）、`aarch64`/`arm64`/`aarch64-linux`、`x86_64`/`x86-64`/`x64`/`x86_64-linux`；未知值报错。`check`/`fmt` 与目标无关。当前只有 x86-64 的 MVP 核心子集；不支持构造报 `x64 backend: ...` 并以非零退出。
 - **`--backend`**：仅有原生后端；`--backend=native`/`--backend native` 为兼容参数（默认已是原生）。`--backend=cpp`、`--backend=auto`、`--emit-cpp` 会报错提示 C++ 后端已移除。`--release`/`--debug` 保留兼容为无操作（输出始终为优化的原生机器码）。
 - **`--include <h>` / `--link <lib>` / `--ffi-abi name=kind`**：C/C++ FFI 配置（动态 ELF；头文件 ABI 推断/校验、DSO 校验/SONAME/RUNPATH；`--ffi-abi` 覆盖返回宽度，如 `atoi=s32`/`foo=u64`/`bar=cstr`）。
 - **`run`**：编译并执行；`--` 之后的参数传给程序（`args()` 可见）。在 ARM64 主机上 `run --target=x86_64-linux` 需要 `HYDROGEN_QEMU` 指向 `qemu-x86_64-static`（否则报明确错误）；x86-64 主机直接执行；x86-64 `test` 模式暂报不支持。
 - **`build`**：`-o` 指定输出；默认输出 `<input stem>` 或项目 `target/<name>`；直接写 ELF，无需外部工具链；输出 `built <path>`。`-g`/`--debug` 为 `aarch64-linux` 静态 ELF 追加 DWARF v4 调试信息（`.symtab`/`.debug_info`/`.debug_line`，不改变机器码；支持 gdb 行号断点/单步/`disassemble /s`/回溯）；`--release` 仍为兼容无操作；x86-64 目标、动态 FFI ELF 与 test 模式暂不发射调试信息（详见 [docs/DEBUG.md](docs/DEBUG.md)）。
 - **`check`**：只做词法/语法/类型与 FFI 前端校验（不生成机器码）。
-- **`test`**：编译并运行测试块（原生 test 模式，每个 test 在 worker 线程执行）；支持目录递归查找 `.hy` 文件。
-- **`new <name>` / `init`**：创建项目骨架（`hydrogen.toml`、`src/main.hy`、`tests/test_blocks/basic.hy`）。
-- **`fmt`**：格式化 `.hy` 文件（默认作用于当前项目/目录，跳过 `.hydrogen`、`target`、`.git`、`node_modules`）；`--check` 若有文件需要修改则以 1 退出；`--quiet` 减少输出。
+- **`test`**：编译并运行测试块（原生 test 模式，每个 test 在 worker 线程执行）；支持目录递归查找 `.hydro` 文件。
+- **`new <name>` / `init`**：创建项目骨架（`hydrogen.toml`、`src/main.hydro`、`tests/test_blocks/basic.hydro`）。
+- **`fmt`**：格式化 `.hydro` 文件（默认作用于当前项目/目录，跳过 `.hydrogen`、`target`、`.git`、`node_modules`）；`--check` 若有文件需要修改则以 1 退出；`--quiet` 减少输出。
 - **`lsp`**：在 stdin/stdout 上运行 JSON-RPC 语言服务器（LSP 3.17 基础子集）：诊断、hover、definition、formatting、completion、documentSymbol、prepareRename/rename（函数内局部/参数作用域）。
 - **`hydrogen.toml`**：
 
@@ -526,7 +528,7 @@ hydrogen help
 [package]
 name = "app"
 version = "0.1.0"
-entry = "src/main.hy"
+entry = "src/main.hydro"
 
 [dependencies]
 util = { path = "../util", version = "^0.3.0" }
@@ -574,8 +576,8 @@ make clean          # 清理 build/、.hydrogen/
 - `tests/compile_fail/`（110）：编译失败诊断（含 guard 类型/仅 guard 不穷尽/unreachable/or-pattern 绑定限制、if let/while let 类型与作用域规则、范围/结构体模式的非 Int/非字面量/反向范围、非结构体/未知/重复/缺失字段、非穷尽与 catch-all 后不可达等）（stderr 必须包含 `.err` 子串）
 - `tests/cli/`（11）：version/help/build+run（默认原生静态 ELF）、`--emit-cpp` 已移除报错、check、no main、test 目录、args/stdin、缺失文件/import、项目 `new`/`init`/`run`/`build`/`test`/依赖/lockfile/版本不匹配/git 依赖
 - `tests/native/`（19）：15 个原生运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX）+ **默认后端无 PATH/CXX 自包含 ELF** + `--backend=cpp` 被拒绝 + >8 参数（`native/many_params_supported`）成功运行
-- 原生运行测试（134）：全部 `tests/run/*.hy` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
-- 语义探针（51）：`tests/native_probes/*.hy` 逐项比对 `.out/.exit/.err`（并发/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO/clock、DNS/TCP 等）
+- 原生运行测试（134）：全部 `tests/run/*.hydro` 由 `--backend=native` 运行并逐字节比对 golden 输出（含 threads/thread_panic/bounded channel/ffi_demo）
+- 语义探针（51）：`tests/native_probes/*.hydro` 逐项比对 `.out/.exit/.err`（并发/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO/clock、DNS/TCP 等）
 - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`
 - `tests/fmt/`（8）、`tests/http/`（4）、`tests/lsp/`（46）：格式化器/HTTP 示例/LSP（成员/模式/路径补全、嵌套符号、跨文件重命名、prepareRename 拒绝、畸形文档健壮性等；测试运行器 tests/lsp/run_lsp_tests.py + fixtures）
 - `tests/x64_corpus_audit.py`（跨目标审计）：**200 个** `tests/run`+`native_probes`+`native` 用例以 `--target=x86_64-linux` 构建，**199 个成功且与 ARM64 golden 一致、1 个明确 `x64 backend:` 不支持（aapcs64 ABI 夹具）、0 崩溃/超时/其他诊断**；`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时结果逐位比对（默认 10,873 例 0 不一致）
@@ -635,7 +637,7 @@ hydrogen/
 │   ├── native_codegen.hpp/.cpp  ARM64 原生后端代码生成（完整语言）
 │   └── main.cpp         CLI 与驱动
 ├── examples/            示例程序（hello/fizzbuzz/fib/shapes/errors/word_count/json_tool/http_server/http_client + data.json）
-├── benchmarks/          基准程序（.hy/.cpp/.go/.java/.py/.js）、运行脚本、RESULTS.md、latest_results.json
+├── benchmarks/          基准程序（.hydro/.cpp/.go/.java/.py/.js）、运行脚本、RESULTS.md、latest_results.json
 └── tests/               端到端测试（run/compile_fail/cli/native/native_probes/native_diff/fmt/http/lsp/test_blocks/fuzz/sanitizer/tools/x64/stability_smoke）
 ```
 
@@ -676,6 +678,7 @@ hydrogen/
 - [编译器架构与实现](docs/COMPILER.md)
 - [路线图](docs/ROADMAP.md)
 - [版本记录](docs/CHANGELOG.md)
+- [1.1.0 发布说明（源文件扩展名 .hydro）](docs/RELEASE_NOTES_1.1.0.md)
 - [1.0.0 发布说明](docs/RELEASE_NOTES_1.0.0.md)
 - [基准结果](benchmarks/RESULTS.md)
 - [稳定性说明与验证结果](docs/STABILITY.md)

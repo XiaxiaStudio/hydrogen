@@ -80,7 +80,7 @@ def main() -> int:
     for i in range(iterations):
         n = rng.randint(0, 200)
         data = bytes(rng.randrange(256) for _ in range(n))
-        path = work / f"bytes_{i}.hy"
+        path = work / f"bytes_{i}.hydro"
         path.write_bytes(data)
         try:
             rc, out = run_check(path)
@@ -96,7 +96,7 @@ def main() -> int:
         text = " ".join(rng.choice(TOKENS) for _ in range(count))
         if rng.random() < 0.5:
             text = text.replace(" ", "\n")
-        path = work / f"tokens_{i}.hy"
+        path = work / f"tokens_{i}.hydro"
         path.write_text(text)
         try:
             rc, out = run_check(path)
@@ -107,7 +107,7 @@ def main() -> int:
             print(f"FUZZ FAIL [{path.name}] timeout")
 
     # 3. Mutations of example programs, plus native builds for some.
-    example_files = sorted(EXAMPLES.glob("*.hy"))
+    example_files = sorted(EXAMPLES.glob("*.hydro"))
     for i in range(iterations * 2):
         src = rng.choice(example_files).read_text()
         mutated = list(src)
@@ -122,7 +122,7 @@ def main() -> int:
                 del mutated[pos]
             else:
                 mutated.insert(pos, rng.choice("{}()[];,.<>=+-*/%!&|^~?:'\"\n\t "))
-        path = work / f"mut_{i}.hy"
+        path = work / f"mut_{i}.hydro"
         path.write_text("".join(mutated))
         try:
             rc, out = run_check(path)

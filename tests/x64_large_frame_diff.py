@@ -95,7 +95,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="h_largeframe_") as td:
         work = pathlib.Path(td)
         for i in range(cases):
-            f = work / f"case_{i}.hy"
+            f = work / f"case_{i}.hydro"
             f.write_text(program(rng))
             arm, x64 = work / f"arm_{i}", work / f"x64_{i}"
             ba = subprocess.run([str(HYDROGEN), "build", str(f), "--backend=native", "-o", str(arm)],

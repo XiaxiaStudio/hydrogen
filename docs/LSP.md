@@ -28,8 +28,8 @@
   覆盖 import、const、type alias、struct+字段、enum+变体、trait+方法+关联类型、
   impl 容器（`impl Type` / `impl Trait for Type`）+ 方法 + 关联类型绑定、test 块、顶层函数。
 - **重命名（`prepareRename`/`rename`）**：
-  - 顶层函数/结构体/枚举/trait/const/类型别名：沿 import 可达的 `.hy` 文件收集声明与引用，
-    返回按文件分组的 `WorkspaceEdit.changes`（仅 `.hy` 文件，编辑按行列排序去重）；
+  - 顶层函数/结构体/枚举/trait/const/类型别名：沿 import 可达的 `.hydro` 文件收集声明与引用，
+    返回按文件分组的 `WorkspaceEdit.changes`（仅 `.hydro` 文件，编辑按行列排序去重）；
   - 局部变量/参数/模式绑定/`for` 变量/lambda 参数：在顶层函数、impl/trait 方法、test 块、
     const 内 lambda 中做词法作用域感知重命名；
   - 非可重命名目标（关键字、内建函数/类型、字段/方法/枚举变体引用、非法位置）返回 JSON-RPC 错误
@@ -54,6 +54,6 @@
 ## 测试
 
 - `tests/lsp/run_lsp_tests.py`：33 项扩展检查（可单独运行，也由 `tests/run_tests.py` 调用）。
-- `tests/lsp/fixtures/{lib,extra,app}.hy`：跨文件重命名夹具（2–3 文件、import 传递）。
+- `tests/lsp/fixtures/{lib,extra,app}.hydro`：跨文件重命名夹具（2–3 文件、import 传递）。
 - 加上 `tests/run_tests.py` 原有 13 项 LSP 检查，共 46 项 LSP 检查；
   `python3 tests/run_tests.py` 共 525 项通过。

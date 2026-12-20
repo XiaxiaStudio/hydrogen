@@ -173,9 +173,9 @@ Linux 开发机：
 **CLI**：
 
 ```
-hydrogen run   --target=x86_64-windows --remote=winbox prog.hy [-- args...]
+hydrogen run   --target=x86_64-windows --remote=winbox prog.hydro [-- args...]
 hydrogen test  --target=x86_64-windows --remote=winbox [tests/...]
-hydrogen build --target=x86_64-windows -o out.exe prog.hy      # 纯本地交叉编译，不联网
+hydrogen build --target=x86_64-windows -o out.exe prog.hydro      # 纯本地交叉编译，不联网
 ```
 
 - `--remote` 值：SSH 主机别名或 `user@host`（可带 `:port`）；缺省时读取 `HYDROGEN_SSH_HOST`；均无则报错（除非显式 `--remote` 要求）。
@@ -197,7 +197,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
     [--suite x64|run|probes|corpus|all] [--filter PATTERN] [--keep] [--verbose]
 ```
 
-- 本地构建 `tests/x64/*.hy`（及 `tests/run`/`native_probes` 的 x64 兼容子集），批量上传、执行、回传、比对（`.out/.exit/.err`；支持 `.win.out`/`.win.exit`/`.win.err` 平台覆盖）。
+- 本地构建 `tests/x64/*.hydro`（及 `tests/run`/`native_probes` 的 x64 兼容子集），批量上传、执行、回传、比对（`.out/.exit/.err`；支持 `.win.out`/`.win.exit`/`.win.err` 平台覆盖）。
 - 输出 `PASS/FAIL` 列表与汇总（与 `run_x64_tests.py` 风格一致）；失败给出 fixture、本地/远端输出 diff、远端临时目录；`--keep` 保留。
 - 默认跳过（未设置 `--host`/`HYDROGEN_SSH_HOST` 或没有 `ssh` 时给出明确 skip 信息，不视为失败）；CI 中显式启用。
 - 远端跨目标审计（`tests/x64_corpus_audit.py` 的远程模式）：对 200 个语言用例中已支持 x64 的 199 个，在 Windows 上执行并比对；对平台内建差异（路径/进程/环境）使用覆盖文件或平台条件跳过清单，清单必须显式记录理由。

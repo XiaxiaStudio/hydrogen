@@ -2,7 +2,7 @@
 == [2/7] build C++ test shared library (user FFI target) ==
 == [3/7] generate dynamic ELF for ffi_demo (libc/libm) ==
 generated tests/tools/ffi_proto/build/ffi_demo_dynamic.elf
-  mode          : ffi (tests/run/ffi_demo.hy equivalent)
+  mode          : ffi (tests/run/ffi_demo.hydro equivalent)
   size          : 66827 bytes
   code base     : 0x400190 (file offset 0x190, 756 bytes, incl. 5 PLT stubs)
   data base     : 0x4100e0 (file offset 0x100e0, 1067 bytes)

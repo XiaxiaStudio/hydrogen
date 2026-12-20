@@ -45,7 +45,7 @@ LD_DEBUG=bindings tests/tools/ffi_proto/build/ffi_demo_dynamic.elf 2>&1 | grep '
 tests/tools/ffi_proto/build/ffi_demo_dynamic <ffi|cpp|cpp-noext|throw> <output-elf>
 ```
 
-- `ffi`：等价于 `tests/run/ffi_demo.hy`，调用 libc `strlen/atoi/abs`、libm `sin/cos`。
+- `ffi`：等价于 `tests/run/ffi_demo.hydro`，调用 libc `strlen/atoi/abs`、libm `sin/cos`。
 - `cpp`：调用用户 C++ 共享库；`DT_NEEDED = libc.so.6, libm.so.6, libstdc++.so.6, libffi_proto_cpp.so`，
   运行时需 `LD_LIBRARY_PATH=build`。调用点：
   `cpp_add`（`extern "C"`）、`cpp_str_len`（内部用 `std::string`）、

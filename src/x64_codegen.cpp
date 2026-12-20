@@ -186,7 +186,7 @@ struct X64Codegen::Impl {
     std::vector<std::string> winFfiDlls_;
     std::string emptyStrLabel_;  // cached H "" header label (CStr NULL return)
     // W5: true when the program declares externs from a platform-gated
-    // ".windows.hy" module (the pure-H Win32 gfx backend); the Win64 WndProc
+    // ".windows.hydro" module (the pure-H Win32 gfx backend); the Win64 WndProc
     // thunk and its address helper are emitted only for those builds, so
     // every non-gfx PE stays byte-identical.
     bool winGfx_ = false;
@@ -10586,7 +10586,7 @@ struct X64Codegen::Impl {
     // H's extern "C" FFI has no callback support, so the window procedure is
     // emitted here as native Win64 code instead of being written in H.  The
     // pure-H backend obtains its address through the reserved runtime symbol
-    // `h_win_wndproc_addr()` (declared in stdlib/gfx/win32_ffi.windows.hy and
+    // `h_win_wndproc_addr()` (declared in stdlib/gfx/win32_ffi.windows.hydro and
     // compiled directly to a call of the helper below by emitExternCall).
     // Messages handled here:
     //   WM_CLOSE (0x10)      -> DestroyWindow(hwnd); return 0
@@ -10597,7 +10597,7 @@ struct X64Codegen::Impl {
     // All three User32 entry points are resolved through the normal W4 FFI
     // slots (added to ffiImports_ by ensureWinGfxImport), so the PE import
     // table is unchanged; only the FFI data slots and .data strings grow, and
-    // only for gfx builds (externs from a ".windows.hy" module).
+    // only for gfx builds (externs from a ".windows.hydro" module).
     void ensureWinGfxImport(const std::string& symbol, CAbiRet ret) {
         if (ffiImportIndex_.count(symbol)) return;
         FfiImport imp;
@@ -11522,7 +11522,7 @@ struct X64Codegen::Impl {
         // Programs without externs keep the exact static ELF path (buildElf at
         // the end) and emit no FFI runtime helpers, globals or dynamic tables.
         // W5: the Windows gfx runtime (WndProc thunk) is emitted only when the
-        // program declares externs from a platform-gated ".windows.hy" module
+        // program declares externs from a platform-gated ".windows.hydro" module
         // (the pure-H Win32 backend); all other PEs are byte-identical.
         winGfx_ = false;
         if (windows) {
@@ -11531,8 +11531,8 @@ struct X64Codegen::Impl {
                 const std::string& file = fn->loc.file;
                 size_t slash = file.find_last_of("/\\");
                 std::string base = slash == std::string::npos ? file : file.substr(slash + 1);
-                if (base.size() >= 11 &&
-                    base.compare(base.size() - 11, 11, ".windows.hy") == 0) {
+                if (base.size() >= 14 &&
+                    base.compare(base.size() - 14, 14, ".windows.hydro") == 0) {
                     winGfx_ = true;
                     break;
                 }

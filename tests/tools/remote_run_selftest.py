@@ -167,7 +167,7 @@ def test_linux_protocol(res: Results) -> None:
         # args + stdin + exit + stdout
         fxdir = pathlib.Path(td) / "fx"
         fxdir.mkdir()
-        hy = fxdir / "argsin.hy"
+        hy = fxdir / "argsin.hydro"
         hy.write_text(
             'fn main() {\n'
             '    let a = args()\n'
@@ -188,24 +188,24 @@ def test_linux_protocol(res: Results) -> None:
 
         # run suite subset: io exercises .hydrogen/HYDROGEN_TEST_ENV/args/stdin/env
         p = run_remote(env, [*base, "--suite", "run", "--filter",
-                             r"^(run/(io|if_let|while_let)\.hy)$"])
+                             r"^(run/(io|if_let|while_let)\.hydro)$"])
         res.check("linux/run-subset", p.returncode == 0 and "3 passed" in p.stdout,
                   p.stdout + p.stderr)
 
         # probes subset: runtime_io_edges needs the noexec_fixture prep
         p = run_remote(env, [*base, "--suite", "probes", "--filter",
-                             r"^(probes/(runtime_io_edges|if_let_probe)\.hy)$"])
+                             r"^(probes/(runtime_io_edges|if_let_probe)\.hydro)$"])
         res.check("linux/probes-subset", p.returncode == 0 and "2 passed" in p.stdout,
                   p.stdout + p.stderr)
 
         # x64 suite subset (fixtures are language-level; run on the host target)
         p = run_remote(env, [*base, "--suite", "x64", "--filter",
-                             r"^(x64/(arith|args|closure|panic_closure_panic)\.hy)$"])
+                             r"^(x64/(arith|args|closure|panic_closure_panic)\.hydro)$"])
         res.check("linux/x64-subset", p.returncode == 0 and "4 passed" in p.stdout,
                   p.stdout + p.stderr)
 
         # a deliberately wrong golden must fail (non-zero exit)
-        bad = fxdir / "bad.hy"
+        bad = fxdir / "bad.hydro"
         bad.write_text('fn main() {\n    println("actual")\n}\n', encoding="utf-8")
         bad.with_suffix(".out").write_text("expected\n", encoding="utf-8")
         p = run_remote(env, [*base, "--fixture", str(bad)])
@@ -273,7 +273,7 @@ def test_wsl_protocol(res: Results, host: str, distro: str) -> None:
                         "--target", "x86_64-linux", "--platform", "wsl",
                         "--wsl-distro", distro, "--remote-dir", "/tmp/hydrogen-remote-selftest",
                         "--suite", "x64", "--filter",
-                        r"^(x64/(arith|args|closure|panic_closure_panic)\.hy)$"],
+                        r"^(x64/(arith|args|closure|panic_closure_panic)\.hydro)$"],
                        cwd=ROOT, capture_output=True, text=True, timeout=600)
     res.check("wsl/x64-subset", p.returncode == 0 and "4 passed" in p.stdout,
               p.stdout + p.stderr)

@@ -344,7 +344,7 @@ Manifest loadManifest(const std::filesystem::path& manifestPath) {
     if (m.name.empty()) m.name = m.dir.filename().string();
     if (m.name.empty()) m.name = "app";
     if (m.version.empty()) m.version = "0.1.0";
-    if (m.entry.empty()) m.entry = "src/main.hy";
+    if (m.entry.empty()) m.entry = "src/main.hydro";
 
     auto dit = doc.sections.find("dependencies");
     if (dit != doc.sections.end()) {
@@ -587,10 +587,10 @@ void createNewProject(const std::filesystem::path& dirIn, const std::string& nam
     if (name.empty()) name = "app";
     writeText(dir / "hydrogen.toml",
               "[package]\nname = \"" + tomlEscape(name) +
-                  "\"\nversion = \"0.1.0\"\nentry = \"src/main.hy\"\n\n[dependencies]\n\n[ffi]\n"
+                  "\"\nversion = \"0.1.0\"\nentry = \"src/main.hydro\"\n\n[dependencies]\n\n[ffi]\n"
                   "includes = []\nlibs = []\n");
-    writeText(dir / "src" / "main.hy", "fn main() {\n    println(\"Hello from " + name + "!\")\n}\n");
-    writeText(dir / "tests" / "test_blocks" / "basic.hy",
+    writeText(dir / "src" / "main.hydro", "fn main() {\n    println(\"Hello from " + name + "!\")\n}\n");
+    writeText(dir / "tests" / "test_blocks" / "basic.hydro",
               "fn add(a: Int, b: Int) -> Int { a + b }\n\n"
               "test \"addition\" {\n    assert(add(2, 3) == 5)\n}\n");
     writeText(dir / ".gitignore", ".hydrogen/\ntarget/\n");
@@ -607,13 +607,13 @@ void initProject(const std::filesystem::path& dirIn) {
     if (name.empty()) name = "app";
     writeText(dir / "hydrogen.toml",
               "[package]\nname = \"" + tomlEscape(name) +
-                  "\"\nversion = \"0.1.0\"\nentry = \"src/main.hy\"\n\n[dependencies]\n\n[ffi]\n"
+                  "\"\nversion = \"0.1.0\"\nentry = \"src/main.hydro\"\n\n[dependencies]\n\n[ffi]\n"
                   "includes = []\nlibs = []\n");
-    if (!fs::exists(dir / "src" / "main.hy", ec)) {
-        writeText(dir / "src" / "main.hy", "fn main() {\n    println(\"Hello from " + name + "!\")\n}\n");
+    if (!fs::exists(dir / "src" / "main.hydro", ec)) {
+        writeText(dir / "src" / "main.hydro", "fn main() {\n    println(\"Hello from " + name + "!\")\n}\n");
     }
-    if (!fs::exists(dir / "tests" / "test_blocks" / "basic.hy", ec)) {
-        writeText(dir / "tests" / "test_blocks" / "basic.hy",
+    if (!fs::exists(dir / "tests" / "test_blocks" / "basic.hydro", ec)) {
+        writeText(dir / "tests" / "test_blocks" / "basic.hydro",
                   "test \"smoke\" {\n    assert(1 + 1 == 2)\n}\n");
     }
 }

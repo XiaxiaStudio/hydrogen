@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate stdlib/gfx/bytes_data.hy: one-byte H string table for bytes 0..255.
+"""Generate stdlib/gfx/bytes_data.hydro: one-byte H string table for bytes 0..255.
 
 Hydrogen has no builtin to turn an Int byte into a String, so binary codecs
 build output with this table (GFX_BYTE_CHARS[b]) and Array<String>.join("").
@@ -11,7 +11,7 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-OUT = ROOT / "stdlib" / "gfx" / "bytes_data.hy"
+OUT = ROOT / "stdlib" / "gfx" / "bytes_data.hydro"
 
 
 def build() -> str:

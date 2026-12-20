@@ -19,7 +19,7 @@ python3 tests/tools/perf_probe/probe.py --runs 5
 python3 tests/tools/perf_probe/probe.py --no-build  # reuse scratch binaries
 ```
 
-`probe.py` compiles `icount.c` with `gcc`, builds each `.hy` with
+`probe.py` compiles `icount.c` with `gcc`, builds each `.hydro` with
 `build/hydrogen build <file> --backend=native --release`, and each `.cpp` with
 the same flags as `benchmarks/run_bench.py`
 (`g++ -O3 -DNDEBUG -std=gnu++20 -fwrapv`). Each row prints median wall time
@@ -37,18 +37,18 @@ gcc -O2 tests/tools/perf_probe/icount.c -o /tmp/icount
 ## What each file measures
 
 ### Benchmarks
-The four `benchmarks/*.hy` files against `benchmarks/*.cpp` (the C++ -O3
+The four `benchmarks/*.hydro` files against `benchmarks/*.cpp` (the C++ -O3
 reference).
 
-### Native phase variants (`variants/*.hy`)
+### Native phase variants (`variants/*.hydro`)
 | file | isolates |
 |---|---|
-| `sort_gen.hy` | LCG generation + `Array.push` (no sort/checksum) |
-| `sort_nosort.hy` | generation + `Array.sort()` (no checksum) |
-| `sort_pushonly.hy` | pure `push` loop (push call + buffer growth/realloc) |
-| `sieve_fill.hy` | `filled_array(true, n+1)` + two stores (no marking/count) |
-| `sieve_nocount.hy` | fill + marking loops (no final count loop) |
-| `loop_sum_real.hy` | `while i <= n { s += i; i += 1 }` with `n` from argv (`args()`), so future constant propagation/closed-form passes cannot fold it; default `n=50000000` |
+| `sort_gen.hydro` | LCG generation + `Array.push` (no sort/checksum) |
+| `sort_nosort.hydro` | generation + `Array.sort()` (no checksum) |
+| `sort_pushonly.hydro` | pure `push` loop (push call + buffer growth/realloc) |
+| `sieve_fill.hydro` | `filled_array(true, n+1)` + two stores (no marking/count) |
+| `sieve_nocount.hydro` | fill + marking loops (no final count loop) |
+| `loop_sum_real.hydro` | `while i <= n { s += i; i += 1 }` with `n` from argv (`args()`), so future constant propagation/closed-form passes cannot fold it; default `n=50000000` |
 
 Differences between these rows give the phase breakdown used in
 `docs/PERF_PLAN.md` (e.g. `sort` runtime = `sort_nosort - sort_gen`,
@@ -62,14 +62,14 @@ checksum = `sort - sort_nosort`, realloc cost ≈ `sort_pushonly - pure loop`).
 | `loop_sum_real.cpp` | C++ real loop with `volatile n` (defeats g++ final-value replacement) |
 | `sort_counts.cpp` | counts heapsort sift steps / comparisons / swaps for the exact `emitArrSort` algorithm on the sort input; the basis for the 10-instruction-per-comparator model |
 
-### Runtime microbenchmarks (`micro/*.hy`)
+### Runtime microbenchmarks (`micro/*.hydro`)
 | file | work |
 |---|---|
-| `map_micro.hy` | 4000 `Map<Int,Int>` inserts + 4000 lookups (linear scan + `blr` eq callback) |
-| `clone_micro.hy` | 200 value-semantics copies of a 100k `Array<Int>` (20M elements) |
-| `alloc_micro.hy` | 300k `var a: Array<Int> = [i]` allocations |
-| `format_micro.hy` | 200k `format("{}", i)` calls |
-| `concat_micro.hy` | 5000 growing `s = s + "x"` concatenations |
+| `map_micro.hydro` | 4000 `Map<Int,Int>` inserts + 4000 lookups (linear scan + `blr` eq callback) |
+| `clone_micro.hydro` | 200 value-semantics copies of a 100k `Array<Int>` (20M elements) |
+| `alloc_micro.hydro` | 300k `var a: Array<Int> = [i]` allocations |
+| `format_micro.hydro` | 200k `format("{}", i)` calls |
+| `concat_micro.hydro` | 5000 growing `s = s + "x"` concatenations |
 
 ## Caveats
 

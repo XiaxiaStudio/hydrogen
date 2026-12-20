@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cross-target audit: compile committed H corpus for x86-64 Linux and run it.
 
-For every `.hy` under tests/run, tests/native_probes and tests/native:
+For every `.hydro` under tests/run, tests/native_probes and tests/native:
   * build with `--target=x86_64-linux` (temp output, no external toolchain);
   * accept either
       - a successful build whose binary (run under qemu-x86_64 or natively)
@@ -19,7 +19,7 @@ runs tests/native_probes/runtime_io_edges there (so its ENOEXEC /bin/sh
 fallback and "./noexec_fixture" lookups match the golden).  Builds run with the
 minimal environment (PATH=/nonexistent, proving no external toolchain); the
 compiled programs run with HYDROGEN_TEST_ENV=yes and PATH=/usr/bin:/bin so
-exec("echo") fixtures can resolve standard commands.  `tests/run/io.hy` also
+exec("echo") fixtures can resolve standard commands.  `tests/run/io.hydro` also
 needs a `.hydrogen/` directory in the working directory, which is created here.
 """
 from __future__ import annotations
@@ -133,7 +133,7 @@ def main() -> int:
         run_prefix = runner
     files: list[pathlib.Path] = []
     for d in ("tests/run", "tests/native_probes", "tests/native"):
-        files += sorted((ROOT / d).glob("*.hy"))
+        files += sorted((ROOT / d).glob("*.hydro"))
     total = unsupported = matched = compiled_no_golden = skipped_dynamic = 0
     failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="h_x64_audit_") as td:
@@ -180,7 +180,7 @@ def main() -> int:
             if base.with_suffix(".args").exists():
                 args += shlex.split(base.with_suffix(".args").read_text())
             inp = base.with_suffix(".in").read_bytes() if base.with_suffix(".in").exists() else None
-            cwd = io_cwd if rel == "tests/native_probes/runtime_io_edges.hy" else ROOT
+            cwd = io_cwd if rel == "tests/native_probes/runtime_io_edges.hydro" else ROOT
             try:
                 rr = subprocess.run(args, cwd=str(cwd), input=inp, capture_output=True, timeout=10, env=run_env)
             except subprocess.TimeoutExpired:

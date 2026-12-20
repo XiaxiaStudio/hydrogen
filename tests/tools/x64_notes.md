@@ -723,7 +723,7 @@ $ readelf -h -l /tmp/x64cases/hello.elf
 
 ### 7.4 分阶段落地建议
 
-1. **最小里程碑**：把现有 `native_codegen.cpp` 的整数/控制/数组/字符串/调用子集移植到 `x64::Asm`（指令一一对应，见 §4.6），配一个 x86 版 `emitNativeRuntime`（`write/exit/panic/print_int/print_str/alloc/...`，用 `syscall`）；用 `tests/native/*.hy` 在 x86-64 实机或 qemu 上做差分测试。
+1. **最小里程碑**：把现有 `native_codegen.cpp` 的整数/控制/数组/字符串/调用子集移植到 `x64::Asm`（指令一一对应，见 §4.6），配一个 x86 版 `emitNativeRuntime`（`write/exit/panic/print_int/print_str/alloc/...`，用 `syscall`）；用 `tests/native/*.hydro` 在 x86-64 实机或 qemu 上做差分测试。
 2. **浮点**：移植 `Float` 算术/比较/转换/打印。`floor/ceil/trunc` 用 `roundsd`（评估目标 CPU 是否要求 SSE2-only）；`round` 单独实现 ties-away；`min/max` 可用 `ucomisd` + 分支或 `setcc`+`cmov`（注意 NaN 语义与 `-0.0` 等边界，与 C++ 参考后端差分核对）。
 3. **增强编码器（按需）**：若运行时移植需要 32 位操作/内存 ALU，可在 `x64.hpp/cpp` 增加对应发射器（本模块的内部 `emitInsn` 已处理 REX/SIB/位移，扩展成本低）；如需要 `movaps`/向量常量池、`PT_GNU_STACK`、section header、短分支松弛等也可在此层扩展；为 `fneg/fabs`/`frinta` 提供语义辅助或常量池机制。
 4. **测试**：继续复用本模块的 `cases` + 夹具模式：每新增指令在 `buildCases` 加用例并写预期 Intel 文本；运行时语义在 `prog.elf` 加检查（利用 `checks` 失败 id）；同时与 C++ 参考后端跑 `tests/native` 差分测试（未来可在 x86-64 主机直接运行，不需 qemu）。

@@ -41,19 +41,19 @@ WORK = pathlib.Path(os.environ.get("PERF_PROBE_DIR", "/tmp/hydrogen_perf_probe")
 
 H_BENCH = ["fib", "sieve", "sort", "loop_sum"]
 H_VARIANTS = [
-    "variants/sort_gen.hy",
-    "variants/sort_nosort.hy",
-    "variants/sort_pushonly.hy",
-    "variants/sieve_fill.hy",
-    "variants/sieve_nocount.hy",
-    "variants/loop_sum_real.hy",
+    "variants/sort_gen.hydro",
+    "variants/sort_nosort.hydro",
+    "variants/sort_pushonly.hydro",
+    "variants/sieve_fill.hydro",
+    "variants/sieve_nocount.hydro",
+    "variants/loop_sum_real.hydro",
 ]
 H_MICRO = [
-    "micro/map_micro.hy",
-    "micro/clone_micro.hy",
-    "micro/alloc_micro.hy",
-    "micro/format_micro.hy",
-    "micro/concat_micro.hy",
+    "micro/map_micro.hydro",
+    "micro/clone_micro.hydro",
+    "micro/alloc_micro.hydro",
+    "micro/format_micro.hydro",
+    "micro/concat_micro.hydro",
 ]
 CPP_VARIANTS = [
     ("variants/sort_phases.cpp", [("gen", "0"), ("gen+sort", "1"), ("full", "2")]),
@@ -123,7 +123,7 @@ def section_bench(icount, runs):
     print("\n| benchmark | lang | median ms | instructions | cycles | IPC | output |")
     print("|---|---|---:|---:|---:|---:|---|")
     for name in H_BENCH:
-        src = BENCH / f"{name}.hy"
+        src = BENCH / f"{name}.hydro"
         out = WORK / f"bench_{name}_native"
         build_h(src, out)
         ms, o = time_prog(out, runs=runs)

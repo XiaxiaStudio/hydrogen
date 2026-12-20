@@ -1,8 +1,15 @@
 # Hydrogen 路线图
 
-状态更新：2026-12-20（**1.0.0 已正式发布**；此前 0.1.0–0.5.0-dev 为 0.x 预发布阶段）。
+状态更新：2026-12-20（**1.0.0 正式发布**；**1.1.0** 将源文件扩展名改为 `.hydro`；此前 0.1.0–0.5.0-dev 为 0.x 预发布阶段）。
 
 **1.0 范围与跨平台设计（2026-12-19 扩展）**：[1.0_PLAN.md](1.0_PLAN.md)（能力对齐其他语言、系统编程语言能力、应用/游戏 profile、里程碑与退出标准）与 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)（目标矩阵、Windows x86-64 PE64、**SSH→Windows 真机验证**、Linux x86-64 真机与图形/音频后端）。**H 只是编程语言：OS/内核/UEFI/引导/驱动/用户态项目不纳入 H 计划**（用户确认）。
+
+## 1.1.0 — 已发布（2026-12-20；源文件扩展名 `.hy` → `.hydro`，breaking）
+
+- 唯一源文件扩展名 `.hydro`；`import` 自动补全、平台门控后缀 `.linux.hydro`/`.windows.hydro`、默认入口 `src/main.hydro`、`hydrogen new`/`init` 模板、fmt/test/LSP 扫描、全部测试夹具/golden/脚本/文档同步；783 个 `.hy` 文件重命名；不再接受 `.hy`。
+- 目的：避开 GitHub Linguist 中已注册的 Hy 语言（`.hy`）扩展名冲突，便于后续向 Linguist 提交 Hydrogen 语言条目。
+- 兼容性：1.0.0 的 `.hy` 源文件与显式带 `.hy` 的 `import` 需改为 `.hydro`；`hydrogen.toml` 的 `entry`/脚本路径同步更新；其余语言语义、ABI、产物格式不变。
+- 验证与发布结果见 [RELEASE_NOTES_1.1.0.md](RELEASE_NOTES_1.1.0.md) 与 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) §6。
 
 ## 1.0.0 — 已发布（2026-12-20；含 0.5.0-dev 起全部变更）
 
@@ -24,8 +31,8 @@
 - **match guard 与 or-pattern**：`pat if expr`（匹配后求值，不计入穷尽性，false 落入下一分支）与 `p1 | p2`（顶层/嵌套枚举参数，暂禁绑定）；模式矩阵预算 500k；相邻穷尽性空行 bug 修复；+3 运行测试 +6 compile_fail；
 - **Box<T> 与递归类型（ARM64）**：内建 `Box<T>`（堆单元、`Box::new`/`get`/`set`、值语义深克隆、结构相等、`Box(<payload>)` 格式化）、通过 Box/Option<Box<T>> 的递归 struct/enum（链表/二叉树）、trait impl for Box<T>、用户自定义同名 Box 作用域遮蔽、LSP hover/completion；+3 run、+10 compile_fail；x64 明确不支持诊断
 - **dyn Trait 特征对象（ARM64）**：`dyn Trait` 类型/强制转换/对象安全诊断、堆对象+vtable 动态分发（默认方法/多 trait/泛型 bound）、深克隆值语义、相等/格式化、`Box<dyn Trait>`、LSP、SPEC §7.1；+4 run、+12 compile_fail；x64 明确不支持
-- **游戏/应用 profile（纯 H 库，Linux ARM64/x64 + Windows W5）**：`stdlib/gfx/` 画布（RGBA8888、value Canvas 与 GfxCmd 列表/光栅器）、8x8 位图字体与 UTF-8 占位、PNG 编解码（zlib inflate 支持 stored/fixed/dynamic、PNG 过滤 0–4、ct 0/2/3/4/6 深度 8）、BMP 8/24/32 编解码、WAV PCM16 解码、CRC32/Adler32、输入脚本/边沿检测、无头帧捕获/哈希；X11 后端经 FFI（`x11.hy` + 最小头，`--link X11` 编译通过；无 DISPLAY 时清晰错误）；示例 `examples/games/{snake,tetris,pong}.hy`（无头脚本化 + 交互模式）；`tests/run/game_*` 4 项 golden 与 `tests/games/run_game_tests.py` 38 项（资源/像素哈希/确定性/错误路径）；`docs/GAME_DEV.md`。限制：bump allocator 不回收、X11 仅 Rect/Line/Point 呈现（无 XImage blit）、PNG 仅 8 位非隔行、真实窗口交互需桌面手动验证；**音频已完成**（`audio.hy` 纯 H 混音器 + `alsa.hy` ALSA FFI 后端 + 示例 `--audio`，`null` 插件/无设备错误路径验证，真实扬声器待桌面试听；WinMM 属 W5）
-- **x64 聚合实参共享（性能/正确性）**：不再在函数/方法/闭包调用边界克隆聚合实参（值语义在 let/赋值/return/聚合字面量/闭包捕获/可变更新处克隆），消除数组实参递归的 O(n²) 内存；x64 语料 `game_codecs` 通过（199/200 金标一致），新增 `tests/x64/recursive_array_args.hy`
+- **游戏/应用 profile（纯 H 库，Linux ARM64/x64 + Windows W5）**：`stdlib/gfx/` 画布（RGBA8888、value Canvas 与 GfxCmd 列表/光栅器）、8x8 位图字体与 UTF-8 占位、PNG 编解码（zlib inflate 支持 stored/fixed/dynamic、PNG 过滤 0–4、ct 0/2/3/4/6 深度 8）、BMP 8/24/32 编解码、WAV PCM16 解码、CRC32/Adler32、输入脚本/边沿检测、无头帧捕获/哈希；X11 后端经 FFI（`x11.hydro` + 最小头，`--link X11` 编译通过；无 DISPLAY 时清晰错误）；示例 `examples/games/{snake,tetris,pong}.hydro`（无头脚本化 + 交互模式）；`tests/run/game_*` 4 项 golden 与 `tests/games/run_game_tests.py` 38 项（资源/像素哈希/确定性/错误路径）；`docs/GAME_DEV.md`。限制：bump allocator 不回收、X11 仅 Rect/Line/Point 呈现（无 XImage blit）、PNG 仅 8 位非隔行、真实窗口交互需桌面手动验证；**音频已完成**（`audio.hydro` 纯 H 混音器 + `alsa.hydro` ALSA FFI 后端 + 示例 `--audio`，`null` 插件/无设备错误路径验证，真实扬声器待桌面试听；WinMM 属 W5）
+- **x64 聚合实参共享（性能/正确性）**：不再在函数/方法/闭包调用边界克隆聚合实参（值语义在 let/赋值/return/聚合字面量/闭包捕获/可变更新处克隆），消除数组实参递归的 O(n²) 内存；x64 语料 `game_codecs` 通过（199/200 金标一致），新增 `tests/x64/recursive_array_args.hydro`
 - **测试与稳定性**：**618 passed, 0 failed**；冻结 golden 回归审计 **403/403**；x64 专项 **307/307**；跨目标审计 200 用例（182 金标一致/0 明确不支持/0 崩溃）；真实 x86-64 验证：WSL2 上（较早基线）`tests/x64` 正向/panic **107/107**、run+probes **103/103 通过/30 跳过**，当前 main 复验待 `win` 主机开机；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 通过、PE64 导入冒烟通过；game 测试运行器 **38 checks**；x64 数学逐位差分 10,873 例（累计 111,188 例）0 不一致；Parser/Sema/import 深度保护、泛型实例化上限与有界诊断修复栈溢出/挂起；44 组 stability smoke；20,000 例变异 fuzz 0 崩溃/挂起；ASan/UBSan 通过；基准 `fib 51.86ms / loop_sum 0.16ms / sieve 79.32ms / sort 103.00ms`（详见 `benchmarks/RESULTS.md`）
 
 **仍属后续版本（0.5.x–1.0）**：x86-64 Linux 全语言面完成（307 测试、语料 199/200）；Windows W0–W5 已实现并真机验证（交互桌面人工验证 pending）；待真实 x86-64 裸机验证记录与 L1 特性（内联汇编/naked、freestanding、变量/类型调试信息、Map 哈希等）及性能优化（fib/调用优化、边界检查消除、Map 哈希、SSA/内联等）。**1.0 范围已扩展**：把主流语言的编程能力（语言/类型系统、标准库、工具链、系统编程语言能力、应用/游戏 profile）纳入 1.0 计划，并设计跨平台与 SSH→Windows 真机验证；见 [1.0_PLAN.md](1.0_PLAN.md) 与 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)。

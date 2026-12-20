@@ -19,9 +19,9 @@ Usage:
       --platform linux --suite x64 --filter 'arith|args'
 
 Suites:
-  x64      tests/x64/*.hy (positive/panic fixtures; no .flags/.args/.in)
-  run      tests/run/*.hy (supports .flags/.args/.in)
-  probes   tests/native_probes/*.hy
+  x64      tests/x64/*.hydro (positive/panic fixtures; no .flags/.args/.in)
+  run      tests/run/*.hydro (supports .flags/.args/.in)
+  probes   tests/native_probes/*.hydro
   corpus   run + probes
   all      x64 + run + probes
 
@@ -187,7 +187,7 @@ class Results:
 
 @dataclass
 class Fixture:
-    hy: pathlib.Path
+    hydro: pathlib.Path
     suite: str
     name: str
     out_file: pathlib.Path
@@ -213,7 +213,7 @@ def load_fixture(hy: pathlib.Path, suite: str, platform: str) -> Fixture:
     out_file = golden(base, ".out", platform)
     if out_file is None:
         out_file = base.with_suffix(".out")
-    fx = Fixture(hy=hy, suite=suite, name=f"{suite}/{hy.name}", out_file=out_file)
+    fx = Fixture(hydro=hy, suite=suite, name=f"{suite}/{hy.name}", out_file=out_file)
     fx.err_file = golden(base, ".err", platform)
     fx.exit_file = golden(base, ".exit", platform)
     flags_file = base.with_suffix(".flags")
@@ -255,7 +255,7 @@ def discover(args: argparse.Namespace) -> list[Fixture]:
     if args.suite in ("probes", "corpus", "all"):
         suites.append(("probes", PROBES_DIR))
     for suite, directory in suites:
-        for hy in sorted(directory.glob("*.hy")):
+        for hy in sorted(directory.glob("*.hydro")):
             fixtures.append(load_fixture(hy, suite, platform))
     if args.filter:
         rx = re.compile(args.filter)
@@ -274,10 +274,10 @@ def discover(args: argparse.Namespace) -> list[Fixture]:
 def build_fixture(fx: Fixture, out_dir: pathlib.Path, target: str, timeout: int = 180):
     """Build one fixture locally. Returns (binary_path or None, stderr)."""
     is_pe = target.startswith("x86_64-windows") or target.startswith("aarch64-windows")
-    binary = out_dir / (safe_remote_subdir(fx.hy.stem) + (".exe" if is_pe else ".bin"))
+    binary = out_dir / (safe_remote_subdir(fx.hydro.stem) + (".exe" if is_pe else ".bin"))
     if binary.exists():
         binary.unlink()
-    cmd = [str(HYDROGEN), "build", str(fx.hy), f"--target={target}", "-o", str(binary)]
+    cmd = [str(HYDROGEN), "build", str(fx.hydro), f"--target={target}", "-o", str(binary)]
     cmd += fx.flags
     try:
         p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
@@ -644,7 +644,7 @@ def diff_text(want: str, got: str) -> str:
 def run_fixture(res: Results, remote: Remote, fx: Fixture, target: str,
                 timeout: int, keep: bool, verbose: bool) -> None:
     is_windows = remote.platform == "windows"
-    sub = safe_remote_subdir(fx.hy.stem)
+    sub = safe_remote_subdir(fx.hydro.stem)
     run_dir = remote.run_dir + "/" + sub
     local_tmp = pathlib.Path(tempfile.mkdtemp(prefix="hydrogen-remote-"))
     try:
@@ -678,7 +678,7 @@ def run_fixture(res: Results, remote: Remote, fx: Fixture, target: str,
         if fx.stdin_file is not None:
             shutil.copyfile(fx.stdin_file, local_tmp / "in.txt")
             uploads.append(local_tmp / "in.txt")
-        if fx.hy.stem == "runtime_io_edges" and not is_windows:
+        if fx.hydro.stem == "runtime_io_edges" and not is_windows:
             (local_tmp / "noexec_fixture").write_text('echo noexec_fallback "$@"\n',
                                                       encoding="utf-8")
             uploads.append(local_tmp / "noexec_fixture")
@@ -775,9 +775,9 @@ def transport_test(args: argparse.Namespace, res: Results) -> None:
                 expected_exit, expected_out = 0, b""
             expected_err = ""
         else:
-            src = local_tmp / "transport.hy"
+            src = local_tmp / "transport.hydro"
             src.write_text('fn main() {\n    println("transport-ok")\n}\n', encoding="utf-8")
-            built, err = build_fixture(Fixture(hy=src, suite="transport", name="transport",
+            built, err = build_fixture(Fixture(hydro=src, suite="transport", name="transport",
                                                out_file=src.with_suffix(".out")),
                                        local_tmp, args.target)
             if built is None:
@@ -840,7 +840,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--filter", default="", help="regex on fixture name")
     ap.add_argument("--exclude", default="", help="regex of fixture names to skip")
     ap.add_argument("--fixture", action="append", default=[],
-                    help="run specific .hy fixture(s) instead of a suite")
+                    help="run specific .hydro fixture(s) instead of a suite")
     ap.add_argument("--timeout", type=int, default=env_int("HYDROGEN_REMOTE_TIMEOUT", 60),
                     help="per-fixture remote execution timeout in seconds (default 60)")
     ap.add_argument("--remote-dir", default=None,

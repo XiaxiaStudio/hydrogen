@@ -1,10 +1,10 @@
-/* Minimal ALSA prototypes for the Hydrogen gfx ALSA backend (alsa.hy).
+/* Minimal ALSA prototypes for the Hydrogen gfx ALSA backend (alsa.hydro).
  *
  * The ALSA development headers are not required: Hydrogen's FFI scanner reads
  * this file to validate prototypes and infer argument/return widths (see
  * docs/GAME_DEV.md, "Audio").  Pointers are written as `void *` so H passes
  * them as Int handles; in particular `snd_pcm_writei` receives the address of
- * a malloc'd C buffer (alsa.hy fills it byte-by-byte with memset, avoiding H
+ * a malloc'd C buffer (alsa.hydro fills it byte-by-byte with memset, avoiding H
  * String allocations per write).
  *
  * Real ALSA signatures (asoundlib.h):
@@ -24,7 +24,7 @@
  *
  * `snd_pcm_set_params` takes 7 arguments (within the ARM64 C FFI limit of 8).
  * `snd_pcm_open` writes the `snd_pcm_t *` handle through the first argument,
- * so alsa.hy passes the address of a malloc'd 8-byte slot and reads the
+ * so alsa.hydro passes the address of a malloc'd 8-byte slot and reads the
  * pointer back byte-by-byte (little-endian Linux).
  */
 int snd_pcm_open(void *ppcm, const char *name, int stream, int mode);

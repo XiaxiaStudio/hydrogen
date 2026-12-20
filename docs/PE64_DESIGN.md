@@ -455,7 +455,7 @@ CheckSum/`.rsrc`/清单已在 Linux 上用 Python 独立解析与 `file` 验证�
 `X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py` 通过；
 `./build/hydrogen fmt --check --quiet` 通过；`make test-pe64` 1082/3802/10 夹具通过；
 `python3 tests/x64/run_x64_tests.py` 130/0；`remote_run_selftest.py` 本地 20/0。
-用 `./build/hydrogen build tests/windows/{hello,panic}.hy --target=x86_64-windows` 生成的
+用 `./build/hydrogen build tests/windows/{hello,panic}.hydro --target=x86_64-windows` 生成的
 host 映像（各 34304 字节）经独立 Python 解析器验证：节为 `.text`(0x1000)/`.data`(0x8000)/
 `.idata`(0x9000)/`.rsrc`(0xa000, VirtualSize 0x853, raw 0xA00)，`SizeOfHeaders=0x400`、
 `SizeOfImage=0xB000`、`SizeOfInitializedData=0x1200`；`DataDirectory[2]={0xA000,0x853}`；
@@ -464,7 +464,7 @@ host 映像（各 34304 字节）经独立 Python 解析器验证：节为 `.tex
 与 `RT_MANIFEST`（UTF-8、asInvoker/uiAccess=false、Windows 7/8/8.1/10-11 supportedOS、
 dpiAware/longPathAware=true、CodePage 65001）结构完整；导入 KERNEL32
 `{ExitProcess, WriteFile, GetStdHandle, VirtualAlloc}` 与入口 `h_entry` 保持正确。
-9 个 `tests/windows/*.hy` 夹具统一为 4 节布局（`pure` 的 code/data 更大），因此
+9 个 `tests/windows/*.hydro` 夹具统一为 4 节布局（`pure` 的 code/data 更大），因此
 `tests/windows/run_windows_tests.py` 的 9×3 项断言与 `tests/tools/x64_pe_test.cpp` 的
 "minimal: only .text" 断言（共 28 项失败，其余 112 项本地检查通过）需按 §6 说明更新。
 

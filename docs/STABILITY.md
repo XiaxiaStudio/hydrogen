@@ -38,20 +38,20 @@ Hydrogen 的定位是**可长期使用、出错可预期**的编译型语言；�
 - **match guard/or-pattern**：带 guard 分支不计入穷尽性；模式矩阵步数预算 500,000（超限诊断而非指数挂起）；or-pattern 暂禁变量绑定以防绑定不一致；Parser/Sema 深度保护覆盖新模式递归。
 - **Array<Bool> 位打包（0.5.0-dev）**：`[len, cap, 64-bit words...]`（LSB-first），容量上限 2^48 并对增长/越界/负容量/尾部位清零做检查；`rt_barr_test` 覆盖 0..130 与 63/64/65 边界、panic 消息与 ASan/UBSan，`bool_array_edges` 覆盖切片/反转/克隆/Map 值转换等；sieve 176.42→79.32ms（位打包 → 常量存储特化 → 表达式内块寄存器提升；配对 107.48→78.76ms）、RSS 9.7→5.9MB。
 
-## 4. 已验证结果（1.0.0 当前提交）
+## 4. 已验证结果（1.1.0 当前提交）
 
 - **端到端测试**：`python3 tests/run_tests.py` → **618 passed, 0 failed**（运行 134、原生运行 134、编译失败 199、CLI 11、项目 8、原生后端 19、语义探针 51、原生 test 3、格式化 8、HTTP 4、LSP 46、测试块 1）。
 - **冻结 golden 回归审计**：`python3 tests/native_diff.py --write-report` → **403/403 passed**（run 134 + probe 51 + native 15 + compile_fail 199 + probe_compile_fail 4）。
 - **稳定性冒烟（ASan 编译器亦通过）**：`python3 tests/stability_smoke.py` → **44 cases, 0 failures**：深嵌套/超长 token/畸形字节/无效 UTF-8/深 import/递归多态/超大单行格式化/畸形 LSP 帧/并发与 JSON/panic 运行时压力；每项检查超时、信号终止、stderr 上限。
 - **fuzz**：`python3 tests/fuzz_smoke.py` → 270 次编译器运行 0 失败；可复现的大规模变异 fuzz `python3 tests/fuzz_campaign.py`（默认 5,000 例；`--cases/--seed` 可调）→ 5,000 例 + 2,000 例两轮 0 失败；`fuzz_smoke` 另以新种子 450 次运行 0 失败；此前 20,000 例变异 `hydrogen check` 与 3,000 例前缀 fuzz 0 崩溃、0 挂起、0 超时；ASan/UBSan 编译器下 `fuzz_campaign` 亦跑 2,000 例（`HYDROGEN_BIN=build/hydrogen_asan`）及修复后 1,000 例 0 失败。
 - **ASan/UBSan**：`bash tests/run_sanitizers.sh` 覆盖前端扫描、原生构建扫描、代表性程序管线与 x64 测试（1.0.0：通过，无报告；`release_check --full` 17/17）；`HYDROGEN_BIN=build/hydrogen_asan python3 tests/stability_smoke.py` 44 cases 通过；`rt_barr_test` 亦在 ASan/UBSan 下通过。
-- **格式化**：`./build/hydrogen fmt --check --quiet` 通过（含仓库全部 `.hy`）。
+- **格式化**：`./build/hydrogen fmt --check --quiet` 通过（含仓库全部 `.hydro`）。
 - **运行时模块自测**：`rt_net` 457 checks、`rt_str` 857 cases、`rt_word` 184、`rt_sort` 29、`rt_barr`、`rt_thread`、`rt_float`、`rt_map`、`rt_io`、`rt_json`、`rt_math`、`ffi_stage2` 96、`ffi_prod`。
 
 - **x64 数学与格式化逐位一致**：`tests/tools/x64_math_test.cpp` 将 x64/ARM64 数学运行时（sin/cos/tan/log/exp/pow + 软件 FMA）对同一批输入比较原始 64 位结果：默认 10,873 例 + 多种子累计 111,188 例 0 不一致；199 个 Float 格式化值、432 行随机 String/Array 方法差分与 ARM64 逐字节一致；`tests/x64_large_frame_diff.py` 20 例随机大帧差分 0 差异。
 - **真实 x86-64 验证（2026-12-20，1.0.0 发布提交）**：经 `win` 主机上的 WSL2（`docker-desktop` 发行版，真实 x86-64 内核）运行 `tests/x64` 套件（`--exclude 'extern|ffi_|tcp_dns'`：排除需动态 glibc 的 FFI 夹具与需 mock DNS 的夹具）**220 passed, 0 failed, 0 skipped**；`--suite corpus`（run+probes，`--exclude ffi_`）**182 passed, 0 failed, 0 skipped**。WSL 环境无 `/lib64/ld-linux-x86-64.so.2`（动态 FFI 夹具不可运行）；裸机 x86-64 仍不可用（WSL2 真实内核为本项证据）。远程运行器自测 20 项（`--windows-host win` 22 项）通过。
 - **游戏/图形 profile（ARM64 无头/纯 H 库）**：PNG/BMP/WAV 编解码对损坏/截断/超限输入返回清晰错误（尺寸/像素/内存上限、CRC/Adler 校验）；无头帧哈希确定性、脚本输入确定性、X11 无 DISPLAY 清晰错误；`tests/run/game_*` 4 项、`tests/games/run_game_tests.py` 38 项通过；真实窗口/音频未在桌面验证。
-- **x64 聚合实参共享与减法修复**：ARM64 大立即数减法回归 `large_literal_sub`；x64 调用边界不再克隆聚合实参，值语义由 let/赋值/return/字面量/闭包捕获/可变更新保证；`tests/x64/recursive_array_args.hy` 与语料审计（166 = 159/7/0）验证。
+- **x64 聚合实参共享与减法修复**：ARM64 大立即数减法回归 `large_literal_sub`；x64 调用边界不再克隆聚合实参，值语义由 let/赋值/return/字面量/闭包捕获/可变更新保证；`tests/x64/recursive_array_args.hydro` 与语料审计（166 = 159/7/0）验证。
 - **真实 Windows 验证（2026-12-20，1.0.0，W0–W5 全部）**：主机 `win`（Windows 11 专业工作站版，OpenSSH Session 0）上，`tests/windows/run_windows_tests.py --host win --remote-dir F:/H/hydrogen-remote` **768 passed, 0 failed**（53 夹具 = 25 W0–W2 + 7 W3 + 19 W4 FFI + 2 W5 gfx；本地结构/CLI/PE 检查 765 项 + 43 golden 夹具真机运行 + 196 KiB 大输出）；`tests/games/run_game_tests.py --windows-host win` **51/0**（本地 38 + 3 PE 构建 + 1 PE DLL 检查 + 6 个无头 golden + 3 个 `--audio --audio-device null` 摘要，均与 Linux golden 逐字节一致）；`remote_run.py --suite x64`（排除 array_patterns/set/sync/tcp_dns/systems_allocator/atomic/oom/ordering/panic/raw_alloc）**173/0/0**；W5 `win32_selftest`/`hardware_probe` 显示 Session 0 下 `CreateWindowExW`/`CreateDIBSection`/`BitBlt`/`waveOutOpen` 均成功，但窗口不可见、音频不可听（交互桌面人工验证 pending 用户确认，见 docs/GAME_DEV.md §14.5）。运行目录为用户信任区 `F:/H/hydrogen-remote`；未关闭/绕过 AV。
 
 ## 5. 明确的边界（不作为保证）

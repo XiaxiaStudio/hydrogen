@@ -14,7 +14,7 @@ struct Manifest {
     std::filesystem::path dir;
     std::string name;
     std::string version = "0.1.0";
-    std::string entry = "src/main.hy";
+    std::string entry = "src/main.hydro";
     std::vector<DepSpec> deps;
     std::vector<std::string> ffiIncludes;
     std::vector<std::string> ffiLibs;

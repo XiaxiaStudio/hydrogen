@@ -1,13 +1,13 @@
 # Hydrogen 编译器架构与实现
 
-本文档说明 Hydrogen 1.0.0 的实现方式，以及若干关键设计决策。语言语义见 [SPEC.md](SPEC.md)。
+本文档说明 Hydrogen 1.1.0 的实现方式，以及若干关键设计决策。语言语义见 [SPEC.md](SPEC.md)。
 
 ---
 
 ## 1. 总览
 
 ```text
-.hy 源文件
+.hydro 源文件
    │  递归 import 解析
    ▼
 Lexer（手写）
@@ -229,7 +229,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 `src/main.cpp`：
 
-1. **项目模式**：未给输入文件时，`findManifestUpward` 查找最近的 `hydrogen.toml`，`resolveProject` 解析路径/git 依赖、校验版本、写入 `hydrogen.lock`、收集 `src/` 搜索路径与 `[ffi]` 配置；`entry` 默认 `src/main.hy`。
+1. **项目模式**：未给输入文件时，`findManifestUpward` 查找最近的 `hydrogen.toml`，`resolveProject` 解析路径/git 依赖、校验版本、写入 `hydrogen.lock`、收集 `src/` 搜索路径与 `[ffi]` 配置；`entry` 默认 `src/main.hydro`。
 2. `loadFile` 递归解析 import：规范化路径、已加载集合去重（支持循环导入）、词法/语法分析后合并声明；按导入文件目录、项目搜索路径、当前目录、`src/` 查找；找不到报错。
 3. `Sema::run()`。
 4. 调用 `NativeCodegen`（唯一后端）：`compileToNative()` 生成最终 ELF 字节，写入目标路径并 `chmod 0755`；**不启动任何子进程**（测试中把 `PATH`/`CXX` 指向不存在路径也能构建）。无 `extern` 的程序生成静态自包含 ELF；有 `extern` 的程序生成动态链接 ELF。原生不支持的构造抛出 `NativeUnsupported`，CLI 以 `native backend: ...` 诊断并返回非零。
@@ -248,15 +248,15 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 - 发布门禁脚本：`tests/release_check.py`（`--full` 追加 sanitizer/fuzz/x64 数学/PE64 自测；`--remote-host win` 追加真实 WSL x64 与远程运行器自测；`--require-remote` 把远程失败计入门禁；生成 `tests/release_check_report.md`（不入库））。门禁步骤（2026-12-19 扩充后 12 步）：build、fmt-check、run-tests、golden-audit、x64-suite、x64-corpus、stability、large-frame、games（38 项）、win-structural（174 项）、remote-selftest（20 项，fake ssh）、x64-selftest；`--full` 追加 sanitizers、fuzz-smoke、x64-math、pe64-selftest；`--remote-host win` 追加真实 WSL/Windows 检查。。
 - 端到端测试：`tests/run_tests.py`（当前 **618 passed, 0 failed**）
-  - `tests/run/*.hy`（134）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
-  - `tests/test_blocks/*.hy`（1）：`hydrogen test`（原生 test 模式）。
-  - `tests/compile_fail/*.hy`（199）：必须失败，且诊断包含 `.err` 中的子串（含 match guard/or-pattern、range/struct 模式穷尽性与字段/类型/绑定规则、Box/递归类型规则、dyn Trait 对象安全/强制转换规则、关联类型/泛型 trait 方法规则、if let/while let 类型/作用域）。
+  - `tests/run/*.hydro`（134）：默认（原生）后端运行并比对 stdout/exit/stderr；支持 `.args`、`.in`、`.exit`、`.err`、`.flags`。
+  - `tests/test_blocks/*.hydro`（1）：`hydrogen test`（原生 test 模式）。
+  - `tests/compile_fail/*.hydro`（199）：必须失败，且诊断包含 `.err` 中的子串（含 match guard/or-pattern、range/struct 模式穷尽性与字段/类型/绑定规则、Box/递归类型规则、dyn Trait 对象安全/强制转换规则、关联类型/泛型 trait 方法规则、if let/while let 类型/作用域）。
   - CLI 检查（11）：version/help/build/默认原生输出、`--emit-cpp` 已移除报错、check/no-main/test 目录/args+stdin/缺失文件/缺失 import。
   - 项目检查（8）：`new`、`run`、`build`、`test`、`init`、路径依赖+lockfile、版本不匹配、git 依赖+缓存。
-  - 原生后端检查（19）：15 个 `tests/native/*.hy` 运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX、ELF64 AArch64、无 PT_INTERP）+ **默认后端（不传 `--backend`）无 PATH/CXX 仍生成静态 ELF** + 已移除的 `--backend=cpp` 被拒绝 + >8 参数（many_params_supported）成功运行。
-  - 原生运行测试（134）：全部 `tests/run/*.hy`（含 `ffi_demo`、`threads`、`thread_panic`、`bounded channel` 等）由原生后端运行并逐字节比对 golden 输出。
+  - 原生后端检查（19）：15 个 `tests/native/*.hydro` 运行测试 + `--backend=native` 自包含 ELF 验证（无 PATH/CXX、ELF64 AArch64、无 PT_INTERP）+ **默认后端（不传 `--backend`）无 PATH/CXX 仍生成静态 ELF** + 已移除的 `--backend=cpp` 被拒绝 + >8 参数（many_params_supported）成功运行。
+  - 原生运行测试（134）：全部 `tests/run/*.hydro`（含 `ffi_demo`、`threads`、`thread_panic`、`bounded channel` 等）由原生后端运行并逐字节比对 golden 输出。
   - 原生 test 模式（3）：`native_test/test_blocks`、`native_test/directory`、`native_test/failure_capture`（失败/panic 捕获后继续并 exit 1）。
-  - 语义探针（51）：`tests/native_probes/*.hy` 逐项与 `.out/.exit/.err` 比对（并发/Channel/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO 边界、clock 纪元、DNS/TCP 探针等）；`tests/native_probes/compile_fail/` 4 个诊断探针。
+  - 语义探针（51）：`tests/native_probes/*.hydro` 逐项与 `.out/.exit/.err` 比对（并发/Channel/线程 panic、JSON 最短浮点、parse_float hex、运行时 IO 边界、clock 纪元、DNS/TCP 探针等）；`tests/native_probes/compile_fail/` 4 个诊断探针。
   - 格式化器检查（8，含仓库整体 `fmt --check`）、HTTP 示例检查（4）、LSP 检查（46 项：新增成员/模式/路径补全、嵌套 documentSymbol、跨文件/作用域 rename、prepareRename 拒绝、畸形文档健壮性；含 completion/documentSymbol/prepareRename/rename 后共 13 项）。
 - 真机/跨平台验证（2026-12-19）：`tests/tools/remote_run.py`（SSH 远程夹具运行器，Linux/Windows/WSL 传输）与 `remote_run_selftest.py`（23 项自测通过）；`--platform wsl --host win` 在真实 x86-64 Linux 内核（WSL2）上运行 `tests/x64` 正向/panic 夹具 **107/107** 与 `--suite corpus`（run+probes）**103/103 通过、30 跳过**（合并 Map/模式后的复验；此前 98/98 与 90/90 通过）；真实 Windows 上 PE64 导入冒烟（`GetStdHandle`/`WriteFile`/`ExitProcess`）输出 `Hello from PE64 on Windows!`、退出码 7。
 - `tests/native_diff.py`：冻结 golden 的原生后端回归审计（参考 oracle 为仓库中的 `.out/.exit/.err`/编译失败 `.err`），**403/403 passed**（run 134 + probes 51 + native 15 + compile_fail 199 + probe_compile_fail 4），生成 `tests/native_diff_report.md`；不再构建 C++ 参考实现。
@@ -368,8 +368,8 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 - **阶段三 e（Map，已合入）**：x64 `Map<K,V>` 运行时（32 字节 header/16 字节 entry、线性扫描、相等/克隆回调；new/len/clear/get/contains/set/remove/keys/values/clone）与代码生成（Map 字面量、索引读/赋值/复合赋值、len/is_empty/insert/get/contains_key/remove/clear/keys/values、格式化、顺序无关相等、深克隆/值语义、泛型与聚合键、闭包/函数值、`const`、Map 内数组增长写回）；x64 仍不支持 Json/IO/时间/进程/网络/线程/FFI/`test` 模式及 Int 范围/struct 模式（明确 `x64 backend:` 诊断）
 - **阶段三 e（IO/JSON，已合入）**：x64 `read_file`/`write_file`/`env`/`read_line`/`now_ms`/`monotonic_ms`/`sleep_ms`/`exec`/`clock` 与 `Json` 运行时/代码生成（解析、序列化、pretty、最短浮点、访问器、相等、格式化），与 ARM64 逐字节一致；`Json` 共享运行时在 Windows 目标可用，Linux-only IO builtins 在 Windows 目标明确拒绝（W1 待做）。
 - **dyn Trait 特征对象（ARM64，已合入）**：`dyn Trait` 类型/强制转换/vtable 动态分发/值语义/对象安全诊断/LSP；x64 明确不支持。
-- **游戏 profile（ARM64/Linux，纯 H）**：`stdlib/gfx/`（Canvas/GfxCmd 光栅器、8x8 字体、PNG/BMP/WAV 编解码、zlib、CRC/Adler、输入脚本、无头捕获、X11 FFI 后端）、`examples/games/{snake,tetris,pong}.hy`、`tests/run/game_*` 4 项与 `tests/games/run_game_tests.py` 38 项、`docs/GAME_DEV.md`。
-- **x64 聚合实参共享**：调用边界不再克隆聚合实参（值语义在 let/赋值/return/字面量/闭包捕获处克隆）；消除数组实参递归的 O(n²) 内存，`game_codecs` 在 x64 语料通过；回归 `tests/x64/recursive_array_args.hy`（x64 套件 204）。
+- **游戏 profile（ARM64/Linux，纯 H）**：`stdlib/gfx/`（Canvas/GfxCmd 光栅器、8x8 字体、PNG/BMP/WAV 编解码、zlib、CRC/Adler、输入脚本、无头捕获、X11 FFI 后端）、`examples/games/{snake,tetris,pong}.hydro`、`tests/run/game_*` 4 项与 `tests/games/run_game_tests.py` 38 项、`docs/GAME_DEV.md`。
+- **x64 聚合实参共享**：调用边界不再克隆聚合实参（值语义在 let/赋值/return/字面量/闭包捕获处克隆）；消除数组实参递归的 O(n²) 内存，`game_codecs` 在 x64 语料通过；回归 `tests/x64/recursive_array_args.hydro`（x64 套件 204）。
 - **验证**：`tests/x64/run_x64_tests.py` **307 passed, 0 failed**（234 正向/panic 夹具 + 7 `ffi/` 动态夹具 + 12 FFI 元数据/负例检查 + 21 CLI/ELF + 33 Windows 构建/拒绝检查）；含 `PATH/CXX=/nonexistent` 构建、ELF 头/段校验、`HYDROGEN_QEMU` 正反例、目标别名/未知/默认目标；跨目标审计 `tests/x64_corpus_audit.py`：200 用例 **199 金标一致 / 1 明确 `x64 backend:` 不支持（aapcs64 ABI 夹具）/ 0 崩溃超时**（线程/Channel 解锁 18 例、IO/JSON 解锁 6 例、参数克隆消除后 game_codecs 通过；新增迭代器/游戏夹具计入不支持或匹配）；`tests/tools/x64_math_test.cpp` 默认 10,873 例（累计 111,188 例）与 ARM64 逐位一致；ASan/UBSan（`tests/run_sanitizers.sh` 含 x64 307 项）通过；ARM64 594/385 回归不变。当前交叉验证在 ARM64+qemu + WSL2 真实 x86-64 内核上完成，裸机 x86-64 主机直接执行路径已实现但本环境未实机验证。
 
 ---
@@ -380,7 +380,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 
 - TOML 子集解析器：`[package]`（name/version/entry）、`[dependencies]`（字符串 path 或 `{ path, git, rev, version }` 内联表）、`[ffi]`（includes/libs 数组）；支持注释、转义、数组。
 - `resolveProject`：递归解析依赖图（有环检测）、路径依赖相对清单目录解析、git 依赖克隆/检出到 `.hydrogen/deps/<name>-<hash>/`、版本约束检查（`^`/`~`/精确/`*`）、`hydrogen.lock` 读写与锁定 commit 复用、同名依赖不同来源检测、搜索路径收集。
-- `new <name>`：创建 `hydrogen.toml`、`src/main.hy`、`tests/test_blocks/basic.hy`、`.gitignore`；`init` 在现有目录补齐（不覆盖已有 `main.hy`）。
+- `new <name>`：创建 `hydrogen.toml`、`src/main.hydro`、`tests/test_blocks/basic.hydro`、`.gitignore`；`init` 在现有目录补齐（不覆盖已有 `main.hydro`）。
 - 项目模式 CLI：`run/build/check/test` 在无输入文件时自动定位最近清单；`build` 输出 `target/<name>`；`test` 默认 `tests/test_blocks`；`fmt` 默认整个项目目录。
 
 ### 9.2 格式化器（`fmt.*`）

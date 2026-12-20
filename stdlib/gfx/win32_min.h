@@ -1,5 +1,5 @@
-/* Minimal Win32 prototypes for the Hydrogen Windows gfx backend (win32.hy,
- * winmm.hy).  No Windows SDK headers are needed: Hydrogen's FFI scanner reads
+/* Minimal Win32 prototypes for the Hydrogen Windows gfx backend (win32.hydro,
+ * winmm.hydro).  No Windows SDK headers are needed: Hydrogen's FFI scanner reads
  * this file on the build host (Linux/ARM64) to validate prototypes and infer
  * argument/return widths (see docs/GAME_DEV.md, "Windows backend").
  *

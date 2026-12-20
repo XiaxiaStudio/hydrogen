@@ -8,11 +8,11 @@
 
 ```bash
 # 构建带调试信息的静态 ELF（默认关闭；-g 与 --debug 等价）
-hydrogen build prog.hy -g -o prog
-hydrogen build prog.hy --debug -o prog
+hydrogen build prog.hydro -g -o prog
+hydrogen build prog.hydro --debug -o prog
 
 # 直接运行（构建后立即执行，调试信息不影响运行行为）
-hydrogen run prog.hy -g
+hydrogen run prog.hydro -g
 
 # 用 gdb 调试
 gdb ./prog
@@ -121,7 +121,7 @@ gdb ./prog
 ## 4. gdb 使用
 
 ```bash
-hydrogen build tests/tools/dwarf_fixture.hy -g -o /tmp/fx
+hydrogen build tests/tools/dwarf_fixture.hydro -g -o /tmp/fx
 gdb /tmp/fx
 ```
 
@@ -133,14 +133,14 @@ gdb /tmp/fx
 (gdb) bt                          # 回溯（依赖生成的 x29/x30 帧链）
 (gdb) list                        # 显示源码（源文件需可读）
 (gdb) next                        # 单步，按行号表推进
-(gdb) info line tests/tools/dwarf_fixture.hy:16
+(gdb) info line tests/tools/dwarf_fixture.hydro:16
 (gdb) disassemble /s main         # 反汇编并与源码交错显示
 ```
 
 批量/脚本方式（`-batch`）：
 
 ```bash
-gdb -batch -ex 'info line tests/tools/dwarf_fixture.hy:16' \
+gdb -batch -ex 'info line tests/tools/dwarf_fixture.hydro:16' \
            -ex 'disassemble /s main' /tmp/fx
 gdb -batch -ex 'break main' -ex run -ex bt -ex next -ex continue /tmp/fx
 ```
@@ -148,9 +148,9 @@ gdb -batch -ex 'break main' -ex run -ex bt -ex next -ex continue /tmp/fx
 实际输出示例（本机 ARM64，fixture 第 16 行是 `total = total + i`）：
 
 ```text
-Line 16 of ".../tests/tools/dwarf_fixture.hy" starts at address 0x40d9c0 <classify+168> and ends at 0x40d9c8 <classify+176>.
+Line 16 of ".../tests/tools/dwarf_fixture.hydro" starts at address 0x40d9c0 <classify+168> and ends at 0x40d9c8 <classify+176>.
 Dump of assembler code for function main:
-.../tests/tools/dwarf_fixture.hy:
+.../tests/tools/dwarf_fixture.hydro:
 22	fn main() {
    0x000000000040d83c <+0>:	stp	x29, x30, [sp, #-16]!
    ...
@@ -162,10 +162,10 @@ Dump of assembler code for function main:
 ```
 
 ```text
-Breakpoint 1 at 0x40d850: file .../tests/tools/dwarf_fixture.hy, line 23.
-Breakpoint 1, main () at .../tests/tools/dwarf_fixture.hy:23
+Breakpoint 1 at 0x40d850: file .../tests/tools/dwarf_fixture.hydro, line 23.
+Breakpoint 1, main () at .../tests/tools/dwarf_fixture.hydro:23
 23	    let x = add(2, 3) // @dwarf:main.call
-#0  main () at .../tests/tools/dwarf_fixture.hy:23
+#0  main () at .../tests/tools/dwarf_fixture.hydro:23
 24	    let y = classify(x) // @dwarf:main.classify
 dwarf fixture: 10
 [Inferior 1 (process ...) exited normally]
@@ -174,7 +174,7 @@ dwarf fixture: 10
 说明：
 
 - 行表文件表使用**绝对路径**；gdb 的 `info line` 接受绝对路径，也接受可唯一匹配的路径后缀
-  （`dwarf_fixture.hy:16`、`tests/tools/dwarf_fixture.hy:16` 均可）。
+  （`dwarf_fixture.hydro:16`、`tests/tools/dwarf_fixture.hydro:16` 均可）。
 - 源文件内容不嵌入可执行文件；gdb 需要能在原路径（或 `directory`/`set substitute-path`
   指定的路径）读取源码才能 `list` / `disassemble /s` 显示源码。
 - 行表使用相对 `DW_AT_comp_dir` 的目录 0 + 绝对文件名；无需设置 `solib-search-path`。
@@ -215,7 +215,7 @@ readelf --debug-dump=decodedline /tmp/fx
 ## 6. 验证
 
 - `make test-dwarf` 运行 `tests/tools/dwarf_selftest.py`（新增；不改变 `run_tests` 计数）。
-- 自测夹具为 `tests/tools/dwarf_fixture.hy`（新增，**不放入 `tests/run`**，避免 golden 计数变化）；
+- 自测夹具为 `tests/tools/dwarf_fixture.hydro`（新增，**不放入 `tests/run`**，避免 golden 计数变化）；
   行号通过 `// @dwarf:<name>` 标记注释定位，不硬编码行号。
 - 自测内容（当前开发主机上 272 项检查，readelf/gdb 可用时）：
   1. 运行时等价：`-g` 与非 `-g` 二进制输出/退出码一致；`hydrogen run -g` 正常；
@@ -251,7 +251,7 @@ readelf --debug-dump=decodedline /tmp/fx
 | `src/main.cpp` | `parseBuildFlag()` 接受 `-g`（与 `--debug` 等价）；`compileToNative(..., bool debug)` 透传；`buildFile()` 传入 `opts.debug`；`NativeCodegen::generate(testMode, debug)`；帮助文本更新 |
 | `Makefile` | 末尾追加 `test-dwarf` 目标（仅追加） |
 | `tests/tools/dwarf_selftest.py` | 新增自测（ELF/DWARF 自解析 + readelf/gdb 交叉检查） |
-| `tests/tools/dwarf_fixture.hy` | 新增自测夹具（不在 `tests/run`） |
+| `tests/tools/dwarf_fixture.hydro` | 新增自测夹具（不在 `tests/run`） |
 | `tests/release_check.py` | 本地步骤新增一行 `dwarf-selftest` |
 
 扩展点（后续做变量位置时）：在 `Asm` 增加变量/位置记录（如 `DebugVar { name, file, line,

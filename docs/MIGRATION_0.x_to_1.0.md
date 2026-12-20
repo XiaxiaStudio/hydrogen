@@ -1,5 +1,16 @@
 # Hydrogen 0.x → 1.0 迁移说明
 
+## 1.0 → 1.1：源文件扩展名 `.hydro`
+
+1.1.0 起源文件扩展名由 `.hy` 改为 **`.hydro`**（1.0.0 的 `.hy` 不再被接受）：
+
+- 把所有 `.hy` 源文件改名为 `.hydro`（含平台门控模块 `*.linux.hy`/`*.windows.hy` → `*.linux.hydro`/`*.windows.hydro`）。
+- `import "x"` 省略扩展名时自动解析为 `x.hydro`，无需改动；显式写了 `.hy` 的 import 需改为 `.hydro`。
+- `hydrogen.toml` 的 `entry` 缺省改为 `src/main.hydro`；若有显式 `entry = "src/main.hy"` 请同步改名。
+- 语言语义、H 内部 ABI、ELF64/PE32+ 产物格式与运行时行为不变。详见 [RELEASE_NOTES_1.1.0.md](RELEASE_NOTES_1.1.0.md)。
+
+
+
 > 读者：从 0.1–0.4（或 0.5.0-dev 早期快照）迁移到 1.0.0 的 H 用户。
 > 1.0 尚在预发布验证中；本文件随实现同步，发布前以 `docs/CHANGELOG.md` 的 1.0.0 条目与 `docs/SPEC.md` 为准。
 
@@ -57,7 +68,7 @@
 ## 5. 平台与后端的差异（迁移前必读）
 
 - **ARM64 Linux（Tier 1）**：完整语言面、运行时、FFI、同步/原子、系统编程切片、游戏无头/音频库。
-- **x86-64 Linux**：全语言面完成（数组模式、`Set<T>`、系统钩子 `#[panic_handler]`/`#[global_allocator]`/`raw_alloc`、同步原语、`Iterator<T>`、关联类型/泛型 trait 方法、`Box<T>`/`dyn Trait`、Int 范围/结构体/数组模式、`unsafe`/指针/`volatile`/`repr`/原子与 `Ordering`、FFI/动态 ELF、调用约定 ABI 别名 + `#[link_name]`）；`docs/X64_BACKEND.md` §14–§24。纯 H L1 标准库模块 `stdlib/{regex,datetime,log,httpc}.hy` 已提供（`docs/STDLIB.md`）。
+- **x86-64 Linux**：全语言面完成（数组模式、`Set<T>`、系统钩子 `#[panic_handler]`/`#[global_allocator]`/`raw_alloc`、同步原语、`Iterator<T>`、关联类型/泛型 trait 方法、`Box<T>`/`dyn Trait`、Int 范围/结构体/数组模式、`unsafe`/指针/`volatile`/`repr`/原子与 `Ordering`、FFI/动态 ELF、调用约定 ABI 别名 + `#[link_name]`）；`docs/X64_BACKEND.md` §14–§24。纯 H L1 标准库模块 `stdlib/{regex,datetime,log,httpc}.hydro` 已提供（`docs/STDLIB.md`）。
   - FFI ABI：SysV AMD64，支持 >6 整数/>8 Float 栈参数（优于 ARM64 的 >8 拒绝）。
 - **x86-64 Windows（PE64）**：
   - W0–W5 已实现并在真实 Windows 验证（PE64 生成/元数据/栈 8 MiB、args/stdin/env/文件/时间/exec、线程/TLS/Channel/JoinHandle/worker panic 捕获/test 模式、Winsock 网络、`extern "C"` FFI 动态加载 DLL、W5 User32/GDI32/WinMM 图形音频 + 三示例无头 golden；真实 Windows 768 项 + x64 173/173 可运行夹具 + games Windows 51）；真实窗口/音频的交互桌面人工验证 pending 用户确认（SSH Session 0 下 API 成功但不可见/不可听，见 `docs/GAME_DEV.md` §14.5）。

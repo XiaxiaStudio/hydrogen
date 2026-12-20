@@ -158,7 +158,7 @@ std::vector<fs::path> searchPathsFor(const fs::path& docPath) {
 fs::path resolveImportPath(const std::string& importPath, const fs::path& importerDir,
                            const std::vector<fs::path>& searchPaths) {
     fs::path raw(importPath);
-    if (raw.extension().empty()) raw += ".hy";
+    if (raw.extension().empty()) raw += ".hydro";
     std::vector<fs::path> cands;
     if (raw.is_absolute()) {
         cands.push_back(raw);
@@ -3668,7 +3668,7 @@ Json handleRename(const Json& params, std::map<std::string, std::string>& docs,
     std::unordered_map<std::string, Json> changesMap;
     for (auto& kv : byFile) {
         const std::string& file = kv.first;
-        if (fs::path(file).extension() != ".hy") continue;
+        if (fs::path(file).extension() != ".hydro") continue;
         auto positions = kv.second;
         std::sort(positions.begin(), positions.end());
         positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
@@ -3682,7 +3682,7 @@ Json handleRename(const Json& params, std::map<std::string, std::string>& docs,
         changesMap[pathToUri(file)] = jarrv(std::move(edits));
     }
     if (changesMap.empty()) {
-        err = {-32602, "no editable .hy files for rename"};
+        err = {-32602, "no editable .hydro files for rename"};
         return jnull();
     }
     return jobj({{"changes", Json::make_object(std::move(changesMap))}});
@@ -4234,7 +4234,7 @@ int runLspServer() {
                     {"documentSymbolProvider", jbool(true)},
                     {"renameProvider", jobj({{"prepareProvider", jbool(true)}})},
                 })},
-                {"serverInfo", jobj({{"name", jstr("hydrogen-lsp")}, {"version", jstr("1.0.0")}})},
+                {"serverInfo", jobj({{"name", jstr("hydrogen-lsp")}, {"version", jstr("1.1.0")}})},
             }));
         } else if (method == "shutdown") {
             shutdown = true;

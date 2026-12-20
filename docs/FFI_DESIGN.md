@@ -4,7 +4,7 @@
 
 > 状态：设计草案 + 独立原型已在 ARM64 Linux 实跑验证。
 > 范围：本文件 + `tests/tools/ffi_proto/`；**不修改**生产 `src/`、`Makefile`、`tests/run_tests.py`。
-> 目标用例：`tests/run/ffi_demo.hy`（`extern "C" strlen/atoi/abs/sin/cos`，
+> 目标用例：`tests/run/ffi_demo.hydro`（`extern "C" strlen/atoi/abs/sin/cos`，
 > `--include string.h --include stdlib.h --include math.h`，与 libm 链接）。
 > 实测环境：Raspberry Pi 5 (aarch64)、Linux 6.18.65+rpt-rpi-2712、glibc 2.41、
 > g++ 14.2、GNU ld 2.44（16 KB 页内核；原型 `p_align=0x10000` 同时覆盖 4/16/64 KB 页）。
@@ -217,7 +217,7 @@ int64_t h_fn_atoi(std::string s) {                 // H 侧签名：参数/返�
 
 ```
                          ┌───────────────────────────────┐
- test.hy ──loadFile──▶ Program ──Sema──▶ SemaResult          │
+ test.hydro ──loadFile──▶ Program ──Sema──▶ SemaResult          │
                          │                                    │
                          ▼                                    │
                   NativeCodegen (asm_)                        │
@@ -1573,7 +1573,7 @@ em.extendS32();           // sxtw x0, w0  （0x93407C00 | (wn<<5) | xd）
 
 ```
 generated .../build/ffi_demo_dynamic.elf
-  mode          : ffi (tests/run/ffi_demo.hy equivalent)
+  mode          : ffi (tests/run/ffi_demo.hydro equivalent)
   size          : 66827 bytes
   code base     : 0x400190 (file offset 0x190, 756 bytes, incl. 5 PLT stubs)
   data base     : 0x4100e0 (file offset 0x100e0, 1067 bytes)
@@ -1788,7 +1788,7 @@ throw probe stderr:
 6. `tests/run_tests.py`（lead 负责）：`NATIVE_UNSUPPORTED_RUN` 移除 `ffi_demo`；新增
    原生差分覆盖；增加静态路径回归检查。
 7. 验收：
-   - `hydrogen run tests/run/ffi_demo.hy --backend=native --include string.h --include
+   - `hydrogen run tests/run/ffi_demo.hydro --backend=native --include string.h --include
      stdlib.h --include math.h` 输出 `strlen=8/atoi=83/abs=7 sin=0 cos=1`、退出 0；
    - `--backend=auto` 也走原生并成功；
    - `python3 tests/run_tests.py` 全量通过（当前 235 项）；
@@ -1845,7 +1845,7 @@ x86-64 原生后端复用同一动态 ELF 设计（`src/x64.*` 目前只有静�
 | `src/main.cpp` | `compileToNative` 透传 includes/libs；错误分类；可选 `--ffi-abi` | 20–50 | 低：与 lead 当前改动并行，注意合并 |
 | `src/manifest.*`（可选） | `[ffi] abi`/`symbols` 解析 | 30–60 | 低；阶段一可先不做覆盖 |
 | `tests/run_tests.py` | 移除 `ffi_demo` 排除；FFI 原生差分/静态回归/缺 include 负向测试；C/C++ 共享库测试（需 g++） | 60–150 | 中：测试环境需要 g++/libstdc++；纯原生发行版无 FFI 库测试时跳过并说明 |
-| `tests/native/` 或 `tests/run/` 新用例 | C/C++ 探针所需的 `.hy`、C/C++ 测试库源码、期望输出 | 100–250 | 中：`tests/run/*.hy` 会被 C++ 后端也跑；C++ 库/ABI 探针建议放 `tests/native` 自定义 runner，避免破坏 C++ 参考后端 |
+| `tests/native/` 或 `tests/run/` 新用例 | C/C++ 探针所需的 `.hydro`、C/C++ 测试库源码、期望输出 | 100–250 | 中：`tests/run/*.hydro` 会被 C++ 后端也跑；C++ 库/ABI 探针建议放 `tests/native` 自定义 runner，避免破坏 C++ 参考后端 |
 | `docs/`（lead） | SPEC/COMPILER/ROADMAP/CHANGELOG 更新 FFI 支持状态与限制 | — | 文档同步 |
 
 合计阶段一约 **650–950 行**生产/测试代码（不含文档）；阶段二约 +400–600；阶段三约
@@ -1856,7 +1856,7 @@ x86-64 原生后端复用同一动态 ELF 设计（`src/x64.*` 目前只有静�
 
 1. **既有全量**：`python3 tests/run_tests.py`（当前 235 项）全过；`make test`。
 2. **静态路径回归**：
-   - 无 extern 样例（如 `tests/run/basic.hy`）改动前后 native 产物 `cmp` 相同，
+   - 无 extern 样例（如 `tests/run/basic.hydro`）改动前后 native 产物 `cmp` 相同，
      或解析确认无 `PT_INTERP/PT_DYNAMIC`、`e_phnum==2`；
    - `--backend=auto` 静态程序仍走原生；
    - `--emit-cpp`/C++ 后端测试不受影响。
@@ -1939,7 +1939,7 @@ x86-64 原生后端复用同一动态 ELF 设计（`src/x64.*` 目前只有静�
 - [ ] `emitNativeRuntime`/`emitNativeStart` 未插入 FFI 专属指令。
 - [ ] `python3 tests/run_tests.py` 全量通过（235 项，或 lead 更新后的总数）。
 - [ ] `--backend=auto` 的静态/线程等回退行为不变；`--emit-cpp` 不变。
-- [ ] 无 extern 样例 native 二进制与改动前逐字节一致（至少抽样 `basic.hy`）。
+- [ ] 无 extern 样例 native 二进制与改动前逐字节一致（至少抽样 `basic.hydro`）。
 - [ ] 缺 `--include` 的报错与 C++ 后端口径一致。
 - [ ] 与 lead 并行修改的 `main.cpp`/`native_codegen.*`/线程运行时代码合并后重新
       全量验证（尤其 testMode）。

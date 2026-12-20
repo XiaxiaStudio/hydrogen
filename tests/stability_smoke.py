@@ -30,7 +30,7 @@ def run(args, timeout=TIMEOUT, input_bytes=None):
 
 
 def check_case(name: str, source: bytes, command: str = "check") -> list[str]:
-    path = WORK / f"{name}.hy"
+    path = WORK / f"{name}.hydro"
     path.write_bytes(source)
     args = [str(HYDROGEN), command, str(path)]
     if command == "build":
@@ -87,7 +87,7 @@ def main() -> int:
         "huge_int": ("fn main() { let x = " + "9" * 100000 + " }\n").encode(),
         "huge_float": ("fn main() { let x = 1." + "0" * 100000 + " }\n").encode(),
         "long_ident": ("fn main() { let " + "a" * 200000 + " = 1 }\n").encode(),
-        "many_imports_cycle": b'import "self.hy"\nfn main() {}\n',
+        "many_imports_cycle": b'import "self.hydro"\nfn main() {}\n',
         "bad_braces": b"fn main() { } } } } }\n",
         "deep_deref_garbage": b"fn main() { let x = " + b"[" * 5000 + b"]" * 5000 + b" }\n",
         "weird_prefix_ops": b"fn main() { let x = " + b"~!-" * 5000 + b"1 }\n",
@@ -105,7 +105,7 @@ def main() -> int:
     }
     for name, src in large_valid.items():
         count += 1
-        p = WORK / f"{name}.hy"
+        p = WORK / f"{name}.hydro"
         p.write_text(src)
         try:
             r = run([str(HYDROGEN), "check", str(p)])
@@ -122,7 +122,7 @@ def main() -> int:
     }
     for name, src in deep_valid.items():
         count += 1
-        p = WORK / f"{name}.hy"
+        p = WORK / f"{name}.hydro"
         p.write_text(src)
         try:
             r = run([str(HYDROGEN), "build", str(p), "--backend=native", "-o", str(WORK / f"{name}.bin")])
@@ -136,12 +136,12 @@ def main() -> int:
     imp_dir.mkdir(parents=True, exist_ok=True)
     chain_n = 300
     for i in range(chain_n):
-        src = (f'import "f{i+1}.hy"\n' if i + 1 < chain_n else "") + (
+        src = (f'import "f{i+1}.hydro"\n' if i + 1 < chain_n else "") + (
             'fn main() { println("ok") }\n' if i == 0 else f"fn v{i}() -> Int {{ {i} }}\n")
-        (imp_dir / f"f{i}.hy").write_text(src)
+        (imp_dir / f"f{i}.hydro").write_text(src)
     count += 1
     try:
-        r = run([str(HYDROGEN), "check", str(imp_dir / "f0.hy")])
+        r = run([str(HYDROGEN), "check", str(imp_dir / "f0.hydro")])
         if r.returncode != 1 or b"import nesting too deep" not in r.stderr:
             failures.append(f"import_chain_300: expected bounded import-depth diagnostic, rc={r.returncode}, err={r.stderr[:200]!r}")
     except subprocess.TimeoutExpired:
@@ -153,7 +153,7 @@ def main() -> int:
         ("huge_ident_diag", "fn main() { " + "a" * 100000 + " }\n"),
     ]:
         count += 1
-        p = WORK / f"{tok_name}.hy"
+        p = WORK / f"{tok_name}.hydro"
         p.write_text(src)
         try:
             r = run([str(HYDROGEN), "check", str(p)])
@@ -202,7 +202,7 @@ fn main() { println("{}", f(20000)) }
     ]
     for name, src, want_exit, want_out, want_err in runtime_cases:
         count += 1
-        p = WORK / f"{name}.hy"
+        p = WORK / f"{name}.hydro"
         p.write_text(src)
         binary = WORK / f"{name}.bin"
         try:
@@ -225,7 +225,7 @@ fn main() { println("{}", f(20000)) }
 
     # --- unbounded generic instantiation must fail fast with a diagnostic ---
     count += 1
-    poly = WORK / "polymorphic_recursion.hy"
+    poly = WORK / "polymorphic_recursion.hydro"
     poly.write_text("fn f<T>(x: T) -> Int { f([x]) }\nfn main() { println(\"{}\", f(1)) }\n")
     try:
         r = run([str(HYDROGEN), "build", str(poly), "--backend=native", "-o", str(WORK / "poly.bin")], timeout=15)
@@ -256,7 +256,7 @@ fn main() { println("{}", f(20000)) }
 
     # --- formatter must stay fast/bounded on huge single-line input ---
     count += 1
-    fmt_big = WORK / "fmt_long_line.hy"
+    fmt_big = WORK / "fmt_long_line.hydro"
     fmt_big.write_text("fn main() { let x = " + " + ".join(["1"] * 50000) + " }\n")
     try:
         r = run([str(HYDROGEN), "fmt", "--check", str(fmt_big)], timeout=10)

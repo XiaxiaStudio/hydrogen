@@ -1,6 +1,6 @@
-# Hydrogen (H) 语言规范 v1.0.0
+# Hydrogen (H) 语言规范 v1.1.0
 
-本文档描述 Hydrogen 1.0.0（基于 0.4.0 并纳入 trait 默认方法/有界 Channel 等）已实现的语法和语义。未标注“计划”的内容均已有端到端测试覆盖。
+本文档描述 Hydrogen 1.1.0（基于 0.4.0 并纳入 trait 默认方法/有界 Channel 等）已实现的语法和语义。未标注“计划”的内容均已有端到端测试覆盖。
 
 > 示例片段为了简洁可能省略外层 `fn`；实际程序中 `let`/`var`/表达式语句只能出现在函数、方法、测试块或块表达式内部，顶层只能放声明。
 
@@ -8,7 +8,7 @@
 
 ## 1. 源文件与词法
 
-- 源文件扩展名：`.hy`，UTF-8 编码。
+- 源文件扩展名：`.hydro`（1.1.0 起；1.0.0 使用 `.hy`，现已不再接受），UTF-8 编码；`import` 可省略扩展名（自动补全 `.hydro`）。平台门控模块以 `.linux.hydro`/`.windows.hydro` 结尾（构建约定，非语言语法）。
 - 注释：`//` 行注释；`/* ... */` 块注释（可嵌套）。
 - 标识符：`[A-Za-z_][A-Za-z0-9_]*`。
 - 关键字：
@@ -292,11 +292,11 @@ test "addition" {
 ### 4.8 导入
 
 ```hydrogen
-import "lib/util.hy"
+import "lib/util.hydro"
 import util
 ```
 
-- 字符串路径或标识符（自动补 `.hy`）。
+- 字符串路径或标识符（自动补 `.hydro`）。
 - 相对路径相对于当前文件目录解析；找不到时回退到当前工作目录和 `src/`。
 - 扁平命名空间，不支持命名空间别名/选择性导入。
 - 重复导入去重；循环导入不会无限递归。
@@ -1385,7 +1385,7 @@ offset_of::<T>("field")     // 结构体 T 的字段 field 的字节偏移；字
   - 动态序值路径：`load`/`store` 在运行时判序（`load` 允许值 0/1/4，`store` 允许 0/2/4；非法则 `h_rt_panic`），`order == 0` 走普通 `ldr*/str*`，否则 `ldar*`/`stlr*`，`order == 4` 追加 `dmb ish`；RMW 使用 `ldaxr*`+`stlxr*` 循环并在 `order == 4` 时前后加 `dmb ish`（acquire+release 强于 Relaxed/Acquire/Release，正确）；`compare_exchange` 在运行时校验两个序值及组合（非法 panic）后使用 acquire+release 独占对，并根据 `success == 4 || failure == 4` 条件加 `dmb ish`。
   - 正确性说明：ARMv8 的 `ldar`/`stlr`/`ldaxr`/`stlxr` 本身是 RCsc（对 C++11/SC 足够），本方案在此之上对 SeqCst **额外**加 `dmb ish` 全屏障（SeqCst load = `ldar`+`dmb ish`、SeqCst store = `stlr`+`dmb ish`、SeqCst RMW/CAS = 循环前后 `dmb ish`）。这比必要更保守但正确、实现简单；不假设 LSE/ARMv8.1 原子指令，也不依赖 RCpc 的 `ldapr`。Acquire/Release 的普通 load/store 使用 `ldar`/`stlr`（不带屏障）；AcqRel 的 RMW 使用 `ldaxr`/`stlxr`（不带屏障）。
 - **内存模型契约**：原子操作之间、原子操作与 `fence` 之间提供上表所述的 ARMv8 内存序；普通（非原子）内存访问通过 `spawn`/`join`/`Channel`/`Mutex`/`RwLock`/`Condvar`/`Once`，或 acquire/release 原子对 + `fence` 建立 happens-before（如生产者 `payload.store(Relaxed); flag.store(true, Release)`，消费者 `while !flag.load(Acquire) {}` 后读 `payload`；或 Relaxed 访问 + `fence(Release)`/`fence(Acquire)`）。H 不提供数据竞争检测、引用/别名检查或按位置顺序证明；对同一内存位置混用原子与非原子访问、对同一原子变量使用不匹配的序/宽度，属于用户错误（与 Rust/C++ 相同）。SeqCst 采用上述保守 DMB 方案，在 ARMv8 上提供 SC 语义（未做形式化模型验证）。
-- **测试覆盖**：`tests/run/systems_atomic_counter.hy`（多线程 `fetch_add`/`fetch_sub` 计数与回绕）、`systems_atomic_cas.hy`（CAS 循环/成功失败 `Result` 值/弱版本/自旋锁）、`systems_atomic_widths.hy`（全部类型 + `AtomicBool` 的 load/store/swap/截断/回绕）、`systems_atomic_fence_order.hy`（`fence`/`compiler_fence`、Acquire/Release 消息传递、多等待者自旋、SeqCst RMW）、`systems_atomic_handles.hy`（共享句柄复制、泛型/结构体字段/数组/Map/Box/Option/Mutex 负载、递归类型中的句柄）；`tests/compile_fail/atomic_*.hy` 覆盖非法序值、load/store/failure 序限制、失败序强于成功序、构造参数类型、序参数类型、未知方法、`AtomicBool` 不支持 `fetch_*`、格式化禁止、`const` 原子初始化拒绝；`tests/fmt/messy.*` 覆盖原子/序/屏障语法格式化。
+- **测试覆盖**：`tests/run/systems_atomic_counter.hydro`（多线程 `fetch_add`/`fetch_sub` 计数与回绕）、`systems_atomic_cas.hydro`（CAS 循环/成功失败 `Result` 值/弱版本/自旋锁）、`systems_atomic_widths.hydro`（全部类型 + `AtomicBool` 的 load/store/swap/截断/回绕）、`systems_atomic_fence_order.hydro`（`fence`/`compiler_fence`、Acquire/Release 消息传递、多等待者自旋、SeqCst RMW）、`systems_atomic_handles.hydro`（共享句柄复制、泛型/结构体字段/数组/Map/Box/Option/Mutex 负载、递归类型中的句柄）；`tests/compile_fail/atomic_*.hydro` 覆盖非法序值、load/store/failure 序限制、失败序强于成功序、构造参数类型、序参数类型、未知方法、`AtomicBool` 不支持 `fetch_*`、格式化禁止、`const` 原子初始化拒绝；`tests/fmt/messy.*` 覆盖原子/序/屏障语法格式化。
 
 **限制（原子与屏障）**：
 
@@ -1511,4 +1511,4 @@ unsafe {
 - 本切片只交付**钩子**（panic handler、全局分配器、raw 内存）：没有 `#[no_std]` 属性/无分配执行模式，没有固定容量/无分配容器库（`Array`/`String`/`Map` 等仍依赖运行时堆），没有独立输出钩子（`print`/`println`/`eprintln` 仍写 `h_rt_write` 的 fd 1/2；panic handler 可自行接管 panic 输出）；no_std 风格 core 的其余部分（固定数组、无分配容器、基础 trait 集合）留待后续切片。
 - 无 `#[alloc_error_handler]`（OOM 统一走 panic）；无 realloc 钩子（运行时组合 alloc+copy+dealloc）；无静态/全局分配器实例（必须提供工厂函数，因为 H 没有静态变量）；无按类型/按线程独立分配器；无对不可达对象调用 `dealloc`（运行时无 GC/无引用计数，bump 语义保留）。
 - 分配器钩子可能并发调用：单线程程序可不加锁，但多线程程序必须自行同步（`Atomic*`/`Mutex`/`raw_alloc` 内存）；`self` 不得被克隆（会分配）；在钩子中调用会分配 H 堆值的内建/方法会递归。
-- 测试覆盖：`tests/run/systems_panic_handler.hy`（`#[panic_handler]` 接管显式 `panic`，自定义 stdout/退出码 9，stderr 为空证明默认 `panic: ...`+101 被抑制）、`systems_panic_assert.hy`（`assert` 失败路由到 handler，消息 `assertion failed`，退出码 11）、`systems_panic_oom.hy`（`#[global_allocator]` 池耗尽 → 运行时 `out of memory` → handler 退出码 17）、`systems_allocator_pool.hy`（有界计数 bump 池：字符串/数组/闭包/Box/结构体/泛型/Map/线程并发全部走钩子；数组增长触发 `dealloc`；钩子首调打印 stderr 标记）、`systems_raw_alloc.hy`（`raw_alloc`/`raw_free` 往返、16 字节对齐、零初始化、8 字节/字节视图、`raw_alloc(0/-5)` 返回 null、`raw_free(null)` 空操作）；`tests/compile_fail/panic_handler_*.hy`（重复、参数类型、返回类型、属性写在结构体上）、`global_allocator_*.hy`（重复、工厂带参数、返回类型未实现 `Allocator`）、`allocator_*.hy`（缺少 `dealloc`、`alloc` 返回类型不匹配）、`raw_alloc_outside_unsafe.hy`；`tests/fmt/messy.*` 覆盖两个属性、`Allocator` impl、工厂与 `raw_alloc`/`raw_free` 的格式化与幂等。
+- 测试覆盖：`tests/run/systems_panic_handler.hydro`（`#[panic_handler]` 接管显式 `panic`，自定义 stdout/退出码 9，stderr 为空证明默认 `panic: ...`+101 被抑制）、`systems_panic_assert.hydro`（`assert` 失败路由到 handler，消息 `assertion failed`，退出码 11）、`systems_panic_oom.hydro`（`#[global_allocator]` 池耗尽 → 运行时 `out of memory` → handler 退出码 17）、`systems_allocator_pool.hydro`（有界计数 bump 池：字符串/数组/闭包/Box/结构体/泛型/Map/线程并发全部走钩子；数组增长触发 `dealloc`；钩子首调打印 stderr 标记）、`systems_raw_alloc.hydro`（`raw_alloc`/`raw_free` 往返、16 字节对齐、零初始化、8 字节/字节视图、`raw_alloc(0/-5)` 返回 null、`raw_free(null)` 空操作）；`tests/compile_fail/panic_handler_*.hydro`（重复、参数类型、返回类型、属性写在结构体上）、`global_allocator_*.hydro`（重复、工厂带参数、返回类型未实现 `Allocator`）、`allocator_*.hydro`（缺少 `dealloc`、`alloc` 返回类型不匹配）、`raw_alloc_outside_unsafe.hydro`；`tests/fmt/messy.*` 覆盖两个属性、`Allocator` impl、工厂与 `raw_alloc`/`raw_free` 的格式化与幂等。

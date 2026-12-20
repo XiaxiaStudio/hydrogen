@@ -66,8 +66,8 @@ test-pe64:
 	python3 tests/tools/pe64_selftest.py
 
 examples: $(BIN)
-	@for f in examples/*.hy; do \
-		case "$$f" in *http_server.hy|*http_client.hy) continue;; esac; \
+	@for f in examples/*.hydro; do \
+		case "$$f" in *http_server.hydro|*http_client.hydro) continue;; esac; \
 		echo "== $$f =="; $(BIN) run "$$f" || exit 1; \
 	done
 
@@ -79,7 +79,7 @@ install: $(BIN)
 	install -m 755 $(BIN) $(DESTDIR)/usr/local/bin/hydrogen
 
 # DWARF debug-info selftest (-g/--debug on the static AArch64 ELF target):
-# builds tests/tools/dwarf_fixture.hy with and without -g, checks the ELF
+# builds tests/tools/dwarf_fixture.hydro with and without -g, checks the ELF
 # sections/symbols, parses .debug_info/.debug_line, and (when installed)
 # cross-checks with readelf and gdb. Does not change the run_tests count.
 test-dwarf: $(BIN)

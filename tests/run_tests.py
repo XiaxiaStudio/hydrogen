@@ -80,7 +80,7 @@ def diff_text(expected: str, actual: str) -> str:
 
 
 def test_run_files(res: Results) -> None:
-    for hy in sorted(RUN_DIR.glob("*.hy")):
+    for hy in sorted(RUN_DIR.glob("*.hydro")):
         base = hy.with_suffix("")
         name = f"run/{hy.name}"
         out_file = base.with_suffix(".out")
@@ -132,7 +132,7 @@ def test_run_files(res: Results) -> None:
 
 
 def test_test_blocks(res: Results) -> None:
-    files = sorted(TEST_BLOCK_DIR.glob("*.hy"))
+    files = sorted(TEST_BLOCK_DIR.glob("*.hydro"))
     if not files:
         res.check("test_blocks", False, "no test-block files found")
         return
@@ -151,7 +151,7 @@ def test_test_blocks(res: Results) -> None:
 
 
 def test_compile_fail(res: Results) -> None:
-    for hy in sorted(COMPILE_FAIL_DIR.glob("*.hy")):
+    for hy in sorted(COMPILE_FAIL_DIR.glob("*.hydro")):
         name = f"compile_fail/{hy.name}"
         err_file = hy.with_suffix(".err")
         if not err_file.exists():
@@ -183,7 +183,7 @@ def test_cli(res: Results) -> None:
 
     # build + execute
     binary = cli_build / "basic_bin"
-    p = run_cmd([str(HYDROGEN), "build", str(RUN_DIR / "basic.hy"), "-o", str(binary), "--release"])
+    p = run_cmd([str(HYDROGEN), "build", str(RUN_DIR / "basic.hydro"), "-o", str(binary), "--release"])
     ok = p.returncode == 0 and binary.exists()
     detail = p.stdout + p.stderr
     if ok:
@@ -195,7 +195,7 @@ def test_cli(res: Results) -> None:
     res.check("cli/build_and_execute", ok, detail)
 
     # C++ backend / --emit-cpp removed
-    p = run_cmd([str(HYDROGEN), "build", str(RUN_DIR / "basic.hy"), "--emit-cpp"])
+    p = run_cmd([str(HYDROGEN), "build", str(RUN_DIR / "basic.hydro"), "--emit-cpp"])
     res.check(
         "cli/emit_cpp_removed",
         p.returncode != 0 and "removed" in p.stderr and "C++ backend" in p.stderr,
@@ -203,11 +203,11 @@ def test_cli(res: Results) -> None:
     )
 
     # check
-    p = run_cmd([str(HYDROGEN), "check", str(RUN_DIR / "basic.hy")])
+    p = run_cmd([str(HYDROGEN), "check", str(RUN_DIR / "basic.hydro")])
     res.check("cli/check_ok", p.returncode == 0 and p.stdout.startswith("ok:"), p.stdout + p.stderr)
 
     # compile error
-    p = run_cmd([str(HYDROGEN), "check", str(COMPILE_FAIL_DIR / "type_mismatch.hy")])
+    p = run_cmd([str(HYDROGEN), "check", str(COMPILE_FAIL_DIR / "type_mismatch.hydro")])
     res.check(
         "cli/check_error",
         p.returncode != 0 and "expected Int, found String" in p.stderr,
@@ -215,7 +215,7 @@ def test_cli(res: Results) -> None:
     )
 
     # no main
-    p = run_cmd([str(HYDROGEN), "build", str(CLI_DIR / "no_main.hy"), "-o", str(cli_build / "no_main")])
+    p = run_cmd([str(HYDROGEN), "build", str(CLI_DIR / "no_main.hydro"), "-o", str(cli_build / "no_main")])
     res.check(
         "cli/no_main",
         p.returncode != 0 and "no main function found" in p.stderr,
@@ -232,19 +232,19 @@ def test_cli(res: Results) -> None:
 
     # run with program arguments and stdin
     p = run_cmd(
-        [str(HYDROGEN), "run", str(RUN_DIR / "io.hy"), "--", "foo", "bar"],
+        [str(HYDROGEN), "run", str(RUN_DIR / "io.hydro"), "--", "foo", "bar"],
         input_text=(RUN_DIR / "io.in").read_text(),
     )
     expected = (RUN_DIR / "io.out").read_text()
     res.check("cli/run_io", p.returncode == 0 and p.stdout == expected, p.stdout + p.stderr)
 
     # missing input
-    p = run_cmd([str(HYDROGEN), "run", str(CLI_DIR / "does_not_exist.hy")])
+    p = run_cmd([str(HYDROGEN), "run", str(CLI_DIR / "does_not_exist.hydro")])
     res.check("cli/missing_file", p.returncode != 0 and "file not found" in p.stderr, p.stdout + p.stderr)
 
     # import failure
-    bad_import = cli_build / "bad_import.hy"
-    bad_import.write_text('import "definitely_missing_module.hy"\nfn main() {}\n')
+    bad_import = cli_build / "bad_import.hydro"
+    bad_import.write_text('import "definitely_missing_module.hydro"\nfn main() {}\n')
     p = run_cmd([str(HYDROGEN), "check", str(bad_import)])
     res.check(
         "cli/missing_import",
@@ -279,8 +279,8 @@ def test_projects(res: Results) -> None:
         "project/new",
         p.returncode == 0
         and (demo / "hydrogen.toml").exists()
-        and (demo / "src" / "main.hy").exists()
-        and (demo / "tests" / "test_blocks" / "basic.hy").exists(),
+        and (demo / "src" / "main.hydro").exists()
+        and (demo / "tests" / "test_blocks" / "basic.hydro").exists(),
         p.stdout + p.stderr,
     )
     p = run_cmd([hy, "run"], cwd=str(demo))
@@ -311,7 +311,7 @@ def test_projects(res: Results) -> None:
     p = run_cmd([hy, "init"], cwd=str(initdir))
     res.check(
         "project/init",
-        p.returncode == 0 and (initdir / "hydrogen.toml").exists() and (initdir / "src" / "main.hy").exists(),
+        p.returncode == 0 and (initdir / "hydrogen.toml").exists() and (initdir / "src" / "main.hydro").exists(),
         p.stdout + p.stderr,
     )
 
@@ -319,18 +319,18 @@ def test_projects(res: Results) -> None:
     util = base / "util"
     (util / "src").mkdir(parents=True)
     (util / "hydrogen.toml").write_text(
-        '[package]\nname = "util"\nversion = "0.3.0"\nentry = "src/main.hy"\n'
+        '[package]\nname = "util"\nversion = "0.3.0"\nentry = "src/main.hydro"\n'
     )
-    (util / "src" / "util.hy").write_text('fn greet(name: String) -> String { "Hi, " + name }\n')
-    (util / "src" / "main.hy").write_text('fn main() { println("util") }\n')
+    (util / "src" / "util.hydro").write_text('fn greet(name: String) -> String { "Hi, " + name }\n')
+    (util / "src" / "main.hydro").write_text('fn main() { println("util") }\n')
     app = base / "app"
     (app / "src").mkdir(parents=True)
     (app / "hydrogen.toml").write_text(
-        '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.hy"\n\n'
+        '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n'
         '[dependencies]\nutil = { path = "../util", version = "^0.3.0" }\n'
     )
-    (app / "src" / "main.hy").write_text(
-        'import "util.hy"\nfn main() { println(greet("Hydrogen")) }\n'
+    (app / "src" / "main.hydro").write_text(
+        'import "util.hydro"\nfn main() { println(greet("Hydrogen")) }\n'
     )
     p = run_cmd([hy, "run"], cwd=str(app))
     lock = app / "hydrogen.lock"
@@ -343,7 +343,7 @@ def test_projects(res: Results) -> None:
 
     # version mismatch is rejected
     (app / "hydrogen.toml").write_text(
-        '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.hy"\n\n'
+        '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n'
         '[dependencies]\nutil = { path = "../util", version = "^0.4.0" }\n'
     )
     p = run_cmd([hy, "run"], cwd=str(app))
@@ -358,10 +358,10 @@ def test_projects(res: Results) -> None:
         glib = base / "gitlib"
         (glib / "src").mkdir(parents=True)
         (glib / "hydrogen.toml").write_text(
-            '[package]\nname = "gitlib"\nversion = "0.9.3"\nentry = "src/main.hy"\n'
+            '[package]\nname = "gitlib"\nversion = "0.9.3"\nentry = "src/main.hydro"\n'
         )
-        (glib / "src" / "gitlib.hy").write_text("fn answer() -> Int { 42 }\n")
-        (glib / "src" / "main.hy").write_text('fn main() { println("{}", answer()) }\n')
+        (glib / "src" / "gitlib.hydro").write_text("fn answer() -> Int { 42 }\n")
+        (glib / "src" / "main.hydro").write_text('fn main() { println("{}", answer()) }\n')
         _git(glib, "init", "-q")
         _git(glib, "add", "-A")
         _git(glib, "commit", "-q", "-m", "init")
@@ -369,11 +369,11 @@ def test_projects(res: Results) -> None:
         gapp = base / "gitapp"
         (gapp / "src").mkdir(parents=True)
         (gapp / "hydrogen.toml").write_text(
-            '[package]\nname = "gitapp"\nversion = "0.1.0"\nentry = "src/main.hy"\n\n'
+            '[package]\nname = "gitapp"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n'
             '[dependencies]\ngitlib = { git = "' + str(glib) + '", rev = "main", version = "^0.9.0" }\n'
         )
-        (gapp / "src" / "main.hy").write_text(
-            'import "gitlib.hy"\nfn main() { println("{}", answer()) }\n'
+        (gapp / "src" / "main.hydro").write_text(
+            'import "gitlib.hydro"\nfn main() { println("{}", answer()) }\n'
         )
         p = run_cmd([hy, "run"], cwd=str(gapp), timeout=120)
         glock = gapp / "hydrogen.lock"
@@ -415,7 +415,7 @@ def elf_info(path: pathlib.Path) -> dict | None:
 
 def test_native(res: Results) -> None:
     hy = str(HYDROGEN)
-    for hy_file in sorted(NATIVE_DIR.glob("*.hy")):
+    for hy_file in sorted(NATIVE_DIR.glob("*.hydro")):
         base = hy_file.with_suffix("")
         name = f"native/{hy_file.name}"
         out_file = base.with_suffix(".out")
@@ -463,7 +463,7 @@ def test_native(res: Results) -> None:
     # Self-contained native executable: build with no PATH/CXX and verify ELF.
     outdir = ROOT / ".hydrogen" / "native_checks"
     outdir.mkdir(parents=True, exist_ok=True)
-    fizz = ROOT / "examples" / "fizzbuzz.hy"
+    fizz = ROOT / "examples" / "fizzbuzz.hydro"
     expected = run_cmd([hy, "run", str(fizz)]).stdout
     binp = outdir / "fizzbuzz_native"
     env = {k: v for k, v in os.environ.items() if k not in ("PATH", "CXX")}
@@ -515,7 +515,7 @@ def test_native(res: Results) -> None:
 
     # More than 8 parameters is supported by the native backend (stack-passed
     # excess arguments) and must not fall back anywhere.
-    fb = outdir / "many_params.hy"
+    fb = outdir / "many_params.hydro"
     fb.write_text(
         'fn add9(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int {\n'
         '    a + b + c + d + e + f + g + h + i\n'
@@ -542,7 +542,7 @@ def test_native_run_parity(res: Results) -> None:
     """Run every core-language run test through the self-written native backend
     and require the same stdout/exit code/stderr as the reference backend."""
     hy = str(HYDROGEN)
-    for hy_file in sorted(RUN_DIR.glob("*.hy")):
+    for hy_file in sorted(RUN_DIR.glob("*.hydro")):
         if hy_file.stem in NATIVE_UNSUPPORTED_RUN:
             continue
         base = hy_file.with_suffix("")
@@ -590,7 +590,7 @@ def test_native_run_parity(res: Results) -> None:
 
 
 def test_native_probes(res: Results) -> None:
-    """Differential probes under tests/native_probes: each .hy has a reference
+    """Differential probes under tests/native_probes: each .hydro has a reference
     .out produced by the C++ backend; run it natively and compare."""
     hy = str(HYDROGEN)
     probe_dir = ROOT / "tests" / "native_probes"
@@ -603,7 +603,7 @@ def test_native_probes(res: Results) -> None:
     noexec = io_cwd / "noexec_fixture"
     noexec.write_text('echo noexec_fallback "$@"\n')
     noexec.chmod(0o755)
-    for hy_file in sorted(probe_dir.glob("*.hy")):
+    for hy_file in sorted(probe_dir.glob("*.hydro")):
         if hy_file.stem in NATIVE_UNSUPPORTED_PROBES:
             continue
         base = hy_file.with_suffix("")
@@ -648,7 +648,7 @@ def test_native_test_mode(res: Results) -> None:
     blocks run in worker threads so a failing assert/panic is reported per
     test without killing the runner."""
     hy = str(HYDROGEN)
-    core = TEST_BLOCK_DIR / "core.hy"
+    core = TEST_BLOCK_DIR / "core.hydro"
     p = run_cmd([hy, "test", str(core), "--backend=native"], timeout=60)
     ok = (
         p.returncode == 0
@@ -670,7 +670,7 @@ def test_native_test_mode(res: Results) -> None:
         f"exit={p_dir.returncode}\nstdout:\n{p_dir.stdout}\nstderr:\n{p_dir.stderr}",
     )
 
-    fail_file = ROOT / ".hydrogen" / "native_test_fail.hy"
+    fail_file = ROOT / ".hydrogen" / "native_test_fail.hydro"
     fail_file.parent.mkdir(parents=True, exist_ok=True)
     fail_file.write_text('test "bad" {\n    assert(false)\n}\n\ntest "good" {\n    assert(true)\n}\n')
     p_fail = run_cmd([hy, "test", str(fail_file), "--backend=native"], timeout=60)
@@ -700,7 +700,7 @@ def test_fmt(res: Results) -> None:
         shutil.rmtree(work)
     work.mkdir(parents=True, exist_ok=True)
 
-    target = work / "messy.hy"
+    target = work / "messy.hydro"
     target.write_text(messy)
     p = run_cmd([hy, "fmt", str(target)])
     res.check(
@@ -721,7 +721,7 @@ def test_fmt(res: Results) -> None:
         p.stdout + p.stderr,
     )
 
-    dirty = work / "dirty.hy"
+    dirty = work / "dirty.hydro"
     dirty.write_text(messy)
     p = run_cmd([hy, "fmt", "--check", str(dirty)])
     res.check(
@@ -733,11 +733,11 @@ def test_fmt(res: Results) -> None:
     proj = work / "proj"
     (proj / "src").mkdir(parents=True)
     (proj / "hydrogen.toml").write_text(
-        '[package]\nname = "fmtproj"\nversion = "0.1.0"\nentry = "src/main.hy"\n'
+        '[package]\nname = "fmtproj"\nversion = "0.1.0"\nentry = "src/main.hydro"\n'
     )
-    (proj / "src" / "main.hy").write_text('fn main(){\nprintln("hi")\n}\n')
+    (proj / "src" / "main.hydro").write_text('fn main(){\nprintln("hi")\n}\n')
     p = run_cmd([hy, "fmt", "--quiet"], cwd=str(proj))
-    formatted = (proj / "src" / "main.hy").read_text()
+    formatted = (proj / "src" / "main.hydro").read_text()
     ok = p.returncode == 0 and formatted == 'fn main() {\n    println("hi")\n}\n'
     q = run_cmd([hy, "fmt", "--check"], cwd=str(proj))
     res.check(
@@ -746,7 +746,7 @@ def test_fmt(res: Results) -> None:
         f"{p.stdout}{p.stderr}{q.stdout}{q.stderr}\n--- got ---\n{formatted}",
     )
 
-    bad = work / "bad.hy"
+    bad = work / "bad.hydro"
     bad.write_text("fn main( {\n")
     p = run_cmd([hy, "fmt", str(bad)])
     res.check(
@@ -811,8 +811,8 @@ def test_http(res: Results) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     srv = outdir / "http_server"
     cli = outdir / "http_client"
-    p1 = run_cmd([hy, "build", str(ROOT / "examples" / "http_server.hy"), "-o", str(srv)])
-    p2 = run_cmd([hy, "build", str(ROOT / "examples" / "http_client.hy"), "-o", str(cli)])
+    p1 = run_cmd([hy, "build", str(ROOT / "examples" / "http_server.hydro"), "-o", str(srv)])
+    p2 = run_cmd([hy, "build", str(ROOT / "examples" / "http_client.hydro"), "-o", str(cli)])
     if p1.returncode != 0 or p2.returncode != 0:
         res.check("http/build_examples", False, p1.stdout + p1.stderr + p2.stdout + p2.stderr)
         return
@@ -921,7 +921,7 @@ def test_lsp(res: Results) -> None:
         return _json.loads(body)
 
     try:
-        uri = "file://" + str(ROOT / "tests" / "fmt" / "messy.hy")
+        uri = "file://" + str(ROOT / "tests" / "fmt" / "messy.hydro")
         send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         init = read_msg()
         caps = init.get("result", {}).get("capabilities", {})
@@ -973,7 +973,7 @@ def test_lsp(res: Results) -> None:
         rng = d.get("result", {}).get("range", {})
         res.check(
             "lsp/definition",
-            d.get("result", {}).get("uri", "").endswith("/tests/fmt/messy.hy")
+            d.get("result", {}).get("uri", "").endswith("/tests/fmt/messy.hydro")
             and rng.get("start", {}).get("line") == 1
             and rng.get("start", {}).get("character") == 3,
             _json.dumps(d),

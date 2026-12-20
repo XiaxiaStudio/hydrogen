@@ -3,7 +3,7 @@
 //
 // The program assembles two native AArch64 ELFs from the runtime modules:
 //
-//   1. "builtins": a hand-written reproduction of tests/run/json_builtins.hy
+//   1. "builtins": a hand-written reproduction of tests/run/json_builtins.hydro
 //      that calls only the emitted h_rt_json_* labels.  Its stdout is compared
 //      byte-for-byte with tests/run/json_builtins.out (run from the repo root).
 //   2. "trace": a wide-coverage trace that exercises constructors, parsing
@@ -1952,7 +1952,7 @@ void emitAbiCheck(Asm& a) {
 }
 
 // ---------------------------------------------------------------------------
-// tests/run/json_builtins.hy reproduction (separate ELF)
+// tests/run/json_builtins.hydro reproduction (separate ELF)
 // ---------------------------------------------------------------------------
 void emitBuiltins(Asm& a) {
     const std::vector<std::string> globals = {
@@ -2385,7 +2385,7 @@ int main(int argc, char** argv) {
     bool allOk = true;
 
     // =====================================================================
-    // 1. json_builtins.hy reproduction vs tests/run/json_builtins.out
+    // 1. json_builtins.hydro reproduction vs tests/run/json_builtins.out
     // =====================================================================
     {
         Asm a;

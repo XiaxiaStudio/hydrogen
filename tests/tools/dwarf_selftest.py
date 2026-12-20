@@ -2,13 +2,13 @@
 """Verification harness for Hydrogen's DWARF debug information (-g / --debug).
 
 The compiler's native AArch64 backend can emit a debuggable static ELF
-executable: `hydrogen build -g file.hy` (or `--debug`) appends ELF section
+executable: `hydrogen build -g file.hydro` (or `--debug`) appends ELF section
 headers plus `.symtab`/`.strtab`, DWARF v4 `.debug_info`, `.debug_abbrev` and
 `.debug_line` (with `.shstrtab`) after the two PT_LOAD segments.  `-g` is
 metadata only: the loadable image (program headers, code and data bytes) is
 byte-identical to a non-debug build and programs run identically.
 
-This harness builds tests/tools/dwarf_fixture.hy both with and without -g and
+This harness builds tests/tools/dwarf_fixture.hydro both with and without -g and
 checks, without third-party Python packages:
 
   1. Runtime equivalence: the plain and debug binaries print the same output
@@ -61,7 +61,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BIN = ROOT / "build" / "hydrogen"
-FIXTURE = ROOT / "tests" / "tools" / "dwarf_fixture.hy"
+FIXTURE = ROOT / "tests" / "tools" / "dwarf_fixture.hydro"
 
 # DWARF v4 constants used by the compiler (see src/arm64.cpp).
 TAG_COMPILE_UNIT = 0x11
@@ -839,16 +839,16 @@ def main(argv: list[str]) -> int:
                 c.check(live.returncode == 0, f"gdb break main/run/bt exit 0 ({live.stderr.strip()[:160]})")
                 c.check("Breakpoint 1, main" in combined, "gdb: breakpoint at main hit")
                 c.check(f"at {fixture}:" in combined, "gdb: breakpoint reports the fixture source path")
-                c.check(re.search(r"#0\s+main \(\) at .*dwarf_fixture\.hy:\d+", combined) is not None,
+                c.check(re.search(r"#0\s+main \(\) at .*dwarf_fixture\.hydro:\d+", combined) is not None,
                         "gdb: backtrace names main with source location")
                 c.check("dwarf fixture: 10" in combined, "gdb: program output identical under gdb")
-                m = re.search(r"Line (\d+) of \"[^\"]*dwarf_fixture\.hy\" starts at address", combined)
+                m = re.search(r"Line (\d+) of \"[^\"]*dwarf_fixture\.hydro\" starts at address", combined)
                 c.check(m is not None and int(m.group(1)) == markers.get("main.classify", -1),
                         f"gdb: after `next` the PC is on the main.classify line "
                         f"({m.group(1) if m else 'none'})")
 
         # ---- scope limits: dynamic FFI and test mode emit no debug info ----
-        ffi_src = tmp / "ffi_scope.hy"
+        ffi_src = tmp / "ffi_scope.hydro"
         ffi_src.write_text('extern "C" fn puts(s: String) -> Int;\n\n'
                            'fn main() {\n'
                            '    let n = puts("hi")\n'
@@ -868,7 +868,7 @@ def main(argv: list[str]) -> int:
             c.check(r.returncode == 0 and "puts=" in r.stdout,
                     "dynamic FFI ELF still runs with -g")
 
-        test_src = tmp / "test_scope.hy"
+        test_src = tmp / "test_scope.hydro"
         test_src.write_text('test "one" {\n    assert(1 + 1 == 2)\n}\n', encoding="utf-8")
         test_cwd = tmp / "test_scope_cwd"
         test_cwd.mkdir()

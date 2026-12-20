@@ -136,7 +136,7 @@ fs::path resolveImport(const std::string& importPath, const fs::path& importerDi
     std::string p = importPath;
     if (p.empty()) throw CompileError(loc, "empty import path");
     fs::path raw(p);
-    if (raw.extension().empty()) raw += ".hy";
+    if (raw.extension().empty()) raw += ".hydro";
     std::vector<fs::path> candidates;
     if (raw.is_absolute()) {
         candidates.push_back(raw);
@@ -161,11 +161,11 @@ bool endsWithPathSuffix(const std::string& s, const std::string& suffix) {
 }
 
 // Platform-gated FFI modules (W5).  A source file whose basename ends in
-// ".linux.hy" is only compiled for Linux targets; one ending in ".windows.hy"
+// ".linux.hydro" is only compiled for Linux targets; one ending in ".windows.hydro"
 // is only compiled for x86_64-windows.  On the other target its `extern "C"`
 // declarations are rewritten into ordinary zero-returning H functions before
 // Sema, so the portable gfx backend can import both platform backends
-// (stdlib/gfx/x11_ffi.linux.hy, alsa_ffi.linux.hy, win32_ffi.windows.hy)
+// (stdlib/gfx/x11_ffi.linux.hydro, alsa_ffi.linux.hydro, win32_ffi.windows.hydro)
 // without requiring the unavailable platform's headers, DLLs or symbols:
 //   * the declarations disappear from the FFI import table (no linker/
 //     GetProcAddress work for the other platform);
@@ -176,8 +176,8 @@ bool endsWithPathSuffix(const std::string& s, const std::string& suffix) {
 void gatePlatformExterns(Program& local, const std::string& fileKey,
                          bool targetIsWindows) {
     std::string base = fs::path(fileKey).filename().string();
-    const bool isWin = endsWithPathSuffix(base, ".windows.hy");
-    const bool isLin = endsWithPathSuffix(base, ".linux.hy");
+    const bool isWin = endsWithPathSuffix(base, ".windows.hydro");
+    const bool isLin = endsWithPathSuffix(base, ".linux.hydro");
     if (!isWin && !isLin) return;
     if (isWin == targetIsWindows) return;
     for (auto& fn : local.functions) {
@@ -453,15 +453,15 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 }
 
 void printUsage(std::ostream& os) {
-    os << "Hydrogen (H) 1.0.0 — a lightweight compiled language\n\n"
+    os << "Hydrogen (H) 1.1.0 — a lightweight compiled language\n\n"
        << "Usage:\n"
-       << "  hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n"
-       << "  hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n"
-       << "  hydrogen check [file.hy]\n"
-       << "  hydrogen test [file.hy|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n"
+       << "  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n"
+       << "  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n"
+       << "  hydrogen check [file.hydro]\n"
+       << "  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n"
        << "  hydrogen new <name>\n"
        << "  hydrogen init\n"
-       << "  hydrogen fmt [--check] [--quiet] [file.hy|dir ...]\n"
+       << "  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n"
        << "  hydrogen lsp\n"
        << "  hydrogen version\n"
        << "  hydrogen help\n\n"
@@ -762,7 +762,7 @@ int cmdTest(const std::vector<std::string>& args) {
         if (fs::is_directory(fp, ec)) {
             std::vector<std::string> found;
             for (auto& entry : fs::recursive_directory_iterator(fp, ec)) {
-                if (entry.is_regular_file() && entry.path().extension() == ".hy") {
+                if (entry.is_regular_file() && entry.path().extension() == ".hydro") {
                     found.push_back(entry.path().string());
                 }
             }
@@ -773,7 +773,7 @@ int cmdTest(const std::vector<std::string>& args) {
         }
     }
     if (files.empty()) {
-        std::cerr << "hydrogen: no .hy test files found\n";
+        std::cerr << "hydrogen: no .hydro test files found\n";
         return 1;
     }
     int failures = 0;
@@ -830,7 +830,7 @@ int cmdInit(const std::vector<std::string>& args) {
 void collectHyFiles(const fs::path& p, std::vector<fs::path>& out) {
     std::error_code ec;
     if (fs::is_regular_file(p, ec)) {
-        if (p.extension() == ".hy") out.push_back(p);
+        if (p.extension() == ".hydro") out.push_back(p);
         return;
     }
     if (!fs::is_directory(p, ec)) return;
@@ -846,7 +846,7 @@ void collectHyFiles(const fs::path& p, std::vector<fs::path>& out) {
             }
             continue;
         }
-        if (it->is_regular_file(ec) && cur.extension() == ".hy") out.push_back(cur);
+        if (it->is_regular_file(ec) && cur.extension() == ".hydro") out.push_back(cur);
     }
 }
 
@@ -860,7 +860,7 @@ int cmdFmt(const std::vector<std::string>& args) {
         } else if (a == "--quiet" || a == "-q") {
             quiet = true;
         } else if (a == "-h" || a == "--help") {
-            std::cout << "Usage: hydrogen fmt [--check] [--quiet] [file.hy|dir ...]\n"
+            std::cout << "Usage: hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n"
                       << "Formats Hydrogen source files in place; --check exits non-zero if any\n"
                       << "file would change. With no paths, formats the current project or directory.\n";
             return 0;
@@ -883,7 +883,7 @@ int cmdFmt(const std::vector<std::string>& args) {
     std::sort(files.begin(), files.end());
     files.erase(std::unique(files.begin(), files.end()), files.end());
     if (files.empty()) {
-        std::cerr << "hydrogen: no .hy files found\n";
+        std::cerr << "hydrogen: no .hydro files found\n";
         return 1;
     }
     int failures = 0;
@@ -953,7 +953,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (cmd == "version" || cmd == "--version" || cmd == "-V") {
-            std::cout << "Hydrogen (H) 1.0.0\n";
+            std::cout << "Hydrogen (H) 1.1.0\n";
             return 0;
         }
         std::vector<std::string> rest(args.begin() + 1, args.end());

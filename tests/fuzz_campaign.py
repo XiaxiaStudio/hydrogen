@@ -52,7 +52,7 @@ def main() -> int:
     rng = random.Random(args.seed)
     corpus: list[bytes] = []
     for d in CORPUS_DIRS:
-        for p in sorted((ROOT / d).glob("*.hy")):
+        for p in sorted((ROOT / d).glob("*.hydro")):
             try:
                 corpus.append(p.read_bytes())
             except OSError:
@@ -63,7 +63,7 @@ def main() -> int:
         return 2
     work = ROOT / ".hydrogen" / "fuzz_campaign"
     work.mkdir(parents=True, exist_ok=True)
-    case_path = work / "case.hy"
+    case_path = work / "case.hydro"
     failures = 0
     for i in range(args.cases):
         # Decode with latin1 so arbitrary bytes survive mutation.
@@ -94,17 +94,17 @@ def main() -> int:
             )
         except subprocess.TimeoutExpired:
             failures += 1
-            (work / f"timeout_{i}.hy").write_bytes(bytes(s))
-            print(f"FAIL timeout case {i} saved to timeout_{i}.hy")
+            (work / f"timeout_{i}.hydro").write_bytes(bytes(s))
+            print(f"FAIL timeout case {i} saved to timeout_{i}.hydro")
             continue
         err = r.stderr
         sanitizer = (b"AddressSanitizer" in err or b"UndefinedBehaviorSanitizer" in err
                      or b"runtime error:" in err)
         if r.returncode not in (0, 1) or len(err) > args.max_stderr or sanitizer:
             failures += 1
-            (work / f"crash_{i}.hy").write_bytes(bytes(s))
+            (work / f"crash_{i}.hydro").write_bytes(bytes(s))
             print(f"FAIL case {i}: rc={r.returncode} stderr={len(err)} bytes "
-                  f"sanitizer={sanitizer} (saved crash_{i}.hy)")
+                  f"sanitizer={sanitizer} (saved crash_{i}.hydro)")
             if failures >= 10:
                 break
     print(f"fuzz campaign: cases={args.cases} seed={args.seed} failures={failures}")

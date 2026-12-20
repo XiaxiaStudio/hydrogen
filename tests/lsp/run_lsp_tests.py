@@ -332,8 +332,8 @@ fn main() {
 }
 '''
 
-SYMBOL_SRC = '''import "lib.hy"
-import "extra.hy"
+SYMBOL_SRC = '''import "lib.hydro"
+import "extra.hydro"
 
 const SCALE: Int = 2
 
@@ -396,8 +396,8 @@ def complete_scope_at_blank(sess: LspSession, path: str, text: str, prev_line_st
 
 def run_lsp_extended_tests(res, hydrogen: str, root: str) -> None:
     vdir = pathlib.Path(root) / "tests" / "lsp"
-    vpath = str(vdir / "_virtual_member.hy")
-    vpath2 = str(vdir / "fixtures" / "_symbols.hy")
+    vpath = str(vdir / "_virtual_member.hydro")
+    vpath2 = str(vdir / "fixtures" / "_symbols.hydro")
 
     sess = LspSession(hydrogen, root)
     try:
@@ -711,8 +711,8 @@ fn main() {
         render_children = {c["name"]: c for c in render.get("children", [])}
         impl_render_children = {c["name"]: c for c in impl_render.get("children", [])}
         ok = (
-            top.get("lib.hy", {}).get("kind") == 2
-            and top.get("extra.hy", {}).get("kind") == 2
+            top.get("lib.hydro", {}).get("kind") == 2
+            and top.get("extra.hydro", {}).get("kind") == 2
             and top.get("SCALE", {}).get("kind") == 14
             and top.get("Size", {}).get("kind") == 26
             and rect.get("kind") == 23
@@ -775,9 +775,9 @@ fn main() {
                   json.dumps({k: (v["range"], v["selectionRange"]) for k, v in top.items()})[:1000])
 
         # --- cross-file rename fixtures --------------------------------------
-        app = FIXTURES / "app.hy"
-        extra = FIXTURES / "extra.hy"
-        lib = FIXTURES / "lib.hy"
+        app = FIXTURES / "app.hydro"
+        extra = FIXTURES / "extra.hydro"
+        lib = FIXTURES / "lib.hydro"
         app_text = app.read_text()
         extra_text = extra.read_text()
         lib_text = lib.read_text()
@@ -791,7 +791,7 @@ fn main() {
         by_name, changes = changes_by_name(resp)
         uris_ok = (
             set(changes) == {app.resolve().as_uri(), extra.resolve().as_uri(), lib.resolve().as_uri()}
-            and all(u.endswith(".hy") for u in changes)
+            and all(u.endswith(".hydro") for u in changes)
         )
         lib_edits = changes.get(lib.resolve().as_uri(), [])
         lib_positions = edit_positions(lib_edits)
@@ -800,7 +800,7 @@ fn main() {
             clean and prep_res.get("placeholder") == "Point"
             and prep_res.get("range", {}).get("start") == {"line": line, "character": col}
             and uris_ok
-            and {k: len(v) for k, v in by_name.items()} == {"app.hy": 2, "extra.hy": 4, "lib.hy": 8}
+            and {k: len(v) for k, v in by_name.items()} == {"app.hydro": 2, "extra.hydro": 4, "lib.hydro": 8}
             and all(e.get("newText") == "Coord" for e in lib_edits)
             and (line_of(lib_text, "struct Point"), len("struct ")) in lib_positions
             and (line_of(lib_text, "impl Point"), len("impl ")) in lib_positions
@@ -816,8 +816,8 @@ fn main() {
         oby, _ = changes_by_name(oresp)
         res.check(
             "lsp/rename_cross_file_fn_const",
-            {k: len(v) for k, v in fby.items()} == {"app.hy": 1, "extra.hy": 1, "lib.hy": 1}
-            and {k: len(v) for k, v in oby.items()} == {"app.hy": 1, "lib.hy": 1},
+            {k: len(v) for k, v in fby.items()} == {"app.hydro": 1, "extra.hydro": 1, "lib.hydro": 1}
+            and {k: len(v) for k, v in oby.items()} == {"app.hydro": 1, "lib.hydro": 1},
             json.dumps([{k: len(v) for k, v in fby.items()},
                         {k: len(v) for k, v in oby.items()}])[:500],
         )
@@ -831,7 +831,7 @@ fn main() {
         cpos = edit_positions(clib_edits)
         res.check(
             "lsp/rename_cross_file_enum",
-            {k: len(v) for k, v in cby.items()} == {"app.hy": 5, "extra.hy": 2, "lib.hy": 4}
+            {k: len(v) for k, v in cby.items()} == {"app.hydro": 5, "extra.hydro": 2, "lib.hydro": 4}
             and red_pos not in cpos and green_pos not in cpos
             and all(e.get("newText") == "Hue" for e in clib_edits),
             json.dumps([{k: len(v) for k, v in cby.items()}, cpos])[:500],
@@ -846,8 +846,8 @@ fn main() {
         tby, _ = changes_by_name(tresp)
         res.check(
             "lsp/rename_cross_file_trait_alias",
-            {k: len(v) for k, v in sby.items()} == {"extra.hy": 1, "lib.hy": 2}
-            and {k: len(v) for k, v in tby.items()} == {"extra.hy": 1, "lib.hy": 1},
+            {k: len(v) for k, v in sby.items()} == {"extra.hydro": 1, "lib.hydro": 2}
+            and {k: len(v) for k, v in tby.items()} == {"extra.hydro": 1, "lib.hydro": 1},
             json.dumps([{k: len(v) for k, v in sby.items()},
                         {k: len(v) for k, v in tby.items()}])[:500],
         )

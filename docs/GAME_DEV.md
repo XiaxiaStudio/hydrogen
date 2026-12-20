@@ -6,35 +6,35 @@ window backend, the optional ALSA audio backend, and the limits of the current
 implementation.
 
 Everything in `stdlib/gfx/` is plain Hydrogen source (no compiler changes, no
-third-party libraries, no FFI except the optional `x11.hy` and `alsa.hy`
+third-party libraries, no FFI except the optional `x11.hydro` and `alsa.hydro`
 modules). The library is imported with relative paths because H resolves
 imports relative to the importing file:
 
 ```hydrogen
-// from examples/games/*.hy or tests/run/*.hy
-import "../../stdlib/gfx/gfx.hy"
+// from examples/games/*.hydro or tests/run/*.hydro
+import "../../stdlib/gfx/gfx.hydro"
 ```
 
-`gfx.hy` is the umbrella import (all pure modules, including `audio.hy`).
-`x11.hy` and `alsa.hy` are imported separately and require C FFI build flags
+`gfx.hydro` is the umbrella import (all pure modules, including `audio.hydro`).
+`x11.hydro` and `alsa.hydro` are imported separately and require C FFI build flags
 (see [X11 backend](#x11-backend) and [Audio](#8-audio-audiohy-alsahy-alsa_minh)).
 
 Quick start (deterministic headless run of an example game):
 
 ```sh
 make -j4
-./build/hydrogen run examples/games/snake.hy \
+./build/hydrogen run examples/games/snake.hydro \
     --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h \
     --link X11 --link asound -- --headless --frames 90
 python3 tests/games/run_game_tests.py      # assets, codecs, examples, PNG/X11/audio checks
 ```
 
-> The example games import `x11.hy` directly and `alsa.hy` via `game_common.hy`,
+> The example games import `x11.hydro` directly and `alsa.hydro` via `game_common.hydro`,
 > so their builds always pass `--include stdlib/gfx/x11_min.h --include
 > stdlib/gfx/alsa_min.h --link X11 --link asound`. Headless mode never opens a
 > display and never opens an audio device unless `--audio` is given; the
 > dynamic ELF links `libX11.so.6` and `libasound.so.2`. The pure library
-> (`gfx.hy` including `audio.hy`) and the `tests/run/game_*.hy` tests need no
+> (`gfx.hydro` including `audio.hydro`) and the `tests/run/game_*.hydro` tests need no
 > FFI flags at all.
 
 ---
@@ -83,7 +83,7 @@ use them inside a real-time loop over a large canvas; see
 * `Image` uses the same pixel format and layout. Decoded PNGs keep their alpha;
   BMP 24-bit has alpha 255.
 
-### Color helpers (`color.hy`)
+### Color helpers (`color.hydro`)
 
 | Function | Description |
 |---|---|
@@ -103,7 +103,7 @@ Example: `let sky = gfx_rgb(24, 32, 48)`; `let glass = gfx_rgba(255, 255, 255, 9
 
 ---
 
-## 2. Canvas API (`canvas.hy`)
+## 2. Canvas API (`canvas.hydro`)
 
 ```hydrogen
 struct Canvas {
@@ -190,7 +190,7 @@ are clipped pixel-by-pixel.
 
 ---
 
-## 3. Built-in font (`font.hy`, `font_data.hy`)
+## 3. Built-in font (`font.hydro`, `font_data.hydro`)
 
 * 8x8 cell per glyph, 5-column ink area, printable ASCII 32..126 (glyphs 0..94),
   plus glyph 95 = placeholder (a hollow box) for non-ASCII text.
@@ -212,7 +212,7 @@ Helpers: `gfx_font_row(glyph, row)`, `gfx_font_pixel(glyph, col, row)`,
 
 ## 4. Images and codecs
 
-### Image (`image.hy`)
+### Image (`image.hydro`)
 
 `struct Image { w: Int, h: Int, pixels: Array<Int> }` — immutable RGBA8888
 image. Helpers: `gfx_image_new(w, h, fill)`, `gfx_image_transparent(w, h)`,
@@ -226,7 +226,7 @@ Limits: `GFX_MAX_IMAGE_DIM = 4096` per side, `GFX_MAX_IMAGE_PIXELS = 4194304`
 dimensions; decoders return `Result::Err` instead. PNG compressed input is
 additionally capped at 64 MiB.
 
-### PNG (`png.hy`)
+### PNG (`png.hydro`)
 
 Encoder:
 
@@ -257,7 +257,7 @@ Decoder `gfx_png_decode(data) -> Result<Image, String>`:
   (ignored: palette/gray entries stay opaque), unknown critical chunks (error),
   ancillary chunks other than PLTE (ignored).
 
-### BMP (`bmp.hy`)
+### BMP (`bmp.hydro`)
 
 Encoder:
 
@@ -280,7 +280,7 @@ Decoder `gfx_bmp_decode(data) -> Result<Image, String>`:
 * Not supported: RLE4/RLE8, 1/2/4-bit, 16-bit, bitfield masks other than the
   standard 32-bit layout.
 
-### WAV (`wav.hy`)
+### WAV (`wav.hydro`)
 
 `gfx_wav_decode(data) -> Result<Wav, String>` with
 `struct Wav { sample_rate: Int, channels: Int, bits: Int, samples: Array<Int> }`.
@@ -302,7 +302,7 @@ Decoder `gfx_bmp_decode(data) -> Result<Image, String>`:
 * Not supported: float/IEEE or compressed formats, 8/24/32-bit PCM, more than
   two channels, multiple data chunks.
 
-### PPM and helpers (`assets.hy`)
+### PPM and helpers (`assets.hydro`)
 
 * `gfx_ppm_encode(img)` — binary P6 (`P6\n<w> <h>\n255\n` + RGB bytes); also
   `Canvas::save_ppm(path)`. There is no PPM decoder.
@@ -312,10 +312,10 @@ Decoder `gfx_bmp_decode(data) -> Result<Image, String>`:
   I/O errors.
 * `gfx_save_png/bmp/ppm(path, img)` save images; `Canvas::save_*` save canvases.
 * Binary payloads are built as `Array<Int>` of byte values and converted with
-  `gfx_bytes_to_string` (`bytes.hy`), which uses a divide-and-conquer string
+  `gfx_bytes_to_string` (`bytes.hydro`), which uses a divide-and-conquer string
   concatenation (see [Performance notes](#performance-notes)).
 
-### CRC-32 / Adler-32 / zlib (`zlib.hy`)
+### CRC-32 / Adler-32 / zlib (`zlib.hydro`)
 
 `gfx_crc32(bytes)`, `gfx_crc32_update(crc, bytes)`, `gfx_crc32_parts(a, b)`,
 `gfx_adler32(bytes)`, `gfx_zlib_compress_stored(data)` (stored DEFLATE blocks,
@@ -326,7 +326,7 @@ decoder.
 
 ---
 
-## 5. Input (`input.hy`)
+## 5. Input (`input.hydro`)
 
 ### Logical keys
 
@@ -410,7 +410,7 @@ so OS key repeat generates release/press pairs in X11 mode — see limitations).
 
 ---
 
-## 6. Headless workflow (`headless.hy`)
+## 6. Headless workflow (`headless.hydro`)
 
 No window, no display, no audio device: deterministic fixed-step simulation
 driven by a frame counter and an input script.
@@ -434,7 +434,7 @@ machines.
 
 ### Example games
 
-`examples/games/snake.hy`, `tetris.hy`, `pong.hy` share `game_common.hy`
+`examples/games/snake.hydro`, `tetris.hydro`, `pong.hydro` share `game_common.hydro`
 (argument parsing, script loading, checkpoint printing). Common flags:
 
 | Flag | Meaning |
@@ -482,37 +482,37 @@ native WndProc thunk and becomes `InputEvent::Quit` (both paths set
 
 ---
 
-## 7. X11 backend (`x11.hy`, `x11_min.h`)
+## 7. X11 backend (`x11.hydro`, `x11_min.h`)
 
 The X11 backend is optional and lives in its own module. It uses Hydrogen's
 `extern "C"` FFI directly against `libX11.so.6` (no X11 development headers are
 needed; `stdlib/gfx/x11_min.h` contains minimal prototypes that the FFI
 scanner reads).
 
-The example games no longer import `x11.hy` directly: they import the portable
-`backend.hy` (see §14), which dispatches to `x11.hy` on Linux targets and to
-`win32.hy` on x86_64-windows.  The Xlib `extern "C"` declarations live in
-`x11_ffi.linux.hy` (platform-gated by its `.linux.hy` suffix; see §14.2).
-Everything below still applies on Linux: `x11.hy` needs the same
+The example games no longer import `x11.hydro` directly: they import the portable
+`backend.hydro` (see §14), which dispatches to `x11.hydro` on Linux targets and to
+`win32.hydro` on x86_64-windows.  The Xlib `extern "C"` declarations live in
+`x11_ffi.linux.hydro` (platform-gated by its `.linux.hydro` suffix; see §14.2).
+Everything below still applies on Linux: `x11.hydro` needs the same
 `--include stdlib/gfx/x11_min.h --link X11` flags.
 
 Build/run (the presence of `extern` declarations makes the program a dynamic
 ELF linked against `libX11.so.6`, `libasound.so.2`, `libc.so.6` and
-`libm.so.6` — the example games also import `alsa.hy` via `game_common.hy`):
+`libm.so.6` — the example games also import `alsa.hydro` via `game_common.hydro`):
 
 ```sh
-# headless (still passes FFI flags because the example imports x11.hy/alsa.hy)
-./build/hydrogen run examples/games/snake.hy \
+# headless (still passes FFI flags because the example imports x11.hydro/alsa.hydro)
+./build/hydrogen run examples/games/snake.hydro \
     --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h \
     --link X11 --link asound -- --headless --frames 90
 
 # interactive window (needs DISPLAY / XWayland)
-./build/hydrogen run examples/games/snake.hy \
+./build/hydrogen run examples/games/snake.hydro \
     --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h \
     --link X11 --link asound -- --interactive
 
 # compile-only check (no display needed)
-./build/hydrogen build examples/games/tetris.hy -o /tmp/tetris \
+./build/hydrogen build examples/games/tetris.hydro -o /tmp/tetris \
     --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h \
     --link X11 --link asound
 ```
@@ -577,7 +577,7 @@ Presentation and input details:
    harmless in practice. This is a workaround; the clean fix is the same FFI
    extension.
 3. **Raw pointer access.** Event decoding and `XSetWMProtocols` need to read
-   and write C memory. `x11.hy` does this with `malloc`/`memcpy`/`memmove` via
+   and write C memory. `x11.hydro` does this with `malloc`/`memcpy`/`memmove` via
    FFI: `memmove(dst, src, n)` is declared as returning `String`, so the FFI
    copies the destination bytes into an H string (bytes up to the first NUL);
    `memcpy(dst, string, n)` writes the bytes of an H string (including embedded
@@ -597,7 +597,7 @@ session (X11 or XWayland) and record the result (the Windows equivalent is in
 §14.5):
 
 1. `make -j4`, then
-   `./build/hydrogen run examples/games/snake.hy --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- --interactive`
+   `./build/hydrogen run examples/games/snake.hydro --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- --interactive`
    * a 288x208 window titled "Hydrogen Snake" opens and is immediately painted
      (dark background, HUD text, border, snake, food);
    * Arrow keys / WASD steer; the snake cannot reverse into itself;
@@ -606,10 +606,10 @@ session (X11 or XWayland) and record the result (the Windows equivalent is in
    * `R` restarts (`SCORE 0`), `Esc` quits with exit code 0;
    * closing the window with the window manager's close button exits cleanly
      (WM_DELETE_WINDOW).
-2. Repeat for `tetris.hy --interactive` (Window "Hydrogen Tetris"): Left/Right
+2. Repeat for `tetris.hydro --interactive` (Window "Hydrogen Tetris"): Left/Right
    move, Up rotates, Down soft drops, a full row clears and increases SCORE/
    LINES, topping out shows GAME OVER, `R` restarts.
-3. Repeat for `pong.hy --interactive` (Window "Hydrogen Pong"): Up/Down moves
+3. Repeat for `pong.hydro --interactive` (Window "Hydrogen Pong"): Up/Down moves
    the cyan left paddle, the red CPU paddle follows the ball, goals update the
    score, reaching 5 shows the winner overlay, `R` restarts, Esc quits.
    Add `--audio` to each command, or see the separate
@@ -623,31 +623,31 @@ session (X11 or XWayland) and record the result (the Windows equivalent is in
 6. Confirm `--interactive` without a display (e.g. `DISPLAY= ...`) prints
    `snake: x11: cannot open display (is DISPLAY set and an X server running?)`
    and exits with code 1 (no panic).
-7. Optional: run `x11_selftest.hy` with a real display; the final line becomes
+7. Optional: run `x11_selftest.hydro` with a real display; the final line becomes
    `open: ok presented events=0`.
 
 ---
 
-## 8. Audio (`audio.hy`, `alsa.hy`, `alsa_min.h`, `winmm.hy`)
+## 8. Audio (`audio.hydro`, `alsa.hydro`, `alsa_min.h`, `winmm.hydro`)
 
-Audio has two layers: a pure-H deterministic mixer (part of `gfx.hy`, no FFI
-flags) and the platform output backends: ALSA on Linux (`alsa.hy`, FFI
-declarations in `alsa_ffi.linux.hy`) and WinMM `waveOut` on Windows (`winmm.hy`,
-FFI declarations in `win32_ffi.windows.hy`).  The portable wrapper
-`gfx_audio_open/write/drain/close` in `backend.hy` (see §14) picks ALSA or
+Audio has two layers: a pure-H deterministic mixer (part of `gfx.hydro`, no FFI
+flags) and the platform output backends: ALSA on Linux (`alsa.hydro`, FFI
+declarations in `alsa_ffi.linux.hydro`) and WinMM `waveOut` on Windows (`winmm.hydro`,
+FFI declarations in `win32_ffi.windows.hydro`).  The portable wrapper
+`gfx_audio_open/write/drain/close` in `backend.hydro` (see §14) picks ALSA or
 WinMM at run time; the pure-H mixer and the `audio frames=... hash=...`
 summary are identical on both platforms.
 
-### Mixer (`audio.hy`)
+### Mixer (`audio.hydro`)
 
-Everything in `audio.hy` is integer-only H (Q15 fixed point, no Float, no
+Everything in `audio.hydro` is integer-only H (Q15 fixed point, no Float, no
 device I/O), so mixed output is byte-identical across runs and machines.
 
 * **`AudioClip`** — immutable PCM16 clip: `rate` (Hz), `channels` (1 mono or 2
   stereo), `frames`, `samples: Array<Int>` (signed 16-bit; interleaved L,R for
   stereo).
   * `gfx_audio_clip_from_wav(wav)` / `gfx_audio_load_wav(path) -> Result<AudioClip, String>`
-    convert a decoded WAV (`wav.hy`, PCM16 mono/stereo) into a clip.
+    convert a decoded WAV (`wav.hydro`, PCM16 mono/stereo) into a clip.
   * Generated clips (44.1 kHz mono; `_at` variants take an explicit sample rate
     and validate 8000..192000 Hz, frequency 0..rate/2, volume 0..100):
     * `gfx_audio_tone(freq, ms, volume, fade_ms)` / `gfx_audio_tone_at(rate, ...)`
@@ -694,7 +694,7 @@ device I/O), so mixed output is byte-identical across runs and machines.
   | `mixer.clear_voices()` | returns a mixer with no voices |
   | `mixer.render(clips, frames)` | mixes `frames` stereo output frames and returns `AudioRender { samples, mixer }`: `samples` holds `2 * frames` interleaved `L, R` signed 16-bit Ints (`-32768..32767`), `mixer` is the updated mixer (voices advanced, finished voices removed). Extra voices sum and saturate (no wrap). Deterministic Q15 integer arithmetic: voice gain = volume * 32768 / 100, pan gains, linear fades, `acc >> 15`, then clamp. |
 
-  Typical loop (see `examples/games/game_common.hy`):
+  Typical loop (see `examples/games/game_common.hydro`):
 
   ```hydrogen
   var clips: Array<AudioClip> = []
@@ -723,24 +723,24 @@ device I/O), so mixed output is byte-identical across runs and machines.
   audio loop (`let c = clips[i]` deep-clones `samples` — value semantics, see
   [Performance notes](#11-performance-notes)).
 
-### ALSA backend (`alsa.hy`, `alsa_min.h`)
+### ALSA backend (`alsa.hydro`, `alsa_min.h`)
 
-`alsa.hy` is an optional `extern "C"` FFI module against `libasound.so.2`
+`alsa.hydro` is an optional `extern "C"` FFI module against `libasound.so.2`
 (no ALSA development headers are needed; `alsa_min.h` contains minimal
-prototypes read by the FFI scanner, and `cptr.hy` holds the shared
-`malloc/free/memset/memcpy/memmove` declarations used by both `x11.hy` and
-`alsa.hy`).  The API used is deliberately small and fits the 8-argument C FFI
+prototypes read by the FFI scanner, and `cptr.hydro` holds the shared
+`malloc/free/memset/memcpy/memmove` declarations used by both `x11.hydro` and
+`alsa.hydro`).  The API used is deliberately small and fits the 8-argument C FFI
 limit: `snd_pcm_open`, `snd_pcm_set_params` (7 arguments: S16_LE = 2,
 RW_INTERLEAVED = 3, 2 channels, rate, soft_resample = 1, latency in µs),
 `snd_pcm_writei`, `snd_pcm_recover`, `snd_pcm_drain`, `snd_pcm_close` and
 `snd_strerror`.  Output is fixed to stereo signed 16-bit little-endian
 interleaved at the mixer rate, with ALSA soft resampling enabled.
 
-Build/run any program importing `alsa.hy` with:
+Build/run any program importing `alsa.hydro` with:
 
 ```sh
-./build/hydrogen run <prog.hy> --include stdlib/gfx/alsa_min.h --link asound -- <args>
-./build/hydrogen build examples/games/snake.hy -o /tmp/snake \
+./build/hydrogen run <prog.hydro> --include stdlib/gfx/alsa_min.h --link asound -- <args>
+./build/hydrogen build examples/games/snake.hydro -o /tmp/snake \
     --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound
 ```
 
@@ -749,8 +749,8 @@ directories (on this machine `/lib/aarch64-linux-gnu/libasound.so.2`); an
 explicit path (`--link /lib/aarch64-linux-gnu/libasound.so.2`) also works.
 `--include` paths are resolved relative to the current working directory, so
 run from the repository root or pass absolute paths.  The example games import
-`alsa.hy` through `game_common.hy`; tests that only mix audio
-(`tests/run/game_audio.hy`, `tests/games/audio_selftest.hy`) need no flags.
+`alsa.hydro` through `game_common.hydro`; tests that only mix audio
+(`tests/run/game_audio.hydro`, `tests/games/audio_selftest.hydro`) need no flags.
 
 | Function | Description |
 |---|---|
@@ -780,7 +780,7 @@ hashes and PNGs are byte-identical to the pre-audio goldens.  With `--audio`
 * opens `--audio-device` (default `"default"`) at 44100 Hz with 80 ms latency
   before running the game; a failure prints `snake: alsa: cannot open PCM
   device ...` (game name prefix) on stdout and exits 1 — no panic;
-* queues generated SFX voices (`game_common.hy`: `game_sfx_bank()`,
+* queues generated SFX voices (`game_common.hydro`: `game_sfx_bank()`,
   `GAME_SFX_*` indices) on game events;
 * pumps `44100 / fps` stereo output frames per game frame in headless runs
   (interactive runs pump the number of frames covering the elapsed wall-clock
@@ -791,7 +791,7 @@ hashes and PNGs are byte-identical to the pre-audio goldens.  With `--audio`
   63-bit hash of all rendered samples).  Interactive runs print nothing extra
   on success.
 
-SFX hooks (all generated in `game_common.hy`; no audio files):
+SFX hooks (all generated in `game_common.hydro`; no audio files):
 
 | Game | Events (clip) |
 |---|---|
@@ -799,7 +799,7 @@ SFX hooks (all generated in `game_common.hy`; no audio files):
 | Tetris | line clear (`GAME_SFX_CLEAR` noise burst), move/rotate/soft drop (`GAME_SFX_MOVE`), game over (`GAME_SFX_OVER` low tone), restart (`GAME_SFX_MOVE`) |
 | Pong | paddle bounce (`GAME_SFX_PADDLE` 620 Hz blip, panned left/right), goal (`GAME_SFX_PADDLE` panned toward the conceding side), win/lose (`GAME_SFX_WIN` / `GAME_SFX_LOSE` note sequences), restart (`GAME_SFX_MOVE`) |
 
-`GameAudio` (`game_common.hy`) holds the portable `GfxAudioOut` handle (ALSA on
+`GameAudio` (`game_common.hydro`) holds the portable `GfxAudioOut` handle (ALSA on
 Linux, WinMM on Windows), mixer, frame count, hash and error state;
 `game_audio_setup(args)`, `game_audio_play(a, clip, pan)`,
 `game_audio_pump(a, clips, frames)`, `game_audio_finish(a)` and
@@ -815,16 +815,16 @@ output.  On a Linux desktop with working ALSA output (and X11/XWayland for the
 interactive checks):
 
 1. `make -j4`, then
-   `./build/hydrogen run examples/games/snake.hy --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- --interactive --audio`
+   `./build/hydrogen run examples/games/snake.hydro --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- --interactive --audio`
    * a short 880 Hz blip plays when the snake eats food;
    * a descending chime plays on game over; a 440 Hz blip on `R` restart;
    * `Esc` quits cleanly (device drained and closed, no ALSA error output).
-2. Run `tetris.hy ... --interactive --audio`: 440 Hz blips on move/rotate/
+2. Run `tetris.hydro ... --interactive --audio`: 440 Hz blips on move/rotate/
    soft drop, a noise burst on line clear, a low tone on game over.
-3. Run `pong.hy ... --interactive --audio`: a 620 Hz blip on paddle bounces
+3. Run `pong.hydro ... --interactive --audio`: a 620 Hz blip on paddle bounces
    (panned left/right), a panned blip on goals, the ascending chime when the
    player reaches 5 and the descending one when the CPU wins.
-4. `./build/hydrogen run examples/games/snake.hy <flags> -- --headless --frames 90 --audio`
+4. `./build/hydrogen run examples/games/snake.hydro <flags> -- --headless --frames 90 --audio`
    prints `audio frames=132300 hash=...` and plays the demo script's sounds.
 5. Verify the same command **without** `--audio` opens no device (works on a
    machine with no sound card; stdout is unchanged from the golden).
@@ -841,16 +841,16 @@ interactive checks):
   the full ALSA call path is exercised with the `"null"` plugin and clean error
   paths are verified; real playback was only desk-checked and needs the manual
   desktop checklist above.
-* **Windows WinMM backend** (`winmm.hy`) is implemented in W5: `waveOutOpen`/
+* **Windows WinMM backend** (`winmm.hydro`) is implemented in W5: `waveOutOpen`/
   `PrepareHeader`/`Write`/`UnprepareHeader`/`Reset`/`Close` with an 8-slot
   asynchronous ring, the `"null"` silent sink (no device; used for headless
   golden tests over SSH) and a numeric device id.  Real speaker output still
   needs the manual desktop checklist in §14 (SSH Session 0 cannot verify
-  audible output).  Headless/pure mixing (`audio.hy`) is portable.
+  audible output).  Headless/pure mixing (`audio.hydro`) is portable.
 * **ARM64 C FFI limits**: at most 8 integer/pointer arguments per C call;
   `snd_pcm_open`'s pointer-to-pointer out parameter is handled by passing a
   malloc'd 8-byte slot and reading the handle byte-by-byte via `memmove`
-  (`cptr.hy`), assuming little-endian 64-bit Linux.  No callbacks, structs by
+  (`cptr.hydro`), assuming little-endian 64-bit Linux.  No callbacks, structs by
   value, or variadic ALSA calls are used.
 * **No hardware mixing / device management**: one blocking PCM device per
   process, stereo S16_LE only, no device enumeration, no per-stream volume
@@ -881,12 +881,12 @@ interactive checks):
 
 ### Audio tests
 
-* `tests/run/game_audio.hy` (+ `.out`): auto-run by `tests/run_tests.py` and
+* `tests/run/game_audio.hydro` (+ `.out`): auto-run by `tests/run_tests.py` and
   checked by the x64 corpus audit (pure H: generated clips, in-memory WAV →
   mixer, determinism, volume/pan/clip, loop/fade/rate, soft sink, hashes).
-* `tests/games/audio_selftest.hy` (+ `golden/audio_selftest.out`): pure mixer
+* `tests/games/audio_selftest.hydro` (+ `golden/audio_selftest.out`): pure mixer
   self-test using the committed WAV assets via `gfx_audio_load_wav`.
-* `tests/games/alsa_selftest.hy`: built with
+* `tests/games/alsa_selftest.hydro`: built with
   `--include stdlib/gfx/alsa_min.h --link asound` and run with `null`
   (open/set_params/writei/drain/close, bad device, bad rate, closed-handle
   errors); `run_game_tests.py` skips the ALSA checks when `libasound.so.2` is
@@ -902,47 +902,47 @@ interactive checks):
 
 ```
 stdlib/gfx/
-  gfx.hy          umbrella import (pure modules)
-  color.hy        RGBA8888 helpers and constants
-  bytes.hy        byte <-> string helpers, binary string construction
-  bytes_data.hy   generated one-byte string table (tools/gen_bytes.py)
-  font.hy         8x8 font API        font_data.hy  generated font table (tools/gen_font.py)
-  image.hy        Image type, pixel helpers, hashing
-  zlib.hy         CRC-32, Adler-32, stored deflate, full inflate
-  png.hy          PNG encoder/decoder
-  bmp.hy          BMP encoder/decoder
-  wav.hy          WAV PCM16 decoder
-  canvas.hy       Canvas, GfxCmd, rasterizer, PPM encoder
-  input.hy        keys, events, InputState, script parser
-  headless.hy     checkpoints, capture helpers, hex formatting
-  assets.hy       file load/save helpers, format sniffing
-  audio.hy        pure-H audio: clips, voices, mixer, soft sink, hashes
-  cptr.hy         shared libc heap/pointer externs for the FFI backends
-  x11.hy          optional X11 window backend (Linux; FFI)
-  x11_ffi.linux.hy   Xlib extern "C" declarations (platform-gated .linux.hy)
+  gfx.hydro          umbrella import (pure modules)
+  color.hydro        RGBA8888 helpers and constants
+  bytes.hydro        byte <-> string helpers, binary string construction
+  bytes_data.hydro   generated one-byte string table (tools/gen_bytes.py)
+  font.hydro         8x8 font API        font_data.hydro  generated font table (tools/gen_font.py)
+  image.hydro        Image type, pixel helpers, hashing
+  zlib.hydro         CRC-32, Adler-32, stored deflate, full inflate
+  png.hydro          PNG encoder/decoder
+  bmp.hydro          BMP encoder/decoder
+  wav.hydro          WAV PCM16 decoder
+  canvas.hydro       Canvas, GfxCmd, rasterizer, PPM encoder
+  input.hydro        keys, events, InputState, script parser
+  headless.hydro     checkpoints, capture helpers, hex formatting
+  assets.hydro       file load/save helpers, format sniffing
+  audio.hydro        pure-H audio: clips, voices, mixer, soft sink, hashes
+  cptr.hydro         shared libc heap/pointer externs for the FFI backends
+  x11.hydro          optional X11 window backend (Linux; FFI)
+  x11_ffi.linux.hydro   Xlib extern "C" declarations (platform-gated .linux.hydro)
   x11_min.h       minimal X11 prototypes for the FFI scanner
-  alsa.hy         optional ALSA PCM output backend (Linux; FFI)
-  alsa_ffi.linux.hy  ALSA extern "C" declarations (platform-gated .linux.hy)
+  alsa.hydro         optional ALSA PCM output backend (Linux; FFI)
+  alsa_ffi.linux.hydro  ALSA extern "C" declarations (platform-gated .linux.hydro)
   alsa_min.h      minimal ALSA prototypes for the FFI scanner
-  win32.hy        Windows window/present/input backend (User32 + GDI32)
-  winmm.hy        Windows waveOut audio backend (WinMM)
-  win32_ffi.windows.hy  Win32 extern "C" declarations (platform-gated .windows.hy)
+  win32.hydro        Windows window/present/input backend (User32 + GDI32)
+  winmm.hydro        Windows waveOut audio backend (WinMM)
+  win32_ffi.windows.hydro  Win32 extern "C" declarations (platform-gated .windows.hydro)
   win32_min.h     minimal Win32 prototypes for the FFI scanner
-  backend.hy      portable window/audio API (selects X11/ALSA or Win32/WinMM)
+  backend.hydro      portable window/audio API (selects X11/ALSA or Win32/WinMM)
   tools/          gen_font.py, gen_bytes.py (regenerate data tables)
 
 examples/games/
-  game_common.hy  shared CLI/script/checkpoint helpers + GameAudio/SFX bank
-  snake.hy  tetris.hy  pong.hy   (optional --audio / --audio-device hooks)
+  game_common.hydro  shared CLI/script/checkpoint helpers + GameAudio/SFX bank
+  snake.hydro  tetris.hydro  pong.hydro   (optional --audio / --audio-device hooks)
 
-tests/run/game_*.hy (+ .out)     auto-run by tests/run_tests.py (pure, no FFI flags)
+tests/run/game_*.hydro (+ .out)     auto-run by tests/run_tests.py (pure, no FFI flags)
 tests/games/
   run_game_tests.py              heavier runner (assets, codecs, examples, PNG/X11/audio)
   make_assets.py                 deterministic asset + corrupt-fixture generator
   assets/                        committed fixtures (PNG/BMP/WAV/corrupt)
   scripts/                       committed input scripts for the example goldens
   golden/                        expected outputs for asset/example/audio self-tests
-  game_assets.hy  x11_selftest.hy  audio_selftest.hy  alsa_selftest.hy
+  game_assets.hydro  x11_selftest.hydro  audio_selftest.hydro  alsa_selftest.hydro
 ```
 
 Import notes:
@@ -955,12 +955,12 @@ Import notes:
   `AudioVoice`, `AudioMixer`, `AudioRender`, `AudioSoftSink`, `AlsaOut`,
   `GfxWindow`, `GfxAudioOut`, `Win32Window`, `WinAudioOut`, `GameAudio`);
   avoid reusing those names in games.
-* `tests/run/game_*.hy` import `../../stdlib/gfx/gfx.hy` (which includes
-  `audio.hy`), so they need no FFI flags.
-* `examples/games/*.hy` import `../../stdlib/gfx/gfx.hy`, the portable
-  `backend.hy` and `game_common.hy` (which also imports `backend.hy`).
-  `backend.hy` imports `x11.hy`, `alsa.hy`, `win32.hy` and `winmm.hy`; the
-  `.linux.hy` / `.windows.hy` FFI modules are platform-gated by the compiler
+* `tests/run/game_*.hydro` import `../../stdlib/gfx/gfx.hydro` (which includes
+  `audio.hydro`), so they need no FFI flags.
+* `examples/games/*.hydro` import `../../stdlib/gfx/gfx.hydro`, the portable
+  `backend.hydro` and `game_common.hydro` (which also imports `backend.hydro`).
+  `backend.hydro` imports `x11.hydro`, `alsa.hydro`, `win32.hydro` and `winmm.hydro`; the
+  `.linux.hydro` / `.windows.hydro` FFI modules are platform-gated by the compiler
   (§14.2), so the same sources build for both targets:
   * Linux / ARM64 native: `--include stdlib/gfx/x11_min.h --include
     stdlib/gfx/alsa_min.h --link X11 --link asound` (unchanged);
@@ -974,23 +974,23 @@ Import notes:
 
 ```sh
 make -j4
-python3 tests/run_tests.py                 # includes tests/run/game_*.hy goldens
+python3 tests/run_tests.py                 # includes tests/run/game_*.hydro goldens
 python3 tests/games/run_game_tests.py      # assets, codecs, examples, PNG/X11/audio cross-checks
 ./build/hydrogen fmt --check --quiet
 ```
 
 `tests/games/run_game_tests.py` (about 10 s) checks: committed assets match the
-generator; `game_assets.hy` golden (PNG color types/filters/compression styles,
+generator; `game_assets.hydro` golden (PNG color types/filters/compression styles,
 BMP 8/24/32 + top-down, WAV mono/stereo + corrupt inputs, all error messages);
 the three games' default and scripted headless runs against goldens; every
 saved checkpoint PNG is decoded by an independent pure-Python PNG decoder and
 its recomputed FNV hash must equal the hash printed by H; determinism;
 argument error handling; X11 compile-only builds of all examples, the compiled
-binary running headless, `x11_selftest.hy` (pointer helpers and synthetic
+binary running headless, `x11_selftest.hydro` (pointer helpers and synthetic
 XEvent decoding), and the clean `--interactive` failure without `DISPLAY`;
-audio: `audio_selftest.hy` golden + mixer property checks (determinism,
+audio: `audio_selftest.hydro` golden + mixer property checks (determinism,
 volume/pan/clip, loop/fade/rate, WAV clip → mixer, soft sink),
-`alsa_selftest.hy` compile + `null`-device roundtrip and error paths,
+`alsa_selftest.hydro` compile + `null`-device roundtrip and error paths,
 headless `--audio --audio-device null` determinism for all three examples
 (frame lines unchanged), and audio CLI/device error paths.  38 checks total
 (10 audio); audio/ALSA checks are skipped with `HGFX_SKIP_ALSA=1` or when
@@ -1014,7 +1014,7 @@ frame 4 keydown right
 frame 8 keyup right
 frame 20 keydown R
 EOF
-./build/hydrogen run examples/games/snake.hy \
+./build/hydrogen run examples/games/snake.hydro \
     --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h \
     --link X11 --link asound -- \
     --headless --frames 120 --seed 27 --script /tmp/demo.input --out /tmp/frames
@@ -1028,8 +1028,8 @@ A minimal deterministic + interactive game loop (the pattern used by the
 examples):
 
 ```hydrogen
-import "../../stdlib/gfx/gfx.hy"
-import "../../stdlib/gfx/x11.hy"
+import "../../stdlib/gfx/gfx.hydro"
+import "../../stdlib/gfx/x11.hydro"
 
 struct Dot { x: Int, y: Int, score: Int }
 
@@ -1087,13 +1087,13 @@ errors and exit 1.)
 ## 11. Performance notes
 
 Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
-1.0.0 native backend, bump allocator (memory is never freed):
+1.1.0 native backend, bump allocator (memory is never freed):
 
 * **Memory model.** Every array allocation stays allocated for the process
   lifetime. Per-frame allocations in an interactive loop therefore accumulate.
   The example games allocate only small state structs and command lists per
   frame (a few KB/s); they do not allocate framebuffers in interactive mode.
-* **`Canvas` value ops** (`canvas.hy`) cost two full framebuffer allocations
+* **`Canvas` value ops** (`canvas.hydro`) cost two full framebuffer allocations
   (a slice of the old buffer + the final slice) per call. On a 320x240 canvas
   (614 KB of pixels) a `fill_rect` is ~1.6 ms and allocates ~1.2 MB; a
   20-op frame built with value ops is ~32 ms and leaks ~24 MB. That is fine
@@ -1128,7 +1128,7 @@ Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
   XFillRectangle requests and are cheap; image blits fall back to one
   XFillRectangle per source pixel (see limitations), so avoid large blits in
   X11 mode until the XImage path is enabled.
-* **Audio mixing** (`audio.hy`) is Q15 integer math, linear in
+* **Audio mixing** (`audio.hydro`) is Q15 integer math, linear in
   `frames * active_voices`; a 30 fps game pumps 1470 stereo frames per frame
   (2940 samples).  `mixer.render(clips, frames)` borrows `clips` (a read-only
   argument is not cloned), fills a preallocated sample array, wraps it in
@@ -1202,9 +1202,9 @@ Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
 ## 13. Troubleshooting
 
 * **`extern function ... requires at least one header`** — pass
-  `--include stdlib/gfx/x11_min.h` (programs importing `x11.hy`) and/or
-  `--include stdlib/gfx/alsa_min.h` (programs importing `alsa.hy`, including
-  the examples via `game_common.hy`); add `--link X11` / `--link asound`.
+  `--include stdlib/gfx/x11_min.h` (programs importing `x11.hydro`) and/or
+  `--include stdlib/gfx/alsa_min.h` (programs importing `alsa.hydro`, including
+  the examples via `game_common.hydro`); add `--link X11` / `--link asound`.
 * **`alsa: cannot open PCM device 'default': ...`** — no usable sound device
   (or the process cannot access `/dev/snd`).  Without `--audio` the examples
   stay silent and work; with `--audio` they print the ALSA error and exit 1.
@@ -1244,13 +1244,13 @@ Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
 
 ---
 
-## 14. Windows backend (`win32.hy`, `winmm.hy`, `win32_min.h`, `backend.hy`)
+## 14. Windows backend (`win32.hydro`, `winmm.hydro`, `win32_min.h`, `backend.hydro`)
 
 The Windows backend is pure H on top of the same `extern "C"` FFI introduced
 by W4 (see [WINDOWS_BACKEND.md](WINDOWS_BACKEND.md) §13–§14):
 
-* `win32_ffi.windows.hy` — Win32 `extern "C"` declarations (platform-gated by
-  its `.windows.hy` suffix, see §14.2) bound at startup by the W4 Windows FFI
+* `win32_ffi.windows.hydro` — Win32 `extern "C"` declarations (platform-gated by
+  its `.windows.hydro` suffix, see §14.2) bound at startup by the W4 Windows FFI
   runtime to `kernel32.dll`, `user32.dll`, `gdi32.dll` and `winmm.dll`.
 * `win32_min.h` — minimal Win32 prototypes read by the FFI scanner
   (`RegisterClassExW`, `CreateWindowExW`, `ShowWindow`, `PeekMessageW`,
@@ -1258,14 +1258,14 @@ by W4 (see [WINDOWS_BACKEND.md](WINDOWS_BACKEND.md) §13–§14):
   `CreateDIBSection`, `SelectObject`, `BitBlt`, `CreateCompatibleDC`, `GetDC`,
   `ReleaseDC`, `DeleteObject`, `waveOutOpen/PrepareHeader/Write/UnprepareHeader/Reset/Close`,
   ...).
-* `win32.hy` — window, presentation and input (`win32_open`, `win32_close`,
+* `win32.hydro` — window, presentation and input (`win32_open`, `win32_close`,
   `win32_poll_events`, `win32_present`, `win32_present_canvas`,
   `win32_set_title`, `win32_pump_messages`, `win32_request_close`,
   `win32_available`, key/UTF-16 helpers).
-* `winmm.hy` — `waveOut` audio (`winmm_open`, `winmm_write`, `winmm_drain`,
+* `winmm.hydro` — `waveOut` audio (`winmm_open`, `winmm_write`, `winmm_drain`,
   `winmm_close`, `winmm_num_devs`); `"null"` is a built-in silent sink that
   opens no device.
-* `backend.hy` — portable window/audio API used by the example games:
+* `backend.hydro` — portable window/audio API used by the example games:
   `gfx_window_open/poll/present/close/set_title` and
   `gfx_audio_open/write/drain/close`; `gfx_backend_is_windows()` reports the
   selected backend.
@@ -1277,7 +1277,7 @@ not supported; copy the PE to Windows or use `tests/tools/remote_run.py`):
 
 ```sh
 # Build one of the example games (headless and interactive in the same EXE)
-./build/hydrogen build examples/games/snake.hy --target=x86_64-windows \
+./build/hydrogen build examples/games/snake.hydro --target=x86_64-windows \
     -o snake.exe --include stdlib/gfx/win32_min.h \
     --link kernel32 --link user32 --link gdi32 --link winmm
 
@@ -1293,10 +1293,10 @@ set (plus the four W4 dynamic-loader imports for every FFI build); user32 /
 gdi32 / winmm are resolved dynamically by `h_rt_ffi_init` from the `--link`
 DLL list, and the FFI slots live in `.data`.  Non-gfx programs keep the
 byte-identical W0–W4 PE output (the gfx runtime thunk and its imports are
-emitted only when the program declares externs from a `.windows.hy` module).
+emitted only when the program declares externs from a `.windows.hydro` module).
 
 The backend functions can also be called directly from pure H (see
-`tests/windows/gfx/win32_selftest.hy`):
+`tests/windows/gfx/win32_selftest.hydro`):
 
 | Function | Description |
 |---|---|
@@ -1319,22 +1319,22 @@ same source builds and runs on both platforms.
 ### 14.2 Platform selection and the WndProc thunk
 
 * **Platform-gated FFI modules.**  A source file whose basename ends in
-  `.linux.hy` is compiled for Linux targets only; `.windows.hy` only for
+  `.linux.hydro` is compiled for Linux targets only; `.windows.hydro` only for
   x86_64-windows.  On the other target the compiler rewrites its `extern "C"`
   declarations into ordinary zero-returning H functions before Sema (see
   `gatePlatformExterns()` in `src/main.cpp`).  Consequences:
-  * `x11_ffi.linux.hy` / `alsa_ffi.linux.hy` are zero stubs on Windows:
+  * `x11_ffi.linux.hydro` / `alsa_ffi.linux.hydro` are zero stubs on Windows:
     `x11_open()` returns `Err("x11: cannot open display ...")` cleanly, and no
     `X11.dll`/`asound.dll` is needed;
-  * `win32_ffi.windows.hy` is zero stubs on Linux/ARM64 native: the Win32
+  * `win32_ffi.windows.hydro` is zero stubs on Linux/ARM64 native: the Win32
     modules compile there but are never selected (`win32_available()` is
     false), and no Win32 headers/DLLs are read on Linux;
-  * `.hy` files without those suffixes are unaffected.
+  * `.hydro` files without those suffixes are unaffected.
 * **`WndProc` callback.**  H's C FFI has no callback support, so the Win64
   window procedure is emitted natively by `x64_codegen` for Windows gfx builds
   (`emitWinGfxRuntime()`, label `h_win_wndproc`).  Pure H obtains its address
   with the reserved runtime symbol `h_win_wndproc_addr()` (declared in
-  `win32_ffi.windows.hy`; not a DLL export, never in the FFI import table) and
+  `win32_ffi.windows.hydro`; not a DLL export, never in the FFI import table) and
   stores it in `WNDCLASSEXW.lpfnWndProc`.  The thunk:
   * `WM_CLOSE (0x10)` → `DestroyWindow(hwnd)` (which synchronously sends
     `WM_DESTROY`) → return 0;
@@ -1352,7 +1352,7 @@ same source builds and runs on both platforms.
   aligned read-modify-write byte helpers.  Atomics, sync primitives, array
   patterns, `Set<T>` and no_std-style hooks stay rejected on Windows.
 * **Headless never touches the OS.**  `--headless` (the default) renders with
-  the pure-H `gfx.hy` rasterizer and never calls `gfx_window_*` /
+  the pure-H `gfx.hydro` rasterizer and never calls `gfx_window_*` /
   `win32_*` / `winmm_*`; it creates no window and opens no audio device, so it
   works over SSH in Session 0 and produces byte-identical output to Linux.
 
@@ -1368,7 +1368,7 @@ same source builds and runs on both platforms.
 * **Input** is polled once per frame (`GetAsyncKeyState`):
   * keys: arrows, Esc, Enter, Tab, Backspace, Space, Shift/Ctrl/Alt,
     Home/End/PgUp/PgDn, `0`–`9`, `A`–`Z` → the same logical key codes as
-    `input.hy` (`win32_key_from_vk`); edge-triggered `KeyDown`/`KeyUp` events
+    `input.hydro` (`win32_key_from_vk`); edge-triggered `KeyDown`/`KeyUp` events
     from the saved previous state;
   * mouse: `GetCursorPos` + `ScreenToClient` → `MouseMove(x, y)` on change;
     left/middle/right buttons → `MouseDown/MouseUp(1/2/3)`;
@@ -1412,8 +1412,8 @@ Automated (Linux/ARM64 host unless noted):
   `snake_script`, `tetris_script`, `pong_script`) and the three audio-null
   summaries match `tests/games/golden/*.out` byte-for-byte on real Windows.
 * `python3 tests/windows/run_windows_tests.py` — local **765 passed, 0 failed**
-  (2 new gfx fixtures: `tests/windows/gfx/win32_selftest.hy` with a golden and
-  `hardware_probe.hy` built/probed; each adds PE structure, FFI-data and
+  (2 new gfx fixtures: `tests/windows/gfx/win32_selftest.hydro` with a golden and
+  `hardware_probe.hydro` built/probed; each adds PE structure, FFI-data and
   gfx-data checks).  With `--host win --remote-dir F:/H/hydrogen-remote`:
   **768 passed, 0 failed** (44 golden fixtures + 196 KiB large output + the
   `windows/gfx-hardware-probe` check).
@@ -1427,12 +1427,12 @@ Automated (Linux/ARM64 host unless noted):
   `systems_ptr_generics`, `systems_ptr_repr_edges`, `systems_repr_dyn`,
   `systems_volatile`, `systems_layout_queries`; their Linux goldens match
   byte-for-byte).
-* `tests/windows/gfx/win32_selftest.hy` on real Windows: raw-memory helpers,
+* `tests/windows/gfx/win32_selftest.hydro` on real Windows: raw-memory helpers,
   UTF-16 conversion, VK→key mapping, real `RegisterClassExW`/`CreateWindowExW`
   (64×48), DIB pixel copy check, message pump, `WM_CLOSE` → `WM_QUIT` via the
   WndProc thunk, clean `x11_open` error from the platform-gated stubs — golden
   `tests/windows/gfx/win32_selftest.out` (`window: ok kind=1 size=64x48`).
-* `tests/windows/gfx/hardware_probe.hy` on real Windows (Session 0, hidden
+* `tests/windows/gfx/hardware_probe.hydro` on real Windows (Session 0, hidden
   window station; recorded output):
   `window: ok`, `window: presented poll_events=0 client=160x100`,
   `waveout: num_devs=1`, `audio_default: open kind=1 rate=44100`,
@@ -1510,7 +1510,7 @@ and recorded here (do not claim it passed until recorded):
 * **FFI/DLL** — like W4: no compile-time DLL/symbol validation; missing DLLs
   or symbols panic at startup with `panic: FFI: ...` (exit 101); the gfx
   backend links `kernel32.dll`, `user32.dll`, `gdi32.dll`, `winmm.dll` and the
-  implicit `ucrtbase.dll` dynamically.  `cptr.hy`'s `malloc/free/memset/
+  implicit `ucrtbase.dll` dynamically.  `cptr.hydro`'s `malloc/free/memset/
   memcpy/memmove` resolve in `ucrtbase.dll`.  Only Windows 11 (`win`) was
   tested; no Wine, no ARM64 Windows.
 * **Pure-H backend helpers** — raw memory access assumes little-endian x86-64,

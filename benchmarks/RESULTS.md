@@ -2,23 +2,23 @@
 
 Median wall-clock time in milliseconds over 3 fresh-process runs; outputs verified identical across languages. Ratio columns X/H are X-time/H-time; > 1 means Hydrogen is faster.
 
-Hydrogen version/backend: `Hydrogen (H) 1.0.0` (native (only backend)).
+Hydrogen version/backend: `Hydrogen (H) 1.1.0` (native (only backend)).
 
 | benchmark | H (ms) | C++ (ms) | Go (ms) | Java (ms) | Python (ms) | Node.js (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| fib | 51.64 | 29.74 | 56.60 | 81.50 | 2100.12 | 209.77 |
-| loop_sum | 0.20 | 0.97 | 35.86 | 71.20 | 7548.99 | 467.59 |
-| sieve | 78.48 | 68.26 | 161.83 | 213.75 | 222.43 | 211.13 |
-| sort | 106.04 | 183.06 | 246.76 | 341.79 | 2985.15 | 2587.94 |
+| fib | 51.64 | 29.89 | 56.61 | 81.10 | 2098.41 | 208.44 |
+| loop_sum | 0.17 | 0.99 | 35.78 | 71.44 | 7355.52 | 464.57 |
+| sieve | 78.36 | 68.21 | 159.26 | 210.09 | 218.81 | 206.05 |
+| sort | 101.02 | 182.56 | 246.49 | 339.19 | 2916.02 | 2541.27 |
 
 ## Speed ratios (X/H; > 1 means Hydrogen is faster)
 
 | benchmark | C++/H | Go/H | Java/H | Python/H | Node.js/H |
 |---|---:|---:|---:|---:|---:|
-| fib | 0.58x | 1.10x | 1.58x | 40.67x | 4.06x |
-| loop_sum | 4.92x | 181.86x | 361.09x | 38284.35x | 2371.35x |
-| sieve | 0.87x | 2.06x | 2.72x | 2.83x | 2.69x |
-| sort | 1.73x | 2.33x | 3.22x | 28.15x | 24.41x |
+| fib | 0.58x | 1.10x | 1.57x | 40.63x | 4.04x |
+| loop_sum | 5.85x | 212.03x | 423.32x | 43586.18x | 2752.86x |
+| sieve | 0.87x | 2.03x | 2.68x | 2.79x | 2.63x |
+| sort | 1.81x | 2.44x | 3.36x | 28.87x | 25.16x |
 
 ## Hydrogen native backend build cost
 
@@ -27,14 +27,14 @@ directly: no C/C++ compiler, assembler, linker, libc or libm is involved for the
 
 | benchmark | compile (ms) | ELF (KB) |
 |---|---:|---:|
-| fib | 5.4 | 69.3 |
+| fib | 7.1 | 69.3 |
 | loop_sum | 3.7 | 69.3 |
 | sieve | 3.8 | 69.3 |
-| sort | 11.6 | 69.3 |
+| sort | 3.9 | 69.3 |
 
 ## Environment
 
-- Hydrogen (H) 1.0.0
+- Hydrogen (H) 1.1.0
 - g++ (Debian 14.2.0-19) 14.2.0
 - Go go version go1.27.5 linux/arm64
 - Java openjdk version "21.0.13.1" 2026-11-17 LTS

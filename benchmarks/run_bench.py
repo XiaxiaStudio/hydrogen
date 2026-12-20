@@ -86,7 +86,7 @@ def build_h(name):
     """Build with the native backend (default and only backend)."""
     binary = OUT_DIR / f"{name}_h"
     start = time.perf_counter()
-    p = run([str(HYDROGEN), "build", str(BENCH_DIR / f"{name}.hy"), "--release", "-o", str(binary)])
+    p = run([str(HYDROGEN), "build", str(BENCH_DIR / f"{name}.hydro"), "--release", "-o", str(binary)])
     elapsed = time.perf_counter() - start
     if p.returncode != 0:
         raise RuntimeError(f"H build failed for {name}:\n{p.stdout}\n{p.stderr}")
