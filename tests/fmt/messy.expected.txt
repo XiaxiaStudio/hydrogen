@@ -198,3 +198,26 @@ fn set_generics_demo() -> Int {
     let eq = s == Set { "b", "a" }
     if eq { s.len() + m.len() } else { 0 }
 }
+#[panic_handler]
+fn fmt_panic(msg: String) -> Never {
+    eprintln("fmt panic: {}", msg)
+    exit(5)
+}
+struct FmtPool { base: *mut Bool, used: AtomicUsize }
+impl Allocator for FmtPool {
+    fn alloc(self, size: Int) -> *mut Bool { unsafe { raw_alloc(size) } }
+    fn dealloc(self, ptr: *mut Bool, size: Int) { unsafe { raw_free(ptr, size) } }
+}
+#[global_allocator]
+fn fmt_make_pool() -> FmtPool {
+    FmtPool { base: 0 as *mut Bool, used: AtomicUsize::new(0) }
+}
+fn hooks_demo(size: Int) -> Int {
+    unsafe {
+        let p = raw_alloc(size)
+        *(p as *mut Int) = 7
+        let v = *(p as *mut Int)
+        raw_free(p, size)
+        v
+    }
+}

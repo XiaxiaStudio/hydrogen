@@ -80,6 +80,23 @@ void emitWordCopy(Asm& a, int srcReg, int dstReg, int lenReg) {
     a.bind(done);
 }
 
+// Zero len bytes at base (len must be a multiple of 8; base need not be
+// aligned). Clobbers only ptrTmp/endTmp, which must be distinct from baseReg
+// and lenReg and from each other.
+void emitZeroBytes(Asm& a, int baseReg, int lenReg, int ptrTmp, int endTmp) {
+    std::string loop = a.newLabel("zb_loop");
+    std::string done = a.newLabel("zb_done");
+    a.mov(ptrTmp, baseReg);
+    a.add(endTmp, baseReg, lenReg);
+    a.bind(loop);
+    a.cmp(ptrTmp, endTmp);
+    a.bcond(CS, done);  // unsigned ptr >= end
+    a.str(XZR, ptrTmp, 0);
+    a.addi(ptrTmp, ptrTmp, 8);
+    a.b(loop);
+    a.bind(done);
+}
+
 // Bit-packed Array<Bool> limit: 2^48 elements. Keeps (cap + 63), the word
 // count, *8 payload bytes, and +16 header far below 2^64 so no allocation
 // size computation can wrap. Requests above the limit panic "out of memory".
@@ -135,7 +152,7 @@ void emitBarrStoreBit(Asm& a, int arrReg, int idxReg, int valReg, int t0, int t1
 
 }  // namespace
 
-NativeRuntime emitNativeRuntime(Asm& a) {
+NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
     // Hard bounds for allocation arithmetic: every ordinary Array element is
     // an 8-byte slot, so cap * 8 + 16 stays below 2^32 with this cap.  Larger
     // requests (including negative/huge values interpreted unsigned) panic
@@ -143,6 +160,9 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     // start.  h_rt_alloc additionally rejects single allocations over 4 GiB.
     constexpr uint64_t kMaxArrCap = 1ULL << 28;          // 268,435,456 elements
     constexpr uint64_t kMaxAllocBytes = 4ULL << 30;      // 4 GiB per allocation
+    // raw_alloc rejects sizes above 1 TiB (and size <= 0) by returning null,
+    // so the page-rounding arithmetic can never overflow.
+    constexpr uint64_t kMaxRawAllocBytes = 1ULL << 40;
     NativeRuntime rt;
     rt.emptyStr = a.addString("");
     rt.trueStr = a.addString("true");
@@ -164,6 +184,15 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     // Global allocator spinlock shared with the thread runtime (h_rt_alloc and
     // the thread module's channel/spawn paths both allocate concurrently).
     a.addGlobal(H_RT_ALLOC_LOCK, 0);
+    if (hooks.customAllocator) {
+        // Global allocator hooks (SPEC §14.7): h_alloc_self holds the
+        // allocator value returned by the #[global_allocator] factory (passed
+        // as `self` to alloc/dealloc); h_alloc_ready is set to 1 right after
+        // the factory returns. Before that, h_rt_alloc/h_rt_realloc use the
+        // bootstrap bump allocator so the factory itself can allocate.
+        a.addGlobal("h_alloc_self", 0);
+        a.addGlobal("h_alloc_ready", 0);
+    }
 
     auto strPtr = [&](int reg, const std::string& headerLabel) {
         a.movAbs(reg, headerLabel);
@@ -215,51 +244,65 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     // clone(CLONE_SETTLS) and emitNativeStart clears it for the main thread.
     // The worker path takes no locks and uses no heap, and this routine only
     // touches caller-saved registers (X0-X17) so X19-X30 and SP are preserved.
+    // With a `#[panic_handler]` (SPEC §14.7) every panic - main thread or
+    // worker thread, explicit, assert, bounds/div/OOM/atomic/sync - calls the
+    // user handler with the message String in x0 instead; the default path
+    // below is then not emitted at all.
     {
         a.bind("h_rt_panic");
-        std::string worker = a.newLabel("panic_worker");
-        std::string workerHalt = a.newLabel("panic_worker_halt");
-        a.mrsTpidrEl0(X16);
-        a.cbnz(X16, worker);
-        // ---- main-thread panic: stderr + exit_group(101) ------------------
-        saveRegs(a, {X19});
-        a.mov(X19, X0);
-        a.movz(X0, 2);
-        strPtr(X1, panicPrefix);
-        a.movz(X2, 7);
-        a.bl("h_rt_write");
-        a.ldur(X2, X19, -8);
-        a.mov(X1, X19);
-        a.movz(X0, 2);
-        a.bl("h_rt_write");
-        a.movz(X0, 2);
-        strPtr(X1, panicNl);
-        a.movz(X2, 1);
-        a.bl("h_rt_write");
-        a.movz(X0, 101);
-        a.bl("h_rt_exit");
-        restoreRegs(a, {X19});
-        a.ret();
-        // ---- worker-thread panic: X16 = ThreadState*, no locks/heap ------
-        a.bind(worker);
-        a.str(X0, X16, H_TS_ERROR);  // error = H string data pointer
-        a.dmbIsh();                  // publish error before done
-        a.movz(X1, 1);
-        a.addi(X17, X16, H_TS_DONE);
-        a.stlr(X1, X17);             // done = 1, release (futex word)
-        a.addi(X0, X16, H_TS_DONE);
-        a.movz(X1, 1);  // FUTEX_WAKE
-        a.movImm(X2, 0x7FFFFFFFULL);
-        a.movz(X3, 0);
-        a.movz(X4, 0);
-        a.movz(X5, 0);
-        a.movz(X8, 98);  // futex
-        a.svc(0);
-        a.movz(X0, 0);
-        a.movz(X8, 93);  // exit_thread: only the calling thread ends
-        a.svc(0);
-        a.bind(workerHalt);
-        a.b(workerHalt);
+        if (!hooks.panicHandler.empty()) {
+            // User handler: x0 is the message String (data pointer with the
+            // length at [x0-8], the normal H String representation). It must
+            // not return (typed fn(String) -> Never); BRK is a defensive trap
+            // in case generated code ever falls through.
+            a.bl(hooks.panicHandler);
+            a.brk(1);
+            a.ret();
+        } else {
+            std::string worker = a.newLabel("panic_worker");
+            std::string workerHalt = a.newLabel("panic_worker_halt");
+            a.mrsTpidrEl0(X16);
+            a.cbnz(X16, worker);
+            // ---- main-thread panic: stderr + exit_group(101) --------------
+            saveRegs(a, {X19});
+            a.mov(X19, X0);
+            a.movz(X0, 2);
+            strPtr(X1, panicPrefix);
+            a.movz(X2, 7);
+            a.bl("h_rt_write");
+            a.ldur(X2, X19, -8);
+            a.mov(X1, X19);
+            a.movz(X0, 2);
+            a.bl("h_rt_write");
+            a.movz(X0, 2);
+            strPtr(X1, panicNl);
+            a.movz(X2, 1);
+            a.bl("h_rt_write");
+            a.movz(X0, 101);
+            a.bl("h_rt_exit");
+            restoreRegs(a, {X19});
+            a.ret();
+            // ---- worker-thread panic: X16 = ThreadState*, no locks/heap ---
+            a.bind(worker);
+            a.str(X0, X16, H_TS_ERROR);  // error = H string data pointer
+            a.dmbIsh();                  // publish error before done
+            a.movz(X1, 1);
+            a.addi(X17, X16, H_TS_DONE);
+            a.stlr(X1, X17);             // done = 1, release (futex word)
+            a.addi(X0, X16, H_TS_DONE);
+            a.movz(X1, 1);  // FUTEX_WAKE
+            a.movImm(X2, 0x7FFFFFFFULL);
+            a.movz(X3, 0);
+            a.movz(X4, 0);
+            a.movz(X5, 0);
+            a.movz(X8, 98);  // futex
+            a.svc(0);
+            a.movz(X0, 0);
+            a.movz(X8, 93);  // exit_thread: only the calling thread ends
+            a.svc(0);
+            a.bind(workerHalt);
+            a.b(workerHalt);
+        }
     }
 
     // h_rt_print_int(x0 = int64)
@@ -578,6 +621,13 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     // so concurrent allocations from several threads never hand out the same
     // block. Only caller-saved registers are used (no saveRegs needed); the
     // OOM path releases the lock BEFORE panicking.
+    // With a custom global allocator (SPEC §14.7), h_rt_alloc instead calls
+    // the user `Allocator::alloc(self, total)` hook with the 16-byte-rounded
+    // total (size + 16-byte header), zeroes the returned block so existing
+    // callers keep the bump allocator's zeroed-memory invariant, writes the
+    // header (tag = 1 custom, total) and returns chunk+16. A null return from
+    // the hook panics "out of memory". Before the #[global_allocator] factory
+    // returns (h_alloc_ready == 0), the bootstrap bump path below is used.
     {
         a.bind("h_rt_alloc");
         {
@@ -589,6 +639,41 @@ NativeRuntime emitNativeRuntime(Asm& a) {
             a.addi(X0, X0, 8);
             a.b("h_rt_panic");
             a.bind(sizeOk);
+        }
+        if (hooks.customAllocator) {
+            std::string bootstrap = a.newLabel("alloc_bootstrap");
+            a.movAbs(X9, "h_alloc_ready");
+            a.ldr(X9, X9, 0);
+            a.cbz(X9, bootstrap);
+            // ---- custom allocator path -----------------------------------
+            saveRegs(a, {X19, X20});
+            a.addi(X20, X0, 31);
+            a.movz(X9, 4);
+            a.lsrv(X20, X20, X9);
+            a.lslv(X20, X20, X9);  // total = (size + 16 + 15) & ~15
+            a.movAbs(X9, "h_alloc_self");
+            a.ldr(X0, X9, 0);      // self
+            a.mov(X1, X20);        // size passed to the hook (rounded total)
+            a.bl(hooks.allocatorAlloc);
+            std::string customOom = a.newLabel("alloc_custom_oom");
+            a.cbz(X0, customOom);
+            a.mov(X19, X0);        // chunk
+            // Zero the whole block: the runtime's pre-existing call sites rely
+            // on bump allocations being zero-initialized (fresh mmap pages).
+            emitZeroBytes(a, X19, X20, X9, X10);
+            a.movz(X9, 1);
+            a.str(X9, X19, 0);     // tag = 1 (custom-allocated block)
+            a.addi(X9, X19, 8);
+            a.str(X20, X9, 0);     // total
+            a.addi(X0, X19, 16);
+            restoreRegs(a, {X19, X20});
+            a.ret();
+            a.bind(customOom);
+            restoreRegs(a, {X19, X20});
+            a.movAbs(X0, rt.msgOom);
+            a.addi(X0, X0, 8);
+            a.b("h_rt_panic");
+            a.bind(bootstrap);
         }
         a.addi(X1, X0, 31);
         a.movz(X2, 4);
@@ -665,10 +750,75 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     }
 
     // h_rt_realloc(x0 = old ptr, x1 = newsize) -> x0
+    // Default bump path: allocate a new block (the old one is never freed)
+    // and copy min(old,new) payload bytes. With a custom global allocator
+    // (SPEC §14.7), blocks allocated by the hook (header tag 1) are resized as
+    // alloc-new + copy + dealloc-old: h_rt_alloc calls the user alloc hook,
+    // the payload is copied and the old block is released through the user
+    // dealloc hook with the exact size previously passed to alloc. Blocks
+    // from the bootstrap bump allocator (tag 0, e.g. one captured by the
+    // allocator factory before h_alloc_ready) take the default copy path and
+    // are never handed to the user dealloc hook.
     {
         a.bind("h_rt_realloc");
         std::string noOld = a.newLabel("re_noold");
         a.cbz(X0, noOld);
+        std::string bumpBody = a.newLabel("re_bump");
+        if (hooks.customAllocator) {
+            a.movAbs(X9, "h_alloc_ready");
+            a.ldr(X9, X9, 0);
+            a.cbz(X9, bumpBody);
+            a.ldur(X9, X0, -16);   // tag
+            a.cbz(X9, bumpBody);   // bootstrap block: copy only, no dealloc
+            // Validate the new size before touching the old block.
+            {
+                std::string sizeOk = a.newLabel("re_custom_sizeok");
+                a.movImm(X9, kMaxAllocBytes);
+                a.cmp(X1, X9);
+                a.bcond(LS, sizeOk);
+                a.movAbs(X0, rt.msgOom);
+                a.addi(X0, X0, 8);
+                a.b("h_rt_panic");
+                a.bind(sizeOk);
+            }
+            saveRegs(a, {X19, X20, X21, X22, X23, X24, X25});
+            a.mov(X19, X0);        // old payload ptr (chunk + 16)
+            a.addi(X20, X1, 31);
+            a.movz(X9, 4);
+            a.lsrv(X20, X20, X9);
+            a.lslv(X20, X20, X9);  // new_total
+            a.ldur(X21, X19, -8);  // old_total
+            // New block via h_rt_alloc (validates, rounds, zeroes, writes the
+            // tag/total header, calls the user alloc hook).
+            a.mov(X0, X1);
+            a.bl("h_rt_alloc");
+            std::string customOom = a.newLabel("re_custom_oom");
+            a.cbz(X0, customOom);
+            a.mov(X22, X0);        // new payload ptr
+            // Payload copy length = min(old_total, new_total) - 16.
+            a.cmp(X20, X21);
+            a.csel(X23, X20, X21, LS);
+            a.subi(X23, X23, 16);
+            a.mov(X24, X22);       // dst payload
+            a.mov(X25, X19);       // src payload
+            emitWordCopy(a, X25, X24, X23);
+            // Release the old block through the user dealloc hook. The hook
+            // pointer is the payload pointer minus the 16-byte runtime header.
+            a.movAbs(X9, "h_alloc_self");
+            a.ldr(X0, X9, 0);
+            a.subi(X1, X19, 16);
+            a.mov(X2, X21);
+            a.bl(hooks.allocatorDealloc);
+            a.mov(X0, X22);
+            restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25});
+            a.ret();
+            a.bind(customOom);
+            restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25});
+            a.movAbs(X0, rt.msgOom);
+            a.addi(X0, X0, 8);
+            a.b("h_rt_panic");
+        }
+        a.bind(bumpBody);
         saveRegs(a, {X19, X20, X21});
         a.mov(X19, X0);
         a.ldur(X21, X19, -8);  // old total
@@ -686,6 +836,70 @@ NativeRuntime emitNativeRuntime(Asm& a) {
         a.bind(noOld);
         a.mov(X0, X1);
         a.b("h_rt_alloc");
+    }
+
+    // h_rt_raw_alloc(x0 = size) -> x0 = 16-byte-aligned, zero-initialized
+    // block or 0 on failure. Direct mmap (page-rounded, 16-byte hidden header
+    // like h_rt_alloc) and never touches the H heap or the global allocator,
+    // so allocator hooks can call it without recursing. size <= 0 or
+    // size > 1 TiB returns null instead of panicking. Layout: [chunk+8] =
+    // total mmap length; returned pointer = chunk + 16.
+    {
+        a.bind("h_rt_raw_alloc");
+        std::string fail = a.newLabel("raw_alloc_fail");
+        a.cmpi(X0, 0);
+        a.bcond(LE, fail);
+        a.movImm(X9, kMaxRawAllocBytes);
+        a.cmp(X0, X9);
+        a.bcond(HI, fail);
+        saveRegs(a, {X19});
+        // total = (size + 16 + 4095) & ~4095 (4111 does not fit the 12-bit
+        // addi immediate, so materialize it in a register).
+        a.movImm(X9, 16 + 4095);
+        a.add(X19, X0, X9);
+        a.movImm(X9, ~4095ULL);
+        a.and_(X19, X19, X9);  // total = (size + 16 + 4095) & ~4095
+        a.movz(X0, 0);
+        a.mov(X1, X19);
+        a.movz(X2, 3);      // PROT_READ | PROT_WRITE
+        a.movz(X3, 0x22);   // MAP_PRIVATE | MAP_ANONYMOUS
+        a.movImm(X4, 0xFFFFFFFFFFFFFFFFULL);
+        a.movz(X5, 0);
+        a.movz(X8, 222);    // mmap
+        a.svc(0);
+        a.movImm(X9, 0xFFFFFFFFFFFFF000ULL);
+        a.cmp(X0, X9);
+        std::string ok = a.newLabel("raw_alloc_ok");
+        a.bcond(CC, ok);
+        restoreRegs(a, {X19});
+        a.movz(X0, 0);
+        a.ret();
+        a.bind(ok);
+        a.addi(X9, X0, 8);
+        a.str(X19, X9, 0);     // total mmap length
+        a.addi(X0, X0, 16);
+        restoreRegs(a, {X19});
+        a.ret();
+        a.bind(fail);
+        a.movz(X0, 0);
+        a.ret();
+    }
+
+    // h_rt_raw_free(x0 = ptr, x1 = size): release a block from h_rt_raw_alloc.
+    // Null is a no-op. The size argument must match the one passed to
+    // raw_alloc; the runtime reads the hidden header for the mapping length
+    // (munmap needs the exact length), so a mismatched size is not fatal.
+    {
+        a.bind("h_rt_raw_free");
+        std::string done = a.newLabel("raw_free_done");
+        a.cbz(X0, done);
+        a.ldur(X9, X0, -8);
+        a.subi(X0, X0, 16);
+        a.mov(X1, X9);
+        a.movz(X8, 215);  // munmap
+        a.svc(0);
+        a.bind(done);
+        a.ret();
     }
 
     // h_rt_i64_to_str(x0) -> string ptr
@@ -1496,7 +1710,7 @@ NativeRuntime emitNativeRuntime(Asm& a) {
     return rt;
 }
 
-void emitNativeStart(a64::Asm& a) {
+void emitNativeStart(a64::Asm& a, const NativeRuntimeHooks& hooks) {
     using namespace a64;
     a.bind("_start");
     // TPIDR_EL0 holds the current thread's ThreadState pointer (0 = main
@@ -1512,6 +1726,20 @@ void emitNativeStart(a64::Asm& a) {
     a.str(X0, X2, 0);
     a.movAbs(X2, "h_argv");
     a.str(X1, X2, 0);
+    if (!hooks.allocatorFactory.empty()) {
+        // Construct the #[global_allocator] value once, before h_main. Until
+        // h_alloc_ready is set, allocations made by the factory (the
+        // allocator struct itself, its Atomic* cells, any captured values)
+        // use the bootstrap bump allocator; every allocation after this point
+        // (including worker-thread and runtime allocations) goes through the
+        // user allocator hooks (SPEC §14.7).
+        a.bl(hooks.allocatorFactory);
+        a.movAbs(X9, "h_alloc_self");
+        a.str(X0, X9, 0);
+        a.movz(X9, 1);
+        a.movAbs(X10, "h_alloc_ready");
+        a.str(X9, X10, 0);
+    }
     a.bl("h_main");
     a.bl("h_rt_exit");
     a.brk(0);

@@ -1,0 +1,1 @@
+panic handler 'on_panic' must have signature 'fn(String) -> Never'

@@ -113,6 +113,7 @@ type := '(' [type (',' type)*] ')' '->' type
 | `Once` | 一次性初始化单元共享句柄（内建） |
 | `AtomicBool` / `AtomicU8` / `AtomicU16` / `AtomicU32` / `AtomicU64` / `AtomicUsize` | 原子共享句柄（内建；bump 分配的 8 字节对齐 8 字节单元，访问宽度 1/1/2/4/8/8 字节；`load`/`store`/`swap`/`compare_exchange`/`compare_exchange_weak`/`fetch_*`；复制句柄共享同一单元；见 §14.5） |
 | `Ordering` | 内存序标量类型（内建；只有 `Ordering::Relaxed`/`Ordering::Acquire`/`Ordering::Release`/`Ordering::AcqRel`/`Ordering::SeqCst` 五个常量，运行时为 `Int` 表示；见 §14.5） |
+| `Allocator` | 内建 trait（保留名）：全局分配器钩子接口 `alloc(self, size: Int) -> *mut Bool` / `dealloc(self, ptr: *mut Bool, size: Int)`；由 `#[global_allocator]` 工厂函数返回的类型实现；见 §14.7 |
 | `Iterator<T>` | 内建惰性迭代器值（堆状态机；`next()` 产出 `Option<T>`，见 §8.1） |
 | `IterPair<A, B>` | 内建泛型结构体 `{ first: A, second: B }`（`zip`/`Map.iter()` 的元素类型，见 §8.1） |
 | `Indexed<T>` | 内建泛型结构体 `{ index: Int, value: T }`（`enumerate` 的元素类型，见 §8.1） |
@@ -171,7 +172,7 @@ struct Empty {}
 ```
 
 - 字段必须有类型；不能重复。
-- 结构体声明前可写 `#[repr(C)]`、`#[repr(packed)]`、`#[repr(align(N))]`（可组合 `#[repr(C, align(16))]`）控制内存布局；默认布局保持不变；详见 §14.4。属性只支持结构体/枚举声明（枚举上的 `repr` 会报错）。
+- 结构体声明前可写 `#[repr(C)]`、`#[repr(packed)]`、`#[repr(align(N))]`（可组合 `#[repr(C, align(16))]`）控制内存布局；默认布局保持不变；详见 §14.4。`repr` 属性只支持结构体/枚举声明（枚举上的 `repr` 会报错）。顶层函数可携带系统钩子属性 `#[panic_handler]` / `#[global_allocator]`（见 §14.7）；其他属性/位置报错。
 - 结构体字面量必须给出全部字段（顺序任意）：
 
 ```hydrogen
@@ -1143,7 +1144,7 @@ fn main() {
 
 ## 14. 系统编程：`unsafe`、裸指针、volatile 与内存布局
 
-H 提供"安全默认、显式底层"的系统编程能力（1.0_PLAN §4.1 的 L0 切片；ARM64 与 x86-64 Linux 原生后端实现，Windows 目标明确不支持）。safe 代码的规则完全不变；所有原始内存访问都必须写在显式 `unsafe` 边界内。本节覆盖 `unsafe`/裸指针/volatile/内存布局（§14.1–§14.4）与原子类型/内存序/屏障（§14.5；**安全操作，不需要 `unsafe`**）；x64 的指令方案与差异见 docs/X64_BACKEND.md §23。
+H 提供"安全默认、显式底层"的系统编程能力（1.0_PLAN §4.1 的 L0 切片；ARM64 与 x86-64 Linux 原生后端实现，Windows 目标明确不支持）。safe 代码的规则完全不变；所有原始内存访问都必须写在显式 `unsafe` 边界内。本节覆盖 `unsafe`/裸指针/volatile/内存布局（§14.1–§14.4）与原子类型/内存序/屏障（§14.5；**安全操作，不需要 `unsafe`**）；§14.7 覆盖 `no_std` 风格系统钩子（`#[panic_handler]`、`#[global_allocator]` 自定义分配器与 `raw_alloc`/`raw_free`，**仅 ARM64**；x64 Linux 与 x64 Windows 整体拒绝）；x64 的指令方案与差异见 docs/X64_BACKEND.md §23。
 
 ### 14.1 `unsafe` 块与 `unsafe fn`
 
@@ -1170,6 +1171,7 @@ fn main() {
   - 裸指针算术 `p.add(n)`/`p.sub(n)`/`p.offset(n)`/`p.byte_add(n)`/`p.byte_sub(n)`；
   - 裸指针 `p.read()`/`p.write(v)`/`p.read_volatile()`/`p.write_volatile(v)`；
   - 调用 `unsafe fn` / unsafe 方法（`calling unsafe function 'f' is unsafe and requires an unsafe block or unsafe fn`）。
+  - 调用 raw 内存内建 `raw_alloc`/`raw_free`（`calling unsafe function 'raw_alloc' is unsafe and requires an unsafe block or unsafe fn`；见 §14.7）。
 - 安全代码中可以：声明/复制/传参/返回/存储裸指针，`addr_of`/`addr_of_mut` 取地址，整数↔指针/指针↔指针转换，`is_null()`，同类型指针的 `==`/`!=`。
 - 诊断消息（稳定前缀）：`dereferencing a raw pointer is unsafe and requires an unsafe block or unsafe fn`、`pointer arithmetic on a raw pointer is unsafe and requires an unsafe block or unsafe fn`、`volatile read through a raw pointer is unsafe and requires an unsafe block or unsafe fn`、`reading through a raw pointer is unsafe ...`、`writing through a raw pointer is unsafe ...`、`calling unsafe function 'f' is unsafe ...`、`calling unsafe method 'm' is unsafe ...`。
 - unsafe 上下文会传播进在 `unsafe` 块/`unsafe fn` 内定义的闭包（闭包体仍可做 unsafe 操作）；`unsafe` 是上下文关键字，`unsafe` 仍可作为标识符。
@@ -1382,9 +1384,115 @@ offset_of::<T>("field")     // 结构体 T 的字段 field 的字节偏移；字
 - 在 ARM64 与 x86-64 Linux 原生后端实现；x86-64 Windows 目标在生成代码前整体拒绝：`x64 backend: unsafe blocks/functions, raw pointers, volatile access, layout queries, and repr attributes are not supported by the x86_64-windows target yet`（不产生可执行文件）。x64 的 `--target=x86_64-linux` 已支持这些特性（见 docs/X64_BACKEND.md §23）；新增的数组模式/`Set<T>` 夹具在 x64 语料审计中计为 unsupported。
 - 不跟踪生命周期/别名/有效性；无运行时空指针/对齐/边界检查（§14.2 契约；`addr_of` 之后的 `read`/`write` 不做检查）。
 - 无 `Drop`/RAII、无引用借用检查、无 `&T`/`&mut T`；`unsafe` 上下文传播进闭包（不是逐闭包的独立检查）。
-- 原子类型/内存序/屏障（`fence`/`compiler_fence`）见 §14.5（ARM64 与 x86-64 Linux 支持，x64 采用 mov+lock/mfence 方案；有符号原子、`AtomicPtr`、`wait`/`wake`、`fetch_min`/`fetch_max`、静态初始化未支持；x86-64 Windows 目标整体拒绝：`x64 backend: atomic types/memory ordering are not supported by the x86_64-windows target yet`）；其余未支持：内联汇编、naked 函数、调用约定属性、`no_std` core；volatile 只保证访问不被优化掉，不自行提供硬件屏障（需要屏障时配合 `fence`/原子）。
+- 原子类型/内存序/屏障（`fence`/`compiler_fence`）见 §14.5（ARM64 与 x86-64 Linux 支持，x64 采用 mov+lock/mfence 方案；有符号原子、`AtomicPtr`、`wait`/`wake`、`fetch_min`/`fetch_max`、静态初始化未支持；x86-64 Windows 目标整体拒绝：`x64 backend: atomic types/memory ordering are not supported by the x86_64-windows target yet`）；`no_std` 风格系统钩子（panic handler、全局分配器工厂、`raw_alloc`/`raw_free`）见 §14.7（仅 ARM64；x64 Linux 与 Windows 整体拒绝），它仍是 hosted 运行时上的钩子、不是 freestanding 目标；其余未支持：内联汇编、naked 函数、调用约定属性、`no_std` libcore/freestanding 目标、alloc error handler；volatile 只保证访问不被优化掉，不自行提供硬件屏障（需要屏障时配合 `fence`/原子）。
 - `addr_of`/`addr_of_mut` 不支持对 `Array<Bool>` 元素、字符串元素、常量/函数、被闭包按值捕获的变量取地址；`Array<Bool>` 的位打包表示没有字节地址。
 - 裸指针不能格式化、不能排序、不能作 `Map` 键；没有指针→`Float`/`Bool` 转换；没有 `null_ptr::<T>()` 内建（用 `0 as *const T`）。
 - 为支持取地址，包含 `addr_of`/`addr_of_mut` 调用的函数关闭标量局部变量的寄存器提升（性能影响仅限这类函数）。
 - `repr` 属性只作用于结构体；枚举布局固定为 8 字节堆句柄。
 - LSP hover 支持 `unsafe`/`as`/`mut`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`is_null`/`add`/`sub`/`offset`/`byte_add`/`byte_sub`/`read`/`write`/`read_volatile`/`write_volatile`（`read`/`write` 同时保留 RwLock 方法说明）；格式化器支持 `#[repr(...)]`、`*const`/`*mut`、`*p` 解引用、`as` 转换与 turbofish，且幂等。
+
+### 14.7 `no_std` 风格系统钩子：panic handler、全局分配器与 raw 内存（ARM64）
+
+本小节是 1.0_PLAN §4.1 "`no_std` 风格 core / 自定义分配器" 的 L0 切片：**在 hosted Linux 运行时之上**提供 panic 接管、全局分配器钩子与 raw 内存内建（"no_std-style hooks"，不是 freestanding 目标；H 仍链接原生运行时、`_start` 与 Linux 系统调用，没有 `no_std` libcore/自定义入口，见"限制"）。仅 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 在生成代码前整体拒绝（见下）。
+
+**`#[panic_handler]`（panic 接管）**：
+
+```hydrogen
+#[panic_handler]
+fn on_panic(msg: String) -> Never {
+    eprintln("custom panic: {}", msg)   // 只传 String 不分配堆内存
+    exit(42)                            // exit(n) 返回 Never
+}
+
+fn main() {
+    panic("boom")                       // 默认的 "panic: boom" + exit(101) 被抑制
+}
+```
+
+- 语法：属性 `#[panic_handler]` 只能写在**顶层普通函数**上（`unsafe fn` 也可；不能是方法、`extern` 函数、结构体/枚举/trait/impl/const/type/test/import 等）；每个程序最多一个。重复报 `duplicate #[panic_handler] attribute (first handler is '<名字>')`；写在非顶层函数项上报 `attribute '#[panic_handler]' is only supported on top-level functions`（Sema 诊断；`fmt`/LSP 仍可解析此类声明）。
+- 签名必须精确为 `fn(String) -> Never`：参数个数/类型不对、函数是泛型或 `extern` 报 `panic handler '<名字>' must have signature 'fn(String) -> Never'`；返回类型不是 `Never` 报 `panic handler '<名字>' must return Never`；函数体必须发散（否则仍报 `function '<名字>' is declared Never and must diverge`）。属性名 `panic_handler` 不是关键字，`panic` 等内建名仍不可重定义。
+- 语义：注册后**所有** panic 都调用 handler，消息以 `String` 值（正常 H 字符串：数据指针 + `[ptr-8]` 长度）作为第一个参数传入；handler 返回 `Never`，因此默认行为——向 stderr 写 `panic: <msg>\n` 并以状态码 101 退出，或 worker 线程把消息记入 `ThreadState` 后由 `join` 重新 panic——**完全不执行**。覆盖的 panic 入口包括：显式 `panic(msg)`、`assert` 失败（`assertion failed` 或自定义消息）、数组/字符串/`insert`/`remove` 越界、除零/取模零、移位越界、`Map` 缺失键（`key not found`）、`unwrap`/`unwrap_err` 失败、格式字符串错误、非法 `Int`/`Float` 字符串、`filled_array` 负数/过大、`pow`/浮点转 `Int` 错误、非法 `Ordering` 值（如 `invalid ordering for atomic load ...`）、原子/同步/Channel 运行时错误（如 `send() on a closed channel`、`cannot lock a Mutex already held by this thread`、`failed to create thread`）、内存上限/分配失败（`out of memory`）以及 `h_rt_panic_oob` 冷路径等；它们最终都汇聚到 `h_rt_panic(msg=x0)`。
+- 稳定调用路径：`h_rt_panic` 在编译期得知 handler 标签后直接 `bl <handler>`（`x0` = 消息 `String`）；handler 返回 `Never`，若生成代码意外落回则执行 `brk #1` 防御性陷阱。**主线程与 worker 线程的 panic 都在 panic 发生的线程上调用 handler**（handler 内 `exit(n)` 结束整个进程；handler 自行阻塞/循环则进程不再继续）。因此 `hydrogen test` 的"每测试 worker 捕获 panic 并报 FAILED"在注册 panic handler 后不再生效：测试中的 panic 直接进入 handler（`.out`/`.err` 与退出码由 handler 决定）。不展开栈、不运行析构/清理、不释放锁；handler 必须发散。
+- 限制：handler 运行在可能已经 OOM 或持锁/半初始化的状态中；**不要在 handler 中做会分配 H 堆内存的操作**（`"{}"` 传 `String` 参数、`eprintln`/`println` 纯字面量/`String` 参数、`exit` 不分配；格式化 `Int`/`Float`、字符串拼接、数组/`Map` 构造会调用 `h_rt_alloc`，OOM 时可能递归失败）。没有 `#[alloc_error_handler]`：OOM 统一走 panic handler（或默认 panic）。
+- 默认行为（未注册 handler）与之前完全一致：stderr `panic: <msg>\n` + `exit_group(101)`；worker 线程 panic 被 `join`/测试运行器捕获。
+
+**`#[global_allocator]` 与内建 trait `Allocator`（自定义全局分配器）**：
+
+```hydrogen
+struct Pool {
+    base: *mut Bool,
+    cap: Int,
+    used: AtomicUsize,
+}
+
+impl Allocator for Pool {
+    fn alloc(self, size: Int) -> *mut Bool {
+        let cur = self.used.fetch_add(size, Ordering::Relaxed)
+        if cur + size > self.cap { return 0 as *mut Bool }   // null = 分配失败
+        unsafe { self.base.byte_add(cur) }
+    }
+    fn dealloc(self, ptr: *mut Bool, size: Int) {
+        // 归还/记账；本例子是 bump 池，不回收
+    }
+}
+
+#[global_allocator]
+fn make_pool() -> Pool {
+    unsafe { Pool { base: raw_alloc(1048576), cap: 1048576, used: AtomicUsize::new(0) } }
+}
+
+fn main() {
+    println("{}", "runtime heap allocations now use Pool")
+}
+```
+
+- 内建 trait `Allocator`（保留名；用户不能再声明同名 trait/struct/enum/alias/类型参数，报 `trait name 'Allocator' is reserved` 等）：
+
+  ```hydrogen
+  trait Allocator {
+      fn alloc(self, size: Int) -> *mut Bool
+      fn dealloc(self, ptr: *mut Bool, size: Int)
+  }
+  ```
+
+  H 没有 `U8` 类型：**`*mut Bool` 就是 H 的 1 字节裸内存指针**（`ldrb`/`strb`、`size_of::<Bool>() == 1`、`p.add(n)` 移动 `n` 字节；`(*p).to_int()` 可读出原始字节 0..255）。`size` 以**字节**计。`Allocator` 是普通 trait（可被 `impl`、可用作泛型约束），trait impl 的常规检查照常生效：缺少方法报 `trait impl for 'Allocator' is missing method '<名字>'`，签名不匹配报 `method '<名字>' ... does not match trait signature`，未实现但被工厂返回的类型在 `#[global_allocator]` 校验中报错（见下）。
+- **没有独立的 `realloc` 钩子**：运行时把重分配实现为 `alloc(new) -> 拷贝 min(old,new) 字节 -> dealloc(old)`，因此 allocator 只需实现 `alloc`/`dealloc`（bump/slab/buddy 均可；`impl` 中出现额外方法会报 `method 'realloc' is not part of trait 'Allocator'`）。拷贝由运行时完成，用户无需在 `realloc` 中处理运行时头部。
+- 注册：`#[global_allocator]` 只能写在**顶层函数**上（工厂函数；不能是方法/`extern`/结构体/impl/trait/const/...，误用报 `attribute '#[global_allocator]' is only supported on top-level functions`）；每个程序最多一个（重复报 `duplicate #[global_allocator] attribute (first factory is '<名字>')`）。工厂签名必须为 `fn() -> T`：无参数、非泛型、非 `extern`（否则报 `global allocator function '<名字>' must take no parameters and be non-generic`）；`T` 必须是**具体、非 `Float`** 且实现了内建 `Allocator` 的类型（结构体/枚举/`Int`/`Bool`/`String`/`Box`；通常是 struct），否则报 `global allocator function '<名字>' must return a concrete non-Float type that implements the builtin 'Allocator' trait`；对应 `impl Allocator for T` 不能是泛型（`global allocator impl for type '...' must not be generic`）。工厂体按普通函数检查（可含 `unsafe` 块）。
+- **静态注册与启动顺序**：注册是编译期属性，没有运行时"安装"调用。原生后端在 `_start` 中（清 `TPIDR_EL0`、保存 argc/argv 之后、调用 `h_main` 之前）调用一次工厂函数，把它返回的 8 字节 `T` 值存入运行时全局槽 `h_alloc_self` 并置 `h_alloc_ready = 1`；该值就是之后每次 `alloc`/`dealloc` 调用的 `self`（方法调用约定：`self` 在 `x0`，`size` 在 `x1`，`dealloc` 的 `ptr`/`size` 在 `x1`/`x2`）。**工厂自身运行期间（`h_alloc_ready == 0`）的堆分配仍走内部 bootstrap bump 分配器**（`mmap` 页，零初始化，永不回收），因此工厂可以安全地构造分配器值、`Atomic*` 单元、捕获数组等；工厂返回后的**所有**运行时堆分配都走用户钩子。工厂返回的分配器值及其在 bootstrap 区域里创建的对象不会位于用户分配器管理的内存中（`h_rt_realloc` 通过块头标记区分，不会把 bootstrap 块交给用户 `dealloc`，而是按默认路径拷贝到新块）。
+- **`self` 与状态**：H 没有静态/可变全局变量，分配器状态放在 `T` 的字段里：`Atomic*` 共享句柄（线程安全计数/游标，`Atomic*::new` 在工厂里创建）或保存 `raw_alloc` 内存的裸指针字段（配合 `*mut Int` 等按 8 字节读写）。方法里的 `self` 只是值拷贝（H 方法参数按引用传递且不可变；**不要在钩子里克隆 `self`**，那会分配并递归进入分配器）；`Atomic*` 字段是共享单元，`fetch_add`/`load`/`store` 的修改对所有调用可见。
+- **分配路由（覆盖范围）**：安装了全局分配器后，所有经由 `h_rt_alloc`/`h_rt_realloc` 的运行时堆增长都调用钩子：`String`（拼接、`str(Int/Float/Bool)`、`format` 结果、`read_line`/`read_file`/环境变量/`args` 等）、`Array<T>` 与位打包 `Array<Bool>`（构造、`push`/`insert`/`remove`/`slice`/`filled_array`/排序临时区、`Array` 深克隆）、`Map`/`Set` 的表与缓冲、`Box<T>` 单元与负载克隆、结构体/枚举值（字面量、构造、深克隆）、闭包环境与 lambda、迭代器状态机节点/适配器、`Channel`/`JoinHandle` 队列与线程状态（线程**栈**仍由线程运行时直接 `mmap`，不走用户分配器）、`Atomic*::new` 单元、`Mutex`/`RwLock`/`Condvar`/`Once` 单元、`dyn Trait` 对象/vtable 辅助分配、FFI 的 C 字符串转换、测试模式闭包/收集数组等。没有安装时默认 bump 分配器（原行为）不变。运行时**不回收**不可达的字符串/数组/Map/Box 等（与 bump 语义一致）；用户 `dealloc` 只在 `h_rt_realloc` 释放旧块时被调用。
+- **钩子契约**：
+  - 运行时传给 `alloc`/`dealloc` 的 `size` 总是 `16` 的正整数倍（`total = round_up(requested + 16, 16)`，其中 16 字节是运行时块头）；`alloc(size)` 必须返回**至少 16 字节对齐**的指针（`h_rt_alloc` 返回 `ptr + 16`，从而对 `repr(align(16))`/原子/双字访问保持 16 字节对齐），`size` 为 0 的请求不会出现；返回 `0 as *mut Bool`（null）表示失败，运行时以 `out of memory` panic（进入 panic handler 或默认路径）。
+  - 运行时在 `alloc` 成功后**自行把整块清零**并写入块头，因此钩子返回的内存**无需零初始化**（允许重用已释放的内存）；`dealloc(ptr, size)` 的 `ptr` 是 `alloc` 返回的同一指针，`size` 与当初传给 `alloc` 的值完全相同。
+  - 失败时运行时不调用 `dealloc`；`h_rt_realloc` 分配新块失败直接 panic（旧块保留）；成功则运行时拷贝 `min(old_total, new_total) - 16` 字节负载并调用 `dealloc(old_ptr, old_total)`。运行时不会把 bootstrap 块或非本分配器返回的指针传给 `dealloc`。
+  - **线程安全**：钩子可能被多个线程并发调用（worker 线程分配、`spawn`/Channel、运行时并发路径）；`self` 在所有调用间共享（同一 8 字节值），分配器必须用原子操作/锁/`raw_alloc` 内存自行同步（示例用 `AtomicUsize::fetch_add`）。工厂只在主线程、`h_main` 之前调用一次。
+  - **钩子内不要分配 H 堆值**：`alloc`/`dealloc` 内调用 `format`/字符串拼接/数组构造/`Box::new`/`Atomic*::new`/`spawn`/`println` 带 `Int` 格式化等会再次进入 `h_rt_alloc` 导致递归（或无限递归）；可用 `raw_alloc`/`raw_free`、原子操作、裸指针读写、字段访问和**纯 String/字面量**的 `eprintln`（不分配）。`dealloc` 同理。
+- 诊断（稳定前缀）：`attribute '#[panic_handler]' is only supported on top-level functions`、`panic handler '<名字>' must have signature 'fn(String) -> Never'`、`panic handler '<名字>' must return Never`、`duplicate #[panic_handler] attribute (first handler is '<名字>')`、`attribute '#[global_allocator]' is only supported on top-level functions`、`global allocator function '<名字>' must take no parameters and be non-generic`、`global allocator function '<名字>' must return a concrete non-Float type that implements the builtin 'Allocator' trait`、`duplicate #[global_allocator] attribute (first factory is '<名字>')`、`global allocator impl for type '...' must not be generic`；trait impl 自身的 `missing method`/`does not match trait signature`/`not part of trait 'Allocator'`。
+- 属性语法：`#[panic_handler]`、`#[global_allocator]` 均为无参数属性，可各写一行；与 `#[repr(...)]` 不能混用（报 `attribute '#[repr(...)]' is only supported on struct and enum declarations`）。
+
+**`raw_alloc` / `raw_free`（raw OS 内存内建）**：
+
+```hydrogen
+unsafe {
+    let p = raw_alloc(4096)              // *mut Bool；16 字节对齐、全零；失败返回 null
+    if !p.is_null() {
+        let words = p as *mut Int
+        *words = 0x1122334455667788
+        raw_free(p, 4096)                // 归还整块；raw_free(null, n) 是 no-op
+    }
+}
+```
+
+- 签名：`raw_alloc(size: Int) -> *mut Bool`、`raw_free(ptr: *mut Bool, size: Int)`（内建函数，不能重定义/作为函数值）。两者都是 **unsafe 操作**：在 safe 代码调用报 `calling unsafe function 'raw_alloc' is unsafe and requires an unsafe block or unsafe fn` / `raw_free` 同理。
+- `raw_alloc(size)`：直接 `mmap(anonymous, private, RW)` 一页或更多页（`round_up(size + 16, 4096)`），返回**16 字节对齐、零初始化**的指针（`mmap` 页零 + 16 字节隐藏块头 `[ptr-8] = 映射长度`）；**完全不经过 H 堆与全局分配器**，因此分配器钩子可以安全调用（不会递归）。`size <= 0`、`size > 1 TiB` 或 `mmap` 失败返回空指针（不 panic；调用者自行处理）。`size` 为字节数；`p.add(n)` 按 1 字节步进（`*mut Bool`）；可用 `p as *mut Int` 等按 8 字节读写（`raw_free` 前需保证对齐）。
+- `raw_free(ptr, size)`：对 `raw_alloc` 返回的非空指针执行 `munmap`（`munmap` 长度取自隐藏块头；`size` 应与 `raw_alloc` 时一致，主要用于契约/文档，运行时并不依赖它）；`ptr` 为空时是 no-op。释放后再次使用该指针是未定义行为；不支持部分释放/`mremap`/可执行内存/固定地址映射。`raw_alloc`/`raw_free` 自身线程安全（直接系统调用），不保证返回内存与其它分配器块的关系。
+- 与 `*mut Bool` 的字节语义：`*p` 读 1 字节原始值（作为 `Bool` 值保存该字节；`(*p).to_int()` 得到 0..255），`*p = true/false` 写 1/0；写任意字节请用 `p as *mut Int` 等更宽视图（对齐后）或逐字节 0/1。不要用 `Bool` 的打印/逻辑语义解释非 0/1 字节。
+
+**限制与后端说明**：
+
+- 仅 **ARM64 Linux** 原生后端实现。x86-64 Linux 与 x86-64 Windows 在代码生成前**整体拒绝**（不产生输出文件）：`x64 backend: no_std-style system hooks (panic handler, global allocator, raw_alloc/raw_free) are not supported by the x64 backend yet` / `x64 backend: no_std-style system hooks (panic handler, global allocator, raw_alloc/raw_free) are not supported by the x86_64-windows target yet`（扫描顶层属性与函数/常量/测试块中的 `raw_alloc`/`raw_free` 调用；`#[panic_handler]` 等诊断行为不依赖 `unsafe` 支持）。
+- 仍是 **hosted** 运行时：程序由 `_start` 启动、使用 Linux 系统调用与原生运行时（`h_rt_*`）；没有 freestanding 目标、没有自定义入口/链接脚本/无 libc 目标、没有 `no_std` libcore/无分配容器库；`#[panic_handler]` 不提供 unwinding/清理；`#[global_allocator]` 不改变线程栈（线程运行时直接 `mmap` 1 MiB 栈）与启动时 bootstrap 区域。
+- 本切片只交付**钩子**（panic handler、全局分配器、raw 内存）：没有 `#[no_std]` 属性/无分配执行模式，没有固定容量/无分配容器库（`Array`/`String`/`Map` 等仍依赖运行时堆），没有独立输出钩子（`print`/`println`/`eprintln` 仍写 `h_rt_write` 的 fd 1/2；panic handler 可自行接管 panic 输出）；no_std 风格 core 的其余部分（固定数组、无分配容器、基础 trait 集合）留待后续切片。
+- 无 `#[alloc_error_handler]`（OOM 统一走 panic）；无 realloc 钩子（运行时组合 alloc+copy+dealloc）；无静态/全局分配器实例（必须提供工厂函数，因为 H 没有静态变量）；无按类型/按线程独立分配器；无对不可达对象调用 `dealloc`（运行时无 GC/无引用计数，bump 语义保留）。
+- 分配器钩子可能并发调用：单线程程序可不加锁，但多线程程序必须自行同步（`Atomic*`/`Mutex`/`raw_alloc` 内存）；`self` 不得被克隆（会分配）；在钩子中调用会分配 H 堆值的内建/方法会递归。
+- 测试覆盖：`tests/run/systems_panic_handler.hy`（`#[panic_handler]` 接管显式 `panic`，自定义 stdout/退出码 9，stderr 为空证明默认 `panic: ...`+101 被抑制）、`systems_panic_assert.hy`（`assert` 失败路由到 handler，消息 `assertion failed`，退出码 11）、`systems_panic_oom.hy`（`#[global_allocator]` 池耗尽 → 运行时 `out of memory` → handler 退出码 17）、`systems_allocator_pool.hy`（有界计数 bump 池：字符串/数组/闭包/Box/结构体/泛型/Map/线程并发全部走钩子；数组增长触发 `dealloc`；钩子首调打印 stderr 标记）、`systems_raw_alloc.hy`（`raw_alloc`/`raw_free` 往返、16 字节对齐、零初始化、8 字节/字节视图、`raw_alloc(0/-5)` 返回 null、`raw_free(null)` 空操作）；`tests/compile_fail/panic_handler_*.hy`（重复、参数类型、返回类型、属性写在结构体上）、`global_allocator_*.hy`（重复、工厂带参数、返回类型未实现 `Allocator`）、`allocator_*.hy`（缺少 `dealloc`、`alloc` 返回类型不匹配）、`raw_alloc_outside_unsafe.hy`；`tests/fmt/messy.*` 覆盖两个属性、`Allocator` impl、工厂与 `raw_alloc`/`raw_free` 的格式化与幂等。

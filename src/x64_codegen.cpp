@@ -10613,10 +10613,93 @@ struct X64Codegen::Impl {
         for (FnDecl* fn : sem_.top_functions) checkFn(fn);
     }
 
+    // ------------------------------------------------------------------
+    // no_std-style system hooks (SPEC §14.7: #[panic_handler],
+    // #[global_allocator] factory + Allocator impl, raw_alloc/raw_free) are
+    // implemented on ARM64 only. Both x86-64 targets reject the whole program
+    // up front with one clear diagnostic before any code emission (no output
+    // binary).
+    // ------------------------------------------------------------------
+    bool exprMentionsRawAlloc(const ExprPtr& e, int depth = 0) const {
+        if (!e || depth > 256) return false;
+        if (e->kind == Expr::Kind::Call && e->a && e->a->kind == Expr::Kind::Ident) {
+            const std::string& n = e->a->str_value.empty() ? e->a->ref_name : e->a->str_value;
+            if (n == "raw_alloc" || n == "raw_free") return true;
+        }
+        if (exprMentionsRawAlloc(e->a, depth + 1) || exprMentionsRawAlloc(e->b, depth + 1) ||
+            exprMentionsRawAlloc(e->c, depth + 1)) {
+            return true;
+        }
+        for (auto& a : e->args) {
+            if (exprMentionsRawAlloc(a, depth + 1)) return true;
+        }
+        for (auto& kv : e->pairs) {
+            if (exprMentionsRawAlloc(kv.first, depth + 1) ||
+                exprMentionsRawAlloc(kv.second, depth + 1)) {
+                return true;
+            }
+        }
+        for (auto& f : e->fields) {
+            if (exprMentionsRawAlloc(f.second, depth + 1)) return true;
+        }
+        for (auto& arm : e->arms) {
+            if (exprMentionsRawAlloc(arm.guard, depth + 1) ||
+                exprMentionsRawAlloc(arm.body, depth + 1)) {
+                return true;
+            }
+        }
+        if (blockMentionsRawAlloc(e->block, depth + 1)) return true;
+        return exprMentionsRawAlloc(e->lambda_body, depth + 1);
+    }
+
+    bool blockMentionsRawAlloc(const BlockPtr& b, int depth = 0) const {
+        if (!b || depth > 256) return false;
+        for (auto& s : b->stmts) {
+            if (!s) continue;
+            if (exprMentionsRawAlloc(s->expr, depth + 1) ||
+                exprMentionsRawAlloc(s->target, depth + 1) ||
+                exprMentionsRawAlloc(s->value, depth + 1) ||
+                exprMentionsRawAlloc(s->iter_expr, depth + 1)) {
+                return true;
+            }
+            if (blockMentionsRawAlloc(s->block, depth + 1)) return true;
+        }
+        return exprMentionsRawAlloc(b->tail, depth + 1);
+    }
+
+    void rejectSystemHooks() const {
+        const std::string target = target_ == X64Target::Windows ? "x86_64-windows target"
+                                                                 : "x64 backend";
+        const std::string msg =
+            "no_std-style system hooks (panic handler, global allocator, raw_alloc/raw_free) "
+            "are not supported by the " + target + " yet";
+        auto checkFn = [&](FnDecl* fp) {
+            if (!fp) return;
+            if (fp->attrPanicHandler || fp->attrGlobalAllocator) unsupported(fp->loc, msg);
+            if (blockMentionsRawAlloc(fp->body)) unsupported(fp->loc, msg);
+        };
+        for (auto& tp : prog_.traits) {
+            for (auto& mp : tp->methods) checkFn(mp.get());
+        }
+        for (auto& ip : prog_.impls) {
+            for (auto& mp : ip->methods) checkFn(mp.get());
+        }
+        for (auto& cp : prog_.consts) {
+            if (exprMentionsRawAlloc(cp->value)) unsupported(cp->loc, msg);
+        }
+        for (auto& tp : prog_.tests) {
+            if (blockMentionsRawAlloc(tp->body)) unsupported(tp->loc, msg);
+        }
+        for (FnDecl* fn : sem_.top_functions) checkFn(fn);
+    }
+
     std::vector<uint8_t> run(bool testMode, X64Target target) {
         target_ = target;
         const bool windows = target_ == X64Target::Windows;
         rejectArrayPatternsAndSet();
+        // no_std-style system hooks (SPEC §14.7) are ARM64-only; reject up
+        // front on both x86-64 targets (Linux and Windows) before emission.
+        rejectSystemHooks();
         // The systems-programming slice (unsafe/raw pointers/volatile/layout/
         // repr and atomics/Ordering/fence) is implemented for x86-64 Linux.
         // The x86_64-windows target keeps the clear upfront whole-program

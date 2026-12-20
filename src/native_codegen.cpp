@@ -7173,6 +7173,23 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
         asm_.movImm(X0, static_cast<uint64_t>(e->int_value));
         return;
     }
+    if (name == "raw_alloc") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_raw_alloc");
+        return;
+    }
+    if (name == "raw_free") {
+        need(2);
+        evalExpr(e->args[0]);
+        pushX(X0);
+        evalExpr(e->args[1]);
+        asm_.mov(X1, X0);
+        popX(X0);
+        asm_.bl("h_rt_raw_free");
+        asm_.movz(X0, 0);
+        return;
+    }
     if (name == "addr_of" || name == "addr_of_mut") {
         need(1);
         ExprPtr place = e->args[0];
@@ -11023,7 +11040,35 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode) {
         asm_.addGlobal("h_ffi_prev_state", 0);
         ffiMode_ = true;
     }
-    rt_->r = emitNativeRuntime(asm_);
+    // Compile-time system hooks (SPEC §14.7): `#[panic_handler]` and the
+    // `#[global_allocator]` factory plus its `Allocator` impl methods. They
+    // are registered by sema; emit them and their labels even though no H code
+    // calls them, and pass the labels to the runtime so h_rt_panic and
+    // h_rt_alloc/h_rt_realloc dispatch to them statically.
+    NativeRuntimeHooks hooks;
+    if (FnDecl* ph = sem_.panic_handler) {
+        hooks.panicHandler = ensureFunction(ph, {});
+    }
+    if (sem_.global_allocator_factory) {
+        if (!sem_.global_allocator_impl) {
+            unsupported(sem_.global_allocator_factory->loc,
+                        "internal error: global allocator has no Allocator impl");
+        }
+        ImplInfo* allocImpl = sem_.global_allocator_impl;
+        auto allocIt = allocImpl->method_index.find("alloc");
+        auto deallocIt = allocImpl->method_index.find("dealloc");
+        if (allocIt == allocImpl->method_index.end() ||
+            deallocIt == allocImpl->method_index.end()) {
+            unsupported(sem_.global_allocator_factory->loc,
+                        "internal error: global allocator impl is missing alloc/dealloc");
+        }
+        hooks.allocatorFactory = ensureFunction(sem_.global_allocator_factory, {});
+        hooks.allocatorAlloc = ensureMethod(allocImpl, static_cast<int>(allocIt->second), {});
+        hooks.allocatorDealloc =
+            ensureMethod(allocImpl, static_cast<int>(deallocIt->second), {});
+        hooks.customAllocator = true;
+    }
+    rt_->r = emitNativeRuntime(asm_, hooks);
     emitNativeStrRuntime(asm_);
     emitNativeFloatRuntime(asm_);
     emitNativeMapRuntime(asm_);
@@ -11055,7 +11100,7 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode) {
         work_.pop_front();
         task();
     }
-    emitNativeStart(asm_);
+    emitNativeStart(asm_, hooks);
     if (ffiMode_) {
         // emitNativeStart clears TPIDR_EL0 (the native thread runtime's
         // per-thread state pointer) at `_start`, but ld.so installed the
