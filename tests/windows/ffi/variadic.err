@@ -1,0 +1,1 @@
+variadic C functions are not supported by the x86_64-windows target

@@ -1,0 +1,1 @@
+--include string.h --link C:/Windows/System32/ucrtbase.dll

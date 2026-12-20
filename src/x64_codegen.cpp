@@ -22,6 +22,13 @@ using namespace x64;
 const int kIntArgRegs[6] = {RDI, RSI, RDX, RCX, R8, R9};
 constexpr int kIntArgRegCount = 6;
 constexpr int kFloatArgRegCount = 8;
+// Win64 (x86_64-windows FFI) argument registers: position p (0..3) uses
+// RCX/RDX/R8/R9 for integer/pointer args or XMM0..XMM3 for Float args (the
+// mapping is position-based, not independent counters). Every Windows FFI
+// call also reserves the 32-byte shadow space at [RSP..RSP+31] with stack
+// arguments starting at [RSP+32].
+const int kWinIntArgRegs[4] = {RCX, RDX, R8, R9};
+constexpr int kWinIntArgRegCount = 4;
 
 // Guard against infinite type expansion from polymorphic recursion (e.g.
 // `fn f<T>(x: T) { f([x]) }`): each instantiation wraps the type argument one
@@ -174,6 +181,9 @@ struct X64Codegen::Impl {
     std::unordered_map<std::string, CAbiRet> ffiAbiOverrides_;
     std::unordered_map<std::string, CFunctionProto> ffiProtos_;
     FfiLinkPlan ffiLinkPlan_;
+    // x86_64-windows FFI: ordered DLL list (from --link / [ffi] libs plus the
+    // default ucrtbase.dll) loaded by h_rt_ffi_init at startup.
+    std::vector<std::string> winFfiDlls_;
     std::string emptyStrLabel_;  // cached H "" header label (CStr NULL return)
 
     TypePtr retType_;
@@ -3524,9 +3534,19 @@ struct X64Codegen::Impl {
             }
         }
 
+        const bool windows = target_ == X64Target::Windows;
+        if (windows && ffiAbiOverrides_.find(symbol) == ffiAbiOverrides_.end()) {
+            // Windows is LLP64: C `long` is 32 bits, while the Linux headers
+            // parsed on the build host and the shared built-in table describe
+            // it as 64-bit. Sign-extend the 32-bit returns of the well-known
+            // `long` functions so negative results are correct; other
+            // long-returning C functions need `--ffi-abi name=s32`.
+            if (symbol == "atol" || symbol == "labs" || symbol == "strtol") ret = CAbiRet::S32;
+        }
+
         FfiImport imp;
         imp.symbol = symbol;
-        imp.pltLabel = ffiPltLabel(symbol);
+        imp.pltLabel = windows ? ffiWindowsSlotLabel(symbol) : ffiPltLabel(symbol);
         imp.ret = ret;
         for (const FfiImport& existing : ffiImports_) {
             if (existing.pltLabel == imp.pltLabel) {
@@ -3537,20 +3557,41 @@ struct X64Codegen::Impl {
         size_t index = ffiImports_.size();
         ffiImportIndex_[symbol] = index;
         ffiImports_.push_back(imp);
+        // Windows: the slot holds the function pointer resolved by
+        // h_rt_ffi_init (GetProcAddress); call sites load it and call
+        // indirectly. Linux: buildDynamicElf defines the PLT stub.
+        if (windows) a_.addGlobal(imp.pltLabel, 0);
         return ffiImports_.back();
     }
 
-    // Emit a call to a C function.  System V AMD64 ABI:
+    // Emit a call to a C function.  x86_64-linux (System V AMD64 ABI):
     //   * integer/pointer args: RDI, RSI, RDX, RCX, R8, R9 then the stack;
     //   * Float (C double) args: XMM0..XMM7 then the stack;
     //   * returns: RAX (integers/pointers) or XMM0 (double);
     //   * RSP must be 16-byte aligned at the call instruction.  Overflow
     //     arguments are placed in an 8-byte-slot stack area in source order
     //     ([RSP] = first stack argument); the area is padded to 16 bytes.
+    // x86_64-windows (Win64 ABI, W4; Microsoft "x64 calling convention"):
+    //   * argument positions 0..3 are passed in RCX/RDX/R8/R9 for
+    //     integer/pointer/Bool/String args and in XMM0..XMM3 for Float (C
+    //     double) args.  Unlike System V, the mapping is POSITION-BASED, not
+    //     independent counters: argument p (0-based) uses GPR[p] or XMM[p];
+    //     the other register file's slot p is ignored (e.g.
+    //     `ldexp(double, int)` passes x in XMM0 and n in RDX, and
+    //     `f(int, double, int)` uses RCX, XMM1, R8).
+    //   * arguments at position >= 4 are passed on the stack in source order
+    //     starting at [RSP+32] (one 8-byte slot each; Floats stored as
+    //     doubles), after the 32-byte shadow space [RSP..RSP+31];
+    //   * every call reserves the 32-byte shadow space even with <=4 args;
+    //     the frame keeps RSP 16-byte aligned at the call;
+    //   * the target is a function pointer in the data slot filled by
+    //     h_rt_ffi_init, called through R11.
     // All arguments are evaluated left-to-right into 8-byte frame slots first
     // (String args become NUL-terminated copies, Float args keep their bit
-    // pattern), then staged; h_rt_ffi_enter switches FS to the glibc TCB saved
-    // at entry and h_rt_ffi_leave restores the H value (0 on the main thread).
+    // pattern), then staged; on x86_64-linux h_rt_ffi_enter switches FS to
+    // the glibc TCB saved at entry and h_rt_ffi_leave restores the H value
+    // (0 on the main thread); Windows needs no FS bridge and calls the slot
+    // pointer through R11.
     void emitExternCall(FnDecl* fn, const std::vector<TypePtr>& paramTypes,
                         const std::vector<ExprPtr>& args) {
         if (args.size() != paramTypes.size()) {
@@ -3578,6 +3619,7 @@ struct X64Codegen::Impl {
 
         // Assign register/stack slots in declaration order.  Integer and SSE
         // register files are counted independently.
+        const bool windows = target_ == X64Target::Windows;
         struct RegArg {
             int reg;
             int slot;
@@ -3585,48 +3627,93 @@ struct X64Codegen::Impl {
         };
         std::vector<RegArg> regArgs;
         std::vector<int> stackSlots;
-        int xi = 0;
-        int di = 0;
-        for (size_t i = 0; i < args.size(); ++i) {
-            TypePtr pt = concrete(paramTypes[i]);
-            if (pt && pt->kind == TypeKind::Float) {
-                if (di < kFloatArgRegCount) {
-                    regArgs.push_back(RegArg{static_cast<int>(XMM0) + di, argSlots[i], true});
+        if (windows) {
+            // Win64: position-based register selection at positions 0..3;
+            // positions >= 4 go on the stack in source order.
+            for (size_t p = 0; p < args.size(); ++p) {
+                TypePtr pt = concrete(paramTypes[p]);
+                const bool isFloat = pt && pt->kind == TypeKind::Float;
+                if (p < kWinIntArgRegCount) {
+                    if (isFloat) {
+                        regArgs.push_back(
+                            RegArg{static_cast<int>(XMM0) + static_cast<int>(p), argSlots[p], true});
+                    } else {
+                        regArgs.push_back(RegArg{kWinIntArgRegs[p], argSlots[p], false});
+                    }
                 } else {
-                    stackSlots.push_back(argSlots[i]);
+                    stackSlots.push_back(argSlots[p]);
                 }
-                ++di;
-            } else {
-                if (xi < kIntArgRegCount) {
-                    regArgs.push_back(RegArg{kIntArgRegs[xi], argSlots[i], false});
+            }
+        } else {
+            // System V AMD64: independent integer and SSE register counters.
+            int xi = 0;
+            int di = 0;
+            for (size_t i = 0; i < args.size(); ++i) {
+                TypePtr pt = concrete(paramTypes[i]);
+                if (pt && pt->kind == TypeKind::Float) {
+                    if (di < kFloatArgRegCount) {
+                        regArgs.push_back(RegArg{static_cast<int>(XMM0) + di, argSlots[i], true});
+                    } else {
+                        stackSlots.push_back(argSlots[i]);
+                    }
+                    ++di;
                 } else {
-                    stackSlots.push_back(argSlots[i]);
+                    if (xi < kIntArgRegCount) {
+                        regArgs.push_back(RegArg{kIntArgRegs[xi], argSlots[i], false});
+                    } else {
+                        stackSlots.push_back(argSlots[i]);
+                    }
+                    ++xi;
                 }
-                ++xi;
             }
         }
         int32_t stackBytes = 0;
-        if (!stackSlots.empty()) {
+        int32_t stackBase = 0;
+        if (windows) {
+            // 32-byte shadow space + 8-byte stack slots in source order,
+            // padded to 16 bytes (the frame is already 16-byte aligned, so
+            // RSP%16==0 holds at the call instruction).
+            stackBase = 32;
+            stackBytes = 32 + static_cast<int32_t>(((stackSlots.size() * 8 + 15) / 16) * 16);
+        } else if (!stackSlots.empty()) {
             stackBytes = static_cast<int32_t>(((stackSlots.size() * 8 + 15) / 16) * 16);
+        }
+        if (stackBytes) {
             a_.subImm(RSP, stackBytes);
             for (size_t k = 0; k < stackSlots.size(); ++k) {
                 a_.mov(RAX, slotMem(stackSlots[k]));
-                a_.mov(Mem::at(RSP, static_cast<int32_t>(8 * k)), RAX);
+                a_.mov(Mem::at(RSP, stackBase + static_cast<int32_t>(8 * k)), RAX);
             }
         }
-        // Switch FS to the glibc TCB (clobbers caller-saved GPRs only, so it
-        // must precede the argument register loads).
-        a_.call("h_rt_ffi_enter");
-        for (const RegArg& r : regArgs) {
-            if (r.isFloat) {
-                a_.movsd(r.reg, Mem::at(RBP, -8 * r.slot));
-            } else {
-                a_.mov(r.reg, slotMem(r.slot));
+        if (windows) {
+            // Win64 call: load the argument registers, then call the resolved
+            // function pointer through R11 (caller-saved, not an argument
+            // register; Win64 guarantees RBX/RBP/RDI/RSI/R12-R15/XMM6-15 are
+            // preserved by the callee, and H slots live in the RBP frame).
+            for (const RegArg& r : regArgs) {
+                if (r.isFloat) {
+                    a_.movsd(r.reg, Mem::at(RBP, -8 * r.slot));
+                } else {
+                    a_.mov(r.reg, slotMem(r.slot));
+                }
             }
+            a_.movSymbol(R11, imp.pltLabel);
+            a_.callReg(R11);
+        } else {
+            // Switch FS to the glibc TCB (clobbers caller-saved GPRs only, so
+            // it must precede the argument register loads).
+            a_.call("h_rt_ffi_enter");
+            for (const RegArg& r : regArgs) {
+                if (r.isFloat) {
+                    a_.movsd(r.reg, Mem::at(RBP, -8 * r.slot));
+                } else {
+                    a_.mov(r.reg, slotMem(r.slot));
+                }
+            }
+            a_.call(imp.pltLabel);
+            // Restore the H FS state; preserves RAX and XMM0 (the C return value).
+            a_.call("h_rt_ffi_leave");
         }
-        a_.call(imp.pltLabel);
-        // Restore the H FS state; preserves RAX and XMM0 (the C return value).
-        a_.call("h_rt_ffi_leave");
         if (stackBytes) a_.addImm(RSP, stackBytes);
 
         // Convert the C return value to the H representation (same rules as
@@ -10470,13 +10557,151 @@ struct X64Codegen::Impl {
     // Entry point
     // ------------------------------------------------------------------
 
+    // x86_64-windows FFI startup resolver (W4): every imported function is
+    // resolved dynamically through KERNEL32 before h_main runs:
+    //   * for each linked DLL (in order): GetModuleHandleW, falling back to
+    //     LoadLibraryW (and recording that we own a reference for the
+    //     failure cleanup);
+    //   * for each import symbol: GetProcAddress on the DLLs in order; the
+    //     first non-NULL pointer is stored in the symbol's data slot
+    //     (h_ffi_slot_<symbol>, added by ensureFfiImport);
+    //   * a missing DLL or symbol calls FreeLibrary for any DLLs loaded by
+    //     this init and then h_rt_panic with a deterministic message
+    //     ("FFI: failed to load library '<dll>'" /
+    //      "FFI: symbol '<sym>' not found in linked DLLs (<dlls>)"), which
+    //     prints "panic: <msg>" to stderr and exits with code 101.
+    // The PE entry point h_win_ffi_entry reserves 0x28 bytes of stack (8 for
+    // entry alignment + 32 shadow), calls h_rt_ffi_init and jumps to h_entry.
+    // h_rt_ffi_init uses `sub rsp,0x28` (entry RSP%16==8 -> 0 before every
+    // Win64 call; shadow space [rsp..rsp+0x1f]); only caller-saved registers
+    // and globals are used, so no H/Win64 callee-saved register is touched.
+    void emitWinFfiInit() {
+        std::vector<std::string> dllWideLabels;
+        for (size_t i = 0; i < winFfiDlls_.size(); ++i) {
+            // UTF-16LE NUL-terminated DLL name for LoadLibraryW/GetModuleHandleW.
+            std::string wide;
+            for (char c : winFfiDlls_[i]) {
+                wide.push_back(c);
+                wide.push_back('\0');
+            }
+            wide.push_back('\0');
+            wide.push_back('\0');
+            dllWideLabels.push_back(a_.addBytes(wide));
+            a_.addGlobal("h_ffi_win_dll_" + std::to_string(i), 0);
+            a_.addGlobal("h_ffi_win_loaded_" + std::to_string(i), 0);
+        }
+        a_.addGlobal("h_ffi_win_fail_msg", 0);
+        std::vector<std::string> symLabels;
+        for (const FfiImport& imp : ffiImports_) {
+            symLabels.push_back(a_.addBytes(imp.symbol + std::string(1, '\0')));
+        }
+        std::string dllList;
+        for (size_t i = 0; i < winFfiDlls_.size(); ++i) {
+            if (i) dllList += ", ";
+            dllList += winFfiDlls_[i];
+        }
+        std::vector<std::string> failLoadMsg;
+        for (const std::string& dll : winFfiDlls_) {
+            failLoadMsg.push_back(a_.addString("FFI: failed to load library '" + dll + "'"));
+        }
+        std::vector<std::string> failSymMsg;
+        for (const FfiImport& imp : ffiImports_) {
+            failSymMsg.push_back(a_.addString("FFI: symbol '" + imp.symbol +
+                                              "' not found in linked DLLs (" + dllList + ")"));
+        }
+        std::vector<std::string> loadFailLabels;
+        for (size_t i = 0; i < winFfiDlls_.size(); ++i) {
+            loadFailLabels.push_back(a_.newLabel("ffi_win_load_fail"));
+        }
+        std::string failCommon = a_.newLabel("ffi_win_fail");
+        a_.bind("h_rt_ffi_init");
+        a_.subImm(RSP, 0x28);
+        // Phase 1: module handles for every linked DLL.
+        for (size_t i = 0; i < winFfiDlls_.size(); ++i) {
+            const std::string idx = std::to_string(i);
+            const std::string haveHandle = a_.newLabel("ffi_win_have_handle");
+            const std::string storeHandle = a_.newLabel("ffi_win_store_handle");
+            a_.leaSymbol(RCX, dllWideLabels[i]);
+            a_.call("__imp_GetModuleHandleW");
+            a_.test(RAX, RAX);
+            a_.jcc(NE, haveHandle);
+            a_.leaSymbol(RCX, dllWideLabels[i]);
+            a_.call("__imp_LoadLibraryW");
+            a_.test(RAX, RAX);
+            a_.jcc(E, loadFailLabels[i]);
+            a_.mov(R8, RAX);  // preserve the handle across the flag store
+            a_.movImm(RAX, 1);
+            a_.movSymbolStore("h_ffi_win_loaded_" + idx, RAX);
+            a_.mov(RAX, R8);
+            a_.jmp(storeHandle);
+            a_.bind(haveHandle);
+            a_.movImm(R8, 0);
+            a_.movSymbolStore("h_ffi_win_loaded_" + idx, R8);
+            a_.bind(storeHandle);
+            a_.movSymbolStore("h_ffi_win_dll_" + idx, RAX);
+        }
+        // Phase 2: resolve every imported symbol, searching the DLLs in order.
+        for (size_t j = 0; j < ffiImports_.size(); ++j) {
+            const std::string found = a_.newLabel("ffi_win_found");
+            for (size_t i = 0; i < winFfiDlls_.size(); ++i) {
+                a_.movSymbol(RCX, "h_ffi_win_dll_" + std::to_string(i));
+                a_.leaSymbol(RDX, symLabels[j]);
+                a_.call("__imp_GetProcAddress");
+                a_.test(RAX, RAX);
+                a_.jcc(NE, found);
+            }
+            a_.leaSymbol(RDI, failSymMsg[j]);
+            a_.addImm(RDI, 8);  // H String data pointer (length at [label])
+            a_.movSymbolStore("h_ffi_win_fail_msg", RDI);
+            a_.jmp(failCommon);
+            a_.bind(found);
+            a_.movSymbolStore(ffiImports_[j].pltLabel, RAX);
+        }
+        a_.addImm(RSP, 0x28);
+        a_.ret();
+        // Failure paths: remember the message, release any DLLs this call
+        // loaded via LoadLibraryW (GetModuleHandleW handles are not owned),
+        // then panic.
+        for (size_t i = 0; i < winFfiDlls_.size(); ++i) {
+            a_.bind(loadFailLabels[i]);
+            a_.leaSymbol(RDI, failLoadMsg[i]);
+            a_.addImm(RDI, 8);
+            a_.movSymbolStore("h_ffi_win_fail_msg", RDI);
+            a_.jmp(failCommon);
+        }
+        a_.bind(failCommon);
+        for (size_t i = 0; i < winFfiDlls_.size(); ++i) {
+            const std::string skip = a_.newLabel("ffi_win_free_skip");
+            a_.movSymbol(RAX, "h_ffi_win_loaded_" + std::to_string(i));
+            a_.test(RAX, RAX);
+            a_.jcc(E, skip);
+            a_.movSymbol(RCX, "h_ffi_win_dll_" + std::to_string(i));
+            a_.call("__imp_FreeLibrary");
+            a_.bind(skip);
+        }
+        a_.movSymbol(RDI, "h_ffi_win_fail_msg");
+        a_.call("h_rt_panic");
+        a_.ud2();
+        // PE entry: call the resolver, then enter h_entry (which aligns RSP
+        // and calls h_main). Entry RSP%16==8; sub 0x28 -> 0 before the call.
+        a_.bind("h_win_ffi_entry");
+        a_.subImm(RSP, 0x28);
+        a_.call("h_rt_ffi_init");
+        a_.addImm(RSP, 0x28);
+        a_.jmp("h_entry");
+    }
+
     // FFI-only runtime helpers (emitted only when the program declares at
     // least one extern "C" function, so the static ELF path is untouched):
     //   h_rt_str_to_cstr(RDI = H String) -> RAX = NUL-terminated copy
-    //   h_rt_ffi_enter()  : save FS base, switch FS to the glibc TCB
-    //   h_rt_ffi_leave()  : restore FS base (preserves RAX/XMM0)
-    //   h_ffi_entry       : dynamic-ELF entry; captures the ld.so TCB, then
-    //                       jumps to _start (which clears FS for the H runtime)
+    //   x86_64-linux only:
+    //     h_rt_ffi_enter()  : save FS base, switch FS to the glibc TCB
+    //     h_rt_ffi_leave()  : restore FS base (preserves RAX/XMM0)
+    //     h_ffi_entry       : dynamic-ELF entry; captures the ld.so TCB, then
+    //                         jumps to _start (which clears FS for the H runtime)
+    //   x86_64-windows only:
+    //     h_rt_ffi_init     : resolve DLLs/symbols through KERNEL32 (W4)
+    //     h_win_ffi_entry   : PE entry wrapper (init, then h_entry)
     void emitFfiRuntime() {
         // h_rt_str_to_cstr: H strings keep their length at [ptr-8] and are not
         // guaranteed NUL-terminated (concat/slice allocate len+8 bytes), so
@@ -10527,6 +10752,13 @@ struct X64Codegen::Impl {
             a_.mov(RSP, RBP);
             a_.pop(RBP);
             a_.ret();
+        }
+        if (target_ == X64Target::Windows) {
+            // Windows needs no FS-base bridge: the H runtime keeps its thread
+            // identity in a TLS slot (TlsGetValue) and the C runtime owns the
+            // TEB.  Only the DLL/symbol resolver is emitted.
+            emitWinFfiInit();
+            return;
         }
         // h_rt_ffi_enter: read the current FS base (the H thread state: 0 on
         // the main thread) into h_ffi_prev_state, then install the glibc TCB
@@ -11210,17 +11442,17 @@ struct X64Codegen::Impl {
                 break;
             }
         }
-        if (firstExtern && windows) {
-            unsupported(firstExtern->loc,
-                        "extern \"C\" functions / FFI are not supported by the x86_64-windows target yet");
-        }
         if (firstExtern) {
             // Explicit ABI strings are validated against the target before any
             // FFI metadata/header setup. "C" and "sysv" are the same System V
-            // AMD64 ABI on x86_64-linux; "aapcs64"/"win64" are rejected.
+            // AMD64 ABI on x86_64-linux ("aapcs64"/"win64" are rejected);
+            // on x86_64-windows "C" is the Win64 ABI ("win64" is accepted as
+            // an alias by the backend, though Sema currently rejects it
+            // globally; "sysv"/"aapcs64" are rejected).
+            const std::string abiTarget = windows ? "x86_64-windows" : "x86_64-linux";
             for (FnDecl* fn : sem_.top_functions) {
                 if (!fn->is_extern) continue;
-                std::string abiProblem = externAbiTargetProblem(fn->extern_abi, "x86_64-linux");
+                std::string abiProblem = externAbiTargetProblem(fn->extern_abi, abiTarget);
                 if (!abiProblem.empty()) unsupported(fn->loc, abiProblem);
             }
             if (ffi_.includes.empty()) {
@@ -11248,6 +11480,18 @@ struct X64Codegen::Impl {
                 if (!fn->is_extern) continue;
                 auto pit = ffiProtos_.find(fn->ffiSymbol());
                 if (pit == ffiProtos_.end()) continue;
+                if (windows && pit->second.variadic) {
+                    // Win64 varargs need a register-save area and a va_list
+                    // ABI; not implemented. Reject with a clear diagnostic
+                    // instead of emitting a call that would drop the
+                    // variadic arguments.
+                    throw CompileError(
+                        fn->loc,
+                        ffiExternDescription(fn->name, fn->linkNameForDisplay()) +
+                            ": variadic C functions are not supported by the x86_64-windows "
+                            "target yet (declare a fixed-argument prototype or wrap the call "
+                            "in a C helper)");
+                }
                 std::vector<FfiHType> hparams;
                 for (const TypePtr& ptIn : fn->resolved_params) {
                     TypePtr pt = pruneType(ptIn);
@@ -11283,20 +11527,33 @@ struct X64Codegen::Impl {
                         ffiExternDescription(fn->name, fn->linkNameForDisplay()) + ": " + problem);
                 }
             }
-            // Resolve --link / [ffi] libs: locate user DSOs, read DT_SONAME and
-            // build DT_NEEDED + DT_RUNPATH.  Unlocatable -l<name> values and
-            // static archives are reported as unsupported (same messages as
-            // ARM64: "native FFI: ...").
-            if (!resolveFfiLibraries(ffi_.libs, ffi_.searchPaths, ffiLinkPlan_, err)) {
-                unsupported(firstExtern->loc, "native FFI: " + err);
+            if (windows) {
+                // x86_64-windows: --link values map to DLL names loaded at
+                // run time. The build host (usually Linux) cannot inspect
+                // Windows DLL exports, so no compile-time symbol validation
+                // is done; unresolved DLLs/symbols panic at startup with a
+                // deterministic message (see emitWinFfiInit).
+                WindowsFfiLinkPlan plan;
+                if (!resolveWindowsFfiLibraries(ffi_.libs, plan, err)) {
+                    unsupported(firstExtern->loc, "native FFI: " + err);
+                }
+                winFfiDlls_ = plan.dlls;
+            } else {
+                // Resolve --link / [ffi] libs: locate user DSOs, read DT_SONAME and
+                // build DT_NEEDED + DT_RUNPATH.  Unlocatable -l<name> values and
+                // static archives are reported as unsupported (same messages as
+                // ARM64: "native FFI: ...").
+                if (!resolveFfiLibraries(ffi_.libs, ffi_.searchPaths, ffiLinkPlan_, err)) {
+                    unsupported(firstExtern->loc, "native FFI: " + err);
+                }
+                ffiNeeded_ = ffiLinkPlan_.needed;
+                ffiRunpaths_ = ffiLinkPlan_.runpaths;
+                // Globals used by the FFI FS-base bridge (see emitExternCall and
+                // the h_ffi_entry wrapper): ld.so's glibc TCB for the main thread,
+                // and the H thread state saved around each C call.
+                a_.addGlobal("h_ffi_tcb", 0);
+                a_.addGlobal("h_ffi_prev_state", 0);
             }
-            ffiNeeded_ = ffiLinkPlan_.needed;
-            ffiRunpaths_ = ffiLinkPlan_.runpaths;
-            // Globals used by the FFI FS-base bridge (see emitExternCall and
-            // the h_ffi_entry wrapper): ld.so's glibc TCB for the main thread,
-            // and the H thread state saved around each C call.
-            a_.addGlobal("h_ffi_tcb", 0);
-            a_.addGlobal("h_ffi_prev_state", 0);
             ffiMode_ = true;
         }
         auto mainIt = sem_.functions.find("main");
@@ -11376,21 +11633,33 @@ struct X64Codegen::Impl {
             // Import table: exactly the KERNEL32/SHELL32 entry points used by
             // the Windows runtime (W0 write/exit/alloc + W1 args/stdin/env/
             // files/clocks/exec + W2 threads/TLS/SRW/condition variables +
-            // W3 Winsock TCP/DNS/IPv6); no CRT, TEB or GS access.
+            // W3 Winsock TCP/DNS/IPv6); FFI (W4) builds additionally import
+            // the four KERNEL32 dynamic-loader entry points used by
+            // h_rt_ffi_init (GetModuleHandleW, LoadLibraryW, GetProcAddress,
+            // FreeLibrary); they are emitted only when the program declares
+            // extern "C" functions, so non-FFI PE output/import tables are
+            // unchanged; no CRT, TEB or GS access.
+            std::vector<std::string> kernel32 = {
+                "ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc",
+                "ReadFile", "CreateFileW", "CloseHandle", "GetFileAttributesW",
+                "GetCommandLineW", "LocalFree", "WideCharToMultiByte",
+                "MultiByteToWideChar", "GetEnvironmentVariableW",
+                "GetSystemTimeAsFileTime", "QueryPerformanceCounter",
+                "QueryPerformanceFrequency", "Sleep", "CreateProcessW",
+                "CreatePipe", "SetHandleInformation", "DuplicateHandle",
+                "GetCurrentProcess", "WaitForSingleObject", "GetExitCodeProcess",
+                "CreateThread", "ExitThread", "TlsAlloc", "TlsSetValue",
+                "TlsGetValue", "AcquireSRWLockExclusive",
+                "ReleaseSRWLockExclusive", "WakeAllConditionVariable",
+                "SleepConditionVariableSRW"};
+            if (ffiMode_) {
+                kernel32.push_back("GetModuleHandleW");
+                kernel32.push_back("LoadLibraryW");
+                kernel32.push_back("GetProcAddress");
+                kernel32.push_back("FreeLibrary");
+            }
             std::vector<pe64::ImportLibrary> imports = {
-                {"KERNEL32.dll",
-                 {"ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc",
-                  "ReadFile", "CreateFileW", "CloseHandle", "GetFileAttributesW",
-                  "GetCommandLineW", "LocalFree", "WideCharToMultiByte",
-                  "MultiByteToWideChar", "GetEnvironmentVariableW",
-                  "GetSystemTimeAsFileTime", "QueryPerformanceCounter",
-                  "QueryPerformanceFrequency", "Sleep", "CreateProcessW",
-                  "CreatePipe", "SetHandleInformation", "DuplicateHandle",
-                  "GetCurrentProcess", "WaitForSingleObject", "GetExitCodeProcess",
-                  "CreateThread", "ExitThread", "TlsAlloc", "TlsSetValue",
-                  "TlsGetValue", "AcquireSRWLockExclusive",
-                  "ReleaseSRWLockExclusive", "WakeAllConditionVariable",
-                  "SleepConditionVariableSRW"}},
+                {"KERNEL32.dll", kernel32},
                 {"SHELL32.dll", {"CommandLineToArgvW"}},
                 {"WS2_32.dll",
                  {"WSAStartup", "socket", "bind", "listen", "accept", "recv",
@@ -11398,7 +11667,10 @@ struct X64Codegen::Impl {
                   "freeaddrinfo", "WSAGetLastError"}},
             };
             pe64::Options options;
-            auto img = a_.buildPe64("h_entry", imports, options);
+            // Non-FFI builds keep h_entry as the PE entry; FFI builds enter
+            // through h_win_ffi_entry, which resolves the DLL imports before
+            // jumping to h_entry.
+            auto img = a_.buildPe64(ffiMode_ ? "h_win_ffi_entry" : "h_entry", imports, options);
             return img.bytes;
         }
         if (ffiMode_) {

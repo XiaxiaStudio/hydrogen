@@ -226,8 +226,9 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
         }
     }
     if (target == kTargetX86_64 || target == kTargetX86_64Windows) {
-        // x86-64 Linux uses the same FFI metadata (headers, link plan, ABI
-        // overrides); x86_64-windows rejects extern declarations in codegen.
+        // x86-64 Linux and x86_64-windows use the same FFI metadata (headers,
+        // ABI overrides); the Windows backend maps --link to DLLs resolved at
+        // run time through KERNEL32 instead of ELF DT_NEEDED entries.
         const bool windows = target == kTargetX86_64Windows;
         X64Codegen xg(prog, result, std::move(ffi));
         return xg.generate(testMode,
@@ -423,13 +424,17 @@ void printUsage(std::ostream& os) {
        << "SHELL32; print/println/eprintln, panic/assert/exit, strings/arrays/format/\n"
        << "math/parse/Map/Json and args()/stdin/files/env/time/exec/threads/TLS/\n"
        << "Channel/JoinHandle work, and --test-mode builds the test-block runner\n"
-       << "(worker per test; FAILED lines on stderr, summary on stdout). sync\n"
-       << "primitives, atomics, raw pointers, net and FFI are not supported yet; `run`\n"
-       << "cannot run a PE on this host (build it and run it on Windows, e.g. with\n"
-       << "tests/tools/remote_run.py).\n\n"
+       << "(worker per test; FAILED lines on stderr, summary on stdout). extern \"C\" FFI\n"
+       << "loads DLLs dynamically through KERNEL32 (LoadLibraryW/GetProcAddress) with the\n"
+       << "Win64 ABI; sync primitives, atomics, raw pointers and net are not supported\n"
+       << "yet; `run` cannot run a PE on this host (build it and run it on Windows, e.g.\n"
+       << "with tests/tools/remote_run.py).\n\n"
        << "FFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n"
-       << "--link <lib> maps to DT_NEEDED (m/stdc++/c/... or a .so name/path; located DSOs\n"
-       << "are validated and get DT_RUNPATH), --ffi-abi name=kind overrides the C return ABI\n"
+       << "--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\n"
+       << "located DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n"
+       << "(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\n"
+       << "resolve at startup via GetProcAddress and a missing DLL/symbol panics),\n"
+       << "--ffi-abi name=kind overrides the C return ABI\n"
        << "(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n";
 }
 

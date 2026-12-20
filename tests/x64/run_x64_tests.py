@@ -79,10 +79,12 @@ directly or through $HYDROGEN_QEMU (with a clear error when the emulator is
 absent on a non-x86-64 host).  Process arguments are covered too: `args()` is checked
 with real argv values (including empty and space-containing arguments), and
 `run --target=x86_64-linux -- a b` is verified to forward program arguments.
-The x86_64-windows target is checked for its FFI/systems/sync rejections and
-for W2 thread/Channel/JoinHandle/test-mode builds and W3 TCP/DNS/IPv6 builds
-(PE32+ output with the WS2_32 import table; the PEs are executed on real
-Windows by tests/windows/run_windows_tests.py --host and
+The x86_64-windows target is checked for its systems/sync rejections, W2
+thread/Channel/JoinHandle/test-mode builds, W3 TCP/DNS/IPv6 builds (PE32+
+output with the WS2_32 import table) and W4 extern "C" FFI builds (PE32+
+output importing the KERNEL32 dynamic-loader entry points and embedding the
+DLL names; ABI/link/variadic diagnostics stay clear; the PEs are executed on
+real Windows by tests/windows/run_windows_tests.py --host and
 tests/tools/remote_run.py --host).
 
 qemu discovery order: $QEMU_X86_64, /tmp/x64tools/qstatic/usr/bin/
@@ -1132,23 +1134,6 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
             f"exit={p.returncode} stderr={p.stderr!r}",
         )
 
-    # --- x86_64-windows FFI stays clearly unsupported (no PE change) ---
-    win_bin = tmp / "ffi_win.exe"
-    if win_bin.exists():
-        win_bin.unlink()
-    p = run_cmd(
-        [str(HYDROGEN), "build", str(X64_DIR / "extern.hy"), "--target=x86_64-windows",
-         "--include", "stdlib.h", "-o", str(win_bin)],
-        cwd=tmp,
-        env=minimal_env(),
-    )
-    res.check(
-        "ffi/windows-target-unsupported",
-        p.returncode == 1
-        and 'extern "C" functions / FFI are not supported by the x86_64-windows target yet' in p.stderr
-        and not win_bin.exists(),
-        f"exit={p.returncode} stderr={p.stderr!r}",
-    )
 
 
 def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
@@ -1474,6 +1459,134 @@ def test_windows_w3_builds(res: Results, tmp: pathlib.Path) -> None:
         res.check(name, ok, f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={out.exists()}")
 
 
+
+def test_windows_ffi_builds(res: Results, tmp: pathlib.Path) -> None:
+    """W4: extern "C" FFI builds a PE32+ image for x86_64-windows. The PE
+    imports the four KERNEL32 dynamic-loader entry points (GetModuleHandleW/
+    LoadLibraryW/GetProcAddress/FreeLibrary), embeds the linked DLL names in
+    UTF-16LE and the resolved symbol names, and enters through the
+    h_win_ffi_entry wrapper. Non-FFI PEs keep the exact W0-W2 import table
+    (no dynamic-loader imports). Remaining diagnostics (--include required,
+    ELF --link values, variadic prototypes) stay clear; the FFI PEs are
+    executed on real Windows by tests/windows/run_windows_tests.py --host."""
+    env = minimal_env()
+    loader_names = [b"GetModuleHandleW\x00", b"LoadLibraryW\x00",
+                    b"GetProcAddress\x00", b"FreeLibrary\x00"]
+    wide_crt = "ucrtbase.dll".encode("utf-16le")
+
+    def flags_of(hy: pathlib.Path) -> list[str]:
+        flags_file = hy.with_suffix(".flags")
+        return shlex.split(flags_file.read_text(encoding="utf-8")) if flags_file.exists() else []
+
+    cases = [
+        ("windows-target-ffi-extern", X64_DIR / "extern.hy", [b"abs\x00"]),
+        ("windows-target-ffi-float", X64_DIR / "ffi_float.hy", [b"sin\x00", b"fma\x00"]),
+        ("windows-target-ffi-link-name", X64_DIR / "ffi_link_name.hy", [b"strlen\x00", b"atoi\x00"]),
+        ("windows-target-ffi-abi-override", X64_DIR / "ffi_abi_override.hy", [b"atoi\x00"]),
+        ("windows-target-ffi-string", X64_DIR / "ffi_string.hy", [b"getenv\x00", b"strerror\x00"]),
+    ]
+    for name, hy, symbols in cases:
+        out = tmp / f"{name}.exe"
+        if out.exists():
+            out.unlink()
+        p = run_cmd(
+            [str(HYDROGEN), "build", str(hy), "--target=x86_64-windows",
+             "-o", str(out), *flags_of(hy)],
+            cwd=tmp,
+            env=env,
+        )
+        ok = p.returncode == 0 and out.exists() and out.read_bytes()[:2] == b"MZ"
+        detail = f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={out.exists()}"
+        if ok:
+            data = out.read_bytes()
+            missing = [n for n in loader_names + [wide_crt] + symbols if n not in data]
+            ok = not missing
+            detail = f"missing={missing}"
+        res.check(name, ok, detail)
+
+    # Non-FFI builds must not gain the FFI-only imports (PE unchanged).
+    plain = tmp / "windows-target-nonffi-imports.exe"
+    if plain.exists():
+        plain.unlink()
+    p = run_cmd(
+        [str(HYDROGEN), "build", str(X64_DIR / "hello.hy"), "--target=x86_64-windows",
+         "-o", str(plain)],
+        cwd=tmp,
+        env=env,
+    )
+    ok = p.returncode == 0 and plain.exists() and plain.read_bytes()[:2] == b"MZ"
+    detail = f"exit={p.returncode} stderr={p.stderr!r}"
+    if ok:
+        data = plain.read_bytes()
+        leaked = [n for n in loader_names if n in data]
+        ok = not leaked and b"LoadLibraryW" not in data
+        detail = f"ffi_loader_imports_in_plain_pe={leaked}"
+    res.check("windows-target-nonffi-imports-unchanged", ok, detail)
+
+    # --include is still required for extern declarations.
+    inc_hy = tmp / "win_ffi_include_required.hy"
+    inc_hy.write_text('extern "C" fn abs(x: Int) -> Int;\n\nfn main() {\n'
+                      '    println("{}", abs(-1))\n}\n', encoding="utf-8")
+    inc_out = tmp / "win_ffi_include_required.exe"
+    if inc_out.exists():
+        inc_out.unlink()
+    p = run_cmd(
+        [str(HYDROGEN), "build", str(inc_hy), "--target=x86_64-windows", "-o", str(inc_out)],
+        cwd=tmp,
+        env=env,
+    )
+    res.check(
+        "windows-target-ffi-include-required",
+        p.returncode == 1 and "requires at least one header" in p.stderr
+        and not inc_out.exists(),
+        f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={inc_out.exists()}",
+    )
+
+    # ELF/static --link values are rejected for the Windows target.
+    elf_out = tmp / "win_ffi_elf_link.exe"
+    if elf_out.exists():
+        elf_out.unlink()
+    p = run_cmd(
+        [str(HYDROGEN), "build", str(X64_DIR / "extern.hy"), "--target=x86_64-windows",
+         "--include", "stdlib.h", "--link", "libc.so.6", "-o", str(elf_out)],
+        cwd=tmp,
+        env=env,
+    )
+    res.check(
+        "windows-target-ffi-elf-link-rejected",
+        p.returncode == 1
+        and "cannot use --link 'libc.so.6' for the x86_64-windows target" in p.stderr
+        and not elf_out.exists(),
+        f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={elf_out.exists()}",
+    )
+
+    # Variadic C prototypes are rejected on Windows (no Win64 varargs ABI).
+    var_h = tmp / "win_ffi_variadic.h"
+    var_h.write_text("int snprintf(char *buf, unsigned long long n, const char *fmt, ...);\n",
+                     encoding="utf-8")
+    var_hy = tmp / "win_ffi_variadic.hy"
+    var_hy.write_text(
+        'extern "C" fn snprintf(buf: Int, n: Int, fmt: String) -> Int;\n\n'
+        'fn main() {\n    println("{}", snprintf(0, 0, "x"))\n}\n',
+        encoding="utf-8")
+    var_out = tmp / "win_ffi_variadic.exe"
+    if var_out.exists():
+        var_out.unlink()
+    p = run_cmd(
+        [str(HYDROGEN), "build", str(var_hy), "--target=x86_64-windows",
+         "--include", str(var_h), "-o", str(var_out)],
+        cwd=tmp,
+        env=env,
+    )
+    res.check(
+        "windows-target-ffi-variadic-rejected",
+        p.returncode == 1
+        and "variadic C functions are not supported by the x86_64-windows target" in p.stderr
+        and not var_out.exists(),
+        f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={var_out.exists()}",
+    )
+
+
 def main(argv: list[str]) -> int:
     qemu_arg = None
     i = 0
@@ -1516,6 +1629,7 @@ def main(argv: list[str]) -> int:
         test_windows_systems_reject(res, tmp)
         test_windows_w2_builds(res, tmp)
         test_windows_w3_builds(res, tmp)
+        test_windows_ffi_builds(res, tmp)
     return res.summary()
 
 

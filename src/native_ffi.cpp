@@ -160,8 +160,77 @@ bool computeNeededLibs(const std::vector<std::string>& libs, std::vector<std::st
     return true;
 }
 
+bool resolveWindowsFfiLibraries(const std::vector<std::string>& libs,
+                                WindowsFfiLinkPlan& plan, std::string& error) {
+    plan = WindowsFfiLinkPlan{};
+    auto lowerAscii = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    auto endsWith = [](const std::string& s, const std::string& suffix) {
+        return s.size() >= suffix.size() &&
+               s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    auto add = [&](const std::string& dll) {
+        std::string key = lowerAscii(dll);
+        for (const std::string& existing : plan.dlls) {
+            if (lowerAscii(existing) == key) return;
+        }
+        plan.dlls.push_back(dll);
+    };
+    for (const std::string& raw : libs) {
+        std::string v = trim(raw);
+        if (v.empty()) {
+            error = "empty library name for --link";
+            return false;
+        }
+        if (v.rfind("-l", 0) == 0) v = trim(v.substr(2));
+        if (v.empty()) {
+            error = "invalid --link value '" + raw + "'";
+            return false;
+        }
+        const std::string lower = lowerAscii(v);
+        const bool hasPathSep =
+            v.find('/') != std::string::npos || v.find('\\') != std::string::npos;
+        if (endsWith(lower, ".dll")) {
+            add(v);  // bare foo.dll or a path to a DLL: passed to LoadLibraryW verbatim
+            continue;
+        }
+        const bool looksNonDll =
+            hasPathSep || lower.find(".so") != std::string::npos || endsWith(lower, ".a") ||
+            endsWith(lower, ".dylib") || endsWith(lower, ".lib") || endsWith(lower, ".o") ||
+            endsWith(lower, ".obj");
+        if (looksNonDll) {
+            error = "cannot use --link '" + raw +
+                    "' for the x86_64-windows target: expected a DLL name (e.g. 'msvcrt' or "
+                    "'foo.dll') or a path ending in .dll";
+            return false;
+        }
+        if (lower == "c" || lower == "m" || lower == "crt" || lower == "ucrt" ||
+            lower == "ucrtbase") {
+            add("ucrtbase.dll");
+        } else if (lower == "msvcrt") {
+            add("msvcrt.dll");
+        } else {
+            add(v + ".dll");
+        }
+    }
+    // Default CRT: mirrors the implicit libc/libm appended on Linux.
+    add("ucrtbase.dll");
+    return true;
+}
+
 std::string ffiPltLabel(const std::string& symbol) {
     std::string out = "h_plt_";
+    for (unsigned char c : symbol) {
+        if (std::isalnum(c) || c == '_') out += static_cast<char>(c);
+        else out += '_';
+    }
+    return out;
+}
+
+std::string ffiWindowsSlotLabel(const std::string& symbol) {
+    std::string out = "h_ffi_slot_";
     for (unsigned char c : symbol) {
         if (std::isalnum(c) || c == '_') out += static_cast<char>(c);
         else out += '_';
@@ -185,7 +254,10 @@ std::string externAbiTargetProblem(const std::string& abi, const std::string& ta
                "' (supported: \"C\", \"aapcs64\", \"sysv\", \"win64\")";
     }
     if (target == "x86_64-windows") {
-        return "extern \"C\" functions / FFI are not supported by the x86_64-windows target yet";
+        if (abi == "C" || abi == "win64") return "";
+        return "extern \"" + abi +
+               "\" ABI is not supported for the x86_64-windows target (use extern \"C\"; the "
+               "Win64 ABI is the Windows target's \"C\" ABI)";
     }
     if (target == "aarch64-linux") {
         if (abi == "C" || abi == "aapcs64") return "";
