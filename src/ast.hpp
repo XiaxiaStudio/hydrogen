@@ -63,10 +63,24 @@ struct TypeParamDecl {
 // Only top-level functions may carry them; every other item keeps the flags
 // so Sema can report the misuse while the parser stays permissive (the
 // formatter and LSP must still be able to process such declarations).
+// `#[link_name = "symbol"]` (FFI symbol mapping). The parser is permissive:
+// it records the attribute count and whether the argument was a single string
+// literal even when malformed, so the formatter and LSP can still process the
+// file; Sema validates placement, uniqueness, the literal argument and
+// non-emptiness.
+struct LinkNameAttr {
+    int count = 0;             // number of #[link_name] attributes on the item
+    bool hasValue = false;     // an `= ...` argument was present
+    bool stringValue = false;  // the argument was a single string literal
+    std::string value;         // the first string literal argument
+    SourceLoc loc;             // location of the first attribute
+};
+
 struct HookAttrs {
     bool panicHandler = false;
     bool globalAllocator = false;
     SourceLoc loc;
+    LinkNameAttr linkName;  // misplaced `#[link_name]` (Sema rejects)
 };
 
 struct Param {
@@ -352,6 +366,21 @@ struct FnDecl {
     bool attrPanicHandler = false;
     bool attrGlobalAllocator = false;
     SourceLoc attrLoc;
+    // `#[link_name = "symbol"]` mapping for extern declarations (validated by
+    // Sema; see LinkNameAttr).
+    LinkNameAttr linkName;
+
+    // True when this extern declaration has a valid `#[link_name = "..."]`
+    // mapping to a non-empty C symbol.
+    bool hasLinkName() const {
+        return linkName.count == 1 && linkName.stringValue && !linkName.value.empty();
+    }
+    // C symbol imported for an extern declaration: the `#[link_name]` mapping
+    // when present, otherwise the H function name. Prototype/ABI metadata
+    // lookups and the dynamic ELF import use this symbol.
+    std::string ffiSymbol() const { return hasLinkName() ? linkName.value : name; }
+    // The mapped symbol for diagnostics (empty when there is no mapping).
+    std::string linkNameForDisplay() const { return hasLinkName() ? linkName.value : std::string(); }
 
     // Filled by semantic analysis.
     int owner_id = -1;

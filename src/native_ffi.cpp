@@ -173,6 +173,35 @@ bool cAbiIsWideInt(CAbiRet ret) {
     return ret == CAbiRet::S64 || ret == CAbiRet::U64;
 }
 
+std::string ffiExternDescription(const std::string& hName, const std::string& linkName) {
+    std::string out = "extern \"C\" function '" + hName + "'";
+    if (!linkName.empty()) out += " (link_name '" + linkName + "')";
+    return out;
+}
+
+std::string externAbiTargetProblem(const std::string& abi, const std::string& target) {
+    if (abi != "C" && abi != "aapcs64" && abi != "sysv" && abi != "win64") {
+        return "unknown extern ABI '" + abi +
+               "' (supported: \"C\", \"aapcs64\", \"sysv\", \"win64\")";
+    }
+    if (target == "x86_64-windows") {
+        return "extern \"C\" functions / FFI are not supported by the x86_64-windows target yet";
+    }
+    if (target == "aarch64-linux") {
+        if (abi == "C" || abi == "aapcs64") return "";
+        return "extern \"" + abi +
+               "\" ABI is not supported for the aarch64-linux target (use extern \"C\" or extern "
+               "\"aapcs64\")";
+    }
+    if (target == "x86_64-linux") {
+        if (abi == "C" || abi == "sysv") return "";
+        return "extern \"" + abi +
+               "\" ABI is not supported for the x86_64-linux target (use extern \"C\" or extern "
+               "\"sysv\")";
+    }
+    return "";
+}
+
 // ===========================================================================
 // Phase 2: C header parsing, ABI inference, and DSO/link validation
 // ===========================================================================

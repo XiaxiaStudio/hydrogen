@@ -221,3 +221,10 @@ raw_free(p,size)
 v
 }
 }
+#[link_name="strlen"]
+extern "aapcs64" fn fmt_strlen(s:String)->Int;
+#[link_name="atoi"]
+extern "sysv" fn fmt_atoi(s:String)->Int
+fn fmt_ffi_demo(s:String)->Int{
+fmt_strlen(s)+fmt_atoi(s)
+}

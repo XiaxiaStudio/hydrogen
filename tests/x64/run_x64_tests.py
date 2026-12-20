@@ -871,7 +871,10 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
     DT_RUNPATH, .dynsym imports), --ffi-abi precedence (CLI override > header
     prototype > raw default), no-SONAME DSO fallback, missing library, static
     archive, the --include requirement, running from another cwd via
-    DT_RUNPATH, and x86_64-windows FFI staying unsupported.
+    DT_RUNPATH, explicit ABI validation across targets ("sysv" rejected on
+    aarch64-linux, "aapcs64"/"win64" rejected on x86_64-linux, "win64"
+    rejected everywhere; see also tests/x64/ffi/ffi_sysv_alias.hy and
+    ffi_abi_aapcs64_rejected.hy), and x86_64-windows FFI staying unsupported.
     """
     ffi_dir = FFI_DIR
     dso = ffi_dir / "libhffi_dso.so"
@@ -1088,6 +1091,41 @@ def test_ffi(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
             good = False
             detail += "compiler wrote an output binary for a rejected program\n"
         res.check(name, good, detail)
+
+    # --- explicit ABI validation across targets ---
+    # "C" and the target's native alias are accepted: "aapcs64" on
+    # aarch64-linux is covered by tests/run/ffi_abi_aapcs64.hy and "sysv" on
+    # x86_64-linux by tests/x64/ffi/ffi_sysv_alias.hy. Cross-ABI calls are not
+    # implemented: sysv is rejected for aarch64-linux, aapcs64/win64 for
+    # x86_64-linux (tests/x64/ffi/ffi_abi_aapcs64_rejected.hy), and win64 is
+    # rejected everywhere.
+    abi_cases = [
+        ("ffi/abi-sysv-rejected-aarch64", "aarch64-linux",
+         'extern "sysv" fn abs(x: Int) -> Int;\n\nfn main() {\n    println("{}", abs(-1))\n}\n',
+         'extern "sysv" ABI is not supported for the aarch64-linux target'),
+        ("ffi/abi-win64-rejected-aarch64", "aarch64-linux",
+         'extern "win64" fn abs(x: Int) -> Int;\n\nfn main() {\n    println("{}", abs(-1))\n}\n',
+         'extern "win64" ABI is not supported yet'),
+        ("ffi/abi-win64-rejected-x64", TARGET,
+         'extern "win64" fn abs(x: Int) -> Int;\n\nfn main() {\n    println("{}", abs(-1))\n}\n',
+         'extern "win64" ABI is not supported yet'),
+    ]
+    for name, tgt, src, needle in abi_cases:
+        src_path = tmp / (name.replace("/", "_") + ".hy")
+        src_path.write_text(src, encoding="utf-8")
+        out_bin = tmp / (name.replace("/", "_") + ".bin")
+        if out_bin.exists():
+            out_bin.unlink()
+        p = run_cmd(
+            [str(HYDROGEN), "build", str(src_path), f"--target={tgt}", "-o", str(out_bin)],
+            cwd=tmp,
+            env=minimal_env(),
+        )
+        res.check(
+            name,
+            p.returncode == 1 and needle in p.stderr and not out_bin.exists(),
+            f"exit={p.returncode} stderr={p.stderr!r}",
+        )
 
     # --- x86_64-windows FFI stays clearly unsupported (no PE change) ---
     win_bin = tmp / "ffi_win.exe"

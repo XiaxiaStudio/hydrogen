@@ -343,10 +343,67 @@ Parser::ItemAttrs Parser::parseAttributes() {
             }
             continue;
         }
+        if (name.text == "link_name") {
+            // `#[link_name = "symbol"]` (FFI symbol mapping). Parsed
+            // permissively: a missing/non-string argument, a trailing
+            // expression, empty strings and duplicates are recorded for Sema
+            // to diagnose so the formatter and LSP can still process the file.
+            LinkNameAttr& ln = attrs.linkName;
+            if (ln.count == 0) ln.loc = hash.loc;
+            ++ln.count;
+            const bool first = ln.count == 1;
+            auto skipToBracket = [&]() {
+                int depth = 0;
+                while (!check(TokKind::Eof)) {
+                    if (check(TokKind::RBracket) && depth == 0) break;
+                    if (check(TokKind::LParen) || check(TokKind::LBracket) ||
+                        check(TokKind::LBrace)) {
+                        ++depth;
+                    } else if (check(TokKind::RParen) || check(TokKind::RBracket) ||
+                               check(TokKind::RBrace)) {
+                        if (depth > 0) --depth;
+                    }
+                    advance();
+                }
+            };
+            if (match(TokKind::Eq)) {
+                if (check(TokKind::StringLit)) {
+                    const Token& sym = advance();
+                    if (first) {
+                        ln.hasValue = true;
+                        ln.stringValue = true;
+                        ln.value = sym.text;
+                    }
+                    if (!check(TokKind::RBracket)) {
+                        // e.g. `#[link_name = "a" + "b"]`: not a single literal.
+                        if (first) {
+                            ln.stringValue = false;
+                            ln.value.clear();
+                        }
+                        skipToBracket();
+                    }
+                } else if (!check(TokKind::RBracket)) {
+                    if (first) {
+                        ln.hasValue = true;
+                        ln.stringValue = false;
+                    }
+                    skipToBracket();
+                }
+            } else if (!check(TokKind::RBracket)) {
+                // e.g. `#[link_name("x")]` (no '=').
+                if (first) {
+                    ln.hasValue = true;
+                    ln.stringValue = false;
+                }
+                skipToBracket();
+            }
+            expect(TokKind::RBracket, "']' to close #[link_name] attribute");
+            continue;
+        }
         if (name.text != "repr") {
             error(name, "unknown attribute '" + name.text +
-                            "' (supported: #[repr(...)], #[panic_handler], "
-                            "#[global_allocator])");
+                            "' (supported: #[repr(...)], #[link_name = \"...\"], "
+                            "#[panic_handler], #[global_allocator])");
         }
         if (attrs.reprLoc.line == 0) attrs.reprLoc = hash.loc;
         expect(TokKind::LParen, "'(' after 'repr'");
@@ -415,11 +472,13 @@ void Parser::parseItem(Program& prog) {
     hooks.panicHandler = attrs.panicHandler;
     hooks.globalAllocator = attrs.globalAllocator;
     hooks.loc = attrs.panicHandler ? attrs.panicLoc : attrs.globalLoc;
+    hooks.linkName = attrs.linkName;
     auto attachFnAttrs = [&](const FnDeclPtr& fn) {
         rejectRepr();
         fn->attrPanicHandler = attrs.panicHandler;
         fn->attrGlobalAllocator = attrs.globalAllocator;
         fn->attrLoc = hooks.loc;
+        fn->linkName = attrs.linkName;
     };
     if (checkIdent("unsafe")) {
         if (peek(1).kind != TokKind::KwFn) {
@@ -582,8 +641,10 @@ FnDeclPtr Parser::parseExternFnDecl() {
     const Token& kw = expect(TokKind::KwExtern);
     if (!check(TokKind::StringLit)) errorHere("expected ABI string after 'extern'");
     std::string abi = advance().text;
-    if (abi != "C") error(kw, "only extern \"C\" is supported");
-    const Token& fnKw = expect(TokKind::KwFn);
+    // Known ABI names and target applicability are validated by Sema (and the
+    // backend for per-target rules); the parser accepts any string literal so
+    // diagnostics have a source location and fmt/LSP can still parse the file.
+    expect(TokKind::KwFn);
     const Token& name = expectIdent("function name");
     auto fn = std::make_shared<FnDecl>();
     fn->name = name.text;
@@ -593,7 +654,10 @@ FnDeclPtr Parser::parseExternFnDecl() {
     fn->type_params = parseGenericParams();
     fn->params = parseParams();
     if (match(TokKind::Arrow)) fn->ret_type = parseType();
-    if (check(TokKind::LBrace)) error(fnKw, "extern functions cannot have a body");
+    if (check(TokKind::LBrace)) {
+        // Parsed permissively; Sema rejects extern declarations with a body.
+        fn->body = parseBlock();
+    }
     if (!match(TokKind::Semicolon) && !atLineEnd()) {
         errorHere("expected ';' or a newline after extern function declaration");
     }
