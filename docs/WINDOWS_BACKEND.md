@@ -1,6 +1,6 @@
 # x86-64 Windows 后端实施设计（PE64 / Win64）
 
-> 状态：**W0 + W1 已实现并在真实 Windows 上验证**（W0 2026-12-19，W1 2026-12-20）；W2–W5 待做。当前已有：独立 PE64 写入器 `src/pe64.*`、PE64 目标构建器 `x64::Asm::buildPe64()`（`src/x64_win.cpp`）、`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）、Win64 运行时的 `h_rt_write`/`h_rt_exit`/`h_rt_alloc` 与入口 `h_entry`、W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec`（`emitX64WinIoRuntime`，KERNEL32 24 个 + SHELL32 1 个导入）、`tests/windows/` 17 个夹具（16 golden + 196 KiB 大输出）与本地结构测试 `tests/windows/run_windows_tests.py`（本地 289 项 / 含真机 291 项；真机 16 golden 夹具 + 大输出全部通过）、SSH 远程夹具运行器 `tests/tools/remote_run.py`（Windows 文件捕获 + WSL 传输）。W1 真机结果与限制见 §10。目标机 `win`：Windows 11 专业工作站版、OpenSSH Server、PowerShell 5.1、WSL2（`docker-desktop` x86-64）。
+> 状态：**W0 + W1 + W2 已实现并在真实 Windows 上验证**（W0 2026-12-19，W1 2026-12-20，W2 2026-12-20）；W3–W5 待做。当前已有：独立 PE64 写入器 `src/pe64.*`、PE64 目标构建器 `x64::Asm::buildPe64()`（`src/x64_win.cpp`）、`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）、Win64 运行时的 `h_rt_write`/`h_rt_exit`/`h_rt_alloc`（W2 起由 `h_rt__alloc_lock` SRW 锁保护，可多线程并发）与入口 `h_entry`、W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec`（`emitX64WinIoRuntime`，KERNEL32 24 个 + SHELL32 1 个导入）、W2 的线程/TLS 线程身份/`JoinHandle`/`Channel<T>`/worker panic 捕获/test 模式（`emitX64WinThreadRuntime`；新增 KERNEL32 9 个导入 → 共 KERNEL32 33 个 + SHELL32 1 个）、`hydrogen build --test-mode` 生成 test-block 运行器 PE、`tests/windows/` 25 个夹具（24 golden + 196 KiB 大输出，含 5 个 W2 线程/Channel/panic 夹具与 3 个 `--test-mode` 夹具）与本地结构测试 `tests/windows/run_windows_tests.py`（本地 422 项 / 含真机 424 项；真机 24 golden 夹具 + 大输出全部通过）、SSH 远程夹具运行器 `tests/tools/remote_run.py`（Windows 文件捕获 + WSL 传输）。W1/W2 真机结果与限制见 §10/§11。目标机 `win`：Windows 11 专业工作站版、OpenSSH Server、PowerShell 5.1、WSL2（`docker-desktop` x86-64）。
 >
 > 相关：[CROSS_PLATFORM.md](CROSS_PLATFORM.md)（§4 ABI、§5 平台抽象、§6 SSH→Windows 验证、§7 W0–W5）、[PE64_DESIGN.md](PE64_DESIGN.md)、[X64_BACKEND.md](X64_BACKEND.md)、[1.0_PLAN.md](1.0_PLAN.md)。
 
@@ -10,15 +10,15 @@
 
 - **W0**：PE64 接入 x64 代码生成；入口 `h_entry`；`println`/`eprintln` 经 kernel32 `WriteFile` 输出；panic 输出到 stderr 并 `ExitProcess(101)`；`assert`、`exit`；OOM panic 文本一致。
 - **W1**（已完成，见 §10）：`args()`、stdin `read_line`、环境变量、堆（VirtualAlloc bump）、`read_file`/`write_file`、`clock`/`monotonic_ms`/`sleep`、`exec`（CreateProcessW+管道）；全部 H 核心语言/标准库语义（复用现有 x64 生成器）。
-- **W2**：线程（CreateThread + TLS）、`spawn`/`JoinHandle`、`Channel`/`JoinHandle`、同步、`test` 模式（worker panic 捕获，输出/退出码与 Linux 一致）。
+- **W2**（已完成，见 §11）：线程（CreateThread + TLS 线程身份）、`spawn`/`JoinHandle`、`Channel<T>`（无界/有界/try/close）、worker panic 捕获、`test` 模式（test block 在 worker 线程运行，`FAILED: msg` 捕获，输出/退出码与 Linux 一致）。同步原语（`Mutex`/`RwLock`/`Condvar`/`Once`）**未**在 W2 实现，仍按目标诊断拒绝。
 - **W3**：Winsock2（`ws2_32`）TCP/DNS/IPv6、JSON/Map 等剩余运行时（Map 若已在 x64 Linux 实现则直接复用）。
 - **W4**：FFI（`LoadLibraryW`/`GetProcAddress`、Win64 C ABI 调用点/回调、`--link` DLL 解析）、调试/栈回溯（可选）。
 - **W5**：图形/音频后端（User32/GDI32/WinMM，见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §5.3）。
 
 ## 2. 目标接入与构建管线
 
-- **target 解析**（已实现）：`src/main.cpp` 接受 `x86_64-windows`（别名 `x86-64-windows`、`x64-windows`、`win64`）；`--target` 缺省仍为 host；`hydrogen build --target=x86_64-windows` 的默认输出名为 `<stem>.exe`（显式 `-o` 原样使用）；`hydrogen run --target=x86_64-windows`（及 `test --target=x86_64-windows`）在非 Windows 主机上给出清晰错误并以非零退出，不会尝试运行 PE（`run` 的提示指向 `hydrogen build --target=x86_64-windows -o prog.exe` 与 `tests/tools/remote_run.py`；`test` 提示 `x64 backend: test mode not yet supported for the x86_64-windows target`）。
-- **代码生成复用**（已实现）：`X64Codegen` 继续使用 `x64::Asm` 发射全部代码/数据；`X64Target::Linux | Windows`（`src/x64.hpp`）经 `X64Codegen::generate(testMode, target)` 传给 `emitX64Runtime` 与 `emitX64Start`（默认 Linux，既有调用者不变）；所有 H→H ABI、闭包、泛型、trait、Map/方法等生成逻辑**不变**（H 内部 ABI 跨平台统一，见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §4.1）。Windows 目标下 W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec` 直接复用现有调用方生成逻辑、调用同名 `h_rt_*` 标签（由 `emitX64WinIoRuntime` 提供的 KERNEL32/SHELL32 版本）；`extern "C"`/FFI、`test` 模式、线程/Channel/同步原语、原子/裸指针/布局（W2–W4 与系统切片）与 TCP（W3）仍给出清晰的 `x86_64-windows target` 诊断且不写二进制。
+- **target 解析**（已实现）：`src/main.cpp` 接受 `x86_64-windows`（别名 `x86-64-windows`、`x64-windows`、`win64`）；`--target` 缺省仍为 host；`hydrogen build --target=x86_64-windows` 的默认输出名为 `<stem>.exe`（显式 `-o` 原样使用）；`hydrogen run --target=x86_64-windows`（及 `test --target=x86_64-windows`）在非 Windows 主机上给出清晰错误并以非零退出，不会尝试运行 PE（`run` 的提示指向 `hydrogen build --target=x86_64-windows -o prog.exe` 与 `tests/tools/remote_run.py`；W2 起 `test --target=x86_64-windows` 提示用 `hydrogen build --test-mode --target=x86_64-windows -o tests.exe` 构建 test-block 运行器 PE 并在 Windows 上运行，`hydrogen build --test-mode` 为新增的构建标志）。
+- **代码生成复用**（已实现）：`X64Codegen` 继续使用 `x64::Asm` 发射全部代码/数据；`X64Target::Linux | Windows`（`src/x64.hpp`）经 `X64Codegen::generate(testMode, target)` 传给 `emitX64Runtime` 与 `emitX64Start`（默认 Linux，既有调用者不变）；所有 H→H ABI、闭包、泛型、trait、Map/方法等生成逻辑**不变**（H 内部 ABI 跨平台统一，见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §4.1）。Windows 目标下 W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec` 与 W2 的 `spawn`/`channel`/`Channel` 方法/`JoinHandle::join`/test 模式直接复用现有调用方生成逻辑、调用同名 `h_rt_*` 标签（由 `emitX64WinIoRuntime` / `emitX64WinThreadRuntime` 提供的 KERNEL32/SHELL32 版本）；`extern "C"`/FFI、同步原语（`Mutex`/`RwLock`/`Condvar`/`Once`）、原子/裸指针/布局（W3/W4 与系统切片）与 TCP（W3）仍给出清晰的 `x86_64-windows target` 诊断且不写二进制。
 - **PE64 输出**（已实现于 `src/x64_win.cpp`；`x64::Asm::buildPe64(entryLabel, imports, options)`）：
   1. 输入：`entryLabel`（`h_entry`）、目标 imports（DLL → 函数名列表）、PE `Options`。
   2. 布局：`.text` = 代码（`Asm::code`）+ 末尾 8 字节对齐的导入 stub 区（每个 import 一个 8 字节槽）；`.data` = `Asm::data`（字符串/全局；含 `h_heap_ptr`/`h_heap_end`/`h_argc`/`h_argv` 等）；PE 入口 = `.text` 中 entryLabel 偏移。
@@ -58,7 +58,7 @@
 | `h_rt_now_ms` / `h_rt_monotonic_ms` / `h_rt_clock` / `h_rt_sleep_ms`（W1） | `clock_gettime` / `clock_gettime` / `clock_gettime` / `nanosleep` | **已实现（W1）**：`GetSystemTimeAsFileTime`（1601-01-01 100ns 刻度减去 116444736000000000 后 /10000 → Unix ms）；`QueryPerformanceCounter`/`QueryPerformanceFrequency`（首次缓存 QPF，整数秒 + 余数换算避免乘法溢出）；`clock()` 首次调用记录 QPC 纳秒到期并返回 0.0（与 Linux 相同为"自首次调用起"的单调秒），之后 `(qpc_ns - epoch)/1e9`；`Sleep(DWORD)`（`ms<=0` 立即返回） |
 | `h_rt_exec`（W1） | `fork`+`execvp`+`pipe`+`wait4` | **已实现（W1）**：见 §10.3；`CreatePipe`+`CreateProcessW`+`ReadFile` 至 EOF+`WaitForSingleObject`+`GetExitCodeProcess`，退出码 0→`Ok(stdout)`，非 0→`Err("command failed with exit code <N>")`，无法启动→127，`CreatePipe` 失败→`Err("pipe: failed")` |
 
-其余 `h_rt_*`（字符串/数组/格式化/数学/parse/option/fmod/…）完全不直接 syscall，**原样复用**；`emitX64Runtime(a, rt, platform)` 仅按平台发射上述替代实现与入口。`emitX64IoRuntime(a, target)` 先发射可移植的 `h_rt_realloc`/`h_rt_io_make_block`/`h_rt_io_make_err1`/`h_rt_io_make_err2`/`h_rt_io_err_num`/`h_rt_io_to_cstr`，随后 Windows 目标转调 `emitX64WinIoRuntime`（`src/x64_runtime.cpp`）发射 W1 的 KERNEL32/SHELL32 版本，Linux 继续发射系统调用版本；调用方生成逻辑与标签命名完全共享。线程与网络运行时仍只在 Linux 发射（Windows 代码生成期拒绝）。
+其余 `h_rt_*`（字符串/数组/格式化/数学/parse/option/fmod/…）完全不直接 syscall，**原样复用**；`emitX64Runtime(a, rt, platform)` 仅按平台发射上述替代实现与入口。`emitX64IoRuntime(a, target)` 先发射可移植的 `h_rt_realloc`/`h_rt_io_make_block`/`h_rt_io_make_err1`/`h_rt_io_make_err2`/`h_rt_io_err_num`/`h_rt_io_to_cstr`，随后 Windows 目标转调 `emitX64WinIoRuntime`（`src/x64_runtime.cpp`）发射 W1 的 KERNEL32/SHELL32 版本，Linux 继续发射系统调用版本；调用方生成逻辑与标签命名完全共享。线程/`JoinHandle`/`Channel`/panic 捕获运行时按平台发射：Linux 为 clone/mmap/futex/arch_prctl 版本，Windows（W2）为 `emitX64WinThreadRuntime` 的 CreateThread/TLS/SRW+CONDITION_VARIABLE 版本（见 §11）；网络运行时仍只在 Linux 发射（Windows 代码生成期拒绝，W3）。
 
 注意事项：
 - Win64 调用需要 32B shadow space 且 `call` 前 RSP%16==0；H 内部 ABI 调用者已保证 `call` 前 RSP%16==0 → 被调用入口 RSP%16==8；在运行时函数内调用 `__imp_*` 前需 `sub rsp, 0x28`（8 对齐补偿 + 32B shadow）或等价安排，并保存所需非易失寄存器。W0 实现：`h_rt_write` 用 `push rbx; sub rsp,0x30`（shadow `[rsp..0x1f]`、5th arg `[rsp+0x20]`、written `[rsp+0x28]`），`h_rt_alloc` 用 `push rbx; sub rsp,0x20`，`h_rt_exit` 用 `sub rsp,0x28`，均满足 call 前 RSP%16==0；入口 `h_entry` 为 `and rsp,-16; call h_main; sub rsp,0x20; mov ecx,eax; call __imp_ExitProcess; ud2`（Windows 加载器入口 RSP%16==8）。
@@ -66,7 +66,7 @@
 - `VirtualAlloc` 失败返回 NULL（非负 errno）；OOM 判断改为 NULL/溢出检查；堆上限与 Linux 对齐（`panic: out of memory`）。
 - panic 退出码 101、普通退出码 `h_main` 返回值（0/1 等）与 Linux 一致；`h_rt_exit` 不再返回。
 - 退出码宽度：Windows 进程退出码是传给 `ExitProcess` 的 32 位 `UINT`（`h_main` 返回值/`exit(code)` 的低 32 位，完整保留）；Linux shell 的 `wait` 状态只保留低 8 位。W0 测试值 0/7/42/101 在两边一致。
-- 线程/同步（W2）：`CreateThread`/`WaitForSingleObject`/`GetExitCodeThread`；TLS 用 `TlsAlloc`/`TlsGetValue`/`TlsSetValue`（线程身份/panic 状态/FFI 桥）；Channel 用 `SRWLOCK`+`CONDITION_VARIABLE` 或 `CRITICAL_SECTION`+`SleepConditionVariableCS`；`JoinHandle` 等待线程句柄并重抛 panic。
+- 线程/TLS/Channel（W2，已实现）：`CreateThread`/`ExitThread`/`WaitForSingleObject`（`JoinHandle` 等待线程句柄并重抛 panic）；TLS 用 `TlsAlloc`/`TlsSetValue`/`TlsGetValue`（线程身份：worker 的 `ThreadState*`，主线程不设置 → `h_rt_panic` 据此区分主线程/worker）；Channel 与 `h_rt__alloc_lock` 用零初始化的 `SRWLOCK`（`SRWLOCK_INIT`）+ `CONDITION_VARIABLE`（`CONDITION_VARIABLE_INIT`，`SleepConditionVariableSRW`/`WakeAllConditionVariable`）。详见 §11.2–§11.3。
 - 网络（W3）：`ws2_32`（`WSAStartup`、`getaddrinfo`、`socket/connect/send/recv/bind/listen/accept/closesocket`、`WSAGetLastError`）；DNS 交系统 `getaddrinfo`（与 Linux 自研 DNS 的差异文档化）；回环测试优先。
 - 文件（W1，已实现）：`CreateFileW`/`ReadFile`/`WriteFile`/`CloseHandle`/`GetFileAttributesW`（目录识别；未使用 `SetFilePointerEx`/`GetFileSizeEx`/`DeleteFileW`）；UTF-8↔UTF-16（`MultiByteToWideChar`/`WideCharToMultiByte`，CP_UTF8；非法 UTF-8 或超长路径按无法打开报错）；错误文本与 Linux 一致（见 §10.3）。
 - 时间（W1，已实现）：`GetSystemTimeAsFileTime` → `now_ms`（Unix 纪元 ms）；`QueryPerformanceCounter`/`QueryPerformanceFrequency` → `monotonic_ms` 与 `clock`；`Sleep` → `sleep_ms`。
@@ -78,8 +78,8 @@
 
 - **纯语言夹具**：`tests/x64/*.hy` 在 Windows 上应输出与 Linux 一致（argv 数量/内容、panic 文本、退出码一致）；用 `remote_run.py --platform windows --target x86_64-windows --suite x64` 在真实 Windows 运行；必要时用 `.win.out/.win.exit/.win.err` 覆盖（须记录理由）。
 - **平台内建夹具**（路径/环境/进程/时间/网络/文件权限）：Windows 语义不同的用 `.win.*` 覆盖或单独 `tests/windows/` 夹具；不弱化 Linux golden。
-- **结构验证**（已实现）：`tests/windows/run_windows_tests.py` 在 Linux 本地构建全部 17 个 `tests/windows/*.hy` 夹具，独立解析 PE：头/节/导入目录/ILT/IAT/Hint-Name/KERNEL32 24 个 + SHELL32 1 个导入（2 个 DLL 描述符 + 终止符）/`FF 25 rel32` 桩与 IAT 目标/`h_entry` 指令序列与 ExitProcess 调用/无重定位与非 ASLR/段大小；并检查 CLI（`--target` 别名、默认 `.exe`、Linux ELF 不变、`run`/`test` 诊断、W1 内建构建成功、W2 spawn/channel 与 W3 tcp 与 FFI 的清晰拒绝、未知目标诊断），再编译运行 `tests/tools/x64_pe_test.cpp`（`buildPe64` 单测，含 Abs64+DIR64、未对齐拒绝、RIP 相对 `movAbs`、重复/未定义 import 等；元数据加固后 60 项）。`--host win` 额外用 `remote_run.py` 在真实 Windows 上跑全部夹具（含 196608 字节单次写出的大输出，经 `--expect-out-file` 比较，以及 W1 夹具的 `.args`/`.in` 传输）。
-- **真实运行在 `win` 上做（Windows 11）**：`remote_run.py --host win --target x86_64-windows --platform windows --fixture tests/windows/hello.hy` 等；`--suite x64` 可跑 `tests/x64/*.hy` 中在 Windows 目标可构建的全部 132 个夹具（W1 后包含 `args`/`clock_epoch`/`io`/`runtime_io_edges`/`sys_builtins`；后两者有 `.win.out` 覆盖，见 §10.4）；其余夹具依赖 W2–W4/系统切片/TCP，仍按设计给出清晰的 `x86_64-windows target` 诊断。**注意**：主机上的 360 Safe 会把部分新构建的未签名 EXE 判为病毒并拦截/隔离（现象见 §7.3），测试前需与用户协调把远程测试目录（`%TEMP%/hydrogen-remote` 或 `HYDROGEN_REMOTE_DIR`）加入白名单；不要关闭或绕过安全软件，也不要在报毒期间反复执行新 EXE。
+- **结构验证**（已实现）：`tests/windows/run_windows_tests.py` 在 Linux 本地构建全部 25 个 `tests/windows/*.hy` 夹具（其中 3 个 test-mode 夹具用 `--test-mode` 构建），独立解析 PE：头/节/导入目录/ILT/IAT/Hint-Name/KERNEL32 33 个 + SHELL32 1 个导入（2 个 DLL 描述符 + 终止符；IAT 8*(34+2)=288 字节）/`FF 25 rel32` 桩与 IAT 目标/`h_entry` 指令序列与 ExitProcess 调用/无重定位与非 ASLR/段大小；并检查 CLI（`--target` 别名、默认 `.exe`、Linux ELF 不变、`run`/`test` 诊断、W1 内建构建成功、W2 spawn/channel/test-mode 构建成功、sync 与 W3 tcp 与 FFI 的清晰拒绝、未知目标诊断），再编译运行 `tests/tools/x64_pe_test.cpp`（`buildPe64` 单测，含 Abs64+DIR64、未对齐拒绝、RIP 相对 `movAbs`、重复/未定义 import 等；元数据加固后 60 项）。`--host win` 额外用 `remote_run.py` 在真实 Windows 上跑全部夹具（含 196608 字节单次写出的大输出，经 `--expect-out-file` 比较，以及 W1 夹具的 `.args`/`.in` 传输，test-mode 夹具经 `.flags` 传 `--test-mode`）。
+- **真实运行在 `win` 上做（Windows 11）**：`remote_run.py --host win --target x86_64-windows --platform windows --fixture tests/windows/hello.hy` 等；`--suite x64` 可跑 `tests/x64/*.hy` 中在 Windows 目标可构建的全部 152 个夹具（W1 后包含 `args`/`clock_epoch`/`io`/`runtime_io_edges`/`sys_builtins`；后两者有 `.win.out` 覆盖，见 §10.4；W2 后新增 `bounded_channel_*`/`channel*`/`thread*`/`threads*`/`unbounded_channel_try_send`/`dyn_trait_containers`/`iterator_early_exit` 等 20 个）；其余 60 个夹具依赖同步原语/原子/裸指针/TCP/FFI，仍按设计给出清晰的 `x86_64-windows target` 诊断。**注意**：主机上的 360 Safe 会把部分新构建的未签名 EXE 判为病毒并拦截/隔离（现象见 §7.3），测试前需与用户协调把远程测试目录（`%TEMP%/hydrogen-remote` 或 `HYDROGEN_REMOTE_DIR`）加入白名单；不要关闭或绕过安全软件，也不要在报毒期间反复执行新 EXE。
 - **真实 Windows 验证**：`win` 主机（OpenSSH + PowerShell 5.1）；`remote_run.py --transport-test --exe ... --expect-exit/--expect-out` 可用于任意 PE 冒烟；`pe64_run_smoke` 已实测导入/退出码。
 - **非目标**：Windows ARM64（1.x）、DLL 导出、SEH/C++ 异常、`.pdata` 展开（调试/回溯 L1 可选）、MSVC CRT/libc 依赖、图形驱动/GPU；不依赖 Wine。
 
@@ -89,7 +89,7 @@
 |---|---|---|
 | **W0**（已完成，见 §7） | target 接入；`buildPe64`；`h_entry`；Windows 版 `h_rt_write`/`h_rt_exit`/`h_rt_alloc`（+ 复用 panic）；最小 imports（ExitProcess/WriteFile/GetStdHandle/VirtualAlloc） | 真机：hello stdout 正确、退出码 0；panic 退出 101 且 stderr `panic: boom`；assert/exit/eprintln/UTF-8/空输出/纯语言运行时/大输出通过；PE 结构测试（本地）；ARM64 364 / golden 237 / x64 130 / corpus 145 回归不变 |
 | **W1**（已完成，见 §10） | args（CommandLineToArgvW+UTF-8）、stdin、env、文件、时间、exec、W2 诊断保持 | 真机：`tests/windows/` 16 golden 夹具 + 196 KiB 大输出通过（含 args/env/stdin/files/time/clock/exec）；`remote_run.py --suite x64` 的 132 个可构建夹具全绿；`.win.*` 覆盖记录见 §10.4 |
-| **W2** | 线程/TLS/Channel/JoinHandle、panic 捕获、test 模式 | 线程/channel/test 夹具真机通过；stability（worker panic） |
+| **W2**（已完成，见 §11） | 线程（CreateThread + TLS 线程身份）、`spawn`/`JoinHandle`、`Channel<T>`（无界/有界/try/close）、worker panic 捕获、test 模式（`--test-mode`）；同步原语仍拒绝 | 真机：`tests/windows/` 25 夹具（含 5 个 W2 线程/Channel/panic + 3 个 test-mode）+ 大输出通过；`remote_run.py --suite x64` 的 152 个可构建夹具全绿；`tests/x64/run_x64_tests.py` 的 Windows W2 构建/拒绝检查通过；stability 44/0 |
 | **W3** | Winsock TCP/DNS/IPv6、exec、JSON/Map 等剩余运行时 | 回环网络/exec/JSON 夹具真机通过 |
 | **W4** | FFI DLL/LoadLibrary/回调、栈回溯可选 | FFI 夹具真机通过（DLL 可构建于 Windows 或预置测试 DLL） |
 | **W5** | User32/GDI32/WinMM 图形/音频、无头帧缓冲 | 无头像素 golden（SSH 可验）；真实窗口/音频在交互桌面手动验证（SSH Session 0 不可见） |
@@ -263,3 +263,92 @@ PE 结构保持：`.text/.data/.idata/.rsrc`、无重定位/非 ASLR、入口 `h
 - `docs/CHANGELOG.md`：新增 Windows W1 条目（功能、导入表 KERNEL32 24 + SHELL32 1、测试计数、真机结果、限制摘要）。
 - `docs/SPEC.md`：§9 内建语义无需修改（Windows 与既有语义一致；平台差异见本文 §10.5）。
 - `docs/X64_BACKEND.md`：可加一句 Windows W1 交叉引用到本文 §10。
+
+---
+
+## 11. W2 实施结果（2026-12-20）
+
+### 11.1 提交与文件
+
+分支 `feat/win-w2`（基线 `main` `5ae9141`；未 push）：
+
+- `src/x64_runtime.cpp`：
+  - 新增 `emitX64WinThreadRuntime()`（KERNEL32 Win64 ABI）：`h_rt_thread__lock`/`h_rt_thread__unlock`（`AcquireSRWLockExclusive`/`ReleaseSRWLockExclusive`）、`h_rt_thread_spawn`（`CreateThread`）、`h_win_thread_entry`（Win64 线程过程）、`h_rt_thread_join_capture`/`h_rt_thread_join`（`WaitForSingleObject` + `xchg` 认领 error）、`h_rt_channel_new`/`_new_cap`/`_send`/`_try_send`/`_recv`/`_try_recv`/`_close`/`_is_closed`/`_is_empty`/`_len`（零初始化 SRWLOCK + CONDITION_VARIABLE）。
+  - Windows `h_rt_panic` 改为线程感知（TLS 线程身份，见 §11.3）。
+  - `emitX64WinAlloc` 加 `h_rt__alloc_lock` SRW 锁；`h_rt__alloc_lock` 全局对 Linux/Windows 都发射；`emitX64Runtime` 按目标发射 `emitX64ThreadRuntime`（Linux）或 `emitX64WinThreadRuntime`（Windows）。
+  - 修复 `h_rt_alloc` 调用 Win32 API 的栈帧对齐（`sub rsp,0x20`；见 §11.4/§11.5 的并发崩溃定位记录）。
+- `src/x64_codegen.cpp`：移除 Windows 的 `spawn`/`channel`/`Channel` 方法/`JoinHandle` 方法/test 模式拒绝（类型检查中 Channel/JoinHandle 的 Windows 拒绝一并移除）；导入表新增 9 个 KERNEL32 项（§11.2）；sync 原语、原子/裸指针/布局、TCP（W3）、FFI（W4）拒绝保持不变。
+- `src/main.cpp`：新增 `hydrogen build --test-mode`（以及 `run`/`test` 接受该标志）生成 test-block 运行器；`hydrogen test --target=x86_64-windows` 的非 Windows 主机诊断改为提示用 `--test-mode` 构建；帮助文本更新到 W2 状态。
+- `src/x64_runtime.hpp`：运行时注释更新（W2 Windows 线程运行时、布局、锁/条件变量、TLS）。
+- `tests/windows/`：新增 8 个夹具：`threads`、`channel`、`bounded_blocking`、`worker_panic`、`channel_closed_panic`（线程/Channel/有界阻塞/worker panic/关闭 panic）与 `testmode_pass`/`testmode_mixed`/`testmode_empty`（各带 `.flags` = `--test-mode`）；`run_windows_tests.py` 更新导入表为 KERNEL32 33 + SHELL32 1、CLI 检查改为 W2 构建成功 + `--test-mode` 构建 + sync 拒绝、test-mode 夹具检查 `.data` 运行器字符串，真机 `remote_run.py` 调用自动读取 `.flags`。
+- `tests/x64/run_x64_tests.py`：新增 `test_windows_w2_builds`（`thread_handle`/`channel_basic`/`thread_panic_join`/`bounded_channel_multi`/`test_blocks/core --test-mode` 的 Windows PE 构建 + sync 拒绝检查，共 6 项）；FFI/systems 拒绝检查保持不变。
+- `docs/WINDOWS_BACKEND.md`：本节与 §1–§5 状态更新；README/SPEC/CHANGELOG 的同步建议见 §11.6。
+
+### 11.2 导入表
+
+`buildPe64("h_entry", imports, options)` 仍带 2 个 DLL 描述符 + 终止符（`.idata` 目录大小 60 字节）；IAT `8*(34+2)=288` 字节；PE 结构 `.text/.data/.idata/.rsrc`、无重定位/非 ASLR、`h_entry` 序列与 `tests/tools/x64_pe_test.cpp` 1082 项单测均不变。W2 新增 KERNEL32 导入 9 个：
+
+| DLL | 函数 | 用途 |
+|---|---|---|
+| KERNEL32.dll | CreateThread, ExitThread | W2：`spawn` 创建 worker / worker 正常结束与 panic 结束（`WaitForSingleObject` 沿用 W1 的 `exec` 导入） |
+| KERNEL32.dll | TlsAlloc, TlsSetValue, TlsGetValue | W2：线程身份（worker 的 `ThreadState*`；主线程不设置） |
+| KERNEL32.dll | AcquireSRWLockExclusive, ReleaseSRWLockExclusive | W2：分配器锁与 Channel 锁（零初始化 SRWLOCK） |
+| KERNEL32.dll | WakeAllConditionVariable, SleepConditionVariableSRW | W2：Channel 阻塞/唤醒（零初始化 CONDITION_VARIABLE） |
+
+W0/W1 的 24 个 KERNEL32 + SHELL32 `CommandLineToArgvW` 保持不变，合计 KERNEL32 33 个 + SHELL32 1 个。
+
+### 11.3 运行时语义（与 Linux 对齐点）
+
+- **线程（`spawn`）**：`h_rt_thread_spawn(closure)` 分配 64 字节 `ThreadState`（清零、closure 存入偏移 0），在 `h_win_tls_lock`（SRW）下惰性 `TlsAlloc` 全局 TLS 索引，再调用 `CreateThread(NULL, 1 MiB, h_win_thread_entry, state, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL)`。worker 栈为 **1 MiB 预留、按需提交**，与 Linux/ARM64 的 1 MiB 线程栈对齐（PE 主线程栈仍为 W0 的 8 MiB 预留）；`CreateThread` 失败或 `TlsAlloc` 失败都以 `failed to create thread` panic（Linux 对应 `clone` 失败文本）。`h_win_thread_entry` 先把 `state` 写入 TLS，再以 H ABI 调用闭包（`R10 = closure+8`、RDI/RSI/RDX/RCX/R8/R9/R11=0、XMM0–7=0，与 Linux spawn 相同），正常返回后置 `done=1` 并 `ExitThread(0)`。
+- **TLS / 线程身份**：进程级单个 TLS 索引（`h_win_tls_index` 初值 `TLS_OUT_OF_INDEXES` 为未分配哨兵，首次 spawn 在 `h_win_tls_lock` 下分配，进程生命周期内不 `TlsFree`）。worker 在 `h_win_thread_entry` 中 `TlsSetValue(index, state)`；主线程从不设置，`TlsGetValue` 返回 NULL——等价于 Linux 主线程 FS base==0。`h_rt_panic` 读 `h_win_tls_index` + `TlsGetValue`：主线程 → `panic: <msg>\n` 到 stderr + `ExitProcess(101)`；worker → 把消息数据指针存入 `state->error`、`state->done=1`、`ExitThread(0)`（不取锁、不分配、不打印）；join 时在主线程/join 调用者线程重抛。H 目前没有用户可见的线程局部变量/`thread_local` 语法，W2 的 TLS 仅用于运行时线程身份（与未来的 FFI 桥）。
+- **`JoinHandle`**：H 的 `JoinHandle` 只有 `join()`（`is_closed` 是 `Channel` 的方法；Linux/ARM64 后端也只有 `join`）。`h_rt_thread_join_capture` 轮询 `done`，为 0 时 `WaitForSingleObject(thread_handle, INFINITE)`；`done=1` 后用 `xchg` 认领并清空 `error`，因此重复 join 返回 0、并发 joiner 只有一个观察到 panic（与 Linux 相同）。`join()` 对非 0 error 以 `jmp h_rt_panic` 重抛（消息/退出码与 Linux 逐字一致；`thread_panic_join` 验证）。worker 退出码恒为 0（panic 由 error 字段传递，Linux worker 的 `exit(60)` 也是 0）。ThreadState 与线程 HANDLE 在进程生命周期内保留、不 `CloseHandle`（Linux 的线程栈/ThreadState 也不回收）。
+- **分配器**：`h_rt_alloc` 在 Windows 上由 `h_rt__alloc_lock`（零初始化 SRWLOCK）保护整个 bump/扩展序列；OOM 路径先解锁再 panic（worker OOM 不会把分配器锁死）；`h_rt_realloc` 经 `h_rt_alloc` 同样安全。LIFO/块头/16 字节对齐/`kAllocSizeLimit`/`panic: out of memory` 与 W0/Linux 相同。
+- **Channel<T>**：56 字节布局与 Linux/ARM64 完全一致（lock 0 / head 8 / tail 16 / closed 24 / seq 32 / cap 40 / count 48）。Windows 把 lock 解释为零初始化 **SRWLOCK**（`SRWLOCK_INIT` = 0）、seq 解释为零初始化 **CONDITION_VARIABLE**（`CONDITION_VARIABLE_INIT` = 0）；FIFO 链表、`count`/`cap`、关闭标志、返回值语义相同。`send`/`recv` 在满/空时 `SleepConditionVariableSRW(cv, lock, INFINITE, 0)`（原子释放锁并睡眠，返回时重新持有）；每次 enqueue/dequeue/close 后 `WakeAllConditionVariable`（对应 Linux `FUTEX_WAKE` INT_MAX）；有界 channel 的 `recv` 仅在有界时唤醒（可能阻塞的发送者），与 Linux 相同。`try_send` 关闭时 panic `send() on a closed channel`、满时返回 false；`send` 关闭时 panic；`recv` 关闭且空时 panic `recv() on a closed empty channel`；`try_recv` 关闭且空返回 `None`；`channel(0)`/负容量 panic `channel capacity must be positive`；元素在锁外经 `clone_fn` 深拷贝（聚合值语义）。所有 panic 文本、退出码与 Linux x64/ARM64 逐字一致。
+- **`hydrogen build --test-mode`**：生成 test-block 运行器 PE：每个 `test` 块编译为 `h_test_<n>`，运行器为每个测试 `spawn` 一个 worker 并用 `join_capture` 等待；worker panic（`assert(false)`/`panic("msg")`）被捕获为 `test <name> ... FAILED: <msg>`（stderr）并继续后续测试；通过测试输出 `test <name> ... ok`（stdout）；最后 `N passed, M failed`（stdout）并返回退出码 0/1；无测试时 `no tests found`（stdout）且 exit 0——与 Linux `hydrogen test`/native test mode 的输出格式和退出码一致。`hydrogen test --target=x86_64-windows` 在非 Windows 主机上仍不能运行 PE，给出清晰诊断并提示用 `--test-mode` 构建（见 §11.5）。
+- **并发与唤醒**：SRW 锁非递归，所有路径不重入同一把锁；条件变量等待循环重查条件，允许虚假唤醒；`h_rt_write`（`WriteFile`）与分配器为线程安全；H 语言层面的共享数据竞争仍是用户责任（Windows 尚无原子/同步原语，W3+）；跨线程 stdout 输出可能按写入粒度交错（与 Linux 相同）。
+
+### 11.4 验证结果
+
+本地（ARM64 Linux 主机；`make clean && make -j4` **0 警告**）：
+
+- `python3 tests/run_tests.py`：**594 passed, 0 failed**。
+- `python3 tests/native_diff.py --write-report`：**385/385 passed, 0 failed**（报告仅时间/哈希 churn，已恢复）。
+- `unshare -rn bash -c 'ip link set lo up 2>/dev/null; python3 tests/x64/run_x64_tests.py'`：**257 passed, 0 failed**（原 251 + 6 项 Windows W2 构建/拒绝检查；netns 用于避开宿主 39320 端口占用）。
+- `python3 tests/x64_corpus_audit.py`：**total=194 matched=182 unsupported=12 failures=0**。
+- `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过。
+- `make test-pe64`：**1082 C++ checks + 10 fixtures / 3802 Python checks，0 failures**；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**；`python3 tests/x64_large_frame_diff.py`：**cases=20 failures=0**。
+- `python3 tests/windows/run_windows_tests.py`（仅本地）：**422 passed, 0 failed**（25 个夹具 × 16 项构建/PE 结构/校验和/资源/导入检查 = 400 + 3 项 test-mode 运行器字符串 + 17 项 CLI/诊断 + `x64_pe_test` 2 项）。
+- `bash tests/run_sanitizers.sh`：**未在本地完成**（多 agent 共享 4 核 CPU，sanitized 编译器构建过慢并被 lead 中止；由 lead 在合并后的 main 上统一运行）；本次未完成 sanitizer 验证。
+- `python3 tests/tools/remote_run_selftest.py`：**20 passed, 0 failed**；带 `--windows-host win --windows-remote-dir F:/H/hydrogen-remote`：**22 passed, 0 failed**（本次未改 `remote_run.py`，仅作回归）。
+
+真实 Windows（主机 `win`，运行目录 `F:/H/hydrogen-remote`，360 信任区，无新 HIPS 事件）：
+
+- `python3 tests/windows/run_windows_tests.py --host win --remote-dir F:/H/hydrogen-remote`：**424 passed, 0 failed**（本地 422 + `windows/fixtures` 24 个 golden 夹具 + `windows/large-196kib` 196608 字节输出）；24 个 golden 中 3 个 test-mode 夹具（`testmode_pass`/`testmode_mixed`/`testmode_empty`）经 `.flags` 用 `--test-mode` 构建的 PE 在真机运行通过。
+- `python3 tests/tools/remote_run.py --host win --target x86_64-windows --platform windows --remote-dir F:/H/hydrogen-remote --suite x64 --filter <152 个可构建夹具>`：**152 passed, 0 failed, 0 skipped**（W1 的 132 + W2 解锁的 20 个线程/Channel 夹具：`bounded_channel_*` 5、`channel*` 6、`thread_handle`/`thread_panic`/`thread_panic_join`/`threads`/`threads_shared` 5、`unbounded_channel_try_send` 1、`dyn_trait_containers`/`iterator_early_exit` 2、`dyn_trait_value_semantics` 1；其余 60 个依赖 sync/atomics/pointer/TCP/FFI 仍被清晰拒绝）。
+- `python3 tests/tools/remote_run.py --host win --target x86_64-windows --platform windows --remote-dir F:/H/hydrogen-remote --suite run --strict-build --filter '^run/(bounded_channel_|thread_|threads|unbounded_channel_try_send)'`：**12 passed, 0 failed, 0 skipped**（`tests/run` 的 W2 线程/Channel 夹具）。
+- 额外 test-mode 抽测：`tests/x64/test_blocks/{core,fail,panic,empty}.hy` 用 `hydrogen build --test-mode --target=x86_64-windows` 生成的 4 个 PE 在真机通过：`core` 输出 4 行 `ok` + `4 passed, 0 failed`、exit 0；`fail` 输出 `test good ... ok` + `1 passed, 1 failed`、stderr `test bad ... FAILED: assertion failed`、exit 1；`panic` 输出 `1 passed, 1 failed`、stderr `test boom ... FAILED: worker boom`、exit 1；`empty` 输出 `no tests found`、exit 0。
+- 嵌套 `spawn` 抽测（worker 内 spawn + join 孙线程，经过 TLS 线程身份与 Channel）：真机通过（输出 `nested=7 8 9`）。
+- 并发压力抽测（每个 8 轮，全部通过）：`bounded_channel_multi` 4 生产者×50 + 2 消费者×100（cap 2）；4 生产者/4 消费者无界 Channel；分配器压力（2/4 worker 各 3000 次数组分配）；2 worker 字符串分配；2 生产者有界 Channel；1 生产者/1 消费者有界 Channel。
+- 调试记录：压力测试最初暴露 `0xC0000005`（事件日志：`ntdll.dll` 偏移 0x3bc46 命中 `RtlReleaseSRWLockExclusive`）与偶发挂起；根因是 `h_rt_alloc` 帧 `sub rsp,0x28` 使 Win32 API 调用前 RSP%16==8（Win64 要求 0），单线程快速路径不暴露、多线程争用进入慢路径时崩溃；改为 `sub rsp,0x20` 后全部压力通过。**该问题只影响 W2 新增的并发分配路径，W0/W1 单线程程序不受影响。**
+- 失败/重试：无 360 拦截或 Start-Process 瞬时错误（本轮真实 Windows 运行期间）。
+
+### 11.5 限制与偏差（诚实清单）
+
+- **线程栈**：worker 以 `STACK_SIZE_PARAM_IS_A_RESERVATION` 预留 1 MiB、按需提交，镜像 Linux/ARM64 的 1 MiB 线程栈；PE 主线程栈保持 8 MiB 预留（W0）。worker 中深递归超过 1 MiB 会栈溢出（Linux 同样 1 MiB，不会自动增长）；未做 guard-page 溢出测试/自定义栈大小。
+- **线程资源**：ThreadState、线程 HANDLE、TLS 索引均不回收（进程生命周期），无 detach/取消 API；worker 退出码恒为 0（panic 走 `state->error`）。线程 HANDLE 不 `CloseHandle`。
+- **TLS**：仅运行时线程身份单槽；H 没有用户 `thread_local` 语法；`TlsFree` 未调用；`TlsSetValue` 失败被忽略（仅进程 TLS 槽耗尽等极端情况）。
+- **`JoinHandle`**：只有 `join()`；H 的 `JoinHandle` 没有 `is_closed`（`is_closed` 是 `Channel` 的）；重复 join 第一次认领 error 后返回 0（与 Linux 一致）。worker 在 join 之后才真正从 OS 退出也是可能的（`done=1` 先于 `ExitThread` 发布；与 Linux 先置 done 再 `exit(60)` 一致）。
+- **同步原语/原子/裸指针**：Windows 仍拒绝 `Mutex`/`RwLock`/`Condvar`/`Once`、原子/Ordering/fence、`unsafe`/裸指针/`volatile`/`layout`/`repr`（`tests/x64` 的 `sync_*`/`systems_*` 与 `tests/run` 的 `sync_*` 仍不可在 Windows 构建）；因此 H 在 Windows 上除 Channel/JoinHandle 外没有共享可变状态同步手段，共享数据竞争仍是 UB。同步原语/原子留待后续阶段（非 W2 范围）。
+- **Channel 唤醒**：`WakeAllConditionVariable` 唤醒全部等待者（对应 Linux FUTEX_WAKE INT_MAX），有惊群但语义正确；`try_send`/`try_recv` 仍获取阻塞式 SRW 锁（临界区很短），非无锁实现；无缓冲 `channel()`（cap=0）是"无界"而不是会合点（与 Linux/ARM64 一致）。锁依赖零初始化等于 `SRWLOCK_INIT`/`CONDITION_VARIABLE_INIT`（Windows 文档语义；真实 Windows 11 压力测试验证）。
+- **test 模式**：`hydrogen test --target=x86_64-windows` 在非 Windows 主机上仍不能运行 PE（输出清晰诊断并提示 `--test-mode` 构建）；test 运行器 PE 需在 Windows 上执行（或 `remote_run.py`）。`hydrogen build --test-mode` 是新增构建标志，也可用于 Linux 目标；`test` 运行器仍按 test 声明顺序执行，panic 输出到 stderr、ok 到 stdout；输出格式与 Linux/ARM64 一致。
+- **惰性全局初始化竞争**：`args()`（`h_win_args_ready`）、`clock()`/`monotonic_ms()`（QPF 缓存）、`h_win_clock_start_ns` 等 W1 惰性初始化未加锁；多个 worker 同时首次调用它们可能存在竞争（Linux 的 `args()` 在 `_start` 预先捕获，无此问题）。W2 测试未覆盖并发首次 `args()`/`clock()`；建议后续为这些初始化加锁或改为启动时完成。
+- **输出**：多线程 `h_rt_write` 按写入粒度交错；控制台代码页限制同 §10.5。
+- **导入表**：9 个新 KERNEL32 导入静态存在于每个 Windows PE（与 W1 固定导入表相同，未做按需/延迟导入）；SRW/CONDITION_VARIABLE API 需要 Windows Vista+（目标机 Windows 11；更低版本未测）。
+- **验证范围**：真实 Windows 仅在 Windows 11 主机 `win` 上验证；无 `.pdata`/SEH 展开（线程访问冲突仍以 `0xC0000005` 等退出，如调试记录）；未测试 Windows Server/其他架构/Windows ARM64。
+
+### 11.6 文档同步建议（lead 合并时）
+
+- `README.md`：x86-64 Windows 状态更新为 "W0+W1+W2"；特性列表补充线程/TLS 线程身份/Channel/JoinHandle/worker panic/test 模式与 `hydrogen build --test-mode`；计数更新（`tests/windows` 25 夹具、本地 422 / 含真机 424；`tests/x64` 真机 152/152；`tests/x64/run_x64_tests.py` 257/0）；注明 sync/atomics/pointers/TCP/FFI 仍待做与 1 MiB worker 栈、线程资源不回收、惰性初始化竞争等限制。
+- `docs/CHANGELOG.md`：新增 Windows W2 条目（功能、导入表 KERNEL32 33 + SHELL32 1、`--test-mode` 构建标志、测试计数、真机结果、限制摘要，含 `h_rt_alloc` 栈对齐修复记录）。
+- `docs/SPEC.md`：§9 内建语义无需修改（Windows 与既有语义一致；线程/TLS/panic/test 平台差异见本文 §11.5）。
+- `docs/X64_BACKEND.md`：更新 Windows 状态引用（W2 已完成，交叉引用本文 §11）；其中 "test mode is not supported by the x86_64-windows target yet" 等 Windows 描述已过时。

@@ -2170,34 +2170,44 @@ void emitX64WinExit(Asm& a) {
 // VirtualAlloc.  Same block layout and OOM semantics as the Linux version:
 // 16-byte header with the total size at [ret-8], size limit and overflow
 // checks, OOM (including a failed VirtualAlloc) panics with "out of memory".
+// Thread-safe (W2): the bump/region-expansion sequence is protected by the
+// global SRW lock h_rt__alloc_lock (zero-initialized = SRWLOCK_INIT), so
+// concurrent allocations from several workers never hand out the same block.
+// The OOM paths release the lock before panicking.
 void emitX64WinAlloc(Asm& a, X64RuntimeData& data) {
     a.bind("h_rt_alloc");
     std::string have = a.newLabel("alloc_have");
     std::string lenOk = a.newLabel("alloc_lenok");
     std::string lenOk2 = a.newLabel("alloc_lenok2");
     std::string oom = a.newLabel("alloc_oom");
-    std::string oomSaved = a.newLabel("alloc_oomsaved");
+    std::string oomLocked = a.newLabel("alloc_oomlocked");
     a.movImm(RAX, kAllocSizeLimit);
     a.cmp(RDI, RAX);
-    a.jcc(A, oom);  // unsigned: negative or huge size
+    a.jcc(A, oom);  // unsigned: negative or huge size (no lock held yet)
     // total = (size + 16-byte header + 15) & ~15; always >= 16
     a.addImm(RDI, 31);
     a.andImm(RDI, -16);
-    a.mov(R8, RDI);  // total
+    // Frame: entry RSP%16==8; push rbp -> 0; push rbx -> 8; push r12 -> 0;
+    // sub 0x20 -> 0 (32B shadow space for the API calls; 0x20 is a multiple
+    // of 16 so the alignment is preserved).
+    a.push(RBP);
+    a.mov(RBP, RSP);
+    a.push(RBX);
+    a.push(R12);
+    a.subImm(RSP, 0x20);
+    a.mov(RBX, RDI);  // total
+    a.leaSymbol(RDI, "h_rt__alloc_lock");
+    a.call("h_rt_thread__lock");
     a.movSymbol(R9, "h_heap_ptr");
     a.movSymbol(R10, "h_heap_end");
     a.mov(RAX, R9);
-    a.add(RAX, R8);
+    a.add(RAX, RBX);
     a.cmp(RAX, R9);
-    a.jcc(B, oom);  // wrapped
+    a.jcc(B, oomLocked);  // wrapped
     a.cmp(RAX, R10);
     a.jcc(BE, have);
     // Expand: VirtualAlloc(NULL, max(total, 16 MiB),
     //                      MEM_COMMIT|MEM_RESERVE (0x3000), PAGE_READWRITE (4)).
-    // Entry RSP%16==8; push rbx -> 0; sub 0x20 -> 0 (32-byte shadow space).
-    a.push(RBX);
-    a.subImm(RSP, 0x20);
-    a.mov(RBX, R8);  // total (RBX is H callee-saved; restored below)
     a.mov(RDX, RBX);
     a.movImm(RAX, kMmapThreshold);
     a.cmp(RDX, RAX);
@@ -2209,7 +2219,7 @@ void emitX64WinAlloc(Asm& a, X64RuntimeData& data) {
     a.movImm(R9, 4);       // PAGE_READWRITE
     a.call("__imp_VirtualAlloc");
     a.test(RAX, RAX);
-    a.jcc(E, oomSaved);
+    a.jcc(E, oomLocked);
     a.mov(R9, RAX);  // chunk base
     // region length = max(total, 16 MiB), recomputed now that RAX holds base
     a.mov(RDX, RBX);
@@ -2223,18 +2233,25 @@ void emitX64WinAlloc(Asm& a, X64RuntimeData& data) {
     a.movSymbolStore("h_heap_end", R10);
     a.mov(R8, RBX);  // total
     a.add(RAX, R8);  // new = base + total
-    a.addImm(RSP, 0x20);
-    a.pop(RBX);
-    a.jmp(have);
-    a.bind(oomSaved);
-    a.addImm(RSP, 0x20);
-    a.pop(RBX);
-    a.jmp(oom);
     a.bind(have);
     a.movSymbolStore("h_heap_ptr", RAX);  // bump top
-    a.mov(Mem::at(R9, 8), R8);            // chunk header: total at [chunk+8]
-    a.lea(RAX, Mem::at(R9, 16));          // return chunk+16 (16-byte aligned)
+    a.mov(Mem::at(R9, 8), RBX);           // chunk header: total at [chunk+8]
+    a.lea(R12, Mem::at(R9, 16));          // return chunk+16 (16-byte aligned)
+    a.leaSymbol(RDI, "h_rt__alloc_lock");
+    a.call("h_rt_thread__unlock");
+    a.mov(RAX, R12);
+    a.lea(RSP, Mem::at(RBP, -16));
+    a.pop(R12);
+    a.pop(RBX);
+    a.pop(RBP);
     a.ret();
+    a.bind(oomLocked);
+    a.leaSymbol(RDI, "h_rt__alloc_lock");
+    a.call("h_rt_thread__unlock");
+    a.lea(RSP, Mem::at(RBP, -16));
+    a.pop(R12);
+    a.pop(RBX);
+    a.pop(RBP);
     a.bind(oom);
     loadStrChars(a, RDI, data.msgOom);
     a.jmp("h_rt_panic");
@@ -8816,6 +8833,18 @@ constexpr uint32_t X64_ONCE_SIZE = 16;
 
 constexpr uint64_t X64_THREAD_STACK_BYTES = 1ULL << 20;  // 1 MiB
 
+// Windows W2 thread runtime: ThreadState keeps the thread HANDLE at offset 48
+// (the Linux layout's tid field at 40 is unused on Windows; CreateThread gets
+// lpThreadId = NULL).  Worker stacks mirror the Linux/ARM64 1 MiB thread
+// stacks: CreateThread reserves 1 MiB (STACK_SIZE_PARAM_IS_A_RESERVATION) and
+// commits on demand.  The PE main-thread stack keeps the 8 MiB reserve set by
+// pe64::Options.
+constexpr uint32_t X64_TS_HANDLE = 48;
+constexpr uint64_t X64_WIN_THREAD_STACK_BYTES = 1ULL << 20;  // 1 MiB reserve
+constexpr uint64_t X64_WIN_STACK_RESERVE = 0x00010000ULL;    // STACK_SIZE_PARAM_IS_A_RESERVATION
+constexpr uint64_t X64_WIN_INFINITE = 0xFFFFFFFFULL;
+constexpr uint64_t X64_TLS_OUT_OF_INDEXES = 0xFFFFFFFFULL;
+
 constexpr uint64_t X64_CLONE_FLAGS =
     (1ULL << 8) |   // CLONE_VM
     (1ULL << 9) |   // CLONE_FS
@@ -10086,6 +10115,672 @@ void emitX64ThreadRuntime(Asm& a, X64RuntimeData& data) {
             a.pop(RBX);
             a.ret();
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows W2 runtime: threads, TLS thread identity, JoinHandle and Channel
+// (KERNEL32, Win64 ABI).
+//
+// Mirrors the Linux/ARM64 thread runtime above: the same ThreadState (64
+// bytes; closure 0, stack_base 8, stack_size 16, error 24, done 32, tid 40,
+// plus the Windows thread HANDLE at 48), Channel (56 bytes) and queue node
+// (16 bytes) layouts, the same FIFO queue protocol, return values and panic
+// messages.
+//
+// Differences from Linux (syscall -> Win32):
+//   clone/mmap/exit  -> CreateThread(NULL, 1 MiB, h_win_thread_entry, state,
+//                       STACK_SIZE_PARAM_IS_A_RESERVATION, NULL) /
+//                       ExitThread(0).  Worker stacks mirror the Linux/ARM64
+//                       1 MiB thread stacks (1 MiB reserved, committed on
+//                       demand); the PE main stack stays 8 MiB reserved.
+//   FS base (tls)    -> one process-wide TLS slot allocated lazily with
+//                       TlsAlloc under the h_win_tls_lock SRW lock; each
+//                       worker stores its ThreadState* with TlsSetValue in
+//                       h_win_thread_entry, the main thread never sets it
+//                       (TlsGetValue returns NULL), the exact analogue of the
+//                       Linux main thread's FS base == 0.
+//   futex wait/wake  -> SRW lock + CONDITION_VARIABLE.  The Channel's lock
+//                       word (offset 0) is a zero-initialized SRWLOCK
+//                       (SRWLOCK_INIT) and the seq word (offset 32) is a
+//                       zero-initialized CONDITION_VARIABLE
+//                       (CONDITION_VARIABLE_INIT); blocking send/recv use
+//                       SleepConditionVariableSRW(INFINITE) and every
+//                       enqueue/dequeue/close uses WakeAllConditionVariable,
+//                       matching the Linux futex wake-all protocol.  The
+//                       allocator's h_rt__alloc_lock is the same zeroed SRW
+//                       lock.
+//   spinlock         -> AcquireSRWLockExclusive/ReleaseSRWLockExclusive
+//                       (h_rt_thread__lock/unlock); these are blocking and
+//                       recursive acquisition is never done.
+// Join: the joiner polls state->done; while 0 it waits on the worker HANDLE
+// with WaitForSingleObject(handle, INFINITE).  The worker stores error, then
+// done=1, then calls ExitThread(0); x86 TSO store order makes error visible
+// to a joiner that observes done=1.  The error field is claimed with xchg so
+// repeated joins return 0 (same as Linux).  The thread HANDLE is retained for
+// the process lifetime (the Linux stacks/ThreadStates are never freed either).
+//
+// Public labels (same names and H ABI as Linux):
+//   h_rt_thread__lock/unlock, h_rt_thread_spawn, h_rt_thread_join,
+//   h_rt_thread_join_capture, h_rt_channel_new, h_rt_channel_new_cap,
+//   h_rt_channel_send/try_send/recv/try_recv/close/is_closed/is_empty/len.
+// Internal: h_win_thread_entry (Win64 thread proc), h_win_tls_index,
+//   h_win_tls_lock.
+// ---------------------------------------------------------------------------
+void emitX64WinThreadRuntime(Asm& a) {
+    using namespace x64;
+    std::string msgSendClosed = a.addString("send() on a closed channel");
+    std::string msgRecvClosed = a.addString("recv() on a closed empty channel");
+    std::string msgCap = a.addString("channel capacity must be positive");
+    std::string msgCloneFail = a.addString("failed to create thread");
+    // TLS slot holding the current worker's ThreadState* (TLS_OUT_OF_INDEXES
+    // until the first spawn allocates it) and the SRW lock that serializes
+    // the lazy TlsAlloc.  A zeroed SRWLOCK equals SRWLOCK_INIT.
+    a.addGlobal("h_win_tls_index", X64_TLS_OUT_OF_INDEXES);
+    a.addGlobal("h_win_tls_lock", 0);
+
+    // -----------------------------------------------------------------
+    // Lock helpers.  SRW locks are zero-initialized (SRWLOCK_INIT); the H
+    // ABI passes the lock address in RDI.  Both helpers clobber only
+    // caller-saved registers (RAX/RCX/RDX/R8-R11), so callers may keep
+    // live state in RBX/R12-R15.
+    // -----------------------------------------------------------------
+    {
+        a.bind("h_rt_thread__lock");
+        a.subImm(RSP, 0x28);  // entry RSP%16==8 -> 0, 32B shadow space
+        a.mov(RCX, RDI);
+        a.call("__imp_AcquireSRWLockExclusive");
+        a.addImm(RSP, 0x28);
+        a.ret();
+    }
+    {
+        a.bind("h_rt_thread__unlock");
+        a.subImm(RSP, 0x28);
+        a.mov(RCX, RDI);
+        a.call("__imp_ReleaseSRWLockExclusive");
+        a.addImm(RSP, 0x28);
+        a.ret();
+    }
+
+    // -----------------------------------------------------------------
+    // Threads: CreateThread + TLS thread identity + JoinHandle
+    // -----------------------------------------------------------------
+
+    // h_rt_thread_spawn(RDI=closure) -> RAX=handle (ThreadState*)
+    {
+        a.bind("h_rt_thread_spawn");
+        std::string tlsHave = a.newLabel("wsp_tlshave");
+        std::string tlsFail = a.newLabel("wsp_tlsfail");
+        std::string createFail = a.newLabel("wsp_createfail");
+        auto epilogue = [&]() {
+            a.lea(RSP, Mem::at(RBP, -32));  // r14, r13, r12, rbx, rbp, ret
+            a.pop(R14);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.pop(RBP);
+            a.ret();
+        };
+        auto panicEpilogue = [&]() {
+            // Restore the callee-saved registers and RSP (entry RSP%16==8)
+            // without returning, then jump to h_rt_panic.
+            a.lea(RSP, Mem::at(RBP, -32));
+            a.pop(R14);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.pop(RBP);
+        };
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.push(RBX);
+        a.push(R12);
+        a.push(R13);
+        a.push(R14);
+        a.subImm(RSP, 0x30);  // RSP%16==0; 32B shadow + 2 outgoing slots
+        a.mov(RBX, RDI);
+        a.movImm(RDI, X64_TS_SIZE);
+        a.call("h_rt_alloc");
+        a.mov(R12, RAX);
+        a.movImm(RAX, 0);
+        for (uint32_t off = 0; off < X64_TS_SIZE; off += 8) {
+            a.mov(Mem::at(R12, off), RAX);
+        }
+        a.mov(Mem::at(R12, X64_TS_CLOSURE), RBX);
+        // Lazy TlsAlloc under h_win_tls_lock.  TlsAlloc returns a DWORD index
+        // (TLS_OUT_OF_INDEXES on failure), zero-extended into the global.
+        a.leaSymbol(RDI, "h_win_tls_lock");
+        a.call("h_rt_thread__lock");
+        a.movSymbol(RAX, "h_win_tls_index");
+        a.movImm(RCX, X64_TLS_OUT_OF_INDEXES);
+        a.cmp(RAX, RCX);
+        a.jcc(NE, tlsHave);
+        a.call("__imp_TlsAlloc");
+        a.mov32(RAX, RAX);
+        a.movImm(RCX, X64_TLS_OUT_OF_INDEXES);
+        a.cmp(RAX, RCX);
+        a.jcc(E, tlsFail);
+        a.movSymbolStore("h_win_tls_index", RAX);
+        a.bind(tlsHave);
+        a.leaSymbol(RDI, "h_win_tls_lock");
+        a.call("h_rt_thread__unlock");
+        // CreateThread(NULL, 1 MiB reserved, h_win_thread_entry, state,
+        //              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL)
+        a.movImm(RCX, 0);
+        a.movImm(RDX, X64_WIN_THREAD_STACK_BYTES);
+        a.leaSymbol(R8, "h_win_thread_entry");
+        a.mov(R9, R12);
+        a.movImm(RAX, X64_WIN_STACK_RESERVE);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(RSP, 0x28), RAX);
+        a.call("__imp_CreateThread");
+        a.test(RAX, RAX);
+        a.jcc(E, createFail);
+        a.mov(Mem::at(R12, X64_TS_HANDLE), RAX);
+        a.mov(RAX, R12);
+        epilogue();
+        a.bind(createFail);
+        panicEpilogue();
+        loadStrChars(a, RDI, msgCloneFail);
+        a.jmp("h_rt_panic");
+        a.bind(tlsFail);
+        a.leaSymbol(RDI, "h_win_tls_lock");
+        a.call("h_rt_thread__unlock");
+        panicEpilogue();
+        loadStrChars(a, RDI, msgCloneFail);
+        a.jmp("h_rt_panic");
+    }
+
+    // h_win_thread_entry: Win64 thread procedure (RCX = lpParameter = state).
+    // Entry RSP%16==8 (the loader's thread-start thunk called it like a
+    // normal Win64 function).  The closure runs with the H ABI and the worker
+    // ends with ExitThread(0), so the non-volatile registers need not be
+    // restored.
+    {
+        a.bind("h_win_thread_entry");
+        a.push(RBX);  // 8 -> 0
+        a.mov(RBX, RCX);
+        a.subImm(RSP, 0x20);  // 32B shadow space; RSP%16==0
+        // Record this worker's ThreadState* in the TLS slot (h_rt_panic reads
+        // it to capture worker panics instead of exiting the process).
+        a.movSymbol(RAX, "h_win_tls_index");
+        a.mov32(RCX, RAX);
+        a.mov(RDX, RBX);
+        a.call("__imp_TlsSetValue");
+        // Call the closure with the H ABI: R10 = closure+8, zero integer and
+        // SSE argument registers, exactly like a zero-argument closure call.
+        a.mov(R12, Mem::at(RBX, X64_TS_CLOSURE));
+        a.mov(R13, Mem::at(R12, 0));
+        a.lea(R10, Mem::at(R12, 8));
+        a.movImm(RDI, 0);
+        a.movImm(RSI, 0);
+        a.movImm(RDX, 0);
+        a.movImm(RCX, 0);
+        a.movImm(R8, 0);
+        a.movImm(R9, 0);
+        a.movImm(R11, 0);
+        for (int x = 0; x < 8; ++x) a.movqToXmm(static_cast<int>(XMM0) + x, R11);
+        a.callReg(R13);
+        // Normal completion: publish done=1, then end only this thread
+        // (exit code 0, matching the Linux worker's exit(60) code 0).
+        a.movImm(RAX, 1);
+        a.mov(Mem::at(RBX, X64_TS_DONE), RAX);
+        a.movImm(RCX, 0);
+        a.call("__imp_ExitThread");
+        a.ud2();
+    }
+
+    // h_rt_thread_join_capture(RDI=handle) -> RAX=error msg ptr or 0
+    {
+        a.bind("h_rt_thread_join_capture");
+        std::string noneL = a.newLabel("wjc_none");
+        std::string waitL = a.newLabel("wjc_wait");
+        std::string doneL = a.newLabel("wjc_done");
+        a.test(RDI, RDI);
+        a.jcc(E, noneL);
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.push(RBX);
+        a.push(R12);
+        a.subImm(RSP, 0x20);
+        a.mov(RBX, RDI);
+        a.bind(waitL);
+        a.mov(RAX, Mem::at(RBX, X64_TS_DONE));
+        a.test(RAX, RAX);
+        a.jcc(NE, doneL);
+        a.mov(RCX, Mem::at(RBX, X64_TS_HANDLE));
+        a.movImm(RDX, X64_WIN_INFINITE);
+        a.call("__imp_WaitForSingleObject");
+        a.jmp(waitL);
+        a.bind(doneL);
+        // Claim and clear the error field so exactly one joiner observes a
+        // worker panic; repeated joins return 0 (same as Linux).
+        a.movImm(RAX, 0);
+        a.xchg(Mem::at(RBX, X64_TS_ERROR), RAX);
+        a.lea(RSP, Mem::at(RBP, -16));
+        a.pop(R12);
+        a.pop(RBX);
+        a.pop(RBP);
+        a.ret();
+        a.bind(noneL);
+        a.movImm(RAX, 0);
+        a.ret();
+    }
+
+    // h_rt_thread_join(RDI=handle) -> RAX=0, or re-panic on worker error.
+    {
+        a.bind("h_rt_thread_join");
+        std::string okL = a.newLabel("wjoin_ok");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.call("h_rt_thread_join_capture");
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.test(RAX, RAX);
+        a.jcc(E, okL);
+        a.mov(RDI, RAX);
+        a.jmp("h_rt_panic");  // RSP%16==8: same as a normal call entry
+        a.bind(okL);
+        a.movImm(RAX, 0);
+        a.ret();
+    }
+
+    // -----------------------------------------------------------------
+    // Channels (same layout/semantics as Linux; SRWLOCK + CONDITION_VARIABLE)
+    // -----------------------------------------------------------------
+    auto chanPrologue = [&]() {
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.push(RBX);
+        a.push(R12);
+        a.push(R13);
+        a.push(R14);
+        a.subImm(RSP, 0x20);  // RSP%16==0; 32B shadow space for Win32 calls
+    };
+    auto chanEpilogue = [&]() {
+        a.lea(RSP, Mem::at(RBP, -32));
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.pop(RBP);
+        a.ret();
+    };
+    auto chanPanicEpilogue = [&]() {
+        // Same stack restore as chanEpilogue but without `ret`: the caller
+        // then loads the panic message and jumps to h_rt_panic with the
+        // function-entry RSP%16==8, exactly like the Linux runtime.
+        a.lea(RSP, Mem::at(RBP, -32));
+        a.pop(R14);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.pop(RBP);
+    };
+    auto chanLock = [&]() {
+        a.lea(RDI, Mem::at(RBX, X64_CH_LOCK));
+        a.call("h_rt_thread__lock");
+    };
+    auto chanUnlock = [&]() {
+        a.lea(RDI, Mem::at(RBX, X64_CH_LOCK));
+        a.call("h_rt_thread__unlock");
+    };
+    auto chanWake = [&]() {
+        a.lea(RCX, Mem::at(RBX, X64_CH_SEQ));
+        a.call("__imp_WakeAllConditionVariable");
+    };
+    auto chanSleep = [&]() {
+        a.lea(RCX, Mem::at(RBX, X64_CH_SEQ));
+        a.lea(RDX, Mem::at(RBX, X64_CH_LOCK));
+        a.movImm(R8, X64_WIN_INFINITE);
+        a.movImm(R9, 0);
+        a.call("__imp_SleepConditionVariableSRW");
+    };
+
+    // h_rt_channel__alloc(RDI=cap) -> RAX=Channel*
+    {
+        a.bind("h_rt_channel__alloc");
+        a.push(RBX);  // entry RSP%16==8 -> 0
+        a.mov(RBX, RDI);
+        a.movImm(RDI, X64_CH_SIZE);
+        a.call("h_rt_alloc");
+        a.movImm(R8, 0);
+        for (uint32_t off = 0; off < X64_CH_SIZE; off += 8) {
+            a.mov(Mem::at(RAX, off), R8);
+        }
+        a.mov(Mem::at(RAX, X64_CH_CAP), RBX);
+        a.pop(RBX);
+        a.ret();
+    }
+
+    // h_rt_channel_new() -> RAX=Channel* (legacy/unbounded)
+    {
+        a.bind("h_rt_channel_new");
+        a.movImm(RDI, 0);
+        a.jmp("h_rt_channel__alloc");
+    }
+
+    // h_rt_channel_new_cap(RDI=capacity) -> RAX=Channel*
+    {
+        a.bind("h_rt_channel_new_cap");
+        std::string okL = a.newLabel("wchnew_ok");
+        a.test(RDI, RDI);
+        a.jcc(G, okL);
+        loadStrChars(a, RDI, msgCap);
+        a.jmp("h_rt_panic");
+        a.bind(okL);
+        a.jmp("h_rt_channel__alloc");
+    }
+
+    // h_rt_channel_send(RDI=ch, RSI=value, RDX=clone_fn)
+    {
+        a.bind("h_rt_channel_send");
+        std::string noCloneL = a.newLabel("wsend_noclone");
+        std::string loopL = a.newLabel("wsend_loop");
+        std::string lockedL = a.newLabel("wsend_locked");
+        std::string closedL = a.newLabel("wsend_closed");
+        std::string hasTailL = a.newLabel("wsend_hastail");
+        std::string setTailL = a.newLabel("wsend_settail");
+        std::string notFullL = a.newLabel("wsend_notfull");
+        chanPrologue();
+        a.mov(RBX, RDI);  // ch
+        a.mov(R12, RSI);  // value
+        a.mov(R13, RDX);  // clone_fn
+        a.test(R13, R13);
+        a.jcc(E, noCloneL);
+        a.mov(RDI, R12);
+        a.callReg(R13);
+        a.mov(R12, RAX);
+        a.bind(noCloneL);
+        // Allocate the node before taking the channel lock (OOM-safe).
+        a.movImm(RDI, X64_NODE_SIZE);
+        a.call("h_rt_alloc");
+        a.mov(R14, RAX);
+        a.mov(Mem::at(R14, X64_NODE_VALUE), R12);
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(R14, X64_NODE_NEXT), RAX);
+        a.bind(loopL);
+        chanLock();
+        a.bind(lockedL);
+        a.mov(RAX, Mem::at(RBX, X64_CH_CLOSED));
+        a.test(RAX, RAX);
+        a.jcc(NE, closedL);
+        a.mov(RAX, Mem::at(RBX, X64_CH_CAP));
+        a.test(RAX, RAX);
+        a.jcc(E, notFullL);
+        a.mov(R8, Mem::at(RBX, X64_CH_COUNT));
+        a.cmp(R8, RAX);
+        a.jcc(L, notFullL);
+        // Bounded and full: sleep on the condition variable, which releases
+        // the lock while waiting and re-acquires it before returning.
+        chanSleep();
+        a.jmp(lockedL);
+        a.bind(notFullL);
+        a.mov(R8, Mem::at(RBX, X64_CH_TAIL));
+        a.test(R8, R8);
+        a.jcc(NE, hasTailL);
+        a.mov(Mem::at(RBX, X64_CH_HEAD), R14);
+        a.jmp(setTailL);
+        a.bind(hasTailL);
+        a.mov(Mem::at(R8, X64_NODE_NEXT), R14);
+        a.bind(setTailL);
+        a.mov(Mem::at(RBX, X64_CH_TAIL), R14);
+        a.mov(R8, Mem::at(RBX, X64_CH_COUNT));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBX, X64_CH_COUNT), R8);
+        chanUnlock();
+        chanWake();
+        a.movImm(RAX, 0);
+        chanEpilogue();
+        a.bind(closedL);
+        chanUnlock();
+        chanPanicEpilogue();
+        loadStrChars(a, RDI, msgSendClosed);
+        a.jmp("h_rt_panic");
+    }
+
+    // h_rt_channel_try_send(RDI=ch, RSI=value, RDX=clone_fn) -> RAX=0/1
+    {
+        a.bind("h_rt_channel_try_send");
+        std::string noCloneL = a.newLabel("wtry_noclone");
+        std::string closedL = a.newLabel("wtry_closed");
+        std::string hasTailL = a.newLabel("wtry_hastail");
+        std::string setTailL = a.newLabel("wtry_settail");
+        std::string fullL = a.newLabel("wtry_full");
+        std::string enqueueL = a.newLabel("wtry_enqueue");
+        chanPrologue();
+        a.mov(RBX, RDI);
+        a.mov(R12, RSI);
+        a.mov(R13, RDX);
+        a.test(R13, R13);
+        a.jcc(E, noCloneL);
+        a.mov(RDI, R12);
+        a.callReg(R13);
+        a.mov(R12, RAX);
+        a.bind(noCloneL);
+        a.movImm(RDI, X64_NODE_SIZE);
+        a.call("h_rt_alloc");
+        a.mov(R14, RAX);
+        a.mov(Mem::at(R14, X64_NODE_VALUE), R12);
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(R14, X64_NODE_NEXT), RAX);
+        chanLock();
+        a.mov(RAX, Mem::at(RBX, X64_CH_CLOSED));
+        a.test(RAX, RAX);
+        a.jcc(NE, closedL);
+        a.mov(RAX, Mem::at(RBX, X64_CH_CAP));
+        a.test(RAX, RAX);
+        a.jcc(E, enqueueL);
+        a.mov(R8, Mem::at(RBX, X64_CH_COUNT));
+        a.cmp(R8, RAX);
+        a.jcc(GE, fullL);
+        a.bind(enqueueL);
+        a.mov(R8, Mem::at(RBX, X64_CH_TAIL));
+        a.test(R8, R8);
+        a.jcc(NE, hasTailL);
+        a.mov(Mem::at(RBX, X64_CH_HEAD), R14);
+        a.jmp(setTailL);
+        a.bind(hasTailL);
+        a.mov(Mem::at(R8, X64_NODE_NEXT), R14);
+        a.bind(setTailL);
+        a.mov(Mem::at(RBX, X64_CH_TAIL), R14);
+        a.mov(R8, Mem::at(RBX, X64_CH_COUNT));
+        a.addImm(R8, 1);
+        a.mov(Mem::at(RBX, X64_CH_COUNT), R8);
+        chanUnlock();
+        chanWake();
+        a.movImm(RAX, 1);
+        chanEpilogue();
+        a.bind(fullL);
+        chanUnlock();
+        a.movImm(RAX, 0);
+        chanEpilogue();
+        a.bind(closedL);
+        chanUnlock();
+        chanPanicEpilogue();
+        loadStrChars(a, RDI, msgSendClosed);
+        a.jmp("h_rt_panic");
+    }
+
+    // h_rt_channel_recv(RDI=ch) -> RAX=value
+    {
+        a.bind("h_rt_channel_recv");
+        std::string loopL = a.newLabel("wrecv_loop");
+        std::string lockedL = a.newLabel("wrecv_locked");
+        std::string haveL = a.newLabel("wrecv_have");
+        std::string closedL = a.newLabel("wrecv_closed");
+        std::string nonemptyL = a.newLabel("wrecv_nonempty");
+        std::string noWakeL = a.newLabel("wrecv_nowake");
+        std::string noWakeDoneL = a.newLabel("wrecv_nowakedone");
+        chanPrologue();
+        a.mov(RBX, RDI);
+        a.bind(loopL);
+        chanLock();
+        a.bind(lockedL);
+        a.mov(R8, Mem::at(RBX, X64_CH_HEAD));
+        a.test(R8, R8);
+        a.jcc(NE, haveL);
+        a.mov(R9, Mem::at(RBX, X64_CH_CLOSED));
+        a.test(R9, R9);
+        a.jcc(NE, closedL);
+        chanSleep();
+        a.jmp(lockedL);
+        a.bind(haveL);
+        a.mov(R12, Mem::at(R8, X64_NODE_VALUE));
+        a.mov(R9, Mem::at(R8, X64_NODE_NEXT));
+        a.mov(Mem::at(RBX, X64_CH_HEAD), R9);
+        a.test(R9, R9);
+        a.jcc(NE, nonemptyL);
+        a.movImm(R10, 0);
+        a.mov(Mem::at(RBX, X64_CH_TAIL), R10);
+        a.bind(nonemptyL);
+        a.mov(R10, Mem::at(RBX, X64_CH_COUNT));
+        a.subImm(R10, 1);
+        a.mov(Mem::at(RBX, X64_CH_COUNT), R10);
+        a.movImm(R13, 0);
+        a.mov(R10, Mem::at(RBX, X64_CH_CAP));
+        a.test(R10, R10);
+        a.jcc(E, noWakeL);
+        a.movImm(R13, 1);
+        a.bind(noWakeL);
+        chanUnlock();
+        a.test(R13, R13);
+        a.jcc(E, noWakeDoneL);
+        chanWake();
+        a.bind(noWakeDoneL);
+        a.mov(RAX, R12);
+        chanEpilogue();
+        a.bind(closedL);
+        chanUnlock();
+        chanPanicEpilogue();
+        loadStrChars(a, RDI, msgRecvClosed);
+        a.jmp("h_rt_panic");
+    }
+
+    // h_rt_channel_try_recv(RDI=ch) -> RAX=Option block [tag,payload]
+    {
+        a.bind("h_rt_channel_try_recv");
+        std::string noneL = a.newLabel("wtry_none");
+        std::string nonemptyL = a.newLabel("wtry_nonempty");
+        std::string noWakeL = a.newLabel("wtry_nowake");
+        std::string noWakeDoneL = a.newLabel("wtry_nowakedone");
+        chanPrologue();
+        a.mov(RBX, RDI);
+        chanLock();
+        a.mov(R8, Mem::at(RBX, X64_CH_HEAD));
+        a.test(R8, R8);
+        a.jcc(E, noneL);
+        a.mov(R12, Mem::at(R8, X64_NODE_VALUE));
+        a.mov(R9, Mem::at(R8, X64_NODE_NEXT));
+        a.mov(Mem::at(RBX, X64_CH_HEAD), R9);
+        a.test(R9, R9);
+        a.jcc(NE, nonemptyL);
+        a.movImm(R10, 0);
+        a.mov(Mem::at(RBX, X64_CH_TAIL), R10);
+        a.bind(nonemptyL);
+        a.mov(R10, Mem::at(RBX, X64_CH_COUNT));
+        a.subImm(R10, 1);
+        a.mov(Mem::at(RBX, X64_CH_COUNT), R10);
+        a.movImm(R13, 0);
+        a.mov(R10, Mem::at(RBX, X64_CH_CAP));
+        a.test(R10, R10);
+        a.jcc(E, noWakeL);
+        a.movImm(R13, 1);
+        a.bind(noWakeL);
+        chanUnlock();
+        a.test(R13, R13);
+        a.jcc(E, noWakeDoneL);
+        chanWake();
+        a.bind(noWakeDoneL);
+        // Build the Option block outside the lock (allocation may panic).
+        a.movImm(RDI, X64_OPTION_SIZE);
+        a.call("h_rt_alloc");
+        a.movImm(R8, 0);  // tag: Some
+        a.mov(Mem::at(RAX, X64_OPTION_TAG), R8);
+        a.mov(Mem::at(RAX, X64_OPTION_PAYLOAD), R12);
+        chanEpilogue();
+        a.bind(noneL);
+        chanUnlock();
+        a.movImm(RDI, X64_OPTION_SIZE);
+        a.call("h_rt_alloc");
+        a.movImm(R8, 1);  // tag: None
+        a.mov(Mem::at(RAX, X64_OPTION_TAG), R8);
+        a.movImm(R8, 0);
+        a.mov(Mem::at(RAX, X64_OPTION_PAYLOAD), R8);
+        chanEpilogue();
+    }
+
+    // h_rt_channel_close(RDI=ch)
+    {
+        a.bind("h_rt_channel_close");
+        a.push(RBX);  // 8 -> 0
+        a.subImm(RSP, 0x20);  // shadow for WakeAllConditionVariable
+        a.mov(RBX, RDI);
+        chanLock();
+        a.movImm(RAX, 1);
+        a.mov(Mem::at(RBX, X64_CH_CLOSED), RAX);
+        chanUnlock();
+        chanWake();
+        a.movImm(RAX, 0);
+        a.addImm(RSP, 0x20);
+        a.pop(RBX);
+        a.ret();
+    }
+
+    // h_rt_channel_is_closed(RDI=ch) -> RAX=0/1
+    {
+        a.bind("h_rt_channel_is_closed");
+        a.push(RBX);
+        a.push(R12);
+        a.push(R13);  // three pushes keep RSP%16==0 for the calls
+        a.mov(RBX, RDI);
+        chanLock();
+        a.mov(R12, Mem::at(RBX, X64_CH_CLOSED));
+        chanUnlock();
+        a.test(R12, R12);
+        a.setcc(NE, RAX);
+        a.movzx8(RAX, RAX);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.ret();
+    }
+
+    // h_rt_channel_is_empty(RDI=ch) -> RAX=0/1
+    {
+        a.bind("h_rt_channel_is_empty");
+        a.push(RBX);
+        a.push(R12);
+        a.push(R13);
+        a.mov(RBX, RDI);
+        chanLock();
+        a.mov(R12, Mem::at(RBX, X64_CH_HEAD));
+        chanUnlock();
+        a.test(R12, R12);
+        a.setcc(E, RAX);
+        a.movzx8(RAX, RAX);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.ret();
+    }
+
+    // h_rt_channel_len(RDI=ch) -> RAX=count
+    {
+        a.bind("h_rt_channel_len");
+        a.push(RBX);
+        a.push(R12);
+        a.push(R13);
+        a.mov(RBX, RDI);
+        chanLock();
+        a.mov(R12, Mem::at(RBX, X64_CH_COUNT));
+        chanUnlock();
+        a.mov(RAX, R12);
+        a.pop(R13);
+        a.pop(R12);
+        a.pop(RBX);
+        a.ret();
     }
 }
 
@@ -13790,6 +14485,11 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
     // Process arguments captured from the initial stack pointer in _start.
     a.addGlobal("h_argc", 0);
     a.addGlobal("h_argv", 0);
+    // Global lock guarding the bump allocator (concurrent allocations from
+    // several threads must never hand out the same block).  Linux uses it as
+    // a spinlock (xchg acquire / TSO release store); Windows (W2) uses the
+    // same word as a zero-initialized SRWLOCK (SRWLOCK_INIT).
+    a.addGlobal("h_rt__alloc_lock", 0);
     if (hooks.customAllocator) {
         // Global allocator hooks (SPEC §14.7): h_alloc_self holds the
         // allocator value returned by the #[global_allocator] factory (passed
@@ -13806,10 +14506,6 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
         emitX64WinWrite(a);
         emitX64WinExit(a);
     } else {
-    // Global spinlock guarding the bump allocator (concurrent allocations
-    // from several threads must never hand out the same block). Linux only:
-    // the Windows runtime has no threads yet.
-    a.addGlobal("h_rt__alloc_lock", 0);
     // ------------------------------------------------------------------
     // h_rt_write(fd=RDI, buf=RSI, len=RDX) -> RAX
     // Writes the whole buffer, retrying partial writes and EINTR. Returns 0
@@ -13874,10 +14570,37 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
     //     and terminate only this thread with exit(60); the process keeps
     //     running and a later join()/join_capture() observes the error.
     // The worker path takes no locks and uses no heap.
+    //
+    // Windows (W2) mirrors this with the TLS thread identity: the worker's
+    // ThreadState* lives in the process-wide TLS slot allocated by
+    // h_rt_thread_spawn (h_win_tls_index) and is set with TlsSetValue in
+    // h_win_thread_entry; the main thread never sets it, so TlsGetValue
+    // returns NULL there.  * TLS value == NULL (or no slot allocated yet) ->
+    // main thread: stderr + ExitProcess(101).  * non-NULL -> worker: store
+    // the message in state->error, set done=1, terminate only this thread
+    // with ExitThread(0); the process keeps running and join()/join_capture()
+    // observes the error.  No locks/heap on either path.
     // ------------------------------------------------------------------
     if (target == X64Target::Windows) {
         a.bind("h_rt_panic");
-        a.push(RDI);  // entry RSP%16 == 8 -> aligned for calls
+        std::string workerL = a.newLabel("wpanic_worker");
+        std::string mainL = a.newLabel("wpanic_main");
+        a.push(RDI);  // entry RSP%16 == 8 -> 0; saved msg at [rsp]
+        // Worker detection: the TLS slot holds the worker's ThreadState*; the
+        // main thread never sets it (TlsGetValue returns NULL).  If no thread
+        // was ever spawned the slot index is still TLS_OUT_OF_INDEXES.
+        a.movSymbol(RAX, "h_win_tls_index");
+        a.movImm(RCX, X64_TLS_OUT_OF_INDEXES);
+        a.cmp(RAX, RCX);
+        a.jcc(E, mainL);
+        a.mov32(RCX, RAX);
+        a.subImm(RSP, 0x20);  // 32B shadow space; RSP%16==0
+        a.call("__imp_TlsGetValue");
+        a.addImm(RSP, 0x20);
+        a.test(RAX, RAX);
+        a.jcc(NE, workerL);
+        a.bind(mainL);
+        // ---- main-thread panic: stderr + ExitProcess(101) ---------------
         // prefix
         a.movImm(RDI, 2);
         loadStrChars(a, RSI, data.panicPrefix);
@@ -13895,6 +14618,16 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
         a.call("h_rt_write");
         a.movImm(RDI, 101);
         a.call("h_rt_exit");
+        a.ud2();
+        // ---- worker-thread panic: RAX = ThreadState*, no locks/heap -----
+        a.bind(workerL);
+        a.mov(RCX, Mem::at(RSP, 0));
+        a.mov(Mem::at(RAX, X64_TS_ERROR), RCX);  // error = H string data ptr
+        a.movImm(RCX, 1);
+        a.mov(Mem::at(RAX, X64_TS_DONE), RCX);   // done = 1 (x86 TSO release)
+        a.subImm(RSP, 0x20);
+        a.movImm(RCX, 0);
+        a.call("__imp_ExitThread");
         a.ud2();
     } else if (!hooks.panicHandler.empty()) {
         // User handler (SPEC §14.7): RDI is the message String (data pointer
@@ -19386,9 +20119,12 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
     // JSON runtime helpers (see emitX64JsonRuntime above).
     emitX64JsonRuntime(a);
 
-    // Thread / JoinHandle / Channel runtime helpers (Linux only; the Windows
-    // target has no thread support and must not carry Linux syscall helpers).
-    if (target != X64Target::Windows) {
+    // Thread / JoinHandle / Channel runtime helpers.  Linux emits the
+    // clone/mmap/futex syscall runtime; Windows (W2) emits the CreateThread /
+    // TLS / SRWLOCK+CONDITION_VARIABLE runtime (emitX64WinThreadRuntime).
+    if (target == X64Target::Windows) {
+        emitX64WinThreadRuntime(a);
+    } else {
         emitX64ThreadRuntime(a, data);
     }
 

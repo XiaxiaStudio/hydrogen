@@ -553,10 +553,6 @@ struct X64Codegen::Impl {
                 // Channels are shared heap handles (an 8-byte pointer slot).
                 // The element type must itself be a value type; Channel<T>
                 // and JoinHandle are handles, never cloned.
-                if (target_ == X64Target::Windows) {
-                    unsupported(loc, what + ": type '" + typeToString(t) +
-                                         "' is not supported by the x86_64-windows target yet");
-                }
                 if (t->args.empty()) {
                     unsupported(loc, what + ": channel type is missing its element type");
                 }
@@ -565,10 +561,6 @@ struct X64Codegen::Impl {
                 return;
             }
             case TypeKind::JoinHandle:
-                if (target_ == X64Target::Windows) {
-                    unsupported(loc, what + ": type '" + typeToString(t) +
-                                         "' is not supported by the x86_64-windows target yet");
-                }
                 return;
             case TypeKind::Struct: {
                 if (!t->sdef) {
@@ -6637,10 +6629,6 @@ struct X64Codegen::Impl {
             unsupported(e->loc, "String method '" + name + "' is not supported by the x64 backend yet");
         }
         if (rt->kind == TypeKind::Channel) {
-            if (target_ == X64Target::Windows) {
-                unsupported(e->loc,
-                            "Channel methods are not supported by the x86_64-windows target yet");
-            }
             TypePtr elemT = rt->args.empty() ? nullptr : concrete(rt->args[0]);
             if (name == "send" || name == "try_send") {
                 need(1);
@@ -6696,10 +6684,6 @@ struct X64Codegen::Impl {
                                     "' is not supported by the x64 backend yet");
         }
         if (rt->kind == TypeKind::JoinHandle) {
-            if (target_ == X64Target::Windows) {
-                unsupported(e->loc,
-                            "JoinHandle methods are not supported by the x86_64-windows target yet");
-            }
             if (name == "join") {
                 need(0);
                 evalExpr(e->a);
@@ -8403,10 +8387,6 @@ struct X64Codegen::Impl {
             return;
         }
         if (name == "spawn") {
-            if (target_ == X64Target::Windows) {
-                unsupported(e->loc,
-                            "spawn() / threads are not supported by the x86_64-windows target yet");
-            }
             need(1);
             // The argument is a zero-argument closure: a pointer to
             // [code_ptr, captures...] (see evalLambda).  The runtime starts a
@@ -8417,10 +8397,6 @@ struct X64Codegen::Impl {
             return;
         }
         if (name == "channel") {
-            if (target_ == X64Target::Windows) {
-                unsupported(e->loc,
-                            "channel() / Channel<T> is not supported by the x86_64-windows target yet");
-            }
             if (e->args.size() == 1) {
                 // channel<T>(capacity): the runtime validates capacity > 0.
                 evalExpr(e->args[0]);
@@ -11173,9 +11149,6 @@ struct X64Codegen::Impl {
             rejectAtomicConstructs();
             rejectSystemsConstructs();
         }
-        if (testMode && windows) {
-            unsupported(SourceLoc{}, "test mode is not supported by the x86_64-windows target yet");
-        }
         // Synchronization primitives are supported on the x86-64 Linux
         // target (with the same layouts/ABIs as ARM64). The Windows target
         // keeps rejecting them: scan resolved top-level signatures/fields/
@@ -11407,7 +11380,8 @@ struct X64Codegen::Impl {
         if (windows) {
             // Import table: exactly the KERNEL32/SHELL32 entry points used by
             // the Windows runtime (W0 write/exit/alloc + W1 args/stdin/env/
-            // files/clocks/exec); no CRT, TEB or GS access.
+            // files/clocks/exec + W2 threads/TLS/SRW/condition variables);
+            // no CRT, TEB or GS access.
             std::vector<pe64::ImportLibrary> imports = {
                 {"KERNEL32.dll",
                  {"ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc",
@@ -11417,7 +11391,11 @@ struct X64Codegen::Impl {
                   "GetSystemTimeAsFileTime", "QueryPerformanceCounter",
                   "QueryPerformanceFrequency", "Sleep", "CreateProcessW",
                   "CreatePipe", "SetHandleInformation", "DuplicateHandle",
-                  "GetCurrentProcess", "WaitForSingleObject", "GetExitCodeProcess"}},
+                  "GetCurrentProcess", "WaitForSingleObject", "GetExitCodeProcess",
+                  "CreateThread", "ExitThread", "TlsAlloc", "TlsSetValue",
+                  "TlsGetValue", "AcquireSRWLockExclusive",
+                  "ReleaseSRWLockExclusive", "WakeAllConditionVariable",
+                  "SleepConditionVariableSRW"}},
                 {"SHELL32.dll", {"CommandLineToArgvW"}},
             };
             pe64::Options options;

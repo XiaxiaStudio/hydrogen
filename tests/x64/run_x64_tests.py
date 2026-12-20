@@ -79,6 +79,9 @@ directly or through $HYDROGEN_QEMU (with a clear error when the emulator is
 absent on a non-x86-64 host).  Process arguments are covered too: `args()` is checked
 with real argv values (including empty and space-containing arguments), and
 `run --target=x86_64-linux -- a b` is verified to forward program arguments.
+The x86_64-windows target is checked for its FFI/systems/sync rejections and
+for W2 thread/Channel/JoinHandle/test-mode builds (PE32+ output; the PEs are
+executed on real Windows by tests/windows/run_windows_tests.py --host).
 
 qemu discovery order: $QEMU_X86_64, /tmp/x64tools/qstatic/usr/bin/
 qemu-x86_64-static, qemu-x86_64-static on PATH, qemu-x86_64 on PATH.  On an
@@ -1398,6 +1401,48 @@ def test_windows_systems_reject(res: Results, tmp: pathlib.Path) -> None:
         )
 
 
+def test_windows_w2_builds(res: Results, tmp: pathlib.Path) -> None:
+    """W2 threads / Channel / JoinHandle and test mode build for the
+    x86_64-windows target (PE32+ output, no extra toolchain); sync primitives
+    stay clearly rejected."""
+    env = minimal_env()
+    cases = [
+        ("windows-target-w2-thread-handle", "thread_handle.hy", []),
+        ("windows-target-w2-channel", "channel_basic.hy", []),
+        ("windows-target-w2-worker-panic", "thread_panic_join.hy", []),
+        ("windows-target-w2-bounded-channel", "bounded_channel_multi.hy", []),
+        ("windows-target-test-mode", "test_blocks/core.hy", ["--test-mode"]),
+    ]
+    for name, fixture, flags in cases:
+        out = tmp / f"{name}.exe"
+        if out.exists():
+            out.unlink()
+        p = run_cmd(
+            [str(HYDROGEN), "build", str(X64_DIR / fixture), "--target=x86_64-windows",
+             "-o", str(out), *flags],
+            cwd=tmp,
+            env=env,
+        )
+        ok = p.returncode == 0 and out.exists() and out.read_bytes()[:2] == b"MZ"
+        res.check(name, ok, f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={out.exists()}")
+    out = tmp / "windows-target-reject-sync.exe"
+    if out.exists():
+        out.unlink()
+    p = run_cmd(
+        [str(HYDROGEN), "build", str(X64_DIR / "sync_mutex_counter.hy"),
+         "--target=x86_64-windows", "-o", str(out)],
+        cwd=tmp,
+        env=env,
+    )
+    res.check(
+        "windows-target-reject-sync",
+        p.returncode == 1
+        and "not supported by the x86_64-windows target yet" in p.stderr
+        and not out.exists(),
+        f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={out.exists()}",
+    )
+
+
 def main(argv: list[str]) -> int:
     qemu_arg = None
     i = 0
@@ -1438,6 +1483,7 @@ def main(argv: list[str]) -> int:
         test_unsupported(res, tmp)
         test_cli(res, tmp, qemu)
         test_windows_systems_reject(res, tmp)
+        test_windows_w2_builds(res, tmp)
     return res.summary()
 
 
