@@ -1,0 +1,59 @@
+ms0=1970-01-01T00:00:00Z wd=4
+ms1=1970-01-01T00:00:00.001Z wd=4
+msm1=1969-12-31T23:59:59.999Z wd=3
+msm1000=1969-12-31T23:59:59Z wd=3
+msm1001=1969-12-31T23:59:58.999Z wd=3
+known1=2023-11-14T22:13:20Z wd=2
+known2=2023-11-14T22:13:20.123Z wd=2
+leapday=2000-02-29T00:00:00Z wd=2
+y2099=2099-12-31T23:59:59.999Z wd=4
+y9999=9999-12-31T23:59:59.999Z wd=5
+y1900=1900-01-01T00:00:00Z wd=1
+s0=1970-01-01T00:00:00Z wd=4
+sm1=1969-12-31T23:59:59Z wd=3
+roundtrip0=0
+roundtripm1=-1
+roundtripm1001=-1001
+roundtrip1700000000123=1700000000123
+sec_m1=-1 sec_m1001=-2 sec_1999=1
+days1970=0 days2000=10957 days2024=19782 days1969=-1 days2038=24855 days9999=2932896
+days0000=-719528
+civil0=1970-1-1 civil19782=2024-2-29 civilm1=1969-12-31 civil9999=9999-12-31
+wd0=4 wdm1=3 wd2038=2 wd2024=4 wd9999=5
+leap=false true false true false true true
+dim=29 28 30 31 0
+manual_ms=1700000000123 manual_s=1700000000 manual_fmt=2023-11-14T22:13:20.123Z
+nomillis=2024-02-29T12:34:56Z
+p1=1970-01-01T00:00:00Z wd=4 ms=0
+p2=1970-01-01T00:00:00Z wd=4 ms=0
+p3=2024-02-29T12:34:56.789Z wd=4 ms=789
+p4=2024-02-29T12:34:56.500Z wd=4 ms=500
+p5=2024-02-29T12:34:56.050Z wd=4 ms=50
+p6=2024-02-29T12:34:56.005Z wd=4 ms=5
+p7=0000-01-01T00:00:00Z wd=6 ms=0
+p8=9999-12-31T23:59:59.999Z wd=5 ms=999
+p9=2000-02-29T00:00:00Z wd=2 ms=0
+p10=2023-11-14T22:13:20Z wd=2 ms=0
+roundtrip=1970-01-01T00:00:00Z=>1970-01-01T00:00:00Z;1969-12-31T23:59:59.999Z=>1969-12-31T23:59:59.999Z;2024-02-29T12:34:56.789Z=>2024-02-29T12:34:56.789Z;9999-12-31T23:59:59.999Z=>9999-12-31T23:59:59.999Z;
+bad[]=ERR: invalid ISO-8601 timestamp: expected YYYY-MM-DD
+bad[2024-2-03]=ERR: invalid ISO-8601 timestamp: expected YYYY-MM-DD
+bad[2024/01/01]=ERR: invalid ISO-8601 timestamp: expected '-' after year at byte 4
+bad[2024-01-01T]=ERR: invalid ISO-8601 timestamp: truncated time, expected HH:MM:SS
+bad[2024-01-01T23:59]=ERR: invalid ISO-8601 timestamp: truncated time, expected HH:MM:SS
+bad[2024-01-01T23:59:59.1234Z]=ERR: invalid ISO-8601 timestamp: fractional seconds support at most 3 digits
+bad[2024-01-01T23:59:59.Z]=ERR: invalid ISO-8601 timestamp: expected fractional second digits after '.'
+bad[2024-01-01T23:59:59+01:00]=ERR: invalid ISO-8601 timestamp: unexpected trailing characters at byte 19 (only UTC 'Z' suffix is supported)
+bad[2024-01-01t23:59:59z]=ERR: invalid ISO-8601 timestamp: unexpected trailing characters at byte 10 (only UTC 'Z' suffix is supported)
+bad[2024-01-01 23:59:59]=ERR: invalid ISO-8601 timestamp: unexpected trailing characters at byte 10 (only UTC 'Z' suffix is supported)
+bad[2024-13-01]=ERR: invalid ISO-8601 timestamp: month 13 out of range 01..12
+bad[2024-00-01]=ERR: invalid ISO-8601 timestamp: month 0 out of range 01..12
+bad[2024-01-00]=ERR: invalid ISO-8601 timestamp: day 0 out of range 01..31 for 2024-01
+bad[2024-01-32]=ERR: invalid ISO-8601 timestamp: day 32 out of range 01..31 for 2024-01
+bad[2024-02-30]=ERR: invalid ISO-8601 timestamp: day 30 out of range 01..29 for 2024-02
+bad[2023-02-29T00:00:00Z]=ERR: invalid ISO-8601 timestamp: day 29 out of range 01..28 for 2023-02
+bad[2024-01-01T24:00:00Z]=ERR: invalid ISO-8601 timestamp: hour 24 out of range 00..23
+bad[2024-01-01T23:60:00Z]=ERR: invalid ISO-8601 timestamp: minute 60 out of range 00..59
+bad[2024-01-01T23:59:60Z]=ERR: invalid ISO-8601 timestamp: second 60 out of range 00..59 (leap seconds are not supported)
+bad[2024-01-01T23:59:59ZZ]=ERR: invalid ISO-8601 timestamp: unexpected trailing characters at byte 20 (only UTC 'Z' suffix is supported)
+bad[2024-01-01T23:59:59Zx]=ERR: invalid ISO-8601 timestamp: unexpected trailing characters at byte 20 (only UTC 'Z' suffix is supported)
+bad[20x4-01-01]=ERR: invalid ISO-8601 timestamp: expected year digits at byte 2, found 'x'
