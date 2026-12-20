@@ -34,6 +34,7 @@ make test-large-frame   # 随机大帧程序 ARM64 vs x64 差分验证
 ./build/hydrogen run examples/http_server.hydro 8080      # HTTP 服务（Ctrl-C 退出）
 ./build/hydrogen run examples/http_client.hydro 127.0.0.1 8080 /
 ./build/hydrogen build examples/hello.hydro --target=x86_64-linux -o hello_x64   # 交叉编译 x86-64 静态 ELF
+./build/hydrogen run examples/snake.hydro --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound   # 贪吃蛇示例（无头确定性模拟；追加 `-- --interactive` 开窗口）
 qemu-x86_64-static ./hello_x64      # 在 ARM64 主机上可用 qemu 验证；x86-64 主机可直接运行
 ```
 
@@ -494,7 +495,7 @@ match j {
 - **性能优化**：标量/Array/Map 局部变量寄存器提升、整数快速路径、while/if 条件分支融合、循环倒置、范围 for 直接寄存器、计数求和 while 闭式归约（严格 2^64 回绕语义）、递归基例 shrink-wrap、frame-slot 溢出、Array<Bool> 位打包（1 bit/元素）、运行时字级复制、Int 数组 LSD 基数排序（6×11-bit）、push/alloc 快路径
 - **限制（ARM64）**：FFI 主线程/C float/按值结构体/回调/数据符号/变参/C ABI >8 参数；数学极端参数非全面 bit-exact；bump allocator 不回收堆与线程栈；TCP 无 TLS/DoT/缓存/超时取消且 listen 仅 IPv4；无 async/select；Windows PE64 仅独立映像写入器基础、未接入后端；未自举
 - **x86-64 Linux 目标（阶段三 e 完成，`--target=x86_64-linux`，全语言面）**：`src/x64.*` 直接生成静态 ET_EXEC ELF64（无 PT_INTERP、无 libc/libm）；`src/x64_runtime.*` 发射系统调用运行时（write/exit/panic/alloc/i64_to_str/str_*/arr_*、Float 格式化与位精确数学/FMA、Map/JSON、IO/时间/进程/环境、动态格式化、args、eprintln 等；OOM 走 `panic: out of memory`）；`src/x64_codegen.*` 已覆盖 Int/Float/Bool/String/Unit、控制流、函数（递归与 >6 整数 / >8 浮点栈参数）、`for` over 数组与字符串、String 索引与全部标准方法、数组（Int/Float/Bool/String 元素）字面量/索引/迭代/值语义深拷贝/相等与 contains/first/last/pop/clear/reverse/slice/insert/remove/sort/join、struct（字段读写/嵌套/相等/深拷贝/泛型数据）、enum、Option/Result（`?` 与基础方法 + map/and_then/map_err）、match（字面量/绑定/嵌套 payload/guard/or-pattern、Int 范围模式、结构体模式）、**闭包/lambda/函数值**（按值捕获、嵌套/返回、聚合深克隆、R10 环境指针 + RAX 间接调用）、**线程/Channel/TLS/test 模式**（clone/futex/FS-base TLS、JoinHandle panic 传播、无界/有界 Channel、x64 test 模式，见 §17）、**Array `map`/`filter`/`reduce`/`any`/`all`/`find`**、`const`、`args()`、Float/聚合格式化与动态格式串、`eprintln`、`if let`/`while let`（经 parser 脱糖复用 match/loop）、**泛型函数单态化/泛型 struct 与 enum 方法/泛型方法**、**trait 静态分派与默认方法/泛型 impl/多 trait**、**实例方法与静态方法**、**Map<K,V>**（字面量/索引/复合赋值/方法/格式化/相等/深克隆/泛型与闭包/const）、`print/println/format`、`assert/panic/exit` 与数学内建。**已支持**线程（`spawn`/`JoinHandle`/`join`、panic 传播与捕获）、`Channel`（无界/有界、阻塞/`try_send`/`try_recv`/关闭/长度）、TLS（FS base）、`test` 模式（`hydrogen test --target=x86_64-linux`）。**已支持** TCP/DNS/IPv6 网络（§18）、线程/Channel/TLS/test 模式（§17）、FFI/动态 ELF（§19）与 `Box<T>`/递归类型、`dyn Trait`、Int 范围/结构体模式（§20）。**已支持** 迭代器协议 `Iterator<T>`、关联类型/泛型 trait 方法（§21）、系统编程切片 unsafe/裸指针/volatile/布局/原子与同步原语（§22/§23）；x64 语言面仅剩 ARM64 专属的数组模式与 `Set<T>`（明确前置拒绝；`Array.sort` 与 ARM64 一致无用户比较器）。`tests/x64/run_x64_tests.py` **307 项通过**（ARM64 交叉 + qemu-x86_64-static；212 正向/panic + 1 unsupported + 14 FFI 检查 + 24 CLI/ELF）；真实 x86-64 主机可直接执行（WSL2 真实 x86-64 内核验证见第 6 节；裸机未实测）；详见 [docs/X64_BACKEND.md](docs/X64_BACKEND.md)
-- **示例**：`examples/` 全部 9 个示例均由原生后端运行（`make examples` 跳过需要交互的 HTTP server/client）
+- **示例**：`examples/` 全部 10 个示例均由原生后端运行（`make examples` 跳过需要交互的 HTTP server/client；`snake.hydro` 以 gfx 标志无头运行）；完整游戏示例（含音频/PNG 快照/脚本化检查点）见 `examples/games/`
 
 ## 5. 命令行
 

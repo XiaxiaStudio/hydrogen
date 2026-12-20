@@ -72,7 +72,7 @@
 - 纯系统调用运行时模块（全部 AArch64 机器码，无 libc/libm）：`native_runtime`（基础，修复分配器 size 被 mmap 长度覆盖的缺陷）、`native_rt_str`、`native_rt_float`、`native_rt_map`、`native_rt_io`（env/read_line/文件/时钟/sleep/exec）、`native_rt_json`、`native_rt_math`（sin/cos/tan/log/exp）、`native_rt_net`（TCP listen/accept/read/write/close/connect）；各带独立自测（`tests/tools/rt_*_test`）
 - 基础优化：简单右操作数寄存器运算、局部变量/数组索引/局部 push 快速路径、方法接收者求值顺序、`sort` 运行时堆排序、动态格式单次构造；原生基准从 0.2 的 5.3–7.9x C++ 改善到约 3.9–6.2x（未做寄存器分配/SSA/内联）
 - 测试：`tests/native_probes/` 36 个语义探针、`tests/native_diff.py` 全量差分与 `native_diff_report.md`、`native_run_parity` 45 项、`tests/native/` 19 项；`make test` 共 **235 项**通过
-- 示例：`examples/` 9 个示例均可原生运行（hello/fizzbuzz/fib/shapes/errors/word_count/json_tool/http_server/http_client）
+- 示例：`examples/` 10 个示例均可原生运行（hello/fizzbuzz/fib/shapes/errors/word_count/json_tool/http_server/http_client/snake）
 
 **x86-64 基础设施**
 

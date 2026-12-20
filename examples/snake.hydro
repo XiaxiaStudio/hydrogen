@@ -1,0 +1,424 @@
+// Hydrogen (H) Snake -- compact single-file game example.
+//
+// Headless (deterministic simulation, default):
+//   ./build/hydrogen run examples/snake.hydro
+//   ./build/hydrogen run examples/snake.hydro -- --frames 24 --seed 143
+//   ./build/hydrogen run examples/snake.hydro -- --frames 600 --script /tmp/keys.txt
+//
+// Interactive window (Linux X11):
+//   ./build/hydrogen run examples/snake.hydro --include stdlib/gfx/x11_min.h --link X11 -- --interactive
+//
+// Interactive window (Windows x86_64):
+//   ./build/hydrogen build examples/snake.hydro --target=x86_64-windows -o snake.exe --include stdlib/gfx/win32_min.h --link kernel32 --link user32 --link gdi32 --link winmm
+//   snake.exe --interactive
+//
+// Controls: arrow keys / WASD steer, R restarts after game over, Esc quits.
+// For the full-featured version (audio, PNG snapshots, scripted checkpoints)
+// see examples/games/snake.hydro and docs/GAME_DEV.md.
+
+import "../stdlib/gfx/gfx.hydro"
+import "../stdlib/gfx/backend.hydro"
+
+const COLS: Int = 20
+const ROWS: Int = 15
+const CELL: Int = 20
+const HUD_H: Int = 28
+const W: Int = COLS * CELL
+const H: Int = ROWS * CELL + HUD_H
+const STEP_FRAMES: Int = 6
+const DEFAULT_FRAMES: Int = 120
+const DEFAULT_SEED: Int = 143
+const DEFAULT_FPS: Int = 60
+
+const KEY_R: Int = 82
+const KEY_W: Int = 87
+const KEY_A: Int = 65
+const KEY_S: Int = 83
+const KEY_D: Int = 68
+
+const BG: Int = 0xFF0C1016
+const FIELD_BG: Int = 0xFF121821
+const GRID: Int = 0xFF1A222D
+
+struct Pt {
+    x: Int,
+    y: Int,
+}
+
+struct Game {
+    snake: Array<Pt>,
+    dir: Int,
+    pending: Int,
+    food_x: Int,
+    food_y: Int,
+    score: Int,
+    alive: Bool,
+    frame: Int,
+    rng: Int,
+    eaten: Int,
+    deaths: Int,
+}
+
+fn dir_dx(d: Int) -> Int {
+    if d == 1 {
+        return 1
+    }
+    if d == 3 {
+        return -1
+    }
+    0
+}
+
+fn dir_dy(d: Int) -> Int {
+    if d == 0 {
+        return -1
+    }
+    if d == 2 {
+        return 1
+    }
+    0
+}
+
+fn rng_next(s: Int) -> Int {
+    (s * 1103515245 + 12345) & 0x7FFFFFFF
+}
+
+// Deterministic food cell; skips cells currently occupied by the snake.
+fn place_food(g: Game) -> Game {
+    var ng = g
+    let cells = COLS * ROWS
+    var tries = 0
+    loop {
+        ng.rng = rng_next(ng.rng)
+        let idx = ng.rng % cells
+        let fx = idx % COLS
+        let fy = idx / COLS
+        var occupied = false
+        for p in ng.snake {
+            if p.x == fx && p.y == fy {
+                occupied = true
+            }
+        }
+        if !occupied || tries > 200 {
+            ng.food_x = fx
+            ng.food_y = fy
+            break
+        }
+        tries += 1
+    }
+    ng
+}
+
+fn fresh_body(cx: Int, cy: Int) -> Array<Pt> {
+    var body: Array<Pt> = []
+    body.push(Pt { x: cx, y: cy })
+    body.push(Pt { x: cx - 1, y: cy })
+    body.push(Pt { x: cx - 2, y: cy })
+    body
+}
+
+fn new_game(seed: Int) -> Game {
+    let g = Game {
+        snake: fresh_body(COLS / 2, ROWS / 2),
+        dir: 1,
+        pending: 1,
+        food_x: 0,
+        food_y: 0,
+        score: 0,
+        alive: true,
+        frame: 0,
+        rng: (seed * 2654435761 + 12345) & 0x7FFFFFFF,
+        eaten: 0,
+        deaths: 0,
+    }
+    place_food(g)
+}
+
+fn restart(g: Game) -> Game {
+    var ng = g
+    ng.snake = fresh_body(COLS / 2, ROWS / 2)
+    ng.dir = 1
+    ng.pending = 1
+    ng.score = 0
+    ng.alive = true
+    ng.frame = 0
+    ng.eaten = 0
+    place_food(ng)
+}
+
+// Queue a turn; reversing directly onto the neck is rejected.
+fn steer(input: InputState, g: Game) -> Game {
+    var ng = g
+    var want = ng.pending
+    if gfx_key_pressed(input, GFX_KEY_UP) || gfx_key_pressed(input, KEY_W) {
+        want = 0
+    } else if gfx_key_pressed(input, GFX_KEY_RIGHT) || gfx_key_pressed(input, KEY_D) {
+        want = 1
+    } else if gfx_key_pressed(input, GFX_KEY_DOWN) || gfx_key_pressed(input, KEY_S) {
+        want = 2
+    } else if gfx_key_pressed(input, GFX_KEY_LEFT) || gfx_key_pressed(input, KEY_A) {
+        want = 3
+    }
+    if want != ng.pending && (want + 2) % 4 != ng.pending {
+        ng.pending = want
+    }
+    ng
+}
+
+// Advance one animation frame. The snake moves once every STEP_FRAMES frames.
+fn step(g: Game, input: InputState) -> Game {
+    var ng = g
+    if !ng.alive {
+        if gfx_key_pressed(input, KEY_R) {
+            return restart(ng)
+        }
+        return ng
+    }
+    ng.frame += 1
+    ng = steer(input, ng)
+    if ng.frame % STEP_FRAMES != 0 {
+        return ng
+    }
+    ng.dir = ng.pending
+    let head = ng.snake[0]
+    let nx = head.x + dir_dx(ng.dir)
+    let ny = head.y + dir_dy(ng.dir)
+    if nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS {
+        ng.alive = false
+        ng.deaths += 1
+        return ng
+    }
+    let eats = nx == ng.food_x && ny == ng.food_y
+    var limit = ng.snake.len() - 1
+    if eats {
+        limit = ng.snake.len()
+    }
+    var hit = false
+    var k = 0
+    while k < limit {
+        let seg = ng.snake[k]
+        if seg.x == nx && seg.y == ny {
+            hit = true
+        }
+        k += 1
+    }
+    if hit {
+        ng.alive = false
+        ng.deaths += 1
+        return ng
+    }
+    ng.snake.insert(0, Pt { x: nx, y: ny })
+    if eats {
+        ng.score += 10
+        ng.eaten += 1
+        ng = place_food(ng)
+    } else {
+        let dropped = ng.snake.pop()
+    }
+    ng
+}
+
+// Build the draw-command list for the current game state.
+fn scene(g: Game) -> Array<GfxCmd> {
+    var cmds: Array<GfxCmd> = []
+    cmds.push(gfx_fill_rect(0, 0, W, HUD_H, 0xFF0A0E14))
+    cmds.push(gfx_text(8, 10, "SCORE " + str(g.score), 0xFFE6EDF3, 1))
+    let len_text = "LEN " + str(g.snake.len())
+    cmds.push(gfx_text(W - 8 - gfx_text_width(len_text, 1), 10, len_text, 0xFF8FA3B8, 1))
+
+    cmds.push(gfx_fill_rect(0, HUD_H, W, ROWS * CELL, FIELD_BG))
+    var x = CELL
+    while x < W {
+        cmds.push(gfx_fill_rect(x, HUD_H, 1, ROWS * CELL, GRID))
+        x += CELL
+    }
+    var y = HUD_H + CELL
+    while y < H {
+        cmds.push(gfx_fill_rect(0, y, W, 1, GRID))
+        y += CELL
+    }
+    cmds.push(gfx_draw_rect(0, HUD_H, W, ROWS * CELL, 0xFF334155))
+
+    cmds.push(gfx_fill_rect(g.food_x * CELL + 2, HUD_H + g.food_y * CELL + 2, CELL - 4, CELL - 4,
+        0xFFE5484D))
+    cmds.push(gfx_fill_rect(g.food_x * CELL + 5, HUD_H + g.food_y * CELL + 5, 5, 5, 0xFFFF9B9F))
+
+    // Draw tail to head so the head (with eyes) ends up on top.
+    var i = g.snake.len() - 1
+    while i >= 0 {
+        let p = g.snake[i]
+        let color = if i == 0 { 0xFFFFE066 } else { 0xFF3DDC84 }
+        cmds.push(gfx_fill_rect(p.x * CELL + 1, HUD_H + p.y * CELL + 1, CELL - 2, CELL - 2, color))
+        if i != 0 {
+            cmds.push(gfx_fill_rect(p.x * CELL + 5, HUD_H + p.y * CELL + 5, 4, 4, 0xFF2A9D5C))
+        }
+        i -= 1
+    }
+    let head = g.snake[0]
+    let hx = head.x * CELL
+    let hy = HUD_H + head.y * CELL
+    if g.dir == 0 || g.dir == 2 {
+        cmds.push(gfx_fill_rect(hx + 4, hy + 5, 3, 3, 0xFF101418))
+        cmds.push(gfx_fill_rect(hx + 13, hy + 5, 3, 3, 0xFF101418))
+    } else {
+        cmds.push(gfx_fill_rect(hx + 5, hy + 4, 3, 3, 0xFF101418))
+        cmds.push(gfx_fill_rect(hx + 5, hy + 13, 3, 3, 0xFF101418))
+    }
+
+    if !g.alive {
+        cmds.push(gfx_fill_rect(70, 110, 260, 116, 0xFF0B1017))
+        cmds.push(gfx_draw_rect(70, 110, 260, 116, 0xFFE5484D))
+        let title = "GAME OVER"
+        cmds.push(gfx_text( (W - gfx_text_width(title, 2)) / 2, 128, title, 0xFFFF6B6B, 2))
+        let s = "SCORE " + str(g.score)
+        cmds.push(gfx_text( (W - gfx_text_width(s, 1)) / 2, 168, s, 0xFFE6EDF3, 1))
+        let hint = "PRESS R TO RESTART"
+        cmds.push(gfx_text( (W - gfx_text_width(hint, 1)) / 2, 194, hint, 0xFF9FB3C8, 1))
+    }
+    cmds
+}
+
+fn run_headless(frames: Int, seed: Int, script_text: String) -> Int {
+    let script = match gfx_input_script_parse(script_text) {
+        Result::Ok(s) => s,
+        Result::Err(e) => {
+            println("snake: {}", e)
+            return 1
+        }
+    }
+    var g = new_game(seed)
+    var input = gfx_input_state_new()
+    var f = 0
+    while f < frames {
+        input = gfx_input_apply_script(input, script, f)
+        let before = g
+        g = step(g, input)
+        if before.alive && !g.alive {
+            println("gameover frame={} score={} len={}", f, g.score, g.snake.len())
+        }
+        if !before.alive && g.alive {
+            println("restart frame={} score={}", f, g.score)
+        }
+        if g.eaten > before.eaten {
+            println("eat frame={} score={} len={}", f, g.score, g.snake.len())
+        }
+        f += 1
+    }
+    println("final frame={} score={} len={} alive={} eaten={} deaths={}", frames, g.score,
+        g.snake.len(), g.alive, g.eaten, g.deaths)
+    // Render one frame and print its deterministic pixel hash (also checks the scene code).
+    let noimg: Array<Image> = []
+    let canvas = gfx_render(W, H, BG, scene(g), noimg)
+    match gfx_capture_frame(canvas, frames, "", "snake") {
+        Result::Ok(cap) => println("{}", gfx_capture_line(cap)),
+        Result::Err(e) => {
+            println("snake: {}", e)
+            return 1
+        }
+    }
+    0
+}
+
+fn run_interactive(fps: Int, seed: Int) -> Int {
+    match gfx_window_open("Hydrogen Snake", W, H) {
+        Result::Err(e) => {
+            println("snake: {}", e)
+            1
+        }
+        Result::Ok(win) => {
+            var g = new_game(seed)
+            var input = gfx_input_state_new()
+            let noimg: Array<Image> = []
+            let frame_ms = 1000 / fps
+            var running = true
+            while running {
+                input = gfx_input_begin_frame(input)
+                input = gfx_input_apply(input, gfx_window_poll(win))
+                if input.quit || gfx_key_down(input, GFX_KEY_ESC) {
+                    running = false
+                } else {
+                    g = step(g, input)
+                    gfx_window_present(win, BG, scene(g), noimg)
+                    sleep_ms(frame_ms)
+                }
+            }
+            gfx_window_close(win)
+            0
+        }
+    }
+}
+
+fn usage() {
+    println("Hydrogen (H) Snake -- compact gfx example");
+    println("  hydrogen run examples/snake.hydro -- [--headless] [--frames N] [--seed N] [--script FILE]");
+    println("  hydrogen run examples/snake.hydro --include stdlib/gfx/x11_min.h --link X11 -- --interactive [--fps N]");
+    println("controls: arrows / WASD steer, R restart, Esc quit");
+}
+
+fn main() -> Int {
+    let argv = args()
+    var interactive = false
+    var frames = DEFAULT_FRAMES
+    var seed = DEFAULT_SEED
+    var fps = DEFAULT_FPS
+    var script_text = ""
+    var i = 1
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--interactive" {
+            interactive = true
+            i += 1
+        } else if a == "--headless" {
+            interactive = false
+            i += 1
+        } else if a == "--help" || a == "-h" {
+            usage()
+            return 0
+        } else if a == "--frames" || a == "--seed" || a == "--fps" {
+            if i + 1 >= argv.len() {
+                println("snake: {} expects a value", a)
+                return 1
+            }
+            match argv[i + 1].parse_int() {
+                Option::Some(n) => {
+                    if a == "--frames" {
+                        frames = n
+                    } else if a == "--seed" {
+                        seed = n
+                    } else {
+                        fps = n
+                    }
+                }
+                Option::None => {
+                    println("snake: {} expects an integer, got '{}'", a, argv[i + 1])
+                    return 1
+                }
+            }
+            i += 2
+        } else if a == "--script" {
+            if i + 1 >= argv.len() {
+                println("snake: --script expects a path")
+                return 1
+            }
+            match read_file(argv[i + 1]) {
+                Result::Ok(s) => script_text = s,
+                Result::Err(e) => {
+                    println("snake: {}", e)
+                    return 1
+                }
+            }
+            i += 2
+        } else {
+            println("snake: unknown argument '{}' (try --help)", a)
+            return 1
+        }
+    }
+    if frames < 0 || fps <= 0 {
+        println("snake: --frames must be >= 0 and --fps must be > 0")
+        return 1
+    }
+    if interactive {
+        return run_interactive(fps, seed)
+    }
+    run_headless(frames, seed, script_text)
+}

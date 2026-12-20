@@ -437,6 +437,12 @@ machines.
 `examples/games/snake.hydro`, `tetris.hydro`, `pong.hydro` share `game_common.hydro`
 (argument parsing, script loading, checkpoint printing). Common flags:
 
+For a compact, standalone single-file version (about 400 lines, no `game_common`
+or audio), see `examples/snake.hydro`: it keeps the same pure-H gfx profile with a
+20×15 grid, arrows/WASD steering, R restart and Esc quit, plus a deterministic
+headless mode (`--frames/--seed/--script`) and a portable X11/Windows window
+when built with `--include`/`--link` flags. Its common flags:
+
 | Flag | Meaning |
 |---|---|
 | `--headless` | run without a window (default) |

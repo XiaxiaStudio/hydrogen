@@ -68,7 +68,9 @@ test-pe64:
 examples: $(BIN)
 	@for f in examples/*.hydro; do \
 		case "$$f" in *http_server.hydro|*http_client.hydro) continue;; esac; \
-		echo "== $$f =="; $(BIN) run "$$f" || exit 1; \
+		echo "== $$f =="; \
+		case "$$f" in *snake.hydro) $(BIN) run "$$f" --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- --frames 120 || exit 1;; \
+		*) $(BIN) run "$$f" || exit 1;; esac; \
 	done
 
 bench: $(BIN)
