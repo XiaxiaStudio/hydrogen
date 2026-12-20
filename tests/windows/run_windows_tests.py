@@ -20,8 +20,11 @@ Local checks (no Windows needed):
     for Windows targets, W1 builtins building for Windows (args/env/stdin/
     files/time/clock/exec), W2 threads/Channel/JoinHandle/test-mode builds
     (`hydrogen build --test-mode`), W3 Winsock TCP/DNS/IPv6 builds, W4
-    extern "C" FFI builds through KERNEL32 (explicit --include/--link), sync
-    rejections staying clear, unknown-target help;
+    extern "C" FFI builds through KERNEL32 (explicit --include/--link), W5
+    pure-H Windows gfx backend fixtures (`tests/windows/gfx/`: win32_selftest
+    golden + hardware_probe; UTF-16LE kernel32/user32/gdi32/winmm/ucrtbase DLL
+    names in .data and no X11.dll/asound.dll leakage), sync rejections staying
+    clear, unknown-target help;
   * compiles and runs tests/tools/x64_pe_test.cpp (buildPe64 unit test:
     fixups, stubs, DIR64 relocation path, RIP-relative movAbs, error paths).
 
@@ -29,8 +32,11 @@ With --host HOST (or $HYDROGEN_SSH_HOST) the fixtures are additionally built
 locally and executed on that Windows host through tests/tools/remote_run.py
 (stdout bytes / exit code / stderr golden comparison), including the 196608
 byte large.hy output (expected bytes generated here, compared via
-remote_run.py --expect-out-file).  W1 fixtures pass .args/.in files through
-remote_run.py (args: MS C runtime quoting; stdin: redirected file).
+remote_run.py --expect-out-file) and the W5 `windows/gfx-hardware-probe` check
+(CreateWindowExW/DIB present/poll and WinMM waveOut open/write/drain report;
+SSH Session 0 cannot verify visible windows or audible output).  W1 fixtures
+pass .args/.in files through remote_run.py (args: MS C runtime quoting; stdin:
+redirected file).
 
 Usage:
   python3 tests/windows/run_windows_tests.py
@@ -72,6 +78,7 @@ FIXTURES = [
     "ffi/missing_symbol", "ffi/missing_library",
     "ffi/abi_sysv", "ffi/abi_aapcs64", "ffi/abi_win64", "ffi/variadic",
     "ffi/link_so", "ffi/link_bad_path", "ffi/include_required", "ffi/bad_sig",
+    "gfx/win32_selftest", "gfx/hardware_probe",
 ]
 GOLDEN_FIXTURES = [
     "hello", "panic", "assert", "exit_code", "eprintln", "utf8", "empty", "pure",
@@ -83,8 +90,13 @@ GOLDEN_FIXTURES = [
     "ffi/crt_basic", "ffi/crt_math", "ffi/link_name", "ffi/abi_override",
     "ffi/cstr_null", "ffi/bool_ret", "ffi/bool_arg", "ffi/kernel32_stack", "ffi/link_path",
     "ffi/missing_symbol", "ffi/missing_library",
+    "gfx/win32_selftest",
 ]
-FFI_FIXTURES = [n for n in FIXTURES if n.startswith("ffi/") and n in GOLDEN_FIXTURES]
+# W4 FFI builds: the ffi/ golden fixtures plus every gfx/ fixture (the pure-H
+# Win32 backend is compiled through the FFI runtime; hardware_probe is built
+# locally and probed on the real host, win32_selftest also has a golden).
+FFI_FIXTURES = ([n for n in FIXTURES if n.startswith("ffi/") and n in GOLDEN_FIXTURES] +
+                [n for n in FIXTURES if n.startswith("gfx/")])
 # Compile-fail fixtures: tests/windows/ffi/NAME.hy with NAME.err and no
 # NAME.out (built locally only, must exit 1 with the diagnostic and no binary).
 FFI_REJECT_FIXTURES = [n for n in FIXTURES if n.startswith("ffi/") and n not in GOLDEN_FIXTURES]
@@ -522,6 +534,21 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                       wide_crt in raw and b"FFI: " in raw,
                       f"data raw=0x{dsec['raw_size']:x} ucrtbase_wide={wide_crt in raw} "
                       f"ffi_messages={b'FFI: ' in raw}")
+        if name.startswith("gfx/"):
+            # W5: Windows gfx PEs resolve kernel32/user32/gdi32/winmm + the
+            # implicit ucrtbase through the dynamic FFI (UTF-16LE DLL names in
+            # .data) and must NOT carry the Linux-only X11/ALSA DLL names
+            # (x11_ffi.linux.hy / alsa_ffi.linux.hy are platform-gated stubs).
+            pe = Pe(exe.read_bytes())
+            dsec = pe.section(".data")
+            raw = exe.read_bytes()[dsec["raw_offset"]:dsec["raw_offset"] + dsec["raw_size"]]
+            wanted = ["kernel32.dll", "user32.dll", "gdi32.dll", "winmm.dll", "ucrtbase.dll"]
+            missing = [d for d in wanted if d.encode("utf-16le") not in raw]
+            leaked = [d for d in ("X11.dll", "asound.dll")
+                      if d.encode("utf-16le") in raw]
+            res.check(f"pe/{name}: gfx-data",
+                      not missing and not leaked and b"FFI: " in raw,
+                      f"missing={missing} leaked_linux_dlls={leaked}")
         if name in TESTMODE_FIXTURES:
             # The test-mode runner strings live in .data (emitted by
             # emitTestMain): " passed, " / " failed\n" for files with tests,
@@ -724,6 +751,64 @@ def test_pe_unit(res: Results, tmp: pathlib.Path) -> None:
     res.check("unit/x64_pe_test", ok, (r.stdout + r.stderr).strip()[-1500:])
 
 
+def test_windows_gfx_probe(res: Results, tmp: pathlib.Path, host: str,
+                           remote_dir: str = "") -> None:
+    """W5 hardware probe: CreateWindowExW/ShowWindow/DIB present/input polling
+    and WinMM waveOut open/write/drain/close on the real host.  OpenSSH runs in
+    Session 0, so the window is created on a hidden window station (not
+    visible) and audible output cannot be verified; this check only requires
+    that each hardware step succeeds or fails with a clean error line and that
+    the probe exits 0 (no panic)."""
+    sys.path.insert(0, str(ROOT / "tests" / "tools"))
+    try:
+        import remote_run
+    except Exception as exc:  # noqa: BLE001
+        res.check("windows/gfx-hardware-probe", False, f"cannot import remote_run: {exc}")
+        return
+    exe, err = build_windows(tmp, "gfx/hardware_probe")
+    if exe is None:
+        res.check("windows/gfx-hardware-probe", False, "build failed: " + err)
+        return
+    local = tmp / "gfx_probe"
+    local.mkdir(parents=True, exist_ok=True)
+    try:
+        remote = remote_run.Remote(host, "windows", remote_dir or None, 120, False, False)
+    except Exception as exc:  # noqa: BLE001
+        res.check("windows/gfx-hardware-probe", False, str(exc))
+        return
+    run_dir = remote.run_dir + "/gfx_probe"
+    try:
+        remote.make_dir(run_dir)
+        shutil.copyfile(exe, local / "prog.exe")
+        (local / "run.ps1").write_text(
+            remote_run.windows_run_script(run_dir, False, False), encoding="utf-8-sig")
+        remote.upload([local / "prog.exe", local / "run.ps1"], run_dir)
+        remote.execute(run_dir, True, 120)
+        cap = local / "capture"
+        cap.mkdir()
+        remote.download([run_dir + "/rc.txt", run_dir + "/out.bin", run_dir + "/err.bin"], cap)
+        rc = int((cap / "rc.txt").read_text(encoding="ascii", errors="replace").strip())
+        out = (cap / "out.bin").read_text(encoding="utf-8", errors="replace") \
+            if (cap / "out.bin").exists() else ""
+        err_bytes = (cap / "err.bin").read_bytes() if (cap / "err.bin").exists() else b""
+        window_ok = ("window: ok" in out) or ("window: err=win32:" in out)
+        audio_ok = (("audio_default: open kind=1" in out) or
+                    ("audio_default: err=winmm:" in out))
+        null_ok = "audio_null: wrote=4410" in out and "audio_null: drain_ok=true" in out
+        bad_ok = "audio_bad: err=winmm: unknown waveOut device" in out
+        ok = (rc == 0 and not err_bytes.strip() and "panic" not in out and
+              "probe: exit=0" in out and window_ok and audio_ok and null_ok and bad_ok)
+        print("      gfx hardware probe output (Session 0):")
+        for line in out.rstrip().splitlines():
+            print("        " + line)
+        res.check("windows/gfx-hardware-probe", ok,
+                  f"rc={rc}\nstderr={err_bytes[:400]!r}\nstdout={out[:1200]}")
+    except Exception as exc:  # noqa: BLE001
+        res.check("windows/gfx-hardware-probe", False, f"remote error: {exc}")
+    finally:
+        remote.cleanup(remote.run_dir)
+
+
 def test_windows(res: Results, tmp: pathlib.Path, host: str, fixtures: list[str],
                  remote_dir: str = "") -> None:
     golden = [n for n in GOLDEN_FIXTURES if n in fixtures]
@@ -764,6 +849,8 @@ def test_windows(res: Results, tmp: pathlib.Path, host: str, fixtures: list[str]
                 res.check("windows/large-196kib",
                           q.returncode == 0 and "PASS  transport-test" in q.stdout,
                           (q.stdout + q.stderr).strip()[-1500:])
+    if any(n.startswith("gfx/") for n in fixtures):
+        test_windows_gfx_probe(res, tmp, host, remote_dir)
 
 
 def main(argv: Optional[list[str]] = None) -> int:

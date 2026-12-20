@@ -23,8 +23,17 @@ The example games import both x11.hy and alsa.hy, so they are built with
 never open a sound device.
 
 Usage: python3 tests/games/run_game_tests.py [--keep]
+       python3 tests/games/run_game_tests.py --windows-host win [--windows-remote-dir F:/H/hydrogen-remote]
 Set HGFX_SKIP_X11=1 to skip the X11 checks on hosts without libX11.
 Set HGFX_SKIP_ALSA=1 to skip the ALSA checks (the examples still link asound).
+
+With --windows-host HOST the runner additionally cross-builds the three
+examples for x86_64-windows (stdlib/gfx/win32_min.h + kernel32/user32/gdi32/
+winmm) and executes the headless default + scripted golden cases on the real
+Windows host through tests/tools/remote_run.py's SSH transport, plus the
+`--audio --audio-device null` silent-sink summary goldens.  The local checks
+stay unchanged (38 checks); the Windows section adds 3 PE build checks, 6
+headless golden runs, 3 null-sink audio golden runs and 1 PE DLL-name check.
 """
 from __future__ import annotations
 
@@ -87,6 +96,143 @@ class Results:
 
 def run(cmd: list[str], *, cwd: pathlib.Path = ROOT, timeout: int = 120):
     return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# Real-Windows (SSH) headless golden mode
+# ---------------------------------------------------------------------------
+
+WINDOWS_FLAGS = ["--include", "stdlib/gfx/win32_min.h", "--link", "kernel32",
+                 "--link", "user32", "--link", "gdi32", "--link", "winmm"]
+# (check name, game, args, golden).  "@SCRIPT:<repo path>" is uploaded next to
+# the PE and passed as its remote absolute path.
+WIN_GAME_CASES = [
+    ("win/examples/snake_default", "snake", ["--headless", "--frames", "90"],
+     "snake_default.out"),
+    ("win/examples/tetris_default", "tetris", ["--headless", "--frames", "120"],
+     "tetris_default.out"),
+    ("win/examples/pong_default", "pong", ["--headless", "--frames", "200"],
+     "pong_default.out"),
+    ("win/examples/snake_script", "snake",
+     ["--headless", "--frames", "100", "--seed", "27",
+      "--script", "@SCRIPT:tests/games/scripts/snake_tour.input",
+      "--checkpoints", "0,5,20,36,42,60,80,99"], "snake_script.out"),
+    ("win/examples/tetris_script", "tetris",
+     ["--headless", "--frames", "1000", "--seed", "32",
+      "--script", "@SCRIPT:tests/games/scripts/tetris_clear.input",
+      "--checkpoints", "0,200,265,660,700,999"], "tetris_script.out"),
+    ("win/examples/pong_script", "pong",
+     ["--headless", "--frames", "700", "--seed", "5",
+      "--script", "@SCRIPT:tests/games/scripts/pong_match.input",
+      "--checkpoints", "0,54,200,274,290,400,500,699"], "pong_script.out"),
+    ("win/audio/snake_null", "snake",
+     ["--headless", "--frames", "90", "--checkpoints", "none",
+      "--audio", "--audio-device", "null"], "snake_audio_null.out"),
+    ("win/audio/tetris_null", "tetris",
+     ["--headless", "--frames", "120", "--checkpoints", "none",
+      "--audio", "--audio-device", "null"], "tetris_audio_null.out"),
+    ("win/audio/pong_null", "pong",
+     ["--headless", "--frames", "200", "--checkpoints", "none",
+      "--audio", "--audio-device", "null"], "pong_audio_null.out"),
+]
+
+
+def run_windows_games(res: Results, host: str, remote_dir: str, tmp: pathlib.Path,
+                      keep: bool) -> None:
+    """Cross-build the examples for x86_64-windows and run the headless
+    golden cases on the real Windows host (SSH transport from
+    tests/tools/remote_run.py)."""
+    sys.path.insert(0, str(ROOT / "tests" / "tools"))
+    import remote_run  # noqa: E402 - local helper module
+
+    remote = remote_run.Remote(host, "windows", remote_dir or None, 120, False, False)
+    wtmp = tmp / "win_games"
+    wtmp.mkdir(parents=True, exist_ok=True)
+    built: dict[str, pathlib.Path] = {}
+    for game in ("snake", "tetris", "pong"):
+        exe = wtmp / f"{game}.exe"
+        bp = run([str(HYDROGEN), "build", f"examples/games/{game}.hy",
+                  "--target=x86_64-windows", "-o", str(exe), *WINDOWS_FLAGS])
+        ok = bp.returncode == 0 and exe.exists() and exe.read_bytes()[:2] == b"MZ"
+        res.check(f"win/build/{game}", ok,
+                  f"rc={bp.returncode}\n{bp.stdout[-600:]}\n{bp.stderr[-600:]}")
+        if ok:
+            built[game] = exe
+    if len(built) == 3:
+        # The PEs must link the Windows gfx DLLs through the W4 dynamic FFI:
+        # UTF-16LE DLL names + "FFI: " messages live in .data.
+        dll_ok = True
+        details = []
+        for game, exe in built.items():
+            data = exe.read_bytes()
+            for dll in ("kernel32.dll", "user32.dll", "gdi32.dll", "winmm.dll", "ucrtbase.dll"):
+                if dll.encode("utf-16le") not in data:
+                    dll_ok = False
+                    details.append(f"{game}: missing UTF-16LE {dll}")
+            if b"FFI: " not in data:
+                dll_ok = False
+                details.append(f"{game}: missing FFI panic strings")
+        res.check("win/pe/gfx-dlls", dll_ok, "\n".join(details))
+    try:
+        for label, game, args, golden_name in WIN_GAME_CASES:
+            exe = built.get(game)
+            if exe is None:
+                res.check(label, False, f"no Windows PE built for {game}")
+                continue
+            run_dir = remote.run_dir + "/" + remote_run.safe_remote_subdir(label.replace("/", "_"))
+            local = pathlib.Path(tempfile.mkdtemp(prefix="h_gfx_win_"))
+            try:
+                remote.make_dir(run_dir)
+                shutil.copyfile(exe, local / "prog.exe")
+                uploads = [local / "prog.exe"]
+                out_args: list[str] = []
+                for a in args:
+                    if a.startswith("@SCRIPT:"):
+                        src = ROOT / a[len("@SCRIPT:"):]
+                        shutil.copyfile(src, local / src.name)
+                        uploads.append(local / src.name)
+                        out_args.append(run_dir + "/" + src.name)
+                    else:
+                        out_args.append(a)
+                script = local / "run.ps1"
+                script.write_text(
+                    remote_run.windows_run_script(run_dir, bool(out_args), False),
+                    encoding="utf-8-sig")
+                uploads.append(script)
+                if out_args:
+                    (local / "args.line").write_text(
+                        remote_run.windows_command_line(out_args), encoding="utf-8")
+                    uploads.append(local / "args.line")
+                remote.upload(uploads, run_dir)
+                remote.execute(run_dir, True, 120)
+                cap = local / "capture"
+                cap.mkdir()
+                remote.download([run_dir + "/rc.txt", run_dir + "/out.bin",
+                                 run_dir + "/err.bin"], cap)
+                rc = int((cap / "rc.txt").read_text(encoding="ascii", errors="replace").strip())
+                out = (cap / "out.bin").read_bytes() if (cap / "out.bin").exists() else b""
+                err = (cap / "err.bin").read_bytes() if (cap / "err.bin").exists() else b""
+                want = (GOLDEN / golden_name).read_bytes()
+                ok = rc == 0 and not err.strip() and out == want
+                detail = ""
+                if not ok:
+                    detail = f"rc={rc} stderr={err[:400]!r}"
+                    wl = want.decode("utf-8", "replace").splitlines()
+                    gl = out.decode("utf-8", "replace").splitlines()
+                    for i in range(max(len(wl), len(gl))):
+                        w = wl[i] if i < len(wl) else "<missing>"
+                        g = gl[i] if i < len(gl) else "<missing>"
+                        if w != g:
+                            detail += f"\nline {i + 1}: expected {w!r}, got {g!r}"
+                            break
+                res.check(label, ok, detail)
+            except Exception as exc:  # noqa: BLE001 - report any transport problem
+                res.check(label, False, f"remote error: {exc}")
+            finally:
+                shutil.rmtree(local, ignore_errors=True)
+    finally:
+        if not keep:
+            remote.cleanup(remote.run_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -270,6 +416,25 @@ def check_png_frames(res: Results, name: str, out: str, out_dir: pathlib.Path, p
 
 def main() -> int:
     keep = "--keep" in sys.argv
+    win_host = ""
+    win_remote_dir = ""
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--windows-host" and i + 1 < len(argv):
+            win_host = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--windows-host="):
+            win_host = a.split("=", 1)[1]
+        elif a == "--windows-remote-dir" and i + 1 < len(argv):
+            win_remote_dir = argv[i + 1]
+            i += 2
+            continue
+        elif a.startswith("--windows-remote-dir="):
+            win_remote_dir = a.split("=", 1)[1]
+        i += 1
     if not HYDROGEN.exists():
         print("compiler not found; run `make` first", file=sys.stderr)
         return 2
@@ -602,6 +767,11 @@ def main() -> int:
                           f"rc={ip.returncode}\n{ip.stdout}\n{ip.stderr}")
             else:
                 res.skip("x11/interactive_without_display", "DISPLAY is set")
+        # 8. Optional real-Windows headless golden mode (SSH).
+        if win_host:
+            run_windows_games(res, win_host, win_remote_dir, tmp, keep)
+        else:
+            print("note: --windows-host not given; real-Windows game golden runs skipped")
     finally:
         if keep:
             print(f"kept temp dir: {tmp}")

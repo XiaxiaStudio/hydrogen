@@ -155,8 +155,69 @@ fs::path resolveImport(const std::string& importPath, const fs::path& importerDi
     throw CompileError(loc, "cannot resolve import '" + importPath + "'");
 }
 
+bool endsWithPathSuffix(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// Platform-gated FFI modules (W5).  A source file whose basename ends in
+// ".linux.hy" is only compiled for Linux targets; one ending in ".windows.hy"
+// is only compiled for x86_64-windows.  On the other target its `extern "C"`
+// declarations are rewritten into ordinary zero-returning H functions before
+// Sema, so the portable gfx backend can import both platform backends
+// (stdlib/gfx/x11_ffi.linux.hy, alsa_ffi.linux.hy, win32_ffi.windows.hy)
+// without requiring the unavailable platform's headers, DLLs or symbols:
+//   * the declarations disappear from the FFI import table (no linker/
+//     GetProcAddress work for the other platform);
+//   * calls that only run on the other platform (guarded at run time by
+//     backend selection) compile to harmless zero-returning H functions.
+// This is target selection at the front end so every backend (ARM64 native,
+// x86-64 Linux, x86_64-windows) sees the same program shape.
+void gatePlatformExterns(Program& local, const std::string& fileKey,
+                         bool targetIsWindows) {
+    std::string base = fs::path(fileKey).filename().string();
+    const bool isWin = endsWithPathSuffix(base, ".windows.hy");
+    const bool isLin = endsWithPathSuffix(base, ".linux.hy");
+    if (!isWin && !isLin) return;
+    if (isWin == targetIsWindows) return;
+    for (auto& fn : local.functions) {
+        if (!fn || !fn->is_extern) continue;
+        fn->is_extern = false;
+        fn->extern_abi.clear();
+        fn->linkName = LinkNameAttr{};
+        auto body = std::make_shared<Block>();
+        body->loc = fn->loc;
+        bool hasZero = false;
+        const TypeExprPtr& rt = fn->ret_type;
+        if (rt && rt->kind == TypeExpr::Kind::Named) {
+            auto lit = std::make_shared<Expr>();
+            lit->loc = fn->loc;
+            if (rt->name == "Int") {
+                lit->kind = Expr::Kind::IntLit;
+                lit->int_value = 0;
+                hasZero = true;
+            } else if (rt->name == "Bool") {
+                lit->kind = Expr::Kind::BoolLit;
+                lit->bool_value = false;
+                hasZero = true;
+            } else if (rt->name == "Float") {
+                lit->kind = Expr::Kind::FloatLit;
+                lit->float_value = 0.0;
+                hasZero = true;
+            } else if (rt->name == "String") {
+                lit->kind = Expr::Kind::StringLit;
+                lit->str_value = "";
+                hasZero = true;
+            }
+            if (hasZero) body->tail = lit;
+        }
+        fn->body = body;
+    }
+}
+
 void loadFile(const fs::path& path, Program& prog, std::set<std::string>& loaded,
-              const std::vector<fs::path>& searchPaths, int importDepth = 0) {
+              const std::vector<fs::path>& searchPaths, int importDepth = 0,
+              bool targetIsWindows = false) {
     if (importDepth > 256) {
         throw CompileError(SourceLoc{path.string(), 1, 1},
                            "import nesting too deep (limit 256)");
@@ -175,6 +236,7 @@ void loadFile(const fs::path& path, Program& prog, std::set<std::string>& loaded
     std::vector<Token> tokens = lexer.tokenize();
     Parser parser(std::move(tokens), key);
     Program local = parser.parseProgram();
+    gatePlatformExterns(local, key, targetIsWindows);
     prog.files.push_back(key);
 
     std::vector<ImportDeclPtr> imports = local.imports;
@@ -183,7 +245,7 @@ void loadFile(const fs::path& path, Program& prog, std::set<std::string>& loaded
     fs::path dir = canon.parent_path();
     for (auto& imp : imports) {
         fs::path target = resolveImport(imp->path, dir, searchPaths, imp->loc);
-        loadFile(target, prog, loaded, searchPaths, importDepth + 1);
+        loadFile(target, prog, loaded, searchPaths, importDepth + 1, targetIsWindows);
     }
 }
 
@@ -198,7 +260,7 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
                                      bool debug = false) {
     Program prog;
     std::set<std::string> loaded;
-    loadFile(input, prog, loaded, searchPaths);
+    loadFile(input, prog, loaded, searchPaths, 0, target == kTargetX86_64Windows);
     Sema sema(prog);
     SemaResult result = sema.run();
     NativeFfiOptions ffi;
@@ -650,7 +712,8 @@ int cmdCheck(const std::vector<std::string>& args) {
     }
     Program prog;
     std::set<std::string> loaded;
-    loadFile(input, prog, loaded, opts.searchPaths);
+    TargetValue checkTarget = resolveTarget(opts.target);
+    loadFile(input, prog, loaded, opts.searchPaths, 0, checkTarget == kTargetX86_64Windows);
     Sema sema(prog);
     sema.run();
     std::cout << "ok: " << input << "\n";

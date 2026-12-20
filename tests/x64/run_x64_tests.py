@@ -1351,20 +1351,18 @@ def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
 
 
 def test_windows_systems_reject(res: Results, tmp: pathlib.Path) -> None:
-    """The systems L0 slices are implemented for x86-64 Linux only; the
-    x86_64-windows target keeps its clear upfront whole-program rejects (and
-    must not write an output binary)."""
+    """The remaining systems L0 slices that stay Linux-only keep clear upfront
+    whole-program rejects on x86_64-windows (and must not write an output
+    binary): atomics/Ordering, array patterns, Set<T>, no_std-style hooks.
+    W5 enabled unsafe/raw pointers/volatile/layout/repr on Windows (covered by
+    test_windows_systems_builds below)."""
     env = minimal_env()
-    msg_sys = ("unsafe blocks/functions, raw pointers, volatile access, layout queries, "
-               "and repr attributes are not supported by the x86_64-windows target yet")
     msg_atomic = "atomic types/memory ordering are not supported by the x86_64-windows target yet"
     msg_array = "array patterns are not supported by the x86_64-windows target yet"
     msg_set = "Set<T> is not supported by the x86_64-windows target yet"
     msg_hooks = ("no_std-style system hooks (panic handler, global allocator, "
                  "raw_alloc/raw_free) are not supported by the x86_64-windows target yet")
     cases = [
-        ("windows-target-reject-pointers", "systems_raw_ptr_basic.hy", msg_sys),
-        ("windows-target-reject-repr", "systems_raw_ptr_layout.hy", msg_sys),
         ("windows-target-reject-atomics", "systems_atomic_widths.hy", msg_atomic),
         ("windows-target-reject-array-patterns", "array_patterns_match.hy", msg_array),
         ("windows-target-reject-set", "set_basics.hy", msg_set),
@@ -1386,6 +1384,36 @@ def test_windows_systems_reject(res: Results, tmp: pathlib.Path) -> None:
             p.returncode == 1 and needle in p.stderr and not out.exists(),
             f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={out.exists()}",
         )
+
+
+def test_windows_systems_builds(res: Results, tmp: pathlib.Path) -> None:
+    """W5: unsafe/raw pointers/volatile/layout/repr build (and run) on
+    x86_64-windows; the pure-language pointer/layout fixtures verified on real
+    Windows via remote_run --suite x64 must build here as PE32+ images."""
+    env = minimal_env()
+    cases = [
+        "systems_raw_ptr_basic.hy",
+        "systems_raw_ptr_layout.hy",
+        "systems_ptr_generics.hy",
+        "systems_ptr_repr_edges.hy",
+        "systems_repr_dyn.hy",
+        "systems_volatile.hy",
+        "systems_layout_queries.hy",
+    ]
+    for fixture in cases:
+        name = "windows-target-systems-" + fixture[:-3]
+        out = tmp / f"{name}.exe"
+        if out.exists():
+            out.unlink()
+        p = run_cmd(
+            [str(HYDROGEN), "build", str(X64_DIR / fixture), "--target=x86_64-windows",
+             "-o", str(out)],
+            cwd=tmp,
+            env=env,
+        )
+        ok = p.returncode == 0 and out.exists() and out.read_bytes()[:2] == b"MZ"
+        res.check(name, ok,
+                  f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={out.exists()}")
 
 
 def test_windows_w2_builds(res: Results, tmp: pathlib.Path) -> None:
@@ -1627,6 +1655,7 @@ def main(argv: list[str]) -> int:
         test_unsupported(res, tmp)
         test_cli(res, tmp, qemu)
         test_windows_systems_reject(res, tmp)
+        test_windows_systems_builds(res, tmp)
         test_windows_w2_builds(res, tmp)
         test_windows_w3_builds(res, tmp)
         test_windows_ffi_builds(res, tmp)

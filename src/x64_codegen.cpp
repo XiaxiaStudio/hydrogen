@@ -185,6 +185,11 @@ struct X64Codegen::Impl {
     // default ucrtbase.dll) loaded by h_rt_ffi_init at startup.
     std::vector<std::string> winFfiDlls_;
     std::string emptyStrLabel_;  // cached H "" header label (CStr NULL return)
+    // W5: true when the program declares externs from a platform-gated
+    // ".windows.hy" module (the pure-H Win32 gfx backend); the Win64 WndProc
+    // thunk and its address helper are emitted only for those builds, so
+    // every non-gfx PE stays byte-identical.
+    bool winGfx_ = false;
 
     TypePtr retType_;
     std::string retLabel_;
@@ -517,13 +522,9 @@ struct X64Codegen::Impl {
                 // the concrete payload type is validated at each coercion.
                 return;
             case TypeKind::Pointer:
-                // Raw pointers are 8-byte address values on the x86-64 Linux
-                // target (unsafe/volatile/layout slice). The Windows target
-                // still rejects them cleanly.
-                if (target_ == X64Target::Windows) {
-                    unsupported(loc, what + ": type '" + typeToString(t) +
-                                         "' is not supported by the x86_64-windows target yet");
-                }
+                // Raw pointers are 8-byte address values on both x86-64
+                // targets (unsafe/volatile/layout slice, W5 enables the
+                // slice for x86_64-windows as well).
                 if (!t->args.empty()) {
                     checkValueTypeRec(t->args[0], loc, what + " (pointer pointee)", depth + 1,
                                       active);
@@ -3597,6 +3598,14 @@ struct X64Codegen::Impl {
         if (args.size() != paramTypes.size()) {
             unsupported(args.empty() ? fn->loc : args[0]->loc, "argument count mismatch");
         }
+        if (target_ == X64Target::Windows && fn->ffiSymbol() == "h_win_wndproc_addr") {
+            // W5 reserved runtime symbol: returns the address of the native
+            // Win64 window-procedure thunk emitted by emitWinGfxRuntime().
+            // It is not a DLL export and never enters the FFI import table.
+            for (const ExprPtr& arg : args) evalExpr(arg);
+            a_.call("h_win_wndproc_addr");
+            return;
+        }
         FfiImport& imp = ensureFfiImport(fn);
 
         std::vector<int> argSlots;
@@ -3908,10 +3917,6 @@ struct X64Codegen::Impl {
     // read/write/read_volatile/write_volatile)
     // ------------------------------------------------------------------
     void emitPointerMethod(const ExprPtr& e, const TypePtr& rt, const std::string& name) {
-        if (target_ == X64Target::Windows) {
-            unsupported(e->loc, "raw pointer method '" + name +
-                                    "' is not supported by the x86_64-windows target yet");
-        }
         auto need = [&](size_t n) {
             if (e->args.size() != n) {
                 unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
@@ -10575,6 +10580,87 @@ struct X64Codegen::Impl {
     // h_rt_ffi_init uses `sub rsp,0x28` (entry RSP%16==8 -> 0 before every
     // Win64 call; shadow space [rsp..rsp+0x1f]); only caller-saved registers
     // and globals are used, so no H/Win64 callee-saved register is touched.
+    // ------------------------------------------------------------------
+    // W5: Windows gfx runtime (Win64 WndProc thunk)
+    // ------------------------------------------------------------------
+    // H's extern "C" FFI has no callback support, so the window procedure is
+    // emitted here as native Win64 code instead of being written in H.  The
+    // pure-H backend obtains its address through the reserved runtime symbol
+    // `h_win_wndproc_addr()` (declared in stdlib/gfx/win32_ffi.windows.hy and
+    // compiled directly to a call of the helper below by emitExternCall).
+    // Messages handled here:
+    //   WM_CLOSE (0x10)      -> DestroyWindow(hwnd); return 0
+    //                           (DestroyWindow synchronously sends WM_DESTROY)
+    //   WM_DESTROY (0x02)    -> PostQuitMessage(0); return 0
+    //   WM_ERASEBKGND (0x14) -> return 1 (the H loop repaints via BitBlt)
+    //   anything else        -> DefWindowProcW(hwnd, msg, wparam, lparam)
+    // All three User32 entry points are resolved through the normal W4 FFI
+    // slots (added to ffiImports_ by ensureWinGfxImport), so the PE import
+    // table is unchanged; only the FFI data slots and .data strings grow, and
+    // only for gfx builds (externs from a ".windows.hy" module).
+    void ensureWinGfxImport(const std::string& symbol, CAbiRet ret) {
+        if (ffiImportIndex_.count(symbol)) return;
+        FfiImport imp;
+        imp.symbol = symbol;
+        imp.pltLabel = ffiWindowsSlotLabel(symbol);
+        imp.ret = ret;
+        size_t index = ffiImports_.size();
+        ffiImportIndex_[symbol] = index;
+        ffiImports_.push_back(imp);
+        a_.addGlobal(imp.pltLabel, 0);
+    }
+
+    // The thunk follows the Win64 ABI: RCX=hwnd, RDX=msg, R8=wParam,
+    // R9=lParam, result in RAX; entry RSP%16==8, `sub rsp,0x28` gives the
+    // 32-byte shadow space plus 16-byte call alignment for the slot calls.
+    void emitWinGfxRuntime() {
+        ensureWinGfxImport("DefWindowProcW", CAbiRet::Raw);
+        ensureWinGfxImport("DestroyWindow", CAbiRet::Raw);
+        ensureWinGfxImport("PostQuitMessage", CAbiRet::Void);
+        const std::string closeL = a_.newLabel("win_wndproc_close");
+        const std::string destroyL = a_.newLabel("win_wndproc_destroy");
+        const std::string eraseL = a_.newLabel("win_wndproc_erase");
+        a_.bind("h_win_wndproc");
+        a_.subImm(RSP, 0x28);
+        // The message is a 32-bit UINT (only EDX is defined by the Win64 ABI);
+        // compare the low 32 bits via R10 (caller-saved, not an argument
+        // register) so the argument registers stay intact for DefWindowProcW.
+        a_.mov32(R10, RDX);
+        a_.cmpImm(R10, 0x0010);  // WM_CLOSE
+        a_.jcc(E, closeL);
+        a_.cmpImm(R10, 0x0002);  // WM_DESTROY
+        a_.jcc(E, destroyL);
+        a_.cmpImm(R10, 0x0014);  // WM_ERASEBKGND
+        a_.jcc(E, eraseL);
+        // DefWindowProcW(hwnd, msg, wparam, lparam): arguments already in place.
+        a_.movSymbol(R11, ffiWindowsSlotLabel("DefWindowProcW"));
+        a_.callReg(R11);
+        a_.addImm(RSP, 0x28);
+        a_.ret();
+        a_.bind(closeL);
+        // DestroyWindow(hwnd): RCX still holds hwnd.
+        a_.movSymbol(R11, ffiWindowsSlotLabel("DestroyWindow"));
+        a_.callReg(R11);
+        a_.movImm(RAX, 0);
+        a_.addImm(RSP, 0x28);
+        a_.ret();
+        a_.bind(destroyL);
+        a_.movImm(RCX, 0);
+        a_.movSymbol(R11, ffiWindowsSlotLabel("PostQuitMessage"));
+        a_.callReg(R11);
+        a_.movImm(RAX, 0);
+        a_.addImm(RSP, 0x28);
+        a_.ret();
+        a_.bind(eraseL);
+        a_.movImm(RAX, 1);
+        a_.addImm(RSP, 0x28);
+        a_.ret();
+        // Address helper: h_win_wndproc_addr() -> RAX = &h_win_wndproc.
+        a_.bind("h_win_wndproc_addr");
+        a_.leaSymbol(RAX, "h_win_wndproc");
+        a_.ret();
+    }
+
     void emitWinFfiInit() {
         std::vector<std::string> dllWideLabels;
         for (size_t i = 0; i < winFfiDlls_.size(); ++i) {
@@ -11368,13 +11454,13 @@ struct X64Codegen::Impl {
             rejectArrayPatternsAndSet();
             rejectSystemHooks();
         }
-        // The systems-programming slice (unsafe/raw pointers/volatile/layout/
-        // repr and atomics/Ordering/fence) is implemented for x86-64 Linux.
-        // The x86_64-windows target keeps the clear upfront whole-program
-        // reject before any code emission (no output binary).
+        // W5: the unsafe/raw-pointer/volatile/layout/repr slice is enabled
+        // for x86_64-windows as well (same x86-64 code paths as Linux; used
+        // by the pure-H Win32 gfx backend).  Atomic types/memory ordering
+        // stay rejected up front; sync primitives / array patterns / Set<T> /
+        // no_std-style hooks keep their rejects above and below.
         if (windows) {
             rejectAtomicConstructs();
-            rejectSystemsConstructs();
         }
         // Synchronization primitives are supported on the x86-64 Linux
         // target (with the same layouts/ABIs as ARM64). The Windows target
@@ -11435,6 +11521,23 @@ struct X64Codegen::Impl {
         // FFI mode is chosen solely by the presence of extern "C" declarations.
         // Programs without externs keep the exact static ELF path (buildElf at
         // the end) and emit no FFI runtime helpers, globals or dynamic tables.
+        // W5: the Windows gfx runtime (WndProc thunk) is emitted only when the
+        // program declares externs from a platform-gated ".windows.hy" module
+        // (the pure-H Win32 backend); all other PEs are byte-identical.
+        winGfx_ = false;
+        if (windows) {
+            for (FnDecl* fn : sem_.top_functions) {
+                if (!fn->is_extern) continue;
+                const std::string& file = fn->loc.file;
+                size_t slash = file.find_last_of("/\\");
+                std::string base = slash == std::string::npos ? file : file.substr(slash + 1);
+                if (base.size() >= 11 &&
+                    base.compare(base.size() - 11, 11, ".windows.hy") == 0) {
+                    winGfx_ = true;
+                    break;
+                }
+            }
+        }
         FnDecl* firstExtern = nullptr;
         for (FnDecl* fn : sem_.top_functions) {
             if (fn->is_extern) {
@@ -11627,6 +11730,7 @@ struct X64Codegen::Impl {
         }
         subst_.clear();
         emitPendingHelpers();
+        if (windows && winGfx_) emitWinGfxRuntime();
         if (ffiMode_) emitFfiRuntime();
         emitX64Start(a_, target_, hooks);
         if (windows) {

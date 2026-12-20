@@ -440,7 +440,7 @@ machines.
 | Flag | Meaning |
 |---|---|
 | `--headless` | run without a window (default) |
-| `--interactive` | open an X11 window (`x11_open`); fails cleanly without a display |
+| `--interactive` | open a window (X11 on Linux, User32/GDI on Windows; see §14); fails cleanly when unavailable |
 | `--frames N` | headless frame count (snake 90, tetris 120, pong 200) |
 | `--checkpoints SPEC` | snapshot frames (`all`, `none`, or `0,15,30`); defaults per game |
 | `--out DIR` | write `<DIR>/<game>-<frame:04>.png` for checkpoints |
@@ -448,7 +448,7 @@ machines.
 | `--seed N` | deterministic RNG seed (snake 7, tetris 3, pong 5) |
 | `--fps N` | interactive frame rate (default 30) |
 | `--audio` | enable generated SFX through ALSA (default off; never opens a device without it) |
-| `--audio-device NAME` | ALSA PCM device for `--audio` (default `"default"`; `"null"` for tests; implies `--audio`) |
+| `--audio-device NAME` | audio device for `--audio` (default `"default"`; `"null"` = silent test sink on both ALSA and WinMM; implies `--audio`) |
 | `--help` | usage text |
 
 Game behavior (all deterministic, integer-only):
@@ -475,8 +475,10 @@ headless run prints one trailing `audio frames=N hash=<16 hex>` line; see
 [Audio](#8-audio-audiohy-alsahy-alsa_minh) for details and the ALSA flags.
 
 Interactive controls: Snake/Tetris Arrows or WASD, Pong Up/Down or W/S; `R`
-restart after game over; `Esc` quits. Closing the window via the window manager
-sends `WM_DELETE_WINDOW`, which becomes `InputEvent::Quit`.
+restart after game over; `Esc` quits. On X11, closing the window via the window
+manager sends `WM_DELETE_WINDOW`; on Windows the Win32 `WM_CLOSE` reaches the
+native WndProc thunk and becomes `InputEvent::Quit` (both paths set
+`InputState.quit`).
 
 ---
 
@@ -486,6 +488,13 @@ The X11 backend is optional and lives in its own module. It uses Hydrogen's
 `extern "C"` FFI directly against `libX11.so.6` (no X11 development headers are
 needed; `stdlib/gfx/x11_min.h` contains minimal prototypes that the FFI
 scanner reads).
+
+The example games no longer import `x11.hy` directly: they import the portable
+`backend.hy` (see §14), which dispatches to `x11.hy` on Linux targets and to
+`win32.hy` on x86_64-windows.  The Xlib `extern "C"` declarations live in
+`x11_ffi.linux.hy` (platform-gated by its `.linux.hy` suffix; see §14.2).
+Everything below still applies on Linux: `x11.hy` needs the same
+`--include stdlib/gfx/x11_min.h --link X11` flags.
 
 Build/run (the presence of `extern` declarations makes the program a dynamic
 ELF linked against `libX11.so.6`, `libasound.so.2`, `libc.so.6` and
@@ -584,7 +593,8 @@ Presentation and input details:
 ### Manual interactive desktop checklist
 
 Automated CI cannot open a real window, so perform this on a Linux desktop
-session (X11 or XWayland) and record the result:
+session (X11 or XWayland) and record the result (the Windows equivalent is in
+§14.5):
 
 1. `make -j4`, then
    `./build/hydrogen run examples/games/snake.hy --include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound -- --interactive`
@@ -618,11 +628,15 @@ session (X11 or XWayland) and record the result:
 
 ---
 
-## 8. Audio (`audio.hy`, `alsa.hy`, `alsa_min.h`)
+## 8. Audio (`audio.hy`, `alsa.hy`, `alsa_min.h`, `winmm.hy`)
 
 Audio has two layers: a pure-H deterministic mixer (part of `gfx.hy`, no FFI
-flags) and an optional ALSA output backend (`alsa.hy`, imported separately and
-requiring FFI flags).
+flags) and the platform output backends: ALSA on Linux (`alsa.hy`, FFI
+declarations in `alsa_ffi.linux.hy`) and WinMM `waveOut` on Windows (`winmm.hy`,
+FFI declarations in `win32_ffi.windows.hy`).  The portable wrapper
+`gfx_audio_open/write/drain/close` in `backend.hy` (see §14) picks ALSA or
+WinMM at run time; the pure-H mixer and the `audio frames=... hash=...`
+summary are identical on both platforms.
 
 ### Mixer (`audio.hy`)
 
@@ -785,10 +799,12 @@ SFX hooks (all generated in `game_common.hy`; no audio files):
 | Tetris | line clear (`GAME_SFX_CLEAR` noise burst), move/rotate/soft drop (`GAME_SFX_MOVE`), game over (`GAME_SFX_OVER` low tone), restart (`GAME_SFX_MOVE`) |
 | Pong | paddle bounce (`GAME_SFX_PADDLE` 620 Hz blip, panned left/right), goal (`GAME_SFX_PADDLE` panned toward the conceding side), win/lose (`GAME_SFX_WIN` / `GAME_SFX_LOSE` note sequences), restart (`GAME_SFX_MOVE`) |
 
-`GameAudio` (`game_common.hy`) holds the ALSA handle, mixer, frame count, hash
-and error state; `game_audio_setup(args)`, `game_audio_play(a, clip, pan)`,
+`GameAudio` (`game_common.hy`) holds the portable `GfxAudioOut` handle (ALSA on
+Linux, WinMM on Windows), mixer, frame count, hash and error state;
+`game_audio_setup(args)`, `game_audio_play(a, clip, pan)`,
 `game_audio_pump(a, clips, frames)`, `game_audio_finish(a)` and
-`game_audio_summary(a)` wrap the lifecycle.  `clips` (the `game_sfx_bank()`
+`game_audio_summary(a)` wrap the lifecycle; `game_audio_pump` calls
+`gfx_audio_write` instead of the ALSA-specific function.  `clips` (the `game_sfx_bank()`
 array) is kept outside `GameAudio` and passed read-only to `pump` so the PCM
 samples are not copied per frame.
 
@@ -825,8 +841,12 @@ interactive checks):
   the full ALSA call path is exercised with the `"null"` plugin and clean error
   paths are verified; real playback was only desk-checked and needs the manual
   desktop checklist above.
-* **Windows WinMM is not implemented** (W5 in the Windows target plan); this
-  backend is Linux/ALSA only.  Headless/pure mixing (`audio.hy`) is portable.
+* **Windows WinMM backend** (`winmm.hy`) is implemented in W5: `waveOutOpen`/
+  `PrepareHeader`/`Write`/`UnprepareHeader`/`Reset`/`Close` with an 8-slot
+  asynchronous ring, the `"null"` silent sink (no device; used for headless
+  golden tests over SSH) and a numeric device id.  Real speaker output still
+  needs the manual desktop checklist in §14 (SSH Session 0 cannot verify
+  audible output).  Headless/pure mixing (`audio.hy`) is portable.
 * **ARM64 C FFI limits**: at most 8 integer/pointer arguments per C call;
   `snd_pcm_open`'s pointer-to-pointer out parameter is handled by passing a
   malloc'd 8-byte slot and reading the handle byte-by-byte via `memmove`
@@ -898,10 +918,17 @@ stdlib/gfx/
   assets.hy       file load/save helpers, format sniffing
   audio.hy        pure-H audio: clips, voices, mixer, soft sink, hashes
   cptr.hy         shared libc heap/pointer externs for the FFI backends
-  x11.hy          optional X11 window backend (FFI)
+  x11.hy          optional X11 window backend (Linux; FFI)
+  x11_ffi.linux.hy   Xlib extern "C" declarations (platform-gated .linux.hy)
   x11_min.h       minimal X11 prototypes for the FFI scanner
-  alsa.hy         optional ALSA PCM output backend (FFI)
+  alsa.hy         optional ALSA PCM output backend (Linux; FFI)
+  alsa_ffi.linux.hy  ALSA extern "C" declarations (platform-gated .linux.hy)
   alsa_min.h      minimal ALSA prototypes for the FFI scanner
+  win32.hy        Windows window/present/input backend (User32 + GDI32)
+  winmm.hy        Windows waveOut audio backend (WinMM)
+  win32_ffi.windows.hy  Win32 extern "C" declarations (platform-gated .windows.hy)
+  win32_min.h     minimal Win32 prototypes for the FFI scanner
+  backend.hy      portable window/audio API (selects X11/ALSA or Win32/WinMM)
   tools/          gen_font.py, gen_bytes.py (regenerate data tables)
 
 examples/games/
@@ -922,16 +949,23 @@ Import notes:
 
 * Imports are resolved relative to the importing file and share a flat
   namespace. Library symbols are prefixed (`gfx_*`, `gfx_audio_*`, `x11_*`,
-  `alsa_*`, `GFX_*`, `X11_*`, `ALSA_*`, `AUDIO_*`, `GAME_*`, `Canvas`, `Image`,
-  `GfxCmd`, `InputState`, `InputEvent`, `InputScript`, `Wav`, `FrameCapture`,
-  `AudioClip`, `AudioVoice`, `AudioMixer`, `AudioRender`, `AudioSoftSink`,
-  `AlsaOut`, `GameAudio`); avoid reusing those names in games.
+  `alsa_*`, `win32_*`, `winmm_*`, `GFX_*`, `X11_*`, `ALSA_*`, `WIN32_*`,
+  `WINMM_*`, `AUDIO_*`, `GAME_*`, `Canvas`, `Image`, `GfxCmd`, `InputState`,
+  `InputEvent`, `InputScript`, `Wav`, `FrameCapture`, `AudioClip`,
+  `AudioVoice`, `AudioMixer`, `AudioRender`, `AudioSoftSink`, `AlsaOut`,
+  `GfxWindow`, `GfxAudioOut`, `Win32Window`, `WinAudioOut`, `GameAudio`);
+  avoid reusing those names in games.
 * `tests/run/game_*.hy` import `../../stdlib/gfx/gfx.hy` (which includes
   `audio.hy`), so they need no FFI flags.
-* `examples/games/*.hy` import `../../stdlib/gfx/gfx.hy`, `x11.hy` and
-  `game_common.hy` (which imports `alsa.hy`), so they are built with
-  `--include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11
-  --link asound`.
+* `examples/games/*.hy` import `../../stdlib/gfx/gfx.hy`, the portable
+  `backend.hy` and `game_common.hy` (which also imports `backend.hy`).
+  `backend.hy` imports `x11.hy`, `alsa.hy`, `win32.hy` and `winmm.hy`; the
+  `.linux.hy` / `.windows.hy` FFI modules are platform-gated by the compiler
+  (§14.2), so the same sources build for both targets:
+  * Linux / ARM64 native: `--include stdlib/gfx/x11_min.h --include
+    stdlib/gfx/alsa_min.h --link X11 --link asound` (unchanged);
+  * x86_64-windows: `--include stdlib/gfx/win32_min.h --link kernel32 --link
+    user32 --link gdi32 --link winmm` (built on a Linux/ARM64 host).
 * Regenerate data tables with `python3 stdlib/gfx/tools/gen_font.py` and
   `python3 stdlib/gfx/tools/gen_bytes.py` (`--check` verifies them);
   regenerate fixtures with `python3 tests/games/make_assets.py --check`.
@@ -961,6 +995,16 @@ headless `--audio --audio-device null` determinism for all three examples
 (frame lines unchanged), and audio CLI/device error paths.  38 checks total
 (10 audio); audio/ALSA checks are skipped with `HGFX_SKIP_ALSA=1` or when
 `libasound.so.2` is missing (the examples themselves still link `asound`).
+
+With `--windows-host win [--windows-remote-dir F:/H/hydrogen-remote]` the runner
+additionally cross-builds the three games for x86_64-windows and executes the
+headless default + scripted golden cases on the real Windows host over SSH
+(`tests/tools/remote_run.py` transport), plus the `--audio --audio-device null`
+silent-sink summaries and a PE DLL-name check: **13 more checks** (3 PE builds,
+1 PE check, 6 headless goldens, 3 audio-null goldens), **51 passed** in total
+with the local 38.  `tests/games/golden/{snake,tetris,pong}_audio_null.out`
+are the cross-platform `--checkpoints none --audio --audio-device null`
+summaries (generated on Linux, matched byte-for-byte on Windows).
 
 To exercise a game with a custom script:
 
@@ -1124,8 +1168,7 @@ Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
 
 ## 12. Not in 1.0 (1.x items)
 
-* Audio: Windows WinMM output (W5; Linux ALSA playback and the pure-H mixer
-  are implemented in `audio.hy`/`alsa.hy`), high-quality resampling
+* Audio: high-quality resampling
   (interpolation, anti-aliasing), hardware mixing / multiple devices, music
   streaming/compressed formats (MP3/OGG), MIDI, recording/capture, 3D/spatial
   audio, low-latency streaming and real-time xrun feedback.  `fade_out` on
@@ -1150,8 +1193,9 @@ Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
 * Performance: mutable-reference framebuffers or compiler support for
   in-place mutable canvas APIs (would remove the value-copy cost), SIMD
   rasterization, arena/GC for long-running interactive sessions that allocate
-  per frame, vsync, Win32 (User32/GDI32) window backend (separate Windows
-  profile work), SDL2 backend.
+  per frame, vsync, SDL2 backend.  (The Win32 User32/GDI32 window and WinMM
+  audio backends are implemented in W5, see §14; wheel input, IME, window
+  resize/scaling and true vsync remain 1.x items.)
 
 ---
 
@@ -1179,7 +1223,301 @@ Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
 * **`panic: image exceeds size limits`** — `Canvas::new`/`gfx_image_new` were
   given dimensions above 4096 per side or 4,194,304 pixels. Decoders return an
   error instead of panicking.
+* **Windows build (`--target=x86_64-windows`) of a gfx program** — pass
+  `--include stdlib/gfx/win32_min.h --link kernel32 --link user32 --link gdi32
+  --link winmm`; do **not** pass `--link X11 --link asound` (those map to
+  `X11.dll`/`asound.dll`, which do not exist on Windows).  A missing tile is
+  reported at startup as `panic: FFI: failed to load library 'user32.dll'` or
+  `panic: FFI: symbol '...' not found in linked DLLs (...)` (exit 101).
+* **`win32: RegisterClassExW failed (error N)` / `CreateWindowExW failed` /
+  `GetDC failed`** — the process has no usable window station/desktop (headless
+  service contexts) or the window size is invalid; interactive mode prints
+  `snake: win32: ...` and exits 1 without panicking.  Headless mode never
+  creates a window.
+* **`winmm: cannot open waveOut device 'default' (...)`** — no usable audio
+  output device; use `--audio-device null` for the silent sink.  Unknown
+  device names are rejected (`winmm: unknown waveOut device ...`).
 * **Huge memory use in a long interactive run** — check for per-frame
   allocations (framebuffer renders, string concatenation, `Canvas` ops); the
   bump allocator never frees. Use `gfx_render` only at checkpoints or in
   headless mode, and keep X11 frames to command lists.
+
+---
+
+## 14. Windows backend (`win32.hy`, `winmm.hy`, `win32_min.h`, `backend.hy`)
+
+The Windows backend is pure H on top of the same `extern "C"` FFI introduced
+by W4 (see [WINDOWS_BACKEND.md](WINDOWS_BACKEND.md) §13–§14):
+
+* `win32_ffi.windows.hy` — Win32 `extern "C"` declarations (platform-gated by
+  its `.windows.hy` suffix, see §14.2) bound at startup by the W4 Windows FFI
+  runtime to `kernel32.dll`, `user32.dll`, `gdi32.dll` and `winmm.dll`.
+* `win32_min.h` — minimal Win32 prototypes read by the FFI scanner
+  (`RegisterClassExW`, `CreateWindowExW`, `ShowWindow`, `PeekMessageW`,
+  `DispatchMessageW`, `DefWindowProcW`, `GetAsyncKeyState`, `GetCursorPos`,
+  `CreateDIBSection`, `SelectObject`, `BitBlt`, `CreateCompatibleDC`, `GetDC`,
+  `ReleaseDC`, `DeleteObject`, `waveOutOpen/PrepareHeader/Write/UnprepareHeader/Reset/Close`,
+  ...).
+* `win32.hy` — window, presentation and input (`win32_open`, `win32_close`,
+  `win32_poll_events`, `win32_present`, `win32_present_canvas`,
+  `win32_set_title`, `win32_pump_messages`, `win32_request_close`,
+  `win32_available`, key/UTF-16 helpers).
+* `winmm.hy` — `waveOut` audio (`winmm_open`, `winmm_write`, `winmm_drain`,
+  `winmm_close`, `winmm_num_devs`); `"null"` is a built-in silent sink that
+  opens no device.
+* `backend.hy` — portable window/audio API used by the example games:
+  `gfx_window_open/poll/present/close/set_title` and
+  `gfx_audio_open/write/drain/close`; `gfx_backend_is_windows()` reports the
+  selected backend.
+
+### 14.1 Build and run
+
+Cross-build on a Linux/ARM64 host (`hydrogen run --target=x86_64-windows` is
+not supported; copy the PE to Windows or use `tests/tools/remote_run.py`):
+
+```sh
+# Build one of the example games (headless and interactive in the same EXE)
+./build/hydrogen build examples/games/snake.hy --target=x86_64-windows \
+    -o snake.exe --include stdlib/gfx/win32_min.h \
+    --link kernel32 --link user32 --link gdi32 --link winmm
+
+# On a Windows desktop / over SSH:
+snake.exe --headless --frames 90
+snake.exe --interactive
+snake.exe --headless --frames 90 --audio --audio-device null
+```
+
+Do **not** pass `--link X11 --link asound` for a Windows build (they map to
+`X11.dll`/`asound.dll`).  The PE imports only the W0–W4 KERNEL32/SHELL32/WS2_32
+set (plus the four W4 dynamic-loader imports for every FFI build); user32 /
+gdi32 / winmm are resolved dynamically by `h_rt_ffi_init` from the `--link`
+DLL list, and the FFI slots live in `.data`.  Non-gfx programs keep the
+byte-identical W0–W4 PE output (the gfx runtime thunk and its imports are
+emitted only when the program declares externs from a `.windows.hy` module).
+
+The backend functions can also be called directly from pure H (see
+`tests/windows/gfx/win32_selftest.hy`):
+
+| Function | Description |
+|---|---|
+| `win32_available() -> Bool` | true when the Win32 backend is active (`GetTickCount() != 0`; zero-returning stubs on Linux targets make it false there) |
+| `win32_open(title, w, h) -> Result<Win32Window, String>` | register the window class, create a fixed-size `WS_OVERLAPPEDWINDOW`-style window sized so the client area is exactly `w`×`h`, show it and create a 32bpp top-down DIB + memory DC; clear `Err("win32: ...")` on failure |
+| `win32_present(win, bg, cmds, images)` | render the `GfxCmd` list with the software rasterizer (pixel-identical to headless) and `win32_present_canvas` it |
+| `win32_present_canvas(win, canvas)` | copy Canvas pixels into the DIB (2 pixels per 8-byte store) and `BitBlt` to the window |
+| `win32_poll_events(win) -> Array<InputEvent>` | drain up to 256 messages + poll `GetAsyncKeyState`/`GetCursorPos`: keys, mouse position/buttons, and `Quit` on `WM_QUIT` |
+| `win32_close(win)` | restore/delete the DIB + DC, destroy the window, unregister the class, free buffers |
+| `win32_set_title(win, title)` | `SetWindowTextW` (UTF-16 via `MultiByteToWideChar(CP_UTF8)`) |
+| `winmm_open(device, rate) -> Result<WinAudioOut, String>` | open `waveOut` (PCM stereo S16_LE at `rate`); `"default"` = `WAVE_MAPPER`, `"null"` = silent sink (no device), numeric = device id; clear `Err("winmm: ...")` otherwise |
+| `winmm_write(h, samples) -> Result<Int, String>` | queue `samples.len()/2` frames asynchronously (8-slot ring of `WAVEHDR` + S16 buffers) |
+| `winmm_drain(h) -> Result<Unit, String>` | wait for all queued buffers (`WHDR_DONE`) and unprepare/free them |
+| `winmm_close(h)` | `waveOutReset` + unprepare + `waveOutClose` + free the ring state |
+
+The examples call the portable wrappers (`gfx_window_*`, `gfx_audio_*`), which
+choose the Windows or Linux backend at run time from `win32_available()`; the
+same source builds and runs on both platforms.
+
+### 14.2 Platform selection and the WndProc thunk
+
+* **Platform-gated FFI modules.**  A source file whose basename ends in
+  `.linux.hy` is compiled for Linux targets only; `.windows.hy` only for
+  x86_64-windows.  On the other target the compiler rewrites its `extern "C"`
+  declarations into ordinary zero-returning H functions before Sema (see
+  `gatePlatformExterns()` in `src/main.cpp`).  Consequences:
+  * `x11_ffi.linux.hy` / `alsa_ffi.linux.hy` are zero stubs on Windows:
+    `x11_open()` returns `Err("x11: cannot open display ...")` cleanly, and no
+    `X11.dll`/`asound.dll` is needed;
+  * `win32_ffi.windows.hy` is zero stubs on Linux/ARM64 native: the Win32
+    modules compile there but are never selected (`win32_available()` is
+    false), and no Win32 headers/DLLs are read on Linux;
+  * `.hy` files without those suffixes are unaffected.
+* **`WndProc` callback.**  H's C FFI has no callback support, so the Win64
+  window procedure is emitted natively by `x64_codegen` for Windows gfx builds
+  (`emitWinGfxRuntime()`, label `h_win_wndproc`).  Pure H obtains its address
+  with the reserved runtime symbol `h_win_wndproc_addr()` (declared in
+  `win32_ffi.windows.hy`; not a DLL export, never in the FFI import table) and
+  stores it in `WNDCLASSEXW.lpfnWndProc`.  The thunk:
+  * `WM_CLOSE (0x10)` → `DestroyWindow(hwnd)` (which synchronously sends
+    `WM_DESTROY`) → return 0;
+  * `WM_DESTROY (0x02)` → `PostQuitMessage(0)` → return 0;
+  * `WM_ERASEBKGND (0x14)` → return 1 (the loop repaints with `BitBlt`);
+  * anything else → `DefWindowProcW(hwnd, msg, wparam, lparam)`.
+  `DefWindowProcW`/`DestroyWindow`/`PostQuitMessage` are resolved through
+  normal W4 FFI slots added by the code generator.  `PeekMessageW` returns the
+  posted `WM_QUIT`, which `win32_pump_messages` turns into `InputEvent::Quit`.
+  `win32_request_close(win)` posts `WM_CLOSE` for tests/tooling.
+* **Unsafe/raw-pointer slice on Windows.**  W5 enables the existing x86-64
+  `unsafe`/raw-pointer/volatile/layout/`repr` slice for x86_64-windows (same
+  instruction selection as x86-64 Linux); the pure-H Win32 backend uses
+  `malloc`'d byte buffers with `*mut Int`/`*const Int` 8-byte accesses and
+  aligned read-modify-write byte helpers.  Atomics, sync primitives, array
+  patterns, `Set<T>` and no_std-style hooks stay rejected on Windows.
+* **Headless never touches the OS.**  `--headless` (the default) renders with
+  the pure-H `gfx.hy` rasterizer and never calls `gfx_window_*` /
+  `win32_*` / `winmm_*`; it creates no window and opens no audio device, so it
+  works over SSH in Session 0 and produces byte-identical output to Linux.
+
+### 14.3 Presentation and input semantics
+
+* **Presentation** copies the software Canvas (0xAARRGGBB Ints) into a 32bpp
+  top-down DIB (`biHeight = -h`, `BI_RGB`) 2 pixels per 8-byte store (the alpha
+  byte is masked off; GDI 32bpp BI_RGB ignores it) and `BitBlt`s the memory DC
+  to the window DC with `SRCCOPY`.  Interactive frames therefore match the
+  headless rasterizer's RGB pixels exactly (lower than headless only in that
+  GDI ignores alpha blending on screen; the headless PNG keeps alpha).  The
+  X11 backend still replays `GfxCmd`s with Xlib primitives as documented in §7.
+* **Input** is polled once per frame (`GetAsyncKeyState`):
+  * keys: arrows, Esc, Enter, Tab, Backspace, Space, Shift/Ctrl/Alt,
+    Home/End/PgUp/PgDn, `0`–`9`, `A`–`Z` → the same logical key codes as
+    `input.hy` (`win32_key_from_vk`); edge-triggered `KeyDown`/`KeyUp` events
+    from the saved previous state;
+  * mouse: `GetCursorPos` + `ScreenToClient` → `MouseMove(x, y)` on change;
+    left/middle/right buttons → `MouseDown/MouseUp(1/2/3)`;
+  * `WM_QUIT` → `InputEvent::Quit`.
+* **No wheel, IME, XKB-style auto-repeat detection, mouse capture or resize
+  handling.**  The window is non-resizable (fixed logical size, like X11), and
+  keyboard polling reads the physical key state of the focused desktop (not
+  per-window messages), matching `GetAsyncKeyState` semantics.
+
+### 14.4 Audio semantics (WinMM)
+
+`winmm_open` fills a `WAVEFORMATEX` (PCM, 2 channels, 16-bit, `rate` Hz,
+block align 4) and calls `waveOutOpen(WAVE_MAPPER, CALLBACK_NULL)` with a
+malloc'd 8-byte handle slot.  `winmm_write` converts mixer samples with
+`gfx_audio_sat16` into an S16_LE C buffer (byte writes, no H heap allocations),
+fills a 48-byte `WAVEHDR`, calls `waveOutPrepareHeader` + `waveOutWrite`, and
+queues the header in the 8-slot ring stored in a small C state block shared by
+`WinAudioOut` copies.  When the ring is full the oldest header is waited on
+(`WHDR_DONE`, 1 ms `Sleep` polls, bounded), unprepared and freed; `winmm_drain`
+waits for all queued buffers; `winmm_close` resets the device, frees the ring
+and calls `waveOutClose`.  Device `"null"` never calls WinMM: `winmm_write`
+returns the frame count and `drain`/`close` are no-ops, so headless
+`--audio --audio-device null` runs and prints the same
+`audio frames=... hash=...` summary as ALSA's `null` plugin.  Error strings:
+`winmm: sample rate must be 8000..192000 ...`,
+`winmm: unknown waveOut device '<name>' ...`,
+`winmm: cannot open waveOut device '<name>' (<reason>)`,
+`winmm: write on a closed device`, `winmm: playback buffer timed out ...`.
+
+### 14.5 Tests, real-host results and pending desktop validation
+
+Automated (Linux/ARM64 host unless noted):
+
+* `python3 tests/games/run_game_tests.py` — local **38 passed, 0 failed**
+  (unchanged).
+* `python3 tests/games/run_game_tests.py --windows-host win
+  --windows-remote-dir F:/H/hydrogen-remote` — **51 passed, 0 failed** (38
+  local + 13 Windows: 3 PE builds, 1 PE DLL-name check, 6 headless
+  default/scripted goldens, 3 `--audio --audio-device null` summaries).  The
+  six headless runs (`snake_default`, `tetris_default`, `pong_default`,
+  `snake_script`, `tetris_script`, `pong_script`) and the three audio-null
+  summaries match `tests/games/golden/*.out` byte-for-byte on real Windows.
+* `python3 tests/windows/run_windows_tests.py` — local **765 passed, 0 failed**
+  (2 new gfx fixtures: `tests/windows/gfx/win32_selftest.hy` with a golden and
+  `hardware_probe.hy` built/probed; each adds PE structure, FFI-data and
+  gfx-data checks).  With `--host win --remote-dir F:/H/hydrogen-remote`:
+  **768 passed, 0 failed** (44 golden fixtures + 196 KiB large output + the
+  `windows/gfx-hardware-probe` check).
+* `tests/x64/run_x64_tests.py`: **307 passed, 0 failed** (Windows pointer/
+  volatile/layout/repr fixtures now build; atomics/array patterns/Set/hooks
+  still rejected).
+* Real Windows `remote_run.py --suite x64` with
+  `--exclude '^x64/(array_patterns_|set_|sync_|tcp_dns_|systems_(allocator_|atomic_|oom_|ordering_|panic_|raw_alloc))'`:
+  **173 passed, 0 failed** (166 W4-runnable + 7 newly runnable systems pointer/
+  layout/volatile/repr fixtures: `systems_raw_ptr_basic`, `systems_raw_ptr_layout`,
+  `systems_ptr_generics`, `systems_ptr_repr_edges`, `systems_repr_dyn`,
+  `systems_volatile`, `systems_layout_queries`; their Linux goldens match
+  byte-for-byte).
+* `tests/windows/gfx/win32_selftest.hy` on real Windows: raw-memory helpers,
+  UTF-16 conversion, VK→key mapping, real `RegisterClassExW`/`CreateWindowExW`
+  (64×48), DIB pixel copy check, message pump, `WM_CLOSE` → `WM_QUIT` via the
+  WndProc thunk, clean `x11_open` error from the platform-gated stubs — golden
+  `tests/windows/gfx/win32_selftest.out` (`window: ok kind=1 size=64x48`).
+* `tests/windows/gfx/hardware_probe.hy` on real Windows (Session 0, hidden
+  window station; recorded output):
+  `window: ok`, `window: presented poll_events=0 client=160x100`,
+  `waveout: num_devs=1`, `audio_default: open kind=1 rate=44100`,
+  `audio_default: wrote=4410`, `audio_default: drain_ok=true`,
+  `audio_null: wrote=4410`, `audio_null: drain_ok=true`,
+  `audio_bad: err=winmm: unknown waveOut device 'hydrogen_no_such_device' ...`,
+  `probe: exit=0`.  So in this Session 0 environment `CreateWindowExW`,
+  `GetDC`, DIB/BitBlt and `waveOutOpen` **succeed** even though the window is
+  not visible and no sound is audible over SSH.  (Window creation failure is
+  handled gracefully: `window: err=win32: ...`, exit 0.)
+
+**Pending interactive desktop validation.**  SSH runs in Session 0: the window
+is created on a hidden window station (not shown on the user's desktop) and
+speaker output cannot be heard.  Automated tests prove the software path,
+pixel goldens and API success, but real keyboard/mouse interaction, visible
+rendering and audible playback must be checked manually on a Windows desktop
+and recorded here (do not claim it passed until recorded):
+
+1. Build the three PEs (`hydrogen build --target=x86_64-windows ...` as in
+   §14.1) on the Linux/ARM64 host, copy them to the Windows desktop (or
+   `hydrogen run --remote`-style copy via `scp`), and run `snake.exe --headless
+   --frames 90` in a console: output must equal
+   `tests/games/golden/snake_default.out` byte-for-byte.
+2. `snake.exe --interactive`: a 288×208 window titled "Hydrogen Snake" opens
+   on the desktop, painted with the dark background, HUD (`SCORE 0`, `LEN 3`),
+   border, snake and food; Arrow keys / WASD steer and the snake cannot
+   reverse; eating food raises `SCORE`; hitting a wall/self shows GAME OVER;
+   `R` restarts; `Esc` quits with exit code 0; clicking the window close button
+   exits cleanly (WM_CLOSE → WndProc thunk → WM_QUIT).
+3. `tetris.exe --interactive`: window "Hydrogen Tetris"; Left/Right move,
+   Up rotates, Down soft-drops, a full row clears and increases SCORE/LINES,
+   topping out shows GAME OVER, `R` restarts.
+4. `pong.exe --interactive`: window "Hydrogen Pong"; Up/Down moves the cyan
+   left paddle, the red CPU paddle follows the ball, goals update the score,
+   first to 5 shows the winner overlay, `R` restarts, `Esc` quits.
+5. Add `--audio` to each interactive run: short tones/blips on game events
+   (snake eat/game over, tetris move/line clear, pong bounce/goal/win) come out
+   of the speakers; `--audio --audio-device null` stays silent and prints the
+   deterministic summary in headless runs.
+6. Repaint check: cover/uncover or move the window and confirm the next frame
+   redraws correctly (the loop presents every frame; no Expose/WM_PAINT
+   handler beyond DefWindowProc).
+7. `--headless` runs must not open a window or an audio device (no window
+   flashes, works over SSH; `--audio-device null` prints the same summary as
+   Linux).
+8. Record the result (Windows version, date, pass/fail, any visual/audio
+   issues) in this section (owner: user; status: **pending**).
+
+### 14.6 Windows backend limitations
+
+* **Session 0 verification boundary** — see above: window visibility,
+  keyboard/mouse interaction and audible output are not verified by SSH; the
+  automated checks only prove API success, DIB pixel copies and the message/
+  quit path.
+* **Window** — fixed client size (non-resizable style); no minimize/restore
+  state handling, no fullscreen, no vsync, no multi-window support; the title
+  is updated with `SetWindowTextW`; the default system cursor is used.
+* **Input** — `GetAsyncKeyState` polling covers the keys in `win32_vk_list()`
+  (ASCII letters/digits, arrows and the named special keys); no wheel, no IME,
+  no text input beyond ASCII, no per-window focus filtering, no mouse capture
+  (`SetCapture` is not used); auto-repeat is not distinguished from holding.
+  Mouse events use client coordinates via `ScreenToClient`.
+* **Presentation** — GDI is used only to blit the DIB; alpha blending of the
+  Canvas happens in software before the copy, so only the headless output
+  keeps the alpha channel; the `StretchDIBits` entry point is declared in
+  `win32_min.h` for completeness but the backend uses `BitBlt`.  `WM_PAINT`
+  is handled by `DefWindowProcW` (validates the region); each frame is
+  repainted by the loop.
+* **Audio** — WinMM only: `WAVE_MAPPER`/numeric device id, stereo S16_LE,
+  44.1 kHz default, 8-slot ring, no volume control beyond mixer gains, no
+  device enumeration beyond `waveOutGetNumDevs()`, no callback/streaming
+  latency tuning, and no real-time pacing (headless pumps frames as fast as
+  the device/ring accepts).  `--audio-device null` is a pure-H silent sink
+  (no WinMM call).
+* **FFI/DLL** — like W4: no compile-time DLL/symbol validation; missing DLLs
+  or symbols panic at startup with `panic: FFI: ...` (exit 101); the gfx
+  backend links `kernel32.dll`, `user32.dll`, `gdi32.dll`, `winmm.dll` and the
+  implicit `ucrtbase.dll` dynamically.  `cptr.hy`'s `malloc/free/memset/
+  memcpy/memmove` resolve in `ucrtbase.dll`.  Only Windows 11 (`win`) was
+  tested; no Wine, no ARM64 Windows.
+* **Pure-H backend helpers** — raw memory access assumes little-endian x86-64,
+  malloc'd buffers are 8-byte aligned and padded by 8 bytes for the aligned
+  byte read-modify-write helpers; windows are limited to 4096×4096 (matching
+  the Canvas limit).  `WinAudioOut` copies share the device/ring state: close
+  once (`gfx_audio_close` / `game_audio_finish`).
+* **Unsafe/raw-pointer slice** — enabled on Windows for W5; atomics,
+  `Mutex`/`RwLock`/`Condvar`/`Once`, array patterns, `Set<T>` and no_std-style
+  hooks remain rejected on x86_64-windows with their existing diagnostics.

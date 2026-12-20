@@ -1,9 +1,10 @@
 // Shared helpers for the example games (argument parsing, headless loop
 // support, checkpoint printing, optional audio hooks).  Games import gfx.hy
-// and x11.hy themselves; game_common imports alsa.hy for the optional
-// `--audio` SFX backend.
+// and the portable backend (backend.hy) themselves; game_common uses the
+// portable audio API (ALSA on Linux, WinMM on Windows; "null" is a silent
+// sink on both) for the optional `--audio` SFX backend.
 import "../../stdlib/gfx/gfx.hy"
-import "../../stdlib/gfx/alsa.hy"
+import "../../stdlib/gfx/backend.hy"
 
 struct GameArgs {
     headless: Bool,
@@ -28,16 +29,17 @@ fn game_arg_int(v: String, what: String) -> Result<Int, String> {
 
 // Parse common example-game arguments:
 //   --headless            force headless mode (default)
-//   --interactive         open an X11 window (requires --include x11_min.h --link X11)
+//   --interactive         open a window (X11 on Linux: --include x11_min.h --link X11;
+//                         User32/GDI on Windows: --include win32_min.h --link user32 --link gdi32 --link winmm)
 //   --frames N            number of headless frames (default per game)
 //   --script PATH         input script file (headless)
 //   --checkpoints SPEC    frame snapshots: "0,15,30" or "all" (default per game)
 //   --out DIR             write PNG snapshots of checkpoint frames into DIR
 //   --seed N              deterministic seed
 //   --fps N               interactive frame rate (default 30)
-//   --audio               enable generated SFX (ALSA; opened only with this flag)
-//   --audio-device NAME   ALSA PCM device for --audio (default "default";
-//                         "null" accepts audio without hardware)
+//   --audio               enable generated SFX (ALSA on Linux, WinMM on Windows; opened only with this flag)
+//   --audio-device NAME   audio device for --audio (default "default";
+//                         "null" = silent sink without hardware)
 //   --help                print usage
 fn game_parse_args(
     argv: Array<String>, default_frames: Int, default_checkpoints: String, default_seed: Int,
@@ -196,7 +198,7 @@ const GAME_SFX_OVER: Int = 6
 
 struct GameAudio {
     enabled: Bool,
-    alsa: AlsaOut,
+    audio: GfxAudioOut,
     mixer: AudioMixer,
     frames: Int,
     hash: Int,
@@ -208,7 +210,7 @@ struct GameAudio {
 fn game_audio_off() -> GameAudio {
     GameAudio {
         enabled: false,
-        alsa: AlsaOut { pcm: 0, rate: 0 },
+        audio: gfx_audio_off_value(),
         mixer: AudioMixer::new(),
         frames: 0,
         hash: gfx_audio_hash_init(),
@@ -220,10 +222,10 @@ fn game_audio_off() -> GameAudio {
 // Open the ALSA PCM device for SFX playback.  Returns a clear Err (never
 // panics) when no usable device is available.
 fn game_audio_start(device: String, rate: Int) -> Result<GameAudio, String> {
-    match gfx_audio_alsa_open(device, rate, GAME_AUDIO_LATENCY_MS) {
+    match gfx_audio_open(device, rate, GAME_AUDIO_LATENCY_MS) {
         Result::Ok(h) => Result::Ok(GameAudio {
                 enabled: true,
-                alsa: h,
+                audio: h,
                 mixer: AudioMixer::new(),
                 frames: 0,
                 hash: gfx_audio_hash_init(),
@@ -303,7 +305,7 @@ fn game_audio_pump(a: GameAudio, clips: Array<AudioClip>, frames: Int) -> GameAu
     let out = a.mixer.render(clips, frames)
     na.mixer = out.mixer
     na.hash = gfx_audio_hash_update(na.hash, out.samples)
-    match gfx_audio_alsa_write(a.alsa, out.samples) {
+    match gfx_audio_write(a.audio, out.samples) {
         Result::Ok(n) => {
             na.frames += n
         }
@@ -320,14 +322,14 @@ fn game_audio_pump(a: GameAudio, clips: Array<AudioClip>, frames: Int) -> GameAu
 // message (write failure recorded earlier or a drain error).
 fn game_audio_finish(a: GameAudio) -> String {
     var err = ""
-    if a.alsa.pcm != 0 {
-        match gfx_audio_alsa_drain(a.alsa) {
+    if a.audio.open {
+        match gfx_audio_drain(a.audio) {
             Result::Ok(_) => {}
             Result::Err(e) => {
                 err = e
             }
         }
-        gfx_audio_alsa_close(a.alsa)
+        gfx_audio_close(a.audio)
     }
     if err.len() == 0 && a.failed {
         err = a.error
