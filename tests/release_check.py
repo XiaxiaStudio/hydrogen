@@ -80,6 +80,7 @@ def main(argv: list[str]) -> int:
         ("fmt-check", [str(BIN), "fmt", "--check", "--quiet"], {"timeout": 300}),
         ("run-tests", [py, "tests/run_tests.py"], {"timeout": 1200}),
         ("golden-audit", [py, "tests/native_diff.py"], {"timeout": 900}),
+        ("dwarf-selftest", [py, "tests/tools/dwarf_selftest.py"], {"timeout": 600}),
         ("x64-suite", [py, "tests/x64/run_x64_tests.py"], {"timeout": 900}),
         ("x64-corpus", [py, "tests/x64_corpus_audit.py"], {"timeout": 900}),
         ("stability", [py, "tests/stability_smoke.py"], {"timeout": 600}),

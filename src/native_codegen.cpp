@@ -664,6 +664,21 @@ void NativeCodegen::pushWork(std::function<void()> fn) {
     work_.push_back(std::move(fn));
 }
 
+// ---- Debug information helpers (metadata only; never emit code) -----------
+
+void NativeCodegen::markLoc(const SourceLoc& loc) {
+    if (!debugInfo_ || loc.file.empty() || loc.line <= 0) return;
+    asm_.markLine(loc.file, loc.line, loc.col);
+}
+
+void NativeCodegen::recordDebugFunction(const std::string& name, const std::string& label,
+                                        size_t start, const SourceLoc& loc) {
+    if (!debugInfo_) return;
+    size_t end = asm_.code.size() * 4;
+    if (end <= start) return;
+    asm_.recordDebugFunction(name, label, start, end - start, loc.file, loc.line, loc.col);
+}
+
 void NativeCodegen::checkInstantiationType(const TypePtr& t, const SourceLoc& loc, const char* what) {
     if (typeTooDeep(t)) {
         unsupported(loc, std::string(what) +
@@ -3207,7 +3222,9 @@ void NativeCodegen::emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArg
     ret_ = concrete(fn->resolved_ret);
     requireConcrete(ret_, fn->loc, "return type of '" + fn->name + "'");
     retLabel_ = newLabel("ret");
+    size_t dbgStart = asm_.code.size() * 4;
     asm_.bind(label);
+    markLoc(fn->loc);
     std::vector<std::string> names;
     std::vector<TypePtr> ptypes;
     for (size_t i = 0; i < fn->params.size(); ++i) {
@@ -3376,6 +3393,7 @@ void NativeCodegen::emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArg
         }
     }
     finishFunction(frameAt, isMain, ret_);
+    recordDebugFunction(fn->name, label, dbgStart, fn->loc);
     fn_ = nullptr;
     subst_.clear();
 }
@@ -3489,7 +3507,9 @@ void NativeCodegen::emitMethod(ImplInfo* impl, int methodIdx,
     ret_ = concrete(fn->resolved_ret);
     requireConcrete(ret_, fn->loc, "return type of method '" + m.name + "'");
     retLabel_ = newLabel("ret");
+    size_t dbgStart = asm_.code.size() * 4;
     asm_.bind(label);
+    markLoc(fn->loc);
     std::vector<std::string> names;
     std::vector<TypePtr> ptypes;
     for (size_t i = 0; i < fn->params.size(); ++i) {
@@ -3509,6 +3529,10 @@ void NativeCodegen::emitMethod(ImplInfo* impl, int methodIdx,
         }
     }
     finishFunction(frameAt, false, ret_);
+    std::string dbgName = m.name;
+    if (impl->sdef) dbgName = impl->sdef->name + "::" + m.name;
+    else if (impl->edef) dbgName = impl->edef->name + "::" + m.name;
+    recordDebugFunction(dbgName, label, dbgStart, fn->loc);
     fn_ = nullptr;
     subst_.clear();
 }
@@ -3562,7 +3586,9 @@ void NativeCodegen::emitConstFn(ConstDecl* c, const std::string& label) {
     ret_ = concrete(c->resolved_type);
     requireConcrete(ret_, c->loc, "constant '" + c->name + "'");
     retLabel_ = newLabel("cret");
+    size_t dbgStart = asm_.code.size() * 4;
     asm_.bind(label);
+    markLoc(c->loc);
     scopes_.clear();
     loops_.clear();
     slots_ = 0;
@@ -3573,6 +3599,7 @@ void NativeCodegen::emitConstFn(ConstDecl* c, const std::string& label) {
     size_t frameAt = asm_.emitFrameSubPlaceholder();
     evalExpr(c->value);
     finishFunction(frameAt, false, ret_);
+    recordDebugFunction(c->name, label, dbgStart, c->loc);
     subst_.clear();
 }
 
@@ -3589,7 +3616,9 @@ void NativeCodegen::emitLambdaBody(const ExprPtr& lambda,
     ret_ = concrete(ret);
     requireConcrete(ret_, lambda->loc, "lambda return type");
     retLabel_ = newLabel("lret");
+    size_t dbgStart = asm_.code.size() * 4;
     asm_.bind(label);
+    markLoc(lambda->loc);
     scopes_.clear();
     loops_.clear();
     slots_ = 0;
@@ -3628,6 +3657,7 @@ void NativeCodegen::emitLambdaBody(const ExprPtr& lambda,
         evalOwned(lambda->lambda_body, ret_);
     }
     finishFunction(frameAt, false, ret_);
+    recordDebugFunction(label, label, dbgStart, lambda->loc);
     subst_.clear();
 }
 
@@ -3637,6 +3667,7 @@ void NativeCodegen::emitLambdaBody(const ExprPtr& lambda,
 
 void NativeCodegen::genStmt(const StmtPtr& s) {
     if (!s) return;
+    markLoc(s->loc);
     switch (s->kind) {
         case Stmt::Kind::Let:
         case Stmt::Kind::Var: {
@@ -3762,6 +3793,7 @@ void NativeCodegen::emitWhileGeneric(const StmtPtr& s) {
     emitLoopBody(s->block);
     loops_.pop_back();
     asm_.bind(bottom);
+    markLoc(s->loc);
     if (!emitCondBranch(s->expr, head, true)) {
         evalExpr(s->expr);
         asm_.cbnz(X0, head);
@@ -3963,6 +3995,7 @@ void NativeCodegen::evalFor(const StmtPtr& s) {
             emitLoopBody(s->block);
             loops_.pop_back();
             asm_.bind(inc);
+            markLoc(s->loc);
             if (re->inclusive) {
                 // Avoid overflowing at INT64_MAX: stop when i == end.
                 cmpBranch(EQ, end);
@@ -3986,6 +4019,7 @@ void NativeCodegen::evalFor(const StmtPtr& s) {
             emitLoopBody(s->block);
             loops_.pop_back();
             asm_.bind(inc);
+            markLoc(s->loc);
             if (re->inclusive) {
                 ldLocal(X0, iSlot);
                 ldLocal(X1, endSlot);
@@ -4034,6 +4068,7 @@ void NativeCodegen::evalFor(const StmtPtr& s) {
             emitLoopBody(s->block);
             loops_.pop_back();
             asm_.bind(inc);
+            markLoc(s->loc);
             ldLocal(X0, idxSlot);
             asm_.addi(X0, X0, 1);
             stLocal(X0, idxSlot);
@@ -4077,6 +4112,7 @@ void NativeCodegen::evalFor(const StmtPtr& s) {
             emitLoopBody(s->block);
             loops_.pop_back();
             asm_.bind(inc);
+            markLoc(s->loc);
             ldLocal(X0, idxSlot);
             asm_.addi(X0, X0, 1);
             stLocal(X0, idxSlot);
@@ -4106,6 +4142,7 @@ void NativeCodegen::evalFor(const StmtPtr& s) {
             emitLoopBody(s->block);
             loops_.pop_back();
             asm_.bind(inc);
+            markLoc(s->loc);
             asm_.b(head);
             asm_.bind(end);
             asm_.movz(X0, 0);
@@ -4197,6 +4234,7 @@ void NativeCodegen::evalOwned(const ExprPtr& e, const TypePtr& t) {
 
 void NativeCodegen::evalExpr(const ExprPtr& e) {
     if (!e) return;
+    markLoc(e->loc);
     if (e->coerce_from) {
         // Evaluate the operand as its concrete source type, deep-clone a
         // borrowed payload so the trait object owns its value, then box it.
@@ -10951,7 +10989,7 @@ void NativeCodegen::emitArrayMethod(const ExprPtr& e, const TypePtr& recvT,
 // Program entry
 // ---------------------------------------------------------------------------
 
-std::vector<uint8_t> NativeCodegen::generate(bool testMode) {
+std::vector<uint8_t> NativeCodegen::generate(bool testMode, bool debug) {
     // FFI mode is chosen solely by the presence of extern "C" declarations.
     // Programs without externs keep the exact static ELF path (buildElf below)
     // and emit no FFI runtime helpers or dynamic tables.
@@ -10960,6 +10998,22 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode) {
         if (fn->is_extern) {
             firstExtern = fn;
             break;
+        }
+    }
+    // `-g`/`--debug` DWARF info is emitted only for the static AArch64 ELF
+    // path (no test mode, no dynamic FFI ELF). Enabling it only records
+    // source-line marks and function ranges; generated code is unchanged.
+    debugInfo_ = debug && !testMode && !firstExtern;
+    if (debugInfo_) {
+        asm_.debugInfo = true;
+        if (!prog_.files.empty()) {
+            asm_.debugMainFile = prog_.files[0];
+            size_t slash = asm_.debugMainFile.rfind('/');
+            asm_.debugCompDir = slash == std::string::npos
+                                    ? std::string(".")
+                                    : (slash == 0 ? std::string("/")
+                                                  : asm_.debugMainFile.substr(0, slash));
+            asm_.debugFileIndex(asm_.debugMainFile);
         }
     }
     if (firstExtern) {

@@ -77,3 +77,10 @@ bench: $(BIN)
 install: $(BIN)
 	install -d $(DESTDIR)/usr/local/bin
 	install -m 755 $(BIN) $(DESTDIR)/usr/local/bin/hydrogen
+
+# DWARF debug-info selftest (-g/--debug on the static AArch64 ELF target):
+# builds tests/tools/dwarf_fixture.hy with and without -g, checks the ELF
+# sections/symbols, parses .debug_info/.debug_line, and (when installed)
+# cross-checks with readelf and gdb. Does not change the run_tests count.
+test-dwarf: $(BIN)
+	python3 tests/tools/dwarf_selftest.py

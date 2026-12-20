@@ -193,7 +193,8 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
                                      const std::vector<std::string>& libs = {},
                                      const std::vector<std::string>& ffiAbi = {},
                                      const std::vector<fs::path>& ffiSearchPaths = {},
-                                     TargetValue target = kTargetAarch64) {
+                                     TargetValue target = kTargetAarch64,
+                                     bool debug = false) {
     Program prog;
     std::set<std::string> loaded;
     loadFile(input, prog, loaded, searchPaths);
@@ -232,7 +233,7 @@ std::vector<uint8_t> compileToNative(const fs::path& input,
                            windows ? x64::X64Target::Windows : x64::X64Target::Linux);
     }
     NativeCodegen ng(prog, result, std::move(ffi));
-    return ng.generate(testMode);
+    return ng.generate(testMode, debug);
 }
 
 void writeBinaryFile(const fs::path& path, const std::vector<uint8_t>& bytes) {
@@ -370,7 +371,7 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
         abi.insert(abi.end(), opts.ffiAbi.begin(), opts.ffiAbi.end());
         std::vector<uint8_t> image = compileToNative(input, opts.searchPaths, testMode,
                                                      opts.includes, opts.libs, abi,
-                                                     opts.ffiSearchPaths, target);
+                                                     opts.ffiSearchPaths, target, opts.debug);
         writeBinaryFile(bin, image);
         br.status = 0;
         return br;
@@ -390,8 +391,8 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 void printUsage(std::ostream& os) {
     os << "Hydrogen (H) 0.5.0-dev — a lightweight compiled language (pre-development)\n\n"
        << "Usage:\n"
-       << "  hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib] [-- program-args...]\n"
-       << "  hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n"
+       << "  hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [-- program-args...]\n"
+       << "  hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib]\n"
        << "  hydrogen check [file.hy]\n"
        << "  hydrogen test [file.hy|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n"
        << "  hydrogen new <name>\n"
@@ -405,7 +406,9 @@ void printUsage(std::ostream& os) {
        << "programs with extern \"C\" declarations emit a dynamic ELF linked against C/C++\n"
        << "libraries). C++ backend and --emit-cpp have been removed; --backend native is\n"
        << "accepted for compatibility. With no input file, build/run/check/test use the\n"
-       << "nearest hydrogen.toml. --release/--debug are accepted as no-ops.\n\n"
+       << "nearest hydrogen.toml. -g/--debug emit DWARF debug info (.symtab,\n"
+       << ".debug_info, .debug_line) for static aarch64-linux builds; --release remains a\n"
+       << "no-op and x86-64 targets do not emit debug info yet.\n\n"
        << "Targets: --target selects the native backend. auto/host (default) picks\n"
        << "x86_64-linux on x86-64 build hosts and aarch64-linux otherwise; the explicit\n"
        << "values accept aarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\n"
@@ -429,7 +432,7 @@ void printUsage(std::ostream& os) {
 
 bool parseBuildFlag(const std::string& arg, BuildOptions& opts) {
     if (arg == "--release") { opts.release = true; return true; }
-    if (arg == "--debug") { opts.debug = true; return true; }
+    if (arg == "-g" || arg == "--debug") { opts.debug = true; return true; }
     if (arg == "--emit-cpp") {
         throw std::runtime_error("--emit-cpp is no longer supported: the C++ backend has been removed");
     }

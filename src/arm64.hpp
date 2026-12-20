@@ -187,6 +187,43 @@ public:
         uint64_t codeBase = 0;
         uint64_t dataBase = 0;
     };
+    // ---- Debug information (DWARF v4, static ELF only) --------------------
+    // When `debugInfo` is true the code generator may record line marks and
+    // function ranges. Recording never emits instructions or changes code
+    // layout: a debug build's loadable image (ELF header/program headers, code
+    // and data) is byte-identical to a non-debug build; buildElf() only
+    // appends section headers + .symtab/.strtab/.debug_* sections after the
+    // data segment. Recording calls are cheap no-ops while `debugInfo` is
+    // false (the default).
+    struct DebugLineMark {
+        uint32_t offset = 0;  // byte offset inside the code segment
+        uint32_t line = 1;
+        uint32_t col = 1;
+        uint32_t file = 0;  // index into debugFiles
+    };
+    struct DebugFunction {
+        std::string name;   // source-level symbol name (e.g. "main")
+        std::string label;  // assembler label (e.g. "h_main")
+        uint32_t start = 0; // byte offset inside the code segment
+        uint32_t size = 0;  // byte length of the function body
+        uint32_t file = 0;  // declaration file index into debugFiles
+        uint32_t line = 1;  // declaration line
+        uint32_t col = 1;   // declaration column
+    };
+    bool debugInfo = false;
+    std::string debugMainFile;  // primary source file (CU DW_AT_name)
+    std::string debugCompDir;   // compilation directory (CU DW_AT_comp_dir)
+    std::vector<std::string> debugFiles;
+    std::vector<DebugLineMark> debugLines;
+    std::vector<DebugFunction> debugFunctions;
+    // Register a source file in the debug file table; returns its 0-based
+    // index (the first registered file should be the primary source file).
+    uint32_t debugFileIndex(const std::string& file);
+    // Record that code emitted from this point on belongs to file:line:col.
+    void markLine(const std::string& file, int line, int col);
+    // Record a function symbol and its code range [start, start + size).
+    void recordDebugFunction(const std::string& name, const std::string& label, size_t start,
+                             size_t size, const std::string& file, int line, int col);
     // One imported C/C++ symbol for a dynamically linked executable. `symbol`
     // is the name placed in .dynsym/.dynstr (and used for DT_NEEDED lookup);
     // `pltLabel` is the code label the generated `bl` instruction targets. The
@@ -218,6 +255,11 @@ public:
                           uint64_t loadBase = 0x400000);
 
 private:
+    // Appends the DWARF/symbol section headers and section contents to the
+    // static ELF image built by buildElf(). Only called when debugInfo is set.
+    void appendDebugSections(std::vector<uint8_t>& image, uint64_t codeBase, uint64_t codeFileOff,
+                             uint64_t codeBytes, uint64_t dataBase, uint64_t dataFileOff,
+                             uint64_t dataBytes);
     struct Fixup {
         enum class Kind { B26, BL26, B19, CBZ19, CBNZ19, ABS };
         Kind kind;
