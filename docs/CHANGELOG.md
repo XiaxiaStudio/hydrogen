@@ -1,10 +1,10 @@
 # Changelog
 
-> **版本策略**：项目仍处于预开发阶段，在目标完全成型、稳定之前**不发布 1.0**。所有版本保持 `0.x` 预开发编号，GitHub Release 均标记为 pre-release（预发布）。当前主干开发版本为 `0.5.0-dev`。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
+> **版本策略**：1.0.0 于 2026-12-20 正式发布（0.1.0–0.5.0-dev 为 0.x 预发布阶段，GitHub Release 均标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
-## 0.5.0-dev — 未发布（预开发）
+## 1.0.0 — 2026-12-20（正式发布）
 
-在 `0.4.0` 基础上补齐并增强原生后端：性能达到普通语言水平、补齐并发/网络/FFI/语言特性与工具链；**移除 C++ 后端**，原生成为默认且唯一后端；尚未发布。
+在 `0.4.0` 基础上补齐并增强原生后端：性能达到普通语言水平、补齐并发/网络/FFI/语言特性与工具链；**移除 C++ 后端**，原生成为默认且唯一后端；**2026-12-20 正式发布 1.0.0**（此前 0.1.0–0.5.0-dev 均为 0.x 预发布阶段）。
 
 ### Added — 2026-12-20 合并批次：x64 全语言面、调用约定/`#[link_name]`、纯 H 标准库 L1、Windows W2
 
@@ -434,7 +434,7 @@
 - CLI/测试更新：`tests/run_tests.py` 移除 `--emit-cpp` 成功测试/`auto` 回退测试，改为验证移除后的明确报错与**默认后端无 PATH/CXX 时仍生成自包含 ELF**；测试总计 **340 passed, 0 failed**
 - `tests/native_diff.py` 改为冻结 golden 回归审计（不再构建 C++ 参考）；`benchmarks/run_bench.py` 改为 native-only 口径（C++ 列仅手写参考程序）；sanitizer/fuzz/工具脚本同步移除 C++ 后端依赖
 
-### Known limitations（0.5.0-dev）
+### Known limitations（1.0.0）
 
 - x86-64 Linux 为阶段三 e 完成（全语言面：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64、Box<T>/递归类型、dyn Trait、Int 范围/结构体/数组模式、迭代器协议、关联类型/泛型 trait 方法、同步原语、系统编程切片与钩子、Set、调用约定/`#[link_name]` 已完成；288 项 x64 测试、语料 172/182 金标一致；x64 语言面已无剩余 `x64 backend:` 不支持项（数组模式/`Set<T>`/系统钩子 §24、调用约定/`#[link_name]` SPEC §4.9；L1 内联汇编/naked 等除外）；仅 ARM64+qemu 与 WSL2 真实内核验证，裸机 x86-64 待测）；x86-64 Windows 为 W0–W5（IO/线程/TLS/Channel/test 模式/Winsock 网络/FFI 动态加载/图形音频，真机 768 项 + x64 173/173 可运行夹具 + games Windows 51；真实窗口/音频交互桌面人工验证 pending）；x86-64 Windows 为 W0（PE64 生成 + 元数据 + Win64 运行时 write/exit/alloc/entry + 共享 JSON；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106；W2–W5 待做；Box/dyn/范围/结构体模式代码已随共享 x64 后端可用）；未自举
 - 原生 TCP 仅 client 支持 IPv6，`tcp_listen` 仍 IPv4 0.0.0.0；无 TLS/DoT/DNS 缓存/search 域名；阻塞式超时重试（每 nameserver 2s）

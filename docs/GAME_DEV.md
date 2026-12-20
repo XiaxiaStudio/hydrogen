@@ -1087,7 +1087,7 @@ errors and exit 1.)
 ## 11. Performance notes
 
 Measured on the ARM64 Linux development machine (AArch64, 4 cores), Hydrogen
-0.5.0-dev native backend, bump allocator (memory is never freed):
+1.0.0 native backend, bump allocator (memory is never freed):
 
 * **Memory model.** Every array allocation stays allocated for the process
   lifetime. Per-frame allocations in an interactive loop therefore accumulate.

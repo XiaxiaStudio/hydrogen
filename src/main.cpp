@@ -453,7 +453,7 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 }
 
 void printUsage(std::ostream& os) {
-    os << "Hydrogen (H) 0.5.0-dev — a lightweight compiled language (pre-development)\n\n"
+    os << "Hydrogen (H) 1.0.0 — a lightweight compiled language\n\n"
        << "Usage:\n"
        << "  hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n"
        << "  hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n"
@@ -953,7 +953,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (cmd == "version" || cmd == "--version" || cmd == "-V") {
-            std::cout << "Hydrogen (H) 0.5.0-dev\n";
+            std::cout << "Hydrogen (H) 1.0.0\n";
             return 0;
         }
         std::vector<std::string> rest(args.begin() + 1, args.end());

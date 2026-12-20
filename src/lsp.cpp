@@ -4234,7 +4234,7 @@ int runLspServer() {
                     {"documentSymbolProvider", jbool(true)},
                     {"renameProvider", jobj({{"prepareProvider", jbool(true)}})},
                 })},
-                {"serverInfo", jobj({{"name", jstr("hydrogen-lsp")}, {"version", jstr("0.5.0-dev")}})},
+                {"serverInfo", jobj({{"name", jstr("hydrogen-lsp")}, {"version", jstr("1.0.0")}})},
             }));
         } else if (method == "shutdown") {
             shutdown = true;

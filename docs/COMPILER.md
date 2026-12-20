@@ -1,6 +1,6 @@
 # Hydrogen 编译器架构与实现
 
-本文档说明 Hydrogen 0.5.0-dev（预开发）的实现方式，以及若干关键设计决策。语言语义见 [SPEC.md](SPEC.md)。
+本文档说明 Hydrogen 1.0.0 的实现方式，以及若干关键设计决策。语言语义见 [SPEC.md](SPEC.md)。
 
 ---
 

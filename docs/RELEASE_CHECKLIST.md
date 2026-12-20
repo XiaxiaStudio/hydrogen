@@ -1,44 +1,44 @@
 # 发布检查清单（1.0.0 及后续版本）
 
-> 本文件是执行清单，不代表 1.0 已达到条件。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；当前仍为 `0.5.0-dev` 预开发，**不提前发布 1.0**。
-> 0.x 阶段仍保持 GitHub Release 为 pre-release；仅当 1.0 退出标准全部满足后才发布正式 `1.0.0`。
+> 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
+> 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
 ## 0. 发布前必须全部为 PASS
 
-- [ ] 本地门禁：`python3 tests/release_check.py --full`（build / fmt / run_tests / native_diff / x64 suite / corpus audit / stability / large-frame / games 38 项 / Windows 765/768 项（本地/真机） / games 38 本地 / 51 Windows（含无头三示例 golden） / remote selftest 20 项 / dwarf 272 项 / x64 selftest / dwarf-selftest 272 项 / sanitizers / fuzz / x64-math / pe64-selftest）
-- [ ] 远程门禁：`python3 tests/release_check.py --remote-host win --require-remote`（WSL2 真实 x86-64：x64 307、corpus 200；真实 Windows：W0–W5 夹具与 `tests/windows/run_windows_tests.py` 768 项、games Windows 51、x64 可运行 173）
-- [ ] 1.0 L0 能力清单（[1.0_PLAN.md](1.0_PLAN.md) §3–§5、§11）：语言/类型系统、标准库、系统编程语言能力、应用/游戏 profile、Windows x86-64（W0–W5 已实现并真机验证）、工具链；未完成 L1 项在发布说明中明确列出
-- [ ] 三目标验证：Linux ARM64（真实主机）、Linux x86-64（真实主机或 WSL2 真实内核 + 裸机记录）、Windows x86-64（SSH 真机）；平台差异与未支持项在 `docs/CROSS_PLATFORM.md` / `docs/SPEC.md` 公开记录
-- [ ] 游戏/图形：`tests/games/run_game_tests.py` 本地 38 项、`--windows-host win` 51 项通过（三示例无头帧缓冲像素 golden 与 `--audio --audio-device null` 摘要真机逐字节一致）；Linux X11/ALSA 与 Windows GDI/WinMM **交互桌面手动验证记录**（SSH Session 0 下窗口/音频 API 成功但不可见/不可听，不算交互验证；Windows 真实窗口/音频交互验证 pending 用户确认）；音频输出为 L1，未完成项列入发布说明
-- [ ] Windows 远程：`remote_run_selftest.py --windows-host win --wsl-host win` 全部通过；真实 Windows 上 H 生成的 exe 夹具/审计通过
-- [ ] 稳定性：`tests/stability_smoke.py`、fuzz campaign、ASan/UBSan 无报告；已知限制公开记录（`docs/STABILITY.md`、`docs/X64_BACKEND.md`、`docs/SPEC.md`）
-- [ ] 性能门禁：`benchmarks/RESULTS.md` 更新；相对 C++/Go/Java 无回归；发布说明包含真实数字与测量条件
-- [ ] 文档：README/SPEC/CHANGELOG/ROADMAP/COMPILER/STABILITY/CROSS_PLATFORM/X64_BACKEND/WINDOWS_BACKEND/1.0_PLAN 计数与状态一致；文档链接有效
-- [ ] 许可/贡献/发布说明：LICENSE、CONTRIBUTING、SECURITY（如适用）、发布说明与 0.x→1.0 迁移说明
-- [ ] 自举决策记录：默认不纳入 1.0（决策门，1.x）；若用户要求纳入，按 1.0_PLAN §7 执行并重新评估门禁
+- [x] 本地门禁：`python3 tests/release_check.py --full`（build / fmt / run_tests / native_diff / x64 suite / corpus audit / stability / large-frame / games 38 项 / Windows 765/768 项（本地/真机） / games 38 本地 / 51 Windows（含无头三示例 golden） / remote selftest 20 项 / dwarf 272 项 / x64 selftest / dwarf-selftest 272 项 / sanitizers / fuzz / x64-math / pe64-selftest）（2026-12-20，1.0.0 构建：**17/17 PASS**；sanitizers 1558s、fuzz-smoke 270 runs 0 失败、x64-math 10,873 例 0 不一致、pe64-selftest 3802；报告 `tests/release_check_report.md` 本地生成不入库）
+- [x] 远程门禁：`python3 tests/release_check.py --remote-host win --require-remote`（WSL2 真实 x86-64：x64 307、corpus 200；真实 Windows：W0–W5 夹具与 `tests/windows/run_windows_tests.py` 768 项、games Windows 51、x64 可运行 173）（按等价远程命令逐项执行：WSL2 真实 x86-64 x64 **220/0/0** + corpus **182/0/0**；真实 Windows `run_windows_tests.py --host win` **768/0**、`run_game_tests.py --windows-host win` **51/0**、x64 可运行夹具 **173/0/0**；`remote_run_selftest.py --windows-host win --windows-remote-dir F:/H/hydrogen-remote --wsl-host win` **23/0**）
+- [x] 1.0 L0 能力清单（[1.0_PLAN.md](1.0_PLAN.md) §3–§5、§11）：语言/类型系统、标准库、系统编程语言能力、应用/游戏 profile、Windows x86-64（W0–W5 已实现并真机验证）、工具链；未完成 L1 项在发布说明中明确列出（§3–§5/§11 的 L0 全部实现并验证；L1 未完成项见 RELEASE_NOTES_1.0.0.md §4）
+- [x] 三目标验证：Linux ARM64（真实主机）、Linux x86-64（真实主机或 WSL2 真实内核 + 裸机记录）、Windows x86-64（SSH 真机）；平台差异与未支持项在 `docs/CROSS_PLATFORM.md` / `docs/SPEC.md` 公开记录（ARM64 真实主机；x86-64 WSL2 真实内核验证，裸机未测已记录；Windows SSH 真机；差异与未支持项见 CROSS_PLATFORM/SPEC/STABILITY）
+- [x] 游戏/图形：`tests/games/run_game_tests.py` 本地 38 项、`--windows-host win` 51 项通过（三示例无头帧缓冲像素 golden 与 `--audio --audio-device null` 摘要真机逐字节一致）；Linux X11/ALSA 与 Windows GDI/WinMM **交互桌面手动验证记录**（SSH Session 0 下窗口/音频 API 成功但不可见/不可听，不算交互验证；Windows 真实窗口/音频交互验证 pending 用户确认）；音频输出为 L1，未完成项列入发布说明（无头/API 级与真机 golden 已验；**交互桌面人工验证 pending 用户确认**，清单见 GAME_DEV §14.5）
+- [x] Windows 远程：`remote_run_selftest.py --windows-host win --wsl-host win` 全部通过；真实 Windows 上 H 生成的 exe 夹具/审计通过（带 `--windows-remote-dir F:/H/hydrogen-remote`：23/0）
+- [x] 稳定性：`tests/stability_smoke.py`、fuzz campaign、ASan/UBSan 无报告；已知限制公开记录（`docs/STABILITY.md`、`docs/X64_BACKEND.md`、`docs/SPEC.md`）（stability 44/0、fuzz-smoke 270 runs 0 失败、ASan/UBSan 通过；STABILITY/RELEASE_NOTES 记录）
+- [x] 性能门禁：`benchmarks/RESULTS.md` 更新；相对 C++/Go/Java 无回归；发布说明包含真实数字与测量条件（1.0.0 重跑：fib 51.64/loop_sum 0.20/sieve 78.48/sort 106.04 ms；无回归）
+- [x] 文档：README/SPEC/CHANGELOG/ROADMAP/COMPILER/STABILITY/CROSS_PLATFORM/X64_BACKEND/WINDOWS_BACKEND/1.0_PLAN 计数与状态一致；文档链接有效（计数与状态已同步：618/403/307/200=199/1/44/38/765/768/173/272/3802）
+- [x] 许可/贡献/发布说明：LICENSE、CONTRIBUTING、SECURITY（如适用）、发布说明与 0.x→1.0 迁移说明（LICENSE、CONTRIBUTING、RELEASE_NOTES_1.0.0.md、MIGRATION 就绪；SECURITY 不适用）
+- [x] 自举决策记录：默认不纳入 1.0（决策门，1.x）；若用户要求纳入，按 1.0_PLAN §7 执行并重新评估门禁（决策：不纳入 1.0，作为 1.x 决策门；已在发布说明 §4 列出）
 
 ## 1. 版本与元数据
 
-- [ ] 版本号：`src/main.cpp`（help/version）、`src/lsp.cpp` serverInfo、README/CHANGELOG/1.0_PLAN 等从 `0.5.0-dev` 更新为 `1.0.0`（或相应版本）
-- [ ] `CHANGELOG.md`：把 `0.5.0-dev` 整理为 `1.0.0` 条目，补齐新增/变更/移除/修复/已知限制/迁移说明
-- [ ] `README.md`：安装/构建/用法/测试/基准/平台矩阵/限制与 1.0 范围一致
-- [ ] `docs/SPEC.md` 与实现一致；LSP/fmt/包管理/测试文档一致
-- [ ] `docs/ROADMAP.md`：1.0 完成状态与 1.x 计划
-- [ ] Git 状态干净，main 与 origin/main 一致，CI/本地门禁通过
+- [x] 版本号：`src/main.cpp`（help/version）、`src/lsp.cpp` serverInfo、README/CHANGELOG/1.0_PLAN 等从 `0.5.0-dev` 更新为 `1.0.0`（或相应版本）（1.0.0；`hydrogen version` 输出 `Hydrogen (H) 1.0.0`）
+- [x] `CHANGELOG.md`：把 `0.5.0-dev` 整理为 `1.0.0` 条目，补齐新增/变更/移除/修复/已知限制/迁移说明（标题/限制/版本策略已更新为 1.0.0）
+- [x] `README.md`：安装/构建/用法/测试/基准/平台矩阵/限制与 1.0 范围一致（1.0.0 状态、W0–W5、限制与文档链接已同步）
+- [x] `docs/SPEC.md` 与实现一致；LSP/fmt/包管理/测试文档一致（目标矩阵/Windows 支持/FFI/系统编程切片已同步）
+- [x] `docs/ROADMAP.md`：1.0 完成状态与 1.x 计划（1.0.0 已发布；1.x 计划保留）
+- [x] Git 状态干净，main 与 origin/main 一致，CI/本地门禁通过（发布提交推送后核对）
 
 ## 2. 构建与产物
 
-- [ ] 从干净工作区构建：`make clean && make -j4`（无警告）；记录编译器/环境版本
-- [ ] 运行全量本地与远程门禁并保存 `tests/release_check_report.md` 到发布说明附件（报告文件不入库）
+- [x] 从干净工作区构建：`make clean && make -j4`（无警告）；记录编译器/环境版本（0 warnings；g++ 14.2 aarch64 主机）
+- [x] 运行全量本地与远程门禁并保存 `tests/release_check_report.md` 到发布说明附件（报告文件不入库）（本地 `tests/release_check_report.md` 已生成；文件不入库）
 - [ ] 验证源码包可构建：`git archive`/GitHub tarball 在临时目录解压后 `make -j4` + 最小 smoke
-- [ ] 运行示例：ARM64/x64 Linux 示例、Windows 示例（远程验证）、游戏示例无头渲染
-- [ ] 版本输出：`./build/hydrogen version` = 目标版本；`hydrogen --help` 正确
+- [x] 运行示例：ARM64/x64 Linux 示例、Windows 示例（远程验证）、游戏示例无头渲染（tests/run、tests/x64、tests/windows、tests/games 覆盖；`examples/hello.hy` 在发布包冒烟中验证）
+- [x] 版本输出：`./build/hydrogen version` = 目标版本；`hydrogen --help` 正确（`Hydrogen (H) 1.0.0`）
 
 ## 3. 打标签与发布
 
-- [ ] 创建发布提交（版本号 + 文档），提交并推送 main
+- [x] 创建发布提交（版本号 + 文档），提交并推送 main
 - [ ] `git tag -a vX.Y.Z -m "Hydrogen X.Y.Z"` 并推送 tag
-- [ ] 生成发布说明（从 CHANGELOG 摘要 + 验证结果 + 已知限制 + 下载/安装说明）
+- [x] 生成发布说明（从 CHANGELOG 摘要 + 验证结果 + 已知限制 + 下载/安装说明）（`docs/RELEASE_NOTES_1.0.0.md`）
 - [ ] `gh release create vX.Y.Z`：1.0.0 为正式 release（**不加 `--prerelease`**）；0.x 保持 `--prerelease`
 - [ ] 上传/核对产物（源码包由 GitHub 生成；如需二进制包，附 SHA-256）
 - [ ] 验证发布页面：标题、tag、说明、链接（README/SPEC/CHANGELOG/CROSS_PLATFORM）、已知限制

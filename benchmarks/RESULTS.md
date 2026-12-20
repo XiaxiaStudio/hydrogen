@@ -2,23 +2,23 @@
 
 Median wall-clock time in milliseconds over 3 fresh-process runs; outputs verified identical across languages. Ratio columns X/H are X-time/H-time; > 1 means Hydrogen is faster.
 
-Hydrogen version/backend: `Hydrogen (H) 0.5.0-dev` (native (only backend)).
+Hydrogen version/backend: `Hydrogen (H) 1.0.0` (native (only backend)).
 
 | benchmark | H (ms) | C++ (ms) | Go (ms) | Java (ms) | Python (ms) | Node.js (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| fib | 51.86 | 29.92 | 56.74 | 82.17 | 2098.55 | 210.65 |
-| loop_sum | 0.16 | 0.94 | 35.84 | 71.58 | 7568.06 | 467.19 |
-| sieve | 79.32 | 68.76 | 171.35 | 237.96 | 311.29 | 220.23 |
-| sort | 103.00 | 183.16 | 247.27 | 332.97 | 3066.91 | 2665.30 |
+| fib | 51.64 | 29.74 | 56.60 | 81.50 | 2100.12 | 209.77 |
+| loop_sum | 0.20 | 0.97 | 35.86 | 71.20 | 7548.99 | 467.59 |
+| sieve | 78.48 | 68.26 | 161.83 | 213.75 | 222.43 | 211.13 |
+| sort | 106.04 | 183.06 | 246.76 | 341.79 | 2985.15 | 2587.94 |
 
 ## Speed ratios (X/H; > 1 means Hydrogen is faster)
 
 | benchmark | C++/H | Go/H | Java/H | Python/H | Node.js/H |
 |---|---:|---:|---:|---:|---:|
-| fib | 0.58x | 1.09x | 1.58x | 40.47x | 4.06x |
-| loop_sum | 5.72x | 217.77x | 434.97x | 45986.60x | 2838.84x |
-| sieve | 0.87x | 2.16x | 3.00x | 3.92x | 2.78x |
-| sort | 1.78x | 2.40x | 3.23x | 29.78x | 25.88x |
+| fib | 0.58x | 1.10x | 1.58x | 40.67x | 4.06x |
+| loop_sum | 4.92x | 181.86x | 361.09x | 38284.35x | 2371.35x |
+| sieve | 0.87x | 2.06x | 2.72x | 2.83x | 2.69x |
+| sort | 1.73x | 2.33x | 3.22x | 28.15x | 24.41x |
 
 ## Hydrogen native backend build cost
 
@@ -27,14 +27,14 @@ directly: no C/C++ compiler, assembler, linker, libc or libm is involved for the
 
 | benchmark | compile (ms) | ELF (KB) |
 |---|---:|---:|
-| fib | 3.9 | 68.9 |
-| loop_sum | 3.5 | 68.9 |
-| sieve | 3.8 | 68.9 |
-| sort | 3.9 | 69.0 |
+| fib | 5.4 | 69.3 |
+| loop_sum | 3.7 | 69.3 |
+| sieve | 3.8 | 69.3 |
+| sort | 11.6 | 69.3 |
 
 ## Environment
 
-- Hydrogen (H) 0.5.0-dev
+- Hydrogen (H) 1.0.0
 - g++ (Debian 14.2.0-19) 14.2.0
 - Go go version go1.27.5 linux/arm64
 - Java openjdk version "21.0.13.1" 2026-11-17 LTS

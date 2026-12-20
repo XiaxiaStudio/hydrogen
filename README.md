@@ -4,13 +4,13 @@
 
 编译器用 C++20 从零实现，**后端为自研原生后端**（唯一后端族）：ARM64 目标完整实现；x86-64 Linux 目标已完成阶段三 e 全部语言/运行时能力：Map、IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法（`--target=x86_64-linux`：标量/聚合/枚举/Option/Result/match/guard/or-pattern 与 Int 范围/结构体模式、数组/字符串迭代与完整方法、闭包/lambda/函数值、数组与 Option/Result 高阶方法、泛型函数/泛型结构体与枚举/泛型方法、trait 静态分派与默认方法、实例/静态方法、Map<K,V>、Json、IO/时间/进程/环境、线程/Channel/JoinHandle/TLS/test 模式、TCP/DNS/IPv6、FFI/`extern "C"` 与动态 ELF（SysV ABI、--include/--ffi-abi/--link/DSO 校验、PLT/GOT/DT_NEEDED/RUNPATH）、`Box<T>`/递归类型、`dyn Trait` 特征对象、迭代器协议、关联类型/泛型 trait 方法、Int 范围/结构体模式、Float/聚合格式化、与 ARM64 逐位一致的 Float 数学、`const` 惰性初始化 + 纯系统调用运行时；qemu 验证 **307 项**；x64 语言面全部完成（含同步原语，语料 199/200 金标一致；docs/X64_BACKEND.md §16–§22）。ARM64 语言在此基础上支持 `if let`/`while let`、Int 范围/struct 模式、`Box<T>`/递归类型、`dyn Trait` 特征对象、关联类型/泛型 trait 方法、迭代器协议与游戏无头/音频库；ARM64 另有数组模式、`Set<T>` 集合与系统编程 L0 切片（`unsafe`/裸指针/volatile/布局 `repr`；原子 `AtomicBool`/`AtomicU8..U64`/`AtomicUsize`/`Ordering`/`fence`；`#[panic_handler]`/`#[global_allocator]`/`Allocator`/`raw_alloc`/`raw_free`；后三者 x64/Windows 明确不支持诊断）。两者都直接生成机器码、ELF64 可执行文件和纯系统调用运行时，**不调用 C/C++ 编译器、汇编器或链接器**。无 `extern` 的程序生成完全自包含的静态 ELF（不依赖 libc/libm）；含 `extern "C"` 的程序生成动态链接 ELF 以调用 C/C++ 库。ARM64 覆盖完整核心语言（含 trait 默认方法、match guard/or-pattern、Int 范围模式与结构体模式、`Box<T>`/递归类型、`dyn Trait`、关联类型/泛型 trait 方法、迭代器协议）、并发（线程、无界/有界 Channel）、C/C++ FFI（头文件 ABI 推断、原型校验、DSO 校验、SONAME/RUNPATH）、JSON、文件/环境/时间/进程/TCP（IPv4、DNS 解析、IPv6 客户端）、数学内建、`test` 模式与 LSP；x86-64 Linux 全语言面完整（含数组模式、`Set<T>`、系统编程切片/钩子、同步原语、调用约定/`#[link_name]`）；标准库 L1 纯 H 模块（regex/datetime/log/httpc）；x86-64 Windows 为 W0+W1+W2+W3（PE64、IO/args/env/文件/时间/exec、线程/TLS/Channel/JoinHandle/test 模式、Winsock2 TCP/DNS/IPv6 网络、FFI DLL 动态加载、User32/GDI32/WinMM 图形音频后端与三示例无头 golden；真实窗口/音频交互桌面人工验证待用户确认）。
 
-> **0.5.0-dev 已彻底移除原 C++ 后端**（`src/codegen.*`、`runtime/h_runtime.hpp`、构建期嵌入运行时流程）：H 程序不再生成 C++，构建与运行不再需要 `g++`/汇编器/链接器/libc/libm（FFI 程序按需动态链接 C/C++ 库）。编译器自身仍以 C++20 实现，因此构建编译器需要 C++20 编译器。
+> **自 0.5.0-dev 起已彻底移除原 C++ 后端**（`src/codegen.*`、`runtime/h_runtime.hpp`、构建期嵌入运行时流程）：H 程序不再生成 C++，构建与运行不再需要 `g++`/汇编器/链接器/libc/libm（FFI 程序按需动态链接 C/C++ 库）。编译器自身仍以 C++20 实现，因此构建编译器需要 C++20 编译器。
 
-> 版本：0.5.0-dev（预开发，未发布；完全成型前保持 0.x，不发布 1.0）
+> 版本：**1.0.0**（2026-12-20 正式发布；0.x 预发布历史见 [CHANGELOG.md](docs/CHANGELOG.md)）
 > 版本策略：所有版本保持 `0.x` 预开发编号，完全成型前不发布 1.0；所有 GitHub Release 均标记为 pre-release。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
 > 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；原生后端：ARM64 完整 + x86-64 Linux MVP）
-> 测试：主干 `0.5.0-dev` 当前 **618 项**端到端检查全部通过（见第 6 节）；另有 **307 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
+> 测试：主干 `1.0.0` 当前 **618 项**端到端检查全部通过（见第 6 节）；另有 **307 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
 
 ---
 
@@ -51,9 +51,9 @@ cd myapp
 
 ---
 
-## 2. 当前状态（0.5.0-dev，预开发）
+## 2. 当前状态（1.0.0）
 
-`0.5.0-dev` 相对 `0.4.0` 的主要变化：
+`1.0.0` 相对 `0.4.0` 的主要变化：
 
 - **单一原生后端**：彻底移除 C++ 后端与生成 C++ 运行时；原生后端成为默认且唯一后端；`--backend=cpp|auto`、`--emit-cpp` 明确拒绝；`hydrogen test` 默认走原生 test 模式
 - **x86-64 Linux 原生后端阶段三 e（全语言面完成：语言/运行时/FFI/迭代器/关联类型/同步原语/系统编程切片/数组模式/Set/调用约定）**：阶段二/三 a/三 b 已补齐聚合/枚举/Option/Result/`?`/match/guard/or-pattern、数组/字符串迭代与完整 String 方法、Array 非闭包方法、`args()`/动态格式/`eprintln`/Float 与聚合格式化/位精确 Float 数学/`const` 惰性初始化；**阶段三 c 新增**闭包/lambda（按值捕获、嵌套/返回、捕获聚合深克隆）、函数值与函数类型（变量/参数/返回/结构体字段/数组/Option/Result/`const`）、Array `map`/`filter`/`reduce`/`any`/`all`/`find`、Option `map`/`and_then` 与 Result `map`/`map_err`（R10 隐藏环境参数 + RAX 间接调用 ABI，见 docs/X64_BACKEND.md §12）。**阶段三 d 新增**泛型函数单态化（泛型调用泛型/递归/嵌套泛型/闭包内泛型）、泛型 struct/enum 方法与关联函数、impl 实例/静态方法、trait 静态分派与默认方法（`Self`、泛型 impl、多 trait、默认方法互调/捕获 self）、方法级类型参数与 trait 约束（见 docs/X64_BACKEND.md §13）。**阶段三 e 新增** `Map<K,V>`（`Map {}` 字面量、`m[k]` 读/赋值/复合赋值、len/is_empty/insert/get/contains_key/remove/clear/keys/values、格式化、顺序无关相等、深克隆/值语义、泛型与聚合键、闭包/函数值、`const`、Map 内数组增长写回；见 docs/X64_BACKEND.md §14）；**IO/时间/进程/环境 + JSON**（`read_file`/`write_file`/`env`/`read_line`/`now_ms`/`monotonic_ms`/`sleep_ms`/`exec`/`clock` + `Json` 解析/序列化/最短浮点/访问器/相等/格式化，见 §15）。**线程/Channel/TLS/test 模式**（clone/futex/FS-base TLS、JoinHandle panic 传播、无界/有界 Channel 阻塞/try/关闭、`hydrogen test --target=x86_64-linux`，见 §17）；**TCP/DNS/IPv6**（`tcp_connect`/`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`，/etc/hosts + resolv.conf DNS A/AAAA + CNAME/TC→TCP/重试、IPv6 客户端连接，见 §18）。**FFI/`extern "C"` 与动态 ELF64**（SysV ABI 含 >6 整数/>8 浮点栈参数、`--include`/`--ffi-abi`/`--link`/DSO 校验、PT_INTERP/PT_DYNAMIC/PLT/GOT/DT_NEEDED/DT_RUNPATH、FS 桥接 glibc TCB；见 §19）；**`Box<T>`/递归类型、`dyn Trait` 特征对象、Int 范围模式与结构体模式**（值语义/深克隆/相等/格式化、vtable 动态分派、对象安全；见 §20）。`tests/x64/run_x64_tests.py` **307 passed, 0 failed**（234 正向/panic 夹具 + 7 `ffi/` 动态夹具 + 12 FFI 元数据/负例检查 + 21 CLI/ELF + 33 Windows 构建/拒绝检查）；跨目标审计 **200 用例：199/200 金标一致 / 1 明确 `x64 backend:` 不支持（aapcs64 ABI 夹具）/ 0 崩溃**。x64 语言面已无剩余 `x64 backend:` 不支持项（数组模式、`Set<T>`、系统钩子见 §24；调用约定/`#[link_name]` 见 SPEC §4.9；`Array.sort` 与 ARM64 一致无用户比较器）；真实 x86-64 主机（WSL2 真实内核见第 6 节）验证，裸机未实测
@@ -104,7 +104,7 @@ cd myapp
 
 基准环境：ARM64 Linux（Raspberry Pi / Cortex-A76 类，4 核，16 KB 页内核），g++ 14.2，Go 1.27.5，OpenJDK 21.0.13（Corretto），Python 3.13，Node.js 26；3 次全新进程运行的中位数，输出经跨语言校验一致（`benchmarks/run_bench.py`，结果写入 [benchmarks/RESULTS.md](benchmarks/RESULTS.md) 与 `latest_results.json`）。共享机器负载会造成短基准波动，相对结论以同一轮同机数据为准。
 
-### 3.1 当前基准（0.5.0-dev，唯一原生后端；Bool 常量存储特化与表达式内块寄存器提升后）
+### 3.1 当前基准（1.0.0，唯一原生后端；Bool 常量存储特化与表达式内块寄存器提升后）
 
 | benchmark | H (ms) | 手写 C++ 参考 (ms) | Go (ms) | Java (ms) | Python (ms) | Node.js (ms) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -553,7 +553,7 @@ atoi = "s32"
 ```bash
 make                # 构建 build/hydrogen（C++20）
 make test           # 端到端测试（618 项）
-python3 tests/release_check.py   # 发布门禁（12 步本地检查，含 games/Windows 结构/remote selftest；--full 追加 sanitizer/fuzz/x64-math/PE64）
+python3 tests/release_check.py   # 发布门禁（12 步默认本地检查，含 games/Windows 结构/remote selftest；--full 17 步：追加 sanitizer/fuzz/x64-math/PE64）
 make test-sanitize  # ASan/UBSan 检查（编译器前端 + 原生构建 + 原生程序管线）
 python3 tests/x64/run_x64_tests.py   # x86-64 专项测试（qemu-x86_64-static；307 项）
 python3 tests/x64_corpus_audit.py   # 跨目标审计 200 个语言用例（199 金标一致 / 1 明确不支持 / 0 崩溃）
@@ -645,7 +645,7 @@ hydrogen/
 
 ## 8. 已知限制
 
-- **平台/后端**：后端为自研原生后端。ARM64 Linux 完整实现（含 Int 范围/struct 模式、`Box<T>`/递归类型、`dyn Trait` 特征对象、迭代器协议、关联类型/泛型 trait 方法、同步原语 Mutex/RwLock/Condvar/Once 与游戏无头/音频库）；x86-64 Linux 为阶段三 e 完成（Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、`Box<T>`/`dyn Trait`、Int 范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法均已完成：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Json、args/动态格式/Float 与聚合格式化/位精确数学/const + 307 项测试；语料 199/200 金标一致；无 `x64 backend:` 不支持项；数组模式、`Set<T>`、系统编程切片与钩子、同步原语、调用约定/`#[link_name]` 在 ARM64/x64 Linux 完成（Windows 目标仍以清晰诊断拒绝）；ARM64 另有游戏无头/音频库；纯 H L1 标准库模块 regex/datetime/log/httpc 位于 `stdlib/`）；x86-64 Windows 为 W0+W1+W2+W3+W4+W5（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据、共享 JSON/运行时；W1 args/stdin/env/文件/时间/exec、W2 线程/TLS/Channel/JoinHandle/worker panic 捕获/test 模式、W3 Winsock2 TCP/DNS/IPv6、W4 `extern "C"` FFI 动态加载 DLL、W5 User32/GDI32/WinMM 图形音频后端与三示例无头 golden 已实现；真实 Windows 上 `tests/windows` 768 项、`tests/x64` 173/173 可运行夹具、games 本地 38/Windows 51 通过；交互桌面人工验证 pending）；尚未自举。
+- **平台/后端**：后端为自研原生后端。ARM64 Linux 完整实现（含 Int 范围/struct 模式、`Box<T>`/递归类型、`dyn Trait` 特征对象、迭代器协议、关联类型/泛型 trait 方法、同步原语 Mutex/RwLock/Condvar/Once 与游戏无头/音频库）；x86-64 Linux 为阶段三 e 完成（Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、`Box<T>`/`dyn Trait`、Int 范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法均已完成：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Json、args/动态格式/Float 与聚合格式化/位精确数学/const + 307 项测试；语料 199/200 金标一致；无 `x64 backend:` 不支持项；数组模式、`Set<T>`、系统编程切片与钩子、同步原语、调用约定/`#[link_name]` 在 ARM64/x64 Linux 完成（Windows 目标：调用约定支持 `extern "C"`/Win64 ABI + `#[link_name]`，unsafe/裸指针/volatile/布局/repr 于 W5 启用；原子/同步原语/数组模式/`Set<T>`/系统钩子仍以清晰诊断拒绝）；ARM64 另有游戏无头/音频库；纯 H L1 标准库模块 regex/datetime/log/httpc 位于 `stdlib/`）；x86-64 Windows 为 W0–W5（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据、共享 JSON/运行时；W1 args/stdin/env/文件/时间/exec、W2 线程/TLS/Channel/JoinHandle/worker panic 捕获/test 模式、W3 Winsock2 TCP/DNS/IPv6、W4 `extern "C"` FFI 动态加载 DLL、W5 User32/GDI32/WinMM 图形音频后端与三示例无头 golden 已实现；真实 Windows 上 `tests/windows` 768 项、`tests/x64` 173/173 可运行夹具、games 本地 38/Windows 51 通过；交互桌面人工验证 pending）；尚未自举。
 - **原生后端（ARM64）**：数学极端参数/NaN payload 非全面 bit-exact（见 4.20/docs）；bump allocator 不回收堆内存，线程栈 1 MiB 不回收；单个普通数组容量上限 2^28 元素、单次分配上限 4 GiB（超限 `panic: out of memory`，避免算术回绕）；未做边界检查消除、SSA/内联/循环优化等进阶优化；当前性能见 `benchmarks/RESULTS.md`。
 - **类型系统**：`dyn Trait`、关联类型/泛型 trait 方法、`Box<T>` 递归类型（经堆间接）、`unsafe`/裸指针、同步原语、原子、系统钩子已支持；仍无 `impl Trait`、泛型 trait 参数/`where`/supertrait、关联类型默认值、运算符重载、宏/反射、async/await、用户自定义 `Iterator`/`IntoIterator` trait、内联汇编/naked、`no_std` freestanding。
 - **闭包**：按值捕获，不能修改捕获变量；没有引用捕获。
@@ -660,10 +660,10 @@ hydrogen/
 - **FFI**：仅 `extern "C"`/别名 ABI 的标量/字符串参数与返回（Int/Float/Bool/String/Unit）；无结构体/枚举按值、指针类型语法、回调/函数指针、数据符号、可变参数封装、ARM64 C ABI >8 参数（x64 支持 >6 整数/>8 浮点栈参数）、C++ 重载/模板解析；C `float` 不支持；头文件扫描为启发式（宏生成原型/复杂 typedef 可能跳过并回退内置表）；FFI 仅主线程；不运行 `__libc_start_main`/atexit/静态析构/flush；DSO 校验仅覆盖被调用符号，不解析符号版本。
 - **TCP/HTTP**：明文 TCP；无 TLS/DoT/DNS 缓存/search 域名；`tcp_read` 单次返回当前可用字节；`tcp_listen` 仅 IPv4；阻塞 IO；HTTP 示例仅用于演示。
 - **编译器稳定边界**：源码嵌套深度上限 256、语义递归深度上限 512、import 深度上限 256；泛型/helper 实例化总量上限 8192 且实例化类型深度上限 32（递归多态递归如 `fn f<T>(x:T){ f([x]) }` 在编译期报错而不是无限展开/挂起）；超限以诊断退出（不崩溃）；超长单行与超长 token 的诊断信息有界截断。
-- **工具链**：格式化器保留原始换行结构（不自动重排长行）；LSP 不含顶层/跨文件重命名、code action、语义高亮、增量同步；无调试器/DWARF；包管理无 registry/发布/offline vendor；无 Windows/macOS 支持。
+- **工具链**：格式化器保留原始换行结构（不自动重排长行）；LSP 支持成员/模式绑定/字段/变体/跨 import 顶层符号补全与局部 rename/prepareRename（46 项检查，见 [docs/LSP.md](docs/LSP.md)）；无 code action、语义高亮、增量同步；调试：ARM64 静态 ELF 支持 `-g`/`--debug` DWARF v4 `.debug_info`/`.debug_line`/`.symtab`（gdb 断点/单步/回溯/`disassemble /s`，见 [docs/DEBUG.md](docs/DEBUG.md)），无变量/类型信息，x64/Windows 不发射；包管理无 registry/发布/offline vendor；无 macOS 支持。
 - **稳定性**：编译器对嵌套/import/泛型实例化设上限并给出有界诊断，运行时错误以 panic 退出；证据见 [docs/STABILITY.md](docs/STABILITY.md)。用户程序无界递归可耗尽栈并以 SIGSEGV 终止；bump allocator 不回收内存。运行/编译器崩溃防护与已修复缺陷（条件短路、数组容量溢出、大帧长偏移、`Array<Never>` 字符串辅助空标签）详见 [docs/STABILITY.md](docs/STABILITY.md)。
-- **性能承诺**：见第 3 节；当前相对手写 `-O3` C++ 仍有差距（尤其 sieve/fib），对 Go/Java 部分基准更快而非全面领先；对 Python/Node 显著更快。不承诺对所有程序更快。
-- **标准库**：无正则、TLS、加密、压缩、日期格式化、日志框架；进程/文件/环境 API 较基础。
+- **性能承诺**：见第 3 节；当前相对手写 `-O3` C++ 仍有差距（尤其 fib/sieve），对 Go/Java 在 4 项官方基准中更快（见 [benchmarks/RESULTS.md](benchmarks/RESULTS.md)）；对 Python/Node 显著更快。不承诺对所有程序更快。
+- **标准库**：`stdlib/` 提供纯 H L1 模块 `regex`/`datetime`/`log`/`httpc`（见 [docs/STDLIB.md](docs/STDLIB.md)）；仍无 TLS/加密/压缩/日志框架集成/正则 Unicode 类/lazy 量词/反向引用等；进程/文件/环境 API 较基础。
 
 ---
 
@@ -676,6 +676,7 @@ hydrogen/
 - [编译器架构与实现](docs/COMPILER.md)
 - [路线图](docs/ROADMAP.md)
 - [版本记录](docs/CHANGELOG.md)
+- [1.0.0 发布说明](docs/RELEASE_NOTES_1.0.0.md)
 - [基准结果](benchmarks/RESULTS.md)
 - [稳定性说明与验证结果](docs/STABILITY.md)
 - [冻结 golden 回归审计报告](tests/native_diff_report.md)
@@ -695,7 +696,7 @@ Hydrogen 的目标不是“功能最多的语言”，而是：
 2. **可预测**：AOT、无 JIT、无 tracing GC、无隐藏线程（并发显式 `spawn`/`channel`）。
 3. **安全默认**：不可变优先、无空指针、无未定义行为（在 H 语义层面）；错误用 `Option`/`Result` 表达。
 4. **够快**：通过静态类型、值语义、无 GC、单一自研原生后端与持续性能优化，达到普通语言水平并对 Go/Java 具备竞争力；具体数字以 `benchmarks/RESULTS.md` 为准。
-5. **自主可控**：后端完全自研，不依赖外部语言后端或工具链；0.5.0-dev 已彻底移除 C++ 后端，ARM64 完整、x86-64 Linux 全语言面完整、Windows W0–W5 已真机验证（图形/音频交互桌面人工验证待确认、x86-64 裸机待测）。后续补齐 Windows 剩余运行时（Winsock/FFI DLL/图形音频）、L1 特性与标准库，并按 [docs/1.0_PLAN.md](docs/1.0_PLAN.md) 引入系统编程语言能力与应用/游戏能力（H 只是编程语言，不包含 OS/内核/UEFI 项目），探索自举。
+5. **自主可控**：后端完全自研，不依赖外部语言后端或工具链；自 0.5.0-dev 起已彻底移除 C++ 后端，ARM64 完整、x86-64 Linux 全语言面完整、Windows W0–W5 已真机验证（图形/音频交互桌面人工验证待确认、x86-64 裸机待测）。后续补齐 Windows 剩余运行时（Winsock/FFI DLL/图形音频）、L1 特性与标准库，并按 [docs/1.0_PLAN.md](docs/1.0_PLAN.md) 引入系统编程语言能力与应用/游戏能力（H 只是编程语言，不包含 OS/内核/UEFI 项目），探索自举。
 6. **可验证**：每个语言特性都有端到端测试；性能用基准说话，不用营销数字；已知限制明确记录。
 
 `benchmarks/RESULTS.md` 记录当前实测与解释：与手写 `-O3` C++ 参考互有胜负（sort 更快，sieve/fib 仍较慢），对 Go/Java 多数基准更快，对 Python/Node 显著更快；不接受脱离基准的“全面最快”宣传。

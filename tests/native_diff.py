@@ -395,7 +395,7 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any]) -> str:
                 lines += [f"### `{r.case.name}`", "", "```text", r.detail[:4000], "```", ""]
     lines += [
         "",
-        "## 4. Known limitations at this revision (0.5.0-dev)",
+        "## 4. Known limitations at this revision (1.0.0)",
         "",
         "The audit covers everything with committed goldens; the following limitations are",
         "known and are **not** represented as failures here:",
