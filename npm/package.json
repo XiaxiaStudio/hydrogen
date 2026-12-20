@@ -1,0 +1,49 @@
+{
+  "name": "hydrogen-lang",
+  "version": "1.1.0",
+  "description": "Hydrogen (H) — a lightweight compiled programming language with a self-contained native backend (linux-arm64 compiler).",
+  "license": "MIT",
+  "bin": {
+    "hydrogen": "bin/hydrogen.js"
+  },
+  "files": [
+    "bin/",
+    "prebuilds/",
+    "README.md",
+    "LICENSE"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/XiaxiaStudio/hydrogen.git"
+  },
+  "homepage": "https://github.com/XiaxiaStudio/hydrogen#readme",
+  "bugs": {
+    "url": "https://github.com/XiaxiaStudio/hydrogen/issues"
+  },
+  "keywords": [
+    "hydrogen",
+    "h-lang",
+    "compiler",
+    "programming-language",
+    "native",
+    "arm64",
+    "aarch64",
+    "elf"
+  ],
+  "scripts": {
+    "prepack": "node scripts/prepare-package.js"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
+  }
+}

@@ -56,6 +56,14 @@
 
 **发布后验证（2026-12-20）**：GitHub Release <https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.1.0> 已创建（`isPrerelease=false`、`isDraft=false`）；从 release 源包 `hydrogen-1.1.0.tar.gz`（2,046,255 字节）解压后 `make -j4` 构建成功（`hydrogen version` = `Hydrogen (H) 1.1.0`）；`examples/hello.hydro` 在 ARM64 本机、x86-64 交叉构建 + qemu 运行、以及 Windows x86_64 交叉构建后在真实 Windows 主机通过 `remote_run.py --transport-test` 运行，输出均为 `Hello, Hydrogen!`（退出码 0）。
 
+## 5. npm 分发
+
+- npm 包：`hydrogen-lang`（发布地址 <https://www.npmjs.com/package/hydrogen-lang>；维护者 `npm login` 后 `npm publish`）；安装 `npm install -g hydrogen-lang`，提供 `hydrogen` 命令。当前包包含 linux-arm64 预编译编译器 + Node 启动器（Node ≥16 仅用于启动器，编译器本身无 Node 依赖）。
+- 包元数据（`npm/package.json`）绑定本仓库：`repository` = `git+https://github.com/XiaxiaStudio/hydrogen.git`、`homepage`、`bugs`、MIT 许可、`publishConfig.registry=https://registry.npmjs.org`。
+- 打包容错：`prepack` 运行 `npm/scripts/prepare-package.js`，要求 `build/hydrogen version` 与 `package.json` 版本一致后复制到 `prebuilds/linux-arm64/hydrogen`；`npm/prebuilds/` 与 `*.tgz` 已加入 `.gitignore`。
+- 本地验证：`npm pack` 生成 5 文件 tarball；离线 `npm install -g ./hydrogen-lang-1.1.0.tgz` 后 `hydrogen version`、`hydrogen run examples/hello.hydro` 正常；启动器在缺少预编译二进制时退出码 127 并给出提示，编译错误退出码原样透传。
+- 本机 PATH：`~/.local/bin/hydrogen` → `/home/xiaxia212/hydrogen/build/hydrogen`（`~/.local/bin` 已在 `~/.bashrc`/`~/.profile` 的 PATH 中）；测试 `bash -ic 'hydrogen version'` 与 `cd /tmp && hydrogen run ...` 通过，`env -i PATH=/usr/bin:/bin hydrogen build ...` 也能构建运行（不依赖外部工具链）。
+
 ## 4. 已知限制
 
 与 1.0.0 相同（见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md) §4）；此外：

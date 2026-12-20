@@ -7,3 +7,5 @@ examples/*_bin
 __pycache__/
 *.pyc
 tests/release_check_report.md
+npm/prebuilds/
+npm/*.tgz

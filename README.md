@@ -10,6 +10,7 @@
 > **1.1.0 破坏性变更**：源文件扩展名由 `.hy` 改为 **`.hydro`**（不再接受 `.hy`）；`import` 自动补全、平台门控后缀（`.linux.hydro`/`.windows.hydro`）、默认入口 `src/main.hydro` 与全部工具/测试/文档同步更新。这样避免与 GitHub Linguist 已注册的 Hy 语言（`.hy`）冲突。详见 [RELEASE_NOTES_1.1.0.md](docs/RELEASE_NOTES_1.1.0.md)。
 > 版本策略：1.0.0 起为正式版本（按语义化版本发布；0.1.0–0.5.0-dev 为 0.x 预发布阶段）。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
+> npm 包：`hydrogen-lang`（`npm install -g hydrogen-lang`；linux-arm64 预编译，见 §1 与 `npm/`；发布后地址 <https://www.npmjs.com/package/hydrogen-lang>）
 > 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；原生后端：ARM64 Linux + x86-64 Linux + x86-64 Windows）
 > 测试：主干 `1.1.0` 当前 **618 项**端到端检查全部通过（见第 6 节）；另有 **307 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
 
@@ -50,6 +51,24 @@ cd myapp
 ../build/hydrogen test
 ../build/hydrogen fmt --check
 ```
+
+### 安装到 PATH（以及 npm）
+
+```bash
+# 方式一：源码构建后加入 PATH（用户级；~/.local/bin 通常已在 PATH 中）
+make
+mkdir -p ~/.local/bin
+ln -sf "$PWD/build/hydrogen" ~/.local/bin/hydrogen
+hydrogen version        # 在任意目录可用
+
+# 方式二：npm 全局安装（linux-arm64 预编译官方包）
+npm install -g hydrogen-lang
+hydrogen version
+```
+
+- npm 包名 `hydrogen-lang`；包源码在 `npm/`，`package.json` 的 `repository`/`homepage`/`bugs` 已绑定本仓库。当前只打包 linux-arm64 编译器，其它宿主从源码构建。
+- npm 安装会把 `hydrogen` shim 放在 npm 全局 bin（已在 PATH 中）；若同时存在 `~/.local/bin/hydrogen` 软链，npm 的 shim 优先。
+- 测试 PATH 可用性：`cd /tmp && hydrogen version && hydrogen run /path/to/examples/hello.hydro`；编译器构建/运行 H 程序不依赖 PATH 中的外部工具链。
 
 ---
 
@@ -602,6 +621,7 @@ make clean          # 清理 build/、.hydrogen/
 hydrogen/
 ├── Makefile
 ├── README.md
+├── npm/                  npm 包（hydrogen-lang：启动器 + linux-arm64 预编译；绑定本仓库）
 ├── docs/
 │   ├── SPEC.md          语言规范
 │   ├── COMPILER.md      编译器架构与实现

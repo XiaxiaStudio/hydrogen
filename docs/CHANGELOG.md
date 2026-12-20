@@ -4,6 +4,11 @@
 
 ## 1.1.0 — 2026-12-20（正式发布）
 
+### Packaging（npm 分发）
+
+- 新增 npm 包 `hydrogen-lang`（`npm/`）：Node 启动器（`bin/hydrogen.js`，透传参数/IO/退出码）+ linux-arm64 预编译 `hydrogen` 二进制（`prepack` 时由 `npm/scripts/prepare-package.js` 校验版本并拷贝，`prebuilds/` 不入库）；`package.json` 的 `repository`/`homepage`/`bugs` 绑定 <https://github.com/XiaxiaStudio/hydrogen>，MIT 许可。
+- 本地验证：`npm pack`（5 文件、1.7 MB）、离线 `npm install -g hydrogen-lang-1.1.0.tgz`、`hydrogen version`/`run` 与启动器缺二进制/退出码透传路径均通过。本地 PATH 注册 = `~/.local/bin/hydrogen` 软链（源码构建）；`npm install -g hydrogen-lang` 安装全局 `hydrogen` shim（需 npm 认证后发布到 registry）。
+
 ### Changed（破坏性）
 
 - **源文件扩展名 `.hy` → `.hydro`**（breaking）：`.hydro` 成为唯一源文件扩展名，不再接受 `.hy`；`import "x"` 自动补全 `.hydro`；平台门控模块后缀改为 `.linux.hydro`/`.windows.hydro`；默认项目入口 `src/main.hydro`，`hydrogen new`/`init` 生成 `src/main.hydro` 与 `tests/test_blocks/basic.hydro`；`fmt`/`test`/LSP 扫描、测试夹具与 golden、脚本、文档全部同步；全仓库 783 个 `.hy` 文件重命名（tests/ 737、stdlib/、examples/、benchmarks/）。目的：避免与 GitHub Linguist 已注册的 Hy 语言（`.hy`）扩展名冲突，便于后续提交 Hydrogen 语言条目。
