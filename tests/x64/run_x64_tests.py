@@ -1330,10 +1330,18 @@ def test_windows_systems_reject(res: Results, tmp: pathlib.Path) -> None:
     msg_sys = ("unsafe blocks/functions, raw pointers, volatile access, layout queries, "
                "and repr attributes are not supported by the x86_64-windows target yet")
     msg_atomic = "atomic types/memory ordering are not supported by the x86_64-windows target yet"
+    msg_array = "array patterns are not supported by the x86_64-windows target yet"
+    msg_set = "Set<T> is not supported by the x86_64-windows target yet"
+    msg_hooks = ("no_std-style system hooks (panic handler, global allocator, "
+                 "raw_alloc/raw_free) are not supported by the x86_64-windows target yet")
     cases = [
         ("windows-target-reject-pointers", "systems_raw_ptr_basic.hy", msg_sys),
         ("windows-target-reject-repr", "systems_raw_ptr_layout.hy", msg_sys),
         ("windows-target-reject-atomics", "systems_atomic_widths.hy", msg_atomic),
+        ("windows-target-reject-array-patterns", "array_patterns_match.hy", msg_array),
+        ("windows-target-reject-set", "set_basics.hy", msg_set),
+        ("windows-target-reject-panic-handler", "systems_panic_handler.hy", msg_hooks),
+        ("windows-target-reject-raw-alloc", "systems_raw_alloc.hy", msg_hooks),
     ]
     for name, fixture, needle in cases:
         out = tmp / f"{name}.exe"

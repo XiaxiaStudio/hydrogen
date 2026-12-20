@@ -48,6 +48,27 @@ struct X64RuntimeData {
     std::string msgKeyNotFound;        // "key not found"
 };
 
+// Compile-time system-hook labels (SPEC §14.7). All fields are empty for a
+// program without system hooks; the default bump allocator and the default
+// "panic: <msg>" + exit(101) behaviour are then emitted unchanged.
+struct X64RuntimeHooks {
+    // `#[panic_handler]` label: fn(String) -> Never. When set, every
+    // h_rt_panic call (explicit panic, assert, bounds/div/OOM/atomic/sync
+    // panics, main or worker thread) calls this handler with the message
+    // String in RDI and never runs the default stderr/exit path.
+    std::string panicHandler;
+    // `#[global_allocator]` factory label: fn() -> Allocator. Called once from
+    // _start before h_main; its returned value is stored as the allocator
+    // `self` and passed in RDI to the hook methods. Allocations made while the
+    // factory runs still use the bootstrap bump allocator (h_alloc_ready == 0).
+    std::string allocatorFactory;
+    // `Allocator::alloc` label: method(self, size: Int) -> *mut Bool.
+    std::string allocatorAlloc;
+    // `Allocator::dealloc` label: method(self, ptr: *mut Bool, size: Int).
+    std::string allocatorDealloc;
+    bool customAllocator = false;
+};
+
 // Emit the runtime helpers and their static data/globals. Emits labels:
 //   h_rt_write, h_rt_exit, h_rt_panic, h_rt_panic_oob, h_rt_assert_fail,
 //   h_rt_alloc, h_rt_i64_to_str, h_rt_bool_to_str, h_rt_print_str,
@@ -196,9 +217,11 @@ struct X64RuntimeData {
 // thread and networking runtimes are Linux-only (the Windows target rejects
 // those builtins up front; W2/W3).
 void emitX64Runtime(x64::Asm& a, X64RuntimeData& data,
-                    x64::X64Target target = x64::X64Target::Linux);
+                    x64::X64Target target = x64::X64Target::Linux,
+                    const X64RuntimeHooks& hooks = {});
 
 // Emit `_start`: align RSP, call h_main, pass its RAX result to h_rt_exit.
 // On Windows the entry point is `h_entry`: align RSP, call h_main, then call
 // the imported ExitProcess with h_main's return value as the exit code.
-void emitX64Start(x64::Asm& a, x64::X64Target target = x64::X64Target::Linux);
+void emitX64Start(x64::Asm& a, x64::X64Target target = x64::X64Target::Linux,
+                  const X64RuntimeHooks& hooks = {});
