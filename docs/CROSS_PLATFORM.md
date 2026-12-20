@@ -2,7 +2,7 @@
 
 > 状态：**规划/设计文档**（2026-12-19）。相关：[1.0_PLAN.md](1.0_PLAN.md)、[X64_BACKEND.md](X64_BACKEND.md)、[PE64_DESIGN.md](PE64_DESIGN.md)、[ROADMAP.md](ROADMAP.md)、[COMPILER.md](COMPILER.md)。
 >
-> 当前实现：Linux ARM64 完整（Tier 1；语言核心、并发、同步原语、网络、FFI、JSON、test 模式、Box/dyn/关联类型/迭代器/数组模式/Set/系统编程 L0 切片与钩子、调用约定/`#[link_name]`、游戏无头/音频库、标准库 L1 模块）；Linux x86-64 阶段三 e 完成（全语言面：Map、IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct/数组模式、迭代器协议、关联类型/泛型 trait 方法、同步原语、系统编程切片与钩子、Set、调用约定/`#[link_name]`；294 项 x64 测试；语料 199/200 金标一致，仅 aapcs64 ABI 夹具为 x64 明确不支持；除 L1 项外无剩余 `x64 backend:` 不支持项）；x86-64 Windows W0+W1+W2+W3（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据、IO/args/env/文件/时间/exec、线程/TLS/Channel/JoinHandle/test 模式、Winsock2 TCP/DNS/IPv6；真机 536 项 + x64 160/160 可运行夹具；W4–W5 待做）；尚未自举。
+> 当前实现：Linux ARM64 完整（Tier 1；语言核心、并发、同步原语、网络、FFI、JSON、test 模式、Box/dyn/关联类型/迭代器/数组模式/Set/系统编程 L0 切片与钩子、调用约定/`#[link_name]`、游戏无头/音频库、标准库 L1 模块）；Linux x86-64 阶段三 e 完成（全语言面：Map、IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct/数组模式、迭代器协议、关联类型/泛型 trait 方法、同步原语、系统编程切片与钩子、Set、调用约定/`#[link_name]`；302 项 x64 测试；语料 199/200 金标一致，仅 aapcs64 ABI 夹具为 x64 明确不支持；除 L1 项外无剩余 `x64 backend:` 不支持项）；x86-64 Windows W0+W1+W2+W3+W4（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据、IO/args/env/文件/时间/exec、线程/TLS/Channel/JoinHandle/test 模式、Winsock2 TCP/DNS/IPv6、`extern "C"` FFI 动态加载 DLL/Win64 ABI；真机 731 项 + x64 166/166 可运行夹具；W5 待做）；尚未自举。
 
 ## 1. 目标与原则
 
@@ -21,8 +21,8 @@
 | 目标（`--target`） | 架构/ABI | 对象格式 | 入口/系统接口 | 当前状态 | 1.0 层级 |
 |---|---|---|---|---|---|
 | `aarch64-linux`（别名 `arm64-linux`） | AArch64 / AAPCS64（H 内部 ABI 见 §4） | ELF64 静态 ET_EXEC（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **Tier 1 完成**（618 tests/403 golden/204 x64 等；含游戏无头/音频库与示例） | Tier 1 |
-| `x86_64-linux` | x86-64 / SysV | ELF64 静态（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **阶段三 e 完成**（全语言面：Map、IO/JSON、线程/Channel/TLS/test、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct/数组模式、迭代器协议、关联类型/泛型 trait 方法、同步原语、系统编程切片与钩子、Set、调用约定/`#[link_name]` 全部完成；294 x64 测试；语料 199/200 金标一致，仅 aapcs64 ABI 夹具为 x64 明确不支持；除 L1 项外无 `x64 backend:` 不支持项） | Tier 1（1.0 前完整 + 裸机真机） |
-| `x86_64-windows` | x86-64 / Win64 | PE32+ EXE（控制台子系统） | PE 入口 `h_entry` → `h_main`；kernel32/shell32/ws2_32 导入 | **W0+W1+W2+W3 完成**（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据、栈 8 MiB；W1 args/stdin/env/文件/时间/exec；W2 线程/TLS/Channel/JoinHandle/test 模式；W3 Winsock2 TCP/DNS/IPv6；真实 Windows 536 项 + x64 160/160 可运行夹具；W4–W5 待做） | **Tier 1（1.0 必须）** |
+| `x86_64-linux` | x86-64 / SysV | ELF64 静态（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **阶段三 e 完成**（全语言面：Map、IO/JSON、线程/Channel/TLS/test、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct/数组模式、迭代器协议、关联类型/泛型 trait 方法、同步原语、系统编程切片与钩子、Set、调用约定/`#[link_name]` 全部完成；302 x64 测试；语料 199/200 金标一致，仅 aapcs64 ABI 夹具为 x64 明确不支持；除 L1 项外无 `x64 backend:` 不支持项） | Tier 1（1.0 前完整 + 裸机真机） |
+| `x86_64-windows` | x86-64 / Win64 | PE32+ EXE（控制台子系统） | PE 入口 `h_entry` → `h_main`；kernel32/shell32/ws2_32 导入 | **W0+W1+W2+W3+W4 完成**（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据、栈 8 MiB；W1 args/stdin/env/文件/时间/exec；W2 线程/TLS/Channel/JoinHandle/test 模式；W3 Winsock2 TCP/DNS/IPv6；W4 `extern "C"` FFI（KERNEL32 LoadLibraryW/GetProcAddress、Win64 ABI、`--link` DLL 映射）；真实 Windows 731 项 + x64 166/166 可运行夹具；W5 待做） | **Tier 1（1.0 必须）** |
 | `aarch64-windows` | AArch64 / ARM64 Windows ABI | PE32+ | 同上 | 未规划 | Tier 2（1.x） |
 | `wasm32-unknown` | WASM | `.wasm` | 无 OS | 1.x | Tier 3 |
 | `aarch64-darwin` / `x86_64-darwin` | Mach-O | Mach-O | 1.x | Tier 3 |
@@ -97,7 +97,7 @@
 | 目标 | 运行时 | 系统接口 | 说明 |
 |---|---|---|---|
 | Linux ARM64 | `native_runtime` + `native_rt_{str,float,map,io,json,math,net,thread,ffi}`（AArch64 机器码） | Linux syscall（write/mmap/exit_group/clone/futex/clock_gettime/socket…） | 无 libc；bump allocator；线程/Channel；FFI 动态 ELF |
-| Linux x86-64 | `x64_runtime`（x86-64 机器码） | Linux syscall | 阶段三 e 已覆盖标量/聚合/枚举/Option/Result/match/守卫/or、数组/字符串/Map/闭包/泛型/trait/实例与静态方法/Json/IO/时间/进程/环境/线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct/数组模式、迭代器协议、关联类型/泛型 trait 方法、同步原语、系统编程切片与钩子、Set、调用约定/`#[link_name]`（294 项测试、语料 199/200，仅 aapcs64 ABI 夹具为 x64 明确不支持）；无剩余 `x64 backend:` 不支持项（L1 项除外） |
+| Linux x86-64 | `x64_runtime`（x86-64 机器码） | Linux syscall | 阶段三 e 已覆盖标量/聚合/枚举/Option/Result/match/守卫/or、数组/字符串/Map/闭包/泛型/trait/实例与静态方法/Json/IO/时间/进程/环境/线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct/数组模式、迭代器协议、关联类型/泛型 trait 方法、同步原语、系统编程切片与钩子、Set、调用约定/`#[link_name]`（302 项测试、语料 199/200，仅 aapcs64 ABI 夹具为 x64 明确不支持）；无剩余 `x64 backend:` 不支持项（L1 项除外） |
 | Windows x86-64 | 新 `x64_win_runtime`（或复用生成器 + 目标运行时模块） | kernel32/ntdll/ws2_32/shell32 导入 | PE64 导入表；无 MSVC CRT/libc；bump allocator 用 `VirtualAlloc`；线程/同步/文件/时间/Winsock |
 | freestanding（可选，L1） | 无运行时（panic handler/自定义分配器由使用者提供） | 无（平台钩子由使用者提供） | 仅语言/编译器能力；不包含 OS/内核/UEFI 项目 |
 
@@ -290,7 +290,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 > - **真实 x86-64 验证（2026-12-20，最新 main fe2fcd1）**：通过 `win` 主机上的 WSL2（`docker-desktop` 发行版，Linux x86-64 内核）运行 `tests/x64` 套件（排除动态 glibc FFI 夹具与 mock DNS 夹具）**200 passed, 0 failed**；`--suite corpus`（run+probes，排除 `ffi_demo`）**166 passed, 0 failed, 12 skipped**（跳过为 x64 明确不支持的 7 数组模式/Set + 5 系统钩子夹具；`ffi_demo` 需动态 glibc，`docker-desktop` 无 loader/libc）。WSL 无 `/lib64/ld-linux-x86-64.so.2`，动态 FFI 夹具仅能在真实 x86-64 Linux 主机（有 glibc）或本机 qemu+sysroot 验证；裸机 x86-64 主机仍不可用；
 > - **真实 Windows 验证**：`tests/tools/pe64_run_smoke.cpp` 生成的 PE64（导入 KERNEL32 `GetStdHandle`/`WriteFile`/`ExitProcess`）在 `win` 上实测 stdout=`Hello from PE64 on Windows!`、退出码 7——PE64 写入器的导入表/IAT/`FF 25` stub/Win64 入口在真实 Windows 加载器下工作。
 > **Windows 杀毒/主动防御（360）注意**：360 Safe 对从 `%TEMP%` 经 PowerShell 启动的全新未签名 exe 会弹 HIPS/主动防御提示（`360tray.exe.ESG` 记录 `360hips` 事件；快速扫描日志里这些文件位于白名单、`发现安全威胁: 0`）。不要关闭或绕过安全软件；`remote_run.py` 的 Windows 默认远端目录已改为**非 Temp** 的 `%USERPROFILE%/hydrogen-remote`（`--remote-dir`/`HYDROGEN_REMOTE_DIR` 可覆盖），可把该目录一次性加入 360 信任区/白名单；PE 元数据加固（校验和、版本资源/清单）在计划中。**2026-12-19 更新**：用户已把 `F:\H` 设为信任区，真实 Windows 测试使用 `--remote-dir F:/H/hydrogen-remote`（或 `HYDROGEN_REMOTE_DIR=F:/H/hydrogen-remote`）；在该目录下重跑 `tests/windows/` 全部夹具通过且 360 ESG 日志无新 HIPS 事件。
-> H 的 Windows 后端 W0+W1+W2+W3 已接入并在真实 Windows 上验证：`tests/windows` 536 项、`tests/x64` 可运行夹具 160/160 通过；运行目录为用户信任区 `F:/H/hydrogen-remote`（`--remote-dir`）。`--transport-test --exe ... --expect-exit/--expect-out` 可复验任意 PE；W4–W5 待做。
+> H 的 Windows 后端 W0+W1+W2+W3+W4 已接入并在真实 Windows 上验证：`tests/windows` 731 项、`tests/x64` 可运行夹具 166/166 通过；运行目录为用户信任区 `F:/H/hydrogen-remote`（`--remote-dir`）。`--transport-test --exe ... --expect-exit/--expect-out` 可复验任意 PE；W5 待做。
 
 
 | 阶段 | 内容 | 验收 |
@@ -346,7 +346,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 | 环境 | 能力 | 套件 | 触发 |
 |---|---|---|---|
 | Linux ARM64 开发机（真实硬件） | 完整语言/运行时/工具链/性能 | `make test`（340）、`native_diff`（215）、stability、ASan/UBSan、fuzz、bench | 每次提交/本地 |
-| Linux x86-64（qemu，本地） | x64 后端语义 | `tests/x64/run_x64_tests.py`（294）、跨目标审计、数学差分、large-frame | 每次提交/本地 |
+| Linux x86-64（qemu，本地） | x64 后端语义 | `tests/x64/run_x64_tests.py`（302）、跨目标审计、数学差分、large-frame | 每次提交/本地 |
 | Linux x86-64（真实主机或 WSL2 真实 x86-64 内核） | x64 真机 ABI/运行时 | `remote_run.py --platform linux/wsl --suite x64`（2026-12-19 早期：WSL 上 x64 107/107、corpus 103/103 支持项通过；当前 main 待复验）、跨目标审计、性能 | 发布前/定时 |
 | Windows x86-64（真实主机，SSH） | Win64 ABI/PE64/kernel32/Winsock/线程/FFI | R1–R4 远程套件、PE 结构、平台差异覆盖 | 发布前/定时/CI |
 | 无头图形/游戏（本地与远程 SSH，三平台） | 2D 画布/输入/PNG/BMP/WAV/像素 golden | `tests/games`（无头帧/像素哈希/资源边界）、远程套件 | 每次提交（本地）/发布前（远程） |
@@ -361,7 +361,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 |---|---|
 | **C0（0.6）** | Windows x86-64 W0–W2 + R0–R2：hello/args/io/file/time/panic/exit/线程/test 模式在真机通过；PE64 结构自测；`remote_run.py` 可用；Linux/ARM64 不回归 |
 | **C1（0.7）** | 系统编程语言能力基础（unsafe/裸指针/volatile/布局/原子/内联汇编/naked/调用约定/可选 freestanding 编译目标；**不含 OS/内核/UEFI 项目**）；`remote_run.py` 支持 Linux x86-64 真机；文档 |
-| **C2（0.8–0.9）** | Windows W4–W5（FFI DLL/图形音频）与无头游戏测试远程通过；X11/ALSA 与 User32/GDI32/WinMM 真实窗口/音频在交互桌面手动验证并记录；三平台真机矩阵；CI 可选远程任务；性能对比 |
+| **C2（0.8–0.9）** | Windows W5（图形音频）与无头游戏测试远程通过；X11/ALSA 与 User32/GDI32/WinMM 真实窗口/音频在交互桌面手动验证并记录；三平台真机矩阵；CI 可选远程任务；性能对比 |
 | **C3（1.0）** | [1.0_PLAN.md](1.0_PLAN.md) §8 退出标准全部满足（含 §11 应用/游戏 profile）；Tier 分级与限制公开；未实机验证项为零（Tier 1） |
 
 ## 10. 风险与开放问题

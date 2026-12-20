@@ -60,13 +60,13 @@
 - **x86-64 Linux**：全语言面完成（数组模式、`Set<T>`、系统钩子 `#[panic_handler]`/`#[global_allocator]`/`raw_alloc`、同步原语、`Iterator<T>`、关联类型/泛型 trait 方法、`Box<T>`/`dyn Trait`、Int 范围/结构体/数组模式、`unsafe`/指针/`volatile`/`repr`/原子与 `Ordering`、FFI/动态 ELF、调用约定 ABI 别名 + `#[link_name]`）；`docs/X64_BACKEND.md` §14–§24。纯 H L1 标准库模块 `stdlib/{regex,datetime,log,httpc}.hy` 已提供（`docs/STDLIB.md`）。
   - FFI ABI：SysV AMD64，支持 >6 整数/>8 Float 栈参数（优于 ARM64 的 >8 拒绝）。
 - **x86-64 Windows（PE64）**：
-  - W0+W1+W2 已实现并在真实 Windows 验证（PE64 生成/元数据/栈 8 MiB、args/stdin/env/文件/时间/exec、线程/TLS/Channel/JoinHandle/worker panic 捕获/test 模式）；W3–W5（Winsock 网络/FFI DLL/图形音频）按 `docs/WINDOWS_BACKEND.md` 推进。
+  - W0+W1+W2+W3+W4 已实现并在真实 Windows 验证（PE64 生成/元数据/栈 8 MiB、args/stdin/env/文件/时间/exec、线程/TLS/Channel/JoinHandle/worker panic 捕获/test 模式、Winsock 网络、`extern "C"` FFI 动态加载 DLL；真实 Windows 731 项 + x64 166/166 可运行夹具）；W5（User32/GDI32/WinMM 图形音频）按 `docs/WINDOWS_BACKEND.md` 推进。
   - 未实现的 Windows 特性在编译期给出清晰 `... x86_64-windows target yet` 诊断，不生成半成品。
   - Windows 默认 PE 栈保留已提升到 **8 MiB**（避免 0.5 早期 1 MiB 栈在深递归时 `STATUS_STACK_OVERFLOW`）；如程序需要更深栈，需在系统层面/自定义入口调整（或避免超深递归）。
 - **FFI 动态 ELF（Linux x64/ARM64）**：
   - 仅主线程 FFI；不运行 `__libc_start_main`/atexit/stdio flush；不支持 C `float`/`long double`/`__int128`/结构体按值/回调/可变参数 `AL`；非 PIE；`.dynsym` 仅函数导入（0.4 以来边界，1.0 未变）。
   - `--link` 的 DSO 需目标机可加载；WSL `docker-desktop` 等无 glibc 的最小环境无法运行动态 FFI 夹具（静态 H 程序可运行）。
-- **数组模式 / `Set<T>` / 系统编程切片与钩子** 已在 ARM64 与 x86-64 Linux 完成；Windows 目标当前仍以清晰诊断拒绝（W3–W5 后另行接入）。
+- **数组模式 / `Set<T>` / 系统编程切片与钩子** 已在 ARM64 与 x86-64 Linux 完成；Windows 目标当前仍以清晰诊断拒绝。
 
 ## 6. 工具链
 

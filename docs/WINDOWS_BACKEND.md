@@ -544,3 +544,10 @@ W0/W1 的 24 个 KERNEL32 + SHELL32 `CommandLineToArgvW` 保持不变，合计 K
 - `docs/SPEC.md`：无需修改（FFI 语法/ABI 语义沿用既有规范；Windows 平台差异见本文 §13.5）。
 - `docs/X64_BACKEND.md`：Windows 状态引用更新为 W0+W1+W2+W4（W3 合并后按实际），交叉引用本文 §13；若其中仍有 "x86_64-windows FFI 不支持" 等过时描述一并更新。
 - `docs/WINDOWS_BACKEND.md`：与 W3 Winsock（§12/§13 编号冲突时由 lead 重编号）合并；§4/§5 中"其余 75 个夹具依赖同步/原子/裸指针/TCP"在 W3 合并后按实际数量调整。
+
+### 13.7 合并到 main 后的复验（2026-12-20，含 W3）
+
+- W4 与 W3 合并后的 main（`9acd602`）：本地 `tests/windows/run_windows_tests.py` **729 passed, 0 failed**（W3 的 7 个 TCP 夹具 + W4 的 19 个 FFI 夹具 + 25 个 W0–W2 夹具 = 51 个夹具）；`tests/x64/run_x64_tests.py`（netns）**302 passed, 0 failed**（W3 后 294 + W4 的 9 个 FFI 构建/拒绝检查 + 3 个 ABI 拒绝检查 − 1 个已过时的 FFI 拒绝检查 = 302；`ffi/windows-target-unsupported` 已移除，因为 Windows FFI 已实现；W4 分支上另有 1 个 `windows-target-unsupported` 移除）。
+- 真实 Windows（`win`，`F:/H/hydrogen-remote`，`--host win`）：`run_windows_tests.py` **731 passed, 0 failed**（本地 729 + 42 个 golden 夹具 + 196 KiB 大输出）；`remote_run.py --suite x64 --exclude '^x64/(array_patterns_|set_|sync_|systems_|tcp_dns_)'` **166 passed, 0 failed, 0 skipped**（W2 152 + W3 8 = 160，再加 W4 的 6 个可运行 FFI 夹具：`extern`、`ffi_abi_override`、`ffi_float`、`ffi_libc`、`ffi_link_name`、`ffi_string`）。
+- 合并后的导入表：非 FFI → KERNEL32 33 + SHELL32 1 + WS2_32 12 = 46（3 DLL）；FFI → KERNEL32 37 + SHELL32 1 + WS2_32 12 = 50（3 DLL）。
+- `run_tests` 618/0、golden 403/403、x64 corpus 200=199/1、stability 44、games 38、`make test-dwarf` 272、`make test-pe64` 3802、fmt clean。sanitizer 待最终门禁统一运行。
