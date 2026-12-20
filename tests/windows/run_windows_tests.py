@@ -13,8 +13,9 @@ Local checks (no Windows needed):
   * CLI surface: --target aliases and default `<name>.exe` output, the
     `x86_64-linux` ELF target still produces an ELF, `run`/`test` diagnostics
     for Windows targets, W1 builtins building for Windows (args/env/stdin/
-    files/time/clock/exec), W2/W3/FFI rejections staying clear, unknown-target
-    help;
+    files/time/clock/exec), W2 threads/Channel/JoinHandle/test-mode builds
+    (`hydrogen build --test-mode`), sync/W3/FFI rejections staying clear,
+    unknown-target help;
   * compiles and runs tests/tools/x64_pe_test.cpp (buildPe64 unit test:
     fixups, stubs, DIR64 relocation path, RIP-relative movAbs, error paths).
 
@@ -55,11 +56,17 @@ TARGET = "x86_64-windows"
 FIXTURES = [
     "hello", "panic", "assert", "exit_code", "eprintln", "utf8", "empty", "pure", "large",
     "json", "args", "env", "stdin", "files", "time", "clock", "exec",
+    "threads", "channel", "bounded_blocking", "worker_panic", "channel_closed_panic",
+    "testmode_pass", "testmode_mixed", "testmode_empty",
 ]
 GOLDEN_FIXTURES = [
     "hello", "panic", "assert", "exit_code", "eprintln", "utf8", "empty", "pure",
     "json", "args", "env", "stdin", "files", "time", "clock", "exec",
+    "threads", "channel", "bounded_blocking", "worker_panic", "channel_closed_panic",
+    "testmode_pass", "testmode_mixed", "testmode_empty",
 ]
+# Built with `hydrogen build --test-mode` (the test-block runner is the program).
+TESTMODE_FIXTURES = ["testmode_pass", "testmode_mixed", "testmode_empty"]
 LARGE_BODY = b"0123456789abcdef" * 12288  # matches tests/windows/large.hy
 
 KERNEL32_IMPORTS = [
@@ -71,6 +78,9 @@ KERNEL32_IMPORTS = [
     "QueryPerformanceFrequency", "Sleep", "CreateProcessW",
     "CreatePipe", "SetHandleInformation", "DuplicateHandle",
     "GetCurrentProcess", "WaitForSingleObject", "GetExitCodeProcess",
+    "CreateThread", "ExitThread", "TlsAlloc", "TlsSetValue", "TlsGetValue",
+    "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+    "WakeAllConditionVariable", "SleepConditionVariableSRW",
 ]
 SHELL32_IMPORTS = ["CommandLineToArgvW"]
 ALL_IMPORTS = KERNEL32_IMPORTS + SHELL32_IMPORTS
@@ -398,10 +408,11 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
 # Local checks
 # ---------------------------------------------------------------------------
 
-def build_windows(tmp: pathlib.Path, name: str) -> tuple[Optional[pathlib.Path], str]:
+def build_windows(tmp: pathlib.Path, name: str,
+                  extra: tuple[str, ...] = ()) -> tuple[Optional[pathlib.Path], str]:
     hy = HERE / f"{name}.hy"
     out = tmp / f"{name}.exe"
-    p = run([str(HYDROGEN), "build", str(hy), f"--target={TARGET}", "-o", str(out)])
+    p = run([str(HYDROGEN), "build", str(hy), f"--target={TARGET}", "-o", str(out), *extra])
     if p.returncode != 0 or not out.exists():
         return None, (p.stderr or p.stdout or f"build exit {p.returncode}").strip()
     return out, ""
@@ -413,13 +424,28 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
         return {}
     built: dict[str, pathlib.Path] = {}
     for name in fixtures:
-        exe, err = build_windows(tmp, name)
+        extra = ("--test-mode",) if name in TESTMODE_FIXTURES else ()
+        exe, err = build_windows(tmp, name, extra)
         if exe is None:
             res.check(f"build/{name}", False, err)
             continue
         built[name] = exe
         res.check(f"build/{name}", True)
         check_pe(res, name, exe.read_bytes())
+        if name in TESTMODE_FIXTURES:
+            # The test-mode runner strings live in .data (emitted by
+            # emitTestMain): " passed, " / " failed\n" for files with tests,
+            # "no tests found\n" for an empty test file.
+            pe = Pe(exe.read_bytes())
+            dsec = pe.section(".data")
+            raw = exe.read_bytes()[dsec["raw_offset"]:dsec["raw_offset"] + dsec["raw_size"]]
+            if name == "testmode_empty":
+                ok = b"no tests found\n" in raw
+                detail = "missing 'no tests found' runner string"
+            else:
+                ok = b" passed, " in raw and b" failed\n" in raw
+                detail = "missing test-runner summary strings"
+            res.check(f"pe/{name}: testmode-strings", ok, detail)
 
     # ---- CLI/plumbing checks -------------------------------------------
     if "hello" in fixtures:
@@ -459,7 +485,9 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         p = run([str(HYDROGEN), "test", "hello.hy", f"--target={TARGET}"], cwd=cli)
         res.check("cli/test-diagnostic",
-                  p.returncode != 0 and "test mode not yet supported for the x86_64-windows target" in p.stderr,
+                  p.returncode != 0
+                  and "cannot run an x86_64-windows PE executable on this host" in p.stderr
+                  and "--test-mode" in p.stderr,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         # W1 builtins (args/env/read_line/read_file/write_file/now_ms/
         # monotonic_ms/sleep_ms/clock/exec) build into a PE image.
@@ -495,24 +523,48 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   p.returncode == 0 and linux_args.exists()
                   and linux_args.read_bytes()[:4] == b"\x7fELF",
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
-        # W2/W3 work keeps its clear upfront diagnostics (no binary written).
+        # W2 threads/Channel/JoinHandle build into PE images (test-mode builds
+        # are covered by the testmode_* fixtures above).
         spawn_hy = cli / "uses_spawn.hy"
         spawn_hy.write_text('fn main() {\n    let h = spawn(|| { })\n    h.join()\n}\n',
                             encoding="utf-8")
         spawn_exe = cli / "uses_spawn.exe"
         p = run([str(HYDROGEN), "build", str(spawn_hy), f"--target={TARGET}", "-o", str(spawn_exe)])
-        res.check("cli/spawn-rejected",
-                  p.returncode != 0 and not spawn_exe.exists()
-                  and "type 'JoinHandle' is not supported by the x86_64-windows target yet" in p.stderr,
+        res.check("cli/w2-spawn-builds",
+                  p.returncode == 0 and spawn_exe.exists()
+                  and spawn_exe.read_bytes()[:2] == b"MZ",
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         chan_hy = cli / "uses_channel.hy"
-        chan_hy.write_text('fn main() {\n    let ch: Channel<Int> = channel()\n    println("{}", ch.len())\n}\n',
+        chan_hy.write_text('fn main() {\n    let ch: Channel<Int> = channel()\n'
+                           '    ch.send(1)\n    println("{} {}", ch.len(), ch.try_recv())\n}\n',
                            encoding="utf-8")
         chan_exe = cli / "uses_channel.exe"
         p = run([str(HYDROGEN), "build", str(chan_hy), f"--target={TARGET}", "-o", str(chan_exe)])
-        res.check("cli/channel-rejected",
-                  p.returncode != 0 and not chan_exe.exists()
-                  and "Channel<Int>" in p.stderr
+        res.check("cli/w2-channel-builds",
+                  p.returncode == 0 and chan_exe.exists()
+                  and chan_exe.read_bytes()[:2] == b"MZ",
+                  f"rc={p.returncode} stderr={p.stderr.strip()}")
+        # `hydrogen build --test-mode` emits the test-block runner PE.
+        tm_exe = cli / "tm.exe"
+        p = run([str(HYDROGEN), "build", str(HERE / "testmode_pass.hy"), "--test-mode",
+                 f"--target={TARGET}", "-o", str(tm_exe)])
+        tm_ok = p.returncode == 0 and tm_exe.exists() and tm_exe.read_bytes()[:2] == b"MZ"
+        if tm_ok:
+            pe = Pe(tm_exe.read_bytes())
+            dsec = pe.section(".data")
+            raw = tm_exe.read_bytes()[dsec["raw_offset"]:dsec["raw_offset"] + dsec["raw_size"]]
+            tm_ok = b" passed, " in raw and b" failed\n" in raw
+        res.check("cli/test-mode-build", tm_ok,
+                  f"rc={p.returncode} stderr={p.stderr.strip()}")
+        # Sync primitives stay clearly rejected (W3+ / systems slice).
+        sync_hy = cli / "uses_sync.hy"
+        sync_hy.write_text('fn main() {\n    let m = Mutex::new(1)\n'
+                           '    let g = m.lock()\n    println("{}", g.get())\n}\n',
+                           encoding="utf-8")
+        sync_exe = cli / "uses_sync.exe"
+        p = run([str(HYDROGEN), "build", str(sync_hy), f"--target={TARGET}", "-o", str(sync_exe)])
+        res.check("cli/sync-rejected",
+                  p.returncode != 0 and not sync_exe.exists()
                   and "not supported by the x86_64-windows target yet" in p.stderr,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         tcp_hy = cli / "uses_tcp.hy"

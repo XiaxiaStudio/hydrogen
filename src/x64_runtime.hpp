@@ -165,8 +165,13 @@ struct X64RuntimeHooks {
 // and h_rt_str_parse_float_json(RDI=String) -> Option<Float> for the JSON
 // number parser; h_rt_str_parse_float keeps its std::stod/ERANGE semantics.
 //
-// Phase 3e thread/Channel/test-mode additions (Linux target only; the Windows
-// target has no thread support and emits none of these helpers):
+// Phase 3e thread/Channel/test-mode additions.  The same labels are emitted
+// for Linux (clone/mmap/futex syscalls) and for Windows W2
+// (emitX64WinThreadRuntime: CreateThread + ExitThread, a TlsAlloc/TlsSetValue/
+// TlsGetValue TLS slot holding the worker's ThreadState* (the main thread
+// never sets it, mirroring the Linux FS base == 0 check), SRW locks + a
+// CONDITION_VARIABLE per Channel, WaitForSingleObject on the worker HANDLE
+// for join):
 //   h_rt_thread_spawn(RDI=closure) -> RAX=ThreadState* handle
 //       mmap's a 1 MiB stack and clone()s a thread
 //       (CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|PARENT_SETTID|
@@ -174,6 +179,11 @@ struct X64RuntimeHooks {
 //       FS base, which h_rt_panic reads with arch_prctl(ARCH_GET_FS) to
 //       distinguish worker panics (captured in state->error, thread exits,
 //       join re-raises) from main-thread panics (stderr + exit_group(101)).
+//       Windows: CreateThread(NULL, 1 MiB reserved (commit on demand),
+//       h_win_thread_entry, state, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+//       the worker sets the TLS slot, runs the closure and exits with
+//       ExitThread(0); h_rt_panic reads TlsGetValue to tell workers (captured)
+//       from the main thread (stderr + ExitProcess(101)).
 //   h_rt_thread_join(RDI=handle) -> RAX=0
 //   h_rt_thread_join_capture(RDI=handle) -> RAX=panic message or 0
 //       Both futex-wait on the done word; the error field is claimed with an
@@ -184,10 +194,17 @@ struct X64RuntimeHooks {
 //   h_rt_channel_recv(RDI=ch) -> RAX=value
 //   h_rt_channel_try_recv(RDI=ch) -> RAX=Option block [tag(0=Some), payload]
 //   h_rt_channel_close / _is_closed / _is_empty / _len (RDI=ch)
-//       Same 56-byte Channel layout, FIFO linked-list queue, seq futex word and
-//       panic texts as the AArch64 runtime (src/native_rt_thread.cpp).  Channel
+//       Same 56-byte Channel layout, FIFO linked-list queue and panic texts as
+//       the AArch64 runtime (src/native_rt_thread.cpp).  Linux: the channel
 //       and allocator spinlocks use an atomic `xchg` (Asm::xchg) acquire and a
-//       TSO release store; blocking waits use FUTEX_WAIT_PRIVATE/WAKE_PRIVATE.
+//       TSO release store; blocking waits use FUTEX_WAIT_PRIVATE/WAKE_PRIVATE
+//       on the seq word.  Windows: the lock word is a zero-initialized SRW
+//       lock and the seq word is a zero-initialized CONDITION_VARIABLE;
+//       blocking send/recv use SleepConditionVariableSRW(INFINITE) and
+//       enqueue/dequeue/close use WakeAllConditionVariable.  h_rt__alloc_lock
+//       is the same zeroed SRW lock on Windows (h_rt_alloc is thread-safe on
+//       both targets).  ThreadState is 64 bytes on both (Windows stores the
+//       thread HANDLE at offset 48; the Linux tid field at 40 is unused).
 //   emitX64Start clears the FS base (ARCH_SET_FS, 0) on the main thread so
 //       h_rt_panic's ARCH_GET_FS check sees 0 there and the ThreadState* on
 //       workers.
@@ -214,8 +231,10 @@ struct X64RuntimeHooks {
 // MultiByteToWideChar/WideCharToMultiByte).  Every other helper (panics,
 // strings, arrays, format, math, parse, Map, option/result, ...) is shared
 // unchanged because it only calls h_rt_alloc / h_rt_write / h_rt_exit.  The
-// thread and networking runtimes are Linux-only (the Windows target rejects
-// those builtins up front; W2/W3).
+// thread/Channel/JoinHandle runtime (including the test-mode worker panic
+// capture) is emitted for both Linux and Windows (W2); the networking
+// runtime is Linux-only (the Windows target rejects those builtins up front;
+// W3).
 void emitX64Runtime(x64::Asm& a, X64RuntimeData& data,
                     x64::X64Target target = x64::X64Target::Linux,
                     const X64RuntimeHooks& hooks = {});

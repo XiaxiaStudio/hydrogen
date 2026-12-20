@@ -30,6 +30,7 @@ namespace {
 struct BuildOptions {
     bool release = false;  // accepted for CLI compatibility; native output is always optimized
     bool debug = false;
+    bool testMode = false;  // --test-mode: build test blocks into the runner (no main needed)
     std::string output;
     int target = 0;  // 0=auto/host, 1=aarch64-linux, 2=x86_64-linux, 3=x86_64-windows (see Target below)
     std::vector<std::string> includes;
@@ -391,8 +392,8 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 void printUsage(std::ostream& os) {
     os << "Hydrogen (H) 0.5.0-dev — a lightweight compiled language (pre-development)\n\n"
        << "Usage:\n"
-       << "  hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [-- program-args...]\n"
-       << "  hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib]\n"
+       << "  hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n"
+       << "  hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n"
        << "  hydrogen check [file.hy]\n"
        << "  hydrogen test [file.hy|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n"
        << "  hydrogen new <name>\n"
@@ -418,12 +419,14 @@ void printUsage(std::ostream& os) {
        << "an x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\n"
        << "qemu-x86_64-static binary (otherwise run reports an error). check/fmt are\n"
        << "target-independent and always use the syntax/sema front end.\n\n"
-       << "x86_64-windows output is a PE32+ console executable importing only KERNEL32\n"
-       << "(ExitProcess/WriteFile/GetStdHandle/VirtualAlloc); W0 covers print/println/\n"
-       << "eprintln, panic/assert/exit and the pure-language runtime (strings, arrays,\n"
-       << "format, math, parse, Map). args()/stdin/files/env/time/threads/net/FFI/test\n"
-       << "mode are not supported yet; `run` cannot run a PE on this host (build it and\n"
-       << "run it on Windows, e.g. with tests/tools/remote_run.py).\n\n"
+       << "x86_64-windows output is a PE32+ console executable importing KERNEL32 and\n"
+       << "SHELL32; print/println/eprintln, panic/assert/exit, strings/arrays/format/\n"
+       << "math/parse/Map/Json and args()/stdin/files/env/time/exec/threads/TLS/\n"
+       << "Channel/JoinHandle work, and --test-mode builds the test-block runner\n"
+       << "(worker per test; FAILED lines on stderr, summary on stdout). sync\n"
+       << "primitives, atomics, raw pointers, net and FFI are not supported yet; `run`\n"
+       << "cannot run a PE on this host (build it and run it on Windows, e.g. with\n"
+       << "tests/tools/remote_run.py).\n\n"
        << "FFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n"
        << "--link <lib> maps to DT_NEEDED (m/stdc++/c/... or a .so name/path; located DSOs\n"
        << "are validated and get DT_RUNPATH), --ffi-abi name=kind overrides the C return ABI\n"
@@ -433,6 +436,7 @@ void printUsage(std::ostream& os) {
 bool parseBuildFlag(const std::string& arg, BuildOptions& opts) {
     if (arg == "--release") { opts.release = true; return true; }
     if (arg == "-g" || arg == "--debug") { opts.debug = true; return true; }
+    if (arg == "--test-mode") { opts.testMode = true; return true; }
     if (arg == "--emit-cpp") {
         throw std::runtime_error("--emit-cpp is no longer supported: the C++ backend has been removed");
     }
@@ -552,7 +556,7 @@ int cmdBuild(const std::vector<std::string>& args) {
             opts.output = fs::path(input).stem().string() + defaultExt;
         }
     }
-    BuildResult br = buildFile(input, opts, false, "build");
+    BuildResult br = buildFile(input, opts, opts.testMode, "build");
     if (br.status != 0) return br.status;
     std::cout << "built " << br.binary.string() << "\n";
     return 0;
@@ -605,7 +609,7 @@ int cmdRun(const std::vector<std::string>& args) {
             return 1;
         }
     }
-    BuildResult br = buildFile(input, opts, false, "run");
+    BuildResult br = buildFile(input, opts, opts.testMode, "run");
     if (br.status != 0) return br.status;
     return runProcess(br.binary, progArgs, true, target);
 }
@@ -663,7 +667,11 @@ int cmdTest(const std::vector<std::string>& args) {
     }
     TargetValue target = resolveTarget(opts.target);
     if (target == kTargetX86_64Windows) {
-        std::cerr << "x64 backend: test mode not yet supported for the x86_64-windows target\n";
+        std::cerr << "hydrogen: cannot run an x86_64-windows PE executable on this host: build "
+                     "the test runner with 'hydrogen build --test-mode --target=x86_64-windows "
+                     "-o tests.exe' and run it on Windows (for example via "
+                     "tests/tools/remote_run.py --host <win> --platform windows "
+                     "--target x86_64-windows --fixture FILE)\n";
         return 1;
     }
     std::optional<Project> project = findProjectFromCwd();

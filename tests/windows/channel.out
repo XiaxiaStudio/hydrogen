@@ -1,0 +1,9 @@
+empty=true closed=false
+fifo=Some(1) Some(2) none=None
+closed=true empty=true after=None
+try=true true false len=2
+recv=10 len=1
+f=1.5 2.25
+p=7 hi
+bt=true false
+bv=true
