@@ -30,28 +30,28 @@
 
 - [x] 从干净工作区构建：`make clean && make -j4`（无警告）；记录编译器/环境版本（0 warnings；g++ 14.2 aarch64 主机）
 - [x] 运行全量本地与远程门禁并保存 `tests/release_check_report.md` 到发布说明附件（报告文件不入库）（本地 `tests/release_check_report.md` 已生成；文件不入库）
-- [ ] 验证源码包可构建：`git archive`/GitHub tarball 在临时目录解压后 `make -j4` + 最小 smoke
+- [x] 验证源码包可构建：`git archive`/GitHub tarball 在临时目录解压后 `make -j4` + 最小 smoke（2026-12-20 发布后：GitHub release 源包 `hydrogen-1.0.0.tar.gz`（2,042,228 字节）解压 → `make -j4` 成功；`hydrogen version` = 1.0.0；ARM64 hello 运行、x86-64 交叉 + qemu 运行、Windows hello.exe 真实主机 `remote_run --transport-test` 全部通过）
 - [x] 运行示例：ARM64/x64 Linux 示例、Windows 示例（远程验证）、游戏示例无头渲染（tests/run、tests/x64、tests/windows、tests/games 覆盖；`examples/hello.hy` 在发布包冒烟中验证）
 - [x] 版本输出：`./build/hydrogen version` = 目标版本；`hydrogen --help` 正确（`Hydrogen (H) 1.0.0`）
 
 ## 3. 打标签与发布
 
 - [x] 创建发布提交（版本号 + 文档），提交并推送 main
-- [ ] `git tag -a vX.Y.Z -m "Hydrogen X.Y.Z"` 并推送 tag
+- [x] `git tag -a vX.Y.Z -m "Hydrogen X.Y.Z"` 并推送 tag（`v1.0.0` → 1998e03ecb893316c9d9cebc3b2d14cea6e9e29c，已推送 origin）
 - [x] 生成发布说明（从 CHANGELOG 摘要 + 验证结果 + 已知限制 + 下载/安装说明）（`docs/RELEASE_NOTES_1.0.0.md`）
-- [ ] `gh release create vX.Y.Z`：1.0.0 为正式 release（**不加 `--prerelease`**）；0.x 保持 `--prerelease`
-- [ ] 上传/核对产物（源码包由 GitHub 生成；如需二进制包，附 SHA-256）
-- [ ] 验证发布页面：标题、tag、说明、链接（README/SPEC/CHANGELOG/CROSS_PLATFORM）、已知限制
+- [x] `gh release create vX.Y.Z`：1.0.0 为正式 release（**不加 `--prerelease`**）；0.x 保持 `--prerelease`（已创建：<https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.0.0>；`isPrerelease=false`、`isDraft=false`）
+- [x] 上传/核对产物（源码包由 GitHub 生成；如需二进制包，附 SHA-256）（仅 GitHub 自动源包 `hydrogen-1.0.0.tar.gz`；未附二进制包）
+- [x] 验证发布页面：标题、tag、说明、链接（README/SPEC/CHANGELOG/CROSS_PLATFORM）、已知限制（tag/标题/正文/链接/已知限制已核对；`gh release view` 元数据 2026-12-20）
 
 ## 4. 发布后验证
 
-- [ ] 从 release 源码包重新构建并跑最小 smoke（ARM64 + x64 交叉 + Windows 远程 hello）
-- [ ] 核对 tag 指向的提交与发布说明中的 SHA/计数一致
-- [ ] 更新 Timeline/Goal 状态；只有 1.0 退出标准全部满足且发布完成后才标记 1.0 目标完成并暂停自动继续任务
-- [ ] 记录遗留 L1/1.x 项与后续版本计划
+- [x] 从 release 源码包重新构建并跑最小 smoke（ARM64 + x64 交叉 + Windows 远程 hello）（ARM64 hello + x86-64 交叉/qemu + Windows 远程 hello 冒烟通过，见上）
+- [x] 核对 tag 指向的提交与发布说明中的 SHA/计数一致（tag → 1998e03；release notes 数字与 release_check 输出一致）
+- [x] 更新 Timeline/Goal 状态；只有 1.0 退出标准全部满足且发布完成后才标记 1.0 目标完成并暂停自动继续任务（发布后更新：Timeline 全部完成、Goal 标记完成、定时任务暂停）
+- [x] 记录遗留 L1/1.x 项与后续版本计划（RELEASE_NOTES §4 + ROADMAP/1.0_PLAN；自举决策门、x64/Windows DWARF、内联汇编/naked、Map 哈希、FFI 回调等）
 
 ## 5. 0.x 预发布补充（在 1.0 之前每次 0.x release）
 
-- [ ] 保持 `0.x` 版本号与 `--prerelease`
-- [ ] 不宣称“1.0 已发布/完成”；在发布说明中给出 1.0 剩余范围链接
-- [ ] 与上一 0.x 的变更/测试计数/验证结果对比
+- [x] 保持 `0.x` 版本号与 `--prerelease`（0.x 预发布阶段已结束；保留作历史记录）
+- [x] 不宣称“1.0 已发布/完成”；在发布说明中给出 1.0 剩余范围链接（0.x 预发布阶段已结束；保留作历史记录）
+- [x] 与上一 0.x 的变更/测试计数/验证结果对比（0.x 预发布阶段已结束；保留作历史记录）

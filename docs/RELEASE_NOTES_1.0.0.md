@@ -1,7 +1,7 @@
 # Hydrogen (H) 1.0.0 发布说明
 
 发布/标签：`v1.0.0`（正式 release，非 pre-release）
-发布日期：2026-12-20
+发布日期：2026-12-20；发布提交 `1998e03ecb893316c9d9cebc3b2d14cea6e9e29c`（tag `v1.0.0`）
 仓库：<https://github.com/XiaxiaStudio/hydrogen>
 
 > Hydrogen 是一门**静态类型、编译型、无 GC、值语义**的轻量级编程语言，编译器用 C++20 从零实现，后端完全自研（不依赖 LLVM/汇编器/链接器/libc，生成自包含的原生机器码）。1.0.0 是首个正式版本；0.1.0–0.5.0-dev 均为 0.x 预发布阶段，迁移说明见 [MIGRATION_0.x_to_1.0.md](MIGRATION_0.x_to_1.0.md)，完整变更见 [CHANGELOG.md](CHANGELOG.md)。
@@ -94,6 +94,8 @@
 | sort | 106.04 | 183.06 | 246.76 | 341.79 |
 
 H 在 4 项官方基准中快于 Go 与 Java；与 `-O3` C++ 各有胜负（loop_sum/sort 更快，fib/sieve 稍慢）。不承诺对所有程序更快；性能基线随每次发布复测。
+
+**发布后验证（2026-12-20）**：GitHub Release 页面已创建（非 pre-release）；从 release 源包 `hydrogen-1.0.0.tar.gz` 解压后 `make -j4` 构建成功（`hydrogen version` = `Hydrogen (H) 1.0.0`）；`examples/hello.hy` 在 ARM64 本机运行、x86-64 交叉构建 + qemu 运行、以及 Windows x86_64 交叉构建后在真实 Windows 主机通过 `remote_run.py --transport-test` 运行，输出均为 `Hello, Hydrogen!`（退出码 0）。
 
 ## 4. 已知限制与 1.x/L1 未完成项（明确列出）
 
