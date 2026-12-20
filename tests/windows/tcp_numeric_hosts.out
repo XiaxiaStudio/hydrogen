@@ -1,0 +1,7 @@
+999.1.1.1: err connect: cannot resolve host 999.1.1.1
+1.2.3: err connect: cannot resolve host 1.2.3
+1.2.3.4.5: err connect: cannot resolve host 1.2.3.4.5
+1.2.3.999: err connect: cannot resolve host 1.2.3.999
+1..2: err connect: cannot resolve host 1..2
+1234: err connect: cannot resolve host 1234
+999.: err connect: cannot resolve host 999.

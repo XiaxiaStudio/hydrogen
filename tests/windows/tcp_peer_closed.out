@@ -1,0 +1,8 @@
+close s: ok
+write1: ok
+read1: err read: Software caused connection abort
+write2: err write: Broken pipe
+write3: err write: Broken pipe
+read2: err read: Software caused connection abort
+close c: ok
+close l: ok

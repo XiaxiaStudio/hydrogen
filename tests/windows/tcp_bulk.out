@@ -1,0 +1,7 @@
+write ok
+close c ok
+len=32768
+eq=true
+eof len=0
+close s ok
+close l ok

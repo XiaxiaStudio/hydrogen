@@ -1,0 +1,30 @@
+listen: ok
+connect localhost: ok
+accept localhost: ok
+write: ok
+read: ok [hi]
+close client: ok
+close server: ok
+connect LOCALHOST: ok
+accept LOCALHOST: ok
+write: ok
+read: ok [hi]
+close client: ok
+close server: ok
+connect localhost dot: ok
+accept localhost dot: ok
+write: ok
+read: ok [hi]
+close client: ok
+close server: ok
+connect 127.0.0.1: ok
+accept 127.0.0.1: ok
+write: ok
+read: ok [hi]
+close client: ok
+close server: ok
+close listener: ok
+refused localhost: err connect: Connection refused
+refused LOCALHOST: err connect: Connection refused
+refused localhost dot: err connect: Connection refused
+refused 127.0.0.1: err connect: Connection refused

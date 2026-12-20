@@ -1,6 +1,6 @@
 # x86-64 Windows 后端实施设计（PE64 / Win64）
 
-> 状态：**W0 + W1 + W2 已实现并在真实 Windows 上验证**（W0 2026-12-19，W1 2026-12-20，W2 2026-12-20）；W3–W5 待做。当前已有：独立 PE64 写入器 `src/pe64.*`、PE64 目标构建器 `x64::Asm::buildPe64()`（`src/x64_win.cpp`）、`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）、Win64 运行时的 `h_rt_write`/`h_rt_exit`/`h_rt_alloc`（W2 起由 `h_rt__alloc_lock` SRW 锁保护，可多线程并发）与入口 `h_entry`、W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec`（`emitX64WinIoRuntime`，KERNEL32 24 个 + SHELL32 1 个导入）、W2 的线程/TLS 线程身份/`JoinHandle`/`Channel<T>`/worker panic 捕获/test 模式（`emitX64WinThreadRuntime`；新增 KERNEL32 9 个导入 → 共 KERNEL32 33 个 + SHELL32 1 个）、`hydrogen build --test-mode` 生成 test-block 运行器 PE、`tests/windows/` 25 个夹具（24 golden + 196 KiB 大输出，含 5 个 W2 线程/Channel/panic 夹具与 3 个 `--test-mode` 夹具）与本地结构测试 `tests/windows/run_windows_tests.py`（本地 422 项 / 含真机 424 项；真机 24 golden 夹具 + 大输出全部通过）、SSH 远程夹具运行器 `tests/tools/remote_run.py`（Windows 文件捕获 + WSL 传输）。W1/W2 真机结果与限制见 §10/§11。目标机 `win`：Windows 11 专业工作站版、OpenSSH Server、PowerShell 5.1、WSL2（`docker-desktop` x86-64）。
+> 状态：**W0 + W1 + W2 + W3 已实现并在真实 Windows 上验证**（W0 2026-12-19，W1 2026-12-20，W2 2026-12-20，W3 2026-12-20）；W4–W5 待做。当前已有：独立 PE64 写入器 `src/pe64.*`、PE64 目标构建器 `x64::Asm::buildPe64()`（`src/x64_win.cpp`）、`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）、Win64 运行时的 `h_rt_write`/`h_rt_exit`/`h_rt_alloc`（W2 起由 `h_rt__alloc_lock` SRW 锁保护，可多线程并发）与入口 `h_entry`、W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec`（`emitX64WinIoRuntime`，KERNEL32 24 个 + SHELL32 1 个导入）、W2 的线程/TLS 线程身份/`JoinHandle`/`Channel<T>`/worker panic 捕获/test 模式（`emitX64WinThreadRuntime`；新增 KERNEL32 9 个导入 → 共 KERNEL32 33 个 + SHELL32 1 个）、W3 的 Winsock 2 TCP/DNS/IPv6 网络运行时（`emitX64WinNetRuntime`；新增 WS2_32 12 个导入 → 共 KERNEL32 33 + SHELL32 1 + WS2_32 12 = 46 个导入；`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect` 在 Windows 可构建运行）、`hydrogen build --test-mode` 生成 test-block 运行器 PE、`tests/windows/` 32 个夹具（31 golden + 196 KiB 大输出，含 5 个 W2 线程/Channel/panic 夹具、3 个 `--test-mode` 夹具与 7 个 W3 TCP 夹具）与本地结构测试 `tests/windows/run_windows_tests.py`（本地 534 项 / 含真机 536 项；真机 31 golden 夹具 + 大输出全部通过）、SSH 远程夹具运行器 `tests/tools/remote_run.py`（Windows 文件捕获 + WSL 传输）。W1/W2/W3 真机结果与限制见 §10/§11/§12。目标机 `win`：Windows 11 专业工作站版、OpenSSH Server、PowerShell 5.1、WSL2（`docker-desktop` x86-64）。
 >
 > 相关：[CROSS_PLATFORM.md](CROSS_PLATFORM.md)（§4 ABI、§5 平台抽象、§6 SSH→Windows 验证、§7 W0–W5）、[PE64_DESIGN.md](PE64_DESIGN.md)、[X64_BACKEND.md](X64_BACKEND.md)、[1.0_PLAN.md](1.0_PLAN.md)。
 
@@ -11,14 +11,14 @@
 - **W0**：PE64 接入 x64 代码生成；入口 `h_entry`；`println`/`eprintln` 经 kernel32 `WriteFile` 输出；panic 输出到 stderr 并 `ExitProcess(101)`；`assert`、`exit`；OOM panic 文本一致。
 - **W1**（已完成，见 §10）：`args()`、stdin `read_line`、环境变量、堆（VirtualAlloc bump）、`read_file`/`write_file`、`clock`/`monotonic_ms`/`sleep`、`exec`（CreateProcessW+管道）；全部 H 核心语言/标准库语义（复用现有 x64 生成器）。
 - **W2**（已完成，见 §11）：线程（CreateThread + TLS 线程身份）、`spawn`/`JoinHandle`、`Channel<T>`（无界/有界/try/close）、worker panic 捕获、`test` 模式（test block 在 worker 线程运行，`FAILED: msg` 捕获，输出/退出码与 Linux 一致）。同步原语（`Mutex`/`RwLock`/`Condvar`/`Once`）**未**在 W2 实现，仍按目标诊断拒绝。
-- **W3**：Winsock2（`ws2_32`）TCP/DNS/IPv6、JSON/Map 等剩余运行时（Map 若已在 x64 Linux 实现则直接复用）。
+- **W3**（已完成，见 §12）：Winsock 2（`ws2_32.dll`）TCP/DNS/IPv6（`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect`；主机名经系统 `getaddrinfo`，IPv4/IPv6 字面量与 `localhost` 共享 Linux 分类逻辑，错误文本与 Linux/ARM64 对齐；`H_RESOLV_CONF`/`H_DNS_PORT` 为 Linux 专有钩子）；JSON/Map 运行时沿用 x64 共享实现（W0 起已可用，真机复验）。
 - **W4**：FFI（`LoadLibraryW`/`GetProcAddress`、Win64 C ABI 调用点/回调、`--link` DLL 解析）、调试/栈回溯（可选）。
 - **W5**：图形/音频后端（User32/GDI32/WinMM，见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §5.3）。
 
 ## 2. 目标接入与构建管线
 
 - **target 解析**（已实现）：`src/main.cpp` 接受 `x86_64-windows`（别名 `x86-64-windows`、`x64-windows`、`win64`）；`--target` 缺省仍为 host；`hydrogen build --target=x86_64-windows` 的默认输出名为 `<stem>.exe`（显式 `-o` 原样使用）；`hydrogen run --target=x86_64-windows`（及 `test --target=x86_64-windows`）在非 Windows 主机上给出清晰错误并以非零退出，不会尝试运行 PE（`run` 的提示指向 `hydrogen build --target=x86_64-windows -o prog.exe` 与 `tests/tools/remote_run.py`；W2 起 `test --target=x86_64-windows` 提示用 `hydrogen build --test-mode --target=x86_64-windows -o tests.exe` 构建 test-block 运行器 PE 并在 Windows 上运行，`hydrogen build --test-mode` 为新增的构建标志）。
-- **代码生成复用**（已实现）：`X64Codegen` 继续使用 `x64::Asm` 发射全部代码/数据；`X64Target::Linux | Windows`（`src/x64.hpp`）经 `X64Codegen::generate(testMode, target)` 传给 `emitX64Runtime` 与 `emitX64Start`（默认 Linux，既有调用者不变）；所有 H→H ABI、闭包、泛型、trait、Map/方法等生成逻辑**不变**（H 内部 ABI 跨平台统一，见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §4.1）。Windows 目标下 W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec` 与 W2 的 `spawn`/`channel`/`Channel` 方法/`JoinHandle::join`/test 模式直接复用现有调用方生成逻辑、调用同名 `h_rt_*` 标签（由 `emitX64WinIoRuntime` / `emitX64WinThreadRuntime` 提供的 KERNEL32/SHELL32 版本）；`extern "C"`/FFI、同步原语（`Mutex`/`RwLock`/`Condvar`/`Once`）、原子/裸指针/布局（W3/W4 与系统切片）与 TCP（W3）仍给出清晰的 `x86_64-windows target` 诊断且不写二进制。
+- **代码生成复用**（已实现）：`X64Codegen` 继续使用 `x64::Asm` 发射全部代码/数据；`X64Target::Linux | Windows`（`src/x64.hpp`）经 `X64Codegen::generate(testMode, target)` 传给 `emitX64Runtime` 与 `emitX64Start`（默认 Linux，既有调用者不变）；所有 H→H ABI、闭包、泛型、trait、Map/方法等生成逻辑**不变**（H 内部 ABI 跨平台统一，见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §4.1）。Windows 目标下 W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec`、W2 的 `spawn`/`channel`/`Channel` 方法/`JoinHandle::join`/test 模式与 W3 的 `tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect` 直接复用现有调用方生成逻辑、调用同名 `h_rt_*` 标签（由 `emitX64WinIoRuntime` / `emitX64WinThreadRuntime` / `emitX64WinNetRuntime` 提供的 KERNEL32/SHELL32/WS2_32 版本）；`extern "C"`/FFI、同步原语（`Mutex`/`RwLock`/`Condvar`/`Once`）、原子/裸指针/布局（W4/系统切片）仍给出清晰的 `x86_64-windows target` 诊断且不写二进制。
 - **PE64 输出**（已实现于 `src/x64_win.cpp`；`x64::Asm::buildPe64(entryLabel, imports, options)`）：
   1. 输入：`entryLabel`（`h_entry`）、目标 imports（DLL → 函数名列表）、PE `Options`。
   2. 布局：`.text` = 代码（`Asm::code`）+ 末尾 8 字节对齐的导入 stub 区（每个 import 一个 8 字节槽）；`.data` = `Asm::data`（字符串/全局；含 `h_heap_ptr`/`h_heap_end`/`h_argc`/`h_argv` 等）；PE 入口 = `.text` 中 entryLabel 偏移。
@@ -58,7 +58,7 @@
 | `h_rt_now_ms` / `h_rt_monotonic_ms` / `h_rt_clock` / `h_rt_sleep_ms`（W1） | `clock_gettime` / `clock_gettime` / `clock_gettime` / `nanosleep` | **已实现（W1）**：`GetSystemTimeAsFileTime`（1601-01-01 100ns 刻度减去 116444736000000000 后 /10000 → Unix ms）；`QueryPerformanceCounter`/`QueryPerformanceFrequency`（首次缓存 QPF，整数秒 + 余数换算避免乘法溢出）；`clock()` 首次调用记录 QPC 纳秒到期并返回 0.0（与 Linux 相同为"自首次调用起"的单调秒），之后 `(qpc_ns - epoch)/1e9`；`Sleep(DWORD)`（`ms<=0` 立即返回） |
 | `h_rt_exec`（W1） | `fork`+`execvp`+`pipe`+`wait4` | **已实现（W1）**：见 §10.3；`CreatePipe`+`CreateProcessW`+`ReadFile` 至 EOF+`WaitForSingleObject`+`GetExitCodeProcess`，退出码 0→`Ok(stdout)`，非 0→`Err("command failed with exit code <N>")`，无法启动→127，`CreatePipe` 失败→`Err("pipe: failed")` |
 
-其余 `h_rt_*`（字符串/数组/格式化/数学/parse/option/fmod/…）完全不直接 syscall，**原样复用**；`emitX64Runtime(a, rt, platform)` 仅按平台发射上述替代实现与入口。`emitX64IoRuntime(a, target)` 先发射可移植的 `h_rt_realloc`/`h_rt_io_make_block`/`h_rt_io_make_err1`/`h_rt_io_make_err2`/`h_rt_io_err_num`/`h_rt_io_to_cstr`，随后 Windows 目标转调 `emitX64WinIoRuntime`（`src/x64_runtime.cpp`）发射 W1 的 KERNEL32/SHELL32 版本，Linux 继续发射系统调用版本；调用方生成逻辑与标签命名完全共享。线程/`JoinHandle`/`Channel`/panic 捕获运行时按平台发射：Linux 为 clone/mmap/futex/arch_prctl 版本，Windows（W2）为 `emitX64WinThreadRuntime` 的 CreateThread/TLS/SRW+CONDITION_VARIABLE 版本（见 §11）；网络运行时仍只在 Linux 发射（Windows 代码生成期拒绝，W3）。
+其余 `h_rt_*`（字符串/数组/格式化/数学/parse/option/fmod/…）完全不直接 syscall，**原样复用**；`emitX64Runtime(a, rt, platform)` 仅按平台发射上述替代实现与入口。`emitX64IoRuntime(a, target)` 先发射可移植的 `h_rt_realloc`/`h_rt_io_make_block`/`h_rt_io_make_err1`/`h_rt_io_make_err2`/`h_rt_io_err_num`/`h_rt_io_to_cstr`，随后 Windows 目标转调 `emitX64WinIoRuntime`（`src/x64_runtime.cpp`）发射 W1 的 KERNEL32/SHELL32 版本，Linux 继续发射系统调用版本；调用方生成逻辑与标签命名完全共享。线程/`JoinHandle`/`Channel`/panic 捕获运行时按平台发射：Linux 为 clone/mmap/futex/arch_prctl 版本，Windows（W2）为 `emitX64WinThreadRuntime` 的 CreateThread/TLS/SRW+CONDITION_VARIABLE 版本（见 §11）；网络运行时同样按平台发射：Linux 为自研 syscall 解析器/DNS 客户端（`emitX64NetRuntime`），Windows（W3）为 `emitX64WinNetRuntime` 的 Winsock 2 版本，两者共享可移植的主机名分类/候选列表/错误文本/Result 块辅助函数（见 §12）。
 
 注意事项：
 - Win64 调用需要 32B shadow space 且 `call` 前 RSP%16==0；H 内部 ABI 调用者已保证 `call` 前 RSP%16==0 → 被调用入口 RSP%16==8；在运行时函数内调用 `__imp_*` 前需 `sub rsp, 0x28`（8 对齐补偿 + 32B shadow）或等价安排，并保存所需非易失寄存器。W0 实现：`h_rt_write` 用 `push rbx; sub rsp,0x30`（shadow `[rsp..0x1f]`、5th arg `[rsp+0x20]`、written `[rsp+0x28]`），`h_rt_alloc` 用 `push rbx; sub rsp,0x20`，`h_rt_exit` 用 `sub rsp,0x28`，均满足 call 前 RSP%16==0；入口 `h_entry` 为 `and rsp,-16; call h_main; sub rsp,0x20; mov ecx,eax; call __imp_ExitProcess; ud2`（Windows 加载器入口 RSP%16==8）。
@@ -67,7 +67,7 @@
 - panic 退出码 101、普通退出码 `h_main` 返回值（0/1 等）与 Linux 一致；`h_rt_exit` 不再返回。
 - 退出码宽度：Windows 进程退出码是传给 `ExitProcess` 的 32 位 `UINT`（`h_main` 返回值/`exit(code)` 的低 32 位，完整保留）；Linux shell 的 `wait` 状态只保留低 8 位。W0 测试值 0/7/42/101 在两边一致。
 - 线程/TLS/Channel（W2，已实现）：`CreateThread`/`ExitThread`/`WaitForSingleObject`（`JoinHandle` 等待线程句柄并重抛 panic）；TLS 用 `TlsAlloc`/`TlsSetValue`/`TlsGetValue`（线程身份：worker 的 `ThreadState*`，主线程不设置 → `h_rt_panic` 据此区分主线程/worker）；Channel 与 `h_rt__alloc_lock` 用零初始化的 `SRWLOCK`（`SRWLOCK_INIT`）+ `CONDITION_VARIABLE`（`CONDITION_VARIABLE_INIT`，`SleepConditionVariableSRW`/`WakeAllConditionVariable`）。详见 §11.2–§11.3。
-- 网络（W3）：`ws2_32`（`WSAStartup`、`getaddrinfo`、`socket/connect/send/recv/bind/listen/accept/closesocket`、`WSAGetLastError`）；DNS 交系统 `getaddrinfo`（与 Linux 自研 DNS 的差异文档化）；回环测试优先。
+- 网络（W3，已实现）：`ws2_32`（`WSAStartup`、`getaddrinfo`/`freeaddrinfo`、`socket/connect/send/recv/bind/listen/accept/closesocket`、`WSAGetLastError`）；DNS 交系统 `getaddrinfo`（与 Linux 自研 DNS 的差异见 §12.5）；Winsock 错误映射到 Linux errno 文本；详见 §12。
 - 文件（W1，已实现）：`CreateFileW`/`ReadFile`/`WriteFile`/`CloseHandle`/`GetFileAttributesW`（目录识别；未使用 `SetFilePointerEx`/`GetFileSizeEx`/`DeleteFileW`）；UTF-8↔UTF-16（`MultiByteToWideChar`/`WideCharToMultiByte`，CP_UTF8；非法 UTF-8 或超长路径按无法打开报错）；错误文本与 Linux 一致（见 §10.3）。
 - 时间（W1，已实现）：`GetSystemTimeAsFileTime` → `now_ms`（Unix 纪元 ms）；`QueryPerformanceCounter`/`QueryPerformanceFrequency` → `monotonic_ms` 与 `clock`；`Sleep` → `sleep_ms`。
 - 进程（W1，已实现）：`CreatePipe` + `CreateProcessW`（`STARTF_USESTDHANDLES`，stdout 走管道，stdin/stderr 用 `DuplicateHandle` 可继承副本）+ `ReadFile` 至 EOF + `WaitForSingleObject` + `GetExitCodeProcess` 实现 `exec` 返回 stdout/退出码（语义与限制见 §10.3/§10.5）。
@@ -90,7 +90,7 @@
 | **W0**（已完成，见 §7） | target 接入；`buildPe64`；`h_entry`；Windows 版 `h_rt_write`/`h_rt_exit`/`h_rt_alloc`（+ 复用 panic）；最小 imports（ExitProcess/WriteFile/GetStdHandle/VirtualAlloc） | 真机：hello stdout 正确、退出码 0；panic 退出 101 且 stderr `panic: boom`；assert/exit/eprintln/UTF-8/空输出/纯语言运行时/大输出通过；PE 结构测试（本地）；ARM64 364 / golden 237 / x64 130 / corpus 145 回归不变 |
 | **W1**（已完成，见 §10） | args（CommandLineToArgvW+UTF-8）、stdin、env、文件、时间、exec、W2 诊断保持 | 真机：`tests/windows/` 16 golden 夹具 + 196 KiB 大输出通过（含 args/env/stdin/files/time/clock/exec）；`remote_run.py --suite x64` 的 132 个可构建夹具全绿；`.win.*` 覆盖记录见 §10.4 |
 | **W2**（已完成，见 §11） | 线程（CreateThread + TLS 线程身份）、`spawn`/`JoinHandle`、`Channel<T>`（无界/有界/try/close）、worker panic 捕获、test 模式（`--test-mode`）；同步原语仍拒绝 | 真机：`tests/windows/` 25 夹具（含 5 个 W2 线程/Channel/panic + 3 个 test-mode）+ 大输出通过；`remote_run.py --suite x64` 的 152 个可构建夹具全绿；`tests/x64/run_x64_tests.py` 的 Windows W2 构建/拒绝检查通过；stability 44/0 |
-| **W3** | Winsock TCP/DNS/IPv6、exec、JSON/Map 等剩余运行时 | 回环网络/exec/JSON 夹具真机通过 |
+| **W3**（已完成，见 §12） | Winsock 2 TCP/DNS/IPv6 网络运行时（共享主机分类/错误文本辅助）；JSON/Map 沿用共享运行时 | 真机：7 个 W3 TCP 夹具（回环 listen/accept/read/write/close、32 KiB 批量、peer-closed、错误文本、数字主机名、localhost 别名、重复 connect）+ `tests/x64` 全部 160 个 Windows 可构建夹具 + 31 golden 夹具通过；`tests/x64/run_x64_tests.py` 294 项；本地 windows 534 / 真机 536 项 |
 | **W4** | FFI DLL/LoadLibrary/回调、栈回溯可选 | FFI 夹具真机通过（DLL 可构建于 Windows 或预置测试 DLL） |
 | **W5** | User32/GDI32/WinMM 图形/音频、无头帧缓冲 | 无头像素 golden（SSH 可验）；真实窗口/音频在交互桌面手动验证（SSH Session 0 不可见） |
 
@@ -352,3 +352,94 @@ W0/W1 的 24 个 KERNEL32 + SHELL32 `CommandLineToArgvW` 保持不变，合计 K
 - `docs/CHANGELOG.md`：新增 Windows W2 条目（功能、导入表 KERNEL32 33 + SHELL32 1、`--test-mode` 构建标志、测试计数、真机结果、限制摘要，含 `h_rt_alloc` 栈对齐修复记录）。
 - `docs/SPEC.md`：§9 内建语义无需修改（Windows 与既有语义一致；线程/TLS/panic/test 平台差异见本文 §11.5）。
 - `docs/X64_BACKEND.md`：更新 Windows 状态引用（W2 已完成，交叉引用本文 §11）；其中 "test mode is not supported by the x86_64-windows target yet" 等 Windows 描述已过时。
+
+---
+
+## 12. W3 实施结果（2026-12-20）
+
+### 12.1 提交与文件
+
+分支 `feat/win-w3`（基线 `main` `aa2fe61`，已含 W1/W2；未 push）：
+
+- `src/x64_runtime.cpp`：
+  - 把原 Linux `emitX64NetRuntime()` 中与平台无关的部分抽成共享内部结构/发射器：`X64NetData`（共享错误前缀/消息串）与 `emitX64NetCommonData`/`emitX64NetTailData`（公共字符串、loopback 地址常量、Linux errno 文本表）、`emitX64NetCoreHelpers`（`h_rt_tcp_make_block`/`_make_err1`/`_errno_msg`/`_make_errno`/`_str_from_buf`）、`emitX64NetMemeq`、`emitX64NetAddrHelpers`（`parse_ipv4`/`parse_ipv6`/`hexval`/`add_cand`/`prepare_host` 等）；`emitX64NetResolverData`（`/etc/hosts`、`/etc/resolv.conf`、`H_RESOLV_CONF`、`H_DNS_PORT` 字符串）与 Linux DNS 客户端/DNS-over-TCP/`read_file`/`getenv`/`connect_candidates`（syscall）仍只在 Linux 发射。Linux 生成的 ELF 与重构前**逐字节一致**（`tcp_loopback`/`tcp_errors` sha256 对比）。
+  - 新增 `emitX64WinNetRuntime()`（Winsock 2，Win64 ABI 调用 `__imp_*`，公开 helper 保持 H ABI/标签名）：`h_rt_win_wsa_errno`（WSA→Linux errno 表）、`h_rt_win_wsa_errno_send`（send 侧 `WSAECONNRESET`/`WSAECONNABORTED`→`EPIPE`）、`h_rt_win_net_init`（惰性 `WSAStartup(2.2)`，零初始化 SRWLOCK `h_win_net_lock` 保护 `h_win_net_ready`，永不 `WSACleanup`）、`h_rt_win_tcp_connect_candidates`、`h_rt_tcp_listen`/`accept`/`read`/`write`/`close`/`connect`。
+  - `emitX64Runtime` 按目标分派：Windows → `emitX64WinNetRuntime`，否则 `emitX64NetRuntime`。
+- `src/x64_runtime.hpp`：运行时边界注释更新（网络按平台发射；Windows Winsock 2）。
+- `src/x64_codegen.cpp`：删除 `tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect` 的 Windows 拒绝分支（`planned for W3`）；Windows 导入表新增 `WS2_32.dll` 描述符（12 个函数，§12.2）。
+- `tests/windows/`：新增 7 个 W3 夹具及 golden：`tcp`、`tcp_bulk`（32 KiB 批量）、`tcp_peer_closed`、`tcp_errors`、`tcp_numeric_hosts`、`tcp_localhost`（localhost/LOCALHOST/localhost./127.0.0.1 回环与拒绝）、`tcp_repeated_connect`（每次 connect 新建候选列表）；`run_windows_tests.py` 更新导入表断言（KERNEL32 33 + SHELL32 1 + WS2_32 12；3 个 DLL 描述符 + 终止符，导入目录 80 字节；IAT `8*(46+3)=392` 字节）与 CLI 检查（`tcp` 构建成功并含 WS2_32/getaddrinfo；不再检查 `planned for W3` 拒绝）。
+- `tests/x64/run_x64_tests.py`：新增 `test_windows_w3_builds()`（6 个 TCP 夹具的 Windows PE 构建 + `WS2_32.dll`/`getaddrinfo`/`WSAGetLastError`/`connect` 检查）。
+- `tests/x64/tcp_peer_closed.win.out`：Windows 上对端关闭后 `read` 的文本覆盖（见 §12.5）；Linux `.out` 不变。
+- `docs/WINDOWS_BACKEND.md`：本节与 §1/§2/§3/§5 状态更新；README/SPEC/CHANGELOG 的同步建议见 §12.6。
+
+### 12.2 导入表
+
+`buildPe64("h_entry", imports, options)` 现带 3 个 DLL 描述符 + 终止符（`.idata` 目录大小 `20*4=80` 字节）；导入函数 46 个（KERNEL32 33 + SHELL32 1 + WS2_32 12）；IAT `8*(46+3)=392` 字节。PE 结构（`.text/.data/.idata/.rsrc`、无重定位/非 ASLR、`h_entry` 序列）与 `tests/tools/x64_pe_test.cpp` 1082 项单测均不变。W3 新增导入：
+
+| DLL | 函数 | 用途 |
+|---|---|---|
+| WS2_32.dll | WSAStartup | W3：惰性一次性初始化 Winsock 2.2 |
+| WS2_32.dll | socket, bind, listen, accept | W3：`tcp_listen`/`tcp_accept` |
+| WS2_32.dll | recv, send | W3：`tcp_read`（单次 recv）/`tcp_write`（send-all 循环） |
+| WS2_32.dll | closesocket, connect | W3：`tcp_close`/`tcp_connect` 候选连接 |
+| WS2_32.dll | getaddrinfo, freeaddrinfo | W3：主机名解析（系统解析器/hosts/DNS） |
+| WS2_32.dll | WSAGetLastError | W3：错误码→Linux errno 文本映射 |
+
+未新增 `setsockopt`/`htons`/`htonl`/`inet_pton`：端口与 IPv4/IPv6 字节序直接内联编码，`inet_pton` 风格字面量由共享 `parse_ipv4`/`parse_ipv6` 解析；**不设 `SO_REUSEADDR`**（原因见 §12.5）。
+
+### 12.3 运行时语义（与 Linux 对齐点）
+
+- **初始化**：任何 Winsock 入口先调 `h_rt_win_net_init()`：首次在零初始化 SRWLOCK `h_win_net_lock` 下调用 `WSAStartup(MAKEWORD(2,2), &wsadata)` 并把 `h_win_net_ready=1`；`WSAStartup` 失败返回其错误码（映射为 errno 文本，如 `socket: ...`）。进程生命周期内不调用 `WSACleanup`。`h_win_net_lock` 复用 `h_rt_thread__lock/unlock`（W2 SRW 锁）。
+- **`tcp_listen(port)`**：端口 0..65535，越界 → `Err("invalid port")`（同 Linux）；`socket(AF_INET=2, SOCK_STREAM=1, 0)`，`sockaddr_in={AF_INET, 网络序 port, INADDR_ANY}`，`bind(fd, &addr, 16)`，`listen(fd, 128)`；成功 `Ok(fd)`。`bind`/`listen` 失败先 `closesocket` 再 `Err("bind: <text>")`/`Err("listen: <text>")`。**不调用 `setsockopt(SO_REUSEADDR)`**：真实 Windows 11 实测 `SO_REUSEADDR` 会允许第二个活动监听 socket 绑定同一地址（返回成功），与 Linux（以及 `tcp_errors`/`tcp_loopback` 期望的重复 listen 报 `bind: Address already in use`）冲突；Windows 默认 `bind` 对重复活动绑定报 `WSAEADDRINUSE`→`Address already in use`，且关闭/连接结束后立即重绑成功（`relisten`），因此默认行为与 Linux 测试语义一致。
+- **`tcp_accept(fd)`**：阻塞 `accept(fd, NULL, NULL)`；成功 `Ok(clientfd)`；失败（含无效/已关闭/非 socket 句柄 → `WSAENOTSOCK` 映射 `EBADF`）→ `Err("accept: Bad file descriptor")` 等，文本同 Linux。
+- **`tcp_read(fd, max)`**：`max <= 0` → 4096；上限 1 MiB；分配缓冲后**单次** `recv(fd, buf, max, 0)`（阻塞 socket 返回当前可用字节，最多 max，与 Linux 单次 `recvfrom` 语义一致）；`n > 0` → `Ok(复制字符串)`；`n == 0` → `Ok("")`（EOF）；`SOCKET_ERROR` 且 `WSAGetLastError()==WSAEINTR(10004)` 重试，其余映射 `Err("read: <text>")`。注意 Windows 上 partial/整块返回取决于协议栈时序，`tcp_bulk` 用循环读到 0 验证。
+- **`tcp_write(fd, data)`**：`send()` 循环直到全部字节发出；部分写继续；`send()==0` 结束为 `Ok(())`（对齐 Linux `sendto==0` 结束）；`WSAEINTR` 重试；单次块长上限 `INT_MAX`；错误映射：`WSAECONNRESET`/`WSAECONNABORTED` → `EPIPE`（`Err("write: Broken pipe")`，对齐 Linux 对端关闭行为）；其余 `Err("write: <text>")`。
+- **`tcp_close(fd)`**：`closesocket(fd)`；成功 `Ok(())`；失败（含无效 fd/重复关闭 → `WSAENOTSOCK`/`WSAEBADF` → `EBADF`）→ `Err("close: Bad file descriptor")` 等。
+- **`tcp_connect(host, port)`**：
+  - 端口校验 0..65535 → `Err("connect: invalid port")`；
+  - 主机分类与 Linux **共享** `prepare_host`（规范化小写、去尾部点与 `[]`；严格 dotted-quad IPv4；inet_pton 风格 IPv6（最多一个 `::`、可内嵌点分四段尾）；`localhost`（大小写/尾点）→ kind 3；纯数字/数字点非 IPv4 与非法字符/标签 >63/总长 >253 → 无法解析）；
+  - kind 1（IPv4 字面量）→ 一个 AF_INET 候选；kind 2（IPv6 字面量）→ AF_INET6 候选（`::ffff:a.b.c.d` 由 Windows 侧转换为 AF_INET 候选：真实 Windows 不允许 AF_INET6 socket 连接 v4-mapped 地址，直接 connect 会得 `WSAEADDRNOTAVAIL`；转换后与 Linux 的 `Connection refused` 一致）；kind 3 → `127.0.0.1` + `::1` 候选；kind 4（主机名）→ 系统 `getaddrinfo(host, NULL, {ai_family=AF_UNSPEC, ai_socktype=SOCK_STREAM}, &res)`，按两遍扫描（先 `AF_INET` 后 `AF_INET6`）把 `ai_addr` 中的地址加入候选（v4 取 `sockaddr_in.sin_addr` 4 字节，v6 取 `sockaddr_in6.sin6_addr` 16 字节，候选上限 16），随后 `freeaddrinfo`；无候选 → `Err("connect: cannot resolve host <host>")`（文本与 Linux 逐字一致，含空 host、`bad host`、`1234`、`[::1` 等）；
+  - `h_rt_win_tcp_connect_candidates` 依序对每个候选 `socket`+`connect`（失败 `closesocket` 继续；AF_INET6=23、AF_INET=2；`sockaddr_in6` 28 字节）；成功 `Ok(fd)`；全部失败取最近一次 errno → `Err("connect: <errno 文本>")`（无任何错误时回退 `ECONNREFUSED`）。`socket()` 失败仅当此前没有 connect 错误时记录（同 Linux 策略）。
+  - 解析器工作区 `ws` 在同一调用帧内（`tcp_connect` 7488 字节帧：32B shadow + 32B outgoing + 6936B 工作区 + 局部槽），每次调用清零候选计数，因此重复 `tcp_connect`（`tcp_repeated_connect`）不会复用上次候选。
+- **错误文本/映射**：`h_rt_win_wsa_errno` 把 Winsock 错误码映射到 Linux errno 数值，再走共享 `h_rt_tcp_errno_msg` 输出与 Linux/ARM64 相同的 strerror 文本（如 `WSAECONNREFUSED(10061)→111 "Connection refused"`、`WSAETIMEDOUT(10060)→110 "Connection timed out"`、`WSAEADDRINUSE(10048)→98 "Address already in use"`、`WSAECONNRESET(10054)→104 "Connection reset by peer"`、`WSAECONNABORTED(10053)→103 "Software caused connection abort"`、`WSAENOTSOCK(10038)`/`WSAEBADF(10009)`→`9 "Bad file descriptor"`、`WSAEACCES(10013)→13 "Permission denied"`、`WSAEINVAL(10022)→22 "Invalid argument"` 等；完整表在 `src/x64_runtime.cpp`）；未映射的 WSA 码回退 `EIO(5)`（"Input/output error"）。
+- **线程安全**：除一次性 `WSAStartup`（SRW 锁保护）外无全局可变状态；各调用使用独立栈帧与独立工作区；分配走 W2 的线程安全 `h_rt_alloc`；可被多个 W2 线程并发调用（本轮真机夹具未做并发 TCP 压力，串行回环覆盖）。
+- **JSON/Map/其余运行时**：均为共享代码，Windows 上原本可用；本轮真机 160 个 `tests/x64` 夹具（含 `json_*`、`map_*`、`generic_map` 等）全部通过，回归确认。
+
+### 12.4 验证结果
+
+本地（ARM64 Linux 主机；`make clean && make -j4` **0 警告**）：
+
+- `python3 tests/run_tests.py`：**618 passed, 0 failed**（run 134 / native_run 134 / compile_fail 199 / probes 51 / CLI 11 / project 8 / native 19 / native_test 3 / fmt 8 / HTTP 4 / LSP 46 / test block 1）。
+- `unshare -rn bash -c 'ip link set lo up 2>/dev/null; python3 tests/x64/run_x64_tests.py'`：**294 passed, 0 failed**（基线 288 + 6 项 `test_windows_w3_builds`；netns 避开宿主 39320 端口占用）。
+- `python3 tests/x64_corpus_audit.py`：**total=200 matched=199 unsupported=1 failures=0**（不变）。
+- `python3 tests/windows/run_windows_tests.py`（仅本地）：**534 passed, 0 failed**（32 个夹具 × 16 项构建/PE 结构/校验和/资源/导入检查 = 512 + 3 项 test-mode 运行器字符串 + 17 项 CLI/诊断 + `x64_pe_test` 2 项；较 W2 的 422 增加 7×16=112）。
+- `./build/hydrogen fmt --check --quiet` 通过；`python3 tests/stability_smoke.py`：**44 cases, 0 failures**。
+- `make test-dwarf`：**272 passed, 0 failed**；`make test-pe64`：**1082 C++ checks + 10 fixtures / 3802 Python checks，0 failures**；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**。
+- 未运行本地 sanitizer（按 lead 安排留到合并后统一运行）。
+
+真实 Windows（主机 `win`，运行目录 `F:/H/hydrogen-remote`，360 信任区，无新 HIPS 事件/无重试）：
+
+- `python3 tests/windows/run_windows_tests.py --host win --remote-dir F:/H/hydrogen-remote`：**536 passed, 0 failed**（本地 534 + `windows/fixtures` 31 个 golden 夹具 + `windows/large-196kib` 196608 字节输出）；7 个新 W3 夹具（`tcp`/`tcp_bulk`/`tcp_peer_closed`/`tcp_errors`/`tcp_numeric_hosts`/`tcp_localhost`/`tcp_repeated_connect`）全部在真机通过。
+- `python3 tests/tools/remote_run.py --host win --target x86_64-windows --platform windows --remote-dir F:/H/hydrogen-remote --suite x64 --exclude '^x64/(array_patterns_|ffi_|set_|sync_|systems_|tcp_dns_)|^x64/extern\.hy$'`：**160 passed, 0 failed, 0 skipped**（全部 160 个在 Windows 可运行且有 golden 的 `tests/x64` 夹具；含 8 个 `tcp*` 夹具与 `json_*`/`map*`；较 W2 的 152 增加 8 个；7 个 `tcp_dns_*` 依赖 mock DNS 钩子，见 §12.5）。
+- 额外真机网络验证：`tests/x64/tcp_*`（全部 8 个非 DNS 夹具）与 `tests/run/tcp_repeated_connect.hy` 均逐字节通过；手工临时夹具在真机经 `getaddrinfo` 解析主机名 `localtest.me`（系统 DNS 返回 `127.0.0.1`/`::1`）连接回环监听并收发 `ping` 成功（`hostname connect: ok` / `write: ok` / `read: [ping]`）。`tests/x64/tcp_dns_*.hy`（7 个）未在 Windows 运行（见 §12.5）。
+- 首次真机试跑记录（供后续维护参考）：`tcp_errors.hy` 对 `::ffff:127.0.0.1` 报 `Cannot assign requested address`（Windows AF_INET6 socket 不允许连 v4-mapped 地址），已在 Windows 运行时把 v4-mapped 字面量转换为 AF_INET 候选；`tcp_peer_closed.hy` 对端关闭后的 `read` 在 Windows 返回 `WSAECONNABORTED`（`read: Software caused connection abort`）而 Linux 返回 0 字节 EOF，已在 `tests/x64/tcp_peer_closed.win.out` 记录 Windows 行为（Linux golden 不变）。
+
+### 12.5 限制与偏差（诚实清单）
+
+- **DNS/resolver 差异**：Windows 目标使用系统 `getaddrinfo`（Windows 解析器：DNS、hosts 文件、缓存、按系统策略的搜索后缀/顺序），不实现 Linux 的 `/etc/resolv.conf` 解析、`H_RESOLV_CONF`/`H_DNS_PORT` 钩子、自定义 UDP/TCP DNS 客户端、CNAME 链/重试/TC 回退逻辑；这些标签/字符串在 Windows PE 中不发射。因此 `tests/x64/tcp_dns_*.hy`（7 个用 `.dns` 的 mock DNS 夹具）**仅 Linux 可验证**，Windows 上不在真机套件中运行（`remote_run.py` 的 Windows 捕获也不启动 mock DNS；未实现 Windows 版 mock DNS）。`tcp_resolv_empty.hy`/`tcp_resolv_missing.hy`（验证缺失/空 `resolv.conf` 时主机名无法解析）在 Windows 上按"系统解析器无法解析 `mock.test`"得到相同错误文本而通过，但所测机制不同（Windows 不读 `H_RESOLV_CONF`）。
+- **主机名结果顺序**：Windows `getaddrinfo` 返回的地址列表按系统顺序；实现按"先 AF_INET 后 AF_INET6"两遍扫描以匹配 Linux 的 A→AAAA 优先顺序，但同一族内的地址顺序取决于系统返回。`localhost` 别名不走 `getaddrinfo`（直接 127.0.0.1 + ::1，与 Linux 一致）。IPv6-only 主机名的 AAAA 候选可用；`tcp_listen` 仍只监听 AF_INET（Linux 相同）。
+- **SO_REUSEADDR 不设置**：见 §12.3。Linux 的 `tcp_listen` 设 `SO_REUSEADDR` 以支持 `TIME_WAIT` 后快速重绑；Windows 默认 bind 语义在实测的重复监听/关闭后立即重绑/连接后重绑场景与 Linux 夹具期望一致，但极端 `TIME_WAIT` 端口耗尽场景未测试。
+- **对端关闭后的 read 文本**：Windows 阻塞 `recv` 在对端已关闭（RST/abort 语义）时可能返回 `WSAECONNABORTED`→`Err("read: Software caused connection abort")` 而非 Linux 的 0 字节 `Ok("")`；`tests/x64/tcp_peer_closed.hy` 用 `.win.out` 记录（write 侧已映射为 `Broken pipe`，与 Linux 一致）；两端正常关闭（先 `tcp_close(s)`，再读）的行为取决于 TCP 栈析构（`FIN` vs `RST`），未尝试统一。
+- **错误码映射**：WSA→Linux errno 的映射表覆盖常见网络错误；未映射的 Winsock 错误（含部分 Winsock 扩展码如 10106 之后）回退 `EIO`（"Input/output error"），个别场景（如超时 `WSAETIMEDOUT` 依赖 OS 自身 TCP 重传超时）与 Linux 文本一致但触发时间由 Windows 协议栈决定。`tcp_connect` 无超时参数/非阻塞模式，与 Linux 相同均为阻塞 connect。
+- **资源/生命周期**：`WSAStartup` 一次且不 `WSACleanup`；socket 句柄为 Windows `SOCKET`（64 位）直接存入 H `Int`；`closesocket` 后再次使用的错误为 `Bad file descriptor`（`WSAENOTSOCK` 映射）同 Linux；不回收其他 Winsock 资源（无 `WSACleanup`/扩展初始化）。
+- **耗时**：Windows 对已关闭端口/拒绝连接的 `connect` 有系统级重试延迟，`tests/x64/tcp_errors.hy`（约 17 次拒绝/解析探测，含 3 个 `localhost` 别名两次候选与 `::ffff:` 映射）真机约耗时 23 秒（仍远低于 `remote_run.py` 默认 60 秒超时）；其余 TCP 夹具各约数秒（含上传/下载/执行）。`tcp_bulk` 在 Windows 上 32 KiB 写入与多次 `recv` 读取正常（`len=32768 eq=true eof len=0`）。
+- **并发**：运行时本身线程安全（一次性初始化加锁、每调用独立栈帧、分配器线程安全），但本轮真机夹具为单线程回环测试，未做多线程 TCP 并发压力（W2 线程/Channel 已有并发验证）。
+- **控制台/Exec/其他**：`exec`、文件、时间、线程、Channel 等 W1/W2 限制保持不变（见 §10.5/§11.5）；`exec` 已可用，无新增偏差。
+- **验证范围**：真实 Windows 仅在 Windows 11 主机 `win` 上验证；无 `.pdata`/SEH；IPv6 仅验证了 `::1` 拒绝/回环与 `::ffff:` 映射转换，未验证真实公网 IPv6 连接；未在 Windows Server/Windows ARM64 上测试。
+
+### 12.6 文档同步建议（lead 合并时）
+
+- `README.md`：x86-64 Windows 状态更新为 "W0+W1+W2+W3"；特性列表补充 Winsock 2 TCP/DNS/IPv6（`tcp_*` 内建、系统 `getaddrinfo`、WSA→Linux errno 文本、AF_INET6、`localhost` 别名、v4-mapped 转换）；计数更新（`tests/windows` 32 夹具、本地 534 / 含真机 536；`tests/x64` 真机 160/160 可运行夹具；`tests/x64/run_x64_tests.py` 294/0）；注明 `H_RESOLV_CONF`/`H_DNS_PORT` 与 `.dns` mock DNS 仅 Linux、`SO_REUSEADDR` 未设、`tcp_peer_closed` 的 `read` 文本差异（`.win.out`）等限制。
+- `docs/CHANGELOG.md`：新增 Windows W3 条目（功能、导入表 WS2_32 12 个 → 共 46 个/3 DLL、真机与本地计数、限制摘要，含 v4-mapped 与 SRW/net 初始化说明）。
+- `docs/SPEC.md`：§9 内建语义无需修改（Windows TCP 内建语义与 Linux/ARM64 对齐；平台差异见本文 §12.5）。
+- `docs/X64_BACKEND.md`：更新 Windows 状态引用（W3 已完成，交叉引用本文 §12）。
