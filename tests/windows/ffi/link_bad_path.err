@@ -1,0 +1,1 @@
+native FFI: cannot use --link './libfoo' for the x86_64-windows target

@@ -92,6 +92,9 @@ std::string ffiExternDescription(const std::string& hName, const std::string& li
 // user-facing diagnostic. Known-ABI and win64 validation also happens in Sema;
 // this is the per-target check applied by the native code generators (the
 // front end is target-independent so cross-compilation and `check` work).
+// x86_64-windows accepts "C" (Win64 ABI) and "win64" as an alias; "sysv" and
+// "aapcs64" are rejected. (Sema currently rejects "win64" globally before the
+// backend runs, so in practice only "C" reaches the Windows target.)
 std::string externAbiTargetProblem(const std::string& abi, const std::string& target);
 
 // True for C integer kinds that are passed in full 64-bit registers (used when
@@ -228,3 +231,37 @@ bool resolveFfiLibraries(const std::vector<std::string>& libs,
 // with the inspected libraries.
 bool validateFfiSymbols(const std::vector<std::string>& symbols, const FfiLinkPlan& plan,
                         std::string& missing, std::string& searched);
+
+// ---------------------------------------------------------------------------
+// Windows (PE64) FFI: dynamic DLL loading through KERNEL32
+// ---------------------------------------------------------------------------
+
+// Link plan for the x86_64-windows target: ordered, deduplicated DLL names
+// passed to GetModuleHandleW/LoadLibraryW at program startup. Unlike the ELF
+// plan this does not locate or inspect libraries at compile time (the test
+// host is usually Linux and the DLLs live on the Windows machine); symbols
+// are resolved at run time with GetProcAddress and a missing DLL/symbol is a
+// clear runtime panic.
+struct WindowsFfiLinkPlan {
+    std::vector<std::string> dlls;
+};
+
+// Maps --link / [ffi] libs values to Windows DLL names:
+//   * "c", "m", "crt", "ucrt", "ucrtbase"  -> ucrtbase.dll (the default CRT)
+//   * "msvcrt"                              -> msvcrt.dll
+//   * "<name>" or "-l<name>"                -> <name>.dll
+//   * "<name>.dll" or a path ending .dll    -> used verbatim
+// ELF/static-library values (.so/.a/.dylib/.lib or paths not ending .dll)
+// are rejected with a clear diagnostic. ucrtbase.dll is appended as the
+// default when not already present (the Windows counterpart of the implicit
+// libc/libm on Linux). Duplicates (case-insensitive) are dropped, preserving
+// the first occurrence.
+bool resolveWindowsFfiLibraries(const std::vector<std::string>& libs,
+                                WindowsFfiLinkPlan& plan, std::string& error);
+
+// Stable data-label name for a Windows FFI function-pointer slot:
+// "h_ffi_slot_<sanitized symbol>" (the same character mapping as
+// ffiPltLabel). The slot is a zero-initialised 8-byte global filled in by
+// h_rt_ffi_init from GetProcAddress; Windows call sites load it and call
+// indirectly.
+std::string ffiWindowsSlotLabel(const std::string& symbol);

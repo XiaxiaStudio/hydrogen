@@ -1,6 +1,6 @@
 # x86-64 Windows 后端实施设计（PE64 / Win64）
 
-> 状态：**W0 + W1 + W2 + W3 已实现并在真实 Windows 上验证**（W0 2026-12-19，W1 2026-12-20，W2 2026-12-20，W3 2026-12-20）；W4–W5 待做。当前已有：独立 PE64 写入器 `src/pe64.*`、PE64 目标构建器 `x64::Asm::buildPe64()`（`src/x64_win.cpp`）、`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）、Win64 运行时的 `h_rt_write`/`h_rt_exit`/`h_rt_alloc`（W2 起由 `h_rt__alloc_lock` SRW 锁保护，可多线程并发）与入口 `h_entry`、W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec`（`emitX64WinIoRuntime`，KERNEL32 24 个 + SHELL32 1 个导入）、W2 的线程/TLS 线程身份/`JoinHandle`/`Channel<T>`/worker panic 捕获/test 模式（`emitX64WinThreadRuntime`；新增 KERNEL32 9 个导入 → 共 KERNEL32 33 个 + SHELL32 1 个）、W3 的 Winsock 2 TCP/DNS/IPv6 网络运行时（`emitX64WinNetRuntime`；新增 WS2_32 12 个导入 → 共 KERNEL32 33 + SHELL32 1 + WS2_32 12 = 46 个导入；`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect` 在 Windows 可构建运行）、`hydrogen build --test-mode` 生成 test-block 运行器 PE、`tests/windows/` 32 个夹具（31 golden + 196 KiB 大输出，含 5 个 W2 线程/Channel/panic 夹具、3 个 `--test-mode` 夹具与 7 个 W3 TCP 夹具）与本地结构测试 `tests/windows/run_windows_tests.py`（本地 534 项 / 含真机 536 项；真机 31 golden 夹具 + 大输出全部通过）、SSH 远程夹具运行器 `tests/tools/remote_run.py`（Windows 文件捕获 + WSL 传输）。W1/W2/W3 真机结果与限制见 §10/§11/§12。目标机 `win`：Windows 11 专业工作站版、OpenSSH Server、PowerShell 5.1、WSL2（`docker-desktop` x86-64）。
+> 状态：**W0 + W1 + W2 + W3 + W4 已实现并在真实 Windows 上验证**（W0 2026-12-19，W1 2026-12-20，W2 2026-12-20，W3 2026-12-20，W4 2026-12-20）；W5 待做。当前已有：独立 PE64 写入器 `src/pe64.*`、PE64 目标构建器 `x64::Asm::buildPe64()`（`src/x64_win.cpp`）、`--target=x86_64-windows`（别名 `x86-64-windows`/`x64-windows`/`win64`）、Win64 运行时的 `h_rt_write`/`h_rt_exit`/`h_rt_alloc`（W2 起由 `h_rt__alloc_lock` SRW 锁保护，可多线程并发）与入口 `h_entry`、W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec`（`emitX64WinIoRuntime`，KERNEL32 24 个 + SHELL32 1 个导入）、W2 的线程/TLS 线程身份/`JoinHandle`/`Channel<T>`/worker panic 捕获/test 模式（`emitX64WinThreadRuntime`；新增 KERNEL32 9 个导入 → 共 KERNEL32 33 个 + SHELL32 1 个）、W3 的 Winsock 2 TCP/DNS/IPv6 网络运行时（`emitX64WinNetRuntime`；新增 WS2_32 12 个导入 → 共 KERNEL32 33 + SHELL32 1 + WS2_32 12 = 46 个导入；`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect` 在 Windows 可构建运行）、W4 的 `extern "C"` FFI（动态加载 KERNEL32 `GetModuleHandleW`/`LoadLibraryW`/`GetProcAddress`/`FreeLibrary`，仅 FFI 构建额外导入 4 个 → KERNEL32 37 个 + SHELL32 1 个 + WS2_32 12 个；`h_rt_ffi_init` 启动期解析 DLL/符号，PE 入口 `h_win_ffi_entry`，Win64 ABI 调用点与 `String`/`CStr`/`Bool`/`Int`/`Float`/`Unit` 转换；`--link` 映射 DLL、`--include`/`--ffi-abi` 复用共享解析）、`hydrogen build --test-mode` 生成 test-block 运行器 PE、`tests/windows/` 51 个夹具（25 个 W0–W2 夹具 + 7 个 W3 TCP 夹具 + 19 个 `tests/windows/ffi/` W4 夹具：11 个运行夹具 + 8 个编译期拒绝夹具，含 196 KiB 大输出）与本地结构测试 `tests/windows/run_windows_tests.py`（本地/真机计数见 §12.4 与 §13.4 合并后的最终记录）、SSH 远程夹具运行器 `tests/tools/remote_run.py`（Windows 文件捕获 + WSL 传输；新增 `.env` 环境变量注入）。W1/W2/W3/W4 真机结果与限制见 §10/§11/§12/§13。目标机 `win`：Windows 11 专业工作站版、OpenSSH Server、PowerShell 5.1、WSL2（`docker-desktop` x86-64）。
 >
 > 相关：[CROSS_PLATFORM.md](CROSS_PLATFORM.md)（§4 ABI、§5 平台抽象、§6 SSH→Windows 验证、§7 W0–W5）、[PE64_DESIGN.md](PE64_DESIGN.md)、[X64_BACKEND.md](X64_BACKEND.md)、[1.0_PLAN.md](1.0_PLAN.md)。
 
@@ -12,13 +12,13 @@
 - **W1**（已完成，见 §10）：`args()`、stdin `read_line`、环境变量、堆（VirtualAlloc bump）、`read_file`/`write_file`、`clock`/`monotonic_ms`/`sleep`、`exec`（CreateProcessW+管道）；全部 H 核心语言/标准库语义（复用现有 x64 生成器）。
 - **W2**（已完成，见 §11）：线程（CreateThread + TLS 线程身份）、`spawn`/`JoinHandle`、`Channel<T>`（无界/有界/try/close）、worker panic 捕获、`test` 模式（test block 在 worker 线程运行，`FAILED: msg` 捕获，输出/退出码与 Linux 一致）。同步原语（`Mutex`/`RwLock`/`Condvar`/`Once`）**未**在 W2 实现，仍按目标诊断拒绝。
 - **W3**（已完成，见 §12）：Winsock 2（`ws2_32.dll`）TCP/DNS/IPv6（`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect`；主机名经系统 `getaddrinfo`，IPv4/IPv6 字面量与 `localhost` 共享 Linux 分类逻辑，错误文本与 Linux/ARM64 对齐；`H_RESOLV_CONF`/`H_DNS_PORT` 为 Linux 专有钩子）；JSON/Map 运行时沿用 x64 共享实现（W0 起已可用，真机复验）。
-- **W4**：FFI（`LoadLibraryW`/`GetProcAddress`、Win64 C ABI 调用点/回调、`--link` DLL 解析）、调试/栈回溯（可选）。
+- **W4**（已完成，见 §13）：FFI（KERNEL32 `GetModuleHandleW`/`LoadLibraryW` + `GetProcAddress` + `FreeLibrary` 动态加载、Win64 C ABI 调用点、`--link` DLL 解析、`--include`/`--ffi-abi`、`#[link_name]`）；Win64→H 回调、变参（variadic）与调试/栈回溯未实现（按诊断拒绝/文档说明）。
 - **W5**：图形/音频后端（User32/GDI32/WinMM，见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §5.3）。
 
 ## 2. 目标接入与构建管线
 
 - **target 解析**（已实现）：`src/main.cpp` 接受 `x86_64-windows`（别名 `x86-64-windows`、`x64-windows`、`win64`）；`--target` 缺省仍为 host；`hydrogen build --target=x86_64-windows` 的默认输出名为 `<stem>.exe`（显式 `-o` 原样使用）；`hydrogen run --target=x86_64-windows`（及 `test --target=x86_64-windows`）在非 Windows 主机上给出清晰错误并以非零退出，不会尝试运行 PE（`run` 的提示指向 `hydrogen build --target=x86_64-windows -o prog.exe` 与 `tests/tools/remote_run.py`；W2 起 `test --target=x86_64-windows` 提示用 `hydrogen build --test-mode --target=x86_64-windows -o tests.exe` 构建 test-block 运行器 PE 并在 Windows 上运行，`hydrogen build --test-mode` 为新增的构建标志）。
-- **代码生成复用**（已实现）：`X64Codegen` 继续使用 `x64::Asm` 发射全部代码/数据；`X64Target::Linux | Windows`（`src/x64.hpp`）经 `X64Codegen::generate(testMode, target)` 传给 `emitX64Runtime` 与 `emitX64Start`（默认 Linux，既有调用者不变）；所有 H→H ABI、闭包、泛型、trait、Map/方法等生成逻辑**不变**（H 内部 ABI 跨平台统一，见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §4.1）。Windows 目标下 W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec`、W2 的 `spawn`/`channel`/`Channel` 方法/`JoinHandle::join`/test 模式与 W3 的 `tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect` 直接复用现有调用方生成逻辑、调用同名 `h_rt_*` 标签（由 `emitX64WinIoRuntime` / `emitX64WinThreadRuntime` / `emitX64WinNetRuntime` 提供的 KERNEL32/SHELL32/WS2_32 版本）；`extern "C"`/FFI、同步原语（`Mutex`/`RwLock`/`Condvar`/`Once`）、原子/裸指针/布局（W4/系统切片）仍给出清晰的 `x86_64-windows target` 诊断且不写二进制。
+- **代码生成复用**（已实现）：`X64Codegen` 继续使用 `x64::Asm` 发射全部代码/数据；`X64Target::Linux | Windows`（`src/x64.hpp`）经 `X64Codegen::generate(testMode, target)` 传给 `emitX64Runtime` 与 `emitX64Start`（默认 Linux，既有调用者不变）；所有 H→H ABI、闭包、泛型、trait、Map/方法等生成逻辑**不变**（H 内部 ABI 跨平台统一，见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §4.1）。Windows 目标下 W1 的 `args()`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`clock`/`sleep_ms`/`exec`、W2 的 `spawn`/`channel`/`Channel` 方法/`JoinHandle::join`/test 模式与 W3 的 `tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`/`tcp_connect` 直接复用现有调用方生成逻辑、调用同名 `h_rt_*` 标签（由 `emitX64WinIoRuntime` / `emitX64WinThreadRuntime` / `emitX64WinNetRuntime` 提供 KERNEL32/SHELL32/WS2_32 版本）；`extern "C"`/FFI（W4）复用同一 `NativeFfiOptions`：`--include` 头文件原型解析与签名/ABI 推断、`--ffi-abi` 覆盖、`--link` 在 Windows 上映射为 DLL 名；非 FFI 构建的导入表与入口 `h_entry` 逐字节不变，FFI 构建额外导入 KERNEL32 4 个动态加载函数并以 `h_win_ffi_entry` 为 PE 入口（见 §13）。同步原语（`Mutex`/`RwLock`/`Condvar`/`Once`）、原子/裸指针/布局（系统切片）仍给出清晰的 `x86_64-windows target` 诊断且不写二进制。
 - **PE64 输出**（已实现于 `src/x64_win.cpp`；`x64::Asm::buildPe64(entryLabel, imports, options)`）：
   1. 输入：`entryLabel`（`h_entry`）、目标 imports（DLL → 函数名列表）、PE `Options`。
   2. 布局：`.text` = 代码（`Asm::code`）+ 末尾 8 字节对齐的导入 stub 区（每个 import 一个 8 字节槽）；`.data` = `Asm::data`（字符串/全局；含 `h_heap_ptr`/`h_heap_end`/`h_argc`/`h_argv` 等）；PE 入口 = `.text` 中 entryLabel 偏移。
@@ -71,15 +71,15 @@
 - 文件（W1，已实现）：`CreateFileW`/`ReadFile`/`WriteFile`/`CloseHandle`/`GetFileAttributesW`（目录识别；未使用 `SetFilePointerEx`/`GetFileSizeEx`/`DeleteFileW`）；UTF-8↔UTF-16（`MultiByteToWideChar`/`WideCharToMultiByte`，CP_UTF8；非法 UTF-8 或超长路径按无法打开报错）；错误文本与 Linux 一致（见 §10.3）。
 - 时间（W1，已实现）：`GetSystemTimeAsFileTime` → `now_ms`（Unix 纪元 ms）；`QueryPerformanceCounter`/`QueryPerformanceFrequency` → `monotonic_ms` 与 `clock`；`Sleep` → `sleep_ms`。
 - 进程（W1，已实现）：`CreatePipe` + `CreateProcessW`（`STARTF_USESTDHANDLES`，stdout 走管道，stdin/stderr 用 `DuplicateHandle` 可继承副本）+ `ReadFile` 至 EOF + `WaitForSingleObject` + `GetExitCodeProcess` 实现 `exec` 返回 stdout/退出码（语义与限制见 §10.3/§10.5）。
-- FFI（W4）：`LoadLibraryW`/`GetProcAddress` 替代 ELF DSO 校验；`extern "C"` 按 Win64 ABI；`--link` 解析 `.dll`/导入库名称；回调生成 Win64→H ABI 适配器。
+- FFI（W4，已实现，见 §13）：`GetModuleHandleW`/`LoadLibraryW` + `GetProcAddress` + `FreeLibrary` 替代 ELF DSO 校验；`extern "C"` 按 Win64 ABI（位置式参数寄存器映射、32B shadow space、栈参数从 `[RSP+32]` 起）；`--link` 映射 DLL（`foo`→`foo.dll`、`c`/`m`→`ucrtbase.dll`、`*.dll`/路径原样，默认附加 `ucrtbase.dll`）；`--include` 解析头文件原型（编译期签名校验）、`--ffi-abi` 覆盖；未解析 DLL/符号在启动期 panic；Win64→H 回调与 variadic 未实现。
 - 图形/音频（W5）：见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md) §5.3（User32/GDI32 DIB + WinMM waveOut；WndProc 为 Win64 回调）。
 
 ## 4. 目标差异与测试策略
 
 - **纯语言夹具**：`tests/x64/*.hy` 在 Windows 上应输出与 Linux 一致（argv 数量/内容、panic 文本、退出码一致）；用 `remote_run.py --platform windows --target x86_64-windows --suite x64` 在真实 Windows 运行；必要时用 `.win.out/.win.exit/.win.err` 覆盖（须记录理由）。
 - **平台内建夹具**（路径/环境/进程/时间/网络/文件权限）：Windows 语义不同的用 `.win.*` 覆盖或单独 `tests/windows/` 夹具；不弱化 Linux golden。
-- **结构验证**（已实现）：`tests/windows/run_windows_tests.py` 在 Linux 本地构建全部 25 个 `tests/windows/*.hy` 夹具（其中 3 个 test-mode 夹具用 `--test-mode` 构建），独立解析 PE：头/节/导入目录/ILT/IAT/Hint-Name/KERNEL32 33 个 + SHELL32 1 个导入（2 个 DLL 描述符 + 终止符；IAT 8*(34+2)=288 字节）/`FF 25 rel32` 桩与 IAT 目标/`h_entry` 指令序列与 ExitProcess 调用/无重定位与非 ASLR/段大小；并检查 CLI（`--target` 别名、默认 `.exe`、Linux ELF 不变、`run`/`test` 诊断、W1 内建构建成功、W2 spawn/channel/test-mode 构建成功、sync 与 W3 tcp 与 FFI 的清晰拒绝、未知目标诊断），再编译运行 `tests/tools/x64_pe_test.cpp`（`buildPe64` 单测，含 Abs64+DIR64、未对齐拒绝、RIP 相对 `movAbs`、重复/未定义 import 等；元数据加固后 60 项）。`--host win` 额外用 `remote_run.py` 在真实 Windows 上跑全部夹具（含 196608 字节单次写出的大输出，经 `--expect-out-file` 比较，以及 W1 夹具的 `.args`/`.in` 传输，test-mode 夹具经 `.flags` 传 `--test-mode`）。
-- **真实运行在 `win` 上做（Windows 11）**：`remote_run.py --host win --target x86_64-windows --platform windows --fixture tests/windows/hello.hy` 等；`--suite x64` 可跑 `tests/x64/*.hy` 中在 Windows 目标可构建的全部 152 个夹具（W1 后包含 `args`/`clock_epoch`/`io`/`runtime_io_edges`/`sys_builtins`；后两者有 `.win.out` 覆盖，见 §10.4；W2 后新增 `bounded_channel_*`/`channel*`/`thread*`/`threads*`/`unbounded_channel_try_send`/`dyn_trait_containers`/`iterator_early_exit` 等 20 个）；其余 60 个夹具依赖同步原语/原子/裸指针/TCP/FFI，仍按设计给出清晰的 `x86_64-windows target` 诊断。**注意**：主机上的 360 Safe 会把部分新构建的未签名 EXE 判为病毒并拦截/隔离（现象见 §7.3），测试前需与用户协调把远程测试目录（`%TEMP%/hydrogen-remote` 或 `HYDROGEN_REMOTE_DIR`）加入白名单；不要关闭或绕过安全软件，也不要在报毒期间反复执行新 EXE。
+- **结构验证**（已实现）：`tests/windows/run_windows_tests.py` 在 Linux 本地构建全部 44 个 `tests/windows/**/*.hy` 夹具（25 个 W0–W2 夹具，其中 3 个 test-mode 夹具经 `.flags` 传 `--test-mode`；19 个 `tests/windows/ffi/` W4 夹具 = 11 个运行夹具 + 8 个编译期拒绝夹具），独立解析 PE：头/节/导入目录/ILT/IAT/Hint-Name/KERNEL32 33 个 + SHELL32 1 个导入（非 FFI；2 个 DLL 描述符 + 终止符；IAT 8*(34+2)=288 字节）或 KERNEL32 37 个 + SHELL32 1 个（FFI 构建额外含 `GetModuleHandleW`/`LoadLibraryW`/`GetProcAddress`/`FreeLibrary`；IAT 8*(38+2)=320 字节）/`FF 25 rel32` 桩与 IAT 目标/非 FFI `h_entry` 指令序列与 ExitProcess 调用（FFI 构建为 `h_win_ffi_entry` → `h_rt_ffi_init` → `h_entry` 包装器）/无重定位与非 ASLR/段大小/FFI `.data` 中的 UTF-16 DLL 名与 `FFI: ...` panic 消息；编译期拒绝夹具校验退出码 1、诊断子串且不写二进制；并检查 CLI（`--target` 别名、默认 `.exe`、Linux ELF 不变、`run`/`test` 诊断、W1 内建构建成功、W2 spawn/channel/test-mode 构建成功、W4 FFI Windows 构建成功、sync 与 W3 tcp 的清晰拒绝、未知目标诊断），再编译运行 `tests/tools/x64_pe_test.cpp`（`buildPe64` 单测，含 Abs64+DIR64、未对齐拒绝、RIP 相对 `movAbs`、重复/未定义 import 等；`x64_win.cpp` 未改，单测保持通过）。`--host win` 额外用 `remote_run.py` 在真实 Windows 上跑全部 35 个 golden 夹具（24 个 W0–W2 + 11 个 W4 FFI 运行夹具，经 `.flags`/`.err`/`.exit` 传递选项与 panic 期望）以及 196608 字节大输出（经 `--expect-out-file` 比较）。
+- **真实运行在 `win` 上做（Windows 11）**：`remote_run.py --host win --target x86_64-windows --platform windows --fixture tests/windows/hello.hy` 等；`--suite x64` 可跑 `tests/x64/*.hy` 中在 Windows 目标可构建的全部 158 个夹具（W1 后包含 `args`/`clock_epoch`/`io`/`runtime_io_edges`/`sys_builtins`；后两者有 `.win.out` 覆盖，见 §10.4；W2 后新增 `bounded_channel_*`/`channel*`/`thread*`/`threads*`/`unbounded_channel_try_send`/`dyn_trait_containers`/`iterator_early_exit` 等 20 个；W4 后新增 6 个 FFI 夹具：`extern`/`ffi_abi_override`/`ffi_float`/`ffi_libc`（带 `.win.out` 覆盖以记录 LLP64 `long` 差异）/`ffi_link_name`/`ffi_string`）；其余 75 个夹具依赖同步原语/原子/裸指针/系统切片/TCP，仍按设计给出清晰的 `x86_64-windows target` 诊断。**注意**：主机上的 360 Safe 会把部分新构建的未签名 EXE 判为病毒并拦截/隔离（现象见 §7.3），测试前需与用户协调把远程测试目录（`%TEMP%/hydrogen-remote` 或 `HYDROGEN_REMOTE_DIR`）加入白名单；不要关闭或绕过安全软件，也不要在报毒期间反复执行新 EXE。
 - **真实 Windows 验证**：`win` 主机（OpenSSH + PowerShell 5.1）；`remote_run.py --transport-test --exe ... --expect-exit/--expect-out` 可用于任意 PE 冒烟；`pe64_run_smoke` 已实测导入/退出码。
 - **非目标**：Windows ARM64（1.x）、DLL 导出、SEH/C++ 异常、`.pdata` 展开（调试/回溯 L1 可选）、MSVC CRT/libc 依赖、图形驱动/GPU；不依赖 Wine。
 
@@ -90,8 +90,8 @@
 | **W0**（已完成，见 §7） | target 接入；`buildPe64`；`h_entry`；Windows 版 `h_rt_write`/`h_rt_exit`/`h_rt_alloc`（+ 复用 panic）；最小 imports（ExitProcess/WriteFile/GetStdHandle/VirtualAlloc） | 真机：hello stdout 正确、退出码 0；panic 退出 101 且 stderr `panic: boom`；assert/exit/eprintln/UTF-8/空输出/纯语言运行时/大输出通过；PE 结构测试（本地）；ARM64 364 / golden 237 / x64 130 / corpus 145 回归不变 |
 | **W1**（已完成，见 §10） | args（CommandLineToArgvW+UTF-8）、stdin、env、文件、时间、exec、W2 诊断保持 | 真机：`tests/windows/` 16 golden 夹具 + 196 KiB 大输出通过（含 args/env/stdin/files/time/clock/exec）；`remote_run.py --suite x64` 的 132 个可构建夹具全绿；`.win.*` 覆盖记录见 §10.4 |
 | **W2**（已完成，见 §11） | 线程（CreateThread + TLS 线程身份）、`spawn`/`JoinHandle`、`Channel<T>`（无界/有界/try/close）、worker panic 捕获、test 模式（`--test-mode`）；同步原语仍拒绝 | 真机：`tests/windows/` 25 夹具（含 5 个 W2 线程/Channel/panic + 3 个 test-mode）+ 大输出通过；`remote_run.py --suite x64` 的 152 个可构建夹具全绿；`tests/x64/run_x64_tests.py` 的 Windows W2 构建/拒绝检查通过；stability 44/0 |
-| **W3**（已完成，见 §12） | Winsock 2 TCP/DNS/IPv6 网络运行时（共享主机分类/错误文本辅助）；JSON/Map 沿用共享运行时 | 真机：7 个 W3 TCP 夹具（回环 listen/accept/read/write/close、32 KiB 批量、peer-closed、错误文本、数字主机名、localhost 别名、重复 connect）+ `tests/x64` 全部 160 个 Windows 可构建夹具 + 31 golden 夹具通过；`tests/x64/run_x64_tests.py` 294 项；本地 windows 534 / 真机 536 项 |
-| **W4** | FFI DLL/LoadLibrary/回调、栈回溯可选 | FFI 夹具真机通过（DLL 可构建于 Windows 或预置测试 DLL） |
+| **W3**（已完成，见 §12） | Winsock 2 TCP/DNS/IPv6 网络运行时（共享主机分类/错误文本辅助）；JSON/Map 沿用共享运行时 | 真机：7 个 W3 TCP 夹具（回环 listen/accept/read/write/close、32 KiB 批量、peer-closed、错误文本、数字主机名、localhost 别名、重复 connect）+ `tests/x64` 相关夹具 + 31 golden 夹具通过；真机计数见 §12.4 合并后最终记录 |
+| **W4**（已完成，见 §13） | FFI DLL/LoadLibrary/GetProcAddress/Win64 ABI/`--link`/`--include`/`--ffi-abi`；回调/variadic/栈回溯未实现 | 真机：`tests/windows/ffi/` 11 个运行夹具（kernel32 6 参数栈参数、`ldexp` 混合参数、Bool/Bool 参数/CStr/字符串/浮点、缺失符号/DLL panic）全部通过；`tests/run` FFI 夹具 2/3 可在 Windows 运行；真机计数见 §13.4 合并后最终记录 |
 | **W5** | User32/GDI32/WinMM 图形/音频、无头帧缓冲 | 无头像素 golden（SSH 可验）；真实窗口/音频在交互桌面手动验证（SSH Session 0 不可见） |
 
 ## 6. 风险
@@ -443,3 +443,104 @@ W0/W1 的 24 个 KERNEL32 + SHELL32 `CommandLineToArgvW` 保持不变，合计 K
 - `docs/CHANGELOG.md`：新增 Windows W3 条目（功能、导入表 WS2_32 12 个 → 共 46 个/3 DLL、真机与本地计数、限制摘要，含 v4-mapped 与 SRW/net 初始化说明）。
 - `docs/SPEC.md`：§9 内建语义无需修改（Windows TCP 内建语义与 Linux/ARM64 对齐；平台差异见本文 §12.5）。
 - `docs/X64_BACKEND.md`：更新 Windows 状态引用（W3 已完成，交叉引用本文 §12）。
+## 13. W4 实施结果（2026-12-20）
+
+分支 `feat/win-w4`（基线 `main` `776022c`；未 push；并行 W3 Winsock 在另一 worktree/分支，由 lead 合并时解冲突）。
+
+### 13.1 提交与文件
+
+- `src/native_ffi.hpp` / `src/native_ffi.cpp`：
+  - 新增 Windows FFI 链接计划 `WindowsFfiLinkPlan` 与 `resolveWindowsFfiLibraries()`：`--link`/`[ffi] libs` 值 → DLL 名列表（`c`/`m`/`crt`/`ucrt`/`ucrtbase` → `ucrtbase.dll`；`msvcrt` → `msvcrt.dll`；其他裸名 `foo` → `foo.dll`；`*.dll` 或 `.dll` 路径原样；ELF/静态库值 `.so`/`.a`/`.dylib`/`.lib`/`.o`/`.obj` 或带路径分隔符 → 编译期清晰错误；大小写不敏感去重；默认附加 `ucrtbase.dll`，对应 Linux 的隐式 libc/libm）。
+  - 新增 `ffiWindowsSlotLabel()`：`h_ffi_slot_<sanitized symbol>`（与 `ffiPltLabel` 相同的字符清洗），作为数据槽保存 `GetProcAddress` 解析出的函数指针。
+  - `externAbiTargetProblem()` 对 `x86_64-windows` 接受 `"C"`/`"win64"`（Win64 别名），拒绝 `"sysv"`/`"aapcs64"`（逐目标诊断）；不再返回旧的 "extern \"C\" functions / FFI are not supported by the x86_64-windows target yet"。
+- `src/x64_codegen.cpp`（FFI 局部区域，尽量集中以便与 W3 合并）：
+  - 移除 Windows 的 `extern "C"`/FFI 整体拒绝；FFI 初始化按目标分支：Windows 调 `resolveWindowsFfiLibraries` 得 `winFfiDlls_`（不再构造 ELF `DT_NEEDED`/`DT_RUNPATH` 或 `h_ffi_tcb`/`h_ffi_prev_state`）；Linux 路径逐字节不变。
+  - `ensureFfiImport()`：Windows 使用数据槽标签替代 `h_plt_*`，以 0 初始化全局槽（`addGlobal`）；与 Linux 共用原型/表/`--ffi-abi` 优先级与冲突诊断；Windows 上未显式 `--ffi-abi` 覆盖时把已知 `long` 返回函数 `atol`/`labs`/`strtol` 特判为 `S32`（LLP64：Windows `long` 为 32 位，共享内建表按 LP64 记为 `S64`）。
+  - `emitExternCall()`：按 `target_ == X64Target::Windows` 选择 Win64 或 System V 参数布局；返回值转换（`Int`/`Bool`/`Float`/`String`/`Unit`）两目标共用。Linux 的 `h_rt_ffi_enter`/`h_rt_ffi_leave` 桥只对 Linux 发射；Windows 无需 FS 桥（运行时线程身份走 TLS）。
+  - `emitFfiRuntime()`：新增 `emitWinFfiInit()`（`emitFfiRuntime` 内 FFI-only 分支，非 FFI 程序不发射）：`h_rt_ffi_init` + `h_win_ffi_entry` + 按需的数据（DLL 名 UTF-16LE、符号名、失败消息、`h_ffi_win_dll_<i>`/`h_ffi_win_loaded_<i>`/`h_ffi_win_fail_msg` 全局）。
+  - `run()` Windows 构建：导入表在 FFI 构建时追加 KERNEL32 `GetModuleHandleW`/`LoadLibraryW`/`GetProcAddress`/`FreeLibrary`（非 FFI 构建导入表逐字节不变）；PE 入口 `h_win_ffi_entry`（非 FFI 仍 `h_entry`）。
+  - `emitExternCall` 之外 FFI 原型校验：对 Windows 上存在已解析 variadic 原型的 extern 声明直接 `CompileError` 拒绝（"variadic C functions are not supported by the x86_64-windows target yet ..."）。
+- `src/main.cpp`：仅帮助文本/注释（Windows FFI 与 `--link` DLL 映射说明，移除"FFI 不支持"描述）；构建管线本身不变（`X64Codegen` 已复用 `NativeFfiOptions`）。**未改动** `src/sema.cpp`（`extern "win64"` 仍由 Sema 全局拒绝，见 §13.5）。
+- `tests/windows/ffi/`（19 个 `.hy` 夹具：11 个运行夹具 + 8 个编译期拒绝夹具）：
+  - 运行金夹具：`crt_basic`（`strlen`/`atoi`/`abs`/`strcmp`/`strncmp`/拼接字符串/UTF-8）、`crt_math`（`sin`/`cos`/`sqrt`/`pow`/`fabs`/`floor`/`ceil`/`fma`/`ldexp`）、`link_name`（`#[link_name]` 映射 `strlen`/`atoi`，`--link msvcrt`）、`abi_override`（`--ffi-abi atoi=u32`）、`cstr_null`（`getenv` 缺失值 `NULL` → 空 String、`strerror(2)` 经典 CRT CStr 返回）、`bool_ret`（Bool 返回归一化；本地 `boolret.h`）、`bool_arg`（Bool 参数降为 0/1）、`kernel32_stack`（4 个寄存器参数 + 2 个栈参数 `MultiByteToWideChar`，`[RSP+32]`/`[RSP+40]`）、`link_path`（`--link C:/Windows/System32/ucrtbase.dll` 绝对路径）、`missing_symbol`（未解析符号启动期 panic + exit 101）、`missing_library`（无法加载 DLL 启动期 panic + exit 101）。
+  - 编译期拒绝夹具（`.err` + `.flags`，无 `.out`）：`abi_sysv`、`abi_aapcs64`、`abi_win64`（Sema 全局拒绝）、`variadic`（variadic 原型）、`link_so`/`link_bad_path`（ELF/路径 `--link` 值）、`include_required`（缺 `--include`）、`bad_sig`（原型签名不匹配）。
+  - 辅助头：`winkernel.h`（Win32 原型，构建主机无 Windows SDK）、`boolret.h`、`badsig.h`、`variadic.h`；运行夹具经 `.flags` 传 `--include`/`--link`/`--ffi-abi`，panic 夹具经 `.out`（空）/`.exit`（101）/`.err` 期望。
+- `tests/windows/run_windows_tests.py`：夹具清单扩至 44 个（25 个 W0–W2 + 19 个 W4）；`build_windows` 读取夹具 `.flags`；`check_pe(..., ffi=)` 校验非 FFI 导入表 KERNEL32 33 + SHELL32 1（IAT 8*(34+2)=288B）与 FFI 导入表 KERNEL32 37 + SHELL32 1（IAT 8*(38+2)=320B，含 4 个动态加载函数）/桩数一致；FFI 入口校验 `h_win_ffi_entry`（`sub rsp,0x28; call h_rt_ffi_init; add rsp,0x28; jmp h_entry`）与 `h_rt_ffi_init` 的 `sub rsp,0x28` 序言、`h_entry` 序言；FFI 夹具 `.data` 检查 UTF-16LE `ucrtbase.dll` 与 `FFI: ` 消息；拒绝夹具校验 exit 1 + 诊断 + 无二进制；CLI 的 `cli/extern-rejected` 改为 `cli/ffi-builds`（`--include stdlib.h --link msvcrt` 成功构建 PE，含 4 个动态加载导入、UTF-16LE `msvcrt.dll` 与 `FFI: ` 消息）。
+- `tests/x64/run_x64_tests.py`：移除 `ffi/windows-target-unsupported`；ABI 用例新增 `windows` 目标的 `sysv`/`aapcs64`/`win64` 拒绝检查；新增 `test_windows_ffi_builds`（5 个真实 `tests/x64` FFI 夹具的 Windows PE 构建 + 动态加载导入/UTF-16LE DLL 名/符号名检查，非 FFI PE 不含动态加载导入，缺 `--include`、ELF `--link`、variadic 原型 3 个拒绝诊断；共 9 项）。
+- `tests/x64/ffi_libc.win.out`：记录 `tests/x64/ffi_libc.hy` 在 Windows 上 `labs(-9000000000)=410065408` 的 LLP64 差异（Linux 为 9000000000）；Linux golden 不变。
+- `tests/tools/remote_run.py`：`.env`（`KEY=VALUE` 行）注入 Linux/WSL/Windows 运行脚本（POSIX `export` / PowerShell `$env:`）；其余行为不变（兼容既有调用与 selftest）。
+- `docs/WINDOWS_BACKEND.md`：本节与 §1/§5/§10 交叉引用/状态更新；README/SPEC/CHANGELOG 同步建议见 §13.6。
+
+### 13.2 导入表与 PE 入口
+
+- 非 FFI 构建：导入表与 W2 完全相同（KERNEL32 33 个 + SHELL32 1 个；IAT 288 字节；`.idata` 目录大小 60 字节；PE 入口 `h_entry`）；每个 fixture 的 `pe/...: imports`/`iat-dir`/`stubs`/`entry` 检查保持通过。
+- FFI 构建（仅当程序声明至少一个 `extern "C"`/extern 函数时）：额外导入 4 个 KERNEL32 项 → KERNEL32 37 个 + SHELL32 1 个；IAT `8*(38+2)=320` 字节；`.text` 末尾追加 4 个 `FF 25 rel32 90 90` 桩；PE `AddressOfEntryPoint` 指向 `h_win_ffi_entry`（`sub rsp,0x28; call h_rt_ffi_init; add rsp,0x28; jmp h_entry`），`h_entry` 序列本身不变。
+
+| DLL | 新增函数 | 用途 |
+|---|---|---|
+| KERNEL32.dll | GetModuleHandleW | 取已加载模块句柄（ucrtbase/msvcrt/kernel32 等已加载 DLL；失败再 `LoadLibraryW`） |
+| KERNEL32.dll | LoadLibraryW | 加载 `--link` 指定的 DLL（记录所有权以便失败回滚 `FreeLibrary`） |
+| KERNEL32.dll | GetProcAddress | 按 `#[link_name]`/符号名解析每个导入函数，写入 `h_ffi_slot_<symbol>` |
+| KERNEL32.dll | FreeLibrary | 仅启动失败时释放本次 `LoadLibraryW` 加载的模块（成功路径不卸载） |
+
+### 13.3 Win64 FFI 语义（与 Linux 对齐点/差异）
+
+- **ABI 校验**：`extern "C"` 在 `x86_64-windows` 即 Win64 ABI；`extern "win64"` 在后端 `externAbiTargetProblem` 中作为别名接受，但 Sema 仍在全局拒绝 `"win64"`（"extern \"win64\" ABI is not supported yet ..."，未改 Sema，见 §13.5）；`extern "sysv"`/`extern "aapcs64"` 由后端给出逐目标诊断。
+- **头文件/原型**：完全复用共享 `parseFfiHeaders`/`checkFfiSignature`：`--include`（或 `[ffi] includes`）必需；原型逐参数/返回类型校验（Int↔C 整数/指针类、Float↔`double`、Bool↔`bool`/`_Bool`、String↔`char*`、Unit↔`void`；`float` 拒绝）；不匹配为编译错误（退出 1，不写二进制）。Windows 构建主机为 Linux，`--include` 的 `string.h`/`stdlib.h`/`math.h` 来自构建主机头文件（仅供原型/ABI 推断）；Win32 原型可用本地头（如 `tests/windows/ffi/winkernel.h`）。`--ffi-abi name=kind` 覆盖优先级不变（CLI 覆盖 > 头文件原型 > 内建表 > H 声明默认）；有已解析 variadic 原型的 extern 声明在 Windows 直接拒绝。
+- **`#[link_name]`**：映射 C 符号名用于 `GetProcAddress`（`tests/windows/ffi/link_name.hy` 实测）。
+- **`--link` 解析**（Windows 无 ELF 校验，不做编译期 DLL/符号检查）：见 §13.1 映射规则；`--link` 为空的 FFI 构建默认仅 `ucrtbase.dll`（对应 Linux 默认 `libc.so.6`+`libm.so.6`）；`[ffi] libs` 同规则。ELF 值（`libc.so.6`、`libfoo.so`、`fake.a`、含路径分隔符的非 `.dll` 等）编译期拒绝。
+- **启动期解析**（`h_win_ffi_entry` → `h_rt_ffi_init`）：按 `--link` 顺序对每个 DLL 调 `GetModuleHandleW`，失败调 `LoadLibraryW`（成功则记 `h_ffi_win_loaded_<i>=1`；`GetModuleHandleW` 命中的记为 0，不释放）；随后对每个导入符号依次在已得模块上 `GetProcAddress`，首个非 NULL 结果写入 `h_ffi_slot_<symbol>`（0 初始化全局），全失败则 `h_rt_panic`：
+  - DLL 加载失败：`panic: FFI: failed to load library '<dll>'`；
+  - 符号未找到：`panic: FFI: symbol '<sym>' not found in linked DLLs (<dll1>, <dll2>, ...)`；
+  - 两条路径都先对本次 `LoadLibraryW` 成功加载的模块调 `FreeLibrary`，再进入 panic（stderr + 退出码 101，与 Linux `panic: ...` 约定一致）。成功时 DLL 保持加载、不调用 `FreeLibrary`（进程生命周期内可用）；每进程仅解析一次（在 `h_main` 之前）。
+- **Win64 调用点（`emitExternCall`）**：
+  - 参数先按源码顺序求值进 8 字节栈槽（String 实参经 `h_rt_str_to_cstr` 复制为 NUL 结尾的 H 堆副本；Float 保留 double 位型；Unit/Never 为 0）。
+  - **位置式寄存器映射**（Microsoft x64 ABI）：位置 `p`（0 起）在 `p<4` 时——Int/Bool/String 用 `RCX`/`RDX`/`R8`/`R9`，Float 用 `XMM0`..`XMM3`（不是独立的整数/浮点计数器）；`p>=4` 的参数按源码顺序写入栈 `[RSP+32+8*(p-4)]`（Float 以 double 8 字节存栈）。例：`ldexp(double, int)` → `x` 在 `XMM0`、`n` 在 `RDX`；`f(int, double, int)` → `RCX`、`XMM1`、`R8`；`MultiByteToWideChar(cp, flags, src, cb, dst, cch)` → 第 5/6 参数 `[RSP+32]`/`[RSP+40]`。
+  - 每次调用都在栈上保留 Win64 要求的 **32 字节 shadow space** `[RSP..RSP+31]`（即使 ≤4 参数），有栈参数时框架大小为 `32 + align16(8*stackArgs)`；H 函数体在 `call` 前保证 `RSP%16==0`，被调 C 函数入口 `RSP%16==8`。参数装载后从数据槽加载函数指针到 `R11` 并 `call R11`（Win64 中 `R11` 为 caller-saved 且不在参数寄存器内；`RBX/RBP/RDI/RSI/R12-R15/XMM6-15` 由 C 被调方保持，H 的槽位在 RBP 帧内）。
+  - 无 FS 桥：Windows 运行时线程身份用 TLS（W2），不切换 FS/TEB；`h_rt_str_to_cstr` 共享同一实现（`emitFfiRuntime` 第一段，两目标都发射）。
+- **返回值**：RAX（整数/指针/Bool/CStr）或 XMM0（Float/double，位型原样）。`Int`：`S32` 符号扩展（`movsx`）、`U32`/`Bool` 零扩展低 32 位、`S64`/`U64`/`Raw` 原样；`Bool`：`mov32` 后 `test` 低 32 位 → `setne` + `movzx8`（与 Linux 路径一致；`bool_ret` 实测）；`String`：`CStr` NULL → 静态空 H String，否则 `h_rt_cstr_to_str` 复制（`cstr_null` 实测）；`Unit` → 0；`Float` → XMM0 原样。返回 ABI 与 H 声明冲突/`--ffi-abi` 非法值诊断同 Linux。
+- **LLP64 差异**：Windows 上 C `long`/`unsigned long` 为 32 位（Linux 为 64 位）。共享内建表按 Linux LP64 记录 `atol`/`labs`/`strtol` 为 `S64`，Windows 后端在无显式 `--ffi-abi` 覆盖时把这三个特判为 `S32`（负值符号扩展正确）。`tests/x64/ffi_libc.hy` 中 `labs(-9000000000)` 因实参 `Int` 被 C `long` 截断为 32 位，Windows 输出 `410065408`（Linux `9000000000`），以 `tests/x64/ffi_libc.win.out` 记录；其余 `strlen`/`atoi`/`abs`/`strcmp`/`strncmp`/拼接/UTF-8 输出与 Linux 一致。其他返回 `long` 的 C 函数请用 `--ffi-abi name=s32`（或选返回 `int64_t`/`size_t`/`long long` 的符号）。
+
+### 13.4 验证结果
+
+本地（ARM64 Linux 主机；`make clean && make -j4` **0 警告**）：
+
+- `python3 tests/run_tests.py`：**618 passed, 0 failed**（与基线一致）。
+- `python3 tests/windows/run_windows_tests.py`（仅本地）：**617 passed, 0 failed**（本地 25 个旧夹具 422 项 + 11 个 FFI 运行夹具 ×17 项（含 `ffi-data`）= 187 + 8 个拒绝夹具 = 8；CLI 由旧 `extern-rejected` 改为 `ffi-builds`，总数 422+187+8=617）。
+- `unshare -rn bash -c 'ip link set lo up 2>/dev/null; python3 tests/x64/run_x64_tests.py'`：**299 passed, 0 failed**（原 288；新增 9 项 Windows FFI 构建/拒绝，新增 3 项 Windows ABI 拒绝，移除 1 项 `windows-target-unsupported`：288+9+3−1=299）。
+- `python3 tests/x64_corpus_audit.py`：**total=200 matched=199 unsupported=1 failures=0**（不变）。
+- `python3 tests/stability_smoke.py`：**44 cases, 0 failures**；`./build/hydrogen fmt --check --quiet` 通过。
+- `make test-dwarf`：**272 passed, 0 failed**；`make test-pe64`：**10 fixtures / 3802 Python checks, 0 failures**（`src/x64.cpp`/`src/x64_win.cpp`/`src/pe64.cpp` 未改）；`X64_TOOLS_DIR=/tmp/x64tools python3 tests/tools/x64_selftest.py`：**ALL CHECKS PASSED**。
+- `python3 tests/tools/remote_run_selftest.py`：**20 passed, 0 failed**（未改动 selftest；`remote_run.py` 的 `.env` 扩展由下方真机 FFI 夹具 `tests/run/ffi_*` 与既有 Linux 夹具覆盖）。
+- `bash tests/run_sanitizers.sh`：按 lead 要求跳过本地 sanitizer（合并后在 main 上统一跑）。
+
+真实 Windows（主机 `win`；运行目录 `F:/H/hydrogen-remote`；未关闭/绕过 AV；无 360 拦截或 HIPS 事件）：
+
+- `python3 tests/windows/run_windows_tests.py --host win --remote-dir F:/H/hydrogen-remote`：**619 passed, 0 failed**（本地 617 + `windows/fixtures` 35 个 golden 夹具（24 个 W0–W2 + 11 个 W4 FFI）+ `windows/large-196kib` 196608 字节大输出）。
+- `python3 tests/tools/remote_run.py --host win --target x86_64-windows --platform windows --remote-dir F:/H/hydrogen-remote --suite x64 --filter <158 个可构建夹具>`：**158 passed, 0 failed, 0 skipped**（W2 的 152 + W4 新增 6 个 FFI 夹具：`extern`、`ffi_abi_override`、`ffi_float`、`ffi_libc`（`.win.out` 覆盖）、`ffi_link_name`、`ffi_string`）；其余 75 个 `tests/x64` 夹具仍因同步原语/原子/裸指针/系统切片/TCP 按设计被清晰拒绝。**重试记录**：该轮首次执行中途作者误在本地执行了 `make clean`（`build/hydrogen` 短暂缺失），导致第 112 个夹具起的 47 个夹具报 `local build failed: cannot run compiler`（属于测试环境操作失误，非 Windows 运行失败；前 111 个全部 PASS）；`make` 恢复后把这 47 个夹具按 3 个并行批次单独重跑，**47/47 全部 PASS**（16+16+15），合并计 158/158。
+- `python3 tests/tools/remote_run.py --host win --target x86_64-windows --platform windows --remote-dir F:/H/hydrogen-remote --suite run --filter '^run/ffi_'`：**2 passed, 1 skipped**（`run/ffi_demo.hy`、`run/ffi_link_name.hy` 真机通过；`run/ffi_abi_aapcs64.hy` 在 Windows 目标上按 ABI 校验拒绝，`--suite run` 非 strict 记为 skip——输出 "extern \"aapcs64\" ABI is not supported for the x86_64-windows target"）。即 `tests/run` 的 3 个 FFI 夹具中 2 个成为 Windows 可运行，1 个（`ffi_abi_aapcs64`）按设计在 Windows 上不可构建。
+- W4 11 个 FFI 运行夹具在真机全部通过，覆盖：字符串参数（`strlen` UTF-8/拼接/空串）、`atoi`/`abs`/`strcmp`/`strncmp`、`ldexp` 混合位置式参数（XMM0+RDX）、`MultiByteToWideChar` 6 参数（2 个栈参数 `[RSP+32]`/`[RSP+40]`，实测 `dst=NULL,cch=0` 查询长度与 `dst=NULL,cch=999` 报错 0 区分栈参数顺序）、`fma`/`pow`/`sin`/`cos` 浮点返回、Bool 返回与 Bool 参数（0/1）、CStr NULL→空串、`strerror(2)`（`No such file or directory`）、`--ffi-abi atoi=u32`、`#[link_name]`（`--link msvcrt`）、`--link` 绝对 `.dll` 路径、未解析符号 panic（`panic: FFI: symbol 'ffi_missing_symbol_xyz' not found in linked DLLs (ucrtbase.dll)`，exit 101）、缺失 DLL panic（`panic: FFI: failed to load library 'no_such_ffi_lib_xyz.dll'`，exit 101）。
+- `tests/x64` 其余真机夹具无回归；360 Safe 在本轮真机运行期间未拦截任何新 PE。
+
+### 13.5 限制与偏差（诚实清单）
+
+- **回调（Win64→H ABI 适配）未实现**：H 的 `extern "C"` 参数类型仍仅限 Int/Float/Bool/String（Sema/共享原型校验），无法把 H 函数作为回调指针传入 C；DLL 回调/窗口过程留待 W5/后续阶段。
+- **variadic 不支持**：Win64 变参要求浮点实参同时复制到 GPR 与 XMM0-3 并依赖寄存器保存区/`va_list` 布局；Windows 上带已解析 variadic 原型的 extern 声明直接编译错误（清晰诊断）（`tests/x64` 的 `ffi_dso.hy` 等基于固定原型；`printf`/`snprintf` 为 variadic 原型，不可在 Windows 上直接声明）。无原型的变参函数无法检测（C 头文件声明为 `f()` 时按无参处理，与共享解析器一致）。
+- **无编译期 DLL/符号校验**：构建主机无法解析 Windows PE 导出表（Linux 主机无 Windows loader；本轮未实现 PE export 解析）；`--link` 拼写错误或符号名错误在**运行期启动**才 panic（exit 101，含 DLL 列表/符号名）。成功路径不校验 / 不卸载 DLL；不检查 DLL 是 32/64 位（由 Windows loader 报错，`LoadLibraryW` 失败 → `failed to load library`）。
+- **`extern "win64"` 别名**：后端 `externAbiTargetProblem` 已接受 `win64`（Windows 目标），但 `src/sema.cpp` 仍全局拒绝 `"win64"`（"is not supported yet"），本轮未改 Sema（不在允许文件集）；Windows 上实际可用写法为 `extern "C"`。`tests/x64` / `tests/windows/ffi/abi_win64` 断言该清晰拒绝。
+- **LLP64 `long`**：见 §13.3；`atol`/`labs`/`strtol` 特判为 `S32`；其他 `long` 返回函数需 `--ffi-abi name=s32`（或换 64 位符号）；`tests/x64/ffi_libc.hy` 的 `labs(-9000000000)` 被 32 位 `long` 截断（`.win.out` 记录）。
+- **C 类型范围**：只支持共享 FFI 标量子集（Int/Float/Bool/String/Unit；C `float` 不支持；结构体按值/指针、函数指针、`long double` 等由共享头解析器跳过或拒绝）；无裸指针/引用类型（Windows 尚无系统切片/ptr 类型）。
+- **字符串**：String 实参经 `h_rt_str_to_cstr` 复制到 H 堆（NUL 结尾，C 不可 free、不回收）；每次调用分配；CStr 返回复制为 H String（NULL → 空串）；非法 UTF-8 字节原样保留（与 Linux FFI 一致，无编码转换）。C 函数写入的缓冲区指针仅能以 `Int` 传递（Windows 无裸指针 FFI 类型），不能直接读写 C 缓冲。
+- **栈/返回约定**：仅覆盖标量返回（RAX/XMM0）；结构体返回/按值参数未支持；支持任意数量栈参数与混合位置（位置 0–3 寄存器、≥4 栈），实测 6 参数（2 栈）与混合 `ldexp`；未单独实测 >6 参数或 ≥5 个 Float 参数（按同一位置式规则生成，栈参数 offset `32+8*(p-4)`）。Win64 要求 32B shadow space 已满足，所有调用前 RSP%16==0。无 SEH/unwind/`.pdata`（C 异常、`longjmp` 跨 H 帧、C 回调栈展开不支持；同 W0–W2 限制）。
+- **Bool 返回归一化**：测试低 32 位（`mov eax,eax; test rax,rax; setne al`，与 Linux 路径一致）；C `_Bool` 只保证低 8 位，若 C 返回 `_Bool` 且高 24 位脏可能误判——本轮 `bool_ret` 实际调用返回 `int` 的 `strcmp` 并声明为 Bool，不覆盖"真 `_Bool` 高字节脏"情形（Linux x64 FFI 同样如此）。Bool 实参降为 0/1（`bool_arg` 实测）。
+- **进程/线程**：解析在 `h_main` 之前单线程完成；每个 extern 符号一个 8 字节全局槽（可写，PE `.data`），启动后即为该 DLL 函数地址；多线程同时首次调用 extern 无需解析（无竞争）。`--link` 的 DLL 在 `GetModuleHandleW`/`LoadLibraryW` 默认搜索顺序下解析（应用目录、System32、Windows 目录、PATH 等）；未实现 `LoadLibraryEx` 的 `LOAD_LIBRARY_SEARCH_*`、`SetDllDirectory`、`AddDllDirectory` 或从 exe 同目录显式加载的专用逻辑（默认搜索顺序已含应用目录，实测主机通过）。`ucrtbase.dll` 默认要求 Windows 10+（目标机 Windows 11）；未测 Windows 7/8。
+- **测试范围**：真机仅在 Windows 11 (`win`) 上验证；未在 ARM64 Windows、WSL Linux 目标或 Wine 下验证；系统 DLL（`ucrtbase.dll`/`msvcrt.dll`/`kernel32.dll`）版本随系统更新可能改变（本轮结果基于 2026-12-20 主机状态）。`tests/run/ffi_demo.hy` 依赖隐式 `ucrtbase.dll` 提供 `sin`/`cos`（`ucrtbase` 导出，实测通过）。
+- **未做**：Win64→H 回调、C 结构体/数组参数、指针 FFI 类型、DLL 导出符号（仅导入）、调试/栈回溯（可选）、FFI 懒加载/卸载。
+
+### 13.6 文档同步建议（lead 合并时）
+
+- `README.md`：x86-64 Windows 状态更新为 "W0+W1+W2+W4"（W3 若并行合并则按实际）；特性补充 `extern "C"` FFI（KERNEL32 `GetModuleHandleW`/`LoadLibraryW`/`GetProcAddress`/`FreeLibrary`、Win64 ABI、`--include`/`--link` DLL 映射/`--ffi-abi`、`#[link_name]`）；计数更新：`tests/windows` 44 夹具（35 golden + 8 拒绝 + `winkernel.h`/`boolret.h`/`badsig.h`/`variadic.h`），`run_windows_tests.py` 本地 617 / 含真机 619；`tests/x64/run_x64_tests.py` 299/0；`remote_run.py --suite x64` 真机 158/158；`tests/run` FFI 2/3；注明限制（回调/variadic/`win64` 别名/无编译期符号校验/LLP64 `long`）。
+- `docs/CHANGELOG.md`：新增 Windows W4 条目（FFI 功能、导入表 KERNEL32 37 + SHELL32 1（仅 FFI 构建）、`h_win_ffi_entry`/`h_rt_ffi_init`、Win64 位置式 ABI + shadow space + 栈参数、`--link` DLL 映射与 `FFI: ...` panic、测试计数、真机结果、限制摘要，含 `ffi_libc.win.out` 的 LLP64 差异记录）。
+- `docs/SPEC.md`：无需修改（FFI 语法/ABI 语义沿用既有规范；Windows 平台差异见本文 §13.5）。
+- `docs/X64_BACKEND.md`：Windows 状态引用更新为 W0+W1+W2+W4（W3 合并后按实际），交叉引用本文 §13；若其中仍有 "x86_64-windows FFI 不支持" 等过时描述一并更新。
+- `docs/WINDOWS_BACKEND.md`：与 W3 Winsock（§12/§13 编号冲突时由 lead 重编号）合并；§4/§5 中"其余 75 个夹具依赖同步/原子/裸指针/TCP"在 W3 合并后按实际数量调整。

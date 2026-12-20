@@ -28,7 +28,8 @@ Suites:
 Golden files: NAME.out (stdout, compared byte for byte), NAME.exit (default
 0), NAME.err (required stderr substring; when absent stderr must be empty).
 On a Windows remote, NAME.win.out / NAME.win.exit / NAME.win.err override the
-corresponding golden when present.  The Windows run script sets
+corresponding golden when present.  NAME.env (KEY=VALUE lines, '#' comments)
+adds environment variables to the run script.  The Windows run script sets
 HYDROGEN_TEST_ENV=yes and HYDROGEN_TEST_UNICODE='héllo 世界' (UTF-8 in the
 UTF-8-BOM PowerShell script), passes .args as one MS-C-runtime-quoted command
 line (args.line) and redirects .in to stdin.
@@ -195,6 +196,7 @@ class Fixture:
     flags: list[str] = field(default_factory=list)
     args: list[str] = field(default_factory=list)
     stdin_file: Optional[pathlib.Path] = None
+    env: dict[str, str] = field(default_factory=dict)
 
 
 def golden(base: pathlib.Path, suffix: str, platform: str) -> Optional[pathlib.Path]:
@@ -223,6 +225,15 @@ def load_fixture(hy: pathlib.Path, suite: str, platform: str) -> Fixture:
     in_file = base.with_suffix(".in")
     if in_file.exists():
         fx.stdin_file = in_file
+    env_file = base.with_suffix(".env")
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, val = line.partition("=")
+            if sep and key.strip():
+                fx.env[key.strip()] = val.strip()
     return fx
 
 
@@ -477,16 +488,19 @@ class Remote:
                 continue
             (local_dir / pathlib.Path(remote_path).name).write_bytes(p.stdout)
 
-    def execute(self, run_dir: str, is_windows: bool, timeout: int) -> None:
+    def execute(self, run_dir: str, is_windows: bool, timeout: int,
+                env: Optional[dict[str, str]] = None) -> None:
         if is_windows:
             cmd = ('powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '
                    f'"{run_dir}/run.ps1"')
             p = self.ssh(cmd, timeout=timeout)
         elif self.platform == "wsl":
-            p = self.ssh(self.wsl("sh -s"), stdin=(run_dir_script(run_dir)).encode("utf-8"),
+            p = self.ssh(self.wsl("sh -s"),
+                         stdin=(run_dir_script(run_dir, env)).encode("utf-8"),
                          timeout=timeout)
         else:
-            p = self.ssh("sh -s", stdin=(run_dir_script(run_dir)).encode("utf-8"), timeout=timeout)
+            p = self.ssh("sh -s", stdin=(run_dir_script(run_dir, env)).encode("utf-8"),
+                         timeout=timeout)
         if p.returncode != 0:
             raise RemoteError(f"remote execution failed (ssh exit {p.returncode}): "
                               f"{p.stderr.decode('utf-8', 'replace').strip()}")
@@ -497,12 +511,24 @@ class Remote:
         return f"{self.host} ({self.platform})"
 
 
-def run_dir_script(run_dir: str) -> str:
+def env_export_lines(env: Optional[dict[str, str]]) -> str:
+    """POSIX `export KEY='value'` lines for a fixture .env file."""
+    if not env:
+        return ""
+    out = []
+    for key, val in env.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        out.append(f"export {key}={sh_quote(val)}")
+    return ("\n".join(out) + "\n") if out else ""
+
+
+def run_dir_script(run_dir: str, env: Optional[dict[str, str]] = None) -> str:
     """POSIX shell script that executes prog.bin in run_dir and captures outputs."""
     return f"""set -u
 cd {sh_quote(run_dir)} || exit 97
 export HYDROGEN_TEST_ENV=yes
-mkdir -p .hydrogen
+{env_export_lines(env)}mkdir -p .hydrogen
 chmod 700 prog.bin
 if [ -f noexec_fixture ]; then chmod 755 noexec_fixture; fi
 set --
@@ -522,12 +548,18 @@ exit 0
 """
 
 
-def windows_run_script(run_dir: str, has_args: bool, has_stdin: bool) -> str:
+def windows_run_script(run_dir: str, has_args: bool, has_stdin: bool,
+                       env: Optional[dict[str, str]] = None) -> str:
     """PowerShell script that runs prog.exe in run_dir with file capture."""
     lines = [
         "$ErrorActionPreference = 'Stop'",
         "$env:HYDROGEN_TEST_ENV = 'yes'",
         "$env:HYDROGEN_TEST_UNICODE = 'héllo 世界'",
+    ]
+    for key, val in (env or {}).items():
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            lines.append(f"$env:{key} = {ps_quote(val)}")
+    lines += [
         f"$dir = {ps_quote(run_dir)}",
         "Set-Location -LiteralPath $dir",
         "New-Item -ItemType Directory -Force -Path (Join-Path $dir '.hydrogen') | Out-Null",
@@ -630,7 +662,7 @@ def run_fixture(res: Results, remote: Remote, fx: Fixture, target: str,
             binary.rename(uploads[-1])
             uploads.append(local_tmp / "run.ps1")
             (local_tmp / "run.ps1").write_text(
-                windows_run_script(run_dir, bool(fx.args), fx.stdin_file is not None),
+                windows_run_script(run_dir, bool(fx.args), fx.stdin_file is not None, fx.env),
                 encoding="utf-8-sig")
             if fx.args:
                 (local_tmp / "args.line").write_text(
@@ -654,7 +686,7 @@ def run_fixture(res: Results, remote: Remote, fx: Fixture, target: str,
         if remote.dry_run:
             res.skip(fx.name, "dry-run (not executed)")
             return
-        remote.execute(run_dir, is_windows, timeout)
+        remote.execute(run_dir, is_windows, timeout, fx.env)
         download_dir = local_tmp / "capture"
         download_dir.mkdir()
         remote.download([run_dir + "/out.bin", run_dir + "/err.bin", run_dir + "/rc.txt"],

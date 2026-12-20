@@ -9,12 +9,18 @@ Local checks (no Windows needed):
     import directory / ILT / IAT / hint-name entries, KERNEL32 + SHELL32 +
     WS2_32 functions, 8-byte `FF 25 rel32` stubs and their IAT targets, the h_entry
     instruction sequence and its ExitProcess call, no relocations/ASLR
-    bits, ...);
+    bits, ...); W4 FFI fixtures (tests/windows/ffi/) use .flags for
+    --include/--link/--ffi-abi, additionally import the four KERNEL32
+    dynamic-loader functions (GetModuleHandleW/LoadLibraryW/GetProcAddress/
+    FreeLibrary), enter through the h_win_ffi_entry wrapper and carry the
+    UTF-16 DLL names plus "FFI: ..." panic messages in .data; fixtures with a
+    .err and no .out are compile-fail checks (no output binary);
   * CLI surface: --target aliases and default `<name>.exe` output, the
     `x86_64-linux` ELF target still produces an ELF, `run`/`test` diagnostics
     for Windows targets, W1 builtins building for Windows (args/env/stdin/
     files/time/clock/exec), W2 threads/Channel/JoinHandle/test-mode builds
-    (`hydrogen build --test-mode`), W3 Winsock TCP/DNS/IPv6 builds, sync/FFI
+    (`hydrogen build --test-mode`), W3 Winsock TCP/DNS/IPv6 builds, W4
+    extern "C" FFI builds through KERNEL32 (explicit --include/--link), sync
     rejections staying clear, unknown-target help;
   * compiles and runs tests/tools/x64_pe_test.cpp (buildPe64 unit test:
     fixups, stubs, DIR64 relocation path, RIP-relative movAbs, error paths).
@@ -40,6 +46,7 @@ import argparse
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -60,6 +67,11 @@ FIXTURES = [
     "testmode_pass", "testmode_mixed", "testmode_empty",
     "tcp", "tcp_bulk", "tcp_peer_closed", "tcp_errors", "tcp_numeric_hosts",
     "tcp_localhost", "tcp_repeated_connect",
+    "ffi/crt_basic", "ffi/crt_math", "ffi/link_name", "ffi/abi_override",
+    "ffi/cstr_null", "ffi/bool_ret", "ffi/bool_arg", "ffi/kernel32_stack", "ffi/link_path",
+    "ffi/missing_symbol", "ffi/missing_library",
+    "ffi/abi_sysv", "ffi/abi_aapcs64", "ffi/abi_win64", "ffi/variadic",
+    "ffi/link_so", "ffi/link_bad_path", "ffi/include_required", "ffi/bad_sig",
 ]
 GOLDEN_FIXTURES = [
     "hello", "panic", "assert", "exit_code", "eprintln", "utf8", "empty", "pure",
@@ -68,7 +80,14 @@ GOLDEN_FIXTURES = [
     "testmode_pass", "testmode_mixed", "testmode_empty",
     "tcp", "tcp_bulk", "tcp_peer_closed", "tcp_errors", "tcp_numeric_hosts",
     "tcp_localhost", "tcp_repeated_connect",
+    "ffi/crt_basic", "ffi/crt_math", "ffi/link_name", "ffi/abi_override",
+    "ffi/cstr_null", "ffi/bool_ret", "ffi/bool_arg", "ffi/kernel32_stack", "ffi/link_path",
+    "ffi/missing_symbol", "ffi/missing_library",
 ]
+FFI_FIXTURES = [n for n in FIXTURES if n.startswith("ffi/") and n in GOLDEN_FIXTURES]
+# Compile-fail fixtures: tests/windows/ffi/NAME.hy with NAME.err and no
+# NAME.out (built locally only, must exit 1 with the diagnostic and no binary).
+FFI_REJECT_FIXTURES = [n for n in FIXTURES if n.startswith("ffi/") and n not in GOLDEN_FIXTURES]
 # Built with `hydrogen build --test-mode` (the test-block runner is the program).
 TESTMODE_FIXTURES = ["testmode_pass", "testmode_mixed", "testmode_empty"]
 LARGE_BODY = b"0123456789abcdef" * 12288  # matches tests/windows/large.hy
@@ -92,6 +111,9 @@ WS2_32_IMPORTS = [
     "closesocket", "connect", "getaddrinfo", "freeaddrinfo", "WSAGetLastError",
 ]
 ALL_IMPORTS = KERNEL32_IMPORTS + SHELL32_IMPORTS + WS2_32_IMPORTS
+# W4: emitted only for FFI builds (programs declaring extern "C" functions).
+FFI_KERNEL32_IMPORTS = ["GetModuleHandleW", "LoadLibraryW", "GetProcAddress", "FreeLibrary"]
+FFI_ALL_IMPORTS = KERNEL32_IMPORTS + FFI_KERNEL32_IMPORTS + SHELL32_IMPORTS + WS2_32_IMPORTS
 
 
 class Results:
@@ -251,8 +273,9 @@ class Pe:
         raise ValueError("import descriptor table is not terminated")
 
 
-def check_pe(res: Results, name: str, data: bytes) -> None:
+def check_pe(res: Results, name: str, data: bytes, ffi: bool = False) -> None:
     p = f"pe/{name}: "
+    expected_imports = FFI_ALL_IMPORTS if ffi else ALL_IMPORTS
     try:
         pe = Pe(data)
     except Exception as e:  # noqa: BLE001 - report the parse failure as a check
@@ -312,7 +335,8 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
               and (pe.dll_chars & 0x0060) == 0 and (pe.dll_chars & 0x0100) != 0,
               f"reloc={pe.dir(5)} coff=0x{pe.coff_chars:x} dll={pe.dll_chars:x}")
     # Import table: exactly KERNEL32 (W0 + W1 + W2), SHELL32
-    # (CommandLineToArgvW) and WS2_32 (W3 Winsock TCP/DNS/IPv6).
+    # (CommandLineToArgvW) and WS2_32 (W3 Winsock TCP/DNS/IPv6); FFI builds
+    # additionally import the four KERNEL32 dynamic-loader entry points (W4).
     try:
         imports = pe.imports()
         imp_err = ""
@@ -320,7 +344,8 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
         imports = []
         imp_err = str(e)
     got_pairs = sorted((i["dll"], i["function"]) for i in imports)
-    want_pairs = sorted([("KERNEL32.dll", f) for f in KERNEL32_IMPORTS]
+    want_kernel32 = KERNEL32_IMPORTS + (FFI_KERNEL32_IMPORTS if ffi else [])
+    want_pairs = sorted([("KERNEL32.dll", f) for f in want_kernel32]
                         + [("SHELL32.dll", f) for f in SHELL32_IMPORTS]
                         + [("WS2_32.dll", f) for f in WS2_32_IMPORTS])
     res.check(p + "imports",
@@ -330,7 +355,7 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
                          f"dir={pe.dir(1)}")
     iat_rva, iat_size = pe.dir(12)
     res.check(p + "iat-dir",
-              iat_rva != 0 and iat_size == 8 * (len(ALL_IMPORTS) + 3)
+              iat_rva != 0 and iat_size == 8 * (len(expected_imports) + 3)
               and iat_rva % 8 == 0
               and all(iat_rva <= i["iat_rva"] < iat_rva + iat_size for i in imports)
               and len({i["iat_rva"] for i in imports}) == len(imports),
@@ -341,20 +366,20 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
                   == i["hint_name_rva"]
                   for i in imports),
               "IAT slots should initially hold their hint/name RVAs")
-    # Import stubs: the last 8*len(ALL_IMPORTS) bytes of .text are 8-byte
+    # Import stubs: the last 8*len(expected_imports) bytes of .text are 8-byte
     # slots (FF 25 rel32 90 90) whose rel32 targets the IAT slots, one per
     # imported function.
     if text is None or not imports:
         res.check(p + "stubs", False, "missing .text or imports")
         return
-    stub_base = text["virtual_size"] - 8 * len(ALL_IMPORTS)
+    stub_base = text["virtual_size"] - 8 * len(expected_imports)
     stub_base_rva = text["rva"] + stub_base
     stub_ok = stub_base >= 0 and stub_base % 8 == 0
     stub_targets: dict[int, int] = {}
     if stub_ok:
         try:
             so = pe.offset(stub_base_rva)
-            for i in range(len(ALL_IMPORTS)):
+            for i in range(len(expected_imports)):
                 slot = pe.data[so + 8 * i:so + 8 * i + 8]
                 if slot[0:2] != b"\xff\x25" or slot[6:8] != b"\x90\x90":
                     stub_ok = False
@@ -371,16 +396,32 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
               f"expected={[hex(t) for t in expected_targets]}")
     # h_entry: and rsp,-16; call h_main; sub rsp,0x20; mov ecx,eax;
     #          call __imp_ExitProcess; ud2
+    # FFI builds enter through h_win_ffi_entry instead:
+    #   sub rsp,0x28; call h_rt_ffi_init; add rsp,0x28; jmp h_entry
     entry = pe.entry_rva
     entry_ok = False
     detail = f"entry=0x{entry:x}"
     try:
         eo = pe.offset(entry)
         b = pe.data[eo:eo + 21]
-        eof = pe.offset(entry)
-        if (b[0:4] == b"\x48\x83\xe4\xf0" and b[4] == 0xE8
-                and b[9:13] == b"\x48\x83\xec\x20" and b[13:15] == b"\x89\xc1"
-                and b[15] == 0xE8 and b[20] == 0x0F):
+        eof = eo
+        if ffi:
+            if (b[0:5] == b"\x48\x83\xec\x28\xe8" and b[9:14] == b"\x48\x83\xc4\x28\xe9"):
+                call_init = entry + 9 + struct.unpack_from("<i", pe.data, eof + 5)[0]
+                jmp_entry = entry + 18 + struct.unpack_from("<i", pe.data, eof + 14)[0]
+                init_off = pe.offset(call_init)
+                hentry_off = pe.offset(jmp_entry)
+                hb = pe.data[hentry_off:hentry_off + 5]
+                entry_ok = (text["rva"] <= call_init < text["rva"] + stub_base
+                            and pe.data[init_off:init_off + 4] == b"\x48\x83\xec\x28"
+                            and text["rva"] <= jmp_entry < text["rva"] + stub_base
+                            and hb == b"\x48\x83\xe4\xf0\xe8")
+                detail = (f"call_init=0x{call_init:x} jmp_entry=0x{jmp_entry:x} "
+                          f"init_prologue={pe.data[init_off:init_off + 4].hex()} "
+                          f"h_entry_prologue={hb.hex()}")
+        elif (b[0:4] == b"\x48\x83\xe4\xf0" and b[4] == 0xE8
+              and b[9:13] == b"\x48\x83\xec\x20" and b[13:15] == b"\x89\xc1"
+              and b[15] == 0xE8 and b[20] == 0x0F):
             call_main = entry + 9 + struct.unpack_from("<i", pe.data, eof + 5)[0]
             call_exit = entry + 20 + struct.unpack_from("<i", pe.data, eof + 16)[0]
             exit_stub = next((rva for rva, t in stub_targets.items()
@@ -418,11 +459,24 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
 # Local checks
 # ---------------------------------------------------------------------------
 
+def fixture_flags(name: str) -> list[str]:
+    """Compile flags from the fixture's .flags file (e.g. --test-mode, or the
+    W4 FFI --include/--link/--ffi-abi options), or [] when absent."""
+    flags_file = HERE / f"{name}.flags"
+    if not flags_file.exists():
+        return []
+    return shlex.split(flags_file.read_text(encoding="utf-8"))
+
+
 def build_windows(tmp: pathlib.Path, name: str,
                   extra: tuple[str, ...] = ()) -> tuple[Optional[pathlib.Path], str]:
     hy = HERE / f"{name}.hy"
     out = tmp / f"{name}.exe"
-    p = run([str(HYDROGEN), "build", str(hy), f"--target={TARGET}", "-o", str(out), *extra])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    flags = fixture_flags(name)
+    # `extra` is kept for callers that pass additional flags explicitly.
+    p = run([str(HYDROGEN), "build", str(hy), f"--target={TARGET}", "-o", str(out),
+             *flags, *extra])
     if p.returncode != 0 or not out.exists():
         return None, (p.stderr or p.stdout or f"build exit {p.returncode}").strip()
     return out, ""
@@ -434,14 +488,40 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
         return {}
     built: dict[str, pathlib.Path] = {}
     for name in fixtures:
-        extra = ("--test-mode",) if name in TESTMODE_FIXTURES else ()
-        exe, err = build_windows(tmp, name, extra)
+        if name in FFI_REJECT_FIXTURES:
+            # Compile-fail fixture: must exit 1 with the expected diagnostic
+            # and must not write an output binary.
+            hy = HERE / f"{name}.hy"
+            out = tmp / f"{name}.exe"
+            if out.exists():
+                out.unlink()
+            p = run([str(HYDROGEN), "build", str(hy), f"--target={TARGET}", "-o", str(out),
+                     *fixture_flags(name)])
+            expected = (HERE / f"{name}.err").read_text(encoding="utf-8").strip()
+            ok = (p.returncode == 1 and expected in p.stderr and not out.exists())
+            res.check(f"reject/{name}", ok,
+                      f"rc={p.returncode} wrote_binary={out.exists()} "
+                      f"stderr={p.stderr.strip()}")
+            continue
+        exe, err = build_windows(tmp, name)
         if exe is None:
             res.check(f"build/{name}", False, err)
             continue
         built[name] = exe
         res.check(f"build/{name}", True)
-        check_pe(res, name, exe.read_bytes())
+        check_pe(res, name, exe.read_bytes(), ffi=name in FFI_FIXTURES)
+        if name in FFI_FIXTURES:
+            # W4: DLL names (UTF-16LE) and the "FFI: ..." failure messages are
+            # emitted in .data, and the KERNEL32 dynamic-loader imports are
+            # present in the PE import table (checked by check_pe).
+            pe = Pe(exe.read_bytes())
+            dsec = pe.section(".data")
+            raw = exe.read_bytes()[dsec["raw_offset"]:dsec["raw_offset"] + dsec["raw_size"]]
+            wide_crt = "ucrtbase.dll".encode("utf-16le")
+            res.check(f"pe/{name}: ffi-data",
+                      wide_crt in raw and b"FFI: " in raw,
+                      f"data raw=0x{dsec['raw_size']:x} ucrtbase_wide={wide_crt in raw} "
+                      f"ffi_messages={b'FFI: ' in raw}")
         if name in TESTMODE_FIXTURES:
             # The test-mode runner strings live in .data (emitted by
             # emitTestMain): " passed, " / " failed\n" for files with tests,
@@ -591,15 +671,30 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   and b"WS2_32.dll" in tcp_bytes and b"getaddrinfo" in tcp_bytes
                   and "planned for W3" not in p.stderr,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
-        extern_hy = cli / "uses_extern.hy"
-        extern_hy.write_text('extern "C" fn abs(x: Int) -> Int\n\nfn main() {\n    println("{}", 1)\n}\n',
-                             encoding="utf-8")
-        extern_exe = cli / "uses_extern.exe"
-        p = run([str(HYDROGEN), "build", str(extern_hy), f"--target={TARGET}", "-o", str(extern_exe)])
-        res.check("cli/extern-rejected",
-                  p.returncode != 0 and not extern_exe.exists()
-                  and "FFI are not supported by the x86_64-windows target yet" in p.stderr,
-                  f"rc={p.returncode} stderr={p.stderr.strip()}")
+        # W4: extern "C" FFI builds a PE through KERNEL32 dynamic loading
+        # (--include stdlib.h for the prototype; --link msvcrt -> msvcrt.dll).
+        ffi_hy = cli / "uses_ffi.hy"
+        ffi_hy.write_text(
+            'extern "C" fn abs(x: Int) -> Int;\n\nfn main() {\n'
+            '    println("{}", abs(-7))\n}\n', encoding="utf-8")
+        ffi_exe = cli / "uses_ffi.exe"
+        p = run([str(HYDROGEN), "build", str(ffi_hy), f"--target={TARGET}",
+                 "--include", "stdlib.h", "--link", "msvcrt", "-o", str(ffi_exe)])
+        ffi_ok = p.returncode == 0 and ffi_exe.exists()
+        ffi_detail = f"rc={p.returncode} stderr={p.stderr.strip()}"
+        if ffi_ok:
+            data = ffi_exe.read_bytes()
+            pe = Pe(data)
+            imports = {i["function"] for i in pe.imports() if i["dll"] == "KERNEL32.dll"}
+            dsec = pe.section(".data")
+            raw = data[dsec["raw_offset"]:dsec["raw_offset"] + dsec["raw_size"]]
+            wide_msvcrt = "msvcrt.dll".encode("utf-16le")
+            ffi_ok = (data[:2] == b"MZ"
+                      and all(f in imports for f in FFI_KERNEL32_IMPORTS)
+                      and wide_msvcrt in raw and b"FFI: " in raw)
+            ffi_detail = (f"missing_imports={[f for f in FFI_KERNEL32_IMPORTS if f not in imports]} "
+                          f"msvcrt_wide={wide_msvcrt in raw}")
+        res.check("cli/ffi-builds", ffi_ok, ffi_detail)
         p = run([str(HYDROGEN), "build", str(hello), "--target=mips"], cwd=cli)
         res.check("cli/unknown-target-lists-windows",
                   p.returncode != 0 and "unknown target 'mips'" in p.stderr
