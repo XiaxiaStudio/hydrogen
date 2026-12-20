@@ -1,0 +1,21 @@
+true false true 1
+true false 2
+true false 3
+Set([0, nan, nan, 1.5]) 4 true true
+Set([delta, alpha, beta]) Set([delta, beta, gamma]) true false
+[alpha, beta, delta] Set([delta, alpha, beta])
+true false 1
+true false Set([Point { x: 1, y: 2 }])
+Set([Set([3, 1]), Set([2])]) 2 true
+Set([Set([3, 1])]) Set([Set([3, 1]), Set([2])]) false
+Set([true, false]) 2 true true
+Set([None, Some(1)]) 2 true
+Set([1, 2, 3, 5]) [1, 2, 3, 5]
+[12, 3, 9, 6]
+[4, 2]
+4 [2, 3, 1, 4]
+10 true true
+[1, 2, 3] Set([2, 3, 4])
+10 Set([]) true 4 [2, 7, 9]
+[Set([1, 2]), Set([2, 1]), Set([3])] true
+{a: Set([1, 9]), b: Set([2, 3])} true 2

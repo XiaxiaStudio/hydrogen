@@ -1249,14 +1249,14 @@ void emitX64MapRuntime(Asm& a, X64RuntimeData& data) {
     }
 
     // h_rt_map__reserve(RDI = map, RSI = needed_cap): grow entries so that
-    // cap >= needed (0 -> 4, then doubling).  Copies the live entries into a
-    // freshly allocated buffer; the old buffer is not freed.
+    // cap >= needed (0 -> 4, then doubling) through h_rt_realloc (which also
+    // releases the old custom-allocated buffer through the dealloc hook).
     {
         a.bind("h_rt_map__reserve");
         a.push(RBP);
         a.mov(RBP, RSP);
-        a.subImm(RSP, 96);
-        // -8 map, -16 needed, -24 cap, -32 old, -40 new, -48 len, -56 i, -64 bytes
+        a.subImm(RSP, 64);
+        // -8 map, -16 needed, -24 cap, -32 newcap
         St(-8, RDI);
         St(-16, RSI);
         a.mov(RAX, Mem::at(RDI, 8));
@@ -1266,8 +1266,6 @@ void emitX64MapRuntime(Asm& a, X64RuntimeData& data) {
         std::string have = a.newLabel("mapres_have");
         std::string loop = a.newLabel("mapres_loop");
         std::string grow = a.newLabel("mapres_grow");
-        std::string copyLoop = a.newLabel("mapres_copy");
-        std::string copyDone = a.newLabel("mapres_copydone");
         std::string oom = a.newLabel("mapres_oom");
         a.jcc(AE, done);
         a.test(RAX, RAX);
@@ -1286,49 +1284,16 @@ void emitX64MapRuntime(Asm& a, X64RuntimeData& data) {
         a.add(RAX, RAX);
         a.jmp(loop);
         a.bind(grow);
-        St(-24, RAX);
-        a.mov(RDX, RAX);
-        a.shlImm(RDX, 4);
-        St(-64, RDX);
-        Ld(RCX, -8);
-        a.mov(R8, Mem::at(RCX, 16));
-        St(-32, R8);
-        a.mov(R9, Mem::at(RCX, 0));
-        St(-48, R9);
-        a.mov(RDI, RDX);
-        a.call("h_rt_alloc");
-        St(-40, RAX);
-        a.movImm(RAX, 0);
-        St(-56, RAX);
-        a.bind(copyLoop);
-        Ld(R8, -56);
-        Ld(R9, -48);
-        a.cmp(R8, R9);
-        a.jcc(AE, copyDone);
-        Ld(R10, -32);
-        a.test(R10, R10);
-        a.jcc(E, copyDone);
-        a.mov(R11, R8);
-        a.shlImm(R11, 4);
-        a.add(R10, R11);
-        Ld(R11, -40);
-        a.mov(RDX, R8);
-        a.shlImm(RDX, 4);
-        a.add(R11, RDX);
-        a.mov(RAX, Mem::at(R10, 0));
-        a.mov(Mem::at(R11, 0), RAX);
-        a.mov(RAX, Mem::at(R10, 8));
-        a.mov(Mem::at(R11, 8), RAX);
-        Ld(R8, -56);
-        a.inc(R8);
-        St(-56, R8);
-        a.jmp(copyLoop);
-        a.bind(copyDone);
-        Ld(RCX, -8);
-        Ld(RAX, -40);
-        a.mov(Mem::at(RCX, 16), RAX);
-        Ld(RAX, -24);
-        a.mov(Mem::at(RCX, 8), RAX);
+        St(-32, RAX);
+        a.mov(RSI, RAX);
+        a.shlImm(RSI, 4);  // new bytes = newCap * 16
+        Ld(R9, -8);
+        a.mov(RDI, Mem::at(R9, 16));  // old entries ptr (may be 0)
+        a.call("h_rt_realloc");
+        Ld(R9, -8);
+        a.mov(Mem::at(R9, 16), RAX);
+        Ld(RAX, -32);
+        a.mov(Mem::at(R9, 8), RAX);
         a.bind(done);
         epilogue();
         a.bind(oom);
@@ -1697,6 +1662,407 @@ void emitX64MapRuntime(Asm& a, X64RuntimeData& data) {
         a.jmp(loop);
         a.bind(done);
         Ld(RAX, -40);
+        epilogue();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Set<T> runtime (x86-64 machine code).
+//
+// Layout and semantics mirror src/native_rt_map.cpp's emitNativeSetRuntime:
+// a 32-byte header [0]=len, [8]=cap, [16]=entries, [24]=reserved, 8-byte
+// element slots, linear scan with an equality callback and an order-
+// preserving remove (later entries shift left by one slot).  Entries grow
+// through h_rt_realloc (0 -> 4, then doubling); the header never moves.
+//   eq_fn(RDI = stored value, RSI = query value) -> RAX = 0/1
+//   clone_fn(RDI = slot) -> RAX = cloned slot   (0 callback = identity)
+// Public labels: h_rt_set_new, h_rt_set_len, h_rt_set_clear,
+// h_rt_set_contains, h_rt_set_insert, h_rt_set_remove, h_rt_set_values,
+// h_rt_set_clone.
+// ---------------------------------------------------------------------------
+void emitX64SetRuntime(Asm& a, X64RuntimeData& data) {
+    using namespace x64;
+    auto Ld = [&](int reg, int off) { a.mov(reg, Mem::at(RBP, off)); };
+    auto St = [&](int off, int reg) { a.mov(Mem::at(RBP, off), reg); };
+    auto epilogue = [&]() {
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    };
+
+    // h_rt_set__find(RDI = set, RSI = value, RDX = eq_fn) -> RAX = index or -1
+    {
+        a.bind("h_rt_set__find");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 80);
+        // -8 set, -16 value, -24 eq, -32 len, -40 entries, -48 i
+        St(-8, RDI);
+        St(-16, RSI);
+        St(-24, RDX);
+        a.mov(RAX, Mem::at(RDI, 0));
+        St(-32, RAX);
+        a.mov(RAX, Mem::at(RDI, 16));
+        St(-40, RAX);
+        a.movImm(RAX, 0);
+        St(-48, RAX);
+        std::string loop = a.newLabel("setfind_loop");
+        std::string found = a.newLabel("setfind_found");
+        std::string nf = a.newLabel("setfind_nf");
+        a.bind(loop);
+        Ld(RAX, -48);
+        Ld(RCX, -32);
+        a.cmp(RAX, RCX);
+        a.jcc(AE, nf);
+        Ld(R8, -40);
+        Ld(R9, -48);
+        a.mov(R10, Mem::indexed(R8, R9, 8, 0));
+        a.mov(RDI, R10);
+        Ld(RSI, -16);
+        Ld(RDX, -24);
+        a.call("h_rt_map__eq");
+        a.test(RAX, RAX);
+        a.jcc(NE, found);
+        Ld(RAX, -48);
+        a.inc(RAX);
+        St(-48, RAX);
+        a.jmp(loop);
+        a.bind(found);
+        Ld(RAX, -48);
+        epilogue();
+        a.bind(nf);
+        a.movImm(RAX, 0xFFFFFFFFFFFFFFFFULL);
+        epilogue();
+    }
+
+    // h_rt_set__reserve(RDI = set, RSI = needed_cap): grow entries so that
+    // cap >= needed (0 -> 4, then doubling) using h_rt_realloc.
+    {
+        a.bind("h_rt_set__reserve");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        // -8 set, -16 needed, -24 cap, -32 newcap
+        St(-8, RDI);
+        St(-16, RSI);
+        a.mov(RAX, Mem::at(RDI, 8));
+        St(-24, RAX);
+        a.cmp(RAX, RSI);
+        std::string done = a.newLabel("setres_done");
+        std::string have = a.newLabel("setres_have");
+        std::string loop = a.newLabel("setres_loop");
+        std::string grow = a.newLabel("setres_grow");
+        std::string oom = a.newLabel("setres_oom");
+        a.jcc(AE, done);
+        a.test(RAX, RAX);
+        a.jcc(NE, have);
+        a.movImm(RAX, 4);
+        a.bind(have);
+        a.bind(loop);
+        Ld(RCX, -16);
+        a.cmp(RAX, RCX);
+        a.jcc(AE, grow);
+        a.movImm(RDX, 0x0800000000000000ULL);
+        a.cmp(RAX, RDX);
+        a.jcc(AE, oom);
+        a.add(RAX, RAX);
+        a.jmp(loop);
+        a.bind(grow);
+        St(-32, RAX);
+        a.mov(RSI, RAX);
+        a.shlImm(RSI, 3);  // new bytes = newCap * 8
+        Ld(R9, -8);
+        a.mov(RDI, Mem::at(R9, 16));  // old entries ptr (may be 0)
+        a.call("h_rt_realloc");
+        Ld(R9, -8);
+        a.mov(Mem::at(R9, 16), RAX);
+        Ld(RAX, -32);
+        a.mov(Mem::at(R9, 8), RAX);
+        a.bind(done);
+        epilogue();
+        a.bind(oom);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        loadStrChars(a, RDI, data.msgOom);
+        a.jmp("h_rt_panic");
+    }
+
+    // h_rt_set__push_entry(RDI = set, RSI = value): append at entries[len]
+    // without equality checks (caller guarantees uniqueness).
+    {
+        a.bind("h_rt_set__push_entry");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        // -8 set, -16 value
+        St(-8, RDI);
+        St(-16, RSI);
+        a.mov(RAX, Mem::at(RDI, 0));
+        a.addImm(RAX, 1);
+        a.mov(RSI, RAX);
+        Ld(RDI, -8);
+        a.call("h_rt_set__reserve");
+        Ld(R8, -8);
+        a.mov(R9, Mem::at(R8, 0));
+        a.mov(R10, Mem::at(R8, 16));
+        Ld(RAX, -16);
+        a.mov(Mem::indexed(R10, R9, 8, 0), RAX);
+        a.addImm(R9, 1);
+        a.mov(Mem::at(R8, 0), R9);
+        epilogue();
+    }
+
+    // h_rt_set_new(RDI = cap_hint) -> RAX = set
+    // Header: [0]=len, [8]=cap, [16]=entries, [24]=reserved.
+    {
+        a.bind("h_rt_set_new");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        // -8 hint, -16 header
+        a.mov(RAX, RDI);
+        a.test(RAX, RAX);
+        std::string nonneg = a.newLabel("setnew_nonneg");
+        std::string hintOk = a.newLabel("setnew_hintok");
+        std::string done = a.newLabel("setnew_done");
+        a.jcc(NS, nonneg);
+        a.movImm(RAX, 0);
+        a.bind(nonneg);
+        a.movImm(RCX, 0x1000000000ULL);  // clamp to 2^36 entries
+        a.cmp(RAX, RCX);
+        a.jcc(LE, hintOk);
+        a.mov(RAX, RCX);
+        a.bind(hintOk);
+        St(-8, RAX);
+        a.movImm(RDI, 32);
+        a.call("h_rt_alloc");
+        St(-16, RAX);
+        a.movImm(RCX, 0);
+        a.mov(Mem::at(RAX, 0), RCX);
+        a.mov(Mem::at(RAX, 16), RCX);
+        a.mov(Mem::at(RAX, 24), RCX);
+        Ld(R8, -8);
+        a.mov(Mem::at(RAX, 8), R8);
+        a.test(R8, R8);
+        a.jcc(E, done);
+        a.mov(RDI, R8);
+        a.shlImm(RDI, 3);
+        a.call("h_rt_alloc");
+        Ld(R9, -16);
+        a.mov(Mem::at(R9, 16), RAX);
+        a.bind(done);
+        Ld(RAX, -16);
+        epilogue();
+    }
+
+    // h_rt_set_len(RDI = set) -> RAX = len
+    {
+        a.bind("h_rt_set_len");
+        a.mov(RAX, Mem::at(RDI, 0));
+        a.ret();
+    }
+
+    // h_rt_set_clear(RDI = set): len = 0, keeps cap and entries.
+    {
+        a.bind("h_rt_set_clear");
+        a.movImm(RAX, 0);
+        a.mov(Mem::at(RDI, 0), RAX);
+        a.ret();
+    }
+
+    // h_rt_set_contains(RDI = set, RSI = value, RDX = eq_fn) -> RAX = 0/1
+    {
+        a.bind("h_rt_set_contains");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        a.call("h_rt_set__find");
+        a.test(RAX, RAX);
+        a.setcc(NS, RAX);
+        a.movzx8(RAX, RAX);
+        epilogue();
+    }
+
+    // h_rt_set_insert(RDI = set, RSI = value, RDX = eq_fn)
+    //   -> RAX = inserted(0/1)
+    {
+        a.bind("h_rt_set_insert");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        // -8 set, -16 value, -24 eq
+        St(-8, RDI);
+        St(-16, RSI);
+        St(-24, RDX);
+        a.call("h_rt_set__find");
+        std::string exists = a.newLabel("setins_exists");
+        a.test(RAX, RAX);
+        a.jcc(NS, exists);
+        Ld(RDI, -8);
+        Ld(RSI, -16);
+        a.call("h_rt_set__push_entry");
+        a.movImm(RAX, 1);
+        epilogue();
+        a.bind(exists);
+        a.movImm(RAX, 0);
+        epilogue();
+    }
+
+    // h_rt_set_remove(RDI = set, RSI = value, RDX = eq_fn) -> RAX = removed
+    // Removes the matching entry and shifts every later entry one slot left,
+    // preserving insertion order.
+    {
+        a.bind("h_rt_set_remove");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 96);
+        // -8 set, -16 value, -24 eq, -32 idx, -40 old len, -48 entries,
+        // -56 new len, -64 i
+        St(-8, RDI);
+        St(-16, RSI);
+        St(-24, RDX);
+        a.call("h_rt_set__find");
+        std::string nf = a.newLabel("setrem_nf");
+        std::string loop = a.newLabel("setrem_loop");
+        std::string done = a.newLabel("setrem_done");
+        a.test(RAX, RAX);
+        a.jcc(S, nf);
+        St(-32, RAX);
+        Ld(R8, -8);
+        a.mov(R9, Mem::at(R8, 0));
+        St(-40, R9);
+        a.mov(R10, Mem::at(R8, 16));
+        St(-48, R10);
+        a.dec(R9);
+        St(-56, R9);
+        Ld(RCX, -32);
+        St(-64, RCX);
+        a.bind(loop);
+        Ld(RCX, -64);
+        Ld(RDX, -56);
+        a.cmp(RCX, RDX);
+        a.jcc(AE, done);
+        Ld(R10, -48);
+        a.mov(RAX, Mem::indexed(R10, RCX, 8, 8));   // entries[i + 1]
+        a.mov(Mem::indexed(R10, RCX, 8, 0), RAX);   // entries[i] = it
+        a.inc(RCX);
+        St(-64, RCX);
+        a.jmp(loop);
+        a.bind(done);
+        Ld(R8, -8);
+        Ld(R9, -56);
+        a.mov(Mem::at(R8, 0), R9);
+        a.movImm(RAX, 1);
+        epilogue();
+        a.bind(nf);
+        a.movImm(RAX, 0);
+        epilogue();
+    }
+
+    // h_rt_set_values(RDI = set, RSI = clone_fn_or_0) -> RAX = ordinary Array
+    // New Array with capacity == len holding the elements in insertion order,
+    // each passed through the clone callback when non-zero.
+    {
+        a.bind("h_rt_set_values");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 80);
+        // -8 set, -16 clone_fn, -24 len, -32 arr, -40 i
+        St(-8, RDI);
+        St(-16, RSI);
+        Ld(R8, -8);
+        a.mov(R8, Mem::at(R8, 0));
+        St(-24, R8);
+        a.mov(RDI, R8);
+        a.call("h_rt_arr_new");
+        St(-32, RAX);
+        a.movImm(RAX, 0);
+        St(-40, RAX);
+        std::string loop = a.newLabel("setvals_loop");
+        std::string raw = a.newLabel("setvals_raw");
+        std::string have = a.newLabel("setvals_have");
+        std::string done = a.newLabel("setvals_done");
+        a.bind(loop);
+        Ld(RAX, -40);
+        Ld(R9, -24);
+        a.cmp(RAX, R9);
+        a.jcc(AE, done);
+        Ld(R8, -8);
+        a.mov(R10, Mem::at(R8, 16));
+        Ld(R11, -40);
+        a.mov(RDI, Mem::indexed(R10, R11, 8, 0));
+        Ld(RDX, -16);
+        a.test(RDX, RDX);
+        a.jcc(E, raw);
+        a.callReg(RDX);
+        a.jmp(have);
+        a.bind(raw);
+        a.mov(RAX, RDI);
+        a.bind(have);
+        Ld(R8, -32);
+        Ld(R9, -40);
+        a.mov(Mem::indexed(R8, R9, 8, 16), RAX);
+        Ld(RAX, -40);
+        a.inc(RAX);
+        St(-40, RAX);
+        a.jmp(loop);
+        a.bind(done);
+        Ld(R8, -32);
+        Ld(R9, -24);
+        a.mov(Mem::at(R8, 0), R9);
+        a.mov(RAX, R8);
+        epilogue();
+    }
+
+    // h_rt_set_clone(RDI = set, RSI = clone_fn_or_0) -> RAX = new set
+    // Deep copy: a new set with capacity len; elements are appended directly
+    // (the source set is unique by construction) in insertion order.
+    {
+        a.bind("h_rt_set_clone");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 80);
+        // -8 src, -16 clone_fn, -24 len, -32 dst, -40 i
+        St(-8, RDI);
+        St(-16, RSI);
+        Ld(R8, -8);
+        a.mov(R8, Mem::at(R8, 0));
+        St(-24, R8);
+        a.mov(RDI, R8);
+        a.call("h_rt_set_new");
+        St(-32, RAX);
+        a.movImm(RAX, 0);
+        St(-40, RAX);
+        std::string loop = a.newLabel("setclone_loop");
+        std::string raw = a.newLabel("setclone_raw");
+        std::string have = a.newLabel("setclone_have");
+        std::string done = a.newLabel("setclone_done");
+        a.bind(loop);
+        Ld(RAX, -40);
+        Ld(R9, -24);
+        a.cmp(RAX, R9);
+        a.jcc(AE, done);
+        Ld(R8, -8);
+        a.mov(R10, Mem::at(R8, 16));
+        Ld(R11, -40);
+        a.mov(RDI, Mem::indexed(R10, R11, 8, 0));
+        Ld(RDX, -16);
+        a.test(RDX, RDX);
+        a.jcc(E, raw);
+        a.callReg(RDX);
+        a.jmp(have);
+        a.bind(raw);
+        a.mov(RAX, RDI);
+        a.bind(have);
+        a.mov(RSI, RAX);
+        Ld(RDI, -32);
+        a.call("h_rt_set__push_entry");
+        Ld(RAX, -40);
+        a.inc(RAX);
+        St(-40, RAX);
+        a.jmp(loop);
+        a.bind(done);
+        Ld(RAX, -32);
         epilogue();
     }
 }
@@ -3442,7 +3808,7 @@ void emitX64WinIoRuntime(Asm& a) {
 //   _to_cstr/_get_envp/_env_value_cstr/_build_candidates/_errno_str/
 //   _clock_ms/_clock_ns.
 // ---------------------------------------------------------------------------
-void emitX64IoRuntime(Asm& a, X64Target target) {
+void emitX64IoRuntime(Asm& a, X64Target target, const X64RuntimeHooks& hooks) {
     using namespace x64;
     auto St = [&](int off, int reg) { a.mov(Mem::at(RBP, off), reg); };
     auto epilogue = [&]() {
@@ -3456,21 +3822,72 @@ void emitX64IoRuntime(Asm& a, X64Target target) {
     // Allocates a new block (h_rt_alloc; OOM panics) and copies the payload
     // bytes (the smaller of the old/new total minus the 16-byte header).
     // A null old pointer just allocates.
+    // With a custom global allocator (SPEC §14.7), blocks allocated by the
+    // hook (header tag 1) are resized as alloc-new + copy + dealloc-old: the
+    // payload is copied and the old block is released through the user
+    // dealloc hook with the exact size previously passed to alloc. Blocks
+    // from the bootstrap bump allocator (tag 0) take the default copy path
+    // and are never handed to the user dealloc hook.
     // ------------------------------------------------------------------
     {
         std::string lNoOld = a.newLabel("re_noold");
         std::string lDone = a.newLabel("re_done");
         std::string lLoop = a.newLabel("re_loop");
         std::string lCopied = a.newLabel("re_copied");
+        std::string lBump = a.newLabel("re_bump");
         a.bind("h_rt_realloc");
         a.push(RBP);
         a.mov(RBP, RSP);
-        a.subImm(RSP, 48);
+        a.subImm(RSP, 64);
         a.test(RDI, RDI);
         a.jcc(E, lNoOld);
         St(-8, RDI);  // old
         a.mov(R8, Mem::at(RDI, -8));
         St(-16, R8);  // old total
+        if (hooks.customAllocator) {
+            std::string lCLoop = a.newLabel("re_custom_loop");
+            std::string lCCopied = a.newLabel("re_custom_copied");
+            std::string lCDone = a.newLabel("re_custom_done");
+            a.movSymbol(R9, "h_alloc_ready");
+            a.test(R9, R9);
+            a.jcc(E, lBump);
+            a.mov(R8, Mem::at(RDI, -16));  // header tag (0 = bump block)
+            a.test(R8, R8);
+            a.jcc(E, lBump);
+            a.mov(RDI, RSI);
+            a.call("h_rt_alloc");
+            St(-24, RAX);  // new ptr
+            a.mov(R9, Mem::at(RAX, -8));  // new total
+            a.mov(R8, Mem::at(RBP, -16));
+            a.cmp(R8, R9);
+            a.cmov(A, R8, R9);  // R8 = min(oldTotal, newTotal)
+            a.subImm(R8, 16);   // payload bytes to copy
+            a.test(R8, R8);
+            a.jcc(LE, lCDone);
+            a.mov(RSI, Mem::at(RBP, -8));
+            a.mov(RDI, Mem::at(RBP, -24));
+            a.bind(lCLoop);
+            a.mov(RAX, Mem::at(RSI, 0));
+            a.mov(Mem::at(RDI, 0), RAX);
+            a.subImm(R8, 8);
+            a.jcc(LE, lCCopied);
+            a.addImm(RSI, 8);
+            a.addImm(RDI, 8);
+            a.jmp(lCLoop);
+            a.bind(lCCopied);
+            a.bind(lCDone);
+            // Release the old block through the user dealloc hook: pass the
+            // chunk pointer (payload - 16) and the size previously passed to
+            // alloc (the block total).
+            a.movSymbol(RDI, "h_alloc_self");
+            a.mov(RSI, Mem::at(RBP, -8));
+            a.subImm(RSI, 16);
+            a.mov(RDX, Mem::at(RBP, -16));
+            a.call(hooks.allocatorDealloc);
+            a.mov(RAX, Mem::at(RBP, -24));
+            epilogue();
+            a.bind(lBump);
+        }
         a.mov(RDI, RSI);
         a.call("h_rt_alloc");
         St(-24, RAX);  // new ptr
@@ -13332,7 +13749,8 @@ static void emitX64NetRuntime(Asm& a) {
 
 }  // namespace
 
-void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
+void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
+                    const X64RuntimeHooks& hooks) {
     // ------------------------------------------------------------------
     // Static data and globals
     // ------------------------------------------------------------------
@@ -13372,6 +13790,15 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
     // Process arguments captured from the initial stack pointer in _start.
     a.addGlobal("h_argc", 0);
     a.addGlobal("h_argv", 0);
+    if (hooks.customAllocator) {
+        // Global allocator hooks (SPEC §14.7): h_alloc_self holds the
+        // allocator value returned by the #[global_allocator] factory (passed
+        // as `self` to alloc/dealloc); h_alloc_ready is set to 1 right after
+        // the factory returns. Before that, h_rt_alloc/h_rt_realloc use the
+        // bootstrap bump allocator so the factory itself can allocate.
+        a.addGlobal("h_alloc_self", 0);
+        a.addGlobal("h_alloc_ready", 0);
+    }
 
     // The Windows target swaps only the OS boundary of write/exit/alloc for
     // Win64-ABI kernel32 calls; every other helper below is shared unchanged.
@@ -13469,6 +13896,18 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
         a.movImm(RDI, 101);
         a.call("h_rt_exit");
         a.ud2();
+    } else if (!hooks.panicHandler.empty()) {
+        // User handler (SPEC §14.7): RDI is the message String (data pointer
+        // with the length at [RDI-8], the normal H String representation).
+        // Every panic - main thread or worker thread, explicit, assert,
+        // bounds/div/OOM/atomic/sync - routes here; the default stderr/exit
+        // path and the worker-capture path are not emitted at all.  The
+        // handler is typed fn(String) -> Never; UD2 traps if it ever returns.
+        a.bind("h_rt_panic");
+        a.subImm(RSP, 8);  // entry RSP%16 == 8 -> 0 before the call
+        a.call(hooks.panicHandler);
+        a.ud2();
+        a.ret();
     } else {
         a.bind("h_rt_panic");
         std::string workerL = a.newLabel("panic_worker");
@@ -13547,6 +13986,13 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
     // h_rt_alloc(size=RDI) -> RAX: 16-byte aligned bump allocator backed by
     // anonymous mmap. 16-byte block header; total size at [ret-8]; OOM (or a
     // negative / huge / overflowing size) panics with "out of memory".
+    // With a custom global allocator (SPEC §14.7), h_rt_alloc instead calls
+    // the user `Allocator::alloc(self, total)` hook with the 16-byte-rounded
+    // total (size + 16-byte header), zeroes the returned block so existing
+    // callers keep the bump allocator's zeroed-memory invariant, writes the
+    // header (tag = 1 custom, total) and returns chunk+16. A null return from
+    // the hook panics "out of memory". Before the #[global_allocator] factory
+    // returns (h_alloc_ready == 0), the bootstrap bump path below is used.
     // Thread-safe: the whole bump/region-expansion sequence is protected by
     // the global spinlock h_rt__alloc_lock (atomic xchg acquire, TSO release
     // store) so concurrent allocations from several threads never hand out
@@ -13567,6 +14013,47 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
         a.andImm(RDI, -16);
         a.push(RBX);      // entry RSP%16==8 -> 0 (aligned for calls)
         a.mov(RBX, RDI);  // total
+        if (hooks.customAllocator) {
+            std::string bootstrap = a.newLabel("alloc_bootstrap");
+            std::string customOom = a.newLabel("alloc_custom_oom");
+            std::string zeroLoop = a.newLabel("alloc_custom_zero");
+            std::string zeroDone = a.newLabel("alloc_custom_zerodone");
+            a.movSymbol(R9, "h_alloc_ready");
+            a.test(R9, R9);
+            a.jcc(E, bootstrap);
+            // ---- custom allocator path -----------------------------------
+            a.movSymbol(RDI, "h_alloc_self");  // self
+            a.mov(RSI, RBX);                   // size = rounded total
+            a.call(hooks.allocatorAlloc);
+            a.test(RAX, RAX);
+            a.jcc(E, customOom);
+            a.mov(R8, RAX);  // chunk
+            // Zero the whole block (total is a multiple of 16, so the qword
+            // loop covers every byte): the runtime's pre-existing call sites
+            // rely on bump allocations being zero-initialized.
+            a.movImm(R10, 0);
+            a.mov(R11, RBX);
+            a.shrImm(R11, 3);
+            a.bind(zeroLoop);
+            a.cmp(R10, R11);
+            a.jcc(AE, zeroDone);
+            a.movImm(RAX, 0);
+            a.mov(Mem::indexed(R8, R10, 8, 0), RAX);
+            a.inc(R10);
+            a.jmp(zeroLoop);
+            a.bind(zeroDone);
+            a.movImm(RAX, 1);
+            a.mov(Mem::at(R8, 0), RAX);   // tag = 1 (custom-allocated block)
+            a.mov(Mem::at(R8, 8), RBX);   // total
+            a.lea(RAX, Mem::at(R8, 16));
+            a.pop(RBX);
+            a.ret();
+            a.bind(customOom);
+            a.pop(RBX);
+            loadStrChars(a, RDI, data.msgOom);
+            a.jmp("h_rt_panic");
+            a.bind(bootstrap);
+        }
         a.leaSymbol(RDI, "h_rt__alloc_lock");
         a.call("h_rt_thread__lock");
         a.movSymbol(R9, "h_heap_ptr");
@@ -13614,6 +14101,70 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
         a.bind(oom);
         loadStrChars(a, RDI, data.msgOom);
         a.jmp("h_rt_panic");
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_raw_alloc(size=RDI) -> RAX = 16-byte-aligned, zero-initialized
+    // block or 0 on failure. Direct mmap (page-rounded, 16-byte hidden header
+    // like h_rt_alloc) that never touches the H heap or the global allocator,
+    // so allocator hooks can call it without recursing. size <= 0 or
+    // size > 1 TiB returns null instead of panicking. Layout: [chunk+8] =
+    // total mmap length; returned pointer = chunk + 16.
+    // ------------------------------------------------------------------
+    {
+        a.bind("h_rt_raw_alloc");
+        std::string fail = a.newLabel("raw_alloc_fail");
+        std::string failPushed = a.newLabel("raw_alloc_failpushed");
+        a.test(RDI, RDI);
+        a.jcc(LE, fail);
+        a.movImm(RAX, 1ULL << 40);
+        a.cmp(RDI, RAX);
+        a.jcc(A, fail);
+        // total = (size + 16 + 4095) & ~4095
+        a.addImm(RDI, 16 + 4095);
+        a.andImm(RDI, -4096);
+        a.push(RBX);
+        a.mov(RBX, RDI);  // total (RBX survives the syscall)
+        a.movImm(RDI, 0);
+        a.mov(RSI, RBX);
+        a.movImm(RDX, 3);      // PROT_READ | PROT_WRITE
+        a.movImm(R10, 0x22);   // MAP_PRIVATE | MAP_ANONYMOUS
+        a.movImm(R8, 0xFFFFFFFFFFFFFFFFULL);  // fd = -1
+        a.movImm(R9, 0);       // offset = 0
+        a.movImm(RAX, X64_SYS_MMAP);
+        a.syscall();
+        a.movImm(RCX, kMmapErrorLimit);
+        a.cmp(RAX, RCX);
+        a.jcc(AE, failPushed);
+        a.mov(Mem::at(RAX, 8), RBX);  // total mmap length at [chunk+8]
+        a.addImm(RAX, 16);
+        a.pop(RBX);
+        a.ret();
+        a.bind(failPushed);
+        a.pop(RBX);
+        a.bind(fail);
+        a.movImm(RAX, 0);
+        a.ret();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_raw_free(ptr=RDI, size=RSI): release a block from h_rt_raw_alloc.
+    // Null is a no-op. The size argument must match the one passed to
+    // raw_alloc; the runtime reads the hidden header for the mapping length
+    // (munmap needs the exact length), so a mismatched size is not fatal.
+    // ------------------------------------------------------------------
+    {
+        a.bind("h_rt_raw_free");
+        std::string done = a.newLabel("raw_free_done");
+        a.test(RDI, RDI);
+        a.jcc(E, done);
+        a.mov(R8, Mem::at(RDI, -8));
+        a.subImm(RDI, 16);
+        a.mov(RSI, R8);
+        a.movImm(RAX, 11);  // munmap
+        a.syscall();
+        a.bind(done);
+        a.ret();
     }
     }
 
@@ -14011,8 +14562,6 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
         std::string fast = a.newLabel("push_fast");
         std::string zeroCap = a.newLabel("push_capzero");
         std::string capReady = a.newLabel("push_capready");
-        std::string copyLoop = a.newLabel("push_copy");
-        std::string copied = a.newLabel("push_copied");
         std::string oom = a.newLabel("push_oom");
         a.mov(RCX, Mem::at(RDI, 0));  // len
         a.mov(RDX, Mem::at(RDI, 8));  // cap
@@ -14020,7 +14569,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
         a.jcc(B, fast);
         a.push(RBP);
         a.mov(RBP, RSP);
-        a.subImm(RSP, 48);
+        a.subImm(RSP, 64);
         a.mov(Mem::at(RBP, -8), RDI);   // arr
         a.mov(Mem::at(RBP, -16), RSI);  // value
         a.mov(Mem::at(RBP, -24), RCX);  // len
@@ -14036,38 +14585,25 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
         a.movImm(R8, 4);
         a.bind(capReady);
         a.mov(Mem::at(RBP, -32), R8);  // newcap
-        a.imul(RDI, R8, 8);
-        a.addImm(RDI, 16);
-        a.call("h_rt_alloc");
+        // Grow through h_rt_realloc: the default bump path allocates a new
+        // block and copies min(old,new)-16 payload bytes; with a
+        // #[global_allocator] the old custom block is released through the
+        // dealloc hook after the copy (mirrors ARM64 h_rt_arr_push).
+        a.mov(RSI, R8);
+        a.shlImm(RSI, 3);   // newcap * 8
+        a.addImm(RSI, 16);  // + [len, cap] header
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.call("h_rt_realloc");
         a.mov(Mem::at(RBP, -40), RAX);  // newarr
-        a.mov(RDX, Mem::at(RBP, -32));
-        a.mov(Mem::at(RAX, 8), RDX);  // cap = newcap
-        a.mov(RCX, Mem::at(RBP, -24));
-        a.mov(RDX, RCX);
-        a.addImm(RDX, 1);
-        a.mov(Mem::at(RAX, 0), RDX);  // len = len+1
-        // copy old elements (len qwords)
-        a.mov(RSI, Mem::at(RBP, -8));
-        a.addImm(RSI, 16);
-        a.mov(RDI, Mem::at(RBP, -40));
-        a.addImm(RDI, 16);
-        a.mov(RCX, Mem::at(RBP, -24));
-        a.test(RCX, RCX);
-        a.jcc(E, copied);
-        a.bind(copyLoop);
-        a.mov(RDX, Mem::at(RSI, 0));
-        a.mov(Mem::at(RDI, 0), RDX);
-        a.addImm(RSI, 8);
-        a.addImm(RDI, 8);
-        a.dec(RCX);
-        a.jcc(NE, copyLoop);
-        a.bind(copied);
-        // newarr[16 + 8*len] = value
         a.mov(R8, Mem::at(RBP, -40));
+        a.mov(RDX, Mem::at(RBP, -32));
+        a.mov(Mem::at(R8, 8), RDX);  // cap = newcap
         a.lea(R9, Mem::at(R8, 16));
         a.mov(RCX, Mem::at(RBP, -24));
         a.mov(RDX, Mem::at(RBP, -16));
-        a.mov(Mem::indexed(R9, RCX, 8, 0), RDX);
+        a.mov(Mem::indexed(R9, RCX, 8, 0), RDX);  // newarr[16 + 8*len] = value
+        a.addImm(RCX, 1);
+        a.mov(Mem::at(R8, 0), RCX);  // len = len+1
         a.mov(RAX, R8);
         a.mov(RSP, RBP);
         a.pop(RBP);
@@ -18838,11 +19374,14 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
     // Map<K, V> runtime helpers (see emitX64MapRuntime above).
     emitX64MapRuntime(a, data);
 
+    // Set<T> runtime helpers (see emitX64SetRuntime above).
+    emitX64SetRuntime(a, data);
+
     // IO / time / process runtime helpers.  emitX64IoRuntime emits the
     // portable helpers plus the machine-specific public functions: the
     // kernel32/shell32 implementations (W1) on Windows, the syscall runtime
     // on Linux.
-    emitX64IoRuntime(a, target);
+    emitX64IoRuntime(a, target, hooks);
 
     // JSON runtime helpers (see emitX64JsonRuntime above).
     emitX64JsonRuntime(a);
@@ -18859,7 +19398,7 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
     if (target != X64Target::Windows) emitX64NetRuntime(a);
 }
 
-void emitX64Start(Asm& a, X64Target target) {
+void emitX64Start(Asm& a, X64Target target, const X64RuntimeHooks& hooks) {
     if (target == X64Target::Windows) {
         // PE entry point.  The Windows loader calls the entry point like a
         // function: RSP%16==8 on entry.  `and rsp, -16` aligns it to 0 so the
@@ -18893,6 +19432,18 @@ void emitX64Start(Asm& a, X64Target target) {
     a.movImm(RSI, 0);
     a.movImm(RAX, X64_SYS_ARCH_PRCTL);
     a.syscall();
+    if (!hooks.allocatorFactory.empty()) {
+        // Construct the #[global_allocator] value once, before h_main. Until
+        // h_alloc_ready is set, allocations made by the factory (the
+        // allocator struct itself, its Atomic* cells, any captured values)
+        // use the bootstrap bump allocator; every allocation after this point
+        // (including worker-thread and runtime allocations) goes through the
+        // user allocator hooks (SPEC §14.7).
+        a.call(hooks.allocatorFactory);
+        a.movSymbolStore("h_alloc_self", RAX);
+        a.movImm(RAX, 1);
+        a.movSymbolStore("h_alloc_ready", RAX);
+    }
     a.call("h_main");
     a.mov(RDI, RAX);
     a.call("h_rt_exit");

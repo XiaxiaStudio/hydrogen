@@ -1,0 +1,9 @@
+Set([42]) Set([hi]) 1
+holder Set([1, 2, 3]) h2 Set([1, 2])
+capture 3 Set([1, 2, 3, 4])
+closure true false
+[10, 2, 6]
+[2, 4, 6]
+3
+true [x, y, z] [z, x, y]
+nested Set([Set([1, 2]), Set([3])]) 2

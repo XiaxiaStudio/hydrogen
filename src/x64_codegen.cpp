@@ -540,6 +540,15 @@ struct X64Codegen::Impl {
                 checkValueTypeRec(t->args[1], loc, what + " (map value)", depth + 1, active);
                 return;
             }
+            case TypeKind::Set: {
+                // Set<T> elements may be any value type (including nested
+                // sets/aggregates); equality and cloning are structural.
+                if (t->args.empty()) {
+                    unsupported(loc, what + ": set type is missing its element type");
+                }
+                checkValueTypeRec(t->args[0], loc, what + " (set element)", depth + 1, active);
+                return;
+            }
             case TypeKind::Channel: {
                 // Channels are shared heap handles (an 8-byte pointer slot).
                 // The element type must itself be a value type; Channel<T>
@@ -815,6 +824,7 @@ struct X64Codegen::Impl {
                     case TypeKind::Array:
                     case TypeKind::Box:
                     case TypeKind::Iterator:
+                    case TypeKind::Set:
                     case TypeKind::Channel:
                     case TypeKind::Map:
                     case TypeKind::Function: {
@@ -897,7 +907,7 @@ struct X64Codegen::Impl {
         return n;
     }
 
-    // Deep-copy requirement: Arrays, Structs, Enums, Maps, Box<T> cells,
+    // Deep-copy requirement: Arrays, Structs, Enums, Maps, Sets, Box<T> cells,
     // `dyn Trait` trait objects and `Iterator<T>` state-machine nodes have H
     // value semantics; primitives (and Float bit patterns) are copied by
     // value. Iterator nodes carry their own specialized clone function.
@@ -906,6 +916,7 @@ struct X64Codegen::Impl {
         if (!t) return false;
         return t->kind == TypeKind::Array || t->kind == TypeKind::Struct ||
                t->kind == TypeKind::Enum || t->kind == TypeKind::Map ||
+               t->kind == TypeKind::Set ||
                t->kind == TypeKind::Box || t->kind == TypeKind::Dyn ||
                t->kind == TypeKind::Iterator;
     }
@@ -936,6 +947,9 @@ struct X64Codegen::Impl {
                 return "m[" +
                        (t->args.size() > 0 ? typeKey(t->args[0]) : std::string("?")) + "," +
                        (t->args.size() > 1 ? typeKey(t->args[1]) : std::string("?")) + "]";
+            case TypeKind::Set:
+                return "T[" +
+                       (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
             case TypeKind::Channel:
                 return "c[" +
                        (t->args.empty() ? std::string("?") : typeKey(t->args[0])) + "]";
@@ -1111,6 +1125,8 @@ struct X64Codegen::Impl {
                 case TypeKind::Map:
                     return t->args.size() == 2 && check(t->args[0], d + 1) &&
                            check(t->args[1], d + 1);
+                case TypeKind::Set:
+                    return !t->args.empty() && check(t->args[0], d + 1);
                 case TypeKind::Struct: {
                     if (!t->sdef) return false;
                     std::string key = typeKey(t);
@@ -1175,6 +1191,8 @@ struct X64Codegen::Impl {
                 case TypeKind::Map:
                     return t->args.size() == 2 && check(t->args[0], d + 1) &&
                            check(t->args[1], d + 1);
+                case TypeKind::Set:
+                    return !t->args.empty() && check(t->args[0], d + 1);
                 case TypeKind::Struct: {
                     if (!t->sdef) return false;
                     std::string key = typeKey(t);
@@ -1559,11 +1577,8 @@ struct X64Codegen::Impl {
                 evalMapLit(e);
                 return;
             case Expr::Kind::SetLit:
-                unsupported(e->loc, std::string("Set<T> is not supported by the ") +
-                                         (target_ == X64Target::Windows
-                                              ? "x86_64-windows target"
-                                              : "x64 backend") +
-                                         " yet");
+                evalSetLit(e);
+                return;
             case Expr::Kind::StructInit:
                 evalStructInit(e);
                 return;
@@ -1867,6 +1882,7 @@ struct X64Codegen::Impl {
         }
         if ((lt->kind == TypeKind::Struct || lt->kind == TypeKind::Enum ||
              lt->kind == TypeKind::Array || lt->kind == TypeKind::Map ||
+             lt->kind == TypeKind::Set ||
              lt->kind == TypeKind::Json || lt->kind == TypeKind::Box ||
              lt->kind == TypeKind::Dyn) &&
             lt->kind == rt->kind) {
@@ -2693,6 +2709,43 @@ struct X64Codegen::Impl {
         a_.mov(RAX, slotMem(mapSlot));
     }
 
+    // Set literal `Set { e1, e2, ... }`: allocate an empty Set and insert each
+    // value with set semantics (duplicates are ignored, keeping the first
+    // stored position). Arguments are evaluated left-to-right and aggregate
+    // values are deep-cloned so the set owns its storage.
+    void evalSetLit(const ExprPtr& e) {
+        TypePtr st = concrete(e->type);
+        if (!st || st->kind != TypeKind::Set || st->args.empty()) {
+            unsupported(e->loc, "internal error: set literal is not a Set type");
+        }
+        TypePtr et = concrete(st->args[0]);
+        requireValueType(et, e->loc, "Set element");
+        std::string eq = ensureEqHelper(et);
+        a_.movImm(RDI, 0);
+        a_.call("h_rt_set_new");
+        int setSlot = allocSlot();
+        a_.mov(slotMem(setSlot), RAX);
+        int elemSlot = allocSlot();
+        for (auto& arg : e->args) {
+            evalExpr(arg);
+            maybeCloneValue(et);
+            if (isFloatType(et)) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(elemSlot), R11);
+            } else {
+                if (!et || et->kind == TypeKind::Unit || et->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(slotMem(elemSlot), RAX);
+            }
+            a_.mov(RDI, slotMem(setSlot));
+            a_.mov(RSI, slotMem(elemSlot));
+            a_.movAbs(RDX, eq);
+            a_.call("h_rt_set_insert");
+        }
+        a_.mov(RAX, slotMem(setSlot));
+    }
+
     void evalIf(const ExprPtr& e) {
         TypePtr ct = concrete(e->a ? e->a->type : nullptr);
         if (ct && ct->kind == TypeKind::Never) {
@@ -2730,6 +2783,26 @@ struct X64Codegen::Impl {
     // any variable bindings (slot + type) to `bindings`. Enum variant
     // payloads are extracted into fresh frame slots and matched recursively,
     // so nested patterns work without extra heap allocation.
+    // True when the pattern (or any nested pattern, including an array rest
+    // binding) introduces at least one variable binding. Used by array
+    // pattern lowering to decide whether an extracted element must be
+    // deep-cloned before matching so bindings observe H value semantics.
+    bool patternHasBindings(const PatternPtr& p) const {
+        if (!p) return false;
+        if (p->kind == Pattern::Kind::Binding) return true;
+        if (p->kind == Pattern::Kind::Array && p->rest_has_binding &&
+            p->rest_name != "_") {
+            return true;
+        }
+        for (auto& a : p->args) {
+            if (patternHasBindings(a)) return true;
+        }
+        for (auto& f : p->struct_fields) {
+            if (patternHasBindings(f.second)) return true;
+        }
+        return false;
+    }
+
     void emitPatternMatch(const PatternPtr& p, const TypePtr& valTIn, int valSlot,
                           const std::string& failLabel,
                           std::vector<PatternBinding>& bindings) {
@@ -2849,12 +2922,128 @@ struct X64Codegen::Impl {
                 }
                 return;
             }
-            case Pattern::Kind::Array:
-                unsupported(p->loc, std::string("array patterns are not supported by the ") +
-                                         (target_ == X64Target::Windows
-                                              ? "x86_64-windows target"
-                                              : "x64 backend") +
-                                         " yet");
+            case Pattern::Kind::Array: {
+                // Array layout: [0] = len, [8] = cap, [16..] = 8-byte element
+                // slots (x64 arrays store every element, including Bool, in a
+                // uniform 8-byte slot). A fixed-length pattern checks len == n;
+                // a rest pattern checks len >= prefix + suffix. Element
+                // patterns are matched recursively; extracted elements are
+                // deep-cloned before matching whenever the sub-pattern binds a
+                // variable so bindings never alias the scrutinee.
+                TypePtr at = concrete(p->type);
+                if (!at || at->kind != TypeKind::Array || at->args.empty()) {
+                    unsupported(p->loc, "internal error: array pattern without an Array type");
+                }
+                TypePtr elemT = concrete(at->args[0]);
+                if (!elemT) {
+                    unsupported(p->loc, "internal error: array pattern element type unknown");
+                }
+                const int total = static_cast<int>(p->args.size());
+                int restPos = p->has_rest ? p->rest_pos : -1;
+                const int prefix = p->has_rest ? restPos : total;
+                const int suffix = p->has_rest ? total - restPos : 0;
+                if (p->has_rest && (restPos < 0 || restPos > total)) {
+                    unsupported(p->loc, "internal error: invalid array pattern rest position");
+                }
+                if (p->has_rest) {
+                    if (prefix + suffix > 0) {
+                        a_.mov(R8, slotMem(valSlot));
+                        a_.mov(R9, Mem::at(R8, 0));  // len
+                        a_.movImm(R11, static_cast<uint64_t>(prefix + suffix));
+                        a_.cmp(R9, R11);
+                        a_.jcc(B, failLabel);
+                    }
+                } else {
+                    a_.mov(R8, slotMem(valSlot));
+                    a_.mov(R9, Mem::at(R8, 0));  // len
+                    a_.movImm(R11, static_cast<uint64_t>(total));
+                    a_.cmp(R9, R11);
+                    a_.jcc(NE, failLabel);
+                }
+                std::string elemClone = needsClone(elemT) ? ensureCloneHelper(elemT) : "";
+                auto matchElemAt = [&](const PatternPtr& sub, int idxReg) {
+                    int subSlot = allocSlot();
+                    a_.mov(R8, slotMem(valSlot));
+                    a_.mov(RAX, Mem::indexed(R8, idxReg, 8, 16));
+                    if (!elemClone.empty() && patternHasBindings(sub)) {
+                        a_.mov(RDI, RAX);
+                        a_.call(elemClone);
+                    }
+                    a_.mov(slotMem(subSlot), RAX);
+                    emitPatternMatch(sub, elemT, subSlot, failLabel, bindings);
+                };
+                // Prefix elements at fixed indices 0 .. prefix-1.
+                for (int i = 0; i < prefix; ++i) {
+                    a_.movImm(R10, static_cast<uint64_t>(i));
+                    matchElemAt(p->args[static_cast<size_t>(i)], R10);
+                }
+                // Suffix elements at indices len-suffix .. len-1.
+                for (int j = 0; j < suffix; ++j) {
+                    a_.mov(R8, slotMem(valSlot));
+                    a_.mov(R9, Mem::at(R8, 0));  // len
+                    a_.movImm(R11, static_cast<uint64_t>(suffix - j));
+                    a_.sub(R9, R11);
+                    a_.mov(R10, R9);
+                    matchElemAt(p->args[static_cast<size_t>(prefix + j)], R10);
+                }
+                // Optional rest binding: snapshot of the middle slice as a
+                // fresh Array with deep-cloned elements.
+                if (p->has_rest && p->rest_has_binding && !p->rest_name.empty() &&
+                    p->rest_name != "_") {
+                    int restSlot = allocSlot();
+                    if (prefix == 0 && suffix == 0) {
+                        a_.mov(RDI, slotMem(valSlot));
+                        std::string cl = ensureCloneHelper(at);
+                        a_.call(cl);
+                        a_.mov(slotMem(restSlot), RAX);
+                    } else {
+                        int nSlot = allocSlot();
+                        a_.mov(R8, slotMem(valSlot));
+                        a_.mov(R9, Mem::at(R8, 0));  // len
+                        a_.movImm(R11, static_cast<uint64_t>(prefix + suffix));
+                        a_.sub(R9, R11);
+                        a_.mov(slotMem(nSlot), R9);
+                        a_.mov(RDI, slotMem(nSlot));
+                        a_.call("h_rt_arr_new");  // allocates capacity n, len 0
+                        a_.mov(slotMem(restSlot), RAX);
+                        a_.mov(R8, slotMem(restSlot));
+                        a_.mov(R9, slotMem(nSlot));
+                        a_.mov(Mem::at(R8, 0), R9);  // len = n
+                        int iSlot = allocSlot();
+                        a_.movImm(RAX, 0);
+                        a_.mov(slotMem(iSlot), RAX);
+                        std::string loop = newLabel("pat_rest_loop");
+                        std::string done = newLabel("pat_rest_done");
+                        a_.bind(loop);
+                        a_.mov(R9, slotMem(iSlot));
+                        a_.mov(R10, slotMem(nSlot));
+                        a_.cmp(R9, R10);
+                        a_.jcc(AE, done);
+                        a_.mov(R8, slotMem(valSlot));
+                        a_.mov(R10, slotMem(iSlot));
+                        if (prefix > 0) a_.addImm(R10, prefix);
+                        a_.mov(RAX, Mem::indexed(R8, R10, 8, 16));
+                        if (!elemClone.empty()) {
+                            a_.mov(RDI, RAX);
+                            a_.call(elemClone);
+                        }
+                        a_.mov(R8, slotMem(restSlot));
+                        a_.mov(R10, slotMem(iSlot));
+                        a_.mov(Mem::indexed(R8, R10, 8, 16), RAX);
+                        a_.mov(R9, slotMem(iSlot));
+                        a_.addImm(R9, 1);
+                        a_.mov(slotMem(iSlot), R9);
+                        a_.jmp(loop);
+                        a_.bind(done);
+                    }
+                    PatternBinding b;
+                    b.name = p->rest_name;
+                    b.slot = restSlot;
+                    b.type = at;
+                    bindings.push_back(b);
+                }
+                return;
+            }
         }
         unsupported(p->loc, "this pattern kind is not supported by the x64 backend yet");
     }
@@ -4963,6 +5152,132 @@ struct X64Codegen::Impl {
         unsupported(e->loc, "Map method '" + name + "' is not supported by the x64 backend yet");
     }
 
+    // Builtin Set<T> methods (mirrors ARM64 emitSetMethod). The element type
+    // T drives equality and clone callbacks; insert/contains/remove evaluate
+    // the receiver first, then the element (owned, aggregates deep-cloned).
+    void emitSetMethod(const ExprPtr& e, const TypePtr& rt, const std::string& name) {
+        if (rt->args.empty()) {
+            unsupported(e->loc, "internal error: Set method without an element type");
+        }
+        TypePtr T = concrete(rt->args[0]);
+        requireValueType(T, e->loc, "Set element");
+        std::string eq = ensureEqHelper(T);
+        std::string cl = needsClone(T) ? ensureCloneHelper(T) : "";
+        auto need = [&](size_t n) {
+            if (e->args.size() != n) {
+                unsupported(e->loc, "method '" + name + "' expects " + std::to_string(n) +
+                                        " argument(s), got " + std::to_string(e->args.size()));
+            }
+        };
+        auto evalSet = [&]() -> int {
+            int s = allocSlot();
+            evalExpr(e->a);
+            a_.mov(slotMem(s), RAX);
+            return s;
+        };
+        auto evalElemSlot = [&](const ExprPtr& ve) -> int {
+            int s = allocSlot();
+            evalExpr(ve);
+            maybeCloneValue(T);
+            if (isFloatType(T)) {
+                a_.movqFromXmm(R11, XMM0);
+                a_.mov(slotMem(s), R11);
+            } else {
+                if (!T || T->kind == TypeKind::Unit || T->kind == TypeKind::Never) {
+                    a_.movImm(RAX, 0);
+                }
+                a_.mov(slotMem(s), RAX);
+            }
+            return s;
+        };
+        if (name == "len") {
+            need(0);
+            evalSet();
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_set_len");
+            return;
+        }
+        if (name == "is_empty") {
+            need(0);
+            evalSet();
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_set_len");
+            a_.test(RAX, RAX);
+            a_.setcc(E, RAX);
+            a_.movzx8(RAX, RAX);
+            return;
+        }
+        if (name == "insert") {
+            need(1);
+            int setSlot = evalSet();
+            int elemSlot = evalElemSlot(e->args[0]);
+            a_.mov(RDI, slotMem(setSlot));
+            a_.mov(RSI, slotMem(elemSlot));
+            a_.movAbs(RDX, eq);
+            a_.call("h_rt_set_insert");  // RAX = 1 when newly inserted
+            return;
+        }
+        if (name == "contains") {
+            need(1);
+            int setSlot = evalSet();
+            int elemSlot = evalElemSlot(e->args[0]);
+            a_.mov(RDI, slotMem(setSlot));
+            a_.mov(RSI, slotMem(elemSlot));
+            a_.movAbs(RDX, eq);
+            a_.call("h_rt_set_contains");
+            return;
+        }
+        if (name == "remove") {
+            need(1);
+            int setSlot = evalSet();
+            int elemSlot = evalElemSlot(e->args[0]);
+            a_.mov(RDI, slotMem(setSlot));
+            a_.mov(RSI, slotMem(elemSlot));
+            a_.movAbs(RDX, eq);
+            a_.call("h_rt_set_remove");  // RAX = 1 when removed
+            return;
+        }
+        if (name == "clear") {
+            need(0);
+            evalSet();
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_set_clear");
+            a_.movImm(RAX, 0);
+            return;
+        }
+        if (name == "values") {
+            need(0);
+            int setSlot = evalSet();
+            a_.mov(RDI, slotMem(setSlot));
+            if (cl.empty()) {
+                a_.movImm(RSI, 0);
+            } else {
+                a_.movAbs(RSI, cl);
+            }
+            a_.call("h_rt_set_values");
+            return;
+        }
+        if (name == "iter" || name == "into_iter") {
+            need(0);
+            int setSlot = evalSet();
+            // Snapshot: values() deep-clones borrowed elements, so later set
+            // mutations cannot affect an iterator that was already created.
+            a_.mov(RDI, slotMem(setSlot));
+            if (cl.empty()) {
+                a_.movImm(RSI, 0);
+            } else {
+                a_.movAbs(RSI, cl);
+            }
+            a_.call("h_rt_set_values");
+            int arrSlot = allocSlot();
+            a_.mov(slotMem(arrSlot), RAX);
+            int node = emitMakeArrayIterNode(T, arrSlot);
+            a_.mov(RAX, slotMem(node));
+            return;
+        }
+        unsupported(e->loc, "Set method '" + name + "' is not supported by the x64 backend yet");
+    }
+
     // ------------------------------------------------------------------
     // Iterator protocol (`Iterator<T>`, adapters, consumers)
     // ------------------------------------------------------------------
@@ -6944,6 +7259,10 @@ struct X64Codegen::Impl {
             emitMapMethod(e, rt, name);
             return;
         }
+        if (rt->kind == TypeKind::Set) {
+            emitSetMethod(e, rt, name);
+            return;
+        }
         if (rt->kind == TypeKind::Enum && rt->edef &&
             (rt->edef == sem_.option_def || rt->edef == sem_.result_def)) {
             emitOptionResultMethod(e, rt, name);
@@ -7150,6 +7469,7 @@ struct X64Codegen::Impl {
             case TypeKind::Struct:
             case TypeKind::Enum:
             case TypeKind::Map:
+            case TypeKind::Set:
             case TypeKind::Box: {
                 requireValueType(t, loc, "formatting");
                 std::string sl = ensureStrHelper(t);
@@ -7503,6 +7823,33 @@ struct X64Codegen::Impl {
             }
             return;
         }
+        if (name == "raw_alloc") {
+            if (target_ == X64Target::Windows) {
+                unsupported(e->loc,
+                            "raw_alloc/raw_free are not supported by the x86_64-windows target yet");
+            }
+            need(1);
+            evalExpr(e->args[0]);
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_raw_alloc");
+            return;
+        }
+        if (name == "raw_free") {
+            if (target_ == X64Target::Windows) {
+                unsupported(e->loc,
+                            "raw_alloc/raw_free are not supported by the x86_64-windows target yet");
+            }
+            need(2);
+            int ptrSlot = allocSlot();
+            evalExpr(e->args[0]);
+            a_.mov(slotMem(ptrSlot), RAX);
+            evalExpr(e->args[1]);
+            a_.mov(RSI, RAX);
+            a_.mov(RDI, slotMem(ptrSlot));
+            a_.call("h_rt_raw_free");
+            a_.movImm(RAX, 0);
+            return;
+        }
         if (name == "fence" || name == "compiler_fence") {
             need(1);
             int ov = -1;
@@ -7618,6 +7965,18 @@ struct X64Codegen::Impl {
                 a_.mov(RDI, RAX);
             }
             a_.call(isMutex ? "h_rt_mutex_new" : "h_rt_rwlock_new");
+            return;
+        }
+        if (name == "Set::new") {
+            need(0);
+            TypePtr st = concrete(e->type);
+            if (!st || st->kind != TypeKind::Set || st->args.empty()) {
+                unsupported(e->loc, "internal error: Set::new without a Set type");
+            }
+            TypePtr et = concrete(st->args[0]);
+            requireValueType(et, e->loc, "Set element");
+            a_.movImm(RDI, 0);
+            a_.call("h_rt_set_new");
             return;
         }
         if (name == "Box::new") {
@@ -7784,7 +8143,12 @@ struct X64Codegen::Impl {
                 a_.call("h_rt_map_len");
                 return;
             }
-            unsupported(e->loc, "len() is only supported for arrays, strings, and maps by the x64 backend yet");
+            if (at && at->kind == TypeKind::Set) {
+                a_.mov(RDI, RAX);
+                a_.call("h_rt_set_len");
+                return;
+            }
+            unsupported(e->loc, "len() is only supported for arrays, strings, maps, and sets by the x64 backend yet");
         }
         if (name == "str") {
             need(1);
@@ -8553,6 +8917,18 @@ struct X64Codegen::Impl {
                 a_.movImm(RCX, 0);
             }
             a_.call("h_rt_map_clone");
+        } else if (t->kind == TypeKind::Set) {
+            // Deep copy through h_rt_set_clone: fresh set with capacity len;
+            // aggregate elements are cloned with their per-type helper.
+            TypePtr elem = concrete(t->args.empty() ? nullptr : t->args[0]);
+            std::string cl = (elem && needsClone(elem)) ? ensureCloneHelper(elem) : "";
+            a_.mov(RDI, slotMem(srcSlot));
+            if (cl.empty()) {
+                a_.movImm(RSI, 0);
+            } else {
+                a_.movAbs(RSI, cl);
+            }
+            a_.call("h_rt_set_clone");
         } else if (t->kind == TypeKind::Box) {
             // Box<T>: one fresh 8-byte cell holding a deep clone of the
             // payload slot. Scalar payloads are copied; heap aggregates are
@@ -8694,6 +9070,7 @@ struct X64Codegen::Impl {
         }
         if (t->kind != TypeKind::Array && t->kind != TypeKind::Struct &&
             t->kind != TypeKind::Enum && t->kind != TypeKind::Map &&
+            t->kind != TypeKind::Set &&
             t->kind != TypeKind::Box) {
             unsupported(SourceLoc{}, "equality for type '" + typeToString(t) +
                                          "' is not supported by the x64 backend yet");
@@ -8760,6 +9137,52 @@ struct X64Codegen::Impl {
             a_.mov(RDI, RAX);
             a_.mov(RSI, slotMem(valBSlot));
             a_.call(eqVal);
+            a_.test(RAX, RAX);
+            a_.jcc(E, falseLabel);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.inc(R9);
+            a_.mov(slotMem(idxSlot), R9);
+            a_.jmp(loop);
+        } else if (t->kind == TypeKind::Set) {
+            // Order-independent set equality (mirrors ARM64): same length,
+            // every element of a is contained in b (elements are unique in a,
+            // so the lengths plus every membership check are enough).
+            TypePtr et = concrete(t->args.empty() ? nullptr : t->args[0]);
+            if (!et) {
+                unsupported(SourceLoc{}, "equality for Set without an element type");
+            }
+            std::string eqElem = ensureEqHelper(et);
+            int lenSlot = allocSlot();
+            a_.mov(R8, slotMem(aSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(lenSlot), R9);
+            a_.mov(R10, slotMem(bSlot));
+            a_.mov(R11, Mem::at(R10, 0));
+            a_.cmp(R9, R11);
+            a_.jcc(NE, falseLabel);
+            int valsSlot = allocSlot();
+            a_.mov(RDI, slotMem(aSlot));
+            a_.movImm(RSI, 0);
+            a_.call("h_rt_set_values");
+            a_.mov(slotMem(valsSlot), RAX);
+            int elemSlot = allocSlot();
+            int idxSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(idxSlot), RAX);
+            std::string loop = newLabel("eq_set");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, trueLabel);
+            a_.mov(R8, slotMem(valsSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(RAX, Mem::indexed(R8, R10, 8, 16));
+            a_.mov(slotMem(elemSlot), RAX);
+            a_.mov(RDI, slotMem(bSlot));
+            a_.mov(RSI, slotMem(elemSlot));
+            a_.movAbs(RDX, eqElem);
+            a_.call("h_rt_set_contains");
             a_.test(RAX, RAX);
             a_.jcc(E, falseLabel);
             a_.mov(R9, slotMem(idxSlot));
@@ -9394,6 +9817,7 @@ struct X64Codegen::Impl {
         }
         if (t->kind != TypeKind::Array && t->kind != TypeKind::Struct &&
             t->kind != TypeKind::Enum && t->kind != TypeKind::Map &&
+            t->kind != TypeKind::Set &&
             t->kind != TypeKind::Box) {
             // Same diagnostic as the ARM64 backend for values that can reach
             // an aggregate formatter but have no printable representation
@@ -9590,6 +10014,51 @@ struct X64Codegen::Impl {
             a_.jmp(loop);
             a_.bind(done);
             appendConst("}");
+            a_.mov(RAX, slotMem(accSlot));
+        } else if (t->kind == TypeKind::Set) {
+            // Set formatting (mirrors ARM64): "Set([e1, e2, ...])" in
+            // insertion order; elements are converted recursively.
+            TypePtr et = concrete(t->args.empty() ? nullptr : t->args[0]);
+            if (!et) {
+                unsupported(SourceLoc{}, "cannot format a Set without an element type");
+            }
+            setAcc("Set([");
+            int valsSlot = allocSlot();
+            a_.mov(RDI, slotMem(vSlot));
+            a_.movImm(RSI, 0);
+            a_.call("h_rt_set_values");
+            a_.mov(slotMem(valsSlot), RAX);
+            int lenSlot = allocSlot();
+            a_.mov(R8, slotMem(valsSlot));
+            a_.mov(R9, Mem::at(R8, 0));
+            a_.mov(slotMem(lenSlot), R9);
+            int idxSlot = allocSlot();
+            a_.movImm(RAX, 0);
+            a_.mov(slotMem(idxSlot), RAX);
+            int eSlot = allocSlot();
+            std::string loop = newLabel("str_set");
+            std::string done = newLabel("str_set_done");
+            std::string nocomma = newLabel("str_set_nocomma");
+            a_.bind(loop);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.mov(R10, slotMem(lenSlot));
+            a_.cmp(R9, R10);
+            a_.jcc(AE, done);
+            a_.test(R9, R9);
+            a_.jcc(E, nocomma);
+            appendConst(", ");
+            a_.bind(nocomma);
+            a_.mov(R8, slotMem(valsSlot));
+            a_.mov(R10, slotMem(idxSlot));
+            a_.mov(RAX, Mem::indexed(R8, R10, 8, 16));
+            a_.mov(slotMem(eSlot), RAX);
+            appendValueSlot(eSlot, et);
+            a_.mov(R9, slotMem(idxSlot));
+            a_.inc(R9);
+            a_.mov(slotMem(idxSlot), R9);
+            a_.jmp(loop);
+            a_.bind(done);
+            appendConst("])");
             a_.mov(RAX, slotMem(accSlot));
         } else if (t->kind == TypeKind::Box) {
             // Canonical form: Box(<payload>).
@@ -10683,10 +11152,14 @@ struct X64Codegen::Impl {
     std::vector<uint8_t> run(bool testMode, X64Target target) {
         target_ = target;
         const bool windows = target_ == X64Target::Windows;
-        rejectArrayPatternsAndSet();
-        // no_std-style system hooks (SPEC §14.7) are ARM64-only; reject up
-        // front on both x86-64 targets (Linux and Windows) before emission.
-        rejectSystemHooks();
+        // Array patterns, Set<T> and the no_std-style system hooks (SPEC
+        // §14.7) are implemented for x86-64 Linux. The x86_64-windows target
+        // keeps the clear upfront whole-program rejects before any code
+        // emission (no output binary).
+        if (windows) {
+            rejectArrayPatternsAndSet();
+            rejectSystemHooks();
+        }
         // The systems-programming slice (unsafe/raw pointers/volatile/layout/
         // repr and atomics/Ordering/fence) is implemented for x86-64 Linux.
         // The x86_64-windows target keeps the clear upfront whole-program
@@ -10850,7 +11323,38 @@ struct X64Codegen::Impl {
         // The Windows target resolves absolute addresses (movAbs) with
         // RIP-relative lea so the PE image needs no DIR64 relocations.
         if (windows) a_.setRipRelativeAbs(true);
-        emitX64Runtime(a_, rt_, target_);
+        // Compile-time system hooks (SPEC §14.7): `#[panic_handler]` and the
+        // `#[global_allocator]` factory plus its `Allocator` impl methods.
+        // They are registered by sema; emit them and their labels even though
+        // no H code calls them, and pass the labels to the runtime so
+        // h_rt_panic and h_rt_alloc/h_rt_realloc dispatch to them statically.
+        X64RuntimeHooks hooks;
+        if (!windows) {
+            if (FnDecl* ph = sem_.panic_handler) {
+                hooks.panicHandler = ensureFunction(ph, {});
+            }
+            if (sem_.global_allocator_factory) {
+                if (!sem_.global_allocator_impl) {
+                    unsupported(sem_.global_allocator_factory->loc,
+                                "internal error: global allocator has no Allocator impl");
+                }
+                ImplInfo* allocImpl = sem_.global_allocator_impl;
+                auto allocIt = allocImpl->method_index.find("alloc");
+                auto deallocIt = allocImpl->method_index.find("dealloc");
+                if (allocIt == allocImpl->method_index.end() ||
+                    deallocIt == allocImpl->method_index.end()) {
+                    unsupported(sem_.global_allocator_factory->loc,
+                                "internal error: global allocator impl is missing alloc/dealloc");
+                }
+                hooks.allocatorFactory = ensureFunction(sem_.global_allocator_factory, {});
+                hooks.allocatorAlloc =
+                    ensureMethod(allocImpl, static_cast<int>(allocIt->second), {});
+                hooks.allocatorDealloc =
+                    ensureMethod(allocImpl, static_cast<int>(deallocIt->second), {});
+                hooks.customAllocator = true;
+            }
+        }
+        emitX64Runtime(a_, rt_, target_, hooks);
         // Emit every non-generic top-level function eagerly (historical
         // behaviour, so unsupported constructs in unreachable functions are
         // still diagnosed). Generic functions and methods are emitted on
@@ -10884,7 +11388,7 @@ struct X64Codegen::Impl {
         subst_.clear();
         emitPendingHelpers();
         if (ffiMode_) emitFfiRuntime();
-        emitX64Start(a_, target_);
+        emitX64Start(a_, target_, hooks);
         if (windows) {
             // Import table: exactly the KERNEL32/SHELL32 entry points used by
             // the Windows runtime (W0 write/exit/alloc + W1 args/stdin/env/
