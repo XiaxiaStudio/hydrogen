@@ -77,8 +77,22 @@ bool computeNeededLibs(const std::vector<std::string>& libs, std::vector<std::st
 
 // Stable code-label name for a symbol's PLT stub. H identifiers contain only
 // [A-Za-z0-9_], so the result is safe for the in-memory label table; other
-// characters (future mangled-symbol support) are replaced by '_'.
+// characters (e.g. C++ mangled names or versioned symbols supplied through
+// `#[link_name = "..."]`) are replaced by '_'.
 std::string ffiPltLabel(const std::string& symbol);
+
+// Human-readable extern declaration description used in diagnostics:
+//   extern "C" function 'hname'
+//   extern "C" function 'hname' (link_name 'sym')   when #[link_name] maps it
+std::string ffiExternDescription(const std::string& hName, const std::string& linkName);
+
+// Validates an explicit extern ABI string ("C", "aapcs64", "sysv", "win64")
+// against a backend target ("aarch64-linux", "x86_64-linux",
+// "x86_64-windows"). Returns an empty string when accepted, otherwise a
+// user-facing diagnostic. Known-ABI and win64 validation also happens in Sema;
+// this is the per-target check applied by the native code generators (the
+// front end is target-independent so cross-compilation and `check` work).
+std::string externAbiTargetProblem(const std::string& abi, const std::string& target);
 
 // True for C integer kinds that are passed in full 64-bit registers (used when
 // normalising a C `bool`-like result: 64-bit kinds must test x0, not w0).

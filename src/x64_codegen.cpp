@@ -3470,7 +3470,11 @@ struct X64Codegen::Impl {
     // (priority: --ffi-abi override > parsed prototype > built-in table >
     // H-declared default) with the same diagnostics.
     FfiImport& ensureFfiImport(FnDecl* fn) {
-        auto it = ffiImportIndex_.find(fn->name);
+        // #[link_name = "symbol"] maps the H name to the imported C symbol;
+        // prototypes, ABI metadata tables/overrides and the ELF import all key
+        // on that C symbol.
+        const std::string symbol = fn->ffiSymbol();
+        auto it = ffiImportIndex_.find(symbol);
         if (it != ffiImportIndex_.end()) return ffiImports_[it->second];
 
         TypePtr rt = pruneType(fn->resolved_ret);
@@ -3483,7 +3487,7 @@ struct X64Codegen::Impl {
                                      "' is not supported as an extern function return type by the native backend");
         }
 
-        std::optional<CAbiRet> table = lookupEffectiveCAbi(fn->name);
+        std::optional<CAbiRet> table = lookupEffectiveCAbi(symbol);
         CAbiRet ret = CAbiRet::Raw;
         if (table) {
             ret = *table;
@@ -3512,8 +3516,9 @@ struct X64Codegen::Impl {
             }
             if (!ok) {
                 unsupported(fn->loc,
-                            "extern function '" + fn->name +
-                                "' has C ABI return metadata that conflicts with its Hydrogen return "
+                            "extern function '" + fn->name + "'" +
+                                (fn->hasLinkName() ? " (link_name '" + fn->linkName.value + "')" : "") +
+                                " has C ABI return metadata that conflicts with its Hydrogen return "
                                 "type (use --ffi-abi name=kind to override)");
             }
         } else {
@@ -3528,8 +3533,8 @@ struct X64Codegen::Impl {
         }
 
         FfiImport imp;
-        imp.symbol = fn->name;
-        imp.pltLabel = ffiPltLabel(fn->name);
+        imp.symbol = symbol;
+        imp.pltLabel = ffiPltLabel(symbol);
         imp.ret = ret;
         for (const FfiImport& existing : ffiImports_) {
             if (existing.pltLabel == imp.pltLabel) {
@@ -3538,7 +3543,7 @@ struct X64Codegen::Impl {
             }
         }
         size_t index = ffiImports_.size();
-        ffiImportIndex_[fn->name] = index;
+        ffiImportIndex_[symbol] = index;
         ffiImports_.push_back(imp);
         return ffiImports_.back();
     }
@@ -11242,6 +11247,14 @@ struct X64Codegen::Impl {
                         "extern \"C\" functions / FFI are not supported by the x86_64-windows target yet");
         }
         if (firstExtern) {
+            // Explicit ABI strings are validated against the target before any
+            // FFI metadata/header setup. "C" and "sysv" are the same System V
+            // AMD64 ABI on x86_64-linux; "aapcs64"/"win64" are rejected.
+            for (FnDecl* fn : sem_.top_functions) {
+                if (!fn->is_extern) continue;
+                std::string abiProblem = externAbiTargetProblem(fn->extern_abi, "x86_64-linux");
+                if (!abiProblem.empty()) unsupported(fn->loc, abiProblem);
+            }
             if (ffi_.includes.empty()) {
                 // Same requirement/message as the ARM64 native backend.
                 unsupported(firstExtern->loc,
@@ -11265,7 +11278,7 @@ struct X64Codegen::Impl {
             // mismatches are user errors (CompileError, like ARM64).
             for (FnDecl* fn : sem_.top_functions) {
                 if (!fn->is_extern) continue;
-                auto pit = ffiProtos_.find(fn->name);
+                auto pit = ffiProtos_.find(fn->ffiSymbol());
                 if (pit == ffiProtos_.end()) continue;
                 std::vector<FfiHType> hparams;
                 for (const TypePtr& ptIn : fn->resolved_params) {
@@ -11297,7 +11310,9 @@ struct X64Codegen::Impl {
                 }
                 std::string problem = checkFfiSignature(hparams, hret, pit->second);
                 if (!problem.empty()) {
-                    throw CompileError(fn->loc, "extern \"C\" function '" + fn->name + "': " + problem);
+                    throw CompileError(
+                        fn->loc,
+                        ffiExternDescription(fn->name, fn->linkNameForDisplay()) + ": " + problem);
                 }
             }
             // Resolve --link / [ffi] libs: locate user DSOs, read DT_SONAME and
@@ -11421,15 +11436,19 @@ struct X64Codegen::Impl {
             std::string missing, searched;
             if (!validateFfiSymbols(symbols, ffiLinkPlan_, missing, searched)) {
                 SourceLoc loc{};
+                std::string hname = missing;
+                std::string linkName;
                 for (FnDecl* fn : sem_.top_functions) {
-                    if (fn->is_extern && fn->name == missing) {
+                    if (fn->is_extern && fn->ffiSymbol() == missing) {
                         loc = fn->loc;
+                        hname = fn->name;
+                        linkName = fn->linkNameForDisplay();
                         break;
                     }
                 }
-                throw CompileError(loc, "extern \"C\" function '" + missing +
-                                            "' is not defined by the linked libraries (searched: " +
-                                            searched + ")");
+                throw CompileError(loc, ffiExternDescription(hname, linkName) +
+                                        " is not defined by the linked libraries (searched: " +
+                                        searched + ")");
             }
             x64::Asm::DynamicElfOptions opts;
             opts.imports.reserve(ffiImports_.size());

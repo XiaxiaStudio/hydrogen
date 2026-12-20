@@ -2113,9 +2113,48 @@ void Sema::registerFunctions() {
         }
         fn->owner_id = freshOwnerId();
         resolveFunctionSignature(fn, "function '" + fn->name + "'");
+        // `#[link_name = "symbol"]` (FFI symbol mapping): only on extern
+        // declarations, at most once, with a single non-empty string literal.
+        // Target-independent validation lives here; the backend validates the
+        // referenced C symbol and ABI against the selected target.
+        if (fn->linkName.count > 0) {
+            if (!fn->is_extern) {
+                fail(fn->linkName.loc,
+                     "attribute '#[link_name]' is only supported on extern functions");
+            }
+            if (fn->linkName.count > 1) {
+                fail(fn->linkName.loc, "duplicate '#[link_name]' attribute");
+            }
+            if (!fn->linkName.stringValue) {
+                fail(fn->linkName.loc,
+                     "attribute '#[link_name]' requires a string literal argument: "
+                     "#[link_name = \"symbol\"]");
+            }
+            if (fn->linkName.value.empty()) {
+                fail(fn->linkName.loc, "#[link_name] symbol must not be empty");
+            }
+        }
         if (fn->is_extern) {
             if (fn->name == "main") fail(fn->loc, "main() cannot be declared extern");
             if (!fn->type_params.empty()) fail(fn->loc, "extern functions cannot be generic");
+            if (fn->body) fail(fn->loc, "extern functions cannot have a body");
+            // Explicit ABI strings: known names are validated here; whether an
+            // ABI applies to the selected target is diagnosed by the backend
+            // (the front end does not know the target, so `check` accepts
+            // target-specific ABIs and cross-compilation works).
+            if (fn->extern_abi != "C" && fn->extern_abi != "aapcs64" &&
+                fn->extern_abi != "sysv" && fn->extern_abi != "win64") {
+                fail(fn->loc, "unknown extern ABI '" + fn->extern_abi +
+                                  "' (supported: \"C\", \"aapcs64\", \"sysv\", \"win64\")");
+            }
+            // Win64 is not available on any current target: Linux targets use
+            // AAPCS64/SysV and x86_64-windows FFI is not implemented yet.
+            if (fn->extern_abi == "win64") {
+                fail(fn->loc,
+                     "extern \"win64\" ABI is not supported yet: FFI is not supported by the "
+                     "x86_64-windows target yet, and the Linux targets support \"C\"/\"aapcs64\" "
+                     "(aarch64-linux) or \"C\"/\"sysv\" (x86_64-linux)");
+            }
             for (auto& pt : fn->resolved_params) {
                 TypePtr t = pruneType(pt);
                 if (t->kind != TypeKind::Int && t->kind != TypeKind::Float &&
@@ -2642,6 +2681,10 @@ void Sema::validateSystemHooks() {
         }
         if (h.globalAllocator) {
             fail(h.loc, "attribute '#[global_allocator]' is only supported on top-level functions");
+        }
+        if (h.linkName.count > 0) {
+            fail(h.linkName.loc,
+                 "attribute '#[link_name]' is only supported on extern functions");
         }
     };
     for (auto& sp : prog_.structs) rejectMisplaced(sp->hooks);

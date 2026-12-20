@@ -6291,7 +6291,11 @@ std::optional<CAbiRet> NativeCodegen::lookupEffectiveCAbi(const std::string& sym
 }
 
 FfiImport& NativeCodegen::ensureFfiImport(FnDecl* fn) {
-    auto it = ffiImportIndex_.find(fn->name);
+    // #[link_name = "symbol"] maps the H name to the imported C symbol;
+    // prototypes, ABI metadata tables/overrides and the ELF import all key on
+    // that C symbol.
+    const std::string symbol = fn->ffiSymbol();
+    auto it = ffiImportIndex_.find(symbol);
     if (it != ffiImportIndex_.end()) return ffiImports_[it->second];
 
     TypePtr rt = pruneType(fn->resolved_ret);
@@ -6307,7 +6311,7 @@ FfiImport& NativeCodegen::ensureFfiImport(FnDecl* fn) {
     // If the symbol is unregistered, the H return type picks the default:
     // Int -> Raw (64-bit register value), Float -> double, Bool -> bool/int
     // normalisation, String -> char*, Unit -> void.
-    std::optional<CAbiRet> table = lookupEffectiveCAbi(fn->name);
+    std::optional<CAbiRet> table = lookupEffectiveCAbi(symbol);
     CAbiRet ret = CAbiRet::Raw;
     if (table) {
         ret = *table;
@@ -6336,8 +6340,9 @@ FfiImport& NativeCodegen::ensureFfiImport(FnDecl* fn) {
         }
         if (!ok) {
             unsupported(fn->loc,
-                        "extern function '" + fn->name +
-                            "' has C ABI return metadata that conflicts with its Hydrogen return "
+                        "extern function '" + fn->name + "'" +
+                            (fn->hasLinkName() ? " (link_name '" + fn->linkName.value + "')" : "") +
+                            " has C ABI return metadata that conflicts with its Hydrogen return "
                             "type (use --ffi-abi name=kind to override)");
         }
     } else {
@@ -6352,8 +6357,8 @@ FfiImport& NativeCodegen::ensureFfiImport(FnDecl* fn) {
     }
 
     FfiImport imp;
-    imp.symbol = fn->name;
-    imp.pltLabel = ffiPltLabel(fn->name);
+    imp.symbol = symbol;
+    imp.pltLabel = ffiPltLabel(symbol);
     imp.ret = ret;
     for (const FfiImport& existing : ffiImports_) {
         if (existing.pltLabel == imp.pltLabel) {
@@ -6362,7 +6367,7 @@ FfiImport& NativeCodegen::ensureFfiImport(FnDecl* fn) {
         }
     }
     size_t index = ffiImports_.size();
-    ffiImportIndex_[fn->name] = index;
+    ffiImportIndex_[symbol] = index;
     ffiImports_.push_back(imp);
     return ffiImports_.back();
 }
@@ -11017,6 +11022,14 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode, bool debug) {
         }
     }
     if (firstExtern) {
+        // Explicit ABI strings are validated against the target before any FFI
+        // metadata/header setup. "C" and "aapcs64" are the same AAPCS64 ABI on
+        // aarch64-linux; "sysv"/"win64" are rejected with a clear diagnostic.
+        for (FnDecl* fn : sem_.top_functions) {
+            if (!fn->is_extern) continue;
+            std::string abiProblem = externAbiTargetProblem(fn->extern_abi, "aarch64-linux");
+            if (!abiProblem.empty()) unsupported(fn->loc, abiProblem);
+        }
         if (ffi_.includes.empty()) {
             // Same requirement/message as the C++ reference backend (Codegen).
             unsupported(firstExtern->loc,
@@ -11043,7 +11056,7 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode, bool debug) {
         // the header prototype/location.
         for (FnDecl* fn : sem_.top_functions) {
             if (!fn->is_extern) continue;
-            auto pit = ffiProtos_.find(fn->name);
+            auto pit = ffiProtos_.find(fn->ffiSymbol());
             if (pit == ffiProtos_.end()) continue;
             std::vector<FfiHType> hparams;
             for (const TypePtr& ptIn : fn->resolved_params) {
@@ -11075,7 +11088,9 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode, bool debug) {
             }
             std::string problem = checkFfiSignature(hparams, hret, pit->second);
             if (!problem.empty()) {
-                throw CompileError(fn->loc, "extern \"C\" function '" + fn->name + "': " + problem);
+                throw CompileError(
+                    fn->loc,
+                    ffiExternDescription(fn->name, fn->linkNameForDisplay()) + ": " + problem);
             }
         }
         // Resolve --link / [ffi] libs: locate user DSOs, read DT_SONAME and
@@ -11189,15 +11204,19 @@ std::vector<uint8_t> NativeCodegen::generate(bool testMode, bool debug) {
             std::string missing, searched;
             if (!validateFfiSymbols(symbols, ffiLinkPlan_, missing, searched)) {
                 SourceLoc loc{};
+                std::string hname = missing;
+                std::string linkName;
                 for (FnDecl* fn : sem_.top_functions) {
-                    if (fn->is_extern && fn->name == missing) {
+                    if (fn->is_extern && fn->ffiSymbol() == missing) {
                         loc = fn->loc;
+                        hname = fn->name;
+                        linkName = fn->linkNameForDisplay();
                         break;
                     }
                 }
-                throw CompileError(loc, "extern \"C\" function '" + missing +
-                                            "' is not defined by the linked libraries (searched: " +
-                                            searched + ")");
+                throw CompileError(loc, ffiExternDescription(hname, linkName) +
+                                        " is not defined by the linked libraries (searched: " +
+                                        searched + ")");
             }
         }
         auto img = asm_.buildDynamicElf("h_ffi_entry", opts);

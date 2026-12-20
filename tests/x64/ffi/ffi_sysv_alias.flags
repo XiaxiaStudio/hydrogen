@@ -1,0 +1,1 @@
+--include {FFI_DIR}/ffi_dso.h --link {FFI_DIR}/libhffi_dso.so

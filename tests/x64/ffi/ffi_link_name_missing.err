@@ -1,0 +1,1 @@
+extern "C" function 'mapped' (link_name 'hf_not_defined') is not defined by the linked libraries

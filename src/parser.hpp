@@ -63,6 +63,8 @@ private:
         bool globalAllocator = false;
         SourceLoc panicLoc;
         SourceLoc globalLoc;
+        // `#[link_name = "symbol"]` FFI attribute (validated by Sema).
+        LinkNameAttr linkName;
     };
     ItemAttrs parseAttributes();
     void parseItem(Program& prog);

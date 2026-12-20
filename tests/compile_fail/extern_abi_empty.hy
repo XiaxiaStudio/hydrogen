@@ -1,0 +1,5 @@
+extern "" fn abs(x: Int) -> Int;
+
+fn main() {
+    println("{}", abs(-1))
+}
