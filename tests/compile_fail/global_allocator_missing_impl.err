@@ -1,0 +1,1 @@
+global allocator function 'make_alloc' must return a concrete non-Float type that implements the builtin 'Allocator' trait

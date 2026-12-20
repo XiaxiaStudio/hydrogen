@@ -50,14 +50,21 @@ private:
     std::vector<Param> parseParams();
 
     // Items
-    struct ReprAttrs {
+    struct ItemAttrs {
         bool any = false;
         bool c = false;
         bool packed = false;
         int align = 0;
         SourceLoc loc;
+        // `#[repr(...)]` attribute location (first one seen).
+        SourceLoc reprLoc;
+        // `#[panic_handler]` / `#[global_allocator]` hooks (SPEC §14.7).
+        bool panicHandler = false;
+        bool globalAllocator = false;
+        SourceLoc panicLoc;
+        SourceLoc globalLoc;
     };
-    ReprAttrs parseAttributes();
+    ItemAttrs parseAttributes();
     void parseItem(Program& prog);
     ImportDeclPtr parseImport();
     FnDeclPtr parseFnDecl(bool require_body);

@@ -313,18 +313,42 @@ std::vector<Param> Parser::parseParams() {
     return params;
 }
 
-Parser::ReprAttrs Parser::parseAttributes() {
-    ReprAttrs attrs;
+Parser::ItemAttrs Parser::parseAttributes() {
+    ItemAttrs attrs;
     while (check(TokKind::Hash)) {
         const Token& hash = advance();
         attrs.any = true;
         attrs.loc = hash.loc;
         expect(TokKind::LBracket, "'[' after '#'");
         const Token& name = expectIdent("attribute name");
+        if (name.text == "panic_handler" || name.text == "global_allocator") {
+            // Argument-less system-hook attributes (SPEC §14.7). They are
+            // accepted syntactically on any top-level item; parseItem reports
+            // "only supported on top-level functions" for the wrong item so
+            // the formatter and LSP can still parse such declarations.
+            if (check(TokKind::LParen)) {
+                errorHere("attribute '#[" + name.text + "]' takes no arguments");
+            }
+            expect(TokKind::RBracket, "']' to close attribute");
+            if (name.text == "panic_handler") {
+                if (attrs.panicHandler) error(name, "duplicate '#[panic_handler]' attribute");
+                attrs.panicHandler = true;
+                attrs.panicLoc = hash.loc;
+            } else {
+                if (attrs.globalAllocator) {
+                    error(name, "duplicate '#[global_allocator]' attribute");
+                }
+                attrs.globalAllocator = true;
+                attrs.globalLoc = hash.loc;
+            }
+            continue;
+        }
         if (name.text != "repr") {
             error(name, "unknown attribute '" + name.text +
-                            "' (only #[repr(...)] is supported)");
+                            "' (supported: #[repr(...)], #[panic_handler], "
+                            "#[global_allocator])");
         }
+        if (attrs.reprLoc.line == 0) attrs.reprLoc = hash.loc;
         expect(TokKind::LParen, "'(' after 'repr'");
         if (check(TokKind::RParen)) {
             errorHere("expected a repr hint such as 'C', 'packed', or 'align(N)'");
@@ -376,27 +400,66 @@ void Parser::parseItem(Program& prog) {
     if (checkIdent("pub")) {
         advance();
     }
-    ReprAttrs attrs = parseAttributes();
-    if (attrs.any && !check(TokKind::KwStruct) && !check(TokKind::KwEnum)) {
-        error(peek(), "attributes are only supported on struct and enum declarations");
-    }
+    ItemAttrs attrs = parseAttributes();
+    auto hasRepr = [&]() { return attrs.c || attrs.packed || attrs.align > 0; };
+    auto rejectRepr = [&]() {
+        if (hasRepr()) {
+            errorHere("attribute '#[repr(...)]' is only supported on struct and enum "
+                      "declarations");
+        }
+    };
+    // System-hook attributes are recorded on every item kind; Sema reports
+    // "only supported on top-level functions" for the wrong item (keeping the
+    // parser permissive for the formatter and LSP).
+    HookAttrs hooks;
+    hooks.panicHandler = attrs.panicHandler;
+    hooks.globalAllocator = attrs.globalAllocator;
+    hooks.loc = attrs.panicHandler ? attrs.panicLoc : attrs.globalLoc;
+    auto attachFnAttrs = [&](const FnDeclPtr& fn) {
+        rejectRepr();
+        fn->attrPanicHandler = attrs.panicHandler;
+        fn->attrGlobalAllocator = attrs.globalAllocator;
+        fn->attrLoc = hooks.loc;
+    };
     if (checkIdent("unsafe")) {
         if (peek(1).kind != TokKind::KwFn) {
             errorHere("expected 'fn' after 'unsafe' at top level "
                       "(unsafe blocks are expressions: 'unsafe { ... }')");
         }
-        prog.functions.push_back(parseFnDecl(true));
+        auto fn = parseFnDecl(true);
+        attachFnAttrs(fn);
+        prog.functions.push_back(fn);
         return;
     }
     switch (peek().kind) {
-        case TokKind::KwImport: prog.imports.push_back(parseImport()); break;
-        case TokKind::KwFn: prog.functions.push_back(parseFnDecl(true)); break;
-        case TokKind::KwExtern: prog.functions.push_back(parseExternFnDecl()); break;
+        case TokKind::KwImport:
+            rejectRepr();
+            {
+                auto d = parseImport();
+                d->hooks = hooks;
+                prog.imports.push_back(d);
+            }
+            break;
+        case TokKind::KwFn: {
+            auto fn = parseFnDecl(true);
+            attachFnAttrs(fn);
+            prog.functions.push_back(fn);
+            break;
+        }
+        case TokKind::KwExtern:
+            rejectRepr();
+            {
+                auto fn = parseExternFnDecl();
+                attachFnAttrs(fn);
+                prog.functions.push_back(fn);
+            }
+            break;
         case TokKind::KwStruct: {
             auto d = parseStructDecl();
             d->reprC = attrs.c;
             d->reprPacked = attrs.packed;
             d->reprAlign = attrs.align;
+            d->hooks = hooks;
             prog.structs.push_back(d);
             break;
         }
@@ -405,15 +468,57 @@ void Parser::parseItem(Program& prog) {
             d->reprC = attrs.c;
             d->reprPacked = attrs.packed;
             d->reprAlign = attrs.align;
+            d->hooks = hooks;
             prog.enums.push_back(d);
             break;
         }
-        case TokKind::KwImpl: prog.impls.push_back(parseImplDecl()); break;
-        case TokKind::KwTrait: prog.traits.push_back(parseTraitDecl()); break;
-        case TokKind::KwConst: prog.consts.push_back(parseConstDecl()); break;
-        case TokKind::KwType: prog.aliases.push_back(parseTypeAliasDecl()); break;
-        case TokKind::KwTest: prog.tests.push_back(parseTestDecl()); break;
-        case TokKind::Semicolon: advance(); break;
+        case TokKind::KwImpl:
+            rejectRepr();
+            {
+                auto d = parseImplDecl();
+                d->hooks = hooks;
+                prog.impls.push_back(d);
+            }
+            break;
+        case TokKind::KwTrait:
+            rejectRepr();
+            {
+                auto d = parseTraitDecl();
+                d->hooks = hooks;
+                prog.traits.push_back(d);
+            }
+            break;
+        case TokKind::KwConst:
+            rejectRepr();
+            {
+                auto d = parseConstDecl();
+                d->hooks = hooks;
+                prog.consts.push_back(d);
+            }
+            break;
+        case TokKind::KwType:
+            rejectRepr();
+            {
+                auto d = parseTypeAliasDecl();
+                d->hooks = hooks;
+                prog.aliases.push_back(d);
+            }
+            break;
+        case TokKind::KwTest:
+            rejectRepr();
+            {
+                auto d = parseTestDecl();
+                d->hooks = hooks;
+                prog.tests.push_back(d);
+            }
+            break;
+        case TokKind::Semicolon:
+            rejectRepr();
+            if (attrs.any) {
+                errorHere("attribute is not attached to a declaration");
+            }
+            advance();
+            break;
         default:
             errorHere("expected top-level declaration, found " + tokenKindName(peek().kind) +
                       (peek().kind == TokKind::Ident ? " '" + peek().text + "'" : ""));

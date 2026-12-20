@@ -23,6 +23,7 @@ void Sema::initBuiltins() {
         "json_int", "json_float", "json_string", "json_array", "json_object",
         "addr_of", "addr_of_mut", "size_of", "align_of", "offset_of",
         "fence", "compiler_fence",
+        "raw_alloc", "raw_free",
     };
 }
 
@@ -128,6 +129,7 @@ static bool isReservedTypeName(const std::string& name) {
         "Condvar", "Once",
         "AtomicBool", "AtomicU8", "AtomicU16", "AtomicU32", "AtomicU64",
         "AtomicUsize", "Ordering",
+        "Allocator",
         "Self",
     };
     return reserved.count(name) != 0;
@@ -324,6 +326,7 @@ void Sema::registerBuiltinEnums() {
 SemaResult Sema::run() {
     initBuiltins();
     registerBuiltinEnums();
+    registerBuiltinTraits();
     preregisterTraitNames();
     registerTypes();
     resolveTypeDefinitions();
@@ -333,6 +336,7 @@ SemaResult Sema::run() {
     registerConsts();
     registerImpls();
     finalizeTypesAndImpls();
+    validateSystemHooks();
     checkRecursiveTypes();
     checkAllConsts();
     checkAllBodies();
@@ -1639,6 +1643,55 @@ void Sema::checkTraitBounds(const std::vector<TypePtr>& typeParams,
 // Registration
 // ---------------------------------------------------------------------------
 
+void Sema::registerBuiltinTraits() {
+    // Builtin `Allocator`: the global-allocator hook interface (SPEC §14.7).
+    //
+    //   trait Allocator {
+    //       fn alloc(self, size: Int) -> *mut Bool
+    //       fn dealloc(self, ptr: *mut Bool, size: Int)
+    //   }
+    //
+    // H has no statics or mutable globals, so the runtime cannot own a global
+    // allocator instance by itself. A `#[global_allocator]` factory function
+    // constructs the allocator value at startup; the runtime keeps its 8-byte
+    // value and passes it as `self` to these methods. `*mut Bool` is H's
+    // 1-byte raw memory pointer (`ldrb`/`strb`); H has no `U8` type.
+    // The runtime composes realloc as alloc-new + copy + dealloc-old, so the
+    // hook interface needs only alloc/dealloc (see SPEC §14.7).
+    auto tr = std::make_shared<TraitDecl>();
+    tr->name = "Allocator";
+    tr->loc = SourceLoc{};
+    tr->owner_id = freshOwnerId();
+    TypePtr selfType = makeTypeParamType(tr->owner_id, 0, "Self");
+    selfType->bounds.push_back(tr.get());
+    TypePtr bytePtr = makePointerType(makePrimType(TypeKind::Bool), true);
+    auto addMethod = [&](const char* name, const std::vector<std::string>& paramNames,
+                         const std::vector<TypePtr>& paramTypes, const TypePtr& ret) {
+        auto fn = std::make_shared<FnDecl>();
+        fn->name = name;
+        fn->loc = SourceLoc{};
+        fn->owner_id = tr->owner_id;
+        fn->is_method = true;
+        fn->is_self_method = true;
+        fn->resolved_params = paramTypes;
+        fn->resolved_ret = ret;
+        for (size_t i = 0; i < paramNames.size(); ++i) {
+            Param p;
+            p.name = paramNames[i];
+            p.is_self = i == 0;
+            fn->params.push_back(std::move(p));
+        }
+        tr->methods.push_back(std::move(fn));
+    };
+    addMethod("alloc", {"self", "size"},
+              {selfType, makePrimType(TypeKind::Int)}, bytePtr);
+    addMethod("dealloc", {"self", "ptr", "size"},
+              {selfType, bytePtr, makePrimType(TypeKind::Int)},
+              makePrimType(TypeKind::Unit));
+    res_.allocator_trait = tr;
+    res_.traits[tr->name] = tr.get();
+}
+
 void Sema::preregisterTraitNames() {
     // Traits are named types too: reserve their names before struct/enum/alias
     // registration so fields and aliases may mention `dyn Trait` regardless of
@@ -2573,6 +2626,105 @@ void Sema::finalizeTypesAndImpls() {
     for (auto& ip : res_.impls) {
         checkImplTraitMethodSignatures(ip.get());
     }
+}
+
+void Sema::validateSystemHooks() {
+    // `#[panic_handler]` and `#[global_allocator]` (SPEC §14.7). Both are
+    // registered statically at compile time; the native backend emits the
+    // handler/factory and the allocator methods even though no H code calls
+    // them, so there is no runtime installation step and no bootstrap
+    // ordering problem. This pass runs after every signature and trait impl
+    // has been resolved so diagnostics can name the offending function and
+    // the exact expected shape.
+    auto rejectMisplaced = [&](const HookAttrs& h) {
+        if (h.panicHandler) {
+            fail(h.loc, "attribute '#[panic_handler]' is only supported on top-level functions");
+        }
+        if (h.globalAllocator) {
+            fail(h.loc, "attribute '#[global_allocator]' is only supported on top-level functions");
+        }
+    };
+    for (auto& sp : prog_.structs) rejectMisplaced(sp->hooks);
+    for (auto& ep : prog_.enums) rejectMisplaced(ep->hooks);
+    for (auto& tp : prog_.traits) rejectMisplaced(tp->hooks);
+    for (auto& ip : prog_.impls) rejectMisplaced(ip->hooks);
+    for (auto& cp : prog_.consts) rejectMisplaced(cp->hooks);
+    for (auto& ap : prog_.aliases) rejectMisplaced(ap->hooks);
+    for (auto& ip : prog_.imports) rejectMisplaced(ip->hooks);
+    for (auto& tp : prog_.tests) rejectMisplaced(tp->hooks);
+    FnDecl* panicFn = nullptr;
+    FnDecl* factoryFn = nullptr;
+    for (FnDecl* fn : res_.top_functions) {
+        if (fn->attrPanicHandler) {
+            if (panicFn) {
+                fail(fn->attrLoc, "duplicate #[panic_handler] attribute (first handler is '" +
+                                      panicFn->name + "')");
+            }
+            if (fn->is_extern || !fn->type_params.empty() ||
+                fn->resolved_params.size() != 1 ||
+                pruneType(fn->resolved_params[0])->kind != TypeKind::String) {
+                fail(fn->attrLoc, "panic handler '" + fn->name +
+                                      "' must have signature 'fn(String) -> Never'");
+            }
+            if (pruneType(fn->resolved_ret)->kind != TypeKind::Never) {
+                fail(fn->attrLoc, "panic handler '" + fn->name + "' must return Never");
+            }
+            panicFn = fn;
+        }
+        if (fn->attrGlobalAllocator) {
+            if (factoryFn) {
+                fail(fn->attrLoc, "duplicate #[global_allocator] attribute (first factory is '" +
+                                      factoryFn->name + "')");
+            }
+            if (fn->is_extern || !fn->type_params.empty() || !fn->resolved_params.empty()) {
+                fail(fn->attrLoc, "global allocator function '" + fn->name +
+                                      "' must take no parameters and be non-generic");
+            }
+            factoryFn = fn;
+        }
+    }
+    if (factoryFn) {
+        TypePtr ret = pruneType(factoryFn->resolved_ret);
+        bool allowed = false;
+        if (ret) {
+            switch (ret->kind) {
+                case TypeKind::Struct:
+                case TypeKind::Enum:
+                case TypeKind::Int:
+                case TypeKind::Bool:
+                case TypeKind::String:
+                case TypeKind::Box:
+                    allowed = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+        ImplInfo* found = nullptr;
+        if (allowed) {
+            for (ImplInfo* impl : res_.trait_impls) {
+                if (!impl->trait || impl->trait != res_.allocator_trait.get()) continue;
+                std::unordered_map<long long, TypePtr> binds;
+                if (matchTypePattern(impl->target, ret, binds)) {
+                    found = impl;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            fail(factoryFn->attrLoc,
+                 "global allocator function '" + factoryFn->name +
+                     "' must return a concrete non-Float type that implements the builtin "
+                     "'Allocator' trait");
+        }
+        if (found->type_param_count != 0 || !found->decl->type_params.empty()) {
+            fail(factoryFn->attrLoc, "global allocator impl for type '" + typeToString(ret) +
+                                         "' must not be generic");
+        }
+        res_.global_allocator_factory = factoryFn;
+        res_.global_allocator_impl = found;
+    }
+    res_.panic_handler = panicFn;
 }
 
 // ---------------------------------------------------------------------------
@@ -5915,6 +6067,27 @@ TypePtr Sema::checkBuiltinCall(const ExprPtr& e, const std::string& name,
     if (name == "fence" || name == "compiler_fence") {
         needArgs(1);
         arg(0, makeOrderingType());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return unit();
+    }
+
+    if (name == "raw_alloc" || name == "raw_free") {
+        // Raw OS memory builtins for custom allocators (SPEC §14.7). They map
+        // directly to mmap/munmap and bypass the H heap, so a global allocator
+        // hook can call them without recursing into itself. Like raw pointer
+        // operations they require an unsafe context. The byte pointer type is
+        // `*mut Bool` (1-byte ldrb/strb; H has no U8 type).
+        requireUnsafe(e->loc, "calling unsafe function '" + name + "'");
+        TypePtr bytePtr = makePointerType(boolT(), true);
+        if (name == "raw_alloc") {
+            needArgs(1);
+            arg(0, intT());
+            if (anyNever) return makePrimType(TypeKind::Never);
+            return bytePtr;
+        }
+        needArgs(2);
+        arg(0, bytePtr);
+        arg(1, intT());
         if (anyNever) return makePrimType(TypeKind::Never);
         return unit();
     }

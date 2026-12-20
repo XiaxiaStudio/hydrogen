@@ -59,6 +59,16 @@ struct TypeParamDecl {
     SourceLoc loc;
 };
 
+// System hook attributes (`#[panic_handler]`, `#[global_allocator]`).
+// Only top-level functions may carry them; every other item keeps the flags
+// so Sema can report the misuse while the parser stays permissive (the
+// formatter and LSP must still be able to process such declarations).
+struct HookAttrs {
+    bool panicHandler = false;
+    bool globalAllocator = false;
+    SourceLoc loc;
+};
+
 struct Param {
     std::string name;
     TypeExprPtr type;
@@ -335,6 +345,13 @@ struct FnDecl {
     TypeExprPtr ret_type;  // nullptr means Unit
     BlockPtr body;         // nullptr for trait method signatures
     bool is_unsafe = false;
+    // System hook attributes (SPEC §14.7):
+    //   `#[panic_handler]`      -> must be `fn(String) -> Never`
+    //   `#[global_allocator]`   -> allocator factory `fn() -> T`, T: Allocator
+    // `attrLoc` is the location of the attribute (for diagnostics).
+    bool attrPanicHandler = false;
+    bool attrGlobalAllocator = false;
+    SourceLoc attrLoc;
 
     // Filled by semantic analysis.
     int owner_id = -1;
@@ -363,6 +380,7 @@ struct StructDecl {
     bool reprC = false;
     bool reprPacked = false;
     int reprAlign = 0;
+    HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)
 
     int owner_id = -1;
     int type_param_count = 0;
@@ -387,6 +405,7 @@ struct EnumDecl {
     bool reprC = false;
     bool reprPacked = false;
     int reprAlign = 0;
+    HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)
 
     int owner_id = -1;
     int type_param_count = 0;
@@ -412,6 +431,7 @@ struct TraitDecl {
     SourceLoc loc;
     std::vector<AssocTypeDecl> assoc_types;
     std::vector<FnDeclPtr> methods;
+    HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)
 
     int owner_id = -1;
 };
@@ -423,6 +443,7 @@ struct ImplDecl {
     std::string trait_name;  // empty for inherent impl
     std::vector<AssocTypeBinding> assoc_types;
     std::vector<FnDeclPtr> methods;
+    HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)
 };
 
 struct ConstDecl {
@@ -431,6 +452,7 @@ struct ConstDecl {
     TypeExprPtr type_ann;
     ExprPtr value;
     TypePtr resolved_type;
+    HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)
 };
 
 struct TypeAliasDecl {
@@ -438,11 +460,13 @@ struct TypeAliasDecl {
     SourceLoc loc;
     TypeExprPtr target;
     TypePtr resolved_type;
+    HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)
 };
 
 struct ImportDecl {
     std::string path;
     SourceLoc loc;
+    HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)
 };
 
 struct TestDecl {
@@ -450,6 +474,7 @@ struct TestDecl {
     SourceLoc loc;
     BlockPtr body;
     int index = -1;
+    HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)
 };
 
 struct Program {

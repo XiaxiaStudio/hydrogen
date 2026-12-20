@@ -1,0 +1,2 @@
+pool hooks: alloc
+pool hooks: dealloc

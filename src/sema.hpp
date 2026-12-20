@@ -70,6 +70,19 @@ struct SemaResult {
     std::vector<FnDecl*> top_functions;
     std::vector<ConstDecl*> const_order;
     std::vector<TestDecl*> tests;
+
+    // System hooks (SPEC §14.7). Filled by validateSystemHooks() once all
+    // signatures and trait impls are final; the native backend emits these
+    // functions even though no H code calls them.
+    //   panic_handler            `#[panic_handler] fn(String) -> Never`
+    //   global_allocator_factory `#[global_allocator] fn() -> T` (T: Allocator)
+    //   global_allocator_impl    the `impl Allocator for T` used by the factory
+    FnDecl* panic_handler = nullptr;
+    FnDecl* global_allocator_factory = nullptr;
+    ImplInfo* global_allocator_impl = nullptr;
+    // Owns the builtin `Allocator` trait declaration (registered in
+    // res_.traits so `impl Allocator for T` resolves like any trait impl).
+    TraitDeclPtr allocator_trait;
 };
 
 // Memory ordering values (`Ordering::Relaxed` = 0, Acquire = 1, Release = 2,
@@ -203,6 +216,7 @@ private:
     void checkImplTraitMethodSignatures(ImplInfo* info);
 
     // Registration passes
+    void registerBuiltinTraits();
     void preregisterTraitNames();
     void registerTypes();
     void registerAliases();
@@ -212,6 +226,7 @@ private:
     void registerFunctions();
     void registerConsts();
     void registerImpls();
+    void validateSystemHooks();
     void checkRecursiveTypes();
     void checkAllConsts();
     void checkAllBodies();
