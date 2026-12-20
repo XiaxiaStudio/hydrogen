@@ -6,6 +6,15 @@
 
 在 `0.4.0` 基础上补齐并增强原生后端：性能达到普通语言水平、补齐并发/网络/FFI/语言特性与工具链；**移除 C++ 后端**，原生成为默认且唯一后端；尚未发布。
 
+### Added — 2026-12-20 合并批次：x64 全语言面、调用约定/`#[link_name]`、纯 H 标准库 L1、Windows W2
+
+- **x86-64 Linux 全语言面（§24）**：数组模式（固定长度/rest/嵌套/guard/if let/while let/泛型/Bool 数组，clone/rest 快照）、`Set<T>`（x64 运行时+代码生成/insert/remove/contains/len/values/iter/格式化/相等/克隆/泛型/嵌套）、系统钩子（`#[panic_handler]` 路由所有 panic 路径、`#[global_allocator]`+`Allocator` 工厂/alloc/dealloc 路由全部堆增长且 `h_rt_realloc` 组合 dealloc、`raw_alloc`/`raw_free` mmap）；移除 x64 前置拒绝（Windows 保留）。解锁语料 12 例（4 数组 + 3 Set + 5 系统钩子）+ 9 边界夹具 + 4 Windows 拒绝检查；x64 套件 251→**288**、语料 194=182/12→**200=199/1**。
+- **调用约定与 extern 符号（SPEC §4.9）**：`extern "C"` 之外支持 ABI 别名 `"aapcs64"`（aarch64-linux，与 C 同 ABI）与 `"sysv"`（x86_64-linux，与 C 同 ABI）；`"win64"`/未知 ABI/跨 ABI 调用按目标清晰诊断（x86_64-windows 保持现有 FFI 未支持诊断）；`#[link_name = "symbol"]` 将 H 名映射到 C 导入符号（仅 extern、单次、非空字符串；导入符号/头文件原型/`--ffi-abi`/DSO 校验/错误诊断均用映射符号；fmt/LSP 解析）；+2 run 夹具（`ffi_link_name`、`ffi_abi_aapcs64`）+12 compile_fail +x64 FFI 夹具（`ffi_sysv_alias`、`ffi_link_name_missing`、`ffi_abi_aapcs64_rejected`）+3 跨目标 ABI 检查；run_tests 594→610、golden 385→399。
+- **纯 H 标准库 L1（`stdlib/`）**：`regex.hy`（`Regex::new`/`is_match`/`find`/`find_all`/`replace_all`，`.`/`*`/`+`/`?`/`|`/分组/字符类/锚点/`\d\w\s`、失败记忆化回溯；无 lazy/`{m,n}`/反向引用/环视/Unicode 类）、`datetime.hy`（UTC 日历/`DateTime`/`from_unix_*`/`to_unix_*`/`parse_iso8601`/`format_iso8601`/Hinnant 算法）、`log.hy`（`LogLevel`/`Logger` sink/时间戳/日志方法，无全局可变状态）、`httpc.hy`（纯 HTTP/1.1 客户端：URL/请求/响应解析、GET/HEAD/POST、chunked；无 TLS/超时/重定向）；+4 run 夹具（全部 x64 匹配）、docs/STDLIB.md；run_tests 610→618、golden 399→403、语料 196=183/13→200=199/1（含 conv-abi 夹具）。
+- **Windows W2（docs/WINDOWS_BACKEND.md §11）**：CreateThread 线程（1 MiB 栈）、TLS（TlsAlloc）线程身份、`Channel<T>`/`JoinHandle`（SRW+CONDITION_VARIABLE；56 字节布局/FIFO/try/closed 语义与 panic 文本一致）、worker panic 捕获并在 join 重抛、`--test-mode` 构建测试运行 PE（`hydrogen test --target=x86_64-windows` 不能在 Linux 主机运行）、`h_rt_alloc` 用 SRW 锁修复多线程分配竞态与栈对齐（`sub rsp,0x28→0x20`）；KERNEL32 33 + SHELL32 1 导入；+8 tests/windows 夹具（threads/channel/bounded_blocking/worker_panic/channel_closed_panic/testmode_pass|mixed|empty）+6 x64 Windows W2 构建/拒绝检查；真机 `tests/windows` **424**、x64 可构建夹具 **152/152**；本地 422；x64 套件 282→288。
+- 合并后本地复测：run_tests **618**（run 134/native_run 134/compile_fail 199/.../LSP 46）、golden **403/403**、x64 **288/0**、语料 **200=199/1/0**、windows local 422 / real 424、make test-dwarf 272、make test-pe64 3802、stability 44、games 38、fmt 通过。
+- 限制：x64 数组统一 8 字节槽（Bool 不位打包，安全语言不可观测）；Set 线性扫描 O(n)；Windows 仍拒绝同步原语/原子/裸指针/布局/数组模式/Set/系统钩子/TCP/FFI（W3–W5 后另行支持）；调用约定 ABI 别名为校验/文档用途不改变调用序列，跨 ABI（win64）未实现；正则无 lazy/{m,n}/反向引用/环视/Unicode 类；httpc 无 TLS/超时/重定向；全部 x64 运行在 ARM64 主机+qemu（WSL2 真实内核记录见 STABILITY）。
+
 ### Added — ARM64 Linux 静态 ELF 调试信息（L1 工具链）：`-g`/`--debug` + DWARF v4
 
 - `hydrogen build -g`（等价 `--debug`，默认关；`hydrogen run -g` 同样支持）：仅追加 ELF 调试元数据，**不改变生成的机器码/布局**（非调试输出逐字节不变，126/126 tests/run 夹具对比可加载前缀一致）。
@@ -424,12 +433,12 @@
 
 ### Known limitations（0.5.0-dev）
 
-- x86-64 Linux 为阶段三 e 完成（Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64、Box<T>/递归类型、dyn Trait、Int 范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法、同步原语 Mutex/RwLock/Condvar/Once 已完成；230 项 x64 测试、语料 172/182 金标一致；x64 语言面除 ARM64 专属的数组模式/`Set<T>` 外已无 `x64 backend:` 不支持项（系统编程切片 unsafe/裸指针/volatile/布局/原子于 2026-12-20 在 x64 完成）；仅 ARM64+qemu 与 WSL2 真实内核验证，裸机 x86-64 待测）；x86-64 Windows 为 W0（PE64 生成 + 元数据 + Win64 运行时 write/exit/alloc/entry + 共享 JSON；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106；W2–W5 待做；Box/dyn/范围/结构体模式代码已随共享 x64 后端可用）；未自举
+- x86-64 Linux 为阶段三 e 完成（全语言面：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64、Box<T>/递归类型、dyn Trait、Int 范围/结构体/数组模式、迭代器协议、关联类型/泛型 trait 方法、同步原语、系统编程切片与钩子、Set、调用约定/`#[link_name]` 已完成；288 项 x64 测试、语料 172/182 金标一致；x64 语言面已无剩余 `x64 backend:` 不支持项（数组模式/`Set<T>`/系统钩子 §24、调用约定/`#[link_name]` SPEC §4.9；L1 内联汇编/naked 等除外）；仅 ARM64+qemu 与 WSL2 真实内核验证，裸机 x86-64 待测）；x86-64 Windows 为 W0+W1+W2（IO/线程/TLS/Channel/test 模式，真机 424 项 + x64 152/152 可构建夹具；W3–W5 待做）；x86-64 Windows 为 W0（PE64 生成 + 元数据 + Win64 运行时 write/exit/alloc/entry + 共享 JSON；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106；W2–W5 待做；Box/dyn/范围/结构体模式代码已随共享 x64 后端可用）；未自举
 - 原生 TCP 仅 client 支持 IPv6，`tcp_listen` 仍 IPv4 0.0.0.0；无 TLS/DoT/DNS 缓存/search 域名；阻塞式超时重试（每 nameserver 2s）
 - FFI 仍仅主线程；C `float`/`long double`/`__int128`、结构体/枚举按值、回调/数据符号、可变参数（x64 未设置 AL）、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush（x64 支持栈参数，ARM64 仍 >8 参数拒绝）
 - 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；普通数组容量上限 2^28、单次分配上限 4GiB（超限 OOM panic）；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
 - 稳定性：见上「Stability — 编译器抗崩溃加固」与 `docs/STABILITY.md`；用户程序无界递归/极深递归仍可能耗尽栈并由信号终止，bump allocator 不回收内存
-- 新功能仍未做：`impl Trait`、泛型 trait 参数、关联类型默认值/相等约束、用户自定义迭代器/`IntoIterator` trait（内建 `Iterator<T>` 协议与关联类型/泛型 trait 方法已在 ARM64/x64 实现）、调用约定、x64 钩子/数组模式/Set 接入、运算符重载、Windows 同步原语接入、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等；`dyn Trait`、`Box<T>`/递归类型与 range/struct 模式已在 ARM64 实现，x64/Windows 尚未接入
+- 新功能仍未做：`impl Trait`、泛型 trait 参数、关联类型默认值/相等约束、用户自定义迭代器/`IntoIterator` trait（内建 `Iterator<T>` 协议与关联类型/泛型 trait 方法已在 ARM64/x64 实现）、Windows W3–W5（Winsock/FFI DLL/图形音频）、L1 内联汇编/naked/freestanding、变量/类型调试信息、运算符重载、Windows 同步原语接入、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等；`dyn Trait`、`Box<T>`/递归类型与 range/struct 模式已在 ARM64 实现，x64/Windows 尚未接入
 - 运行时堆来自 bump allocator 不回收；线程栈 1MiB 不回收；每线程创建有固定内存成本
 
 ## 0.4.0 — 2026-12-19

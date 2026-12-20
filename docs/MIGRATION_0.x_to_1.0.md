@@ -57,17 +57,16 @@
 ## 5. 平台与后端的差异（迁移前必读）
 
 - **ARM64 Linux（Tier 1）**：完整语言面、运行时、FFI、同步/原子、系统编程切片、游戏无头/音频库。
-- **x86-64 Linux**：
-  - 语言面除 **数组模式** 与 **`Set<T>`** 外全部完成（两者在 x64 报清晰 `x64 backend:` 不支持诊断，不生成输出）；`Iterator<T>`、关联类型/泛型 trait 方法、`Box<T>`/`dyn Trait`、Int 范围/结构体模式、同步原语、`unsafe`/指针/`volatile`/`repr`/原子与 `Ordering`、FFI/动态 ELF 已支持（见 `docs/X64_BACKEND.md` §14–§23）。
+- **x86-64 Linux**：全语言面完成（数组模式、`Set<T>`、系统钩子 `#[panic_handler]`/`#[global_allocator]`/`raw_alloc`、同步原语、`Iterator<T>`、关联类型/泛型 trait 方法、`Box<T>`/`dyn Trait`、Int 范围/结构体/数组模式、`unsafe`/指针/`volatile`/`repr`/原子与 `Ordering`、FFI/动态 ELF、调用约定 ABI 别名 + `#[link_name]`）；`docs/X64_BACKEND.md` §14–§24。纯 H L1 标准库模块 `stdlib/{regex,datetime,log,httpc}.hy` 已提供（`docs/STDLIB.md`）。
   - FFI ABI：SysV AMD64，支持 >6 整数/>8 Float 栈参数（优于 ARM64 的 >8 拒绝）。
 - **x86-64 Windows（PE64）**：
-  - W0 已实现（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据）；W1–W5（IO/线程/网络/FFI/test 模式/图形音频）按 `docs/WINDOWS_BACKEND.md` 推进，截至本文件编写时 W1 正在落地。
+  - W0+W1+W2 已实现并在真实 Windows 验证（PE64 生成/元数据/栈 8 MiB、args/stdin/env/文件/时间/exec、线程/TLS/Channel/JoinHandle/worker panic 捕获/test 模式）；W3–W5（Winsock 网络/FFI DLL/图形音频）按 `docs/WINDOWS_BACKEND.md` 推进。
   - 未实现的 Windows 特性在编译期给出清晰 `... x86_64-windows target yet` 诊断，不生成半成品。
   - Windows 默认 PE 栈保留已提升到 **8 MiB**（避免 0.5 早期 1 MiB 栈在深递归时 `STATUS_STACK_OVERFLOW`）；如程序需要更深栈，需在系统层面/自定义入口调整（或避免超深递归）。
 - **FFI 动态 ELF（Linux x64/ARM64）**：
   - 仅主线程 FFI；不运行 `__libc_start_main`/atexit/stdio flush；不支持 C `float`/`long double`/`__int128`/结构体按值/回调/可变参数 `AL`；非 PIE；`.dynsym` 仅函数导入（0.4 以来边界，1.0 未变）。
   - `--link` 的 DSO 需目标机可加载；WSL `docker-desktop` 等无 glibc 的最小环境无法运行动态 FFI 夹具（静态 H 程序可运行）。
-- **数组模式 / `Set<T>` / 系统编程切片** 为 ARM64 先行，x64 待接入；如你在 x86-64 Linux 上依赖这些新特性，请使用 ARM64 或等待后续 1.x 移植（或按 SPEC 手写等价 Array/Map 逻辑）。
+- **数组模式 / `Set<T>` / 系统编程切片与钩子** 已在 ARM64 与 x86-64 Linux 完成；Windows 目标当前仍以清晰诊断拒绝（W3–W5 后另行接入）。
 
 ## 6. 工具链
 
@@ -82,7 +81,7 @@
 - ARM64 FFI >8 参数仍拒绝（文档/测试明确）；x64 支持。
 - Windows 尚无 pthread/线程/Channel/FFI/网络/test 模式（W1–W5 推进中）；在这些特性落地前，用 Linux 目标运行。
 - 自举（用 H 重写编译器）**不纳入 1.0**（决策门，1.x；见 `docs/1.0_PLAN.md` §7）。
-- 1.0 仍不包含：`impl Trait`、运算符重载、async/await、用户自定义 `Iterator`/`IntoIterator` trait、泛型 trait 参数/where/supertrait、关联类型默认值、内联汇编/naked/freestanding、DWARF 调试信息（L1，发布说明列明）。
+- 1.0 仍不包含：`impl Trait`、运算符重载、async/await、用户自定义 `Iterator`/`IntoIterator` trait、泛型 trait 参数/where/supertrait、关联类型默认值、内联汇编/naked/freestanding；调试信息仅 ARM64 静态 ELF `-g` DWARF 行表/符号（无变量/类型信息、x64/Windows 暂无；见 `docs/DEBUG.md`）。
 
 ## 8. 迁移检查清单
 

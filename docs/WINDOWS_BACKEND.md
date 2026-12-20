@@ -235,7 +235,7 @@ PE 结构保持：`.text/.data/.idata/.rsrc`、无重定位/非 ASLR、入口 `h
 真实 Windows（主机 `win`，运行目录 `F:/H/hydrogen-remote`，360 信任区，无新 HIPS 事件）：
 
 - `python3 tests/tools/remote_run.py --host win --target x86_64-windows --platform windows --remote-dir F:/H/hydrogen-remote`（16 个 golden `tests/windows` 夹具）：**16 passed, 0 failed, 0 skipped**（hello/panic/assert/exit_code/eprintln/utf8/empty/pure/json/args/env/stdin/files/time/clock/exec；`large.hy` 由下一项的 `--expect-out-file` 检查覆盖）。
-- `python3 tests/windows/run_windows_tests.py --host win --remote-dir F:/H/hydrogen-remote`：**291 passed, 0 failed**（本地 289 + `windows/fixtures` 16 golden 夹具 + `windows/large-196kib` 196608 字节输出）。
+- `python3 tests/windows/run_windows_tests.py --host win --remote-dir F:/H/hydrogen-remote`：**424 passed, 0 failed**（本地 422 + `windows/fixtures` 16 golden 夹具 + `windows/large-196kib` 196608 字节输出）。
 - `python3 tests/tools/remote_run.py --host win --target x86_64-windows --platform windows --remote-dir F:/H/hydrogen-remote --suite x64 --filter <132 个 Windows 可构建夹具>`：**132 passed, 0 failed, 0 skipped**（127 个 W0 纯语言夹具 + W1 解锁的 `args`/`clock_epoch`/`io`/`runtime_io_edges`/`sys_builtins`）。
 - `python3 tests/tools/remote_run.py --host win --target x86_64-windows --platform windows --remote-dir F:/H/hydrogen-remote --suite run --filter '^run/(io|sys_builtins)\.hy$'`：**2 passed, 0 failed, 0 skipped**（`io.hy` 使用 `.args`/`.in` 与 `HYDROGEN_TEST_ENV`；`sys_builtins.hy` 使用 `.win.out`）。
 - 失败/重试：无（本轮真实 Windows 运行期间未出现 360 拦截或 `Start-Process` 瞬时错误）。

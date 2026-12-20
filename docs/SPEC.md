@@ -623,7 +623,7 @@ match value {
 
 **限制（ARM64 原生后端）**
 
-- `dyn Trait` 仅在 ARM64 原生后端实现；x86-64 后端对 `dyn Trait` 类型/负载给出 `x64 backend: ...: trait object type 'dyn Trait' is not supported by the x64 backend yet`。
+- `dyn Trait` 在 ARM64 与 x86-64 Linux 原生后端实现（Windows 目标保持清晰前置拒绝）；x64 的对象安全诊断、vtable 动态分派、值语义深克隆、动态相等/格式化见 docs/X64_BACKEND.md §20。
 - 不支持：泛型 trait 参数（`trait T<X>`）、带关联类型或泛型方法的 trait 用作 `dyn Trait`（对象安全诊断）、supertrait/向上转换（`dyn Sub` 不能当 `dyn Super`）、`impl Trait`、把 `dyn Trait` 作为 Map 键或排序、无期望类型标注的隐式推导、trait 方法与 `self` 之外使用 `Self` 的方法、通过 `dyn` 调用固有/静态/mutating 方法、`dyn Trait` 作为 `impl` 目标。
 - trait 对象单元与 vtable 由 bump 分配器分配且不回收（同 `Box`/闭包等）；`var d = ...; d = ...` 旧对象不回收。
 - 对象只按 trait 声明的 vtable 槽分派，不提供 `dyn Trait` 到具体类型的向下转换；`Box<dyn Trait>` 只能通过 `get()`/`set()` 整体读写负载。
@@ -939,7 +939,7 @@ impl<T: Show> Show for Box<T> {
 
 **x86-64 / Windows**
 
-- `Set<T>` 仅在 ARM64 原生后端实现。x86-64 Linux 与 x86-64 Windows 目标在生成代码前整体拒绝：`x64 backend: Set<T> is not supported by the x64 backend yet`（Windows：`x64 backend: Set<T> is not supported by the x86_64-windows target yet`），不产生任何输出文件。检查覆盖类型声明（参数/返回/字段/枚举负载/常量/类型别名）、`Set { ... }` 字面量、`Set::new()`/`Set::new::<T>()` 以及函数体/测试块中的任何 `Set` 使用；`x64 backend: ...` 诊断被 x64 语料审计计为 unsupported。
+- `Set<T>` 在 ARM64 与 x86-64 Linux 原生后端实现（x64 细节见 docs/X64_BACKEND.md §24）；Windows 目标在生成代码前整体拒绝：`x64 backend: Set<T> is not supported by the x86_64-windows target yet`，不产生输出文件。
 
 ```hydrogen
 struct Point { x: Int, y: Int }
@@ -1133,13 +1133,13 @@ fn main() {
 
 ## 12. 运行时与平台
 
-- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端阶段三 e 完成（Map、IO/时间/进程/环境 + JSON、线程/JoinHandle/Channel/TLS/panic 传播/`test` 模式、TCP/DNS/IPv6 网络、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型、`dyn Trait` trait 对象、Int 范围/结构体模式、`Iterator<T>` 协议、trait 关联类型/泛型 trait 方法、同步原语 Mutex/RwLock/Condvar/Once、系统编程切片 unsafe/裸指针/volatile/布局/repr/原子/Ordering/fence 均已支持；FFI 用 `--include`/`--ffi-abi`/`--link` 与 SysV ABI 含栈参数，见 docs/X64_BACKEND.md §16–§23；x64 对数组模式与 `Set<T>` 明确不支持、Windows 目标对同步原语/系统编程切片明确不支持；x64 运行验证在 ARM64+qemu 与 WSL2 真实内核完成、裸机 x86-64 待测）；x86-64 Windows 原生目标 W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据加固、共享 JSON 运行时；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106 纯语言夹具通过（旧基线，W1–W5 推进中复验）；IO/线程/网络/FFI/test 模式等 W1–W5 待做，IO 类 builtin 明确报“planned for W1”；Box/dyn/范围/结构体模式/迭代器/关联类型/同步原语/系统编程切片代码生成随共享 x64 后端加入，但同步原语与系统编程切片对 Windows 明示不支持）。
+- 目标平台：Linux ARM64（完整实现与测试平台）；Linux x86-64 原生后端阶段三 e 完成（Map、IO/时间/进程/环境 + JSON、线程/JoinHandle/Channel/TLS/panic 传播/`test` 模式、TCP/DNS/IPv6 网络、C/C++ FFI/动态 ELF64、`Box<T>`/递归类型、`dyn Trait` trait 对象、Int 范围/结构体模式、`Iterator<T>` 协议、trait 关联类型/泛型 trait 方法、同步原语 Mutex/RwLock/Condvar/Once、系统编程切片 unsafe/裸指针/volatile/布局/repr/原子/Ordering/fence 均已支持；FFI 用 `--include`/`--ffi-abi`/`--link` 与 SysV ABI 含栈参数，见 docs/X64_BACKEND.md §16–§23；x64 数组模式、`Set<T>`、系统编程钩子与调用约定/`#[link_name]` 均已支持（x64 语言面完整；语料 199/200，仅 aapcs64 ABI 夹具为 x64 明确不支持）；Windows 目标对同步原语/系统编程切片/数组模式/Set/钩子明确不支持（W3–W5 待做）；x64 运行验证在 ARM64+qemu 与 WSL2 真实内核完成、裸机 x86-64 待测）；x86-64 Windows 原生目标 W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据加固、共享 JSON 运行时；真实 Windows 上 `tests/windows` 424 项 + `tests/x64` 152/152 可构建夹具通过（2026-12-20 W0+W1+W2 真机）；W1 args/stdin/env/文件/时间/exec、W2 线程/TLS/Channel/JoinHandle/test 模式已实现；W3（Winsock 网络）、W4（FFI DLL）、W5（User32/GDI32/WinMM 图形音频）待做；同步原语/原子/裸指针/布局/数组模式/Set/系统钩子对 Windows 明示不支持）。
 - **唯一后端族：自研原生后端**（ARM64 完整，含 Int 范围/struct 模式、数组模式、`Set<T>` 集合、`Box<T>` 递归类型、`dyn Trait` trait 对象、关联类型/泛型 trait 方法、迭代器协议与游戏无头/音频库；x86-64 Linux 阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法，经 `--target=x86_64-linux` 选择；x86-64 Windows W0：PE64 生成，经 `--target=x86_64-windows` 选择）；编译器直接生成目标机器码与 ELF64 可执行文件，不调用 C/C++ 编译器、汇编器或链接器。无 `extern` 的程序为静态自包含 ELF（纯系统调用运行时，不依赖 libc/libm）；含 `extern` 声明（`extern "C"`/`"aapcs64"`/`"sysv"`，可带 `#[link_name]`）的程序为动态链接 ELF（ARM64 `/lib/ld-linux-aarch64.so.1`；x64 Linux `/lib64/ld-linux-x86-64.so.2` + C/C++ 库，eager binding）。
 - 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0`（ARM64）/FS base（x64）线程身份、文件、时钟、execve、socket、DNS 等 Linux 系统调用；x64 FFI 用动态 ELF 的 PLT/GOT + FS 桥接 glibc TCB；Windows 目标仅 Win64 运行时子集）。覆盖完整核心语言（含 trait 默认方法、递归类型/`Box<T>`、`dyn Trait` trait 对象与 vtable 动态分派）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明，显式 ABI 字符串 `"aapcs64"`（仅 aarch64-linux，与 `"C"` 相同）与 `"sysv"`（仅 x86_64-linux，与 `"C"` 相同），以及 `extern` 声明上的 `#[link_name = "symbol"]` 符号映射（H 名 -> C 导入符号；`--include` 原型/`--ffi-abi`/内置 ABI 表/DSO 校验均按映射符号，未知符号诊断给出映射符号；见 §4.9）；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；`"win64"` 与跨 ABI 调用（如 `extern "sysv"` 在 aarch64-linux 或 `extern "aapcs64"` 在 x86_64-linux）明确拒绝，C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
 - 无后台线程（除非用户 `spawn`）、无 JIT、无 tracing GC；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
-- 系统编程切片（`unsafe` 块/函数、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、volatile 读写、原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering`、`fence`/`compiler_fence`）在 ARM64 与 x86-64 Linux 原生后端实现（x64 细节见 docs/X64_BACKEND.md §23）；x86-64 Windows 目标在生成代码前整体拒绝（`... not supported by the x86_64-windows target yet`），不产生输出。
+- 系统编程切片（`unsafe` 块/函数、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、volatile 读写、原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering`、`fence`/`compiler_fence`）在 ARM64 与 x86-64 Linux 原生后端实现（ARM64 见 §14/§14.5；x64 见 docs/X64_BACKEND.md §23/§24）；x86-64 Windows 目标在生成代码前整体拒绝（`... not supported by the x86_64-windows target yet`），不产生输出。
 - 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。`Set<T>` 集合（集合头 32 字节 + 元素数组，容量按 4/8/16… 增长，`remove`/`clear` 只调整长度不释放旧缓冲）同样由 bump 分配器分配且不回收。迭代器状态机节点（32–48 字节/个，外加深克隆的子节点/数组与 `IterPair`/`Indexed` 值）同样由 bump 分配器分配且不回收。Channel 支持无界与有界（容量 >0）；同步原语单元（Mutex 32 字节/RwLock 24 字节/Condvar、Once 16 字节）同样由 bump 分配且不回收；原子单元（每个 `Atomic*::new` 分配 8 字节，§14.5）同样由 bump 分配且不回收；当前无 select/取消/任务超时/条件变量定时等待/锁 poisoning；FFI 仅主线程。
 - 未支持/限制：FFI 的上述边界（含 C ABI >8 参数）；TLS；协议/标准库高级能力见第 13 节。H 函数/方法/闭包参数数量本身不受 8 个限制（前 8 个走寄存器，超出经调用者栈传递）。
 - 实现限制（编译器稳定边界）：源码语法嵌套深度上限 256、语义递归深度上限 512、import 嵌套深度上限 256、泛型/helper 实例化总量上限 8192、实例化类型深度上限 32（递归多态递归在编译期报错）；超限给出带位置诊断而非崩溃。超长源码行与超长 token 的诊断消息做有界截断。
@@ -1153,7 +1153,7 @@ fn main() {
 - 类型系统/语言：泛型 trait 参数（`trait T<X>`）、关联类型默认值与 `where`/关联类型等式约束、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。系统编程 §4.1 后续：有符号原子 `AtomicI*`/`AtomicPtr`、`Atomic*` 的 `wait`/`wake`/`fetch_min`/`fetch_max`/`get_mut`/`into_inner`、静态/常量原子初始化、内联汇编、naked 函数、`no_std` 风格 core、自定义分配器；调用约定的跨 ABI 调用与 `"win64"`/Windows FFI（当前仅支持 Linux 目标的 `"C"`/`"aapcs64"`/`"sysv"` 及 `#[link_name]`）；原子/`Ordering`/`fence` 与 `unsafe`/裸指针/volatile/布局/`repr` 的 x64 与 Windows 实现（当前仅 ARM64）。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。同步原语后续：锁 poisoning、条件变量定时等待、锁公平性/写者优先、`RwLock` 升级/降级、`Mutex` 可重入或编译期借用检查（RAII 守卫）、x86-64/Windows 实现；当前无 Drop，守卫需显式 `unlock()` 或 `Mutex.with`。
 - 工具链：LSP 字段/方法/变体重命名、代码操作、增量同步；x86-64 Linux/Windows 调试信息与变量/类型信息（ARM64 静态 ELF 已支持 `-g`/`--debug` 发射 DWARF v4 `.symtab`/`.debug_info`/`.debug_line` 与 gdb 行号/符号调试，无 `DW_AT_location`/类型信息；动态 FFI ELF 与 test 模式不发射；见 docs/DEBUG.md）；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
-- 平台：x86-64 Linux 原生后端除数组模式与 `Set<T>` 外全部完成（`tests/x64` 251 项；语料 189 = 182 匹配 / 7 不支持（ARM64 独有数组模式与 `Set<T>` 夹具在 x64 上明确报 unsupported，不生成输出））；待真实 x86-64 裸机验证记录（WSL2 已验）；x86-64 Windows 补齐 W1–W5（IO/线程/网络/FFI/test 模式/Winsock/User32+GDI32+WinMM 图形音频，真实 Windows 上 W0 已验）。
+- 平台：x86-64 Linux 原生后端语言面完整（`tests/x64` 288 项；语料 200 = 199 匹配 / 1 不支持（aapcs64 ABI 夹具在 x64 上明确报 unsupported，不生成输出））；待真实 x86-64 裸机验证记录（WSL2 已验）；x86-64 Windows 为 W0+W1+W2（PE64、W1 args/stdin/env/文件/时间/exec、W2 线程/TLS/Channel/JoinHandle/test 模式；真实 Windows 424 项；W3–W5 待做）。
 - 自举。
 
 ---
@@ -1506,7 +1506,7 @@ unsafe {
 
 **限制与后端说明**：
 
-- 仅 **ARM64 Linux** 原生后端实现。x86-64 Linux 与 x86-64 Windows 在代码生成前**整体拒绝**（不产生输出文件）：`x64 backend: no_std-style system hooks (panic handler, global allocator, raw_alloc/raw_free) are not supported by the x64 backend yet` / `x64 backend: no_std-style system hooks (panic handler, global allocator, raw_alloc/raw_free) are not supported by the x86_64-windows target yet`（扫描顶层属性与函数/常量/测试块中的 `raw_alloc`/`raw_free` 调用；`#[panic_handler]` 等诊断行为不依赖 `unsafe` 支持）。
+- **ARM64 与 x86-64 Linux** 原生后端实现（x64 见 docs/X64_BACKEND.md §24）；x86-64 Windows 目标在代码生成前**整体拒绝**（不产生输出文件）：`x64 backend: no_std-style system hooks (panic handler, global allocator, raw_alloc/raw_free) are not supported by the x86_64-windows target yet`（扫描顶层属性与函数/常量/测试块中的 `raw_alloc`/`raw_free` 调用）。
 - 仍是 **hosted** 运行时：程序由 `_start` 启动、使用 Linux 系统调用与原生运行时（`h_rt_*`）；没有 freestanding 目标、没有自定义入口/链接脚本/无 libc 目标、没有 `no_std` libcore/无分配容器库；`#[panic_handler]` 不提供 unwinding/清理；`#[global_allocator]` 不改变线程栈（线程运行时直接 `mmap` 1 MiB 栈）与启动时 bootstrap 区域。
 - 本切片只交付**钩子**（panic handler、全局分配器、raw 内存）：没有 `#[no_std]` 属性/无分配执行模式，没有固定容量/无分配容器库（`Array`/`String`/`Map` 等仍依赖运行时堆），没有独立输出钩子（`print`/`println`/`eprintln` 仍写 `h_rt_write` 的 fd 1/2；panic handler 可自行接管 panic 输出）；no_std 风格 core 的其余部分（固定数组、无分配容器、基础 trait 集合）留待后续切片。
 - 无 `#[alloc_error_handler]`（OOM 统一走 panic）；无 realloc 钩子（运行时组合 alloc+copy+dealloc）；无静态/全局分配器实例（必须提供工厂函数，因为 H 没有静态变量）；无按类型/按线程独立分配器；无对不可达对象调用 `dealloc`（运行时无 GC/无引用计数，bump 语义保留）。
