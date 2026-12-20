@@ -113,6 +113,16 @@
 - PE 元数据加固（`src/pe64.*`）：确定性 PE CheckSum（16 位折叠和 + 文件长度，写入 `opt+64`）；默认生成 `.rsrc` 章节（RT_VERSION id 1：VS_VERSION_INFO 1.0.0.0 + 字符串；RT_MANIFEST id 1：asInvoker/uiAccess=false/supportedOS Win7–11/dpiAware/longPathAware 清单）；`Options::addDefaultResources`/`computeChecksum`/版本四元组可配置；资源目录树/校验和可独立解析验证。`make test-pe64` **1082 C++ / 3802 Python / 10 夹具**；`pe_checksum`/资源树/清单/toggle/确定性测试；PE 自测含 6→10 golden（旧夹具关闭资源以保持字节稳定）。
 - 合并后 Windows 目标：共享 `Json` 运行时可用（`tests/windows/json.hy`）；IO/时间/进程 builtin 明确拒绝（W1 待做）；`tests/tools/x64_pe_test.cpp` 60 项、`run_windows_tests.py` 本地 **174 passed**（含 `json.hy` 夹具）；真实 Windows 复验待主机开机（PE 加固与 JSON 夹具在真机上待验）。
 
+### Added — 系统编程 L0 钩子切片（ARM64）：`#[panic_handler]`、`#[global_allocator]`/`Allocator`、`raw_alloc`/`raw_free`
+
+- `#[panic_handler]` 标注顶层 `fn(String) -> Never`（可 `unsafe fn`；泛型/参数/返回校验）；编译期静态注册，`h_rt_panic` 直接调用 handler（x0=消息 String），默认 `panic: <msg>`+exit 101 与 worker 错误捕获路径不再发射；显式 panic、assert、越界/除零/OOM/shift/Map key/unwrap/parse/原子/同步/Channel/线程 panic 与 `hydrogen test` 均路由；若 handler 返回则 BRK。
+- 内建 trait `Allocator`（保留名）：`fn alloc(self, size: Int) -> *mut Bool`、`fn dealloc(self, ptr: *mut Bool, size: Int)`（`*mut Bool` 为 1 字节原始内存视图；无 realloc 钩子——`h_rt_realloc` 由 alloc+复制+dealloc 组合）。`#[global_allocator]` 标注无参工厂 `fn() -> T`（T 为具体非 Float 类型并实现 `Allocator`，非泛型 impl）；`_start` 在 `h_main` 前调用工厂并保存值，之后全部 `h_rt_alloc`/`h_rt_realloc` 堆增长（String/Array/Array<Bool>/Map/Set/Box/结构体/枚举/闭包/迭代器节点/Channel/JoinHandle/原子/同步/dyn/FFI）路由钩子并零初始化；引导期分配仍走 bump（tag 0，不交给用户 dealloc）；OOM 走 `panic("out of memory")`。并发下钩子须自行同步（测试用 AtomicUsize 池）；钩子内不可分配 H 堆值。
+- unsafe 内建 `raw_alloc(size: Int) -> *mut Bool`（匿名 mmap 页取整、16 字节对齐、零初始化、长度存于 `ptr-8`；size<=0/>1TiB/mmap 失败返回 null 不 panic、不触碰 H 堆）与 `raw_free(ptr, size)`（munmap；null 无操作）；需 `unsafe` 上下文。
+- 诊断：重复 handler/分配器、错误签名/返回类型（必须 Never）、属性用于非顶层函数、工厂带参/泛型/extern、返回类型未实现 `Allocator`、泛型 impl、缺 `dealloc`、`alloc` 返回不匹配、多余 realloc、`raw_alloc`/`raw_free` 在 unsafe 之外等清晰错误。
+- x64/Windows：整程序前置拒绝（`x64 backend: no_std-style system hooks (panic handler, global allocator, raw_alloc/raw_free) are not supported by the x64 backend yet`；Windows `... by the x86_64-windows target yet`），无输出；x64 套件保持 251/0。
+- 测试：+5 run（`systems_panic_handler`、`systems_panic_assert`、`systems_panic_oom`、`systems_allocator_pool`（多线程原子池 + String/Array/闭包/Box/结构体/泛型/Map 分配）、`systems_raw_alloc`）、+10 compile_fail、fmt 覆盖；`run_tests` **594**（run 128/native_run 128/compile_fail 187）、golden **385/385**、x64 套件 251/0、语料 **194 = 182 匹配 / 12 不支持 / 0 失败**（新增 5 个夹具 x64 明确不支持）、games 38、windows 本地 174、stability 44、sanitizer 通过（netns 下）。SPEC §14.7。
+- 限制：非 freestanding、无 no-std libcore/固定无分配容器/输出钩子/`alloc_error_handler`/realloc 钩子/按类型或线程分配器；托管运行时仍必需；x64/Windows 待接入；新增内建/属性的 LSP hover 未加。
+
 ### Added — x86-64 系统编程切片：裸指针/unsafe/volatile、布局/repr、原子/Ordering/fence（x64 语言面收尾）
 
 - 指向 x64 Linux 的裸指针/volatile 代码生成（`src/x64_codegen.cpp`）：8 字节地址指针；`addr_of`/`addr_of_mut`（局部/字段/数组元素/`*p`）、`*p` 读写/复合赋值、`read/write/read_volatile/write_volatile`、`add/sub/offset/byte_add/byte_sub`（`n*size_of::<T>()`，Unit no-op）、`is_null`、`as` 转换（Int↔ptr/ptr↔ptr/Int↔Int 64 位位保持）、指针地址 `==`/`!=`、`*mut→*const` 协变；指针可位于所有类型位置/聚合/Array/Map/Option/Result/Box/闭包/泛型（`needsClone=false`、`typeKey P(m|c)<T>Z`、dyn equality comparable）。
@@ -390,7 +400,7 @@
 - FFI 仍仅主线程；C `float`/`long double`/`__int128`、结构体/枚举按值、回调/数据符号、可变参数（x64 未设置 AL）、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush（x64 支持栈参数，ARM64 仍 >8 参数拒绝）
 - 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；普通数组容量上限 2^28、单次分配上限 4GiB（超限 OOM panic）；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
 - 稳定性：见上「Stability — 编译器抗崩溃加固」与 `docs/STABILITY.md`；用户程序无界递归/极深递归仍可能耗尽栈并由信号终止，bump allocator 不回收内存
-- 新功能仍未做：`impl Trait`、泛型 trait 参数、关联类型默认值/相等约束、用户自定义迭代器/`IntoIterator` trait（内建 `Iterator<T>` 协议与关联类型/泛型 trait 方法已在 ARM64/x64 实现）、no_std core/分配器钩子、调用约定、x64 数组模式/Set 接入、运算符重载、Windows 同步原语接入、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等；`dyn Trait`、`Box<T>`/递归类型与 range/struct 模式已在 ARM64 实现，x64/Windows 尚未接入
+- 新功能仍未做：`impl Trait`、泛型 trait 参数、关联类型默认值/相等约束、用户自定义迭代器/`IntoIterator` trait（内建 `Iterator<T>` 协议与关联类型/泛型 trait 方法已在 ARM64/x64 实现）、调用约定、x64 钩子/数组模式/Set 接入、运算符重载、Windows 同步原语接入、宏/反射/`unsafe`、async/await、select/超时、正则/TLS/压缩/日期格式化、调试器 DWARF、LSP 顶层符号重命名/代码操作等；`dyn Trait`、`Box<T>`/递归类型与 range/struct 模式已在 ARM64 实现，x64/Windows 尚未接入
 - 运行时堆来自 bump allocator 不回收；线程栈 1MiB 不回收；每线程创建有固定内存成本
 
 ## 0.4.0 — 2026-12-19
