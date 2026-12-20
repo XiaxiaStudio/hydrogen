@@ -1136,7 +1136,7 @@ fn main() {
 
 - 类型系统/语言：泛型 trait 参数（`trait T<X>`）、关联类型默认值与 `where`/关联类型等式约束、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。系统编程 §4.1 后续：有符号原子 `AtomicI*`/`AtomicPtr`、`Atomic*` 的 `wait`/`wake`/`fetch_min`/`fetch_max`/`get_mut`/`into_inner`、静态/常量原子初始化、内联汇编、naked 函数、调用约定/extern 符号、`no_std` 风格 core、自定义分配器；原子/`Ordering`/`fence` 与 `unsafe`/裸指针/volatile/布局/`repr` 的 x64 与 Windows 实现（当前仅 ARM64）。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。同步原语后续：锁 poisoning、条件变量定时等待、锁公平性/写者优先、`RwLock` 升级/降级、`Mutex` 可重入或编译期借用检查（RAII 守卫）、x86-64/Windows 实现；当前无 Drop，守卫需显式 `unlock()` 或 `Mutex.with`。
-- 工具链：LSP 顶层/跨文件重命名、代码操作、增量同步；调试器/DWARF；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
+- 工具链：LSP 字段/方法/变体重命名、代码操作、增量同步；x86-64 Linux/Windows 调试信息与变量/类型信息（ARM64 静态 ELF 已支持 `-g`/`--debug` 发射 DWARF v4 `.symtab`/`.debug_info`/`.debug_line` 与 gdb 行号/符号调试，无 `DW_AT_location`/类型信息；动态 FFI ELF 与 test 模式不发射；见 docs/DEBUG.md）；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
 - 平台：x86-64 Linux 原生后端除数组模式与 `Set<T>` 外全部完成（`tests/x64` 251 项；语料 189 = 182 匹配 / 7 不支持（ARM64 独有数组模式与 `Set<T>` 夹具在 x64 上明确报 unsupported，不生成输出））；待真实 x86-64 裸机验证记录（WSL2 已验）；x86-64 Windows 补齐 W1–W5（IO/线程/网络/FFI/test 模式/Winsock/User32+GDI32+WinMM 图形音频，真实 Windows 上 W0 已验）。
 - 自举。
 

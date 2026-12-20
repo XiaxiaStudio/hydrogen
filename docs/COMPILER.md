@@ -236,7 +236,7 @@ Struct Enum Array Map Function TypeParam TypeVar Range
 5. `run` 使用 `execv` 替换当前进程；`test` 用 `fork`/`waitpid` 运行测试二进制并聚合结果（测试块在原生 test 模式中以 worker 线程执行，捕获 panic 后继续）。
 6. 错误通过 `CompileError` 抛出，CLI 打印带源码片段的诊断并返回非零。
 
-**CLI 兼容性**：`--backend=native` 仍被接受（无操作）；`--backend=cpp`、`--backend=auto`、`--emit-cpp` 会被明确拒绝并提示 C++ 后端已移除；`--release`/`--debug` 保留为无操作（原生输出始终为优化机器码）。`--include`/`--link`/`--ffi-abi` 配置 FFI；`build -o`、`test` 目录递归、`new`/`init`/`fmt`/`lsp` 行为不变。
+**CLI 兼容性**：`--backend=native` 仍被接受（无操作）；`--backend=cpp`、`--backend=auto`、`--emit-cpp` 会被明确拒绝并提示 C++ 后端已移除；`--release` 保留为兼容无操作；`-g`/`--debug` 为 `aarch64-linux` 静态 ELF 发射 DWARF v4 调试信息（`.symtab`/`.debug_info`/`.debug_line`，不改机器码；详见 docs/DEBUG.md）；`--release`/`--debug` 保留为无操作（原生输出始终为优化机器码）。`--include`/`--link`/`--ffi-abi` 配置 FFI；`build -o`、`test` 目录递归、`new`/`init`/`fmt`/`lsp` 行为不变。
 
 附加子命令：`fmt`（`fmt.cpp`）、`lsp`（`lsp.cpp`）、`new`/`init`（`manifest.cpp`）。
 

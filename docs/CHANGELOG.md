@@ -6,6 +6,15 @@
 
 在 `0.4.0` 基础上补齐并增强原生后端：性能达到普通语言水平、补齐并发/网络/FFI/语言特性与工具链；**移除 C++ 后端**，原生成为默认且唯一后端；尚未发布。
 
+### Added — ARM64 Linux 静态 ELF 调试信息（L1 工具链）：`-g`/`--debug` + DWARF v4
+
+- `hydrogen build -g`（等价 `--debug`，默认关；`hydrogen run -g` 同样支持）：仅追加 ELF 调试元数据，**不改变生成的机器码/布局**（非调试输出逐字节不变，126/126 tests/run 夹具对比可加载前缀一致）。
+- ELF：调试构建在数据段后追加 9 个节头（NULL、`.text`、`.data`、`.symtab`、`.strtab`、`.debug_info`、`.debug_abbrev`、`.debug_line`、`.shstrtab`；`e_shnum=9`、`e_shstrndx=8`）；PT_LOAD 与可加载镜像不变。
+- DWARF v4：单 CU（producer/name/comp_dir/low_pc/stmt_list）；每个 H 函数一个 `DW_TAG_subprogram`（name/low_pc/high_pc/decl_file/decl_line/decl_column）；`.debug_line`（min_inst=4；语句与表达式边界打点、函数入口映射声明行、循环行、同地址去重）与 `.symtab`（STT_FUNC GLOBAL，`Type::method`/lambda 内部标签，不含运行时助手与 `_start`）。
+- gdb 验证：`info line`、`disassemble /s`、`break main`/`next`/`bt`（多文件 import、方法 `Point::sum` 均可用）；readelf 无警告。
+- 测试/门禁：`make test-dwarf`（272 项：readelf+gdb+非调试字节一致）、`tests/release_check.py` 新增 `dwarf-selftest` 本地步骤（本地门禁 13 步）；`run_tests` 594 不变、golden 385/385、x64 251/0、语料 182/12、sanitizer 通过。
+- 限制：仅 ARM64 静态 ELF；无变量位置/类型信息（无 `DW_AT_location`/`DW_TAG_variable`/`DW_TAG_base_type`）、无形参/词法块/CFI、无 `.debug_aranges`/`.debug_str`；绝对路径写入（调试构建不跨目录可复现）；x86-64 Linux/Windows、动态 FFI ELF、test 模式不发射。详见 docs/DEBUG.md。
+
 ### Changed — 贡献者身份：AI/代理提交统一为 DeepSeek，修正历史占位作者
 
 - 修正历史中 4 个占位身份提交（3 个 gfx 库/X11/示例游戏的 `x <x@x>` 与 1 个同步原语的 `sync-primitives <sync-primitives@local>`）的作者/提交者为 `DeepSeek <370886271+deepseek-ai-bot@users.noreply.github.com>`；该邮箱关联 GitHub 账号 `deepseek-ai-bot`（头像为 DeepSeek 鲸鱼标识，commit 作者名显示 `DeepSeek`），不再误归属到无关账号 `xxxxxxxxxxxxx`。GitHub 侧该账号贡献者登录名显示为 `deepseek-ai-bot`；如需贡献者卡片字面显示其他名称需修改该 GitHub 账号资料。

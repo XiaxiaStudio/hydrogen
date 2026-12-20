@@ -494,8 +494,8 @@ match j {
 ## 5. 命令行
 
 ```text
-hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux] [--release|--debug] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k] [-- program-args...]
-hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux] [--release|--debug] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k]
+hydrogen run [file.hy] [--target auto|aarch64-linux|x86_64-linux] [-g|--debug] [--release] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k] [-- program-args...]
+hydrogen build [file.hy] [-o output] [--target auto|aarch64-linux|x86_64-linux] [-g|--debug] [--release] [--backend native] [--include hdr] [--link lib] [--ffi-abi n=k]
 hydrogen check [file.hy]
 hydrogen test [file.hy|dir ...] [--target auto|aarch64-linux|x86_64-linux] [--release|--debug] [--backend native] [--include hdr] [--link lib]
 hydrogen new <name>
@@ -511,7 +511,7 @@ hydrogen help
 - **`--backend`**：仅有原生后端；`--backend=native`/`--backend native` 为兼容参数（默认已是原生）。`--backend=cpp`、`--backend=auto`、`--emit-cpp` 会报错提示 C++ 后端已移除。`--release`/`--debug` 保留兼容为无操作（输出始终为优化的原生机器码）。
 - **`--include <h>` / `--link <lib>` / `--ffi-abi name=kind`**：C/C++ FFI 配置（动态 ELF；头文件 ABI 推断/校验、DSO 校验/SONAME/RUNPATH；`--ffi-abi` 覆盖返回宽度，如 `atoi=s32`/`foo=u64`/`bar=cstr`）。
 - **`run`**：编译并执行；`--` 之后的参数传给程序（`args()` 可见）。在 ARM64 主机上 `run --target=x86_64-linux` 需要 `HYDROGEN_QEMU` 指向 `qemu-x86_64-static`（否则报明确错误）；x86-64 主机直接执行；x86-64 `test` 模式暂报不支持。
-- **`build`**：`-o` 指定输出；默认输出 `<input stem>` 或项目 `target/<name>`；直接写 ELF，无需外部工具链；输出 `built <path>`。
+- **`build`**：`-o` 指定输出；默认输出 `<input stem>` 或项目 `target/<name>`；直接写 ELF，无需外部工具链；输出 `built <path>`。`-g`/`--debug` 为 `aarch64-linux` 静态 ELF 追加 DWARF v4 调试信息（`.symtab`/`.debug_info`/`.debug_line`，不改变机器码；支持 gdb 行号断点/单步/`disassemble /s`/回溯）；`--release` 仍为兼容无操作；x86-64 目标、动态 FFI ELF 与 test 模式暂不发射调试信息（详见 [docs/DEBUG.md](docs/DEBUG.md)）。
 - **`check`**：只做词法/语法/类型与 FFI 前端校验（不生成机器码）。
 - **`test`**：编译并运行测试块（原生 test 模式，每个 test 在 worker 线程执行）；支持目录递归查找 `.hy` 文件。
 - **`new <name>` / `init`**：创建项目骨架（`hydrogen.toml`、`src/main.hy`、`tests/test_blocks/basic.hy`）。
@@ -668,6 +668,7 @@ hydrogen/
 
 - [语言规范](docs/SPEC.md)
 - [LSP 说明](docs/LSP.md)
+- [调试信息（DWARF）说明](docs/DEBUG.md)
 - [0.x → 1.0 迁移说明](docs/MIGRATION_0.x_to_1.0.md)
 - [编译器架构与实现](docs/COMPILER.md)
 - [路线图](docs/ROADMAP.md)
