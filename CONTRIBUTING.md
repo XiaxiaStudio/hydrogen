@@ -36,7 +36,7 @@ Read `docs/COMPILER.md` (architecture), `docs/SPEC.md` (language), `docs/X64_BAC
 
 1. Branch from `main`, keep changes scoped, build with `make -j4` (0 warnings under `-Wall -Wextra`).
 2. Run the relevant local checks above; run `bash tests/run_sanitizers.sh` for runtime/codegen changes.
-3. Commit with a descriptive message; do not push unless you are the maintainer/authorized.
+3. Commit with a descriptive message; do not push unless you are the maintainer/authorized. AI/agent-produced commits use the DeepSeek identity (`DeepSeek <370886271+deepseek-ai-bot@users.noreply.github.com>`, linked to GitHub `deepseek-ai-bot` with the DeepSeek avatar) — see `docs/CHANGELOG.md`.
 4. For release milestones, follow `docs/RELEASE_CHECKLIST.md`.
 
 ## License

@@ -6,6 +6,11 @@
 
 在 `0.4.0` 基础上补齐并增强原生后端：性能达到普通语言水平、补齐并发/网络/FFI/语言特性与工具链；**移除 C++ 后端**，原生成为默认且唯一后端；尚未发布。
 
+### Changed — 贡献者身份：AI/代理提交统一为 DeepSeek，修正历史占位作者
+
+- 修正历史中 4 个占位身份提交（3 个 gfx 库/X11/示例游戏的 `x <x@x>` 与 1 个同步原语的 `sync-primitives <sync-primitives@local>`）的作者/提交者为 `DeepSeek <370886271+deepseek-ai-bot@users.noreply.github.com>`；该邮箱关联 GitHub 账号 `deepseek-ai-bot`（头像为 DeepSeek 鲸鱼标识，commit 作者名显示 `DeepSeek`），不再误归属到无关账号 `xxxxxxxxxxxxx`。GitHub 侧该账号贡献者登录名显示为 `deepseek-ai-bot`；如需贡献者卡片字面显示其他名称需修改该 GitHub 账号资料。
+- 后续 AI/agent 提交统一使用仓库配置的 DeepSeek 身份；main 已 force-push 重写上述提交的祖先/后代 SHA（代码树逐字节不变，仅作者元数据），文档/CHANGELOG 中受影响的 7 位 SHA 引用已同步更新。
+
 ### Docs — 1.0 范围扩展与跨平台/SSH 验证设计
 
 - 新增 `docs/1.0_PLAN.md`：把主流语言的编程能力（类型系统/`dyn Trait`/关联类型/`impl Trait`/迭代器/递归类型 `Box`/range 与 struct 模式/同步原语、标准库、工具链）纳入 1.0 范围；新增**系统编程语言能力**（`unsafe`/裸指针/volatile/布局/原子/屏障/调用约定/内联汇编与 naked 函数、`no_std` 风格 core、panic handler/自定义分配器、可选 freestanding 编译目标）与**应用/游戏 profile**（见下）；定义 L0/L1/L2 分层、里程碑（0.5.x→0.6 Windows→0.7 系统编程能力→0.8 语言/标准库/图形基础→0.9 小游戏+真机矩阵→1.0）、退出标准、非目标与关键决策点（自举、async、Windows 范围、统一 H 内部 ABI、游戏后端）
