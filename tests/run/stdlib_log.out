@@ -1,0 +1,20 @@
+enabled warn: false false true true
+[WARN] visible warn
+[ERROR] visible error
+[DEBUG] d
+[INFO] i
+[WARN] w
+[ERROR] e
+[ERROR] only error
+CAPTURE [INFO] through fn sink
+CLOSURE[serve] [DEBUG] debug line
+CLOSURE[serve] [ERROR] error line
+1970-01-01T00:00:00Z [INFO] at epoch
+2023-11-14T22:13:20.123Z [DEBUG] millis
+2023-11-14T22:13:20.123Z [WARN] warn
+CAPTURE 2023-11-14T22:13:20.123Z [ERROR] captured timed
+stderr enabled: false true
+levels: debug DEBUG warn ERROR
+[INFO] via log
+[INFO] 
+[INFO] braces {} stay literal
