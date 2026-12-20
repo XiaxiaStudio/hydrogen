@@ -1,0 +1,5 @@
+slept=true
+now_positive=true
+exec_err=command failed with exit code 127
+false_err=command failed with exit code 127
+err=command failed with exit code 127

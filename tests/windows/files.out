@@ -1,0 +1,13 @@
+write=ok
+read=[hello
+world café
+] len=18
+overwrite=ok
+short=Ok(replaced)
+bin_write=ok
+bin_len=4 eq=true
+missing=Err(cannot open file: .hydrogen/w1_missing.txt)
+dir=Ok()
+write_dir=Err(cannot open file for writing: .)
+empty_write=ok
+empty_len=0

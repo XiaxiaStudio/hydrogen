@@ -1,0 +1,10 @@
+echo_ok=[hello hydrogen]
+args_ok=[a b c]
+exit3_err=command failed with exit code 3
+exit0_ok=[]
+missing_err=command failed with exit code 127
+dir_err=command failed with exit code 127
+split_ok=[out]
+stdin_ok=[alpha
+beta]
+big_lines=500 big_ok=true

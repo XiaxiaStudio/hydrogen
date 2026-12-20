@@ -107,7 +107,8 @@ struct X64RuntimeData {
 // RDX (the x64 ABI has a single integer result register).
 //
 // Phase 3e IO/time/process additions (mirror ARM64 native_rt_io.cpp; Linux
-// syscalls only, same error texts and exit codes):
+// syscalls, plus the Windows W1 kernel32/shell32 implementations of the same
+// labels with the same error texts and exit codes):
 //   h_rt_realloc(RDI=old ptr, RSI=newsize) -> RAX=new ptr
 //   h_rt_env(RDI=name String) -> RAX=Option<String>
 //   h_rt_init_env(RDI=argc, RSI=argv)
@@ -181,11 +182,19 @@ struct X64RuntimeData {
 // Both use only h_rt_alloc and the fixed runtime panic helpers above.
 // `target` selects the OS boundary of the runtime.  Linux (the default and
 // the historical behaviour) emits the syscall-only ELF runtime; Windows emits
-// Win64-ABI versions of only h_rt_write (GetStdHandle + WriteFile),
-// h_rt_exit (ExitProcess) and h_rt_alloc (VirtualAlloc bump allocator).
-// Every other helper (panics, strings, arrays, format, math, parse, Map,
-// option/result, ...) is shared unchanged because it only calls
-// h_rt_alloc / h_rt_write / h_rt_exit.
+// Win64-ABI versions of h_rt_write (GetStdHandle + WriteFile), h_rt_exit
+// (ExitProcess), h_rt_alloc (VirtualAlloc bump allocator) and the W1
+// args/stdin/environment/files/time/exec helpers (emitX64WinIoRuntime:
+// GetCommandLineW + shell32 CommandLineToArgvW + LocalFree, GetStdHandle +
+// ReadFile, GetEnvironmentVariableW, CreateFileW/ReadFile/WriteFile/
+// CloseHandle/GetFileAttributesW, GetSystemTimeAsFileTime,
+// QueryPerformanceCounter/Frequency, Sleep, CreatePipe + CreateProcessW +
+// WaitForSingleObject + GetExitCodeProcess; UTF-8 <-> UTF-16 through
+// MultiByteToWideChar/WideCharToMultiByte).  Every other helper (panics,
+// strings, arrays, format, math, parse, Map, option/result, ...) is shared
+// unchanged because it only calls h_rt_alloc / h_rt_write / h_rt_exit.  The
+// thread and networking runtimes are Linux-only (the Windows target rejects
+// those builtins up front; W2/W3).
 void emitX64Runtime(x64::Asm& a, X64RuntimeData& data,
                     x64::X64Target target = x64::X64Target::Linux);
 

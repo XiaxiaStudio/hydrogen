@@ -1,0 +1,12 @@
+len=8
+has_prog=true
+arg[1]=[hello world]
+arg[2]=[]
+arg[3]=[say "hi"]
+arg[4]=[c:\path\to\file]
+arg[5]=[héllo 世界 🚀]
+arg[6]=[trail space\]
+arg[7]=[back\"quote]
+empty_is_empty=true
+quote_ok=true
+unicode_ok=true

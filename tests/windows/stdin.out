@@ -1,0 +1,5 @@
+l1=Some(first line)
+l2=Some()
+l3=Some(third café 世界)
+l4=Some(last line no newline)
+l5=None

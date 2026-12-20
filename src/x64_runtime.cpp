@@ -1875,6 +1875,1545 @@ void emitX64WinAlloc(Asm& a, X64RuntimeData& data) {
 }
 
 // ---------------------------------------------------------------------------
+// Windows W1 runtime: process arguments, environment, stdin, files, clocks
+// and child-process capture (KERNEL32 + SHELL32, Win64 ABI).
+//
+// Every public helper keeps the H calling convention (arguments in RDI, RSI,
+// RDX, RCX, R8, R9; result in RAX; RBX/RBP/R12-R15 preserved) and only the
+// calls into kernel32/shell32 follow the Win64 ABI (RCX/RDX/R8/R9, 32 bytes
+// of shadow space, outgoing arguments at [rsp+0x20...], RSP%16==0 at every
+// call).  Frames use RBP and subtract a multiple of 16 so both H calls and
+// Win64 API calls stay aligned.  The portable helpers h_rt_alloc,
+// h_rt_realloc, h_rt_str_from_buf, h_rt_str_concat, h_rt_i64_to_str,
+// h_rt_cstr_to_str and h_rt_io_make_block/_make_err1/_make_err2/_err_num are
+// shared with the Linux runtime and emitted by emitX64IoRuntime before it
+// branches to this emitter.
+//
+// Labels emitted:
+//   h_rt_env, h_rt_read_line, h_rt_read_file, h_rt_write_file,
+//   h_rt_now_ms, h_rt_monotonic_ms, h_rt_clock, h_rt_sleep_ms, h_rt_exec,
+//   h_rt_win_init_args (lazy argv capture for the shared h_rt_build_args)
+// Internal helpers: h_rt_win_hstr_to_wide, h_rt_win_wide_to_hstr,
+//   h_rt_win_needs_quote, h_rt_win_quote_len, h_rt_win_quote_copy,
+//   h_rt_win_build_cmdline, h_rt_win_dup_inherit.
+// ---------------------------------------------------------------------------
+// Error-text labels shared by the W1 file and exec helpers.
+struct X64WinIoData {
+    std::string sReadOpen;
+    std::string sReadFail;
+    std::string sWriteOpen;
+    std::string sWriteFail;
+    std::string sExitPrefix;
+    std::string sPipeFailed;
+};
+
+// UTF-16 <-> UTF-8 conversion helpers.
+void emitX64WinUtf16Helpers(Asm& a) {
+    using namespace x64;
+    auto epilogue = [&]() {
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    };
+
+    // ------------------------------------------------------------------
+    // h_rt_win_hstr_to_wide(RDI=H String) -> RAX = NUL-terminated UTF-16
+    // buffer (bump heap) or 0 when the string cannot be converted.
+    // ------------------------------------------------------------------
+    {
+        const int S_SRC = -8, S_LEN = -16, S_WCNT = -24, S_DST = -32;
+        std::string lEmpty = a.newLabel("w2w_empty");
+        std::string lFail = a.newLabel("w2w_fail");
+        a.bind("h_rt_win_hstr_to_wide");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x60);
+        a.mov(Mem::at(RBP, S_SRC), RDI);
+        a.mov(R8, Mem::at(RDI, -8));
+        a.mov(Mem::at(RBP, S_LEN), R8);
+        a.test(R8, R8);
+        a.jcc(E, lEmpty);
+        a.movImm(RAX, 0x7FFFFFFF);
+        a.cmp(R8, RAX);
+        a.jcc(A, lFail);
+        // MultiByteToWideChar(CP_UTF8=65001, 0, src, len, NULL, 0)
+        a.mov32Imm(RCX, 65001);
+        a.xor_(RDX, RDX);
+        a.mov(R8, Mem::at(RBP, S_SRC));
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.mov(Mem::at(RSP, 0x28), RAX);
+        a.call("__imp_MultiByteToWideChar");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lFail);
+        a.mov(Mem::at(RBP, S_WCNT), RAX);
+        a.mov(RDI, RAX);
+        a.inc(RDI);
+        a.shlImm(RDI, 1);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_DST), RAX);
+        // MultiByteToWideChar(CP_UTF8, 0, src, len, dst, wcnt)
+        a.mov32Imm(RCX, 65001);
+        a.xor_(RDX, RDX);
+        a.mov(R8, Mem::at(RBP, S_SRC));
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.mov(RAX, Mem::at(RBP, S_DST));
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.mov(RAX, Mem::at(RBP, S_WCNT));
+        a.mov(Mem::at(RSP, 0x28), RAX);
+        a.call("__imp_MultiByteToWideChar");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lFail);
+        a.mov(R8, Mem::at(RBP, S_DST));
+        a.mov(R9, Mem::at(RBP, S_WCNT));
+        a.xor_(RAX, RAX);
+        a.strh(RAX, Mem::indexed(R8, R9, 2, 0));
+        a.mov(RAX, R8);
+        epilogue();
+        a.bind(lEmpty);
+        a.movImm(RDI, 2);
+        a.call("h_rt_alloc");
+        a.xor_(R8, R8);
+        a.strh(R8, Mem::at(RAX, 0));
+        epilogue();
+        a.bind(lFail);
+        a.xor_(RAX, RAX);
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_win_wide_to_hstr(RDI=wide ptr, RSI=wlen code units) -> H String.
+    // ------------------------------------------------------------------
+    {
+        const int S_W = -8, S_WLEN = -16, S_BYTES = -24, S_BASE = -32;
+        std::string lEmpty = a.newLabel("w2u_empty");
+        a.bind("h_rt_win_wide_to_hstr");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x80);
+        a.mov(Mem::at(RBP, S_W), RDI);
+        a.mov(Mem::at(RBP, S_WLEN), RSI);
+        a.test(RSI, RSI);
+        a.jcc(E, lEmpty);
+        a.movImm(RAX, 0x7FFFFFFF);
+        a.cmp(RSI, RAX);
+        a.jcc(A, lEmpty);
+        // WideCharToMultiByte(CP_UTF8, 0, w, wlen, NULL, 0, NULL, NULL)
+        a.mov32Imm(RCX, 65001);
+        a.xor_(RDX, RDX);
+        a.mov(R8, Mem::at(RBP, S_W));
+        a.mov(R9, Mem::at(RBP, S_WLEN));
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.mov(Mem::at(RSP, 0x28), RAX);
+        a.mov(Mem::at(RSP, 0x30), RAX);
+        a.mov(Mem::at(RSP, 0x38), RAX);
+        a.call("__imp_WideCharToMultiByte");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lEmpty);
+        a.mov(Mem::at(RBP, S_BYTES), RAX);
+        a.mov(RDI, RAX);
+        a.addImm(RDI, 8);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_BASE), RAX);
+        a.mov(RCX, Mem::at(RBP, S_BYTES));
+        a.mov(Mem::at(RAX, 0), RCX);
+        // WideCharToMultiByte(..., dst=base+8, bytes, NULL, NULL)
+        a.mov32Imm(RCX, 65001);
+        a.xor_(RDX, RDX);
+        a.mov(R8, Mem::at(RBP, S_W));
+        a.mov(R9, Mem::at(RBP, S_WLEN));
+        a.mov(RAX, Mem::at(RBP, S_BASE));
+        a.addImm(RAX, 8);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.mov(RAX, Mem::at(RBP, S_BYTES));
+        a.mov(Mem::at(RSP, 0x28), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x30), RAX);
+        a.mov(Mem::at(RSP, 0x38), RAX);
+        a.call("__imp_WideCharToMultiByte");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lEmpty);
+        a.mov(RAX, Mem::at(RBP, S_BASE));
+        a.addImm(RAX, 8);
+        epilogue();
+        a.bind(lEmpty);
+        a.movImm(RDI, 8);
+        a.call("h_rt_alloc");
+        a.xor_(R8, R8);
+        a.mov(Mem::at(RAX, 0), R8);
+        a.addImm(RAX, 8);
+        epilogue();
+    }
+
+}
+
+// Command-line quoting + lazy argv capture (h_rt_win_init_args).
+void emitX64WinArgsRuntime(Asm& a) {
+    using namespace x64;
+    auto epilogue = [&]() {
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    };
+
+    // ------------------------------------------------------------------
+    // Command-line quoting helpers (MS C runtime / CommandLineToArgvW rules):
+    //   h_rt_win_needs_quote(RDI=wide) -> RAX=0/1 (empty or contains
+    //       space/tab/LF/VT/quote)
+    //   h_rt_win_quote_len(RDI=wide) -> RAX=quoted length in code units
+    //   h_rt_win_quote_copy(RDI=src, RSI=dst) -> RAX=dst after the copied
+    //       units (no NUL written)
+    // ------------------------------------------------------------------
+    {
+        std::string lLoop = a.newLabel("nq_loop");
+        std::string lYes = a.newLabel("nq_yes");
+        std::string lNo = a.newLabel("nq_no");
+        a.bind("h_rt_win_needs_quote");
+        a.mov(R8, RDI);
+        a.ldrh(RAX, Mem::at(R8, 0));
+        a.test(RAX, RAX);
+        a.jcc(E, lYes);
+        a.bind(lLoop);
+        a.ldrh(RAX, Mem::at(R8, 0));
+        a.test(RAX, RAX);
+        a.jcc(E, lNo);
+        a.cmpImm(RAX, 32);
+        a.jcc(E, lYes);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, lYes);
+        a.cmpImm(RAX, 10);
+        a.jcc(E, lYes);
+        a.cmpImm(RAX, 11);
+        a.jcc(E, lYes);
+        a.cmpImm(RAX, 34);
+        a.jcc(E, lYes);
+        a.addImm(R8, 2);
+        a.jmp(lLoop);
+        a.bind(lYes);
+        a.movImm(RAX, 1);
+        a.ret();
+        a.bind(lNo);
+        a.xor_(RAX, RAX);
+        a.ret();
+    }
+    {
+        std::string lLoop1 = a.newLabel("ql_loop1");
+        std::string lEmpty = a.newLabel("ql_empty");
+        std::string lDone1 = a.newLabel("ql_done1");
+        std::string lNeed1 = a.newLabel("ql_need1");
+        std::string lNext1 = a.newLabel("ql_next1");
+        std::string lQuoted = a.newLabel("ql_quoted");
+        std::string lLoop2 = a.newLabel("ql_loop2");
+        std::string lEnd2 = a.newLabel("ql_end2");
+        std::string lIsBs = a.newLabel("ql_isbs");
+        std::string lIsQt = a.newLabel("ql_isqt");
+        std::string lNext2 = a.newLabel("ql_next2");
+        a.bind("h_rt_win_quote_len");
+        a.mov(R10, RDI);
+        a.xor_(R8, R8);  // plain length
+        a.xor_(R9, R9);  // needs-quote flag
+        a.ldrh(RAX, Mem::at(R10, 0));
+        a.test(RAX, RAX);
+        a.jcc(E, lEmpty);
+        a.bind(lLoop1);
+        a.ldrh(RAX, Mem::at(R10, 0));
+        a.test(RAX, RAX);
+        a.jcc(E, lDone1);
+        a.inc(R8);
+        a.cmpImm(RAX, 32);
+        a.jcc(E, lNeed1);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, lNeed1);
+        a.cmpImm(RAX, 10);
+        a.jcc(E, lNeed1);
+        a.cmpImm(RAX, 11);
+        a.jcc(E, lNeed1);
+        a.cmpImm(RAX, 34);
+        a.jcc(E, lNeed1);
+        a.jmp(lNext1);
+        a.bind(lNeed1);
+        a.movImm(R9, 1);
+        a.bind(lNext1);
+        a.addImm(R10, 2);
+        a.jmp(lLoop1);
+        a.bind(lEmpty);
+        a.movImm(R9, 1);
+        a.bind(lDone1);
+        a.test(R9, R9);
+        a.jcc(NE, lQuoted);
+        a.mov(RAX, R8);
+        a.ret();
+        a.bind(lQuoted);
+        a.movImm(RAX, 2);
+        a.xor_(R11, R11);  // backslash run
+        a.mov(R10, RDI);
+        a.bind(lLoop2);
+        a.ldrh(R9, Mem::at(R10, 0));
+        a.test(R9, R9);
+        a.jcc(E, lEnd2);
+        a.cmpImm(R9, 92);
+        a.jcc(E, lIsBs);
+        a.cmpImm(R9, 34);
+        a.jcc(E, lIsQt);
+        a.inc(RAX);
+        a.xor_(R11, R11);
+        a.jmp(lNext2);
+        a.bind(lIsBs);
+        a.inc(RAX);
+        a.inc(R11);
+        a.jmp(lNext2);
+        a.bind(lIsQt);
+        // The backslash run was already emitted eagerly (and counted one per
+        // backslash), so before the quote only n+1 extra backslashes + the
+        // quote itself are needed to reach 2n+1 backslashes + quote.
+        a.add(RAX, R11);
+        a.addImm(RAX, 2);
+        a.xor_(R11, R11);
+        a.bind(lNext2);
+        a.addImm(R10, 2);
+        a.jmp(lLoop2);
+        a.bind(lEnd2);
+        // Trailing backslashes double: n were counted eagerly, add n more
+        // before the closing quote (already included in the initial 2).
+        a.add(RAX, R11);
+        a.ret();
+    }
+    {
+        std::string lLoop1 = a.newLabel("qc_loop1");
+        std::string lNeed = a.newLabel("qc_need");
+        std::string lNeed1 = a.newLabel("qc_need1");
+        std::string lNext1 = a.newLabel("qc_next1");
+        std::string lDone1 = a.newLabel("qc_done1");
+        std::string lQuoted = a.newLabel("qc_quoted");
+        std::string lPlainLoop = a.newLabel("qc_plainloop");
+        std::string lRet = a.newLabel("qc_ret");
+        std::string lQLoop = a.newLabel("qc_qloop");
+        std::string lQBs = a.newLabel("qc_qbs");
+        std::string lQQt = a.newLabel("qc_qqt");
+        std::string lQQtLoop = a.newLabel("qc_qqtloop");
+        std::string lQQtDone = a.newLabel("qc_qqtdone");
+        std::string lQEnd = a.newLabel("qc_qend");
+        std::string lQEndLoop = a.newLabel("qc_qendloop");
+        std::string lQEndDone = a.newLabel("qc_qenddone");
+        a.bind("h_rt_win_quote_copy");
+        a.mov(R8, RDI);
+        a.xor_(R9, R9);
+        a.ldrh(RAX, Mem::at(R8, 0));
+        a.test(RAX, RAX);
+        a.jcc(E, lNeed);
+        a.bind(lLoop1);
+        a.ldrh(RAX, Mem::at(R8, 0));
+        a.test(RAX, RAX);
+        a.jcc(E, lDone1);
+        a.cmpImm(RAX, 32);
+        a.jcc(E, lNeed1);
+        a.cmpImm(RAX, 9);
+        a.jcc(E, lNeed1);
+        a.cmpImm(RAX, 10);
+        a.jcc(E, lNeed1);
+        a.cmpImm(RAX, 11);
+        a.jcc(E, lNeed1);
+        a.cmpImm(RAX, 34);
+        a.jcc(E, lNeed1);
+        a.jmp(lNext1);
+        a.bind(lNeed1);
+        a.movImm(R9, 1);
+        a.bind(lNext1);
+        a.addImm(R8, 2);
+        a.jmp(lLoop1);
+        a.bind(lNeed);
+        a.movImm(R9, 1);
+        a.bind(lDone1);
+        a.mov(RAX, RSI);  // dst cursor
+        a.test(R9, R9);
+        a.jcc(NE, lQuoted);
+        a.mov(R8, RDI);
+        a.bind(lPlainLoop);
+        a.ldrh(R9, Mem::at(R8, 0));
+        a.test(R9, R9);
+        a.jcc(E, lRet);
+        a.strh(R9, Mem::at(RAX, 0));
+        a.addImm(R8, 2);
+        a.addImm(RAX, 2);
+        a.jmp(lPlainLoop);
+        a.bind(lQuoted);
+        a.movImm(R9, 34);
+        a.strh(R9, Mem::at(RAX, 0));
+        a.addImm(RAX, 2);
+        a.mov(R8, RDI);
+        a.xor_(R10, R10);  // backslash run
+        a.bind(lQLoop);
+        a.ldrh(R9, Mem::at(R8, 0));
+        a.test(R9, R9);
+        a.jcc(E, lQEnd);
+        a.cmpImm(R9, 92);
+        a.jcc(E, lQBs);
+        a.cmpImm(R9, 34);
+        a.jcc(E, lQQt);
+        a.strh(R9, Mem::at(RAX, 0));
+        a.addImm(RAX, 2);
+        a.xor_(R10, R10);
+        a.addImm(R8, 2);
+        a.jmp(lQLoop);
+        a.bind(lQBs);
+        a.movImm(R9, 92);
+        a.strh(R9, Mem::at(RAX, 0));
+        a.addImm(RAX, 2);
+        a.inc(R10);
+        a.addImm(R8, 2);
+        a.jmp(lQLoop);
+        a.bind(lQQt);
+        a.mov(R11, R10);
+        a.inc(R11);
+        a.bind(lQQtLoop);
+        a.test(R11, R11);
+        a.jcc(E, lQQtDone);
+        a.movImm(R9, 92);
+        a.strh(R9, Mem::at(RAX, 0));
+        a.addImm(RAX, 2);
+        a.dec(R11);
+        a.jmp(lQQtLoop);
+        a.bind(lQQtDone);
+        a.movImm(R9, 34);
+        a.strh(R9, Mem::at(RAX, 0));
+        a.addImm(RAX, 2);
+        a.xor_(R10, R10);
+        a.addImm(R8, 2);
+        a.jmp(lQLoop);
+        a.bind(lQEnd);
+        a.mov(R11, R10);
+        a.bind(lQEndLoop);
+        a.test(R11, R11);
+        a.jcc(E, lQEndDone);
+        a.movImm(R9, 92);
+        a.strh(R9, Mem::at(RAX, 0));
+        a.addImm(RAX, 2);
+        a.dec(R11);
+        a.jmp(lQEndLoop);
+        a.bind(lQEndDone);
+        a.movImm(R9, 34);
+        a.strh(R9, Mem::at(RAX, 0));
+        a.addImm(RAX, 2);
+        a.bind(lRet);
+        a.ret();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_win_build_cmdline(RDI=cmd String, RSI=args Array<String>)
+    //   -> RAX = NUL-terminated UTF-16 command line or 0 on conversion error.
+    // argv[0] is the quoted cmd; every args[i] is quoted per the MS rules.
+    // ------------------------------------------------------------------
+    {
+        const int S_CMD = -8, S_ARGS = -16, S_N = -24, S_WPTRS = -32, S_TOTAL = -40,
+                  S_BUF = -48, S_I = -56, S_DST = -64;
+        std::string lFail = a.newLabel("bc_fail");
+        std::string lArgLoop = a.newLabel("bc_argloop");
+        std::string lArgDone = a.newLabel("bc_argdone");
+        std::string lTLoop = a.newLabel("bc_tloop");
+        std::string lTDone = a.newLabel("bc_tdone");
+        std::string lCLoop = a.newLabel("bc_cloop");
+        std::string lCDone = a.newLabel("bc_cdone");
+        a.bind("h_rt_win_build_cmdline");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x80);
+        a.mov(Mem::at(RBP, S_CMD), RDI);
+        a.mov(Mem::at(RBP, S_ARGS), RSI);
+        a.mov(R8, Mem::at(RSI, 0));
+        a.mov(Mem::at(RBP, S_N), R8);
+        a.mov(RDI, R8);
+        a.inc(RDI);
+        a.shlImm(RDI, 3);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_WPTRS), RAX);
+        a.mov(RDI, Mem::at(RBP, S_CMD));
+        a.call("h_rt_win_hstr_to_wide");
+        a.test(RAX, RAX);
+        a.jcc(E, lFail);
+        a.mov(R8, Mem::at(RBP, S_WPTRS));
+        a.mov(Mem::at(R8, 0), RAX);
+        a.xor_(R8, R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.bind(lArgLoop);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_N));
+        a.cmp(R8, R9);
+        a.jcc(AE, lArgDone);
+        a.mov(R10, Mem::at(RBP, S_ARGS));
+        a.mov(RDI, Mem::indexed(R10, R8, 8, 16));
+        a.call("h_rt_win_hstr_to_wide");
+        a.test(RAX, RAX);
+        a.jcc(E, lFail);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.mov(R10, Mem::at(RBP, S_WPTRS));
+        a.mov(Mem::indexed(R10, R8, 8, 0), RAX);
+        a.jmp(lArgLoop);
+        a.bind(lArgDone);
+        // total = quote_len(cmd) + sum(1 + quote_len(arg)) + 1 (NUL)
+        a.mov(R8, Mem::at(RBP, S_WPTRS));
+        a.mov(RDI, Mem::at(R8, 0));
+        a.call("h_rt_win_quote_len");
+        a.mov(Mem::at(RBP, S_TOTAL), RAX);
+        a.xor_(R8, R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.bind(lTLoop);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_N));
+        a.cmp(R8, R9);
+        a.jcc(AE, lTDone);
+        a.mov(R10, Mem::at(RBP, S_WPTRS));
+        a.mov(RDI, Mem::indexed(R10, R8, 8, 8));
+        a.call("h_rt_win_quote_len");
+        a.mov(R9, Mem::at(RBP, S_TOTAL));
+        a.add(R9, RAX);
+        a.addImm(R9, 1);  // separator space
+        a.mov(Mem::at(RBP, S_TOTAL), R9);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.jmp(lTLoop);
+        a.bind(lTDone);
+        a.mov(RDI, Mem::at(RBP, S_TOTAL));
+        a.inc(RDI);  // trailing NUL
+        a.shlImm(RDI, 1);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_BUF), RAX);
+        a.mov(Mem::at(RBP, S_DST), RAX);
+        // copy quoted cmd
+        a.mov(R8, Mem::at(RBP, S_WPTRS));
+        a.mov(RDI, Mem::at(R8, 0));
+        a.mov(RSI, Mem::at(RBP, S_DST));
+        a.call("h_rt_win_quote_copy");
+        a.mov(Mem::at(RBP, S_DST), RAX);
+        a.xor_(R8, R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.bind(lCLoop);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_N));
+        a.cmp(R8, R9);
+        a.jcc(AE, lCDone);
+        a.mov(RAX, Mem::at(RBP, S_DST));
+        a.movImm(R11, 32);
+        a.strh(R11, Mem::at(RAX, 0));
+        a.addImm(RAX, 2);
+        a.mov(Mem::at(RBP, S_DST), RAX);
+        a.mov(R10, Mem::at(RBP, S_WPTRS));
+        a.mov(RDI, Mem::indexed(R10, R8, 8, 8));
+        a.mov(RSI, Mem::at(RBP, S_DST));
+        a.call("h_rt_win_quote_copy");
+        a.mov(Mem::at(RBP, S_DST), RAX);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.jmp(lCLoop);
+        a.bind(lCDone);
+        a.mov(RAX, Mem::at(RBP, S_DST));
+        a.xor_(R11, R11);
+        a.strh(R11, Mem::at(RAX, 0));
+        a.mov(RAX, Mem::at(RBP, S_BUF));
+        epilogue();
+        a.bind(lFail);
+        a.xor_(RAX, RAX);
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_win_init_args(): lazy capture of GetCommandLineW() through
+    // shell32 CommandLineToArgvW, converting every argument to a UTF-8 C
+    // string and publishing h_argc/h_argv for the shared h_rt_build_args.
+    // ------------------------------------------------------------------
+    {
+        const int S_CMDLINE = -8, S_NARGS = -16, S_WARGV = -24, S_ARR = -32,
+                  S_I = -40, S_WLEN = -48, S_BYTES = -56, S_STR = -64, S_WPTR = -72,
+                  S_N = -80;
+        std::string lDone = a.newLabel("ia_done");
+        std::string lHaveArgv = a.newLabel("ia_haveargv");
+        std::string lConvLoop = a.newLabel("ia_convloop");
+        std::string lConvDone = a.newLabel("ia_convdone");
+        std::string lScan = a.newLabel("ia_scan");
+        std::string lScanDone = a.newLabel("ia_scandon");
+        std::string lNonEmpty = a.newLabel("ia_nonempty");
+        std::string lConvOk = a.newLabel("ia_convok");
+        std::string lConvFail = a.newLabel("ia_convfail");
+        std::string lStorePtr = a.newLabel("ia_storeptr");
+        std::string lZeroArgs = a.newLabel("ia_zeroargs");
+        a.bind("h_rt_win_init_args");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0xC0);
+        a.movSymbol(RAX, "h_win_args_ready");
+        a.test(RAX, RAX);
+        a.jcc(NE, lDone);
+        // GetCommandLineW() -> LPWSTR
+        a.call("__imp_GetCommandLineW");
+        a.mov(Mem::at(RBP, S_CMDLINE), RAX);
+        // CommandLineToArgvW(cmdline, &nargs) -> LPWSTR* (LocalAlloc)
+        a.mov(RCX, RAX);
+        a.lea(RDX, Mem::at(RBP, S_NARGS));
+        a.call("__imp_CommandLineToArgvW");
+        a.mov(Mem::at(RBP, S_WARGV), RAX);
+        a.test(RAX, RAX);
+        a.jcc(NE, lHaveArgv);
+        a.xor_(R8, R8);
+        a.movSymbolStore("h_argc", R8);
+        a.movSymbolStore("h_argv", R8);
+        a.movImm(R8, 1);
+        a.movSymbolStore("h_win_args_ready", R8);
+        a.jmp(lDone);
+        a.bind(lHaveArgv);
+        a.mov32(R8, Mem::at(RBP, S_NARGS));
+        a.mov(Mem::at(RBP, S_N), R8);
+        a.mov(RDI, R8);
+        a.inc(RDI);
+        a.shlImm(RDI, 3);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_ARR), RAX);
+        a.mov(R9, Mem::at(RBP, S_ARR));
+        a.mov(R8, Mem::at(RBP, S_N));
+        a.xor_(R10, R10);
+        a.mov(Mem::indexed(R9, R8, 8, 0), R10);
+        a.xor_(R8, R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.bind(lConvLoop);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_N));
+        a.cmp(R8, R9);
+        a.jcc(AE, lConvDone);
+        a.mov(R10, Mem::at(RBP, S_WARGV));
+        a.mov(R11, Mem::indexed(R10, R8, 8, 0));
+        a.mov(Mem::at(RBP, S_WPTR), R11);
+        // wlen = lstrlenW-like scan
+        a.xor_(RAX, RAX);
+        a.bind(lScan);
+        a.ldrh(R9, Mem::indexed(R11, RAX, 2, 0));
+        a.test(R9, R9);
+        a.jcc(E, lScanDone);
+        a.inc(RAX);
+        a.jmp(lScan);
+        a.bind(lScanDone);
+        a.mov(Mem::at(RBP, S_WLEN), RAX);
+        a.test(RAX, RAX);
+        a.jcc(NE, lNonEmpty);
+        // empty argument -> one-byte buffer holding NUL
+        a.movImm(RDI, 1);
+        a.call("h_rt_alloc");
+        a.xor_(R9, R9);
+        a.strb(R9, Mem::at(RAX, 0));
+        a.jmp(lStorePtr);
+        a.bind(lNonEmpty);
+        // WideCharToMultiByte(CP_UTF8, 0, wptr, wlen, NULL, 0, NULL, NULL)
+        a.mov32Imm(RCX, 65001);
+        a.xor_(RDX, RDX);
+        a.mov(R8, Mem::at(RBP, S_WPTR));
+        a.mov(R9, Mem::at(RBP, S_WLEN));
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.mov(Mem::at(RSP, 0x28), RAX);
+        a.mov(Mem::at(RSP, 0x30), RAX);
+        a.mov(Mem::at(RSP, 0x38), RAX);
+        a.call("__imp_WideCharToMultiByte");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(NE, lConvOk);
+        a.movImm(RDI, 1);
+        a.call("h_rt_alloc");
+        a.xor_(R9, R9);
+        a.strb(R9, Mem::at(RAX, 0));
+        a.jmp(lStorePtr);
+        a.bind(lConvOk);
+        a.mov(Mem::at(RBP, S_BYTES), RAX);
+        a.mov(RDI, RAX);
+        a.inc(RDI);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_STR), RAX);
+        a.mov32Imm(RCX, 65001);
+        a.xor_(RDX, RDX);
+        a.mov(R8, Mem::at(RBP, S_WPTR));
+        a.mov(R9, Mem::at(RBP, S_WLEN));
+        a.mov(RAX, Mem::at(RBP, S_STR));
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.mov(RAX, Mem::at(RBP, S_BYTES));
+        a.mov(Mem::at(RSP, 0x28), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x30), RAX);
+        a.mov(Mem::at(RSP, 0x38), RAX);
+        a.call("__imp_WideCharToMultiByte");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lConvFail);
+        a.mov(RAX, Mem::at(RBP, S_STR));
+        a.mov(R9, Mem::at(RBP, S_BYTES));
+        a.xor_(R10, R10);
+        a.strb(R10, Mem::indexed(RAX, R9, 1, 0));
+        a.jmp(lStorePtr);
+        a.bind(lConvFail);
+        a.movImm(RDI, 1);
+        a.call("h_rt_alloc");
+        a.xor_(R9, R9);
+        a.strb(R9, Mem::at(RAX, 0));
+        a.bind(lStorePtr);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.mov(R9, Mem::at(RBP, S_ARR));
+        a.mov(Mem::indexed(R9, R8, 8, 0), RAX);
+        a.mov(R8, Mem::at(RBP, S_I));
+        a.inc(R8);
+        a.mov(Mem::at(RBP, S_I), R8);
+        a.jmp(lConvLoop);
+        a.bind(lConvDone);
+        a.mov(RCX, Mem::at(RBP, S_WARGV));
+        a.call("__imp_LocalFree");
+        a.mov(R8, Mem::at(RBP, S_N));
+        a.movSymbolStore("h_argc", R8);
+        a.mov(R8, Mem::at(RBP, S_ARR));
+        a.movSymbolStore("h_argv", R8);
+        a.movImm(R8, 1);
+        a.movSymbolStore("h_win_args_ready", R8);
+        a.bind(lDone);
+        epilogue();
+    }
+
+    // Defensive fallback for a NULL h_argv: the shared h_rt_build_args loop
+    // is skipped when argc == 0.
+
+}
+
+// env / read_line / read_file / write_file.
+void emitX64WinFileEnvRuntime(Asm& a, const X64WinIoData& d) {
+    using namespace x64;
+    auto epilogue = [&]() {
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    };
+    auto hstr = [&](int reg, const std::string& header) {
+        a.movAbs(reg, header);
+        a.addImm(reg, 8);
+    };
+
+    // ------------------------------------------------------------------
+    // h_rt_env(RDI=name String) -> RAX = Option<String> (Some / None when
+    // the variable does not exist; empty values yield Some("")).
+    // ------------------------------------------------------------------
+    {
+        const int S_NAME = -8, S_WNAME = -16, S_NEED = -24, S_WBUF = -32;
+        std::string lNone = a.newLabel("env_none");
+        std::string lGot = a.newLabel("env_got");
+        a.bind("h_rt_env");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x60);
+        a.mov(Mem::at(RBP, S_NAME), RDI);
+        a.call("h_rt_win_hstr_to_wide");
+        a.test(RAX, RAX);
+        a.jcc(E, lNone);
+        a.mov(Mem::at(RBP, S_WNAME), RAX);
+        // GetEnvironmentVariableW(wideName, NULL, 0) -> required size (incl. NUL)
+        a.mov(RCX, RAX);
+        a.xor_(RDX, RDX);
+        a.xor_(R8, R8);
+        a.call("__imp_GetEnvironmentVariableW");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lNone);
+        a.mov(Mem::at(RBP, S_NEED), RAX);
+        a.mov(RDI, RAX);
+        a.shlImm(RDI, 1);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_WBUF), RAX);
+        a.mov(RCX, Mem::at(RBP, S_WNAME));
+        a.mov(RDX, Mem::at(RBP, S_WBUF));
+        a.mov(R8, Mem::at(RBP, S_NEED));
+        a.call("__imp_GetEnvironmentVariableW");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(NE, lGot);
+        a.mov(R8, Mem::at(RBP, S_NEED));
+        a.cmpImm(R8, 1);
+        a.jcc(NE, lNone);
+        a.bind(lGot);
+        a.mov(RDI, Mem::at(RBP, S_WBUF));
+        a.mov(RSI, RAX);
+        a.call("h_rt_win_wide_to_hstr");
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_io_make_block");
+        epilogue();
+        a.bind(lNone);
+        a.movImm(RDI, 1);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_io_make_block");
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_read_line() -> RAX = Option<String>.  Reads one byte at a time
+    // from GetStdHandle(STD_INPUT_HANDLE) with ReadFile: returns the line
+    // without the trailing '\n' (CR, if present, is kept like on Linux),
+    // Some(partial) at EOF with pending bytes and None at EOF without bytes.
+    // ------------------------------------------------------------------
+    {
+        const int S_H = -8, S_BUF = -16, S_CAP = -24, S_LEN = -32, S_BYTE = -40,
+                  S_NREAD = -48;
+        std::string lNone = a.newLabel("rl_none");
+        std::string lLoop = a.newLabel("rl_loop");
+        std::string lEof = a.newLabel("rl_eof");
+        std::string lSome = a.newLabel("rl_some");
+        std::string lSpace = a.newLabel("rl_space");
+        a.bind("h_rt_read_line");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x80);
+        a.mov32Imm(RCX, 0xFFFFFFF6u);  // STD_INPUT_HANDLE = -10
+        a.call("__imp_GetStdHandle");
+        a.cmpImm(RAX, -1);
+        a.jcc(E, lNone);
+        a.test(RAX, RAX);
+        a.jcc(E, lNone);
+        a.mov(Mem::at(RBP, S_H), RAX);
+        a.movImm(RDI, 64);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_BUF), RAX);
+        a.movImm(R8, 64);
+        a.mov(Mem::at(RBP, S_CAP), R8);
+        a.xor_(R8, R8);
+        a.mov(Mem::at(RBP, S_LEN), R8);
+        a.bind(lLoop);
+        a.mov(RCX, Mem::at(RBP, S_H));
+        a.lea(RDX, Mem::at(RBP, S_BYTE));
+        a.movImm(R8, 1);
+        a.lea(R9, Mem::at(RBP, S_NREAD));
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.call("__imp_ReadFile");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lNone);
+        a.mov32(RAX, Mem::at(RBP, S_NREAD));
+        a.test(RAX, RAX);
+        a.jcc(E, lEof);
+        a.ldrb(R8, Mem::at(RBP, S_BYTE));
+        a.cmpImm(R8, 10);
+        a.jcc(E, lSome);
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.mov(R10, Mem::at(RBP, S_CAP));
+        a.cmp(R9, R10);
+        a.jcc(B, lSpace);
+        a.mov(R10, Mem::at(RBP, S_CAP));
+        a.shlImm(R10, 1);
+        a.mov(Mem::at(RBP, S_CAP), R10);
+        a.mov(RDI, Mem::at(RBP, S_BUF));
+        a.mov(RSI, R10);
+        a.call("h_rt_realloc");
+        a.mov(Mem::at(RBP, S_BUF), RAX);
+        a.ldrb(R8, Mem::at(RBP, S_BYTE));
+        a.bind(lSpace);
+        a.mov(R9, Mem::at(RBP, S_BUF));
+        a.mov(R10, Mem::at(RBP, S_LEN));
+        a.strb(R8, Mem::indexed(R9, R10, 1, 0));
+        a.inc(R10);
+        a.mov(Mem::at(RBP, S_LEN), R10);
+        a.jmp(lLoop);
+        a.bind(lEof);
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.test(R9, R9);
+        a.jcc(E, lNone);
+        a.bind(lSome);
+        a.mov(RDI, Mem::at(RBP, S_BUF));
+        a.mov(RSI, Mem::at(RBP, S_LEN));
+        a.call("h_rt_str_from_buf");
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_io_make_block");
+        epilogue();
+        a.bind(lNone);
+        a.movImm(RDI, 1);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_io_make_block");
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_read_file(RDI=path String) -> RAX = Result<String,String>.
+    // CreateFileW (UTF-8 path converted to UTF-16) + ReadFile loop.  A
+    // directory reads as Ok("") like the Linux runtime (read -> EISDIR),
+    // detected with GetFileAttributesW.  Error texts match Linux:
+    //   "cannot open file: <path>" / "failed to read file: <path>".
+    // ------------------------------------------------------------------
+    {
+        const int S_PATH = -8, S_WPATH = -16, S_H = -24, S_BUF = -32, S_LEN = -40,
+                  S_CAP = -48, S_READ = -56;
+        std::string lOpenFail = a.newLabel("rf_openfail");
+        std::string lDir = a.newLabel("rf_dir");
+        std::string lNotDir = a.newLabel("rf_notdir");
+        std::string lLoop = a.newLabel("rf_loop");
+        std::string lSpace = a.newLabel("rf_space");
+        std::string lOk = a.newLabel("rf_ok");
+        std::string lFail = a.newLabel("rf_fail");
+        a.bind("h_rt_read_file");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x80);
+        a.mov(Mem::at(RBP, S_PATH), RDI);
+        a.call("h_rt_win_hstr_to_wide");
+        a.test(RAX, RAX);
+        a.jcc(E, lOpenFail);
+        a.mov(Mem::at(RBP, S_WPATH), RAX);
+        a.mov(RCX, RAX);
+        a.call("__imp_GetFileAttributesW");
+        a.mov32(RAX, RAX);
+        a.movImm(R8, 0xFFFFFFFFu);
+        a.cmp(RAX, R8);
+        a.jcc(E, lOpenFail);
+        a.testImm(RAX, 0x10);  // FILE_ATTRIBUTE_DIRECTORY
+        a.jcc(NE, lDir);
+        // CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ|WRITE|DELETE,
+        //             NULL, OPEN_EXISTING=3, FILE_ATTRIBUTE_NORMAL=0x80, NULL)
+        a.mov(RCX, Mem::at(RBP, S_WPATH));
+        a.movImm(RDX, 0x80000000u);
+        a.movImm(R8, 7);
+        a.xor_(R9, R9);
+        a.movImm(RAX, 3);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.movImm(RAX, 0x80);
+        a.mov(Mem::at(RSP, 0x28), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x30), RAX);
+        a.call("__imp_CreateFileW");
+        a.cmpImm(RAX, -1);
+        a.jcc(E, lOpenFail);
+        a.test(RAX, RAX);
+        a.jcc(E, lOpenFail);
+        a.mov(Mem::at(RBP, S_H), RAX);
+        a.movImm(RDI, 4096);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_BUF), RAX);
+        a.xor_(R8, R8);
+        a.mov(Mem::at(RBP, S_LEN), R8);
+        a.movImm(R8, 4096);
+        a.mov(Mem::at(RBP, S_CAP), R8);
+        a.bind(lLoop);
+        a.mov(R8, Mem::at(RBP, S_LEN));
+        a.mov(R9, Mem::at(RBP, S_CAP));
+        a.cmp(R8, R9);
+        a.jcc(B, lSpace);
+        a.mov(R9, Mem::at(RBP, S_CAP));
+        a.shlImm(R9, 1);
+        a.mov(Mem::at(RBP, S_CAP), R9);
+        a.mov(RDI, Mem::at(RBP, S_BUF));
+        a.mov(RSI, R9);
+        a.call("h_rt_realloc");
+        a.mov(Mem::at(RBP, S_BUF), RAX);
+        a.bind(lSpace);
+        a.mov(RCX, Mem::at(RBP, S_H));
+        a.mov(RDX, Mem::at(RBP, S_BUF));
+        a.mov(R8, Mem::at(RBP, S_LEN));
+        a.add(RDX, R8);
+        a.mov(R8, Mem::at(RBP, S_CAP));
+        a.mov(R9, Mem::at(RBP, S_LEN));
+        a.sub(R8, R9);
+        a.lea(R9, Mem::at(RBP, S_READ));
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.call("__imp_ReadFile");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lFail);
+        a.mov32(RAX, Mem::at(RBP, S_READ));
+        a.test(RAX, RAX);
+        a.jcc(E, lOk);
+        a.mov(R8, Mem::at(RBP, S_LEN));
+        a.add(R8, RAX);
+        a.mov(Mem::at(RBP, S_LEN), R8);
+        a.jmp(lLoop);
+        a.bind(lOk);
+        a.mov(RCX, Mem::at(RBP, S_H));
+        a.call("__imp_CloseHandle");
+        a.mov(RDI, Mem::at(RBP, S_BUF));
+        a.mov(RSI, Mem::at(RBP, S_LEN));
+        a.call("h_rt_str_from_buf");
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_io_make_block");
+        epilogue();
+        a.bind(lFail);
+        a.mov(RCX, Mem::at(RBP, S_H));
+        a.call("__imp_CloseHandle");
+        hstr(RDI, d.sReadFail);
+        a.mov(RSI, Mem::at(RBP, S_PATH));
+        a.call("h_rt_io_make_err2");
+        epilogue();
+        a.bind(lDir);
+        a.xor_(RDI, RDI);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_str_from_buf");
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_io_make_block");
+        epilogue();
+        a.bind(lOpenFail);
+        hstr(RDI, d.sReadOpen);
+        a.mov(RSI, Mem::at(RBP, S_PATH));
+        a.call("h_rt_io_make_err2");
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_write_file(RDI=path String, RSI=content String) -> Result<Unit,String>.
+    // CreateFileW(CREATE_ALWAYS) + WriteFile loop + CloseHandle.  Error texts
+    // match Linux: "cannot open file for writing: <path>" / "failed to write
+    // file: <path>".
+    // ------------------------------------------------------------------
+    {
+        const int S_PATH = -8, S_CONTENT = -16, S_WPATH = -24, S_H = -32,
+                  S_CLEN = -40, S_WRITTEN = -48, S_NOW = -56;
+        std::string lOpenFail = a.newLabel("wf_openfail");
+        std::string lLoop = a.newLabel("wf_loop");
+        std::string lDone = a.newLabel("wf_done");
+        std::string lFail = a.newLabel("wf_fail");
+        std::string lFail2 = a.newLabel("wf_fail2");
+        a.bind("h_rt_write_file");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x80);
+        a.mov(Mem::at(RBP, S_PATH), RDI);
+        a.mov(Mem::at(RBP, S_CONTENT), RSI);
+        a.call("h_rt_win_hstr_to_wide");
+        a.test(RAX, RAX);
+        a.jcc(E, lOpenFail);
+        a.mov(Mem::at(RBP, S_WPATH), RAX);
+        // CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ|WRITE|DELETE,
+        //             NULL, CREATE_ALWAYS=2, FILE_ATTRIBUTE_NORMAL=0x80, NULL)
+        a.mov(RCX, Mem::at(RBP, S_WPATH));
+        a.movImm(RDX, 0x40000000u);
+        a.movImm(R8, 7);
+        a.xor_(R9, R9);
+        a.movImm(RAX, 2);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.movImm(RAX, 0x80);
+        a.mov(Mem::at(RSP, 0x28), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x30), RAX);
+        a.call("__imp_CreateFileW");
+        a.cmpImm(RAX, -1);
+        a.jcc(E, lOpenFail);
+        a.test(RAX, RAX);
+        a.jcc(E, lOpenFail);
+        a.mov(Mem::at(RBP, S_H), RAX);
+        a.mov(R8, Mem::at(RBP, S_CONTENT));
+        a.mov(R8, Mem::at(R8, -8));
+        a.mov(Mem::at(RBP, S_CLEN), R8);
+        a.xor_(R8, R8);
+        a.mov(Mem::at(RBP, S_WRITTEN), R8);
+        a.bind(lLoop);
+        a.mov(R8, Mem::at(RBP, S_WRITTEN));
+        a.mov(R9, Mem::at(RBP, S_CLEN));
+        a.cmp(R8, R9);
+        a.jcc(AE, lDone);
+        a.mov(RCX, Mem::at(RBP, S_H));
+        a.mov(RDX, Mem::at(RBP, S_CONTENT));
+        a.add(RDX, R8);
+        a.mov(R8, Mem::at(RBP, S_CLEN));
+        a.mov(R9, Mem::at(RBP, S_WRITTEN));
+        a.sub(R8, R9);
+        a.lea(R9, Mem::at(RBP, S_NOW));
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.call("__imp_WriteFile");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lFail);
+        a.mov32(RAX, Mem::at(RBP, S_NOW));
+        a.test(RAX, RAX);
+        a.jcc(LE, lFail);
+        a.mov(R8, Mem::at(RBP, S_WRITTEN));
+        a.add(R8, RAX);
+        a.mov(Mem::at(RBP, S_WRITTEN), R8);
+        a.jmp(lLoop);
+        a.bind(lDone);
+        a.mov(RCX, Mem::at(RBP, S_H));
+        a.call("__imp_CloseHandle");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lFail2);
+        a.xor_(RDI, RDI);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_io_make_block");
+        epilogue();
+        a.bind(lFail);
+        a.mov(RCX, Mem::at(RBP, S_H));
+        a.call("__imp_CloseHandle");
+        a.bind(lFail2);
+        hstr(RDI, d.sWriteFail);
+        a.mov(RSI, Mem::at(RBP, S_PATH));
+        a.call("h_rt_io_make_err2");
+        epilogue();
+        a.bind(lOpenFail);
+        hstr(RDI, d.sWriteOpen);
+        a.mov(RSI, Mem::at(RBP, S_PATH));
+        a.call("h_rt_io_make_err2");
+        epilogue();
+    }
+
+}
+
+// now_ms / monotonic_ms / clock / sleep_ms.
+void emitX64WinTimeRuntime(Asm& a) {
+    using namespace x64;
+    auto epilogue = [&]() {
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    };
+
+    // ------------------------------------------------------------------
+    // Clocks.
+    //   h_rt_now_ms() -> Unix epoch milliseconds via GetSystemTimeAsFileTime
+    //       (100 ns ticks since 1601-01-01 UTC, minus the 1970 epoch offset,
+    //       divided by 10000).
+    //   h_rt_monotonic_ms() -> QueryPerformanceCounter/Frequency milliseconds
+    //       since boot (frequency cached in h_win_qpf).
+    //   h_rt_clock() -> Float bits: monotonic seconds since the first call
+    //       (same lazy epoch and 1e9 divisor as the Linux runtime).
+    // ------------------------------------------------------------------
+    {
+        a.bind("h_rt_now_ms");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x30);
+        a.lea(RCX, Mem::at(RBP, -8));
+        a.call("__imp_GetSystemTimeAsFileTime");
+        a.mov(RAX, Mem::at(RBP, -8));
+        a.movImm(R8, 116444736000000000ULL);  // 1970-01-01 in FILETIME ticks
+        a.sub(RAX, R8);
+        a.xor_(RDX, RDX);
+        a.movImm(R10, 10000);
+        a.div(R10);
+        epilogue();
+    }
+    {
+        const int S_QPC = -8, S_FREQ = -16;
+        std::string lHaveFreq = a.newLabel("mm_havefreq");
+        std::string lGotFreq = a.newLabel("mm_gotfreq");
+        std::string lZero = a.newLabel("mm_zero");
+        a.bind("h_rt_monotonic_ms");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x40);
+        a.movSymbol(RAX, "h_win_qpf");
+        a.test(RAX, RAX);
+        a.jcc(NE, lHaveFreq);
+        a.lea(RCX, Mem::at(RBP, S_FREQ));
+        a.call("__imp_QueryPerformanceFrequency");
+        a.mov(RAX, Mem::at(RBP, S_FREQ));
+        a.movSymbolStore("h_win_qpf", RAX);
+        a.jmp(lGotFreq);
+        a.bind(lHaveFreq);
+        a.mov(Mem::at(RBP, S_FREQ), RAX);
+        a.bind(lGotFreq);
+        a.lea(RCX, Mem::at(RBP, S_QPC));
+        a.call("__imp_QueryPerformanceCounter");
+        a.mov(RAX, Mem::at(RBP, S_QPC));
+        a.mov(R10, Mem::at(RBP, S_FREQ));
+        a.test(R10, R10);
+        a.jcc(E, lZero);
+        a.xor_(RDX, RDX);
+        a.div(R10);  // RAX = whole seconds, RDX = remainder ticks
+        a.imulImm(RAX, 1000);
+        a.mov(R11, RAX);
+        a.mov(RAX, RDX);
+        a.imulImm(RAX, 1000);
+        a.xor_(RDX, RDX);
+        a.div(R10);
+        a.add(RAX, R11);
+        epilogue();
+        a.bind(lZero);
+        a.xor_(RAX, RAX);
+        epilogue();
+    }
+    {
+        const int S_QPC = -8, S_FREQ = -16;
+        std::string lHaveFreq = a.newLabel("clk_havefreq");
+        std::string lGotFreq = a.newLabel("clk_gotfreq");
+        std::string lZero = a.newLabel("clk_zero");
+        std::string lHaveNs = a.newLabel("clk_havens");
+        std::string lHaveStart = a.newLabel("clk_havestart");
+        a.bind("h_rt_clock");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x60);
+        a.movSymbol(RAX, "h_win_qpf");
+        a.test(RAX, RAX);
+        a.jcc(NE, lHaveFreq);
+        a.lea(RCX, Mem::at(RBP, S_FREQ));
+        a.call("__imp_QueryPerformanceFrequency");
+        a.mov(RAX, Mem::at(RBP, S_FREQ));
+        a.movSymbolStore("h_win_qpf", RAX);
+        a.jmp(lGotFreq);
+        a.bind(lHaveFreq);
+        a.mov(Mem::at(RBP, S_FREQ), RAX);
+        a.bind(lGotFreq);
+        a.lea(RCX, Mem::at(RBP, S_QPC));
+        a.call("__imp_QueryPerformanceCounter");
+        a.mov(RAX, Mem::at(RBP, S_QPC));
+        a.mov(R10, Mem::at(RBP, S_FREQ));
+        a.test(R10, R10);
+        a.jcc(E, lZero);
+        a.xor_(RDX, RDX);
+        a.div(R10);  // RAX = whole seconds, RDX = remainder ticks
+        a.mov(R8, RAX);
+        a.mov(R9, RDX);
+        a.movImm(R11, 1000000000u);
+        a.imul(R8, R11);  // seconds * 1e9
+        a.mov(RAX, R9);
+        a.imul(RAX, R11);  // remainder * 1e9 (fits: QPF is ~1e7)
+        a.xor_(RDX, RDX);
+        a.div(R10);
+        a.add(RAX, R8);
+        a.jmp(lHaveNs);
+        a.bind(lZero);
+        a.xor_(RAX, RAX);
+        a.bind(lHaveNs);
+        a.mov(R9, RAX);
+        a.movSymbol(R8, "h_win_clock_start_ns");
+        a.test(R8, R8);
+        a.jcc(NE, lHaveStart);
+        a.movSymbolStore("h_win_clock_start_ns", R9);
+        a.mov(R8, R9);
+        a.bind(lHaveStart);
+        a.sub(R9, R8);
+        a.cvtsi2sd(XMM0, R9);
+        a.movImm(R11, 0x41CDCD6500000000ULL);  // 1e9 as a double
+        a.movqToXmm(XMM1, R11);
+        a.divsd(XMM0, XMM1);
+        a.movqFromXmm(RAX, XMM0);
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_sleep_ms(RDI=ms) -> RAX=0.  ms <= 0 returns immediately; the
+    // low 32 bits are passed to Sleep (DWORD).
+    // ------------------------------------------------------------------
+    {
+        std::string lZero = a.newLabel("sl_zero");
+        a.bind("h_rt_sleep_ms");
+        a.test(RDI, RDI);
+        a.jcc(LE, lZero);
+        a.subImm(RSP, 0x28);
+        a.mov32(RCX, RDI);
+        a.call("__imp_Sleep");
+        a.addImm(RSP, 0x28);
+        a.bind(lZero);
+        a.xor_(RAX, RAX);
+        a.ret();
+    }
+
+}
+
+// exec(): inheritable-std-handle duplication + CreateProcessW capture.
+void emitX64WinExecRuntime(Asm& a, const X64WinIoData& d) {
+    using namespace x64;
+    auto epilogue = [&]() {
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    };
+    auto hstr = [&](int reg, const std::string& header) {
+        a.movAbs(reg, header);
+        a.addImm(reg, 8);
+    };
+
+    // ------------------------------------------------------------------
+    // h_rt_win_dup_inherit(RDI=handle) -> RAX = inheritable duplicate or 0.
+    // Used by exec() so child stdin/stderr survive even when the parent's
+    // standard handles are not inheritable.
+    // ------------------------------------------------------------------
+    {
+        const int S_DUP = -8;
+        std::string lRet0 = a.newLabel("di_ret0");
+        a.bind("h_rt_win_dup_inherit");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x40);
+        a.cmpImm(RDI, -1);
+        a.jcc(E, lRet0);
+        a.test(RDI, RDI);
+        a.jcc(E, lRet0);
+        a.call("__imp_GetCurrentProcess");
+        a.mov(RCX, RAX);
+        a.mov(RDX, RDI);
+        a.mov(R8, RAX);
+        a.lea(R9, Mem::at(RBP, S_DUP));
+        a.xor_(R10, R10);
+        a.mov(Mem::at(RSP, 0x20), R10);  // dwDesiredAccess = 0
+        a.movImm(R10, 1);
+        a.mov(Mem::at(RSP, 0x28), R10);  // bInheritHandle = TRUE
+        a.movImm(R10, 2);
+        a.mov(Mem::at(RSP, 0x30), R10);  // DUPLICATE_SAME_ACCESS
+        a.call("__imp_DuplicateHandle");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lRet0);
+        a.mov(RAX, Mem::at(RBP, S_DUP));
+        epilogue();
+        a.bind(lRet0);
+        a.xor_(RAX, RAX);
+        epilogue();
+    }
+
+    // ------------------------------------------------------------------
+    // h_rt_exec(RDI=cmd String, RSI=args Array<String>) -> Result<String,String>.
+    // CreatePipe + CreateProcessW (inherited stdin/stderr, stdout to the pipe)
+    // + ReadFile until EOF + WaitForSingleObject + GetExitCodeProcess.
+    // Exit code 0 -> Ok(stdout); non-zero -> Err("command failed with exit
+    // code <N>") (N is the 32-bit unsigned Windows exit code); a command that
+    // cannot be started reports 127 like the Linux candidate search; pipe
+    // creation failure -> Err("pipe: failed").
+    // ------------------------------------------------------------------
+    {
+        const int S_CMD = -8, S_ARGS = -16, S_CMDLINE = -24, S_HREAD = -32,
+                  S_HWRITE = -40, S_HIN = -48, S_HERR = -56, S_OUTBUF = -64,
+                  S_OUTLEN = -72, S_OUTCAP = -80, S_READ = -88, S_EXIT = -96,
+                  S_STARTUP = -0x100, S_PI = -0x120, S_SA = -0x140;
+        std::string lFail127 = a.newLabel("ex_fail127");
+        std::string lPipeFail = a.newLabel("ex_pipefail");
+        std::string lCreateFail = a.newLabel("ex_createfail");
+        std::string lNoIn = a.newLabel("ex_noin");
+        std::string lNoErr = a.newLabel("ex_noerr");
+        std::string lCFNoIn = a.newLabel("ex_cfnoin");
+        std::string lCFNoErr = a.newLabel("ex_cfnoerr");
+        std::string lReadLoop = a.newLabel("ex_readloop");
+        std::string lReadSpace = a.newLabel("ex_readspace");
+        std::string lReadDone = a.newLabel("ex_readdone");
+        std::string lExitNz = a.newLabel("ex_exitnz");
+        a.bind("h_rt_exec");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x1C0);
+        a.mov(Mem::at(RBP, S_CMD), RDI);
+        a.mov(Mem::at(RBP, S_ARGS), RSI);
+        // command line (wide, quoted)
+        a.call("h_rt_win_build_cmdline");
+        a.test(RAX, RAX);
+        a.jcc(E, lFail127);
+        a.mov(Mem::at(RBP, S_CMDLINE), RAX);
+        // stdout pipe with inherit flag
+        a.xor_(R10, R10);
+        a.mov(Mem::at(RBP, S_SA), R10);
+        a.mov(Mem::at(RBP, S_SA + 8), R10);
+        a.mov(Mem::at(RBP, S_SA + 16), R10);
+        a.movImm(RAX, 24);
+        a.mov32(Mem::at(RBP, S_SA), RAX);  // nLength = sizeof(SECURITY_ATTRIBUTES)
+        a.movImm(RAX, 1);
+        a.mov32(Mem::at(RBP, S_SA + 16), RAX);  // bInheritHandle = TRUE
+        a.lea(RCX, Mem::at(RBP, S_HREAD));
+        a.lea(RDX, Mem::at(RBP, S_HWRITE));
+        a.lea(R8, Mem::at(RBP, S_SA));
+        a.xor_(R9, R9);
+        a.call("__imp_CreatePipe");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lPipeFail);
+        // do not let the child inherit the read end
+        a.mov(RCX, Mem::at(RBP, S_HREAD));
+        a.movImm(RDX, 1);
+        a.xor_(R8, R8);
+        a.call("__imp_SetHandleInformation");
+        // inheritable copies of parent stdin/stderr
+        a.mov32Imm(RCX, 0xFFFFFFF6u);
+        a.call("__imp_GetStdHandle");
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_dup_inherit");
+        a.mov(Mem::at(RBP, S_HIN), RAX);
+        a.mov32Imm(RCX, 0xFFFFFFF4u);
+        a.call("__imp_GetStdHandle");
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_dup_inherit");
+        a.mov(Mem::at(RBP, S_HERR), RAX);
+        // zero STARTUPINFOW (104 bytes) and PROCESS_INFORMATION (24 bytes)
+        a.movImm(R10, S_STARTUP);
+        a.xor_(R9, R9);
+        std::string lClear1 = a.newLabel("ex_clear1");
+        std::string lClear2 = a.newLabel("ex_clear2");
+        a.bind(lClear1);
+        a.mov(Mem::indexed(RBP, R10, 1, 0), R9);
+        a.addImm(R10, 8);
+        a.cmpImm(R10, S_STARTUP + 104);
+        a.jcc(L, lClear1);
+        a.mov(Mem::at(RBP, S_PI), R9);
+        a.mov(Mem::at(RBP, S_PI + 8), R9);
+        a.mov(Mem::at(RBP, S_PI + 16), R9);
+        a.movImm(RAX, 104);
+        a.mov32(Mem::at(RBP, S_STARTUP), RAX);  // cb
+        a.movImm(RAX, 0x100);
+        a.mov32(Mem::at(RBP, S_STARTUP + 60), RAX);  // STARTF_USESTDHANDLES
+        a.mov(RAX, Mem::at(RBP, S_HIN));
+        a.mov(Mem::at(RBP, S_STARTUP + 80), RAX);
+        a.mov(RAX, Mem::at(RBP, S_HWRITE));
+        a.mov(Mem::at(RBP, S_STARTUP + 88), RAX);
+        a.mov(RAX, Mem::at(RBP, S_HERR));
+        a.mov(Mem::at(RBP, S_STARTUP + 96), RAX);
+        // CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL,
+        //                &si, &pi)
+        a.xor_(RCX, RCX);
+        a.mov(RDX, Mem::at(RBP, S_CMDLINE));
+        a.xor_(R8, R8);
+        a.xor_(R9, R9);
+        a.movImm(RAX, 1);
+        a.mov(Mem::at(RSP, 0x20), RAX);  // bInheritHandles
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x28), RAX);  // dwCreationFlags
+        a.mov(Mem::at(RSP, 0x30), RAX);  // lpEnvironment
+        a.mov(Mem::at(RSP, 0x38), RAX);  // lpCurrentDirectory
+        a.lea(RAX, Mem::at(RBP, S_STARTUP));
+        a.mov(Mem::at(RSP, 0x40), RAX);
+        a.lea(RAX, Mem::at(RBP, S_PI));
+        a.mov(Mem::at(RSP, 0x48), RAX);
+        a.call("__imp_CreateProcessW");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lCreateFail);
+        // close child write end, duplicated std handles and the thread handle
+        a.mov(RCX, Mem::at(RBP, S_HWRITE));
+        a.call("__imp_CloseHandle");
+        a.mov(RCX, Mem::at(RBP, S_HIN));
+        a.test(RCX, RCX);
+        a.jcc(E, lNoIn);
+        a.call("__imp_CloseHandle");
+        a.bind(lNoIn);
+        a.mov(RCX, Mem::at(RBP, S_HERR));
+        a.test(RCX, RCX);
+        a.jcc(E, lNoErr);
+        a.call("__imp_CloseHandle");
+        a.bind(lNoErr);
+        a.mov(RCX, Mem::at(RBP, S_PI + 8));
+        a.call("__imp_CloseHandle");
+        // read stdout until the child closes its write end
+        a.movImm(RDI, 4096);
+        a.call("h_rt_alloc");
+        a.mov(Mem::at(RBP, S_OUTBUF), RAX);
+        a.movImm(R8, 4096);
+        a.mov(Mem::at(RBP, S_OUTCAP), R8);
+        a.xor_(R8, R8);
+        a.mov(Mem::at(RBP, S_OUTLEN), R8);
+        a.bind(lReadLoop);
+        a.mov(R8, Mem::at(RBP, S_OUTLEN));
+        a.mov(R9, Mem::at(RBP, S_OUTCAP));
+        a.cmp(R8, R9);
+        a.jcc(B, lReadSpace);
+        a.mov(R9, Mem::at(RBP, S_OUTCAP));
+        a.shlImm(R9, 1);
+        a.mov(Mem::at(RBP, S_OUTCAP), R9);
+        a.mov(RDI, Mem::at(RBP, S_OUTBUF));
+        a.mov(RSI, R9);
+        a.call("h_rt_realloc");
+        a.mov(Mem::at(RBP, S_OUTBUF), RAX);
+        a.bind(lReadSpace);
+        a.mov(RCX, Mem::at(RBP, S_HREAD));
+        a.mov(RDX, Mem::at(RBP, S_OUTBUF));
+        a.mov(R8, Mem::at(RBP, S_OUTLEN));
+        a.add(RDX, R8);
+        a.mov(R8, Mem::at(RBP, S_OUTCAP));
+        a.mov(R9, Mem::at(RBP, S_OUTLEN));
+        a.sub(R8, R9);
+        a.lea(R9, Mem::at(RBP, S_READ));
+        a.xor_(RAX, RAX);
+        a.mov(Mem::at(RSP, 0x20), RAX);
+        a.call("__imp_ReadFile");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lReadDone);  // broken pipe / EOF
+        a.mov32(RAX, Mem::at(RBP, S_READ));
+        a.test(RAX, RAX);
+        a.jcc(E, lReadDone);
+        a.mov(R8, Mem::at(RBP, S_OUTLEN));
+        a.add(R8, RAX);
+        a.mov(Mem::at(RBP, S_OUTLEN), R8);
+        a.jmp(lReadLoop);
+        a.bind(lReadDone);
+        a.mov(RCX, Mem::at(RBP, S_HREAD));
+        a.call("__imp_CloseHandle");
+        // wait for the process and collect its exit code
+        a.mov(RCX, Mem::at(RBP, S_PI));
+        a.mov32Imm(RDX, 0xFFFFFFFFu);  // INFINITE
+        a.call("__imp_WaitForSingleObject");
+        a.xor_(R8, R8);
+        a.mov32(Mem::at(RBP, S_EXIT), R8);
+        a.mov(RCX, Mem::at(RBP, S_PI));
+        a.lea(RDX, Mem::at(RBP, S_EXIT));
+        a.call("__imp_GetExitCodeProcess");
+        a.mov(RCX, Mem::at(RBP, S_PI));
+        a.call("__imp_CloseHandle");
+        a.mov32(R8, Mem::at(RBP, S_EXIT));
+        a.test(R8, R8);
+        a.jcc(NE, lExitNz);
+        a.mov(RDI, Mem::at(RBP, S_OUTBUF));
+        a.mov(RSI, Mem::at(RBP, S_OUTLEN));
+        a.call("h_rt_str_from_buf");
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_io_make_block");
+        epilogue();
+        a.bind(lExitNz);
+        hstr(RDI, d.sExitPrefix);
+        a.mov(RSI, R8);
+        a.call("h_rt_io_err_num");
+        epilogue();
+        a.bind(lCreateFail);
+        a.mov(RCX, Mem::at(RBP, S_HREAD));
+        a.call("__imp_CloseHandle");
+        a.mov(RCX, Mem::at(RBP, S_HWRITE));
+        a.call("__imp_CloseHandle");
+        a.mov(RCX, Mem::at(RBP, S_HIN));
+        a.test(RCX, RCX);
+        a.jcc(E, lCFNoIn);
+        a.call("__imp_CloseHandle");
+        a.bind(lCFNoIn);
+        a.mov(RCX, Mem::at(RBP, S_HERR));
+        a.test(RCX, RCX);
+        a.jcc(E, lCFNoErr);
+        a.call("__imp_CloseHandle");
+        a.bind(lCFNoErr);
+        a.bind(lFail127);
+        hstr(RDI, d.sExitPrefix);
+        a.movImm(RSI, 127);
+        a.call("h_rt_io_err_num");
+        epilogue();
+        a.bind(lPipeFail);
+        hstr(RDI, d.sPipeFailed);
+        a.call("h_rt_io_make_err1");
+        epilogue();
+    }}
+
+// Emit the Windows W1 runtime: add the shared error-text data and globals,
+// then the UTF-16, argument, file/env, time and exec helper emitters.
+void emitX64WinIoRuntime(Asm& a) {
+    using namespace x64;
+    X64WinIoData d;
+    d.sReadOpen = a.addString("cannot open file: ");
+    d.sReadFail = a.addString("failed to read file: ");
+    d.sWriteOpen = a.addString("cannot open file for writing: ");
+    d.sWriteFail = a.addString("failed to write file: ");
+    d.sExitPrefix = a.addString("command failed with exit code ");
+    d.sPipeFailed = a.addString("pipe: failed");
+    a.addGlobal("h_win_args_ready", 0);
+    a.addGlobal("h_win_qpf", 0);
+    a.addGlobal("h_win_clock_start_ns", 0);
+    emitX64WinUtf16Helpers(a);
+    emitX64WinArgsRuntime(a);
+    emitX64WinFileEnvRuntime(a, d);
+    emitX64WinTimeRuntime(a);
+    emitX64WinExecRuntime(a, d);
+}
+
+// ---------------------------------------------------------------------------
 // IO / time / process runtime (x86-64 machine code).
 //
 // Mirrors src/native_rt_io.cpp and src/native_rt_io.hpp (Linux syscalls only,
@@ -1903,46 +3442,13 @@ void emitX64WinAlloc(Asm& a, X64RuntimeData& data) {
 //   _to_cstr/_get_envp/_env_value_cstr/_build_candidates/_errno_str/
 //   _clock_ms/_clock_ns.
 // ---------------------------------------------------------------------------
-void emitX64IoRuntime(Asm& a) {
+void emitX64IoRuntime(Asm& a, X64Target target) {
     using namespace x64;
     auto St = [&](int off, int reg) { a.mov(Mem::at(RBP, off), reg); };
     auto epilogue = [&]() {
         a.mov(RSP, RBP);
         a.pop(RBP);
         a.ret();
-    };
-
-    // Static data: H strings (len header + bytes + NUL) and globals.
-    const std::string sPath = a.addString("PATH");
-    const std::string sDefaultPath = a.addString("/bin:/usr/bin");
-    const std::string sReadOpen = a.addString("cannot open file: ");
-    const std::string sReadFail = a.addString("failed to read file: ");
-    const std::string sWriteOpen = a.addString("cannot open file for writing: ");
-    const std::string sWriteFail = a.addString("failed to write file: ");
-    const std::string sPipeErr = a.addString("pipe: ");
-    const std::string sForkErr = a.addString("fork: ");
-    const std::string sShell = a.addString("/bin/sh");
-    const std::string sUnknownErr = a.addString("Unknown error ");
-    const std::string sExitPrefix = a.addString("command failed with exit code ");
-    const std::string sSigPrefix = a.addString("command failed with signal ");
-    const std::string sCmdFailed = a.addString("command failed");
-    const std::string sErrPerm = a.addString("Operation not permitted");
-    const std::string sErrNoent = a.addString("No such file or directory");
-    const std::string sErrBadf = a.addString("Bad file descriptor");
-    const std::string sErrAgain = a.addString("Resource temporarily unavailable");
-    const std::string sErrNomem = a.addString("Cannot allocate memory");
-    const std::string sErrAcces = a.addString("Permission denied");
-    const std::string sErrInval = a.addString("Invalid argument");
-    const std::string sErrNfile = a.addString("Too many open files in system");
-    const std::string sErrMfile = a.addString("Too many open files");
-    const std::string sErrNosys = a.addString("Function not implemented");
-    a.addGlobal("h_io_envp", 0);
-    a.addGlobal("h_io_empty_envp", 0);
-    a.addGlobal("h_io_clock_start_ns", 0);
-
-    auto hstr = [&](int reg, const std::string& header) {
-        a.movAbs(reg, header);
-        a.addImm(reg, 8);
     };
 
     // ------------------------------------------------------------------
@@ -2100,6 +3606,44 @@ void emitX64IoRuntime(Asm& a) {
         a.mov(RAX, Mem::at(RBP, S_DST));
         epilogue();
     }
+
+    if (target == X64Target::Windows) {
+        emitX64WinIoRuntime(a);
+        return;
+    }
+
+    // Static data: H strings (len header + bytes + NUL) and globals.
+    const std::string sPath = a.addString("PATH");
+    const std::string sDefaultPath = a.addString("/bin:/usr/bin");
+    const std::string sReadOpen = a.addString("cannot open file: ");
+    const std::string sReadFail = a.addString("failed to read file: ");
+    const std::string sWriteOpen = a.addString("cannot open file for writing: ");
+    const std::string sWriteFail = a.addString("failed to write file: ");
+    const std::string sPipeErr = a.addString("pipe: ");
+    const std::string sForkErr = a.addString("fork: ");
+    const std::string sShell = a.addString("/bin/sh");
+    const std::string sUnknownErr = a.addString("Unknown error ");
+    const std::string sExitPrefix = a.addString("command failed with exit code ");
+    const std::string sSigPrefix = a.addString("command failed with signal ");
+    const std::string sCmdFailed = a.addString("command failed");
+    const std::string sErrPerm = a.addString("Operation not permitted");
+    const std::string sErrNoent = a.addString("No such file or directory");
+    const std::string sErrBadf = a.addString("Bad file descriptor");
+    const std::string sErrAgain = a.addString("Resource temporarily unavailable");
+    const std::string sErrNomem = a.addString("Cannot allocate memory");
+    const std::string sErrAcces = a.addString("Permission denied");
+    const std::string sErrInval = a.addString("Invalid argument");
+    const std::string sErrNfile = a.addString("Too many open files in system");
+    const std::string sErrMfile = a.addString("Too many open files");
+    const std::string sErrNosys = a.addString("Function not implemented");
+    a.addGlobal("h_io_envp", 0);
+    a.addGlobal("h_io_empty_envp", 0);
+    a.addGlobal("h_io_clock_start_ns", 0);
+
+    auto hstr = [&](int reg, const std::string& header) {
+        a.movAbs(reg, header);
+        a.addImm(reg, 8);
+    };
 
     // h_rt_io_get_envp() -> RAX = envp (lazy derivation from h_argc/h_argv)
     {
@@ -12723,6 +14267,9 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
         a.push(RBP);
         a.mov(RBP, RSP);
         a.subImm(RSP, 48);
+        // On Windows the process argv is captured lazily from GetCommandLineW
+        // through shell32 CommandLineToArgvW into h_argc/h_argv (UTF-8).
+        if (target == X64Target::Windows) a.call("h_rt_win_init_args");
         a.movSymbol(R8, "h_argc");
         a.mov(Mem::at(RBP, -8), R8);    // argc
         a.movSymbol(R9, "h_argv");
@@ -17291,8 +18838,11 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target) {
     // Map<K, V> runtime helpers (see emitX64MapRuntime above).
     emitX64MapRuntime(a, data);
 
-    // IO / time / process runtime helpers (see emitX64IoRuntime above).
-    emitX64IoRuntime(a);
+    // IO / time / process runtime helpers.  emitX64IoRuntime emits the
+    // portable helpers plus the machine-specific public functions: the
+    // kernel32/shell32 implementations (W1) on Windows, the syscall runtime
+    // on Linux.
+    emitX64IoRuntime(a, target);
 
     // JSON runtime helpers (see emitX64JsonRuntime above).
     emitX64JsonRuntime(a);
