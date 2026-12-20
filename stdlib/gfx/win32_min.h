@@ -58,6 +58,8 @@ int StretchDIBits(void *hdc, int x_dst, int y_dst, int w_dst, int h_dst, int x_s
 void *GetStockObject(int index);
 
 /* --- WINMM --------------------------------------------------------------- */
+unsigned int timeBeginPeriod(unsigned int uPeriod);
+unsigned int timeEndPeriod(unsigned int uPeriod);
 unsigned int waveOutGetNumDevs(void);
 unsigned int waveOutOpen(void *phwo, void *device, const void *fmt, void *callback, void *instance, unsigned int flags);
 unsigned int waveOutPrepareHeader(void *hwo, void *hdr, unsigned int cb);

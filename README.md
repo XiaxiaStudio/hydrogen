@@ -86,7 +86,7 @@ hydrogen version
     --link kernel32 --link user32 --link gdi32 --link winmm
 ```
 
-窗口操作：左键切换主题、SPACE 暂停/继续、R 重置、ESC 关闭；参数：`--headless [--frames N] [--out DIR] [--fps N]`。轨道带前后深度：上半圈（远侧）在 H 之后绘制、下半圈（近侧）在 H 之前绘制，电子/拖尾/卫星按轨道位置分层，电子绕到远侧时会被 H 遮挡。
+窗口操作：左键切换主题、SPACE 暂停/继续、R 重置、ESC 关闭；参数：`--headless [--frames N] [--out DIR] [--fps N] [--bench N]`。`--fps` 目标 1..240（默认 60，截止时间混合睡眠/自旋节流；Windows 下用 `timeBeginPeriod(1)` 取得 1 ms 定时精度）；`--bench N` 无窗口重复渲染并报告 µs/帧与 fps 渲染上限。轨道带前后深度：上半圈（远侧）在 H 之后绘制、下半圈（近侧）在 H 之前绘制，电子/拖尾/卫星按轨道位置分层，电子绕到远侧时会被 H 遮挡。
 
 ---
 

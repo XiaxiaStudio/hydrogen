@@ -66,6 +66,8 @@ extern "C" fn StretchDIBits(
 ) -> Int;
 
 // --- WINMM ------------------------------------------------------------------
+extern "C" fn timeBeginPeriod(period: Int) -> Int;
+extern "C" fn timeEndPeriod(period: Int) -> Int;
 extern "C" fn waveOutGetNumDevs() -> Int;
 extern "C" fn waveOutOpen(
     phwo: Int, device: Int, fmt: Int, callback: Int, instance: Int, flags: Int,

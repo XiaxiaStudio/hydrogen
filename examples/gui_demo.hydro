@@ -56,6 +56,7 @@ struct DemoArgs {
     frames: Int,
     fps: Int,
     out_dir: String,
+    bench: Int,
     help: Bool,
 }
 
@@ -65,6 +66,7 @@ fn demo_usage() -> Unit {
     println("  --frames N      stop after N frames (windowed mode: unlimited by default)")
     println("  --fps N         windowed frame rate, 1..240 (default 60)")
     println("  --out DIR       headless: write the final frame as DIR/gui-demo-<frame>.png")
+    println("  --bench N       render N frames headless (no window) and report us/frame + fps ceiling")
     println("  --help          show this help")
     println("Windowed controls: SPACE pause | R reset | mouse click theme | ESC close")
 }
@@ -81,6 +83,7 @@ fn demo_parse_args(argv: Array<String>) -> Result<DemoArgs, String> {
     var frames = 0
     var fps = 60
     var out_dir = ""
+    var bench = 0
     var help = false
     var i = 1
     while i < argv.len() {
@@ -91,7 +94,7 @@ fn demo_parse_args(argv: Array<String>) -> Result<DemoArgs, String> {
         } else if arg == "--help" || arg == "-h" {
             help = true
             i += 1
-        } else if arg == "--frames" || arg == "--fps" || arg == "--out" {
+        } else if arg == "--frames" || arg == "--fps" || arg == "--out" || arg == "--bench" {
             if i + 1 >= argv.len() {
                 return Result::Err("option " + arg + " needs a value")
             }
@@ -110,13 +113,19 @@ fn demo_parse_args(argv: Array<String>) -> Result<DemoArgs, String> {
                 fps = n
             } else if arg == "--out" {
                 out_dir = val
+            } else if arg == "--bench" {
+                let n = demo_arg_int(val, "--bench")?
+                if n < 1 || n > 1000000 {
+                    return Result::Err("--bench must be between 1 and 1000000")
+                }
+                bench = n
             }
             i += 2
         } else {
             return Result::Err("unknown argument '" + arg + "' (try --help)")
         }
     }
-    Result::Ok(DemoArgs { headless: headless, frames: frames, fps: fps, out_dir: out_dir, help: help })
+    Result::Ok(DemoArgs { headless: headless, frames: frames, fps: fps, out_dir: out_dir, bench: bench, help: help })
 }
 
 // Point on a tilted ellipse: polar angle theta on (rx, ry), then rotated by tilt.
@@ -345,6 +354,33 @@ fn demo_scene(st: DemoState, input: InputState, elapsed_ms: Int, fps_now: Int) -
     cmds
 }
 
+// Pure CPU benchmark: build the scene and software-render it N times with no
+// window or presentation, to measure the achievable FPS ceiling of this demo.
+fn demo_bench(opt: DemoArgs) -> Int {
+    let noimg: Array<Image> = []
+    let st = DemoState { frame: 90, shown: 90, paused: false, theme: 0 }
+    var input = gfx_input_state_new()
+    input.mouse_x = 372
+    input.mouse_y = 180
+    let n = opt.bench
+    let warm = gfx_render(W, H, BG, demo_scene(st, input, 1000, 60), noimg)
+    var acc = warm.pixels[0]
+    let t0 = monotonic_ms()
+    var i = 0
+    while i < n {
+        let c = gfx_render(W, H, BG, demo_scene(st, input, 1000, 60), noimg)
+        acc = acc + c.pixels[0]
+        i += 1
+    }
+    let elapsed = monotonic_ms() - t0
+    var denom = elapsed
+    if denom < 1 {
+        denom = 1
+    }
+    println("bench frames={} total_ms={} us_per_frame={} max_fps={} checksum={}", n, elapsed, elapsed * 1000 / n, n * 1000 / denom, acc)
+    0
+}
+
 fn demo_headless(opt: DemoArgs) -> Int {
     var st = DemoState { frame: 0, shown: 0, paused: false, theme: 0 }
     var input = gfx_input_state_new()
@@ -388,8 +424,13 @@ fn demo_windowed(opt: DemoArgs) -> Int {
             if fps < 1 {
                 fps = 60
             }
-            let frame_ms = 1000 / fps
+            // Request a 1 ms timer on Windows so the paced sleep is accurate
+            // (on Linux the platform-gated stub returns 0; sleep_ms already
+            // uses nanosleep there).
+            let timer_begin = timeBeginPeriod(1)
+            let period = 1000.0 / fps.to_float()
             let start = monotonic_ms()
+            var next_due = start.to_float() + period
             var last = start
             var fps_now = fps
             var running = true
@@ -427,10 +468,32 @@ fn demo_windowed(opt: DemoArgs) -> Int {
                         running = false
                     }
                 }
-                sleep_ms(frame_ms)
+                if running {
+                    // Deadline pacing: sleep the bulk of the wait, spin the last
+                    // millisecond.  If a frame overran the budget, resync instead
+                    // of accumulating lag.
+                    let now2 = monotonic_ms().to_float()
+                    if next_due > now2 {
+                        let wait = (next_due - now2).to_int()
+                        if wait > 1 {
+                            sleep_ms(wait - 1)
+                        }
+                        while monotonic_ms().to_float() < next_due {
+                        }
+                    } else {
+                        next_due = now2
+                    }
+                    next_due = next_due + period
+                }
             }
+            let elapsed_total = monotonic_ms() - start
             gfx_window_close(win)
-            println("gui_demo: closed after {} frames", st.shown)
+            let timer_end = timeEndPeriod(1)
+            var ed = elapsed_total
+            if ed < 1 {
+                ed = 1
+            }
+            println("gui_demo: closed after {} frames in {} ms ({} fps avg)", st.shown, elapsed_total, st.shown * 1000 / ed)
             0
         }
         Result::Err(e) => {
@@ -447,6 +510,9 @@ fn main() -> Int {
             if opt.help {
                 demo_usage()
                 return 0
+            }
+            if opt.bench > 0 {
+                return demo_bench(opt)
             }
             if opt.headless {
                 return demo_headless(opt)

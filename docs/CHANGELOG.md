@@ -21,7 +21,7 @@
 
 ### Examples
 
-- `examples/gui_demo.hydro`：纯 H 的 2D 图形界面示例（gfx 库；Win32/GDI32 或 X11 窗口；动画氢原子 + 实时遥测面板；`--headless [--frames N] [--out DIR]` 无头渲染并输出 PNG）。轨道分前后两半（远侧在 H 之后、近侧在 H 之前绘制），电子/拖尾/卫星按轨道位置分层（电子绕到远侧会被 H 遮挡）。已交叉构建 x86-64 Windows PE32+（415,744 字节）并在真实 Windows 11 上验证：无头 hash 与 Linux/ARM64 一致（`25eaee146f0de344`），窗口循环（`--frames 5`）正常退出 0；另提供 WINDOWS_GUI 子系统版本（无控制台窗口）。
+- `examples/gui_demo.hydro`：纯 H 的 2D 图形界面示例（gfx 库；Win32/GDI32 或 X11 窗口；动画氢原子 + 实时遥测面板；`--headless [--frames N] [--out DIR]` 无头渲染并输出 PNG）。轨道分前后两半（远侧在 H 之后、近侧在 H 之前绘制），电子/拖尾/卫星按轨道位置分层（电子绕到远侧会被 H 遮挡）；新增 `--bench N`（纯渲染吞吐）与窗口退出统计，帧节流改为截止时间混合睡眠/自旋（Windows `timeBeginPeriod(1)`，`win32_min.h`/`win32_ffi.windows.hydro` 声明 `timeBeginPeriod`/`timeEndPeriod`）；Windows 11 实测目标 60/90/120/240 平均约 60/89/110/114 fps（无窗口纯渲染约 8.6 ms/帧、上限约 115 fps）。已交叉构建 x86-64 Windows PE32+（419,840 字节）并在真实 Windows 11 上验证：无头 hash 与 Linux/ARM64 一致（`25eaee146f0de344`），窗口循环（`--frames 5`）正常退出 0；另提供 WINDOWS_GUI 子系统版本（无控制台窗口）。
 
 ## 1.0.0 — 2026-12-20（正式发布）
 
