@@ -1293,6 +1293,8 @@ snake.exe --interactive
 snake.exe --headless --frames 90 --audio --audio-device null
 ```
 
+A compact pure-H GUI example (animated hydrogen atom + live telemetry panel; `--headless`/`--out` PNG capture, `SPACE` pause, `R` reset, click theme, `ESC` close) is `examples/gui_demo.hydro`; see README §1 for its build command.
+
 Do **not** pass `--link X11 --link asound` for a Windows build (they map to
 `X11.dll`/`asound.dll`).  The PE imports only the W0–W4 KERNEL32/SHELL32/WS2_32
 set (plus the four W4 dynamic-loader imports for every FFI build); user32 /

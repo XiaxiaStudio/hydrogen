@@ -1,0 +1,418 @@
+// Hydrogen GUI Demo -- a self-contained animated window written in pure H.
+//
+// It uses the portable gfx library (stdlib/gfx): the same source opens a
+// User32/GDI32 window on x86_64-windows and an X11 window on Linux, while
+// `--headless` renders deterministically without any window system.
+//
+// Build for Windows (from the repo root, on a Linux host):
+//   ./build/hydrogen build examples/gui_demo.hydro --target=x86_64-windows \
+//       -o HydrogenGuiDemo.exe --include stdlib/gfx/win32_min.h \
+//       --link kernel32 --link user32 --link gdi32 --link winmm
+//
+// Controls: SPACE pause/resume, R reset, mouse click switch theme, ESC close.
+// Options:  --headless [--frames N] [--out DIR] [--fps N] [--help]
+//
+// The window shows an animated hydrogen atom (H + electron orbit) and a live
+// telemetry panel (FPS, frame counter, uptime, mouse position, theme, state).
+
+import "../stdlib/gfx/gfx.hydro"
+import "../stdlib/gfx/backend.hydro"
+
+const W: Int = 720
+const H: Int = 480
+
+const BG: Int = 0xFF0B1220
+const PANEL_BG: Int = 0xFF0E1B2E
+const GRID: Int = 0xFF14263C
+const TEXT: Int = 0xFFF6FAFF
+const DIM: Int = 0xFF8FB6D9
+const CYAN: Int = 0xFF38BDF8
+const ORBIT_TRACK: Int = 0xFF1B3F5E
+const SHADOW: Int = 0xFF102A44
+const ELECTRON_HI: Int = 0xFFFFD1D4
+const RED: Int = 0xFFFF5A5F
+const AMBER: Int = 0xFFFFB454
+const VIOLET: Int = 0xFFA78BFA
+const VIOLET_TRACK: Int = 0xFF2E2454
+const RED_TRAIL: Int = 0xFF4A2630
+const AMBER_TRAIL: Int = 0xFF4A3A1A
+
+const KEY_R: Int = 82
+
+struct Pt {
+    x: Int,
+    y: Int,
+}
+
+struct DemoState {
+    frame: Int,
+    shown: Int,
+    paused: Bool,
+    theme: Int,
+}
+
+struct DemoArgs {
+    headless: Bool,
+    frames: Int,
+    fps: Int,
+    out_dir: String,
+    help: Bool,
+}
+
+fn demo_usage() -> Unit {
+    println("Hydrogen GUI demo -- pure H, portable gfx backend")
+    println("  --headless      deterministic render without a window (default 120 frames)")
+    println("  --frames N      stop after N frames (windowed mode: unlimited by default)")
+    println("  --fps N         windowed frame rate, 1..240 (default 60)")
+    println("  --out DIR       headless: write the final frame as DIR/gui-demo-<frame>.png")
+    println("  --help          show this help")
+    println("Windowed controls: SPACE pause | R reset | mouse click theme | ESC close")
+}
+
+fn demo_arg_int(v: String, what: String) -> Result<Int, String> {
+    match v.parse_int() {
+        Option::Some(n) => Result::Ok(n),
+        Option::None => Result::Err(what + " expects an integer, got '" + v + "'"),
+    }
+}
+
+fn demo_parse_args(argv: Array<String>) -> Result<DemoArgs, String> {
+    var headless = false
+    var frames = 0
+    var fps = 60
+    var out_dir = ""
+    var help = false
+    var i = 1
+    while i < argv.len() {
+        let arg = argv[i]
+        if arg == "--headless" {
+            headless = true
+            i += 1
+        } else if arg == "--help" || arg == "-h" {
+            help = true
+            i += 1
+        } else if arg == "--frames" || arg == "--fps" || arg == "--out" {
+            if i + 1 >= argv.len() {
+                return Result::Err("option " + arg + " needs a value")
+            }
+            let val = argv[i + 1]
+            if arg == "--frames" {
+                let n = demo_arg_int(val, "--frames")?
+                if n < 1 || n > 1000000 {
+                    return Result::Err("--frames must be between 1 and 1000000")
+                }
+                frames = n
+            } else if arg == "--fps" {
+                let n = demo_arg_int(val, "--fps")?
+                if n < 1 || n > 240 {
+                    return Result::Err("--fps must be between 1 and 240")
+                }
+                fps = n
+            } else if arg == "--out" {
+                out_dir = val
+            }
+            i += 2
+        } else {
+            return Result::Err("unknown argument '" + arg + "' (try --help)")
+        }
+    }
+    Result::Ok(DemoArgs { headless: headless, frames: frames, fps: fps, out_dir: out_dir, help: help })
+}
+
+// Point on a tilted ellipse: polar angle theta on (rx, ry), then rotated by tilt.
+fn demo_orbit_xy(cx: Int, cy: Int, rx: Int, ry: Int, tilt: Float, theta: Float) -> Pt {
+    let ex = rx.to_float() * theta.cos()
+    let ey = ry.to_float() * theta.sin()
+    let ct = tilt.cos()
+    let st = tilt.sin()
+    Pt {
+        x: cx + (ex * ct - ey * st).round().to_int(),
+        y: cy + (ex * st + ey * ct).round().to_int(),
+    }
+}
+
+fn demo_add_ellipse(
+    cmds: Array<GfxCmd>, cx: Int, cy: Int, rx: Int, ry: Int, tilt: Float, color: Int,
+    segments: Int,
+) -> Array<GfxCmd> {
+    var out = cmds
+    var prev = demo_orbit_xy(cx, cy, rx, ry, tilt, 0.0)
+    var i = 1
+    while i <= segments {
+        let t = (i.to_float() / segments.to_float()) * 2.0 * PI
+        let p = demo_orbit_xy(cx, cy, rx, ry, tilt, t)
+        out.push(gfx_draw_line(prev.x, prev.y, p.x, p.y, color))
+        prev = p
+        i += 1
+    }
+    out
+}
+
+fn demo_add_disc(cmds: Array<GfxCmd>, x: Int, y: Int, r: Int, color: Int) -> Array<GfxCmd> {
+    var out = cmds
+    var dy = -r
+    while dy <= r {
+        var dx = r
+        while dx * dx + dy * dy > r * r {
+            dx -= 1
+        }
+        out.push(gfx_draw_line(x - dx, y + dy, x + dx, y + dy, color))
+        dy += 1
+    }
+    out
+}
+
+fn demo_orbit_color(theme: Int) -> Int {
+    if theme == 1 { VIOLET } else { CYAN }
+}
+
+fn demo_track_color(theme: Int) -> Int {
+    if theme == 1 { VIOLET_TRACK } else { ORBIT_TRACK }
+}
+
+fn demo_electron_color(theme: Int) -> Int {
+    if theme == 1 { AMBER } else { RED }
+}
+
+fn demo_trail_color(theme: Int) -> Int {
+    if theme == 1 { AMBER_TRAIL } else { RED_TRAIL }
+}
+
+fn demo_theme_name(theme: Int) -> String {
+    if theme == 1 { "VIOLET" } else { "CYAN" }
+}
+
+fn demo_state_name(paused: Bool) -> String {
+    if paused { "PAUSED" } else { "RUNNING" }
+}
+
+fn demo_info_line(
+    cmds: Array<GfxCmd>, y: Int, label: String, value: String, value_color: Int,
+) -> Array<GfxCmd> {
+    var out = cmds
+    out.push(gfx_text(434, y, label, DIM, 2))
+    out.push(gfx_text(524, y, value, value_color, 2))
+    out
+}
+
+// Build the whole frame as a list of primitive draw commands.
+fn demo_scene(st: DemoState, input: InputState, elapsed_ms: Int, fps_now: Int) -> Array<GfxCmd> {
+    let orbit_col = demo_orbit_color(st.theme)
+    let track_col = demo_track_color(st.theme)
+    let elec_col = demo_electron_color(st.theme)
+    let trail_col = demo_trail_color(st.theme)
+
+    var cmds: Array<GfxCmd> = []
+    cmds.push(gfx_clear(BG))
+
+    // Subtle background grid.
+    var gx = 40
+    while gx < W {
+        cmds.push(gfx_draw_line(gx, 0, gx, H, GRID))
+        gx += 40
+    }
+    var gy = 40
+    while gy < H {
+        cmds.push(gfx_draw_line(0, gy, W, gy, GRID))
+        gy += 40
+    }
+
+    // Header.
+    cmds.push(gfx_text(28, 18, "HYDROGEN (H)", TEXT, 3))
+    cmds.push(gfx_text(30, 50, "NATIVE GUI DEMO / PURE H / WIN32 + GDI32 / NO RUNTIME DEPS", DIM, 1))
+    cmds.push(gfx_text(W - 28 - gfx_text_width("v1.1.0", 1), 22, "v1.1.0", orbit_col, 1))
+    cmds.push(gfx_draw_line(28, 68, W - 28, 68, GRID))
+
+    // Animated hydrogen atom on the left.
+    let cx = 205
+    let cy = 258
+    let tilt = -0.35
+    cmds = demo_add_ellipse(cmds, cx, cy, 182, 64, tilt, track_col, 64)
+    cmds = demo_add_ellipse(cmds, cx, cy, 150, 52, tilt, orbit_col, 72)
+
+    // Big "H" letter (shadow + white bars).
+    cmds.push(gfx_fill_rect(cx - 66, cy - 81, 30, 170, SHADOW))
+    cmds.push(gfx_fill_rect(cx + 44, cy - 81, 30, 170, SHADOW))
+    cmds.push(gfx_fill_rect(cx - 66, cy - 10, 140, 28, SHADOW))
+    cmds.push(gfx_fill_rect(cx - 70, cy - 85, 30, 170, TEXT))
+    cmds.push(gfx_fill_rect(cx + 40, cy - 85, 30, 170, TEXT))
+    cmds.push(gfx_fill_rect(cx - 70, cy - 14, 140, 28, TEXT))
+
+    // Satellite dots slowly moving on the outer track.
+    var si = 0
+    while si < 3 {
+        let ang = st.frame.to_float() * 0.018 + si.to_float() * 2.0944
+        let sp = demo_orbit_xy(cx, cy, 182, 64, tilt, ang)
+        cmds = demo_add_disc(cmds, sp.x, sp.y, 4, orbit_col)
+        si += 1
+    }
+
+    // Electron with a short fading trail on the main orbit.
+    let ang = st.frame.to_float() * 0.055
+    var ti = 3
+    while ti >= 1 {
+        let ta = ang - ti.to_float() * 0.16
+        let tp = demo_orbit_xy(cx, cy, 150, 52, tilt, ta)
+        cmds = demo_add_disc(cmds, tp.x, tp.y, 3 + ti, trail_col)
+        ti -= 1
+    }
+    let ep = demo_orbit_xy(cx, cy, 150, 52, tilt, ang)
+    cmds = demo_add_disc(cmds, ep.x, ep.y, 11, elec_col)
+    cmds = demo_add_disc(cmds, ep.x - 3, ep.y - 3, 4, ELECTRON_HI)
+
+    // Telemetry panel.
+    cmds.push(gfx_fill_rect(420, 92, 272, 290, PANEL_BG))
+    cmds.push(gfx_draw_rect(420, 92, 272, 290, GRID))
+    cmds.push(gfx_text(434, 104, "LIVE TELEMETRY", orbit_col, 2))
+    cmds.push(gfx_draw_line(434, 128, 678, 128, GRID))
+
+    let state_col = if st.paused { AMBER } else { TEXT }
+    cmds = demo_info_line(cmds, 142, "FPS", str(fps_now), orbit_col)
+    cmds = demo_info_line(cmds, 168, "FRAME", str(st.shown), TEXT)
+    cmds = demo_info_line(cmds, 194, "TIME", str(elapsed_ms / 1000) + " s", TEXT)
+    cmds = demo_info_line(cmds, 220, "MOUSE", str(input.mouse_x) + "," + str(input.mouse_y), TEXT)
+    cmds = demo_info_line(cmds, 246, "THEME", demo_theme_name(st.theme), orbit_col)
+    cmds = demo_info_line(cmds, 272, "STATE", demo_state_name(st.paused), state_col)
+
+    // Signal bars driven by a sine wave.
+    cmds.push(gfx_text(434, 298, "SIGNAL", DIM, 1))
+    cmds.push(gfx_draw_line(434, 368, 674, 368, GRID))
+    var bi = 0
+    while bi < 30 {
+        let wave = (bi.to_float() * 0.42 + st.frame.to_float() * 0.07).sin() * 0.5 + 0.5
+        let bh = 4 + (wave * 38.0).to_int()
+        cmds.push(gfx_fill_rect(434 + bi * 8, 366 - bh, 5, bh, orbit_col))
+        bi += 1
+    }
+
+    // Mouse crosshair inside the client area.
+    let mx = input.mouse_x
+    let my = input.mouse_y
+    if mx >= 0 && mx < W && my >= 0 && my < H {
+        cmds.push(gfx_draw_line(mx - 9, my, mx + 9, my, AMBER))
+        cmds.push(gfx_draw_line(mx, my - 9, mx, my + 9, AMBER))
+        cmds.push(gfx_fill_rect(mx - 1, my - 1, 3, 3, AMBER))
+    }
+
+    // Footer hints.
+    cmds.push(gfx_draw_line(28, 424, W - 28, 424, GRID))
+    cmds.push(gfx_text(28, 438, "SPACE pause  |  R reset  |  CLICK theme  |  ESC close", DIM, 1))
+    cmds.push(gfx_text(W - 28 - gfx_text_width("pure H 1.1.0", 1), 438, "pure H 1.1.0", DIM, 1))
+    cmds
+}
+
+fn demo_headless(opt: DemoArgs) -> Int {
+    var st = DemoState { frame: 0, shown: 0, paused: false, theme: 0 }
+    var input = gfx_input_state_new()
+    input.mouse_x = 372
+    input.mouse_y = 180
+    var limit = opt.frames
+    if limit <= 0 {
+        limit = 120
+    }
+    var f = 0
+    while f < limit {
+        st.frame = st.frame + 1
+        st.shown = st.shown + 1
+        f += 1
+    }
+    let noimg: Array<Image> = []
+    let canvas = gfx_render(W, H, BG, demo_scene(st, input, limit * 16, 60), noimg)
+    let h = canvas.hash()
+    if opt.out_dir.len() > 0 {
+        let path = gfx_capture_path(opt.out_dir, "gui-demo", limit)
+        match canvas.save_png(path) {
+            Result::Ok(_) => {
+                println("saved {}", path)
+            }
+            Result::Err(e) => {
+                println("gui_demo: {}", e)
+                return 1
+            }
+        }
+    }
+    println("headless frames={} size={}x{} theme={} hash={}", limit, W, H, st.theme, gfx_hex64(h))
+    0
+}
+
+fn demo_windowed(opt: DemoArgs) -> Int {
+    match gfx_window_open("Hydrogen (H) - GUI Demo", W, H) {
+        Result::Ok(win) => {
+            var st = DemoState { frame: 0, shown: 0, paused: false, theme: 0 }
+            var input = gfx_input_state_new()
+            var fps = opt.fps
+            if fps < 1 {
+                fps = 60
+            }
+            let frame_ms = 1000 / fps
+            let start = monotonic_ms()
+            var last = start
+            var fps_now = fps
+            var running = true
+            let noimg: Array<Image> = []
+            while running {
+                let evs = gfx_window_poll(win)
+                input = gfx_input_begin_frame(input)
+                input = gfx_input_apply(input, evs)
+                if input.quit || gfx_key_down(input, GFX_KEY_ESC) {
+                    running = false
+                } else {
+                    if gfx_key_pressed(input, GFX_KEY_SPACE) {
+                        st.paused = !st.paused
+                    }
+                    if gfx_key_pressed(input, KEY_R) {
+                        st.frame = 0
+                        st.shown = 0
+                        st.paused = false
+                    }
+                    if gfx_mouse_pressed(input, 1) {
+                        st.theme = 1 - st.theme
+                    }
+                    if !st.paused {
+                        st.frame = st.frame + 1
+                    }
+                    st.shown = st.shown + 1
+                    let now = monotonic_ms()
+                    let delta = now - last
+                    if delta > 0 {
+                        fps_now = 1000 / delta
+                    }
+                    last = now
+                    gfx_window_present(win, BG, demo_scene(st, input, now - start, fps_now), noimg)
+                    if opt.frames > 0 && st.shown >= opt.frames {
+                        running = false
+                    }
+                }
+                sleep_ms(frame_ms)
+            }
+            gfx_window_close(win)
+            println("gui_demo: closed after {} frames", st.shown)
+            0
+        }
+        Result::Err(e) => {
+            println("gui_demo: {}", e)
+            1
+        }
+    }
+}
+
+fn main() -> Int {
+    let argv = args()
+    match demo_parse_args(argv) {
+        Result::Ok(opt) => {
+            if opt.help {
+                demo_usage()
+                return 0
+            }
+            if opt.headless {
+                return demo_headless(opt)
+            }
+            demo_windowed(opt)
+        }
+        Result::Err(e) => {
+            println("gui_demo: {}", e)
+            demo_usage()
+            2
+        }
+    }
+}

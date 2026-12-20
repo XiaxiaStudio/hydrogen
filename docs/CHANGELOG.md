@@ -19,6 +19,10 @@
 
 - `x64_codegen` 的平台门控后缀长度检查与新后缀（`.windows.hydro`，14 字节）一致，避免短文件名触发 `basic_string::compare` 越界；`tests/native_diff.py` 的 Case 字段名同步为 `hydro`。
 
+### Examples
+
+- `examples/gui_demo.hydro`：纯 H 的 2D 图形界面示例（gfx 库；Win32/GDI32 或 X11 窗口；动画氢原子 + 实时遥测面板；`--headless [--frames N] [--out DIR]` 无头渲染并输出 PNG）。已交叉构建 x86-64 Windows PE32+（412,672 字节）并在真实 Windows 11 上验证：无头 hash 与 Linux/ARM64 一致（`7827492a48b9fb9b`），窗口循环（`--frames 5`）正常退出 0；另提供 WINDOWS_GUI 子系统版本（无控制台窗口）。
+
 ## 1.0.0 — 2026-12-20（正式发布）
 
 在 `0.4.0` 基础上补齐并增强原生后端：性能达到普通语言水平、补齐并发/网络/FFI/语言特性与工具链；**移除 C++ 后端**，原生成为默认且唯一后端；**2026-12-20 正式发布 1.0.0**（此前 0.1.0–0.5.0-dev 均为 0.x 预发布阶段）。

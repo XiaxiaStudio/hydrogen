@@ -70,6 +70,24 @@ hydrogen version
 - npm 安装会把 `hydrogen` shim 放在 npm 全局 bin（已在 PATH 中）；若同时存在 `~/.local/bin/hydrogen` 软链，npm 的 shim 优先。
 - 测试 PATH 可用性：`cd /tmp && hydrogen version && hydrogen run /path/to/examples/hello.hydro`；编译器构建/运行 H 程序不依赖 PATH 中的外部工具链。
 
+### 图形界面示例（纯 H，gfx）
+
+`examples/gui_demo.hydro` 是一个纯 H 编写的 2D 动画窗口示例（氢原子 + 实时遥测面板；支持暂停/重置/切换主题/鼠标跟随）：
+
+```bash
+# Linux 桌面（X11）：
+./build/hydrogen build examples/gui_demo.hydro --include stdlib/gfx/x11_min.h \
+    --include stdlib/gfx/alsa_min.h --link X11 --link asound -o gui_demo && ./gui_demo
+# 无头渲染第 90 帧并输出 PNG（不依赖窗口系统）：
+./gui_demo --headless --frames 90 --out /tmp
+# Windows x86-64 交叉构建（自包含 PE32+；复制到 Windows 运行）：
+./build/hydrogen build examples/gui_demo.hydro --target=x86_64-windows \
+    -o HydrogenGuiDemo.exe --include stdlib/gfx/win32_min.h \
+    --link kernel32 --link user32 --link gdi32 --link winmm
+```
+
+窗口操作：左键切换主题、SPACE 暂停/继续、R 重置、ESC 关闭；参数：`--headless [--frames N] [--out DIR] [--fps N]`。
+
 ---
 
 ## 2. 当前状态（1.1.0）
