@@ -83,7 +83,10 @@ class NativeCodegen {
 public:
     NativeCodegen(Program& program, SemaResult& sema, NativeFfiOptions ffi = {});
     ~NativeCodegen();
-    std::vector<uint8_t> generate(bool testMode = false);
+    // `debug` enables DWARF debug information (.symtab/.debug_info/.debug_line)
+    // for the static AArch64 ELF path; it never changes emitted instructions
+    // or layout. Test mode and the dynamic FFI ELF path emit no debug info.
+    std::vector<uint8_t> generate(bool testMode = false, bool debug = false);
 
 private:
     struct VarLoc {
@@ -125,6 +128,14 @@ private:
     // by emitExternCall for reachable extern calls (in GOT/PLT slot order).
     NativeFfiOptions ffi_;
     bool ffiMode_ = false;
+    // True while generating a `-g` static-ELF build: enables source-line marks
+    // and function ranges recorded in `asm_` (metadata only, no code changes).
+    bool debugInfo_ = false;
+    void markLoc(const SourceLoc& loc);
+    // Record a completed function's symbol/range in the assembler's debug
+    // metadata (no-op unless debugInfo_ is set).
+    void recordDebugFunction(const std::string& name, const std::string& label, size_t start,
+                             const SourceLoc& loc);
     std::vector<std::string> ffiNeeded_;
     std::vector<std::string> ffiRunpaths_;
     std::vector<FfiImport> ffiImports_;

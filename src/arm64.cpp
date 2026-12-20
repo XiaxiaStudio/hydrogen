@@ -24,6 +24,38 @@ void put64(std::vector<uint8_t>& b, size_t off, uint64_t v) {
 void append64(std::vector<uint8_t>& b, uint64_t v) {
     for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
 }
+void append32(std::vector<uint8_t>& b, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+void append16(std::vector<uint8_t>& b, uint16_t v) {
+    for (int i = 0; i < 2; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+// DWARF LEB128 encoders (unsigned and signed).
+void appendUleb(std::vector<uint8_t>& b, uint64_t v) {
+    do {
+        uint8_t byte = static_cast<uint8_t>(v & 0x7F);
+        v >>= 7;
+        if (v) byte |= 0x80;
+        b.push_back(byte);
+    } while (v);
+}
+void appendSleb(std::vector<uint8_t>& b, int64_t v) {
+    bool more = true;
+    while (more) {
+        uint8_t byte = static_cast<uint8_t>(v & 0x7F);
+        v >>= 7;
+        if ((v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0)) {
+            more = false;
+        } else {
+            byte |= 0x80;
+        }
+        b.push_back(byte);
+    }
+}
+void appendStr(std::vector<uint8_t>& b, const std::string& s) {
+    b.insert(b.end(), s.begin(), s.end());
+    b.push_back(0);
+}
 
 // SysV ELF hash used by DT_HASH (only emitted for completeness; the main
 // executable exports no symbols in v1, so the dynamic linker never looks up a
@@ -493,6 +525,340 @@ void Asm::resolveFixups(uint64_t codeBase, uint64_t dataBase) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Debug information (DWARF v4) + symbol table for the static ELF path
+// ---------------------------------------------------------------------------
+
+uint32_t Asm::debugFileIndex(const std::string& file) {
+    for (size_t i = 0; i < debugFiles.size(); ++i) {
+        if (debugFiles[i] == file) return static_cast<uint32_t>(i);
+    }
+    debugFiles.push_back(file);
+    return static_cast<uint32_t>(debugFiles.size() - 1);
+}
+
+void Asm::markLine(const std::string& file, int line, int col) {
+    if (!debugInfo || file.empty() || line <= 0) return;
+    DebugLineMark m;
+    m.offset = static_cast<uint32_t>(here());
+    m.line = static_cast<uint32_t>(line);
+    m.col = col > 0 ? static_cast<uint32_t>(col) : 1;
+    m.file = debugFileIndex(file);
+    debugLines.push_back(m);
+}
+
+void Asm::recordDebugFunction(const std::string& name, const std::string& label, size_t start,
+                              size_t size, const std::string& file, int line, int col) {
+    if (!debugInfo) return;
+    DebugFunction f;
+    f.name = name;
+    f.label = label;
+    f.start = static_cast<uint32_t>(start);
+    f.size = static_cast<uint32_t>(size);
+    f.file = debugFileIndex(file.empty() ? debugMainFile : file);
+    f.line = line > 0 ? static_cast<uint32_t>(line) : 1;
+    f.col = col > 0 ? static_cast<uint32_t>(col) : 1;
+    debugFunctions.push_back(f);
+}
+
+void Asm::appendDebugSections(std::vector<uint8_t>& image, uint64_t codeBase, uint64_t codeFileOff,
+                              uint64_t codeBytes, uint64_t dataBase, uint64_t dataFileOff,
+                              uint64_t dataBytes) {
+    // DWARF v4 constants (DWARF4 spec, section 7.5).
+    constexpr uint32_t kTagCompileUnit = 0x11;
+    constexpr uint32_t kTagSubprogram = 0x2e;
+    constexpr uint32_t kAtName = 0x03;
+    constexpr uint32_t kAtStmtList = 0x10;
+    constexpr uint32_t kAtLowPc = 0x11;
+    constexpr uint32_t kAtHighPc = 0x12;
+    constexpr uint32_t kAtLanguage = 0x13;
+    constexpr uint32_t kAtCompDir = 0x1b;
+    constexpr uint32_t kAtProducer = 0x25;
+    constexpr uint32_t kAtDeclColumn = 0x39;
+    constexpr uint32_t kAtDeclFile = 0x3a;
+    constexpr uint32_t kAtDeclLine = 0x3b;
+    constexpr uint32_t kFormAddr = 0x01;
+    constexpr uint32_t kFormData2 = 0x05;
+    constexpr uint32_t kFormData8 = 0x07;
+    constexpr uint32_t kFormString = 0x08;
+    constexpr uint32_t kFormUdata = 0x0f;
+    constexpr uint32_t kFormSecOffset = 0x17;
+    constexpr uint16_t kLangC99 = 0x000c;
+
+    // File table: index 0 is the primary source file (DWARF file numbers are
+    // 1-based, so debugFiles[i] is file i+1). All entries carry absolute
+    // paths and directory index 0 (the CU's DW_AT_comp_dir).
+    std::vector<std::string> files = debugFiles;
+    if (files.empty() && !debugMainFile.empty()) files.push_back(debugMainFile);
+    const std::string cuName = debugMainFile.empty() ? (files.empty() ? "<unknown>" : files[0])
+                                                     : debugMainFile;
+    const std::string compDir = debugCompDir.empty() ? "." : debugCompDir;
+
+    // ---- .debug_line ------------------------------------------------------
+    // Line table rows: one per distinct code address (the first mark recorded
+    // at an address wins; repeated identical lines at later addresses are
+    // dropped because the previous row already covers that range).
+    struct Row {
+        uint64_t addr;
+        uint32_t file;
+        uint32_t line;
+        uint32_t col;
+    };
+    std::vector<Row> rows;
+    for (const DebugLineMark& m : debugLines) {
+        if (m.offset >= codeBytes) continue;
+        Row r{codeBase + m.offset, m.file, m.line, m.col};
+        if (!rows.empty() && rows.back().addr == r.addr) continue;
+        if (!rows.empty() && rows.back().file == r.file && rows.back().line == r.line &&
+            rows.back().col == r.col) {
+            continue;
+        }
+        rows.push_back(r);
+    }
+
+    std::vector<uint8_t> lineProg;
+    auto emitSetAddress = [&](uint64_t addr) {
+        lineProg.push_back(0);  // extended opcode escape
+        appendUleb(lineProg, 9);  // length: 1 opcode byte + 8 address bytes
+        lineProg.push_back(2);   // DW_LNE_set_address
+        append64(lineProg, addr);
+    };
+    uint64_t curAddr = 0;
+    uint32_t curFile = 1, curLine = 1, curCol = 0;
+    bool firstRow = true;
+    for (const Row& r : rows) {
+        if (firstRow) {
+            emitSetAddress(r.addr);
+            curAddr = r.addr;
+            firstRow = false;
+        } else if (r.addr != curAddr) {
+            lineProg.push_back(2);  // DW_LNS_advance_pc
+            appendUleb(lineProg, (r.addr - curAddr) / 4);
+            curAddr = r.addr;
+        }
+        if (r.file + 1 != curFile) {
+            lineProg.push_back(4);  // DW_LNS_set_file
+            appendUleb(lineProg, r.file + 1);
+            curFile = r.file + 1;
+        }
+        if (r.col != curCol) {
+            lineProg.push_back(5);  // DW_LNS_set_column
+            appendUleb(lineProg, r.col);
+            curCol = r.col;
+        }
+        if (r.line != curLine) {
+            lineProg.push_back(3);  // DW_LNS_advance_line
+            appendSleb(lineProg, static_cast<int64_t>(r.line) - static_cast<int64_t>(curLine));
+            curLine = r.line;
+        }
+        lineProg.push_back(1);  // DW_LNS_copy
+    }
+    if (firstRow) emitSetAddress(codeBase);
+    lineProg.push_back(0);  // DW_LNE_end_sequence
+    appendUleb(lineProg, 1);
+    lineProg.push_back(1);
+
+    std::vector<uint8_t> lineHeader;
+    lineHeader.push_back(4);   // minimum_instruction_length (all insns are 4 bytes)
+    lineHeader.push_back(1);   // maximum_operations_per_instruction
+    lineHeader.push_back(1);   // default_is_stmt
+    lineHeader.push_back(static_cast<uint8_t>(-5));  // line_base
+    lineHeader.push_back(14);  // line_range
+    lineHeader.push_back(13);  // opcode_base
+    static const uint8_t kStdOpcodeLengths[12] = {0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1};
+    for (uint8_t n : kStdOpcodeLengths) lineHeader.push_back(n);
+    lineHeader.push_back(0);  // no include_directories (dir 0 = comp_dir)
+    for (const std::string& f : files) {
+        appendStr(lineHeader, f);
+        appendUleb(lineHeader, 0);  // directory index: comp_dir
+        appendUleb(lineHeader, 0);  // mtime
+        appendUleb(lineHeader, 0);  // length
+    }
+    lineHeader.push_back(0);  // end of file_names
+
+    std::vector<uint8_t> debugLine;
+    append32(debugLine, 0);  // unit_length placeholder
+    append16(debugLine, 4);  // version
+    append32(debugLine, static_cast<uint32_t>(lineHeader.size()));  // header_length
+    debugLine.insert(debugLine.end(), lineHeader.begin(), lineHeader.end());
+    debugLine.insert(debugLine.end(), lineProg.begin(), lineProg.end());
+    put32(debugLine, 0, static_cast<uint32_t>(debugLine.size() - 4));
+
+    // ---- .debug_abbrev ----------------------------------------------------
+    std::vector<uint8_t> debugAbbrev;
+    // Abbrev 1: DW_TAG_compile_unit (children).
+    appendUleb(debugAbbrev, 1);
+    appendUleb(debugAbbrev, kTagCompileUnit);
+    debugAbbrev.push_back(1);
+    appendUleb(debugAbbrev, kAtProducer); appendUleb(debugAbbrev, kFormString);
+    appendUleb(debugAbbrev, kAtLanguage); appendUleb(debugAbbrev, kFormData2);
+    appendUleb(debugAbbrev, kAtName); appendUleb(debugAbbrev, kFormString);
+    appendUleb(debugAbbrev, kAtCompDir); appendUleb(debugAbbrev, kFormString);
+    appendUleb(debugAbbrev, kAtLowPc); appendUleb(debugAbbrev, kFormAddr);
+    appendUleb(debugAbbrev, kAtHighPc); appendUleb(debugAbbrev, kFormData8);
+    appendUleb(debugAbbrev, kAtStmtList); appendUleb(debugAbbrev, kFormSecOffset);
+    appendUleb(debugAbbrev, 0); appendUleb(debugAbbrev, 0);
+    // Abbrev 2: DW_TAG_subprogram (no children).
+    appendUleb(debugAbbrev, 2);
+    appendUleb(debugAbbrev, kTagSubprogram);
+    debugAbbrev.push_back(0);
+    appendUleb(debugAbbrev, kAtName); appendUleb(debugAbbrev, kFormString);
+    appendUleb(debugAbbrev, kAtLowPc); appendUleb(debugAbbrev, kFormAddr);
+    appendUleb(debugAbbrev, kAtHighPc); appendUleb(debugAbbrev, kFormData8);
+    appendUleb(debugAbbrev, kAtDeclFile); appendUleb(debugAbbrev, kFormUdata);
+    appendUleb(debugAbbrev, kAtDeclLine); appendUleb(debugAbbrev, kFormUdata);
+    appendUleb(debugAbbrev, kAtDeclColumn); appendUleb(debugAbbrev, kFormUdata);
+    appendUleb(debugAbbrev, 0); appendUleb(debugAbbrev, 0);
+    debugAbbrev.push_back(0);  // end of abbreviation table
+
+    // ---- .debug_info ------------------------------------------------------
+    std::vector<uint8_t> infoBody;
+    appendUleb(infoBody, 1);  // abbrev 1: compile unit
+    appendStr(infoBody, "Hydrogen (H) native backend");
+    append16(infoBody, kLangC99);
+    appendStr(infoBody, cuName);
+    appendStr(infoBody, compDir);
+    append64(infoBody, codeBase);
+    append64(infoBody, codeBytes);
+    append32(infoBody, 0);  // DW_AT_stmt_list -> start of .debug_line
+    for (const DebugFunction& f : debugFunctions) {
+        appendUleb(infoBody, 2);  // abbrev 2: subprogram
+        appendStr(infoBody, f.name);
+        append64(infoBody, codeBase + f.start);
+        append64(infoBody, f.size);
+        appendUleb(infoBody, f.file + 1);
+        appendUleb(infoBody, f.line);
+        appendUleb(infoBody, f.col);
+    }
+    appendUleb(infoBody, 0);  // end of compile-unit children
+
+    std::vector<uint8_t> debugInfo;
+    append32(debugInfo, 0);  // unit_length placeholder
+    append16(debugInfo, 4);  // version
+    append32(debugInfo, 0);  // debug_abbrev_offset
+    debugInfo.push_back(8);  // address_size
+    debugInfo.insert(debugInfo.end(), infoBody.begin(), infoBody.end());
+    put32(debugInfo, 0, static_cast<uint32_t>(debugInfo.size() - 4));
+
+    // ---- .symtab / .strtab ------------------------------------------------
+    std::vector<uint8_t> strtab(1, 0);
+    std::vector<uint8_t> symtab(24, 0);  // index 0: null symbol
+    for (const DebugFunction& f : debugFunctions) {
+        uint32_t nameOff = static_cast<uint32_t>(strtab.size());
+        appendStr(strtab, f.name);
+        size_t e = symtab.size();
+        symtab.resize(e + 24, 0);
+        put32(symtab, e + 0, nameOff);
+        symtab[e + 4] = 0x12;  // (STB_GLOBAL << 4) | STT_FUNC
+        symtab[e + 5] = 0;     // st_other
+        put16(symtab, e + 6, 1);  // st_shndx: .text
+        put64(symtab, e + 8, codeBase + f.start);  // st_value
+        put64(symtab, e + 16, f.size);             // st_size
+    }
+
+    // ---- sections + .shstrtab --------------------------------------------
+    // .text and .data are already in the image (inside the PT_LOAD segments):
+    // their section headers point at the existing bytes. Everything else is
+    // appended after the data segment, outside all loadable segments.
+    struct Sec {
+        std::string name;
+        uint32_t type = 0;
+        uint64_t flags = 0;
+        uint64_t addr = 0;
+        uint64_t align = 1;
+        uint64_t entsize = 0;
+        uint32_t link = 0;
+        uint32_t info = 0;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        bool inImage = false;
+        std::vector<uint8_t> data;
+    };
+    std::vector<Sec> secs;
+    secs.push_back(Sec{});  // 0: SHT_NULL
+    auto addSec = [&](const std::string& name, uint32_t type, uint64_t flags, uint64_t addr,
+                      uint64_t align, uint64_t entsize, uint32_t link, uint32_t info,
+                      std::vector<uint8_t> data) {
+        Sec s;
+        s.name = name;
+        s.type = type;
+        s.flags = flags;
+        s.addr = addr;
+        s.align = align;
+        s.entsize = entsize;
+        s.link = link;
+        s.info = info;
+        s.size = data.size();
+        s.data = std::move(data);
+        secs.push_back(std::move(s));
+    };
+    constexpr uint32_t kProgBits = 1;
+    constexpr uint32_t kSymTab = 2;
+    constexpr uint32_t kStrTab = 3;
+    constexpr uint64_t kWrite = 0x1, kAlloc = 0x2, kExec = 0x4;
+    addSec(".text", kProgBits, kAlloc | kExec, codeBase, 4, 0, 0, 0, {});
+    secs.back().offset = codeFileOff;
+    secs.back().size = codeBytes;
+    secs.back().inImage = true;
+    addSec(".data", kProgBits, kWrite | kAlloc, dataBase, 8, 0, 0, 0, {});
+    secs.back().offset = dataFileOff;
+    secs.back().size = dataBytes;
+    secs.back().inImage = true;
+    addSec(".symtab", kSymTab, 0, 0, 8, 24, 4 /* .strtab */, 1 /* first global */,
+           std::move(symtab));
+    addSec(".strtab", kStrTab, 0, 0, 1, 0, 0, 0, std::move(strtab));
+    addSec(".debug_info", kProgBits, 0, 0, 1, 0, 0, 0, std::move(debugInfo));
+    addSec(".debug_abbrev", kProgBits, 0, 0, 1, 0, 0, 0, std::move(debugAbbrev));
+    addSec(".debug_line", kProgBits, 0, 0, 1, 0, 0, 0, std::move(debugLine));
+
+    std::vector<uint8_t> shstrtab(1, 0);
+    std::vector<uint32_t> nameOffs(secs.size(), 0);
+    for (size_t i = 1; i < secs.size(); ++i) {
+        nameOffs[i] = static_cast<uint32_t>(shstrtab.size());
+        appendStr(shstrtab, secs[i].name);
+    }
+    uint32_t shstrtabNameOff = static_cast<uint32_t>(shstrtab.size());
+    appendStr(shstrtab, ".shstrtab");
+    addSec(".shstrtab", kStrTab, 0, 0, 1, 0, 0, 0, std::move(shstrtab));
+    nameOffs.push_back(shstrtabNameOff);
+    const size_t shstrndx = secs.size() - 1;
+
+    // Lay section contents out after the data segment, then the section
+    // header table. Nothing before dataFileOff + dataBytes changes.
+    uint64_t off = dataFileOff + dataBytes;
+    for (size_t i = 1; i < secs.size(); ++i) {
+        if (secs[i].inImage) continue;
+        off = alignUp(off, secs[i].align);
+        secs[i].offset = off;
+        off += secs[i].size;
+    }
+    const uint64_t shoff = alignUp(off, 8);
+    const size_t shnum = secs.size();
+    image.resize(static_cast<size_t>(shoff + shnum * 64), 0);
+    for (size_t i = 1; i < secs.size(); ++i) {
+        if (secs[i].inImage || secs[i].data.empty()) continue;
+        std::memcpy(image.data() + secs[i].offset, secs[i].data.data(), secs[i].data.size());
+    }
+    for (size_t i = 0; i < secs.size(); ++i) {
+        size_t e = static_cast<size_t>(shoff) + i * 64;
+        const Sec& s = secs[i];
+        put32(image, e + 0, nameOffs[i]);
+        put32(image, e + 4, s.type);
+        put64(image, e + 8, s.flags);
+        put64(image, e + 16, s.addr);
+        put64(image, e + 24, s.offset);
+        put64(image, e + 32, s.size);
+        put32(image, e + 40, s.link);
+        put32(image, e + 44, s.info);
+        put64(image, e + 48, s.align);
+        put64(image, e + 56, s.entsize);
+    }
+    put64(image, 40, shoff);  // e_shoff
+    put16(image, 58, 64);     // e_shentsize
+    put16(image, 60, static_cast<uint16_t>(shnum));  // e_shnum
+    put16(image, 62, static_cast<uint16_t>(shstrndx));  // e_shstrndx
+}
+
 Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase) {
     const uint64_t ehdrSize = 64;
     const uint64_t phdrSize = 56;
@@ -563,6 +929,10 @@ Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase) {
     out.entry = entry;
     out.codeBase = codeBase;
     out.dataBase = dataBase;
+    if (debugInfo) {
+        appendDebugSections(out.bytes, codeBase, codeFileOff, codeBytes, dataBase, dataFileOff,
+                            dataBytes);
+    }
     return out;
 }
 
