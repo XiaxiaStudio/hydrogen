@@ -667,6 +667,7 @@ hydrogen/
 
 - [语言规范](docs/SPEC.md)
 - [LSP 说明](docs/LSP.md)
+- [0.x → 1.0 迁移说明](docs/MIGRATION_0.x_to_1.0.md)
 - [编译器架构与实现](docs/COMPILER.md)
 - [路线图](docs/ROADMAP.md)
 - [版本记录](docs/CHANGELOG.md)
