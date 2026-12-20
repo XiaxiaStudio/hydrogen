@@ -1,6 +1,6 @@
-# hydrogen-lang
+# @xiaxia212/hydrogen
 
-[![npm version](https://img.shields.io/npm/v/hydrogen-lang.svg)](https://www.npmjs.com/package/hydrogen-lang)
+[![npm version](https://img.shields.io/npm/v/@xiaxia212/hydrogen.svg)](https://www.npmjs.com/package/@xiaxia212/hydrogen)
 [![GitHub](https://img.shields.io/badge/source-XiaxiaStudio%2Fhydrogen-181717?logo=github)](https://github.com/XiaxiaStudio/hydrogen)
 
 **Hydrogen (H)** 是一门轻量级、静态类型、AOT 编译的编程语言：编译器用 C++20 从零实现，自带唯一原生后端（ARM64 Linux + x86-64 Linux + x86-64 Windows 目标），直接发射机器码与 ELF64/PE32+，构建和运行 H 程序不需要 g++、汇编器、链接器或 libc/libm。
@@ -14,7 +14,7 @@
 ## 安装
 
 ```bash
-npm install -g hydrogen-lang
+npm install -g @xiaxia212/hydrogen
 hydrogen version      # Hydrogen (H) 1.1.0
 ```
 
