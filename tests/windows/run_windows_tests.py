@@ -6,12 +6,15 @@ Local checks (no Windows needed):
   * builds every tests/windows/*.hy fixture with
         build/hydrogen build <file.hy> --target=x86_64-windows -o <file>.exe
     and parses the produced PE32+ image independently (headers, sections,
-    import directory / ILT / IAT / hint-name entries, KERNEL32 functions,
-    8-byte `FF 25 rel32` stubs and their IAT targets, the h_entry instruction
-    sequence and its ExitProcess call, no relocations/ASLR bits, ...);
+    import directory / ILT / IAT / hint-name entries, KERNEL32 + SHELL32
+    functions, 8-byte `FF 25 rel32` stubs and their IAT targets, the h_entry
+    instruction sequence and its ExitProcess call, no relocations/ASLR
+    bits, ...);
   * CLI surface: --target aliases and default `<name>.exe` output, the
     `x86_64-linux` ELF target still produces an ELF, `run`/`test` diagnostics
-    for Windows targets, the clear args()/FFI rejections, unknown-target help;
+    for Windows targets, W1 builtins building for Windows (args/env/stdin/
+    files/time/clock/exec), W2/W3/FFI rejections staying clear, unknown-target
+    help;
   * compiles and runs tests/tools/x64_pe_test.cpp (buildPe64 unit test:
     fixups, stubs, DIR64 relocation path, RIP-relative movAbs, error paths).
 
@@ -19,7 +22,8 @@ With --host HOST (or $HYDROGEN_SSH_HOST) the fixtures are additionally built
 locally and executed on that Windows host through tests/tools/remote_run.py
 (stdout bytes / exit code / stderr golden comparison), including the 196608
 byte large.hy output (expected bytes generated here, compared via
-remote_run.py --expect-out-file).
+remote_run.py --expect-out-file).  W1 fixtures pass .args/.in files through
+remote_run.py (args: MS C runtime quoting; stdin: redirected file).
 
 Usage:
   python3 tests/windows/run_windows_tests.py
@@ -50,15 +54,26 @@ TARGET = "x86_64-windows"
 
 FIXTURES = [
     "hello", "panic", "assert", "exit_code", "eprintln", "utf8", "empty", "pure", "large",
-    "json",
+    "json", "args", "env", "stdin", "files", "time", "clock", "exec",
 ]
 GOLDEN_FIXTURES = [
     "hello", "panic", "assert", "exit_code", "eprintln", "utf8", "empty", "pure",
-    "json",
+    "json", "args", "env", "stdin", "files", "time", "clock", "exec",
 ]
 LARGE_BODY = b"0123456789abcdef" * 12288  # matches tests/windows/large.hy
 
-KERNEL32_IMPORTS = ["ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc"]
+KERNEL32_IMPORTS = [
+    "ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc",
+    "ReadFile", "CreateFileW", "CloseHandle", "GetFileAttributesW",
+    "GetCommandLineW", "LocalFree", "WideCharToMultiByte",
+    "MultiByteToWideChar", "GetEnvironmentVariableW",
+    "GetSystemTimeAsFileTime", "QueryPerformanceCounter",
+    "QueryPerformanceFrequency", "Sleep", "CreateProcessW",
+    "CreatePipe", "SetHandleInformation", "DuplicateHandle",
+    "GetCurrentProcess", "WaitForSingleObject", "GetExitCodeProcess",
+]
+SHELL32_IMPORTS = ["CommandLineToArgvW"]
+ALL_IMPORTS = KERNEL32_IMPORTS + SHELL32_IMPORTS
 
 
 class Results:
@@ -278,23 +293,24 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
               pe.dir(5) == (0, 0) and (pe.coff_chars & 0x0001) != 0
               and (pe.dll_chars & 0x0060) == 0 and (pe.dll_chars & 0x0100) != 0,
               f"reloc={pe.dir(5)} coff=0x{pe.coff_chars:x} dll={pe.dll_chars:x}")
-    # Import table: exactly KERNEL32 with the four W0 functions.
+    # Import table: exactly KERNEL32 (W0 + W1) and SHELL32 (CommandLineToArgvW).
     try:
         imports = pe.imports()
         imp_err = ""
     except Exception as e:  # noqa: BLE001
         imports = []
         imp_err = str(e)
-    funcs = [i["function"] for i in imports]
+    got_pairs = sorted((i["dll"], i["function"]) for i in imports)
+    want_pairs = sorted([("KERNEL32.dll", f) for f in KERNEL32_IMPORTS]
+                        + [("SHELL32.dll", f) for f in SHELL32_IMPORTS])
     res.check(p + "imports",
-              not imp_err and sorted(funcs) == sorted(KERNEL32_IMPORTS)
-              and all(i["dll"] == "KERNEL32.dll" for i in imports)
-              and pe.dir(1)[1] == 20 * (2),  # 1 DLL + terminator
+              not imp_err and got_pairs == want_pairs
+              and pe.dir(1)[1] == 20 * (3),  # 2 DLLs + terminator
               imp_err or f"imports={[(i['dll'], i['function']) for i in imports]} "
                          f"dir={pe.dir(1)}")
     iat_rva, iat_size = pe.dir(12)
     res.check(p + "iat-dir",
-              iat_rva != 0 and iat_size == 8 * (len(KERNEL32_IMPORTS) + 1)
+              iat_rva != 0 and iat_size == 8 * (len(ALL_IMPORTS) + 2)
               and iat_rva % 8 == 0
               and all(iat_rva <= i["iat_rva"] < iat_rva + iat_size for i in imports)
               and len({i["iat_rva"] for i in imports}) == len(imports),
@@ -305,19 +321,20 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
                   == i["hint_name_rva"]
                   for i in imports),
               "IAT slots should initially hold their hint/name RVAs")
-    # Import stubs: last 32 bytes of .text are 4 x 8-byte slots
-    # (FF 25 rel32 90 90) whose rel32 targets the IAT slots, one per function.
+    # Import stubs: the last 8*len(ALL_IMPORTS) bytes of .text are 8-byte
+    # slots (FF 25 rel32 90 90) whose rel32 targets the IAT slots, one per
+    # imported function.
     if text is None or not imports:
         res.check(p + "stubs", False, "missing .text or imports")
         return
-    stub_base = text["virtual_size"] - 8 * len(KERNEL32_IMPORTS)
+    stub_base = text["virtual_size"] - 8 * len(ALL_IMPORTS)
     stub_base_rva = text["rva"] + stub_base
     stub_ok = stub_base >= 0 and stub_base % 8 == 0
     stub_targets: dict[int, int] = {}
     if stub_ok:
         try:
             so = pe.offset(stub_base_rva)
-            for i in range(len(KERNEL32_IMPORTS)):
+            for i in range(len(ALL_IMPORTS)):
                 slot = pe.data[so + 8 * i:so + 8 * i + 8]
                 if slot[0:2] != b"\xff\x25" or slot[6:8] != b"\x90\x90":
                     stub_ok = False
@@ -444,23 +461,67 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
         res.check("cli/test-diagnostic",
                   p.returncode != 0 and "test mode not yet supported for the x86_64-windows target" in p.stderr,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
-        # W1 features must fail clearly on the Windows target (no silent
-        # wrong output and no binary written).
+        # W1 builtins (args/env/read_line/read_file/write_file/now_ms/
+        # monotonic_ms/sleep_ms/clock/exec) build into a PE image.
+        w1_hy = cli / "uses_w1.hy"
+        w1_hy.write_text(
+            'fn main() {\n'
+            '    let a = args()\n'
+            '    let e = env("HYDROGEN_TEST_ENV")\n'
+            '    let l = read_line()\n'
+            '    let r = read_file(".hydrogen/x.txt")\n'
+            '    let w = write_file(".hydrogen/x.txt", "x")\n'
+            '    let n = now_ms()\n'
+            '    let m = monotonic_ms()\n'
+            '    sleep_ms(0)\n'
+            '    let c = clock()\n'
+            '    let x = exec("cmd", ["/c", "exit 0"])\n'
+            '    println("w1_ok={}", a.len() > 0 && e.is_some() && l.is_none() && r.is_err() '
+            '&& w.is_ok() && n > 0 && m > 0 && c >= 0.0 && x.is_ok())\n'
+            '}\n', encoding="utf-8")
+        w1_exe = cli / "uses_w1.exe"
+        p = run([str(HYDROGEN), "build", str(w1_hy), f"--target={TARGET}", "-o", str(w1_exe)])
+        res.check("cli/w1-builtins-build",
+                  p.returncode == 0 and w1_exe.exists()
+                  and w1_exe.read_bytes()[:2] == b"MZ",
+                  f"rc={p.returncode} stderr={p.stderr.strip()}")
+        # args() still builds for x86_64-linux as well.
         args_hy = cli / "uses_args.hy"
         args_hy.write_text('fn main() {\n    let a = args()\n    println("{}", a.len())\n}\n',
                            encoding="utf-8")
-        args_exe = cli / "uses_args.exe"
-        p = run([str(HYDROGEN), "build", str(args_hy), f"--target={TARGET}", "-o", str(args_exe)])
-        res.check("cli/args-rejected",
-                  p.returncode != 0 and not args_exe.exists()
-                  and "args() is not supported by the x86_64-windows target yet" in p.stderr,
-                  f"rc={p.returncode} stderr={p.stderr.strip()}")
-        # ... while the same program still builds for x86_64-linux.
         linux_args = cli / "uses_args.bin"
         p = run([str(HYDROGEN), "build", str(args_hy), "--target=x86_64-linux", "-o", str(linux_args)])
         res.check("cli/args-still-builds-linux",
                   p.returncode == 0 and linux_args.exists()
                   and linux_args.read_bytes()[:4] == b"\x7fELF",
+                  f"rc={p.returncode} stderr={p.stderr.strip()}")
+        # W2/W3 work keeps its clear upfront diagnostics (no binary written).
+        spawn_hy = cli / "uses_spawn.hy"
+        spawn_hy.write_text('fn main() {\n    let h = spawn(|| { })\n    h.join()\n}\n',
+                            encoding="utf-8")
+        spawn_exe = cli / "uses_spawn.exe"
+        p = run([str(HYDROGEN), "build", str(spawn_hy), f"--target={TARGET}", "-o", str(spawn_exe)])
+        res.check("cli/spawn-rejected",
+                  p.returncode != 0 and not spawn_exe.exists()
+                  and "type 'JoinHandle' is not supported by the x86_64-windows target yet" in p.stderr,
+                  f"rc={p.returncode} stderr={p.stderr.strip()}")
+        chan_hy = cli / "uses_channel.hy"
+        chan_hy.write_text('fn main() {\n    let ch: Channel<Int> = channel()\n    println("{}", ch.len())\n}\n',
+                           encoding="utf-8")
+        chan_exe = cli / "uses_channel.exe"
+        p = run([str(HYDROGEN), "build", str(chan_hy), f"--target={TARGET}", "-o", str(chan_exe)])
+        res.check("cli/channel-rejected",
+                  p.returncode != 0 and not chan_exe.exists()
+                  and "Channel<Int>" in p.stderr
+                  and "not supported by the x86_64-windows target yet" in p.stderr,
+                  f"rc={p.returncode} stderr={p.stderr.strip()}")
+        tcp_hy = cli / "uses_tcp.hy"
+        tcp_hy.write_text('fn main() {\n    let r = tcp_listen(12345)\n}\n', encoding="utf-8")
+        tcp_exe = cli / "uses_tcp.exe"
+        p = run([str(HYDROGEN), "build", str(tcp_hy), f"--target={TARGET}", "-o", str(tcp_exe)])
+        res.check("cli/tcp-rejected",
+                  p.returncode != 0 and not tcp_exe.exists()
+                  and "builtin 'tcp_listen' is not supported by the x86_64-windows target yet (planned for W3)" in p.stderr,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         extern_hy = cli / "uses_extern.hy"
         extern_hy.write_text('extern "C" fn abs(x: Int) -> Int\n\nfn main() {\n    println("{}", 1)\n}\n',

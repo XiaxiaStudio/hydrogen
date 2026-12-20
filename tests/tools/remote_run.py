@@ -28,7 +28,10 @@ Suites:
 Golden files: NAME.out (stdout, compared byte for byte), NAME.exit (default
 0), NAME.err (required stderr substring; when absent stderr must be empty).
 On a Windows remote, NAME.win.out / NAME.win.exit / NAME.win.err override the
-corresponding golden when present.
+corresponding golden when present.  The Windows run script sets
+HYDROGEN_TEST_ENV=yes and HYDROGEN_TEST_UNICODE='héllo 世界' (UTF-8 in the
+UTF-8-BOM PowerShell script), passes .args as one MS-C-runtime-quoted command
+line (args.line) and redirects .in to stdin.
 
 Build failures in the run/probes suites are reported as SKIP (the target may
 not implement the feature yet); build failures in the x64 suite are FAIL.
@@ -524,6 +527,7 @@ def windows_run_script(run_dir: str, has_args: bool, has_stdin: bool) -> str:
     lines = [
         "$ErrorActionPreference = 'Stop'",
         "$env:HYDROGEN_TEST_ENV = 'yes'",
+        "$env:HYDROGEN_TEST_UNICODE = 'héllo 世界'",
         f"$dir = {ps_quote(run_dir)}",
         "Set-Location -LiteralPath $dir",
         "New-Item -ItemType Directory -Force -Path (Join-Path $dir '.hydrogen') | Out-Null",

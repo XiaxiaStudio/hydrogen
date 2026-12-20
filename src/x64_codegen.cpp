@@ -7662,22 +7662,9 @@ struct X64Codegen::Impl {
             return;
         }
         if (name == "args") {
-            if (target_ == X64Target::Windows) {
-                unsupported(e->loc,
-                            "args() is not supported by the x86_64-windows target yet (planned for W1)");
-            }
             need(0);
             a_.call("h_rt_build_args");
             return;
-        }
-        if (target_ == X64Target::Windows &&
-            (name == "env" || name == "read_line" || name == "read_file" ||
-             name == "write_file" || name == "now_ms" || name == "monotonic_ms" ||
-             name == "sleep_ms" || name == "exec" || name == "clock")) {
-            // The Linux x64 runtime implements these with syscalls; the Windows
-            // target gets its kernel32 versions in W1/W3.
-            unsupported(e->loc, "builtin '" + name +
-                                    "' is not supported by the x86_64-windows target yet (planned for W1)");
         }
         if (name == "env") {
             need(1);
@@ -10816,10 +10803,20 @@ struct X64Codegen::Impl {
         if (ffiMode_) emitFfiRuntime();
         emitX64Start(a_, target_);
         if (windows) {
-            // W0 imports: exactly the kernel32 entry points used by the
-            // Windows runtime (write/exit/alloc); no CRT, TEB or GS access.
+            // Import table: exactly the KERNEL32/SHELL32 entry points used by
+            // the Windows runtime (W0 write/exit/alloc + W1 args/stdin/env/
+            // files/clocks/exec); no CRT, TEB or GS access.
             std::vector<pe64::ImportLibrary> imports = {
-                {"KERNEL32.dll", {"ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc"}},
+                {"KERNEL32.dll",
+                 {"ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc",
+                  "ReadFile", "CreateFileW", "CloseHandle", "GetFileAttributesW",
+                  "GetCommandLineW", "LocalFree", "WideCharToMultiByte",
+                  "MultiByteToWideChar", "GetEnvironmentVariableW",
+                  "GetSystemTimeAsFileTime", "QueryPerformanceCounter",
+                  "QueryPerformanceFrequency", "Sleep", "CreateProcessW",
+                  "CreatePipe", "SetHandleInformation", "DuplicateHandle",
+                  "GetCurrentProcess", "WaitForSingleObject", "GetExitCodeProcess"}},
+                {"SHELL32.dll", {"CommandLineToArgvW"}},
             };
             pe64::Options options;
             auto img = a_.buildPe64("h_entry", imports, options);
