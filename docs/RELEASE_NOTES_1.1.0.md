@@ -1,7 +1,7 @@
 # Hydrogen (H) 1.1.0 发布说明
 
 发布/标签：`v1.1.0`（正式 release）
-发布日期：2026-12-20
+发布日期：2026-12-20；发布提交 `97a10f5fb8f778ebdc004b84b532d0f7930eadc6`（tag `v1.1.0`）
 仓库：<https://github.com/XiaxiaStudio/hydrogen>
 
 > 1.1.0 是一个聚焦的破坏性变更版本：**源文件扩展名由 `.hy` 改为 `.hydro`**，并同步更新所有文件名规则、工具链、测试夹具与文档。语言语义、H 内部 ABI、ELF64/PE32+ 产物格式与运行时行为与 1.0.0 相同。1.0.0 的发布说明见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
@@ -53,6 +53,8 @@
 **最终门禁**（1.1.0 release 构建，ARM64 主机，`unshare -rn` 下运行）：`python3 tests/release_check.py --full` → **17/17 steps PASS**：build / fmt-check / run-tests 618/0 / golden-audit 403/403 / dwarf-selftest 272 / x64-suite 307/0 / x64-corpus 200=199/1/0 / stability 44/0 / large-frame 20 cases 0 failures / games 38/0 / win-structural 765/0 / remote-selftest 20/0 / x64-selftest ALL CHECKS PASSED / **sanitizers PASS（1552.8s，无报告）** / fuzz-smoke 270 runs 0 failures / x64-math 10,873 cases 0 mismatches / pe64-selftest 10 fixtures · 3802 checks 0 failures。
 
 补充远程验证（同一 1.1.0 构建）：真实 Windows `run_windows_tests.py --host win` **768/0**、`run_game_tests.py --windows-host win` **51/0**、`remote_run.py --suite x64` 可运行夹具 **173/0/0**、`remote_run_selftest.py --windows-host win --windows-remote-dir F:/H/hydrogen-remote --wsl-host win` **23/0**；WSL2 真实 x86-64 内核：x64 **220/0/0**、corpus **182/0/0**。
+
+**发布后验证（2026-12-20）**：GitHub Release <https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.1.0> 已创建（`isPrerelease=false`、`isDraft=false`）；从 release 源包 `hydrogen-1.1.0.tar.gz`（2,046,255 字节）解压后 `make -j4` 构建成功（`hydrogen version` = `Hydrogen (H) 1.1.0`）；`examples/hello.hydro` 在 ARM64 本机、x86-64 交叉构建 + qemu 运行、以及 Windows x86_64 交叉构建后在真实 Windows 主机通过 `remote_run.py --transport-test` 运行，输出均为 `Hello, Hydrogen!`（退出码 0）。
 
 ## 4. 已知限制
 

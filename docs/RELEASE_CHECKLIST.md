@@ -62,6 +62,6 @@
 - [x] 本地门禁：`make clean && make -j4` 0 warnings；`tests/run_tests.py` 618/0；`tests/native_diff.py` 403/403；x64 套件 307/0；语料 200=199/1；stability 44；games 38；windows 本地 765；dwarf 272；pe64 3802；fmt 通过（make clean -j4 0 warnings；618/0；403/403；307/0；200=199/1；44；38；765；272；3802；fmt 通过）
 - [x] 远程门禁：真实 Windows `run_windows_tests.py --host win` 768/0、`run_game_tests.py --windows-host win` 51/0、`remote_run.py --suite x64` 173/0/0；WSL2 真实 x86-64 x64 220/0/0、corpus 182/0/0；（按等价远程命令逐项执行）（真实 Windows 768/0、games 51/0、remote x64 173/0/0；WSL2 x64 220/0/0、corpus 182/0/0；selftest with hosts 23/0）
 - [x] `tests/release_check.py --full` 全绿（含 sanitizer/fuzz/x64-math/pe64）（17/17 PASS；sanitizers 1552.8s、fuzz 270 runs、x64-math 10,873 例、pe64 3802）
-- [ ] 发布：版本号 1.1.0（`src/main.cpp`、`src/lsp.cpp`、README/SPEC/CHANGELOG/ROADMAP）、`docs/RELEASE_NOTES_1.1.0.md`；commit、tag `v1.1.0`、`gh release create v1.1.0`（非 pre-release）；GitHub 源包重建与三平台 hello 冒烟
+- [x] 发布：版本号 1.1.0（`src/main.cpp`、`src/lsp.cpp`、README/SPEC/CHANGELOG/ROADMAP）、`docs/RELEASE_NOTES_1.1.0.md`；commit、tag `v1.1.0`、`gh release create v1.1.0`（非 pre-release）；GitHub 源包重建与三平台 hello 冒烟（`src/main.cpp`/`src/lsp.cpp` 1.1.0；README/SPEC/CHANGELOG/ROADMAP；`docs/RELEASE_NOTES_1.1.0.md`；发布提交 97a10f5；tag v1.1.0 已推送；`gh release create v1.1.0` 非 pre-release；release 源包解压构建 + ARM64/x64(qemu)/真实 Windows hello 冒烟通过）
 - [x] 1.0.0 的 `.hy` 不再接受；迁移步骤见 `docs/RELEASE_NOTES_1.1.0.md` §2 与 `docs/MIGRATION_0.x_to_1.0.md`
 - [x] 自举/x64-64 Windows 调试信息/内联汇编等 L1/1.x 项保持原记录（未纳入 1.1.0）（保持原记录，未纳入 1.1.0）
