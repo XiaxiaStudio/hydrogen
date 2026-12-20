@@ -232,9 +232,12 @@ struct X64RuntimeHooks {
 // strings, arrays, format, math, parse, Map, option/result, ...) is shared
 // unchanged because it only calls h_rt_alloc / h_rt_write / h_rt_exit.  The
 // thread/Channel/JoinHandle runtime (including the test-mode worker panic
-// capture) is emitted for both Linux and Windows (W2); the networking
-// runtime is Linux-only (the Windows target rejects those builtins up front;
-// W3).
+// capture) is emitted for both Linux and Windows (W2).  The networking
+// runtime is emitted for both targets as well (W3): Linux uses the custom
+// syscall resolver/DNS runtime, Windows uses Winsock 2 (ws2_32.dll:
+// WSAStartup/socket/bind/listen/accept/recv/send/closesocket/connect/
+// getaddrinfo/freeaddrinfo/WSAGetLastError) while sharing the portable host
+// classification, candidate list, Result-block and errno-text helpers.
 void emitX64Runtime(x64::Asm& a, X64RuntimeData& data,
                     x64::X64Target target = x64::X64Target::Linux,
                     const X64RuntimeHooks& hooks = {});

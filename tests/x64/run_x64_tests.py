@@ -80,8 +80,10 @@ absent on a non-x86-64 host).  Process arguments are covered too: `args()` is ch
 with real argv values (including empty and space-containing arguments), and
 `run --target=x86_64-linux -- a b` is verified to forward program arguments.
 The x86_64-windows target is checked for its FFI/systems/sync rejections and
-for W2 thread/Channel/JoinHandle/test-mode builds (PE32+ output; the PEs are
-executed on real Windows by tests/windows/run_windows_tests.py --host).
+for W2 thread/Channel/JoinHandle/test-mode builds and W3 TCP/DNS/IPv6 builds
+(PE32+ output with the WS2_32 import table; the PEs are executed on real
+Windows by tests/windows/run_windows_tests.py --host and
+tests/tools/remote_run.py --host).
 
 qemu discovery order: $QEMU_X86_64, /tmp/x64tools/qstatic/usr/bin/
 qemu-x86_64-static, qemu-x86_64-static on PATH, qemu-x86_64 on PATH.  On an
@@ -1443,6 +1445,35 @@ def test_windows_w2_builds(res: Results, tmp: pathlib.Path) -> None:
     )
 
 
+def test_windows_w3_builds(res: Results, tmp: pathlib.Path) -> None:
+    """W3 TCP/DNS/IPv6 builtins build for the x86_64-windows target (PE32+
+    output with WS2_32 Winsock imports; no planned-for-W3 rejection left)."""
+    env = minimal_env()
+    cases = [
+        ("windows-target-w3-tcp", "tcp.hy"),
+        ("windows-target-w3-tcp-loopback", "tcp_loopback.hy"),
+        ("windows-target-w3-tcp-bulk", "tcp_bulk.hy"),
+        ("windows-target-w3-tcp-errors", "tcp_errors.hy"),
+        ("windows-target-w3-tcp-peer-closed", "tcp_peer_closed.hy"),
+        ("windows-target-w3-tcp-numeric-hosts", "tcp_numeric_hosts.hy"),
+    ]
+    for name, fixture in cases:
+        out = tmp / f"{name}.exe"
+        if out.exists():
+            out.unlink()
+        p = run_cmd(
+            [str(HYDROGEN), "build", str(X64_DIR / fixture), "--target=x86_64-windows",
+             "-o", str(out)],
+            cwd=tmp,
+            env=env,
+        )
+        data = out.read_bytes() if out.exists() else b""
+        ok = (p.returncode == 0 and data[:2] == b"MZ"
+              and b"WS2_32.dll" in data and b"getaddrinfo" in data
+              and b"WSAGetLastError" in data and b"connect" in data)
+        res.check(name, ok, f"exit={p.returncode} stderr={p.stderr!r} wrote_binary={out.exists()}")
+
+
 def main(argv: list[str]) -> int:
     qemu_arg = None
     i = 0
@@ -1484,6 +1515,7 @@ def main(argv: list[str]) -> int:
         test_cli(res, tmp, qemu)
         test_windows_systems_reject(res, tmp)
         test_windows_w2_builds(res, tmp)
+        test_windows_w3_builds(res, tmp)
     return res.summary()
 
 

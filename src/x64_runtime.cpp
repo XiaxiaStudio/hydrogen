@@ -10910,39 +10910,70 @@ std::string addNetString(Asm& a, const std::string& label, const std::string& s)
     return label;
 }
 
-static void emitX64NetRuntime(Asm& a) {
-    using namespace x64;
+struct X64NetData {
+    // Platform-independent networking strings (error prefixes / messages).
+    std::string sEmpty;
+    std::string sLocalhost;
+    std::string sInvalidPort;
+    std::string sConnInvalidPort;
+    std::string sCannotResolve;
+    std::string sSocketPrefix;
+    std::string sBindPrefix;
+    std::string sListenPrefix;
+    std::string sAcceptPrefix;
+    std::string sReadPrefix;
+    std::string sWritePrefix;
+    std::string sClosePrefix;
+    std::string sConnectPrefix;
+    std::string sUnknownError;
+    // Linux-only resolver path strings (/etc/hosts, /etc/resolv.conf and the
+    // H_RESOLV_CONF / H_DNS_PORT hook names).  The Windows runtime resolves
+    // hostnames through Winsock getaddrinfo instead.
+    std::string sEtcHosts;
+    std::string sResolvConf;
+    std::string sProcEnviron;
+    std::string sEnvResolvConf;
+    std::string sEnvDnsPort;
+    std::string sKeywordNameserver;
+    std::vector<std::pair<int, std::string>> errnoLabels;
+};
 
-    // -----------------------------------------------------------------------
-    // Static data (all labels prefixed h_net_).
-    // -----------------------------------------------------------------------
-    const std::string sEmpty = addNetString(a, "h_net_empty_str", "");
-    const std::string sLocalhost = addNetString(a, "h_net_localhost", "localhost");
-    const std::string sInvalidPort = addNetString(a, "h_net_msg_invalid_port", "invalid port");
-    const std::string sConnInvalidPort =
-        addNetString(a, "h_net_msg_connect_invalid_port", "connect: invalid port");
-    const std::string sCannotResolve =
-        addNetString(a, "h_net_prefix_cannot_resolve", "connect: cannot resolve host ");
-    const std::string sSocketPrefix = addNetString(a, "h_net_prefix_socket", "socket: ");
-    const std::string sBindPrefix = addNetString(a, "h_net_prefix_bind", "bind: ");
-    const std::string sListenPrefix = addNetString(a, "h_net_prefix_listen", "listen: ");
-    const std::string sAcceptPrefix = addNetString(a, "h_net_prefix_accept", "accept: ");
-    const std::string sReadPrefix = addNetString(a, "h_net_prefix_read", "read: ");
-    const std::string sWritePrefix = addNetString(a, "h_net_prefix_write", "write: ");
-    const std::string sClosePrefix = addNetString(a, "h_net_prefix_close", "close: ");
-    const std::string sConnectPrefix = addNetString(a, "h_net_prefix_connect", "connect: ");
-    const std::string sUnknownError =
-        addNetString(a, "h_net_msg_unknown_error", "Unknown error ");
-    const std::string sEtcHosts = addNetString(a, "h_net_path_etc_hosts", "/etc/hosts");
-    const std::string sResolvConf =
-        addNetString(a, "h_net_path_resolv_conf", "/etc/resolv.conf");
-    const std::string sProcEnviron =
-        addNetString(a, "h_net_path_proc_environ", "/proc/self/environ");
-    const std::string sEnvResolvConf =
-        addNetString(a, "h_net_env_resolv_conf", "H_RESOLV_CONF");
-    const std::string sEnvDnsPort = addNetString(a, "h_net_env_dns_port", "H_DNS_PORT");
-    const std::string sKeywordNameserver =
-        addNetString(a, "h_net_keyword_nameserver", "nameserver");
+// Platform-independent networking strings shared by the Linux and Windows
+// runtimes (H String header + bytes, labels h_net_*).
+static void emitX64NetCommonData(Asm& a, X64NetData& d) {
+    using namespace x64;
+    d.sEmpty = addNetString(a, "h_net_empty_str", "");
+    d.sLocalhost = addNetString(a, "h_net_localhost", "localhost");
+    d.sInvalidPort = addNetString(a, "h_net_msg_invalid_port", "invalid port");
+    d.sConnInvalidPort = addNetString(a, "h_net_msg_connect_invalid_port", "connect: invalid port");
+    d.sCannotResolve = addNetString(a, "h_net_prefix_cannot_resolve", "connect: cannot resolve host ");
+    d.sSocketPrefix = addNetString(a, "h_net_prefix_socket", "socket: ");
+    d.sBindPrefix = addNetString(a, "h_net_prefix_bind", "bind: ");
+    d.sListenPrefix = addNetString(a, "h_net_prefix_listen", "listen: ");
+    d.sAcceptPrefix = addNetString(a, "h_net_prefix_accept", "accept: ");
+    d.sReadPrefix = addNetString(a, "h_net_prefix_read", "read: ");
+    d.sWritePrefix = addNetString(a, "h_net_prefix_write", "write: ");
+    d.sClosePrefix = addNetString(a, "h_net_prefix_close", "close: ");
+    d.sConnectPrefix = addNetString(a, "h_net_prefix_connect", "connect: ");
+    d.sUnknownError = addNetString(a, "h_net_msg_unknown_error", "Unknown error ");
+}
+
+// Linux-only resolver path strings (emitted only by emitX64NetRuntime).
+static void emitX64NetResolverData(Asm& a, X64NetData& d) {
+    using namespace x64;
+    d.sEtcHosts = addNetString(a, "h_net_path_etc_hosts", "/etc/hosts");
+    d.sResolvConf = addNetString(a, "h_net_path_resolv_conf", "/etc/resolv.conf");
+    d.sProcEnviron = addNetString(a, "h_net_path_proc_environ", "/proc/self/environ");
+    d.sEnvResolvConf = addNetString(a, "h_net_env_resolv_conf", "H_RESOLV_CONF");
+    d.sEnvDnsPort = addNetString(a, "h_net_env_dns_port", "H_DNS_PORT");
+    d.sKeywordNameserver = addNetString(a, "h_net_keyword_nameserver", "nameserver");
+}
+
+// Loopback address constants and the Linux errno text table (shared: the
+// Windows runtime maps Winsock WSA errors onto the same Linux errno numbers
+// and error texts).
+static void emitX64NetTailData(Asm& a, X64NetData& d) {
+    using namespace x64;
     // Loopback addresses (16 bytes, zero padded) for the "localhost" alias.
     a.dataAlign(8);
     a.dataBind("h_net_addr_v4_loopback");
@@ -10953,29 +10984,23 @@ static void emitX64NetRuntime(Asm& a) {
     for (int i = 0; i < 15; ++i) a.data.push_back(0);
     a.data.push_back(1);
 
-    std::vector<std::pair<int, std::string>> errnoLabels;
-    errnoLabels.reserve(std::size(kNetErrnoTexts));
+        d.errnoLabels.reserve(std::size(kNetErrnoTexts));
     for (const NetErrnoText& e : kNetErrnoTexts) {
         std::string label = std::string("h_net_errmsg_") + e.name;
         addNetString(a, label, e.text);
-        errnoLabels.emplace_back(e.err, std::move(label));
+        d.errnoLabels.emplace_back(e.err, std::move(label));
     }
+}
 
+// Portable Result-block / error-text / buffer-copy helpers (only call
+// h_rt_alloc / h_rt_i64_to_str / h_rt_str_concat; same H ABI on both targets).
+static void emitX64NetCoreHelpers(Asm& a, const X64NetData& d) {
+    using namespace x64;
     auto hstr = [&](int reg, const std::string& header) {
         a.leaSymbol(reg, header);
         a.addImm(reg, 8);
     };
-    // Raw Linux x86-64 syscall: syscall number in RAX, result in RAX.
-    auto sys = [&](uint64_t nr) {
-        a.movImm(RAX, nr);
-        a.syscall();
-    };
-    // Frame-relative locals for the current function (RBP frame pointer).
     auto M = [&](int off) { return Mem::at(RBP, off); };
-
-    // =======================================================================
-    // Internal helpers
-    // =======================================================================
 
     // h_rt_tcp_make_block(RDI=tag, RSI=payload) -> RAX = 16-byte Result block
     {
@@ -11014,17 +11039,17 @@ static void emitX64NetRuntime(Asm& a) {
         std::string fallback = a.newLabel("em_fallback");
         std::string ret = a.newLabel("em_ret");
         std::vector<std::string> targets;
-        targets.reserve(errnoLabels.size());
-        for (const auto& entry : errnoLabels) {
+        targets.reserve(d.errnoLabels.size());
+        for (const auto& entry : d.errnoLabels) {
             std::string t = a.newLabel("em_e" + std::to_string(entry.first));
             a.cmpImm(RDI, entry.first);
             a.jcc(E, t);
             targets.push_back(std::move(t));
         }
         a.jmp(fallback);
-        for (size_t i = 0; i < errnoLabels.size(); ++i) {
+        for (size_t i = 0; i < d.errnoLabels.size(); ++i) {
             a.bind(targets[i]);
-            hstr(RAX, errnoLabels[i].second);
+            hstr(RAX, d.errnoLabels[i].second);
             a.jmp(ret);
         }
         a.bind(fallback);
@@ -11032,7 +11057,7 @@ static void emitX64NetRuntime(Asm& a) {
         a.mov(RDI, M(-8));
         a.call("h_rt_i64_to_str");
         a.mov(M(-16), RAX);
-        hstr(RDI, sUnknownError);
+        hstr(RDI, d.sUnknownError);
         a.mov(RSI, M(-16));
         a.call("h_rt_str_concat");
         a.bind(ret);
@@ -11089,102 +11114,11 @@ static void emitX64NetRuntime(Asm& a) {
         a.pop(RBP);
         a.ret();
     }
+}
 
-    // h_rt_tcp_parse_host(RDI=host String) -> RAX=packed IPv4, RDX=ok(0/1)
-    // Legacy helper: accepts exact "localhost" and strict dotted-quad IPv4.
-    {
-        a.bind("h_rt_tcp_parse_host");
-        std::string notLocal = a.newLabel("ph_notlocal");
-        std::string localOk = a.newLabel("ph_localok");
-        std::string lhLoop = a.newLabel("ph_lh_loop");
-        std::string octOuter = a.newLabel("ph_oct_outer");
-        std::string octDigits = a.newLabel("ph_oct_digits");
-        std::string octEnd = a.newLabel("ph_oct_end");
-        std::string atDot = a.newLabel("ph_at_dot");
-        std::string fail = a.newLabel("ph_fail");
-        std::string ret = a.newLabel("ph_ret");
-        // RDI = host bytes, RSI = host length
-        a.mov(RSI, Mem::at(RDI, -8));
-        // "localhost" (exact, 9 bytes) -> 127.0.0.1
-        a.cmpImm(RSI, 9);
-        a.jcc(NE, notLocal);
-        hstr(RDX, sLocalhost);
-        a.xor_(R8, R8);
-        a.bind(lhLoop);
-        a.cmpImm(R8, 9);
-        a.jcc(GE, localOk);
-        a.mov(RAX, RDI);
-        a.add(RAX, R8);
-        a.ldrb(RAX, Mem::at(RAX, 0));
-        a.mov(RCX, RDX);
-        a.add(RCX, R8);
-        a.ldrb(RCX, Mem::at(RCX, 0));
-        a.cmp(RAX, RCX);
-        a.jcc(NE, notLocal);
-        a.inc(R8);
-        a.jmp(lhLoop);
-        a.bind(localOk);
-        a.movImm(RAX, 0x0100007FULL);
-        a.movImm(RDX, 1);
-        a.jmp(ret);
-
-        a.bind(notLocal);
-        a.xor_(R8, R8);    // i
-        a.xor_(R9, R9);    // packed address
-        a.xor_(R10, R10);  // octet index
-        a.bind(octOuter);
-        a.xor_(R11, R11);  // digit count
-        a.xor_(RAX, RAX);  // octet value
-        a.bind(octDigits);
-        a.cmp(R8, RSI);
-        a.jcc(GE, octEnd);
-        a.mov(RCX, RDI);
-        a.add(RCX, R8);
-        a.ldrb(RCX, Mem::at(RCX, 0));
-        a.cmpImm(RCX, 46);  // '.'
-        a.jcc(E, octEnd);
-        a.cmpImm(RCX, 48);
-        a.jcc(L, fail);
-        a.cmpImm(RCX, 57);
-        a.jcc(G, fail);
-        a.cmpImm(R11, 3);
-        a.jcc(GE, fail);
-        a.imulImm(RAX, 10);
-        a.subImm(RCX, 48);
-        a.add(RAX, RCX);
-        a.cmpImm(RAX, 255);
-        a.jcc(G, fail);
-        a.inc(R11);
-        a.inc(R8);
-        a.jmp(octDigits);
-        a.bind(octEnd);
-        a.test(R11, R11);
-        a.jcc(E, fail);  // empty octet
-        a.mov(RCX, R10);
-        a.shlImm(RCX, 3);  // CL = 8 * octet index
-        a.mov(RDX, RAX);
-        a.shlCl(RDX);
-        a.or_(R9, RDX);
-        a.inc(R10);
-        a.cmp(R8, RSI);
-        a.jcc(NE, atDot);
-        a.cmpImm(R10, 4);
-        a.jcc(NE, fail);
-        a.mov(RAX, R9);
-        a.movImm(RDX, 1);
-        a.jmp(ret);
-        a.bind(atDot);
-        a.cmpImm(R10, 4);
-        a.jcc(GE, fail);
-        a.inc(R8);
-        a.jmp(octOuter);
-        a.bind(fail);
-        a.xor_(RAX, RAX);
-        a.xor_(RDX, RDX);
-        a.bind(ret);
-        a.ret();
-    }
-
+// Portable byte-compare helper used by the host preparation code.
+static void emitX64NetMemeq(Asm& a) {
+    using namespace x64;
     // h_rt_tcp_memeq(RDI=a, RSI=b, RDX=len) -> RAX = 1 equal / 0 different
     {
         a.bind("h_rt_tcp_memeq");
@@ -11208,70 +11142,18 @@ static void emitX64NetRuntime(Asm& a) {
         a.xor_(RAX, RAX);
         a.ret();
     }
+}
 
-    // h_rt_tcp_memeq_ci(RDI=a, RSI=b, RDX=len) -> RAX = 1 equal / 0 different
-    {
-        a.bind("h_rt_tcp_memeq_ci");
-        std::string loop = a.newLabel("meqi_loop");
-        std::string diff = a.newLabel("meqi_diff");
-        std::string done = a.newLabel("meqi_done");
-        std::string noUpA = a.newLabel("meqi_noupa");
-        std::string noUpB = a.newLabel("meqi_noupb");
-        a.xor_(R8, R8);
-        a.bind(loop);
-        a.cmp(R8, RDX);
-        a.jcc(GE, done);
-        a.ldrb(R9, Mem::indexed(RDI, R8, 1, 0));
-        a.ldrb(R10, Mem::indexed(RSI, R8, 1, 0));
-        a.cmpImm(R9, 65);
-        a.jcc(L, noUpA);
-        a.cmpImm(R9, 90);
-        a.jcc(G, noUpA);
-        a.addImm(R9, 32);
-        a.bind(noUpA);
-        a.cmpImm(R10, 65);
-        a.jcc(L, noUpB);
-        a.cmpImm(R10, 90);
-        a.jcc(G, noUpB);
-        a.addImm(R10, 32);
-        a.bind(noUpB);
-        a.cmp(R9, R10);
-        a.jcc(NE, diff);
-        a.inc(R8);
-        a.jmp(loop);
-        a.bind(done);
-        a.movImm(RAX, 1);
-        a.ret();
-        a.bind(diff);
-        a.xor_(RAX, RAX);
-        a.ret();
-    }
-
-    // h_rt_tcp_memcpy(RDI=dst, RSI=src, RDX=len) -> RAX = dst
-    {
-        a.bind("h_rt_tcp_memcpy");
-        a.mov(R8, RDI);
-        emitCopyBytes(a, RSI, RDI, RDX, RCX);
-        a.mov(RAX, R8);
-        a.ret();
-    }
-
-    // h_rt_tcp_memzero(RDI=dst, RSI=len)
-    {
-        a.bind("h_rt_tcp_memzero");
-        std::string loop = a.newLabel("mz_loop");
-        std::string done = a.newLabel("mz_done");
-        a.xor_(R8, R8);
-        a.xor_(RAX, RAX);
-        a.bind(loop);
-        a.cmp(R8, RSI);
-        a.jcc(GE, done);
-        a.strb(RAX, Mem::indexed(RDI, R8, 1, 0));
-        a.inc(R8);
-        a.jmp(loop);
-        a.bind(done);
-        a.ret();
-    }
+// Portable literal parsers, candidate list and host normalization
+// (strict dotted-quad IPv4, inet_pton-style IPv6, localhost alias, hostname
+// validation; identical classification on Linux and Windows).
+static void emitX64NetAddrHelpers(Asm& a, const X64NetData& d) {
+    using namespace x64;
+    auto hstr = [&](int reg, const std::string& header) {
+        a.leaSymbol(reg, header);
+        a.addImm(reg, 8);
+    };
+    auto M = [&](int off) { return Mem::at(RBP, off); };
 
     // h_rt_tcp_parse_ipv4(RDI=ptr, RSI=len, RDX=out4) -> RAX = 1 ok / 0 fail
     // Strict dotted-quad, exactly four decimal octets 0..255 (1-3 digits,
@@ -11840,7 +11722,7 @@ static void emitX64NetRuntime(Asm& a) {
         a.jcc(NE, notLocal);
         a.mov(RDI, M(-8));
         a.addImm(RDI, kNetOffHost);
-        hstr(RSI, sLocalhost);
+        hstr(RSI, d.sLocalhost);
         a.movImm(RDX, 9);
         a.call("h_rt_tcp_memeq");
         a.test(RAX, RAX);
@@ -11938,6 +11820,216 @@ static void emitX64NetRuntime(Asm& a) {
         a.pop(RBP);
         a.ret();
     }
+}
+
+static void emitX64NetRuntime(Asm& a) {
+    using namespace x64;
+
+    // -----------------------------------------------------------------------
+    // Static data (all labels prefixed h_net_.) and shared portable helpers.
+    // -----------------------------------------------------------------------
+    X64NetData d;
+    emitX64NetCommonData(a, d);
+    emitX64NetResolverData(a, d);
+    emitX64NetTailData(a, d);
+    const std::string& sEmpty = d.sEmpty;
+    const std::string& sLocalhost = d.sLocalhost;
+    const std::string& sInvalidPort = d.sInvalidPort;
+    const std::string& sConnInvalidPort = d.sConnInvalidPort;
+    const std::string& sCannotResolve = d.sCannotResolve;
+    const std::string& sSocketPrefix = d.sSocketPrefix;
+    const std::string& sBindPrefix = d.sBindPrefix;
+    const std::string& sListenPrefix = d.sListenPrefix;
+    const std::string& sAcceptPrefix = d.sAcceptPrefix;
+    const std::string& sReadPrefix = d.sReadPrefix;
+    const std::string& sWritePrefix = d.sWritePrefix;
+    const std::string& sClosePrefix = d.sClosePrefix;
+    const std::string& sConnectPrefix = d.sConnectPrefix;
+    const std::string& sEtcHosts = d.sEtcHosts;
+    const std::string& sResolvConf = d.sResolvConf;
+    const std::string& sProcEnviron = d.sProcEnviron;
+    const std::string& sEnvResolvConf = d.sEnvResolvConf;
+    const std::string& sEnvDnsPort = d.sEnvDnsPort;
+    const std::string& sKeywordNameserver = d.sKeywordNameserver;
+
+    auto hstr = [&](int reg, const std::string& header) {
+        a.leaSymbol(reg, header);
+        a.addImm(reg, 8);
+    };
+    // Raw Linux x86-64 syscall: syscall number in RAX, result in RAX.
+    auto sys = [&](uint64_t nr) {
+        a.movImm(RAX, nr);
+        a.syscall();
+    };
+    // Frame-relative locals for the current function (RBP frame pointer).
+    auto M = [&](int off) { return Mem::at(RBP, off); };
+
+    // =======================================================================
+    // Internal helpers
+    // =======================================================================
+    emitX64NetCoreHelpers(a, d);
+
+    // h_rt_tcp_parse_host(RDI=host String) -> RAX=packed IPv4, RDX=ok(0/1)
+    // Legacy helper: accepts exact "localhost" and strict dotted-quad IPv4.
+    {
+        a.bind("h_rt_tcp_parse_host");
+        std::string notLocal = a.newLabel("ph_notlocal");
+        std::string localOk = a.newLabel("ph_localok");
+        std::string lhLoop = a.newLabel("ph_lh_loop");
+        std::string octOuter = a.newLabel("ph_oct_outer");
+        std::string octDigits = a.newLabel("ph_oct_digits");
+        std::string octEnd = a.newLabel("ph_oct_end");
+        std::string atDot = a.newLabel("ph_at_dot");
+        std::string fail = a.newLabel("ph_fail");
+        std::string ret = a.newLabel("ph_ret");
+        // RDI = host bytes, RSI = host length
+        a.mov(RSI, Mem::at(RDI, -8));
+        // "localhost" (exact, 9 bytes) -> 127.0.0.1
+        a.cmpImm(RSI, 9);
+        a.jcc(NE, notLocal);
+        hstr(RDX, sLocalhost);
+        a.xor_(R8, R8);
+        a.bind(lhLoop);
+        a.cmpImm(R8, 9);
+        a.jcc(GE, localOk);
+        a.mov(RAX, RDI);
+        a.add(RAX, R8);
+        a.ldrb(RAX, Mem::at(RAX, 0));
+        a.mov(RCX, RDX);
+        a.add(RCX, R8);
+        a.ldrb(RCX, Mem::at(RCX, 0));
+        a.cmp(RAX, RCX);
+        a.jcc(NE, notLocal);
+        a.inc(R8);
+        a.jmp(lhLoop);
+        a.bind(localOk);
+        a.movImm(RAX, 0x0100007FULL);
+        a.movImm(RDX, 1);
+        a.jmp(ret);
+
+        a.bind(notLocal);
+        a.xor_(R8, R8);    // i
+        a.xor_(R9, R9);    // packed address
+        a.xor_(R10, R10);  // octet index
+        a.bind(octOuter);
+        a.xor_(R11, R11);  // digit count
+        a.xor_(RAX, RAX);  // octet value
+        a.bind(octDigits);
+        a.cmp(R8, RSI);
+        a.jcc(GE, octEnd);
+        a.mov(RCX, RDI);
+        a.add(RCX, R8);
+        a.ldrb(RCX, Mem::at(RCX, 0));
+        a.cmpImm(RCX, 46);  // '.'
+        a.jcc(E, octEnd);
+        a.cmpImm(RCX, 48);
+        a.jcc(L, fail);
+        a.cmpImm(RCX, 57);
+        a.jcc(G, fail);
+        a.cmpImm(R11, 3);
+        a.jcc(GE, fail);
+        a.imulImm(RAX, 10);
+        a.subImm(RCX, 48);
+        a.add(RAX, RCX);
+        a.cmpImm(RAX, 255);
+        a.jcc(G, fail);
+        a.inc(R11);
+        a.inc(R8);
+        a.jmp(octDigits);
+        a.bind(octEnd);
+        a.test(R11, R11);
+        a.jcc(E, fail);  // empty octet
+        a.mov(RCX, R10);
+        a.shlImm(RCX, 3);  // CL = 8 * octet index
+        a.mov(RDX, RAX);
+        a.shlCl(RDX);
+        a.or_(R9, RDX);
+        a.inc(R10);
+        a.cmp(R8, RSI);
+        a.jcc(NE, atDot);
+        a.cmpImm(R10, 4);
+        a.jcc(NE, fail);
+        a.mov(RAX, R9);
+        a.movImm(RDX, 1);
+        a.jmp(ret);
+        a.bind(atDot);
+        a.cmpImm(R10, 4);
+        a.jcc(GE, fail);
+        a.inc(R8);
+        a.jmp(octOuter);
+        a.bind(fail);
+        a.xor_(RAX, RAX);
+        a.xor_(RDX, RDX);
+        a.bind(ret);
+        a.ret();
+    }
+
+    emitX64NetMemeq(a);
+    // h_rt_tcp_memeq_ci(RDI=a, RSI=b, RDX=len) -> RAX = 1 equal / 0 different
+    {
+        a.bind("h_rt_tcp_memeq_ci");
+        std::string loop = a.newLabel("meqi_loop");
+        std::string diff = a.newLabel("meqi_diff");
+        std::string done = a.newLabel("meqi_done");
+        std::string noUpA = a.newLabel("meqi_noupa");
+        std::string noUpB = a.newLabel("meqi_noupb");
+        a.xor_(R8, R8);
+        a.bind(loop);
+        a.cmp(R8, RDX);
+        a.jcc(GE, done);
+        a.ldrb(R9, Mem::indexed(RDI, R8, 1, 0));
+        a.ldrb(R10, Mem::indexed(RSI, R8, 1, 0));
+        a.cmpImm(R9, 65);
+        a.jcc(L, noUpA);
+        a.cmpImm(R9, 90);
+        a.jcc(G, noUpA);
+        a.addImm(R9, 32);
+        a.bind(noUpA);
+        a.cmpImm(R10, 65);
+        a.jcc(L, noUpB);
+        a.cmpImm(R10, 90);
+        a.jcc(G, noUpB);
+        a.addImm(R10, 32);
+        a.bind(noUpB);
+        a.cmp(R9, R10);
+        a.jcc(NE, diff);
+        a.inc(R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.movImm(RAX, 1);
+        a.ret();
+        a.bind(diff);
+        a.xor_(RAX, RAX);
+        a.ret();
+    }
+
+    // h_rt_tcp_memcpy(RDI=dst, RSI=src, RDX=len) -> RAX = dst
+    {
+        a.bind("h_rt_tcp_memcpy");
+        a.mov(R8, RDI);
+        emitCopyBytes(a, RSI, RDI, RDX, RCX);
+        a.mov(RAX, R8);
+        a.ret();
+    }
+
+    // h_rt_tcp_memzero(RDI=dst, RSI=len)
+    {
+        a.bind("h_rt_tcp_memzero");
+        std::string loop = a.newLabel("mz_loop");
+        std::string done = a.newLabel("mz_done");
+        a.xor_(R8, R8);
+        a.xor_(RAX, RAX);
+        a.bind(loop);
+        a.cmp(R8, RSI);
+        a.jcc(GE, done);
+        a.strb(RAX, Mem::indexed(RDI, R8, 1, 0));
+        a.inc(R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.ret();
+    }
+
+    emitX64NetAddrHelpers(a, d);
 
     // h_rt_tcp_connect_candidates(RDI=ws, RSI=port) -> RAX=fd or -1, RDX=errno
     // Tries every candidate in order (IPv4 first, then IPv6) until connect()
@@ -14431,6 +14523,925 @@ static void emitX64NetRuntime(Asm& a) {
         a.bind(badHost);
         hstr(RDI, sCannotResolve);
         a.mov(RSI, M(-8));
+        a.call("h_rt_str_concat");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 1);
+        a.call("h_rt_tcp_make_block");
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TCP / DNS / IPv6 networking runtime for the Windows target (Winsock 2,
+// ws2_32.dll; Win64 ABI imports, H ABI public helpers).
+//
+// The portable host classification / candidate list / Result-block / errno
+// text helpers above are shared with the Linux runtime, so host normalization
+// and error messages stay identical; the OS boundary uses Winsock:
+//   socket/bind/listen/accept/recv/send/closesocket/connect,
+//   getaddrinfo/freeaddrinfo (hostnames only; IPv4 candidates first, then
+//   IPv6), WSAGetLastError + a WSA->Linux-errno map (same strerror texts),
+//   WSAStartup(2.2) lazily once under the h_win_net_lock SRW lock.
+// Differences from Linux (documented in docs/WINDOWS_BACKEND.md):
+//   * AF_INET6 is 23 (not 10); IPv6 literals/mapped addresses and AAAA
+//     candidates use AF_INET6 sockets.
+//   * SO_REUSEADDR is not set: on Windows it allows a second active listener
+//     to bind the same address, whereas the Linux runtime (and its tests)
+//     require a duplicate listen to fail with "bind: Address already in use";
+//     the default Windows bind behavior matches for duplicate-bind failure
+//     and rebind-after-close.
+//   * Hostnames are resolved by the OS resolver through getaddrinfo (no
+//     custom DNS client, no /etc/hosts scan; H_RESOLV_CONF / H_DNS_PORT are
+//     Linux-only hooks).
+//   * Never calls WSACleanup (Winsock stays initialized for process life).
+//   * Errors from WSA calls are mapped to the Linux errno numbers/texts
+//     (e.g. WSAECONNREFUSED -> "Connection refused", WSAENOTSOCK -> EBADF
+//     "Bad file descriptor", send WSAECONNRESET -> EPIPE "Broken pipe").
+// ---------------------------------------------------------------------------
+static void emitX64WinNetRuntime(Asm& a) {
+    using namespace x64;
+
+    X64NetData d;
+    emitX64NetCommonData(a, d);
+    emitX64NetTailData(a, d);
+    a.addGlobal("h_win_net_ready", 0);
+    a.addGlobal("h_win_net_lock", 0);  // zero-initialized SRWLOCK (SRWLOCK_INIT)
+
+    auto hstr = [&](int reg, const std::string& header) {
+        a.leaSymbol(reg, header);
+        a.addImm(reg, 8);
+    };
+    auto M = [&](int off) { return Mem::at(RBP, off); };
+
+    emitX64NetCoreHelpers(a, d);
+    emitX64NetMemeq(a);
+    emitX64NetAddrHelpers(a, d);
+
+    // -----------------------------------------------------------------
+    // WSA error -> Linux errno mapping (positive Linux errno in RAX).
+    // WSAENOTSOCK/WSAEBADF map to EBADF so invalid/closed socket handles
+    // report the same "Bad file descriptor" text as Linux syscalls.
+    // -----------------------------------------------------------------
+    static const std::pair<int, int> kWsaToLinuxErrno[] = {
+        {10004, 4},    // WSAEINTR -> EINTR
+        {10009, 9},    // WSAEBADF -> EBADF
+        {10013, 13},   // WSAEACCES -> EACCES
+        {10014, 14},   // WSAEFAULT -> EFAULT
+        {10022, 22},   // WSAEINVAL -> EINVAL
+        {10024, 24},   // WSAEMFILE -> EMFILE
+        {10035, 11},   // WSAEWOULDBLOCK -> EAGAIN
+        {10036, 115},  // WSAEINPROGRESS -> EINPROGRESS
+        {10037, 114},  // WSAEALREADY -> EALREADY
+        {10038, 9},    // WSAENOTSOCK -> EBADF
+        {10039, 89},   // WSAEDESTADDRREQ -> EDESTADDRREQ
+        {10040, 90},   // WSAEMSGSIZE -> EMSGSIZE
+        {10041, 91},   // WSAEPROTOTYPE -> EPROTOTYPE
+        {10042, 92},   // WSAENOPROTOOPT -> ENOPROTOOPT
+        {10043, 93},   // WSAEPROTONOSUPPORT -> EPROTONOSUPPORT
+        {10044, 94},   // WSAESOCKTNOSUPPORT -> ESOCKTNOSUPPORT
+        {10045, 95},   // WSAEOPNOTSUPP -> EOPNOTSUPP
+        {10046, 96},   // WSAEPFNOSUPPORT -> EPFNOSUPPORT
+        {10047, 97},   // WSAEAFNOSUPPORT -> EAFNOSUPPORT
+        {10048, 98},   // WSAEADDRINUSE -> EADDRINUSE
+        {10049, 99},   // WSAEADDRNOTAVAIL -> EADDRNOTAVAIL
+        {10050, 100},  // WSAENETDOWN -> ENETDOWN
+        {10051, 101},  // WSAENETUNREACH -> ENETUNREACH
+        {10052, 102},  // WSAENETRESET -> ENETRESET
+        {10053, 103},  // WSAECONNABORTED -> ECONNABORTED
+        {10054, 104},  // WSAECONNRESET -> ECONNRESET
+        {10055, 105},  // WSAENOBUFS -> ENOBUFS
+        {10056, 106},  // WSAEISCONN -> EISCONN
+        {10057, 107},  // WSAENOTCONN -> ENOTCONN
+        {10058, 108},  // WSAESHUTDOWN -> ESHUTDOWN
+        {10060, 110},  // WSAETIMEDOUT -> ETIMEDOUT
+        {10061, 111},  // WSAECONNREFUSED -> ECONNREFUSED
+        {10062, 40},   // WSAELOOP -> ELOOP
+        {10063, 36},   // WSAENAMETOOLONG -> ENAMETOOLONG
+        {10064, 112},  // WSAEHOSTDOWN -> EHOSTDOWN
+        {10065, 113},  // WSAEHOSTUNREACH -> EHOSTUNREACH
+        {10091, 5},    // WSASYSNOTREADY -> EIO
+        {10092, 95},   // WSAVERNOTSUPPORTED -> EOPNOTSUPP
+        {10093, 22},   // WSANOTINITIALISED -> EINVAL
+        {10101, 107},  // WSAEDISCON -> ENOTCONN
+        {10106, 5},    // WSAEPROVIDERFAILEDINIT -> EIO
+    };
+    {
+        a.bind("h_rt_win_wsa_errno");
+        std::vector<std::string> labs;
+        labs.reserve(std::size(kWsaToLinuxErrno));
+        for (const auto& e : kWsaToLinuxErrno) {
+            std::string l = a.newLabel("wsa_e" + std::to_string(e.first));
+            a.cmpImm(RDI, e.first);
+            a.jcc(E, l);
+            labs.push_back(std::move(l));
+        }
+        a.movImm(RAX, 5);  // EIO fallback for unmapped WSA codes
+        a.ret();
+        for (size_t i = 0; i < std::size(kWsaToLinuxErrno); ++i) {
+            a.bind(labs[i]);
+            a.movImm(RAX, kWsaToLinuxErrno[i].second);
+            a.ret();
+        }
+    }
+    // Send-side mapping: a peer that closed its socket makes Winsock report
+    // WSAECONNRESET / WSAECONNABORTED on send; map those to EPIPE ("Broken
+    // pipe") to match Linux sendto(MSG_NOSIGNAL) in the same situation.
+    {
+        std::string epipe = a.newLabel("wsa_epipe");
+        a.bind("h_rt_win_wsa_errno_send");
+        a.cmpImm(RDI, 10054);
+        a.jcc(E, epipe);
+        a.cmpImm(RDI, 10053);
+        a.jcc(E, epipe);
+        a.jmp("h_rt_win_wsa_errno");
+        a.bind(epipe);
+        a.movImm(RAX, 32);  // EPIPE "Broken pipe"
+        a.ret();
+    }
+
+    // -----------------------------------------------------------------
+    // h_rt_win_net_init() -> RAX = 0 on success, WSAStartup error code on
+    // failure.  Lazy, thread-safe: WSAStartup(2.2) runs once under the
+    // zero-initialized h_win_net_lock SRW lock; WSACleanup is never called.
+    // -----------------------------------------------------------------
+    {
+        std::string lDone = a.newLabel("wni_done");
+        std::string lOk = a.newLabel("wni_ok");
+        a.bind("h_rt_win_net_init");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x1c0);  // WSADATA (408 bytes) at [rsp+0x20]; -8 = error
+        a.xor_(RAX, RAX);
+        a.mov(M(-8), RAX);
+        a.leaSymbol(RDI, "h_win_net_lock");
+        a.call("h_rt_thread__lock");
+        a.movSymbol(RAX, "h_win_net_ready");
+        a.test(RAX, RAX);
+        a.jcc(NE, lDone);
+        a.mov32Imm(RCX, 0x0202);  // MAKEWORD(2, 2)
+        a.lea(RDX, Mem::at(RSP, 0x20));
+        a.call("__imp_WSAStartup");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, lOk);
+        a.mov(M(-8), RAX);
+        a.jmp(lDone);
+        a.bind(lOk);
+        a.movImm(RAX, 1);
+        a.movSymbolStore("h_win_net_ready", RAX);
+        a.bind(lDone);
+        a.leaSymbol(RDI, "h_win_net_lock");
+        a.call("h_rt_thread__unlock");
+        a.mov(RAX, M(-8));
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // =======================================================================
+    // Public builtins (same names/semantics/error texts as Linux/ARM64)
+    // =======================================================================
+
+    // h_rt_tcp_listen(RDI=port Int) -> RAX = Result<Int, String>
+    // Port range 0..65535; socket(AF_INET, SOCK_STREAM); bind 0.0.0.0:port;
+    // listen(fd, 128).  No SO_REUSEADDR on Windows (see header comment).
+    {
+        const int S_PORT = -8, S_FD = -16, S_ERR = -24, S_ADDR = -64;
+        std::string lInvalid = a.newLabel("tlw_invalid");
+        std::string lInitOk = a.newLabel("tlw_initok");
+        std::string lSocketFail = a.newLabel("tlw_socketfail");
+        std::string lBindFail = a.newLabel("tlw_bindfail");
+        std::string lListenFail = a.newLabel("tlw_listenfail");
+        std::string lRet = a.newLabel("tlw_ret");
+        auto errnoFromLastError = [&]() {
+            a.call("__imp_WSAGetLastError");
+            a.mov32(RAX, RAX);
+            a.mov(RDI, RAX);
+            a.call("h_rt_win_wsa_errno");  // positive Linux errno in RAX
+        };
+        a.bind("h_rt_tcp_listen");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x80);
+        a.mov(M(S_PORT), RDI);
+        a.test(RDI, RDI);
+        a.jcc(S, lInvalid);
+        a.cmpImm(RDI, 65535);
+        a.jcc(G, lInvalid);
+        a.call("h_rt_win_net_init");
+        a.test(RAX, RAX);
+        a.jcc(E, lInitOk);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(RSI, RAX);
+        a.neg(RSI);
+        hstr(RDI, d.sSocketPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(lRet);
+        a.bind(lInitOk);
+        // socket(AF_INET=2, SOCK_STREAM=1, 0)
+        a.mov32Imm(RCX, 2);
+        a.mov32Imm(RDX, 1);
+        a.xor_(R8, R8);
+        a.call("__imp_socket");
+        a.cmpImm(RAX, -1);
+        a.jcc(E, lSocketFail);
+        a.mov(M(S_FD), RAX);
+        // sockaddr_in {AF_INET, htons(port), INADDR_ANY}
+        a.xor_(RAX, RAX);
+        a.mov(M(S_ADDR), RAX);
+        a.mov(M(S_ADDR + 8), RAX);
+        a.movImm(RAX, 2);
+        a.strb(RAX, M(S_ADDR));
+        a.mov(RAX, M(S_PORT));
+        a.shrImm(RAX, 8);
+        a.strb(RAX, M(S_ADDR + 2));
+        a.mov(RAX, M(S_PORT));
+        a.andImm(RAX, 255);
+        a.strb(RAX, M(S_ADDR + 3));
+        // bind(fd, &addr, 16)
+        a.mov(RCX, M(S_FD));
+        a.lea(RDX, M(S_ADDR));
+        a.movImm(R8, 16);
+        a.call("__imp_bind");
+        a.movsx32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(NE, lBindFail);
+        // listen(fd, 128)
+        a.mov(RCX, M(S_FD));
+        a.movImm(RDX, 128);
+        a.call("__imp_listen");
+        a.movsx32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(NE, lListenFail);
+        // Ok(fd)
+        a.mov(RSI, M(S_FD));
+        a.xor_(RDI, RDI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(lRet);
+        a.bind(lSocketFail);
+        errnoFromLastError();
+        a.mov(RSI, RAX);
+        a.neg(RSI);
+        hstr(RDI, d.sSocketPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(lRet);
+        a.bind(lBindFail);
+        errnoFromLastError();
+        a.mov(M(S_ERR), RAX);
+        a.mov(RCX, M(S_FD));
+        a.call("__imp_closesocket");
+        a.mov(RSI, M(S_ERR));
+        a.neg(RSI);
+        hstr(RDI, d.sBindPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(lRet);
+        a.bind(lListenFail);
+        errnoFromLastError();
+        a.mov(M(S_ERR), RAX);
+        a.mov(RCX, M(S_FD));
+        a.call("__imp_closesocket");
+        a.mov(RSI, M(S_ERR));
+        a.neg(RSI);
+        hstr(RDI, d.sListenPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(lRet);
+        a.bind(lInvalid);
+        hstr(RDI, d.sInvalidPort);
+        a.call("h_rt_tcp_make_err1");
+        a.bind(lRet);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_accept(RDI=listener Int) -> RAX = Result<Int, String>
+    // Blocking accept(); invalid/closed handles report "Bad file descriptor".
+    {
+        const int S_FD = -8;
+        std::string lInitOk = a.newLabel("taw_initok");
+        std::string lFail = a.newLabel("taw_fail");
+        std::string lRet = a.newLabel("taw_ret");
+        a.bind("h_rt_tcp_accept");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x40);
+        a.mov(M(S_FD), RDI);
+        a.call("h_rt_win_net_init");
+        a.test(RAX, RAX);
+        a.jcc(E, lInitOk);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(RSI, RAX);
+        a.neg(RSI);
+        hstr(RDI, d.sAcceptPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(lRet);
+        a.bind(lInitOk);
+        a.mov(RCX, M(S_FD));
+        a.xor_(RDX, RDX);
+        a.xor_(R8, R8);
+        a.call("__imp_accept");
+        a.cmpImm(RAX, -1);
+        a.jcc(E, lFail);
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(lRet);
+        a.bind(lFail);
+        a.call("__imp_WSAGetLastError");
+        a.mov32(RAX, RAX);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(RSI, RAX);
+        a.neg(RSI);
+        hstr(RDI, d.sAcceptPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.bind(lRet);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_read(RDI=fd Int, RSI=maxBytes Int) -> RAX = Result<String, String>
+    // maxBytes <= 0 -> 4096; clamp to 1 MiB; one recv (WSAEINTR retried).
+    // n == 0 (EOF) -> Ok(""); n > 0 -> Ok(copy of n bytes); error -> Err.
+    {
+        const int S_FD = -8, S_MAX = -16, S_BUF = -24, S_N = -32;
+        std::string lPositive = a.newLabel("trw_positive");
+        std::string lDoRead = a.newLabel("trw_doread");
+        std::string lInitOk = a.newLabel("trw_initok");
+        std::string lLoop = a.newLabel("trw_loop");
+        std::string lRecvOk = a.newLabel("trw_recvok");
+        std::string lRecvZero = a.newLabel("trw_recvzero");
+        std::string lRet = a.newLabel("trw_ret");
+        a.bind("h_rt_tcp_read");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x60);
+        a.mov(M(S_FD), RDI);
+        a.mov(M(S_MAX), RSI);
+        a.cmpImm(RSI, 0);
+        a.jcc(G, lPositive);
+        a.movImm(RAX, 4096);
+        a.mov(M(S_MAX), RAX);
+        a.bind(lPositive);
+        a.mov(RAX, M(S_MAX));
+        a.cmpImm(RAX, static_cast<int32_t>(kNetMaxRead));
+        a.jcc(LE, lDoRead);
+        a.movImm(RAX, kNetMaxRead);
+        a.mov(M(S_MAX), RAX);
+        a.bind(lDoRead);
+        a.mov(RDI, M(S_MAX));
+        a.call("h_rt_alloc");
+        a.mov(M(S_BUF), RAX);
+        a.call("h_rt_win_net_init");
+        a.test(RAX, RAX);
+        a.jcc(E, lInitOk);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(RSI, RAX);
+        a.neg(RSI);
+        hstr(RDI, d.sReadPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(lRet);
+        a.bind(lInitOk);
+        a.bind(lLoop);
+        a.mov(RCX, M(S_FD));
+        a.mov(RDX, M(S_BUF));
+        a.mov(R8, M(S_MAX));
+        a.xor_(R9, R9);
+        a.call("__imp_recv");
+        a.movsx32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(G, lRecvOk);
+        a.jcc(E, lRecvZero);
+        a.call("__imp_WSAGetLastError");
+        a.mov32(RAX, RAX);
+        a.cmpImm(RAX, 10004);  // WSAEINTR
+        a.jcc(E, lLoop);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(RSI, RAX);
+        a.neg(RSI);
+        hstr(RDI, d.sReadPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(lRet);
+        a.bind(lRecvOk);
+        a.mov(M(S_N), RAX);
+        a.mov(RDI, M(S_BUF));
+        a.mov(RSI, M(S_N));
+        a.call("h_rt_tcp_str_from_buf");
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(lRet);
+        a.bind(lRecvZero);
+        hstr(RSI, d.sEmpty);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_tcp_make_block");
+        a.bind(lRet);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_write(RDI=fd Int, RSI=data String) -> RAX = Result<Unit, String>
+    // Loop send() until all bytes are sent; partial writes continue, WSAEINTR
+    // is retried, send() == 0 ends the loop as Ok(Unit).  A peer-closed send
+    // error is mapped to EPIPE "Broken pipe" (Linux parity).
+    {
+        const int S_FD = -8, S_PTR = -16, S_LEN = -24, S_OFF = -32;
+        std::string lInitOk = a.newLabel("tww_initok");
+        std::string lLoop = a.newLabel("tww_loop");
+        std::string lChunkOk = a.newLabel("tww_chunkok");
+        std::string lDone = a.newLabel("tww_done");
+        std::string lSent = a.newLabel("tww_sent");
+        std::string lRet = a.newLabel("tww_ret");
+        a.bind("h_rt_tcp_write");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x80);
+        a.mov(M(S_FD), RDI);
+        a.mov(M(S_PTR), RSI);
+        a.mov(RAX, Mem::at(RSI, -8));
+        a.mov(M(S_LEN), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(M(S_OFF), RAX);
+        a.call("h_rt_win_net_init");
+        a.test(RAX, RAX);
+        a.jcc(E, lInitOk);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(RSI, RAX);
+        a.neg(RSI);
+        hstr(RDI, d.sWritePrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(lRet);
+        a.bind(lInitOk);
+        a.bind(lLoop);
+        a.mov(R10, M(S_OFF));
+        a.mov(R11, M(S_LEN));
+        a.cmp(R10, R11);
+        a.jcc(GE, lDone);
+        a.mov(RCX, M(S_FD));
+        a.mov(RDX, M(S_PTR));
+        a.add(RDX, R10);
+        a.mov(R8, R11);
+        a.sub(R8, R10);
+        a.movImm(R9, 0x7fffffff);
+        a.cmp(R8, R9);
+        a.jcc(LE, lChunkOk);
+        a.mov(R8, R9);
+        a.bind(lChunkOk);
+        a.xor_(R9, R9);
+        a.call("__imp_send");
+        a.movsx32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(G, lSent);
+        a.jcc(E, lDone);
+        a.call("__imp_WSAGetLastError");
+        a.mov32(RAX, RAX);
+        a.cmpImm(RAX, 10004);  // WSAEINTR
+        a.jcc(E, lLoop);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno_send");
+        a.mov(RSI, RAX);
+        a.neg(RSI);
+        hstr(RDI, d.sWritePrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(lRet);
+        a.bind(lSent);
+        a.mov(R10, M(S_OFF));
+        a.add(R10, RAX);
+        a.mov(M(S_OFF), R10);
+        a.jmp(lLoop);
+        a.bind(lDone);
+        a.xor_(RDI, RDI);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_tcp_make_block");
+        a.bind(lRet);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_close(RDI=fd Int) -> RAX = Result<Unit, String>
+    {
+        const int S_FD = -8;
+        std::string lInitOk = a.newLabel("tcw_initok");
+        std::string lFail = a.newLabel("tcw_fail");
+        std::string lRet = a.newLabel("tcw_ret");
+        a.bind("h_rt_tcp_close");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x40);
+        a.mov(M(S_FD), RDI);
+        a.call("h_rt_win_net_init");
+        a.test(RAX, RAX);
+        a.jcc(E, lInitOk);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(RSI, RAX);
+        a.neg(RSI);
+        hstr(RDI, d.sClosePrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(lRet);
+        a.bind(lInitOk);
+        a.mov(RCX, M(S_FD));
+        a.call("__imp_closesocket");
+        a.movsx32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(NE, lFail);
+        a.xor_(RDI, RDI);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(lRet);
+        a.bind(lFail);
+        a.call("__imp_WSAGetLastError");
+        a.mov32(RAX, RAX);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(RSI, RAX);
+        a.neg(RSI);
+        hstr(RDI, d.sClosePrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.bind(lRet);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_win_tcp_connect_candidates(RDI=ws, RSI=port) -> RAX=fd or -1,
+    // RDX=positive Linux errno.  Tries every candidate in order (IPv4 first,
+    // then IPv6) until connect() succeeds; failed sockets are closed.  A
+    // socket() error is recorded only when no earlier connect error exists
+    // (same policy as Linux).
+    {
+        const int S_WS = -8, S_PORT = -16, S_COUNT = -24, S_I = -32, S_ERRNO = -40,
+                  S_FD = -48, S_CAND = -56, S_ADDRLEN = -64, S_FAMILY = -72,
+                  S_ADDR = -128;
+        std::string iLoop = a.newLabel("ccw_loop");
+        std::string iNext = a.newLabel("ccw_next");
+        std::string allFailed = a.newLabel("ccw_allfail");
+        std::string haveErr = a.newLabel("ccw_haveerr");
+        std::string success = a.newLabel("ccw_success");
+        std::string isV6 = a.newLabel("ccw_isv6");
+        std::string doSocket = a.newLabel("ccw_socket");
+        std::string socketFail = a.newLabel("ccw_sockfail");
+        std::string ret = a.newLabel("ccw_ret");
+        a.bind("h_rt_win_tcp_connect_candidates");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x100);
+        a.mov(M(S_WS), RDI);
+        a.mov(M(S_PORT), RSI);
+        a.mov(RAX, Mem::at(RDI, kNetOffCands));
+        a.mov(M(S_COUNT), RAX);
+        a.xor_(RAX, RAX);
+        a.mov(M(S_I), RAX);
+        a.mov(M(S_ERRNO), RAX);
+        a.bind(iLoop);
+        a.mov(R8, M(S_I));
+        a.mov(R9, M(S_COUNT));
+        a.cmp(R8, R9);
+        a.jcc(GE, allFailed);
+        a.mov(RAX, R8);
+        a.imulImm(RAX, 24);
+        a.mov(R10, M(S_WS));
+        a.lea(R10, R10, kNetOffCands + 8);
+        a.add(R10, RAX);
+        a.mov(M(S_CAND), R10);
+        a.mov(R11, Mem::at(R10, 0));
+        a.mov(M(S_FAMILY), R11);
+        // zero the 32-byte sockaddr buffer at RBP-128
+        a.xor_(RAX, RAX);
+        a.mov(M(S_ADDR), RAX);
+        a.mov(M(S_ADDR + 8), RAX);
+        a.mov(M(S_ADDR + 16), RAX);
+        a.mov(M(S_ADDR + 24), RAX);
+        a.cmpImm(R11, 4);
+        a.jcc(NE, isV6);
+        // sockaddr_in {AF_INET=2, htons(port), addr, pad}
+        a.movImm(RAX, 2);
+        a.strb(RAX, M(S_ADDR));
+        a.movImm(RAX, 16);
+        a.mov(M(S_ADDRLEN), RAX);
+        a.mov(RAX, M(S_PORT));
+        a.shrImm(RAX, 8);
+        a.strb(RAX, M(S_ADDR + 2));
+        a.mov(RAX, M(S_PORT));
+        a.andImm(RAX, 255);
+        a.strb(RAX, M(S_ADDR + 3));
+        for (int k = 0; k < 4; ++k) {
+            a.mov(R8, M(S_CAND));
+            a.ldrb(RAX, Mem::at(R8, 8 + k));
+            a.strb(RAX, M(S_ADDR + 4 + k));
+        }
+        a.movImm(RAX, 2);
+        a.mov(M(S_FAMILY), RAX);
+        a.jmp(doSocket);
+        a.bind(isV6);
+        // sockaddr_in6 {AF_INET6=23, port, flowinfo=0, addr[16], scope=0}
+        a.movImm(RAX, 23);
+        a.strb(RAX, M(S_ADDR));
+        a.movImm(RAX, 28);
+        a.mov(M(S_ADDRLEN), RAX);
+        a.mov(RAX, M(S_PORT));
+        a.shrImm(RAX, 8);
+        a.strb(RAX, M(S_ADDR + 2));
+        a.mov(RAX, M(S_PORT));
+        a.andImm(RAX, 255);
+        a.strb(RAX, M(S_ADDR + 3));
+        a.mov(R8, M(S_CAND));
+        a.mov(R11, Mem::at(R8, 8));
+        a.mov(M(S_ADDR + 8), R11);
+        a.mov(R11, Mem::at(R8, 16));
+        a.mov(M(S_ADDR + 16), R11);
+        a.movImm(RAX, 23);
+        a.mov(M(S_FAMILY), RAX);
+        a.bind(doSocket);
+        // socket(family, SOCK_STREAM=1, 0)
+        a.mov(RCX, M(S_FAMILY));
+        a.mov32Imm(RDX, 1);
+        a.xor_(R8, R8);
+        a.call("__imp_socket");
+        a.cmpImm(RAX, -1);
+        a.jcc(E, socketFail);
+        a.mov(M(S_FD), RAX);
+        // connect(fd, &sockaddr, addrlen)
+        a.mov(RCX, RAX);
+        a.lea(RDX, M(S_ADDR));
+        a.mov(R8, M(S_ADDRLEN));
+        a.call("__imp_connect");
+        a.movsx32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(E, success);
+        a.call("__imp_WSAGetLastError");
+        a.mov32(RAX, RAX);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(M(S_ERRNO), RAX);  // connect errors always overwrite
+        a.mov(RCX, M(S_FD));
+        a.call("__imp_closesocket");
+        a.jmp(iNext);
+        a.bind(socketFail);
+        a.call("__imp_WSAGetLastError");
+        a.mov32(RAX, RAX);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(R8, M(S_ERRNO));
+        a.test(R8, R8);
+        a.jcc(NE, iNext);
+        a.mov(M(S_ERRNO), RAX);
+        a.bind(iNext);
+        a.mov(R8, M(S_I));
+        a.inc(R8);
+        a.mov(M(S_I), R8);
+        a.jmp(iLoop);
+        a.bind(success);
+        a.mov(RAX, M(S_FD));
+        a.xor_(RDX, RDX);
+        a.jmp(ret);
+        a.bind(allFailed);
+        a.mov(RDX, M(S_ERRNO));
+        a.test(RDX, RDX);
+        a.jcc(NE, haveErr);
+        a.movImm(RDX, 111);  // ECONNREFUSED fallback (like Linux)
+        a.bind(haveErr);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.bind(ret);
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    }
+
+    // h_rt_tcp_connect(RDI=host String, RSI=port Int) -> RAX = Result<Int, String>
+    // 7488-byte frame: 32-byte shadow space, 32-byte outgoing reserve, the
+    // 6936-byte resolver workspace at [rsp+0x40], locals at [rbp-8..-128].
+    {
+        const int S_HOST = -8, S_PORT = -16, S_WS = -24, S_RES = -32, S_NODE = -40,
+                  S_PASS = -48, S_ADDED = -56, S_TARGET = -72, S_HINTS = -128;
+        std::string badPort = a.newLabel("tcnw_badport");
+        std::string badHost = a.newLabel("tcnw_badhost");
+        std::string initOk = a.newLabel("tcnw_initok");
+        std::string k2 = a.newLabel("tcnw_k2");
+        std::string k3 = a.newLabel("tcnw_k3");
+        std::string k4 = a.newLabel("tcnw_k4");
+        std::string resolved = a.newLabel("tcnw_resolved");
+        std::string connFail = a.newLabel("tcnw_connfail");
+        std::string ret = a.newLabel("tcnw_ret");
+        std::string passLoop = a.newLabel("tcnw_pass");
+        std::string passReady = a.newLabel("tcnw_famready");
+        std::string nodeLoop = a.newLabel("tcnw_node");
+        std::string nodeNext = a.newLabel("tcnw_nodenext");
+        std::string v6cand = a.newLabel("tcnw_v6cand");
+        std::string candDone = a.newLabel("tcnw_canddone");
+        std::string passNext = a.newLabel("tcnw_passnext");
+        a.bind("h_rt_tcp_connect");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 0x1d40);  // 7488 bytes; RSP%16==0 at every call
+        a.mov(M(S_HOST), RDI);
+        a.mov(M(S_PORT), RSI);
+        a.test(RSI, RSI);
+        a.jcc(S, badPort);
+        a.cmpImm(RSI, 65535);
+        a.jcc(G, badPort);
+        a.lea(RAX, Mem::at(RSP, 0x40));
+        a.mov(M(S_WS), RAX);
+        // Fresh resolver workspace: clear the candidate count (the stack
+        // frame is reused across tcp_connect calls).
+        a.xor_(RCX, RCX);
+        a.mov(Mem::at(RAX, kNetOffCands), RCX);
+        // prepare_host(ws, host bytes, host length)
+        a.mov(RDI, RAX);
+        a.mov(RSI, M(S_HOST));
+        a.mov(RDX, M(S_HOST));
+        a.mov(RDX, Mem::at(RDX, -8));
+        a.call("h_rt_tcp_prepare_host");
+        a.test(RAX, RAX);
+        a.jcc(E, badHost);
+        a.call("h_rt_win_net_init");
+        a.test(RAX, RAX);
+        a.jcc(E, initOk);
+        a.mov(RDI, RAX);
+        a.call("h_rt_win_wsa_errno");
+        a.mov(RDX, RAX);
+        a.jmp(connFail);
+        a.bind(initOk);
+        a.mov(R8, M(S_WS));
+        a.mov(R9, Mem::at(R8, kNetOffKind));
+        a.cmpImm(R9, 1);
+        a.jcc(NE, k2);
+        a.mov(RDI, R8);
+        a.movImm(RSI, 4);
+        a.mov(RDX, R8);
+        a.addImm(RDX, kNetOffLitAddr);
+        a.call("h_rt_tcp_add_cand");
+        a.jmp(resolved);
+        a.bind(k2);
+        a.cmpImm(R9, 2);
+        a.jcc(NE, k3);
+        // IPv4-mapped IPv6 literal (::ffff:a.b.c.d): Windows does not allow
+        // an AF_INET6 socket to connect to a v4-mapped address
+        // (WSAEADDRNOTAVAIL), so translate it to an AF_INET candidate to
+        // keep Linux semantics.
+        {
+            std::string mapped = a.newLabel("tcnw_v4mapped");
+            std::string notMapped = a.newLabel("tcnw_notmapped");
+            a.mov(R10, R8);
+            a.addImm(R10, kNetOffLitAddr);
+            a.xor_(RCX, RCX);
+            a.bind(mapped);
+            a.ldrb(RAX, Mem::indexed(R10, RCX, 1, 0));
+            a.test(RAX, RAX);
+            a.jcc(NE, notMapped);
+            a.inc(RCX);
+            a.cmpImm(RCX, 10);
+            a.jcc(L, mapped);
+            a.ldrb(RAX, Mem::at(R10, 10));
+            a.cmpImm(RAX, 255);
+            a.jcc(NE, notMapped);
+            a.ldrb(RAX, Mem::at(R10, 11));
+            a.cmpImm(RAX, 255);
+            a.jcc(NE, notMapped);
+            a.mov(RDI, R8);
+            a.movImm(RSI, 4);
+            a.mov(RDX, R10);
+            a.addImm(RDX, 12);
+            a.call("h_rt_tcp_add_cand");
+            a.jmp(resolved);
+            a.bind(notMapped);
+        }
+        a.mov(RDI, R8);
+        a.movImm(RSI, 6);
+        a.mov(RDX, R8);
+        a.addImm(RDX, kNetOffLitAddr);
+        a.call("h_rt_tcp_add_cand");
+        a.jmp(resolved);
+        a.bind(k3);
+        a.cmpImm(R9, 3);
+        a.jcc(NE, k4);
+        a.mov(RDI, R8);
+        a.movImm(RSI, 4);
+        a.leaSymbol(RDX, "h_net_addr_v4_loopback");
+        a.call("h_rt_tcp_add_cand");
+        a.mov(RDI, M(S_WS));
+        a.movImm(RSI, 6);
+        a.leaSymbol(RDX, "h_net_addr_v6_loopback");
+        a.call("h_rt_tcp_add_cand");
+        a.jmp(resolved);
+        a.bind(k4);
+        // Hostname: getaddrinfo (Windows OS resolver / hosts file) with
+        // hints {ai_family=AF_UNSPEC, ai_socktype=SOCK_STREAM}.
+        a.xor_(RAX, RAX);
+        for (int off = S_HINTS; off <= S_HINTS + 40; off += 8) a.mov(M(off), RAX);
+        a.movImm(RAX, 1);
+        a.mov32(M(S_HINTS + 8), RAX);  // ai_socktype at hints+8
+        // NUL-terminate the normalized host in the workspace.
+        a.mov(R8, M(S_WS));
+        a.addImm(R8, kNetOffHost);
+        a.mov(R9, M(S_WS));
+        a.mov(R9, Mem::at(R9, kNetOffHostLen));
+        a.add(R8, R9);
+        a.xor_(RAX, RAX);
+        a.strb(RAX, Mem::at(R8, 0));
+        // getaddrinfo(name, NULL, &hints, &res)
+        a.mov(RCX, M(S_WS));
+        a.addImm(RCX, kNetOffHost);
+        a.xor_(RDX, RDX);
+        a.lea(R8, M(S_HINTS));
+        a.lea(R9, M(S_RES));
+        a.call("__imp_getaddrinfo");
+        a.mov32(RAX, RAX);
+        a.test(RAX, RAX);
+        a.jcc(NE, badHost);
+        // Two passes over the result list: AF_INET candidates first, then
+        // AF_INET6 (Linux resolver order: A before AAAA).
+        a.xor_(RAX, RAX);
+        a.mov(M(S_ADDED), RAX);
+        a.mov(M(S_PASS), RAX);
+        a.bind(passLoop);
+        a.mov(RAX, M(S_PASS));
+        a.movImm(R9, 2);  // AF_INET
+        a.cmpImm(RAX, 0);
+        a.jcc(E, passReady);
+        a.movImm(R9, 23);  // AF_INET6 (Windows)
+        a.bind(passReady);
+        a.mov(M(S_TARGET), R9);
+        a.mov(RAX, M(S_RES));
+        a.mov(M(S_NODE), RAX);
+        a.bind(nodeLoop);
+        a.mov(R10, M(S_NODE));
+        a.test(R10, R10);
+        a.jcc(E, passNext);
+        a.mov32(RAX, Mem::at(R10, 4));  // ai_family
+        a.mov(R8, M(S_TARGET));
+        a.cmp(RAX, R8);
+        a.jcc(NE, nodeNext);
+        a.mov(RAX, Mem::at(R10, 32));  // ai_addr
+        a.test(RAX, RAX);
+        a.jcc(E, nodeNext);
+        a.cmpImm(R8, 2);
+        a.jcc(NE, v6cand);
+        a.mov(RDI, M(S_WS));
+        a.movImm(RSI, 4);
+        a.addImm(RAX, 4);  // sin_addr at sockaddr_in+4
+        a.mov(RDX, RAX);
+        a.call("h_rt_tcp_add_cand");
+        a.jmp(candDone);
+        a.bind(v6cand);
+        a.mov(RDI, M(S_WS));
+        a.movImm(RSI, 6);
+        a.addImm(RAX, 8);  // sin6_addr at sockaddr_in6+8
+        a.mov(RDX, RAX);
+        a.call("h_rt_tcp_add_cand");
+        a.bind(candDone);
+        a.movImm(RAX, 1);
+        a.mov(M(S_ADDED), RAX);
+        a.bind(nodeNext);
+        a.mov(R10, M(S_NODE));
+        a.mov(RAX, Mem::at(R10, 40));  // ai_next
+        a.mov(M(S_NODE), RAX);
+        a.jmp(nodeLoop);
+        a.bind(passNext);
+        a.mov(RAX, M(S_PASS));
+        a.inc(RAX);
+        a.mov(M(S_PASS), RAX);
+        a.cmpImm(RAX, 2);
+        a.jcc(L, passLoop);
+        a.mov(RCX, M(S_RES));
+        a.call("__imp_freeaddrinfo");
+        a.mov(RAX, M(S_ADDED));
+        a.test(RAX, RAX);
+        a.jcc(E, badHost);
+        a.bind(resolved);
+        a.mov(RDI, M(S_WS));
+        a.mov(RSI, M(S_PORT));
+        a.call("h_rt_win_tcp_connect_candidates");
+        a.test(RAX, RAX);
+        a.jcc(S, connFail);
+        a.mov(RSI, RAX);
+        a.xor_(RDI, RDI);
+        a.call("h_rt_tcp_make_block");
+        a.jmp(ret);
+        a.bind(connFail);
+        a.mov(RSI, RDX);
+        a.neg(RSI);
+        hstr(RDI, d.sConnectPrefix);
+        a.call("h_rt_tcp_make_errno");
+        a.jmp(ret);
+        a.bind(badPort);
+        hstr(RDI, d.sConnInvalidPort);
+        a.call("h_rt_tcp_make_err1");
+        a.jmp(ret);
+        a.bind(badHost);
+        hstr(RDI, d.sCannotResolve);
+        a.mov(RSI, M(S_HOST));
         a.call("h_rt_str_concat");
         a.mov(RSI, RAX);
         a.movImm(RDI, 1);
@@ -20128,10 +21139,15 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
         emitX64ThreadRuntime(a, data);
     }
 
-    // TCP / DNS / IPv6 networking helpers (see emitX64NetRuntime above).
-    // Linux syscalls only; the Windows target rejects the tcp_* builtins at
-    // code-generation time and never emits these helpers.
-    if (target != X64Target::Windows) emitX64NetRuntime(a);
+    // TCP / DNS / IPv6 networking helpers.  Linux emits the syscall-only
+    // resolver/DNS runtime (emitX64NetRuntime); Windows (W3) emits the
+    // Winsock 2 runtime (emitX64WinNetRuntime) sharing the portable host
+    // classification/error-text helpers above.
+    if (target == X64Target::Windows) {
+        emitX64WinNetRuntime(a);
+    } else {
+        emitX64NetRuntime(a);
+    }
 }
 
 void emitX64Start(Asm& a, X64Target target, const X64RuntimeHooks& hooks) {

@@ -6,16 +6,16 @@ Local checks (no Windows needed):
   * builds every tests/windows/*.hy fixture with
         build/hydrogen build <file.hy> --target=x86_64-windows -o <file>.exe
     and parses the produced PE32+ image independently (headers, sections,
-    import directory / ILT / IAT / hint-name entries, KERNEL32 + SHELL32
-    functions, 8-byte `FF 25 rel32` stubs and their IAT targets, the h_entry
+    import directory / ILT / IAT / hint-name entries, KERNEL32 + SHELL32 +
+    WS2_32 functions, 8-byte `FF 25 rel32` stubs and their IAT targets, the h_entry
     instruction sequence and its ExitProcess call, no relocations/ASLR
     bits, ...);
   * CLI surface: --target aliases and default `<name>.exe` output, the
     `x86_64-linux` ELF target still produces an ELF, `run`/`test` diagnostics
     for Windows targets, W1 builtins building for Windows (args/env/stdin/
     files/time/clock/exec), W2 threads/Channel/JoinHandle/test-mode builds
-    (`hydrogen build --test-mode`), sync/W3/FFI rejections staying clear,
-    unknown-target help;
+    (`hydrogen build --test-mode`), W3 Winsock TCP/DNS/IPv6 builds, sync/FFI
+    rejections staying clear, unknown-target help;
   * compiles and runs tests/tools/x64_pe_test.cpp (buildPe64 unit test:
     fixups, stubs, DIR64 relocation path, RIP-relative movAbs, error paths).
 
@@ -58,12 +58,16 @@ FIXTURES = [
     "json", "args", "env", "stdin", "files", "time", "clock", "exec",
     "threads", "channel", "bounded_blocking", "worker_panic", "channel_closed_panic",
     "testmode_pass", "testmode_mixed", "testmode_empty",
+    "tcp", "tcp_bulk", "tcp_peer_closed", "tcp_errors", "tcp_numeric_hosts",
+    "tcp_localhost", "tcp_repeated_connect",
 ]
 GOLDEN_FIXTURES = [
     "hello", "panic", "assert", "exit_code", "eprintln", "utf8", "empty", "pure",
     "json", "args", "env", "stdin", "files", "time", "clock", "exec",
     "threads", "channel", "bounded_blocking", "worker_panic", "channel_closed_panic",
     "testmode_pass", "testmode_mixed", "testmode_empty",
+    "tcp", "tcp_bulk", "tcp_peer_closed", "tcp_errors", "tcp_numeric_hosts",
+    "tcp_localhost", "tcp_repeated_connect",
 ]
 # Built with `hydrogen build --test-mode` (the test-block runner is the program).
 TESTMODE_FIXTURES = ["testmode_pass", "testmode_mixed", "testmode_empty"]
@@ -83,7 +87,11 @@ KERNEL32_IMPORTS = [
     "WakeAllConditionVariable", "SleepConditionVariableSRW",
 ]
 SHELL32_IMPORTS = ["CommandLineToArgvW"]
-ALL_IMPORTS = KERNEL32_IMPORTS + SHELL32_IMPORTS
+WS2_32_IMPORTS = [
+    "WSAStartup", "socket", "bind", "listen", "accept", "recv", "send",
+    "closesocket", "connect", "getaddrinfo", "freeaddrinfo", "WSAGetLastError",
+]
+ALL_IMPORTS = KERNEL32_IMPORTS + SHELL32_IMPORTS + WS2_32_IMPORTS
 
 
 class Results:
@@ -303,7 +311,8 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
               pe.dir(5) == (0, 0) and (pe.coff_chars & 0x0001) != 0
               and (pe.dll_chars & 0x0060) == 0 and (pe.dll_chars & 0x0100) != 0,
               f"reloc={pe.dir(5)} coff=0x{pe.coff_chars:x} dll={pe.dll_chars:x}")
-    # Import table: exactly KERNEL32 (W0 + W1) and SHELL32 (CommandLineToArgvW).
+    # Import table: exactly KERNEL32 (W0 + W1 + W2), SHELL32
+    # (CommandLineToArgvW) and WS2_32 (W3 Winsock TCP/DNS/IPv6).
     try:
         imports = pe.imports()
         imp_err = ""
@@ -312,15 +321,16 @@ def check_pe(res: Results, name: str, data: bytes) -> None:
         imp_err = str(e)
     got_pairs = sorted((i["dll"], i["function"]) for i in imports)
     want_pairs = sorted([("KERNEL32.dll", f) for f in KERNEL32_IMPORTS]
-                        + [("SHELL32.dll", f) for f in SHELL32_IMPORTS])
+                        + [("SHELL32.dll", f) for f in SHELL32_IMPORTS]
+                        + [("WS2_32.dll", f) for f in WS2_32_IMPORTS])
     res.check(p + "imports",
               not imp_err and got_pairs == want_pairs
-              and pe.dir(1)[1] == 20 * (3),  # 2 DLLs + terminator
+              and pe.dir(1)[1] == 20 * (4),  # 3 DLLs + terminator
               imp_err or f"imports={[(i['dll'], i['function']) for i in imports]} "
                          f"dir={pe.dir(1)}")
     iat_rva, iat_size = pe.dir(12)
     res.check(p + "iat-dir",
-              iat_rva != 0 and iat_size == 8 * (len(ALL_IMPORTS) + 2)
+              iat_rva != 0 and iat_size == 8 * (len(ALL_IMPORTS) + 3)
               and iat_rva % 8 == 0
               and all(iat_rva <= i["iat_rva"] < iat_rva + iat_size for i in imports)
               and len({i["iat_rva"] for i in imports}) == len(imports),
@@ -556,7 +566,7 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
             tm_ok = b" passed, " in raw and b" failed\n" in raw
         res.check("cli/test-mode-build", tm_ok,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
-        # Sync primitives stay clearly rejected (W3+ / systems slice).
+        # Sync primitives stay clearly rejected (systems slice / later).
         sync_hy = cli / "uses_sync.hy"
         sync_hy.write_text('fn main() {\n    let m = Mutex::new(1)\n'
                            '    let g = m.lock()\n    println("{}", g.get())\n}\n',
@@ -568,12 +578,18 @@ def test_local(res: Results, tmp: pathlib.Path, fixtures: list[str]) -> dict[str
                   and "not supported by the x86_64-windows target yet" in p.stderr,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         tcp_hy = cli / "uses_tcp.hy"
-        tcp_hy.write_text('fn main() {\n    let r = tcp_listen(12345)\n}\n', encoding="utf-8")
+        tcp_hy.write_text('fn main() {\n    match tcp_listen(12345) {\n'
+                          '        Result::Ok(l) => { tcp_close(l); println("ok") }\n'
+                          '        Result::Err(e) => println("err {}", e),\n    }\n}\n',
+                          encoding="utf-8")
         tcp_exe = cli / "uses_tcp.exe"
         p = run([str(HYDROGEN), "build", str(tcp_hy), f"--target={TARGET}", "-o", str(tcp_exe)])
-        res.check("cli/tcp-rejected",
-                  p.returncode != 0 and not tcp_exe.exists()
-                  and "builtin 'tcp_listen' is not supported by the x86_64-windows target yet (planned for W3)" in p.stderr,
+        tcp_bytes = tcp_exe.read_bytes() if tcp_exe.exists() else b""
+        res.check("cli/w3-tcp-builds",
+                  p.returncode == 0 and tcp_exe.exists()
+                  and tcp_bytes[:2] == b"MZ"
+                  and b"WS2_32.dll" in tcp_bytes and b"getaddrinfo" in tcp_bytes
+                  and "planned for W3" not in p.stderr,
                   f"rc={p.returncode} stderr={p.stderr.strip()}")
         extern_hy = cli / "uses_extern.hy"
         extern_hy.write_text('extern "C" fn abs(x: Int) -> Int\n\nfn main() {\n    println("{}", 1)\n}\n',

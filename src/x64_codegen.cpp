@@ -8410,13 +8410,8 @@ struct X64Codegen::Impl {
         }
         if (name == "tcp_listen" || name == "tcp_accept" || name == "tcp_read" ||
             name == "tcp_write" || name == "tcp_close" || name == "tcp_connect") {
-            // Networking is Linux-only: the Windows target's runtime has no
-            // Winsock implementation and must never emit Linux syscall
-            // helpers into a PE image (planned for W3).
-            if (target_ == X64Target::Windows) {
-                unsupported(e->loc, "builtin '" + name +
-                                        "' is not supported by the x86_64-windows target yet (planned for W3)");
-            }
+            // Shared calling logic on both targets: Linux calls the syscall
+            // runtime, Windows calls the Winsock 2 runtime (W3).
             if (name == "tcp_listen") {
                 need(1);
                 evalExpr(e->args[0]);
@@ -11380,8 +11375,8 @@ struct X64Codegen::Impl {
         if (windows) {
             // Import table: exactly the KERNEL32/SHELL32 entry points used by
             // the Windows runtime (W0 write/exit/alloc + W1 args/stdin/env/
-            // files/clocks/exec + W2 threads/TLS/SRW/condition variables);
-            // no CRT, TEB or GS access.
+            // files/clocks/exec + W2 threads/TLS/SRW/condition variables +
+            // W3 Winsock TCP/DNS/IPv6); no CRT, TEB or GS access.
             std::vector<pe64::ImportLibrary> imports = {
                 {"KERNEL32.dll",
                  {"ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc",
@@ -11397,6 +11392,10 @@ struct X64Codegen::Impl {
                   "ReleaseSRWLockExclusive", "WakeAllConditionVariable",
                   "SleepConditionVariableSRW"}},
                 {"SHELL32.dll", {"CommandLineToArgvW"}},
+                {"WS2_32.dll",
+                 {"WSAStartup", "socket", "bind", "listen", "accept", "recv",
+                  "send", "closesocket", "connect", "getaddrinfo",
+                  "freeaddrinfo", "WSAGetLastError"}},
             };
             pe64::Options options;
             auto img = a_.buildPe64("h_entry", imports, options);
