@@ -5,8 +5,8 @@
 
 ## 0. 发布前必须全部为 PASS
 
-- [ ] 本地门禁：`python3 tests/release_check.py --full`（build / fmt / run_tests / native_diff / x64 suite / corpus audit / stability / large-frame / games 38 项 / Windows 结构 174 项 / remote selftest 20 项 / x64 selftest / sanitizers / fuzz / x64-math / pe64-selftest）
-- [ ] 远程门禁：`python3 tests/release_check.py --remote-host win --require-remote`（WSL2 真实 x86-64：x64 107+、run+probes 102+；真实 Windows：W0–W5 夹具与 `tests/windows/run_windows_tests.py`）
+- [ ] 本地门禁：`python3 tests/release_check.py --full`（build / fmt / run_tests / native_diff / x64 suite / corpus audit / stability / large-frame / games 38 项 / Windows 289 项 / remote selftest 20 项 / x64 selftest / sanitizers / fuzz / x64-math / pe64-selftest）
+- [ ] 远程门禁：`python3 tests/release_check.py --remote-host win --require-remote`（WSL2 真实 x86-64：x64 251、corpus 194；真实 Windows：W0–W5 夹具与 `tests/windows/run_windows_tests.py`）
 - [ ] 1.0 L0 能力清单（[1.0_PLAN.md](1.0_PLAN.md) §3–§5、§11）：语言/类型系统、标准库、系统编程语言能力、应用/游戏 profile、Windows x86-64、工具链；未完成 L1 项在发布说明中明确列出
 - [ ] 三目标验证：Linux ARM64（真实主机）、Linux x86-64（真实主机或 WSL2 真实内核 + 裸机记录）、Windows x86-64（SSH 真机）；平台差异与未支持项在 `docs/CROSS_PLATFORM.md` / `docs/SPEC.md` 公开记录
 - [ ] 游戏/图形：`tests/games/run_game_tests.py` 28 项通过（无头帧缓冲像素 golden 与资源编解码）；Linux X11/ALSA 与 Windows GDI/WinMM 交互桌面手动验证记录（SSH Session 0 不算窗口/音频交互验证）；音频输出为 L1，未完成项列入发布说明

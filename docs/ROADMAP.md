@@ -50,7 +50,7 @@
 - 性能（PERF_PLAN P0/P1/P2）：fib/调用与递归优化、边界检查消除、Map 哈希、字符串构建器、更多寄存器/目标导向代码生成、内联/循环优化等；目标接近 C++ 参考并在更多场景稳定快于 Go/Java（Array<Bool> 位打包已完成，见 0.5.0-dev）
 - 新功能（默认顺序：语言特性→标准库→工具链）：trait 默认方法、`dyn Trait`、关联类型、泛型 trait 方法、`impl Trait`、迭代器协议（`Box<T>`/递归类型与 range/struct 模式已在 ARM64 落地）；有界 channel/结构化并发；正则/HTTP/日期时间/压缩/日志；LSP 补全/重命名、调试器 DWARF 等
 - 切换默认后端并**彻底移除 C++ 后端**（固化 golden、删除 `codegen.cpp`/`h_runtime.hpp`/embed 流程，H 仅原生后端）
-- x86-64 Linux 原生后端：阶段三 e（Map、IO/时间/进程/环境 + JSON 已完成；251 项测试；聚合/枚举/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发/默认方法、实例/静态方法、Float/聚合格式化、位精确数学、String 完整方法、Array 非闭包方法、const、args、动态格式、eprintln、if let/while let）；x64 语言面除数组模式/Set 外全部完成（迭代器协议、关联类型/泛型 trait 方法、同步原语、系统编程切片已接入，语料 182/194 匹配；FFI/Box/dyn/范围/结构体模式/线程/网络已完成）并在真实 x86-64 裸机验证 → x86-64 Windows 目标（W0 已完成并真机验证；W1–W5 待做）→ 自举
+- x86-64 Linux 原生后端：阶段三 e（Map、IO/时间/进程/环境 + JSON 已完成；251 项测试；聚合/枚举/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发/默认方法、实例/静态方法、Float/聚合格式化、位精确数学、String 完整方法、Array 非闭包方法、const、args、动态格式、eprintln、if let/while let）；x64 语言面除数组模式/Set 外全部完成（迭代器协议、关联类型/泛型 trait 方法、同步原语、系统编程切片已接入，语料 182/194 匹配；FFI/Box/dyn/范围/结构体模式/线程/网络已完成）并在真实 x86-64 裸机验证 → x86-64 Windows 目标（W0+W1 已完成并真机验证；W2–W5 待做）→ 自举
 
 ---
 

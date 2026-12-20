@@ -113,6 +113,21 @@
 - PE 元数据加固（`src/pe64.*`）：确定性 PE CheckSum（16 位折叠和 + 文件长度，写入 `opt+64`）；默认生成 `.rsrc` 章节（RT_VERSION id 1：VS_VERSION_INFO 1.0.0.0 + 字符串；RT_MANIFEST id 1：asInvoker/uiAccess=false/supportedOS Win7–11/dpiAware/longPathAware 清单）；`Options::addDefaultResources`/`computeChecksum`/版本四元组可配置；资源目录树/校验和可独立解析验证。`make test-pe64` **1082 C++ / 3802 Python / 10 夹具**；`pe_checksum`/资源树/清单/toggle/确定性测试；PE 自测含 6→10 golden（旧夹具关闭资源以保持字节稳定）。
 - 合并后 Windows 目标：共享 `Json` 运行时可用（`tests/windows/json.hy`）；IO/时间/进程 builtin 明确拒绝（W1 待做）；`tests/tools/x64_pe_test.cpp` 60 项、`run_windows_tests.py` 本地 **174 passed**（含 `json.hy` 夹具）；真实 Windows 复验待主机开机（PE 加固与 JSON 夹具在真机上待验）。
 
+### Added — Windows W1：args/stdin/env/文件/时间/exec（KERNEL32+SHELL32，真实 Windows 验证）
+
+- 运行时（`src/x64_runtime.cpp`）：`emitX64IoRuntime` 拆分为共享可移植助手（`h_rt_realloc`、`h_rt_io_make_block/_err1/_err2/_err_num/_to_cstr`）+ Windows 专用 `emitX64WinIoRuntime`（UTF-16 助手/args/文件+env/时间/exec）；`h_rt_build_args` 在 Windows 调 `h_rt_win_init_args`。拆分后 PE 与拆分前逐字节一致（5 夹具）且行为一致。
+- `args()`：GetCommandLineW + SHELL32 `CommandLineToArgvW` + LocalFree；WideCharToMultiByte(CP_UTF8) 逐参数（空参数保留为 1 字节 NUL）→ `h_argc/h_argv`；覆盖空格、空参数、内嵌引号、反斜杠+引号、尾部反斜杠、BMP Unicode/emoji。
+- `read_line`：GetStdHandle(STD_INPUT_HANDLE)+ReadFile 字节循环；去 `\n`、保留 `\r`；EOF 有残留字节→Some(partial) 否则 None；读错误→None（Linux 语义）。
+- `env`：GetEnvironmentVariableW（长度查询+读取）UTF-16→UTF-8；缺失→None、存在但空→Some("")；Win32 名称大小写不敏感。
+- `read_file`/`write_file`：UTF-8 路径→UTF-16→CreateFileW；读经 GetFileAttributesW（目录→Ok("")、缺失→`cannot open file: <p>`）+ ReadFile 循环/倍增缓冲/CloseHandle、保留嵌入 NUL；写 CREATE_ALWAYS 截断 + WriteFile 循环 + CloseHandle 检查；错误文本与 Linux 逐字节一致（`failed to read file: <p>`/`cannot open file for writing: <p>`/`failed to write file: <p>`）。
+- 时间：`now_ms`=GetSystemTimeAsFileTime−116444736000000000 /10000（Unix 毫秒）；`monotonic_ms`=QPC*1000/QPF（整数拆分防溢出）；`clock()`=QPC 纳秒自首次调用（Linux/ARM64 语义）；`sleep_ms`：ms<=0 立即，否则 Sleep(DWORD)。
+- `exec`：MS-C 运行时风格引号拼命令行→UTF-16；CreatePipe(继承)+SetHandleInformation(read,0)+DuplicateHandle(当前进程) 继承 stdin/stderr 副本 + STARTUPINFOW{STARTF_USESTDHANDLES} + CreateProcessW + ReadFile 到 EOF（倍增缓冲）+ WaitForSingleObject(INFINITE) + GetExitCodeProcess + 关闭全部句柄；退出 0→Ok(stdout)，非零→`command failed with exit code <无符号 32 位 N>`；CreateProcessW 失败→127（Linux 候选搜索语义）；CreatePipe 失败→`pipe: failed`。覆盖 `cmd /c echo`、参数、退出 0/3、缺失命令、`exec(".",[])`、stdout/stderr 分流、子进程继承 stdin、500 行输出。
+- 导入：KERNEL32.dll 24 个函数（ExitProcess/WriteFile/GetStdHandle/VirtualAlloc/ReadFile/CreateFileW/CloseHandle/GetFileAttributesW/GetCommandLineW/LocalFree/WideCharToMultiByte/MultiByteToWideChar/GetEnvironmentVariableW/GetSystemTimeAsFileTime/QueryPerformanceCounter/QueryPerformanceFrequency/Sleep/CreateProcessW/CreatePipe/SetHandleInformation/DuplicateHandle/GetCurrentProcess/WaitForSingleObject/GetExitCodeProcess）+ SHELL32.dll `CommandLineToArgvW`；2 个 DLL 描述符 + 终止符（`.idata` dir 60、IAT 216 字节）；PE 节/入口/无重定位不变；x64_pe_test 60 项检查通过。
+- 代码生成：移除 W1 的 `planned for W1` 拒绝（args/env/read_line/read_file/write_file/now_ms/monotonic_ms/sleep_ms/exec/clock）；W2/W3/W4（spawn/JoinHandle、Channel、同步/原子/指针/布局、tcp、test 模式、FFI）保持清晰拒绝。
+- 真实 Windows（`win`，F:/H/hydrogen-remote，无 360 拦截）：`run_windows_tests.py --host win` **291 passed, 0 failed**（17 夹具 = 16 golden + 196 KiB 大输出；15 项 CLI；x64_pe_test 2）；`remote_run.py --suite x64` 可构建 **132/132**；`--suite run --filter '^run/(io|sys_builtins)\.hy$'` 2/2；新增 `.win.out` 覆盖（`tests/x64/runtime_io_edges`、`tests/x64/sys_builtins`、`tests/run/sys_builtins`：Windows 无 `/bin/sh` 等，不可启动→127）。
+- 本地：`run_tests` **594/0**；golden 385/385；x64 套件 251/0（netns 下；宿主 DSH 进程占用 39320 导致 tcp_bulk 偶发 bind 失败，非 W1 回归）；语料 194=182/12；`windows/run_windows_tests.py` 本地 **289/0**；`make test-pe64` 3802 项；sanitizer 通过（netns 下）；stability 44；fmt 通过。
+- 限制（docs/WINDOWS_BACKEND.md §10.5）：控制台代码页（重定向字节精确；交互控制台按 CP 解释）；路径 UTF-8→UTF-16 及 Win32 语义；env 名称大小写不敏感、非法 UTF-16→U+FFFD；exec 无 `/bin/sh`/ENOEXEC 回退/POSIX 工具（用 `cmd /c`，CRLF 输出）、退出码无符号 32 位、无信号文本、不可启动→127、无子进程 env/cwd 覆盖、可继承句柄复制仅单线程安全（W2 前）；时间精度 FILETIME ~1–15.6ms、sleep_ms 截断 DWORD；无新堆上限；W2–W5 未做（80 个 x64 夹具仍不可 Windows 构建）。
+
 ### Added — 系统编程 L0 钩子切片（ARM64）：`#[panic_handler]`、`#[global_allocator]`/`Allocator`、`raw_alloc`/`raw_free`
 
 - `#[panic_handler]` 标注顶层 `fn(String) -> Never`（可 `unsafe fn`；泛型/参数/返回校验）；编译期静态注册，`h_rt_panic` 直接调用 handler（x0=消息 String），默认 `panic: <msg>`+exit 101 与 worker 错误捕获路径不再发射；显式 panic、assert、越界/除零/OOM/shift/Map key/unwrap/parse/原子/同步/Channel/线程 panic 与 `hydrogen test` 均路由；若 handler 返回则 BRK。
@@ -395,7 +410,7 @@
 
 ### Known limitations（0.5.0-dev）
 
-- x86-64 Linux 为阶段三 e 完成（Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64、Box<T>/递归类型、dyn Trait、Int 范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法、同步原语 Mutex/RwLock/Condvar/Once 已完成；230 项 x64 测试、语料 172/182 金标一致；x64 语言面除 ARM64 专属的数组模式/`Set<T>` 外已无 `x64 backend:` 不支持项（系统编程切片 unsafe/裸指针/volatile/布局/原子于 2026-12-20 在 x64 完成）；仅 ARM64+qemu 与 WSL2 真实内核验证，裸机 x86-64 待测）；x86-64 Windows 为 W0（PE64 生成 + 元数据 + Win64 运行时 write/exit/alloc/entry + 共享 JSON；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106；W1–W5 待做；Box/dyn/范围/结构体模式代码已随共享 x64 后端可用）；未自举
+- x86-64 Linux 为阶段三 e 完成（Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、C/C++ FFI/动态 ELF64、Box<T>/递归类型、dyn Trait、Int 范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法、同步原语 Mutex/RwLock/Condvar/Once 已完成；230 项 x64 测试、语料 172/182 金标一致；x64 语言面除 ARM64 专属的数组模式/`Set<T>` 外已无 `x64 backend:` 不支持项（系统编程切片 unsafe/裸指针/volatile/布局/原子于 2026-12-20 在 x64 完成）；仅 ARM64+qemu 与 WSL2 真实内核验证，裸机 x86-64 待测）；x86-64 Windows 为 W0（PE64 生成 + 元数据 + Win64 运行时 write/exit/alloc/entry + 共享 JSON；真实 Windows 上 `tests/windows` 142 项 + `tests/x64` 106/106；W2–W5 待做；Box/dyn/范围/结构体模式代码已随共享 x64 后端可用）；未自举
 - 原生 TCP 仅 client 支持 IPv6，`tcp_listen` 仍 IPv4 0.0.0.0；无 TLS/DoT/DNS 缓存/search 域名；阻塞式超时重试（每 nameserver 2s）
 - FFI 仍仅主线程；C `float`/`long double`/`__int128`、结构体/枚举按值、回调/数据符号、可变参数（x64 未设置 AL）、C++ 重载/模板不自动解析；不运行 `__libc_start_main`/atexit/静态析构/flush（x64 支持栈参数，ARM64 仍 >8 参数拒绝）
 - 性能：fib 仍慢于 `-O3` C++ 约 1.8x、sieve 约 1.6x；普通数组容量上限 2^28、单次分配上限 4GiB（超限 OOM panic）；sort/loop_sum 更快；对 Go 本轮 4 项均不慢（fib 接近持平），对 Java 全胜；无通用边界检查消除/SSA/内联框架、Map 哈希与字符串构建器
