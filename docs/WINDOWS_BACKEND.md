@@ -182,7 +182,7 @@
 
 ### 10.1 提交与文件
 
-分支 `feat/win-w1`（基线 `main` `ec74e27`；未 push）：
+分支 `feat/win-w1`（基线 `main` `3b1ac31`；未 push）：
 
 - `src/x64_runtime.cpp`：新增 `emitX64WinIoRuntime()`（Windows W1 运行时入口）及 5 个分组发射器（`emitX64WinUtf16Helpers`/`emitX64WinArgsRuntime`/`emitX64WinFileEnvRuntime`/`emitX64WinTimeRuntime`/`emitX64WinExecRuntime`，拆分以避免单个超大函数拖慢 sanitizer/调试构建；拆分前后生成物逐字节相同）与 `h_rt_win_*` 内部辅助（UTF-8↔UTF-16、命令行引用、可继承句柄复制）；`emitX64IoRuntime(a, target)` 先发射与平台无关的 `h_rt_realloc`/`h_rt_io_make_block`/`_make_err1`/`_make_err2`/`_err_num`/`_to_cstr`，Windows 分支转调 `emitX64WinIoRuntime` 后返回（Linux 的数据串与系统调用实现照旧）；共享 `h_rt_build_args` 在 Windows 上先调用 `h_rt_win_init_args`。
 - `src/x64_codegen.cpp`：移除 `args`/`env`/`read_line`/`read_file`/`write_file`/`now_ms`/`monotonic_ms`/`sleep_ms`/`exec`/`clock` 的 Windows 拒绝分支；Windows 导入表扩展为 KERNEL32 24 个函数 + SHELL32 `CommandLineToArgvW`（仍无 CRT/TEB/GS 依赖，入口与 PE 结构不变）。

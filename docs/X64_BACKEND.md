@@ -786,7 +786,7 @@
 
 ## 22. 阶段三 e 收尾：同步原语 `Mutex`/`RwLock`/`Condvar`/`Once`（0.5.0-dev）
 
-> 本节记录 x86-64 Linux 后端对 ARM64 同步原语（commit `8961769` / merge `4a7be4c`）的运行时与代码生成移植。改动集中在 `src/x64_runtime.cpp`（`emitX64ThreadRuntime` 末尾新增同步原语运行时块与布局常量）、`src/x64.hpp`/`src/x64.cpp`（新增 `Asm::cmpxchg`：显式 `LOCK CMPXCHG r/m64, r64`）、`src/x64_codegen.cpp`（Linux 目标移除同步原语前置/类型/方法/构造器拒绝，新增 `emitSyncMethod`、构造器代码生成与 `typeKey`/`checkValueTypeRec` 支持）、`tests/x64/**`、`tests/tools/x64_selftest.cpp`/`tests/tools/x64_notes.md` 与本文件。`src/native_*`（ARM64 后端）、`src/sema.cpp`/`src/parser.cpp`/`src/types.cpp`、`src/x64_win.cpp`/`src/pe64.*`、`src/main.cpp` 均未改动（类型/语义/LSP 直接复用）。Windows 目标继续以清晰诊断拒绝同步原语且不发射任何 Linux 同步辅助代码。§21.6 的“语料 172/172”由本节解除：6 个同步语料全部解锁，跨目标审计达到 **172/172 全部匹配、0 不支持、0 失败**。
+> 本节记录 x86-64 Linux 后端对 ARM64 同步原语（commit `50139d1` / merge `99acd75`）的运行时与代码生成移植。改动集中在 `src/x64_runtime.cpp`（`emitX64ThreadRuntime` 末尾新增同步原语运行时块与布局常量）、`src/x64.hpp`/`src/x64.cpp`（新增 `Asm::cmpxchg`：显式 `LOCK CMPXCHG r/m64, r64`）、`src/x64_codegen.cpp`（Linux 目标移除同步原语前置/类型/方法/构造器拒绝，新增 `emitSyncMethod`、构造器代码生成与 `typeKey`/`checkValueTypeRec` 支持）、`tests/x64/**`、`tests/tools/x64_selftest.cpp`/`tests/tools/x64_notes.md` 与本文件。`src/native_*`（ARM64 后端）、`src/sema.cpp`/`src/parser.cpp`/`src/types.cpp`、`src/x64_win.cpp`/`src/pe64.*`、`src/main.cpp` 均未改动（类型/语义/LSP 直接复用）。Windows 目标继续以清晰诊断拒绝同步原语且不发射任何 Linux 同步辅助代码。§21.6 的“语料 172/172”由本节解除：6 个同步语料全部解锁，跨目标审计达到 **172/172 全部匹配、0 不支持、0 失败**。
 
 ### 22.1 运行时设计（`src/x64_runtime.cpp`）
 
@@ -857,7 +857,7 @@
 
 ## 23. 系统编程 L0 切片：`unsafe`/裸指针/volatile/布局/repr 与原子/Ordering/fence（0.5.0-dev）
 
-> 本节记录 x86-64 Linux 后端对 ARM64 系统编程 L0 切片（commit `390ed1f` / merge `4519d38`：unsafe/裸指针/volatile/布局/repr；commit `63f237b` / merge `466371b`：原子/Ordering/fence）的代码生成移植。改动集中在 `src/x64_codegen.cpp`、`src/x64.hpp`/`src/x64.cpp`、`tests/x64/**`、`tests/x64/run_x64_tests.py` 与本文件；`src/native_*`、`src/parser.cpp`、`src/sema.cpp`、`src/types.cpp`、`src/ast.hpp`、`src/x64_runtime.*`、`src/x64_win.cpp`、`src/pe64.*`、`src/main.cpp` 均未改动（语法、类型检查、布局计算、LSP、格式化全部复用共享实现）。`src/x64_runtime.*` 无需新增运行时辅助：bump 分配器 `h_rt_alloc` 已返回 16 字节对齐（因此原子单元 8 字节对齐）且永不回收、零初始化；`h_rt_panic` 已提供统一 panic 文本/exit 101。x86-64 Linux 语言面至此已无 `x64 backend:` 不支持项；`x86_64-windows` 目标继续在生成代码前整体拒绝系统编程切片（保留 `... are not supported by the x86_64-windows target yet` 诊断且不产出文件）。§22.4 的跨目标审计“172/172”由本节解除：10 个系统/原子语料全部解锁，达到 **182/182 matched、0 unsupported、0 failures**。
+> 本节记录 x86-64 Linux 后端对 ARM64 系统编程 L0 切片（commit `033da6b` / merge `2dea17f`：unsafe/裸指针/volatile/布局/repr；commit `b41a0ec` / merge `780a983`：原子/Ordering/fence）的代码生成移植。改动集中在 `src/x64_codegen.cpp`、`src/x64.hpp`/`src/x64.cpp`、`tests/x64/**`、`tests/x64/run_x64_tests.py` 与本文件；`src/native_*`、`src/parser.cpp`、`src/sema.cpp`、`src/types.cpp`、`src/ast.hpp`、`src/x64_runtime.*`、`src/x64_win.cpp`、`src/pe64.*`、`src/main.cpp` 均未改动（语法、类型检查、布局计算、LSP、格式化全部复用共享实现）。`src/x64_runtime.*` 无需新增运行时辅助：bump 分配器 `h_rt_alloc` 已返回 16 字节对齐（因此原子单元 8 字节对齐）且永不回收、零初始化；`h_rt_panic` 已提供统一 panic 文本/exit 101。x86-64 Linux 语言面至此已无 `x64 backend:` 不支持项；`x86_64-windows` 目标继续在生成代码前整体拒绝系统编程切片（保留 `... are not supported by the x86_64-windows target yet` 诊断且不产出文件）。§22.4 的跨目标审计“172/172”由本节解除：10 个系统/原子语料全部解锁，达到 **182/182 matched、0 unsupported、0 failures**。
 
 ### 23.1 裸指针、`unsafe`、volatile 与 repr 布局（`src/x64_codegen.cpp`）
 
