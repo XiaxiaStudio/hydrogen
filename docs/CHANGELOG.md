@@ -21,7 +21,7 @@
 
 ### Examples
 
-- `examples/gui_demo.hydro`：纯 H 的 2D 图形界面示例（gfx 库；Win32/GDI32 或 X11 窗口；动画氢原子 + 实时遥测面板；`--headless [--frames N] [--out DIR]` 无头渲染并输出 PNG）。轨道分前后两半（远侧在 H 之后、近侧在 H 之前绘制），电子/拖尾/卫星按轨道位置分层（电子绕到远侧会被 H 遮挡）；新增 `--bench N`（纯渲染吞吐）与窗口退出统计，帧节流改为截止时间混合睡眠/自旋（Windows `timeBeginPeriod(1)`，`win32_min.h`/`win32_ffi.windows.hydro` 声明 `timeBeginPeriod`/`timeEndPeriod`）；Windows 11 实测目标 60/90/120/240 平均约 60/89/110/114 fps（无窗口纯渲染约 8.6 ms/帧、上限约 115 fps）。已交叉构建 x86-64 Windows PE32+（419,840 字节）并在真实 Windows 11 上验证：无头 hash 与 Linux/ARM64 一致（`25eaee146f0de344`），窗口循环（`--frames 5`）正常退出 0；另提供 WINDOWS_GUI 子系统版本（无控制台窗口）。
+- `examples/gui_demo.hydro`：纯 H 的 2D 图形界面示例（gfx 库；Win32/GDI32 或 X11 窗口；动画氢原子 + 实时遥测面板；`--headless [--frames N] [--out DIR]` 无头渲染并输出 PNG）。轨道分前后两半（远侧在 H 之后、近侧在 H 之前绘制），电子/拖尾/卫星按轨道位置分层（电子绕到远侧会被 H 遮挡）；新增 `--bench N`（纯渲染吞吐）与窗口退出统计，帧节流改为截止时间混合睡眠/自旋（Windows `timeBeginPeriod(1)`，`win32_min.h`/`win32_ffi.windows.hydro` 声明 `timeBeginPeriod`/`timeEndPeriod`）。**修复约 873 帧崩溃**：根因是 H 原生后端 bump allocator 不回收 + 旧版每帧新建 Canvas/GfxCmd/Pt 结构体，内存约 1.2 GB/s 增长直至 OOM；改为常驻像素缓冲 + 裸指针直接光栅化（帧循环零堆分配，仅启动时建 Label 数组），Windows 下经 DIB BitBlt 呈现。Windows 11 实测：`--bench 500` 约 1.04 ms/帧（渲染上限约 959 fps）；目标 60/120/240 平均约 60/120/239 fps；240 fps 连续 4000 帧工作集稳定 18 MB，30000 帧长跑 126.6 s 正常退出（exit 0）；无头渲染与旧版/跨平台逐像素一致（`frames=36/82/90` hash `0f7b9fd400394931` / `62bdd5d1bad66e67` / `25eaee146f0de344`）。已交叉构建 x86-64 Windows PE32+（453,632 字节）并在真实 Windows 11 上验证；另提供 WINDOWS_GUI 子系统版本（无控制台窗口）。
 
 ## 1.0.0 — 2026-12-20（正式发布）
 

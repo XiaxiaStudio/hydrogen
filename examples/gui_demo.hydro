@@ -205,6 +205,566 @@ fn demo_info_line(
     out
 }
 
+// ---------------------------------------------------------------------------
+// Zero-allocation frame renderer
+//
+// H's native runtime uses a bump allocator (no GC): every fresh Array / Canvas
+// / String stays on the heap.  The original frame loop built a new GfxCmd list
+// and rendered a new 720x480 Canvas every frame, so memory grew until OOM
+// after ~870 frames.  For windowed mode (and headless/bench) the demo now
+// draws the exact same scene through raw pointers into ONE persistent Canvas
+// pixel buffer, using the same rasterizer rules as stdlib/gfx (FillRect,
+// DrawRect, DrawLine, Text).  The frame loop therefore performs no H heap
+// allocation; only tiny buffers allocated at startup remain.
+// ---------------------------------------------------------------------------
+
+struct DemoLabels {
+    title: Array<Int>,
+    subtitle: Array<Int>,
+    version: Array<Int>,
+    panel: Array<Int>,
+    fps: Array<Int>,
+    frame: Array<Int>,
+    time: Array<Int>,
+    mouse: Array<Int>,
+    theme: Array<Int>,
+    state: Array<Int>,
+    signal: Array<Int>,
+    cyan: Array<Int>,
+    violet: Array<Int>,
+    running: Array<Int>,
+    paused: Array<Int>,
+    hint: Array<Int>,
+    footer: Array<Int>,
+}
+
+fn demo_glyphs(s: String) -> Array<Int> {
+    var out: Array<Int> = []
+    var i = 0
+    while i < s.len() {
+        let code = gfx_byte_value(s[i])
+        if code >= GFX_FONT_FIRST && code <= GFX_FONT_LAST {
+            out.push(code - GFX_FONT_FIRST)
+        } else {
+            out.push(GFX_FONT_PLACEHOLDER)
+        }
+        i += 1
+    }
+    out
+}
+
+fn demo_labels_build() -> DemoLabels {
+    DemoLabels {
+        title: demo_glyphs("HYDROGEN (H)"),
+        subtitle: demo_glyphs("NATIVE GUI DEMO / PURE H / WIN32 + GDI32 / NO RUNTIME DEPS"),
+        version: demo_glyphs("v1.1.0"),
+        panel: demo_glyphs("LIVE TELEMETRY"),
+        fps: demo_glyphs("FPS"),
+        frame: demo_glyphs("FRAME"),
+        time: demo_glyphs("TIME"),
+        mouse: demo_glyphs("MOUSE"),
+        theme: demo_glyphs("THEME"),
+        state: demo_glyphs("STATE"),
+        signal: demo_glyphs("SIGNAL"),
+        cyan: demo_glyphs("CYAN"),
+        violet: demo_glyphs("VIOLET"),
+        running: demo_glyphs("RUNNING"),
+        paused: demo_glyphs("PAUSED"),
+        hint: demo_glyphs("SPACE pause  |  R reset  |  CLICK theme  |  ESC close"),
+        footer: demo_glyphs("pure H 1.1.0"),
+    }
+}
+
+fn fb_px(base: Int, x: Int, y: Int, color: Int) -> Unit {
+    if x < 0 || x >= W || y < 0 || y >= H {
+        return
+    }
+    unsafe {
+        let q: *mut Int = base as *mut Int
+        q.add(y * W + x).write_volatile(color)
+    }
+}
+
+fn fb_fill(base: Int, fx: Int, fy: Int, fw: Int, fh: Int, color: Int) -> Unit {
+    if fw <= 0 || fh <= 0 {
+        return
+    }
+    var x0 = fx
+    var y0 = fy
+    var x1 = fx + fw
+    var y1 = fy + fh
+    if x0 < 0 {
+        x0 = 0
+    }
+    if y0 < 0 {
+        y0 = 0
+    }
+    if x1 > W {
+        x1 = W
+    }
+    if y1 > H {
+        y1 = H
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return
+    }
+    unsafe {
+        let q: *mut Int = base as *mut Int
+        var yy = y0
+        while yy < y1 {
+            let ro = yy * W
+            var xx = x0
+            while xx < x1 {
+                q.add(ro + xx).write_volatile(color)
+                xx += 1
+            }
+            yy += 1
+        }
+    }
+}
+
+fn fb_rect(base: Int, rx: Int, ry: Int, rw: Int, rh: Int, color: Int) -> Unit {
+    if rw <= 0 || rh <= 0 {
+        return
+    }
+    fb_fill(base, rx, ry, rw, 1, color)
+    fb_fill(base, rx, ry + rh - 1, rw, 1, color)
+    fb_fill(base, rx, ry, 1, rh, color)
+    fb_fill(base, rx + rw - 1, ry, 1, rh, color)
+}
+
+fn fb_line(base: Int, lx0: Int, ly0: Int, lx1: Int, ly1: Int, color: Int) -> Unit {
+    let dx = abs(lx1 - lx0)
+    let dy = -abs(ly1 - ly0)
+    let sx = if lx0 < lx1 { 1 } else {-1 }
+    let sy = if ly0 < ly1 { 1 } else {-1 }
+    var err = dx + dy
+    var x = lx0
+    var y = ly0
+    loop {
+        fb_px(base, x, y, color)
+        if x == lx1 && y == ly1 {
+            break
+        }
+        let e2 = 2 * err
+        if e2 >= dy {
+            err += dy
+            x += sx
+        }
+        if e2 <= dx {
+            err += dx
+            y += sy
+        }
+    }
+}
+
+fn fb_arc(
+    base: Int, cx: Int, cy: Int, rx: Int, ry: Int, tilt: Float, color: Int, from: Float,
+    to: Float, segments: Int,
+) -> Unit {
+    let ct = tilt.cos()
+    let st = tilt.sin()
+    let ex0 = rx.to_float() * from.cos()
+    let ey0 = ry.to_float() * from.sin()
+    var prev_x = cx + (ex0 * ct - ey0 * st).round().to_int()
+    var prev_y = cy + (ex0 * st + ey0 * ct).round().to_int()
+    var i = 1
+    while i <= segments {
+        let t = from + (to - from) * (i.to_float() / segments.to_float())
+        let ex = rx.to_float() * t.cos()
+        let ey = ry.to_float() * t.sin()
+        let px = cx + (ex * ct - ey * st).round().to_int()
+        let py = cy + (ex * st + ey * ct).round().to_int()
+        fb_line(base, prev_x, prev_y, px, py, color)
+        prev_x = px
+        prev_y = py
+        i += 1
+    }
+}
+
+// Draw a disc at a point on a tilted orbit.  Computes x/y as plain Ints (no
+// struct return: returning a struct allocates on H's bump heap).
+fn fb_orbit_disc(
+    base: Int, cx: Int, cy: Int, rx: Int, ry: Int, tilt: Float, theta: Float, r: Int,
+    color: Int,
+) -> Unit {
+    let ex = rx.to_float() * theta.cos()
+    let ey = ry.to_float() * theta.sin()
+    let ct = tilt.cos()
+    let st = tilt.sin()
+    let x = cx + (ex * ct - ey * st).round().to_int()
+    let y = cy + (ex * st + ey * ct).round().to_int()
+    fb_disc(base, x, y, r, color)
+}
+
+fn fb_disc(base: Int, x: Int, y: Int, r: Int, color: Int) -> Unit {
+    var dy = -r
+    while dy <= r {
+        var dx = r
+        while dx * dx + dy * dy > r * r {
+            dx -= 1
+        }
+        fb_line(base, x - dx, y + dy, x + dx, y + dy, color)
+        dy += 1
+    }
+}
+
+fn fb_glyph(base: Int, x: Int, y: Int, glyph: Int, color: Int, scale: Int) -> Unit {
+    let sc = if scale < 1 { 1 } else { scale }
+    var row = 0
+    while row < GFX_FONT_HEIGHT {
+        let bits = gfx_font_row(glyph, row)
+        if bits != 0 {
+            let oy = y + row * sc
+            var col = 0
+            while col < GFX_FONT_ADVANCE {
+                if ( (bits >>(7 - col)) & 1) == 1 {
+                    var suby = 0
+                    while suby < sc {
+                        var subx = 0
+                        while subx < sc {
+                            fb_px(base, x + col * sc + subx, oy + suby, color)
+                            subx += 1
+                        }
+                        suby += 1
+                    }
+                }
+                col += 1
+            }
+        }
+        row += 1
+    }
+}
+
+fn fb_text(base: Int, x: Int, y: Int, glyphs: Array<Int>, color: Int, scale: Int) -> Unit {
+    let sc = if scale < 1 { 1 } else { scale }
+    let adv = GFX_FONT_ADVANCE * sc
+    var i = 0
+    let n = glyphs.len()
+    while i < n {
+        fb_glyph(base, x + i * adv, y, glyphs[i], color, sc)
+        i += 1
+    }
+}
+
+// Draw an integer as decimal text; returns the x coordinate just past it.
+fn fb_int(base: Int, x: Int, y: Int, value_in: Int, color: Int, scale: Int) -> Int {
+    let sc = if scale < 1 { 1 } else { scale }
+    let adv = GFX_FONT_ADVANCE * sc
+    var cx = x
+    var value = value_in
+    if value < 0 {
+        fb_glyph(base, cx, y, 45 - GFX_FONT_FIRST, color, sc)
+        cx = cx + adv
+        value = -value
+    }
+    var div = 1
+    while value / div >= 10 {
+        div = div * 10
+    }
+    loop {
+        let digit = (value / div) % 10
+        fb_glyph(base, cx, y, 48 + digit - GFX_FONT_FIRST, color, sc)
+        cx = cx + adv
+        if div <= 1 {
+            break
+        }
+        div = div / 10
+    }
+    cx
+}
+
+fn demo_fb_scene(
+    base: Int, frame: Int, shown: Int, paused: Bool, theme: Int, elapsed_ms: Int, fps_now: Int,
+    mx: Int, my: Int, labels: DemoLabels,
+) -> Unit {
+    let orbit_col = demo_orbit_color(theme)
+    let track_col = demo_track_color(theme)
+    let elec_col = demo_electron_color(theme)
+    let trail_col = demo_trail_color(theme)
+
+    fb_fill(base, 0, 0, W, H, BG)
+
+    var gx = 40
+    while gx < W {
+        fb_fill(base, gx, 0, 1, H, GRID)
+        gx += 40
+    }
+    var gy = 40
+    while gy < H {
+        fb_fill(base, 0, gy, W, 1, GRID)
+        gy += 40
+    }
+
+    fb_text(base, 28, 18, labels.title, TEXT, 3)
+    fb_text(base, 30, 50, labels.subtitle, DIM, 1)
+    let vw = labels.version.len() * GFX_FONT_ADVANCE
+    fb_text(base, W - 28 - vw, 22, labels.version, orbit_col, 1)
+    fb_fill(base, 28, 68, 665, 1, GRID)
+
+    let cx = 205
+    let cy = 258
+    let tilt = -0.35
+    let spin = frame.to_float() * 0.055
+    let sat_speed = 0.018
+
+    fb_arc(base, cx, cy, 182, 64, tilt, track_col, PI, 2.0 * PI, 32)
+    fb_arc(base, cx, cy, 150, 52, tilt, orbit_col, PI, 2.0 * PI, 36)
+
+    var si = 0
+    while si < 3 {
+        let sa = frame.to_float() * sat_speed + si.to_float() * 2.0944
+        if sa.sin() < 0.0 {
+            fb_orbit_disc(base, cx, cy, 182, 64, tilt, sa, 4, orbit_col)
+        }
+        si += 1
+    }
+
+    var ti = 3
+    while ti >= 1 {
+        let ta = spin - ti.to_float() * 0.16
+        if ta.sin() < 0.0 {
+            fb_orbit_disc(base, cx, cy, 150, 52, tilt, ta, 3 + ti, trail_col)
+        }
+        ti -= 1
+    }
+    let e_ex = 150.to_float() * spin.cos()
+    let e_ey = 52.to_float() * spin.sin()
+    let e_ct = tilt.cos()
+    let e_st = tilt.sin()
+    let e_x = cx + (e_ex * e_ct - e_ey * e_st).round().to_int()
+    let e_y = cy + (e_ex * e_st + e_ey * e_ct).round().to_int()
+    if spin.sin() < 0.0 {
+        fb_disc(base, e_x, e_y, 11, elec_col)
+        fb_disc(base, e_x - 3, e_y - 3, 4, ELECTRON_HI)
+    }
+
+    fb_fill(base, cx - 66, cy - 81, 30, 170, SHADOW)
+    fb_fill(base, cx + 44, cy - 81, 30, 170, SHADOW)
+    fb_fill(base, cx - 66, cy - 10, 140, 28, SHADOW)
+    fb_fill(base, cx - 70, cy - 85, 30, 170, TEXT)
+    fb_fill(base, cx + 40, cy - 85, 30, 170, TEXT)
+    fb_fill(base, cx - 70, cy - 14, 140, 28, TEXT)
+
+    fb_arc(base, cx, cy, 182, 64, tilt, track_col, 0.0, PI, 32)
+    fb_arc(base, cx, cy, 150, 52, tilt, orbit_col, 0.0, PI, 36)
+
+    si = 0
+    while si < 3 {
+        let sa = frame.to_float() * sat_speed + si.to_float() * 2.0944
+        if sa.sin() >= 0.0 {
+            fb_orbit_disc(base, cx, cy, 182, 64, tilt, sa, 4, orbit_col)
+        }
+        si += 1
+    }
+
+    ti = 3
+    while ti >= 1 {
+        let ta = spin - ti.to_float() * 0.16
+        if ta.sin() >= 0.0 {
+            fb_orbit_disc(base, cx, cy, 150, 52, tilt, ta, 3 + ti, trail_col)
+        }
+        ti -= 1
+    }
+    if spin.sin() >= 0.0 {
+        fb_disc(base, e_x, e_y, 11, elec_col)
+        fb_disc(base, e_x - 3, e_y - 3, 4, ELECTRON_HI)
+    }
+
+    fb_fill(base, 420, 92, 272, 290, PANEL_BG)
+    fb_rect(base, 420, 92, 272, 290, GRID)
+    fb_text(base, 434, 104, labels.panel, orbit_col, 2)
+    fb_fill(base, 434, 128, 245, 1, GRID)
+
+    let state_col = if paused { AMBER } else { TEXT }
+    fb_text(base, 434, 142, labels.fps, DIM, 2)
+    fb_int(base, 524, 142, fps_now, orbit_col, 2)
+    fb_text(base, 434, 168, labels.frame, DIM, 2)
+    fb_int(base, 524, 168, shown, TEXT, 2)
+    fb_text(base, 434, 194, labels.time, DIM, 2)
+    let tx = fb_int(base, 524, 194, elapsed_ms / 1000, TEXT, 2)
+    fb_glyph(base, tx + GFX_FONT_ADVANCE * 2, 194, 115 - GFX_FONT_FIRST, TEXT, 2)
+    fb_text(base, 434, 220, labels.mouse, DIM, 2)
+    let mxp = fb_int(base, 524, 220, mx, TEXT, 2)
+    fb_glyph(base, mxp, 220, 44 - GFX_FONT_FIRST, TEXT, 2)
+    fb_int(base, mxp + GFX_FONT_ADVANCE * 2, 220, my, TEXT, 2)
+    fb_text(base, 434, 246, labels.theme, DIM, 2)
+    if theme == 1 {
+        fb_text(base, 524, 246, labels.violet, orbit_col, 2)
+    } else {
+        fb_text(base, 524, 246, labels.cyan, orbit_col, 2)
+    }
+    fb_text(base, 434, 272, labels.state, DIM, 2)
+    if paused {
+        fb_text(base, 524, 272, labels.paused, state_col, 2)
+    } else {
+        fb_text(base, 524, 272, labels.running, state_col, 2)
+    }
+
+    fb_text(base, 434, 298, labels.signal, DIM, 1)
+    fb_fill(base, 434, 368, 241, 1, GRID)
+    var bi = 0
+    while bi < 30 {
+        let wave = (bi.to_float() * 0.42 + frame.to_float() * 0.07).sin() * 0.5 + 0.5
+        let bh = 4 + (wave * 38.0).to_int()
+        fb_fill(base, 434 + bi * 8, 366 - bh, 5, bh, orbit_col)
+        bi += 1
+    }
+
+    if mx >= 0 && mx < W && my >= 0 && my < H {
+        fb_line(base, mx - 9, my, mx + 9, my, AMBER)
+        fb_line(base, mx, my - 9, mx, my + 9, AMBER)
+        fb_fill(base, mx - 1, my - 1, 3, 3, AMBER)
+    }
+
+    fb_fill(base, 28, 424, 665, 1, GRID)
+    fb_text(base, 28, 438, labels.hint, DIM, 1)
+    let fw = labels.footer.len() * GFX_FONT_ADVANCE
+    fb_text(base, W - 28 - fw, 438, labels.footer, DIM, 1)
+}
+
+// Copy the persistent Canvas pixels into the Win32 top-down 32bpp DIB
+// (two pixels per 8-byte store) and BitBlt it to the window.  No allocation.
+fn demo_present_win(w: Win32Window, base: Int) -> Unit {
+    if w.hwnd == 0 || w.bits == 0 {
+        return
+    }
+    let n = w.width * w.height
+    unsafe {
+        let src: *mut Int = base as *mut Int
+        let dst: *mut Int = w.bits as *mut Int
+        let pairs = n / 2
+        var i = 0
+        while i < pairs {
+            let a = src.add(i * 2).read_volatile() & 0x00FFFFFF
+            let b = src.add(i * 2 + 1).read_volatile() & 0x00FFFFFF
+            dst.add(i).write_volatile(a | (b << 32))
+            i += 1
+        }
+    }
+    let hdc = GetDC(w.hwnd)
+    if hdc == 0 {
+        return
+    }
+    let r = BitBlt(hdc, 0, 0, w.width, w.height, w.memdc, 0, 0, WIN32_SRCCOPY)
+    let r2 = ReleaseDC(w.hwnd, hdc)
+}
+
+fn demo_key_down(vk: Int) -> Bool {
+    (GetAsyncKeyState(vk) & 0x8000) != 0
+}
+
+// Windows window loop: Win32 window + direct rasterization into one persistent
+// Canvas (no per-frame heap allocation, so it runs indefinitely).
+fn demo_windowed_win32(opt: DemoArgs) -> Int {
+    match win32_open("Hydrogen (H) - GUI Demo", W, H) {
+        Result::Ok(w) => {
+            var canvas = Canvas::new(W, H, BG)
+            let pixels = addr_of_mut(canvas.pixels[0]) as Int
+            let labels = demo_labels_build()
+            let timer_begin = timeBeginPeriod(1)
+            var fps = opt.fps
+            if fps < 1 {
+                fps = 60
+            }
+            let period = 1000.0 / fps.to_float()
+            let start = monotonic_ms()
+            var next_due = start.to_float() + period
+            var last = start
+            var fps_now = fps
+            var frame = 0
+            var shown = 0
+            var paused = false
+            var theme = 0
+            var mx = 0
+            var my = 0
+            var space_was = false
+            var r_was = false
+            var lmb_was = false
+            var running = true
+            while running {
+                if win32_pump_messages(w) {
+                    running = false
+                }
+                let k_esc = demo_key_down(0x1B)
+                let k_space = demo_key_down(0x20)
+                let k_r = demo_key_down(0x52)
+                let k_lmb = demo_key_down(0x01)
+                let got = GetCursorPos(w.pt_buf)
+                if got != 0 {
+                    let rel = ScreenToClient(w.hwnd, w.pt_buf)
+                    let xy = win32_r64(w.pt_buf, 0)
+                    mx = win32_i32(xy & 0xFFFFFFFF)
+                    my = win32_i32( (xy >> 32) & 0xFFFFFFFF)
+                }
+                if k_esc {
+                    running = false
+                }
+                if running {
+                    if k_space && !space_was {
+                        paused = !paused
+                    }
+                    if k_r && !r_was {
+                        frame = 0
+                        shown = 0
+                        paused = false
+                    }
+                    if k_lmb && !lmb_was {
+                        theme = 1 - theme
+                    }
+                    if !paused {
+                        frame = frame + 1
+                    }
+                    shown = shown + 1
+                    let now = monotonic_ms()
+                    let delta = now - last
+                    if delta > 0 {
+                        fps_now = 1000 / delta
+                    }
+                    last = now
+                    demo_fb_scene(pixels, frame, shown, paused, theme, now - start, fps_now, mx, my,
+                        labels)
+                    demo_present_win(w, pixels)
+                    if opt.frames > 0 && shown >= opt.frames {
+                        running = false
+                    }
+                }
+                space_was = k_space
+                r_was = k_r
+                lmb_was = k_lmb
+                if running {
+                    let now2 = monotonic_ms().to_float()
+                    if next_due > now2 {
+                        let wait = (next_due - now2).to_int()
+                        if wait > 1 {
+                            sleep_ms(wait - 1)
+                        }
+                        while monotonic_ms().to_float() < next_due {
+                        }
+                    } else {
+                        next_due = now2
+                    }
+                    next_due = next_due + period
+                }
+            }
+            let elapsed_total = monotonic_ms() - start
+            win32_close(w)
+            let timer_end = timeEndPeriod(1)
+            var ed = elapsed_total
+            if ed < 1 {
+                ed = 1
+            }
+            println("gui_demo: closed after {} frames in {} ms ({} fps avg)", shown, elapsed_total,
+                shown * 1000 / ed)
+            0
+        }
+        Result::Err(e) => {
+            println("gui_demo: {}", e)
+            1
+        }
+    }
+}
+
 // Build the whole frame as a list of primitive draw commands.
 fn demo_scene(st: DemoState, input: InputState, elapsed_ms: Int, fps_now: Int) -> Array<GfxCmd> {
     let orbit_col = demo_orbit_color(st.theme)
@@ -357,19 +917,15 @@ fn demo_scene(st: DemoState, input: InputState, elapsed_ms: Int, fps_now: Int) -
 // Pure CPU benchmark: build the scene and software-render it N times with no
 // window or presentation, to measure the achievable FPS ceiling of this demo.
 fn demo_bench(opt: DemoArgs) -> Int {
-    let noimg: Array<Image> = []
-    let st = DemoState { frame: 90, shown: 90, paused: false, theme: 0 }
-    var input = gfx_input_state_new()
-    input.mouse_x = 372
-    input.mouse_y = 180
+    let labels = demo_labels_build()
+    var canvas = Canvas::new(W, H, BG)
+    let base = addr_of_mut(canvas.pixels[0]) as Int
     let n = opt.bench
-    let warm = gfx_render(W, H, BG, demo_scene(st, input, 1000, 60), noimg)
-    var acc = warm.pixels[0]
+    demo_fb_scene(base, 90, 90, false, 0, 1000, 60, 372, 180, labels)
     let t0 = monotonic_ms()
     var i = 0
     while i < n {
-        let c = gfx_render(W, H, BG, demo_scene(st, input, 1000, 60), noimg)
-        acc = acc + c.pixels[0]
+        demo_fb_scene(base, 90, 90, false, 0, 1000, 60, 372, 180, labels)
         i += 1
     }
     let elapsed = monotonic_ms() - t0
@@ -377,27 +933,30 @@ fn demo_bench(opt: DemoArgs) -> Int {
     if denom < 1 {
         denom = 1
     }
-    println("bench frames={} total_ms={} us_per_frame={} max_fps={} checksum={}", n, elapsed, elapsed * 1000 / n, n * 1000 / denom, acc)
+    let c0 = canvas.pixels[0]
+    let c1 = canvas.pixels[W * H - 1]
+    println("bench frames={} total_ms={} us_per_frame={} max_fps={} checksum={}", n, elapsed,
+        elapsed * 1000 / n, n * 1000 / denom, c0 + c1)
     0
 }
 
 fn demo_headless(opt: DemoArgs) -> Int {
-    var st = DemoState { frame: 0, shown: 0, paused: false, theme: 0 }
-    var input = gfx_input_state_new()
-    input.mouse_x = 372
-    input.mouse_y = 180
+    var frame = 0
+    var shown = 0
     var limit = opt.frames
     if limit <= 0 {
         limit = 120
     }
     var f = 0
     while f < limit {
-        st.frame = st.frame + 1
-        st.shown = st.shown + 1
+        frame = frame + 1
+        shown = shown + 1
         f += 1
     }
-    let noimg: Array<Image> = []
-    let canvas = gfx_render(W, H, BG, demo_scene(st, input, limit * 16, 60), noimg)
+    let labels = demo_labels_build()
+    var canvas = Canvas::new(W, H, BG)
+    let base = addr_of_mut(canvas.pixels[0]) as Int
+    demo_fb_scene(base, frame, shown, false, 0, limit * 16, 60, 372, 180, labels)
     let h = canvas.hash()
     if opt.out_dir.len() > 0 {
         let path = gfx_capture_path(opt.out_dir, "gui-demo", limit)
@@ -411,11 +970,11 @@ fn demo_headless(opt: DemoArgs) -> Int {
             }
         }
     }
-    println("headless frames={} size={}x{} theme={} hash={}", limit, W, H, st.theme, gfx_hex64(h))
+    println("headless frames={} size={}x{} theme={} hash={}", limit, W, H, 0, gfx_hex64(h))
     0
 }
 
-fn demo_windowed(opt: DemoArgs) -> Int {
+fn demo_windowed_portable(opt: DemoArgs) -> Int {
     match gfx_window_open("Hydrogen (H) - GUI Demo", W, H) {
         Result::Ok(win) => {
             var st = DemoState { frame: 0, shown: 0, paused: false, theme: 0 }
@@ -501,6 +1060,13 @@ fn demo_windowed(opt: DemoArgs) -> Int {
             1
         }
     }
+}
+
+fn demo_windowed(opt: DemoArgs) -> Int {
+    if gfx_backend_is_windows() {
+        return demo_windowed_win32(opt)
+    }
+    demo_windowed_portable(opt)
 }
 
 fn main() -> Int {
