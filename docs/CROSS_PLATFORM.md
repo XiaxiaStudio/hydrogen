@@ -2,7 +2,7 @@
 
 > 状态：**规划/设计文档**（2026-12-19）。相关：[1.0_PLAN.md](1.0_PLAN.md)、[X64_BACKEND.md](X64_BACKEND.md)、[PE64_DESIGN.md](PE64_DESIGN.md)、[ROADMAP.md](ROADMAP.md)、[COMPILER.md](COMPILER.md)。
 >
-> 当前实现：Linux ARM64 完整（Tier 1；语言核心、并发、同步原语、网络、FFI、JSON、test 模式、Box/dyn/关联类型/迭代器/系统编程 L0 第一切片、游戏无头/音频库）；Linux x86-64 阶段三 e 完成（Map、IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法、同步原语；251 项 x64 测试；语料 182/194 金标一致；仅数组模式/Set 与系统编程切片（unsafe/裸指针/volatile/布局）为 ARM64 专属、x64 明确拒绝）；x86-64 Windows W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据、共享 JSON 与 Box/dyn/模式代码生成；真机 142 + 106/106；W1–W5 待做）；尚未自举。
+> 当前实现：Linux ARM64 完整（Tier 1；语言核心、并发、同步原语、网络、FFI、JSON、test 模式、Box/dyn/关联类型/迭代器/系统编程 L0 第一切片、游戏无头/音频库）；Linux x86-64 阶段三 e 完成（Map、IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法、同步原语；282 项 x64 测试；语料 199/200 金标一致；仅数组模式/Set 与系统编程切片（unsafe/裸指针/volatile/布局）为 ARM64 专属、x64 明确拒绝）；x86-64 Windows W0（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据、共享 JSON 与 Box/dyn/模式代码生成；真机 142 + 106/106；W1–W5 待做）；尚未自举。
 
 ## 1. 目标与原则
 
@@ -20,8 +20,8 @@
 
 | 目标（`--target`） | 架构/ABI | 对象格式 | 入口/系统接口 | 当前状态 | 1.0 层级 |
 |---|---|---|---|---|---|
-| `aarch64-linux`（别名 `arm64-linux`） | AArch64 / AAPCS64（H 内部 ABI 见 §4） | ELF64 静态 ET_EXEC（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **Tier 1 完成**（594 tests/385 golden/204 x64 等；含游戏无头/音频库与示例） | Tier 1 |
-| `x86_64-linux` | x86-64 / SysV | ELF64 静态（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **阶段三 e 完成**（Map、IO/JSON、线程/Channel/TLS/test、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法全部完成；251 x64 测试；语料 182/194 金标一致；无 `x64 backend:` 不支持项） | Tier 1（1.0 前完整 + 裸机真机） |
+| `aarch64-linux`（别名 `arm64-linux`） | AArch64 / AAPCS64（H 内部 ABI 见 §4） | ELF64 静态 ET_EXEC（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **Tier 1 完成**（618 tests/403 golden/204 x64 等；含游戏无头/音频库与示例） | Tier 1 |
+| `x86_64-linux` | x86-64 / SysV | ELF64 静态（FFI 时动态） | `_start` → `h_main`；Linux syscall 运行时 | **阶段三 e 完成**（Map、IO/JSON、线程/Channel/TLS/test、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法全部完成；282 x64 测试；语料 199/200 金标一致；无 `x64 backend:` 不支持项） | Tier 1（1.0 前完整 + 裸机真机） |
 | `x86_64-windows` | x86-64 / Win64 | PE32+ EXE（控制台子系统） | PE 入口 `h_entry` → `h_main`；kernel32/shell32 导入 | **W0+W1 完成**（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据、栈 8 MiB；W1 args/stdin/env/文件/时间/exec；真实 Windows 291 项 + x64 132/132；W2–W5 待做） | **Tier 1（1.0 必须）** |
 | `aarch64-windows` | AArch64 / ARM64 Windows ABI | PE32+ | 同上 | 未规划 | Tier 2（1.x） |
 | `wasm32-unknown` | WASM | `.wasm` | 无 OS | 1.x | Tier 3 |
@@ -97,7 +97,7 @@
 | 目标 | 运行时 | 系统接口 | 说明 |
 |---|---|---|---|
 | Linux ARM64 | `native_runtime` + `native_rt_{str,float,map,io,json,math,net,thread,ffi}`（AArch64 机器码） | Linux syscall（write/mmap/exit_group/clone/futex/clock_gettime/socket…） | 无 libc；bump allocator；线程/Channel；FFI 动态 ELF |
-| Linux x86-64 | `x64_runtime`（x86-64 机器码） | Linux syscall | 阶段三 e 已覆盖标量/聚合/枚举/Option/Result/match/守卫/or、数组/字符串/Map/闭包/泛型/trait/实例与静态方法/Json/IO/时间/进程/环境/线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法（251 项测试、语料 172/172）；无剩余 `x64 backend:` 不支持项 |
+| Linux x86-64 | `x64_runtime`（x86-64 机器码） | Linux syscall | 阶段三 e 已覆盖标量/聚合/枚举/Option/Result/match/守卫/or、数组/字符串/Map/闭包/泛型/trait/实例与静态方法/Json/IO/时间/进程/环境/线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法（282 项测试、语料 172/172）；无剩余 `x64 backend:` 不支持项 |
 | Windows x86-64 | 新 `x64_win_runtime`（或复用生成器 + 目标运行时模块） | kernel32/ntdll/ws2_32/shell32 导入 | PE64 导入表；无 MSVC CRT/libc；bump allocator 用 `VirtualAlloc`；线程/同步/文件/时间/Winsock |
 | freestanding（可选，L1） | 无运行时（panic handler/自定义分配器由使用者提供） | 无（平台钩子由使用者提供） | 仅语言/编译器能力；不包含 OS/内核/UEFI 项目 |
 
@@ -200,7 +200,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 - 本地构建 `tests/x64/*.hy`（及 `tests/run`/`native_probes` 的 x64 兼容子集），批量上传、执行、回传、比对（`.out/.exit/.err`；支持 `.win.out`/`.win.exit`/`.win.err` 平台覆盖）。
 - 输出 `PASS/FAIL` 列表与汇总（与 `run_x64_tests.py` 风格一致）；失败给出 fixture、本地/远端输出 diff、远端临时目录；`--keep` 保留。
 - 默认跳过（未设置 `--host`/`HYDROGEN_SSH_HOST` 或没有 `ssh` 时给出明确 skip 信息，不视为失败）；CI 中显式启用。
-- 远端跨目标审计（`tests/x64_corpus_audit.py` 的远程模式）：对 194 个语言用例中已支持 x64 的 182 个，在 Windows 上执行并比对；对平台内建差异（路径/进程/环境）使用覆盖文件或平台条件跳过清单，清单必须显式记录理由。
+- 远端跨目标审计（`tests/x64_corpus_audit.py` 的远程模式）：对 200 个语言用例中已支持 x64 的 199 个，在 Windows 上执行并比对；对平台内建差异（路径/进程/环境）使用覆盖文件或平台条件跳过清单，清单必须显式记录理由。
 
 ### 6.4 传输与执行协议（文件捕获模式）
 
@@ -346,7 +346,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 | 环境 | 能力 | 套件 | 触发 |
 |---|---|---|---|
 | Linux ARM64 开发机（真实硬件） | 完整语言/运行时/工具链/性能 | `make test`（340）、`native_diff`（215）、stability、ASan/UBSan、fuzz、bench | 每次提交/本地 |
-| Linux x86-64（qemu，本地） | x64 后端语义 | `tests/x64/run_x64_tests.py`（251）、跨目标审计、数学差分、large-frame | 每次提交/本地 |
+| Linux x86-64（qemu，本地） | x64 后端语义 | `tests/x64/run_x64_tests.py`（282）、跨目标审计、数学差分、large-frame | 每次提交/本地 |
 | Linux x86-64（真实主机或 WSL2 真实 x86-64 内核） | x64 真机 ABI/运行时 | `remote_run.py --platform linux/wsl --suite x64`（2026-12-19 早期：WSL 上 x64 107/107、corpus 103/103 支持项通过；当前 main 待复验）、跨目标审计、性能 | 发布前/定时 |
 | Windows x86-64（真实主机，SSH） | Win64 ABI/PE64/kernel32/Winsock/线程/FFI | R1–R4 远程套件、PE 结构、平台差异覆盖 | 发布前/定时/CI |
 | 无头图形/游戏（本地与远程 SSH，三平台） | 2D 画布/输入/PNG/BMP/WAV/像素 golden | `tests/games`（无头帧/像素哈希/资源边界）、远程套件 | 每次提交（本地）/发布前（远程） |
