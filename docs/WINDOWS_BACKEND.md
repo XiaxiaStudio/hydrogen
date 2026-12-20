@@ -669,3 +669,10 @@ SSH OpenSSH 服务运行在 Session 0：窗口在隐藏窗口站创建、不会�
 - `docs/RELEASE_CHECKLIST.md`：远程门禁计数更新（`tests/windows/run_windows_tests.py --host win` 768；`tests/games` 本地 38 / Windows 51；`tests/x64` Windows 可运行 173）；游戏/图形条目注明 W5 后端已实现、Windows 交互桌面手动验证仍 pending（SSH Session 0 不算窗口/音频交互验证）；`run_windows_tests.py` 53 夹具。
 - `docs/X64_BACKEND.md`：Windows 状态行同步为 W0–W5（W4/W5 已实现，引用 WINDOWS_BACKEND §13–§14；unsafe/裸指针/volatile/布局/repr 在 Windows 启用，atomics/sync 仍拒绝）。
 - `docs/ROADMAP.md` / `docs/STDLIB.md`：如提及 Windows gfx/WinMM "待做" 一并更新为 W5 已实现（交互桌面验证 pending）。
+
+### 14.8 合并到 main 后的复验（2026-12-20，W0–W5 全部合入）
+
+- 合并 `feat/win-w5` 后的 main：本地 `tests/run_tests.py` 618/0、golden 403/403、`tests/x64/run_x64_tests.py`（netns）**307/0**（234 夹具 + 7 `ffi/` + 12 FFI 元数据/负例 + 21 CLI/ELF + 33 Windows 构建/拒绝检查）、`tests/x64_corpus_audit.py` 200=199/1/0、`tests/windows/run_windows_tests.py` **765/0**（53 夹具）、`tests/games/run_game_tests.py` 38/0、`make test-dwarf` 272、`make test-pe64` 3802、stability 44、x64_selftest、remote_run_selftest 20；fmt clean。
+- 真实 Windows（`win`，`F:/H/hydrogen-remote`）：`run_windows_tests.py --host win` **768/0**；`tests/games/run_game_tests.py --windows-host win` **51/0**（3 PE builds + 1 PE DLL check + 6 headless goldens + 3 `--audio null` summaries）；`remote_run.py --suite x64 --exclude '^x64/(array_patterns_|set_|sync_|tcp_dns_|systems_(allocator_|atomic_|oom_|ordering_|panic_|raw_alloc))'` **173/0/0**。
+- WSL2 真实 x86-64 内核对 W4 合并后 main 的验证（`6a0a269`）：`--suite x64 --exclude 'extern|ffi_|tcp_dns'` **220/0/0**，`--suite corpus --exclude 'ffi_'` **182/0/0**（docker-desktop 无 glibc/ld.so，动态 FFI 夹具不在其列）。
+- 交互桌面人工验证仍 pending（W5 §14.5 清单）；x86-64 裸机未测（WSL2 真实内核已验）；sanitizer 待最终发布门禁统一运行。
