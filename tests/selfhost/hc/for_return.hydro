@@ -1,0 +1,38 @@
+// return from inside for; loop variable shadowing and while/for nesting.
+fn first_square_above(limit: Int) -> Int {
+    for i in 0..1000 {
+        if i * i > limit {
+            return i
+        }
+    }
+    return -1
+}
+
+fn main() -> Int {
+    println("{} {}", first_square_above(20), first_square_above(100000))
+    let i = 99
+    var total = 0
+    for i in 0..4 {
+        total += i
+    }
+    println("total={} outer={}", total, i)
+    var j = 0
+    while j < 4 {
+        j += 1
+        for k in 0..5 {
+            if k == 2 {
+                continue
+            }
+            if k == 4 {
+                break
+            }
+            total += k
+        }
+        if j == 2 {
+            continue
+        }
+        total += 10
+    }
+    println("total={} j={}", total, j)
+    return total % 200
+}

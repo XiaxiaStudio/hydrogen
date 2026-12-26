@@ -1,13 +1,30 @@
 // Runtime helper routines embedded into binaries produced by hc.hydro.
 //
-// The generated programs use only Linux syscalls (write = 64, exit_group = 94)
-// and carry these small hand-encoded AArch64 routines for printing and panic
-// reporting. No libc, GC, or allocator is involved.
+// The generated programs use only Linux syscalls (write = 64, exit_group = 94,
+// mmap = 222) and carry these small hand-encoded AArch64 routines for printing,
+// String operations and panic reporting. No libc, GC, or external allocator is
+// involved.
 //
 // Calling convention used by the helpers:
+//   hc_rt_alloc      : x0 = size -> x0 = 8-byte-aligned block address.
+//                      Heap state lives in callee-saved registers set up by
+//                      _start: x19 = next free address, x20 = heap end. The
+//                      allocator is a bump allocator over one anonymous mmap:
+//                      memory is never freed or reused (no GC in this slice).
+//                      Clobbers x0, x1, x2 and x19 only.
 //   hc_rt_print_int  : x0 = Int value, x1 = file descriptor
 //   hc_rt_print_bool : x0 = Bool value (0/1), x1 = file descriptor
+//   hc_rt_print_str  : x0 = String value, x1 = file descriptor
+//   hc_rt_str_concat : x0 = a, x1 = b -> x0 = fresh String (a ++ b)
+//   hc_rt_str_eq     : x0 = a, x1 = b -> x0 = 1 if byte-identical else 0
+//   hc_rt_str_cmp    : x0 = a, x1 = b -> x0 = -1/0/1 (unsigned byte order)
+//   hc_rt_i64_to_str : x0 = Int -> x0 = fresh String with its decimal form
+//   hc_rt_bool_to_str: x0 = Bool -> x0 = String ("true" / "false")
 //   panic stubs      : write "panic: <msg>\n" to fd 2, then exit_group(101)
+//
+// String layout (single-word value): x0 points at the first byte; the u64 byte
+// length lives at [x0 - 8]. Literal strings are laid out in the read-only data
+// pool by a64_add_string; heap strings are allocated with an 8-byte header.
 
 import "a64.hydro"
 
@@ -74,6 +91,261 @@ fn hc_rt_print_bool(a: *mut Asm) -> Int {
     a64_mov_imm(a, 2, 5)
     a64_mov_imm(a, 8, 64)
     a64_svc(a, 0)
+    a64_ret(a)
+    return start
+}
+
+// Print a String value (x0 = bytes pointer, length at [x0 - 8]) to fd x1.
+// Loops on partial writes until every byte is written or write(2) reports an
+// error, so multi-kilobyte dynamic Strings survive pipe buffers.
+fn hc_rt_print_str(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_mov_reg(a, 3, 0) // x3 = buffer cursor
+    a64_ldur(a, 4, 3,-8) // x4 = remaining length
+    a64_mov_reg(a, 5, 1) // x5 = fd
+    let loop_top = a64_here(a)
+    a64_cmp_imm(a, 4, 0)
+    let done = a64_bcond_ph(a, 13) // b.le Ldone (nothing left)
+    a64_mov_reg(a, 0, 5) // fd
+    a64_mov_reg(a, 1, 3) // buffer
+    a64_mov_reg(a, 2, 4) // remaining
+    a64_mov_imm(a, 8, 64) // write
+    a64_svc(a, 0)
+    a64_cmp_imm(a, 0, 0)
+    let bad = a64_bcond_ph(a, 13) // b.le Ldone (error or EOF)
+    a64_add_reg(a, 3, 3, 0) // buffer += written
+    a64_sub_reg(a, 4, 4, 0) // remaining -= written
+    a64_b(a, loop_top)
+    let ldone = a64_here(a)
+    a64_patch_bcond(a, done, ldone, 13)
+    a64_patch_bcond(a, bad, ldone, 13)
+    a64_ret(a)
+    return start
+}
+
+// Return a String for a Bool: x0 = 0/1 -> x0 = "false"/"true" (the literal
+// strings live in the read-only data pool and are never mutated).
+fn hc_rt_bool_to_str(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    let off_true = a64_add_string(a, "true")
+    let off_false = a64_add_string(a, "false")
+    let zph = a64_cbz_ph(a, 0)
+    a64_emit_addr(a, 0, off_true)
+    a64_ret(a)
+    a64_patch_cbz(a, zph, a64_here(a), 0)
+    a64_emit_addr(a, 0, off_false)
+    a64_ret(a)
+    return start
+}
+
+// Compare two Strings for byte equality: x0 = a, x1 = b -> x0 = 1/0.
+fn hc_rt_str_eq(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_ldur(a, 2, 0,-8) // len_a
+    a64_ldur(a, 3, 1,-8) // len_b
+    a64_cmp(a, 2, 3)
+    let ne = a64_bcond_ph(a, 1) // b.ne Lfalse
+    a64_mov_imm(a, 4, 0) // i
+    a64_mov_reg(a, 6, 0) // pa
+    a64_mov_reg(a, 7, 1) // pb
+    let loop_top = a64_here(a)
+    a64_cmp(a, 4, 2)
+    let ge = a64_bcond_ph(a, 10) // b.ge Ltrue
+    a64_ldrb_off(a, 5, 6, 0)
+    a64_ldrb_off(a, 8, 7, 0)
+    a64_cmp(a, 5, 8)
+    let bne = a64_bcond_ph(a, 1) // b.ne Lfalse
+    a64_add_imm(a, 6, 6, 1)
+    a64_add_imm(a, 7, 7, 1)
+    a64_add_imm(a, 4, 4, 1)
+    a64_b(a, loop_top)
+    let ltrue = a64_here(a)
+    a64_patch_bcond(a, ge, ltrue, 10)
+    a64_mov_imm(a, 0, 1)
+    a64_ret(a)
+    let lfalse = a64_here(a)
+    a64_patch_bcond(a, ne, lfalse, 1)
+    a64_patch_bcond(a, bne, lfalse, 1)
+    a64_mov_imm(a, 0, 0)
+    a64_ret(a)
+    return start
+}
+
+// Lexicographic comparison of two Strings by unsigned byte value, shorter
+// prefix first: x0 = a, x1 = b -> x0 = -1 (a < b), 0 (equal), 1 (a > b).
+fn hc_rt_str_cmp(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_ldur(a, 2, 0,-8) // len_a
+    a64_ldur(a, 3, 1,-8) // len_b
+    a64_mov_imm(a, 4, 0) // i
+    a64_mov_reg(a, 6, 0) // pa
+    a64_mov_reg(a, 7, 1) // pb
+    let loop_top = a64_here(a)
+    a64_cmp(a, 4, 2)
+    let a_end = a64_bcond_ph(a, 10) // b.ge La_end
+    a64_cmp(a, 4, 3)
+    let b_end = a64_bcond_ph(a, 10) // b.ge Lgreater (a is longer)
+    a64_ldrb_off(a, 5, 6, 0)
+    a64_ldrb_off(a, 8, 7, 0)
+    a64_cmp(a, 5, 8)
+    let less1 = a64_bcond_ph(a, 11) // b.lt Lless
+    let greater1 = a64_bcond_ph(a, 12) // b.gt Lgreater
+    a64_add_imm(a, 6, 6, 1)
+    a64_add_imm(a, 7, 7, 1)
+    a64_add_imm(a, 4, 4, 1)
+    a64_b(a, loop_top)
+    let la_end = a64_here(a)
+    a64_patch_bcond(a, a_end, la_end, 10)
+    a64_cmp(a, 2, 3)
+    let less2 = a64_bcond_ph(a, 11) // b.lt Lless
+    let greater2 = a64_bcond_ph(a, 12) // b.gt Lgreater
+    a64_mov_imm(a, 0, 0)
+    a64_ret(a)
+    let lgreater = a64_here(a)
+    a64_patch_bcond(a, b_end, lgreater, 10)
+    a64_patch_bcond(a, greater1, lgreater, 12)
+    a64_patch_bcond(a, greater2, lgreater, 12)
+    a64_mov_imm(a, 0, 1)
+    a64_ret(a)
+    let lless = a64_here(a)
+    a64_patch_bcond(a, less1, lless, 11)
+    a64_patch_bcond(a, less2, lless, 11)
+    a64_mov_imm(a, 0,-1)
+    a64_ret(a)
+    return start
+}
+
+// Allocate a fresh heap String containing the bytes of a (x0) followed by b
+// (x1). Both operands are immutable and left untouched. Calls the allocator at
+// code offset `alloc_off`; the allocator clobbers x0, x1, x2 and x19, so this
+// helper keeps all live state in x3..x11. Returns the new pointer in x0.
+fn hc_rt_str_concat(a: *mut Asm, alloc_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30) // save lr across the allocator call
+    a64_mov_reg(a, 3, 0) // a
+    a64_mov_reg(a, 4, 1) // b
+    a64_ldur(a, 5, 3,-8) // len_a
+    a64_ldur(a, 6, 4,-8) // len_b
+    a64_add_reg(a, 7, 5, 6) // total
+    a64_add_imm(a, 0, 7, 9) // size = total + 8-byte header + NUL
+    a64_bl(a, alloc_off)
+    a64_str_off(a, 7, 0, 0) // [base] = total
+    a64_add_imm(a, 8, 0, 8) // ptr = base + 8
+    // Copy a.
+    a64_mov_imm(a, 9, 0)
+    let la = a64_here(a)
+    a64_cmp(a, 9, 5)
+    let la_done = a64_bcond_ph(a, 10)
+    a64_add_reg(a, 10, 3, 9)
+    a64_ldrb_off(a, 11, 10, 0)
+    a64_add_reg(a, 10, 8, 9)
+    a64_strb_off(a, 11, 10, 0)
+    a64_add_imm(a, 9, 9, 1)
+    a64_b(a, la)
+    let la_done_pos = a64_here(a)
+    a64_patch_bcond(a, la_done, la_done_pos, 10)
+    // Copy b after a.
+    a64_mov_imm(a, 9, 0)
+    let lb = a64_here(a)
+    a64_cmp(a, 9, 6)
+    let lb_done = a64_bcond_ph(a, 10)
+    a64_add_reg(a, 10, 4, 9)
+    a64_ldrb_off(a, 11, 10, 0)
+    a64_add_reg(a, 10, 8, 5)
+    a64_add_reg(a, 10, 10, 9)
+    a64_strb_off(a, 11, 10, 0)
+    a64_add_imm(a, 9, 9, 1)
+    a64_b(a, lb)
+    let lb_done_pos = a64_here(a)
+    a64_patch_bcond(a, lb_done, lb_done_pos, 10)
+    // NUL terminator.
+    a64_add_reg(a, 10, 8, 7)
+    a64_strb_off(a, 31, 10, 0)
+    a64_mov_reg(a, 0, 8)
+    a64_ldr_post_sp(a, 30)
+    a64_ret(a)
+    return start
+}
+
+// Format x0 (Int) as a decimal String. Uses 48 bytes of stack space as a digit
+// buffer, then copies the digits into a fresh heap String. Calls the allocator
+// at code offset `alloc_off` (which clobbers x0, x1, x2 and x19; live state is
+// kept in x3..x11).
+fn hc_rt_i64_to_str(a: *mut Asm, alloc_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30)
+    a64_sub_imm(a, 31, 31, 48)
+    a64_add_imm(a, 4, 31, 0)
+    a64_add_imm(a, 4, 4, 48) // cursor = sp + 48
+    a64_mov_reg(a, 5, 0) // magnitude
+    a64_mov_imm(a, 9, 0) // negative flag
+    a64_cmp_imm(a, 5, 0)
+    let bge = a64_bcond_ph(a, 10)
+    a64_mov_imm(a, 9, 1)
+    a64_neg(a, 5, 5)
+    let lpos = a64_here(a)
+    a64_patch_bcond(a, bge, lpos, 10)
+    a64_mov_imm(a, 6, 10)
+    let ldigits = a64_here(a)
+    a64_udiv(a, 7, 5, 6)
+    a64_msub(a, 10, 7, 6, 5)
+    a64_add_imm(a, 10, 10, 48)
+    a64_sub_imm(a, 4, 4, 1)
+    a64_strb_off(a, 10, 4, 0)
+    a64_mov_reg(a, 5, 7)
+    a64_cbnz(a, 5, ldigits)
+    a64_cmp_imm(a, 9, 0)
+    let beq = a64_bcond_ph(a, 0)
+    a64_sub_imm(a, 4, 4, 1)
+    a64_mov_imm(a, 10, 45)
+    a64_strb_off(a, 10, 4, 0)
+    let lnosign = a64_here(a)
+    a64_patch_bcond(a, beq, lnosign, 0)
+    // len = (sp + 48) - cursor
+    a64_add_imm(a, 3, 31, 0)
+    a64_add_imm(a, 3, 3, 48)
+    a64_sub_reg(a, 7, 3, 4)
+    a64_add_imm(a, 0, 7, 9) // size = len + 8-byte header + NUL
+    a64_bl(a, alloc_off)
+    a64_str_off(a, 7, 0, 0) // [base] = len
+    a64_add_imm(a, 8, 0, 8) // ptr
+    // Copy len bytes from the stack cursor into the heap String.
+    a64_mov_imm(a, 9, 0)
+    let lcopy = a64_here(a)
+    a64_cmp(a, 9, 7)
+    let lcopy_done = a64_bcond_ph(a, 10)
+    a64_add_reg(a, 10, 4, 9)
+    a64_ldrb_off(a, 11, 10, 0)
+    a64_add_reg(a, 10, 8, 9)
+    a64_strb_off(a, 11, 10, 0)
+    a64_add_imm(a, 9, 9, 1)
+    a64_b(a, lcopy)
+    let lcopy_done_pos = a64_here(a)
+    a64_patch_bcond(a, lcopy_done, lcopy_done_pos, 10)
+    a64_add_reg(a, 10, 8, 7)
+    a64_strb_off(a, 31, 10, 0) // NUL terminator
+    a64_mov_reg(a, 0, 8)
+    a64_add_imm(a, 31, 31, 48)
+    a64_ldr_post_sp(a, 30)
+    a64_ret(a)
+    return start
+}
+
+// Bump allocator: x0 = requested size -> x0 = 8-byte-aligned block address.
+// Heap state: x19 = next free address, x20 = heap end (initialized by _start
+// from one anonymous mmap). On exhaustion branch to the out-of-memory panic
+// stub at `oom_off`. Clobbers x0, x1, x2 and x19; preserves all other
+// registers (callers keep live values in x3..x11 or on the stack).
+fn hc_rt_alloc(a: *mut Asm, oom_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_add_reg(a, 1, 19, 0) // x1 = top + size
+    a64_add_imm(a, 1, 1, 7) // round the allocation up to a multiple of 8
+    a64_mov_imm(a, 2,-8)
+    a64_and(a, 1, 1, 2)
+    a64_cmp(a, 1, 20)
+    a64_bcond(a, 8, oom_off) // b.hi (unsigned): new top > heap end -> OOM
+    a64_mov_reg(a, 0, 19)
+    a64_mov_reg(a, 19, 1)
     a64_ret(a)
     return start
 }

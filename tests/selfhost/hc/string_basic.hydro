@@ -1,0 +1,35 @@
+// String values: literals, parameters/returns, len(), concatenation,
+// equality/ordering, and str(Int)/str(Bool)/str(String).
+fn greet(name: String) -> String {
+    return "Hello, " + name + "!"
+}
+
+fn length_of(s: String) -> Int {
+    return s.len()
+}
+
+fn pick(n: Int) -> String {
+    if n % 2 == 0 { "even" } else { "odd" }
+}
+
+fn main() -> Int {
+    let g = greet("Hydrogen")
+    println(g)
+    println("{} {} {} {}", g.len(), len(g), length_of(g), "abc".len())
+    println("{} {}", pick(3), pick(4))
+    let a = "abc"
+    let b = "abd"
+    let empty = ""
+    println("{} {} {} {}", a + b, a + empty + "!", empty.len(), a + empty == a)
+    println("{} {} {} {} {}", a == "abc", a != b, a < b, a <= "abc", b > a)
+    println("{} {} {} {}", a < "ab", "ab" < "b", b >= "abd", b <= a)
+    println("{} {} {}", str(42), str(-7), str(true))
+    println("{} {} {}", str(false), str("already"), len(str(12345)))
+    var out = ""
+    out += "x"
+    out += "y"
+    out += str(9)
+    println("{} {}", out, out.len())
+    println("{}", "héllo".len())
+    return g.len() + out.len()
+}

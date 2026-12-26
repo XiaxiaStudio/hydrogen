@@ -76,6 +76,32 @@ fn a64_add_data(a: *mut Asm, s: String) -> Int {
     }
 }
 
+// Append a complete H String value to the read-only data pool: an 8-byte
+// little-endian length header, the bytes, and a trailing NUL byte. Returns the
+// offset of the byte data (header + 8), i.e. the pointer value a String
+// expression materializes; the length lives at [ptr - 8], matching the H
+// String layout used by the runtime helpers in hc_rt.hydro.
+fn a64_add_string(a: *mut Asm, s: String) -> Int {
+    unsafe {
+        while (*a).data.len() % 8 != 0 {
+            (*a).data += "\0"
+        }
+        let n = s.len()
+        (*a).data += A64_BYTE_CHARS[n & 255]
+        (*a).data += A64_BYTE_CHARS[ (n >> 8) & 255]
+        (*a).data += A64_BYTE_CHARS[ (n >> 16) & 255]
+        (*a).data += A64_BYTE_CHARS[ (n >> 24) & 255]
+        (*a).data += A64_BYTE_CHARS[ (n >> 32) & 255]
+        (*a).data += A64_BYTE_CHARS[ (n >> 40) & 255]
+        (*a).data += A64_BYTE_CHARS[ (n >> 48) & 255]
+        (*a).data += A64_BYTE_CHARS[ (n >> 56) & 255]
+        let off = (*a).data.len()
+        (*a).data += s
+        (*a).data += "\0"
+        return off
+    }
+}
+
 // Emit four instructions that materialize the absolute address of data offset
 // `data_off` into register `reg`. The immediate fields are zero here and are
 // patched by a64_finish once the data pool base address is known.
@@ -232,6 +258,11 @@ fn a64_str_off(a: *mut Asm, rt: Int, rn: Int, off: Int) {
 // STRB Wt, [Xn, #imm12]
 fn a64_strb_off(a: *mut Asm, rt: Int, rn: Int, off: Int) {
     a64_emit(a, 0x39000000 | ( (off & 0xFFF) << 10) | ( (rn & 31) << 5) | (rt & 31))
+}
+
+// LDRB Wt, [Xn, #imm12]
+fn a64_ldrb_off(a: *mut Asm, rt: Int, rn: Int, off: Int) {
+    a64_emit(a, 0x39400000 | ( (off & 0xFFF) << 10) | ( (rn & 31) << 5) | (rt & 31))
 }
 
 fn a64_stp_pre(a: *mut Asm, rt: Int, rt2: Int, rn: Int, off: Int) {

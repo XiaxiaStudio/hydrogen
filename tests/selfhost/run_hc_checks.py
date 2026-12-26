@@ -2,11 +2,13 @@
 """End-to-end checks for the 2.0 M2 early vertical slice H native compiler (hc).
 
 Builds selfhost/src/hc.hydro with the C++ hydrogen (stage0), then for every
-fixture under tests/selfhost/hc/*.hydro:
+fixture under tests/selfhost/hc/*.hydro plus the real examples/fib.hydro and
+examples/fizzbuzz.hydro:
 
-  * builds the fixture with the reference compiler and runs it, checking the
-    result against the fixture's .exit / .out / .err goldens;
-  * builds the fixture with the H compiler (hc_h) and validates that the output
+  * builds the source with the reference compiler and runs it, checking the
+    result against the case's .exit / .out / .err goldens (for the examples the
+    goldens are tests/selfhost/hc/examples_fib.* and examples_fizzbuzz.*);
+  * builds the source with the H compiler (hc_h) and validates that the output
     is a static aarch64-linux ELF64 executable (ET_EXEC, one PT_LOAD, no
     interpreter) with the executable bit set;
   * runs the hc-produced binary and compares exit code, stdout and stderr with
@@ -35,6 +37,13 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "selfhost" / "src" / "hc.hydro"
 FIXTURE_DIR = ROOT / "tests" / "selfhost" / "hc"
+# Real repository examples compiled and compared in addition to the fixtures.
+# Goldens live in tests/selfhost/hc/examples_<name>.out/.exit (captured from
+# the C++ reference run of the frozen example).
+EXAMPLES = [
+    ("examples_fib", ROOT / "examples" / "fib.hydro"),
+    ("examples_fizzbuzz", ROOT / "examples" / "fizzbuzz.hydro"),
+]
 
 
 def parse_elf(data: bytes) -> dict:
@@ -171,50 +180,60 @@ def main() -> int:
         ok_elf, elf_detail = basic_elf_check(hc_h)
         check("hc_h is a static aarch64 ELF executable", ok_elf, elf_detail)
 
-        # 2. Fixtures.
+        # 2. Fixtures and real examples.
         fixtures = sorted(FIXTURE_DIR.glob("*.hydro"))
-        if args.filter:
-            fixtures = [f for f in fixtures if args.filter in f.stem]
-        check("hc fixture corpus exists", bool(fixtures), f"no *.hydro under {FIXTURE_DIR} matching {args.filter!r}")
-
+        cases = []
         for fixture in fixtures:
-            name = fixture.stem
-            expected_rc = int(read_golden(fixture.with_suffix(".exit"), b"0").strip() or b"0")
-            expected_out = read_golden(fixture.with_suffix(".out"))
-            expected_err = read_golden(fixture.with_suffix(".err"))
+            if args.filter and args.filter not in fixture.stem:
+                continue
+            cases.append((fixture.stem, fixture, fixture.with_suffix(""), "fixture"))
+        for ex_name, ex_src in EXAMPLES:
+            if args.filter and args.filter not in ex_name:
+                continue
+            cases.append((ex_name, ex_src, FIXTURE_DIR / ex_name, "example"))
+        check("hc fixture/example cases exist", bool(cases),
+              f"no fixtures under {FIXTURE_DIR} or examples matching {args.filter!r}")
+
+        for name, source, golden_base, kind in cases:
+            expected_rc = int(read_golden(golden_base.with_suffix(".exit"), b"0").strip() or b"0")
+            expected_out = read_golden(golden_base.with_suffix(".out"))
+            expected_err = read_golden(golden_base.with_suffix(".err"))
+            label = f"{kind} {name}"
+            if kind == "example":
+                label = f"example {source.relative_to(ROOT)}"
 
             # Reference build + run + golden check.
             ref_bin = work / f"{name}.ref"
-            r = run([str(compiler), "build", str(fixture), "-o", str(ref_bin)], timeout=120.0)
+            r = run([str(compiler), "build", str(source), "-o", str(ref_bin)], timeout=120.0)
             if r.returncode != 0:
-                check(f"reference builds fixture {name}", False,
+                check(f"reference builds {label}", False,
                       f"exit={r.returncode} stderr={r.stderr.decode('utf-8', 'replace')}")
                 continue
-            check(f"reference builds fixture {name}", True)
+            check(f"reference builds {label}", True)
             ref_run = run([str(ref_bin)], timeout=30.0, cwd=work)
             golden_ok = (ref_run.returncode == expected_rc and ref_run.stdout == expected_out
                          and ref_run.stderr == expected_err)
-            check(f"reference run of {name} matches .exit/.out/.err goldens", golden_ok,
+            check(f"reference run of {label} matches .exit/.out/.err goldens", golden_ok,
                   f"expected rc={expected_rc} out={expected_out!r} err={expected_err!r}\n"
                   f"got      rc={ref_run.returncode} out={ref_run.stdout!r} err={ref_run.stderr!r}")
 
             # H compiler build.
             hc_bin = work / f"{name}.hc"
-            r = run([str(hc_h), str(fixture), "-o", str(hc_bin)], timeout=60.0, cwd=work)
+            r = run([str(hc_h), str(source), "-o", str(hc_bin)], timeout=60.0, cwd=work)
             if r.returncode != 0 or not hc_bin.is_file():
-                check(f"hc_h compiles fixture {name}", False,
+                check(f"hc_h compiles {label}", False,
                       f"exit={r.returncode}\nstdout={r.stdout.decode('utf-8', 'replace')}\n"
                       f"stderr={r.stderr.decode('utf-8', 'replace')}")
                 continue
-            check(f"hc_h compiles fixture {name}", True)
+            check(f"hc_h compiles {label}", True)
 
             ok_elf, elf_detail = valid_hc_elf(hc_bin)
-            check(f"hc_h output for {name} is a static executable aarch64 ELF", ok_elf, elf_detail)
+            check(f"hc_h output for {label} is a static executable aarch64 ELF", ok_elf, elf_detail)
 
             hc_run = run([str(hc_bin)], timeout=30.0, cwd=work)
             same = (hc_run.returncode == ref_run.returncode and hc_run.stdout == ref_run.stdout
                     and hc_run.stderr == ref_run.stderr)
-            check(f"hc_h binary {name} matches reference rc/stdout/stderr", same,
+            check(f"hc_h binary for {label} matches reference rc/stdout/stderr", same,
                   f"reference rc={ref_run.returncode} out={ref_run.stdout!r} err={ref_run.stderr!r}\n"
                   f"hc        rc={hc_run.returncode} out={hc_run.stdout!r} err={hc_run.stderr!r}")
 

@@ -1,0 +1,32 @@
+// String concatenation in loops, including growing strings and str(Int).
+fn join_num(n: Int) -> String {
+    var s = ""
+    for i in 0..n {
+        s += str(i)
+        if i + 1 < n {
+            s += ","
+        }
+    }
+    return s
+}
+
+fn main() -> Int {
+    println("{}", join_num(10))
+    println("{}", join_num(1))
+    println("{}", join_num(0))
+    var acc = ""
+    var i = 0
+    while i < 20 {
+        i += 1
+        if i % 2 == 0 {
+            continue
+        }
+        acc += "."
+    }
+    println("{} {}", acc, acc.len())
+    let a = "ab"
+    let b = "cd"
+    let c = a + b + a + b
+    println("{} {}", c, c.len())
+    return c.len()
+}

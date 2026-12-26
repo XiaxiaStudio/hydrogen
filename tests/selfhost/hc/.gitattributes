@@ -1,2 +1,4 @@
-# Golden stderr may intentionally end with a blank line.
+# Golden outputs may intentionally contain trailing spaces/blank lines.
 *.err -whitespace
+*.out -whitespace
+*.exit -whitespace

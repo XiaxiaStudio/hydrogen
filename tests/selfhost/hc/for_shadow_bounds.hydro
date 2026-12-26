@@ -1,0 +1,29 @@
+// Loop variable scoping in for ranges: the immutable loop binding is already in
+// scope while bounds are evaluated (start reads it as 0, end reads the start
+// value), while an outer variable of the same name is restored after the loop.
+fn main() {
+    let i = 10
+    var sum = 0
+    for i in 0..i {
+        sum += i
+    }
+    println("sum={} i={}", sum, i)
+    let j = 4
+    for j in 1..j {
+        println("j={}", j)
+    }
+    let k = 7
+    for k in k..=k {
+        println("k={}", k)
+    }
+    var z = 9
+    for z in z..z + 3 {
+        println("z={}", z)
+    }
+    let n = 5
+    var total = 0
+    for i in 0..n {
+        total += i
+    }
+    println("total={} i={}", total, i)
+}

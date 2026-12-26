@@ -1,0 +1,15 @@
+bound 1
+bound 4
+i=1
+i=2
+i=3
+j=0
+j=1
+j=2
+j=3
+neg -2
+neg -1
+neg 0
+neg 1
+count=16
+k=4

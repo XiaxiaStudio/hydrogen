@@ -1,0 +1,51 @@
+// for over Int ranges: exclusive/inclusive, bounds evaluated once, negative
+// and empty ranges, break/continue, nested loops.
+fn bound(v: Int) -> Int {
+    println("bound {}", v)
+    return v
+}
+
+fn main() {
+    for i in bound(1)..bound(4) {
+        println("i={}", i)
+    }
+    for i in 0..=3 {
+        println("j={}", i)
+    }
+    for i in 3..3 {
+        println("empty {}", i)
+    }
+    for i in 5..2 {
+        println("empty2 {}", i)
+    }
+    for i in 2..=1 {
+        println("empty3 {}", i)
+    }
+    for i in -2..2 {
+        println("neg {}", i)
+    }
+    var count = 0
+    for i in 0..10 {
+        if i % 2 == 0 {
+            continue
+        }
+        if i > 7 {
+            break
+        }
+        count += i
+    }
+    println("count={}", count)
+    var k = 0
+    for i in 0..3 {
+        for j in 0..3 {
+            if j == 1 {
+                continue
+            }
+            if i == 2 {
+                break
+            }
+            k += 1
+        }
+    }
+    println("k={}", k)
+}

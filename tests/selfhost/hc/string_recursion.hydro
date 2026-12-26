@@ -1,0 +1,22 @@
+// Recursive String-returning functions and String parameters.
+fn rep(s: String, n: Int) -> String {
+    if n <= 0 {
+        return ""
+    }
+    return s + rep(s, n - 1)
+}
+
+fn wrap(s: String, left: String, right: String) -> String {
+    left + s + right
+}
+
+fn main() -> Int {
+    let r = rep("ab", 4)
+    println("{} {}", r, r.len())
+    println("{}", rep("x", 0) == "")
+    println("{}", wrap("mid", "[", "]"))
+    println("{}", wrap(rep("-", 3), "<", ">"))
+    let nested = rep(rep("a", 2), 3)
+    println("{} {}", nested, nested == "aaaaaa")
+    return r.len()
+}

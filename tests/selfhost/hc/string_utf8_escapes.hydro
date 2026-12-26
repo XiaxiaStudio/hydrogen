@@ -1,0 +1,15 @@
+// Byte-oriented String semantics: UTF-8 lengths, escapes, ordering, equality.
+fn main() {
+    let s = "héllo"
+    println("{} {} {}", s, s.len(), s == "héllo")
+    println("{} {} {}", s != "hello", "é".len(), "a\tb\nc".len())
+    println("{} {} {}", "a" < "b", "Z" < "a", "abc" < "abd")
+    let e = "quote:\" backslash:\\ nul:\0"
+    println("{}", e.len())
+    let t = "tab\tend"
+    println(t)
+    let u = "\u{00e9}\u{4e16}"
+    println("{} {}", u.len(), u == "é世")
+    let joined = s + " " + u
+    println("{} {}", joined, joined.len())
+}

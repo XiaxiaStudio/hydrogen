@@ -10,39 +10,58 @@
 // Usage:
 //   hc <input.hydro> -o <output>          (also: hc build <input.hydro> -o <out>)
 //
-// Supported H subset (the M2 early vertical slice):
-//   * top-level `fn` declarations with Int/Bool/Unit parameters and return
-//     types (results in x0; arguments in x0..x7, at most 8 parameters)
-//   * `let` / `var` locals with inferred or annotated Int/Bool/Unit types
-//   * integer and boolean literals, local variable reads
+// Supported H subset (M2 early vertical slice + String/for extension):
+//   * top-level `fn` declarations with Int/Bool/String/Unit parameters and
+//     return types (results in x0; arguments in x0..x7, at most 8 parameters)
+//   * `let` / `var` locals with inferred or annotated Int/Bool/String/Unit
+//     types; immutable String values are single-word pointers to immutable
+//     bytes (length at [ptr - 8]), so copying a String shares the bytes (the
+//     observable value semantics are unchanged because strings never mutate);
+//     `+` / `+=` on Strings allocate a fresh concatenated String
+//   * integer, boolean and string literals, local variable reads
 //   * unary `-`, `!`, `~`; binary `+ - * / % & | ^ << >>`, comparisons
-//     `== != < <= > >=`, short-circuit `&&` `||`; compound assignments
-//     `+= -= *= /= %= &= |= ^= <<= >>=`
+//     `== != < <= > >=` (Int/Bool equality, Int + String ordering; String
+//     equality/ordering compares bytes), short-circuit `&&` `||`; compound
+//     assignments `+= -= *= /= %= &= |= ^= <<= >>=`
 //   * `if` / `else if` / `else` as statement and as expression (yielding a
 //     value when both branches have the same type), block expressions
-//   * `while`, `loop`, `break`, `continue` (labels are patched to the loop
-//     end/top), `return`
+//   * `while`, `loop`, `for i in a..b` / `for i in a..=b` over Int ranges
+//     (bounds evaluated once, loop variable immutable), `break`, `continue`,
+//     `return`
 //   * direct calls to named functions, including recursion and mutual
 //     recursion; `exit(n)` and `main() -> Int` / `main()` exit codes
-//   * `print` / `println` / `eprint` / `eprintln` with Int or Bool arguments,
-//     with a string literal, or with a string literal format containing `{}`
-//     placeholders (`{{` / `}}` escapes) and Int/Bool/String-literal
-//     arguments. The runtime prints through Linux write(2) syscalls.
+//   * builtins `str(Int)`, `str(Bool)`, `str(String)`, `len(String)` and the
+//     method `s.len()` on String
+//   * `print` / `println` / `eprint` / `eprintln` with Int, Bool or String
+//     argument values, or with a string literal format containing `{}`
+//     placeholders (`{{` / `}}` escapes) and Int/Bool/String arguments
+//     (including dynamic String values). The runtime prints through Linux
+//     write(2) syscalls.
 //   * division/modulo by zero and out-of-range shift counts jump to runtime
 //     panic stubs that print the reference runtime's message on stderr and
 //     exit 101.
 //
 // Deliberately unsupported (reported as errors, never silently miscompiled):
 //   imports, structs/enums/traits/impls/consts/type aliases, generics, methods,
-//   closures, match, arrays/maps/sets, Float, String values, casts, raw
-//   pointers/unsafe, `for`, `panic`/`assert`/`format`/`str` and other
-//   builtins, functions with more than 8 parameters, and code that the simple
-//   type checker here rejects. Semantic analysis is done by the small type
-//   checker integrated in this file (sema.hydro is not called; there are no
-//   exposed semantic tables yet).
+//   closures, match, arrays/maps/sets, Float, casts, raw pointers/unsafe,
+//   non-range `for` loops, `panic`/`assert`/`format` and other builtins,
+//   functions with more than 8 parameters, and code that the simple type
+//   checker here rejects. Semantic analysis is done by the small type checker
+//   integrated in this file (sema.hydro is not called; there are no exposed
+//   semantic tables yet).
+//
+// Memory model: strings created at run time (`+`, `str(...)`, `.len()` does not
+// allocate) are bump-allocated from one 64 MiB anonymous mmap made in _start;
+// the heap top/limit live in x19/x20. There is no GC and no free: heap blocks
+// are never reclaimed (fine for bounded programs like the examples/fixtures in
+// this slice, not for long-running allocation loops). Exhausting the heap
+// panics with "panic: out of memory" and exit 101. Literal strings live in the
+// read-only data pool and allocate nothing.
 //
 // Calling convention (private to hc-generated code):
 //   * arguments 0..7 in x0..x7, result in x0 (Bools are 0/1)
+//   * x19 = heap bump pointer, x20 = heap end (callee-saved, set by _start;
+//     only the runtime allocator modifies x19)
 //   * stack grows down; x29 is the frame pointer, x30 the link register;
 //     the frame is allocated with `sub sp, sp, x16` and holds 8-byte locals
 //     at [x29 - 8*(slot+1)]
@@ -51,7 +70,7 @@
 //   * a Unit-returning function returns 0 in x0 so main() falls through to
 //     exit_group(0)
 //
-// The generated binary layout: [_start][runtime helpers][user functions]
+// The generated binary layout: [_start][panic stubs][runtime helpers][user functions]
 // [data pool], with a hand-built ELF header and one PT_LOAD (see a64.hydro).
 
 import "parser.hydro"
@@ -70,6 +89,9 @@ const HC_TY_NEVER = 4
 const HC_TY_ERR = 5
 
 const HC_MAX_PARAMS = 8
+// Size of the anonymous mmap'd String heap created by _start (64 MiB of
+// virtual address space; pages are only committed when touched).
+const HC_HEAP_SIZE = 0x4000000
 
 struct LocalVar {
     name: String,
@@ -97,15 +119,24 @@ struct Compiler {
     cur_fn: Int,
     ret_patches: Array<Int>,
     break_patches: Array<Int>,
-    cont_tops: Array<Int>,
+    cont_marks: Array<Int>,
+    cont_patches: Array<Int>,
     call_pos: Array<Int>,
     call_fn: Array<Int>,
+    rt_alloc: Int,
     rt_print_int: Int,
     rt_print_bool: Int,
+    rt_print_str: Int,
+    rt_str_concat: Int,
+    rt_str_eq: Int,
+    rt_str_cmp: Int,
+    rt_i64_to_str: Int,
+    rt_bool_to_str: Int,
     rt_nl_off: Int,
     panic_div: Int,
     panic_mod: Int,
     panic_shift: Int,
+    panic_oom: Int,
     failed: Bool,
     err_line: Int,
     err_col: Int,
@@ -206,7 +237,7 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         return HC_TY_ERR
     }
     if ast_get( (*c).arena, node, TY_KIND) != TK_NAMED {
-        hc_fail(c, line, col, "unsupported type: only Int, Bool and Unit are supported in this slice")
+        hc_fail(c, line, col, "unsupported type: only Int, Bool, String and Unit are supported in this slice")
         return HC_TY_ERR
     }
     if ast_get( (*c).arena, node, TY_ARGS) != 0 {
@@ -220,10 +251,13 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     if name == "Bool" {
         return HC_TY_BOOL
     }
+    if name == "String" {
+        return HC_TY_STRING
+    }
     if name == "Unit" {
         return HC_TY_UNIT
     }
-    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool and Unit")
+    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String and Unit")
     return HC_TY_ERR
 }
 
@@ -319,8 +353,8 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             if (*c).failed {
                 return
             }
-            if pty != HC_TY_INT && pty != HC_TY_BOOL {
-                hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(pty) + ": parameters must be Int or Bool in this slice")
+            if pty != HC_TY_INT && pty != HC_TY_BOOL && pty != HC_TY_STRING {
+                hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(pty) + ": parameters must be Int, Bool or String in this slice")
                 return
             }
             (*c).fn_ptypes.push(pty)
@@ -541,12 +575,24 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
     if kind == EK_IF {
         return hc_emit_if(c, node)
     }
+    if kind == EK_METHOD_CALL {
+        return hc_emit_method_call(c, node)
+    }
     if kind == EK_BLOCK {
         let blk = ast_get(arena, node, EX_BLOCK)
         return hc_compile_block(c, blk)
     }
     if kind == EK_STRING_LIT {
-        hc_fail_node(c, node, "string values are only supported as print/println arguments in this slice")
+        // Materialize the pointer to this literal's bytes in the data pool;
+        // its length header sits at [ptr - 8] (see a64_add_string).
+        let s = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let a = addr_of_mut( (*c).asm)
+        let off = a64_add_string(a, s)
+        a64_emit_addr(a, 0, off)
+        return HC_TY_STRING
+    }
+    if kind == EK_RANGE {
+        hc_fail_node(c, node, "range expressions are only supported as for-loop bounds in this slice")
         return HC_TY_ERR
     }
     hc_fail_node(c, node, "unsupported expression in this slice (" + hc_expr_kind_name(kind) + ")")
@@ -557,15 +603,30 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
 // the stack and the right operand is in x0. Pops the left operand into x1.
 unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: Int) -> Int {
     let a = addr_of_mut( (*c).asm)
-    if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
+    if op == "+" {
+        a64_ldr_post_sp(a, 1)
+        if lt == HC_TY_STRING && rt == HC_TY_STRING {
+            // concat(left = x1, right = x0) -> x0 (fresh heap String)
+            a64_mov_reg(a, 2, 0)
+            a64_mov_reg(a, 0, 1)
+            a64_mov_reg(a, 1, 2)
+            a64_bl(a, (*c).rt_str_concat)
+            return HC_TY_STRING
+        }
+        if lt != HC_TY_INT || rt != HC_TY_INT {
+            hc_fail_node(c, node, "operator '+' requires two Int or two String operands, found " + hc_ty_name(lt) + " and " + hc_ty_name(rt))
+            return HC_TY_ERR
+        }
+        a64_add_reg(a, 0, 1, 0)
+        return HC_TY_INT
+    }
+    if op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
         a64_ldr_post_sp(a, 1)
         if lt != HC_TY_INT || rt != HC_TY_INT {
             hc_fail_node(c, node, "operator '" + op + "' requires Int operands, found " + hc_ty_name(lt) + " and " + hc_ty_name(rt))
             return HC_TY_ERR
         }
-        if op == "+" {
-            a64_add_reg(a, 0, 1, 0)
-        } else if op == "-" {
+        if op == "-" {
             a64_sub_reg(a, 0, 1, 0)
         } else if op == "*" {
             a64_mul(a, 0, 1, 0)
@@ -596,13 +657,41 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
     }
     if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
         a64_ldr_post_sp(a, 1)
+        if lt == HC_TY_STRING && rt == HC_TY_STRING {
+            // String equality/order compares bytes through the runtime helpers.
+            a64_mov_reg(a, 2, 0)
+            a64_mov_reg(a, 0, 1)
+            a64_mov_reg(a, 1, 2)
+            if op == "==" {
+                a64_bl(a, (*c).rt_str_eq)
+                return HC_TY_BOOL
+            }
+            if op == "!=" {
+                a64_bl(a, (*c).rt_str_eq)
+                a64_cmp_imm(a, 0, 0)
+                a64_cset(a, 0, 0) // != : equal-flag == 0
+                return HC_TY_BOOL
+            }
+            a64_bl(a, (*c).rt_str_cmp)
+            a64_cmp_imm(a, 0, 0)
+            if op == "<" {
+                a64_cset(a, 0, 11)
+            } else if op == "<=" {
+                a64_cset(a, 0, 13)
+            } else if op == ">" {
+                a64_cset(a, 0, 12)
+            } else {
+                a64_cset(a, 0, 10)
+            }
+            return HC_TY_BOOL
+        }
         if op == "==" || op == "!=" {
             if lt != rt || (lt != HC_TY_INT && lt != HC_TY_BOOL) {
-                hc_fail_node(c, node, "operator '" + op + "' requires two Int or two Bool operands, found " + hc_ty_name(lt) + " and " + hc_ty_name(rt))
+                hc_fail_node(c, node, "operator '" + op + "' requires two Int, two Bool or two String operands, found " + hc_ty_name(lt) + " and " + hc_ty_name(rt))
                 return HC_TY_ERR
             }
         } else if lt != HC_TY_INT || rt != HC_TY_INT {
-            hc_fail_node(c, node, "comparison '" + op + "' requires Int operands, found " + hc_ty_name(lt) + " and " + hc_ty_name(rt))
+            hc_fail_node(c, node, "comparison '" + op + "' requires two Int or two String operands, found " + hc_ty_name(lt) + " and " + hc_ty_name(rt))
             return HC_TY_ERR
         }
         a64_cmp(a, 1, 0)
@@ -687,6 +776,25 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
         hc_fail_node(c, node, "unsupported assignment operator '" + op + "' in this slice")
         return HC_TY_ERR
     }
+    if lv.ty == HC_TY_STRING {
+        // String concatenation assignment: `s += t` allocates a fresh string.
+        if op != "+=" {
+            hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for String in this slice (only '+=')")
+            return HC_TY_ERR
+        }
+        hc_load_slot(c, lv.slot, 0)
+        a64_str_pre_sp(a, 0)
+        let rty_s = hc_emit_expr(c, rhs)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let _res_s = hc_emit_binop(c, "+", HC_TY_STRING, rty_s, node)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, lv.slot, 0)
+        return HC_TY_UNIT
+    }
     if lv.ty != HC_TY_INT {
         hc_fail_node(c, node, "compound assignment '" + op + "' requires an Int variable; '" + name + "' has type " + hc_ty_name(lv.ty))
         return HC_TY_ERR
@@ -715,11 +823,11 @@ unsafe fn hc_emit_write_data(c: *mut Compiler, fd: Int, data_off: Int, len: Int)
     a64_svc(a, 0)
 }
 
-// Emit print/println/eprint/eprintln. Int and Bool arguments are formatted by
-// the runtime helpers; string literals are written directly; a string literal
-// as the first argument is a format string whose `{}` placeholders consume the
-// remaining arguments. All format arguments are evaluated before any output,
-// left to right (matching the reference evaluation order).
+// Emit print/println/eprint/eprintln. Int, Bool and String values are formatted
+// by runtime helpers; a string literal as the first argument is a format string
+// whose `{}` placeholders consume the remaining arguments (any expression of
+// type Int, Bool or String, including dynamic String values). All format
+// arguments are evaluated before any output, left to right.
 unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -780,33 +888,26 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
             hc_fail_node(c, first, "format string expects " + str(placeholders) + " argument(s), got " + str(extra))
             return HC_TY_ERR
         }
-        // Evaluate all format arguments first, left to right; Int/Bool results
-        // live in temporary frame slots until their placeholder is printed.
+        // Evaluate all format arguments first, left to right; their values live
+        // in temporary frame slots until their placeholder is printed.
         let temp_base = (*c).nslots
         (*c).nslots = temp_base + placeholders
         var arg_types: Array<Int> = []
-        var arg_texts: Array<String> = []
         var acur = ast_get(arena, args, L_NEXT)
         var ai = 0
         while ai < placeholders {
             let anode = ast_get(arena, acur, L_VALUE)
             acur = ast_get(arena, acur, L_NEXT)
-            if ast_get(arena, anode, EX_KIND) == EK_STRING_LIT {
-                arg_types.push(HC_TY_STRING)
-                arg_texts.push( (*c).strings[ast_get(arena, anode, EX_STR_VALUE)])
-            } else {
-                let ty = hc_emit_expr(c, anode)
-                if (*c).failed {
-                    return HC_TY_ERR
-                }
-                if ty != HC_TY_INT && ty != HC_TY_BOOL {
-                    hc_fail_node(c, anode, "format argument " + str(ai + 1) + " has unsupported type " + hc_ty_name(ty) + " (expected Int or Bool)")
-                    return HC_TY_ERR
-                }
-                hc_store_slot(c, temp_base + ai, 0)
-                arg_types.push(ty)
-                arg_texts.push("")
+            let ty = hc_emit_expr(c, anode)
+            if (*c).failed {
+                return HC_TY_ERR
             }
+            if ty != HC_TY_INT && ty != HC_TY_BOOL && ty != HC_TY_STRING {
+                hc_fail_node(c, anode, "format argument " + str(ai + 1) + " has unsupported type " + hc_ty_name(ty) + " (expected Int, Bool or String)")
+                return HC_TY_ERR
+            }
+            hc_store_slot(c, temp_base + ai, 0)
+            arg_types.push(ty)
             ai += 1
         }
         // Emit literal chunks and formatted arguments, then the trailing newline.
@@ -814,22 +915,22 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
         while ci < chunks.len() {
             let chunk_s = chunks[ci]
             if chunk_s.len() > 0 {
-                let off = a64_add_data(a, chunk_s)
-                hc_emit_write_data(c, fd, off, chunk_s.len())
+                // Literal text goes through the same looping print helper as
+                // dynamic Strings (handles large chunks / partial writes).
+                let off = a64_add_string(a, chunk_s)
+                a64_emit_addr(a, 0, off)
+                a64_mov_imm(a, 1, fd)
+                a64_bl(a, (*c).rt_print_str)
             }
             if ci < placeholders {
-                if arg_types[ci] == HC_TY_STRING {
-                    let lit = arg_texts[ci]
-                    let off2 = a64_add_data(a, lit)
-                    hc_emit_write_data(c, fd, off2, lit.len())
+                hc_load_slot(c, temp_base + ci, 0)
+                a64_mov_imm(a, 1, fd)
+                if arg_types[ci] == HC_TY_INT {
+                    a64_bl(a, (*c).rt_print_int)
+                } else if arg_types[ci] == HC_TY_BOOL {
+                    a64_bl(a, (*c).rt_print_bool)
                 } else {
-                    hc_load_slot(c, temp_base + ci, 0)
-                    a64_mov_imm(a, 1, fd)
-                    if arg_types[ci] == HC_TY_INT {
-                        a64_bl(a, (*c).rt_print_int)
-                    } else {
-                        a64_bl(a, (*c).rt_print_bool)
-                    }
+                    a64_bl(a, (*c).rt_print_str)
                 }
             }
             ci += 1
@@ -839,7 +940,7 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
         }
         return HC_TY_UNIT
     }
-    // A non-literal argument must be the only argument and have type Int/Bool.
+    // A non-literal argument must be the only argument and have a printable type.
     if argc != 1 {
         hc_fail_node(c, node, name + "() with a non-literal first argument takes exactly one argument")
         return HC_TY_ERR
@@ -854,8 +955,11 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
     } else if ty == HC_TY_BOOL {
         a64_mov_imm(a, 1, fd)
         a64_bl(a, (*c).rt_print_bool)
+    } else if ty == HC_TY_STRING {
+        a64_mov_imm(a, 1, fd)
+        a64_bl(a, (*c).rt_print_str)
     } else {
-        hc_fail_node(c, first, name + "() supports an Int, a Bool, or a string literal format (found " + hc_ty_name(ty) + ")")
+        hc_fail_node(c, first, name + "() supports an Int, Bool or String value, or a string literal format (found " + hc_ty_name(ty) + ")")
         return HC_TY_ERR
     }
     if newline {
@@ -899,6 +1003,49 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
         return hc_emit_print(c, node, name, args)
     }
+    if name == "str" {
+        let argc = ast_list_len(arena, args)
+        if argc != 1 {
+            hc_fail_node(c, node, "str() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr(c, anode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_INT {
+            a64_bl(a, (*c).rt_i64_to_str)
+            return HC_TY_STRING
+        }
+        if ty == HC_TY_BOOL {
+            a64_bl(a, (*c).rt_bool_to_str)
+            return HC_TY_STRING
+        }
+        if ty == HC_TY_STRING {
+            return HC_TY_STRING
+        }
+        hc_fail_node(c, anode, "str() supports Int, Bool or String in this slice, found " + hc_ty_name(ty))
+        return HC_TY_ERR
+    }
+    if name == "len" {
+        let argc = ast_list_len(arena, args)
+        if argc != 1 {
+            hc_fail_node(c, node, "len() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr(c, anode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_STRING {
+            a64_ldur(a, 0, 0,-8)
+            return HC_TY_INT
+        }
+        hc_fail_node(c, anode, "len() is only supported on String in this slice, found " + hc_ty_name(ty))
+        return HC_TY_ERR
+    }
     let fidx = hc_find_func(c, name)
     if fidx < 0 {
         hc_fail_node(c, callee, "call to unknown function '" + name + "'")
@@ -937,6 +1084,35 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     (*c).call_pos.push(pos)
     (*c).call_fn.push(fidx)
     return (*c).fn_ret[fidx]
+}
+
+// Emit a method call expression. Only `s.len()` on String with no arguments is
+// supported in this slice; other methods are rejected.
+unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let recv = ast_get(arena, node, EX_A)
+    let mname = (*c).strings[ast_get(arena, node, EX_OP)]
+    let margs = ast_get(arena, node, EX_ARGS)
+    let argc = ast_list_len(arena, margs)
+    if mname != "len" {
+        hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (only String.len() is supported)")
+        return HC_TY_ERR
+    }
+    if argc != 0 {
+        hc_fail_node(c, node, "String.len() takes no arguments, found " + str(argc))
+        return HC_TY_ERR
+    }
+    let rty = hc_emit_expr(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if rty != HC_TY_STRING {
+        hc_fail_node(c, node, "method 'len' is only supported on String in this slice, found " + hc_ty_name(rty))
+        return HC_TY_ERR
+    }
+    a64_ldur(a, 0, 0,-8)
+    return HC_TY_INT
 }
 
 // Emit an if/else expression or statement.
@@ -1017,6 +1193,21 @@ unsafe fn hc_patch_breaks(c: *mut Compiler, start: Int, target: Int) {
     }
 }
 
+// Patch all pending `continue` branches recorded since `start` to `target`
+// and discard those patch records. while/loop target the loop condition/top;
+// for loops target their increment step.
+unsafe fn hc_patch_cont(c: *mut Compiler, start: Int, target: Int) {
+    let a = addr_of_mut( (*c).asm)
+    var i = start
+    while i < (*c).cont_patches.len() {
+        a64_patch_b(a, (*c).cont_patches[i], target)
+        i += 1
+    }
+    while (*c).cont_patches.len() > start {
+        let _x = (*c).cont_patches.pop()
+    }
+}
+
 // Compile a block node (statements + optional tail expression) in its own
 // variable scope. Returns the block's type: the tail expression's type, NEVER
 // when the last statement diverges and there is no tail, or Unit otherwise.
@@ -1074,14 +1265,16 @@ unsafe fn hc_emit_while(c: *mut Compiler, snode: Int) -> Int {
     }
     let zph = a64_cbz_ph(a, 0)
     let bstart = (*c).break_patches.len()
-    (*c).cont_tops.push(top)
+    let cstart = (*c).cont_patches.len()
+    (*c).cont_marks.push(cstart)
     let body = ast_get(arena, snode, SM_BLOCK)
     let _bt = hc_compile_block(c, body)
-    let _popped = (*c).cont_tops.pop()
+    let _popped = (*c).cont_marks.pop()
     a64_b(a, top)
     let end = a64_here(a)
     a64_patch_cbz(a, zph, end, 0)
     hc_patch_breaks(c, bstart, end)
+    hc_patch_cont(c, cstart, top)
     if (*c).failed {
         return HC_TY_ERR
     }
@@ -1097,19 +1290,106 @@ unsafe fn hc_emit_loop_stmt(c: *mut Compiler, snode: Int) -> Int {
     let a = addr_of_mut( (*c).asm)
     let top = a64_here(a)
     let bstart = (*c).break_patches.len()
-    (*c).cont_tops.push(top)
+    let cstart = (*c).cont_patches.len()
+    (*c).cont_marks.push(cstart)
     let body = ast_get(arena, snode, SM_BLOCK)
     let _bt = hc_compile_block(c, body)
-    let _popped = (*c).cont_tops.pop()
+    let _popped = (*c).cont_marks.pop()
     a64_b(a, top)
     let end = a64_here(a)
     let nbreaks = (*c).break_patches.len() - bstart
     hc_patch_breaks(c, bstart, end)
+    hc_patch_cont(c, cstart, top)
     if (*c).failed {
         return HC_TY_ERR
     }
     if nbreaks == 0 {
         return HC_TY_NEVER
+    }
+    return HC_TY_UNIT
+}
+
+// Emit a `for name in lo..hi` / `for name in lo..=hi` loop over an Int range.
+// Both bounds are evaluated once, left to right, before the first iteration
+// (matching H's range semantics), the loop variable is an immutable Int local,
+// `continue` jumps to the increment step and `break`/`return` leave the loop.
+// Ranges over anything other than Int are rejected in this slice.
+unsafe fn hc_emit_for(c: *mut Compiler, snode: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let iter = ast_get(arena, snode, SM_ITER_EXPR)
+    if iter == 0 || ast_kind(arena, iter) != NK_EXPR || ast_get(arena, iter, EX_KIND) != EK_RANGE {
+        hc_fail_node(c, snode, "for loops are only supported over Int ranges (a..b / a..=b) in this slice")
+        return HC_TY_ERR
+    }
+    let lo = ast_get(arena, iter, EX_A)
+    let hi = ast_get(arena, iter, EX_B)
+    var inclusive = false
+    if ast_get(arena, iter, EX_INCLUSIVE) != 0 {
+        inclusive = true
+    }
+    // Hidden frame slots: the loop variable and the (once-evaluated) end bound.
+    let var_slot = (*c).nslots
+    (*c).nslots = var_slot + 1
+    let end_slot = (*c).nslots
+    (*c).nslots = end_slot + 1
+    // The loop variable is immutable and scoped to the whole for statement; it
+    // is already visible while the range bounds are evaluated (matching the
+    // reference: the start expression reads it as 0, and the end expression
+    // reads the start value just stored into it).
+    let saved = (*c).locals.len()
+    let vname = (*c).strings[ast_get(arena, snode, SM_ITER_NAME)]
+    (*c).locals.push(LocalVar { name: vname, ty: HC_TY_INT, slot: var_slot, mutable: false })
+    a64_mov_imm(a, 0, 0)
+    hc_store_slot(c, var_slot, 0)
+    let loty = hc_emit_expr(c, lo)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if loty != HC_TY_INT {
+        hc_fail_node(c, lo, "range start must be Int, found " + hc_ty_name(loty))
+        return HC_TY_ERR
+    }
+    hc_store_slot(c, var_slot, 0)
+    let hity = hc_emit_expr(c, hi)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if hity != HC_TY_INT {
+        hc_fail_node(c, hi, "range end must be Int, found " + hc_ty_name(hity))
+        return HC_TY_ERR
+    }
+    hc_store_slot(c, end_slot, 0)
+    // Condition: continue while i < end (exclusive) or i <= end (inclusive).
+    let top = a64_here(a)
+    hc_load_slot(c, var_slot, 0)
+    hc_load_slot(c, end_slot, 1)
+    a64_cmp(a, 0, 1)
+    if inclusive {
+        a64_cset(a, 0, 13) // LE
+    } else {
+        a64_cset(a, 0, 11) // LT
+    }
+    let zph = a64_cbz_ph(a, 0)
+    let bstart = (*c).break_patches.len()
+    let cstart = (*c).cont_patches.len()
+    (*c).cont_marks.push(cstart)
+    let body = ast_get(arena, snode, SM_BLOCK)
+    let _bt = hc_compile_block(c, body)
+    let _popped = (*c).cont_marks.pop()
+    // Increment step: `continue` branches here, then i += 1 and back to the top.
+    let inc = a64_here(a)
+    hc_patch_cont(c, cstart, inc)
+    hc_load_slot(c, var_slot, 0)
+    a64_add_imm(a, 0, 0, 1)
+    hc_store_slot(c, var_slot, 0)
+    a64_b(a, top)
+    let end = a64_here(a)
+    a64_patch_cbz(a, zph, end, 0)
+    hc_patch_breaks(c, bstart, end)
+    hc_pop_locals(c, saved)
+    if (*c).failed {
+        return HC_TY_ERR
     }
     return HC_TY_UNIT
 }
@@ -1193,7 +1473,7 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
         return HC_TY_NEVER
     }
     if kind == SK_BREAK {
-        if (*c).cont_tops.len() == 0 {
+        if (*c).cont_marks.len() == 0 {
             hc_fail_node(c, snode, "break outside of a loop")
             return HC_TY_ERR
         }
@@ -1202,12 +1482,14 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
         return HC_TY_NEVER
     }
     if kind == SK_CONTINUE {
-        if (*c).cont_tops.len() == 0 {
+        if (*c).cont_marks.len() == 0 {
             hc_fail_node(c, snode, "continue outside of a loop")
             return HC_TY_ERR
         }
-        let top = (*c).cont_tops[ (*c).cont_tops.len() - 1]
-        a64_b(addr_of_mut( (*c).asm), top)
+        // The target (loop condition/top or for-loop increment) is patched when
+        // the enclosing loop finishes emitting its body.
+        let pos = a64_b_ph(addr_of_mut( (*c).asm))
+        (*c).cont_patches.push(pos)
         return HC_TY_NEVER
     }
     if kind == SK_WHILE {
@@ -1221,8 +1503,7 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
         return hc_compile_block(c, blk)
     }
     if kind == SK_FOR {
-        hc_fail_node(c, snode, "for loops are not supported in this slice")
-        return HC_TY_ERR
+        return hc_emit_for(c, snode)
     }
     if kind == SK_ASSIGN {
         hc_fail_node(c, snode, "assignment statements are not supported in this slice")
@@ -1246,8 +1527,11 @@ unsafe fn hc_reset_fn_state(c: *mut Compiler) {
     while (*c).break_patches.len() > 0 {
         let _x = (*c).break_patches.pop()
     }
-    while (*c).cont_tops.len() > 0 {
-        let _x = (*c).cont_tops.pop()
+    while (*c).cont_marks.len() > 0 {
+        let _x = (*c).cont_marks.pop()
+    }
+    while (*c).cont_patches.len() > 0 {
+        let _x = (*c).cont_patches.pop()
     }
 }
 
@@ -1364,18 +1648,47 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     }
     (*c).main_fn = mi
     let a = addr_of_mut( (*c).asm)
-    // _start (code offset 0): call main, then exit_group(return value). The
-    // kernel truncates the exit status to its low 8 bits, like the reference.
+    // _start (code offset 0): mmap the String heap, set up the bump allocator
+    // state in x19/x20, call main, then exit_group(return value). The kernel
+    // truncates the exit status to its low 8 bits, like the reference.
+    // mmap(0, HC_HEAP_SIZE, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    a64_mov_imm(a, 0, 0)
+    a64_mov_imm(a, 1, HC_HEAP_SIZE)
+    a64_mov_imm(a, 2, 3)
+    a64_mov_imm(a, 3, 0x22)
+    a64_mov_imm(a, 4,-1)
+    a64_mov_imm(a, 5, 0)
+    a64_mov_imm(a, 8, 222) // mmap
+    a64_svc(a, 0)
+    a64_cmp_imm(a, 0, 0)
+    let bge_heap = a64_bcond_ph(a, 10) // b.ge (mmap succeeded) -> Lheap_ok
+    // mmap failed: a zero-sized heap makes every allocation hit the OOM stub.
+    a64_mov_imm(a, 19, 0)
+    a64_mov_imm(a, 20, 0)
+    let b_heap_done = a64_b_ph(a)
+    a64_patch_bcond(a, bge_heap, a64_here(a), 10)
+    a64_mov_reg(a, 19, 0)
+    a64_mov_imm(a, 20, HC_HEAP_SIZE)
+    a64_add_reg(a, 20, 19, 20)
+    a64_patch_b(a, b_heap_done, a64_here(a))
     let blpos = a64_bl_ph(a)
     a64_mov_imm(a, 8, 94)
     a64_svc(a, 0)
-    // Runtime helpers are emitted before user functions so their code offsets
-    // are known when calls and panic branches are emitted.
-    (*c).rt_print_int = hc_rt_print_int(a)
-    (*c).rt_print_bool = hc_rt_print_bool(a)
+    // Panic stubs first, then runtime helpers, then user functions: every
+    // helper's code offset is known when later code branches/calls to it.
     (*c).panic_div = hc_rt_panic(a, "division by zero")
     (*c).panic_mod = hc_rt_panic(a, "modulo by zero")
     (*c).panic_shift = hc_rt_panic(a, "shift count out of range (expected 0..63)")
+    (*c).panic_oom = hc_rt_panic(a, "out of memory")
+    (*c).rt_alloc = hc_rt_alloc(a, (*c).panic_oom)
+    (*c).rt_print_int = hc_rt_print_int(a)
+    (*c).rt_print_bool = hc_rt_print_bool(a)
+    (*c).rt_print_str = hc_rt_print_str(a)
+    (*c).rt_str_concat = hc_rt_str_concat(a, (*c).rt_alloc)
+    (*c).rt_str_eq = hc_rt_str_eq(a)
+    (*c).rt_str_cmp = hc_rt_str_cmp(a)
+    (*c).rt_i64_to_str = hc_rt_i64_to_str(a, (*c).rt_alloc)
+    (*c).rt_bool_to_str = hc_rt_bool_to_str(a)
     (*c).rt_nl_off = a64_add_data(a, "\n")
     // Compile every user function.
     var i = 0
@@ -1466,15 +1779,24 @@ fn main() -> Int {
         cur_fn: -1,
         ret_patches: [],
         break_patches: [],
-        cont_tops: [],
+        cont_marks: [],
+        cont_patches: [],
         call_pos: [],
         call_fn: [],
+        rt_alloc: 0,
         rt_print_int: 0,
         rt_print_bool: 0,
+        rt_print_str: 0,
+        rt_str_concat: 0,
+        rt_str_eq: 0,
+        rt_str_cmp: 0,
+        rt_i64_to_str: 0,
+        rt_bool_to_str: 0,
         rt_nl_off: 0,
         panic_div: 0,
         panic_mod: 0,
         panic_shift: 0,
+        panic_oom: 0,
         failed: false,
         err_line: 1,
         err_col: 1,

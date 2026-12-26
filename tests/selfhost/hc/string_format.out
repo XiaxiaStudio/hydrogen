@@ -1,0 +1,9 @@
+literal ab neg
+1 true end
+mixed s 2 false 30 zero
+no newline ... 
+
+literal with braces {} and placeholder sub
+true 3 len=3
+xyz!1true
+tab	here

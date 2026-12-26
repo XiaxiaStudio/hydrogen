@@ -2,6 +2,18 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 2.0 M2 扩展：String 值、for 范围与堆（2026-12-27，尚未单独发版）
+
+### Added — `hc` 支持真实 String / for 范围
+
+- `selfhost/src/hc.hydro`（1830 行，+500/-114）：String 类型与操作（字面量/参数/返回/局部/标注、`+`/`+=`、比较 `== != < <= > >=`、`str(Int/Bool/String)`、`len(s)`/`s.len()`、动态格式化打印）、`for i in a..b` / `a..=b`（上下界一次求值、break/continue/return、嵌套、负数/空范围、遮蔽）；`_start` 初始化 64 MiB 匿名 `mmap` bump 堆。
+- `selfhost/src/hc_rt.hydro`（368 行，+278）：`print_str`（短写循环）、`str_concat`、`str_eq`、`str_cmp`、`i64_to_str`、`bool_to_str`、64 MiB bump 堆/OOM panic。
+- `selfhost/src/a64.hydro`（500 行，+31）：`a64_add_string`（8 字节长度前缀 + 字节）、`a64_ldrb_off`。
+- `tests/selfhost/hc/`：新增 8 个 String/for 夹具（string_basic/string_format/string_concat_loop/string_recursion/string_utf8_escapes/for_range/for_return/for_shadow_bounds）+ `examples/fib.hydro`、`examples/fizzbuzz.hydro` 金标；`run_hc_checks.py` 改为 38 夹具 + 2 真实 examples。
+- 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_hc_checks.py` → **204 passed / 0 failed**（was 154）；`hc_h examples/fib.hydro` 与 `hc_h examples/fizzbuzz.hydro` 的 stdout/exit 与 C++ 参考逐字节一致；`fmt --check selfhost/src tests/selfhost/hc` 通过；新增夹具后 M1 全语料套件 **903/903**（lexer 21/21、parser 4/4、AST 4/4、check 330+903）；`tests/run_tests.py` 618/618。
+- 限制：堆分配不回收（无 GC）；不支持 String 索引/slice/split/chars/parse_int/动态格式串/`format()`、数组/Map/Set、struct/enum/trait/impl/const/type alias/泛型/方法/闭包/match/Float/import/unsafe、非 Int 范围 for、`panic`/`assert` 等；类型检查仍为 hc 自带子集检查器；为可执行位 best-effort `exec("chmod", ...)`。
+- 未单独发布 npm/GitHub 版本：变更已提交 main，将随下一里程碑版本（如 1.4.1/1.5.0）发布。
+
 ## 1.4.0 M2 早期垂直切片（2026-12-27）
 
 ### Added — 版本标识升级与 H 编译器 `hc` 编译/运行真实 H 子集
