@@ -1,0 +1,24 @@
+// Shared constants, struct, enum and functions for multi-file hc fixtures.
+const FACTOR: Int = 3
+const GREETING = "hello from import"
+const MAGIC = 0x2A
+
+struct Pair { a: Int, b: Int }
+
+enum Color { Red, Blue(Int), Named(String, Int) }
+
+fn triple(x: Int) -> Int {
+    return x * FACTOR
+}
+
+fn pick(c: Color) -> Int {
+    match c {
+        Color::Red => 1,
+        Color::Blue(v) => v,
+        Color::Named(_, n) => n,
+    }
+}
+
+fn describe_pair(p: Pair) -> String {
+    return "pair " + str(p.a) + "," + str(p.b)
+}

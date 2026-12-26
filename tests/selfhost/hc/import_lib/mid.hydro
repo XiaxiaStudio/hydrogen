@@ -1,0 +1,24 @@
+// Transitive helper: imports relative to this file (deep/leaf.hydro and
+// common.hydro) and derives constants/functions from them.
+import "deep/leaf.hydro"
+import "common.hydro"
+const MID = LEAF + 1
+const MID_LABEL = GREETING + "!"
+
+fn mid() -> Int {
+    return leaf() + MID + FACTOR
+}
+
+fn mid_leaf(n: Int) -> Int {
+    let l = make_leaf(n)
+    return l.value + LEAF_DOUBLE
+}
+
+fn mid_pair(a: Int, b: Int) -> Int {
+    let p = Pair { a: a, b: b }
+    return p.a + p.b + MID
+}
+
+fn mid_color(c: Color) -> Int {
+    return pick(c) + MID
+}

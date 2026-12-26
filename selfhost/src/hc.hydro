@@ -1,8 +1,9 @@
 // Hydrogen 2.0 native compiler (hc): H frontend AST -> AArch64 ELF64.
 //
-// hc parses one H source file with the self-hosted H frontend
-// (selfhost/src/lexer.hydro + parser.hydro + ast.hydro) and emits a static
-// aarch64-linux ELF64 executable (ET_EXEC, syscalls only, no libc) directly.
+// hc loads an H source file plus its transitive imports, flattens them into one
+// program, parses it with the self-hosted H frontend (selfhost/src/lexer.hydro
+// + parser.hydro + ast.hydro) and emits a static aarch64-linux ELF64 executable
+// (ET_EXEC, syscalls only, no libc) directly.
 // It never shells out to a C/C++ compiler, assembler, linker, hsc, or
 // build/hydrogen; the only external command it best-effort invokes is chmod
 // to set the executable bit on its output (H has no chmod builtin).
@@ -11,10 +12,39 @@
 //   hc <input.hydro> -o <output>          (also: hc build <input.hydro> -o <out>)
 //
 // Supported H subset (M2 early vertical slice + String/for/Array, pattern
-// matching, Option/Result and user struct/enum extension):
+// matching, Option/Result, user struct/enum and const/import extensions):
 //   * top-level `fn` declarations with Int/Bool/String/Unit/Array<T>/
 //     Option<T>/Result<T, E>/declared struct/declared enum parameters and
 //     return types (results in x0; arguments in x0..x7, at most 8 params)
+//   * top-level `const NAME = expr` and typed `const NAME: Type = expr`
+//     declarations with Int, Bool or String values (the type annotation is
+//     optional; only Int/Bool/String constants are supported). Initializers are
+//     evaluated at compile time: Int literals in decimal/hex/bin/oct (with
+//     `_` separators), Bool literals, String literals (including empty/NUL/UTF-8
+//     and escapes), references to earlier/later/imported constants, unary
+//     `- ! ~` and binary `+ - * / % & | ^ << >>`, comparisons `== != < <= > >=`
+//     (Int/String, Bool equality) and short-circuit `&& ||`, with String `+`
+//     concatenation and byte-wise String ordering. Constants are immutable,
+//     have no runtime storage (inlined at every use), may be shadowed by
+//     locals/parameters/pattern bindings, and live in the value namespace shared
+//     with functions: duplicate constants, collisions with functions, and
+//     redefining builtin names are compile errors. Direct constant cycles
+//     (including across files) are rejected. Division/modulo by zero and
+//     out-of-range shifts in constant expressions are reported at compile time.
+//   * top-level `import "path.hydro"` and identifier `import name` (a `.hydro`
+//     suffix is appended when the final path segment has no extension). Paths
+//     are resolved relative to the importing file's directory (with reference
+//     fallbacks to the working directory and `<cwd>/src`); imported files are
+//     loaded recursively, deduplicated by lexically normalized absolute path,
+//     and missing files/empty paths/parse errors are reported at the import or
+//     failing file location. Import cycles are rejected at compile time.
+//     Imported files are flattened (same source order with per-file line
+//     mapping for diagnostics) into one flat namespace: functions, structs,
+//     enums and constants from any reachable file are visible to all files
+//     regardless of declaration/import order, duplicate top-level names across
+//     files are rejected like same-file duplicates, and `main` may come from
+//     any loaded file (duplicate `main` is an error). The generated binary
+//     contains code/data for all reachable functions and constants.
 //   * `let` / `var` locals with inferred or annotated Int/Bool/String/Unit/
 //     Array<T>/Option<T>/Result<T, E>/struct/enum types; immutable String values are
 //     single-word pointers to immutable bytes (length at [ptr - 8]), so
@@ -107,7 +137,7 @@
 //     fresh Err box and returns); the success value is the payload, cloned if
 //     it is an aggregate. Works in nested expressions, match arms, if-let and
 //     while-let bodies; type mismatches are compile errors.
-//   * integer, boolean and string literals, local variable reads
+//   * integer, boolean and string literals, local variable reads, constant reads
 //   * unary `-`, `!`, `~`; binary `+ - * / % & | ^ << >>`, comparisons
 //     `== != < <= > >=` (Int/Bool equality, Int + String ordering; String
 //     equality/ordering compares bytes), short-circuit `&&` `||`; compound
@@ -134,20 +164,31 @@
 //     reference rejects non-exhaustive matches at compile time).
 //
 // Deliberately unsupported (reported as errors, never silently miscompiled):
-//   imports, traits, impl blocks/methods/`self`/associated functions, consts,
-//   type aliases, user generics/functions, generic structs/enums, closures/
-//   lambdas, maps/sets, Float, casts, raw pointers/unsafe, non-range/array
-//   `for` loops (e.g. `for c in "abc"`), `panic`/`assert`/`format` and other
-//   builtins, enum struct variant syntax `Rec { f: T }` (the shared parser
-//   and reference reject it), array patterns, arrays of Option/Result/struct/
-//   enum (only scalar array elements are supported), printing or comparing
-//   whole structs/enums/Option/Result values, struct/enum equality, recursive
-//   value types, `expect`/`map`/`and_then`/`map_err` and other Option/Result
-//   methods, compile-time exhaustiveness/unreachability diagnostics, functions
-//   with more than 8 parameters, and code that the simple type checker here
-//   rejects. Semantic analysis is done by the small type checker integrated
-//   in this file (sema.hydro is not called; there are no exposed semantic
-//   tables yet).
+//   traits, impl blocks/methods/`self`/associated functions, type aliases, user
+//   generics/functions, generic structs/enums, closures/lambdas, maps/sets,
+//   Float, casts, raw pointers/unsafe, non-range/array `for` loops (e.g.
+//   `for c in "abc"`), `panic`/`assert`/`format` and other builtins, enum
+//   struct variant syntax `Rec { f: T }` (the shared parser and reference
+//   reject it), array patterns, arrays of Option/Result/struct/enum (only
+//   scalar array elements are supported), printing or comparing whole
+//   structs/enums/Option/Result values, struct/enum equality, recursive value
+//   types, `expect`/`map`/`and_then`/`map_err` and other Option/Result methods,
+//   compile-time exhaustiveness/unreachability diagnostics, functions with more
+//   than 8 parameters, and code that the simple type checker here rejects.
+//   Constant declarations are limited to Int/Bool/String scalar initializers
+//   made of literals, constant references and unary/binary operators: reference
+//   features such as struct/enum/array/Float constants, function calls in
+//   initializers, block/if/match initializers, casts and lazy constant
+//   evaluation (unused bad arithmetic) are not supported; constant expressions
+//   are evaluated eagerly at compile time and constant names cannot be used as
+//   range-pattern bounds (the reference itself requires integer literals there;
+//   identifier patterns bind instead of matching constants). Imports follow the
+//   reference's relative/flat/dedup/duplicate rules but hc rejects import cycles
+//   (the reference tolerates them by deduplicating), canonicalizes paths
+//   lexically (symlinks are not resolved), and parses all flattened files as
+//   one source (subject to the parser's combined AST node limit). Semantic
+//   analysis is done by the small type checker integrated in this file
+//   (sema.hydro is not called; there are no exposed semantic tables yet).
 //
 // Memory model: strings, arrays, Option/Result boxes, struct blocks and enum
 // boxes/payload blocks created at run time (`+`, `str(...)`, array literals,
@@ -232,6 +273,42 @@ struct PatBind {
     slot: Int,
 }
 
+// Multi-file import loader state (CLI driver). Source files are loaded
+// depth-first relative to the importing file, deduplicated by lexically
+// normalized absolute path, and merged into one flat program before parsing
+// (H imports share one flat namespace).
+struct HcImportList {
+    paths: Array<String>,
+    lines: Array<Int>,
+    cols: Array<Int>,
+    ok: Bool,
+    err_line: Int,
+    err_col: Int,
+    err_msg: String,
+}
+
+struct Loader {
+    // Canonical absolute path and source text per loaded file, in load order
+    // (root file first). Imports are flattened into this order.
+    paths: Array<String>,
+    sources: Array<String>,
+    // Canonical paths currently on the DFS stack (import cycle detection).
+    loading: Array<String>,
+    failed: Bool,
+    err_file: String,
+    err_line: Int,
+    err_col: Int,
+    err_msg: String,
+}
+
+struct HcConstVal {
+    ok: Bool,
+    ty: Int,
+    ival: Int,
+    bval: Bool,
+    sval: String,
+}
+
 struct Compiler {
     asm: Asm,
     arena: *mut Int,
@@ -267,6 +344,18 @@ struct Compiler {
     variant_field_types: Array<Int>,
     // Scratch colors for the recursive value type check (0=unseen,1=active,2=done).
     cycle_state: Array<Int>,
+    // Top-level constants (value namespace shared with functions). Values are
+    // compile-time evaluated and inlined at use sites; states 0=unseen,
+    // 1=evaluating (cycle detection), 2=done.
+    const_names: Array<String>,
+    const_decls: Array<Int>,
+    const_anns: Array<Int>,
+    const_values: Array<Int>,
+    const_tys: Array<Int>,
+    const_ivals: Array<Int>,
+    const_bvals: Array<Bool>,
+    const_svals: Array<String>,
+    const_states: Array<Int>,
     fn_names: Array<String>,
     fn_nparams: Array<Int>,
     fn_ret: Array<Int>,
@@ -1100,6 +1189,390 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
     return true
 }
 
+// Builtin function names are reserved in the value namespace (const names may
+// not redefine them).
+fn hc_const_builtin_name(name: String) -> Bool {
+    if name == "print" || name == "println" || name == "eprint" || name == "eprintln" || name == "format" || name == "panic" || name == "assert" {
+        return true
+    }
+    if name == "len" || name == "str" || name == "int" || name == "float" || name == "abs" || name == "min" || name == "max" {
+        return true
+    }
+    if name == "sqrt" || name == "pow" || name == "floor" || name == "ceil" || name == "round" || name == "sin" || name == "cos" || name == "tan" || name == "log" || name == "exp" {
+        return true
+    }
+    if name == "args" || name == "env" || name == "read_line" || name == "read_file" || name == "write_file" || name == "exit" || name == "clock" || name == "filled_array" {
+        return true
+    }
+    if name == "spawn" || name == "channel" || name == "now_ms" || name == "monotonic_ms" || name == "sleep_ms" || name == "exec" {
+        return true
+    }
+    if name == "tcp_listen" || name == "tcp_accept" || name == "tcp_read" || name == "tcp_write" || name == "tcp_close" || name == "tcp_connect" {
+        return true
+    }
+    if name == "json_parse" || name == "json_stringify" || name == "json_stringify_pretty" || name == "json_null" || name == "json_bool" || name == "json_int" || name == "json_float" || name == "json_string" || name == "json_array" || name == "json_object" {
+        return true
+    }
+    if name == "addr_of" || name == "addr_of_mut" || name == "size_of" || name == "align_of" || name == "offset_of" || name == "fence" || name == "compiler_fence" || name == "raw_alloc" || name == "raw_free" {
+        return true
+    }
+    return false
+}
+
+unsafe fn hc_find_const(c: *mut Compiler, name: String) -> Int {
+    var i = 0
+    while i < (*c).const_names.len() {
+        if (*c).const_names[i] == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn hc_const_bad() -> HcConstVal {
+    return HcConstVal { ok: false, ty: HC_TY_ERR, ival: 0, bval: false, sval: "" }
+}
+
+// Compile-time evaluator for constant initializers: Int/Bool/String literals,
+// references to other constants (forward references and cross-file references
+// work because every const is registered first), unary `- ! ~`, and binary
+// arithmetic/bitwise/shift/comparison/logical operators. Values are 64-bit
+// wrapping Ints, like the runtime. Function calls, blocks, if/match, casts,
+// aggregate literals and other expressions are rejected with a clear error.
+unsafe fn hc_const_eval_expr(c: *mut Compiler, node: Int) -> HcConstVal {
+    let arena = (*c).arena
+    if node == 0 {
+        hc_fail(c, 1, 1, "internal error: missing constant initializer expression")
+        return hc_const_bad()
+    }
+    if ast_kind(arena, node) != NK_EXPR {
+        hc_fail_node(c, node, "internal error: expected an expression node in constant initializer")
+        return hc_const_bad()
+    }
+    let kind = ast_get(arena, node, EX_KIND)
+    if kind == EK_INT_LIT {
+        let v = ast_get(arena, node, EX_INT_VALUE)
+        return HcConstVal { ok: true, ty: HC_TY_INT, ival: v, bval: false, sval: "" }
+    }
+    if kind == EK_BOOL_LIT {
+        var b = false
+        if ast_get(arena, node, EX_BOOL_VALUE) != 0 {
+            b = true
+        }
+        return HcConstVal { ok: true, ty: HC_TY_BOOL, ival: 0, bval: b, sval: "" }
+    }
+    if kind == EK_STRING_LIT {
+        let s = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        return HcConstVal { ok: true, ty: HC_TY_STRING, ival: 0, bval: false, sval: s }
+    }
+    if kind == EK_IDENT {
+        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let ci = hc_find_const(c, name)
+        if ci >= 0 {
+            if !hc_const_eval(c, ci) {
+                return hc_const_bad()
+            }
+            return HcConstVal { ok: true, ty: (*c).const_tys[ci], ival: (*c).const_ivals[ci], bval: (*c).const_bvals[ci], sval: (*c).const_svals[ci] }
+        }
+        if hc_const_builtin_name(name) || hc_find_func(c, name) >= 0 {
+            hc_fail_node(c, node, "non-constant identifier '" + name + "' in constant initializer")
+        } else {
+            hc_fail_node(c, node, "unknown identifier '" + name + "' in constant initializer")
+        }
+        return hc_const_bad()
+    }
+    if kind == EK_UNARY {
+        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let operand = ast_get(arena, node, EX_A)
+        let v = hc_const_eval_expr(c, operand)
+        if !v.ok {
+            return hc_const_bad()
+        }
+        if op == "-" {
+            if v.ty != HC_TY_INT {
+                hc_fail_node(c, node, "unary '-' in constant initializer requires an Int operand, found " + hc_ty_name(c, v.ty))
+                return hc_const_bad()
+            }
+            return HcConstVal { ok: true, ty: HC_TY_INT, ival: -v.ival, bval: false, sval: "" }
+        }
+        if op == "!" {
+            if v.ty != HC_TY_BOOL {
+                hc_fail_node(c, node, "unary '!' in constant initializer requires a Bool operand, found " + hc_ty_name(c, v.ty))
+                return hc_const_bad()
+            }
+            return HcConstVal { ok: true, ty: HC_TY_BOOL, ival: 0, bval:!v.bval, sval: "" }
+        }
+        if op == "~" {
+            if v.ty != HC_TY_INT {
+                hc_fail_node(c, node, "unary '~' in constant initializer requires an Int operand, found " + hc_ty_name(c, v.ty))
+                return hc_const_bad()
+            }
+            return HcConstVal { ok: true, ty: HC_TY_INT, ival:~v.ival, bval: false, sval: "" }
+        }
+        hc_fail_node(c, node, "unsupported unary operator '" + op + "' in constant initializer in this slice")
+        return hc_const_bad()
+    }
+    if kind == EK_BINARY {
+        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let lnode = ast_get(arena, node, EX_A)
+        let rnode = ast_get(arena, node, EX_B)
+        let l = hc_const_eval_expr(c, lnode)
+        if !l.ok {
+            return hc_const_bad()
+        }
+        if op == "&&" || op == "||" {
+            if l.ty != HC_TY_BOOL {
+                hc_fail_node(c, node, "operator '" + op + "' in constant initializer requires Bool operands, found " + hc_ty_name(c, l.ty))
+                return hc_const_bad()
+            }
+            if op == "&&" && !l.bval {
+                return HcConstVal { ok: true, ty: HC_TY_BOOL, ival: 0, bval: false, sval: "" }
+            }
+            if op == "||" && l.bval {
+                return HcConstVal { ok: true, ty: HC_TY_BOOL, ival: 0, bval: true, sval: "" }
+            }
+            let r = hc_const_eval_expr(c, rnode)
+            if !r.ok {
+                return hc_const_bad()
+            }
+            if r.ty != HC_TY_BOOL {
+                hc_fail_node(c, node, "operator '" + op + "' in constant initializer requires Bool operands, found " + hc_ty_name(c, l.ty) + " and " + hc_ty_name(c, r.ty))
+                return hc_const_bad()
+            }
+            return HcConstVal { ok: true, ty: HC_TY_BOOL, ival: 0, bval: r.bval, sval: "" }
+        }
+        let r = hc_const_eval_expr(c, rnode)
+        if !r.ok {
+            return hc_const_bad()
+        }
+        if op == "+" {
+            if l.ty == HC_TY_STRING && r.ty == HC_TY_STRING {
+                return HcConstVal { ok: true, ty: HC_TY_STRING, ival: 0, bval: false, sval: l.sval + r.sval }
+            }
+            if l.ty == HC_TY_INT && r.ty == HC_TY_INT {
+                return HcConstVal { ok: true, ty: HC_TY_INT, ival: l.ival + r.ival, bval: false, sval: "" }
+            }
+            hc_fail_node(c, node, "operator '+' in constant initializer requires two Int or two String operands, found " + hc_ty_name(c, l.ty) + " and " + hc_ty_name(c, r.ty))
+            return hc_const_bad()
+        }
+        if op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
+            if l.ty != HC_TY_INT || r.ty != HC_TY_INT {
+                hc_fail_node(c, node, "operator '" + op + "' in constant initializer requires Int operands, found " + hc_ty_name(c, l.ty) + " and " + hc_ty_name(c, r.ty))
+                return hc_const_bad()
+            }
+            if op == "/" && r.ival == 0 {
+                hc_fail_node(c, node, "division by zero in constant initializer")
+                return hc_const_bad()
+            }
+            if op == "%" && r.ival == 0 {
+                hc_fail_node(c, node, "modulo by zero in constant initializer")
+                return hc_const_bad()
+            }
+            if (op == "<<" || op == ">>") && (r.ival < 0 || r.ival >= 64) {
+                hc_fail_node(c, node, "shift count out of range (expected 0..63) in constant initializer")
+                return hc_const_bad()
+            }
+            var out = 0
+            if op == "-" {
+                out = l.ival - r.ival
+            } else if op == "*" {
+                out = l.ival * r.ival
+            } else if op == "/" {
+                out = l.ival / r.ival
+            } else if op == "%" {
+                out = l.ival % r.ival
+            } else if op == "&" {
+                out = l.ival & r.ival
+            } else if op == "|" {
+                out = l.ival | r.ival
+            } else if op == "^" {
+                out = l.ival ^ r.ival
+            } else if op == "<<" {
+                out = l.ival << r.ival
+            } else {
+                out = l.ival >> r.ival
+            }
+            return HcConstVal { ok: true, ty: HC_TY_INT, ival: out, bval: false, sval: "" }
+        }
+        if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+            var b = false
+            if l.ty == HC_TY_INT && r.ty == HC_TY_INT {
+                if op == "==" {
+                    b = l.ival == r.ival
+                } else if op == "!=" {
+                    b = l.ival != r.ival
+                } else if op == "<" {
+                    b = l.ival < r.ival
+                } else if op == "<=" {
+                    b = l.ival <= r.ival
+                } else if op == ">" {
+                    b = l.ival > r.ival
+                } else {
+                    b = l.ival >= r.ival
+                }
+            } else if l.ty == HC_TY_STRING && r.ty == HC_TY_STRING {
+                if op == "==" {
+                    b = l.sval == r.sval
+                } else if op == "!=" {
+                    b = l.sval != r.sval
+                } else if op == "<" {
+                    b = l.sval < r.sval
+                } else if op == "<=" {
+                    b = l.sval <= r.sval
+                } else if op == ">" {
+                    b = l.sval > r.sval
+                } else {
+                    b = l.sval >= r.sval
+                }
+            } else if l.ty == HC_TY_BOOL && r.ty == HC_TY_BOOL && (op == "==" || op == "!=") {
+                if op == "==" {
+                    b = l.bval == r.bval
+                } else {
+                    b = l.bval != r.bval
+                }
+            } else {
+                hc_fail_node(c, node, "comparison '" + op + "' in constant initializer requires matching Int, String or Bool operands, found " + hc_ty_name(c, l.ty) + " and " + hc_ty_name(c, r.ty))
+                return hc_const_bad()
+            }
+            return HcConstVal { ok: true, ty: HC_TY_BOOL, ival: 0, bval: b, sval: "" }
+        }
+        hc_fail_node(c, node, "unsupported binary operator '" + op + "' in constant initializer in this slice")
+        return hc_const_bad()
+    }
+    if kind == EK_CALL {
+        hc_fail_node(c, node, "function calls are not supported in constant initializers in this slice")
+        return hc_const_bad()
+    }
+    hc_fail_node(c, node, "unsupported constant initializer expression in this slice (only literals, constant references and unary/binary operators are supported)")
+    return hc_const_bad()
+}
+
+// Evaluate constant `ci` once, recursively evaluating referenced constants and
+// detecting cycles (H0800-style direct constant cycles).
+unsafe fn hc_const_eval(c: *mut Compiler, ci: Int) -> Bool {
+    let st = (*c).const_states[ci]
+    if st == 2 {
+        return true
+    }
+    if st == 1 {
+        hc_fail_node(c, (*c).const_decls[ci], "cyclic constant definition involving '" + (*c).const_names[ci] + "'")
+        return false
+    }
+    (*c).const_states[ci] = 1
+    let decl = (*c).const_decls[ci]
+    let vnode = (*c).const_values[ci]
+    let arena = (*c).arena
+    let line = ast_line(arena, decl)
+    let col = ast_col(arena, decl)
+    let tnode = (*c).const_anns[ci]
+    var want = HC_TY_ERR
+    if tnode != 0 {
+        want = hc_type_of(c, tnode, line, col)
+        if (*c).failed {
+            return false
+        }
+        if want != HC_TY_INT && want != HC_TY_BOOL && want != HC_TY_STRING {
+            hc_fail(c, line, col, "constant '" + (*c).const_names[ci] + "' of type " + hc_ty_name(c, want) + " is not supported in this slice (only Int, Bool and String constants are supported)")
+            return false
+        }
+    }
+    let r = hc_const_eval_expr(c, vnode)
+    if !r.ok {
+        return false
+    }
+    if want != HC_TY_ERR && r.ty != want {
+        hc_fail_node(c, vnode, "constant '" + (*c).const_names[ci] + "' type mismatch: expected " + hc_ty_name(c, want) + ", found " + hc_ty_name(c, r.ty))
+        return false
+    }
+    (*c).const_tys[ci] = r.ty
+    (*c).const_ivals[ci] = r.ival
+    (*c).const_bvals[ci] = r.bval
+    (*c).const_svals[ci] = r.sval
+    (*c).const_states[ci] = 2
+    return true
+}
+
+// Register all top-level constants in the shared value namespace, then eagerly
+// evaluate them. Must run after types and function signatures are known (for
+// typed annotations and function-name collision checks).
+unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
+    let arena = (*c).arena
+    let root = (*c).root
+    var cur = ast_get(arena, root, PROG_CONSTS)
+    while cur != 0 {
+        let d = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        if ast_kind(arena, d) != NK_CONST {
+            hc_fail_node(c, d, "internal error: expected a const declaration")
+            return false
+        }
+        let line = ast_line(arena, d)
+        let col = ast_col(arena, d)
+        let hooks = ast_get(arena, d, CO_HOOKS)
+        if hooks != 0 && (ast_get(arena, hooks, HK_PANIC) != 0 || ast_get(arena, hooks, HK_GLOBAL) != 0 || ast_get(arena, hooks, HK_LINK_COUNT) != 0) {
+            hc_fail(c, line, col, "attributes on const declarations are not supported in this slice")
+            return false
+        }
+        let name = (*c).strings[ast_get(arena, d, CO_NAME)]
+        if hc_const_builtin_name(name) {
+            hc_fail(c, line, col, "cannot redefine builtin '" + name + "'")
+            return false
+        }
+        if hc_find_func(c, name) >= 0 {
+            hc_fail(c, line, col, "duplicate value name '" + name + "' (also declared as a function)")
+            return false
+        }
+        if hc_find_const(c, name) >= 0 {
+            hc_fail(c, line, col, "duplicate value name '" + name + "'")
+            return false
+        }
+        (*c).const_names.push(name)
+        (*c).const_decls.push(d)
+        (*c).const_anns.push(ast_get(arena, d, CO_TYPE_ANN))
+        (*c).const_values.push(ast_get(arena, d, CO_VALUE))
+        (*c).const_tys.push(HC_TY_ERR)
+        (*c).const_ivals.push(0)
+        (*c).const_bvals.push(false)
+        (*c).const_svals.push("")
+        (*c).const_states.push(0)
+    }
+    var i = 0
+    while i < (*c).const_names.len() {
+        if !hc_const_eval(c, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Materialize a compile-time constant at a use site (inline; constants have no
+// runtime storage).
+unsafe fn hc_emit_const_value(c: *mut Compiler, ci: Int, node: Int) -> Int {
+    let a = addr_of_mut( (*c).asm)
+    let ty = (*c).const_tys[ci]
+    if ty == HC_TY_INT {
+        a64_mov_imm(a, 0, (*c).const_ivals[ci])
+        return HC_TY_INT
+    }
+    if ty == HC_TY_BOOL {
+        var v = 0
+        if (*c).const_bvals[ci] {
+            v = 1
+        }
+        a64_mov_imm(a, 0, v)
+        return HC_TY_BOOL
+    }
+    if ty == HC_TY_STRING {
+        let off = a64_add_string(a, (*c).const_svals[ci])
+        a64_emit_addr(a, 0, off)
+        return HC_TY_STRING
+    }
+    hc_fail_node(c, node, "internal error: constant '" + (*c).const_names[ci] + "' was not evaluated")
+    return HC_TY_ERR
+}
+
 // Collect signatures of all top-level functions before emitting any code, so
 // calls (including recursion and mutual recursion) can be checked and patched.
 unsafe fn hc_collect_funcs(c: *mut Compiler) {
@@ -1630,13 +2103,17 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             return HC_TY_ERR
         }
         let li = hc_find_local(c, name)
-        if li < 0 {
-            hc_fail_node(c, node, "unknown variable '" + name + "'")
-            return HC_TY_ERR
+        if li >= 0 {
+            let lv = (*c).locals[li]
+            hc_load_slot(c, lv.slot, 0)
+            return lv.ty
         }
-        let lv = (*c).locals[li]
-        hc_load_slot(c, lv.slot, 0)
-        return lv.ty
+        let ci = hc_find_const(c, name)
+        if ci >= 0 {
+            return hc_emit_const_value(c, ci, node)
+        }
+        hc_fail_node(c, node, "unknown variable or constant '" + name + "'")
+        return HC_TY_ERR
     }
     if kind == EK_UNARY {
         let op = (*c).strings[ast_get(arena, node, EX_OP)]
@@ -3221,6 +3698,10 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
     let name = (*c).strings[ast_get(arena, target, EX_STR_VALUE)]
     let li = hc_find_local(c, name)
     if li < 0 {
+        if hc_find_const(c, name) >= 0 {
+            hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is not a mutable variable (constants are immutable)")
+            return HC_TY_ERR
+        }
         hc_fail_node(c, target, "assignment to unknown variable '" + name + "'")
         return HC_TY_ERR
     }
@@ -4748,12 +5229,17 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         hc_fail(c, 1, 1, "internal error: missing program root")
         return false
     }
-    if ast_get(arena, root, PROG_IMPORTS) != 0 {
-        hc_fail(c, 1, 1, "imports are not supported in this slice (hc compiles a single file)")
-        return false
+    // Imports were resolved and flattened into the source before hc_build;
+    // PROG_IMPORTS is informational here.
+    var bad_items = ast_get(arena, root, PROG_TRAITS)
+    if bad_items == 0 {
+        bad_items = ast_get(arena, root, PROG_IMPLS)
     }
-    if ast_get(arena, root, PROG_TRAITS) != 0 || ast_get(arena, root, PROG_IMPLS) != 0 || ast_get(arena, root, PROG_CONSTS) != 0 || ast_get(arena, root, PROG_ALIASES) != 0 {
-        hc_fail(c, 1, 1, "traits, impl blocks/methods, consts and type aliases are not supported in this slice")
+    if bad_items == 0 {
+        bad_items = ast_get(arena, root, PROG_ALIASES)
+    }
+    if bad_items != 0 {
+        hc_fail_node(c, ast_get(arena, bad_items, L_VALUE), "traits, impl blocks/methods and type aliases are not supported in this slice")
         return false
     }
     if !hc_register_types(c) {
@@ -4761,6 +5247,9 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     }
     hc_collect_funcs(c)
     if (*c).failed {
+        return false
+    }
+    if !hc_register_consts(c) {
         return false
     }
     let mi = hc_find_func(c, "main")
@@ -4853,6 +5342,296 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
 }
 
 // ---------------------------------------------------------------------------
+// Import loading and source merging
+// ---------------------------------------------------------------------------
+
+fn hc_cwd_path() -> String {
+    match env("PWD") {
+        Option::Some(p) => {
+            if p.len() > 0 {
+                return p
+            }
+        }
+        Option::None => {}
+    }
+    return "."
+}
+
+fn hc_path_is_abs(p: String) -> Bool {
+    return p.len() > 0 && p[0] == "/"
+}
+
+// Lexically normalize an absolute path: collapse //, /./ and /../.
+fn hc_path_norm_abs(p: String) -> String {
+    var parts: Array<String> = []
+    var cur = ""
+    var i = 0
+    while i <= p.len() {
+        if i == p.len() || p[i] == "/" {
+            if cur == ".." {
+                if parts.len() > 0 {
+                    let _pp = parts.pop()
+                }
+            } else if cur != "" && cur != "." {
+                parts.push(cur)
+            }
+            cur = ""
+        } else {
+            cur += p[i]
+        }
+        i += 1
+    }
+    var out = ""
+    var k = 0
+    while k < parts.len() {
+        out += "/" + parts[k]
+        k += 1
+    }
+    if out == "" {
+        return "/"
+    }
+    return out
+}
+
+fn hc_path_make_abs(base_dir: String, rel: String) -> String {
+    if hc_path_is_abs(rel) {
+        return hc_path_norm_abs(rel)
+    }
+    if base_dir == "" {
+        return hc_path_norm_abs(hc_cwd_path() + "/" + rel)
+    }
+    return hc_path_norm_abs(base_dir + "/" + rel)
+}
+
+fn hc_path_dir_name(p: String) -> String {
+    if p.len() == 0 {
+        return "."
+    }
+    var i = p.len() - 1
+    while i >= 0 {
+        if p[i] == "/" {
+            if i == 0 {
+                return "/"
+            }
+            return p.slice(0, i)
+        }
+        i -= 1
+    }
+    return "."
+}
+
+fn hc_path_base_name(p: String) -> String {
+    var i = p.len() - 1
+    while i >= 0 {
+        if p[i] == "/" {
+            return p.slice(i + 1, p.len())
+        }
+        i -= 1
+    }
+    return p
+}
+
+fn hc_path_has_extension(p: String) -> Bool {
+    let b = hc_path_base_name(p)
+    var i = b.len() - 1
+    while i >= 0 {
+        if b[i] == "." {
+            return i > 0
+        }
+        i -= 1
+    }
+    return false
+}
+
+// Imports without an extension in the final path segment get ".hydro"
+// appended (reference behavior for both `import "x"` and `import x`).
+fn hc_import_path_with_ext(p: String) -> String {
+    if hc_path_has_extension(p) {
+        return p
+    }
+    return p + ".hydro"
+}
+
+fn hc_file_readable(path: String) -> Bool {
+    match read_file(path) {
+        Result::Ok(_) => {
+            return true
+        }
+        Result::Err(_) => {
+            return false
+        }
+    }
+}
+
+unsafe fn hc_loader_fail(l: *mut Loader, file: String, line: Int, col: Int, msg: String) {
+    if !(*l).failed {
+        (*l).failed = true
+        (*l).err_file = file
+        (*l).err_line = line
+        (*l).err_col = col
+        (*l).err_msg = msg
+    }
+}
+
+// Index of an already registered file by canonical path, or -1.
+unsafe fn hc_loader_find(l: *mut Loader, path: String) -> Int {
+    var i = 0
+    while i < (*l).paths.len() {
+        if (*l).paths[i] == path {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// True when `path` is on the active import DFS stack (cycle detection).
+unsafe fn hc_loader_loading(l: *mut Loader, path: String) -> Bool {
+    var i = 0
+    while i < (*l).loading.len() {
+        if (*l).loading[i] == path {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Parse `text` only to extract its top-level import paths/locations. The
+// temporary AST arena is released immediately so recursively loading many
+// files does not accumulate 64 MiB parser arenas.
+unsafe fn hc_loader_scan_imports(text: String) -> HcImportList {
+    let out = parse_source(text)
+    if !out.ok {
+        free_ast_arena(out.arena, out.arena_cap)
+        return HcImportList {
+            paths: [],
+            lines: [],
+            cols: [],
+            ok: false,
+            err_line: out.err_line,
+            err_col: out.err_col,
+            err_msg: out.err_message,
+        }
+    }
+    var paths: Array<String> = []
+    var lines: Array<Int> = []
+    var cols: Array<Int> = []
+    let arena = out.arena
+    var cur = ast_get(arena, out.root, PROG_IMPORTS)
+    while cur != 0 {
+        let node = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        paths.push(out.strings[ast_get(arena, node, IMP_PATH)])
+        lines.push(ast_line(arena, node))
+        cols.push(ast_col(arena, node))
+    }
+    free_ast_arena(out.arena, out.arena_cap)
+    return HcImportList {
+        paths: paths,
+        lines: lines,
+        cols: cols,
+        ok: true,
+        err_line: 0,
+        err_col: 0,
+        err_msg: "",
+    }
+}
+
+// Recursively load `raw_path` (canonicalized as `canon`) and its imports.
+// Repeated imports of an already-loaded file are skipped; an import targeting
+// a file on the active DFS stack is rejected as a cycle.
+unsafe fn hc_loader_load(l: *mut Loader, raw_path: String, canon: String) -> Bool {
+    if (*l).failed {
+        return false
+    }
+    if hc_loader_find(l, canon) >= 0 {
+        return true
+    }
+    if (*l).loading.len() >= 256 {
+        hc_loader_fail(l, canon, 1, 1, "import nesting too deep (limit 256)")
+        return false
+    }
+    let text = match read_file(raw_path) {
+        Result::Ok(s) => s
+        Result::Err(_) => {
+            hc_loader_fail(l, canon, 1, 1, "cannot read file")
+            return false
+        }
+    }
+    let imps = hc_loader_scan_imports(text)
+    if !imps.ok {
+        hc_loader_fail(l, canon, imps.err_line, imps.err_col, imps.err_msg)
+        return false
+    }
+    (*l).paths.push(canon)
+    (*l).sources.push(text)
+    (*l).loading.push(canon)
+    let dir = hc_path_dir_name(canon)
+    let cwd = hc_cwd_path()
+    var k = 0
+    while k < imps.paths.len() {
+        let imp = imps.paths[k]
+        let iline = imps.lines[k]
+        let icol = imps.cols[k]
+        if imp == "" {
+            hc_loader_fail(l, canon, iline, icol, "empty import path")
+            return false
+        }
+        let rel = hc_import_path_with_ext(imp)
+        var target = ""
+        var found = false
+        let c1 = hc_path_make_abs(dir, rel)
+        if hc_file_readable(c1) {
+            target = c1
+            found = true
+        } else {
+            let c2 = hc_path_make_abs(cwd, rel)
+            if hc_file_readable(c2) {
+                target = c2
+                found = true
+            } else {
+                let c3 = hc_path_make_abs(cwd + "/src", rel)
+                if hc_file_readable(c3) {
+                    target = c3
+                    found = true
+                }
+            }
+        }
+        if !found {
+            hc_loader_fail(l, canon, iline, icol, "cannot resolve import '" + imp + "'")
+            return false
+        }
+        if hc_loader_loading(l, target) {
+            hc_loader_fail(l, canon, iline, icol, "cyclic import detected: '" + imp + "' (target is already being imported)")
+            return false
+        }
+        if hc_loader_find(l, target) < 0 {
+            if !hc_loader_load(l, target, target) {
+                return false
+            }
+        }
+        k += 1
+    }
+    let _p = (*l).loading.pop()
+    return true
+}
+
+// Map a line in the merged flat source back to the file segment that starts
+// at or before it. `starts` holds 1-based first line of each file.
+fn hc_map_segment(starts: Array<Int>, line: Int) -> Int {
+    var idx = 0
+    var i = 0
+    while i < starts.len() {
+        if starts[i] <= line {
+            idx = i
+        }
+        i += 1
+    }
+    return idx
+}
+
+// ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
 
@@ -4889,16 +5668,76 @@ fn main() -> Int {
         eprintln("usage: hc <input.hydro> -o <output>")
         return 2
     }
-    let text = match read_file(input) {
-        Result::Ok(s) => s
+    // Preserve the CLI read error/exit code for a missing root file.
+    match read_file(input) {
+        Result::Ok(_) => {}
         Result::Err(_) => {
             eprintln("hc: cannot read '{}'", input)
             return 2
         }
     }
-    let out = parse_source(text)
+    // Load the root file and its transitive imports (relative to each
+    // importing file, deduplicated by normalized absolute path, cycles
+    // rejected), then merge all sources into one flat program in load order.
+    // Each file starts on its own line, preserving per-file line numbers for
+    // diagnostics via starts[].
+    var loader = Loader {
+        paths: [],
+        sources: [],
+        loading: [],
+        failed: false,
+        err_file: "",
+        err_line: 1,
+        err_col: 1,
+        err_msg: "",
+    }
+    let lp = addr_of_mut(loader)
+    let root_canon = hc_path_make_abs("", input)
+    if !unsafe { hc_loader_load(lp, input, root_canon) } {
+        let ef = unsafe { (*lp).err_file }
+        let el = unsafe { (*lp).err_line }
+        let ec = unsafe { (*lp).err_col }
+        let em = unsafe { (*lp).err_msg }
+        eprintln("{}:{}:{}: error: {}", ef, el, ec, em)
+        return 1
+    }
+    var merged = ""
+    var starts: Array<Int> = []
+    var next_line = 1
+    var fi = 0
+    let nfiles = unsafe { (*lp).paths.len() }
+    while fi < nfiles {
+        starts.push(next_line)
+        let text = unsafe { (*lp).sources[fi] }
+        merged += text
+        var ends_nl = false
+        if text.len() > 0 && text[text.len() - 1] == "\n" {
+            ends_nl = true
+        }
+        if !ends_nl {
+            merged += "\n"
+        }
+        var nl = 0
+        var j = 0
+        while j < text.len() {
+            if text[j] == "\n" {
+                nl += 1
+            }
+            j += 1
+        }
+        if !ends_nl {
+            nl += 1
+        }
+        next_line += nl
+        fi += 1
+    }
+    let out = parse_source(merged)
     if !out.ok {
-        eprintln("{}:{}:{}: error: {}", input, out.err_line, out.err_col, out.err_message)
+        let mi = hc_map_segment(starts, out.err_line)
+        let fline = out.err_line - starts[mi] + 1
+        let fpath = unsafe { (*lp).paths[mi] }
+        eprintln("{}:{}:{}: error: {}", fpath, fline, out.err_col, out.err_message)
+        free_ast_arena(out.arena, out.arena_cap)
         return 1
     }
     var comp = Compiler {
@@ -4926,6 +5765,15 @@ fn main() -> Int {
         variant_fcount: [],
         variant_field_types: [],
         cycle_state: [],
+        const_names: [],
+        const_decls: [],
+        const_anns: [],
+        const_values: [],
+        const_tys: [],
+        const_ivals: [],
+        const_bvals: [],
+        const_svals: [],
+        const_states: [],
         fn_names: [],
         fn_nparams: [],
         fn_ret: [],
@@ -4984,7 +5832,10 @@ fn main() -> Int {
         let line = unsafe { (*cp).err_line }
         let col = unsafe { (*cp).err_col }
         let msg = unsafe { (*cp).err_msg }
-        eprintln("{}:{}:{}: error: {}", input, line, col, msg)
+        let mi = hc_map_segment(starts, line)
+        let fline = line - starts[mi] + 1
+        let fpath = unsafe { (*lp).paths[mi] }
+        eprintln("{}:{}:{}: error: {}", fpath, fline, col, msg)
         return 1
     }
     let elf = unsafe { (*cp).elf }

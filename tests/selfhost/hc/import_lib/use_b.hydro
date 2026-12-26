@@ -1,0 +1,20 @@
+import "bdef.hydro"
+struct Used { n: Int }
+
+enum UseKind { Empty, One(Used), Two(Int, String) }
+
+fn use_b() -> Int {
+    return bfunc() + BVAL
+}
+
+fn kind_value(k: UseKind) -> Int {
+    match k {
+        UseKind::Empty => 0,
+        UseKind::One(Used { n }) => n,
+        UseKind::Two(a, s) => a + s.len(),
+    }
+}
+
+fn make_b(n: Int) -> BThing {
+    return BThing { value: n + BVAL }
+}

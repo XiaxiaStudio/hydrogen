@@ -3,7 +3,11 @@
 
 Builds selfhost/src/hc.hydro with the C++ hydrogen (stage0), then for every
 fixture under tests/selfhost/hc/*.hydro plus the real examples/fib.hydro and
-examples/fizzbuzz.hydro:
+examples/fizzbuzz.hydro. Multi-file fixtures are rooted at a top-level
+*.hydro fixture and import helper files from subdirectories (for example
+import_lib/...) or from top-level `_*.hydro` helper files; helpers are skipped
+during fixture auto-discovery but are still standalone (main-less) valid
+check-corpus inputs:
 
   * builds the source with the reference compiler and runs it, checking the
     result against the case's .exit / .out / .err goldens (for the examples the
@@ -180,8 +184,10 @@ def main() -> int:
         ok_elf, elf_detail = basic_elf_check(hc_h)
         check("hc_h is a static aarch64 ELF executable", ok_elf, elf_detail)
 
-        # 2. Fixtures and real examples.
-        fixtures = sorted(FIXTURE_DIR.glob("*.hydro"))
+        # 2. Fixtures and real examples. Top-level `_*.hydro` files are import
+        # helpers (skipped here); files under subdirectories (e.g. import_lib/)
+        # are import helpers too and are not matched by the top-level glob.
+        fixtures = sorted(p for p in FIXTURE_DIR.glob("*.hydro") if not p.name.startswith("_"))
         cases = []
         for fixture in fixtures:
             if args.filter and args.filter not in fixture.stem:

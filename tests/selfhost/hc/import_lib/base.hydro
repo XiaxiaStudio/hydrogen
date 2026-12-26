@@ -1,0 +1,12 @@
+// Shared base for the dedup/diamond import fixture.
+const BASE = 5
+
+struct Box { n: Int, label: String }
+
+fn baseval() -> Int {
+    return BASE
+}
+
+fn boxed(n: Int) -> Box {
+    return Box { n: n + BASE, label: "base" }
+}

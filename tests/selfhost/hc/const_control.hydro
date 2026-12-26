@@ -1,0 +1,75 @@
+// Constants in expressions and control flow: conditions, loop bounds/array
+// index, match scrutinee/guards/arms, struct/enum construction, shadowing by
+// locals, parameters and pattern bindings; main returns a constant.
+const LIMIT = 5
+const START = 1
+const EXIT_CODE = 3
+const ENABLED = true
+const LABEL = "sum"
+const OFFSET = 2
+
+struct Point { x: Int, y: Int }
+
+enum Mode { Add, Scale(Int) }
+
+fn add_offset(v: Int) -> Int {
+    return v + OFFSET
+}
+
+fn classify(n: Int) -> String {
+    match n {
+        0 => "zero",
+        v if v == LIMIT => "limit",
+        v if v < LIMIT => "small",
+        _ => "large",
+    }
+}
+
+fn apply_mode(m: Mode, v: Int) -> Int {
+    match m {
+        Mode::Add => v + OFFSET,
+        Mode::Scale(f) => v * f + LIMIT,
+    }
+}
+
+fn main() -> Int {
+    var total = 0
+    if ENABLED {
+        for i in START..LIMIT {
+            total += add_offset(i)
+        }
+    }
+    var a = [LIMIT, START, OFFSET]
+    a[1] = a[1] + LIMIT
+    let p = Point { x: LIMIT, y: START + OFFSET }
+    let m1 = Mode::Add
+    let m2 = Mode::Scale(OFFSET)
+    println("{} {} {} {}", total, a[1], p.x, p.y)
+    println("{} {} {}", classify(0), classify(LIMIT), classify(LIMIT + 1))
+    println("{} {}", apply_mode(m1, 10), apply_mode(m2, 10))
+    var count = 0
+    while count < LIMIT {
+        count += 1
+    }
+    let flag = match count {
+        v if v == LIMIT && ENABLED => LABEL + ":" + str(v),
+        _ => "other",
+    }
+    println("{}", flag)
+    var s = "a"
+    s += "b"
+    println("{} {}", s == "ab", s.len())
+    let shadow = 100
+    let p2 = Point { x: LIMIT + shadow, y: OFFSET }
+    match p2 {
+        Point { x, y } if x == LIMIT + shadow => println("guard {} {}", x, y),
+        _ => println("other"),
+    }
+    let inner = {
+        let LIMIT = 9
+        LIMIT + OFFSET
+    }
+    let label = "local"
+    println("{} {} {}", inner, label, LABEL)
+    return EXIT_CODE
+}

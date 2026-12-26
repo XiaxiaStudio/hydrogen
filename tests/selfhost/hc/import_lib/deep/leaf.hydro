@@ -1,0 +1,14 @@
+// Leaf helper in a nested directory; importing files resolve it relative to
+// their own directory.
+const LEAF = 11
+const LEAF_DOUBLE = LEAF * 2
+
+struct Leaf { value: Int, label: String }
+
+fn leaf() -> Int {
+    return LEAF
+}
+
+fn make_leaf(n: Int) -> Leaf {
+    return Leaf { value: n + LEAF, label: "leaf" }
+}

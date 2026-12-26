@@ -1,0 +1,13 @@
+// Top-level helper imported by `import _ident_lib` (identifier import; the
+// harness skips top-level `_*.hydro` helper files during auto-discovery).
+const IDENT_FACTOR = 6
+
+struct IdentBox { n: Int }
+
+fn ident_value(n: Int) -> Int {
+    return n * IDENT_FACTOR
+}
+
+fn make_ident(n: Int) -> IdentBox {
+    return IdentBox { n: n + 1 }
+}

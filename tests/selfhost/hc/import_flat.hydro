@@ -1,0 +1,17 @@
+// Flat namespace across transitively imported files and forward declarations
+// inside a helper: root uses bfunc/BVAL from bdef.hydro without importing it
+// directly, and use_b imports it relatively with an extensionless path.
+import "import_lib/use_b"
+
+fn earlier() -> Int {
+    return BVAL + helper_later()
+}
+
+fn main() {
+    println("{} {} {}", bfunc(), BVAL, helper_later())
+    println("{} {}", use_b(), earlier())
+    let t = make_b(3)
+    println("{} {}", t.value, match UseKind::One(Used { n: 7 }) { UseKind::One(Used { n }) => n, _ => 0 })
+    println("{} {}", kind_value(UseKind::Empty), kind_value(UseKind::Two(4, "abcd")))
+    println("{}", match UseKind::Two(2, "xy") { UseKind::Two(a, s) => a + s.len(), _ => 0 })
+}

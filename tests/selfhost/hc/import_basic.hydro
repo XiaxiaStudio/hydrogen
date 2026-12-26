@@ -1,0 +1,18 @@
+// Basic single import: constants, struct, enum and functions from an imported
+// file are in one flat namespace and available to the root file.
+import "import_lib/common.hydro"
+
+fn main() {
+    println("{} {} {} {}", FACTOR, MAGIC, GREETING, triple(4))
+    let p = Pair { a: 2, b: 5 }
+    println("{} {}", describe_pair(p), p.a + p.b)
+    let c1 = Color::Red
+    let c2 = Color::Blue(9)
+    let c3 = Color::Named("n", 7)
+    println("{} {} {}", pick(c1), pick(c2), pick(c3))
+    match c3 {
+        Color::Named(s, n) => println("{} {}", s, n),
+        _ => println("other"),
+    }
+    println("{}", FACTOR + MAGIC + p.b)
+}

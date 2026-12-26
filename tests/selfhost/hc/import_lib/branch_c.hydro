@@ -1,0 +1,10 @@
+import "./base.hydro"
+const C = 2
+
+fn cval() -> Int {
+    return baseval() + C
+}
+
+fn cbox() -> Box {
+    return boxed(C)
+}

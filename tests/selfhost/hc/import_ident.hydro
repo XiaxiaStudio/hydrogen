@@ -1,0 +1,10 @@
+// Import by identifier: `import _ident_lib` resolves to `_ident_lib.hydro`
+// relative to this file (an automatic .hydro suffix is appended). The helper
+// starts with '_' so the harness skips it during fixture auto-discovery.
+import _ident_lib
+
+fn main() {
+    println("{} {}", IDENT_FACTOR, ident_value(4))
+    let b = make_ident(9)
+    println("{}", b.n)
+}

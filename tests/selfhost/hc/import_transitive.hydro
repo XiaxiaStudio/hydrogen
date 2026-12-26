@@ -1,0 +1,15 @@
+// Transitive imports: mid.hydro imports deep/leaf.hydro and common.hydro
+// relative to its own directory; all declarations remain visible to the root.
+import "import_lib/mid.hydro"
+
+fn main() {
+    println("{} {} {}", leaf(), MID, mid())
+    println("{} {} {}", LEAF, LEAF_DOUBLE, FACTOR)
+    println("{} {}", GREETING, MID_LABEL)
+    let l = make_leaf(2)
+    println("{} {} {}", l.value, l.label, mid_leaf(3))
+    let p = Pair { a: 4, b: 6 }
+    println("{} {}", describe_pair(p), mid_pair(1, 2))
+    println("{} {}", pick(Color::Blue(8)), mid_color(Color::Named("x", 5)))
+    println("{}", triple(LEAF))
+}

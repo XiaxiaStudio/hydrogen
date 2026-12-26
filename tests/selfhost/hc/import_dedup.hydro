@@ -1,0 +1,16 @@
+// Repeated and diamond imports are deduplicated by resolved path, including
+// different relative spellings ("./base.hydro" vs "base.hydro"); values and
+// functions from the shared base are usable once.
+import "import_lib/branch_b.hydro"
+import "import_lib/branch_c.hydro"
+import "import_lib/branch_b.hydro"
+import "import_lib/base.hydro"
+
+fn main() {
+    println("{} {} {}", BASE, B, C)
+    println("{} {} {}", baseval(), bval(), cval())
+    let b = bbox()
+    let c = cbox()
+    println("{} {} {}", b.n, c.n, b.label + "/" + c.label)
+    println("{} {}", B + C, BASE * 2)
+}

@@ -1,0 +1,13 @@
+// Forward references inside a helper: bfunc uses BVAL and helper_later before
+// they are declared.
+fn bfunc() -> Int {
+    return BVAL + helper_later()
+}
+
+const BVAL = 4
+
+fn helper_later() -> Int {
+    return 6
+}
+
+struct BThing { value: Int }

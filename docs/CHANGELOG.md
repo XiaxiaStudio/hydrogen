@@ -2,6 +2,17 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 2.0 M2 扩展：const 与 import 多文件（2026-12-27，尚未单独发版）
+
+### Added — top-level `const` 与多文件 `import`
+
+- `selfhost/src/hc.hydro`（5005 → 5856 行）：`const NAME = expr` / `const NAME: Type = expr`（Int/Bool/String；十进制/hex/bin/oct/下划线、Bool、字符串转义含 NUL/UTF-8/空/大字符串）；编译期求值一元/二元算术、位运算、比较、短路逻辑、字符串拼接/字节序比较、64 位回绕/负数除模、前后与跨文件 const 引用（循环检测 H0800 风格）；常量内联、不可变、与函数/内建冲突检测、局部遮蔽；用于表达式/数组/结构体/枚举/match/条件/格式化参数。明确拒绝函数调用/块/if/match/casts/聚合/Float 常量（eager 求值差异）。
+- 多文件 `import`：字符串与标识符形式、自动 `.hydro`、相对导入文件目录及 cwd 回退、递归/传递加载、规范化路径去重（重复/菱形/./../无后缀）、缺失/空/解析错误定位到导入文件、循环/自导入拒绝（hc 主动拒绝，参考容忍）、扁平命名空间合并（函数/结构体/枚举/const 跨文件互相可见、声明顺序无关）、跨文件重名检测与 file/line 映射、根 `main` 编译。
+- `tests/selfhost/run_hc_checks.py`（264 → 270 行）：跳过顶层 `_*.hydro` import helper 自动发现；新增 7 个根夹具（const_basic/const_control/import_basic/import_transitive/import_dedup/import_flat/import_ident）+ 9 个 helper（`import_lib/` 含 `deep/leaf.hydro`、`_ident_lib.hydro`）；共 72 根夹具 + 9 helper + 2 examples，均通过 reference/hc 差分。
+- 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_hc_checks.py` → **374 passed / 0 failed**（was 339）；`fmt --check selfhost/src tests/selfhost/hc` 96 文件；M1 全语料 **946/946**（lexer 21/21、parser 4/4、AST 4/4、check 330+946）；`tests/run_tests.py` 618/618。
+- 自编译缺口探针：`token.hydro` 首先缺 Float 字段支持，其次缺 `Array<Token>` 非标量数组；修补临时副本后可编译运行 `tok_kind_name`。剩余自编译缺口：raw/unsafe/raw_alloc、聚合/嵌套数组与 String/Array 其余方法、Float、GC、type alias/impl 方法/泛型/trait/闭包等。
+- 限制：import 循环拒绝（参考容忍）；所有文件解析两遍（先扫 import 再合并）；const 仅上述表达式且 eager 求值；bump 堆无 GC；未单独发布 npm/GitHub 版本，随下一里程碑发布。
+
 ## 1.4.1 M2 后端扩展（2026-12-27）
 
 ### Added — H 编译器 `hc` 扩展后端覆盖面

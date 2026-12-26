@@ -1,0 +1,60 @@
+// Top-level const declarations: Int/Bool/String literals and escapes (NUL,
+// UTF-8), typed and untyped forms, derived unary/binary expressions, forward
+// and cross-constant references; constants are inlined at use sites.
+const ONE = 1
+const TWO: Int = 2
+const YES = true
+const NO: Bool = false
+const HELLO = "hello"
+const WORLD: String = "world"
+const SUM = ONE + TWO * 3
+const PAREN = (ONE + TWO) * 3
+const FLAGS = SUM == 7 && PAREN == 9
+const HEX = 0xFF
+const BIN = 0b1010
+const OCT = 0o17
+const UNDER = 1_000
+const NUL = "a\x00b\n"
+const NUL_PLUS = NUL + "!"
+const UTF = "\u{e9}\u{4e2d}"
+const EMPTY = ""
+const LONG = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+const MIN = -9223372036854775807 - 1
+const MAX = (1 << 63) - 1
+const DIV = 7 / -3
+const MOD = 7 % -3
+const BITS = 1 & 3 | 4 ^ 7
+const SHIFT = 16 >> 2
+const INV = ~5
+const CMP = "abc" < "abd" && "abc" == "abc" && "b" > "a" && !("a" >= "b")
+const FORWARD = LATER + 1
+const LATER = 40
+const FROM_FORWARD = FORWARD + LATER
+
+struct Pair { a: Int, b: Int }
+
+enum Kind { One, Pair(Int, String) }
+
+fn main() {
+    println("{} {} {} {} {} {}", ONE, TWO, YES, NO, HELLO, WORLD)
+    println("{} {} {}", SUM, PAREN, FLAGS)
+    println("{} {} {} {}", HEX, BIN, OCT, UNDER)
+    println("{} {} {}", NUL.len(), NUL_PLUS.len(), UTF.len())
+    println("{} {} {}", NUL == "a\x00b\n", UTF == "\u{e9}\u{4e2d}", EMPTY == "")
+    println("{} {}", LONG.len(), LONG == "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz")
+    println("{} {} {} {} {} {} {}", MIN, MAX, DIV, MOD, BITS, SHIFT, INV)
+    println("{}", CMP)
+    println("{} {}", FORWARD, FROM_FORWARD)
+    let p = Pair { a: ONE, b: TWO + 3 }
+    let k = Kind::Pair(HEX, HELLO)
+    match k {
+        Kind::One => println("one"),
+        Kind::Pair(n, s) => println("pair {} {} {}", n, s, p.b),
+    }
+    println("{}", match p { Pair { a, b } if b == 5 => a + b, _ => 0 })
+    let x = ONE
+    let ONE = 9
+    println("{} {}", x, ONE)
+    println("{}", "prefix:" + HELLO)
+    println(NUL)
+}
