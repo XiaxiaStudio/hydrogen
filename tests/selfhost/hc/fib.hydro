@@ -1,0 +1,13 @@
+// Recursive calls: fib via if/return, with a formatted println result.
+fn fib(n: Int) -> Int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() -> Int {
+    let f = fib(20)
+    println("fib(20) = {}", f)
+    return f % 200
+}

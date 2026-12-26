@@ -1,0 +1,19 @@
+// Arithmetic, compound assignment, bitwise, comparison, logical and unary ops.
+fn main() -> Int {
+    let a = 7
+    let b = 3
+    var r = a + b * 2 - 3
+    r += (a & b) | (a ^ b)
+    r -= b / 2
+    r *= 2
+    if !(a < b) {
+        r += 1
+    }
+    let cmp = (a < b) && (a != b) || (a >= 0)
+    let bits = (1 << 4) + (256 >> 3) + (~0 & 7)
+    println("r={} cmp={} bits={}", r, cmp, bits)
+    if cmp {
+        return r + bits
+    }
+    return 0
+}

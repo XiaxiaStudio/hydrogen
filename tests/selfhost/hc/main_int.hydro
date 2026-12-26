@@ -1,0 +1,4 @@
+// main() -> Int: the returned Int becomes the process exit status.
+fn main() -> Int {
+    return 5
+}

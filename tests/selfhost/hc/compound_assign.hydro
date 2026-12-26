@@ -1,0 +1,19 @@
+// Every compound assignment operator.
+fn main() -> Int {
+    var x = 10
+    x += 5
+    x -= 3
+    x *= 2
+    x /= 4
+    x %= 5
+    x |= 8
+    x &= 12
+    x ^= 3
+    x <<= 2
+    x >>= 1
+    println("x={}", x)
+    var b = true
+    b = false
+    println("b={}", b)
+    return x
+}

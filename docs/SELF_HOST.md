@@ -48,6 +48,9 @@ selfhost/
     types.hydro            H 类型表示 arena/interner/打印、unify、类型模式匹配/替换（1004 行）
     sema.hydro             H 语义分析：名称/类型/trait/impl/模式/内建/unsafe/可变性等（11554 行）
     check_dump.hydro       H `check --message-format=json` 驱动（import 加载、诊断 JSON；370 行）
+    a64.hydro              H 手写 AArch64 指令编码/分支 fixup/数据池/ELF64 构建（469 行）
+    hc_rt.hydro            H 垂直切片内嵌运行时（print_int/print_bool/panic 桩；96 行）
+    hc.hydro               H 早期原生编译器：解析 AST + 子集类型检查 + 栈机式代码生成（1508 行）
 tests/selfhost/
   run_hsc_checks.py        MVP-0 端到端与自举闭环检查（stage0→stage1→stage2→stage3）
   hsc/*.hydro              低层子集夹具（exit42/arith_control/bool_bits/hello）
@@ -59,7 +62,9 @@ tests/selfhost/
   run_ast_checks.py        M1 AST 结构差分（82 合成 + 862 语料；H ast_dump vs C++ ast_dump）
   ast_dump.cpp             C++ AST 结构 dump oracle（链接 src/lexer.cpp + src/parser.cpp）
   run_fuzz_checks.py       M1 parser 变异 fuzz（确定性变异，对比 C++ parse-only oracle）
-  run_check_checks.py      M1 check 驱动构建 + 330 夹具/全语料 862 check JSON 差分
+  run_check_checks.py      M1 check 驱动构建 + 330 夹具/全语料 895 check JSON 差分
+  run_hc_checks.py         M2 垂直切片：H hc 与 C++ 参考编译/运行 30 个 H 子集夹具（154 项）
+  hc/                      30 个 M2 子集夹具（.hydro/.out/.exit/.err）
   parse_only.cpp           C++ parse-only oracle（lexer + parser，无 sema）
   run_selfhost_diff.py     M0/M1 参考↔候选差分骨架
   run_m0_checks.py         M0 契约检查入口
@@ -75,7 +80,7 @@ tests/selfhost/
 |---|---|---|
 | **M0** | 计划/决策冻结；SPEC 增量草案；本架构；弃用清单；差分骨架与 M0 检查入口 | `tests/selfhost/run_m0_checks.py` 通过；文档审阅 |
 | **2.0 MVP-0 — 自举最小闭环（2026-12-26 已交付）** | H 编写低层子集编译器 `selfhost/hsc.hydro`：Int/Bool/裸指针 8 字节解引用/函数/递归/`let`/`var`/`if`/`else`/`while`/`return`/`unsafe`/`extern "C"` read·write·mmap 系统调用；输出 aarch64-linux 静态 ELF（单 PT_LOAD，入口 0x400000+offset，代码在 0x400078 起） | `run_hsc_checks.py` **39/39**：stage0 构建 stage1；stage1→stage2→stage3；stage2==stage3 字节一致（41536 字节）；4 个夹具与参考输出/退出码一致；**仅自举种子，不替代 M1/M2 gate** |
-| **M1 — H 前端对齐（进行中）** | H 实现诊断/词法/语法/AST/类型/sema 与 CLI `check`（及可选的 `fmt`/`doc`）；`selfhost/src/` 由 stage0 构建 | 对全部 `tests/compile_fail/*.hydro` 与 `tests/run/*.hydro` 的 `check --message-format=json` 与 C++ 参考逐字节一致（或差异全部有明确记录/已修复）；LSP/编辑器可用前端库 roadmap。**已完成词法**（862/862 语料 + 20 边界 token 差分 21/21）、**诊断分类/JSON**（375 消息一致）、**解析器 + AST**（2649 行；28/28 合成 + 862/862 语料 parse-only 一致；AST 自测通过）、**AST 结构差分**（82/82 合成 + 862/862 语料逐字节一致）、**parser fuzz**（1000/1000 一致）、**类型/sema + check JSON**（types 1004 + sema 11554 + check_dump 370 行；官方 **330/330** + 全语料 **862/862** check 输出逐字节一致）——M1 前端对齐完成 |
+| **M1 — H 前端对齐（进行中）** | H 实现诊断/词法/语法/AST/类型/sema 与 CLI `check`（及可选的 `fmt`/`doc`）；`selfhost/src/` 由 stage0 构建 | 对全部 `tests/compile_fail/*.hydro` 与 `tests/run/*.hydro` 的 `check --message-format=json` 与 C++ 参考逐字节一致（或差异全部有明确记录/已修复）；LSP/编辑器可用前端库 roadmap。**已完成词法**（895/895 语料 + 20 边界 token 差分 21/21）、**诊断分类/JSON**（375 消息一致）、**解析器 + AST**（2649 行；28/28 合成 + 895/895 语料 parse-only 一致；AST 自测通过）、**AST 结构差分**（82/82 合成 + 895/895 语料逐字节一致）、**parser fuzz**（1000/1000 一致）、**类型/sema + check JSON**（types 1004 + sema 11554 + check_dump 370 行；官方 **330/330** + 全语料 **895/895** check 输出逐字节一致）——M1 前端对齐完成；**M2 早期垂直切片可用**（`hc.hydro` 编译/运行 Int/Bool/控制流/递归/打印子集，154/154） |
 | **M2 — 自举 gate** | 完成代码生成/运行时发射/宿主操作/`build`/`run`/`test`/`fmt`/`doc`/`explain`/`doctor`/`tour`/`mcp`/`lsp`；三目标（先 aarch64-linux，再 x86_64-linux、x86_64-windows） | bootstrap 链 stage0→stage1→stage2 成功；stage1/stage2 通过全量门禁与 Windows 真机测试；确定性/可复现记录 |
 | **M3** | 语言增量/async/FFI/调试信息/性能（见 2.0_PLAN、SPEC_2.0_DELTA）；H 版同步实现新特性 | 各特性金标 + 既有测试不回归 |
 | **M4** | 发布 2.0：清理弃用项、安装包、发布说明、tag/Release | 门禁全绿 + 发布检查清单 |
@@ -191,8 +196,16 @@ tests/selfhost/
   - 另验证 selfhost/src + examples 23/23 一致；`hydrogen fmt --check selfhost/src` 12 文件通过。
 - **限制**：`check_dump` 只实现 `check` 的 JSON 诊断路径（未实现 human 格式、hydrogen.toml 项目搜索路径、symlink/dir 输入、`build`/`run`）；语义覆盖全部语料与 selfhost/examples，但不是 C++ `src/sema.cpp` 的逐行完整移植，语料外极端内建/属性路径可能仍有差异。M1 前端对齐里程碑已达成；后续补 H 后端/运行时、自举 gate 与完整 H CLI。
 
-### 10.6 下一步（M2 自举与后端子集）
+### 10.6 下一步（M2 自举与完整后端）
 
-1. 以已完成的 H 前端（AST + sema）为输入，实现 H 原生后端/运行时最小垂直切片（先 aarch64-linux），编译并运行真实 H 子集，逐步扩展到全语言面。
+1. 扩展已完成 H 垂直切片（见 §11）到 String/Array/struct/enum/match、方法/泛型/闭包/GC 等完整语言面。
 2. stage0→stage1→stage2 自编译、stage2==stage3 与全量门禁；随后 x86_64-linux/Windows 与工具链/CLI（human 诊断、项目模式、fmt/doc 等）。
-3. 按 `2.0_PLAN.md` §11 持续小版本发布（M1 里程碑版本 `1.3.0` 见 CHANGELOG/RELEASE_NOTES_1.3.0）。
+3. 按 `2.0_PLAN.md` §11 持续小版本发布（M1 `1.3.0`、M2 切片 `1.4.0` 等）。
+
+## 11. M2 早期垂直切片：H 原生编译器 `hc`（2026-12-27，已完成首版）
+
+- **交付文件**：`selfhost/src/a64.hydro`（469 行：AArch64 指令编码、分支 fixup、数据池、ELF64 构建）、`hc_rt.hydro`（96 行：内嵌 `print_int`/`print_bool`/panic 桩）、`hc.hydro`（1508 行：驱动、子集类型检查、栈机式代码生成）；`tests/selfhost/run_hc_checks.py`（245 行）与 `tests/selfhost/hc/` 30 个夹具（`.hydro/.out/.exit/.err`）。
+- **端到端能力**：`./build/hydrogen build selfhost/src/hc.hydro -o /tmp/hc_h`；`/tmp/hc_h <in.hydro> -o <out>` 或 `hc_h build ...` 直接生成 aarch64-linux 静态 ELF64（仅 `write`/`exit_group` 系统调用，无 libc/外部汇编/链接器）；`hc` 消费 H lexer/parser AST，不调用 C++ 参考或 `hsc`。支持 Int/Bool 参数/返回、`let`/`var`（含类型标注）、作用域/遮蔽/不可变性、复合赋值、算术/比较/逻辑短路/位运算与一元运算、`if/else if/else`（表达式+语句）、`while`/`loop`/`break`/`continue`/`return`、块表达式、直接调用/递归/互递归、8 参数调用、`exit(n)`、`main()->Int` 退出码/Unit 退出 0、`print/eprint` 与 `println/eprintln`（Int/Bool/字符串字面量与 `{}`/`{{`/`}}` 格式化）、除零/模零/移位越界 panic 文本+退出 101。
+- **验证（2026-12-27，aarch64-linux，`build/hydrogen` 1.2.0/stage0）**：`python3 tests/selfhost/run_hc_checks.py` → **154 passed / 0 failed**（30 夹具 × 参考构建/参考运行/hc 编译/严格 ELF 校验/hc 运行输出与退出码/`build` 拼写）；`hc_h tests/selfhost/hc/fib.hydro` 生成 930 字节静态 AArch64 ELF，输出 `fib(20) = 6765`、退出 165，与参考一致；`fmt --check selfhost/src` 15 文件通过；新增夹具后 M1 全语料套件同步更新为 **895/895**（lexer/parser/AST/check 均通过）。
+- **限制（hc 明确报编译错误，不静默误编译）**：不支持 import、struct/enum/trait/impl/const/type alias/泛型/方法/self/闭包/match/数组/Map/Set/Float/String 值（仅打印字面量/格式化）、cast/裸指针/unsafe、`for`、`panic`/`assert`/`format` 等内建、>8 参数；类型检查为 hc 自带子集检查器（尚未调用 H `run_sema`，诊断文本不等同 C++）；为设置可执行位 best-effort 调用 `exec("chmod", ...)`（不参与编译，失败不致命）。
+- **下一步**：扩展 String/Array/struct/enum/match 与堆运行时/GC；暴露 H sema 语义表并切换完整类型检查；支持方法/闭包/泛型；接入 `hc` 自编译路径与 M2 gate；随后 x86_64/Windows 与 2.0 语言增量。

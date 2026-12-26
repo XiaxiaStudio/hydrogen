@@ -1,0 +1,18 @@
+// A function call in a while condition, evaluated on every iteration.
+fn tick(n: Int) -> Int {
+    if n == 0 {
+        return 0
+    }
+    return 1 + tick(n - 1)
+}
+
+fn main() -> Int {
+    var total = 0
+    var i = 0
+    while tick(i) < 10 {
+        total += i
+        i += 1
+    }
+    println("total={}", total)
+    return total
+}

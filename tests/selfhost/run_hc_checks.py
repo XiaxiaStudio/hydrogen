@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""End-to-end checks for the 2.0 M2 early vertical slice H native compiler (hc).
+
+Builds selfhost/src/hc.hydro with the C++ hydrogen (stage0), then for every
+fixture under tests/selfhost/hc/*.hydro:
+
+  * builds the fixture with the reference compiler and runs it, checking the
+    result against the fixture's .exit / .out / .err goldens;
+  * builds the fixture with the H compiler (hc_h) and validates that the output
+    is a static aarch64-linux ELF64 executable (ET_EXEC, one PT_LOAD, no
+    interpreter) with the executable bit set;
+  * runs the hc-produced binary and compares exit code, stdout and stderr with
+    the reference run.
+
+This slice of hc targets aarch64-linux only. On other hosts the script prints
+SKIP and exits 0.
+
+Usage:
+  python3 tests/selfhost/run_hc_checks.py
+  python3 tests/selfhost/run_hc_checks.py --filter fib --keep-work
+  python3 tests/selfhost/run_hc_checks.py --compiler ./build/hydrogen
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SRC = ROOT / "selfhost" / "src" / "hc.hydro"
+FIXTURE_DIR = ROOT / "tests" / "selfhost" / "hc"
+
+
+def parse_elf(data: bytes) -> dict:
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise ValueError("missing ELF magic")
+    fields = struct.unpack_from("<16sHHIQQQIHHHHHH", data, 0)
+    (_, e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags,
+     e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx) = fields
+    out = {
+        "class": data[4], "data": data[5], "type": e_type, "machine": e_machine,
+        "entry": e_entry, "phoff": e_phoff, "phnum": e_phnum,
+        "phentsize": e_phentsize, "shnum": e_shnum, "ehsize": e_ehsize,
+    }
+    phdrs = []
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        if off + 56 > len(data):
+            raise ValueError("truncated program header")
+        p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from(
+            "<IIQQQQQQ", data, off)
+        phdrs.append({
+            "type": p_type, "flags": p_flags, "offset": p_offset, "vaddr": p_vaddr,
+            "filesz": p_filesz, "memsz": p_memsz, "align": p_align,
+        })
+    out["phdrs"] = phdrs
+    return out
+
+
+def valid_hc_elf(path: pathlib.Path) -> tuple[bool, str]:
+    try:
+        data = path.read_bytes()
+        info = parse_elf(data)
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+    if info["class"] != 2 or info["data"] != 1:
+        return False, "expected ELF64 little-endian"
+    if info["type"] != 2 or info["machine"] != 183:
+        return False, f"expected ET_EXEC/EM_AARCH64, got {info['type']}/{info['machine']}"
+    if info["ehsize"] != 64 or info["phoff"] != 64 or info["phentsize"] != 56:
+        return False, f"unexpected header geometry: {info}"
+    if info["phnum"] != 1:
+        return False, f"expected exactly one program header, got {info['phnum']}"
+    p = info["phdrs"][0]
+    if p["type"] != 1 or p["offset"] != 0 or p["vaddr"] != 0x400000:
+        return False, f"unexpected load segment: {p}"
+    if p["filesz"] != len(data) or p["memsz"] != len(data):
+        return False, f"bad segment sizes: {p} (len={len(data)})"
+    if not (p["flags"] & 1) or p["flags"] != 5:
+        return False, f"expected R|X load flags (5), got {p['flags']}"
+    if p["align"] != 0x1000:
+        return False, f"unexpected alignment: {p['align']}"
+    if not (p["vaddr"] <= info["entry"] < p["vaddr"] + p["filesz"]):
+        return False, f"entry {info['entry']:#x} outside load segment"
+    if not (os.stat(path).st_mode & 0o111):
+        return False, "output is not marked executable"
+    return True, ""
+
+def basic_elf_check(path: pathlib.Path) -> tuple[bool, str]:
+    """Lighter check for the stage0-built hc_h itself (stage0 uses its own ELF layout)."""
+    try:
+        data = path.read_bytes()
+        info = parse_elf(data)
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+    if info["class"] != 2 or info["data"] != 1:
+        return False, "expected ELF64 little-endian"
+    if info["machine"] != 183:
+        return False, f"expected EM_AARCH64, got {info['machine']}"
+    if info["type"] not in (2, 3):
+        return False, f"expected ET_EXEC/ET_DYN, got {info['type']}"
+    if any(p["type"] == 3 for p in info["phdrs"]):
+        return False, "unexpected PT_INTERP (expected a static binary)"
+    if not (os.stat(path).st_mode & 0o111):
+        return False, "hc_h is not marked executable"
+    return True, ""
+
+
+def run(cmd: list[str], *, timeout: float = 60.0,
+        cwd: pathlib.Path = ROOT) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=timeout, cwd=str(cwd))
+
+
+def read_golden(path: pathlib.Path, default: bytes = b"") -> bytes:
+    return path.read_bytes() if path.exists() else default
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--compiler", "--hydrogen", dest="compiler",
+                    default=str(ROOT / "build" / "hydrogen"), help="stage0 hydrogen compiler")
+    ap.add_argument("--filter", default="", help="only run fixtures whose name contains this text")
+    ap.add_argument("--keep-work", action="store_true")
+    args = ap.parse_args()
+
+    if platform.system() != "Linux" or platform.machine() not in ("aarch64", "arm64"):
+        print(f"SKIP  hc checks require Linux aarch64 (host: {platform.system()} {platform.machine()})")
+        return 0
+
+    compiler = pathlib.Path(args.compiler).resolve()
+    if not compiler.is_file():
+        print(f"FAIL  stage0 compiler missing: {compiler}")
+        return 1
+    if not SRC.is_file():
+        print(f"FAIL  missing selfhost/src/hc.hydro")
+        return 1
+    if not FIXTURE_DIR.is_dir():
+        print(f"FAIL  missing fixture directory {FIXTURE_DIR}")
+        return 1
+
+    work = pathlib.Path(tempfile.mkdtemp(prefix="hydrogen_hc_"))
+    passed = failed = 0
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        nonlocal passed, failed
+        if ok:
+            passed += 1
+            print(f"PASS  {name}")
+        else:
+            failed += 1
+            print(f"FAIL  {name}")
+            if detail:
+                for line in detail.rstrip().splitlines()[:20]:
+                    print("      " + line)
+
+    try:
+        # 1. Stage0 builds the H compiler.
+        hc_h = work / "hc_h"
+        r = run([str(compiler), "build", str(SRC), "-o", str(hc_h)], timeout=180.0)
+        detail = f"exit={r.returncode}\nstdout={r.stdout.decode('utf-8', 'replace')}\nstderr={r.stderr.decode('utf-8', 'replace')}"
+        check("stage0 hydrogen builds selfhost/src/hc.hydro", r.returncode == 0 and hc_h.is_file(), detail)
+        if not hc_h.is_file():
+            raise SystemExit(1)
+        ok_elf, elf_detail = basic_elf_check(hc_h)
+        check("hc_h is a static aarch64 ELF executable", ok_elf, elf_detail)
+
+        # 2. Fixtures.
+        fixtures = sorted(FIXTURE_DIR.glob("*.hydro"))
+        if args.filter:
+            fixtures = [f for f in fixtures if args.filter in f.stem]
+        check("hc fixture corpus exists", bool(fixtures), f"no *.hydro under {FIXTURE_DIR} matching {args.filter!r}")
+
+        for fixture in fixtures:
+            name = fixture.stem
+            expected_rc = int(read_golden(fixture.with_suffix(".exit"), b"0").strip() or b"0")
+            expected_out = read_golden(fixture.with_suffix(".out"))
+            expected_err = read_golden(fixture.with_suffix(".err"))
+
+            # Reference build + run + golden check.
+            ref_bin = work / f"{name}.ref"
+            r = run([str(compiler), "build", str(fixture), "-o", str(ref_bin)], timeout=120.0)
+            if r.returncode != 0:
+                check(f"reference builds fixture {name}", False,
+                      f"exit={r.returncode} stderr={r.stderr.decode('utf-8', 'replace')}")
+                continue
+            check(f"reference builds fixture {name}", True)
+            ref_run = run([str(ref_bin)], timeout=30.0, cwd=work)
+            golden_ok = (ref_run.returncode == expected_rc and ref_run.stdout == expected_out
+                         and ref_run.stderr == expected_err)
+            check(f"reference run of {name} matches .exit/.out/.err goldens", golden_ok,
+                  f"expected rc={expected_rc} out={expected_out!r} err={expected_err!r}\n"
+                  f"got      rc={ref_run.returncode} out={ref_run.stdout!r} err={ref_run.stderr!r}")
+
+            # H compiler build.
+            hc_bin = work / f"{name}.hc"
+            r = run([str(hc_h), str(fixture), "-o", str(hc_bin)], timeout=60.0, cwd=work)
+            if r.returncode != 0 or not hc_bin.is_file():
+                check(f"hc_h compiles fixture {name}", False,
+                      f"exit={r.returncode}\nstdout={r.stdout.decode('utf-8', 'replace')}\n"
+                      f"stderr={r.stderr.decode('utf-8', 'replace')}")
+                continue
+            check(f"hc_h compiles fixture {name}", True)
+
+            ok_elf, elf_detail = valid_hc_elf(hc_bin)
+            check(f"hc_h output for {name} is a static executable aarch64 ELF", ok_elf, elf_detail)
+
+            hc_run = run([str(hc_bin)], timeout=30.0, cwd=work)
+            same = (hc_run.returncode == ref_run.returncode and hc_run.stdout == ref_run.stdout
+                    and hc_run.stderr == ref_run.stderr)
+            check(f"hc_h binary {name} matches reference rc/stdout/stderr", same,
+                  f"reference rc={ref_run.returncode} out={ref_run.stdout!r} err={ref_run.stderr!r}\n"
+                  f"hc        rc={hc_run.returncode} out={hc_run.stdout!r} err={hc_run.stderr!r}")
+
+        # 3. The `hc_h build <input> -o <output>` CLI spelling is accepted too.
+        main_int = FIXTURE_DIR / "main_int.hydro"
+        if not args.filter or args.filter in "main_int":
+            alt_bin = work / "alt_build.bin"
+            r = run([str(hc_h), "build", str(main_int), "-o", str(alt_bin)], timeout=60.0, cwd=work)
+            ok = r.returncode == 0 and alt_bin.is_file()
+            alt_run = run([str(alt_bin)], timeout=10.0, cwd=work) if ok else None
+            ok = ok and alt_run is not None and alt_run.returncode == 5 and alt_run.stdout == b""
+            check("hc_h accepts `build <input> -o <output>`", ok,
+                  f"exit={r.returncode} stderr={r.stderr.decode('utf-8', 'replace')}")
+
+        if args.keep_work:
+            print(f"      work dir kept: {work}")
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+
+        print(f"\nHC CHECK SUMMARY: {passed} passed, {failed} failed, {passed + failed} total")
+        return 1 if failed else 0
+    finally:
+        if not args.keep_work:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

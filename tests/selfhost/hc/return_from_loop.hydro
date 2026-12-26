@@ -1,0 +1,11 @@
+// return from inside a while loop (no fall-through return path).
+fn main() -> Int {
+    var n = 0
+    while true {
+        n += 1
+        if n == 5 {
+            return n
+        }
+    }
+    return 99
+}

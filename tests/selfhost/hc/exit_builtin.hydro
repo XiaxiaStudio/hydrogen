@@ -1,0 +1,5 @@
+// exit(n) terminates immediately with status n, even from main() -> Int.
+fn main() -> Int {
+    println("before exit")
+    exit(9)
+}

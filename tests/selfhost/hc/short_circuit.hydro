@@ -1,0 +1,14 @@
+// && and || must short-circuit: side() only runs when its value is needed.
+fn side(v: Int) -> Bool {
+    println("side {}", v)
+    return v != 0
+}
+
+fn main() -> Int {
+    let a = false && side(1)
+    let b = true || side(2)
+    let c = true && side(3)
+    let d = false || side(4)
+    println("{} {} {} {}", a, b, c, d)
+    return 0
+}

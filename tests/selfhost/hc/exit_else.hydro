@@ -1,0 +1,11 @@
+// if/else expression where one branch diverges with exit() (Never).
+fn f(c: Bool) -> Int {
+    let x = if c { 1 } else { exit(7) }
+    return x + 1
+}
+
+fn main() -> Int {
+    let r = f(false)
+    println("unreachable")
+    return r
+}

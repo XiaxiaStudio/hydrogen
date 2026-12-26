@@ -1,0 +1,20 @@
+// Bool parameters/returns, equality and logical negation.
+fn both(a: Bool, b: Bool) -> Bool {
+    return a && b
+}
+
+fn either(a: Bool, b: Bool) -> Bool {
+    return a || b
+}
+
+fn neg(a: Bool) -> Bool {
+    return !a
+}
+
+fn main() -> Int {
+    let t = true
+    let f = false
+    println("{} {} {} {}", both(t, t), both(t, f), either(f, f), either(t, f))
+    println("{} {} {} {}", neg(t), neg(f), t == t, t != f)
+    return 0
+}

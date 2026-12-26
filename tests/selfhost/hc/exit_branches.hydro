@@ -1,0 +1,9 @@
+// exit() in both if/else branches: a Never-typed tail in main() -> Int.
+fn main() -> Int {
+    var c = true
+    if c {
+        exit(4)
+    } else {
+        exit(6)
+    }
+}

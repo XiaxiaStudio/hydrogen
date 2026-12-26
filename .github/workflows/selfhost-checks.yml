@@ -37,5 +37,5 @@ jobs:
       - name: Parser mutation fuzz
         run: python3 tests/selfhost/run_fuzz_checks.py --count 300
 
-      - name: H sema/check JSON (330 fixtures + full corpus 862)
+      - name: H sema/check JSON (330 fixtures + full corpus)
         run: python3 tests/selfhost/run_check_checks.py --full-corpus

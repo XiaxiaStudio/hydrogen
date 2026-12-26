@@ -1,0 +1,6 @@
+// A shift count outside 0..63 panics with status 101.
+fn main() -> Int {
+    let s = 64
+    let x = 1 << s
+    return x
+}

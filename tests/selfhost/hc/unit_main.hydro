@@ -1,0 +1,4 @@
+// main() returning Unit exits with status 0.
+fn main() {
+    println("unit main")
+}

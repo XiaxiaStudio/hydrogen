@@ -1,0 +1,34 @@
+// Type annotations, a Unit-returning helper with early return, a Bool tail
+// expression, assignment expressions of type Unit, and if without else.
+fn step(n: Int) -> Unit {
+    println("step {}", n)
+    if n > 5 {
+        return
+    }
+    println("small")
+}
+
+fn is_pos(x: Int) -> Bool {
+    x > 0
+}
+
+fn main() -> Int {
+    step(3)
+    step(9)
+    var a: Int = 10
+    var b: Bool = is_pos(5)
+    let unit_value: Unit = (a = 12)
+    if !b {
+        println("bad")
+    }
+    if is_pos(-2) {
+        println("bad")
+    } else {
+        println("neg")
+    }
+    if a == 12 {
+        a += 1
+    }
+    println("{} {} {}", a, b, b == true)
+    return a
+}

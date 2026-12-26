@@ -1,0 +1,50 @@
+// 40+ local slots: exercises frame sizes and long (non-ldur) slot offsets.
+fn many(a: Int, b: Int, c: Int, d: Int) -> Int {
+    var v1 = a + 1
+    var v2 = b + 2
+    var v3 = c + 3
+    var v4 = d + 4
+    var v5 = v1 + v2
+    var v6 = v3 + v4
+    var v7 = v5 + v6
+    var v8 = v7 + 8
+    var v9 = v8 + 9
+    var v10 = v9 + 10
+    var v11 = v10 + 11
+    var v12 = v11 + 12
+    var v13 = v12 + 13
+    var v14 = v13 + 14
+    var v15 = v14 + 15
+    var v16 = v15 + 16
+    var v17 = v16 + 17
+    var v18 = v17 + 18
+    var v19 = v18 + 19
+    var v20 = v19 + 20
+    var v21 = v20 + 21
+    var v22 = v21 + 22
+    var v23 = v22 + 23
+    var v24 = v23 + 24
+    var v25 = v24 + 25
+    var v26 = v25 + 26
+    var v27 = v26 + 27
+    var v28 = v27 + 28
+    var v29 = v28 + 29
+    var v30 = v29 + 30
+    var v31 = v30 + 31
+    var v32 = v31 + 32
+    var v33 = v32 + 33
+    var v34 = v33 + 34
+    var v35 = v34 + 35
+    var v36 = v35 + 36
+    var v37 = v36 + 37
+    var v38 = v37 + 38
+    var v39 = v38 + 39
+    var v40 = v39 + 40
+    return v5 + v6 + v40 + a + b + c + d
+}
+
+fn main() -> Int {
+    let r = many(1, 2, 3, 4)
+    println("r={}", r)
+    return r % 250
+}

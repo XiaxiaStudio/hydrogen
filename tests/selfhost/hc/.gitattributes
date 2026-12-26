@@ -1,0 +1,2 @@
+# Golden stderr may intentionally end with a blank line.
+*.err -whitespace

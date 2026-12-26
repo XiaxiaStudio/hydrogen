@@ -1,0 +1,7 @@
+// eprintln writes to stderr (fd 2); print/println to stdout (fd 1).
+fn main() -> Int {
+    eprintln("to stderr {}", 42)
+    print("to stdout")
+    eprintln("")
+    return 0
+}

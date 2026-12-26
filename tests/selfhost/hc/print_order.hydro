@@ -1,0 +1,27 @@
+// Format arguments are evaluated left to right before printing; block scopes
+// shadow outer variables; both branches of if/else may return.
+fn side(v: Int) -> Int {
+    println("side {}", v)
+    return v * 10
+}
+
+fn main() -> Int {
+    println("vals: {} {}", side(1), side(2))
+    var outer = 1
+    {
+        let outer = 2
+        println("inner {}", outer)
+    }
+    println("outer {}", outer)
+    let r = pick(true) + pick(false)
+    println("r={}", r)
+    return r
+}
+
+fn pick(c: Bool) -> Int {
+    if c {
+        return 10
+    } else {
+        return 20
+    }
+}

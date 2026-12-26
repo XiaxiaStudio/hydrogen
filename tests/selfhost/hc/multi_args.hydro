@@ -1,0 +1,20 @@
+// Eight-argument calls (x0..x7), nested calls, and Bool arguments.
+fn mix(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8
+}
+
+fn flag(a: Bool, b: Bool, c: Bool) -> Int {
+    if a && !b || c {
+        return 1
+    }
+    return 0
+}
+
+fn main() -> Int {
+    let r = mix(1, 2, 3, 4, 5, 6, 7, 8)
+    println("r={}", r)
+    println("flag={} {} {}", flag(true, false, false), flag(true, true, false), flag(false, false, true))
+    let nested = mix(mix(1, 1, 1, 1, 1, 1, 1, 1), 2, 3, 4, mix(1, 2, 3, 4, 5, 6, 7, 8), 6, 7, 8)
+    println("nested={}", nested)
+    return r % 256
+}

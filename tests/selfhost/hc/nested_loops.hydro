@@ -1,0 +1,21 @@
+// Nested while loops with continue and break in the inner loop.
+fn main() -> Int {
+    var total = 0
+    var i = 0
+    while i < 4 {
+        var j = 0
+        while j < 5 {
+            j += 1
+            if j == 3 {
+                continue
+            }
+            if i == 2 && j == 4 {
+                break
+            }
+            total += i * 10 + j
+        }
+        i += 1
+    }
+    println("total={}", total)
+    return total % 200
+}

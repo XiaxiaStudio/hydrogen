@@ -1,0 +1,6 @@
+// Division by zero panics with status 101.
+fn main() -> Int {
+    let a = 10
+    let b = 0
+    return a / b
+}

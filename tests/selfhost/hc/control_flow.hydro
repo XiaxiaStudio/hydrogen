@@ -1,0 +1,30 @@
+// while/loop with break and continue.
+fn main() -> Int {
+    var x = 0
+    var i = 0
+    while i < 10 {
+        i += 1
+        if i % 2 == 0 {
+            continue
+        }
+        if i > 7 {
+            break
+        }
+        x += i
+    }
+    println("x={}", x)
+    i = 0
+    var y = 0
+    loop {
+        i += 1
+        if i % 3 == 0 {
+            continue
+        }
+        if i > 10 {
+            break
+        }
+        y += i
+    }
+    println("y={}", y)
+    return x + y
+}

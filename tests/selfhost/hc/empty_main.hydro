@@ -1,0 +1,2 @@
+// An empty main() produces no output and exits 0.
+fn main() {}

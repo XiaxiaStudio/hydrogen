@@ -1,0 +1,4 @@
+// The tail expression of main() is the returned Int.
+fn main() -> Int {
+    7
+}

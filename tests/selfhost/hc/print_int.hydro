@@ -1,0 +1,19 @@
+// print/println: Int, Bool, literals, format strings, escapes, extremes.
+fn main() -> Int {
+    println()
+    println("hello, world")
+    print("a")
+    print("b")
+    println("")
+    println(42)
+    println(-7)
+    println(true)
+    println(false)
+    println("x={} y={} z={}", 1, -2, true)
+    println("braces {{}} and {}", 9)
+    let big = 9223372036854775807
+    let small = -9223372036854775807 - 1
+    println("max={} min={}", big, small)
+    print("tab\tend\n")
+    return 0
+}

@@ -1,0 +1,96 @@
+// Runtime helper routines embedded into binaries produced by hc.hydro.
+//
+// The generated programs use only Linux syscalls (write = 64, exit_group = 94)
+// and carry these small hand-encoded AArch64 routines for printing and panic
+// reporting. No libc, GC, or allocator is involved.
+//
+// Calling convention used by the helpers:
+//   hc_rt_print_int  : x0 = Int value, x1 = file descriptor
+//   hc_rt_print_bool : x0 = Bool value (0/1), x1 = file descriptor
+//   panic stubs      : write "panic: <msg>\n" to fd 2, then exit_group(101)
+
+import "a64.hydro"
+
+// Print x0 as a signed decimal integer to fd x1. Uses 48 bytes of stack space
+// as a digit buffer (the stack pointer stays 16-byte aligned).
+//
+//   x4 = write cursor (grows down from sp+48), x5 = remaining magnitude,
+//   x6 = 10, x7 = quotient, x9 = negative flag, x10 = scratch digit.
+fn hc_rt_print_int(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_sub_imm(a, 31, 31, 48) // sub sp, sp, #48
+    a64_add_imm(a, 4, 31, 0) // mov x4, sp
+    a64_add_imm(a, 4, 4, 48) // add x4, x4, #48
+    a64_mov_reg(a, 5, 0) // x5 = value
+    a64_mov_imm(a, 9, 0) // negative flag = false
+    a64_cmp_imm(a, 0, 0) // cmp x0, #0
+    let bge = a64_bcond_ph(a, 10) // b.ge Lpos (skip negation)
+    a64_mov_imm(a, 9, 1)
+    a64_neg(a, 5, 5) // magnitude = -value (wraps for Int::MIN)
+    a64_patch_bcond(a, bge, a64_here(a), 10)
+    a64_mov_imm(a, 6, 10)
+    let loop_top = a64_here(a)
+    a64_udiv(a, 7, 5, 6) // q = magnitude / 10
+    a64_msub(a, 10, 7, 6, 5) // digit = magnitude - q * 10
+    a64_add_imm(a, 10, 10, 48) // '0' + digit
+    a64_sub_imm(a, 4, 4, 1)
+    a64_strb_off(a, 10, 4, 0)
+    a64_mov_reg(a, 5, 7)
+    a64_cbnz(a, 5, loop_top)
+    a64_cmp_imm(a, 9, 0)
+    let beq = a64_bcond_ph(a, 0) // b.eq Lwrite
+    a64_sub_imm(a, 4, 4, 1)
+    a64_mov_imm(a, 10, 45) // '-'
+    a64_strb_off(a, 10, 4, 0)
+    a64_patch_bcond(a, beq, a64_here(a), 0)
+    // write(fd = x1, buf = x4, len = (sp + 48) - x4)
+    a64_add_imm(a, 3, 31, 0)
+    a64_add_imm(a, 3, 3, 48)
+    a64_sub_reg(a, 2, 3, 4)
+    a64_mov_reg(a, 0, 1)
+    a64_mov_reg(a, 1, 4)
+    a64_mov_imm(a, 8, 64)
+    a64_svc(a, 0)
+    a64_add_imm(a, 31, 31, 48) // add sp, sp, #48
+    a64_ret(a)
+    return start
+}
+
+// Print x0 (0 = false, non-zero = true) to fd x1 as "false"/"true".
+fn hc_rt_print_bool(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    let off_true = a64_add_data(a, "true")
+    let off_false = a64_add_data(a, "false")
+    let zph = a64_cbz_ph(a, 0)
+    a64_mov_reg(a, 0, 1)
+    a64_emit_addr(a, 1, off_true)
+    a64_mov_imm(a, 2, 4)
+    a64_mov_imm(a, 8, 64)
+    a64_svc(a, 0)
+    a64_ret(a)
+    a64_patch_cbz(a, zph, a64_here(a), 0)
+    a64_mov_reg(a, 0, 1)
+    a64_emit_addr(a, 1, off_false)
+    a64_mov_imm(a, 2, 5)
+    a64_mov_imm(a, 8, 64)
+    a64_svc(a, 0)
+    a64_ret(a)
+    return start
+}
+
+// Emit a panic stub that writes "panic: <msg>\n" to stderr and exits with the
+// interpreter's panic status code 101 (matching the reference runtime).
+fn hc_rt_panic(a: *mut Asm, msg: String) -> Int {
+    let text = "panic: " + msg + "\n"
+    let off = a64_add_data(a, text)
+    let start = a64_here(a)
+    a64_mov_imm(a, 0, 2)
+    a64_emit_addr(a, 1, off)
+    a64_mov_imm(a, 2, text.len())
+    a64_mov_imm(a, 8, 64)
+    a64_svc(a, 0)
+    a64_mov_imm(a, 0, 101)
+    a64_mov_imm(a, 8, 94)
+    a64_svc(a, 0)
+    return start
+}

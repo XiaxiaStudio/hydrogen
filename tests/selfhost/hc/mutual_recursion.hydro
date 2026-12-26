@@ -1,0 +1,27 @@
+// Mutual recursion between two Bool-returning functions.
+fn is_even(n: Int) -> Bool {
+    if n == 0 {
+        return true
+    }
+    return is_odd(n - 1)
+}
+
+fn is_odd(n: Int) -> Bool {
+    if n == 0 {
+        return false
+    }
+    return is_even(n - 1)
+}
+
+fn main() -> Int {
+    var c = 0
+    var i = 0
+    while i < 20 {
+        if is_even(i) {
+            c += 1
+        }
+        i += 1
+    }
+    println("even count={}", c)
+    return c
+}
