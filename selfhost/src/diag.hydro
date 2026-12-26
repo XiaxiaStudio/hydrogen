@@ -1,0 +1,375 @@
+// Hydrogen 2.0 self-hosted compiler frontend: diagnostics classification,
+// JSON escaping and JSON formatting. Mirrors src/common.cpp (common.hpp).
+
+struct DiagnosticInfo {
+    code: String,
+    title: String,
+    help: String,
+}
+
+const CTRL_BYTES = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"
+const HEX_DIGITS = "0123456789abcdef"
+const UPPER_ASCII = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+fn json_escape(s: String) -> String {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        let ch = s[i]
+        if ch == "\"" {
+            out += "\\\""
+        } else if ch == "\\" {
+            out += "\\\\"
+        } else if ch == "\n" {
+            out += "\\n"
+        } else if ch == "\r" {
+            out += "\\r"
+        } else if ch == "\t" {
+            out += "\\t"
+        } else {
+            var ctl = -1
+            var k = 0
+            while k < 32 && ctl < 0 {
+                if ch == CTRL_BYTES[k] {
+                    ctl = k
+                }
+                k += 1
+            }
+            if ctl >= 0 {
+                out += "\\u00" + HEX_DIGITS[ctl / 16] + HEX_DIGITS[ctl % 16]
+            } else {
+                out += ch
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn title_for_code(code: String) -> String {
+    match code {
+        "H0001" => "文件 / 项目 / IO 错误",
+        "H0002" => "命令行用法错误",
+        "H0100" => "语法错误（通用）",
+        "H0101" => "意外的 token / 字符",
+        "H0102" => "字面量/注释未闭合",
+        "H0103" => "缺少或多余的分隔符 / 期望的 token",
+        "H0104" => "非法字面量",
+        "H0200" => "类型不匹配（type mismatch）",
+        "H0201" => "运算符不适用于当前操作数",
+        "H0202" => "参数个数 / 格式占位符数量不匹配",
+        "H0203" => "`?` 的错误类型不匹配",
+        "H0204" => "值/类型不满足操作、格式或容器要求",
+        "H0701" => "原子 / 同步原语用法错误",
+        "H0300" => "未知标识符 / 类型 / trait",
+        "H0301" => "类型没有该字段 / 方法 / 关联项",
+        "H0302" => "重复定义",
+        "H0303" => "不可变绑定 / 需要 `var`",
+        "H0304" => "保留名 / 位置不合法的语句",
+        "H0400" => "match 未穷尽（non-exhaustive match）",
+        "H0401" => "不可达的模式分支",
+        "H0402" => "模式类型 / 绑定错误",
+        "H0403" => "for / range 用法错误",
+        "H0500" => "trait 实现 / 约束错误",
+        "H0501" => "trait 不是对象安全的（不能用于 dyn Trait）",
+        "H0502" => "递归值类型",
+        "H0503" => "泛型 / 类型参数错误",
+        "H0600" => "extern / FFI 错误",
+        "H0601" => "属性 / 全局钩子错误",
+        "H0700" => "unsafe / 裸指针错误",
+        "H0800" => "常量求值错误",
+        "H0801" => "超出编译器限制",
+        "H0802" => "当前目标不支持的特性",
+        "H0900" => "内部错误 / 未分类错误",
+        "H0901" => "宿主 / 子进程运行错误",
+        _ => "",
+    }
+}
+
+fn short_help_for_code(code: String) -> String {
+    match code {
+        "H0001" => "check the path, import location, or hydrogen.toml entry",
+        "H0002" => "run 'hydrogen help' and check option names/targets",
+        "H0100" => "syntax error near the caret; see 'hydrogen explain H0100'",
+        "H0101" => "unexpected token/character; check delimiters and keywords near the caret",
+        "H0102" => "close the string or block-comment literal",
+        "H0103" => "a delimiter or keyword is missing before this point",
+        "H0104" => "invalid literal; see 'hydrogen explain H0104'",
+        "H0200" => "types must match exactly; use to_float()/to_int()/str() conversions",
+        "H0201" => "operator not defined for these operands; convert values first",
+        "H0202" => "argument count mismatch; check the signature or {} placeholders",
+        "H0203" => "make the error type match the function return type, or use match",
+        "H0204" => "value/type cannot be formatted or does not satisfy container requirements",
+        "H0701" => "invalid atomic ordering/sync usage; check SPEC atomics/sync rules",
+        "H0300" => "unknown name: check spelling, imports, or scope",
+        "H0301" => "no such field/method/associated item; check the type's docs",
+        "H0302" => "duplicate definition; rename or merge",
+        "H0303" => "binding is immutable: declare with 'var' or copy first",
+        "H0304" => "reserved name or statement in an invalid position",
+        "H0400" => "match is not exhaustive: add missing arms or a '_' arm",
+        "H0401" => "unreachable arm: remove it or reorder arms",
+        "H0402" => "pattern does not match the value type or has invalid bindings",
+        "H0403" => "for iterates Array/String/range/Iterator; ranges only directly in for",
+        "H0500" => "implement required trait items with matching signatures",
+        "H0501" => "trait is not object-safe for dyn Trait; use generics or change the trait",
+        "H0502" => "recursive value type: break the cycle with Box<T>",
+        "H0503" => "check generic type arguments/bounds; generic traits/aliases unsupported",
+        "H0600" => "FFI declaration/ABI issue; see 'hydrogen explain ffi'",
+        "H0601" => "attribute/hook misuse; see 'hydrogen explain H0601'",
+        "H0700" => "unsafe operation requires an unsafe block or unsafe fn",
+        "H0800" => "constant must be compile-time evaluable",
+        "H0801" => "compiler limit exceeded: split or simplify the code",
+        "H0802" => "feature not supported on this target/backend; see SPEC platform matrix",
+        "H0900" => "internal or uncategorized error; report with a minimal repro",
+        "H0901" => "cannot run this target on the current host; see 'hydrogen explain H0901'",
+        _ => "",
+    }
+}
+
+fn has_sub(s: String, sub: String) -> Bool {
+    return s.contains(sub)
+}
+
+fn find_sub(s: String, sub: String) -> Int {
+    let n = s.len()
+    let m = sub.len()
+    if m == 0 {
+        return 0
+    }
+    if m > n {
+        return -1
+    }
+    var i = 0
+    while i + m <= n {
+        if s.slice(i, i + m) == sub {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn found_starts_type(m: String) -> Bool {
+    let p = find_sub(m, ", found ")
+    if p < 0 {
+        return false
+    }
+    let q = p + 8
+    if q >= m.len() {
+        return false
+    }
+    let ch = m[q]
+    if UPPER_ASCII.contains(ch) {
+        return true
+    }
+    if q + 3 <= m.len() && m.slice(q, q + 3) == "fn(" {
+        return true
+    }
+    if q + 4 <= m.len() && m.slice(q, q + 4) == "dyn " {
+        return true
+    }
+    if ch == "_" {
+        return true
+    }
+    return false
+}
+
+fn classify_diagnostic(message: String) -> DiagnosticInfo {
+    var code = "H0900"
+    var m = message
+    var backend_prefixed = false
+    if m.starts_with("x64 backend: ") {
+        m = m.slice(13, m.len())
+        backend_prefixed = true
+    } else if m.starts_with("native backend: ") {
+        m = m.slice(16, m.len())
+        backend_prefixed = true
+    }
+
+    if backend_prefixed && (has_sub(m, "not supported") || has_sub(m, "unsupported")) {
+        code = "H0802"
+    } else if m.starts_with("internal error") {
+        code = "H0900"
+    } else if has_sub(m, "cannot open file") || has_sub(m, "file not found") ||
+        has_sub(m, "cannot read") || has_sub(m, "cannot write") ||
+        has_sub(m, "failed to read") || has_sub(m, "failed to write") ||
+        has_sub(m, "cannot resolve import") || has_sub(m, "empty import path") ||
+        has_sub(m, "already exists") || has_sub(m, "cannot create") ||
+        has_sub(m, "no .hydro files found") || has_sub(m, "cannot open ") ||
+        has_sub(m, "not found:") || has_sub(m, "failed to create") {
+        code = "H0001"
+    } else if has_sub(m, "cannot execute") || has_sub(m, "cannot run") ||
+        has_sub(m, "fork failed") || has_sub(m, "failed to spawn") ||
+        has_sub(m, "waitpid failed") {
+        code = "H0901"
+    } else if has_sub(m, "unknown command") || has_sub(m, "unknown option") ||
+        has_sub(m, "unknown build option") || has_sub(m, "unknown run option") ||
+        has_sub(m, "unknown check option") || has_sub(m, "unknown test option") ||
+        has_sub(m, "unknown fmt option") || has_sub(m, "unknown new option") ||
+        has_sub(m, "unknown doc option") || has_sub(m, "unknown explain option") ||
+        has_sub(m, "unknown tour option") || has_sub(m, "unknown doctor option") ||
+        has_sub(m, "unknown target") || has_sub(m, "unknown backend") ||
+        has_sub(m, "unexpected argument") || has_sub(m, "takes no arguments") ||
+        has_sub(m, "accepts at most") || has_sub(m, "requires a value") ||
+        has_sub(m, "requires a header name") || has_sub(m, "requires a library name") ||
+        has_sub(m, "requires a path") || has_sub(m, "requires a number") ||
+        has_sub(m, "requires an input") || has_sub(m, "requires exactly one") ||
+        has_sub(m, "requires markdown|json") || has_sub(m, "no input file") ||
+        has_sub(m, "is no longer supported: the C++ backend") {
+        code = "H0002"
+    } else if has_sub(m, "extern") || has_sub(m, "ABI") || has_sub(m, "link_name") ||
+        has_sub(m, "variadic") || has_sub(m, "FFI") || has_sub(m, "calling convention") ||
+        has_sub(m, "C signature") || has_sub(m, "linker") {
+        code = "H0600"
+    } else if has_sub(m, "attribute") || has_sub(m, "#[") || has_sub(m, "global allocator") ||
+        has_sub(m, "panic handler") || has_sub(m, "repr") {
+        code = "H0601"
+    } else if has_sub(m, "unsafe") || has_sub(m, "raw pointer") || has_sub(m, "raw_alloc") ||
+        has_sub(m, "raw_free") || has_sub(m, "volatile") || has_sub(m, "pointer arithmetic") ||
+        has_sub(m, "offset_of") || has_sub(m, "dereferenc") || has_sub(m, "null pointer") {
+        code = "H0700"
+    } else if has_sub(m, "non-exhaustive") {
+        code = "H0400"
+    } else if has_sub(m, "unreachable") {
+        code = "H0401"
+    } else if has_sub(m, "or-pattern") || has_sub(m, "pattern") ||
+        has_sub(m, "cannot match value of type") || has_sub(m, "does not match struct") {
+        code = "H0402"
+    } else if has_sub(m, "for loop") || has_sub(m, "range expressions are only allowed") {
+        code = "H0403"
+    } else if has_sub(m, "not object safe") || has_sub(m, "object safety") ||
+        has_sub(m, "object safe") {
+        code = "H0501"
+    } else if has_sub(m, "recursive") {
+        code = "H0502"
+    } else if has_sub(m, "generic trait") || has_sub(m, "generic type alias") ||
+        has_sub(m, "generic type") || has_sub(m, "generic method") ||
+        has_sub(m, "type parameter") || has_sub(m, "type argument") ||
+        has_sub(m, "type arguments") {
+        code = "H0503"
+    } else if has_sub(m, "does not implement trait") || has_sub(m, "trait signature") ||
+        has_sub(m, "trait impl") || has_sub(m, "trait method") ||
+        has_sub(m, "is missing method") || has_sub(m, "is missing associated") ||
+        has_sub(m, "must take self") || has_sub(m, "impl for") ||
+        has_sub(m, "already implemented for") || has_sub(m, "trait '") ||
+        has_sub(m, "missing method") || has_sub(m, "missing associated") {
+        code = "H0500"
+    } else if has_sub(m, "unknown identifier") || has_sub(m, "unknown type") ||
+        has_sub(m, "unknown trait") || has_sub(m, "unknown enum") ||
+        has_sub(m, "unknown struct") || has_sub(m, "unknown field") ||
+        has_sub(m, "unknown function") || has_sub(m, "unknown symbol") {
+        code = "H0300"
+    } else if has_sub(m, "no method") || has_sub(m, "has no method") ||
+        has_sub(m, "no field") || has_sub(m, "has no field") ||
+        has_sub(m, "missing field") || has_sub(m, "no associated") ||
+        has_sub(m, "has no associated") {
+        code = "H0301"
+    } else if has_sub(m, "duplicate") || has_sub(m, "already defined") ||
+        has_sub(m, "already implemented") || has_sub(m, "redefin") ||
+        has_sub(m, "conflicts with") {
+        code = "H0302"
+    } else if has_sub(m, "is immutable") || has_sub(m, "immutable") ||
+        has_sub(m, "cannot assign") || has_sub(m, "cannot mutate") ||
+        has_sub(m, "is being iterated over") || has_sub(m, "cannot modify") ||
+        has_sub(m, "cannot be modified") || has_sub(m, "read-only") {
+        code = "H0303"
+    } else if has_sub(m, "is reserved") || has_sub(m, "only allowed inside") ||
+        has_sub(m, "return is only allowed") || has_sub(m, "cannot be used as a type") ||
+        has_sub(m, "is static; call it as") {
+        code = "H0304"
+    } else if has_sub(m, "cannot be formatted") || has_sub(m, "equality-comparable") ||
+        has_sub(m, "map key type must be") {
+        code = "H0204"
+    } else if has_sub(m, "ordering") || has_sub(m, "atomic") || has_sub(m, "Condvar") ||
+        has_sub(m, "Mutex") || has_sub(m, "RwLock") {
+        code = "H0701"
+    } else if has_sub(m, "if let scrutinee cannot have type Never") {
+        code = "H0304"
+    } else if has_sub(m, "compile time") || has_sub(m, "compile-time") ||
+        has_sub(m, "at compile") {
+        code = "H0800"
+    } else if has_sub(m, "error type mismatch") || has_sub(m, "`?`") ||
+        has_sub(m, "requires an Option or Result") {
+        code = "H0203"
+    } else if has_sub(m, "needs a type annotation") || has_sub(m, "cannot infer") ||
+        has_sub(m, "type annotation") {
+        code = "H0200"
+    } else if has_sub(m, "type mismatch") &&
+        (has_sub(m, "expected ") || has_sub(m, "expects ")) && has_sub(m, ", found ") {
+        code = "H0200"
+    } else if has_sub(m, ", found ") && found_starts_type(m) {
+        code = "H0200"
+    } else if (has_sub(m, "expects ") || has_sub(m, "field access")) && has_sub(m, ", found ") {
+        code = "H0200"
+    } else if has_sub(m, "operator") || has_sub(m, "operands") {
+        code = "H0201"
+    } else if has_sub(m, "format string") ||
+        (has_sub(m, "expects ") && has_sub(m, "argument")) ||
+        has_sub(m, "wrong number of arguments") || has_sub(m, "argument(s)") ||
+        has_sub(m, "takes exactly") {
+        code = "H0202"
+    } else if has_sub(m, "nesting depth") || has_sub(m, "recursion depth") ||
+        has_sub(m, "too many") || has_sub(m, "too deep") || has_sub(m, "exceeds") ||
+        has_sub(m, "limit") {
+        code = "H0801"
+    } else if has_sub(m, "constant") || has_sub(m, "const ") {
+        code = "H0800"
+    } else if has_sub(m, "not supported") || has_sub(m, "unsupported") {
+        code = "H0802"
+    } else if has_sub(m, "unterminated") || has_sub(m, "unclosed") {
+        code = "H0102"
+    } else if m.starts_with("unexpected character") || m.starts_with("unexpected") ||
+        has_sub(m, "unexpected token") || has_sub(m, "unexpected end of file") ||
+        has_sub(m, "unexpected end of input") {
+        code = "H0101"
+    } else if has_sub(m, "invalid integer literal") || has_sub(m, "invalid float") ||
+        has_sub(m, "invalid exponent") || has_sub(m, "invalid \\u escape") ||
+        has_sub(m, "invalid \\x escape") || has_sub(m, "invalid escape") ||
+        has_sub(m, "invalid character literal") {
+        code = "H0104"
+    } else if m.starts_with("expected ") || has_sub(m, "expected '") ||
+        has_sub(m, "expected a ") || has_sub(m, "expected an ") ||
+        has_sub(m, "missing ") || has_sub(m, "unmatched") ||
+        has_sub(m, "unclosed") || has_sub(m, "unexpected ") {
+        code = "H0103"
+    } else if has_sub(m, "syntax") || has_sub(m, "parse error") {
+        code = "H0100"
+    }
+
+    return DiagnosticInfo {
+        code: code,
+        title: title_for_code(code),
+        help: short_help_for_code(code),
+    }
+}
+
+fn truncate_nul(s: String) -> String {
+    var i = 0
+    while i < s.len() {
+        if s[i] == "\0" {
+            return s.slice(0, i)
+        }
+        i += 1
+    }
+    return s
+}
+
+fn format_diagnostic_json(file: String, line: Int, col: Int, message: String, source: String) -> String {
+    let msg = truncate_nul(message)
+    let info = classify_diagnostic(msg)
+    var ln = line
+    if ln < 0 {
+        ln = 0
+    }
+    var cl = col
+    if cl < 0 {
+        cl = 0
+    }
+    return "{\"severity\":\"error\",\"code\":\"" + json_escape(info.code) +
+        "\",\"title\":\"" + json_escape(info.title) +
+        "\",\"message\":\"" + json_escape(msg) +
+        "\",\"file\":\"" + json_escape(file) +
+        "\",\"line\":" + str(ln) + ",\"column\":" + str(cl) +
+        ",\"source\":\"" + json_escape(source) +
+        "\",\"help\":\"" + json_escape(info.help) + "\"}\n"
+}

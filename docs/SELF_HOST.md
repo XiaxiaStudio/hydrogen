@@ -39,11 +39,17 @@ selfhost/
     token.hydro            H 词法 token/位置/结果模型（镜像 src/lexer.hpp）
     lexer.hydro            H 词法分析器（完整 token/转义/注释/数字校验）
     lexer_dump.hydro       测试驱动：输出规范 token 流
+    diag.hydro             H 诊断分类（H0xxx/title/help）、JSON 转义与 JSON 诊断格式化
+    diag_dump.hydro        诊断差分测试驱动
 tests/selfhost/
   run_hsc_checks.py        MVP-0 端到端与自举闭环检查（stage0→stage1→stage2→stage3）
   hsc/*.hydro              低层子集夹具（exit42/arith_control/bool_bits/hello）
   run_lexer_checks.py      M1 词法差分检查（H lexer vs C++ oracle；语料 853 文件 + 20 例）
   token_dump.cpp           C++ 词法 oracle（开发/测试工具，链接 src/lexer.cpp）
+  run_diag_checks.py       M1 诊断 JSON 差分（H diag vs C++ common.cpp oracle）
+  diag_dump.cpp            C++ 诊断 oracle（链接 src/common.cpp）
+  run_parser_checks.py     M1 解析器 parse-only 差分（待 parser 落地后启用）
+  parse_only.cpp           C++ parse-only oracle（lexer + parser，无 sema）
   run_selfhost_diff.py     M0/M1 参考↔候选差分骨架
   run_m0_checks.py         M0 契约检查入口
 ```
@@ -136,6 +142,12 @@ tests/selfhost/
 - H 自身限制的处理：完整 token dump/text 以 H `String` 字节直出；`\xHH`/`\u` 通过 256 字节 `BYTE_CHARS` 查表构造任意字节；浮点解析使用 `String.parse_float() -> Option<Float>`（避免 `float()` 越界 panic，范围判定与 C++ `std::stod` 在本项目边界样例上一致）；整数用带溢出检查的手工累积（避免依赖有符号解析差异）。
 - 新增 `selfhost/src/lexer_dump.hydro`（读文件参数→规范 token 流输出）与 `tests/selfhost/token_dump.cpp`（C++ oracle，直接链接 `src/lexer.cpp`）；新增 `tests/selfhost/run_lexer_checks.py`。
 - 验证（2026-12-26，aarch64-linux，`build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_lexer_checks.py` → **21 passed / 0 failed**：`tests/`、`examples/`、`stdlib/`、`selfhost/` 共 **853/853** 个 `.hydro` 文件 token dump 逐字节一致；**20/20** 合成边界（全运算符、转义/Unicode/NUL、数值基数/下划线/64 位边界、浮点正常/越界/下溢、嵌套注释、未终止字符串/注释、非法转义、非法字符、空文件）一致；`hydrogen fmt --check selfhost/src` 通过。
+
+### 10.3 H 诊断分类与 JSON（已完成并与 C++ 参考逐字节对齐）
+
+- 新增 `selfhost/src/diag.hydro`：`DiagnosticInfo`；`json_escape`（`" \ \n \r \t` 与全部 0x01–0x1F 控制字节 `\u00xx`；NUL 截断语义与 C++ `CompileError::what()` 一致）；`classify_diagnostic` 完整移植 `src/common.cpp`（32 个 H0xxx 码、`x64/native backend:` 前缀、所有 hasSub/startsWith 分支及顺序）；`title_for_code`（`src/explain.hpp` 标题表）；`short_help_for_code`；`format_diagnostic_json`（字段顺序/转义/line·column clamp 与 `formatDiagnosticJson` 一致）。
+- 新增 `selfhost/src/diag_dump.hydro`、`tests/selfhost/diag_dump.cpp`（链接 `src/common.cpp` 的 C++ oracle）与 `tests/selfhost/run_diag_checks.py`。
+- 验证（2026-12-26，aarch64-linux，`build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_diag_checks.py` → **1 passed / 0 failed，375 条消息**：373 条精选 + `tests/compile_fail/*.err` 实际错误子串 + 全控制字节（含 NUL 截断）与引号/反斜杠/Unicode 源行，H JSON 输出与 C++ oracle 逐字节一致。
 
 ### 10.2 下一步（M1 继续）
 

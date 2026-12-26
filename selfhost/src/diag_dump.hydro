@@ -1,0 +1,55 @@
+// Differential driver for the H diagnostics module (development/test only).
+// Usage: diag_dump <source_file> <messages_file>
+// Outputs one canonical JSON diagnostic line per input message line (line 1,
+// column 1, source = first line of source_file), matching the C++ oracle.
+
+import "diag.hydro"
+
+fn first_line(text: String) -> String {
+    let parts = text.split("\n")
+    var line = ""
+    if parts.len() > 0 {
+        line = parts[0]
+    }
+    if line.ends_with("\r") {
+        line = line.slice(0, line.len() - 1)
+    }
+    return line
+}
+
+fn main() -> Int {
+    let argv = args()
+    if argv.len() < 3 {
+        return 2
+    }
+    let src_path = argv[1]
+    let msg_path = argv[2]
+    let src = match read_file(src_path) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            print("READERR\t" + e + "\n")
+            return 2
+        }
+    }
+    let msgs = match read_file(msg_path) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            print("READERR\t" + e + "\n")
+            return 2
+        }
+    }
+    let source_line = first_line(src)
+    let lines = msgs.split("\n")
+    var n = lines.len()
+    if msgs.ends_with("\n") && n > 0 {
+        n = n - 1
+    }
+    var out: Array<String> = []
+    var i = 0
+    while i < n {
+        out.push(format_diagnostic_json(src_path, 1, 1, lines[i], source_line))
+        i += 1
+    }
+    print(out.join(""))
+    return 0
+}

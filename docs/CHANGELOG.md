@@ -17,6 +17,8 @@
 - `python3 tests/selfhost/run_lexer_checks.py` → **21 passed / 0 failed**：`tests/`、`examples/`、`stdlib/`、`selfhost/` 共 **853/853** 个 `.hydro` 文件 token dump 与 C++ `Lexer` 逐字节一致；**20/20** 合成边界用例一致（全部运算符；字符串转义/NUL/Unicode；整数 64 位十进制/二/八/十六进制边界与越界；浮点正常/上溢/下溢/`parse_float` 拒绝；嵌套/未终止注释；未终止字符串/转义；非法字符；空文件）。
 - 浮点使用 H `String.parse_float() -> Option<Float>` 规避 `float()` 越界 panic；边界样例（`1.7976931348623158e308` 接受、`...59e308` 拒绝；`2.2250738585072014e-308` 接受、`...13e-308` 拒绝；`5e-324` 拒绝；`0e999` 接受）与 C++ `std::stod` 一致。
 - `hydrogen fmt --check selfhost/src` 通过。
+- **诊断分类/JSON（2026-12-26）**：新增 `selfhost/src/diag.hydro`、`diag_dump.hydro`、`tests/selfhost/diag_dump.cpp`、`run_diag_checks.py`；完整移植 `classifyDiagnostic`（32 个 H0xxx、backend 前缀、全部条件顺序）、标题/帮助表、`jsonEscape`（含控制字节与 NUL 截断）与 `formatDiagnosticJson` 字段格式。`python3 tests/selfhost/run_diag_checks.py` → **375 条消息（343 精选/compile_fail 错误子串 + 全控制字节 + NUL + 引号/反斜杠/Unicode 源行）与 C++ oracle 逐字节一致**。
+- 新增 `tests/selfhost/parse_only.cpp`（C++ lexer+parser parse-only oracle）与 `tests/selfhost/run_parser_checks.py`（语料 + 24 个合成有效/错误语法样例），待 H parser 落地后接入。
 - 未完成（M1 其余）：解析器/AST、类型/sema、`check --message-format=json` 对齐；M2 后端/自举与 M3 语言增量未开始。
 
 ## 2.0 MVP-0（自举最小闭环，2026-12-26；软件版本仍为 1.2.0）
