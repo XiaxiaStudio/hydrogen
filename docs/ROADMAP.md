@@ -1,15 +1,15 @@
 # Hydrogen 路线图
 
-状态更新：2026-12-26（**1.2.0 开发中，未发布**：1.2 阶段一工具链/GC + 阶段二 Windows 原生编译器宿主、npm Linux ARM64 + Windows x64 双平台预编译；**1.1.0** 于 2026-12-20 发布；**1.0.0** 2026-12-20 正式发布）。
+状态更新：2026-12-26（**1.2.0 已发布到 npm（latest=1.2.0）**；后续大版本规划见 [2.0_PLAN.md](2.0_PLAN.md)（草案）：1.2 阶段一工具链/GC + 阶段二 Windows 原生编译器宿主、npm Linux ARM64 + Windows x64 双平台预编译；**1.1.0** 于 2026-12-20 发布；**1.0.0** 2026-12-20 正式发布）。
 
 **1.0 范围与跨平台设计（2026-12-19 扩展）**：[1.0_PLAN.md](1.0_PLAN.md)（能力对齐其他语言、系统编程语言能力、应用/游戏 profile、里程碑与退出标准）与 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)（目标矩阵、Windows x86-64 PE64、**SSH→Windows 真机验证**、Linux x86-64 真机与图形/音频后端）。**H 只是编程语言：OS/内核/UEFI/引导/驱动/用户态项目不纳入 H 计划**（用户确认）。
 
-## 1.2.0 — 开发中（未发布；1.2 阶段一 + 阶段二）
+## 1.2.0 — 已发布到 npm（2026-12-26；1.2 阶段一 + 阶段二）
 
 - **范围与完成状态**：[1.2_PLAN.md](1.2_PLAN.md)（原 1.5 计划调整为 1.2.0）；Windows 宿主细节见 [WINDOWS_HOST.md](WINDOWS_HOST.md)；变更见 [CHANGELOG.md](CHANGELOG.md)。
 - **阶段一（工具链/Agent/GC）**：`docs/learn/` 教程 + `hydrogen tour`、`H0xxx` 诊断码 + `explain` + `--message-format=json`、`doc`/`doctor`/`new --template`、MCP/Agent 知识包、保守标记-清除 GC + 大小类空闲链表（ARM64/x86-64 Linux/Windows）与运行时长稳。
 - **阶段二（Windows 原生编译器宿主）**：`hydrogen.exe` 在 Windows 11 x64 原生运行（`src/host.hpp` 宿主抽象、默认目标 `x86_64-windows`、`run`/`test` 直接执行 PE、UTF-8 manifest、Windows FFI 头搜索）；62 项 Windows 宿主测试 + 11/11 夹具。
-- **版本与 npm**：版本号统一为 `1.2.0`；npm 包 `@xiaxia212/hydrogen@1.2.0` 改为同时含 `prebuilds/linux-arm64/hydrogen` 与 `prebuilds/win32-x64/hydrogen.exe`（本仓库本地打包/安装验证；发布另记）。
+- **版本与 npm**：版本号统一为 `1.2.0`；npm 包 `@xiaxia212/hydrogen@1.2.0` 已发布（latest=1.2.0，2026-12-26），同时含 `prebuilds/linux-arm64/hydrogen` 与 `prebuilds/win32-x64/hydrogen.exe`；Linux/Windows 从 registry 安装验证通过。GitHub tag/Release 待补。
 - 语言保持 1.x 兼容；破坏性语言调整仍留待 2.0（见 [1.0_PLAN.md](1.0_PLAN.md) §7 与 2.0 讨论）。
 
 ## 1.1.0 — 已发布（2026-12-20；源文件扩展名 `.hy` → `.hydro`，breaking）

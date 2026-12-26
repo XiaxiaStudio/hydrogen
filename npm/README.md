@@ -62,7 +62,7 @@ fn main() {
 ## 链接
 
 - 仓库：[XiaxiaStudio/hydrogen](https://github.com/XiaxiaStudio/hydrogen)
-- 发布：[Releases](https://github.com/XiaxiaStudio/hydrogen/releases)（1.1.0 发布说明：`docs/RELEASE_NOTES_1.1.0.md`；1.2.0 待发布）
+- 发布：[npm @xiaxia212/hydrogen](https://www.npmjs.com/package/@xiaxia212/hydrogen) · [Releases](https://github.com/XiaxiaStudio/hydrogen/releases)（1.1.0 发布说明：`docs/RELEASE_NOTES_1.1.0.md`；1.2.0 已于 2026-12-26 发布到 npm，GitHub Release 待补）
 - 文档：[README](https://github.com/XiaxiaStudio/hydrogen/blob/main/README.md)、[SPEC](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/SPEC.md)、[Windows 宿主](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/WINDOWS_HOST.md)
 
 ## 许可

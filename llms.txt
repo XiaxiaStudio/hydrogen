@@ -20,6 +20,7 @@ This file follows the llmstxt.org convention and indexes the best entry points f
 - [docs/GAME_DEV.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/GAME_DEV.md): Pure-H graphics/game development, headless rendering, audio, and X11/Windows backends.
 - [docs/WINDOWS_HOST.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/WINDOWS_HOST.md): Native Windows compiler host (`hydrogen.exe`, 1.2 phase two) — build (MinGW-w64 cross/native), default target `x86_64-windows`, native `run`/`test`, UTF-8 manifest, FFI/stdio/MCP/LSP behavior, verification and limits.
 - [docs/CHANGELOG.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/CHANGELOG.md): Release history and capability changes.
+- [docs/2.0_PLAN.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/2.0_PLAN.md): Draft 2.0 plan — self-hosting, additive language features, runtime/platform/tooling, with a strict 1.x language-compatibility constraint.
 
 ## Learning, evaluation, and examples
 

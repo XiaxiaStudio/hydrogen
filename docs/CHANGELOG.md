@@ -2,7 +2,7 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
-## 1.2.0（未发布，开发中）
+## 1.2.0（2026-12-26 发布：npm 已上线）
 
 > 版本号由 `1.1.0` 提升为 `1.2.0`（原 1.5 阶段一/阶段二合并为 1.2 发布；语言保持 1.x 兼容）。范围与验收见 [1.2_PLAN.md](1.2_PLAN.md)；Windows 宿主构建/限制/验证见 [WINDOWS_HOST.md](WINDOWS_HOST.md)。
 
@@ -29,6 +29,7 @@
 - **1.2.0 版本与二进制**：Linux `build/hydrogen`（4,351,488 字节，md5 `4d4923bf011ab8403af2cafd92e4952b`，构建 18:32）`version` = `Hydrogen (H) 1.2.0`；Windows `build/win/hydrogen.exe`（8,125,917 字节，md5 `4fd135bdac70cdf29ec675152dd72539`，MinGW-w64 交叉构建零警告）Windows 11 真机 `version` = `Hydrogen (H) 1.2.0`，`doctor` 显示 `host: windows-x86_64`/默认目标 `x86_64-windows`。
 - **npm pack**：`npm pack`（`prepack` 校验通过）生成 `xiaxia212-hydrogen-1.2.0.tgz`（6 文件，4,691,653 字节，unpacked 12.5 MB，shasum `043b9e5cdb058af8356afa92b41ec9440e7c05d2`），含 `prebuilds/linux-arm64/hydrogen`（md5 `4d4923bf…`）与 `prebuilds/win32-x64/hydrogen.exe`（md5 `4fd135bd…`）。
 - **npm Linux 安装**：`npm install -g --prefix /tmp/npmtest xiaxia212-hydrogen-1.2.0.tgz` 后 `hydrogen version` = 1.2.0；`run`（含空格/中文参数）、退出码 7 透传、`build`/`check` 通过；替换旧版 `prebuilds/linux-arm64` 由新脚本校验后覆盖。
+- **npm 发布（2026-12-26）**：`@xiaxia212/hydrogen@1.2.0` 已发布到 registry.npmjs.org（`latest=1.2.0`，dist.shasum `043b9e5cdb058af8356afa92b41ec9440e7c05d2`，`os:["linux","win32"]`/`cpu:["arm64","x64"]`）；从 registry 安装验证：Linux `npm install -g @xiaxia212/hydrogen` → `hydrogen version`=1.2.0、`hydrogen run hello.hydro` 通过；Windows 11 `npm install -g @xiaxia212/hydrogen@1.2.0` → `hydrogen version`=1.2.0。GitHub tag `v1.2.0`/Release 与 `RELEASE_NOTES_1.2.0.md` 待补。
 - **npm Windows 真机安装**：`npm install -g F:\H\hydrogen-remote\xiaxia212-hydrogen-1.2.0.tgz` 成功生成 `%APPDATA%\npm\hydrogen.cmd`；18/18 项脚本通过（shim 与直接 exe 的 version/doctor/run 参数与 Unicode 源路径/退出码 7/test 成功与失败退出 1/build `hello.exe` 并运行/shim build+test）；对 npm 安装的 `prebuilds/win32-x64/hydrogen.exe` 运行 `tests/windows/host_tests.py` = **62 passed / 0 failed**。
 - **打包自检**：新增 `tests/npm/check_npm_package.py`（校验版本/双平台 tarball 内容/ELF+PE 版本字符串/离线安装/启动器 version/run/退出码 7/build/check）→ **21/21 passed**。
 - **Linux 回归**：`python3 tests/release_check.py --skip-build` → **gate PASS（18/18 steps passed）**；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、`tour --self-test` 10/10。

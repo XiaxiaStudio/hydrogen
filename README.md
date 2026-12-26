@@ -6,11 +6,11 @@
 
 > **自 0.5.0-dev 起已彻底移除原 C++ 后端**（`src/codegen.*`、`runtime/h_runtime.hpp`、构建期嵌入运行时流程）：H 程序不再生成 C++，构建与运行不再需要 `g++`/汇编器/链接器/libc/libm（FFI 程序按需动态链接 C/C++ 库）。编译器自身仍以 C++20 实现，因此构建编译器需要 C++20 编译器。
 
-> 版本：**1.2.0**（开发中，未发布；1.1.0 于 2026-12-20 发布；1.0.0 同日正式发布；0.x 预发布历史见 [CHANGELOG.md](docs/CHANGELOG.md)）
+> 版本：**1.2.0**（2026-12-26 发布到 npm；1.1.0 于 2026-12-20 发布；1.0.0 同日正式发布；0.x 预发布历史见 [CHANGELOG.md](docs/CHANGELOG.md)）
 > **1.1.0 破坏性变更**：源文件扩展名由 `.hy` 改为 **`.hydro`**（不再接受 `.hy`）；`import` 自动补全、平台门控后缀（`.linux.hydro`/`.windows.hydro`）、默认入口 `src/main.hydro` 与全部工具/测试/文档同步更新。这样避免与 GitHub Linguist 已注册的 Hy 语言（`.hy`）冲突。详见 [RELEASE_NOTES_1.1.0.md](docs/RELEASE_NOTES_1.1.0.md)。
 > 版本策略：1.0.0 起为正式版本（按语义化版本发布；0.1.0–0.5.0-dev 为 0.x 预发布阶段）。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
-> **1.2 阶段一（开发中，未发布）**：分级教程 `docs/learn/`、交互课程 `hydrogen tour`、诊断码 `H0xxx` + `hydrogen explain` + `--message-format=json`、`hydrogen doc`/`doctor`、`new --template cli|lib`、Agent 知识包（`AGENTS.md`、`docs/llm/`）与评测集 `tests/agent_eval/`，以及原生运行时内存回收（保守标记-清除 GC，见 `docs/GC_DESIGN.md` 与 SPEC §11/§12）。
-> **1.2 阶段二（开发中，未发布）**：**Windows 原生编译器宿主 `hydrogen.exe`** —— 编译器本体在 Windows 11 x64 原生运行（默认目标 `x86_64-windows`，`run`/`test` 直接执行 PE，`build`/`check`/`fmt`/`doc`/`explain`/`tour`/MCP/LSP 可用），见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)。
+> **1.2 阶段一（1.2.0，2026-12-26 发布）**：分级教程 `docs/learn/`、交互课程 `hydrogen tour`、诊断码 `H0xxx` + `hydrogen explain` + `--message-format=json`、`hydrogen doc`/`doctor`、`new --template cli|lib`、Agent 知识包（`AGENTS.md`、`docs/llm/`）与评测集 `tests/agent_eval/`，以及原生运行时内存回收（保守标记-清除 GC，见 `docs/GC_DESIGN.md` 与 SPEC §11/§12）。
+> **1.2 阶段二（1.2.0，2026-12-26 发布）**：**Windows 原生编译器宿主 `hydrogen.exe`** —— 编译器本体在 Windows 11 x64 原生运行（默认目标 `x86_64-windows`，`run`/`test` 直接执行 PE，`build`/`check`/`fmt`/`doc`/`explain`/`tour`/MCP/LSP 可用），见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
 > npm 包：`@xiaxia212/hydrogen`（`npm install -g @xiaxia212/hydrogen`；Linux ARM64 + Windows x64 预编译，见 §1 与 `npm/`；<https://www.npmjs.com/package/@xiaxia212/hydrogen>）
 > 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；原生后端：ARM64 Linux + x86-64 Linux + x86-64 Windows）
@@ -139,7 +139,7 @@ hydrogen version
 
 `1.0.0`–`1.2.0` 相对 `0.4.0` 的主要变化：
 
-- **1.2.0（开发中，未发布）**：1.2 阶段一（分级教程、`tour`、诊断码与 `explain`/`--message-format=json`、`doc`/`doctor`、`new --template`、Agent 知识包与 MCP、运行时保守标记-清除 GC 与长运行安全）与阶段二（**Windows 原生编译器宿主 `hydrogen.exe`**：默认目标 `x86_64-windows`、`run`/`test` 原生执行 PE、Unicode manifest、Windows FFI；npm 双平台预编译 Linux ARM64 + Windows x64）。保持 1.x 语言兼容。
+- **1.2.0（2026-12-26，npm 已发布）**：1.2 阶段一（分级教程、`tour`、诊断码与 `explain`/`--message-format=json`、`doc`/`doctor`、`new --template`、Agent 知识包与 MCP、运行时保守标记-清除 GC 与长运行安全）与阶段二（**Windows 原生编译器宿主 `hydrogen.exe`**：默认目标 `x86_64-windows`、`run`/`test` 原生执行 PE、Unicode manifest、Windows FFI；npm 双平台预编译 Linux ARM64 + Windows x64）。保持 1.x 语言兼容。
 - **1.1.0：源文件扩展名 `.hy` → `.hydro`（breaking）**：`.hydro` 成为唯一源文件扩展名；`import "x"` 自动补全为 `x.hydro`；平台门控模块后缀改为 `.linux.hydro`/`.windows.hydro`；默认入口 `src/main.hydro`，`hydrogen new`/`init` 模板同步；`fmt`/`test`/LSP/测试脚本/golden/文档全部跟随；1.0.0 的 `.hy` 源文件需改扩展名并更新显式 import。
 - **单一原生后端**：彻底移除 C++ 后端与生成 C++ 运行时；原生后端成为默认且唯一后端；`--backend=cpp|auto`、`--emit-cpp` 明确拒绝；`hydrogen test` 默认走原生 test 模式
 - **x86-64 Linux 原生后端阶段三 e（全语言面完成：语言/运行时/FFI/迭代器/关联类型/同步原语/系统编程切片/数组模式/Set/调用约定）**：阶段二/三 a/三 b 已补齐聚合/枚举/Option/Result/`?`/match/guard/or-pattern、数组/字符串迭代与完整 String 方法、Array 非闭包方法、`args()`/动态格式/`eprintln`/Float 与聚合格式化/位精确 Float 数学/`const` 惰性初始化；**阶段三 c 新增**闭包/lambda（按值捕获、嵌套/返回、捕获聚合深克隆）、函数值与函数类型（变量/参数/返回/结构体字段/数组/Option/Result/`const`）、Array `map`/`filter`/`reduce`/`any`/`all`/`find`、Option `map`/`and_then` 与 Result `map`/`map_err`（R10 隐藏环境参数 + RAX 间接调用 ABI，见 docs/X64_BACKEND.md §12）。**阶段三 d 新增**泛型函数单态化（泛型调用泛型/递归/嵌套泛型/闭包内泛型）、泛型 struct/enum 方法与关联函数、impl 实例/静态方法、trait 静态分派与默认方法（`Self`、泛型 impl、多 trait、默认方法互调/捕获 self）、方法级类型参数与 trait 约束（见 docs/X64_BACKEND.md §13）。**阶段三 e 新增** `Map<K,V>`（`Map {}` 字面量、`m[k]` 读/赋值/复合赋值、len/is_empty/insert/get/contains_key/remove/clear/keys/values、格式化、顺序无关相等、深克隆/值语义、泛型与聚合键、闭包/函数值、`const`、Map 内数组增长写回；见 docs/X64_BACKEND.md §14）；**IO/时间/进程/环境 + JSON**（`read_file`/`write_file`/`env`/`read_line`/`now_ms`/`monotonic_ms`/`sleep_ms`/`exec`/`clock` + `Json` 解析/序列化/最短浮点/访问器/相等/格式化，见 §15）。**线程/Channel/TLS/test 模式**（clone/futex/FS-base TLS、JoinHandle panic 传播、无界/有界 Channel 阻塞/try/关闭、`hydrogen test --target=x86_64-linux`，见 §17）；**TCP/DNS/IPv6**（`tcp_connect`/`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`，/etc/hosts + resolv.conf DNS A/AAAA + CNAME/TC→TCP/重试、IPv6 客户端连接，见 §18）。**FFI/`extern "C"` 与动态 ELF64**（SysV ABI 含 >6 整数/>8 浮点栈参数、`--include`/`--ffi-abi`/`--link`/DSO 校验、PT_INTERP/PT_DYNAMIC/PLT/GOT/DT_NEEDED/DT_RUNPATH、FS 桥接 glibc TCB；见 §19）；**`Box<T>`/递归类型、`dyn Trait` 特征对象、Int 范围模式与结构体模式**（值语义/深克隆/相等/格式化、vtable 动态分派、对象安全；见 §20）。`tests/x64/run_x64_tests.py` **307 passed, 0 failed**（234 正向/panic 夹具 + 7 `ffi/` 动态夹具 + 12 FFI 元数据/负例检查 + 21 CLI/ELF + 33 Windows 构建/拒绝检查）；跨目标审计 **200 用例：199/200 金标一致 / 1 明确 `x64 backend:` 不支持（aapcs64 ABI 夹具）/ 0 崩溃**。x64 语言面已无剩余 `x64 backend:` 不支持项（数组模式、`Set<T>`、系统钩子见 §24；调用约定/`#[link_name]` 见 SPEC §4.9；`Array.sort` 与 ARM64 一致无用户比较器）；真实 x86-64 主机（WSL2 真实内核见第 6 节）验证，裸机未实测
@@ -681,7 +681,7 @@ python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/
 cd npm && npm pack        # 生成 xiaxia212-hydrogen-1.2.0.tgz；prepack 校验版本与双平台 prebuild
 cd .. && python3 tests/npm/check_npm_package.py   # 打包/内容/离线安装自检（21 项；--no-install 仅打包校验）
 # Linux 离线安装：npm install -g --prefix /tmp/npmtest xiaxia212-hydrogen-1.2.0.tgz && /tmp/npmtest/bin/hydrogen version
-# Windows 安装：npm install -g xiaxia212-hydrogen-1.2.0.tgz → hydrogen version/run/build/test（1.2.0 已验证；npm 发布待进行）
+# Windows 安装：npm install -g @xiaxia212/hydrogen（registry 1.2.0 已上线；或本地 tgz）→ hydrogen version/run/build/test
 make test-pe64                      # Windows PE64 映像写入器自测（1082 C++/3802 Python 检查、10 夹具；含 CheckSum/版本资源/清单）
 make fuzz           # 确定性 fuzz 冒烟（随机字节/token/示例变异 + 原生构建）
 make examples       # 运行示例（跳过需要手工交互的 HTTP 服务/客户端）
@@ -801,6 +801,7 @@ hydrogen/
 - [路线图](docs/ROADMAP.md)
 - [版本记录](docs/CHANGELOG.md)
 - [1.1.0 发布说明（源文件扩展名 .hydro）](docs/RELEASE_NOTES_1.1.0.md)
+- [2.0 规划（草案）](docs/2.0_PLAN.md)
 - [1.0.0 发布说明](docs/RELEASE_NOTES_1.0.0.md)
 - [基准结果](benchmarks/RESULTS.md)
 - [稳定性说明与验证结果](docs/STABILITY.md)

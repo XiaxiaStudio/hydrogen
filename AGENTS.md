@@ -1,6 +1,6 @@
 # AGENTS.md — Hydrogen (H) 仓库工作指南
 
-> 面向在本仓库工作的编码 Agent。简体中文。内容基于 2026-12-26 的 1.2 阶段一 + 阶段二（Windows 原生编译器宿主 `hydrogen.exe`）集成版实测（当前版本 `Hydrogen (H) 1.2.0`；npm 包同时含 linux-arm64 与 win32-x64 预编译）；命令/示例均在 `/tmp` 用 `/tmp/lead-tree/build/hydrogen` 验证，验证记录见 §10。先读本文件与 [docs/llm/cheatsheet.md](docs/llm/cheatsheet.md)；遇到报错查 [docs/llm/errors.md](docs/llm/errors.md)。
+> 面向在本仓库工作的编码 Agent。简体中文。内容基于 2026-12-26 的 1.2 阶段一 + 阶段二（Windows 原生编译器宿主 `hydrogen.exe`）集成版实测（当前版本 `Hydrogen (H) 1.2.0`；npm 包 `@xiaxia212/hydrogen@1.2.0` 已发布，含 linux-arm64 与 win32-x64 预编译）；命令/示例均在 `/tmp` 用 `/tmp/lead-tree/build/hydrogen` 验证，验证记录见 §10。先读本文件与 [docs/llm/cheatsheet.md](docs/llm/cheatsheet.md)；遇到报错查 [docs/llm/errors.md](docs/llm/errors.md)。
 
 ## 1. H 是什么
 
@@ -144,6 +144,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 9. [docs/llm/errors.md](docs/llm/errors.md)（真实错误消息 + 修法 + 对照例）
 10. [docs/AGENT_EVAL.md](docs/AGENT_EVAL.md)（25 题评测集与运行协议、已知文档坑）
 11. [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)（Windows 原生编译器宿主 `hydrogen.exe`：构建、默认目标、Unicode manifest、FFI、验证与限制）
+12. [docs/2.0_PLAN.md](docs/2.0_PLAN.md)（2.0 规划草案：自举、增量语言能力、运行时/平台工具链；语言 1.x 兼容硬约束）
 11. [examples/](examples/) 与 [examples/learn/](examples/learn/)（可运行真实代码）；[tests/run/](tests/run/) 每个特性一个金标用例。
 
 维护/更新本知识包见 [docs/llm/README.md](docs/llm/README.md)；仓库根 [llms.txt](llms.txt) 是 llmstxt.org 约定的索引。`docs/GC_DESIGN.md`、`docs/GC_DESIGN_X64.md`、`docs/learn/` 均已存在。
@@ -219,4 +220,5 @@ $H fmt --check path/to/file.hydro            # 6) 提交前格式检查
 - **Linux npm 安装**：`npm install -g --prefix /tmp/npmtest <tgz>` 后 `hydrogen version`=1.2.0、`run`（中文/空格参数）、退出码 7、`build`/`check` 通过。
 - **Windows 11 真机 npm 安装**：`npm install -g <tgz>` 成功生成 `%APPDATA%\npm\hydrogen.cmd`；18/18 npm 脚本通过（version 1.2.0、doctor、run/Unicode 路径、退出码 7、test 成功与失败退出 1、build `hello.exe` 并运行、shim build/test）；npm 安装的 `win32-x64/hydrogen.exe` 跑 `tests/windows/host_tests.py` **62/62**。
 - **回归**：`python3 tests/release_check.py --skip-build` → **gate PASS 18/18**；`run_tests` 618/618、`tooling` 46/46、`learn` 13/13、`agent_eval` 25/25、`tour --self-test` 10/10；`tests/npm/check_npm_package.py` **21/21**（打包/双平台内容/版本/离线安装/启动器运行）。
-- **未完成**：npm 尚未发布（本机 `npm whoami` = `ENEEDAUTH`，registry latest 仍 `1.1.0`）；Windows 安装器未做。
+- **npm 发布（2026-12-26）**：`@xiaxia212/hydrogen@1.2.0` 已发布到 registry.npmjs.org（latest=1.2.0，shasum `043b9e5c…`）；从 registry 安装验证：Linux `npm install -g @xiaxia212/hydrogen`（`hydrogen version`=1.2.0、`run` hello 通过）、Windows 11 `npm install -g @xiaxia212/hydrogen@1.2.0` 后 `hydrogen version`=1.2.0。
+- **未完成**：GitHub tag `v1.2.0`/Release 与正式 `RELEASE_NOTES_1.2.0.md` 待补；Windows 安装器未做；npm 单包 os/cpu 组合限制待后续拆平台子包。

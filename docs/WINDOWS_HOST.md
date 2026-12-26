@@ -1,6 +1,6 @@
 # Windows 原生编译器宿主（hydrogen.exe）
 
-> 状态：**1.2.0 阶段二实现并在真实 Windows 11 x64 上验证**（2026-12-26）；npm 包 `@xiaxia212/hydrogen@1.2.0` 已改为单包双平台预编译（Linux ARM64 + Windows x64，本地打包/Windows 真机安装验证通过，npm 发布待执行）。
+> 状态：**1.2.0 阶段二实现并在真实 Windows 11 x64 上验证**（2026-12-26）；npm 包 `@xiaxia212/hydrogen@1.2.0` 已发布（`latest=1.2.0`），单包双平台预编译（Linux ARM64 + Windows x64），本地打包 + Windows 真机安装 + registry 安装均验证通过。
 > `hydrogen.exe` 是编译器的 Windows 原生 PE64 构建：它本身在 Windows 上原生运行
 > （不需要 WSL / MSYS 运行时 / Python / Linux），编译产物仍是自包含的
 > `x86_64-windows` PE32+ 或交叉编译的 Linux ELF。运行时后端 W0–W5 见
@@ -198,6 +198,10 @@ make -f Makefile.win -j4 \
   Windows 11 真机 `npm install -g <tgz>` 生成 `hydrogen.cmd`，18/18 npm 脚本通过（shim 与 exe 的
   version/doctor/run/Unicode 路径/退出码/test 成功失败/build+运行/shim build+test），并用 npm 安装的
   `win32-x64/hydrogen.exe` 跑 `tests/windows/host_tests.py` **62/62** 通过。
+- **npm registry 发布（2026-12-26）**：`@xiaxia212/hydrogen@1.2.0` 已上线（`latest=1.2.0`，dist.shasum
+  `043b9e5cdb058af8356afa92b41ec9440e7c05d2`，`os:["linux","win32"]`/`cpu:["arm64","x64"]`）；从 registry
+  安装验证：Linux `npm install -g @xiaxia212/hydrogen` → `hydrogen version`=1.2.0、`hydrogen run hello.hydro`
+  通过；Windows 11 `npm install -g @xiaxia212/hydrogen@1.2.0` → `hydrogen version`=1.2.0。GitHub tag/Release 待补。
 - **Linux 回归**：`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、tour
   10/10；其余见 `AGENTS.md` §10 与 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -217,7 +221,7 @@ make -f Makefile.win -j4 \
 - **Linux 目标 FFI 交叉构建**：Windows 宿主上不支持（缺 Linux 头文件/DSO）；非 FFI 交叉构建可用。
 - **测试/门禁**：Windows 宿主测试是独立脚本（需要真实 Windows + Python 3 + SSH）；未并入
   `tests/release_check.py` 的默认 Linux 门禁（该类门禁需要 `/tmp/x64tools` 等外部工具）。
-- **npm 分发**：1.2.0 本地 tarball 的 Linux/Windows 安装与运行已实测；**尚未发布到 registry**（npm latest 仍为 `1.1.0`，发布需 npm 登录/token 与版本发布决定）。单包 `os/cpu` 无法精确表达平台组合，Linux x64 / Windows ARM64 会安装成功但启动器退出 127；后续可拆 optionalDependencies 子包。Windows 安装器未提供。
+- **npm 分发**：`@xiaxia212/hydrogen@1.2.0` 已于 2026-12-26 发布到 registry.npmjs.org（`latest=1.2.0`，dist.shasum `043b9e5c…`），本地 tarball 与 registry 安装均已验证。单包 `os/cpu` 无法精确表达平台组合，Linux x64 / Windows ARM64 会安装成功但启动器退出 127；后续可拆 optionalDependencies 子包。GitHub tag/Release 与 Windows 安装器尚未提供。
 - **性能**：未针对 Windows 宿主做性能调优/基准；`hydrogen.exe` 静态体积约 8.1 MB（Linux 版约 4.4 MB）。
 
 ## 7. 相关文件
