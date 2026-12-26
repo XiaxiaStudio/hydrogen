@@ -1,0 +1,27 @@
+fn add(a: Int, b: Int) -> Int {
+    return a + b
+}
+
+fn fib(n: Int) -> Int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() -> Int {
+    var s = 0
+    var i = 1
+    while i <= 5 {
+        if i % 2 == 0 {
+            s = s + i * 3
+        } else {
+            s = s + i
+        }
+        i = i + 1
+    }
+    let f = fib(10)
+    let x = add(s, f) - 5
+    let y = x % 7
+    return x * 100 + y
+}

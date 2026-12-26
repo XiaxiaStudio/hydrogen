@@ -1,8 +1,14 @@
 # Hydrogen 路线图
 
-状态更新：2026-12-26（**1.2.0 已发布到 npm（latest=1.2.0）**；后续大版本规划见 [2.0_PLAN.md](2.0_PLAN.md)（草案；M0 已启动：SPEC_2.0_DELTA/SELF_HOST/DEPRECATIONS 与差分骨架）：1.2 阶段一工具链/GC + 阶段二 Windows 原生编译器宿主、npm Linux ARM64 + Windows x64 双平台预编译；**1.1.0** 于 2026-12-20 发布；**1.0.0** 2026-12-20 正式发布）。
+状态更新：2026-12-26（**1.2.0 已发布到 npm（latest=1.2.0）**；后续大版本规划见 [2.0_PLAN.md](2.0_PLAN.md)：M0 规划/差分骨架 + **2.0 MVP-0 自举最小闭环**已交付——`selfhost/hsc.hydro` 低层子集编译器在 aarch64-linux 完成 stage0→stage1→stage2→stage3 自举（stage2==stage3，`run_hsc_checks.py` 39/39）；完整 H 编译器与 M2 gate 仍未达成。1.2 阶段一工具链/GC + 阶段二 Windows 原生编译器宿主、npm Linux ARM64 + Windows x64 双平台预编译；**1.1.0** 于 2026-12-20 发布；**1.0.0** 2026-12-20 正式发布）。
 
 **1.0 范围与跨平台设计（2026-12-19 扩展）**：[1.0_PLAN.md](1.0_PLAN.md)（能力对齐其他语言、系统编程语言能力、应用/游戏 profile、里程碑与退出标准）与 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)（目标矩阵、Windows x86-64 PE64、**SSH→Windows 真机验证**、Linux x86-64 真机与图形/音频后端）。**H 只是编程语言：OS/内核/UEFI/引导/驱动/用户态项目不纳入 H 计划**（用户确认）。
+
+## 2.0 规划与 MVP-0（草案，2026-12-26；软件版本仍 1.2.0）
+
+- 见 [2.0_PLAN.md](2.0_PLAN.md)（M0 决策/SPEC 增量草案/弃用清单/差分骨架/里程碑）与 [SELF_HOST.md](SELF_HOST.md) §9。
+- **2.0 MVP-0（自举最小闭环）**：`selfhost/hsc.hydro`（H 编写的低层 H 子集编译器，无 AST 直接生成 aarch64-linux 静态 ELF）由 C++ `hydrogen` 构建为 stage1，stage1 编译自身得 stage2，stage2 编译自身得 stage3；stage2/stage3 字节一致（41536 字节，md5 `8bd5a9740553e82de9ad786f715a55c2`），4 个低层夹具与参考运行结果一致；`python3 tests/selfhost/run_hsc_checks.py` **39/39**。
+- **边界**：仅低层子集与 aarch64-linux，无 String/数组/结构体/泛型/trait/闭包/运行时 GC/诊断/x86-64/Windows；不是完整 2.0，不替代 M1 前端差分与 M2 自举 gate；语言 1.x 兼容不变。
 
 ## 1.2.0 — 已发布到 npm（2026-12-26；1.2 阶段一 + 阶段二）
 

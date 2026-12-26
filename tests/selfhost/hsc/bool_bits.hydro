@@ -1,0 +1,23 @@
+fn mix(a: Int, b: Int) -> Int {
+    var r = 0
+    if a > b && a - b < 10 {
+        r = r + 1
+    }
+    if a == 0 || b == 0 {
+        r = r + 2
+    }
+    if !(a < 0) {
+        r = r + 4
+    }
+    if (a & 6) == 6 {
+        r = r + 8
+    }
+    if (1 << 5) == 32 && (100 >> 2) == 25 {
+        r = r + 16
+    }
+    return r
+}
+
+fn main() -> Int {
+    return mix(7, 3) + mix(0, 5) - mix(7, 3)
+}

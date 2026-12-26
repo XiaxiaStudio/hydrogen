@@ -1,0 +1,1515 @@
+// Hydrogen 2.0 MVP: self-hosting low-level H subset compiler (hsc).
+//
+// The compiler is written in the low-level H subset it compiles itself. It
+// reads one source file from stdin and writes an aarch64-linux static ELF
+// executable to stdout.  Runtime services are direct Linux syscalls; only
+// read/write/mmap are used.
+//
+// Stage0 (the C++ hydrogen) builds this file with:
+//   hydrogen build selfhost/hsc.hydro --include selfhost/sys.h -o hsc
+// The resulting stage1 reads this very file and emits stage2; stage2 emits
+// stage3.  stage2 and stage3 are expected to be byte identical.
+
+extern "C" fn read(fd: Int, buf: Int, n: Int) -> Int;
+extern "C" fn write(fd: Int, buf: Int, n: Int) -> Int;
+extern "C" fn mmap(addr: Int, len: Int, prot: Int, flags: Int, fd: Int, off: Int) -> Int;
+
+// ---- arena layout (all offsets from the arena base c) ----
+const OFF_SRC = 0
+const OFF_OUT = 0x80000
+const OFF_FUNC = 0x480000
+const OFF_CONST = 0x490000
+const OFF_LOCAL = 0x4A0000
+const OFF_RET = 0x4B0000
+const OFF_CALL = 0x4B4000
+const ST = 0x7E000
+const SRC_CAP = 0x7E000
+const ARENA_SIZE = 0x800000
+
+// ---- state block offsets (relative to ST) ----
+const S_SRCLEN = 0
+const S_LEXPOS = 8
+const S_T = 16
+const S_N = 48
+const S_OUTPOS = 80
+const S_FUNCS = 88
+const S_CONSTS = 96
+const S_LOCALS = 104
+const S_RETS = 112
+const S_CALLS = 120
+const S_MAIN = 128
+const S_ERR = 136
+
+// ---- token kinds ----
+const TK_EOF = 0
+const TK_IDENT = 1
+const TK_NUM = 2
+const TK_TRUE = 3
+const TK_FALSE = 4
+const TK_FN = 5
+const TK_LET = 6
+const TK_VAR = 7
+const TK_IF = 8
+const TK_ELSE = 9
+const TK_WHILE = 10
+const TK_RETURN = 11
+const TK_UNSAFE = 12
+const TK_EXTERN = 13
+const TK_AS = 14
+const TK_MUT = 15
+const TK_CONST = 16
+const TK_STRING = 17
+const TK_NL = 18
+const TK_LPAREN = 20
+const TK_RPAREN = 21
+const TK_LBRACE = 22
+const TK_RBRACE = 23
+const TK_COMMA = 24
+const TK_COLON = 25
+const TK_SEMI = 26
+const TK_ARROW = 27
+const TK_ASSIGN = 30
+const TK_PLUS = 31
+const TK_MINUS = 32
+const TK_STAR = 33
+const TK_SLASH = 34
+const TK_PERCENT = 35
+const TK_EQ = 36
+const TK_NE = 37
+const TK_LT = 38
+const TK_LE = 39
+const TK_GT = 40
+const TK_GE = 41
+const TK_AMP = 42
+const TK_PIPE = 43
+const TK_CARET = 44
+const TK_SHL = 45
+const TK_SHR = 46
+const TK_ANDAND = 47
+const TK_OROR = 48
+const TK_BANG = 49
+
+// ---- 64-bit memory helpers ----
+fn rd(a: Int) -> Int {
+    unsafe {
+        let p = a as *mut Int
+        return *p
+    }
+}
+
+fn wr(a: Int, v: Int) {
+    unsafe {
+        let p = a as *mut Int
+        *p = v
+    }
+}
+
+fn ld(c: Int, o: Int) -> Int {
+    return rd(c + o)
+}
+
+fn st(c: Int, o: Int, v: Int) {
+    wr(c + o, v)
+}
+
+fn lds(c: Int, o: Int) -> Int {
+    return rd(c + ST + o)
+}
+
+fn sts(c: Int, o: Int, v: Int) {
+    wr(c + ST + o, v)
+}
+
+fn src_b(c: Int, off: Int) -> Int {
+    let wa = c + OFF_SRC + (off / 8) * 8
+    let sh = (off % 8) * 8
+    let w = rd(wa)
+    return (w >> sh) & 255
+}
+
+fn out_b(c: Int, off: Int, v: Int) {
+    let wa = c + OFF_OUT + (off / 8) * 8
+    let sh = (off % 8) * 8
+    let w = rd(wa)
+    let mask = 255 << sh
+    let nw = (w & (0 - mask - 1)) | ( (v & 255) << sh)
+    wr(wa, nw)
+}
+
+fn outpos(c: Int) -> Int {
+    return lds(c, S_OUTPOS)
+}
+
+fn out_w32(c: Int, off: Int, v: Int) {
+    var i = 0
+    while i < 4 {
+        out_b(c, off + i, (v >>(i * 8)) & 255)
+        i = i + 1
+    }
+}
+
+fn out_w64(c: Int, off: Int, v: Int) {
+    var i = 0
+    while i < 8 {
+        out_b(c, off + i, (v >>(i * 8)) & 255)
+        i = i + 1
+    }
+}
+
+fn emit_ins(c: Int, w: Int) {
+    let p = lds(c, S_OUTPOS)
+    out_w32(c, p, w)
+    sts(c, S_OUTPOS, p + 4)
+}
+
+// ---- source names / symbol tables ----
+fn src_eq(c: Int, a: Int, al: Int, b: Int, bl: Int) -> Bool {
+    if al != bl {
+        return false
+    }
+    var i = 0
+    while i < al {
+        if src_b(c, a + i) != src_b(c, b + i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn func_add(c: Int, s: Int, l: Int, k: Int) -> Int {
+    let i = lds(c, S_FUNCS)
+    let base = c + OFF_FUNC + i * 32
+    wr(base, s)
+    wr(base + 8, l)
+    wr(base + 16, k)
+    wr(base + 24, 0)
+    sts(c, S_FUNCS, i + 1)
+    return i
+}
+
+fn func_count(c: Int) -> Int {
+    return lds(c, S_FUNCS)
+}
+
+fn func_find(c: Int, s: Int, l: Int) -> Int {
+    let n = func_count(c)
+    var i = 0
+    while i < n {
+        let q = c + OFF_FUNC + i * 32
+        if src_eq(c, s, l, rd(q), rd(q + 8)) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn func_kind(c: Int, id: Int) -> Int {
+    return rd(c + OFF_FUNC + id * 32 + 16)
+}
+
+fn func_code(c: Int, id: Int) -> Int {
+    return rd(c + OFF_FUNC + id * 32 + 24)
+}
+
+fn const_add(c: Int, s: Int, l: Int, v: Int) -> Int {
+    let i = lds(c, S_CONSTS)
+    let base = c + OFF_CONST + i * 24
+    wr(base, s)
+    wr(base + 8, l)
+    wr(base + 16, v)
+    sts(c, S_CONSTS, i + 1)
+    return i
+}
+
+fn const_find(c: Int, s: Int, l: Int) -> Int {
+    let n = lds(c, S_CONSTS)
+    var i = 0
+    while i < n {
+        let q = c + OFF_CONST + i * 24
+        if src_eq(c, s, l, rd(q), rd(q + 8)) {
+            return rd(q + 16)
+        }
+        i = i + 1
+    }
+    sts(c, S_ERR, 1)
+    return 0
+}
+
+fn local_add(c: Int, s: Int, l: Int) -> Int {
+    let i = lds(c, S_LOCALS)
+    let q = c + OFF_LOCAL + i * 16
+    wr(q, s)
+    wr(q + 8, l)
+    sts(c, S_LOCALS, i + 1)
+    return i
+}
+
+fn local_find(c: Int, s: Int, l: Int) -> Int {
+    let n = lds(c, S_LOCALS)
+    var i = 0
+    while i < n {
+        let q = c + OFF_LOCAL + i * 16
+        if src_eq(c, s, l, rd(q), rd(q + 8)) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ret_add(c: Int, off: Int) {
+    let i = lds(c, S_RETS)
+    wr(c + OFF_RET + i * 8, off)
+    sts(c, S_RETS, i + 1)
+}
+
+fn call_add(c: Int, off: Int, id: Int) {
+    let i = lds(c, S_CALLS)
+    let q = c + OFF_CALL + i * 16
+    wr(q, off)
+    wr(q + 8, id)
+    sts(c, S_CALLS, i + 1)
+}
+
+// ---- token access ----
+fn tk(c: Int) -> Int {
+    return lds(c, S_T)
+}
+
+fn tv(c: Int) -> Int {
+    return lds(c, S_T + 8)
+}
+
+fn ts(c: Int) -> Int {
+    return lds(c, S_T + 16)
+}
+
+fn tl(c: Int) -> Int {
+    return lds(c, S_T + 24)
+}
+
+fn nk(c: Int) -> Int {
+    return lds(c, S_N)
+}
+
+// ---- lexer ----
+fn kw_kind(c: Int, s: Int, l: Int) -> Int {
+    if l == 2 {
+        if src_b(c, s) == 102 && src_b(c, s + 1) == 110 {
+            return TK_FN
+        }
+        if src_b(c, s) == 105 && src_b(c, s + 1) == 102 {
+            return TK_IF
+        }
+        if src_b(c, s) == 97 && src_b(c, s + 1) == 115 {
+            return TK_AS
+        }
+    }
+    if l == 3 {
+        if src_b(c, s) == 108 && src_b(c, s + 1) == 101 && src_b(c, s + 2) == 116 {
+            return TK_LET
+        }
+        if src_b(c, s) == 118 && src_b(c, s + 1) == 97 && src_b(c, s + 2) == 114 {
+            return TK_VAR
+        }
+        if src_b(c, s) == 109 && src_b(c, s + 1) == 117 && src_b(c, s + 2) == 116 {
+            return TK_MUT
+        }
+    }
+    if l == 4 {
+        if src_b(c, s) == 101 && src_b(c, s + 1) == 108 && src_b(c, s + 2) == 115 && src_b(c, s + 3) == 101 {
+            return TK_ELSE
+        }
+        if src_b(c, s) == 116 && src_b(c, s + 1) == 114 && src_b(c, s + 2) == 117 && src_b(c, s + 3) == 101 {
+            return TK_TRUE
+        }
+    }
+    if l == 5 {
+        if src_b(c, s) == 119 && src_b(c, s + 1) == 104 && src_b(c, s + 2) == 105 && src_b(c, s + 3) == 108 && src_b(c, s + 4) == 101 {
+            return TK_WHILE
+        }
+        if src_b(c, s) == 99 && src_b(c, s + 1) == 111 && src_b(c, s + 2) == 110 && src_b(c, s + 3) == 115 && src_b(c, s + 4) == 116 {
+            return TK_CONST
+        }
+        if src_b(c, s) == 102 && src_b(c, s + 1) == 97 && src_b(c, s + 2) == 108 && src_b(c, s + 3) == 115 && src_b(c, s + 4) == 101 {
+            return TK_FALSE
+        }
+    }
+    if l == 6 {
+        if src_b(c, s) == 114 && src_b(c, s + 1) == 101 && src_b(c, s + 2) == 116 && src_b(c, s + 3) == 117 && src_b(c, s + 4) == 114 && src_b(c, s + 5) == 110 {
+            return TK_RETURN
+        }
+        if src_b(c, s) == 117 && src_b(c, s + 1) == 110 && src_b(c, s + 2) == 115 && src_b(c, s + 3) == 97 && src_b(c, s + 4) == 102 && src_b(c, s + 5) == 101 {
+            return TK_UNSAFE
+        }
+        if src_b(c, s) == 101 && src_b(c, s + 1) == 120 && src_b(c, s + 2) == 116 && src_b(c, s + 3) == 101 && src_b(c, s + 4) == 114 && src_b(c, s + 5) == 110 {
+            return TK_EXTERN
+        }
+    }
+    return TK_IDENT
+}
+
+fn read_token(c: Int, base: Int) {
+    var pos = lds(c, S_LEXPOS)
+    let slen = lds(c, S_SRCLEN)
+    var go = 1
+    while go == 1 {
+        if pos >= slen {
+            sts(c, base, TK_EOF)
+            sts(c, base + 8, 0)
+            sts(c, base + 16, pos)
+            sts(c, base + 24, 0)
+            sts(c, S_LEXPOS, pos)
+            go = 0
+        } else {
+            let b1 = src_b(c, pos)
+            if b1 == 32 || b1 == 9 || b1 == 13 {
+                pos = pos + 1
+            } else if b1 == 10 {
+                pos = pos + 1
+                sts(c, base, TK_NL)
+                sts(c, base + 8, 0)
+                sts(c, base + 16, pos - 1)
+                sts(c, base + 24, 1)
+                sts(c, S_LEXPOS, pos)
+                go = 0
+            } else if b1 == 47 && pos + 1 < slen && src_b(c, pos + 1) == 47 {
+                pos = pos + 2
+                var inc = 1
+                while inc == 1 {
+                    if pos >= slen {
+                        inc = 0
+                    } else if src_b(c, pos) == 10 {
+                        inc = 0
+                    } else {
+                        pos = pos + 1
+                    }
+                }
+            } else {
+                let start = pos
+                if b1 >= 48 && b1 <= 57 {
+                    var val = 0
+                    if b1 == 48 && pos + 1 < slen && (src_b(c, pos + 1) == 120 || src_b(c, pos + 1) == 88) {
+                        pos = pos + 2
+                        var hgo = 1
+                        while hgo == 1 && pos < slen {
+                            let hb = src_b(c, pos)
+                            if hb >= 48 && hb <= 57 {
+                                val = val * 16 + hb - 48
+                                pos = pos + 1
+                            } else if hb >= 97 && hb <= 102 {
+                                val = val * 16 + hb - 87
+                                pos = pos + 1
+                            } else if hb >= 65 && hb <= 70 {
+                                val = val * 16 + hb - 55
+                                pos = pos + 1
+                            } else {
+                                hgo = 0
+                            }
+                        }
+                    } else {
+                        pos = pos + 1
+                        val = b1 - 48
+                        var dgo = 1
+                        while dgo == 1 && pos < slen {
+                            let db = src_b(c, pos)
+                            if db >= 48 && db <= 57 {
+                                val = val * 10 + db - 48
+                                pos = pos + 1
+                            } else {
+                                dgo = 0
+                            }
+                        }
+                    }
+                    sts(c, base, TK_NUM)
+                    sts(c, base + 8, val)
+                    sts(c, base + 16, start)
+                    sts(c, base + 24, pos - start)
+                    sts(c, S_LEXPOS, pos)
+                    go = 0
+                } else if (b1 >= 65 && b1 <= 90) || (b1 >= 97 && b1 <= 122) || b1 == 95 {
+                    pos = pos + 1
+                    var igo = 1
+                    while igo == 1 && pos < slen {
+                        let ib = src_b(c, pos)
+                        if (ib >= 65 && ib <= 90) || (ib >= 97 && ib <= 122) || (ib >= 48 && ib <= 57) || ib == 95 {
+                            pos = pos + 1
+                        } else {
+                            igo = 0
+                        }
+                    }
+                    let kk = kw_kind(c, start, pos - start)
+                    sts(c, base, kk)
+                    sts(c, base + 8, 0)
+                    sts(c, base + 16, start)
+                    sts(c, base + 24, pos - start)
+                    sts(c, S_LEXPOS, pos)
+                    go = 0
+                } else if b1 == 34 {
+                    pos = pos + 1
+                    var sgo = 1
+                    while sgo == 1 && pos < slen {
+                        let sb = src_b(c, pos)
+                        if sb == 92 {
+                            pos = pos + 2
+                        } else if sb == 34 {
+                            pos = pos + 1
+                            sgo = 0
+                        } else {
+                            pos = pos + 1
+                        }
+                    }
+                    sts(c, base, TK_STRING)
+                    sts(c, base + 8, 0)
+                    sts(c, base + 16, start)
+                    sts(c, base + 24, pos - start)
+                    sts(c, S_LEXPOS, pos)
+                    go = 0
+                } else {
+                    var kind = 0
+                    var advn = 1
+                    if b1 == 40 {
+                        kind = TK_LPAREN
+                    } else if b1 == 41 {
+                        kind = TK_RPAREN
+                    } else if b1 == 123 {
+                        kind = TK_LBRACE
+                    } else if b1 == 125 {
+                        kind = TK_RBRACE
+                    } else if b1 == 44 {
+                        kind = TK_COMMA
+                    } else if b1 == 58 {
+                        kind = TK_COLON
+                    } else if b1 == 59 {
+                        kind = TK_SEMI
+                    } else if b1 == 43 {
+                        kind = TK_PLUS
+                    } else if b1 == 42 {
+                        kind = TK_STAR
+                    } else if b1 == 47 {
+                        kind = TK_SLASH
+                    } else if b1 == 37 {
+                        kind = TK_PERCENT
+                    } else if b1 == 94 {
+                        kind = TK_CARET
+                    } else if b1 == 61 {
+                        if pos + 1 < slen && src_b(c, pos + 1) == 61 {
+                            kind = TK_EQ
+                            advn = 2
+                        } else {
+                            kind = TK_ASSIGN
+                        }
+                    } else if b1 == 60 {
+                        if pos + 1 < slen && src_b(c, pos + 1) == 61 {
+                            kind = TK_LE
+                            advn = 2
+                        } else if pos + 1 < slen && src_b(c, pos + 1) == 60 {
+                            kind = TK_SHL
+                            advn = 2
+                        } else {
+                            kind = TK_LT
+                        }
+                    } else if b1 == 62 {
+                        if pos + 1 < slen && src_b(c, pos + 1) == 61 {
+                            kind = TK_GE
+                            advn = 2
+                        } else if pos + 1 < slen && src_b(c, pos + 1) == 62 {
+                            kind = TK_SHR
+                            advn = 2
+                        } else {
+                            kind = TK_GT
+                        }
+                    } else if b1 == 33 {
+                        if pos + 1 < slen && src_b(c, pos + 1) == 61 {
+                            kind = TK_NE
+                            advn = 2
+                        } else {
+                            kind = TK_BANG
+                        }
+                    } else if b1 == 38 {
+                        if pos + 1 < slen && src_b(c, pos + 1) == 38 {
+                            kind = TK_ANDAND
+                            advn = 2
+                        } else {
+                            kind = TK_AMP
+                        }
+                    } else if b1 == 124 {
+                        if pos + 1 < slen && src_b(c, pos + 1) == 124 {
+                            kind = TK_OROR
+                            advn = 2
+                        } else {
+                            kind = TK_PIPE
+                        }
+                    } else if b1 == 45 {
+                        if pos + 1 < slen && src_b(c, pos + 1) == 62 {
+                            kind = TK_ARROW
+                            advn = 2
+                        } else {
+                            kind = TK_MINUS
+                        }
+                    } else {
+                        sts(c, S_ERR, 1)
+                        kind = TK_EOF
+                    }
+                    pos = pos + advn
+                    sts(c, base, kind)
+                    sts(c, base + 8, 0)
+                    sts(c, base + 16, start)
+                    sts(c, base + 24, pos - start)
+                    sts(c, S_LEXPOS, pos)
+                    go = 0
+                }
+            }
+        }
+    }
+}
+
+fn init_lex(c: Int) {
+    sts(c, S_LEXPOS, 0)
+    read_token(c, S_T)
+    read_token(c, S_N)
+}
+
+fn adv(c: Int) {
+    sts(c, S_T, lds(c, S_N))
+    sts(c, S_T + 8, lds(c, S_N + 8))
+    sts(c, S_T + 16, lds(c, S_N + 16))
+    sts(c, S_T + 24, lds(c, S_N + 24))
+    read_token(c, S_N)
+}
+
+fn skip_nl(c: Int) {
+    while tk(c) == TK_NL {
+        adv(c)
+    }
+}
+
+fn expect_k(c: Int, k: Int) {
+    skip_nl(c)
+    if tk(c) != k {
+        sts(c, S_ERR, 1)
+    }
+    adv(c)
+}
+
+fn skip_type(c: Int) {
+    while tk(c) == TK_STAR {
+        adv(c)
+    }
+    let k0 = tk(c)
+    if k0 == TK_MUT || k0 == TK_CONST {
+        adv(c)
+    }
+    if tk(c) == TK_IDENT {
+        adv(c)
+    }
+}
+
+fn skip_params(c: Int) {
+    expect_k(c, TK_LPAREN)
+    var again = 1
+    while again == 1 {
+        if tk(c) == TK_RPAREN {
+            again = 0
+        } else {
+            if tk(c) == TK_IDENT {
+                adv(c)
+            } else {
+                sts(c, S_ERR, 1)
+                adv(c)
+            }
+            expect_k(c, TK_COLON)
+            skip_type(c)
+            if tk(c) == TK_COMMA {
+                adv(c)
+            } else {
+                again = 0
+            }
+        }
+    }
+    expect_k(c, TK_RPAREN)
+}
+
+fn skip_block(c: Int) {
+    expect_k(c, TK_LBRACE)
+    var depth = 1
+    while depth > 0 && tk(c) != TK_EOF {
+        if tk(c) == TK_LBRACE {
+            depth = depth + 1
+        }
+        if tk(c) == TK_RBRACE {
+            depth = depth - 1
+        }
+        adv(c)
+    }
+}
+
+fn is_read(c: Int, s: Int, l: Int) -> Bool {
+    return l == 4 && src_b(c, s) == 114 && src_b(c, s + 1) == 101 && src_b(c, s + 2) == 97 && src_b(c, s + 3) == 100
+}
+
+fn is_write(c: Int, s: Int, l: Int) -> Bool {
+    return l == 5 && src_b(c, s) == 119 && src_b(c, s + 1) == 114 && src_b(c, s + 2) == 105 && src_b(c, s + 3) == 116 && src_b(c, s + 4) == 101
+}
+
+fn is_mmap(c: Int, s: Int, l: Int) -> Bool {
+    return l == 4 && src_b(c, s) == 109 && src_b(c, s + 1) == 109 && src_b(c, s + 2) == 97 && src_b(c, s + 3) == 112
+}
+
+fn is_main(c: Int, s: Int, l: Int) -> Bool {
+    return l == 4 && src_b(c, s) == 109 && src_b(c, s + 1) == 97 && src_b(c, s + 2) == 105 && src_b(c, s + 3) == 110
+}
+
+fn scan_const(c: Int) {
+    adv(c)
+    let s = ts(c)
+    let l = tl(c)
+    if tk(c) == TK_IDENT {
+        adv(c)
+    } else {
+        sts(c, S_ERR, 1)
+    }
+    if tk(c) == TK_COLON {
+        adv(c)
+        skip_type(c)
+    }
+    expect_k(c, TK_ASSIGN)
+    var neg = 0
+    if tk(c) == TK_MINUS {
+        neg = 1
+        adv(c)
+    }
+    let v = tv(c)
+    expect_k(c, TK_NUM)
+    var val = v
+    if neg == 1 {
+        val = 0 - v
+    }
+    const_add(c, s, l, val)
+    if tk(c) == TK_SEMI {
+        adv(c)
+    }
+}
+
+fn scan_extern(c: Int) {
+    adv(c)
+    expect_k(c, TK_STRING)
+    expect_k(c, TK_FN)
+    let s = ts(c)
+    let l = tl(c)
+    expect_k(c, TK_IDENT)
+    skip_params(c)
+    if tk(c) == TK_ARROW {
+        adv(c)
+        skip_type(c)
+    }
+    var kind = 0
+    if is_read(c, s, l) {
+        kind = 63
+    } else if is_write(c, s, l) {
+        kind = 64
+    } else if is_mmap(c, s, l) {
+        kind = 222
+    } else {
+        sts(c, S_ERR, 1)
+    }
+    func_add(c, s, l, kind)
+    expect_k(c, TK_SEMI)
+}
+
+fn scan_fn(c: Int) {
+    adv(c)
+    let s = ts(c)
+    let l = tl(c)
+    expect_k(c, TK_IDENT)
+    skip_params(c)
+    if tk(c) == TK_ARROW {
+        adv(c)
+        skip_type(c)
+    }
+    let id = func_add(c, s, l, 0)
+    if is_main(c, s, l) {
+        sts(c, S_MAIN, id)
+    }
+    skip_block(c)
+}
+
+fn scan_top(c: Int) {
+    while tk(c) != TK_EOF {
+        skip_nl(c)
+        let k = tk(c)
+        if k != TK_EOF {
+            if k == TK_CONST {
+                scan_const(c)
+            } else if k == TK_EXTERN {
+                scan_extern(c)
+            } else if k == TK_FN {
+                scan_fn(c)
+            } else {
+                sts(c, S_ERR, 1)
+                adv(c)
+            }
+        }
+    }
+}
+
+// ---- code generation primitives ----
+fn emit_b_ph(c: Int) -> Int {
+    let p = outpos(c)
+    emit_ins(c, 0x14000000)
+    return p
+}
+
+fn emit_bl_ph(c: Int) -> Int {
+    let p = outpos(c)
+    emit_ins(c, 0x94000000)
+    return p
+}
+
+fn emit_cbz_ph(c: Int) -> Int {
+    let p = outpos(c)
+    emit_ins(c, 0xB4000000)
+    return p
+}
+
+fn emit_cbnz_ph(c: Int) -> Int {
+    let p = outpos(c)
+    emit_ins(c, 0xB5000000)
+    return p
+}
+
+fn emit_cond_ph(c: Int) -> Int {
+    let p = outpos(c)
+    emit_ins(c, 0x54000000)
+    return p
+}
+
+fn patch_b(c: Int, off: Int, target: Int) {
+    let delta = (target - off) / 4
+    out_w32(c, off, 0x14000000 | (delta & 0x03FFFFFF))
+}
+
+fn patch_cbz(c: Int, off: Int, target: Int) {
+    let delta = (target - off) / 4
+    out_w32(c, off, 0xB4000000 | ( (delta & 0x7FFFF) << 5))
+}
+
+fn patch_cbnz(c: Int, off: Int, target: Int) {
+    let delta = (target - off) / 4
+    out_w32(c, off, 0xB5000000 | ( (delta & 0x7FFFF) << 5))
+}
+
+fn patch_cond(c: Int, off: Int, target: Int, cond: Int) {
+    let delta = (target - off) / 4
+    out_w32(c, off, 0x54000000 | ( (delta & 0x7FFFF) << 5) | cond)
+}
+
+fn emit_b_to(c: Int, target: Int) {
+    let here = outpos(c)
+    let delta = (target - here) / 4
+    emit_ins(c, 0x14000000 | (delta & 0x03FFFFFF))
+}
+
+fn emit_mov_imm(c: Int, reg: Int, v: Int) {
+    let p0 = v & 65535
+    emit_ins(c, 0xD2800000 | (p0 << 5) | reg)
+    let p1 = (v >> 16) & 65535
+    if p1 != 0 {
+        emit_ins(c, 0xF2800000 | (1 << 21) | (p1 << 5) | reg)
+    }
+    let p2 = (v >> 32) & 65535
+    if p2 != 0 {
+        emit_ins(c, 0xF2800000 | (2 << 21) | (p2 << 5) | reg)
+    }
+    let p3 = (v >> 48) & 65535
+    if p3 != 0 {
+        emit_ins(c, 0xF2800000 | (3 << 21) | (p3 << 5) | reg)
+    }
+}
+
+fn emit_push(c: Int) {
+    emit_ins(c, 0xF81F0FE0)
+}
+
+fn emit_pop1(c: Int) {
+    emit_ins(c, 0xF84107E1)
+}
+
+fn emit_pop_reg(c: Int, reg: Int) {
+    emit_ins(c, 0xF84107E0 | reg)
+}
+
+fn emit_load_local(c: Int, slot: Int) {
+    emit_ins(c, 0xF9400260 | (slot << 10))
+}
+
+fn emit_store_local(c: Int, slot: Int) {
+    emit_ins(c, 0xF9000260 | (slot << 10))
+}
+
+fn emit_store_param(c: Int, reg: Int, slot: Int) {
+    emit_ins(c, 0xF9000260 | (slot << 10) | reg)
+}
+
+fn emit_prologue(c: Int) {
+    emit_ins(c, 0xA9BF7BFD)
+    emit_ins(c, 0xA9BF53F3)
+    emit_ins(c, 0xD1400BFF)
+    emit_ins(c, 0x910003F3)
+}
+
+fn emit_epilogue(c: Int) {
+    emit_ins(c, 0x91400A7F)
+    emit_ins(c, 0xA8C153F3)
+    emit_ins(c, 0xA8C17BFD)
+    emit_ins(c, 0xD65F03C0)
+}
+
+fn emit_not(c: Int) {
+    emit_ins(c, 0xEB1F001F)
+    emit_ins(c, 0xD2800000)
+    let z = emit_cond_ph(c)
+    emit_ins(c, 0xD2800020)
+    patch_cond(c, z, outpos(c), 1)
+}
+
+fn emit_bin(c: Int, op: Int) {
+    if op == TK_PLUS {
+        emit_ins(c, 0x8B000020)
+    } else if op == TK_MINUS {
+        emit_ins(c, 0xCB000020)
+    } else if op == TK_STAR {
+        emit_ins(c, 0x9B007C20)
+    } else if op == TK_SLASH {
+        emit_ins(c, 0x9AC00C20)
+    } else if op == TK_PERCENT {
+        emit_ins(c, 0x9AC00C22)
+        emit_ins(c, 0x9B007C42)
+        emit_ins(c, 0xCB020020)
+    } else if op == TK_AMP {
+        emit_ins(c, 0x8A000020)
+    } else if op == TK_PIPE {
+        emit_ins(c, 0xAA000020)
+    } else if op == TK_CARET {
+        emit_ins(c, 0xCA000020)
+    } else if op == TK_SHL {
+        emit_ins(c, 0x9AC02020)
+    } else if op == TK_SHR {
+        emit_ins(c, 0x9AC02820)
+    } else if op == TK_EQ || op == TK_NE || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE {
+        var inv = 1
+        if op == TK_EQ {
+            inv = 1
+        } else if op == TK_NE {
+            inv = 0
+        } else if op == TK_LT {
+            inv = 10
+        } else if op == TK_LE {
+            inv = 12
+        } else if op == TK_GT {
+            inv = 13
+        } else {
+            inv = 11
+        }
+        emit_ins(c, 0xEB00003F)
+        emit_ins(c, 0xD2800000)
+        let z = emit_cond_ph(c)
+        emit_ins(c, 0xD2800020)
+        patch_cond(c, z, outpos(c), inv)
+    } else {
+        sts(c, S_ERR, 1)
+    }
+}
+
+fn skip_const(c: Int) {
+    adv(c)
+    if tk(c) == TK_IDENT {
+        adv(c)
+    }
+    if tk(c) == TK_COLON {
+        adv(c)
+        skip_type(c)
+    }
+    if tk(c) == TK_ASSIGN {
+        adv(c)
+        if tk(c) == TK_MINUS {
+            adv(c)
+        }
+        if tk(c) == TK_NUM {
+            adv(c)
+        }
+    }
+    if tk(c) == TK_SEMI {
+        adv(c)
+    }
+}
+
+fn skip_extern(c: Int) {
+    var go = 1
+    while go == 1 && tk(c) != TK_EOF {
+        if tk(c) == TK_SEMI {
+            adv(c)
+            go = 0
+        } else {
+            adv(c)
+        }
+    }
+}
+
+fn parse_block_body(c: Int) {
+    expect_k(c, TK_LBRACE)
+    skip_nl(c)
+    while tk(c) != TK_RBRACE && tk(c) != TK_EOF {
+        parse_stmt(c)
+        skip_nl(c)
+    }
+    expect_k(c, TK_RBRACE)
+}
+
+fn parse_if(c: Int) {
+    adv(c)
+    parse_expr(c)
+    let z = emit_cbz_ph(c)
+    parse_block_body(c)
+    skip_nl(c)
+    if tk(c) == TK_ELSE {
+        adv(c)
+        skip_nl(c)
+        let j = emit_b_ph(c)
+        patch_cbz(c, z, outpos(c))
+        if tk(c) == TK_IF {
+            parse_if(c)
+        } else {
+            parse_block_body(c)
+        }
+        patch_b(c, j, outpos(c))
+    } else {
+        patch_cbz(c, z, outpos(c))
+    }
+}
+
+fn parse_while(c: Int) {
+    adv(c)
+    let top = outpos(c)
+    parse_expr(c)
+    let z = emit_cbz_ph(c)
+    parse_block_body(c)
+    emit_b_to(c, top)
+    patch_cbz(c, z, outpos(c))
+}
+
+fn parse_stmt(c: Int) {
+    let k = tk(c)
+    if k == TK_LET || k == TK_VAR {
+        adv(c)
+        let s = ts(c)
+        let l = tl(c)
+        if tk(c) == TK_IDENT {
+            adv(c)
+        } else {
+            sts(c, S_ERR, 1)
+            adv(c)
+        }
+        if tk(c) == TK_COLON {
+            adv(c)
+            skip_type(c)
+        }
+        expect_k(c, TK_ASSIGN)
+        let slot = local_add(c, s, l)
+        parse_expr(c)
+        emit_store_local(c, slot)
+    } else if k == TK_IF {
+        parse_if(c)
+    } else if k == TK_WHILE {
+        parse_while(c)
+    } else if k == TK_RETURN {
+        adv(c)
+        parse_expr(c)
+        let b = emit_b_ph(c)
+        ret_add(c, b)
+    } else if k == TK_UNSAFE {
+        adv(c)
+        parse_block_body(c)
+    } else if k == TK_STAR {
+        adv(c)
+        parse_primary(c)
+        expect_k(c, TK_ASSIGN)
+        emit_push(c)
+        parse_expr(c)
+        emit_pop1(c)
+        emit_ins(c, 0xF9000020)
+    } else if k == TK_IDENT && nk(c) == TK_ASSIGN {
+        let as_ = ts(c)
+        let al_ = tl(c)
+        adv(c)
+        expect_k(c, TK_ASSIGN)
+        let aslot = local_find(c, as_, al_)
+        if aslot < 0 {
+            sts(c, S_ERR, 1)
+        }
+        parse_expr(c)
+        emit_store_local(c, aslot)
+    } else if k == TK_IDENT {
+        parse_expr(c)
+    } else if k == TK_SEMI {
+        adv(c)
+    } else {
+        sts(c, S_ERR, 1)
+        adv(c)
+    }
+}
+
+fn compile_fn(c: Int) {
+    adv(c)
+    let s = ts(c)
+    let l = tl(c)
+    let fid = func_find(c, s, l)
+    if fid < 0 {
+        sts(c, S_ERR, 1)
+    }
+    let start = outpos(c)
+    if fid >= 0 {
+        wr(c + OFF_FUNC + fid * 32 + 24, start)
+    }
+    emit_prologue(c)
+    sts(c, S_LOCALS, 0)
+    sts(c, S_RETS, 0)
+    if tk(c) == TK_IDENT {
+        adv(c)
+    } else {
+        sts(c, S_ERR, 1)
+        adv(c)
+    }
+    expect_k(c, TK_LPAREN)
+    var pi = 0
+    var more = 1
+    while more == 1 {
+        if tk(c) == TK_RPAREN {
+            more = 0
+        } else {
+            let ps = ts(c)
+            let pl = tl(c)
+            if tk(c) == TK_IDENT {
+                adv(c)
+            } else {
+                sts(c, S_ERR, 1)
+                adv(c)
+            }
+            let slot = local_add(c, ps, pl)
+            emit_store_param(c, pi, slot)
+            pi = pi + 1
+            expect_k(c, TK_COLON)
+            skip_type(c)
+            if tk(c) == TK_COMMA {
+                adv(c)
+            } else {
+                more = 0
+            }
+        }
+    }
+    expect_k(c, TK_RPAREN)
+    if tk(c) == TK_ARROW {
+        adv(c)
+        skip_type(c)
+    }
+    parse_block_body(c)
+    let epi = outpos(c)
+    let nr = lds(c, S_RETS)
+    var ri = 0
+    while ri < nr {
+        let boff = rd(c + OFF_RET + ri * 8)
+        patch_b(c, boff, epi)
+        ri = ri + 1
+    }
+    emit_epilogue(c)
+}
+
+fn compile_all(c: Int) {
+    init_lex(c)
+    while tk(c) != TK_EOF {
+        skip_nl(c)
+        let k = tk(c)
+        if k != TK_EOF {
+            if k == TK_FN {
+                compile_fn(c)
+            } else if k == TK_CONST {
+                skip_const(c)
+            } else if k == TK_EXTERN {
+                skip_extern(c)
+            } else {
+                sts(c, S_ERR, 1)
+                adv(c)
+            }
+        }
+    }
+}
+
+// ---- expression compiler ----
+fn parse_expr(c: Int) {
+    parse_or(c)
+}
+
+fn parse_or(c: Int) {
+    parse_and(c)
+    while tk(c) == TK_OROR {
+        adv(c)
+        let z = emit_cbnz_ph(c)
+        parse_and(c)
+        let j = emit_b_ph(c)
+        let truelab = outpos(c)
+        emit_mov_imm(c, 0, 1)
+        patch_cbnz(c, z, truelab)
+        patch_b(c, j, outpos(c))
+    }
+}
+
+fn parse_and(c: Int) {
+    parse_eq(c)
+    while tk(c) == TK_ANDAND {
+        adv(c)
+        let z = emit_cbz_ph(c)
+        parse_eq(c)
+        let j = emit_b_ph(c)
+        let falselab = outpos(c)
+        emit_mov_imm(c, 0, 0)
+        patch_cbz(c, z, falselab)
+        patch_b(c, j, outpos(c))
+    }
+}
+
+fn parse_eq(c: Int) {
+    parse_cmp(c)
+    while tk(c) == TK_EQ || tk(c) == TK_NE {
+        let op = tk(c)
+        adv(c)
+        emit_push(c)
+        parse_cmp(c)
+        emit_pop1(c)
+        emit_bin(c, op)
+    }
+}
+
+fn parse_cmp(c: Int) {
+    parse_bitor(c)
+    while tk(c) == TK_LT || tk(c) == TK_LE || tk(c) == TK_GT || tk(c) == TK_GE {
+        let op = tk(c)
+        adv(c)
+        emit_push(c)
+        parse_bitor(c)
+        emit_pop1(c)
+        emit_bin(c, op)
+    }
+}
+
+fn parse_bitor(c: Int) {
+    parse_bitxor(c)
+    while tk(c) == TK_PIPE {
+        let op = tk(c)
+        adv(c)
+        emit_push(c)
+        parse_bitxor(c)
+        emit_pop1(c)
+        emit_bin(c, op)
+    }
+}
+
+fn parse_bitxor(c: Int) {
+    parse_bitand(c)
+    while tk(c) == TK_CARET {
+        let op = tk(c)
+        adv(c)
+        emit_push(c)
+        parse_bitand(c)
+        emit_pop1(c)
+        emit_bin(c, op)
+    }
+}
+
+fn parse_bitand(c: Int) {
+    parse_shift(c)
+    while tk(c) == TK_AMP {
+        let op = tk(c)
+        adv(c)
+        emit_push(c)
+        parse_shift(c)
+        emit_pop1(c)
+        emit_bin(c, op)
+    }
+}
+
+fn parse_shift(c: Int) {
+    parse_add(c)
+    while tk(c) == TK_SHL || tk(c) == TK_SHR {
+        let op = tk(c)
+        adv(c)
+        emit_push(c)
+        parse_add(c)
+        emit_pop1(c)
+        emit_bin(c, op)
+    }
+}
+
+fn parse_add(c: Int) {
+    parse_mul(c)
+    while tk(c) == TK_PLUS || tk(c) == TK_MINUS {
+        let op = tk(c)
+        adv(c)
+        emit_push(c)
+        parse_mul(c)
+        emit_pop1(c)
+        emit_bin(c, op)
+    }
+}
+
+fn parse_mul(c: Int) {
+    parse_cast(c)
+    while tk(c) == TK_STAR || tk(c) == TK_SLASH || tk(c) == TK_PERCENT {
+        let op = tk(c)
+        adv(c)
+        emit_push(c)
+        parse_cast(c)
+        emit_pop1(c)
+        emit_bin(c, op)
+    }
+}
+
+fn parse_cast(c: Int) {
+    parse_unary(c)
+    while tk(c) == TK_AS {
+        adv(c)
+        skip_type(c)
+    }
+}
+
+fn parse_unary(c: Int) {
+    let k = tk(c)
+    if k == TK_MINUS {
+        adv(c)
+        parse_unary(c)
+        emit_ins(c, 0xCB0003E0)
+    } else if k == TK_BANG {
+        adv(c)
+        parse_unary(c)
+        emit_not(c)
+    } else if k == TK_STAR {
+        adv(c)
+        parse_unary(c)
+        emit_ins(c, 0xF9400000)
+    } else if k == TK_PLUS {
+        adv(c)
+        parse_unary(c)
+    } else {
+        parse_primary(c)
+    }
+}
+
+fn parse_call(c: Int, s: Int, l: Int) {
+    adv(c)
+    expect_k(c, TK_LPAREN)
+    skip_nl(c)
+    var argc = 0
+    var more = 1
+    while more == 1 {
+        if tk(c) == TK_RPAREN {
+            more = 0
+        } else {
+            parse_expr(c)
+            emit_push(c)
+            argc = argc + 1
+            skip_nl(c)
+            if tk(c) == TK_COMMA {
+                adv(c)
+                skip_nl(c)
+            } else {
+                more = 0
+            }
+        }
+    }
+    expect_k(c, TK_RPAREN)
+    var i = argc - 1
+    while i >= 0 {
+        emit_pop_reg(c, i)
+        i = i - 1
+    }
+    let fid = func_find(c, s, l)
+    if fid < 0 {
+        sts(c, S_ERR, 1)
+    } else {
+        let kind = func_kind(c, fid)
+        if kind == 0 {
+            let ph = emit_bl_ph(c)
+            call_add(c, ph, fid)
+        } else {
+            emit_mov_imm(c, 8, kind)
+            emit_ins(c, 0xD4000001)
+        }
+    }
+}
+
+fn parse_primary(c: Int) {
+    let k = tk(c)
+    if k == TK_NUM {
+        let nv = tv(c)
+        adv(c)
+        emit_mov_imm(c, 0, nv)
+    } else if k == TK_TRUE {
+        adv(c)
+        emit_mov_imm(c, 0, 1)
+    } else if k == TK_FALSE {
+        adv(c)
+        emit_mov_imm(c, 0, 0)
+    } else if k == TK_LPAREN {
+        adv(c)
+        skip_nl(c)
+        parse_expr(c)
+        expect_k(c, TK_RPAREN)
+    } else if k == TK_IDENT {
+        let is = ts(c)
+        let il = tl(c)
+        if nk(c) == TK_LPAREN {
+            parse_call(c, is, il)
+        } else {
+            adv(c)
+            let sl = local_find(c, is, il)
+            if sl >= 0 {
+                emit_load_local(c, sl)
+            } else {
+                let cv = const_find(c, is, il)
+                emit_mov_imm(c, 0, cv)
+            }
+        }
+    } else {
+        sts(c, S_ERR, 1)
+        adv(c)
+    }
+}
+
+// ---- final ELF assembly and driver ----
+fn patch_calls(c: Int) {
+    let n = lds(c, S_CALLS)
+    var i = 0
+    while i < n {
+        let q = c + OFF_CALL + i * 16
+        let off = rd(q)
+        let fid = rd(q + 8)
+        let target = func_code(c, fid)
+        let delta = (target - off) / 4
+        out_w32(c, off, 0x94000000 | (delta & 0x03FFFFFF))
+        i = i + 1
+    }
+}
+
+fn emit_start(c: Int) -> Int {
+    let entry = outpos(c)
+    let mid = lds(c, S_MAIN)
+    if mid < 0 {
+        sts(c, S_ERR, 1)
+        return entry
+    }
+    let target = func_code(c, mid)
+    let delta = (target - entry) / 4
+    emit_ins(c, 0x94000000 | (delta & 0x03FFFFFF))
+    emit_ins(c, 0xD2800BA8)
+    emit_ins(c, 0xD4000001)
+    return entry
+}
+
+fn patch_elf(c: Int, entry: Int) {
+    let total = outpos(c)
+    out_w32(c, 0, 0x464C457F)
+    out_b(c, 4, 2)
+    out_b(c, 5, 1)
+    out_b(c, 6, 1)
+    out_b(c, 7, 0)
+    out_b(c, 16, 2)
+    out_b(c, 17, 0)
+    out_b(c, 18, 183)
+    out_b(c, 19, 0)
+    out_b(c, 20, 1)
+    out_b(c, 21, 0)
+    out_b(c, 22, 0)
+    out_b(c, 23, 0)
+    out_w64(c, 24, 0x400000 + entry)
+    out_w64(c, 32, 64)
+    out_w64(c, 40, 0)
+    out_w64(c, 48, 0)
+    out_b(c, 52, 64)
+    out_b(c, 53, 0)
+    out_b(c, 54, 56)
+    out_b(c, 55, 0)
+    out_b(c, 56, 1)
+    out_b(c, 57, 0)
+    out_b(c, 58, 0)
+    out_b(c, 59, 0)
+    out_b(c, 60, 0)
+    out_b(c, 61, 0)
+    out_b(c, 62, 0)
+    out_b(c, 63, 0)
+    out_w32(c, 64, 1)
+    out_w32(c, 68, 5)
+    out_w64(c, 72, 0)
+    out_w64(c, 80, 0x400000)
+    out_w64(c, 88, 0x400000)
+    out_w64(c, 96, total)
+    out_w64(c, 104, total)
+    out_w64(c, 112, 0x1000)
+}
+
+fn read_input(c: Int) -> Int {
+    var total = 0
+    var go = 1
+    while go == 1 {
+        if total >= SRC_CAP {
+            go = 0
+        } else {
+            let n = read(0, c + total, SRC_CAP - total)
+            if n <= 0 {
+                go = 0
+            } else {
+                total = total + n
+            }
+        }
+    }
+    return total
+}
+
+fn write_output(c: Int, n: Int) {
+    var done = 0
+    while done < n {
+        let k = write(1, c + OFF_OUT + done, n - done)
+        if k <= 0 {
+            done = n
+        } else {
+            done = done + k
+        }
+    }
+}
+
+fn main() -> Int {
+    let c = mmap(0, ARENA_SIZE, 3, 0x22,-1, 0)
+    sts(c, S_OUTPOS, 120)
+    sts(c, S_MAIN,-1)
+    sts(c, S_ERR, 0)
+    sts(c, S_FUNCS, 0)
+    sts(c, S_CONSTS, 0)
+    sts(c, S_CALLS, 0)
+    let n = read_input(c)
+    sts(c, S_SRCLEN, n)
+    if n <= 0 {
+        return 2
+    }
+    init_lex(c)
+    scan_top(c)
+    init_lex(c)
+    compile_all(c)
+    patch_calls(c)
+    let entry = emit_start(c)
+    patch_elf(c, entry)
+    write_output(c, outpos(c))
+    if lds(c, S_ERR) != 0 {
+        return 1
+    }
+    return 0
+}

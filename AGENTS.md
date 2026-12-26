@@ -27,6 +27,7 @@ tests/              run/、test_blocks/、compile_fail/、cli/、native/、x64/�
                     games/、fmt/、lsp/、learn/、agent_eval/（25 题）、tools_cli/、runtime_safety/、gc/ 等
 docs/               SPEC.md、STDLIB.md、GAME_DEV.md、DIAGNOSTICS.md、AGENT_EVAL.md、WINDOWS_HOST.md、learn/、llm/（本知识包）
 npm/                npm 包 @xiaxia212/hydrogen（启动器 + linux-arm64/win32-x64 预编译）
+selfhost/           2.0 MVP-0 自举种子：hsc.hydro（H 编写的低层子集自举编译器）+ sys.h（stage0 FFI 头）
 ```
 
 **关键入口（改编译器时先看这里）**
@@ -63,6 +64,7 @@ python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/
 | `python3 tests/learn/check_learn_examples.py` | 校验 `examples/learn/*.hydro` 与 `.out`；支持 `HYDROGEN_BIN`；选项 `--skip-ffi`、`--only NAME`、`--timeout N`。实测 13 passed。 |
 | `python3 tests/selfhost/run_selfhost_diff.py [--candidate PATH] [--suite smoke|all]` | **2.0 自举差分骨架**：参考（C++ 版）与候选（未来 H 版）在 `check --message-format=json`（全部可前端检查夹具）及 `build -o`+运行（纯语言金标）上做逐字节/退出码差分；支持 `--filter`/`--skip-run`/`--json`。实测 `--suite all` **344 passed**（check 330 + run 14）、`smoke` 38 passed；参考==候选自洽通过，注入差异（伪候选）可被检出。 |
 | `python3 tests/selfhost/run_m0_checks.py [--with-npm]` | **2.0 M0 检查入口**（契约文档/版本/差分 `--suite all`/可选 npm 双平台自检）：实测 **11 passed / 0 failed**（含 `--with-npm` 时嵌套 npm 21/21、差分 344/344）。 |
+| `python3 tests/selfhost/run_hsc_checks.py [--compiler PATH] [--keep-work]` | **2.0 MVP-0 自举最小闭环检查**（仅 Linux aarch64，其他宿主 SKIP 退出 0）：`selfhost/hsc.hydro` 经 stage0 `hydrogen build --include selfhost/sys.h` 构建 stage1，stage1→stage2→stage3 自编译且 stage2==stage3；`tests/selfhost/hsc/*.hydro` 四夹具三阶段产物一致并与参考 stdout/退出码一致。实测 **39 passed / 0 failed**（stage2=stage3=41536 字节，md5 `8bd5a9740553e82de9ad786f715a55c2`）。 |
 | `python3 tests/npm/check_npm_package.py` | npm 双平台包自检（1.2.0；需 `node`/`npm` 与已构建的 `build/hydrogen`、`build/win/hydrogen.exe`）：校验 `src/main.cpp`/`package.json` 版本、`npm pack` 产物含 linux-arm64 ELF + win32-x64 PE（版本字符串）、离线 `npm install -g --prefix` 后启动器 version/run（中文参数）/退出码 7/build/check；实测 **21 passed / 0 failed**；`--no-install` 仅打包校验。 |
 | `python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe` | **Windows 原生编译器宿主**测试（1.2 阶段二）：把 `hydrogen.exe` 与自包含的 `tests/windows/host_tests.py` 上传到 Windows 真机运行；验证 run/build/test/CLI/Unicode/FFI/MCP/LSP 等，实测 **62 passed / 0 failed**；可选 `--local`（Windows 上直接跑）、`--list`。需要 `ssh`/`scp` 与 Windows Python 3。 |
 | `python3 tests/windows/run_windows_tests.py` | Windows PE64 本地结构测试 + 可选真机。集成版实测 `--host win --remote-dir F:/H/hydrogen-remote`：**768 passed / 0 failed**（含 `VirtualFree` 导入、新 `h_entry` 序言期望、W5 gfx 硬件探测与真机运行）；`--host win`（或 `HYDROGEN_SSH_HOST`）经 SSH 在真实 Windows 上跑夹具，需要 `ssh`/`scp` 与 `g++`（PE 单测）；`--filter REGEX`、`--no-local`、`--remote-dir DIR`。 |
@@ -148,7 +150,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 11. [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)（Windows 原生编译器宿主 `hydrogen.exe`：构建、默认目标、Unicode manifest、FFI、验证与限制）
 12. [docs/2.0_PLAN.md](docs/2.0_PLAN.md)（2.0 规划草案：自举、增量语言能力、运行时/平台工具链；语言 1.x 兼容硬约束）
 13. [docs/SPEC_2.0_DELTA.md](docs/SPEC_2.0_DELTA.md)（2.0 规范增量草案：where/泛型 trait/impl Trait/const 泛型/用户迭代器/基础 async 的方向与待冻结项）
-14. [docs/SELF_HOST.md](docs/SELF_HOST.md)（自举架构：bootstrap 链、M1/M2 门槛、宿主能力前置清单、风险与布局）
+14. [docs/SELF_HOST.md](docs/SELF_HOST.md)（自举架构：bootstrap 链、M1/M2 门槛、宿主能力前置清单、风险与布局；§9 2.0 MVP-0 自举最小闭环实测）
 15. [docs/DEPRECATIONS.md](docs/DEPRECATIONS.md)（1.x 兼容清理策略与候选清单）
 16. [examples/](examples/) 与 [examples/learn/](examples/learn/)（可运行真实代码）；[tests/run/](tests/run/) 每个特性一个金标用例。
 
@@ -236,3 +238,11 @@ $H fmt --check path/to/file.hydro            # 6) 提交前格式检查
 - **差分骨架** `tests/selfhost/run_selfhost_diff.py`：`check --message-format=json`（编译失败 199 + 无 `.flags` run 131 = 330）与 `build -o`+运行 14 个纯语言夹具；`--suite all` **344/344**、`--suite smoke` **38/38**（参考==候选自洽）；伪候选注入差异可检出（rc=1，输出 unified diff）。
 - **M0 入口** `tests/selfhost/run_m0_checks.py --with-npm`：**11/11**（4 契约文档、版本 1.2.0、参考/候选版本、自举差分 all、npm 包自检 21/21）。
 - **未开始**：M1 H 前端实现、M2 后端/自举 gate、M3 语言增量；GitHub tag/Release v1.2.0 与 RELEASE_NOTES_1.2.0.md 仍待补。
+
+### 2.0 MVP-0：H 自举最小闭环（2026-12-26）
+
+- **范围**：应用户“直接进行到 2.0 MVP”，交付 H 编写的低层子集自举编译器 `selfhost/hsc.hydro`（固定 8 MiB arena、无 AST 直接发码、手写 AArch64 编码与静态 ELF64、仅用 read/write/mmap 系统调用）及 `selfhost/sys.h`；**只是自举种子，不是完整 2.0/M2 gate**，不支持 String/数组/结构体/泛型/trait/闭包/GC/诊断/x86-64/Windows。
+- **自举链实测（aarch64-linux，`build/hydrogen` 1.2.0）**：stage0 `hydrogen build selfhost/hsc.hydro --include selfhost/sys.h` → stage1；stage1 读自身源码 → stage2（41536 字节，md5 `8bd5a9740553e82de9ad786f715a55c2`）；stage2 → stage3；**stage2 == stage3**。
+- **测试**：`python3 tests/selfhost/run_hsc_checks.py` → **39 passed / 0 failed**；夹具 `tests/selfhost/hsc/{exit42,arith_control,bool_bits,hello}.hydro` 三阶段产物逐字节一致，标准输出/退出码与参考 `hydrogen` 一致（42/20/22/0，hello 输出 `hello!\n`）；ELF 校验为静态 aarch64 ET_EXEC 单 PT_LOAD。
+- **文档/记录**：`docs/SELF_HOST.md` §9（范围/设计/限制/下一步）、`docs/2.0_PLAN.md` §3/§9、`docs/CHANGELOG.md`、`docs/ROADMAP.md`。
+- **限制与未完成**：仅 aarch64-linux 静态 ELF；无错误诊断/恢复（仅错误标记与退出码 1）；不实现 H 一般语义中的除零/移位/pinning 等检查；完整 M1 前端、M2 自举 gate、M3 语言增量与多平台自举仍全部待做；2.0 不发布。

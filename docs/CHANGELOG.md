@@ -2,6 +2,28 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 2.0 MVP-0（自举最小闭环，2026-12-26；软件版本仍为 1.2.0）
+
+### Added — H 编写的自举编译器最小闭环
+
+- `selfhost/hsc.hydro`：H 实现低层子集编译器（1515 行；固定 8 MiB arena、无 AST 直接发码、两遍分支/调用 fixup、AArch64 指令与静态 ELF64 手写编码）；stdin 读源码 → stdout 写 aarch64-linux ET_EXEC ELF；只依赖 `read`/`write`/`mmap` 系统调用（stage0 经 libc FFI，自编译产物内联系统调用）。
+- `selfhost/sys.h`：stage0 构建 `hsc.hydro` 所需的最小 FFI 原型头。
+- `tests/selfhost/run_hsc_checks.py`：构建 stage1（stage0 hydrogen）、stage1→stage2→stage3 自举闭环、stage2==stage3 校验、静态 aarch64 ELF 结构校验，以及夹具三阶段产物一致性与参考 stdout/退出码差分。
+- `tests/selfhost/hsc/{exit42,arith_control,bool_bits,hello}.hydro`：低层子集夹具（算术/控制流/递归/多参数、布尔短路与位运算/移位、mmap+裸指针+write 系统调用）。
+- 文档：`docs/SELF_HOST.md` §9（MVP-0 范围/设计/验证/限制/下一步）、`docs/2.0_PLAN.md`（MVP-0 里程碑与 §9）、`docs/ROADMAP.md`、`AGENTS.md` 验证记录。
+
+### Verified
+
+- aarch64-linux，`build/hydrogen` 1.2.0：`python3 tests/selfhost/run_hsc_checks.py` → **39 passed / 0 failed**。
+- 自举固定点：stage1（C++ hydrogen 编译）→ stage2（41536 字节，md5 `8bd5a9740553e82de9ad786f715a55c2`）；stage2 → stage3 与 stage2 字节一致。
+- 4 个夹具由 stage1/stage2/stage3 编译出的 ELF 逐字节相同，运行结果与参考一致：`exit42` rc=42；`arith_control` rc=20；`bool_bits` rc=22；`hello` stdout=`hello!\n` rc=0。
+- `hydrogen fmt --check` 覆盖 `selfhost/hsc.hydro`、`tests/selfhost/hsc/*.hydro`。
+
+### Limits / Not done
+
+- 这是**低层子集**自举种子：不支持 String/Float、struct/enum/match、数组/Map/Set、泛型/trait/闭包/for/import/println/read_file/write_file/panic/`?`/GC/线程/其它 FFI、x86-64/Windows；无诊断文本与错误恢复；仅 aarch64-linux 静态 ELF。
+- **不是完整 2.0**：M1 完整 H 前端诊断差分、M2 全量门禁自举、M3 语言增量均未完成；2.0 硬门槛 M2 仍未通过，C++ 编译器继续作为 stage0/oracle 与 1.2.0 发布二进制。
+
 ## 2.0 M0（规划，2026-12-26；不改运行时与版本号，仍 1.2.0）
 
 ### Added — 2.0 规划冻结与自举差分骨架

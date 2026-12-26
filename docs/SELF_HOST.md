@@ -1,6 +1,6 @@
 # 自举架构与实施计划（2.0）
 
-> 状态：**M0 规划（2026-12-26）**；尚未开始 H 版编译器实现。依据 [2.0_PLAN.md](2.0_PLAN.md)：自举是 2.0 的硬门槛（M2 不通过不宣布 2.0），C++20 编译器在过渡期保留为 bootstrap 与差分 oracle；**语言保持 1.x 兼容**。
+> 状态：**M0 + 2.0 MVP-0 自举最小闭环（2026-12-26）**。已落地 H 编写的低层子集编译器 `selfhost/hsc.hydro`，在 aarch64-linux 完成 stage0→stage1→stage2→stage3 自举闭环（stage2==stage3）；但它只覆盖低层 H 子集，**不是**完整 H 编译器，也未达到 M2 gate。依据 [2.0_PLAN.md](2.0_PLAN.md)：自举是 2.0 的硬门槛（M2 不通过不宣布 2.0），C++20 编译器在过渡期保留为 bootstrap 与差分 oracle；**语言保持 1.x 兼容**。
 >
 > 相关：[SPEC_2.0_DELTA.md](SPEC_2.0_DELTA.md)、[SPEC.md](SPEC.md)、[ROADMAP.md](ROADMAP.md)、[AGENTS.md](../AGENTS.md)。
 
@@ -29,21 +29,20 @@
 - **确定性**：编译器输出、诊断顺序、缓存路径与运行时资源必须可复现；`Map`/`Set` 顺序未指定的集合在自举源码中必须显式排序（不可依赖迭代顺序）。
 - **性能预算**：H 版先保证正确性；M2 后单独设编译时间/内存基线（目标不超过 C++ 版的合理倍数，后续优化，见 2.0_PLAN C）。
 
-## 4. 建议仓库布局（M1 开始落地）
+## 4. 仓库布局（MVP-0 已落地，完整版仍按 M1/M2 扩展）
 
 ```text
-selfhost/                  H 编写的自举编译器源码（M1 起逐步加入）
-  src/main.hydro           CLI 入口（check/build/run/test/fmt/... 分阶段启用）
-  src/diag.hydro           诊断/分类/JSON 输出（对齐 H0xxx）
-  src/lexer.hydro          词法
-  src/parser.hydro         语法 + AST
-  src/types.hydro          类型表示/解析/布局
-  src/sema.hydro           语义分析/单态化/诊断
-  src/emit_*.hydro         代码生成与 ELF/PE/运行时发射（M2）
-  src/host.hydro           编译器宿主操作（文件、目录、进程）封装
-  tests/                   自举专用夹具（M1+）
-tests/selfhost/            差分与 M0/M1/M2 门禁脚本（M0 已建骨架）
+selfhost/
+  hsc.hydro                2.0 MVP-0：H 编写的低层子集自举编译器（自包含源码）
+  sys.h                    hsc 的 stage0 FFI 原型头（read/write/mmap）
+tests/selfhost/
+  run_hsc_checks.py        MVP-0 端到端与自举闭环检查（stage0→stage1→stage2→stage3）
+  hsc/*.hydro              低层子集夹具（exit42/arith_control/bool_bits/hello）
+  run_selfhost_diff.py     M0/M1 参考↔候选差分骨架
+  run_m0_checks.py         M0 契约检查入口
 ```
+
+完整的 M1/M2 前端/后端模块（词法、语法/AST、类型、sema、宿主、各目标代码生成与 CLI/LSP/工具链）将在 MVP-0 之后按里程碑继续加入 `selfhost/`；届时可把 `hsc.hydro` 的低层实现经验拆分为模块。
 
 - 模块边界按现有 C++ 分层镜像，但允许为 H 重写更合理的内部表示（不要求逐行翻译）；对整型宽度、字符串字节语义、Map 顺序与错误路径必须与 SPEC/金标一致。
 
@@ -51,7 +50,8 @@ tests/selfhost/            差分与 M0/M1/M2 门禁脚本（M0 已建骨架）
 
 | 里程碑 | 内容 | 退出标准 |
 |---|---|---|
-| **M0（本次）** | 计划/决策冻结；SPEC 增量草案；本架构；弃用清单；差分骨架与 M0 检查入口 | `tests/selfhost/run_m0_checks.py` 通过；文档审阅 |
+| **M0** | 计划/决策冻结；SPEC 增量草案；本架构；弃用清单；差分骨架与 M0 检查入口 | `tests/selfhost/run_m0_checks.py` 通过；文档审阅 |
+| **2.0 MVP-0 — 自举最小闭环（2026-12-26 已交付）** | H 编写低层子集编译器 `selfhost/hsc.hydro`：Int/Bool/裸指针 8 字节解引用/函数/递归/`let`/`var`/`if`/`else`/`while`/`return`/`unsafe`/`extern "C"` read·write·mmap 系统调用；输出 aarch64-linux 静态 ELF（单 PT_LOAD，入口 0x400000+offset，代码在 0x400078 起） | `run_hsc_checks.py` **39/39**：stage0 构建 stage1；stage1→stage2→stage3；stage2==stage3 字节一致（41536 字节）；4 个夹具与参考输出/退出码一致；**仅自举种子，不替代 M1/M2 gate** |
 | **M1 — H 前端对齐** | H 实现诊断/词法/语法/AST/类型/sema 与 CLI `check`（及可选的 `fmt`/`doc`）；`selfhost` 由 stage0 构建 | 对全部 `tests/compile_fail/*.hydro` 与 `tests/run/*.hydro` 的 `check --message-format=json` 与 C++ 参考逐字节一致（或差异全部有明确记录/已修复）；LSP/编辑器可用前端库 roadmap |
 | **M2 — 自举 gate** | 完成代码生成/运行时发射/宿主操作/`build`/`run`/`test`/`fmt`/`doc`/`explain`/`doctor`/`tour`/`mcp`/`lsp`；三目标（先 aarch64-linux，再 x86_64-linux、x86_64-windows） | bootstrap 链 stage0→stage1→stage2 成功；stage1/stage2 通过全量门禁与 Windows 真机测试；确定性/可复现记录 |
 | **M3** | 语言增量/async/FFI/调试信息/性能（见 2.0_PLAN、SPEC_2.0_DELTA）；H 版同步实现新特性 | 各特性金标 + 既有测试不回归 |
@@ -73,8 +73,9 @@ tests/selfhost/            差分与 M0/M1/M2 门禁脚本（M0 已建骨架）
 6. **跨平台宿主**：Windows 路径/UTF-8/`.exe`、PE 输出与 FFI DLL 绑定；自举编译器自身也需先由 C++ 版交叉/本地构建到 Windows 运行（可复用现有 Windows 宿主语义）。
 7. **错误与诊断**：H 版应复用现有 `H0xxx` 分类器/JSON 结构/`explain` 数据，避免用户体验漂移；`explain` 文案可先用 H 数据表实现，确保与参考一致或差异有记录。
 
-## 7. 验证与 CI 入口（M0 已提供）
+## 7. 验证与 CI 入口
 
+- `python3 tests/selfhost/run_hsc_checks.py [--compiler build/hydrogen] [--keep-work]`：**2.0 MVP-0 自举检查**（aarch64-linux；其他宿主打印 SKIP 并退出 0）：stage0 构建 `selfhost/hsc.hydro` → stage1；stage1 编译自身 → stage2；stage2 编译自身 → stage3；校验 stage2==stage3、静态 aarch64 ELF 结构、stage1/stage2/stage3 三份编译器对 `tests/selfhost/hsc/*.hydro` 产出相同 ELF，并与参考 `hydrogen` 的 stdout/退出码一致。实测 2026-12-26：**39 passed / 0 failed**。
 - `python3 tests/selfhost/run_selfhost_diff.py --reference build/hydrogen --candidate <H版或参考>`：对 `check --message-format=json`（compile_fail + run 可前端检查用例）与 `build`+运行（纯输出 run 夹具）做参考/候选逐字节/退出码差分；默认 `--suite smoke`，`--suite all` 跑全部可枚举前端用例。M0 以参考==候选做自洽烟测，并验证能够检测到人为差异。
 - `python3 tests/selfhost/run_m0_checks.py [--with-npm]`：M0 契约检查（文档/版本/自举差分/可选 npm 包自检）；可由任意 CI 直接调用（当前仓库未启用托管 CI 配置文件）。
 - 长期门禁：`tests/release_check.py` 保持 1.x 回归；M2 门禁将替换/扩展为 H 版编译器驱动全部测试（保留 C++ 参考回归对照）。
@@ -86,3 +87,36 @@ tests/selfhost/            差分与 M0/M1/M2 门禁脚本（M0 已建骨架）
 - 自举采用 **分阶段/H 前端先行**，C++ 版保留为 bootstrap 与 oracle，不一次性重写。
 - `async/await` 以**基础最小集在 2.0（M3）**、完整生态 2.x 推进；用户 Iterator/IntoIterator 先做设计门。
 - 1.2.x 维护与 2.0 M0/M1 可并行，但 2.0 不基于未验证的平台声明发布。
+
+## 9. 2.0 MVP-0：H 自举最小闭环（2026-12-26 交付）
+
+用户指令“直接进行到 2.0 MVP”后交付的第一个真实自举闭环；**范围有意收窄为低层 H 子集**，用于验证“H 能承载编译器、能编译自身、bootstrap 链可复现”，不宣称完整 2.0 或 M2 达成。
+
+### 9.1 编译器与语言子集
+
+- 源码：`selfhost/hsc.hydro`（H 编写；当前 1515 行 / 约 37 KB；`hydrogen fmt` 格式化）；`selfhost/sys.h` 为 stage0 构建所需的最小 FFI 头（`read/write/mmap` 以 `long` 参数声明）。
+- CLI：无参数，**stdin 读一份 `.hydro` 源码，stdout 写 aarch64-linux 静态 ELF**；退出码 0 成功、1 语法/内部错误标记、2 空输入。无诊断文本（MVP 限制）。
+- 支持：`fn`（≤8 参数，`-> Int/Bool` 或 Unit）、`let`/`var`（可选类型标注）、赋值、`if/else`（含 `else if`）、`while`、`return`、块/`unsafe` 块、`const` 顶层常量、前向/递归调用；表达式含整数（十进制/`0x`）、`+ - * / %`、`& | ^ << >>`、`== != < <= > >=`、`&& || !`、一元 `-`/`*`、`as` 转换（Int/裸指针）；`extern "C" fn` 仅识别 `read`→syscall 63、`write`→64、`mmap`→222（stage0 链接 libc 实现；自编译产物内联系统调用，不依赖 libc/解释器）。
+- 生成代码约定：全部值 64 位；调用约定 x0..x7 传参、x0 返回；函数序言保存 x29/x30/x19/x20，分配 8192 字节帧（x19 为帧基址，x19+slot*8 本地槽，最多 1024 槽）；表达式求值使用 x0 累加 + 16 字节栈压栈/弹栈；分支/调用/返回 fixup 两遍回填。ELF64：ET_EXEC/EM_AARCH64，固定加载基址 `0x400000`，单 PT_LOAD（R|X，offset 0），代码起始文件偏移 120（0x78），`_start` 在全部函数之后发出：`bl main; mov x8,#93; svc #0`。无数据段、无重定位、无动态链接。
+- 编译器自身实现：固定 8 MiB `mmap` 匿名 arena；输入缓冲区 0x0..0x7E000，输出 ELF 缓冲区 0x80000 起，函数/常量/局部/返回·调用 fixup 表与状态块固定在 0x480000..0x500000 之后；ptr↔Int+`unsafe` 直接内存访问，避免在 stage2 依赖任何 H 运行时内建。词法/语法直接递归下降发码（无 AST），换行作为语句边界（TK_NL），缩进无关。
+
+### 9.2 自举链与验证（2026-12-26，aarch64-linux）
+
+- `python3 tests/selfhost/run_hsc_checks.py` → **39 passed / 0 failed**：
+  - stage0 `build/hydrogen` 以 `--include selfhost/sys.h` 构建 stage1（动态 FFI ELF）；stage1 读自身源码产出 stage2（41536 字节，md5 `8bd5a9740553e82de9ad786f715a55c2`）；stage2 产出 stage3；**stage2 == stage3 字节一致**；
+  - stage1/stage2/stage3 三份编译器对 `tests/selfhost/hsc/{exit42,arith_control,bool_bits,hello}.hydro` 产出的 ELF 逐字节一致，并且运行结果与参考 `hydrogen` 一致：exit42→退出码 42；arith_control（递归 fib + 算术/控制流）→20；bool_bits（`&& || !`、位运算、移位、比较）→22；hello（mmap+裸指针写入+write 系统调用）→stdout `hello!\n`、退出码 0；
+  - 所有产物经脚本校验：ELF64 LE、ET_EXEC、EM_AARCH64(183)、单 PT_LOAD(offset 0/vaddr 0x400000/filesz==len/align 0x1000)。
+- 复跑方式：`python3 tests/selfhost/run_hsc_checks.py`（非 aarch64-linux 宿主打印 SKIP 退出 0）。
+
+### 9.3 已知限制（MVP 边界，不是 2.0 完成）
+
+- **不是完整语言**：不支持 String/Float、struct/enum/match、数组/Map/Set、泛型/trait/impl、闭包、`for`/`loop`、import、println/read_file/write_file、panic/`?`、线程/GC/FFI 其它函数、x86-64/Windows 目标；仅 aarch64-linux 原生 ELF（固定基址、不可 PIE）。
+- **无诊断与错误恢复**：只置错误标记并返回 1；错误输入可能产生部分产物；无 `H0xxx`/JSON/源码位置输出；不等价于 M1 前端对齐。
+- **语义边界**：一般 H 的除法/取模零与移位计数越界 panic 未实现（直接使用 ARM64 sdiv/asrv 行为）；仅 8 字节指针读写，无 `*mut Bool` 字节视图、对齐/越界检查；`~` 一元、复合赋值、`?` 等未实现；函数参数上限 8、局部槽上限 1024、源码上限 516 KB、输出上限 4 MB；无注释块 `/* */`（仅 `//`）；换行作为语句边界（不保证分号/多语句同行组合）。
+- **不是 M2 gate**：完整 H 前端/后端/工具链、全量门禁、三平台与语言增量（M1/M2/M3）仍未完成；C++ 编译器继续作为 stage0/oracle 与 1.2.0 发布二进制。§6 的目录/进程/二进制缓冲/性能/诊断/跨平台能力对完整 H 编译器依然需要补齐。
+
+### 9.4 下一步
+
+1. 在 MVP-0 的固定 arena/直接发码经验上拆分模块，先补字节缓冲/String/数组与诊断输出，向 M1 的完整 H 前端和 `check --message-format=json` 差分推进。
+2. 扩展后端至更多 H 运行时（String/Array/Map/struct/enum/闭包/GC/FFI）与 x86-64-linux / x86-64-windows；保持 stage2·stage3 自举固定点与参考差分。
+3. 上述完成并通过 M2 gate 前，不宣布 2.0 正式版；语言增量（SPEC_2.0_DELTA）仍在 M3 推进。
