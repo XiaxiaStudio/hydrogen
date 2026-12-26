@@ -1,0 +1,46 @@
+// Array value semantics: copies on initialization, assignment, argument
+// passing, and return; mutating one copy never affects another.
+fn id(a: Array<Int>) -> Array<Int> {
+    return a
+}
+
+fn append(a: Array<Int>, x: Int) -> Array<Int> {
+    var b = a
+    b.push(x)
+    b[0] += 100
+    return b
+}
+
+fn choose(c: Bool, a: Array<String>, b: Array<String>) -> Array<String> {
+    if c { a } else { b }
+}
+
+fn main() {
+    var a = [1, 2, 3]
+    var b = a
+    b[0] = 99
+    b.push(4)
+    println("a={} {} {} b={} {} {}", a[0], a[1], a.len(), b[0], b[1], b.len())
+    let c = a
+    a[2] = 77
+    println("c2={} a2={}", c[2], a[2])
+    var d = [5, 6]
+    var e = [7, 8]
+    a = e
+    a[0] = 70
+    println("{} {} {} {}", e[0], a[0], e.len(), a.len())
+    var f = id(a)
+    f.push(9)
+    println("{} {}", a.len(), f.len())
+    let g = append(a, 10)
+    println("{} {} {} {}", a.len(), g.len(), g[0], g[g.len() - 1])
+    let s1 = ["x"]
+    let s2 = ["y"]
+    let s3 = choose(true, s1, s2)
+    let s4 = choose(false, s1, s2)
+    println("{} {} {} {}", s3[0], s4[0], s3.len(), s4.len())
+    var arr_s = ["hi"]
+    var arr_t = arr_s
+    arr_t[0] += "!"
+    println("{} {} {}", arr_s[0], arr_t[0], arr_s[0] == "hi")
+}

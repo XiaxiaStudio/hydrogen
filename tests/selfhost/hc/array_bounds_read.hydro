@@ -1,0 +1,6 @@
+// Reading past the end of an array panics like the reference runtime.
+fn main() {
+    let a = [1, 2, 3]
+    let i = 3
+    println("{}", a[i])
+}

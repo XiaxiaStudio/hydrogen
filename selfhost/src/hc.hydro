@@ -10,14 +10,32 @@
 // Usage:
 //   hc <input.hydro> -o <output>          (also: hc build <input.hydro> -o <out>)
 //
-// Supported H subset (M2 early vertical slice + String/for extension):
-//   * top-level `fn` declarations with Int/Bool/String/Unit parameters and
-//     return types (results in x0; arguments in x0..x7, at most 8 parameters)
-//   * `let` / `var` locals with inferred or annotated Int/Bool/String/Unit
-//     types; immutable String values are single-word pointers to immutable
-//     bytes (length at [ptr - 8]), so copying a String shares the bytes (the
-//     observable value semantics are unchanged because strings never mutate);
-//     `+` / `+=` on Strings allocate a fresh concatenated String
+// Supported H subset (M2 early vertical slice + String/for/Array extension):
+//   * top-level `fn` declarations with Int/Bool/String/Unit/Array<T> parameters
+//     and return types (results in x0; arguments in x0..x7, at most 8 params)
+//   * `let` / `var` locals with inferred or annotated Int/Bool/String/Unit/
+//     Array<T> types; immutable String values are single-word pointers to
+//     immutable bytes (length at [ptr - 8]), so copying a String shares the
+//     bytes (the observable value semantics are unchanged because strings
+//     never mutate); `+` / `+=` on Strings allocate a fresh concatenated String
+//   * heap-backed `Array<Int>`, `Array<Bool>` and `Array<String>` values:
+//     literals `[a, b, ...]` (element type inferred from the first element, or
+//     from an expected Array<T>), typed empty literals `[]` where an
+//     Array<T> is expected (let/var annotation, assignment target, function
+//     argument/return type, and tails of blocks/if/else in those positions),
+//     indexing read `a[i]`, index assignment `a[i] = v` and compound
+//     assignments `a[i] += v` etc., bounds checks (negative or >= len panic
+//     with the reference's "panic: array index out of bounds" and exit 101),
+//     `len(a)` / `a.len()`, `a.push(v)` growth, `for x in a` value iteration
+//     with break/continue/return, and H value semantics: arrays are deep-cloned
+//     on initialization, whole-variable assignment and argument passing (callee
+//     prologue); a returned array is moved out of a uniquely-owned local or
+//     parameter copy, so every mutable name owns its own buffer and mutating
+//     one copy never affects another.
+//     Mutating a `let` binding, a parameter, or an array being iterated by an
+//     active for-in loop is rejected at compile time. Nested arrays
+//     (`Array<Array<T>>`), `pop`, slicing, array equality/ordering and printing
+//     whole arrays are not supported in this slice.
 //   * integer, boolean and string literals, local variable reads
 //   * unary `-`, `!`, `~`; binary `+ - * / % & | ^ << >>`, comparisons
 //     `== != < <= > >=` (Int/Bool equality, Int + String ordering; String
@@ -26,12 +44,12 @@
 //   * `if` / `else if` / `else` as statement and as expression (yielding a
 //     value when both branches have the same type), block expressions
 //   * `while`, `loop`, `for i in a..b` / `for i in a..=b` over Int ranges
-//     (bounds evaluated once, loop variable immutable), `break`, `continue`,
-//     `return`
+//     (bounds evaluated once, loop variable immutable) and `for x in arr` over
+//     arrays, `break`, `continue`, `return`
 //   * direct calls to named functions, including recursion and mutual
 //     recursion; `exit(n)` and `main() -> Int` / `main()` exit codes
-//   * builtins `str(Int)`, `str(Bool)`, `str(String)`, `len(String)` and the
-//     method `s.len()` on String
+//   * builtins `str(Int)`, `str(Bool)`, `str(String)`, `len(String|Array<T>)`
+//     and the methods `s.len()` / `a.len()` and `a.push(v)` on mutable arrays
 //   * `print` / `println` / `eprint` / `eprintln` with Int, Bool or String
 //     argument values, or with a string literal format containing `{}`
 //     placeholders (`{{` / `}}` escapes) and Int/Bool/String arguments
@@ -42,21 +60,25 @@
 //     exit 101.
 //
 // Deliberately unsupported (reported as errors, never silently miscompiled):
-//   imports, structs/enums/traits/impls/consts/type aliases, generics, methods,
-//   closures, match, arrays/maps/sets, Float, casts, raw pointers/unsafe,
-//   non-range `for` loops, `panic`/`assert`/`format` and other builtins,
-//   functions with more than 8 parameters, and code that the simple type
-//   checker here rejects. Semantic analysis is done by the small type checker
-//   integrated in this file (sema.hydro is not called; there are no exposed
-//   semantic tables yet).
+//   imports, structs/enums/traits/impls/consts/type aliases, generics, user
+//   methods, closures, match, maps/sets, Float, casts, raw pointers/unsafe,
+//   non-range/array `for` loops (e.g. `for c in "abc"`), `panic`/`assert`/
+//   `format` and other builtins, functions with more than 8 parameters, and
+//   code that the simple type checker here rejects. Semantic analysis is done
+//   by the small type checker integrated in this file (sema.hydro is not
+//   called; there are no exposed semantic tables yet).
 //
-// Memory model: strings created at run time (`+`, `str(...)`, `.len()` does not
-// allocate) are bump-allocated from one 64 MiB anonymous mmap made in _start;
-// the heap top/limit live in x19/x20. There is no GC and no free: heap blocks
-// are never reclaimed (fine for bounded programs like the examples/fixtures in
-// this slice, not for long-running allocation loops). Exhausting the heap
-// panics with "panic: out of memory" and exit 101. Literal strings live in the
-// read-only data pool and allocate nothing.
+// Memory model: strings and arrays created at run time (`+`, `str(...)`,
+// array literals, array clones for value copies, `push` growth buffers) are
+// bump-allocated from one 64 MiB anonymous mmap made in _start; the heap
+// top/limit live in x19/x20. There is no GC and no free: heap blocks and
+// replaced array buffers are never reclaimed (fine for bounded programs like
+// the examples/fixtures in this slice, not for long-running allocation loops;
+// array copying is eager, so passing arrays to recursive functions allocates
+// O(size) per call). Exhausting the heap panics with "panic: out of memory"
+// and exit 101. Literal strings live in the read-only data pool and allocate
+// nothing. An array value is a pointer to a heap header { len, cap, data } (24
+// bytes) whose element slots are 8-byte words; `.len()`/`len` do not allocate.
 //
 // Calling convention (private to hc-generated code):
 //   * arguments 0..7 in x0..x7, result in x0 (Bools are 0/1)
@@ -87,6 +109,11 @@ const HC_TY_BOOL = 2
 const HC_TY_STRING = 3
 const HC_TY_NEVER = 4
 const HC_TY_ERR = 5
+// Array<T> tags for the supported element types (heap-backed, single-word
+// pointer to a header { len, cap, data }).
+const HC_TY_ARRAY_INT = 6
+const HC_TY_ARRAY_BOOL = 7
+const HC_TY_ARRAY_STRING = 8
 
 const HC_MAX_PARAMS = 8
 // Size of the anonymous mmap'd String heap created by _start (64 MiB of
@@ -121,9 +148,17 @@ struct Compiler {
     break_patches: Array<Int>,
     cont_marks: Array<Int>,
     cont_patches: Array<Int>,
+    // Local slots of arrays currently being iterated by an active for-in loop
+    // (used to reject mutation of the root variable while iterating, H0403).
+    iter_slots: Array<Int>,
     call_pos: Array<Int>,
     call_fn: Array<Int>,
     rt_alloc: Int,
+    rt_arr_new: Int,
+    rt_arr_clone: Int,
+    rt_arr_get: Int,
+    rt_arr_set: Int,
+    rt_arr_push: Int,
     rt_print_int: Int,
     rt_print_bool: Int,
     rt_print_str: Int,
@@ -137,6 +172,7 @@ struct Compiler {
     panic_mod: Int,
     panic_shift: Int,
     panic_oom: Int,
+    panic_oob: Int,
     failed: Bool,
     err_line: Int,
     err_col: Int,
@@ -174,10 +210,49 @@ fn hc_ty_name(t: Int) -> String {
     if t == HC_TY_STRING {
         return "String"
     }
+    if t == HC_TY_ARRAY_INT {
+        return "Array<Int>"
+    }
+    if t == HC_TY_ARRAY_BOOL {
+        return "Array<Bool>"
+    }
+    if t == HC_TY_ARRAY_STRING {
+        return "Array<String>"
+    }
     if t == HC_TY_NEVER {
         return "Never"
     }
     return "<error>"
+}
+
+fn hc_ty_is_array(t: Int) -> Bool {
+    return t == HC_TY_ARRAY_INT || t == HC_TY_ARRAY_BOOL || t == HC_TY_ARRAY_STRING
+}
+
+fn hc_ty_elem(t: Int) -> Int {
+    if t == HC_TY_ARRAY_INT {
+        return HC_TY_INT
+    }
+    if t == HC_TY_ARRAY_BOOL {
+        return HC_TY_BOOL
+    }
+    if t == HC_TY_ARRAY_STRING {
+        return HC_TY_STRING
+    }
+    return HC_TY_ERR
+}
+
+fn hc_ty_array(elem: Int) -> Int {
+    if elem == HC_TY_INT {
+        return HC_TY_ARRAY_INT
+    }
+    if elem == HC_TY_BOOL {
+        return HC_TY_ARRAY_BOOL
+    }
+    if elem == HC_TY_STRING {
+        return HC_TY_ARRAY_STRING
+    }
+    return HC_TY_ERR
 }
 
 fn hc_expr_kind_name(k: Int) -> String {
@@ -237,14 +312,35 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         return HC_TY_ERR
     }
     if ast_get( (*c).arena, node, TY_KIND) != TK_NAMED {
-        hc_fail(c, line, col, "unsupported type: only Int, Bool, String and Unit are supported in this slice")
-        return HC_TY_ERR
-    }
-    if ast_get( (*c).arena, node, TY_ARGS) != 0 {
-        hc_fail(c, line, col, "unsupported type: generic type arguments are not supported in this slice")
+        hc_fail(c, line, col, "unsupported type: only Int, Bool, String, Unit and Array<T> are supported in this slice")
         return HC_TY_ERR
     }
     let name = (*c).strings[ast_get( (*c).arena, node, TY_NAME)]
+    let targs = ast_get( (*c).arena, node, TY_ARGS)
+    if name == "Array" {
+        if targs == 0 {
+            hc_fail(c, line, col, "Array requires a type argument such as Array<Int>")
+            return HC_TY_ERR
+        }
+        if ast_list_len( (*c).arena, targs) != 1 {
+            hc_fail(c, line, col, "Array takes exactly one type argument in this slice")
+            return HC_TY_ERR
+        }
+        let elem_node = ast_get( (*c).arena, targs, L_VALUE)
+        let elem = hc_type_of(c, elem_node, line, col)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if elem != HC_TY_INT && elem != HC_TY_BOOL && elem != HC_TY_STRING {
+            hc_fail(c, line, col, "unsupported array element type " + hc_ty_name(elem) + ": Array elements must be Int, Bool or String in this slice")
+            return HC_TY_ERR
+        }
+        return hc_ty_array(elem)
+    }
+    if targs != 0 {
+        hc_fail(c, line, col, "unsupported type: generic type arguments are only supported for Array<T> in this slice")
+        return HC_TY_ERR
+    }
     if name == "Int" {
         return HC_TY_INT
     }
@@ -257,7 +353,7 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     if name == "Unit" {
         return HC_TY_UNIT
     }
-    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String and Unit")
+    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String, Unit and Array<T>")
     return HC_TY_ERR
 }
 
@@ -291,6 +387,19 @@ unsafe fn hc_pop_locals(c: *mut Compiler, n: Int) {
     while (*c).locals.len() > n {
         let _x = (*c).locals.pop()
     }
+}
+
+// True if `slot` is the local array variable of an active for-in loop (used
+// to reject mutating the iterated root variable while the loop is running).
+unsafe fn hc_slot_in_iters(c: *mut Compiler, slot: Int) -> Bool {
+    var i = 0
+    while i < (*c).iter_slots.len() {
+        if (*c).iter_slots[i] == slot {
+            return true
+        }
+        i += 1
+    }
+    return false
 }
 
 // Collect signatures of all top-level functions before emitting any code, so
@@ -353,8 +462,8 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             if (*c).failed {
                 return
             }
-            if pty != HC_TY_INT && pty != HC_TY_BOOL && pty != HC_TY_STRING {
-                hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(pty) + ": parameters must be Int, Bool or String in this slice")
+            if pty != HC_TY_INT && pty != HC_TY_BOOL && pty != HC_TY_STRING && !hc_ty_is_array(pty) {
+                hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(pty) + ": parameters must be Int, Bool, String or Array<T> in this slice")
                 return
             }
             (*c).fn_ptypes.push(pty)
@@ -591,6 +700,12 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         a64_emit_addr(a, 0, off)
         return HC_TY_STRING
     }
+    if kind == EK_ARRAY_LIT {
+        return hc_emit_array_lit(c, node, HC_TY_ERR)
+    }
+    if kind == EK_INDEX {
+        return hc_emit_index_read(c, node)
+    }
     if kind == EK_RANGE {
         hc_fail_node(c, node, "range expressions are only supported as for-loop bounds in this slice")
         return HC_TY_ERR
@@ -715,17 +830,154 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
     return HC_TY_ERR
 }
 
-// Emit an assignment expression. Only local-variable targets are supported.
-// Like the reference language, an assignment expression has type Unit (the
-// computed value is left in x0 but must not be relied on as a value).
+// Emit an expression in a context that expects `expected_ty`. Only empty
+// array literals use the expectation (to infer their element type); every
+// other expression is emitted normally.
+unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
+    if node != 0 && ast_kind( (*c).arena, node) == NK_EXPR {
+        let k = ast_get( (*c).arena, node, EX_KIND)
+        if k == EK_ARRAY_LIT {
+            return hc_emit_array_lit(c, node, expected_ty)
+        }
+        // Propagate the expectation into value-producing control-flow forms so
+        // typed empty arrays work inside if/else and block expressions.
+        if expected_ty != HC_TY_ERR {
+            if k == EK_IF {
+                return hc_emit_if_expected(c, node, expected_ty)
+            }
+            if k == EK_BLOCK {
+                return hc_compile_block_expected(c, ast_get( (*c).arena, node, EX_BLOCK), expected_ty)
+            }
+        }
+    }
+    return hc_emit_expr(c, node)
+}
+
+// Store register `val_reg` into the element at compile-time index `idx` of the
+// array whose header pointer lives in frame slot `arr_slot` (fills array
+// literals). Elements live in the heap data buffer at [header + 16].
+unsafe fn hc_array_store_const(c: *mut Compiler, arr_slot: Int, idx: Int, val_reg: Int) {
+    let a = addr_of_mut( (*c).asm)
+    hc_load_slot(c, arr_slot, 1) // x1 = header
+    a64_ldr_off(a, 1, 1, 16) // x1 = data pointer
+    let off = 8 * idx
+    if off <= 32760 {
+        a64_str_off(a, val_reg, 1, off)
+    } else {
+        a64_mov_imm(a, 16, off)
+        a64_add_reg(a, 1, 1, 16)
+        a64_str_off(a, val_reg, 1, 0)
+    }
+}
+
+// Emit an array literal `[e0, e1, ...]`. A non-empty literal infers its element
+// type from the first element unless `expected_ty` is an Array<T>; an empty
+// literal requires an expected Array<T> (annotation, assignment target,
+// function argument/return type, or a direct function-body tail). Elements are
+// evaluated left to right; all must have the same scalar element type. The
+// array is heap-allocated (bump allocator, never freed).
+unsafe fn hc_emit_array_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let args = ast_get(arena, node, EX_ARGS)
+    let n = ast_list_len(arena, args)
+    if n == 0 {
+        if !hc_ty_is_array(expected_ty) {
+            hc_fail_node(c, node, "cannot infer the element type of an empty array; add a type annotation")
+            return HC_TY_ERR
+        }
+        a64_mov_imm(a, 0, 0)
+        a64_mov_imm(a, 1, 0)
+        a64_bl(a, (*c).rt_arr_new)
+        return expected_ty
+    }
+    var elem_ty = HC_TY_ERR
+    if hc_ty_is_array(expected_ty) {
+        elem_ty = hc_ty_elem(expected_ty)
+    }
+    // Allocate the array (len = cap = n) and keep its header in a temp slot
+    // while elements are evaluated and stored.
+    a64_mov_imm(a, 0, n)
+    a64_mov_imm(a, 1, n)
+    a64_bl(a, (*c).rt_arr_new)
+    let arr_slot = (*c).nslots
+    (*c).nslots = arr_slot + 1
+    hc_store_slot(c, arr_slot, 0)
+    var cur = args
+    var i = 0
+    while cur != 0 {
+        let enode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let ety = hc_emit_expr(c, enode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if elem_ty == HC_TY_ERR {
+            // Infer from the first element; nested arrays are not supported.
+            if ety != HC_TY_INT && ety != HC_TY_BOOL && ety != HC_TY_STRING {
+                hc_fail_node(c, enode, "array literals in this slice support only Int, Bool or String elements, found " + hc_ty_name(ety))
+                return HC_TY_ERR
+            }
+            elem_ty = ety
+        } else if ety != elem_ty && ety != HC_TY_NEVER {
+            hc_fail_node(c, enode, "array literal element " + str(i + 1) + " has type " + hc_ty_name(ety) + ", expected " + hc_ty_name(elem_ty))
+            return HC_TY_ERR
+        }
+        hc_array_store_const(c, arr_slot, i, 0)
+        i += 1
+    }
+    hc_load_slot(c, arr_slot, 0)
+    return hc_ty_array(elem_ty)
+}
+
+// Index read `arr[idx]`: evaluate the array then the index, then call the
+// bounds-checked runtime getter (reference panic parity).
+unsafe fn hc_emit_index_read(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let base = ast_get(arena, node, EX_A)
+    let idx = ast_get(arena, node, EX_B)
+    let bty = hc_emit_expr(c, base)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !hc_ty_is_array(bty) {
+        hc_fail_node(c, node, "indexing is only supported on arrays in this slice, found " + hc_ty_name(bty))
+        return HC_TY_ERR
+    }
+    a64_str_pre_sp(a, 0)
+    let ity = hc_emit_expr(c, idx)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if ity != HC_TY_INT {
+        hc_fail_node(c, idx, "array index must be Int, found " + hc_ty_name(ity))
+        return HC_TY_ERR
+    }
+    a64_ldr_post_sp(a, 1) // x1 = array, x0 = index
+    a64_mov_reg(a, 2, 0)
+    a64_mov_reg(a, 0, 1)
+    a64_mov_reg(a, 1, 2)
+    a64_bl(a, (*c).rt_arr_get)
+    return hc_ty_elem(bty)
+}
+
+// Emit an assignment expression. Targets are local variables and (for arrays)
+// indexing into a mutable local array variable. Like the reference language,
+// an assignment expression has type Unit. Value semantics: assigning an array
+// clones the right-hand side; array elements are scalar (Int/Bool/String).
 unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
     let target = ast_get(arena, node, EX_A)
     let rhs = ast_get(arena, node, EX_B)
     let op = (*c).strings[ast_get(arena, node, EX_OP)]
-    if ast_get(arena, target, EX_KIND) != EK_IDENT {
-        hc_fail_node(c, node, "only assignment to local variables is supported in this slice")
+    let tkind = ast_get(arena, target, EX_KIND)
+    if tkind == EK_INDEX {
+        return hc_emit_index_assign(c, node, op)
+    }
+    if tkind != EK_IDENT {
+        hc_fail_node(c, node, "only assignment to local variables or array elements is supported in this slice")
         return HC_TY_ERR
     }
     let name = (*c).strings[ast_get(arena, target, EX_STR_VALUE)]
@@ -739,14 +991,22 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
         hc_fail_node(c, target, "cannot assign to immutable variable '" + name + "' (declare it with 'var')")
         return HC_TY_ERR
     }
+    if hc_slot_in_iters(c, lv.slot) {
+        hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is being iterated over by an active for loop")
+        return HC_TY_ERR
+    }
     if op == "=" {
-        let rty = hc_emit_expr(c, rhs)
+        let rty = hc_emit_expr_expected(c, rhs, lv.ty)
         if (*c).failed {
             return HC_TY_ERR
         }
         if rty != lv.ty && rty != HC_TY_NEVER {
             hc_fail_node(c, node, "assignment type mismatch: '" + name + "' has type " + hc_ty_name(lv.ty) + ", found " + hc_ty_name(rty))
             return HC_TY_ERR
+        }
+        if hc_ty_is_array(lv.ty) && ast_get(arena, rhs, EX_KIND) != EK_ARRAY_LIT {
+            // Deep copy on assignment; an array literal already produced a fresh array.
+            a64_bl(a, (*c).rt_arr_clone)
         }
         hc_store_slot(c, lv.slot, 0)
         return HC_TY_UNIT
@@ -795,6 +1055,10 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
         hc_store_slot(c, lv.slot, 0)
         return HC_TY_UNIT
     }
+    if hc_ty_is_array(lv.ty) {
+        hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for arrays in this slice")
+        return HC_TY_ERR
+    }
     if lv.ty != HC_TY_INT {
         hc_fail_node(c, node, "compound assignment '" + op + "' requires an Int variable; '" + name + "' has type " + hc_ty_name(lv.ty))
         return HC_TY_ERR
@@ -810,6 +1074,126 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_ERR
     }
     hc_store_slot(c, lv.slot, 0)
+    return HC_TY_UNIT
+}
+
+// Assignment to an array element: `a[i] = v`, `a[i] += v`, ... The base must
+// be a mutable local array variable that is not being iterated by an active
+// for loop. The base pointer and index are evaluated once into temporary
+// frame slots and reused for the read/modify/write of compound assignments.
+unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let target = ast_get(arena, node, EX_A)
+    let rhs = ast_get(arena, node, EX_B)
+    let base = ast_get(arena, target, EX_A)
+    let idx = ast_get(arena, target, EX_B)
+    if ast_get(arena, base, EX_KIND) != EK_IDENT {
+        hc_fail_node(c, target, "only indexing into a local array variable is supported as an assignment target in this slice")
+        return HC_TY_ERR
+    }
+    let name = (*c).strings[ast_get(arena, base, EX_STR_VALUE)]
+    let li = hc_find_local(c, name)
+    if li < 0 {
+        hc_fail_node(c, base, "assignment to unknown variable '" + name + "'")
+        return HC_TY_ERR
+    }
+    let lv = (*c).locals[li]
+    if !hc_ty_is_array(lv.ty) {
+        hc_fail_node(c, target, "indexed assignment requires an array variable; '" + name + "' has type " + hc_ty_name(lv.ty))
+        return HC_TY_ERR
+    }
+    if !lv.mutable {
+        hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is immutable")
+        return HC_TY_ERR
+    }
+    if hc_slot_in_iters(c, lv.slot) {
+        hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is being iterated over by an active for loop")
+        return HC_TY_ERR
+    }
+    let elem_ty = hc_ty_elem(lv.ty)
+    let sa = (*c).nslots
+    (*c).nslots = sa + 1
+    let sb = (*c).nslots
+    (*c).nslots = sb + 1
+    hc_load_slot(c, lv.slot, 0)
+    hc_store_slot(c, sa, 0)
+    let ity = hc_emit_expr(c, idx)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if ity != HC_TY_INT && ity != HC_TY_NEVER {
+        hc_fail_node(c, idx, "array index must be Int, found " + hc_ty_name(ity))
+        return HC_TY_ERR
+    }
+    hc_store_slot(c, sb, 0)
+    if op == "=" {
+        let rty = hc_emit_expr(c, rhs)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty != elem_ty && rty != HC_TY_NEVER {
+            hc_fail_node(c, node, "assignment to array element type mismatch: expected " + hc_ty_name(elem_ty) + ", found " + hc_ty_name(rty))
+            return HC_TY_ERR
+        }
+        a64_mov_reg(a, 2, 0) // value
+        hc_load_slot(c, sb, 1) // index
+        hc_load_slot(c, sa, 0) // array
+        a64_bl(a, (*c).rt_arr_set)
+        return HC_TY_UNIT
+    }
+    // Compound assignment: map the operator, read the old element, apply the
+    // binary op to the new right-hand side, then store the result.
+    var base_op = ""
+    if op == "+=" {
+        base_op = "+"
+    } else if op == "-=" {
+        base_op = "-"
+    } else if op == "*=" {
+        base_op = "*"
+    } else if op == "/=" {
+        base_op = "/"
+    } else if op == "%=" {
+        base_op = "%"
+    } else if op == "&=" {
+        base_op = "&"
+    } else if op == "|=" {
+        base_op = "|"
+    } else if op == "^=" {
+        base_op = "^"
+    } else if op == "<<=" {
+        base_op = "<<"
+    } else if op == ">>=" {
+        base_op = ">>"
+    } else {
+        hc_fail_node(c, node, "unsupported assignment operator '" + op + "' in this slice")
+        return HC_TY_ERR
+    }
+    if elem_ty == HC_TY_STRING {
+        if op != "+=" {
+            hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for String elements in this slice (only '+=')")
+            return HC_TY_ERR
+        }
+    } else if elem_ty != HC_TY_INT {
+        hc_fail_node(c, node, "compound assignment '" + op + "' requires Int or String elements; element type is " + hc_ty_name(elem_ty))
+        return HC_TY_ERR
+    }
+    hc_load_slot(c, sa, 0)
+    hc_load_slot(c, sb, 1)
+    a64_bl(a, (*c).rt_arr_get)
+    a64_str_pre_sp(a, 0) // push the old element value
+    let rty = hc_emit_expr(c, rhs)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let _res = hc_emit_binop(c, base_op, elem_ty, rty, node)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    a64_mov_reg(a, 2, 0)
+    hc_load_slot(c, sb, 1)
+    hc_load_slot(c, sa, 0)
+    a64_bl(a, (*c).rt_arr_set)
     return HC_TY_UNIT
 }
 
@@ -1043,7 +1427,11 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
             a64_ldur(a, 0, 0,-8)
             return HC_TY_INT
         }
-        hc_fail_node(c, anode, "len() is only supported on String in this slice, found " + hc_ty_name(ty))
+        if hc_ty_is_array(ty) {
+            a64_ldr_off(a, 0, 0, 0)
+            return HC_TY_INT
+        }
+        hc_fail_node(c, anode, "len() is only supported on String and arrays in this slice, found " + hc_ty_name(ty))
         return HC_TY_ERR
     }
     let fidx = hc_find_func(c, name)
@@ -1063,11 +1451,11 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     while cur != 0 {
         let anode = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
-        let aty = hc_emit_expr(c, anode)
+        let pty = (*c).fn_ptypes[pstart + k]
+        let aty = hc_emit_expr_expected(c, anode, pty)
         if (*c).failed {
             return HC_TY_ERR
         }
-        let pty = (*c).fn_ptypes[pstart + k]
         if aty != pty && aty != HC_TY_NEVER {
             hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + name + "': expected " + hc_ty_name(pty) + ", found " + hc_ty_name(aty))
             return HC_TY_ERR
@@ -1086,8 +1474,11 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     return (*c).fn_ret[fidx]
 }
 
-// Emit a method call expression. Only `s.len()` on String with no arguments is
-// supported in this slice; other methods are rejected.
+// Emit a method call expression. Supported methods in this slice:
+//   * `s.len()` on String and `a.len()` on Array<T> (no arguments)
+//   * `a.push(v)` on a mutable local Array<T> variable (appends, growing the
+//     heap buffer in place; requires `var` and forbids mutating an array that
+//     an enclosing for-in loop is iterating)
 unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -1095,28 +1486,86 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
     let mname = (*c).strings[ast_get(arena, node, EX_OP)]
     let margs = ast_get(arena, node, EX_ARGS)
     let argc = ast_list_len(arena, margs)
-    if mname != "len" {
-        hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (only String.len() is supported)")
+    if mname == "len" {
+        if argc != 0 {
+            hc_fail_node(c, node, "len() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_STRING {
+            a64_ldur(a, 0, 0,-8)
+            return HC_TY_INT
+        }
+        if hc_ty_is_array(rty) {
+            a64_ldr_off(a, 0, 0, 0)
+            return HC_TY_INT
+        }
+        hc_fail_node(c, node, "method 'len' is only supported on String and arrays in this slice, found " + hc_ty_name(rty))
         return HC_TY_ERR
     }
-    if argc != 0 {
-        hc_fail_node(c, node, "String.len() takes no arguments, found " + str(argc))
-        return HC_TY_ERR
+    if mname == "push" {
+        if argc != 1 {
+            hc_fail_node(c, node, "push() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        if ast_get(arena, recv, EX_KIND) != EK_IDENT {
+            hc_fail_node(c, recv, "push() is only supported on a local array variable in this slice")
+            return HC_TY_ERR
+        }
+        let name = (*c).strings[ast_get(arena, recv, EX_STR_VALUE)]
+        let li = hc_find_local(c, name)
+        if li < 0 {
+            hc_fail_node(c, recv, "unknown variable '" + name + "'")
+            return HC_TY_ERR
+        }
+        let lv = (*c).locals[li]
+        if !hc_ty_is_array(lv.ty) {
+            hc_fail_node(c, recv, "push() is only supported on arrays in this slice, found " + hc_ty_name(lv.ty))
+            return HC_TY_ERR
+        }
+        if !lv.mutable {
+            hc_fail_node(c, node, "cannot mutate receiver of mutating method 'push': '" + name + "' is immutable")
+            return HC_TY_ERR
+        }
+        if hc_slot_in_iters(c, lv.slot) {
+            hc_fail_node(c, node, "cannot mutate receiver of mutating method 'push': '" + name + "' is being iterated over by an active for loop")
+            return HC_TY_ERR
+        }
+        // Evaluate the receiver (load its array pointer) first, then the value.
+        hc_load_slot(c, lv.slot, 0)
+        a64_str_pre_sp(a, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr(c, anode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let ety = hc_ty_elem(lv.ty)
+        if aty != ety && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "push() argument type mismatch: expected " + hc_ty_name(ety) + ", found " + hc_ty_name(aty))
+            return HC_TY_ERR
+        }
+        a64_ldr_post_sp(a, 1) // x1 = array, x0 = value
+        a64_mov_reg(a, 2, 0)
+        a64_mov_reg(a, 0, 1)
+        a64_mov_reg(a, 1, 2)
+        a64_bl(a, (*c).rt_arr_push)
+        return HC_TY_UNIT
     }
-    let rty = hc_emit_expr(c, recv)
-    if (*c).failed {
-        return HC_TY_ERR
-    }
-    if rty != HC_TY_STRING {
-        hc_fail_node(c, node, "method 'len' is only supported on String in this slice, found " + hc_ty_name(rty))
-        return HC_TY_ERR
-    }
-    a64_ldur(a, 0, 0,-8)
-    return HC_TY_INT
+    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (only len() and Array.push() are supported)")
+    return HC_TY_ERR
 }
 
 // Emit an if/else expression or statement.
 unsafe fn hc_emit_if(c: *mut Compiler, node: Int) -> Int {
+    return hc_emit_if_expected(c, node, HC_TY_ERR)
+}
+
+// `hc_emit_if_expected` additionally carries the expected result type into both
+// branches so empty array literals in branch tails can infer their element type.
+unsafe fn hc_emit_if_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
     let cond = ast_get(arena, node, EX_A)
@@ -1130,7 +1579,7 @@ unsafe fn hc_emit_if(c: *mut Compiler, node: Int) -> Int {
     }
     let zph = a64_cbz_ph(a, 0)
     let then_block = ast_get(arena, node, EX_BLOCK)
-    let tty = hc_compile_block(c, then_block)
+    let tty = hc_compile_block_expected(c, then_block, expected_ty)
     if (*c).failed {
         return HC_TY_ERR
     }
@@ -1150,9 +1599,9 @@ unsafe fn hc_emit_if(c: *mut Compiler, node: Int) -> Int {
     var ety = HC_TY_UNIT
     let ek = ast_get(arena, else_node, EX_KIND)
     if ek == EK_IF {
-        ety = hc_emit_expr(c, else_node)
+        ety = hc_emit_expr_expected(c, else_node, expected_ty)
     } else if ek == EK_BLOCK {
-        ety = hc_compile_block(c, ast_get(arena, else_node, EX_BLOCK))
+        ety = hc_compile_block_expected(c, ast_get(arena, else_node, EX_BLOCK), expected_ty)
     } else {
         hc_fail_node(c, else_node, "internal error: unexpected else expression")
         return HC_TY_ERR
@@ -1212,6 +1661,12 @@ unsafe fn hc_patch_cont(c: *mut Compiler, start: Int, target: Int) {
 // variable scope. Returns the block's type: the tail expression's type, NEVER
 // when the last statement diverges and there is no tail, or Unit otherwise.
 unsafe fn hc_compile_block(c: *mut Compiler, node: Int) -> Int {
+    return hc_compile_block_expected(c, node, HC_TY_ERR)
+}
+
+// `hc_compile_block_expected` compiles the statements normally and passes
+// `tail_expected` to the tail expression (for typed empty array literals).
+unsafe fn hc_compile_block_expected(c: *mut Compiler, node: Int, tail_expected: Int) -> Int {
     let arena = (*c).arena
     if node == 0 {
         return HC_TY_UNIT
@@ -1235,7 +1690,7 @@ unsafe fn hc_compile_block(c: *mut Compiler, node: Int) -> Int {
     let tail = ast_get(arena, node, BL_TAIL)
     var result = HC_TY_UNIT
     if tail != 0 {
-        result = hc_emit_expr(c, tail)
+        result = hc_emit_expr_expected(c, tail, tail_expected)
         if (*c).failed {
             hc_pop_locals(c, saved)
             return HC_TY_ERR
@@ -1309,80 +1764,163 @@ unsafe fn hc_emit_loop_stmt(c: *mut Compiler, snode: Int) -> Int {
     return HC_TY_UNIT
 }
 
-// Emit a `for name in lo..hi` / `for name in lo..=hi` loop over an Int range.
-// Both bounds are evaluated once, left to right, before the first iteration
-// (matching H's range semantics), the loop variable is an immutable Int local,
-// `continue` jumps to the increment step and `break`/`return` leave the loop.
-// Ranges over anything other than Int are rejected in this slice.
+// Emit a for loop. Supported forms:
+//   * Int ranges: `for i in a..b` / `for i in a..=b`; both bounds are
+//     evaluated once, left to right, before the first iteration.
+//   * Array value iteration: `for x in arr`; the iterable expression is
+//     evaluated once and the loop variable receives each element by value
+//     (Int/Bool/String) from index 0 up to len - 1.
+// The loop variable is an immutable local scoped to the loop; `continue`
+// jumps to the increment step, `break`/`return` leave the loop. Mutating the
+// root array variable of a for-in loop (whole-variable assignment, index
+// assignment or push) is rejected while the body is being compiled (H0403).
 unsafe fn hc_emit_for(c: *mut Compiler, snode: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
     let iter = ast_get(arena, snode, SM_ITER_EXPR)
-    if iter == 0 || ast_kind(arena, iter) != NK_EXPR || ast_get(arena, iter, EX_KIND) != EK_RANGE {
-        hc_fail_node(c, snode, "for loops are only supported over Int ranges (a..b / a..=b) in this slice")
+    if iter == 0 || ast_kind(arena, iter) != NK_EXPR {
+        hc_fail_node(c, snode, "for loops are only supported over Int ranges or arrays in this slice")
         return HC_TY_ERR
     }
-    let lo = ast_get(arena, iter, EX_A)
-    let hi = ast_get(arena, iter, EX_B)
-    var inclusive = false
-    if ast_get(arena, iter, EX_INCLUSIVE) != 0 {
-        inclusive = true
+    let vname = (*c).strings[ast_get(arena, snode, SM_ITER_NAME)]
+    if ast_get(arena, iter, EX_KIND) == EK_RANGE {
+        // ---- Int range ----
+        let lo = ast_get(arena, iter, EX_A)
+        let hi = ast_get(arena, iter, EX_B)
+        var inclusive = false
+        if ast_get(arena, iter, EX_INCLUSIVE) != 0 {
+            inclusive = true
+        }
+        // Hidden frame slots: the loop variable and the (once-evaluated) end bound.
+        let var_slot = (*c).nslots
+        (*c).nslots = var_slot + 1
+        let end_slot = (*c).nslots
+        (*c).nslots = end_slot + 1
+        // The loop variable is immutable and scoped to the whole for statement;
+        // it is already visible while the range bounds are evaluated (matching
+        // the reference: the start expression reads it as 0, and the end
+        // expression reads the start value just stored into it).
+        let saved = (*c).locals.len()
+        (*c).locals.push(LocalVar { name: vname, ty: HC_TY_INT, slot: var_slot, mutable: false })
+        a64_mov_imm(a, 0, 0)
+        hc_store_slot(c, var_slot, 0)
+        let loty = hc_emit_expr(c, lo)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if loty != HC_TY_INT {
+            hc_fail_node(c, lo, "range start must be Int, found " + hc_ty_name(loty))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, var_slot, 0)
+        let hity = hc_emit_expr(c, hi)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if hity != HC_TY_INT {
+            hc_fail_node(c, hi, "range end must be Int, found " + hc_ty_name(hity))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, end_slot, 0)
+        // Condition: continue while i < end (exclusive) or i <= end (inclusive).
+        let top = a64_here(a)
+        hc_load_slot(c, var_slot, 0)
+        hc_load_slot(c, end_slot, 1)
+        a64_cmp(a, 0, 1)
+        if inclusive {
+            a64_cset(a, 0, 13) // LE
+        } else {
+            a64_cset(a, 0, 11) // LT
+        }
+        let zph = a64_cbz_ph(a, 0)
+        let bstart = (*c).break_patches.len()
+        let cstart = (*c).cont_patches.len()
+        (*c).cont_marks.push(cstart)
+        let body = ast_get(arena, snode, SM_BLOCK)
+        let _bt = hc_compile_block(c, body)
+        let _popped = (*c).cont_marks.pop()
+        // Increment step: `continue` branches here, then i += 1 and back to the top.
+        let inc = a64_here(a)
+        hc_patch_cont(c, cstart, inc)
+        hc_load_slot(c, var_slot, 0)
+        a64_add_imm(a, 0, 0, 1)
+        hc_store_slot(c, var_slot, 0)
+        a64_b(a, top)
+        let end = a64_here(a)
+        a64_patch_cbz(a, zph, end, 0)
+        hc_patch_breaks(c, bstart, end)
+        hc_pop_locals(c, saved)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        return HC_TY_UNIT
     }
-    // Hidden frame slots: the loop variable and the (once-evaluated) end bound.
+    // ---- Array value iteration ----
+    // Resolve a simple local-variable iterable for the H0403 root tracking
+    // before the loop variable is pushed (so `for a in a` iterates the outer a).
+    var root_slot = -1
+    if ast_get(arena, iter, EX_KIND) == EK_IDENT {
+        let rname = (*c).strings[ast_get(arena, iter, EX_STR_VALUE)]
+        let rli = hc_find_local(c, rname)
+        if rli >= 0 {
+            if hc_ty_is_array( (*c).locals[rli].ty) {
+                root_slot = (*c).locals[rli].slot
+            }
+        }
+    }
+    let ity = hc_emit_expr(c, iter)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !hc_ty_is_array(ity) {
+        hc_fail_node(c, iter, "for loops are only supported over Int ranges or arrays in this slice, found " + hc_ty_name(ity))
+        return HC_TY_ERR
+    }
+    let elem_ty = hc_ty_elem(ity)
+    // Hidden slots: iterated array pointer, element index, loop variable.
+    let arr_slot = (*c).nslots
+    (*c).nslots = arr_slot + 1
+    let idx_slot = (*c).nslots
+    (*c).nslots = idx_slot + 1
     let var_slot = (*c).nslots
     (*c).nslots = var_slot + 1
-    let end_slot = (*c).nslots
-    (*c).nslots = end_slot + 1
-    // The loop variable is immutable and scoped to the whole for statement; it
-    // is already visible while the range bounds are evaluated (matching the
-    // reference: the start expression reads it as 0, and the end expression
-    // reads the start value just stored into it).
-    let saved = (*c).locals.len()
-    let vname = (*c).strings[ast_get(arena, snode, SM_ITER_NAME)]
-    (*c).locals.push(LocalVar { name: vname, ty: HC_TY_INT, slot: var_slot, mutable: false })
+    hc_store_slot(c, arr_slot, 0)
     a64_mov_imm(a, 0, 0)
-    hc_store_slot(c, var_slot, 0)
-    let loty = hc_emit_expr(c, lo)
-    if (*c).failed {
-        return HC_TY_ERR
-    }
-    if loty != HC_TY_INT {
-        hc_fail_node(c, lo, "range start must be Int, found " + hc_ty_name(loty))
-        return HC_TY_ERR
-    }
-    hc_store_slot(c, var_slot, 0)
-    let hity = hc_emit_expr(c, hi)
-    if (*c).failed {
-        return HC_TY_ERR
-    }
-    if hity != HC_TY_INT {
-        hc_fail_node(c, hi, "range end must be Int, found " + hc_ty_name(hity))
-        return HC_TY_ERR
-    }
-    hc_store_slot(c, end_slot, 0)
-    // Condition: continue while i < end (exclusive) or i <= end (inclusive).
+    hc_store_slot(c, idx_slot, 0)
+    let saved = (*c).locals.len()
+    (*c).locals.push(LocalVar { name: vname, ty: elem_ty, slot: var_slot, mutable: false })
+    // Condition: idx < len(arr). The iterated array cannot be mutated through a
+    // root variable while the loop runs, so its length is stable.
     let top = a64_here(a)
-    hc_load_slot(c, var_slot, 0)
-    hc_load_slot(c, end_slot, 1)
-    a64_cmp(a, 0, 1)
-    if inclusive {
-        a64_cset(a, 0, 13) // LE
-    } else {
-        a64_cset(a, 0, 11) // LT
-    }
+    hc_load_slot(c, arr_slot, 0)
+    a64_ldr_off(a, 0, 0, 0) // len
+    hc_load_slot(c, idx_slot, 1)
+    a64_cmp(a, 1, 0)
+    a64_cset(a, 0, 11) // LT
     let zph = a64_cbz_ph(a, 0)
+    // Load the current element into the loop variable slot.
+    hc_load_slot(c, arr_slot, 0)
+    hc_load_slot(c, idx_slot, 1)
+    a64_bl(a, (*c).rt_arr_get)
+    hc_store_slot(c, var_slot, 0)
     let bstart = (*c).break_patches.len()
     let cstart = (*c).cont_patches.len()
     (*c).cont_marks.push(cstart)
+    if root_slot >= 0 {
+        (*c).iter_slots.push(root_slot)
+    }
     let body = ast_get(arena, snode, SM_BLOCK)
     let _bt = hc_compile_block(c, body)
     let _popped = (*c).cont_marks.pop()
-    // Increment step: `continue` branches here, then i += 1 and back to the top.
+    if root_slot >= 0 {
+        let _x = (*c).iter_slots.pop()
+    }
+    // Increment step: `continue` branches here, then idx += 1 and back to the top.
     let inc = a64_here(a)
     hc_patch_cont(c, cstart, inc)
-    hc_load_slot(c, var_slot, 0)
+    hc_load_slot(c, idx_slot, 0)
     a64_add_imm(a, 0, 0, 1)
-    hc_store_slot(c, var_slot, 0)
+    hc_store_slot(c, idx_slot, 0)
     a64_b(a, top)
     let end = a64_here(a)
     a64_patch_cbz(a, zph, end, 0)
@@ -1406,28 +1944,43 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
     if kind == SK_LET || kind == SK_VAR {
         let sname = (*c).strings[ast_get(arena, snode, SM_NAME)]
         let init = ast_get(arena, snode, SM_EXPR)
-        let ity = hc_emit_expr(c, init)
-        if (*c).failed {
-            return HC_TY_ERR
-        }
         let ann = ast_get(arena, snode, SM_TYPE_ANN)
-        var vty = ity
+        var ann_ty = HC_TY_ERR
         if ann != 0 {
-            let aty = hc_type_of(c, ann, ast_line(arena, snode), ast_col(arena, snode))
+            ann_ty = hc_type_of(c, ann, ast_line(arena, snode), ast_col(arena, snode))
             if (*c).failed {
                 return HC_TY_ERR
             }
-            if ity != aty && ity != HC_TY_NEVER {
-                hc_fail_node(c, snode, "type mismatch in declaration of '" + sname + "': expected " + hc_ty_name(aty) + ", found " + hc_ty_name(ity))
+        }
+        // With an annotation, pass it as the expected type of the initializer so
+        // typed empty array literals (also inside if/else or block expressions)
+        // infer their element type from the annotation.
+        var init_expected = HC_TY_ERR
+        if ann != 0 {
+            init_expected = ann_ty
+        }
+        let ity = hc_emit_expr_expected(c, init, init_expected)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        var vty = ity
+        if ann != 0 {
+            if ity != ann_ty && ity != HC_TY_NEVER {
+                hc_fail_node(c, snode, "type mismatch in declaration of '" + sname + "': expected " + hc_ty_name(ann_ty) + ", found " + hc_ty_name(ity))
                 return HC_TY_ERR
             }
-            vty = aty
+            vty = ann_ty
         } else if ity == HC_TY_NEVER {
             hc_fail_node(c, snode, "cannot bind a diverging expression to '" + sname + "'; add a type annotation")
             return HC_TY_ERR
         }
         if vty == HC_TY_ERR || vty == HC_TY_NEVER {
             return HC_TY_ERR
+        }
+        // Value semantics: copying an array into a new local deep-clones it.
+        // An array literal already produced a fresh array and needs no clone.
+        if hc_ty_is_array(vty) && ast_get(arena, init, EX_KIND) != EK_ARRAY_LIT {
+            a64_bl(addr_of_mut( (*c).asm), (*c).rt_arr_clone)
         }
         let slot = (*c).nslots
         (*c).nslots = slot + 1
@@ -1447,7 +2000,7 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
         let ret = (*c).cur_ret
         let e = ast_get(arena, snode, SM_EXPR)
         if e != 0 {
-            let et = hc_emit_expr(c, e)
+            let et = hc_emit_expr_expected(c, e, ret)
             if (*c).failed {
                 return HC_TY_ERR
             }
@@ -1533,6 +2086,9 @@ unsafe fn hc_reset_fn_state(c: *mut Compiler) {
     while (*c).cont_patches.len() > 0 {
         let _x = (*c).cont_patches.pop()
     }
+    while (*c).iter_slots.len() > 0 {
+        let _x = (*c).iter_slots.pop()
+    }
 }
 
 unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
@@ -1572,8 +2128,27 @@ unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
         hc_store_slot(c, si, si)
         si += 1
     }
+    // Value semantics: array parameters are deep-cloned into their own slots,
+    // so the callee owns a private copy (returning it cannot alias the caller).
+    var ci = 0
+    while ci < nparams {
+        let pty_i = (*c).fn_ptypes[pstart + ci]
+        if hc_ty_is_array(pty_i) {
+            hc_load_slot(c, ci, 0)
+            a64_bl(a, (*c).rt_arr_clone)
+            hc_store_slot(c, ci, 0)
+        }
+        ci += 1
+    }
     let body = ast_get(arena, fnode, FN_BODY)
-    let bt = hc_compile_block(c, body)
+    // Array-returning functions provide their return type as the expected type
+    // of the body tail, so typed empty literals (`[]`) infer their element type
+    // in tail positions (including if/else and block tails).
+    var body_expected = HC_TY_ERR
+    if hc_ty_is_array( (*c).cur_ret) {
+        body_expected = (*c).cur_ret
+    }
+    let bt = hc_compile_block_expected(c, body, body_expected)
     if (*c).failed {
         return
     }
@@ -1680,7 +2255,13 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).panic_mod = hc_rt_panic(a, "modulo by zero")
     (*c).panic_shift = hc_rt_panic(a, "shift count out of range (expected 0..63)")
     (*c).panic_oom = hc_rt_panic(a, "out of memory")
+    (*c).panic_oob = hc_rt_panic(a, "array index out of bounds")
     (*c).rt_alloc = hc_rt_alloc(a, (*c).panic_oom)
+    (*c).rt_arr_new = hc_rt_arr_new(a, (*c).rt_alloc)
+    (*c).rt_arr_clone = hc_rt_arr_clone(a, (*c).rt_alloc)
+    (*c).rt_arr_get = hc_rt_arr_get(a, (*c).panic_oob)
+    (*c).rt_arr_set = hc_rt_arr_set(a, (*c).panic_oob)
+    (*c).rt_arr_push = hc_rt_arr_push(a, (*c).rt_alloc)
     (*c).rt_print_int = hc_rt_print_int(a)
     (*c).rt_print_bool = hc_rt_print_bool(a)
     (*c).rt_print_str = hc_rt_print_str(a)
@@ -1781,9 +2362,15 @@ fn main() -> Int {
         break_patches: [],
         cont_marks: [],
         cont_patches: [],
+        iter_slots: [],
         call_pos: [],
         call_fn: [],
         rt_alloc: 0,
+        rt_arr_new: 0,
+        rt_arr_clone: 0,
+        rt_arr_get: 0,
+        rt_arr_set: 0,
+        rt_arr_push: 0,
         rt_print_int: 0,
         rt_print_bool: 0,
         rt_print_str: 0,
@@ -1797,6 +2384,7 @@ fn main() -> Int {
         panic_mod: 0,
         panic_shift: 0,
         panic_oom: 0,
+        panic_oob: 0,
         failed: false,
         err_line: 1,
         err_col: 1,

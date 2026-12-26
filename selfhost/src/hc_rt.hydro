@@ -2,8 +2,8 @@
 //
 // The generated programs use only Linux syscalls (write = 64, exit_group = 94,
 // mmap = 222) and carry these small hand-encoded AArch64 routines for printing,
-// String operations and panic reporting. No libc, GC, or external allocator is
-// involved.
+// String operations, heap Array operations and panic reporting. No libc, GC,
+// or external allocator is involved.
 //
 // Calling convention used by the helpers:
 //   hc_rt_alloc      : x0 = size -> x0 = 8-byte-aligned block address.
@@ -20,11 +20,21 @@
 //   hc_rt_str_cmp    : x0 = a, x1 = b -> x0 = -1/0/1 (unsigned byte order)
 //   hc_rt_i64_to_str : x0 = Int -> x0 = fresh String with its decimal form
 //   hc_rt_bool_to_str: x0 = Bool -> x0 = String ("true" / "false")
+//   hc_rt_arr_new    : x0 = len, x1 = cap -> x0 = new heap Array header
+//   hc_rt_arr_clone  : x0 = array -> x0 = fresh deep-copied array
+//   hc_rt_arr_get    : x0 = array, x1 = index -> x0 = element (bounds-checked)
+//   hc_rt_arr_set    : x0 = array, x1 = index, x2 = value (bounds-checked)
+//   hc_rt_arr_push   : x0 = array, x1 = value -> append, growing if needed
 //   panic stubs      : write "panic: <msg>\n" to fd 2, then exit_group(101)
 //
 // String layout (single-word value): x0 points at the first byte; the u64 byte
 // length lives at [x0 - 8]. Literal strings are laid out in the read-only data
 // pool by a64_add_string; heap strings are allocated with an 8-byte header.
+//
+// Array layout (single-word value): x0 points at a 24-byte heap header holding
+// { len, cap, data pointer }; `data` holds `cap` 8-byte element slots. Array
+// helpers never free or reuse memory (bump allocator, no GC); see the array
+// runtime section below for details.
 
 import "a64.hydro"
 
@@ -346,6 +356,197 @@ fn hc_rt_alloc(a: *mut Asm, oom_off: Int) -> Int {
     a64_bcond(a, 8, oom_off) // b.hi (unsigned): new top > heap end -> OOM
     a64_mov_reg(a, 0, 19)
     a64_mov_reg(a, 19, 1)
+    a64_ret(a)
+    return start
+}
+
+// ---------------------------------------------------------------------------
+// Array runtime (heap-backed, element-type agnostic 8-byte slots)
+// ---------------------------------------------------------------------------
+//
+// Layout of an array object (one heap allocation):
+//   [0]  = len (number of live elements)
+//   [8]  = cap (number of allocated element slots)
+//   [16] = data pointer (cap slots, each 8 bytes: Int raw, Bool 0/1, or a
+//          String pointer; Strings are immutable so sharing their pointers is
+//          a valid deep copy for the supported element types)
+// The compiler clones arrays at every value copy (let/var initializer,
+// assignment, function parameter prologue); `push` grows the data buffer in
+// place and never moves the header, so all clones stay independent and the
+// array variable's stored pointer never changes.
+//
+// All helpers below follow the conventions of this file: arguments in
+// x0/x1/x2, result in x0, x30 saved around calls to the allocator, and all
+// live state across an allocator call kept in x3..x18 (the allocator only
+// clobbers x0, x1, x2 and x19).
+
+// Create an array with `len` live elements and `cap` allocated slots; the
+// element slots are left uninitialized (array literals fill them).
+fn hc_rt_arr_new(a: *mut Asm, alloc_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30)
+    a64_mov_reg(a, 3, 0) // len
+    a64_mov_reg(a, 4, 1) // cap
+    a64_mov_imm(a, 0, 24) // header size
+    a64_bl(a, alloc_off)
+    a64_mov_reg(a, 5, 0) // header
+    a64_mov_reg(a, 6, 4) // x6 = cap * 8
+    a64_add_reg(a, 6, 6, 6)
+    a64_add_reg(a, 6, 6, 6)
+    a64_add_reg(a, 6, 6, 6)
+    a64_mov_reg(a, 0, 6)
+    a64_bl(a, alloc_off)
+    a64_mov_reg(a, 7, 0) // data
+    a64_str_off(a, 3, 5, 0) // [hdr] = len
+    a64_str_off(a, 4, 5, 8) // [hdr + 8] = cap
+    a64_str_off(a, 7, 5, 16) // [hdr + 16] = data
+    a64_mov_reg(a, 0, 5)
+    a64_ldr_post_sp(a, 30)
+    a64_ret(a)
+    return start
+}
+
+// Deep copy an array: fresh header with cap = len and a fresh data buffer whose
+// slots are copied from the source. Used for value semantics on every copy.
+fn hc_rt_arr_clone(a: *mut Asm, alloc_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30)
+    a64_mov_reg(a, 3, 0) // src
+    a64_ldr_off(a, 4, 3, 0) // len
+    a64_mov_imm(a, 0, 24) // header size
+    a64_bl(a, alloc_off)
+    a64_mov_reg(a, 5, 0) // dst header
+    a64_mov_reg(a, 6, 4) // x6 = len * 8 (bytes to copy)
+    a64_add_reg(a, 6, 6, 6)
+    a64_add_reg(a, 6, 6, 6)
+    a64_add_reg(a, 6, 6, 6)
+    a64_mov_reg(a, 0, 6)
+    a64_bl(a, alloc_off)
+    a64_mov_reg(a, 7, 0) // dst data
+    a64_str_off(a, 4, 5, 0) // len
+    a64_str_off(a, 4, 5, 8) // cap = len
+    a64_str_off(a, 7, 5, 16) // data
+    a64_ldr_off(a, 8, 3, 16) // src data
+    a64_mov_imm(a, 9, 0) // byte offset
+    let loop_top = a64_here(a)
+    a64_cmp(a, 9, 6)
+    let done = a64_bcond_ph(a, 10) // b.ge done
+    a64_add_reg(a, 10, 8, 9)
+    a64_ldr_off(a, 11, 10, 0)
+    a64_add_reg(a, 10, 7, 9)
+    a64_str_off(a, 11, 10, 0)
+    a64_add_imm(a, 9, 9, 8)
+    a64_b(a, loop_top)
+    let done_pos = a64_here(a)
+    a64_patch_bcond(a, done, done_pos, 10)
+    a64_mov_reg(a, 0, 5)
+    a64_ldr_post_sp(a, 30)
+    a64_ret(a)
+    return start
+}
+
+// x0 = array, x1 = index -> x0 = element. Negative indices and indices >= len
+// branch to the out-of-bounds panic stub at `panic_oob_off` ("panic: array
+// index out of bounds", exit 101), matching the reference runtime.
+fn hc_rt_arr_get(a: *mut Asm, panic_oob_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_ldr_off(a, 2, 0, 0) // len
+    a64_cmp_imm(a, 1, 0)
+    a64_bcond(a, 11, panic_oob_off) // b.lt: negative index
+    a64_cmp(a, 1, 2)
+    a64_bcond(a, 10, panic_oob_off) // b.ge: index >= len
+    a64_ldr_off(a, 2, 0, 16) // data
+    a64_mov_reg(a, 3, 1) // index * 8
+    a64_add_reg(a, 3, 3, 3)
+    a64_add_reg(a, 3, 3, 3)
+    a64_add_reg(a, 3, 3, 3)
+    a64_add_reg(a, 2, 2, 3)
+    a64_ldr_off(a, 0, 2, 0)
+    a64_ret(a)
+    return start
+}
+
+// x0 = array, x1 = index, x2 = value: bounds-checked element store.
+fn hc_rt_arr_set(a: *mut Asm, panic_oob_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_ldr_off(a, 3, 0, 0) // len
+    a64_cmp_imm(a, 1, 0)
+    a64_bcond(a, 11, panic_oob_off) // b.lt
+    a64_cmp(a, 1, 3)
+    a64_bcond(a, 10, panic_oob_off) // b.ge
+    a64_ldr_off(a, 3, 0, 16) // data
+    a64_mov_reg(a, 4, 1) // index * 8
+    a64_add_reg(a, 4, 4, 4)
+    a64_add_reg(a, 4, 4, 4)
+    a64_add_reg(a, 4, 4, 4)
+    a64_add_reg(a, 3, 3, 4)
+    a64_str_off(a, 2, 3, 0)
+    a64_mov_imm(a, 0, 0)
+    a64_ret(a)
+    return start
+}
+
+// x0 = array, x1 = value: append value; grows the data buffer when len == cap
+// (new cap = 4 for an empty array, else 2 * cap) and leaks the old buffer (no
+// GC). The header address is stable; the compiler only allows push on a
+// mutable local array variable.
+fn hc_rt_arr_push(a: *mut Asm, alloc_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30)
+    a64_mov_reg(a, 3, 0) // arr
+    a64_mov_reg(a, 4, 1) // value
+    a64_ldr_off(a, 5, 3, 0) // len
+    a64_ldr_off(a, 6, 3, 8) // cap
+    a64_cmp(a, 5, 6)
+    let has_space = a64_bcond_ph(a, 11) // b.lt Lspace
+    // Grow: new_cap = cap * 2 (or 4 when cap == 0).
+    a64_mov_reg(a, 7, 6)
+    a64_add_reg(a, 7, 7, 7)
+    a64_cmp_imm(a, 6, 0)
+    let cap_nonzero = a64_bcond_ph(a, 1) // b.ne Lcap_ok
+    a64_mov_imm(a, 7, 4)
+    let lcap_ok = a64_here(a)
+    a64_patch_bcond(a, cap_nonzero, lcap_ok, 1)
+    a64_mov_reg(a, 8, 7) // x8 = new_cap * 8
+    a64_add_reg(a, 8, 8, 8)
+    a64_add_reg(a, 8, 8, 8)
+    a64_add_reg(a, 8, 8, 8)
+    a64_mov_reg(a, 0, 8)
+    a64_bl(a, alloc_off)
+    a64_mov_reg(a, 9, 0) // new data buffer
+    a64_ldr_off(a, 10, 3, 16) // old data
+    a64_mov_reg(a, 12, 5) // x12 = len * 8 (bytes to copy)
+    a64_add_reg(a, 12, 12, 12)
+    a64_add_reg(a, 12, 12, 12)
+    a64_add_reg(a, 12, 12, 12)
+    a64_mov_imm(a, 11, 0) // byte offset
+    let copy_top = a64_here(a)
+    a64_cmp(a, 11, 12)
+    let copy_done = a64_bcond_ph(a, 10) // b.ge Lcopy_done
+    a64_add_reg(a, 13, 10, 11)
+    a64_ldr_off(a, 14, 13, 0)
+    a64_add_reg(a, 13, 9, 11)
+    a64_str_off(a, 14, 13, 0)
+    a64_add_imm(a, 11, 11, 8)
+    a64_b(a, copy_top)
+    let lcopy_done = a64_here(a)
+    a64_patch_bcond(a, copy_done, lcopy_done, 10)
+    a64_str_off(a, 7, 3, 8) // cap = new_cap
+    a64_str_off(a, 9, 3, 16) // data = new data
+    // Store value at data[len] and bump len (both the grow and no-grow paths).
+    let lspace = a64_here(a)
+    a64_patch_bcond(a, has_space, lspace, 11)
+    a64_ldr_off(a, 9, 3, 16) // data
+    a64_mov_reg(a, 10, 5) // offset = len * 8
+    a64_add_reg(a, 10, 10, 10)
+    a64_add_reg(a, 10, 10, 10)
+    a64_add_reg(a, 10, 10, 10)
+    a64_add_reg(a, 9, 9, 10)
+    a64_str_off(a, 4, 9, 0) // data[len] = value
+    a64_add_imm(a, 5, 5, 1)
+    a64_str_off(a, 5, 3, 0) // len = len + 1
+    a64_mov_imm(a, 0, 0) // Unit
+    a64_ldr_post_sp(a, 30)
     a64_ret(a)
     return start
 }

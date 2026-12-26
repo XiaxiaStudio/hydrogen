@@ -1,0 +1,34 @@
+// Array literals/inference, typed empty arrays, len, indexing, compound index
+// assignment, and push for Int/Bool/String element types.
+fn main() {
+    let a = [1, 2, 3]
+    let b = [true, false, true]
+    let c = ["x", "y"]
+    var empty_i: Array<Int> = []
+    var empty_b: Array<Bool> = []
+    var empty_s: Array<String> = []
+    empty_i.push(7)
+    empty_b.push(1 < 2)
+    empty_s.push("z")
+    println("{} {} {}", a.len(), b.len(), c.len())
+    println("{} {} {}", empty_i.len(), empty_b.len(), empty_s.len())
+    println("{} {} {} {}", a[0], a[1], a[2], len(a))
+    println("{} {} {} {}", b[0], b[1], b[2], b.len())
+    println("{} {} {}", c[0], c[1], c[0] + c[1])
+    println("{} {} {}", empty_i[0], empty_b[0], empty_s[0])
+    var m = [10, 20, 30]
+    m[1] = 99
+    m[0] += 5
+    m[2] *= 2
+    m[1] -= m[0]
+    println("{} {} {}", m[0], m[1], m[2])
+    var bs = [true, false]
+    bs[1] = true
+    bs[0] = !bs[0]
+    println("{} {} {}", bs[0], bs[1], bs.len())
+    var ss = ["ab", "cd"]
+    ss[0] += "ef"
+    println("{} {} {}", ss[0], ss[1], ss[0].len())
+    let idx = 2
+    println("{} {}", a[idx], c[idx - 1])
+}

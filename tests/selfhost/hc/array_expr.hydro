@@ -1,0 +1,60 @@
+// Index evaluation order, indexing on call/literal expressions, and typed
+// empty arrays in conditional/block/return positions.
+fn idx(v: Int) -> Int {
+    println("idx {}", v)
+    return v
+}
+
+fn val(v: Int) -> Int {
+    println("val {}", v)
+    return v
+}
+
+fn make() -> Array<Int> {
+    println("make")
+    return [10, 20, 30]
+}
+
+fn pick(c: Bool) -> Array<String> {
+    if c {
+        []
+    } else {
+        ["a", "b"]
+    }
+}
+
+fn sum(a: Array<Int>) -> Int {
+    var s = 0
+    for x in a {
+        s += x
+    }
+    return s
+}
+
+fn ret_cond(c: Bool) -> Array<Int> {
+    return if c { [] } else { [1, 2] }
+}
+
+fn main() {
+    var a = [1, 2, 3]
+    println("read={}", make()[idx(1)])
+    a[idx(1)] = val(42)
+    println("a={} {} {}", a[0], a[1], a[2])
+    a[idx(2)] += val(8)
+    println("a={} {} {}", a[0], a[1], a[2])
+    var b = [7, 8]
+    b[idx(0)] *= val(3)
+    println("b={} {}", b[0], b[1])
+    var c = [5, 6]
+    c[0] = c[1]
+    println("{} {}", c[0], c[1])
+    let e1: Array<Int> = if true { [] } else { [1] }
+    let e2: Array<Int> = { [] }
+    let e3: Array<Int> = if false { [] } else { [3, 4] }
+    let e4 = pick(true)
+    let e5 = pick(false)
+    println("{} {} {} {} {}", e1.len(), e2.len(), sum(e3), e4.len(), e5.len())
+    println("{} {} {}", sum(if true { [] } else { [9] }), ret_cond(true).len(), ret_cond(false).len())
+    let lit_idx = [10, 20, 30][1]
+    println("lit={} len={}", lit_idx, [1, 2, 3, 4].len())
+}

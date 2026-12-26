@@ -2,6 +2,17 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 2.0 M2 扩展：Array 值语义与堆数组（2026-12-27，尚未单独发版）
+
+### Added — `hc` 支持 `Array<Int|Bool|String>`
+
+- `selfhost/src/hc.hydro`（1830 → 2418 行）：Array 类型标记/辅助与 `Array<T>` 标注解析、期望类型传播（空数组标注/赋值/参数/返回/if-else/块尾；非空字面量由首元素推断）、数组字面量/索引读/索引写与复合赋值、`len(a)`/`a.len()`、`a.push(v)` 扩容、`for x in a` 值迭代（break/continue/return/嵌套/遮蔽）、值语义深拷贝（let/var 初始化、赋值、参数入栈、返回移动唯一本地/参数副本）、`let`/参数/循环变量不可变与 `for` 迭代根数组修改拒绝（H0403 子集）。
+- `selfhost/src/hc_rt.hydro`（368 → 569 行）：数组运行时 `arr_new/clone/get/set/push`（{len,cap,data}+8 字节槽）、越界 panic 文本与 exit 101 和参考一致；bump 堆无 GC/释放。
+- `tests/selfhost/hc/`：新增 8 个数组夹具（array_basic/array_push_growth/array_for_in/array_value_semantics/array_bounds_read/array_bounds_write/array_bounds_compound/array_expr）+ 金标；共 46 夹具 + 2 examples。
+- 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_hc_checks.py` → **244 passed / 0 failed**（was 204）；`fmt --check selfhost/src tests/selfhost/hc` 61 文件通过；`tests/run_tests.py` 618/618；新增夹具后 M1 全语料 **911/911**（lexer 21/21、parser 4/4、AST 4/4、check 330+911）。
+- 限制：bump 堆无 GC/free（克隆/push 旧缓冲/拼接泄漏；递归传数组 O(size) 拷贝；最终 OOM panic 101）；不支持嵌套数组、`Array<Float>`、pop/slice/数组相等/整体打印格式化、String 索引/slice/split/parse、通用数组方法、String for-in；struct/enum/Option/Result/match/方法/闭包/泛型/GC/import 等仍待做。
+- 未单独发布 npm/GitHub 版本：随下一里程碑版本发布。
+
 ## 2.0 M2 扩展：String 值、for 范围与堆（2026-12-27，尚未单独发版）
 
 ### Added — `hc` 支持真实 String / for 范围

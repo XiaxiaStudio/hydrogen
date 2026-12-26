@@ -1,0 +1,14 @@
+t=10 sum=60
+count=440
+i=7
+i=8
+outer i=99
+-1 2 -1
+x=0
+x=10
+x=20
+T
+F
+T
+c=a 1 a!
+c=b 1 b!

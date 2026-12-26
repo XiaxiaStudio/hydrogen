@@ -1,0 +1,75 @@
+// for-in over arrays: value iteration, break/continue/return, nested loops,
+// literal/param/returned arrays, and loop-variable shadowing.
+fn sum(a: Array<Int>) -> Int {
+    var s = 0
+    for x in a {
+        s += x
+    }
+    return s
+}
+
+fn first_even(a: Array<Int>) -> Int {
+    for x in a {
+        if x % 2 == 0 {
+            return x
+        }
+    }
+    return -1
+}
+
+fn make(n: Int) -> Array<Int> {
+    var a: Array<Int> = []
+    for i in 0..n {
+        a.push(i * 10)
+    }
+    return a
+}
+
+fn main() {
+    let a = [10, 20, 30]
+    var t = 0
+    for x in a {
+        if x == 20 {
+            continue
+        }
+        if x == 30 {
+            break
+        }
+        t += x
+    }
+    println("t={} sum={}", t, sum(a))
+    var count = 0
+    for n in [1, 2, 3, 4, 5] {
+        for m in [10, 20, 30] {
+            if m == 20 {
+                continue
+            }
+            if n == 4 {
+                break
+            }
+            count += n * m
+        }
+    }
+    println("count={}", count)
+    let i = 99
+    for i in [7, 8] {
+        println("i={}", i)
+    }
+    println("outer i={}", i)
+    println("{} {} {}", first_even( [1, 3, 5]), first_even( [1, 2, 4]), first_even( []))
+    for x in make(3) {
+        println("x={}", x)
+    }
+    var bs = [true, false, true]
+    for b in bs {
+        if b {
+            println("T")
+        } else {
+            println("F")
+        }
+    }
+    var ss = ["a", "b"]
+    for c in ss {
+        println("c={} {} {}", c, c.len(), c + "!")
+    }
+}

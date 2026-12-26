@@ -1,0 +1,6 @@
+// Writing at a negative index panics like the reference runtime.
+fn main() {
+    var a = [1, 2, 3]
+    let i = -1
+    a[i] = 9
+}

@@ -1,0 +1,6 @@
+// Compound read-modify-write on an empty array panics on the bounds check.
+fn main() {
+    var a: Array<Int> = []
+    let i = 0
+    a[i] += 1
+}

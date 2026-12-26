@@ -1,0 +1,16 @@
+make
+idx 1
+read=20
+idx 1
+val 42
+a=1 42 3
+idx 2
+val 8
+a=1 42 11
+idx 0
+val 3
+b=21 8
+6 6
+0 0 7 0 2
+0 0 2
+lit=20 len=4
