@@ -42,3 +42,6 @@ jobs:
 
       - name: M2 hc vertical-slice checks
         run: python3 tests/selfhost/run_hc_checks.py
+
+      - name: M2 hc-built full frontend differential (stage0 + stage1)
+        run: python3 tests/selfhost/run_hc_frontend_checks.py --with-stage1
