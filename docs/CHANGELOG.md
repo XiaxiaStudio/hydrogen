@@ -17,7 +17,7 @@
 
 - `./build/hydrogen build selfhost/src/check_dump.hydro -o /tmp/check_h` 成功；`run_check_checks.py --full-corpus` → 330/330 + 862/862。
 - `make BUILD_DIR=/tmp/hbuild130` 成功；`/tmp/hbuild130/hydrogen version` = `Hydrogen (H) 1.3.0`；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46（`HYDROGEN_HOME` 指向仓库）。
-- 推送 `v1.3.0` tag 触发 GitHub Actions 发布（npm provenance + GitHub Release tarball）；发布结果见 `docs/RELEASE_NOTES_1.3.0.md` 与 Release 页面。
+- 发布（2026-12-27）：tag `v1.3.0`（commit `6864f12`）触发 Actions run 51973961551，1m43s 成功；`@xiaxia212/hydrogen@1.3.0` 已发布（`latest=1.3.0`，provenance，`gitHead=6864f12…`），GitHub Release `v1.3.0` 自动创建并附 tarball；registry 安装验证 `hydrogen version`=1.3.0、hello 正常运行。
 
 ## 1.2.1 验证发布（2026-12-26）
 

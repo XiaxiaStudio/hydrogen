@@ -8,7 +8,8 @@
 - [x] 版本号：`src/main.cpp`（usage/version/doctor）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步升级到 `1.3.0`。
 - [x] M1 H 前端对齐：`run_check_checks.py --full-corpus` → 330/330 官方 check 夹具 + 862/862 全语料 check JSON 逐字节一致；词法 21/21（862 语料 + 20 边界）、parse-only 4/4（28+862）、AST 结构差分 4/4（82+862）、parser fuzz 1000/1000。
 - [x] 本地构建/回归：`make BUILD_DIR=/tmp/hbuild130`；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46。
-- [ ] 发布：`v1.3.0` tag 触发 `.github/workflows/npm-publish.yml`（npm 1.3.0 provenance + GitHub Release tarball）——执行中/待验证。
+- [x] 发布：tag `v1.3.0`（commit `6864f12`）触发 GitHub Actions run [51973961551](https://github.com/XiaxiaStudio/hydrogen/actions/runs/51973961551)，1m43s 全部成功；`npm publish --provenance --access public --tag latest` 完成，`dist-tags.latest = 1.3.0`；**GitHub Release `v1.3.0` 自动创建**并附 `xiaxia212-hydrogen-1.3.0.tgz`。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm130 @xiaxia212/hydrogen@1.3.0` → `hydrogen version` = 1.3.0、`run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
 
 ## 1.2.1 Trusted Publishing 验证发布（2026-12-26）
 

@@ -16,7 +16,9 @@
 
 - 版本标识 1.2.1 → 1.3.0 同步：`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`。
 - 本地：`make BUILD_DIR=/tmp/hbuild130`；`/tmp/hbuild130/hydrogen version` = `Hydrogen (H) 1.3.0`；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46。
-- 发布：推送 `v1.3.0` tag 自动构建 Linux ARM64 + Windows x64 编译器，`npm publish --provenance --access public --tag latest`，并创建 GitHub Release（附 npm tarball 与 release notes，自动生成 notes 作为补充）。
+- 发布（2026-12-27，UTC 16:16–16:18）：commit `6864f12` / tag `v1.3.0` 触发 GitHub Actions run [51973961551](https://github.com/XiaxiaStudio/hydrogen/actions/runs/51973961551)，**1m43s 全部成功**：Linux ARM64 + Windows x64 构建、prepack 校验、`npm publish --provenance --access public --tag latest`、**自动创建 GitHub Release**（含 `xiaxia212-hydrogen-1.3.0.tgz` 资产）。
+- npm：`@xiaxia212/hydrogen@1.3.0` 已可查询/安装，`dist-tags.latest = 1.3.0`，带 SLSA provenance（`gitHead = 6864f121709c24bda424086dfbab4e5454fcc3e7`）。
+- 从 registry 安装验证：`npm install -g --prefix /tmp/npm130 @xiaxia212/hydrogen@1.3.0` → `hydrogen version` = `Hydrogen (H) 1.3.0`；`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
 
 ## 已知限制 / 下一步
 
