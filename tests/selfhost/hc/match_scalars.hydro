@@ -1,0 +1,85 @@
+// Pattern matching over Int/Bool/String: literals, wildcard, bindings,
+// or-patterns, inclusive/exclusive/open-ended ranges, guards and block arms.
+fn trace(tag: String, v: Bool) -> Bool {
+    println("guard {} {}", tag, v)
+    return v
+}
+
+fn classify(n: Int) -> String {
+    match n {
+        0 => "zero",
+            -1 => "minus-one",
+            -10..= -2 => "small-neg",
+        1 | 2 | 3 => "small",
+        4..10 => "mid",
+        10.. => "big",
+        _ => "other",
+    }
+}
+
+fn open_ranges(n: Int) -> String {
+    match n {
+            ..0 => "neg",
+        0..=9 => "small",
+        10.. => "big",
+    }
+}
+
+fn guarded(n: Int) -> String {
+    match n {
+        x if trace("first", x > 5) => "gt5",
+        x if trace("second", x % 2 == 0) => "even",
+        _ => "odd",
+    }
+}
+
+fn bool_name(b: Bool) -> String {
+    match b {
+        true | false => "bool",
+    }
+}
+
+fn str_name(s: String) -> String {
+    match s {
+        "a" | "b" => "ab",
+        "" => "empty",
+        _ => "other",
+    }
+}
+
+fn eval_once(v: Int) -> Int {
+    println("scrutinee {}", v)
+    return v
+}
+
+fn main() {
+    let ints = [0,-1,-5,-20, 1, 3, 4, 9, 10, 50]
+    for n in ints {
+        println("{} -> {}", n, classify(n))
+    }
+    println("{} {} {}", open_ranges(-3), open_ranges(5), open_ranges(100))
+    println("{} {} {}", guarded(7), guarded(4), guarded(3))
+    println("{} {}", bool_name(true), bool_name(false))
+    println("{} {} {}", str_name("a"), str_name(""), str_name("zzz"))
+    let x = 100
+    let scoped = match Option::Some(2) {
+        Option::Some(x) if x > 3 => x + 1000,
+        Option::Some(y) if x == 100 => y + x,
+        Option::Some(x) => x + 500,
+        Option::None => -1,
+    }
+    println("{} {}", scoped, x)
+    let v = 5
+    match v {
+        0 => println("zero"),
+        4..=6 => println("five-ish"),
+        _ => println("other"),
+    }
+    let plain = match 3 {
+        1 => 10,
+        2 => 20,
+        3 => 30,
+        _ => 40,
+    }
+    println("{} {}", plain, match eval_once(8) { 8 => "eight", _ => "other" })
+}

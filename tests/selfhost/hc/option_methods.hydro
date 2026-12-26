@@ -1,0 +1,40 @@
+// Option methods: is_some/is_none, unwrap, unwrap_or, and value semantics of
+// array payloads in Option values.
+fn id(o: Option<Array<Int>>) -> Option<Array<Int>> {
+    return o
+}
+
+fn pick(flag: Bool) -> Option<Int> {
+    if flag {
+        Option::Some(3)
+    } else {
+        Option::None
+    }
+}
+
+fn main() {
+    let some: Option<Int> = Option::Some(5)
+    let none: Option<Int> = Option::None
+    println("{} {} {}", some.is_some(), some.is_none(), none.is_none())
+    println("{} {} {}", none.is_some(), some.unwrap(), none.unwrap_or(9))
+    println("{} {}", Option::Some(7).unwrap(), Option::Some(7).unwrap_or(9))
+    var a = [1, 2]
+    let oa: Option<Array<Int>> = Option::Some(a)
+    a.push(3)
+    println("{} {} {}", a.len(), oa.unwrap().len(), oa.is_some())
+    var b = oa.unwrap()
+    b.push(4)
+    println("{} {} {}", b.len(), oa.unwrap().len(), oa.unwrap_or( [9]).len())
+    let empty: Option<Array<Int>> = Option::Some( [])
+    let none_arr: Option<Array<Int>> = Option::None
+    println("{} {} {}", empty.unwrap().len(), none_arr.unwrap_or( [5, 6]).len(), none_arr.unwrap_or( []).len())
+    let nested: Option<Option<Int>> = Option::Some(Option::Some(4))
+    let nested_none: Option<Option<Int>> = Option::Some(Option::None)
+    println("{} {} {}", nested.unwrap().unwrap(), nested_none.unwrap().is_none(),
+        nested_none.unwrap_or(Option::None).is_none())
+    let o2 = id(oa)
+    println("{} {}", o2.unwrap().len(), o2.is_some())
+    let from_fn: Option<Int> = pick(true)
+    let from_none: Option<Int> = pick(false)
+    println("{} {} {}", from_fn.unwrap(), from_none.is_none(), from_none.unwrap_or(-1))
+}

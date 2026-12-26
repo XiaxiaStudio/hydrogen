@@ -1,0 +1,26 @@
+v=5
+6 99 10
+0 -> zero
+1 -> small
+2 -> small
+3 -> mid
+9 -> mid
+11 -> big
+20 -> big
+20 5 0
+err boom
+sum=10
+seen=2 acc=5 rem=4
+cont=1
+total=6 rr=err:done
+steps=5 n=0
+k=3
+eval 6
+once=7
+nested 3
+take 2
+iter 1 2
+take 1
+iter 2 1
+take 0
+evals=2

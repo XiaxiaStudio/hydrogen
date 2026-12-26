@@ -2,6 +2,17 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 2.0 M2 扩展：match、Option/Result 与 `?`（2026-12-27，尚未单独发版）
+
+### Added — 模式匹配与错误处理
+
+- `selfhost/src/hc.hydro`（2418 → 3673 行）：interned 类型表与递归类型解析（`Option<T>`/`Result<T,E>`）；期望类型传播（标注/赋值/参数/返回/函数尾/if/match/块/构造器 payload）；`match` 表达式与语句（Int/Bool/String 字面量、`_`、不可变绑定、`Option::Some/None`、`Result::Ok/Err`、嵌套变体、无绑定 or-pattern、Int 范围 `a..=b`/`a..b`/`..b`/`a..`/`..=b`、守卫 `if cond`；scrutinee 只求值一次）；`if let`/`while let`；`Option::Some/None`、`Result::Ok/Err` 构造；方法 `is_some/is_none/is_ok/is_err/unwrap/unwrap_err/unwrap_or`；`?` 在 Option/Result 返回函数中提前返回 None/Err（错误类型检查、payload 复制）；值语义递归克隆（数组/Option/Result 盒/模式绑定/方法结果/payload）；unwrap 失败 panic 文本与参考一致；未穷尽 match 运行期 `panic: non-exhaustive match` 101。
+- `selfhost/src/hc_rt.hydro`（569 → 574 行）：Option/Result 盒 `{tag,payload}` 布局注释；无需新 helper（复用堆分配器/内联克隆）。
+- `tests/selfhost/hc/`：新增 11 夹具（match_scalars/match_option_result/option_methods/result_methods/if_let_while_let/try_option/try_result/option_result_value_semantics/unwrap_none_panic/unwrap_err_panic/unwrap_err_on_ok_panic）+ 金标；共 57 夹具 + 2 examples。
+- 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_hc_checks.py` → **299 passed / 0 failed**（was 244）；`fmt --check selfhost/src tests/selfhost/hc` 72 文件通过；`tests/run_tests.py` 618/618；新增夹具后 M1 全语料 **922/922**（lexer 21/21、parser 4/4、AST 4/4、check 330+922）。
+- 限制：bump 堆无 GC/释放；Option/Result payload 限于 Int/Bool/String/Array<Int|Bool|String>/嵌套 Option/Result；无整体打印/格式化/相等/排序；无 `expect`/`map`/`and_then`/`map_err`、Option 无 `unwrap_err`；无编译期穷尽性/不可达诊断；无数组/结构体/用户枚举模式、`if let` 守卫；无用户 struct/enum/方法/self/闭包/泛型/import 等。
+- 未单独发布 npm/GitHub 版本：随下一里程碑版本发布。
+
 ## 2.0 M2 扩展：Array 值语义与堆数组（2026-12-27，尚未单独发版）
 
 ### Added — `hc` 支持 `Array<Int|Bool|String>`

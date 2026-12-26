@@ -1,0 +1,145 @@
+// if let / else if let / while let: bindings, expression values, scrutinee
+// evaluation, break/continue and nested loops.
+fn next(o: Option<Int>) -> Option<Int> {
+    if let Option::Some(v) = o {
+        if v > 0 { Option::Some(v - 1) } else { Option::None }
+    } else {
+        Option::None
+    }
+}
+
+fn eval_once(v: Int) -> Option<Int> {
+    println("eval {}", v)
+    return Option::Some(v)
+}
+
+fn classify(n: Int) -> String {
+    if let 0 = n {
+        "zero"
+    } else if let 1 | 2 = n {
+        "small"
+    } else if let 3..=9 = n {
+        "mid"
+    } else if n > 10 {
+        "big"
+    } else {
+        "other"
+    }
+}
+
+fn early(o: Option<Int>) -> Int {
+    if let Option::Some(v) = o {
+        if v > 10 {
+            return v
+        }
+        return v + 1
+    }
+    0
+}
+
+fn result_text(r: Result<Int, String>) -> String {
+    match r {
+        Result::Ok(v) => "ok:" + str(v),
+        Result::Err(e) => "err:" + e,
+    }
+}
+
+fn take(n: Int) -> Option<Int> {
+    println("take {}", n)
+    if n > 0 { Option::Some(n) } else { Option::None }
+}
+
+fn main() {
+    let some: Option<Int> = Option::Some(5)
+    let none: Option<Int> = Option::None
+    if let Option::Some(v) = some {
+        println("v={}", v)
+    }
+    if let Option::Some(v) = none {
+        println("unexpected {}", v)
+    }
+    let a: Int = if let Option::Some(v) = some { v + 1 } else { 0 }
+    let b = if let Option::Some(v) = none { v } else { 99 }
+    println("{} {} {}", a, b, if let Option::Some(v) = some { v * 2 } else { 0 })
+    for n in [0, 1, 2, 3, 9, 11, 20] {
+        println("{} -> {}", n, classify(n))
+    }
+    println("{} {} {}", early(Option::Some(20)), early(Option::Some(4)), early(none))
+    let r: Result<Int, String> = Result::Err("boom")
+    if let Result::Ok(v) = r {
+        println("ok {}", v)
+    } else if let Result::Err(e) = r {
+        println("err {}", e)
+    }
+    var cur: Option<Int> = Option::Some(4)
+    var sum = 0
+    while let Option::Some(v) = cur {
+        sum += v
+        cur = next(cur)
+    }
+    println("sum={}", sum)
+    var cur2: Option<Int> = Option::Some(5)
+    var seen = 0
+    var acc = 0
+    while let Option::Some(v) = cur2 {
+        seen += 1
+        if v == 4 {
+            break
+        }
+        acc += v
+        cur2 = next(cur2)
+    }
+    println("seen={} acc={} rem={}", seen, acc, cur2.unwrap_or(-1))
+    var cur3: Option<Int> = Option::Some(2)
+    var cont = 0
+    while let Option::Some(v) = cur3 {
+        cur3 = next(cur3)
+        if v == 2 {
+            continue
+        }
+        cont += v
+    }
+    println("cont={}", cont)
+    var rr: Result<Int, String> = Result::Ok(3)
+    var total = 0
+    while let Result::Ok(v) = rr {
+        total += v
+        if v == 1 {
+            rr = Result::Err("done")
+        } else {
+            rr = Result::Ok(v - 1)
+        }
+    }
+    println("total={} rr={}", total, result_text(rr))
+    var n = 5
+    var steps = 0
+    while let 1 | 2 | 3 | 4 | 5 = n {
+        steps += 1
+        n -= 1
+    }
+    println("steps={} n={}", steps, n)
+    var k = 0
+    while let x = k {
+        k += 1
+        if x == 2 {
+            break
+        }
+    }
+    println("k={}", k)
+    let once = if let Option::Some(v) = eval_once(6) { v + 1 } else { 0 }
+    println("once={}", once)
+    let outer: Option<Option<Int>> = Option::Some(Option::Some(3))
+    if let Option::Some(inner) = outer {
+        if let Option::Some(v) = inner {
+            println("nested {}", v)
+        }
+    }
+    var evals = 0
+    var limit = 2
+    while let Option::Some(v) = take(limit) {
+        evals += 1
+        limit -= 1
+        println("iter {} {}", evals, v)
+    }
+    println("evals={}", evals)
+}

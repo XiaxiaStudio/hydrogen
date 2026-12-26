@@ -1,0 +1,111 @@
+// Value semantics for Option<T>/Result<T, E>: construction, copies on
+// initialization/assignment, argument passing, returns, match/if-let
+// bindings, unwrap/unwrap_or/unwrap_err and `?` payloads clone aggregates.
+fn id_opt(o: Option<Array<Int>>) -> Option<Array<Int>> {
+    return o
+}
+
+fn id_res(r: Result<Array<Int>, Array<Int>>) -> Result<Array<Int>, Array<Int>> {
+    return r
+}
+
+fn make_opt(n: Int) -> Option<Array<Int>> {
+    var a: Array<Int> = []
+    for i in 0..n {
+        a.push(i)
+    }
+    Option::Some(a)
+}
+
+fn opt_arr_copy(o: Option<Array<Int>>) -> Option<Array<Int>> {
+    let a = o?
+    var b = a
+    b.push(9)
+    Option::Some(b)
+}
+
+fn err_copy(r: Result<Int, Array<Int>>) -> Result<String, Array<Int>> {
+    let x = r?
+    Result::Ok("v=" + str(x))
+}
+
+fn main() {
+    var a = [1, 2]
+    let o: Option<Array<Int>> = Option::Some(a)
+    a.push(3)
+    println("{} {} {}", a.len(), o.unwrap().len(), o.is_some())
+    var b = o.unwrap()
+    b.push(4)
+    println("{} {} {}", b.len(), o.unwrap().len(), o.unwrap_or( [9]).len())
+    var o4 = o
+    o4 = Option::Some( [7])
+    println("{} {} {}", o.unwrap().len(), o4.unwrap().len(), o4.unwrap()[0])
+    let o2 = id_opt(o)
+    println("{} {}", o2.unwrap().len(), o2.is_some())
+    let o3 = make_opt(3)
+    println("{} {} {}", o3.unwrap().len(), o3.unwrap()[2], o3.is_some())
+    let none_arr: Option<Array<Int>> = Option::None
+    println("{} {} {}", none_arr.is_none(), none_arr.unwrap_or( [5, 6]).len(), none_arr.unwrap_or( []).len())
+    let nested: Option<Option<Int>> = Option::Some(Option::Some(5))
+    let nested2: Option<Option<Int>> = Option::Some(Option::None)
+    println("{} {} {} {}", nested.unwrap().unwrap(), nested.unwrap().is_some(),
+        nested2.unwrap().is_none(), nested2.unwrap_or(Option::None).is_none())
+    let r: Result<Array<Int>, Array<Int>> = Result::Ok( [1, 2])
+    let e: Result<Array<Int>, Array<Int>> = Result::Err( [8, 9])
+    println("{} {} {} {}", r.is_ok(), r.is_err(), r.unwrap().len(), e.is_err())
+    let r2 = id_res(r)
+    println("{} {}", r2.is_ok(), r2.unwrap().len())
+    var r3 = r
+    r3 = Result::Ok( [42])
+    println("{} {} {}", r.unwrap().len(), r3.unwrap()[0], r3.unwrap().len())
+    let re = e.unwrap_err()
+    var re2 = re
+    re2.push(10)
+    println("{} {} {}", re.len(), re2.len(), e.unwrap_err().len())
+    println("{} {}", e.unwrap_or( [0]).len(), e.is_err())
+    let es: Result<Int, String> = Result::Err("bad")
+    println("{} {} {}", es.is_err(), es.unwrap_or(-1), es.unwrap_err())
+    let arr: Option<Array<Int>> = Option::Some( [1, 2, 3])
+    var taken: Array<Int> = []
+    if let Option::Some(items) = arr {
+        taken = items
+    }
+    taken.push(4)
+    println("{} {} {}", arr.unwrap().len(), taken.len(), arr.unwrap()[2])
+    let m = match arr {
+        Option::Some(items) => {
+            var tmp = items
+            tmp.push(99)
+            tmp.len()
+        }
+        Option::None => 0,
+    }
+    println("{} {}", m, arr.unwrap().len())
+    let rr: Result<Int, Array<Int>> = Result::Err( [1, 2])
+    let em = match rr {
+        Result::Ok(v) => v,
+        Result::Err(err) => {
+            let x = err.len()
+            x
+        },
+    }
+    var keep = rr.unwrap_err()
+    keep.push(3)
+    println("{} {} {}", em, rr.unwrap_err().len(), keep.len())
+    let oo: Option<Option<Array<Int>>> = Option::Some(Option::Some( [4, 5]))
+    var oo2 = oo
+    oo2 = Option::Some(Option::Some( [9]))
+    println("{} {}", oo.unwrap().unwrap().len(), oo2.unwrap().unwrap().len())
+    let oa2: Option<Array<Int>> = Option::Some( [1, 2])
+    let got = opt_arr_copy(oa2).unwrap()
+    println("{} {} {}", oa2.unwrap().len(), got.len(), got[2])
+    let orig: Result<Int, Array<Int>> = Result::Err( [1, 2])
+    let out = err_copy(orig)
+    let errv = match out {
+        Result::Ok(_) => [0],
+        Result::Err(er) => er,
+    }
+    var errv2 = errv
+    errv2.push(3)
+    println("{} {} {}", errv.len(), errv2.len(), orig.unwrap_err().len())
+}

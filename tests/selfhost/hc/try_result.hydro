@@ -1,0 +1,85 @@
+// The `?` operator on Result: same error type propagation (with error payload
+// copies), different Ok types, arrays as error payloads, and control flow.
+fn parse_pos(n: Int) -> Result<Int, String> {
+    if n < 0 {
+        Result::Err("neg:" + str(n))
+    } else {
+        Result::Ok(n * 2)
+    }
+}
+
+fn checksum(nums: Array<Int>) -> Result<Int, String> {
+    var out = 0
+    for n in nums {
+        let v = parse_pos(n)?
+        out += v
+    }
+    Result::Ok(out)
+}
+
+fn as_text(r: Result<Int, String>) -> Result<String, String> {
+    let v = r?
+    Result::Ok("ok:" + str(v))
+}
+
+fn arr_result(r: Result<Array<Int>, Array<Int>>) -> Result<Int, Array<Int>> {
+    let a = r?
+    if a.len() == 0 {
+        Result::Err( [99])
+    } else {
+        Result::Ok(a.len())
+    }
+}
+
+fn to_text(r: Result<Int, Array<Int>>) -> Result<String, Array<Int>> {
+    let x = r?
+    Result::Ok("v=" + str(x))
+}
+
+fn err_zero(r: Result<Int, String>) -> Result<Int, String> {
+    let x = r?
+    if x == 0 {
+        return Result::Err("zero")
+    }
+    Result::Ok(x)
+}
+
+fn try_loop(nums: Array<Int>) -> Result<Int, String> {
+    var total = 0
+    for n in nums {
+        let v = parse_pos(n)?
+        total += v
+    }
+    Result::Ok(total)
+}
+
+fn main() {
+    println("{} {} {}", checksum( [1, 2, 3]).unwrap(),
+        checksum( [1,-2, 3]).unwrap_or(-1),
+        checksum( [1, 0, 3]).unwrap_or(-2))
+    let bad = checksum( [2,-5])
+    match bad {
+        Result::Ok(v) => println("ok {}", v),
+        Result::Err(e) => println("err {}", e),
+    }
+    println("{} {}", as_text(Result::Ok(6)).unwrap(), as_text(Result::Err("bad")).is_err())
+    let ar = arr_result(Result::Ok( [1, 2]))
+    println("{} {}", ar.unwrap(), arr_result(Result::Ok( [])).is_err())
+    let ae = arr_result(Result::Err( [5, 6]))
+    match ae {
+        Result::Ok(_) => println("unexpected"),
+        Result::Err(err) => println("err len={} first={}", err.len(), err[0]),
+    }
+    let orig: Result<Int, Array<Int>> = Result::Err( [1, 2])
+    let out = to_text(orig)
+    let errv = match out {
+        Result::Ok(_) => [0],
+        Result::Err(e) => e,
+    }
+    var errv2 = errv
+    errv2.push(3)
+    println("{} {} {}", errv.len(), errv2.len(), orig.unwrap_err().len())
+    println("{} {}", to_text(Result::Ok(5)).unwrap(), err_zero(Result::Ok(3)).unwrap())
+    println("{} {}", err_zero(Result::Ok(0)).is_err(), err_zero(Result::Err("e")).is_err())
+    println("{} {}", try_loop( [2, 3]).unwrap(), try_loop( [2,-1]).is_err())
+}

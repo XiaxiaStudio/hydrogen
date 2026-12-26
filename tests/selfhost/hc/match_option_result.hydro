@@ -1,0 +1,79 @@
+// Matching Option<T> and Result<T, E> (including nested variants, payload
+// or-patterns and guards) and matching arrays with bindings and guards.
+fn opt_name(o: Option<Int>) -> String {
+    match o {
+        Option::Some(0 | 1) => "tiny",
+        Option::Some(v) if v > 10 => "big:" + str(v),
+        Option::Some(v) => "some:" + str(v),
+        Option::None => "none",
+    }
+}
+
+fn res_name(r: Result<Int, String>) -> String {
+    match r {
+        Result::Ok(0) => "zero",
+        Result::Ok(v) => "ok:" + str(v),
+        Result::Err(e) if e == "bad" => "baderr",
+        Result::Err(e) => "err:" + e,
+    }
+}
+
+fn nested(o: Option<Option<Int>>) -> Int {
+    match o {
+        Option::Some(Option::Some(v)) => v,
+        Option::Some(Option::None) => -1,
+        Option::None => -2,
+    }
+}
+
+fn opt_array(o: Option<Array<Int>>) -> Int {
+    match o {
+        Option::Some(a) if a.len() == 0 => 0,
+        Option::Some(a) => a.len() * 10 + a[0],
+        Option::None => -1,
+    }
+}
+
+fn res_opt(r: Result<Option<Int>, String>) -> String {
+    match r {
+        Result::Ok(Option::Some(0)) => "some-zero",
+        Result::Ok(Option::Some(v)) if v > 5 => "some-big:" + str(v),
+        Result::Ok(Option::Some(v)) => "some:" + str(v),
+        Result::Ok(Option::None) => "none-ok",
+        Result::Err(e) => "err:" + e,
+    }
+}
+
+fn res_arr(r: Result<Array<Int>, String>) -> Int {
+    match r {
+        Result::Ok(a) => a.len() + a[0],
+        Result::Err(e) => 0 - e.len(),
+    }
+}
+
+fn arr_len(a: Array<Int>) -> Int {
+    match a {
+        xs => xs.len() * 10,
+    }
+}
+
+fn main() {
+    println("{} {} {} {}", opt_name(Option::Some(1)), opt_name(Option::Some(20)),
+        opt_name(Option::Some(5)), opt_name(Option::None))
+    let r1: Result<Int, String> = Result::Ok(0)
+    let r2: Result<Int, String> = Result::Ok(4)
+    let r3: Result<Int, String> = Result::Err("bad")
+    let r4: Result<Int, String> = Result::Err("nope")
+    println("{} {} {} {}", res_name(r1), res_name(r2), res_name(r3), res_name(r4))
+    let o1: Option<Option<Int>> = Option::Some(Option::Some(8))
+    let o2: Option<Option<Int>> = Option::Some(Option::None)
+    let o3: Option<Option<Int>> = Option::None
+    println("{} {} {}", nested(o1), nested(o2), nested(o3))
+    println("{} {} {}", opt_array(Option::Some( [])), opt_array(Option::Some( [3, 4])), opt_array(Option::None))
+    println("{} {} {}", res_opt(Result::Ok(Option::Some(0))), res_opt(Result::Ok(Option::Some(9))),
+        res_opt(Result::Ok(Option::None)))
+    println("{} {}", res_opt(Result::Ok(Option::Some(3))), res_opt(Result::Err("bad")))
+    let ra: Result<Array<Int>, String> = Result::Ok( [5, 6, 7])
+    let re: Result<Array<Int>, String> = Result::Err("oops")
+    println("{} {} {}", res_arr(ra), res_arr(re), arr_len( [1, 2, 3]))
+}

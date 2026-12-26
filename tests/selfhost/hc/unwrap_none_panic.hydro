@@ -1,0 +1,5 @@
+// Calling unwrap() on Option::None panics like the reference runtime.
+fn main() {
+    let o: Option<Int> = Option::None
+    println("{}", o.unwrap())
+}

@@ -1,0 +1,23 @@
+0 -> zero
+-1 -> minus-one
+-5 -> small-neg
+-20 -> other
+1 -> small
+3 -> small
+4 -> mid
+9 -> mid
+10 -> big
+50 -> big
+neg small big
+guard first true
+guard first false
+guard second true
+guard first false
+guard second false
+gt5 even odd
+bool bool
+ab empty other
+102 100
+five-ish
+scrutinee 8
+30 eight

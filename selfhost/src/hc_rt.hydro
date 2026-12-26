@@ -35,6 +35,11 @@
 // { len, cap, data pointer }; `data` holds `cap` 8-byte element slots. Array
 // helpers never free or reuse memory (bump allocator, no GC); see the array
 // runtime section below for details.
+//
+// Option/Result layout (single-word value): emitted code allocates a 16-byte
+// heap box with hc_rt_alloc; [0] is the tag (Option: None=0/Some=1; Result:
+// Ok=0/Err=1) and [8] is the payload word. Cloning/construction is emitted
+// inline by hc.hydro (no dedicated runtime helper needed).
 
 import "a64.hydro"
 

@@ -1,0 +1,7 @@
+tiny big:20 some:5 none
+zero ok:4 baderr err:nope
+8 -1 -2
+0 23 -1
+some-zero some-big:9 none-ok
+some:3 err:bad
+8 -4 30

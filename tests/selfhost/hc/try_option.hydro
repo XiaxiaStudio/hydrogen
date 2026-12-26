@@ -1,0 +1,100 @@
+// The `?` operator on Option: success payloads (including arrays), early None
+// return in functions returning Option, nested expressions and control flow.
+fn add_opt(a: Option<Int>, b: Option<Int>) -> Option<Int> {
+    let x = a?
+    let y = b?
+    Option::Some(x + y)
+}
+
+fn as_text(o: Option<Int>) -> Option<String> {
+    let x = o?
+    Option::Some("v=" + str(x))
+}
+
+fn sum3(a: Option<Int>, b: Option<Int>, c: Option<Int>) -> Option<Int> {
+    var s = 0
+    s += a?
+    s += b?
+    s += c?
+    Option::Some(s)
+}
+
+fn double_nested(o: Option<Option<Int>>) -> Option<Int> {
+    let inner = o?
+    let v = inner?
+    Option::Some(v * 10)
+}
+
+fn bump_arr(o: Option<Array<Int>>) -> Option<Array<Int>> {
+    let a = o?
+    var b = a
+    b.push(9)
+    Option::Some(b)
+}
+
+fn try_nested(x: Option<Int>) -> Option<Int> {
+    Option::Some( (x? + 1) * 2)
+}
+
+fn try_arg(x: Option<Int>) -> Option<Int> {
+    add_opt(Option::Some(x?), Option::Some(10))
+}
+
+fn try_iflet(o: Option<Int>) -> Option<Int> {
+    if let Option::Some(v) = o {
+        let w = Option::Some(v)?
+        Option::Some(w * 2)
+    } else {
+        Option::Some(-1)
+    }
+}
+
+fn try_match(o: Option<Int>) -> Option<Int> {
+    let x = match o {
+        Option::Some(v) => v,
+        Option::None => { return Option::None },
+    }
+    Option::Some(x + 1)
+}
+
+fn next_opt(o: Option<Int>) -> Option<Int> {
+    if let Option::Some(v) = o {
+        if v > 0 { Option::Some(v - 1) } else { Option::None }
+    } else {
+        Option::None
+    }
+}
+
+fn try_while(o: Option<Int>) -> Option<Int> {
+    var cur = o
+    var total = 0
+    while let Option::Some(v) = cur {
+        total += v
+        let w = next_opt(cur)?
+        cur = Option::Some(w)
+    }
+    Option::Some(total)
+}
+
+fn main() {
+    println("{} {} {}", add_opt(Option::Some(2), Option::Some(3)).unwrap(),
+        add_opt(Option::Some(2), Option::None).is_none(),
+        add_opt(Option::None, Option::Some(3)).unwrap_or(-1))
+    println("{} {}", as_text(Option::Some(4)).unwrap(), as_text(Option::Some(4)).is_some())
+    println("{} {}", sum3(Option::Some(1), Option::Some(2), Option::Some(3)).unwrap(),
+        sum3(Option::Some(1), Option::None, Option::Some(3)).unwrap_or(-1))
+    println("{} {}", double_nested(Option::Some(Option::Some(3))).unwrap(),
+        double_nested(Option::Some(Option::None)).is_none())
+    let a = [1, 2]
+    let oa: Option<Array<Int>> = Option::Some(a)
+    let got = bump_arr(oa).unwrap()
+    println("{} {} {} {}", a.len(), got.len(), got[2], oa.unwrap().len())
+    let none_arr: Option<Array<Int>> = Option::None
+    println("{} {}", bump_arr(none_arr).is_none(), bump_arr(Option::Some( [])).unwrap().len())
+    println("{} {} {}", try_nested(Option::Some(4)).unwrap(), try_nested(Option::None).is_none(),
+        try_arg(Option::Some(1)).unwrap())
+    println("{} {} {}", try_iflet(Option::Some(4)).unwrap(), try_iflet(Option::None).unwrap(),
+        try_match(Option::Some(5)).unwrap())
+    println("{} {}", try_match(Option::None).is_none(), try_while(Option::Some(4)).unwrap_or(-1))
+    println("{}", try_while(Option::None).unwrap())
+}

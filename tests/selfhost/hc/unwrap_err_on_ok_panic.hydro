@@ -1,0 +1,5 @@
+// Calling unwrap_err() on Result::Ok panics like the reference runtime.
+fn main() {
+    let r: Result<Int, String> = Result::Ok(5)
+    println("{}", r.unwrap_err())
+}

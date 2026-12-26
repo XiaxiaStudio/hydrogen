@@ -1,0 +1,28 @@
+// Result methods: is_ok/is_err, unwrap, unwrap_err, unwrap_or, nested payloads.
+fn id(r: Result<Array<Int>, Array<Int>>) -> Result<Array<Int>, Array<Int>> {
+    return r
+}
+
+fn main() {
+    let ok: Result<Int, String> = Result::Ok(3)
+    let err: Result<Int, String> = Result::Err("bad")
+    println("{} {} {} {}", ok.is_ok(), ok.is_err(), err.is_ok(), err.is_err())
+    println("{} {} {}", ok.unwrap(), err.unwrap_or(-1), err.unwrap_err())
+    let ra: Result<Array<Int>, Array<Int>> = Result::Ok( [1, 2])
+    let re: Result<Array<Int>, Array<Int>> = Result::Err( [8, 9])
+    println("{} {} {} {}", ra.is_ok(), ra.unwrap().len(), re.is_err(), re.unwrap_err().len())
+    var got = ra.unwrap()
+    got.push(3)
+    println("{} {} {}", got.len(), ra.unwrap().len(), ra.unwrap_or( [9]).len())
+    var e1 = re.unwrap_err()
+    e1.push(10)
+    println("{} {} {}", re.unwrap_err().len(), e1.len(), re.unwrap_or( [0]).len())
+    let ro: Result<Option<Int>, String> = Result::Ok(Option::Some(6))
+    let rn: Result<Option<Int>, String> = Result::Ok(Option::None)
+    let rr: Result<Option<Int>, String> = Result::Err("nope")
+    println("{} {} {}", ro.unwrap().unwrap(), rn.unwrap().is_none(), rr.unwrap_or(Option::None).is_none())
+    let rc = id(ra)
+    println("{} {}", rc.is_ok(), rc.unwrap().len())
+    let empty_err: Result<Int, Array<Int>> = Result::Err( [])
+    println("{} {}", empty_err.is_err(), empty_err.unwrap_err().len())
+}

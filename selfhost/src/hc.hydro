@@ -10,14 +10,17 @@
 // Usage:
 //   hc <input.hydro> -o <output>          (also: hc build <input.hydro> -o <out>)
 //
-// Supported H subset (M2 early vertical slice + String/for/Array extension):
-//   * top-level `fn` declarations with Int/Bool/String/Unit/Array<T> parameters
-//     and return types (results in x0; arguments in x0..x7, at most 8 params)
+// Supported H subset (M2 early vertical slice + String/for/Array, pattern
+// matching and Option/Result extension):
+//   * top-level `fn` declarations with Int/Bool/String/Unit/Array<T>/
+//     Option<T>/Result<T, E> parameters and return types (results in x0;
+//     arguments in x0..x7, at most 8 params)
 //   * `let` / `var` locals with inferred or annotated Int/Bool/String/Unit/
-//     Array<T> types; immutable String values are single-word pointers to
-//     immutable bytes (length at [ptr - 8]), so copying a String shares the
-//     bytes (the observable value semantics are unchanged because strings
-//     never mutate); `+` / `+=` on Strings allocate a fresh concatenated String
+//     Array<T>/Option<T>/Result<T, E> types; immutable String values are
+//     single-word pointers to immutable bytes (length at [ptr - 8]), so
+//     copying a String shares the bytes (the observable value semantics are
+//     unchanged because strings never mutate); `+` / `+=` on Strings allocate
+//     a fresh concatenated String
 //   * heap-backed `Array<Int>`, `Array<Bool>` and `Array<String>` values:
 //     literals `[a, b, ...]` (element type inferred from the first element, or
 //     from an expected Array<T>), typed empty literals `[]` where an
@@ -36,6 +39,42 @@
 //     active for-in loop is rejected at compile time. Nested arrays
 //     (`Array<Array<T>>`), `pop`, slicing, array equality/ordering and printing
 //     whole arrays are not supported in this slice.
+//   * built-in `Option<T>` (`Option::Some(x)` / `Option::None`) and
+//     `Result<T, E>` (`Result::Ok(x)` / `Result::Err(e)`) for payload types
+//     Int, Bool, String, Array<Int|Bool|String>, and nested Option/Result
+//     (types and patterns recurse). Values are 16-byte heap boxes { tag,
+//     payload } with H value semantics: aggregate payloads are cloned on
+//     construction and on every copy (let/var initialization, whole-variable
+//     assignment, argument passing in the callee prologue, match/if-let
+//     bindings, unwrap/unwrap_or/unwrap_err, and `?` payloads); Strings are
+//     immutable and shared by pointer. `Option::None` and `Result::Ok/Err`
+//     require an expected Option/Result type from the enclosing context
+//     (annotation, assignment target, return type, function argument, match
+//     arm/if branch, or function-body tail); `Option::Some(x)` can also infer
+//     its payload type from x. Methods: `is_some`/`is_none`, `is_ok`/`is_err`,
+//     `unwrap`, `unwrap_err` (Result only), `unwrap_or(default)`; failed
+//     unwraps panic with the reference messages "unwrap() called on None",
+//     "unwrap() called on Err" and "unwrap_err() called on Ok" (exit 101).
+//   * `match` expressions/statements over Int, Bool, String, arrays (bindings,
+//     wildcards, guards only; no array patterns), Option<T> and Result<T, E>:
+//     Int/Bool/String literals, `_`, variable bindings (immutable locals),
+//     `Option::Some(p)`/`Option::None`, `Result::Ok(p)`/`Result::Err(p)`,
+//     nested variant patterns, or-patterns `p1 | p2` (without bindings, like
+//     the reference), Int ranges `a..=b`, `a..b`, `..b`, `a..`, `..=b` (with
+//     signed 64-bit bounds), and `pat if guard` (guards run only after a
+//     pattern matches; a false guard continues to the next arm). `if let`
+//     (with optional `else`/`else if let` chains, usable as an expression) and
+//     `while let` are parsed by the shared parser as `match` desugarings and
+//     use the same pattern subset; bindings are immutable and scoped to the
+//     arm/then/loop body. Non-exhaustive matches are not diagnosed at compile
+//     time in this slice: falling through all arms traps at runtime with
+//     "non-exhaustive match" (exit 101).
+//   * `expr?` early propagation for Option (in functions returning any
+//     Option<...>: None returns None) and Result (in functions returning
+//     Result<..., E> with the same error type E: Err clones its payload into a
+//     fresh Err box and returns); the success value is the payload, cloned if
+//     it is an aggregate. Works in nested expressions, match arms, if-let and
+//     while-let bodies; type mismatches are compile errors.
 //   * integer, boolean and string literals, local variable reads
 //   * unary `-`, `!`, `~`; binary `+ - * / % & | ^ << >>`, comparisons
 //     `== != < <= > >=` (Int/Bool equality, Int + String ordering; String
@@ -49,36 +88,49 @@
 //   * direct calls to named functions, including recursion and mutual
 //     recursion; `exit(n)` and `main() -> Int` / `main()` exit codes
 //   * builtins `str(Int)`, `str(Bool)`, `str(String)`, `len(String|Array<T>)`
-//     and the methods `s.len()` / `a.len()` and `a.push(v)` on mutable arrays
+//     and the methods `s.len()` / `a.len()`, `a.push(v)` on mutable arrays,
+//     plus the Option/Result methods listed above
 //   * `print` / `println` / `eprint` / `eprintln` with Int, Bool or String
 //     argument values, or with a string literal format containing `{}`
 //     placeholders (`{{` / `}}` escapes) and Int/Bool/String arguments
 //     (including dynamic String values). The runtime prints through Linux
 //     write(2) syscalls.
-//   * division/modulo by zero and out-of-range shift counts jump to runtime
+//   * division/modulo by zero, out-of-range shift counts, out-of-bounds array
+//     indexing, failed unwraps and non-exhaustive matches jump to runtime
 //     panic stubs that print the reference runtime's message on stderr and
-//     exit 101.
+//     exit 101 (the non-exhaustive match trap is this slice's fallback; the
+//     reference rejects non-exhaustive matches at compile time).
 //
 // Deliberately unsupported (reported as errors, never silently miscompiled):
-//   imports, structs/enums/traits/impls/consts/type aliases, generics, user
-//   methods, closures, match, maps/sets, Float, casts, raw pointers/unsafe,
-//   non-range/array `for` loops (e.g. `for c in "abc"`), `panic`/`assert`/
-//   `format` and other builtins, functions with more than 8 parameters, and
-//   code that the simple type checker here rejects. Semantic analysis is done
-//   by the small type checker integrated in this file (sema.hydro is not
-//   called; there are no exposed semantic tables yet).
+//   imports, user structs/enums/traits/impls/consts/type aliases, user
+//   generics/functions, user methods/self, closures/lambdas, maps/sets,
+//   Float, casts, raw pointers/unsafe, non-range/array `for` loops (e.g.
+//   `for c in "abc"`), `panic`/`assert`/`format` and other builtins, struct
+//   and array patterns, arrays of Option/Result (only scalar array elements
+//   are supported), printing or comparing whole Option/Result values,
+//   `expect`/`map`/`and_then`/`map_err` and other Option/Result methods,
+//   compile-time exhaustiveness/unreachability diagnostics, functions with
+//   more than 8 parameters, and code that the simple type checker here
+//   rejects. Semantic analysis is done by the small type checker integrated
+//   in this file (sema.hydro is not called; there are no exposed semantic
+//   tables yet).
 //
-// Memory model: strings and arrays created at run time (`+`, `str(...)`,
-// array literals, array clones for value copies, `push` growth buffers) are
-// bump-allocated from one 64 MiB anonymous mmap made in _start; the heap
-// top/limit live in x19/x20. There is no GC and no free: heap blocks and
-// replaced array buffers are never reclaimed (fine for bounded programs like
-// the examples/fixtures in this slice, not for long-running allocation loops;
-// array copying is eager, so passing arrays to recursive functions allocates
-// O(size) per call). Exhausting the heap panics with "panic: out of memory"
-// and exit 101. Literal strings live in the read-only data pool and allocate
-// nothing. An array value is a pointer to a heap header { len, cap, data } (24
-// bytes) whose element slots are 8-byte words; `.len()`/`len` do not allocate.
+// Memory model: strings, arrays and Option/Result boxes created at run time
+// (`+`, `str(...)`, array literals, array/box clones for value copies, `push`
+// growth buffers, constructor boxes) are bump-allocated from one 64 MiB
+// anonymous mmap made in _start; the heap top/limit live in x19/x20. There is
+// no GC and no free: heap blocks, replaced array buffers and replacement
+// boxes are never reclaimed (fine for bounded programs like the
+// examples/fixtures in this slice, not for long-running allocation loops;
+// array and aggregate payload copying is eager, so passing arrays or
+// Option<Array<...>> to recursive functions allocates O(size) per call).
+// Exhausting the heap panics with "panic: out of memory" and exit 101.
+// Literal strings live in the read-only data pool and allocate nothing. An
+// array value is a pointer to a heap header { len, cap, data } (24 bytes)
+// whose element slots are 8-byte words; an Option/Result value is a pointer
+// to a 16-byte heap box { tag, payload } (Option: None=0/Some=1; Result:
+// Ok=0/Err=1). `.len()`/`len`, `is_some`/`is_none`/`is_ok`/`is_err` and tag
+// checks do not allocate.
 //
 // Calling convention (private to hc-generated code):
 //   * arguments 0..7 in x0..x7, result in x0 (Bools are 0/1)
@@ -114,6 +166,10 @@ const HC_TY_ERR = 5
 const HC_TY_ARRAY_INT = 6
 const HC_TY_ARRAY_BOOL = 7
 const HC_TY_ARRAY_STRING = 8
+// Option<T> and Result<T,E> type descriptors are interned in the compiler's
+// type table (see hc_ty_option/hc_ty_result) and get IDs >= 9.
+const HC_TY_OPTION = 9
+const HC_TY_RESULT = 10
 
 const HC_MAX_PARAMS = 8
 // Size of the anonymous mmap'd String heap created by _start (64 MiB of
@@ -127,11 +183,26 @@ struct LocalVar {
     mutable: Bool,
 }
 
+// A variable bound by a match/if-let/while-let pattern: the pattern node that
+// binds it (so pattern codegen can find the slot), the local slot and its type.
+struct PatBind {
+    pat: Int,
+    name: String,
+    ty: Int,
+    slot: Int,
+}
+
 struct Compiler {
     asm: Asm,
     arena: *mut Int,
     root: Int,
     strings: Array<String>,
+    // Concrete type table: IDs 0..8 are the fixed scalar/array types; IDs >= 9
+    // are interned Option<T> (kind HC_TY_OPTION, a = payload) and Result<T,E>
+    // (kind HC_TY_RESULT, a = Ok type, b = Err type) instances.
+    ty_kind: Array<Int>,
+    ty_a: Array<Int>,
+    ty_b: Array<Int>,
     fn_names: Array<String>,
     fn_nparams: Array<Int>,
     fn_ret: Array<Int>,
@@ -151,6 +222,13 @@ struct Compiler {
     // Local slots of arrays currently being iterated by an active for-in loop
     // (used to reject mutation of the root variable while iterating, H0403).
     iter_slots: Array<Int>,
+    // Pattern failure branches collected while emitting one match arm:
+    // parallel lists of branch instruction positions and patch codes
+    // (code -1 = cbz, -2 = unconditional b, otherwise a b.cond code).
+    pat_fail_pos: Array<Int>,
+    pat_fail_code: Array<Int>,
+    // Bindings of the pattern currently being compiled for a match arm.
+    pat_binds: Array<PatBind>,
     call_pos: Array<Int>,
     call_fn: Array<Int>,
     rt_alloc: Int,
@@ -173,6 +251,10 @@ struct Compiler {
     panic_shift: Int,
     panic_oom: Int,
     panic_oob: Int,
+    panic_match: Int,
+    panic_unwrap_none: Int,
+    panic_unwrap_err: Int,
+    panic_unwrap_err_on_ok: Int,
     failed: Bool,
     err_line: Int,
     err_col: Int,
@@ -197,46 +279,112 @@ unsafe fn hc_fail_node(c: *mut Compiler, node: Int, msg: String) {
     hc_fail(c, ast_line( (*c).arena, node), ast_col( (*c).arena, node), msg)
 }
 
-fn hc_ty_name(t: Int) -> String {
-    if t == HC_TY_UNIT {
+unsafe fn hc_ty_kind(c: *mut Compiler, t: Int) -> Int {
+    if t < 0 || t >= (*c).ty_kind.len() {
+        return HC_TY_ERR
+    }
+    return (*c).ty_kind[t]
+}
+
+unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
+    let k = hc_ty_kind(c, t)
+    if k == HC_TY_UNIT {
         return "Unit"
     }
-    if t == HC_TY_INT {
+    if k == HC_TY_INT {
         return "Int"
     }
-    if t == HC_TY_BOOL {
+    if k == HC_TY_BOOL {
         return "Bool"
     }
-    if t == HC_TY_STRING {
+    if k == HC_TY_STRING {
         return "String"
     }
-    if t == HC_TY_ARRAY_INT {
+    if k == HC_TY_ARRAY_INT {
         return "Array<Int>"
     }
-    if t == HC_TY_ARRAY_BOOL {
+    if k == HC_TY_ARRAY_BOOL {
         return "Array<Bool>"
     }
-    if t == HC_TY_ARRAY_STRING {
+    if k == HC_TY_ARRAY_STRING {
         return "Array<String>"
     }
-    if t == HC_TY_NEVER {
+    if k == HC_TY_OPTION {
+        return "Option<" + hc_ty_name(c, (*c).ty_a[t]) + ">"
+    }
+    if k == HC_TY_RESULT {
+        return "Result<" + hc_ty_name(c, (*c).ty_a[t]) + ", " + hc_ty_name(c, (*c).ty_b[t]) + ">"
+    }
+    if k == HC_TY_NEVER {
         return "Never"
     }
     return "<error>"
 }
 
-fn hc_ty_is_array(t: Int) -> Bool {
-    return t == HC_TY_ARRAY_INT || t == HC_TY_ARRAY_BOOL || t == HC_TY_ARRAY_STRING
+unsafe fn hc_ty_is_array(c: *mut Compiler, t: Int) -> Bool {
+    let k = hc_ty_kind(c, t)
+    return k == HC_TY_ARRAY_INT || k == HC_TY_ARRAY_BOOL || k == HC_TY_ARRAY_STRING
 }
 
-fn hc_ty_elem(t: Int) -> Int {
-    if t == HC_TY_ARRAY_INT {
+unsafe fn hc_ty_is_option(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_OPTION
+}
+
+unsafe fn hc_ty_is_result(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_RESULT
+}
+
+unsafe fn hc_ty_is_composite(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_is_array(c, t) || hc_ty_is_option(c, t) || hc_ty_is_result(c, t)
+}
+
+unsafe fn hc_ty_option_payload(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_is_option(c, t) {
+        return (*c).ty_a[t]
+    }
+    return HC_TY_ERR
+}
+
+unsafe fn hc_ty_result_ok(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_is_result(c, t) {
+        return (*c).ty_a[t]
+    }
+    return HC_TY_ERR
+}
+
+unsafe fn hc_ty_result_err(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_is_result(c, t) {
+        return (*c).ty_b[t]
+    }
+    return HC_TY_ERR
+}
+
+// True for types that may be used as an Option payload or a Result Ok/Err
+// payload in this slice: Int, Bool, String, scalar arrays, Option and Result
+// (recursively). Unit/Never/errors are rejected.
+unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
+    let k = hc_ty_kind(c, t)
+    if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING {
+        return true
+    }
+    if k == HC_TY_ARRAY_INT || k == HC_TY_ARRAY_BOOL || k == HC_TY_ARRAY_STRING {
+        return true
+    }
+    if k == HC_TY_OPTION || k == HC_TY_RESULT {
+        return true
+    }
+    return false
+}
+
+unsafe fn hc_ty_elem(c: *mut Compiler, t: Int) -> Int {
+    let k = hc_ty_kind(c, t)
+    if k == HC_TY_ARRAY_INT {
         return HC_TY_INT
     }
-    if t == HC_TY_ARRAY_BOOL {
+    if k == HC_TY_ARRAY_BOOL {
         return HC_TY_BOOL
     }
-    if t == HC_TY_ARRAY_STRING {
+    if k == HC_TY_ARRAY_STRING {
         return HC_TY_STRING
     }
     return HC_TY_ERR
@@ -253,6 +401,38 @@ fn hc_ty_array(elem: Int) -> Int {
         return HC_TY_ARRAY_STRING
     }
     return HC_TY_ERR
+}
+
+// Intern Option<payload>: return the existing concrete type ID if present,
+// otherwise append a new table entry. Interned IDs make type equality a
+// simple integer comparison.
+unsafe fn hc_ty_option(c: *mut Compiler, payload: Int) -> Int {
+    var i = 9
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_OPTION && (*c).ty_a[i] == payload {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_OPTION)
+    (*c).ty_a.push(payload)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
+// Intern Result<ok, err>.
+unsafe fn hc_ty_result(c: *mut Compiler, ok: Int, err: Int) -> Int {
+    var i = 9
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_RESULT && (*c).ty_a[i] == ok && (*c).ty_b[i] == err {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_RESULT)
+    (*c).ty_a.push(ok)
+    (*c).ty_b.push(err)
+    return (*c).ty_kind.len() - 1
 }
 
 fn hc_expr_kind_name(k: Int) -> String {
@@ -301,8 +481,10 @@ fn hc_expr_kind_name(k: Int) -> String {
     return "expression kind " + str(k)
 }
 
-// Resolve an NK_TYPE node to one of the supported type tags. A missing return
-// type node (0) means Unit.
+// Resolve an NK_TYPE node to one of the supported type IDs. A missing return
+// type node (0) means Unit. Supported: Int, Bool, String, Unit, Array<T> for
+// scalar T, Option<T> and Result<T,E> (payloads recursively from Int, Bool,
+// String, scalar arrays, Option and Result).
 unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     if node == 0 {
         return HC_TY_UNIT
@@ -312,7 +494,7 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         return HC_TY_ERR
     }
     if ast_get( (*c).arena, node, TY_KIND) != TK_NAMED {
-        hc_fail(c, line, col, "unsupported type: only Int, Bool, String, Unit and Array<T> are supported in this slice")
+        hc_fail(c, line, col, "unsupported type: only Int, Bool, String, Unit, Array<T>, Option<T> and Result<T, E> are supported in this slice")
         return HC_TY_ERR
     }
     let name = (*c).strings[ast_get( (*c).arena, node, TY_NAME)]
@@ -332,13 +514,62 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
             return HC_TY_ERR
         }
         if elem != HC_TY_INT && elem != HC_TY_BOOL && elem != HC_TY_STRING {
-            hc_fail(c, line, col, "unsupported array element type " + hc_ty_name(elem) + ": Array elements must be Int, Bool or String in this slice")
+            hc_fail(c, line, col, "unsupported array element type " + hc_ty_name(c, elem) + ": Array elements must be Int, Bool or String in this slice")
             return HC_TY_ERR
         }
         return hc_ty_array(elem)
     }
+    if name == "Option" {
+        if targs == 0 {
+            hc_fail(c, line, col, "Option requires a type argument such as Option<Int>")
+            return HC_TY_ERR
+        }
+        if ast_list_len( (*c).arena, targs) != 1 {
+            hc_fail(c, line, col, "Option takes exactly one type argument in this slice")
+            return HC_TY_ERR
+        }
+        let payload_node = ast_get( (*c).arena, targs, L_VALUE)
+        let payload = hc_type_of(c, payload_node, line, col)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_supported_payload(c, payload) {
+            hc_fail(c, line, col, "unsupported Option payload type " + hc_ty_name(c, payload) + ": payloads must be Int, Bool, String, Array<T>, Option<T> or Result<T, E> in this slice")
+            return HC_TY_ERR
+        }
+        return hc_ty_option(c, payload)
+    }
+    if name == "Result" {
+        if targs == 0 {
+            hc_fail(c, line, col, "Result requires two type arguments such as Result<Int, String>")
+            return HC_TY_ERR
+        }
+        if ast_list_len( (*c).arena, targs) != 2 {
+            hc_fail(c, line, col, "Result takes exactly two type arguments in this slice")
+            return HC_TY_ERR
+        }
+        let ok_node = ast_get( (*c).arena, targs, L_VALUE)
+        let ok = hc_type_of(c, ok_node, line, col)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let err_node = ast_get( (*c).arena, ast_get( (*c).arena, targs, L_NEXT), L_VALUE)
+        let err = hc_type_of(c, err_node, line, col)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_supported_payload(c, ok) {
+            hc_fail(c, line, col, "unsupported Result Ok type " + hc_ty_name(c, ok) + ": payloads must be Int, Bool, String, Array<T>, Option<T> or Result<T, E> in this slice")
+            return HC_TY_ERR
+        }
+        if !hc_ty_supported_payload(c, err) {
+            hc_fail(c, line, col, "unsupported Result Err type " + hc_ty_name(c, err) + ": payloads must be Int, Bool, String, Array<T>, Option<T> or Result<T, E> in this slice")
+            return HC_TY_ERR
+        }
+        return hc_ty_result(c, ok, err)
+    }
     if targs != 0 {
-        hc_fail(c, line, col, "unsupported type: generic type arguments are only supported for Array<T> in this slice")
+        hc_fail(c, line, col, "unsupported type: generic type arguments are only supported for Array, Option and Result in this slice")
         return HC_TY_ERR
     }
     if name == "Int" {
@@ -353,7 +584,7 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     if name == "Unit" {
         return HC_TY_UNIT
     }
-    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String, Unit and Array<T>")
+    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String, Unit, Array<T>, Option<T> and Result<T, E>")
     return HC_TY_ERR
 }
 
@@ -462,8 +693,8 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             if (*c).failed {
                 return
             }
-            if pty != HC_TY_INT && pty != HC_TY_BOOL && pty != HC_TY_STRING && !hc_ty_is_array(pty) {
-                hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(pty) + ": parameters must be Int, Bool, String or Array<T> in this slice")
+            if !hc_ty_supported_payload(c, pty) {
+                hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(c, pty) + ": parameters must be Int, Bool, String, Array<T>, Option<T> or Result<T, E> in this slice")
                 return
             }
             (*c).fn_ptypes.push(pty)
@@ -556,6 +787,9 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
     }
     if kind == EK_IDENT {
         let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        if name == "Option::None" {
+            return hc_emit_constructor(c, "Option::None", 0, node, HC_TY_ERR)
+        }
         let li = hc_find_local(c, name)
         if li < 0 {
             hc_fail_node(c, node, "unknown variable '" + name + "'")
@@ -575,7 +809,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
                 return HC_TY_ERR
             }
             if t != HC_TY_INT {
-                hc_fail_node(c, node, "unary '-' requires an Int operand, found " + hc_ty_name(t))
+                hc_fail_node(c, node, "unary '-' requires an Int operand, found " + hc_ty_name(c, t))
                 return HC_TY_ERR
             }
             a64_neg(a, 0, 0)
@@ -587,7 +821,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
                 return HC_TY_ERR
             }
             if t != HC_TY_BOOL {
-                hc_fail_node(c, node, "unary '!' requires a Bool operand, found " + hc_ty_name(t))
+                hc_fail_node(c, node, "unary '!' requires a Bool operand, found " + hc_ty_name(c, t))
                 return HC_TY_ERR
             }
             a64_cmp_imm(a, 0, 0)
@@ -600,7 +834,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
                 return HC_TY_ERR
             }
             if t != HC_TY_INT {
-                hc_fail_node(c, node, "unary '~' requires an Int operand, found " + hc_ty_name(t))
+                hc_fail_node(c, node, "unary '~' requires an Int operand, found " + hc_ty_name(c, t))
                 return HC_TY_ERR
             }
             a64_mvn(a, 0, 0)
@@ -620,7 +854,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
                 return HC_TY_ERR
             }
             if lt != HC_TY_BOOL {
-                hc_fail_node(c, node, "operator '&&' requires Bool operands, found " + hc_ty_name(lt))
+                hc_fail_node(c, node, "operator '&&' requires Bool operands, found " + hc_ty_name(c, lt))
                 return HC_TY_ERR
             }
             let zph = a64_cbz_ph(a, 0)
@@ -629,7 +863,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
                 return HC_TY_ERR
             }
             if rt != HC_TY_BOOL {
-                hc_fail_node(c, node, "operator '&&' requires Bool operands, found " + hc_ty_name(rt))
+                hc_fail_node(c, node, "operator '&&' requires Bool operands, found " + hc_ty_name(c, rt))
                 return HC_TY_ERR
             }
             let jph = a64_b_ph(a)
@@ -645,7 +879,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
                 return HC_TY_ERR
             }
             if lt != HC_TY_BOOL {
-                hc_fail_node(c, node, "operator '||' requires Bool operands, found " + hc_ty_name(lt))
+                hc_fail_node(c, node, "operator '||' requires Bool operands, found " + hc_ty_name(c, lt))
                 return HC_TY_ERR
             }
             let nzph = a64_cbnz_ph(a, 0)
@@ -654,7 +888,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
                 return HC_TY_ERR
             }
             if rt != HC_TY_BOOL {
-                hc_fail_node(c, node, "operator '||' requires Bool operands, found " + hc_ty_name(rt))
+                hc_fail_node(c, node, "operator '||' requires Bool operands, found " + hc_ty_name(c, rt))
                 return HC_TY_ERR
             }
             let jph = a64_b_ph(a)
@@ -706,6 +940,12 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
     if kind == EK_INDEX {
         return hc_emit_index_read(c, node)
     }
+    if kind == EK_TRY {
+        return hc_emit_try(c, node)
+    }
+    if kind == EK_MATCH {
+        return hc_emit_match(c, node)
+    }
     if kind == EK_RANGE {
         hc_fail_node(c, node, "range expressions are only supported as for-loop bounds in this slice")
         return HC_TY_ERR
@@ -729,7 +969,7 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
             return HC_TY_STRING
         }
         if lt != HC_TY_INT || rt != HC_TY_INT {
-            hc_fail_node(c, node, "operator '+' requires two Int or two String operands, found " + hc_ty_name(lt) + " and " + hc_ty_name(rt))
+            hc_fail_node(c, node, "operator '+' requires two Int or two String operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
             return HC_TY_ERR
         }
         a64_add_reg(a, 0, 1, 0)
@@ -738,7 +978,7 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
     if op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
         a64_ldr_post_sp(a, 1)
         if lt != HC_TY_INT || rt != HC_TY_INT {
-            hc_fail_node(c, node, "operator '" + op + "' requires Int operands, found " + hc_ty_name(lt) + " and " + hc_ty_name(rt))
+            hc_fail_node(c, node, "operator '" + op + "' requires Int operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
             return HC_TY_ERR
         }
         if op == "-" {
@@ -802,11 +1042,11 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
         }
         if op == "==" || op == "!=" {
             if lt != rt || (lt != HC_TY_INT && lt != HC_TY_BOOL) {
-                hc_fail_node(c, node, "operator '" + op + "' requires two Int, two Bool or two String operands, found " + hc_ty_name(lt) + " and " + hc_ty_name(rt))
+                hc_fail_node(c, node, "operator '" + op + "' requires two Int, two Bool or two String operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
                 return HC_TY_ERR
             }
         } else if lt != HC_TY_INT || rt != HC_TY_INT {
-            hc_fail_node(c, node, "comparison '" + op + "' requires two Int or two String operands, found " + hc_ty_name(lt) + " and " + hc_ty_name(rt))
+            hc_fail_node(c, node, "comparison '" + op + "' requires two Int or two String operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
             return HC_TY_ERR
         }
         a64_cmp(a, 1, 0)
@@ -830,23 +1070,40 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
     return HC_TY_ERR
 }
 
-// Emit an expression in a context that expects `expected_ty`. Only empty
-// array literals use the expectation (to infer their element type); every
-// other expression is emitted normally.
+// Emit an expression in a context that expects `expected_ty` (HC_TY_ERR when
+// unknown). The expectation is consumed by typed empty array literals,
+// Option/Result constructors (Option::None, Result::Ok/Err, nested payloads)
+// and propagated into if/else, block, match and constructor payload contexts.
 unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     if node != 0 && ast_kind( (*c).arena, node) == NK_EXPR {
         let k = ast_get( (*c).arena, node, EX_KIND)
         if k == EK_ARRAY_LIT {
             return hc_emit_array_lit(c, node, expected_ty)
         }
-        // Propagate the expectation into value-producing control-flow forms so
-        // typed empty arrays work inside if/else and block expressions.
+        if k == EK_IDENT {
+            let nm = (*c).strings[ast_get( (*c).arena, node, EX_STR_VALUE)]
+            if nm == "Option::None" {
+                return hc_emit_constructor(c, "Option::None", 0, node, expected_ty)
+            }
+        }
+        if k == EK_CALL {
+            let callee = ast_get( (*c).arena, node, EX_A)
+            if ast_get( (*c).arena, callee, EX_KIND) == EK_IDENT {
+                let nm = (*c).strings[ast_get( (*c).arena, callee, EX_STR_VALUE)]
+                if nm == "Option::Some" || nm == "Option::None" || nm == "Result::Ok" || nm == "Result::Err" {
+                    return hc_emit_constructor(c, nm, ast_get( (*c).arena, node, EX_ARGS), node, expected_ty)
+                }
+            }
+        }
         if expected_ty != HC_TY_ERR {
             if k == EK_IF {
                 return hc_emit_if_expected(c, node, expected_ty)
             }
             if k == EK_BLOCK {
                 return hc_compile_block_expected(c, ast_get( (*c).arena, node, EX_BLOCK), expected_ty)
+            }
+            if k == EK_MATCH {
+                return hc_emit_match_expected(c, node, expected_ty)
             }
         }
     }
@@ -882,7 +1139,7 @@ unsafe fn hc_emit_array_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> In
     let args = ast_get(arena, node, EX_ARGS)
     let n = ast_list_len(arena, args)
     if n == 0 {
-        if !hc_ty_is_array(expected_ty) {
+        if !hc_ty_is_array(c, expected_ty) {
             hc_fail_node(c, node, "cannot infer the element type of an empty array; add a type annotation")
             return HC_TY_ERR
         }
@@ -892,8 +1149,8 @@ unsafe fn hc_emit_array_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> In
         return expected_ty
     }
     var elem_ty = HC_TY_ERR
-    if hc_ty_is_array(expected_ty) {
-        elem_ty = hc_ty_elem(expected_ty)
+    if hc_ty_is_array(c, expected_ty) {
+        elem_ty = hc_ty_elem(c, expected_ty)
     }
     // Allocate the array (len = cap = n) and keep its header in a temp slot
     // while elements are evaluated and stored.
@@ -915,12 +1172,12 @@ unsafe fn hc_emit_array_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> In
         if elem_ty == HC_TY_ERR {
             // Infer from the first element; nested arrays are not supported.
             if ety != HC_TY_INT && ety != HC_TY_BOOL && ety != HC_TY_STRING {
-                hc_fail_node(c, enode, "array literals in this slice support only Int, Bool or String elements, found " + hc_ty_name(ety))
+                hc_fail_node(c, enode, "array literals in this slice support only Int, Bool or String elements, found " + hc_ty_name(c, ety))
                 return HC_TY_ERR
             }
             elem_ty = ety
         } else if ety != elem_ty && ety != HC_TY_NEVER {
-            hc_fail_node(c, enode, "array literal element " + str(i + 1) + " has type " + hc_ty_name(ety) + ", expected " + hc_ty_name(elem_ty))
+            hc_fail_node(c, enode, "array literal element " + str(i + 1) + " has type " + hc_ty_name(c, ety) + ", expected " + hc_ty_name(c, elem_ty))
             return HC_TY_ERR
         }
         hc_array_store_const(c, arr_slot, i, 0)
@@ -928,6 +1185,815 @@ unsafe fn hc_emit_array_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> In
     }
     hc_load_slot(c, arr_slot, 0)
     return hc_ty_array(elem_ty)
+}
+
+// True if `node` is a fresh expression that already owns a newly allocated
+// array/Option/Result value (so storing it does not need another deep clone):
+// array literals and built-in Option/Result constructors.
+unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
+    if node == 0 || ast_kind( (*c).arena, node) != NK_EXPR {
+        return false
+    }
+    let arena = (*c).arena
+    let k = ast_get(arena, node, EX_KIND)
+    if k == EK_ARRAY_LIT {
+        return true
+    }
+    if k == EK_IDENT {
+        let nm = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        if nm == "Option::None" {
+            return true
+        }
+        return false
+    }
+    if k == EK_CALL {
+        let callee = ast_get(arena, node, EX_A)
+        if ast_get(arena, callee, EX_KIND) == EK_IDENT {
+            let nm = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
+            if nm == "Option::Some" || nm == "Option::None" || nm == "Result::Ok" || nm == "Result::Err" {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Emit a deep clone of the value in x0 according to its static type `ty`,
+// leaving an independent value in x0. Scalars and immutable Strings are
+// unchanged; arrays are cloned by the runtime; Option<T>/Result<T,E> boxes
+// (16 bytes: tag at [0], payload at [8]) are freshly allocated and their
+// payload is cloned recursively. Used for value semantics on copies, pattern
+// bindings, unwrap/unwrap_or and `?` payloads.
+unsafe fn hc_emit_clone_value(c: *mut Compiler, ty: Int) {
+    let a = addr_of_mut( (*c).asm)
+    if hc_ty_is_array(c, ty) {
+        a64_bl(a, (*c).rt_arr_clone)
+        return
+    }
+    if hc_ty_is_option(c, ty) {
+        let payload = hc_ty_option_payload(c, ty)
+        let src_slot = (*c).nslots
+        (*c).nslots = src_slot + 1
+        let dst_slot = (*c).nslots
+        (*c).nslots = dst_slot + 1
+        hc_store_slot(c, src_slot, 0)
+        a64_mov_imm(a, 0, 16)
+        a64_bl(a, (*c).rt_alloc)
+        hc_store_slot(c, dst_slot, 0)
+        // Copy the tag, then clone the payload only for Some (tag 1).
+        hc_load_slot(c, src_slot, 1)
+        a64_ldr_off(a, 2, 1, 0)
+        hc_load_slot(c, dst_slot, 3)
+        a64_str_off(a, 2, 3, 0)
+        a64_cmp_imm(a, 2, 1)
+        let none_branch = a64_bcond_ph(a, 1) // b.ne: tag != 1 (None)
+        hc_load_slot(c, src_slot, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        hc_emit_clone_value(c, payload)
+        hc_load_slot(c, dst_slot, 1)
+        a64_str_off(a, 0, 1, 8)
+        let done1 = a64_b_ph(a)
+        let none_pos = a64_here(a)
+        a64_patch_bcond(a, none_branch, none_pos, 1)
+        hc_load_slot(c, dst_slot, 1)
+        a64_mov_imm(a, 0, 0)
+        a64_str_off(a, 0, 1, 8)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, done1, done_pos)
+        hc_load_slot(c, dst_slot, 0)
+        return
+    }
+    if hc_ty_is_result(c, ty) {
+        let ok_ty = hc_ty_result_ok(c, ty)
+        let err_ty = hc_ty_result_err(c, ty)
+        let src_slot = (*c).nslots
+        (*c).nslots = src_slot + 1
+        let dst_slot = (*c).nslots
+        (*c).nslots = dst_slot + 1
+        hc_store_slot(c, src_slot, 0)
+        a64_mov_imm(a, 0, 16)
+        a64_bl(a, (*c).rt_alloc)
+        hc_store_slot(c, dst_slot, 0)
+        hc_load_slot(c, src_slot, 1)
+        a64_ldr_off(a, 2, 1, 0)
+        hc_load_slot(c, dst_slot, 3)
+        a64_str_off(a, 2, 3, 0)
+        a64_cmp_imm(a, 2, 0)
+        let err_branch = a64_bcond_ph(a, 1) // b.ne: tag != 0 (Err)
+        // Ok payload (tag 0).
+        hc_load_slot(c, src_slot, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        hc_emit_clone_value(c, ok_ty)
+        hc_load_slot(c, dst_slot, 1)
+        a64_str_off(a, 0, 1, 8)
+        let done1 = a64_b_ph(a)
+        let err_pos = a64_here(a)
+        a64_patch_bcond(a, err_branch, err_pos, 1)
+        // Err payload (tag 1).
+        hc_load_slot(c, src_slot, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        hc_emit_clone_value(c, err_ty)
+        hc_load_slot(c, dst_slot, 1)
+        a64_str_off(a, 0, 1, 8)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, done1, done_pos)
+        hc_load_slot(c, dst_slot, 0)
+        return
+    }
+}
+
+// Allocate a fresh 16-byte Option/Result box with the given tag and payload
+// (payload in frame slot `payload_slot`; -1 stores 0). Leaves the box pointer
+// in x0.
+unsafe fn hc_emit_box_new(c: *mut Compiler, tag: Int, payload_slot: Int) {
+    let a = addr_of_mut( (*c).asm)
+    a64_mov_imm(a, 0, 16)
+    a64_bl(a, (*c).rt_alloc)
+    a64_mov_reg(a, 1, 0)
+    a64_mov_imm(a, 2, tag)
+    a64_str_off(a, 2, 1, 0)
+    if payload_slot >= 0 {
+        hc_load_slot(c, payload_slot, 2)
+    } else {
+        a64_mov_imm(a, 2, 0)
+    }
+    a64_str_off(a, 2, 1, 8)
+    a64_mov_reg(a, 0, 1)
+}
+
+// Emit a built-in Option/Result constructor expression in a context with
+// expected type `expected_ty` (HC_TY_ERR when no context). Option::Some can
+// infer its payload type from the argument; Option::None and Result::Ok/Err
+// require an expected Option<T>/Result<T, E>. Aggregate payloads are cloned on
+// construction so the new box never aliases a caller variable.
+unsafe fn hc_emit_constructor(c: *mut Compiler, name: String, args: Int, node: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let argc = ast_list_len(arena, args)
+    if name == "Option::Some" {
+        if argc != 1 {
+            hc_fail_node(c, node, "Option::Some expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        var payload_ty = HC_TY_ERR
+        if hc_ty_is_option(c, expected_ty) {
+            payload_ty = hc_ty_option_payload(c, expected_ty)
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, payload_ty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if payload_ty == HC_TY_ERR {
+            if !hc_ty_supported_payload(c, aty) {
+                hc_fail_node(c, anode, "Option::Some payload must be Int, Bool, String, Array<T>, Option<T> or Result<T, E> in this slice, found " + hc_ty_name(c, aty))
+                return HC_TY_ERR
+            }
+            payload_ty = aty
+        } else if aty != payload_ty && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "Option::Some argument type mismatch: expected " + hc_ty_name(c, payload_ty) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, payload_ty) {
+            hc_emit_clone_value(c, payload_ty)
+        }
+        let ps = (*c).nslots
+        (*c).nslots = ps + 1
+        hc_store_slot(c, ps, 0)
+        hc_emit_box_new(c, 1, ps)
+        return hc_ty_option(c, payload_ty)
+    }
+    if name == "Option::None" {
+        if argc != 0 {
+            hc_fail_node(c, node, "Option::None takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_option(c, expected_ty) {
+            hc_fail_node(c, node, "cannot infer the type argument of Option::None; add a type annotation")
+            return HC_TY_ERR
+        }
+        hc_emit_box_new(c, 0,-1)
+        return expected_ty
+    }
+    if name == "Result::Ok" || name == "Result::Err" {
+        var is_ok = false
+        if name == "Result::Ok" {
+            is_ok = true
+        }
+        if argc != 1 {
+            hc_fail_node(c, node, name + " expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_result(c, expected_ty) {
+            hc_fail_node(c, node, "cannot infer the type arguments of " + name + "; add a type annotation")
+            return HC_TY_ERR
+        }
+        var payload_ty = HC_TY_ERR
+        var tag = 1
+        if is_ok {
+            payload_ty = hc_ty_result_ok(c, expected_ty)
+            tag = 0
+        } else {
+            payload_ty = hc_ty_result_err(c, expected_ty)
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, payload_ty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != payload_ty && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, name + " argument type mismatch: expected " + hc_ty_name(c, payload_ty) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, payload_ty) {
+            hc_emit_clone_value(c, payload_ty)
+        }
+        let ps = (*c).nslots
+        (*c).nslots = ps + 1
+        hc_store_slot(c, ps, 0)
+        hc_emit_box_new(c, tag, ps)
+        return expected_ty
+    }
+    hc_fail_node(c, node, "internal error: unknown built-in constructor '" + name + "'")
+    return HC_TY_ERR
+}
+
+// Append a conditional branch to the current match arm's pattern-failure list.
+unsafe fn hc_pat_fail_cond(c: *mut Compiler, cond: Int) {
+    let a = addr_of_mut( (*c).asm)
+    let pos = a64_bcond_ph(a, cond)
+    (*c).pat_fail_pos.push(pos)
+    (*c).pat_fail_code.push(cond)
+}
+
+// Append a cbz x0 branch to the pattern-failure list (used for String equality
+// and Bool guards).
+unsafe fn hc_pat_fail_cbz(c: *mut Compiler) {
+    let a = addr_of_mut( (*c).asm)
+    let pos = a64_cbz_ph(a, 0)
+    (*c).pat_fail_pos.push(pos)
+    (*c).pat_fail_code.push(-1)
+}
+
+// Patch all failure branches recorded since `start` to `target` and discard
+// those records.
+unsafe fn hc_patch_pat_fails(c: *mut Compiler, start: Int, target: Int) {
+    let a = addr_of_mut( (*c).asm)
+    var i = start
+    while i < (*c).pat_fail_pos.len() {
+        let code = (*c).pat_fail_code[i]
+        if code == -1 {
+            a64_patch_cbz(a, (*c).pat_fail_pos[i], target, 0)
+        } else {
+            a64_patch_bcond(a, (*c).pat_fail_pos[i], target, code)
+        }
+        i += 1
+    }
+    while (*c).pat_fail_pos.len() > start {
+        let _x = (*c).pat_fail_pos.pop()
+    }
+    while (*c).pat_fail_code.len() > start {
+        let _x = (*c).pat_fail_code.pop()
+    }
+}
+
+// Recursively check whether a pattern contains a variable binding (used to
+// reject bindings inside or-patterns, like the reference).
+unsafe fn hc_pat_has_binding(c: *mut Compiler, pat: Int) -> Bool {
+    let arena = (*c).arena
+    let k = ast_get(arena, pat, PT_KIND)
+    if k == PK_BINDING {
+        return true
+    }
+    if k == PK_OR || k == PK_ENUM_VARIANT {
+        var cur = ast_get(arena, pat, PT_ARGS)
+        while cur != 0 {
+            if hc_pat_has_binding(c, ast_get(arena, cur, L_VALUE)) {
+                return true
+            }
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    return false
+}
+
+// Find the PatBind entry for a binding pattern node.
+unsafe fn hc_pat_find_bind(c: *mut Compiler, pat: Int) -> Int {
+    var i = (*c).pat_binds.len() - 1
+    while i >= 0 {
+        if (*c).pat_binds[i].pat == pat {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+// Collect and declare (immutable) local bindings for one match arm pattern.
+// Bindings are pushed onto the local table and recorded in pat_binds; the
+// caller truncates both after the arm. Returns false on error.
+unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark: Int) -> Bool {
+    let arena = (*c).arena
+    let k = ast_get(arena, pat, PT_KIND)
+    if k == PK_WILDCARD || k == PK_INT_LIT || k == PK_BOOL_LIT || k == PK_STRING_LIT || k == PK_INT_RANGE {
+        return true
+    }
+    if k == PK_BINDING {
+        let name = (*c).strings[ast_get(arena, pat, PT_NAME)]
+        var i = bind_mark
+        while i < (*c).pat_binds.len() {
+            if (*c).pat_binds[i].name == name {
+                hc_fail_node(c, pat, "duplicate pattern binding '" + name + "'")
+                return false
+            }
+            i += 1
+        }
+        let slot = (*c).nslots
+        (*c).nslots = slot + 1
+        (*c).locals.push(LocalVar { name: name, ty: ty, slot: slot, mutable: false })
+        (*c).pat_binds.push(PatBind { pat: pat, name: name, ty: ty, slot: slot })
+        return true
+    }
+    if k == PK_OR {
+        if hc_pat_has_binding(c, pat) {
+            hc_fail_node(c, pat, "or-pattern bindings are not supported yet; use separate arms or a guard")
+            return false
+        }
+        return true
+    }
+    if k == PK_ENUM_VARIANT {
+        let path = (*c).strings[ast_get(arena, pat, PT_PATH)]
+        let args = ast_get(arena, pat, PT_ARGS)
+        let argc = ast_list_len(arena, args)
+        if hc_ty_is_option(c, ty) {
+            if path == "Option::Some" {
+                if argc != 1 {
+                    hc_fail_node(c, pat, "Option::Some pattern requires exactly 1 payload pattern, found " + str(argc))
+                    return false
+                }
+                return hc_collect_pat_bindings(c, ast_get(arena, args, L_VALUE), hc_ty_option_payload(c, ty), bind_mark)
+            }
+            if path == "Option::None" {
+                if argc != 0 {
+                    hc_fail_node(c, pat, "Option::None pattern takes no payload patterns, found " + str(argc))
+                    return false
+                }
+                return true
+            }
+            hc_fail_node(c, pat, "unknown Option variant pattern '" + path + "'")
+            return false
+        }
+        if hc_ty_is_result(c, ty) {
+            if path == "Result::Ok" {
+                if argc != 1 {
+                    hc_fail_node(c, pat, "Result::Ok pattern requires exactly 1 payload pattern, found " + str(argc))
+                    return false
+                }
+                return hc_collect_pat_bindings(c, ast_get(arena, args, L_VALUE), hc_ty_result_ok(c, ty), bind_mark)
+            }
+            if path == "Result::Err" {
+                if argc != 1 {
+                    hc_fail_node(c, pat, "Result::Err pattern requires exactly 1 payload pattern, found " + str(argc))
+                    return false
+                }
+                return hc_collect_pat_bindings(c, ast_get(arena, args, L_VALUE), hc_ty_result_err(c, ty), bind_mark)
+            }
+            hc_fail_node(c, pat, "unknown Result variant pattern '" + path + "'")
+            return false
+        }
+        hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + hc_ty_name(c, ty) + " in this slice (only Option and Result variants are supported)")
+        return false
+    }
+    if k == PK_STRUCT {
+        hc_fail_node(c, pat, "struct patterns are not supported in this slice")
+        return false
+    }
+    if k == PK_ARRAY {
+        hc_fail_node(c, pat, "array patterns are not supported in this slice")
+        return false
+    }
+    hc_fail_node(c, pat, "unsupported pattern kind " + str(k))
+    return false
+}
+
+// Emit runtime tests for one pattern against the value held in frame slot
+// `src_slot` (of type `ty`). Every mismatch branches to an entry in the
+// compiler's pat_fail list, which the enclosing match arm patches to the next
+// arm. Binding patterns store their (cloned, if aggregate) value into their
+// pre-declared slot.
+unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: Int) {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let k = ast_get(arena, pat, PT_KIND)
+    if k == PK_WILDCARD {
+        return
+    }
+    if k == PK_BINDING {
+        let bi = hc_pat_find_bind(c, pat)
+        if bi < 0 {
+            hc_fail_node(c, pat, "internal error: missing pattern binding slot")
+            return
+        }
+        let bty = (*c).pat_binds[bi].ty
+        let bslot = (*c).pat_binds[bi].slot
+        hc_load_slot(c, src_slot, 0)
+        if hc_ty_is_composite(c, bty) {
+            hc_emit_clone_value(c, bty)
+        }
+        hc_store_slot(c, bslot, 0)
+        return
+    }
+    if k == PK_INT_LIT {
+        if hc_ty_kind(c, ty) != HC_TY_INT {
+            hc_fail_node(c, pat, "integer pattern cannot match value of type " + hc_ty_name(c, ty))
+            return
+        }
+        hc_load_slot(c, src_slot, 0)
+        a64_mov_imm(a, 1, ast_get(arena, pat, PT_INT_VALUE))
+        a64_cmp(a, 0, 1)
+        hc_pat_fail_cond(c, 1) // b.ne
+        return
+    }
+    if k == PK_BOOL_LIT {
+        if hc_ty_kind(c, ty) != HC_TY_BOOL {
+            hc_fail_node(c, pat, "boolean pattern cannot match value of type " + hc_ty_name(c, ty))
+            return
+        }
+        var want = 0
+        if ast_get(arena, pat, PT_BOOL_VALUE) != 0 {
+            want = 1
+        }
+        hc_load_slot(c, src_slot, 0)
+        a64_mov_imm(a, 1, want)
+        a64_cmp(a, 0, 1)
+        hc_pat_fail_cond(c, 1) // b.ne
+        return
+    }
+    if k == PK_STRING_LIT {
+        if hc_ty_kind(c, ty) != HC_TY_STRING {
+            hc_fail_node(c, pat, "string pattern cannot match value of type " + hc_ty_name(c, ty))
+            return
+        }
+        let lit = (*c).strings[ast_get(arena, pat, PT_STR_VALUE)]
+        let off = a64_add_string(a, lit)
+        hc_load_slot(c, src_slot, 0)
+        a64_emit_addr(a, 1, off)
+        a64_bl(a, (*c).rt_str_eq)
+        hc_pat_fail_cbz(c)
+        return
+    }
+    if k == PK_INT_RANGE {
+        if hc_ty_kind(c, ty) != HC_TY_INT {
+            hc_fail_node(c, pat, "range pattern cannot match value of type " + hc_ty_name(c, ty))
+            return
+        }
+        var has_lo = false
+        var has_hi = false
+        var inclusive = false
+        if ast_get(arena, pat, PT_RANGE_HAS_LO) != 0 {
+            has_lo = true
+        }
+        if ast_get(arena, pat, PT_RANGE_HAS_HI) != 0 {
+            has_hi = true
+        }
+        if ast_get(arena, pat, PT_RANGE_INCLUSIVE) != 0 {
+            inclusive = true
+        }
+        if has_lo && ast_get(arena, pat, PT_RANGE_LO_IS_INT) == 0 {
+            hc_fail_node(c, pat, "range pattern bounds must be integer literals")
+            return
+        }
+        if has_hi && ast_get(arena, pat, PT_RANGE_HI_IS_INT) == 0 {
+            hc_fail_node(c, pat, "range pattern bounds must be integer literals")
+            return
+        }
+        var lo = 0
+        var hi = 0
+        if has_lo {
+            lo = ast_get(arena, pat, PT_RANGE_LO)
+        }
+        if has_hi {
+            hi = ast_get(arena, pat, PT_RANGE_HI)
+        }
+        if has_lo && has_hi {
+            if inclusive {
+                if lo > hi {
+                    hc_fail_node(c, pat, "range pattern has reversed or empty bounds")
+                    return
+                }
+            } else {
+                if lo >= hi {
+                    hc_fail_node(c, pat, "range pattern has reversed or empty bounds")
+                    return
+                }
+            }
+        }
+        hc_load_slot(c, src_slot, 0)
+        if has_lo {
+            a64_mov_imm(a, 1, lo)
+            a64_cmp(a, 0, 1)
+            hc_pat_fail_cond(c, 11) // b.lt: value < lo -> mismatch
+        }
+        if has_hi {
+            a64_mov_imm(a, 1, hi)
+            a64_cmp(a, 0, 1)
+            if inclusive {
+                hc_pat_fail_cond(c, 12) // b.gt: value > hi -> mismatch
+            } else {
+                hc_pat_fail_cond(c, 10) // b.ge: value >= hi -> mismatch
+            }
+        }
+        return
+    }
+    if k == PK_OR {
+        var succ: Array<Int> = []
+        var cur = ast_get(arena, pat, PT_ARGS)
+        while cur != 0 {
+            let alt = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            if cur == 0 {
+                hc_emit_pattern_test(c, alt, ty, src_slot)
+            } else {
+                let mark = (*c).pat_fail_pos.len()
+                hc_emit_pattern_test(c, alt, ty, src_slot)
+                succ.push(a64_b_ph(a))
+                let next_alt = a64_here(a)
+                hc_patch_pat_fails(c, mark, next_alt)
+            }
+        }
+        let done = a64_here(a)
+        var i = 0
+        while i < succ.len() {
+            a64_patch_b(a, succ[i], done)
+            i += 1
+        }
+        return
+    }
+    if k == PK_ENUM_VARIANT {
+        let path = (*c).strings[ast_get(arena, pat, PT_PATH)]
+        let args = ast_get(arena, pat, PT_ARGS)
+        let argc = ast_list_len(arena, args)
+        var payload_ty = HC_TY_ERR
+        var want_tag = 0
+        if hc_ty_is_option(c, ty) {
+            if path == "Option::Some" {
+                if argc != 1 {
+                    hc_fail_node(c, pat, "Option::Some pattern requires exactly 1 payload pattern, found " + str(argc))
+                    return
+                }
+                payload_ty = hc_ty_option_payload(c, ty)
+                want_tag = 1
+            } else if path == "Option::None" {
+                if argc != 0 {
+                    hc_fail_node(c, pat, "Option::None pattern takes no payload patterns, found " + str(argc))
+                    return
+                }
+                want_tag = 0
+            } else {
+                hc_fail_node(c, pat, "unknown Option variant pattern '" + path + "'")
+                return
+            }
+        } else if hc_ty_is_result(c, ty) {
+            if path == "Result::Ok" {
+                if argc != 1 {
+                    hc_fail_node(c, pat, "Result::Ok pattern requires exactly 1 payload pattern, found " + str(argc))
+                    return
+                }
+                payload_ty = hc_ty_result_ok(c, ty)
+                want_tag = 0
+            } else if path == "Result::Err" {
+                if argc != 1 {
+                    hc_fail_node(c, pat, "Result::Err pattern requires exactly 1 payload pattern, found " + str(argc))
+                    return
+                }
+                payload_ty = hc_ty_result_err(c, ty)
+                want_tag = 1
+            } else {
+                hc_fail_node(c, pat, "unknown Result variant pattern '" + path + "'")
+                return
+            }
+        } else {
+            hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + hc_ty_name(c, ty) + " in this slice (only Option and Result variants are supported)")
+            return
+        }
+        hc_load_slot(c, src_slot, 1)
+        a64_ldr_off(a, 0, 1, 0)
+        a64_mov_imm(a, 1, want_tag)
+        a64_cmp(a, 0, 1)
+        hc_pat_fail_cond(c, 1) // b.ne
+        if argc == 1 {
+            let pslot = (*c).nslots
+            (*c).nslots = pslot + 1
+            hc_load_slot(c, src_slot, 1)
+            a64_ldr_off(a, 0, 1, 8)
+            hc_store_slot(c, pslot, 0)
+            hc_emit_pattern_test(c, ast_get(arena, args, L_VALUE), payload_ty, pslot)
+        }
+        return
+    }
+    if k == PK_STRUCT {
+        hc_fail_node(c, pat, "struct patterns are not supported in this slice")
+        return
+    }
+    if k == PK_ARRAY {
+        hc_fail_node(c, pat, "array patterns are not supported in this slice")
+        return
+    }
+    hc_fail_node(c, pat, "unsupported pattern kind " + str(k))
+}
+
+// Emit a match expression/statement (also the parser's desugaring target for
+// `if let` and `while let`). The scrutinee is evaluated once into a frame slot;
+// each arm tests its pattern, binds immutable locals, evaluates its optional
+// Bool guard, then evaluates its body value. A failed pattern or guard jumps to
+// the next arm; a successful arm jumps to the end. If no arm matches, execution
+// falls through to the "non-exhaustive match" panic stub (the reference rejects
+// non-exhaustive matches at compile time).
+unsafe fn hc_emit_match(c: *mut Compiler, node: Int) -> Int {
+    return hc_emit_match_expected(c, node, HC_TY_ERR)
+}
+
+unsafe fn hc_emit_match_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let scrut = ast_get(arena, node, EX_A)
+    let sty = hc_emit_expr(c, scrut)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let sk = hc_ty_kind(c, sty)
+    if sk != HC_TY_INT && sk != HC_TY_BOOL && sk != HC_TY_STRING && !hc_ty_is_array(c, sty) && !hc_ty_is_option(c, sty) && !hc_ty_is_result(c, sty) {
+        hc_fail_node(c, scrut, "match is only supported on Int, Bool, String, Array<T>, Option<T> and Result<T, E> values in this slice, found " + hc_ty_name(c, sty))
+        return HC_TY_ERR
+    }
+    let scrut_slot = (*c).nslots
+    (*c).nslots = scrut_slot + 1
+    hc_store_slot(c, scrut_slot, 0)
+    var res_ty = expected_ty
+    if res_ty == HC_TY_NEVER {
+        res_ty = HC_TY_ERR
+    }
+    var end_patches: Array<Int> = []
+    var all_never = true
+    var cur = ast_get(arena, node, EX_ARMS)
+    while cur != 0 {
+        let arm = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let arm_saved = (*c).locals.len()
+        let bind_mark = (*c).pat_binds.len()
+        let fail_mark = (*c).pat_fail_pos.len()
+        let pat = ast_get(arena, arm, ARM_PATTERN)
+        if !hc_collect_pat_bindings(c, pat, sty, bind_mark) {
+            return HC_TY_ERR
+        }
+        hc_emit_pattern_test(c, pat, sty, scrut_slot)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let guard = ast_get(arena, arm, ARM_GUARD)
+        if guard != 0 {
+            let gty = hc_emit_expr(c, guard)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if gty == HC_TY_BOOL {
+                hc_pat_fail_cbz(c) // false guard -> next arm
+            } else if gty != HC_TY_NEVER {
+                hc_fail_node(c, guard, "match guard must be Bool, found " + hc_ty_name(c, gty))
+                return HC_TY_ERR
+            }
+        }
+        let body = ast_get(arena, arm, ARM_BODY)
+        var body_expected = HC_TY_ERR
+        if res_ty != HC_TY_ERR && res_ty != HC_TY_NEVER {
+            body_expected = res_ty
+        }
+        let bty = hc_emit_expr_expected(c, body, body_expected)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if bty != HC_TY_NEVER {
+            all_never = false
+            if res_ty == HC_TY_ERR || res_ty == HC_TY_NEVER {
+                res_ty = bty
+            } else if bty != res_ty {
+                hc_fail_node(c, body, "match arm type mismatch: expected " + hc_ty_name(c, res_ty) + ", found " + hc_ty_name(c, bty))
+                return HC_TY_ERR
+            }
+            end_patches.push(a64_b_ph(a))
+        }
+        let next_arm = a64_here(a)
+        hc_patch_pat_fails(c, fail_mark, next_arm)
+        hc_pop_locals(c, arm_saved)
+        while (*c).pat_binds.len() > bind_mark {
+            let _x = (*c).pat_binds.pop()
+        }
+    }
+    // No arm matched: runtime trap (only reachable for non-exhaustive matches).
+    a64_b(a, (*c).panic_match)
+    let end = a64_here(a)
+    var ei = 0
+    while ei < end_patches.len() {
+        a64_patch_b(a, end_patches[ei], end)
+        ei += 1
+    }
+    if all_never && res_ty == HC_TY_ERR {
+        res_ty = HC_TY_NEVER
+    }
+    if res_ty == HC_TY_ERR {
+        res_ty = HC_TY_NEVER
+    }
+    // The parser desugars `while let` to `loop { match ... }`; like the
+    // reference, the loop body must have type Unit (or Never).
+    if ast_get(arena, node, EX_MATCH_SUGAR) == MS_WHILE_LET && res_ty != HC_TY_UNIT && res_ty != HC_TY_NEVER {
+        hc_fail_node(c, node, "while let body must have type Unit, found " + hc_ty_name(c, res_ty))
+        return HC_TY_ERR
+    }
+    return res_ty
+}
+
+// Emit `expr?`: Option propagates None by an early return of None when the
+// enclosing function returns Option<...>; Result propagates Err when the
+// enclosing function returns Result<..., E> with the same error type E (the
+// error payload is cloned into a fresh Err box). On success the payload is
+// cloned (if aggregate) and becomes the value of the `?` expression.
+unsafe fn hc_emit_try(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let operand = ast_get(arena, node, EX_A)
+    let oty = hc_emit_expr(c, operand)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let ret = (*c).cur_ret
+    let src_slot = (*c).nslots
+    (*c).nslots = src_slot + 1
+    hc_store_slot(c, src_slot, 0)
+    if hc_ty_is_option(c, oty) {
+        if !hc_ty_is_option(c, ret) {
+            hc_fail_node(c, node, "the '?' operator on Option requires the enclosing function to return Option<...>, found " + hc_ty_name(c, ret))
+            return HC_TY_ERR
+        }
+        let payload_ty = hc_ty_option_payload(c, oty)
+        hc_load_slot(c, src_slot, 1)
+        a64_ldr_off(a, 0, 1, 0)
+        a64_cmp_imm(a, 0, 1)
+        let none_branch = a64_bcond_ph(a, 1) // b.ne: tag != 1 (None)
+        hc_load_slot(c, src_slot, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        if hc_ty_is_composite(c, payload_ty) {
+            hc_emit_clone_value(c, payload_ty)
+        }
+        let done1 = a64_b_ph(a)
+        let none_pos = a64_here(a)
+        a64_patch_bcond(a, none_branch, none_pos, 1)
+        hc_emit_box_new(c, 0,-1)
+        let ret_pos = a64_b_ph(a)
+        (*c).ret_patches.push(ret_pos)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, done1, done_pos)
+        return payload_ty
+    }
+    if hc_ty_is_result(c, oty) {
+        if !hc_ty_is_result(c, ret) {
+            hc_fail_node(c, node, "the '?' operator on Result requires the enclosing function to return Result<..., ...>, found " + hc_ty_name(c, ret))
+            return HC_TY_ERR
+        }
+        let payload_ty = hc_ty_result_ok(c, oty)
+        let err_ty = hc_ty_result_err(c, oty)
+        let ret_err = hc_ty_result_err(c, ret)
+        if err_ty != ret_err {
+            hc_fail_node(c, node, "'?' error type mismatch: Result error type is " + hc_ty_name(c, err_ty) + " but enclosing function returns " + hc_ty_name(c, ret))
+            return HC_TY_ERR
+        }
+        hc_load_slot(c, src_slot, 1)
+        a64_ldr_off(a, 0, 1, 0)
+        a64_cmp_imm(a, 0, 0)
+        let err_branch = a64_bcond_ph(a, 1) // b.ne: tag != 0 (Err)
+        hc_load_slot(c, src_slot, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        if hc_ty_is_composite(c, payload_ty) {
+            hc_emit_clone_value(c, payload_ty)
+        }
+        let done1 = a64_b_ph(a)
+        let err_pos = a64_here(a)
+        a64_patch_bcond(a, err_branch, err_pos, 1)
+        hc_load_slot(c, src_slot, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        if hc_ty_is_composite(c, err_ty) {
+            hc_emit_clone_value(c, err_ty)
+        }
+        let es = (*c).nslots
+        (*c).nslots = es + 1
+        hc_store_slot(c, es, 0)
+        hc_emit_box_new(c, 1, es)
+        let ret_pos = a64_b_ph(a)
+        (*c).ret_patches.push(ret_pos)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, done1, done_pos)
+        return payload_ty
+    }
+    hc_fail_node(c, node, "the '?' operator is only supported on Option and Result values in this slice, found " + hc_ty_name(c, oty))
+    return HC_TY_ERR
 }
 
 // Index read `arr[idx]`: evaluate the array then the index, then call the
@@ -941,8 +2007,8 @@ unsafe fn hc_emit_index_read(c: *mut Compiler, node: Int) -> Int {
     if (*c).failed {
         return HC_TY_ERR
     }
-    if !hc_ty_is_array(bty) {
-        hc_fail_node(c, node, "indexing is only supported on arrays in this slice, found " + hc_ty_name(bty))
+    if !hc_ty_is_array(c, bty) {
+        hc_fail_node(c, node, "indexing is only supported on arrays in this slice, found " + hc_ty_name(c, bty))
         return HC_TY_ERR
     }
     a64_str_pre_sp(a, 0)
@@ -951,7 +2017,7 @@ unsafe fn hc_emit_index_read(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_ERR
     }
     if ity != HC_TY_INT {
-        hc_fail_node(c, idx, "array index must be Int, found " + hc_ty_name(ity))
+        hc_fail_node(c, idx, "array index must be Int, found " + hc_ty_name(c, ity))
         return HC_TY_ERR
     }
     a64_ldr_post_sp(a, 1) // x1 = array, x0 = index
@@ -959,7 +2025,7 @@ unsafe fn hc_emit_index_read(c: *mut Compiler, node: Int) -> Int {
     a64_mov_reg(a, 0, 1)
     a64_mov_reg(a, 1, 2)
     a64_bl(a, (*c).rt_arr_get)
-    return hc_ty_elem(bty)
+    return hc_ty_elem(c, bty)
 }
 
 // Emit an assignment expression. Targets are local variables and (for arrays)
@@ -1001,12 +2067,12 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
             return HC_TY_ERR
         }
         if rty != lv.ty && rty != HC_TY_NEVER {
-            hc_fail_node(c, node, "assignment type mismatch: '" + name + "' has type " + hc_ty_name(lv.ty) + ", found " + hc_ty_name(rty))
+            hc_fail_node(c, node, "assignment type mismatch: '" + name + "' has type " + hc_ty_name(c, lv.ty) + ", found " + hc_ty_name(c, rty))
             return HC_TY_ERR
         }
-        if hc_ty_is_array(lv.ty) && ast_get(arena, rhs, EX_KIND) != EK_ARRAY_LIT {
-            // Deep copy on assignment; an array literal already produced a fresh array.
-            a64_bl(a, (*c).rt_arr_clone)
+        if hc_ty_is_composite(c, lv.ty) && !hc_expr_is_fresh_composite(c, rhs) {
+            // Deep copy on assignment; fresh literals/constructors already own a new value.
+            hc_emit_clone_value(c, lv.ty)
         }
         hc_store_slot(c, lv.slot, 0)
         return HC_TY_UNIT
@@ -1055,12 +2121,12 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
         hc_store_slot(c, lv.slot, 0)
         return HC_TY_UNIT
     }
-    if hc_ty_is_array(lv.ty) {
+    if hc_ty_is_array(c, lv.ty) {
         hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for arrays in this slice")
         return HC_TY_ERR
     }
     if lv.ty != HC_TY_INT {
-        hc_fail_node(c, node, "compound assignment '" + op + "' requires an Int variable; '" + name + "' has type " + hc_ty_name(lv.ty))
+        hc_fail_node(c, node, "compound assignment '" + op + "' requires an Int variable; '" + name + "' has type " + hc_ty_name(c, lv.ty))
         return HC_TY_ERR
     }
     hc_load_slot(c, lv.slot, 0)
@@ -1099,8 +2165,8 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         return HC_TY_ERR
     }
     let lv = (*c).locals[li]
-    if !hc_ty_is_array(lv.ty) {
-        hc_fail_node(c, target, "indexed assignment requires an array variable; '" + name + "' has type " + hc_ty_name(lv.ty))
+    if !hc_ty_is_array(c, lv.ty) {
+        hc_fail_node(c, target, "indexed assignment requires an array variable; '" + name + "' has type " + hc_ty_name(c, lv.ty))
         return HC_TY_ERR
     }
     if !lv.mutable {
@@ -1111,7 +2177,7 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is being iterated over by an active for loop")
         return HC_TY_ERR
     }
-    let elem_ty = hc_ty_elem(lv.ty)
+    let elem_ty = hc_ty_elem(c, lv.ty)
     let sa = (*c).nslots
     (*c).nslots = sa + 1
     let sb = (*c).nslots
@@ -1123,7 +2189,7 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         return HC_TY_ERR
     }
     if ity != HC_TY_INT && ity != HC_TY_NEVER {
-        hc_fail_node(c, idx, "array index must be Int, found " + hc_ty_name(ity))
+        hc_fail_node(c, idx, "array index must be Int, found " + hc_ty_name(c, ity))
         return HC_TY_ERR
     }
     hc_store_slot(c, sb, 0)
@@ -1133,7 +2199,7 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
             return HC_TY_ERR
         }
         if rty != elem_ty && rty != HC_TY_NEVER {
-            hc_fail_node(c, node, "assignment to array element type mismatch: expected " + hc_ty_name(elem_ty) + ", found " + hc_ty_name(rty))
+            hc_fail_node(c, node, "assignment to array element type mismatch: expected " + hc_ty_name(c, elem_ty) + ", found " + hc_ty_name(c, rty))
             return HC_TY_ERR
         }
         a64_mov_reg(a, 2, 0) // value
@@ -1175,7 +2241,7 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
             return HC_TY_ERR
         }
     } else if elem_ty != HC_TY_INT {
-        hc_fail_node(c, node, "compound assignment '" + op + "' requires Int or String elements; element type is " + hc_ty_name(elem_ty))
+        hc_fail_node(c, node, "compound assignment '" + op + "' requires Int or String elements; element type is " + hc_ty_name(c, elem_ty))
         return HC_TY_ERR
     }
     hc_load_slot(c, sa, 0)
@@ -1287,7 +2353,7 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
                 return HC_TY_ERR
             }
             if ty != HC_TY_INT && ty != HC_TY_BOOL && ty != HC_TY_STRING {
-                hc_fail_node(c, anode, "format argument " + str(ai + 1) + " has unsupported type " + hc_ty_name(ty) + " (expected Int, Bool or String)")
+                hc_fail_node(c, anode, "format argument " + str(ai + 1) + " has unsupported type " + hc_ty_name(c, ty) + " (expected Int, Bool or String)")
                 return HC_TY_ERR
             }
             hc_store_slot(c, temp_base + ai, 0)
@@ -1343,7 +2409,7 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
         a64_mov_imm(a, 1, fd)
         a64_bl(a, (*c).rt_print_str)
     } else {
-        hc_fail_node(c, first, name + "() supports an Int, Bool or String value, or a string literal format (found " + hc_ty_name(ty) + ")")
+        hc_fail_node(c, first, name + "() supports an Int, Bool or String value, or a string literal format (found " + hc_ty_name(c, ty) + ")")
         return HC_TY_ERR
     }
     if newline {
@@ -1365,6 +2431,9 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     }
     let name = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
     let args = ast_get(arena, node, EX_ARGS)
+    if name == "Option::Some" || name == "Option::None" || name == "Result::Ok" || name == "Result::Err" {
+        return hc_emit_constructor(c, name, args, node, HC_TY_ERR)
+    }
     if name == "exit" {
         let argc = ast_list_len(arena, args)
         if argc != 1 {
@@ -1377,7 +2446,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
             return HC_TY_ERR
         }
         if ty != HC_TY_INT && ty != HC_TY_NEVER {
-            hc_fail_node(c, anode, "exit() expects an Int argument, found " + hc_ty_name(ty))
+            hc_fail_node(c, anode, "exit() expects an Int argument, found " + hc_ty_name(c, ty))
             return HC_TY_ERR
         }
         a64_mov_imm(a, 8, 94)
@@ -1409,7 +2478,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         if ty == HC_TY_STRING {
             return HC_TY_STRING
         }
-        hc_fail_node(c, anode, "str() supports Int, Bool or String in this slice, found " + hc_ty_name(ty))
+        hc_fail_node(c, anode, "str() supports Int, Bool or String in this slice, found " + hc_ty_name(c, ty))
         return HC_TY_ERR
     }
     if name == "len" {
@@ -1427,11 +2496,11 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
             a64_ldur(a, 0, 0,-8)
             return HC_TY_INT
         }
-        if hc_ty_is_array(ty) {
+        if hc_ty_is_array(c, ty) {
             a64_ldr_off(a, 0, 0, 0)
             return HC_TY_INT
         }
-        hc_fail_node(c, anode, "len() is only supported on String and arrays in this slice, found " + hc_ty_name(ty))
+        hc_fail_node(c, anode, "len() is only supported on String and arrays in this slice, found " + hc_ty_name(c, ty))
         return HC_TY_ERR
     }
     let fidx = hc_find_func(c, name)
@@ -1457,7 +2526,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
             return HC_TY_ERR
         }
         if aty != pty && aty != HC_TY_NEVER {
-            hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + name + "': expected " + hc_ty_name(pty) + ", found " + hc_ty_name(aty))
+            hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + name + "': expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
         a64_str_pre_sp(a, 0)
@@ -1499,11 +2568,11 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
             a64_ldur(a, 0, 0,-8)
             return HC_TY_INT
         }
-        if hc_ty_is_array(rty) {
+        if hc_ty_is_array(c, rty) {
             a64_ldr_off(a, 0, 0, 0)
             return HC_TY_INT
         }
-        hc_fail_node(c, node, "method 'len' is only supported on String and arrays in this slice, found " + hc_ty_name(rty))
+        hc_fail_node(c, node, "method 'len' is only supported on String and arrays in this slice, found " + hc_ty_name(c, rty))
         return HC_TY_ERR
     }
     if mname == "push" {
@@ -1522,8 +2591,8 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
             return HC_TY_ERR
         }
         let lv = (*c).locals[li]
-        if !hc_ty_is_array(lv.ty) {
-            hc_fail_node(c, recv, "push() is only supported on arrays in this slice, found " + hc_ty_name(lv.ty))
+        if !hc_ty_is_array(c, lv.ty) {
+            hc_fail_node(c, recv, "push() is only supported on arrays in this slice, found " + hc_ty_name(c, lv.ty))
             return HC_TY_ERR
         }
         if !lv.mutable {
@@ -1542,9 +2611,9 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        let ety = hc_ty_elem(lv.ty)
+        let ety = hc_ty_elem(c, lv.ty)
         if aty != ety && aty != HC_TY_NEVER {
-            hc_fail_node(c, anode, "push() argument type mismatch: expected " + hc_ty_name(ety) + ", found " + hc_ty_name(aty))
+            hc_fail_node(c, anode, "push() argument type mismatch: expected " + hc_ty_name(c, ety) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
         a64_ldr_post_sp(a, 1) // x1 = array, x0 = value
@@ -1554,7 +2623,164 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
         a64_bl(a, (*c).rt_arr_push)
         return HC_TY_UNIT
     }
-    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (only len() and Array.push() are supported)")
+    if mname == "is_some" || mname == "is_none" || mname == "is_ok" || mname == "is_err" {
+        if argc != 0 {
+            hc_fail_node(c, node, mname + "() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if mname == "is_some" || mname == "is_none" {
+            if !hc_ty_is_option(c, rty) {
+                hc_fail_node(c, node, "method '" + mname + "' is only supported on Option in this slice, found " + hc_ty_name(c, rty))
+                return HC_TY_ERR
+            }
+            a64_ldr_off(a, 0, 0, 0)
+            if mname == "is_some" {
+                a64_cmp_imm(a, 0, 1)
+                a64_cset(a, 0, 0) // EQ: tag == 1
+            } else {
+                a64_cmp_imm(a, 0, 0)
+                a64_cset(a, 0, 0) // EQ: tag == 0
+            }
+            return HC_TY_BOOL
+        }
+        if !hc_ty_is_result(c, rty) {
+            hc_fail_node(c, node, "method '" + mname + "' is only supported on Result in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        a64_ldr_off(a, 0, 0, 0)
+        a64_cmp_imm(a, 0, 0)
+        if mname == "is_ok" {
+            a64_cset(a, 0, 0) // EQ: tag == 0
+        } else {
+            a64_cset(a, 0, 1) // NE: tag != 0
+        }
+        return HC_TY_BOOL
+    }
+    if mname == "unwrap" || mname == "unwrap_err" {
+        if argc != 0 {
+            hc_fail_node(c, node, mname + "() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if mname == "unwrap_err" {
+            if !hc_ty_is_result(c, rty) {
+                hc_fail_node(c, node, "unwrap_err() is only supported on Result in this slice, found " + hc_ty_name(c, rty))
+                return HC_TY_ERR
+            }
+            let err_ty = hc_ty_result_err(c, rty)
+            let ss = (*c).nslots
+            (*c).nslots = ss + 1
+            hc_store_slot(c, ss, 0)
+            hc_load_slot(c, ss, 1)
+            a64_ldr_off(a, 0, 1, 0)
+            a64_cmp_imm(a, 0, 0)
+            a64_bcond(a, 0, (*c).panic_unwrap_err_on_ok) // tag == 0 (Ok) -> panic
+            hc_load_slot(c, ss, 0)
+            a64_ldr_off(a, 0, 0, 8)
+            if hc_ty_is_composite(c, err_ty) {
+                hc_emit_clone_value(c, err_ty)
+            }
+            return err_ty
+        }
+        if hc_ty_is_option(c, rty) {
+            let payload_ty = hc_ty_option_payload(c, rty)
+            let ss = (*c).nslots
+            (*c).nslots = ss + 1
+            hc_store_slot(c, ss, 0)
+            hc_load_slot(c, ss, 1)
+            a64_ldr_off(a, 0, 1, 0)
+            a64_cmp_imm(a, 0, 0)
+            a64_bcond(a, 0, (*c).panic_unwrap_none) // tag == 0 (None) -> panic
+            hc_load_slot(c, ss, 0)
+            a64_ldr_off(a, 0, 0, 8)
+            if hc_ty_is_composite(c, payload_ty) {
+                hc_emit_clone_value(c, payload_ty)
+            }
+            return payload_ty
+        }
+        if hc_ty_is_result(c, rty) {
+            let ok_ty = hc_ty_result_ok(c, rty)
+            let ss = (*c).nslots
+            (*c).nslots = ss + 1
+            hc_store_slot(c, ss, 0)
+            hc_load_slot(c, ss, 1)
+            a64_ldr_off(a, 0, 1, 0)
+            a64_cmp_imm(a, 0, 0)
+            a64_bcond(a, 1, (*c).panic_unwrap_err) // tag != 0 (Err) -> panic
+            hc_load_slot(c, ss, 0)
+            a64_ldr_off(a, 0, 0, 8)
+            if hc_ty_is_composite(c, ok_ty) {
+                hc_emit_clone_value(c, ok_ty)
+            }
+            return ok_ty
+        }
+        hc_fail_node(c, node, "unwrap() is only supported on Option and Result in this slice, found " + hc_ty_name(c, rty))
+        return HC_TY_ERR
+    }
+    if mname == "unwrap_or" {
+        if argc != 1 {
+            hc_fail_node(c, node, "unwrap_or() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        var payload_ty = HC_TY_ERR
+        var some_tag = 0
+        if hc_ty_is_option(c, rty) {
+            payload_ty = hc_ty_option_payload(c, rty)
+            some_tag = 1
+        } else if hc_ty_is_result(c, rty) {
+            payload_ty = hc_ty_result_ok(c, rty)
+            some_tag = 0
+        } else {
+            hc_fail_node(c, node, "unwrap_or() is only supported on Option and Result in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, payload_ty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != payload_ty && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "unwrap_or() argument type mismatch: expected " + hc_ty_name(c, payload_ty) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        let ds = (*c).nslots
+        (*c).nslots = ds + 1
+        hc_store_slot(c, ds, 0)
+        hc_load_slot(c, rs, 1)
+        a64_ldr_off(a, 0, 1, 0)
+        a64_cmp_imm(a, 0, some_tag)
+        let default_branch = a64_bcond_ph(a, 1) // b.ne -> non-success tag -> default
+        hc_load_slot(c, rs, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        if hc_ty_is_composite(c, payload_ty) {
+            hc_emit_clone_value(c, payload_ty)
+        }
+        let done1 = a64_b_ph(a)
+        let default_pos = a64_here(a)
+        a64_patch_bcond(a, default_branch, default_pos, 1)
+        hc_load_slot(c, ds, 0)
+        if hc_ty_is_composite(c, payload_ty) {
+            hc_emit_clone_value(c, payload_ty)
+        }
+        let done_pos = a64_here(a)
+        a64_patch_b(a, done1, done_pos)
+        return payload_ty
+    }
+    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (only len(), Array.push() and Option/Result methods are supported)")
     return HC_TY_ERR
 }
 
@@ -1574,7 +2800,7 @@ unsafe fn hc_emit_if_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> 
         return HC_TY_ERR
     }
     if ct != HC_TY_BOOL && ct != HC_TY_NEVER {
-        hc_fail_node(c, cond, "if condition must be Bool, found " + hc_ty_name(ct))
+        hc_fail_node(c, cond, "if condition must be Bool, found " + hc_ty_name(c, ct))
         return HC_TY_ERR
     }
     let zph = a64_cbz_ph(a, 0)
@@ -1588,7 +2814,7 @@ unsafe fn hc_emit_if_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> 
         let end = a64_here(a)
         a64_patch_cbz(a, zph, end, 0)
         if tty != HC_TY_UNIT && tty != HC_TY_NEVER {
-            hc_fail_node(c, node, "if without else must have type Unit (then branch has type " + hc_ty_name(tty) + ")")
+            hc_fail_node(c, node, "if without else must have type Unit (then branch has type " + hc_ty_name(c, tty) + ")")
             return HC_TY_ERR
         }
         return HC_TY_UNIT
@@ -1597,11 +2823,15 @@ unsafe fn hc_emit_if_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> 
     let else_pos = a64_here(a)
     a64_patch_cbz(a, zph, else_pos, 0)
     var ety = HC_TY_UNIT
+    var else_expected = expected_ty
+    if else_expected == HC_TY_ERR && tty != HC_TY_NEVER {
+        else_expected = tty
+    }
     let ek = ast_get(arena, else_node, EX_KIND)
     if ek == EK_IF {
-        ety = hc_emit_expr_expected(c, else_node, expected_ty)
+        ety = hc_emit_expr_expected(c, else_node, else_expected)
     } else if ek == EK_BLOCK {
-        ety = hc_compile_block_expected(c, ast_get(arena, else_node, EX_BLOCK), expected_ty)
+        ety = hc_compile_block_expected(c, ast_get(arena, else_node, EX_BLOCK), else_expected)
     } else {
         hc_fail_node(c, else_node, "internal error: unexpected else expression")
         return HC_TY_ERR
@@ -1620,7 +2850,7 @@ unsafe fn hc_emit_if_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> 
     if tty == ety {
         return tty
     }
-    hc_fail_node(c, node, "if branches have different types: " + hc_ty_name(tty) + " and " + hc_ty_name(ety))
+    hc_fail_node(c, node, "if branches have different types: " + hc_ty_name(c, tty) + " and " + hc_ty_name(c, ety))
     return HC_TY_ERR
 }
 
@@ -1715,7 +2945,7 @@ unsafe fn hc_emit_while(c: *mut Compiler, snode: Int) -> Int {
         return HC_TY_ERR
     }
     if ct != HC_TY_BOOL && ct != HC_TY_NEVER {
-        hc_fail_node(c, cond, "while condition must be Bool, found " + hc_ty_name(ct))
+        hc_fail_node(c, cond, "while condition must be Bool, found " + hc_ty_name(c, ct))
         return HC_TY_ERR
     }
     let zph = a64_cbz_ph(a, 0)
@@ -1809,7 +3039,7 @@ unsafe fn hc_emit_for(c: *mut Compiler, snode: Int) -> Int {
             return HC_TY_ERR
         }
         if loty != HC_TY_INT {
-            hc_fail_node(c, lo, "range start must be Int, found " + hc_ty_name(loty))
+            hc_fail_node(c, lo, "range start must be Int, found " + hc_ty_name(c, loty))
             return HC_TY_ERR
         }
         hc_store_slot(c, var_slot, 0)
@@ -1818,7 +3048,7 @@ unsafe fn hc_emit_for(c: *mut Compiler, snode: Int) -> Int {
             return HC_TY_ERR
         }
         if hity != HC_TY_INT {
-            hc_fail_node(c, hi, "range end must be Int, found " + hc_ty_name(hity))
+            hc_fail_node(c, hi, "range end must be Int, found " + hc_ty_name(c, hity))
             return HC_TY_ERR
         }
         hc_store_slot(c, end_slot, 0)
@@ -1863,7 +3093,7 @@ unsafe fn hc_emit_for(c: *mut Compiler, snode: Int) -> Int {
         let rname = (*c).strings[ast_get(arena, iter, EX_STR_VALUE)]
         let rli = hc_find_local(c, rname)
         if rli >= 0 {
-            if hc_ty_is_array( (*c).locals[rli].ty) {
+            if hc_ty_is_array(c, (*c).locals[rli].ty) {
                 root_slot = (*c).locals[rli].slot
             }
         }
@@ -1872,11 +3102,11 @@ unsafe fn hc_emit_for(c: *mut Compiler, snode: Int) -> Int {
     if (*c).failed {
         return HC_TY_ERR
     }
-    if !hc_ty_is_array(ity) {
-        hc_fail_node(c, iter, "for loops are only supported over Int ranges or arrays in this slice, found " + hc_ty_name(ity))
+    if !hc_ty_is_array(c, ity) {
+        hc_fail_node(c, iter, "for loops are only supported over Int ranges or arrays in this slice, found " + hc_ty_name(c, ity))
         return HC_TY_ERR
     }
-    let elem_ty = hc_ty_elem(ity)
+    let elem_ty = hc_ty_elem(c, ity)
     // Hidden slots: iterated array pointer, element index, loop variable.
     let arr_slot = (*c).nslots
     (*c).nslots = arr_slot + 1
@@ -1966,7 +3196,7 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
         var vty = ity
         if ann != 0 {
             if ity != ann_ty && ity != HC_TY_NEVER {
-                hc_fail_node(c, snode, "type mismatch in declaration of '" + sname + "': expected " + hc_ty_name(ann_ty) + ", found " + hc_ty_name(ity))
+                hc_fail_node(c, snode, "type mismatch in declaration of '" + sname + "': expected " + hc_ty_name(c, ann_ty) + ", found " + hc_ty_name(c, ity))
                 return HC_TY_ERR
             }
             vty = ann_ty
@@ -1977,10 +3207,10 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
         if vty == HC_TY_ERR || vty == HC_TY_NEVER {
             return HC_TY_ERR
         }
-        // Value semantics: copying an array into a new local deep-clones it.
-        // An array literal already produced a fresh array and needs no clone.
-        if hc_ty_is_array(vty) && ast_get(arena, init, EX_KIND) != EK_ARRAY_LIT {
-            a64_bl(addr_of_mut( (*c).asm), (*c).rt_arr_clone)
+        // Value semantics: copying an array/Option/Result into a new local
+        // deep-clones it. Fresh literals/constructors already own a new value.
+        if hc_ty_is_composite(c, vty) && !hc_expr_is_fresh_composite(c, init) {
+            hc_emit_clone_value(c, vty)
         }
         let slot = (*c).nslots
         (*c).nslots = slot + 1
@@ -2010,13 +3240,13 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
                     return HC_TY_ERR
                 }
                 if et != ret {
-                    hc_fail_node(c, snode, "return type mismatch: expected " + hc_ty_name(ret) + ", found " + hc_ty_name(et))
+                    hc_fail_node(c, snode, "return type mismatch: expected " + hc_ty_name(c, ret) + ", found " + hc_ty_name(c, et))
                     return HC_TY_ERR
                 }
             }
         } else {
             if ret != HC_TY_UNIT {
-                hc_fail_node(c, snode, "missing return value: function returns " + hc_ty_name(ret))
+                hc_fail_node(c, snode, "missing return value: function returns " + hc_ty_name(c, ret))
                 return HC_TY_ERR
             }
             a64_mov_imm(addr_of_mut( (*c).asm), 0, 0)
@@ -2089,6 +3319,15 @@ unsafe fn hc_reset_fn_state(c: *mut Compiler) {
     while (*c).iter_slots.len() > 0 {
         let _x = (*c).iter_slots.pop()
     }
+    while (*c).pat_fail_pos.len() > 0 {
+        let _x = (*c).pat_fail_pos.pop()
+    }
+    while (*c).pat_fail_code.len() > 0 {
+        let _x = (*c).pat_fail_code.pop()
+    }
+    while (*c).pat_binds.len() > 0 {
+        let _x = (*c).pat_binds.pop()
+    }
 }
 
 unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
@@ -2128,24 +3367,26 @@ unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
         hc_store_slot(c, si, si)
         si += 1
     }
-    // Value semantics: array parameters are deep-cloned into their own slots,
-    // so the callee owns a private copy (returning it cannot alias the caller).
+    // Value semantics: array/Option/Result parameters are deep-cloned into
+    // their own slots, so the callee owns a private copy (returning it cannot
+    // alias the caller).
     var ci = 0
     while ci < nparams {
         let pty_i = (*c).fn_ptypes[pstart + ci]
-        if hc_ty_is_array(pty_i) {
+        if hc_ty_is_composite(c, pty_i) {
             hc_load_slot(c, ci, 0)
-            a64_bl(a, (*c).rt_arr_clone)
+            hc_emit_clone_value(c, pty_i)
             hc_store_slot(c, ci, 0)
         }
         ci += 1
     }
     let body = ast_get(arena, fnode, FN_BODY)
-    // Array-returning functions provide their return type as the expected type
-    // of the body tail, so typed empty literals (`[]`) infer their element type
-    // in tail positions (including if/else and block tails).
+    // Value-returning functions provide their return type as the expected type
+    // of the body tail, so typed empty literals (`[]`) and Option/Result
+    // constructors infer their types in tail positions (including if/else,
+    // match and block tails).
     var body_expected = HC_TY_ERR
-    if hc_ty_is_array( (*c).cur_ret) {
+    if (*c).cur_ret != HC_TY_UNIT && (*c).cur_ret != HC_TY_ERR {
         body_expected = (*c).cur_ret
     }
     let bt = hc_compile_block_expected(c, body, body_expected)
@@ -2156,9 +3397,9 @@ unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
     let fname = (*c).fn_names[fidx]
     if bt != ret && bt != HC_TY_NEVER {
         if ret == HC_TY_UNIT {
-            hc_fail_node(c, body, "function '" + fname + "' returns Unit, but its body has type " + hc_ty_name(bt))
+            hc_fail_node(c, body, "function '" + fname + "' returns Unit, but its body has type " + hc_ty_name(c, bt))
         } else {
-            hc_fail_node(c, body, "function '" + fname + "' returns " + hc_ty_name(ret) + ", but its body has type " + hc_ty_name(bt) + " (add a return value or tail expression)")
+            hc_fail_node(c, body, "function '" + fname + "' returns " + hc_ty_name(c, ret) + ", but its body has type " + hc_ty_name(c, bt) + " (add a return value or tail expression)")
         }
         return
     }
@@ -2218,7 +3459,7 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     }
     let mret = (*c).fn_ret[mi]
     if mret != HC_TY_INT && mret != HC_TY_UNIT {
-        hc_fail(c, 1, 1, "'main' must return Int or Unit, found " + hc_ty_name(mret))
+        hc_fail(c, 1, 1, "'main' must return Int or Unit, found " + hc_ty_name(c, mret))
         return false
     }
     (*c).main_fn = mi
@@ -2256,6 +3497,10 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).panic_shift = hc_rt_panic(a, "shift count out of range (expected 0..63)")
     (*c).panic_oom = hc_rt_panic(a, "out of memory")
     (*c).panic_oob = hc_rt_panic(a, "array index out of bounds")
+    (*c).panic_match = hc_rt_panic(a, "non-exhaustive match")
+    (*c).panic_unwrap_none = hc_rt_panic(a, "unwrap() called on None")
+    (*c).panic_unwrap_err = hc_rt_panic(a, "unwrap() called on Err")
+    (*c).panic_unwrap_err_on_ok = hc_rt_panic(a, "unwrap_err() called on Ok")
     (*c).rt_alloc = hc_rt_alloc(a, (*c).panic_oom)
     (*c).rt_arr_new = hc_rt_arr_new(a, (*c).rt_alloc)
     (*c).rt_arr_clone = hc_rt_arr_clone(a, (*c).rt_alloc)
@@ -2346,6 +3591,9 @@ fn main() -> Int {
         arena: out.arena,
         root: out.root,
         strings: out.strings,
+        ty_kind: [HC_TY_UNIT, HC_TY_INT, HC_TY_BOOL, HC_TY_STRING, HC_TY_NEVER, HC_TY_ERR, HC_TY_ARRAY_INT, HC_TY_ARRAY_BOOL, HC_TY_ARRAY_STRING],
+        ty_a: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ty_b: [0, 0, 0, 0, 0, 0, 0, 0, 0],
         fn_names: [],
         fn_nparams: [],
         fn_ret: [],
@@ -2363,6 +3611,9 @@ fn main() -> Int {
         cont_marks: [],
         cont_patches: [],
         iter_slots: [],
+        pat_fail_pos: [],
+        pat_fail_code: [],
+        pat_binds: [],
         call_pos: [],
         call_fn: [],
         rt_alloc: 0,
@@ -2385,6 +3636,10 @@ fn main() -> Int {
         panic_shift: 0,
         panic_oom: 0,
         panic_oob: 0,
+        panic_match: 0,
+        panic_unwrap_none: 0,
+        panic_unwrap_err: 0,
+        panic_unwrap_err_on_ok: 0,
         failed: false,
         err_line: 1,
         err_col: 1,

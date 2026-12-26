@@ -1,0 +1,5 @@
+// Calling unwrap() on Result::Err panics like the reference runtime.
+fn main() {
+    let r: Result<Int, String> = Result::Err("bad")
+    println("{}", r.unwrap())
+}
