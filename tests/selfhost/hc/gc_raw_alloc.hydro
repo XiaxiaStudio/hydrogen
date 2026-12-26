@@ -1,0 +1,49 @@
+// raw_alloc regions are independent mmap allocations: the value-heap GC must
+// not manage, move, scan/free them; raw data survives collections and
+// raw_free still releases the mapping.
+fn main() {
+    let raw = unsafe { raw_alloc(8192) }
+    if raw.is_null() {
+        println("alloc failed")
+        return
+    }
+    let words = raw as *mut Int
+    unsafe {
+        var i = 0
+        while i < 512 {
+            words.add(i).write(i * 37 + 5)
+            i += 1
+        }
+        println("raw0 {}", words.read())
+    }
+    var k = 0
+    var sum = 0
+    while k < 50 {
+        var a: Array<Int> = filled_array(k, 30000)
+        sum += a[0]
+        k += 1
+    }
+    unsafe {
+        var bad = 0
+        var j = 0
+        while j < 512 {
+            if words.add(j).read() != j * 37 + 5 {
+                bad += 1
+            }
+            j += 1
+        }
+        println("raw-check {} {} {}", sum, bad, words.add(511).read())
+        raw_free(raw, 8192)
+    }
+    let raw2 = unsafe { raw_alloc(4096) }
+    if raw2.is_null() {
+        println("alloc2 failed")
+        return
+    }
+    unsafe {
+        let w2 = raw2 as *mut Int
+        println("zero2 {} {}", w2.read(), w2.add(511).read())
+        raw_free(raw2, 4096)
+    }
+    println("done")
+}

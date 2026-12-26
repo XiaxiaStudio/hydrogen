@@ -1,0 +1,57 @@
+// GC roots: retained aggregates/strings, nested arrays/structs/Option,
+// deep-copy independence, and interior pointers into array/struct payloads
+// that outlive the stack frames which created them.
+struct Pair { a: Int, b: Array<Int>, s: String }
+struct Holder { name: String, nums: Array<Int>, nested: Array<Array<Int>>, flag: Option<Int> }
+
+fn make_array_ptr() -> Array<*const Int> {
+    var arr: Array<Int> = filled_array(42, 100)
+    var h: Array<*const Int> = []
+    h.push(addr_of(arr[5]))
+    return h
+}
+fn make_field_ptr() -> *const Int {
+    var p = Pair { a: 7, b: [1, 2, 3], s: "hello" }
+    return addr_of(p.a)
+}
+fn make_nested_ptr() -> *const Int {
+    var p = Pair { a: 9, b: [4, 5, 6], s: "world" }
+    return addr_of(p.b[1])
+}
+
+fn main() {
+    let ap = make_array_ptr()
+    let fp = make_field_ptr()
+    let bp = make_nested_ptr()
+    var h = Holder { name: "held", nums: [10, 20, 30], nested: [ [1, 2], [3, 4]], flag: Option::Some(5) }
+    var copies: Array<Holder> = []
+    copies.push(h)
+    copies.push(h)
+
+    var i = 0
+    while i < 80 {
+        var a: Array<Int> = filled_array(i + 1, 30000)
+        i += 1
+    }
+    unsafe {
+        println("ptrs {} {} {}", *ap[0], *fp, *bp)
+    }
+    println("holder {} {} {} {} {}", h.name, h.nums[2], h.nested[0][1], h.nested[1][0], h.flag.unwrap())
+
+    h.name = "changed"
+    h.nums[1] = 99
+    h.nested[0][0] = 77
+    h.flag = Option::Some(8)
+    println("h {} {} {} {} {}", h.name, h.nums[1], h.nested[0][0], h.nested[0][1], h.flag.unwrap())
+    println("c0 {} {} {} {} {}", copies[0].name, copies[0].nums[1], copies[0].nested[0][0], copies[0].nested[0][1], copies[0].flag.unwrap())
+
+    var j = 0
+    while j < 20000 {
+        let tmp = "abc" + str(j)
+        j += 1
+    }
+    unsafe {
+        println("ptrs2 {} {} {}", *ap[0], *fp, *bp)
+    }
+    println("after2 {} {} {} {} {}", copies[0].name, copies[0].nums[1], copies[0].nested[0][0], copies[0].nested[0][1], h.flag.unwrap())
+}

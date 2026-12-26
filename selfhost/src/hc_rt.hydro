@@ -1,17 +1,31 @@
 // Runtime helper routines embedded into binaries produced by hc.hydro.
 //
-// The generated programs use only Linux syscalls (write = 64, exit_group = 94,
-// mmap = 222) and carry these small hand-encoded AArch64 routines for printing,
-// String operations, heap Array operations and panic reporting. No libc, GC,
-// or external allocator is involved.
+// The generated programs use only Linux syscalls and carry these small
+// hand-encoded AArch64 routines for printing, String operations, heap Array
+// operations, panic reporting, raw-buffer-to-String conversion and the
+// conservative mark-sweep value-heap GC. The embedded H runtime source
+// (hc_runtime_src.hydro) adds syscall-only args/env/read_file/write_file/exec
+// helpers on top of these primitives. No libc or external allocator is
+// involved. _start saves the initial stack pointer in x21 (argc/argv/envp),
+// initializes the GC state registers x22..x28, then calls main; all generated
+// code and helpers preserve x21 and x22..x28, and runtime helpers preserve
+// x3..x16 across hc_rt_alloc.
 //
 // Calling convention used by the helpers:
-//   hc_rt_alloc      : x0 = size -> x0 = 8-byte-aligned block address.
-//                      Heap state lives in callee-saved registers set up by
-//                      _start: x19 = next free address, x20 = heap end. The
-//                      allocator is a bump allocator over one anonymous mmap:
-//                      memory is never freed or reused (no GC in this slice).
-//                      Clobbers x0, x1, x2 and x19 only.
+//   hc_rt_alloc      : x0 = requested size -> x0 = 16-byte-aligned payload
+//                      pointer (block header at x0-16). Heap/GC state lives in
+//                      callee-saved registers set up by _start:
+//                      x19 = bump high-water, x20 = heap end, x21 = initial SP,
+//                      x22 = heap base, x23/x24 = start/mark bitmaps,
+//                      x25..x27 = mark stack base/top/end, x28 = GC state.
+//                      Preserves x3..x16, x20..x28 and the caller stack;
+//                      clobbers x0..x2, x17, x18 and updates x19.
+//   hc_rt_gc_mark_word: x0 = candidate word -> marks the containing allocated
+//                      block and pushes it on the mark stack (leaf; preserves
+//                      x7..x16 and x19..x28).
+//   hc_rt_gc_collect : full mark/sweep; saves/restores x0..x18, x29, x30.
+//   hc_rt_gc_take_free: x1 = rounded total -> x0 = payload or 0, x2 = allocated
+//                      total; splits/zeroes reusable free blocks.
 //   hc_rt_print_int  : x0 = Int value, x1 = file descriptor
 //   hc_rt_print_bool : x0 = Bool value (0/1), x1 = file descriptor
 //   hc_rt_print_str  : x0 = String value, x1 = file descriptor
@@ -28,6 +42,7 @@
 //   hc_rt_raw_free   : x0 = ptr, x1 = size -> munmap page-rounded region (no-op null)
 //   hc_rt_i64_to_str : x0 = Int -> x0 = fresh String with its decimal form
 //   hc_rt_bool_to_str: x0 = Bool -> x0 = String ("true" / "false")
+//   hc_rt_str_from_buf: x0 = raw bytes address, x1 = length -> fresh H String
 //   hc_rt_fmod       : x0 = a bits, x1 = b bits -> x0 = fmod(a,b) Float bits
 //                      (IEEE residual loop; preserves sign of a; NaN on 0/NaN/inf)
 //   hc_rt_panic_dyn  : x0 = message String -> writes "panic: <msg>\n" to fd 2
@@ -45,9 +60,11 @@
 // pool by a64_add_string; heap strings are allocated with an 8-byte header.
 //
 // Array layout (single-word value): x0 points at a 24-byte heap header holding
-// { len, cap, data pointer }; `data` holds `cap` 8-byte element slots. Array
-// helpers never free or reuse memory (bump allocator, no GC); see the array
-// runtime section below for details. Element slots are type-agnostic words:
+// { len, cap, data pointer }; `data` holds `cap` 8-byte element slots. Both
+// headers and data buffers are GC-managed blocks; the mark-sweep GC may reclaim
+// an array only when no root/interior pointer reaches it, and never moves it.
+// See the array runtime section below for details. Element slots are
+// type-agnostic words:
 // scalars, String pointers, or pointers to aggregate values; deep cloning of
 // aggregate elements is emitted by the compiler (hc_rt_arr_clone only copies
 // slots and is used for scalar/String arrays).
@@ -65,6 +82,32 @@
 // with hc_rt_alloc (no dedicated runtime helpers).
 
 import "a64.hydro"
+
+// ---------------------------------------------------------------------------
+// Value-heap GC and block allocator constants (must match _start/alloc code).
+// The managed heap is one fixed 256 MiB anonymous mapping with 16-byte block
+// headers, 8-byte-granule start/mark bitmaps, per-size-class free lists and a
+// 64 MiB mark stack (64 MiB = max blocks * 8 bytes, since min block = 32).
+// Metadata (GC state + free-list heads + bitmaps) lives in a separate 16 MiB
+// mmap; raw_alloc mappings are entirely separate and never GC-managed.
+// ---------------------------------------------------------------------------
+const HC_GC_HEAP_SIZE = 0x10000000
+const HC_GC_META_SIZE = 0x1000000
+const HC_GC_MARKSTACK_SIZE = 0x4000000
+const HC_GC_BLOCK_HEADER = 16
+const HC_GC_MIN_BLOCK = 32
+const HC_GC_SMALL_MAX = 4096
+const HC_GC_MEDIUM_MAX = 0x1000000
+const HC_GC_INIT_THRESHOLD = 0x800000
+const HC_GC_OFF_ALLOC = 0
+const HC_GC_OFF_THRESH = 8
+const HC_GC_OFF_LIVE = 16
+const HC_GC_OFF_FLAGS = 24
+const HC_GC_FREELIST_OFF = 64
+const HC_GC_FREELIST_COUNT = 4352
+const HC_GC_LARGE_HEAD = 4351
+const HC_GC_BLOCKBITS_OFF = 34880
+const HC_GC_MARKBITS_OFF = HC_GC_BLOCKBITS_OFF + HC_GC_HEAP_SIZE / 64
 
 // Print x0 as a signed decimal integer to fd x1. Uses 48 bytes of stack space
 // as a digit buffer (the stack pointer stays 16-byte aligned).
@@ -595,21 +638,700 @@ fn hc_rt_str_repeat(a: *mut Asm, alloc_off: Int, panic_off: Int) -> Int {
     return start
 }
 
-// Bump allocator: x0 = requested size -> x0 = 8-byte-aligned block address.
-// Heap state: x19 = next free address, x20 = heap end (initialized by _start
-// from one anonymous mmap). On exhaustion branch to the out-of-memory panic
-// stub at `oom_off`. Clobbers x0, x1, x2 and x19; preserves all other
-// registers (callers keep live values in x3..x11 or on the stack).
-fn hc_rt_alloc(a: *mut Asm, oom_off: Int) -> Int {
+// ===========================================================================
+// Conservative mark-sweep GC for the value heap.
+//
+// Heap layout: one fixed HC_GC_HEAP_SIZE anonymous mapping starting at x22.
+// Every allocation is a block [chunk, chunk+total) with a 16-byte header:
+//   [chunk+0] = total bytes (header + rounded payload, >= 32)
+//   [chunk+8] = reserved/unused (zero)
+//   [chunk+16 .. chunk+total) = user payload / H value
+// H String values are chunk+24 (length at chunk+16), array headers/structs/
+// enum/Option/Result boxes/string data are chunk+16 or interior positions.
+// Blocks never move; interior pointers are resolved by searching the heap's
+// start bitmap backwards for the nearest allocated block start.
+//
+// Persistent registers reserved by this runtime (never used by generated
+// user code, the embedded H runtime helpers, or hc's codegen):
+//   x19 = bump top (high-water; updated only by the allocator)
+//   x20 = heap end (heap base + HC_GC_HEAP_SIZE)
+//   x21 = initial SP (top of the stack root range)
+//   x22 = heap base
+//   x23 = block-start bitmap base
+//   x24 = mark bitmap base
+//   x25 = mark stack base
+//   x26 = mark stack top
+//   x27 = mark stack end
+//   x28 = metadata/state base (see HC_GC_OFF_* and free-list heads at +64)
+// x3..x16 stay call-preserved for allocator callers; x17/x18 are reserved
+// allocator/GC scratch; x0..x2/x19 may change across hc_rt_alloc.
+//
+// Mark bitmap invariant: zero before each collection; the sweep clears every
+// marked bit. Marked chunks are pushed once onto the fixed-capacity mark stack
+// (heap size / 4 bytes = max possible 32-byte blocks * 8 bytes), so it never
+// overflows. Only allocated blocks (block-start bit 1) can be marked; free
+// blocks are coalesced and rebuilt into the free lists at every sweep.
+//
+// Free-list size classes (same shape as the reference runtime):
+//   total <= 4096:        idx = (total >> 4) - 1              (1..255)
+//   4096 < total <=16MiB: idx = (total >> 12) + 254          (256..4350)
+//   total > 16MiB:        idx = 4351 (single first-fit chain)
+// The sweep discards and rebuilds all free lists, coalescing adjacent
+// unmarked blocks, so allocation may split larger free blocks in any class.
+// Reused payloads are zeroed before being returned, preserving the reference
+// zero-initialization behavior of fresh heap allocations.
+
+// Mark candidate word x0 if it points into a live allocated block payload.
+// Leaf helper: preserves x7..x16 and x19..x28; clobbers x0..x6 and x26.
+fn hc_rt_gc_mark_word(a: *mut Asm) -> Int {
     let start = a64_here(a)
-    a64_add_reg(a, 1, 19, 0) // x1 = top + size
-    a64_add_imm(a, 1, 1, 7) // round the allocation up to a multiple of 8
-    a64_mov_imm(a, 2,-8)
+    let b_zero = a64_cbz_ph(a, 0)
+    a64_cmp(a, 0, 22)
+    let b_lo = a64_bcond_ph(a, 3) // b.lo: below heap base
+    a64_cmp(a, 0, 19)
+    let b_hs = a64_bcond_ph(a, 2) // b.hs: at/above bump high-water
+    a64_sub_reg(a, 1, 0, 22)
+    a64_lsr_imm(a, 1, 1, 3) // granule index j
+    a64_lsr_imm(a, 2, 1, 6) // bitmap word index
+    a64_mov_imm(a, 3, 63)
+    a64_and(a, 4, 1, 3) // bit within word
+    a64_mov_imm(a, 3, 1)
+    a64_lslv(a, 3, 3, 4)
+    a64_lsl_imm(a, 4, 3, 1)
+    a64_sub_imm(a, 4, 4, 1) // mask of bits <= j's bit
+    a64_lsl_imm(a, 5, 2, 3)
+    a64_add_reg(a, 5, 23, 5) // address of block-start bitmap word
+    let mark_word_loop = a64_here(a)
+    a64_ldr_off(a, 6, 5, 0)
+    a64_and(a, 6, 6, 4)
+    let b_found = a64_cbnz_ph(a, 6)
+    a64_sub_imm(a, 5, 5, 8)
+    a64_cmp(a, 5, 23)
+    let b_low = a64_bcond_ph(a, 3)
+    a64_mov_imm(a, 4,-1)
+    a64_b(a, mark_word_loop)
+    let found_pos = a64_here(a)
+    a64_patch_cbnz(a, b_found, found_pos, 6)
+    a64_clz(a, 3, 6)
+    a64_mov_imm(a, 4, 63)
+    a64_sub_reg(a, 3, 4, 3) // highest set bit index
+    a64_sub_reg(a, 2, 5, 23)
+    a64_lsr_imm(a, 2, 2, 3) // bitmap word index
+    a64_lsl_imm(a, 2, 2, 6)
+    a64_add_reg(a, 2, 2, 3)
+    a64_lsl_imm(a, 2, 2, 3)
+    a64_add_reg(a, 2, 22, 2) // chunk base
+    // Validate that w is inside this block's payload [chunk+16, chunk+total).
+    a64_ldr_off(a, 1, 2, 0)
+    a64_add_imm(a, 3, 2, 16)
+    a64_cmp(a, 0, 3)
+    let b_below_payload = a64_bcond_ph(a, 3)
+    a64_add_reg(a, 1, 2, 1)
+    a64_cmp(a, 0, 1)
+    let b_past_end = a64_bcond_ph(a, 2)
+    // Test/set this chunk's mark bit.
+    a64_sub_reg(a, 1, 2, 22)
+    a64_lsr_imm(a, 1, 1, 3)
+    a64_lsr_imm(a, 3, 1, 6)
+    a64_mov_imm(a, 4, 63)
+    a64_and(a, 4, 1, 4)
+    a64_mov_imm(a, 6, 1)
+    a64_lslv(a, 6, 6, 4)
+    a64_lsl_imm(a, 3, 3, 3)
+    a64_add_reg(a, 3, 24, 3)
+    a64_ldr_off(a, 5, 3, 0)
+    a64_and(a, 0, 5, 6)
+    let b_marked = a64_cbnz_ph(a, 0)
+    a64_orr(a, 5, 5, 6)
+    a64_str_off(a, 5, 3, 0)
+    a64_str_off(a, 2, 26, 0)
+    a64_add_imm(a, 26, 26, 8)
+    let ret_label = a64_here(a)
+    a64_ret(a)
+    a64_patch_cbz(a, b_zero, ret_label, 0)
+    a64_patch_bcond(a, b_lo, ret_label, 3)
+    a64_patch_bcond(a, b_hs, ret_label, 2)
+    a64_patch_bcond(a, b_low, ret_label, 3)
+    a64_patch_bcond(a, b_below_payload, ret_label, 3)
+    a64_patch_bcond(a, b_past_end, ret_label, 2)
+    a64_patch_cbnz(a, b_marked, ret_label, 0)
+    return start
+}
+
+// Full collection: scan stack roots and heap object payloads, then sweep and
+// rebuild the free lists. Saves/restores x0..x18, x29 and x30 in a 192-byte
+// frame; the saved-register frame itself is part of the scanned stack range.
+fn hc_rt_gc_collect(a: *mut Asm, mark_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_sub_imm(a, 31, 31, 192)
+    var si = 0
+    while si <= 18 {
+        a64_str_off(a, si, 31, si * 8)
+        si += 1
+    }
+    a64_str_off(a, 29, 31, 152)
+    a64_str_off(a, 30, 31, 160)
+    a64_str_off(a, 31, 31, 168)
+    a64_str_off(a, 31, 31, 176)
+    a64_str_off(a, 31, 31, 184)
+
+    // Root scan: [current SP, initial SP x21), every 8-byte word.
+    a64_mov_reg(a, 26, 25) // mark stack top = base
+    a64_add_imm(a, 7, 31, 0) // scan pointer = sp (MOV Xd,SP is ADD Xd,SP,#0)
+    a64_mov_reg(a, 8, 21) // end = initial sp
+    let root_loop = a64_here(a)
+    a64_cmp(a, 7, 8)
+    let b_roots_done = a64_bcond_ph(a, 2) // b.hs
+    a64_ldr_off(a, 0, 7, 0)
+    a64_bl(a, mark_off)
+    a64_add_imm(a, 7, 7, 8)
+    a64_b(a, root_loop)
+    let roots_done = a64_here(a)
+    a64_patch_bcond(a, b_roots_done, roots_done, 2)
+
+    // Process mark stack: scan each marked block payload [chunk+16, chunk+total).
+    let mark_loop = a64_here(a)
+    a64_cmp(a, 26, 25)
+    let b_mark_done = a64_bcond_ph(a, 0) // b.eq
+    a64_sub_imm(a, 26, 26, 8)
+    a64_ldr_off(a, 9, 26, 0)
+    a64_ldr_off(a, 10, 9, 0)
+    a64_add_reg(a, 10, 9, 10)
+    a64_add_imm(a, 11, 9, 16)
+    let scan_loop = a64_here(a)
+    a64_cmp(a, 11, 10)
+    let b_scan_done = a64_bcond_ph(a, 2) // b.hs
+    a64_ldr_off(a, 0, 11, 0)
+    a64_bl(a, mark_off)
+    a64_add_imm(a, 11, 11, 8)
+    a64_b(a, scan_loop)
+    let scan_done = a64_here(a)
+    a64_patch_bcond(a, b_scan_done, scan_done, 2)
+    a64_b(a, mark_loop)
+    let mark_done = a64_here(a)
+    a64_patch_bcond(a, b_mark_done, mark_done, 0)
+
+    // Clear all free-list heads before rebuilding them from the sweep.
+    a64_add_imm(a, 0, 28, HC_GC_FREELIST_OFF)
+    a64_mov_imm(a, 1, HC_GC_FREELIST_COUNT * 8)
+    a64_add_reg(a, 1, 0, 1)
+    a64_mov_imm(a, 2, 0)
+    let clear_loop = a64_here(a)
+    a64_str_off(a, 2, 0, 0)
+    a64_add_imm(a, 0, 0, 8)
+    a64_cmp(a, 0, 1)
+    let b_clear_more = a64_bcond_ph(a, 3) // b.lo back to loop head
+    a64_patch_bcond(a, b_clear_more, clear_loop, 3)
+
+    // Sweep [heap_base, bump_top): clear marks on live blocks, accumulate live
+    // bytes, coalesce consecutive unmarked blocks and insert each run into its
+    // size-class free list.
+    a64_mov_imm(a, 12, 0) // live_bytes accumulator
+    a64_mov_reg(a, 7, 22) // chunk
+    a64_mov_reg(a, 13, 19) // high-water end
+    let sweep_loop = a64_here(a)
+    a64_cmp(a, 7, 13)
+    let b_sweep_done = a64_bcond_ph(a, 2) // b.hs
+    a64_ldr_off(a, 8, 7, 0) // total
+    // Test chunk mark bit: idx=(chunk-heap_base)>>3; word/bit/mask in x0..x3.
+    a64_sub_reg(a, 0, 7, 22)
+    a64_lsr_imm(a, 0, 0, 3)
+    a64_lsr_imm(a, 1, 0, 6)
+    a64_mov_imm(a, 2, 63)
+    a64_and(a, 2, 0, 2)
+    a64_mov_imm(a, 3, 1)
+    a64_lslv(a, 3, 3, 2)
+    a64_lsl_imm(a, 1, 1, 3)
+    a64_add_reg(a, 1, 24, 1)
+    a64_ldr_off(a, 4, 1, 0)
+    a64_and(a, 5, 4, 3)
+    let b_unmarked = a64_cbz_ph(a, 5)
+    // Marked: clear mark bit, live += total, advance.
+    a64_mvn(a, 5, 3)
+    a64_and(a, 4, 4, 5)
+    a64_str_off(a, 4, 1, 0)
+    a64_add_reg(a, 12, 12, 8)
+    a64_add_reg(a, 7, 7, 8)
+    a64_b(a, sweep_loop)
+    let unmarked = a64_here(a)
+    a64_patch_cbz(a, b_unmarked, unmarked, 5)
+    // Unmarked: start a free run at chunk, clear its block-start bit.
+    a64_mov_reg(a, 9, 7) // group start
+    a64_mov_reg(a, 10, 8) // group total
+    a64_sub_reg(a, 0, 7, 22)
+    a64_lsr_imm(a, 0, 0, 3)
+    a64_lsr_imm(a, 1, 0, 6)
+    a64_mov_imm(a, 2, 63)
+    a64_and(a, 2, 0, 2)
+    a64_mov_imm(a, 3, 1)
+    a64_lslv(a, 3, 3, 2)
+    a64_lsl_imm(a, 1, 1, 3)
+    a64_add_reg(a, 1, 23, 1)
+    a64_ldr_off(a, 4, 1, 0)
+    a64_mvn(a, 5, 3)
+    a64_and(a, 4, 4, 5)
+    a64_str_off(a, 4, 1, 0)
+    a64_add_reg(a, 11, 7, 8) // next chunk
+    let merge_loop = a64_here(a)
+    a64_cmp(a, 11, 13)
+    let b_merge_done = a64_bcond_ph(a, 2) // b.hs
+    a64_ldr_off(a, 8, 11, 0) // next total
+    // Test next block's mark bit.
+    a64_sub_reg(a, 0, 11, 22)
+    a64_lsr_imm(a, 0, 0, 3)
+    a64_lsr_imm(a, 1, 0, 6)
+    a64_mov_imm(a, 2, 63)
+    a64_and(a, 2, 0, 2)
+    a64_mov_imm(a, 3, 1)
+    a64_lslv(a, 3, 3, 2)
+    a64_lsl_imm(a, 1, 1, 3)
+    a64_add_reg(a, 1, 24, 1)
+    a64_ldr_off(a, 4, 1, 0)
+    a64_and(a, 5, 4, 3)
+    let b_next_marked = a64_cbnz_ph(a, 5)
+    // Next is also unmarked: clear its block-start bit and merge.
+    a64_sub_reg(a, 0, 11, 22)
+    a64_lsr_imm(a, 0, 0, 3)
+    a64_lsr_imm(a, 1, 0, 6)
+    a64_mov_imm(a, 2, 63)
+    a64_and(a, 2, 0, 2)
+    a64_mov_imm(a, 3, 1)
+    a64_lslv(a, 3, 3, 2)
+    a64_lsl_imm(a, 1, 1, 3)
+    a64_add_reg(a, 1, 23, 1)
+    a64_ldr_off(a, 4, 1, 0)
+    a64_mvn(a, 5, 3)
+    a64_and(a, 4, 4, 5)
+    a64_str_off(a, 4, 1, 0)
+    a64_add_reg(a, 10, 10, 8)
+    a64_add_reg(a, 11, 11, 8)
+    a64_b(a, merge_loop)
+    let merge_done = a64_here(a)
+    a64_patch_bcond(a, b_merge_done, merge_done, 2)
+    a64_patch_cbnz(a, b_next_marked, merge_done, 5)
+    a64_str_off(a, 10, 9, 0) // merged total header
+    // Free-list class for group total x10 -> head address x0.
+    a64_mov_imm(a, 1, HC_GC_SMALL_MAX)
+    a64_cmp(a, 10, 1)
+    let b_cls_small = a64_bcond_ph(a, 9) // b.ls
+    a64_mov_imm(a, 1, HC_GC_MEDIUM_MAX)
+    a64_cmp(a, 10, 1)
+    let b_cls_medium = a64_bcond_ph(a, 9) // b.ls
+    a64_mov_imm(a, 0, HC_GC_LARGE_HEAD)
+    let b_cls_huge = a64_b_ph(a)
+    let cls_small = a64_here(a)
+    a64_patch_bcond(a, b_cls_small, cls_small, 9)
+    a64_lsr_imm(a, 0, 10, 4)
+    a64_sub_imm(a, 0, 0, 1)
+    let b_cls_small_done = a64_b_ph(a)
+    let cls_medium = a64_here(a)
+    a64_patch_bcond(a, b_cls_medium, cls_medium, 9)
+    a64_lsr_imm(a, 0, 10, 12)
+    a64_add_imm(a, 0, 0, 254)
+    let cls_done = a64_here(a)
+    a64_patch_b(a, b_cls_huge, cls_done)
+    a64_patch_b(a, b_cls_small_done, cls_done)
+    a64_lsl_imm(a, 0, 0, 3)
+    a64_add_imm(a, 1, 28, HC_GC_FREELIST_OFF)
+    a64_add_reg(a, 0, 1, 0) // head address
+    a64_ldr_off(a, 1, 0, 0) // old head
+    a64_str_off(a, 1, 9, 16) // next pointer stored in free payload
+    a64_str_off(a, 9, 0, 0) // head = group start
+    a64_mov_reg(a, 7, 11)
+    a64_b(a, sweep_loop)
+    let sweep_done = a64_here(a)
+    a64_patch_bcond(a, b_sweep_done, sweep_done, 2)
+
+    // Publish stats: live bytes, threshold = max(8 MiB, 2*live), reset budget.
+    a64_str_off(a, 12, 28, HC_GC_OFF_LIVE)
+    a64_lsl_imm(a, 0, 12, 1)
+    a64_mov_imm(a, 1, HC_GC_INIT_THRESHOLD)
+    a64_cmp(a, 0, 1)
+    let b_thresh_ge = a64_bcond_ph(a, 2) // b.hs
+    a64_mov_reg(a, 0, 1)
+    let thresh_done = a64_here(a)
+    a64_patch_bcond(a, b_thresh_ge, thresh_done, 2)
+    a64_str_off(a, 0, 28, HC_GC_OFF_THRESH)
+    a64_mov_imm(a, 15, 0)
+    a64_str_off(a, 15, 28, HC_GC_OFF_ALLOC)
+
+    // Restore caller registers and return.
+    si = 0
+    while si <= 18 {
+        a64_ldr_off(a, si, 31, si * 8)
+        si += 1
+    }
+    a64_ldr_off(a, 29, 31, 152)
+    a64_ldr_off(a, 30, 31, 160)
+    a64_add_imm(a, 31, 31, 192)
+    a64_ret(a)
+    return start
+}
+
+// Take a free block satisfying requested total x1 (already rounded). Returns
+// x0 = user payload pointer or 0 if no block is large enough, x2 = allocated
+// total A (>= x1) on success. Splits larger blocks: for S <= 4096 both parts
+// are 16-byte multiples; for S > 4096 the allocated part is 4096-rounded and
+// the remainder stays a valid 4 KiB class block. Reused payloads are zeroed.
+// Leaf helper: preserves x19..x28; clobbers x0..x18 (allocator slow path saves
+// the caller's x3..x16 first).
+fn hc_rt_gc_take_free(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    // Compute start class index for T=x1 into x0, or jump to huge scan.
+    a64_mov_imm(a, 2, HC_GC_MEDIUM_MAX)
+    a64_cmp(a, 1, 2)
+    let b_huge_req = a64_bcond_ph(a, 8) // b.hi
+    a64_mov_imm(a, 2, HC_GC_SMALL_MAX)
+    a64_cmp(a, 1, 2)
+    let b_small_req = a64_bcond_ph(a, 9) // b.ls
+    a64_lsr_imm(a, 0, 1, 12)
+    a64_add_imm(a, 0, 0, 254)
+    let b_idx_done = a64_b_ph(a)
+    let small_req = a64_here(a)
+    a64_patch_bcond(a, b_small_req, small_req, 9)
+    a64_lsr_imm(a, 0, 1, 4)
+    a64_sub_imm(a, 0, 0, 1)
+    let idx_done = a64_here(a)
+    a64_patch_b(a, b_idx_done, idx_done)
+    // Scan classes idx..4350 for the first non-empty bin.
+    let bin_loop = a64_here(a)
+    a64_mov_imm(a, 4, HC_GC_LARGE_HEAD)
+    a64_cmp(a, 0, 4)
+    let b_bin_done = a64_bcond_ph(a, 2) // b.hs -> huge chain
+    a64_lsl_imm(a, 3, 0, 3)
+    a64_add_imm(a, 4, 28, HC_GC_FREELIST_OFF)
+    a64_add_reg(a, 2, 4, 3) // head address
+    a64_ldr_off(a, 3, 2, 0) // chunk
+    let b_found_bin = a64_cbnz_ph(a, 3)
+    a64_add_imm(a, 0, 0, 1)
+    a64_b(a, bin_loop)
+    let found_bin = a64_here(a)
+    a64_patch_cbnz(a, b_found_bin, found_bin, 3)
+    a64_ldr_off(a, 4, 3, 16) // next
+    a64_str_off(a, 4, 2, 0) // unlink head
+    a64_ldr_off(a, 5, 3, 0) // S
+    let b_alloc_from_bin = a64_b_ph(a)
+
+    // Huge chain: first-fit scan for S >= T.
+    let huge_req = a64_here(a)
+    a64_patch_bcond(a, b_huge_req, huge_req, 8)
+    let huge_scan = a64_here(a)
+    a64_patch_bcond(a, b_bin_done, huge_scan, 2)
+    a64_mov_imm(a, 0, HC_GC_LARGE_HEAD)
+    a64_lsl_imm(a, 0, 0, 3)
+    a64_add_imm(a, 2, 28, HC_GC_FREELIST_OFF)
+    a64_add_reg(a, 6, 2, 0) // head address
+    a64_mov_imm(a, 7, 0) // prev = 0
+    a64_ldr_off(a, 3, 6, 0) // node
+    let huge_loop = a64_here(a)
+    let b_huge_none = a64_cbz_ph(a, 3)
+    a64_ldr_off(a, 5, 3, 0) // S
+    a64_cmp(a, 5, 1)
+    let b_huge_fit = a64_bcond_ph(a, 2) // b.hs
+    a64_mov_reg(a, 7, 3)
+    a64_ldr_off(a, 3, 3, 16)
+    a64_b(a, huge_loop)
+    let huge_fit = a64_here(a)
+    a64_patch_bcond(a, b_huge_fit, huge_fit, 2)
+    a64_ldr_off(a, 8, 3, 16) // next
+    let b_prev_zero = a64_cbz_ph(a, 7)
+    a64_str_off(a, 8, 7, 16) // prev.next = next
+    let b_unlink_done = a64_b_ph(a)
+    let prev_nonzero = a64_here(a)
+    a64_patch_cbz(a, b_prev_zero, prev_nonzero, 7)
+    a64_str_off(a, 8, 6, 0) // head = next
+    let unlink_done = a64_here(a)
+    a64_patch_b(a, b_unlink_done, unlink_done)
+    let b_alloc_from_huge = a64_b_ph(a)
+    let huge_none = a64_here(a)
+    a64_patch_cbz(a, b_huge_none, huge_none, 3)
+    a64_mov_imm(a, 0, 0)
+    a64_mov_imm(a, 2, 0)
+    a64_ret(a)
+
+    // Allocate from block: x3=chunk, x5=S, x1=T; compute A=x6, R=x7.
+    // Allocate exactly the requested total T when the remainder is at least
+    // the 32-byte minimum block; otherwise take the whole block. This keeps
+    // small requests from consuming a 4 KiB block and lets the remainder
+    // (any multiple of 16) join its small/medium/huge free-list bucket.
+    let alloc_from_bin = a64_here(a)
+    a64_patch_b(a, b_alloc_from_bin, alloc_from_bin)
+    let alloc_from_huge = a64_here(a)
+    a64_patch_b(a, b_alloc_from_huge, alloc_from_huge)
+    let alloc_from_block = a64_here(a)
+    a64_mov_reg(a, 6, 1) // A = T
+    a64_sub_reg(a, 7, 5, 1) // R = S - T
+    a64_mov_imm(a, 2, HC_GC_MIN_BLOCK)
+    a64_cmp(a, 7, 2)
+    let b_whole_block = a64_bcond_ph(a, 3) // b.lo: R < 32 -> whole block
+    let b_split_done = a64_b_ph(a)
+    let whole_block = a64_here(a)
+    a64_patch_bcond(a, b_whole_block, whole_block, 3)
+    a64_mov_reg(a, 6, 5)
+    a64_mov_imm(a, 7, 0)
+    let after_decision = a64_here(a)
+    a64_patch_b(a, b_split_done, after_decision)
+    // x6=A, x7=R, x3=chunk.
+    a64_str_off(a, 6, 3, 0) // allocated header total
+    let b_no_rem = a64_cbz_ph(a, 7)
+    a64_add_reg(a, 11, 3, 6) // remainder chunk
+    a64_str_off(a, 7, 11, 0)
+    // Insert remainder into its class.
+    a64_mov_imm(a, 2, HC_GC_SMALL_MAX)
+    a64_cmp(a, 7, 2)
+    let b_rem_small = a64_bcond_ph(a, 9)
+    a64_mov_imm(a, 2, HC_GC_MEDIUM_MAX)
+    a64_cmp(a, 7, 2)
+    let b_rem_medium = a64_bcond_ph(a, 9)
+    a64_mov_imm(a, 0, HC_GC_LARGE_HEAD)
+    let b_rem_huge = a64_b_ph(a)
+    let rem_small = a64_here(a)
+    a64_patch_bcond(a, b_rem_small, rem_small, 9)
+    a64_lsr_imm(a, 0, 7, 4)
+    a64_sub_imm(a, 0, 0, 1)
+    let b_rem_done1 = a64_b_ph(a)
+    let rem_medium = a64_here(a)
+    a64_patch_bcond(a, b_rem_medium, rem_medium, 9)
+    a64_lsr_imm(a, 0, 7, 12)
+    a64_add_imm(a, 0, 0, 254)
+    let rem_done = a64_here(a)
+    a64_patch_b(a, b_rem_done1, rem_done)
+    a64_patch_b(a, b_rem_huge, rem_done)
+    a64_lsl_imm(a, 0, 0, 3)
+    a64_add_imm(a, 2, 28, HC_GC_FREELIST_OFF)
+    a64_add_reg(a, 0, 2, 0)
+    a64_ldr_off(a, 2, 0, 0)
+    a64_str_off(a, 2, 11, 16)
+    a64_str_off(a, 11, 0, 0)
+    let no_rem = a64_here(a)
+    a64_patch_cbz(a, b_no_rem, no_rem, 7)
+    // Zero the reused payload [chunk+16, chunk+A).
+    a64_add_imm(a, 4, 3, 16)
+    a64_add_reg(a, 5, 3, 6)
+    a64_mov_imm(a, 2, 0)
+    let zero_loop = a64_here(a)
+    a64_cmp(a, 4, 5)
+    let b_zero_done = a64_bcond_ph(a, 2)
+    a64_str_off(a, 2, 4, 0)
+    a64_add_imm(a, 4, 4, 8)
+    a64_b(a, zero_loop)
+    let zero_done = a64_here(a)
+    a64_patch_bcond(a, b_zero_done, zero_done, 2)
+    // Set block-start bit for the allocated chunk.
+    a64_sub_reg(a, 0, 3, 22)
+    a64_lsr_imm(a, 0, 0, 3)
+    a64_lsr_imm(a, 1, 0, 6) // bitmap word index
+    a64_mov_imm(a, 2, 63)
+    a64_and(a, 2, 0, 2) // bit within word
+    a64_mov_imm(a, 4, 1)
+    a64_lslv(a, 4, 4, 2) // mask
+    a64_lsl_imm(a, 1, 1, 3)
+    a64_add_reg(a, 1, 23, 1)
+    a64_ldr_off(a, 2, 1, 0)
+    a64_orr(a, 2, 2, 4)
+    a64_str_off(a, 2, 1, 0)
+    a64_add_imm(a, 0, 3, 16)
+    a64_mov_reg(a, 2, 6)
+    a64_ret(a)
+    return start
+}
+
+// Value-heap allocator with GC, size-class free lists and splitting.
+// x0 = requested size -> x0 = 16-byte-aligned user payload pointer (header at
+// x0-16). Preserves x3..x16, x20..x28 and the caller's stack; clobbers x0,
+// x1, x2, x17, x18 and updates x19. Calls gc_off when alloc_bytes >= threshold
+// or when no free block/bump space remains; calls take_off for free-list
+// allocation. A true live-set overflow branches to the OOM panic stub.
+fn hc_rt_alloc(a: *mut Asm, oom_off: Int, gc_off: Int, take_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_cbz(a, 28, oom_off) // metadata/heap initialization failed
+    // total = max(32, roundUp16(size+16)); if total > 4096 roundUp(total,4096).
+    a64_add_imm(a, 1, 0, 16)
+    a64_add_imm(a, 1, 1, 15)
+    a64_mov_imm(a, 2,-16)
     a64_and(a, 1, 1, 2)
-    a64_cmp(a, 1, 20)
-    a64_bcond(a, 8, oom_off) // b.hi (unsigned): new top > heap end -> OOM
-    a64_mov_reg(a, 0, 19)
-    a64_mov_reg(a, 19, 1)
+    a64_mov_imm(a, 2, HC_GC_MIN_BLOCK)
+    a64_cmp(a, 1, 2)
+    let b_min_ge = a64_bcond_ph(a, 2) // b.hs
+    a64_mov_reg(a, 1, 2)
+    let min_ok = a64_here(a)
+    a64_patch_bcond(a, b_min_ge, min_ok, 2)
+    a64_mov_imm(a, 2, HC_GC_SMALL_MAX)
+    a64_cmp(a, 1, 2)
+    let b_round_ok = a64_bcond_ph(a, 9) // b.ls
+    a64_add_imm(a, 1, 1, 4095)
+    a64_mov_imm(a, 2,-4096)
+    a64_and(a, 1, 1, 2)
+    let round_ok = a64_here(a)
+    a64_patch_bcond(a, b_round_ok, round_ok, 9)
+
+    // Proactive GC trigger: alloc_bytes >= threshold.
+    a64_ldr_off(a, 2, 28, HC_GC_OFF_ALLOC)
+    a64_ldr_off(a, 17, 28, HC_GC_OFF_THRESH)
+    a64_cmp(a, 2, 17)
+    let b_threshold = a64_bcond_ph(a, 2) // b.hs
+
+    // Fast path: exact size-class free-list pop for non-huge requests.
+    a64_mov_imm(a, 2, HC_GC_MEDIUM_MAX)
+    a64_cmp(a, 1, 2)
+    let b_huge_fast = a64_bcond_ph(a, 8) // b.hi -> bump check
+    a64_mov_imm(a, 2, HC_GC_SMALL_MAX)
+    a64_cmp(a, 1, 2)
+    let b_small_class = a64_bcond_ph(a, 9)
+    a64_lsr_imm(a, 2, 1, 12)
+    a64_add_imm(a, 2, 2, 254)
+    let b_class_done = a64_b_ph(a)
+    let small_class = a64_here(a)
+    a64_patch_bcond(a, b_small_class, small_class, 9)
+    a64_lsr_imm(a, 2, 1, 4)
+    a64_sub_imm(a, 2, 2, 1)
+    let class_done = a64_here(a)
+    a64_patch_b(a, b_class_done, class_done)
+    a64_lsl_imm(a, 2, 2, 3)
+    a64_add_imm(a, 17, 28, HC_GC_FREELIST_OFF)
+    a64_add_reg(a, 2, 17, 2) // head address
+    a64_ldr_off(a, 18, 2, 0) // chunk
+    let b_exact_miss = a64_cbz_ph(a, 18)
+    a64_ldr_off(a, 17, 18, 16) // next
+    a64_str_off(a, 17, 2, 0)
+    a64_sub_reg(a, 0, 18, 22)
+    a64_lsr_imm(a, 0, 0, 3)
+    a64_lsr_imm(a, 2, 0, 6)
+    a64_mov_imm(a, 17, 63)
+    a64_and(a, 0, 0, 17)
+    a64_mov_imm(a, 17, 1)
+    a64_lslv(a, 17, 17, 0)
+    a64_lsl_imm(a, 2, 2, 3)
+    a64_add_reg(a, 2, 23, 2)
+    a64_ldr_off(a, 0, 2, 0)
+    a64_orr(a, 0, 0, 17)
+    a64_str_off(a, 0, 2, 0)
+    // Zero the reused payload [chunk+16, chunk+total).
+    a64_mov_imm(a, 0, 0)
+    a64_add_imm(a, 2, 18, 16)
+    a64_add_reg(a, 17, 18, 1)
+    let exact_zero_loop = a64_here(a)
+    a64_cmp(a, 2, 17)
+    let b_exact_zero_done = a64_bcond_ph(a, 2)
+    a64_str_off(a, 0, 2, 0)
+    a64_add_imm(a, 2, 2, 8)
+    a64_b(a, exact_zero_loop)
+    let exact_zero_done = a64_here(a)
+    a64_patch_bcond(a, b_exact_zero_done, exact_zero_done, 2)
+    a64_add_imm(a, 0, 18, 16)
+    a64_ldr_off(a, 2, 28, HC_GC_OFF_ALLOC)
+    a64_add_reg(a, 2, 2, 1)
+    a64_str_off(a, 2, 28, HC_GC_OFF_ALLOC)
+    a64_ret(a)
+
+    // Bump allocation.
+    let bump_check = a64_here(a)
+    a64_patch_bcond(a, b_huge_fast, bump_check, 8)
+    a64_patch_cbz(a, b_exact_miss, bump_check, 18)
+    a64_add_reg(a, 2, 19, 1)
+    a64_cmp(a, 2, 20)
+    let b_no_bump = a64_bcond_ph(a, 8) // b.hi -> slow path
+    a64_mov_reg(a, 17, 19)
+    a64_str_off(a, 1, 17, 0)
+    a64_mov_reg(a, 19, 2)
+    a64_sub_reg(a, 0, 17, 22)
+    a64_lsr_imm(a, 0, 0, 3)
+    a64_lsr_imm(a, 2, 0, 6)
+    a64_mov_imm(a, 18, 63)
+    a64_and(a, 0, 0, 18)
+    a64_mov_imm(a, 18, 1)
+    a64_lslv(a, 18, 18, 0)
+    a64_lsl_imm(a, 2, 2, 3)
+    a64_add_reg(a, 2, 23, 2)
+    a64_ldr_off(a, 0, 2, 0)
+    a64_orr(a, 0, 0, 18)
+    a64_str_off(a, 0, 2, 0)
+    a64_ldr_off(a, 2, 28, HC_GC_OFF_ALLOC)
+    a64_add_reg(a, 2, 2, 1)
+    a64_str_off(a, 2, 28, HC_GC_OFF_ALLOC)
+    a64_add_imm(a, 0, 17, 16)
+    a64_ret(a)
+
+    // Slow path frame: save caller x3..x16 and lr, total, and GC flag.
+    let slow_no_gc = a64_here(a)
+    a64_patch_bcond(a, b_no_bump, slow_no_gc, 8)
+    a64_mov_imm(a, 17, 0) // flag: GC not yet run
+    let b_slow_frame1 = a64_b_ph(a)
+    let slow_threshold = a64_here(a)
+    a64_patch_bcond(a, b_threshold, slow_threshold, 2)
+    a64_mov_imm(a, 17, 1) // flag: GC will have run
+    let slow_frame = a64_here(a)
+    a64_patch_b(a, b_slow_frame1, slow_frame)
+    a64_sub_imm(a, 31, 31, 144)
+    var sr = 3
+    var so = 0
+    while sr <= 16 {
+        a64_str_off(a, sr, 31, so)
+        so += 8
+        sr += 1
+    }
+    a64_str_off(a, 30, 31, 112)
+    a64_str_off(a, 1, 31, 120)
+    a64_str_off(a, 17, 31, 128)
+    // Threshold-triggered path runs GC once before the allocation loop.
+    let b_no_initial_gc = a64_cbz_ph(a, 17)
+    a64_bl(a, gc_off)
+    let after_initial_gc = a64_here(a)
+    a64_patch_cbz(a, b_no_initial_gc, after_initial_gc, 17)
+    let slow_loop = a64_here(a)
+    a64_ldr_off(a, 1, 31, 120) // total
+    a64_bl(a, take_off)
+    let b_take_fail = a64_cbz_ph(a, 0)
+    let b_take_ok = a64_b_ph(a)
+    let take_fail = a64_here(a)
+    a64_patch_cbz(a, b_take_fail, take_fail, 0)
+    // Try bump.
+    a64_ldr_off(a, 1, 31, 120)
+    a64_add_reg(a, 2, 19, 1)
+    a64_cmp(a, 2, 20)
+    let b_slow_no_bump = a64_bcond_ph(a, 8)
+    a64_mov_reg(a, 17, 19)
+    a64_str_off(a, 1, 17, 0)
+    a64_mov_reg(a, 19, 2)
+    a64_sub_reg(a, 0, 17, 22)
+    a64_lsr_imm(a, 0, 0, 3)
+    a64_lsr_imm(a, 2, 0, 6)
+    a64_mov_imm(a, 18, 63)
+    a64_and(a, 0, 0, 18)
+    a64_mov_imm(a, 18, 1)
+    a64_lslv(a, 18, 18, 0)
+    a64_lsl_imm(a, 2, 2, 3)
+    a64_add_reg(a, 2, 23, 2)
+    a64_ldr_off(a, 0, 2, 0)
+    a64_orr(a, 0, 0, 18)
+    a64_str_off(a, 0, 2, 0)
+    a64_add_imm(a, 0, 17, 16)
+    a64_mov_reg(a, 2, 1)
+    let b_bump_ok = a64_b_ph(a)
+    let slow_no_space = a64_here(a)
+    a64_patch_bcond(a, b_slow_no_bump, slow_no_space, 8)
+    a64_ldr_off(a, 17, 31, 128)
+    a64_cbnz(a, 17, oom_off)
+    a64_mov_imm(a, 17, 1)
+    a64_str_off(a, 17, 31, 128)
+    a64_bl(a, gc_off)
+    a64_b(a, slow_loop)
+    let slow_success = a64_here(a)
+    a64_patch_b(a, b_take_ok, slow_success)
+    a64_patch_b(a, b_bump_ok, slow_success)
+    // alloc_bytes += A (x2)
+    a64_ldr_off(a, 17, 28, HC_GC_OFF_ALLOC)
+    a64_add_reg(a, 17, 17, 2)
+    a64_str_off(a, 17, 28, HC_GC_OFF_ALLOC)
+    sr = 3
+    so = 0
+    while sr <= 16 {
+        a64_ldr_off(a, sr, 31, so)
+        so += 8
+        sr += 1
+    }
+    a64_ldr_off(a, 30, 31, 112)
+    a64_add_imm(a, 31, 31, 144)
     a64_ret(a)
     return start
 }
@@ -617,9 +1339,10 @@ fn hc_rt_alloc(a: *mut Asm, oom_off: Int) -> Int {
 // Raw byte allocator used by the `raw_alloc` builtin. x0 = requested size in
 // bytes -> x0 = page-aligned (hence >=16-byte aligned) zero-initialized mapping,
 // or null when size <= 0 or mmap fails. raw_alloc maps directly from the kernel
-// instead of the compiler's 64 MiB value heap so large arenas (e.g. AST arenas)
-// are not limited by it; each allocation has its own mapping and is zeroed by
-// the kernel. A null pointer or size <= 0 returns null without a syscall.
+// instead of the compiler's 256 MiB managed value heap so large arenas (e.g.
+// AST arenas) are not limited by it; each allocation has its own mapping and is
+// zeroed by the kernel. Raw mappings are never scanned, moved, or freed by the
+// GC. A null pointer or size <= 0 returns null without a syscall.
 fn hc_rt_raw_alloc(a: *mut Asm) -> Int {
     let start = a64_here(a)
     a64_cmp_imm(a, 0, 0)
@@ -686,13 +1409,14 @@ fn hc_rt_raw_free(a: *mut Asm) -> Int {
 // elements emit an inline recursive clone that allocates a fresh header + data
 // buffer and clones every element. `push` grows the data buffer in place and
 // never moves the header; `pop` decrements len and returns the last element
-// value plus a popped flag without freeing anything. All arrays remain
-// independent mutable buffers once cloned (bump allocator, no GC/free).
+// value plus a popped flag (the mark-sweep GC reclaims stale array buffers once
+// unreachable). All arrays remain independent mutable buffers once cloned; GC
+// does not move blocks, so buffer/header addresses stay stable while live.
 //
 // All helpers below follow the conventions of this file: arguments in
 // x0/x1/x2, result in x0, x30 saved around calls to the allocator, and all
-// live state across an allocator call kept in x3..x18 (the allocator only
-// clobbers x0, x1, x2 and x19).
+// live state across an allocator call kept in x3..x16 (the allocator preserves
+// x3..x16 and x20..x28; it may clobber x0..x2, x17, x18 and updates x19).
 
 // Create an array with `len` live elements and `cap` allocated slots; the
 // element slots are left uninitialized (array literals fill them).
@@ -983,6 +1707,36 @@ fn hc_rt_fmod(a: *mut Asm) -> Int {
     a64_patch_bcond(a, nan_b3, nan_pos, 0)
     a64_patch_bcond(a, nan_b4, nan_pos, 0)
     a64_mov_imm(a, 0, 0x7FF8000000000000)
+    a64_ret(a)
+    return start
+}
+
+// Build an H String from a raw byte buffer: x0 = source address, x1 = length.
+// Copies the bytes into a fresh value-heap allocation with the 8-byte length
+// header at [ptr-8]. NUL bytes are preserved (length is explicit).
+fn hc_rt_str_from_buf(a: *mut Asm, alloc_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30) // save lr across the allocator call
+    a64_mov_reg(a, 3, 0) // src
+    a64_mov_reg(a, 4, 1) // len
+    a64_add_imm(a, 0, 4, 8)
+    a64_bl(a, alloc_off) // preserves x3/x4
+    a64_str_off(a, 4, 0, 0) // [base] = len
+    a64_add_imm(a, 5, 0, 8) // dst bytes
+    a64_mov_imm(a, 6, 0) // i
+    let loop_top = a64_here(a)
+    a64_cmp(a, 6, 4)
+    let done = a64_bcond_ph(a, 10) // b.ge
+    a64_add_reg(a, 7, 3, 6)
+    a64_ldrb_off(a, 8, 7, 0)
+    a64_add_reg(a, 9, 5, 6)
+    a64_strb_off(a, 8, 9, 0)
+    a64_add_imm(a, 6, 6, 1)
+    a64_b(a, loop_top)
+    let done_pos = a64_here(a)
+    a64_patch_bcond(a, done, done_pos, 10)
+    a64_mov_reg(a, 0, 5)
+    a64_ldr_post_sp(a, 30)
     a64_ret(a)
     return start
 }

@@ -1,0 +1,12 @@
+echo len=15 out=hello hydrogen
+abs=abs path
+parts=3 first=one last=three
+exit7=command failed with exit code 7
+exit0 outlen=0
+false=command failed with exit code 1
+missing=command failed with exit code 127
+missingabs=command failed with exit code 127
+inherited=inherited:inherited
+mixed=command failed with exit code 3
+signal=command failed with signal 15
+printf len=10 eq=true

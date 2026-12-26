@@ -222,6 +222,20 @@ fn a64_lsrv(a: *mut Asm, rd: Int, rn: Int, rm: Int) {
     a64_emit(a, 0x9AC02400 | ( (rm & 31) << 16) | ( (rn & 31) << 5) | (rd & 31))
 }
 
+// Logical shift right/left by an immediate (64-bit UBFM forms).
+fn a64_lsr_imm(a: *mut Asm, rd: Int, rn: Int, imm: Int) {
+    a64_emit(a, 0xD3400000 | ( (imm & 63) << 16) | (63 << 10) | ( (rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_lsl_imm(a: *mut Asm, rd: Int, rn: Int, imm: Int) {
+    a64_emit(a, 0xD3400000 | ( ( (64 - (imm & 63)) & 63) << 16) | ( (63 - (imm & 63)) << 10) | ( (rn & 31) << 5) | (rd & 31))
+}
+
+// Count leading zeroes (64-bit): CLZ Xd, Xn.
+fn a64_clz(a: *mut Asm, rd: Int, rn: Int) {
+    a64_emit(a, 0xDAC01000 | ( (rn & 31) << 5) | (rd & 31))
+}
+
 // csel rd, rn, rm, cond: rd = cond ? rn : rm.
 fn a64_csel(a: *mut Asm, rd: Int, rn: Int, rm: Int, cond: Int) {
     a64_emit(a, 0x9A800000 | ( (rm & 31) << 16) | ( (cond & 15) << 12) | ( (rn & 31) << 5) | (rd & 31))

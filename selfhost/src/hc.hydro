@@ -13,7 +13,8 @@
 //
 // Supported H subset (M2 early vertical slice + String/for/generic Array,
 // pattern matching, Option/Result, user struct/enum, const/import, raw
-// pointers/unsafe, Float and builtin Array/String/numeric method extensions):
+// pointers/unsafe, Float, builtin Array/String/numeric method extensions,
+// process/file/environment I/O and filled_array):
 //   * top-level `fn` declarations with Int/Float/Bool/String/Unit/Array<T>/
 //     Option<T>/Result<T, E>/declared struct/declared enum/raw pointer
 //     parameters and return types (results in x0; arguments in x0..x7, at most
@@ -127,7 +128,11 @@
 //   * built-in `Option<T>` (`Option::Some(x)` / `Option::None`) and
 //     `Result<T, E>` (`Result::Ok(x)` / `Result::Err(e)`) for any supported
 //     value payload type: Int, Float, Bool, String, Array<T>, raw pointers,
-//     declared structs/enums and nested Option/Result (types, patterns and deep cloning recurse). Values are 16-byte
+//     declared structs/enums, nested Option/Result and Unit (Unit is allowed
+//     as an Option/Result payload, e.g. `Result<Unit, String>` from
+//     `write_file`; Unit remains rejected elsewhere such as array elements,
+//     struct fields and pointer pointees). Types, patterns and deep cloning
+//     recurse. Values are 16-byte
 //     heap boxes { tag, payload } with H value semantics: aggregate payloads are cloned on
 //     construction and on every copy (let/var initialization, whole-variable
 //     assignment, argument passing in the callee prologue, match/if-let
@@ -140,6 +145,13 @@
 //     `unwrap`, `unwrap_err` (Result only), `unwrap_or(default)`; failed
 //     unwraps panic with the reference messages "unwrap() called on None",
 //     "unwrap() called on Err" and "unwrap_err() called on Ok" (exit 101).
+//   * `filled_array(value, count) -> Array<T>`: evaluates `value` once and
+//     `count` once (value first), infers T from an expected `Array<T>` (e.g.
+//     an annotation) or from the value expression, panics with "filled_array
+//     count must be non-negative" when count < 0, returns an empty array for
+//     count == 0, and stores a deep copy of `value` in every element for
+//     aggregate T (arrays/structs/enums/Option/Result); scalar/String/pointer
+//     elements are copied by value. Unit is not a supported array element.
 //   * raw pointer types `*mut T` / `*const T` for every supported pointee type
 //     T (Int, Float, Bool, String, arrays, structs, enums, Option/Result and
 //     other pointers). Pointers are 8-byte shallow-copied values storable in locals,
@@ -221,13 +233,16 @@
 //     `break`, `continue`, `return`; `for c in string` is not supported here
 //   * direct calls to named functions, including recursion and mutual
 //     recursion; `exit(n)` and `main() -> Int` / `main()` exit codes
-//   * builtins `str(Int|Float|Bool|String)`, `len(String|Array<T>)`,
+//   * builtins `str(Int|Float|Bool|String|Unit)`, `len(String|Array<T>)`,
 //     `int(Int|Float|Bool|String)`, `float(Int|Float|String)`,
 //     `abs(Int|Float)`, `min(Int|Float, same)`, `max(Int|Float, same)`,
 //     `sqrt(Float)`, `floor(Float)`, `ceil(Float)`, `round(Float)`,
 //     `pow(Float, Float)` (integer and 0.5 exponent algorithm, plus Float
 //     methods), `panic(String)`, `addr_of(place)`, `addr_of_mut(place)`,
-//     `raw_alloc(size)`, `raw_free(ptr, size)`, plus the methods
+//     `raw_alloc(size)`, `raw_free(ptr, size)`, `args()`, `env(name)`,
+//     `read_file(path)`, `write_file(path, content)`, `exec(command, args)`
+//     and `filled_array(value, count)` (details in the I/O bullet below), plus
+//     the methods
 //     `s.len()` / `a.len()`, `a.push(v)` / `a.pop()`,
 //     `a.slice(start, end)`, `a.contains(v)`, `a.join(sep)` (Array<String>),
 //     String `slice(start, end)`, `contains(sub)`, `starts_with(prefix)`,
@@ -268,15 +283,45 @@
 //     (no panic), and `pop` on an empty array returns `Option::None` (no panic).
 //     Pointer methods: is_null/add/sub/offset/byte_add/byte_sub/read/write
 //     (+ read_volatile/write_volatile aliases) and Bool.to_int().
-//   * `print` / `println` / `eprint` / `eprintln` with Int, Float, Bool or
-//     String argument values, or with a string literal format containing `{}`
-//     placeholders (`{{` / `}}` escapes) and Int/Float/Bool/String arguments
-//     (including dynamic String values). Float arguments use the same
-//     reference-exact formatter as `str(Float)`. The runtime prints through
-//     Linux write(2) syscalls.
+//   * runtime I/O builtins (Linux aarch64 syscalls only, no libc):
+//     `args() -> Array<String>` copies argv[0..argc) (argv[0] is the program
+//     path); `env(name) -> Option<String>` scans the inherited environment for
+//     an exact `name=` prefix (missing => None; present empty value =>
+//     Some(""); matching is byte-exact and case-sensitive); `read_file(path) ->
+//     Result<String, String>` reads the whole file binary-safely (NUL/non-UTF-8
+//     bytes preserved); open failure => Err "cannot open file: <path>"; read
+//     failure => Err "failed to read file: <path>"; a directory read returns
+//     Ok("") like the reference; `write_file(path, content) ->
+//     Result<Unit, String>` opens with O_WRONLY|O_CREAT|O_TRUNC and mode 0666
+//     (subject to umask), writes all content bytes, closes, and returns
+//     Ok(Unit); open failure => Err "cannot open file for writing: <path>";
+//     write/close failure => Err "failed to write file: <path>";
+//     `exec(command, args: Array<String>) -> Result<String, String>` runs a
+//     child with pipe2/clone/execve/wait4, captures its stdout (returned as
+//     Ok(stdout) on exit 0; empty output is Ok("")), inherits stderr and the
+//     environment, sets argv[0] to command, and searches PATH when command has
+//     no '/' (absent PATH => "/bin:/usr/bin"; empty PATH component => ".");
+//     nonzero exit => Err "command failed with exit code N"; signal death =>
+//     Err "command failed with signal N" (signal 127 => "command failed");
+//     when every candidate fails to exec the child exits 127, which surfaces
+//     as Err "command failed with exit code 127" (same as the reference);
+//     pipe2/clone setup failure returns Err "pipe failed"/"fork failed" (the
+//     reference includes strerror text here; this slice reports the short
+//     text). There is no ENOEXEC /bin/sh fallback, so scripts without a shebang
+//     are not executed. These builtins are implemented by the appended H
+//     runtime helper source using internal syscall/Int-address primitives and
+//     the initial stack pointer saved in x21 by _start; the runtime helpers
+//     preserve x21 and the GC allocator state in x19/x20/x22..x28.
+//   * `print` / `println` / `eprint` / `eprintln` with Int, Float, Bool,
+//     String or Unit argument values, or with a string literal format
+//     containing `{}` placeholders (`{{` / `}}` escapes) and
+//     Int/Float/Bool/String/Unit arguments (including dynamic String values).
+//     Float arguments use the same reference-exact formatter as `str(Float)`;
+//     Unit prints as `()`. The runtime prints through Linux write(2) syscalls.
 //   * division/modulo by zero, out-of-range shift counts, out-of-bounds array
 //     indexing, out-of-bounds String indexing, negative String.repeat counts,
-//     failed unwraps, Float non-finite/out-of-range to_int conversions,
+//     negative filled_array counts, failed unwraps, Float non-finite/
+//     out-of-range to_int conversions,
 //     invalid int()/float() strings and non-exhaustive matches jump to runtime
 //     panic stubs
 //     that print the reference runtime's message on stderr and exit 101 (the
@@ -288,9 +333,11 @@
 //   generics/functions, generic structs/enums, closures/lambdas, maps/sets,
 //   non-pointer/Int casts (e.g. Bool/String<->Int or Float<->Int casts; use
 //   int()/to_int()/to_float()), non-range/array `for` loops (e.g.
-//   `for c in "abc"` over String), `assert`/`format` and other builtins beyond
-//   the list above, enum struct variant syntax `Rec { f: T }` (the shared
-//   parser and reference reject it), array patterns, printing whole
+//   `for c in "abc"` over String), `assert`/`format`/`read_line` and other
+//   builtins beyond the list above, Unit outside Option/Result payloads (and
+//   the shared parser does not parse a `()` Unit literal expression), enum
+//   struct variant syntax `Rec { f: T }` (the shared parser and reference
+//   reject it), array patterns, printing whole
 //   arrays/aggregates, ordering (`<` etc.) on arrays/structs/enums/Option/
 //   Result (structural `==`/`!=` is supported), recursive value types,
 //   `expect`/`map`/`and_then`/`map_err` and other Option/Result methods, Array
@@ -340,32 +387,61 @@
 //   done by the small type checker integrated in this file (sema.hydro is not
 //   called; there are no exposed semantic tables yet).
 //
-// Memory model: strings, arrays (including generic/nested arrays and slices),
-// Option/Result boxes, struct blocks, enum boxes/payload blocks and String
-// helper results created at run time (`+`, `str(...)`, array literals, `push`
-// growth buffers, `pop`/slice/split/replace allocations, String helper results,
-// array/box/struct/enum clones for value copies, constructor boxes) are
-// bump-allocated from one 64 MiB anonymous mmap made in _start; the heap
-// top/limit live in x19/x20. There is no GC and no free for the value heap:
-// heap blocks, replaced array buffers and replacement boxes are never reclaimed
-// (fine for bounded programs like the examples/fixtures in this slice, not for
-// long-running allocation loops; array and aggregate payload copying is eager,
-// so passing arrays (including nested/aggregate element arrays),
-// Option<Array<...>>, structs or enums to recursive functions allocates O(size)
-// per call; deep-cloning an array of aggregates recursively allocates O(total
-// nested size). String replace is implemented as split+join (multiple
-// intermediate allocations), and pop clones composite elements before boxing
-// them into Option<T>). `raw_alloc` is separate: it maps a fresh anonymous
-// page-rounded region directly with mmap (independent of the 64 MiB value
-// heap, so large AST arenas work), zero-initialized by the kernel and
-// page-aligned (thus >=16-byte aligned); size<=0 or mmap failure yields null.
-// `raw_free` munmaps the page-rounded region (reclaiming raw blocks; null/<=0
-// is a no-op). Raw pointer loads/stores bypass any hc value bookkeeping:
-// `*mut Bool` is a raw byte view (ldrb/strb), while all other pointees are
-// 8-byte slots; `*p = aggregate` deep-clones non-fresh rhs values before
-// storing the 8-byte value pointer (existing pointers into the old heap block
-// are not redirected, a layout caveat of heap-boxed aggregates).
-// Exhausting the value heap panics with "panic: out of memory" and exit 101.
+// Memory model: runtime strings, arrays (including generic/nested arrays and
+// slices), Option/Result boxes, struct blocks, enum boxes/payload blocks and
+// String helper results created at run time (`+`, `str(...)`, array literals,
+// `push` growth buffers, `pop`/slice/split/replace allocations, String helper
+// results, array/box/struct/enum clones for value copies, constructor boxes)
+// live in one fixed 256 MiB anonymous mmap managed by a conservative,
+// non-moving mark-sweep GC in hc_rt.hydro. Every allocation is a block
+// [chunk, chunk+total) with a 16-byte header (total at [chunk], reserved word
+// at [chunk+8]); user payloads start at chunk+16, so H String data pointers are
+// chunk+24 with the length at [chunk+16] = [ptr-8]. Blocks never move, so
+// raw pointers, addr_of results and interior pointers remain valid while the
+// object is live. The allocator has a bump high-water (x19), a block-start
+// bitmap and a mark bitmap indexed by 8-byte heap granules; interior pointers
+// are resolved to the nearest allocated block start, and every marked block's
+// payload is scanned word-by-word (conservative). Roots are the machine stack
+// from the collector's SP up to the initial SP saved in x21 (including the
+// collector's saved x0..x18/x29/x30 frame and the allocator slow-path frame
+// that preserves caller x3..x16) plus the saved register frame itself.
+// Generated code keeps locals in stack slots and temporaries in x0..x16;
+// x17/x18 are reserved allocator scratch, x19 = bump high-water,
+// x20 = heap end, x21 = initial SP, x22 = heap base, x23/x24 = start/mark
+// bitmaps, x25..x27 = mark stack base/top/end, x28 = GC state/free-list heads.
+// Allocation uses size classes (total <=4096: exact 16-byte classes; >4096:
+// 4 KiB buckets up to 16 MiB; >16 MiB: first-fit chain). Each sweep clears and
+// rebuilds all free lists, coalesces adjacent free blocks, and allocation
+// splits a larger free block (keeping a >=32-byte remainder) or takes it
+// whole; reused payloads are zeroed. A collection runs when alloc_bytes >=
+// threshold (initially 8 MiB; after each sweep max(8 MiB, 2*live_bytes)) or
+// when no free block/bump space remains. Exhausting the managed heap while the
+// live set still needs space branches to "panic: out of memory" and exit 101.
+// The GC is conservative: stale stack slots or word patterns inside payloads
+// can cause false retention (no exact liveness guarantee), but it never frees
+// reachable blocks, and raw pointers/addr_of usage is stable because blocks
+// are not moved. Array and aggregate payload copying remains eager, so passing
+// arrays (including nested/aggregate element arrays), Option<Array<...>>,
+// structs or enums to recursive functions allocates O(size) per call;
+// deep-cloning an array of aggregates recursively allocates O(total nested
+// size). String replace is implemented as split+join (multiple intermediate
+// allocations), and pop clones composite elements before boxing them into
+// Option<T>. I/O helpers allocate their result Strings/arrays and C-string/
+// argv copies from the managed heap; read_file keeps its streaming buffer in
+// raw_alloc memory and frees it before returning the final String.
+// `raw_alloc` is separate: it maps a fresh anonymous page-rounded region
+// directly with mmap (independent of the 256 MiB managed heap, so large AST
+// arenas work), zero-initialized by the kernel and page-aligned (thus
+// >=16-byte aligned); size<=0 or mmap failure yields null. `raw_free` munmaps
+// the page-rounded region (reclaiming raw blocks; null/<=0 is a no-op). Raw
+// mappings are never scanned, moved, or reclaimed by the GC; H values stored
+// only inside raw memory are therefore not GC roots (hc's AST arena is raw but
+// stores only integer indices/values, never H pointers). Raw pointer loads/
+// stores bypass any hc value bookkeeping: `*mut Bool` is a raw byte view
+// (ldrb/strb), while all other pointees are 8-byte slots; `*p = aggregate`
+// deep-clones non-fresh rhs values before storing the 8-byte value pointer
+// (existing pointers into the old heap block are not redirected, a layout
+// caveat of heap-boxed aggregates).
 // Literal strings live in the read-only data pool and allocate nothing. An
 // array value is a pointer to a heap header { len, cap, data } (24 bytes)
 // whose element slots are 8-byte words; an Option/Result value is a pointer
@@ -373,17 +449,20 @@
 // Ok=0/Err=1). `.len()`/`len`, `is_some`/`is_none`/`is_ok`/`is_err` and tag
 // checks do not allocate. Float values occupy ordinary 8-byte slots as raw
 // IEEE-754 binary64 bits; `str(Float)`/print formatting allocates temporary
-// strings and (in the formatter helper) integer arrays from the value heap,
+// strings and (in the formatter helper) integer arrays from the managed heap,
 // and parse_float's exact big-integer rounding correction allocates helper
-// arrays/String slices there as well (no GC; bounded test programs only).
+// arrays/String slices there as well; the GC reclaims these intermediates.
 // The embedded runtime helper source is compiled into every target program as
 // ordinary H functions (in addition to user functions), so helper code shares
 // the same heap and allocation behavior.
 //
 // Calling convention (private to hc-generated code):
 //   * arguments 0..7 in x0..x7, result in x0 (Bools are 0/1)
-//   * x19 = heap bump pointer, x20 = heap end (callee-saved, set by _start;
-//     only the runtime allocator modifies x19)
+//   * x19 = heap bump high-water, x20 = heap end, x21 = initial SP, x22..x28 =
+//     GC allocator state (callee-saved, initialized by _start; only the
+//     allocator/GC update x19 and the GC state); x17/x18 are reserved
+//     allocator scratch, and runtime helpers preserve x3..x16 and x20..x28
+//     across hc_rt_alloc (the allocator may clobber x0..x2, x17, x18, x19)
 //   * stack grows down; x29 is the frame pointer, x30 the link register;
 //     the frame is allocated with `sub sp, sp, x16` and holds 8-byte locals
 //     at [x29 - 8*(slot+1)]
@@ -429,9 +508,8 @@ const HC_TY_ENUM = 11
 const HC_TY_POINTER = 12
 
 const HC_MAX_PARAMS = 8
-// Size of the anonymous mmap'd String heap created by _start (64 MiB of
-// virtual address space; pages are only committed when touched).
-const HC_HEAP_SIZE = 0x4000000
+// The value heap/GC constants (HC_GC_HEAP_SIZE = 256 MiB, metadata, mark stack,
+// bitmap offsets and size classes) live in hc_rt.hydro and are imported here.
 
 struct LocalVar {
     name: String,
@@ -588,6 +666,7 @@ struct Compiler {
     rt_str_index: Int,
     rt_str_to_lower: Int,
     rt_str_repeat: Int,
+    rt_str_from_buf: Int,
     rt_i64_to_str: Int,
     rt_bool_to_str: Int,
     rt_panic_dyn: Int,
@@ -603,6 +682,7 @@ struct Compiler {
     panic_unwrap_err_on_ok: Int,
     panic_str_oob: Int,
     panic_repeat_neg: Int,
+    panic_filled_negative: Int,
     panic_float_nonfinite: Int,
     panic_float_range: Int,
     panic_pow_invalid: Int,
@@ -1100,8 +1180,8 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if !hc_ty_supported_payload(c, payload) {
-            hc_fail(c, line, col, "unsupported Option payload type " + hc_ty_name(c, payload) + ": payloads must be Int, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs or declared enums in this slice")
+        if payload != HC_TY_UNIT && !hc_ty_supported_payload(c, payload) {
+            hc_fail(c, line, col, "unsupported Option payload type " + hc_ty_name(c, payload) + ": payloads must be Int, Float, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs/enums or Unit (Unit is allowed as an Option/Result payload) in this slice")
             return HC_TY_ERR
         }
         return hc_ty_option(c, payload)
@@ -1125,12 +1205,12 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if !hc_ty_supported_payload(c, ok) {
-            hc_fail(c, line, col, "unsupported Result Ok type " + hc_ty_name(c, ok) + ": payloads must be Int, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs or declared enums in this slice")
+        if ok != HC_TY_UNIT && !hc_ty_supported_payload(c, ok) {
+            hc_fail(c, line, col, "unsupported Result Ok type " + hc_ty_name(c, ok) + ": payloads must be Int, Float, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs/enums or Unit (Unit is allowed as an Option/Result payload) in this slice")
             return HC_TY_ERR
         }
-        if !hc_ty_supported_payload(c, err) {
-            hc_fail(c, line, col, "unsupported Result Err type " + hc_ty_name(c, err) + ": payloads must be Int, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs or declared enums in this slice")
+        if err != HC_TY_UNIT && !hc_ty_supported_payload(c, err) {
+            hc_fail(c, line, col, "unsupported Result Err type " + hc_ty_name(c, err) + ": payloads must be Int, Float, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs/enums or Unit (Unit is allowed as an Option/Result payload) in this slice")
             return HC_TY_ERR
         }
         return hc_ty_result(c, ok, err)
@@ -3225,6 +3305,14 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
                 }
                 return HC_TY_BOOL
             }
+            if lt == HC_TY_UNIT && rt == HC_TY_UNIT {
+                if op == "==" {
+                    a64_mov_imm(a, 0, 1)
+                } else {
+                    a64_mov_imm(a, 0, 0)
+                }
+                return HC_TY_BOOL
+            }
             if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt)) {
                 let las = (*c).nslots
                 (*c).nslots = las + 1
@@ -3293,6 +3381,9 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
                 if nm == "Option::Some" || nm == "Option::None" || nm == "Result::Ok" || nm == "Result::Err" {
                     return hc_emit_constructor(c, nm, ast_get( (*c).arena, node, EX_ARGS), node, expected_ty)
                 }
+                if nm == "filled_array" && hc_ty_is_array(c, expected_ty) {
+                    return hc_emit_filled_array(c, node, expected_ty)
+                }
             }
         }
         if expected_ty != HC_TY_ERR {
@@ -3336,8 +3427,9 @@ unsafe fn hc_array_store_const(c: *mut Compiler, arr_slot: Int, idx: Int, val_re
 // constructors, allowing typed empty arrays at any nesting depth. Elements are
 // evaluated left to right; all must have the same supported value type, and
 // non-fresh aggregate elements (nested arrays, structs, enums, Option/Result)
-// are deep-cloned into the array. The array is heap-allocated (bump allocator,
-// never freed).
+// are deep-cloned into the array. The array is heap-allocated from the managed
+// value heap; its block address is stable (the mark-sweep GC may reclaim it
+// only once unreachable).
 unsafe fn hc_emit_array_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -3735,8 +3827,8 @@ unsafe fn hc_emit_constructor(c: *mut Compiler, name: String, args: Int, node: I
             return HC_TY_ERR
         }
         if payload_ty == HC_TY_ERR {
-            if !hc_ty_supported_payload(c, aty) {
-                hc_fail_node(c, anode, "Option::Some payload must be Int, Bool, String, Array<T>, Option<T> or Result<T, E> in this slice, found " + hc_ty_name(c, aty))
+            if aty != HC_TY_UNIT && !hc_ty_supported_payload(c, aty) {
+                hc_fail_node(c, anode, "Option::Some payload must be Int, Float, Bool, String, Array<T>, Option<T>, Result<T, E> or Unit in this slice, found " + hc_ty_name(c, aty))
                 return HC_TY_ERR
             }
             payload_ty = aty
@@ -5248,6 +5340,457 @@ unsafe fn hc_emit_addr_of(c: *mut Compiler, node: Int, place: Int, want_mut: Boo
     return hc_ty_pointer(c, pty, want_mut)
 }
 
+// ---------------------------------------------------------------------------
+// Internal builtins used by the embedded runtime helper H source (syscalls,
+// raw address load/store, value-heap allocation, initial stack pointer and
+// Unit-result boxes). These are intentionally low-level and undocumented to
+// user programs; they let the H runtime helpers implement args/env/file I/O
+// and exec with syscalls only and plain Int addresses, without libc.
+// ---------------------------------------------------------------------------
+unsafe fn hc_emit_internal_builtin_call(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    if name == "__hc_initial_sp" {
+        if argc != 0 {
+            hc_fail_node(c, node, "__hc_initial_sp() takes no arguments")
+            return HC_TY_ERR
+        }
+        a64_mov_reg(a, 0, 21)
+        return HC_TY_INT
+    }
+    if name == "__hc_syscall" {
+        if argc != 7 {
+            hc_fail_node(c, node, "__hc_syscall() expects 7 arguments")
+            return HC_TY_ERR
+        }
+        var cur = args
+        while cur != 0 {
+            let anode = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            let ty = hc_emit_expr_expected(c, anode, HC_TY_INT)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if ty != HC_TY_INT && ty != HC_TY_NEVER {
+                hc_fail_node(c, anode, "__hc_syscall() arguments must be Int, found " + hc_ty_name(c, ty))
+                return HC_TY_ERR
+            }
+            a64_str_pre_sp(a, 0)
+        }
+        var reg = 6
+        while reg >= 0 {
+            a64_ldr_post_sp(a, reg)
+            reg -= 1
+        }
+        a64_mov_reg(a, 8, 0)
+        a64_mov_reg(a, 0, 1)
+        a64_mov_reg(a, 1, 2)
+        a64_mov_reg(a, 2, 3)
+        a64_mov_reg(a, 3, 4)
+        a64_mov_reg(a, 4, 5)
+        a64_mov_reg(a, 5, 6)
+        a64_svc(a, 0)
+        return HC_TY_INT
+    }
+    if name == "__hc_alloc" {
+        if argc != 1 {
+            hc_fail_node(c, node, "__hc_alloc() expects 1 argument")
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr_expected(c, anode, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty != HC_TY_INT {
+            hc_fail_node(c, anode, "__hc_alloc() expects an Int byte size, found " + hc_ty_name(c, ty))
+            return HC_TY_ERR
+        }
+        a64_bl(a, (*c).rt_alloc)
+        return HC_TY_INT
+    }
+    if name == "__hc_load_u8" || name == "__hc_load_u64" {
+        if argc != 1 {
+            hc_fail_node(c, node, name + "() expects 1 argument")
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr_expected(c, anode, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty != HC_TY_INT {
+            hc_fail_node(c, anode, name + "() expects an Int address, found " + hc_ty_name(c, ty))
+            return HC_TY_ERR
+        }
+        if name == "__hc_load_u8" {
+            a64_ldrb_off(a, 0, 0, 0)
+        } else {
+            a64_ldr_off(a, 0, 0, 0)
+        }
+        return HC_TY_INT
+    }
+    if name == "__hc_store_u8" || name == "__hc_store_u64" {
+        if argc != 2 {
+            hc_fail_node(c, node, name + "() expects 2 arguments")
+            return HC_TY_ERR
+        }
+        let a0 = ast_get(arena, args, L_VALUE)
+        let a1 = ast_get(arena, ast_get(arena, args, L_NEXT), L_VALUE)
+        let t0 = hc_emit_expr_expected(c, a0, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t0 != HC_TY_INT {
+            hc_fail_node(c, a0, name + "() address must be Int, found " + hc_ty_name(c, t0))
+            return HC_TY_ERR
+        }
+        let aslot = (*c).nslots
+        (*c).nslots = aslot + 1
+        hc_store_slot(c, aslot, 0)
+        let t1 = hc_emit_expr_expected(c, a1, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t1 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t1 != HC_TY_INT {
+            hc_fail_node(c, a1, name + "() value must be Int, found " + hc_ty_name(c, t1))
+            return HC_TY_ERR
+        }
+        hc_load_slot(c, aslot, 1)
+        if name == "__hc_store_u8" {
+            a64_strb_off(a, 0, 1, 0)
+        } else {
+            a64_str_off(a, 0, 1, 0)
+        }
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    if name == "__hc_str_data" {
+        if argc != 1 {
+            hc_fail_node(c, node, "__hc_str_data() expects 1 argument")
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr_expected(c, anode, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty != HC_TY_STRING {
+            hc_fail_node(c, anode, "__hc_str_data() expects a String, found " + hc_ty_name(c, ty))
+            return HC_TY_ERR
+        }
+        return HC_TY_INT
+    }
+    if name == "__hc_str_from_buf" {
+        if argc != 2 {
+            hc_fail_node(c, node, "__hc_str_from_buf() expects 2 arguments")
+            return HC_TY_ERR
+        }
+        let a0 = ast_get(arena, args, L_VALUE)
+        let a1 = ast_get(arena, ast_get(arena, args, L_NEXT), L_VALUE)
+        let t0 = hc_emit_expr_expected(c, a0, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t0 != HC_TY_INT {
+            hc_fail_node(c, a0, "__hc_str_from_buf() address must be Int, found " + hc_ty_name(c, t0))
+            return HC_TY_ERR
+        }
+        let aslot = (*c).nslots
+        (*c).nslots = aslot + 1
+        hc_store_slot(c, aslot, 0)
+        let t1 = hc_emit_expr_expected(c, a1, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t1 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t1 != HC_TY_INT {
+            hc_fail_node(c, a1, "__hc_str_from_buf() length must be Int, found " + hc_ty_name(c, t1))
+            return HC_TY_ERR
+        }
+        a64_mov_reg(a, 1, 0)
+        hc_load_slot(c, aslot, 0)
+        a64_bl(a, (*c).rt_str_from_buf)
+        return HC_TY_STRING
+    }
+    if name == "__hc_ok_unit" {
+        if argc != 0 {
+            hc_fail_node(c, node, "__hc_ok_unit() takes no arguments")
+            return HC_TY_ERR
+        }
+        a64_mov_imm(a, 0, 16)
+        a64_bl(a, (*c).rt_alloc)
+        a64_mov_imm(a, 1, 0)
+        a64_str_off(a, 1, 0, 0)
+        a64_str_off(a, 1, 0, 8)
+        return hc_ty_result(c, HC_TY_UNIT, HC_TY_STRING)
+    }
+    hc_fail_node(c, node, "unknown internal builtin '" + name + "'")
+    return HC_TY_ERR
+}
+
+// Runtime I/O builtins implemented by the embedded H helper source (args/env/
+// read_file/write_file/exec); core codegen evaluates arguments and calls the
+// helper with the normal hc x0/x1 argument convention.
+unsafe fn hc_emit_io_builtin_call(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    if name == "args" {
+        if argc != 0 {
+            hc_fail_node(c, node, "args() expects exactly 0 arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        if !hc_emit_helper_call(c, "__hc_rt_sys_args") {
+            return HC_TY_ERR
+        }
+        return hc_ty_array(c, HC_TY_STRING)
+    }
+    if name == "env" {
+        if argc != 1 {
+            hc_fail_node(c, node, "env() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let a0 = ast_get(arena, args, L_VALUE)
+        let t0 = hc_emit_expr_expected(c, a0, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t0 != HC_TY_STRING {
+            hc_fail_node(c, a0, "env() expects a String name, found " + hc_ty_name(c, t0))
+            return HC_TY_ERR
+        }
+        if !hc_emit_helper_call(c, "__hc_rt_sys_env") {
+            return HC_TY_ERR
+        }
+        return hc_ty_option(c, HC_TY_STRING)
+    }
+    if name == "read_file" {
+        if argc != 1 {
+            hc_fail_node(c, node, "read_file() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let a0 = ast_get(arena, args, L_VALUE)
+        let t0 = hc_emit_expr_expected(c, a0, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t0 != HC_TY_STRING {
+            hc_fail_node(c, a0, "read_file() expects a String path, found " + hc_ty_name(c, t0))
+            return HC_TY_ERR
+        }
+        if !hc_emit_helper_call(c, "__hc_rt_sys_read_file") {
+            return HC_TY_ERR
+        }
+        return hc_ty_result(c, HC_TY_STRING, HC_TY_STRING)
+    }
+    if name == "write_file" {
+        if argc != 2 {
+            hc_fail_node(c, node, "write_file() expects exactly 2 arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let a0 = ast_get(arena, args, L_VALUE)
+        let a1 = ast_get(arena, ast_get(arena, args, L_NEXT), L_VALUE)
+        let t0 = hc_emit_expr_expected(c, a0, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t0 != HC_TY_STRING {
+            hc_fail_node(c, a0, "write_file() expects a String path, found " + hc_ty_name(c, t0))
+            return HC_TY_ERR
+        }
+        let pslot = (*c).nslots
+        (*c).nslots = pslot + 1
+        hc_store_slot(c, pslot, 0)
+        let t1 = hc_emit_expr_expected(c, a1, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t1 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t1 != HC_TY_STRING {
+            hc_fail_node(c, a1, "write_file() expects String content, found " + hc_ty_name(c, t1))
+            return HC_TY_ERR
+        }
+        a64_mov_reg(a, 1, 0)
+        hc_load_slot(c, pslot, 0)
+        if !hc_emit_helper_call(c, "__hc_rt_sys_write_file") {
+            return HC_TY_ERR
+        }
+        return hc_ty_result(c, HC_TY_UNIT, HC_TY_STRING)
+    }
+    if name == "exec" {
+        if argc != 2 {
+            hc_fail_node(c, node, "exec() expects exactly 2 arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let a0 = ast_get(arena, args, L_VALUE)
+        let a1 = ast_get(arena, ast_get(arena, args, L_NEXT), L_VALUE)
+        let t0 = hc_emit_expr_expected(c, a0, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t0 != HC_TY_STRING {
+            hc_fail_node(c, a0, "exec() expects a String command, found " + hc_ty_name(c, t0))
+            return HC_TY_ERR
+        }
+        let cslot = (*c).nslots
+        (*c).nslots = cslot + 1
+        hc_store_slot(c, cslot, 0)
+        let t1 = hc_emit_expr_expected(c, a1, hc_ty_array(c, HC_TY_STRING))
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t1 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_ty_is_array(c, t1) || hc_ty_elem(c, t1) != HC_TY_STRING {
+            hc_fail_node(c, a1, "exec() expects Array<String> arguments, found " + hc_ty_name(c, t1))
+            return HC_TY_ERR
+        }
+        a64_mov_reg(a, 1, 0)
+        hc_load_slot(c, cslot, 0)
+        if !hc_emit_helper_call(c, "__hc_rt_sys_exec") {
+            return HC_TY_ERR
+        }
+        return hc_ty_result(c, HC_TY_STRING, HC_TY_STRING)
+    }
+    hc_fail_node(c, node, "unknown I/O builtin '" + name + "'")
+    return HC_TY_ERR
+}
+
+// filled_array(value, count) -> Array<T>. The element type comes from the
+// expected Array<T> annotation (hc_emit_expr_expected intercepts annotated
+// uses) or is inferred from the value expression's type. Each element is a
+// deep copy for aggregate element types (reference value semantics); negative
+// counts panic with "filled_array count must be non-negative".
+unsafe fn hc_emit_filled_array(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let args = ast_get(arena, node, EX_ARGS)
+    let argc = ast_list_len(arena, args)
+    if argc != 2 {
+        hc_fail_node(c, node, "filled_array() expects exactly 2 arguments, found " + str(argc))
+        return HC_TY_ERR
+    }
+    let vnode = ast_get(arena, args, L_VALUE)
+    let cnode = ast_get(arena, ast_get(arena, args, L_NEXT), L_VALUE)
+    var elem = HC_TY_ERR
+    var vt = HC_TY_ERR
+    if hc_ty_is_array(c, expected_ty) {
+        elem = hc_ty_elem(c, expected_ty)
+        vt = hc_emit_expr_expected(c, vnode, elem)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if vt == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_ty_can_assign(c, vt, elem) {
+            hc_fail_node(c, vnode, "filled_array() value type mismatch: expected " + hc_ty_name(c, elem) + ", found " + hc_ty_name(c, vt))
+            return HC_TY_ERR
+        }
+    } else {
+        vt = hc_emit_expr(c, vnode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if vt == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        elem = vt
+    }
+    if !hc_ty_supported_payload(c, elem) {
+        hc_fail_node(c, vnode, "filled_array() element type must be a supported array element type, found " + hc_ty_name(c, elem))
+        return HC_TY_ERR
+    }
+    let vslot = (*c).nslots
+    (*c).nslots = vslot + 1
+    hc_store_slot(c, vslot, 0)
+    let ct = hc_emit_expr_expected(c, cnode, HC_TY_INT)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if ct == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if ct != HC_TY_INT {
+        hc_fail_node(c, cnode, "filled_array() count must be Int, found " + hc_ty_name(c, ct))
+        return HC_TY_ERR
+    }
+    let cslot = (*c).nslots
+    (*c).nslots = cslot + 1
+    hc_store_slot(c, cslot, 0)
+    hc_load_slot(c, cslot, 0)
+    a64_cmp_imm(a, 0, 0)
+    a64_bcond(a, 11, (*c).panic_filled_negative) // b.lt
+    hc_load_slot(c, cslot, 0)
+    a64_mov_reg(a, 1, 0)
+    a64_bl(a, (*c).rt_arr_new)
+    let aslot = (*c).nslots
+    (*c).nslots = aslot + 1
+    hc_store_slot(c, aslot, 0)
+    let islot = (*c).nslots
+    (*c).nslots = islot + 1
+    a64_mov_imm(a, 0, 0)
+    hc_store_slot(c, islot, 0)
+    let loop_top = a64_here(a)
+    hc_load_slot(c, islot, 0)
+    hc_load_slot(c, cslot, 1)
+    a64_cmp(a, 0, 1)
+    let done_ph = a64_bcond_ph(a, 10) // b.ge
+    hc_load_slot(c, vslot, 0)
+    if hc_ty_is_composite(c, elem) {
+        hc_emit_clone_value(c, elem)
+    }
+    a64_mov_reg(a, 2, 0)
+    hc_load_slot(c, islot, 1)
+    hc_load_slot(c, aslot, 0)
+    a64_bl(a, (*c).rt_arr_set)
+    hc_load_slot(c, islot, 0)
+    a64_add_imm(a, 0, 0, 1)
+    hc_store_slot(c, islot, 0)
+    a64_b(a, loop_top)
+    let done_pos = a64_here(a)
+    a64_patch_bcond(a, done_ph, done_pos, 10)
+    hc_load_slot(c, aslot, 0)
+    return hc_ty_array(c, elem)
+}
+
 // Emit a direct call to a compiler-internal runtime helper function (appended
 // from HC_RUNTIME_SRC). Arguments are already in x0..; the result is in x0.
 // The helper's function offset is resolved with all other user calls after
@@ -5371,8 +5914,8 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
             if (*c).failed {
                 return HC_TY_ERR
             }
-            if ty != HC_TY_INT && ty != HC_TY_FLOAT && ty != HC_TY_BOOL && ty != HC_TY_STRING {
-                hc_fail_node(c, anode, "format argument " + str(ai + 1) + " has unsupported type " + hc_ty_name(c, ty) + " (expected Int, Float, Bool or String)")
+            if ty != HC_TY_INT && ty != HC_TY_FLOAT && ty != HC_TY_BOOL && ty != HC_TY_STRING && ty != HC_TY_UNIT {
+                hc_fail_node(c, anode, "format argument " + str(ai + 1) + " has unsupported type " + hc_ty_name(c, ty) + " (expected Int, Float, Bool, String or Unit)")
                 return HC_TY_ERR
             }
             hc_store_slot(c, temp_base + ai, 0)
@@ -5395,6 +5938,11 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
                 hc_load_slot(c, temp_base + ci, 0)
                 if arg_types[ci] == HC_TY_FLOAT {
                     hc_emit_helper_call(c, "__hc_rt_float_to_str")
+                    a64_mov_imm(a, 1, fd)
+                    a64_bl(a, (*c).rt_print_str)
+                } else if arg_types[ci] == HC_TY_UNIT {
+                    let uoff = a64_add_string(a, "()")
+                    a64_emit_addr(a, 0, uoff)
                     a64_mov_imm(a, 1, fd)
                     a64_bl(a, (*c).rt_print_str)
                 } else {
@@ -5437,8 +5985,13 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
         hc_emit_helper_call(c, "__hc_rt_float_to_str")
         a64_mov_imm(a, 1, fd)
         a64_bl(a, (*c).rt_print_str)
+    } else if ty == HC_TY_UNIT {
+        let uoff2 = a64_add_string(a, "()")
+        a64_emit_addr(a, 0, uoff2)
+        a64_mov_imm(a, 1, fd)
+        a64_bl(a, (*c).rt_print_str)
     } else {
-        hc_fail_node(c, first, name + "() supports an Int, Float, Bool or String value, or a string literal format (found " + hc_ty_name(c, ty) + ")")
+        hc_fail_node(c, first, name + "() supports an Int, Float, Bool, String or Unit value, or a string literal format (found " + hc_ty_name(c, ty) + ")")
         return HC_TY_ERR
     }
     if newline {
@@ -5519,7 +6072,12 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         if ty == HC_TY_STRING {
             return HC_TY_STRING
         }
-        hc_fail_node(c, anode, "str() supports Int, Float, Bool or String in this slice, found " + hc_ty_name(c, ty))
+        if ty == HC_TY_UNIT {
+            let uoff3 = a64_add_string(a, "()")
+            a64_emit_addr(a, 0, uoff3)
+            return HC_TY_STRING
+        }
+        hc_fail_node(c, anode, "str() supports Int, Float, Bool, String or Unit in this slice, found " + hc_ty_name(c, ty))
         return HC_TY_ERR
     }
     if name == "len" {
@@ -5873,6 +6431,15 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         hc_emit_float_pow(c, bs)
         return HC_TY_FLOAT
     }
+    if name == "args" || name == "env" || name == "read_file" || name == "write_file" || name == "exec" {
+        return hc_emit_io_builtin_call(c, node, name, args)
+    }
+    if name == "filled_array" {
+        return hc_emit_filled_array(c, node, HC_TY_ERR)
+    }
+    if name == "__hc_initial_sp" || name == "__hc_syscall" || name == "__hc_alloc" || name == "__hc_load_u8" || name == "__hc_load_u64" || name == "__hc_store_u8" || name == "__hc_store_u64" || name == "__hc_str_data" || name == "__hc_str_from_buf" || name == "__hc_ok_unit" {
+        return hc_emit_internal_builtin_call(c, node, name, args)
+    }
     let fidx = hc_find_func(c, name)
     if fidx < 0 {
         hc_fail_node(c, callee, "call to unknown function '" + name + "'")
@@ -6213,6 +6780,10 @@ unsafe fn hc_emit_eq_slots(c: *mut Compiler, ty: Int, aslot: Int, bslot: Int) {
         hc_load_slot(c, aslot, 0)
         hc_load_slot(c, bslot, 1)
         a64_bl(a, (*c).rt_str_eq)
+        return
+    }
+    if ty == HC_TY_UNIT {
+        a64_mov_imm(a, 0, 1)
         return
     }
     if ty == HC_TY_FLOAT {
@@ -8310,29 +8881,109 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     }
     (*c).main_fn = mi
     let a = addr_of_mut( (*c).asm)
-    // _start (code offset 0): mmap the String heap, set up the bump allocator
-    // state in x19/x20, call main, then exit_group(return value). The kernel
-    // truncates the exit status to its low 8 bits, like the reference.
-    // mmap(0, HC_HEAP_SIZE, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    // _start (code offset 0): capture the initial SP in x21 (argc/argv/envp
+    // root area top), mmap the 256 MiB managed value heap, the 16 MiB GC
+    // metadata/bitmap area and the 64 MiB mark stack, initialize the allocator
+    // and GC state registers, then call main and exit_group. Any mmap failure
+    // leaves x28 = 0 so the first hc_rt_alloc jumps to the OOM panic stub.
+    a64_add_imm(a, 21, 31, 0) // x21 = sp (initial argc/argv/envp block)
+    // 1) Managed value heap: mmap(0, HC_GC_HEAP_SIZE, RW, PRIVATE|ANON, -1, 0)
     a64_mov_imm(a, 0, 0)
-    a64_mov_imm(a, 1, HC_HEAP_SIZE)
+    a64_mov_imm(a, 1, HC_GC_HEAP_SIZE)
     a64_mov_imm(a, 2, 3)
     a64_mov_imm(a, 3, 0x22)
     a64_mov_imm(a, 4,-1)
     a64_mov_imm(a, 5, 0)
-    a64_mov_imm(a, 8, 222) // mmap
+    a64_mov_imm(a, 8, 222)
     a64_svc(a, 0)
     a64_cmp_imm(a, 0, 0)
-    let bge_heap = a64_bcond_ph(a, 10) // b.ge (mmap succeeded) -> Lheap_ok
-    // mmap failed: a zero-sized heap makes every allocation hit the OOM stub.
+    let b_heap_ok = a64_bcond_ph(a, 10) // b.ge -> heap mapped
+    a64_mov_imm(a, 22, 0)
     a64_mov_imm(a, 19, 0)
     a64_mov_imm(a, 20, 0)
-    let b_heap_done = a64_b_ph(a)
-    a64_patch_bcond(a, bge_heap, a64_here(a), 10)
-    a64_mov_reg(a, 19, 0)
-    a64_mov_imm(a, 20, HC_HEAP_SIZE)
-    a64_add_reg(a, 20, 19, 20)
-    a64_patch_b(a, b_heap_done, a64_here(a))
+    a64_mov_imm(a, 28, 0)
+    a64_mov_imm(a, 23, 0)
+    a64_mov_imm(a, 24, 0)
+    a64_mov_imm(a, 25, 0)
+    a64_mov_imm(a, 26, 0)
+    a64_mov_imm(a, 27, 0)
+    let b_heap_fail = a64_b_ph(a)
+    let heap_ok = a64_here(a)
+    a64_patch_bcond(a, b_heap_ok, heap_ok, 10)
+    a64_mov_reg(a, 22, 0) // x22 = heap base
+    // 2) GC metadata: state + free-list heads + start/mark bitmaps.
+    a64_mov_imm(a, 0, 0)
+    a64_mov_imm(a, 1, HC_GC_META_SIZE)
+    a64_mov_imm(a, 2, 3)
+    a64_mov_imm(a, 3, 0x22)
+    a64_mov_imm(a, 4,-1)
+    a64_mov_imm(a, 5, 0)
+    a64_mov_imm(a, 8, 222)
+    a64_svc(a, 0)
+    a64_cmp_imm(a, 0, 0)
+    let b_meta_ok = a64_bcond_ph(a, 10)
+    a64_mov_imm(a, 28, 0)
+    a64_mov_imm(a, 22, 0)
+    a64_mov_imm(a, 19, 0)
+    a64_mov_imm(a, 20, 0)
+    a64_mov_imm(a, 23, 0)
+    a64_mov_imm(a, 24, 0)
+    a64_mov_imm(a, 25, 0)
+    a64_mov_imm(a, 26, 0)
+    a64_mov_imm(a, 27, 0)
+    let b_meta_fail = a64_b_ph(a)
+    let meta_ok = a64_here(a)
+    a64_patch_bcond(a, b_meta_ok, meta_ok, 10)
+    a64_mov_reg(a, 28, 0) // x28 = metadata base
+    // 3) Mark stack: heap/4 bytes (one 8-byte entry per possible 32-byte block).
+    a64_mov_imm(a, 0, 0)
+    a64_mov_imm(a, 1, HC_GC_MARKSTACK_SIZE)
+    a64_mov_imm(a, 2, 3)
+    a64_mov_imm(a, 3, 0x22)
+    a64_mov_imm(a, 4,-1)
+    a64_mov_imm(a, 5, 0)
+    a64_mov_imm(a, 8, 222)
+    a64_svc(a, 0)
+    a64_cmp_imm(a, 0, 0)
+    let b_mark_ok = a64_bcond_ph(a, 10)
+    a64_mov_imm(a, 28, 0)
+    a64_mov_imm(a, 22, 0)
+    a64_mov_imm(a, 19, 0)
+    a64_mov_imm(a, 20, 0)
+    a64_mov_imm(a, 23, 0)
+    a64_mov_imm(a, 24, 0)
+    a64_mov_imm(a, 25, 0)
+    a64_mov_imm(a, 26, 0)
+    a64_mov_imm(a, 27, 0)
+    let b_mark_fail = a64_b_ph(a)
+    let mark_ok = a64_here(a)
+    a64_patch_bcond(a, b_mark_ok, mark_ok, 10)
+    a64_mov_reg(a, 25, 0) // x25 = mark stack base
+    // Success: x19 = bump top = heap base; x20 = heap end; bitmaps and mark
+    // stack bounds; threshold = 8 MiB. alloc_bytes/live_bytes/flags are zero
+    // from the zero-filled metadata mmap.
+    a64_mov_imm(a, 19, 0)
+    a64_mov_imm(a, 20, 0)
+    a64_mov_imm(a, 23, 0)
+    a64_mov_imm(a, 24, 0)
+    a64_mov_imm(a, 26, 0)
+    a64_mov_imm(a, 27, 0)
+    a64_mov_reg(a, 19, 22)
+    a64_mov_imm(a, 20, HC_GC_HEAP_SIZE)
+    a64_add_reg(a, 20, 22, 20)
+    a64_mov_imm(a, 23, HC_GC_BLOCKBITS_OFF)
+    a64_add_reg(a, 23, 28, 23)
+    a64_mov_imm(a, 24, HC_GC_MARKBITS_OFF)
+    a64_add_reg(a, 24, 28, 24)
+    a64_mov_reg(a, 26, 25)
+    a64_mov_imm(a, 27, HC_GC_MARKSTACK_SIZE)
+    a64_add_reg(a, 27, 25, 27)
+    a64_mov_imm(a, 0, HC_GC_INIT_THRESHOLD)
+    a64_str_off(a, 0, 28, HC_GC_OFF_THRESH)
+    let init_done = a64_here(a)
+    a64_patch_b(a, b_heap_fail, init_done)
+    a64_patch_b(a, b_meta_fail, init_done)
+    a64_patch_b(a, b_mark_fail, init_done)
     let blpos = a64_bl_ph(a)
     a64_mov_imm(a, 8, 94)
     a64_svc(a, 0)
@@ -8349,10 +9000,14 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).panic_unwrap_err_on_ok = hc_rt_panic(a, "unwrap_err() called on Ok")
     (*c).panic_str_oob = hc_rt_panic(a, "string index out of bounds")
     (*c).panic_repeat_neg = hc_rt_panic(a, "repeat count must be non-negative")
+    (*c).panic_filled_negative = hc_rt_panic(a, "filled_array count must be non-negative")
     (*c).panic_float_nonfinite = hc_rt_panic(a, "cannot convert non-finite Float to Int")
     (*c).panic_float_range = hc_rt_panic(a, "Float value is out of Int range")
     (*c).panic_pow_invalid = hc_rt_panic(a, "pow: only integer and 0.5 exponents are supported by the native backend")
-    (*c).rt_alloc = hc_rt_alloc(a, (*c).panic_oom)
+    let gc_mark = hc_rt_gc_mark_word(a)
+    let gc_collect = hc_rt_gc_collect(a, gc_mark)
+    let gc_take = hc_rt_gc_take_free(a)
+    (*c).rt_alloc = hc_rt_alloc(a, (*c).panic_oom, gc_collect, gc_take)
     (*c).rt_raw_alloc = hc_rt_raw_alloc(a)
     (*c).rt_raw_free = hc_rt_raw_free(a)
     (*c).rt_fmod = hc_rt_fmod(a)
@@ -8376,6 +9031,7 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).rt_str_repeat = hc_rt_str_repeat(a, (*c).rt_alloc, (*c).panic_repeat_neg)
     (*c).rt_i64_to_str = hc_rt_i64_to_str(a, (*c).rt_alloc)
     (*c).rt_bool_to_str = hc_rt_bool_to_str(a)
+    (*c).rt_str_from_buf = hc_rt_str_from_buf(a, (*c).rt_alloc)
     (*c).rt_panic_dyn = hc_rt_panic_dyn(a)
     (*c).rt_nl_off = a64_add_data(a, "\n")
     // Compile every user function.
@@ -8885,6 +9541,7 @@ fn main() -> Int {
         rt_str_index: 0,
         rt_str_to_lower: 0,
         rt_str_repeat: 0,
+        rt_str_from_buf: 0,
         rt_i64_to_str: 0,
         rt_bool_to_str: 0,
         rt_panic_dyn: 0,
@@ -8900,6 +9557,7 @@ fn main() -> Int {
         panic_unwrap_err_on_ok: 0,
         panic_str_oob: 0,
         panic_repeat_neg: 0,
+        panic_filled_negative: 0,
         panic_float_nonfinite: 0,
         panic_float_range: 0,
         panic_pow_invalid: 0,

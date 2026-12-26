@@ -1,0 +1,31 @@
+// Process arguments and environment: args() from argv (including argv[0]),
+// env() exact NAME= lookup, missing/empty/prefix cases.
+fn main() {
+    let a = args()
+    println("len={} a0ok={} a1={} a2={}", a.len(), a[0].len() > 0, a[1], a[2])
+    match env("HC_TEST_ENV") {
+        Option::Some(v) => println("env={}", v),
+        Option::None => println("env=None"),
+    }
+    match env("HC_EMPTY_VAR") {
+        Option::Some(v) => println("empty_len={}", v.len()),
+        Option::None => println("empty_none"),
+    }
+    match env("HC_PREFIX") {
+        Option::Some(v) => println("prefix={}", v),
+        Option::None => println("prefix_none"),
+    }
+    match env("HC_PREFIX_X") {
+        Option::Some(v) => println("prefixx={}", v),
+        Option::None => println("prefixx_none"),
+    }
+    match env("HC_PREFIX_") {
+        Option::Some(v) => println("prefixu={}", v),
+        Option::None => println("prefixu_none"),
+    }
+    println("missing_none={}", env("HC_NO_SUCH_ENV_XYZ").is_none())
+    match env("PATH") {
+        Option::Some(v) => println("path_nonempty={}", v.len() > 0),
+        Option::None => println("path_none"),
+    }
+}

@@ -1,0 +1,17 @@
+int 4 9 7 7 7
+bool 3 true true
+float 2 1.5 1.5
+str 3 y x
+struct 2 9 1
+nested 2 7 1
+zero 0
+opt true 3
+enum 4
+untyped int 3 7
+untyped bool 2 true
+untyped float 2 2.5
+untyped str 2 hi
+untyped struct 2 3
+untyped enum 5
+ptrs 2 9
+zero2 0

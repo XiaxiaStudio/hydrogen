@@ -1,0 +1,56 @@
+// Process execution: PATH lookup, absolute paths, argv(0=command), captured
+// stdout, nonzero/signal/missing exit errors, inherited stderr/environment.
+fn main() {
+    match exec("echo", ["hello", "hydrogen"]) {
+        Result::Ok(out) => println("echo len={} out={}", out.len(), out.slice(0, out.len() - 1)),
+        Result::Err(e) => println("echo err={}", e),
+    }
+    match exec("/bin/echo", ["abs", "path"]) {
+        Result::Ok(out) => println("abs={}", out.slice(0, out.len() - 1)),
+        Result::Err(e) => println("abs err={}", e),
+    }
+    match exec("echo", ["one", "two", "three"]) {
+        Result::Ok(out) => {
+            let line = out.slice(0, out.len() - 1)
+            let parts = line.split(" ")
+            println("parts={} first={} last={}", parts.len(), parts[0], parts[2])
+        }
+        Result::Err(e) => println("parts err={}", e),
+    }
+    match exec("sh", ["-c", "exit 7"]) {
+        Result::Ok(_) => println("exit7 ok unexpected"),
+        Result::Err(e) => println("exit7={}", e),
+    }
+    match exec("sh", ["-c", "exit 0"]) {
+        Result::Ok(out) => println("exit0 outlen={}", out.len()),
+        Result::Err(e) => println("exit0 err={}", e),
+    }
+    match exec("/bin/false", []) {
+        Result::Ok(_) => println("false ok unexpected"),
+        Result::Err(e) => println("false={}", e),
+    }
+    match exec("definitely_no_such_command_xyz_123", []) {
+        Result::Ok(_) => println("missing ok unexpected"),
+        Result::Err(e) => println("missing={}", e),
+    }
+    match exec("/tmp/no_such_executable_xyz", []) {
+        Result::Ok(_) => println("missingabs ok unexpected"),
+        Result::Err(e) => println("missingabs={}", e),
+    }
+    match exec("sh", ["-c", "echo inherited:$HC_EXEC_ENV"]) {
+        Result::Ok(out) => println("inherited={}", out.slice(0, out.len() - 1)),
+        Result::Err(e) => println("inherited err={}", e),
+    }
+    match exec("sh", ["-c", "echo out; echo errline >&2; exit 3"]) {
+        Result::Ok(out) => println("mixed ok out={}", out),
+        Result::Err(e) => println("mixed={}", e),
+    }
+    match exec("sh", ["-c", "echo signal-here; kill -TERM $$"]) {
+        Result::Ok(out) => println("signal ok unexpected out={}", out),
+        Result::Err(e) => println("signal={}", e),
+    }
+    match exec("sh", ["-c", "printf no-newline"]) {
+        Result::Ok(out) => println("printf len={} eq={}", out.len(), out == "no-newline"),
+        Result::Err(e) => println("printf err={}", e),
+    }
+}

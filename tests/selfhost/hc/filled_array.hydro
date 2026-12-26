@@ -1,0 +1,53 @@
+// filled_array(value, count): generic element inference/expected annotations,
+// all supported element forms, deep copies per element, zero count.
+struct P { x: Int }
+enum E { A(Int), B }
+
+fn main() {
+    var a: Array<Int> = filled_array(7, 4)
+    a[0] = 9
+    println("int {} {} {} {} {}", a.len(), a[0], a[1], a[2], a[3])
+    let b: Array<Bool> = filled_array(true, 3)
+    println("bool {} {} {}", b.len(), b[0], b[2])
+    let c: Array<Float> = filled_array(1.5, 2)
+    println("float {} {} {}", c.len(), c[0], c[1])
+    var d: Array<String> = filled_array("x", 3)
+    d[0] = "y"
+    println("str {} {} {}", d.len(), d[0], d[1])
+    var p: Array<P> = filled_array(P { x: 1 }, 2)
+    p[0].x = 9
+    println("struct {} {} {}", p.len(), p[0].x, p[1].x)
+    var m: Array<Array<Int>> = filled_array( [1, 2], 2)
+    m[0][0] = 7
+    println("nested {} {} {}", m.len(), m[0][0], m[1][0])
+    let e: Array<Int> = filled_array(5, 0)
+    println("zero {}", e.len())
+    let o: Array<Option<Int>> = filled_array(Option::Some(3), 2)
+    println("opt {} {}", o[0].is_some(), o[1].unwrap())
+    let en: Array<E> = filled_array(E::A(4), 2)
+    match en[1] {
+        E::A(v) => println("enum {}", v),
+        E::B => println("enum B"),
+    }
+    let ui = filled_array(7, 3)
+    println("untyped int {} {}", ui.len(), ui[1])
+    let ub = filled_array(true, 2)
+    println("untyped bool {} {}", ub.len(), ub[1])
+    let uf = filled_array(2.5, 2)
+    println("untyped float {} {}", uf.len(), uf[0])
+    let us = filled_array("hi", 2)
+    println("untyped str {} {}", us.len(), us[1])
+    let up = filled_array(P { x: 3 }, 2)
+    println("untyped struct {} {}", up.len(), up[1].x)
+    let ue = filled_array(E::A(5), 2)
+    match ue[0] {
+        E::A(v) => println("untyped enum {}", v),
+        E::B => println("untyped enum B"),
+    }
+    let ptrs: Array<*const Int> = filled_array(addr_of(a[0]), 2)
+    unsafe {
+        println("ptrs {} {}", ptrs.len(), *ptrs[1])
+    }
+    let z: Array<Int> = filled_array(9, 0)
+    println("zero2 {}", z.len())
+}

@@ -1,0 +1,68 @@
+// File I/O: text/binary/NUL content roundtrips, missing file/directory error
+// text, Result<Unit,String> write_file with ? propagation, match and Unit value.
+fn save_twice(path: String, data: String) -> Result<Unit, String> {
+    write_file(path, data)?;
+    return write_file(path, data)
+}
+
+fn main() {
+    let text = "hello hydrogen\n"
+    match write_file(".hc_io_text.txt", text) {
+        Result::Ok(_) => println("write ok"),
+        Result::Err(e) => println("write err={}", e),
+    }
+    match read_file(".hc_io_text.txt") {
+        Result::Ok(s) => println("text len={} eq={}", s.len(), s == text),
+        Result::Err(e) => println("text err={}", e),
+    }
+
+    let bin = "A\x00B\xffC\n"
+    match write_file(".hc_io_bin.dat", bin) {
+        Result::Ok(_) => println("bin write ok"),
+        Result::Err(e) => println("bin write err={}", e),
+    }
+    match read_file(".hc_io_bin.dat") {
+        Result::Ok(s) => println("bin len={} eq={} b0={} b2={} b3len={} b5len={}", s.len(), s == bin, s[0] == "A", s[2] == "B", s[3].len(), s[5].len()),
+        Result::Err(e) => println("bin read err={}", e),
+    }
+
+    match read_file(".hc_io_missing_xyz.txt") {
+        Result::Ok(s) => println("missing ok len={}", s.len()),
+        Result::Err(e) => println("missing err={}", e),
+    }
+    match read_file(".") {
+        Result::Ok(s) => println("dirread len={}", s.len()),
+        Result::Err(e) => println("dirread err={}", e),
+    }
+    match write_file("/no_such_io_dir_xyz/f.txt", "x") {
+        Result::Ok(_) => println("badwrite ok unexpected"),
+        Result::Err(e) => println("badwrite err={}", e),
+    }
+    match write_file("/tmp", "x") {
+        Result::Ok(_) => println("dirwrite ok unexpected"),
+        Result::Err(e) => println("dirwrite err={}", e),
+    }
+    match write_file(".hc_io_empty.txt", "") {
+        Result::Ok(_) => println("empty write ok"),
+        Result::Err(e) => println("empty write err={}", e),
+    }
+    match read_file(".hc_io_empty.txt") {
+        Result::Ok(s) => println("empty len={} eq={}", s.len(), s == ""),
+        Result::Err(e) => println("empty err={}", e),
+    }
+
+    match save_twice(".hc_io_twice.txt", "twice") {
+        Result::Ok(_) => println("twice ok"),
+        Result::Err(e) => println("twice err={}", e),
+    }
+    match read_file(".hc_io_twice.txt") {
+        Result::Ok(s) => println("twice data={}", s),
+        Result::Err(e) => println("twice read err={}", e),
+    }
+    let w = write_file(".hc_io_unit.txt", "u")
+    match w {
+        Result::Ok(v) => println("unit={} str={}", v, str(v)),
+        Result::Err(e) => println("unit err={}", e),
+    }
+    println("ok={} err={}", w.is_ok(), w.is_err())
+}

@@ -2,6 +2,20 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 2.0 M2 重大里程碑：值堆 GC 与完整自编译（2026-12-27，纳入 1.4.3）
+
+### Added — hc 自举链 stage1 == stage2 == stage3
+
+- `selfhost/src/hc_rt.hydro`（1033 → 1787 行）：256 MiB 托管值堆 + 16 MiB 位图/元数据 + 64 MiB 标记栈；16 字节块头（用户指针 chunk+16，String 数据 chunk+24、length 仍在 `[ptr-8]`）；保守标记-清扫（栈 `[SP, initial SP)` + 寄存器现场；块起始/标记位图；内部指针定位；不移动）；大小类空闲链表（<=4KiB 精确 16B 类、4KiB 桶到 16MiB、>16MiB 首适配）+ 相邻空闲合并 + 大块切分/复用清零；阈值 8MiB→`max(8MiB, 2*live)`；真实 live 溢出才 OOM panic 101；`raw_alloc` 区域独立 mmap 不扫描/不移动/不回收。
+- `selfhost/src/a64.hydro`（587 → 601 行）：新增 `lsr_imm`/`lsl_imm`/`clz` 编码。
+- `selfhost/src/hc.hydro`（8939 → 9597 行）：`_start` 初始化 GC 堆/位图/标记栈/寄存器约定；发射 GC 辅助、allocator；内存模型/调用约定文档；内部 syscall/raw 地址/字符串转换/结果盒等内建；`args`/`env`/`read_file`/`write_file`（Result<Unit,String>）/`exec`/`filled_array` 内建；Unit 作为 Option/Result payload、Unit 格式化/相等；`filled_array` 负数 panic；`.args`/`.env` 夹具 sidecar。
+- `selfhost/src/hc_runtime_src.hydro`（12 行/34.3KB）：嵌入 syscall-only H 运行时源（精确 Float 格式化/解析、args/env/read_file/write_file/exec 包装）。
+- 新增 3 个 GC 夹具：gc_stress_alloc（>256MiB 短命分配+小存活集）、gc_roots（嵌套聚合/内部指针跨栈帧）、gc_raw_alloc（raw_alloc 跨 GC 存活）；总计 95 根夹具 + 9 helper + 2 examples。
+- 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`run_hc_checks.py` **514 passed / 0 failed**（was 474）；`fmt --check selfhost/src tests/selfhost/hc` 125 文件；M1 全语料 **975/975**（lexer 21/21、parser 4/4、AST 4/4、check 330+975）；`tests/run_tests.py` 618/618；GC-only live-set OOM 探针干净退出 101。
+- **自编译链（独立复现）**：`/tmp/hc_h` → `hc_v1`（2.80s）→ `hc_v2`（27.50s）→ `hc_v3`（27.39s）；三者 **1,852,743 字节、mode 755、sha256 `9f98899f0762f489c47f6093e01a84c7bf5dfeaedcd28d836e5147adccfa8336`，逐字节一致**；`hc_v3` 编译 examples/hello.hydro 和 GC 夹具输出与参考/金标一致；`hc_v1` 编译 parse_dump.hydro 后其产物解析 hello.hydro 输出 OK。阶段2/3 最大 RSS≈297MiB；插桩见 138 次 GC、最大 live≈50.4MB。
+- 限制/注意：保守扫描可能误保留；256MiB 固定堆无压缩/扩容，碎片可能提前耗尽；单线程/8字节栈槽/hc ABI 假设；`raw_alloc` 区域不作为根且其中仅存 H 值不保活；`read_line`/`assert`/`format()`/`sin/cos/tan/log/exp`/任意分数 `pow`/顶层 Float 常量/PI/Float 字面量模式/十六进制 parse_float >13 位/聚合排序整体打印/impl/泛型/trait/闭包/Map/Set/type alias/>8 参数/完整 sema 诊断等未实现；指针布局/无 repr、import 循环拒绝等既有差异；`hc` 仍是自举子集编译器，M2 全量门禁/1.5.0 待做。
+- 发布：纳入 1.4.3（待 tag 发布）。
+
 ## 2.0 M2 扩展：Float、数值转换与聚合相等（2026-12-27，尚未单独发版）
 
 ### Added — Float 与参考一致格式化/解析

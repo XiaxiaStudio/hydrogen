@@ -1,0 +1,8 @@
+len=3 a0ok=true a1=foo a2=bar baz
+env=yes
+empty_len=0
+prefix=value
+prefixx=xvalue
+prefixu_none
+missing_none=true
+path_nonempty=true

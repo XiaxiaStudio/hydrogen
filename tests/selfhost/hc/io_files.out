@@ -1,0 +1,14 @@
+write ok
+text len=15 eq=true
+bin write ok
+bin len=6 eq=true b0=true b2=true b3len=1 b5len=1
+missing err=cannot open file: .hc_io_missing_xyz.txt
+dirread len=0
+badwrite err=cannot open file for writing: /no_such_io_dir_xyz/f.txt
+dirwrite err=cannot open file for writing: /tmp
+empty write ok
+empty len=0 eq=true
+twice ok
+twice data=twice
+unit=() str=()
+ok=true err=false

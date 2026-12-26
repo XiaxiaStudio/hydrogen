@@ -1,0 +1,5 @@
+// filled_array negative count panic parity.
+fn main() {
+    let a: Array<Int> = filled_array(1,-1)
+    println("{}", a.len())
+}

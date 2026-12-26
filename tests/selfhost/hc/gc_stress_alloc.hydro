@@ -1,0 +1,32 @@
+// GC stress: churn far more than the 256 MiB managed heap in short-lived
+// arrays/strings/structs while retaining a small live set across collections.
+struct Box { tag: Int, data: Array<Int>, label: String }
+
+fn main() {
+    var kept: Array<Box> = []
+    var k = 0
+    var acc = 0
+    while k < 300 {
+        var a: Array<Int> = filled_array(k % 97, 120000)
+        if k % 75 == 0 {
+            kept.push(Box { tag: k, data: [k, k + 1, k + 2], label: "keep" + str(k) })
+        }
+        if k % 50 == 0 {
+            var s = "tmp"
+            var j = 0
+            while j < 64 {
+                s += "x"
+                j += 1
+            }
+            acc += s.len()
+        }
+        acc += a[0] + a.len()
+        k += 1
+    }
+    println("kept={} acc={}", kept.len(), acc)
+    var i = 0
+    while i < kept.len() {
+        println("{} {} {} {}", kept[i].tag, kept[i].data[2], kept[i].label, kept[i].label.len())
+        i += 1
+    }
+}
