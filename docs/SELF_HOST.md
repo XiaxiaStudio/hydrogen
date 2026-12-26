@@ -1,6 +1,6 @@
 # 自举架构与实施计划（2.0）
 
-> 状态：**M0 + 2.0 MVP-0 自举最小闭环（2026-12-26）**。已落地 H 编写的低层子集编译器 `selfhost/hsc.hydro`，在 aarch64-linux 完成 stage0→stage1→stage2→stage3 自举闭环（stage2==stage3）；但它只覆盖低层 H 子集，**不是**完整 H 编译器，也未达到 M2 gate。依据 [2.0_PLAN.md](2.0_PLAN.md)：自举是 2.0 的硬门槛（M2 不通过不宣布 2.0），C++20 编译器在过渡期保留为 bootstrap 与差分 oracle；**语言保持 1.x 兼容**。
+> 状态：**M0 + 2.0 MVP-0 自举最小闭环 + M1 前端 H 实现进行中（2026-12-26）**。已落地 H 编写的低层子集编译器 `selfhost/hsc.hydro`（aarch64-linux stage0→stage1→stage2→stage3 自举，stage2==stage3），以及完整 H 前端的第一阶段——**H 词法分析器**（`selfhost/src/lexer.hydro`，与 C++ 参考在 853 个 `.hydro` 语料 + 20 个边界样例上 token 流逐字节一致）。这仍不是完整 H 编译器，也未达到 M2 gate。依据 [2.0_PLAN.md](2.0_PLAN.md)：自举是 2.0 的硬门槛（M2 不通过不宣布 2.0），C++20 编译器在过渡期保留为 bootstrap 与差分 oracle；**语言保持 1.x 兼容**。
 >
 > 相关：[SPEC_2.0_DELTA.md](SPEC_2.0_DELTA.md)、[SPEC.md](SPEC.md)、[ROADMAP.md](ROADMAP.md)、[AGENTS.md](../AGENTS.md)。
 
@@ -35,9 +35,15 @@
 selfhost/
   hsc.hydro                2.0 MVP-0：H 编写的低层子集自举编译器（自包含源码）
   sys.h                    hsc 的 stage0 FFI 原型头（read/write/mmap）
+  src/
+    token.hydro            H 词法 token/位置/结果模型（镜像 src/lexer.hpp）
+    lexer.hydro            H 词法分析器（完整 token/转义/注释/数字校验）
+    lexer_dump.hydro       测试驱动：输出规范 token 流
 tests/selfhost/
   run_hsc_checks.py        MVP-0 端到端与自举闭环检查（stage0→stage1→stage2→stage3）
   hsc/*.hydro              低层子集夹具（exit42/arith_control/bool_bits/hello）
+  run_lexer_checks.py      M1 词法差分检查（H lexer vs C++ oracle；语料 853 文件 + 20 例）
+  token_dump.cpp           C++ 词法 oracle（开发/测试工具，链接 src/lexer.cpp）
   run_selfhost_diff.py     M0/M1 参考↔候选差分骨架
   run_m0_checks.py         M0 契约检查入口
 ```
@@ -52,7 +58,7 @@ tests/selfhost/
 |---|---|---|
 | **M0** | 计划/决策冻结；SPEC 增量草案；本架构；弃用清单；差分骨架与 M0 检查入口 | `tests/selfhost/run_m0_checks.py` 通过；文档审阅 |
 | **2.0 MVP-0 — 自举最小闭环（2026-12-26 已交付）** | H 编写低层子集编译器 `selfhost/hsc.hydro`：Int/Bool/裸指针 8 字节解引用/函数/递归/`let`/`var`/`if`/`else`/`while`/`return`/`unsafe`/`extern "C"` read·write·mmap 系统调用；输出 aarch64-linux 静态 ELF（单 PT_LOAD，入口 0x400000+offset，代码在 0x400078 起） | `run_hsc_checks.py` **39/39**：stage0 构建 stage1；stage1→stage2→stage3；stage2==stage3 字节一致（41536 字节）；4 个夹具与参考输出/退出码一致；**仅自举种子，不替代 M1/M2 gate** |
-| **M1 — H 前端对齐** | H 实现诊断/词法/语法/AST/类型/sema 与 CLI `check`（及可选的 `fmt`/`doc`）；`selfhost` 由 stage0 构建 | 对全部 `tests/compile_fail/*.hydro` 与 `tests/run/*.hydro` 的 `check --message-format=json` 与 C++ 参考逐字节一致（或差异全部有明确记录/已修复）；LSP/编辑器可用前端库 roadmap |
+| **M1 — H 前端对齐（进行中）** | H 实现诊断/词法/语法/AST/类型/sema 与 CLI `check`（及可选的 `fmt`/`doc`）；`selfhost/src/` 由 stage0 构建 | 对全部 `tests/compile_fail/*.hydro` 与 `tests/run/*.hydro` 的 `check --message-format=json` 与 C++ 参考逐字节一致（或差异全部有明确记录/已修复）；LSP/编辑器可用前端库 roadmap。**已完成词法**（853 语料 + 20 边界样例 token 差分 100%）；解析器/AST、类型/sema、check JSON 尚待完成 |
 | **M2 — 自举 gate** | 完成代码生成/运行时发射/宿主操作/`build`/`run`/`test`/`fmt`/`doc`/`explain`/`doctor`/`tour`/`mcp`/`lsp`；三目标（先 aarch64-linux，再 x86_64-linux、x86_64-windows） | bootstrap 链 stage0→stage1→stage2 成功；stage1/stage2 通过全量门禁与 Windows 真机测试；确定性/可复现记录 |
 | **M3** | 语言增量/async/FFI/调试信息/性能（见 2.0_PLAN、SPEC_2.0_DELTA）；H 版同步实现新特性 | 各特性金标 + 既有测试不回归 |
 | **M4** | 发布 2.0：清理弃用项、安装包、发布说明、tag/Release | 门禁全绿 + 发布检查清单 |
@@ -120,3 +126,19 @@ tests/selfhost/
 1. 在 MVP-0 的固定 arena/直接发码经验上拆分模块，先补字节缓冲/String/数组与诊断输出，向 M1 的完整 H 前端和 `check --message-format=json` 差分推进。
 2. 扩展后端至更多 H 运行时（String/Array/Map/struct/enum/闭包/GC/FFI）与 x86-64-linux / x86-64-windows；保持 stage2·stage3 自举固定点与参考差分。
 3. 上述完成并通过 M2 gate 前，不宣布 2.0 正式版；语言增量（SPEC_2.0_DELTA）仍在 M3 推进。
+
+## 10. M1 进展（2026-12-26）
+
+### 10.1 H 词法分析器（已完成并与 C++ 参考逐 token 对齐）
+
+- 新增 `selfhost/src/token.hydro`：完整 78 个 `TokKind`（顺序/名称与 `src/lexer.hpp` 一致）、`Token`、`LexError`、`LexResult`（`Option<LexError>`）。
+- 新增 `selfhost/src/lexer.hydro`：按 `src/lexer.cpp` 逐条移植的 `tokenize(source: String) -> LexResult`；覆盖完整关键字/运算符/标点、`line`/`col` 跟踪、`//` 与嵌套 `/* */` 注释、十进制/`0x`/`0b`/`0o` 整数与下划线、十进制浮点/指数与范围错误、字符串转义（`\n\t\r\0\\\"\'`、`\xHH`、`\u{...}` 及 UTF-8 编码）、整数范围（十进制有符号 64 位；二/八/十六进制无符号 64 位回绕）、首个词法错误定位与消息。
+- H 自身限制的处理：完整 token dump/text 以 H `String` 字节直出；`\xHH`/`\u` 通过 256 字节 `BYTE_CHARS` 查表构造任意字节；浮点解析使用 `String.parse_float() -> Option<Float>`（避免 `float()` 越界 panic，范围判定与 C++ `std::stod` 在本项目边界样例上一致）；整数用带溢出检查的手工累积（避免依赖有符号解析差异）。
+- 新增 `selfhost/src/lexer_dump.hydro`（读文件参数→规范 token 流输出）与 `tests/selfhost/token_dump.cpp`（C++ oracle，直接链接 `src/lexer.cpp`）；新增 `tests/selfhost/run_lexer_checks.py`。
+- 验证（2026-12-26，aarch64-linux，`build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_lexer_checks.py` → **21 passed / 0 failed**：`tests/`、`examples/`、`stdlib/`、`selfhost/` 共 **853/853** 个 `.hydro` 文件 token dump 逐字节一致；**20/20** 合成边界（全运算符、转义/Unicode/NUL、数值基数/下划线/64 位边界、浮点正常/越界/下溢、嵌套注释、未终止字符串/注释、非法转义、非法字符、空文件）一致；`hydrogen fmt --check selfhost/src` 通过。
+
+### 10.2 下一步（M1 继续）
+
+1. 解析器 + AST（`selfhost/src/ast.hydro`、`parser.hydro`）：以 C++ `parser.cpp`/`ast.hpp` 为参考；先建立与 C++ 解析等价的 AST dump oracle，逐步覆盖全部语法（声明/表达式/类型/模式/属性/导入/test 块）。
+2. 类型/名称解析/sema 与 `check --message-format=json` 逐字节差分（接入 `tests/selfhost/run_selfhost_diff.py`）。
+3. 前端达到 M1 后进入 M2 后端/运行时（先 aarch64-linux），最终以 H 编译器自编译并跑全量门禁替换 stage0。

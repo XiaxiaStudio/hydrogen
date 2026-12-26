@@ -1,0 +1,697 @@
+// Hydrogen 2.0 self-hosted compiler frontend: lexer.
+// Mirrors src/lexer.cpp for differential validation against the C++ reference.
+
+import "token.hydro"
+
+const BYTE_CHARS = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f\x40\x41\x42\x43\x44\x45\x46\x47\x48\x49\x4a\x4b\x4c\x4d\x4e\x4f\x50\x51\x52\x53\x54\x55\x56\x57\x58\x59\x5a\x5b\x5c\x5d\x5e\x5f\x60\x61\x62\x63\x64\x65\x66\x67\x68\x69\x6a\x6b\x6c\x6d\x6e\x6f\x70\x71\x72\x73\x74\x75\x76\x77\x78\x79\x7a\x7b\x7c\x7d\x7e\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff"
+const DIGITS = "0123456789"
+const ASCII_ALPHA = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+fn peek_at(source: String, pos: Int, off: Int) -> String {
+    let i = pos + off
+    if i >= 0 && i < source.len() {
+        return source[i]
+    }
+    return "\0"
+}
+
+fn is_space(c: String) -> Bool {
+    return "\t\n\x0b\x0c\r ".contains(c)
+}
+
+fn is_digit(c: String) -> Bool {
+    return DIGITS.contains(c)
+}
+
+fn is_alpha(c: String) -> Bool {
+    return ASCII_ALPHA.contains(c)
+}
+
+fn is_alnum(c: String) -> Bool {
+    return is_alpha(c) || is_digit(c)
+}
+
+fn digit_val(c: String) -> Int {
+    if DIGITS.contains(c) {
+        return int(c)
+    }
+    return -1
+}
+
+fn hex_val(c: String) -> Int {
+    let d = digit_val(c)
+    if d >= 0 {
+        return d
+    }
+    let l = c.to_lower()
+    if l == "a" {
+        return 10
+    }
+    if l == "b" {
+        return 11
+    }
+    if l == "c" {
+        return 12
+    }
+    if l == "d" {
+        return 13
+    }
+    if l == "e" {
+        return 14
+    }
+    if l == "f" {
+        return 15
+    }
+    return -1
+}
+
+fn is_xdigit(c: String) -> Bool {
+    return hex_val(c) >= 0
+}
+
+fn append_utf8(out: String, cp: Int) -> String {
+    var r = out
+    if cp <= 0x7F {
+        r += BYTE_CHARS[cp]
+    } else if cp <= 0x7FF {
+        r += BYTE_CHARS[0xC0 | (cp >> 6)]
+        r += BYTE_CHARS[0x80 | (cp & 0x3F)]
+    } else if cp <= 0xFFFF {
+        r += BYTE_CHARS[0xE0 | (cp >> 12)]
+        r += BYTE_CHARS[0x80 | ( (cp >> 6) & 0x3F)]
+        r += BYTE_CHARS[0x80 | (cp & 0x3F)]
+    } else {
+        r += BYTE_CHARS[0xF0 | (cp >> 18)]
+        r += BYTE_CHARS[0x80 | ( (cp >> 12) & 0x3F)]
+        r += BYTE_CHARS[0x80 | ( (cp >> 6) & 0x3F)]
+        r += BYTE_CHARS[0x80 | (cp & 0x3F)]
+    }
+    return r
+}
+
+fn keyword_kind(s: String) -> TokKind {
+    match s {
+        "fn" => TokKind::KwFn,
+        "let" => TokKind::KwLet,
+        "var" => TokKind::KwVar,
+        "if" => TokKind::KwIf,
+        "else" => TokKind::KwElse,
+        "while" => TokKind::KwWhile,
+        "for" => TokKind::KwFor,
+        "in" => TokKind::KwIn,
+        "loop" => TokKind::KwLoop,
+        "break" => TokKind::KwBreak,
+        "continue" => TokKind::KwContinue,
+        "return" => TokKind::KwReturn,
+        "match" => TokKind::KwMatch,
+        "struct" => TokKind::KwStruct,
+        "enum" => TokKind::KwEnum,
+        "impl" => TokKind::KwImpl,
+        "trait" => TokKind::KwTrait,
+        "import" => TokKind::KwImport,
+        "const" => TokKind::KwConst,
+        "type" => TokKind::KwType,
+        "true" => TokKind::KwTrue,
+        "false" => TokKind::KwFalse,
+        "test" => TokKind::KwTest,
+        "extern" => TokKind::KwExtern,
+        _ => TokKind::Ident,
+    }
+}
+
+fn lex_error(tokens: Array<Token>, line: Int, col: Int, message: String) -> LexResult {
+    return LexResult {
+        tokens: tokens,
+        error: Option::Some(LexError { message: message, line: line, col: col }),
+    }
+}
+
+fn parse_uint_clean(clean: String, base: Int) -> Option<Int> {
+    var lim_q = 0
+    var lim_r = 0
+    if base == 10 {
+        lim_q = 922337203685477580
+        lim_r = 7
+    } else if base == 16 {
+        lim_q = 1152921504606846975
+        lim_r = 15
+    } else if base == 8 {
+        lim_q = 2305843009213693951
+        lim_r = 7
+    } else {
+        lim_q = 9223372036854775807
+        lim_r = 1
+    }
+    var i = 0
+    if base != 10 {
+        i = 2
+    }
+    var v = 0
+    while i < clean.len() {
+        let d = hex_val(clean[i])
+        if d < 0 {
+            return Option::None
+        }
+        if v > lim_q {
+            return Option::None
+        }
+        if v == lim_q && d > lim_r {
+            return Option::None
+        }
+        v = v * base + d
+        i += 1
+    }
+    return Option::Some(v)
+}
+
+fn tokenize(source: String) -> LexResult {
+    let n = source.len()
+    var tokens: Array<Token> = []
+    var pos = 0
+    var line = 1
+    var col = 1
+    while true {
+        var skipping = true
+        while skipping {
+            while pos < n && is_space(source[pos]) {
+                if source[pos] == "\n" {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                pos += 1
+            }
+            if pos < n && source[pos] == "/" && peek_at(source, pos, 1) == "/" {
+                while pos < n && source[pos] != "\n" {
+                    pos += 1
+                    col += 1
+                }
+            } else if pos < n && source[pos] == "/" && peek_at(source, pos, 1) == "*" {
+                let start_line = line
+                let start_col = col
+                pos += 2
+                col += 2
+                var depth = 1
+                while pos < n && depth > 0 {
+                    if peek_at(source, pos, 0) == "/" && peek_at(source, pos, 1) == "*" {
+                        pos += 2
+                        col += 2
+                        depth += 1
+                    } else if peek_at(source, pos, 0) == "*" && peek_at(source, pos, 1) == "/" {
+                        pos += 2
+                        col += 2
+                        depth -= 1
+                    } else {
+                        if source[pos] == "\n" {
+                            line += 1
+                            col = 1
+                        } else {
+                            col += 1
+                        }
+                        pos += 1
+                    }
+                }
+                if depth > 0 {
+                    return lex_error(tokens, start_line, start_col, "unterminated block comment")
+                }
+            } else {
+                skipping = false
+            }
+        }
+        if pos >= n {
+            break
+        }
+        let tline = line
+        let tcol = col
+        let c = source[pos]
+        if is_alpha(c) || c == "_" {
+            var text = ""
+            while pos < n && (is_alnum(source[pos]) || source[pos] == "_") {
+                text += source[pos]
+                pos += 1
+                col += 1
+            }
+            tokens.push(Token {
+                    kind: keyword_kind(text),
+                    text: text,
+                    line: tline,
+                    col: tcol,
+                    int_value: 0,
+                    float_value: 0.0,
+                })
+        } else if is_digit(c) {
+            var raw = ""
+            var is_float = false
+            var base = 10
+            let nx = peek_at(source, pos, 1)
+            if c == "0" && (nx == "x" || nx == "X" || nx == "b" || nx == "B" || nx == "o" || nx == "O") {
+                if nx == "x" || nx == "X" {
+                    base = 16
+                } else if nx == "b" || nx == "B" {
+                    base = 2
+                } else {
+                    base = 8
+                }
+                raw += c
+                pos += 1
+                col += 1
+                raw += peek_at(source, pos, 0)
+                pos += 1
+                col += 1
+                var digits = 0
+                var scan = true
+                while scan && pos < n {
+                    let ch = source[pos]
+                    if ch == "_" {
+                        raw += ch
+                        pos += 1
+                        col += 1
+                    } else {
+                        var ok = false
+                        if base == 16 {
+                            ok = is_xdigit(ch)
+                        } else if base == 2 {
+                            ok = ch == "0" || ch == "1"
+                        } else {
+                            let dv = digit_val(ch)
+                            ok = dv >= 0 && dv <= 7
+                        }
+                        if ok {
+                            raw += ch
+                            pos += 1
+                            col += 1
+                            digits += 1
+                        } else {
+                            scan = false
+                        }
+                    }
+                }
+                if digits == 0 {
+                    return lex_error(tokens, tline, tcol, "invalid integer literal")
+                }
+            } else {
+                while pos < n && (is_digit(source[pos]) || source[pos] == "_") {
+                    raw += source[pos]
+                    pos += 1
+                    col += 1
+                }
+                if pos < n && source[pos] == "." && peek_at(source, pos, 1) != "." && is_digit(peek_at(source, pos, 1)) {
+                    is_float = true
+                    raw += "."
+                    pos += 1
+                    col += 1
+                    while pos < n && (is_digit(source[pos]) || source[pos] == "_") {
+                        raw += source[pos]
+                        pos += 1
+                        col += 1
+                    }
+                }
+                if pos < n && (source[pos] == "e" || source[pos] == "E") {
+                    is_float = true
+                    raw += source[pos]
+                    pos += 1
+                    col += 1
+                    if pos < n && (source[pos] == "+" || source[pos] == "-") {
+                        raw += source[pos]
+                        pos += 1
+                        col += 1
+                    }
+                    var edigits = 0
+                    while pos < n && (is_digit(source[pos]) || source[pos] == "_") {
+                        raw += source[pos]
+                        pos += 1
+                        col += 1
+                        edigits += 1
+                    }
+                    if edigits == 0 {
+                        return lex_error(tokens, tline, tcol, "invalid exponent in float literal")
+                    }
+                }
+            }
+            let clean = raw.replace("_", "")
+            if is_float {
+                let fp = clean.parse_float()
+                match fp {
+                    Option::Some(fv) => {
+                        tokens.push(Token {
+                                kind: TokKind::FloatLit,
+                                text: clean,
+                                line: tline,
+                                col: tcol,
+                                int_value: 0,
+                                float_value: fv,
+                            })
+                    }
+                    Option::None => {
+                        return lex_error(tokens, tline, tcol, "float literal out of range: " + raw)
+                    }
+                }
+            } else {
+                let parsed = parse_uint_clean(clean, base)
+                match parsed {
+                    Option::Some(v) => {
+                        tokens.push(Token {
+                                kind: TokKind::IntLit,
+                                text: clean,
+                                line: tline,
+                                col: tcol,
+                                int_value: v,
+                                float_value: 0.0,
+                            })
+                    }
+                    Option::None => {
+                        return lex_error(tokens, tline, tcol, "integer literal out of range: " + raw)
+                    }
+                }
+            }
+        } else if c == "\"" {
+            pos += 1
+            col += 1
+            var text = ""
+            var done = false
+            while !done {
+                if pos >= n {
+                    return lex_error(tokens, tline, tcol, "unterminated string literal")
+                }
+                let ch = source[pos]
+                if ch == "\"" {
+                    pos += 1
+                    col += 1
+                    done = true
+                } else if ch == "\n" {
+                    pos += 1
+                    line += 1
+                    col = 1
+                    return lex_error(tokens, tline, tcol, "unterminated string literal")
+                } else if ch != "\\" {
+                    text += ch
+                    pos += 1
+                    col += 1
+                } else {
+                    pos += 1
+                    col += 1
+                    if pos >= n {
+                        return lex_error(tokens, tline, tcol, "unterminated string escape")
+                    }
+                    let e = source[pos]
+                    pos += 1
+                    if e == "\n" {
+                        line += 1
+                        col = 1
+                    } else {
+                        col += 1
+                    }
+                    if e == "n" {
+                        text += "\n"
+                    } else if e == "t" {
+                        text += "\t"
+                    } else if e == "r" {
+                        text += "\r"
+                    } else if e == "0" {
+                        text += "\0"
+                    } else if e == "\\" {
+                        text += "\\"
+                    } else if e == "\"" {
+                        text += "\""
+                    } else if e == "'" {
+                        text += "'"
+                    } else if e == "x" {
+                        let h1 = hex_val(peek_at(source, pos, 0))
+                        let h2 = hex_val(peek_at(source, pos, 1))
+                        if h1 < 0 || h2 < 0 {
+                            return lex_error(tokens, line, col, "invalid \\x escape in string")
+                        }
+                        pos += 2
+                        col += 2
+                        text += BYTE_CHARS[ (h1 << 4) | h2]
+                    } else if e == "u" {
+                        if peek_at(source, pos, 0) != "{" {
+                            return lex_error(tokens, line, col, "expected '{' after \\u")
+                        }
+                        pos += 1
+                        col += 1
+                        var cp = 0
+                        var digits = 0
+                        while pos < n && source[pos] != "}" {
+                            let h = hex_val(source[pos])
+                            if h < 0 {
+                                return lex_error(tokens, line, col, "invalid \\u escape in string")
+                            }
+                            cp = cp * 16 + h
+                            digits += 1
+                            if digits > 6 {
+                                return lex_error(tokens, line, col, "\\u escape too long")
+                            }
+                            pos += 1
+                            col += 1
+                        }
+                        if pos >= n || source[pos] != "}" || digits == 0 {
+                            return lex_error(tokens, line, col, "invalid \\u escape in string")
+                        }
+                        pos += 1
+                        col += 1
+                        text = append_utf8(text, cp)
+                    } else {
+                        return lex_error(tokens, line, col, "unknown escape sequence \\" + e)
+                    }
+                }
+            }
+            tokens.push(Token {
+                    kind: TokKind::StringLit,
+                    text: text,
+                    line: tline,
+                    col: tcol,
+                    int_value: 0,
+                    float_value: 0.0,
+                })
+        } else {
+            var kind = TokKind::LParen
+            var text = ""
+            var n_adv = 1
+            let p1 = peek_at(source, pos, 1)
+            let p2 = peek_at(source, pos, 2)
+            if c == "(" {
+                kind = TokKind::LParen
+                text = "("
+            } else if c == ")" {
+                kind = TokKind::RParen
+                text = ")"
+            } else if c == "{" {
+                kind = TokKind::LBrace
+                text = "{"
+            } else if c == "}" {
+                kind = TokKind::RBrace
+                text = "}"
+            } else if c == "[" {
+                kind = TokKind::LBracket
+                text = "["
+            } else if c == "]" {
+                kind = TokKind::RBracket
+                text = "]"
+            } else if c == "," {
+                kind = TokKind::Comma
+                text = ","
+            } else if c == ";" {
+                kind = TokKind::Semicolon
+                text = ";"
+            } else if c == "?" {
+                kind = TokKind::Question
+                text = "?"
+            } else if c == "#" {
+                kind = TokKind::Hash
+                text = "#"
+            } else if c == "~" {
+                kind = TokKind::Tilde
+                text = "~"
+            } else if c == ":" {
+                if p1 == ":" {
+                    kind = TokKind::ColonColon
+                    text = "::"
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Colon
+                    text = ":"
+                }
+            } else if c == "." {
+                if p1 == "." && p2 == "=" {
+                    kind = TokKind::DotDotEq
+                    text = "..="
+                    n_adv = 3
+                } else if p1 == "." {
+                    kind = TokKind::DotDot
+                    text = ".."
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Dot
+                    text = "."
+                }
+            } else if c == "=" {
+                if p1 == "=" {
+                    kind = TokKind::EqEq
+                    text = "=="
+                    n_adv = 2
+                } else if p1 == ">" {
+                    kind = TokKind::FatArrow
+                    text = "=>"
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Eq
+                    text = "="
+                }
+            } else if c == "!" {
+                if p1 == "=" {
+                    kind = TokKind::BangEq
+                    text = "!="
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Bang
+                    text = "!"
+                }
+            } else if c == "<" {
+                if p1 == "<" && p2 == "=" {
+                    kind = TokKind::LtLtEq
+                    text = "<<="
+                    n_adv = 3
+                } else if p1 == "<" {
+                    kind = TokKind::LtLt
+                    text = "<<"
+                    n_adv = 2
+                } else if p1 == "=" {
+                    kind = TokKind::LtEq
+                    text = "<="
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Lt
+                    text = "<"
+                }
+            } else if c == ">" {
+                if p1 == ">" && p2 == "=" {
+                    kind = TokKind::GtGtEq
+                    text = ">>="
+                    n_adv = 3
+                } else if p1 == ">" {
+                    kind = TokKind::GtGt
+                    text = ">>"
+                    n_adv = 2
+                } else if p1 == "=" {
+                    kind = TokKind::GtEq
+                    text = ">="
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Gt
+                    text = ">"
+                }
+            } else if c == "+" {
+                if p1 == "=" {
+                    kind = TokKind::PlusEq
+                    text = "+="
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Plus
+                    text = "+"
+                }
+            } else if c == "-" {
+                if p1 == "=" {
+                    kind = TokKind::MinusEq
+                    text = "-="
+                    n_adv = 2
+                } else if p1 == ">" {
+                    kind = TokKind::Arrow
+                    text = "->"
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Minus
+                    text = "-"
+                }
+            } else if c == "*" {
+                if p1 == "=" {
+                    kind = TokKind::StarEq
+                    text = "*="
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Star
+                    text = "*"
+                }
+            } else if c == "/" {
+                if p1 == "=" {
+                    kind = TokKind::SlashEq
+                    text = "/="
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Slash
+                    text = "/"
+                }
+            } else if c == "%" {
+                if p1 == "=" {
+                    kind = TokKind::PercentEq
+                    text = "%="
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Percent
+                    text = "%"
+                }
+            } else if c == "&" {
+                if p1 == "&" {
+                    kind = TokKind::AmpAmp
+                    text = "&&"
+                    n_adv = 2
+                } else if p1 == "=" {
+                    kind = TokKind::AmpEq
+                    text = "&="
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Amp
+                    text = "&"
+                }
+            } else if c == "|" {
+                if p1 == "|" {
+                    kind = TokKind::PipePipe
+                    text = "||"
+                    n_adv = 2
+                } else if p1 == "=" {
+                    kind = TokKind::PipeEq
+                    text = "|="
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Pipe
+                    text = "|"
+                }
+            } else if c == "^" {
+                if p1 == "=" {
+                    kind = TokKind::CaretEq
+                    text = "^="
+                    n_adv = 2
+                } else {
+                    kind = TokKind::Caret
+                    text = "^"
+                }
+            } else {
+                return lex_error(tokens, tline, tcol, "unexpected character '" + c + "'")
+            }
+            var k = 0
+            while k < n_adv {
+                pos += 1
+                col += 1
+                k += 1
+            }
+            tokens.push(Token {
+                    kind: kind,
+                    text: text,
+                    line: tline,
+                    col: tcol,
+                    int_value: 0,
+                    float_value: 0.0,
+                })
+        }
+    }
+    tokens.push(Token {
+            kind: TokKind::Eof,
+            text: "",
+            line: line,
+            col: col,
+            int_value: 0,
+            float_value: 0.0,
+        })
+    return LexResult { tokens: tokens, error: Option::None }
+}

@@ -64,6 +64,7 @@ python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/
 | `python3 tests/learn/check_learn_examples.py` | 校验 `examples/learn/*.hydro` 与 `.out`；支持 `HYDROGEN_BIN`；选项 `--skip-ffi`、`--only NAME`、`--timeout N`。实测 13 passed。 |
 | `python3 tests/selfhost/run_selfhost_diff.py [--candidate PATH] [--suite smoke|all]` | **2.0 自举差分骨架**：参考（C++ 版）与候选（未来 H 版）在 `check --message-format=json`（全部可前端检查夹具）及 `build -o`+运行（纯语言金标）上做逐字节/退出码差分；支持 `--filter`/`--skip-run`/`--json`。实测 `--suite all` **344 passed**（check 330 + run 14）、`smoke` 38 passed；参考==候选自洽通过，注入差异（伪候选）可被检出。 |
 | `python3 tests/selfhost/run_m0_checks.py [--with-npm]` | **2.0 M0 检查入口**（契约文档/版本/差分 `--suite all`/可选 npm 双平台自检）：实测 **11 passed / 0 failed**（含 `--with-npm` 时嵌套 npm 21/21、差分 344/344）。 |
+| `python3 tests/selfhost/run_lexer_checks.py [--skip-corpus] [--filter TEXT] [--keep-work]` | **2.0 M1 H 词法差分检查**：stage0 构建 `selfhost/src/lexer_dump.hydro` + g++ 编译 C++ oracle（`tests/selfhost/token_dump.cpp` + `src/lexer.cpp`）；对比 853 个 `.hydro` 语料与 20 个合成边界用例的规范 token 流。实测 **21 passed / 0 failed**（853/853 + 20/20 逐字节一致）。 |
 | `python3 tests/selfhost/run_hsc_checks.py [--compiler PATH] [--keep-work]` | **2.0 MVP-0 自举最小闭环检查**（仅 Linux aarch64，其他宿主 SKIP 退出 0）：`selfhost/hsc.hydro` 经 stage0 `hydrogen build --include selfhost/sys.h` 构建 stage1，stage1→stage2→stage3 自编译且 stage2==stage3；`tests/selfhost/hsc/*.hydro` 四夹具三阶段产物一致并与参考 stdout/退出码一致。实测 **39 passed / 0 failed**（stage2=stage3=41536 字节，md5 `8bd5a9740553e82de9ad786f715a55c2`）。 |
 | `python3 tests/npm/check_npm_package.py` | npm 双平台包自检（1.2.0；需 `node`/`npm` 与已构建的 `build/hydrogen`、`build/win/hydrogen.exe`）：校验 `src/main.cpp`/`package.json` 版本、`npm pack` 产物含 linux-arm64 ELF + win32-x64 PE（版本字符串）、离线 `npm install -g --prefix` 后启动器 version/run（中文参数）/退出码 7/build/check；实测 **21 passed / 0 failed**；`--no-install` 仅打包校验。 |
 | `python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe` | **Windows 原生编译器宿主**测试（1.2 阶段二）：把 `hydrogen.exe` 与自包含的 `tests/windows/host_tests.py` 上传到 Windows 真机运行；验证 run/build/test/CLI/Unicode/FFI/MCP/LSP 等，实测 **62 passed / 0 failed**；可选 `--local`（Windows 上直接跑）、`--list`。需要 `ssh`/`scp` 与 Windows Python 3。 |
@@ -246,3 +247,9 @@ $H fmt --check path/to/file.hydro            # 6) 提交前格式检查
 - **测试**：`python3 tests/selfhost/run_hsc_checks.py` → **39 passed / 0 failed**；夹具 `tests/selfhost/hsc/{exit42,arith_control,bool_bits,hello}.hydro` 三阶段产物逐字节一致，标准输出/退出码与参考 `hydrogen` 一致（42/20/22/0，hello 输出 `hello!\n`）；ELF 校验为静态 aarch64 ET_EXEC 单 PT_LOAD。
 - **文档/记录**：`docs/SELF_HOST.md` §9（范围/设计/限制/下一步）、`docs/2.0_PLAN.md` §3/§9、`docs/CHANGELOG.md`、`docs/ROADMAP.md`。
 - **限制与未完成**：仅 aarch64-linux 静态 ELF；无错误诊断/恢复（仅错误标记与退出码 1）；不实现 H 一般语义中的除零/移位/pinning 等检查；完整 M1 前端、M2 自举 gate、M3 语言增量与多平台自举仍全部待做；2.0 不发布。
+
+### 2.0 M1 进展：H 词法分析器（2026-12-26）
+
+- 新增 `selfhost/src/token.hydro`、`lexer.hydro`、`lexer_dump.hydro` 与 `tests/selfhost/{token_dump.cpp,run_lexer_checks.py}`；完整移植 C++ 词法（关键字/运算符/注释/数字/字符串转义/位置/错误消息）。
+- `python3 tests/selfhost/run_lexer_checks.py` → **21 passed / 0 failed**：853/853 语料文件 + 20/20 合成边界 token 流与 C++ oracle 逐字节一致；`hydrogen fmt --check selfhost/src` 通过。
+- 未完成：解析器/AST、sema/check JSON、M2 后端/运行时自编译、M3 语言增量。

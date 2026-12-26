@@ -2,6 +2,23 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 2.0 进行中：M1 H 前端——词法分析器（2026-12-26；软件版本仍为 1.2.0）
+
+### Added — H 词法分析器与差分基座
+
+- `selfhost/src/token.hydro`：完整 H token 模型（78 个 `TokKind` 与 C++ `src/lexer.hpp` 同名同序、`Token`、`LexError`、`LexResult`）。
+- `selfhost/src/lexer.hydro`：H 实现的完整词法分析器（关键字/运算符/标点、`line`/`col`、行注释与嵌套块注释、十进制/`0x`/`0b`/`0o` 整数与下划线、十进制浮点与指数、字符串转义 `\n\t\r\0\\\"\'` / `\xHH` / `\u{...}` 与 UTF-8 编码、整数/浮点范围错误、非法字符/未终止字符串/注释/转义消息）。
+- `selfhost/src/lexer_dump.hydro`：H 词法测试驱动（规范字节流 token dump）。
+- `tests/selfhost/token_dump.cpp`：直接链接 `src/lexer.cpp` 的 C++ oracle（开发/测试工具，不进入产品二进制）。
+- `tests/selfhost/run_lexer_checks.py`：stage0 构建 H 驱动 + 编译 C++ oracle；对比语料与合成边界用例；支持 `--skip-corpus`、`--filter`、`--keep-work`。
+
+### Verified
+
+- `python3 tests/selfhost/run_lexer_checks.py` → **21 passed / 0 failed**：`tests/`、`examples/`、`stdlib/`、`selfhost/` 共 **853/853** 个 `.hydro` 文件 token dump 与 C++ `Lexer` 逐字节一致；**20/20** 合成边界用例一致（全部运算符；字符串转义/NUL/Unicode；整数 64 位十进制/二/八/十六进制边界与越界；浮点正常/上溢/下溢/`parse_float` 拒绝；嵌套/未终止注释；未终止字符串/转义；非法字符；空文件）。
+- 浮点使用 H `String.parse_float() -> Option<Float>` 规避 `float()` 越界 panic；边界样例（`1.7976931348623158e308` 接受、`...59e308` 拒绝；`2.2250738585072014e-308` 接受、`...13e-308` 拒绝；`5e-324` 拒绝；`0e999` 接受）与 C++ `std::stod` 一致。
+- `hydrogen fmt --check selfhost/src` 通过。
+- 未完成（M1 其余）：解析器/AST、类型/sema、`check --message-format=json` 对齐；M2 后端/自举与 M3 语言增量未开始。
+
 ## 2.0 MVP-0（自举最小闭环，2026-12-26；软件版本仍为 1.2.0）
 
 ### Added — H 编写的自举编译器最小闭环

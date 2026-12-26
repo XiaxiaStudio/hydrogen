@@ -1,0 +1,34 @@
+// Differential token dumper for the H lexer (development/test driver).
+// Output format must stay in lockstep with tests/selfhost/token_dump.cpp.
+
+import "lexer.hydro"
+
+fn main() -> Int {
+    let argv = args()
+    if argv.len() < 2 {
+        return 2
+    }
+    let path = argv[1]
+    match read_file(path) {
+        Result::Ok(source) => {
+            let res = tokenize(source)
+            var parts: Array<String> = []
+            match res.error {
+                Option::Some(e) => {
+                    parts.push("ERR\t" + str(e.line) + "\t" + str(e.col) + "\t" + e.message + "\n")
+                }
+                Option::None => {
+                    for t in res.tokens {
+                        parts.push(tok_kind_name(t.kind) + "\t" + str(t.line) + "\t" + str(t.col) + "\t" + str(t.text.len()) + "\t" + t.text + "\t" + str(t.int_value) + "\n")
+                    }
+                }
+            }
+            print(parts.join(""))
+            return 0
+        }
+        Result::Err(e) => {
+            print("READERR\t" + e + "\n")
+            return 2
+        }
+    }
+}
