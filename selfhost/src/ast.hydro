@@ -1,0 +1,399 @@
+// Hydrogen 2.0 self-hosted compiler frontend: AST arena layout.
+//
+// The AST is a flat arena of fixed-size nodes. A node is identified by an
+// `Int` id (>= 1); id 0 is the reserved "none" sentinel. Every node has a
+// 3-slot header followed by payload slots:
+//
+//     slot 0 : node kind (NK_*)
+//     slot 1 : source line
+//     slot 2 : source column
+//     slot 3..31 : payload (meaning depends on the node kind)
+//
+// The arena is a raw `*mut Int` block allocated with `raw_alloc`; slot `s` of
+// node `id` lives at `arena[id * AST_STRIDE + s]`. The block is zeroed on
+// allocation, so every payload slot starts at 0. Node references use 0 for
+// "absent"; list heads use 0 for the empty list. Strings are not stored in
+// the arena: payload slots hold indices into the `strings: Array<String>`
+// table carried by `ParseOutcome` (index 0 is always ""). Float literal
+// values live in `ParseOutcome.floats` and are referenced by index.
+//
+// Lists are singly linked chains of NK_LIST nodes (slot L_VALUE = item,
+// slot L_NEXT = next node id, 0 terminates). The parser builds lists by
+// prepending and reverses them once at the end of the list, so every list
+// stored in the final AST is in source order. Lists of pairs use NK_PAIR
+// nodes (PAIR_A, PAIR_B); match arms use NK_ARM; declaration members use
+// their dedicated node kinds (NK_TYPE_PARAM, NK_PARAM, ...).
+//
+// This file is imported by parser.hydro and by later sema/codegen stages.
+// It only defines constants and raw arena accessors; it has no dependencies.
+
+const AST_STRIDE = 32
+const AST_MAX_NODES = 262144
+
+// ---------------------------------------------------------------------------
+// Node kinds
+// ---------------------------------------------------------------------------
+const NK_NONE = 0
+const NK_LIST = 1
+const NK_PAIR = 2
+const NK_ARM = 3
+const NK_TYPE_PARAM = 4
+const NK_PARAM = 5
+const NK_LAMBDA_PARAM = 6
+const NK_STRUCT_FIELD = 7
+const NK_ENUM_VARIANT = 8
+const NK_ASSOC_TYPE = 9
+const NK_ASSOC_BINDING = 10
+const NK_STRUCT_PAT_FIELD = 11
+const NK_PROGRAM = 12
+const NK_FN = 13
+const NK_STRUCT = 14
+const NK_ENUM = 15
+const NK_IMPL = 16
+const NK_TRAIT = 17
+const NK_CONST = 18
+const NK_TYPE_ALIAS = 19
+const NK_IMPORT = 20
+const NK_TEST = 21
+const NK_BLOCK = 22
+const NK_STMT = 23
+const NK_EXPR = 24
+const NK_PATTERN = 25
+const NK_TYPE = 26
+const NK_HOOKS = 27
+
+// ---------------------------------------------------------------------------
+// TypeExpr kinds (NK_TYPE, slot TY_KIND)
+// ---------------------------------------------------------------------------
+const TK_NAMED = 0
+const TK_FUNCTION = 1
+const TK_DYN = 2
+const TK_PROJECTION = 3
+const TK_POINTER = 4
+
+// ---------------------------------------------------------------------------
+// Pattern kinds (NK_PATTERN, slot PT_KIND)
+// ---------------------------------------------------------------------------
+const PK_WILDCARD = 0
+const PK_BINDING = 1
+const PK_INT_LIT = 2
+const PK_BOOL_LIT = 3
+const PK_STRING_LIT = 4
+const PK_ENUM_VARIANT = 5
+const PK_OR = 6
+const PK_INT_RANGE = 7
+const PK_STRUCT = 8
+const PK_ARRAY = 9
+
+// ---------------------------------------------------------------------------
+// Expr kinds (NK_EXPR, slot EX_KIND) -- mirrors Expr::Kind in src/ast.hpp
+// ---------------------------------------------------------------------------
+const EK_INT_LIT = 0
+const EK_FLOAT_LIT = 1
+const EK_BOOL_LIT = 2
+const EK_STRING_LIT = 3
+const EK_IDENT = 4
+const EK_UNARY = 5
+const EK_BINARY = 6
+const EK_CAST = 7
+const EK_ASSIGN = 8
+const EK_CALL = 9
+const EK_METHOD_CALL = 10
+const EK_FIELD = 11
+const EK_INDEX = 12
+const EK_ARRAY_LIT = 13
+const EK_MAP_LIT = 14
+const EK_SET_LIT = 15
+const EK_BLOCK = 16
+const EK_IF = 17
+const EK_LAMBDA = 18
+const EK_MATCH = 19
+const EK_RANGE = 20
+const EK_TRY = 21
+const EK_STRUCT_INIT = 22
+
+// ---------------------------------------------------------------------------
+// Stmt kinds (NK_STMT, slot SM_KIND) -- mirrors Stmt::Kind in src/ast.hpp
+// ---------------------------------------------------------------------------
+const SK_LET = 0
+const SK_VAR = 1
+const SK_EXPR = 2
+const SK_ASSIGN = 3
+const SK_RETURN = 4
+const SK_BREAK = 5
+const SK_CONTINUE = 6
+const SK_WHILE = 7
+const SK_FOR = 8
+const SK_LOOP = 9
+const SK_BLOCK = 10
+
+// Match desugaring origin (NK_EXPR of kind EK_MATCH, slot EX_MATCH_SUGAR).
+const MS_NONE = 0
+const MS_IF_LET = 1
+const MS_IF_LET_NO_ELSE = 2
+const MS_WHILE_LET = 3
+
+// ---------------------------------------------------------------------------
+// Slot constants
+// ---------------------------------------------------------------------------
+const S_KIND = 0
+const S_LINE = 1
+const S_COL = 2
+
+// NK_LIST
+const L_VALUE = 3
+const L_NEXT = 4
+
+// NK_PAIR (map literal entries, struct literal fields, ...)
+const PAIR_A = 3
+const PAIR_B = 4
+
+// NK_ARM: pattern, optional guard (0 = none), body, synthetic flag
+const ARM_PATTERN = 3
+const ARM_GUARD = 4
+const ARM_BODY = 5
+const ARM_SYNTHETIC = 6
+
+// NK_TYPE_PARAM: name (string idx), bounds (list of string idx)
+const TP_NAME = 3
+const TP_BOUNDS = 4
+
+// NK_PARAM: name (string idx), type (NK_TYPE or 0), is_self flag
+const PARAM_NAME = 3
+const PARAM_TYPE = 4
+const PARAM_IS_SELF = 5
+
+// NK_LAMBDA_PARAM: name (string idx), type (NK_TYPE or 0)
+const LP_NAME = 3
+const LP_TYPE = 4
+
+// NK_STRUCT_FIELD: name (string idx), type (NK_TYPE)
+const SF_NAME = 3
+const SF_TYPE = 4
+
+// NK_ENUM_VARIANT: name (string idx), field_types (list of NK_TYPE)
+const EV_NAME = 3
+const EV_FIELD_TYPES = 4
+
+// NK_ASSOC_TYPE (trait `type Item;`): name (string idx), bounds (list of string idx)
+const AT_NAME = 3
+const AT_BOUNDS = 4
+
+// NK_ASSOC_BINDING (impl `type Item = T;`): name (string idx), type (NK_TYPE)
+const AB_NAME = 3
+const AB_TYPE = 4
+
+// NK_STRUCT_PAT_FIELD: name (string idx), pattern (NK_PATTERN)
+const SPF_NAME = 3
+const SPF_PATTERN = 4
+
+// NK_PROGRAM: one list slot per declaration category (source order)
+const PROG_STRUCTS = 3
+const PROG_ENUMS = 4
+const PROG_TRAITS = 5
+const PROG_FUNCTIONS = 6
+const PROG_IMPLS = 7
+const PROG_CONSTS = 8
+const PROG_ALIASES = 9
+const PROG_IMPORTS = 10
+const PROG_TESTS = 11
+
+// NK_FN
+const FN_NAME = 3
+const FN_TYPE_PARAMS = 4
+const FN_PARAMS = 5
+const FN_RET_TYPE = 6
+const FN_BODY = 7
+const FN_IS_UNSAFE = 8
+const FN_ATTR_PANIC = 9
+const FN_ATTR_GLOBAL = 10
+const FN_ATTR_LOC_LINE = 11
+const FN_ATTR_LOC_COL = 12
+const FN_LINK = 13
+const FN_IS_EXTERN = 14
+const FN_EXTERN_ABI = 15
+
+// NK_STRUCT
+const ST_NAME = 3
+const ST_TYPE_PARAMS = 4
+const ST_FIELDS = 5
+const ST_REPR_C = 6
+const ST_REPR_PACKED = 7
+const ST_REPR_ALIGN = 8
+const ST_HOOKS = 9
+
+// NK_ENUM
+const EN_NAME = 3
+const EN_TYPE_PARAMS = 4
+const EN_VARIANTS = 5
+const EN_REPR_C = 6
+const EN_REPR_PACKED = 7
+const EN_REPR_ALIGN = 8
+const EN_HOOKS = 9
+
+// NK_IMPL
+const IM_TYPE_PARAMS = 3
+const IM_TARGET = 4
+const IM_TRAIT_NAME = 5
+const IM_ASSOC_TYPES = 6
+const IM_METHODS = 7
+const IM_HOOKS = 8
+
+// NK_TRAIT
+const TR_NAME = 3
+const TR_ASSOC_TYPES = 4
+const TR_METHODS = 5
+const TR_HOOKS = 6
+
+// NK_CONST
+const CO_NAME = 3
+const CO_TYPE_ANN = 4
+const CO_VALUE = 5
+const CO_HOOKS = 6
+
+// NK_TYPE_ALIAS
+const TA_NAME = 3
+const TA_TARGET = 4
+const TA_HOOKS = 5
+
+// NK_IMPORT
+const IMP_PATH = 3
+const IMP_HOOKS = 4
+
+// NK_TEST
+const TE_NAME = 3
+const TE_BODY = 4
+const TE_HOOKS = 5
+
+// NK_HOOKS: system-hook attributes and #[link_name] metadata. `loc` is the
+// location of the first hook attribute (panic_handler preferred over
+// global_allocator), matching HookAttrs::loc in src/ast.hpp. For NK_FN the
+// same node is referenced from FN_LINK and only the link_* slots are used.
+const HK_PANIC = 3
+const HK_GLOBAL = 4
+const HK_LOC_LINE = 5
+const HK_LOC_COL = 6
+const HK_LINK_COUNT = 7
+const HK_LINK_HAS_VALUE = 8
+const HK_LINK_STRING_VALUE = 9
+const HK_LINK_VALUE = 10
+const HK_LINK_LOC_LINE = 11
+const HK_LINK_LOC_COL = 12
+
+// NK_BLOCK: statements (list of NK_STMT), tail expression (NK_EXPR or 0)
+const BL_STMTS = 3
+const BL_TAIL = 4
+
+// NK_STMT
+const SM_KIND = 3
+const SM_NAME = 4
+const SM_TYPE_ANN = 5
+const SM_EXPR = 6
+const SM_TARGET = 7
+const SM_VALUE = 8
+const SM_OP = 9
+const SM_BLOCK = 10
+const SM_ITER_NAME = 11
+const SM_ITER_EXPR = 12
+
+// NK_EXPR
+const EX_KIND = 3
+const EX_INT_VALUE = 4
+const EX_FLOAT_INDEX = 5
+const EX_BOOL_VALUE = 6
+const EX_STR_VALUE = 7
+const EX_OP = 8
+const EX_A = 9
+const EX_B = 10
+const EX_C = 11
+const EX_IS_UNSAFE = 12
+const EX_CAST_TYPE = 13
+const EX_CALL_TYPE_ARGS = 14
+const EX_ARGS = 15
+const EX_PAIRS = 16
+const EX_FIELDS = 17
+const EX_ARMS = 18
+const EX_LAMBDA_PARAMS = 19
+const EX_BLOCK = 20
+const EX_LAMBDA_BODY = 21
+const EX_LAMBDA_IS_BLOCK = 22
+const EX_LAMBDA_RET = 23
+const EX_INCLUSIVE = 24
+const EX_MATCH_SUGAR = 25
+
+// NK_PATTERN
+const PT_KIND = 3
+const PT_NAME = 4
+const PT_INT_VALUE = 5
+const PT_BOOL_VALUE = 6
+const PT_STR_VALUE = 7
+const PT_RANGE_HAS_LO = 8
+const PT_RANGE_HAS_HI = 9
+const PT_RANGE_INCLUSIVE = 10
+const PT_RANGE_LO_IS_INT = 11
+const PT_RANGE_HI_IS_INT = 12
+const PT_RANGE_LO = 13
+const PT_RANGE_HI = 14
+const PT_PATH = 15
+const PT_ARGS = 16
+const PT_HAS_PARENS = 17
+const PT_STRUCT_FIELDS = 18
+const PT_HAS_REST = 19
+const PT_REST_POS = 20
+const PT_REST_HAS_BINDING = 21
+const PT_REST_NAME = 22
+const PT_REST_DUPLICATE = 23
+
+// NK_TYPE
+const TY_KIND = 3
+const TY_NAME = 4
+const TY_ARGS = 5
+const TY_PARAMS = 6
+const TY_RET = 7
+const TY_BASE = 8
+const TY_ASSOC_NAME = 9
+const TY_TRAIT_NAME = 10
+const TY_QUALIFIED = 11
+
+// ---------------------------------------------------------------------------
+// Raw arena accessors (shared by parser, sema and codegen)
+// ---------------------------------------------------------------------------
+
+unsafe fn ast_get(arena: *mut Int, id: Int, slot: Int) -> Int {
+    if id <= 0 {
+        return 0
+    }
+    return *(arena.add(id * AST_STRIDE + slot))
+}
+
+unsafe fn ast_set(arena: *mut Int, id: Int, slot: Int, v: Int) {
+    if id <= 0 {
+        return
+    }
+    *(arena.add(id * AST_STRIDE + slot)) = v
+}
+
+// Node kind of `id` (0 for the none sentinel).
+unsafe fn ast_kind(arena: *mut Int, id: Int) -> Int {
+    return ast_get(arena, id, S_KIND)
+}
+
+// Source line / column of `id`.
+unsafe fn ast_line(arena: *mut Int, id: Int) -> Int {
+    return ast_get(arena, id, S_LINE)
+}
+
+unsafe fn ast_col(arena: *mut Int, id: Int) -> Int {
+    return ast_get(arena, id, S_COL)
+}
+
+// Length of a linked list (0 for the empty list).
+unsafe fn ast_list_len(arena: *mut Int, head: Int) -> Int {
+    var n = 0
+    var cur = head
+    while cur != 0 {
+        n += 1
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    return n
+}

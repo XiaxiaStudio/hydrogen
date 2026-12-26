@@ -18,8 +18,9 @@
 - 浮点使用 H `String.parse_float() -> Option<Float>` 规避 `float()` 越界 panic；边界样例（`1.7976931348623158e308` 接受、`...59e308` 拒绝；`2.2250738585072014e-308` 接受、`...13e-308` 拒绝；`5e-324` 拒绝；`0e999` 接受）与 C++ `std::stod` 一致。
 - `hydrogen fmt --check selfhost/src` 通过。
 - **诊断分类/JSON（2026-12-26）**：新增 `selfhost/src/diag.hydro`、`diag_dump.hydro`、`tests/selfhost/diag_dump.cpp`、`run_diag_checks.py`；完整移植 `classifyDiagnostic`（32 个 H0xxx、backend 前缀、全部条件顺序）、标题/帮助表、`jsonEscape`（含控制字节与 NUL 截断）与 `formatDiagnosticJson` 字段格式。`python3 tests/selfhost/run_diag_checks.py` → **375 条消息（343 精选/compile_fail 错误子串 + 全控制字节 + NUL + 引号/反斜杠/Unicode 源行）与 C++ oracle 逐字节一致**。
-- 新增 `tests/selfhost/parse_only.cpp`（C++ lexer+parser parse-only oracle）与 `tests/selfhost/run_parser_checks.py`（语料 + 24 个合成有效/错误语法样例），待 H parser 落地后接入。
-- 未完成（M1 其余）：解析器/AST、类型/sema、`check --message-format=json` 对齐；M2 后端/自举与 M3 语言增量未开始。
+- **解析器 + AST（2026-12-26）**：新增 `selfhost/src/ast.hydro`（399 行；32-slot/node 扁平 arena、NK/EK/SK/PK 常量、字符串/Float 侧表）、`parser.hydro`（2649 行；完整移植 `src/parser.cpp`，含全部声明/类型/模式/表达式/语句/属性/import/test/if-let·while-let 脱糖、行敏感规则、类型上下文 `<<`/`>>` 拆分、嵌套 256 限制与错误对齐）、`parse_dump.hydro`（287 行；parse-only 驱动 + `test "ast layout and traversal"` 自测）；`tests/selfhost/run_parser_checks.py` + `parse_only.cpp`（C++ lexer+parser oracle）。
+- `python3 tests/selfhost/run_parser_checks.py` → **4 passed / 0 failed**：**28/28** 合成语法（有效/错误）与 **858/858** 当前 `.hydro` 语料 parse-only 输出与 C++ oracle 逐字节一致；`./build/hydrogen test selfhost/src/parse_dump.hydro` → **1 passed / 0 failed**；格式化检查通过。
+- 未完成（M1 其余）：类型/sema、`check --message-format=json` 对齐；M2 后端/自举与 M3 语言增量未开始。
 
 ## 2.0 MVP-0（自举最小闭环，2026-12-26；软件版本仍为 1.2.0）
 

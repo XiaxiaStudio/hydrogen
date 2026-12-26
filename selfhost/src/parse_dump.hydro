@@ -1,0 +1,287 @@
+// Differential parse dumper for the H parser (development/test driver).
+// Output format must stay in lockstep with tests/selfhost/parse_only.cpp:
+//   OK<LF>
+//   ERR<TAB>line<TAB>col<TAB>message<LF>
+// Lex errors are reported in the same ERR form.
+
+import "parser.hydro"
+
+fn main() -> Int {
+    let argv = args()
+    if argv.len() < 2 {
+        return 2
+    }
+    let path = argv[1]
+    match read_file(path) {
+        Result::Ok(source) => {
+            let out = parse_source(source)
+            if out.ok {
+                print("OK\n")
+            } else {
+                print("ERR\t" + str(out.err_line) + "\t" + str(out.err_col) + "\t" + out.err_message + "\n")
+            }
+            free_ast_arena(out.arena, out.arena_cap)
+            return 0
+        }
+        Result::Err(e) => {
+            print("READERR\tcannot open file\n")
+            return 2
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// Embedded AST self-test (run with: hydrogen test selfhost/src/parse_dump.hydro)
+// ---------------------------------------------------------------------------
+
+unsafe fn tlist_at(out: ParseOutcome, head: Int, idx: Int) -> Int {
+    var cur = head
+    var i = 0
+    while cur != 0 && i < idx {
+        cur = ast_get(out.arena, cur, L_NEXT)
+        i += 1
+    }
+    if cur == 0 {
+        return 0
+    }
+    return ast_get(out.arena, cur, L_VALUE)
+}
+
+unsafe fn tstr_at(out: ParseOutcome, idx: Int) -> String {
+    return out.strings[idx]
+}
+
+test "ast layout and traversal" {
+    let src = "const N: Int = 3 + 4 * 2\ntype Alias = Option<Array<Int>>\nstruct P<T> { x: T, y: Array<T> }\nenum E { A, B(Int, String) }\ntrait Tr { type Item; fn get(self) -> Int }\nimpl Tr for P<Int> { type Item = Int; fn get(self) -> Int { self.x } }\n#[repr(C, align(8))]\nstruct R { a: Int }\nfn f<T: Show + Clone>(a: Int, b: *mut Int) -> Option<Box<Int>> {\n    let x = if let Option::Some(v) = Option::Some(a) { v } else { 0 }\n    let g = |p: Int, q: Int| p + q\n    let m = Map { 1: 2, 3: 4 }\n    let s = Set { 1, 2 }\n    let arr = [1, 2, 3]\n    let p = P { x: 1, y: arr }\n    let fl = 1.5\n    match x {\n        1..=9 => 1,\n        10 | 11 => 2,\n        _ => 3,\n    }\n}\n"
+    let out = parse_source(src)
+    assert(out.ok)
+    let prog = out.root
+    let arena = out.arena
+    unsafe {
+        assert(ast_kind(arena, prog) == NK_PROGRAM)
+        assert(ast_list_len(arena, ast_get(arena, prog, PROG_STRUCTS)) == 2)
+        assert(ast_list_len(arena, ast_get(arena, prog, PROG_ENUMS)) == 1)
+        assert(ast_list_len(arena, ast_get(arena, prog, PROG_TRAITS)) == 1)
+        assert(ast_list_len(arena, ast_get(arena, prog, PROG_IMPLS)) == 1)
+        assert(ast_list_len(arena, ast_get(arena, prog, PROG_FUNCTIONS)) == 1)
+        assert(ast_list_len(arena, ast_get(arena, prog, PROG_CONSTS)) == 1)
+        assert(ast_list_len(arena, ast_get(arena, prog, PROG_ALIASES)) == 1)
+
+        // const N: Int = 3 + 4 * 2
+        let cn = tlist_at(out, ast_get(arena, prog, PROG_CONSTS), 0)
+        assert(tstr_at(out, ast_get(arena, cn, CO_NAME)) == "N")
+        let cv = ast_get(arena, cn, CO_VALUE)
+        assert(ast_get(arena, cv, EX_KIND) == EK_BINARY)
+        assert(tstr_at(out, ast_get(arena, cv, EX_OP)) == "+")
+        let cvr = ast_get(arena, cv, EX_B)
+        assert(ast_get(arena, cvr, EX_KIND) == EK_BINARY)
+        assert(tstr_at(out, ast_get(arena, cvr, EX_OP)) == "*")
+        assert(ast_get(arena, ast_get(arena, cv, EX_A), EX_INT_VALUE) == 3)
+
+        // type alias Option<Array<Int>>
+        let al = tlist_at(out, ast_get(arena, prog, PROG_ALIASES), 0)
+        let at = ast_get(arena, al, TA_TARGET)
+        let first_arg = tlist_at(out, ast_get(arena, at, TY_ARGS), 0)
+        assert(tstr_at(out, ast_get(arena, at, TY_NAME)) == "Option")
+        assert(tstr_at(out, ast_get(arena, first_arg, TY_NAME)) == "Array")
+        assert(ast_list_len(arena, ast_get(arena, first_arg, TY_ARGS)) == 1)
+
+        // struct P<T> / struct R repr
+        let st0 = tlist_at(out, ast_get(arena, prog, PROG_STRUCTS), 0)
+        assert(tstr_at(out, ast_get(arena, st0, ST_NAME)) == "P")
+        assert(ast_list_len(arena, ast_get(arena, st0, ST_FIELDS)) == 2)
+        let st1 = tlist_at(out, ast_get(arena, prog, PROG_STRUCTS), 1)
+        assert(ast_get(arena, st1, ST_REPR_C) == 1)
+        assert(ast_get(arena, st1, ST_REPR_ALIGN) == 8)
+        assert(ast_get(arena, st1, ST_REPR_PACKED) == 0)
+
+        // enum variant payloads
+        let en = tlist_at(out, ast_get(arena, prog, PROG_ENUMS), 0)
+        let v1 = tlist_at(out, ast_get(arena, en, EN_VARIANTS), 1)
+        assert(tstr_at(out, ast_get(arena, v1, EV_NAME)) == "B")
+        assert(ast_list_len(arena, ast_get(arena, v1, EV_FIELD_TYPES)) == 2)
+
+        // trait assoc type/method; impl trait name/target/assoc/method
+        let tr = tlist_at(out, ast_get(arena, prog, PROG_TRAITS), 0)
+        assert(ast_list_len(arena, ast_get(arena, tr, TR_ASSOC_TYPES)) == 1)
+        assert(ast_list_len(arena, ast_get(arena, tr, TR_METHODS)) == 1)
+        let im = tlist_at(out, ast_get(arena, prog, PROG_IMPLS), 0)
+        assert(tstr_at(out, ast_get(arena, im, IM_TRAIT_NAME)) == "Tr")
+        assert(ast_list_len(arena, ast_get(arena, im, IM_ASSOC_TYPES)) == 1)
+        assert(ast_list_len(arena, ast_get(arena, im, IM_METHODS)) == 1)
+
+        // fn f signature
+        let fnode = tlist_at(out, ast_get(arena, prog, PROG_FUNCTIONS), 0)
+        assert(tstr_at(out, ast_get(arena, fnode, FN_NAME)) == "f")
+        let tp0 = tlist_at(out, ast_get(arena, fnode, FN_TYPE_PARAMS), 0)
+        assert(tstr_at(out, ast_get(arena, tp0, TP_NAME)) == "T")
+        assert(ast_list_len(arena, ast_get(arena, tp0, TP_BOUNDS)) == 2)
+        let prm1 = tlist_at(out, ast_get(arena, fnode, FN_PARAMS), 1)
+        let pt1 = ast_get(arena, prm1, PARAM_TYPE)
+        let pt1_arg = tlist_at(out, ast_get(arena, pt1, TY_ARGS), 0)
+        assert(tstr_at(out, ast_get(arena, prm1, PARAM_NAME)) == "b")
+        assert(ast_get(arena, pt1, TY_KIND) == TK_POINTER)
+        assert(tstr_at(out, ast_get(arena, pt1, TY_NAME)) == "mut")
+        assert(tstr_at(out, ast_get(arena, pt1_arg, TY_NAME)) == "Int")
+        let ret = ast_get(arena, fnode, FN_RET_TYPE)
+        let ret_arg = tlist_at(out, ast_get(arena, ret, TY_ARGS), 0)
+        assert(tstr_at(out, ast_get(arena, ret, TY_NAME)) == "Option")
+        assert(tstr_at(out, ast_get(arena, ret_arg, TY_NAME)) == "Box")
+
+        // body: 7 let stmts + tail match
+        let body = ast_get(arena, fnode, FN_BODY)
+        let stmts = ast_get(arena, body, BL_STMTS)
+        assert(ast_list_len(arena, stmts) == 7)
+        assert(ast_get(arena, body, BL_TAIL) != 0)
+
+        // if let desugared to Match with synthetic else arm
+        let init = ast_get(arena, tlist_at(out, stmts, 0), SM_EXPR)
+        let arms = ast_get(arena, init, EX_ARMS)
+        assert(ast_get(arena, init, EX_KIND) == EK_MATCH)
+        assert(ast_get(arena, init, EX_MATCH_SUGAR) == MS_IF_LET)
+        assert(ast_list_len(arena, arms) == 2)
+        let else_arm = tlist_at(out, arms, 1)
+        assert(ast_get(arena, else_arm, ARM_SYNTHETIC) == 1)
+        assert(ast_get(arena, ast_get(arena, else_arm, ARM_PATTERN), PT_KIND) == PK_WILDCARD)
+        let then_pat = ast_get(arena, tlist_at(out, arms, 0), ARM_PATTERN)
+        assert(ast_get(arena, then_pat, PT_KIND) == PK_ENUM_VARIANT)
+        assert(tstr_at(out, ast_get(arena, then_pat, PT_PATH)) == "Option::Some")
+        assert(ast_list_len(arena, ast_get(arena, then_pat, PT_ARGS)) == 1)
+
+        // lambda |p: Int, q: Int| p + q
+        let lam = ast_get(arena, tlist_at(out, stmts, 1), SM_EXPR)
+        assert(ast_get(arena, lam, EX_KIND) == EK_LAMBDA)
+        assert(ast_list_len(arena, ast_get(arena, lam, EX_LAMBDA_PARAMS)) == 2)
+        assert(ast_get(arena, lam, EX_LAMBDA_IS_BLOCK) == 0)
+        assert(ast_get(arena, ast_get(arena, lam, EX_LAMBDA_BODY), EX_KIND) == EK_BINARY)
+
+        // Map literal
+        let mp = ast_get(arena, tlist_at(out, stmts, 2), SM_EXPR)
+        assert(ast_get(arena, mp, EX_KIND) == EK_MAP_LIT)
+        let p0 = tlist_at(out, ast_get(arena, mp, EX_PAIRS), 0)
+        assert(ast_list_len(arena, ast_get(arena, mp, EX_PAIRS)) == 2)
+        assert(ast_get(arena, ast_get(arena, p0, PAIR_A), EX_INT_VALUE) == 1)
+        assert(ast_get(arena, ast_get(arena, p0, PAIR_B), EX_INT_VALUE) == 2)
+
+        // Set literal
+        let stv = ast_get(arena, tlist_at(out, stmts, 3), SM_EXPR)
+        assert(ast_get(arena, stv, EX_KIND) == EK_SET_LIT)
+        assert(ast_list_len(arena, ast_get(arena, stv, EX_ARGS)) == 2)
+
+        // Array literal
+        let arr = ast_get(arena, tlist_at(out, stmts, 4), SM_EXPR)
+        assert(ast_get(arena, arr, EX_KIND) == EK_ARRAY_LIT)
+        assert(ast_list_len(arena, ast_get(arena, arr, EX_ARGS)) == 3)
+
+        // Struct literal
+        let sti = ast_get(arena, tlist_at(out, stmts, 5), SM_EXPR)
+        assert(ast_get(arena, sti, EX_KIND) == EK_STRUCT_INIT)
+        assert(tstr_at(out, ast_get(arena, sti, EX_OP)) == "P")
+        assert(ast_list_len(arena, ast_get(arena, sti, EX_FIELDS)) == 2)
+
+        // Float literal side table
+        let fltexpr = ast_get(arena, tlist_at(out, stmts, 6), SM_EXPR)
+        assert(ast_get(arena, fltexpr, EX_KIND) == EK_FLOAT_LIT)
+        assert(out.floats[ast_get(arena, fltexpr, EX_FLOAT_INDEX)] == 1.5)
+        assert(tstr_at(out, ast_get(arena, fltexpr, EX_STR_VALUE)) == "1.5")
+
+        // tail match: range, or-pattern, wildcard
+        let tail = ast_get(arena, body, BL_TAIL)
+        let marms = ast_get(arena, tail, EX_ARMS)
+        assert(ast_get(arena, tail, EX_KIND) == EK_MATCH)
+        assert(ast_list_len(arena, marms) == 3)
+        let mp0 = ast_get(arena, tlist_at(out, marms, 0), ARM_PATTERN)
+        assert(ast_get(arena, mp0, PT_KIND) == PK_INT_RANGE)
+        assert(ast_get(arena, mp0, PT_RANGE_LO) == 1)
+        assert(ast_get(arena, mp0, PT_RANGE_HI) == 9)
+        assert(ast_get(arena, mp0, PT_RANGE_INCLUSIVE) == 1)
+        let mp1 = ast_get(arena, tlist_at(out, marms, 1), ARM_PATTERN)
+        assert(ast_get(arena, mp1, PT_KIND) == PK_OR)
+        assert(ast_list_len(arena, ast_get(arena, mp1, PT_ARGS)) == 2)
+        assert(ast_get(arena, ast_get(arena, tlist_at(out, marms, 2), ARM_PATTERN), PT_KIND) == PK_WILDCARD)
+    }
+    free_parse_outcome(out)
+
+    // Nested generic type split: `<<` and `>>` in type context.
+    let out2 = parse_source("fn g(x: Option<<T as Trait>::Item>, y: Map<Map<Int, String>, Int>) {}\n")
+    assert(out2.ok)
+    unsafe {
+        let fn2 = tlist_at(out2, ast_get(out2.arena, out2.root, PROG_FUNCTIONS), 0)
+        let pty = ast_get(out2.arena, tlist_at(out2, ast_get(out2.arena, fn2, FN_PARAMS), 0), PARAM_TYPE)
+        let inner = tlist_at(out2, ast_get(out2.arena, pty, TY_ARGS), 0)
+        assert(ast_get(out2.arena, inner, TY_KIND) == TK_PROJECTION)
+        assert(ast_get(out2.arena, inner, TY_QUALIFIED) == 1)
+        assert(tstr_at(out2, ast_get(out2.arena, inner, TY_TRAIT_NAME)) == "Trait")
+        assert(tstr_at(out2, ast_get(out2.arena, inner, TY_ASSOC_NAME)) == "Item")
+        let pty1 = ast_get(out2.arena, tlist_at(out2, ast_get(out2.arena, fn2, FN_PARAMS), 1), PARAM_TYPE)
+        let keyty = tlist_at(out2, ast_get(out2.arena, pty1, TY_ARGS), 0)
+        assert(tstr_at(out2, ast_get(out2.arena, keyty, TY_NAME)) == "Map")
+        assert(ast_list_len(out2.arena, ast_get(out2.arena, keyty, TY_ARGS)) == 2)
+    }
+    free_parse_outcome(out2)
+
+    // while let / if let without else desugaring.
+    let out4 = parse_source("fn w(o: Option<Int>) -> Int {\n    var x = 0\n    while let Option::Some(v) = o { x = x + v }\n    if let Option::Some(v) = o { x = v }\n    x\n}\n")
+    assert(out4.ok)
+    unsafe {
+        let wf = tlist_at(out4, ast_get(out4.arena, out4.root, PROG_FUNCTIONS), 0)
+        let wbody = ast_get(out4.arena, wf, FN_BODY)
+        let wstmts = ast_get(out4.arena, wbody, BL_STMTS)
+        assert(ast_list_len(out4.arena, wstmts) == 3)
+        let wloop = tlist_at(out4, wstmts, 1)
+        assert(ast_get(out4.arena, wloop, SM_KIND) == SK_LOOP)
+        let wloop_block = ast_get(out4.arena, wloop, SM_BLOCK)
+        let wmatch = ast_get(out4.arena, tlist_at(out4, ast_get(out4.arena, wloop_block, BL_STMTS), 0), SM_EXPR)
+        assert(ast_get(out4.arena, wmatch, EX_KIND) == EK_MATCH)
+        assert(ast_get(out4.arena, wmatch, EX_MATCH_SUGAR) == MS_WHILE_LET)
+        assert(ast_list_len(out4.arena, ast_get(out4.arena, wmatch, EX_ARMS)) == 2)
+        let w_exit_arm = tlist_at(out4, ast_get(out4.arena, wmatch, EX_ARMS), 1)
+        assert(ast_get(out4.arena, w_exit_arm, ARM_SYNTHETIC) == 1)
+        assert(ast_get(out4.arena, ast_get(out4.arena, w_exit_arm, ARM_PATTERN), PT_KIND) == PK_WILDCARD)
+        let w_exit_block = ast_get(out4.arena, ast_get(out4.arena, w_exit_arm, ARM_BODY), EX_BLOCK)
+        assert(ast_get(out4.arena, tlist_at(out4, ast_get(out4.arena, w_exit_block, BL_STMTS), 0), SM_KIND) == SK_BREAK)
+        let w_iflet = ast_get(out4.arena, tlist_at(out4, wstmts, 2), SM_EXPR)
+        assert(ast_get(out4.arena, w_iflet, EX_MATCH_SUGAR) == MS_IF_LET_NO_ELSE)
+        let w_else_block = ast_get(out4.arena, ast_get(out4.arena, tlist_at(out4, ast_get(out4.arena, w_iflet, EX_ARMS), 1), ARM_BODY), EX_BLOCK)
+        assert(ast_list_len(out4.arena, ast_get(out4.arena, w_else_block, BL_STMTS)) == 0)
+        assert(ast_get(out4.arena, w_else_block, BL_TAIL) == 0)
+    }
+    free_parse_outcome(out4)
+
+    // struct and array patterns.
+    let out5 = parse_source("struct P { x: Int, y: Int }\nfn pats(a: Array<Int>, q: P) -> Int {\n    match a {\n        [x, y, ..rest] => x + y,\n        [] => 0,\n    }\n    match q {\n        P { x, y: z, .. } => x + z\n    }\n}\n")
+    assert(out5.ok)
+    unsafe {
+        let pf = tlist_at(out5, ast_get(out5.arena, out5.root, PROG_FUNCTIONS), 0)
+        let pbody = ast_get(out5.arena, pf, FN_BODY)
+        let pstmts = ast_get(out5.arena, pbody, BL_STMTS)
+        let m1 = ast_get(out5.arena, tlist_at(out5, pstmts, 0), SM_EXPR)
+        let ap = ast_get(out5.arena, tlist_at(out5, ast_get(out5.arena, m1, EX_ARMS), 0), ARM_PATTERN)
+        assert(ast_get(out5.arena, ap, PT_KIND) == PK_ARRAY)
+        assert(ast_list_len(out5.arena, ast_get(out5.arena, ap, PT_ARGS)) == 2)
+        assert(ast_get(out5.arena, ap, PT_HAS_REST) == 1)
+        assert(ast_get(out5.arena, ap, PT_REST_POS) == 2)
+        assert(ast_get(out5.arena, ap, PT_REST_HAS_BINDING) == 1)
+        assert(tstr_at(out5, ast_get(out5.arena, ap, PT_REST_NAME)) == "rest")
+        let m2 = ast_get(out5.arena, pbody, BL_TAIL)
+        let sp = ast_get(out5.arena, tlist_at(out5, ast_get(out5.arena, m2, EX_ARMS), 0), ARM_PATTERN)
+        let sfields = ast_get(out5.arena, sp, PT_STRUCT_FIELDS)
+        assert(ast_get(out5.arena, sp, PT_KIND) == PK_STRUCT)
+        assert(tstr_at(out5, ast_get(out5.arena, sp, PT_PATH)) == "P")
+        assert(ast_list_len(out5.arena, sfields) == 2)
+        assert(ast_get(out5.arena, sp, PT_HAS_REST) == 1)
+        let sf1 = tlist_at(out5, sfields, 1)
+        assert(tstr_at(out5, ast_get(out5.arena, sf1, SPF_NAME)) == "y")
+        let sf1pat = ast_get(out5.arena, sf1, SPF_PATTERN)
+        assert(ast_get(out5.arena, sf1pat, PT_KIND) == PK_BINDING)
+        assert(tstr_at(out5, ast_get(out5.arena, sf1pat, PT_NAME)) == "z")
+    }
+    free_parse_outcome(out5)
+
+    // Error outcomes report line/col/message of the first error.
+    let out3 = parse_source("fn main() { let x = }\n")
+    assert(!out3.ok)
+    assert(out3.err_line == 1)
+    assert(out3.err_col == 21)
+    assert(out3.err_message == "expected expression, found '}'")
+    free_parse_outcome(out3)
+}

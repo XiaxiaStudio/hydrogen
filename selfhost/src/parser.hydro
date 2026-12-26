@@ -1,0 +1,2649 @@
+// Hydrogen 2.0 self-hosted compiler frontend: parser.
+//
+// A faithful port of src/parser.cpp (1.2.0). The parser consumes the token
+// stream produced by lexer.hydro and builds the flat-arena AST documented in
+// ast.hydro. Errors are reported with the same line/column/message as the
+// C++ reference parser (the first error wins and stops the parse).
+//
+// Entry point:
+//     parse_source(source: String) -> ParseOutcome
+//
+// `ParseOutcome.ok` is true on success and `root` is the NK_PROGRAM node id.
+// On failure `err_line`/`err_col`/`err_message` carry the first lex or parse
+// error. `tokens`, `strings` and `floats` are the side tables referenced by
+// the arena. The arena is raw memory; call `free_parse_outcome(outcome)` when
+// it is no longer needed (raw_alloc memory is never garbage collected).
+
+import "ast.hydro"
+import "lexer.hydro"
+
+struct ParseErr {
+    line: Int,
+    col: Int,
+    message: String,
+}
+
+// Attributes collected before a top-level item. Mirrors Parser::ItemAttrs.
+struct ItemAttrs {
+    any: Bool,
+    c: Bool,
+    packed: Bool,
+    align: Int,
+    loc_line: Int,
+    loc_col: Int,
+    repr_loc_line: Int,
+    repr_loc_col: Int,
+    panic_handler: Bool,
+    global_allocator: Bool,
+    panic_loc_line: Int,
+    panic_loc_col: Int,
+    global_loc_line: Int,
+    global_loc_col: Int,
+    link_count: Int,
+    link_has_value: Bool,
+    link_string_value: Bool,
+    link_value: String,
+    link_loc_line: Int,
+    link_loc_col: Int,
+}
+
+struct ParserState {
+    toks: Array<Token>,
+    pos: Int,
+    last_line: Int,
+    allow_struct_lit: Bool,
+    expr_nesting: Int,
+    nest_depth: Int,
+    split_lt: Bool,
+    split_gt: Bool,
+    arena: *mut Int,
+    next_node: Int,
+    max_nodes: Int,
+    strs: Array<String>,
+    floats: Array<Float>,
+    oom: Bool,
+}
+
+struct ParseOutcome {
+    ok: Bool,
+    err_line: Int,
+    err_col: Int,
+    err_message: String,
+    root: Int,
+    arena: *mut Int,
+    arena_cap: Int,
+    tokens: Array<Token>,
+    strings: Array<String>,
+    floats: Array<Float>,
+}
+
+fn empty_attrs() -> ItemAttrs {
+    return ItemAttrs {
+        any: false,
+        c: false,
+        packed: false,
+        align: 0,
+        loc_line: 0,
+        loc_col: 0,
+        repr_loc_line: 0,
+        repr_loc_col: 0,
+        panic_handler: false,
+        global_allocator: false,
+        panic_loc_line: 0,
+        panic_loc_col: 0,
+        global_loc_line: 0,
+        global_loc_col: 0,
+        link_count: 0,
+        link_has_value: false,
+        link_string_value: false,
+        link_value: "",
+        link_loc_line: 0,
+        link_loc_col: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error helpers
+// ---------------------------------------------------------------------------
+
+fn perr(line: Int, col: Int, msg: String) -> ParseErr {
+    return ParseErr { line: line, col: col, message: msg }
+}
+
+unsafe fn err_here(p: *mut ParserState, msg: String) -> ParseErr {
+    let t = peek(p, 0)
+    return ParseErr { line: t.line, col: t.col, message: msg }
+}
+
+fn err_tok(t: Token, msg: String) -> ParseErr {
+    return ParseErr { line: t.line, col: t.col, message: msg }
+}
+
+// ---------------------------------------------------------------------------
+// Arena helpers
+// ---------------------------------------------------------------------------
+
+unsafe fn nget(p: *mut ParserState, id: Int, slot: Int) -> Int {
+    if id <= 0 {
+        return 0
+    }
+    return *( (*p).arena.add(id * AST_STRIDE + slot))
+}
+
+unsafe fn nset(p: *mut ParserState, id: Int, slot: Int, v: Int) {
+    if id <= 0 {
+        return
+    }
+    *( (*p).arena.add(id * AST_STRIDE + slot)) = v
+}
+
+unsafe fn alloc_node(p: *mut ParserState, kind: Int, line: Int, col: Int) -> Int {
+    let id = (*p).next_node
+    if id >= (*p).max_nodes {
+        (*p).oom = true
+        return 0
+    }
+    (*p).next_node = id + 1
+    let a = (*p).arena
+    *(a.add(id * AST_STRIDE + S_KIND)) = kind
+    *(a.add(id * AST_STRIDE + S_LINE)) = line
+    *(a.add(id * AST_STRIDE + S_COL)) = col
+    return id
+}
+
+unsafe fn intern(p: *mut ParserState, s: String) -> Int {
+    (*p).strs.push(s)
+    return (*p).strs.len() - 1
+}
+
+unsafe fn list_push(p: *mut ParserState, head: Int, val: Int) -> Int {
+    let id = alloc_node(p, NK_LIST, 0, 0)
+    nset(p, id, L_VALUE, val)
+    nset(p, id, L_NEXT, head)
+    return id
+}
+
+unsafe fn list_reverse(p: *mut ParserState, head: Int) -> Int {
+    var prev = 0
+    var cur = head
+    while cur != 0 {
+        let next = nget(p, cur, L_NEXT)
+        nset(p, cur, L_NEXT, prev)
+        prev = cur
+        cur = next
+    }
+    return prev
+}
+
+unsafe fn pair_node(p: *mut ParserState, a: Int, b: Int) -> Int {
+    let id = alloc_node(p, NK_PAIR, 0, 0)
+    nset(p, id, PAIR_A, a)
+    nset(p, id, PAIR_B, b)
+    return id
+}
+
+// Pattern nodes carry C++ Pattern's default range fields (has_lo/has_hi/
+// lo_is_int/hi_is_int = true, rest_pos = -1) so sema can rely on them.
+unsafe fn new_pattern(p: *mut ParserState, line: Int, col: Int) -> Int {
+    let id = alloc_node(p, NK_PATTERN, line, col)
+    nset(p, id, PT_RANGE_HAS_LO, 1)
+    nset(p, id, PT_RANGE_HAS_HI, 1)
+    nset(p, id, PT_RANGE_LO_IS_INT, 1)
+    nset(p, id, PT_RANGE_HI_IS_INT, 1)
+    nset(p, id, PT_REST_POS,-1)
+    return id
+}
+
+unsafe fn new_block_expr(p: *mut ParserState, block: Int, line: Int, col: Int) -> Int {
+    let e = alloc_node(p, NK_EXPR, line, col)
+    nset(p, e, EX_KIND, EK_BLOCK)
+    nset(p, e, EX_BLOCK, block)
+    return e
+}
+
+// ---------------------------------------------------------------------------
+// Token helpers
+// ---------------------------------------------------------------------------
+
+// Returns the token at `pos + off`, or the trailing EOF token when past the
+// end. A pending `<<` / `>>` split (type context) is presented as a virtual
+// '<' / '>' at column + 1, mirroring the C++ parser's in-place token rewrite.
+unsafe fn peek(p: *mut ParserState, off: Int) -> Token {
+    // NOTE: never bind `(*p).toks` to a local: H arrays are value types, so
+    // that would deep-copy the whole token array on every lookahead. Index
+    // the field directly (element reads do not copy the array).
+    let n = (*p).toks.len()
+    let i = (*p).pos + off
+    if i >= n {
+        return (*p).toks[n - 1]
+    }
+    if off == 0 {
+        if (*p).split_lt {
+            var t = (*p).toks[i]
+            t.kind = TokKind::Lt
+            t.text = "<"
+            t.col = t.col + 1
+            return t
+        }
+        if (*p).split_gt {
+            var t = (*p).toks[i]
+            t.kind = TokKind::Gt
+            t.text = ">"
+            t.col = t.col + 1
+            return t
+        }
+    }
+    return (*p).toks[i]
+}
+
+unsafe fn advance(p: *mut ParserState) -> Token {
+    let t = peek(p, 0)
+    (*p).last_line = t.line
+    if (*p).split_lt || (*p).split_gt {
+        (*p).split_lt = false
+        (*p).split_gt = false
+        if (*p).pos + 1 < (*p).toks.len() {
+            (*p).pos = (*p).pos + 1
+        }
+        return t
+    }
+    if (*p).pos + 1 < (*p).toks.len() {
+        (*p).pos = (*p).pos + 1
+    }
+    return t
+}
+
+unsafe fn at_line_end(p: *mut ParserState) -> Bool {
+    return check(p, TokKind::RBrace) || check(p, TokKind::Eof) || peek(p, 0).line != (*p).last_line
+}
+
+unsafe fn expr_continue(p: *mut ParserState) -> Bool {
+    return (*p).expr_nesting > 0 || peek(p, 0).line == (*p).last_line
+}
+
+unsafe fn check(p: *mut ParserState, kind: TokKind) -> Bool {
+    return peek(p, 0).kind == kind
+}
+
+unsafe fn check_ident(p: *mut ParserState, name: String) -> Bool {
+    let t = peek(p, 0)
+    return t.kind == TokKind::Ident && t.text == name
+}
+
+unsafe fn match_tok(p: *mut ParserState, kind: TokKind) -> Bool {
+    if check(p, kind) {
+        let _t1 = advance(p)
+        return true
+    }
+    return false
+}
+
+unsafe fn expect(p: *mut ParserState, kind: TokKind, what: String) -> Result<Token, ParseErr> {
+    if !check(p, kind) {
+        let t = peek(p, 0)
+        var expected = what
+        if expected == "" {
+            expected = tok_kind_name(kind)
+        }
+        var msg = "expected " + expected + ", found " + tok_kind_name(t.kind)
+        if t.kind == TokKind::Ident {
+            msg += " '" + t.text + "'"
+        }
+        return Result::Err(ParseErr { line: t.line, col: t.col, message: msg })
+    }
+    return Result::Ok(advance(p))
+}
+
+unsafe fn expect_ident(p: *mut ParserState, what: String) -> Result<Token, ParseErr> {
+    return expect(p, TokKind::Ident, what)
+}
+
+unsafe fn consume_type_lt(p: *mut ParserState) -> Bool {
+    if check(p, TokKind::Lt) {
+        let _t2 = advance(p)
+        return true
+    }
+    if check(p, TokKind::LtLt) {
+        (*p).split_lt = true
+        return true
+    }
+    return false
+}
+
+unsafe fn consume_type_gt(p: *mut ParserState) -> Bool {
+    if check(p, TokKind::Gt) {
+        let _t3 = advance(p)
+        return true
+    }
+    if check(p, TokKind::GtGt) {
+        (*p).split_gt = true
+        return true
+    }
+    return false
+}
+
+unsafe fn nest_enter(p: *mut ParserState) -> Result<Int, ParseErr> {
+    (*p).nest_depth = (*p).nest_depth + 1
+    if (*p).nest_depth > 256 {
+        let t = peek(p, 0)
+        return Result::Err(ParseErr { line: t.line, col: t.col, message: "code is nested too deeply (limit 256)" })
+    }
+    return Result::Ok(0)
+}
+
+unsafe fn nest_leave(p: *mut ParserState) {
+    (*p).nest_depth = (*p).nest_depth - 1
+}
+
+// ---------------------------------------------------------------------------
+// Type level
+// ---------------------------------------------------------------------------
+
+unsafe fn parse_type(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let _t4 = nest_enter(p)?
+    let r = parse_type_inner(p)
+    nest_leave(p)
+    return r
+}
+
+unsafe fn parse_type_inner(p: *mut ParserState) -> Result<Int, ParseErr> {
+    // Raw pointer type: `*const T` / `*mut T`.
+    if check(p, TokKind::Star) {
+        let star = advance(p)
+        var is_mut = false
+        if match_tok(p, TokKind::KwConst) {
+            is_mut = false
+        } else if check_ident(p, "mut") {
+            let _t5 = advance(p)
+            is_mut = true
+        } else {
+            return Result::Err(err_here(p, "expected 'const' or 'mut' after '*' in a raw pointer type"))
+        }
+        let pointee = parse_type(p)?
+        let t = alloc_node(p, NK_TYPE, star.line, star.col)
+        nset(p, t, TY_KIND, TK_POINTER)
+        var nm = "const"
+        if is_mut {
+            nm = "mut"
+        }
+        nset(p, t, TY_NAME, intern(p, nm))
+        nset(p, t, TY_ARGS, list_push(p, 0, pointee))
+        return Result::Ok(t)
+    }
+    let fn_prefix = match_tok(p, TokKind::KwFn)
+    if fn_prefix || check(p, TokKind::LParen) {
+        let loc = peek(p, 0)
+        let _t6 = expect(p, TokKind::LParen, "")?
+        var params = 0
+        if !check(p, TokKind::RParen) {
+            while true {
+                let pt = parse_type(p)?
+                params = list_push(p, params, pt)
+                if match_tok(p, TokKind::Comma) {
+                    if check(p, TokKind::RParen) {
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+        }
+        let _t7 = expect(p, TokKind::RParen, "")?
+        let _t8 = expect(p, TokKind::Arrow, "'->' in function type")?
+        let ret = parse_type(p)?
+        let t = alloc_node(p, NK_TYPE, loc.line, loc.col)
+        nset(p, t, TY_KIND, TK_FUNCTION)
+        nset(p, t, TY_PARAMS, list_reverse(p, params))
+        nset(p, t, TY_RET, ret)
+        return Result::Ok(t)
+    }
+    // Qualified associated type projection: `<Base as Trait>::Item[...]`.
+    if check(p, TokKind::Lt) {
+        let _t9 = advance(p)
+        let base = parse_type(p)?
+        if !check_ident(p, "as") {
+            return Result::Err(err_here(p, "expected 'as' in qualified associated type projection"))
+        }
+        let _t10 = advance(p)
+        let trait_name = expect_ident(p, "trait name")?
+        if !consume_type_gt(p) {
+            return Result::Err(err_here(p, "expected '>' after trait name in qualified associated type projection"))
+        }
+        let _t11 = expect(p, TokKind::ColonColon, "'::' after qualified trait name")?
+        let assoc = expect_ident(p, "associated type name")?
+        let proj = alloc_node(p, NK_TYPE, assoc.line, assoc.col)
+        nset(p, proj, TY_KIND, TK_PROJECTION)
+        nset(p, proj, TY_BASE, base)
+        nset(p, proj, TY_QUALIFIED, 1)
+        nset(p, proj, TY_TRAIT_NAME, intern(p, trait_name.text))
+        nset(p, proj, TY_ASSOC_NAME, intern(p, assoc.text))
+        nset(p, proj, TY_NAME, intern(p, assoc.text))
+        var cur = proj
+        while match_tok(p, TokKind::ColonColon) {
+            let next = expect_ident(p, "associated type name")?
+            let nested = alloc_node(p, NK_TYPE, next.line, next.col)
+            nset(p, nested, TY_KIND, TK_PROJECTION)
+            nset(p, nested, TY_BASE, cur)
+            nset(p, nested, TY_ASSOC_NAME, intern(p, next.text))
+            nset(p, nested, TY_NAME, intern(p, next.text))
+            cur = nested
+        }
+        return Result::Ok(cur)
+    }
+    let id = expect_ident(p, "type name")?
+    let t = alloc_node(p, NK_TYPE, id.line, id.col)
+    nset(p, t, TY_KIND, TK_NAMED)
+    nset(p, t, TY_NAME, intern(p, id.text))
+    // `dyn Trait` trait-object type. `dyn` is contextual.
+    if id.text == "dyn" && check(p, TokKind::Ident) {
+        let trait_name = advance(p)
+        nset(p, t, TY_KIND, TK_DYN)
+        nset(p, t, TY_NAME, intern(p, trait_name.text))
+        return Result::Ok(t)
+    }
+    if consume_type_lt(p) {
+        if check(p, TokKind::Gt) || check(p, TokKind::GtGt) {
+            return Result::Err(err_here(p, "expected type argument"))
+        }
+        var args = 0
+        while true {
+            let at = parse_type(p)?
+            args = list_push(p, args, at)
+            if match_tok(p, TokKind::Comma) {
+                continue
+            }
+            break
+        }
+        nset(p, t, TY_ARGS, list_reverse(p, args))
+        if !consume_type_gt(p) {
+            return Result::Err(err_here(p, "expected '>' to close type arguments"))
+        }
+    }
+    // Unqualified associated type projection: `Type::Item[...]`.
+    if match_tok(p, TokKind::ColonColon) {
+        let assoc = expect_ident(p, "associated type name")?
+        let proj = alloc_node(p, NK_TYPE, assoc.line, assoc.col)
+        nset(p, proj, TY_KIND, TK_PROJECTION)
+        nset(p, proj, TY_BASE, t)
+        nset(p, proj, TY_ASSOC_NAME, intern(p, assoc.text))
+        nset(p, proj, TY_NAME, intern(p, assoc.text))
+        var cur = proj
+        while match_tok(p, TokKind::ColonColon) {
+            let next = expect_ident(p, "associated type name")?
+            let nested = alloc_node(p, NK_TYPE, next.line, next.col)
+            nset(p, nested, TY_KIND, TK_PROJECTION)
+            nset(p, nested, TY_BASE, cur)
+            nset(p, nested, TY_ASSOC_NAME, intern(p, next.text))
+            nset(p, nested, TY_NAME, intern(p, next.text))
+            cur = nested
+        }
+        return Result::Ok(cur)
+    }
+    return Result::Ok(t)
+}
+
+unsafe fn parse_generic_params(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var out = 0
+    if !match_tok(p, TokKind::Lt) {
+        return Result::Ok(0)
+    }
+    if check(p, TokKind::Gt) || check(p, TokKind::GtGt) {
+        return Result::Err(err_here(p, "expected type parameter"))
+    }
+    while true {
+        let name = expect_ident(p, "type parameter name")?
+        let tp = alloc_node(p, NK_TYPE_PARAM, name.line, name.col)
+        nset(p, tp, TP_NAME, intern(p, name.text))
+        if match_tok(p, TokKind::Colon) {
+            var bounds = 0
+            while true {
+                let b = expect_ident(p, "trait name")?
+                bounds = list_push(p, bounds, intern(p, b.text))
+                if !match_tok(p, TokKind::Plus) {
+                    break
+                }
+            }
+            nset(p, tp, TP_BOUNDS, list_reverse(p, bounds))
+        }
+        out = list_push(p, out, tp)
+        if match_tok(p, TokKind::Comma) {
+            if check(p, TokKind::Gt) || check(p, TokKind::GtGt) {
+                break
+            }
+            continue
+        }
+        break
+    }
+    if !consume_type_gt(p) {
+        return Result::Err(err_here(p, "expected '>' to close type parameters"))
+    }
+    return Result::Ok(list_reverse(p, out))
+}
+
+unsafe fn parse_params(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var params = 0
+    let _t12 = expect(p, TokKind::LParen, "")?
+    if !check(p, TokKind::RParen) {
+        while true {
+            if check_ident(p, "var") {
+                let _t13 = advance(p)
+            }
+            let name = expect_ident(p, "parameter name")?
+            let prm = alloc_node(p, NK_PARAM, name.line, name.col)
+            nset(p, prm, PARAM_NAME, intern(p, name.text))
+            if name.text == "self" && !check(p, TokKind::Colon) {
+                nset(p, prm, PARAM_IS_SELF, 1)
+            } else {
+                let _t14 = expect(p, TokKind::Colon, "':' after parameter name")?
+                let ty = parse_type(p)?
+                nset(p, prm, PARAM_TYPE, ty)
+            }
+            params = list_push(p, params, prm)
+            if match_tok(p, TokKind::Comma) {
+                if check(p, TokKind::RParen) {
+                    break
+                }
+                continue
+            }
+            break
+        }
+    }
+    let _t15 = expect(p, TokKind::RParen, "")?
+    return Result::Ok(list_reverse(p, params))
+}
+
+// ---------------------------------------------------------------------------
+// Attributes
+// ---------------------------------------------------------------------------
+
+unsafe fn skip_to_bracket(p: *mut ParserState) {
+    var depth = 0
+    while !check(p, TokKind::Eof) {
+        if check(p, TokKind::RBracket) && depth == 0 {
+            break
+        }
+        if check(p, TokKind::LParen) || check(p, TokKind::LBracket) || check(p, TokKind::LBrace) {
+            depth += 1
+        } else if check(p, TokKind::RParen) || check(p, TokKind::RBracket) || check(p, TokKind::RBrace) {
+            if depth > 0 {
+                depth -= 1
+            }
+        }
+        let _t16 = advance(p)
+    }
+}
+
+unsafe fn parse_attributes(p: *mut ParserState) -> Result<ItemAttrs, ParseErr> {
+    var attrs = empty_attrs()
+    while check(p, TokKind::Hash) {
+        let hash = advance(p)
+        attrs.any = true
+        attrs.loc_line = hash.line
+        attrs.loc_col = hash.col
+        let _t17 = expect(p, TokKind::LBracket, "'[' after '#'")?
+        let name = expect_ident(p, "attribute name")?
+        if name.text == "panic_handler" || name.text == "global_allocator" {
+            if check(p, TokKind::LParen) {
+                return Result::Err(err_here(p, "attribute '#[" + name.text + "]' takes no arguments"))
+            }
+            let _t18 = expect(p, TokKind::RBracket, "']' to close attribute")?
+            if name.text == "panic_handler" {
+                if attrs.panic_handler {
+                    return Result::Err(err_tok(name, "duplicate '#[panic_handler]' attribute"))
+                }
+                attrs.panic_handler = true
+                attrs.panic_loc_line = hash.line
+                attrs.panic_loc_col = hash.col
+            } else {
+                if attrs.global_allocator {
+                    return Result::Err(err_tok(name, "duplicate '#[global_allocator]' attribute"))
+                }
+                attrs.global_allocator = true
+                attrs.global_loc_line = hash.line
+                attrs.global_loc_col = hash.col
+            }
+            continue
+        }
+        if name.text == "link_name" {
+            if attrs.link_count == 0 {
+                attrs.link_loc_line = hash.line
+                attrs.link_loc_col = hash.col
+            }
+            attrs.link_count += 1
+            let first = attrs.link_count == 1
+            if match_tok(p, TokKind::Eq) {
+                if check(p, TokKind::StringLit) {
+                    let sym = advance(p)
+                    if first {
+                        attrs.link_has_value = true
+                        attrs.link_string_value = true
+                        attrs.link_value = sym.text
+                    }
+                    if !check(p, TokKind::RBracket) {
+                        if first {
+                            attrs.link_string_value = false
+                            attrs.link_value = ""
+                        }
+                        skip_to_bracket(p)
+                    }
+                } else if !check(p, TokKind::RBracket) {
+                    if first {
+                        attrs.link_has_value = true
+                        attrs.link_string_value = false
+                    }
+                    skip_to_bracket(p)
+                }
+            } else if !check(p, TokKind::RBracket) {
+                if first {
+                    attrs.link_has_value = true
+                    attrs.link_string_value = false
+                }
+                skip_to_bracket(p)
+            }
+            let _t19 = expect(p, TokKind::RBracket, "']' to close #[link_name] attribute")?
+            continue
+        }
+        if name.text != "repr" {
+            return Result::Err(err_tok(name, "unknown attribute '" + name.text + "' (supported: #[repr(...)], #[link_name = \"...\"], #[panic_handler], #[global_allocator])"))
+        }
+        if attrs.repr_loc_line == 0 {
+            attrs.repr_loc_line = hash.line
+            attrs.repr_loc_col = hash.col
+        }
+        let _t20 = expect(p, TokKind::LParen, "'(' after 'repr'")?
+        if check(p, TokKind::RParen) {
+            return Result::Err(err_here(p, "expected a repr hint such as 'C', 'packed', or 'align(N)'"))
+        }
+        while true {
+            let hint = expect_ident(p, "repr hint")?
+            if hint.text == "C" {
+                if attrs.c {
+                    return Result::Err(err_tok(hint, "duplicate representation hint 'C'"))
+                }
+                attrs.c = true
+            } else if hint.text == "packed" {
+                if check(p, TokKind::LParen) {
+                    return Result::Err(err_here(p, "repr(packed(N)) is not supported; use 'repr(packed)'"))
+                }
+                if attrs.packed {
+                    return Result::Err(err_tok(hint, "duplicate representation hint 'packed'"))
+                }
+                attrs.packed = true
+            } else if hint.text == "align" {
+                if !check(p, TokKind::LParen) {
+                    return Result::Err(err_here(p, "expected '(' after 'align' in repr attribute"))
+                }
+                let _t21 = advance(p)
+                if !check(p, TokKind::IntLit) {
+                    return Result::Err(err_here(p, "expected an integer alignment in repr(align(N))"))
+                }
+                let num = advance(p)
+                let v = num.int_value
+                if v <= 0 || (v & (v - 1)) != 0 || v > 4096 {
+                    return Result::Err(err_tok(num, "repr(align(N)) requires a positive power-of-two alignment (1, 2, 4, ... up to 4096)"))
+                }
+                let _t22 = expect(p, TokKind::RParen, "')' after alignment in repr(align(N))")?
+                if attrs.align != 0 {
+                    return Result::Err(err_tok(hint, "duplicate 'align' repr hint"))
+                }
+                attrs.align = v
+            } else {
+                return Result::Err(err_tok(hint, "unknown repr hint '" + hint.text + "' (expected 'C', 'packed', or 'align(N)')"))
+            }
+            if match_tok(p, TokKind::Comma) {
+                continue
+            }
+            break
+        }
+        let _t23 = expect(p, TokKind::RParen, "')' to close #[repr(...)]")?
+        let _t24 = expect(p, TokKind::RBracket, "']' to close attribute")?
+    }
+    return Result::Ok(attrs)
+}
+
+// ---------------------------------------------------------------------------
+// Items
+// ---------------------------------------------------------------------------
+
+unsafe fn make_hooks(p: *mut ParserState, attrs: ItemAttrs) -> Int {
+    let h = alloc_node(p, NK_HOOKS, 0, 0)
+    var pv = 0
+    if attrs.panic_handler {
+        pv = 1
+    }
+    var gv = 0
+    if attrs.global_allocator {
+        gv = 1
+    }
+    var loc_line = attrs.global_loc_line
+    var loc_col = attrs.global_loc_col
+    if attrs.panic_handler {
+        loc_line = attrs.panic_loc_line
+        loc_col = attrs.panic_loc_col
+    }
+    nset(p, h, HK_PANIC, pv)
+    nset(p, h, HK_GLOBAL, gv)
+    nset(p, h, HK_LOC_LINE, loc_line)
+    nset(p, h, HK_LOC_COL, loc_col)
+    nset(p, h, HK_LINK_COUNT, attrs.link_count)
+    var hv = 0
+    if attrs.link_has_value {
+        hv = 1
+    }
+    nset(p, h, HK_LINK_HAS_VALUE, hv)
+    var sv = 0
+    if attrs.link_string_value {
+        sv = 1
+    }
+    nset(p, h, HK_LINK_STRING_VALUE, sv)
+    nset(p, h, HK_LINK_VALUE, intern(p, attrs.link_value))
+    nset(p, h, HK_LINK_LOC_LINE, attrs.link_loc_line)
+    nset(p, h, HK_LINK_LOC_COL, attrs.link_loc_col)
+    return h
+}
+
+unsafe fn reject_repr(p: *mut ParserState, has_repr: Bool) -> Result<Int, ParseErr> {
+    if has_repr {
+        return Result::Err(err_here(p, "attribute '#[repr(...)]' is only supported on struct and enum declarations"))
+    }
+    return Result::Ok(0)
+}
+
+unsafe fn attach_fn_attrs(p: *mut ParserState, fnode: Int, attrs: ItemAttrs, has_repr: Bool, hooks: Int) -> Result<Int, ParseErr> {
+    if has_repr {
+        return Result::Err(err_here(p, "attribute '#[repr(...)]' is only supported on struct and enum declarations"))
+    }
+    var pv = 0
+    if attrs.panic_handler {
+        pv = 1
+    }
+    var gv = 0
+    if attrs.global_allocator {
+        gv = 1
+    }
+    var loc_line = attrs.global_loc_line
+    var loc_col = attrs.global_loc_col
+    if attrs.panic_handler {
+        loc_line = attrs.panic_loc_line
+        loc_col = attrs.panic_loc_col
+    }
+    nset(p, fnode, FN_ATTR_PANIC, pv)
+    nset(p, fnode, FN_ATTR_GLOBAL, gv)
+    nset(p, fnode, FN_ATTR_LOC_LINE, loc_line)
+    nset(p, fnode, FN_ATTR_LOC_COL, loc_col)
+    nset(p, fnode, FN_LINK, hooks)
+    return Result::Ok(fnode)
+}
+
+unsafe fn prog_append(p: *mut ParserState, prog: Int, slot: Int, item: Int) {
+    let head = nget(p, prog, slot)
+    nset(p, prog, slot, list_push(p, head, item))
+}
+
+unsafe fn parse_item(p: *mut ParserState, prog: Int) -> Result<Int, ParseErr> {
+    if check_ident(p, "pub") {
+        let _t25 = advance(p)
+    }
+    let attrs = parse_attributes(p)?
+    var has_repr = false
+    if attrs.c || attrs.packed || attrs.align > 0 {
+        has_repr = true
+    }
+    let hooks = make_hooks(p, attrs)
+    if check_ident(p, "unsafe") {
+        if peek(p, 1).kind != TokKind::KwFn {
+            return Result::Err(err_here(p, "expected 'fn' after 'unsafe' at top level (unsafe blocks are expressions: 'unsafe { ... }')"))
+        }
+        let fnode = parse_fn_decl(p, true)?
+        let _t26 = attach_fn_attrs(p, fnode, attrs, has_repr, hooks)?
+        prog_append(p, prog, PROG_FUNCTIONS, fnode)
+        return Result::Ok(fnode)
+    }
+    let k = peek(p, 0).kind
+    if k == TokKind::KwImport {
+        let _t27 = reject_repr(p, has_repr)?
+        let d = parse_import(p)?
+        nset(p, d, IMP_HOOKS, hooks)
+        prog_append(p, prog, PROG_IMPORTS, d)
+        return Result::Ok(d)
+    }
+    if k == TokKind::KwFn {
+        let fnode = parse_fn_decl(p, true)?
+        let _t28 = attach_fn_attrs(p, fnode, attrs, has_repr, hooks)?
+        prog_append(p, prog, PROG_FUNCTIONS, fnode)
+        return Result::Ok(fnode)
+    }
+    if k == TokKind::KwExtern {
+        let _t29 = reject_repr(p, has_repr)?
+        let fnode = parse_extern_fn_decl(p)?
+        let _t30 = attach_fn_attrs(p, fnode, attrs, has_repr, hooks)?
+        prog_append(p, prog, PROG_FUNCTIONS, fnode)
+        return Result::Ok(fnode)
+    }
+    if k == TokKind::KwStruct {
+        let d = parse_struct_decl(p)?
+        var cv = 0
+        if attrs.c {
+            cv = 1
+        }
+        nset(p, d, ST_REPR_C, cv)
+        var pv = 0
+        if attrs.packed {
+            pv = 1
+        }
+        nset(p, d, ST_REPR_PACKED, pv)
+        nset(p, d, ST_REPR_ALIGN, attrs.align)
+        nset(p, d, ST_HOOKS, hooks)
+        prog_append(p, prog, PROG_STRUCTS, d)
+        return Result::Ok(d)
+    }
+    if k == TokKind::KwEnum {
+        let d = parse_enum_decl(p)?
+        var cv = 0
+        if attrs.c {
+            cv = 1
+        }
+        nset(p, d, EN_REPR_C, cv)
+        var pv = 0
+        if attrs.packed {
+            pv = 1
+        }
+        nset(p, d, EN_REPR_PACKED, pv)
+        nset(p, d, EN_REPR_ALIGN, attrs.align)
+        nset(p, d, EN_HOOKS, hooks)
+        prog_append(p, prog, PROG_ENUMS, d)
+        return Result::Ok(d)
+    }
+    if k == TokKind::KwImpl {
+        let _t31 = reject_repr(p, has_repr)?
+        let d = parse_impl_decl(p)?
+        nset(p, d, IM_HOOKS, hooks)
+        prog_append(p, prog, PROG_IMPLS, d)
+        return Result::Ok(d)
+    }
+    if k == TokKind::KwTrait {
+        let _t32 = reject_repr(p, has_repr)?
+        let d = parse_trait_decl(p)?
+        nset(p, d, TR_HOOKS, hooks)
+        prog_append(p, prog, PROG_TRAITS, d)
+        return Result::Ok(d)
+    }
+    if k == TokKind::KwConst {
+        let _t33 = reject_repr(p, has_repr)?
+        let d = parse_const_decl(p)?
+        nset(p, d, CO_HOOKS, hooks)
+        prog_append(p, prog, PROG_CONSTS, d)
+        return Result::Ok(d)
+    }
+    if k == TokKind::KwType {
+        let _t34 = reject_repr(p, has_repr)?
+        let d = parse_type_alias_decl(p)?
+        nset(p, d, TA_HOOKS, hooks)
+        prog_append(p, prog, PROG_ALIASES, d)
+        return Result::Ok(d)
+    }
+    if k == TokKind::KwTest {
+        let _t35 = reject_repr(p, has_repr)?
+        let d = parse_test_decl(p)?
+        nset(p, d, TE_HOOKS, hooks)
+        prog_append(p, prog, PROG_TESTS, d)
+        return Result::Ok(d)
+    }
+    if k == TokKind::Semicolon {
+        let _t36 = reject_repr(p, has_repr)?
+        if attrs.any {
+            return Result::Err(err_here(p, "attribute is not attached to a declaration"))
+        }
+        let _t37 = advance(p)
+        return Result::Ok(0)
+    }
+    let t = peek(p, 0)
+    var msg = "expected top-level declaration, found " + tok_kind_name(t.kind)
+    if t.kind == TokKind::Ident {
+        msg += " '" + t.text + "'"
+    }
+    return Result::Err(err_tok(t, msg))
+}
+
+unsafe fn parse_program(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let prog = alloc_node(p, NK_PROGRAM, 1, 1)
+    while !check(p, TokKind::Eof) {
+        let _t38 = parse_item(p, prog)?
+    }
+    var s = PROG_STRUCTS
+    while s <= PROG_TESTS {
+        nset(p, prog, s, list_reverse(p, nget(p, prog, s)))
+        s += 1
+    }
+    if (*p).oom {
+        return Result::Err(ParseErr { line: 1, col: 1, message: "internal error: AST arena exhausted" })
+    }
+    return Result::Ok(prog)
+}
+
+unsafe fn parse_import(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwImport, "")?
+    let d = alloc_node(p, NK_IMPORT, kw.line, kw.col)
+    if check(p, TokKind::StringLit) {
+        let t = advance(p)
+        nset(p, d, IMP_PATH, intern(p, t.text))
+    } else if check(p, TokKind::Ident) {
+        let t = advance(p)
+        nset(p, d, IMP_PATH, intern(p, t.text))
+    } else {
+        return Result::Err(err_here(p, "expected import path string or identifier"))
+    }
+    let _t39 = match_tok(p, TokKind::Semicolon)
+    return Result::Ok(d)
+}
+
+unsafe fn parse_fn_decl(p: *mut ParserState, require_body: Bool) -> Result<Int, ParseErr> {
+    var is_unsafe = false
+    if check_ident(p, "unsafe") {
+        let _t40 = advance(p)
+        is_unsafe = true
+    }
+    let kw = expect(p, TokKind::KwFn, "")?
+    let name = expect_ident(p, "function name")?
+    let fnode = alloc_node(p, NK_FN, kw.line, kw.col)
+    nset(p, fnode, FN_NAME, intern(p, name.text))
+    var uv = 0
+    if is_unsafe {
+        uv = 1
+    }
+    nset(p, fnode, FN_IS_UNSAFE, uv)
+    let tps = parse_generic_params(p)?
+    nset(p, fnode, FN_TYPE_PARAMS, tps)
+    let params = parse_params(p)?
+    nset(p, fnode, FN_PARAMS, params)
+    if match_tok(p, TokKind::Arrow) {
+        let rt = parse_type(p)?
+        nset(p, fnode, FN_RET_TYPE, rt)
+    }
+    if require_body {
+        let body = parse_block(p)?
+        nset(p, fnode, FN_BODY, body)
+    } else {
+        if check(p, TokKind::LBrace) {
+            let body = parse_block(p)?
+            nset(p, fnode, FN_BODY, body)
+        } else if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
+            return Result::Err(err_here(p, "expected ';' or a newline after trait method signature"))
+        }
+    }
+    return Result::Ok(fnode)
+}
+
+unsafe fn parse_extern_fn_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwExtern, "")?
+    if !check(p, TokKind::StringLit) {
+        return Result::Err(err_here(p, "expected ABI string after 'extern'"))
+    }
+    let abi = advance(p)
+    let _t41 = expect(p, TokKind::KwFn, "")?
+    let name = expect_ident(p, "function name")?
+    let fnode = alloc_node(p, NK_FN, kw.line, kw.col)
+    nset(p, fnode, FN_NAME, intern(p, name.text))
+    nset(p, fnode, FN_IS_EXTERN, 1)
+    nset(p, fnode, FN_EXTERN_ABI, intern(p, abi.text))
+    let tps = parse_generic_params(p)?
+    nset(p, fnode, FN_TYPE_PARAMS, tps)
+    let params = parse_params(p)?
+    nset(p, fnode, FN_PARAMS, params)
+    if match_tok(p, TokKind::Arrow) {
+        let rt = parse_type(p)?
+        nset(p, fnode, FN_RET_TYPE, rt)
+    }
+    if check(p, TokKind::LBrace) {
+        let body = parse_block(p)?
+        nset(p, fnode, FN_BODY, body)
+    }
+    if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
+        return Result::Err(err_here(p, "expected ';' or a newline after extern function declaration"))
+    }
+    return Result::Ok(fnode)
+}
+
+unsafe fn parse_struct_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwStruct, "")?
+    let name = expect_ident(p, "struct name")?
+    let d = alloc_node(p, NK_STRUCT, kw.line, kw.col)
+    nset(p, d, ST_NAME, intern(p, name.text))
+    let tps = parse_generic_params(p)?
+    nset(p, d, ST_TYPE_PARAMS, tps)
+    let _t42 = expect(p, TokKind::LBrace, "'{' after struct name")?
+    var fields = 0
+    while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
+        let fname = expect_ident(p, "field name")?
+        let _t43 = expect(p, TokKind::Colon, "':' after field name")?
+        let f = alloc_node(p, NK_STRUCT_FIELD, fname.line, fname.col)
+        nset(p, f, SF_NAME, intern(p, fname.text))
+        let ty = parse_type(p)?
+        nset(p, f, SF_TYPE, ty)
+        fields = list_push(p, fields, f)
+        if !match_tok(p, TokKind::Comma) {
+            break
+        }
+    }
+    nset(p, d, ST_FIELDS, list_reverse(p, fields))
+    let _t44 = expect(p, TokKind::RBrace, "'}' after struct fields")?
+    return Result::Ok(d)
+}
+
+unsafe fn parse_enum_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwEnum, "")?
+    let name = expect_ident(p, "enum name")?
+    let d = alloc_node(p, NK_ENUM, kw.line, kw.col)
+    nset(p, d, EN_NAME, intern(p, name.text))
+    let tps = parse_generic_params(p)?
+    nset(p, d, EN_TYPE_PARAMS, tps)
+    let _t45 = expect(p, TokKind::LBrace, "'{' after enum name")?
+    var variants = 0
+    while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
+        let vname = expect_ident(p, "variant name")?
+        let v = alloc_node(p, NK_ENUM_VARIANT, vname.line, vname.col)
+        nset(p, v, EV_NAME, intern(p, vname.text))
+        if match_tok(p, TokKind::LParen) {
+            var fts = 0
+            if !check(p, TokKind::RParen) {
+                while true {
+                    let ft = parse_type(p)?
+                    fts = list_push(p, fts, ft)
+                    if match_tok(p, TokKind::Comma) {
+                        if check(p, TokKind::RParen) {
+                            break
+                        }
+                        continue
+                    }
+                    break
+                }
+            }
+            nset(p, v, EV_FIELD_TYPES, list_reverse(p, fts))
+            let _t46 = expect(p, TokKind::RParen, "")?
+        }
+        variants = list_push(p, variants, v)
+        if !match_tok(p, TokKind::Comma) {
+            break
+        }
+    }
+    nset(p, d, EN_VARIANTS, list_reverse(p, variants))
+    let _t47 = expect(p, TokKind::RBrace, "'}' after enum variants")?
+    return Result::Ok(d)
+}
+
+unsafe fn parse_impl_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwImpl, "")?
+    let d = alloc_node(p, NK_IMPL, kw.line, kw.col)
+    let tps = parse_generic_params(p)?
+    nset(p, d, IM_TYPE_PARAMS, tps)
+    let first = parse_type(p)?
+    if match_tok(p, TokKind::KwFor) {
+        let fk = nget(p, first, TY_KIND)
+        let fargs = nget(p, first, TY_ARGS)
+        if fk != TK_NAMED || fargs != 0 {
+            return Result::Err(err_tok(kw, "expected a trait name before 'for' in impl"))
+        }
+        nset(p, d, IM_TRAIT_NAME, nget(p, first, TY_NAME))
+        let target = parse_type(p)?
+        nset(p, d, IM_TARGET, target)
+    } else {
+        nset(p, d, IM_TARGET, first)
+    }
+    let _t48 = expect(p, TokKind::LBrace, "'{' after impl header")?
+    var assoc = 0
+    var methods = 0
+    while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
+        if check(p, TokKind::Semicolon) {
+            let _t49 = advance(p)
+            continue
+        }
+        if check(p, TokKind::KwType) {
+            let _t50 = advance(p)
+            let name = expect_ident(p, "associated type name")?
+            let b = alloc_node(p, NK_ASSOC_BINDING, name.line, name.col)
+            nset(p, b, AB_NAME, intern(p, name.text))
+            let _t51 = expect(p, TokKind::Eq, "'=' in associated type binding")?
+            let ty = parse_type(p)?
+            nset(p, b, AB_TYPE, ty)
+            if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
+                return Result::Err(err_here(p, "expected ';' or a newline after associated type binding"))
+            }
+            assoc = list_push(p, assoc, b)
+            continue
+        }
+        let m = parse_fn_decl(p, true)?
+        methods = list_push(p, methods, m)
+    }
+    nset(p, d, IM_ASSOC_TYPES, list_reverse(p, assoc))
+    nset(p, d, IM_METHODS, list_reverse(p, methods))
+    let _t52 = expect(p, TokKind::RBrace, "'}' after impl methods")?
+    return Result::Ok(d)
+}
+
+unsafe fn parse_trait_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwTrait, "")?
+    let name = expect_ident(p, "trait name")?
+    let d = alloc_node(p, NK_TRAIT, kw.line, kw.col)
+    nset(p, d, TR_NAME, intern(p, name.text))
+    if check(p, TokKind::Lt) {
+        return Result::Err(err_here(p, "generic traits are not supported yet"))
+    }
+    let _t53 = expect(p, TokKind::LBrace, "'{' after trait name")?
+    var assoc = 0
+    var methods = 0
+    while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
+        if check(p, TokKind::Semicolon) {
+            let _t54 = advance(p)
+            continue
+        }
+        if check(p, TokKind::KwType) {
+            let _t55 = advance(p)
+            let aname = expect_ident(p, "associated type name")?
+            let a = alloc_node(p, NK_ASSOC_TYPE, aname.line, aname.col)
+            nset(p, a, AT_NAME, intern(p, aname.text))
+            if match_tok(p, TokKind::Colon) {
+                var bounds = 0
+                while true {
+                    let b = expect_ident(p, "trait name")?
+                    bounds = list_push(p, bounds, intern(p, b.text))
+                    if !match_tok(p, TokKind::Plus) {
+                        break
+                    }
+                }
+                nset(p, a, AT_BOUNDS, list_reverse(p, bounds))
+            }
+            if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
+                return Result::Err(err_here(p, "expected ';' or a newline after associated type declaration"))
+            }
+            assoc = list_push(p, assoc, a)
+            continue
+        }
+        let m = parse_fn_decl(p, false)?
+        methods = list_push(p, methods, m)
+    }
+    nset(p, d, TR_ASSOC_TYPES, list_reverse(p, assoc))
+    nset(p, d, TR_METHODS, list_reverse(p, methods))
+    let _t56 = expect(p, TokKind::RBrace, "'}' after trait methods")?
+    return Result::Ok(d)
+}
+
+unsafe fn parse_const_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwConst, "")?
+    let name = expect_ident(p, "constant name")?
+    let d = alloc_node(p, NK_CONST, kw.line, kw.col)
+    nset(p, d, CO_NAME, intern(p, name.text))
+    if match_tok(p, TokKind::Colon) {
+        let ty = parse_type(p)?
+        nset(p, d, CO_TYPE_ANN, ty)
+    }
+    let _t57 = expect(p, TokKind::Eq, "'=' in const declaration")?
+    let val = parse_expr(p)?
+    nset(p, d, CO_VALUE, val)
+    if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
+        return Result::Err(err_here(p, "expected ';' or a newline after const declaration"))
+    }
+    return Result::Ok(d)
+}
+
+unsafe fn parse_type_alias_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwType, "")?
+    let name = expect_ident(p, "type alias name")?
+    let d = alloc_node(p, NK_TYPE_ALIAS, kw.line, kw.col)
+    nset(p, d, TA_NAME, intern(p, name.text))
+    if check(p, TokKind::Lt) {
+        return Result::Err(err_here(p, "generic type aliases are not supported yet"))
+    }
+    let _t58 = expect(p, TokKind::Eq, "'=' in type alias")?
+    let target = parse_type(p)?
+    nset(p, d, TA_TARGET, target)
+    if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
+        return Result::Err(err_here(p, "expected ';' or a newline after type alias"))
+    }
+    return Result::Ok(d)
+}
+
+unsafe fn parse_test_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwTest, "")?
+    let d = alloc_node(p, NK_TEST, kw.line, kw.col)
+    if !check(p, TokKind::StringLit) {
+        return Result::Err(err_here(p, "expected test name string"))
+    }
+    let name = advance(p)
+    nset(p, d, TE_NAME, intern(p, name.text))
+    let body = parse_block(p)?
+    nset(p, d, TE_BODY, body)
+    return Result::Ok(d)
+}
+
+// ---------------------------------------------------------------------------
+// Blocks and statements
+// ---------------------------------------------------------------------------
+
+unsafe fn parse_block(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let _t59 = nest_enter(p)?
+    let r = parse_block_inner(p)
+    nest_leave(p)
+    return r
+}
+
+unsafe fn is_block_like(p: *mut ParserState, e: Int) -> Bool {
+    let k = nget(p, e, EX_KIND)
+    return k == EK_BLOCK || k == EK_IF || k == EK_MATCH
+}
+
+unsafe fn parse_block_inner(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let open = expect(p, TokKind::LBrace, "")?
+    let b = alloc_node(p, NK_BLOCK, open.line, open.col)
+    var stmts = 0
+    while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
+        if match_tok(p, TokKind::Semicolon) {
+            continue
+        }
+        if check(p, TokKind::KwLet) {
+            let s = parse_let_stmt(p, false)?
+            stmts = list_push(p, stmts, s)
+            continue
+        }
+        if check(p, TokKind::KwVar) {
+            let s = parse_let_stmt(p, true)?
+            stmts = list_push(p, stmts, s)
+            continue
+        }
+        if check(p, TokKind::KwReturn) {
+            let s = parse_return_stmt(p)?
+            stmts = list_push(p, stmts, s)
+            continue
+        }
+        if check(p, TokKind::KwBreak) {
+            let s = parse_break_stmt(p)?
+            stmts = list_push(p, stmts, s)
+            continue
+        }
+        if check(p, TokKind::KwContinue) {
+            let s = parse_continue_stmt(p)?
+            stmts = list_push(p, stmts, s)
+            continue
+        }
+        if check(p, TokKind::KwWhile) {
+            let s = parse_while_stmt(p)?
+            stmts = list_push(p, stmts, s)
+            let _t60 = match_tok(p, TokKind::Semicolon)
+            continue
+        }
+        if check(p, TokKind::KwFor) {
+            let s = parse_for_stmt(p)?
+            stmts = list_push(p, stmts, s)
+            let _t61 = match_tok(p, TokKind::Semicolon)
+            continue
+        }
+        if check(p, TokKind::KwLoop) {
+            let s = parse_loop_stmt(p)?
+            stmts = list_push(p, stmts, s)
+            let _t62 = match_tok(p, TokKind::Semicolon)
+            continue
+        }
+        let e = parse_expr(p)?
+        if match_tok(p, TokKind::Semicolon) {
+            let s = alloc_node(p, NK_STMT, nget(p, e, S_LINE), nget(p, e, S_COL))
+            nset(p, s, SM_KIND, SK_EXPR)
+            nset(p, s, SM_EXPR, e)
+            stmts = list_push(p, stmts, s)
+            continue
+        }
+        if check(p, TokKind::RBrace) {
+            nset(p, b, BL_TAIL, e)
+            break
+        }
+        if is_block_like(p, e) {
+            let s = alloc_node(p, NK_STMT, nget(p, e, S_LINE), nget(p, e, S_COL))
+            nset(p, s, SM_KIND, SK_EXPR)
+            nset(p, s, SM_EXPR, e)
+            stmts = list_push(p, stmts, s)
+            continue
+        }
+        if at_line_end(p) {
+            let s = alloc_node(p, NK_STMT, nget(p, e, S_LINE), nget(p, e, S_COL))
+            nset(p, s, SM_KIND, SK_EXPR)
+            nset(p, s, SM_EXPR, e)
+            stmts = list_push(p, stmts, s)
+            continue
+        }
+        return Result::Err(err_here(p, "expected ';' after expression"))
+    }
+    nset(p, b, BL_STMTS, list_reverse(p, stmts))
+    let _t63 = expect(p, TokKind::RBrace, "'}'")?
+    return Result::Ok(b)
+}
+
+unsafe fn parse_let_stmt(p: *mut ParserState, is_var: Bool) -> Result<Int, ParseErr> {
+    let kw = advance(p)
+    let name = expect_ident(p, "variable name")?
+    let s = alloc_node(p, NK_STMT, kw.line, kw.col)
+    if is_var {
+        nset(p, s, SM_KIND, SK_VAR)
+    } else {
+        nset(p, s, SM_KIND, SK_LET)
+    }
+    nset(p, s, SM_NAME, intern(p, name.text))
+    if match_tok(p, TokKind::Colon) {
+        let ty = parse_type(p)?
+        nset(p, s, SM_TYPE_ANN, ty)
+    }
+    let _t64 = expect(p, TokKind::Eq, "'=' in variable declaration")?
+    let e = parse_expr(p)?
+    nset(p, s, SM_EXPR, e)
+    if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
+        return Result::Err(err_here(p, "expected ';' or a newline after variable declaration"))
+    }
+    return Result::Ok(s)
+}
+
+unsafe fn parse_return_stmt(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = advance(p)
+    let s = alloc_node(p, NK_STMT, kw.line, kw.col)
+    nset(p, s, SM_KIND, SK_RETURN)
+    if !check(p, TokKind::Semicolon) && !check(p, TokKind::RBrace) && peek(p, 0).line == kw.line {
+        let e = parse_expr(p)?
+        nset(p, s, SM_EXPR, e)
+    }
+    if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
+        return Result::Err(err_here(p, "expected ';' or a newline after return statement"))
+    }
+    return Result::Ok(s)
+}
+
+unsafe fn parse_break_stmt(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = advance(p)
+    let s = alloc_node(p, NK_STMT, kw.line, kw.col)
+    nset(p, s, SM_KIND, SK_BREAK)
+    if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
+        return Result::Err(err_here(p, "expected ';' or a newline after break"))
+    }
+    return Result::Ok(s)
+}
+
+unsafe fn parse_continue_stmt(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = advance(p)
+    let s = alloc_node(p, NK_STMT, kw.line, kw.col)
+    nset(p, s, SM_KIND, SK_CONTINUE)
+    if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
+        return Result::Err(err_here(p, "expected ';' or a newline after continue"))
+    }
+    return Result::Ok(s)
+}
+
+unsafe fn parse_while_stmt(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = advance(p)
+    if check(p, TokKind::KwLet) {
+        return parse_while_let_stmt(p, kw)
+    }
+    let s = alloc_node(p, NK_STMT, kw.line, kw.col)
+    nset(p, s, SM_KIND, SK_WHILE)
+    let cond = parse_expr_no_struct(p)?
+    nset(p, s, SM_EXPR, cond)
+    let body = parse_block(p)?
+    nset(p, s, SM_BLOCK, body)
+    return Result::Ok(s)
+}
+
+// `while let pattern = expr { body }` desugars to
+//   loop { match expr { pattern => body, _ => break } }
+unsafe fn parse_while_let_stmt(p: *mut ParserState, kw: Token) -> Result<Int, ParseErr> {
+    advance(p) // 'let'
+    let pat = parse_pattern(p)?
+    if check(p, TokKind::KwIf) {
+        return Result::Err(err_here(p, "match guards are not supported in 'while let'; use a loop and match instead"))
+    }
+    let _t65 = expect(p, TokKind::Eq, "'=' after 'while let' pattern")?
+    let scrutinee = parse_expr_no_struct(p)?
+    if check(p, TokKind::KwIf) {
+        return Result::Err(err_here(p, "match guards are not supported in 'while let'; use a loop and match instead"))
+    }
+    let body = parse_block(p)?
+
+    let m = alloc_node(p, NK_EXPR, kw.line, kw.col)
+    nset(p, m, EX_KIND, EK_MATCH)
+    nset(p, m, EX_A, scrutinee)
+    nset(p, m, EX_MATCH_SUGAR, MS_WHILE_LET)
+
+    let body_arm = alloc_node(p, NK_ARM, nget(p, pat, S_LINE), nget(p, pat, S_COL))
+    nset(p, body_arm, ARM_PATTERN, pat)
+    let body_expr = new_block_expr(p, body, nget(p, body, S_LINE), nget(p, body, S_COL))
+    nset(p, body_arm, ARM_BODY, body_expr)
+    var arms = list_push(p, 0, body_arm)
+
+    let exit_block = alloc_node(p, NK_BLOCK, kw.line, kw.col)
+    let brk = alloc_node(p, NK_STMT, kw.line, kw.col)
+    nset(p, brk, SM_KIND, SK_BREAK)
+    nset(p, exit_block, BL_STMTS, list_push(p, 0, brk))
+    let exit_arm = alloc_node(p, NK_ARM, kw.line, kw.col)
+    nset(p, exit_arm, ARM_SYNTHETIC, 1)
+    let wild = new_pattern(p, kw.line, kw.col)
+    nset(p, wild, PT_KIND, PK_WILDCARD)
+    nset(p, exit_arm, ARM_PATTERN, wild)
+    let exit_expr = new_block_expr(p, exit_block, kw.line, kw.col)
+    nset(p, exit_arm, ARM_BODY, exit_expr)
+    arms = list_push(p, arms, exit_arm)
+    nset(p, m, EX_ARMS, list_reverse(p, arms))
+
+    let loop_stmt = alloc_node(p, NK_STMT, kw.line, kw.col)
+    nset(p, loop_stmt, SM_KIND, SK_LOOP)
+    let loop_block = alloc_node(p, NK_BLOCK, kw.line, kw.col)
+    let match_stmt = alloc_node(p, NK_STMT, kw.line, kw.col)
+    nset(p, match_stmt, SM_KIND, SK_EXPR)
+    nset(p, match_stmt, SM_EXPR, m)
+    nset(p, loop_block, BL_STMTS, list_push(p, 0, match_stmt))
+    nset(p, loop_stmt, SM_BLOCK, loop_block)
+    return Result::Ok(loop_stmt)
+}
+
+unsafe fn parse_for_stmt(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = advance(p)
+    let name = expect_ident(p, "loop variable name")?
+    let _t66 = expect(p, TokKind::KwIn, "'in' in for loop")?
+    let s = alloc_node(p, NK_STMT, kw.line, kw.col)
+    nset(p, s, SM_KIND, SK_FOR)
+    nset(p, s, SM_ITER_NAME, intern(p, name.text))
+    let iter = parse_expr_no_struct(p)?
+    nset(p, s, SM_ITER_EXPR, iter)
+    let body = parse_block(p)?
+    nset(p, s, SM_BLOCK, body)
+    return Result::Ok(s)
+}
+
+unsafe fn parse_loop_stmt(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = advance(p)
+    let s = alloc_node(p, NK_STMT, kw.line, kw.col)
+    nset(p, s, SM_KIND, SK_LOOP)
+    let body = parse_block(p)?
+    nset(p, s, SM_BLOCK, body)
+    return Result::Ok(s)
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+fn is_assign_op(k: TokKind) -> Bool {
+    if k == TokKind::Eq {
+        return true
+    }
+    if k == TokKind::PlusEq {
+        return true
+    }
+    if k == TokKind::MinusEq {
+        return true
+    }
+    if k == TokKind::StarEq {
+        return true
+    }
+    if k == TokKind::SlashEq {
+        return true
+    }
+    if k == TokKind::PercentEq {
+        return true
+    }
+    if k == TokKind::AmpEq {
+        return true
+    }
+    if k == TokKind::PipeEq {
+        return true
+    }
+    if k == TokKind::CaretEq {
+        return true
+    }
+    if k == TokKind::LtLtEq {
+        return true
+    }
+    if k == TokKind::GtGtEq {
+        return true
+    }
+    return false
+}
+
+unsafe fn parse_expr(p: *mut ParserState) -> Result<Int, ParseErr> {
+    return parse_assignment(p)
+}
+
+unsafe fn parse_expr_no_struct(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let saved = (*p).allow_struct_lit
+    (*p).allow_struct_lit = false
+    let r = parse_expr(p)
+    (*p).allow_struct_lit = saved
+    return r
+}
+
+unsafe fn parse_expr_allow_struct(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let saved = (*p).allow_struct_lit
+    (*p).allow_struct_lit = true
+    let r = parse_expr(p)
+    (*p).allow_struct_lit = saved
+    return r
+}
+
+unsafe fn parse_assignment(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let _t67 = nest_enter(p)?
+    let r = parse_assignment_inner(p)
+    nest_leave(p)
+    return r
+}
+
+unsafe fn parse_assignment_inner(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let left = parse_range(p)?
+    if expr_continue(p) && is_assign_op(peek(p, 0).kind) {
+        let op = advance(p)
+        let right = parse_assignment(p)?
+        let e = alloc_node(p, NK_EXPR, op.line, op.col)
+        nset(p, e, EX_KIND, EK_ASSIGN)
+        nset(p, e, EX_A, left)
+        nset(p, e, EX_B, right)
+        nset(p, e, EX_OP, intern(p, op.text))
+        return Result::Ok(e)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_range(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let left = parse_or(p)?
+    if expr_continue(p) && (check(p, TokKind::DotDot) || check(p, TokKind::DotDotEq)) {
+        let op = advance(p)
+        let e = alloc_node(p, NK_EXPR, op.line, op.col)
+        nset(p, e, EX_KIND, EK_RANGE)
+        nset(p, e, EX_A, left)
+        let right = parse_or(p)?
+        nset(p, e, EX_B, right)
+        if op.kind == TokKind::DotDotEq {
+            nset(p, e, EX_INCLUSIVE, 1)
+        }
+        return Result::Ok(e)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn make_binary(p: *mut ParserState, op: Token, left: Int, right: Int) -> Int {
+    let e = alloc_node(p, NK_EXPR, op.line, op.col)
+    nset(p, e, EX_KIND, EK_BINARY)
+    nset(p, e, EX_OP, intern(p, op.text))
+    nset(p, e, EX_A, left)
+    nset(p, e, EX_B, right)
+    return e
+}
+
+unsafe fn parse_or(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var left = parse_and(p)?
+    while expr_continue(p) && check(p, TokKind::PipePipe) {
+        let op = advance(p)
+        let right = parse_and(p)?
+        left = make_binary(p, op, left, right)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_and(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var left = parse_equality(p)?
+    while expr_continue(p) && check(p, TokKind::AmpAmp) {
+        let op = advance(p)
+        let right = parse_equality(p)?
+        left = make_binary(p, op, left, right)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_equality(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var left = parse_comparison(p)?
+    while expr_continue(p) && (check(p, TokKind::EqEq) || check(p, TokKind::BangEq)) {
+        let op = advance(p)
+        let right = parse_comparison(p)?
+        left = make_binary(p, op, left, right)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_comparison(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var left = parse_bit_or(p)?
+    while expr_continue(p) && (check(p, TokKind::Lt) || check(p, TokKind::LtEq) || check(p, TokKind::Gt) || check(p, TokKind::GtEq)) {
+        let op = advance(p)
+        let right = parse_bit_or(p)?
+        left = make_binary(p, op, left, right)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_bit_or(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var left = parse_bit_xor(p)?
+    while expr_continue(p) && check(p, TokKind::Pipe) {
+        let op = advance(p)
+        let right = parse_bit_xor(p)?
+        left = make_binary(p, op, left, right)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_bit_xor(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var left = parse_bit_and(p)?
+    while expr_continue(p) && check(p, TokKind::Caret) {
+        let op = advance(p)
+        let right = parse_bit_and(p)?
+        left = make_binary(p, op, left, right)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_bit_and(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var left = parse_shift(p)?
+    while expr_continue(p) && check(p, TokKind::Amp) {
+        let op = advance(p)
+        let right = parse_shift(p)?
+        left = make_binary(p, op, left, right)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_shift(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var left = parse_add(p)?
+    while expr_continue(p) && (check(p, TokKind::LtLt) || check(p, TokKind::GtGt)) {
+        let op = advance(p)
+        let right = parse_add(p)?
+        left = make_binary(p, op, left, right)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_add(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var left = parse_mul(p)?
+    while expr_continue(p) && (check(p, TokKind::Plus) || check(p, TokKind::Minus)) {
+        let op = advance(p)
+        let right = parse_mul(p)?
+        left = make_binary(p, op, left, right)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_mul(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var left = parse_cast(p)?
+    while expr_continue(p) && (check(p, TokKind::Star) || check(p, TokKind::Slash) || check(p, TokKind::Percent)) {
+        let op = advance(p)
+        let right = parse_cast(p)?
+        left = make_binary(p, op, left, right)
+    }
+    return Result::Ok(left)
+}
+
+unsafe fn parse_cast(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var e = parse_unary(p)?
+    while check_ident(p, "as") {
+        let as_tok = advance(p)
+        let cast = alloc_node(p, NK_EXPR, as_tok.line, as_tok.col)
+        nset(p, cast, EX_KIND, EK_CAST)
+        nset(p, cast, EX_A, e)
+        let ty = parse_type(p)?
+        nset(p, cast, EX_CAST_TYPE, ty)
+        e = cast
+    }
+    return Result::Ok(e)
+}
+
+unsafe fn parse_unary(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let _t68 = nest_enter(p)?
+    let r = parse_unary_inner(p)
+    nest_leave(p)
+    return r
+}
+
+unsafe fn parse_unary_inner(p: *mut ParserState) -> Result<Int, ParseErr> {
+    if check(p, TokKind::Minus) || check(p, TokKind::Bang) || check(p, TokKind::Tilde) || check(p, TokKind::Star) {
+        let op = advance(p)
+        let e = alloc_node(p, NK_EXPR, op.line, op.col)
+        nset(p, e, EX_KIND, EK_UNARY)
+        nset(p, e, EX_OP, intern(p, op.text))
+        let a = parse_unary(p)?
+        nset(p, e, EX_A, a)
+        return Result::Ok(e)
+    }
+    return parse_postfix(p)
+}
+
+unsafe fn parse_arg_list(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let _t69 = expect(p, TokKind::LParen, "")?
+    let saved = (*p).allow_struct_lit
+    (*p).allow_struct_lit = true
+    (*p).expr_nesting = (*p).expr_nesting + 1
+    var args = 0
+    if !check(p, TokKind::RParen) {
+        while true {
+            let a = parse_expr(p)?
+            args = list_push(p, args, a)
+            if match_tok(p, TokKind::Comma) {
+                if check(p, TokKind::RParen) {
+                    break
+                }
+                continue
+            }
+            break
+        }
+    }
+    (*p).expr_nesting = (*p).expr_nesting - 1
+    (*p).allow_struct_lit = saved
+    let _t70 = expect(p, TokKind::RParen, "")?
+    return Result::Ok(list_reverse(p, args))
+}
+
+unsafe fn parse_postfix(p: *mut ParserState) -> Result<Int, ParseErr> {
+    var e = parse_primary(p)?
+    while true {
+        if !expr_continue(p) {
+            break
+        }
+        if check(p, TokKind::LParen) {
+            let open = peek(p, 0)
+            let call = alloc_node(p, NK_EXPR, open.line, open.col)
+            nset(p, call, EX_KIND, EK_CALL)
+            nset(p, call, EX_A, e)
+            let args = parse_arg_list(p)?
+            nset(p, call, EX_ARGS, args)
+            e = call
+        } else if check(p, TokKind::Dot) {
+            let dot = advance(p)
+            let name = expect_ident(p, "field or method name")?
+            if expr_continue(p) && check(p, TokKind::LParen) {
+                let call = alloc_node(p, NK_EXPR, dot.line, dot.col)
+                nset(p, call, EX_KIND, EK_METHOD_CALL)
+                nset(p, call, EX_A, e)
+                nset(p, call, EX_OP, intern(p, name.text))
+                let args = parse_arg_list(p)?
+                nset(p, call, EX_ARGS, args)
+                e = call
+            } else {
+                let field = alloc_node(p, NK_EXPR, dot.line, dot.col)
+                nset(p, field, EX_KIND, EK_FIELD)
+                nset(p, field, EX_A, e)
+                nset(p, field, EX_OP, intern(p, name.text))
+                e = field
+            }
+        } else if check(p, TokKind::LBracket) {
+            let open = advance(p)
+            let idx = alloc_node(p, NK_EXPR, open.line, open.col)
+            nset(p, idx, EX_KIND, EK_INDEX)
+            nset(p, idx, EX_A, e)
+            (*p).expr_nesting = (*p).expr_nesting + 1
+            let b = parse_expr_allow_struct(p)?
+            (*p).expr_nesting = (*p).expr_nesting - 1
+            nset(p, idx, EX_B, b)
+            let _t71 = expect(p, TokKind::RBracket, "")?
+            e = idx
+        } else if check(p, TokKind::Question) {
+            let q = advance(p)
+            let t = alloc_node(p, NK_EXPR, q.line, q.col)
+            nset(p, t, EX_KIND, EK_TRY)
+            nset(p, t, EX_A, e)
+            e = t
+        } else {
+            break
+        }
+    }
+    return Result::Ok(e)
+}
+
+unsafe fn parse_primary(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let tok = peek(p, 0)
+    if tok.kind == TokKind::IntLit {
+        let _t72 = advance(p)
+        let e = alloc_node(p, NK_EXPR, tok.line, tok.col)
+        nset(p, e, EX_KIND, EK_INT_LIT)
+        nset(p, e, EX_INT_VALUE, tok.int_value)
+        nset(p, e, EX_STR_VALUE, intern(p, tok.text))
+        return Result::Ok(e)
+    }
+    if tok.kind == TokKind::FloatLit {
+        let _t73 = advance(p)
+        let e = alloc_node(p, NK_EXPR, tok.line, tok.col)
+        nset(p, e, EX_KIND, EK_FLOAT_LIT)
+        (*p).floats.push(tok.float_value)
+        nset(p, e, EX_FLOAT_INDEX, (*p).floats.len() - 1)
+        nset(p, e, EX_STR_VALUE, intern(p, tok.text))
+        return Result::Ok(e)
+    }
+    if tok.kind == TokKind::StringLit {
+        let _t74 = advance(p)
+        let e = alloc_node(p, NK_EXPR, tok.line, tok.col)
+        nset(p, e, EX_KIND, EK_STRING_LIT)
+        nset(p, e, EX_STR_VALUE, intern(p, tok.text))
+        return Result::Ok(e)
+    }
+    if tok.kind == TokKind::KwTrue || tok.kind == TokKind::KwFalse {
+        let _t75 = advance(p)
+        let e = alloc_node(p, NK_EXPR, tok.line, tok.col)
+        nset(p, e, EX_KIND, EK_BOOL_LIT)
+        if tok.kind == TokKind::KwTrue {
+            nset(p, e, EX_BOOL_VALUE, 1)
+        }
+        return Result::Ok(e)
+    }
+    if tok.kind == TokKind::Ident {
+        // `unsafe { ... }` block expression (contextual keyword).
+        if check_ident(p, "unsafe") && peek(p, 1).kind == TokKind::LBrace {
+            let kw = advance(p)
+            let e = alloc_node(p, NK_EXPR, kw.line, kw.col)
+            nset(p, e, EX_KIND, EK_BLOCK)
+            nset(p, e, EX_IS_UNSAFE, 1)
+            let b = parse_block(p)?
+            nset(p, e, EX_BLOCK, b)
+            return Result::Ok(e)
+        }
+        let loc = tok
+        var path = advance(p).text
+        while check(p, TokKind::ColonColon) && peek(p, 1).kind != TokKind::Lt {
+            let _t76 = advance(p)
+            let part = expect_ident(p, "name after '::'")?
+            path += "::" + part.text
+        }
+        // Explicit type arguments (turbofish): `size_of::<T>()`.
+        if check(p, TokKind::ColonColon) && peek(p, 1).kind == TokKind::Lt {
+            advance(p) // '::'
+            if !consume_type_lt(p) {
+                return Result::Err(err_here(p, "expected '<' after '::'"))
+            }
+            if check(p, TokKind::Gt) || check(p, TokKind::GtGt) {
+                return Result::Err(err_here(p, "expected type argument"))
+            }
+            var type_args = 0
+            while true {
+                let ta = parse_type(p)?
+                type_args = list_push(p, type_args, ta)
+                if match_tok(p, TokKind::Comma) {
+                    continue
+                }
+                break
+            }
+            if !consume_type_gt(p) {
+                return Result::Err(err_here(p, "expected '>' to close type arguments"))
+            }
+            if !check(p, TokKind::LParen) {
+                return Result::Err(err_here(p, "expected '(' after explicit type arguments"))
+            }
+            let call = alloc_node(p, NK_EXPR, loc.line, loc.col)
+            nset(p, call, EX_KIND, EK_CALL)
+            let callee = alloc_node(p, NK_EXPR, loc.line, loc.col)
+            nset(p, callee, EX_KIND, EK_IDENT)
+            nset(p, callee, EX_STR_VALUE, intern(p, path))
+            nset(p, call, EX_A, callee)
+            nset(p, call, EX_CALL_TYPE_ARGS, list_reverse(p, type_args))
+            let args = parse_arg_list(p)?
+            nset(p, call, EX_ARGS, args)
+            return Result::Ok(call)
+        }
+        if (*p).allow_struct_lit && check(p, TokKind::LBrace) {
+            if path == "Map" {
+                let open = advance(p)
+                let e = alloc_node(p, NK_EXPR, open.line, open.col)
+                nset(p, e, EX_KIND, EK_MAP_LIT)
+                (*p).expr_nesting = (*p).expr_nesting + 1
+                var pairs = 0
+                while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
+                    let key = parse_expr_allow_struct(p)?
+                    let _t77 = expect(p, TokKind::Colon, "':' in map literal")?
+                    let value = parse_expr_allow_struct(p)?
+                    pairs = list_push(p, pairs, pair_node(p, key, value))
+                    if !match_tok(p, TokKind::Comma) {
+                        break
+                    }
+                }
+                (*p).expr_nesting = (*p).expr_nesting - 1
+                nset(p, e, EX_PAIRS, list_reverse(p, pairs))
+                let _t78 = expect(p, TokKind::RBrace, "'}' after map literal")?
+                return Result::Ok(e)
+            }
+            if path == "Set" {
+                let open = advance(p)
+                let e = alloc_node(p, NK_EXPR, open.line, open.col)
+                nset(p, e, EX_KIND, EK_SET_LIT)
+                (*p).expr_nesting = (*p).expr_nesting + 1
+                var args = 0
+                while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
+                    let a = parse_expr_allow_struct(p)?
+                    args = list_push(p, args, a)
+                    if !match_tok(p, TokKind::Comma) {
+                        break
+                    }
+                }
+                (*p).expr_nesting = (*p).expr_nesting - 1
+                nset(p, e, EX_ARGS, list_reverse(p, args))
+                let _t79 = expect(p, TokKind::RBrace, "'}' after set literal")?
+                return Result::Ok(e)
+            }
+            let open = advance(p)
+            let e = alloc_node(p, NK_EXPR, open.line, open.col)
+            nset(p, e, EX_KIND, EK_STRUCT_INIT)
+            nset(p, e, EX_OP, intern(p, path))
+            (*p).expr_nesting = (*p).expr_nesting + 1
+            var fields = 0
+            while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
+                let fname = expect_ident(p, "field name")?
+                let _t80 = expect(p, TokKind::Colon, "':' in struct literal")?
+                let value = parse_expr_allow_struct(p)?
+                fields = list_push(p, fields, pair_node(p, intern(p, fname.text), value))
+                if !match_tok(p, TokKind::Comma) {
+                    break
+                }
+            }
+            (*p).expr_nesting = (*p).expr_nesting - 1
+            nset(p, e, EX_FIELDS, list_reverse(p, fields))
+            let _t81 = expect(p, TokKind::RBrace, "'}' after struct literal")?
+            return Result::Ok(e)
+        }
+        let e = alloc_node(p, NK_EXPR, loc.line, loc.col)
+        nset(p, e, EX_KIND, EK_IDENT)
+        nset(p, e, EX_STR_VALUE, intern(p, path))
+        return Result::Ok(e)
+    }
+    if tok.kind == TokKind::LParen {
+        let _t82 = advance(p)
+        let saved = (*p).allow_struct_lit
+        (*p).allow_struct_lit = true
+        (*p).expr_nesting = (*p).expr_nesting + 1
+        let inner = parse_expr(p)?
+        (*p).expr_nesting = (*p).expr_nesting - 1
+        (*p).allow_struct_lit = saved
+        let _t83 = expect(p, TokKind::RParen, "")?
+        return Result::Ok(inner)
+    }
+    if tok.kind == TokKind::LBracket {
+        let open = advance(p)
+        let e = alloc_node(p, NK_EXPR, open.line, open.col)
+        nset(p, e, EX_KIND, EK_ARRAY_LIT)
+        let saved = (*p).allow_struct_lit
+        (*p).allow_struct_lit = true
+        (*p).expr_nesting = (*p).expr_nesting + 1
+        var args = 0
+        if !check(p, TokKind::RBracket) {
+            while true {
+                let a = parse_expr(p)?
+                args = list_push(p, args, a)
+                if match_tok(p, TokKind::Comma) {
+                    if check(p, TokKind::RBracket) {
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+        }
+        (*p).expr_nesting = (*p).expr_nesting - 1
+        (*p).allow_struct_lit = saved
+        nset(p, e, EX_ARGS, list_reverse(p, args))
+        let _t84 = expect(p, TokKind::RBracket, "")?
+        return Result::Ok(e)
+    }
+    if tok.kind == TokKind::LBrace {
+        let e = alloc_node(p, NK_EXPR, tok.line, tok.col)
+        nset(p, e, EX_KIND, EK_BLOCK)
+        let b = parse_block(p)?
+        nset(p, e, EX_BLOCK, b)
+        return Result::Ok(e)
+    }
+    if tok.kind == TokKind::KwIf {
+        return parse_if_expr(p)
+    }
+    if tok.kind == TokKind::KwMatch {
+        return parse_match_expr(p)
+    }
+    if tok.kind == TokKind::Pipe || tok.kind == TokKind::PipePipe {
+        return parse_lambda(p)
+    }
+    var msg = "expected expression, found " + tok_kind_name(tok.kind)
+    if tok.kind == TokKind::Ident {
+        msg += " '" + tok.text + "'"
+    }
+    return Result::Err(err_tok(tok, msg))
+}
+
+unsafe fn parse_if_expr(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let _t85 = nest_enter(p)?
+    let r = parse_if_expr_inner(p)
+    nest_leave(p)
+    return r
+}
+
+unsafe fn parse_if_expr_inner(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwIf, "")?
+    if check(p, TokKind::KwLet) {
+        return parse_if_let_expr(p, kw)
+    }
+    let e = alloc_node(p, NK_EXPR, kw.line, kw.col)
+    nset(p, e, EX_KIND, EK_IF)
+    let cond = parse_expr_no_struct(p)?
+    nset(p, e, EX_A, cond)
+    let then_b = parse_block(p)?
+    nset(p, e, EX_BLOCK, then_b)
+    if match_tok(p, TokKind::KwElse) {
+        if check(p, TokKind::KwIf) {
+            let c = parse_if_expr(p)?
+            nset(p, e, EX_C, c)
+        } else {
+            let brace = peek(p, 0)
+            let b = alloc_node(p, NK_EXPR, brace.line, brace.col)
+            nset(p, b, EX_KIND, EK_BLOCK)
+            let blk = parse_block(p)?
+            nset(p, b, EX_BLOCK, blk)
+            nset(p, e, EX_C, b)
+        }
+    }
+    return Result::Ok(e)
+}
+
+// `if let pattern = expr { then } [else { else }]` desugars to a match.
+unsafe fn parse_if_let_expr(p: *mut ParserState, kw: Token) -> Result<Int, ParseErr> {
+    advance(p) // 'let'
+    let pat = parse_pattern(p)?
+    if check(p, TokKind::KwIf) {
+        return Result::Err(err_here(p, "match guards are not supported in 'if let'; use a match expression instead"))
+    }
+    let _t86 = expect(p, TokKind::Eq, "'=' after 'if let' pattern")?
+    let scrutinee = parse_expr_no_struct(p)?
+    if check(p, TokKind::KwIf) {
+        return Result::Err(err_here(p, "match guards are not supported in 'if let'; use a match expression instead"))
+    }
+    let then_block = parse_block(p)?
+
+    let m = alloc_node(p, NK_EXPR, kw.line, kw.col)
+    nset(p, m, EX_KIND, EK_MATCH)
+    nset(p, m, EX_A, scrutinee)
+    let then_arm = alloc_node(p, NK_ARM, nget(p, pat, S_LINE), nget(p, pat, S_COL))
+    nset(p, then_arm, ARM_PATTERN, pat)
+    let then_expr = new_block_expr(p, then_block, nget(p, then_block, S_LINE), nget(p, then_block, S_COL))
+    nset(p, then_arm, ARM_BODY, then_expr)
+    var arms = list_push(p, 0, then_arm)
+
+    var else_body = 0
+    if match_tok(p, TokKind::KwElse) {
+        nset(p, m, EX_MATCH_SUGAR, MS_IF_LET)
+        if check(p, TokKind::KwIf) {
+            else_body = parse_if_expr(p)?
+        } else {
+            let brace = peek(p, 0)
+            let b = alloc_node(p, NK_EXPR, brace.line, brace.col)
+            nset(p, b, EX_KIND, EK_BLOCK)
+            let blk = parse_block(p)?
+            nset(p, b, EX_BLOCK, blk)
+            else_body = b
+        }
+    } else {
+        nset(p, m, EX_MATCH_SUGAR, MS_IF_LET_NO_ELSE)
+        let empty = alloc_node(p, NK_BLOCK, kw.line, kw.col)
+        else_body = new_block_expr(p, empty, kw.line, kw.col)
+    }
+    let else_arm = alloc_node(p, NK_ARM, kw.line, kw.col)
+    nset(p, else_arm, ARM_SYNTHETIC, 1)
+    let wild = new_pattern(p, kw.line, kw.col)
+    nset(p, wild, PT_KIND, PK_WILDCARD)
+    nset(p, else_arm, ARM_PATTERN, wild)
+    nset(p, else_arm, ARM_BODY, else_body)
+    arms = list_push(p, arms, else_arm)
+    nset(p, m, EX_ARMS, list_reverse(p, arms))
+    return Result::Ok(m)
+}
+
+unsafe fn parse_match_expr(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let _t87 = nest_enter(p)?
+    let r = parse_match_expr_inner(p)
+    nest_leave(p)
+    return r
+}
+
+unsafe fn parse_match_expr_inner(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let kw = expect(p, TokKind::KwMatch, "")?
+    let e = alloc_node(p, NK_EXPR, kw.line, kw.col)
+    nset(p, e, EX_KIND, EK_MATCH)
+    let scrut = parse_expr_no_struct(p)?
+    nset(p, e, EX_A, scrut)
+    let _t88 = expect(p, TokKind::LBrace, "'{' after match value")?
+    var arms = 0
+    while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
+        let arm_loc = peek(p, 0)
+        let arm = alloc_node(p, NK_ARM, arm_loc.line, arm_loc.col)
+        let pat = parse_pattern(p)?
+        nset(p, arm, ARM_PATTERN, pat)
+        if match_tok(p, TokKind::KwIf) {
+            let saved = (*p).expr_nesting
+            (*p).expr_nesting = 0
+            let guard = parse_expr_allow_struct(p)?
+            (*p).expr_nesting = saved
+            nset(p, arm, ARM_GUARD, guard)
+        }
+        var what = "'=>' after pattern"
+        if nget(p, arm, ARM_GUARD) != 0 {
+            what = "'=>' after match guard"
+        }
+        let _t89 = expect(p, TokKind::FatArrow, what)?
+        let saved2 = (*p).expr_nesting
+        (*p).expr_nesting = 0
+        let body = parse_expr_allow_struct(p)?
+        (*p).expr_nesting = saved2
+        nset(p, arm, ARM_BODY, body)
+        arms = list_push(p, arms, arm)
+        if match_tok(p, TokKind::Comma) {
+            continue
+        }
+        if check(p, TokKind::RBrace) {
+            break
+        }
+        if is_block_like(p, body) {
+            continue
+        }
+        if at_line_end(p) {
+            continue
+        }
+        return Result::Err(err_here(p, "expected ',' or '}' after match arm"))
+    }
+    nset(p, e, EX_ARMS, list_reverse(p, arms))
+    let _t90 = expect(p, TokKind::RBrace, "'}' after match arms")?
+    return Result::Ok(e)
+}
+
+unsafe fn parse_lambda(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let start = peek(p, 0)
+    let e = alloc_node(p, NK_EXPR, start.line, start.col)
+    nset(p, e, EX_KIND, EK_LAMBDA)
+    if match_tok(p, TokKind::PipePipe) {
+        // zero parameters
+    } else {
+        let _t91 = expect(p, TokKind::Pipe, "")?
+        if !check(p, TokKind::Pipe) {
+            var params = 0
+            while true {
+                let name = expect_ident(p, "lambda parameter name")?
+                let lp = alloc_node(p, NK_LAMBDA_PARAM, name.line, name.col)
+                nset(p, lp, LP_NAME, intern(p, name.text))
+                if match_tok(p, TokKind::Colon) {
+                    let ty = parse_type(p)?
+                    nset(p, lp, LP_TYPE, ty)
+                }
+                params = list_push(p, params, lp)
+                if match_tok(p, TokKind::Comma) {
+                    continue
+                }
+                break
+            }
+            nset(p, e, EX_LAMBDA_PARAMS, list_reverse(p, params))
+        }
+        let _t92 = expect(p, TokKind::Pipe, "'|' after lambda parameters")?
+    }
+    if match_tok(p, TokKind::Arrow) {
+        let rt = parse_type(p)?
+        nset(p, e, EX_LAMBDA_RET, rt)
+    }
+    if check(p, TokKind::LBrace) {
+        nset(p, e, EX_LAMBDA_IS_BLOCK, 1)
+        let b = parse_block(p)?
+        nset(p, e, EX_BLOCK, b)
+    } else {
+        nset(p, e, EX_LAMBDA_IS_BLOCK, 0)
+        let saved = (*p).allow_struct_lit
+        (*p).allow_struct_lit = true
+        let body = parse_expr(p)?
+        (*p).allow_struct_lit = saved
+        nset(p, e, EX_LAMBDA_BODY, body)
+    }
+    return Result::Ok(e)
+}
+
+// ---------------------------------------------------------------------------
+// Patterns
+// ---------------------------------------------------------------------------
+
+unsafe fn parse_pattern(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let _t93 = nest_enter(p)?
+    let r = parse_pattern_inner(p)
+    nest_leave(p)
+    return r
+}
+
+unsafe fn parse_pattern_inner(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let first = parse_pattern_atom(p)?
+    if !check(p, TokKind::Pipe) {
+        return Result::Ok(first)
+    }
+    let pnode = new_pattern(p, nget(p, first, S_LINE), nget(p, first, S_COL))
+    nset(p, pnode, PT_KIND, PK_OR)
+    var args = list_push(p, 0, first)
+    while match_tok(p, TokKind::Pipe) {
+        let a = parse_pattern_atom(p)?
+        args = list_push(p, args, a)
+    }
+    nset(p, pnode, PT_ARGS, list_reverse(p, args))
+    return Result::Ok(pnode)
+}
+
+unsafe fn pat_starts_int_literal(p: *mut ParserState) -> Bool {
+    return check(p, TokKind::IntLit) || (check(p, TokKind::Minus) && peek(p, 1).kind == TokKind::IntLit)
+}
+
+unsafe fn pat_take_int_literal(p: *mut ParserState) -> Int {
+    let negative = match_tok(p, TokKind::Minus)
+    let num = advance(p)
+    if negative {
+        return -num.int_value
+    }
+    return num.int_value
+}
+
+unsafe fn pat_starts_bound(p: *mut ParserState) -> Bool {
+    if check(p, TokKind::IntLit) || check(p, TokKind::Ident) || check(p, TokKind::StringLit) || check(p, TokKind::FloatLit) || check(p, TokKind::KwTrue) || check(p, TokKind::KwFalse) {
+        return true
+    }
+    if check(p, TokKind::Minus) && peek(p, 1).kind == TokKind::IntLit {
+        return true
+    }
+    return false
+}
+
+struct Bound {
+    value: Int,
+    is_int: Bool,
+}
+
+unsafe fn pat_take_bound(p: *mut ParserState) -> Result<Bound, ParseErr> {
+    if pat_starts_int_literal(p) {
+        let v = pat_take_int_literal(p)
+        return Result::Ok(Bound { value: v, is_int: true })
+    }
+    if check(p, TokKind::Ident) {
+        let _t94 = advance(p)
+        while match_tok(p, TokKind::ColonColon) {
+            let _t95 = expect_ident(p, "path segment after '::'")?
+        }
+        return Result::Ok(Bound { value: 0, is_int: false })
+    }
+    // String/bool/float literal used as a range bound: consume it; Sema
+    // reports the bounds diagnostic.
+    let _t96 = advance(p)
+    return Result::Ok(Bound { value: 0, is_int: false })
+}
+
+unsafe fn pat_at_pattern_end(p: *mut ParserState) -> Bool {
+    let k = peek(p, 0).kind
+    if k == TokKind::FatArrow || k == TokKind::KwIf || k == TokKind::Comma || k == TokKind::RParen || k == TokKind::Pipe || k == TokKind::RBrace || k == TokKind::Eq {
+        return true
+    }
+    return false
+}
+
+unsafe fn pat_finish_upper_bound(p: *mut ParserState, pnode: Int, inclusive: Bool) -> Result<Int, ParseErr> {
+    if pat_starts_bound(p) {
+        nset(p, pnode, PT_RANGE_HAS_HI, 1)
+        let b = pat_take_bound(p)?
+        nset(p, pnode, PT_RANGE_HI, b.value)
+        if b.is_int {
+            nset(p, pnode, PT_RANGE_HI_IS_INT, 1)
+        } else {
+            nset(p, pnode, PT_RANGE_HI_IS_INT, 0)
+        }
+    } else {
+        if inclusive {
+            return Result::Err(err_here(p, "expected an integer literal after '..=' in a range pattern"))
+        }
+        if !pat_at_pattern_end(p) {
+            return Result::Err(err_here(p, "range pattern bounds must be integer literals"))
+        }
+        nset(p, pnode, PT_RANGE_HAS_HI, 0)
+    }
+    return Result::Ok(0)
+}
+
+unsafe fn parse_pattern_atom(p: *mut ParserState) -> Result<Int, ParseErr> {
+    let tok = peek(p, 0)
+    let pnode = new_pattern(p, tok.line, tok.col)
+    // Array pattern `[p1, p2, ..rest]` / `[p1, .., pn]` / `[..]`.
+    if tok.kind == TokKind::LBracket {
+        let _t97 = advance(p)
+        nset(p, pnode, PT_KIND, PK_ARRAY)
+        var args = 0
+        var arg_count = 0
+        if !check(p, TokKind::RBracket) {
+            while true {
+                var rest_here = false
+                if check(p, TokKind::DotDot) {
+                    let next = peek(p, 1).kind
+                    let next2 = peek(p, 2).kind
+                    if next == TokKind::Comma || next == TokKind::RBracket {
+                        rest_here = true
+                    } else if next == TokKind::Ident && (next2 == TokKind::Comma || next2 == TokKind::RBracket) {
+                        rest_here = true
+                    }
+                }
+                if rest_here {
+                    advance(p) // '..'
+                    if nget(p, pnode, PT_HAS_REST) != 0 {
+                        nset(p, pnode, PT_REST_DUPLICATE, 1)
+                        if peek(p, 0).kind == TokKind::Ident {
+                            let _t98 = advance(p)
+                        }
+                    } else {
+                        nset(p, pnode, PT_HAS_REST, 1)
+                        nset(p, pnode, PT_REST_POS, arg_count)
+                        if peek(p, 0).kind == TokKind::Ident {
+                            let rname = advance(p)
+                            nset(p, pnode, PT_REST_HAS_BINDING, 1)
+                            nset(p, pnode, PT_REST_NAME, intern(p, rname.text))
+                        }
+                    }
+                } else {
+                    let a = parse_pattern(p)?
+                    args = list_push(p, args, a)
+                    arg_count += 1
+                }
+                if match_tok(p, TokKind::Comma) {
+                    if check(p, TokKind::RBracket) {
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+        }
+        nset(p, pnode, PT_ARGS, list_reverse(p, args))
+        let _t99 = expect(p, TokKind::RBracket, "']' after array pattern elements")?
+        return Result::Ok(pnode)
+    }
+    // Open-ended low range: `..hi` / `..=hi`.
+    if tok.kind == TokKind::DotDot || tok.kind == TokKind::DotDotEq {
+        let inclusive = tok.kind == TokKind::DotDotEq
+        let _t100 = advance(p)
+        if !pat_starts_bound(p) {
+            if inclusive {
+                return Result::Err(err_here(p, "expected an integer literal after '..=' in a range pattern"))
+            }
+            if pat_at_pattern_end(p) {
+                return Result::Err(err_here(p, "expected pattern"))
+            }
+            return Result::Err(err_here(p, "range pattern bounds must be integer literals"))
+        }
+        nset(p, pnode, PT_KIND, PK_INT_RANGE)
+        nset(p, pnode, PT_RANGE_HAS_LO, 0)
+        nset(p, pnode, PT_RANGE_LO_IS_INT, 1)
+        if inclusive {
+            nset(p, pnode, PT_RANGE_INCLUSIVE, 1)
+        }
+        nset(p, pnode, PT_RANGE_HAS_HI, 1)
+        let b = pat_take_bound(p)?
+        nset(p, pnode, PT_RANGE_HI, b.value)
+        if b.is_int {
+            nset(p, pnode, PT_RANGE_HI_IS_INT, 1)
+        } else {
+            nset(p, pnode, PT_RANGE_HI_IS_INT, 0)
+        }
+        return Result::Ok(pnode)
+    }
+    if tok.kind == TokKind::Ident && tok.text == "_" {
+        let _t101 = advance(p)
+        nset(p, pnode, PT_KIND, PK_WILDCARD)
+        return Result::Ok(pnode)
+    }
+    if tok.kind == TokKind::KwTrue || tok.kind == TokKind::KwFalse {
+        let _t102 = advance(p)
+        if check(p, TokKind::DotDot) || check(p, TokKind::DotDotEq) {
+            let inclusive = check(p, TokKind::DotDotEq)
+            let _t103 = advance(p)
+            nset(p, pnode, PT_KIND, PK_INT_RANGE)
+            nset(p, pnode, PT_RANGE_HAS_LO, 1)
+            nset(p, pnode, PT_RANGE_LO_IS_INT, 0)
+            if inclusive {
+                nset(p, pnode, PT_RANGE_INCLUSIVE, 1)
+            }
+            nset(p, pnode, PT_RANGE_HAS_HI, 1)
+            let _t104 = pat_finish_upper_bound(p, pnode, inclusive)?
+            return Result::Ok(pnode)
+        }
+        nset(p, pnode, PT_KIND, PK_BOOL_LIT)
+        if tok.kind == TokKind::KwTrue {
+            nset(p, pnode, PT_BOOL_VALUE, 1)
+        }
+        return Result::Ok(pnode)
+    }
+    if pat_starts_int_literal(p) {
+        let lo = pat_take_int_literal(p)
+        if check(p, TokKind::DotDot) || check(p, TokKind::DotDotEq) {
+            let inclusive = check(p, TokKind::DotDotEq)
+            let _t105 = advance(p)
+            nset(p, pnode, PT_KIND, PK_INT_RANGE)
+            nset(p, pnode, PT_RANGE_HAS_LO, 1)
+            nset(p, pnode, PT_RANGE_LO_IS_INT, 1)
+            nset(p, pnode, PT_RANGE_LO, lo)
+            if inclusive {
+                nset(p, pnode, PT_RANGE_INCLUSIVE, 1)
+            }
+            nset(p, pnode, PT_RANGE_HAS_HI, 1)
+            let _t106 = pat_finish_upper_bound(p, pnode, inclusive)?
+            return Result::Ok(pnode)
+        }
+        nset(p, pnode, PT_KIND, PK_INT_LIT)
+        nset(p, pnode, PT_INT_VALUE, lo)
+        return Result::Ok(pnode)
+    }
+    if tok.kind == TokKind::StringLit {
+        let _t107 = advance(p)
+        if check(p, TokKind::DotDot) || check(p, TokKind::DotDotEq) {
+            let inclusive = check(p, TokKind::DotDotEq)
+            let _t108 = advance(p)
+            nset(p, pnode, PT_KIND, PK_INT_RANGE)
+            nset(p, pnode, PT_RANGE_HAS_LO, 1)
+            nset(p, pnode, PT_RANGE_LO_IS_INT, 0)
+            if inclusive {
+                nset(p, pnode, PT_RANGE_INCLUSIVE, 1)
+            }
+            nset(p, pnode, PT_RANGE_HAS_HI, 1)
+            let _t109 = pat_finish_upper_bound(p, pnode, inclusive)?
+            return Result::Ok(pnode)
+        }
+        nset(p, pnode, PT_KIND, PK_STRING_LIT)
+        nset(p, pnode, PT_STR_VALUE, intern(p, tok.text))
+        return Result::Ok(pnode)
+    }
+    if tok.kind == TokKind::Ident {
+        var path = advance(p).text
+        while match_tok(p, TokKind::ColonColon) {
+            let seg = expect_ident(p, "variant name after '::'")?
+            path += "::" + seg.text
+        }
+        nset(p, pnode, PT_PATH, intern(p, path))
+        nset(p, pnode, PT_NAME, intern(p, path))
+        // Struct pattern: a plain (unqualified) type name followed by `{`.
+        if !path.contains("::") && check(p, TokKind::LBrace) {
+            let _t110 = advance(p)
+            nset(p, pnode, PT_KIND, PK_STRUCT)
+            var fields = 0
+            while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
+                if check(p, TokKind::DotDot) {
+                    let _t111 = advance(p)
+                    nset(p, pnode, PT_HAS_REST, 1)
+                    let _t112 = match_tok(p, TokKind::Comma)
+                    if !check(p, TokKind::RBrace) {
+                        return Result::Err(err_here(p, "rest pattern '..' must be the last field in a struct pattern"))
+                    }
+                    break
+                }
+                if check(p, TokKind::DotDotEq) {
+                    return Result::Err(err_here(p, "expected a struct field name before '..='; write 'field: ..=hi'"))
+                }
+                let fname = expect_ident(p, "struct field name")?
+                if fname.text == "_" {
+                    return Result::Err(err_tok(fname, "struct pattern fields need a name; use 'field: _'"))
+                }
+                var sub = 0
+                if match_tok(p, TokKind::Colon) {
+                    sub = parse_pattern(p)?
+                } else {
+                    sub = new_pattern(p, fname.line, fname.col)
+                    nset(p, sub, PT_KIND, PK_BINDING)
+                    nset(p, sub, PT_NAME, intern(p, fname.text))
+                }
+                let sf = alloc_node(p, NK_STRUCT_PAT_FIELD, fname.line, fname.col)
+                nset(p, sf, SPF_NAME, intern(p, fname.text))
+                nset(p, sf, SPF_PATTERN, sub)
+                fields = list_push(p, fields, sf)
+                if match_tok(p, TokKind::Comma) {
+                    if check(p, TokKind::RBrace) {
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+            nset(p, pnode, PT_STRUCT_FIELDS, list_reverse(p, fields))
+            let _t113 = expect(p, TokKind::RBrace, "'}' after struct pattern fields")?
+            return Result::Ok(pnode)
+        }
+        // Identifier as a range low bound (non-integer range; Sema diagnoses).
+        if check(p, TokKind::DotDot) || check(p, TokKind::DotDotEq) {
+            let inclusive = check(p, TokKind::DotDotEq)
+            let _t114 = advance(p)
+            nset(p, pnode, PT_KIND, PK_INT_RANGE)
+            nset(p, pnode, PT_RANGE_HAS_LO, 1)
+            nset(p, pnode, PT_RANGE_LO_IS_INT, 0)
+            if inclusive {
+                nset(p, pnode, PT_RANGE_INCLUSIVE, 1)
+            }
+            nset(p, pnode, PT_RANGE_HAS_HI, 1)
+            let _t115 = pat_finish_upper_bound(p, pnode, inclusive)?
+            return Result::Ok(pnode)
+        }
+        if match_tok(p, TokKind::LParen) {
+            nset(p, pnode, PT_HAS_PARENS, 1)
+            var args = 0
+            if !check(p, TokKind::RParen) {
+                while true {
+                    let a = parse_pattern(p)?
+                    args = list_push(p, args, a)
+                    if match_tok(p, TokKind::Comma) {
+                        if check(p, TokKind::RParen) {
+                            break
+                        }
+                        continue
+                    }
+                    break
+                }
+            }
+            nset(p, pnode, PT_ARGS, list_reverse(p, args))
+            let _t116 = expect(p, TokKind::RParen, "")?
+        }
+        let qualified = path.contains("::")
+        if qualified || nget(p, pnode, PT_HAS_PARENS) != 0 {
+            nset(p, pnode, PT_KIND, PK_ENUM_VARIANT)
+        } else {
+            nset(p, pnode, PT_KIND, PK_BINDING)
+        }
+        if check(p, TokKind::DotDot) || check(p, TokKind::DotDotEq) {
+            return Result::Err(err_here(p, "range pattern bounds must be integer literals"))
+        }
+        return Result::Ok(pnode)
+    }
+    return Result::Err(err_here(p, "expected pattern"))
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+fn parse_source(source: String) -> ParseOutcome {
+    let lex = tokenize(source)
+    match lex.error {
+        Option::Some(e) => {
+            return ParseOutcome {
+                ok: false,
+                err_line: e.line,
+                err_col: e.col,
+                err_message: e.message,
+                root: 0,
+                arena: 0 as *mut Int,
+                arena_cap: 0,
+                tokens: lex.tokens,
+                strings: [],
+                floats: [],
+            }
+        }
+        Option::None => {
+            let mem = unsafe { raw_alloc(AST_MAX_NODES * AST_STRIDE * 8) }
+            if (mem as Int) == 0 {
+                return ParseOutcome {
+                    ok: false,
+                    err_line: 1,
+                    err_col: 1,
+                    err_message: "out of memory",
+                    root: 0,
+                    arena: 0 as *mut Int,
+                    arena_cap: 0,
+                    tokens: lex.tokens,
+                    strings: [],
+                    floats: [],
+                }
+            }
+            let arena = mem as *mut Int
+            var st = ParserState {
+                toks: lex.tokens,
+                pos: 0,
+                last_line: 0,
+                allow_struct_lit: true,
+                expr_nesting: 0,
+                nest_depth: 0,
+                split_lt: false,
+                split_gt: false,
+                arena: arena,
+                next_node: 1,
+                max_nodes: AST_MAX_NODES,
+                strs: [""],
+                floats: [],
+                oom: false,
+            }
+            let p = addr_of_mut(st)
+            let res = unsafe { parse_program(p) }
+            match res {
+                Result::Ok(root) => {
+                    return ParseOutcome {
+                        ok: true,
+                        err_line: 0,
+                        err_col: 0,
+                        err_message: "",
+                        root: root,
+                        arena: arena,
+                        arena_cap: AST_MAX_NODES,
+                        tokens: unsafe { (*p).toks },
+                        strings: unsafe { (*p).strs },
+                        floats: unsafe { (*p).floats },
+                    }
+                }
+                Result::Err(e) => {
+                    return ParseOutcome {
+                        ok: false,
+                        err_line: e.line,
+                        err_col: e.col,
+                        err_message: e.message,
+                        root: 0,
+                        arena: arena,
+                        arena_cap: AST_MAX_NODES,
+                        tokens: unsafe { (*p).toks },
+                        strings: unsafe { (*p).strs },
+                        floats: unsafe { (*p).floats },
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Release a raw AST arena (arena pointer + AST_MAX_NODES-style capacity).
+// Safe on a null arena / zero capacity (lex error outcomes).
+fn free_ast_arena(arena: *mut Int, cap: Int) {
+    if cap > 0 {
+        unsafe {
+            raw_free(arena as *mut Bool, cap * AST_STRIDE * 8)
+        }
+    }
+}
+
+// Release the raw arena owned by a parse outcome. Safe to call on a failed
+// outcome (including a lex error, where the arena is null). Passing the
+// outcome by value copies its side tables; prefer `free_ast_arena(out.arena,
+// out.arena_cap)` on hot paths.
+fn free_parse_outcome(o: ParseOutcome) {
+    free_ast_arena(o.arena, o.arena_cap)
+}

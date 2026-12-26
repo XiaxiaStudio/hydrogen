@@ -1,6 +1,6 @@
 # 自举架构与实施计划（2.0）
 
-> 状态：**M0 + 2.0 MVP-0 自举最小闭环 + M1 前端 H 实现进行中（2026-12-26）**。已落地 H 编写的低层子集编译器 `selfhost/hsc.hydro`（aarch64-linux stage0→stage1→stage2→stage3 自举，stage2==stage3），以及完整 H 前端的第一阶段——**H 词法分析器**（`selfhost/src/lexer.hydro`，与 C++ 参考在 853 个 `.hydro` 语料 + 20 个边界样例上 token 流逐字节一致）。这仍不是完整 H 编译器，也未达到 M2 gate。依据 [2.0_PLAN.md](2.0_PLAN.md)：自举是 2.0 的硬门槛（M2 不通过不宣布 2.0），C++20 编译器在过渡期保留为 bootstrap 与差分 oracle；**语言保持 1.x 兼容**。
+> 状态：**M0 + 2.0 MVP-0 自举最小闭环 + M1 前端 H 实现进行中（2026-12-26）**。已落地 H 编写的低层子集编译器 `selfhost/hsc.hydro`（aarch64-linux stage0→stage1→stage2→stage3 自举，stage2==stage3），以及完整 H 前端的三块：**H 词法分析器**（853 语料 + 20 边界 token 差分 21/21）、**诊断分类/JSON**（375 条消息逐字节一致）、**完整 H 解析器 + 扁平 arena AST**（2649 行；parse-only 28/28 合成 + 858/858 语料与 C++ 参考一致；AST 自测 1/1）。这仍不是完整 H 编译器（类型/sema/check JSON 未完成），也未达到 M2 gate。依据 [2.0_PLAN.md](2.0_PLAN.md)：自举是 2.0 的硬门槛（M2 不通过不宣布 2.0），C++20 编译器在过渡期保留为 bootstrap 与差分 oracle；**语言保持 1.x 兼容**。
 >
 > 相关：[SPEC_2.0_DELTA.md](SPEC_2.0_DELTA.md)、[SPEC.md](SPEC.md)、[ROADMAP.md](ROADMAP.md)、[AGENTS.md](../AGENTS.md)。
 
@@ -41,6 +41,9 @@ selfhost/
     lexer_dump.hydro       测试驱动：输出规范 token 流
     diag.hydro             H 诊断分类（H0xxx/title/help）、JSON 转义与 JSON 诊断格式化
     diag_dump.hydro        诊断差分测试驱动
+    ast.hydro              AST 扁平 arena 布局（32 slots/node、NK_*/EK_*/SK_*/PK_* 常量、访问器）
+    parser.hydro           H 完整解析器（2649 行；镜像 src/parser.cpp；完整语法 + 行敏感 + 256 嵌套限制）
+    parse_dump.hydro       parse-only 驱动 + AST 布局自测（test 块）
 tests/selfhost/
   run_hsc_checks.py        MVP-0 端到端与自举闭环检查（stage0→stage1→stage2→stage3）
   hsc/*.hydro              低层子集夹具（exit42/arith_control/bool_bits/hello）
@@ -48,7 +51,7 @@ tests/selfhost/
   token_dump.cpp           C++ 词法 oracle（开发/测试工具，链接 src/lexer.cpp）
   run_diag_checks.py       M1 诊断 JSON 差分（H diag vs C++ common.cpp oracle）
   diag_dump.cpp            C++ 诊断 oracle（链接 src/common.cpp）
-  run_parser_checks.py     M1 解析器 parse-only 差分（待 parser 落地后启用）
+  run_parser_checks.py     M1 解析器 parse-only 差分（28 合成 + 858 语料；H vs C++ oracle）
   parse_only.cpp           C++ parse-only oracle（lexer + parser，无 sema）
   run_selfhost_diff.py     M0/M1 参考↔候选差分骨架
   run_m0_checks.py         M0 契约检查入口
@@ -64,7 +67,7 @@ tests/selfhost/
 |---|---|---|
 | **M0** | 计划/决策冻结；SPEC 增量草案；本架构；弃用清单；差分骨架与 M0 检查入口 | `tests/selfhost/run_m0_checks.py` 通过；文档审阅 |
 | **2.0 MVP-0 — 自举最小闭环（2026-12-26 已交付）** | H 编写低层子集编译器 `selfhost/hsc.hydro`：Int/Bool/裸指针 8 字节解引用/函数/递归/`let`/`var`/`if`/`else`/`while`/`return`/`unsafe`/`extern "C"` read·write·mmap 系统调用；输出 aarch64-linux 静态 ELF（单 PT_LOAD，入口 0x400000+offset，代码在 0x400078 起） | `run_hsc_checks.py` **39/39**：stage0 构建 stage1；stage1→stage2→stage3；stage2==stage3 字节一致（41536 字节）；4 个夹具与参考输出/退出码一致；**仅自举种子，不替代 M1/M2 gate** |
-| **M1 — H 前端对齐（进行中）** | H 实现诊断/词法/语法/AST/类型/sema 与 CLI `check`（及可选的 `fmt`/`doc`）；`selfhost/src/` 由 stage0 构建 | 对全部 `tests/compile_fail/*.hydro` 与 `tests/run/*.hydro` 的 `check --message-format=json` 与 C++ 参考逐字节一致（或差异全部有明确记录/已修复）；LSP/编辑器可用前端库 roadmap。**已完成词法**（853 语料 + 20 边界样例 token 差分 100%）；解析器/AST、类型/sema、check JSON 尚待完成 |
+| **M1 — H 前端对齐（进行中）** | H 实现诊断/词法/语法/AST/类型/sema 与 CLI `check`（及可选的 `fmt`/`doc`）；`selfhost/src/` 由 stage0 构建 | 对全部 `tests/compile_fail/*.hydro` 与 `tests/run/*.hydro` 的 `check --message-format=json` 与 C++ 参考逐字节一致（或差异全部有明确记录/已修复）；LSP/编辑器可用前端库 roadmap。**已完成词法**（853 语料 + 20 边界样例 token 差分 100%）、**诊断分类/JSON**（375 消息一致）、**解析器 + AST**（2649 行；28/28 合成 + 858/858 语料 parse-only 逐字节一致；AST 自测通过）；类型/sema、check JSON 尚待完成 |
 | **M2 — 自举 gate** | 完成代码生成/运行时发射/宿主操作/`build`/`run`/`test`/`fmt`/`doc`/`explain`/`doctor`/`tour`/`mcp`/`lsp`；三目标（先 aarch64-linux，再 x86_64-linux、x86_64-windows） | bootstrap 链 stage0→stage1→stage2 成功；stage1/stage2 通过全量门禁与 Windows 真机测试；确定性/可复现记录 |
 | **M3** | 语言增量/async/FFI/调试信息/性能（见 2.0_PLAN、SPEC_2.0_DELTA）；H 版同步实现新特性 | 各特性金标 + 既有测试不回归 |
 | **M4** | 发布 2.0：清理弃用项、安装包、发布说明、tag/Release | 门禁全绿 + 发布检查清单 |
@@ -143,14 +146,22 @@ tests/selfhost/
 - 新增 `selfhost/src/lexer_dump.hydro`（读文件参数→规范 token 流输出）与 `tests/selfhost/token_dump.cpp`（C++ oracle，直接链接 `src/lexer.cpp`）；新增 `tests/selfhost/run_lexer_checks.py`。
 - 验证（2026-12-26，aarch64-linux，`build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_lexer_checks.py` → **21 passed / 0 failed**：`tests/`、`examples/`、`stdlib/`、`selfhost/` 共 **853/853** 个 `.hydro` 文件 token dump 逐字节一致；**20/20** 合成边界（全运算符、转义/Unicode/NUL、数值基数/下划线/64 位边界、浮点正常/越界/下溢、嵌套注释、未终止字符串/注释、非法转义、非法字符、空文件）一致；`hydrogen fmt --check selfhost/src` 通过。
 
-### 10.3 H 诊断分类与 JSON（已完成并与 C++ 参考逐字节对齐）
+### 10.2 H 诊断分类与 JSON（已完成并与 C++ 参考逐字节对齐）
 
 - 新增 `selfhost/src/diag.hydro`：`DiagnosticInfo`；`json_escape`（`" \ \n \r \t` 与全部 0x01–0x1F 控制字节 `\u00xx`；NUL 截断语义与 C++ `CompileError::what()` 一致）；`classify_diagnostic` 完整移植 `src/common.cpp`（32 个 H0xxx 码、`x64/native backend:` 前缀、所有 hasSub/startsWith 分支及顺序）；`title_for_code`（`src/explain.hpp` 标题表）；`short_help_for_code`；`format_diagnostic_json`（字段顺序/转义/line·column clamp 与 `formatDiagnosticJson` 一致）。
 - 新增 `selfhost/src/diag_dump.hydro`、`tests/selfhost/diag_dump.cpp`（链接 `src/common.cpp` 的 C++ oracle）与 `tests/selfhost/run_diag_checks.py`。
 - 验证（2026-12-26，aarch64-linux，`build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_diag_checks.py` → **1 passed / 0 failed，375 条消息**：373 条精选 + `tests/compile_fail/*.err` 实际错误子串 + 全控制字节（含 NUL 截断）与引号/反斜杠/Unicode 源行，H JSON 输出与 C++ oracle 逐字节一致。
 
-### 10.2 下一步（M1 继续）
+### 10.3 H 解析器与 AST（已完成；parse-only 与 C++ 参考逐字节对齐）
 
-1. 解析器 + AST（`selfhost/src/ast.hydro`、`parser.hydro`）：以 C++ `parser.cpp`/`ast.hpp` 为参考；先建立与 C++ 解析等价的 AST dump oracle，逐步覆盖全部语法（声明/表达式/类型/模式/属性/导入/test 块）。
-2. 类型/名称解析/sema 与 `check --message-format=json` 逐字节差分（接入 `tests/selfhost/run_selfhost_diff.py`）。
+- 新增 `selfhost/src/ast.hydro`（399 行）：扁平 AST arena（节点 id≥1、0=none；32 slots/node：slot0=kind、slot1=line、slot2=col、其余 payload）；列表为 NK_LIST 链（构建时前插、结束时逆转为源码顺序）；NK_PAIR/NK_ARM/NK_TYPE_PARAM/NK_PARAM/NK_STRUCT_FIELD/... 专用节点；字符串与 Float 分别存 `ParseOutcome.strings`（下标 0=""）与 `floats` 侧表，节点存索引；根节点 `NK_PROGRAM`（`PROG_*` 槽位按类别）。
+- 新增 `selfhost/src/parser.hydro`（2649 行）：完整移植 C++ `src/parser.cpp`：全部顶层声明（fn/extern/struct/enum/impl/trait/const/type/import/test 与属性 `#[repr/panic_handler/global_allocator/link_name]`）、类型（named/function/dyn/projection/pointer/泛型参数/`::<...>`）、模式（通配/绑定/字面量/枚举/or/Int 范围/结构体/数组/`..rest`）、表达式全部优先级/后缀（call/method/field/index/struct init/map/set/array/block/if/if-let/match/lambda/range/`?`/赋值/复合赋值）、语句与块（let/var/return/break/continue/while/while-let/for/loop/块表达式）、行敏感规则（`last_line`/`expr_continue`/`expr_nesting`）、类型上下文 `<<`·`>>` 拆分、嵌套深度限制 256、错误消息/位置完全对齐。解析状态用本地 struct + `addr_of_mut` 的 `*mut ParserState`；错误以 `Result<_, ParseErr>` + `?` 传播；`ParseOutcome` 含 ok/err_line/err_col/err_message/root/arena/arena_cap/tokens/strings/floats 与 `free_parse_outcome`。
+- 新增 `selfhost/src/parse_dump.hydro`（287 行；读文件参数，输出 `OK\n` 或 `ERR\t<line>\t<col>\t<message>\n`；内嵌 `test "ast layout and traversal"` 自测约 50 断言）与 `tests/selfhost/run_parser_checks.py`、`tests/selfhost/parse_only.cpp`。
+- 验证（2026-12-26，aarch64-linux，`build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_parser_checks.py` → **4 passed / 0 failed**：**28/28** 合成有效/错误语法用例 + **858/858** 当前 `.hydro` 语料（tests/examples/stdlib/selfhost）与 C++ parse-only oracle 输出逐字节一致；`./build/hydrogen test selfhost/src/parse_dump.hydro` → **1 passed / 0 failed**（AST 节点/列表/类型/模式/表达式/if-let·while-let 脱糖/`<<`/`>>` 拆分/float 侧表/错误位置）；`hydrogen fmt --check selfhost/src` 通过。
+- 已知边界（供 sema 使用）：`ParseOutcome.tokens` 保留 lexer 原始 token（`<<`/`>>` 用虚拟拆分标志，不在 token 表原地改写）；C++ AST 中由 sema 填充的语义字段（type/ref_kind/enum_def 等）不在解析产物中；单 `ParseOutcome` 预留 262144 节点×32 slots×8B=64 MiB `raw_alloc`（sticky 关闭 GC，当前语料远未用尽；耗尽报 `internal error: AST arena exhausted`）。后续可下调/按需增长以降低内存。
+
+### 10.4 下一步（M1 继续）
+
+1. 类型表示、名称解析、泛型/trait/type-check（sema，`selfhost/src/types.hydro`、`sema.hydro` 等）：以 C++ `types.cpp`/`sema.cpp` 为参考；在 H AST 上建立语义信息侧表并实现完整诊断；目标 `check --message-format=json` 与参考逐字节一致。
+2. 前端 `check` CLI 驱动（读文件/项目/import；输出诊断 JSON/human）；接入 `tests/selfhost/run_selfhost_diff.py` 的 check 差分。
 3. 前端达到 M1 后进入 M2 后端/运行时（先 aarch64-linux），最终以 H 编译器自编译并跑全量门禁替换 stage0。
