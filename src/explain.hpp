@@ -222,7 +222,7 @@ inline const std::vector<ExplainTopicEntry>& explainTopicEntries() {
          "- 长运行程序（服务主循环、GUI 每帧循环）必须避免每帧做堆分配：复用常驻容器/Canvas，用裸指针或原地修改（参见 examples/gui_demo.hydro）。\n"
          "- `Box<T>`/`dyn Trait` 对象/闭包/迭代器/线程栈/Channel 节点也都由堆分配且不回收。\n"
          "- 可安装自定义全局分配器（`#[global_allocator]` + `Allocator` trait，支持 ARM64 与 x86-64 Linux；Windows 目标暂不支持）。\n"
-         "- 详细规则见 SPEC §11 与 §14.7；GC/分配器改进见 1.5 计划。\n"},
+         "- 详细规则见 SPEC §11 与 §14.7；GC/分配器改进见 1.2 计划。\n"},
         {"closures",
          "# 闭包\n\n"
          "- 语法：`let add = |a: Int, b: Int| -> Int { a + b };`，简写 `|x| x + 1`、无参 `|| 42`。\n"

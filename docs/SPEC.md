@@ -1,6 +1,6 @@
-# Hydrogen (H) 语言规范 v1.1.0
+# Hydrogen (H) 语言规范 v1.2.0
 
-本文档描述 Hydrogen 1.1.0（基于 0.4.0 并纳入 trait 默认方法/有界 Channel 等）已实现的语法和语义。未标注“计划”的内容均已有端到端测试覆盖。
+本文档描述 Hydrogen 1.2.0（在 1.0/1.1 基础上纳入 1.2 阶段一/阶段二的工具链与 Windows 宿主能力；语言保持 1.x 兼容）已实现的语法和语义。未标注“计划”的内容均已有端到端测试覆盖。
 
 > 示例片段为了简洁可能省略外层 `fn`；实际程序中 `let`/`var`/表达式语句只能出现在函数、方法、测试块或块表达式内部，顶层只能放声明。
 
@@ -1122,14 +1122,14 @@ fn main() {
 
 - 所有 H 值具有值语义；赋值、传参、返回不共享可变状态（实现可使用移动/常量引用优化）。
 - 没有引用与 `null`；不存在悬垂引用。裸指针（`*const T`/`*mut T`）是显式 unsafe 边界的地址值：复制只复制地址、不深克隆也不改变所指内存的别名关系；其有效性/对齐/别名由调用者保证（编译器不跟踪生命周期，也不做借用检查），详见 §14。
-- 原生运行时堆由**区域式分配器 + 大小类空闲链表 + 保守标记-清除 GC** 管理（1.5 阶段新增；详见 §11.1 与 `docs/GC_DESIGN.md` / `docs/GC_DESIGN_X64.md`）：不可达堆块会被回收并复用，长时间运行的内存分配循环不再线性增长；不移动对象（`addr_of`/裸指针在对象可达期间地址稳定）。
+- 原生运行时堆由**区域式分配器 + 大小类空闲链表 + 保守标记-清除 GC** 管理（1.2 阶段新增；详见 §11.1 与 `docs/GC_DESIGN.md` / `docs/GC_DESIGN_X64.md`）：不可达堆块会被回收并复用，长时间运行的内存分配循环不再线性增长；不移动对象（`addr_of`/裸指针在对象可达期间地址稳定）。
 - 闭包按值捕获，不能修改捕获变量；闭包内部可以有局部可变状态。
 - `Box<T>` 单元、闭包环境、迭代器状态、`dyn Trait` 对象/vtable、`Channel` 节点、同步原语/原子单元等都是同一运行时堆块，遵循 §11.1 的 GC 规则（可达则保留、不可达则回收）；Box 在每次复制时深克隆单元与负载，没有共享的可变单元（同步原语/原子/Channel 句柄除外，它们是显式共享句柄）。
 - 不能构造引用环（`Box` 不暴露单元地址且写入只来自克隆/移动）；但 `Array`/`Map`/`Set`/`Box` 等仍可能通过共享句柄（`Mutex`/`Channel`/闭包）间接形成环，GC 的标记-清除可正确处理环。
 - 同步原语单元由运行时堆分配：`Mutex<T>` 32 字节（锁字/持有者 id/保留/负载槽）、`RwLock<T>` 24 字节（状态字/写者 id/负载槽）、`Condvar` 16 字节（序号）、`Once` 16 字节（状态）；守卫值就是锁指针（无独立分配）。`Mutex<T>` 负载在单元内占 8 字节槽，聚合负载保存堆指针并按值语义在 `get`/`set`/`with` 时深克隆；复制 `Mutex`/`RwLock`/`Condvar`/`Once`/守卫句柄只复制指针，因此它们是显式共享的可变单元（唯一的显式共享状态例外，与 `Channel` 相同）。H 没有析构/Drop，守卫需显式 `unlock()`（或使用 `Mutex.with`）；守卫复制不重新加锁，重复解锁 panic。
 - 原子单元（§14.5）同样由 bump 分配器分配且不回收：每个 `Atomic*::new` 分配一个 8 字节、8 字节对齐的单元（`AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize` 单元大小相同，仅访问宽度不同）；复制 `Atomic*` 句柄只复制指针，因此它们是显式共享的可变单元（与 `Channel`/`Mutex` 相同），多线程通过原子操作读写同一单元。`Ordering` 是 8 字节 `Int` 表示的标量值（复制的是值本身，不是共享句柄）。原子操作不建立 H 值之间的深克隆/所有权关系，也不受“值语义不共享可变状态”约束（与同步原语/`Channel` 一样是显式共享状态）。
 
-### 11.1 垃圾回收（保守标记-清除，1.5 阶段）
+### 11.1 垃圾回收（保守标记-清除，1.2 阶段）
 
 - **分配器**：堆内存来自匿名 `mmap`（Windows：`VirtualAlloc`）区域（≥16 MiB，按需增长；区域表 1024 项；区域不归还 OS）。块头 16 字节：`[0]=tag`（0=区域堆块，1=自定义全局分配器块）、`[8]=total`（含头，16 字节对齐；>4096 向上圆整到 4 KiB）；用户 payload = `chunk+16`。释放块按大小类（≤4096 每 16 字节一类；4 KiB..16 MiB 每 4 KiB 一类；>16 MiB 单独 first-fit 链不切分）进入空闲链表；复用前整块清零（保持零初始化语义）。
 - **阈值与触发**：初始阈值 8 MiB；累计分配字节（本次请求圆整后 total）达阈值时，在 `h_rt_alloc` 入口（持分配锁、决定本次分配来源之前）同步执行 GC。清扫后 `threshold = max(8 MiB, live_bytes * 2)`（`live_bytes` 为本轮标记块 total 之和；含块头）。
@@ -1528,7 +1528,7 @@ unsafe {
 
 ---
 
-## 15. 诊断、文档与学习工具（1.5 阶段一）与 Windows 宿主（阶段二）
+## 15. 诊断、文档与学习工具（1.2 阶段一）与 Windows 宿主（阶段二）
 
 ### 15.1 诊断码与输出格式
 
@@ -1608,9 +1608,10 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 
 - 发布门禁新增步骤（`tests/release_check.py`）：`tooling-cli`、`learn-examples`、`agent-eval-reference`、`runtime-safety`、`gc-arm64`、`gc-x64`。
 
-### 15.8 Windows 原生编译器宿主 `hydrogen.exe`（1.5 阶段二）
+### 15.8 Windows 原生编译器宿主 `hydrogen.exe`（1.2 阶段二）
 
 - 编译器本身可构建为 Windows 原生 PE64 可执行文件（MinGW-w64 交叉构建或 Windows 本机 MinGW 构建）；宿主平台抽象集中在 `src/host.hpp`：POSIX 保留 `fork/exec/waitpid`、`/proc/self/exe`、`/tmp`，Windows 使用 `CreateProcessW`、`GetModuleFileNameW`、`GetTempPathW`/`std::filesystem::temp_directory_path`、`GetCurrentProcessId`；`run`/`test` 在 Windows 上直接执行 PE 并返回其退出码，`--target auto/host` 在 Windows 宿主解析为 `x86_64-windows`（Linux x86-64 宿主仍为 `x86_64-linux`，ARM64 Linux 宿主仍为 `aarch64-linux`）。
 - Windows 宿主可交叉 `build --target=x86_64-linux`/`aarch64-linux` 生成 ELF，但本机不能运行这些 ELF：`run`/`test` 给出明确错误。Linux 宿主上 `x86_64-windows` 仍只能 `build`（跨平台验证用 `tests/windows/run_windows_tests.py` 或新宿主的 `run_windows_host_tests.py`）。
 - 子进程捕获（`tour`、MCP 工具）在 Windows 使用匿名管道 + `PeekNamedPipe`/`ReadFile` + 超时 `TerminateProcess`（返回 124）；`mcp`/`lsp` 的 stdio 协议与 Linux 一致。`resources/hydrogen.exe.manifest` 声明 `activeCodePage=UTF-8` + `longPathAware=true`，配合二进制 stdio/控制台 CP 65001 支持中文路径/参数/输出（Windows 10 1903+）。
 - 构建：`Makefile.win`（Linux 交叉或 MSYS2 make）与 `build_windows.bat`（Windows cmd，MinGW-w64 `g++`/`windres`）；产物 `build/win/hydrogen.exe`（静态运行时）。测试：`tests/windows/host_tests.py`（在 Windows 上运行的自包含测试）与 `tests/windows/run_windows_host_tests.py`（Linux 端 SSH 上传并运行）；2026-12-26 真机 **62/62**，另有 `game_codecs` + 10 个 GC 夹具 **11/11**。范围、局限（Windows 本机构建脚本未在真机编译验证、git 依赖未专项验证、旧版 Windows 代码页、Linux 目标 FFI 交叉构建等）见 [WINDOWS_HOST.md](WINDOWS_HOST.md)。
+- **版本 1.2.0 / npm 分发**：版本字面量统一为 `1.2.0`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`；原 1.5 阶段计划更名 1.2）；`@xiaxia212/hydrogen@1.2.0` npm 包改为单包双平台预编译：`prebuilds/linux-arm64/hydrogen` + `prebuilds/win32-x64/hydrogen.exe`，`os:["linux","win32"]`/`cpu:["arm64","x64"]`，Windows 安装生成 `hydrogen.cmd` shim；`prepack` 校验源码/包/双二进制版本后打包。2026-12-26 本地 `npm pack`（4,691,653 字节 tarball，6 文件）+ Linux 离线安装 + Windows 11 真机 `npm install -g` 实测通过（Windows 安装后的 exe 跑 `host_tests.py` 62/62）；npm 发布待执行（latest 仍 1.1.0），局限（单包 os/cpu 组合限制、npm 登录/发布）见 [WINDOWS_HOST.md](WINDOWS_HOST.md) §6。

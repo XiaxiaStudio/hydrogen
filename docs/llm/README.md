@@ -88,7 +88,7 @@ PY
 
 ## 6. 当前状态（截至 2026-12-26，最终集成版）
 
-- 验证二进制：仓库 `build/hydrogen`（`Hydrogen (H) 1.1.0`，1.5 阶段一最终集成版，含 `explain/doc/doctor/tour/mcp/--message-format=json/new --template` 与三平台 GC/空闲链表；`/tmp/lead-tree` 为开发期临时验证树，已过时）。
+- 验证二进制：仓库 `build/hydrogen`（`Hydrogen (H) 1.2.0`，1.2 集成版，含 `explain/doc/doctor/tour/mcp/--message-format=json/new --template` 与三平台 GC/空闲链表；`/tmp/lead-tree` 为开发期临时验证树，已过时）。
 - 已通过：`run_tests` **618/0**、tooling **46/0**、agent_eval 参考解 **25/25**、learn **13/0**、games **38/0**、stability **44/0**、runtime_safety **12/0**、gc_arm64 **14/0**、gc_x64 **34/0**（Linux qemu+PE 构建+`game_codecs` 回归）、gc_x64 Windows 真机 **9/0**、x64 专项 **307/0**（`x64/tcp_bulk` 端口改 39325 避开宿主占用）、Windows 真机全量 **768/0**、全仓 `fmt --check` 干净。
 - 文档已同步：README/SPEC/STDLIB/CHANGELOG 的转义、`Set`/迭代器、`self` 只读、x64 Linux 全语言面、Windows 限制、GC 语义（SPEC §11.1、`docs/GC_DESIGN.md`、`docs/GC_DESIGN_X64.md`）；本目录 `errors.md` 的指纹与分类器现状为最终实测；诊断分类器已补齐 `?`→H0203、缺标注/`join`→H0200。
-- 本知识包与 `docs/learn/`、`docs/DIAGNOSTICS.md`、`docs/AGENT_EVAL.md`、`docs/1.5_PLAN.md` 同属 1.5 阶段一交付。
+- 本知识包与 `docs/learn/`、`docs/DIAGNOSTICS.md`、`docs/AGENT_EVAL.md`、`docs/1.2_PLAN.md` 同属 1.2 阶段一交付。

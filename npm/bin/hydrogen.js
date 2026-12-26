@@ -18,8 +18,8 @@ const bin = process.env.HYDROGEN_BIN || bundled;
 
 if (!fs.existsSync(bin)) {
   console.error(`hydrogen: no compiler binary for ${process.platform}-${process.arch} (looked for ${bundled}).`);
-  console.error('This npm release bundles the linux-arm64 compiler only.');
-  console.error('Build from source for other hosts: https://github.com/XiaxiaStudio/hydrogen#6-构建与测试');
+  console.error('This npm package bundles the linux-arm64 (aarch64) and win32-x64 (x86-64) compilers.');
+  console.error('Other hosts: build from source — https://github.com/XiaxiaStudio/hydrogen#6-构建与测试');
   process.exit(127);
 }
 

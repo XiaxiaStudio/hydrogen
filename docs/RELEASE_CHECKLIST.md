@@ -66,3 +66,15 @@
 - [x] 发布：版本号 1.1.0（`src/main.cpp`、`src/lsp.cpp`、README/SPEC/CHANGELOG/ROADMAP）、`docs/RELEASE_NOTES_1.1.0.md`；commit、tag `v1.1.0`、`gh release create v1.1.0`（非 pre-release）；GitHub 源包重建与三平台 hello 冒烟（`src/main.cpp`/`src/lsp.cpp` 1.1.0；README/SPEC/CHANGELOG/ROADMAP；`docs/RELEASE_NOTES_1.1.0.md`；发布提交 97a10f5；tag v1.1.0 已推送；`gh release create v1.1.0` 非 pre-release；release 源包解压构建 + ARM64/x64(qemu)/真实 Windows hello 冒烟通过）
 - [x] 1.0.0 的 `.hy` 不再接受；迁移步骤见 `docs/RELEASE_NOTES_1.1.0.md` §2 与 `docs/MIGRATION_0.x_to_1.0.md`
 - [x] 自举/x64-64 Windows 调试信息/内联汇编等 L1/1.x 项保持原记录（未纳入 1.1.0）（保持原记录，未纳入 1.1.0）
+
+
+## 7. 1.2.0（开发中，2026-12-26：1.2 阶段一 + 阶段二 / Windows 宿主 / npm 双平台预编译）
+
+- [x] 版本号：`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 与当前版本文档统一为 `1.2.0`（原 1.5 计划更名 1.2；语言保持 1.x 兼容）
+- [x] 构建：Linux ARM64 `build/hydrogen`（4,351,488 字节，md5 `4d4923bf011ab8403af2cafd92e4952b`，零警告）；MinGW-w64 交叉 `build/win/hydrogen.exe`（8,125,917 字节，md5 `4fd135bdac70cdf29ec675152dd72539`，零警告）
+- [x] Windows 真机：`host_tests.py` 62/62；`game_codecs` + 10 个 GC 金标夹具 11/11；MCP 无限循环超时 30 s 返回 124；Windows 11 上 `version` 1.2.0、`doctor` 显示 `windows-x86_64`/默认 `x86_64-windows`
+- [x] npm 双平台：`npm pack` 产出 `xiaxia212-hydrogen-1.2.0.tgz`（6 文件，4,691,653 字节，shasum `043b9e5c…`；Linux ARM64 + win32-x64 预编译；`prepack` 校验源码/包/双二进制版本与 ELF/PE 头）
+- [x] npm Linux 离线安装验证（version/run 中文与空格参数/退出码 7/build/check）；Windows 11 真机 `npm install -g` 生成 `hydrogen.cmd`，18/18 npm 脚本通过，npm 安装的 `win32-x64/hydrogen.exe` 跑 `host_tests.py` 62/62
+- [x] Linux 回归：`release_check.py --skip-build` gate **18/18**；`run_tests` 618/618、`tooling` 46/46、`learn` 13/13、`agent_eval` 25/25、`tour --self-test` 10/10
+- [ ] npm 发布：`@xiaxia212/hydrogen@1.2.0`（待 `npm login`/token 与发布决定；当前 registry latest 仍为 `1.1.0`）
+- [ ] GitHub Release/tag `v1.2.0` 与正式发布说明（待 npm 发布/审批）

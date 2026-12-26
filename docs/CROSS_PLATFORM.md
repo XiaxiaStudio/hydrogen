@@ -27,7 +27,7 @@
 | `wasm32-unknown` | WASM | `.wasm` | 无 OS | 1.x | Tier 3 |
 | `aarch64-darwin` / `x86_64-darwin` | Mach-O | Mach-O | 1.x | Tier 3 |
 
-> host 支持：Linux ARM64（开发机）、Linux x86-64（交叉编译）与 **Windows x86-64 原生编译器宿主 `hydrogen.exe`**（1.5 阶段二已实现并在 Windows 11 验证，见 [WINDOWS_HOST.md](WINDOWS_HOST.md)）；Tier 1 交叉编译不依赖 Windows host。macOS host 1.x。
+> host 支持：Linux ARM64（开发机）、Linux x86-64（交叉编译）与 **Windows x86-64 原生编译器宿主 `hydrogen.exe`**（1.2 阶段二已实现并在 Windows 11 验证，见 [WINDOWS_HOST.md](WINDOWS_HOST.md)）；Tier 1 交叉编译不依赖 Windows host。macOS host 1.x。
 >
 > **边界（用户确认）**：H 只是编程语言；OS/内核/UEFI/引导/驱动/用户态项目**不属于 H 的 1.0 计划**（不纳入目标矩阵、交付物、里程碑或验收）。可选的 freestanding 编译目标（`x86_64-none`/`aarch64-none`）仅作为语言/编译器能力（L1，可选），不交付任何 OS/UEFI/内核项目。
 

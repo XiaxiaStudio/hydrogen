@@ -8,7 +8,7 @@ This file follows the llmstxt.org convention and indexes the best entry points f
 
 - [AGENTS.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/AGENTS.md): Repository working guide for agents — layout, build/test commands, Top 15 pitfalls, diagnostics workflow, repository rules, and verification record. Start here.
 - [docs/llm/cheatsheet.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/llm/cheatsheet.md): Compact (under 10 KB) language and toolchain cheat sheet with verified runnable snippets and method tables.
-- [docs/llm/errors.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/llm/errors.md): Real compiler/runtime error messages, diagnostic codes, causes, and minimal fixes measured on the 1.5 phase-one integration build.
+- [docs/llm/errors.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/llm/errors.md): Real compiler/runtime error messages, diagnostic codes, causes, and minimal fixes measured on the 1.2 phase-one integration build.
 - [docs/llm/README.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/llm/README.md): What this knowledge pack is, recommended reading order, and how to keep it in sync.
 
 ## Language and toolchain
@@ -18,7 +18,7 @@ This file follows the llmstxt.org convention and indexes the best entry points f
 - [docs/STDLIB.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/STDLIB.md): Pure-H standard library modules: regex, datetime, log, and httpc.
 - [docs/DIAGNOSTICS.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/DIAGNOSTICS.md): Diagnostic code table, human and JSON diagnostic formats, `explain`, `doc`, `doctor`, and `tour`.
 - [docs/GAME_DEV.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/GAME_DEV.md): Pure-H graphics/game development, headless rendering, audio, and X11/Windows backends.
-- [docs/WINDOWS_HOST.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/WINDOWS_HOST.md): Native Windows compiler host (`hydrogen.exe`, 1.5 phase two) — build (MinGW-w64 cross/native), default target `x86_64-windows`, native `run`/`test`, UTF-8 manifest, FFI/stdio/MCP/LSP behavior, verification and limits.
+- [docs/WINDOWS_HOST.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/WINDOWS_HOST.md): Native Windows compiler host (`hydrogen.exe`, 1.2 phase two) — build (MinGW-w64 cross/native), default target `x86_64-windows`, native `run`/`test`, UTF-8 manifest, FFI/stdio/MCP/LSP behavior, verification and limits.
 - [docs/CHANGELOG.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/CHANGELOG.md): Release history and capability changes.
 
 ## Learning, evaluation, and examples

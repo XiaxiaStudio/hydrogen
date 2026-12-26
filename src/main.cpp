@@ -449,7 +449,7 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 }
 
 void printUsage(std::ostream& os) {
-    os << "Hydrogen (H) 1.1.0 — a lightweight compiled language\n\n"
+    os << "Hydrogen (H) 1.2.0 — a lightweight compiled language\n\n"
        << "Usage:\n"
        << "  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n"
        << "  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n"
@@ -1526,7 +1526,7 @@ int cmdDoctor(const std::vector<std::string>& args) {
         return 2;
     }
     std::cout << "Hydrogen doctor\n";
-    std::cout << "  version: 1.1.0\n";
+    std::cout << "  version: 1.2.0\n";
 #if defined(__aarch64__)
     const char* hostArch = "aarch64";
 #elif defined(__x86_64__)
@@ -1650,7 +1650,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (cmd == "version" || cmd == "--version" || cmd == "-V") {
-            std::cout << "Hydrogen (H) 1.1.0\n";
+            std::cout << "Hydrogen (H) 1.2.0\n";
             return 0;
         }
         std::vector<std::string> rest(args.begin() + 1, args.end());

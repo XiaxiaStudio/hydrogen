@@ -2,11 +2,13 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
-## 1.5 阶段二（未发布，开发中）
+## 1.2.0（未发布，开发中）
 
-> 基线 `1.1.0`（不改变版本号）；范围与完成状态见 [1.5_PLAN.md](1.5_PLAN.md) §七，使用/构建/限制与验证记录见 [WINDOWS_HOST.md](WINDOWS_HOST.md)。
+> 版本号由 `1.1.0` 提升为 `1.2.0`（原 1.5 阶段一/阶段二合并为 1.2 发布；语言保持 1.x 兼容）。范围与验收见 [1.2_PLAN.md](1.2_PLAN.md)；Windows 宿主构建/限制/验证见 [WINDOWS_HOST.md](WINDOWS_HOST.md)。
 
-### Added — Windows 原生编译器宿主 `hydrogen.exe`
+### 阶段二：Windows 原生编译器宿主与 npm 双平台预编译（2026-12-26）
+
+#### Added — Windows 原生编译器宿主 `hydrogen.exe`
 
 - **宿主抽象 `src/host.hpp`**：编译器自身可在 Windows x64 原生运行（MinGW-w64 PE64）；POSIX 分支保持 `fork/exec/waitpid`、`/proc/self/exe`、`/tmp`、`poll` 原行为，Windows 分支使用 `CreateProcessW`、`GetModuleFileNameW`、`GetTempPathW`/`std::filesystem::temp_directory_path`、`GetCurrentProcessId`、匿名管道捕获 + `TerminateProcess` 超时（返回 124）；Windows 上捕获子进程 stdin 指向 `NUL`。`tour` 交互输入剥掉 Windows 控制台的 `\r`（CRLF 下 `q`/`s`/回车正常）。
 - **默认目标与运行**：Windows 宿主 `--target auto/host` → `x86_64-windows`；`run`/`test` 直接执行 PE 子进程并返回其退出码（不再报 “cannot run an x86_64-windows PE executable on this host”）；`build`/`run`/`test` 缓存与默认输出在 Windows 目标附加 `.exe`（显式 `-o` 原样使用）；Windows 宿主上 `x86_64-linux`/`aarch64-linux` 仅可 `build`，`run`/`test` 给出明确 `build-only` 错误；Linux 宿主行为不变。
@@ -15,21 +17,34 @@
 - **构建入口**：`Makefile.win`（Linux 上 MinGW-w64 交叉构建或 MSYS2 `make`，产物 `build/win/hydrogen.exe`，静态运行时）与 `build_windows.bat`（Windows cmd + `g++`/`windres`）；PE 资源内嵌 manifest。
 - **测试**：新增 `tests/windows/host_tests.py`（Windows 真机自包含，62 项：CLI/run/build/test/参数引号/Unicode/FFI/MCP/LSP/模板/tour/跨目标）与 `tests/windows/run_windows_host_tests.py`（Linux 端 SSH 上传并运行）。
 
-### Verified
+#### Added — npm 双平台预编译（Linux ARM64 + Windows x64）与 1.2.0 版本
 
-- Windows 11 x64 + MinGW-w64 GCC 14.2 交叉构建 `build/win/hydrogen.exe`（8,125,917 字节，md5 `0fc4a246d51f86218f5e6e7479459698`，零警告）：`run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe` → **62 passed / 0 failed**。
+- `npm/package.json`：版本升至 `1.2.0`，`os: ["linux","win32"]`、`cpu: ["arm64","x64"]`，描述/关键词加入 Windows/PE。
+- `npm/bin/hydrogen.js`：按 `process.platform` 选择预编译二进制（Windows 为 `prebuilds/win32-x64/hydrogen.exe`）；Windows 上 npm 生成 `hydrogen.cmd` shim，参数/IO/退出码透传。
+- `npm/scripts/prepare-package.js`：`prepack` 校验 `src/main.cpp` 与 `package.json` 版本一致，强制两平台二进制都存在并校验版本（Linux ARM64 实际执行 `version`；Windows PE 校验 `MZ` 头 + 内嵌 `Hydrogen (H) 1.2.0` 字符串，在 Windows 上直接执行验证），随后复制到 `prebuilds/`；不匹配/缺任一平台拒绝打包。
+- `npm/README.md` 与根 README 更新为 Linux ARM64 + Windows x64 双平台安装、使用与限制说明。
+
+#### Verified
+
+- **1.2.0 版本与二进制**：Linux `build/hydrogen`（4,351,488 字节，md5 `4d4923bf011ab8403af2cafd92e4952b`，构建 18:32）`version` = `Hydrogen (H) 1.2.0`；Windows `build/win/hydrogen.exe`（8,125,917 字节，md5 `4fd135bdac70cdf29ec675152dd72539`，MinGW-w64 交叉构建零警告）Windows 11 真机 `version` = `Hydrogen (H) 1.2.0`，`doctor` 显示 `host: windows-x86_64`/默认目标 `x86_64-windows`。
+- **npm pack**：`npm pack`（`prepack` 校验通过）生成 `xiaxia212-hydrogen-1.2.0.tgz`（6 文件，4,691,653 字节，unpacked 12.5 MB，shasum `043b9e5cdb058af8356afa92b41ec9440e7c05d2`），含 `prebuilds/linux-arm64/hydrogen`（md5 `4d4923bf…`）与 `prebuilds/win32-x64/hydrogen.exe`（md5 `4fd135bd…`）。
+- **npm Linux 安装**：`npm install -g --prefix /tmp/npmtest xiaxia212-hydrogen-1.2.0.tgz` 后 `hydrogen version` = 1.2.0；`run`（含空格/中文参数）、退出码 7 透传、`build`/`check` 通过；替换旧版 `prebuilds/linux-arm64` 由新脚本校验后覆盖。
+- **npm Windows 真机安装**：`npm install -g F:\H\hydrogen-remote\xiaxia212-hydrogen-1.2.0.tgz` 成功生成 `%APPDATA%\npm\hydrogen.cmd`；18/18 项脚本通过（shim 与直接 exe 的 version/doctor/run 参数与 Unicode 源路径/退出码 7/test 成功与失败退出 1/build `hello.exe` 并运行/shim build+test）；对 npm 安装的 `prebuilds/win32-x64/hydrogen.exe` 运行 `tests/windows/host_tests.py` = **62 passed / 0 failed**。
+- **打包自检**：新增 `tests/npm/check_npm_package.py`（校验版本/双平台 tarball 内容/ELF+PE 版本字符串/离线安装/启动器 version/run/退出码 7/build/check）→ **21/21 passed**。
+- **Linux 回归**：`python3 tests/release_check.py --skip-build` → **gate PASS（18/18 steps passed）**；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、`tour --self-test` 10/10。
+
+
+- Windows 11 x64 + MinGW-w64 GCC 14.2 交叉构建 `build/win/hydrogen.exe`（8,125,917 字节，md5 `4fd135bdac70cdf29ec675152dd72539`，零警告）：`run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe` → **62 passed / 0 failed**。
 - 同一 `hydrogen.exe` 在 Windows 上构建并运行 `tests/run/game_codecs.hydro` + `tests/gc/` 中 10 个有 `.out` 的 GC 用例 → **11/11** 金标一致；MCP `hydrogen_run` 无限循环超时 30.0 s → 退出码 124、`isError=true`。
 - Linux 回归：`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、`tour --self-test` 10/10、`make -j4` 零警告。
 
-### Limits（记录于 WINDOWS_HOST.md §6）
+#### Limits（记录于 WINDOWS_HOST.md §6）
 
 - Windows 本机 MinGW 构建脚本未在装有编译器的 Windows 上实跑（交叉构建产物已在真机完整验证）；git 依赖仅代码层适配、未真机专项验证；Windows 宿主上 Linux 目标 FFI 交叉构建不支持（缺 Linux 头/DSO）；旧于 Windows 10 1903 的系统无 UTF-8 `activeCodePage`；Windows `run` 不替换进程（等待子进程并转发退出码，Ctrl-C 语义未专项测试）；Windows 目标本体的运行时限制（拒绝原子/同步/`Set`/系统钩子、`read_line` 以 LF 结束符为准、FFI variadic 等）不变。
 
-## 1.5 阶段一（未发布，开发中）
+### 阶段一：易学性、Agent 友好、安全与长运行（2026-12-26）
 
-> 基线 `1.1.0`；本阶段不改变编译器版本号、保持 1.x 非破坏性。范围、验收与后续里程碑见 [1.5_PLAN.md](1.5_PLAN.md)。
-
-### Added — 易学性与诊断工具
+#### Added — 易学性与诊断工具
 
 - **稳定诊断码 `H0xxx`**：所有加载/词法/语法/语义/后端错误由 `classifyDiagnostic`（`src/common.cpp`）分类；默认输出 `error: [H0200] 消息` + caret + `= help:` 行；码表见 [DIAGNOSTICS.md](DIAGNOSTICS.md)。`tests/compile_fail/` 199 个夹具全部分入明确码（无 `H0900` 兜底）；新增 `H0204`（格式/容器约束）、`H0701`（原子/同步用法）、`H0802`（目标拒绝）等；分类器消歧：`expected X, found Y` 的 `found` 为类型形态→H0200、语法 token→H0103，后端前缀且含 `not supported`/`unsupported`→H0802，否则剥离前缀后按内容分类；`?` 用在非 Option/Result→H0203，闭包参数缺类型标注/`join()` 类型不匹配→H0200。
 - **机器可读诊断**：`check`/`build`/`run`/`test` 支持 `--message-format human|json`；`json` 在 stderr 每条诊断输出一行 `{"severity","code","title","message","file","line","column","source","help"}`。
@@ -41,7 +56,7 @@
 - **分级教程与示例**：`docs/learn/README.md` + 6 章（起步、集合/字符串、错误/测试、泛型/trait/迭代器、系统/FFI、GUI/游戏，约 250–300 行/章）；`examples/learn/` 13 个示例 + `.out`；`tests/learn/check_learn_examples.py`（支持 `HYDROGEN_BIN`、`.flags`、`--skip-ffi`、`--only`、`--timeout`）；`tests/learn/math_utils.hydro`。
 - **`docs/DIAGNOSTICS.md`**：诊断码表、JSON 字段与约定、explain/doc/doctor/tour 使用、分类器消歧规则（`expected X, found Y`、后端前缀等）。
 
-### Added — Agent 友好
+#### Added — Agent 友好
 
 - **知识包**：根目录 `AGENTS.md`（仓库布局、构建/测试命令、Top 15 坑、诊断自纠流程、`--message-format=json`、仓库规则、Agent 工作流模板）、`docs/llm/cheatsheet.md`（≤10KB 速查表）、`docs/llm/errors.md`（常见真实错误消息 + 码 + 修法 + 运行时 panic 表）、`docs/llm/README.md`、`llms.txt`（llmstxt.org 索引）。
 - **`hydrogen mcp`**：stdio newline-delimited JSON-RPC MCP 服务器（`initialize`/`ping`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 等）；工具 `hydrogen_check`/`hydrogen_build`/`hydrogen_run`/`hydrogen_test`/`hydrogen_fmt`/`hydrogen_explain`/`hydrogen_doc`/`hydrogen_doctor`（带 JSON Schema、超时与 `isError`）；资源从仓库根提供 `AGENTS.md`、`docs/llm/*`、`docs/learn/README.md`、`docs/DIAGNOSTICS.md`、`docs/SPEC.md`、`docs/STDLIB.md`、`README.md`（`HYDROGEN_HOME` 可覆盖）。
@@ -49,7 +64,7 @@
 - **工具链测试**：`tests/tools_cli/run_tooling_tests.py`（诊断码/JSON/explain/doc/doctor/tour/new 模板/MCP；46 项）。
 - **Agent 知识包验证**：`docs/llm/cheatsheet.md` ≤10KB，5 段 H 代码块实测通过；`docs/llm/errors.md` 以最终集成版实测消息/码为准；`AGENTS.md` §10 记录完整最终测试结果。
 
-### Added — 运行时 GC 与长运行稳定性（ARM64 与 x86-64 Linux/Windows）
+#### Added — 运行时 GC 与长运行稳定性（ARM64 与 x86-64 Linux/Windows）
 
 - **分配器**：原生运行时堆由纯 bump 改为**区域式堆 + 大小类空闲链表 + 保守标记-清除 GC**（`src/native_gc.hpp`、`src/x64_gc.hpp`、`src/native_runtime.cpp`、`src/native_rt_thread.cpp`、`src/arm64.cpp`、`src/x64_runtime.cpp`、`src/x64.cpp`、`src/x64_win.cpp`、`src/pe64.cpp` 等）：
   - 16 字节块头（tag 0 区域堆 / 1 自定义分配器；total 含头）；String 数据与闭包 env 指针形态（chunk+24）与普通 payload（chunk+16）保持兼容；复用块整块清零以保持零初始化语义；
@@ -63,7 +78,7 @@
 - **实测（ARM64 Linux）**：`run_tests` 618/618；`runtime_safety` 12/12（垃圾循环 8MB、存活集 8MB、Box 链 13MB、Map/Set 8MB、线程后 GC 45MB、GUI bench 13MB；OOM/panic 退出 101）；GC 专项 **14/14**（含 `arm64_gc_unaligned`；RSS：garbage 8.5 vs 121.5 MiB、live 9.2 vs 49.5、deep 17.6 vs 333.5、wide 59.8 vs 142.0、threads 34.4 vs 163.0 等）；基准无灾难性退化（fib +4%、sieve 略快、sort +25%）。
 - **实测（x86-64）**：`tests/gc/run_gc_x64.py` Linux 侧 **34/34**（含 10 个夹具、PE 构建检查与 `game_codecs` 回归）；Windows 真机 GC 用例 **9/9**（PowerShell WorkingSet 峰值 2.6–15.6 MiB，而累计分配约 19–61 MiB）；`tests/x64_corpus_audit.py` **200 total / 197 matched / 1 unsupported / 0 failures**（修复前 `game_codecs` SIGSEGV 为唯一失败）；`tests/x64/run_x64_tests.py` **307/307**（`x64/tcp_bulk.hydro` 监听/连接端口由 39320 改为 39325，原端口被宿主 node 进程占用）；真实 Windows 全量套件 `run_windows_tests.py --host win` **768 passed / 0 failed**（含 GC 夹具、Winsock TCP/DNS、FFI、W5 gfx 硬件探测；`tests/windows` 已同步 KERNEL32 `VirtualFree` 导入与新 `h_entry` 序言期望）。
 
-### Changed
+#### Changed
 
 - `tests/run_tests.py` 支持 `HYDROGEN_BIN` 环境变量覆盖编译器路径（默认仍 `build/hydrogen`）。
 - `tests/x64/tcp_bulk.hydro` 端口 39320 → 39325（避免与宿主环境已占用端口冲突导致 `bind: Address already in use`；不改变测试语义与期望输出）。

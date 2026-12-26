@@ -2,13 +2,13 @@
 
 欢迎！这一套教程面向**从零开始学 H** 的读者：六章正文 + 13 个可运行的小示例 + 一个逐字节校验脚本。读完并动手做完练习后，你应该能独立读写普通的 H 程序、测试、泛型/trait 代码，以及纯 H 的图形/游戏程序和无头像素测试。
 
-> 本教程针对仓库中的 Hydrogen **1.1.0** 编译器（`./build/hydrogen`）编写。运行 `./build/hydrogen version` 确认版本；更新编译器后，少量错误信息或像素哈希可能变化，以实际输出为准。
+> 本教程针对仓库中的 Hydrogen **1.2.0** 编译器（`./build/hydrogen`）编写。运行 `./build/hydrogen version` 确认版本；更新编译器后，少量错误信息或像素哈希可能变化，以实际输出为准。
 
 ## 受众与前置
 
 - **适合**：会写变量、条件、循环、函数和数组的编程初学者或转语言者；不需要会 H、Rust 或 C。
 - **不适合**：完全没写过代码的读者（请先学任意一门语言的基础语法）。
-- **平台**：正文与示例在 `aarch64-linux` 上用 1.1.0 实测；`x86_64-linux` 具备同一语言面；`x86_64-windows` 支持核心语言与 FFI，但有明确限制（`Set`/数组模式/原子/同步原语/`raw_alloc` 等被拒绝，详见[第 5 章](05-systems-unsafe-ffi.md)的速查表）。
+- **平台**：正文与示例在 `aarch64-linux` 上用 1.2.0 实测；`x86_64-linux` 具备同一语言面；`x86_64-windows` 支持核心语言与 FFI，但有明确限制（`Set`/数组模式/原子/同步原语/`raw_alloc` 等被拒绝，详见[第 5 章](05-systems-unsafe-ffi.md)的速查表）。
 - **环境**：从仓库根目录运行命令。H 程序会被 `./build/hydrogen` 直接编译为原生可执行文件；除 FFI/图形章节外不需要 C 编译器或外部库。若 `build/hydrogen` 不存在，先在仓库根目录按 `README.md` 用 `make` 构建编译器。
 - **图形章节**：只需命令行和无头渲染即可完成；打开真实窗口需要桌面会话（Linux 的 X11/XWayland 或 Windows 桌面），第 6 章标注了哪些步骤需要显示器。FFI 是第 5 章的可选内容，需要系统 C 头文件与动态库（一般 Linux 自带 libc/libm）；`examples/learn` 的示例都不依赖 FFI。
 
@@ -16,7 +16,7 @@
 
 ```bash
 cd /path/to/hydrogen                     # 仓库根目录
-./build/hydrogen version                 # Hydrogen (H) 1.1.0
+./build/hydrogen version                 # Hydrogen (H) 1.2.0
 ./build/hydrogen run examples/hello.hydro        # 编译并运行
 ./build/hydrogen check examples/hello.hydro      # 只做前端检查，不生成机器码
 ./build/hydrogen fmt examples/learn              # 格式化；fmt --check 只检查
@@ -139,10 +139,10 @@ python3 tests/learn/check_learn_examples.py --timeout 60   # 每个示例的超�
 
 ## 已知文档偏差（编写本教程时实测）
 
-教程以 `./build/hydrogen` 的实际行为为准。编写时发现仓库现有文档中以下段落与 1.1.0 编译器不一致，阅读时请注意：
+教程以 `./build/hydrogen` 的实际行为为准。编写时发现仓库现有文档中以下段落与 1.2.0 编译器不一致，阅读时请注意：
 
-- **README §4.7** 仍写着“trait 是静态分派……没有 `dyn Trait`”“不支持关联类型、泛型 trait 方法”；实际 1.1.0 支持 `dyn Trait`、关联类型和泛型 trait 方法（静态分派）——见 [SPEC §7.1/§7.2](../SPEC.md) 与 `tests/run/dyn_trait_basic.hydro`、`assoc_types_basic.hydro`、`generic_trait_methods.hydro`（均已用本编译器运行通过）。本教程第 4 章按实际行为讲解。
-- **README 开头/部分历史条目、SPEC §8「Set<T>」、SPEC §14.7** 对 `Set<T>`、数组模式、系统钩子（`raw_alloc` 等）在 `x86_64-linux` 上是否支持有互相矛盾的表述。实测 1.1.0 用 `--target=x86_64-linux` 可以编译这些程序；`x86_64-windows` 明确拒绝。第 5 章的速查表按实测填写。
+- **README §4.7** 仍写着“trait 是静态分派……没有 `dyn Trait`”“不支持关联类型、泛型 trait 方法”；实际 1.2.0 支持 `dyn Trait`、关联类型和泛型 trait 方法（静态分派）——见 [SPEC §7.1/§7.2](../SPEC.md) 与 `tests/run/dyn_trait_basic.hydro`、`assoc_types_basic.hydro`、`generic_trait_methods.hydro`（均已用本编译器运行通过）。本教程第 4 章按实际行为讲解。
+- **README 开头/部分历史条目、SPEC §8「Set<T>」、SPEC §14.7** 对 `Set<T>`、数组模式、系统钩子（`raw_alloc` 等）在 `x86_64-linux` 上是否支持有互相矛盾的表述。实测 1.2.0 用 `--target=x86_64-linux` 可以编译这些程序；`x86_64-windows` 明确拒绝。第 5 章的速查表按实测填写。
 - **README §1 与 `examples/gui_demo.hydro` 头部注释**称帧循环“不分配 H 堆内存”。按源码，这适用于 Windows 窗口循环、`--headless` 和 `--bench`（走 `demo_fb_scene` + 常驻 Canvas）；便携 X11 窗口路径（`demo_windowed_portable`）仍每帧用 `demo_scene` 生成 `GfxCmd` 列表和字符串。第 6 章 6.5 节按实际代码说明；游戏示例的每帧小分配见 `docs/GAME_DEV.md` §11。
 - **Map 键类型**：普通（非泛型）`Map` 的键在编译期被限制为 `Int`/`Float`/`Bool`/`String`；但泛型函数里的 `Map<T, V>` 以结构体等可比较类型实例化在当前编译器上可以编译运行（SPEC §3 的“泛型键在实例化时检查”）。入门请坚持用四种基本键，第 2 章“常见错误与坑”有说明。
 - **`docs/STDLIB.md`** 提到 `httpc` 依赖的 TCP 内建在 `x86_64-windows` 上尚不可用，而 README 的 Windows 章节称 Winsock2 TCP 已实现（W3）；本教程未在 Windows 上验证 L1 标准库，使用前请以实际目标与测试为准。

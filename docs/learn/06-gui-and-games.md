@@ -141,7 +141,7 @@ fn main() -> Int {
 
 ## 6.5 帧循环与零分配模式
 
-H 的原生运行时在 1.5 阶段一起使用 **保守标记-清除 GC + 大小类空闲链表**（不再是只增不减的 bump allocator）：不可达的 `Array`、`Canvas`、`String`、闭包、`Box`、迭代器状态、Channel 节点等堆块会被回收复用。但 GC 有初始 8 MiB 阈值，且线程栈（1 MiB mmap）/区域映射不回收、worker 存活期间不触发、保守扫描可能保留形似指针的垃圾，所以**每帧分配**的交互程序仍会出现高 RSS 高水位、GC 扫描开销甚至 OOM。`docs/GAME_DEV.md` §11 记录：`Canvas` 每次值操作约分配两个帧缓冲；`gfx_render` 在 320×240 上每帧约分配 1.2 MB（帧缓冲 + 最终切片）；旧版 `gui_demo` 帧循环每帧新建命令列表并渲染 720×480 的 `Canvas`，约 870 帧即 OOM（GC 前基线）。
+H 的原生运行时在 1.2 阶段一起使用 **保守标记-清除 GC + 大小类空闲链表**（不再是只增不减的 bump allocator）：不可达的 `Array`、`Canvas`、`String`、闭包、`Box`、迭代器状态、Channel 节点等堆块会被回收复用。但 GC 有初始 8 MiB 阈值，且线程栈（1 MiB mmap）/区域映射不回收、worker 存活期间不触发、保守扫描可能保留形似指针的垃圾，所以**每帧分配**的交互程序仍会出现高 RSS 高水位、GC 扫描开销甚至 OOM。`docs/GAME_DEV.md` §11 记录：`Canvas` 每次值操作约分配两个帧缓冲；`gfx_render` 在 320×240 上每帧约分配 1.2 MB（帧缓冲 + 最终切片）；旧版 `gui_demo` 帧循环每帧新建命令列表并渲染 720×480 的 `Canvas`，约 870 帧即 OOM（GC 前基线）。
 
 `examples/gui_demo.hydro` 的应对（见文件里的 “Zero-allocation frame renderer” 注释与 `demo_fb_scene`）：
 
@@ -189,7 +189,7 @@ fn main() -> Int {
 }
 ```
 
-运行结果：`final_hash=1c766a0eab66f26b`（当前 1.1.0 实测，确定性）。
+运行结果：`final_hash=1c766a0eab66f26b`（当前 1.2.0 实测，确定性）。
 
 - 该模式要求 `var canvas`（`addr_of_mut` 需要可写位置），并在 `unsafe` 中做指针写；越界写是未定义行为（编译器不做边界检查），请自己保证下标在 `0..w*h` 内、像素格式正确。
 - 不要对 `Array<Bool>` 元素取地址（按位打包，见第 5 章）；`Canvas.pixels` 是 `Array<Int>`，每个元素 8 字节，可以按 `y * w + x` 索引。

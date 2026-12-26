@@ -1,6 +1,6 @@
 # Windows 原生编译器宿主（hydrogen.exe）
 
-> 状态：**1.5 阶段二实现并在真实 Windows 11 x64 上验证**（2026-12-26）。
+> 状态：**1.2.0 阶段二实现并在真实 Windows 11 x64 上验证**（2026-12-26）；npm 包 `@xiaxia212/hydrogen@1.2.0` 已改为单包双平台预编译（Linux ARM64 + Windows x64，本地打包/Windows 真机安装验证通过，npm 发布待执行）。
 > `hydrogen.exe` 是编译器的 Windows 原生 PE64 构建：它本身在 Windows 上原生运行
 > （不需要 WSL / MSYS 运行时 / Python / Linux），编译产物仍是自包含的
 > `x86_64-windows` PE32+ 或交叉编译的 Linux ELF。运行时后端 W0–W5 见
@@ -157,7 +157,14 @@ make -f Makefile.win -j4 \
   读取 `AGENTS.md`、`docs/llm/*`、`docs/SPEC.md` 等；安装到别处时用 `HYDROGEN_HOME` 指定文档根。
 - `lsp` 为标准输入/输出 JSON-RPC；Windows CRLF 输入也可处理（`\r` 剥离），输出为二进制 LF 帧。
 
-### 4.5 项目依赖与外部工具
+### 4.5 npm 分发
+
+- `npm/` 包在 1.2.0 同时包含 `prebuilds/linux-arm64/hydrogen` 与 `prebuilds/win32-x64/hydrogen.exe`；`package.json` 为 `os: ["linux","win32"]`、`cpu: ["arm64","x64"]`。
+- Windows 上 `npm install -g @xiaxia212/hydrogen`（或本地 tgz）生成 `%APPDATA%\npm\hydrogen.cmd` shim，经 `bin/hydrogen.js` 找到 `prebuilds/win32-x64/hydrogen.exe` 并透传参数/IO/退出码（`hydrogen version` = `Hydrogen (H) 1.2.0`）。
+- `scripts/prepare-package.js`（`prepack`）要求 `src/main.cpp`、`package.json` 与两平台编译器版本一致；Linux ARM64 实际执行 `version` 校验，Windows PE 校验 `MZ` 头与内嵌 `Hydrogen (H) 1.2.0` 字符串（在 Windows 上直接执行 `version`），随后复制到 `prebuilds/`。
+- 其它宿主（Linux x64、Windows ARM64、macOS）不在 1.2.0 预编译范围；npm 仍允许其安装（os/cpu 组合约束有限），启动器会以退出码 127 报清晰错误并提示从源码构建。Windows 安装器仍未提供。
+
+### 4.6 项目依赖与外部工具
 
 - `hydrogen.toml` 的路径依赖/导入/FFI 解析与 Linux 相同（纯 C++ 文件操作）。
 - git 依赖通过 `git`（PATH 中需有 `git.exe`）执行：`manifest.cpp` 在 Windows 上把
@@ -181,8 +188,16 @@ make -f Makefile.win -j4 \
   Windows，用 `hydrogen.exe build` 构建并运行，输出逐字节匹配金标：**11/11 通过**（含 GC 压力、
   线程、大块、内部指针/未对齐指针回归）。
 - **MCP 超时**：`hydrogen_run` 运行无限循环 H 程序，30.0 s 超时返回 `exit_code: 124` 且 `isError=true`。
-- **构建**：MinGW-w64 GCC 14.2（Debian `g++-mingw-w64-x86-64-posix` + binutils 2.44）交叉构建
-  `build/win/hydrogen.exe`（8.1 MB，静态链接）零警告；Windows 11 x64 原生运行。
+- **构建（1.2.0）**：MinGW-w64 GCC 14.2（Debian `g++-mingw-w64-x86-64-posix` + binutils 2.44）交叉构建
+  `build/win/hydrogen.exe`（8,125,917 字节，md5 `4fd135bdac70cdf29ec675152dd72539`，静态链接）零警告；
+  Linux `build/hydrogen`（4,351,488 字节，md5 `4d4923bf011ab8403af2cafd92e4952b`）零警告；Windows 11 x64 上
+  `hydrogen.exe version` = `Hydrogen (H) 1.2.0`、`doctor` 显示 `host: windows-x86_64`/默认目标 `x86_64-windows`。
+- **npm 双平台包**：`npm pack` 生成 `xiaxia212-hydrogen-1.2.0.tgz`（6 文件，4,691,653 字节，shasum
+  `043b9e5cdb058af8356afa92b41ec9440e7c05d2`），含 linux-arm64 + win32-x64 两个预编译二进制；Linux 离线
+  `npm install -g --prefix /tmp/npmtest <tgz>` 后 version/run（空格/中文参数）/退出码 7/build/check 通过；
+  Windows 11 真机 `npm install -g <tgz>` 生成 `hydrogen.cmd`，18/18 npm 脚本通过（shim 与 exe 的
+  version/doctor/run/Unicode 路径/退出码/test 成功失败/build+运行/shim build+test），并用 npm 安装的
+  `win32-x64/hydrogen.exe` 跑 `tests/windows/host_tests.py` **62/62** 通过。
 - **Linux 回归**：`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、tour
   10/10；其余见 `AGENTS.md` §10 与 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -202,6 +217,7 @@ make -f Makefile.win -j4 \
 - **Linux 目标 FFI 交叉构建**：Windows 宿主上不支持（缺 Linux 头文件/DSO）；非 FFI 交叉构建可用。
 - **测试/门禁**：Windows 宿主测试是独立脚本（需要真实 Windows + Python 3 + SSH）；未并入
   `tests/release_check.py` 的默认 Linux 门禁（该类门禁需要 `/tmp/x64tools` 等外部工具）。
+- **npm 分发**：1.2.0 本地 tarball 的 Linux/Windows 安装与运行已实测；**尚未发布到 registry**（npm latest 仍为 `1.1.0`，发布需 npm 登录/token 与版本发布决定）。单包 `os/cpu` 无法精确表达平台组合，Linux x64 / Windows ARM64 会安装成功但启动器退出 127；后续可拆 optionalDependencies 子包。Windows 安装器未提供。
 - **性能**：未针对 Windows 宿主做性能调优/基准；`hydrogen.exe` 静态体积约 8.1 MB（Linux 版约 4.4 MB）。
 
 ## 7. 相关文件
@@ -214,4 +230,6 @@ make -f Makefile.win -j4 \
 - `resources/hydrogen.exe.manifest` + `resources/hydrogen.rc`：UTF-8 活动代码页/长路径 manifest。
 - `Makefile.win`、`build_windows.bat`：Windows 构建入口（Linux 交叉构建 / Windows 本地）。
 - `tests/windows/host_tests.py`（Windows 端自包含测试）、`tests/windows/run_windows_host_tests.py`
-  （Linux 端通过 SSH 上传并运行）。
+  （Linux 端通过 SSH 上传并运行）、`tests/npm/check_npm_package.py`（npm 打包/内容/离线安装自检，21 项）。
+- `npm/package.json`、`npm/bin/hydrogen.js`、`npm/scripts/prepare-package.js`、`npm/README.md`：单包双平台
+  npm 预编译（1.2.0；版本/PE/ELF 校验，Windows shim 行为）。

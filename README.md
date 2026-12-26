@@ -6,15 +6,15 @@
 
 > **自 0.5.0-dev 起已彻底移除原 C++ 后端**（`src/codegen.*`、`runtime/h_runtime.hpp`、构建期嵌入运行时流程）：H 程序不再生成 C++，构建与运行不再需要 `g++`/汇编器/链接器/libc/libm（FFI 程序按需动态链接 C/C++ 库）。编译器自身仍以 C++20 实现，因此构建编译器需要 C++20 编译器。
 
-> 版本：**1.1.0**（2026-12-20 发布；1.0.0 同日正式发布；0.x 预发布历史见 [CHANGELOG.md](docs/CHANGELOG.md)）
+> 版本：**1.2.0**（开发中，未发布；1.1.0 于 2026-12-20 发布；1.0.0 同日正式发布；0.x 预发布历史见 [CHANGELOG.md](docs/CHANGELOG.md)）
 > **1.1.0 破坏性变更**：源文件扩展名由 `.hy` 改为 **`.hydro`**（不再接受 `.hy`）；`import` 自动补全、平台门控后缀（`.linux.hydro`/`.windows.hydro`）、默认入口 `src/main.hydro` 与全部工具/测试/文档同步更新。这样避免与 GitHub Linguist 已注册的 Hy 语言（`.hy`）冲突。详见 [RELEASE_NOTES_1.1.0.md](docs/RELEASE_NOTES_1.1.0.md)。
 > 版本策略：1.0.0 起为正式版本（按语义化版本发布；0.1.0–0.5.0-dev 为 0.x 预发布阶段）。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
-> **1.5 阶段一（开发中，未发布）**：分级教程 `docs/learn/`、交互课程 `hydrogen tour`、诊断码 `H0xxx` + `hydrogen explain` + `--message-format=json`、`hydrogen doc`/`doctor`、`new --template cli|lib`、Agent 知识包（`AGENTS.md`、`docs/llm/`）与评测集 `tests/agent_eval/`，以及原生运行时内存回收（保守标记-清除 GC，见 `docs/GC_DESIGN.md` 与 SPEC §11/§12）。
-> **1.5 阶段二（开发中，未发布）**：**Windows 原生编译器宿主 `hydrogen.exe`** —— 编译器本体在 Windows 11 x64 原生运行（默认目标 `x86_64-windows`，`run`/`test` 直接执行 PE，`build`/`check`/`fmt`/`doc`/`explain`/`tour`/MCP/LSP 可用），见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)。
+> **1.2 阶段一（开发中，未发布）**：分级教程 `docs/learn/`、交互课程 `hydrogen tour`、诊断码 `H0xxx` + `hydrogen explain` + `--message-format=json`、`hydrogen doc`/`doctor`、`new --template cli|lib`、Agent 知识包（`AGENTS.md`、`docs/llm/`）与评测集 `tests/agent_eval/`，以及原生运行时内存回收（保守标记-清除 GC，见 `docs/GC_DESIGN.md` 与 SPEC §11/§12）。
+> **1.2 阶段二（开发中，未发布）**：**Windows 原生编译器宿主 `hydrogen.exe`** —— 编译器本体在 Windows 11 x64 原生运行（默认目标 `x86_64-windows`，`run`/`test` 直接执行 PE，`build`/`check`/`fmt`/`doc`/`explain`/`tour`/MCP/LSP 可用），见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
-> npm 包：`@xiaxia212/hydrogen`（`npm install -g @xiaxia212/hydrogen`；linux-arm64 预编译，见 §1 与 `npm/`；<https://www.npmjs.com/package/@xiaxia212/hydrogen>）
+> npm 包：`@xiaxia212/hydrogen`（`npm install -g @xiaxia212/hydrogen`；Linux ARM64 + Windows x64 预编译，见 §1 与 `npm/`；<https://www.npmjs.com/package/@xiaxia212/hydrogen>）
 > 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；原生后端：ARM64 Linux + x86-64 Linux + x86-64 Windows）
-> 测试：主干 `1.1.0` 当前 **618 项**端到端检查全部通过（见第 6 节）；另有 **307 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计；Windows 原生宿主另有 **62 项**自包含测试（`tests/windows/host_tests.py`，见第 6 节与 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)）。
+> 测试：主干 `1.2.0` 当前 **618 项**端到端检查全部通过（见第 6 节）；另有 **307 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计；Windows 原生宿主另有 **62 项**自包含测试（`tests/windows/host_tests.py`，见第 6 节与 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)）。
 
 ---
 
@@ -87,12 +87,12 @@ mkdir -p ~/.local/bin
 ln -sf "$PWD/build/hydrogen" ~/.local/bin/hydrogen
 hydrogen version        # 在任意目录可用
 
-# 方式二：npm 全局安装（linux-arm64 预编译官方包）
+# 方式二：npm 全局安装（Linux ARM64 / Windows x64 预编译官方包）
 npm install -g @xiaxia212/hydrogen
 hydrogen version
 ```
 
-- npm 包名 `@xiaxia212/hydrogen`（scope = 维护者 npm 用户名，保留完整品牌名 `hydrogen`）；包源码在 `npm/`，`package.json` 的 `repository`/`homepage`/`bugs` 已绑定本仓库。当前只打包 linux-arm64 编译器，其它宿主从源码构建。
+- npm 包名 `@xiaxia212/hydrogen`（scope = 维护者 npm 用户名，保留完整品牌名 `hydrogen`）；包源码在 `npm/`，`package.json` 的 `repository`/`homepage`/`bugs` 已绑定本仓库。1.2.0 包同时预编译 **linux-arm64** 与 **win32-x64** 编译器（Windows 10 1903+）；其它宿主从源码构建。Windows 上安装后可直接运行 `hydrogen.exe` 对应功能（`run`/`test` 执行 PE，默认目标 `x86_64-windows`）。
 - npm 安装会把 `hydrogen` shim 放在 npm 全局 bin（已在 PATH 中）；若同时存在 `~/.local/bin/hydrogen` 软链，npm 的 shim 优先。
 - 测试 PATH 可用性：`cd /tmp && hydrogen version && hydrogen run /path/to/examples/hello.hydro`；编译器构建/运行 H 程序不依赖 PATH 中的外部工具链。
 
@@ -114,7 +114,7 @@ hydrogen version
 
 窗口操作：左键切换主题、SPACE 暂停/继续、R 重置、ESC 关闭；参数：`--headless [--frames N] [--out DIR] [--fps N] [--bench N]`。`--fps` 目标 1..240（默认 60，截止时间混合睡眠/自旋节流；Windows 下用 `timeBeginPeriod(1)` 取得 1 ms 定时精度）；`--bench N` 无窗口重复渲染并报告 µs/帧与 fps 渲染上限。轨道带前后深度：上半圈（远侧）在 H 之后绘制、下半圈（近侧）在 H 之前绘制，电子/拖尾/卫星按轨道位置分层，电子绕到远侧时会被 H 遮挡。Windows 窗口路径、`--headless` 与 `--bench` 使用常驻 720×480 像素缓冲 + 裸指针直接光栅化（与 gfx 光栅器相同的图元规则，输出逐像素一致），帧循环不分配 H 堆内存（旧版每帧新建 Canvas/命令列表，约 870 帧时耗尽内存崩溃）；Windows 窗口把像素写入 DIB 后 BitBlt 呈现。Linux 便携 X11 窗口路径仍走 `gfx_window_present` + 每帧命令列表（有 H 堆分配，适合短时演示；长运行请用 `--headless`/`--bench` 或 Windows 路径）。
 
-### 学习路径、诊断与开发工具（1.5 阶段一）
+### 学习路径、诊断与开发工具（1.2 阶段一）
 
 ```bash
 ./build/hydrogen tour                  # 10 节交互式课程（--list / --lesson N / --self-test）
@@ -135,10 +135,11 @@ hydrogen version
 
 ---
 
-## 2. 当前状态（1.1.0）
+## 2. 当前状态（1.2.0）
 
-`1.0.0`/`1.1.0` 相对 `0.4.0` 的主要变化：
+`1.0.0`–`1.2.0` 相对 `0.4.0` 的主要变化：
 
+- **1.2.0（开发中，未发布）**：1.2 阶段一（分级教程、`tour`、诊断码与 `explain`/`--message-format=json`、`doc`/`doctor`、`new --template`、Agent 知识包与 MCP、运行时保守标记-清除 GC 与长运行安全）与阶段二（**Windows 原生编译器宿主 `hydrogen.exe`**：默认目标 `x86_64-windows`、`run`/`test` 原生执行 PE、Unicode manifest、Windows FFI；npm 双平台预编译 Linux ARM64 + Windows x64）。保持 1.x 语言兼容。
 - **1.1.0：源文件扩展名 `.hy` → `.hydro`（breaking）**：`.hydro` 成为唯一源文件扩展名；`import "x"` 自动补全为 `x.hydro`；平台门控模块后缀改为 `.linux.hydro`/`.windows.hydro`；默认入口 `src/main.hydro`，`hydrogen new`/`init` 模板同步；`fmt`/`test`/LSP/测试脚本/golden/文档全部跟随；1.0.0 的 `.hy` 源文件需改扩展名并更新显式 import。
 - **单一原生后端**：彻底移除 C++ 后端与生成 C++ 运行时；原生后端成为默认且唯一后端；`--backend=cpp|auto`、`--emit-cpp` 明确拒绝；`hydrogen test` 默认走原生 test 模式
 - **x86-64 Linux 原生后端阶段三 e（全语言面完成：语言/运行时/FFI/迭代器/关联类型/同步原语/系统编程切片/数组模式/Set/调用约定）**：阶段二/三 a/三 b 已补齐聚合/枚举/Option/Result/`?`/match/guard/or-pattern、数组/字符串迭代与完整 String 方法、Array 非闭包方法、`args()`/动态格式/`eprintln`/Float 与聚合格式化/位精确 Float 数学/`const` 惰性初始化；**阶段三 c 新增**闭包/lambda（按值捕获、嵌套/返回、捕获聚合深克隆）、函数值与函数类型（变量/参数/返回/结构体字段/数组/Option/Result/`const`）、Array `map`/`filter`/`reduce`/`any`/`all`/`find`、Option `map`/`and_then` 与 Result `map`/`map_err`（R10 隐藏环境参数 + RAX 间接调用 ABI，见 docs/X64_BACKEND.md §12）。**阶段三 d 新增**泛型函数单态化（泛型调用泛型/递归/嵌套泛型/闭包内泛型）、泛型 struct/enum 方法与关联函数、impl 实例/静态方法、trait 静态分派与默认方法（`Self`、泛型 impl、多 trait、默认方法互调/捕获 self）、方法级类型参数与 trait 约束（见 docs/X64_BACKEND.md §13）。**阶段三 e 新增** `Map<K,V>`（`Map {}` 字面量、`m[k]` 读/赋值/复合赋值、len/is_empty/insert/get/contains_key/remove/clear/keys/values、格式化、顺序无关相等、深克隆/值语义、泛型与聚合键、闭包/函数值、`const`、Map 内数组增长写回；见 docs/X64_BACKEND.md §14）；**IO/时间/进程/环境 + JSON**（`read_file`/`write_file`/`env`/`read_line`/`now_ms`/`monotonic_ms`/`sleep_ms`/`exec`/`clock` + `Json` 解析/序列化/最短浮点/访问器/相等/格式化，见 §15）。**线程/Channel/TLS/test 模式**（clone/futex/FS-base TLS、JoinHandle panic 传播、无界/有界 Channel 阻塞/try/关闭、`hydrogen test --target=x86_64-linux`，见 §17）；**TCP/DNS/IPv6**（`tcp_connect`/`tcp_listen`/`tcp_accept`/`tcp_read`/`tcp_write`/`tcp_close`，/etc/hosts + resolv.conf DNS A/AAAA + CNAME/TC→TCP/重试、IPv6 客户端连接，见 §18）。**FFI/`extern "C"` 与动态 ELF64**（SysV ABI 含 >6 整数/>8 浮点栈参数、`--include`/`--ffi-abi`/`--link`/DSO 校验、PT_INTERP/PT_DYNAMIC/PLT/GOT/DT_NEEDED/DT_RUNPATH、FS 桥接 glibc TCB；见 §19）；**`Box<T>`/递归类型、`dyn Trait` 特征对象、Int 范围模式与结构体模式**（值语义/深克隆/相等/格式化、vtable 动态分派、对象安全；见 §20）。`tests/x64/run_x64_tests.py` **307 passed, 0 failed**（234 正向/panic 夹具 + 7 `ffi/` 动态夹具 + 12 FFI 元数据/负例检查 + 21 CLI/ELF + 33 Windows 构建/拒绝检查）；跨目标审计 **200 用例：199/200 金标一致 / 1 明确 `x64 backend:` 不支持（aapcs64 ABI 夹具）/ 0 崩溃**。x64 语言面已无剩余 `x64 backend:` 不支持项（数组模式、`Set<T>`、系统钩子见 §24；调用约定/`#[link_name]` 见 SPEC §4.9；`Array.sort` 与 ARM64 一致无用户比较器）；真实 x86-64 主机（WSL2 真实内核见第 6 节）验证，裸机未实测
@@ -676,6 +677,11 @@ python3 tests/runtime_safety/run_safety_tests.py  # OOM/panic 干净失败 + 长
 python3 tests/gc/run_gc_arm64.py / run_gc_x64.py  # GC 专项（ARM64 / x86-64 Linux+Windows）
 # Windows 原生宿主（先按 docs/WINDOWS_HOST.md 构建 build/win/hydrogen.exe；需要 SSH 别名 win + Windows Python 3）：
 python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe  # 62 项
+# npm 双平台打包（Linux ARM64 + Windows x64；需要 node/npm 与两个已构建编译器）：
+cd npm && npm pack        # 生成 xiaxia212-hydrogen-1.2.0.tgz；prepack 校验版本与双平台 prebuild
+cd .. && python3 tests/npm/check_npm_package.py   # 打包/内容/离线安装自检（21 项；--no-install 仅打包校验）
+# Linux 离线安装：npm install -g --prefix /tmp/npmtest xiaxia212-hydrogen-1.2.0.tgz && /tmp/npmtest/bin/hydrogen version
+# Windows 安装：npm install -g xiaxia212-hydrogen-1.2.0.tgz → hydrogen version/run/build/test（1.2.0 已验证；npm 发布待进行）
 make test-pe64                      # Windows PE64 映像写入器自测（1082 C++/3802 Python 检查、10 夹具；含 CheckSum/版本资源/清单）
 make fuzz           # 确定性 fuzz 冒烟（随机字节/token/示例变异 + 原生构建）
 make examples       # 运行示例（跳过需要手工交互的 HTTP 服务/客户端）
@@ -715,7 +721,7 @@ make clean          # 清理 build/、.hydrogen/
 hydrogen/
 ├── Makefile
 ├── README.md
-├── npm/                  npm 包（@xiaxia212/hydrogen：启动器 + linux-arm64 预编译；绑定本仓库）
+├── npm/                  npm 包（@xiaxia212/hydrogen：启动器 + linux-arm64/win32-x64 预编译；绑定本仓库）
 ├── docs/
 │   ├── SPEC.md          语言规范
 │   ├── COMPILER.md      编译器架构与实现
@@ -763,7 +769,7 @@ hydrogen/
 ## 8. 已知限制
 
 - **平台/后端**：后端为自研原生后端。ARM64 Linux 完整实现（含 Int 范围/struct 模式、`Box<T>`/递归类型、`dyn Trait` 特征对象、迭代器协议、关联类型/泛型 trait 方法、同步原语 Mutex/RwLock/Condvar/Once 与游戏无头/音频库）；x86-64 Linux 为阶段三 e 完成（Map、IO/时间/进程/环境、JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF、`Box<T>`/`dyn Trait`、Int 范围/结构体模式、迭代器协议、关联类型/泛型 trait 方法均已完成：标量/聚合/枚举/Option/Result/match/guard/or-pattern、数组/字符串迭代与方法、闭包/函数值/高阶方法、泛型函数/泛型数据/方法、trait 派发与默认方法、实例/静态方法、Map<K,V>、Json、args/动态格式/Float 与聚合格式化/位精确数学/const + 307 项测试；语料 199/200 金标一致；无 `x64 backend:` 不支持项；数组模式、`Set<T>`、系统编程切片与钩子、同步原语、调用约定/`#[link_name]` 在 ARM64/x64 Linux 完成（Windows 目标：调用约定支持 `extern "C"`/Win64 ABI + `#[link_name]`，unsafe/裸指针/volatile/布局/repr 于 W5 启用；原子/同步原语/数组模式/`Set<T>`/系统钩子仍以清晰诊断拒绝）；ARM64 另有游戏无头/音频库；纯 H L1 标准库模块 regex/datetime/log/httpc 位于 `stdlib/`）；x86-64 Windows 为 W0–W5（PE64 生成、Win64 运行时 write/exit/alloc/entry、PE 元数据、共享 JSON/运行时；W1 args/stdin/env/文件/时间/exec、W2 线程/TLS/Channel/JoinHandle/worker panic 捕获/test 模式、W3 Winsock2 TCP/DNS/IPv6、W4 `extern "C"` FFI 动态加载 DLL、W5 User32/GDI32/WinMM 图形音频后端与三示例无头 golden 已实现；真实 Windows 上 `tests/windows` 768 项、`tests/x64` 173/173 可运行夹具、games 本地 38/Windows 51 通过；交互桌面人工验证 pending）；尚未自举。
-- **原生后端（ARM64 / x86-64）**：数学极端参数/NaN payload 非全面 bit-exact（见 4.20/docs）；运行时堆带**保守标记-清除 GC + 大小类空闲链表**（1.5 阶段新增；不移动对象；见 SPEC §11.1 与 `docs/GC_DESIGN.md` / `docs/GC_DESIGN_X64.md`）；线程栈 1 MiB 与区域映射不回收（峰值 RSS 不回落）；worker 存活期间、`raw_alloc` 程序、自定义 `#[global_allocator]` 程序禁用 GC；保守扫描可能保留形似指针的垃圾；>16 MiB 大块 first-fit 不切分；区域表 1024 项；单个普通数组容量上限 2^28 元素、单次分配上限 4 GiB（超限 `panic: out of memory`，避免算术回绕）；未做边界检查消除、SSA/内联/循环优化等进阶优化；当前性能见 `benchmarks/RESULTS.md`。
+- **原生后端（ARM64 / x86-64）**：数学极端参数/NaN payload 非全面 bit-exact（见 4.20/docs）；运行时堆带**保守标记-清除 GC + 大小类空闲链表**（1.2 阶段新增；不移动对象；见 SPEC §11.1 与 `docs/GC_DESIGN.md` / `docs/GC_DESIGN_X64.md`）；线程栈 1 MiB 与区域映射不回收（峰值 RSS 不回落）；worker 存活期间、`raw_alloc` 程序、自定义 `#[global_allocator]` 程序禁用 GC；保守扫描可能保留形似指针的垃圾；>16 MiB 大块 first-fit 不切分；区域表 1024 项；单个普通数组容量上限 2^28 元素、单次分配上限 4 GiB（超限 `panic: out of memory`，避免算术回绕）；未做边界检查消除、SSA/内联/循环优化等进阶优化；当前性能见 `benchmarks/RESULTS.md`。
 - **类型系统**：`dyn Trait`、关联类型/泛型 trait 方法、`Box<T>` 递归类型（经堆间接）、`unsafe`/裸指针、同步原语、原子、系统钩子已支持；仍无 `impl Trait`、泛型 trait 参数/`where`/supertrait、关联类型默认值、运算符重载、宏/反射、async/await、用户自定义 `Iterator`/`IntoIterator` trait、内联汇编/naked、`no_std` freestanding。
 - **闭包**：按值捕获，不能修改捕获变量；没有引用捕获。
 - **泛型**：无显式类型实参语法；无 const 泛型；结构体/枚举类型参数不能带 trait 约束；`Map` 的泛型键需在实例化时是可哈希类型；泛型构造器（如 `Option::None`）需要类型上下文。
@@ -778,7 +784,7 @@ hydrogen/
 - **TCP/HTTP**：明文 TCP；无 TLS/DoT/DNS 缓存/search 域名；`tcp_read` 单次返回当前可用字节；`tcp_listen` 仅 IPv4；阻塞 IO；HTTP 示例仅用于演示。
 - **编译器稳定边界**：源码嵌套深度上限 256、语义递归深度上限 512、import 深度上限 256；泛型/helper 实例化总量上限 8192 且实例化类型深度上限 32（递归多态递归如 `fn f<T>(x:T){ f([x]) }` 在编译期报错而不是无限展开/挂起）；超限以诊断退出（不崩溃）；超长单行与超长 token 的诊断信息有界截断。
 - **工具链**：格式化器保留原始换行结构（不自动重排长行）；LSP 支持成员/模式绑定/字段/变体/跨 import 顶层符号补全与局部 rename/prepareRename（46 项检查，见 [docs/LSP.md](docs/LSP.md)）
-- **Windows 编译器宿主（hydrogen.exe）**：`activeCodePage=UTF-8` manifest 需 Windows 10 1903+（旧系统非 ASCII 路径/参数不保证）；Windows 本机 MinGW 构建脚本未在本验证环境编译（交叉构建产物已在 Windows 11 实测）；git 依赖未在真机 Windows 专项验证；Windows 宿主上 Linux 目标 FFI 交叉构建不支持；Windows 上 `hydrogen run` 不替换进程（等待子进程并转发退出码，Ctrl-C 交互语义未专项测试）；详见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)。；无 code action、语义高亮、增量同步；调试：ARM64 静态 ELF 支持 `-g`/`--debug` DWARF v4 `.debug_info`/`.debug_line`/`.symtab`（gdb 断点/单步/回溯/`disassemble /s`，见 [docs/DEBUG.md](docs/DEBUG.md)），无变量/类型信息，x64/Windows 不发射；包管理无 registry/发布/offline vendor；无 macOS 支持。
+- **Windows 编译器宿主（hydrogen.exe）**：`activeCodePage=UTF-8` manifest 需 Windows 10 1903+（旧系统非 ASCII 路径/参数不保证）；npm 1.2.0 包同时含 linux-arm64 与 win32-x64 预编译，Linux x64/Windows ARM64 等组合会安装后在启动器报错（请从源码构建）；Windows 本机 MinGW 构建脚本未在本验证环境编译（交叉构建产物已在 Windows 11 实测）；git 依赖未在真机 Windows 专项验证；Windows 宿主上 Linux 目标 FFI 交叉构建不支持；Windows 上 `hydrogen run` 不替换进程（等待子进程并转发退出码，Ctrl-C 交互语义未专项测试）；详见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)。；无 code action、语义高亮、增量同步；调试：ARM64 静态 ELF 支持 `-g`/`--debug` DWARF v4 `.debug_info`/`.debug_line`/`.symtab`（gdb 断点/单步/回溯/`disassemble /s`，见 [docs/DEBUG.md](docs/DEBUG.md)），无变量/类型信息，x64/Windows 不发射；包管理无 registry/发布/offline vendor；无 macOS 支持。
 - **稳定性**：编译器对嵌套/import/泛型实例化设上限并给出有界诊断，运行时错误以 panic 退出；证据见 [docs/STABILITY.md](docs/STABILITY.md)。用户程序无界递归可耗尽栈并以 SIGSEGV 终止（未做栈溢出信号处理）；运行时堆由保守标记-清除 GC 回收（长期分配循环内存有界；限制见 SPEC §11.1）。运行/编译器崩溃防护与已修复缺陷（条件短路、数组容量溢出、大帧长偏移、`Array<Never>` 字符串辅助空标签）详见 [docs/STABILITY.md](docs/STABILITY.md)。
 - **性能承诺**：见第 3 节；当前相对手写 `-O3` C++ 仍有差距（尤其 fib/sieve），对 Go/Java 在 4 项官方基准中更快（见 [benchmarks/RESULTS.md](benchmarks/RESULTS.md)）；对 Python/Node 显著更快。不承诺对所有程序更快。
 - **标准库**：`stdlib/` 提供纯 H L1 模块 `regex`/`datetime`/`log`/`httpc`（见 [docs/STDLIB.md](docs/STDLIB.md)）；仍无 TLS/加密/压缩/日志框架集成/正则 Unicode 类/lazy 量词/反向引用等；进程/文件/环境 API 较基础。

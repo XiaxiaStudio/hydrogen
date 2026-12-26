@@ -4,7 +4,7 @@
 >
 > 相关：[CROSS_PLATFORM.md](CROSS_PLATFORM.md)（§4 ABI、§5 平台抽象、§6 SSH→Windows 验证、§7 W0–W5）、[PE64_DESIGN.md](PE64_DESIGN.md)、[X64_BACKEND.md](X64_BACKEND.md)、[1.0_PLAN.md](1.0_PLAN.md)。
 >
-> **编译器宿主**：1.5 阶段二新增 Windows 原生编译器宿主 `hydrogen.exe`（编译器自身在 Windows 运行，默认目标 `x86_64-windows`，`run`/`test` 直接执行 PE）；与运行时后端 W0–W5 独立，见 [WINDOWS_HOST.md](WINDOWS_HOST.md)。
+> **编译器宿主**：1.2 阶段二新增 Windows 原生编译器宿主 `hydrogen.exe`（编译器自身在 Windows 运行，默认目标 `x86_64-windows`，`run`/`test` 直接执行 PE）；与运行时后端 W0–W5 独立，见 [WINDOWS_HOST.md](WINDOWS_HOST.md)。
 
 ## 1. 目标（0.6 里程碑）
 

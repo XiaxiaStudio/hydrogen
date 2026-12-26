@@ -1,6 +1,6 @@
 # Hydrogen (H) 速查表（Agent 版）
 
-> 1.5 阶段一集成版实测；所有 `hydrogen` 块均在 `/tmp` 运行通过。完整语义见 `docs/SPEC.md`，错误对照见 `docs/llm/errors.md`。
+> 1.2 阶段一集成版实测；所有 `hydrogen` 块均在 `/tmp` 运行通过。完整语义见 `docs/SPEC.md`，错误对照见 `docs/llm/errors.md`。
 
 ## 1. 骨架与声明
 

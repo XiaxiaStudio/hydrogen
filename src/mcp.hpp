@@ -271,7 +271,7 @@ inline int runMcpServer() {
                     {"protocolVersion", jstr(proto)},
                     {"capabilities", jobj({{"tools", jobj({{"listChanged", jbool(false)}})},
                                            {"resources", jobj({{"subscribe", jbool(false)}, {"listChanged", jbool(false)}})}})},
-                    {"serverInfo", jobj({{"name", jstr("hydrogen")}, {"version", jstr("1.1.0")}})},
+                    {"serverInfo", jobj({{"name", jstr("hydrogen")}, {"version", jstr("1.2.0")}})},
                     {"instructions", jstr("Hydrogen (H) compiler tools. Start with hydrogen_explain / resources (AGENTS.md, cheatsheet) and use hydrogen_check/run/test; diagnostics are also available as JSON lines.")},
                 }));
             } else if (method == "notifications/initialized") {
