@@ -24,6 +24,11 @@
 - `hc` 仍缺 impl 方法/`self`、泛型/trait、闭包/迭代器、Map/Set、type alias、FFI、线程/原子、`format`/`assert`/`read_line`、sin/cos/tan/log/exp、任意分数 pow、Float 常量/PI、聚合整体打印/排序与更多内建方法；类型检查为子集检查器，不覆盖全部参考 sema 诊断；指针布局非 repr(C)/packed；import 循环拒绝（参考容忍）。
 - M2 全量门禁/1.5.0（完整 H 语言面、H 实现 CLI/工具链）、x86_64/Windows 移植、M3 2.0 语言增量待做；预编译二进制仍为 C++ 参考编译器。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.4` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release 与 registry 安装验证结果。
+- **发布提交/tag**：commit `7fc68fd` / tag `v1.4.4`。
+- **GitHub Actions**：npm-publish run [52020965990](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52020965990) 成功（双平台编译、prepack、npm publish、GitHub Release）；selfhost-checks run [52020958525](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52020958525) success。
+- **npm**：`@xiaxia212/hydrogen@1.4.4`，`dist-tags.latest = 1.4.4`，SLSA provenance，gitHead `7fc68fde6b3d80083acf87d7ec1c4417e7f6665d`（传播延迟后重查可见）。
+- **GitHub Release**：`v1.4.4`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.4），资产 `xiaxia212-hydrogen-1.4.4.tgz`。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm144 @xiaxia212/hydrogen@1.4.4` → `hydrogen version`=1.4.4，`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild144/hydrogen`：`run_tests.py` 618/618、tooling 46/46。

@@ -12,7 +12,7 @@
 - **自编译链更新**：`selfhost/src/{hc.hydro 9698, a64.hydro 606, hc_rt.hydro 1923, hc_runtime_src.hydro 12 行/34.3KB}`；`hc_w1==hc_w2==hc_w3`（1,861,439 B、mode 755、sha256 `4bb169a023dc3d49084f3c104af2ffdcbdab58ac76459644624a0d0567fb90fa`；stage1 2.9s、stage2/3 各≈31.7s、RSS≈298MB）；各阶段编译 hello/GC/参数/排序夹具输出与金标一致；阶段1 编译 `parse_dump.hydro` 正常。
 - **测试**：新增 `many_params`、`many_params_gc`、`array_sort` 3 个夹具（总计 98 根夹具 + 9 helper + 2 examples）；`run_hc_checks.py` **529/529**；`fmt --check selfhost/src tests/selfhost/hc` 128 文件；M1 全语料 **978/978**（lexer 21/21、parser 4/4、AST 4/4、check 330+978）；`tests/run_tests.py` 618/618；`tooling` 46/46。
 - **限制**：保守 GC 256MiB 固定堆/单线程/raw_alloc 不作为根；`hc` 仍缺 impl 方法/`self`、泛型/trait、闭包/迭代器、Map/Set、type alias、FFI、线程/原子、`format`/`assert`/`read_line`、sin/cos 等、聚合整体打印/排序/更多方法；指针布局/无 repr 等既有差异；预编译二进制仍为 C++ 参考编译器。
-- 发布：待 `v1.4.4` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- 发布（2026-12-27）：tag `v1.4.4`（commit `7fc68fd`）触发 Actions run [52020965990](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52020965990)，2m1x 全部成功；npm `@xiaxia212/hydrogen@1.4.4`（`latest=1.4.4`，SLSA provenance，gitHead `7fc68fde…`；注册表传播延迟后重查/安装通过）、GitHub Release `v1.4.4` 附 `xiaxia212-hydrogen-1.4.4.tgz`；selfhost-checks run [52020958525](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52020958525) success；本地 `/tmp/hbuild144/hydrogen` 回归 `run_tests.py` 618/618、tooling 46/46。
 
 ## 1.4.3 M2 自举里程碑：Float、运行时 I/O、值堆 GC 与 stage1==stage2==stage3（2026-12-27）
 

@@ -8,8 +8,8 @@
 - [x] 版本号同步 `1.4.3` → `1.4.4`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
 - [x] 扩展：>8 参数栈传递 ABI（0..7 快路径、16B 对齐栈槽、GC 根/克隆）、Array.sort（Int/Float/String 参考比较器、Bool 参考拒绝、堆排助手）；新增夹具 many_params/many_params_gc/array_sort（总计 98 根 + 9 helper + 2 examples）；`hc.hydro` 9698 行、`a64.hydro` 606 行、`hc_rt.hydro` 1923 行。
 - [x] 验证：`run_hc_checks.py` **529/529**；fmt 128 文件；M1 全语料 **978/978**（lexer 21/21、parser 4/4、AST 4/4、check 330+978）；`run_tests.py` 618/618；tooling 46/46；完整前端 `check_dump.hydro` 经 hc 编译（stage0/stage1 产物同 sha256 `a375fb1a…`）且 check JSON 330/330 + 978/978 一致；自编译链 1,861,439 B / sha256 `4bb169a0…`（stage1 2.9s、stage2/3 31.7s）。
-- [ ] 发布：`v1.4.4` tag 触发 npm 1.4.4 provenance + GitHub Release（待验证）。
-- [ ] registry 安装验证：待 `v1.4.4` 发布后执行。
+- [x] 发布：tag `v1.4.4`（commit `7fc68fd`）触发 Actions run [52020965990](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52020965990) 成功；`@xiaxia212/hydrogen@1.4.4`（latest、provenance，gitHead `7fc68fde…`）+ GitHub Release `v1.4.4` 附 tarball；selfhost-checks run 52020958525 success。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm144 @xiaxia212/hydrogen@1.4.4` → version=1.4.4、hello 正常；本地 `/tmp/hbuild144/hydrogen` 618/618、tooling 46/46。
 
 ## 1.4.3 M2 自举里程碑：Float/运行时 I/O/GC 与 stage1==stage2==stage3（2026-12-27）
 
