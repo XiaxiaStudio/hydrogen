@@ -29,4 +29,12 @@
 ## 发布
 
 - 版本标识 1.4.1 → 1.4.2 同步（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
-- 推送 `v1.4.2` tag 触发 `.github/workflows/npm-publish.yml`：双平台构建、npm publish provenance、自动创建 GitHub Release（附 tarball）；验证结果见后续记录。
+- 推送 `v1.4.2` tag 触发 `.github/workflows/npm-publish.yml`：双平台构建、npm publish provenance、自动创建 GitHub Release（附 tarball）。
+
+## 发布结果（已验证）
+
+- GitHub Actions run [52002805694](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52002805694)：tag `v1.4.2`（commit `b7ed3cf`）触发，**2m16s 全部成功**（双平台构建、prepack 校验、npm publish、GitHub Release 创建）。
+- npm：`@xiaxia212/hydrogen@1.4.2`，`dist-tags.latest = 1.4.2`，带 SLSA provenance（`gitHead = b7ed3cfbadccc6fb478e15fb18d688b135ac2962`）；发布后 registry 版本/标签传播短暂延迟，重查后 `1.4.2` 与 latest 均可见。
+- GitHub Release `v1.4.2` 自动创建，资产 `xiaxia212-hydrogen-1.4.2.tgz`。
+- 从 registry 安装验证：`npm install -g --prefix /tmp/npm142 @xiaxia212/hydrogen@1.4.2` → `hydrogen version` = `Hydrogen (H) 1.4.2`，`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- 本地 1.4.2 构建 `/tmp/hbuild142/hydrogen` 回归：`tests/run_tests.py` **618/618**、`tests/tools_cli/run_tooling_tests.py` **46/46**。

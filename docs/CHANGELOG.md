@@ -11,7 +11,7 @@
 - 验证：`fmt --check selfhost/src tests/selfhost/hc` 109 文件通过；M1 全语料 **959/959**（lexer 21/21、parser 4/4、AST 4/4、check 330+959）；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46；Actions 自举 CI 通过。
 - 版本标识 `1.4.1` → `1.4.2`：`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步；预编译二进制仍为 C++ 参考编译器（行为不变），本版本标记 M2 后端扩展里程碑。
 - 限制：64 MiB 值堆无 GC/不释放；指针布局为 hc 8 字节槽（非参考 repr(C)/packed 布局，无 size_of/align_of/offset_of/repr）；无 Float、运行时 I/O 内建、聚合整体打印/相等、impl 方法/泛型/trait/闭包/Map/Set/原子/线程/FFI；类型检查仍为 hc 自带子集检查器。
-- 发布：待 `v1.4.2` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- 发布（2026-12-27）：tag `v1.4.2`（commit `b7ed3cf`）触发 Actions run 52002805694，2m16s 全部成功；`@xiaxia212/hydrogen@1.4.2` 已发布（`latest=1.4.2`，provenance，`gitHead=b7ed3cfb…`），GitHub Release `v1.4.2` 自动创建并附 `xiaxia212-hydrogen-1.4.2.tgz`；registry 传播完成后安装验证 `hydrogen version`=1.4.2、`hello` 正常。
 
 ## 2.0 M2 扩展：unsafe 与裸指针（2026-12-27，纳入 1.4.2）
 

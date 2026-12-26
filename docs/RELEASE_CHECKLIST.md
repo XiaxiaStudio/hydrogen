@@ -8,7 +8,8 @@
 - [x] 版本号同步 `1.4.1` → `1.4.2`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
 - [x] 扩展：const/import、通用/嵌套 Array + 深拷贝 + 内建方法、String 方法、unsafe/裸指针/raw_alloc/raw_free/casts/addr_of；`hc.hydro` 8072 行 + `hc_rt.hydro` 927 行；85 根夹具 + 9 helper + 2 examples。
 - [x] 验证：`run_hc_checks.py` **439/439**；`fmt --check selfhost/src tests/selfhost/hc` 109 文件；M1 全语料 **959/959**；`run_tests.py` 618/618；tooling 46/46；`ast.hydro` raw_alloc arena 探针通过。
-- [ ] 发布：`v1.4.2` tag 触发 npm 1.4.2 provenance + GitHub Release（待验证）。
+- [x] 发布：tag `v1.4.2`（commit `b7ed3cf`）触发 Actions run [52002805694](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52002805694)，2m16s 全部成功；`@xiaxia212/hydrogen@1.4.2`（latest、provenance，gitHead `b7ed3cfb…`）+ GitHub Release `v1.4.2` 附 `xiaxia212-hydrogen-1.4.2.tgz`。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm142 @xiaxia212/hydrogen@1.4.2` → version=1.4.2、hello 正常（注册表传播延迟后重查通过）。
 
 ## 1.4.1 M2 后端扩展（2026-12-27）
 
