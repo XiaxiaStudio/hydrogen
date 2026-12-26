@@ -1,4 +1,4 @@
-name: Selfhost H frontend checks
+name: Selfhost H compiler checks
 
 on:
   push:
@@ -39,3 +39,6 @@ jobs:
 
       - name: H sema/check JSON (330 fixtures + full corpus)
         run: python3 tests/selfhost/run_check_checks.py --full-corpus
+
+      - name: M2 hc vertical-slice checks
+        run: python3 tests/selfhost/run_hc_checks.py
