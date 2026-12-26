@@ -1,0 +1,39 @@
+# Windows-native compiler host build (hydrogen.exe, MinGW-w64).
+#
+# On Linux (cross-compile):
+#   make -f Makefile.win -j4 CXX=x86_64-w64-mingw32-g++ WINDRES=x86_64-w64-mingw32-windres
+# On Windows (MSYS2 / MinGW-w64 shell):
+#   make -f Makefile.win -j4
+# On plain Windows cmd.exe use build_windows.bat instead (no make/sh needed).
+#
+# Produces build/win/hydrogen.exe (static runtime; only system DLLs needed).
+
+CXX ?= g++
+WINDRES ?= windres
+BUILD_DIR ?= build/win
+TARGET := $(BUILD_DIR)/hydrogen.exe
+SRCS := $(wildcard src/*.cpp)
+OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS))
+RES_OBJ := $(BUILD_DIR)/obj/hydrogen.res.o
+
+CXXFLAGS ?= -std=gnu++20 -O2 -Wall -Wextra -Wno-unused-parameter -fwrapv -Isrc
+LDFLAGS ?= -static -static-libgcc -static-libstdc++
+
+all: $(TARGET)
+
+$(BUILD_DIR)/obj/%.o: src/%.cpp | dirs
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(RES_OBJ): resources/hydrogen.rc resources/hydrogen.exe.manifest | dirs
+	$(WINDRES) -I resources resources/hydrogen.rc -O coff -o $@
+
+$(TARGET): $(OBJS) $(RES_OBJ)
+	$(CXX) $(CXXFLAGS) $(OBJS) $(RES_OBJ) -o $@ $(LDFLAGS)
+
+dirs:
+	mkdir -p $(BUILD_DIR)/obj
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+.PHONY: all clean dirs

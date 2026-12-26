@@ -10,10 +10,11 @@
 > **1.1.0 破坏性变更**：源文件扩展名由 `.hy` 改为 **`.hydro`**（不再接受 `.hy`）；`import` 自动补全、平台门控后缀（`.linux.hydro`/`.windows.hydro`）、默认入口 `src/main.hydro` 与全部工具/测试/文档同步更新。这样避免与 GitHub Linguist 已注册的 Hy 语言（`.hy`）冲突。详见 [RELEASE_NOTES_1.1.0.md](docs/RELEASE_NOTES_1.1.0.md)。
 > 版本策略：1.0.0 起为正式版本（按语义化版本发布；0.1.0–0.5.0-dev 为 0.x 预发布阶段）。历史 0.1.0/0.2.0 源码快照未保留，GitHub 仅保留版本记录页。
 > **1.5 阶段一（开发中，未发布）**：分级教程 `docs/learn/`、交互课程 `hydrogen tour`、诊断码 `H0xxx` + `hydrogen explain` + `--message-format=json`、`hydrogen doc`/`doctor`、`new --template cli|lib`、Agent 知识包（`AGENTS.md`、`docs/llm/`）与评测集 `tests/agent_eval/`，以及原生运行时内存回收（保守标记-清除 GC，见 `docs/GC_DESIGN.md` 与 SPEC §11/§12）。
+> **1.5 阶段二（开发中，未发布）**：**Windows 原生编译器宿主 `hydrogen.exe`** —— 编译器本体在 Windows 11 x64 原生运行（默认目标 `x86_64-windows`，`run`/`test` 直接执行 PE，`build`/`check`/`fmt`/`doc`/`explain`/`tour`/MCP/LSP 可用），见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)。
 > 源码仓库：https://github.com/XiaxiaStudio/hydrogen
 > npm 包：`@xiaxia212/hydrogen`（`npm install -g @xiaxia212/hydrogen`；linux-arm64 预编译，见 §1 与 `npm/`；<https://www.npmjs.com/package/@xiaxia212/hydrogen>）
 > 编译器：`build/hydrogen`（C++20，release 构建约 1.9 MB；原生后端：ARM64 Linux + x86-64 Linux + x86-64 Windows）
-> 测试：主干 `1.1.0` 当前 **618 项**端到端检查全部通过（见第 6 节）；另有 **307 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计。
+> 测试：主干 `1.1.0` 当前 **618 项**端到端检查全部通过（见第 6 节）；另有 **307 项** x86-64 测试、x64 数学逐位差分测试（默认 10,873 例）、运行时模块自测、ASan/UBSan、fuzz 冒烟与冻结 golden 回归审计；Windows 原生宿主另有 **62 项**自包含测试（`tests/windows/host_tests.py`，见第 6 节与 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)）。
 
 ---
 
@@ -41,6 +42,30 @@ qemu-x86_64-static ./hello_x64      # 在 ARM64 主机上可用 qemu 验证；x8
 ```
 
 构建出的 H 程序是自包含原生 ELF：运行/构建 H 程序不需要 `g++` 或其他工具链（`--backend=native` 仍可作为兼容参数，默认已是原生且是唯一后端）。ARM64 主机默认目标为 `aarch64-linux`，x86-64 主机默认目标为 `x86_64-linux`；跨目标用 `--target` 显式选择（如 ARM64 上 `--target=x86_64-linux` + `qemu-x86_64-static`）。
+
+### Windows 原生编译器宿主（hydrogen.exe）
+
+编译器也可构建为 Windows 原生 `hydrogen.exe`（宿主本身在 Windows 运行，不需要 WSL/MSYS/Python 运行时；默认目标 `x86_64-windows`，`run`/`test` 直接执行 PE，`build` 产出 `.exe`）：
+
+```bash
+# 在 Linux 上交叉构建（需要 MinGW-w64 g++/windres，见 docs/WINDOWS_HOST.md §3）：
+make -f Makefile.win -j4 CXX=x86_64-w64-mingw32-g++ WINDRES=x86_64-w64-mingw32-windres
+# 产物 build/win/hydrogen.exe；在 Windows 本机（MSYS2/MinGW 或 cmd）可用：
+#   make -f Makefile.win -j4     或   build_windows.bat
+# 复制到 Windows 后（或直接在 Windows 上）：
+hydrogen.exe doctor
+hydrogen.exe run hello.hydro -- arg1 "hello world"
+hydrogen.exe build hello.hydro          # 默认生成 hello.exe
+```
+
+Windows 宿主测试（Linux 端经 SSH 上传并运行；`build/win/hydrogen.exe` 由上面的命令构建）：
+
+```bash
+python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe
+# Windows 本机：python tests\windows\host_tests.py --hydrogen build\hydrogen.exe
+```
+
+详见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)（范围、构建、Unicode manifest、FFI 头文件搜索、已知限制与验证记录）。
 
 项目模式（详见第 5 节）：
 
@@ -588,11 +613,11 @@ hydrogen help
 ```
 
 - **项目模式**：未给输入文件时，`run`/`build`/`check`/`test` 使用最近的 `hydrogen.toml`（向上查找），入口默认为 `src/main.hydro`；`build` 默认输出 `target/<package name>`；`test` 默认使用 `tests/test_blocks` 或 `tests`；依赖通过项目 `src/` 作为导入搜索路径。
-- **`--target <t>`**：选择原生后端目标：`auto`/`host`（默认，ARM64 主机→`aarch64-linux`，x86-64 主机→`x86_64-linux`）、`aarch64`/`arm64`/`aarch64-linux`、`x86_64`/`x86-64`/`x64`/`x86_64-linux`；未知值报错。`check`/`fmt` 与目标无关。当前只有 x86-64 的 MVP 核心子集；不支持构造报 `x64 backend: ...` 并以非零退出。
+- **`--target <t>`**：选择原生后端目标：`auto`/`host`（默认，Windows x86-64 宿主→`x86_64-windows`，Linux x86-64 宿主→`x86_64-linux`，ARM64 Linux 宿主→`aarch64-linux`）、`aarch64`/`arm64`/`aarch64-linux`、`x86_64`/`x86-64`/`x64`/`x86_64-linux`、`x86_64-windows`/`x86-64-windows`/`x64-windows`/`win64`；未知值报错。`check`/`fmt` 与目标无关。Windows 目标仍不支持原子/同步原语/`Set` 等构造（`H0802`/`x64 backend: ...`），详见 [docs/WINDOWS_BACKEND.md](docs/WINDOWS_BACKEND.md)。
 - **`--backend`**：仅有原生后端；`--backend=native`/`--backend native` 为兼容参数（默认已是原生）。`--backend=cpp`、`--backend=auto`、`--emit-cpp` 会报错提示 C++ 后端已移除。`--release`/`--debug` 保留兼容为无操作（输出始终为优化的原生机器码）。
 - **`--include <h>` / `--link <lib>` / `--ffi-abi name=kind`**：C/C++ FFI 配置（动态 ELF；头文件 ABI 推断/校验、DSO 校验/SONAME/RUNPATH；`--ffi-abi` 覆盖返回宽度，如 `atoi=s32`/`foo=u64`/`bar=cstr`）。
-- **`run`**：编译并执行；`--` 之后的参数传给程序（`args()` 可见）。在 ARM64 主机上 `run --target=x86_64-linux` 需要 `HYDROGEN_QEMU` 指向 `qemu-x86_64-static`（否则报明确错误）；x86-64 主机直接执行；ARM64 主机上 `test --target=x86_64-linux` 同样需要 `HYDROGEN_QEMU`；`x86_64-windows` 产物只能 `build`，需复制到 Windows 运行/测试。
-- **`build`**：`-o` 指定输出；默认输出 `<input stem>` 或项目 `target/<name>`；直接写 ELF，无需外部工具链；输出 `built <path>`。`-g`/`--debug` 为 `aarch64-linux` 静态 ELF 追加 DWARF v4 调试信息（`.symtab`/`.debug_info`/`.debug_line`，不改变机器码；支持 gdb 行号断点/单步/`disassemble /s`/回溯）；`--release` 仍为兼容无操作；x86-64 目标、动态 FFI ELF 与 test 模式暂不发射调试信息（详见 [docs/DEBUG.md](docs/DEBUG.md)）。
+- **`run`**：编译并执行；`--` 之后的参数传给程序（`args()` 可见）。在 ARM64 主机上 `run --target=x86_64-linux` 需要 `HYDROGEN_QEMU` 指向 `qemu-x86_64-static`（否则报明确错误）；x86-64 主机直接执行；ARM64 主机上 `test --target=x86_64-linux` 同样需要 `HYDROGEN_QEMU`。在 Windows 宿主上默认目标为 `x86_64-windows`，`run`/`test` 直接通过 `CreateProcessW` 执行 PE 并返回其退出码；在 Linux/macOS 宿主上 `x86_64-windows` 产物只能 `build`，需复制到 Windows 运行/测试（Windows 宿主上交叉构建的 Linux ELF 同样只能 build，不能本机运行）。
+- **`build`**：`-o` 指定输出；默认输出 `<input stem>` 或项目 `target/<name>`（Windows 目标自动加 `.exe`；显式 `-o` 原样使用，Windows 上请写 `.exe`）；直接写原生 ELF/PE，无需外部工具链；输出 `built <path>`。`-g`/`--debug` 为 `aarch64-linux` 静态 ELF 追加 DWARF v4 调试信息（`.symtab`/`.debug_info`/`.debug_line`，不改变机器码；支持 gdb 行号断点/单步/`disassemble /s`/回溯）；`--release` 仍为兼容无操作；x86-64 目标、动态 FFI ELF 与 test 模式暂不发射调试信息（详见 [docs/DEBUG.md](docs/DEBUG.md)）。
 - **`check`**：只做词法/语法/类型与 FFI 前端校验（不生成机器码）。
 - **`test`**：编译并运行测试块（原生 test 模式，每个 test 在 worker 线程执行）；支持目录递归查找 `.hydro` 文件。
 - **`new <name>` / `init`**：创建项目骨架（`hydrogen.toml`、`src/main.hydro`、`tests/test_blocks/basic.hydro`）；`new --template cli|lib` 生成带参数解析/测试或可复用库+测试的模板项目（`basic` 为默认行为）。
@@ -649,6 +674,8 @@ python3 tests/learn/check_learn_examples.py       # 教程示例编译运行比�
 python3 tests/agent_eval/run_agent_eval.py --reference  # Agent 评测任务参考解校验（25 题）
 python3 tests/runtime_safety/run_safety_tests.py  # OOM/panic 干净失败 + 长运行分配内存有界
 python3 tests/gc/run_gc_arm64.py / run_gc_x64.py  # GC 专项（ARM64 / x86-64 Linux+Windows）
+# Windows 原生宿主（先按 docs/WINDOWS_HOST.md 构建 build/win/hydrogen.exe；需要 SSH 别名 win + Windows Python 3）：
+python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe  # 62 项
 make test-pe64                      # Windows PE64 映像写入器自测（1082 C++/3802 Python 检查、10 夹具；含 CheckSum/版本资源/清单）
 make fuzz           # 确定性 fuzz 冒烟（随机字节/token/示例变异 + 原生构建）
 make examples       # 运行示例（跳过需要手工交互的 HTTP 服务/客户端）
@@ -750,7 +777,8 @@ hydrogen/
 - **FFI**：仅 `extern "C"`/别名 ABI 的标量/字符串参数与返回（Int/Float/Bool/String/Unit）；无结构体/枚举按值、指针类型语法、回调/函数指针、数据符号、可变参数封装、ARM64 C ABI >8 参数（x64 支持 >6 整数/>8 浮点栈参数）、C++ 重载/模板解析；C `float` 不支持；头文件扫描为启发式（宏生成原型/复杂 typedef 可能跳过并回退内置表）；FFI 仅主线程；不运行 `__libc_start_main`/atexit/静态析构/flush；DSO 校验仅覆盖被调用符号，不解析符号版本。
 - **TCP/HTTP**：明文 TCP；无 TLS/DoT/DNS 缓存/search 域名；`tcp_read` 单次返回当前可用字节；`tcp_listen` 仅 IPv4；阻塞 IO；HTTP 示例仅用于演示。
 - **编译器稳定边界**：源码嵌套深度上限 256、语义递归深度上限 512、import 深度上限 256；泛型/helper 实例化总量上限 8192 且实例化类型深度上限 32（递归多态递归如 `fn f<T>(x:T){ f([x]) }` 在编译期报错而不是无限展开/挂起）；超限以诊断退出（不崩溃）；超长单行与超长 token 的诊断信息有界截断。
-- **工具链**：格式化器保留原始换行结构（不自动重排长行）；LSP 支持成员/模式绑定/字段/变体/跨 import 顶层符号补全与局部 rename/prepareRename（46 项检查，见 [docs/LSP.md](docs/LSP.md)）；无 code action、语义高亮、增量同步；调试：ARM64 静态 ELF 支持 `-g`/`--debug` DWARF v4 `.debug_info`/`.debug_line`/`.symtab`（gdb 断点/单步/回溯/`disassemble /s`，见 [docs/DEBUG.md](docs/DEBUG.md)），无变量/类型信息，x64/Windows 不发射；包管理无 registry/发布/offline vendor；无 macOS 支持。
+- **工具链**：格式化器保留原始换行结构（不自动重排长行）；LSP 支持成员/模式绑定/字段/变体/跨 import 顶层符号补全与局部 rename/prepareRename（46 项检查，见 [docs/LSP.md](docs/LSP.md)）
+- **Windows 编译器宿主（hydrogen.exe）**：`activeCodePage=UTF-8` manifest 需 Windows 10 1903+（旧系统非 ASCII 路径/参数不保证）；Windows 本机 MinGW 构建脚本未在本验证环境编译（交叉构建产物已在 Windows 11 实测）；git 依赖未在真机 Windows 专项验证；Windows 宿主上 Linux 目标 FFI 交叉构建不支持；Windows 上 `hydrogen run` 不替换进程（等待子进程并转发退出码，Ctrl-C 交互语义未专项测试）；详见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)。；无 code action、语义高亮、增量同步；调试：ARM64 静态 ELF 支持 `-g`/`--debug` DWARF v4 `.debug_info`/`.debug_line`/`.symtab`（gdb 断点/单步/回溯/`disassemble /s`，见 [docs/DEBUG.md](docs/DEBUG.md)），无变量/类型信息，x64/Windows 不发射；包管理无 registry/发布/offline vendor；无 macOS 支持。
 - **稳定性**：编译器对嵌套/import/泛型实例化设上限并给出有界诊断，运行时错误以 panic 退出；证据见 [docs/STABILITY.md](docs/STABILITY.md)。用户程序无界递归可耗尽栈并以 SIGSEGV 终止（未做栈溢出信号处理）；运行时堆由保守标记-清除 GC 回收（长期分配循环内存有界；限制见 SPEC §11.1）。运行/编译器崩溃防护与已修复缺陷（条件短路、数组容量溢出、大帧长偏移、`Array<Never>` 字符串辅助空标签）详见 [docs/STABILITY.md](docs/STABILITY.md)。
 - **性能承诺**：见第 3 节；当前相对手写 `-O3` C++ 仍有差距（尤其 fib/sieve），对 Go/Java 在 4 项官方基准中更快（见 [benchmarks/RESULTS.md](benchmarks/RESULTS.md)）；对 Python/Node 显著更快。不承诺对所有程序更快。
 - **标准库**：`stdlib/` 提供纯 H L1 模块 `regex`/`datetime`/`log`/`httpc`（见 [docs/STDLIB.md](docs/STDLIB.md)）；仍无 TLS/加密/压缩/日志框架集成/正则 Unicode 类/lazy 量词/反向引用等；进程/文件/环境 API 较基础。
@@ -774,6 +802,7 @@ hydrogen/
 - [x86-64 编码器说明与移植指南](tests/tools/x64_notes.md)
 - [1.0 范围规划（能力对齐、系统编程语言能力、应用/游戏、里程碑）](docs/1.0_PLAN.md)
 - [跨平台设计（Windows/图形音频后端）与 SSH→Windows 真机验证](docs/CROSS_PLATFORM.md)
+- [Windows 原生编译器宿主（hydrogen.exe）](docs/WINDOWS_HOST.md)
 - [Windows PE64 写入器设计](docs/PE64_DESIGN.md)
 - 运行时模块说明与自测：`tests/tools/rt_{str,float,map,io,json,math,net}_test.cpp`、`x64_selftest.cpp`
 

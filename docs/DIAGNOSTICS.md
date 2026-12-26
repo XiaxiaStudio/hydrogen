@@ -50,7 +50,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 | `H0801` | 超出编译器限制 | 嵌套/递归/import/实例化上限 |
 | `H0802` | 当前目标不支持的特性 | `… is not supported yet` / 平台能力矩阵拒绝项 |
 | `H0900` | 内部 / 未分类错误 | `internal error …` |
-| `H0901` | 宿主 / 子进程运行错误 | `cannot execute …`, `cannot run an x86_64-windows PE executable on this host` |
+| `H0901` | 宿主 / 子进程运行错误 | `cannot execute …`；Linux 宿主上 `cannot run an x86_64-windows PE executable on this host`；Windows 宿主上 `cannot run an x86_64-linux ELF executable on this Windows host` / `cannot execute` 等 |
 
 > 说明：分类依据错误消息模式（编译器各阶段以英文稳定消息为主）；如出现未分类消息会归入 `H0900`，请报告并补充规则。模式顺序与完整规则在 `src/common.cpp::classifyDiagnostic`。
 > 细节：`expected X, found Y` 根据 `found` 后的 token 区分——类型名（大写字母/`Self`/`fn(`/`dyn `/`_`）归 `H0200`，语法 token（`'}'`、`identifier`、`end of file`、`expression` 等）归 `H0103`；后端前缀 `x64 backend: `/`native backend: ` 若消息含 `not supported`/`unsupported` 归 `H0802`，否则剥离前缀后按内容分类；`'?' error type mismatch` 归 `H0203`。

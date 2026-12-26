@@ -27,7 +27,7 @@
 | `wasm32-unknown` | WASM | `.wasm` | 无 OS | 1.x | Tier 3 |
 | `aarch64-darwin` / `x86_64-darwin` | Mach-O | Mach-O | 1.x | Tier 3 |
 
-> host 支持：当前 Linux ARM64（开发机）与 Linux x86-64（交叉编译）；Windows x86-64 作为 host 在自举或编译器移植后提供（Tier 1 交叉编译不依赖 Windows host）。macOS host 1.x。
+> host 支持：Linux ARM64（开发机）、Linux x86-64（交叉编译）与 **Windows x86-64 原生编译器宿主 `hydrogen.exe`**（1.5 阶段二已实现并在 Windows 11 验证，见 [WINDOWS_HOST.md](WINDOWS_HOST.md)）；Tier 1 交叉编译不依赖 Windows host。macOS host 1.x。
 >
 > **边界（用户确认）**：H 只是编程语言；OS/内核/UEFI/引导/驱动/用户态项目**不属于 H 的 1.0 计划**（不纳入目标矩阵、交付物、里程碑或验收）。可选的 freestanding 编译目标（`x86_64-none`/`aarch64-none`）仅作为语言/编译器能力（L1，可选），不交付任何 OS/UEFI/内核项目。
 
@@ -351,6 +351,7 @@ python3 tests/tools/remote_run.py --host winbox --target x86_64-windows \
 | Windows x86-64（真实主机，SSH） | Win64 ABI/PE64/kernel32/Winsock/线程/FFI | R1–R4 远程套件、PE 结构、平台差异覆盖 | 发布前/定时/CI |
 | 无头图形/游戏（本地与远程 SSH，三平台） | 2D 画布/输入/PNG/BMP/WAV/像素 golden | `tests/games`（无头帧/像素哈希/资源边界）、远程套件 | 每次提交（本地）/发布前（远程） |
 | 真实窗口/输入/音频（Linux、Windows 交互桌面） | X11/ALSA、User32/GDI32/WinMM | 手动清单 + 截屏/录屏记录（非 CI 自动） | 里程碑/发布前 |
+| Windows x86-64 原生编译器宿主（真实主机 + Python 3 + SSH） | `hydrogen.exe` 的 run/build/test/CLI/Unicode/FFI/MCP/LSP | `tests/windows/host_tests.py` + `run_windows_host_tests.py`（62 项）；`game_codecs` + 10 个 GC 夹具 11/11 | 真机/发布前 |
 | PE64 结构自测（本地） | 对象格式/导入/重定位 | `tests/tools/pe64_selftest.*` | 每次提交/本地 |
 
 原则：本地默认测试不联网；远程矩阵显式启用；每次发布报告需列明“已验证平台/未验证项”。

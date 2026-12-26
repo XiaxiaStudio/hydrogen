@@ -1,6 +1,6 @@
 # AGENTS.md — Hydrogen (H) 仓库工作指南
 
-> 面向在本仓库工作的编码 Agent。简体中文。内容基于 2026-12-26 的 1.5 阶段一集成版实测（`hydrogen version` 仍输出 `Hydrogen (H) 1.1.0`）；命令/示例均在 `/tmp` 用 `/tmp/lead-tree/build/hydrogen` 验证，验证记录见 §10。先读本文件与 [docs/llm/cheatsheet.md](docs/llm/cheatsheet.md)；遇到报错查 [docs/llm/errors.md](docs/llm/errors.md)。
+> 面向在本仓库工作的编码 Agent。简体中文。内容基于 2026-12-26 的 1.5 阶段一 + 阶段二（Windows 原生编译器宿主 `hydrogen.exe`）集成版实测（`hydrogen version` 仍输出 `Hydrogen (H) 1.1.0`）；命令/示例均在 `/tmp` 用 `/tmp/lead-tree/build/hydrogen` 验证，验证记录见 §10。先读本文件与 [docs/llm/cheatsheet.md](docs/llm/cheatsheet.md)；遇到报错查 [docs/llm/errors.md](docs/llm/errors.md)。
 
 ## 1. H 是什么
 
@@ -15,14 +15,17 @@ Hydrogen（H）是一个静态类型、AOT 编译、值语义的通用编程语�
 
 ```text
 Makefile            构建 build/hydrogen（C++20）；test/test-x64/test-pe64/fuzz/examples/bench 等目标
-src/                编译器：lexer/parser/types/sema/common、manifest、fmt、lsp、arm64/x64/native_codegen、
-                    native_runtime 与 native_rt_*、x64_runtime/x64_codegen/x64_win、native_ffi、pe64、
-                    explain.hpp、docgen.hpp、mcp.hpp、native_gc.hpp/x64_gc.hpp 等
+Makefile.win        Windows 原生宿主 hydrogen.exe 构建（Linux MinGW 交叉或 MSYS2；产物 build/win/hydrogen.exe）
+build_windows.bat   Windows cmd 本机构建 hydrogen.exe（MinGW-w64 g++/windres）
+resources/          hydrogen.exe.manifest（activeCodePage=UTF-8 + longPathAware）与 hydrogen.rc
+src/                编译器：lexer/parser/types/sema/common、host.hpp（POSIX/Windows 宿主层）、manifest、fmt、lsp、
+                    arm64/x64/native_codegen、native_runtime 与 native_rt_*、x64_runtime/x64_codegen/x64_win、
+                    native_ffi、pe64、explain.hpp、docgen.hpp、mcp.hpp、native_gc.hpp/x64_gc.hpp 等
 stdlib/             纯 H 标准库：regex/datetime/log/httpc + gfx/（Canvas、PNG/BMP/WAV、X11/ALSA/Win32 后端）
 examples/           示例程序；examples/learn/ 为分级教程配套示例（13 个）
-tests/              run/、test_blocks/、compile_fail/、cli/、native/、x64/、windows/、games/、fmt/、lsp/、
-                    learn/、agent_eval/（25 题）、tools_cli/、runtime_safety/、gc/ 等
-docs/               SPEC.md、STDLIB.md、GAME_DEV.md、DIAGNOSTICS.md、AGENT_EVAL.md、learn/、llm/（本知识包）
+tests/              run/、test_blocks/、compile_fail/、cli/、native/、x64/、windows/（PE 结构/真机 + host_tests.py 原生宿主）、
+                    games/、fmt/、lsp/、learn/、agent_eval/（25 题）、tools_cli/、runtime_safety/、gc/ 等
+docs/               SPEC.md、STDLIB.md、GAME_DEV.md、DIAGNOSTICS.md、AGENT_EVAL.md、WINDOWS_HOST.md、learn/、llm/（本知识包）
 npm/                npm 包 @xiaxia212/hydrogen（启动器 + linux-arm64 预编译）
 ```
 
@@ -39,9 +42,13 @@ npm/                npm 包 @xiaxia212/hydrogen（启动器 + linux-arm64 预编
 make -j4                              # 生成 build/hydrogen（会覆盖现有二进制）
 make -j4 BUILD_DIR=/tmp/hbuild        # 不改 build/；生成 /tmp/hbuild/hydrogen（已验证）
 /tmp/hbuild/hydrogen version          # Hydrogen (H) 1.1.0
+# Windows 原生编译器宿主（需要 MinGW-w64 工具链；详见 docs/WINDOWS_HOST.md）：
+make -f Makefile.win -j4 CXX=x86_64-w64-mingw32-g++ WINDRES=x86_64-w64-mingw32-windres  # → build/win/hydrogen.exe
+python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe  # 真机 62 项
 ```
 
 - 构建**编译器**需要 C++20 编译器（`g++`）；构建/运行 **H 程序**不需要 g++（只有 FFI 头文件解析等场景可选需要）。
+- Windows 宿主构建另见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)：Linux 交叉用 `Makefile.win`（上面命令），Windows 本机 MSYS2 用 `make -f Makefile.win`，普通 cmd 用 `build_windows.bat`；产物 `build/win/hydrogen.exe`（已被 gitignore）。
 - 共享工作树里其他 Agent 可能正在改 `src/` 或依赖 `build/hydrogen`：**不要 `make clean`、不要覆盖 `build/hydrogen`、不要删 `.hydrogen/`**，除非任务明确要求；优先 `BUILD_DIR=/tmp/...` 或使用任务指定的集成版二进制（如本次的 `/tmp/lead-tree/build/hydrogen`）。
 - `make test` 等目标默认使用 `build/hydrogen`；要换二进制用 `HYDROGEN_BIN=/path/to/hydrogen python3 tests/...`（支持情况见 §3）。
 - 构建产物 `build/`、`.hydrogen/`、`target/`、`npm/prebuilds/`、`npm/*.tgz` 均已 gitignore，**不要提交**。
@@ -54,6 +61,7 @@ make -j4 BUILD_DIR=/tmp/hbuild        # 不改 build/；生成 /tmp/hbuild/hydro
 | `python3 tests/tools_cli/run_tooling_tests.py` | 1.5 工具链：诊断码/JSON/`explain`/`doc`/`doctor`/`tour`/`new --template`/`mcp`；支持 `HYDROGEN_BIN`。实测 46 passed。 |
 | `python3 tests/agent_eval/run_agent_eval.py --reference` | 25 个 Agent 评测任务参考解；支持 `HYDROGEN_BIN` 或 `--compiler`；另有 `--list`、`--task ID`、`--solution-dir DIR`、`--json`、`--keep-work`。实测 25 passed（约 0.8 s）。 |
 | `python3 tests/learn/check_learn_examples.py` | 校验 `examples/learn/*.hydro` 与 `.out`；支持 `HYDROGEN_BIN`；选项 `--skip-ffi`、`--only NAME`、`--timeout N`。实测 13 passed。 |
+| `python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe` | **Windows 原生编译器宿主**测试（1.5 阶段二）：把 `hydrogen.exe` 与自包含的 `tests/windows/host_tests.py` 上传到 Windows 真机运行；验证 run/build/test/CLI/Unicode/FFI/MCP/LSP 等，实测 **62 passed / 0 failed**；可选 `--local`（Windows 上直接跑）、`--list`。需要 `ssh`/`scp` 与 Windows Python 3。 |
 | `python3 tests/windows/run_windows_tests.py` | Windows PE64 本地结构测试 + 可选真机。集成版实测 `--host win --remote-dir F:/H/hydrogen-remote`：**768 passed / 0 failed**（含 `VirtualFree` 导入、新 `h_entry` 序言期望、W5 gfx 硬件探测与真机运行）；`--host win`（或 `HYDROGEN_SSH_HOST`）经 SSH 在真实 Windows 上跑夹具，需要 `ssh`/`scp` 与 `g++`（PE 单测）；`--filter REGEX`、`--no-local`、`--remote-dir DIR`。 |
 | `python3 tests/games/run_game_tests.py` | 游戏/gfx/音频/资源/示例无头 golden（实测 38 passed，约 9 s）。**脚本固定用 `build/hydrogen`，不支持 `HYDROGEN_BIN`**。X11/ALSA 检查可用 `HGFX_SKIP_X11=1`/`HGFX_SKIP_ALSA=1` 跳过；`--windows-host HOST` 追加真机 headless golden。 |
 | `python3 tests/x64/run_x64_tests.py [--qemu PATH]` | x86-64 Linux 专项（307 项）：编译/ELF 检查 + qemu 运行 + FFI/Windows 构建检查。**ARM64 主机需要 `qemu-x86_64-static`**（`QEMU_X86_64`、`--qemu` 或 PATH；缺失则退出 2）。本机使用 `/tmp/x64tools/qstatic/usr/bin/qemu-x86_64` 实测 **307 passed / 0 failed**（`x64/tcp_bulk.hydro` 端口由 39320 改为 39325，避开宿主 node 进程占用 39320）。部分 DNS 夹具用 loopback，受限环境可 `unshare -rn`。支持 `HYDROGEN_BIN`。 |
@@ -70,6 +78,7 @@ make -j4 BUILD_DIR=/tmp/hbuild        # 不改 build/；生成 /tmp/hbuild/hydro
 - `HYDROGEN_BIN=/path/to/hydrogen`：覆盖支持脚本的编译器（见上）；`agent_eval` 也可用 `--compiler PATH`。
 - `HYDROGEN_QEMU=/path/qemu-x86_64-static`：ARM64 主机上 `run`/`test --target=x86_64-linux` 必需；测试脚本用 `QEMU_X86_64` 或 `--qemu PATH`。
 - `HYDROGEN_SSH_HOST=win`：`tests/windows/run_windows_tests.py` 的 `--host` 默认值；`tests/games/run_game_tests.py --windows-host` 用于真机游戏 golden。
+- `HYDROGEN_HOME=/path/to/repo`：Windows/任意位置的 `hydrogen mcp` 用它定位文档仓库根（默认从 `hydrogen.exe` 所在目录向上找 `docs/SPEC.md` 与 `src/main.cpp`）。
 - `HGFX_SKIP_X11=1` / `HGFX_SKIP_ALSA=1`：无 libX11/libasound 时跳过 games 的对应检查。
 - `H_RESOLV_CONF` / `H_DNS_PORT`：x64 DNS 夹具的 mock resolver 注入（见 README §5）；`HYDROGEN_TEST_ENV=yes` 由测试运行器设置，一般无需手工指定。
 
@@ -133,6 +142,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 8. [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md)（诊断码表、JSON、explain/doc/doctor/tour）
 9. [docs/llm/errors.md](docs/llm/errors.md)（真实错误消息 + 修法 + 对照例）
 10. [docs/AGENT_EVAL.md](docs/AGENT_EVAL.md)（25 题评测集与运行协议、已知文档坑）
+11. [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)（Windows 原生编译器宿主 `hydrogen.exe`：构建、默认目标、Unicode manifest、FFI、验证与限制）
 11. [examples/](examples/) 与 [examples/learn/](examples/learn/)（可运行真实代码）；[tests/run/](tests/run/) 每个特性一个金标用例。
 
 维护/更新本知识包见 [docs/llm/README.md](docs/llm/README.md)；仓库根 [llms.txt](llms.txt) 是 llmstxt.org 约定的索引。`docs/GC_DESIGN.md`、`docs/GC_DESIGN_X64.md`、`docs/learn/` 均已存在。
@@ -189,3 +199,12 @@ $H fmt --check path/to/file.hydro            # 6) 提交前格式检查
 - `hydrogen fmt --check`（全仓）：通过；`docs/llm/cheatsheet.md` 5 段 `hydrogen` 块实测通过（≤10 KB）。
 - `python3 tests/release_check.py --skip-build`：**gate PASS（18/18 steps passed）**，含 build 步骤时默认 19 步/`--full` 23 步；报告写在 `tests/release_check_report.md`（被 `.gitignore` 忽略）。其中 `x64-selftest` 需要 x86-64 反汇编器：本机从 Debian `binutils-x86-64-linux-gnu` 解包到 `/tmp/x64tools/debx`（`x86_64-linux-gnu-objdump`）；缺失时会报 `no x86-64 disassembler available`（环境问题，非代码）。
 - `python3 tests/x64_corpus_audit.py`：**total=200 matched=197 unsupported=1 failures=0 skipped_dynamic=2**；`golden-audit` 403/403、`dwarf-selftest` 272/272、`stability` 44/44、`large-frame` 20/20、`remote-selftest` 20/20、`win-structural` 765/0。
+
+### 1.5 阶段二（Windows 原生编译器宿主，2026-12-26）
+
+- **构建**：Linux 上用 MinGW-w64 GCC 14.2（Debian `g++-mingw-w64-x86-64-posix` 等解包）+ `Makefile.win` 交叉构建 `build/win/hydrogen.exe`（静态运行时，8,125,917 字节，零警告；md5 `0fc4a246d51f86218f5e6e7479459698`）；在真实 Windows 11 x64 上原生运行。
+- **Windows 宿主测试**：`python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe` → **62 passed, 0 failed**（覆盖 version/help/doctor、run/args 引号/Unicode/退出码/panic、check/JSON/explain、fmt、doc、test 模式/目录/失败退出码、stdin、threads/Channel、unsafe、Unicode 路径、basic/cli/lib 模板+init、project `target/<name>.exe`、tour self-test 10/10 与交互退出、默认/跨目标构建与拒绝、Windows 拒绝项 `H0802`、FFI msvcrt+本地头、MCP 工具/资源/未知方法、LSP initialize/shutdown/exit）。
+- **扩展夹具**：在 Windows 上用 `hydrogen.exe` 构建并运行 `tests/run/game_codecs.hydro` + `tests/gc/` 中 10 个有 `.out` 的可运行用例（9 个 `x64_*` + `arm64_gc_unaligned`），**11/11** 输出与金标一致。
+- **MCP 超时**：`hydrogen_run` 跑无限循环 30.0 s 超时返回 `exit_code: 124`、`isError=true`，子进程被 `TerminateProcess`。
+- **Linux 回归**：`tests/run_tests.py` **618/618**、`tests/tools_cli/run_tooling_tests.py` **46/46**、`./build/hydrogen tour --self-test` 10/10；`make -j4` 重建零警告。
+- **未验证/限制**：Windows 本机 MinGW 构建脚本（`Makefile.win`/`build_windows.bat`）未在装有编译器的 Windows 上实跑；git 依赖仅在代码层适配、未真机专项验证；Windows 宿主上 Linux 目标 FFI 交叉构建不支持；旧于 Windows 10 1903 的系统无 UTF-8 activeCodePage；Ctrl-C 交互语义未专项验证。详见 [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)。

@@ -1,0 +1,217 @@
+# Windows 原生编译器宿主（hydrogen.exe）
+
+> 状态：**1.5 阶段二实现并在真实 Windows 11 x64 上验证**（2026-12-26）。
+> `hydrogen.exe` 是编译器的 Windows 原生 PE64 构建：它本身在 Windows 上原生运行
+> （不需要 WSL / MSYS 运行时 / Python / Linux），编译产物仍是自包含的
+> `x86_64-windows` PE32+ 或交叉编译的 Linux ELF。运行时后端 W0–W5 见
+> [WINDOWS_BACKEND.md](WINDOWS_BACKEND.md)；目标/平台矩阵见 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)。
+
+## 1. 范围与结论
+
+- **默认目标**：Windows 宿主上 `--target auto/host` 现在是 **`x86_64-windows`**；Linux x86-64 宿主仍是
+  `x86_64-linux`，ARM64 Linux 宿主仍是 `aarch64-linux`。
+- **原生执行**：`hydrogen run` / `hydrogen test` 在 Windows 上直接创建并运行 PE 子进程
+  （`CreateProcessW`），不再报 “cannot run an x86_64-windows PE executable on this host”。
+  退出码原样返回（`main` 返回 7 → `hydrogen run`/子进程退出码 7；运行时 panic → 101）。
+- **交叉构建**：Windows 宿主上仍可 `hydrogen build --target=x86_64-linux`（及 `aarch64-linux`）生成 ELF；
+  但这些 ELF 不能在本机运行，`run`/`test` 会给出明确的 “build-only” 错误。
+- **不再依赖 POSIX 宿主 API**：`fork/exec/waitpid`、`/proc/self/exe`、`getpid`、`/tmp`、`chmod`、
+  `poll` 等全部集中到 `src/host.hpp` 的 POSIX/Windows 两套实现；Windows 使用
+  `CreateProcessW`/`GetModuleFileNameW`/`GetTempPathW`（`std::filesystem::temp_directory_path`）/
+  `GetCurrentProcessId` 等。
+- **产物**：`build/win/hydrogen.exe`（MinGW-w64，静态链接 libstdc++/libgcc/winpthread；除 Windows
+  系统 DLL 外无运行时依赖）。PE 资源内嵌 manifest（`resources/hydrogen.exe.manifest`）：
+  `activeCodePage=UTF-8` + `longPathAware=true`。
+
+## 2. 在 Windows 上能做什么
+
+以下均在真实 Windows 11 x64 上用 `hydrogen.exe`（MinGW-w64 GCC 14.2 交叉构建）验证：
+
+| 能力 | 说明 / 验证 |
+|---|---|
+| `version` / `help` / `doctor` | `doctor` 显示 `host: windows-x86_64`、`default target: x86_64-windows`、PATH/项目/工具检测 |
+| `check` / `fmt` / `doc` / `explain` | 与宿主无关；`--message-format=json`、`explain --json`、`doc --format=markdown/json`、`--out` 正常 |
+| `run` / `build` / `test` | 默认目标 `x86_64-windows`；`run` 传参/引号/退出码/stdin/panic 正常；`test` 多文件/目录/失败退出 1 |
+| 项目模式 / 模板 | `new --template basic/cli/lib`、`init`、`hydrogen.toml`、`run`/`test`/`build`（默认 `target/<name>.exe`） |
+| 运行时功能 | 线程/Channel、`unsafe`/裸指针、GC、IO/文件、Map/Json、TCP/DNS/Winsock2 等由 Windows 运行时提供；本轮还直接运行了 `tests/run/game_codecs.hydro` 与 10 个 `tests/gc/x64_*.hydro` 金标（11/11） |
+| `tour` | `tour --self-test` 10/10 通过；交互课程 `q` 退出正常（含 CRLF 控制台输入；子进程捕获走 Windows 管道） |
+| `mcp` | stdio JSON-RPC：`initialize`/`tools/list`/`tools/call`（check/run/explain）、`resources/list/read`（`HYDROGEN_HOME` 可指向仓库根）、未知方法 `-32601`；子命令超时（30 s）→ 杀子进程、返回 124 并在结果文本说明 |
+| `lsp` | stdio LSP `initialize`/`shutdown`/`exit` 正常 |
+| `--target=x86_64-windows`（跨目标/显式） | `.exe` 输出可运行；默认 `build` 加 `.exe`，`run`/`test` 缓存二进制也带 `.exe` |
+| `--target=x86_64-linux`（交叉） | 只构建不运行；`run`/`test` 明确报错并提示在 Linux 上运行或改用 `--target=x86_64-windows` |
+| 不支持项诊断 | Windows 目标仍拒绝 `Set<T>`/数组模式/原子/同步原语/系统钩子（`H0802`/`x64 backend: ... not supported`）；`check` 仍与目标无关 |
+| FFI | Windows 目标 + `--link msvcrt`/DLL：`strlen`/`atoi`/`sin` 通过；项目内 `myhdr.h` 原型解析/校验通过；缺失的系统头（如 `string.h`）不阻止构建（内置 ABI 表 + H 声明返回类型回退） |
+| Unicode | 带空格/中文的目录与文件名、中文参数、中文输出（UTF-8）正常；见 §2.1 |
+
+### 2.1 编码、路径与 manifest
+
+Windows 默认 ANSI 代码页经常是 GBK（CP936），直接使用窄字符 API 会让 UTF-8 源文件路径/中文参数损坏。
+`hydrogen.exe` 通过内嵌 manifest 声明 **`activeCodePage=UTF-8`**（Windows 10 1903+ 生效；Windows 11 已验证），
+因此：
+
+- 进程 ANSI 代码页（`GetACP()`）为 65001；MinGW CRT 的 `argv`、`std::ifstream`/`std::filesystem` 窄路径 API
+  都按 UTF-8 解释；`host.hpp` 把 UTF-8 转成 UTF-16 再调用 `CreateProcessW`/`GetModuleFileNameW`。
+- `host::initStdio()` 把 stdin/stdout/stderr 设为二进制模式（输出保持 LF，不产生 CRLF；JSON/JSON-RPC/MCP
+  行协议与 Linux 一致），并把控制台输入/输出代码页设为 UTF-8（中文帮助/诊断在控制台正常显示）。
+- **限制**：Windows 10 1903 之前的系统会忽略 `activeCodePage`，此时非 ASCII 路径/参数按系统 ANSI 代码页
+  处理（请使用 ASCII 路径）；长路径支持由 `longPathAware` 提供，仍受系统长路径策略与卷限制约束。
+
+## 3. 构建 hydrogen.exe
+
+源码与 Linux 版完全同一套（`src/*.cpp`，C++20）。Windows 产物由 MinGW-w64 构建；需要 `g++` 与
+`windres`（MinGW-w64 自带）。推荐两种方式：
+
+### 3.1 在 Linux 上交叉编译（已验证）
+
+```bash
+# Debian/Ubuntu 安装交叉工具链（示例包名）：
+#   sudo apt-get install g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+make -f Makefile.win -j4 \
+    CXX=x86_64-w64-mingw32-g++ WINDRES=x86_64-w64-mingw32-windres
+# 产物：build/win/hydrogen.exe
+```
+
+`Makefile.win` 默认 `CXX ?= g++`、`WINDRES ?= windres`、`BUILD_DIR ?= build/win`，使用
+`-std=gnu++20 -O2 -Wall -Wextra -Wno-unused-parameter -fwrapv -Isrc`，链接
+`-static -static-libgcc -static-libstdc++`。用 GCC 14.2 posix 线程版的 MinGW-w64 交叉工具链
+构建零警告（本仓库验证：在 Linux 上解包 Debian `g++-mingw-w64-x86-64-posix` 等包后运行上述命令）。
+
+### 3.2 在 Windows 上本地构建
+
+- **MSYS2 / MinGW-w64 终端**（`make` 可用）：
+
+  ```bash
+  make -f Makefile.win -j4
+  ```
+
+  若使用 MSYS2 的 `g++`/`windres` 名称，直接使用默认值即可（它们已在 PATH 中）；产物
+  `build/win/hydrogen.exe`。
+- **普通 `cmd.exe`**（无 make/sh，需要 PATH 中有 MinGW-w64 的 `g++` 与 `windres`，例如 MSYS2
+  `mingw64\bin`、`ucrt64\bin` 或 w64devkit）：
+
+  ```bat
+  build_windows.bat
+  ```
+
+  脚本逐文件编译 `src\*.cpp`（`-O2 -Wall -Wextra -fwrapv`）、`windres` 编译
+  `resources\hydrogen.rc` 嵌入 manifest，链接为 `build\hydrogen.exe`。
+
+> 构建环境说明：本仓库的 Windows 宿主验证环境（Windows 11 x64，SSH）没有安装 C++ 编译器，因此
+> `hydrogen.exe` 是经 §3.1 交叉构建后在 Windows 上原生运行验证的。`Makefile.win` 与
+> `build_windows.bat` 的 Windows 本地构建路径按同一源码/参数提供；在装有 MinGW-w64 的 Windows
+> 上应可直接使用（若遇工具链细节差异，欢迎回报）。
+
+## 4. 宿主行为细节
+
+### 4.1 目标解析与可执行后缀
+
+| 宿主 | `--target auto/host` | 可本机运行的目标 | 只能构建（本机不可运行） |
+|---|---|---|---|
+| Windows x86-64 | `x86_64-windows` | `x86_64-windows` | `x86_64-linux`、`aarch64-linux` |
+| Linux x86-64 | `x86_64-linux` | `x86_64-linux` | `x86_64-windows`、`aarch64-linux` |
+| Linux aarch64 | `aarch64-linux` | `aarch64-linux`（`x86_64-linux` 可经 `HYDROGEN_QEMU`） | `x86_64-windows` |
+
+- `hydrogen build file.hydro`（Windows 目标、无 `-o`）默认输出 `file.exe`；项目模式默认
+  `target/<name>.exe`；显式 `-o out` 仍按给定路径原样写入（Windows 上请显式写 `.exe`）。
+- `hydrogen run` / `hydrogen test` 的缓存二进制位于 `.hydrogen/run/<name>_<hash>/<name>.exe`
+  与 `.hydrogen/test/<name>_<hash>/<name>.exe`（`args()[0]` 是带 `.exe` 的缓存路径）。
+- 非可运行目标在 `run`/`test` 前直接给出清晰错误（不生成/不执行）。
+
+### 4.2 子进程与退出码
+
+- `run`/`test` 通过 `CreateProcessW` 启动 PE 子进程；标准输入/输出/错误继承调用者句柄，因此管道
+  （如 `hydrogen run ... < in`、Python `subprocess`、MCP 工具调用）工作正常；`argv` 按 Windows
+  CommandLineToArgvW 规则加引号（空参数、空格、引号、反斜杠、Unicode 参数均验证）。
+- 退出码为子进程 `DWORD` 退出码（正常退出 0–255；运行时 panic 101；未捕获的访问冲突等会得到
+  Windows 异常码如 `0xC0000005`，本机返回其整数值）。
+- Windows 没有 `exec` 替换进程：`hydrogen run` 启动子进程并等待，再以其退出码退出；Ctrl-C 会同时
+  送达控制台中的父子进程（交互中断/信号语义未做专门测试，见 §6）。
+- Windows 上 `mcp`/`tour` 的子进程捕获用匿名管道 + `PeekNamedPipe`/`ReadFile` 循环；捕获子进程的 stdin 指向
+  `NUL`（避免吞掉 MCP 协议输入）；超时用 `TerminateProcess` 并返回 124。交互式 `tour` 会剥掉
+  Windows 控制台行输入末尾的 `\r`（`q`/`s`/回车均正常）。
+- `doctor` 的 PATH 检测按 `;` 分隔并尝试 `name`/`name.exe`；`hydrogen` 自身比对使用规范化路径/文件等价。
+
+### 4.3 FFI（C 调用）
+
+- Windows 目标 FFI 仍要求至少一个 `--include`/`[ffi] includes`，但头文件解析是**尽力而为**：
+  - 搜索顺序：源文件目录/项目 `include` 根/cwd → `INCLUDE`/`CPATH`/`C_INCLUDE_PATH` 环境变量 →
+    Windows SDK（`C:/Program Files (x86)/Windows Kits/10/Include/<ver>/{ucrt,um,shared}`，若安装）→
+    常见 MSYS2/MinGW 目录（`C:/msys64/ucrt64/include` 等）→ `hydrogen.exe` 旁的 `include/`。
+  - 找到头文件时按其原型做 ABI 推断与签名校验（同 Linux）；找不到的标准头（如没有 SDK 时的
+    `string.h`/`stdlib.h`/`math.h`）**不会报错**——由内置 C ABI 表（`strlen`/`atoi`/`sin`/`cos`/`sqrt`/
+    `pow`/`fabs`/`floor`/`ceil`/…）与 H 声明的返回类型推导；未知返回类型可用 `--ffi-abi` 覆盖。
+  - 项目内头文件（如 `myhdr.h`）在源文件目录内可被解析并校验；Windows FFI 头解析的测试见
+    `tests/windows/host_tests.py`。
+- `--link`：Windows 目标接受 DLL 名（`msvcrt`、`ucrtbase`、`kernel32` 等）或 `.dll` 路径，运行时用
+  `LoadLibraryW`/`GetProcAddress` 绑定；默认附加 `ucrtbase.dll`。`--link msvcrt` 等行为与 Linux 宿主
+  交叉构建 Windows 目标一致。
+- **Linux 目标 FFI 不能在 Windows 宿主完成链接校验**（没有 Linux 头文件/`libc.so.6` 等）：Windows
+  宿主上的 `--target=x86_64-linux` 适合非 FFI 程序；需要 Linux FFI 时请在 Linux 上构建/运行。
+
+### 4.4 MCP / 资源与 LSP
+
+- `hydrogen mcp` 直接用自身路径（`GetModuleFileNameW`）调用 `hydrogen_check`/`build`/`run`/`test`/
+  `fmt`/`doc`/`doctor`/`explain`。
+- 文档资源定位：`HYDROGEN_HOME`（若设置）或从 `hydrogen.exe` 所在目录向上查找含
+  `docs/SPEC.md` 与 `src/main.cpp` 的仓库根；把 `hydrogen.exe` 放在仓库 `build/win/`（或仓库根）即可
+  读取 `AGENTS.md`、`docs/llm/*`、`docs/SPEC.md` 等；安装到别处时用 `HYDROGEN_HOME` 指定文档根。
+- `lsp` 为标准输入/输出 JSON-RPC；Windows CRLF 输入也可处理（`\r` 剥离），输出为二进制 LF 帧。
+
+### 4.5 项目依赖与外部工具
+
+- `hydrogen.toml` 的路径依赖/导入/FFI 解析与 Linux 相同（纯 C++ 文件操作）。
+- git 依赖通过 `git`（PATH 中需有 `git.exe`）执行：`manifest.cpp` 在 Windows 上把
+  `_popen`/`_pclose` 与 `system` 映射到 CRT/cmd.exe，并按 cmd.exe 规则给 git 参数加双引号；
+  **该 git 依赖路径尚未在真机 Windows 上专项验证**（本轮 Windows 验证集中在内置项目/CLI/运行时/FFI，
+  见 §5）；如遇 git 依赖问题请用本地路径依赖或回报。
+- `doctor` 列出 `gcc`/`git` 的可选状态（gcc 仅作为环境提示；H 编译器自身不调用 gcc 生成代码，
+  FFI 头解析为内置实现）。
+
+## 5. 验证记录（2026-12-26，Windows 11 x64 + `hydrogen.exe`）
+
+- **Windows 宿主测试**（`tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe`，
+  对应 `tests/windows/host_tests.py`，在 Windows 本机运行）：**62 passed, 0 failed**。
+  覆盖：version/help/doctor、run/args/退出码/panic、检查/JSON/explain、fmt、doc、test 模式、stdin、
+  threads/Channel、unsafe/布局、Unicode 路径/参数/输出、basic/cli/lib 模板与 init、project 默认目标与
+  `target/<name>.exe`、tour --self-test/交互退出、默认目标与跨目标构建/拒绝、Windows 目标特性拒绝、
+  FFI（msvcrt + 本地头）、MCP（initialize/tools/list/explain/check/run/resources/未知方法）、
+  LSP（initialize/shutdown/exit）。
+- **扩展夹具**：把 `tests/run/game_codecs.hydro` 与 `tests/gc/` 中 10 个有 `.out` 金标的可运行 GC 用例
+  （9 个 `x64_*`，含 `x64_unaligned_ptr`，以及 `arm64_gc_unaligned`；跳过系统钩子/FFI 用例）复制到
+  Windows，用 `hydrogen.exe build` 构建并运行，输出逐字节匹配金标：**11/11 通过**（含 GC 压力、
+  线程、大块、内部指针/未对齐指针回归）。
+- **MCP 超时**：`hydrogen_run` 运行无限循环 H 程序，30.0 s 超时返回 `exit_code: 124` 且 `isError=true`。
+- **构建**：MinGW-w64 GCC 14.2（Debian `g++-mingw-w64-x86-64-posix` + binutils 2.44）交叉构建
+  `build/win/hydrogen.exe`（8.1 MB，静态链接）零警告；Windows 11 x64 原生运行。
+- **Linux 回归**：`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、tour
+  10/10；其余见 `AGENTS.md` §10 与 [CHANGELOG.md](CHANGELOG.md)。
+
+## 6. 已知限制与未验证项
+
+- **构建脚本**：§3.2 的 Windows 本地构建方式未在装有 MinGW-w64 的 Windows 上实际运行（本环境
+  Windows 无 C++ 编译器）；交叉构建产物已在同一 Windows 上完整验证。
+- **git 依赖**（`[dependencies] git=...`）：已做 cmd.exe 引号/`_popen` 兼容，但未在真机 Windows
+  专项跑过；需要 PATH 中有 `git.exe`。
+- **Ctrl-C/控制台信号**：`hydrogen run` 在 Windows 上不替换进程（子进程继承控制台）；交互中断
+  语义未专门验证。stdout/stderr 重定向与管道（CI/脚本/SSH 场景）已验证。
+- **Windows 目标运行时限制**（与编译器宿主无关，见 [WINDOWS_BACKEND.md](WINDOWS_BACKEND.md)）：
+  仍不支持原子/内存序/同步原语/Mutex/`Set<T>`/数组模式/系统钩子；`read_line` 以 LF 结束符为准
+  （CRLF 输入会留下 `\r`）；FFI 不支持 variadic、C `float`、按值结构体/枚举、回调、数据符号等；
+  不支持 `no_std` 风格钩子。
+- **旧版 Windows**：`activeCodePage=UTF-8` 需 Windows 10 1903+；旧系统上非 ASCII 路径/参数不保证。
+- **Linux 目标 FFI 交叉构建**：Windows 宿主上不支持（缺 Linux 头文件/DSO）；非 FFI 交叉构建可用。
+- **测试/门禁**：Windows 宿主测试是独立脚本（需要真实 Windows + Python 3 + SSH）；未并入
+  `tests/release_check.py` 的默认 Linux 门禁（该类门禁需要 `/tmp/x64tools` 等外部工具）。
+- **性能**：未针对 Windows 宿主做性能调优/基准；`hydrogen.exe` 静态体积约 8.1 MB（Linux 版约 4.4 MB）。
+
+## 7. 相关文件
+
+- `src/host.hpp`：宿主平台层（POSIX/Windows 进程、捕获、自身路径、临时目录、stdio 模式）。
+- `src/main.cpp`：目标解析/默认目标、`run`/`test`、`doctor`、`tour`、stdio 初始化。
+- `src/mcp.hpp`：MCP 服务器（子进程捕获走 `host.hpp`）。
+- `src/manifest.cpp`：Windows `_popen`/引号适配。
+- `src/native_ffi.cpp`：Windows 头文件搜索（SDK/MSYS2/INCLUDE）。
+- `resources/hydrogen.exe.manifest` + `resources/hydrogen.rc`：UTF-8 活动代码页/长路径 manifest。
+- `Makefile.win`、`build_windows.bat`：Windows 构建入口（Linux 交叉构建 / Windows 本地）。
+- `tests/windows/host_tests.py`（Windows 端自包含测试）、`tests/windows/run_windows_host_tests.py`
+  （Linux 端通过 SSH 上传并运行）。

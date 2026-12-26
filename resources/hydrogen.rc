@@ -1,0 +1,2 @@
+// Embed the UTF-8 activeCodePage + longPathAware manifest into hydrogen.exe.
+1 24 "hydrogen.exe.manifest"

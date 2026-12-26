@@ -9,14 +9,11 @@
 #include "common.hpp"
 #include "explain.hpp"
 #include "hjson.hpp"
+#include "host.hpp"
 
 #include <chrono>
 #include <cerrno>
 #include <cstring>
-#include <poll.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 namespace mcp {
 
@@ -58,109 +55,28 @@ inline int64_t jintOr(const Json& j, const std::string& key, int64_t def = 0) {
 }
 
 inline std::string selfExe() {
-    std::error_code ec;
-    auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (!ec && !p.empty()) return p.string();
-    return "hydrogen";
+    std::string p = host::selfExePath();
+    if (!p.empty()) return p;
+    return host::kWindows ? "hydrogen.exe" : "hydrogen";
 }
 
-// Run this compiler binary with args, capturing stdout/stderr and enforcing a timeout.
+// Run this compiler binary with args, capturing stdout/stderr and enforcing a
+// timeout.  The POSIX fork/exec/poll and Windows CreateProcess/pipe paths are
+// implemented in host.hpp.
 inline int runSelfCapture(const std::vector<std::string>& args, std::string& out, std::string& err,
                           int timeoutMs) {
     std::string self = selfExe();
-    int op[2], ep[2];
-    if (pipe(op) != 0) return 127;
-    if (pipe(ep) != 0) {
-        close(op[0]);
-        close(op[1]);
+    host::CaptureResult r = host::captureProcess(self, args, out, err, timeoutMs);
+    if (r.spawnFailed) {
+        err += r.error;
         return 127;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(op[0]);
-        close(op[1]);
-        close(ep[0]);
-        close(ep[1]);
-        return 127;
-    }
-    if (pid == 0) {
-        dup2(op[1], 1);
-        dup2(ep[1], 2);
-        close(op[0]);
-        close(op[1]);
-        close(ep[0]);
-        close(ep[1]);
-        std::vector<char*> argv;
-        argv.push_back(const_cast<char*>(self.c_str()));
-        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
-        execv(self.c_str(), argv.data());
-        _exit(127);
-    }
-    close(op[1]);
-    close(ep[1]);
-    bool oc = false, ec = false, killed = false;
-    auto start = std::chrono::steady_clock::now();
-    while (!(oc && ec)) {
-        struct pollfd fds[2];
-        int nfds = 0;
-        int oi = -1;
-        if (!oc) {
-            oi = nfds;
-            fds[nfds].fd = op[0];
-            fds[nfds].events = POLLIN;
-            fds[nfds].revents = 0;
-            ++nfds;
-        }
-        if (!ec) {
-            fds[nfds].fd = ep[0];
-            fds[nfds].events = POLLIN;
-            fds[nfds].revents = 0;
-            ++nfds;
-        }
-        int pr = poll(fds, nfds, 50);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (pr == 0) {
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - start)
-                          .count();
-            if (!killed && timeoutMs > 0 && ms > timeoutMs) {
-                kill(pid, SIGKILL);
-                killed = true;
-            }
-            continue;
-        }
-        char buf[4096];
-        for (int i = 0; i < nfds; ++i) {
-            if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
-                int toOut = (i == oi);
-                int fd = fds[i].fd;
-                ssize_t n = read(fd, buf, sizeof buf);
-                if (n > 0) {
-                    (toOut ? out : err).append(buf, (size_t)n);
-                } else if (n == 0) {
-                    close(fd);
-                    if (toOut) oc = true;
-                    else ec = true;
-                }
-            }
-        }
-    }
-    if (!oc) close(op[0]);
-    if (!ec) close(ep[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (killed) {
+    if (r.timedOut) {
         err += "\n[hydrogen mcp: command timed out after " + std::to_string(timeoutMs) +
                " ms and was killed]";
         return 124;
     }
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-    return 1;
+    return r.exitCode;
 }
 
 inline std::vector<std::string> strArrayArg(const Json& args, const std::string& key) {

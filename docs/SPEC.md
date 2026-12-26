@@ -328,7 +328,7 @@ extern "C" fn my_strlen(s: String) -> Int;       // H 名 my_strlen -> C 符号 
 - 声明没有函数体，以 `;` 或换行结束；带函数体报 `extern functions cannot have a body`（Sema 诊断；fmt/LSP 仍可解析）。
 - 参数类型支持 `Int`、`Float`、`Bool`、`String`；返回类型另可为 `Unit`；不支持泛型、结构体、枚举、指针或函数类型。
 - `String` 参数转换为 C 字符串指针（`c_str()`）；返回 `String` 时复制返回的 `const char*`（`NULL` 转为空串）。
-- 调用点需要可见的 C 头文件：通过 `--include <header>`、`hydrogen.toml` 的 `[ffi] includes` 提供；链接库通过 `--link <lib>` 或 `[ffi] libs` 提供。头文件用轻量 C 原型扫描器解析（支持嵌套引号 include、`extern "C"`、属性噪声、多行声明；跳过宏生成/模板/结构体按值等复杂构造）；`--include` 非空校验仍保留。
+- 调用点需要可见的 C 头文件：通过 `--include <header>`、`hydrogen.toml` 的 `[ffi] includes` 提供；链接库通过 `--link <lib>` 或 `[ffi] libs` 提供。Windows 宿主上额外搜索 `INCLUDE`/`CPATH`/`C_INCLUDE_PATH`、Windows SDK 与常见 MSYS2/MinGW 目录及 `hydrogen.exe` 旁 `include/`；找不到标准头时容错（内置 ABI 表与 H 返回类型回退，`--ffi-abi` 仍可覆盖），详见 [WINDOWS_HOST.md](WINDOWS_HOST.md) §4.3。头文件用轻量 C 原型扫描器解析（支持嵌套引号 include、`extern "C"`、属性噪声、多行声明；跳过宏生成/模板/结构体按值等复杂构造）；`--include` 非空校验仍保留。
 - 唯一后端（原生）对每个含 `extern` 的程序生成动态链接 ELF（ld.so/PLT/GOT），无 `extern` 时保持静态自包含 ELF。`--link` 支持 `libc`/`libm` 默认及 `m/stdc++/gcc_s/pthread/dl/rt` 映射、用户 `.so` 名/路径/`-l<name>`；定位到的用户库解析 ELF64 `.dynsym` 校验被调用符号（缺失报编译错误，映射符号见 `#[link_name]`）、读取 SONAME 写入 `DT_NEEDED`、路径库写入 `DT_RUNPATH`。
 - ABI 优先级：CLI `--ffi-abi name=kind` > `hydrogen.toml` 的 `[ffi.abi]` > 头文件可映射原型 > 内置表（`strlen` u64、`atoi/abs` s32、`sin/cos` f64 等）> 默认（`Int` raw 64、`Float` f64、`Bool` bool、`String` cstr、`Unit` void）。可映射类型：int/long/size_t/uint32_t/uint64_t/pid_t 等整数、double、bool、`char*`/`const char*`、`void`、void*/其他指针（按 H 的 `Int` 句柄）；C `float`、long double、`__int128` 及未知按值 typedef 报错/跳过并回退。原型不兼容（参数个数、Int↔非 char* 整数/指针、Float↔double、Bool↔bool、String↔char*、Unit↔void、变参前缀）报带位置的编译错误（含规范化 C 签名与头文件位置）。
 - C/C++ 互操作：C 函数直接调用；C++ 共享库用 `extern "C"` 包装导出（参数/返回用 `int64_t`/`double`/`bool`/`const char*`，对象用 `int64_t` 句柄；异常必须在包装内 catch 并转为错误码），也可直接用修饰名字面名调用；`--link stdc++ --link <libfoo.so>`。异常不得穿越 H 帧；H 不使用 `__libc_start_main`，不运行 atexit/C++ 静态析构/stdio flush；FFI 调用目前仅保证主线程安全；>8 参数、结构体/枚举按值、回调/函数指针、数据符号不跨 FFI。
@@ -1093,7 +1093,7 @@ fn main() {
 - `assert(cond)` / `assert(cond, msg)` 失败触发 panic。
 - `panic`/`exit` 返回 `Never`。
 - `read_file`/`write_file` 返回 `Result`。
-- `args()` 返回 `[程序路径, ...参数]`；当前原生实现中第 0 项是编译缓存里的临时二进制路径（不是原始源文件名），不要依赖它做展示。
+- `args()` 返回 `[程序路径, ...参数]`；当前原生实现中第 0 项是编译缓存里的临时二进制路径（不是原始源文件名），不要依赖它做展示。Windows 宿主上该路径及 `build` 默认输出带 `.exe` 后缀。
 - `env(name)` 返回 `Option<String>`。
 - `read_line()` 读到 EOF 返回 `None`。
 - `clock()` 返回进程启动后的秒数。
@@ -1528,7 +1528,7 @@ unsafe {
 
 ---
 
-## 15. 诊断、文档与学习工具（1.5 阶段一）
+## 15. 诊断、文档与学习工具（1.5 阶段一）与 Windows 宿主（阶段二）
 
 ### 15.1 诊断码与输出格式
 
@@ -1607,3 +1607,10 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 ### 15.7 发布门禁
 
 - 发布门禁新增步骤（`tests/release_check.py`）：`tooling-cli`、`learn-examples`、`agent-eval-reference`、`runtime-safety`、`gc-arm64`、`gc-x64`。
+
+### 15.8 Windows 原生编译器宿主 `hydrogen.exe`（1.5 阶段二）
+
+- 编译器本身可构建为 Windows 原生 PE64 可执行文件（MinGW-w64 交叉构建或 Windows 本机 MinGW 构建）；宿主平台抽象集中在 `src/host.hpp`：POSIX 保留 `fork/exec/waitpid`、`/proc/self/exe`、`/tmp`，Windows 使用 `CreateProcessW`、`GetModuleFileNameW`、`GetTempPathW`/`std::filesystem::temp_directory_path`、`GetCurrentProcessId`；`run`/`test` 在 Windows 上直接执行 PE 并返回其退出码，`--target auto/host` 在 Windows 宿主解析为 `x86_64-windows`（Linux x86-64 宿主仍为 `x86_64-linux`，ARM64 Linux 宿主仍为 `aarch64-linux`）。
+- Windows 宿主可交叉 `build --target=x86_64-linux`/`aarch64-linux` 生成 ELF，但本机不能运行这些 ELF：`run`/`test` 给出明确错误。Linux 宿主上 `x86_64-windows` 仍只能 `build`（跨平台验证用 `tests/windows/run_windows_tests.py` 或新宿主的 `run_windows_host_tests.py`）。
+- 子进程捕获（`tour`、MCP 工具）在 Windows 使用匿名管道 + `PeekNamedPipe`/`ReadFile` + 超时 `TerminateProcess`（返回 124）；`mcp`/`lsp` 的 stdio 协议与 Linux 一致。`resources/hydrogen.exe.manifest` 声明 `activeCodePage=UTF-8` + `longPathAware=true`，配合二进制 stdio/控制台 CP 65001 支持中文路径/参数/输出（Windows 10 1903+）。
+- 构建：`Makefile.win`（Linux 交叉或 MSYS2 make）与 `build_windows.bat`（Windows cmd，MinGW-w64 `g++`/`windres`）；产物 `build/win/hydrogen.exe`（静态运行时）。测试：`tests/windows/host_tests.py`（在 Windows 上运行的自包含测试）与 `tests/windows/run_windows_host_tests.py`（Linux 端 SSH 上传并运行）；2026-12-26 真机 **62/62**，另有 `game_codecs` + 10 个 GC 夹具 **11/11**。范围、局限（Windows 本机构建脚本未在真机编译验证、git 依赖未专项验证、旧版 Windows 代码页、Linux 目标 FFI 交叉构建等）见 [WINDOWS_HOST.md](WINDOWS_HOST.md)。

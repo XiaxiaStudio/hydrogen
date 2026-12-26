@@ -1,6 +1,10 @@
 #include "docgen.hpp"
 #include "explain.hpp"
 #include "fmt.hpp"
+#include "host.hpp"
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 #include "lexer.hpp"
 #include "lsp.hpp"
 #include "manifest.hpp"
@@ -20,10 +24,6 @@
 #include <set>
 #include <sstream>
 #include <string>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -45,8 +45,9 @@ struct BuildOptions {
 };
 
 // Native code-generation target selected with --target. Auto/host resolves to
-// the host architecture (x86-64 hosts default to x86_64-linux, ARM64 hosts to
-// aarch64-linux) so existing ARM64 behaviour is unchanged.
+// the host: Windows x86-64 hosts default to x86_64-windows (the native PE
+// target of hydrogen.exe); Linux x86-64 hosts default to x86_64-linux and
+// ARM64 Linux hosts to aarch64-linux. Existing ARM64 behaviour is unchanged.
 enum TargetValue {
     kTargetAuto = 0,
     kTargetAarch64 = 1,
@@ -66,7 +67,17 @@ TargetValue resolveTarget(int t) {
     if (t == kTargetAarch64) return kTargetAarch64;
     if (t == kTargetX86_64) return kTargetX86_64;
     if (t == kTargetX86_64Windows) return kTargetX86_64Windows;
+    if (host::kWindows) return kTargetX86_64Windows;
     return hostIsX86_64() ? kTargetX86_64 : kTargetAarch64;
+}
+
+const char* targetName(TargetValue t) {
+    switch (t) {
+        case kTargetAarch64: return "aarch64-linux";
+        case kTargetX86_64: return "x86_64-linux";
+        case kTargetX86_64Windows: return "x86_64-windows";
+        default: return "auto";
+    }
 }
 
 int parseTargetValue(const std::string& v) {
@@ -311,12 +322,27 @@ void writeBinaryFile(const fs::path& path, const std::vector<uint8_t>& bytes) {
     out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (!out) throw std::runtime_error("failed to write file: " + path.string());
     out.close();
+#if !defined(_WIN32)
     ::chmod(path.c_str(), 0755);
+#endif
 }
 
 // Returns a human-readable reason when the resolved target cannot be run on
 // this host with the current environment, or an empty string when it can.
-std::string runTargetProblem(TargetValue target) {
+std::string runTargetProblem(TargetValue target, bool testMode = false) {
+    if (host::kWindows) {
+        if (target == kTargetX86_64Windows) return "";
+        std::string what = target == kTargetX86_64 ? "an x86_64-linux ELF executable"
+                                                   : "an aarch64-linux ELF executable";
+        return std::string("cannot run ") + what + " on this Windows host" +
+               (testMode ? ": build the test runner with 'hydrogen build --test-mode --target="
+                           + std::string(targetName(target)) +
+                           " -o tests.exe' and run it on Linux; use --target=x86_64-windows (the default) "
+                           "to build and run PE tests here"
+                         : ": cross-build it with 'hydrogen build --target=" +
+                               std::string(targetName(target)) +
+                               " -o prog' and run it on Linux (or use --target=x86_64-windows)");
+    }
     if (target == kTargetX86_64Windows) {
         return "cannot run an x86_64-windows PE executable on this host: build it with "
                "'hydrogen build --target=x86_64-windows -o prog.exe' and run it on Windows "
@@ -345,63 +371,27 @@ int runProcess(const fs::path& binary, const std::vector<std::string>& args, boo
         std::cerr << "hydrogen: " << problem << "\n";
         return 1;
     }
-    // On a cross host the binary is launched through the qemu user-mode
-    // emulator named by HYDROGEN_QEMU (x86_64-linux target on an ARM64 host).
+    // On an ARM64 Linux host an x86_64-linux binary is launched through the
+    // qemu user-mode emulator named by HYDROGEN_QEMU.  Windows hosts run the
+    // PE binary directly (CreateProcessW inside host::processRun).
     std::string launcher;
     bool useQemu = false;
-    if (target == kTargetX86_64 && !hostIsX86_64()) {
+    if (!host::kWindows && target == kTargetX86_64 && !hostIsX86_64()) {
         const char* q = std::getenv("HYDROGEN_QEMU");
         launcher = q ? q : "";
         useQemu = true;
     }
-    if (execReplace) {
-        std::string launcherStorage = useQemu ? launcher : binary.string();
-        std::string binaryStorage = binary.string();
-        std::vector<char*> argv;
-        argv.push_back(const_cast<char*>(launcherStorage.c_str()));
-        if (useQemu) argv.push_back(const_cast<char*>(binaryStorage.c_str()));
-        for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
-        std::cout.flush();
-        std::cerr.flush();
-        if (useQemu) {
-            execvp(launcher.c_str(), argv.data());
-            std::cerr << "hydrogen: cannot execute HYDROGEN_QEMU=" << launcher << ": "
-                      << std::strerror(errno) << "\n";
-        } else {
-            execv(binary.c_str(), argv.data());
-            std::cerr << "hydrogen: cannot execute " << binary << ": " << std::strerror(errno)
-                      << "\n";
-        }
-        return 127;
+    std::vector<std::string> launchArgs;
+    fs::path exePath = binary;
+    if (useQemu) {
+        exePath = launcher;
+        launchArgs.push_back(binary.string());
     }
-    std::cout.flush();
-    std::cerr.flush();
-    pid_t pid = fork();
-    if (pid < 0) {
-        std::cerr << "hydrogen: fork failed\n";
-        return 1;
-    }
-    if (pid == 0) {
-        std::string launcherStorage = useQemu ? launcher : binary.string();
-        std::string binaryStorage = binary.string();
-        std::vector<char*> argv;
-        argv.push_back(const_cast<char*>(launcherStorage.c_str()));
-        if (useQemu) argv.push_back(const_cast<char*>(binaryStorage.c_str()));
-        for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
-        if (useQemu) {
-            execvp(launcher.c_str(), argv.data());
-        } else {
-            execv(binary.c_str(), argv.data());
-        }
-        _exit(127);
-    }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-    return 1;
+    launchArgs.insert(launchArgs.end(), args.begin(), args.end());
+    std::string error;
+    int rc = host::processRun(exePath, launchArgs, execReplace, error);
+    if (!error.empty()) std::cerr << "hydrogen: " << error << "\n";
+    return rc;
 }
 
 struct BuildResult {
@@ -425,7 +415,10 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
     if (cacheKind == "build" && !opts.output.empty()) {
         bin = fs::path(opts.output);
     } else {
-        bin = br.buildDir / stem;
+        // Windows targets are PE32+ images: cached run/test binaries need the
+        // .exe suffix so CreateProcessW (and users) can launch them directly.
+        std::string suffixExt = target == kTargetX86_64Windows ? ".exe" : "";
+        bin = br.buildDir / (stem + suffixExt);
     }
     br.binary = bin;
     if (bin.has_parent_path()) {
@@ -483,13 +476,16 @@ void printUsage(std::ostream& os) {
        << ".debug_info, .debug_line) for static aarch64-linux builds; --release remains a\n"
        << "no-op and x86-64 targets do not emit debug info yet.\n\n"
        << "Targets: --target selects the native backend. auto/host (default) picks\n"
-       << "x86_64-linux on x86-64 build hosts and aarch64-linux otherwise; the explicit\n"
-       << "values accept aarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\n"
+       << "x86_64-windows on Windows hosts, x86_64-linux on x86-64 Linux hosts and\n"
+       << "aarch64-linux on ARM64 Linux hosts; the explicit values accept\n"
+       << "aarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\n"
        << "x86_64-windows/x86-64-windows/x64-windows/win64.\n"
        << "x86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\n"
        << "C/C++ libraries when the program declares extern \"C\" functions; when running\n"
        << "an x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\n"
-       << "qemu-x86_64-static binary (otherwise run reports an error). check/fmt are\n"
+       << "qemu-x86_64-static binary (otherwise run reports an error). On Windows hosts\n"
+       << "x86_64-windows (PE32+) is the native target and run/test execute it directly;\n"
+       << "ELF targets can be built (cross-compiled) there but not run. check/fmt are\n"
        << "target-independent and always use the syntax/sema front end.\n\n"
        << "x86_64-windows output is a PE32+ console executable; print/println/eprintln,\n"
        << "panic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\n"
@@ -499,7 +495,8 @@ void printUsage(std::ostream& os) {
        << "layout (addr_of/repr/size_of) are supported. Still rejected on this target:\n"
        << "array patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\n"
        << "and no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\n"
-       << "`run` cannot run a PE on this host (build it and run it on Windows, e.g. with\n"
+       << "On Windows hosts `hydrogen run`/`test` execute the PE natively; on Linux/macOS\n"
+       << "hosts `run` cannot run a PE (build it and run it on Windows, e.g. with\n"
        << "tests/tools/remote_run.py).\n\n"
        << "FFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n"
        << "--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\n"
@@ -760,7 +757,14 @@ int cmdTest(const std::vector<std::string>& args) {
         paths.push_back(a);
     }
     TargetValue target = resolveTarget(opts.target);
-    if (target == kTargetX86_64Windows) {
+    if (host::kWindows) {
+        if (target != kTargetX86_64Windows) {
+            std::string msg = runTargetProblem(target, true);
+            std::cerr << "hydrogen: " << (msg.empty() ? "cannot run this target on Windows" : msg)
+                      << "\n";
+            return 1;
+        }
+    } else if (target == kTargetX86_64Windows) {
         std::cerr << "hydrogen: cannot run an x86_64-windows PE executable on this host: build "
                      "the test runner with 'hydrogen build --test-mode --target=x86_64-windows "
                      "-o tests.exe' and run it on Windows (for example via "
@@ -1174,45 +1178,18 @@ const std::vector<TourLesson>& tourLessons() {
     return lessons;
 }
 
-std::string shellQuote(const std::string& s) {
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out.push_back(c);
-    }
-    out += "'";
-    return out;
-}
-
-int runCapture(const std::string& self, const std::vector<std::string>& args, const fs::path& dir,
+int runCapture(const std::string& self, const std::vector<std::string>& args,
                std::string& outText, std::string& errText) {
-    fs::path outPath = dir / ".tour-out.txt";
-    fs::path errPath = dir / ".tour-err.txt";
-    std::string cmd = shellQuote(self);
-    for (const auto& a : args) cmd += " " + shellQuote(a);
-    cmd += " > " + shellQuote(outPath.string()) + " 2> " + shellQuote(errPath.string());
-    int rc = std::system(cmd.c_str());
-    auto slurp = [](const fs::path& p) {
-        std::ifstream in(p, std::ios::binary);
-        std::ostringstream ss;
-        ss << in.rdbuf();
-        return ss.str();
-    };
-    outText = slurp(outPath);
-    errText = slurp(errPath);
-    std::error_code ec;
-    fs::remove(outPath, ec);
-    fs::remove(errPath, ec);
-    if (rc == -1) return 127;
-    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
-    return 1;
+    host::CaptureResult r = host::captureProcess(self, args, outText, errText, 0);
+    if (r.spawnFailed) {
+        errText += r.error + "\n";
+        return 127;
+    }
+    return r.exitCode;
 }
 
 std::string currentExePath() {
-    std::error_code ec;
-    fs::path p = fs::read_symlink("/proc/self/exe", ec);
-    if (!ec && !p.empty()) return p.string();
-    return "";
+    return host::selfExePath();
 }
 
 int cmdTour(const std::vector<std::string>& args) {
@@ -1268,9 +1245,9 @@ int cmdTour(const std::vector<std::string>& args) {
     }
     if (selfTest) {
         std::error_code ec;
-        fs::path tmp = fs::temp_directory_path(ec);
-        if (ec) tmp = "/tmp";
-        fs::path tdir = tmp / ("hydrogen-tour-selftest-" + std::to_string((long long)getpid()));
+        fs::path tmp = host::tempDirectory();
+        fs::path tdir = tmp / ("hydrogen-tour-selftest-" +
+                               std::to_string((long long)host::processId()));
         fs::create_directories(tdir, ec);
         int failed = 0;
         for (size_t i = 0; i < lessons.size(); ++i) {
@@ -1280,13 +1257,13 @@ int cmdTour(const std::vector<std::string>& args) {
             std::string out, err;
             int rc;
             if (L.testMode) {
-                rc = runCapture(self, {"test", f.string()}, tdir, out, err);
+                rc = runCapture(self, {"test", f.string()}, out, err);
                 bool ok = rc == 0 && out.find("all test files passed") != std::string::npos;
                 std::cout << (ok ? "PASS" : "FAIL") << "  lesson " << (i + 1) << " " << L.id
                           << (ok ? "" : "  rc=" + std::to_string(rc) + "\n" + out + err) << "\n";
                 if (!ok) ++failed;
             } else {
-                rc = runCapture(self, {"run", f.string()}, tdir, out, err);
+                rc = runCapture(self, {"run", f.string()}, out, err);
                 std::string got = out;
                 while (!got.empty() && (got.back() == '\n' || got.back() == '\r')) got.pop_back();
                 std::string want = L.expected;
@@ -1334,6 +1311,9 @@ int cmdTour(const std::vector<std::string>& args) {
                 return 0;
             }
             std::string cmd = line;
+            // Windows consoles deliver CRLF even with stdin in binary mode;
+            // strip the CR so q/s/Enter work interactively on Windows too.
+            if (!cmd.empty() && cmd.back() == '\r') cmd.pop_back();
             if (cmd == "q" || cmd == "quit") {
                 std::cout << "bye - progress is saved in " << fs::absolute(dir).string() << "\n";
                 return 0;
@@ -1345,7 +1325,7 @@ int cmdTour(const std::vector<std::string>& args) {
             }
             std::string out, err;
             if (L.testMode) {
-                int rc = runCapture(self, {"test", file.string()}, dir, out, err);
+                int rc = runCapture(self, {"test", file.string()}, out, err);
                 bool ok = rc == 0 && out.find("all test files passed") != std::string::npos;
                 if (ok) {
                     std::cout << "PASS! " << L.title << "\n\n";
@@ -1356,7 +1336,7 @@ int cmdTour(const std::vector<std::string>& args) {
                     if (!err.empty()) std::cout << err;
                 }
             } else {
-                int rc = runCapture(self, {"run", file.string()}, dir, out, err);
+                int rc = runCapture(self, {"run", file.string()}, out, err);
                 std::string got = out;
                 while (!got.empty() && (got.back() == '\n' || got.back() == '\r')) got.pop_back();
                 if (rc == 0 && got == L.expected) {
@@ -1562,9 +1542,16 @@ int cmdDoctor(const std::vector<std::string>& args) {
     const char* hostOs = "unknown";
 #endif
     std::cout << "  host: " << hostOs << "-" << hostArch << "\n";
-    std::cout << "  default target: " << (std::string(hostArch) == "x86_64" ? "x86_64-linux" : "aarch64-linux")
+    const char* defaultTarget = "aarch64-linux";
+    if (host::kWindows)
+        defaultTarget = "x86_64-windows";
+    else if (std::string(hostArch) == "x86_64")
+        defaultTarget = "x86_64-linux";
+    std::cout << "  default target: " << defaultTarget << "\n";
+    std::cout << "  supported targets: aarch64-linux, x86_64-linux, x86_64-windows"
+              << (host::kWindows ? " (this host can run x86_64-windows; ELF targets build only)"
+                                 : "")
               << "\n";
-    std::cout << "  supported targets: aarch64-linux, x86_64-linux, x86_64-windows\n";
 
     // Project detection
     auto mp = findManifestUpward(fs::current_path());
@@ -1576,29 +1563,37 @@ int cmdDoctor(const std::vector<std::string>& args) {
 
     // PATH check for hydrogen
     bool inPath = false;
-    std::string selfPath;
+    std::string selfPath = currentExePath();
+    if (selfPath.empty()) selfPath = "(unknown)";
     {
-        std::error_code ec;
-        selfPath = fs::weakly_canonical("/proc/self/exe", ec).string();
-        if (ec) selfPath = "(unknown)";
         const char* p = std::getenv("PATH");
         if (p) {
-            std::string pathEnv = p;
-            size_t start = 0;
-            while (start <= pathEnv.size()) {
-                size_t colon = pathEnv.find(':', start);
-                std::string dir = pathEnv.substr(start, colon == std::string::npos ? std::string::npos : colon - start);
-                if (!dir.empty()) {
-                    fs::path cand = fs::path(dir) / "hydrogen";
+            std::string selfCanon;
+            {
+                std::error_code ec;
+                selfCanon = fs::weakly_canonical(fs::path(selfPath), ec).string();
+                if (ec) selfCanon = selfPath;
+            }
+            for (const std::string& dir : host::splitPathList(p)) {
+                std::vector<fs::path> candidates;
+                if (host::kWindows) {
+                    candidates.push_back(fs::path(dir) / "hydrogen.exe");
+                    candidates.push_back(fs::path(dir) / "hydrogen");
+                } else {
+                    candidates.push_back(fs::path(dir) / "hydrogen");
+                }
+                for (const auto& cand : candidates) {
                     std::error_code ec2;
-                    if (fs::exists(cand, ec2)) {
-                        std::error_code ec3;
-                        auto a1 = fs::weakly_canonical(cand, ec3).string();
-                        if (!ec3 && a1 == selfPath) { inPath = true; break; }
+                    if (!fs::exists(cand, ec2)) continue;
+                    std::error_code ec3;
+                    auto c = fs::weakly_canonical(cand, ec3);
+                    std::error_code ec4;
+                    if (!ec3 && (c.string() == selfCanon || fs::equivalent(cand, fs::path(selfPath), ec4))) {
+                        inPath = true;
+                        break;
                     }
                 }
-                if (colon == std::string::npos) break;
-                start = colon + 1;
+                if (inPath) break;
             }
         }
     }
@@ -1609,17 +1604,14 @@ int cmdDoctor(const std::vector<std::string>& args) {
     auto toolExists = [](const std::string& name) -> bool {
         const char* p = std::getenv("PATH");
         if (!p) return false;
-        std::string pathEnv = p;
-        size_t start = 0;
-        while (start <= pathEnv.size()) {
-            size_t colon = pathEnv.find(':', start);
-            std::string dir = pathEnv.substr(start, colon == std::string::npos ? std::string::npos : colon - start);
-            if (!dir.empty()) {
+        for (const std::string& dir : host::splitPathList(p)) {
+            if (dir.empty()) continue;
+            std::vector<std::string> names{name};
+            if (host::kWindows) names.push_back(name + ".exe");
+            for (const auto& n : names) {
                 std::error_code ec;
-                if (fs::exists(fs::path(dir) / name, ec)) return true;
+                if (fs::exists(fs::path(dir) / n, ec)) return true;
             }
-            if (colon == std::string::npos) break;
-            start = colon + 1;
         }
         return false;
     };
@@ -1627,7 +1619,10 @@ int cmdDoctor(const std::vector<std::string>& args) {
               << "\n";
     std::cout << "  git: " << (toolExists("git") ? "found" : "not found (optional; git dependencies)") << "\n";
     const char* qemu = std::getenv("HYDROGEN_QEMU");
-    std::cout << "  HYDROGEN_QEMU: " << (qemu && *qemu ? qemu : "(not set; only needed to run x86_64-linux binaries on ARM64 hosts)")
+    std::cout << "  HYDROGEN_QEMU: "
+              << (qemu && *qemu ? qemu
+                                : (host::kWindows ? "(not used on Windows hosts)"
+                                                  : "(not set; only needed to run x86_64-linux binaries on ARM64 hosts)"))
               << "\n";
     std::cout << "\nNext steps:\n"
               << "  hydrogen tour            interactive lessons\n"
@@ -1641,6 +1636,7 @@ int cmdDoctor(const std::vector<std::string>& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    host::initStdio();
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
     if (args.empty()) {

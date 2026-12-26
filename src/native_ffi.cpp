@@ -1,4 +1,5 @@
 #include "native_ffi.hpp"
+#include "host.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1232,6 +1233,48 @@ std::optional<std::string> resolveFfiHeaderPath(const std::string& include,
         if (!ec) candidates.push_back(cwd / raw);
         candidates.push_back(fs::path("/usr/local/include") / raw);
         candidates.push_back(fs::path("/usr/include") / raw);
+#if defined(_WIN32)
+        // Windows host: INCLUDE/CPATH (e.g. a Visual Studio or MinGW shell),
+        // the Windows SDK UCRT/UM/shared headers, common MinGW/MSYS2 installs
+        // and headers shipped next to hydrogen.exe.  Standard headers are
+        // best-effort: when none are found the built-in ABI table and the H
+        // declaration still drive code generation (see parseFfiHeaders).
+        for (const char* var : {"INCLUDE", "CPATH", "C_INCLUDE_PATH"}) {
+            const char* env = std::getenv(var);
+            if (!env || !*env) continue;
+            for (const std::string& dir : host::splitPathList(env)) {
+                if (!dir.empty()) candidates.push_back(fs::path(dir) / raw);
+            }
+        }
+        auto addSdkRoot = [&](const fs::path& base) {
+            std::error_code ec;
+            if (!fs::is_directory(base, ec)) return;
+            for (fs::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
+                if (!it->is_directory(ec)) continue;
+                const fs::path& p = it->path();
+                candidates.push_back(p / "ucrt" / raw);
+                candidates.push_back(p / "um" / raw);
+                candidates.push_back(p / "shared" / raw);
+                candidates.push_back(p / raw);
+            }
+        };
+        addSdkRoot(fs::path("C:/Program Files (x86)/Windows Kits/10/Include"));
+        addSdkRoot(fs::path("C:/Program Files/Windows Kits/10/Include"));
+        for (const char* d : {"C:/msys64/ucrt64/include", "C:/msys64/mingw64/include",
+                              "C:/msys64/clang64/include", "C:/mingw64/include",
+                              "C:/mingw32/include", "C:/TDM-GCC-64/include"}) {
+            candidates.push_back(fs::path(d) / raw);
+        }
+        {
+            std::string self = host::selfExePath();
+            if (!self.empty()) {
+                fs::path dir = fs::path(self).parent_path();
+                candidates.push_back(dir / "include" / raw);
+                candidates.push_back(dir / ".." / "include" / raw);
+                candidates.push_back(dir / ".." / "x86_64-w64-mingw32" / "include" / raw);
+            }
+        }
+#endif
     }
     for (const fs::path& cand : candidates) {
         if (fileIsRegular(cand)) {

@@ -8,6 +8,14 @@
 #include <set>
 #include <sstream>
 
+#if defined(_WIN32)
+// MinGW/MSVC CRT spell the pipe helpers with a leading underscore; system()
+// runs through cmd.exe.  Commands below are git invocations quoted for the
+// host shell by shellQuote().
+#define popen _popen
+#define pclose _pclose
+#endif
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -291,6 +299,18 @@ bool versionAtLeast(const std::vector<int>& have, const std::vector<int>& want) 
 }  // namespace
 
 std::string shellQuote(const std::string& s) {
+#if defined(_WIN32)
+    // cmd.exe: wrap in double quotes and escape embedded quotes for the
+    // MSVCRT argv parser.  Paths/URLs/refs used by manifest git commands do
+    // not contain cmd metacharacters outside the quotes.
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else out.push_back(c);
+    }
+    out += "\"";
+    return out;
+#else
     std::string out = "'";
     for (char c : s) {
         if (c == '\'') out += "'\\''";
@@ -298,6 +318,7 @@ std::string shellQuote(const std::string& s) {
     }
     out += "'";
     return out;
+#endif
 }
 
 bool semverSatisfies(const std::string& have, const std::string& wantIn) {

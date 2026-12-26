@@ -139,8 +139,8 @@ hydrogen new <name> --template basic|cli|lib  hydrogen init  hydrogen lsp
 ```
 
 - 诊断：`path:line:col: error: [Hxxxx] msg` + 源码行 + `^` + `= help:`；`--message-format=json` 每条诊断一行 JSON 到 stderr（字段见 `docs/DIAGNOSTICS.md`）。
-- `hydrogen help` 总览；`run/build/check/test/new --help` 报 unknown option(exit 2),`fmt/doc/explain/tour/doctor --help` 可用；失败退出码 1、CLI 用法 2、panic 101。
+- `hydrogen help` 总览；`run/build/check/test/new --help` 报 unknown option(exit 2),`fmt/doc/explain/tour/doctor --help` 可用；失败退出码 1、用法 2、panic 101。
 - 原生后端唯一；`--emit-cpp`/`--backend=cpp|auto` 已移除；`--release` 无操作；`-g` 仅 aarch64-linux。
-- `--target` 默认宿主；`x86_64-linux` 交叉 build 后 `run/test` 需 `HYDROGEN_QEMU=qemu-x86_64-static`；`x86_64-windows` 只能 build，拒绝 `Set`/数组模式/原子/同步/系统钩子（H0802），支持 unsafe/裸指针/线程/Channel/TCP/FFI；`check` 与目标无关。
+- `--target` 默认宿主(Linux:aarch64/x86_64-linux；Win:x86_64-windows 可 run/test)；异平台产物只可 build；ARM64:x86_64-linux run/test 需 `HYDROGEN_QEMU=qemu-x86_64-static`；Win 拒绝 `Set`/数组模式/原子/同步/系统钩子（H0802），支持 unsafe/裸指针/线程/Channel/TCP/FFI；`check` 与目标无关。
 - 无引用/异常/宏/`async`/`impl Trait`/自定义 Iterator/运算符重载/`HashSet`；`Map` 键限 `Int/Float/Bool/String`。
 - **GC**：保守标记-清除+空闲链表(ARM64/x64/Windows)。单线程不可达堆块回收复用；**不回收**线程栈(1 MiB mmap)/区域映射/`raw_alloc` 块；worker 存活/`raw_alloc`/自定义分配器时禁用；范例 `examples/gui_demo.hydro`；`raw_free` 非通用管理。

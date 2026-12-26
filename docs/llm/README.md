@@ -25,7 +25,7 @@
 - **`docs/learn/`**：面向初学者/转语言者的六章教程 + `examples/learn/` 13 个金标示例；知识包与它互补（教程讲“为什么/循序渐进”，知识包讲“最短正确写法/坑”）。教程 README 末尾也记录了若干实测文档偏差。
 - **`docs/DIAGNOSTICS.md`**：诊断码表、人类/JSON 格式、`explain`/`doc`/`doctor`/`tour` 的规范说明。本知识包的 `errors.md` 记录的是**实测消息与当前归类**；二者冲突时以编译器实际输出为准，并应回写 DIAGNOSTICS。
 - **`docs/AGENT_EVAL.md` + `tests/agent_eval/`**：25 个离线、确定性任务与运行器，用于衡量“只给 Agent 这些文档能否完成任务”。本知识包是其默认文档输入（`AGENTS.md` + `docs/llm/cheatsheet.md`，可选加 `errors.md`）；修改知识包后应按该文档要求重跑并开启新 run id，**不得编造成绩**。
-- **`README.md` / `docs/SPEC.md` / `docs/STDLIB.md` / `docs/GAME_DEV.md`**：权威来源（规范、标准库、图形/游戏）。README 的语言速览有多处已知过时点（见 `AGENTS.md` §5 第 15 条与 `errors.md` §4），修复由 lead/维护者决定；知识包按实测写正确。
+- **`README.md` / `docs/SPEC.md` / `docs/STDLIB.md` / `docs/GAME_DEV.md` / `docs/WINDOWS_HOST.md`**：权威来源（规范、标准库、图形/游戏、Windows 原生编译器宿主）。README 的语言速览有多处已知过时点（见 `AGENTS.md` §5 第 15 条与 `errors.md` §4），修复由 lead/维护者决定；知识包按实测写正确。
 - **`llms.txt`**：只做索引，不重复内容；链接必须指向当前仓库真实存在的文件/目录。
 
 ## 4. 如何保持同步

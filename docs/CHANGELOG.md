@@ -2,6 +2,29 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.5 阶段二（未发布，开发中）
+
+> 基线 `1.1.0`（不改变版本号）；范围与完成状态见 [1.5_PLAN.md](1.5_PLAN.md) §七，使用/构建/限制与验证记录见 [WINDOWS_HOST.md](WINDOWS_HOST.md)。
+
+### Added — Windows 原生编译器宿主 `hydrogen.exe`
+
+- **宿主抽象 `src/host.hpp`**：编译器自身可在 Windows x64 原生运行（MinGW-w64 PE64）；POSIX 分支保持 `fork/exec/waitpid`、`/proc/self/exe`、`/tmp`、`poll` 原行为，Windows 分支使用 `CreateProcessW`、`GetModuleFileNameW`、`GetTempPathW`/`std::filesystem::temp_directory_path`、`GetCurrentProcessId`、匿名管道捕获 + `TerminateProcess` 超时（返回 124）；Windows 上捕获子进程 stdin 指向 `NUL`。`tour` 交互输入剥掉 Windows 控制台的 `\r`（CRLF 下 `q`/`s`/回车正常）。
+- **默认目标与运行**：Windows 宿主 `--target auto/host` → `x86_64-windows`；`run`/`test` 直接执行 PE 子进程并返回其退出码（不再报 “cannot run an x86_64-windows PE executable on this host”）；`build`/`run`/`test` 缓存与默认输出在 Windows 目标附加 `.exe`（显式 `-o` 原样使用）；Windows 宿主上 `x86_64-linux`/`aarch64-linux` 仅可 `build`，`run`/`test` 给出明确 `build-only` 错误；Linux 宿主行为不变。
+- **Unicode/控制台**：`resources/hydrogen.exe.manifest`（`activeCodePage=UTF-8` + `longPathAware=true`）经 `resources/hydrogen.rc` 嵌入；Windows stdio 设为二进制 UTF-8（输出 LF）并把控制台代码页设为 65001；中文路径/文件名/参数/输出与诊断正常（Windows 10 1903+ 生效）。
+- **CLI/工具适配**：`doctor` 显示 Windows 宿主/默认目标/`.exe` 工具检测；`tour` 的临时目录、进程 id、子进程捕获与自测在 Windows 可用；`mcp` 自调用/工具捕获/资源定位与 `lsp` stdin/stdout 可用；`manifest.cpp` 的 `_popen`/`_pclose`/`cmd.exe` 引号适配 git 依赖；`native_ffi.cpp` 在 Windows 上搜索 `INCLUDE`/`CPATH`/`C_INCLUDE_PATH`、Windows SDK、常见 MSYS2/MinGW 目录与 `hydrogen.exe` 旁 `include/`，缺失标准头时容错并由内置 ABI 表/H 返回类型回退。
+- **构建入口**：`Makefile.win`（Linux 上 MinGW-w64 交叉构建或 MSYS2 `make`，产物 `build/win/hydrogen.exe`，静态运行时）与 `build_windows.bat`（Windows cmd + `g++`/`windres`）；PE 资源内嵌 manifest。
+- **测试**：新增 `tests/windows/host_tests.py`（Windows 真机自包含，62 项：CLI/run/build/test/参数引号/Unicode/FFI/MCP/LSP/模板/tour/跨目标）与 `tests/windows/run_windows_host_tests.py`（Linux 端 SSH 上传并运行）。
+
+### Verified
+
+- Windows 11 x64 + MinGW-w64 GCC 14.2 交叉构建 `build/win/hydrogen.exe`（8,125,917 字节，md5 `0fc4a246d51f86218f5e6e7479459698`，零警告）：`run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe` → **62 passed / 0 failed**。
+- 同一 `hydrogen.exe` 在 Windows 上构建并运行 `tests/run/game_codecs.hydro` + `tests/gc/` 中 10 个有 `.out` 的 GC 用例 → **11/11** 金标一致；MCP `hydrogen_run` 无限循环超时 30.0 s → 退出码 124、`isError=true`。
+- Linux 回归：`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、`tour --self-test` 10/10、`make -j4` 零警告。
+
+### Limits（记录于 WINDOWS_HOST.md §6）
+
+- Windows 本机 MinGW 构建脚本未在装有编译器的 Windows 上实跑（交叉构建产物已在真机完整验证）；git 依赖仅代码层适配、未真机专项验证；Windows 宿主上 Linux 目标 FFI 交叉构建不支持（缺 Linux 头/DSO）；旧于 Windows 10 1903 的系统无 UTF-8 `activeCodePage`；Windows `run` 不替换进程（等待子进程并转发退出码，Ctrl-C 语义未专项测试）；Windows 目标本体的运行时限制（拒绝原子/同步/`Set`/系统钩子、`read_line` 以 LF 结束符为准、FFI variadic 等）不变。
+
 ## 1.5 阶段一（未发布，开发中）
 
 > 基线 `1.1.0`；本阶段不改变编译器版本号、保持 1.x 非破坏性。范围、验收与后续里程碑见 [1.5_PLAN.md](1.5_PLAN.md)。
