@@ -9,7 +9,7 @@ fn main() -> Int {
     println(-7)
     println(true)
     println(false)
-    println("x={} y={} z={}", 1, -2, true)
+    println("x={} y={} z={}", 1,-2, true)
     println("braces {{}} and {}", 9)
     let big = 9223372036854775807
     let small = -9223372036854775807 - 1

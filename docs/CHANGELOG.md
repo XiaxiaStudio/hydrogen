@@ -2,9 +2,11 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
-## 2.0 M2 进展：H 原生后端早期垂直切片（2026-12-27）
+## 1.4.0 M2 早期垂直切片（2026-12-27）
 
-### Added — H 编译器 `hc` 编译/运行真实 H 子集
+### Added — 版本标识升级与 H 编译器 `hc` 编译/运行真实 H 子集
+
+- 版本号 `1.3.0` → `1.4.0`：`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步；预编译二进制仍为 C++ 参考编译器（行为与 1.3.0 一致），本版本标记 M2 H 原生后端早期垂直切片里程碑。
 
 - 新增 `selfhost/src/a64.hydro`（469 行：AArch64 指令编码、分支 fixup、数据池、ELF64 构建）、`selfhost/src/hc_rt.hydro`（96 行：内嵌 `print_int`/`print_bool`/panic 桩）、`selfhost/src/hc.hydro`（1508 行：驱动、子集类型检查、栈机式代码生成）。
 - `hc` 直接消费 M1 H lexer/parser AST，输出静态 aarch64-linux ELF64（仅 `write`/`exit_group`，无 libc/外部汇编/链接器），不调用 C++ 参考或 `hsc`。
@@ -13,6 +15,7 @@
 - 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_hc_checks.py` → **154 passed / 0 failed**；`hc_h tests/selfhost/hc/fib.hydro` 生成 930 字节静态 AArch64 ELF，输出 `fib(20) = 6765`/退出 165 与参考一致；新增夹具后 M1 全语料校验更新为 **895/895**（lexer 21/21、parser 4/4、AST 4/4、check 330+895）。
 - 限制：不支持 String 值/数组/struct/enum/trait/impl/泛型/方法/闭包/match/Float/import/unsafe/指针/`for` 等（明确报编译错误；不静默误编译）；类型检查为子集检查器，尚未接入 H `run_sema` 语义表；chmod 可执行位通过 best-effort `exec("chmod", ...)`。
 - 下一步：扩展 String/Array/struct/enum/match/方法/闭包/泛型/GC 运行时；接入 H sema；自编译与 M2 gate；x86_64/Windows 与 2.0 语言增量。
+- 发布：推送 `v1.4.0` tag 触发 GitHub Actions（npm 1.4.0 provenance + 自动创建 GitHub Release 附 tarball）；发布结果在验证后补充。
 
 ## 1.3.0 M1 里程碑（2026-12-27）
 

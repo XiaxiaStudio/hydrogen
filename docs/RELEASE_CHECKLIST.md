@@ -3,6 +3,14 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.0 M2 早期垂直切片（2026-12-27）
+
+- [x] 版本号同步 `1.3.0` → `1.4.0`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] M2 垂直切片：`selfhost/src/{hc.hydro,a64.hydro,hc_rt.hydro}`（1508/469/96 行）+ `tests/selfhost/run_hc_checks.py` + 30 个 `tests/selfhost/hc/` 夹具；`run_hc_checks.py` **154/154**；`hc_h` 输出静态 AArch64 ELF（fib 输出 `fib(20) = 6765`/退出 165 与 C++ 参考一致）。
+- [x] M1 回归：新增夹具后 `run_lexer_checks` 21/21（895 语料 + 20 边界）、`run_parser_checks` 4/4（28 + 895）、`run_ast_checks` 4/4（82 + 895）、`run_check_checks --full-corpus` 330/330 + 895/895。
+- [x] 本地回归：`make BUILD_DIR=/tmp/hbuild140`；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46。
+- [ ] 发布：`v1.4.0` tag 触发 npm 1.4.0 provenance + GitHub Release（待验证）。
+
 ## 1.3.0 M1 里程碑（2026-12-27）
 
 - [x] 版本号：`src/main.cpp`（usage/version/doctor）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步升级到 `1.3.0`。
