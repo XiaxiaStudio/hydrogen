@@ -3,6 +3,13 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.3.0 M1 里程碑（2026-12-27）
+
+- [x] 版本号：`src/main.cpp`（usage/version/doctor）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步升级到 `1.3.0`。
+- [x] M1 H 前端对齐：`run_check_checks.py --full-corpus` → 330/330 官方 check 夹具 + 862/862 全语料 check JSON 逐字节一致；词法 21/21（862 语料 + 20 边界）、parse-only 4/4（28+862）、AST 结构差分 4/4（82+862）、parser fuzz 1000/1000。
+- [x] 本地构建/回归：`make BUILD_DIR=/tmp/hbuild130`；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46。
+- [ ] 发布：`v1.3.0` tag 触发 `.github/workflows/npm-publish.yml`（npm 1.3.0 provenance + GitHub Release tarball）——执行中/待验证。
+
 ## 1.2.1 Trusted Publishing 验证发布（2026-12-26）
 
 - [x] 版本号：`src/main.cpp`（usage/version/doctor）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步升级到 `1.2.1`（无功能变更）。

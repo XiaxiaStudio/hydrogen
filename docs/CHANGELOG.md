@@ -2,6 +2,23 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.3.0 M1 里程碑（2026-12-27）
+
+### Added — H 前端对齐完成（M1）
+
+- **H 词法/解析/AST**：`selfhost/src/{token,lexer,lexer_dump,ast,parser,parse_dump}.hydro`，词法 862/862 语料 + 20 边界、parse-only 28 合成 + 862 语料、AST 结构 dump 82 合成 + 862 语料逐字节一致。
+- **H 诊断**：`selfhost/src/{diag,diag_dump}.hydro`，375 条消息 JSON 逐字节一致。
+- **H 类型系统/sema/check**：`types.hydro`（1004 行）、`sema.hydro`（11554 行）、`check_dump.hydro`（370 行）；`tests/selfhost/run_check_checks.py --full-corpus` → 官方 **330/330** check 夹具 + 全语料 **862/862** `check --message-format=json`（rc/stdout/stderr）与 C++ 参考逐字节一致。
+- **M1 硬化**：`run_ast_checks.py`（4/4：82+862）、`run_fuzz_checks.py`（1000/1000）、NUL 错误消息截断与 `lexer_dump` 性能修复；`run_check_checks.py` 新检查入口。
+- **版本标识**：`1.2.1` → `1.3.0`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- **发布定位**：`@xiaxia212/hydrogen@1.3.0` 的预编译二进制仍是 C++ 参考编译器（保持 1.x 兼容与门禁），本版本是仓库 M1 H 前端对齐里程碑；H 版后端/运行时与自编译 gate 属于后续 1.4/1.5 版本，2.0 尚未发布。
+
+### Verified
+
+- `./build/hydrogen build selfhost/src/check_dump.hydro -o /tmp/check_h` 成功；`run_check_checks.py --full-corpus` → 330/330 + 862/862。
+- `make BUILD_DIR=/tmp/hbuild130` 成功；`/tmp/hbuild130/hydrogen version` = `Hydrogen (H) 1.3.0`；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46（`HYDROGEN_HOME` 指向仓库）。
+- 推送 `v1.3.0` tag 触发 GitHub Actions 发布（npm provenance + GitHub Release tarball）；发布结果见 `docs/RELEASE_NOTES_1.3.0.md` 与 Release 页面。
+
 ## 1.2.1 验证发布（2026-12-26）
 
 ### Changed — 版本标识升级（无编译器行为变更）
