@@ -6,7 +6,7 @@
 
 ### Added — H 词法分析器与差分基座
 
-- `selfhost/src/token.hydro`：完整 H token 模型（78 个 `TokKind` 与 C++ `src/lexer.hpp` 同名同序、`Token`、`LexError`、`LexResult`）。
+- `selfhost/src/token.hydro`：完整 H token 模型（77 个 `TokKind` 与 C++ `src/lexer.hpp` 同名同序、`Token`、`LexError`、`LexResult`）。
 - `selfhost/src/lexer.hydro`：H 实现的完整词法分析器（关键字/运算符/标点、`line`/`col`、行注释与嵌套块注释、十进制/`0x`/`0b`/`0o` 整数与下划线、十进制浮点与指数、字符串转义 `\n\t\r\0\\\"\'` / `\xHH` / `\u{...}` 与 UTF-8 编码、整数/浮点范围错误、非法字符/未终止字符串/注释/转义消息）。
 - `selfhost/src/lexer_dump.hydro`：H 词法测试驱动（规范字节流 token dump）。
 - `tests/selfhost/token_dump.cpp`：直接链接 `src/lexer.cpp` 的 C++ oracle（开发/测试工具，不进入产品二进制）。

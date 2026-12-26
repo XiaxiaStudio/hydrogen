@@ -131,7 +131,7 @@ tests/selfhost/
 
 ### 10.1 H 词法分析器（已完成并与 C++ 参考逐 token 对齐）
 
-- 新增 `selfhost/src/token.hydro`：完整 78 个 `TokKind`（顺序/名称与 `src/lexer.hpp` 一致）、`Token`、`LexError`、`LexResult`（`Option<LexError>`）。
+- 新增 `selfhost/src/token.hydro`：完整 77 个 `TokKind`（顺序/名称与 `src/lexer.hpp` 一致）、`Token`、`LexError`、`LexResult`（`Option<LexError>`）。
 - 新增 `selfhost/src/lexer.hydro`：按 `src/lexer.cpp` 逐条移植的 `tokenize(source: String) -> LexResult`；覆盖完整关键字/运算符/标点、`line`/`col` 跟踪、`//` 与嵌套 `/* */` 注释、十进制/`0x`/`0b`/`0o` 整数与下划线、十进制浮点/指数与范围错误、字符串转义（`\n\t\r\0\\\"\'`、`\xHH`、`\u{...}` 及 UTF-8 编码）、整数范围（十进制有符号 64 位；二/八/十六进制无符号 64 位回绕）、首个词法错误定位与消息。
 - H 自身限制的处理：完整 token dump/text 以 H `String` 字节直出；`\xHH`/`\u` 通过 256 字节 `BYTE_CHARS` 查表构造任意字节；浮点解析使用 `String.parse_float() -> Option<Float>`（避免 `float()` 越界 panic，范围判定与 C++ `std::stod` 在本项目边界样例上一致）；整数用带溢出检查的手工累积（避免依赖有符号解析差异）。
 - 新增 `selfhost/src/lexer_dump.hydro`（读文件参数→规范 token 流输出）与 `tests/selfhost/token_dump.cpp`（C++ oracle，直接链接 `src/lexer.cpp`）；新增 `tests/selfhost/run_lexer_checks.py`。
