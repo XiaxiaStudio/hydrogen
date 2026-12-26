@@ -1,0 +1,35 @@
+// Builtin String methods: slice (clamped), contains, starts_with, ends_with,
+// split, replace (including empty pattern = no-op), repeat, ASCII to_lower,
+// byte indexing; NUL/UTF-8 bytes are preserved and treated as ordinary bytes.
+fn main() {
+    let s = "Hello, World"
+    println("{} {} {}", s.len(), s.slice(0, 5), s.slice(7, 100))
+    println("{} {} {}", s.slice(-5, 5), s.slice(10, 2).len(), s.slice(0, 0).len())
+    println("{} {} {}", s.contains(""), s.contains("lo, W"), s.contains("world"))
+    println("{} {} {} {}", s.starts_with(""), s.starts_with("Hello"), s.ends_with("World"), s.ends_with("World!"))
+    println("{} {} {}", s.starts_with("Hello, World and more"), s.ends_with("d"), s.contains("Hello, World!"))
+    println("{} {} {}", "abc".slice(1, 2), "abc" [0], "abc" [2])
+    let n = "a\x00b"
+    println("{} {} {} {}", n.len(), n.contains("\x00b"), n.starts_with("a\x00"), n.ends_with("\x00b"))
+    println("{} {} {}", n[1] == "\x00", n.slice(1, 2) == "\x00", n.replace("\x00", "-"))
+    let u = "\u{e9}x\u{4e2d}"
+    println("{} {} {}", u.len(), u.slice(0, 2).len(), u[0].len())
+    println("{} {}", u.to_lower() == u, u.to_lower().len())
+    println("{} {}", "ABCxyz123".to_lower(), "\u{e9}A".to_lower().slice(0, 2).len())
+    let parts = "a,b,,c,".split(",")
+    println("{} {} {} {}", parts.len(), parts[0], parts[2] == "", parts.join("|"))
+    let empty_sep = "abc".split("")
+    let empty_str = "".split("")
+    let empty_nonempty = "".split(",")
+    println("{} {} {} {}", empty_sep.len(), empty_sep.join("-"), empty_str.len(), empty_nonempty.len())
+    println("{} {}", "a--b--".split("--").len(), "a--b--".split("--").join("/"))
+    println("{} {}", "a\x00b".split("\x00").len(), "a\x00b".split("\x00").join("-"))
+    println("{}|{}|{}|{}", "banana".replace("na", "NA"), "aaa".replace("a", "aa"), "abc".replace("", "X"), "abc".replace("x", "y"))
+    println("{} {}", "a\x00b\x00".replace("\x00", "-"), "aaa".replace("aa", "X"))
+    println("{} {} {} {}", "ab".repeat(0).len(), "ab".repeat(3), "a\x00".repeat(2).len(), "x".repeat(100).len())
+    println("{} {}", "abc".slice(1, 3).to_lower(), "banana".replace("a", "o").repeat(2))
+    let joined = ["a", "b", "c"].join(":")
+    println("{} {}", joined, joined.split(":").join(""))
+    let n2 = ["a\x00", "b"].join(":")
+    println("{}", n2)
+}

@@ -1,0 +1,55 @@
+// Generic arrays of aggregates: structs, enums, Option/Result and string
+// arrays; literal inference/expected types, index read/write/field mutation,
+// push/pop, for-in iteration and structural-equality contains.
+struct Point { x: Int, y: Int }
+enum Shape { Dot, Line(Int), Pair(Point, Int) }
+
+fn sum_points(ps: Array<Point>) -> Int {
+    var total = 0
+    for p in ps {
+        total += p.x + p.y
+    }
+    return total
+}
+
+fn make_points(n: Int) -> Array<Point> {
+    var out: Array<Point> = []
+    for i in 0..n {
+        out.push(Point { x: i, y: i * 2 })
+    }
+    return out
+}
+
+fn shape_score(s: Shape) -> Int {
+    match s {
+        Shape::Dot => 0,
+        Shape::Line(n) => n,
+        Shape::Pair(Point { x, y }, k) => x + y + k,
+    }
+}
+
+fn main() {
+    let ps = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]
+    println("{} {} {}", ps.len(), ps[1].y, sum_points(ps))
+    var hs = [Point { x: 5, y: 6 }]
+    hs[0].x += 10
+    hs[0].y = 20
+    hs.push(Point { x: 7, y: 8 })
+    let popped = hs.pop()
+    println("{} {} {}", hs[0].x, hs.len(), match popped { Option::Some(p) => p.x + p.y, Option::None => -1 })
+    let made = make_points(4)
+    println("{} {} {}", made.len(), made[3].x, sum_points(made))
+    let shapes = [Shape::Dot, Shape::Line(9), Shape::Pair(Point { x: 2, y: 3 }, 4)]
+    var si = 0
+    while si < shapes.len() {
+        println("{}", shape_score(shapes[si]))
+        si += 1
+    }
+    let maybe: Array<Option<Point>> = [Option::Some(Point { x: 1, y: 1 }), Option::None, Option::Some(Point { x: 2, y: 2 })]
+    println("{} {} {}", maybe.len(), maybe[0].unwrap().x, maybe[1].is_none())
+    let results: Array<Result<Int, String>> = [Result::Ok(3), Result::Err("bad"), Result::Ok(5)]
+    println("{} {} {}", results[0].unwrap(), results[1].unwrap_err(), results[2].unwrap())
+    println("{} {} {}", ps.contains(Point { x: 1, y: 2 }), ps.contains(Point { x: 1, y: 9 }), shapes.contains(Shape::Pair(Point { x: 2, y: 3 }, 4)))
+    let words = ["a", "b", "c"]
+    println("{} {}", words.len(), words[1])
+}

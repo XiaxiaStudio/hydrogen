@@ -49,8 +49,8 @@ selfhost/
     sema.hydro             H 语义分析：名称/类型/trait/impl/模式/内建/unsafe/可变性等（11554 行）
     check_dump.hydro       H `check --message-format=json` 驱动（import 加载、诊断 JSON；370 行）
     a64.hydro              H 手写 AArch64 指令编码/分支 fixup/数据池/ELF64 构建（500 行）
-    hc_rt.hydro            H 垂直切片内嵌运行时（print/str/数组/堆/panic；581 行）
-    hc.hydro               H 早期原生编译器：解析 AST + 子集类型检查 + 栈机式代码生成（5856 行；String/for/Array/match/Option/Result/?/struct/enum/const/import）
+    hc_rt.hydro            H 垂直切片内嵌运行时（print/str/数组/字符串方法/堆/panic；848 行）
+    hc.hydro               H 早期原生编译器：解析 AST + 子集类型检查 + 栈机式代码生成（7061 行；String/通用 Array/方法/match/Option/Result/?/struct/enum/const/import）
 tests/selfhost/
   run_hsc_checks.py        MVP-0 端到端与自举闭环检查（stage0→stage1→stage2→stage3）
   hsc/*.hydro              低层子集夹具（exit42/arith_control/bool_bits/hello）
@@ -62,9 +62,9 @@ tests/selfhost/
   run_ast_checks.py        M1 AST 结构差分（82 合成 + 862 语料；H ast_dump vs C++ ast_dump）
   ast_dump.cpp             C++ AST 结构 dump oracle（链接 src/lexer.cpp + src/parser.cpp）
   run_fuzz_checks.py       M1 parser 变异 fuzz（确定性变异，对比 C++ parse-only oracle）
-  run_check_checks.py      M1 check 驱动构建 + 330 夹具/全语料 946 check JSON 差分
-  run_hc_checks.py         M2 垂直切片：H hc 与 C++ 参考编译/运行 72 个单文件夹具 + 2 个 examples（374 项；多文件 import 夹具含 helper）
-  hc/                      72 个 M2 根夹具 + 9 个 import helper + 2 个真实 examples 金标（.hydro/.out/.exit/.err）
+  run_check_checks.py      M1 check 驱动构建 + 330 夹具/全语料 954 check JSON 差分
+  run_hc_checks.py         M2 垂直切片：H hc 与 C++ 参考编译/运行 80 个根夹具 + 2 个 examples（414 项；多文件 import 夹具含 helper）
+  hc/                      80 个 M2 根夹具 + 9 个 import helper + 2 个真实 examples 金标（.hydro/.out/.exit/.err）
   parse_only.cpp           C++ parse-only oracle（lexer + parser，无 sema）
   run_selfhost_diff.py     M0/M1 参考↔候选差分骨架
   run_m0_checks.py         M0 契约检查入口
@@ -80,7 +80,7 @@ tests/selfhost/
 |---|---|---|
 | **M0** | 计划/决策冻结；SPEC 增量草案；本架构；弃用清单；差分骨架与 M0 检查入口 | `tests/selfhost/run_m0_checks.py` 通过；文档审阅 |
 | **2.0 MVP-0 — 自举最小闭环（2026-12-26 已交付）** | H 编写低层子集编译器 `selfhost/hsc.hydro`：Int/Bool/裸指针 8 字节解引用/函数/递归/`let`/`var`/`if`/`else`/`while`/`return`/`unsafe`/`extern "C"` read·write·mmap 系统调用；输出 aarch64-linux 静态 ELF（单 PT_LOAD，入口 0x400000+offset，代码在 0x400078 起） | `run_hsc_checks.py` **39/39**：stage0 构建 stage1；stage1→stage2→stage3；stage2==stage3 字节一致（41536 字节）；4 个夹具与参考输出/退出码一致；**仅自举种子，不替代 M1/M2 gate** |
-| **M1 — H 前端对齐（进行中）** | H 实现诊断/词法/语法/AST/类型/sema 与 CLI `check`（及可选的 `fmt`/`doc`）；`selfhost/src/` 由 stage0 构建 | 对全部 `tests/compile_fail/*.hydro` 与 `tests/run/*.hydro` 的 `check --message-format=json` 与 C++ 参考逐字节一致（或差异全部有明确记录/已修复）；LSP/编辑器可用前端库 roadmap。**已完成词法**（946/946 语料 + 20 边界 token 差分 21/21）、**诊断分类/JSON**（375 消息一致）、**解析器 + AST**（2649 行；28/28 合成 + 946/946 语料 parse-only 一致；AST 自测通过）、**AST 结构差分**（82/82 合成 + 946/946 语料逐字节一致）、**parser fuzz**（1000/1000 一致）、**类型/sema + check JSON**（types 1004 + sema 11554 + check_dump 370 行；官方 **330/330** + 全语料 **946/946** check 输出逐字节一致）——M1 前端对齐完成；**M2 早期垂直切片可用并扩展**（`hc.hydro` 编译/运行 Int/Bool/控制流/递归/打印/String/`for`/Array/match/Option/Result/`?`/struct/enum/const/import，154→**374/374**，含真实 examples/fib+fizzbuzz） |
+| **M1 — H 前端对齐（进行中）** | H 实现诊断/词法/语法/AST/类型/sema 与 CLI `check`（及可选的 `fmt`/`doc`）；`selfhost/src/` 由 stage0 构建 | 对全部 `tests/compile_fail/*.hydro` 与 `tests/run/*.hydro` 的 `check --message-format=json` 与 C++ 参考逐字节一致（或差异全部有明确记录/已修复）；LSP/编辑器可用前端库 roadmap。**已完成词法**（954/954 语料 + 20 边界 token 差分 21/21）、**诊断分类/JSON**（375 消息一致）、**解析器 + AST**（2649 行；28/28 合成 + 954/954 语料 parse-only 一致；AST 自测通过）、**AST 结构差分**（82/82 合成 + 954/954 语料逐字节一致）、**parser fuzz**（1000/1000 一致）、**类型/sema + check JSON**（types 1004 + sema 11554 + check_dump 370 行；官方 **330/330** + 全语料 **954/954** check 输出逐字节一致）——M1 前端对齐完成；**M2 早期垂直切片可用并扩展**（`hc.hydro` 编译/运行 Int/Bool/控制流/递归/打印/String/通用 Array/方法/match/Option/Result/`?`/struct/enum/const/import，154→**414/414**，含真实 examples/fib+fizzbuzz） |
 | **M2 — 自举 gate** | 完成代码生成/运行时发射/宿主操作/`build`/`run`/`test`/`fmt`/`doc`/`explain`/`doctor`/`tour`/`mcp`/`lsp`；三目标（先 aarch64-linux，再 x86_64-linux、x86_64-windows） | bootstrap 链 stage0→stage1→stage2 成功；stage1/stage2 通过全量门禁与 Windows 真机测试；确定性/可复现记录 |
 | **M3** | 语言增量/async/FFI/调试信息/性能（见 2.0_PLAN、SPEC_2.0_DELTA）；H 版同步实现新特性 | 各特性金标 + 既有测试不回归 |
 | **M4** | 发布 2.0：清理弃用项、安装包、发布说明、tag/Release | 门禁全绿 + 发布检查清单 |
@@ -202,20 +202,19 @@ tests/selfhost/
 2. stage0→stage1→stage2 自编译、stage2==stage3 与全量门禁；随后 x86_64-linux/Windows 与工具链/CLI（human 诊断、项目模式、fmt/doc 等）。
 3. 按 `2.0_PLAN.md` §11 持续小版本发布（M1 `1.3.0`、M2 切片 `1.4.0` 等）。
 
-## 11. M2 早期垂直切片：H 原生编译器 `hc`（2026-12-27；String/for/Array/match/Option/Result/`?`/struct/enum/const/import）
+## 11. M2 早期垂直切片：H 原生编译器 `hc`（2026-12-27；通用数组/内建方法/const/import）
 
-- **交付文件**：`selfhost/src/a64.hydro`（500 行）、`hc_rt.hydro`（581 行）、`hc.hydro`（5856 行：驱动、多文件 loader、const 求值器、用户类型元数据表、interned 类型表、子集类型检查、栈机式代码生成）；`tests/selfhost/run_hc_checks.py`（270 行，多文件 fixture 发现与 `_` helper 跳过）与 `tests/selfhost/hc/` 72 个根夹具 + 9 个 import helper + 2 个 examples 金标。
+- **交付文件**：`selfhost/src/a64.hydro`（500 行）、`hc_rt.hydro`（848 行：print/str、数组 `arr_new/clone/get/set/push/pop`、字符串 `str_concat/eq/cmp/i64_to_str/bool_to_str/find_from/slice/index/to_lower/repeat`、64 MiB bump 堆/panic 桩）、`hc.hydro`（7061 行：驱动、多文件 loader、const 求值器、用户类型元数据、interned 类型/数组表、子集类型检查、栈机式代码生成）；`tests/selfhost/run_hc_checks.py`（270 行）与 `tests/selfhost/hc/` 80 个根夹具 + 9 个 import helper + 2 个 examples 金标。
 - **端到端能力**：`./build/hydrogen build selfhost/src/hc.hydro -o /tmp/hc_h`；`/tmp/hc_h <in.hydro> -o <out>` 或 `hc_h build ...` 生成静态 aarch64-linux ELF64（仅 `write`/`exit_group`/`mmap`，无 libc/外部工具）；`hc` 消费 H lexer/parser AST。
   - **基础**：Int/Bool 参数/返回、`let/var`、作用域/不可变检查、复合赋值、算术/比较/逻辑短路/位运算/一元运算、`if/else`、`while`/`loop`/`for`、`break/continue/return`、块表达式、直接调用/递归/互递归、8 参数调用、`exit(n)`、`main()->Int`/Unit、`print/eprint/println/eprintln`、除零/模零/移位越界 panic。
-  - **String**：字面量/参数/返回/局部/标注；长度前缀只读数据；不可变值共享；`+`/`+=`；`== != < <= > >=` 字节字典序；`str(Int/Bool/String)`、`len(s)`、`s.len()`；动态 `{}` 格式化；大字符串/NUL。
-  - **for 范围**：`for i in a..b` / `a..=b`（上下界一次求值、循环变量不可变、break/continue/return、嵌套、负数/空范围、边界遮蔽）；真实 `examples/fib.hydro`、`examples/fizzbuzz.hydro` 输出/退出与参考一致。
-  - **Array<Int|Bool|String>**：字面量/带标注空数组/推断、索引读/写/复合、`len`/`.len()`、`push` 扩容、`for x in a`、值语义深拷贝、越界 panic 与参考一致。
-  - **match/if let/while let**：标量字面量/绑定/`Option::Some/None`/`Result::Ok/Err`/嵌套/or/Int 范围/守卫；`if let`/`while let`。
-  - **Option/Result + `?`**：堆盒 `{tag,payload}`、值语义深拷贝、`is_some/is_none/is_ok/is_err/unwrap/unwrap_err/unwrap_or`、unwrap panic 与参考一致、`?` 提前传播 None/Err。
-  - **用户 struct/enum**：字段读写/复合（嵌套链、数组字段索引/push）、任意字段顺序字面量、单元/元组变体构造、递归值类型拒绝、前向引用、结构/枚举模式（简写/重命名/`..`/嵌套/or/守卫）、值语义递归深拷贝；参考解析器不支持 enum 结构体变体语法（用元组变体携带 struct）。
-  - **top-level const**：`const NAME = expr` 与 `const NAME: Type = expr`（Int/Bool/String；十进制/hex/bin/oct/下划线、Bool、字符串转义含 NUL/UTF-8/空/大字符串）；编译期求值一元/二元算术、位运算、比较、短路逻辑、字符串拼接/字节序比较、64 位回绕/负数除模、前后 const 引用及跨文件常量、循环 const 检测（H0800 风格）；常量内联无运行时存储、不可变；与函数/内建同名冲突检测；局部遮蔽；用于表达式/数组/结构体/枚举/match/守卫/条件/格式化参数；不支持函数调用/块/if/match/casts/聚合/Float 常量（明确报错；求值 eager，未使用的除零/溢出移位也会报错，与参考惰性不同）。
-  - **import 多文件**：`import "path"` 与标识符形式、自动 `.hydro`、相对导入文件目录及参考回退（cwd/cwd/src）、递归/传递加载、按规范化路径去重（重复/菱形/`./`/`../`/无后缀）、缺失/空/解析错误定位到导入文件、循环/自导入拒绝（hc 主动拒绝，参考容忍循环）、扁平命名空间合并（函数/结构体/枚举/const 跨文件互相可见、根可见传递符号、声明顺序无关）、跨文件重名检测与 file/line 映射、根 `main` 编译、数据池包含所有可达函数/const 字符串；根 fixture 支持 `import_lib/` 子目录 helper 与顶层 `_*.hydro` helper（harness 跳过 helper 自动发现）。
-- **验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）**：`python3 tests/selfhost/run_hc_checks.py` → **374 passed / 0 failed**（72 单文件夹具 + 2 examples × 参考构建/运行/hc 编译/严格 ELF/输出退出码/`build` 拼写）；`fmt --check selfhost/src tests/selfhost/hc` 96 文件通过；新增夹具/helper 后 M1 全语料 **946/946**（lexer 21/21、parser 4/4、AST 4/4、check 330+946）；`tests/run_tests.py` 618/618；9 个 import helper 单独 `check` 均通过；手动差分探针覆盖 const 各类表达式/控制/跨文件/错误路径与 import 缺失/重复/循环/重名/顺序/传递/去重。
-- **限制**：64 MiB bump 堆无 GC/不释放；数组仅标量元素（无聚合/嵌套数组、数组模式、聚合 for-in）；无聚合整体打印/格式化/相等；无 impl 方法/`self`/静态关联、泛型/trait/闭包、Map/Set/Float/const 聚合、type alias、unsafe/裸指针/raw_alloc/FFI/>8 参数/`panic`/`assert`/`format`；无编译期穷尽性/不可达诊断；enum 结构体变体受参考解析器限制；import 循环拒绝（参考容忍）；所有文件解析两遍（先扫 import 再合并）；类型检查为 hc 自带子集检查器（未接入 H `run_sema` 语义表）；可执行位 best-effort `exec("chmod", ...)`。
-- **自编译当前缺口（token.hydro 探针）**：Float 类型/字段、非标量数组（`Array<Token>`）、嵌套数组、unsafe/裸指针/raw_alloc、String/Array 其余方法（slice/index/pop/contains/starts_with/split 等）、聚合常量、GC。
-- **下一步**：unsafe/裸指针/raw_alloc/raw_free 与 casts；聚合/嵌套数组与 String/Array 内建方法；Float；GC/堆回收；type alias/impl 方法/泛型/trait/闭包/Map/Set；H sema 语义表接入；自编译与 M2 gate；随后 x86_64/Windows 与 2.0 语言增量。
+  - **String**：字面量/参数/返回/局部/标注；长度前缀只读数据；不可变值共享；`+`/`+=`；比较；`str(Int/Bool/String)`、`len(s)`、`s.len()`；动态 `{}` 格式化；**内建方法** `.slice(start,end)`（参考钳制语义）、`.contains`/`.starts_with`/`.ends_with`（空/NUL/UTF-8）、`.split(delim)`（逐字节、尾随空段）、`.replace(old,new)`、`.repeat(n)`（负数 panic）、`.to_lower()`（ASCII）、`s[i]` 单字节 String（越界 panic）；特定 panic 文本/退出 101 与参考一致。
+  - **for 范围**：`for i in a..b` / `a..=b`；真实 `examples/fib.hydro`、`examples/fizzbuzz.hydro` 输出/退出与参考一致。
+  - **通用 Array<T>**：元素支持 Int/Bool/String/struct/enum/Option/Result/嵌套 Array（递归数组值类型拒绝）；任意深度带标注空数组、字面量推断/期望类型传播；索引读/写/复合（嵌套字段/索引链）；`len`/`.len()`、`push`、`pop -> Option<T>`（空 None）、`for x in a` 值迭代、越界 panic；**深度值语义**（构造/初始化/赋值/传参/返回/模式绑定/unwrap/`?`/push/pop/slice/索引写均递归克隆；副本修改隔离；String 共享不可变字节）；`slice(start,end)` 深拷贝+参考钳制；`contains` 结构相等（数组/struct/enum/Option/Result 递归）；`join(sep)` 对 `Array<String>`。
+  - **match/if let/while let**：标量字面量/绑定/`Option::Some/None`/`Result::Ok/Err`/嵌套变体/or/Int 范围/守卫。
+  - **Option/Result + `?`**：堆盒、值语义、`is_some/is_none/is_ok/is_err/unwrap/unwrap_err/unwrap_or`、unwrap panic、`?` 提前传播。
+  - **用户 struct/enum**：字段读写/复合、任意字段顺序字面量、单元/元组变体构造、递归值类型拒绝、前向引用、结构/枚举模式、值语义深拷贝；enum 结构体变体受参考解析器限制（用元组变体携带 struct）。
+  - **top-level const 与 import**：Int/Bool/String/表达式/跨文件常量编译期求值/循环检测/内联；相对路径递归 import/去重/扁平命名空间/跨文件重名检测/循环拒绝/错误 file:line 映射。
+- **验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）**：`python3 tests/selfhost/run_hc_checks.py` → **414 passed / 0 failed**（80 根夹具 + 2 examples × 参考构建/运行/hc 编译/严格 ELF/输出退出码/`build` 拼写）；`fmt --check selfhost/src tests/selfhost/hc` 104 文件通过；新增夹具后 M1 全语料 **954/954**（lexer 21/21、parser 4/4、AST 4/4、check 330+954）；`tests/run_tests.py` 618/618；8 个新夹具覆盖聚合/嵌套数组、深拷贝、数组/字符串方法、越界/索引/负 repeat panic。
+- **限制**：64 MiB bump 堆**无 GC/不释放**；数组元素 8 字节槽（指针/标量），无引用/压缩；`Array<*mut T>` 需后续 unsafe 指针类型；无数组/结构体/枚举/Option/Result 的 `==`/排序（`contains` 内置结构相等除外）；无整体打印/格式化；无 String `for` 字节迭代、`trim`/`to_upper`/`parse_int`/`parse_float`/`chars`；无 Array `is_empty`/`insert`/`remove`/`clear`/`reverse`/`sort`/`first`/`last`/`map`/`filter`/`reduce`/`any`/`all`/`find`；无 Float/casts/unsafe/裸指针/raw_alloc/raw_free/线程/FFI；无 impl 方法/`self`/静态关联、泛型/trait/闭包、Map/Set/type alias；无编译期穷尽性/不可达诊断（未穷尽 match 运行期陷阱）；import 循环拒绝（参考容忍）；所有文件解析两遍；类型检查为 hc 自带子集检查器（未接入 H `run_sema` 语义表）；可执行位 best-effort `exec("chmod", ...)`。
+- **自编译缺口探针**：`token.hydro` 当前仅缺 Float（字段 `float_value`）；`lexer.hydro` 需 Float/float 字面量、`int(c)`/`String.parse_float()`；`ast.hydro` 下一步需 `unsafe fn`/裸指针/`raw_alloc`；`parser/sema/hc` 还需 raw 指针/指针字段/`Array<*mut T>`、Float、GC/运行时内建、聚合打印/相等、AST 节点上限与两遍解析性能。
+- **下一步**：unsafe/裸指针/`*mut T`/casts/`addr_of*`/`raw_alloc`/`raw_free`/`read`/`write`/volatile；Float；聚合整体打印/相等；GC/堆回收；type alias/impl 方法/泛型/trait/闭包/Map/Set；运行时内建；自编译与 M2 gate；随后 x86_64/Windows 与 2.0 语言增量。

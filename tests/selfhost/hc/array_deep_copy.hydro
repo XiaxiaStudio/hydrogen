@@ -1,0 +1,97 @@
+// Deep value semantics for generic arrays: copies, argument passing, returns,
+// pattern bindings, for-in bindings, unwrap/Option payloads, index writes,
+// push, pop and slice leave independent nested aggregates.
+struct Point { x: Int, y: Int }
+struct Bag { pts: Array<Point>, grid: Array<Array<Int>>, opt: Option<Array<Point>>, res: Result<Array<Point>, String> }
+enum Wrap { Pts(Array<Point>), Grid(Array<Array<Int>>) }
+
+fn id_pts(ps: Array<Point>) -> Array<Point> {
+    return ps
+}
+
+fn bump_arg(ps: Array<Point>) -> Array<Point> {
+    var q = ps
+    q[0].x += 100
+    q.push(Point { x: 9, y: 9 })
+    return q
+}
+
+fn make_bag() -> Bag {
+    return Bag {
+        pts: [Point { x: 1, y: 2 }],
+        grid: [ [3, 4], [5]],
+        opt: Option::Some( [Point { x: 6, y: 7 }]),
+        res: Result::Ok( [Point { x: 8, y: 9 }]),
+    }
+}
+
+fn take_bag(b: Bag) -> Bag {
+    var c = b
+    c.pts.push(Point { x: 20, y: 21 })
+    c.grid[0][0] = 30
+    c.opt = Option::Some( [Point { x: 40, y: 41 }])
+    c.res = Result::Ok( [Point { x: 50, y: 51 }])
+    return c
+}
+
+fn main() {
+    var src = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]
+    let copied = id_pts(src)
+    var c2 = copied
+    c2[0].x = 50
+    c2[1].y = 60
+    c2.push(Point { x: 5, y: 6 })
+    println("{} {} {} {}", src[0].x, src[1].y, copied[0].x, c2[1].y)
+    let bumped = bump_arg(src)
+    println("{} {} {}", src[0].x, src.len(), bumped[0].x)
+    let bag = make_bag()
+    let bag2 = take_bag(bag)
+    println("{} {} {} {} {} {}", bag.pts.len(), bag.grid[0][0], bag.opt.unwrap()[0].x, bag.res.unwrap()[0].x, bag2.pts.len(), bag2.grid[0][0])
+    println("{} {}", bag2.opt.unwrap()[0].x, bag2.res.unwrap()[0].x)
+    let opt: Option<Array<Point>> = Option::Some( [Point { x: 7, y: 8 }])
+    let opt2 = opt
+    let u1 = opt2.unwrap()
+    var u2 = u1
+    u2[0].x = 77
+    println("{} {} {}", opt.unwrap()[0].x, opt2.unwrap()[0].x, u2[0].x)
+    let wrap = Wrap::Pts( [Point { x: 2, y: 3 }])
+    let wrap2 = wrap
+    match wrap2 {
+        Wrap::Pts(ps) => {
+            var local = ps
+            local[0].x = 22
+            println("{} {}", match wrap { Wrap::Pts(q) => q[0].x, _ => -1 }, local[0].x)
+        }
+        _ => println("other"),
+    }
+    let grid = [ [1, 2], [3]]
+    let g2 = grid
+    var g3 = g2
+    g3[0].push(4)
+    g3[1][0] = 33
+    println("{} {} {} {}", grid[0].len(), grid[1][0], g2[0].len(), g3[1][0])
+    let sl = grid.slice(0, 2)
+    var sl2 = sl
+    sl2[0][0] = 99
+    println("{} {} {}", grid[0][0], sl[0][0], sl2[0][0])
+    var arr = [Point { x: 10, y: 11 }, Point { x: 12, y: 13 }]
+    let popped = arr.pop()
+    match popped {
+        Option::Some(p) => {
+            var p2 = p
+            p2.x = 100
+            println("{} {}", p.x, p2.x)
+        }
+        Option::None => println("none"),
+    }
+    let first = arr[0]
+    var first2 = first
+    first2.y = 88
+    println("{} {} {}", arr[0].y, first.y, first2.y)
+    for p in arr {
+        let q = p
+        var q2 = q
+        q2.x += 1
+        println("{} {}", p.x, q2.x)
+    }
+}

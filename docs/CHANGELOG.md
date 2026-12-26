@@ -2,6 +2,18 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 2.0 M2 扩展：通用数组与内建方法（2026-12-27，尚未单独发版）
+
+### Added — 聚合/嵌套 Array 与 Array/String 方法
+
+- `selfhost/src/hc.hydro`（5856 → 7061 行）：interned 泛型数组类型（元素可为 Int/Bool/String/struct/enum/Option/Result/嵌套 Array；递归数组值类型拒绝）；任意深度带标注空数组/字面量推断/期望类型传播；索引读写/复合嵌套链、push、pop -> Option<T>、for-in 值迭代、slice 深拷贝；深度值语义递归克隆（构造/初始化/赋值/传参/返回/模式绑定/unwrap/`?`/push/pop/slice/索引写）；`contains` 结构相等（聚合/嵌套递归）；`join` 对 Array<String>；String 方法 `.slice`（参考钳制）/`.contains`/`.starts_with`/`.ends_with`/`.split`（逐字节/尾随空段/NUL）/`.replace`/`.repeat`（负数 panic）/`.to_lower`（ASCII）与 `s[i]` 单字节索引（越界 panic）。
+- `selfhost/src/hc_rt.hydro`（581 → 848 行）：`arr_pop`、`str_find_from`/`str_slice`/`str_index`/`str_to_lower`/`str_repeat`。
+- `tests/selfhost/hc/`：新增 8 夹具（array_aggregates/array_nested/array_deep_copy/array_methods/string_methods/array_oob_panic/string_index_panic/string_repeat_panic）+ 金标；共 80 根夹具 + 9 helper + 2 examples。
+- 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`run_hc_checks.py` → **414 passed / 0 failed**（was 374）；`fmt --check selfhost/src tests/selfhost/hc` 104 文件通过；`tests/run_tests.py` 618/618；新增夹具后 M1 全语料 **954/954**（lexer 21/21、parser 4/4、AST 4/4、check 330+954）。
+- 自编译探针：`token.hydro` 仅剩 Float 缺口（临时替换后 `token` 可编译运行）；`lexer.hydro` 缺 Float/`int(c)`/`String.parse_float()`；`ast.hydro` 缺 unsafe/裸指针/raw_alloc。
+- 限制：bump 堆无 GC；无聚合整体 `==`/排序/打印；无 Array 其余方法（is_empty/insert/remove/clear/reverse/sort/first/last/map/filter/reduce/any/all/find）与 String trim/to_upper/parse_int/parse_float/chars；无 String for-in；无 Float/unsafe/raw/FFI/impl/泛型/trait/闭包/Map/Set；未穷尽 match 运行期陷阱。
+- 未单独发布 npm/GitHub 版本：随下一里程碑版本发布。
+
 ## 2.0 M2 扩展：const 与 import 多文件（2026-12-27，尚未单独发版）
 
 ### Added — top-level `const` 与多文件 `import`

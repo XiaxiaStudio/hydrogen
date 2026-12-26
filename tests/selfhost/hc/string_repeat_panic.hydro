@@ -1,0 +1,5 @@
+// A negative String.repeat count panics with the reference message.
+fn main() {
+    let n = -1
+    println("{}", "ab".repeat(n))
+}

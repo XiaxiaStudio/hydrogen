@@ -18,6 +18,11 @@
 //   hc_rt_str_concat : x0 = a, x1 = b -> x0 = fresh String (a ++ b)
 //   hc_rt_str_eq     : x0 = a, x1 = b -> x0 = 1 if byte-identical else 0
 //   hc_rt_str_cmp    : x0 = a, x1 = b -> x0 = -1/0/1 (unsigned byte order)
+//   hc_rt_str_find_from: x0 = str, x1 = needle, x2 = start -> index or -1
+//   hc_rt_str_slice  : x0 = str, x1 = start, x2 = end -> clamped fresh String
+//   hc_rt_str_index  : x0 = str, x1 = index -> 1-byte String (OOB panic)
+//   hc_rt_str_to_lower: x0 = str -> fresh ASCII-lowercased String
+//   hc_rt_str_repeat : x0 = str, x1 = n -> fresh String (negative n panics)
 //   hc_rt_i64_to_str : x0 = Int -> x0 = fresh String with its decimal form
 //   hc_rt_bool_to_str: x0 = Bool -> x0 = String ("true" / "false")
 //   hc_rt_arr_new    : x0 = len, x1 = cap -> x0 = new heap Array header
@@ -25,6 +30,7 @@
 //   hc_rt_arr_get    : x0 = array, x1 = index -> x0 = element (bounds-checked)
 //   hc_rt_arr_set    : x0 = array, x1 = index, x2 = value (bounds-checked)
 //   hc_rt_arr_push   : x0 = array, x1 = value -> append, growing if needed
+//   hc_rt_arr_pop    : x0 = array -> x0 = value, x1 = 1/0 (popped / empty)
 //   panic stubs      : write "panic: <msg>\n" to fd 2, then exit_group(101)
 //
 // String layout (single-word value): x0 points at the first byte; the u64 byte
@@ -34,7 +40,10 @@
 // Array layout (single-word value): x0 points at a 24-byte heap header holding
 // { len, cap, data pointer }; `data` holds `cap` 8-byte element slots. Array
 // helpers never free or reuse memory (bump allocator, no GC); see the array
-// runtime section below for details.
+// runtime section below for details. Element slots are type-agnostic words:
+// scalars, String pointers, or pointers to aggregate values; deep cloning of
+// aggregate elements is emitted by the compiler (hc_rt_arr_clone only copies
+// slots and is used for scalar/String arrays).
 //
 // Option/Result layout (single-word value): emitted code allocates a 16-byte
 // heap box with hc_rt_alloc; [0] is the tag (Option: None=0/Some=1; Result:
@@ -353,6 +362,232 @@ fn hc_rt_i64_to_str(a: *mut Asm, alloc_off: Int) -> Int {
     return start
 }
 
+// Search for byte-string `needle` in `str` starting at byte offset `start`.
+// x0 = str, x1 = needle, x2 = start -> x0 = first matching index >= start, or
+// -1. Negative start clamps to 0; an empty needle matches at start; start >
+// len(str) yields -1. Byte-based (NUL and UTF-8 bytes are ordinary bytes).
+fn hc_rt_str_find_from(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_mov_reg(a, 3, 0) // str ptr
+    a64_mov_reg(a, 4, 1) // needle ptr
+    a64_mov_reg(a, 5, 2) // i = start
+    a64_ldur(a, 6, 3,-8) // slen
+    a64_ldur(a, 7, 4,-8) // nlen
+    a64_cmp_imm(a, 5, 0)
+    let i_ge0 = a64_bcond_ph(a, 10) // b.ge
+    a64_mov_imm(a, 5, 0)
+    let i_ge0_pos = a64_here(a)
+    a64_patch_bcond(a, i_ge0, i_ge0_pos, 10)
+    a64_cmp(a, 5, 6)
+    let start_too_big = a64_bcond_ph(a, 12) // b.gt -> not found
+    let empty_needle = a64_cbz_ph(a, 7) // cbz nlen -> found at i
+    a64_cmp(a, 7, 6)
+    let nlen_too_big = a64_bcond_ph(a, 12) // b.gt -> not found
+    a64_sub_reg(a, 8, 6, 7) // last = slen - nlen
+    a64_cmp(a, 5, 8)
+    let i_too_big = a64_bcond_ph(a, 12) // b.gt -> not found
+    let outer = a64_here(a)
+    a64_mov_imm(a, 9, 0) // j
+    let inner = a64_here(a)
+    a64_cmp(a, 9, 7)
+    let matched = a64_bcond_ph(a, 10) // b.ge -> found
+    a64_add_reg(a, 10, 3, 5)
+    a64_add_reg(a, 10, 10, 9)
+    a64_ldrb_off(a, 11, 10, 0)
+    a64_add_reg(a, 12, 4, 9)
+    a64_ldrb_off(a, 13, 12, 0)
+    a64_cmp(a, 11, 13)
+    let next_i = a64_bcond_ph(a, 1) // b.ne -> next
+    a64_add_imm(a, 9, 9, 1)
+    a64_b(a, inner)
+    let next_pos = a64_here(a)
+    a64_patch_bcond(a, next_i, next_pos, 1)
+    a64_add_imm(a, 5, 5, 1)
+    a64_cmp(a, 5, 8)
+    let again = a64_bcond_ph(a, 13) // b.le -> outer
+    a64_patch_bcond(a, again, outer, 13)
+    let nf = a64_here(a)
+    a64_patch_bcond(a, start_too_big, nf, 12)
+    a64_patch_bcond(a, nlen_too_big, nf, 12)
+    a64_patch_bcond(a, i_too_big, nf, 12)
+    a64_mov_imm(a, 0,-1)
+    a64_ret(a)
+    let found = a64_here(a)
+    a64_patch_bcond(a, matched, found, 10)
+    a64_patch_cbz(a, empty_needle, found, 7)
+    a64_mov_reg(a, 0, 5)
+    a64_ret(a)
+    return start
+}
+
+// x0 = str, x1 = start, x2 = end -> fresh String. Slices are byte-based and
+// clamp like the reference: start < 0 => 0; end < 0 => 0; end > len => len;
+// start > end => empty. NUL/UTF-8 bytes are preserved literally.
+fn hc_rt_str_slice(a: *mut Asm, alloc_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30)
+    a64_mov_reg(a, 3, 0) // str ptr
+    a64_mov_reg(a, 4, 1) // start
+    a64_mov_reg(a, 5, 2) // end
+    a64_ldur(a, 6, 3,-8) // len
+    a64_cmp_imm(a, 4, 0)
+    let st_ge = a64_bcond_ph(a, 10)
+    a64_mov_imm(a, 4, 0)
+    let st_ge_pos = a64_here(a)
+    a64_patch_bcond(a, st_ge, st_ge_pos, 10)
+    a64_cmp_imm(a, 5, 0)
+    let en_ge = a64_bcond_ph(a, 10)
+    a64_mov_imm(a, 5, 0)
+    let en_ge_pos = a64_here(a)
+    a64_patch_bcond(a, en_ge, en_ge_pos, 10)
+    a64_cmp(a, 5, 6)
+    let en_le = a64_bcond_ph(a, 13)
+    a64_mov_reg(a, 5, 6)
+    let en_le_pos = a64_here(a)
+    a64_patch_bcond(a, en_le, en_le_pos, 13)
+    a64_cmp(a, 4, 5)
+    let st_le = a64_bcond_ph(a, 13)
+    a64_mov_reg(a, 4, 5)
+    let st_le_pos = a64_here(a)
+    a64_patch_bcond(a, st_le, st_le_pos, 13)
+    a64_sub_reg(a, 7, 5, 4) // newlen
+    a64_add_imm(a, 0, 7, 9)
+    a64_bl(a, alloc_off)
+    a64_str_off(a, 7, 0, 0) // header = newlen
+    a64_add_imm(a, 8, 0, 8) // dst ptr
+    a64_add_reg(a, 10, 3, 4) // src ptr
+    a64_mov_imm(a, 9, 0) // i
+    let loop_top = a64_here(a)
+    a64_cmp(a, 9, 7)
+    let done = a64_bcond_ph(a, 10)
+    a64_add_reg(a, 11, 10, 9)
+    a64_ldrb_off(a, 12, 11, 0)
+    a64_add_reg(a, 11, 8, 9)
+    a64_strb_off(a, 12, 11, 0)
+    a64_add_imm(a, 9, 9, 1)
+    a64_b(a, loop_top)
+    let done_pos = a64_here(a)
+    a64_patch_bcond(a, done, done_pos, 10)
+    a64_add_reg(a, 11, 8, 7)
+    a64_strb_off(a, 31, 11, 0)
+    a64_mov_reg(a, 0, 8)
+    a64_ldr_post_sp(a, 30)
+    a64_ret(a)
+    return start
+}
+
+// x0 = str, x1 = index -> one-byte String. Negative or >= len indexes branch
+// to the "string index out of bounds" panic stub (exit 101).
+fn hc_rt_str_index(a: *mut Asm, alloc_off: Int, panic_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30)
+    a64_mov_reg(a, 3, 0) // str ptr
+    a64_mov_reg(a, 4, 1) // index
+    a64_ldur(a, 5, 3,-8) // len
+    a64_cmp_imm(a, 4, 0)
+    a64_bcond(a, 11, panic_off) // b.lt
+    a64_cmp(a, 4, 5)
+    a64_bcond(a, 10, panic_off) // b.ge
+    a64_add_reg(a, 3, 3, 4)
+    a64_ldrb_off(a, 4, 3, 0) // byte
+    a64_mov_imm(a, 0, 10)
+    a64_bl(a, alloc_off)
+    a64_mov_imm(a, 5, 1)
+    a64_str_off(a, 5, 0, 0) // header len = 1
+    a64_add_imm(a, 6, 0, 8)
+    a64_strb_off(a, 4, 6, 0)
+    a64_strb_off(a, 31, 6, 1)
+    a64_mov_reg(a, 0, 6)
+    a64_ldr_post_sp(a, 30)
+    a64_ret(a)
+    return start
+}
+
+// ASCII-only lowercasing: bytes 'A'..'Z' become 'a'..'z'; all other bytes
+// (including UTF-8 continuation bytes and NUL) are copied unchanged.
+fn hc_rt_str_to_lower(a: *mut Asm, alloc_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30)
+    a64_mov_reg(a, 3, 0) // str ptr
+    a64_ldur(a, 4, 3,-8) // len
+    a64_add_imm(a, 0, 4, 9)
+    a64_bl(a, alloc_off)
+    a64_mov_reg(a, 10, 0) // base
+    a64_str_off(a, 4, 10, 0)
+    a64_add_imm(a, 5, 10, 8) // dst ptr
+    a64_mov_imm(a, 6, 0) // i
+    let loop_top = a64_here(a)
+    a64_cmp(a, 6, 4)
+    let done = a64_bcond_ph(a, 10)
+    a64_add_reg(a, 7, 3, 6)
+    a64_ldrb_off(a, 8, 7, 0)
+    a64_cmp_imm(a, 8, 65)
+    let lt = a64_bcond_ph(a, 11)
+    a64_cmp_imm(a, 8, 90)
+    let gt = a64_bcond_ph(a, 12)
+    a64_add_imm(a, 8, 8, 32)
+    let keep = a64_here(a)
+    a64_patch_bcond(a, lt, keep, 11)
+    a64_patch_bcond(a, gt, keep, 12)
+    a64_add_reg(a, 7, 5, 6)
+    a64_strb_off(a, 8, 7, 0)
+    a64_add_imm(a, 6, 6, 1)
+    a64_b(a, loop_top)
+    let done_pos = a64_here(a)
+    a64_patch_bcond(a, done, done_pos, 10)
+    a64_add_reg(a, 7, 5, 4)
+    a64_strb_off(a, 31, 7, 0)
+    a64_mov_reg(a, 0, 5)
+    a64_ldr_post_sp(a, 30)
+    a64_ret(a)
+    return start
+}
+
+// x0 = str, x1 = n -> fresh String repeating str n times. n < 0 branches to the
+// "repeat count must be non-negative" panic stub; n == 0 yields an empty
+// String. Bytes (including NUL/UTF-8) are copied verbatim.
+fn hc_rt_str_repeat(a: *mut Asm, alloc_off: Int, panic_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30)
+    a64_mov_reg(a, 3, 0) // str ptr
+    a64_mov_reg(a, 4, 1) // n
+    a64_cmp_imm(a, 4, 0)
+    a64_bcond(a, 11, panic_off) // b.lt
+    a64_ldur(a, 5, 3,-8) // len
+    a64_mul(a, 6, 5, 4) // total
+    a64_add_imm(a, 0, 6, 9)
+    a64_bl(a, alloc_off)
+    a64_mov_reg(a, 10, 0) // base
+    a64_str_off(a, 6, 10, 0)
+    a64_add_imm(a, 12, 10, 8) // result ptr
+    a64_mov_reg(a, 9, 12) // write cursor
+    a64_mov_imm(a, 7, 0) // outer
+    let outer = a64_here(a)
+    a64_cmp(a, 7, 4)
+    let done = a64_bcond_ph(a, 10)
+    a64_mov_imm(a, 8, 0) // inner
+    let inner = a64_here(a)
+    a64_cmp(a, 8, 5)
+    let inner_done = a64_bcond_ph(a, 10)
+    a64_add_reg(a, 11, 3, 8)
+    a64_ldrb_off(a, 13, 11, 0)
+    a64_strb_off(a, 13, 9, 0)
+    a64_add_imm(a, 9, 9, 1)
+    a64_add_imm(a, 8, 8, 1)
+    a64_b(a, inner)
+    let inner_done_pos = a64_here(a)
+    a64_patch_bcond(a, inner_done, inner_done_pos, 10)
+    a64_add_imm(a, 7, 7, 1)
+    a64_b(a, outer)
+    let done_pos = a64_here(a)
+    a64_patch_bcond(a, done, done_pos, 10)
+    a64_strb_off(a, 31, 9, 0)
+    a64_mov_reg(a, 0, 12)
+    a64_ldr_post_sp(a, 30)
+    a64_ret(a)
+    return start
+}
+
 // Bump allocator: x0 = requested size -> x0 = 8-byte-aligned block address.
 // Heap state: x19 = next free address, x20 = heap end (initialized by _start
 // from one anonymous mmap). On exhaustion branch to the out-of-memory panic
@@ -379,13 +614,18 @@ fn hc_rt_alloc(a: *mut Asm, oom_off: Int) -> Int {
 // Layout of an array object (one heap allocation):
 //   [0]  = len (number of live elements)
 //   [8]  = cap (number of allocated element slots)
-//   [16] = data pointer (cap slots, each 8 bytes: Int raw, Bool 0/1, or a
-//          String pointer; Strings are immutable so sharing their pointers is
-//          a valid deep copy for the supported element types)
-// The compiler clones arrays at every value copy (let/var initializer,
-// assignment, function parameter prologue); `push` grows the data buffer in
-// place and never moves the header, so all clones stay independent and the
-// array variable's stored pointer never changes.
+//   [16] = data pointer (cap slots, each 8 bytes: Int raw, Bool 0/1, a String
+//          pointer, or a pointer to a struct/enum/Option/Result/array value;
+//          Strings are immutable so sharing their pointers is a valid deep copy)
+// The compiler deep-clones arrays at every value copy (let/var initializer,
+// assignment, function parameter prologue, returns of owned values, pattern
+// bindings, push, slice, pop into Option): scalar/String arrays use
+// hc_rt_arr_clone (slot copy), while arrays with aggregate or nested-array
+// elements emit an inline recursive clone that allocates a fresh header + data
+// buffer and clones every element. `push` grows the data buffer in place and
+// never moves the header; `pop` decrements len and returns the last element
+// value plus a popped flag without freeing anything. All arrays remain
+// independent mutable buffers once cloned (bump allocator, no GC/free).
 //
 // All helpers below follow the conventions of this file: arguments in
 // x0/x1/x2, result in x0, x30 saved around calls to the allocator, and all
@@ -559,6 +799,33 @@ fn hc_rt_arr_push(a: *mut Asm, alloc_off: Int) -> Int {
     a64_str_off(a, 5, 3, 0) // len = len + 1
     a64_mov_imm(a, 0, 0) // Unit
     a64_ldr_post_sp(a, 30)
+    a64_ret(a)
+    return start
+}
+
+// x0 = array -> x0 = removed last element value, x1 = 1 when an element was
+// popped / 0 when the array was empty (len is left unchanged for empty arrays).
+// Used by Array.pop(); the header stays stable and the popped aggregate value
+// is moved out / cloned by the caller as needed. No allocation.
+fn hc_rt_arr_pop(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_ldr_off(a, 2, 0, 0) // len
+    let empty = a64_cbz_ph(a, 2) // cbz x2 -> empty
+    a64_sub_imm(a, 2, 2, 1)
+    a64_str_off(a, 2, 0, 0) // len = len - 1
+    a64_ldr_off(a, 3, 0, 16) // data
+    a64_mov_reg(a, 4, 2)
+    a64_add_reg(a, 4, 4, 4)
+    a64_add_reg(a, 4, 4, 4)
+    a64_add_reg(a, 4, 4, 4)
+    a64_add_reg(a, 3, 3, 4)
+    a64_ldr_off(a, 0, 3, 0) // value = data[len]
+    a64_mov_imm(a, 1, 1)
+    a64_ret(a)
+    let le = a64_here(a)
+    a64_patch_cbz(a, empty, le, 2)
+    a64_mov_imm(a, 0, 0)
+    a64_mov_imm(a, 1, 0)
     a64_ret(a)
     return start
 }

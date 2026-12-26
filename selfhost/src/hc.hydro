@@ -11,8 +11,9 @@
 // Usage:
 //   hc <input.hydro> -o <output>          (also: hc build <input.hydro> -o <out>)
 //
-// Supported H subset (M2 early vertical slice + String/for/Array, pattern
-// matching, Option/Result, user struct/enum and const/import extensions):
+// Supported H subset (M2 early vertical slice + String/for/generic Array,
+// pattern matching, Option/Result, user struct/enum, const/import and builtin
+// Array/String method extensions):
 //   * top-level `fn` declarations with Int/Bool/String/Unit/Array<T>/
 //     Option<T>/Result<T, E>/declared struct/declared enum parameters and
 //     return types (results in x0; arguments in x0..x7, at most 8 params)
@@ -51,37 +52,59 @@
 //     copying a String shares the bytes (the observable value semantics are
 //     unchanged because strings never mutate); `+` / `+=` on Strings allocate
 //     a fresh concatenated String
-//   * heap-backed `Array<Int>`, `Array<Bool>` and `Array<String>` values:
-//     literals `[a, b, ...]` (element type inferred from the first element, or
-//     from an expected Array<T>), typed empty literals `[]` where an
-//     Array<T> is expected (let/var annotation, assignment target, function
-//     argument/return type, and tails of blocks/if/else in those positions),
-//     indexing read `a[i]`, index assignment `a[i] = v` and compound
-//     assignments `a[i] += v` etc., bounds checks (negative or >= len panic
-//     with the reference's "panic: array index out of bounds" and exit 101),
-//     `len(a)` / `a.len()`, `a.push(v)` growth, `for x in a` value iteration
-//     with break/continue/return, and H value semantics: arrays are deep-cloned
-//     on initialization, whole-variable assignment and argument passing (callee
-//     prologue); a returned array is moved out of a uniquely-owned local or
-//     parameter copy, so every mutable name owns its own buffer and mutating
-//     one copy never affects another.
-//     Mutating a `let` binding, a parameter, or an array being iterated by an
-//     active for-in loop is rejected at compile time. Nested arrays
-//     (`Array<Array<T>>`), `pop`, slicing, array equality/ordering and printing
-//     whole arrays are not supported in this slice.
+//   * heap-backed generic `Array<T>` values for every supported value type T:
+//     Int, Bool, String, declared structs/enums, Option<T>, Result<T,E> and
+//     arbitrarily nested arrays (`Array<Array<Int>>`, `Array<Array<Option<P>>>`,
+//     ...); recursive value types through arrays are rejected like the
+//     reference. Literals `[a, b, ...]` infer their element type from the first
+//     element unless an expected Array<T> is available (annotation, assignment
+//     target, function argument/return type, struct field/enum payload,
+//     push/contains argument, array-literal element, match/if/block tails);
+//     typed empty literals `[]` work at any nesting depth when a type is
+//     expected (unannotated `[[], [1]]` is rejected like the reference).
+//     Index read `a[i]` (bounds check: "panic: array index out of bounds" and
+//     exit 101), index assignment `a[i] = v` (deep-clones non-fresh aggregate
+//     RHS values), compound assignments `a[i] += v` etc. (Int and String `+=`;
+//     all other element types are rejected), field/index chains in mutable
+//     places (`arr[i].x =`, `m[i][j] +=`, `arr[i].push(...)`), `len(a)` /
+//     `a.len()`, `a.push(v)` on a mutable place root (growing the buffer in
+//     place), `a.pop() -> Option<T>` (empty => None; removes the last element,
+//     deep-copies/moves aggregate elements; requires a mutable place root),
+//     `for x in a` value iteration (loop binding is an immutable deep copy;
+//     mutating the iterated root while iterating is rejected), and deep H
+//     value semantics: arrays are deep-cloned on literal construction,
+//     initialization, whole-variable assignment, argument passing (callee
+//     prologue), returns of owned values, match/if-let/while-let bindings,
+//     unwrap/`?` payloads, index writes, push and slice. Nested aggregate
+//     elements remain independent across copies; Strings share immutable bytes.
+//     `a.slice(start, end)` clamps like the reference (start<0 => 0, end<0 => 0,
+//     end>len => len, start>end => empty), returns a fresh deep copy, and does
+//     not require a mutable receiver. `a.contains(v)` performs structural
+//     equality over all supported element types (Int/Bool/String, arrays,
+//     structs, enums, Option/Result recursively) without mutating the array.
+//     `a.join(sep)` is defined for `Array<String>` only and returns the
+//     concatenated elements with `sep` (empty array => empty String; NUL/UTF-8
+//     bytes preserved). Array equality/ordering with `==`/`<`, array patterns,
+//     printing whole arrays, and other Array methods (is_empty, insert, remove,
+//     clear, reverse, sort, first, last, map/filter/reduce/any/all/find) are not
+//     supported in this slice. Mutating a `let` binding, a parameter, a
+//     temporary expression, or the root of an active for-in loop is rejected
+//     at compile time.
 //   * user-defined `struct Name { field: Type, ... }` declarations (fields:
-//     Int, Bool, String, Array<Int|Bool|String>, Option/Result, declared
-//     structs/enums; forward references between declarations work, recursive
-//     value types are rejected). Struct literals `Name { field: expr, ... }`
+//     any supported value type — Int, Bool, String, Array<T>, Option/Result,
+//     declared structs/enums; forward references between declarations work,
+//     recursive value types are rejected). Struct literals `Name { field: expr, ... }`
 //     accept fields in any order and require every field once; unknown,
 //     duplicate and missing fields are compile errors. Field reads `v.field`
 //     work on any struct expression (including chains `a.b.c`), field writes
 //     and compound assignments `v.f = x` / `v.f += x` require a mutable local
 //     root (`var`) and support nested chains `v.inner.f`; field writes clone
-//     non-fresh aggregate RHS values. Array fields support element assignment
-//     (`v.items[i] = x`, `v.items[i] += x`) and `v.items.push(x)` on a mutable
-//     local root. Field reads of aggregate-typed fields yield copies at
-//     assignment/argument/return boundaries. Structs are heap blocks of
+//     non-fresh aggregate RHS values. Array fields (including nested arrays and
+//     arrays of aggregates) support element assignment (`v.items[i] = x`,
+//     `v.items[i] += x`), field writes through array elements (`v.ps[i].x =`),
+//     and `v.items.push(x)`/`pop()` on a mutable local root. Field reads of
+//     aggregate-typed fields yield copies at assignment/argument/return
+//     boundaries. Structs are heap blocks of
 //     8-byte fields with H value semantics (deep clone of nested structs,
 //     enums, arrays, Option/Result; Strings share immutable bytes).
 //   * user-defined `enum Name { Unit, Tuple(T1, ..., Tn), ... }` declarations
@@ -96,9 +119,9 @@
 //     per-field payload block. Enum construction, copies, bindings and `?`
 //     payloads clone aggregate fields; recursive value types are rejected.
 //   * built-in `Option<T>` (`Option::Some(x)` / `Option::None`) and
-//     `Result<T, E>` (`Result::Ok(x)` / `Result::Err(e)`) for payload types
-//     Int, Bool, String, Array<Int|Bool|String>, declared structs/enums and
-//     nested Option/Result (types and patterns recurse). Values are 16-byte
+//     `Result<T, E>` (`Result::Ok(x)` / `Result::Err(e)`) for any supported
+//     value payload type: Int, Bool, String, Array<T>, declared structs/enums
+//     and nested Option/Result (types, patterns and deep cloning recurse). Values are 16-byte
 //     heap boxes { tag, payload } with H value semantics: aggregate payloads are cloned on
 //     construction and on every copy (let/var initialization, whole-variable
 //     assignment, argument passing in the callee prologue, match/if-let
@@ -146,35 +169,54 @@
 //     value when both branches have the same type), block expressions
 //   * `while`, `loop`, `for i in a..b` / `for i in a..=b` over Int ranges
 //     (bounds evaluated once, loop variable immutable) and `for x in arr` over
-//     arrays, `break`, `continue`, `return`
+//     generic arrays (value iteration; iterated root mutation rejected),
+//     `break`, `continue`, `return`; `for c in string` is not supported here
 //   * direct calls to named functions, including recursion and mutual
 //     recursion; `exit(n)` and `main() -> Int` / `main()` exit codes
 //   * builtins `str(Int)`, `str(Bool)`, `str(String)`, `len(String|Array<T>)`
-//     and the methods `s.len()` / `a.len()`, `a.push(v)` on mutable arrays,
-//     plus the Option/Result methods listed above
+//     and the methods `s.len()` / `a.len()`, `a.push(v)` / `a.pop()`,
+//     `a.slice(start, end)`, `a.contains(v)`, `a.join(sep)` (Array<String>),
+//     String `slice(start, end)`, `contains(sub)`, `starts_with(prefix)`,
+//     `ends_with(suffix)`, `split(sep)`, `replace(old, new)`, `repeat(n)`,
+//     `to_lower()`, byte indexing `s[i]` (1-byte String), plus the
+//     Option/Result methods listed above. String methods treat Strings as
+//     UTF-8 byte sequences: NUL and non-ASCII bytes are ordinary bytes, split
+//     with an empty separator yields per-byte Strings, replace with an empty
+//     pattern is a no-op, and to_lower lowercases ASCII A-Z only. Out-of-bounds
+//     String indexing panics with "panic: string index out of bounds"; a
+//     negative repeat count panics with "panic: repeat count must be
+//     non-negative" (exit 101). Array/String slice clamps out-of-range bounds
+//     (no panic), and `pop` on an empty array returns `Option::None` (no panic).
 //   * `print` / `println` / `eprint` / `eprintln` with Int, Bool or String
 //     argument values, or with a string literal format containing `{}`
 //     placeholders (`{{` / `}}` escapes) and Int/Bool/String arguments
 //     (including dynamic String values). The runtime prints through Linux
 //     write(2) syscalls.
 //   * division/modulo by zero, out-of-range shift counts, out-of-bounds array
-//     indexing, failed unwraps and non-exhaustive matches jump to runtime
-//     panic stubs that print the reference runtime's message on stderr and
-//     exit 101 (the non-exhaustive match trap is this slice's fallback; the
-//     reference rejects non-exhaustive matches at compile time).
+//     indexing, out-of-bounds String indexing, negative String.repeat counts,
+//     failed unwraps and non-exhaustive matches jump to runtime panic stubs
+//     that print the reference runtime's message on stderr and exit 101 (the
+//     non-exhaustive match trap is this slice's fallback; the reference
+//     rejects non-exhaustive matches at compile time).
 //
 // Deliberately unsupported (reported as errors, never silently miscompiled):
 //   traits, impl blocks/methods/`self`/associated functions, type aliases, user
 //   generics/functions, generic structs/enums, closures/lambdas, maps/sets,
 //   Float, casts, raw pointers/unsafe, non-range/array `for` loops (e.g.
-//   `for c in "abc"`), `panic`/`assert`/`format` and other builtins, enum
-//   struct variant syntax `Rec { f: T }` (the shared parser and reference
-//   reject it), array patterns, arrays of Option/Result/struct/enum (only
-//   scalar array elements are supported), printing or comparing whole
-//   structs/enums/Option/Result values, struct/enum equality, recursive value
-//   types, `expect`/`map`/`and_then`/`map_err` and other Option/Result methods,
-//   compile-time exhaustiveness/unreachability diagnostics, functions with more
-//   than 8 parameters, and code that the simple type checker here rejects.
+//   `for c in "abc"` over String), `panic`/`assert`/`format` and other
+//   builtins, enum struct variant syntax `Rec { f: T }` (the shared parser and
+//   reference reject it), array patterns, printing whole arrays/aggregates or
+//   using `==`/ordering on arrays/structs/enums/Option/Result (structural
+//   equality is used by `Array.contains`, but the `==` operator remains
+//   scalar/String-only), recursive value types, `expect`/`map`/`and_then`/
+//   `map_err` and other Option/Result methods, Array methods other than
+//   len/push/pop/slice/contains/join (`is_empty`, `insert`, `remove`, `clear`,
+//   `reverse`, `sort`, `first`, `last`, `map`, `filter`, `reduce`, `any`, `all`,
+//   `find`), String methods other than len/slice/contains/starts_with/ends_with/
+//   split/replace/repeat/to_lower (`is_empty`, `trim`, `to_upper`,
+//   `parse_int`, `parse_float`, `chars`), compile-time exhaustiveness/
+//   unreachability diagnostics, functions with more than 8 parameters, and code
+//   that the simple type checker here rejects.
 //   Constant declarations are limited to Int/Bool/String scalar initializers
 //   made of literals, constant references and unary/binary operators: reference
 //   features such as struct/enum/array/Float constants, function calls in
@@ -190,17 +232,21 @@
 //   analysis is done by the small type checker integrated in this file
 //   (sema.hydro is not called; there are no exposed semantic tables yet).
 //
-// Memory model: strings, arrays, Option/Result boxes, struct blocks and enum
-// boxes/payload blocks created at run time (`+`, `str(...)`, array literals,
-// array/box/struct/enum clones for value copies, `push` growth buffers,
-// constructor boxes) are bump-allocated from one 64 MiB
+// Memory model: strings, arrays (including generic/nested arrays and slices),
+// Option/Result boxes, struct blocks and enum boxes/payload blocks created at
+// run time (`+`, `str(...)`, array literals, `push` growth buffers, `pop`/slice/
+// split/replace allocations, String helper results, array/box/struct/enum
+// clones for value copies, constructor boxes) are bump-allocated from one 64 MiB
 // anonymous mmap made in _start; the heap top/limit live in x19/x20. There is
 // no GC and no free: heap blocks, replaced array buffers and replacement
 // boxes are never reclaimed (fine for bounded programs like the
 // examples/fixtures in this slice, not for long-running allocation loops;
-// array and aggregate payload copying is eager, so passing arrays,
-// Option<Array<...>>, structs or enums to recursive functions allocates
-// O(size) per call).
+// array and aggregate payload copying is eager, so passing arrays (including
+// nested/aggregate element arrays), Option<Array<...>>, structs or enums to
+// recursive functions allocates O(size) per call; deep-cloning an array of
+// aggregates recursively allocates O(total nested size). String replace is
+// implemented as split+join (multiple intermediate allocations), and pop
+// clones composite elements before boxing them into Option<T>).
 // Exhausting the heap panics with "panic: out of memory" and exit 101.
 // Literal strings live in the read-only data pool and allocate nothing. An
 // array value is a pointer to a heap header { len, cap, data } (24 bytes)
@@ -232,25 +278,26 @@ import "hc_rt.hydro"
 // Type tags used by the small type checker
 // ---------------------------------------------------------------------------
 
+// Concrete value types: IDs 0..5 are the fixed scalar types. Type IDs >= 6
+// are interned/registered descriptor entries: Array<T> (kind HC_TY_ARRAY with
+// ty_a = element type; nested arrays intern recursively), Option<T> and
+// Result<T,E> (kind HC_TY_OPTION/result with payload type IDs) and user
+// structs/enums (registered first, ty_a = declaration index in flat metadata).
+// Option/Result/array descriptors are interned by scanning the type table from
+// HC_TY_BASE_COUNT.
 const HC_TY_UNIT = 0
 const HC_TY_INT = 1
 const HC_TY_BOOL = 2
 const HC_TY_STRING = 3
 const HC_TY_NEVER = 4
 const HC_TY_ERR = 5
-// Array<T> tags for the supported element types (heap-backed, single-word
-// pointer to a header { len, cap, data }).
-const HC_TY_ARRAY_INT = 6
-const HC_TY_ARRAY_BOOL = 7
-const HC_TY_ARRAY_STRING = 8
-// Option<T> and Result<T,E> type descriptors are interned in the compiler's
-// type table (see hc_ty_option/hc_ty_result) and get IDs >= 9. User-defined
-// struct and enum type IDs are registered before Option/Result interning;
-// their ty_a slot holds the declaration index in the flat metadata tables.
-const HC_TY_OPTION = 9
-const HC_TY_RESULT = 10
-const HC_TY_STRUCT = 11
-const HC_TY_ENUM = 12
+const HC_TY_BASE_COUNT = 6
+// Aggregate type kinds (kind values are independent of concrete type IDs).
+const HC_TY_ARRAY = 6
+const HC_TY_OPTION = 7
+const HC_TY_RESULT = 8
+const HC_TY_STRUCT = 9
+const HC_TY_ENUM = 10
 
 const HC_MAX_PARAMS = 8
 // Size of the anonymous mmap'd String heap created by _start (64 MiB of
@@ -314,9 +361,9 @@ struct Compiler {
     arena: *mut Int,
     root: Int,
     strings: Array<String>,
-    // Concrete type table: IDs 0..8 are the fixed scalar/array types; IDs >= 9
-    // are interned Option<T> (kind HC_TY_OPTION, a = payload) and Result<T,E>
-    // (kind HC_TY_RESULT, a = Ok type, b = Err type) instances.
+    // Concrete type table: IDs 0..5 are fixed scalar types; IDs >= 6 hold
+    // registered struct/enum types and interned Array<T> (ty_a = element),
+    // Option<T> (ty_a = payload) and Result<T,E> (ty_a = Ok, ty_b = Err).
     ty_kind: Array<Int>,
     ty_a: Array<Int>,
     ty_b: Array<Int>,
@@ -390,12 +437,18 @@ struct Compiler {
     rt_arr_get: Int,
     rt_arr_set: Int,
     rt_arr_push: Int,
+    rt_arr_pop: Int,
     rt_print_int: Int,
     rt_print_bool: Int,
     rt_print_str: Int,
     rt_str_concat: Int,
     rt_str_eq: Int,
     rt_str_cmp: Int,
+    rt_str_find_from: Int,
+    rt_str_slice: Int,
+    rt_str_index: Int,
+    rt_str_to_lower: Int,
+    rt_str_repeat: Int,
     rt_i64_to_str: Int,
     rt_bool_to_str: Int,
     rt_nl_off: Int,
@@ -408,6 +461,8 @@ struct Compiler {
     panic_unwrap_none: Int,
     panic_unwrap_err: Int,
     panic_unwrap_err_on_ok: Int,
+    panic_str_oob: Int,
+    panic_repeat_neg: Int,
     failed: Bool,
     err_line: Int,
     err_col: Int,
@@ -453,14 +508,8 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
     if k == HC_TY_STRING {
         return "String"
     }
-    if k == HC_TY_ARRAY_INT {
-        return "Array<Int>"
-    }
-    if k == HC_TY_ARRAY_BOOL {
-        return "Array<Bool>"
-    }
-    if k == HC_TY_ARRAY_STRING {
-        return "Array<String>"
+    if k == HC_TY_ARRAY {
+        return "Array<" + hc_ty_name(c, (*c).ty_a[t]) + ">"
     }
     if k == HC_TY_OPTION {
         return "Option<" + hc_ty_name(c, (*c).ty_a[t]) + ">"
@@ -481,8 +530,7 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
 }
 
 unsafe fn hc_ty_is_array(c: *mut Compiler, t: Int) -> Bool {
-    let k = hc_ty_kind(c, t)
-    return k == HC_TY_ARRAY_INT || k == HC_TY_ARRAY_BOOL || k == HC_TY_ARRAY_STRING
+    return hc_ty_kind(c, t) == HC_TY_ARRAY
 }
 
 unsafe fn hc_ty_is_option(c: *mut Compiler, t: Int) -> Bool {
@@ -654,56 +702,48 @@ unsafe fn hc_ty_result_err(c: *mut Compiler, t: Int) -> Int {
     return HC_TY_ERR
 }
 
-// True for types that may be used as a struct field, enum payload, Option
-// payload or Result Ok/Err payload in this slice: Int, Bool, String, scalar
-// arrays, Option, Result, user structs and user enums (recursively).
-// Unit/Never/errors are rejected.
+// True for types that may be used as an array element, struct field, enum
+// payload, Option payload or Result Ok/Err payload in this slice: Int, Bool,
+// String, Array<T> (recursively nested), Option, Result, user structs and user
+// enums. Unit/Never/errors are rejected.
 unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     let k = hc_ty_kind(c, t)
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING {
         return true
     }
-    if k == HC_TY_ARRAY_INT || k == HC_TY_ARRAY_BOOL || k == HC_TY_ARRAY_STRING {
-        return true
-    }
-    if k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM {
         return true
     }
     return false
 }
 
 unsafe fn hc_ty_elem(c: *mut Compiler, t: Int) -> Int {
-    let k = hc_ty_kind(c, t)
-    if k == HC_TY_ARRAY_INT {
-        return HC_TY_INT
-    }
-    if k == HC_TY_ARRAY_BOOL {
-        return HC_TY_BOOL
-    }
-    if k == HC_TY_ARRAY_STRING {
-        return HC_TY_STRING
+    if hc_ty_is_array(c, t) {
+        return (*c).ty_a[t]
     }
     return HC_TY_ERR
 }
 
-fn hc_ty_array(elem: Int) -> Int {
-    if elem == HC_TY_INT {
-        return HC_TY_ARRAY_INT
+// Intern Array<elem>: structurally equal array types share one type ID.
+unsafe fn hc_ty_array(c: *mut Compiler, elem: Int) -> Int {
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_ARRAY && (*c).ty_a[i] == elem {
+            return i
+        }
+        i += 1
     }
-    if elem == HC_TY_BOOL {
-        return HC_TY_ARRAY_BOOL
-    }
-    if elem == HC_TY_STRING {
-        return HC_TY_ARRAY_STRING
-    }
-    return HC_TY_ERR
+    (*c).ty_kind.push(HC_TY_ARRAY)
+    (*c).ty_a.push(elem)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
 }
 
 // Intern Option<payload>: return the existing concrete type ID if present,
 // otherwise append a new table entry. Interned IDs make type equality a
 // simple integer comparison.
 unsafe fn hc_ty_option(c: *mut Compiler, payload: Int) -> Int {
-    var i = 9
+    var i = HC_TY_BASE_COUNT
     while i < (*c).ty_kind.len() {
         if (*c).ty_kind[i] == HC_TY_OPTION && (*c).ty_a[i] == payload {
             return i
@@ -718,7 +758,7 @@ unsafe fn hc_ty_option(c: *mut Compiler, payload: Int) -> Int {
 
 // Intern Result<ok, err>.
 unsafe fn hc_ty_result(c: *mut Compiler, ok: Int, err: Int) -> Int {
-    var i = 9
+    var i = HC_TY_BASE_COUNT
     while i < (*c).ty_kind.len() {
         if (*c).ty_kind[i] == HC_TY_RESULT && (*c).ty_a[i] == ok && (*c).ty_b[i] == err {
             return i
@@ -778,9 +818,9 @@ fn hc_expr_kind_name(k: Int) -> String {
 }
 
 // Resolve an NK_TYPE node to one of the supported type IDs. A missing return
-// type node (0) means Unit. Supported: Int, Bool, String, Unit, Array<T> for
-// scalar T, Option<T> and Result<T,E> (payloads recursively from Int, Bool,
-// String, scalar arrays, Option and Result).
+// type node (0) means Unit. Supported: Int, Bool, String, Unit, Array<T>
+// (element can be any supported value type, including nested arrays, structs,
+// enums, Option and Result), Option<T> and Result<T,E>.
 unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     if node == 0 {
         return HC_TY_UNIT
@@ -809,11 +849,11 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if elem != HC_TY_INT && elem != HC_TY_BOOL && elem != HC_TY_STRING {
-            hc_fail(c, line, col, "unsupported array element type " + hc_ty_name(c, elem) + ": Array elements must be Int, Bool or String in this slice")
+        if !hc_ty_supported_payload(c, elem) {
+            hc_fail(c, line, col, "unsupported array element type " + hc_ty_name(c, elem) + ": array elements must be Int, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs or declared enums in this slice")
             return HC_TY_ERR
         }
-        return hc_ty_array(elem)
+        return hc_ty_array(c, elem)
     }
     if name == "Option" {
         if targs == 0 {
@@ -830,7 +870,7 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
             return HC_TY_ERR
         }
         if !hc_ty_supported_payload(c, payload) {
-            hc_fail(c, line, col, "unsupported Option payload type " + hc_ty_name(c, payload) + ": payloads must be Int, Bool, String, Array<T>, Option<T> or Result<T, E> in this slice")
+            hc_fail(c, line, col, "unsupported Option payload type " + hc_ty_name(c, payload) + ": payloads must be Int, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs or declared enums in this slice")
             return HC_TY_ERR
         }
         return hc_ty_option(c, payload)
@@ -855,11 +895,11 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
             return HC_TY_ERR
         }
         if !hc_ty_supported_payload(c, ok) {
-            hc_fail(c, line, col, "unsupported Result Ok type " + hc_ty_name(c, ok) + ": payloads must be Int, Bool, String, Array<T>, Option<T> or Result<T, E> in this slice")
+            hc_fail(c, line, col, "unsupported Result Ok type " + hc_ty_name(c, ok) + ": payloads must be Int, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs or declared enums in this slice")
             return HC_TY_ERR
         }
         if !hc_ty_supported_payload(c, err) {
-            hc_fail(c, line, col, "unsupported Result Err type " + hc_ty_name(c, err) + ": payloads must be Int, Bool, String, Array<T>, Option<T> or Result<T, E> in this slice")
+            hc_fail(c, line, col, "unsupported Result Err type " + hc_ty_name(c, err) + ": payloads must be Int, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs or declared enums in this slice")
             return HC_TY_ERR
         }
         return hc_ty_result(c, ok, err)
@@ -951,6 +991,9 @@ fn hc_reserved_type_name(name: String) -> Bool {
 // value types (the reference rejects cycles not broken by Box<T>).
 unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
     let k = hc_ty_kind(c, tid)
+    if k == HC_TY_ARRAY {
+        return hc_type_cycle_visit(c, (*c).ty_a[tid])
+    }
     if k == HC_TY_OPTION {
         return hc_type_cycle_visit(c, hc_ty_option_payload(c, tid))
     }
@@ -1739,21 +1782,26 @@ unsafe fn hc_store_field_slot(c: *mut Compiler, block_slot: Int, idx: Int, val_r
     hc_store_field_reg(c, 1, idx, val_reg)
 }
 
-// Root identifier node of an IDENT/FIELD place chain, or 0.
+// Root identifier node of an IDENT/FIELD/INDEX place chain, or 0.
 unsafe fn hc_place_root_ident(c: *mut Compiler, node: Int) -> Int {
     var cur = node
-    while cur != 0 && ast_kind( (*c).arena, cur) == NK_EXPR && ast_get( (*c).arena, cur, EX_KIND) == EK_FIELD {
-        cur = ast_get( (*c).arena, cur, EX_A)
-    }
-    if cur != 0 && ast_kind( (*c).arena, cur) == NK_EXPR && ast_get( (*c).arena, cur, EX_KIND) == EK_IDENT {
-        return cur
+    while cur != 0 && ast_kind( (*c).arena, cur) == NK_EXPR {
+        let k = ast_get( (*c).arena, cur, EX_KIND)
+        if k == EK_IDENT {
+            return cur
+        }
+        if k == EK_FIELD || k == EK_INDEX {
+            cur = ast_get( (*c).arena, cur, EX_A)
+        } else {
+            return 0
+        }
     }
     return 0
 }
 
-// Validate that the root binding of a field place is a mutable local variable.
-// Returns the root local index, -1 after reporting an error, or -2 when the
-// root is not a plain local variable identifier.
+// Validate that the root binding of a field/index place is a mutable local
+// variable. Returns the root local index, -1 after reporting an error, or -2
+// when the root is not a plain local variable identifier.
 unsafe fn hc_place_mutable_root(c: *mut Compiler, node: Int, err_node: Int, prefix: String, imm_suffix: String, iter_suffix: String) -> Int {
     let root = hc_place_root_ident(c, node)
     if root == 0 {
@@ -1777,8 +1825,10 @@ unsafe fn hc_place_mutable_root(c: *mut Compiler, node: Int, err_node: Int, pref
     return li
 }
 
-// Compile-time type of an IDENT/FIELD place expression, reporting unknown
-// variables, non-struct bases and unknown fields.
+// Compile-time type of an IDENT/FIELD/INDEX place expression, reporting
+// unknown variables, non-struct field bases, non-array/String index bases and
+// unknown fields. String index expressions type as String (assignment to them
+// is rejected separately as immutable).
 unsafe fn hc_place_type(c: *mut Compiler, node: Int) -> Int {
     let arena = (*c).arena
     if node == 0 || ast_kind(arena, node) != NK_EXPR {
@@ -1814,15 +1864,32 @@ unsafe fn hc_place_type(c: *mut Compiler, node: Int) -> Int {
         }
         return hc_type_field_type(c, bty, fi)
     }
-    hc_fail_node(c, node, "field access/assignment requires a struct variable or field chain in this slice")
+    if k == EK_INDEX {
+        let base = ast_get(arena, node, EX_A)
+        let bty = hc_place_type(c, base)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if hc_ty_is_array(c, bty) {
+            return hc_ty_elem(c, bty)
+        }
+        if bty == HC_TY_STRING {
+            return HC_TY_STRING
+        }
+        hc_fail_node(c, node, "indexing requires an array or String base, found " + hc_ty_name(c, bty))
+        return HC_TY_ERR
+    }
+    hc_fail_node(c, node, "field/index access requires a variable or place chain in this slice")
     return HC_TY_ERR
 }
 
-// Load the raw value pointer of an IDENT/FIELD place into `reg` (for a final
-// field, this loads the field value; for a struct field chain used as an
-// assignment base it yields the pointer to the enclosing struct block).
-unsafe fn hc_load_place_ptr(c: *mut Compiler, node: Int, reg: Int) {
+// Evaluate an IDENT/FIELD/INDEX place chain and leave its final value in x0.
+// Array indexing is bounds-checked; index expressions in intermediate place
+// components are evaluated left to right. Used as the base of field/index
+// assignments and as the receiver of mutating array methods.
+unsafe fn hc_load_place_value(c: *mut Compiler, node: Int) {
     let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
     let k = ast_get(arena, node, EX_KIND)
     if k == EK_IDENT {
         let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
@@ -1831,7 +1898,7 @@ unsafe fn hc_load_place_ptr(c: *mut Compiler, node: Int, reg: Int) {
             hc_fail_node(c, node, "unknown variable '" + name + "'")
             return
         }
-        hc_load_slot(c, (*c).locals[li].slot, reg)
+        hc_load_slot(c, (*c).locals[li].slot, 0)
         return
     }
     if k == EK_FIELD {
@@ -1851,11 +1918,63 @@ unsafe fn hc_load_place_ptr(c: *mut Compiler, node: Int, reg: Int) {
             hc_fail_node(c, node, "struct '" + (*c).struct_names[si] + "' has no field '" + fname + "'")
             return
         }
-        hc_load_place_ptr(c, base, reg)
-        hc_load_field_reg(c, reg, fi)
+        hc_load_place_value(c, base)
+        hc_load_field_reg(c, 0, fi)
         return
     }
-    hc_fail_node(c, node, "field access/assignment requires a struct variable or field chain in this slice")
+    if k == EK_INDEX {
+        let base = ast_get(arena, node, EX_A)
+        let idx = ast_get(arena, node, EX_B)
+        let bty = hc_place_type(c, base)
+        if (*c).failed {
+            return
+        }
+        if !hc_ty_is_array(c, bty) {
+            hc_fail_node(c, node, "indexing in a place requires an array base, found " + hc_ty_name(c, bty))
+            return
+        }
+        let bs = (*c).nslots
+        (*c).nslots = bs + 1
+        hc_load_place_value(c, base)
+        hc_store_slot(c, bs, 0)
+        let ity = hc_emit_expr(c, idx)
+        if (*c).failed {
+            return
+        }
+        if ity != HC_TY_INT && ity != HC_TY_NEVER {
+            hc_fail_node(c, idx, "array index must be Int, found " + hc_ty_name(c, ity))
+            return
+        }
+        a64_mov_reg(a, 1, 0)
+        hc_load_slot(c, bs, 0)
+        a64_bl(a, (*c).rt_arr_get)
+        return
+    }
+    hc_fail_node(c, node, "field/index access requires a variable or place chain in this slice")
+}
+
+// Validate a mutating array-method receiver (`push`, `pop`): it must be an
+// IDENT/FIELD/INDEX place chain rooted at a mutable local variable of array
+// type and must not be (part of) an array currently iterated by for-in.
+// Returns the receiver's array type ID or HC_TY_ERR after reporting.
+unsafe fn hc_mut_array_receiver(c: *mut Compiler, node: Int, recv: Int, mname: String) -> Int {
+    let li = hc_place_mutable_root(c, recv, node, "cannot mutate receiver of mutating method '" + mname + "': '", "' is immutable", "' is being iterated over by an active for loop")
+    if li == -2 {
+        hc_fail_node(c, recv, "cannot mutate receiver of mutating method '" + mname + "': expression is not a mutable place")
+        return HC_TY_ERR
+    }
+    if li < 0 {
+        return HC_TY_ERR
+    }
+    let rty = hc_place_type(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !hc_ty_is_array(c, rty) {
+        hc_fail_node(c, recv, mname + "() is only supported on arrays in this slice, found " + hc_ty_name(c, rty))
+        return HC_TY_ERR
+    }
+    return rty
 }
 
 // Emit a field read `base.field` (any expression base of struct type).
@@ -2452,9 +2571,14 @@ unsafe fn hc_array_store_const(c: *mut Compiler, arr_slot: Int, idx: Int, val_re
 // Emit an array literal `[e0, e1, ...]`. A non-empty literal infers its element
 // type from the first element unless `expected_ty` is an Array<T>; an empty
 // literal requires an expected Array<T> (annotation, assignment target,
-// function argument/return type, or a direct function-body tail). Elements are
-// evaluated left to right; all must have the same scalar element type. The
-// array is heap-allocated (bump allocator, never freed).
+// function argument/return type, push/contains argument, struct field/enum
+// payload, array-literal element, or a direct control-flow/function-body tail).
+// Expected element types propagate into nested literals and Option/Result
+// constructors, allowing typed empty arrays at any nesting depth. Elements are
+// evaluated left to right; all must have the same supported value type, and
+// non-fresh aggregate elements (nested arrays, structs, enums, Option/Result)
+// are deep-cloned into the array. The array is heap-allocated (bump allocator,
+// never freed).
 unsafe fn hc_emit_array_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -2487,14 +2611,20 @@ unsafe fn hc_emit_array_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> In
     while cur != 0 {
         let enode = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
-        let ety = hc_emit_expr(c, enode)
+        var ety = HC_TY_ERR
+        if elem_ty != HC_TY_ERR {
+            // Expected element type propagates into nested literals and
+            // Option/Result constructors (e.g. Array<Array<Int>> = [[], []]).
+            ety = hc_emit_expr_expected(c, enode, elem_ty)
+        } else {
+            ety = hc_emit_expr(c, enode)
+        }
         if (*c).failed {
             return HC_TY_ERR
         }
         if elem_ty == HC_TY_ERR {
-            // Infer from the first element; nested arrays are not supported.
-            if ety != HC_TY_INT && ety != HC_TY_BOOL && ety != HC_TY_STRING {
-                hc_fail_node(c, enode, "array literals in this slice support only Int, Bool or String elements, found " + hc_ty_name(c, ety))
+            if ety == HC_TY_NEVER || !hc_ty_supported_payload(c, ety) {
+                hc_fail_node(c, enode, "array literal elements must be value types (Int, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs or declared enums) in this slice, found " + hc_ty_name(c, ety))
                 return HC_TY_ERR
             }
             elem_ty = ety
@@ -2502,11 +2632,17 @@ unsafe fn hc_emit_array_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> In
             hc_fail_node(c, enode, "array literal element " + str(i + 1) + " has type " + hc_ty_name(c, ety) + ", expected " + hc_ty_name(c, elem_ty))
             return HC_TY_ERR
         }
+        // Elements are owned by the array: deep-clone non-fresh aggregates
+        // (nested arrays, structs, enums, Option/Result); fresh literals and
+        // constructors already own a unique value.
+        if hc_ty_is_composite(c, elem_ty) && !hc_expr_is_fresh_composite(c, enode) {
+            hc_emit_clone_value(c, elem_ty)
+        }
         hc_array_store_const(c, arr_slot, i, 0)
         i += 1
     }
     hc_load_slot(c, arr_slot, 0)
-    return hc_ty_array(elem_ty)
+    return hc_ty_array(c, elem_ty)
 }
 
 // True if `node` is a fresh expression that already owns a newly allocated
@@ -2560,7 +2696,72 @@ unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
 unsafe fn hc_emit_clone_value(c: *mut Compiler, ty: Int) {
     let a = addr_of_mut( (*c).asm)
     if hc_ty_is_array(c, ty) {
-        a64_bl(a, (*c).rt_arr_clone)
+        let elem = hc_ty_elem(c, ty)
+        if !hc_ty_is_composite(c, elem) {
+            // Scalar/String elements: shallow slot copy is a deep value copy
+            // (Strings are immutable byte strings shared by pointer).
+            a64_bl(a, (*c).rt_arr_clone)
+            return
+        }
+        // Aggregate/nested elements: allocate a fresh header + data buffer and
+        // recursively deep-clone every element slot.
+        let src_slot = (*c).nslots
+        (*c).nslots = src_slot + 1
+        let len_slot = (*c).nslots
+        (*c).nslots = len_slot + 1
+        let dst_slot = (*c).nslots
+        (*c).nslots = dst_slot + 1
+        let idx_slot = (*c).nslots
+        (*c).nslots = idx_slot + 1
+        hc_store_slot(c, src_slot, 0)
+        hc_load_slot(c, src_slot, 1)
+        a64_ldr_off(a, 2, 1, 0)
+        hc_store_slot(c, len_slot, 2)
+        a64_mov_imm(a, 0, 24)
+        a64_bl(a, (*c).rt_alloc)
+        hc_store_slot(c, dst_slot, 0)
+        hc_load_slot(c, len_slot, 2)
+        hc_load_slot(c, dst_slot, 3)
+        a64_str_off(a, 2, 3, 0)
+        a64_str_off(a, 2, 3, 8)
+        hc_load_slot(c, len_slot, 0)
+        a64_add_reg(a, 0, 0, 0)
+        a64_add_reg(a, 0, 0, 0)
+        a64_add_reg(a, 0, 0, 0)
+        a64_bl(a, (*c).rt_alloc)
+        hc_load_slot(c, dst_slot, 1)
+        a64_str_off(a, 0, 1, 16)
+        a64_mov_imm(a, 0, 0)
+        hc_store_slot(c, idx_slot, 0)
+        let loop_top = a64_here(a)
+        hc_load_slot(c, idx_slot, 0)
+        hc_load_slot(c, len_slot, 1)
+        a64_cmp(a, 0, 1)
+        let done_b = a64_bcond_ph(a, 10) // b.ge done
+        hc_load_slot(c, src_slot, 1)
+        a64_ldr_off(a, 1, 1, 16)
+        hc_load_slot(c, idx_slot, 2)
+        a64_add_reg(a, 3, 2, 2)
+        a64_add_reg(a, 3, 3, 3)
+        a64_add_reg(a, 3, 3, 3)
+        a64_add_reg(a, 1, 1, 3)
+        a64_ldr_off(a, 0, 1, 0)
+        hc_emit_clone_value(c, elem)
+        hc_load_slot(c, dst_slot, 1)
+        a64_ldr_off(a, 1, 1, 16)
+        hc_load_slot(c, idx_slot, 2)
+        a64_add_reg(a, 3, 2, 2)
+        a64_add_reg(a, 3, 3, 3)
+        a64_add_reg(a, 3, 3, 3)
+        a64_add_reg(a, 1, 1, 3)
+        a64_str_off(a, 0, 1, 0)
+        hc_load_slot(c, idx_slot, 0)
+        a64_add_imm(a, 0, 0, 1)
+        hc_store_slot(c, idx_slot, 0)
+        a64_b(a, loop_top)
+        let done_pos = a64_here(a)
+        a64_patch_bcond(a, done_b, done_pos, 10)
+        hc_load_slot(c, dst_slot, 0)
         return
     }
     if hc_ty_is_option(c, ty) {
@@ -3617,23 +3818,31 @@ unsafe fn hc_emit_index_read(c: *mut Compiler, node: Int) -> Int {
     if (*c).failed {
         return HC_TY_ERR
     }
-    if !hc_ty_is_array(c, bty) {
-        hc_fail_node(c, node, "indexing is only supported on arrays in this slice, found " + hc_ty_name(c, bty))
+    if !hc_ty_is_array(c, bty) && bty != HC_TY_STRING {
+        hc_fail_node(c, node, "indexing is only supported on arrays and Strings in this slice, found " + hc_ty_name(c, bty))
         return HC_TY_ERR
     }
-    a64_str_pre_sp(a, 0)
+    let bs = (*c).nslots
+    (*c).nslots = bs + 1
+    hc_store_slot(c, bs, 0)
     let ity = hc_emit_expr(c, idx)
     if (*c).failed {
         return HC_TY_ERR
     }
-    if ity != HC_TY_INT {
-        hc_fail_node(c, idx, "array index must be Int, found " + hc_ty_name(c, ity))
+    if ity != HC_TY_INT && ity != HC_TY_NEVER {
+        if bty == HC_TY_STRING {
+            hc_fail_node(c, idx, "string index must be Int, found " + hc_ty_name(c, ity))
+        } else {
+            hc_fail_node(c, idx, "array index must be Int, found " + hc_ty_name(c, ity))
+        }
         return HC_TY_ERR
     }
-    a64_ldr_post_sp(a, 1) // x1 = array, x0 = index
-    a64_mov_reg(a, 2, 0)
-    a64_mov_reg(a, 0, 1)
-    a64_mov_reg(a, 1, 2)
+    a64_mov_reg(a, 1, 0) // index
+    hc_load_slot(c, bs, 0) // array/String pointer
+    if bty == HC_TY_STRING {
+        a64_bl(a, (*c).rt_str_index)
+        return HC_TY_STRING
+    }
     a64_bl(a, (*c).rt_arr_get)
     return hc_ty_elem(c, bty)
 }
@@ -3797,9 +4006,11 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
 }
 
 // Assignment to a struct field: `s.f = v`, `s.f += v`, ..., including nested
-// field chains `s.inner.f` rooted at a mutable local variable. The RHS of `=`
-// is evaluated after the base path is validated and cloned if it is a
-// non-fresh aggregate; compound assignments support Int fields and `+=` on
+// chains through fields and array elements (`s.inner.f`, `arr[i].x`,
+// `m[i].p.x`) rooted at a mutable local variable. The base place is evaluated
+// (including index expressions/bounds checks) before the RHS; the RHS of `=`
+// receives the field type as expected type and is deep-cloned if it is a
+// non-fresh aggregate. Compound assignments support Int fields and `+=` on
 // String fields.
 unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     let arena = (*c).arena
@@ -3808,14 +4019,6 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     let rhs = ast_get(arena, node, EX_B)
     let base = ast_get(arena, target, EX_A)
     let fname = (*c).strings[ast_get(arena, target, EX_OP)]
-    let li = hc_place_mutable_root(c, target, target, "cannot mutate assignment target: '", "' is immutable", "' is being iterated over by an active for loop")
-    if li == -2 {
-        hc_fail_node(c, target, "field assignment requires a local struct variable base in this slice")
-        return HC_TY_ERR
-    }
-    if li < 0 {
-        return HC_TY_ERR
-    }
     let bty = hc_place_type(c, base)
     if (*c).failed {
         return HC_TY_ERR
@@ -3831,6 +4034,19 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         return HC_TY_ERR
     }
     let fty = hc_type_field_type(c, bty, fi)
+    let li = hc_place_mutable_root(c, target, target, "cannot mutate assignment target: '", "' is immutable", "' is being iterated over by an active for loop")
+    if li == -2 {
+        hc_fail_node(c, target, "cannot mutate assignment target: expression is not a mutable place")
+        return HC_TY_ERR
+    }
+    if li < 0 {
+        return HC_TY_ERR
+    }
+    // Evaluate the base place pointer once into a temp slot before the RHS.
+    let bs = (*c).nslots
+    (*c).nslots = bs + 1
+    hc_load_place_value(c, base)
+    hc_store_slot(c, bs, 0)
     if op == "=" {
         let rty = hc_emit_expr_expected(c, rhs, fty)
         if (*c).failed {
@@ -3846,7 +4062,7 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         let rs = (*c).nslots
         (*c).nslots = rs + 1
         hc_store_slot(c, rs, 0)
-        hc_load_place_ptr(c, base, 1)
+        hc_load_slot(c, bs, 1)
         hc_load_slot(c, rs, 0)
         hc_store_field_reg(c, 1, fi, 0)
         return HC_TY_UNIT
@@ -3865,14 +4081,10 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         hc_fail_node(c, node, "compound assignment '" + op + "' requires an Int or String field; '" + fname + "' has type " + hc_ty_name(c, fty))
         return HC_TY_ERR
     }
-    let ps = (*c).nslots
-    (*c).nslots = ps + 1
-    hc_load_place_ptr(c, base, 1)
-    hc_store_slot(c, ps, 1)
-    hc_load_slot(c, ps, 1)
+    hc_load_slot(c, bs, 1)
     hc_load_field_into(c, 1, fi, 0)
     a64_str_pre_sp(a, 0)
-    let rty = hc_emit_expr(c, rhs)
+    let rty = hc_emit_expr_expected(c, rhs, fty)
     if (*c).failed {
         return HC_TY_ERR
     }
@@ -3880,14 +4092,16 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     if (*c).failed {
         return HC_TY_ERR
     }
-    hc_store_field_slot(c, ps, fi, 0)
+    hc_store_field_slot(c, bs, fi, 0)
     return HC_TY_UNIT
 }
 
-// Assignment to an array element: `a[i] = v`, `a[i] += v`, ... The base must
-// be a mutable local array variable that is not being iterated by an active
-// for loop. The base pointer and index are evaluated once into temporary
-// frame slots and reused for the read/modify/write of compound assignments.
+// Assignment to an array element: `a[i] = v`, `a[i] += v`, ... where the base
+// can be any mutable place chain (local array, field, nested array element).
+// The base place pointer and index are evaluated once before the RHS and
+// reused for the read/modify/write of compound assignments. Element assignment
+// deep-clones non-fresh aggregate RHS values; compound assignments support Int
+// elements and `+=` on String elements.
 unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -3895,50 +4109,24 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     let rhs = ast_get(arena, node, EX_B)
     let base = ast_get(arena, target, EX_A)
     let idx = ast_get(arena, target, EX_B)
-    var base_ty = HC_TY_ERR
-    let bkind = ast_get(arena, base, EX_KIND)
-    if bkind == EK_IDENT {
-        let name = (*c).strings[ast_get(arena, base, EX_STR_VALUE)]
-        let li = hc_find_local(c, name)
-        if li < 0 {
-            hc_fail_node(c, base, "assignment to unknown variable '" + name + "'")
-            return HC_TY_ERR
-        }
-        let lv = (*c).locals[li]
-        if !hc_ty_is_array(c, lv.ty) {
-            hc_fail_node(c, target, "indexed assignment requires an array variable; '" + name + "' has type " + hc_ty_name(c, lv.ty))
-            return HC_TY_ERR
-        }
-        if !lv.mutable {
-            hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is immutable")
-            return HC_TY_ERR
-        }
-        if hc_slot_in_iters(c, lv.slot) {
-            hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is being iterated over by an active for loop")
-            return HC_TY_ERR
-        }
-        base_ty = lv.ty
-        hc_load_slot(c, lv.slot, 0)
-    } else if bkind == EK_FIELD {
-        let li2 = hc_place_mutable_root(c, base, target, "cannot mutate assignment target: '", "' is immutable", "' is being iterated over by an active for loop")
-        if li2 == -2 {
-            hc_fail_node(c, target, "indexed assignment requires a local array variable or struct field base in this slice")
-            return HC_TY_ERR
-        }
-        if li2 < 0 {
-            return HC_TY_ERR
-        }
-        base_ty = hc_place_type(c, base)
-        if (*c).failed {
-            return HC_TY_ERR
-        }
-        if !hc_ty_is_array(c, base_ty) {
-            hc_fail_node(c, target, "indexed assignment requires an array base, found " + hc_ty_name(c, base_ty))
-            return HC_TY_ERR
-        }
-        hc_load_place_ptr(c, base, 0)
-    } else {
-        hc_fail_node(c, target, "indexed assignment requires a local array variable or struct field base in this slice")
+    let base_ty = hc_place_type(c, base)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if base_ty == HC_TY_STRING {
+        hc_fail_node(c, target, "strings are immutable; cannot assign to a string index")
+        return HC_TY_ERR
+    }
+    if !hc_ty_is_array(c, base_ty) {
+        hc_fail_node(c, target, "indexed assignment requires an array base, found " + hc_ty_name(c, base_ty))
+        return HC_TY_ERR
+    }
+    let li = hc_place_mutable_root(c, target, target, "cannot mutate assignment target: '", "' is immutable", "' is being iterated over by an active for loop")
+    if li == -2 {
+        hc_fail_node(c, target, "cannot mutate assignment target: expression is not a mutable place")
+        return HC_TY_ERR
+    }
+    if li < 0 {
         return HC_TY_ERR
     }
     let elem_ty = hc_ty_elem(c, base_ty)
@@ -3946,6 +4134,7 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     (*c).nslots = sa + 1
     let sb = (*c).nslots
     (*c).nslots = sb + 1
+    hc_load_place_value(c, base)
     hc_store_slot(c, sa, 0)
     let ity = hc_emit_expr(c, idx)
     if (*c).failed {
@@ -3957,7 +4146,7 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     }
     hc_store_slot(c, sb, 0)
     if op == "=" {
-        let rty = hc_emit_expr(c, rhs)
+        let rty = hc_emit_expr_expected(c, rhs, elem_ty)
         if (*c).failed {
             return HC_TY_ERR
         }
@@ -3965,36 +4154,20 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
             hc_fail_node(c, node, "assignment to array element type mismatch: expected " + hc_ty_name(c, elem_ty) + ", found " + hc_ty_name(c, rty))
             return HC_TY_ERR
         }
-        a64_mov_reg(a, 2, 0) // value
-        hc_load_slot(c, sb, 1) // index
-        hc_load_slot(c, sa, 0) // array
+        if hc_ty_is_composite(c, elem_ty) && !hc_expr_is_fresh_composite(c, rhs) {
+            hc_emit_clone_value(c, elem_ty)
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        hc_load_slot(c, sb, 1)
+        hc_load_slot(c, sa, 0)
+        hc_load_slot(c, rs, 2)
         a64_bl(a, (*c).rt_arr_set)
         return HC_TY_UNIT
     }
-    // Compound assignment: map the operator, read the old element, apply the
-    // binary op to the new right-hand side, then store the result.
-    var base_op = ""
-    if op == "+=" {
-        base_op = "+"
-    } else if op == "-=" {
-        base_op = "-"
-    } else if op == "*=" {
-        base_op = "*"
-    } else if op == "/=" {
-        base_op = "/"
-    } else if op == "%=" {
-        base_op = "%"
-    } else if op == "&=" {
-        base_op = "&"
-    } else if op == "|=" {
-        base_op = "|"
-    } else if op == "^=" {
-        base_op = "^"
-    } else if op == "<<=" {
-        base_op = "<<"
-    } else if op == ">>=" {
-        base_op = ">>"
-    } else {
+    let base_op = hc_compound_base_op(op)
+    if base_op == "" {
         hc_fail_node(c, node, "unsupported assignment operator '" + op + "' in this slice")
         return HC_TY_ERR
     }
@@ -4010,8 +4183,8 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     hc_load_slot(c, sa, 0)
     hc_load_slot(c, sb, 1)
     a64_bl(a, (*c).rt_arr_get)
-    a64_str_pre_sp(a, 0) // push the old element value
-    let rty = hc_emit_expr(c, rhs)
+    a64_str_pre_sp(a, 0)
+    let rty = hc_emit_expr_expected(c, rhs, elem_ty)
     if (*c).failed {
         return HC_TY_ERR
     }
@@ -4314,11 +4487,629 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     return (*c).fn_ret[fidx]
 }
 
+// Emit `arr.join(sep)` where `arr_slot` holds an Array<String> pointer and
+// `sep_slot` holds a String pointer. Leaves the joined String in x0. The loop
+// uses the existing byte-wise String concat helper, preserving NUL/UTF-8
+// bytes; an empty array yields the empty String.
+unsafe fn hc_emit_join_slots(c: *mut Compiler, arr_slot: Int, sep_slot: Int) {
+    let a = addr_of_mut( (*c).asm)
+    let res_slot = (*c).nslots
+    (*c).nslots = res_slot + 1
+    let i_slot = (*c).nslots
+    (*c).nslots = i_slot + 1
+    let elem_slot = (*c).nslots
+    (*c).nslots = elem_slot + 1
+    let len_slot = (*c).nslots
+    (*c).nslots = len_slot + 1
+    let empty_off = a64_add_string(a, "")
+    a64_emit_addr(a, 0, empty_off)
+    hc_store_slot(c, res_slot, 0)
+    hc_load_slot(c, arr_slot, 1)
+    a64_ldr_off(a, 1, 1, 0)
+    hc_store_slot(c, len_slot, 1)
+    a64_mov_imm(a, 0, 0)
+    hc_store_slot(c, i_slot, 0)
+    let top = a64_here(a)
+    hc_load_slot(c, i_slot, 0)
+    hc_load_slot(c, len_slot, 1)
+    a64_cmp(a, 0, 1)
+    let done = a64_bcond_ph(a, 10) // b.ge done
+    hc_load_slot(c, i_slot, 0)
+    let zero_i = a64_cbz_ph(a, 0)
+    hc_load_slot(c, res_slot, 0)
+    hc_load_slot(c, sep_slot, 1)
+    a64_bl(a, (*c).rt_str_concat)
+    hc_store_slot(c, res_slot, 0)
+    let skip_sep = a64_here(a)
+    a64_patch_cbz(a, zero_i, skip_sep, 0)
+    hc_load_slot(c, arr_slot, 0)
+    hc_load_slot(c, i_slot, 1)
+    a64_bl(a, (*c).rt_arr_get)
+    hc_store_slot(c, elem_slot, 0)
+    hc_load_slot(c, res_slot, 0)
+    hc_load_slot(c, elem_slot, 1)
+    a64_bl(a, (*c).rt_str_concat)
+    hc_store_slot(c, res_slot, 0)
+    hc_load_slot(c, i_slot, 0)
+    a64_add_imm(a, 0, 0, 1)
+    hc_store_slot(c, i_slot, 0)
+    a64_b(a, top)
+    let done_pos = a64_here(a)
+    a64_patch_bcond(a, done, done_pos, 10)
+    hc_load_slot(c, res_slot, 0)
+}
+
+// Emit `str.split(sep)` where the slots hold String pointers. Leaves a fresh
+// Array<String> in x0. An empty separator splits into one single-byte String
+// per byte (empty string => empty array); a non-empty separator performs
+// non-overlapping left-to-right splits, keeping empty fields (including a
+// trailing empty field). NUL/UTF-8 bytes are treated as ordinary bytes.
+unsafe fn hc_emit_str_split_slots(c: *mut Compiler, str_slot: Int, sep_slot: Int) {
+    let a = addr_of_mut( (*c).asm)
+    let slen_slot = (*c).nslots
+    (*c).nslots = slen_slot + 1
+    let seplen_slot = (*c).nslots
+    (*c).nslots = seplen_slot + 1
+    let arr_slot = (*c).nslots
+    (*c).nslots = arr_slot + 1
+    let count_slot = (*c).nslots
+    (*c).nslots = count_slot + 1
+    let pos_slot = (*c).nslots
+    (*c).nslots = pos_slot + 1
+    let idx_slot = (*c).nslots
+    (*c).nslots = idx_slot + 1
+    let out_slot = (*c).nslots
+    (*c).nslots = out_slot + 1
+    let piece_slot = (*c).nslots
+    (*c).nslots = piece_slot + 1
+    let i_slot = (*c).nslots
+    (*c).nslots = i_slot + 1
+    hc_load_slot(c, str_slot, 0)
+    a64_ldur(a, 0, 0,-8)
+    hc_store_slot(c, slen_slot, 0)
+    hc_load_slot(c, sep_slot, 0)
+    a64_ldur(a, 0, 0,-8)
+    hc_store_slot(c, seplen_slot, 0)
+    hc_load_slot(c, seplen_slot, 0)
+    let sep_nonempty = a64_cbnz_ph(a, 0)
+    // ---- separator empty: split into single-byte Strings ----
+    hc_load_slot(c, slen_slot, 0)
+    a64_mov_reg(a, 1, 0)
+    a64_bl(a, (*c).rt_arr_new)
+    hc_store_slot(c, arr_slot, 0)
+    a64_mov_imm(a, 0, 0)
+    hc_store_slot(c, i_slot, 0)
+    let byte_loop = a64_here(a)
+    hc_load_slot(c, i_slot, 0)
+    hc_load_slot(c, slen_slot, 1)
+    a64_cmp(a, 0, 1)
+    let byte_done = a64_bcond_ph(a, 10) // b.ge
+    hc_load_slot(c, str_slot, 0)
+    hc_load_slot(c, i_slot, 1)
+    a64_bl(a, (*c).rt_str_index)
+    hc_store_slot(c, piece_slot, 0)
+    hc_load_slot(c, arr_slot, 0)
+    hc_load_slot(c, i_slot, 1)
+    hc_load_slot(c, piece_slot, 2)
+    a64_bl(a, (*c).rt_arr_set)
+    hc_load_slot(c, i_slot, 0)
+    a64_add_imm(a, 0, 0, 1)
+    hc_store_slot(c, i_slot, 0)
+    a64_b(a, byte_loop)
+    let byte_done_pos = a64_here(a)
+    a64_patch_bcond(a, byte_done, byte_done_pos, 10)
+    hc_load_slot(c, arr_slot, 0)
+    let byte_done_b = a64_b_ph(a)
+    // ---- non-empty separator: count fields, allocate, fill ----
+    let nonempty_pos = a64_here(a)
+    a64_patch_cbnz(a, sep_nonempty, nonempty_pos, 0)
+    a64_mov_imm(a, 0, 1)
+    hc_store_slot(c, count_slot, 0)
+    a64_mov_imm(a, 0, 0)
+    hc_store_slot(c, pos_slot, 0)
+    let count_loop = a64_here(a)
+    hc_load_slot(c, str_slot, 0)
+    hc_load_slot(c, sep_slot, 1)
+    hc_load_slot(c, pos_slot, 2)
+    a64_bl(a, (*c).rt_str_find_from)
+    hc_store_slot(c, idx_slot, 0)
+    hc_load_slot(c, idx_slot, 0)
+    a64_cmp_imm(a, 0, 0)
+    let count_notfound = a64_bcond_ph(a, 11) // b.lt
+    hc_load_slot(c, count_slot, 0)
+    a64_add_imm(a, 0, 0, 1)
+    hc_store_slot(c, count_slot, 0)
+    hc_load_slot(c, idx_slot, 0)
+    hc_load_slot(c, seplen_slot, 1)
+    a64_add_reg(a, 0, 0, 1)
+    hc_store_slot(c, pos_slot, 0)
+    a64_b(a, count_loop)
+    let count_done = a64_here(a)
+    a64_patch_bcond(a, count_notfound, count_done, 11)
+    hc_load_slot(c, count_slot, 0)
+    a64_mov_reg(a, 1, 0)
+    a64_bl(a, (*c).rt_arr_new)
+    hc_store_slot(c, arr_slot, 0)
+    a64_mov_imm(a, 0, 0)
+    hc_store_slot(c, out_slot, 0)
+    hc_store_slot(c, pos_slot, 0)
+    let fill_loop = a64_here(a)
+    hc_load_slot(c, str_slot, 0)
+    hc_load_slot(c, sep_slot, 1)
+    hc_load_slot(c, pos_slot, 2)
+    a64_bl(a, (*c).rt_str_find_from)
+    hc_store_slot(c, idx_slot, 0)
+    hc_load_slot(c, idx_slot, 0)
+    a64_cmp_imm(a, 0, 0)
+    let fill_notfound = a64_bcond_ph(a, 11) // b.lt -> final piece
+    hc_load_slot(c, str_slot, 0)
+    hc_load_slot(c, pos_slot, 1)
+    hc_load_slot(c, idx_slot, 2)
+    a64_bl(a, (*c).rt_str_slice)
+    hc_store_slot(c, piece_slot, 0)
+    hc_load_slot(c, arr_slot, 0)
+    hc_load_slot(c, out_slot, 1)
+    hc_load_slot(c, piece_slot, 2)
+    a64_bl(a, (*c).rt_arr_set)
+    hc_load_slot(c, out_slot, 0)
+    a64_add_imm(a, 0, 0, 1)
+    hc_store_slot(c, out_slot, 0)
+    hc_load_slot(c, idx_slot, 0)
+    hc_load_slot(c, seplen_slot, 1)
+    a64_add_reg(a, 0, 0, 1)
+    hc_store_slot(c, pos_slot, 0)
+    a64_b(a, fill_loop)
+    let final_piece = a64_here(a)
+    a64_patch_bcond(a, fill_notfound, final_piece, 11)
+    hc_load_slot(c, str_slot, 0)
+    hc_load_slot(c, pos_slot, 1)
+    hc_load_slot(c, slen_slot, 2)
+    a64_bl(a, (*c).rt_str_slice)
+    hc_store_slot(c, piece_slot, 0)
+    hc_load_slot(c, arr_slot, 0)
+    hc_load_slot(c, out_slot, 1)
+    hc_load_slot(c, piece_slot, 2)
+    a64_bl(a, (*c).rt_arr_set)
+    hc_load_slot(c, arr_slot, 0)
+    let done_pos = a64_here(a)
+    a64_patch_b(a, byte_done_b, done_pos)
+}
+
+// Emit Array<T>.slice(start, end) with the reference clamp rules and a deep
+// copy of each element. `arr_slot` holds the source array pointer, `s1`/`s2`
+// hold start/end; leaves the fresh slice array in x0 and returns its type.
+unsafe fn hc_emit_array_slice_slots(c: *mut Compiler, arr_slot: Int, s1: Int, s2: Int, arr_ty: Int) -> Int {
+    let a = addr_of_mut( (*c).asm)
+    let elem_ty = hc_ty_elem(c, arr_ty)
+    let newlen_slot = (*c).nslots
+    (*c).nslots = newlen_slot + 1
+    let dst_slot = (*c).nslots
+    (*c).nslots = dst_slot + 1
+    let i_slot = (*c).nslots
+    (*c).nslots = i_slot + 1
+    let val_slot = (*c).nslots
+    (*c).nslots = val_slot + 1
+    // Clamp start < 0 to 0.
+    hc_load_slot(c, s1, 0)
+    a64_cmp_imm(a, 0, 0)
+    let st_ge = a64_bcond_ph(a, 10)
+    a64_mov_imm(a, 0, 0)
+    let st_ge_pos = a64_here(a)
+    a64_patch_bcond(a, st_ge, st_ge_pos, 10)
+    hc_store_slot(c, s1, 0)
+    // Clamp end < 0 to 0.
+    hc_load_slot(c, s2, 0)
+    a64_cmp_imm(a, 0, 0)
+    let en_ge = a64_bcond_ph(a, 10)
+    a64_mov_imm(a, 0, 0)
+    let en_ge_pos = a64_here(a)
+    a64_patch_bcond(a, en_ge, en_ge_pos, 10)
+    hc_store_slot(c, s2, 0)
+    // Clamp end > len to len.
+    hc_load_slot(c, arr_slot, 1)
+    a64_ldr_off(a, 1, 1, 0)
+    hc_load_slot(c, s2, 0)
+    a64_cmp(a, 0, 1)
+    let en_le = a64_bcond_ph(a, 13)
+    a64_mov_reg(a, 0, 1)
+    let en_le_pos = a64_here(a)
+    a64_patch_bcond(a, en_le, en_le_pos, 13)
+    hc_store_slot(c, s2, 0)
+    // start > end => start = end (empty slice).
+    hc_load_slot(c, s1, 0)
+    hc_load_slot(c, s2, 1)
+    a64_cmp(a, 0, 1)
+    let st_le = a64_bcond_ph(a, 13)
+    a64_mov_reg(a, 0, 1)
+    let st_le_pos = a64_here(a)
+    a64_patch_bcond(a, st_le, st_le_pos, 13)
+    hc_store_slot(c, s1, 0)
+    hc_load_slot(c, s2, 0)
+    hc_load_slot(c, s1, 1)
+    a64_sub_reg(a, 0, 0, 1)
+    hc_store_slot(c, newlen_slot, 0)
+    hc_load_slot(c, newlen_slot, 0)
+    a64_mov_reg(a, 1, 0)
+    a64_bl(a, (*c).rt_arr_new)
+    hc_store_slot(c, dst_slot, 0)
+    a64_mov_imm(a, 0, 0)
+    hc_store_slot(c, i_slot, 0)
+    let loop_top = a64_here(a)
+    hc_load_slot(c, i_slot, 0)
+    hc_load_slot(c, newlen_slot, 1)
+    a64_cmp(a, 0, 1)
+    let done = a64_bcond_ph(a, 10)
+    hc_load_slot(c, arr_slot, 0)
+    hc_load_slot(c, s1, 1)
+    hc_load_slot(c, i_slot, 2)
+    a64_add_reg(a, 1, 1, 2)
+    a64_bl(a, (*c).rt_arr_get)
+    if hc_ty_is_composite(c, elem_ty) {
+        hc_emit_clone_value(c, elem_ty)
+    }
+    hc_store_slot(c, val_slot, 0)
+    hc_load_slot(c, dst_slot, 0)
+    hc_load_slot(c, i_slot, 1)
+    hc_load_slot(c, val_slot, 2)
+    a64_bl(a, (*c).rt_arr_set)
+    hc_load_slot(c, i_slot, 0)
+    a64_add_imm(a, 0, 0, 1)
+    hc_store_slot(c, i_slot, 0)
+    a64_b(a, loop_top)
+    let done_pos = a64_here(a)
+    a64_patch_bcond(a, done, done_pos, 10)
+    hc_load_slot(c, dst_slot, 0)
+    return arr_ty
+}
+
+// Emit structural equality of the values in frame slots `aslot` and `bslot`
+// with static type `ty`, leaving x0 = 1 when equal and 0 otherwise. Covers
+// Int, Bool, String (byte equality), Array<T> (length + element-wise), struct
+// (field-wise), Option/Result (tag + payload), and enum (tag + active variant
+// payload fields); comparisons are byte-wise and arrays/Option/Result/struct/
+// enum are recursive. Used by Array.contains; it does not mutate or allocate.
+unsafe fn hc_emit_eq_slots(c: *mut Compiler, ty: Int, aslot: Int, bslot: Int) {
+    let a = addr_of_mut( (*c).asm)
+    if ty == HC_TY_INT || ty == HC_TY_BOOL {
+        hc_load_slot(c, aslot, 0)
+        hc_load_slot(c, bslot, 1)
+        a64_cmp(a, 0, 1)
+        a64_cset(a, 0, 0) // EQ
+        return
+    }
+    if ty == HC_TY_STRING {
+        hc_load_slot(c, aslot, 0)
+        hc_load_slot(c, bslot, 1)
+        a64_bl(a, (*c).rt_str_eq)
+        return
+    }
+    if hc_ty_is_array(c, ty) {
+        let elem = hc_ty_elem(c, ty)
+        let ia = (*c).nslots
+        (*c).nslots = ia + 1
+        let ib = (*c).nslots
+        (*c).nslots = ib + 1
+        let ea = (*c).nslots
+        (*c).nslots = ea + 1
+        let eb = (*c).nslots
+        (*c).nslots = eb + 1
+        let idx = (*c).nslots
+        (*c).nslots = idx + 1
+        hc_load_slot(c, aslot, 0)
+        hc_store_slot(c, ia, 0)
+        hc_load_slot(c, bslot, 0)
+        hc_store_slot(c, ib, 0)
+        hc_load_slot(c, ia, 0)
+        a64_ldr_off(a, 1, 0, 0) // len a
+        hc_load_slot(c, ib, 0)
+        a64_ldr_off(a, 2, 0, 0) // len b
+        a64_cmp(a, 1, 2)
+        let eqlen = a64_bcond_ph(a, 0) // b.eq
+        a64_mov_imm(a, 0, 0)
+        let false_b = a64_b_ph(a)
+        let eqlen_pos = a64_here(a)
+        a64_patch_bcond(a, eqlen, eqlen_pos, 0)
+        a64_mov_imm(a, 0, 0)
+        hc_store_slot(c, idx, 0)
+        let loop_top = a64_here(a)
+        hc_load_slot(c, idx, 0)
+        hc_load_slot(c, ia, 1)
+        a64_ldr_off(a, 1, 1, 0)
+        a64_cmp(a, 0, 1)
+        let all_eq = a64_bcond_ph(a, 10) // b.ge done
+        hc_load_slot(c, ia, 0)
+        hc_load_slot(c, idx, 1)
+        a64_bl(a, (*c).rt_arr_get)
+        hc_store_slot(c, ea, 0)
+        hc_load_slot(c, ib, 0)
+        hc_load_slot(c, idx, 1)
+        a64_bl(a, (*c).rt_arr_get)
+        hc_store_slot(c, eb, 0)
+        hc_emit_eq_slots(c, elem, ea, eb)
+        let mismatch = a64_cbz_ph(a, 0)
+        hc_load_slot(c, idx, 0)
+        a64_add_imm(a, 0, 0, 1)
+        hc_store_slot(c, idx, 0)
+        a64_b(a, loop_top)
+        let all_eq_pos = a64_here(a)
+        a64_patch_bcond(a, all_eq, all_eq_pos, 10)
+        a64_mov_imm(a, 0, 1)
+        let true_b = a64_b_ph(a)
+        let false_pos = a64_here(a)
+        a64_patch_b(a, false_b, false_pos)
+        a64_patch_cbz(a, mismatch, false_pos, 0)
+        a64_mov_imm(a, 0, 0)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, true_b, done_pos)
+        return
+    }
+    var fails: Array<Int> = []
+    if hc_ty_is_struct(c, ty) {
+        let si = hc_ty_struct_index(c, ty)
+        let start = (*c).struct_fstart[si]
+        let count = (*c).struct_fcount[si]
+        let pa = (*c).nslots
+        (*c).nslots = pa + 1
+        let pb = (*c).nslots
+        (*c).nslots = pb + 1
+        let ea = (*c).nslots
+        (*c).nslots = ea + 1
+        let eb = (*c).nslots
+        (*c).nslots = eb + 1
+        hc_load_slot(c, aslot, 0)
+        hc_store_slot(c, pa, 0)
+        hc_load_slot(c, bslot, 0)
+        hc_store_slot(c, pb, 0)
+        var i = 0
+        while i < count {
+            hc_load_slot(c, pa, 0)
+            hc_load_field_reg(c, 0, i)
+            hc_store_slot(c, ea, 0)
+            hc_load_slot(c, pb, 0)
+            hc_load_field_reg(c, 0, i)
+            hc_store_slot(c, eb, 0)
+            hc_emit_eq_slots(c, (*c).field_types[start + i], ea, eb)
+            fails.push(a64_cbz_ph(a, 0))
+            i += 1
+        }
+        a64_mov_imm(a, 0, 1)
+        let done_b = a64_b_ph(a)
+        let fail_pos = a64_here(a)
+        var fi = 0
+        while fi < fails.len() {
+            a64_patch_cbz(a, fails[fi], fail_pos, 0)
+            fi += 1
+        }
+        a64_mov_imm(a, 0, 0)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, done_b, done_pos)
+        return
+    }
+    if hc_ty_is_option(c, ty) {
+        let payload = hc_ty_option_payload(c, ty)
+        var cond_fails: Array<Int> = []
+        let pa = (*c).nslots
+        (*c).nslots = pa + 1
+        let pb = (*c).nslots
+        (*c).nslots = pb + 1
+        let ea = (*c).nslots
+        (*c).nslots = ea + 1
+        let eb = (*c).nslots
+        (*c).nslots = eb + 1
+        hc_load_slot(c, aslot, 0)
+        hc_store_slot(c, pa, 0)
+        hc_load_slot(c, bslot, 0)
+        hc_store_slot(c, pb, 0)
+        hc_load_slot(c, pa, 0)
+        a64_ldr_off(a, 2, 0, 0) // tag a
+        hc_load_slot(c, pb, 0)
+        a64_ldr_off(a, 3, 0, 0) // tag b
+        a64_cmp(a, 2, 3)
+        cond_fails.push(a64_bcond_ph(a, 1)) // b.ne -> fail
+        a64_cmp_imm(a, 2, 0)
+        let none_b = a64_bcond_ph(a, 0) // b.eq -> success (None == None)
+        hc_load_slot(c, pa, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        hc_store_slot(c, ea, 0)
+        hc_load_slot(c, pb, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        hc_store_slot(c, eb, 0)
+        hc_emit_eq_slots(c, payload, ea, eb)
+        fails.push(a64_cbz_ph(a, 0))
+        let success_pos = a64_here(a)
+        a64_patch_bcond(a, none_b, success_pos, 0)
+        a64_mov_imm(a, 0, 1)
+        let done_b = a64_b_ph(a)
+        let fail_pos = a64_here(a)
+        var fi = 0
+        while fi < fails.len() {
+            a64_patch_cbz(a, fails[fi], fail_pos, 0)
+            fi += 1
+        }
+        var ci = 0
+        while ci < cond_fails.len() {
+            a64_patch_bcond(a, cond_fails[ci], fail_pos, 1)
+            ci += 1
+        }
+        a64_mov_imm(a, 0, 0)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, done_b, done_pos)
+        return
+    }
+    if hc_ty_is_result(c, ty) {
+        let ok_ty = hc_ty_result_ok(c, ty)
+        let err_ty = hc_ty_result_err(c, ty)
+        var cond_fails: Array<Int> = []
+        let pa = (*c).nslots
+        (*c).nslots = pa + 1
+        let pb = (*c).nslots
+        (*c).nslots = pb + 1
+        let ea = (*c).nslots
+        (*c).nslots = ea + 1
+        let eb = (*c).nslots
+        (*c).nslots = eb + 1
+        hc_load_slot(c, aslot, 0)
+        hc_store_slot(c, pa, 0)
+        hc_load_slot(c, bslot, 0)
+        hc_store_slot(c, pb, 0)
+        hc_load_slot(c, pa, 0)
+        a64_ldr_off(a, 2, 0, 0)
+        hc_load_slot(c, pb, 0)
+        a64_ldr_off(a, 3, 0, 0)
+        a64_cmp(a, 2, 3)
+        cond_fails.push(a64_bcond_ph(a, 1)) // tags differ -> fail
+        a64_cmp_imm(a, 2, 0)
+        let err_branch = a64_bcond_ph(a, 1) // b.ne -> Err path
+        // Ok path payloads.
+        hc_load_slot(c, pa, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        hc_store_slot(c, ea, 0)
+        hc_load_slot(c, pb, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        hc_store_slot(c, eb, 0)
+        hc_emit_eq_slots(c, ok_ty, ea, eb)
+        fails.push(a64_cbz_ph(a, 0))
+        let ok_done_b = a64_b_ph(a)
+        let err_pos = a64_here(a)
+        a64_patch_bcond(a, err_branch, err_pos, 1)
+        hc_load_slot(c, pa, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        hc_store_slot(c, ea, 0)
+        hc_load_slot(c, pb, 0)
+        a64_ldr_off(a, 0, 0, 8)
+        hc_store_slot(c, eb, 0)
+        hc_emit_eq_slots(c, err_ty, ea, eb)
+        fails.push(a64_cbz_ph(a, 0))
+        let success_pos = a64_here(a)
+        a64_patch_b(a, ok_done_b, success_pos)
+        a64_mov_imm(a, 0, 1)
+        let done_b = a64_b_ph(a)
+        let fail_pos = a64_here(a)
+        var fi = 0
+        while fi < fails.len() {
+            a64_patch_cbz(a, fails[fi], fail_pos, 0)
+            fi += 1
+        }
+        var ci = 0
+        while ci < cond_fails.len() {
+            a64_patch_bcond(a, cond_fails[ci], fail_pos, 1)
+            ci += 1
+        }
+        a64_mov_imm(a, 0, 0)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, done_b, done_pos)
+        return
+    }
+    if hc_ty_is_enum(c, ty) {
+        let ei = hc_ty_enum_index(c, ty)
+        let vs = (*c).enum_vstart[ei]
+        let vc = (*c).enum_vcount[ei]
+        var cond_fails: Array<Int> = []
+        let pa = (*c).nslots
+        (*c).nslots = pa + 1
+        let pb = (*c).nslots
+        (*c).nslots = pb + 1
+        let ea = (*c).nslots
+        (*c).nslots = ea + 1
+        let eb = (*c).nslots
+        (*c).nslots = eb + 1
+        hc_load_slot(c, aslot, 0)
+        hc_store_slot(c, pa, 0)
+        hc_load_slot(c, bslot, 0)
+        hc_store_slot(c, pb, 0)
+        hc_load_slot(c, pa, 0)
+        a64_ldr_off(a, 2, 0, 0) // tag a
+        hc_load_slot(c, pb, 0)
+        a64_ldr_off(a, 3, 0, 0) // tag b
+        a64_cmp(a, 2, 3)
+        cond_fails.push(a64_bcond_ph(a, 1)) // tags differ -> fail
+        var success_branches: Array<Int> = []
+        var vi = 0
+        while vi < vc {
+            let gv = vs + vi
+            let ps = (*c).variant_fstart[gv]
+            let pc = (*c).variant_fcount[gv]
+            hc_load_slot(c, pa, 0)
+            a64_ldr_off(a, 2, 0, 0)
+            a64_cmp_imm(a, 2, vi)
+            let not_this = a64_bcond_ph(a, 1) // b.ne -> next variant
+            if pc == 0 {
+                success_branches.push(a64_b_ph(a))
+            } else if pc == 1 {
+                hc_load_slot(c, pa, 0)
+                a64_ldr_off(a, 0, 0, 8)
+                hc_store_slot(c, ea, 0)
+                hc_load_slot(c, pb, 0)
+                a64_ldr_off(a, 0, 0, 8)
+                hc_store_slot(c, eb, 0)
+                hc_emit_eq_slots(c, (*c).variant_field_types[ps], ea, eb)
+                fails.push(a64_cbz_ph(a, 0))
+                success_branches.push(a64_b_ph(a))
+            } else {
+                var fi = 0
+                while fi < pc {
+                    hc_load_slot(c, pa, 0)
+                    a64_ldr_off(a, 0, 0, 8)
+                    hc_load_field_reg(c, 0, fi)
+                    hc_store_slot(c, ea, 0)
+                    hc_load_slot(c, pb, 0)
+                    a64_ldr_off(a, 0, 0, 8)
+                    hc_load_field_reg(c, 0, fi)
+                    hc_store_slot(c, eb, 0)
+                    hc_emit_eq_slots(c, (*c).variant_field_types[ps + fi], ea, eb)
+                    fails.push(a64_cbz_ph(a, 0))
+                    fi += 1
+                }
+                success_branches.push(a64_b_ph(a))
+            }
+            let next_pos = a64_here(a)
+            a64_patch_bcond(a, not_this, next_pos, 1)
+            vi += 1
+        }
+        // Unknown tag: not equal (conservative; valid values always match).
+        a64_mov_imm(a, 0, 0)
+        let unknown_done_b = a64_b_ph(a)
+        let success_pos = a64_here(a)
+        var si = 0
+        while si < success_branches.len() {
+            a64_patch_b(a, success_branches[si], success_pos)
+            si += 1
+        }
+        a64_mov_imm(a, 0, 1)
+        let success_done_b = a64_b_ph(a)
+        let fail_pos = a64_here(a)
+        var fi2 = 0
+        while fi2 < fails.len() {
+            a64_patch_cbz(a, fails[fi2], fail_pos, 0)
+            fi2 += 1
+        }
+        var ci2 = 0
+        while ci2 < cond_fails.len() {
+            a64_patch_bcond(a, cond_fails[ci2], fail_pos, 1)
+            ci2 += 1
+        }
+        a64_mov_imm(a, 0, 0)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, unknown_done_b, done_pos)
+        a64_patch_b(a, success_done_b, done_pos)
+        return
+    }
+    // Fallback (should not occur for supported value types): not equal.
+    a64_mov_imm(a, 0, 0)
+}
+
 // Emit a method call expression. Supported methods in this slice:
 //   * `s.len()` on String and `a.len()` on Array<T> (no arguments)
-//   * `a.push(v)` on a mutable local Array<T> variable (appends, growing the
-//     heap buffer in place; requires `var` and forbids mutating an array that
-//     an enclosing for-in loop is iterating)
+//   * `a.push(v)` / `a.pop()` on a mutable IDENT/FIELD/INDEX place chain rooted
+//     at a mutable local Array<T> (appends/grows in place or removes the last
+//     element into Option<T>; requires a mutable place root and forbids
+//     mutating the root of an enclosing for-in loop). Push deep-clones non-fresh
+//     aggregate arguments; pop clones composite elements into the Option box.
+//   * `a.slice(start, end)` / `s.slice(start, end)` with reference clamp rules
+//     and deep element copies for arrays; `a.contains(v)` structural equality;
+//     `a.join(sep)` for Array<String>.
+//   * String `contains`, `starts_with`, `ends_with`, `split`, `replace`,
+//     `repeat`, `to_lower` (byte-oriented; NUL/UTF-8 preserved).
 unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -4351,70 +5142,463 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
             hc_fail_node(c, node, "push() expects exactly 1 argument, found " + str(argc))
             return HC_TY_ERR
         }
-        var arr_ty = HC_TY_ERR
-        let rkind = ast_get(arena, recv, EX_KIND)
-        if rkind == EK_IDENT {
-            let name = (*c).strings[ast_get(arena, recv, EX_STR_VALUE)]
-            let li = hc_find_local(c, name)
-            if li < 0 {
-                hc_fail_node(c, recv, "unknown variable '" + name + "'")
-                return HC_TY_ERR
-            }
-            let lv = (*c).locals[li]
-            if !hc_ty_is_array(c, lv.ty) {
-                hc_fail_node(c, recv, "push() is only supported on arrays in this slice, found " + hc_ty_name(c, lv.ty))
-                return HC_TY_ERR
-            }
-            if !lv.mutable {
-                hc_fail_node(c, node, "cannot mutate receiver of mutating method 'push': '" + name + "' is immutable")
-                return HC_TY_ERR
-            }
-            if hc_slot_in_iters(c, lv.slot) {
-                hc_fail_node(c, node, "cannot mutate receiver of mutating method 'push': '" + name + "' is being iterated over by an active for loop")
-                return HC_TY_ERR
-            }
-            arr_ty = lv.ty
-            hc_load_slot(c, lv.slot, 0)
-        } else if rkind == EK_FIELD {
-            let li2 = hc_place_mutable_root(c, recv, node, "cannot mutate receiver of mutating method 'push': '", "' is immutable", "' is being iterated over by an active for loop")
-            if li2 == -2 {
-                hc_fail_node(c, recv, "push() is only supported on a local array variable or struct field in this slice")
-                return HC_TY_ERR
-            }
-            if li2 < 0 {
-                return HC_TY_ERR
-            }
-            arr_ty = hc_place_type(c, recv)
-            if (*c).failed {
-                return HC_TY_ERR
-            }
-            if !hc_ty_is_array(c, arr_ty) {
-                hc_fail_node(c, recv, "push() is only supported on arrays in this slice, found " + hc_ty_name(c, arr_ty))
-                return HC_TY_ERR
-            }
-            hc_load_place_ptr(c, recv, 0)
-        } else {
-            hc_fail_node(c, recv, "push() is only supported on a local array variable or struct field in this slice")
-            return HC_TY_ERR
-        }
-        // Evaluate the receiver (load its array pointer) first, then the value.
-        a64_str_pre_sp(a, 0)
-        let anode = ast_get(arena, margs, L_VALUE)
-        let aty = hc_emit_expr(c, anode)
+        let arr_ty = hc_mut_array_receiver(c, node, recv, "push")
         if (*c).failed {
             return HC_TY_ERR
         }
+        let arr_slot = (*c).nslots
+        (*c).nslots = arr_slot + 1
+        hc_load_place_value(c, recv)
+        hc_store_slot(c, arr_slot, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
         let ety = hc_ty_elem(c, arr_ty)
+        let aty = hc_emit_expr_expected(c, anode, ety)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
         if aty != ety && aty != HC_TY_NEVER {
             hc_fail_node(c, anode, "push() argument type mismatch: expected " + hc_ty_name(c, ety) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
-        a64_ldr_post_sp(a, 1) // x1 = array, x0 = value
-        a64_mov_reg(a, 2, 0)
-        a64_mov_reg(a, 0, 1)
-        a64_mov_reg(a, 1, 2)
+        if hc_ty_is_composite(c, ety) && !hc_expr_is_fresh_composite(c, anode) {
+            hc_emit_clone_value(c, ety)
+        }
+        a64_mov_reg(a, 1, 0) // value
+        hc_load_slot(c, arr_slot, 0) // array
         a64_bl(a, (*c).rt_arr_push)
         return HC_TY_UNIT
+    }
+    if mname == "pop" {
+        if argc != 0 {
+            hc_fail_node(c, node, "pop() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let arr_ty = hc_mut_array_receiver(c, node, recv, "pop")
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let elem_ty = hc_ty_elem(c, arr_ty)
+        hc_load_place_value(c, recv)
+        a64_bl(a, (*c).rt_arr_pop) // x0 = value, x1 = popped flag
+        let vs = (*c).nslots
+        (*c).nslots = vs + 1
+        let fs = (*c).nslots
+        (*c).nslots = fs + 1
+        hc_store_slot(c, vs, 0)
+        hc_store_slot(c, fs, 1)
+        hc_load_slot(c, fs, 0)
+        let none_branch = a64_cbz_ph(a, 0)
+        hc_load_slot(c, vs, 0)
+        if hc_ty_is_composite(c, elem_ty) {
+            hc_emit_clone_value(c, elem_ty)
+        }
+        let ps = (*c).nslots
+        (*c).nslots = ps + 1
+        hc_store_slot(c, ps, 0)
+        hc_emit_box_new(c, 1, ps)
+        let done_branch = a64_b_ph(a)
+        let none_pos = a64_here(a)
+        a64_patch_cbz(a, none_branch, none_pos, 0)
+        hc_emit_box_new(c, 0,-1)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, done_branch, done_pos)
+        return hc_ty_option(c, elem_ty)
+    }
+    if mname == "slice" {
+        if argc != 2 {
+            hc_fail_node(c, node, "method 'slice' expects 2 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_array(c, rty) && rty != HC_TY_STRING {
+            hc_fail_node(c, recv, "method 'slice' is only supported on arrays and String in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        let a1 = ast_get(arena, margs, L_VALUE)
+        let a2 = ast_get(arena, ast_get(arena, margs, L_NEXT), L_VALUE)
+        let t1 = hc_emit_expr_expected(c, a1, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t1 != HC_TY_INT && t1 != HC_TY_NEVER {
+            hc_fail_node(c, a1, "slice() start must be Int, found " + hc_ty_name(c, t1))
+            return HC_TY_ERR
+        }
+        let s1 = (*c).nslots
+        (*c).nslots = s1 + 1
+        hc_store_slot(c, s1, 0)
+        let t2 = hc_emit_expr_expected(c, a2, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t2 != HC_TY_INT && t2 != HC_TY_NEVER {
+            hc_fail_node(c, a2, "slice() end must be Int, found " + hc_ty_name(c, t2))
+            return HC_TY_ERR
+        }
+        let s2 = (*c).nslots
+        (*c).nslots = s2 + 1
+        hc_store_slot(c, s2, 0)
+        if rty == HC_TY_STRING {
+            hc_load_slot(c, rs, 0)
+            hc_load_slot(c, s1, 1)
+            hc_load_slot(c, s2, 2)
+            a64_bl(a, (*c).rt_str_slice)
+            return HC_TY_STRING
+        }
+        return hc_emit_array_slice_slots(c, rs, s1, s2, rty)
+    }
+    if mname == "join" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'join' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_array(c, rty) || hc_ty_elem(c, rty) != HC_TY_STRING {
+            hc_fail_node(c, node, "join() requires an Array<String>, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != HC_TY_STRING && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "join() separator must be String, found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        let ss = (*c).nslots
+        (*c).nslots = ss + 1
+        hc_store_slot(c, ss, 0)
+        hc_emit_join_slots(c, rs, ss)
+        return HC_TY_STRING
+    }
+    if mname == "split" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'split' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty != HC_TY_STRING {
+            hc_fail_node(c, recv, "split() is only supported on String in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != HC_TY_STRING && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "split() separator must be String, found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        let ss = (*c).nslots
+        (*c).nslots = ss + 1
+        hc_store_slot(c, ss, 0)
+        hc_emit_str_split_slots(c, rs, ss)
+        return hc_ty_array(c, HC_TY_STRING)
+    }
+    if mname == "replace" {
+        if argc != 2 {
+            hc_fail_node(c, node, "method 'replace' expects 2 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty != HC_TY_STRING {
+            hc_fail_node(c, recv, "replace() is only supported on String in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        let a1 = ast_get(arena, margs, L_VALUE)
+        let a2 = ast_get(arena, ast_get(arena, margs, L_NEXT), L_VALUE)
+        let t1 = hc_emit_expr_expected(c, a1, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t1 != HC_TY_STRING && t1 != HC_TY_NEVER {
+            hc_fail_node(c, a1, "replace() pattern must be String, found " + hc_ty_name(c, t1))
+            return HC_TY_ERR
+        }
+        let os = (*c).nslots
+        (*c).nslots = os + 1
+        hc_store_slot(c, os, 0)
+        let t2 = hc_emit_expr_expected(c, a2, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t2 != HC_TY_STRING && t2 != HC_TY_NEVER {
+            hc_fail_node(c, a2, "replace() replacement must be String, found " + hc_ty_name(c, t2))
+            return HC_TY_ERR
+        }
+        let ns = (*c).nslots
+        (*c).nslots = ns + 1
+        hc_store_slot(c, ns, 0)
+        // Empty pattern is a no-op returning the receiver (reference behavior).
+        hc_load_slot(c, os, 0)
+        a64_ldur(a, 0, 0,-8)
+        let nonempty_old = a64_cbnz_ph(a, 0)
+        hc_load_slot(c, rs, 0)
+        let empty_done_b = a64_b_ph(a)
+        let nonempty_pos = a64_here(a)
+        a64_patch_cbnz(a, nonempty_old, nonempty_pos, 0)
+        hc_emit_str_split_slots(c, rs, os)
+        let aslot = (*c).nslots
+        (*c).nslots = aslot + 1
+        hc_store_slot(c, aslot, 0)
+        hc_emit_join_slots(c, aslot, ns)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, empty_done_b, done_pos)
+        return HC_TY_STRING
+    }
+    if mname == "starts_with" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'starts_with' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty != HC_TY_STRING {
+            hc_fail_node(c, recv, "starts_with() is only supported on String in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != HC_TY_STRING && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "starts_with() prefix must be String, found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        let ps = (*c).nslots
+        (*c).nslots = ps + 1
+        hc_store_slot(c, ps, 0)
+        hc_load_slot(c, rs, 0)
+        hc_load_slot(c, ps, 1)
+        a64_mov_imm(a, 2, 0)
+        a64_bl(a, (*c).rt_str_find_from)
+        a64_cmp_imm(a, 0, 0)
+        a64_cset(a, 0, 0) // EQ: found at index 0
+        return HC_TY_BOOL
+    }
+    if mname == "ends_with" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'ends_with' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty != HC_TY_STRING {
+            hc_fail_node(c, recv, "ends_with() is only supported on String in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != HC_TY_STRING && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "ends_with() suffix must be String, found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        let ps = (*c).nslots
+        (*c).nslots = ps + 1
+        hc_store_slot(c, ps, 0)
+        hc_load_slot(c, ps, 0)
+        a64_ldur(a, 1, 0,-8) // suffix len
+        hc_load_slot(c, rs, 0)
+        a64_ldur(a, 2, 0,-8) // string len
+        a64_cmp(a, 1, 2)
+        let fits = a64_bcond_ph(a, 13) // b.le fits
+        a64_mov_imm(a, 0, 0)
+        let false_done_b = a64_b_ph(a)
+        let fits_pos = a64_here(a)
+        a64_patch_bcond(a, fits, fits_pos, 13)
+        a64_sub_reg(a, 2, 2, 1)
+        let st = (*c).nslots
+        (*c).nslots = st + 1
+        hc_store_slot(c, st, 2)
+        hc_load_slot(c, rs, 0)
+        hc_load_slot(c, ps, 1)
+        hc_load_slot(c, st, 2)
+        a64_bl(a, (*c).rt_str_find_from)
+        hc_load_slot(c, st, 1)
+        a64_cmp(a, 0, 1)
+        a64_cset(a, 0, 0) // EQ: found at start = len - suffix_len
+        let true_done_pos = a64_here(a)
+        a64_patch_b(a, false_done_b, true_done_pos)
+        return HC_TY_BOOL
+    }
+    if mname == "to_lower" {
+        if argc != 0 {
+            hc_fail_node(c, node, "to_lower() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty != HC_TY_STRING {
+            hc_fail_node(c, recv, "to_lower() is only supported on String in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        a64_bl(a, (*c).rt_str_to_lower)
+        return HC_TY_STRING
+    }
+    if mname == "repeat" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'repeat' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty != HC_TY_STRING {
+            hc_fail_node(c, recv, "repeat() is only supported on String in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != HC_TY_INT && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "repeat() count must be Int, found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        let ns = (*c).nslots
+        (*c).nslots = ns + 1
+        hc_store_slot(c, ns, 0)
+        hc_load_slot(c, rs, 0)
+        hc_load_slot(c, ns, 1)
+        a64_bl(a, (*c).rt_str_repeat)
+        return HC_TY_STRING
+    }
+    if mname == "contains" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'contains' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if hc_ty_is_array(c, rty) {
+            let elem_ty = hc_ty_elem(c, rty)
+            let rs = (*c).nslots
+            (*c).nslots = rs + 1
+            hc_store_slot(c, rs, 0)
+            let anode = ast_get(arena, margs, L_VALUE)
+            let aty = hc_emit_expr_expected(c, anode, elem_ty)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if aty != elem_ty && aty != HC_TY_NEVER {
+                hc_fail_node(c, anode, "contains() argument type mismatch: expected " + hc_ty_name(c, elem_ty) + ", found " + hc_ty_name(c, aty))
+                return HC_TY_ERR
+            }
+            let target = (*c).nslots
+            (*c).nslots = target + 1
+            hc_store_slot(c, target, 0)
+            let idx = (*c).nslots
+            (*c).nslots = idx + 1
+            let len = (*c).nslots
+            (*c).nslots = len + 1
+            let ea = (*c).nslots
+            (*c).nslots = ea + 1
+            hc_load_slot(c, rs, 1)
+            a64_ldr_off(a, 1, 1, 0)
+            hc_store_slot(c, len, 1)
+            a64_mov_imm(a, 0, 0)
+            hc_store_slot(c, idx, 0)
+            let top = a64_here(a)
+            hc_load_slot(c, idx, 0)
+            hc_load_slot(c, len, 1)
+            a64_cmp(a, 0, 1)
+            let done_b = a64_bcond_ph(a, 10) // b.ge -> not found
+            hc_load_slot(c, rs, 0)
+            hc_load_slot(c, idx, 1)
+            a64_bl(a, (*c).rt_arr_get)
+            hc_store_slot(c, ea, 0)
+            hc_emit_eq_slots(c, elem_ty, ea, target)
+            let found_b = a64_cbnz_ph(a, 0) // if equal -> found
+            hc_load_slot(c, idx, 0)
+            a64_add_imm(a, 0, 0, 1)
+            hc_store_slot(c, idx, 0)
+            a64_b(a, top)
+            let not_found = a64_here(a)
+            a64_patch_bcond(a, done_b, not_found, 10)
+            a64_mov_imm(a, 0, 0)
+            let not_found_b = a64_b_ph(a)
+            let found_pos = a64_here(a)
+            a64_patch_cbnz(a, found_b, found_pos, 0)
+            a64_mov_imm(a, 0, 1)
+            let done_pos = a64_here(a)
+            a64_patch_b(a, not_found_b, done_pos)
+            return HC_TY_BOOL
+        }
+        if rty == HC_TY_STRING {
+            let rs = (*c).nslots
+            (*c).nslots = rs + 1
+            hc_store_slot(c, rs, 0)
+            let anode = ast_get(arena, margs, L_VALUE)
+            let aty = hc_emit_expr_expected(c, anode, HC_TY_STRING)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if aty != HC_TY_STRING && aty != HC_TY_NEVER {
+                hc_fail_node(c, anode, "String.contains() argument must be String, found " + hc_ty_name(c, aty))
+                return HC_TY_ERR
+            }
+            let ps = (*c).nslots
+            (*c).nslots = ps + 1
+            hc_store_slot(c, ps, 0)
+            hc_load_slot(c, rs, 0)
+            hc_load_slot(c, ps, 1)
+            a64_mov_imm(a, 2, 0)
+            a64_bl(a, (*c).rt_str_find_from)
+            a64_cmp_imm(a, 0, 0)
+            a64_cset(a, 0, 10) // GE: index >= 0
+            return HC_TY_BOOL
+        }
+        hc_fail_node(c, recv, "contains() is only supported on arrays and String in this slice, found " + hc_ty_name(c, rty))
+        return HC_TY_ERR
     }
     if mname == "is_some" || mname == "is_none" || mname == "is_ok" || mname == "is_err" {
         if argc != 0 {
@@ -4573,7 +5757,7 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
         a64_patch_b(a, done1, done_pos)
         return payload_ty
     }
-    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (only len(), Array.push() and Option/Result methods are supported)")
+    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (supported: len(), push/pop/slice/contains/join on arrays, len/slice/contains/starts_with/ends_with/split/replace/repeat/to_lower on String, and Option/Result methods)")
     return HC_TY_ERR
 }
 
@@ -4879,16 +6063,17 @@ unsafe fn hc_emit_for(c: *mut Compiler, snode: Int) -> Int {
         return HC_TY_UNIT
     }
     // ---- Array value iteration ----
-    // Resolve a simple local-variable iterable for the H0403 root tracking
-    // before the loop variable is pushed (so `for a in a` iterates the outer a).
+    // Resolve the root local slot of an IDENT/FIELD/INDEX iterable for the
+    // H0403 root mutation rule before the loop variable is pushed (so
+    // `for a in a` iterates the outer a). Non-place iterables (e.g. a slice or
+    // call result) are snapshots/copies and have no root slot.
     var root_slot = -1
-    if ast_get(arena, iter, EX_KIND) == EK_IDENT {
-        let rname = (*c).strings[ast_get(arena, iter, EX_STR_VALUE)]
+    let iroot = hc_place_root_ident(c, iter)
+    if iroot != 0 {
+        let rname = (*c).strings[ast_get(arena, iroot, EX_STR_VALUE)]
         let rli = hc_find_local(c, rname)
         if rli >= 0 {
-            if hc_ty_is_array(c, (*c).locals[rli].ty) {
-                root_slot = (*c).locals[rli].slot
-            }
+            root_slot = (*c).locals[rli].slot
         }
     }
     let ity = hc_emit_expr(c, iter)
@@ -4921,10 +6106,14 @@ unsafe fn hc_emit_for(c: *mut Compiler, snode: Int) -> Int {
     a64_cmp(a, 1, 0)
     a64_cset(a, 0, 11) // LT
     let zph = a64_cbz_ph(a, 0)
-    // Load the current element into the loop variable slot.
+    // Load the current element into the loop variable slot, deep-cloning
+    // aggregate elements so the loop binding owns an independent value.
     hc_load_slot(c, arr_slot, 0)
     hc_load_slot(c, idx_slot, 1)
     a64_bl(a, (*c).rt_arr_get)
+    if hc_ty_is_composite(c, elem_ty) {
+        hc_emit_clone_value(c, elem_ty)
+    }
     hc_store_slot(c, var_slot, 0)
     let bstart = (*c).break_patches.len()
     let cstart = (*c).cont_patches.len()
@@ -5305,18 +6494,26 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).panic_unwrap_none = hc_rt_panic(a, "unwrap() called on None")
     (*c).panic_unwrap_err = hc_rt_panic(a, "unwrap() called on Err")
     (*c).panic_unwrap_err_on_ok = hc_rt_panic(a, "unwrap_err() called on Ok")
+    (*c).panic_str_oob = hc_rt_panic(a, "string index out of bounds")
+    (*c).panic_repeat_neg = hc_rt_panic(a, "repeat count must be non-negative")
     (*c).rt_alloc = hc_rt_alloc(a, (*c).panic_oom)
     (*c).rt_arr_new = hc_rt_arr_new(a, (*c).rt_alloc)
     (*c).rt_arr_clone = hc_rt_arr_clone(a, (*c).rt_alloc)
     (*c).rt_arr_get = hc_rt_arr_get(a, (*c).panic_oob)
     (*c).rt_arr_set = hc_rt_arr_set(a, (*c).panic_oob)
     (*c).rt_arr_push = hc_rt_arr_push(a, (*c).rt_alloc)
+    (*c).rt_arr_pop = hc_rt_arr_pop(a)
     (*c).rt_print_int = hc_rt_print_int(a)
     (*c).rt_print_bool = hc_rt_print_bool(a)
     (*c).rt_print_str = hc_rt_print_str(a)
     (*c).rt_str_concat = hc_rt_str_concat(a, (*c).rt_alloc)
     (*c).rt_str_eq = hc_rt_str_eq(a)
     (*c).rt_str_cmp = hc_rt_str_cmp(a)
+    (*c).rt_str_find_from = hc_rt_str_find_from(a)
+    (*c).rt_str_slice = hc_rt_str_slice(a, (*c).rt_alloc)
+    (*c).rt_str_index = hc_rt_str_index(a, (*c).rt_alloc, (*c).panic_str_oob)
+    (*c).rt_str_to_lower = hc_rt_str_to_lower(a, (*c).rt_alloc)
+    (*c).rt_str_repeat = hc_rt_str_repeat(a, (*c).rt_alloc, (*c).panic_repeat_neg)
     (*c).rt_i64_to_str = hc_rt_i64_to_str(a, (*c).rt_alloc)
     (*c).rt_bool_to_str = hc_rt_bool_to_str(a)
     (*c).rt_nl_off = a64_add_data(a, "\n")
@@ -5745,9 +6942,9 @@ fn main() -> Int {
         arena: out.arena,
         root: out.root,
         strings: out.strings,
-        ty_kind: [HC_TY_UNIT, HC_TY_INT, HC_TY_BOOL, HC_TY_STRING, HC_TY_NEVER, HC_TY_ERR, HC_TY_ARRAY_INT, HC_TY_ARRAY_BOOL, HC_TY_ARRAY_STRING],
-        ty_a: [0, 0, 0, 0, 0, 0, 0, 0, 0],
-        ty_b: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ty_kind: [HC_TY_UNIT, HC_TY_INT, HC_TY_BOOL, HC_TY_STRING, HC_TY_NEVER, HC_TY_ERR],
+        ty_a: [0, 0, 0, 0, 0, 0],
+        ty_b: [0, 0, 0, 0, 0, 0],
         struct_names: [],
         struct_decls: [],
         struct_tids: [],
@@ -5802,12 +6999,18 @@ fn main() -> Int {
         rt_arr_get: 0,
         rt_arr_set: 0,
         rt_arr_push: 0,
+        rt_arr_pop: 0,
         rt_print_int: 0,
         rt_print_bool: 0,
         rt_print_str: 0,
         rt_str_concat: 0,
         rt_str_eq: 0,
         rt_str_cmp: 0,
+        rt_str_find_from: 0,
+        rt_str_slice: 0,
+        rt_str_index: 0,
+        rt_str_to_lower: 0,
+        rt_str_repeat: 0,
         rt_i64_to_str: 0,
         rt_bool_to_str: 0,
         rt_nl_off: 0,
@@ -5820,6 +7023,8 @@ fn main() -> Int {
         panic_unwrap_none: 0,
         panic_unwrap_err: 0,
         panic_unwrap_err_on_ok: 0,
+        panic_str_oob: 0,
+        panic_repeat_neg: 0,
         failed: false,
         err_line: 1,
         err_col: 1,

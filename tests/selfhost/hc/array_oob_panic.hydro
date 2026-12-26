@@ -1,0 +1,9 @@
+// Indexing an array of structs out of bounds panics with the reference
+// "array index out of bounds" message and exit 101.
+struct Point { x: Int, y: Int }
+
+fn main() {
+    let ps = [Point { x: 1, y: 2 }]
+    let i = 1
+    println("{}", ps[i].x)
+}
