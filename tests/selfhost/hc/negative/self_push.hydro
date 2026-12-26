@@ -1,0 +1,11 @@
+// self is immutable: mutating an array field through self is rejected.
+struct P { nums: Array<Int> }
+impl P {
+    fn bad(self) {
+        self.nums.push(1)
+    }
+}
+fn main() {
+    let p = P { nums: [1] }
+    p.bad()
+}

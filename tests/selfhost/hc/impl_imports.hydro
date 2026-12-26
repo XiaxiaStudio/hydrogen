@@ -1,0 +1,19 @@
+// Imported inherent methods/associated functions and type aliases.
+import "_impl_lib.hydro"
+
+fn main() {
+    let p: PubPoint = Point::new(2, 3)
+    let q = PubPoint::new(4, 5)
+    println("{} {} {}", p.sum(), q.sum(), helper(p))
+    println("{}", p.add(q).sum())
+    println("{} {}", p.scaled(2).sum(), PubPoint::new(1, 4).sum())
+    let c: PubColor = PubColor::green()
+    println("{} {}", c.name(), match c { PubColor::Green => "g", _ => "o" })
+    let b = PubColor::Blue
+    println("{}", b.name())
+    let o: PubOpt = PubOpt::Some(PubPoint::new(5, 6))
+    println("{}", match o { PubOpt::Some(x) => x.sum(), PubOpt::None => -1 })
+    let n: PubOpt = PubOpt::None
+    println("{}", match n { PubOpt::Some(x) => x.sum(), PubOpt::None => -1 })
+    println("{}", PubColor::Red.name())
+}

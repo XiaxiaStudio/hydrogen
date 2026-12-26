@@ -1,0 +1,250 @@
+// Inherent impl methods: struct/enum, self value copy/immutability, static
+// associated functions, method chains, receiver expression forms, >8 total
+// args (self + explicit args), mixed argument types, unsafe methods and
+// method names that collide with builtins/fields.
+struct Point { x: Int, y: Int }
+struct Holder { p: Point, pts: Array<Point> }
+struct Boxed { tag: Int, label: String, nums: Array<Int>, inner: Point }
+enum Shape { Dot, Circle(Int), Rect(Int, Int) }
+
+fn sum_point(p: Point) -> Int {
+    return p.x + p.y
+}
+fn call_sum(p: Point) -> Int {
+    return p.sum()
+}
+fn make_point(x: Int, y: Int) -> Point {
+    return Point::new(x, y)
+}
+
+impl Point {
+    fn new(x: Int, y: Int) -> Point {
+        return Point { x: x, y: y }
+    }
+    fn sum(self) -> Int {
+        return self.x + self.y
+    }
+    fn scaled(self, k: Int) -> Point {
+        return Point::new(self.x * k, self.y * k)
+    }
+    fn shifted(self, k: Int) -> Point {
+        return Point::new(self.x + k, self.y + k)
+    }
+    fn chain(self) -> Point {
+        return Point::new(self.x + 1, self.y + 1).scaled(2).shifted(3)
+    }
+    fn helper(a: Int, b: Int) -> Int {
+        return a * b
+    }
+    fn static_sum(a: Int, b: Int, c: Int) -> Int {
+        return a + b + c
+    }
+    fn use_static(self) -> Int {
+        return Point::helper(self.x, self.y) + Point::static_sum(self.x, self.y, 3)
+    }
+    fn self_arg(self) -> Int {
+        return sum_point(self) + self.sum()
+    }
+    fn copy(self) -> Point {
+        return self
+    }
+    fn local_copy(self) -> Point {
+        var c = self
+        c.x = 99
+        return c
+    }
+    fn len(self) -> Int {
+        return self.x + self.y
+    }
+    fn to_string(self) -> String {
+        return str(self.x) + ":" + str(self.y)
+    }
+    fn x(self) -> Int {
+        return self.x + 1000
+    }
+    fn total10(self, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int {
+        return self.x + self.y + a + b + c + d + e + f + g + h + i
+    }
+    fn recur(self, n: Int) -> Int {
+        if n <= 0 {
+            return self.sum()
+        }
+        return self.recur(n - 1) + 1
+    }
+    fn mix(self, name: String, vals: Array<Int>, opt: Option<Int>, res: Result<Int, String>, flag: Bool, scale: Float) -> String {
+        var ov = -1
+        match opt {
+            Option::Some(v) => {
+                ov = v
+            }
+            Option::None => {}
+        }
+        var rv = 0
+        match res {
+            Result::Ok(v) => {
+                rv = v
+            }
+            Result::Err(e) => {
+                rv = e.len()
+            }
+        }
+        var f = 0
+        if flag {
+            f = 1
+        }
+        var sf = 0
+        if scale > 1.25 {
+            sf = 1
+        }
+        var sum = 0
+        for v in vals {
+            sum += v
+        }
+        return name + ":" + str(self.x + self.y + ov + rv + sum + f + sf)
+    }
+    unsafe fn add_ptr(self, p: *const Int) -> Int {
+        return self.x + unsafe {*p } + self.y
+    }
+    fn maybe(self, yes: Bool) -> Option<Point> {
+        if yes {
+            return Option::Some(Point::new(self.x + 1, self.y + 1))
+        }
+        return Option::None
+    }
+    fn result(self, yes: Bool) -> Result<Point, String> {
+        if yes {
+            return Result::Ok(Point::new(self.x + 2, self.y + 2))
+        }
+        return Result::Err("no")
+    }
+}
+
+impl Boxed {
+    fn new(tag: Int, label: String, nums: Array<Int>, inner: Point) -> Boxed {
+        return Boxed { tag: tag, label: label, nums: nums, inner: inner }
+    }
+    fn total(self) -> Int {
+        var sum = 0
+        for v in self.nums {
+            sum += v
+        }
+        return self.tag + sum + self.inner.x + self.inner.y + self.label.len()
+    }
+    fn inner_sum(self) -> Int {
+        return self.inner.sum()
+    }
+    fn nums_copy(self) -> Array<Int> {
+        return self.nums
+    }
+    fn add_num(self, v: Int) -> Boxed {
+        var ns = self.nums
+        ns.push(v)
+        return Boxed::new(self.tag, self.label, ns, self.inner)
+    }
+}
+
+impl Shape {
+    fn dot() -> Shape {
+        return Shape::Dot
+    }
+    fn circle(r: Int) -> Shape {
+        return Shape::Circle(r)
+    }
+    fn rect(w: Int, h: Int) -> Shape {
+        return Shape::Rect(w, h)
+    }
+    fn area(self) -> Int {
+        match self {
+            Shape::Dot => 0,
+            Shape::Circle(r) => r * r,
+            Shape::Rect(w, h) => w * h,
+        }
+    }
+    fn kind(self) -> String {
+        match self {
+            Shape::Dot => "dot",
+            Shape::Circle(r) => "circle" + str(r),
+            Shape::Rect(w, h) => "rect" + str(w) + "x" + str(h),
+        }
+    }
+    fn doubled(self) -> Shape {
+        match self {
+            Shape::Dot => Shape::Dot,
+            Shape::Circle(r) => Shape::Circle(r * 2),
+            Shape::Rect(w, h) => Shape::Rect(w * 2, h * 2),
+        }
+    }
+    fn make_area(r: Int) -> Int {
+        let s = Shape::circle(r)
+        return s.area()
+    }
+    fn recur(self, n: Int) -> Int {
+        if n <= 0 {
+            return self.area()
+        }
+        return self.recur(n - 1) + 1
+    }
+    fn fact(n: Int) -> Int {
+        if n <= 1 {
+            return 1
+        }
+        return n * Shape::fact(n - 1)
+    }
+    fn Circle(self) -> Int {
+        match self {
+            Shape::Dot => -1,
+            Shape::Circle(r) => r,
+            Shape::Rect(w, h) => w * h,
+        }
+    }
+}
+
+fn main() {
+    var p = Point::new(3, 4)
+    println("sum={} scaled={} {}", p.sum(), p.scaled(2).x, p.scaled(2).y)
+    println("chain={} shifted={}", p.chain().sum(), p.shifted(1).y)
+    println("static={} {}", p.use_static(), Point::helper(3, 5))
+    println("staticrec={}", Shape::fact(6))
+    println("selfarg={}", p.self_arg())
+    println("copies={} {} {} {}", p.copy().x, p.local_copy().x, p.local_copy().y, p.x)
+    var q = p.copy()
+    q.x = 77
+    println("copyiso={} {}", q.x, p.x)
+    println("total10={}", p.total10(1, 2, 3, 4, 5, 6, 7, 8, 9))
+    println("total10nested={}", p.total10(p.sum(), p.sum(), 3, 4, 5, 6, 7, 8, 9))
+    println("recur={}", p.recur(3))
+    println("collide={} {} {} {}", p.len(), p.to_string(), p.x, p.x())
+    println("recv={} {} {} {}", Point { x: 1, y: 2 }.sum(), make_point(5, 6).sum(), call_sum(Point::new(2, 7)), p.scaled(2).sum())
+    var pts = [Point::new(1, 2), Point::new(3, 4)]
+    var h = Holder { p: Point::new(7, 8), pts: [Point::new(9, 10)] }
+    println("fields={} {} {}", pts[0].sum(), h.p.sum(), h.pts[0].sum())
+    let cond = p.x > 0
+    println("if={}", (if cond { Point::new(4, 5) } else { Point::new(6, 7) }).sum())
+    let mv = match p.x {
+        3 => Point::new(8, 9),
+        _ => Point::new(0, 0),
+    }
+    println("match={}", mv.sum())
+    let lp = Point::new(9, 10)
+    let ptr: *const Point = addr_of(lp)
+    println("ptr={}", unsafe { (*ptr).sum() })
+    println("mix={} {}", p.mix("m", [1, 2, 3], Option::Some(5), Result::Err("bad"), true, 1.5), p.mix("n", [], Option::None, Result::Ok(8), false, 1.0))
+    let z = 11
+    println("addptr={}", unsafe { p.add_ptr(addr_of(z)) })
+    println("optmethod={} {}", p.maybe(true).unwrap().sum(), match p.maybe(false) { Option::Some(v) => v.sum(), Option::None => -1 })
+    println("resmethod={} {}", p.result(true).unwrap().sum(), match p.result(false) { Result::Ok(v) => v.sum(), Result::Err(e) => e.len() })
+    var b = Boxed::new(7, "lbl", [4, 5, 6], Point::new(2, 3))
+    var ns = b.nums_copy()
+    ns.push(9)
+    println("boxed={} {} {} {}", b.total(), b.inner_sum(), b.nums.len(), ns.len())
+    var b2 = b.add_num(10)
+    println("boxed2={} {} {}", b.nums.len(), b2.nums.len(), b2.total())
+    println("dot={} {} {}", Shape::dot().area(), Shape::dot().kind(), Shape::Dot.area())
+    println("circle={} {}", Shape::circle(3).area(), Shape::circle(3).kind())
+    println("rect={} {}", Shape::Rect(2, 5).area(), Shape::Rect(2, 5).kind())
+    println("enumstatic={} {}", Shape::make_area(4), Shape::Circle(3).doubled().area())
+    println("enumrect={} {}", Shape::Rect(2, 3).doubled().kind(), Shape::Circle(5).recur(2))
+    let s2 = Shape::Circle(6)
+    println("enumself={} {}", s2.area(), s2.kind())
+    println("variantmethod={} {}", s2.Circle(), Shape::Circle(7).Circle())
+}

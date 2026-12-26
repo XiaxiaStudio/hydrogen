@@ -1,0 +1,10 @@
+// A static associated function cannot share a name with an enum variant.
+enum E { A, new }
+impl E {
+    fn new() -> E {
+        return E::A
+    }
+}
+fn main() {
+    println("{}", E::new() == E::A)
+}

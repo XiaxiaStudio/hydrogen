@@ -1,0 +1,10 @@
+self=36
+orig=7 payload 3 11 5 6
+heavy=375 orig=3 hello 3
+copy=7 99
+mutcopy=3 4 44
+ptr=118
+static=45
+kind=6 5 20
+desc=A5 Babc C8
+after=7 payload 3 3

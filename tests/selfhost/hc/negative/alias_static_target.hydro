@@ -1,0 +1,5 @@
+// An alias that does not name a struct/enum cannot be used as a static target.
+type N = Int
+fn main() {
+    println("{}", N::new())
+}

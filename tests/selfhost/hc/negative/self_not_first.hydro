@@ -1,0 +1,11 @@
+// self must be the first parameter.
+struct P { x: Int }
+impl P {
+    fn bad(a: Int, self) -> Int {
+        return self.x + a
+    }
+}
+fn main() {
+    let p = P { x: 1 }
+    println("{}", p.bad(2))
+}

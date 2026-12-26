@@ -1,0 +1,103 @@
+// GC inside inherent methods: self/argument copies, stack-passed >8-param
+// methods and static methods, enum self match, pointer arguments and loop
+// allocations all survive collections triggered inside callees.
+struct Point { x: Int, y: Int }
+struct Payload { tag: Int, label: String, nums: Array<Int>, inner: Point }
+enum Kind { A(Int), B(String), C(Point) }
+
+fn churn_gc() {
+    var i = 0
+    while i < 40 {
+        var tmp: Array<Int> = filled_array(i, 30000)
+        i += 1
+    }
+}
+
+impl Point {
+    fn new(x: Int, y: Int) -> Point {
+        return Point { x: x, y: y }
+    }
+}
+
+impl Payload {
+    fn new(tag: Int, label: String, nums: Array<Int>, inner: Point) -> Payload {
+        return Payload { tag: tag, label: label, nums: nums, inner: inner }
+    }
+    fn churn_self(self) -> Int {
+        churn_gc()
+        return self.tag + self.label.len() + self.nums[0] + self.inner.x + self.inner.y
+    }
+    fn heavy11(self, x0: Int, x1: Int, x2: Int, x3: Int, x4: Int, x5: Int, x6: Int, x7: Int, arr: Array<Int>, s: String) -> Int {
+        churn_gc()
+        var total = self.tag + self.nums[0] + self.inner.x + s.len()
+        total += x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7
+        total += arr[0] + arr.len() + self.label.len()
+        return total
+    }
+    fn copy_after(self) -> Payload {
+        churn_gc()
+        return self
+    }
+    fn mutate_copy(self, v: Int) -> Payload {
+        var ns = self.nums
+        ns.push(v)
+        churn_gc()
+        return Payload::new(self.tag, self.label, ns, self.inner)
+    }
+    unsafe fn ptr_after(self, p: *const Int) -> Int {
+        churn_gc()
+        return self.tag + self.nums[0] + unsafe {*p }
+    }
+    fn static_heavy10(x0: Int, x1: Int, x2: Int, x3: Int, x4: Int, x5: Int, x6: Int, x7: Int, arr: Array<Int>, s: String) -> Int {
+        churn_gc()
+        return x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + arr[0] + arr.len() + s.len()
+    }
+}
+
+impl Kind {
+    fn value(self) -> Int {
+        churn_gc()
+        match self {
+            Kind::A(n) => n + 1,
+            Kind::B(s) => s.len() + 2,
+            Kind::C(p) => p.x + p.y + 3,
+        }
+    }
+    fn describe(self) -> String {
+        churn_gc()
+        match self {
+            Kind::A(n) => "A" + str(n),
+            Kind::B(s) => "B" + s,
+            Kind::C(p) => "C" + str(p.x),
+        }
+    }
+}
+
+fn main() {
+    var p = Payload::new(7, "payload", [11, 22, 33], Point::new(5, 6))
+    println("self={}", p.churn_self())
+    println("orig={} {} {} {} {} {}", p.tag, p.label, p.nums.len(), p.nums[0], p.inner.x, p.inner.y)
+    var arr = [1, 2, 3]
+    var s = "hello"
+    var total = 0
+    var i = 0
+    while i < 5 {
+        total += p.heavy11(1, 2, 3, 4, 5, 6, 7, 8, arr, s)
+        i += 1
+    }
+    println("heavy={} orig={} {} {}", total, arr.len(), s, p.nums.len())
+    var p2 = p.copy_after()
+    p2.tag = 99
+    println("copy={} {}", p.tag, p2.tag)
+    var p3 = p.mutate_copy(44)
+    println("mutcopy={} {} {}", p.nums.len(), p3.nums.len(), p3.nums[3])
+    let z = 100
+    println("ptr={}", unsafe { p.ptr_after(addr_of(z)) })
+    println("static={}", Payload::static_heavy10(1, 2, 3, 4, 5, 6, 7, 8, arr, s))
+    var k1 = Kind::A(5)
+    var k2 = Kind::B("abc")
+    var k3 = Kind::C(Point::new(8, 9))
+    println("kind={} {} {}", k1.value(), k2.value(), k3.value())
+    println("desc={} {} {}", k1.describe(), k2.describe(), k3.describe())
+    println("after={} {} {} {}", p.tag, p.label, p.nums.len(), arr.len())
+}

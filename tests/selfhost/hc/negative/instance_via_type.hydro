@@ -1,0 +1,10 @@
+// Instance methods require a receiver; Type::method is rejected.
+struct P { x: Int }
+impl P {
+    fn get(self) -> Int {
+        return self.x
+    }
+}
+fn main() {
+    println("{}", P::get(P { x: 2 }))
+}

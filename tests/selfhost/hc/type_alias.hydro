@@ -1,0 +1,188 @@
+// Non-generic type aliases: primitives, arrays/options/results, pointers,
+// structs/enums, alias chains and forward references, fields/params/returns/
+// const annotations, constructors and patterns, impl/static methods via aliases.
+const BASE: Num = 10
+const WORD: Text = "word"
+const YES: Flag = true
+
+type Num = Int
+type FwdA = FwdB
+type FwdB = FwdC
+type FwdC = Num
+type Flag = Bool
+type Real = Float
+type Text = String
+type Nothing = Unit
+type ArrNum = Array<Num>
+    type P = Point
+type P2 = P
+type P3 = P2
+type ArrP = Array<P3>
+    type OptP = Option<P3>
+    type ResP = Result<P3, Text>
+    type PtrP = *const P3
+type MutNum = *mut Num
+type ColorAlias = Color
+type ColorChain = ColorAlias
+type OptNum = Option<Num>
+    type ResNum = Result<Num, Text>
+    type ForwardLater = Later
+
+struct Point { x: Num, y: Num }
+enum Color { Red, Green, Blue }
+struct Later { v: Num }
+struct Wrap { p: P, c: P3, arr: ArrP, opt: OptP, res: ResP, ptr: PtrP, n: Num, f: Real, b: Flag, s: Text }
+enum Ev { A(P), B(ColorChain), C(Text), D(ArrNum) }
+
+impl P {
+    fn new(x: Num, y: Num) -> P3 {
+        return P3 { x: x, y: y }
+    }
+    fn sum(self) -> Num {
+        return self.x + self.y
+    }
+    fn add(self, other: P) -> P {
+        return P::new(self.x + other.x, self.y + other.y)
+    }
+}
+
+impl Color {
+    fn green() -> ColorChain {
+        return ColorChain::Green
+    }
+    fn name(self) -> Text {
+        match self {
+            ColorChain::Red => "red",
+            ColorChain::Green => "green",
+            ColorChain::Blue => "blue",
+        }
+    }
+}
+
+fn make(x: Num, y: Num) -> P {
+    return P { x: x, y: y }
+}
+fn sum_p(p: P3) -> Num {
+    return p.sum()
+}
+fn arr_sum(a: ArrNum) -> Num {
+    var total = 0
+    for v in a {
+        total += v
+    }
+    return total
+}
+fn opt_val(o: OptP) -> Num {
+    match o {
+        OptP::Some(p) => p.sum(),
+        OptP::None => -1,
+    }
+}
+fn res_val(r: ResP) -> Num {
+    match r {
+        ResP::Ok(p) => p.sum(),
+        ResP::Err(e) => e.len(),
+    }
+}
+fn optnum_val(o: OptNum) -> Num {
+    match o {
+        OptNum::Some(v) => v,
+        OptNum::None => -2,
+    }
+}
+fn resnum_val(r: ResNum) -> Num {
+    match r {
+        ResNum::Ok(v) => v,
+        ResNum::Err(e) => e.len(),
+    }
+}
+fn ptr_sum(p: PtrP) -> Num {
+    unsafe {
+        return (*p).sum()
+    }
+}
+fn make_later(v: Num) -> ForwardLater {
+    return ForwardLater { v: v }
+}
+fn later_val(x: ForwardLater) -> Num {
+    return x.v
+}
+
+fn main() {
+    println("consts={} {} {}", BASE, WORD, YES)
+    let fa: FwdA = 17
+    println("fwd={}", fa)
+    let p: P = P { x: 1, y: 2 }
+    let p2: P3 = P3::new(3, 4)
+    let p3: P2 = P2 { x: 5, y: 6 }
+    println("p={} {} {}", p.sum(), p2.sum(), p3.sum())
+    println("chain={} {}", p2.add(p3).sum(), sum_p(p3))
+    println("make={}", make(7, 8).sum())
+    let arr: ArrNum = [1, 2, 3, 4]
+    println("arr={}", arr_sum(arr))
+    let op: OptP = OptP::Some(P3::new(2, 3))
+    let on: OptP = OptP::None
+    println("opt={} {}", opt_val(op), opt_val(on))
+    let okv: ResP = ResP::Ok(P::new(4, 5))
+    let erv: ResP = ResP::Err("bad")
+    println("res={} {}", res_val(okv), res_val(erv))
+    let oi: OptNum = OptNum::None
+    let ri: ResNum = ResNum::Err("err")
+    println("num={} {}", optnum_val(oi), resnum_val(ri))
+    let oc = OptP::Some(P3 { x: 6, y: 7 })
+    match oc {
+        OptP::Some(pp) => println("oc={}", pp.sum()),
+        OptP::None => println("oc=none"),
+    }
+    let pp: P3 = P3 { x: 8, y: 9 }
+    match pp {
+        P3 { x, y } => println("pat={}", x + y),
+    }
+    let c: ColorChain = ColorChain::Green
+    let c2: ColorAlias = ColorAlias::Blue
+    println("color={} {} {}", c.name(), c2.name(), ColorChain::green().name())
+    match c {
+        ColorChain::Red => println("colorpat=red"),
+        ColorChain::Green => println("colorpat=green"),
+        ColorChain::Blue => println("colorpat=blue"),
+    }
+    let ev1: Ev = Ev::A(P3::new(1, 2))
+    let ev2: Ev = Ev::B(ColorChain::Red)
+    let ev3: Ev = Ev::C("text")
+    let ev4: Ev = Ev::D( [5, 6])
+    match ev1 {
+        Ev::A(x) => println("evA={}", x.sum()),
+        Ev::B(x) => println("evB={}", x.name()),
+        Ev::C(t) => println("evC={}", t),
+        Ev::D(xs) => println("evD={}", xs.len()),
+    }
+    match ev2 {
+        Ev::B(x) => println("evB2={}", x.name()),
+        _ => println("other"),
+    }
+    match ev3 {
+        Ev::C(t) => println("evC2={}", t),
+        _ => {}
+    }
+    match ev4 {
+        Ev::D(xs) => println("evD2={}", arr_sum(xs)),
+        _ => {}
+    }
+    var pt = Point { x: 6, y: 7 }
+    let ptr: PtrP = addr_of(pt)
+    println("ptr={}", ptr_sum(ptr))
+    var num: Num = 5
+    let mp: MutNum = addr_of_mut(num)
+    unsafe {
+        *mp = 25
+    }
+    println("mut={} {}", num, unsafe {*mp })
+    let w = Wrap { p: P::new(1, 2), c: p3, arr: [P3::new(3, 4)], opt: OptP::Some(p), res: ResP::Ok(p2), ptr: ptr, n: 5, f: 2.5, b: false, s: "wrap" }
+    println("wrap={} {} {} {} {} {}", w.p.sum(), w.c.sum(), w.arr[0].sum(), opt_val(w.opt), w.n, w.s)
+    let later = make_later(41)
+    println("later={} {}", later.v, later_val(later))
+    let aa: ArrP = [P3::new(2, 2), P3::new(3, 3)]
+    println("arrp={} {}", aa.len(), aa[1].sum())
+    let fs = [P3::new(1, 2), P3::new(3, 4)]
+    println("fs={}", fs[1].sum())
+}

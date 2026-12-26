@@ -1,0 +1,6 @@
+// Duplicate alias type names are rejected.
+type A = Int
+type A = String
+fn main() {
+    println("ok")
+}

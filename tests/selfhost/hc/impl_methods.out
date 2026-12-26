@@ -1,0 +1,29 @@
+sum=7 scaled=6 8
+chain=24 shifted=5
+static=22 15
+staticrec=720
+selfarg=14
+copies=3 99 4 3
+copyiso=77 3
+total10=52
+total10nested=63
+recur=10
+collide=7 3:4 3 1003
+recv=3 11 9 14
+fields=3 15 19
+if=9
+match=17
+ptr=19
+mix=m:23 n:14
+addptr=18
+optmethod=9 -1
+resmethod=11 2
+boxed=30 5 3 4
+boxed2=3 4 40
+dot=0 dot 0
+circle=9 circle3
+rect=10 rect2x5
+enumstatic=16 36
+enumrect=rect4x6 27
+enumself=36 circle6
+variantmethod=6 7

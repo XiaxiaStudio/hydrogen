@@ -13,7 +13,8 @@
 //
 // Supported H subset (M2 early vertical slice + String/for/generic Array,
 // pattern matching, Option/Result, user struct/enum, const/import, raw
-// pointers/unsafe, Float, builtin Array/String/numeric method extensions,
+// pointers/unsafe, Float, inherent impl methods/associated functions,
+// non-generic type aliases, builtin Array/String/numeric method extensions,
 // process/file/environment I/O and filled_array):
 //   * top-level `fn` declarations with Int/Float/Bool/String/Unit/Array<T>/
 //     Option<T>/Result<T, E>/declared struct/declared enum/raw pointer
@@ -21,6 +22,35 @@
 //     arguments 8+ in caller outgoing stack slots, arbitrary count within
 //     frame/stack limits; Float values are passed/returned as raw 64-bit IEEE
 //     bits in the same registers/slots as other words)
+//   * inherent `impl Type { ... }` blocks for declared structs/enums (also
+//     when Type is a non-generic alias for a struct/enum): instance methods
+//     `fn m(self, ...) -> T` and static/associated functions `fn f(...) -> T`
+//     (no self). Instance receivers are value-copied into `self` (deep value
+//     semantics; `self` is an immutable parameter), can be any expression
+//     whose static type is the struct/enum (local/let/param, field, array
+//     element, literal, call/constructor result, if/match/block result,
+//     dereferenced pointer, chained method result, `self`), and are called as
+//     `value.m(...)`; static calls use `Type::f(...)` including through type
+//     aliases. Methods can call `self.m(...)`, other methods/statics and
+//     top-level functions recursively; enum methods can `match self`; method
+//     parameters include arbitrary supported types and >8 total arguments
+//     (self counts as argument 0). `self` field/element mutation is rejected
+//     because self/parameters are immutable (copy to a `var` first). Duplicate
+//     methods per type, self not first/annotated, static methods conflicting
+//     with enum variants, static called via instance and instance called via
+//     `Type::` are compile errors. Unsafe methods require an unsafe context.
+//     Trait impls, generic impls/methods, impls on builtins/primitives and the
+//     `Self` type are rejected in this slice.
+//   * non-generic `type Alias = Type;` declarations for any supported target
+//     type (Int/Float/Bool/String/Unit, Array<T>, Option<T>, Result<T, E>,
+//     raw pointers, structs, enums and alias chains; forward references and
+//     targets declared later work; recursive alias cycles, reserved names and
+//     duplicate type names are rejected). Aliases are usable in local/param/
+//     return/struct-field/enum-payload/pointer/const annotations and nested
+//     generic arguments, struct literals (`Alias { ... }`), enum/unit variant
+//     constructors, Option/Result constructors and match patterns, qualified
+//     `Alias::static_method` calls, `impl Alias` targets and `match` patterns.
+//     Generic type aliases are rejected by the shared parser.
 //   * top-level `const NAME = expr` and typed `const NAME: Type = expr`
 //     declarations with Int, Bool or String values (the type annotation is
 //     optional; only Int/Bool/String constants are supported). Initializers are
@@ -333,7 +363,8 @@
 //     rejects non-exhaustive matches at compile time).
 //
 // Deliberately unsupported (reported as errors, never silently miscompiled):
-//   traits, impl blocks/methods/`self`/associated functions, type aliases, user
+//   traits / trait declarations / trait impls, generic impl blocks and generic
+//   methods, inherent impls on builtins/primitives, the `Self` type, user
 //   generics/functions, generic structs/enums, closures/lambdas, maps/sets,
 //   non-pointer/Int casts (e.g. Bool/String<->Int or Float<->Int casts; use
 //   int()/to_int()/to_float()), non-range/array `for` loops (e.g.
@@ -620,6 +651,13 @@ struct Compiler {
     const_svals: Array<String>,
     const_states: Array<Int>,
     fn_names: Array<String>,
+    fn_is_method: Array<Bool>,
+    fn_method_type: Array<Int>,
+    fn_method_has_self: Array<Bool>,
+    alias_names: Array<String>,
+    alias_decls: Array<Int>,
+    alias_targets: Array<Int>,
+    alias_states: Array<Int>,
     fn_nparams: Array<Int>,
     fn_ret: Array<Int>,
     fn_pstart: Array<Int>,
@@ -952,7 +990,16 @@ unsafe fn hc_find_enum_variant_gv(c: *mut Compiler, path: String) -> Int {
     if !hc_path_split(c, path, addr_of_mut(head), addr_of_mut(tail)) {
         return -1
     }
-    let ei = hc_find_enum(c, head)
+    var ei = hc_find_enum(c, head)
+    if ei < 0 {
+        let ai = hc_find_alias(c, head)
+        if ai >= 0 {
+            let at = hc_alias_resolved_target(c, ai)
+            if at >= 0 && hc_ty_is_enum(c, at) {
+                ei = hc_ty_enum_index(c, at)
+            }
+        }
+    }
     if ei < 0 {
         return -1
     }
@@ -961,6 +1008,862 @@ unsafe fn hc_find_enum_variant_gv(c: *mut Compiler, path: String) -> Int {
         return -1
     }
     return hc_gv_index(c, ei, vi)
+}
+
+// Resolve a qualified path to the canonical builtin Option/Result constructor
+// name when its prefix is a type alias for Option/Result (e.g. `E::Some` with
+// `type E = Option<Int>` -> `Option::Some`). Unknown/other paths are returned
+// unchanged.
+unsafe fn hc_canonical_builtin_path(c: *mut Compiler, path: String) -> String {
+    if path == "Option::Some" || path == "Option::None" || path == "Result::Ok" || path == "Result::Err" {
+        return path
+    }
+    var head = ""
+    var tail = ""
+    if !hc_path_split(c, path, addr_of_mut(head), addr_of_mut(tail)) {
+        return path
+    }
+    let ai = hc_find_alias(c, head)
+    if ai < 0 {
+        return path
+    }
+    let at = hc_alias_resolved_target(c, ai)
+    if at < 0 {
+        return path
+    }
+    if hc_ty_is_option(c, at) && (tail == "Some" || tail == "None") {
+        return "Option::" + tail
+    }
+    if hc_ty_is_result(c, at) && (tail == "Ok" || tail == "Err") {
+        return "Result::" + tail
+    }
+    return path
+}
+
+// Pure best-effort prefix type lookup for qualified paths (no diagnostics).
+// Returns the user struct/enum type ID, or HC_TY_ERR when not a user type.
+unsafe fn hc_peek_user_type_for_prefix(c: *mut Compiler, prefix: String) -> Int {
+    let si = hc_find_struct(c, prefix)
+    if si >= 0 {
+        return (*c).struct_tids[si]
+    }
+    let ei = hc_find_enum(c, prefix)
+    if ei >= 0 {
+        return (*c).enum_tids[ei]
+    }
+    let ai = hc_find_alias(c, prefix)
+    if ai >= 0 {
+        let at = hc_alias_resolved_target(c, ai)
+        if at >= 0 && (hc_ty_is_struct(c, at) || hc_ty_is_enum(c, at)) {
+            return at
+        }
+    }
+    return HC_TY_ERR
+}
+
+unsafe fn hc_peek_static_method_fidx(c: *mut Compiler, prefix: String, name: String) -> Int {
+    let tid = hc_peek_user_type_for_prefix(c, prefix)
+    if tid == HC_TY_ERR {
+        return -1
+    }
+    let fidx = hc_find_method(c, tid, name)
+    if fidx >= 0 && !(*c).fn_method_has_self[fidx] {
+        return fidx
+    }
+    return -1
+}
+
+// Pure type-node lookup for peek (type annotations in block lets/casts):
+// resolves supported named/Array/Option/Result/pointer/struct/enum/alias
+// forms without diagnostics or emitting code.
+unsafe fn hc_peek_type_node(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    if node == 0 {
+        return HC_TY_UNIT
+    }
+    if ast_kind(arena, node) != NK_TYPE {
+        return HC_TY_ERR
+    }
+    if ast_get(arena, node, TY_KIND) == TK_POINTER {
+        let pargs = ast_get(arena, node, TY_ARGS)
+        if pargs == 0 || ast_list_len(arena, pargs) != 1 {
+            return HC_TY_ERR
+        }
+        let pt = hc_peek_type_node(c, ast_get(arena, pargs, L_VALUE))
+        if pt == HC_TY_ERR || !hc_ty_supported_payload(c, pt) {
+            return HC_TY_ERR
+        }
+        let pname = (*c).strings[ast_get(arena, node, TY_NAME)]
+        return hc_ty_pointer(c, pt, pname == "mut")
+    }
+    if ast_get(arena, node, TY_KIND) != TK_NAMED {
+        return HC_TY_ERR
+    }
+    let name = (*c).strings[ast_get(arena, node, TY_NAME)]
+    let targs = ast_get(arena, node, TY_ARGS)
+    if name == "Array" {
+        if targs == 0 || ast_list_len(arena, targs) != 1 {
+            return HC_TY_ERR
+        }
+        let elem = hc_peek_type_node(c, ast_get(arena, targs, L_VALUE))
+        if elem == HC_TY_ERR || !hc_ty_supported_payload(c, elem) {
+            return HC_TY_ERR
+        }
+        return hc_ty_array(c, elem)
+    }
+    if name == "Option" {
+        if targs == 0 || ast_list_len(arena, targs) != 1 {
+            return HC_TY_ERR
+        }
+        let pl = hc_peek_type_node(c, ast_get(arena, targs, L_VALUE))
+        if pl == HC_TY_ERR || (pl != HC_TY_UNIT && !hc_ty_supported_payload(c, pl)) {
+            return HC_TY_ERR
+        }
+        return hc_ty_option(c, pl)
+    }
+    if name == "Result" {
+        if targs == 0 || ast_list_len(arena, targs) != 2 {
+            return HC_TY_ERR
+        }
+        let ok = hc_peek_type_node(c, ast_get(arena, targs, L_VALUE))
+        let err = hc_peek_type_node(c, ast_get(arena, ast_get(arena, targs, L_NEXT), L_VALUE))
+        if ok == HC_TY_ERR || err == HC_TY_ERR {
+            return HC_TY_ERR
+        }
+        if (ok != HC_TY_UNIT && !hc_ty_supported_payload(c, ok)) || (err != HC_TY_UNIT && !hc_ty_supported_payload(c, err)) {
+            return HC_TY_ERR
+        }
+        return hc_ty_result(c, ok, err)
+    }
+    if targs != 0 {
+        return HC_TY_ERR
+    }
+    if name == "Int" {
+        return HC_TY_INT
+    }
+    if name == "Float" {
+        return HC_TY_FLOAT
+    }
+    if name == "Bool" {
+        return HC_TY_BOOL
+    }
+    if name == "String" {
+        return HC_TY_STRING
+    }
+    if name == "Unit" {
+        return HC_TY_UNIT
+    }
+    let si = hc_find_struct(c, name)
+    if si >= 0 {
+        return (*c).struct_tids[si]
+    }
+    let ei = hc_find_enum(c, name)
+    if ei >= 0 {
+        return (*c).enum_tids[ei]
+    }
+    let ai = hc_find_alias(c, name)
+    if ai >= 0 {
+        return hc_alias_resolved_target(c, ai)
+    }
+    return HC_TY_ERR
+}
+
+// Block result type for peek: simulate simple let/var declarations into a
+// temporary local scope (restored before returning) so tail expressions that
+// reference block locals resolve; other statements are ignored.
+unsafe fn hc_peek_block_type(c: *mut Compiler, block: Int) -> Int {
+    if block == 0 {
+        return HC_TY_ERR
+    }
+    let arena = (*c).arena
+    let saved = (*c).locals.len()
+    var ok = true
+    var cur = ast_get(arena, block, BL_STMTS)
+    while cur != 0 {
+        let snode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let kind = ast_get(arena, snode, SM_KIND)
+        if kind == SK_LET || kind == SK_VAR {
+            let sname = (*c).strings[ast_get(arena, snode, SM_NAME)]
+            let ann = ast_get(arena, snode, SM_TYPE_ANN)
+            var vty = HC_TY_ERR
+            if ann != 0 {
+                vty = hc_peek_type_node(c, ann)
+            }
+            if vty == HC_TY_ERR {
+                let init = ast_get(arena, snode, SM_EXPR)
+                if init != 0 {
+                    vty = hc_peek_expr_type(c, init)
+                }
+            }
+            if vty == HC_TY_ERR {
+                ok = false
+                break
+            }
+            var mut = false
+            if kind == SK_VAR {
+                mut = true
+            }
+            (*c).locals.push(LocalVar { name: sname, ty: vty, slot: 0, mutable: mut })
+        }
+    }
+    var result = HC_TY_ERR
+    if ok {
+        let tail = ast_get(arena, block, BL_TAIL)
+        if tail != 0 {
+            result = hc_peek_expr_type(c, tail)
+        }
+    }
+    while (*c).locals.len() > saved {
+        let _x = (*c).locals.pop()
+    }
+    return result
+}
+
+// Push temporary pattern-binding locals for peek (no slots/pat_binds; caller
+// restores locals). Handles bindings/wildcards/literals/Option/Result/user
+// enum/struct patterns; returns false on an unsupported/mismatching pattern.
+unsafe fn hc_peek_pat_bindings(c: *mut Compiler, pat: Int, ty: Int) -> Bool {
+    let arena = (*c).arena
+    if pat == 0 {
+        return false
+    }
+    let k = ast_get(arena, pat, PT_KIND)
+    if k == PK_BINDING {
+        let name = (*c).strings[ast_get(arena, pat, PT_NAME)]
+        (*c).locals.push(LocalVar { name: name, ty: ty, slot: 0, mutable: false })
+        return true
+    }
+    if k == PK_WILDCARD || k == PK_INT_LIT || k == PK_BOOL_LIT || k == PK_STRING_LIT || k == PK_INT_RANGE {
+        return true
+    }
+    if k == PK_OR {
+        return true
+    }
+    if k == PK_ENUM_VARIANT {
+        let path = (*c).strings[ast_get(arena, pat, PT_PATH)]
+        let cpath = hc_canonical_builtin_path(c, path)
+        let args = ast_get(arena, pat, PT_ARGS)
+        let argc = ast_list_len(arena, args)
+        if hc_ty_is_option(c, ty) {
+            if cpath == "Option::Some" && argc == 1 {
+                return hc_peek_pat_bindings(c, ast_get(arena, args, L_VALUE), hc_ty_option_payload(c, ty))
+            }
+            if cpath == "Option::None" && argc == 0 {
+                return true
+            }
+            return false
+        }
+        if hc_ty_is_result(c, ty) {
+            if cpath == "Result::Ok" && argc == 1 {
+                return hc_peek_pat_bindings(c, ast_get(arena, args, L_VALUE), hc_ty_result_ok(c, ty))
+            }
+            if cpath == "Result::Err" && argc == 1 {
+                return hc_peek_pat_bindings(c, ast_get(arena, args, L_VALUE), hc_ty_result_err(c, ty))
+            }
+            return false
+        }
+        if hc_ty_is_enum(c, ty) {
+            let gv = hc_find_enum_variant_gv(c, path)
+            if gv < 0 || hc_gv_enum(c, gv) != hc_ty_enum_index(c, ty) {
+                return false
+            }
+            if argc != (*c).variant_fcount[gv] {
+                return false
+            }
+            let vs = (*c).variant_fstart[gv]
+            var cur = args
+            var i = 0
+            while cur != 0 {
+                if !hc_peek_pat_bindings(c, ast_get(arena, cur, L_VALUE), (*c).variant_field_types[vs + i]) {
+                    return false
+                }
+                cur = ast_get(arena, cur, L_NEXT)
+                i += 1
+            }
+            return true
+        }
+        return false
+    }
+    if k == PK_STRUCT {
+        if !hc_ty_is_struct(c, ty) {
+            return false
+        }
+        let si = hc_ty_struct_index(c, ty)
+        let sname = (*c).struct_names[si]
+        let pname = (*c).strings[ast_get(arena, pat, PT_NAME)]
+        var ok = pname == sname
+        if !ok {
+            let pai = hc_find_alias(c, pname)
+            if pai >= 0 && hc_alias_resolved_target(c, pai) == ty {
+                ok = true
+            }
+        }
+        if !ok {
+            return false
+        }
+        var cur = ast_get(arena, pat, PT_STRUCT_FIELDS)
+        while cur != 0 {
+            let sf = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            let fname = (*c).strings[ast_get(arena, sf, SPF_NAME)]
+            let fi = hc_find_struct_field(c, si, fname)
+            if fi < 0 {
+                return false
+            }
+            if !hc_peek_pat_bindings(c, ast_get(arena, sf, SPF_PATTERN), hc_type_field_type(c, ty, fi)) {
+                return false
+            }
+        }
+        return true
+    }
+    return false
+}
+
+// Pure place-type lookup for peek (no diagnostics/emission).
+unsafe fn hc_peek_place_type(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    if node == 0 || ast_kind(arena, node) != NK_EXPR {
+        return HC_TY_ERR
+    }
+    let k = ast_get(arena, node, EX_KIND)
+    if k == EK_IDENT {
+        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let li = hc_find_local(c, name)
+        if li >= 0 {
+            return (*c).locals[li].ty
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_FIELD {
+        let bty = hc_peek_place_type(c, ast_get(arena, node, EX_A))
+        if hc_ty_is_struct(c, bty) {
+            let fi = hc_type_field_index(c, bty, (*c).strings[ast_get(arena, node, EX_OP)])
+            if fi >= 0 {
+                return hc_type_field_type(c, bty, fi)
+            }
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_INDEX {
+        let bty = hc_peek_place_type(c, ast_get(arena, node, EX_A))
+        if hc_ty_is_array(c, bty) {
+            return hc_ty_elem(c, bty)
+        }
+        if bty == HC_TY_STRING {
+            return HC_TY_STRING
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_UNARY && (*c).strings[ast_get(arena, node, EX_OP)] == "*" {
+        let pt = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
+        if hc_ty_is_pointer(c, pt) {
+            return hc_ty_pointee(c, pt)
+        }
+        return HC_TY_ERR
+    }
+    return HC_TY_ERR
+}
+
+// Best-effort static type inference for receiver expressions, used ONLY to
+// decide whether a method call dispatches to a user impl method before the
+// builtin String/array/Option/pointer method fast paths. It never emits code
+// and never reports errors; HC_TY_ERR means "unknown/let the normal path run".
+unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    if node == 0 || ast_kind(arena, node) != NK_EXPR {
+        return HC_TY_ERR
+    }
+    let k = ast_get(arena, node, EX_KIND)
+    if k == EK_INT_LIT {
+        return HC_TY_INT
+    }
+    if k == EK_BOOL_LIT {
+        return HC_TY_BOOL
+    }
+    if k == EK_STRING_LIT {
+        return HC_TY_STRING
+    }
+    if k == EK_FLOAT_LIT {
+        return HC_TY_FLOAT
+    }
+    if k == EK_IDENT {
+        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        if name.contains("::") {
+            let gv = hc_find_enum_variant_gv(c, name)
+            if gv >= 0 && (*c).variant_fcount[gv] == 0 {
+                return (*c).enum_tids[hc_gv_enum(c, gv)]
+            }
+            return HC_TY_ERR
+        }
+        let li = hc_find_local(c, name)
+        if li >= 0 {
+            return (*c).locals[li].ty
+        }
+        let ci = hc_find_const(c, name)
+        if ci >= 0 {
+            return (*c).const_tys[ci]
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_UNARY {
+        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let ot = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
+        if op == "*" {
+            if hc_ty_is_pointer(c, ot) {
+                return hc_ty_pointee(c, ot)
+            }
+            return HC_TY_ERR
+        }
+        if op == "-" {
+            if ot == HC_TY_INT || ot == HC_TY_FLOAT {
+                return ot
+            }
+            return HC_TY_ERR
+        }
+        if op == "~" {
+            if ot == HC_TY_INT {
+                return HC_TY_INT
+            }
+            return HC_TY_ERR
+        }
+        if op == "!" {
+            if ot == HC_TY_BOOL {
+                return HC_TY_BOOL
+            }
+            return HC_TY_ERR
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_FIELD {
+        let bty = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
+        if hc_ty_is_struct(c, bty) {
+            let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+            let fi = hc_type_field_index(c, bty, fname)
+            if fi >= 0 {
+                return hc_type_field_type(c, bty, fi)
+            }
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_INDEX {
+        let bty = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
+        if hc_ty_is_array(c, bty) {
+            return hc_ty_elem(c, bty)
+        }
+        if bty == HC_TY_STRING {
+            return HC_TY_STRING
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_CAST {
+        return hc_peek_type_node(c, ast_get(arena, node, EX_CAST_TYPE))
+    }
+    if k == EK_STRUCT_INIT {
+        let name = (*c).strings[ast_get(arena, node, EX_OP)]
+        if name.contains("::") {
+            return HC_TY_ERR
+        }
+        let si = hc_find_struct(c, name)
+        if si >= 0 {
+            return (*c).struct_tids[si]
+        }
+        let ai = hc_find_alias(c, name)
+        if ai >= 0 {
+            let at = hc_alias_resolved_target(c, ai)
+            if hc_ty_is_struct(c, at) {
+                return at
+            }
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_CALL {
+        let callee = ast_get(arena, node, EX_A)
+        if ast_get(arena, callee, EX_KIND) != EK_IDENT {
+            return HC_TY_ERR
+        }
+        let name = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
+        if name == "addr_of" || name == "addr_of_mut" {
+            let args = ast_get(arena, node, EX_ARGS)
+            if ast_list_len(arena, args) == 1 {
+                let pt = hc_peek_place_type(c, ast_get(arena, args, L_VALUE))
+                if pt != HC_TY_ERR && pt != HC_TY_UNIT {
+                    return hc_ty_pointer(c, pt, name == "addr_of_mut")
+                }
+            }
+            return HC_TY_ERR
+        }
+        let canon = hc_canonical_builtin_path(c, name)
+        if canon == "Option::Some" {
+            let args = ast_get(arena, node, EX_ARGS)
+            if ast_list_len(arena, args) == 1 {
+                let pt = hc_peek_expr_type(c, ast_get(arena, args, L_VALUE))
+                if pt != HC_TY_ERR && pt != HC_TY_UNIT && pt != HC_TY_NEVER {
+                    return hc_ty_option(c, pt)
+                }
+            }
+            return HC_TY_ERR
+        }
+        if canon == "Option::None" || canon == "Result::Ok" || canon == "Result::Err" {
+            return HC_TY_ERR
+        }
+        if name.contains("::") {
+            let gv = hc_find_enum_variant_gv(c, name)
+            if gv >= 0 {
+                return (*c).enum_tids[hc_gv_enum(c, gv)]
+            }
+            var head = ""
+            var tail = ""
+            if hc_path_split(c, name, addr_of_mut(head), addr_of_mut(tail)) {
+                let fidx = hc_peek_static_method_fidx(c, head, tail)
+                if fidx >= 0 {
+                    return (*c).fn_ret[fidx]
+                }
+            }
+            return HC_TY_ERR
+        }
+        let fidx = hc_find_func(c, name)
+        if fidx >= 0 {
+            return (*c).fn_ret[fidx]
+        }
+        if name == "len" || name == "int" {
+            return HC_TY_INT
+        }
+        if name == "str" {
+            return HC_TY_STRING
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_METHOD_CALL {
+        let rty = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
+        if rty == HC_TY_ERR {
+            return HC_TY_ERR
+        }
+        let mname = (*c).strings[ast_get(arena, node, EX_OP)]
+        if hc_ty_is_struct(c, rty) || hc_ty_is_enum(c, rty) {
+            let fidx = hc_find_method(c, rty, mname)
+            if fidx >= 0 && (*c).fn_method_has_self[fidx] {
+                return (*c).fn_ret[fidx]
+            }
+            return HC_TY_ERR
+        }
+        if hc_ty_is_pointer(c, rty) {
+            if mname == "is_null" {
+                return HC_TY_BOOL
+            }
+            if mname == "read" || mname == "read_volatile" {
+                return hc_ty_pointee(c, rty)
+            }
+            if mname == "add" || mname == "sub" || mname == "offset" || mname == "byte_add" || mname == "byte_sub" {
+                return rty
+            }
+            if mname == "write" || mname == "write_volatile" {
+                return HC_TY_UNIT
+            }
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_STRING {
+            if mname == "len" || mname == "to_int" {
+                return HC_TY_INT
+            }
+            if mname == "str" {
+                return HC_TY_STRING
+            }
+            if mname == "slice" || mname == "replace" || mname == "to_lower" || mname == "repeat" || mname == "to_string" {
+                return HC_TY_STRING
+            }
+            if mname == "split" {
+                return hc_ty_array(c, HC_TY_STRING)
+            }
+            if mname == "starts_with" || mname == "ends_with" || mname == "contains" {
+                return HC_TY_BOOL
+            }
+            if mname == "parse_int" {
+                return hc_ty_option(c, HC_TY_INT)
+            }
+            if mname == "parse_float" {
+                return hc_ty_option(c, HC_TY_FLOAT)
+            }
+            if mname == "to_float" {
+                return HC_TY_FLOAT
+            }
+            return HC_TY_ERR
+        }
+        if hc_ty_is_array(c, rty) {
+            if mname == "len" {
+                return HC_TY_INT
+            }
+            if mname == "slice" {
+                return rty
+            }
+            if mname == "join" {
+                return HC_TY_STRING
+            }
+            if mname == "contains" {
+                return HC_TY_BOOL
+            }
+            if mname == "pop" {
+                return hc_ty_option(c, hc_ty_elem(c, rty))
+            }
+            if mname == "sort" || mname == "push" {
+                return HC_TY_UNIT
+            }
+            return HC_TY_ERR
+        }
+        if hc_ty_is_option(c, rty) {
+            let pl = hc_ty_option_payload(c, rty)
+            if mname == "is_some" || mname == "is_none" {
+                return HC_TY_BOOL
+            }
+            if mname == "unwrap" || mname == "unwrap_or" {
+                return pl
+            }
+            return HC_TY_ERR
+        }
+        if hc_ty_is_result(c, rty) {
+            let ok = hc_ty_result_ok(c, rty)
+            let er = hc_ty_result_err(c, rty)
+            if mname == "is_ok" || mname == "is_err" {
+                return HC_TY_BOOL
+            }
+            if mname == "unwrap" || mname == "unwrap_or" {
+                return ok
+            }
+            if mname == "unwrap_err" {
+                return er
+            }
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_INT {
+            if mname == "to_float" {
+                return HC_TY_FLOAT
+            }
+            if mname == "to_string" {
+                return HC_TY_STRING
+            }
+            if mname == "abs" {
+                return HC_TY_INT
+            }
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_FLOAT {
+            if mname == "to_int" {
+                return HC_TY_INT
+            }
+            if mname == "to_string" {
+                return HC_TY_STRING
+            }
+            if mname == "abs" || mname == "sqrt" || mname == "floor" || mname == "ceil" || mname == "round" || mname == "pow" {
+                return HC_TY_FLOAT
+            }
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_BOOL {
+            if mname == "to_int" {
+                return HC_TY_INT
+            }
+            if mname == "to_string" {
+                return HC_TY_STRING
+            }
+            return HC_TY_ERR
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_IF {
+        let then_block = ast_get(arena, node, EX_BLOCK)
+        let tty = hc_peek_block_type(c, then_block)
+        let else_node = ast_get(arena, node, EX_C)
+        if else_node == 0 {
+            return HC_TY_UNIT
+        }
+        var ety = HC_TY_ERR
+        let ek = ast_get(arena, else_node, EX_KIND)
+        if ek == EK_IF {
+            ety = hc_peek_expr_type(c, else_node)
+        } else if ek == EK_BLOCK {
+            ety = hc_peek_block_type(c, ast_get(arena, else_node, EX_BLOCK))
+        }
+        if tty == HC_TY_NEVER {
+            return ety
+        }
+        if ety == HC_TY_NEVER {
+            return tty
+        }
+        if tty != HC_TY_ERR && tty == ety {
+            return tty
+        }
+        if tty == HC_TY_ERR {
+            return ety
+        }
+        if ety == HC_TY_ERR {
+            return tty
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_BLOCK {
+        return hc_peek_block_type(c, ast_get(arena, node, EX_BLOCK))
+    }
+    if k == EK_MATCH {
+        let scrut_ty = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
+        var res = HC_TY_ERR
+        var cur = ast_get(arena, node, EX_ARMS)
+        while cur != 0 {
+            let arm = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            let arm_saved = (*c).locals.len()
+            if scrut_ty != HC_TY_ERR {
+                let pat = ast_get(arena, arm, ARM_PATTERN)
+                let _b = hc_peek_pat_bindings(c, pat, scrut_ty)
+            }
+            let t = hc_peek_expr_type(c, ast_get(arena, arm, ARM_BODY))
+            while (*c).locals.len() > arm_saved {
+                let _x = (*c).locals.pop()
+            }
+            if t != HC_TY_ERR && t != HC_TY_NEVER {
+                if res == HC_TY_ERR {
+                    res = t
+                } else if res != t {
+                    return HC_TY_ERR
+                }
+            }
+        }
+        return res
+    }
+    if k == EK_TRY {
+        let ot = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
+        if hc_ty_is_option(c, ot) {
+            return hc_ty_option_payload(c, ot)
+        }
+        if hc_ty_is_result(c, ot) {
+            return hc_ty_result_ok(c, ot)
+        }
+        return HC_TY_ERR
+    }
+    if k == EK_ARRAY_LIT {
+        let args = ast_get(arena, node, EX_ARGS)
+        if args != 0 {
+            let ety = hc_peek_expr_type(c, ast_get(arena, args, L_VALUE))
+            if ety != HC_TY_ERR && ety != HC_TY_NEVER && hc_ty_supported_payload(c, ety) {
+                return hc_ty_array(c, ety)
+            }
+        }
+        return HC_TY_ERR
+    }
+    return HC_TY_ERR
+}
+
+// Emit a call to function/method `fidx` whose evaluated arguments live in
+// frame slots [base, base+total). The <=8 and >8 ABI paths match ordinary
+// direct calls (x0..x7, then outgoing 16-byte stack slots).
+unsafe fn hc_emit_call_slots(c: *mut Compiler, fidx: Int, base: Int, total: Int) {
+    let a = addr_of_mut( (*c).asm)
+    if total <= 8 {
+        var i = 0
+        while i < total {
+            hc_load_slot(c, base + i, i)
+            i += 1
+        }
+    } else {
+        var k = total - 1
+        while k >= 8 {
+            hc_load_slot(c, base + k, 0)
+            a64_str_pre_sp(a, 0)
+            k -= 1
+        }
+        var r = 0
+        while r < 8 {
+            hc_load_slot(c, base + r, r)
+            r += 1
+        }
+    }
+    let pos = a64_bl_ph(a)
+    (*c).call_pos.push(pos)
+    (*c).call_fn.push(fidx)
+    if total > 8 {
+        let stack_bytes = (total - 8) * 16
+        a64_mov_imm(a, 16, stack_bytes)
+        a64_add_sp_reg(a, 16)
+    }
+}
+
+// Emit an instance method call `recv.m(args)` where fidx is the resolved
+// inherent method (its parameters are [self, explicit args...]). Receiver is
+// evaluated first, then args, then the same call ABI as ordinary functions.
+unsafe fn hc_emit_user_method_call(c: *mut Compiler, node: Int, fidx: Int, recv: Int) -> Int {
+    let arena = (*c).arena
+    let mname = (*c).fn_names[fidx]
+    let nparams = (*c).fn_nparams[fidx]
+    let argc = ast_list_len(arena, ast_get(arena, node, EX_ARGS))
+    if argc != nparams - 1 {
+        hc_fail_node(c, node, "method '" + mname + "' expects " + str(nparams - 1) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let pstart = (*c).fn_pstart[fidx]
+    let base = (*c).nslots
+    (*c).nslots = base + nparams
+    let rty = hc_emit_expr(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let self_ty = (*c).fn_ptypes[pstart]
+    if !hc_ty_can_assign(c, rty, self_ty) {
+        hc_fail_node(c, recv, "method '" + mname + "' receiver type mismatch: expected " + hc_ty_name(c, self_ty) + ", found " + hc_ty_name(c, rty))
+        return HC_TY_ERR
+    }
+    hc_store_slot(c, base, 0)
+    var cur = ast_get(arena, node, EX_ARGS)
+    var j = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = (*c).fn_ptypes[pstart + 1 + j]
+        let aty = hc_emit_expr_expected(c, anode, pty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_can_assign(c, aty, pty) && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "argument " + str(j + 1) + " of method '" + mname + "': expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, base + 1 + j, 0)
+        j += 1
+    }
+    hc_emit_call_slots(c, fidx, base, nparams)
+    return (*c).fn_ret[fidx]
+}
+
+// Emit a static/associated method call `Type::name(args)`; no implicit self.
+unsafe fn hc_emit_static_method_call(c: *mut Compiler, node: Int, fidx: Int, prefix: String) -> Int {
+    let arena = (*c).arena
+    let mname = (*c).fn_names[fidx]
+    let nparams = (*c).fn_nparams[fidx]
+    let argc = ast_list_len(arena, ast_get(arena, node, EX_ARGS))
+    if argc != nparams {
+        hc_fail_node(c, node, "static method '" + prefix + "::" + mname + "' expects " + str(nparams) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let pstart = (*c).fn_pstart[fidx]
+    let base = (*c).nslots
+    (*c).nslots = base + nparams
+    var cur = ast_get(arena, node, EX_ARGS)
+    var j = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = (*c).fn_ptypes[pstart + j]
+        let aty = hc_emit_expr_expected(c, anode, pty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_can_assign(c, aty, pty) && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "argument " + str(j + 1) + " of static method '" + prefix + "::" + mname + "': expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, base + j, 0)
+        j += 1
+    }
+    hc_emit_call_slots(c, fidx, base, nparams)
+    return (*c).fn_ret[fidx]
 }
 
 unsafe fn hc_ty_option_payload(c: *mut Compiler, t: Int) -> Int {
@@ -1251,7 +2154,11 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     if ei >= 0 {
         return (*c).enum_tids[ei]
     }
-    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String, Unit, Array<T>, Option<T>, Result<T, E>, declared structs, declared enums and raw pointer types")
+    let ai = hc_find_alias(c, name)
+    if ai >= 0 {
+        return hc_alias_type(c, ai, line, col)
+    }
+    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String, Unit, Array<T>, Option<T>, Result<T, E>, declared structs, declared enums, type aliases and raw pointer types")
     return HC_TY_ERR
 }
 
@@ -1262,12 +2169,82 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
 unsafe fn hc_find_func(c: *mut Compiler, name: String) -> Int {
     var i = 0
     while i < (*c).fn_names.len() {
-        if (*c).fn_names[i] == name {
+        if !(*c).fn_is_method[i] && (*c).fn_names[i] == name {
             return i
         }
         i += 1
     }
     return -1
+}
+
+// Look up an inherent method by owning user type ID and method name. Methods
+// share the function table (with fn_is_method=true) so calls/recursion use the
+// same call-patching machinery as top-level functions.
+unsafe fn hc_find_method(c: *mut Compiler, tid: Int, name: String) -> Int {
+    var i = 0
+    while i < (*c).fn_names.len() {
+        if (*c).fn_is_method[i] && (*c).fn_method_type[i] == tid && (*c).fn_names[i] == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// True when any collected inherent method has this name. Used to skip the
+// receiver type-peek entirely for the common builtin-method-only programs
+// (including hc compiling itself, which declares no impl blocks).
+unsafe fn hc_has_method_named(c: *mut Compiler, name: String) -> Bool {
+    var i = 0
+    while i < (*c).fn_names.len() {
+        if (*c).fn_is_method[i] && (*c).fn_names[i] == name {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Alias table lookup and lazy resolution with cycle detection.
+unsafe fn hc_find_alias(c: *mut Compiler, name: String) -> Int {
+    var i = 0
+    while i < (*c).alias_names.len() {
+        if (*c).alias_names[i] == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+unsafe fn hc_alias_type(c: *mut Compiler, ai: Int, line: Int, col: Int) -> Int {
+    let st = (*c).alias_states[ai]
+    if st == 2 {
+        return (*c).alias_targets[ai]
+    }
+    if st == 1 {
+        hc_fail(c, line, col, "recursive type alias involving '" + (*c).alias_names[ai] + "'")
+        (*c).failed = true
+        return HC_TY_ERR
+    }
+    (*c).alias_states[ai] = 1
+    let d = (*c).alias_decls[ai]
+    let tnode = ast_get( (*c).arena, d, TA_TARGET)
+    let t = hc_type_of(c, tnode, ast_line( (*c).arena, tnode), ast_col( (*c).arena, tnode))
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    (*c).alias_targets[ai] = t
+    (*c).alias_states[ai] = 2
+    return t
+}
+
+// Best-effort pure lookup of an already-resolved alias target (no reporting).
+unsafe fn hc_alias_resolved_target(c: *mut Compiler, ai: Int) -> Int {
+    if ai >= 0 && ai < (*c).alias_states.len() && (*c).alias_states[ai] == 2 {
+        return (*c).alias_targets[ai]
+    }
+    return HC_TY_ERR
 }
 
 unsafe fn hc_find_local(c: *mut Compiler, name: String) -> Int {
@@ -1301,10 +2278,24 @@ unsafe fn hc_slot_in_iters(c: *mut Compiler, slot: Int) -> Bool {
 }
 
 fn hc_reserved_type_name(name: String) -> Bool {
+    // Must match the reference's reserved type-name set so alias/struct/enum
+    // declarations reject all builtin/unsupported names consistently.
     if name == "Int" || name == "Bool" || name == "String" || name == "Unit" {
         return true
     }
     if name == "Array" || name == "Option" || name == "Result" || name == "Never" || name == "Float" || name == "Map" || name == "Set" {
+        return true
+    }
+    if name == "Channel" || name == "JoinHandle" || name == "Json" || name == "Iterator" || name == "IterPair" || name == "Indexed" {
+        return true
+    }
+    if name == "Mutex" || name == "MutexGuard" || name == "RwLock" || name == "RwReadGuard" || name == "RwWriteGuard" {
+        return true
+    }
+    if name == "Condvar" || name == "Once" || name == "AtomicBool" || name == "AtomicU8" || name == "AtomicU16" || name == "AtomicU32" || name == "AtomicU64" || name == "AtomicUsize" {
+        return true
+    }
+    if name == "Ordering" || name == "Allocator" || name == "Self" {
         return true
     }
     return false
@@ -1507,6 +2498,37 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         (*c).ty_a.push(ei)
         (*c).ty_b.push(0)
         (*c).enum_tids[ei] = tid
+    }
+    // ---- pass 1b: type alias names, then resolve every alias target ----
+    var acur = ast_get(arena, root, PROG_ALIASES)
+    while acur != 0 {
+        let d = ast_get(arena, acur, L_VALUE)
+        acur = ast_get(arena, acur, L_NEXT)
+        let line = ast_line(arena, d)
+        let col = ast_col(arena, d)
+        let aname = (*c).strings[ast_get(arena, d, TA_NAME)]
+        if hc_reserved_type_name(aname) {
+            hc_fail(c, line, col, "type alias name '" + aname + "' is reserved")
+            return false
+        }
+        if hc_find_struct(c, aname) >= 0 || hc_find_enum(c, aname) >= 0 || hc_find_alias(c, aname) >= 0 {
+            hc_fail(c, line, col, "duplicate type name '" + aname + "'")
+            return false
+        }
+        (*c).alias_names.push(aname)
+        (*c).alias_decls.push(d)
+        (*c).alias_targets.push(-1)
+        (*c).alias_states.push(0)
+    }
+    var ari = 0
+    while ari < (*c).alias_names.len() {
+        let d = (*c).alias_decls[ari]
+        let tnode = ast_get(arena, d, TA_TARGET)
+        let _at = hc_alias_type(c, ari, ast_line(arena, tnode), ast_col(arena, tnode))
+        if (*c).failed {
+            return false
+        }
+        ari += 1
     }
     // ---- pass 2: resolve fields and variant payload types ----
     var si = 0
@@ -2068,11 +3090,156 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             return
         }
         (*c).fn_names.push(name)
+        (*c).fn_is_method.push(false)
+        (*c).fn_method_type.push(0)
+        (*c).fn_method_has_self.push(false)
         (*c).fn_nparams.push(nparams)
         (*c).fn_ret.push(ret)
         (*c).fn_pstart.push(pstart)
         (*c).fn_nodes.push(fnode)
         (*c).fn_code.push(-1)
+    }
+}
+
+// Collect inherent impl methods after top-level functions. Methods are stored
+// in the same function table with fn_is_method=true and their owning type ID;
+// instance methods have an implicit first `self` parameter whose type is the
+// impl target. All signatures are registered before any body is compiled so
+// self/method/static/recursive calls resolve forward.
+unsafe fn hc_collect_methods(c: *mut Compiler) {
+    let arena = (*c).arena
+    var icur = ast_get(arena, (*c).root, PROG_IMPLS)
+    while icur != 0 {
+        let implnode = ast_get(arena, icur, L_VALUE)
+        icur = ast_get(arena, icur, L_NEXT)
+        if ast_kind(arena, implnode) != NK_IMPL {
+            hc_fail_node(c, implnode, "internal error: expected an impl block")
+            return
+        }
+        let line = ast_line(arena, implnode)
+        let col = ast_col(arena, implnode)
+        if ast_get(arena, implnode, IM_TRAIT_NAME) != 0 {
+            hc_fail(c, line, col, "trait impl blocks are not supported in this slice")
+            return
+        }
+        if ast_get(arena, implnode, IM_TYPE_PARAMS) != 0 {
+            hc_fail(c, line, col, "generic impl blocks are not supported in this slice")
+            return
+        }
+        let assoc = ast_get(arena, implnode, IM_ASSOC_TYPES)
+        if assoc != 0 {
+            hc_fail_node(c, ast_get(arena, assoc, L_VALUE), "associated types are only allowed in trait impls")
+            return
+        }
+        let tarb = ast_get(arena, implnode, IM_TARGET)
+        let tid = hc_type_of(c, tarb, ast_line(arena, tarb), ast_col(arena, tarb))
+        if (*c).failed {
+            return
+        }
+        if !hc_ty_is_struct(c, tid) && !hc_ty_is_enum(c, tid) {
+            hc_fail(c, line, col, "inherent impl target must be a struct or enum type")
+            return
+        }
+        let tname = hc_ty_name(c, tid)
+        var mcur = ast_get(arena, implnode, IM_METHODS)
+        while mcur != 0 {
+            let mnode = ast_get(arena, mcur, L_VALUE)
+            mcur = ast_get(arena, mcur, L_NEXT)
+            if ast_kind(arena, mnode) != NK_FN {
+                hc_fail_node(c, mnode, "internal error: expected a method declaration")
+                return
+            }
+            let mline = ast_line(arena, mnode)
+            let mcol = ast_col(arena, mnode)
+            if ast_get(arena, mnode, FN_IS_EXTERN) != 0 {
+                hc_fail(c, mline, mcol, "extern methods are not supported in this slice")
+                return
+            }
+            var has_attr = false
+            if ast_get(arena, mnode, FN_ATTR_PANIC) != 0 || ast_get(arena, mnode, FN_ATTR_GLOBAL) != 0 {
+                has_attr = true
+            }
+            let mhooks = ast_get(arena, mnode, FN_LINK)
+            if mhooks != 0 && ast_get(arena, mhooks, HK_LINK_COUNT) != 0 {
+                has_attr = true
+            }
+            if has_attr {
+                hc_fail(c, mline, mcol, "method attributes (#[panic_handler]/#[global_allocator]/#[link_name]) are not supported in this slice")
+                return
+            }
+            if ast_get(arena, mnode, FN_TYPE_PARAMS) != 0 {
+                hc_fail(c, mline, mcol, "generic methods are not supported in this slice")
+                return
+            }
+            let mname = (*c).strings[ast_get(arena, mnode, FN_NAME)]
+            if hc_find_method(c, tid, mname) >= 0 {
+                hc_fail(c, mline, mcol, "duplicate method '" + mname + "' for type '" + tname + "'")
+                return
+            }
+            let pstart = (*c).fn_ptypes.len()
+            var pcur = ast_get(arena, mnode, FN_PARAMS)
+            var first = true
+            var has_self = false
+            var pi = 0
+            while pcur != 0 {
+                let pnode = ast_get(arena, pcur, L_VALUE)
+                pcur = ast_get(arena, pcur, L_NEXT)
+                if ast_kind(arena, pnode) != NK_PARAM {
+                    hc_fail_node(c, pnode, "internal error: expected a parameter node")
+                    return
+                }
+                if ast_get(arena, pnode, PARAM_IS_SELF) != 0 {
+                    if !first {
+                        hc_fail_node(c, pnode, "self must be the first parameter")
+                        return
+                    }
+                    has_self = true
+                    (*c).fn_ptypes.push(tid)
+                } else {
+                    let pname = (*c).strings[ast_get(arena, pnode, PARAM_NAME)]
+                    if pname == "self" {
+                        hc_fail_node(c, pnode, "self must be written without a type annotation")
+                        return
+                    }
+                    let pty = hc_type_of(c, ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+                    if (*c).failed {
+                        return
+                    }
+                    if !hc_ty_supported_payload(c, pty) {
+                        hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(c, pty) + " for method '" + mname + "'")
+                        return
+                    }
+                    (*c).fn_ptypes.push(pty)
+                }
+                first = false
+                pi += 1
+            }
+            let nparams = pi
+            let ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
+            if (*c).failed {
+                return
+            }
+            if ast_get(arena, mnode, FN_BODY) == 0 {
+                hc_fail(c, mline, mcol, "method '" + mname + "' has no body (extern methods are not supported)")
+                return
+            }
+            if !has_self && hc_ty_is_enum(c, tid) {
+                let ei = hc_ty_enum_index(c, tid)
+                if hc_find_enum_variant(c, ei, mname) >= 0 {
+                    hc_fail(c, mline, mcol, "static method '" + mname + "' conflicts with enum variant '" + mname + "'")
+                    return
+                }
+            }
+            (*c).fn_names.push(mname)
+            (*c).fn_is_method.push(true)
+            (*c).fn_method_type.push(tid)
+            (*c).fn_method_has_self.push(has_self)
+            (*c).fn_nparams.push(nparams)
+            (*c).fn_ret.push(ret)
+            (*c).fn_pstart.push(pstart)
+            (*c).fn_nodes.push(mnode)
+            (*c).fn_code.push(-1)
+        }
     }
 }
 
@@ -2693,10 +3860,21 @@ unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int) -> Int {
         hc_fail_node(c, node, "enum struct variants are not supported in this slice (declare tuple variants and use a struct payload instead)")
         return HC_TY_ERR
     }
-    let si = hc_find_struct(c, name)
+    var si = hc_find_struct(c, name)
     if si < 0 {
-        hc_fail_node(c, node, "unknown struct '" + name + "'")
-        return HC_TY_ERR
+        let ai = hc_find_alias(c, name)
+        if ai >= 0 {
+            let at = hc_alias_resolved_target(c, ai)
+            if hc_ty_is_struct(c, at) {
+                si = hc_ty_struct_index(c, at)
+            } else {
+                hc_fail_node(c, node, "type alias '" + name + "' does not name a struct")
+                return HC_TY_ERR
+            }
+        } else {
+            hc_fail_node(c, node, "unknown struct '" + name + "'")
+            return HC_TY_ERR
+        }
     }
     let count = (*c).struct_fcount[si]
     let start = (*c).struct_fstart[si]
@@ -2912,7 +4090,8 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
     }
     if kind == EK_IDENT {
         let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
-        if name == "Option::None" {
+        let canon = hc_canonical_builtin_path(c, name)
+        if canon == "Option::None" {
             return hc_emit_constructor(c, "Option::None", 0, node, HC_TY_ERR)
         }
         if name.contains("::") {
@@ -2925,7 +4104,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
                 }
                 return hc_emit_enum_ctor(c, gv, 0, node)
             }
-            hc_fail_node(c, node, "unknown enum variant or associated function '" + name + "' in this slice (impl methods/associated functions are not supported)")
+            hc_fail_node(c, node, "unknown enum variant or associated function '" + name + "'")
             return HC_TY_ERR
         }
         let li = hc_find_local(c, name)
@@ -3375,7 +4554,8 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
         }
         if k == EK_IDENT {
             let nm = (*c).strings[ast_get( (*c).arena, node, EX_STR_VALUE)]
-            if nm == "Option::None" {
+            let cnm = hc_canonical_builtin_path(c, nm)
+            if cnm == "Option::None" {
                 return hc_emit_constructor(c, "Option::None", 0, node, expected_ty)
             }
         }
@@ -3383,8 +4563,9 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
             let callee = ast_get( (*c).arena, node, EX_A)
             if ast_get( (*c).arena, callee, EX_KIND) == EK_IDENT {
                 let nm = (*c).strings[ast_get( (*c).arena, callee, EX_STR_VALUE)]
-                if nm == "Option::Some" || nm == "Option::None" || nm == "Result::Ok" || nm == "Result::Err" {
-                    return hc_emit_constructor(c, nm, ast_get( (*c).arena, node, EX_ARGS), node, expected_ty)
+                let cnm = hc_canonical_builtin_path(c, nm)
+                if cnm == "Option::Some" || cnm == "Option::None" || cnm == "Result::Ok" || cnm == "Result::Err" {
+                    return hc_emit_constructor(c, cnm, ast_get( (*c).arena, node, EX_ARGS), node, expected_ty)
                 }
                 if nm == "filled_array" && hc_ty_is_array(c, expected_ty) {
                     return hc_emit_filled_array(c, node, expected_ty)
@@ -3515,7 +4696,8 @@ unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
     }
     if k == EK_IDENT {
         let nm = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
-        if nm == "Option::None" {
+        let cnm = hc_canonical_builtin_path(c, nm)
+        if cnm == "Option::None" {
             return true
         }
         if nm.contains("::") {
@@ -3530,7 +4712,8 @@ unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
         let callee = ast_get(arena, node, EX_A)
         if ast_get(arena, callee, EX_KIND) == EK_IDENT {
             let nm = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
-            if nm == "Option::Some" || nm == "Option::None" || nm == "Result::Ok" || nm == "Result::Err" {
+            let cnm = hc_canonical_builtin_path(c, nm)
+            if cnm == "Option::Some" || cnm == "Option::None" || cnm == "Result::Ok" || cnm == "Result::Err" {
                 return true
             }
             if nm.contains("::") {
@@ -4020,17 +5203,18 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
     }
     if k == PK_ENUM_VARIANT {
         let path = (*c).strings[ast_get(arena, pat, PT_PATH)]
+        let cpath = hc_canonical_builtin_path(c, path)
         let args = ast_get(arena, pat, PT_ARGS)
         let argc = ast_list_len(arena, args)
         if hc_ty_is_option(c, ty) {
-            if path == "Option::Some" {
+            if cpath == "Option::Some" {
                 if argc != 1 {
                     hc_fail_node(c, pat, "Option::Some pattern requires exactly 1 payload pattern, found " + str(argc))
                     return false
                 }
                 return hc_collect_pat_bindings(c, ast_get(arena, args, L_VALUE), hc_ty_option_payload(c, ty), bind_mark)
             }
-            if path == "Option::None" {
+            if cpath == "Option::None" {
                 if argc != 0 {
                     hc_fail_node(c, pat, "Option::None pattern takes no payload patterns, found " + str(argc))
                     return false
@@ -4041,14 +5225,14 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
             return false
         }
         if hc_ty_is_result(c, ty) {
-            if path == "Result::Ok" {
+            if cpath == "Result::Ok" {
                 if argc != 1 {
                     hc_fail_node(c, pat, "Result::Ok pattern requires exactly 1 payload pattern, found " + str(argc))
                     return false
                 }
                 return hc_collect_pat_bindings(c, ast_get(arena, args, L_VALUE), hc_ty_result_ok(c, ty), bind_mark)
             }
-            if path == "Result::Err" {
+            if cpath == "Result::Err" {
                 if argc != 1 {
                     hc_fail_node(c, pat, "Result::Err pattern requires exactly 1 payload pattern, found " + str(argc))
                     return false
@@ -4061,21 +5245,15 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
         if hc_ty_is_enum(c, ty) {
             let ei = hc_ty_enum_index(c, ty)
             let ename = (*c).enum_names[ei]
-            var head = ""
-            var tail = ""
-            if !hc_path_split(c, path, addr_of_mut(head), addr_of_mut(tail)) || head != ename {
+            let gv = hc_find_enum_variant_gv(c, path)
+            if gv < 0 || hc_gv_enum(c, gv) != ei {
                 hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + ename)
                 return false
             }
-            let vi = hc_find_enum_variant(c, ei, tail)
-            if vi < 0 {
-                hc_fail_node(c, pat, "enum '" + ename + "' has no variant '" + tail + "'")
-                return false
-            }
-            let gv = hc_gv_index(c, ei, vi)
+            let vname = (*c).variant_names[gv]
             let count = (*c).variant_fcount[gv]
             if argc != count {
-                hc_fail_node(c, pat, "pattern '" + ename + "::" + tail + "' expects " + str(count) + " binding(s), got " + str(argc))
+                hc_fail_node(c, pat, "pattern '" + ename + "::" + vname + "' expects " + str(count) + " binding(s), got " + str(argc))
                 return false
             }
             let vs = (*c).variant_fstart[gv]
@@ -4101,7 +5279,14 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
         let si = hc_ty_struct_index(c, ty)
         let sname = (*c).struct_names[si]
         let pname = (*c).strings[ast_get(arena, pat, PT_NAME)]
-        if pname != sname {
+        var p_ok = pname == sname
+        if !p_ok {
+            let pai = hc_find_alias(c, pname)
+            if pai >= 0 && hc_alias_resolved_target(c, pai) == ty {
+                p_ok = true
+            }
+        }
+        if !p_ok {
             hc_fail_node(c, pat, "struct pattern '" + pname + "' does not match struct '" + sname + "'")
             return false
         }
@@ -4314,26 +5499,22 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
     }
     if k == PK_ENUM_VARIANT {
         let path = (*c).strings[ast_get(arena, pat, PT_PATH)]
+        let cpath = hc_canonical_builtin_path(c, path)
         let args = ast_get(arena, pat, PT_ARGS)
         let argc = ast_list_len(arena, args)
         if hc_ty_is_enum(c, ty) {
             let ei = hc_ty_enum_index(c, ty)
             let ename = (*c).enum_names[ei]
-            var head = ""
-            var tail = ""
-            if !hc_path_split(c, path, addr_of_mut(head), addr_of_mut(tail)) || head != ename {
+            let gv = hc_find_enum_variant_gv(c, path)
+            if gv < 0 || hc_gv_enum(c, gv) != ei {
                 hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + ename)
                 return
             }
-            let vi = hc_find_enum_variant(c, ei, tail)
-            if vi < 0 {
-                hc_fail_node(c, pat, "enum '" + ename + "' has no variant '" + tail + "'")
-                return
-            }
-            let gv = hc_gv_index(c, ei, vi)
+            let vi = gv - (*c).enum_vstart[ei]
+            let vname = (*c).variant_names[gv]
             let count = (*c).variant_fcount[gv]
             if argc != count {
-                hc_fail_node(c, pat, "pattern '" + ename + "::" + tail + "' expects " + str(count) + " binding(s), got " + str(argc))
+                hc_fail_node(c, pat, "pattern '" + ename + "::" + vname + "' expects " + str(count) + " binding(s), got " + str(argc))
                 return
             }
             let vs = (*c).variant_fstart[gv]
@@ -4374,14 +5555,14 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
         var payload_ty = HC_TY_ERR
         var want_tag = 0
         if hc_ty_is_option(c, ty) {
-            if path == "Option::Some" {
+            if cpath == "Option::Some" {
                 if argc != 1 {
                     hc_fail_node(c, pat, "Option::Some pattern requires exactly 1 payload pattern, found " + str(argc))
                     return
                 }
                 payload_ty = hc_ty_option_payload(c, ty)
                 want_tag = 1
-            } else if path == "Option::None" {
+            } else if cpath == "Option::None" {
                 if argc != 0 {
                     hc_fail_node(c, pat, "Option::None pattern takes no payload patterns, found " + str(argc))
                     return
@@ -4392,14 +5573,14 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
                 return
             }
         } else if hc_ty_is_result(c, ty) {
-            if path == "Result::Ok" {
+            if cpath == "Result::Ok" {
                 if argc != 1 {
                     hc_fail_node(c, pat, "Result::Ok pattern requires exactly 1 payload pattern, found " + str(argc))
                     return
                 }
                 payload_ty = hc_ty_result_ok(c, ty)
                 want_tag = 0
-            } else if path == "Result::Err" {
+            } else if cpath == "Result::Err" {
                 if argc != 1 {
                     hc_fail_node(c, pat, "Result::Err pattern requires exactly 1 payload pattern, found " + str(argc))
                     return
@@ -4437,7 +5618,14 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
         let si = hc_ty_struct_index(c, ty)
         let sname = (*c).struct_names[si]
         let pname = (*c).strings[ast_get(arena, pat, PT_NAME)]
-        if pname != sname {
+        var p_ok = pname == sname
+        if !p_ok {
+            let pai = hc_find_alias(c, pname)
+            if pai >= 0 && hc_alias_resolved_target(c, pai) == ty {
+                p_ok = true
+            }
+        }
+        if !p_ok {
             hc_fail_node(c, pat, "struct pattern '" + pname + "' does not match struct '" + sname + "'")
             return
         }
@@ -6018,16 +7206,67 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     }
     let name = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
     let args = ast_get(arena, node, EX_ARGS)
-    if name == "Option::Some" || name == "Option::None" || name == "Result::Ok" || name == "Result::Err" {
-        return hc_emit_constructor(c, name, args, node, HC_TY_ERR)
+    let canon = hc_canonical_builtin_path(c, name)
+    if canon == "Option::Some" || canon == "Option::None" || canon == "Result::Ok" || canon == "Result::Err" {
+        return hc_emit_constructor(c, canon, args, node, HC_TY_ERR)
     }
     if name.contains("::") {
         let gv = hc_find_enum_variant_gv(c, name)
         if gv >= 0 {
             return hc_emit_enum_ctor(c, gv, args, node)
         }
-        hc_fail_node(c, node, "unknown enum variant or associated function '" + name + "' in this slice (impl methods/associated functions are not supported)")
-        return HC_TY_ERR
+        var head = ""
+        var tail = ""
+        if !hc_path_split(c, name, addr_of_mut(head), addr_of_mut(tail)) {
+            hc_fail_node(c, node, "unknown enum variant or associated function '" + name + "'")
+            return HC_TY_ERR
+        }
+        var tid = HC_TY_ERR
+        var known = false
+        var is_alias = false
+        let si = hc_find_struct(c, head)
+        if si >= 0 {
+            tid = (*c).struct_tids[si]
+            known = true
+        } else {
+            let ei = hc_find_enum(c, head)
+            if ei >= 0 {
+                tid = (*c).enum_tids[ei]
+                known = true
+            } else {
+                let ai = hc_find_alias(c, head)
+                if ai >= 0 {
+                    is_alias = true
+                    let at = hc_alias_resolved_target(c, ai)
+                    if at >= 0 && (hc_ty_is_struct(c, at) || hc_ty_is_enum(c, at)) {
+                        tid = at
+                        known = true
+                    }
+                }
+            }
+        }
+        if !known {
+            if is_alias {
+                hc_fail_node(c, node, "type alias '" + head + "' does not name a struct or enum")
+            } else {
+                hc_fail_node(c, node, "unknown type or function '" + head + "' in '" + name + "'")
+            }
+            return HC_TY_ERR
+        }
+        let fidx = hc_find_method(c, tid, tail)
+        if fidx < 0 {
+            hc_fail_node(c, node, "type '" + head + "' has no static method '" + tail + "'")
+            return HC_TY_ERR
+        }
+        if (*c).fn_method_has_self[fidx] {
+            hc_fail_node(c, node, "method '" + head + "::" + tail + "' requires a receiver; call it as value." + tail + "(...)")
+            return HC_TY_ERR
+        }
+        if ast_get(arena, (*c).fn_nodes[fidx], FN_IS_UNSAFE) != 0 && (*c).unsafe_depth <= 0 {
+            hc_fail_node(c, node, "calling unsafe function '" + head + "::" + tail + "' is unsafe and requires an unsafe block or unsafe fn")
+            return HC_TY_ERR
+        }
+        return hc_emit_static_method_call(c, node, fidx, head)
     }
     if name == "exit" {
         let argc = ast_list_len(arena, args)
@@ -7427,6 +8666,29 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
     let mname = (*c).strings[ast_get(arena, node, EX_OP)]
     let margs = ast_get(arena, node, EX_ARGS)
     let argc = ast_list_len(arena, margs)
+    // User struct/enum receivers resolve inherent impl methods first (even
+    // when the method name matches a builtin such as len/push/to_string).
+    // Gate the type-peek on an existing method name so builtin-only programs
+    // (and hc compiling itself) pay no inference overhead.
+    if hc_has_method_named(c, mname) {
+        let peek_ty = hc_peek_expr_type(c, recv)
+        if hc_ty_is_struct(c, peek_ty) || hc_ty_is_enum(c, peek_ty) {
+            let fidx = hc_find_method(c, peek_ty, mname)
+            if fidx < 0 {
+                hc_fail_node(c, node, "no method '" + mname + "' on type '" + hc_ty_name(c, peek_ty) + "'")
+                return HC_TY_ERR
+            }
+            if !(*c).fn_method_has_self[fidx] {
+                hc_fail_node(c, node, "method '" + mname + "' is static; call it as " + hc_ty_name(c, peek_ty) + "::" + mname + "(...)")
+                return HC_TY_ERR
+            }
+            if ast_get(arena, (*c).fn_nodes[fidx], FN_IS_UNSAFE) != 0 && (*c).unsafe_depth <= 0 {
+                hc_fail_node(c, node, "calling unsafe method '" + mname + "' is unsafe and requires an unsafe block or unsafe fn")
+                return HC_TY_ERR
+            }
+            return hc_emit_user_method_call(c, node, fidx, recv)
+        }
+    }
     if mname == "parse_float" || mname == "parse_int" {
         if argc != 0 {
             hc_fail_node(c, node, "method '" + mname + "' expects 0 arguments, got " + str(argc))
@@ -8939,21 +10201,19 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     }
     // Imports were resolved and flattened into the source before hc_build;
     // PROG_IMPORTS is informational here.
-    var bad_items = ast_get(arena, root, PROG_TRAITS)
-    if bad_items == 0 {
-        bad_items = ast_get(arena, root, PROG_IMPLS)
-    }
-    if bad_items == 0 {
-        bad_items = ast_get(arena, root, PROG_ALIASES)
-    }
-    if bad_items != 0 {
-        hc_fail_node(c, ast_get(arena, bad_items, L_VALUE), "traits, impl blocks/methods and type aliases are not supported in this slice")
+    let trait_items = ast_get(arena, root, PROG_TRAITS)
+    if trait_items != 0 {
+        hc_fail_node(c, ast_get(arena, trait_items, L_VALUE), "trait declarations and trait impls are not supported in this slice")
         return false
     }
     if !hc_register_types(c) {
         return false
     }
     hc_collect_funcs(c)
+    if (*c).failed {
+        return false
+    }
+    hc_collect_methods(c)
     if (*c).failed {
         return false
     }
@@ -9595,6 +10855,13 @@ fn main() -> Int {
         const_svals: [],
         const_states: [],
         fn_names: [],
+        fn_is_method: [],
+        fn_method_type: [],
+        fn_method_has_self: [],
+        alias_names: [],
+        alias_decls: [],
+        alias_targets: [],
+        alias_states: [],
         fn_nparams: [],
         fn_ret: [],
         fn_pstart: [],

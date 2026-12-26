@@ -2,6 +2,18 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.5 M2 语言扩展：impl 固有方法/self/关联函数与 type alias（2026-12-27）
+
+### Added / Changed
+
+- **`impl` 固有方法与静态关联函数**：`selfhost/src/hc.hydro` 增至 **10,965 行**；收集 `PROG_IMPLS` 方法（函数表共享，按拥有类型解析，`fn_names` 保持用户可见名）；支持 `impl Type { fn m(self, ...) ...; fn new(...) ... }`（用户 struct/enum 及非泛型别名目标）；首参 `self` 隐式参数 0、类型为目标类型、必须首位、不可 `var self`/`self: T`；`self` 深拷贝只读（字段/元素/`push` 变异拒绝），可字段访问、`match self`、`self.method(...)`、返回 `self`；静态 `Type::new(...)` 与实例 `x.m(...)` 分开校验（静态经值/实例经 `Type::` 拒绝）；unsafe 方法上下文检查；重复方法/静态与枚举变体冲突/未知目标/原始或内建类型 impl/trait/泛型 impl/泛型方法/`Self` 明确拒绝；接收者表达式（局部/字段/索引/字面量/结构体字面量/构造器/调用/方法链/if/match/块/`?`/cast/数组字面量/指针解引用）AST 静态类型推断；>8 总参数（含 self）走现有栈 ABI；无需新运行时/GC 改动（`impl_gc` 验证方法内 GC 与栈参数聚合值）。
+- **非泛型 `type` 别名**：支持 Int/Bool/Float/String/Unit/Array/Option/Result/指针/struct/enum/别名链与函数签名；别名表 pass 1b 注册、前向引用/递归环检测（`recursive type alias involving 'X'`）、重名/保留字/未知目标/非 struct/enum 静态目标诊断；可用于局部/参数/返回/字段/枚举载荷/const 注解/泛型实参/结构体字面量/枚举与 Option/Result 限定模式/`Type::static`/`impl Alias` 目标；import 可见。
+- **测试**：新增正夹具 `impl_methods`、`impl_gc`、`type_alias`、`impl_imports`（+ `_impl_lib` helper）与 10 个负夹具（`tests/selfhost/hc/negative/`，`.needle` 诊断匹配；`run_hc_checks.py` 新增负夹具段：569 = 529 + 4×5 + 10×2）；`fmt --check selfhost/src tests/selfhost/hc` 143 文件；M1 全语料 **993/993**（lexer 21/21、parser 4/4、AST 4/4、check 330+993）；`tests/run_tests.py` 618/618。
+- **自编译链**：`hc_x1==hc_x2==hc_x3`（**1,905,215 字节、mode 755、sha256 `b85bca5ef1a0064219ec5bbce8bf07502ef02a8abae7910bba66bdf59c25f921`**；stage1 3.43s、stage2 36.19s、stage3 36.18s、RSS≈300MB）；各阶段编译 hello/impl/alias/GC/参数夹具输出与金标一致。
+- **完整前端**：`check_dump.hydro` 仍可由 stage0/stage1 hc 编译且同一 **1,955,295 B、sha256 `a375fb1a…`**；官方 330/330、全语料 993/993 check JSON 逐字节一致（hc-built 前端 18.6s）。
+- **限制**：trait/泛型 impl/泛型方法/泛型 fn/struct/enum、内建类型 impl、`Self` 类型、闭包/迭代器、Map/Set/Box、FFI、线程/原子、format/assert/read_line、聚合整体打印/更多内建方法等仍缺；接收者推断依赖 AST 类型 peek（未覆盖特殊表达式会落入未支持错误）；保守 GC 256MiB 固定堆等既有差异；预编译二进制仍为 C++ 参考编译器。
+- 发布：待 `v1.4.5` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.4 M2：>8 参数、Array.sort 与完整 H 前端可由 hc 编译（2026-12-27）
 
 ### Added / Changed

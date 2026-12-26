@@ -21,7 +21,10 @@ check-corpus inputs:
     is a static aarch64-linux ELF64 executable (ET_EXEC, one PT_LOAD, no
     interpreter) with the executable bit set;
   * runs the hc-produced binary and compares exit code, stdout and stderr with
-    the reference run.
+    the reference run;
+  * compiles each `negative/*.hydro` fixture with both compilers and checks
+    that both reject it, optionally requiring the diagnostic substring in the
+    adjacent `.needle` file (used for self/immutability and alias diagnostics).
 
 This slice of hc targets aarch64-linux only. On other hosts the script prints
 SKIP and exits 0.
@@ -264,6 +267,34 @@ def main() -> int:
             check(f"hc_h binary for {label} matches reference rc/stdout/stderr", same,
                   f"reference rc={ref_run.returncode} out={ref_run.stdout!r} err={ref_run.stderr!r}\n"
                   f"hc        rc={hc_run.returncode} out={hc_run.stdout!r} err={hc_run.stderr!r}")
+
+        # 2b. Negative compile-failure fixtures under negative/ (not part of the
+        # top-level fixture glob). Both compilers must reject the source; when a
+        # .needle file exists, its first line must appear in each diagnostic.
+        neg_dir = FIXTURE_DIR / "negative"
+        if neg_dir.is_dir():
+            for nsrc in sorted(neg_dir.glob("*.hydro")):
+                if args.filter and args.filter not in nsrc.stem:
+                    continue
+                nname = nsrc.stem
+                nlabel = f"negative {nname}"
+                needle_path = nsrc.with_suffix(".needle")
+                needle = (needle_path.read_text(encoding="utf-8").strip()
+                          if needle_path.is_file() else "")
+                suffix = " with expected diagnostic" if needle else ""
+                ref_bin_neg = work / f"{nname}.negref"
+                r_ref = run([str(compiler), "build", str(nsrc), "-o", str(ref_bin_neg)], timeout=60.0)
+                ref_msg = (r_ref.stdout + r_ref.stderr).decode("utf-8", "replace")
+                ok_ref = r_ref.returncode != 0 and (not needle or needle in ref_msg)
+                check(f"reference rejects {nlabel}{suffix}", ok_ref,
+                      f"exit={r_ref.returncode} diagnostic={ref_msg[:1000]}")
+                hc_bin_neg = work / f"{nname}.neghc"
+                r_hc = run([str(hc_h), str(nsrc), "-o", str(hc_bin_neg)], timeout=60.0)
+                hc_msg = (r_hc.stdout + r_hc.stderr).decode("utf-8", "replace")
+                ok_hc = (r_hc.returncode != 0 and not hc_bin_neg.exists()
+                         and (not needle or needle in hc_msg))
+                check(f"hc_h rejects {nlabel}{suffix}", ok_hc,
+                      f"exit={r_hc.returncode} output_exists={hc_bin_neg.exists()} diagnostic={hc_msg[:1000]}")
 
         # 3. The `hc_h build <input> -o <output>` CLI spelling is accepted too.
         main_int = FIXTURE_DIR / "main_int.hydro"

@@ -1,0 +1,6 @@
+// Recursive type aliases are rejected.
+type A = B
+type B = A
+fn main() {
+    println("ok")
+}

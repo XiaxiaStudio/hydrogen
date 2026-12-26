@@ -3,6 +3,14 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.5 M2：impl 固有方法/self/静态关联函数与 type alias（2026-12-27）
+
+- [x] 版本号同步 `1.4.4` → `1.4.5`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：impl 固有方法/self/静态关联函数（用户 struct/enum/别名，值语义/只读 self/接收者推断/>8 总参数/unsafe/重复/非法调用诊断）+ 非泛型 type alias（链式/前向/环检测/构造器/模式/impl 目标/import）；新增 4 正夹具 + `_impl_lib` helper + 10 负夹具；`hc.hydro` 10965 行。
+- [x] 验证：`run_hc_checks.py` **569/569**；fmt 143 文件；M1 全语料 **993/993**（lexer/parser/AST/check）；`run_tests.py` 618/618；tooling 46/46；自编译 `hc_x1==hc_x2==hc_x3`（1,905,215 B，sha256 `b85bca5e…`）；check_dump 仍同 sha `a375fb1a…` 且 330/330 + 993/993。
+- [ ] 发布：`v1.4.5` tag 触发 npm 1.4.5 provenance + GitHub Release（待验证）。
+- [ ] registry 安装验证：待 `v1.4.5` 发布后执行。
+
 ## 1.4.4 M2：>8 参数、Array.sort 与完整 H 前端编译（2026-12-27）
 
 - [x] 版本号同步 `1.4.3` → `1.4.4`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

@@ -1,0 +1,43 @@
+// Helper for impl_imports.hydro: aliases, inherent methods and static
+// associated functions defined in an imported module are visible to importers.
+type PubInt = Int
+type PubPoint = Point
+type PubColor = Color
+type PubOpt = Option<PubPoint>
+
+    const FACTOR: PubInt = 3
+
+struct Point { x: PubInt, y: PubInt }
+enum Color { Red, Green, Blue }
+
+impl Point {
+    fn new(x: PubInt, y: PubInt) -> PubPoint {
+        return PubPoint { x: x, y: y }
+    }
+    fn sum(self) -> PubInt {
+        return self.x + self.y
+    }
+    fn add(self, o: Point) -> PubPoint {
+        return PubPoint::new(self.x + o.x, self.y + o.y)
+    }
+    fn scaled(self, k: PubInt) -> PubPoint {
+        return PubPoint::new(self.x * k, self.y * k)
+    }
+}
+
+impl Color {
+    fn green() -> PubColor {
+        return PubColor::Green
+    }
+    fn name(self) -> String {
+        match self {
+            PubColor::Red => "red",
+            PubColor::Green => "green",
+            PubColor::Blue => "blue",
+        }
+    }
+}
+
+fn helper(p: PubPoint) -> PubInt {
+    return p.sum() * FACTOR
+}

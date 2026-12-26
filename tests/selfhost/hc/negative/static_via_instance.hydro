@@ -1,0 +1,11 @@
+// Static associated functions cannot be called through an instance.
+struct P { x: Int }
+impl P {
+    fn make() -> P {
+        return P { x: 1 }
+    }
+}
+fn main() {
+    let p = P { x: 2 }
+    println("{}", p.make().x)
+}
