@@ -2,6 +2,14 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.2.1 验证发布（2026-12-26）
+
+### Changed — 版本标识升级（无编译器行为变更）
+
+- 版本号从 `1.2.0` 升级到 `1.2.1`：`src/main.cpp`（usage/`version`/doctor）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步。
+- 用途：首次通过 GitHub Actions Trusted Publishing（GitHub OIDC，无 `NPM_TOKEN`）发布 `@xiaxia212/hydrogen@1.2.1`，验证 npm 信任发布者连接；功能与 1.2.0 等价。
+- 发布 workflow：`.github/workflows/npm-publish.yml`（tag `v1.2.1` 触发；构建 Linux ARM64 + Windows x64 编译器；prepack 校验版本/产物后 `npm publish --provenance --access public`）。
+
 ## 2.0 进行中：M1 H 前端——词法分析器（2026-12-26；软件版本仍为 1.2.0）
 
 ### Added — H 词法分析器与差分基座
