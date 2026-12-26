@@ -1,6 +1,6 @@
 # Hydrogen 路线图
 
-状态更新：2026-12-26（**1.2.0 已发布到 npm（latest=1.2.0）**；后续大版本规划见 [2.0_PLAN.md](2.0_PLAN.md)（草案）：1.2 阶段一工具链/GC + 阶段二 Windows 原生编译器宿主、npm Linux ARM64 + Windows x64 双平台预编译；**1.1.0** 于 2026-12-20 发布；**1.0.0** 2026-12-20 正式发布）。
+状态更新：2026-12-26（**1.2.0 已发布到 npm（latest=1.2.0）**；后续大版本规划见 [2.0_PLAN.md](2.0_PLAN.md)（草案；M0 已启动：SPEC_2.0_DELTA/SELF_HOST/DEPRECATIONS 与差分骨架）：1.2 阶段一工具链/GC + 阶段二 Windows 原生编译器宿主、npm Linux ARM64 + Windows x64 双平台预编译；**1.1.0** 于 2026-12-20 发布；**1.0.0** 2026-12-20 正式发布）。
 
 **1.0 范围与跨平台设计（2026-12-19 扩展）**：[1.0_PLAN.md](1.0_PLAN.md)（能力对齐其他语言、系统编程语言能力、应用/游戏 profile、里程碑与退出标准）与 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)（目标矩阵、Windows x86-64 PE64、**SSH→Windows 真机验证**、Linux x86-64 真机与图形/音频后端）。**H 只是编程语言：OS/内核/UEFI/引导/驱动/用户态项目不纳入 H 计划**（用户确认）。
 

@@ -680,6 +680,8 @@ python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/
 # npm 双平台打包（Linux ARM64 + Windows x64；需要 node/npm 与两个已构建编译器）：
 cd npm && npm pack        # 生成 xiaxia212-hydrogen-1.2.0.tgz；prepack 校验版本与双平台 prebuild
 cd .. && python3 tests/npm/check_npm_package.py   # 打包/内容/离线安装自检（21 项；--no-install 仅打包校验）
+python3 tests/selfhost/run_selfhost_diff.py  # 2.0 自举差分骨架（smoke 38 项 / --suite all 344 项）
+python3 tests/selfhost/run_m0_checks.py     # 2.0 M0 入口：契约/版本/差分/可选 --with-npm
 # Linux 离线安装：npm install -g --prefix /tmp/npmtest xiaxia212-hydrogen-1.2.0.tgz && /tmp/npmtest/bin/hydrogen version
 # Windows 安装：npm install -g @xiaxia212/hydrogen（registry 1.2.0 已上线；或本地 tgz）→ hydrogen version/run/build/test
 make test-pe64                      # Windows PE64 映像写入器自测（1082 C++/3802 Python 检查、10 夹具；含 CheckSum/版本资源/清单）
@@ -802,6 +804,9 @@ hydrogen/
 - [版本记录](docs/CHANGELOG.md)
 - [1.1.0 发布说明（源文件扩展名 .hydro）](docs/RELEASE_NOTES_1.1.0.md)
 - [2.0 规划（草案）](docs/2.0_PLAN.md)
+- [2.0 规范增量（草案）](docs/SPEC_2.0_DELTA.md)
+- [自举架构与实施计划](docs/SELF_HOST.md)
+- [弃用与兼容清理清单](docs/DEPRECATIONS.md)
 - [1.0.0 发布说明](docs/RELEASE_NOTES_1.0.0.md)
 - [基准结果](benchmarks/RESULTS.md)
 - [稳定性说明与验证结果](docs/STABILITY.md)

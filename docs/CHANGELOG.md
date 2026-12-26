@@ -2,6 +2,23 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 2.0 M0（规划，2026-12-26；不改运行时与版本号，仍 1.2.0）
+
+### Added — 2.0 规划冻结与自举差分骨架
+
+- `docs/2.0_PLAN.md`：M0 按建议默认确认决策（自举硬门槛；语言 1.x 兼容；基础 async/用户迭代器设计门；分阶段 H 前端自举；弃用周期策略）与 M0 交付/验证。
+- `docs/SPEC_2.0_DELTA.md`：2.0 规范增量草案（`where`/泛型 trait/关联类型默认值/`impl Trait`/显式类型实参 `::<>`/const 泛型最小集/用户 Iterator/基础 async 的方向、边界与待冻结项；未实现）。
+- `docs/SELF_HOST.md`：自举架构（C++ 现状 94,778 行；bootstrap 链 stage0→stage1→stage2；M1/M2 门槛；GCC/目录/二进制 IO/进程/性能等前置能力与风险）。
+- `docs/DEPRECATIONS.md`：1.x 兼容清理策略与候选清单（无语言预期破坏；`--backend native`/`--release`/`args()[0]` 等；`--debug` 视为待补能力）。
+- `tests/selfhost/run_selfhost_diff.py`：参考/候选差分（`check --message-format=json` 330 用例 + `build -o`/运行 14 个纯语言夹具；`--suite smoke|all`、`--filter`、`--skip-run`、`--json`）。
+- `tests/selfhost/run_m0_checks.py`：M0 检查入口（契约文档/版本/差分/可选 `--with-npm` 的 npm 自检）。
+
+### Verified
+
+- `python3 tests/selfhost/run_selfhost_diff.py`：smoke **38/38**；`--suite all` **344/344**（check 330 + run 14）；参考==候选自洽；伪候选注入差异可检出（rc=1）。
+- `python3 tests/selfhost/run_m0_checks.py --with-npm`：**11/11**（含 npm 双平台自检 21/21）。
+- 未开始：M1 H 前端、M2 自举 gate、M3 语言增量实现。GitHub tag/Release v1.2.0 仍待补。
+
 ## 1.2.0（2026-12-26 发布：npm 已上线）
 
 > 版本号由 `1.1.0` 提升为 `1.2.0`（原 1.5 阶段一/阶段二合并为 1.2 发布；语言保持 1.x 兼容）。范围与验收见 [1.2_PLAN.md](1.2_PLAN.md)；Windows 宿主构建/限制/验证见 [WINDOWS_HOST.md](WINDOWS_HOST.md)。

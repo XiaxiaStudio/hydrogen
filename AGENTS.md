@@ -61,6 +61,8 @@ python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/
 | `python3 tests/tools_cli/run_tooling_tests.py` | 1.5 工具链：诊断码/JSON/`explain`/`doc`/`doctor`/`tour`/`new --template`/`mcp`；支持 `HYDROGEN_BIN`。实测 46 passed。 |
 | `python3 tests/agent_eval/run_agent_eval.py --reference` | 25 个 Agent 评测任务参考解；支持 `HYDROGEN_BIN` 或 `--compiler`；另有 `--list`、`--task ID`、`--solution-dir DIR`、`--json`、`--keep-work`。实测 25 passed（约 0.8 s）。 |
 | `python3 tests/learn/check_learn_examples.py` | 校验 `examples/learn/*.hydro` 与 `.out`；支持 `HYDROGEN_BIN`；选项 `--skip-ffi`、`--only NAME`、`--timeout N`。实测 13 passed。 |
+| `python3 tests/selfhost/run_selfhost_diff.py [--candidate PATH] [--suite smoke|all]` | **2.0 自举差分骨架**：参考（C++ 版）与候选（未来 H 版）在 `check --message-format=json`（全部可前端检查夹具）及 `build -o`+运行（纯语言金标）上做逐字节/退出码差分；支持 `--filter`/`--skip-run`/`--json`。实测 `--suite all` **344 passed**（check 330 + run 14）、`smoke` 38 passed；参考==候选自洽通过，注入差异（伪候选）可被检出。 |
+| `python3 tests/selfhost/run_m0_checks.py [--with-npm]` | **2.0 M0 检查入口**（契约文档/版本/差分 `--suite all`/可选 npm 双平台自检）：实测 **11 passed / 0 failed**（含 `--with-npm` 时嵌套 npm 21/21、差分 344/344）。 |
 | `python3 tests/npm/check_npm_package.py` | npm 双平台包自检（1.2.0；需 `node`/`npm` 与已构建的 `build/hydrogen`、`build/win/hydrogen.exe`）：校验 `src/main.cpp`/`package.json` 版本、`npm pack` 产物含 linux-arm64 ELF + win32-x64 PE（版本字符串）、离线 `npm install -g --prefix` 后启动器 version/run（中文参数）/退出码 7/build/check；实测 **21 passed / 0 failed**；`--no-install` 仅打包校验。 |
 | `python3 tests/windows/run_windows_host_tests.py --host win --hydrogen build/win/hydrogen.exe` | **Windows 原生编译器宿主**测试（1.2 阶段二）：把 `hydrogen.exe` 与自包含的 `tests/windows/host_tests.py` 上传到 Windows 真机运行；验证 run/build/test/CLI/Unicode/FFI/MCP/LSP 等，实测 **62 passed / 0 failed**；可选 `--local`（Windows 上直接跑）、`--list`。需要 `ssh`/`scp` 与 Windows Python 3。 |
 | `python3 tests/windows/run_windows_tests.py` | Windows PE64 本地结构测试 + 可选真机。集成版实测 `--host win --remote-dir F:/H/hydrogen-remote`：**768 passed / 0 failed**（含 `VirtualFree` 导入、新 `h_entry` 序言期望、W5 gfx 硬件探测与真机运行）；`--host win`（或 `HYDROGEN_SSH_HOST`）经 SSH 在真实 Windows 上跑夹具，需要 `ssh`/`scp` 与 `g++`（PE 单测）；`--filter REGEX`、`--no-local`、`--remote-dir DIR`。 |
@@ -145,7 +147,10 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 10. [docs/AGENT_EVAL.md](docs/AGENT_EVAL.md)（25 题评测集与运行协议、已知文档坑）
 11. [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md)（Windows 原生编译器宿主 `hydrogen.exe`：构建、默认目标、Unicode manifest、FFI、验证与限制）
 12. [docs/2.0_PLAN.md](docs/2.0_PLAN.md)（2.0 规划草案：自举、增量语言能力、运行时/平台工具链；语言 1.x 兼容硬约束）
-11. [examples/](examples/) 与 [examples/learn/](examples/learn/)（可运行真实代码）；[tests/run/](tests/run/) 每个特性一个金标用例。
+13. [docs/SPEC_2.0_DELTA.md](docs/SPEC_2.0_DELTA.md)（2.0 规范增量草案：where/泛型 trait/impl Trait/const 泛型/用户迭代器/基础 async 的方向与待冻结项）
+14. [docs/SELF_HOST.md](docs/SELF_HOST.md)（自举架构：bootstrap 链、M1/M2 门槛、宿主能力前置清单、风险与布局）
+15. [docs/DEPRECATIONS.md](docs/DEPRECATIONS.md)（1.x 兼容清理策略与候选清单）
+16. [examples/](examples/) 与 [examples/learn/](examples/learn/)（可运行真实代码）；[tests/run/](tests/run/) 每个特性一个金标用例。
 
 维护/更新本知识包见 [docs/llm/README.md](docs/llm/README.md)；仓库根 [llms.txt](llms.txt) 是 llmstxt.org 约定的索引。`docs/GC_DESIGN.md`、`docs/GC_DESIGN_X64.md`、`docs/learn/` 均已存在。
 
@@ -222,3 +227,12 @@ $H fmt --check path/to/file.hydro            # 6) 提交前格式检查
 - **回归**：`python3 tests/release_check.py --skip-build` → **gate PASS 18/18**；`run_tests` 618/618、`tooling` 46/46、`learn` 13/13、`agent_eval` 25/25、`tour --self-test` 10/10；`tests/npm/check_npm_package.py` **21/21**（打包/双平台内容/版本/离线安装/启动器运行）。
 - **npm 发布（2026-12-26）**：`@xiaxia212/hydrogen@1.2.0` 已发布到 registry.npmjs.org（latest=1.2.0，shasum `043b9e5c…`）；从 registry 安装验证：Linux `npm install -g @xiaxia212/hydrogen`（`hydrogen version`=1.2.0、`run` hello 通过）、Windows 11 `npm install -g @xiaxia212/hydrogen@1.2.0` 后 `hydrogen version`=1.2.0。
 - **未完成**：GitHub tag `v1.2.0`/Release 与正式 `RELEASE_NOTES_1.2.0.md` 待补；Windows 安装器未做；npm 单包 os/cpu 组合限制待后续拆平台子包。
+
+
+### 2.0 M0：规划冻结与自举验证骨架（2026-12-26）
+
+- **决策**：按 2.0_PLAN §5 建议默认启动——自举为 2.0 硬门槛；语言保持 1.x 兼容；`async` 基础最小集放 2.0（M3）、完整生态 2.x；H 自举采用分阶段前端先行（C++ 版保留为 stage0/oracle）；弃用清理只走弃用周期（[docs/DEPRECATIONS.md](docs/DEPRECATIONS.md)）。
+- **文档**：`docs/2.0_PLAN.md` 补 M0 决策与交付；新增 [docs/SPEC_2.0_DELTA.md](docs/SPEC_2.0_DELTA.md)（`where`/泛型 trait/关联类型默认值/`impl Trait`/显式类型实参/const 泛型最小集/用户 Iterator/基础 async 的方向、边界、冻结项）、[docs/SELF_HOST.md](docs/SELF_HOST.md)（C++ 源码 94,778 行 = 85,047 cpp + 9,731 hpp；27 cpp/33 hpp；bootstrap 链、M0–M4、二进制/目录/进程等前置能力与风险）、[docs/DEPRECATIONS.md](docs/DEPRECATIONS.md)。
+- **差分骨架** `tests/selfhost/run_selfhost_diff.py`：`check --message-format=json`（编译失败 199 + 无 `.flags` run 131 = 330）与 `build -o`+运行 14 个纯语言夹具；`--suite all` **344/344**、`--suite smoke` **38/38**（参考==候选自洽）；伪候选注入差异可检出（rc=1，输出 unified diff）。
+- **M0 入口** `tests/selfhost/run_m0_checks.py --with-npm`：**11/11**（4 契约文档、版本 1.2.0、参考/候选版本、自举差分 all、npm 包自检 21/21）。
+- **未开始**：M1 H 前端实现、M2 后端/自举 gate、M3 语言增量；GitHub tag/Release v1.2.0 与 RELEASE_NOTES_1.2.0.md 仍待补。
