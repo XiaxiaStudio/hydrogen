@@ -1,0 +1,111 @@
+// Struct patterns in match/if let/while let: shorthand, renamed fields,
+// nested structs, rest `..`, literals/ranges in fields, or-patterns (without
+// bindings), guards, binding scope and fallthrough.
+struct Point { x: Int, y: Int }
+struct Line { a: Point, b: Point }
+struct Empty {}
+enum Shape { Pt(Point), Pair(Point, Point), Empty }
+
+fn describe(p: Point) -> String {
+    match p {
+        Point { x: 0, y: 0 } => "origin",
+        Point { x: 0, y } => "on-y " + str(y),
+        Point { y: 0, x } => "on-x " + str(x),
+        Point { x, y } if x == y => "diag " + str(x),
+        Point { x,.. } => "point " + str(x) + "," + str(p.y),
+    }
+}
+
+fn quadrant(p: Point) -> Int {
+    match p {
+        Point { x: 1.., y: 1.. } => 1,
+        Point { x:..0, y: 1.. } => 2,
+        Point { x:..0, y: 0 } => 3,
+        Point { x:..0, y:..0 } => 4,
+        Point { x: 0, y: 1.. } => 5,
+        Point { x: 0, y: 0 } => 6,
+        Point { x: 0, y:..0 } => 7,
+        Point { x: 1.., y: 0 } => 8,
+        Point { x: 1.., y:..0 } => 9,
+    }
+}
+
+fn nested_line(l: Line) -> String {
+    match l {
+        Line { a: Point { x: 0, y: ay }, b: Point { x: bx, y: 0 } } => "both " + str(ay) + "," + str(bx),
+        Line { a: Point { y: 0,.. }, b } => "a-x " + str(b.x),
+        Line { b: Point { x: 0,.. }, a } => "b-y " + str(a.y),
+        Line {.. } => "other",
+    }
+}
+
+fn shape_name(s: Shape) -> String {
+    match s {
+        Shape::Pt(Point { x: 0, y: 0 }) => "zero",
+        Shape::Pt(Point { x: 0..=9, y }) => "small " + str(y),
+        Shape::Pt(Point { x,.. }) => "big " + str(x),
+        Shape::Pair(Point { x: 0,.. }, _) | Shape::Pair(_, Point { y: 0,.. }) => "axis",
+        Shape::Pair(a, b) => "pair " + str(a.x) + "," + str(b.y),
+        Shape::Empty => "empty",
+    }
+}
+
+fn guarded(p: Point, strict: Bool) -> String {
+    match p {
+        Point { x, y } if strict && x == y => "strict-diag",
+        Point { x,.. } if x > 0 => "positive",
+        Point {.. } => "rest",
+    }
+}
+
+fn iflet_point(p: Point) -> String {
+    if let Point { x: 0, y } = p {
+        "y " + str(y)
+    } else if let Point { y: 0, x } = p {
+        "x " + str(x)
+    } else {
+        "none"
+    }
+}
+
+fn while_points(start: Option<Point>) -> Int {
+    var cur = start
+    var sum = 0
+    while let Option::Some(Point { x: 0, y }) = cur {
+        sum += y
+        if y > 2 {
+            cur = Option::None
+        } else {
+            cur = Option::Some(Point { x: 0, y: y + 1 })
+        }
+    }
+    sum
+}
+
+fn main() {
+    println("{} {} {} {} {}", describe(Point { x: 0, y: 0 }), describe(Point { x: 0, y: 5 }),
+        describe(Point { x: 7, y: 0 }), describe(Point { x: 3, y: 3 }), describe(Point { x: 3, y: 4 }))
+    println("{} {} {} {} {} {} {} {} {}", quadrant(Point { x: 1, y: 1 }), quadrant(Point { x: -1, y: 1 }),
+        quadrant(Point { x: -1, y: 0 }), quadrant(Point { x: -1, y: -1 }), quadrant(Point { x: 0, y: 1 }),
+        quadrant(Point { x: 0, y: 0 }), quadrant(Point { x: 0, y: -1 }), quadrant(Point { x: 1, y: 0 }), quadrant(Point { x: 1, y: -1 }))
+    let l1 = Line { a: Point { x: 0, y: 5 }, b: Point { x: 7, y: 0 } }
+    let l2 = Line { a: Point { x: 0, y: 5 }, b: Point { x: 7, y: 11 } }
+    let l3 = Line { a: Point { x: 1, y: 0 }, b: Point { x: 7, y: 11 } }
+    let l4 = Line { a: Point { x: 1, y: 2 }, b: Point { x: 0, y: 11 } }
+    println("{} {} {} {}", nested_line(l1), nested_line(l2), nested_line(l3), nested_line(l4))
+    println("{} {} {} {} {} {}", shape_name(Shape::Pt(Point { x: 0, y: 0 })), shape_name(Shape::Pt(Point { x: 5, y: 4 })),
+        shape_name(Shape::Pt(Point { x: 99, y: 4 })), shape_name(Shape::Pair(Point { x: 0, y: 5 }, Point { x: 7, y: 0 })),
+        shape_name(Shape::Pair(Point { x: 1, y: 5 }, Point { x: 7, y: 0 })), shape_name(Shape::Empty))
+    println("{} {} {}", guarded(Point { x: 3, y: 3 }, true), guarded(Point { x: 3, y: 4 }, false), guarded(Point { x: 0, y: 0 }, false))
+    println("{} {} {}", iflet_point(Point { x: 0, y: 5 }), iflet_point(Point { x: 7, y: 0 }), iflet_point(Point { x: 7, y: 8 }))
+    println("{} {}", while_points(Option::Some(Point { x: 0, y: 1 })), while_points(Option::None))
+    let empty = Empty {}
+    println("{}", match empty { Empty {} => 1 })
+    let x = 100
+    let sp = Point { x: 2, y: 2 }
+    let scoped = match sp {
+        Point { x, y } if x == y => x + y + 1000,
+        _ => -1,
+    }
+    println("{} {}", scoped, x)
+}

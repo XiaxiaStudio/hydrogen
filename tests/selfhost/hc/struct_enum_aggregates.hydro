@@ -1,0 +1,72 @@
+// Aggregates inside structs and enums: struct fields of nested structs, arrays,
+// Option, Result and enums; enum payloads of structs, arrays, Option and
+// Result; field initializers use the declared field types as expected types.
+enum Kind { Small, Big(Int), Pair(Int, String) }
+enum Wrapper { One(Option<Point>), Two(Point, Array<Int>), Three(Result<Point, String>) }
+struct Point { x: Int, y: Int }
+struct Bundle { p: Point, kind: Kind, opt: Option<Point>, res: Result<Point, String>, items: Array<Int>, label: String }
+struct Nested { bundle: Bundle, wrapper: Wrapper, empty: Empty }
+struct Empty {}
+
+fn make_bundle() -> Bundle {
+    Bundle {
+        p: Point { x: 1, y: 2 },
+        kind: Kind::Pair(3, "k"),
+        opt: Option::None,
+        res: Result::Err("none"),
+        items: [],
+        label: "b",
+    }
+}
+
+fn main() {
+    let b = make_bundle()
+    let kind_sum = match b.kind {
+        Kind::Small => 0,
+        Kind::Big(v) => v,
+        Kind::Pair(n, s) => n + s.len(),
+    }
+    println("{} {} {} {} {}", b.p.x, kind_sum, b.opt.is_none(), b.res.is_err(), b.items.len())
+    var nb = Nested {
+        bundle: Bundle {
+            p: Point { x: 5, y: 6 },
+            kind: Kind::Big(7),
+            opt: Option::Some(Point { x: 8, y: 9 }),
+            res: Result::Ok(Point { x: 10, y: 11 }),
+            items: [1, 2],
+            label: "n",
+        },
+        wrapper: Wrapper::One(Option::Some(Point { x: 12, y: 13 })),
+        empty: Empty {},
+    }
+    match nb.wrapper {
+        Wrapper::One(Option::Some(Point { x, y })) => println("one {} {}", x, y),
+        Wrapper::One(Option::None) => println("one-none"),
+        Wrapper::Two(Point { x,.. }, arr) => println("two {} {}", x, arr.len()),
+        Wrapper::Three(Result::Ok(Point { y,.. })) => println("three-ok {}", y),
+        Wrapper::Three(Result::Err(e)) => println("three-err {}", e),
+    }
+    let w2 = Wrapper::Two(Point { x: 1, y: 2 }, [3, 4])
+    let w3: Wrapper = Wrapper::Three(Result::Err("err"))
+    match w2 {
+        Wrapper::Two(Point { x, y }, arr) => println("w2 {} {} {}", x, y, arr[1]),
+        _ => println("other"),
+    }
+    match w3 {
+        Wrapper::Three(Result::Err(e)) => println("w3 {}", e),
+        _ => println("other2"),
+    }
+    var set = nb
+    set.bundle.opt = Option::None
+    set.bundle.res = Result::Ok(Point { x: 20, y: 21 })
+    set.bundle.items = [9]
+    set.bundle.p.x = 30
+    set.wrapper = Wrapper::One(Option::None)
+    nb.bundle.p.y = 60
+    println("{} {} {} {}", set.bundle.opt.is_none(), set.bundle.res.unwrap().y, set.bundle.items[0], set.bundle.p.x)
+    println("{} {} {}", nb.bundle.p.y, set.bundle.p.y, nb.bundle.opt.is_none())
+    match set.wrapper {
+        Wrapper::One(Option::None) => println("set-one-none"),
+        _ => println("set-other"),
+    }
+}

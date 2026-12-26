@@ -1,0 +1,59 @@
+// Forward references between struct/enum declarations, acyclic nested value
+// types, expected field/payload types and functions declared after use.
+struct A { b: B, tag: String }
+struct B { e: E, x: Int, opt: Option<C>, res: Result<C, String> }
+enum E { X(C), Y, Z(Int, String), W(Array<Int>) }
+struct C { v: Int }
+struct Empty {}
+struct WithEmpty { e: Empty, c: C }
+
+fn mk() -> A {
+    A { b: B { e: E::Y, x: 5, opt: Option::None, res: Result::Err("no") }, tag: "a" }
+}
+
+fn main() {
+    let a = mk()
+    var c1 = C { v: 9 }
+    let a2 = A { b: B { e: E::Z(3, "z"), x: 7, opt: Option::Some(C { v: 4 }), res: Result::Ok(c1) }, tag: "outer" }
+    c1.v = 100
+    println("{} {} {}", a.b.x, a.tag, a2.b.opt.unwrap().v)
+    println("{} {}", a2.b.res.unwrap().v, c1.v)
+    match a.b.e {
+        E::Y => println("y"),
+        _ => println("not y"),
+    }
+    match a2.b.e {
+        E::Z(n, s) => println("z {} {}", n, s),
+        _ => println("other"),
+    }
+    var a3 = a2
+    a3.b.e = E::Y
+    a3.b.opt = Option::None
+    a3.b.res = Result::Err("changed")
+    a3.tag += "!"
+    a3.b.x += 10
+    a3.b.e = E::W( [])
+    match a3.b.e {
+        E::W(arr) => println("w {} {} {}", arr.len(), a3.b.x, a3.tag),
+        _ => println("other"),
+    }
+    var e = E::X(C { v: 1 })
+    match e {
+        E::X(C { v }) => println("x {}", v),
+        _ => println("other2"),
+    }
+    var e2 = E::W( [1, 2])
+    match e2 {
+        E::W(a) if a.len() == 2 => println("w2 {} {}", a[0], a[1]),
+        _ => println("other3"),
+    }
+    let we = WithEmpty { e: Empty {}, c: C { v: 3 } }
+    match we {
+        WithEmpty { e: Empty {}, c: C { v } } => println("we {}", v),
+    }
+    let maybe: Option<A> = Option::Some(a)
+    match maybe {
+        Option::Some(A { b: B { x,.. }, tag }) => println("opt {} {}", x, tag),
+        Option::None => println("none"),
+    }
+}

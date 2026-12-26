@@ -3,6 +3,13 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.1 M2 后端扩展（2026-12-27）
+
+- [x] 版本号同步 `1.4.0` → `1.4.1`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] M2 hc 扩展：String/堆、`for` 范围、`Array<Int|Bool|String>`、`match`/`if let`/`while let`/Option/Result/`?`、用户 struct/enum；`hc.hydro` 5005 行 + `hc_rt.hydro` 581 行 + `a64.hydro` 500 行；65 夹具 + 2 examples。
+- [x] 验证：`run_hc_checks.py` **339/339**；`fmt --check selfhost/src tests/selfhost/hc` 80 文件；M1 全语料 **930/930**（lexer/parser/AST/check）；`run_tests.py` 618/618；tooling 46/46。
+- [ ] 发布：`v1.4.1` tag 触发 npm 1.4.1 provenance + GitHub Release（待验证）。
+
 ## 1.4.0 M2 早期垂直切片（2026-12-27）
 
 - [x] 版本号同步 `1.3.0` → `1.4.0`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

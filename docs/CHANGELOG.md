@@ -2,6 +2,19 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.1 M2 后端扩展（2026-12-27）
+
+### Added — H 编译器 `hc` 扩展后端覆盖面
+
+- 自 1.4.0 以来的 M2 `hc` 后端扩展：String 值（64 MiB mmap bump 堆、拼接/比较/`str`/`len`/`.len()`/动态打印）、`for` Int 范围、`Array<Int|Bool|String>`（字面量/带标注空数组/索引读写复合/len/push/for-in/值语义深拷贝/越界 panic）、`match`/`if let`/`while let`（字面量/绑定/变体/嵌套/or/Int 范围/守卫）、内置 `Option`/`Result`（堆盒/值语义/方法）与 `?`、用户 `struct`/`enum`（字段/构造器/字段读写复合/值语义递归深拷贝/结构/枚举模式/前向引用/递归值类型拒绝）。
+- 交付：`selfhost/src/hc.hydro` 5005 行、`hc_rt.hydro` 581 行、`a64.hydro` 500 行；`tests/selfhost/hc/` 65 夹具 + 2 真实 examples 金标；`run_hc_checks.py` **339/339**（从 154 增长）；真实 `examples/fib.hydro`、`examples/fizzbuzz.hydro` 输出/退出与 C++ 参考逐字节一致。
+- 验证：`fmt --check selfhost/src tests/selfhost/hc` 80 文件通过；M1 全语料 **930/930**（lexer 21/21、parser 4/4、AST 4/4、check 330+930）；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46；GitHub Actions 自举检查（M1 全差分 + M2 hc 339 项）通过。
+- 版本标识 `1.4.0` → `1.4.1`：`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步；预编译二进制仍为 C++ 参考编译器（行为不变），本版本标记 M2 H 后端扩展里程碑。
+- 限制：bump 堆无 GC/释放；数组仅标量元素；无用户 impl 方法/`self`/静态关联函数、无泛型/trait/闭包、无 Map/Set/Float/const/type alias/import/多文件/unsafe/FFI、无编译期穷尽性/不可达诊断、无聚合整体打印/相等；enum 结构体变体语法受参考解析器限制。
+- **用户 struct/enum 细节（提交待发布）**：`hc.hydro` 3673 → 5005 行；用户类型元数据表、两遍注册与前向引用、递归值类型拒绝（H0502 子集）；`struct` 字面量（任意字段顺序/全字段必需/未知/重复/缺失诊断）、字段读/写/复合与嵌套链、数组字段索引/push；`enum` 单元/元组变体构造（标签 0 起、0/1/多字段 payload 布局；参考解析器不支持 `Variant { ... }` 结构体变体语法）；递归克隆覆盖 struct/enum 字段与 payload；match/if let/while let 支持 struct/enum 模式（简写/重命名/`..` 剩余/嵌套/or/守卫）。新增 8 个夹具：struct_basic、struct_value_semantics、enum_basic、match_struct_patterns、match_enum_patterns、struct_enum_aggregates、struct_enum_forward_refs、struct_unwrap_panic；总计 65 夹具 + 2 examples，`run_hc_checks.py` **339/339**；M1 全语料 **930/930**。
+- 限制：无 impl 方法/`self`/静态关联函数（明确报错）；enum 结构体变体不支持；数组仅标量元素（无聚合数组/数组模式/结构体 for-in）；无 struct/enum 整体打印/格式化/相等/排序；无泛型/trait/闭包/Map/Set/Float/const/type alias/import/unsafe/FFI；bump 堆无 GC/释放；未穷尽 match 运行期陷阱；类型检查仍为 hc 子集检查器。
+- 发布：待 `v1.4.1` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 2.0 M2 扩展：match、Option/Result 与 `?`（2026-12-27，尚未单独发版）
 
 ### Added — 模式匹配与错误处理
@@ -11,9 +24,9 @@
 - `tests/selfhost/hc/`：新增 11 夹具（match_scalars/match_option_result/option_methods/result_methods/if_let_while_let/try_option/try_result/option_result_value_semantics/unwrap_none_panic/unwrap_err_panic/unwrap_err_on_ok_panic）+ 金标；共 57 夹具 + 2 examples。
 - 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_hc_checks.py` → **299 passed / 0 failed**（was 244）；`fmt --check selfhost/src tests/selfhost/hc` 72 文件通过；`tests/run_tests.py` 618/618；新增夹具后 M1 全语料 **922/922**（lexer 21/21、parser 4/4、AST 4/4、check 330+922）。
 - 限制：bump 堆无 GC/释放；Option/Result payload 限于 Int/Bool/String/Array<Int|Bool|String>/嵌套 Option/Result；无整体打印/格式化/相等/排序；无 `expect`/`map`/`and_then`/`map_err`、Option 无 `unwrap_err`；无编译期穷尽性/不可达诊断；无数组/结构体/用户枚举模式、`if let` 守卫；无用户 struct/enum/方法/self/闭包/泛型/import 等。
-- 未单独发布 npm/GitHub 版本：随下一里程碑版本发布。
+- 纳入 1.4.1 发布。
 
-## 2.0 M2 扩展：Array 值语义与堆数组（2026-12-27，尚未单独发版）
+## 2.0 M2 扩展：Array 值语义与堆数组（2026-12-27，纳入 1.4.1）
 
 ### Added — `hc` 支持 `Array<Int|Bool|String>`
 
@@ -22,9 +35,9 @@
 - `tests/selfhost/hc/`：新增 8 个数组夹具（array_basic/array_push_growth/array_for_in/array_value_semantics/array_bounds_read/array_bounds_write/array_bounds_compound/array_expr）+ 金标；共 46 夹具 + 2 examples。
 - 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_hc_checks.py` → **244 passed / 0 failed**（was 204）；`fmt --check selfhost/src tests/selfhost/hc` 61 文件通过；`tests/run_tests.py` 618/618；新增夹具后 M1 全语料 **911/911**（lexer 21/21、parser 4/4、AST 4/4、check 330+911）。
 - 限制：bump 堆无 GC/free（克隆/push 旧缓冲/拼接泄漏；递归传数组 O(size) 拷贝；最终 OOM panic 101）；不支持嵌套数组、`Array<Float>`、pop/slice/数组相等/整体打印格式化、String 索引/slice/split/parse、通用数组方法、String for-in；struct/enum/Option/Result/match/方法/闭包/泛型/GC/import 等仍待做。
-- 未单独发布 npm/GitHub 版本：随下一里程碑版本发布。
+- 纳入 1.4.1 发布。
 
-## 2.0 M2 扩展：String 值、for 范围与堆（2026-12-27，尚未单独发版）
+## 2.0 M2 扩展：String 值、for 范围与堆（2026-12-27，纳入 1.4.1）
 
 ### Added — `hc` 支持真实 String / for 范围
 
@@ -34,7 +47,7 @@
 - `tests/selfhost/hc/`：新增 8 个 String/for 夹具（string_basic/string_format/string_concat_loop/string_recursion/string_utf8_escapes/for_range/for_return/for_shadow_bounds）+ `examples/fib.hydro`、`examples/fizzbuzz.hydro` 金标；`run_hc_checks.py` 改为 38 夹具 + 2 真实 examples。
 - 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_hc_checks.py` → **204 passed / 0 failed**（was 154）；`hc_h examples/fib.hydro` 与 `hc_h examples/fizzbuzz.hydro` 的 stdout/exit 与 C++ 参考逐字节一致；`fmt --check selfhost/src tests/selfhost/hc` 通过；新增夹具后 M1 全语料套件 **903/903**（lexer 21/21、parser 4/4、AST 4/4、check 330+903）；`tests/run_tests.py` 618/618。
 - 限制：堆分配不回收（无 GC）；不支持 String 索引/slice/split/chars/parse_int/动态格式串/`format()`、数组/Map/Set、struct/enum/trait/impl/const/type alias/泛型/方法/闭包/match/Float/import/unsafe、非 Int 范围 for、`panic`/`assert` 等；类型检查仍为 hc 自带子集检查器；为可执行位 best-effort `exec("chmod", ...)`。
-- 未单独发布 npm/GitHub 版本：变更已提交 main，将随下一里程碑版本（如 1.4.1/1.5.0）发布。
+- 纳入 1.4.1 发布。
 
 ## 1.4.0 M2 早期垂直切片（2026-12-27）
 

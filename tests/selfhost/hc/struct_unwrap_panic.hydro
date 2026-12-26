@@ -1,0 +1,11 @@
+// Unwrapping an Option stored in a struct field (selected via a struct
+// pattern) panics with the reference unwrap message.
+struct Holder { opt: Option<Int>, name: String }
+
+fn main() {
+    let h = Holder { opt: Option::None, name: "x" }
+    match h {
+        Holder { opt: Option::Some(v),.. } => println("{}", v),
+        Holder { opt,.. } => println("{}", opt.unwrap()),
+    }
+}

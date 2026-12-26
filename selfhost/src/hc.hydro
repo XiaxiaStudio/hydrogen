@@ -11,12 +11,12 @@
 //   hc <input.hydro> -o <output>          (also: hc build <input.hydro> -o <out>)
 //
 // Supported H subset (M2 early vertical slice + String/for/Array, pattern
-// matching and Option/Result extension):
+// matching, Option/Result and user struct/enum extension):
 //   * top-level `fn` declarations with Int/Bool/String/Unit/Array<T>/
-//     Option<T>/Result<T, E> parameters and return types (results in x0;
-//     arguments in x0..x7, at most 8 params)
+//     Option<T>/Result<T, E>/declared struct/declared enum parameters and
+//     return types (results in x0; arguments in x0..x7, at most 8 params)
 //   * `let` / `var` locals with inferred or annotated Int/Bool/String/Unit/
-//     Array<T>/Option<T>/Result<T, E> types; immutable String values are
+//     Array<T>/Option<T>/Result<T, E>/struct/enum types; immutable String values are
 //     single-word pointers to immutable bytes (length at [ptr - 8]), so
 //     copying a String shares the bytes (the observable value semantics are
 //     unchanged because strings never mutate); `+` / `+=` on Strings allocate
@@ -39,11 +39,37 @@
 //     active for-in loop is rejected at compile time. Nested arrays
 //     (`Array<Array<T>>`), `pop`, slicing, array equality/ordering and printing
 //     whole arrays are not supported in this slice.
+//   * user-defined `struct Name { field: Type, ... }` declarations (fields:
+//     Int, Bool, String, Array<Int|Bool|String>, Option/Result, declared
+//     structs/enums; forward references between declarations work, recursive
+//     value types are rejected). Struct literals `Name { field: expr, ... }`
+//     accept fields in any order and require every field once; unknown,
+//     duplicate and missing fields are compile errors. Field reads `v.field`
+//     work on any struct expression (including chains `a.b.c`), field writes
+//     and compound assignments `v.f = x` / `v.f += x` require a mutable local
+//     root (`var`) and support nested chains `v.inner.f`; field writes clone
+//     non-fresh aggregate RHS values. Array fields support element assignment
+//     (`v.items[i] = x`, `v.items[i] += x`) and `v.items.push(x)` on a mutable
+//     local root. Field reads of aggregate-typed fields yield copies at
+//     assignment/argument/return boundaries. Structs are heap blocks of
+//     8-byte fields with H value semantics (deep clone of nested structs,
+//     enums, arrays, Option/Result; Strings share immutable bytes).
+//   * user-defined `enum Name { Unit, Tuple(T1, ..., Tn), ... }` declarations
+//     with unit and tuple variants (zero/one/multiple payload fields of any
+//     supported value type; enum struct variants `Rec { f: T }` are not part
+//     of the shared parser/reference syntax in this slice — use a tuple
+//     variant carrying a struct, e.g. `Rec(Point)`). Constructors are
+//     `Name::Variant`, `Name::Variant()`, `Name::Variant(args...)`. Enum values
+//     are 16-byte heap boxes { tag, payload word }: tag 0-based in declaration
+//     order; 0-field variants store no payload (word 0), 1-field variants store
+//     the value directly, multi-field variants store a pointer to an 8-byte-
+//     per-field payload block. Enum construction, copies, bindings and `?`
+//     payloads clone aggregate fields; recursive value types are rejected.
 //   * built-in `Option<T>` (`Option::Some(x)` / `Option::None`) and
 //     `Result<T, E>` (`Result::Ok(x)` / `Result::Err(e)`) for payload types
-//     Int, Bool, String, Array<Int|Bool|String>, and nested Option/Result
-//     (types and patterns recurse). Values are 16-byte heap boxes { tag,
-//     payload } with H value semantics: aggregate payloads are cloned on
+//     Int, Bool, String, Array<Int|Bool|String>, declared structs/enums and
+//     nested Option/Result (types and patterns recurse). Values are 16-byte
+//     heap boxes { tag, payload } with H value semantics: aggregate payloads are cloned on
 //     construction and on every copy (let/var initialization, whole-variable
 //     assignment, argument passing in the callee prologue, match/if-let
 //     bindings, unwrap/unwrap_or/unwrap_err, and `?` payloads); Strings are
@@ -56,13 +82,19 @@
 //     unwraps panic with the reference messages "unwrap() called on None",
 //     "unwrap() called on Err" and "unwrap_err() called on Ok" (exit 101).
 //   * `match` expressions/statements over Int, Bool, String, arrays (bindings,
-//     wildcards, guards only; no array patterns), Option<T> and Result<T, E>:
+//     wildcards, guards only; no array patterns), Option<T>, Result<T, E>,
+//     structs and enums:
 //     Int/Bool/String literals, `_`, variable bindings (immutable locals),
 //     `Option::Some(p)`/`Option::None`, `Result::Ok(p)`/`Result::Err(p)`,
-//     nested variant patterns, or-patterns `p1 | p2` (without bindings, like
-//     the reference), Int ranges `a..=b`, `a..b`, `..b`, `a..`, `..=b` (with
-//     signed 64-bit bounds), and `pat if guard` (guards run only after a
-//     pattern matches; a false guard continues to the next arm). `if let`
+//     struct patterns `Name { field, field: pat, .. }` (all fields required
+//     unless `..`; shorthand/renamed/nested fields, duplicate/unknown/missing
+//     field errors), enum patterns `Name::Variant` / `Name::Variant(p1, ...)` /
+//     `Name::Variant()` with nested struct/enum/Option/Result patterns,
+//     or-patterns `p1 | p2` (without bindings, like the reference; struct
+//     patterns inside or-patterns are checked recursively), Int ranges
+//     `a..=b`, `a..b`, `..b`, `a..`, `..=b` (with signed 64-bit bounds), and
+//     `pat if guard` (guards run only after a pattern matches; a false guard
+//     continues to the next arm). `if let`
 //     (with optional `else`/`else if let` chains, usable as an expression) and
 //     `while let` are parsed by the shared parser as `match` desugarings and
 //     use the same pattern subset; bindings are immutable and scoped to the
@@ -102,28 +134,32 @@
 //     reference rejects non-exhaustive matches at compile time).
 //
 // Deliberately unsupported (reported as errors, never silently miscompiled):
-//   imports, user structs/enums/traits/impls/consts/type aliases, user
-//   generics/functions, user methods/self, closures/lambdas, maps/sets,
-//   Float, casts, raw pointers/unsafe, non-range/array `for` loops (e.g.
-//   `for c in "abc"`), `panic`/`assert`/`format` and other builtins, struct
-//   and array patterns, arrays of Option/Result (only scalar array elements
-//   are supported), printing or comparing whole Option/Result values,
-//   `expect`/`map`/`and_then`/`map_err` and other Option/Result methods,
-//   compile-time exhaustiveness/unreachability diagnostics, functions with
-//   more than 8 parameters, and code that the simple type checker here
+//   imports, traits, impl blocks/methods/`self`/associated functions, consts,
+//   type aliases, user generics/functions, generic structs/enums, closures/
+//   lambdas, maps/sets, Float, casts, raw pointers/unsafe, non-range/array
+//   `for` loops (e.g. `for c in "abc"`), `panic`/`assert`/`format` and other
+//   builtins, enum struct variant syntax `Rec { f: T }` (the shared parser
+//   and reference reject it), array patterns, arrays of Option/Result/struct/
+//   enum (only scalar array elements are supported), printing or comparing
+//   whole structs/enums/Option/Result values, struct/enum equality, recursive
+//   value types, `expect`/`map`/`and_then`/`map_err` and other Option/Result
+//   methods, compile-time exhaustiveness/unreachability diagnostics, functions
+//   with more than 8 parameters, and code that the simple type checker here
 //   rejects. Semantic analysis is done by the small type checker integrated
 //   in this file (sema.hydro is not called; there are no exposed semantic
 //   tables yet).
 //
-// Memory model: strings, arrays and Option/Result boxes created at run time
-// (`+`, `str(...)`, array literals, array/box clones for value copies, `push`
-// growth buffers, constructor boxes) are bump-allocated from one 64 MiB
+// Memory model: strings, arrays, Option/Result boxes, struct blocks and enum
+// boxes/payload blocks created at run time (`+`, `str(...)`, array literals,
+// array/box/struct/enum clones for value copies, `push` growth buffers,
+// constructor boxes) are bump-allocated from one 64 MiB
 // anonymous mmap made in _start; the heap top/limit live in x19/x20. There is
 // no GC and no free: heap blocks, replaced array buffers and replacement
 // boxes are never reclaimed (fine for bounded programs like the
 // examples/fixtures in this slice, not for long-running allocation loops;
-// array and aggregate payload copying is eager, so passing arrays or
-// Option<Array<...>> to recursive functions allocates O(size) per call).
+// array and aggregate payload copying is eager, so passing arrays,
+// Option<Array<...>>, structs or enums to recursive functions allocates
+// O(size) per call).
 // Exhausting the heap panics with "panic: out of memory" and exit 101.
 // Literal strings live in the read-only data pool and allocate nothing. An
 // array value is a pointer to a heap header { len, cap, data } (24 bytes)
@@ -167,9 +203,13 @@ const HC_TY_ARRAY_INT = 6
 const HC_TY_ARRAY_BOOL = 7
 const HC_TY_ARRAY_STRING = 8
 // Option<T> and Result<T,E> type descriptors are interned in the compiler's
-// type table (see hc_ty_option/hc_ty_result) and get IDs >= 9.
+// type table (see hc_ty_option/hc_ty_result) and get IDs >= 9. User-defined
+// struct and enum type IDs are registered before Option/Result interning;
+// their ty_a slot holds the declaration index in the flat metadata tables.
 const HC_TY_OPTION = 9
 const HC_TY_RESULT = 10
+const HC_TY_STRUCT = 11
+const HC_TY_ENUM = 12
 
 const HC_MAX_PARAMS = 8
 // Size of the anonymous mmap'd String heap created by _start (64 MiB of
@@ -203,6 +243,30 @@ struct Compiler {
     ty_kind: Array<Int>,
     ty_a: Array<Int>,
     ty_b: Array<Int>,
+    // User-defined type metadata, stored in flat tables:
+    //   structs: struct_names / struct_decls / struct_tids / struct_fstart /
+    //            struct_fcount index field_names/field_types
+    //   enums:   enum_names / enum_decls / enum_tids / enum_vstart /
+    //            enum_vcount index variant_names / variant_fstart /
+    //            variant_fcount, which in turn index variant_field_types
+    struct_names: Array<String>,
+    struct_decls: Array<Int>,
+    struct_tids: Array<Int>,
+    struct_fstart: Array<Int>,
+    struct_fcount: Array<Int>,
+    field_names: Array<String>,
+    field_types: Array<Int>,
+    enum_names: Array<String>,
+    enum_decls: Array<Int>,
+    enum_tids: Array<Int>,
+    enum_vstart: Array<Int>,
+    enum_vcount: Array<Int>,
+    variant_names: Array<String>,
+    variant_fstart: Array<Int>,
+    variant_fcount: Array<Int>,
+    variant_field_types: Array<Int>,
+    // Scratch colors for the recursive value type check (0=unseen,1=active,2=done).
+    cycle_state: Array<Int>,
     fn_names: Array<String>,
     fn_nparams: Array<Int>,
     fn_ret: Array<Int>,
@@ -315,6 +379,12 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
     if k == HC_TY_RESULT {
         return "Result<" + hc_ty_name(c, (*c).ty_a[t]) + ", " + hc_ty_name(c, (*c).ty_b[t]) + ">"
     }
+    if k == HC_TY_STRUCT {
+        return (*c).struct_names[ (*c).ty_a[t]]
+    }
+    if k == HC_TY_ENUM {
+        return (*c).enum_names[ (*c).ty_a[t]]
+    }
     if k == HC_TY_NEVER {
         return "Never"
     }
@@ -334,8 +404,144 @@ unsafe fn hc_ty_is_result(c: *mut Compiler, t: Int) -> Bool {
     return hc_ty_kind(c, t) == HC_TY_RESULT
 }
 
+unsafe fn hc_ty_is_struct(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_STRUCT
+}
+
+unsafe fn hc_ty_is_enum(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_ENUM
+}
+
 unsafe fn hc_ty_is_composite(c: *mut Compiler, t: Int) -> Bool {
-    return hc_ty_is_array(c, t) || hc_ty_is_option(c, t) || hc_ty_is_result(c, t)
+    return hc_ty_is_array(c, t) || hc_ty_is_option(c, t) || hc_ty_is_result(c, t) || hc_ty_is_struct(c, t) || hc_ty_is_enum(c, t)
+}
+
+unsafe fn hc_ty_struct_index(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_is_struct(c, t) {
+        return (*c).ty_a[t]
+    }
+    return -1
+}
+
+unsafe fn hc_ty_enum_index(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_is_enum(c, t) {
+        return (*c).ty_a[t]
+    }
+    return -1
+}
+
+unsafe fn hc_find_struct(c: *mut Compiler, name: String) -> Int {
+    var i = 0
+    while i < (*c).struct_names.len() {
+        if (*c).struct_names[i] == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+unsafe fn hc_find_enum(c: *mut Compiler, name: String) -> Int {
+    var i = 0
+    while i < (*c).enum_names.len() {
+        if (*c).enum_names[i] == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+unsafe fn hc_find_struct_field(c: *mut Compiler, si: Int, fname: String) -> Int {
+    let start = (*c).struct_fstart[si]
+    let count = (*c).struct_fcount[si]
+    var i = 0
+    while i < count {
+        if (*c).field_names[start + i] == fname {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+unsafe fn hc_find_enum_variant(c: *mut Compiler, ei: Int, vname: String) -> Int {
+    let start = (*c).enum_vstart[ei]
+    let count = (*c).enum_vcount[ei]
+    var i = 0
+    while i < count {
+        if (*c).variant_names[start + i] == vname {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Global variant index (into variant_names/variant_fstart/variant_fcount) for
+// enum index `ei` and variant index `vi`.
+unsafe fn hc_gv_index(c: *mut Compiler, ei: Int, vi: Int) -> Int {
+    return (*c).enum_vstart[ei] + vi
+}
+
+unsafe fn hc_gv_enum(c: *mut Compiler, gv: Int) -> Int {
+    var ei = 0
+    while ei < (*c).enum_names.len() {
+        let start = (*c).enum_vstart[ei]
+        if gv >= start && gv < start + (*c).enum_vcount[ei] {
+            return ei
+        }
+        ei += 1
+    }
+    return -1
+}
+
+// Field index and type on a struct/enum type ID (returns -1 / HC_TY_ERR when
+// the type is not a struct or the field does not exist).
+unsafe fn hc_type_field_index(c: *mut Compiler, tid: Int, fname: String) -> Int {
+    let si = hc_ty_struct_index(c, tid)
+    if si < 0 {
+        return -1
+    }
+    return hc_find_struct_field(c, si, fname)
+}
+
+unsafe fn hc_type_field_type(c: *mut Compiler, tid: Int, fi: Int) -> Int {
+    let si = hc_ty_struct_index(c, tid)
+    if si < 0 {
+        return HC_TY_ERR
+    }
+    return (*c).field_types[ (*c).struct_fstart[si] + fi]
+}
+
+// Split a qualified path `A::B` into head and tail. Returns false for paths
+// that do not have exactly two segments.
+unsafe fn hc_path_split(c: *mut Compiler, path: String, out_head: *mut String, out_tail: *mut String) -> Bool {
+    let parts = path.split("::")
+    if parts.len() != 2 {
+        return false
+    }
+    *out_head = parts[0]
+    *out_tail = parts[1]
+    return true
+}
+
+// Look up `Enum::Variant`; returns the global variant index or -1.
+unsafe fn hc_find_enum_variant_gv(c: *mut Compiler, path: String) -> Int {
+    var head = ""
+    var tail = ""
+    if !hc_path_split(c, path, addr_of_mut(head), addr_of_mut(tail)) {
+        return -1
+    }
+    let ei = hc_find_enum(c, head)
+    if ei < 0 {
+        return -1
+    }
+    let vi = hc_find_enum_variant(c, ei, tail)
+    if vi < 0 {
+        return -1
+    }
+    return hc_gv_index(c, ei, vi)
 }
 
 unsafe fn hc_ty_option_payload(c: *mut Compiler, t: Int) -> Int {
@@ -359,9 +565,10 @@ unsafe fn hc_ty_result_err(c: *mut Compiler, t: Int) -> Int {
     return HC_TY_ERR
 }
 
-// True for types that may be used as an Option payload or a Result Ok/Err
-// payload in this slice: Int, Bool, String, scalar arrays, Option and Result
-// (recursively). Unit/Never/errors are rejected.
+// True for types that may be used as a struct field, enum payload, Option
+// payload or Result Ok/Err payload in this slice: Int, Bool, String, scalar
+// arrays, Option, Result, user structs and user enums (recursively).
+// Unit/Never/errors are rejected.
 unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     let k = hc_ty_kind(c, t)
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING {
@@ -370,7 +577,7 @@ unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_ARRAY_INT || k == HC_TY_ARRAY_BOOL || k == HC_TY_ARRAY_STRING {
         return true
     }
-    if k == HC_TY_OPTION || k == HC_TY_RESULT {
+    if k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM {
         return true
     }
     return false
@@ -584,7 +791,15 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     if name == "Unit" {
         return HC_TY_UNIT
     }
-    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String, Unit, Array<T>, Option<T> and Result<T, E>")
+    let si = hc_find_struct(c, name)
+    if si >= 0 {
+        return (*c).struct_tids[si]
+    }
+    let ei = hc_find_enum(c, name)
+    if ei >= 0 {
+        return (*c).enum_tids[ei]
+    }
+    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String, Unit, Array<T>, Option<T>, Result<T, E>, declared structs and declared enums")
     return HC_TY_ERR
 }
 
@@ -631,6 +846,258 @@ unsafe fn hc_slot_in_iters(c: *mut Compiler, slot: Int) -> Bool {
         i += 1
     }
     return false
+}
+
+fn hc_reserved_type_name(name: String) -> Bool {
+    if name == "Int" || name == "Bool" || name == "String" || name == "Unit" {
+        return true
+    }
+    if name == "Array" || name == "Option" || name == "Result" || name == "Never" || name == "Float" || name == "Map" || name == "Set" {
+        return true
+    }
+    return false
+}
+
+// Depth-first traversal of the user value-type graph used to reject recursive
+// value types (the reference rejects cycles not broken by Box<T>).
+unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
+    let k = hc_ty_kind(c, tid)
+    if k == HC_TY_OPTION {
+        return hc_type_cycle_visit(c, hc_ty_option_payload(c, tid))
+    }
+    if k == HC_TY_RESULT {
+        if hc_type_cycle_visit(c, hc_ty_result_ok(c, tid)) {
+            return true
+        }
+        return hc_type_cycle_visit(c, hc_ty_result_err(c, tid))
+    }
+    if k == HC_TY_STRUCT || k == HC_TY_ENUM {
+        if tid < 0 || tid >= (*c).cycle_state.len() {
+            return false
+        }
+        if (*c).cycle_state[tid] == 1 {
+            return true
+        }
+        if (*c).cycle_state[tid] == 2 {
+            return false
+        }
+        (*c).cycle_state[tid] = 1
+        if k == HC_TY_STRUCT {
+            let si = (*c).ty_a[tid]
+            let start = (*c).struct_fstart[si]
+            let count = (*c).struct_fcount[si]
+            var i = 0
+            while i < count {
+                if hc_type_cycle_visit(c, (*c).field_types[start + i]) {
+                    return true
+                }
+                i += 1
+            }
+        } else {
+            let ei = (*c).ty_a[tid]
+            let vs = (*c).enum_vstart[ei]
+            let vc = (*c).enum_vcount[ei]
+            var i = 0
+            while i < vc {
+                let gv = vs + i
+                let ps = (*c).variant_fstart[gv]
+                let pc = (*c).variant_fcount[gv]
+                var j = 0
+                while j < pc {
+                    if hc_type_cycle_visit(c, (*c).variant_field_types[ps + j]) {
+                        return true
+                    }
+                    j += 1
+                }
+                i += 1
+            }
+        }
+        (*c).cycle_state[tid] = 2
+        return false
+    }
+    return false
+}
+
+// Register all user struct/enum declarations before function signatures are
+// collected. Pass 1 reserves names and type IDs (so forward references between
+// declarations work); pass 2 resolves field/variant types; pass 3 rejects
+// recursive value types.
+unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
+    let arena = (*c).arena
+    let root = (*c).root
+    // ---- pass 1: names and type IDs ----
+    var cur = ast_get(arena, root, PROG_STRUCTS)
+    while cur != 0 {
+        let d = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let line = ast_line(arena, d)
+        let col = ast_col(arena, d)
+        if ast_get(arena, d, ST_TYPE_PARAMS) != 0 {
+            hc_fail(c, line, col, "generic structs are not supported in this slice")
+            return false
+        }
+        if ast_get(arena, d, ST_REPR_C) != 0 || ast_get(arena, d, ST_REPR_PACKED) != 0 || ast_get(arena, d, ST_REPR_ALIGN) != 0 {
+            hc_fail(c, line, col, "struct repr attributes are not supported in this slice")
+            return false
+        }
+        let name = (*c).strings[ast_get(arena, d, ST_NAME)]
+        if hc_reserved_type_name(name) {
+            hc_fail(c, line, col, "type name '" + name + "' is reserved in this slice")
+            return false
+        }
+        if hc_find_struct(c, name) >= 0 || hc_find_enum(c, name) >= 0 {
+            hc_fail(c, line, col, "duplicate type name '" + name + "'")
+            return false
+        }
+        let si = (*c).struct_names.len()
+        (*c).struct_names.push(name)
+        (*c).struct_decls.push(d)
+        (*c).struct_tids.push(-1)
+        (*c).struct_fstart.push(0)
+        (*c).struct_fcount.push(0)
+        let tid = (*c).ty_kind.len()
+        (*c).ty_kind.push(HC_TY_STRUCT)
+        (*c).ty_a.push(si)
+        (*c).ty_b.push(0)
+        (*c).struct_tids[si] = tid
+    }
+    cur = ast_get(arena, root, PROG_ENUMS)
+    while cur != 0 {
+        let d = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let line = ast_line(arena, d)
+        let col = ast_col(arena, d)
+        if ast_get(arena, d, EN_TYPE_PARAMS) != 0 {
+            hc_fail(c, line, col, "generic enums are not supported in this slice")
+            return false
+        }
+        if ast_get(arena, d, EN_REPR_C) != 0 || ast_get(arena, d, EN_REPR_PACKED) != 0 || ast_get(arena, d, EN_REPR_ALIGN) != 0 {
+            hc_fail(c, line, col, "enum repr attributes are not supported in this slice")
+            return false
+        }
+        let name = (*c).strings[ast_get(arena, d, EN_NAME)]
+        if hc_reserved_type_name(name) {
+            hc_fail(c, line, col, "type name '" + name + "' is reserved in this slice")
+            return false
+        }
+        if hc_find_struct(c, name) >= 0 || hc_find_enum(c, name) >= 0 {
+            hc_fail(c, line, col, "duplicate type name '" + name + "'")
+            return false
+        }
+        let ei = (*c).enum_names.len()
+        (*c).enum_names.push(name)
+        (*c).enum_decls.push(d)
+        (*c).enum_tids.push(-1)
+        (*c).enum_vstart.push(0)
+        (*c).enum_vcount.push(0)
+        let tid = (*c).ty_kind.len()
+        (*c).ty_kind.push(HC_TY_ENUM)
+        (*c).ty_a.push(ei)
+        (*c).ty_b.push(0)
+        (*c).enum_tids[ei] = tid
+    }
+    // ---- pass 2: resolve fields and variant payload types ----
+    var si = 0
+    while si < (*c).struct_names.len() {
+        let d = (*c).struct_decls[si]
+        let sname = (*c).struct_names[si]
+        (*c).struct_fstart[si] = (*c).field_names.len()
+        let start = (*c).struct_fstart[si]
+        var fcur = ast_get(arena, d, ST_FIELDS)
+        while fcur != 0 {
+            let fnode = ast_get(arena, fcur, L_VALUE)
+            fcur = ast_get(arena, fcur, L_NEXT)
+            let fname = (*c).strings[ast_get(arena, fnode, SF_NAME)]
+            var seen = start
+            while seen < (*c).field_names.len() {
+                if (*c).field_names[seen] == fname {
+                    hc_fail_node(c, fnode, "duplicate field '" + fname + "' in struct '" + sname + "'")
+                    return false
+                }
+                seen += 1
+            }
+            let fty = hc_type_of(c, ast_get(arena, fnode, SF_TYPE), ast_line(arena, fnode), ast_col(arena, fnode))
+            if (*c).failed {
+                return false
+            }
+            if !hc_ty_supported_payload(c, fty) {
+                hc_fail_node(c, fnode, "unsupported field type " + hc_ty_name(c, fty) + " for field '" + fname + "' in struct '" + sname + "' in this slice")
+                return false
+            }
+            (*c).field_names.push(fname)
+            (*c).field_types.push(fty)
+        }
+        (*c).struct_fcount[si] = (*c).field_names.len() - start
+        si += 1
+    }
+    var ei = 0
+    while ei < (*c).enum_names.len() {
+        let d = (*c).enum_decls[ei]
+        let ename = (*c).enum_names[ei]
+        (*c).enum_vstart[ei] = (*c).variant_names.len()
+        let vstart = (*c).enum_vstart[ei]
+        var vcur = ast_get(arena, d, EN_VARIANTS)
+        while vcur != 0 {
+            let vnode = ast_get(arena, vcur, L_VALUE)
+            vcur = ast_get(arena, vcur, L_NEXT)
+            let vname = (*c).strings[ast_get(arena, vnode, EV_NAME)]
+            var seen = vstart
+            while seen < (*c).variant_names.len() {
+                if (*c).variant_names[seen] == vname {
+                    hc_fail_node(c, vnode, "duplicate variant '" + vname + "' in enum '" + ename + "'")
+                    return false
+                }
+                seen += 1
+            }
+            (*c).variant_names.push(vname)
+            (*c).variant_fstart.push( (*c).variant_field_types.len())
+            var n = 0
+            var tcur = ast_get(arena, vnode, EV_FIELD_TYPES)
+            while tcur != 0 {
+                let tnode = ast_get(arena, tcur, L_VALUE)
+                tcur = ast_get(arena, tcur, L_NEXT)
+                let vty = hc_type_of(c, tnode, ast_line(arena, tnode), ast_col(arena, tnode))
+                if (*c).failed {
+                    return false
+                }
+                if !hc_ty_supported_payload(c, vty) {
+                    hc_fail_node(c, tnode, "unsupported payload type " + hc_ty_name(c, vty) + " in variant '" + ename + "::" + vname + "' in this slice")
+                    return false
+                }
+                (*c).variant_field_types.push(vty)
+                n += 1
+            }
+            (*c).variant_fcount.push(n)
+        }
+        (*c).enum_vcount[ei] = (*c).variant_names.len() - vstart
+        ei += 1
+    }
+    // ---- pass 3: reject recursive value types ----
+    while (*c).cycle_state.len() > 0 {
+        let _x = (*c).cycle_state.pop()
+    }
+    var ti = 0
+    while ti < (*c).ty_kind.len() {
+        (*c).cycle_state.push(0)
+        ti += 1
+    }
+    si = 0
+    while si < (*c).struct_tids.len() {
+        if hc_type_cycle_visit(c, (*c).struct_tids[si]) {
+            hc_fail_node(c, (*c).struct_decls[si], "recursive value types are not supported in this slice (break the cycle with a non-recursive representation)")
+            return false
+        }
+        si += 1
+    }
+    ei = 0
+    while ei < (*c).enum_tids.len() {
+        if hc_type_cycle_visit(c, (*c).enum_tids[ei]) {
+            hc_fail_node(c, (*c).enum_decls[ei], "recursive value types are not supported in this slice (break the cycle with a non-recursive representation)")
+            return false
+        }
+        ei += 1
+    }
+    return true
 }
 
 // Collect signatures of all top-level functions before emitting any code, so
@@ -757,6 +1224,365 @@ unsafe fn hc_load_slot(c: *mut Compiler, slot: Int, reg: Int) {
 }
 
 // ---------------------------------------------------------------------------
+// Struct fields, mutable places and struct/enum construction
+// ---------------------------------------------------------------------------
+
+// Load field `idx` of the struct block pointer in `base_reg` into `dest_reg`
+// (8-byte slots at 8*idx; large offsets materialize the offset in x16).
+unsafe fn hc_load_field_into(c: *mut Compiler, base_reg: Int, idx: Int, dest_reg: Int) {
+    let a = addr_of_mut( (*c).asm)
+    let off = 8 * idx
+    if off <= 32760 {
+        a64_ldr_off(a, dest_reg, base_reg, off)
+    } else {
+        a64_mov_imm(a, 16, off)
+        a64_add_reg(a, 16, base_reg, 16)
+        a64_ldr_off(a, dest_reg, 16, 0)
+    }
+}
+
+unsafe fn hc_load_field_reg(c: *mut Compiler, reg: Int, idx: Int) {
+    hc_load_field_into(c, reg, idx, reg)
+}
+
+// Store `val_reg` into field `idx` of the struct block pointer in `base_reg`.
+// Callers avoid x16 for base_reg/val_reg.
+unsafe fn hc_store_field_reg(c: *mut Compiler, base_reg: Int, idx: Int, val_reg: Int) {
+    let a = addr_of_mut( (*c).asm)
+    let off = 8 * idx
+    if off <= 32760 {
+        a64_str_off(a, val_reg, base_reg, off)
+    } else {
+        a64_mov_imm(a, 16, off)
+        a64_add_reg(a, 16, base_reg, 16)
+        a64_str_off(a, val_reg, 16, 0)
+    }
+}
+
+// Store `val_reg` into field `idx` of the block whose pointer is in frame slot
+// `block_slot` (uses x1 as the base pointer; callers pass val_reg=0).
+unsafe fn hc_store_field_slot(c: *mut Compiler, block_slot: Int, idx: Int, val_reg: Int) {
+    hc_load_slot(c, block_slot, 1)
+    hc_store_field_reg(c, 1, idx, val_reg)
+}
+
+// Root identifier node of an IDENT/FIELD place chain, or 0.
+unsafe fn hc_place_root_ident(c: *mut Compiler, node: Int) -> Int {
+    var cur = node
+    while cur != 0 && ast_kind( (*c).arena, cur) == NK_EXPR && ast_get( (*c).arena, cur, EX_KIND) == EK_FIELD {
+        cur = ast_get( (*c).arena, cur, EX_A)
+    }
+    if cur != 0 && ast_kind( (*c).arena, cur) == NK_EXPR && ast_get( (*c).arena, cur, EX_KIND) == EK_IDENT {
+        return cur
+    }
+    return 0
+}
+
+// Validate that the root binding of a field place is a mutable local variable.
+// Returns the root local index, -1 after reporting an error, or -2 when the
+// root is not a plain local variable identifier.
+unsafe fn hc_place_mutable_root(c: *mut Compiler, node: Int, err_node: Int, prefix: String, imm_suffix: String, iter_suffix: String) -> Int {
+    let root = hc_place_root_ident(c, node)
+    if root == 0 {
+        return -2
+    }
+    let rname = (*c).strings[ast_get( (*c).arena, root, EX_STR_VALUE)]
+    let li = hc_find_local(c, rname)
+    if li < 0 {
+        hc_fail_node(c, root, "unknown variable '" + rname + "'")
+        return -1
+    }
+    let lv = (*c).locals[li]
+    if !lv.mutable {
+        hc_fail_node(c, err_node, prefix + rname + imm_suffix)
+        return -1
+    }
+    if hc_slot_in_iters(c, lv.slot) {
+        hc_fail_node(c, err_node, prefix + rname + iter_suffix)
+        return -1
+    }
+    return li
+}
+
+// Compile-time type of an IDENT/FIELD place expression, reporting unknown
+// variables, non-struct bases and unknown fields.
+unsafe fn hc_place_type(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    if node == 0 || ast_kind(arena, node) != NK_EXPR {
+        hc_fail(c, 1, 1, "internal error: expected a place expression")
+        return HC_TY_ERR
+    }
+    let k = ast_get(arena, node, EX_KIND)
+    if k == EK_IDENT {
+        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let li = hc_find_local(c, name)
+        if li < 0 {
+            hc_fail_node(c, node, "unknown variable '" + name + "'")
+            return HC_TY_ERR
+        }
+        return (*c).locals[li].ty
+    }
+    if k == EK_FIELD {
+        let base = ast_get(arena, node, EX_A)
+        let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+        let bty = hc_place_type(c, base)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_struct(c, bty) {
+            hc_fail_node(c, node, "field access '." + fname + "' requires a struct base, found " + hc_ty_name(c, bty))
+            return HC_TY_ERR
+        }
+        let fi = hc_type_field_index(c, bty, fname)
+        if fi < 0 {
+            let si = hc_ty_struct_index(c, bty)
+            hc_fail_node(c, node, "struct '" + (*c).struct_names[si] + "' has no field '" + fname + "'")
+            return HC_TY_ERR
+        }
+        return hc_type_field_type(c, bty, fi)
+    }
+    hc_fail_node(c, node, "field access/assignment requires a struct variable or field chain in this slice")
+    return HC_TY_ERR
+}
+
+// Load the raw value pointer of an IDENT/FIELD place into `reg` (for a final
+// field, this loads the field value; for a struct field chain used as an
+// assignment base it yields the pointer to the enclosing struct block).
+unsafe fn hc_load_place_ptr(c: *mut Compiler, node: Int, reg: Int) {
+    let arena = (*c).arena
+    let k = ast_get(arena, node, EX_KIND)
+    if k == EK_IDENT {
+        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let li = hc_find_local(c, name)
+        if li < 0 {
+            hc_fail_node(c, node, "unknown variable '" + name + "'")
+            return
+        }
+        hc_load_slot(c, (*c).locals[li].slot, reg)
+        return
+    }
+    if k == EK_FIELD {
+        let base = ast_get(arena, node, EX_A)
+        let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+        let bty = hc_place_type(c, base)
+        if (*c).failed {
+            return
+        }
+        if !hc_ty_is_struct(c, bty) {
+            hc_fail_node(c, node, "field access '." + fname + "' requires a struct base, found " + hc_ty_name(c, bty))
+            return
+        }
+        let fi = hc_type_field_index(c, bty, fname)
+        if fi < 0 {
+            let si = hc_ty_struct_index(c, bty)
+            hc_fail_node(c, node, "struct '" + (*c).struct_names[si] + "' has no field '" + fname + "'")
+            return
+        }
+        hc_load_place_ptr(c, base, reg)
+        hc_load_field_reg(c, reg, fi)
+        return
+    }
+    hc_fail_node(c, node, "field access/assignment requires a struct variable or field chain in this slice")
+}
+
+// Emit a field read `base.field` (any expression base of struct type).
+unsafe fn hc_emit_field_read(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    let base = ast_get(arena, node, EX_A)
+    let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+    let bty = hc_emit_expr(c, base)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !hc_ty_is_struct(c, bty) {
+        hc_fail_node(c, node, "field access '." + fname + "' requires a struct value, found " + hc_ty_name(c, bty))
+        return HC_TY_ERR
+    }
+    let fi = hc_type_field_index(c, bty, fname)
+    if fi < 0 {
+        let si = hc_ty_struct_index(c, bty)
+        hc_fail_node(c, node, "struct '" + (*c).struct_names[si] + "' has no field '" + fname + "'")
+        return HC_TY_ERR
+    }
+    hc_load_field_reg(c, 0, fi)
+    return hc_type_field_type(c, bty, fi)
+}
+
+// Emit a struct literal `Name { field: expr, ... }`. All fields are required,
+// unknown/duplicate/missing fields are errors, and field expressions are
+// evaluated left to right in literal order. Aggregate field values are cloned
+// unless the expression already produced a fresh value.
+unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let name = (*c).strings[ast_get(arena, node, EX_OP)]
+    if name.contains("::") {
+        hc_fail_node(c, node, "enum struct variants are not supported in this slice (declare tuple variants and use a struct payload instead)")
+        return HC_TY_ERR
+    }
+    let si = hc_find_struct(c, name)
+    if si < 0 {
+        hc_fail_node(c, node, "unknown struct '" + name + "'")
+        return HC_TY_ERR
+    }
+    let count = (*c).struct_fcount[si]
+    let start = (*c).struct_fstart[si]
+    let fields = ast_get(arena, node, EX_FIELDS)
+    var seen: Array<Int> = []
+    var i = 0
+    while i < count {
+        seen.push(0)
+        i += 1
+    }
+    var cur = fields
+    while cur != 0 {
+        let pair = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let fname = (*c).strings[ast_get(arena, pair, PAIR_A)]
+        let fi = hc_find_struct_field(c, si, fname)
+        if fi < 0 {
+            hc_fail_node(c, node, "struct '" + name + "' has no field '" + fname + "'")
+            return HC_TY_ERR
+        }
+        if seen[fi] != 0 {
+            hc_fail_node(c, node, "duplicate field '" + fname + "' in struct literal")
+            return HC_TY_ERR
+        }
+        seen[fi] = 1
+    }
+    var missing = ""
+    i = 0
+    while i < count {
+        if seen[i] == 0 {
+            if missing != "" {
+                missing += ", "
+            }
+            missing += (*c).field_names[start + i]
+        }
+        i += 1
+    }
+    if missing != "" {
+        hc_fail_node(c, node, "missing field(s) in struct literal: " + missing)
+        return HC_TY_ERR
+    }
+    var size = 8 * count
+    if size < 8 {
+        size = 8
+    }
+    a64_mov_imm(a, 0, size)
+    a64_bl(a, (*c).rt_alloc)
+    let block_slot = (*c).nslots
+    (*c).nslots = block_slot + 1
+    hc_store_slot(c, block_slot, 0)
+    cur = fields
+    while cur != 0 {
+        let pair = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let fname = (*c).strings[ast_get(arena, pair, PAIR_A)]
+        let value = ast_get(arena, pair, PAIR_B)
+        let fi = hc_find_struct_field(c, si, fname)
+        let fty = (*c).field_types[start + fi]
+        let vty = hc_emit_expr_expected(c, value, fty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if vty != fty && vty != HC_TY_NEVER {
+            hc_fail_node(c, value, "field '" + fname + "' of struct '" + name + "': expected " + hc_ty_name(c, fty) + ", found " + hc_ty_name(c, vty))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, fty) && !hc_expr_is_fresh_composite(c, value) {
+            hc_emit_clone_value(c, fty)
+        }
+        hc_store_field_slot(c, block_slot, fi, 0)
+    }
+    hc_load_slot(c, block_slot, 0)
+    return (*c).struct_tids[si]
+}
+
+// Emit an enum tuple/unit constructor for global variant index `gv` (unit
+// variants accept zero arguments). A 0-field variant stores no payload, a
+// 1-field variant stores its value directly at box+8, and a multi-field
+// variant allocates a payload block (8 bytes per field) at box+8.
+unsafe fn hc_emit_enum_ctor(c: *mut Compiler, gv: Int, args: Int, node: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let ei = hc_gv_enum(c, gv)
+    if ei < 0 {
+        hc_fail_node(c, node, "internal error: unknown enum variant")
+        return HC_TY_ERR
+    }
+    let tid = (*c).enum_tids[ei]
+    let ename = (*c).enum_names[ei]
+    let vname = (*c).variant_names[gv]
+    let tag = gv - (*c).enum_vstart[ei]
+    let vs = (*c).variant_fstart[gv]
+    let count = (*c).variant_fcount[gv]
+    let argc = ast_list_len(arena, args)
+    if argc != count {
+        hc_fail_node(c, node, "constructor '" + ename + "::" + vname + "' expects " + str(count) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    if count == 0 {
+        hc_emit_box_new(c, tag,-1)
+        return tid
+    }
+    if count == 1 {
+        let anode = ast_get(arena, args, L_VALUE)
+        let fty = (*c).variant_field_types[vs]
+        let aty = hc_emit_expr_expected(c, anode, fty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != fty && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "argument 1 of '" + ename + "::" + vname + "': expected " + hc_ty_name(c, fty) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, fty) && !hc_expr_is_fresh_composite(c, anode) {
+            hc_emit_clone_value(c, fty)
+        }
+        let ps = (*c).nslots
+        (*c).nslots = ps + 1
+        hc_store_slot(c, ps, 0)
+        hc_emit_box_new(c, tag, ps)
+        return tid
+    }
+    a64_mov_imm(a, 0, 8 * count)
+    a64_bl(a, (*c).rt_alloc)
+    let pslot = (*c).nslots
+    (*c).nslots = pslot + 1
+    hc_store_slot(c, pslot, 0)
+    var cur = args
+    var i = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let fty = (*c).variant_field_types[vs + i]
+        let aty = hc_emit_expr_expected(c, anode, fty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != fty && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "argument " + str(i + 1) + " of '" + ename + "::" + vname + "': expected " + hc_ty_name(c, fty) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, fty) && !hc_expr_is_fresh_composite(c, anode) {
+            hc_emit_clone_value(c, fty)
+        }
+        hc_store_field_slot(c, pslot, i, 0)
+        i += 1
+    }
+    a64_mov_imm(a, 0, 16)
+    a64_bl(a, (*c).rt_alloc)
+    a64_mov_reg(a, 1, 0)
+    a64_mov_imm(a, 2, tag)
+    a64_str_off(a, 2, 1, 0)
+    hc_load_slot(c, pslot, 2)
+    a64_str_off(a, 2, 1, 8)
+    a64_mov_reg(a, 0, 1)
+    return tid
+}
+
+// ---------------------------------------------------------------------------
 // Expressions
 // ---------------------------------------------------------------------------
 
@@ -789,6 +1615,19 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
         if name == "Option::None" {
             return hc_emit_constructor(c, "Option::None", 0, node, HC_TY_ERR)
+        }
+        if name.contains("::") {
+            let gv = hc_find_enum_variant_gv(c, name)
+            if gv >= 0 {
+                let count = (*c).variant_fcount[gv]
+                if count != 0 {
+                    hc_fail_node(c, node, "enum variant '" + name + "' requires " + str(count) + " argument(s)")
+                    return HC_TY_ERR
+                }
+                return hc_emit_enum_ctor(c, gv, 0, node)
+            }
+            hc_fail_node(c, node, "unknown enum variant or associated function '" + name + "' in this slice (impl methods/associated functions are not supported)")
+            return HC_TY_ERR
         }
         let li = hc_find_local(c, name)
         if li < 0 {
@@ -939,6 +1778,12 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
     }
     if kind == EK_INDEX {
         return hc_emit_index_read(c, node)
+    }
+    if kind == EK_FIELD {
+        return hc_emit_field_read(c, node)
+    }
+    if kind == EK_STRUCT_INIT {
+        return hc_emit_struct_lit(c, node)
     }
     if kind == EK_TRY {
         return hc_emit_try(c, node)
@@ -1196,13 +2041,19 @@ unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
     }
     let arena = (*c).arena
     let k = ast_get(arena, node, EX_KIND)
-    if k == EK_ARRAY_LIT {
+    if k == EK_ARRAY_LIT || k == EK_STRUCT_INIT {
         return true
     }
     if k == EK_IDENT {
         let nm = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
         if nm == "Option::None" {
             return true
+        }
+        if nm.contains("::") {
+            let gv = hc_find_enum_variant_gv(c, nm)
+            if gv >= 0 && (*c).variant_fcount[gv] == 0 {
+                return true
+            }
         }
         return false
     }
@@ -1212,6 +2063,11 @@ unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
             let nm = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
             if nm == "Option::Some" || nm == "Option::None" || nm == "Result::Ok" || nm == "Result::Err" {
                 return true
+            }
+            if nm.contains("::") {
+                if hc_find_enum_variant_gv(c, nm) >= 0 {
+                    return true
+                }
             }
         }
     }
@@ -1297,6 +2153,104 @@ unsafe fn hc_emit_clone_value(c: *mut Compiler, ty: Int) {
         a64_str_off(a, 0, 1, 8)
         let done_pos = a64_here(a)
         a64_patch_b(a, done1, done_pos)
+        hc_load_slot(c, dst_slot, 0)
+        return
+    }
+    if hc_ty_is_struct(c, ty) {
+        let si = hc_ty_struct_index(c, ty)
+        let start = (*c).struct_fstart[si]
+        let count = (*c).struct_fcount[si]
+        let src_slot = (*c).nslots
+        (*c).nslots = src_slot + 1
+        let dst_slot = (*c).nslots
+        (*c).nslots = dst_slot + 1
+        hc_store_slot(c, src_slot, 0)
+        var size = 8 * count
+        if size < 8 {
+            size = 8
+        }
+        a64_mov_imm(a, 0, size)
+        a64_bl(a, (*c).rt_alloc)
+        hc_store_slot(c, dst_slot, 0)
+        var i = 0
+        while i < count {
+            hc_load_slot(c, src_slot, 0)
+            hc_load_field_reg(c, 0, i)
+            hc_emit_clone_value(c, (*c).field_types[start + i])
+            hc_store_field_slot(c, dst_slot, i, 0)
+            i += 1
+        }
+        hc_load_slot(c, dst_slot, 0)
+        return
+    }
+    if hc_ty_is_enum(c, ty) {
+        let ei = hc_ty_enum_index(c, ty)
+        let vs = (*c).enum_vstart[ei]
+        let vc = (*c).enum_vcount[ei]
+        let src_slot = (*c).nslots
+        (*c).nslots = src_slot + 1
+        let dst_slot = (*c).nslots
+        (*c).nslots = dst_slot + 1
+        hc_store_slot(c, src_slot, 0)
+        a64_mov_imm(a, 0, 16)
+        a64_bl(a, (*c).rt_alloc)
+        hc_store_slot(c, dst_slot, 0)
+        // Copy the tag first, then clone the active variant's payload fields.
+        hc_load_slot(c, src_slot, 1)
+        a64_ldr_off(a, 2, 1, 0)
+        hc_load_slot(c, dst_slot, 3)
+        a64_str_off(a, 2, 3, 0)
+        var end_patches: Array<Int> = []
+        var vi = 0
+        while vi < vc {
+            let gv = vs + vi
+            let ps = (*c).variant_fstart[gv]
+            let pc = (*c).variant_fcount[gv]
+            hc_load_slot(c, src_slot, 1)
+            a64_ldr_off(a, 2, 1, 0)
+            a64_mov_imm(a, 3, vi)
+            a64_cmp(a, 2, 3)
+            let next_variant = a64_bcond_ph(a, 1) // b.ne: not this variant
+            if pc == 0 {
+                hc_load_slot(c, dst_slot, 1)
+                a64_mov_imm(a, 2, 0)
+                a64_str_off(a, 2, 1, 8)
+            } else if pc == 1 {
+                hc_load_slot(c, src_slot, 0)
+                a64_ldr_off(a, 0, 0, 8)
+                hc_emit_clone_value(c, (*c).variant_field_types[ps])
+                hc_load_slot(c, dst_slot, 1)
+                a64_str_off(a, 0, 1, 8)
+            } else {
+                a64_mov_imm(a, 0, 8 * pc)
+                a64_bl(a, (*c).rt_alloc)
+                let pslot = (*c).nslots
+                (*c).nslots = pslot + 1
+                hc_store_slot(c, pslot, 0)
+                var fi = 0
+                while fi < pc {
+                    hc_load_slot(c, src_slot, 0)
+                    a64_ldr_off(a, 0, 0, 8) // old payload block pointer
+                    hc_load_field_reg(c, 0, fi)
+                    hc_emit_clone_value(c, (*c).variant_field_types[ps + fi])
+                    hc_store_field_slot(c, pslot, fi, 0)
+                    fi += 1
+                }
+                hc_load_slot(c, pslot, 2)
+                hc_load_slot(c, dst_slot, 1)
+                a64_str_off(a, 2, 1, 8)
+            }
+            end_patches.push(a64_b_ph(a))
+            let next_vi = a64_here(a)
+            a64_patch_bcond(a, next_variant, next_vi, 1)
+            vi += 1
+        }
+        let done = a64_here(a)
+        var pi = 0
+        while pi < end_patches.len() {
+            a64_patch_b(a, end_patches[pi], done)
+            pi += 1
+        }
         hc_load_slot(c, dst_slot, 0)
         return
     }
@@ -1473,6 +2427,16 @@ unsafe fn hc_pat_has_binding(c: *mut Compiler, pat: Int) -> Bool {
             cur = ast_get(arena, cur, L_NEXT)
         }
     }
+    if k == PK_STRUCT {
+        var cur = ast_get(arena, pat, PT_STRUCT_FIELDS)
+        while cur != 0 {
+            let sf = ast_get(arena, cur, L_VALUE)
+            if hc_pat_has_binding(c, ast_get(arena, sf, SPF_PATTERN)) {
+                return true
+            }
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
     return false
 }
 
@@ -1560,12 +2524,98 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
             hc_fail_node(c, pat, "unknown Result variant pattern '" + path + "'")
             return false
         }
-        hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + hc_ty_name(c, ty) + " in this slice (only Option and Result variants are supported)")
+        if hc_ty_is_enum(c, ty) {
+            let ei = hc_ty_enum_index(c, ty)
+            let ename = (*c).enum_names[ei]
+            var head = ""
+            var tail = ""
+            if !hc_path_split(c, path, addr_of_mut(head), addr_of_mut(tail)) || head != ename {
+                hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + ename)
+                return false
+            }
+            let vi = hc_find_enum_variant(c, ei, tail)
+            if vi < 0 {
+                hc_fail_node(c, pat, "enum '" + ename + "' has no variant '" + tail + "'")
+                return false
+            }
+            let gv = hc_gv_index(c, ei, vi)
+            let count = (*c).variant_fcount[gv]
+            if argc != count {
+                hc_fail_node(c, pat, "pattern '" + ename + "::" + tail + "' expects " + str(count) + " binding(s), got " + str(argc))
+                return false
+            }
+            let vs = (*c).variant_fstart[gv]
+            var cur = args
+            var i = 0
+            while cur != 0 {
+                if !hc_collect_pat_bindings(c, ast_get(arena, cur, L_VALUE), (*c).variant_field_types[vs + i], bind_mark) {
+                    return false
+                }
+                cur = ast_get(arena, cur, L_NEXT)
+                i += 1
+            }
+            return true
+        }
+        hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + hc_ty_name(c, ty) + " in this slice (only Option, Result and user enum variants are supported)")
         return false
     }
     if k == PK_STRUCT {
-        hc_fail_node(c, pat, "struct patterns are not supported in this slice")
-        return false
+        if !hc_ty_is_struct(c, ty) {
+            hc_fail_node(c, pat, "struct pattern cannot match value of type " + hc_ty_name(c, ty))
+            return false
+        }
+        let si = hc_ty_struct_index(c, ty)
+        let sname = (*c).struct_names[si]
+        let pname = (*c).strings[ast_get(arena, pat, PT_NAME)]
+        if pname != sname {
+            hc_fail_node(c, pat, "struct pattern '" + pname + "' does not match struct '" + sname + "'")
+            return false
+        }
+        let count = (*c).struct_fcount[si]
+        let start = (*c).struct_fstart[si]
+        var seen: Array<Int> = []
+        var i = 0
+        while i < count {
+            seen.push(0)
+            i += 1
+        }
+        var cur = ast_get(arena, pat, PT_STRUCT_FIELDS)
+        while cur != 0 {
+            let sf = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            let fname = (*c).strings[ast_get(arena, sf, SPF_NAME)]
+            let fi = hc_find_struct_field(c, si, fname)
+            if fi < 0 {
+                hc_fail_node(c, sf, "struct '" + sname + "' has no field '" + fname + "'")
+                return false
+            }
+            if seen[fi] != 0 {
+                hc_fail_node(c, sf, "duplicate field '" + fname + "' in struct pattern for '" + sname + "'")
+                return false
+            }
+            seen[fi] = 1
+            if !hc_collect_pat_bindings(c, ast_get(arena, sf, SPF_PATTERN), (*c).field_types[start + fi], bind_mark) {
+                return false
+            }
+        }
+        if ast_get(arena, pat, PT_HAS_REST) == 0 {
+            var missing = ""
+            i = 0
+            while i < count {
+                if seen[i] == 0 {
+                    if missing != "" {
+                        missing += ", "
+                    }
+                    missing += (*c).field_names[start + i]
+                }
+                i += 1
+            }
+            if missing != "" {
+                hc_fail_node(c, pat, "missing field(s) in struct pattern for '" + sname + "': " + missing + " (add '..' to ignore remaining fields)")
+                return false
+            }
+        }
+        return true
     }
     if k == PK_ARRAY {
         hc_fail_node(c, pat, "array patterns are not supported in this slice")
@@ -1732,6 +2782,61 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
         let path = (*c).strings[ast_get(arena, pat, PT_PATH)]
         let args = ast_get(arena, pat, PT_ARGS)
         let argc = ast_list_len(arena, args)
+        if hc_ty_is_enum(c, ty) {
+            let ei = hc_ty_enum_index(c, ty)
+            let ename = (*c).enum_names[ei]
+            var head = ""
+            var tail = ""
+            if !hc_path_split(c, path, addr_of_mut(head), addr_of_mut(tail)) || head != ename {
+                hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + ename)
+                return
+            }
+            let vi = hc_find_enum_variant(c, ei, tail)
+            if vi < 0 {
+                hc_fail_node(c, pat, "enum '" + ename + "' has no variant '" + tail + "'")
+                return
+            }
+            let gv = hc_gv_index(c, ei, vi)
+            let count = (*c).variant_fcount[gv]
+            if argc != count {
+                hc_fail_node(c, pat, "pattern '" + ename + "::" + tail + "' expects " + str(count) + " binding(s), got " + str(argc))
+                return
+            }
+            let vs = (*c).variant_fstart[gv]
+            hc_load_slot(c, src_slot, 1)
+            a64_ldr_off(a, 0, 1, 0)
+            a64_mov_imm(a, 1, vi)
+            a64_cmp(a, 0, 1)
+            hc_pat_fail_cond(c, 1) // b.ne
+            if count == 1 {
+                let pslot = (*c).nslots
+                (*c).nslots = pslot + 1
+                hc_load_slot(c, src_slot, 1)
+                a64_ldr_off(a, 0, 1, 8)
+                hc_store_slot(c, pslot, 0)
+                hc_emit_pattern_test(c, ast_get(arena, args, L_VALUE), (*c).variant_field_types[vs], pslot)
+            } else if count > 1 {
+                let base_slot = (*c).nslots
+                (*c).nslots = base_slot + 1
+                hc_load_slot(c, src_slot, 1)
+                a64_ldr_off(a, 0, 1, 8)
+                hc_store_slot(c, base_slot, 0)
+                var cur = args
+                var i = 0
+                while cur != 0 {
+                    let sub = ast_get(arena, cur, L_VALUE)
+                    cur = ast_get(arena, cur, L_NEXT)
+                    let fslot = (*c).nslots
+                    (*c).nslots = fslot + 1
+                    hc_load_slot(c, base_slot, 0)
+                    hc_load_field_reg(c, 0, i)
+                    hc_store_slot(c, fslot, 0)
+                    hc_emit_pattern_test(c, sub, (*c).variant_field_types[vs + i], fslot)
+                    i += 1
+                }
+            }
+            return
+        }
         var payload_ty = HC_TY_ERR
         var want_tag = 0
         if hc_ty_is_option(c, ty) {
@@ -1772,7 +2877,7 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
                 return
             }
         } else {
-            hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + hc_ty_name(c, ty) + " in this slice (only Option and Result variants are supported)")
+            hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + hc_ty_name(c, ty) + " in this slice (only Option, Result and user enum variants are supported)")
             return
         }
         hc_load_slot(c, src_slot, 1)
@@ -1791,7 +2896,35 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
         return
     }
     if k == PK_STRUCT {
-        hc_fail_node(c, pat, "struct patterns are not supported in this slice")
+        if !hc_ty_is_struct(c, ty) {
+            hc_fail_node(c, pat, "struct pattern cannot match value of type " + hc_ty_name(c, ty))
+            return
+        }
+        let si = hc_ty_struct_index(c, ty)
+        let sname = (*c).struct_names[si]
+        let pname = (*c).strings[ast_get(arena, pat, PT_NAME)]
+        if pname != sname {
+            hc_fail_node(c, pat, "struct pattern '" + pname + "' does not match struct '" + sname + "'")
+            return
+        }
+        let start = (*c).struct_fstart[si]
+        var cur = ast_get(arena, pat, PT_STRUCT_FIELDS)
+        while cur != 0 {
+            let sf = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            let fname = (*c).strings[ast_get(arena, sf, SPF_NAME)]
+            let fi = hc_find_struct_field(c, si, fname)
+            if fi < 0 {
+                hc_fail_node(c, sf, "struct '" + sname + "' has no field '" + fname + "'")
+                return
+            }
+            let fslot = (*c).nslots
+            (*c).nslots = fslot + 1
+            hc_load_slot(c, src_slot, 0)
+            hc_load_field_reg(c, 0, fi)
+            hc_store_slot(c, fslot, 0)
+            hc_emit_pattern_test(c, ast_get(arena, sf, SPF_PATTERN), (*c).field_types[start + fi], fslot)
+        }
         return
     }
     if k == PK_ARRAY {
@@ -1821,8 +2954,8 @@ unsafe fn hc_emit_match_expected(c: *mut Compiler, node: Int, expected_ty: Int) 
         return HC_TY_ERR
     }
     let sk = hc_ty_kind(c, sty)
-    if sk != HC_TY_INT && sk != HC_TY_BOOL && sk != HC_TY_STRING && !hc_ty_is_array(c, sty) && !hc_ty_is_option(c, sty) && !hc_ty_is_result(c, sty) {
-        hc_fail_node(c, scrut, "match is only supported on Int, Bool, String, Array<T>, Option<T> and Result<T, E> values in this slice, found " + hc_ty_name(c, sty))
+    if sk != HC_TY_INT && sk != HC_TY_BOOL && sk != HC_TY_STRING && !hc_ty_is_array(c, sty) && !hc_ty_is_option(c, sty) && !hc_ty_is_result(c, sty) && !hc_ty_is_struct(c, sty) && !hc_ty_is_enum(c, sty) {
+        hc_fail_node(c, scrut, "match is only supported on Int, Bool, String, Array<T>, Option<T>, Result<T, E>, struct and enum values in this slice, found " + hc_ty_name(c, sty))
         return HC_TY_ERR
     }
     let scrut_slot = (*c).nslots
@@ -2028,10 +3161,46 @@ unsafe fn hc_emit_index_read(c: *mut Compiler, node: Int) -> Int {
     return hc_ty_elem(c, bty)
 }
 
-// Emit an assignment expression. Targets are local variables and (for arrays)
-// indexing into a mutable local array variable. Like the reference language,
-// an assignment expression has type Unit. Value semantics: assigning an array
-// clones the right-hand side; array elements are scalar (Int/Bool/String).
+// Map a compound-assignment token to its binary operator, or "" if unsupported.
+fn hc_compound_base_op(op: String) -> String {
+    if op == "+=" {
+        return "+"
+    }
+    if op == "-=" {
+        return "-"
+    }
+    if op == "*=" {
+        return "*"
+    }
+    if op == "/=" {
+        return "/"
+    }
+    if op == "%=" {
+        return "%"
+    }
+    if op == "&=" {
+        return "&"
+    }
+    if op == "|=" {
+        return "|"
+    }
+    if op == "^=" {
+        return "^"
+    }
+    if op == "<<=" {
+        return "<<"
+    }
+    if op == ">>=" {
+        return ">>"
+    }
+    return ""
+}
+
+// Emit an assignment expression. Targets are local variables, array elements
+// and struct fields (field chains rooted at a mutable local variable). Like
+// the reference language, an assignment expression has type Unit. Value
+// semantics: assigning an aggregate clones the right-hand side unless it is a
+// fresh literal/constructor.
 unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -2042,8 +3211,11 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
     if tkind == EK_INDEX {
         return hc_emit_index_assign(c, node, op)
     }
+    if tkind == EK_FIELD {
+        return hc_emit_field_assign(c, node, op)
+    }
     if tkind != EK_IDENT {
-        hc_fail_node(c, node, "only assignment to local variables or array elements is supported in this slice")
+        hc_fail_node(c, node, "only assignment to local variables, array elements or struct fields is supported in this slice")
         return HC_TY_ERR
     }
     let name = (*c).strings[ast_get(arena, target, EX_STR_VALUE)]
@@ -2143,6 +3315,94 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
     return HC_TY_UNIT
 }
 
+// Assignment to a struct field: `s.f = v`, `s.f += v`, ..., including nested
+// field chains `s.inner.f` rooted at a mutable local variable. The RHS of `=`
+// is evaluated after the base path is validated and cloned if it is a
+// non-fresh aggregate; compound assignments support Int fields and `+=` on
+// String fields.
+unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let target = ast_get(arena, node, EX_A)
+    let rhs = ast_get(arena, node, EX_B)
+    let base = ast_get(arena, target, EX_A)
+    let fname = (*c).strings[ast_get(arena, target, EX_OP)]
+    let li = hc_place_mutable_root(c, target, target, "cannot mutate assignment target: '", "' is immutable", "' is being iterated over by an active for loop")
+    if li == -2 {
+        hc_fail_node(c, target, "field assignment requires a local struct variable base in this slice")
+        return HC_TY_ERR
+    }
+    if li < 0 {
+        return HC_TY_ERR
+    }
+    let bty = hc_place_type(c, base)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !hc_ty_is_struct(c, bty) {
+        hc_fail_node(c, target, "field assignment '." + fname + "' requires a struct base, found " + hc_ty_name(c, bty))
+        return HC_TY_ERR
+    }
+    let fi = hc_type_field_index(c, bty, fname)
+    if fi < 0 {
+        let si = hc_ty_struct_index(c, bty)
+        hc_fail_node(c, target, "struct '" + (*c).struct_names[si] + "' has no field '" + fname + "'")
+        return HC_TY_ERR
+    }
+    let fty = hc_type_field_type(c, bty, fi)
+    if op == "=" {
+        let rty = hc_emit_expr_expected(c, rhs, fty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty != fty && rty != HC_TY_NEVER {
+            hc_fail_node(c, node, "assignment to field '" + fname + "' type mismatch: expected " + hc_ty_name(c, fty) + ", found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, fty) && !hc_expr_is_fresh_composite(c, rhs) {
+            hc_emit_clone_value(c, fty)
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        hc_load_place_ptr(c, base, 1)
+        hc_load_slot(c, rs, 0)
+        hc_store_field_reg(c, 1, fi, 0)
+        return HC_TY_UNIT
+    }
+    let base_op = hc_compound_base_op(op)
+    if base_op == "" {
+        hc_fail_node(c, node, "unsupported assignment operator '" + op + "' in this slice")
+        return HC_TY_ERR
+    }
+    if fty == HC_TY_STRING {
+        if op != "+=" {
+            hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for String fields in this slice (only '+=')")
+            return HC_TY_ERR
+        }
+    } else if fty != HC_TY_INT {
+        hc_fail_node(c, node, "compound assignment '" + op + "' requires an Int or String field; '" + fname + "' has type " + hc_ty_name(c, fty))
+        return HC_TY_ERR
+    }
+    let ps = (*c).nslots
+    (*c).nslots = ps + 1
+    hc_load_place_ptr(c, base, 1)
+    hc_store_slot(c, ps, 1)
+    hc_load_slot(c, ps, 1)
+    hc_load_field_into(c, 1, fi, 0)
+    a64_str_pre_sp(a, 0)
+    let rty = hc_emit_expr(c, rhs)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let _res = hc_emit_binop(c, base_op, fty, rty, node)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    hc_store_field_slot(c, ps, fi, 0)
+    return HC_TY_UNIT
+}
+
 // Assignment to an array element: `a[i] = v`, `a[i] += v`, ... The base must
 // be a mutable local array variable that is not being iterated by an active
 // for loop. The base pointer and index are evaluated once into temporary
@@ -2154,35 +3414,57 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     let rhs = ast_get(arena, node, EX_B)
     let base = ast_get(arena, target, EX_A)
     let idx = ast_get(arena, target, EX_B)
-    if ast_get(arena, base, EX_KIND) != EK_IDENT {
-        hc_fail_node(c, target, "only indexing into a local array variable is supported as an assignment target in this slice")
+    var base_ty = HC_TY_ERR
+    let bkind = ast_get(arena, base, EX_KIND)
+    if bkind == EK_IDENT {
+        let name = (*c).strings[ast_get(arena, base, EX_STR_VALUE)]
+        let li = hc_find_local(c, name)
+        if li < 0 {
+            hc_fail_node(c, base, "assignment to unknown variable '" + name + "'")
+            return HC_TY_ERR
+        }
+        let lv = (*c).locals[li]
+        if !hc_ty_is_array(c, lv.ty) {
+            hc_fail_node(c, target, "indexed assignment requires an array variable; '" + name + "' has type " + hc_ty_name(c, lv.ty))
+            return HC_TY_ERR
+        }
+        if !lv.mutable {
+            hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is immutable")
+            return HC_TY_ERR
+        }
+        if hc_slot_in_iters(c, lv.slot) {
+            hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is being iterated over by an active for loop")
+            return HC_TY_ERR
+        }
+        base_ty = lv.ty
+        hc_load_slot(c, lv.slot, 0)
+    } else if bkind == EK_FIELD {
+        let li2 = hc_place_mutable_root(c, base, target, "cannot mutate assignment target: '", "' is immutable", "' is being iterated over by an active for loop")
+        if li2 == -2 {
+            hc_fail_node(c, target, "indexed assignment requires a local array variable or struct field base in this slice")
+            return HC_TY_ERR
+        }
+        if li2 < 0 {
+            return HC_TY_ERR
+        }
+        base_ty = hc_place_type(c, base)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_array(c, base_ty) {
+            hc_fail_node(c, target, "indexed assignment requires an array base, found " + hc_ty_name(c, base_ty))
+            return HC_TY_ERR
+        }
+        hc_load_place_ptr(c, base, 0)
+    } else {
+        hc_fail_node(c, target, "indexed assignment requires a local array variable or struct field base in this slice")
         return HC_TY_ERR
     }
-    let name = (*c).strings[ast_get(arena, base, EX_STR_VALUE)]
-    let li = hc_find_local(c, name)
-    if li < 0 {
-        hc_fail_node(c, base, "assignment to unknown variable '" + name + "'")
-        return HC_TY_ERR
-    }
-    let lv = (*c).locals[li]
-    if !hc_ty_is_array(c, lv.ty) {
-        hc_fail_node(c, target, "indexed assignment requires an array variable; '" + name + "' has type " + hc_ty_name(c, lv.ty))
-        return HC_TY_ERR
-    }
-    if !lv.mutable {
-        hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is immutable")
-        return HC_TY_ERR
-    }
-    if hc_slot_in_iters(c, lv.slot) {
-        hc_fail_node(c, target, "cannot mutate assignment target: '" + name + "' is being iterated over by an active for loop")
-        return HC_TY_ERR
-    }
-    let elem_ty = hc_ty_elem(c, lv.ty)
+    let elem_ty = hc_ty_elem(c, base_ty)
     let sa = (*c).nslots
     (*c).nslots = sa + 1
     let sb = (*c).nslots
     (*c).nslots = sb + 1
-    hc_load_slot(c, lv.slot, 0)
     hc_store_slot(c, sa, 0)
     let ity = hc_emit_expr(c, idx)
     if (*c).failed {
@@ -2434,6 +3716,14 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     if name == "Option::Some" || name == "Option::None" || name == "Result::Ok" || name == "Result::Err" {
         return hc_emit_constructor(c, name, args, node, HC_TY_ERR)
     }
+    if name.contains("::") {
+        let gv = hc_find_enum_variant_gv(c, name)
+        if gv >= 0 {
+            return hc_emit_enum_ctor(c, gv, args, node)
+        }
+        hc_fail_node(c, node, "unknown enum variant or associated function '" + name + "' in this slice (impl methods/associated functions are not supported)")
+        return HC_TY_ERR
+    }
     if name == "exit" {
         let argc = ast_list_len(arena, args)
         if argc != 1 {
@@ -2580,38 +3870,60 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
             hc_fail_node(c, node, "push() expects exactly 1 argument, found " + str(argc))
             return HC_TY_ERR
         }
-        if ast_get(arena, recv, EX_KIND) != EK_IDENT {
-            hc_fail_node(c, recv, "push() is only supported on a local array variable in this slice")
-            return HC_TY_ERR
-        }
-        let name = (*c).strings[ast_get(arena, recv, EX_STR_VALUE)]
-        let li = hc_find_local(c, name)
-        if li < 0 {
-            hc_fail_node(c, recv, "unknown variable '" + name + "'")
-            return HC_TY_ERR
-        }
-        let lv = (*c).locals[li]
-        if !hc_ty_is_array(c, lv.ty) {
-            hc_fail_node(c, recv, "push() is only supported on arrays in this slice, found " + hc_ty_name(c, lv.ty))
-            return HC_TY_ERR
-        }
-        if !lv.mutable {
-            hc_fail_node(c, node, "cannot mutate receiver of mutating method 'push': '" + name + "' is immutable")
-            return HC_TY_ERR
-        }
-        if hc_slot_in_iters(c, lv.slot) {
-            hc_fail_node(c, node, "cannot mutate receiver of mutating method 'push': '" + name + "' is being iterated over by an active for loop")
+        var arr_ty = HC_TY_ERR
+        let rkind = ast_get(arena, recv, EX_KIND)
+        if rkind == EK_IDENT {
+            let name = (*c).strings[ast_get(arena, recv, EX_STR_VALUE)]
+            let li = hc_find_local(c, name)
+            if li < 0 {
+                hc_fail_node(c, recv, "unknown variable '" + name + "'")
+                return HC_TY_ERR
+            }
+            let lv = (*c).locals[li]
+            if !hc_ty_is_array(c, lv.ty) {
+                hc_fail_node(c, recv, "push() is only supported on arrays in this slice, found " + hc_ty_name(c, lv.ty))
+                return HC_TY_ERR
+            }
+            if !lv.mutable {
+                hc_fail_node(c, node, "cannot mutate receiver of mutating method 'push': '" + name + "' is immutable")
+                return HC_TY_ERR
+            }
+            if hc_slot_in_iters(c, lv.slot) {
+                hc_fail_node(c, node, "cannot mutate receiver of mutating method 'push': '" + name + "' is being iterated over by an active for loop")
+                return HC_TY_ERR
+            }
+            arr_ty = lv.ty
+            hc_load_slot(c, lv.slot, 0)
+        } else if rkind == EK_FIELD {
+            let li2 = hc_place_mutable_root(c, recv, node, "cannot mutate receiver of mutating method 'push': '", "' is immutable", "' is being iterated over by an active for loop")
+            if li2 == -2 {
+                hc_fail_node(c, recv, "push() is only supported on a local array variable or struct field in this slice")
+                return HC_TY_ERR
+            }
+            if li2 < 0 {
+                return HC_TY_ERR
+            }
+            arr_ty = hc_place_type(c, recv)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if !hc_ty_is_array(c, arr_ty) {
+                hc_fail_node(c, recv, "push() is only supported on arrays in this slice, found " + hc_ty_name(c, arr_ty))
+                return HC_TY_ERR
+            }
+            hc_load_place_ptr(c, recv, 0)
+        } else {
+            hc_fail_node(c, recv, "push() is only supported on a local array variable or struct field in this slice")
             return HC_TY_ERR
         }
         // Evaluate the receiver (load its array pointer) first, then the value.
-        hc_load_slot(c, lv.slot, 0)
         a64_str_pre_sp(a, 0)
         let anode = ast_get(arena, margs, L_VALUE)
         let aty = hc_emit_expr(c, anode)
         if (*c).failed {
             return HC_TY_ERR
         }
-        let ety = hc_ty_elem(c, lv.ty)
+        let ety = hc_ty_elem(c, arr_ty)
         if aty != ety && aty != HC_TY_NEVER {
             hc_fail_node(c, anode, "push() argument type mismatch: expected " + hc_ty_name(c, ety) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
@@ -3440,8 +4752,11 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         hc_fail(c, 1, 1, "imports are not supported in this slice (hc compiles a single file)")
         return false
     }
-    if ast_get(arena, root, PROG_STRUCTS) != 0 || ast_get(arena, root, PROG_ENUMS) != 0 || ast_get(arena, root, PROG_TRAITS) != 0 || ast_get(arena, root, PROG_IMPLS) != 0 || ast_get(arena, root, PROG_CONSTS) != 0 || ast_get(arena, root, PROG_ALIASES) != 0 {
-        hc_fail(c, 1, 1, "struct/enum/trait/impl/const/type declarations are not supported in this slice")
+    if ast_get(arena, root, PROG_TRAITS) != 0 || ast_get(arena, root, PROG_IMPLS) != 0 || ast_get(arena, root, PROG_CONSTS) != 0 || ast_get(arena, root, PROG_ALIASES) != 0 {
+        hc_fail(c, 1, 1, "traits, impl blocks/methods, consts and type aliases are not supported in this slice")
+        return false
+    }
+    if !hc_register_types(c) {
         return false
     }
     hc_collect_funcs(c)
@@ -3594,6 +4909,23 @@ fn main() -> Int {
         ty_kind: [HC_TY_UNIT, HC_TY_INT, HC_TY_BOOL, HC_TY_STRING, HC_TY_NEVER, HC_TY_ERR, HC_TY_ARRAY_INT, HC_TY_ARRAY_BOOL, HC_TY_ARRAY_STRING],
         ty_a: [0, 0, 0, 0, 0, 0, 0, 0, 0],
         ty_b: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        struct_names: [],
+        struct_decls: [],
+        struct_tids: [],
+        struct_fstart: [],
+        struct_fcount: [],
+        field_names: [],
+        field_types: [],
+        enum_names: [],
+        enum_decls: [],
+        enum_tids: [],
+        enum_vstart: [],
+        enum_vcount: [],
+        variant_names: [],
+        variant_fstart: [],
+        variant_fcount: [],
+        variant_field_types: [],
+        cycle_state: [],
         fn_names: [],
         fn_nparams: [],
         fn_ret: [],

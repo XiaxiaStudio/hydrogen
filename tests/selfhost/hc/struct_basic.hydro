@@ -1,0 +1,45 @@
+// Struct declarations, literals (fields in arbitrary order), nested structs,
+// field reads, field writes/compound assignments, arrays inside structs and
+// empty structs.
+struct Point { x: Int, y: Int }
+struct Line { a: Point, b: Point }
+struct Empty {}
+struct Holder { items: Array<Int>, origin: Point, label: String }
+
+fn make_point(x: Int, y: Int) -> Point {
+    Point { y: y, x: x }
+}
+
+fn origin(p: Point) -> Point {
+    Point { x: p.x, y: 0 }
+}
+
+fn main() {
+    let p = Point { y: 2, x: 1 }
+    println("{} {}", p.x, p.y)
+    var q = Point { x: 3, y: 4 }
+    q.x += 10
+    q.y *= 2
+    q.x = 7
+    println("{} {}", q.x, q.y)
+    let line = Line { b: Point { x: 5, y: 6 }, a: Point { x: 1, y: 2 } }
+    println("{} {} {} {}", line.a.x, line.a.y, line.b.x, line.b.y)
+    var line2 = Line { a: Point { x: 1, y: 2 }, b: Point { x: 3, y: 4 } }
+    line2.a.x = 9
+    line2.b.y += 5
+    println("{} {} {}", line2.a.x, line2.b.y, line2.b.x)
+    var h = Holder { origin: Point { x: 7, y: 8 }, label: "first", items: [1, 2, 3] }
+    println("{} {} {} {}", h.origin.x, h.origin.y, h.label, h.items.len())
+    h.items[0] = 10
+    h.items[2] += 5
+    h.items.push(4)
+    h.label += "-updated"
+    h.origin.x -= 2
+    println("{} {} {} {} {}", h.items[0], h.items[2], h.items.len(), h.label, h.origin.x)
+    let e = Empty {}
+    println("{}", match e { Empty {} => 42 })
+    let mp = make_point(11, 12)
+    let op = origin(mp)
+    println("{} {} {} {}", mp.x, mp.y, op.x, op.y)
+    println("{} {}", h.origin.x + line2.a.x, h.items[0] + h.items[1])
+}

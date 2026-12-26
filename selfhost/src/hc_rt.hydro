@@ -40,6 +40,13 @@
 // heap box with hc_rt_alloc; [0] is the tag (Option: None=0/Some=1; Result:
 // Ok=0/Err=1) and [8] is the payload word. Cloning/construction is emitted
 // inline by hc.hydro (no dedicated runtime helper needed).
+//
+// User struct layout (single-word value): pointer to a heap block of 8-byte
+// field slots in declaration order. User enum layout (single-word value):
+// pointer to a 16-byte box { tag, payload word }; variants with one payload
+// field keep it directly in the payload word, variants with multiple fields
+// point to an 8-byte-per-field payload block. Both are allocated/cloned inline
+// with hc_rt_alloc (no dedicated runtime helpers).
 
 import "a64.hydro"
 

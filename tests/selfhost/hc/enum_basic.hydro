@@ -1,0 +1,48 @@
+// Enum declarations and construction: unit variants, tuple variants with zero,
+// one and multiple payload fields; payloads can be scalars, strings, arrays,
+// structs and Option. Values are heap-boxed copies and support matching.
+struct Point { x: Int, y: Int }
+enum Status { Idle, Ready(Int), Pair(Int, String), Point(Point), Arr(Array<Int>), Opt(Option<Int>), Empty() }
+
+fn describe(s: Status) -> String {
+    match s {
+        Status::Idle => "idle",
+        Status::Ready(n) => "ready:" + str(n),
+        Status::Pair(n, label) => label + str(n),
+        Status::Point(Point { x, y }) => "point:" + str(x) + "," + str(y),
+        Status::Arr(a) => "arr:" + str(a.len()),
+        Status::Opt(Option::Some(v)) => "some:" + str(v),
+        Status::Opt(Option::None) => "none",
+        Status::Empty() => "empty",
+    }
+}
+
+fn main() {
+    let a = Status::Idle
+    let b = Status::Ready(7)
+    let c = Status::Pair(3, "n=")
+    let d = Status::Point(Point { x: 4, y: 5 })
+    let e = Status::Arr( [1, 2, 3])
+    let f = Status::Opt(Option::Some(9))
+    let g: Status = Status::Opt(Option::None)
+    let h = Status::Empty()
+    println("{} {} {}", describe(a), describe(b), describe(c))
+    println("{} {} {}", describe(d), describe(e), describe(f))
+    println("{} {}", describe(g), describe(h))
+    let u = Status::Idle()
+    println("{}", describe(u))
+    var p = Point { x: 10, y: 20 }
+    let sp = Status::Point(p)
+    p.x = 99
+    match sp {
+        Status::Point(Point { x, y }) => println("{} {}", x, y),
+        _ => println("other"),
+    }
+    var arr = [5, 6]
+    let sa = Status::Arr(arr)
+    arr.push(7)
+    match sa {
+        Status::Arr(xs) => println("{} {}", xs.len(), xs[0]),
+        _ => println("other2"),
+    }
+}

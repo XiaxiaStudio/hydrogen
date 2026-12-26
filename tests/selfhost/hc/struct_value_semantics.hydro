@@ -1,0 +1,96 @@
+// Struct value semantics: initialization, assignment, argument passing and
+// returns deep-copy nested structs, arrays, Option/Result and enum payloads;
+// field reads and writes never alias another value.
+struct Point { x: Int, y: Int }
+struct Boxed { p: Point, items: Array<Int>, opt: Option<Point>, res: Result<Point, String> }
+enum Kind { A(Point), B(Array<Int>), None }
+
+fn id_point(p: Point) -> Point {
+    return p
+}
+
+fn bump(p: Point) -> Point {
+    var q = p
+    q.x += 100
+    return q
+}
+
+fn make_box(n: Int) -> Boxed {
+    var a: Array<Int> = []
+    for i in 0..n {
+        a.push(i)
+    }
+    Boxed { p: Point { x: 1, y: 2 }, items: a, opt: Option::Some(Point { x: 3, y: 4 }), res: Result::Err("empty") }
+}
+
+fn id_kind(k: Kind) -> Kind {
+    return k
+}
+
+fn main() {
+    var p = Point { x: 1, y: 2 }
+    var q = p
+    q.x = 10
+    println("{} {} {}", p.x, q.x, p.y)
+    let r = id_point(p)
+    var r2 = r
+    r2.y = 20
+    println("{} {} {}", p.y, r.y, r2.y)
+    let b = bump(p)
+    println("{} {}", p.x, b.x)
+    var arr = [1, 2]
+    var opt: Option<Point> = Option::Some(p)
+    var res: Result<Point, String> = Result::Ok(p)
+    var box = Boxed { p: p, items: arr, opt: opt, res: res }
+    p.x = 50
+    arr.push(3)
+    opt = Option::Some(Point { x: 6, y: 7 })
+    res = Result::Err("bad")
+    println("{} {} {} {}", box.p.x, box.items.len(), box.opt.unwrap().x, box.res.unwrap().x)
+    var copy = box
+    copy.p.x = 80
+    copy.items.push(4)
+    copy.opt = Option::Some(Point { x: 9, y: 9 })
+    copy.res = Result::Ok(Point { x: 11, y: 12 })
+    println("{} {} {} {}", box.p.x, box.items.len(), box.opt.unwrap().x, box.res.unwrap().x)
+    println("{} {} {} {}", copy.p.x, copy.items.len(), copy.opt.unwrap().x, copy.res.unwrap().x)
+    var read_p = box.p
+    read_p.y = 99
+    var read_items = box.items
+    read_items.push(7)
+    println("{} {} {} {}", box.p.y, read_p.y, box.items.len(), read_items.len())
+    let made = make_box(3)
+    println("{} {} {} {}", made.p.x, made.items.len(), made.opt.unwrap().y, made.res.is_err())
+    var other = Point { x: 44, y: 55 }
+    copy.p = other
+    other.x = 999
+    println("{} {} {}", copy.p.x, other.x, box.p.x)
+    var other_arr = [8, 9]
+    copy.items = other_arr
+    other_arr.push(10)
+    println("{} {} {}", copy.items.len(), other_arr.len(), box.items.len())
+    var k = Kind::A(p)
+    p.x = 123
+    var k_copy = k
+    k_copy = Kind::B( [1, 2, 3])
+    match k {
+        Kind::A(pp) => println("a {} {}", pp.x, pp.y),
+        Kind::B(aa) => println("b {}", aa.len()),
+        Kind::None => println("none"),
+    }
+    match k_copy {
+        Kind::A(_) => println("a2"),
+        Kind::B(aa) => println("b2 {}", aa.len()),
+        Kind::None => println("none2"),
+    }
+    let ik = id_kind(k)
+    match ik {
+        Kind::A(Point { x, y }) => println("id {} {}", x, y),
+        _ => println("other"),
+    }
+    let boxed_opt: Option<Boxed> = Option::Some(copy)
+    var boxed_copy = boxed_opt
+    var taken = boxed_copy.unwrap()
+    taken.p.x = 777
+    println("{} {}", boxed_opt.unwrap().p.x, taken.p.x)
+}

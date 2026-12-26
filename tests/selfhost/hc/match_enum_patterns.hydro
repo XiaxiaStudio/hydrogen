@@ -1,0 +1,86 @@
+// Enum patterns: unit/tuple variants, nested enums, or-patterns, guards,
+// bindings, if let/while let and matching Option/Result values wrapping enums.
+struct Point { x: Int, y: Int }
+enum Inner { A(Int), B }
+enum Outer { Wrap(Inner), Pair(Point, Inner), None }
+enum Color { Red, Green, Blue }
+
+fn eval_once(v: Int) -> Outer {
+    println("scrut {}", v)
+    return Outer::None
+}
+
+fn color(c: Color) -> String {
+    match c {
+        Color::Red | Color::Green => "warm",
+        Color::Blue => "cool",
+    }
+}
+
+fn inner_name(i: Inner) -> String {
+    match i {
+        Inner::A(n) if n > 10 => "big " + str(n),
+        Inner::A(n) => "a " + str(n),
+        Inner::B => "b",
+    }
+}
+
+fn outer_name(o: Outer) -> String {
+    match o {
+        Outer::Wrap(Inner::A(v)) => "wrap-a " + str(v),
+        Outer::Wrap(Inner::B) => "wrap-b",
+        Outer::Pair(Point { x: 0,.. }, Inner::A(v)) => "pair0-a " + str(v),
+        Outer::Pair(p, Inner::B) => "pair-b " + str(p.x),
+        Outer::Pair(p, i) => "pair " + str(p.y) + " " + inner_name(i),
+        Outer::None => "none",
+    }
+}
+
+fn main() {
+    println("{} {} {}", color(Color::Red), color(Color::Green), color(Color::Blue))
+    println("{} {} {}", inner_name(Inner::A(3)), inner_name(Inner::A(30)), inner_name(Inner::B))
+    let o1 = Outer::Wrap(Inner::A(5))
+    let o2 = Outer::Wrap(Inner::B)
+    let o3 = Outer::Pair(Point { x: 0, y: 2 }, Inner::A(7))
+    let o4 = Outer::Pair(Point { x: 3, y: 4 }, Inner::B)
+    let o5 = Outer::Pair(Point { x: 3, y: 4 }, Inner::A(2))
+    println("{} {} {}", outer_name(o1), outer_name(o2), outer_name(o3))
+    println("{} {} {}", outer_name(o4), outer_name(o5), outer_name(Outer::None))
+    let opt: Option<Outer> = Option::Some(Outer::Wrap(Inner::A(9)))
+    match opt {
+        Option::Some(Outer::Wrap(Inner::A(v))) => println("opt-a {}", v),
+        _ => println("opt-other"),
+    }
+    let res: Result<Inner, String> = Result::Ok(Inner::A(4))
+    match res {
+        Result::Ok(Inner::A(v)) => println("res-a {}", v),
+        Result::Ok(Inner::B) => println("res-b"),
+        Result::Err(e) => println("err {}", e),
+    }
+    if let Outer::Pair(Point { y,.. }, Inner::B) = o4 {
+        println("iflet {}", y)
+    } else {
+        println("iflet-other")
+    }
+    var cur: Option<Inner> = Option::Some(Inner::A(1))
+    var sum = 0
+    while let Option::Some(Inner::A(v)) = cur {
+        sum += v
+        if v == 3 {
+            cur = Option::None
+        } else {
+            cur = Option::Some(Inner::A(v + 1))
+        }
+    }
+    println("{}", sum)
+    let shadow = 5
+    let picked = match Outer::Wrap(Inner::A(2)) {
+        Outer::Wrap(Inner::A(shadow)) => shadow + 100,
+        _ => -1,
+    }
+    println("{} {}", picked, shadow)
+    match eval_once(7) {
+        Outer::None => println("scrut-none"),
+        _ => println("scrut-other"),
+    }
+}
