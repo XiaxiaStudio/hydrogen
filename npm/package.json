@@ -1,6 +1,6 @@
 {
   "name": "@xiaxia212/hydrogen",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Hydrogen (H) — a lightweight compiled programming language with a self-contained native backend (Linux ARM64 + Windows x64 compilers).",
   "license": "MIT",
   "bin": {

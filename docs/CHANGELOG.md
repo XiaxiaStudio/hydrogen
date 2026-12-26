@@ -2,7 +2,20 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
-## 2.0 M2 重大里程碑：值堆 GC 与完整自编译（2026-12-27，纳入 1.4.3）
+## 1.4.3 M2 自举里程碑：Float、运行时 I/O、值堆 GC 与 stage1==stage2==stage3（2026-12-27）
+
+### Added / Changed
+
+- **Float 与数值转换**：`hc` 支持 Float 类型/字面量/算术/比较/聚合结构相等、参考精确 `%.15g` 格式化与 `parse_float`/`parse_int`、`to_int`/`to_float`/`str`/`int`/`float`/`abs`/`min`/`max`/`sqrt`/`floor`/`ceil`/`round`/`pow`（整数与 0.5 指数）、`panic(String)`；`a64.hydro` 浮点编码。
+- **运行时 I/O 与内建**：`args()`/`env()`/`read_file()`/`write_file()`（`Result<Unit,String>`，Unit payload）/`exec()`（PATH/绝对路径/argv/stderr+env 继承/捕获 stdout/退出码/信号错误文本）/`filled_array()` 泛型深拷贝；嵌入 syscall-only H 运行时辅助源（`hc_runtime_src.hydro`，12 行/34.3KB）。
+- **值堆 GC 与完整自编译**：`hc_rt.hydro` 增至 1787 行——256 MiB 固定托管堆 + 16 MiB 位图/元数据 + 64 MiB 标记栈，保守标记-清扫（16B 块头、栈+寄存器根、内部指针、不移动）、大小类空闲链表/合并/切分、阈值 `max(8MiB, 2*live)`，真实活集超限才 panic OOM，`raw_alloc` 独立不扫描；`hc.hydro` 9597 行发射/集成；**stage0→stage1→stage2→stage3 自编译逐字节一致**（1,852,743 字节、mode 755、sha256 `9f98899f0762f489c47f6093e01a84c7bf5dfeaedcd28d836e5147adccfa8336`，stage2/3 各约 27.4s）；stage1 编译 hello/GC 夹具/`parse_dump.hydro` 并正确运行。
+- **测试**：`run_hc_checks.py` **514/514**（95 根夹具 + 9 helper + 2 examples；新增 3 GC 夹具、5 I/O 夹具、7 Float 夹具）；`fmt --check selfhost/src tests/selfhost/hc` 125 文件；M1 全语料 **975/975**（lexer 21/21、parser 4/4、AST 4/4、check 330+975）；`tests/run_tests.py` 618/618；`tests/tools_cli/run_tooling_tests.py` 46/46。
+- **限制**：保守 GC/固定 256MiB 无压缩/单线程/raw_alloc 不作为根；`hc` 仍为自举子集编译器，未覆盖 >8 参数/impl 方法/`self`/泛型/trait/闭包/Map/Set/FFI/threads/type alias/`assert`/`read_line`/`format()`/`sin..`/任意分数 `pow`/顶层 Float 常量/聚合排序整体打印等；指针布局/无 repr 等既有差异；M2 全量门禁/1.5.0、剩余语言面、x86_64/Windows、M3 语言增量待做；**预编译二进制仍为 C++ 参考编译器**（`hc` 自编译链仅 aarch64-linux 静态 ELF）。
+- 发布：待 `v1.4.3` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
+### 细节记录
+
+#### 值堆 GC 与完整自编译
 
 ### Added — hc 自举链 stage1 == stage2 == stage3
 
@@ -14,9 +27,8 @@
 - 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`run_hc_checks.py` **514 passed / 0 failed**（was 474）；`fmt --check selfhost/src tests/selfhost/hc` 125 文件；M1 全语料 **975/975**（lexer 21/21、parser 4/4、AST 4/4、check 330+975）；`tests/run_tests.py` 618/618；GC-only live-set OOM 探针干净退出 101。
 - **自编译链（独立复现）**：`/tmp/hc_h` → `hc_v1`（2.80s）→ `hc_v2`（27.50s）→ `hc_v3`（27.39s）；三者 **1,852,743 字节、mode 755、sha256 `9f98899f0762f489c47f6093e01a84c7bf5dfeaedcd28d836e5147adccfa8336`，逐字节一致**；`hc_v3` 编译 examples/hello.hydro 和 GC 夹具输出与参考/金标一致；`hc_v1` 编译 parse_dump.hydro 后其产物解析 hello.hydro 输出 OK。阶段2/3 最大 RSS≈297MiB；插桩见 138 次 GC、最大 live≈50.4MB。
 - 限制/注意：保守扫描可能误保留；256MiB 固定堆无压缩/扩容，碎片可能提前耗尽；单线程/8字节栈槽/hc ABI 假设；`raw_alloc` 区域不作为根且其中仅存 H 值不保活；`read_line`/`assert`/`format()`/`sin/cos/tan/log/exp`/任意分数 `pow`/顶层 Float 常量/PI/Float 字面量模式/十六进制 parse_float >13 位/聚合排序整体打印/impl/泛型/trait/闭包/Map/Set/type alias/>8 参数/完整 sema 诊断等未实现；指针布局/无 repr、import 循环拒绝等既有差异；`hc` 仍是自举子集编译器，M2 全量门禁/1.5.0 待做。
-- 发布：纳入 1.4.3（待 tag 发布）。
 
-## 2.0 M2 扩展：Float、数值转换与聚合相等（2026-12-27，尚未单独发版）
+#### Float、数值转换与聚合相等
 
 ### Added — Float 与参考一致格式化/解析
 
@@ -27,7 +39,7 @@
 - 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：新增 7 夹具（float_basic/float_aggregates/float_parse + float_toint_nonfinite/range、float_int_invalid、float_string_invalid panic）；`run_hc_checks.py` **474/474**；`fmt --check selfhost/src tests/selfhost/hc` 117 文件；M1 全语料 **967/967**（lexer 21/21、parser 4/4、AST 4/4、check 330+967）；`run_tests.py` 618/618；324 随机位型 + 120 随机字面量格式化、80 随机 17 位解析、长十进制、hex/特殊值/转换/NaN/数学/聚合相等探针与参考一致。
 - 自编译探针：`token.hydro`、`lexer.hydro`、`parser.hydro`、`ast.hydro` 均可由 hc 编译；lexer/parser 运行输出与参考一致；`hc.hydro` 自输入仅剩 `env`/`read_file`/`args`/`write_file`/`exec` + `filled_array` 阻塞（桩替换后可编译）；`sema.hydro` 首缺 >8 参数。
 - 限制：bump 堆无 GC；`pow` 仅整数/0.5 指数；无 sin/cos/tan/log/exp、顶层 Float 常量/PI、`format`/`assert`、运行时 I/O 内建、`filled_array`；Float 字面量模式被解析器拒绝；聚合排序/整体打印；hex parse_float >13 位有效数字截断；指针布局/无 repr 等既有差异。
-- 未单独发布 npm/GitHub 版本：随下一里程碑版本发布。
+
 
 ## 1.4.2 M2 后端扩展：const/import/通用数组/内建方法/unsafe 裸指针（2026-12-27）
 
