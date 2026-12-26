@@ -1,0 +1,19 @@
+read 1 30 4 2
+bp true 8
+nodes 1 2
+nodes2 10
+null true true
+matchnull true
+cell 12 12
+fieldaddr 2
+opt 77
+arrptrs 100 200 true
+loopptrs 300
+pair 105 200
+enumptr 300
+bag 401 300 2 true
+ptrfns 106 300 true true
+coerce true true 2
+cast true true
+cast2 8
+cmp true false false

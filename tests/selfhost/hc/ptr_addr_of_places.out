@@ -1,0 +1,20 @@
+read 3 4
+write 17 9
+copy 17 17 99
+bump 20 21
+flag 0 false
+str hello 5
+arr 1 2 30
+arrslot 4 10 2 4
+pp 5 20 true 20
+row 5 60 8 8
+enum 1 2 5
+opt true 9
+res true e
+value 5
+pts 7 8 33 4
+flagbox true 1
+whole 50 60 30 40
+nested 2 5 true
+matrix 2 33
+arrassign 2 7 8

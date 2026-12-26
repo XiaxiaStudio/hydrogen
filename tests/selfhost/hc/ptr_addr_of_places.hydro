@@ -1,0 +1,160 @@
+// addr_of/addr_of_mut on locals, structs, fields, array elements and nested
+// dereference places; deref read/write/compound; pointer-to-pointer; pointers
+// to arrays/strings/Option/Result/enums; unsafe blocks as expressions; unsafe
+// fn chains and value semantics when returning a dereferenced struct.
+struct Pt { x: Int, y: Int }
+struct Row { cells: Array<Int>, p: *mut Int }
+struct FlagBox { flag: Bool, n: Int }
+enum Boxed { Empty, One(Int), Pair(Pt, *const Int) }
+
+unsafe fn read1(p: *const Int) -> Int {
+    return *p
+}
+
+unsafe fn read2(p: *const Int) -> Int {
+    return read1(p) + 1
+}
+
+unsafe fn read_pt(p: *const Pt) -> Pt {
+    return *p
+}
+
+unsafe fn bump_int(p: *mut Int, d: Int) {
+    *p += d
+}
+
+fn main() {
+    var a = Pt { x: 3, y: 4 }
+    let pa: *const Pt = addr_of(a)
+    let pma: *mut Pt = addr_of_mut(a)
+    unsafe {
+        println("read {} {}", (*pa).x, (*pa).y)
+        (*pma).x = 10
+        (*pma).y += 5
+        let fp: *mut Int = addr_of_mut( (*pma).x)
+        *fp += 7
+        println("write {} {}", a.x, a.y)
+    }
+    let copy = unsafe { read_pt(pa) }
+    var copy2 = copy
+    copy2.x = 99
+    println("copy {} {} {}", a.x, copy.x, copy2.x)
+    unsafe { bump_int(addr_of_mut(a.x), 3) }
+    println("bump {} {}", a.x, unsafe { read2(addr_of(a.x)) })
+
+    var flag = true
+    let pf: *mut Bool = addr_of_mut(flag)
+    unsafe {
+        *pf = false
+        println("flag {} {}", (*pf).to_int(), flag)
+    }
+
+    var s = "hello"
+    let ps: *const String = addr_of(s)
+    unsafe { println("str {} {}", *ps, (*ps).len()) }
+
+    var arr = [1, 2, 3]
+    let pa0: *mut Int = addr_of_mut(arr[0])
+    unsafe {
+        *(pa0.add(2)) = 30
+        println("arr {} {} {}", arr[0], arr[1], arr[2])
+        let aslot: *mut Array<Int> = addr_of_mut(arr)
+        (*aslot).push(4)
+        (*aslot)[0] = 10
+        println("arrslot {} {} {} {}", arr.len(), arr[0], arr[1], arr[3])
+    }
+
+    var x = 5
+    var px: *mut Int = addr_of_mut(x)
+    let ppx: *mut *mut Int = addr_of_mut(px)
+    unsafe {
+        *ppx = addr_of_mut(arr[1])
+        let q = *ppx
+        *q = 20
+        println("pp {} {} {} {}", x, arr[1], px == addr_of_mut(arr[1]), *px)
+    }
+
+    var row = Row { cells: [5, 6], p: addr_of_mut(a.y) }
+    let rp: *mut Row = addr_of_mut(row)
+    unsafe {
+        let cp: *mut Int = addr_of_mut(row.cells[1])
+        *cp = 60
+        let fieldp: *mut *mut Int = addr_of_mut( (*rp).p)
+        *fieldp = addr_of_mut(a.y)
+        let target = (*rp).p
+        *target = 8
+        println("row {} {} {} {}", row.cells[0], row.cells[1], a.y, *(*rp).p)
+    }
+
+    let bx = Boxed::Pair(Pt { x: 1, y: 2 }, addr_of(x))
+    let bp: *const Boxed = addr_of(bx)
+    unsafe {
+        match *bp {
+            Boxed::Pair(p, ip) => println("enum {} {} {}", p.x, p.y, *ip),
+            Boxed::Empty => println("empty"),
+            Boxed::One(n) => println("one {}", n),
+        }
+    }
+
+    let ov: Option<Int> = Option::Some(9)
+    let op: *const Option<Int> = addr_of(ov)
+    let rv: Result<Int, String> = Result::Err("e")
+    let rptr: *const Result<Int, String> = addr_of(rv)
+    unsafe {
+        println("opt {} {}", (*op).is_some(), (*op).unwrap())
+        println("res {} {}", (*rptr).is_err(), (*rptr).unwrap_err())
+    }
+
+    let v = unsafe {*addr_of(x) }
+    println("value {}", v)
+
+    var pts = [Pt { x: 1, y: 2 }, Pt { x: 3, y: 4 }]
+    unsafe {
+        let ep: *mut Pt = addr_of_mut(pts[1])
+        (*ep).x = 33
+        let fx: *mut Int = addr_of_mut(pts[0].y)
+        *fx = 22
+        let p0: *mut Pt = addr_of_mut(pts[0])
+        *p0 = Pt { x: 7, y: 8 }
+        println("pts {} {} {} {}", pts[0].x, pts[0].y, pts[1].x, pts[1].y)
+    }
+
+    var fb = FlagBox { flag: false, n: 1 }
+    unsafe {
+        let bf: *mut Bool = addr_of_mut(fb.flag)
+        *bf = true
+        println("flagbox {} {}", fb.flag, fb.flag.to_int())
+    }
+
+    var whole = Pt { x: 1, y: 2 }
+    unsafe {
+        let wp: *mut Pt = addr_of_mut(whole)
+        *wp = Pt { x: 30, y: 40 }
+        let rcopy = wp.read()
+        wp.write(Pt { x: 50, y: 60 })
+        println("whole {} {} {} {}", whole.x, whole.y, rcopy.x, rcopy.y)
+    }
+
+    var nested = 1
+    var pz: *mut Int = addr_of_mut(nested)
+    let ppz: *mut *mut Int = addr_of_mut(pz)
+    unsafe {
+        **ppz = 2
+        *ppz = addr_of_mut(x)
+        println("nested {} {} {}", nested, *pz, (*ppz) == addr_of_mut(x))
+    }
+
+    var matrix = [ [1, 2], [3, 4]]
+    unsafe {
+        let mp: *mut Int = addr_of_mut(matrix[1][0])
+        *mp = 33
+        println("matrix {} {}", matrix[0][1], matrix[1][0])
+    }
+
+    var nums = [1, 2]
+    unsafe {
+        let nap: *mut Array<Int> = addr_of_mut(nums)
+        *nap = [7, 8]
+        println("arrassign {} {} {}", nums.len(), nums[0], nums[1])
+    }
+}

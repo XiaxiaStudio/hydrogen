@@ -2,7 +2,30 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
-## 2.0 M2 扩展：通用数组与内建方法（2026-12-27，尚未单独发版）
+## 1.4.2 M2 后端扩展：const/import/通用数组/内建方法/unsafe 裸指针（2026-12-27）
+
+### Added — H 编译器 `hc` 自编译关键路径
+
+- 自 1.4.1 以来累计扩展：top-level `const` 与多文件 `import`；通用/嵌套 `Array<T>`（聚合元素、深拷贝、pop/slice/contains/join）；String 内建方法（slice/contains/starts_with/ends_with/split/replace/repeat/to_lower/索引）；`unsafe`/裸指针（`*mut T`/`*const T`、casts、`addr_of`/`addr_of_mut`、deref 读写、指针字段/数组/Option/Result、`add`/`byte_add`、`read`/`write`、`raw_alloc`/`raw_free`）。
+- `selfhost/src/hc.hydro` 8072 行、`hc_rt.hydro` 927 行、`a64.hydro` 500 行；85 根夹具 + 9 helper + 2 examples；`run_hc_checks.py` **439/439**（从 339 增长）；`ast.hydro` 已可由 hc 编译并用 64 MiB `raw_alloc` arena 运行（输出与参考一致）；`systems_raw_ptr_basic`/`systems_raw_alloc` 参考夹具原样通过。
+- 验证：`fmt --check selfhost/src tests/selfhost/hc` 109 文件通过；M1 全语料 **959/959**（lexer 21/21、parser 4/4、AST 4/4、check 330+959）；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46；Actions 自举 CI 通过。
+- 版本标识 `1.4.1` → `1.4.2`：`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步；预编译二进制仍为 C++ 参考编译器（行为不变），本版本标记 M2 后端扩展里程碑。
+- 限制：64 MiB 值堆无 GC/不释放；指针布局为 hc 8 字节槽（非参考 repr(C)/packed 布局，无 size_of/align_of/offset_of/repr）；无 Float、运行时 I/O 内建、聚合整体打印/相等、impl 方法/泛型/trait/闭包/Map/Set/原子/线程/FFI；类型检查仍为 hc 自带子集检查器。
+- 发布：待 `v1.4.2` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
+## 2.0 M2 扩展：unsafe 与裸指针（2026-12-27，纳入 1.4.2）
+
+### Added — `*mut T` / `*const T`、unsafe 与 raw 内存
+
+- `selfhost/src/hc.hydro`（7061 → 8072 行）：指针类型（Int/Bool/String/数组/struct/enum/Option/Result/嵌套指针）；8 字节浅拷贝指针值，可存局部/参数/返回/字段/数组/Option/Result/枚举 payload/match 绑定；`==`/`!=`、null、`.is_null()`；`unsafe fn`/`unsafe {}` 语句与表达式（嵌套/链），解引用/写/指针算术/`raw_alloc`/`raw_free`/调用 unsafe fn 的上下文检查（`addr_of*` 与参考一致不需 unsafe；`addr_of_mut((*p).field)` 经解引用需 unsafe）；`addr_of`/`addr_of_mut` 局部标量/struct/数组/Option/Result/指针/字段/嵌套字段/数组元素/解引用 place（越界 panic、不可变/`*const` 错误）；`*p` 读、`*p = v`/复合/`(*p).field = v`/整体写入；指针方法 `is_null`/`add`/`sub`/`offset`/`byte_add`/`byte_sub`/`read`/`write`（含 volatile 别名）；`*mut Bool` 原始字节视图与 `Bool.to_int()`；casts 指针<->指针/指针<->Int/`raw_alloc` `*mut Bool`；`raw_alloc`/`raw_free` 内建（16 字节对齐零初始化，失败/<=0 null；`*mut Bool` 参数；页取整 munmap）。
+- `selfhost/src/hc_rt.hydro`（848 → 927 行）：`hc_rt_raw_alloc`（直接 mmap）、`hc_rt_raw_free`（munmap 页取整）、`hc_rt_arr_addr`（边界检查数组元素地址）。
+- 新增 5 夹具（raw_ptr_basic/raw_alloc_ptr/ptr_fields_arrays/ptr_addr_of_places/ptr_addr_oob_panic）；共 85 根夹具 + 9 helper + 2 examples。
+- 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`run_hc_checks.py` **439 passed / 0 failed**（was 414）；`fmt --check` 109 文件；M1 全语料 **959/959**；`tests/run_tests.py` 618/618；参考 `systems_raw_ptr_basic`/`systems_raw_alloc` 原样通过；临时 `ast.hydro` 64 MiB raw_alloc arena 运行输出 `7 42 0` 与参考一致。
+- 限制/差异：指针 `add` 步长 Bool=1 字节、其余 8 字节（hc 布局，非参考 repr(C)/packed）；`*p = aggregate` 克隆新块不重定向旧指针；聚合解引用读不立即克隆（赋值/传参/返回/构造边界克隆）；无 Float/非指针 casts/指针索引排序打印/指针模式/const 指针/临时取址/Unit/Never 指针；无顶层 `read`/`write` 内建（仅指针方法）；无 Atom/同步/FFI/线程/impl/泛型/trait/闭包/Map/Set/Float/type alias。
+- 自编译探针：`ast.hydro` 已可编译运行；`token.hydro` 仅剩 Float；`lexer.hydro` 需 Float/`int(c)`/`String.parse_float()`；`parser/sema/hc` 首缺 Float，之后 hc 驱动需 `env`/`read_file`/`args()`/`write_file`/`exec` 与 GC/值堆管理。
+- 纳入 1.4.2 发布。
+
+## 2.0 M2 扩展：通用数组与内建方法（2026-12-27，纳入 1.4.2）
 
 ### Added — 聚合/嵌套 Array 与 Array/String 方法
 
@@ -12,9 +35,9 @@
 - 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`run_hc_checks.py` → **414 passed / 0 failed**（was 374）；`fmt --check selfhost/src tests/selfhost/hc` 104 文件通过；`tests/run_tests.py` 618/618；新增夹具后 M1 全语料 **954/954**（lexer 21/21、parser 4/4、AST 4/4、check 330+954）。
 - 自编译探针：`token.hydro` 仅剩 Float 缺口（临时替换后 `token` 可编译运行）；`lexer.hydro` 缺 Float/`int(c)`/`String.parse_float()`；`ast.hydro` 缺 unsafe/裸指针/raw_alloc。
 - 限制：bump 堆无 GC；无聚合整体 `==`/排序/打印；无 Array 其余方法（is_empty/insert/remove/clear/reverse/sort/first/last/map/filter/reduce/any/all/find）与 String trim/to_upper/parse_int/parse_float/chars；无 String for-in；无 Float/unsafe/raw/FFI/impl/泛型/trait/闭包/Map/Set；未穷尽 match 运行期陷阱。
-- 未单独发布 npm/GitHub 版本：随下一里程碑版本发布。
+- 纳入 1.4.2 发布。
 
-## 2.0 M2 扩展：const 与 import 多文件（2026-12-27，尚未单独发版）
+## 2.0 M2 扩展：const 与 import 多文件（2026-12-27，纳入 1.4.2）
 
 ### Added — top-level `const` 与多文件 `import`
 

@@ -1,0 +1,46 @@
+// raw_alloc / raw_free: 16-byte aligned, zero-initialized raw byte blocks;
+// size <= 0 returns null, raw_free(ptr, size) is accepted (no-op in hc, so
+// freed memory is not reclaimed). Also exercises pointer casts, word/byte
+// overlays, typed `.add` on *mut Int and raw-byte `.add` on *mut Bool.
+fn main() {
+    unsafe {
+        let p = raw_alloc(100)
+        let q = raw_alloc(4096)
+        println("nonnull {} {}",!p.is_null(),!q.is_null())
+        println("distinct {}", (p as Int) != (q as Int))
+        println("align {} {}", (p as Int) % 16, (q as Int) % 16)
+
+        let pw: *mut Int = p as *mut Int
+        let qw: *mut Int = q as *mut Int
+        println("zero {} {} {} {}", *pw, *(pw.byte_add(8)), *qw, *(qw.byte_add(4088)))
+
+        *pw = 12345
+        *pw.byte_add(8) = -7
+        *(qw.byte_add(4088)) = 99
+        println("words {} {} {}", *pw, *(pw.byte_add(8)), *(qw.byte_add(4088)))
+
+        let pb: *mut Bool = p
+        println("bytes {} {} {}", (*pb).to_int(), (*pb.byte_add(1)).to_int(), (*pb.byte_add(8)).to_int())
+        *(pb.byte_add(2)) = true
+        println("byte2 {}", (*pb.byte_add(2)).to_int())
+
+        let p2: *mut Int = pw.add(1)
+        println("wordadd {} {}", (p2 as Int) - (pw as Int), *p2)
+        let b2: *mut Bool = p.add(1)
+        println("booladd {} {}", (b2 as Int) - (p as Int), (*b2).to_int())
+
+        raw_free(p, 100)
+        raw_free(q, 4096)
+        raw_free(0 as *mut Bool, 0)
+        println("freed")
+
+        let z = raw_alloc(0)
+        let neg = raw_alloc(-5)
+        println("null {} {}", z.is_null(), neg.is_null())
+
+        let odd = raw_alloc(13)
+        let ow: *mut Int = odd as *mut Int
+        println("odd {} {}", (odd as Int) % 16, *ow)
+        raw_free(odd, 13)
+    }
+}

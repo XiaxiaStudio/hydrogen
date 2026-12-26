@@ -23,6 +23,9 @@
 //   hc_rt_str_index  : x0 = str, x1 = index -> 1-byte String (OOB panic)
 //   hc_rt_str_to_lower: x0 = str -> fresh ASCII-lowercased String
 //   hc_rt_str_repeat : x0 = str, x1 = n -> fresh String (negative n panics)
+//   hc_rt_arr_addr   : x0 = array, x1 = index -> element slot address (bounds-checked)
+//   hc_rt_raw_alloc  : x0 = size -> mmap'd, page/16-byte-aligned zeroed block or null
+//   hc_rt_raw_free   : x0 = ptr, x1 = size -> munmap page-rounded region (no-op null)
 //   hc_rt_i64_to_str : x0 = Int -> x0 = fresh String with its decimal form
 //   hc_rt_bool_to_str: x0 = Bool -> x0 = String ("true" / "false")
 //   hc_rt_arr_new    : x0 = len, x1 = cap -> x0 = new heap Array header
@@ -607,6 +610,61 @@ fn hc_rt_alloc(a: *mut Asm, oom_off: Int) -> Int {
     return start
 }
 
+// Raw byte allocator used by the `raw_alloc` builtin. x0 = requested size in
+// bytes -> x0 = page-aligned (hence >=16-byte aligned) zero-initialized mapping,
+// or null when size <= 0 or mmap fails. raw_alloc maps directly from the kernel
+// instead of the compiler's 64 MiB value heap so large arenas (e.g. AST arenas)
+// are not limited by it; each allocation has its own mapping and is zeroed by
+// the kernel. A null pointer or size <= 0 returns null without a syscall.
+fn hc_rt_raw_alloc(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_cmp_imm(a, 0, 0)
+    let is_pos = a64_bcond_ph(a, 12) // b.gt (signed): size > 0
+    a64_mov_imm(a, 0, 0)
+    a64_ret(a)
+    let alloc_pos = a64_here(a)
+    a64_patch_bcond(a, is_pos, alloc_pos, 12)
+    a64_add_imm(a, 3, 0, 4095)
+    a64_mov_imm(a, 4,-4096)
+    a64_and(a, 3, 3, 4) // round up to whole pages
+    a64_mov_imm(a, 0, 0)
+    a64_mov_reg(a, 1, 3)
+    a64_mov_imm(a, 2, 3) // PROT_READ | PROT_WRITE
+    a64_mov_imm(a, 3, 0x22) // MAP_PRIVATE | MAP_ANONYMOUS
+    a64_mov_imm(a, 4,-1) // fd = -1
+    a64_mov_imm(a, 5, 0) // offset = 0
+    a64_mov_imm(a, 8, 222) // mmap
+    a64_svc(a, 0)
+    a64_cmp_imm(a, 0, 0)
+    let mmap_ok = a64_bcond_ph(a, 10) // b.ge (signed): non-negative pointer
+    a64_mov_imm(a, 0, 0)
+    let done_pos = a64_here(a)
+    a64_patch_bcond(a, mmap_ok, done_pos, 10)
+    a64_ret(a)
+    return start
+}
+
+// Release a raw_alloc mapping: x0 = pointer, x1 = original byte size. The
+// length is rounded up to whole pages and passed to munmap; null pointers and
+// size <= 0 are no-ops. Non-mmap pointers simply fail the syscall harmlessly.
+fn hc_rt_raw_free(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    let is_null = a64_cbz_ph(a, 0)
+    a64_cmp_imm(a, 1, 0)
+    let size_le = a64_bcond_ph(a, 13) // b.le -> done
+    a64_add_imm(a, 2, 1, 4095)
+    a64_mov_imm(a, 3,-4096)
+    a64_and(a, 2, 2, 3)
+    a64_mov_reg(a, 1, 2)
+    a64_mov_imm(a, 8, 215) // munmap
+    a64_svc(a, 0)
+    let done_pos = a64_here(a)
+    a64_patch_cbz(a, is_null, done_pos, 0)
+    a64_patch_bcond(a, size_le, done_pos, 13)
+    a64_ret(a)
+    return start
+}
+
 // ---------------------------------------------------------------------------
 // Array runtime (heap-backed, element-type agnostic 8-byte slots)
 // ---------------------------------------------------------------------------
@@ -714,6 +772,27 @@ fn hc_rt_arr_get(a: *mut Asm, panic_oob_off: Int) -> Int {
     a64_add_reg(a, 3, 3, 3)
     a64_add_reg(a, 2, 2, 3)
     a64_ldr_off(a, 0, 2, 0)
+    a64_ret(a)
+    return start
+}
+
+// x0 = array, x1 = index -> x0 = address of the indexed element slot (8-byte
+// slots in the array data buffer). Negative or >= len indices branch to the
+// array out-of-bounds panic stub; indexed reads/writes go through this address
+// for raw-pointer `addr_of` on array elements.
+fn hc_rt_arr_addr(a: *mut Asm, panic_oob_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_ldr_off(a, 2, 0, 0) // len
+    a64_cmp_imm(a, 1, 0)
+    a64_bcond(a, 11, panic_oob_off) // b.lt
+    a64_cmp(a, 1, 2)
+    a64_bcond(a, 10, panic_oob_off) // b.ge
+    a64_ldr_off(a, 2, 0, 16) // data
+    a64_mov_reg(a, 3, 1)
+    a64_add_reg(a, 3, 3, 3)
+    a64_add_reg(a, 3, 3, 3)
+    a64_add_reg(a, 3, 3, 3)
+    a64_add_reg(a, 0, 2, 3)
     a64_ret(a)
     return start
 }

@@ -1,0 +1,10 @@
+// Taking the address of an out-of-bounds array element bounds-checks and
+// panics with "panic: array index out of bounds" (exit 101).
+fn main() {
+    var a = [1, 2]
+    let i = 2
+    let p = addr_of_mut(a[i])
+    unsafe {
+        *p = 9
+    }
+}

@@ -134,9 +134,38 @@
 //     `unwrap`, `unwrap_err` (Result only), `unwrap_or(default)`; failed
 //     unwraps panic with the reference messages "unwrap() called on None",
 //     "unwrap() called on Err" and "unwrap_err() called on Ok" (exit 101).
+//   * raw pointer types `*mut T` / `*const T` for every supported pointee type
+//     T (Int, Bool, String, arrays, structs, enums, Option/Result and other
+//     pointers). Pointers are 8-byte shallow-copied values storable in locals,
+//     parameters, returns, struct fields, enum payloads, arrays, Option and
+//     Result; they break value-type recursion (`struct Node { next: *const
+//     Node }` is allowed). Supported operations: safe `addr_of`/`addr_of_mut`
+//     on IDENT/FIELD/INDEX/deref places (addr_of_mut requires a mutable place;
+//     array addresses are bounds-checked; string elements and Bool array
+//     elements are rejected like the reference), `*p` reads, `*p = v`,
+//     `(*p).field = v` and compound assignments, `(*p).field` chains, pointer
+//     casts (`ptr as Int`, `n as *mut T`, `ptr as *const T`, Int<->Int),
+//     pointer `==`/`!=` (right operand assignability to the left type allows
+//     `*const T == *mut T`), `.is_null()`, `.add/.sub/.offset/.byte_add/
+//     .byte_sub(n)` (unsafe; stride 1 for *mut Bool raw bytes, 8-byte hc value
+//     slots for other pointees), `.read()/.read_volatile()` and
+//     `.write(v)/.write_volatile(v)` (unsafe; write requires *mut; Bool
+//     pointees use raw ldrb/strb byte view; aggregate values are copied),
+//     `raw_alloc(size)` -> mmap'd, page/16-byte-aligned zeroed `*mut Bool`
+//     (size<=0 or mmap failure => null) and `raw_free(ptr, size)` munmapping
+//     the page-rounded region (null/<=0 => no-op; both unsafe), plus
+//     `Bool.to_int()` for raw-byte inspection.
+//   * `unsafe fn` declarations and `unsafe { ... }` blocks (statement and
+//     expression forms, including value tails); the body of an unsafe fn
+//     starts unsafe, and unsafe blocks nest. Raw-pointer dereference, reads/
+//     writes, pointer arithmetic, raw_alloc/raw_free and calls to unsafe
+//     functions require an unsafe context and are compile errors outside one.
+//     Per the reference/selfhost, address-of itself (`addr_of`/`addr_of_mut`)
+//     is safe; only using/casting/dereferencing writes need unsafe.
 //   * `match` expressions/statements over Int, Bool, String, arrays (bindings,
-//     wildcards, guards only; no array patterns), Option<T>, Result<T, E>,
-//     structs and enums:
+//     wildcards, guards only; no array patterns), raw pointers (bindings/
+//     wildcards/guards only; no pointer literal patterns), Option<T>,
+//     Result<T, E>, structs and enums:
 //     Int/Bool/String literals, `_`, variable bindings (immutable locals),
 //     `Option::Some(p)`/`Option::None`, `Result::Ok(p)`/`Result::Err(p)`,
 //     struct patterns `Name { field, field: pat, .. }` (all fields required
@@ -161,10 +190,12 @@
 //     it is an aggregate. Works in nested expressions, match arms, if-let and
 //     while-let bodies; type mismatches are compile errors.
 //   * integer, boolean and string literals, local variable reads, constant reads
-//   * unary `-`, `!`, `~`; binary `+ - * / % & | ^ << >>`, comparisons
-//     `== != < <= > >=` (Int/Bool equality, Int + String ordering; String
-//     equality/ordering compares bytes), short-circuit `&&` `||`; compound
-//     assignments `+= -= *= /= %= &= |= ^= <<= >>=`
+//   * unary `-`, `!`, `~`, `*` (raw pointer dereference; unsafe); binary
+//     `+ - * / % & | ^ << >>`, comparisons `== != < <= > >=` (Int/Bool/pointer
+//     equality, Int + String ordering; String equality/ordering compares
+//     bytes), short-circuit `&&` `||`; casts `as` (Int<->raw pointer,
+//     raw pointer<->raw pointer, Int<->Int); compound assignments
+//     `+= -= *= /= %= &= |= ^= <<= >>=`
 //   * `if` / `else if` / `else` as statement and as expression (yielding a
 //     value when both branches have the same type), block expressions
 //   * `while`, `loop`, `for i in a..b` / `for i in a..=b` over Int ranges
@@ -173,8 +204,10 @@
 //     `break`, `continue`, `return`; `for c in string` is not supported here
 //   * direct calls to named functions, including recursion and mutual
 //     recursion; `exit(n)` and `main() -> Int` / `main()` exit codes
-//   * builtins `str(Int)`, `str(Bool)`, `str(String)`, `len(String|Array<T>)`
-//     and the methods `s.len()` / `a.len()`, `a.push(v)` / `a.pop()`,
+//   * builtins `str(Int)`, `str(Bool)`, `str(String)`, `len(String|Array<T>)`,
+//     `addr_of(place)`, `addr_of_mut(place)`, `raw_alloc(size)`,
+//     `raw_free(ptr, size)` and the methods `s.len()` / `a.len()`,
+//     `a.push(v)` / `a.pop()`,
 //     `a.slice(start, end)`, `a.contains(v)`, `a.join(sep)` (Array<String>),
 //     String `slice(start, end)`, `contains(sub)`, `starts_with(prefix)`,
 //     `ends_with(suffix)`, `split(sep)`, `replace(old, new)`, `repeat(n)`,
@@ -187,6 +220,8 @@
 //     negative repeat count panics with "panic: repeat count must be
 //     non-negative" (exit 101). Array/String slice clamps out-of-range bounds
 //     (no panic), and `pop` on an empty array returns `Option::None` (no panic).
+//     Pointer methods: is_null/add/sub/offset/byte_add/byte_sub/read/write
+//     (+ read_volatile/write_volatile aliases) and Bool.to_int().
 //   * `print` / `println` / `eprint` / `eprintln` with Int, Bool or String
 //     argument values, or with a string literal format containing `{}`
 //     placeholders (`{{` / `}}` escapes) and Int/Bool/String arguments
@@ -202,7 +237,8 @@
 // Deliberately unsupported (reported as errors, never silently miscompiled):
 //   traits, impl blocks/methods/`self`/associated functions, type aliases, user
 //   generics/functions, generic structs/enums, closures/lambdas, maps/sets,
-//   Float, casts, raw pointers/unsafe, non-range/array `for` loops (e.g.
+//   Float, non-pointer/Int casts (e.g. Bool/String<->Int, float casts),
+//   non-range/array `for` loops (e.g.
 //   `for c in "abc"` over String), `panic`/`assert`/`format` and other
 //   builtins, enum struct variant syntax `Rec { f: T }` (the shared parser and
 //   reference reject it), array patterns, printing whole arrays/aggregates or
@@ -216,7 +252,19 @@
 //   split/replace/repeat/to_lower (`is_empty`, `trim`, `to_upper`,
 //   `parse_int`, `parse_float`, `chars`), compile-time exhaustiveness/
 //   unreachability diagnostics, functions with more than 8 parameters, and code
-//   that the simple type checker here rejects.
+//   that the simple type checker here rejects. For raw pointers: pointer
+//   indexing/ordering (use `.add` and cast to Int for comparisons), printing or
+//   `str()` on pointers, pointers to Unit/Never, `addr_of` of temporaries or
+//   non-place expressions, `addr_of` on string elements/Bool array elements
+//   (reference-compatible rejections), pointer fields in `const` initializers,
+//   `repr(C)`/`repr(packed)`/`repr(align)` and `size_of`/`align_of`/`offset_of`
+//   (and therefore reference inline-layout field-offset recipes), atomics and
+//   closure captures of raw pointers, generic pointer functions. Struct/enum/
+//   Option/Result/array values are heap-boxed
+//   pointers in hc, so pointer `.add` uses 8-byte strides for those pointees
+//   and `addr_of` on a local struct addresses its value slot; this differs
+//   from the reference's inline layouts and field-address arithmetic across
+//   structs is a documented layout caveat.
 //   Constant declarations are limited to Int/Bool/String scalar initializers
 //   made of literals, constant references and unary/binary operators: reference
 //   features such as struct/enum/array/Float constants, function calls in
@@ -233,21 +281,31 @@
 //   (sema.hydro is not called; there are no exposed semantic tables yet).
 //
 // Memory model: strings, arrays (including generic/nested arrays and slices),
-// Option/Result boxes, struct blocks and enum boxes/payload blocks created at
-// run time (`+`, `str(...)`, array literals, `push` growth buffers, `pop`/slice/
-// split/replace allocations, String helper results, array/box/struct/enum
-// clones for value copies, constructor boxes) are bump-allocated from one 64 MiB
-// anonymous mmap made in _start; the heap top/limit live in x19/x20. There is
-// no GC and no free: heap blocks, replaced array buffers and replacement
-// boxes are never reclaimed (fine for bounded programs like the
-// examples/fixtures in this slice, not for long-running allocation loops;
-// array and aggregate payload copying is eager, so passing arrays (including
-// nested/aggregate element arrays), Option<Array<...>>, structs or enums to
-// recursive functions allocates O(size) per call; deep-cloning an array of
-// aggregates recursively allocates O(total nested size). String replace is
-// implemented as split+join (multiple intermediate allocations), and pop
-// clones composite elements before boxing them into Option<T>).
-// Exhausting the heap panics with "panic: out of memory" and exit 101.
+// Option/Result boxes, struct blocks, enum boxes/payload blocks and String
+// helper results created at run time (`+`, `str(...)`, array literals, `push`
+// growth buffers, `pop`/slice/split/replace allocations, String helper results,
+// array/box/struct/enum clones for value copies, constructor boxes) are
+// bump-allocated from one 64 MiB anonymous mmap made in _start; the heap
+// top/limit live in x19/x20. There is no GC and no free for the value heap:
+// heap blocks, replaced array buffers and replacement boxes are never reclaimed
+// (fine for bounded programs like the examples/fixtures in this slice, not for
+// long-running allocation loops; array and aggregate payload copying is eager,
+// so passing arrays (including nested/aggregate element arrays),
+// Option<Array<...>>, structs or enums to recursive functions allocates O(size)
+// per call; deep-cloning an array of aggregates recursively allocates O(total
+// nested size). String replace is implemented as split+join (multiple
+// intermediate allocations), and pop clones composite elements before boxing
+// them into Option<T>). `raw_alloc` is separate: it maps a fresh anonymous
+// page-rounded region directly with mmap (independent of the 64 MiB value
+// heap, so large AST arenas work), zero-initialized by the kernel and
+// page-aligned (thus >=16-byte aligned); size<=0 or mmap failure yields null.
+// `raw_free` munmaps the page-rounded region (reclaiming raw blocks; null/<=0
+// is a no-op). Raw pointer loads/stores bypass any hc value bookkeeping:
+// `*mut Bool` is a raw byte view (ldrb/strb), while all other pointees are
+// 8-byte slots; `*p = aggregate` deep-clones non-fresh rhs values before
+// storing the 8-byte value pointer (existing pointers into the old heap block
+// are not redirected, a layout caveat of heap-boxed aggregates).
+// Exhausting the value heap panics with "panic: out of memory" and exit 101.
 // Literal strings live in the read-only data pool and allocate nothing. An
 // array value is a pointer to a heap header { len, cap, data } (24 bytes)
 // whose element slots are 8-byte words; an Option/Result value is a pointer
@@ -281,10 +339,11 @@ import "hc_rt.hydro"
 // Concrete value types: IDs 0..5 are the fixed scalar types. Type IDs >= 6
 // are interned/registered descriptor entries: Array<T> (kind HC_TY_ARRAY with
 // ty_a = element type; nested arrays intern recursively), Option<T> and
-// Result<T,E> (kind HC_TY_OPTION/result with payload type IDs) and user
-// structs/enums (registered first, ty_a = declaration index in flat metadata).
-// Option/Result/array descriptors are interned by scanning the type table from
-// HC_TY_BASE_COUNT.
+// Result<T,E> (kind HC_TY_OPTION/result with payload type IDs), user
+// structs/enums (registered first, ty_a = declaration index in flat metadata)
+// and raw pointers (kind HC_TY_POINTER with ty_a = pointee and ty_b = 1 for
+// *mut / 0 for *const). Descriptors are interned by scanning the type table
+// from HC_TY_BASE_COUNT; pointers break recursion cycles.
 const HC_TY_UNIT = 0
 const HC_TY_INT = 1
 const HC_TY_BOOL = 2
@@ -298,6 +357,7 @@ const HC_TY_OPTION = 7
 const HC_TY_RESULT = 8
 const HC_TY_STRUCT = 9
 const HC_TY_ENUM = 10
+const HC_TY_POINTER = 11
 
 const HC_MAX_PARAMS = 8
 // Size of the anonymous mmap'd String heap created by _start (64 MiB of
@@ -413,6 +473,9 @@ struct Compiler {
     main_fn: Int,
     locals: Array<LocalVar>,
     nslots: Int,
+    // Current unsafe context depth: > 0 inside an `unsafe fn` body or an
+    // `unsafe { ... }` block; raw-pointer operations and unsafe calls require it.
+    unsafe_depth: Int,
     cur_ret: Int,
     cur_fn: Int,
     ret_patches: Array<Int>,
@@ -432,9 +495,12 @@ struct Compiler {
     call_pos: Array<Int>,
     call_fn: Array<Int>,
     rt_alloc: Int,
+    rt_raw_alloc: Int,
+    rt_raw_free: Int,
     rt_arr_new: Int,
     rt_arr_clone: Int,
     rt_arr_get: Int,
+    rt_arr_addr: Int,
     rt_arr_set: Int,
     rt_arr_push: Int,
     rt_arr_pop: Int,
@@ -523,6 +589,12 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
     if k == HC_TY_ENUM {
         return (*c).enum_names[ (*c).ty_a[t]]
     }
+    if k == HC_TY_POINTER {
+        if (*c).ty_b[t] != 0 {
+            return "*mut " + hc_ty_name(c, (*c).ty_a[t])
+        }
+        return "*const " + hc_ty_name(c, (*c).ty_a[t])
+    }
     if k == HC_TY_NEVER {
         return "Never"
     }
@@ -547,6 +619,43 @@ unsafe fn hc_ty_is_struct(c: *mut Compiler, t: Int) -> Bool {
 
 unsafe fn hc_ty_is_enum(c: *mut Compiler, t: Int) -> Bool {
     return hc_ty_kind(c, t) == HC_TY_ENUM
+}
+
+unsafe fn hc_ty_is_pointer(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_POINTER
+}
+
+// Implicit conversions allowed at typed sink boundaries. Pointers may coerce
+// from `*mut T` to `*const T`; everything else must match exactly.
+unsafe fn hc_ty_can_assign(c: *mut Compiler, actual: Int, expected: Int) -> Bool {
+    if actual == expected {
+        return true
+    }
+    if actual == HC_TY_NEVER || actual == HC_TY_ERR || expected == HC_TY_ERR {
+        return false
+    }
+    if hc_ty_is_pointer(c, actual) && hc_ty_is_pointer(c, expected) {
+        if (*c).ty_a[actual] == (*c).ty_a[expected] {
+            if (*c).ty_b[expected] == 0 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+unsafe fn hc_ty_pointee(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_is_pointer(c, t) {
+        return (*c).ty_a[t]
+    }
+    return HC_TY_ERR
+}
+
+unsafe fn hc_ty_ptr_is_mut(c: *mut Compiler, t: Int) -> Bool {
+    if hc_ty_is_pointer(c, t) {
+        return (*c).ty_b[t] != 0
+    }
+    return false
 }
 
 unsafe fn hc_ty_is_composite(c: *mut Compiler, t: Int) -> Bool {
@@ -703,15 +812,16 @@ unsafe fn hc_ty_result_err(c: *mut Compiler, t: Int) -> Int {
 }
 
 // True for types that may be used as an array element, struct field, enum
-// payload, Option payload or Result Ok/Err payload in this slice: Int, Bool,
-// String, Array<T> (recursively nested), Option, Result, user structs and user
-// enums. Unit/Never/errors are rejected.
+// payload, Option payload, Result Ok/Err payload or pointer pointee in this
+// slice: Int, Bool, String, Array<T> (recursively nested), Option, Result, user
+// structs/enums and raw pointers. Unit/Never/errors are rejected. Pointers are
+// 8-byte shallow values and do not create recursive value-type cycles.
 unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     let k = hc_ty_kind(c, t)
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING {
         return true
     }
-    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER {
         return true
     }
     return false
@@ -768,6 +878,25 @@ unsafe fn hc_ty_result(c: *mut Compiler, ok: Int, err: Int) -> Int {
     (*c).ty_kind.push(HC_TY_RESULT)
     (*c).ty_a.push(ok)
     (*c).ty_b.push(err)
+    return (*c).ty_kind.len() - 1
+}
+
+// Intern a raw pointer type *mut T (is_mut != 0) / *const T (is_mut == 0).
+unsafe fn hc_ty_pointer(c: *mut Compiler, pointee: Int, is_mut: Bool) -> Int {
+    var m = 0
+    if is_mut {
+        m = 1
+    }
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_POINTER && (*c).ty_a[i] == pointee && (*c).ty_b[i] == m {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_POINTER)
+    (*c).ty_a.push(pointee)
+    (*c).ty_b.push(m)
     return (*c).ty_kind.len() - 1
 }
 
@@ -829,8 +958,26 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         hc_fail(c, line, col, "internal error: expected a type node")
         return HC_TY_ERR
     }
+    if ast_get( (*c).arena, node, TY_KIND) == TK_POINTER {
+        let pargs = ast_get( (*c).arena, node, TY_ARGS)
+        if pargs == 0 || ast_list_len( (*c).arena, pargs) != 1 {
+            hc_fail(c, line, col, "raw pointer type expects a pointee type")
+            return HC_TY_ERR
+        }
+        let pointee_node = ast_get( (*c).arena, pargs, L_VALUE)
+        let pointee = hc_type_of(c, pointee_node, line, col)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_supported_payload(c, pointee) {
+            hc_fail(c, line, col, "unsupported pointer pointee type " + hc_ty_name(c, pointee) + ": pointer targets must be Int, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs, declared enums or other raw pointers in this slice")
+            return HC_TY_ERR
+        }
+        let pname = (*c).strings[ast_get( (*c).arena, node, TY_NAME)]
+        return hc_ty_pointer(c, pointee, pname == "mut")
+    }
     if ast_get( (*c).arena, node, TY_KIND) != TK_NAMED {
-        hc_fail(c, line, col, "unsupported type: only Int, Bool, String, Unit, Array<T>, Option<T> and Result<T, E> are supported in this slice")
+        hc_fail(c, line, col, "unsupported type: only Int, Bool, String, Unit, Array<T>, Option<T>, Result<T, E> and raw pointer types are supported in this slice")
         return HC_TY_ERR
     }
     let name = (*c).strings[ast_get( (*c).arena, node, TY_NAME)]
@@ -928,7 +1075,7 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     if ei >= 0 {
         return (*c).enum_tids[ei]
     }
-    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String, Unit, Array<T>, Option<T>, Result<T, E>, declared structs and declared enums")
+    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String, Unit, Array<T>, Option<T>, Result<T, E>, declared structs, declared enums and raw pointer types")
     return HC_TY_ERR
 }
 
@@ -991,6 +1138,11 @@ fn hc_reserved_type_name(name: String) -> Bool {
 // value types (the reference rejects cycles not broken by Box<T>).
 unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
     let k = hc_ty_kind(c, tid)
+    if k == HC_TY_POINTER {
+        // Raw pointers are 8-byte references and break value-type recursion
+        // (e.g. `struct Node { next: *const Node }` is allowed).
+        return false
+    }
     if k == HC_TY_ARRAY {
         return hc_type_cycle_visit(c, (*c).ty_a[tid])
     }
@@ -1630,10 +1782,6 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
         }
         let line = ast_line(arena, fnode)
         let col = ast_col(arena, fnode)
-        if ast_get(arena, fnode, FN_IS_UNSAFE) != 0 {
-            hc_fail(c, line, col, "unsafe functions are not supported in this slice")
-            return
-        }
         if ast_get(arena, fnode, FN_IS_EXTERN) != 0 {
             hc_fail(c, line, col, "extern functions are not supported in this slice")
             return
@@ -1782,6 +1930,282 @@ unsafe fn hc_store_field_slot(c: *mut Compiler, block_slot: Int, idx: Int, val_r
     hc_store_field_reg(c, 1, idx, val_reg)
 }
 
+// Load/store primitives for raw pointer dereferences. Bool pointees use the
+// raw byte view (ldrb/strb: a `*mut Bool` can inspect/write individual bytes of
+// allocation memory, as in the reference's byte view); every other pointee is
+// an 8-byte hc value slot (Int, String pointer, raw pointer, array/Option/
+// Result/struct/enum pointer). Callers put the address in x0 for loads or in
+// the address register for stores.
+unsafe fn hc_emit_ptr_load(c: *mut Compiler, ty: Int) {
+    let a = addr_of_mut( (*c).asm)
+    if ty == HC_TY_BOOL {
+        a64_ldrb_off(a, 0, 0, 0)
+    } else {
+        a64_ldr_off(a, 0, 0, 0)
+    }
+}
+
+unsafe fn hc_emit_ptr_store(c: *mut Compiler, ty: Int, addr_reg: Int, val_reg: Int) {
+    let a = addr_of_mut( (*c).asm)
+    if ty == HC_TY_BOOL {
+        a64_strb_off(a, val_reg, addr_reg, 0)
+    } else {
+        a64_str_off(a, val_reg, addr_reg, 0)
+    }
+}
+
+// Address of local variable slot `slot` in x0 (slot s lives at
+// [x29 - 8*(s+1)]).
+unsafe fn hc_emit_slot_addr(c: *mut Compiler, slot: Int, reg: Int) {
+    let a = addr_of_mut( (*c).asm)
+    let off = 8 * (slot + 1)
+    if off <= 4095 {
+        a64_sub_imm(a, reg, 29, off)
+    } else {
+        a64_mov_imm(a, 16, off)
+        a64_sub_reg(a, reg, 29, 16)
+    }
+}
+
+// Typed pointer-arithmetic stride in hc's value layout. `*mut Bool` exposes raw
+// bytes (stride 1, matching the reference byte view); all other pointees are
+// single 8-byte hc value slots (including structs/enums/Option/Result/arrays,
+// whose values are 8-byte heap pointers in this compiler). This differs from
+// the reference's inline struct/enum/array layouts and is documented as a
+// layout caveat.
+unsafe fn hc_ptr_elem_size(c: *mut Compiler, pointee: Int) -> Int {
+    if pointee == HC_TY_BOOL {
+        return 1
+    }
+    return 8
+}
+
+// Type of an expression without emitting code, used only to type the pointer
+// operand of a dereference place chain (`(*p).field`, `(*p).arr[i]`, ...) and
+// to check pointer mutability. Supports the common pointer-producing forms;
+// complex expressions can still be dereferenced in ordinary expression
+// positions through hc_emit_expr.
+unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    if node == 0 || ast_kind(arena, node) != NK_EXPR {
+        hc_fail(c, 1, 1, "internal error: expected an expression node")
+        return HC_TY_ERR
+    }
+    let k = ast_get(arena, node, EX_KIND)
+    if k == EK_INT_LIT {
+        return HC_TY_INT
+    }
+    if k == EK_BOOL_LIT {
+        return HC_TY_BOOL
+    }
+    if k == EK_STRING_LIT {
+        return HC_TY_STRING
+    }
+    if k == EK_IDENT {
+        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let li = hc_find_local(c, name)
+        if li >= 0 {
+            return (*c).locals[li].ty
+        }
+        let ci = hc_find_const(c, name)
+        if ci >= 0 {
+            return (*c).const_tys[ci]
+        }
+        hc_fail_node(c, node, "unknown variable or constant '" + name + "'")
+        return HC_TY_ERR
+    }
+    if k == EK_UNARY {
+        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let ot = hc_expr_type_hint(c, ast_get(arena, node, EX_A))
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if op == "*" {
+            if !hc_ty_is_pointer(c, ot) {
+                hc_fail_node(c, node, "cannot dereference a value of type " + hc_ty_name(c, ot) + " (raw pointer '*const T' or '*mut T' required)")
+                return HC_TY_ERR
+            }
+            return hc_ty_pointee(c, ot)
+        }
+        if op == "-" || op == "~" {
+            if ot != HC_TY_INT && ot != HC_TY_NEVER {
+                hc_fail_node(c, node, "unary '" + op + "' requires an Int operand, found " + hc_ty_name(c, ot))
+                return HC_TY_ERR
+            }
+            return HC_TY_INT
+        }
+        if op == "!" {
+            if ot != HC_TY_BOOL && ot != HC_TY_NEVER {
+                hc_fail_node(c, node, "unary '!' requires a Bool operand, found " + hc_ty_name(c, ot))
+                return HC_TY_ERR
+            }
+            return HC_TY_BOOL
+        }
+        hc_fail_node(c, node, "unsupported unary operator '" + op + "'")
+        return HC_TY_ERR
+    }
+    if k == EK_FIELD {
+        let base = ast_get(arena, node, EX_A)
+        let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+        let bty = hc_expr_type_hint(c, base)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_struct(c, bty) {
+            hc_fail_node(c, node, "field access '." + fname + "' requires a struct base, found " + hc_ty_name(c, bty))
+            return HC_TY_ERR
+        }
+        let fi = hc_type_field_index(c, bty, fname)
+        if fi < 0 {
+            let si = hc_ty_struct_index(c, bty)
+            hc_fail_node(c, node, "struct '" + (*c).struct_names[si] + "' has no field '" + fname + "'")
+            return HC_TY_ERR
+        }
+        return hc_type_field_type(c, bty, fi)
+    }
+    if k == EK_INDEX {
+        let base = ast_get(arena, node, EX_A)
+        let bty = hc_expr_type_hint(c, base)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if hc_ty_is_array(c, bty) {
+            return hc_ty_elem(c, bty)
+        }
+        if bty == HC_TY_STRING {
+            return HC_TY_STRING
+        }
+        hc_fail_node(c, node, "indexing requires an array or String base, found " + hc_ty_name(c, bty))
+        return HC_TY_ERR
+    }
+    if k == EK_CAST {
+        return hc_type_of(c, ast_get(arena, node, EX_CAST_TYPE), ast_line(arena, node), ast_col(arena, node))
+    }
+    if k == EK_CALL {
+        let callee = ast_get(arena, node, EX_A)
+        if ast_get(arena, callee, EX_KIND) == EK_IDENT {
+            let name = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
+            if name == "raw_alloc" {
+                return hc_ty_pointer(c, HC_TY_BOOL, true)
+            }
+            if name == "raw_free" {
+                return HC_TY_UNIT
+            }
+            if name == "addr_of" || name == "addr_of_mut" {
+                let args = ast_get(arena, node, EX_ARGS)
+                if ast_list_len(arena, args) == 1 {
+                    let place = ast_get(arena, args, L_VALUE)
+                    let pt = hc_place_type(c, place)
+                    if (*c).failed {
+                        return HC_TY_ERR
+                    }
+                    return hc_ty_pointer(c, pt, name == "addr_of_mut")
+                }
+            }
+            if name == "len" {
+                return HC_TY_INT
+            }
+            if name == "str" {
+                return HC_TY_STRING
+            }
+            let fidx = hc_find_func(c, name)
+            if fidx >= 0 {
+                return (*c).fn_ret[fidx]
+            }
+        }
+        hc_fail_node(c, node, "unsupported call expression in a raw-pointer place chain")
+        return HC_TY_ERR
+    }
+    if k == EK_METHOD_CALL {
+        let rty = hc_expr_type_hint(c, ast_get(arena, node, EX_A))
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let mname = (*c).strings[ast_get(arena, node, EX_OP)]
+        if hc_ty_is_pointer(c, rty) {
+            if mname == "is_null" {
+                return HC_TY_BOOL
+            }
+            if mname == "add" || mname == "sub" || mname == "offset" || mname == "byte_add" || mname == "byte_sub" {
+                return rty
+            }
+            if mname == "read" || mname == "read_volatile" {
+                return hc_ty_pointee(c, rty)
+            }
+            if mname == "write" || mname == "write_volatile" {
+                return HC_TY_UNIT
+            }
+        }
+        if (hc_ty_is_array(c, rty) || rty == HC_TY_STRING) && mname == "len" {
+            return HC_TY_INT
+        }
+        hc_fail_node(c, node, "unsupported method call in a raw-pointer place chain")
+        return HC_TY_ERR
+    }
+    if k == EK_STRUCT_INIT {
+        let name = (*c).strings[ast_get(arena, node, EX_OP)]
+        let si = hc_find_struct(c, name)
+        if si >= 0 {
+            return (*c).struct_tids[si]
+        }
+        hc_fail_node(c, node, "unknown struct '" + name + "'")
+        return HC_TY_ERR
+    }
+    hc_fail_node(c, node, "unsupported expression in a raw-pointer place chain")
+    return HC_TY_ERR
+}
+
+// Validate a mutable raw pointer / assignment place. Mirrors the reference
+// is_mutable_place rules: IDENT must be a mutable local (var, not let/param),
+// FIELD/INDEX recurse to their base, and a dereference requires a *mut pointer
+// (a *const pointer gives a clear error). Returns false after reporting.
+unsafe fn hc_check_mutable_place(c: *mut Compiler, node: Int, err_node: Int, what: String, prefix: String, imm_suffix: String, iter_suffix: String) -> Bool {
+    let arena = (*c).arena
+    if node == 0 || ast_kind(arena, node) != NK_EXPR {
+        hc_fail_node(c, err_node, "cannot mutate " + what + ": expression is not a mutable place")
+        return false
+    }
+    let k = ast_get(arena, node, EX_KIND)
+    if k == EK_IDENT {
+        let rname = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let li = hc_find_local(c, rname)
+        if li < 0 {
+            hc_fail_node(c, node, "unknown variable '" + rname + "'")
+            return false
+        }
+        let lv = (*c).locals[li]
+        if !lv.mutable {
+            hc_fail_node(c, err_node, prefix + rname + imm_suffix)
+            return false
+        }
+        if hc_slot_in_iters(c, lv.slot) {
+            hc_fail_node(c, err_node, prefix + rname + iter_suffix)
+            return false
+        }
+        return true
+    }
+    if k == EK_FIELD || k == EK_INDEX {
+        return hc_check_mutable_place(c, ast_get(arena, node, EX_A), err_node, what, prefix, imm_suffix, iter_suffix)
+    }
+    if k == EK_UNARY && (*c).strings[ast_get(arena, node, EX_OP)] == "*" {
+        let pt = hc_expr_type_hint(c, ast_get(arena, node, EX_A))
+        if (*c).failed {
+            return false
+        }
+        if !hc_ty_is_pointer(c, pt) {
+            hc_fail_node(c, err_node, "cannot mutate " + what + ": expression is not a mutable place")
+            return false
+        }
+        if !hc_ty_ptr_is_mut(c, pt) {
+            hc_fail_node(c, err_node, "cannot mutate " + what + ": cannot write through a '*const' pointer (use a '*mut' pointer)")
+            return false
+        }
+        return true
+    }
+    hc_fail_node(c, err_node, "cannot mutate " + what + ": expression is not a mutable place")
+    return false
+}
+
 // Root identifier node of an IDENT/FIELD/INDEX place chain, or 0.
 unsafe fn hc_place_root_ident(c: *mut Compiler, node: Int) -> Int {
     var cur = node
@@ -1879,6 +2303,17 @@ unsafe fn hc_place_type(c: *mut Compiler, node: Int) -> Int {
         hc_fail_node(c, node, "indexing requires an array or String base, found " + hc_ty_name(c, bty))
         return HC_TY_ERR
     }
+    if k == EK_UNARY && (*c).strings[ast_get(arena, node, EX_OP)] == "*" {
+        let pt = hc_expr_type_hint(c, ast_get(arena, node, EX_A))
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_pointer(c, pt) {
+            hc_fail_node(c, node, "cannot dereference a value of type " + hc_ty_name(c, pt) + " (raw pointer '*const T' or '*mut T' required)")
+            return HC_TY_ERR
+        }
+        return hc_ty_pointee(c, pt)
+    }
     hc_fail_node(c, node, "field/index access requires a variable or place chain in this slice")
     return HC_TY_ERR
 }
@@ -1950,6 +2385,22 @@ unsafe fn hc_load_place_value(c: *mut Compiler, node: Int) {
         a64_bl(a, (*c).rt_arr_get)
         return
     }
+    if k == EK_UNARY && (*c).strings[ast_get(arena, node, EX_OP)] == "*" {
+        let pt = hc_emit_expr(c, ast_get(arena, node, EX_A))
+        if (*c).failed {
+            return
+        }
+        if !hc_ty_is_pointer(c, pt) {
+            hc_fail_node(c, node, "cannot dereference a value of type " + hc_ty_name(c, pt) + " (raw pointer '*const T' or '*mut T' required)")
+            return
+        }
+        if (*c).unsafe_depth <= 0 {
+            hc_fail_node(c, node, "dereferencing a raw pointer is unsafe and requires an unsafe block or unsafe fn")
+            return
+        }
+        hc_emit_ptr_load(c, hc_ty_pointee(c, pt))
+        return
+    }
     hc_fail_node(c, node, "field/index access requires a variable or place chain in this slice")
 }
 
@@ -1958,12 +2409,8 @@ unsafe fn hc_load_place_value(c: *mut Compiler, node: Int) {
 // type and must not be (part of) an array currently iterated by for-in.
 // Returns the receiver's array type ID or HC_TY_ERR after reporting.
 unsafe fn hc_mut_array_receiver(c: *mut Compiler, node: Int, recv: Int, mname: String) -> Int {
-    let li = hc_place_mutable_root(c, recv, node, "cannot mutate receiver of mutating method '" + mname + "': '", "' is immutable", "' is being iterated over by an active for loop")
-    if li == -2 {
-        hc_fail_node(c, recv, "cannot mutate receiver of mutating method '" + mname + "': expression is not a mutable place")
-        return HC_TY_ERR
-    }
-    if li < 0 {
+    let what = "receiver of mutating method '" + mname + "'"
+    if !hc_check_mutable_place(c, recv, node, what, "cannot mutate " + what + ": '", "' is immutable", "' is being iterated over by an active for loop") {
         return HC_TY_ERR
     }
     let rty = hc_place_type(c, recv)
@@ -2078,7 +2525,7 @@ unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if vty != fty && vty != HC_TY_NEVER {
+        if !hc_ty_can_assign(c, vty, fty) && vty != HC_TY_NEVER {
             hc_fail_node(c, value, "field '" + fname + "' of struct '" + name + "': expected " + hc_ty_name(c, fty) + ", found " + hc_ty_name(c, vty))
             return HC_TY_ERR
         }
@@ -2125,7 +2572,7 @@ unsafe fn hc_emit_enum_ctor(c: *mut Compiler, gv: Int, args: Int, node: Int) -> 
         if (*c).failed {
             return HC_TY_ERR
         }
-        if aty != fty && aty != HC_TY_NEVER {
+        if !hc_ty_can_assign(c, aty, fty) && aty != HC_TY_NEVER {
             hc_fail_node(c, anode, "argument 1 of '" + ename + "::" + vname + "': expected " + hc_ty_name(c, fty) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
@@ -2153,7 +2600,7 @@ unsafe fn hc_emit_enum_ctor(c: *mut Compiler, gv: Int, args: Int, node: Int) -> 
         if (*c).failed {
             return HC_TY_ERR
         }
-        if aty != fty && aty != HC_TY_NEVER {
+        if !hc_ty_can_assign(c, aty, fty) && aty != HC_TY_NEVER {
             hc_fail_node(c, anode, "argument " + str(i + 1) + " of '" + ename + "::" + vname + "': expected " + hc_ty_name(c, fty) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
@@ -2177,6 +2624,22 @@ unsafe fn hc_emit_enum_ctor(c: *mut Compiler, gv: Int, args: Int, node: Int) -> 
 // ---------------------------------------------------------------------------
 // Expressions
 // ---------------------------------------------------------------------------
+
+// Emit an EK_BLOCK expression, entering unsafe context when EX_IS_UNSAFE is
+// set. The expected type is forwarded to the tail expression so typed empty
+// collections still infer their element/payload types inside unsafe blocks.
+unsafe fn hc_emit_block_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let is_unsafe = ast_get(arena, node, EX_IS_UNSAFE) != 0
+    if is_unsafe {
+        (*c).unsafe_depth += 1
+    }
+    let t = hc_compile_block_expected(c, ast_get(arena, node, EX_BLOCK), expected_ty)
+    if is_unsafe {
+        (*c).unsafe_depth -= 1
+    }
+    return t
+}
 
 // Emit code for `node`; the result is left in x0. Returns its type tag
 // (including HC_TY_NEVER for diverging expressions such as `exit(n)` or a
@@ -2275,8 +2738,51 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             a64_mvn(a, 0, 0)
             return HC_TY_INT
         }
+        if op == "*" {
+            let t = hc_emit_expr(c, operand)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if !hc_ty_is_pointer(c, t) {
+                hc_fail_node(c, node, "cannot dereference a value of type " + hc_ty_name(c, t) + " (raw pointer '*const T' or '*mut T' required)")
+                return HC_TY_ERR
+            }
+            if (*c).unsafe_depth <= 0 {
+                hc_fail_node(c, node, "dereferencing a raw pointer is unsafe and requires an unsafe block or unsafe fn")
+                return HC_TY_ERR
+            }
+            let pointee = hc_ty_pointee(c, t)
+            hc_emit_ptr_load(c, pointee)
+            return pointee
+        }
         hc_fail_node(c, node, "unsupported unary operator '" + op + "' in this slice")
         return HC_TY_ERR
+    }
+    if kind == EK_CAST {
+        let target = hc_type_of(c, ast_get(arena, node, EX_CAST_TYPE), ast_line(arena, node), ast_col(arena, node))
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let aty = hc_emit_expr(c, ast_get(arena, node, EX_A))
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        let from_ptr = hc_ty_is_pointer(c, aty)
+        let to_ptr = hc_ty_is_pointer(c, target)
+        var ok = false
+        if aty == HC_TY_INT && (to_ptr || target == HC_TY_INT) {
+            ok = true
+        } else if from_ptr && (target == HC_TY_INT || to_ptr) {
+            ok = true
+        }
+        if !ok {
+            hc_fail_node(c, node, "cannot cast '" + hc_ty_name(c, aty) + "' to '" + hc_ty_name(c, target) + "' (supported casts: integer <-> raw pointer, raw pointer <-> raw pointer, Int <-> Int)")
+            return HC_TY_ERR
+        }
+        return target
     }
     if kind == EK_BINARY {
         let op = (*c).strings[ast_get(arena, node, EX_OP)]
@@ -2357,8 +2863,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         return hc_emit_method_call(c, node)
     }
     if kind == EK_BLOCK {
-        let blk = ast_get(arena, node, EX_BLOCK)
-        return hc_compile_block(c, blk)
+        return hc_emit_block_expr_expected(c, node, HC_TY_ERR)
     }
     if kind == EK_STRING_LIT {
         // Materialize the pointer to this literal's bytes in the data pool;
@@ -2482,8 +2987,21 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
             return HC_TY_BOOL
         }
         if op == "==" || op == "!=" {
+            if hc_ty_is_pointer(c, lt) && hc_ty_is_pointer(c, rt) {
+                if !hc_ty_can_assign(c, rt, lt) {
+                    hc_fail_node(c, node, "cannot compare " + hc_ty_name(c, lt) + " with " + hc_ty_name(c, rt) + " (right operand must be assignable to the left pointer type)")
+                    return HC_TY_ERR
+                }
+                a64_cmp(a, 1, 0)
+                if op == "==" {
+                    a64_cset(a, 0, 0)
+                } else {
+                    a64_cset(a, 0, 1)
+                }
+                return HC_TY_BOOL
+            }
             if lt != rt || (lt != HC_TY_INT && lt != HC_TY_BOOL) {
-                hc_fail_node(c, node, "operator '" + op + "' requires two Int, two Bool or two String operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
+                hc_fail_node(c, node, "operator '" + op + "' requires two Int, two Bool, two String or two raw pointer operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
                 return HC_TY_ERR
             }
         } else if lt != HC_TY_INT || rt != HC_TY_INT {
@@ -2541,7 +3059,7 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
                 return hc_emit_if_expected(c, node, expected_ty)
             }
             if k == EK_BLOCK {
-                return hc_compile_block_expected(c, ast_get( (*c).arena, node, EX_BLOCK), expected_ty)
+                return hc_emit_block_expr_expected(c, node, expected_ty)
             }
             if k == EK_MATCH {
                 return hc_emit_match_expected(c, node, expected_ty)
@@ -2628,7 +3146,7 @@ unsafe fn hc_emit_array_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> In
                 return HC_TY_ERR
             }
             elem_ty = ety
-        } else if ety != elem_ty && ety != HC_TY_NEVER {
+        } else if !hc_ty_can_assign(c, ety, elem_ty) && ety != HC_TY_NEVER {
             hc_fail_node(c, enode, "array literal element " + str(i + 1) + " has type " + hc_ty_name(c, ety) + ", expected " + hc_ty_name(c, elem_ty))
             return HC_TY_ERR
         }
@@ -2981,7 +3499,7 @@ unsafe fn hc_emit_constructor(c: *mut Compiler, name: String, args: Int, node: I
                 return HC_TY_ERR
             }
             payload_ty = aty
-        } else if aty != payload_ty && aty != HC_TY_NEVER {
+        } else if !hc_ty_can_assign(c, aty, payload_ty) && aty != HC_TY_NEVER {
             hc_fail_node(c, anode, "Option::Some argument type mismatch: expected " + hc_ty_name(c, payload_ty) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
@@ -3032,7 +3550,7 @@ unsafe fn hc_emit_constructor(c: *mut Compiler, name: String, args: Int, node: I
         if (*c).failed {
             return HC_TY_ERR
         }
-        if aty != payload_ty && aty != HC_TY_NEVER {
+        if !hc_ty_can_assign(c, aty, payload_ty) && aty != HC_TY_NEVER {
             hc_fail_node(c, anode, name + " argument type mismatch: expected " + hc_ty_name(c, payload_ty) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
@@ -3632,8 +4150,8 @@ unsafe fn hc_emit_match_expected(c: *mut Compiler, node: Int, expected_ty: Int) 
         return HC_TY_ERR
     }
     let sk = hc_ty_kind(c, sty)
-    if sk != HC_TY_INT && sk != HC_TY_BOOL && sk != HC_TY_STRING && !hc_ty_is_array(c, sty) && !hc_ty_is_option(c, sty) && !hc_ty_is_result(c, sty) && !hc_ty_is_struct(c, sty) && !hc_ty_is_enum(c, sty) {
-        hc_fail_node(c, scrut, "match is only supported on Int, Bool, String, Array<T>, Option<T>, Result<T, E>, struct and enum values in this slice, found " + hc_ty_name(c, sty))
+    if sk != HC_TY_INT && sk != HC_TY_BOOL && sk != HC_TY_STRING && !hc_ty_is_array(c, sty) && !hc_ty_is_option(c, sty) && !hc_ty_is_result(c, sty) && !hc_ty_is_struct(c, sty) && !hc_ty_is_enum(c, sty) && !hc_ty_is_pointer(c, sty) {
+        hc_fail_node(c, scrut, "match is only supported on Int, Bool, String, Array<T>, Option<T>, Result<T, E>, struct, enum and raw pointer values in this slice, found " + hc_ty_name(c, sty))
         return HC_TY_ERR
     }
     let scrut_slot = (*c).nslots
@@ -3686,7 +4204,7 @@ unsafe fn hc_emit_match_expected(c: *mut Compiler, node: Int, expected_ty: Int) 
             all_never = false
             if res_ty == HC_TY_ERR || res_ty == HC_TY_NEVER {
                 res_ty = bty
-            } else if bty != res_ty {
+            } else if !hc_ty_can_assign(c, bty, res_ty) {
                 hc_fail_node(c, body, "match arm type mismatch: expected " + hc_ty_name(c, res_ty) + ", found " + hc_ty_name(c, bty))
                 return HC_TY_ERR
             }
@@ -3882,6 +4400,82 @@ fn hc_compound_base_op(op: String) -> String {
     return ""
 }
 
+// Assignment through a raw pointer: `*p = v`, `*p += v`, etc. Requires an
+// unsafe context and a `*mut` pointer; `*const` writes are rejected. Bool
+// pointees use the raw byte store (strb), all others store an 8-byte hc value
+// slot. Right-hand aggregate values are deep-cloned unless fresh, so writing a
+// struct/array value through a pointer stores an independent value.
+unsafe fn hc_emit_deref_assign(c: *mut Compiler, node: Int, op: String) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let target = ast_get(arena, node, EX_A)
+    let rhs = ast_get(arena, node, EX_B)
+    let pty = hc_emit_expr(c, ast_get(arena, target, EX_A))
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !hc_ty_is_pointer(c, pty) {
+        hc_fail_node(c, target, "cannot dereference a value of type " + hc_ty_name(c, pty) + " (raw pointer '*const T' or '*mut T' required)")
+        return HC_TY_ERR
+    }
+    if (*c).unsafe_depth <= 0 {
+        hc_fail_node(c, target, "dereferencing a raw pointer is unsafe and requires an unsafe block or unsafe fn")
+        return HC_TY_ERR
+    }
+    if !hc_ty_ptr_is_mut(c, pty) {
+        hc_fail_node(c, target, "cannot assign through a '*const' pointer; use a '*mut' pointer")
+        return HC_TY_ERR
+    }
+    let pointee = hc_ty_pointee(c, pty)
+    let ps = (*c).nslots
+    (*c).nslots = ps + 1
+    hc_store_slot(c, ps, 0)
+    if op == "=" {
+        let rty = hc_emit_expr_expected(c, rhs, pointee)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_can_assign(c, rty, pointee) && rty != HC_TY_NEVER {
+            hc_fail_node(c, node, "assignment through pointer type mismatch: expected " + hc_ty_name(c, pointee) + ", found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, pointee) && !hc_expr_is_fresh_composite(c, rhs) {
+            hc_emit_clone_value(c, pointee)
+        }
+        hc_load_slot(c, ps, 1)
+        hc_emit_ptr_store(c, pointee, 1, 0)
+        return HC_TY_UNIT
+    }
+    let base_op = hc_compound_base_op(op)
+    if base_op == "" {
+        hc_fail_node(c, node, "unsupported assignment operator '" + op + "' in this slice")
+        return HC_TY_ERR
+    }
+    if pointee == HC_TY_STRING {
+        if op != "+=" {
+            hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for String pointer targets in this slice (only '+=')")
+            return HC_TY_ERR
+        }
+    } else if pointee != HC_TY_INT {
+        hc_fail_node(c, node, "compound assignment '" + op + "' through a raw pointer requires an Int or String pointee; found " + hc_ty_name(c, pointee))
+        return HC_TY_ERR
+    }
+    hc_load_slot(c, ps, 0)
+    hc_emit_ptr_load(c, pointee)
+    a64_str_pre_sp(a, 0)
+    let rty = hc_emit_expr_expected(c, rhs, pointee)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let _res = hc_emit_binop(c, base_op, pointee, rty, node)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    hc_load_slot(c, ps, 1)
+    hc_emit_ptr_store(c, pointee, 1, 0)
+    return HC_TY_UNIT
+}
+
 // Emit an assignment expression. Targets are local variables, array elements
 // and struct fields (field chains rooted at a mutable local variable). Like
 // the reference language, an assignment expression has type Unit. Value
@@ -3899,6 +4493,9 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
     }
     if tkind == EK_FIELD {
         return hc_emit_field_assign(c, node, op)
+    }
+    if tkind == EK_UNARY && (*c).strings[ast_get(arena, target, EX_OP)] == "*" {
+        return hc_emit_deref_assign(c, node, op)
     }
     if tkind != EK_IDENT {
         hc_fail_node(c, node, "only assignment to local variables, array elements or struct fields is supported in this slice")
@@ -3928,7 +4525,7 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if rty != lv.ty && rty != HC_TY_NEVER {
+        if !hc_ty_can_assign(c, rty, lv.ty) && rty != HC_TY_NEVER {
             hc_fail_node(c, node, "assignment type mismatch: '" + name + "' has type " + hc_ty_name(c, lv.ty) + ", found " + hc_ty_name(c, rty))
             return HC_TY_ERR
         }
@@ -4034,12 +4631,7 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         return HC_TY_ERR
     }
     let fty = hc_type_field_type(c, bty, fi)
-    let li = hc_place_mutable_root(c, target, target, "cannot mutate assignment target: '", "' is immutable", "' is being iterated over by an active for loop")
-    if li == -2 {
-        hc_fail_node(c, target, "cannot mutate assignment target: expression is not a mutable place")
-        return HC_TY_ERR
-    }
-    if li < 0 {
+    if !hc_check_mutable_place(c, target, target, "assignment target", "cannot mutate assignment target: '", "' is immutable", "' is being iterated over by an active for loop") {
         return HC_TY_ERR
     }
     // Evaluate the base place pointer once into a temp slot before the RHS.
@@ -4052,7 +4644,7 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if rty != fty && rty != HC_TY_NEVER {
+        if !hc_ty_can_assign(c, rty, fty) && rty != HC_TY_NEVER {
             hc_fail_node(c, node, "assignment to field '" + fname + "' type mismatch: expected " + hc_ty_name(c, fty) + ", found " + hc_ty_name(c, rty))
             return HC_TY_ERR
         }
@@ -4121,12 +4713,7 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         hc_fail_node(c, target, "indexed assignment requires an array base, found " + hc_ty_name(c, base_ty))
         return HC_TY_ERR
     }
-    let li = hc_place_mutable_root(c, target, target, "cannot mutate assignment target: '", "' is immutable", "' is being iterated over by an active for loop")
-    if li == -2 {
-        hc_fail_node(c, target, "cannot mutate assignment target: expression is not a mutable place")
-        return HC_TY_ERR
-    }
-    if li < 0 {
+    if !hc_check_mutable_place(c, target, target, "assignment target", "cannot mutate assignment target: '", "' is immutable", "' is being iterated over by an active for loop") {
         return HC_TY_ERR
     }
     let elem_ty = hc_ty_elem(c, base_ty)
@@ -4150,7 +4737,7 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if rty != elem_ty && rty != HC_TY_NEVER {
+        if !hc_ty_can_assign(c, rty, elem_ty) && rty != HC_TY_NEVER {
             hc_fail_node(c, node, "assignment to array element type mismatch: expected " + hc_ty_name(c, elem_ty) + ", found " + hc_ty_name(c, rty))
             return HC_TY_ERR
         }
@@ -4207,6 +4794,189 @@ unsafe fn hc_emit_write_data(c: *mut Compiler, fd: Int, data_off: Int, len: Int)
     a64_mov_imm(a, 2, len)
     a64_mov_imm(a, 8, 64)
     a64_svc(a, 0)
+}
+
+// Compute the address of a place expression and leave it in x0; returns the
+// place's value type (or HC_TY_ERR after reporting). Local variables/params are
+// addressed at their 8-byte frame slot; struct fields are at 8*field_index in
+// the struct's heap block; array elements are addressed at 8*index in the
+// array's data buffer via hc_rt_arr_addr (bounds-checked); a dereference
+// `*p` (for addr_of/addr_of_mut) yields the pointer value itself as the
+// storage address of the pointee. No value is loaded from the final address.
+unsafe fn hc_emit_place_address(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let k = ast_get(arena, node, EX_KIND)
+    if k == EK_IDENT {
+        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let li = hc_find_local(c, name)
+        if li < 0 {
+            hc_fail_node(c, node, "unknown variable '" + name + "'")
+            return HC_TY_ERR
+        }
+        hc_emit_slot_addr(c, (*c).locals[li].slot, 0)
+        return (*c).locals[li].ty
+    }
+    if k == EK_FIELD {
+        let base = ast_get(arena, node, EX_A)
+        let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+        let bty = hc_place_type(c, base)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_struct(c, bty) {
+            hc_fail_node(c, node, "field access '." + fname + "' requires a struct base, found " + hc_ty_name(c, bty))
+            return HC_TY_ERR
+        }
+        let fi = hc_type_field_index(c, bty, fname)
+        if fi < 0 {
+            let si = hc_ty_struct_index(c, bty)
+            hc_fail_node(c, node, "struct '" + (*c).struct_names[si] + "' has no field '" + fname + "'")
+            return HC_TY_ERR
+        }
+        let fty = hc_type_field_type(c, bty, fi)
+        hc_load_place_value(c, base)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let off = 8 * fi
+        if off <= 4095 {
+            a64_add_imm(a, 0, 0, off)
+        } else {
+            a64_mov_imm(a, 16, off)
+            a64_add_reg(a, 0, 0, 16)
+        }
+        return fty
+    }
+    if k == EK_INDEX {
+        let base = ast_get(arena, node, EX_A)
+        let idx = ast_get(arena, node, EX_B)
+        let bty = hc_place_type(c, base)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if bty == HC_TY_STRING {
+            hc_fail_node(c, node, "cannot take the address of a string element")
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_array(c, bty) {
+            hc_fail_node(c, node, "indexing in a place requires an array base, found " + hc_ty_name(c, bty))
+            return HC_TY_ERR
+        }
+        let elem_ty = hc_ty_elem(c, bty)
+        if elem_ty == HC_TY_BOOL {
+            hc_fail_node(c, node, "cannot take the address of a Bool array element (Bool arrays are bit-packed)")
+            return HC_TY_ERR
+        }
+        let bs = (*c).nslots
+        (*c).nslots = bs + 1
+        hc_load_place_value(c, base)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, bs, 0)
+        let ity = hc_emit_expr(c, idx)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ity != HC_TY_INT && ity != HC_TY_NEVER {
+            hc_fail_node(c, idx, "array index must be Int, found " + hc_ty_name(c, ity))
+            return HC_TY_ERR
+        }
+        a64_mov_reg(a, 1, 0)
+        hc_load_slot(c, bs, 0)
+        a64_bl(a, (*c).rt_arr_addr)
+        return elem_ty
+    }
+    if k == EK_UNARY && (*c).strings[ast_get(arena, node, EX_OP)] == "*" {
+        let pt = hc_emit_expr(c, ast_get(arena, node, EX_A))
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_pointer(c, pt) {
+            hc_fail_node(c, node, "cannot take the address of a dereference of type " + hc_ty_name(c, pt) + " (raw pointer required)")
+            return HC_TY_ERR
+        }
+        return hc_ty_pointee(c, pt)
+    }
+    hc_fail_node(c, node, "addr_of requires a place expression (variable, field, array element, or dereference)")
+    return HC_TY_ERR
+}
+
+// Implement the addr_of/addr_of_mut builtins. Per the reference, address-of is
+// itself safe (unsafe is required for dereferencing, pointer arithmetic and
+// writes); addr_of_mut requires a mutable place, and taking the address of a
+// dereference requires a *mut pointer for addr_of_mut.
+unsafe fn hc_emit_addr_of(c: *mut Compiler, node: Int, place: Int, want_mut: Bool) -> Int {
+    let arena = (*c).arena
+    var name = "addr_of"
+    if want_mut {
+        name = "addr_of_mut"
+    }
+    if place == 0 || ast_kind(arena, place) != NK_EXPR {
+        hc_fail_node(c, node, name + " requires a place expression (variable, field, array element, or dereference)")
+        return HC_TY_ERR
+    }
+    let kind = ast_get(arena, place, EX_KIND)
+    var is_deref = false
+    if kind == EK_UNARY && (*c).strings[ast_get(arena, place, EX_OP)] == "*" {
+        is_deref = true
+    }
+    if kind != EK_IDENT && kind != EK_FIELD && kind != EK_INDEX && !is_deref {
+        hc_fail_node(c, place, name + " requires a place expression (variable, field, array element, or dereference)")
+        return HC_TY_ERR
+    }
+    if kind == EK_IDENT {
+        let vname = (*c).strings[ast_get(arena, place, EX_STR_VALUE)]
+        if hc_find_local(c, vname) < 0 {
+            hc_fail_node(c, place, "cannot take the address of '" + vname + "' (not a variable or place)")
+            return HC_TY_ERR
+        }
+    }
+    if kind == EK_INDEX {
+        let base = ast_get(arena, place, EX_A)
+        let bty = hc_place_type(c, base)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if bty == HC_TY_STRING {
+            hc_fail_node(c, place, "cannot take the address of a string element")
+            return HC_TY_ERR
+        }
+        if hc_ty_is_array(c, bty) && hc_ty_elem(c, bty) == HC_TY_BOOL {
+            hc_fail_node(c, place, "cannot take the address of a Bool array element (Bool arrays are bit-packed)")
+            return HC_TY_ERR
+        }
+    }
+    if want_mut {
+        if is_deref {
+            let pt = hc_expr_type_hint(c, ast_get(arena, place, EX_A))
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if !hc_ty_is_pointer(c, pt) {
+                hc_fail_node(c, place, "cannot take the address of a dereference of type " + hc_ty_name(c, pt) + " (raw pointer required)")
+                return HC_TY_ERR
+            }
+            if !hc_ty_ptr_is_mut(c, pt) {
+                hc_fail_node(c, place, "cannot take a mutable raw pointer through a '*const' pointer; use a '*mut' pointer")
+                return HC_TY_ERR
+            }
+        } else {
+            if !hc_check_mutable_place(c, place, place, "addr_of_mut argument", "cannot mutate addr_of_mut argument: '", "' is immutable", "' is being iterated over by an active for loop") {
+                return HC_TY_ERR
+            }
+        }
+    }
+    let pty = hc_place_type(c, place)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let aty = hc_emit_place_address(c, place)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    return hc_ty_pointer(c, pty, want_mut)
 }
 
 // Emit print/println/eprint/eprintln. Int, Bool and String values are formatted
@@ -4447,10 +5217,90 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         hc_fail_node(c, anode, "len() is only supported on String and arrays in this slice, found " + hc_ty_name(c, ty))
         return HC_TY_ERR
     }
+    if name == "addr_of" || name == "addr_of_mut" {
+        let argc = ast_list_len(arena, args)
+        if argc != 1 {
+            hc_fail_node(c, node, name + "() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let place = ast_get(arena, args, L_VALUE)
+        return hc_emit_addr_of(c, node, place, name == "addr_of_mut")
+    }
+    if name == "raw_alloc" {
+        let argc = ast_list_len(arena, args)
+        if argc != 1 {
+            hc_fail_node(c, node, "raw_alloc() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        if (*c).unsafe_depth <= 0 {
+            hc_fail_node(c, node, "calling unsafe function 'raw_alloc' is unsafe and requires an unsafe block or unsafe fn")
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr_expected(c, anode, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty != HC_TY_INT && ty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "raw_alloc() expects an Int byte size, found " + hc_ty_name(c, ty))
+            return HC_TY_ERR
+        }
+        a64_bl(a, (*c).rt_raw_alloc)
+        return hc_ty_pointer(c, HC_TY_BOOL, true)
+    }
+    if name == "raw_free" {
+        let argc = ast_list_len(arena, args)
+        if argc != 2 {
+            hc_fail_node(c, node, "raw_free() expects exactly 2 arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        if (*c).unsafe_depth <= 0 {
+            hc_fail_node(c, node, "calling unsafe function 'raw_free' is unsafe and requires an unsafe block or unsafe fn")
+            return HC_TY_ERR
+        }
+        let a0 = ast_get(arena, args, L_VALUE)
+        let a1 = ast_get(arena, ast_get(arena, args, L_NEXT), L_VALUE)
+        let pslot = (*c).nslots
+        (*c).nslots = pslot + 1
+        let t0 = hc_emit_expr(c, a0)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 != HC_TY_NEVER {
+            var ok_ptr = false
+            if hc_ty_is_pointer(c, t0) && hc_ty_pointee(c, t0) == HC_TY_BOOL && hc_ty_ptr_is_mut(c, t0) {
+                ok_ptr = true
+            }
+            if !ok_ptr {
+                hc_fail_node(c, a0, "raw_free() first argument must be *mut Bool (the raw_alloc byte pointer type), found " + hc_ty_name(c, t0))
+                return HC_TY_ERR
+            }
+        }
+        hc_store_slot(c, pslot, 0)
+        let t1 = hc_emit_expr_expected(c, a1, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t1 != HC_TY_INT && t1 != HC_TY_NEVER {
+            hc_fail_node(c, a1, "raw_free() second argument must be an Int byte size, found " + hc_ty_name(c, t1))
+            return HC_TY_ERR
+        }
+        a64_mov_reg(a, 1, 0) // size
+        hc_load_slot(c, pslot, 0) // pointer
+        a64_bl(a, (*c).rt_raw_free)
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
     let fidx = hc_find_func(c, name)
     if fidx < 0 {
         hc_fail_node(c, callee, "call to unknown function '" + name + "'")
         return HC_TY_ERR
+    }
+    if ast_get(arena, (*c).fn_nodes[fidx], FN_IS_UNSAFE) != 0 {
+        if (*c).unsafe_depth <= 0 {
+            hc_fail_node(c, node, "calling unsafe function '" + name + "' is unsafe and requires an unsafe block or unsafe fn")
+            return HC_TY_ERR
+        }
     }
     let nparams = (*c).fn_nparams[fidx]
     let argc = ast_list_len(arena, args)
@@ -4469,7 +5319,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if aty != pty && aty != HC_TY_NEVER {
+        if !hc_ty_can_assign(c, aty, pty) && aty != HC_TY_NEVER {
             hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + name + "': expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
@@ -4770,7 +5620,7 @@ unsafe fn hc_emit_array_slice_slots(c: *mut Compiler, arr_slot: Int, s1: Int, s2
 // enum are recursive. Used by Array.contains; it does not mutate or allocate.
 unsafe fn hc_emit_eq_slots(c: *mut Compiler, ty: Int, aslot: Int, bslot: Int) {
     let a = addr_of_mut( (*c).asm)
-    if ty == HC_TY_INT || ty == HC_TY_BOOL {
+    if ty == HC_TY_INT || ty == HC_TY_BOOL || hc_ty_is_pointer(c, ty) {
         hc_load_slot(c, aslot, 0)
         hc_load_slot(c, bslot, 1)
         a64_cmp(a, 0, 1)
@@ -5156,7 +6006,7 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if aty != ety && aty != HC_TY_NEVER {
+        if !hc_ty_can_assign(c, aty, ety) && aty != HC_TY_NEVER {
             hc_fail_node(c, anode, "push() argument type mismatch: expected " + hc_ty_name(c, ety) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
@@ -5529,7 +6379,7 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
             if (*c).failed {
                 return HC_TY_ERR
             }
-            if aty != elem_ty && aty != HC_TY_NEVER {
+            if !hc_ty_can_assign(c, aty, elem_ty) && aty != HC_TY_NEVER {
                 hc_fail_node(c, anode, "contains() argument type mismatch: expected " + hc_ty_name(c, elem_ty) + ", found " + hc_ty_name(c, aty))
                 return HC_TY_ERR
             }
@@ -5730,7 +6580,7 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if aty != payload_ty && aty != HC_TY_NEVER {
+        if !hc_ty_can_assign(c, aty, payload_ty) && aty != HC_TY_NEVER {
             hc_fail_node(c, anode, "unwrap_or() argument type mismatch: expected " + hc_ty_name(c, payload_ty) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
@@ -5757,7 +6607,148 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
         a64_patch_b(a, done1, done_pos)
         return payload_ty
     }
-    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (supported: len(), push/pop/slice/contains/join on arrays, len/slice/contains/starts_with/ends_with/split/replace/repeat/to_lower on String, and Option/Result methods)")
+    if mname == "is_null" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method 'is_null' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_pointer(c, rty) {
+            hc_fail_node(c, node, "method 'is_null' is only supported on raw pointers in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        a64_cmp_imm(a, 0, 0)
+        a64_cset(a, 0, 0) // EQ: pointer == 0
+        return HC_TY_BOOL
+    }
+    if mname == "add" || mname == "sub" || mname == "offset" || mname == "byte_add" || mname == "byte_sub" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method '" + mname + "' expects 1 argument, got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_pointer(c, rty) {
+            hc_fail_node(c, node, "pointer arithmetic method '" + mname + "' requires a raw pointer receiver, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        if (*c).unsafe_depth <= 0 {
+            hc_fail_node(c, node, "pointer arithmetic on a raw pointer is unsafe and requires an unsafe block or unsafe fn")
+            return HC_TY_ERR
+        }
+        let rs = (*c).nslots
+        (*c).nslots = rs + 1
+        hc_store_slot(c, rs, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != HC_TY_INT && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "pointer arithmetic offset must be Int, found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        let pointee = hc_ty_pointee(c, rty)
+        let psize = hc_ptr_elem_size(c, pointee)
+        if (mname == "add" || mname == "sub" || mname == "offset") && psize != 1 {
+            a64_mov_imm(a, 1, psize)
+            a64_mul(a, 0, 0, 1)
+        }
+        hc_load_slot(c, rs, 1)
+        if mname == "sub" || mname == "byte_sub" {
+            a64_sub_reg(a, 0, 1, 0)
+        } else {
+            a64_add_reg(a, 0, 1, 0)
+        }
+        return rty
+    }
+    if mname == "read" || mname == "read_volatile" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method '" + mname + "' expects 0 arguments, got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_pointer(c, rty) {
+            hc_fail_node(c, node, "method '" + mname + "' is only supported on raw pointers in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        if (*c).unsafe_depth <= 0 {
+            hc_fail_node(c, node, "reading through a raw pointer is unsafe and requires an unsafe block or unsafe fn")
+            return HC_TY_ERR
+        }
+        let pointee = hc_ty_pointee(c, rty)
+        hc_emit_ptr_load(c, pointee)
+        if hc_ty_is_composite(c, pointee) {
+            hc_emit_clone_value(c, pointee)
+        }
+        return pointee
+    }
+    if mname == "write" || mname == "write_volatile" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method '" + mname + "' expects 1 argument, got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_pointer(c, rty) {
+            hc_fail_node(c, node, "method '" + mname + "' is only supported on raw pointers in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        if !hc_ty_ptr_is_mut(c, rty) {
+            hc_fail_node(c, node, "cannot write through a '*const' pointer; use a '*mut' pointer")
+            return HC_TY_ERR
+        }
+        if (*c).unsafe_depth <= 0 {
+            hc_fail_node(c, node, "writing through a raw pointer is unsafe and requires an unsafe block or unsafe fn")
+            return HC_TY_ERR
+        }
+        let pointee = hc_ty_pointee(c, rty)
+        let ps = (*c).nslots
+        (*c).nslots = ps + 1
+        hc_store_slot(c, ps, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, pointee)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_can_assign(c, aty, pointee) && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "write() argument type mismatch: expected " + hc_ty_name(c, pointee) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, pointee) && !hc_expr_is_fresh_composite(c, anode) {
+            hc_emit_clone_value(c, pointee)
+        }
+        hc_load_slot(c, ps, 1)
+        hc_emit_ptr_store(c, pointee, 1, 0)
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    if mname == "to_int" {
+        if argc != 0 {
+            hc_fail_node(c, node, "to_int() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty != HC_TY_BOOL {
+            hc_fail_node(c, node, "method 'to_int' is only supported on Bool in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        return HC_TY_INT
+    }
+    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (supported: len(), push/pop/slice/contains/join on arrays, String methods, Option/Result methods, raw-pointer is_null/add/sub/offset/byte_add/byte_sub/read/write, and Bool.to_int)")
     return HC_TY_ERR
 }
 
@@ -5826,6 +6817,15 @@ unsafe fn hc_emit_if_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> 
     }
     if tty == ety {
         return tty
+    }
+    if expected_ty != HC_TY_ERR && hc_ty_can_assign(c, tty, expected_ty) && hc_ty_can_assign(c, ety, expected_ty) {
+        return expected_ty
+    }
+    if hc_ty_can_assign(c, ety, tty) {
+        return tty
+    }
+    if hc_ty_can_assign(c, tty, ety) {
+        return ety
     }
     hc_fail_node(c, node, "if branches have different types: " + hc_ty_name(c, tty) + " and " + hc_ty_name(c, ety))
     return HC_TY_ERR
@@ -6177,7 +7177,7 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
         }
         var vty = ity
         if ann != 0 {
-            if ity != ann_ty && ity != HC_TY_NEVER {
+            if !hc_ty_can_assign(c, ity, ann_ty) && ity != HC_TY_NEVER {
                 hc_fail_node(c, snode, "type mismatch in declaration of '" + sname + "': expected " + hc_ty_name(c, ann_ty) + ", found " + hc_ty_name(c, ity))
                 return HC_TY_ERR
             }
@@ -6221,7 +7221,7 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
                     hc_fail_node(c, snode, "cannot return a value from a function that returns Unit")
                     return HC_TY_ERR
                 }
-                if et != ret {
+                if !hc_ty_can_assign(c, et, ret) {
                     hc_fail_node(c, snode, "return type mismatch: expected " + hc_ty_name(c, ret) + ", found " + hc_ty_name(c, et))
                     return HC_TY_ERR
                 }
@@ -6321,6 +7321,10 @@ unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
     (*c).nslots = 0
     (*c).cur_ret = (*c).fn_ret[fidx]
     (*c).cur_fn = fidx
+    (*c).unsafe_depth = 0
+    if ast_get(arena, fnode, FN_IS_UNSAFE) != 0 {
+        (*c).unsafe_depth = 1
+    }
     let nparams = (*c).fn_nparams[fidx]
     let pstart = (*c).fn_pstart[fidx]
     // Parameters become the first local slots (immutable, like the reference).
@@ -6377,7 +7381,7 @@ unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
     }
     let ret = (*c).cur_ret
     let fname = (*c).fn_names[fidx]
-    if bt != ret && bt != HC_TY_NEVER {
+    if !hc_ty_can_assign(c, bt, ret) && bt != HC_TY_NEVER {
         if ret == HC_TY_UNIT {
             hc_fail_node(c, body, "function '" + fname + "' returns Unit, but its body has type " + hc_ty_name(c, bt))
         } else {
@@ -6497,9 +7501,12 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).panic_str_oob = hc_rt_panic(a, "string index out of bounds")
     (*c).panic_repeat_neg = hc_rt_panic(a, "repeat count must be non-negative")
     (*c).rt_alloc = hc_rt_alloc(a, (*c).panic_oom)
+    (*c).rt_raw_alloc = hc_rt_raw_alloc(a)
+    (*c).rt_raw_free = hc_rt_raw_free(a)
     (*c).rt_arr_new = hc_rt_arr_new(a, (*c).rt_alloc)
     (*c).rt_arr_clone = hc_rt_arr_clone(a, (*c).rt_alloc)
     (*c).rt_arr_get = hc_rt_arr_get(a, (*c).panic_oob)
+    (*c).rt_arr_addr = hc_rt_arr_addr(a, (*c).panic_oob)
     (*c).rt_arr_set = hc_rt_arr_set(a, (*c).panic_oob)
     (*c).rt_arr_push = hc_rt_arr_push(a, (*c).rt_alloc)
     (*c).rt_arr_pop = hc_rt_arr_pop(a)
@@ -6981,6 +7988,7 @@ fn main() -> Int {
         main_fn: -1,
         locals: [],
         nslots: 0,
+        unsafe_depth: 0,
         cur_ret: HC_TY_UNIT,
         cur_fn: -1,
         ret_patches: [],
@@ -6994,9 +8002,12 @@ fn main() -> Int {
         call_pos: [],
         call_fn: [],
         rt_alloc: 0,
+        rt_raw_alloc: 0,
+        rt_raw_free: 0,
         rt_arr_new: 0,
         rt_arr_clone: 0,
         rt_arr_get: 0,
+        rt_arr_addr: 0,
         rt_arr_set: 0,
         rt_arr_push: 0,
         rt_arr_pop: 0,

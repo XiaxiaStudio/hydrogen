@@ -1,0 +1,12 @@
+nonnull true true
+distinct true
+align 0 0
+zero 0 0 0 0
+words 12345 -7 99
+bytes 57 48 249
+byte2 1
+wordadd 8 -7
+booladd 1 48
+freed
+null true true
+odd 0 0

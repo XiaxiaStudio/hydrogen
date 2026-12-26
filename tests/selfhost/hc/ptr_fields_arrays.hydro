@@ -1,0 +1,137 @@
+// Raw pointers in struct fields (including self-referential Node.next), arrays,
+// Option/Result and enum payloads; addr_of/addr_of_mut on array elements and
+// fields; pointer casts, equality, null/is_null, typed .add/.byte_add,
+// `.read()`/`.write()`, unsafe fn/blocks, and pointer value copying.
+struct Node { value: Int, next: *const Node }
+struct Cell { ptr: *mut Int }
+struct Pair { a: *mut Int, b: *const Int }
+enum MaybePtr { Nothing, Ptr(*mut Int) }
+struct PtrBag { items: Array<*mut Int>, opt: Option<*mut Int>, res: Result<*const Int, String> }
+
+fn read_at(p: *const Int, offset: Int) -> Int {
+    unsafe {*p.add(offset) }
+}
+
+fn write_at(p: *mut Int, offset: Int, value: Int) {
+    unsafe { p.add(offset).write(value) }
+}
+
+fn null_node() -> *const Node {
+    return 0 as *const Node
+}
+
+fn first_ptr(ps: Array<*mut Int>) -> *mut Int {
+    return ps[0]
+}
+
+fn id_ptr(p: *mut Int) -> *mut Int {
+    return p
+}
+
+fn ret_const(p: *mut Int) -> *const Int {
+    return p
+}
+
+fn main() {
+    var xs = [1, 2, 3, 4]
+    unsafe {
+        let base: *mut Int = addr_of_mut(xs[0])
+        write_at(base, 2, 30)
+        println("read {} {} {} {}", read_at(base, 0), read_at(base, 2), read_at(base, 3), xs[1])
+        let bp: *mut Bool = base as *mut Bool
+        println("bp {} {}", (bp as Int) == (base as Int), (bp.byte_add(8) as Int) - (base as Int))
+    }
+
+    var a = Node { value: 1, next: 0 as *const Node }
+    var b = Node { value: 2, next: 0 as *const Node }
+    a.next = addr_of(b)
+    unsafe {
+        let cur: *mut Node = addr_of_mut(a)
+        println("nodes {} {}", (*cur).value, (*(*cur).next).value)
+        (*cur).value = 10
+    }
+    println("nodes2 {}", a.value)
+    let none: *const Node = 0 as *const Node
+    println("null {} {}", none.is_null(), none == null_node())
+    match none {
+        q => println("matchnull {}", q.is_null()),
+    }
+
+    let cell = Cell { ptr: addr_of_mut(a.value) }
+    unsafe {
+        *cell.ptr = 11
+        cell.ptr.write(12)
+        println("cell {} {}", a.value, cell.ptr.read())
+        let p: *const Node = addr_of(a)
+        println("fieldaddr {}", (*(*p).next).value)
+    }
+
+    let opt: Option<*mut Int> = Option::Some(addr_of_mut(a.value))
+    match opt {
+        Option::Some(p) => unsafe { p.write(77) },
+        Option::None => {},
+    }
+    println("opt {}", a.value)
+
+    let mut_ptrs: Array<*mut Int> = [addr_of_mut(a.value), addr_of_mut(b.value)]
+    unsafe {
+        *(mut_ptrs[0]) = 100
+        mut_ptrs[1].write(200)
+    }
+    println("arrptrs {} {} {}", a.value, b.value, mut_ptrs.contains(addr_of_mut(b.value)))
+
+    var loop_sum = 0
+    unsafe {
+        for p in mut_ptrs {
+            loop_sum += *p
+        }
+    }
+    println("loopptrs {}", loop_sum)
+
+    let pair = Pair { a: addr_of_mut(a.value), b: addr_of(b.value) }
+    unsafe {
+        *pair.a += 5
+        println("pair {} {}", a.value, *pair.b)
+    }
+
+    let mp = MaybePtr::Ptr(addr_of_mut(b.value))
+    match mp {
+        MaybePtr::Ptr(q) => unsafe { q.write(300) },
+        MaybePtr::Nothing => {},
+    }
+    println("enumptr {}", b.value)
+
+    let bag = PtrBag { items: mut_ptrs, opt: Option::Some(addr_of_mut(a.value)), res: Result::Ok(addr_of(b.value)) }
+    unsafe {
+        *bag.items[0] = 400
+        *bag.opt.unwrap() = 401
+        println("bag {} {} {} {}", a.value, *bag.res.unwrap(), bag.items.len(), bag.opt.is_some())
+    }
+
+    let fp = first_ptr(mut_ptrs)
+    let ip = id_ptr(addr_of_mut(a.value))
+    let cp = ret_const(addr_of_mut(b.value))
+    unsafe {
+        fp.write(105)
+        ip.write(106)
+    }
+    println("ptrfns {} {} {} {}", a.value, b.value, fp == mut_ptrs[0], cp == addr_of(b.value))
+
+    let copt: Option<*const Int> = Option::Some(addr_of_mut(a.value))
+    let cres: Result<*const Int, String> = Result::Ok(addr_of_mut(b.value))
+    let carr: Array<*const Int> = [addr_of_mut(a.value), addr_of(b.value)]
+    println("coerce {} {} {}", copt.unwrap() == addr_of(a.value), cres.unwrap() == addr_of(b.value), carr.len())
+
+    var num = 7
+    let pnum: *mut Int = addr_of_mut(num)
+    let raw: Int = pnum as Int
+    let back: *mut Int = raw as *mut Int
+    let cnst: *const Int = back
+    println("cast {} {}", back == pnum, cnst == addr_of(num))
+    unsafe {*back = 8 }
+    println("cast2 {}", num)
+
+    let z = 0 as *const Int
+    let o = 1 as *const Int
+    println("cmp {} {} {}", z.is_null(), o.is_null(), z == o)
+}
