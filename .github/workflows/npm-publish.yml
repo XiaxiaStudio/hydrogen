@@ -1,0 +1,87 @@
+name: Publish npm package
+
+# Publish @xiaxia212/hydrogen to registry.npmjs.org via npm Trusted Publishing
+# (GitHub OIDC: no NPM_TOKEN secret or OTP needed). Before the first run:
+#   1. On npmjs.com: package @xiaxia212/hydrogen -> Settings ->
+#      Trusted Publisher (GitHub Actions):
+#        Organization/user: XiaxiaStudio
+#        Repository:        hydrogen
+#        Workflow filename: npm-publish.yml
+#        Environment:       (leave empty)
+#   2. Push a version tag (v1.2.0) or run this workflow manually.
+# The job builds both prebuilt compilers first: npm/scripts/prepare-package.js
+# (prepack) requires build/hydrogen (linux-arm64) and build/win/hydrogen.exe
+# (win32-x64) and validates that both match npm/package.json's version.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and pack without publishing to npmjs.org'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write   # required for npm Trusted Publishing / provenance (OIDC)
+
+jobs:
+  npm-publish:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Ensure npm with Trusted Publishing support
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Verify package version matches release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version="$(node -p "require('./npm/package.json').version")"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "npm/package.json version ($version) does not match tag v$tag" >&2
+            exit 1
+          fi
+
+      - name: Build Linux ARM64 compiler
+        run: |
+          make -j"$(nproc)"
+          ./build/hydrogen version
+
+      - name: Install MinGW-w64 cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+          sudo ln -sf /usr/bin/x86_64-w64-mingw32-g++-posix /usr/local/bin/x86_64-w64-mingw32-g++
+          sudo ln -sf /usr/bin/x86_64-w64-mingw32-gcc-posix /usr/local/bin/x86_64-w64-mingw32-gcc
+          sudo ln -sf /usr/bin/x86_64-w64-mingw32-windres /usr/local/bin/x86_64-w64-mingw32-windres
+
+      - name: Build Windows x64 compiler
+        run: |
+          make -f Makefile.win -j"$(nproc)" \
+            CXX=x86_64-w64-mingw32-g++ WINDRES=x86_64-w64-mingw32-windres
+          ls -lh build/win/hydrogen.exe
+
+      - name: Pack and validate prebuilds
+        run: |
+          cd npm
+          npm pack --dry-run
+
+      - name: Publish to npmjs.org
+        if: github.event_name == 'push' || inputs.dry_run != true
+        run: |
+          cd npm
+          npm publish --provenance --access public
