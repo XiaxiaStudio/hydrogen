@@ -10,6 +10,7 @@
 - [x] GitHub Actions 发布：commit `e627f21` / tag `v1.2.1` 触发 [run 51965593518](https://github.com/XiaxiaStudio/hydrogen/actions/runs/51965593518)，2m14s 全部成功（Linux ARM64 构建、MinGW Windows x64 构建、prepack 版本/产物校验、`npm publish --provenance --access public`）。
 - [x] npm 与 Trusted Publishing：`@xiaxia212/hydrogen@1.2.1` 已发布，`dist-tags.latest = 1.2.1`，带 SLSA provenance（`gitHead=e627f21bf52526c46fc51c59e73bd0681451b862`）；零 `NPM_TOKEN`，由 GitHub OIDC Trusted Publisher 完成。
 - [x] 从 registry 安装验证：`npm install -g --prefix /tmp/npm121 @xiaxia212/hydrogen@1.2.1` 后 `hydrogen version` = `Hydrogen (H) 1.2.1`，`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- [x] GitHub Release：`v1.2.1` 发布，附 npm tarball 与 [RELEASE_NOTES_1.2.1.md](RELEASE_NOTES_1.2.1.md)。
 - 备注：workflow 中 `actions/checkout@v4` / `actions/setup-node@v4` 触发 Node.js 20 运行时弃用警告（GitHub 强制在 Node 24 运行，非阻塞）；后续可升级 action 大版本。
 
 ## 0. 发布前必须全部为 PASS
