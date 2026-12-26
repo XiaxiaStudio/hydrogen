@@ -12,7 +12,7 @@
 - **自编译链**：`hc_x1==hc_x2==hc_x3`（**1,905,215 字节、mode 755、sha256 `b85bca5ef1a0064219ec5bbce8bf07502ef02a8abae7910bba66bdf59c25f921`**；stage1 3.43s、stage2 36.19s、stage3 36.18s、RSS≈300MB）；各阶段编译 hello/impl/alias/GC/参数夹具输出与金标一致。
 - **完整前端**：`check_dump.hydro` 仍可由 stage0/stage1 hc 编译且同一 **1,955,295 B、sha256 `a375fb1a…`**；官方 330/330、全语料 993/993 check JSON 逐字节一致（hc-built 前端 18.6s）。
 - **限制**：trait/泛型 impl/泛型方法/泛型 fn/struct/enum、内建类型 impl、`Self` 类型、闭包/迭代器、Map/Set/Box、FFI、线程/原子、format/assert/read_line、聚合整体打印/更多内建方法等仍缺；接收者推断依赖 AST 类型 peek（未覆盖特殊表达式会落入未支持错误）；保守 GC 256MiB 固定堆等既有差异；预编译二进制仍为 C++ 参考编译器。
-- 发布：待 `v1.4.5` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- 发布（2026-12-27）：tag `v1.4.5`（commit `7ea295d`）触发 Actions run [52025413887](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52025413887) 成功；npm `@xiaxia212/hydrogen@1.4.5`（`latest=1.4.5`，SLSA provenance，gitHead `7ea295d3…`；传播延迟后重查/安装通过）、GitHub Release `v1.4.5` 附 `xiaxia212-hydrogen-1.4.5.tgz`；selfhost-checks run [52025405813](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52025405813) success；本地 `/tmp/hbuild145/hydrogen` 回归 618/618、tooling 46/46。
 
 ## 1.4.4 M2：>8 参数、Array.sort 与完整 H 前端可由 hc 编译（2026-12-27）
 

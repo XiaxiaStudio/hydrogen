@@ -8,8 +8,8 @@
 - [x] 版本号同步 `1.4.4` → `1.4.5`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
 - [x] 扩展：impl 固有方法/self/静态关联函数（用户 struct/enum/别名，值语义/只读 self/接收者推断/>8 总参数/unsafe/重复/非法调用诊断）+ 非泛型 type alias（链式/前向/环检测/构造器/模式/impl 目标/import）；新增 4 正夹具 + `_impl_lib` helper + 10 负夹具；`hc.hydro` 10965 行。
 - [x] 验证：`run_hc_checks.py` **569/569**；fmt 143 文件；M1 全语料 **993/993**（lexer/parser/AST/check）；`run_tests.py` 618/618；tooling 46/46；自编译 `hc_x1==hc_x2==hc_x3`（1,905,215 B，sha256 `b85bca5e…`）；check_dump 仍同 sha `a375fb1a…` 且 330/330 + 993/993。
-- [ ] 发布：`v1.4.5` tag 触发 npm 1.4.5 provenance + GitHub Release（待验证）。
-- [ ] registry 安装验证：待 `v1.4.5` 发布后执行。
+- [x] 发布：tag `v1.4.5`（commit `7ea295d`）触发 Actions run [52025413887](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52025413887) 成功；`@xiaxia212/hydrogen@1.4.5`（latest、provenance，gitHead `7ea295d3…`）+ GitHub Release `v1.4.5` 附 tarball；selfhost-checks run 52025405813 success。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm145 @xiaxia212/hydrogen@1.4.5` → version=1.4.5、hello 正常；本地 `/tmp/hbuild145/hydrogen` 618/618、tooling 46/46。
 
 ## 1.4.4 M2：>8 参数、Array.sort 与完整 H 前端编译（2026-12-27）
 

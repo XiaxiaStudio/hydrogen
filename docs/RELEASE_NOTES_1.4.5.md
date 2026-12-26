@@ -21,6 +21,11 @@
 - 缺 traits/trait impl、泛型 fn/struct/enum/impl/方法、内建/原始类型 impl、`Self` 类型、闭包/迭代器、Map/Set/Box、type alias 泛型、FFI、线程/原子、format/assert/read_line、sin/cos 等、聚合整体打印/排序；接收者推断依赖 AST 静态类型 peek；保守 GC 256MiB 固定堆/单线程/raw_alloc 不作为根。
 - 指针布局非 repr(C)/packed；import 循环拒绝；类型检查为子集检查器，非全部参考 sema 诊断；预编译二进制仍为 C++ 参考编译器；M2 全量门禁/1.5.0、x86_64/Windows 与 M3 语言增量待做。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.5` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release 与 registry 安装验证结果。
+- **发布提交/tag**：commit `7ea295d` / tag `v1.4.5`。
+- **GitHub Actions**：npm-publish run [52025413887](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52025413887) 成功；selfhost-checks run [52025405813](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52025405813) success。
+- **npm**：`@xiaxia212/hydrogen@1.4.5`，`dist-tags.latest = 1.4.5`，SLSA provenance，gitHead `7ea295d3878eb98daebdc29df18a5994d25f6e9b`（传播延迟后重查可见）。
+- **GitHub Release**：`v1.4.5`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.5），资产 `xiaxia212-hydrogen-1.4.5.tgz`。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm145 @xiaxia212/hydrogen@1.4.5` → `hydrogen version`=1.4.5，`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild145/hydrogen`：`run_tests.py` 618/618、tooling 46/46。
