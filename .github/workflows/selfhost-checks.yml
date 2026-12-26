@@ -1,0 +1,41 @@
+name: Selfhost H frontend checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  m1-frontend:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build stage0 compiler
+        run: |
+          make -j"$(nproc)"
+          ./build/hydrogen version
+
+      - name: H lexer differential
+        run: python3 tests/selfhost/run_lexer_checks.py
+
+      - name: H diagnostics JSON differential
+        run: python3 tests/selfhost/run_diag_checks.py
+
+      - name: H parser differential
+        run: python3 tests/selfhost/run_parser_checks.py
+
+      - name: H AST structural differential
+        run: python3 tests/selfhost/run_ast_checks.py
+
+      - name: Parser mutation fuzz
+        run: python3 tests/selfhost/run_fuzz_checks.py --count 300
+
+      - name: H sema/check JSON (330 fixtures + full corpus 862)
+        run: python3 tests/selfhost/run_check_checks.py --full-corpus
