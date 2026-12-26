@@ -1,0 +1,370 @@
+// Differential `check --message-format=json` driver for the H frontend.
+//
+// Usage: check_h check --message-format=json <relpath>
+//
+// Loads the root file and its transitive imports (depth-first, like
+// loadFile in src/main.cpp), parses each with the H parser and runs the H
+// semantic analysis. Output/exit codes match the C++ reference.
+
+import "parser.hydro"
+import "diag.hydro"
+import "sema.hydro"
+
+struct Loader {
+    files: Array<LoadedFile>,
+    loaded: Array<String>,
+    failed: Bool,
+    err_line: Int,
+    err_col: Int,
+    err_message: String,
+    err_file: String,
+}
+
+fn cwd_path() -> String {
+    match env("PWD") {
+        Option::Some(p) => {
+            if p.len() > 0 {
+                return p
+            }
+        }
+        Option::None => {}
+    }
+    return "."
+}
+
+fn is_abs_path(p: String) -> Bool {
+    return p.len() > 0 && p[0] == "/"
+}
+
+// Lexically normalize an absolute path: collapse //, /./ and /../.
+fn norm_abs_path(p: String) -> String {
+    var parts: Array<String> = []
+    var cur = ""
+    var i = 0
+    while i <= p.len() {
+        if i == p.len() || p[i] == "/" {
+            if cur == ".." {
+                if parts.len() > 0 {
+                    let _pp = parts.pop()
+                }
+            } else if cur != "" && cur != "." {
+                parts.push(cur)
+            }
+            cur = ""
+        } else {
+            cur += p[i]
+        }
+        i += 1
+    }
+    var out = ""
+    var k = 0
+    while k < parts.len() {
+        out += "/" + parts[k]
+        k += 1
+    }
+    if out == "" {
+        return "/"
+    }
+    return out
+}
+
+fn make_abs_path(base_dir: String, rel: String) -> String {
+    if is_abs_path(rel) {
+        return norm_abs_path(rel)
+    }
+    if base_dir == "" {
+        return norm_abs_path(cwd_path() + "/" + rel)
+    }
+    return norm_abs_path(base_dir + "/" + rel)
+}
+
+fn dir_name(p: String) -> String {
+    var i = p.len() - 1
+    while i >= 0 {
+        if p[i] == "/" {
+            if i == 0 {
+                return "/"
+            }
+            return p.slice(0, i)
+        }
+        i -= 1
+    }
+    return "."
+}
+
+fn base_name(p: String) -> String {
+    var i = p.len() - 1
+    while i >= 0 {
+        if p[i] == "/" {
+            return p.slice(i + 1, p.len())
+        }
+        i -= 1
+    }
+    return p
+}
+
+fn has_extension(p: String) -> Bool {
+    let b = base_name(p)
+    var i = b.len() - 1
+    while i >= 0 {
+        if b[i] == "." {
+            return i > 0
+        }
+        i -= 1
+    }
+    return false
+}
+
+fn import_path_with_ext(p: String) -> String {
+    if has_extension(p) {
+        return p
+    }
+    return p + ".hydro"
+}
+
+fn read_text_or_empty(path: String) -> String {
+    match read_file(path) {
+        Result::Ok(s) => {
+            return s
+        }
+        Result::Err(e) => {
+            return ""
+        }
+    }
+}
+
+fn source_line_at(path: String, line: Int) -> String {
+    if line <= 0 {
+        return ""
+    }
+    let s = read_text_or_empty(path)
+    var cur = 1
+    var start = 0
+    var i = 0
+    while i <= s.len() {
+        if i == s.len() || s[i] == "\n" {
+            if cur == line {
+                var e = i
+                if e > start && s[e - 1] == "\r" {
+                    e -= 1
+                }
+                return s.slice(start, e)
+            }
+            cur += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn loader_err(l: *mut Loader, file: String, line: Int, col: Int, msg: String) {
+    unsafe {
+        (*l).failed = true
+        (*l).err_file = file
+        (*l).err_line = line
+        (*l).err_col = col
+        (*l).err_message = msg
+    }
+}
+
+fn already_loaded(l: *mut Loader, path: String) -> Bool {
+    unsafe {
+        var i = 0
+        while i < (*l).loaded.len() {
+            if (*l).loaded[i] == path {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn load_one(l: *mut Loader, raw_path: String, depth: Int) {
+    if unsafe { (*l).failed } {
+        return
+    }
+    if depth > 256 {
+        loader_err(l, raw_path, 1, 1, "import nesting too deep (limit 256)")
+        return
+    }
+    let canon = make_abs_path("", raw_path)
+    // The root path is reported as given for a missing file; imports are
+    // already resolved to canonical paths before reaching here.
+    let text = match read_file(raw_path) {
+        Result::Ok(s) => s
+        Result::Err(e) => {
+            if unsafe { (*l).failed } {
+                return
+            }
+            loader_err(l, raw_path, 1, 1, "file not found")
+            return
+        }
+    }
+    if already_loaded(l, canon) {
+        return
+    }
+    unsafe {
+        (*l).loaded.push(canon)
+    }
+    let out = parse_source(text)
+    if !out.ok {
+        loader_err(l, canon, out.err_line, out.err_col, out.err_message)
+        free_parse_outcome(out)
+        return
+    }
+    unsafe {
+        (*l).files.push(LoadedFile {
+                path: canon,
+                arena: out.arena,
+                cap: out.arena_cap,
+                strings: out.strings,
+                floats: out.floats,
+                root: out.root,
+            })
+    }
+    // Imports of this file, in source order.
+    var imports: Array<String> = []
+    var imp_lines: Array<Int> = []
+    var imp_cols: Array<Int> = []
+    unsafe {
+        let arena = out.arena
+        let imps = ast_get(arena, out.root, PROG_IMPORTS)
+        var cur = imps
+        while cur != 0 {
+            let node = ast_get(arena, cur, L_VALUE)
+            let si = ast_get(arena, node, IMP_PATH)
+            imports.push(out.strings[si])
+            imp_lines.push(ast_line(arena, node))
+            imp_cols.push(ast_col(arena, node))
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    let dir = dir_name(canon)
+    var k = 0
+    while k < imports.len() {
+        let imp = imports[k]
+        if imp == "" {
+            loader_err(l, canon, imp_lines[k], imp_cols[k], "empty import path")
+            return
+        }
+        let rel = import_path_with_ext(imp)
+        var target = ""
+        var found = false
+        let cand1 = make_abs_path(dir, rel)
+        if file_readable(cand1) {
+            target = cand1
+            found = true
+        } else {
+            let cand2 = make_abs_path(cwd_path(), rel)
+            if file_readable(cand2) {
+                target = cand2
+                found = true
+            } else {
+                let cand3 = make_abs_path(cwd_path() + "/src", rel)
+                if file_readable(cand3) {
+                    target = cand3
+                    found = true
+                }
+            }
+        }
+        if !found {
+            loader_err(l, canon, imp_lines[k], imp_cols[k], "cannot resolve import '" + imp + "'")
+            return
+        }
+        load_one(l, target, depth + 1)
+        k += 1
+    }
+}
+
+fn file_readable(path: String) -> Bool {
+    match read_file(path) {
+        Result::Ok(s) => {
+            // Directories read as empty strings; treat an empty file as
+            // readable (imports are never directories in the corpus).
+            return true
+        }
+        Result::Err(e) => {
+            return false
+        }
+    }
+}
+
+fn print_diag(file: String, line: Int, col: Int, msg: String) {
+    let src = source_line_at(file, line)
+    let j = format_diagnostic_json(file, line, col, msg, src)
+    var k = 0
+    while k < j.len() && j[k] != "\n" {
+        k += 1
+    }
+    eprintln("{}", j.slice(0, k))
+}
+
+fn main() -> Int {
+    let argv = args()
+    var i = 1
+    var input = ""
+    var check_cmd = false
+    var json = false
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "check" {
+            check_cmd = true
+        } else if a == "--message-format=json" || a == "--message-format" {
+            json = true
+            if a == "--message-format" {
+                i += 1
+            }
+        } else if a.starts_with("--message-format=") {
+            if a.slice(17, a.len()) == "json" {
+                json = true
+            }
+        } else if a.starts_with("-") {
+            eprintln("hydrogen: unknown check option '{}'", a)
+            return 2
+        } else {
+            if input != "" {
+                eprintln("hydrogen: check accepts at most one input file")
+                return 2
+            }
+            input = a
+        }
+        i += 1
+    }
+    if !check_cmd && input == "" && argv.len() > 1 && !argv[1].starts_with("-") {
+        // Allow invoking as `check_h <path>` for local debugging.
+        input = argv[1]
+    } else if !check_cmd && input == "" {
+        // Permit `check_h <path>` too.
+        if argv.len() >= 2 && !argv[1].starts_with("-") {
+            input = argv[1]
+        }
+    }
+    if input == "" {
+        eprintln("hydrogen: check requires an input file or a hydrogen.toml project")
+        return 2
+    }
+    var st = Loader {
+        files: [],
+        loaded: [],
+        failed: false,
+        err_line: 0,
+        err_col: 0,
+        err_message: "",
+        err_file: "",
+    }
+    let lp = addr_of_mut(st)
+    load_one(lp, input, 0)
+    if unsafe { (*lp).failed } {
+        print_diag(unsafe { (*lp).err_file }, unsafe { (*lp).err_line }, unsafe { (*lp).err_col }, unsafe { (*lp).err_message })
+        return 1
+    }
+    let res = run_sema(unsafe { (*lp).files })
+    if !res.ok {
+        print_diag(res.file, res.line, res.col, res.message)
+        return 1
+    }
+    println("ok: {}", input)
+    return 0
+}

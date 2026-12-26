@@ -1,0 +1,1004 @@
+// Hydrogen 2.0 self-hosted compiler frontend: semantic type arena.
+//
+// Types are immutable nodes in a flat `Int` arena (id 0 = none). Composite
+// types carry their arguments in a shared Int argument arena and trait bounds
+// in a shared bound arena. Type variables hold a binding slot used by type
+// inference; all other nodes are immutable. Mirrors src/types.hpp/cpp.
+
+const TA_STRIDE = 20
+
+// Type node slots.
+const TS_KIND = 0
+const TS_DEF = 1
+const TS_ARGS = 2
+const TS_ARGC = 3
+const TS_RET = 4
+const TS_NAME = 5
+const TS_OWNER = 6
+const TS_INDEX = 7
+const TS_ISMUT = 8
+const TS_BOUNDS = 9
+const TS_BOUNDC = 10
+const TS_BASE = 11
+const TS_ASSOC = 12
+const TS_ASSOCIDX = 13
+const TS_VAR = 14
+const TS_LOC_LINE = 15
+const TS_LOC_COL = 16
+const TS_LOC_FILE = 17
+const TS_ATOMIC = 18
+
+// Type kinds (mirrors TypeKind).
+const YT_INT = 1
+const YT_FLOAT = 2
+const YT_BOOL = 3
+const YT_STRING = 4
+const YT_UNIT = 5
+const YT_NEVER = 6
+const YT_STRUCT = 7
+const YT_ENUM = 8
+const YT_ARRAY = 9
+const YT_BOX = 10
+const YT_MAP = 11
+const YT_SET = 12
+const YT_FUNCTION = 13
+const YT_TYPEPARAM = 14
+const YT_TYPEVAR = 15
+const YT_DYN = 16
+const YT_RANGE = 17
+const YT_CHANNEL = 18
+const YT_JOINHANDLE = 19
+const YT_JSON = 20
+const YT_ITERATOR = 21
+const YT_MUTEX = 22
+const YT_MUTEXGUARD = 23
+const YT_RWLOCK = 24
+const YT_RWREADGUARD = 25
+const YT_RWWRITEGUARD = 26
+const YT_CONDVAR = 27
+const YT_ONCE = 28
+const YT_POINTER = 29
+const YT_ATOMIC = 30
+const YT_ORDERING = 31
+const YT_PROJECTION = 32
+const YT_UNKNOWN = 33
+
+// Atomic kinds (AtomicKind).
+const AK_BOOL = 0
+const AK_U8 = 1
+const AK_U16 = 2
+const AK_U32 = 3
+const AK_U64 = 4
+const AK_USIZE = 5
+
+const TA_MAX_TYPES = 524288
+const TA_MAX_ARGS = 2097152
+const TA_MAX_BOUNDS = 524288
+const TA_PRIM_COUNT = 64
+
+struct TypeArena {
+    mem: *mut Int,
+    next: Int,
+    cap: Int,
+    args: *mut Int,
+    args_next: Int,
+    args_cap: Int,
+    bnds: *mut Int,
+    bnds_next: Int,
+    bnds_cap: Int,
+    prims: *mut Int,
+    strs: Array<String>,
+}
+
+fn new_type_arena() -> TypeArena {
+    let mem = unsafe { raw_alloc(TA_MAX_TYPES * TA_STRIDE * 8) }
+    let args = unsafe { raw_alloc(TA_MAX_ARGS * 8) }
+    let bnds = unsafe { raw_alloc(TA_MAX_BOUNDS * 8) }
+    let prims = unsafe { raw_alloc(TA_PRIM_COUNT * 8) } as *mut Int
+    var k = 0
+    while k < TA_PRIM_COUNT {
+        unsafe {
+            *(prims.add(k)) = 0
+        }
+        k += 1
+    }
+    return TypeArena {
+        mem: mem as *mut Int,
+        next: 1,
+        cap: TA_MAX_TYPES,
+        args: args as *mut Int,
+        args_next: 0,
+        args_cap: TA_MAX_ARGS,
+        bnds: bnds as *mut Int,
+        bnds_next: 0,
+        bnds_cap: TA_MAX_BOUNDS,
+        prims: prims,
+        strs: [""],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw arena access
+// ---------------------------------------------------------------------------
+
+unsafe fn tget(ta: *mut TypeArena, id: Int, slot: Int) -> Int {
+    if id <= 0 {
+        return 0
+    }
+    return *( (*ta).mem.add(id * TA_STRIDE + slot))
+}
+
+unsafe fn tset(ta: *mut TypeArena, id: Int, slot: Int, v: Int) {
+    if id <= 0 {
+        return
+    }
+    *( (*ta).mem.add(id * TA_STRIDE + slot)) = v
+}
+
+fn tkind(ta: *mut TypeArena, id: Int) -> Int {
+    if id <= 0 {
+        return 0
+    }
+    return unsafe { tget(ta, id, TS_KIND) }
+}
+
+fn targs_get(ta: *mut TypeArena, id: Int, i: Int) -> Int {
+    let n = unsafe { tget(ta, id, TS_ARGC) }
+    if i < 0 || i >= n {
+        return 0
+    }
+    let base = unsafe { tget(ta, id, TS_ARGS) }
+    return unsafe {*( (*ta).args.add(base + i)) }
+}
+
+fn targs_count(ta: *mut TypeArena, id: Int) -> Int {
+    return unsafe { tget(ta, id, TS_ARGC) }
+}
+
+fn targs_copy(ta: *mut TypeArena, id: Int) -> Array<Int> {
+    var out: Array<Int> = []
+    let n = unsafe { tget(ta, id, TS_ARGC) }
+    let base = unsafe { tget(ta, id, TS_ARGS) }
+    var i = 0
+    while i < n {
+        out.push(unsafe {*( (*ta).args.add(base + i)) })
+        i += 1
+    }
+    return out
+}
+
+fn tbounds_get(ta: *mut TypeArena, id: Int, i: Int) -> Int {
+    let n = unsafe { tget(ta, id, TS_BOUNDC) }
+    if i < 0 || i >= n {
+        return 0
+    }
+    let base = unsafe { tget(ta, id, TS_BOUNDS) }
+    return unsafe {*( (*ta).bnds.add(base + i)) }
+}
+
+fn tbounds_count(ta: *mut TypeArena, id: Int) -> Int {
+    return unsafe { tget(ta, id, TS_BOUNDC) }
+}
+
+fn tbounds_copy(ta: *mut TypeArena, id: Int) -> Array<Int> {
+    var out: Array<Int> = []
+    let n = unsafe { tget(ta, id, TS_BOUNDC) }
+    let base = unsafe { tget(ta, id, TS_BOUNDS) }
+    var i = 0
+    while i < n {
+        out.push(unsafe {*( (*ta).bnds.add(base + i)) })
+        i += 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// String interning (shared by the semantic tables)
+// ---------------------------------------------------------------------------
+
+fn intern_str(ta: *mut TypeArena, s: String) -> Int {
+    var i = 1
+    let n = unsafe { (*ta).strs.len() }
+    while i < n {
+        if unsafe { (*ta).strs[i] } == s {
+            return i
+        }
+        i += 1
+    }
+    unsafe {
+        (*ta).strs.push(s)
+        return (*ta).strs.len() - 1
+    }
+}
+
+fn str_of(ta: *mut TypeArena, idx: Int) -> String {
+    if idx < 0 || idx >= unsafe { (*ta).strs.len() } {
+        return ""
+    }
+    return unsafe { (*ta).strs[idx] }
+}
+
+// ---------------------------------------------------------------------------
+// Constructors
+// ---------------------------------------------------------------------------
+
+unsafe fn talloc_raw(ta: *mut TypeArena, kind: Int) -> Int {
+    let id = (*ta).next
+    (*ta).next = id + 1
+    *( (*ta).mem.add(id * TA_STRIDE + TS_KIND)) = kind
+    return id
+}
+
+fn make_prim(ta: *mut TypeArena, kind: Int) -> Int {
+    let cached = unsafe {*( (*ta).prims.add(kind)) }
+    if cached != 0 {
+        return cached
+    }
+    let id = unsafe { talloc_raw(ta, kind) }
+    unsafe {
+        *( (*ta).prims.add(kind)) = id
+    }
+    return id
+}
+
+fn make_atomic(ta: *mut TypeArena, ak: Int) -> Int {
+    let slot = 40 + ak
+    let cached = unsafe {*( (*ta).prims.add(slot)) }
+    if cached != 0 {
+        return cached
+    }
+    let id = unsafe { talloc_raw(ta, YT_ATOMIC) }
+    unsafe {
+        tset(ta, id, TS_ATOMIC, ak)
+        *( (*ta).prims.add(slot)) = id
+    }
+    return id
+}
+
+fn make_ordering(ta: *mut TypeArena) -> Int {
+    return make_prim(ta, YT_ORDERING)
+}
+
+unsafe fn set_args(ta: *mut TypeArena, id: Int, args: Array<Int>) {
+    let n = args.len()
+    let base = (*ta).args_next
+    (*ta).args_next = base + n
+    var i = 0
+    while i < n {
+        *( (*ta).args.add(base + i)) = args[i]
+        i += 1
+    }
+    tset(ta, id, TS_ARGS, base)
+    tset(ta, id, TS_ARGC, n)
+}
+
+unsafe fn set_bounds(ta: *mut TypeArena, id: Int, bounds: Array<Int>) {
+    let n = bounds.len()
+    let base = (*ta).bnds_next
+    (*ta).bnds_next = base + n
+    var i = 0
+    while i < n {
+        *( (*ta).bnds.add(base + i)) = bounds[i]
+        i += 1
+    }
+    tset(ta, id, TS_BOUNDS, base)
+    tset(ta, id, TS_BOUNDC, n)
+}
+
+fn make_args_type(ta: *mut TypeArena, kind: Int, args: Array<Int>) -> Int {
+    let id = unsafe { talloc_raw(ta, kind) }
+    unsafe {
+        set_args(ta, id, args)
+    }
+    return id
+}
+
+fn make_array_type(ta: *mut TypeArena, elem: Int) -> Int {
+    return make_args_type(ta, YT_ARRAY, [elem])
+}
+
+fn make_box_type(ta: *mut TypeArena, elem: Int) -> Int {
+    return make_args_type(ta, YT_BOX, [elem])
+}
+
+fn make_map_type(ta: *mut TypeArena, k: Int, v: Int) -> Int {
+    return make_args_type(ta, YT_MAP, [k, v])
+}
+
+fn make_set_type(ta: *mut TypeArena, elem: Int) -> Int {
+    return make_args_type(ta, YT_SET, [elem])
+}
+
+fn make_channel_type(ta: *mut TypeArena, elem: Int) -> Int {
+    return make_args_type(ta, YT_CHANNEL, [elem])
+}
+
+fn make_iterator_type(ta: *mut TypeArena, elem: Int) -> Int {
+    return make_args_type(ta, YT_ITERATOR, [elem])
+}
+
+fn make_mutex_type(ta: *mut TypeArena, kind: Int, elem: Int) -> Int {
+    return make_args_type(ta, kind, [elem])
+}
+
+fn make_pointer_type(ta: *mut TypeArena, pointee: Int, is_mut: Bool) -> Int {
+    let id = unsafe { talloc_raw(ta, YT_POINTER) }
+    unsafe {
+        set_args(ta, id, [pointee])
+        var mv = 0
+        if is_mut {
+            mv = 1
+        }
+        tset(ta, id, TS_ISMUT, mv)
+    }
+    return id
+}
+
+fn make_function_type(ta: *mut TypeArena, params: Array<Int>, ret: Int) -> Int {
+    let id = unsafe { talloc_raw(ta, YT_FUNCTION) }
+    unsafe {
+        set_args(ta, id, params)
+        tset(ta, id, TS_RET, ret)
+    }
+    return id
+}
+
+fn make_type_var(ta: *mut TypeArena, var_id: Int) -> Int {
+    let id = unsafe { talloc_raw(ta, YT_TYPEVAR) }
+    unsafe {
+        tset(ta, id, TS_INDEX, var_id)
+    }
+    return id
+}
+
+fn make_type_param(ta: *mut TypeArena, owner: Int, index: Int, name: String, bounds: Array<Int>) -> Int {
+    let id = unsafe { talloc_raw(ta, YT_TYPEPARAM) }
+    unsafe {
+        tset(ta, id, TS_OWNER, owner)
+        tset(ta, id, TS_INDEX, index)
+        tset(ta, id, TS_NAME, intern_str(ta, name))
+        set_bounds(ta, id, bounds)
+    }
+    return id
+}
+
+fn make_struct_type(ta: *mut TypeArena, def: Int, name: String, args: Array<Int>) -> Int {
+    let id = unsafe { talloc_raw(ta, YT_STRUCT) }
+    unsafe {
+        tset(ta, id, TS_DEF, def)
+        tset(ta, id, TS_NAME, intern_str(ta, name))
+        set_args(ta, id, args)
+    }
+    return id
+}
+
+fn make_enum_type(ta: *mut TypeArena, def: Int, name: String, args: Array<Int>) -> Int {
+    let id = unsafe { talloc_raw(ta, YT_ENUM) }
+    unsafe {
+        tset(ta, id, TS_DEF, def)
+        tset(ta, id, TS_NAME, intern_str(ta, name))
+        set_args(ta, id, args)
+    }
+    return id
+}
+
+fn make_dyn_type(ta: *mut TypeArena, tr: Int, trait_name: String) -> Int {
+    let id = unsafe { talloc_raw(ta, YT_DYN) }
+    unsafe {
+        tset(ta, id, TS_DEF, tr)
+        tset(ta, id, TS_NAME, intern_str(ta, trait_name))
+    }
+    return id
+}
+
+fn make_projection_type(ta: *mut TypeArena, base: Int, tr: Int, trait_name: String, assoc: String, assoc_idx: Int, bounds: Array<Int>, loc_line: Int, loc_col: Int, loc_file: Int) -> Int {
+    let id = unsafe { talloc_raw(ta, YT_PROJECTION) }
+    unsafe {
+        tset(ta, id, TS_BASE, base)
+        tset(ta, id, TS_DEF, tr)
+        tset(ta, id, TS_NAME, intern_str(ta, trait_name))
+        tset(ta, id, TS_ASSOC, intern_str(ta, assoc))
+        tset(ta, id, TS_ASSOCIDX, assoc_idx)
+        set_bounds(ta, id, bounds)
+        tset(ta, id, TS_LOC_LINE, loc_line)
+        tset(ta, id, TS_LOC_COL, loc_col)
+        tset(ta, id, TS_LOC_FILE, loc_file)
+    }
+    return id
+}
+
+// ---------------------------------------------------------------------------
+// Pruning, tvar occurrence, type params
+// ---------------------------------------------------------------------------
+
+fn prune_type(ta: *mut TypeArena, t_in: Int) -> Int {
+    var t = t_in
+    var guard = 0
+    while t > 0 && tkind(ta, t) == YT_TYPEVAR && guard < 10000 {
+        let b = unsafe { tget(ta, t, TS_VAR) }
+        if b == 0 {
+            return t
+        }
+        t = b
+        guard += 1
+    }
+    return t
+}
+
+fn bind_type_var(ta: *mut TypeArena, v: Int, target: Int) {
+    unsafe {
+        tset(ta, v, TS_VAR, target)
+    }
+}
+
+fn typevar_occurs(ta: *mut TypeArena, id: Int, t_in: Int) -> Bool {
+    let t = prune_type(ta, t_in)
+    if t <= 0 {
+        return false
+    }
+    let k = tkind(ta, t)
+    if k == YT_TYPEVAR {
+        return unsafe { tget(ta, t, TS_INDEX) } == id
+    }
+    if k == YT_PROJECTION {
+        return typevar_occurs(ta, id, unsafe { tget(ta, t, TS_BASE) })
+    }
+    let n = targs_count(ta, t)
+    var i = 0
+    while i < n {
+        if typevar_occurs(ta, id, targs_get(ta, t, i)) {
+            return true
+        }
+        i += 1
+    }
+    if k == YT_FUNCTION {
+        return typevar_occurs(ta, id, unsafe { tget(ta, t, TS_RET) })
+    }
+    return false
+}
+
+fn contains_unbound_tvar(ta: *mut TypeArena, t_in: Int) -> Bool {
+    let t = prune_type(ta, t_in)
+    if t <= 0 {
+        return false
+    }
+    let k = tkind(ta, t)
+    if k == YT_TYPEVAR {
+        return true
+    }
+    if k == YT_FUNCTION {
+        let n = targs_count(ta, t)
+        var j = 0
+        while j < n {
+            if contains_unbound_tvar(ta, targs_get(ta, t, j)) {
+                return true
+            }
+            j += 1
+        }
+        return contains_unbound_tvar(ta, unsafe { tget(ta, t, TS_RET) })
+    }
+    if k == YT_PROJECTION {
+        return contains_unbound_tvar(ta, unsafe { tget(ta, t, TS_BASE) })
+    }
+    let n = targs_count(ta, t)
+    var i = 0
+    while i < n {
+        if contains_unbound_tvar(ta, targs_get(ta, t, i)) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn type_has_typeparam(ta: *mut TypeArena, t_in: Int) -> Bool {
+    let t = prune_type(ta, t_in)
+    if t <= 0 {
+        return false
+    }
+    let k = tkind(ta, t)
+    if k == YT_TYPEPARAM {
+        return true
+    }
+    if k == YT_PROJECTION {
+        return type_has_typeparam(ta, unsafe { tget(ta, t, TS_BASE) })
+    }
+    let n = targs_count(ta, t)
+    var i = 0
+    while i < n {
+        if type_has_typeparam(ta, targs_get(ta, t, i)) {
+            return true
+        }
+        i += 1
+    }
+    if k == YT_FUNCTION {
+        return type_has_typeparam(ta, unsafe { tget(ta, t, TS_RET) })
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Type variable substitution
+// ---------------------------------------------------------------------------
+
+fn tp_key(owner: Int, index: Int) -> Int {
+    return owner * 1000000 + index
+}
+
+fn subst_lookup(keys: Array<Int>, vals: Array<Int>, key: Int) -> Int {
+    var i = 0
+    while i < keys.len() {
+        if keys[i] == key {
+            return vals[i]
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn substitute_type(ta: *mut TypeArena, t_in: Int, keys: Array<Int>, vals: Array<Int>) -> Int {
+    let t = prune_type(ta, t_in)
+    if t <= 0 {
+        return t
+    }
+    let k = tkind(ta, t)
+    if k == YT_TYPEPARAM {
+        let key = tp_key(unsafe { tget(ta, t, TS_OWNER) }, unsafe { tget(ta, t, TS_INDEX) })
+        let hit = subst_lookup(keys, vals, key)
+        if hit != 0 {
+            return hit
+        }
+        return t
+    }
+    if k == YT_STRUCT || k == YT_ENUM {
+        let n = targs_count(ta, t)
+        if n == 0 {
+            return t
+        }
+        var args: Array<Int> = []
+        var changed = false
+        var i = 0
+        while i < n {
+            let a = targs_get(ta, t, i)
+            let na = substitute_type(ta, a, keys, vals)
+            if na != a {
+                changed = true
+            }
+            args.push(na)
+            i += 1
+        }
+        if !changed {
+            return t
+        }
+        if k == YT_STRUCT {
+            return make_struct_type(ta, unsafe { tget(ta, t, TS_DEF) }, str_of(ta, unsafe { tget(ta, t, TS_NAME) }), args)
+        }
+        return make_enum_type(ta, unsafe { tget(ta, t, TS_DEF) }, str_of(ta, unsafe { tget(ta, t, TS_NAME) }), args)
+    }
+    if k == YT_PROJECTION {
+        let base = unsafe { tget(ta, t, TS_BASE) }
+        let nb = substitute_type(ta, base, keys, vals)
+        if nb == base {
+            return t
+        }
+        return make_projection_type(ta, nb, unsafe { tget(ta, t, TS_DEF) }, str_of(ta, unsafe { tget(ta, t, TS_NAME) }), str_of(ta, unsafe { tget(ta, t, TS_ASSOC) }), unsafe { tget(ta, t, TS_ASSOCIDX) }, tbounds_copy(ta, t), unsafe { tget(ta, t, TS_LOC_LINE) }, unsafe { tget(ta, t, TS_LOC_COL) }, unsafe { tget(ta, t, TS_LOC_FILE) })
+    }
+    if k == YT_FUNCTION {
+        let n = targs_count(ta, t)
+        var ps: Array<Int> = []
+        var changed = false
+        var i = 0
+        while i < n {
+            let a = targs_get(ta, t, i)
+            let na = substitute_type(ta, a, keys, vals)
+            if na != a {
+                changed = true
+            }
+            ps.push(na)
+            i += 1
+        }
+        let or = unsafe { tget(ta, t, TS_RET) }
+        let nr = substitute_type(ta, or, keys, vals)
+        if nr != or {
+            changed = true
+        }
+        if !changed {
+            return t
+        }
+        return make_function_type(ta, ps, nr)
+    }
+    // Simple unary/binary containers and pointers.
+    if k == YT_ARRAY || k == YT_BOX || k == YT_CHANNEL || k == YT_ITERATOR || k == YT_SET || k == YT_MUTEX || k == YT_MUTEXGUARD || k == YT_RWLOCK || k == YT_RWREADGUARD || k == YT_RWWRITEGUARD || k == YT_POINTER {
+        let n = targs_count(ta, t)
+        if n == 0 {
+            return t
+        }
+        var args: Array<Int> = []
+        var changed = false
+        var i = 0
+        while i < n {
+            let a = targs_get(ta, t, i)
+            let na = substitute_type(ta, a, keys, vals)
+            if na != a {
+                changed = true
+            }
+            args.push(na)
+            i += 1
+        }
+        if !changed {
+            return t
+        }
+        if k == YT_POINTER {
+            return make_pointer_type(ta, args[0], unsafe { tget(ta, t, TS_ISMUT) } != 0)
+        }
+        return make_args_type(ta, k, args)
+    }
+    if k == YT_MAP {
+        let k0 = targs_get(ta, t, 0)
+        let v0 = targs_get(ta, t, 1)
+        let nk = substitute_type(ta, k0, keys, vals)
+        let nv = substitute_type(ta, v0, keys, vals)
+        if nk == k0 && nv == v0 {
+            return t
+        }
+        return make_map_type(ta, nk, nv)
+    }
+    return t
+}
+
+// ---------------------------------------------------------------------------
+// Unification
+// ---------------------------------------------------------------------------
+
+fn unify_types(ta: *mut TypeArena, a_in: Int, b_in: Int) -> Bool {
+    let a = prune_type(ta, a_in)
+    let b = prune_type(ta, b_in)
+    if a <= 0 || b <= 0 {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    let ka = tkind(ta, a)
+    let kb = tkind(ta, b)
+    if ka == YT_TYPEVAR {
+        if kb == YT_TYPEVAR && unsafe { tget(ta, a, TS_INDEX) } == unsafe { tget(ta, b, TS_INDEX) } {
+            return true
+        }
+        if typevar_occurs(ta, unsafe { tget(ta, a, TS_INDEX) }, b) {
+            return false
+        }
+        bind_type_var(ta, a, b)
+        return true
+    }
+    if kb == YT_TYPEVAR {
+        if typevar_occurs(ta, unsafe { tget(ta, b, TS_INDEX) }, a) {
+            return false
+        }
+        bind_type_var(ta, b, a)
+        return true
+    }
+    if ka == YT_UNKNOWN || kb == YT_UNKNOWN {
+        return true
+    }
+    if ka != kb {
+        return false
+    }
+    if ka == YT_INT || ka == YT_FLOAT || ka == YT_BOOL || ka == YT_STRING || ka == YT_UNIT || ka == YT_NEVER || ka == YT_JSON || ka == YT_RANGE || ka == YT_JOINHANDLE || ka == YT_CONDVAR || ka == YT_ONCE || ka == YT_ORDERING {
+        return true
+    }
+    if ka == YT_TYPEPARAM {
+        return unsafe { tget(ta, a, TS_OWNER) } == unsafe { tget(ta, b, TS_OWNER) } && unsafe { tget(ta, a, TS_INDEX) } == unsafe { tget(ta, b, TS_INDEX) }
+    }
+    if ka == YT_DYN {
+        return unsafe { tget(ta, a, TS_DEF) } == unsafe { tget(ta, b, TS_DEF) }
+    }
+    if ka == YT_ATOMIC {
+        return unsafe { tget(ta, a, TS_ATOMIC) } == unsafe { tget(ta, b, TS_ATOMIC) }
+    }
+    if ka == YT_PROJECTION {
+        if unsafe { tget(ta, a, TS_DEF) } != unsafe { tget(ta, b, TS_DEF) } || unsafe { tget(ta, a, TS_ASSOC) } != unsafe { tget(ta, b, TS_ASSOC) } {
+            return false
+        }
+        return unify_types(ta, unsafe { tget(ta, a, TS_BASE) }, unsafe { tget(ta, b, TS_BASE) })
+    }
+    if ka == YT_STRUCT || ka == YT_ENUM {
+        if unsafe { tget(ta, a, TS_DEF) } != unsafe { tget(ta, b, TS_DEF) } {
+            return false
+        }
+    }
+    if ka == YT_POINTER {
+        if unsafe { tget(ta, a, TS_ISMUT) } != unsafe { tget(ta, b, TS_ISMUT) } {
+            return false
+        }
+    }
+    let na = targs_count(ta, a)
+    let nb = targs_count(ta, b)
+    if na != nb {
+        return false
+    }
+    var i = 0
+    while i < na {
+        if !unify_types(ta, targs_get(ta, a, i), targs_get(ta, b, i)) {
+            return false
+        }
+        i += 1
+    }
+    if ka == YT_FUNCTION {
+        return unify_types(ta, unsafe { tget(ta, a, TS_RET) }, unsafe { tget(ta, b, TS_RET) })
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Type pattern matching (impl targets / trait matching)
+// ---------------------------------------------------------------------------
+
+fn match_type_pattern(ta: *mut TypeArena, pattern_in: Int, concrete_in: Int, keys: *mut Array<Int>, vals: *mut Array<Int>) -> Bool {
+    let pattern = prune_type(ta, pattern_in)
+    let concrete = prune_type(ta, concrete_in)
+    if pattern <= 0 || concrete <= 0 {
+        return false
+    }
+    let kp = tkind(ta, pattern)
+    let kc = tkind(ta, concrete)
+    if kp == YT_TYPEPARAM {
+        let key = tp_key(unsafe { tget(ta, pattern, TS_OWNER) }, unsafe { tget(ta, pattern, TS_INDEX) })
+        var i = 0
+        while i < unsafe { (*keys).len() } {
+            if unsafe { (*keys)[i] } == key {
+                return unify_types(ta, unsafe { (*vals)[i] }, concrete)
+            }
+            i += 1
+        }
+        unsafe {
+            (*keys).push(key)
+            (*vals).push(concrete)
+        }
+        return true
+    }
+    if kp == YT_TYPEVAR {
+        // Fresh type variables inside a pattern are not binders; unify.
+        return unify_types(ta, pattern, concrete)
+    }
+    if kp != kc {
+        return false
+    }
+    if kp == YT_STRUCT || kp == YT_ENUM {
+        if unsafe { tget(ta, pattern, TS_DEF) } != unsafe { tget(ta, concrete, TS_DEF) } {
+            return false
+        }
+    }
+    if kp == YT_ATOMIC {
+        if unsafe { tget(ta, pattern, TS_ATOMIC) } != unsafe { tget(ta, concrete, TS_ATOMIC) } {
+            return false
+        }
+    }
+    if kp == YT_DYN {
+        return unsafe { tget(ta, pattern, TS_DEF) } == unsafe { tget(ta, concrete, TS_DEF) }
+    }
+    if kp == YT_TYPEPARAM {
+        return false
+    }
+    if kp == YT_PROJECTION {
+        if unsafe { tget(ta, pattern, TS_DEF) } != unsafe { tget(ta, concrete, TS_DEF) } || unsafe { tget(ta, pattern, TS_ASSOC) } != unsafe { tget(ta, concrete, TS_ASSOC) } {
+            return false
+        }
+        return match_type_pattern(ta, unsafe { tget(ta, pattern, TS_BASE) }, unsafe { tget(ta, concrete, TS_BASE) }, keys, vals)
+    }
+    let np = targs_count(ta, pattern)
+    let nc = targs_count(ta, concrete)
+    if np != nc {
+        return false
+    }
+    var i = 0
+    while i < np {
+        if !match_type_pattern(ta, targs_get(ta, pattern, i), targs_get(ta, concrete, i), keys, vals) {
+            return false
+        }
+        i += 1
+    }
+    if kp == YT_FUNCTION {
+        return match_type_pattern(ta, unsafe { tget(ta, pattern, TS_RET) }, unsafe { tget(ta, concrete, TS_RET) }, keys, vals)
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Type printing
+// ---------------------------------------------------------------------------
+
+fn atomic_kind_name(ak: Int) -> String {
+    if ak == AK_BOOL {
+        return "AtomicBool"
+    }
+    if ak == AK_U8 {
+        return "AtomicU8"
+    }
+    if ak == AK_U16 {
+        return "AtomicU16"
+    }
+    if ak == AK_U32 {
+        return "AtomicU32"
+    }
+    if ak == AK_U64 {
+        return "AtomicU64"
+    }
+    if ak == AK_USIZE {
+        return "AtomicUsize"
+    }
+    return "AtomicU32"
+}
+
+fn atomic_kind_from_name(name: String) -> Int {
+    if name == "AtomicBool" {
+        return AK_BOOL
+    }
+    if name == "AtomicU8" {
+        return AK_U8
+    }
+    if name == "AtomicU16" {
+        return AK_U16
+    }
+    if name == "AtomicU32" {
+        return AK_U32
+    }
+    if name == "AtomicU64" {
+        return AK_U64
+    }
+    if name == "AtomicUsize" {
+        return AK_USIZE
+    }
+    return -1
+}
+
+fn type_args_to_string(ta: *mut TypeArena, id: Int) -> String {
+    var out = "<"
+    let n = targs_count(ta, id)
+    var i = 0
+    while i < n {
+        if i > 0 {
+            out += ", "
+        }
+        out += type_to_string(ta, targs_get(ta, id, i))
+        i += 1
+    }
+    out += ">"
+    return out
+}
+
+fn type_to_string(ta: *mut TypeArena, t_in: Int) -> String {
+    let t = prune_type(ta, t_in)
+    if t <= 0 {
+        return "<unknown>"
+    }
+    let k = tkind(ta, t)
+    if k == YT_INT {
+        return "Int"
+    }
+    if k == YT_FLOAT {
+        return "Float"
+    }
+    if k == YT_BOOL {
+        return "Bool"
+    }
+    if k == YT_STRING {
+        return "String"
+    }
+    if k == YT_UNIT {
+        return "Unit"
+    }
+    if k == YT_NEVER {
+        return "Never"
+    }
+    if k == YT_RANGE {
+        return "Range"
+    }
+    if k == YT_JOINHANDLE {
+        return "JoinHandle"
+    }
+    if k == YT_JSON {
+        return "Json"
+    }
+    if k == YT_CONDVAR {
+        return "Condvar"
+    }
+    if k == YT_ONCE {
+        return "Once"
+    }
+    if k == YT_ORDERING {
+        return "Ordering"
+    }
+    if k == YT_ATOMIC {
+        return atomic_kind_name(unsafe { tget(ta, t, TS_ATOMIC) })
+    }
+    if k == YT_TYPEPARAM {
+        let nm = str_of(ta, unsafe { tget(ta, t, TS_NAME) })
+        if nm != "" {
+            return nm
+        }
+        return "T" + str(unsafe { tget(ta, t, TS_INDEX) })
+    }
+    if k == YT_TYPEVAR {
+        return "_" + str(unsafe { tget(ta, t, TS_INDEX) })
+    }
+    if k == YT_UNKNOWN {
+        return "<unknown>"
+    }
+    if k == YT_DYN {
+        return "dyn " + str_of(ta, unsafe { tget(ta, t, TS_NAME) })
+    }
+    if k == YT_PROJECTION {
+        let b = prune_type(ta, unsafe { tget(ta, t, TS_BASE) })
+        return type_to_string(ta, b) + "::" + str_of(ta, unsafe { tget(ta, t, TS_ASSOC) })
+    }
+    if k == YT_MUTEX {
+        return "Mutex" + type_args_to_string(ta, t)
+    }
+    if k == YT_MUTEXGUARD {
+        return "MutexGuard" + type_args_to_string(ta, t)
+    }
+    if k == YT_RWLOCK {
+        return "RwLock" + type_args_to_string(ta, t)
+    }
+    if k == YT_RWREADGUARD {
+        return "RwReadGuard" + type_args_to_string(ta, t)
+    }
+    if k == YT_RWWRITEGUARD {
+        return "RwWriteGuard" + type_args_to_string(ta, t)
+    }
+    if k == YT_CHANNEL {
+        return "Channel" + type_args_to_string(ta, t)
+    }
+    if k == YT_ITERATOR {
+        return "Iterator" + type_args_to_string(ta, t)
+    }
+    if k == YT_POINTER {
+        let is_mut = unsafe { tget(ta, t, TS_ISMUT) } != 0
+        let pointee = targs_get(ta, t, 0)
+        if is_mut {
+            return "*mut " + type_to_string(ta, pointee)
+        }
+        return "*const " + type_to_string(ta, pointee)
+    }
+    if k == YT_ARRAY {
+        return "Array" + type_args_to_string(ta, t)
+    }
+    if k == YT_BOX {
+        return "Box" + type_args_to_string(ta, t)
+    }
+    if k == YT_MAP {
+        return "Map" + type_args_to_string(ta, t)
+    }
+    if k == YT_SET {
+        return "Set" + type_args_to_string(ta, t)
+    }
+    if k == YT_STRUCT || k == YT_ENUM {
+        let nm = str_of(ta, unsafe { tget(ta, t, TS_NAME) })
+        if nm == "" {
+            if k == YT_STRUCT {
+                return "<struct>"
+            }
+            return "<enum>"
+        }
+        if targs_count(ta, t) == 0 {
+            return nm
+        }
+        return nm + type_args_to_string(ta, t)
+    }
+    if k == YT_FUNCTION {
+        var out = "fn("
+        let n = targs_count(ta, t)
+        var i = 0
+        while i < n {
+            if i > 0 {
+                out += ", "
+            }
+            out += type_to_string(ta, targs_get(ta, t, i))
+            i += 1
+        }
+        out += ") -> " + type_to_string(ta, unsafe { tget(ta, t, TS_RET) })
+        return out
+    }
+    return "<unknown>"
+}
