@@ -1,0 +1,12 @@
+{
+  "id": "project-mode",
+  "title": "项目模式：hydrogen.toml、src/ 导入与入口",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10,
+  "command": ["run"],
+  "solution_path": "main.hydro"
+}

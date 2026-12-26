@@ -1,0 +1,11 @@
+trim='Hydrogen' len=8
+upper=HYDROGEN lower=hydrogen
+starts=true ends=true contains=true
+split=[a, b, c] replace=baNANA repeat=abab
+parse=Some(42) Some(2.5) bad=None
+word bytes=6 pieces=6 loop=6
+first=h first_len=1
+zero_to_three=hé
+cjk bytes=6 loop=6
+e_acute bytes=2 equals_e=false
+byte_at_1_len=1

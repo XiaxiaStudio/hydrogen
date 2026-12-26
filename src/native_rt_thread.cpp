@@ -194,6 +194,12 @@ void emitNativeThreadRuntime(Asm& a) {
         a.str(X9, X21, H_TS_STACK_SIZE);
         a.add(X23, X22, X9);  // stack top (page aligned, hence 16-byte aligned)
 
+        // Count the child as live before clone(2) so it can never decrement
+        // before the increment is visible. h_rt_live_inc atomically adds 1
+        // to h_thread_count (the GC's "no worker alive" gate); the clone
+        // failure path below undoes it and every worker exit path decrements.
+        a.bl("h_rt_live_inc");
+
         // clone(flags, stack_top, 0, state, 0). The child resumes after svc
         // with x0 == 0 and SP == stack_top; the parent receives the child tid.
         // CLONE_SETTLS installs state into the child's TPIDR_EL0.
@@ -237,6 +243,10 @@ void emitNativeThreadRuntime(Asm& a) {
         a.stlr(X1, X10);
         a.addi(X0, X9, H_TS_DONE);
         a.bl("h_rt_thread__wake");
+        // The closure is done and the result/done flag is published; nothing
+        // touches the H heap from here on. Drop out of the live-worker count
+        // so the main thread's collector may run again.
+        a.bl("h_rt_live_dec");
         a.movz(X0, 0);
         a.movz(X8, 93);  // exit (thread)
         a.svc(0);
@@ -245,6 +255,7 @@ void emitNativeThreadRuntime(Asm& a) {
 
         // ---- failure paths (no lock is held) ---------------------------
         a.bind(cloneFail);
+        a.bl("h_rt_live_dec");  // undo the pre-clone increment
         restoreRegs(a, {X19, X21, X22, X23});
         a.movAbs(X0, msgCloneFail);
         a.addi(X0, X0, 8);

@@ -1,0 +1,11 @@
+{
+  "id": "datetime-calendar",
+  "title": "stdlib/datetime：ISO-8601 与日历计算",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10,
+  "copy_from_repo": ["stdlib/datetime.hydro"]
+}

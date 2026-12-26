@@ -1,0 +1,38 @@
+// 第 2 章：Array、Map、Set 的常用操作。
+fn main() -> Int {
+    // Array：修改方法要求接收者是可变变量。
+    var xs = [3, 1, 2]
+    xs.push(4)
+    xs.sort()
+    println("xs={} len={} first={} last={}", xs, xs.len(), xs.first(), xs.last())
+    println("contains={} index={} slice={}", xs.contains(2), xs[1], xs.slice(1, 3))
+
+    // 高阶方法接收闭包。
+    let doubled = xs.map(|x| x * 2)
+    let evens = xs.filter(|x| x % 2 == 0)
+    let total = xs.reduce(0, |acc, x| acc + x)
+    println("doubled={} evens={} total={}", doubled, evens, total)
+
+    // Map：普通代码中键只能是 Int/Float/Bool/String；get 返回 Option。
+    var ages = Map { "ada": 36, "linus": 54 }
+    ages.insert("grace", 85)
+    ages["ada"] = 37
+    println("ada={} grace={} missing={}", ages["ada"], ages["grace"], ages.get("nobody"))
+    println("has_linus={} len={}", ages.contains_key("linus"), ages.len())
+    let removed = ages.remove("linus")
+    println("removed={} after={}", removed, ages.len())
+
+    // 遍历顺序未指定：先排序再打印，保证输出稳定。
+    var names = ages.keys()
+    names.sort()
+    println("keys={} values_len={}", names, ages.values().len())
+
+    // Set：去重，values()/格式化按插入顺序输出。
+    var s = Set { 3, 1, 3, 2 }
+    println("set={} len={}", s, s.len())
+    println("insert3={} insert4={} contains2={}", s.insert(3), s.insert(4), s.contains(2))
+    println("values={}", s.values())
+    s.remove(1)
+    println("after_remove={}", s)
+    0
+}

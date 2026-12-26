@@ -1,0 +1,38 @@
+// GC mixed-size stress: a deterministic LCG drives arrays of 1..64 elements
+// plus short strings. A 32-entry ring keeps a sliding live set while old
+// entries are removed and become garbage. Exercises every small size class and
+// the 4 KiB classes (large arrays) plus array growth through h_rt_realloc.
+fn rnd(x: Int) -> Int {
+    (x * 1103515245 + 12345) % 2147483648
+}
+
+fn main() {
+    var seed = 1234567
+    var ring: Array<Array<Int>> = []
+    var total = 0
+    var i = 0
+    while i < 30000 {
+        seed = rnd(seed)
+        let sz = 1 + seed % 64
+        var a: Array<Int> = []
+        var j = 0
+        while j < sz {
+            a.push(seed % 97 + j)
+            j += 1
+        }
+        ring.push(a)
+        if ring.len() > 32 {
+            let old = ring.remove(0)
+            total += old[0] + old[old.len() - 1]
+        }
+        total += a[0]
+        let s = "k" + str(i % 1000)
+        total += len(s)
+        i += 1
+    }
+    var ring_sum = 0
+    for a in ring {
+        ring_sum += a[0] + a[a.len() - 1]
+    }
+    println("{} {} {}", total, ring_sum, ring.len())
+}

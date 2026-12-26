@@ -1,0 +1,14 @@
+summary={"active":2,"avg":20.0,"count":3,"names":["pen","ink","pad"],"ok":true,"total":60}
+invalid=invalid json
+missing=missing orders
+store=H orders=2
+first=pen qty=2 active=true
+built={"a":[1,"x",null],"b":2}
+pretty={
+  "a": [
+    1,
+    false
+  ]
+}
+unicode=café bytes=5
+coerce=Some(7) None

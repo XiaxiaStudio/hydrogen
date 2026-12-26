@@ -1,0 +1,13 @@
+ints=31 10 15 1000000 -42
+float=1500.25 1000 0.025
+str=tab:	 quote:" backslash:\ unicode:éA
+arith=14 20 3 2
+div=-3 -3 -1 1
+bits=8 3 5 -1
+cmp=true true true true
+float_ops=3.75 0.333333333333333 1.5 inf
+side a
+short=true
+side c
+short2=false
+convert=3 7 3

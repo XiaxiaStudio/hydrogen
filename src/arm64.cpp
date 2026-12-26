@@ -860,6 +860,13 @@ void Asm::appendDebugSections(std::vector<uint8_t>& image, uint64_t codeBase, ui
 }
 
 Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase) {
+    // Conservative-GC data root range. native_codegen and the runtime test
+    // harnesses do not have to bind these labels: the whole emitted data
+    // segment is scanned for H heap pointers, so bind [h_data_lo, h_data_hi)
+    // to the exact data extent here if the program did not bind them itself.
+    if (dataLabels.find("h_data_lo") == dataLabels.end()) dataLabels["h_data_lo"] = 0;
+    if (dataLabels.find("h_data_hi") == dataLabels.end())
+        dataLabels["h_data_hi"] = static_cast<int64_t>(data.size());
     const uint64_t ehdrSize = 64;
     const uint64_t phdrSize = 56;
     const uint64_t phnum = 2;
@@ -938,6 +945,13 @@ Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase) {
 
 Asm::Image Asm::buildDynamicElf(const std::string& entryLabel, const DynamicElfOptions& options,
                                 uint64_t loadBase) {
+    // Conservative-GC data root range: bind [h_data_lo, h_data_hi) to the H
+    // program data (before the dynamic tables appended below). The collector
+    // never needs to scan the GOT/dynamic tables: they contain libc/code
+    // addresses and strings, never H heap pointers.
+    if (dataLabels.find("h_data_lo") == dataLabels.end()) dataLabels["h_data_lo"] = 0;
+    if (dataLabels.find("h_data_hi") == dataLabels.end())
+        dataLabels["h_data_hi"] = static_cast<int64_t>(data.size());
     // Layout (see docs/FFI_DESIGN.md):
     //   ELF header + 6 program headers, code (+ PLT stubs), 64 KiB aligned RW
     //   data segment (H data + GOT + .dynstr/.dynsym/DT_HASH/.rela.plt/

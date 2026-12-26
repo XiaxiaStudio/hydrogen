@@ -1,0 +1,6 @@
+sum=10 first=1
+cell=Box(20) copy=Box(10)
+nested=Box(Box(deep))
+map=[3, 6, 9]
+filter=[2, 4]
+counter=1 1

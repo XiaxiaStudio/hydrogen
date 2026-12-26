@@ -1,0 +1,14 @@
+fn money(cents: Int) -> String {
+    let whole = cents / 100
+    let frac = cents % 100
+    let f = if frac < 10 { "0" + str(frac) } else { str(frac) }
+    str(whole) + "." + f
+}
+
+fn pad_left(s: String, width: Int) -> String {
+    var out = s
+    while out.len() < width {
+        out = " " + out
+    }
+    out
+}

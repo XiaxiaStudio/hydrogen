@@ -2,6 +2,52 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.5 阶段一（未发布，开发中）
+
+> 基线 `1.1.0`；本阶段不改变编译器版本号、保持 1.x 非破坏性。范围、验收与后续里程碑见 [1.5_PLAN.md](1.5_PLAN.md)。
+
+### Added — 易学性与诊断工具
+
+- **稳定诊断码 `H0xxx`**：所有加载/词法/语法/语义/后端错误由 `classifyDiagnostic`（`src/common.cpp`）分类；默认输出 `error: [H0200] 消息` + caret + `= help:` 行；码表见 [DIAGNOSTICS.md](DIAGNOSTICS.md)。`tests/compile_fail/` 199 个夹具全部分入明确码（无 `H0900` 兜底）；新增 `H0204`（格式/容器约束）、`H0701`（原子/同步用法）、`H0802`（目标拒绝）等；分类器消歧：`expected X, found Y` 的 `found` 为类型形态→H0200、语法 token→H0103，后端前缀且含 `not supported`/`unsupported`→H0802，否则剥离前缀后按内容分类；`?` 用在非 Option/Result→H0203，闭包参数缺类型标注/`join()` 类型不匹配→H0200。
+- **机器可读诊断**：`check`/`build`/`run`/`test` 支持 `--message-format human|json`；`json` 在 stderr 每条诊断输出一行 `{"severity","code","title","message","file","line","column","source","help"}`。
+- **`hydrogen explain [--list] [--json] <code|topic>`**：离线解释全部诊断码（含原因/修法/示例）与 12 个概念主题（mutability/value-semantics/strings/memory/closures/match/option-result/testing/modules/ffi/gui/agent）；`--list --json` 机器可读。
+- **`///` 文档注释 + `hydrogen doc [--format markdown|json] [--out FILE]`**：扫描 `fn`/方法（`Type::method`）/`struct`/`enum`/`trait`/`const`/`type`/`test`/`impl`/`extern fn`；`//!` 为模块文档；跨行声明头规范化。为 `stdlib/gfx/{canvas,backend,headless}.hydro` 与 `stdlib/{regex,datetime,log,httpc}.hydro` 关键公开 API 增加文档注释（`stdlib` 扫描 470 符号、其中 56 documented）。
+- **`hydrogen tour`**：10 节交互式课程（`--list`/`--lesson N`/`--dir DIR`/`--self-test`；写文件→回车检查，`s` 跳过、`q` 退出），内置参考解经 `--self-test` 验证。
+- **`hydrogen doctor`**：检查宿主平台、默认目标、项目识别、PATH、gcc/qemu/git。
+- **`hydrogen new <name> --template basic|cli|lib`**：`cli` 模板含参数解析（`--name`/`--help`/位置参数）与测试；`lib` 模板含 `src/lib.hydro`、入口与 3 个测试块；`basic` 保持默认行为。
+- **分级教程与示例**：`docs/learn/README.md` + 6 章（起步、集合/字符串、错误/测试、泛型/trait/迭代器、系统/FFI、GUI/游戏，约 250–300 行/章）；`examples/learn/` 13 个示例 + `.out`；`tests/learn/check_learn_examples.py`（支持 `HYDROGEN_BIN`、`.flags`、`--skip-ffi`、`--only`、`--timeout`）；`tests/learn/math_utils.hydro`。
+- **`docs/DIAGNOSTICS.md`**：诊断码表、JSON 字段与约定、explain/doc/doctor/tour 使用、分类器消歧规则（`expected X, found Y`、后端前缀等）。
+
+### Added — Agent 友好
+
+- **知识包**：根目录 `AGENTS.md`（仓库布局、构建/测试命令、Top 15 坑、诊断自纠流程、`--message-format=json`、仓库规则、Agent 工作流模板）、`docs/llm/cheatsheet.md`（≤10KB 速查表）、`docs/llm/errors.md`（常见真实错误消息 + 码 + 修法 + 运行时 panic 表）、`docs/llm/README.md`、`llms.txt`（llmstxt.org 索引）。
+- **`hydrogen mcp`**：stdio newline-delimited JSON-RPC MCP 服务器（`initialize`/`ping`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 等）；工具 `hydrogen_check`/`hydrogen_build`/`hydrogen_run`/`hydrogen_test`/`hydrogen_fmt`/`hydrogen_explain`/`hydrogen_doc`/`hydrogen_doctor`（带 JSON Schema、超时与 `isError`）；资源从仓库根提供 `AGENTS.md`、`docs/llm/*`、`docs/learn/README.md`、`docs/DIAGNOSTICS.md`、`docs/SPEC.md`、`docs/STDLIB.md`、`README.md`（`HYDROGEN_HOME` 可覆盖）。
+- **Agent 评测集**：`tests/agent_eval/` 25 个离线任务（run 23 / test 1 / check 1）与 `run_agent_eval.py`（`--reference`、`--solution-dir`、`--json`、`--task` 等）；`docs/AGENT_EVAL.md` 记录任务清单、协议、指标与基线（参考解 25/25；不虚构 LLM 成绩，留实测模板）。
+- **工具链测试**：`tests/tools_cli/run_tooling_tests.py`（诊断码/JSON/explain/doc/doctor/tour/new 模板/MCP；46 项）。
+- **Agent 知识包验证**：`docs/llm/cheatsheet.md` ≤10KB，5 段 H 代码块实测通过；`docs/llm/errors.md` 以最终集成版实测消息/码为准；`AGENTS.md` §10 记录完整最终测试结果。
+
+### Added — 运行时 GC 与长运行稳定性（ARM64 与 x86-64 Linux/Windows）
+
+- **分配器**：原生运行时堆由纯 bump 改为**区域式堆 + 大小类空闲链表 + 保守标记-清除 GC**（`src/native_gc.hpp`、`src/x64_gc.hpp`、`src/native_runtime.cpp`、`src/native_rt_thread.cpp`、`src/arm64.cpp`、`src/x64_runtime.cpp`、`src/x64.cpp`、`src/x64_win.cpp`、`src/pe64.cpp` 等）：
+  - 16 字节块头（tag 0 区域堆 / 1 自定义分配器；total 含头）；String 数据与闭包 env 指针形态（chunk+24）与普通 payload（chunk+16）保持兼容；复用块整块清零以保持零初始化语义；
+  - mmap（Windows：VirtualAlloc）区域 ≥16 MiB、区域表 1024 项、每 8 字节 1 bit 的 block/mark 位图；小类 32..4096 步长 16、4 KiB 圆整类至 16 MiB、>16 MiB first-fit 链；
+  - 触发阈值初始 8 MiB、清扫后 `max(8 MiB, live*2)`；根 = GC 入口保存的全部通用寄存器、主线程栈 `[SP, h_stack_top)`、数据段 `[h_data_lo, h_data_hi)`（ELF/PE 构建器自动绑定）与已标记块 payload；候选指针三形态（`w-16`、`w-24`、块内任意偏移内部指针，保守防 `addr_of(arr[i])`/`addr_of(struct.field)` 悬垂）；
+  - 仅当 `h_thread_count == 0`、无 `#[global_allocator]`、未调用 `raw_alloc`、非手写 `_start` 测试、非重入时触发；worker 存活期间禁用、全部 join 后恢复；`raw_alloc` sticky 禁用；GC 自身不调用 `h_rt_alloc`；标记栈扩容失败则本轮 abort 并永久禁用；
+  - 设计文档：`docs/GC_DESIGN.md`（ARM64 共享语义/算法/正确性/实测）与 `docs/GC_DESIGN_X64.md`（x86-64 Linux/Windows 细节与差异）。
+- **修复**：`h_gc_mark_word` 形态 1/2 未要求 `w` 8 字节对齐——未对齐内部指针（String 数据 `chunk+25`、payload `chunk+17`）经 `(w-delta)>>3` 向下取整误命中真实块起点，把 `chunk+1` 当块起始压入标记栈、扫描垃圾 total 越界（x64 `game_codecs` SIGSEGV、ARM64 SIGBUS 根因）；现未对齐 `w` 直接走形态 3，新增 `tests/gc/arm64_gc_unaligned.hydro` 与 `tests/gc/x64_unaligned_ptr.hydro`（worker 数组仅通过未对齐地址保活 + 12 MiB 垃圾风暴，修复前分别 SIGBUS/SIGSEGV；`run_gc_x64.py` 同时把 `game_codecs` 纳入回归）。清扫对已 free 块（block-start=0）重复入空闲链导致存活块被提前复用（ARM64 String/game 崩溃、x64 live_set segfault 同源）；`mark_word` 调用 `work_grow` 的 x30 覆盖（ARM64）；形态 3 位索引下溢；`cmpi 4096` 截断；`_start` 保存 SP；x64 Windows PE 导入表新增 `KERNEL32!VirtualFree`（`tests/windows/run_windows_tests.py` 期望同步）。
+- **测试**：`tests/gc/`（`run_gc_arm64.py` 13 项含 FFI/allocator/raw；`run_gc_x64.py` 覆盖 Linux qemu + Windows 真机）；`tests/runtime_safety/run_safety_tests.py`（OOM/panic 干净失败 + 3M 字符串垃圾/1.5M 垃圾+存活集/Box 链/Map-Set churn/线程后 GC/GUI bench 内存有界）。
+- **发布门禁**：`python3 tests/release_check.py --skip-build` **PASS（18/18 步）**；`tests/x64_corpus_audit.py` 200/197 matched/1 unsupported/0 failures。
+- **实测（ARM64 Linux）**：`run_tests` 618/618；`runtime_safety` 12/12（垃圾循环 8MB、存活集 8MB、Box 链 13MB、Map/Set 8MB、线程后 GC 45MB、GUI bench 13MB；OOM/panic 退出 101）；GC 专项 **14/14**（含 `arm64_gc_unaligned`；RSS：garbage 8.5 vs 121.5 MiB、live 9.2 vs 49.5、deep 17.6 vs 333.5、wide 59.8 vs 142.0、threads 34.4 vs 163.0 等）；基准无灾难性退化（fib +4%、sieve 略快、sort +25%）。
+- **实测（x86-64）**：`tests/gc/run_gc_x64.py` Linux 侧 **34/34**（含 10 个夹具、PE 构建检查与 `game_codecs` 回归）；Windows 真机 GC 用例 **9/9**（PowerShell WorkingSet 峰值 2.6–15.6 MiB，而累计分配约 19–61 MiB）；`tests/x64_corpus_audit.py` **200 total / 197 matched / 1 unsupported / 0 failures**（修复前 `game_codecs` SIGSEGV 为唯一失败）；`tests/x64/run_x64_tests.py` **307/307**（`x64/tcp_bulk.hydro` 监听/连接端口由 39320 改为 39325，原端口被宿主 node 进程占用）；真实 Windows 全量套件 `run_windows_tests.py --host win` **768 passed / 0 failed**（含 GC 夹具、Winsock TCP/DNS、FFI、W5 gfx 硬件探测；`tests/windows` 已同步 KERNEL32 `VirtualFree` 导入与新 `h_entry` 序言期望）。
+
+### Changed
+
+- `tests/run_tests.py` 支持 `HYDROGEN_BIN` 环境变量覆盖编译器路径（默认仍 `build/hydrogen`）。
+- `tests/x64/tcp_bulk.hydro` 端口 39320 → 39325（避免与宿主环境已占用端口冲突导致 `bind: Address already in use`；不改变测试语义与期望输出）。
+- `tests/release_check.py` 增加 `tooling-cli`、`learn-examples`、`agent-eval-reference`、`runtime-safety`、`gc-arm64`、`gc-x64` 步骤（默认 19 步、`--full` 23 步）。
+- README/SPEC/STDLIB 旧文案修正：字符串转义 `\u{...}`/`\xHH`/`\'`、`int()/float()` 与 `to_*` 转换、`self` 只读、`dyn Trait`/关联类型/泛型 trait 方法支持范围、`Set<T>`/迭代器方法表、x86-64 Linux 全语言面（数组模式/`Set`/钩子/原子/同步）与 x86-64 Windows 拒绝项、`args()[0]` 说明、STDLIB `httpc` Windows TCP 可用性；README §8 内存/GC 限制。
+- `hydrogen --help` 更新新增命令与 x86-64 Windows 能力/拒绝项说明。
+
 ## 1.1.0 — 2026-12-20（正式发布）
 
 ### Packaging（npm 分发）

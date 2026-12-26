@@ -1,0 +1,12 @@
+{
+  "id": "ffi-libc",
+  "title": "FFI：调用 libc/libm 的 extern \"C\" 函数",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10,
+  "flags": ["--include", "string.h", "--include", "math.h", "--include", "stdlib.h"],
+  "requires": ["c_headers"]
+}

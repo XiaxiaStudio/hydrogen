@@ -1,0 +1,34 @@
+import "stdlib/regex.hydro"
+
+fn main() -> Int {
+    let line = "2024-01-02 ERROR user=alice code=500; 2024-01-02 INFO user=bob code=200"
+    let kv = Regex::new("(\\w+)=(\\w+)").unwrap()
+    println("kv={}", kv.replace_all(line, "$2:$1"))
+    println("groups={}", kv.group_count())
+    let nums = Regex::new("\\d+").unwrap()
+    let found = nums.find_all(line)
+    var vals: Array<String> = []
+    for m in found {
+        vals.push(line.slice(m.start, m.end))
+    }
+    println("count={} nums={}", found.len(), vals)
+    let date = Regex::new("\\d+-\\d+-\\d+").unwrap()
+    println("date_prefix={} date_all={}", date.is_match("2024-01-02 ERROR"), date.find_all("x 2024-01-02 y 2025-12-31 z").len())
+    let single = Regex::new("^.$").unwrap()
+    println("utf8={} {}", single.is_match("x"), single.is_match("é"))
+    let two = Regex::new("^..$").unwrap()
+    println("two_bytes={}", two.is_match("é"))
+    let upper = Regex::new("[A-Z]+").unwrap()
+    println("upper={}", upper.find_all(line).len())
+    let masked = Regex::new("\\d+").unwrap()
+    println("masked={}", masked.replace_all("a1b22c333", "N"))
+    let ws = Regex::new("\\s+").unwrap()
+    let words = ws.replace_all("  hello   hydrogen  world ", " ").trim()
+    println("words={}", words)
+    println("bad_pattern={}", Regex::new("(abc").is_err())
+    let opt = Regex::new("(foo)").unwrap()
+    println("nomatch={} {}", opt.find("bar").is_none(), opt.replace_all("bar", "X"))
+    let alt = Regex::new("cat|dog").unwrap()
+    println("alt={}", alt.replace_all("a cat and a dog", "pet"))
+    0
+}

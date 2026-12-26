@@ -1,0 +1,39 @@
+fn main() -> Int {
+    match read_file("data/words.txt") {
+        Result::Ok(text) => {
+            let raw_lines = text.split("\n")
+            var lines: Array<String> = []
+            for l in raw_lines {
+                if l.len() > 0 {
+                    lines.push(l)
+                }
+            }
+            var words = 0
+            for l in lines {
+                for w in l.split(" ") {
+                    if w.len() > 0 {
+                        words += 1
+                    }
+                }
+            }
+            println("lines={} words={} bytes={}", lines.len(), words, text.len())
+            let summary = "lines=" + str(lines.len()) + " words=" + str(words) + " bytes=" + str(text.len()) + "\n"
+            match write_file("summary.txt", summary) {
+                Result::Ok(_) => println("write=ok"),
+                Result::Err(e) => println("write=err {}", e),
+            }
+            match read_file("summary.txt") {
+                Result::Ok(back) => println("roundtrip={}", back.trim()),
+                Result::Err(e) => println("read=err {}", e),
+            }
+            match read_file("data/missing.txt") {
+                Result::Ok(_) => println("missing=unexpected"),
+                Result::Err(_) => println("missing=err"),
+            }
+        },
+        Result::Err(e) => {
+            println("read failed: {}", e)
+        },
+    }
+    0
+}

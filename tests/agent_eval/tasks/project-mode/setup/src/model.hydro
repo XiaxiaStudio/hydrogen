@@ -1,0 +1,25 @@
+import "format.hydro"
+
+struct Item {
+    name: String,
+    qty: Int,
+    cents: Int,
+}
+
+impl Item {
+    fn total(self) -> Int {
+        self.qty * self.cents
+    }
+}
+
+fn receipt(items: Array<Item>) -> String {
+    var lines = ""
+    var total = 0
+    for it in items {
+        let line = pad_left(it.name, 8) + " x" + str(it.qty) + " " +
+            pad_left(money(it.cents), 8) + " " + pad_left(money(it.total()), 9)
+        lines += line + "\n"
+        total += it.total()
+    }
+    lines + "TOTAL " + money(total)
+}

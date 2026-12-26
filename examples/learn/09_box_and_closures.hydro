@@ -1,0 +1,53 @@
+// 第 4 章：Box<T>（递归类型）与闭包。
+struct Node {
+    value: Int,
+    next: Option<Box<Node>>,
+}
+
+// 用 Box 构造 1 -> 2 -> 3 -> 4 的链表。
+fn build(n: Int) -> Option<Box<Node>> {
+    var head: Option<Box<Node>> = Option::None
+    var i = 0
+    while i < n {
+        head = Option::Some(Box::new(Node { value: n - i, next: head }))
+        i += 1
+    }
+    head
+}
+
+fn sum(head: Option<Box<Node>>) -> Int {
+    match head {
+        Option::Some(b) => {
+            let node = b.get()
+            node.value + sum(node.next)
+        }
+        Option::None => 0,
+    }
+}
+
+fn main() -> Int {
+    let list = build(4) // 1 -> 2 -> 3 -> 4
+    println("sum={} first={}", sum(list), list.unwrap().get().value)
+
+    // Box 是值语义：let 复制会深克隆；set() 需要可变的 Box。
+    var cell = Box::new(10)
+    let copy = cell
+    cell.set(20)
+    println("cell={} copy={}", cell, copy)
+    println("nested={}", Box::new(Box::new("deep")))
+
+    // 闭包按值捕获外部变量；被捕获变量在闭包内只读。
+    let factor = 3
+    let scale = |x: Int| x * factor
+    println("map={}", [1, 2, 3].map(scale))
+    println("filter={}", [1, 2, 3, 4].filter(|x| x % 2 == 0))
+
+    // 闭包内部可以有局部可变状态；每次调用都会重新初始化。
+    let counter = || {
+        var c = 0
+        c += 1
+        c
+    }
+    println("counter={} {}", counter(), counter())
+    0
+}

@@ -79,6 +79,13 @@ def main(argv: list[str]) -> int:
     steps += [
         ("fmt-check", [str(BIN), "fmt", "--check", "--quiet"], {"timeout": 300}),
         ("run-tests", [py, "tests/run_tests.py"], {"timeout": 1200}),
+        ("tooling-cli", [py, "tests/tools_cli/run_tooling_tests.py"], {"timeout": 900}),
+        ("learn-examples", [py, "tests/learn/check_learn_examples.py"], {"timeout": 600}),
+        ("agent-eval-reference", [py, "tests/agent_eval/run_agent_eval.py", "--reference"],
+         {"timeout": 900}),
+        ("runtime-safety", [py, "tests/runtime_safety/run_safety_tests.py"], {"timeout": 1800}),
+        ("gc-arm64", [py, "tests/gc/run_gc_arm64.py"], {"timeout": 1800}),
+        ("gc-x64", [py, "tests/gc/run_gc_x64.py"], {"timeout": 2400}),
         ("golden-audit", [py, "tests/native_diff.py"], {"timeout": 900}),
         ("dwarf-selftest", [py, "tests/tools/dwarf_selftest.py"], {"timeout": 600}),
         ("x64-suite", [py, "tests/x64/run_x64_tests.py"], {"timeout": 900}),

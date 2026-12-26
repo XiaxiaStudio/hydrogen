@@ -1,0 +1,15 @@
+sum=28
+sorted=[1, 2, 3, 5, 8, 9]
+slice=[2, 3, 5] contains=true first=Some(1) last=Some(9)
+mutated=[7, 9, 8, 5, 6, 3, 2] removed=1 len=7
+map=[14, 18, 16, 10, 12, 6, 4] filter=[8, 6, 2] reduce=40 any=true all=true find=Some(6)
+join=pear-fig-apple-kiwi
+trim='HeLLo, Hydrogen!' len=16 upper=HELLO, HYDROGEN! lower=hello, hydrogen!
+starts=true ends=true has=true replace=HeLLo, World! repeat=ababab
+split=[a, b, , c]
+parse=Some(42) Some(-7) Some(3.5)
+badparse=None None
+bytes=6 slice=é chars=6
+vowels=5
+index=a f
+reverse=negordyh

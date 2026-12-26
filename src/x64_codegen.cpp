@@ -11745,6 +11745,7 @@ struct X64Codegen::Impl {
             // unchanged; no CRT, TEB or GS access.
             std::vector<std::string> kernel32 = {
                 "ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc",
+                "VirtualFree",
                 "ReadFile", "CreateFileW", "CloseHandle", "GetFileAttributesW",
                 "GetCommandLineW", "LocalFree", "WideCharToMultiByte",
                 "MultiByteToWideChar", "GetEnvironmentVariableW",

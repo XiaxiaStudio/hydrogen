@@ -1,0 +1,44 @@
+fn normalize_name(name: String) -> String {
+    name.trim().to_lower().replace(" ", "-")
+}
+
+fn word_count(s: String) -> Int {
+    let parts = s.split(" ")
+    var n = 0
+    for p in parts {
+        if p.len() > 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+fn safe_div(a: Int, b: Int) -> Result<Int, String> {
+    if b == 0 {
+        return Result::Err("divide by zero")
+    }
+    Result::Ok(a / b)
+}
+
+fn first_even(nums: Array<Int>) -> Option<Int> {
+    for n in nums {
+        if n % 2 == 0 {
+            return Option::Some(n)
+        }
+    }
+    Option::None
+}
+
+fn c_to_f(c: Int) -> Int {
+    c * 9 / 5 + 32
+}
+
+fn sum_positive(nums: Array<Int>) -> Int {
+    var sum = 0
+    for n in nums {
+        if n > 0 {
+            sum += n
+        }
+    }
+    sum
+}

@@ -1,0 +1,11 @@
+half(8)=Ok(4) half(7)=Err(odd number: 7)
+quarter(16)=Ok(4) quarter(10)=Ok(2)
+12/4=3
+unwrap_or=-1
+is_ok=true is_err=false
+digit=Some(7) None
+digit_plus_ten=Some(17)
+chain=Some(8)
+result_map=Ok(15)
+parsed=None fallback=0
+empty=None bad=None

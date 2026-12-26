@@ -1,0 +1,66 @@
+// Live set retention: strings, arrays, structs with nested arrays, one 200 KiB
+// string, one 20k-element array and a 100 KiB lazy `const` held in a data
+// segment global cell are allocated before a garbage storm (~19 MiB, several
+// collections); every live value must survive intact.
+const GLOBAL_TEXT = "g".repeat(100000)
+
+struct Item {
+    id: Int,
+    name: String,
+    tags: Array<Int>,
+}
+
+fn main() {
+    var names: Array<String> = []
+    var arrays: Array<Array<Int>> = []
+    var items: Array<Item> = []
+    var big_str = ""
+    var big_arr: Array<Int> = []
+    for i in 0..600 {
+        names.push("item-" + str(i))
+        arrays.push( [i, i * 2, i * 3])
+        items.push(Item { id: i, name: "n" + str(i), tags: [i, i + 1] })
+    }
+    big_str = "x".repeat(200000)
+    for i in 0..20000 {
+        big_arr.push(i)
+    }
+    let g_before = GLOBAL_TEXT.len()
+    // Garbage storm: each iteration drops a 2 KiB temporary string, a 2 KiB
+    // concatenation result and a 5-element array; multiple GCs.
+    for i in 0..4000 {
+        let t = "garbage-" + "x".repeat(2000)
+        let d = [i, i + 1, i + 2, i + 3, i + 4]
+        if t.len() != 2008 || d[4] != i + 4 {
+            println("BAD GARBAGE {}", i)
+        }
+    }
+    // Verify every retained value.
+    var name_sum = 0
+    for i in 0..600 {
+        let expect = "item-" + str(i)
+        if names[i] != expect {
+            println("BAD NAME {}", i)
+        }
+        name_sum = name_sum + names[i].len()
+        if arrays[i][0] != i || arrays[i][1] != i * 2 || arrays[i][2] != i * 3 {
+            println("BAD ARRAY {}", i)
+        }
+        if items[i].id != i || items[i].name != "n" + str(i) || items[i].tags[1] != i + 1 {
+            println("BAD ITEM {}", i)
+        }
+    }
+    var arr_sum = 0
+    for i in 0..20000 {
+        arr_sum = arr_sum + big_arr[i]
+    }
+    var big_ok = big_str.len() == 200000
+    for i in 0..40 {
+        if big_str[i * 5000] != "x" {
+            big_ok = false
+        }
+    }
+    let g_after = GLOBAL_TEXT.len()
+    println("names={} sum={} big_str={} big_ok={} big_arr={} arr_sum={} global={} {}",
+        names.len(), name_sum, big_str.len(), big_ok, big_arr.len(), arr_sum, g_before, g_after)
+}

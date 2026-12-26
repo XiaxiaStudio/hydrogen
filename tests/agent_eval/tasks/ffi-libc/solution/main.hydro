@@ -1,0 +1,10 @@
+extern "C" fn strlen(s: String) -> Int;
+extern "C" fn cos(x: Float) -> Float;
+extern "C" fn atoi(s: String) -> Int;
+
+fn main() -> Int {
+    println("bytes={}", strlen("héllo"))
+    println("cos0={} cospi={}", (cos(0.0) * 1000.0).to_int(), (cos(PI) * 1000.0).to_int())
+    println("atoi={} {}", atoi("42"), atoi("-7"))
+    0
+}

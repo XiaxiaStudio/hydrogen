@@ -106,6 +106,7 @@ LARGE_BODY = b"0123456789abcdef" * 12288  # matches tests/windows/large.hydro
 
 KERNEL32_IMPORTS = [
     "ExitProcess", "WriteFile", "GetStdHandle", "VirtualAlloc",
+    "VirtualFree",
     "ReadFile", "CreateFileW", "CloseHandle", "GetFileAttributesW",
     "GetCommandLineW", "LocalFree", "WideCharToMultiByte",
     "MultiByteToWideChar", "GetEnvironmentVariableW",
@@ -406,8 +407,10 @@ def check_pe(res: Results, name: str, data: bytes, ffi: bool = False) -> None:
               and all(0 <= t - iat_rva < iat_size for t in stub_targets.values()),
               f"stub_base_rva=0x{stub_base_rva:x} targets={[hex(t) for t in stub_targets.values()]} "
               f"expected={[hex(t) for t in expected_targets]}")
-    # h_entry: and rsp,-16; call h_main; sub rsp,0x20; mov ecx,eax;
-    #          call __imp_ExitProcess; ud2
+    # h_entry: and rsp,-16; mov [rip+h_stack_top], rsp; call h_main;
+    #          sub rsp,0x20; mov ecx,eax; call __imp_ExitProcess; ud2
+    # (the RIP-relative store captures the main-thread stack top for the
+    #  conservative GC root scan before h_main runs)
     # FFI builds enter through h_win_ffi_entry instead:
     #   sub rsp,0x28; call h_rt_ffi_init; add rsp,0x28; jmp h_entry
     entry = pe.entry_rva
@@ -415,7 +418,7 @@ def check_pe(res: Results, name: str, data: bytes, ffi: bool = False) -> None:
     detail = f"entry=0x{entry:x}"
     try:
         eo = pe.offset(entry)
-        b = pe.data[eo:eo + 21]
+        b = pe.data[eo:eo + 29]
         eof = eo
         if ffi:
             if (b[0:5] == b"\x48\x83\xec\x28\xe8" and b[9:14] == b"\x48\x83\xc4\x28\xe9"):
@@ -423,25 +426,26 @@ def check_pe(res: Results, name: str, data: bytes, ffi: bool = False) -> None:
                 jmp_entry = entry + 18 + struct.unpack_from("<i", pe.data, eof + 14)[0]
                 init_off = pe.offset(call_init)
                 hentry_off = pe.offset(jmp_entry)
-                hb = pe.data[hentry_off:hentry_off + 5]
+                hb = pe.data[hentry_off:hentry_off + 7]
                 entry_ok = (text["rva"] <= call_init < text["rva"] + stub_base
                             and pe.data[init_off:init_off + 4] == b"\x48\x83\xec\x28"
                             and text["rva"] <= jmp_entry < text["rva"] + stub_base
-                            and hb == b"\x48\x83\xe4\xf0\xe8")
+                            and hb == b"\x48\x83\xe4\xf0\x48\x89\x25")
                 detail = (f"call_init=0x{call_init:x} jmp_entry=0x{jmp_entry:x} "
                           f"init_prologue={pe.data[init_off:init_off + 4].hex()} "
                           f"h_entry_prologue={hb.hex()}")
-        elif (b[0:4] == b"\x48\x83\xe4\xf0" and b[4] == 0xE8
-              and b[9:13] == b"\x48\x83\xec\x20" and b[13:15] == b"\x89\xc1"
-              and b[15] == 0xE8 and b[20] == 0x0F):
-            call_main = entry + 9 + struct.unpack_from("<i", pe.data, eof + 5)[0]
-            call_exit = entry + 20 + struct.unpack_from("<i", pe.data, eof + 16)[0]
+        elif (b[0:4] == b"\x48\x83\xe4\xf0" and b[4:7] == b"\x48\x89\x25"
+              and b[11] == 0xE8
+              and b[16:20] == b"\x48\x83\xec\x20" and b[20:22] == b"\x89\xc1"
+              and b[22] == 0xE8 and b[27] == 0x0F and b[28] == 0x0B):
+            call_main = entry + 16 + struct.unpack_from("<i", pe.data, eof + 12)[0]
+            call_exit = entry + 27 + struct.unpack_from("<i", pe.data, eof + 23)[0]
             exit_stub = next((rva for rva, t in stub_targets.items()
                               if t == next(i["iat_rva"] for i in imports
                                            if i["function"] == "ExitProcess")), None)
             entry_ok = (text["rva"] <= call_main < text["rva"] + stub_base
                         and call_exit == exit_stub and exit_stub is not None
-                        and pe.data[eof + 21] == 0x0B)
+                        and pe.data[eof + 28] == 0x0B)
             detail = (f"call_main=0x{call_main:x} call_exit=0x{call_exit:x} "
                       f"exit_stub={exit_stub and hex(exit_stub)}")
     except (ValueError, IndexError, StopIteration):

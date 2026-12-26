@@ -1,0 +1,45 @@
+// Unaligned interior pointers in stack/register roots (GC regression).
+//
+// A word whose low 3 bits are non-zero (for example a String byte pointer
+// chunk+25, or any payload address +1) must not be mistaken for a block
+// start.  Forms 1/2 of the candidate check index the block-start bitmap with
+// (w - delta - base) >> 3, which rounds an unaligned w down onto the real
+// block-start bit; the old code then marked a bogus chunk+1 and crashed while
+// scanning its garbage "total".  These two pointers (chunk+17 and chunk+25 of
+// two arrays built on a worker thread) exercise the align guard: after the
+// worker exits only the unaligned addresses remain as roots, and GCs triggered
+// by the garbage storm must retain both arrays through the interior form.
+fn make_blocks(ch: Channel<Int>) {
+    var a: Array<Int> = []
+    var b: Array<Int> = []
+    for i in 0..1000 {
+        a.push(i * 11)
+        b.push(i * 13)
+    }
+    let abase = unsafe { addr_of(a[0]) as Int }
+    let bbase = unsafe { addr_of(b[0]) as Int }
+    ch.send(abase - 15)
+    ch.send(bbase - 7)
+}
+
+fn main() {
+    let ch: Channel<Int> = channel()
+    let h = spawn(|| make_blocks(ch))
+    let w1 = ch.recv()
+    let w2 = ch.recv()
+    h.join()
+    // Garbage storm (~12 MiB, above the 8 MiB threshold): forces collections
+    // while only the two unaligned interior addresses keep the arrays alive.
+    for i in 0..6000 {
+        let t = "x".repeat(2000)
+        if t.len() != 2000 {
+            println("BAD {}", i)
+        }
+    }
+    let p1 = (w1 + 15) as *const Int
+    let p2 = (w2 + 7) as *const Int
+    unsafe {
+        println("form1={} {} form2={} {}",
+            *p1, *(p1.add(3)), *p2, *(p2.add(3)))
+    }
+}

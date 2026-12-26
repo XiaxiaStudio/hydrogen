@@ -30,3 +30,17 @@ struct CompileError : std::runtime_error {
 std::string readFileText(const std::string& path);
 std::string formatDiagnostic(const CompileError& e);
 std::string sourceLineAt(const std::string& path, int line);
+
+struct DiagnosticInfo {
+    std::string code;   // "H0200" (stable category code)
+    std::string title;  // short human title
+    std::string help;   // one-line actionable help
+};
+
+// Stable category classification derived from the diagnostic message.
+DiagnosticInfo classifyDiagnostic(const std::string& message);
+// "human" (default) or "json" (one JSON object per line on stderr).
+void setDiagnosticFormat(const std::string& fmt);
+std::string diagnosticFormat();
+std::string jsonEscape(const std::string& s);
+std::string formatDiagnosticJson(const CompileError& e);

@@ -1,0 +1,6 @@
+hash=5d477e1a1378347e
+render_match=true
+checkpoints=[0, 2, 4]
+in=true false true
+capture=frame=2 size=64x48 hash=5d477e1a1378347e
+bad_cp=err

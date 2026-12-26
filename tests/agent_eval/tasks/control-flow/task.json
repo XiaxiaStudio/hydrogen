@@ -1,0 +1,10 @@
+{
+  "id": "control-flow",
+  "title": "if/while/for/loop 控制流",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10
+}

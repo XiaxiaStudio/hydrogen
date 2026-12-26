@@ -129,7 +129,7 @@ type := '(' [type (',' type)*] ')' '->' type
 - 递归值类型（结构体/枚举通过字段/枚举负载按值直接或间接包含自身，包括经由 `Array`/`Map`/`Set`/`Option`/`Result`/内建 `IterPair`/`Indexed` 等不带 Box 的容器以及类型别名）不支持，报错 `recursive value type is not supported (break the cycle with Box<T>)`。只有通过堆间接——`Box<T>`、`Iterator<T>`、`Channel<T>`、同步原语（`Mutex<T>`/`RwLock<T>`/守卫等）或 `Atomic*` 共享句柄——才能形成递归类型（`Iterator<T>` 是不透明的堆状态机指针，其布局不包含 `T`，因此 `struct Node { v: Int, it: Iterator<Node> }` 合法；`struct Node { next: Mutex<Option<Node>> }` 同样合法），例如 `struct Node { value: Int, next: Option<Box<Node>> }`：`Box<T>` 的负载在每个单元中固定占 8 字节槽（聚合类型按值槽存堆指针），类型布局始终有限。`Atomic*` 是固定宽度句柄、不参与按值包含（且不是泛型，不能写成 `Atomic<Node>`）。`Box<Never>` 非法（`Never` 仅允许作为返回类型）。
 - 兼容性：如果程序自己声明了名为 `Box` 的结构体、枚举或类型别名（例如旧代码中的 `struct Box<T> { value: T }`），该声明会在整个程序中遮蔽内建 `Box<T>`（`Box::new`、`Box<T>` 等都解析到用户类型）；只有未声明同名类型时 `Box<T>` 才表示内建堆装箱类型。
 - `Map` 的键类型在类型检查阶段检查具体类型；泛型键（如 `Map<T, Int>`）在实例化时必须支持相等比较，否则类型检查报错（Map 按结构相等线性扫描，不要求哈希）。
-- `Set<T>` 的元素类型在类型检查阶段检查：支持 `Int`/`Float`/`Bool`/`String`/`Unit`/`Json`/裸指针/`dyn Trait`，以及由支持类型组成的 `Array`/`Box`/`Map`/`Set`/结构体/枚举（`Option`/`Result` 递归检查）；函数、`Iterator`、`Channel`、`JoinHandle`、同步原语、原子类型/`Ordering`、`Range`、`Never` 等被拒绝，报 `Set element type must be equality-comparable and cloneable (got ...)`。`Set` 是保留的内建类型名（不能声明同名用户类型）。`Set<T>` 仅在 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 目标在生成代码前整体拒绝（见 §8“Set<T>”）。
+- `Set<T>` 的元素类型在类型检查阶段检查：支持 `Int`/`Float`/`Bool`/`String`/`Unit`/`Json`/裸指针/`dyn Trait`，以及由支持类型组成的 `Array`/`Box`/`Map`/`Set`/结构体/枚举（`Option`/`Result` 递归检查）；函数、`Iterator`、`Channel`、`JoinHandle`、同步原语、原子类型/`Ordering`、`Range`、`Never` 等被拒绝，报 `Set element type must be equality-comparable and cloneable (got ...)`。`Set` 是保留的内建类型名（不能声明同名用户类型）。`Set<T>` 在 ARM64 与 x86-64 Linux 原生后端实现；x86-64 Windows 目标在生成代码前整体拒绝（见 §8“Set<T>”）。
 - 同步原语句柄 `Mutex<T>`/`MutexGuard<T>`/`RwLock<T>`/`RwReadGuard<T>`/`RwWriteGuard<T>`/`Condvar`/`Once` 是共享堆句柄（与 `Channel`/`JoinHandle` 类似）：复制只复制指针，不深克隆锁/负载、也不会再次加锁；详见 §8“同步原语”。
 
 ---
@@ -576,7 +576,7 @@ match value {
 
 **表示与 vtable 布局（ARM64 原生后端）**
 
-- trait 对象值是一个 8 字节堆指针（bump 分配，不回收），指向对象单元：`[0] = vtable 指针`，`[8] = 负载槽`。负载槽使用具体类型 `T` 的普通 8 字节值表示（`Int`/`Bool` 原始值、`Float` 位模式、`String`/结构体/枚举/数组/Map 为指针、`Box` 为单元指针等）。
+- trait 对象值是一个 8 字节堆指针（运行时堆分配，可被 GC 回收；见 §11.1），指向对象单元：`[0] = vtable 指针`，`[8] = 负载槽`。负载槽使用具体类型 `T` 的普通 8 字节值表示（`Int`/`Bool` 原始值、`Float` 位模式、`String`/结构体/枚举/数组/Map 为指针、`Box` 为单元指针等）。
 - 每次 coercion 点按具体负载类型在编译期生成 vtable（相同具体负载类型的 vtable 可能重复生成，但共享同一个类型 id）：`[0] = 类型 id`（每个具体负载类型唯一）、`[1] = clone thunk`（`x0=负载 -> x0=深克隆负载`）、`[2] = eq thunk`（`x0=a, x1=b -> Bool`；`0` 表示负载不可比较）、`[3] = str thunk`（`x0=负载 -> String`；`0` 表示不可打印）、`[4+i] = trait 中第 i 个声明方法的调用入口`（按声明顺序，含默认方法）。
 - 方法入口即该 trait 对具体类型 `T` 的实现的编译结果（默认方法按 impl 目标替换 `Self`/泛型后的副本）；接收者为 `Float` 时调用约定不同（具体方法从 `D0` 取 `self`，trait 对象调用把负载放 `X0`），编译器为该组合生成转发 thunk 重排参数；其它类型直接使用方法标签。`dyn Trait` 的克隆/相等/格式化由运行期共享 helper 按 vtable 槽分派。
 
@@ -625,7 +625,7 @@ match value {
 
 - `dyn Trait` 在 ARM64、x86-64 Linux 与 x86-64 Windows 原生后端实现；x64 的对象安全诊断、vtable 动态分派、值语义深克隆、动态相等/格式化见 docs/X64_BACKEND.md §20。
 - 不支持：泛型 trait 参数（`trait T<X>`）、带关联类型或泛型方法的 trait 用作 `dyn Trait`（对象安全诊断）、supertrait/向上转换（`dyn Sub` 不能当 `dyn Super`）、`impl Trait`、把 `dyn Trait` 作为 Map 键或排序、无期望类型标注的隐式推导、trait 方法与 `self` 之外使用 `Self` 的方法、通过 `dyn` 调用固有/静态/mutating 方法、`dyn Trait` 作为 `impl` 目标。
-- trait 对象单元与 vtable 由 bump 分配器分配且不回收（同 `Box`/闭包等）；`var d = ...; d = ...` 旧对象不回收。
+- trait 对象单元与 vtable 由运行时堆分配（同 `Box`/闭包等；不可达时由 GC 回收，见 §11.1）；`var d = ...; d = ...` 旧对象在不可达后可被回收。
 - 对象只按 trait 声明的 vtable 槽分派，不提供 `dyn Trait` 到具体类型的向下转换；`Box<dyn Trait>` 只能通过 `get()`/`set()` 整体读写负载。
 
 ```hydrogen
@@ -820,12 +820,12 @@ fn main() {
 - 没有 `sum`/`min`/`max`/`flat_map`/`peekable`/`step_by`/`position`/`take_while`/`skip_while` 等其它适配器；`collect` 只收集为 `Array<T>`（不支持收集为 `Map`/`Set`/`String` 等）。
 - `Iterator<T>` 不实现 `==`/`!=`（不能比较）、不能 `str`/`println("{}")` 格式化、不能作为 `Map` 键、不能作为 `dyn Trait` 负载（不支持为用户类型以外实现 trait；内建 `Iterator` 不支持 trait 实现）。
 - 无法从外部构造 `Iterator<T>` 的值（没有构造器字面量），只能由内建源/适配器产生；`next()` 不能用于临时值（如 `[1, 2].iter().next()` 报可变位置错误，需要先绑定 `var`），与 `Array.pop()` 等 mutating 内建方法规则一致。
-- 迭代器状态机节点、`IterPair`/`Indexed` 值由 bump 分配器分配且不回收（同 `Box`/闭包）；每次深克隆复制状态与源数组。
+- 迭代器状态机节点、`IterPair`/`Indexed` 值由运行时堆分配（同 `Box`/闭包；不可达时由 GC 回收，见 §11.1）；每次深克隆复制状态与源数组。
 - x86-64 后端已支持迭代器协议（见 docs/X64_BACKEND.md §21）。
 
 ### Box<T>
 
-`Box<T>` 是内建堆装箱类型（未声明同名用户类型时生效，见 §3），用于递归类型与显式堆间接。`Box<T>` 的值是一个 8 字节堆单元（bump 分配，不回收），单元内存放负载的 8 字节值槽（与后端正常的值表示一致：`Int`/`Bool` 原始值、`Float` 位模式、`String`/聚合/枚举/数组/Map 为指针或对象表示）。
+`Box<T>` 是内建堆装箱类型（未声明同名用户类型时生效，见 §3），用于递归类型与显式堆间接。`Box<T>` 的值是一个 8 字节堆单元（运行时堆分配，可被 GC 回收；见 §11.1），单元内存放负载的 8 字节值槽（与后端正常的值表示一致：`Int`/`Bool` 原始值、`Float` 位模式、`String`/聚合/枚举/数组/Map 为指针或对象表示）。
 
 ```hydrogen
 let b = Box::new(42)              // Box<Int>
@@ -846,7 +846,7 @@ let p = cell.get()                // 返回负载的深克隆
 - 类型位置：`Box<T>` 可用于结构体/枚举字段、函数/方法/lambda 参数与返回值、局部类型标注、`Array<Box<T>>`、`Map<K, Box<T>>` 值、`Option<Box<T>>`/`Result<Box<T>, E>`、泛型参数/实参、类型别名以及嵌套（`Box<Box<T>>`、`Box<Option<Box<Node>>>`）。不能作为 `Map` 键（不可哈希）；不能索引或访问字段（只能整体绑定或 `.get()` 取负载）。`Box<dyn Trait>` 同样可用：`Box::new(d)` 深克隆 trait 对象负载；`get()` 返回独立的 trait 对象克隆；`set(new_d)`（mutating，要求可变位置）用克隆替换整个 trait 对象负载；`Box<dyn Trait>` 本身也可以作为实现了 `Trait` 的负载再被 `dyn Trait` 装箱（若存在 `impl<T: Trait> Trait for Box<T>`）。
 - 泛型与辅助函数：`Box<T>` 像其它聚合类型一样按具体实例化生成 `h_clone_*`、`h_eq_*`、`h_str_*` 辅助函数（如 `Box<Int>` 为 `h_clone_BiZ`/`h_eq_BiZ`/`h_str_BiZ`，命名与其它类型共用同一实例化队列/上限）；递归类型通过 `Box` 形成的辅助函数环在编译期按“先注册标签再生成”的方式处理，可正常生成且运行时只遍历有限值。
 - 递归规则：只有 `Box` 能打断值包含环；直接按值递归（包括经 `Array`/`Map`/`Option`/`Result` 或别名）仍报 `recursive value type is not supported (break the cycle with Box<T>)`。多态递归（类型实参每层增长的递归，如 `Box<W<Array<T>>>`）受实例化类型深度上限 32 约束。
-- 循环不可构造：`Box` 单元的内容只能通过 `Box::new`（克隆/移动负载）和 `set`（克隆参数）写入；`get` 返回负载的克隆；`Box` 值不暴露单元地址，也没有引用/指针。因此无法让单元引用自身或已被其它 Box 拥有的单元，运行时不会出现环；递归结构（链表/树）的 `clone`/`==`/格式化只在有限值上递归并正确终止。`Box` 单元由 bump 分配器分配且不回收。
+- 循环不可构造：`Box` 单元的内容只能通过 `Box::new`（克隆/移动负载）和 `set`（克隆参数）写入；`get` 返回负载的克隆；`Box` 值不暴露单元地址，也没有引用/指针。因此无法让单元引用自身或已被其它 Box 拥有的单元，运行时不会出现环；递归结构（链表/树）的 `clone`/`==`/格式化只在有限值上递归并正确终止。`Box` 单元由运行时堆分配，不可达后由 GC 回收（见 §11.1）。
 - 用户 `impl`：内建 `Box<T>` 不支持固有 `impl Box<T>`；trait 实现受支持，例如：
 
 ```hydrogen
@@ -887,7 +887,7 @@ impl<T: Show> Show for Box<T> {
 
 ### Set<T>
 
-`Set<T>` 是内建的**插入顺序确定的去重集合**：元素唯一、按插入顺序遍历，堆句柄（bump 分配，不回收），像 `Map`/`Array` 一样遵循 H 值语义（所有复制路径深克隆集合及其元素）。仅在 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 目标在生成代码前整体拒绝（见本节末）。
+`Set<T>` 是内建的**插入顺序确定的去重集合**：元素唯一、按插入顺序遍历，堆句柄（运行时堆分配，可被 GC 回收；见 §11.1），像 `Map`/`Array` 一样遵循 H 值语义（所有复制路径深克隆集合及其元素）。在 ARM64 与 x86-64 Linux 原生后端实现；x86-64 Windows 目标在生成代码前整体拒绝（见本节末）。
 
 **元素类型**
 
@@ -933,7 +933,7 @@ impl<T: Show> Show for Box<T> {
 **限制（ARM64）**
 
 - 线性扫描（无哈希）：`insert`/`contains`/`remove` 为 O(n)；与 `Map` 一样以正确性优先。
-- 内存来自 bump allocator 且不回收：集合头 32 字节 + 元素数组（容量 4/8/16… 增长，旧缓冲不释放）；`remove`/`clear` 只调整长度。
+- 内存来自运行时堆分配器：集合头 32 字节 + 元素数组（容量 4/8/16… 增长，旧缓冲在不可达后由 GC 回收；见 §11.1）；`remove`/`clear` 只调整长度。
 - 不提供集合代数运算（`union`/`intersection`/`difference`/`is_subset`/`from_iter`/`map`/`filter` 等），也不支持排序/有序比较（`<`/`>` 报错）；`Set<T>` 不能作为 `Map` 键（`Map` 键只接受 `Int`/`Float`/`Bool`/`String`，报 `map key type must be ...`）；不能用 `for x in set` 直接迭代；没有 `dyn Trait` 的内建 `impl`（用户不能为内建 `Set` 声明 `impl`）。
 - 泛型：`Set<T>` 在内建函数/方法/结构体/枚举/lambda 中随具体实例化单态化；泛型上下文中的 `Set<T>` 相等/格式化依赖实例化后的 `T`。
 
@@ -982,7 +982,7 @@ fn main() {
 `send(x) -> Unit`（无界时立即入队；有界已满时阻塞直到有空位；在已关闭 channel 上 panic `send() on a closed channel`——等待期间 channel 被关闭也会被唤醒并 panic，不丢唤醒）, `try_send(x) -> Bool`（非阻塞：入队返回 `true`；有界已满返回 `false`；已关闭时与 `send` 一样 panic，不静默丢弃）, `recv() -> T`（阻塞；关闭且为空时 panic `recv() on a closed empty channel`；关闭后已排队的值仍按 FIFO 先被消费完）, `try_recv() -> Option<T>`（非阻塞；空队列返回 `None`，关闭不改变此行为）, `close() -> Unit`（幂等；唤醒所有等待者；已排队值仍可接收）, `is_closed() -> Bool`, `is_empty() -> Bool`, `len() -> Int`（当前队列中的值数量；有界 channel 上始终 `<= capacity`）。
 
 - 多个生产者/消费者并发 `send`/`recv` 安全，FIFO 顺序；有界 channel 队列长度不会超过 `capacity`。
-- 限制：不支持 `select`、发送/接收超时、取消或动态调整容量；关闭后不能重新打开；原生后端 bump 分配器不回收队列节点（有界满时 `try_send` 分配的节点被丢弃）。
+- 限制：不支持 `select`、发送/接收超时、取消或动态调整容量；关闭后不能重新打开；队列节点由运行时堆分配（有界满时 `try_send` 分配的节点被丢弃，之后可由 GC 回收；worker 存活期间 GC 不触发，见 §11.1）。
 
 ### JoinHandle
 
@@ -1063,7 +1063,7 @@ fn main() {
 
 **限制与约定（ARM64）**
 
-- 无 `Drop`/RAII：H 没有析构器，守卫必须显式 `unlock()` 或用 `Mutex.with(...)` 自动释放；`Once`/锁单元与线程栈一样由 bump 分配器分配且永不回收（`Mutex<T>` 单元 32 字节、`RwLock<T>` 24 字节、`Condvar`/`Once` 16 字节；守卫即锁指针，无额外分配）。
+- 无 `Drop`/RAII：H 没有析构器，守卫必须显式 `unlock()` 或用 `Mutex.with(...)` 自动释放；`Once`/锁单元由运行时堆分配（不可达后可由 GC 回收；线程存活期间 GC 不触发，见 §11.1）；线程栈由 mmap 分配且不回收（`Mutex<T>` 单元 32 字节、`RwLock<T>` 24 字节、`Condvar`/`Once` 16 字节；守卫即锁指针，无额外分配）。
 - 无 poisoning：负载没有 poisoned 标记；工作线程在持锁（或 `Mutex.with`/`Once.call_once`/`Condvar.wait` 重加锁）期间 panic 时 `h_rt_panic` 直接退出该线程而不展开，锁保持锁定（其它等待者可能永远阻塞）；`Once` 初始化 panic 时状态停留在 running，后续 `call_once` 永久阻塞。主线程 panic 退出整个进程（退出码 101）。请避免在临界区/初始化闭包内 panic。
 - 非重入：`Mutex` 不可重入；同线程重锁会 panic（若锁已被自己持有）；跨锁顺序死锁、`RwLock` 持读锁请求写锁、`Condvar.wait` 未持锁等由用户负责（后两者中前者未检测会阻塞、后者在解锁检查处 panic）。
 - 不支持：定时等待/超时、`try_wait`、`Condvar` 与 `RwLock` 配合等待、读写锁升级/降级、优先级/公平性保证、线程取消、`Mutex::take`/`deref` 借用；`MutexGuard`/`RwReadGuard`/`RwWriteGuard` 不能逃逸为更长生命周期的借用（守卫离开作用域不会自动释放，仍是显式句柄）。句柄与守卫不实现 `==`/`!=`、不能比较/排序、不能格式化（`str`/`println` 报 `value of type ... cannot be formatted`）、不能作为 `Map` 键、不能作为 trait 实现目标（`impl Trait for Mutex<T>` 等编译错误）；`T` 在整个程序中在编译期单态化为具体类型（泛型函数/结构体中的 `Mutex<T>` 在实例化时展开）。
@@ -1093,7 +1093,7 @@ fn main() {
 - `assert(cond)` / `assert(cond, msg)` 失败触发 panic。
 - `panic`/`exit` 返回 `Never`。
 - `read_file`/`write_file` 返回 `Result`。
-- `args()` 返回 `[程序路径, ...参数]`。
+- `args()` 返回 `[程序路径, ...参数]`；当前原生实现中第 0 项是编译缓存里的临时二进制路径（不是原始源文件名），不要依赖它做展示。
 - `env(name)` 返回 `Option<String>`。
 - `read_line()` 读到 EOF 返回 `None`。
 - `clock()` 返回进程启动后的秒数。
@@ -1122,12 +1122,24 @@ fn main() {
 
 - 所有 H 值具有值语义；赋值、传参、返回不共享可变状态（实现可使用移动/常量引用优化）。
 - 没有引用与 `null`；不存在悬垂引用。裸指针（`*const T`/`*mut T`）是显式 unsafe 边界的地址值：复制只复制地址、不深克隆也不改变所指内存的别名关系；其有效性/对齐/别名由调用者保证（编译器不跟踪生命周期，也不做借用检查），详见 §14。
-- 没有 tracing GC；内存由作用域和 C++ RAII 自动释放（原生后端对 `dyn Trait` 对象单元/vtable 与 `Box` 单元使用 bump 分配器，不回收）。
+- 原生运行时堆由**区域式分配器 + 大小类空闲链表 + 保守标记-清除 GC** 管理（1.5 阶段新增；详见 §11.1 与 `docs/GC_DESIGN.md` / `docs/GC_DESIGN_X64.md`）：不可达堆块会被回收并复用，长时间运行的内存分配循环不再线性增长；不移动对象（`addr_of`/裸指针在对象可达期间地址稳定）。
 - 闭包按值捕获，不能修改捕获变量；闭包内部可以有局部可变状态。
-- `Box<T>` 单元由原生后端的 bump 分配器分配且不回收（与线程栈、Channel 节点相同）；Box 在每次复制时深克隆单元与负载，因此没有共享的可变单元，也不存在引用计数/GC 需求。`Box` 不暴露单元地址且写入只来自克隆/移动，无法构造引用环。
-- 当前没有循环引用问题，因为不能创建引用环。
-- 同步原语单元由原生后端 bump 分配器分配且不回收：`Mutex<T>` 32 字节（锁字/持有者 id/保留/负载槽）、`RwLock<T>` 24 字节（状态字/写者 id/负载槽）、`Condvar` 16 字节（序号）、`Once` 16 字节（状态）；守卫值就是锁指针（无独立分配）。`Mutex<T>` 负载在单元内占 8 字节槽，聚合负载保存堆指针并按值语义在 `get`/`set`/`with` 时深克隆；复制 `Mutex`/`RwLock`/`Condvar`/`Once`/守卫句柄只复制指针，因此它们是显式共享的可变单元（唯一的显式共享状态例外，与 `Channel` 相同）。H 没有析构/Drop，守卫需显式 `unlock()`（或使用 `Mutex.with`）；守卫复制不重新加锁，重复解锁 panic。
+- `Box<T>` 单元、闭包环境、迭代器状态、`dyn Trait` 对象/vtable、`Channel` 节点、同步原语/原子单元等都是同一运行时堆块，遵循 §11.1 的 GC 规则（可达则保留、不可达则回收）；Box 在每次复制时深克隆单元与负载，没有共享的可变单元（同步原语/原子/Channel 句柄除外，它们是显式共享句柄）。
+- 不能构造引用环（`Box` 不暴露单元地址且写入只来自克隆/移动）；但 `Array`/`Map`/`Set`/`Box` 等仍可能通过共享句柄（`Mutex`/`Channel`/闭包）间接形成环，GC 的标记-清除可正确处理环。
+- 同步原语单元由运行时堆分配：`Mutex<T>` 32 字节（锁字/持有者 id/保留/负载槽）、`RwLock<T>` 24 字节（状态字/写者 id/负载槽）、`Condvar` 16 字节（序号）、`Once` 16 字节（状态）；守卫值就是锁指针（无独立分配）。`Mutex<T>` 负载在单元内占 8 字节槽，聚合负载保存堆指针并按值语义在 `get`/`set`/`with` 时深克隆；复制 `Mutex`/`RwLock`/`Condvar`/`Once`/守卫句柄只复制指针，因此它们是显式共享的可变单元（唯一的显式共享状态例外，与 `Channel` 相同）。H 没有析构/Drop，守卫需显式 `unlock()`（或使用 `Mutex.with`）；守卫复制不重新加锁，重复解锁 panic。
 - 原子单元（§14.5）同样由 bump 分配器分配且不回收：每个 `Atomic*::new` 分配一个 8 字节、8 字节对齐的单元（`AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize` 单元大小相同，仅访问宽度不同）；复制 `Atomic*` 句柄只复制指针，因此它们是显式共享的可变单元（与 `Channel`/`Mutex` 相同），多线程通过原子操作读写同一单元。`Ordering` 是 8 字节 `Int` 表示的标量值（复制的是值本身，不是共享句柄）。原子操作不建立 H 值之间的深克隆/所有权关系，也不受“值语义不共享可变状态”约束（与同步原语/`Channel` 一样是显式共享状态）。
+
+### 11.1 垃圾回收（保守标记-清除，1.5 阶段）
+
+- **分配器**：堆内存来自匿名 `mmap`（Windows：`VirtualAlloc`）区域（≥16 MiB，按需增长；区域表 1024 项；区域不归还 OS）。块头 16 字节：`[0]=tag`（0=区域堆块，1=自定义全局分配器块）、`[8]=total`（含头，16 字节对齐；>4096 向上圆整到 4 KiB）；用户 payload = `chunk+16`。释放块按大小类（≤4096 每 16 字节一类；4 KiB..16 MiB 每 4 KiB 一类；>16 MiB 单独 first-fit 链不切分）进入空闲链表；复用前整块清零（保持零初始化语义）。
+- **阈值与触发**：初始阈值 8 MiB；累计分配字节（本次请求圆整后 total）达阈值时，在 `h_rt_alloc` 入口（持分配锁、决定本次分配来源之前）同步执行 GC。清扫后 `threshold = max(8 MiB, live_bytes * 2)`（`live_bytes` 为本轮标记块 total 之和；含块头）。
+- **根集合**：① 当前线程全部通用寄存器（在进入分配/GC 路径时保存到栈上，由栈扫描覆盖）；② 主线程栈 `[当前 SP, h_stack_top)`（`_start` 在调用 `h_main` 前捕获初始 SP）；③ H 可写数据段 `[h_data_lo, h_data_hi)`（链接/映像写出时绑定）；④ 已标记块的全部 payload（迭代标记，含非法值/字符串字节的保守扫描）。
+- **候选指针（保守三形态）**：对每个 8 字节字 `w`：(1) `w-16` 是已分配块的起始（payload 指针）；(2) `w-24` 是已分配块的起始（String 数据指针 / 闭包 env）；(3) `w` 落在某区域 `[base, top)` 内且能定位到包含它的已分配块（`addr_of`/裸指针算术产生的块内偏移内部指针）。**对齐规则**：形态 (1)/(2) 只对 8 字节对齐的 `w` 检查；未对齐的 `w`（如 String 数据字节内部指针 `chunk+25`、payload 字节指针 `chunk+17`）跳过 (1)/(2) 直接进入形态 (3)，否则 `(w-delta-base)>>3` 向下取整会误命中相邻块起点、把 `chunk+1` 当块起始压栈（2026-12-26 修复；夹具 `arm64_gc_unaligned` / `x64_unaligned_ptr`）。命中则标记该块并压入标记栈。**保守性**：整数/字符串字节/旧栈槽中形似指针的值可能让垃圾被保留（只多不少，不会漏掉可达对象）；`raw_alloc` 用户块不在区域表内、绝不参与 GC。
+- **清扫**：按区域顺序 `[chunk+8]` 步进：marked → 清 mark、计入 `live_bytes`；unmarked 且 block-start 位为 1 → 清位并放入空闲链；unmarked 且 block-start 位为 0（已在上轮释放、仍在空闲链）→ 跳过（空闲链节点唯一的不变式）。tag=1 块不处理。
+- **启用条件**：仅当 `h_thread_count == 0`（所有 `spawn` worker 已退出）、未安装自定义 `#[global_allocator]`（`h_alloc_ready == 0`）、从未调用 `raw_alloc`（sticky 禁用）、非手写 `_start`（`h_stack_top != 0` 或等价检查）、且未进入 GC 重入时运行。任一条件不满足时 GC 不触发（线程存活期间分配照常增长，全部 join 后恢复回收）；`raw_alloc`/自定义分配器下永久禁用；GC 自身不调用 `h_rt_alloc`（标记栈/元数据用直接 mmap/VirtualAlloc）。
+- **不变量**：不移动对象；不改变值语义与深克隆规则；`h_rt_realloc` 仍分配新块+拷贝（tag=1 块调用用户 `dealloc` 钩子；tag=0 旧块留待 GC 回收）；标记栈扩容失败时本轮不清扫并永久禁用 GC；线程栈（1 MiB mmap）、区域本身、GC 元数据不回收。
+- **限制**：保守保留可能延迟垃圾回收（含字符串内形似指针的字节、死栈槽）；worker 存活期间不回收；外部 C 线程/异步 C 代码持有的 H 指针不受保护；不释放区域（峰值高水位保留）；>16 MiB 大块首次适配不切分可能产生内部碎片；手写 `_start` 的独立测试可安全禁用 GC。
+- 设计与实测数据见 `docs/GC_DESIGN.md`（ARM64）与 `docs/GC_DESIGN_X64.md`（x86-64 Linux/Windows）；专项测试 `tests/gc/run_gc_arm64.py`、`tests/gc/run_gc_x64.py` 与 `tests/runtime_safety/run_safety_tests.py`。
 
 ---
 
@@ -1138,9 +1150,9 @@ fn main() {
 - 运行时由编译器发射的纯机器码模块实现（`write`/`mmap`/`exit_group`、clone/futex 线程与 Channel、`TPIDR_EL0`（ARM64）/FS base（x64）线程身份、文件、时钟、execve、socket、DNS 等 Linux 系统调用；x64 FFI 用动态 ELF 的 PLT/GOT + FS 桥接 glibc TCB；Windows 目标仅 Win64 运行时子集）。覆盖完整核心语言（含 trait 默认方法、递归类型/`Box<T>`、`dyn Trait` trait 对象与 vtable 动态分派）、并发（`spawn`/`JoinHandle`/无界与有界 `Channel`/`try_send`/`len`）、`Array<Bool>` 位打包（1 bit/元素）、JSON、文件/环境/时间/进程、TCP（IPv4、DNS 解析、IPv6 客户端、`localhost`）、数学、C/C++ FFI 与 `test` 模式。
 - **C/C++ FFI**：`extern "C"` 标量/字符串声明，显式 ABI 字符串 `"aapcs64"`（仅 aarch64-linux，与 `"C"` 相同）与 `"sysv"`（仅 x86_64-linux，与 `"C"` 相同），以及 `extern` 声明上的 `#[link_name = "symbol"]` 符号映射（H 名 -> C 导入符号；`--include` 原型/`--ffi-abi`/内置 ABI 表/DSO 校验均按映射符号，未知符号诊断给出映射符号；见 §4.9）；`--include` 头文件可解析 C 原型并推断 ABI，`[ffi.abi]`/`--ffi-abi` 覆盖返回宽度，`--link` 支持标准库映射与用户 `.so`/路径；定位到的 DSO 解析 `.dynsym` 校验被调用符号，读取 SONAME 并生成 `DT_RUNPATH`。FFI 目前仅保证主线程；不运行 `__libc_start_main`/atexit/C++ 静态析构/stdio flush；`"win64"` 与跨 ABI 调用（如 `extern "sysv"` 在 aarch64-linux 或 `extern "aapcs64"` 在 x86_64-linux）明确拒绝，C `float`、结构体/枚举按值、回调、可变参数与数据符号不跨 FFI。
 - **test 模式**：`hydrogen test`（原生 test 模式）为每个 `test` 块在 worker 线程运行，失败/panic 捕获为 `FAILED: msg` 后继续其余测试，输出与退出码符合规范。
-- 无后台线程（除非用户 `spawn`）、无 JIT、无 tracing GC；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
-- 系统编程切片（`unsafe` 块/函数、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、volatile 读写、原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering`、`fence`/`compiler_fence`）在 ARM64、x86-64 Linux 与 x86-64 Windows 原生后端实现（ARM64 见 §14/§14.5；x64 见 docs/X64_BACKEND.md §23/§24；Windows 的 unsafe/裸指针/volatile/布局/repr 为 W5 启用，原子/内存序仍拒绝）；dows target yet`），不产生输出。
-- 原生运行时堆内存来自 bump allocator（不回收），线程栈 1 MiB 不回收；因此长期运行/频繁创建线程的程序需注意内存占用。`Box<T>` 单元（8 字节/个，外加每次深克隆的负载）同样由 bump allocator 分配且不回收；`set` 覆盖旧负载不会回收其内存。`Set<T>` 集合（集合头 32 字节 + 元素数组，容量按 4/8/16… 增长，`remove`/`clear` 只调整长度不释放旧缓冲）同样由 bump 分配器分配且不回收。迭代器状态机节点（32–48 字节/个，外加深克隆的子节点/数组与 `IterPair`/`Indexed` 值）同样由 bump 分配器分配且不回收。Channel 支持无界与有界（容量 >0）；同步原语单元（Mutex 32 字节/RwLock 24 字节/Condvar、Once 16 字节）同样由 bump 分配且不回收；原子单元（每个 `Atomic*::new` 分配 8 字节，§14.5）同样由 bump 分配且不回收；当前无 select/取消/任务超时/条件变量定时等待/锁 poisoning；FFI 仅主线程。
+- 无后台线程（除非用户 `spawn`）、无 JIT；原生运行时带保守标记-清除 GC（§11.1）；非 FFI 产物不依赖 C/C++ 运行时或 libc/libm。
+- 系统编程切片（`unsafe` 块/函数、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、volatile 读写）在 ARM64、x86-64 Linux 与 x86-64 Windows 原生后端实现（ARM64 见 §14；x64 见 docs/X64_BACKEND.md §23；Windows W5 启用了 unsafe/裸指针/volatile/布局/repr）。原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering`、`fence`/`compiler_fence` 与同步原语（Mutex/RwLock/Condvar/Once）在 ARM64 与 x86-64 Linux 支持；x86-64 Windows 目标整体拒绝（`x64 backend: ... not supported by the x86_64-windows target yet`）。数组模式与 `Set<T>` 在 ARM64 与 x86-64 Linux 支持，x86-64 Windows 拒绝。
+- 原生运行时堆由区域式分配器 + 空闲链表 + 保守标记-清除 GC 管理（§11.1）；`Box<T>` 单元、`Set<T>` 集合/元素数组、迭代器状态、`dyn Trait` 对象、`Channel` 节点、同步原语/原子单元等均由同一堆分配并在不可达后回收。线程栈（1 MiB mmap）与区域本身不回收；worker 存活期间 GC 不触发（全部 join 后恢复）；`raw_alloc` 或自定义 `#[global_allocator]` 下 GC 永久禁用；保守 GC 可能保留形似指针的垃圾；不释放区域（峰值 RSS 不回落）。Channel 支持无界与有界（容量 >0）；当前无 select/取消/任务超时/条件变量定时等待/锁 poisoning；FFI 仅主线程。
 - 未支持/限制：FFI 的上述边界（含 C ABI >8 参数）；TLS；协议/标准库高级能力见第 13 节。H 函数/方法/闭包参数数量本身不受 8 个限制（前 8 个走寄存器，超出经调用者栈传递）。
 - 实现限制（编译器稳定边界）：源码语法嵌套深度上限 256、语义递归深度上限 512、import 嵌套深度上限 256、泛型/helper 实例化总量上限 8192、实例化类型深度上限 32（递归多态递归在编译期报错）；超限给出带位置诊断而非崩溃。超长源码行与超长 token 的诊断消息做有界截断。
 
@@ -1150,7 +1162,7 @@ fn main() {
 
 见 [ROADMAP.md](ROADMAP.md)。已实现：包管理/项目模式、格式化器、LSP（诊断/hover/definition/formatting/completion（成员/模式绑定/结构体字段/枚举变体/`Type::`/`Self::`）、嵌套 documentSymbol、跨导入文件顶层符号 rename 与作用域内局部 rename/prepareRename；数组模式 rest 绑定与 `Set<T>` 成员/`Set::new` 补全与 hover；46 项 LSP 检查，docs/LSP.md）、`if let`/`while let`（模式绑定条件与循环，解析期脱糖为 `match`/`loop`）、范围模式与结构体模式（ARM64 与 x86-64 Linux 后端且参与模式矩阵穷尽性检查；x64 见 docs/X64_BACKEND.md §24；Windows 明确拒绝）、数组模式（ARM64 与 x86-64 Linux 后端；固定长度/rest/嵌套/guard/or-pattern/`if let`/`while let`/泛型；rest 绑定为 `Array<T>` 深克隆快照；参与模式矩阵长度+元素穷尽性检查；x64 见 docs/X64_BACKEND.md §24；Windows 明确不支持诊断）、`Set<T>` 集合（ARM64 与 x86-64 Linux 后端；`Set { ... }`/`Set::new()`/`Set::new::<T>()`、`insert`/`remove`/`contains`/`len`/`is_empty`/`clear`/`values`/`iter`/`into_iter`、插入顺序确定、无序集合相等、`Set([...])` 格式化、深克隆值语义、泛型/结构体/枚举/数组/Map/Option 元素、`==`/`!=`、`len()` 与 `const` 支持；线性扫描、无哈希；x64 见 docs/X64_BACKEND.md §24；Windows 明确不支持诊断）、`Box<T>` 递归类型与堆间接（ARM64 与 x86-64 后端（Linux/Windows）；值语义、`Box::new`/`get`/`set`、结构相等、`Box(<payload>)` 格式化、`Box` 的 trait 实现）、`dyn Trait` trait 对象（ARM64 与 x86-64 后端（Linux/Windows）；vtable 动态分派、默认方法、值语义深克隆、动态相等/格式化、对象安全诊断、`Box<dyn Trait>`；LSP hover/definition 支持 dyn 类型与 dyn 方法调用）、关联类型与泛型 trait 方法（ARM64 后端；`type Item;`/`type Item: Show;` 关联类型声明、impl `type Item = ...;` 绑定、`Self::Item`/`T::Item`/`<T as Trait>::Item`/嵌套投影、具体基类型归一化与统一、默认方法、方法级泛型参数与推断/单态化、dyn 对象安全诊断、LSP hover/definition 支持；x64 明确不支持诊断）、迭代器协议（ARM64 后端；`Iterator<T>` 内建惰性状态机、`Array`/`String`/`Map`/`Range` 的 `iter()`/`into_iter()`、`map`/`filter`/`filter_map`/`take`/`skip`/`zip`/`enumerate`/`chain`/`rev` 适配器、`next`/`collect`/`count`/`any`/`all`/`find`/`fold`/`reduce`/`last`/`nth` 消费操作、`for x in it` 与快照值语义、`IterPair`/`Indexed` 内建结构体、LSP 方法 hover；x64 明确不支持诊断）、C/C++ FFI（头文件 ABI/DSO 校验）、原生后端完整核心语言/并发/JSON/时间/进程/TCP（含 DNS/IPv6 客户端）/数学与 test 模式、x86-64 Linux 后端（阶段三 e 完成：Map/IO/JSON、线程/Channel/TLS/test 模式、TCP/DNS/IPv6、FFI/动态 ELF64、Box/dyn/range/struct 模式、迭代器协议、关联类型/泛型 trait 方法全部接入；语料 172/172 金标一致）、同步原语 Mutex/RwLock/Condvar/Once（ARM64/x64；futex/原子原语、guard 句柄、with、Condvar 等待/通知、Once 初始化；Windows 明确不支持、系统编程 L0 切片（ARM64：`unsafe` 块/`unsafe fn`、裸指针 `*const T`/`*mut T`、`addr_of`/`addr_of_mut`、解引用/指针算术/空指针/整数↔指针转换、volatile 读写、`size_of`/`align_of`/`offset_of`、`#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]`、原子类型 `AtomicBool`/`AtomicU8`/`AtomicU16`/`AtomicU32`/`AtomicU64`/`AtomicUsize`、`Ordering` 常量与 `fence`/`compiler_fence`（load/store/swap/compare_exchange(-weak)/fetch_add/sub/and/or/xor；ARM64 无 LSE 的 LDR/LDAR/STLR/LDAXR/STLXR + DMB ISH 方案）；ARM64、x86-64 Linux 与 x86-64 Windows（Windows 于 W5 启用 unsafe/裸指针/volatile/布局/repr；原子/内存序在 Windows 仍拒绝）；见 §14）、系统编程 L0 钩子（ARM64 与 x86-64 Linux：`#[panic_handler]`、`#[global_allocator]`/`Allocator`、`raw_alloc`/`raw_free`；SPEC §14.7；x64 见 docs/X64_BACKEND.md §24；Windows 明确不支持）与 x86-64 Windows W0–W5（PE64 生成 + Win64 运行时 write/exit/alloc/entry + PE 元数据、args/stdin/env/文件/时间/exec、线程/TLS/Channel/JoinHandle/test 模式、Winsock2 TCP/DNS/IPv6、`extern "C"` FFI 动态加载 DLL/Win64 ABI、User32/GDI32/WinMM 图形音频后端 + 三示例无头 golden；真实 Windows 上 `tests/windows` 768 项 + `tests/x64` 173/173 可运行夹具 + games 51 通过；原子/同步原语/数组模式/Set/系统钩子仍拒绝；交互桌面人工验证 pending）。仍需后续版本：
 
-- 类型系统/语言：泛型 trait 参数（`trait T<X>`）、关联类型默认值与 `where`/关联类型等式约束、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。系统编程 §4.1 后续：有符号原子 `AtomicI*`/`AtomicPtr`、`Atomic*` 的 `wait`/`wake`/`fetch_min`/`fetch_max`/`get_mut`/`into_inner`、静态/常量原子初始化、内联汇编、naked 函数、`no_std` 风格 core、自定义分配器；调用约定的跨 ABI 调用与 `"win64"`/Windows FFI（当前仅支持 Linux 目标的 `"C"`/`"aapcs64"`/`"sysv"` 及 `#[link_name]`）；原子/`Ordering`/`fence` 与 `unsafe`/裸指针/volatile/布局/`repr` 的 x64 与 Windows 实现（当前仅 ARM64）。
+- 类型系统/语言：泛型 trait 参数（`trait T<X>`）、关联类型默认值与 `where`/关联类型等式约束、`impl Trait`、`dyn Trait` 的 supertrait/向下转换、trait 关联函数与 mutating 接收者方法、运算符重载、用户自定义迭代器/`IntoIterator` trait 与更多适配器（`take_while`/`flat_map` 等）；宏、反射、async/await、结构化并发与 select/超时/取消。递归值类型只能在 `Box<T>` 处断开；`Box<T>` 的内建固有方法仅 `get`/`set`（无 `take`、无细粒度 `&mut` 借用/原地修改）。系统编程 §4.1 后续：有符号原子 `AtomicI*`/`AtomicPtr`、`Atomic*` 的 `wait`/`wake`/`fetch_min`/`fetch_max`/`get_mut`/`into_inner`、静态/常量原子初始化、内联汇编、naked 函数、`no_std` 风格 core、自定义分配器；调用约定的跨 ABI 调用与 `"win64"` ABI 别名（x86_64-windows 使用 `extern "C"` = Win64 ABI，已支持 W4 FFI）；x86-64 Windows 的原子/`Ordering`/`fence`、同步原语、数组模式、`Set<T>` 与系统钩子（`#[panic_handler]`/`#[global_allocator]`/`raw_alloc`/`raw_free`）实现；精确根（非保守 GC）/压缩 GC/区域回收/移动 GC。
 - 原生后端：进一步性能优化（边界检查消除、Map 哈希、目标导向代码生成/内联/循环优化等，见 docs/PERF_PLAN.md）；完整位精确数学极端参数；线程内 FFI；更多 FFI 类型/数据符号/回调。同步原语后续：锁 poisoning、条件变量定时等待、锁公平性/写者优先、`RwLock` 升级/降级、`Mutex` 可重入或编译期借用检查（RAII 守卫）、x86-64/Windows 实现；当前无 Drop，守卫需显式 `unlock()` 或 `Mutex.with`。
 - 工具链：LSP 字段/方法/变体重命名、代码操作、增量同步；x86-64 Linux/Windows 调试信息与变量/类型信息（ARM64 静态 ELF 已支持 `-g`/`--debug` 发射 DWARF v4 `.symtab`/`.debug_info`/`.debug_line` 与 gdb 行号/符号调试，无 `DW_AT_location`/类型信息；动态 FFI ELF 与 test 模式不发射；见 docs/DEBUG.md）；包注册表与发布；正则/TLS/加密/压缩/日期格式化标准库；Windows/macOS。
 - 平台：x86-64 Linux 原生后端语言面完整（`tests/x64` 307 项；语料 200 = 199 匹配 / 1 不支持（aapcs64 ABI 夹具在 x64 上明确报 unsupported，不生成输出））；待真实 x86-64 裸机验证记录（WSL2 真实内核已验）；x86-64 Windows 为 W0–W5（PE64、args/stdin/env/文件/时间/exec、线程/TLS/Channel/JoinHandle/test 模式、Winsock2 TCP/DNS/IPv6、`extern "C"` FFI 动态加载 DLL、User32/GDI32/WinMM 图形音频后端与三示例无头 golden、unsafe/裸指针/volatile/布局/repr；原子/同步原语/数组模式/Set/系统钩子仍拒绝；真实 Windows 上 `tests/windows` 768 项 + `tests/x64` 173/173 可运行夹具 + games 51 通过；真实窗口/音频交互桌面人工验证 pending）。
@@ -1160,7 +1172,7 @@ fn main() {
 
 ## 14. 系统编程：`unsafe`、裸指针、volatile 与内存布局
 
-H 提供"安全默认、显式底层"的系统编程能力（1.0_PLAN §4.1 的 L0 切片；ARM64、x86-64 Linux 原生后端实现；x86-64 Windows 于 W5 启用其中 unsafe/裸指针/volatile/布局/repr 子切片，原子/内存序仍拒绝）。safe 代码的规则完全不变；所有原始内存访问都必须写在显式 `unsafe` 边界内。本节覆盖 `unsafe`/裸指针/volatile/内存布局（§14.1–§14.4）与原子类型/内存序/屏障（§14.5；**安全操作，不需要 `unsafe`**）；§14.7 覆盖 `no_std` 风格系统钩子（`#[panic_handler]`、`#[global_allocator]` 自定义分配器与 `raw_alloc`/`raw_free`，**仅 ARM64**；x64 Linux 与 x64 Windows 整体拒绝）；x64 的指令方案与差异见 docs/X64_BACKEND.md §23。
+H 提供"安全默认、显式底层"的系统编程能力（1.0_PLAN §4.1 的 L0 切片；ARM64、x86-64 Linux 原生后端实现；x86-64 Windows 于 W5 启用其中 unsafe/裸指针/volatile/布局/repr 子切片，原子/内存序仍拒绝）。safe 代码的规则完全不变；所有原始内存访问都必须写在显式 `unsafe` 边界内。本节覆盖 `unsafe`/裸指针/volatile/内存布局（§14.1–§14.4）与原子类型/内存序/屏障（§14.5；**安全操作，不需要 `unsafe`**）；§14.7 覆盖 `no_std` 风格系统钩子（`#[panic_handler]`、`#[global_allocator]` 自定义分配器与 `raw_alloc`/`raw_free`，**ARM64 与 x86-64 Linux**；x86-64 Windows 整体拒绝）；x64 的指令方案与差异见 docs/X64_BACKEND.md §23。
 
 ### 14.1 `unsafe` 块与 `unsafe fn`
 
@@ -1321,7 +1333,7 @@ offset_of::<T>("field")     // 结构体 T 的字段 field 的字节偏移；字
 - 三个内建结果都是编译期常量（可用于 `const` 初始化、数组长度表达式等普通 `Int` 表达式位置），不是函数值。
 - 未支持：`repr` 于枚举、`repr(packed(N))`、位域/位操作内建、自定义对齐字段（`align` 只作用于整个结构体）、`offset_of` 嵌套路径（如 `"a.b"`）、布局查询的运行时类型参数。结构体/枚举字段布局在泛型替换后确定；`size_of::<dyn Trait>()` 返回 8（句柄），不查询具体负载。
 
-### 14.5 原子类型、内存序与屏障（ARM64）
+### 14.5 原子类型、内存序与屏障（ARM64 与 x86-64 Linux；x86-64 Windows 拒绝）
 
 **原子类型**（内建 prelude 类型，固定宽度、非泛型；安全操作，不需要 `unsafe`）：
 
@@ -1335,7 +1347,7 @@ offset_of::<T>("field")     // 结构体 T 的字段 field 的字节偏移；字
 | `AtomicUsize` | 8 字节 | `Int` | 与 `AtomicU64` 相同（64 位地址宽度） |
 | `Ordering` | 8 字节（`Int` 表示） | 仅 5 个常量 | `Ordering::Relaxed`/`Acquire`/`Release`/`AcqRel`/`SeqCst` |
 
-- 原子值是**共享堆句柄**（与 `Mutex`/`Channel` 相同）：`AtomicU32::new(v)` 在 bump 分配器上分配一个 8 字节、8 字节对齐、永不回收的单元并写入初始值（截断到类型宽度）；复制句柄（`let b = a`、赋值、传参、返回、闭包捕获、放入 `Array`/`Map`/`Option`/`Box`/结构体/`Mutex` 负载/`dyn` 等）只复制指向同一单元的指针，不深克隆计数、不分配新单元。因此多线程/多副本共享同一个原子变量。`Atomic*` 与 `Ordering` 的 `size_of`/`align_of` 均为 8/8；`Atomic*` 是堆句柄（不参与按值包含关系）。`Atomic*`/`Ordering` 是保留类型名（用户声明同名 struct/enum/alias/类型参数报错 `type name 'AtomicU32' is reserved` / `type parameter name 'Ordering' is reserved`）。
+- 原子值是**共享堆句柄**（与 `Mutex`/`Channel` 相同）：`AtomicU32::new(v)` 在运行时堆上分配一个 8 字节、8 字节对齐的单元并写入初始值（截断到类型宽度）；该单元不可达后可被 GC 回收（见 §11.1）；复制句柄（`let b = a`、赋值、传参、返回、闭包捕获、放入 `Array`/`Map`/`Option`/`Box`/结构体/`Mutex` 负载/`dyn` 等）只复制指向同一单元的指针，不深克隆计数、不分配新单元。因此多线程/多副本共享同一个原子变量。`Atomic*` 与 `Ordering` 的 `size_of`/`align_of` 均为 8/8；`Atomic*` 是堆句柄（不参与按值包含关系）。`Atomic*`/`Ordering` 是保留类型名（用户声明同名 struct/enum/alias/类型参数报错 `type name 'AtomicU32' is reserved` / `type parameter name 'Ordering' is reserved`）。
 - 原子句柄不能格式化（`println("{}", a)` 报 `value of type AtomicU32 cannot be formatted`）、不能 `==`/`!=`（`operator '==' is not defined for AtomicU32 and AtomicU32`）、不能比较/排序、不能作 `Map` 键（`map key type must be Int, Float, Bool, or String (got AtomicU32)`）、不能作为 trait 实现目标（`cannot implement traits for builtin type 'AtomicU32'`）、不能声明固有 `impl`（`inherent impl target must be a struct or enum type`），与 `Mutex`/`Channel` 等句柄一致。
 - `Ordering` 是不透明标量类型：只有 5 个关联常量（`Ordering::Relaxed` 等），没有隐式 `Int` 转换（`a.load(1)` 报 `type mismatch: expected Ordering, found Int`）；未知常量报 `type 'Ordering' has no associated constant 'Fast' (expected Relaxed, Acquire, Release, AcqRel, or SeqCst)`；把常量当函数调用报 `Ordering::Relaxed is a constant, not a function`。`Ordering` 值可存入变量/常量/结构体字段/函数参数与返回值（运行时表示是 0..4 的 `Int`：Relaxed=0、Acquire=1、Release=2、AcqRel=3、SeqCst=4）；目前不能格式化/比较/算术/转成 `Int`。
 - 构造：`AtomicU32::new(v)`（`v: Int`）与 `AtomicBool::new(b)`（`b: Bool`；`AtomicBool::new(1)` 是 `type mismatch: expected Bool, found Int`）。`Atomic*::new` 必须被调用（作为函数值报 `static method 'AtomicU32::new' must be called`）；参数个数/类型错误给出 `AtomicU32::new expects 1 argument, got N` / `type mismatch: expected Int, found String`；`AtomicU32::load` 等非静态方法报 `type 'AtomicU32' has no static method 'load'`。
@@ -1392,12 +1404,12 @@ offset_of::<T>("field")     // 结构体 T 的字段 field 的字节偏移；字
 - ARM64 与 x86-64 Linux 原生后端支持；x86-64 Windows 目标在生成代码前整体拒绝：`x64 backend: atomic types/memory ordering are not supported by the x86_64-windows target yet`，不产生输出。检查覆盖声明（函数签名/字段/枚举负载/常量/类型别名/测试块）与函数体（构造、方法调用、`Ordering::*`、`fence`/`compiler_fence`；只要程序任何位置提到原子/序类型即拒绝）。
 - 无 `AtomicPtr`；无有符号原子（`AtomicI8`/`AtomicI16`/`AtomicI32`/`AtomicI64`/`AtomicIsize`）；无 128 位原子；无 `fetch_min`/`fetch_max`/`fetch_nand`/`fetch_update`；无 `wait`/`wake`（阻塞等待用 `Mutex`/`Condvar` 或自旋）；无 `get_mut`/`into_inner`/`as_ptr`/`from_ptr`；无静态/常量原子初始化：`const` 项的类型不能是/包含 `Atomic*`（报 `constant 'COUNTER' cannot have a type containing an atomic (create Atomic* values at runtime with Atomic*::new; const Ordering values are allowed)`；`Atomic*::new` 只能在运行时调用；`const O: Ordering = Ordering::Relaxed` 可用）；无 `Default`/`Clone`/`Drop`/格式化/相等/排序/`Map` 键/trait 实现；无 LSE 或 ARMv8.1 原子优化（不使用 `ldadd`/`cas`/`ldapr`）；无按位置的 SC 证明或形式化内存模型验证（方案如上，保守但正确）。
 - `Ordering` 值不能在 H 中比较/格式化/打印/算术/转成 `Int`（只能作为原子方法、`fence`/`compiler_fence` 的参数传递或存入变量/字段/常量）；`fence`/`compiler_fence` 只能以 `Ordering` 为参数，不能作为函数值。
-- 性能/资源：RMW 为独占监视器重试循环（高竞争时自旋，无退避/`yield`）；SeqCst 的额外 `dmb ish` 比 ARMv8 最小方案保守；每个 `Atomic*::new` 分配 8 字节且永不回收（bump 分配器）；原子单元零初始化来自全新 mmap 页（`h_rt_alloc` 不回收旧块）。
+- 性能/资源：RMW 为独占监视器重试循环（高竞争时自旋，无退避/`yield`）；SeqCst 的额外 `dmb ish` 比 ARMv8 最小方案保守；每个 `Atomic*::new` 分配 8 字节（运行时堆，复用块由分配器清零，见 §11.1）；原子单元可达期间不被移动/回收。
 - LSP hover 本切片未添加 `Atomic*`/`Ordering`/`fence`/`compiler_fence` 条目（`hydrogen check` 的诊断、`fmt` 格式化与运行/编译行为均已支持）。
 
-### 14.6 限制与后端说明（ARM64）
+### 14.6 限制与后端说明（系统编程切片）
 
-- 在 ARM64、x86-64 Linux 与 x86-64 Windows 原生后端实现（Windows 于 W5 启用，与 x64 Linux 共用同一代码路径；见 docs/X64_BACKEND.md §23 与 docs/WINDOWS_BACKEND.md §14）；同步原语与原子在 Windows 仍清晰拒绝（`x64 backend: ... are not supported by the x86_64-windows target yet`）；新增的数组模式/`Set<T>` 夹具在 x64 语料审计中计为 unsupported。
+- 在 ARM64、x86-64 Linux 与 x86-64 Windows 原生后端实现（Windows 于 W5 启用，与 x64 Linux 共用同一代码路径；见 docs/X64_BACKEND.md §23 与 docs/WINDOWS_BACKEND.md §14）；同步原语与原子在 Windows 仍清晰拒绝（`x64 backend: ... are not supported by the x86_64-windows target yet`）；数组模式/`Set<T>` 在 x86-64 Linux 已支持（x86-64 Windows 仍拒绝）。
 - 不跟踪生命周期/别名/有效性；无运行时空指针/对齐/边界检查（§14.2 契约；`addr_of` 之后的 `read`/`write` 不做检查）。
 - 无 `Drop`/RAII、无引用借用检查、无 `&T`/`&mut T`；`unsafe` 上下文传播进闭包（不是逐闭包的独立检查）。
 - 原子类型/内存序/屏障（`fence`/`compiler_fence`）见 §14.5（ARM64 与 x86-64 Linux 支持，x64 采用 mov+lock/mfence 方案；x86-64 Windows 仍整体拒绝；有符号原子、`AtomicPtr`、`wait`/`wake`、`fetch_min`/`fetch_max`、静态初始化未支持；x86-64 Windows 目标整体拒绝：`x64 backend: atomic types/memory ordering are not supported by the x86_64-windows target yet`）；`no_std` 风格系统钩子（panic handler、全局分配器工厂、`raw_alloc`/`raw_free`）见 §14.7（仅 ARM64；x64 Linux 与 Windows 整体拒绝），它仍是 hosted 运行时上的钩子、不是 freestanding 目标；调用约定与 extern 符号见 §4.9（aarch64-linux 接受 `"C"`/`"aapcs64"`、x86_64-linux 接受 `"C"`/`"sysv"`，均支持 `#[link_name]`；`"win64"` 与跨 ABI 调用明确拒绝）；其余未支持：内联汇编、naked 函数、`no_std` libcore/freestanding 目标、alloc error handler；volatile 只保证访问不被优化掉，不自行提供硬件屏障（需要屏障时配合 `fence`/原子）。
@@ -1407,7 +1419,7 @@ offset_of::<T>("field")     // 结构体 T 的字段 field 的字节偏移；字
 - `repr` 属性只作用于结构体；枚举布局固定为 8 字节堆句柄。
 - LSP hover 支持 `unsafe`/`as`/`mut`、`addr_of`/`addr_of_mut`、`size_of`/`align_of`/`offset_of`、`is_null`/`add`/`sub`/`offset`/`byte_add`/`byte_sub`/`read`/`write`/`read_volatile`/`write_volatile`（`read`/`write` 同时保留 RwLock 方法说明）；格式化器支持 `#[repr(...)]`、`*const`/`*mut`、`*p` 解引用、`as` 转换与 turbofish，且幂等。
 
-### 14.7 `no_std` 风格系统钩子：panic handler、全局分配器与 raw 内存（ARM64）
+### 14.7 `no_std` 风格系统钩子：panic handler、全局分配器与 raw 内存（ARM64 与 x86-64 Linux；x86-64 Windows 拒绝）
 
 本小节是 1.0_PLAN §4.1 "`no_std` 风格 core / 自定义分配器" 的 L0 切片：**在 hosted Linux 运行时之上**提供 panic 接管、全局分配器钩子与 raw 内存内建（"no_std-style hooks"，不是 freestanding 目标；H 仍链接原生运行时、`_start` 与 Linux 系统调用，没有 `no_std` libcore/自定义入口，见"限制"）。仅 ARM64 原生后端实现；x86-64 Linux 与 x86-64 Windows 在生成代码前整体拒绝（见下）。
 
@@ -1512,3 +1524,86 @@ unsafe {
 - 无 `#[alloc_error_handler]`（OOM 统一走 panic）；无 realloc 钩子（运行时组合 alloc+copy+dealloc）；无静态/全局分配器实例（必须提供工厂函数，因为 H 没有静态变量）；无按类型/按线程独立分配器；无对不可达对象调用 `dealloc`（运行时无 GC/无引用计数，bump 语义保留）。
 - 分配器钩子可能并发调用：单线程程序可不加锁，但多线程程序必须自行同步（`Atomic*`/`Mutex`/`raw_alloc` 内存）；`self` 不得被克隆（会分配）；在钩子中调用会分配 H 堆值的内建/方法会递归。
 - 测试覆盖：`tests/run/systems_panic_handler.hydro`（`#[panic_handler]` 接管显式 `panic`，自定义 stdout/退出码 9，stderr 为空证明默认 `panic: ...`+101 被抑制）、`systems_panic_assert.hydro`（`assert` 失败路由到 handler，消息 `assertion failed`，退出码 11）、`systems_panic_oom.hydro`（`#[global_allocator]` 池耗尽 → 运行时 `out of memory` → handler 退出码 17）、`systems_allocator_pool.hydro`（有界计数 bump 池：字符串/数组/闭包/Box/结构体/泛型/Map/线程并发全部走钩子；数组增长触发 `dealloc`；钩子首调打印 stderr 标记）、`systems_raw_alloc.hydro`（`raw_alloc`/`raw_free` 往返、16 字节对齐、零初始化、8 字节/字节视图、`raw_alloc(0/-5)` 返回 null、`raw_free(null)` 空操作）；`tests/compile_fail/panic_handler_*.hydro`（重复、参数类型、返回类型、属性写在结构体上）、`global_allocator_*.hydro`（重复、工厂带参数、返回类型未实现 `Allocator`）、`allocator_*.hydro`（缺少 `dealloc`、`alloc` 返回类型不匹配）、`raw_alloc_outside_unsafe.hydro`；`tests/fmt/messy.*` 覆盖两个属性、`Allocator` impl、工厂与 `raw_alloc`/`raw_free` 的格式化与幂等。
+
+
+---
+
+## 15. 诊断、文档与学习工具（1.5 阶段一）
+
+### 15.1 诊断码与输出格式
+
+- 编译器所有加载/词法/语法/语义/后端错误带**稳定分类码** `H0xxx`（分类映射见 `src/common.cpp::classifyDiagnostic`；完整表与说明见 `docs/DIAGNOSTICS.md`）。
+- 默认为人类可读格式（stderr）：
+
+```text
+path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
+      let x: Int = "hi"
+                   ^
+  = help: types must match exactly; use to_float()/to_int()/str() conversions
+```
+
+- `check` / `build` / `run` / `test` 支持 `--message-format human|json`（默认 `human`）。`json` 模式下每条诊断向 stderr 输出一行 JSON：
+
+```json
+{"severity":"error","code":"H0200","title":"...","message":"type mismatch: expected Int, found String","file":"...","line":2,"column":18,"source":"    let x: Int = \"hi\"","help":"..."}
+```
+
+- 退出码约定不变：编译/加载失败 1；命令行用法错误 2；程序 `panic`/OOM 退出 101（stderr 以 `panic:` 开头）；`test` 失败 1。
+- 运行时 panic 文本不属于编译诊断（不输出 `[Hxxxx]`）；`--message-format=json` 只影响诊断输出格式，不影响 stdout 或退出码。
+- 诊断码按错误类别（而非具体消息文本）稳定：文件/IO `H0001`、CLI `H0002`、语法 `H01xx`、类型/运算/参数/格式 `H02xx`、名字/成员/可变性 `H03xx`、模式/match/for `H04xx`、trait/对象安全/递归类型/泛型 `H05xx`、FFI/属性钩子 `H06xx`、unsafe/裸指针 `H0700`、原子/同步 `H0701`、常量求值 `H0800`、限制 `H0801`、目标不支持 `H0802`、内部/宿主 `H09xx`。
+- 后端拒绝消息（`x64 backend: ...` / `native backend: ...`）归类为 `H0802`（当前目标不支持）。
+- `tests/tools_cli/run_tooling_tests.py` 对 `tests/compile_fail/` 全部夹具校验：均可解析为 JSON 且归类到已文档化、非 `H0900` 的诊断码，`docs/DIAGNOSTICS.md` 必须包含该码。
+
+### 15.2 `hydrogen explain`
+
+- `hydrogen explain <code>`：按码输出中文解释（原因、常见触发、修复建议、示例），如 `hydrogen explain H0200`、`hydrogen explain H0303`；`--json` 输出 `{"code","title","text"}`。
+- `hydrogen explain <topic>`：概念主题（`mutability`、`value-semantics`、`strings`、`memory`、`closures`、`match`、`option-result`、`testing`、`modules`、`ffi`、`gui`、`agent`）。
+- `hydrogen explain --list`（可加 `--json`）列出全部诊断码与主题；内容内嵌在编译器二进制中，离线可用。未知代码/主题退出码 1；未知选项退出码 2。
+
+### 15.3 `///` 文档注释与 `hydrogen doc`
+
+- `///` 行注释（连续行合并、空行分段）写在声明前即为其文档；文件顶部 `//!` 行为模块文档。文档注释不改变编译语义。
+- 扫描的声明：`fn`、方法（`impl` 内，命名为 `Type::method`）、`struct`、`enum`、`trait`、`const`、`type`、`test`、`impl`、`extern fn`；属性和 `#[...]` 行不打断文档关联；跨行声明头会被合并为规范化签名。
+- `hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]`：
+  - Markdown：按文件分节，列出每个符号的标题、`hydro` 签名代码块、文档正文与位置；
+  - JSON：单行 `{"symbols":[{"name","kind","signature","doc","file","line","documented"}]}`；
+  - 无路径参数时扫描当前项目根（若找到 `hydrogen.toml`）或当前目录，跳过 `.hydrogen`、`target`、`.git`、`node_modules`。
+- 标准库关键公开 API 已添加 `///` 文档（`stdlib/gfx/canvas.hydro`、`backend.hydro`、`headless.hydro` 与 `stdlib/{regex,datetime,log,httpc}.hydro` 入口符号）；其余符号仍会以签名+`documented:false` 列出。
+
+### 15.4 `hydrogen tour`、`hydrogen doctor` 与项目模板
+
+- `hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]`：
+  - 默认在 `./hydrogen-tour/` 生成 10 节课程的起始文件（已存在不覆盖），逐节编辑后按回车检查（`s` 跳过、`q` 退出）；
+  - `--list` 列出课程；`--self-test` 用内置参考解逐节编译/运行并校验期望输出；
+  - 覆盖：println、let/var 与算术、函数返回值、if/else、while 与数组、字符串方法、struct+impl、enum+match、Option+`?`、`test` 块。
+- `hydrogen doctor`：打印版本、宿主平台、默认目标、支持目标列表、项目识别（`hydrogen.toml`）、编译器路径与是否在 `PATH` 中、gcc/git 可用性、`HYDROGEN_QEMU`，并给出下一步命令建议；仅做检查，不修改环境。
+- `hydrogen new <name> [--template basic|cli|lib]`：
+  - `basic`（默认）：与 `hydrogen init` 相同的最小骨架（`hydrogen.toml`、`src/main.hydro`、`tests/test_blocks/basic.hydro`）；
+  - `cli`：带参数解析（`--name`、`--help`、位置参数）与测试的 CLI 模板；
+  - `lib`：`src/lib.hydro`（struct/impl/函数/Option 返回）+ `src/main.hydro` 导入示例 + 3 个测试块；
+  - 当前未提供独立 `gui` 项目模板（单二进制分发不含 stdlib/gfx；GUI 示例见 `examples/gui_demo.hydro` 与 `docs/learn/06-gui-and-games.md`）。
+
+### 15.5 学习资料与 Agent 工具链
+
+- 教程：`docs/learn/README.md` 与 6 章分级教程；可运行示例 `examples/learn/*.hydro` + `.out`，校验脚本 `tests/learn/check_learn_examples.py`（支持 `HYDROGEN_BIN`、`.flags`、`--skip-ffi`）。
+- 错误对照：`docs/DIAGNOSTICS.md`（诊断码表/JSON/explain/doc）；`docs/llm/errors.md`（常见错误与修法）；`docs/llm/cheatsheet.md`（速查表）。
+- Agent 指南：仓库根 `AGENTS.md`、`llms.txt`、`docs/llm/README.md`；评测任务集 `tests/agent_eval/`（25 题，含 `task.md`/`task.json`/`expected.out`/`solution/`）与运行器 `tests/agent_eval/run_agent_eval.py`（`--reference`、`--solution-dir`、`--json`）；说明见 `docs/AGENT_EVAL.md`。
+### 15.6 `hydrogen mcp`（stdio MCP 服务器）
+
+- 传输：stdin/stdout 上每行一个 JSON-RPC 2.0 消息（MCP stdio 约定；stdout 只输出协议消息，日志走 stderr）。
+- 支持方法：`initialize`（回显 `protocolVersion`，声明 `capabilities.tools`/`resources`，`serverInfo.name="hydrogen"`）、`notifications/initialized`、`ping`、`tools/list`、`tools/call`、`resources/list`、`resources/templates/list`（空）、`resources/read`、`prompts/list`（空）；未知方法返回 `-32601`，非法 JSON 返回 `-32700`（id=null），未知工具 `-32602`，资源不存在 `-32002`。
+- 工具（输入 JSON Schema `type:"object"`，结果 `{"content":[{"type":"text","text":...}],"isError":bool}`，文本含 `exit_code:` 与 stdout/stderr）：
+  - `hydrogen_check {path, target?}` → `check <path> [--target] --message-format=json`；
+  - `hydrogen_build {path, output?, target?}` → `build <path> [-o output] [--target] --message-format=json`；
+  - `hydrogen_run {path, args?: string[], target?}` → `run <path> [--target] --message-format=json -- <args...>`（30s 超时，超时 kill 子进程并返回 124）；
+  - `hydrogen_test {path?, target?}` → `test [path] [--target] --message-format=json`（120s 超时）；
+  - `hydrogen_fmt {path, check?}` → `fmt [--check] <path>`；
+  - `hydrogen_explain {query}` → 直接用内置表返回解释（不启动子进程）；
+  - `hydrogen_doc {path?, format?}` → `doc --format=<markdown|json> [path]`；
+  - `hydrogen_doctor {}` → `doctor`。
+- 资源：从编译器可执行文件路径向上查找包含 `docs/SPEC.md` 与 `src/main.cpp` 的仓库根（或环境变量 `HYDROGEN_HOME`），列出并读取存在的文档：`hydrogen://AGENTS.md`、`hydrogen://docs/llm/cheatsheet.md`、`hydrogen://docs/llm/errors.md`、`hydrogen://docs/learn/README.md`、`hydrogen://docs/DIAGNOSTICS.md`、`hydrogen://docs/AGENT_EVAL.md`、`hydrogen://docs/SPEC.md`、`hydrogen://docs/STDLIB.md`、`hydrogen://README.md`。
+- 测试：`tests/tools_cli/run_tooling_tests.py` 的 `mcp/*` 用例（握手、工具列表、explain/check/run 调用、未知工具、资源读取、非法 JSON）。
+
+### 15.7 发布门禁
+
+- 发布门禁新增步骤（`tests/release_check.py`）：`tooling-cli`、`learn-examples`、`agent-eval-reference`、`runtime-safety`、`gc-arm64`、`gc-x64`。

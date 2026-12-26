@@ -1,0 +1,39 @@
+// GC stress over String, Map, Set and Json values. Each of the 20000 rounds
+// builds a Map<Int, String>, a Set<Int>, concatenated strings and a parsed
+// Json document, then drops them all. The collector must reclaim those graph
+// shapes (internal hash arrays, key/value arrays, Json nodes, strings) while
+// the running totals stay exact.
+fn main() {
+    var total = 0
+    var i = 0
+    while i < 20000 {
+        var m: Map<Int, String> = Map {}
+        var j = 0
+        while j < 8 {
+            m.insert(j, "v" + str(i) + ":" + str(j))
+            j += 1
+        }
+        total += m.len()
+        total += len(m[3])
+        total += len(m[7])
+
+        var st: Set<Int> = Set {}
+        st.insert(i)
+        st.insert(i + 1)
+        st.insert(i)
+        total += st.len()
+
+        let text = "{\"a\":" + str(i) + ",\"b\":[1,2,3],\"c\":\"str\"}"
+        match json_parse(text) {
+            Result::Ok(doc) => {
+                total += doc.get("a").unwrap().as_int().unwrap()
+                total += doc.get("b").unwrap().len()
+                total += len(doc.get("c").unwrap().as_string().unwrap())
+            }
+            Result::Err(_) => { total += 1000000000 }
+        }
+        i += 1
+    }
+    let kept = Map { "k": "hello" + "world", "n": str(42) }
+    println("{} {} {} {}", total, kept["k"], kept["n"], kept.len())
+}

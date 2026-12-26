@@ -1,0 +1,11 @@
+[int:5]
+[int:5][int:5]
+item:pen@120
+5
+total=10 45
+strings=6
+[Box(int:7)]
+[Box(int:5)];[Box(int:7)];
+[Box(int:1+int:2)]
+pair_score=10
+[int:1+str:two];[int:3+str:four];

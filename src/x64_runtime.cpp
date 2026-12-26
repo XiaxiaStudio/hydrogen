@@ -2166,96 +2166,6 @@ void emitX64WinExit(Asm& a) {
     a.ud2();  // ExitProcess does not return
 }
 
-// h_rt_alloc(size=RDI) -> RAX: 16-byte aligned bump allocator backed by
-// VirtualAlloc.  Same block layout and OOM semantics as the Linux version:
-// 16-byte header with the total size at [ret-8], size limit and overflow
-// checks, OOM (including a failed VirtualAlloc) panics with "out of memory".
-// Thread-safe (W2): the bump/region-expansion sequence is protected by the
-// global SRW lock h_rt__alloc_lock (zero-initialized = SRWLOCK_INIT), so
-// concurrent allocations from several workers never hand out the same block.
-// The OOM paths release the lock before panicking.
-void emitX64WinAlloc(Asm& a, X64RuntimeData& data) {
-    a.bind("h_rt_alloc");
-    std::string have = a.newLabel("alloc_have");
-    std::string lenOk = a.newLabel("alloc_lenok");
-    std::string lenOk2 = a.newLabel("alloc_lenok2");
-    std::string oom = a.newLabel("alloc_oom");
-    std::string oomLocked = a.newLabel("alloc_oomlocked");
-    a.movImm(RAX, kAllocSizeLimit);
-    a.cmp(RDI, RAX);
-    a.jcc(A, oom);  // unsigned: negative or huge size (no lock held yet)
-    // total = (size + 16-byte header + 15) & ~15; always >= 16
-    a.addImm(RDI, 31);
-    a.andImm(RDI, -16);
-    // Frame: entry RSP%16==8; push rbp -> 0; push rbx -> 8; push r12 -> 0;
-    // sub 0x20 -> 0 (32B shadow space for the API calls; 0x20 is a multiple
-    // of 16 so the alignment is preserved).
-    a.push(RBP);
-    a.mov(RBP, RSP);
-    a.push(RBX);
-    a.push(R12);
-    a.subImm(RSP, 0x20);
-    a.mov(RBX, RDI);  // total
-    a.leaSymbol(RDI, "h_rt__alloc_lock");
-    a.call("h_rt_thread__lock");
-    a.movSymbol(R9, "h_heap_ptr");
-    a.movSymbol(R10, "h_heap_end");
-    a.mov(RAX, R9);
-    a.add(RAX, RBX);
-    a.cmp(RAX, R9);
-    a.jcc(B, oomLocked);  // wrapped
-    a.cmp(RAX, R10);
-    a.jcc(BE, have);
-    // Expand: VirtualAlloc(NULL, max(total, 16 MiB),
-    //                      MEM_COMMIT|MEM_RESERVE (0x3000), PAGE_READWRITE (4)).
-    a.mov(RDX, RBX);
-    a.movImm(RAX, kMmapThreshold);
-    a.cmp(RDX, RAX);
-    a.jcc(AE, lenOk);
-    a.mov(RDX, RAX);
-    a.bind(lenOk);
-    a.movImm(RCX, 0);      // lpAddress = NULL
-    a.movImm(R8, 0x3000);  // MEM_COMMIT | MEM_RESERVE
-    a.movImm(R9, 4);       // PAGE_READWRITE
-    a.call("__imp_VirtualAlloc");
-    a.test(RAX, RAX);
-    a.jcc(E, oomLocked);
-    a.mov(R9, RAX);  // chunk base
-    // region length = max(total, 16 MiB), recomputed now that RAX holds base
-    a.mov(RDX, RBX);
-    a.movImm(RCX, kMmapThreshold);
-    a.cmp(RDX, RCX);
-    a.jcc(AE, lenOk2);
-    a.mov(RDX, RCX);
-    a.bind(lenOk2);
-    a.mov(R10, R9);
-    a.add(R10, RDX);  // end = base + region length
-    a.movSymbolStore("h_heap_end", R10);
-    a.mov(R8, RBX);  // total
-    a.add(RAX, R8);  // new = base + total
-    a.bind(have);
-    a.movSymbolStore("h_heap_ptr", RAX);  // bump top
-    a.mov(Mem::at(R9, 8), RBX);           // chunk header: total at [chunk+8]
-    a.lea(R12, Mem::at(R9, 16));          // return chunk+16 (16-byte aligned)
-    a.leaSymbol(RDI, "h_rt__alloc_lock");
-    a.call("h_rt_thread__unlock");
-    a.mov(RAX, R12);
-    a.lea(RSP, Mem::at(RBP, -16));
-    a.pop(R12);
-    a.pop(RBX);
-    a.pop(RBP);
-    a.ret();
-    a.bind(oomLocked);
-    a.leaSymbol(RDI, "h_rt__alloc_lock");
-    a.call("h_rt_thread__unlock");
-    a.lea(RSP, Mem::at(RBP, -16));
-    a.pop(R12);
-    a.pop(RBX);
-    a.pop(RBP);
-    a.bind(oom);
-    loadStrChars(a, RDI, data.msgOom);
-    a.jmp("h_rt_panic");
-}
 
 // ---------------------------------------------------------------------------
 // Windows W1 runtime: process arguments, environment, stdin, files, clocks
@@ -8983,6 +8893,11 @@ void emitX64ThreadRuntime(Asm& a, X64RuntimeData& data) {
         a.mov(R14, R13);
         a.add(R14, RCX);  // stack top (page aligned => 16-byte aligned)
 
+        // Count the new worker before clone so the child inherits an
+        // incremented count; a failed clone decrements it below.  GC only
+        // runs when this count is 0 (see src/x64_gc.hpp).
+        a.movImm(RAX, 1);
+        a.xadd64(Mem::ripSym("h_gc_threads"), RAX);
         // clone(flags, stack_top, &state->tid, &state->tid, state).
         // The child resumes after the syscall with RAX==0 and RSP==stack_top;
         // CLONE_SETTLS installs state into the child's FS base.
@@ -9038,6 +8953,9 @@ void emitX64ThreadRuntime(Asm& a, X64RuntimeData& data) {
         a.mov(Mem::at(R12, X64_TS_DONE), RAX);
         a.lea(RDI, Mem::at(R12, X64_TS_DONE));
         a.call("h_rt_thread__wake");
+        // Worker done: drop the live-worker count before exiting.
+        a.movImm(RAX, -1);
+        a.xadd64(Mem::ripSym("h_gc_threads"), RAX);
         a.movImm(RDI, 0);
         a.movImm(RAX, X64_SYS_EXIT);
         a.syscall();
@@ -9046,6 +8964,8 @@ void emitX64ThreadRuntime(Asm& a, X64RuntimeData& data) {
 
         // ---- failure paths (no lock held) ------------------------------
         a.bind(cloneFail);
+        a.movImm(RAX, -1);
+        a.xadd64(Mem::ripSym("h_gc_threads"), RAX);
         a.pop(R14);
         a.pop(R13);
         a.pop(R12);
@@ -10264,6 +10184,10 @@ void emitX64WinThreadRuntime(Asm& a) {
         a.bind(tlsHave);
         a.leaSymbol(RDI, "h_win_tls_lock");
         a.call("h_rt_thread__unlock");
+        // Count the new worker before CreateThread so h_gc_threads is
+        // non-zero as soon as the thread can run; failure paths decrement.
+        a.movImm(RAX, 1);
+        a.xadd64(Mem::ripSym("h_gc_threads"), RAX);
         // CreateThread(NULL, 1 MiB reserved, h_win_thread_entry, state,
         //              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL)
         a.movImm(RCX, 0);
@@ -10281,6 +10205,8 @@ void emitX64WinThreadRuntime(Asm& a) {
         a.mov(RAX, R12);
         epilogue();
         a.bind(createFail);
+        a.movImm(RAX, -1);
+        a.xadd64(Mem::ripSym("h_gc_threads"), RAX);
         panicEpilogue();
         loadStrChars(a, RDI, msgCloneFail);
         a.jmp("h_rt_panic");
@@ -10326,6 +10252,8 @@ void emitX64WinThreadRuntime(Asm& a) {
         // (exit code 0, matching the Linux worker's exit(60) code 0).
         a.movImm(RAX, 1);
         a.mov(Mem::at(RBX, X64_TS_DONE), RAX);
+        a.movImm(RAX, -1);
+        a.xadd64(Mem::ripSym("h_gc_threads"), RAX);
         a.movImm(RCX, 0);
         a.call("__imp_ExitThread");
         a.ud2();
@@ -15453,6 +15381,10 @@ static void emitX64WinNetRuntime(Asm& a) {
     }
 }
 
+// Conservative GC + size-class allocator emitters (included at the end of the
+// anonymous namespace so they can use loadStrChars and the x64 constants).
+#include "x64_gc.hpp"
+
 }  // namespace
 
 void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
@@ -15491,24 +15423,56 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
     data.msgRemoveOob = a.addString("remove index out of bounds");
     data.msgRepeat = a.addString("repeat count must be non-negative");
     data.msgKeyNotFound = a.addString("key not found");
+    // ------------------------------------------------------------------
+    // GC allocator metadata.  Everything between h_gc_meta_lo and
+    // h_gc_meta_hi is bookkeeping for the conservative collector (region
+    // table, free-list heads, counter/lock/work-stack globals) and is
+    // EXCLUDED from the conservative data-segment root scan: free-list heads
+    // and region base/top pointers point into the heap and must not be
+    // mistaken for roots.  The range is contiguous in .data.
+    // ------------------------------------------------------------------
+    a.dataBind("h_gc_meta_lo");
     a.addGlobal("h_heap_ptr", 0);
     a.addGlobal("h_heap_end", 0);
+    a.addGlobal("h_stack_top", 0);  // main-thread initial RSP, set by _start/h_entry
+    // Global lock guarding the allocator (concurrent allocations from several
+    // threads must never hand out the same block).  Linux uses it as a
+    // spinlock (xchg acquire / TSO release store); Windows (W2) uses the same
+    // word as a zero-initialized SRWLOCK (SRWLOCK_INIT).
+    a.addGlobal("h_rt__alloc_lock", 0);
+    a.addGlobal("h_gc_region_count", 0);
+    a.addGlobal("h_gc_cur", 0);          // current region entry pointer
+    a.addGlobal("h_gc_alloc_bytes", 0);  // totals allocated since the last GC
+    a.addGlobal("h_gc_threshold", kGcThresholdInit);
+    a.addGlobal("h_gc_live_bytes", 0);
+    // GC is permanently off for programs with a #[global_allocator] (their
+    // blocks carry tag 1 and live outside the region table) and becomes
+    // sticky-off after raw_alloc or an internal GC failure.
+    a.addGlobal("h_gc_disabled", hooks.customAllocator ? 1 : 0);
+    a.addGlobal("h_gc_running", 0);
+    a.addGlobal("h_gc_abort", 0);
+    a.addGlobal("h_gc_threads", 0);  // live worker count (0 => GC allowed)
+    a.addGlobal("h_gc_work_base", 0);
+    a.addGlobal("h_gc_work_top", 0);
+    a.addGlobal("h_gc_work_end", 0);
+    a.addGlobal("h_gc_free_large", 0);  // > 16 MiB first-fit free-list head
+    a.dataBind("h_gc_regions");
+    a.addBytes(std::string(static_cast<size_t>(kGcRegionMax * kGcRegionEntrySize), '\0'));
+    a.dataBind("h_gc_free_lists");
+    a.addBytes(std::string(static_cast<size_t>(kGcFreeListSlots * 8), '\0'));
+    a.dataBind("h_gc_meta_hi");
     // Process arguments captured from the initial stack pointer in _start.
     a.addGlobal("h_argc", 0);
     a.addGlobal("h_argv", 0);
-    // Global lock guarding the bump allocator (concurrent allocations from
-    // several threads must never hand out the same block).  Linux uses it as
-    // a spinlock (xchg acquire / TSO release store); Windows (W2) uses the
-    // same word as a zero-initialized SRWLOCK (SRWLOCK_INIT).
-    a.addGlobal("h_rt__alloc_lock", 0);
+    // Global allocator hooks (SPEC §14.7).  h_alloc_self holds the allocator
+    // value returned by the #[global_allocator] factory (passed as `self` to
+    // alloc/dealloc); h_alloc_ready is set to 1 right after the factory
+    // returns.  These are ordinary roots (not GC metadata): h_alloc_self can
+    // reference heap blocks.  h_alloc_ready is always emitted (the GC entry
+    // check reads it; it stays 0 without a custom allocator).
+    a.addGlobal("h_alloc_ready", 0);
     if (hooks.customAllocator) {
-        // Global allocator hooks (SPEC §14.7): h_alloc_self holds the
-        // allocator value returned by the #[global_allocator] factory (passed
-        // as `self` to alloc/dealloc); h_alloc_ready is set to 1 right after
-        // the factory returns. Before that, h_rt_alloc/h_rt_realloc use the
-        // bootstrap bump allocator so the factory itself can allocate.
         a.addGlobal("h_alloc_self", 0);
-        a.addGlobal("h_alloc_ready", 0);
     }
 
     // The Windows target swaps only the OS boundary of write/exit/alloc for
@@ -15636,6 +15600,8 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
         a.mov(Mem::at(RAX, X64_TS_ERROR), RCX);  // error = H string data ptr
         a.movImm(RCX, 1);
         a.mov(Mem::at(RAX, X64_TS_DONE), RCX);   // done = 1 (x86 TSO release)
+        a.movImm(RAX, -1);
+        a.xadd64(Mem::ripSym("h_gc_threads"), RAX);
         a.subImm(RSP, 0x20);
         a.movImm(RCX, 0);
         a.call("__imp_ExitThread");
@@ -15695,6 +15661,9 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
         a.movImm(R9, 0);
         a.movImm(RAX, X64_SYS_FUTEX);
         a.syscall();
+        // Worker panic path: drop the live-worker count before exiting.
+        a.movImm(RAX, -1);
+        a.xadd64(Mem::ripSym("h_gc_threads"), RAX);
         a.movImm(RDI, 0);
         a.movImm(RAX, X64_SYS_EXIT);
         a.syscall();
@@ -15723,194 +15692,11 @@ void emitX64Runtime(Asm& a, X64RuntimeData& data, X64Target target,
         a.jmp("h_rt_panic");
     }
 
-    if (target == X64Target::Windows) {
-        emitX64WinAlloc(a, data);
-    } else {
-    // ------------------------------------------------------------------
-    // h_rt_alloc(size=RDI) -> RAX: 16-byte aligned bump allocator backed by
-    // anonymous mmap. 16-byte block header; total size at [ret-8]; OOM (or a
-    // negative / huge / overflowing size) panics with "out of memory".
-    // With a custom global allocator (SPEC §14.7), h_rt_alloc instead calls
-    // the user `Allocator::alloc(self, total)` hook with the 16-byte-rounded
-    // total (size + 16-byte header), zeroes the returned block so existing
-    // callers keep the bump allocator's zeroed-memory invariant, writes the
-    // header (tag = 1 custom, total) and returns chunk+16. A null return from
-    // the hook panics "out of memory". Before the #[global_allocator] factory
-    // returns (h_alloc_ready == 0), the bootstrap bump path below is used.
-    // Thread-safe: the whole bump/region-expansion sequence is protected by
-    // the global spinlock h_rt__alloc_lock (atomic xchg acquire, TSO release
-    // store) so concurrent allocations from several threads never hand out
-    // the same block.  The OOM path releases the lock before panicking so a
-    // worker-thread panic cannot leave the allocator locked forever.
-    // ------------------------------------------------------------------
-    {
-        a.bind("h_rt_alloc");
-        std::string have = a.newLabel("alloc_have");
-        std::string lenOk = a.newLabel("alloc_lenok");
-        std::string oom = a.newLabel("alloc_oom");
-        std::string oomLocked = a.newLabel("alloc_oomlocked");
-        a.movImm(RAX, kAllocSizeLimit);
-        a.cmp(RDI, RAX);
-        a.jcc(A, oom);  // unsigned: negative or huge size (no lock held yet)
-        // total = (size + 16-byte header + 15) & ~15; always >= 16
-        a.addImm(RDI, 31);
-        a.andImm(RDI, -16);
-        a.push(RBX);      // entry RSP%16==8 -> 0 (aligned for calls)
-        a.mov(RBX, RDI);  // total
-        if (hooks.customAllocator) {
-            std::string bootstrap = a.newLabel("alloc_bootstrap");
-            std::string customOom = a.newLabel("alloc_custom_oom");
-            std::string zeroLoop = a.newLabel("alloc_custom_zero");
-            std::string zeroDone = a.newLabel("alloc_custom_zerodone");
-            a.movSymbol(R9, "h_alloc_ready");
-            a.test(R9, R9);
-            a.jcc(E, bootstrap);
-            // ---- custom allocator path -----------------------------------
-            a.movSymbol(RDI, "h_alloc_self");  // self
-            a.mov(RSI, RBX);                   // size = rounded total
-            a.call(hooks.allocatorAlloc);
-            a.test(RAX, RAX);
-            a.jcc(E, customOom);
-            a.mov(R8, RAX);  // chunk
-            // Zero the whole block (total is a multiple of 16, so the qword
-            // loop covers every byte): the runtime's pre-existing call sites
-            // rely on bump allocations being zero-initialized.
-            a.movImm(R10, 0);
-            a.mov(R11, RBX);
-            a.shrImm(R11, 3);
-            a.bind(zeroLoop);
-            a.cmp(R10, R11);
-            a.jcc(AE, zeroDone);
-            a.movImm(RAX, 0);
-            a.mov(Mem::indexed(R8, R10, 8, 0), RAX);
-            a.inc(R10);
-            a.jmp(zeroLoop);
-            a.bind(zeroDone);
-            a.movImm(RAX, 1);
-            a.mov(Mem::at(R8, 0), RAX);   // tag = 1 (custom-allocated block)
-            a.mov(Mem::at(R8, 8), RBX);   // total
-            a.lea(RAX, Mem::at(R8, 16));
-            a.pop(RBX);
-            a.ret();
-            a.bind(customOom);
-            a.pop(RBX);
-            loadStrChars(a, RDI, data.msgOom);
-            a.jmp("h_rt_panic");
-            a.bind(bootstrap);
-        }
-        a.leaSymbol(RDI, "h_rt__alloc_lock");
-        a.call("h_rt_thread__lock");
-        a.movSymbol(R9, "h_heap_ptr");
-        a.movSymbol(R10, "h_heap_end");
-        a.mov(RAX, R9);
-        a.add(RAX, RBX);
-        a.cmp(RAX, R9);
-        a.jcc(B, oomLocked);  // wrapped
-        a.cmp(RAX, R10);
-        a.jcc(BE, have);
-        a.movImm(RSI, kMmapThreshold);
-        a.cmp(RBX, RSI);
-        a.jcc(BE, lenOk);
-        a.mov(RSI, RBX);  // region length = max(total, 16 MiB)
-        a.bind(lenOk);
-        a.movImm(RDI, 0);
-        a.movImm(RDX, 3);  // PROT_READ | PROT_WRITE
-        a.movImm(R10, 0x22);  // MAP_PRIVATE | MAP_ANONYMOUS
-        a.movImm(R8, 0xFFFFFFFFFFFFFFFFULL);  // fd = -1
-        a.movImm(R9, 0);  // offset = 0
-        a.movImm(RAX, X64_SYS_MMAP);
-        a.syscall();
-        a.movImm(RCX, kMmapErrorLimit);
-        a.cmp(RAX, RCX);
-        a.jcc(AE, oomLocked);  // kernel error (-errno)
-        a.mov(R9, RAX);  // base
-        a.mov(R10, RAX);
-        a.add(R10, RSI);  // end = base + region length (RSI preserved by syscall)
-        a.movSymbolStore("h_heap_end", R10);
-        a.add(RAX, RBX);  // new = base + total
-        a.bind(have);
-        a.movSymbolStore("h_heap_ptr", RAX);  // bump top
-        a.mov(Mem::at(R9, 8), RBX);           // chunk header: total at [chunk+8]
-        a.lea(RAX, Mem::at(R9, 16));          // return chunk+16 (16-byte aligned)
-        a.mov(R8, RAX);                       // save across unlock (clobbers RAX)
-        a.leaSymbol(RDI, "h_rt__alloc_lock");
-        a.call("h_rt_thread__unlock");
-        a.mov(RAX, R8);
-        a.pop(RBX);
-        a.ret();
-        a.bind(oomLocked);
-        a.leaSymbol(RDI, "h_rt__alloc_lock");
-        a.call("h_rt_thread__unlock");
-        a.pop(RBX);
-        a.bind(oom);
-        loadStrChars(a, RDI, data.msgOom);
-        a.jmp("h_rt_panic");
-    }
-
-    // ------------------------------------------------------------------
-    // h_rt_raw_alloc(size=RDI) -> RAX = 16-byte-aligned, zero-initialized
-    // block or 0 on failure. Direct mmap (page-rounded, 16-byte hidden header
-    // like h_rt_alloc) that never touches the H heap or the global allocator,
-    // so allocator hooks can call it without recursing. size <= 0 or
-    // size > 1 TiB returns null instead of panicking. Layout: [chunk+8] =
-    // total mmap length; returned pointer = chunk + 16.
-    // ------------------------------------------------------------------
-    {
-        a.bind("h_rt_raw_alloc");
-        std::string fail = a.newLabel("raw_alloc_fail");
-        std::string failPushed = a.newLabel("raw_alloc_failpushed");
-        a.test(RDI, RDI);
-        a.jcc(LE, fail);
-        a.movImm(RAX, 1ULL << 40);
-        a.cmp(RDI, RAX);
-        a.jcc(A, fail);
-        // total = (size + 16 + 4095) & ~4095
-        a.addImm(RDI, 16 + 4095);
-        a.andImm(RDI, -4096);
-        a.push(RBX);
-        a.mov(RBX, RDI);  // total (RBX survives the syscall)
-        a.movImm(RDI, 0);
-        a.mov(RSI, RBX);
-        a.movImm(RDX, 3);      // PROT_READ | PROT_WRITE
-        a.movImm(R10, 0x22);   // MAP_PRIVATE | MAP_ANONYMOUS
-        a.movImm(R8, 0xFFFFFFFFFFFFFFFFULL);  // fd = -1
-        a.movImm(R9, 0);       // offset = 0
-        a.movImm(RAX, X64_SYS_MMAP);
-        a.syscall();
-        a.movImm(RCX, kMmapErrorLimit);
-        a.cmp(RAX, RCX);
-        a.jcc(AE, failPushed);
-        a.mov(Mem::at(RAX, 8), RBX);  // total mmap length at [chunk+8]
-        a.addImm(RAX, 16);
-        a.pop(RBX);
-        a.ret();
-        a.bind(failPushed);
-        a.pop(RBX);
-        a.bind(fail);
-        a.movImm(RAX, 0);
-        a.ret();
-    }
-
-    // ------------------------------------------------------------------
-    // h_rt_raw_free(ptr=RDI, size=RSI): release a block from h_rt_raw_alloc.
-    // Null is a no-op. The size argument must match the one passed to
-    // raw_alloc; the runtime reads the hidden header for the mapping length
-    // (munmap needs the exact length), so a mismatched size is not fatal.
-    // ------------------------------------------------------------------
-    {
-        a.bind("h_rt_raw_free");
-        std::string done = a.newLabel("raw_free_done");
-        a.test(RDI, RDI);
-        a.jcc(E, done);
-        a.mov(R8, Mem::at(RDI, -8));
-        a.subImm(RDI, 16);
-        a.mov(RSI, R8);
-        a.movImm(RAX, 11);  // munmap
-        a.syscall();
-        a.bind(done);
-        a.ret();
-    }
-    }
+    // GC runtime + unified allocator (both targets; Linux also emits
+    // h_rt_raw_alloc / h_rt_raw_free).  See src/x64_gc.hpp and
+    // docs/GC_DESIGN_X64.md.
+    emitX64GcRuntime(a, target);
+    emitX64AllocRuntime(a, data, target, hooks);
 
     // ------------------------------------------------------------------
     // h_rt_i64_to_str(RDI=Int) -> RAX = new decimal String (handles
@@ -21161,6 +20947,9 @@ void emitX64Start(Asm& a, X64Target target, const X64RuntimeHooks& hooks) {
         // receives h_main's Int result as the process exit code.
         a.bind("h_entry");
         a.andImm(RSP, -16);
+        // GC root bound: everything from any later RSP up to here is the main
+        // thread stack that a collection conservatively scans.
+        a.movSymbolStore("h_stack_top", RSP);
         a.call("h_main");
         a.subImm(RSP, 0x20);
         a.mov32(RCX, RAX);
@@ -21177,6 +20966,9 @@ void emitX64Start(Asm& a, X64Target target, const X64RuntimeHooks& hooks) {
     a.movSymbolStore("h_argc", R8);
     a.movSymbolStore("h_argv", R9);
     a.andImm(RSP, -16);
+    // GC root bound: [RSP, h_stack_top) is the main thread stack scanned by
+    // every collection; capture it before any call frame is pushed.
+    a.movSymbolStore("h_stack_top", RSP);
     // Clear the FS base: h_rt_panic reads it (arch_prctl ARCH_GET_FS) to
     // distinguish the main thread (FS base 0) from spawned workers, whose
     // clone(CLONE_SETTLS) installs their ThreadState* as the FS base.

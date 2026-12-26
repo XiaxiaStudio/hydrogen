@@ -1,0 +1,47 @@
+// GC with worker threads: the collector is disabled while any worker is alive
+// (h_thread_count != 0). Workers allocate heavily, the main thread allocates
+// concurrently, then joins; after all workers exit the count returns to zero
+// and the main thread's later churn must collect again. Outputs are exact.
+fn churn(n: Int) -> Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        let g = [i, i + 1, i + 2, i + 3]
+        acc += g[1]
+        i += 1
+    }
+    acc
+}
+
+fn worker_work(n: Int) -> Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        let a = [i, i + 2, i + 4]
+        let s = "w" + str(i)
+        acc += a[1] + len(s)
+        i += 1
+    }
+    acc
+}
+
+fn main() {
+    var results = 0
+    var round = 0
+    while round < 4 {
+        let ch: Channel<Int> = channel()
+        let h = spawn(|| {
+                let v = worker_work(150000)
+                ch.send(v)
+            })
+        // Main allocates while the worker is alive: no collection may run.
+        let m = churn(120000)
+        let w = ch.recv()
+        h.join()
+        // All workers have exited; next allocation may collect.
+        let after = churn(250000)
+        results += w + m + after
+        round += 1
+    }
+    println("results={}", results)
+}

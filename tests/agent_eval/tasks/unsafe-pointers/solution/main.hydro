@@ -1,0 +1,44 @@
+unsafe fn swap(a: *mut Int, b: *mut Int) {
+    let t = *a
+    *a = *b
+    *b = t
+}
+
+unsafe fn fill(p: *mut Int, n: Int, value: Int) {
+    var i = 0
+    while i < n {
+        *(p.byte_add(i * 8)) = value + i
+        i += 1
+    }
+}
+
+fn main() -> Int {
+    var x = 10
+    var y = 20
+    unsafe {
+        let px: *mut Int = addr_of_mut(x)
+        let py: *mut Int = addr_of_mut(y)
+        println("init={} {}", *px, *py)
+        *px = 42
+        println("write={}", x)
+        swap(px, py)
+        println("swap={} {}", x, y)
+        let q: *const Int = addr_of(x)
+        println("read={} same={} null={}", *q, q == px, q.is_null())
+        let as_int = px as Int
+        let round = as_int as *mut Int
+        println("roundtrip={} {}", round == px, *round)
+        let block = raw_alloc(64)
+        let bp: *mut Int = block as *mut Int
+        println("alloc={} aligned={}",!block.is_null(), (block as Int) % 16 == 0)
+        println("zero={} {}", *bp, *(bp.byte_add(56)))
+        fill(bp, 8, 100)
+        println("filled={} {} {}", *bp, *(bp.byte_add(3 * 8)), *(bp.byte_add(7 * 8)))
+        let bytes: *mut Bool = block as *mut Bool
+        println("byte0={} byte1={}", (*bytes).to_int(), (*bytes.byte_add(1)).to_int())
+        raw_free(block, 64)
+        let z = raw_alloc(0)
+        println("empty_null={}", z.is_null())
+    }
+    0
+}

@@ -161,6 +161,13 @@ Asm::Pe64Image Asm::buildPe64(const std::string& entryLabel,
     if (!data.empty()) {
         dataId = builder.addSection(".data", pe64::kDataCharacteristics, data);
     }
+    // Conservative GC data-segment bounds: bind h_data_lo/h_data_hi to the
+    // .data section if the runtime did not already do so.  The GC root
+    // scanner scans [h_data_lo, h_data_hi) inside the PE image's .data.
+    if (dataLabels.find("h_data_lo") == dataLabels.end()) {
+        dataLabels["h_data_lo"] = 0;
+        dataLabels["h_data_hi"] = static_cast<int64_t>(data.size());
+    }
     for (const pe64::ImportLibrary& lib : imports) {
         builder.addImports(lib.dll, lib.functions);
     }

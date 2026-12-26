@@ -1,0 +1,11 @@
+// 文档示例模块：被 docs/learn/05-systems-unsafe-ffi.md 的 import 例子引用。
+// 导入后，顶层声明进入当前程序的扁平命名空间，直接按名字调用。
+fn add_ints(a: Int, b: Int) -> Int {
+    a + b
+}
+
+fn square_int(x: Int) -> Int {
+    x * x
+}
+
+const MATH_TAG: String = "math-utils"

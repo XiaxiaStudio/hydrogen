@@ -1,0 +1,15 @@
+// GC garbage loop: one million iterations allocating an array and two strings
+// that die immediately. Without collection RSS grows by ~150 MB; with the
+// conservative GC it stays bounded (threshold 8 MiB). The checksum proves the
+// allocated values were still correct.
+fn main() {
+    var i = 0
+    var n = 0
+    while i < 1000000 {
+        let a = [i, i + 1, i + 2, i + 3]
+        let s = "x" + str(i)
+        n += a[2] + len(s)
+        i += 1
+    }
+    println("checksum={}", n)
+}

@@ -93,6 +93,8 @@ struct RegexClassParse {
 }
 
 // Compiled regular expression.  Create with Regex::new(pattern).
+/// 编译后的正则表达式（值类型，可安全复制）。
+/// 通过 `Regex::new(pattern)` 构造，支持匹配/查找/替换。
 struct Regex {
     insts: Array<RegexInst>,
     classes: Array<RegexCharClass>,
@@ -533,6 +535,7 @@ fn regex_expand_replacement(
 impl Regex {
     // Compile `pattern`.  Returns Err with a descriptive message for malformed
     // or unsupported syntax and for patterns over the documented limits.
+    /// 编译模式串；语法错误返回 Err(说明)。
     fn new(pattern: String) -> Result<Regex, String> {
         if pattern.len() > REGEX_MAX_PATTERN_BYTES {
             return Result::Err(
@@ -821,11 +824,13 @@ impl Regex {
     }
 
     // True when the pattern matches anywhere in `text`.
+    /// 判断 `text` 中是否存在匹配。
     fn is_match(self, text: String) -> Bool {
         regex_scan(self, text, 0, 1).len() > 0
     }
 
     // Leftmost match in `text`, or None.
+    /// 返回第一个匹配（Option::None 表示不匹配）。
     fn find(self, text: String) -> Option<Match> {
         let all = regex_scan(self, text, 0, 1)
         if all.len() == 0 {
@@ -837,6 +842,7 @@ impl Regex {
 
     // All non-overlapping matches from left to right.  After an empty match the
     // scan advances by one byte (so /a*/ on "ba" finds 0..0, 1..2, 2..2).
+    /// 返回所有不重叠匹配（从左到右）。
     fn find_all(self, text: String) -> Array<Match> {
         var out: Array<Match> = []
         let all = regex_scan(self, text, 0, 0)
@@ -850,6 +856,7 @@ impl Regex {
     // Replacement syntax: `$0`/`$1`..`$N` insert the corresponding capture
     // (group 0 is the whole match; an unmatched group inserts nothing), `$$`
     // inserts a literal '$', and an out-of-range `$N` is copied literally.
+    /// 把所有匹配替换为 `replacement`（支持 `$1`/`${name}` 形式的分组引用）。
     fn replace_all(self, text: String, replacement: String) -> String {
         var parts: Array<String> = []
         let tlen = text.len()
@@ -871,6 +878,7 @@ impl Regex {
     }
 
     // Number of capture groups (not counting group 0 / the whole match).
+    /// 返回捕获组数量（含整段匹配为第 0 组）。
     fn group_count(self) -> Int {
         self.groups
     }

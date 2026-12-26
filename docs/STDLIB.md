@@ -10,12 +10,12 @@ This document covers the pure-H standard-library modules under `stdlib/`:
 | `stdlib/httpc.hydro` | Minimal HTTP/1.1 client over the TCP builtins (`HttpUrl`, `HttpResponse`) | `tests/run/stdlib_httpc.hydro` |
 
 These modules are ordinary H source files: no compiler changes, no runtime hooks, no new
-builtins. They compile on the default native backend (ARM64 Linux) and on the x86-64 Linux
-backend (`--target=x86_64-linux`); all four fixtures are part of the x86-64 cross-target
-corpus audit and match their goldens there. They avoid features that are ARM64-only or
-rejected by the x86-64 backend (no `Set<T>`, array patterns, `unsafe`, atomics, FFI, or
-threading). `stdlib/httpc.hydro` does depend on the TCP builtins, which are not available on
-the x86-64 Windows target yet (Winsock is planned); the other modules are plain H.
+builtins. They compile on the default native backend (ARM64 Linux), on x86-64 Linux
+(`--target=x86_64-linux`) and on x86-64 Windows (`--target=x86_64-windows`); the four
+fixtures are part of the x86-64 cross-target corpus audit and match their goldens there.
+`stdlib/httpc.hydro` depends on the TCP builtins, which are available on aarch64-linux,
+x86_64-linux and x86_64-windows (Winsock2 W3, see `docs/WINDOWS_BACKEND.md`); the other
+modules are plain H.
 
 ## Importing
 
@@ -415,10 +415,9 @@ fn main() -> Int {
   URL/request-build/response-parse errors are returned directly. `tcp_close` is called on
   all paths after a successful connect.
 - DNS resolution and IPv4/IPv6 connectivity are whatever `tcp_connect` provides on the
-  target (the x86-64 Linux backend has TCP/DNS/IPv6 client support).
-- On the x86-64 Windows target the TCP builtins (Winsock) are not implemented yet, so
-  `stdlib/httpc.hydro` is not usable there even though `parse_url`/`build_request`/
-  `parse_response` are pure H.
+  target (ARM64 Linux syscall runtime, x86-64 Linux and x86-64 Windows via Winsock2 W3).
+- On x86-64 Windows the TCP builtins use Winsock2 (`ws2_32.dll`); `stdlib/httpc.hydro` is
+  usable there as well as on Linux targets.
 
 ## Tests
 

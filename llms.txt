@@ -1,0 +1,34 @@
+# Hydrogen (H)
+
+> Hydrogen (H) is a lightweight, statically typed, AOT-compiled programming language with a single self-contained native backend (AArch64 Linux, x86-64 Linux, x86-64 Windows PE). Source files use the `.hydro` extension. The compiler is written in C++20 and emits machine code and ELF64/PE32+ directly, without an external assembler, linker, or C/C++ toolchain for non-FFI programs. The documentation is primarily in Simplified Chinese.
+
+This file follows the llmstxt.org convention and indexes the best entry points for coding agents working in this repository. Links use the `main` branch of https://github.com/XiaxiaStudio/hydrogen; adjust the base URL for forks or local checkouts.
+
+## Agent knowledge pack
+
+- [AGENTS.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/AGENTS.md): Repository working guide for agents — layout, build/test commands, Top 15 pitfalls, diagnostics workflow, repository rules, and verification record. Start here.
+- [docs/llm/cheatsheet.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/llm/cheatsheet.md): Compact (under 10 KB) language and toolchain cheat sheet with verified runnable snippets and method tables.
+- [docs/llm/errors.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/llm/errors.md): Real compiler/runtime error messages, diagnostic codes, causes, and minimal fixes measured on the 1.5 phase-one integration build.
+- [docs/llm/README.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/llm/README.md): What this knowledge pack is, recommended reading order, and how to keep it in sync.
+
+## Language and toolchain
+
+- [README.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/README.md): Project overview, quick start, language tour (section 4), CLI (section 5), build/test (section 6), and known limitations. Some older passages are superseded by the SPEC and the knowledge pack.
+- [docs/SPEC.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/SPEC.md): Authoritative language specification — lexical rules, types, declarations, pattern matching, generics/traits, built-in methods, iterators, unsafe/atomics, and system hooks.
+- [docs/STDLIB.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/STDLIB.md): Pure-H standard library modules: regex, datetime, log, and httpc.
+- [docs/DIAGNOSTICS.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/DIAGNOSTICS.md): Diagnostic code table, human and JSON diagnostic formats, `explain`, `doc`, `doctor`, and `tour`.
+- [docs/GAME_DEV.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/GAME_DEV.md): Pure-H graphics/game development, headless rendering, audio, and X11/Windows backends.
+- [docs/CHANGELOG.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/CHANGELOG.md): Release history and capability changes.
+
+## Learning, evaluation, and examples
+
+- [docs/learn/README.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/learn/README.md): Graded six-chapter tutorial for newcomers, with exercises and thirteen companion examples.
+- [docs/AGENT_EVAL.md](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/AGENT_EVAL.md): Offline, deterministic agent evaluation set and protocol (25 tasks); explains how the knowledge pack is used as the default agent documentation.
+- [tests/agent_eval/](https://github.com/XiaxiaStudio/hydrogen/tree/main/tests/agent_eval): The 25 agent-evaluation tasks and the reference runner (`run_agent_eval.py --reference`).
+- [examples/](https://github.com/XiaxiaStudio/hydrogen/tree/main/examples): Runnable sample programs (hello, fizzbuzz, JSON tool, HTTP server/client, GUI/game demos).
+- [examples/learn/](https://github.com/XiaxiaStudio/hydrogen/tree/main/examples/learn): Thirteen short tutorial programs with byte-exact `.out` goldens.
+
+## Optional
+
+- [tests/run/](https://github.com/XiaxiaStudio/hydrogen/tree/main/tests/run): One golden fixture per language feature, useful as executable semantics references.
+- [tests/tools_cli/](https://github.com/XiaxiaStudio/hydrogen/tree/main/tests/tools_cli): Tests for the 1.5 tooling CLI (diagnostics, JSON, explain, doc, doctor, tour, new templates, MCP).

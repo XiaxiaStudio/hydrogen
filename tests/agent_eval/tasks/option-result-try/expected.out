@@ -1,0 +1,11 @@
+12,3 -> ok:4
+12,0 -> err:divide by zero
+12 -> err:missing comma: 12
+x,5 -> err:bad left: x
+12,x -> err:bad right: x
+opt=Some(42) Some(22) 99 true
+first_plus=Some(11) None
+parse_first=Some(14) None
+map=Ok(6) map_err=Err(E:boom) unwrap_or=-1
+unwrap=5 unwrap_err=boom
+flags=true true false false

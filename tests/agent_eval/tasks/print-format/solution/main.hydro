@@ -1,0 +1,17 @@
+fn main() -> Int {
+    let name = "Hydrogen"
+    let qty = 3
+    let price = 2.5
+    println("{} x {} @ {} = {}", name, qty, price, float(qty) * price)
+    println("braces {{}} and {}", "ok")
+    let s = format("{}-{}-{}", 1, 2, 3)
+    println("{} {}", s, s.len())
+    print("no newline")
+    print(" then newline")
+    println()
+    println("int={} float={} bool={}", 42, 1.5, true)
+    println("str={} int={} float={}", str(7), int("12"), float(3))
+    println("empty=[]")
+    println()
+    0
+}

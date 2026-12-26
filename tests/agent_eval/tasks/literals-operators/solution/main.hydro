@@ -1,0 +1,19 @@
+fn side(tag: String, value: Bool) -> Bool {
+    println("side {}", tag)
+    value
+}
+
+fn main() -> Int {
+    println("ints={} {} {} {} {}", 0x1F, 0b1010, 0o17, 1_000_000,-42)
+    println("float={} {} {}", 1_500.25, 1e3, 2.5e-2)
+    println("str=tab:\t quote:\" backslash:\\ unicode:éA")
+    println("arith={} {} {} {}", 2 + 3 * 4, (2 + 3) * 4, 17 / 5, 17 % 5)
+    println("div={} {} {} {}",-7 / 2, 7 / -2,-7 % 2, 7 % -2)
+    println("bits={} {} {} {}", 1 << 2 + 1, 1 | 2 & 3, 6 ^ 3,~0)
+    println("cmp={} {} {} {}", 3 < 4 && 5 >= 5, "a" == "a", "a" != "b",!(1 == 2))
+    println("float_ops={} {} {} {}", 1.5 + 2.25, 1.0 / 3.0, 7.5 % 2.0, 1.0 / 0.0)
+    println("short={}", side("a", true) || side("b", false))
+    println("short2={}", side("c", false) && side("d", true))
+    println("convert={} {} {}", int(3.9), float(7), true.to_int() + 2)
+    0
+}

@@ -1,0 +1,42 @@
+// 第 5 章：unsafe、裸指针、volatile、布局查询与 raw_alloc/raw_free。
+#[repr(C)]
+struct Header {
+    kind: Int,
+    flags: Bool,
+    size: Int,
+}
+
+unsafe fn bump(p: *mut Int, delta: Int) {
+    *p = *p + delta
+}
+
+fn main() -> Int {
+    println("layout size={} align={} offset_size={}", size_of::<Header>(), align_of::<Header>(), offset_of::<Header>("size"))
+
+    var value = 40
+    unsafe {
+        let p: *mut Int = addr_of_mut(value)
+        let q: *const Int = addr_of(value)
+        bump(p, 2)
+        println("value={} via_q={}", *p, *q)
+        let next = p.add(1) // 按元素大小（8 字节）前进；不解引用
+        println("step_bytes={}", (next as Int) - (p as Int))
+        p.write(50)
+        println("read={} volatile={}", p.read(), q.read_volatile())
+        p.write_volatile(60)
+        println("after_volatile={}", *q)
+    }
+    println("final={}", value)
+
+    // raw_alloc 返回 16 字节对齐、零初始化、不经过 H 堆的页内存。
+    unsafe {
+        let raw = raw_alloc(16)
+        if !raw.is_null() {
+            let words = raw as *mut Int
+            words.write_volatile(7)
+            println("raw={} zero_next={}", words.read_volatile(), *(words.byte_add(8)))
+            raw_free(raw, 16)
+        }
+    }
+    0
+}

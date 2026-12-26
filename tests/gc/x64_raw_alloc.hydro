@@ -1,0 +1,16 @@
+// raw_alloc/raw_free regression with GC: calling raw_alloc permanently disables
+// the collector (raw blocks live outside the region table), so the program must
+// keep working exactly like the old bump allocator while ~10 MiB is allocated.
+fn main() {
+    let p = unsafe { raw_alloc(128) }
+    let addr = p as Int
+    println("raw_nonnull={} aligned={}", addr != 0, addr % 16 == 0)
+    unsafe { raw_free(p, 128) }
+    let base = "x".repeat(1000)
+    var checksum = 0
+    for i in 0..5000 {
+        let t = base + base
+        checksum = checksum + t.len()
+    }
+    println("checksum={}", checksum)
+}

@@ -1,0 +1,11 @@
+{
+  "id": "gfx-headless",
+  "title": "无头 gfx：渲染命令、哈希、检查点与捕获行",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10,
+  "copy_from_repo": ["stdlib/gfx"]
+}

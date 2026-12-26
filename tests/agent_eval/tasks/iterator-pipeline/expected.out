@@ -1,0 +1,15 @@
+even_sq=[4, 16, 36, 64, 100]
+take_skip=[2, 3, 4]
+rev=[5, 4, 3, 2, 1]
+chain=[1, 2, 100, 200]
+next=10 20
+rest=[30] count=2
+fold=55 reduce=3628800
+any=true all=true find=Some(8)
+last=Some(10) nth=Some(4)
+enumerate=[0:10, 1:20, 2:30]
+zip=[a=1, b=2]
+strings=[A, B, C]
+map_keys=[a, b, c]
+map_pairs=[a:1, b:2, c:3]
+empty=[] 42

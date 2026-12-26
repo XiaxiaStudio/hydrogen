@@ -1,0 +1,10 @@
+{
+  "id": "literals-operators",
+  "title": "字面量、运算符与优先级",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10
+}

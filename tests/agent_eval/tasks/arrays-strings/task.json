@@ -1,0 +1,10 @@
+{
+  "id": "arrays-strings",
+  "title": "数组操作与字符串字节语义",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10
+}

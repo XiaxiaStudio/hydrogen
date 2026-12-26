@@ -1,0 +1,12 @@
+kv=2024-01-02 ERROR alice:user 500:code; 2024-01-02 INFO bob:user 200:code
+groups=2
+count=8 nums=[2024, 01, 02, 500, 2024, 01, 02, 200]
+date_prefix=true date_all=2
+utf8=true false
+two_bytes=true
+upper=2
+masked=aNbNcN
+words=hello hydrogen world
+bad_pattern=true
+nomatch=true bar
+alt=a pet and a pet

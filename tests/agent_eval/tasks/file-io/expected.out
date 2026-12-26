@@ -1,0 +1,4 @@
+lines=3 words=6 bytes=45
+write=ok
+roundtrip=lines=3 words=6 bytes=45
+missing=err

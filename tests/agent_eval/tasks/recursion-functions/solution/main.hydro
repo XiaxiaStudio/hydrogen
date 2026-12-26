@@ -1,0 +1,51 @@
+fn factorial(n: Int) -> Int {
+    if n <= 1 { 1 } else { n * factorial(n - 1) }
+}
+
+fn gcd(a: Int, b: Int) -> Int {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+fn fib(n: Int) -> Int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn pow_int(base: Int, exp: Int) -> Int {
+    if exp == 0 { 1 } else { base * pow_int(base, exp - 1) }
+}
+
+fn digit_sum(n: Int) -> Int {
+    if n < 10 { n } else { n % 10 + digit_sum(n / 10) }
+}
+
+fn is_even(n: Int) -> Bool {
+    if n == 0 { true } else { is_odd(n - 1) }
+}
+
+fn is_odd(n: Int) -> Bool {
+    if n == 0 { false } else { is_even(n - 1) }
+}
+
+fn hanoi(n: Int, from: String, to: String, via: String) -> Int {
+    if n == 0 { return 0 }
+    let a = hanoi(n - 1, from, via, to)
+    let b = hanoi(n - 1, via, to, from)
+    a + b + 1
+}
+
+fn sum_to(n: Int) -> Int {
+    if n == 0 { return 0 }
+    n + sum_to(n - 1)
+}
+
+fn main() -> Int {
+    println("factorial={} {} {}", factorial(5), factorial(10), factorial(0))
+    println("gcd={} {}", gcd(1071, 462), gcd(81, 27))
+    println("fib={} {} {}", fib(10), fib(20), fib(0))
+    println("pow={} {}", pow_int(2, 10), pow_int(3, 4))
+    println("digitsum={} {}", digit_sum(0), digit_sum(123456789))
+    println("mutual={} {} {} {}", is_even(10), is_odd(10), is_even(7), is_odd(7))
+    println("hanoi={} {}", hanoi(3, "A", "C", "B"), hanoi(10, "A", "C", "B"))
+    println("sumto={}", sum_to(100))
+    0
+}

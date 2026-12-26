@@ -1,0 +1,30 @@
+// >16 MiB blocks: each gets a dedicated region and is served by the first-fit
+// large-block free list.  The block is created on a worker thread (so after
+// join no stack root remains), freed by a GC triggered by the main thread's
+// storm, then reused (and zeroed) by a second worker's 17 MB string.
+fn make_large(ch: Channel<Int>) {
+    let big = "z".repeat(17000000)
+    ch.send(big.len())
+}
+
+fn main() {
+    let ch1: Channel<Int> = channel()
+    let h1 = spawn(|| make_large(ch1))
+    let n1 = ch1.recv()
+    h1.join()
+    // GC is enabled now; the storm allocates ~16 MiB of small strings and
+    // triggers collections that free the 17 MB block onto the large list.
+    for i in 0..4000 {
+        let t = "x".repeat(4000)
+        if t.len() != 4000 {
+            println("BAD {}", i)
+        }
+    }
+    // A second >16 MiB request must reuse the freed block (first-fit) rather
+    // than create another dedicated region.
+    let ch2: Channel<Int> = channel()
+    let h2 = spawn(|| make_large(ch2))
+    let n2 = ch2.recv()
+    h2.join()
+    println("large={} reused={}", n1, n2)
+}

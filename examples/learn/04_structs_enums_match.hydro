@@ -1,0 +1,57 @@
+// 第 2 章：struct、enum 与 match（字面量、or、范围、结构体模式）。
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+impl Point {
+    fn dist2(self, other: Point) -> Int {
+        let dx = self.x - other.x
+        let dy = self.y - other.y
+        dx * dx + dy * dy
+    }
+}
+
+enum Shape {
+    Circle(Int),
+    Rect(Int, Int),
+    Dot,
+}
+
+fn area(s: Shape) -> Int {
+    match s {
+        Shape::Circle(r) => 3 * r * r,
+        Shape::Rect(w, h) => w * h,
+        Shape::Dot => 0,
+    }
+}
+
+fn describe(n: Int) -> String {
+    match n {
+        0 => "zero",
+        1 | 2 => "small",
+        3..=9 => "medium",
+        _ => "large",
+    }
+}
+
+fn main() -> Int {
+    let p = Point { x: 3, y: 4 }
+    println("dist2={}", p.dist2(Point { x: 0, y: 0 }))
+    println("area={} {} {}", area(Shape::Circle(2)), area(Shape::Rect(3, 4)), area(Shape::Dot))
+    println("{} {} {} {}", describe(0), describe(2), describe(7), describe(42))
+
+    // 结构体模式：没有通配符也能穷尽（第三个分支匹配所有字段）。
+    let line = match p {
+        Point { x: 0, y } => "on y-axis at " + str(y),
+        Point { x, y: 0 } => "on x-axis at " + str(x),
+        Point { x, y } => "at " + str(x) + "," + str(y),
+    }
+    println("{}", line)
+    if let Point { x: 10, y } = p {
+        println("ten at {}", y)
+    } else {
+        println("not ten")
+    }
+    0
+}

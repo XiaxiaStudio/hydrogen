@@ -1,0 +1,191 @@
+# AGENTS.md — Hydrogen (H) 仓库工作指南
+
+> 面向在本仓库工作的编码 Agent。简体中文。内容基于 2026-12-26 的 1.5 阶段一集成版实测（`hydrogen version` 仍输出 `Hydrogen (H) 1.1.0`）；命令/示例均在 `/tmp` 用 `/tmp/lead-tree/build/hydrogen` 验证，验证记录见 §10。先读本文件与 [docs/llm/cheatsheet.md](docs/llm/cheatsheet.md)；遇到报错查 [docs/llm/errors.md](docs/llm/errors.md)。
+
+## 1. H 是什么
+
+Hydrogen（H）是一个静态类型、AOT 编译、值语义的通用编程语言；编译器用 C++20 从零实现，**唯一后端是自研原生后端**，直接生成 AArch64 或 x86-64 机器码与 ELF64/PE32+，不调用 C/C++ 编译器、汇编器或链接器。程序源文件扩展名 `.hydro`。
+
+- 目标：`aarch64-linux`（完整）、`x86_64-linux`（全语言面）、`x86_64-windows`（PE64，W0–W5；有明确拒绝项）。无 macOS。
+- 语言：值语义深拷贝、无引用/`null`/异常/宏/async、`Option`/`Result`+`?`、模式匹配、泛型、trait/`dyn Trait`、`Box<T>`、迭代器、`Set<T>`、闭包、FFI、`unsafe`/裸指针/原子/同步、线程/Channel。
+- 运行时不使用 libc/libm（非 FFI 程序）；含 `extern "C"` 的程序生成动态链接 ELF。
+- **运行时内存**：1.5 阶段一已落地**保守标记-清除 GC + 大小类空闲链表**（ARM64、x86-64 Linux、x86-64 Windows 运行时；设计见 `docs/GC_DESIGN.md`、`docs/GC_DESIGN_X64.md` 与 SPEC §11.1）：单线程正常程序不可达堆块会被回收并复用；**不回收**线程栈（1 MiB mmap）、区域映射、`raw_alloc` 块；worker 存活期间、`raw_alloc` 程序、自定义 `#[global_allocator]` 程序禁用 GC。仍无引用计数/移动/压缩/析构器。
+
+仓库布局：
+
+```text
+Makefile            构建 build/hydrogen（C++20）；test/test-x64/test-pe64/fuzz/examples/bench 等目标
+src/                编译器：lexer/parser/types/sema/common、manifest、fmt、lsp、arm64/x64/native_codegen、
+                    native_runtime 与 native_rt_*、x64_runtime/x64_codegen/x64_win、native_ffi、pe64、
+                    explain.hpp、docgen.hpp、mcp.hpp、native_gc.hpp/x64_gc.hpp 等
+stdlib/             纯 H 标准库：regex/datetime/log/httpc + gfx/（Canvas、PNG/BMP/WAV、X11/ALSA/Win32 后端）
+examples/           示例程序；examples/learn/ 为分级教程配套示例（13 个）
+tests/              run/、test_blocks/、compile_fail/、cli/、native/、x64/、windows/、games/、fmt/、lsp/、
+                    learn/、agent_eval/（25 题）、tools_cli/、runtime_safety/、gc/ 等
+docs/               SPEC.md、STDLIB.md、GAME_DEV.md、DIAGNOSTICS.md、AGENT_EVAL.md、learn/、llm/（本知识包）
+npm/                npm 包 @xiaxia212/hydrogen（启动器 + linux-arm64 预编译）
+```
+
+**关键入口（改编译器时先看这里）**
+
+- CLI/驱动：`src/main.cpp`（`run/build/check/test/fmt/doc/explain/doctor/tour/new/init/lsp/mcp/version/help`）。
+- 前端：`src/lexer.cpp`/`src/parser.cpp`/`src/types.cpp`/`src/sema.cpp`；诊断分类与 `help` 文案：`src/common.cpp`（`classifyDiagnostic`）；`explain` 文本：`src/explain.hpp`；`doc`：`src/docgen.hpp`；MCP：`src/mcp.hpp`。
+- 后端：ARM64 `src/arm64.cpp` + `src/native_codegen.cpp` + `src/native_runtime.cpp`/`src/native_rt_*.cpp`；x86-64 `src/x64.cpp`/`src/x64_codegen.cpp`/`src/x64_runtime.cpp`/`src/x64_win.cpp`/`src/pe64.cpp`；GC：`src/native_gc.hpp`/`src/x64_gc.hpp`（进行中）。格式：`src/fmt.cpp`；项目：`src/manifest.cpp`；LSP：`src/lsp.cpp`。
+- 测试夹具：`tests/run/*.hydro` 配 `.out`/`.exit`/`.err`/`.args`/`.in`/`.flags`；`tests/compile_fail/*.hydro` 配 `.err` 子串；`tests/x64/` 同理并校验 ELF/PE；`tests/windows/` 校验 PE 结构和可选真机；`tests/games/` 校验无头像素/音频 golden。
+
+## 2. 构建（共享工作树优先用独立 BUILD_DIR）
+
+```bash
+make -j4                              # 生成 build/hydrogen（会覆盖现有二进制）
+make -j4 BUILD_DIR=/tmp/hbuild        # 不改 build/；生成 /tmp/hbuild/hydrogen（已验证）
+/tmp/hbuild/hydrogen version          # Hydrogen (H) 1.1.0
+```
+
+- 构建**编译器**需要 C++20 编译器（`g++`）；构建/运行 **H 程序**不需要 g++（只有 FFI 头文件解析等场景可选需要）。
+- 共享工作树里其他 Agent 可能正在改 `src/` 或依赖 `build/hydrogen`：**不要 `make clean`、不要覆盖 `build/hydrogen`、不要删 `.hydrogen/`**，除非任务明确要求；优先 `BUILD_DIR=/tmp/...` 或使用任务指定的集成版二进制（如本次的 `/tmp/lead-tree/build/hydrogen`）。
+- `make test` 等目标默认使用 `build/hydrogen`；要换二进制用 `HYDROGEN_BIN=/path/to/hydrogen python3 tests/...`（支持情况见 §3）。
+- 构建产物 `build/`、`.hydrogen/`、`target/`、`npm/prebuilds/`、`npm/*.tgz` 均已 gitignore，**不要提交**。
+
+## 3. 测试与验证命令
+
+| 命令 | 作用 / 环境 / 备注 |
+|---|---|
+| `python3 tests/run_tests.py` | 主端到端套件（run/compile_fail/cli/native/fmt/lsp/工具等，当前 618 项）。支持 `HYDROGEN_BIN`。最终集成版实测：**618 passed / 0 failed**。 |
+| `python3 tests/tools_cli/run_tooling_tests.py` | 1.5 工具链：诊断码/JSON/`explain`/`doc`/`doctor`/`tour`/`new --template`/`mcp`；支持 `HYDROGEN_BIN`。实测 46 passed。 |
+| `python3 tests/agent_eval/run_agent_eval.py --reference` | 25 个 Agent 评测任务参考解；支持 `HYDROGEN_BIN` 或 `--compiler`；另有 `--list`、`--task ID`、`--solution-dir DIR`、`--json`、`--keep-work`。实测 25 passed（约 0.8 s）。 |
+| `python3 tests/learn/check_learn_examples.py` | 校验 `examples/learn/*.hydro` 与 `.out`；支持 `HYDROGEN_BIN`；选项 `--skip-ffi`、`--only NAME`、`--timeout N`。实测 13 passed。 |
+| `python3 tests/windows/run_windows_tests.py` | Windows PE64 本地结构测试 + 可选真机。集成版实测 `--host win --remote-dir F:/H/hydrogen-remote`：**768 passed / 0 failed**（含 `VirtualFree` 导入、新 `h_entry` 序言期望、W5 gfx 硬件探测与真机运行）；`--host win`（或 `HYDROGEN_SSH_HOST`）经 SSH 在真实 Windows 上跑夹具，需要 `ssh`/`scp` 与 `g++`（PE 单测）；`--filter REGEX`、`--no-local`、`--remote-dir DIR`。 |
+| `python3 tests/games/run_game_tests.py` | 游戏/gfx/音频/资源/示例无头 golden（实测 38 passed，约 9 s）。**脚本固定用 `build/hydrogen`，不支持 `HYDROGEN_BIN`**。X11/ALSA 检查可用 `HGFX_SKIP_X11=1`/`HGFX_SKIP_ALSA=1` 跳过；`--windows-host HOST` 追加真机 headless golden。 |
+| `python3 tests/x64/run_x64_tests.py [--qemu PATH]` | x86-64 Linux 专项（307 项）：编译/ELF 检查 + qemu 运行 + FFI/Windows 构建检查。**ARM64 主机需要 `qemu-x86_64-static`**（`QEMU_X86_64`、`--qemu` 或 PATH；缺失则退出 2）。本机使用 `/tmp/x64tools/qstatic/usr/bin/qemu-x86_64` 实测 **307 passed / 0 failed**（`x64/tcp_bulk.hydro` 端口由 39320 改为 39325，避开宿主 node 进程占用 39320）。部分 DNS 夹具用 loopback，受限环境可 `unshare -rn`。支持 `HYDROGEN_BIN`。 |
+| `python3 tests/release_check.py [--full]` | 发布门禁：19 个默认本地步骤（含 build/fmt-check/run-tests/x64/games/windows 结构/tooling-cli/learn-examples/agent-eval-reference/runtime-safety/gc-arm64/gc-x64 等），`--full` 追加 sanitizers/fuzz/x64-math/pe64（共 23 步）。使用 `build/hydrogen` 并写 `tests/release_check_report.md`；`--list` 可只看步骤，`--skip-build` 跳过 make，`--remote-host HOST` 追加远程。 |
+| `python3 tests/runtime_safety/run_safety_tests.py` | 长运行/OOM/GC 安全（支持 `HYDROGEN_BIN`）：OOM/panic 干净失败 + 垃圾循环/存活集/Box 链/Map-Set churn/线程后 GC/GUI bench 内存有界。GC 落地后 ARM64 实测 12 passed / 0 failed（RSS 峰值 8–45 MiB）。 |
+| `make test` / `make test-x64` / `make test-x64-math` / `make test-pe64` / `make fuzz` / `make examples` / `make bench` / `make test-sanitize` | Makefile 封装；多数使用 `build/hydrogen`。`make test-x64` 同样需要 qemu（或 x86-64 主机）。 |
+
+- 支持 `HYDROGEN_BIN` 的脚本：`run_tests.py`、`tools_cli/run_tooling_tests.py`、`agent_eval/run_agent_eval.py`（或 `--compiler`）、`learn/check_learn_examples.py`、`x64/run_x64_tests.py`、`windows/run_windows_tests.py`、`runtime_safety/run_safety_tests.py`、`gc/run_gc_arm64.py`（`HYDROGEN_BIN`/`--compiler`）、`gc/run_gc_x64.py`（`--compiler` 或 `HYDROGEN_BIN`）。不支持的：`games/run_game_tests.py`、`release_check.py`、`native_diff.py`（固定 `build/hydrogen`）。
+- 提交前至少：与改动相关的测试 + `hydrogen fmt --check <你改的 .hydro 文件/目录>`。全仓 `fmt --check` 已干净（`tests/gc` 等新 .hydro 已格式化）；不要为了让全仓检查通过去格式化不属于你任务的无关文件。
+- `hydrogen build/check/run/test` 帮助：`hydrogen help` 是总览；`fmt/doc/explain/tour/doctor --help` 可用，但 `run/build/check/test/new --help` 会报 `unknown ... option`（exit 2）。
+
+**环境变量速查**
+
+- `HYDROGEN_BIN=/path/to/hydrogen`：覆盖支持脚本的编译器（见上）；`agent_eval` 也可用 `--compiler PATH`。
+- `HYDROGEN_QEMU=/path/qemu-x86_64-static`：ARM64 主机上 `run`/`test --target=x86_64-linux` 必需；测试脚本用 `QEMU_X86_64` 或 `--qemu PATH`。
+- `HYDROGEN_SSH_HOST=win`：`tests/windows/run_windows_tests.py` 的 `--host` 默认值；`tests/games/run_game_tests.py --windows-host` 用于真机游戏 golden。
+- `HGFX_SKIP_X11=1` / `HGFX_SKIP_ALSA=1`：无 libX11/libasound 时跳过 games 的对应检查。
+- `H_RESOLV_CONF` / `H_DNS_PORT`：x64 DNS 夹具的 mock resolver 注入（见 README §5）；`HYDROGEN_TEST_ENV=yes` 由测试运行器设置，一般无需手工指定。
+
+## 4. 语言速览（细节见 docs/llm/cheatsheet.md 与 docs/SPEC.md）
+
+- 入口 `fn main()`（无参，返回 `Unit` 或 `Int`）；顶层只能放声明（`fn/struct/enum/impl/trait/const/type/import/extern/test`）。语句用换行或 `;` 结束；`return expr` 须同行。
+- 类型：`Int`(64 位)、`Float`(f64)、`Bool`、`String`(UTF-8 字节)、`Unit`、`Never`、`Array<T>`、`Map<K,V>`、`Set<T>`、`Option<T>`、`Result<T,E>`、`Json`、`Channel<T>`、`JoinHandle`、`Mutex<T>`/`RwLock`/`Condvar`/`Once`、`Atomic*`、`Box<T>`、`dyn Trait`、函数类型、裸指针。
+- 声明：`let` 只读 / `var` 可写；`const`（惰性一次）；`type` 别名（非泛型）；`struct`/`enum`（变体可带负载）；`trait`/`impl`（默认方法、`dyn Trait`、关联类型、泛型方法）；`test "name" { ... }`；`extern "C" fn ...;`。
+- 控制流：`if`/`else`、`while`、`loop`、`for`（Int 范围、Array、String 字节、Iterator）、`match`（必须穷尽；守卫、or-pattern、Int 范围、结构体、数组模式）、`if let`/`while let`；`if`/`match`/块是表达式。
+- 函数/方法：`fn f(a: Int) -> Int { ... }`；方法首参 `self`（值语义、只读）；静态方法 `Type::name()`；无重载。闭包 `|x: Int| x + 1` 按值捕获、捕获只读；独立闭包需参数类型，高阶方法中可推断。
+- 错误处理：`Option`/`Result` + `?`（返回类型须匹配）；`panic(msg)`（1 参）→ stderr `panic: msg`、退出 101；`assert(cond[, msg])`；`exit(n)`；没有异常。
+- 值语义：赋值/传参/返回/捕获都深拷贝（Array/Map/Set/String/struct/enum/Box）；显式共享可变状态用 `Mutex`/`Atomic*`/`Channel`/裸指针。
+- 模块/项目：`import "lib.hydro"` 相对当前文件，顶层声明合并为扁平命名空间（无别名/命名空间）；`hydrogen.toml` 项目模式（无参数 `run/build/check/test`，入口 `src/main.hydro`，输出 `target/<name>`）；`hydrogen new <name> --template basic|cli|lib`、`hydrogen init`。
+- 工具：`hydrogen fmt [--check]`；`hydrogen doc [--format markdown|json] [--out FILE]` 从 `///`/`//!` 生成文档；`hydrogen explain <code|topic>`；`hydrogen doctor`；`hydrogen tour [--list|--lesson N|--self-test]`；`hydrogen lsp`；`hydrogen mcp`。
+
+## 5. 常见坑 Top 15（逐条实测）
+
+1. **`let` 只读 / `var` 可写；参数、`self`、模式绑定只读**。`let x = 1; x = 2;` → `[H0303] cannot mutate assignment target: 'x' is immutable`。函数参数、`if let` 绑定同理；`impl P { fn set(self) { self.x = 1; } }` → `'self' is immutable`，且**没有 `var self`**（`expected parameter name, found 'var'`）。方法要“修改”就返回新值，或用 `Mutex`/`Atomic*` 等共享句柄。
+2. **无隐式数值转换**。`let x: Int = "hi"`/`1.5` 报 H0200；用 `f.to_int()`（向零截断）、`i.to_float()`、`str(x)`、`int(s)`/`float(s)`（解析失败 panic）、`s.parse_int()`（返回 `Option`）。**`String` 没有 `.to_int()`**（H0301）；`panic` 只收 1 个参数，`format`/`println` 才支持 `{}`。
+3. **`String` 按 UTF-8 字节**：`"héllo".len() == 6`；`s[i]` 返回单字节 `String`（`.len()==1`）；`slice`/`split`/`chars()` 都按字节（`chars()` 得到 6 项，不是 5 个码点）。不要按字符切非 ASCII 文本。
+4. **`for` 循环不能修改被迭代的根数组**：`var a = [1,2,3]; for x in a { a.push(x); }` → `[H0403] cannot mutate receiver of mutating method 'push': 'a' is being iterated over by an active for loop`。先 `let copy = a.slice(0, a.len());` 再迭代，或 `for x in a.iter()`（快照）。`for x in set`/`for x in map` 不支持，用 `values()`/`iter()`。
+5. **闭包按值捕获、捕获变量只读**：`let f = || { x = 2; };` → H0303。闭包内自己的 `var` 可改；独立闭包参数要写类型（`let f = |x: Int| x * 2`），传给 `.map(|x| x*2)` 这类已知函数类型时可推断。
+6. **值语义深拷贝**：`let b = a; a.push(4);` 后 `b` 不变；Map/Set/String/结构体/枚举同理。**共享可变状态用 `Mutex`/`RwLock`/`Atomic*`/`Channel`**（复制句柄共享底层单元，不深拷贝）；裸指针是显式 unsafe 别名。不要用“引用”思维写 H。
+7. **整数溢出回绕**（`9223372036854775807 + 1` 得 `-9223372036854775808`）；`Int / 0`、`% 0`、越界、`unwrap` 失败、移位量不在 0..63 都 panic（退出 101）。**负除法/取模向零截断**：`-7/2 == -3`、`-7%2 == -1`、`7%-2 == 1`；`Float / 0.0` 得 `inf`/`nan`；`f.to_int()` 越界 panic。
+8. **`match` 必须穷尽；分支是表达式**（`pat => expr,` 或块；块/最后分支可省逗号）；支持守卫 `pat if cond =>`、or-pattern（内部不能绑定）、Int 范围 `1..=9`、结构体模式、数组模式；`if let`/`while let` 用同一套模式语法。`?` 只用于返回 Option/Result 的函数；`match` 漏分支报 H0400，模式类型不符报 H0402。`format` 只支持 `{}` 与 `{{`/`}}`，**没有 `{:?}`/`{:.2f}`**。
+9. **测试块**：`test "name" { assert(...) }`，`hydrogen test file.hydro|dir` 跑；不需要 `main`；`run/build` 忽略 test 块。失败行 `test name ... FAILED: msg` 在 stderr，汇总在 stdout，退出码 1。`assert` 默认消息 `assertion failed`，自定义消息原样成为 panic 文本。
+10. **`import` 相对当前文件**、顶层扁平命名空间（无命名空间/别名，同名冲突报错，重复导入去重）；`hydrogen.toml` 项目模式；**`args()[0]` 是编译器缓存的生成二进制路径**（如 `.hydrogen/run/<name>_<hash>/<name>`），不是源码路径、内容不稳定，程序参数从 `args()[1]` 开始（`run -- args...`）。做确定性输出时不要打印 `args()[0]`；`hydrogen test` 项目模式默认输出绝对路径，Golden 比对时显式传相对路径。
+11. **FFI**：`extern "C" fn strlen(s: String) -> Int;`；**必须至少一个 `--include <h>` 或 `hydrogen.toml` 的 `[ffi] includes`**，即使调用 `strlen`/`sin` 这类内建表函数（否则 build/run 报 `extern function '...' requires at least one header`，当前归 H0600；`check` 不检查）。`--link <lib>`/`[ffi] libs` 映射动态库；`#[link_name = "c_symbol"]` 改 C 符号；H 侧仅 `Int/Float/Bool/String`（返回还可 `Unit`）；不支持 C `float`、按值结构体/枚举、回调、数据符号、变参封装；仅主线程；含 `extern` 的程序为动态 ELF。
+12. **unsafe/裸指针**：`addr_of`/`addr_of_mut`、`0 as *const T`、整数/指针 `as` 得到裸指针；解引用 `*p`、指针算术、`read/write/read_volatile/write_volatile`、调用 `unsafe fn`、`raw_alloc`/`raw_free` 必须在 `unsafe {}` 或 `unsafe fn` 中（否则 H0700）。没有 `&x`/引用；无空指针/边界/对齐/生命周期检查（UB 自负）。`*mut Bool` 是 1 字节视图，`(*p).to_int()` 返回原始字节值（如 `100`），不是归一化 0/1。`raw_alloc`/`raw_free` 仅 ARM64/x64 Linux，Windows 拒绝系统钩子。
+13. **内存/GC（1.5 阶段一）**：ARM64 与 x86-64 Linux/Windows 运行时已带**保守标记-清除 GC + 大小类空闲链表**（SPEC §11.1、`docs/GC_DESIGN.md`、`docs/GC_DESIGN_X64.md`）：`Box`、`Set`、Iterator 状态、闭包、`dyn Trait` 对象、同步/原子单元、Channel 节点都是普通堆块，不可达后可被回收（不移动对象）。**不回收**：线程栈（1 MiB mmap）、区域映射（峰值 RSS 不回落）、`raw_alloc` 块、GC 元数据。**GC 不启用**：有 worker 线程存活（全部 join 后恢复）、调用过 `raw_alloc`（sticky）、安装 `#[global_allocator]`、手写 `_start` 测试。保守扫描可能保留形似指针的垃圾；长运行仍建议避免无谓分配（`examples/gui_demo.hydro` 的常驻缓冲 + 裸指针设计是范例）；不要把 `raw_free` 当通用内存管理方案。
+14. **平台/目标限制**：默认目标=宿主（ARM64 主机→`aarch64-linux`）；`--target=x86_64-linux` 可交叉 build，但本机 `run/test` 需 `HYDROGEN_QEMU=qemu-x86_64-static`（否则 `hydrogen: cannot run an x86_64-linux binary on this aarch64 host...`）；`--target=x86_64-windows` 只能 build，不能在 Linux run（需真机/`tests/tools/remote_run.py`）。**Windows 拒绝**：`Set<T>`、数组模式、原子/`Ordering`/`fence`、`Mutex`/`RwLock`/`Condvar`/`Once`、系统钩子（`#[panic_handler]`/`#[global_allocator]`/`raw_alloc`/`raw_free`）；**支持**：核心语言、IO、`unsafe`/裸指针/volatile/layout/`repr`、线程/Channel/test mode、TCP/DNS/IPv6、`extern "C"` FFI。`check` 与目标无关（可能返回 `ok:`），目标拒绝在 **build** 时才出现；目标拒绝报 `[H0802] x64 backend: ... not supported`（FFI 缺 header 归 H0600）。`-g` 仅 aarch64-linux 静态 ELF 发 DWARF；`--release` 无操作；`--emit-cpp`/`--backend=cpp|auto` 已移除。
+15. **格式化与文档勘误**：`hydrogen fmt` 是标准风格（保留换行结构，不自动重排长行）；提交前 `hydrogen fmt --check <你的文件>`。README 的已知坑（实测）：§4.1 的 Unicode 转义应为 `\u{...}`（不是 `\uXXXX`），并支持 `\xHH` 与 `\'`；`0x`/`0b`/`0o` 与 `_` 分隔只在 SPEC §1；`panic` 只收 1 参；格式串无说明符；`Set<T>`/迭代器方法在 README §2 有概述但 §4.15 方法表未列全（见 SPEC §8/§8.1）；负整数除法/取模向零截断；`args()[0]` 是缓存二进制路径；`*mut Bool` 的 `.to_int()` 返回字节值；`self` 字段赋值是编译错误（不是“仅在方法内生效”）；`Set<T>` 在 x64 Linux 实测支持（与 README 部分旧文案矛盾）。
+
+## 6. 诊断与自纠
+
+默认格式（stderr，退出码 1）：
+
+```text
+path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
+      let x: Int = "hi"
+                   ^
+  = help: types must match exactly; use to_float()/to_int()/str() conversions
+```
+
+- `--message-format=json`（或 `--message-format json`）可用于 `check`/`build`/`run`/`test`：每条诊断在 **stderr** 一行 JSON，字段 `severity,code,title,message,file,line,column,source,help`；stdout 与退出码不变。运行时 panic 不是 JSON（stderr `panic: <msg>`，退出 101）。
+- `hydrogen explain <code>` 或 `hydrogen explain <topic>`（`--list` 列出全部）；主题：`mutability`, `value-semantics`, `strings`, `memory`, `closures`, `match`, `option-result`, `testing`, `modules`, `ffi`, `gui`, `agent`。`hydrogen explain H0200 --json` 返回 `{"code","title","text"}`。
+- `hydrogen doctor` 看宿主平台、默认目标、项目识别、PATH、gcc/git、`HYDROGEN_QEMU`；`hydrogen doc` 从 `///`/`//!` 生成 API 文档（Markdown/JSON）。
+- **修复顺序**：先修最早一条（同一根因会连带多条）→ `check` → 需要目标/FFI 校验时 `build`/`run` → 解析 JSON 或看 `= help:` → `explain` → 改最小正例 → 重新 `check`/`run`/`test` → `fmt`。
+- **分类器以当前二进制为准**（集成版之间变过）：在 2026-12-26 集成版上，`?` 错误类型不匹配归 **H0203**，解析器 `expected X, found Y` 与顶层 `let` 归 **H0103**，`x64 backend: ... not supported` 归 **H0802**，FFI 缺 header 归 **H0600**；闭包缺标注、`?` 用于非 Option/Result、`join()` 类型不匹配仍归 **H0900**。较早的集成版曾把前两类误归 H0200。**如果码与消息/文档不符，以消息文本为准并用 `hydrogen explain`**；详见 `docs/llm/errors.md` §4。
+- **`check` 不是 build**：它只做前端，`extern` 缺 header、Windows 目标拒绝、后端限制等不会报；验证契约/平台相关代码必须 `build`/`run`。
+
+## 7. 文档地图与阅读顺序
+
+1. **本文件**（规则、命令、Top 15 坑）
+2. [docs/llm/cheatsheet.md](docs/llm/cheatsheet.md)（≤10 KB 速查：语法、方法表、CLI、限制）
+3. [docs/learn/README.md](docs/learn/README.md)（分级教程总览，13 个配套示例；按需读 01–06 章）
+4. [README.md](README.md) §4 语言速览（注意其中过时/勘误条目，见 §5 第 15 条）
+5. [docs/SPEC.md](docs/SPEC.md) 按章（词法、类型、声明、模式、泛型/trait、内建方法、unsafe/原子/同步、系统钩子）
+6. [docs/STDLIB.md](docs/STDLIB.md)（regex/datetime/log/httpc）
+7. [docs/GAME_DEV.md](docs/GAME_DEV.md)（纯 H gfx/游戏/无头测试）
+8. [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md)（诊断码表、JSON、explain/doc/doctor/tour）
+9. [docs/llm/errors.md](docs/llm/errors.md)（真实错误消息 + 修法 + 对照例）
+10. [docs/AGENT_EVAL.md](docs/AGENT_EVAL.md)（25 题评测集与运行协议、已知文档坑）
+11. [examples/](examples/) 与 [examples/learn/](examples/learn/)（可运行真实代码）；[tests/run/](tests/run/) 每个特性一个金标用例。
+
+维护/更新本知识包见 [docs/llm/README.md](docs/llm/README.md)；仓库根 [llms.txt](llms.txt) 是 llmstxt.org 约定的索引。`docs/GC_DESIGN.md`、`docs/GC_DESIGN_X64.md`、`docs/learn/` 均已存在。
+
+## 8. 在本仓库工作的规则
+
+- **不要 `git commit`/`git push`**；不要改 Timeline/任务板；完成后向 lead 汇报（文件清单、验证命令与结果、未完成项、发现的问题）。
+- 共享工作树可能已有其他会话的未提交改动（截至编写时至少包括 `Makefile`、`README.md`、`docs/GAME_DEV.md`、`examples/snake.hydro` 以及 `src/` 下多处修改）；**只改自己任务范围内的文件**，不要 `git checkout --`/`git reset`/`git stash` 别人的改动，不要格式化无关文件，不要顺手“修复”其他人的未完成工作。
+- 不提交 `build/`、`.hydrogen/`、`target/`、`npm/prebuilds/`、`npm/*.tgz`；不要在共享树覆盖 `build/hydrogen`；临时文件放 `/tmp`。
+- 改语言/工具链时保持兼容：不要移除已有 CLI 选项/诊断码/内建 API；新行为补测试；不破坏 `tests/agent_eval` 的 25 个参考解与 `examples/learn` 的 13 个金标。
+- 不要依赖 `raw_free` 回收普通 H 分配；GC 生效条件与不回收项见 SPEC §11.1 与 `docs/GC_DESIGN*.md`（线程栈/区域/`raw_alloc` 不回收；worker 存活或自定义分配器时 GC 不运行）。
+- 测试结果必须真实：不要编造 Agent 评测成绩或测试通过数；引用数字时注明二进制/日期。`docs/AGENT_EVAL.md` 明确禁止虚构 LLM 成绩。
+- 改完运行相关测试与 `fmt --check`；遇到失败先确认是否由自己的改动/二进制版本引起；共享树全仓 `fmt --check` 当前会报 `tests/gc` 3 个文件（非本知识包职责）。
+
+## 9. Agent 工作流模板
+
+```bash
+H=${HYDROGEN_BIN:-./build/hydrogen}          # 共享树里用任务指定的集成版二进制
+$H check path/to/file.hydro                  # 1) 前端错误
+$H build path/to/file.hydro -o /tmp/prog     # 2) 契约/FFI/目标校验（check 不做）
+$H run path/to/file.hydro -- arg1 arg2       # 3) 运行并检查 stdout/exit code
+$H test path/to/tests                        # 4) 测试块
+$H check path/to/file.hydro --message-format=json 2>/tmp/diag.ndjson
+$H explain H0200                             # 5) 按码/主题查修法
+$H fmt --check path/to/file.hydro            # 6) 提交前格式检查
+```
+
+固定流程：**读任务与验收标准 → 查 cheatsheet 的对应语法/方法 → 在 `/tmp` 写最小复现或直接改目标文件 → `check` → `build`/`run`/`test` → 失败时解析消息/JSON、`explain`、对照 `docs/llm/errors.md` → 修最早一条 → `fmt` → 重跑相关测试并明确记录 stdout/退出码**。不要只读不跑；不要用“看起来对”代替 `check`/`run`。多文件示例/项目放 `/tmp` 验证，避免污染仓库。
+
+**常见任务配方**
+
+- 跑单个示例：`$H run examples/hello.hydro`；跑单个测试文件：`$H test tests/test_blocks/core.hydro`（或目录 `$H test tests/test_blocks`）。
+- 只验证一个评测任务：`python3 tests/agent_eval/run_agent_eval.py --list` 查 id，再 `--reference --task print-format`（评测自己的实现时用 `--solution-dir DIR`）。
+- 新增/修改运行用例：`tests/run/NAME.hydro` + 同名 `.out`（可选 `.exit`/`.err`/`.args`/`.in`/`.flags`），然后 `python3 tests/run_tests.py`；编译失败用例放 `tests/compile_fail/NAME.hydro` + `.err` 子串，并用 `--message-format=json` 核对诊断码。
+- 格式化：`$H fmt path`；检查：`$H fmt --check path`（只查，不改）。文档：`$H doc --format json src/lib.hydro` 或 `$H doc --format markdown --out /tmp/api.md`。
+- 需要验证平台特性时：在 `/tmp` 建 `hydrogen.toml` 项目或直接 `build --target=...`；x86-64 Linux 的运行需 qemu（或真 x86-64 主机），Windows PE 需要真机/`tests/tools/remote_run.py`。
+
+## 10. 验证记录（2026-12-26，最终集成版）
+
+验证二进制：仓库 `build/hydrogen`（`Hydrogen (H) 1.1.0`，1.5 阶段一最终集成版，含 `explain`/`doc`/`doctor`/`tour`/`mcp`/`--message-format=json`/`new --template` 与三平台 GC/空闲链表；`/tmp/lead-tree` 仅作开发期验证，已过时）。
+
+- `python3 tests/run_tests.py`：**618 passed, 0 failed**（含 `fmt/repo_clean`）。
+- `python3 tests/tools_cli/run_tooling_tests.py`：**46 passed, 0 failed**。
+- `python3 tests/agent_eval/run_agent_eval.py --reference`：**25 passed, 0 failed, 0 skipped**（编译检查 25/25，约 0.2 s）。
+- `python3 tests/learn/check_learn_examples.py`：**13 passed, 0 failed, 0 skipped**。
+- `python3 tests/games/run_game_tests.py`：**38 passed, 0 failed, 0 skipped**。
+- `python3 tests/stability_smoke.py`：**44 组，0 失败**。
+- `python3 tests/runtime_safety/run_safety_tests.py`：**12 passed, 0 failed**（OOM/panic 干净失败；GC 后长运行 RSS 8–45 MiB，基线 146–684 MB）。
+- `python3 tests/gc/run_gc_arm64.py`：**14 passed, 0 failed**（含 `arm64_gc_unaligned`）；`python3 tests/gc/run_gc_x64.py`：**34 passed, 0 failed**（Linux qemu + PE 构建 + `game_codecs` 回归）；`run_gc_x64.py --no-linux --host win`：**9 passed, 0 failed**（Windows 真机 WorkingSet 峰值 2.6–15.6 MiB）。
+- `python3 tests/x64/run_x64_tests.py`：**307 passed, 0 failed**（qemu；`x64/tcp_bulk` 端口改为 39325 避开宿主 39320 占用）。
+- `python3 tests/x64_corpus_audit.py`：**200 total / 197 matched / 1 unsupported / 0 failures**（修复 mark_word 未对齐内部指针误判后，`game_codecs` 由 SIGSEGV 恢复）。
+- `python3 tests/windows/run_windows_tests.py --host win --remote-dir F:/H/hydrogen-remote`：**768 passed, 0 failed**（真实 Windows 全量，含 GC/W5 gfx 硬件探测）。
+- `python3 tests/windows/run_windows_tests.py`（仅本地结构）：由 GC 侧的真机全量运行覆盖并通过（GC 的 `VirtualFree`/新 `h_entry` 序言期望已与二进制同步）。
+- `hydrogen fmt --check`（全仓）：通过；`docs/llm/cheatsheet.md` 5 段 `hydrogen` 块实测通过（≤10 KB）。
+- `python3 tests/release_check.py --skip-build`：**gate PASS（18/18 steps passed）**，含 build 步骤时默认 19 步/`--full` 23 步；报告写在 `tests/release_check_report.md`（被 `.gitignore` 忽略）。其中 `x64-selftest` 需要 x86-64 反汇编器：本机从 Debian `binutils-x86-64-linux-gnu` 解包到 `/tmp/x64tools/debx`（`x86_64-linux-gnu-objdump`）；缺失时会报 `no x86-64 disassembler available`（环境问题，非代码）。
+- `python3 tests/x64_corpus_audit.py`：**total=200 matched=197 unsupported=1 failures=0 skipped_dynamic=2**；`golden-audit` 403/403、`dwarf-selftest` 272/272、`stability` 44/44、`large-frame` 20/20、`remote-selftest` 20/20、`win-structural` 765/0。

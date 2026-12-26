@@ -14,6 +14,13 @@
 //
 // The window shows an animated hydrogen atom (H + electron orbit) and a live
 // telemetry panel (FPS, frame counter, uptime, mouse position, theme, state).
+//
+// Memory: the Windows window loop, `--headless` and `--bench` draw with a
+// persistent 720x480 pixel buffer + raw-pointer rasterizer (demo_fb_scene),
+// so the frame loop performs no H heap allocations and runs indefinitely.
+// The portable Linux X11/ALSA window path (demo_windowed_portable) still
+// builds GfxCmd lists per frame (short demos; use --headless/--bench or the
+// Windows build for long-running loops).
 
 import "../stdlib/gfx/gfx.hydro"
 import "../stdlib/gfx/backend.hydro"

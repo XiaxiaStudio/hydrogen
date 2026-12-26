@@ -1,0 +1,14 @@
+evens=[20, 40, 60]
+sum=21
+count=6 any=true all=true
+find=Some(3) last=Some(6)
+skip_take=[3, 4]
+rev=[6, 5, 4, 3, 2, 1]
+range=[1, 4, 9, 16]
+zip a=1
+zip b=2
+enum 0 x
+enum 1 y
+next=Some(1) next=Some(2)
+rest=[3, 4, 5, 6]
+still=Some(3)

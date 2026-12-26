@@ -1,5 +1,6 @@
 #include "native_runtime.hpp"
 
+#include "native_gc.hpp"
 #include "native_rt_thread.hpp"
 
 namespace {
@@ -181,6 +182,38 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
     a.addGlobal("h_argv", 0);
     a.addGlobal("h_heap_ptr", 0);
     a.addGlobal("h_heap_end", 0);
+    // ---- conservative GC state (docs/GC_DESIGN.md) --------------------
+    // h_stack_top: SP captured at _start (main thread); scanned stack range
+    // is [current SP, h_stack_top). Zero in hand-written-_start harnesses,
+    // where the collector skips itself and disables GC.
+    a.addGlobal("h_stack_top", 0);
+    // sticky disable flag: raw_alloc sets it; custom-allocator programs start
+    // with it set; collector failures (e.g. mark-stack mmap) set it too.
+    a.addGlobal("h_gc_disabled", hooks.customAllocator ? 1 : 0);
+    a.addGlobal("h_gc_in_progress", 0);
+    // Region table (mmap'd lazily by h_gc_init_meta), free-list heads, and
+    // per-cycle counters. h_gc_alloc_bytes counts every allocated total since
+    // the last completed collection; threshold starts at 8 MiB.
+    a.addGlobal("h_gc_regions", 0);
+    a.addGlobal("h_gc_freelists", 0);
+    a.addGlobal("h_gc_region_count", 0);
+    a.addGlobal("h_gc_cur_region", 0);
+    a.addGlobal("h_gc_alloc_bytes", 0);
+    a.addGlobal("h_gc_threshold", hgc::kDefaultThreshold);
+    a.addGlobal("h_gc_live_bytes", 0);
+    a.addGlobal("h_gc_large_free", 0);
+    a.addGlobal("h_gc_work_base", 0);
+    a.addGlobal("h_gc_work_top", 0);
+    a.addGlobal("h_gc_work_end", 0);
+    a.addGlobal("h_gc_abort", 0);
+    // Scratch slot used by h_rt_alloc's leaf frame to keep its link register
+    // across the two helper calls (init + collect) made while holding the
+    // allocator lock. Never read by the collector; never a GC root.
+    a.addGlobal("h_gc_alloc_lr", 0);
+    // Number of live (spawned, not yet exited) worker threads. The collector
+    // only runs while this is 0, i.e. with only the main thread alive; worker
+    // stacks are never scanned. Updated atomically by the thread runtime.
+    a.addGlobal("h_thread_count", 0);
     // Global allocator spinlock shared with the thread runtime (h_rt_alloc and
     // the thread module's channel/spawn paths both allocate concurrently).
     a.addGlobal(H_RT_ALLOC_LOCK, 0);
@@ -192,6 +225,9 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
         // bootstrap bump allocator so the factory itself can allocate.
         a.addGlobal("h_alloc_self", 0);
         a.addGlobal("h_alloc_ready", 0);
+        // A user global allocator owns all memory after the factory returns;
+        // the collector only understands region blocks (tag=0), so
+        // custom-allocator programs start with GC disabled (see above).
     }
 
     auto strPtr = [&](int reg, const std::string& headerLabel) {
@@ -228,6 +264,36 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
         a.bind("h_rt_exit");
         a.movz(X8, 94);  // exit_group
         a.svc(0);
+        a.ret();
+    }
+
+    // h_rt_live_inc / h_rt_live_dec: atomic +/-1 on the live worker-thread
+    // count (h_thread_count). Spawn increments before clone(2); every worker
+    // exit path (normal completion, worker panic) decrements just before
+    // exit_thread. The collector runs only while the count is 0, so it never
+    // has to scan a worker stack (the one decrementing thread is already on
+    // its way to exit(2) and touches no H heap again). Caller-saved only:
+    // clobbers x9..x12, preserves x0..x8 and x13..x30.
+    {
+        a.bind("h_rt_live_inc");
+        a.movAbs(X9, "h_thread_count");
+        a.movz(X10, 1);
+        std::string loop = a.newLabel("live_inc_loop");
+        a.bind(loop);
+        a.ldaxr(X11, X9);
+        a.add(X11, X11, X10);
+        a.stlxr(X12, X11, X9);
+        a.cbnz(X12, loop);
+        a.ret();
+        a.bind("h_rt_live_dec");
+        a.movAbs(X9, "h_thread_count");
+        a.movz(X10, 1);
+        std::string decLoop = a.newLabel("live_dec_loop");
+        a.bind(decLoop);
+        a.ldaxr(X11, X9);
+        a.sub(X11, X11, X10);
+        a.stlxr(X12, X11, X9);
+        a.cbnz(X12, decLoop);
         a.ret();
     }
 
@@ -297,6 +363,10 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
             a.movz(X5, 0);
             a.movz(X8, 98);  // futex
             a.svc(0);
+            // This worker is done with the H heap; drop it from the live
+            // count so the main thread can collect again. (x16 = state is
+            // still valid; h_rt_live_dec only touches x9..x12.)
+            a.bl("h_rt_live_dec");
             a.movz(X0, 0);
             a.movz(X8, 93);  // exit_thread: only the calling thread ends
             a.svc(0);
@@ -614,20 +684,29 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
         a.b("h_rt_panic");
     }
 
-    // h_rt_alloc(x0 = size) -> x0; bump allocator backed by mmap.
-    // Layout: chunk header 16 bytes; total at [chunk+8]; user ptr = chunk+16.
-    // Thread-safe: the whole bump/region-expansion sequence is protected by a
-    // global test-and-test-and-set spinlock (ldaxr/stlxr acquire, stlr release)
-    // so concurrent allocations from several threads never hand out the same
-    // block. Only caller-saved registers are used (no saveRegs needed); the
-    // OOM path releases the lock BEFORE panicking.
+    // h_rt_alloc(x0 = size) -> x0; zero-initialized, 16-byte-aligned payload.
+    // Layout: chunk header 16 bytes ([chunk]=tag, [chunk+8]=total incl.
+    // header); returned user pointer = chunk+16. Totals are rounded up to 16
+    // bytes (and at least 32), then to 4 KiB above 4096; a block's `total`
+    // never changes after allocation.
+    //
+    // Memory comes from mmap regions tracked by the conservative GC region
+    // table (docs/GC_DESIGN.md). The allocator is protected by the global
+    // test-and-test-and-set spinlock. Freed blocks are reused through per-size
+    // class free lists or a >16 MiB first-fit list; reused blocks are zeroed
+    // explicitly (fresh mmap memory is already zero). The collector runs here,
+    // under the lock, before the allocation is decided, when the allocation
+    // counter reaches the threshold and GC is enabled.
+    //
     // With a custom global allocator (SPEC §14.7), h_rt_alloc instead calls
     // the user `Allocator::alloc(self, total)` hook with the 16-byte-rounded
     // total (size + 16-byte header), zeroes the returned block so existing
-    // callers keep the bump allocator's zeroed-memory invariant, writes the
-    // header (tag = 1 custom, total) and returns chunk+16. A null return from
-    // the hook panics "out of memory". Before the #[global_allocator] factory
-    // returns (h_alloc_ready == 0), the bootstrap bump path below is used.
+    // callers keep the zeroed-memory invariant, writes the header (tag = 1
+    // custom, total) and returns chunk+16. A null return from the hook panics
+    // "out of memory". Before the #[global_allocator] factory returns
+    // (h_alloc_ready == 0), the region allocator below is used; GC is
+    // permanently disabled in custom-allocator programs (tag=1 blocks are not
+    // in any region and are never touched by the collector).
     {
         a.bind("h_rt_alloc");
         {
@@ -659,7 +738,7 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
             a.cbz(X0, customOom);
             a.mov(X19, X0);        // chunk
             // Zero the whole block: the runtime's pre-existing call sites rely
-            // on bump allocations being zero-initialized (fresh mmap pages).
+            // on allocations being zero-initialized.
             emitZeroBytes(a, X19, X20, X9, X10);
             a.movz(X9, 1);
             a.str(X9, X19, 0);     // tag = 1 (custom-allocated block)
@@ -675,11 +754,31 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
             a.b("h_rt_panic");
             a.bind(bootstrap);
         }
+        // ---- total = min 32, round16, then 4 KiB above 4096 --------------
         a.addi(X1, X0, 31);
         a.movz(X2, 4);
         a.lsrv(X1, X1, X2);
-        a.lslv(X1, X1, X2);  // total = (size + 16 + 15) & ~15
-        a.mov(X15, X1);       // keep total across the mmap syscall (X1 is length)
+        a.lslv(X1, X1, X2);
+        {
+            std::string minOk = a.newLabel("alloc_min_ok");
+            a.cmpi(X1, static_cast<uint32_t>(hgc::kMinTotal));
+            a.bcond(CS, minOk);
+            a.movz(X1, static_cast<uint16_t>(hgc::kMinTotal));
+            a.bind(minOk);
+        }
+        {
+            std::string small = a.newLabel("alloc_total_small");
+            // NB: cmpi only encodes a 12-bit immediate; 4096 must go through
+            // a register (cmpi(X1, 4096) would silently encode #0).
+            a.movImm(X2, hgc::kSmallMaxTotal);
+            a.cmp(X1, X2);
+            a.bcond(LS, small);
+            a.movImm(X2, 4095);
+            a.add(X1, X1, X2);
+            a.movImm(X2, ~4095ULL);
+            a.and_(X1, X1, X2);
+            a.bind(small);
+        }
         // ---- acquire global alloc lock (X10 = lock address) --------------
         a.movAbs(X10, H_RT_ALLOC_LOCK);
         std::string lockTry = a.newLabel("alloc_lock_try");
@@ -691,47 +790,291 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
         a.stlxr(X13, X11, X10);
         a.cbnz(X13, lockTry);
         // ---- critical section --------------------------------------------
-        // X10 still holds the lock address; no syscall has happened yet.
-        a.movAbs(X2, "h_heap_ptr");
+        // X1 = total, X10 = lock address.
+        // Lazy metadata: region table + free-list heads (mmap, never h_rt_alloc).
+        a.movAbs(X9, "h_gc_regions");
+        a.ldr(X9, X9, 0);
+        std::string metaOk = a.newLabel("alloc_meta_ok");
+        a.cbnz(X9, metaOk);
+        a.movAbs(X9, "h_gc_alloc_lr");
+        a.str(X30, X9, 0);
+        a.bl("h_gc_init_meta");
+        a.movAbs(X9, "h_gc_alloc_lr");
+        a.ldr(X30, X9, 0);
+        a.cbz(X0, metaOk);
+        // metadata mmap failed: release the lock and panic "out of memory".
+        a.movAbs(X10, H_RT_ALLOC_LOCK);
+        a.stlr(XZR, X10);
+        a.movAbs(X0, rt.msgOom);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+        a.bind(metaOk);
+        a.movAbs(X10, H_RT_ALLOC_LOCK);  // init_meta clobbers x10
+        // ---- GC trigger (under the lock, before deciding the allocation) --
+        a.movAbs(X9, "h_gc_alloc_bytes");
+        a.ldr(X11, X9, 0);
+        a.movAbs(X9, "h_gc_threshold");
+        a.ldr(X12, X9, 0);
+        a.cmp(X11, X12);
+        std::string noGc = a.newLabel("alloc_no_gc");
+        a.bcond(CC, noGc);
+        a.movAbs(X9, "h_gc_disabled");
+        a.ldr(X9, X9, 0);
+        a.cbnz(X9, noGc);
+        a.movAbs(X9, "h_gc_in_progress");
+        a.ldr(X9, X9, 0);
+        a.cbnz(X9, noGc);
+        a.movAbs(X9, "h_thread_count");
+        a.ldr(X9, X9, 0);
+        a.cbnz(X9, noGc);
+        a.movAbs(X9, "h_gc_alloc_lr");
+        a.str(X30, X9, 0);
+        a.bl("h_gc_collect");  // preserves x0..x30 (x1=total, x10=lock)
+        a.movAbs(X9, "h_gc_alloc_lr");
+        a.ldr(X30, X9, 0);
+        a.bind(noGc);
+        // ---- size class / free list --------------------------------------
+        std::string largePath = a.newLabel("alloc_large_total");
+        std::string hugePath = a.newLabel("alloc_huge_total");
+        std::string classReady = a.newLabel("alloc_class_ready");
+        std::string bumpPath = a.newLabel("alloc_bump");
+        std::string reuse = a.newLabel("alloc_reuse");
+        a.movImm(X2, hgc::kSmallMaxTotal);
+        a.cmp(X1, X2);
+        a.bcond(HI, largePath);
+        a.movz(X2, 4);
+        a.lsrv(X2, X1, X2);
+        a.subi(X2, X2, 1);
+        a.b(classReady);
+        a.bind(largePath);
+        a.movImm(X2, hgc::kLargeMaxTotal);
+        a.cmp(X1, X2);
+        a.bcond(HI, hugePath);
+        a.movz(X2, 12);
+        a.lsrv(X2, X1, X2);
+        a.addi(X2, X2, static_cast<uint32_t>(hgc::kLargeClassBase - 2));
+        a.bind(classReady);
+        // X2 = class index; head slot = h_gc_freelists + idx*8
+        a.movAbs(X3, "h_gc_freelists");
+        a.ldr(X3, X3, 0);
+        a.movz(X4, 3);
+        a.lslv(X2, X2, X4);
+        a.add(X2, X3, X2);
+        a.ldr(X3, X2, 0);  // head chunk
+        a.cbz(X3, bumpPath);
+        a.ldr(X5, X3, 24);  // owning region entry (cached in payload[8])
+        a.ldr(X4, X3, 16);  // next
+        a.str(X4, X2, 0);
+        a.b(reuse);
+        // >16 MiB: first-fit on the large-block list, no splitting.
+        a.bind(hugePath);
+        a.movAbs(X2, "h_gc_large_free");
         a.ldr(X3, X2, 0);
-        a.movAbs(X4, "h_heap_end");
-        a.ldr(X5, X4, 0);
-        a.add(X6, X3, X15);
-        a.cmp(X6, X5);
-        std::string have = a.newLabel("alloc_have");
-        std::string oom = a.newLabel("alloc_oom");
-        a.bcond(LS, have);
-        // New region: max(total, 16 MB)
-        a.movImm(X7, 16ULL * 1024 * 1024);
-        a.cmp(X15, X7);
-        a.csel(X7, X15, X7, HI);
+        a.movz(X4, 0);  // prev
+        std::string hugeLoop = a.newLabel("alloc_huge_loop");
+        std::string hugeFound = a.newLabel("alloc_huge_found");
+        std::string hugeHead = a.newLabel("alloc_huge_head");
+        std::string hugeUnlinked = a.newLabel("alloc_huge_unlinked");
+        a.bind(hugeLoop);
+        a.cbz(X3, bumpPath);
+        a.ldr(X5, X3, 8);  // block total
+        a.cmp(X5, X1);
+        a.bcond(CS, hugeFound);
+        a.mov(X4, X3);
+        a.ldr(X3, X3, 16);
+        a.b(hugeLoop);
+        a.bind(hugeFound);
+        a.ldr(X5, X3, 16);  // next
+        a.cbz(X4, hugeHead);
+        a.str(X5, X4, 16);
+        a.b(hugeUnlinked);
+        a.bind(hugeHead);
+        a.str(X5, X2, 0);
+        a.bind(hugeUnlinked);
+        a.ldr(X5, X3, 24);  // owning region entry
+        // ---- reuse block X3 with region entry X5 --------------------------
+        a.bind(reuse);
+        // Set the block-start bit again (the collector cleared it when the
+        // block was freed).
+        a.ldr(X6, X3, 8);    // block total (a huge first-fit block may be larger)
+        a.ldr(X7, X5, 0);    // region base
+        a.ldr(X8, X5, 32);   // block bitmap
+        a.sub(X4, X3, X7);
+        a.movz(X9, 3);
+        a.lsrv(X4, X4, X9);
+        a.movz(X9, 6);
+        a.lsrv(X7, X4, X9);
+        a.movz(X9, 3);
+        a.lslv(X7, X7, X9);
+        a.add(X8, X8, X7);
+        a.ldr(X9, X8, 0);
+        a.movImm(X7, 63);
+        a.and_(X7, X4, X7);
+        a.movz(X0, 1);
+        a.lslv(X0, X0, X7);
+        a.orr(X9, X9, X0);
+        a.str(X9, X8, 0);
+        // Zero the whole payload (total - 16 bytes, a multiple of 8).
+        a.addi(X0, X3, 16);
+        a.subi(X6, X6, 16);
+        a.add(X7, X0, X6);
+        a.mov(X8, X0);
+        std::string zeroLoop = a.newLabel("alloc_zero_loop");
+        std::string zeroDone = a.newLabel("alloc_zero_done");
+        a.bind(zeroLoop);
+        a.cmp(X8, X7);
+        a.bcond(CS, zeroDone);
+        a.str(XZR, X8, 0);
+        a.addi(X8, X8, 8);
+        a.b(zeroLoop);
+        a.bind(zeroDone);
+        a.movAbs(X7, "h_gc_alloc_bytes");
+        a.ldr(X8, X7, 0);
+        a.add(X8, X8, X1);
+        a.str(X8, X7, 0);
+        a.stlr(XZR, X10);
+        a.ret();
+        // ---- bump allocation ----------------------------------------------
+        a.bind(bumpPath);
+        a.movAbs(X2, "h_gc_cur_region");
+        a.ldr(X2, X2, 0);
+        std::string newRegion = a.newLabel("alloc_new_region");
+        a.cbz(X2, newRegion);
+        a.movAbs(X3, "h_heap_ptr");
+        a.ldr(X4, X3, 0);
+        a.movAbs(X5, "h_heap_end");
+        a.ldr(X6, X5, 0);
+        a.add(X7, X4, X1);
+        a.cmp(X7, X6);
+        std::string haveSpace = a.newLabel("alloc_have_space");
+        a.bcond(LS, haveSpace);
+        a.bind(newRegion);
+        // New region: size = max(16 MiB, roundUp(total, 4096)).
+        saveRegs(a, {X19, X20, X21, X22, X23});
+        a.mov(X19, X1);   // total
+        a.mov(X20, X10);  // lock address
+        a.movImm(X21, hgc::kRegionMinBytes);
+        std::string regSizeOk = a.newLabel("alloc_regsize_ok");
+        a.cmp(X19, X21);
+        a.bcond(LS, regSizeOk);
+        a.movImm(X22, 4095);
+        a.add(X21, X19, X22);
+        a.movImm(X22, ~4095ULL);
+        a.and_(X21, X21, X22);
+        a.bind(regSizeOk);
+        std::string regionFail = a.newLabel("alloc_region_fail");
+        // mmap the region.
         a.movz(X0, 0);
-        a.mov(X1, X7);
-        a.movz(X2, 3);      // PROT_READ | PROT_WRITE
-        a.movz(X3, 0x22);   // MAP_PRIVATE | MAP_ANONYMOUS
+        a.mov(X1, X21);
+        a.movz(X2, 3);
+        a.movz(X3, 0x22);
         a.movImm(X4, 0xFFFFFFFFFFFFFFFFULL);
         a.movz(X5, 0);
-        a.movz(X8, 222);    // mmap
+        a.movz(X8, 222);
         a.svc(0);
         a.movImm(X9, 0xFFFFFFFFFFFFF000ULL);
         a.cmp(X0, X9);
-        a.bcond(CS, oom);
-        a.mov(X3, X0);
-        a.add(X5, X0, X7);
-        a.movAbs(X2, "h_heap_ptr");
-        a.str(X3, X2, 0);
-        a.movAbs(X4, "h_heap_end");
-        a.str(X5, X4, 0);
-        a.add(X6, X3, X15);
-        // The mmap syscall may clobber caller-saved registers: recompute the
-        // lock address before releasing it on this (rare) expansion path.
-        a.movAbs(X10, H_RT_ALLOC_LOCK);
-        a.bind(have);
-        a.str(X6, X2, 0);
-        a.addi(X9, X3, 8);
-        a.str(X15, X9, 0);   // store total at [ret-8]
-        a.addi(X0, X3, 16);
-        a.stlr(XZR, X10);    // release the alloc lock (store 0)
+        a.bcond(CS, regionFail);
+        a.mov(X22, X0);  // region base
+        // mmap the block+mark bitmaps: 2 * (size/64) = size/32 bytes.
+        a.movz(X9, 5);
+        a.lsrv(X1, X21, X9);
+        a.movz(X0, 0);
+        a.movz(X2, 3);
+        a.movz(X3, 0x22);
+        a.movImm(X4, 0xFFFFFFFFFFFFFFFFULL);
+        a.movz(X5, 0);
+        a.movz(X8, 222);
+        a.svc(0);
+        a.movImm(X9, 0xFFFFFFFFFFFFF000ULL);
+        a.cmp(X0, X9);
+        a.bcond(CS, regionFail);
+        a.mov(X23, X0);  // block bitmap (second half is the mark bitmap)
+        // Fill a region-table slot.
+        a.movAbs(X9, "h_gc_region_count");
+        a.ldr(X10, X9, 0);
+        a.cmpi(X10, static_cast<uint32_t>(hgc::kRegionEntries));
+        a.bcond(CS, regionFail);
+        a.movAbs(X11, "h_gc_regions");
+        a.ldr(X12, X11, 0);
+        a.mov(X13, X10);
+        a.movz(X14, 6);
+        a.lslv(X13, X13, X14);
+        a.add(X13, X12, X13);  // entry
+        a.add(X14, X22, X21);  // region end
+        a.str(X22, X13, 0);
+        a.str(X14, X13, 8);
+        a.str(X22, X13, 16);  // top
+        a.str(X21, X13, 24);
+        a.str(X23, X13, 32);
+        a.movz(X15, 6);
+        a.lsrv(X15, X21, X15);  // bitmap bytes
+        a.add(X15, X23, X15);
+        a.str(X15, X13, 40);  // mark bitmap
+        a.addi(X10, X10, 1);
+        a.movAbs(X11, "h_gc_region_count");
+        a.str(X10, X11, 0);
+        a.movAbs(X11, "h_gc_cur_region");
+        a.str(X13, X11, 0);
+        a.movAbs(X11, "h_heap_ptr");
+        a.str(X22, X11, 0);
+        a.movAbs(X11, "h_heap_end");
+        a.str(X14, X11, 0);
+        // First block at the region base: bit 0 is the block-start bit.
+        a.ldr(X14, X23, 0);
+        a.movz(X15, 1);
+        a.orr(X14, X14, X15);
+        a.str(X14, X23, 0);
+        a.str(XZR, X22, 0);   // tag 0
+        a.str(X19, X22, 8);   // total
+        a.add(X14, X22, X19);
+        a.movAbs(X11, "h_heap_ptr");
+        a.str(X14, X11, 0);
+        a.str(X14, X13, 16);  // entry top
+        a.movAbs(X11, "h_gc_alloc_bytes");
+        a.ldr(X15, X11, 0);
+        a.add(X15, X15, X19);
+        a.str(X15, X11, 0);
+        a.addi(X0, X22, 16);
+        a.stlr(XZR, X20);
+        restoreRegs(a, {X19, X20, X21, X22, X23});
+        a.ret();
+        a.bind(regionFail);
+        a.stlr(XZR, X20);  // release the lock before panicking
+        restoreRegs(a, {X19, X20, X21, X22, X23});
+        a.movAbs(X0, rt.msgOom);
+        a.addi(X0, X0, 8);
+        a.b("h_rt_panic");
+        // Existing current region has room: X2 = entry, X4 = chunk, X7 = new top.
+        a.bind(haveSpace);
+        a.ldr(X3, X2, 0);   // base
+        a.ldr(X5, X2, 32);  // block bitmap
+        a.sub(X6, X4, X3);
+        a.movz(X8, 3);
+        a.lsrv(X6, X6, X8);
+        a.movz(X8, 6);
+        a.lsrv(X3, X6, X8);
+        a.movz(X8, 3);
+        a.lslv(X3, X3, X8);
+        a.add(X5, X5, X3);
+        a.ldr(X9, X5, 0);
+        a.movImm(X3, 63);
+        a.and_(X3, X6, X3);
+        a.movz(X8, 1);
+        a.lslv(X8, X8, X3);
+        a.orr(X9, X9, X8);
+        a.str(X9, X5, 0);
+        a.str(XZR, X4, 0);  // tag 0
+        a.str(X1, X4, 8);   // total
+        a.movAbs(X3, "h_heap_ptr");
+        a.str(X7, X3, 0);
+        a.str(X7, X2, 16);  // entry top
+        a.movAbs(X3, "h_gc_alloc_bytes");
+        a.ldr(X5, X3, 0);
+        a.add(X5, X5, X1);
+        a.str(X5, X3, 0);
+        a.addi(X0, X4, 16);
+        a.stlr(XZR, X10);
         a.ret();
         a.bind(lockBusy);
         a.clrex();
@@ -739,14 +1082,6 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
         a.ldr(X12, X10, 0);
         a.cbnz(X12, lockBusy);
         a.b(lockTry);
-        a.bind(oom);
-        // Release the lock before panicking: a worker-thread panic exits the
-        // thread, and other threads must not find the allocator locked forever.
-        a.movAbs(X10, H_RT_ALLOC_LOCK);
-        a.stlr(XZR, X10);
-        a.movAbs(X0, rt.msgOom);
-        a.addi(X0, X0, 8);
-        a.b("h_rt_panic");
     }
 
     // h_rt_realloc(x0 = old ptr, x1 = newsize) -> x0
@@ -846,6 +1181,13 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
     // total mmap length; returned pointer = chunk + 16.
     {
         a.bind("h_rt_raw_alloc");
+        // raw_alloc returns OS mappings outside the GC region table; user
+        // code may keep H pointers only inside those raw blocks, which the
+        // conservative scan does not cover. raw_alloc and GC therefore never
+        // coexist: the first raw_alloc call permanently disables collection.
+        a.movAbs(X9, "h_gc_disabled");
+        a.movz(X10, 1);
+        a.str(X10, X9, 0);
         std::string fail = a.newLabel("raw_alloc_fail");
         a.cmpi(X0, 0);
         a.bcond(LE, fail);
@@ -1707,12 +2049,24 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
         a.b("h_rt_panic");
     }
 
+    // Conservative mark-sweep collector helpers (h_gc_init_meta,
+    // h_gc_collect, h_gc_mark_word, h_gc_work_grow). See native_gc.hpp and
+    // docs/GC_DESIGN.md. They never call h_rt_alloc; the mark stack is
+    // mmap'd directly on demand.
+    hgc::emitNativeGcRuntime(a);
+
     return rt;
 }
 
 void emitNativeStart(a64::Asm& a, const NativeRuntimeHooks& hooks) {
     using namespace a64;
     a.bind("_start");
+    // Capture the main thread's initial stack pointer before any call, so
+    // the collector can scan the complete live stack [current SP, h_stack_top).
+    a.movAbs(X9, "h_stack_top");
+    // STR with Rt=31 stores XZR, not SP, so copy SP through a scratch reg.
+    a.addi(X10, SP, 0);
+    a.str(X10, X9, 0);
     // TPIDR_EL0 holds the current thread's ThreadState pointer (0 = main
     // thread) and h_rt_panic reads it with `mrs`. The kernel starts a fresh
     // process with TPIDR_EL0 == 0, but clear it explicitly at _start: the main

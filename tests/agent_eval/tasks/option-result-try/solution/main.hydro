@@ -1,0 +1,68 @@
+struct Pair { a: Int, b: Int }
+
+fn parse_num(label: String, s: String) -> Result<Int, String> {
+    match s.parse_int() {
+        Option::Some(v) => Result::Ok(v),
+        Option::None => Result::Err("bad " + label + ": " + s),
+    }
+}
+
+fn parse_pair(s: String) -> Result<Pair, String> {
+    let parts = s.split(",")
+    if parts.len() != 2 {
+        return Result::Err("missing comma: " + s)
+    }
+    let a = parse_num("left", parts[0])?
+    let b = parse_num("right", parts[1])?
+    Result::Ok(Pair { a: a, b: b })
+}
+
+fn checked_div(a: Int, b: Int) -> Result<Int, String> {
+    if b == 0 {
+        return Result::Err("divide by zero")
+    }
+    Result::Ok(a / b)
+}
+
+fn run(s: String) -> Result<Int, String> {
+    let p = parse_pair(s)?
+    checked_div(p.a, p.b)
+}
+
+fn describe(s: String) -> String {
+    match run(s) {
+        Result::Ok(v) => "ok:" + str(v),
+        Result::Err(e) => "err:" + e,
+    }
+}
+
+fn first_plus(arr: Array<Int>) -> Option<Int> {
+    let x = arr.first()?
+    Option::Some(x + 1)
+}
+
+fn parse_first(items: Array<String>) -> Option<Int> {
+    for item in items {
+        if let Option::Some(n) = item.parse_int() {
+            return Option::Some(n * 2)
+        }
+    }
+    Option::None
+}
+
+fn main() -> Int {
+    for s in ["12,3", "12,0", "12", "x,5", "12,x"] {
+        println("{} -> {}", s, describe(s))
+    }
+    let o1 = Option::Some(21)
+    let none: Option<Int> = Option::None
+    println("opt={} {} {} {}", o1.map(|x| x * 2), o1.and_then(|x| Option::Some(x + 1)), none.unwrap_or(99), none.is_none())
+    println("first_plus={} {}", first_plus( [10, 20]), first_plus( []))
+    println("parse_first={} {}", parse_first( ["x", "7", "8"]), parse_first( []))
+    let ok: Result<Int, String> = Result::Ok(5)
+    let err: Result<Int, String> = Result::Err("boom")
+    println("map={} map_err={} unwrap_or={}", ok.map(|x| x + 1), err.map_err(|e| "E:" + e), err.unwrap_or(-1))
+    println("unwrap={} unwrap_err={}", ok.unwrap(), err.unwrap_err())
+    println("flags={} {} {} {}", ok.is_ok(), err.is_err(), ok.is_err(), err.is_ok())
+    0
+}

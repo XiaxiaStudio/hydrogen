@@ -1,0 +1,68 @@
+// GC reuse / zero-initialization: filled_array(false, n) relies on the runtime
+// handing out zeroed payload words (it only sets the bits of `true` fills).
+// First fill the 8 MiB threshold with true-filled Bool arrays, drop them and
+// force collections; then allocate false-filled arrays of the same sizes and
+// verify every element is false. Also checks Option::None values and Array
+// contents after the same churn.
+fn churn(n: Int) -> Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        let g = [i, i + 1, i + 2, i + 3]
+        acc += g[1]
+        i += 1
+    }
+    acc
+}
+
+fn main() {
+    // Phase 1: dirty a large number of same-size Bool arrays with all-true bits.
+    var i = 0
+    while i < 60000 {
+        let t = filled_array(true, 256)
+        if !t[0] || !t[255] {
+            println("bad true fill")
+        }
+        i += 1
+    }
+    // Force at least one collection so those blocks land on the free lists.
+    let acc = churn(400000)
+    // Phase 2: false-filled arrays must read back all false from reused blocks.
+    var bad = 0
+    var trues = 0
+    i = 0
+    while i < 60000 {
+        let f = filled_array(false, 256)
+        var j = 0
+        while j < 256 {
+            if f[j] {
+                bad += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    // Reuse all-true arrays again, then a mixed true/false pattern.
+    i = 0
+    while i < 20000 {
+        let t = filled_array(true, 256)
+        if t[7] && t[200] {
+            trues += 1
+        }
+        i += 1
+    }
+    let acc2 = churn(300000)
+    let opts: Array<Option<Int>> = [Option::None, Option::Some(7), Option::None, Option::Some(9)]
+    var present = 0
+    var sum = 0
+    for o in opts {
+        match o {
+            Option::Some(v) => {
+                present += 1
+                sum += v
+            }
+            Option::None => {}
+        }
+    }
+    println("bad={} trues={} present={} sum={} acc={} acc2={}", bad, trues, present, sum, acc, acc2)
+}

@@ -1,0 +1,7 @@
+argc=4
+args=alpha|3|5
+sum=8
+mode=release
+missing_env=true
+stdin_lines=3 stdin_sum=60 first=10
+eof=true

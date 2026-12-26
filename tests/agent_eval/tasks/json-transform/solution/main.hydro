@@ -1,0 +1,51 @@
+fn describe_orders(text: String) -> String {
+    match json_parse(text) {
+        Result::Err(_) => "invalid json",
+        Result::Ok(root) => {
+            let orders = match root.get("orders").and_then(|j| j.as_array()) {
+                Option::Some(a) => a,
+                Option::None => { return "missing orders" }
+            }
+            var total = 0
+            var names: Array<String> = []
+            var active = 0
+            for o in orders {
+                let qty = o.get("qty").and_then(|j| j.as_int()).unwrap_or(0)
+                let price = o.get("price").and_then(|j| j.as_int()).unwrap_or(0)
+                total += qty * price
+                names.push(o.get("name").and_then(|j| j.as_string()).unwrap_or("?"))
+                if o.get("active").and_then(|j| j.as_bool()).unwrap_or(false) {
+                    active += 1
+                }
+            }
+            let summary = json_object(Map {
+                    "active": json_int(active),
+                    "avg": json_float(float(total) / float(orders.len())),
+                    "count": json_int(orders.len()),
+                    "names": json_array(names.map(|n| json_string(n))),
+                    "ok": json_bool(true),
+                    "total": json_int(total),
+                })
+            json_stringify(summary)
+        }
+    }
+}
+
+fn main() -> Int {
+    let text = "{\"orders\":[{\"name\":\"pen\",\"qty\":2,\"price\":10,\"active\":true},{\"name\":\"ink\",\"qty\":1,\"price\":25,\"active\":false},{\"name\":\"pad\",\"qty\":3,\"price\":5,\"active\":true}],\"store\":\"H\"}"
+    println("summary={}", describe_orders(text))
+    println("invalid={}", describe_orders("{bad}"))
+    println("missing={}", describe_orders("{}"))
+    let root = json_parse(text).unwrap()
+    println("store={} orders={}", root.get("store").unwrap().as_string().unwrap(), root.len())
+    let first = root.get("orders").unwrap().at(0).unwrap()
+    println("first={} qty={} active={}", first.get("name").unwrap().as_string().unwrap(),
+        first.get("qty").unwrap().as_int().unwrap(), first.get("active").unwrap().as_bool().unwrap())
+    let built = json_object(Map { "b": json_int(2), "a": json_array( [json_int(1), json_string("x"), json_null()]) })
+    println("built={}", json_stringify(built))
+    println("pretty={}", json_object(Map { "a": json_array( [json_int(1), json_bool(false)]) }).to_pretty())
+    let unicode = json_parse("\"caf\\u00e9\"").unwrap().as_string().unwrap()
+    println("unicode={} bytes={}", unicode, unicode.len())
+    println("coerce={} {}", json_int(7).as_float(), json_float(1.5).as_int())
+    0
+}

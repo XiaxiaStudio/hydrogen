@@ -22,6 +22,8 @@ import "png.hydro"
 import "bmp.hydro"
 
 // Draw command.  Image indices refer to the `images` array passed to the renderer.
+/// 绘图命令（值类型）。图像下标指向传给渲染器的 `images` 数组。
+/// 用 `gfx_*` 构造函数创建命令，再传给 `gfx_render` / `gfx_window_present`。
 enum GfxCmd {
     Clear(Int),
     FillRect(Int, Int, Int, Int, Int),
@@ -36,22 +38,27 @@ enum GfxCmd {
 }
 
 // Command builders (cheap pure functions; push the result into a command list).
+/// 帧缓冲清屏命令：把所有像素设为 `color`（0xAARRGGBB）。
 fn gfx_clear(color: Int) -> GfxCmd {
     GfxCmd::Clear(color)
 }
 
+/// 实心矩形命令：左上角 (x, y)，宽 w、高 h，颜色 `color`。
 fn gfx_fill_rect(x: Int, y: Int, w: Int, h: Int, color: Int) -> GfxCmd {
     GfxCmd::FillRect(x, y, w, h, color)
 }
 
+/// 矩形边框命令（1 像素宽，四条边）。
 fn gfx_draw_rect(x: Int, y: Int, w: Int, h: Int, color: Int) -> GfxCmd {
     GfxCmd::DrawRect(x, y, w, h, color)
 }
 
+/// 直线命令（Bresenham，包含两端点）。
 fn gfx_draw_line(x0: Int, y0: Int, x1: Int, y1: Int, color: Int) -> GfxCmd {
     GfxCmd::DrawLine(x0, y0, x1, y1, color)
 }
 
+/// 单像素命令。
 fn gfx_draw_pixel(x: Int, y: Int, color: Int) -> GfxCmd {
     GfxCmd::DrawPixel(x, y, color)
 }
@@ -66,14 +73,17 @@ fn gfx_blit_scaled(
     GfxCmd::BlitScaled(img, sx, sy, sw, sh, dx, dy, dw, dh)
 }
 
+/// 文本命令：8×8 位图字体（ASCII 32..126），`scale` 为整数放大倍数（≥1）。
 fn gfx_text(x: Int, y: Int, text: String, color: Int, scale: Int) -> GfxCmd {
     GfxCmd::Text(x, y, text, color, scale)
 }
 
+/// 设置裁剪矩形（后续图元裁剪到该区域）。
 fn gfx_set_clip(x: Int, y: Int, w: Int, h: Int) -> GfxCmd {
     GfxCmd::SetClip(x, y, w, h)
 }
 
+/// 恢复裁剪区域为整个画布。
 fn gfx_reset_clip() -> GfxCmd {
     GfxCmd::ResetClip
 }
@@ -108,6 +118,9 @@ fn gfx_clip_rect(x0: Int, y0: Int, x1: Int, y1: Int, w: Int, h: Int) -> Array<In
 // Core rasterizer: copy `base` pixels and apply `cmds` in order.
 // `images` supplies sources for Blit / BlitScaled.  Initial clip region is
 // (clip_x, clip_y, clip_w, clip_h); SetClip/ResetClip commands update it.
+/// 核心软件光栅化：在像素数组 `px`（w*h 个 0xAARRGGBB Int）上按顺序执行 `cmds`。
+/// 返回新的像素数组；初始裁剪区为 (clip_x, clip_y, clip_w, clip_h)。
+/// 纯函数，不修改传入的 `px`。
 fn gfx_rasterize_pixels(
     base: Array<Int>,
     w: Int,
@@ -476,6 +489,9 @@ fn gfx_rasterize_pixels(
 }
 
 // Render a command list into a fresh framebuffer filled with `bg`.
+/// 把命令列表渲染成一张新的 Canvas（背景 `bg`）。
+/// 每次调用都会分配新像素数组（bump allocator 不回收）——长运行循环请改用常驻
+/// Canvas + 直接写像素，参见 examples/gui_demo.hydro 的零分配渲染路径。
 fn gfx_render(
     w: Int, h: Int, bg: Int, cmds: Array<GfxCmd>, images: Array<Image>,
 ) -> Canvas {
@@ -484,6 +500,7 @@ fn gfx_render(
 }
 
 // Render a command list and return the deterministic pixel hash.
+/// 渲染命令列表并返回像素的确定性哈希（用于无头像素测试）。
 fn gfx_render_hash(w: Int, h: Int, bg: Int, cmds: Array<GfxCmd>, images: Array<Image>) -> Int {
     let c = gfx_render(w, h, bg, cmds, images)
     gfx_hash_pixels(c.w, c.h, c.pixels)
@@ -493,6 +510,8 @@ fn gfx_render_hash(w: Int, h: Int, bg: Int, cmds: Array<GfxCmd>, images: Array<I
 // Canvas value type
 // ---------------------------------------------------------------------------
 
+/// Canvas 值类型：宽 w、高 h、像素数组 `pixels`（0xAARRGGBB Int）与当前裁剪矩形。
+/// 值语义：复制/传参会深拷贝像素数组。
 struct Canvas {
     w: Int,
     h: Int,
@@ -673,6 +692,7 @@ fn canvas_run(self: Canvas, cmds: Array<GfxCmd>, images: Array<Image>) -> Canvas
 }
 
 // Binary PPM (P6) encoder: "P6\n<w> <h>\n255\n" followed by RGB bytes.
+/// 把像素数组编码为 PPM (P6) 字节（返回 0..255 的 Int 数组）。
 fn gfx_ppm_encode(img: Image) -> Array<Int> {
     let header = "P6\n" + str(img.w) + " " + str(img.h) + "\n255\n"
     var out: Array<Int> = []

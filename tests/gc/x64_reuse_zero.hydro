@@ -1,0 +1,28 @@
+// Reuse zero-initialization: phase 1 fills a variety of size classes with
+// non-zero payloads (strings, arrays, Map headers, Map entry arrays) and
+// forces multiple collections so those blocks land on the free lists.  Phase 2
+// creates fresh objects whose headers/slots must read as zeroed.
+fn main() {
+    for i in 0..4000 {
+        let s = "payload-" + str(i % 1000) + "-" + "x".repeat(2000)
+        let a = [i, i + 1, i + 2, i + 3, i + 4, i + 5]
+        let m = Map { "first": i, "second": i + 1, "third": i + 2, "fourth": i + 3 }
+        let m2: Map<String, String> = Map { "k": s }
+        if a[5] != i + 5 || m["fourth"] != i + 3 || m2.len() != 1 {
+            println("BAD PHASE1 {}", i)
+        }
+    }
+    let empty: Map<String, Int> = Map {}
+    println("empty_len={} empty={} get={}", empty.len(), empty.is_empty(), empty.get("first"))
+    let fresh: Map<String, Int> = Map { "x": 1 }
+    println("fresh={}", fresh)
+    var arr: Array<Int> = []
+    println("arr_len={} arr_empty={}", arr.len(), arr.is_empty())
+    arr.push(42)
+    arr.push(43)
+    println("arr={}", arr)
+    let text = "hello" + " " + "world"
+    println("text={} len={}", text, text.len())
+    let opt: Option<Int> = Option::None
+    println("none={} some={}", opt.is_none(), Option::Some(9).unwrap())
+}

@@ -1,7 +1,10 @@
+#include "docgen.hpp"
+#include "explain.hpp"
 #include "fmt.hpp"
 #include "lexer.hpp"
 #include "lsp.hpp"
 #include "manifest.hpp"
+#include "mcp.hpp"
 #include "native_codegen.hpp"
 #include "native_ffi.hpp"
 #include "parser.hpp"
@@ -457,11 +460,17 @@ void printUsage(std::ostream& os) {
        << "Usage:\n"
        << "  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n"
        << "  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n"
-       << "  hydrogen check [file.hydro]\n"
+       << "  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n"
        << "  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n"
-       << "  hydrogen new <name>\n"
+       << "  hydrogen check [file.hydro] [--message-format human|json]\n"
+       << "  hydrogen new <name> [--template basic|cli|lib]\n"
        << "  hydrogen init\n"
        << "  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n"
+       << "  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n"
+       << "  hydrogen explain [--list] [--json] <code|topic>\n"
+       << "  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n"
+       << "  hydrogen doctor\n"
+       << "  hydrogen mcp\n"
        << "  hydrogen lsp\n"
        << "  hydrogen version\n"
        << "  hydrogen help\n\n"
@@ -482,15 +491,16 @@ void printUsage(std::ostream& os) {
        << "an x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\n"
        << "qemu-x86_64-static binary (otherwise run reports an error). check/fmt are\n"
        << "target-independent and always use the syntax/sema front end.\n\n"
-       << "x86_64-windows output is a PE32+ console executable importing KERNEL32 and\n"
-       << "SHELL32; print/println/eprintln, panic/assert/exit, strings/arrays/format/\n"
-       << "math/parse/Map/Json and args()/stdin/files/env/time/exec/threads/TLS/\n"
-       << "Channel/JoinHandle work, and --test-mode builds the test-block runner\n"
-       << "(worker per test; FAILED lines on stderr, summary on stdout). extern \"C\" FFI\n"
-       << "loads DLLs dynamically through KERNEL32 (LoadLibraryW/GetProcAddress) with the\n"
-       << "Win64 ABI; sync primitives, atomics, raw pointers and net are not supported\n"
-       << "yet; `run` cannot run a PE on this host (build it and run it on Windows, e.g.\n"
-       << "with tests/tools/remote_run.py).\n\n"
+       << "x86_64-windows output is a PE32+ console executable; print/println/eprintln,\n"
+       << "panic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\n"
+       << "files/env/time/exec, threads/TLS/Channel/JoinHandle, TCP/DNS/IPv6 (Winsock2),\n"
+       << "and --test-mode work. extern \"C\" FFI loads DLLs dynamically through KERNEL32\n"
+       << "(LoadLibraryW/GetProcAddress) with the Win64 ABI; unsafe/raw pointers/volatile/\n"
+       << "layout (addr_of/repr/size_of) are supported. Still rejected on this target:\n"
+       << "array patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\n"
+       << "and no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\n"
+       << "`run` cannot run a PE on this host (build it and run it on Windows, e.g. with\n"
+       << "tests/tools/remote_run.py).\n\n"
        << "FFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n"
        << "--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\n"
        << "located DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n"
@@ -512,6 +522,22 @@ bool parseBuildFlag(const std::string& arg, BuildOptions& opts) {
 
 bool parseSharedOption(const std::vector<std::string>& args, size_t& i, BuildOptions& opts) {
     const std::string& a = args[i];
+    if (a == "--message-format") {
+        if (i + 1 >= args.size())
+            throw std::runtime_error("--message-format requires a value (human|json)");
+        std::string v = args[++i];
+        if (v != "human" && v != "json")
+            throw std::runtime_error("unknown --message-format '" + v + "' (expected human or json)");
+        setDiagnosticFormat(v);
+        return true;
+    }
+    if (a.rfind("--message-format=", 0) == 0) {
+        std::string v = a.substr(17);
+        if (v != "human" && v != "json")
+            throw std::runtime_error("unknown --message-format '" + v + "' (expected human or json)");
+        setDiagnosticFormat(v);
+        return true;
+    }
     if (a == "--backend") {
         if (i + 1 >= args.size()) throw std::runtime_error("--backend requires a value (native)");
         std::string v = args[++i];
@@ -803,17 +829,151 @@ int cmdTest(const std::vector<std::string>& args) {
     return 0;
 }
 
+void writeTemplateCli(const fs::path& dir, const std::string& name) {
+    writeTextFile(dir / "src" / "main.hydro",
+        "// " + name + " - Hydrogen CLI template (generated by `hydrogen new --template cli`).\n"
+        "// Run: hydrogen run -- --name world\n"
+        "//      hydrogen test\n"
+        "\n"
+        "fn usage() -> Unit {\n"
+        "    println(\"usage: {} [--name NAME] <words...>\", \"app\");\n"
+        "    println(\"  --name NAME   greeting name (default: world)\");\n"
+        "    println(\"  --help        show this help\");\n"
+        "}\n"
+        "\n"
+        "fn greeting(who: String) -> String {\n"
+        "    \"Hello, \" + who + \"!\"\n"
+        "}\n"
+        "\n"
+        "fn main() -> Int {\n"
+        "    let argv = args();\n"
+        "    var who = \"world\";\n"
+        "    var words: Array<String> = [];\n"
+        "    var i = 1; // args()[0] is the program path\n"
+        "    while i < argv.len() {\n"
+        "        let a = argv[i];\n"
+        "        if a == \"--help\" || a == \"-h\" {\n"
+        "            usage();\n"
+        "            return 0;\n"
+        "        } else if a == \"--name\" && i + 1 < argv.len() {\n"
+        "            i += 1;\n"
+        "            who = argv[i];\n"
+        "        } else {\n"
+        "            words.push(a);\n"
+        "        }\n"
+        "        i += 1;\n"
+        "    }\n"
+        "    println(\"{}\", greeting(who));\n"
+        "    if words.len() > 0 {\n"
+        "        println(\"you said: {}\", words.join(\" \"));\n"
+        "    }\n"
+        "    0\n"
+        "}\n"
+        "\n"
+        "test \"greeting\" {\n"
+        "    assert(greeting(\"H\") == \"Hello, H!\");\n"
+        "}\n");
+}
+
+void writeTemplateLib(const fs::path& dir, const std::string& name) {
+    (void)name;
+    writeTextFile(dir / "src" / "lib.hydro",
+        "// Reusable library module: import \"lib.hydro\" from main/tests.\n"
+        "\n"
+        "struct Point {\n"
+        "    x: Int,\n"
+        "    y: Int,\n"
+        "}\n"
+        "\n"
+        "impl Point {\n"
+        "    fn sum(self) -> Int {\n"
+        "        self.x + self.y\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "fn add(a: Int, b: Int) -> Int {\n"
+        "    a + b\n"
+        "}\n"
+        "\n"
+        "fn average(xs: Array<Int>) -> Option<Float> {\n"
+        "    if xs.len() == 0 {\n"
+        "        return Option::None;\n"
+        "    }\n"
+        "    var total = 0;\n"
+        "    var i = 0;\n"
+        "    while i < xs.len() {\n"
+        "        total += xs[i];\n"
+        "        i += 1;\n"
+        "    }\n"
+        "    Option::Some(total.to_float() / xs.len().to_float())\n"
+        "}\n");
+    writeTextFile(dir / "src" / "main.hydro",
+        "import \"lib.hydro\";\n"
+        "\n"
+        "fn main() -> Int {\n"
+        "    let p = Point { x: 3, y: 4 };\n"
+        "    println(\"point sum = {}\", p.sum());\n"
+        "    println(\"add = {}\", add(2, 3));\n"
+        "    match average([2, 4, 6]) {\n"
+        "        Option::Some(v) => println(\"average = {}\", v),\n"
+        "        Option::None => println(\"average = <empty>\"),\n"
+        "    }\n"
+        "    0\n"
+        "}\n");
+    writeTextFile(dir / "tests" / "test_blocks" / "basic.hydro",
+        "import \"../../src/lib.hydro\";\n"
+        "\n"
+        "test \"add\" {\n"
+        "    assert(add(2, 3) == 5);\n"
+        "}\n"
+        "\n"
+        "test \"point sum\" {\n"
+        "    let p = Point { x: 10, y: 20 };\n"
+        "    assert(p.sum() == 30);\n"
+        "}\n"
+        "\n"
+        "test \"average empty\" {\n"
+        "    assert(average([]).is_none());\n"
+        "}\n");
+}
+
 int cmdNew(const std::vector<std::string>& args) {
-    if (args.size() != 1) {
+    std::string tmpl = "basic";
+    std::vector<std::string> rest;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--template" || a == "-t") {
+            if (i + 1 >= args.size()) {
+                std::cerr << "hydrogen: " << a << " requires a value (basic|cli|lib)\n";
+                return 2;
+            }
+            tmpl = args[++i];
+        } else if (a.rfind("--template=", 0) == 0) {
+            tmpl = a.substr(11);
+        } else if (!a.empty() && a[0] == '-') {
+            std::cerr << "hydrogen: unknown new option '" << a << "'\n";
+            return 2;
+        } else {
+            rest.push_back(a);
+        }
+    }
+    if (rest.size() != 1) {
         std::cerr << "hydrogen: new requires exactly one project name/path\n";
         return 2;
     }
-    fs::path dir = fs::path(args[0]);
+    if (tmpl != "basic" && tmpl != "cli" && tmpl != "lib") {
+        std::cerr << "hydrogen: unknown template '" << tmpl << "' (expected basic, cli, or lib)\n";
+        return 2;
+    }
+    fs::path dir = fs::path(rest[0]);
     if (!dir.is_absolute()) dir = fs::current_path() / dir;
     std::string name = dir.filename().string();
     createNewProject(dir, name);
-    std::cout << "created project " << name << " in " << dir.string() << "\n";
+    if (tmpl == "cli") writeTemplateCli(dir, name);
+    if (tmpl == "lib") writeTemplateLib(dir, name);
+    std::cout << "created " << tmpl << " project " << name << " in " << fs::absolute(dir).string() << "\n";
     std::cout << "  cd " << dir.string() << " && hydrogen run\n";
+    std::cout << "  cd " << dir.string() << " && hydrogen test\n";
     return 0;
 }
 
@@ -937,6 +1097,547 @@ int cmdFmt(const std::vector<std::string>& args) {
     return failures ? 1 : 0;
 }
 
+
+struct TourLesson {
+    const char* id;
+    const char* title;
+    const char* prompt;
+    const char* starter;
+    const char* solution;
+    const char* expected;
+    bool testMode;
+};
+
+const std::vector<TourLesson>& tourLessons() {
+    static const std::vector<TourLesson> lessons = {
+        {"hello",
+         "Lesson 1: Hello, Hydrogen",
+         "用 println 打印一行文字。\n目标：让程序输出 `Hello, Hydrogen!`（注意大小写与感叹号）。",
+         "fn main() {\n    println(\"Hello, World!\")\n}\n",
+         "fn main() {\n    println(\"Hello, Hydrogen!\")\n}\n",
+         "Hello, Hydrogen!", false},
+        {"variables",
+         "Lesson 2: let / var 与算术",
+         "`let` 只读、`var` 可重新赋值。\n目标：把 b 改成 6，使程序输出 `7 * 6 = 42`。",
+         "fn main() {\n    let a = 7\n    let b = 5\n    println(\"{} * {} = {}\", a, b, a * b)\n}\n",
+         "fn main() {\n    let a = 7\n    let b = 6\n    println(\"{} * {} = {}\", a, b, a * b)\n}\n",
+         "7 * 6 = 42", false},
+        {"functions",
+         "Lesson 3: 函数与返回值",
+         "函数体最后一个表达式（不带分号）就是返回值。\n目标：修正 `add`，让程序输出 `3 + 4 = 7`。",
+         "fn add(a: Int, b: Int) -> Int {\n    a - b\n}\n\nfn main() {\n    println(\"3 + 4 = {}\", add(3, 4))\n}\n",
+         "fn add(a: Int, b: Int) -> Int {\n    a + b\n}\n\nfn main() {\n    println(\"3 + 4 = {}\", add(3, 4))\n}\n",
+         "3 + 4 = 7", false},
+        {"conditionals",
+         "Lesson 4: if / else if / else",
+         "`if` 是表达式，每个分支返回同类型的值。\n目标：补全 `classify` 使 0 输出 `zero`。\n期望输出三行：neg、zero、pos。",
+         "fn classify(n: Int) -> String {\n    if n < 0 {\n        \"neg\"\n    } else {\n        \"pos\"\n    }\n}\n\nfn main() {\n    let xs = [-2, 0, 5]\n    var i = 0\n    while i < xs.len() {\n        println(\"{}\", classify(xs[i]))\n        i += 1\n    }\n}\n",
+         "fn classify(n: Int) -> String {\n    if n < 0 {\n        \"neg\"\n    } else if n == 0 {\n        \"zero\"\n    } else {\n        \"pos\"\n    }\n}\n\nfn main() {\n    let xs = [-2, 0, 5]\n    var i = 0\n    while i < xs.len() {\n        println(\"{}\", classify(xs[i]))\n        i += 1\n    }\n}\n",
+         "neg\nzero\npos", false},
+        {"loops",
+         "Lesson 5: while 循环与数组",
+         "数组下标从 0 开始，`xs.len()` 是元素个数。\n目标：修正循环边界，使输出 `sum = 15`。",
+         "fn main() {\n    let xs = [1, 2, 3, 4, 5]\n    var sum = 0\n    var i = 0\n    while i < xs.len() - 1 {\n        sum += xs[i]\n        i += 1\n    }\n    println(\"sum = {}\", sum)\n}\n",
+         "fn main() {\n    let xs = [1, 2, 3, 4, 5]\n    var sum = 0\n    var i = 0\n    while i < xs.len() {\n        sum += xs[i]\n        i += 1\n    }\n    println(\"sum = {}\", sum)\n}\n",
+         "sum = 15", false},
+        {"strings",
+         "Lesson 6: 字符串方法",
+         "字符串是 UTF-8 字节序列，`len()` 返回字节数。\n目标：让程序输出 `HYDROGEN (8)`（大写 + 字节长度）。",
+         "fn main() {\n    let s = \"Hydrogen\"\n    println(\"{} ({})\", s, s.len())\n}\n",
+         "fn main() {\n    let s = \"Hydrogen\"\n    println(\"{} ({})\", s.to_upper(), s.len())\n}\n",
+         "HYDROGEN (8)", false},
+        {"structs",
+         "Lesson 7: 结构体与方法",
+         "`impl` 为类型添加方法，`self` 是接收者。\n目标：修正 `sum`，使输出 `point = (3, 4), sum = 7`。",
+         "struct Point {\n    x: Int,\n    y: Int,\n}\n\nimpl Point {\n    fn sum(self) -> Int {\n        self.x\n    }\n}\n\nfn main() {\n    let p = Point { x: 3, y: 4 }\n    println(\"point = ({}, {}), sum = {}\", p.x, p.y, p.sum())\n}\n",
+         "struct Point {\n    x: Int,\n    y: Int,\n}\n\nimpl Point {\n    fn sum(self) -> Int {\n        self.x + self.y\n    }\n}\n\nfn main() {\n    let p = Point { x: 3, y: 4 }\n    println(\"point = ({}, {}), sum = {}\", p.x, p.y, p.sum())\n}\n",
+         "point = (3, 4), sum = 7", false},
+        {"enums",
+         "Lesson 8: 枚举与 match",
+         "`match` 必须穷尽所有变体；`Square(s)` 把负载绑定到 s。\n目标：修正 area，使输出两行：25 和 12。",
+         "enum Shape {\n    Square(Int),\n    Rect(Int, Int),\n}\n\nfn area(sh: Shape) -> Int {\n    match sh {\n        Shape::Square(s) => s,\n        Shape::Rect(w, h) => w * h,\n    }\n}\n\nfn main() {\n    println(\"{}\", area(Shape::Square(5)))\n    println(\"{}\", area(Shape::Rect(3, 4)))\n}\n",
+         "enum Shape {\n    Square(Int),\n    Rect(Int, Int),\n}\n\nfn area(sh: Shape) -> Int {\n    match sh {\n        Shape::Square(s) => s * s,\n        Shape::Rect(w, h) => w * h,\n    }\n}\n\nfn main() {\n    println(\"{}\", area(Shape::Square(5)))\n    println(\"{}\", area(Shape::Rect(3, 4)))\n}\n",
+         "25\n12", false},
+        {"options",
+         "Lesson 9: Option、match 与 ?",
+         "`Option<T>` 表示可能缺失的值；`?` 在 None 时提前返回。\n目标：修正 `quarter`，使 20 -> 5、10 -> none。\n期望输出两行：5、none。",
+         "fn half(n: Int) -> Option<Int> {\n    if n % 2 == 0 {\n        Option::Some(n / 2)\n    } else {\n        Option::None\n    }\n}\n\nfn quarter(n: Int) -> Option<Int> {\n    half(n)\n}\n\nfn show(o: Option<Int>) -> String {\n    match o {\n        Option::Some(v) => str(v),\n        Option::None => \"none\",\n    }\n}\n\nfn main() {\n    println(\"{}\", show(quarter(20)))\n    println(\"{}\", show(quarter(10)))\n}\n",
+         "fn half(n: Int) -> Option<Int> {\n    if n % 2 == 0 {\n        Option::Some(n / 2)\n    } else {\n        Option::None\n    }\n}\n\nfn quarter(n: Int) -> Option<Int> {\n    let h = half(n)?\n    half(h)\n}\n\nfn show(o: Option<Int>) -> String {\n    match o {\n        Option::Some(v) => str(v),\n        Option::None => \"none\",\n    }\n}\n\nfn main() {\n    println(\"{}\", show(quarter(20)))\n    println(\"{}\", show(quarter(10)))\n}\n",
+         "5\nnone", false},
+        {"tests",
+         "Lesson 10: 写测试",
+         "`test \"名称\" { assert(条件) }` 定义一个测试；`hydrogen test file.hydro` 运行它们。\n目标：修正 `square`，让 `hydrogen test` 全部通过。",
+         "fn square(n: Int) -> Int {\n    n * n\n}\n\ntest \"square\" {\n    assert(square(4) == 15)\n}\n\nfn main() {\n    println(\"{}\", square(4))\n}\n",
+         "fn square(n: Int) -> Int {\n    n * n\n}\n\ntest \"square\" {\n    assert(square(4) == 16)\n}\n\nfn main() {\n    println(\"{}\", square(4))\n}\n",
+         "all tests pass", true},
+    };
+    return lessons;
+}
+
+std::string shellQuote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out.push_back(c);
+    }
+    out += "'";
+    return out;
+}
+
+int runCapture(const std::string& self, const std::vector<std::string>& args, const fs::path& dir,
+               std::string& outText, std::string& errText) {
+    fs::path outPath = dir / ".tour-out.txt";
+    fs::path errPath = dir / ".tour-err.txt";
+    std::string cmd = shellQuote(self);
+    for (const auto& a : args) cmd += " " + shellQuote(a);
+    cmd += " > " + shellQuote(outPath.string()) + " 2> " + shellQuote(errPath.string());
+    int rc = std::system(cmd.c_str());
+    auto slurp = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        return ss.str();
+    };
+    outText = slurp(outPath);
+    errText = slurp(errPath);
+    std::error_code ec;
+    fs::remove(outPath, ec);
+    fs::remove(errPath, ec);
+    if (rc == -1) return 127;
+    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
+    return 1;
+}
+
+std::string currentExePath() {
+    std::error_code ec;
+    fs::path p = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && !p.empty()) return p.string();
+    return "";
+}
+
+int cmdTour(const std::vector<std::string>& args) {
+    bool list = false;
+    bool selfTest = false;
+    int startLesson = 1;
+    fs::path dir = fs::current_path() / "hydrogen-tour";
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--list" || a == "-l") {
+            list = true;
+        } else if (a == "--self-test") {
+            selfTest = true;
+        } else if (a == "--lesson" || a == "-n") {
+            if (i + 1 >= args.size()) {
+                std::cerr << "hydrogen: --lesson requires a number\n";
+                return 2;
+            }
+            try {
+                startLesson = std::stoi(args[++i]);
+            } catch (...) {
+                std::cerr << "hydrogen: invalid --lesson value\n";
+                return 2;
+            }
+        } else if (a == "--dir") {
+            if (i + 1 >= args.size()) {
+                std::cerr << "hydrogen: --dir requires a path\n";
+                return 2;
+            }
+            dir = args[++i];
+        } else if (a == "--help" || a == "-h") {
+            std::cout << "Usage: hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n"
+                      << "Interactive lessons: edit the generated .hydro file, press Enter to check,\n"
+                      << "type 's' to skip and 'q' to quit. --list shows the lesson list;\n"
+                      << "--self-test verifies every built-in reference solution.\n";
+            return 0;
+        } else {
+            std::cerr << "hydrogen: unknown tour option '" << a << "'\n";
+            return 2;
+        }
+    }
+    const auto& lessons = tourLessons();
+    if (list) {
+        for (size_t i = 0; i < lessons.size(); ++i) {
+            std::cout << (i + 1) << ". " << lessons[i].title << "  [" << lessons[i].id << "]\n";
+        }
+        return 0;
+    }
+    std::string self = currentExePath();
+    if (self.empty()) {
+        std::cerr << "hydrogen: cannot locate own executable for tour\n";
+        return 1;
+    }
+    if (selfTest) {
+        std::error_code ec;
+        fs::path tmp = fs::temp_directory_path(ec);
+        if (ec) tmp = "/tmp";
+        fs::path tdir = tmp / ("hydrogen-tour-selftest-" + std::to_string((long long)getpid()));
+        fs::create_directories(tdir, ec);
+        int failed = 0;
+        for (size_t i = 0; i < lessons.size(); ++i) {
+            const auto& L = lessons[i];
+            fs::path f = tdir / ("lesson-" + std::to_string(i + 1) + "-" + L.id + ".hydro");
+            writeTextFile(f, L.solution);
+            std::string out, err;
+            int rc;
+            if (L.testMode) {
+                rc = runCapture(self, {"test", f.string()}, tdir, out, err);
+                bool ok = rc == 0 && out.find("all test files passed") != std::string::npos;
+                std::cout << (ok ? "PASS" : "FAIL") << "  lesson " << (i + 1) << " " << L.id
+                          << (ok ? "" : "  rc=" + std::to_string(rc) + "\n" + out + err) << "\n";
+                if (!ok) ++failed;
+            } else {
+                rc = runCapture(self, {"run", f.string()}, tdir, out, err);
+                std::string got = out;
+                while (!got.empty() && (got.back() == '\n' || got.back() == '\r')) got.pop_back();
+                std::string want = L.expected;
+                bool ok = rc == 0 && got == want;
+                std::cout << (ok ? "PASS" : "FAIL") << "  lesson " << (i + 1) << " " << L.id
+                          << (ok ? "" : "  rc=" + std::to_string(rc) + " got=[" + got + "] want=[" +
+                                         want + "]\n" + err)
+                          << "\n";
+                if (!ok) ++failed;
+            }
+        }
+        fs::remove_all(tdir, ec);
+        if (failed) {
+            std::cerr << failed << " lesson(s) failed self-test\n";
+            return 1;
+        }
+        std::cout << "all " << lessons.size() << " lessons passed self-test\n";
+        return 0;
+    }
+    if (startLesson < 1 || startLesson > (int)lessons.size()) {
+        std::cerr << "hydrogen: --lesson must be between 1 and " << lessons.size() << "\n";
+        return 2;
+    }
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    std::cout << "Hydrogen tour - lessons in " << fs::absolute(dir).string() << "\n"
+              << "Edit the file in your editor, save it, then press Enter here to check.\n"
+              << "Commands: Enter = check, s = skip lesson, q = quit.\n\n";
+    for (int idx = startLesson - 1; idx < (int)lessons.size(); ++idx) {
+        const auto& L = lessons[idx];
+        std::string filename = "lesson-" + std::to_string(idx + 1) + "-" + L.id + ".hydro";
+        fs::path file = dir / filename;
+        if (!fs::exists(file, ec)) writeTextFile(file, L.starter);
+        std::cout << "============================================================\n"
+                  << L.title << "\n"
+                  << "File: " << file.string() << "\n\n"
+                  << L.prompt << "\n"
+                  << "------------------------------------------------------------\n";
+        bool passed = false;
+        while (!passed) {
+            std::cout << "Press Enter to check (s = skip, q = quit): " << std::flush;
+            std::string line;
+            if (!std::getline(std::cin, line)) {
+                std::cout << "\n";
+                return 0;
+            }
+            std::string cmd = line;
+            if (cmd == "q" || cmd == "quit") {
+                std::cout << "bye - progress is saved in " << fs::absolute(dir).string() << "\n";
+                return 0;
+            }
+            if (cmd == "s" || cmd == "skip") {
+                std::cout << "skipped " << L.title << "\n\n";
+                passed = true;
+                break;
+            }
+            std::string out, err;
+            if (L.testMode) {
+                int rc = runCapture(self, {"test", file.string()}, dir, out, err);
+                bool ok = rc == 0 && out.find("all test files passed") != std::string::npos;
+                if (ok) {
+                    std::cout << "PASS! " << L.title << "\n\n";
+                    passed = true;
+                } else {
+                    std::cout << "Not yet (exit " << rc << ").\n";
+                    if (!out.empty()) std::cout << out;
+                    if (!err.empty()) std::cout << err;
+                }
+            } else {
+                int rc = runCapture(self, {"run", file.string()}, dir, out, err);
+                std::string got = out;
+                while (!got.empty() && (got.back() == '\n' || got.back() == '\r')) got.pop_back();
+                if (rc == 0 && got == L.expected) {
+                    std::cout << "PASS! " << L.title << "\n\n";
+                    passed = true;
+                } else {
+                    std::cout << "Not yet (exit " << rc << ").\n";
+                    if (!err.empty()) std::cout << err;
+                    std::cout << "Expected output:\n  " << L.expected << "\n";
+                    std::cout << "Actual output:\n  " << got << "\n";
+                }
+            }
+        }
+    }
+    std::cout << "Congratulations! You finished the Hydrogen tour.\n"
+              << "Next: read docs/learn/README.md, run `hydrogen new --template cli myapp`,\n"
+              << "or explore examples/ and `hydrogen explain --list`.\n";
+    return 0;
+}
+
+int cmdExplain(const std::vector<std::string>& args) {
+    bool list = false;
+    bool json = false;
+    std::vector<std::string> topics;
+    for (const auto& a : args) {
+        if (a == "--list" || a == "-l") list = true;
+        else if (a == "--json") json = true;
+        else if (a == "--help" || a == "-h") {
+            std::cout << "Usage: hydrogen explain [--list] [--json] <code|topic>\n"
+                      << "  <code>   diagnostic code such as H0200\n"
+                      << "  <topic>  concept such as mutability, strings, memory, ffi, gui\n";
+            return 0;
+        } else if (!a.empty() && a[0] == '-') {
+            std::cerr << "hydrogen: unknown explain option '" << a << "'\n";
+            return 2;
+        } else {
+            topics.push_back(a);
+        }
+    }
+    if (list) {
+        if (json) {
+            std::cout << "{\"codes\":[";
+            const auto& codes = explainCodeEntries();
+            for (size_t i = 0; i < codes.size(); ++i) {
+                if (i) std::cout << ",";
+                std::cout << "{\"code\":\"" << codes[i].code << "\",\"title\":\""
+                          << jsonEscape(codes[i].title) << "\"}";
+            }
+            std::cout << "],\"topics\":[";
+            const auto& ts = explainTopicEntries();
+            for (size_t i = 0; i < ts.size(); ++i) {
+                if (i) std::cout << ",";
+                std::cout << "\"" << ts[i].name << "\"";
+            }
+            std::cout << "]}\n";
+        } else {
+            std::cout << "Diagnostic codes:\n";
+            for (const auto& e : explainCodeEntries()) {
+                std::cout << "  " << e.code << "  " << e.title << "\n";
+            }
+            std::cout << "\nTopics:\n  ";
+            const auto& ts = explainTopicEntries();
+            for (size_t i = 0; i < ts.size(); ++i) {
+                if (i) std::cout << ", ";
+                std::cout << ts[i].name;
+            }
+            std::cout << "\n\nUse `hydrogen explain <code|topic>` for details.\n";
+        }
+        return 0;
+    }
+    if (topics.empty()) {
+        std::cout << "Usage: hydrogen explain [--list] [--json] <code|topic>\n";
+        std::cout << "Examples: hydrogen explain H0200 | hydrogen explain mutability\n";
+        std::cout << "Run `hydrogen explain --list` to see all codes and topics.\n";
+        return 0;
+    }
+    for (const auto& q : topics) {
+        if (const ExplainCodeEntry* c = findExplainCode(q)) {
+            if (json) {
+                std::cout << "{\"code\":\"" << c->code << "\",\"title\":\"" << jsonEscape(c->title)
+                          << "\",\"text\":\"" << jsonEscape(c->text) << "\"}\n";
+            } else {
+                std::cout << c->code << " - " << c->title << "\n\n" << c->text << "\n";
+            }
+        } else if (const ExplainTopicEntry* t = findExplainTopic(q)) {
+            if (json) {
+                std::cout << "{\"topic\":\"" << t->name << "\",\"text\":\"" << jsonEscape(t->text)
+                          << "\"}\n";
+            } else {
+                std::cout << t->text << "\n";
+            }
+        } else {
+            std::cerr << "hydrogen: unknown code or topic '" << q
+                      << "' (run `hydrogen explain --list`)\n";
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int cmdDoc(const std::vector<std::string>& args) {
+    std::string format = "markdown";
+    std::string outFile;
+    std::vector<std::string> paths;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--format" || a == "-f") {
+            if (i + 1 >= args.size()) {
+                std::cerr << "hydrogen: --format requires markdown|json\n";
+                return 2;
+            }
+            format = args[++i];
+        } else if (a.rfind("--format=", 0) == 0) {
+            format = a.substr(9);
+        } else if (a == "--out" || a == "-o") {
+            if (i + 1 >= args.size()) {
+                std::cerr << "hydrogen: --out requires a path\n";
+                return 2;
+            }
+            outFile = args[++i];
+        } else if (a == "--help" || a == "-h") {
+            std::cout << "Usage: hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n"
+                      << "Generates documentation from /// doc comments and declarations.\n"
+                      << "With no paths, scans the current project (hydrogen.toml) or directory.\n";
+            return 0;
+        } else if (!a.empty() && a[0] == '-') {
+            std::cerr << "hydrogen: unknown doc option '" << a << "'\n";
+            return 2;
+        } else {
+            paths.push_back(a);
+        }
+    }
+    if (format != "markdown" && format != "json") {
+        std::cerr << "hydrogen: unknown doc format '" << format << "' (expected markdown or json)\n";
+        return 2;
+    }
+    std::vector<fs::path> roots;
+    std::string displayBase;
+    if (paths.empty()) {
+        auto mp = findManifestUpward(fs::current_path());
+        if (mp) {
+            roots.push_back(mp->parent_path());
+            displayBase = mp->parent_path().string();
+        } else {
+            roots.push_back(fs::current_path());
+            displayBase = fs::current_path().string();
+        }
+    } else {
+        for (const auto& p : paths) roots.push_back(fs::path(p));
+        displayBase = fs::current_path().string();
+    }
+    std::vector<fs::path> files;
+    for (auto& r : roots) collectHyFiles(r, files);
+    std::sort(files.begin(), files.end());
+    files.erase(std::unique(files.begin(), files.end()), files.end());
+    if (files.empty()) {
+        std::cerr << "hydrogen: no .hydro files found\n";
+        return 1;
+    }
+    std::vector<std::string> fileStrs;
+    for (auto& f : files) fileStrs.push_back(f.string());
+    auto syms = docgen::scanFiles(fileStrs, displayBase);
+    std::string rendered = format == "json" ? docgen::renderJson(syms) : docgen::renderMarkdown(syms);
+    if (!outFile.empty()) {
+        try {
+            writeTextFile(outFile, rendered);
+        } catch (const std::exception& e) {
+            std::cerr << "hydrogen: cannot write " << outFile << ": " << e.what() << "\n";
+            return 1;
+        }
+        std::cout << "wrote " << syms.size() << " symbol(s) to " << outFile << "\n";
+    } else {
+        std::cout << rendered;
+    }
+    return 0;
+}
+
+int cmdDoctor(const std::vector<std::string>& args) {
+    for (const auto& a : args) {
+        if (a == "--help" || a == "-h") {
+            std::cout << "Usage: hydrogen doctor\n"
+                      << "Checks the compiler environment: host platform, default target,\n"
+                      << "project detection, PATH, and external tools (gcc/qemu/git).\n";
+            return 0;
+        }
+        std::cerr << "hydrogen: unknown doctor option '" << a << "'\n";
+        return 2;
+    }
+    std::cout << "Hydrogen doctor\n";
+    std::cout << "  version: 1.1.0\n";
+#if defined(__aarch64__)
+    const char* hostArch = "aarch64";
+#elif defined(__x86_64__)
+    const char* hostArch = "x86_64";
+#else
+    const char* hostArch = "unknown";
+#endif
+#if defined(_WIN32)
+    const char* hostOs = "windows";
+#elif defined(__linux__)
+    const char* hostOs = "linux";
+#else
+    const char* hostOs = "unknown";
+#endif
+    std::cout << "  host: " << hostOs << "-" << hostArch << "\n";
+    std::cout << "  default target: " << (std::string(hostArch) == "x86_64" ? "x86_64-linux" : "aarch64-linux")
+              << "\n";
+    std::cout << "  supported targets: aarch64-linux, x86_64-linux, x86_64-windows\n";
+
+    // Project detection
+    auto mp = findManifestUpward(fs::current_path());
+    if (mp) {
+        std::cout << "  project: " << mp->string() << " (hydrogen.toml found)\n";
+    } else {
+        std::cout << "  project: none in current directory or parents (run `hydrogen new` or `hydrogen init`)\n";
+    }
+
+    // PATH check for hydrogen
+    bool inPath = false;
+    std::string selfPath;
+    {
+        std::error_code ec;
+        selfPath = fs::weakly_canonical("/proc/self/exe", ec).string();
+        if (ec) selfPath = "(unknown)";
+        const char* p = std::getenv("PATH");
+        if (p) {
+            std::string pathEnv = p;
+            size_t start = 0;
+            while (start <= pathEnv.size()) {
+                size_t colon = pathEnv.find(':', start);
+                std::string dir = pathEnv.substr(start, colon == std::string::npos ? std::string::npos : colon - start);
+                if (!dir.empty()) {
+                    fs::path cand = fs::path(dir) / "hydrogen";
+                    std::error_code ec2;
+                    if (fs::exists(cand, ec2)) {
+                        std::error_code ec3;
+                        auto a1 = fs::weakly_canonical(cand, ec3).string();
+                        if (!ec3 && a1 == selfPath) { inPath = true; break; }
+                    }
+                }
+                if (colon == std::string::npos) break;
+                start = colon + 1;
+            }
+        }
+    }
+    std::cout << "  compiler path: " << selfPath << "\n";
+    std::cout << "  hydrogen in PATH: " << (inPath ? "yes" : "no (add the directory above to PATH)") << "\n";
+
+    // External tools
+    auto toolExists = [](const std::string& name) -> bool {
+        const char* p = std::getenv("PATH");
+        if (!p) return false;
+        std::string pathEnv = p;
+        size_t start = 0;
+        while (start <= pathEnv.size()) {
+            size_t colon = pathEnv.find(':', start);
+            std::string dir = pathEnv.substr(start, colon == std::string::npos ? std::string::npos : colon - start);
+            if (!dir.empty()) {
+                std::error_code ec;
+                if (fs::exists(fs::path(dir) / name, ec)) return true;
+            }
+            if (colon == std::string::npos) break;
+            start = colon + 1;
+        }
+        return false;
+    };
+    std::cout << "  gcc: " << (toolExists("gcc") ? "found (needed only for FFI/--include builds)" : "not found (optional; FFI builds may need it)")
+              << "\n";
+    std::cout << "  git: " << (toolExists("git") ? "found" : "not found (optional; git dependencies)") << "\n";
+    const char* qemu = std::getenv("HYDROGEN_QEMU");
+    std::cout << "  HYDROGEN_QEMU: " << (qemu && *qemu ? qemu : "(not set; only needed to run x86_64-linux binaries on ARM64 hosts)")
+              << "\n";
+    std::cout << "\nNext steps:\n"
+              << "  hydrogen tour            interactive lessons\n"
+              << "  hydrogen new --template cli myapp\n"
+              << "  hydrogen explain --list  diagnostics and topics\n"
+              << "  hydrogen doc --format markdown\n";
+    return 0;
+}
+
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -964,6 +1665,11 @@ int main(int argc, char** argv) {
         if (cmd == "new") return cmdNew(rest);
         if (cmd == "init") return cmdInit(rest);
         if (cmd == "fmt") return cmdFmt(rest);
+        if (cmd == "doc") return cmdDoc(rest);
+        if (cmd == "explain") return cmdExplain(rest);
+        if (cmd == "doctor") return cmdDoctor(rest);
+        if (cmd == "tour") return cmdTour(rest);
+        if (cmd == "mcp") return mcp::runMcpServer();
         if (cmd == "lsp") return runLspServer();
         std::cerr << "hydrogen: unknown command '" << cmd << "'\n";
         printUsage(std::cerr);

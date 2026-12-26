@@ -1,0 +1,29 @@
+fn main() -> Int {
+    let a = args()
+    println("argc={}", a.len())
+    println("args={}", a.slice(1, a.len()).join("|"))
+    let x = a[2].parse_int().unwrap_or(0)
+    let y = a[3].parse_int().unwrap_or(0)
+    println("sum={}", x + y)
+    match env("AGENT_EVAL_MODE") {
+        Option::Some(v) => println("mode={}", v),
+        Option::None => println("mode=unset"),
+    }
+    println("missing_env={}", env("AGENT_EVAL_UNSET_VAR").is_none())
+    var lines = 0
+    var total = 0
+    var first = ""
+    while let Option::Some(line) = read_line() {
+        if line.len() == 0 {
+            continue
+        }
+        if lines == 0 {
+            first = line
+        }
+        lines += 1
+        total += line.parse_int().unwrap_or(0)
+    }
+    println("stdin_lines={} stdin_sum={} first={}", lines, total, first)
+    println("eof={}", read_line().is_none())
+    0
+}

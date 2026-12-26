@@ -1,0 +1,53 @@
+// 第 1 章：函数、递归与 if/while/loop/for。
+fn square(x: Int) -> Int {
+    x * x
+}
+
+fn factorial(n: Int) -> Int {
+    if n <= 1 {
+        1
+    } else {
+        n * factorial(n - 1)
+    }
+}
+
+fn main() -> Int {
+    println("square(7)={}", square(7))
+    println("factorial(6)={}", factorial(6))
+
+    // while：先判断条件再执行循环体。
+    var n = 10
+    var steps = 0
+    while n > 1 {
+        if n % 2 == 0 {
+            n = n / 2
+        } else {
+            n = 3 * n + 1
+        }
+        steps += 1
+    }
+    println("collatz steps={}", steps)
+
+    // loop + break：至少进入一次；i == 2 时用 continue 跳过累加。
+    var total = 0
+    var i = 0
+    loop {
+        i += 1
+        if i > 4 {
+            break
+        }
+        if i == 2 {
+            continue
+        }
+        total += i
+    }
+    println("total={}", total)
+
+    // for + range：1..=5 含两端（a..b 不含右端）。
+    var sum = 0
+    for k in 1..=5 {
+        sum += k
+    }
+    println("sum={}", sum)
+    0
+}

@@ -1,0 +1,8 @@
+// 第 5 章：模块与 import —— 导入另一个文件的顶层声明（扁平命名空间）。
+import "../../tests/learn/math_utils.hydro"
+
+fn main() {
+    println("{}", MATH_TAG)
+    println("{} + {} = {}", 10, 20, add_ints(10, 20))
+    println("{}^2 = {}", 9, square_int(9))
+}

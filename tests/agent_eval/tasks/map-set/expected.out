@@ -1,0 +1,9 @@
+freq=brown=1 dog=1 fox=2 jumps=1 lazy=1 over=1 quick=1 the=3
+distinct=8 total=11
+has=true get=Some(2) missing=None
+removed=Some(3) has_the=false len=7
+set=[5, 3, 1] len=3 contains=true
+insert=false true values=[5, 3, 1, 7]
+remove=true false values=[5, 1, 7]
+words=[pear, apple, fig] len=3 eq=true
+grid=3 sum=5

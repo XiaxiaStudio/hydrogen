@@ -1,0 +1,15 @@
+{
+  "id": "test-blocks",
+  "title": "测试块：让提供的测试通过",
+  "mode": "test",
+  "command": [
+    "test",
+    "tests"
+  ],
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10,
+  "compile_check": "tests/verify.hydro"
+}

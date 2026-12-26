@@ -1,0 +1,11 @@
+fn main() -> Int {
+    var checksum = 0
+    var total_len = 0
+    for i in 0..200000 {
+        let s = str(i) + ":" + str(i % 7) + ":" + str( (i * 31) % 1000)
+        checksum = (checksum * 31 + s.len()) % 1000000007
+        total_len += s.len()
+    }
+    println("iterations=200000 checksum={} total_len={}", checksum, total_len)
+    0
+}

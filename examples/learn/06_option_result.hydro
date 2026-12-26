@@ -1,0 +1,42 @@
+// 第 3 章：Option、Result 与 ?。
+fn half(n: Int) -> Result<Int, String> {
+    if n % 2 != 0 {
+        return Result::Err("odd number: " + str(n))
+    }
+    Result::Ok(n / 2)
+}
+
+fn quarter(n: Int) -> Result<Int, String> {
+    let h = half(n)? // 遇到 Err 会提前返回当前函数的 Err
+    Result::Ok(h / 2)
+}
+
+fn first_digit(s: String) -> Option<Int> {
+    if s.len() == 0 {
+        return Option::None
+    }
+    let d = s.slice(0, 1).parse_int()? // 遇到 None 会提前返回 None
+    Option::Some(d)
+}
+
+fn main() -> Int {
+    println("half(8)={} half(7)={}", half(8), half(7))
+    println("quarter(16)={} quarter(10)={}", quarter(16), quarter(10))
+    match quarter(12) {
+        Result::Ok(v) => println("12/4={}", v),
+        Result::Err(e) => println("error: {}", e),
+    }
+    println("unwrap_or={}", quarter(9).unwrap_or(-1))
+    println("is_ok={} is_err={}", quarter(8).is_ok(), quarter(8).is_err())
+
+    println("digit={} {}", first_digit("7up"), first_digit("up"))
+    println("digit_plus_ten={}", first_digit("7up").map(|d| d + 10))
+    println("chain={}", Option::Some(4).and_then(|x| Option::Some(x * 2)))
+    println("result_map={}", half(10).map(|x| x * 3))
+
+    let parsed = "not a number".parse_int()
+    println("parsed={} fallback={}", parsed, parsed.unwrap_or(0))
+    // 字符串解析失败是 Option::None，不会 panic；int("...") 才会 panic。
+    println("empty={} bad={}", "".parse_int(), "x".parse_int())
+    0
+}

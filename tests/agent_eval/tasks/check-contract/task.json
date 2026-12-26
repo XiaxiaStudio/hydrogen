@@ -1,0 +1,10 @@
+{
+  "id": "check-contract",
+  "title": "类型契约：泛型栈、枚举状态机与 trait（仅前端检查）",
+  "mode": "check",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10
+}

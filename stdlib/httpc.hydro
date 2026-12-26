@@ -44,6 +44,7 @@ struct HttpUrl {
 
 // Parsed HTTP response.  `reason` is the status-line reason phrase (possibly
 // empty); `headers` keys are lower-cased; `body` is the decoded message body.
+/// HTTP 响应：状态码/原因/头/体等字段（见结构体定义）。
 struct HttpResponse {
     status: Int,
     reason: String,
@@ -597,6 +598,7 @@ fn http_parse_response_impl(raw: String, is_head: Bool) -> Result<HttpResponse, 
 // chunked transfer decoding, or body-until-EOF when no framing header is
 // present).  Does not know the request method; for HEAD responses use
 // parse_response_for("HEAD", raw) so the body is treated as absent.
+/// 解析 HTTP/1.x 响应文本为 HttpResponse；格式错误返回 Err。
 fn parse_response(raw: String) -> Result<HttpResponse, String> {
     http_parse_response_impl(raw, false)
 }
@@ -609,6 +611,7 @@ fn parse_response_for(method: String, raw: String) -> Result<HttpResponse, Strin
 
 // Perform an HTTP/1.1 request over TCP.  Reads the full response until EOF
 // (requests always send "Connection: close").  Supports GET, HEAD and POST.
+/// 通用明文 HTTP 请求：method/url/headers/body；连接失败/协议错误返回 Err。
 fn http_request(
     method: String,
     url: String,
@@ -654,6 +657,7 @@ fn http_request(
 }
 
 // GET `url`; returns the parsed response (status, headers, decoded body).
+/// 发起明文 HTTP GET 请求并返回响应（阻塞；无 TLS）。
 fn http_get(url: String) -> Result<HttpResponse, String> {
     let headers: Map<String, String> = Map {}
     http_request("GET", url, headers, "")
@@ -668,12 +672,14 @@ fn http_get_with_headers(
 }
 
 // HEAD `url` (response body is empty; headers are still parsed).
+/// 发起明文 HTTP HEAD 请求。
 fn http_head(url: String) -> Result<HttpResponse, String> {
     let headers: Map<String, String> = Map {}
     http_request("HEAD", url, headers, "")
 }
 
 // POST `body` to `url`.  A non-empty `content_type` is sent as Content-Type.
+/// 发起明文 HTTP POST 请求（body 为 String，可带额外请求头）。
 fn http_post(
     url: String,
     body: String,

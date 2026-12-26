@@ -1,0 +1,30 @@
+// 第 2 章：String 与 UTF-8 字节语义。
+fn count_pieces(s: String) -> Int {
+    var n = 0
+    // for 遍历字符串时，每次得到一个单字节 String。
+    for _c in s {
+        n += 1
+    }
+    n
+}
+
+fn main() -> Int {
+    let s = "  Hydrogen  "
+    println("trim='{}' len={}", s.trim(), s.trim().len())
+    println("upper={} lower={}", s.trim().to_upper(), s.trim().to_lower())
+    println("starts={} ends={} contains={}", s.trim().starts_with("Hyd"), s.trim().ends_with("gen"), s.contains("dro"))
+    println("split={} replace={} repeat={}", "a,b,c".split(","), "banana".replace("na", "NA"), "ab".repeat(2))
+    println("parse={} {} bad={}", "42".parse_int(), "2.5".parse_float(), "x".parse_int())
+
+    // len() 数的是 UTF-8 字节数，不是 Unicode 字符数。
+    let word = "héllo"
+    println("word bytes={} pieces={} loop={}", word.len(), word.chars().len(), count_pieces(word))
+    println("first={} first_len={}", word[0], word[0].len())
+    println("zero_to_three={}", word.slice(0, 3))
+    println("cjk bytes={} loop={}", "中文".len(), count_pieces("中文"))
+    println("e_acute bytes={} equals_e={}", "é".len(), "é" == "e")
+
+    // 索引得到单个字节；多字节字符被拆成多个单字节片段。
+    println("byte_at_1_len={}", word[1].len())
+    0
+}

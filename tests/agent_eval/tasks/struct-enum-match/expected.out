@@ -1,0 +1,15 @@
+pen x3 = 360
+ink x1 = 450
+pad x2 = 1980
+grand=2790
+circle:2 area2=12
+big-circle:20 area2=1256
+rect:3x4 area2=12
+square:5 area2=25
+triangle:6x7 area2=21
+point area2=0
+quadrants=origin north south on-x q1 q2 q3 q4
+grades=-5=invalid 0=zero 1=low 9=low 10=mid 20=mid 21=high 100=high
+describe=even:-4,tiny,tiny,even:2,odd:7,even:8
+popped=[3, 2, 1] stack=[]
+iflet=48

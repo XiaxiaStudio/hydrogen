@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-HYDROGEN = ROOT / "build" / "hydrogen"
+HYDROGEN = pathlib.Path(os.environ.get("HYDROGEN_BIN") or (ROOT / "build" / "hydrogen"))
 RUN_DIR = ROOT / "tests" / "run"
 TEST_BLOCK_DIR = ROOT / "tests" / "test_blocks"
 COMPILE_FAIL_DIR = ROOT / "tests" / "compile_fail"

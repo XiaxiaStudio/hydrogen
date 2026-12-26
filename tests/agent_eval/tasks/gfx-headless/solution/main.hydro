@@ -1,0 +1,41 @@
+import "stdlib/gfx/gfx.hydro"
+
+fn main() -> Int {
+    let bg = 0xFF101418
+    var img = gfx_image_new(8, 8, 0xFF202020)
+    for y in 0..8 {
+        for x in 0..8 {
+            if (x + y) % 2 == 0 {
+                img = gfx_image_with_pixel(img, x, y, 0xFF40C0FF)
+            }
+        }
+    }
+    var images: Array<Image> = []
+    images.push(img)
+    var cmds: Array<GfxCmd> = []
+    cmds.push(gfx_clear(bg))
+    cmds.push(gfx_fill_rect(8, 8, 16, 8, 0xFFFFE040))
+    cmds.push(gfx_draw_rect(4, 4, 40, 24, 0xFFE04040))
+    cmds.push(gfx_blit(0, 0, 0, 8, 8, 52, 4))
+    cmds.push(gfx_text(6, 34, "H1.5", 0xFFFFFFFF, 1))
+    let hash = gfx_render_hash(64, 48, bg, cmds, images)
+    println("hash={}", gfx_hex64(hash))
+    let canvas = gfx_render(64, 48, bg, cmds, images)
+    println("render_match={}", canvas.hash() == hash)
+    match gfx_parse_checkpoints("0,2,4", 5) {
+        Result::Ok(cps) => {
+            println("checkpoints={}", cps)
+            println("in={} {} {}", gfx_in_checkpoints(cps, 0), gfx_in_checkpoints(cps, 1), gfx_in_checkpoints(cps, 4))
+        },
+        Result::Err(e) => println("cp_err={}", e),
+    }
+    match gfx_capture_frame(canvas, 2, "", "demo") {
+        Result::Ok(cap) => println("capture={}", gfx_capture_line(cap)),
+        Result::Err(e) => println("cap_err={}", e),
+    }
+    match gfx_parse_checkpoints("0,9", 5) {
+        Result::Ok(_) => println("bad_cp=ok"),
+        Result::Err(_) => println("bad_cp=err"),
+    }
+    0
+}

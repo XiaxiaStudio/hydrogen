@@ -1,0 +1,12 @@
+parsed=2024-02-29T12:34:56.789Z wd=4 ms=789
+epoch_year=1970 epoch_ms=0
+unix_ms=1709210096789
+from_ms=2023-11-14T22:13:20Z
+neg=1969-12-31T23:59:59.999Z
+next_day=2024-03-01T12:34:56.789Z
+civil=2025-12-31 wd=3
+days=19782 0
+leap=false true false true
+dim=29 28 30
+bad=true true true
+roundtrip=2023-11-14T22:13:20Z

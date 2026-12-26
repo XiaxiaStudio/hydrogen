@@ -1,0 +1,21 @@
+// 第 1 章：Hello World、变量、基本类型与 if。
+fn main() -> Int {
+    // println 支持纯字符串、单个值（自动格式化）或格式串。
+    println("Hello, Hydrogen!")
+    let name = "Hydrogen"
+    var count = 2
+    count += 3
+    let pi: Float = 3.14
+    let ready = true
+    println("{} is ready: {}", name, ready)
+    println("count={} pi={}", count, pi)
+
+    // Int 与 Float 之间没有隐式转换，需要显式转换。
+    println("half={}", count.to_float() / 2.0)
+    println("truncated={}", int(pi))
+
+    // if 是表达式，可以返回值；条件必须是 Bool。
+    let label = if ready && count > 3 { "big" } else { "small" }
+    println("label={}", label)
+    0
+}

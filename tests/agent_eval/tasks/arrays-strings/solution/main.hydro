@@ -1,0 +1,55 @@
+fn count_vowels(s: String) -> Int {
+    var n = 0
+    for c in s {
+        if c == "a" || c == "e" || c == "i" || c == "o" || c == "u" {
+            n += 1
+        }
+    }
+    n
+}
+
+fn reverse_ascii(s: String) -> String {
+    var out = ""
+    for c in s {
+        out = c + out
+    }
+    out
+}
+
+fn main() -> Int {
+    var xs = [5, 3, 8, 1, 9, 2]
+    var sum = 0
+    for x in xs { sum += x }
+    println("sum={}", sum)
+    xs.sort()
+    println("sorted={}", xs)
+    println("slice={} contains={} first={} last={}",
+        xs.slice(1, 4), xs.contains(8), xs.first(), xs.last())
+    xs.push(7)
+    let removed = xs.remove(0)
+    xs.insert(2, 6)
+    xs.reverse()
+    println("mutated={} removed={} len={}", xs, removed, xs.len())
+    let mapped = xs.map(|x| x * 2)
+    let evens = xs.filter(|x| x % 2 == 0)
+    let total = xs.reduce(0, |acc, x| acc + x)
+    println("map={} filter={} reduce={} any={} all={} find={}",
+        mapped, evens, total, xs.any(|x| x > 8), xs.all(|x| x > 0), xs.find(|x| x == 6))
+    let words = ["pear", "fig", "apple", "kiwi"]
+    println("join={}", words.join("-"))
+    let s = "  HeLLo, Hydrogen!  "
+    let t = s.trim()
+    println("trim='{}' len={} upper={} lower={}", t, t.len(), t.to_upper(), t.to_lower())
+    println("starts={} ends={} has={} replace={} repeat={}",
+        t.starts_with("HeLLo"), t.ends_with("!"), t.contains("Hydro"),
+        t.replace("Hydrogen", "World"), "ab".repeat(3))
+    println("split={}", "a,b,,c".split(","))
+    println("parse={} {} {}", "42".parse_int(), "-7".parse_int(), "3.5".parse_float())
+    println("badparse={} {}", "4x".parse_int(), "x".parse_float())
+    let u = "héllo"
+    println("bytes={} slice={} chars={}", u.len(), u.slice(1, 3), u.chars().len())
+    println("vowels={}", count_vowels("education"))
+    println("index={} {}", "abcdef" [0], "abcdef" [5])
+    println("reverse={}", reverse_ascii("hydrogen"))
+    0
+}

@@ -1,0 +1,31 @@
+// GC wide graph / mark-stack growth: 300000 live one-element arrays are
+// reachable from one outer array. Marking the outer array pushes all 300000
+// children on the mark stack, which must grow past its initial 2 MiB mapping
+// (mmap double + copy + munmap) without losing entries. A later garbage churn
+// triggers a collection with this whole graph live; the final sum checks all
+// children survived.
+fn churn(n: Int) -> Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        let g = [i, i + 1, i + 2, i + 3]
+        acc += g[1]
+        i += 1
+    }
+    acc
+}
+
+fn main() {
+    var outer: Array<Array<Int>> = []
+    var i = 0
+    while i < 300000 {
+        outer.push( [i])
+        i += 1
+    }
+    let acc = churn(2000000)
+    var sum = 0
+    for a in outer {
+        sum += a[0]
+    }
+    println("sum={} acc={}", sum, acc)
+}

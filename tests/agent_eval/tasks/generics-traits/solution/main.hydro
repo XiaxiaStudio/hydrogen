@@ -1,0 +1,84 @@
+trait Describe {
+    fn label(self) -> String
+    fn describe(self) -> String { "[" + self.label() + "]" }
+    fn describe_twice(self) -> String { self.describe() + self.describe() }
+}
+
+trait Score {
+    fn score(self) -> Int
+}
+
+struct Box<T> { value: T }
+
+impl <T: Describe> Describe for Box<T> {
+    fn label(self) -> String { "Box(" + self.value.label() + ")" }
+}
+
+impl Describe for Int {
+    fn label(self) -> String { "int:" + str(self) }
+}
+
+impl Score for Int {
+    fn score(self) -> Int { self }
+}
+
+impl Describe for String {
+    fn label(self) -> String { "str:" + self }
+}
+
+impl Score for String {
+    fn score(self) -> Int { self.len() }
+}
+
+struct Item { name: String, price: Int }
+
+impl Describe for Item {
+    fn label(self) -> String { "item:" + self.name }
+    fn describe(self) -> String { self.label() + "@" + str(self.price) }
+}
+
+impl Score for Item {
+    fn score(self) -> Int { self.price }
+}
+
+struct Pair<A, B> { first: A, second: B }
+
+impl <A: Describe, B: Describe> Describe for Pair<A, B> {
+    fn label(self) -> String { self.first.label() + "+" + self.second.label() }
+}
+
+impl <A: Score, B: Score> Score for Pair<A, B> {
+    fn score(self) -> Int { self.first.score() + self.second.score() }
+}
+
+fn total_score<T: Score>(items: Array<T>) -> Int {
+    var sum = 0
+    for it in items {
+        sum += it.score()
+    }
+    sum
+}
+
+fn describe_all<T: Describe>(items: Array<T>) -> String {
+    var out = ""
+    for it in items {
+        out += it.describe() + ";"
+    }
+    out
+}
+
+fn main() -> Int {
+    println("{}", (5).describe())
+    println("{}", (5).describe_twice())
+    println("{}", Item { name: "pen", price: 120 }.describe())
+    println("{}", "hello".score())
+    println("total={} {}", total_score( [1, 2, 3, 4]),
+        total_score( [Item { name: "a", price: 10 }, Item { name: "b", price: 35 }]))
+    println("strings={}", total_score( ["ab", "cde", "f"]))
+    println("{}", Box { value: 7 }.describe())
+    println("{}", describe_all( [Box { value: 5 }, Box { value: 7 }]))
+    println("{}", Box { value: Pair { first: 1, second: 2 } }.describe())
+    println("pair_score={}", total_score( [Pair { first: 1, second: 2 }, Pair { first: 3, second: 4 }]))
+    println("{}", describe_all( [Pair { first: 1, second: "two" }, Pair { first: 3, second: "four" }]))
+    0
+}

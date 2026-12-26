@@ -1,0 +1,35 @@
+// GC live-set retention: 2000 arrays and 2000 strings stay reachable through
+// two arrays while ~38 MB of garbage is churned. The GC must keep every live
+// value intact (sums below) and keep RSS bounded.
+fn main() {
+    var keep: Array<Array<Int>> = []
+    var strs: Array<String> = []
+    var i = 0
+    while i < 2000 {
+        var a: Array<Int> = []
+        var j = 0
+        while j < 8 {
+            a.push(i + j)
+            j += 1
+        }
+        keep.push(a)
+        strs.push("s" + str(i))
+        i += 1
+    }
+    var acc = 0
+    var k = 0
+    while k < 800000 {
+        let g = [k, k + 1, k + 2]
+        acc += g[0]
+        k += 1
+    }
+    var s = 0
+    for a in keep {
+        s += a[0] + a[7]
+    }
+    var tl = 0
+    for x in strs {
+        tl += len(x)
+    }
+    println("{} {} {} {}", s, tl, acc, keep.len() + strs.len())
+}

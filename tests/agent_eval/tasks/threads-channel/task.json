@@ -1,0 +1,10 @@
+{
+  "id": "threads-channel",
+  "title": "线程与 Channel：spawn/join 与阻塞收发",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10
+}

@@ -1,0 +1,41 @@
+// GC deep structure: a 1500-node linked list built from structs, Option and
+// Box cells (every node is a separate heap block; the list references the
+// next node through Option -> Box -> struct -> next). A garbage churn forces
+// several collections while the list is live; summing it afterwards checks
+// that iterative mark work handled the chain without truncation.
+struct Node { value: Int, next: Option<Box<Node>> }
+
+fn churn(n: Int) -> Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        let g = [i, i + 1, i + 2, i + 3]
+        acc += g[1]
+        i += 1
+    }
+    acc
+}
+
+fn main() {
+    var head: Option<Box<Node>> = Option::None
+    var i = 0
+    while i < 1500 {
+        head = Option::Some(Box::new(Node { value: i, next: head }))
+        i += 1
+    }
+    let acc = churn(400000)
+    var sum = 0
+    var cur = head
+    var done = false
+    while !done {
+        match cur {
+            Option::Some(b) => {
+                let n = b.get()
+                sum += n.value
+                cur = n.next
+            }
+            Option::None => { done = true }
+        }
+    }
+    println("sum={} churn={}", sum, acc)
+}

@@ -72,6 +72,8 @@ fn log_level_rank(level: LogLevel) -> Int {
 // Leveled logger value.  Fields are public; prefer the constructors below.
 // `sink` receives the fully formatted line without a trailing newline.
 // `timestamps` enables the UTC ISO-8601 prefix derived from `clock_ms`.
+/// 日志器（值语义）：最低级别、输出 sink、可选时间戳/时钟。
+/// 通过 `Logger::new` / `Logger::stderr` / `Logger::with_sink` 构造。
 struct Logger {
     min_level: LogLevel,
     sink: fn (String) -> Unit,
@@ -81,6 +83,7 @@ struct Logger {
 
 impl Logger {
     // Logger writing to stdout, no timestamps.
+    /// 创建写到 stdout 的日志器（min_level 以下忽略）。
     fn new(min_level: LogLevel) -> Logger {
         Logger {
             min_level: min_level,
@@ -91,6 +94,7 @@ impl Logger {
     }
 
     // Logger writing to stderr, no timestamps.
+    /// 创建写到 stderr 的日志器。
     fn stderr(min_level: LogLevel) -> Logger {
         Logger {
             min_level: min_level,
@@ -101,6 +105,7 @@ impl Logger {
     }
 
     // Logger writing to a caller-supplied sink function/closure, no timestamps.
+    /// 创建自定义 sink（接收格式化后的整行文本）的日志器。
     fn with_sink(min_level: LogLevel, sink: fn (String) -> Unit) -> Logger {
         Logger {
             min_level: min_level,
@@ -111,6 +116,7 @@ impl Logger {
     }
 
     // Copy of this logger with UTC timestamps enabled using the runtime clock.
+    /// 返回启用时间戳前缀的副本（基于内置时钟）。
     fn with_timestamps(self) -> Logger {
         Logger {
             min_level: self.min_level,
@@ -138,6 +144,7 @@ impl Logger {
 
     // Emit a record at `level` if it is at or above the minimum level.
     // Line format: "[TAG] message", prefixed by "<iso8601> " when enabled.
+    /// 按级别记录一条消息（低于 min_level 时忽略）。
     fn log(self, level: LogLevel, message: String) {
         if !self.enabled(level) {
             return
@@ -154,14 +161,17 @@ impl Logger {
         self.log(LogLevel::Debug, message)
     }
 
+    /// 记录 INFO 级别消息。
     fn log_info(self, message: String) {
         self.log(LogLevel::Info, message)
     }
 
+    /// 记录 WARN 级别消息。
     fn log_warn(self, message: String) {
         self.log(LogLevel::Warn, message)
     }
 
+    /// 记录 ERROR 级别消息。
     fn log_error(self, message: String) {
         self.log(LogLevel::Error, message)
     }

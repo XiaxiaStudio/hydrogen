@@ -1,0 +1,57 @@
+// 第 4 章：泛型、trait、默认方法与 dyn Trait。
+trait Describe {
+    fn describe(self) -> String
+    fn loud(self) -> String {
+        self.describe().to_upper()
+    }
+}
+struct Point {
+    x: Int,
+    y: Int,
+}
+impl Describe for Point {
+    fn describe(self) -> String {
+        format("Point({}, {})", self.x, self.y)
+    }
+}
+impl Describe for Int {
+    fn describe(self) -> String {
+        "Int(" + str(self) + ")"
+    }
+}
+fn show_twice<T: Describe>(v: T) -> String {
+    v.describe() + " | " + v.loud()
+}
+struct Wrapper<T> {
+    value: T,
+}
+impl <T> Wrapper<T> {
+    fn get(self) -> T {
+        self.value
+    }
+}
+enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+fn main() -> Int {
+    let p = Point { x: 1, y: 2 }
+    println("{}", show_twice(p))
+    println("{}", show_twice(7))
+    println("{}", Wrapper { value: "hi" }.get())
+    let msg: Either<Int, String> = Either::Left(5)
+    let label = match msg {
+        Either::Left(n) => "left " + str(n),
+        Either::Right(s) => "right " + s,
+    }
+    println("{}", label)
+
+    // dyn Trait 需要类型标注（或期望类型）触发从具体类型到特征对象的转换。
+    let d: dyn Describe = Point { x: 3, y: 4 }
+    println("{}", d.describe())
+    let items: Array<dyn Describe> = [Point { x: 5, y: 6 }, 9]
+    for item in items {
+        println("{}", item.describe())
+    }
+    0
+}

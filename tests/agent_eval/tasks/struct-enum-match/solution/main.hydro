@@ -1,0 +1,134 @@
+struct Item {
+    name: String,
+    price: Int,
+    qty: Int,
+}
+
+impl Item {
+    fn total(self) -> Int { self.price * self.qty }
+    fn make(name: String, price: Int) -> Item {
+        Item { name: name, price: price, qty: 1 }
+    }
+}
+
+enum Shape {
+    Circle(Int),
+    Rect(Int, Int),
+    Triangle(Int, Int),
+    Point,
+}
+
+impl Shape {
+    fn area2(self) -> Int {
+        match self {
+            Shape::Circle(r) => r * r * 314 / 100,
+            Shape::Rect(w, h) => w * h,
+            Shape::Triangle(b, h) => b * h / 2,
+            Shape::Point => 0,
+        }
+    }
+    fn label(self) -> String {
+        match self {
+            Shape::Circle(r) if r == 0 => "degenerate-circle",
+            Shape::Circle(r) if r > 10 => "big-circle:" + str(r),
+            Shape::Circle(r) => "circle:" + str(r),
+            Shape::Rect(w, h) if w == h => "square:" + str(w),
+            Shape::Rect(w, h) => "rect:" + str(w) + "x" + str(h),
+            Shape::Triangle(b, h) => "triangle:" + str(b) + "x" + str(h),
+            Shape::Point => "point",
+        }
+    }
+}
+
+struct Point { x: Int, y: Int }
+
+fn quadrant(p: Point) -> String {
+    match p {
+        Point { x: 0, y: 0 } => "origin",
+        Point { x: 0, y } if y > 0 => "north",
+        Point { x: 0, y } => "south",
+        Point { x, y: 0 } => "on-x",
+        Point { x, y } if x > 0 && y > 0 => "q1",
+        Point { x, y } if x > 0 => "q4",
+        Point { x, y } if y > 0 => "q2",
+        Point { x, y } => "q3",
+    }
+}
+
+fn grade(score: Int) -> String {
+    match score {
+            ..0 => "invalid",
+        0 => "zero",
+        1..10 => "low",
+        10..=20 => "mid",
+        21.. => "high",
+    }
+}
+
+fn describe_int(n: Int) -> String {
+    match n {
+        0 | 1 => "tiny",
+        n if n % 2 == 0 => "even:" + str(n),
+        _ => "odd:" + str(n),
+    }
+}
+
+fn main() -> Int {
+    let items = [
+        Item { name: "pen", price: 120, qty: 3 },
+        Item::make("ink", 450),
+        Item { name: "pad", price: 990, qty: 2 },
+    ]
+    var grand = 0
+    for it in items {
+        println("{} x{} = {}", it.name, it.qty, it.total())
+        grand += it.total()
+    }
+    println("grand={}", grand)
+    let shapes = [
+        Shape::Circle(2),
+        Shape::Circle(20),
+        Shape::Rect(3, 4),
+        Shape::Rect(5, 5),
+        Shape::Triangle(6, 7),
+        Shape::Point,
+    ]
+    for s in shapes {
+        println("{} area2={}", s.label(), s.area2())
+    }
+    let pts = [
+        Point { x: 0, y: 0 },
+        Point { x: 0, y: 5 },
+        Point { x: 0, y: -5 },
+        Point { x: 3, y: 0 },
+        Point { x: 2, y: 3 },
+        Point { x: -2, y: 3 },
+        Point { x: -2, y: -3 },
+        Point { x: 2, y: -3 },
+    ]
+    var q = ""
+    for p in pts {
+        q += quadrant(p) + " "
+    }
+    println("quadrants={}", q.trim())
+    var gs: Array<String> = []
+    for g in [-5, 0, 1, 9, 10, 20, 21, 100] {
+        gs.push(str(g) + "=" + grade(g))
+    }
+    println("grades={}", gs.join(" "))
+    var labels: Array<String> = []
+    for n in [-4, 0, 1, 2, 7, 8] {
+        labels.push(describe_int(n))
+    }
+    println("describe={}", labels.join(","))
+    var stack = [1, 2, 3]
+    var popped: Array<Int> = []
+    while let Option::Some(v) = stack.pop() {
+        popped.push(v)
+    }
+    println("popped={} stack={}", popped, stack)
+    if let Shape::Rect(w, h) = Shape::Rect(6, 8) {
+        println("iflet={}", w * h)
+    }
+    0
+}

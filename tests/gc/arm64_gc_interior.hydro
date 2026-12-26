@@ -1,0 +1,32 @@
+// GC interior pointers (unsafe third conservative form): `addr_of_mut(a[i])`
+// and `addr_of_mut(s.field)` produce pointers into the middle of a heap block.
+// When the only reference to the array/struct cell is such an interior pointer,
+// the collector must still find and mark the containing block.
+struct S { x: Int, y: Int }
+
+fn churn(n: Int) -> Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        let g = [i, i + 1, i + 2, i + 3]
+        acc += g[1]
+        i += 1
+    }
+    acc
+}
+
+fn main() {
+    var a = [10, 20, 30, 40]
+    let p0: *mut Int = addr_of_mut(a[0])
+    let p2: *mut Int = addr_of_mut(a[2])
+    a = []
+
+    var s = S { x: 5, y: 6 }
+    let py: *mut Int = addr_of_mut(s.y)
+    s = S { x: 0, y: 0 }
+
+    let acc = churn(800000)
+    unsafe {
+        println("{} {} {} {}", *p0, *p2, *py, acc)
+    }
+}

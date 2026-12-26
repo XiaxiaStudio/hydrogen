@@ -1,0 +1,27 @@
+// 第 4 章：迭代器 —— 惰性适配器与消费操作。
+fn main() -> Int {
+    let xs = [1, 2, 3, 4, 5, 6]
+    let evens = xs.iter().filter(|x| x % 2 == 0).map(|x| x * 10).collect()
+    println("evens={}", evens)
+    println("sum={}", xs.iter().fold(0, |acc, x| acc + x))
+    println("count={} any={} all={}", xs.iter().count(), xs.iter().any(|x| x > 5), xs.iter().all(|x| x > 0))
+    println("find={} last={}", xs.iter().find(|x| x % 3 == 0), xs.iter().last())
+    println("skip_take={}", xs.iter().skip(2).take(2).collect())
+    println("rev={}", xs.iter().rev().collect())
+    println("range={}", (1..=4).iter().map(|x| x * x).collect())
+
+    let pairs = ["a", "b"].iter().zip( [1, 2].iter()).collect()
+    for p in pairs {
+        println("zip {}={}", p.first, p.second)
+    }
+    for e in ["x", "y"].iter().enumerate() {
+        println("enum {} {}", e.index, e.value)
+    }
+
+    // 只有 next() 会推进迭代器本身；collect/for 使用快照副本。
+    var it = xs.iter()
+    println("next={} next={}", it.next(), it.next())
+    println("rest={}", it.collect())
+    println("still={}", it.next())
+    0
+}

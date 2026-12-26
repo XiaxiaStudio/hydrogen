@@ -1,0 +1,7 @@
+layout size=24 align=8 offset_size=16
+value=42 via_q=42
+step_bytes=8
+read=50 volatile=50
+after_volatile=60
+final=60
+raw=7 zero_next=0

@@ -1,7 +1,7 @@
 fn main() {
-    match tcp_listen(39320) {
+    match tcp_listen(39325) {
         Result::Ok(l) => {
-            match tcp_connect("127.0.0.1", 39320) {
+            match tcp_connect("127.0.0.1", 39325) {
                 Result::Ok(c) => {
                     match tcp_accept(l) {
                         Result::Ok(s) => {

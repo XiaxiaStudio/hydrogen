@@ -1,0 +1,10 @@
+{
+  "id": "iterator-pipeline",
+  "title": "迭代器协议：惰性适配与消费",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10
+}

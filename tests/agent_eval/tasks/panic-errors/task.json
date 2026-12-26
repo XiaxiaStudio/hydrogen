@@ -1,0 +1,12 @@
+{
+  "id": "panic-errors",
+  "title": "错误处理：panic 与失败退出码",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 101,
+  "expect_stderr": [
+    "panic: invalid number: oops"
+  ],
+  "timeout": 10
+}

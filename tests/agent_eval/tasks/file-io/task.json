@@ -1,0 +1,10 @@
+{
+  "id": "file-io",
+  "title": "文件读写与错误处理",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10
+}

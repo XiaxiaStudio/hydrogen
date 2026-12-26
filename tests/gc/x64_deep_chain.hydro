@@ -1,0 +1,83 @@
+// Deep and nested structures: a 200-node Box chain, a 4000-deep nested Json
+// chain (Json nodes are shared by value, so building it is linear), a nested
+// array and a wide Map full of arrays.  The collector must trace all of them
+// iteratively across several collections.
+struct Node {
+    value: Int,
+    next: Option<Box<Node>>,
+}
+
+fn build(n: Int) -> Option<Box<Node>> {
+    var head: Option<Box<Node>> = Option::None
+    for i in 0..n {
+        head = Option::Some(Box::new(Node { value: i, next: head }))
+    }
+    head
+}
+
+fn build_json(n: Int) -> Json {
+    var j = json_null()
+    for i in 0..n {
+        j = json_array( [j])
+    }
+    j
+}
+
+fn main() {
+    var head = build(200)
+    let deep_json = build_json(4000)
+    var nested: Array<Array<Array<Int>>> = [ [ [1, 2], [3]], [ [4, 5]]]
+    var wide: Map<Int, Array<Int>> = Map {}
+    for i in 0..300 {
+        wide.insert(i, [i, i * 2, i * 3])
+    }
+    // Garbage storm (~13 MiB with the 2 KiB temporary strings); every live
+    // structure must survive several collections.
+    for i in 0..3000 {
+        let t = "chain-" + "x".repeat(2000)
+        let d = [i, i + 1]
+        if t.len() != 2006 || d[1] != i + 1 {
+            println("BAD {}", i)
+        }
+    }
+    var total = 0
+    var count = 0
+    while true {
+        let done = match head {
+            Option::Some(b) => {
+                let n = b.get()
+                total = total + n.value
+                count = count + 1
+                head = n.next
+                false
+            },
+            Option::None => true,
+        }
+        if done {
+            break
+        }
+    }
+    // Walk the nested Json chain: depth must still be 4000 and every level
+    // an array of length 1.
+    var depth = 0
+    var cur = deep_json
+    while cur.is_array() {
+        let done = match cur.at(0) {
+            Option::Some(next) => {
+                depth = depth + 1
+                cur = next
+                false
+            },
+            Option::None => true,
+        }
+        if done {
+            break
+        }
+    }
+    var wide_sum = 0
+    for i in 0..300 {
+        wide_sum = wide_sum + wide[i][0] + wide[i][1] + wide[i][2]
+    }
+    println("count={} total={} json_depth={} json_leaf={} nested={} wide={} wide_sum={}",
+        count, total, depth, cur.is_null(), nested, wide.len(), wide_sum)
+}

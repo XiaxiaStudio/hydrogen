@@ -1,0 +1,6 @@
+empty_len=0 empty=true get=None
+fresh={x: 1}
+arr_len=0 arr_empty=true
+arr=[42, 43]
+text=hello world len=11
+none=true some=9

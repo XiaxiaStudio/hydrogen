@@ -1,0 +1,102 @@
+trait Describe {
+    fn describe(self) -> String
+    fn twice(self) -> String { self.describe() + " | " + self.describe() }
+}
+
+struct Stack<T> { items: Array<T> }
+
+impl <T> Stack<T> {
+    fn new() -> Stack<T> {
+        Stack { items: [] }
+    }
+    fn push(self, v: T) -> Stack<T> {
+        var s = self
+        s.items.push(v)
+        s
+    }
+    fn pop(self) -> Stack<T> {
+        var s = self
+        if s.items.len() > 0 {
+            let _ = s.items.pop()
+        }
+        s
+    }
+    fn peek(self) -> Option<T> {
+        self.items.last()
+    }
+    fn len(self) -> Int {
+        self.items.len()
+    }
+    fn is_empty(self) -> Bool {
+        self.items.len() == 0
+    }
+}
+
+impl Describe for Stack<Int> {
+    fn describe(self) -> String {
+        "Stack(" + str(self.len()) + ")"
+    }
+}
+
+impl Describe for String {
+    fn describe(self) -> String {
+        "String(" + self + ")"
+    }
+}
+
+enum Op {
+    Push(Int),
+    Pop,
+    Clear,
+}
+
+fn apply(stack: Stack<Int>, op: Op) -> Result<Stack<Int>, String> {
+    match op {
+        Op::Push(v) => Result::Ok(stack.push(v)),
+        Op::Pop => {
+            if stack.is_empty() {
+                return Result::Err("pop on empty stack")
+            }
+            Result::Ok(stack.pop())
+        },
+        Op::Clear => {
+            let empty: Stack<Int> = Stack::new()
+            Result::Ok(empty)
+        },
+    }
+}
+
+fn run_ops(ops: Array<Op>) -> Result<Int, String> {
+    var stack: Stack<Int> = Stack::new()
+    var popped_sum = 0
+    for op in ops {
+        match op {
+            Op::Push(v) => {
+                stack = stack.push(v)
+            },
+            Op::Pop => {
+                if let Option::Some(v) = stack.peek() {
+                    popped_sum += v
+                }
+                stack = apply(stack, op)?
+            },
+            Op::Clear => {
+                stack = apply(stack, op)?
+            },
+        }
+    }
+    Result::Ok(popped_sum)
+}
+
+fn main() -> Int {
+    let ops = [Op::Push(4), Op::Push(7), Op::Pop, Op::Push(2), Op::Pop, Op::Pop]
+    match run_ops(ops) {
+        Result::Ok(v) => println("popped_sum={}", v),
+        Result::Err(e) => println("err: {}", e),
+    }
+    var s: Stack<Int> = Stack::new()
+    s = s.push(1).push(2)
+    println("{} {}", s.describe(), s.peek())
+    println("{}", "abc".twice())
+    0
+}

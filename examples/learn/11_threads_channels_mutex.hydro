@@ -1,0 +1,43 @@
+// 第 5 章：并发基础 —— spawn、Channel 与 Mutex。
+fn main() -> Int {
+    // 无界 channel：多个 worker 发送，主线程汇总。
+    let ch: Channel<Int> = channel()
+    var handles: Array<JoinHandle> = []
+    for p in 0..4 {
+        let id = p
+        handles.push(spawn(|| {
+                for i in 0..3 {
+                    ch.send(id * 10 + i)
+                }
+            }))
+    }
+    var total = 0
+    for _ in 0..12 {
+        total += ch.recv()
+    }
+    for h in handles {
+        h.join()
+    }
+    println("total={}", total)
+
+    // 共享计数器：Mutex 句柄复制后仍指向同一把锁。
+    let counter = Mutex::new(0)
+    var workers: Array<JoinHandle> = []
+    for _ in 0..4 {
+        workers.push(spawn(|| {
+                for _ in 0..100 {
+                    let _old = counter.with(|v| v + 1)
+                }
+            }))
+    }
+    for w in workers {
+        w.join()
+    }
+    println("counter={}", counter.with(|v| v))
+
+    // 有界 channel：容量 2；try_send / try_recv 非阻塞。
+    let bounded: Channel<Int> = channel(2)
+    println("send={} send={} full={}", bounded.try_send(1), bounded.try_send(2), bounded.try_send(3))
+    println("len={} recv={} recv={} empty={}", bounded.len(), bounded.try_recv(), bounded.try_recv(), bounded.try_recv())
+    0
+}

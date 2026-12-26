@@ -1,0 +1,10 @@
+{
+  "id": "option-result-try",
+  "title": "Option/Result 与 ? 错误传播",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10
+}

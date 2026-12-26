@@ -1,0 +1,11 @@
+xs=[1, 2, 3, 4] len=4 first=Some(1) last=Some(4)
+contains=true index=2 slice=[2, 3]
+doubled=[2, 4, 6, 8] evens=[2, 4] total=10
+ada=37 grace=85 missing=None
+has_linus=true len=3
+removed=Some(54) after=2
+keys=[ada, grace] values_len=2
+set=Set([3, 1, 2]) len=3
+insert3=false insert4=true contains2=true
+values=[3, 1, 2, 4]
+after_remove=Set([3, 2, 4])

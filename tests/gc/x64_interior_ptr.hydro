@@ -1,0 +1,42 @@
+// Conservative interior-pointer roots: the arrays/structs are built on a
+// worker thread (whose stack is gone after join), and only interior pointers
+// (addr_of(arr[3]) = chunk+40, addr_of(inner.value) = chunk+32) travel back to
+// the main thread.  GCs on the main thread (the garbage storm below allocates
+// ~16 MiB) must keep those blocks alive via the "third form" candidate check.
+struct Inner {
+    pad: Int,
+    pad2: Int,
+    value: Int,
+}
+
+fn make_interior(ch: Channel<Int>) {
+    var arr: Array<Int> = []
+    for i in 0..1000 {
+        arr.push(i * 11)
+    }
+    let inner = Inner { pad: 1, pad2: 2, value: 77 }
+    let p = unsafe { addr_of(arr[3]) as Int }
+    let q = unsafe { addr_of(inner.value) as Int }
+    ch.send(p)
+    ch.send(q)
+}
+
+fn main() {
+    let ch: Channel<Int> = channel()
+    let h = spawn(|| make_interior(ch))
+    let p = ch.recv() as *const Int
+    let q = ch.recv() as *const Int
+    h.join()
+    // GC is enabled now.  Overwrite the stack with a garbage storm and make
+    // sure the only remaining references are the two interior pointers.
+    for i in 0..4000 {
+        let t = "interior-" + "x".repeat(2000)
+        let a = [i, i + 1, i + 2, i + 3]
+        if t.len() < 9 || a[3] != i + 3 {
+            println("BAD {}", i)
+        }
+    }
+    unsafe {
+        println("interior_array={} interior_struct={}", *p, *q)
+    }
+}

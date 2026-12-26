@@ -1,0 +1,10 @@
+{
+  "id": "stress-loop",
+  "title": "长循环与字符串拼接压力（200k 次）",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 15
+}

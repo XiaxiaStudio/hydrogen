@@ -1071,6 +1071,14 @@ Asm::Image Asm::buildElf(const std::string& entryLabel, uint64_t loadBase, uint6
     const uint64_t dataPayload = data.empty() ? 1 : static_cast<uint64_t>(data.size());
     const uint64_t entry = codeBase + entryOffset;
 
+    // Conservative GC data-segment bounds: bind h_data_lo/h_data_hi to the
+    // program's RW data segment if the runtime did not already do so.  The
+    // GC root scanner reads [h_data_lo, h_data_hi) word by word.
+    if (dataLabels.find("h_data_lo") == dataLabels.end()) {
+        dataLabels["h_data_lo"] = 0;
+        dataLabels["h_data_hi"] = static_cast<int64_t>(data.size());
+    }
+
     // Patch fixups into `code` (in place, so buildElf can be called again).
     patchFixups(codeBase, dataBase);
 
@@ -1218,6 +1226,14 @@ Asm::Image Asm::buildDynamicElf(const std::string& entryLabel,
     const uint64_t codeBase = loadBase + codeFileOff;
     const uint64_t dataFileOff = alignUp(codeFileOff + finalCodeBytes, pageAlign);
     const uint64_t dataBase = loadBase + dataFileOff;
+
+    // GC data-segment bounds cover only the program's own data emitted so far
+    // (the dynamic tables appended below are not roots).  Bind them before the
+    // GOT/dynamic tables are appended to `data`.
+    if (dataLabels.find("h_data_lo") == dataLabels.end()) {
+        dataLabels["h_data_lo"] = 0;
+        dataLabels["h_data_hi"] = static_cast<int64_t>(data.size());
+    }
 
     // ---- Dynamic data, appended after the program's own data ----------------
     auto alignData = [&](size_t alignment) {

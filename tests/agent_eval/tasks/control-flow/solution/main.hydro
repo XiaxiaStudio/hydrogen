@@ -1,0 +1,58 @@
+fn classify(n: Int) -> String {
+    if n < 0 { "neg" } else if n == 0 { "zero" } else { "pos" }
+}
+
+fn collatz_steps(n: Int) -> Int {
+    var x = n
+    var steps = 0
+    while x != 1 {
+        if x % 2 == 0 { x = x / 2 } else { x = 3 * x + 1 }
+        steps += 1
+    }
+    steps
+}
+
+fn digit_sum(n: Int) -> Int {
+    var x = n
+    var s = 0
+    loop {
+        s += x % 10
+        x = x / 10
+        if x == 0 { break }
+    }
+    s
+}
+
+fn main() -> Int {
+    println("classify={} {} {}", classify(-3), classify(0), classify(9))
+    var sum = 0
+    for i in 1..=100 { sum += i }
+    println("sum1to100={}", sum)
+    var evens = 0
+    for i in 0..20 { if i % 2 == 0 { evens += 1 } }
+    println("evens={}", evens)
+    var acc = 0
+    for i in 1..=10 {
+        if i % 3 == 0 { continue }
+        acc += i
+    }
+    println("skip3={}", acc)
+    println("collatz27={}", collatz_steps(27))
+    println("digitsum={}", digit_sum(9875))
+    var table = 0
+    for i in 1..=3 {
+        for j in 1..=3 {
+            table += i * j
+        }
+    }
+    println("table={}", table)
+    var k = 0
+    loop {
+        k += 1
+        if k >= 4 { break }
+    }
+    println("loop={}", k)
+    let label = if sum > 5000 { "big" } else { "small" }
+    println("label={}", label)
+    0
+}

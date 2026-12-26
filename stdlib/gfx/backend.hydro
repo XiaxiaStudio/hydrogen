@@ -18,6 +18,8 @@ import "winmm.hydro"
 
 // Window handle: `kind` 0 = X11, 1 = Win32; the unused backend holds a zeroed
 // dummy handle.  Copies share the native window (close once).
+/// 原生窗口句柄（值类型）：`kind` 0 = X11，1 = Win32；未用后端为全零占位。
+/// 复制句柄共享同一原生窗口（只 close 一次）。
 struct GfxWindow {
     kind: Int,
     x11: X11Window,
@@ -38,6 +40,7 @@ fn gfx_backend_is_windows() -> Bool {
     win32_available()
 }
 
+/// 打开原生窗口（Linux: X11；Windows: User32）。失败返回 Err(消息)。
 fn gfx_window_open(title: String, w: Int, h: Int) -> Result<GfxWindow, String> {
     if win32_available() {
         match win32_open(title, w, h) {
@@ -56,6 +59,7 @@ fn gfx_window_open(title: String, w: Int, h: Int) -> Result<GfxWindow, String> {
     }
 }
 
+/// 轮询窗口事件，返回本帧的 InputEvent 数组（纯 H，界面层可过期）。
 fn gfx_window_poll(win: GfxWindow) -> Array<InputEvent> {
     if win.kind == 1 {
         win32_poll_events(win.win32)
@@ -64,6 +68,7 @@ fn gfx_window_poll(win: GfxWindow) -> Array<InputEvent> {
     }
 }
 
+/// 把命令列表渲染并呈现到窗口（后台会新建 Canvas/命令）；长运行循环请用直接像素路径。
 fn gfx_window_present(
     win: GfxWindow, bg: Int, cmds: Array<GfxCmd>, images: Array<Image>,
 ) -> Unit {
@@ -75,6 +80,7 @@ fn gfx_window_present(
     }
 }
 
+/// 关闭窗口并释放原生资源（重复关闭安全）。
 fn gfx_window_close(win: GfxWindow) -> Unit {
     if win.kind == 1 {
         win32_close(win.win32)
@@ -109,6 +115,7 @@ fn gfx_audio_off_value() -> GfxAudioOut {
 // built-in null sink (no device), numeric = waveOut device id.  On Linux:
 // ALSA device names ("default", "null", ...).  Returns a clear Err (never
 // panics) when the device is unavailable.
+/// 打开音频输出设备（Linux: ALSA；Windows: WinMM/软空接收）。
 fn gfx_audio_open(device: String, rate: Int, latency_ms: Int) -> Result<GfxAudioOut, String> {
     if win32_available() {
         match winmm_open(device, rate) {
@@ -139,6 +146,7 @@ fn gfx_audio_open(device: String, rate: Int, latency_ms: Int) -> Result<GfxAudio
     }
 }
 
+/// 向音频输出写入 PCM16 采样，返回实际写入/排队的帧数。
 fn gfx_audio_write(h: GfxAudioOut, samples: Array<Int>) -> Result<Int, String> {
     if h.kind == 1 {
         winmm_write(h.win, samples)
@@ -155,6 +163,7 @@ fn gfx_audio_drain(h: GfxAudioOut) -> Result<Unit, String> {
     }
 }
 
+/// 关闭音频输出并释放资源。
 fn gfx_audio_close(h: GfxAudioOut) -> Unit {
     if h.kind == 1 {
         winmm_close(h.win)

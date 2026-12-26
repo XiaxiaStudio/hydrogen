@@ -1,0 +1,11 @@
+{
+  "id": "args-env-stdin",
+  "title": "命令行参数、环境变量与标准输入",
+  "mode": "run",
+  "args": ["alpha", "3", "5"],
+  "stdin": "10\n20\n30\n",
+  "env": {"AGENT_EVAL_MODE": "release"},
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10
+}

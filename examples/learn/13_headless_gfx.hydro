@@ -1,0 +1,31 @@
+// 第 6 章：纯 H gfx 的无头渲染（不需要窗口、显示器或 FFI 参数）。
+import "../../stdlib/gfx/gfx.hydro"
+
+struct Dot {
+    x: Int,
+    y: Int,
+}
+
+fn scene(d: Dot, frame: Int) -> Array<GfxCmd> {
+    var cmds: Array<GfxCmd> = []
+    cmds.push(gfx_fill_rect(0, 0, 96, 64, 0xFF16202C))
+    cmds.push(gfx_draw_rect(0, 0, 96, 64, 0xFF8FB6D9))
+    cmds.push(gfx_fill_rect(d.x, d.y, 6, 6, 0xFFFFE040))
+    cmds.push(gfx_text(4, 4, "frame " + str(frame), 0xFFFFFFFF, 1))
+    cmds
+}
+
+fn main() -> Int {
+    var d = Dot { x: 8, y: 36 }
+    let noimg: Array<Image> = []
+    var f = 0
+    while f < 3 {
+        // 每帧：构建命令列表 -> gfx_render 光栅化 -> 计算确定性哈希。
+        let canvas = gfx_render(96, 64, 0xFF101418, scene(d, f), noimg)
+        let cap = gfx_capture_frame(canvas, f, "", "learn").unwrap()
+        println("{}", gfx_capture_line(cap))
+        d.x += 4
+        f += 1
+    }
+    0
+}

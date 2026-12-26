@@ -1,0 +1,23 @@
+// GC with a dynamically linked FFI program: the heap-allocated String `s` is
+// live across a garbage churn that triggers collections, then passed to libc
+// strlen. Checks the dynamic-ELF data-root range (H data before the dynamic
+// tables) and that FFI string access after GC still sees intact bytes.
+extern "C" fn strlen(s: String) -> Int;
+
+fn churn(n: Int) -> Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        let g = [i, i + 1, i + 2, i + 3]
+        acc += g[1]
+        i += 1
+    }
+    acc
+}
+
+fn main() {
+    let s = "hello" + " " + "hydrogen"
+    let acc = churn(1000000)
+    let n = strlen(s)
+    println("{} {} {}", n, s, acc)
+}

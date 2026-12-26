@@ -1,0 +1,9 @@
+== tests/verify.hydro ==
+test normalize_name ... ok
+test word_count ... ok
+test safe_div ... ok
+test first_even ... ok
+test temperature ... ok
+test sum_positive ... ok
+6 passed, 0 failed
+all test files passed

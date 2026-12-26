@@ -1,0 +1,10 @@
+init=10 20
+write=42
+swap=20 42
+read=20 same=true null=false
+roundtrip=true 20
+alloc=true aligned=true
+zero=0 0
+filled=100 103 107
+byte0=100 byte1=0
+empty_null=true

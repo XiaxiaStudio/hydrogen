@@ -1,0 +1,10 @@
+{
+  "id": "print-format",
+  "title": "打印与格式化基础",
+  "mode": "run",
+  "args": [],
+  "stdin": null,
+  "expect_exit": 0,
+  "expect_stderr": null,
+  "timeout": 10
+}

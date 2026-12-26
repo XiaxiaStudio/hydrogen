@@ -27,6 +27,7 @@ const DATETIME_SATURDAY: Int = 6
 // UTC date/time value.  `weekday` is 0 = Sunday .. 6 = Saturday; `ms` is
 // 0..999.  Field ranges are not enforced by the struct itself (use
 // parse_iso8601 for validated input or form a value via from_unix_ms).
+/// UTC 日期时间：year/month/day/hour/minute/second/ms 与 weekday（0=Sunday? 见模块文档）。
 struct DateTime {
     year: Int,
     month: Int,
@@ -39,6 +40,7 @@ struct DateTime {
 }
 
 // Calendar date without time-of-day (returned by civil_from_days).
+/// 日历日期（无时间），由 `civil_from_days` 返回。
 struct CivilDate {
     year: Int,
     month: Int,
@@ -129,6 +131,7 @@ fn weekday_from_days(z: Int) -> Int {
 
 // Build a UTC DateTime for a Unix timestamp in milliseconds.
 // Negative values (before 1970) are handled with floor division.
+/// 把 Unix 毫秒时间戳转换为 UTC DateTime。
 fn from_unix_ms(ms: Int) -> DateTime {
     let days = datetime_floor_div(ms, DATETIME_MS_PER_DAY)
     let rem = ms - days * DATETIME_MS_PER_DAY
@@ -152,12 +155,14 @@ fn from_unix_ms(ms: Int) -> DateTime {
 }
 
 // Build a UTC DateTime for a Unix timestamp in seconds.
+/// 把 Unix 秒时间戳转换为 UTC DateTime（ms=0）。
 fn from_unix_s(sec: Int) -> DateTime {
     from_unix_ms(sec * 1000)
 }
 
 // Milliseconds since the Unix epoch for a DateTime (fields are assumed valid;
 // `weekday` is ignored and recomputed by callers that need it).
+/// 把 DateTime 转换为 Unix 毫秒时间戳。
 fn to_unix_ms(dt: DateTime) -> Int {
     let days = days_from_civil(dt.year, dt.month, dt.day)
     days * DATETIME_MS_PER_DAY +
@@ -169,11 +174,13 @@ fn to_unix_ms(dt: DateTime) -> Int {
 
 // Seconds since the Unix epoch, rounded toward negative infinity (the
 // conventional Unix time_t mapping for sub-second values).
+/// 把 DateTime 转换为 Unix 秒时间戳。
 fn to_unix_s(dt: DateTime) -> Int {
     datetime_floor_div(to_unix_ms(dt), 1000)
 }
 
 // Current UTC time from the runtime clock (`now_ms`).
+/// 返回当前 UTC 时间（来自系统时钟）。
 fn now_utc() -> DateTime {
     from_unix_ms(now_ms())
 }
@@ -212,6 +219,7 @@ fn datetime_parse_uint(s: String, start: Int, count: Int, what: String) -> Resul
 // and are truncated right-padded to milliseconds.  Only uppercase 'T' and 'Z'
 // are accepted; timezone offsets, week dates, ordinal dates, leap seconds and
 // negative years are rejected with a descriptive error string.
+/// 解析 ISO-8601 时间字符串（如 `2026-01-02T03:04:05Z`），失败返回 Err。
 fn parse_iso8601(s: String) -> Result<DateTime, String> {
     if s.len() < 10 {
         return Result::Err("invalid ISO-8601 timestamp: expected YYYY-MM-DD")
@@ -332,6 +340,7 @@ fn parse_iso8601(s: String) -> Result<DateTime, String> {
 
 // Format a UTC DateTime as YYYY-MM-DDTHH:MM:SS[.mmm]Z; the fractional part is
 // emitted only when `ms` is non-zero.  Round-trips with parse_iso8601.
+/// 格式化为 ISO-8601 字符串（UTC，`Z` 结尾）。
 fn format_iso8601(dt: DateTime) -> String {
     var out = datetime_pad_year(dt.year) + "-" + datetime_pad(dt.month, 2) + "-" +
         datetime_pad(dt.day, 2) + "T" + datetime_pad(dt.hour, 2) + ":" +

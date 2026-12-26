@@ -98,6 +98,7 @@ fn gfx_in_checkpoints(checkpoints: Array<Int>, frame: Int) -> Bool {
 
 // Path for a frame snapshot: "<dir>/<prefix>-<frame padded to 4>.png".
 // An empty `dir` means the current directory.
+/// 生成第 `frame` 帧的捕获文件路径：`dir/prefix-NNNN.png`（4 位零填充）。
 fn gfx_capture_path(dir: String, prefix: String, frame: Int) -> String {
     let name = prefix + "-" + gfx_zero_pad(frame, 4) + ".png"
     if dir.len() == 0 {
@@ -112,6 +113,7 @@ fn gfx_capture_path(dir: String, prefix: String, frame: Int) -> String {
 // Render `canvas` at checkpoint `frame`: compute the pixel hash and optionally
 // write a PNG snapshot (when `png_dir` is non-empty).  Returns the capture
 // record; the caller prints the deterministic "frame=..." line.
+/// 捕获一帧：渲染 `cmds` 到 Canvas，保存 PNG（可选），并返回 FrameCapture（含哈希行）。
 fn gfx_capture_frame(
     canvas: Canvas, frame: Int, png_dir: String, prefix: String,
 ) -> Result<FrameCapture, String> {
@@ -138,6 +140,7 @@ fn gfx_capture_frame(
 // Deterministic one-line checkpoint summary:
 //   "frame=12 size=320x240 hash=0123456789abcdef png=<path>"
 // `png=<path>` is omitted when no PNG was written.
+/// 把 FrameCapture 格式化为确定性的检查点行（含帧号、尺寸、hash）。
 fn gfx_capture_line(cap: FrameCapture) -> String {
     var line = "frame=" + str(cap.frame) + " size=" + str(cap.width) + "x" + str(cap.height) +
         " hash=" + gfx_hex64(cap.hash)
