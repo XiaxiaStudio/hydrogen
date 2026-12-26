@@ -3,6 +3,15 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.2.1 Trusted Publishing 验证发布（2026-12-26）
+
+- [x] 版本号：`src/main.cpp`（usage/version/doctor）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步升级到 `1.2.1`（无功能变更）。
+- [x] 本地构建与回归：`make BUILD_DIR=/tmp/hbuild121` 成功；`/tmp/hbuild121/hydrogen version` = `Hydrogen (H) 1.2.1`；`tests/run_tests.py` **618 passed / 0 failed**；`tests/tools_cli/run_tooling_tests.py` **46 passed / 0 failed**（设置 `HYDROGEN_HOME` 指向仓库）。
+- [x] GitHub Actions 发布：commit `e627f21` / tag `v1.2.1` 触发 [run 51965593518](https://github.com/XiaxiaStudio/hydrogen/actions/runs/51965593518)，2m14s 全部成功（Linux ARM64 构建、MinGW Windows x64 构建、prepack 版本/产物校验、`npm publish --provenance --access public`）。
+- [x] npm 与 Trusted Publishing：`@xiaxia212/hydrogen@1.2.1` 已发布，`dist-tags.latest = 1.2.1`，带 SLSA provenance（`gitHead=e627f21bf52526c46fc51c59e73bd0681451b862`）；零 `NPM_TOKEN`，由 GitHub OIDC Trusted Publisher 完成。
+- [x] 从 registry 安装验证：`npm install -g --prefix /tmp/npm121 @xiaxia212/hydrogen@1.2.1` 后 `hydrogen version` = `Hydrogen (H) 1.2.1`，`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- 备注：workflow 中 `actions/checkout@v4` / `actions/setup-node@v4` 触发 Node.js 20 运行时弃用警告（GitHub 强制在 Node 24 运行，非阻塞）；后续可升级 action 大版本。
+
 ## 0. 发布前必须全部为 PASS
 
 - [x] 本地门禁：`python3 tests/release_check.py --full`（build / fmt / run_tests / native_diff / x64 suite / corpus audit / stability / large-frame / games 38 项 / Windows 765/768 项（本地/真机） / games 38 本地 / 51 Windows（含无头三示例 golden） / remote selftest 20 项 / dwarf 272 项 / x64 selftest / dwarf-selftest 272 项 / sanitizers / fuzz / x64-math / pe64-selftest）（2026-12-20，1.0.0 构建：**17/17 PASS**；sanitizers 1558s、fuzz-smoke 270 runs 0 失败、x64-math 10,873 例 0 不一致、pe64-selftest 3802；报告 `tests/release_check_report.md` 本地生成不入库）

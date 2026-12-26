@@ -9,6 +9,7 @@
 - 版本号从 `1.2.0` 升级到 `1.2.1`：`src/main.cpp`（usage/`version`/doctor）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步。
 - 用途：首次通过 GitHub Actions Trusted Publishing（GitHub OIDC，无 `NPM_TOKEN`）发布 `@xiaxia212/hydrogen@1.2.1`，验证 npm 信任发布者连接；功能与 1.2.0 等价。
 - 发布 workflow：`.github/workflows/npm-publish.yml`（tag `v1.2.1` 触发；构建 Linux ARM64 + Windows x64 编译器；prepack 校验版本/产物后 `npm publish --provenance --access public`）。
+- **已验证（2026-12-26）**：commit `e627f21` / tag `v1.2.1` 触发 Actions run `51965593518`，全部步骤成功（2m14s，含 `Publish to npmjs.org`）；npm registry `latest = 1.2.1`，带 SLSA provenance 证明（`gitHead=e627f21…`）；从 registry 安装验证 `hydrogen version` = `Hydrogen (H) 1.2.1`、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。本地 `/tmp/hbuild121/hydrogen` 通过 `tests/run_tests.py` 618/618 与 `tests/tools_cli/run_tooling_tests.py` 46/46。
 
 ## 2.0 进行中：M1 H 前端——词法分析器（2026-12-26；软件版本仍为 1.2.0）
 
