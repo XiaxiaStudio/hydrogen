@@ -2608,6 +2608,24 @@ unsafe fn preregister_trait_names(s: *mut Sema) {
             let hooks = ag(s, fi, node, TR_HOOKS)
             trset(s, id, RTR_HOOK_FILE, fi)
             trset(s, id, RTR_HOOK_NODE, hooks)
+            // Associated type names are visible to earlier type-resolution
+            // passes (C++ keeps the parser's associated declarations on the
+            // TraitDecl); bounds are resolved in register_traits.
+            let astart = unsafe { (*s).arec.len() / RAS_STRIDE }
+            trset(s, id, RTR_ASSOC_START, astart)
+            var acount = 0
+            var acur = ag(s, fi, node, TR_ASSOC_TYPES)
+            while acur != 0 {
+                let anode = ag(s, fi, acur, L_VALUE)
+                let aid = new_assoc_rec(s)
+                asset(s, aid, RAS_NAME, astr_idx(s, fi, anode, AT_NAME))
+                asset(s, aid, RAS_FILE, fi)
+                asset(s, aid, RAS_LINE, ag(s, fi, anode, S_LINE))
+                asset(s, aid, RAS_COL, ag(s, fi, anode, S_COL))
+                acount += 1
+                acur = ag(s, fi, acur, L_NEXT)
+            }
+            trset(s, id, RTR_ASSOC_COUNT, acount)
             cur = ag(s, fi, cur, L_NEXT)
         }
         fi += 1
@@ -3024,10 +3042,12 @@ unsafe fn register_traits(s: *mut Sema) {
             trset(s, id, RTR_OWNER, owner)
             let fi = trget(s, id, RTR_FILE)
             let node = trget(s, id, RTR_NODE)
-            let astart = unsafe { (*s).arec.len() / RAS_STRIDE }
-            trset(s, id, RTR_ASSOC_START, astart)
+            // Associated declarations were precreated in preregister_trait_names;
+            // validate duplicates and resolve their trait bounds here.
+            let astart = trget(s, id, RTR_ASSOC_START)
             var assoc_names: Array<Int> = []
             var cur = ag(s, fi, node, TR_ASSOC_TYPES)
+            var ai = 0
             while cur != 0 && !failed(s) {
                 let anode = ag(s, fi, cur, L_VALUE)
                 let aname = astr_idx(s, fi, anode, AT_NAME)
@@ -3045,11 +3065,7 @@ unsafe fn register_traits(s: *mut Sema) {
                     return
                 }
                 assoc_names.push(aname)
-                let aid = new_assoc_rec(s)
-                asset(s, aid, RAS_NAME, aname)
-                asset(s, aid, RAS_FILE, fi)
-                asset(s, aid, RAS_LINE, ag(s, fi, anode, S_LINE))
-                asset(s, aid, RAS_COL, ag(s, fi, anode, S_COL))
+                let aid = astart + ai
                 let bstart = unsafe { (*s).abnds.len() }
                 asset(s, aid, RAS_BOUND_START, bstart)
                 var bcount = 0
@@ -3069,9 +3085,10 @@ unsafe fn register_traits(s: *mut Sema) {
                     bc = ag(s, fi, bc, L_NEXT)
                 }
                 asset(s, aid, RAS_BOUND_COUNT, bcount)
+                ai += 1
                 cur = ag(s, fi, cur, L_NEXT)
             }
-            trset(s, id, RTR_ASSOC_COUNT, unsafe { (*s).arec.len() / RAS_STRIDE } - astart)
+            trset(s, id, RTR_ASSOC_COUNT, ai)
         }
         id += 1
     }
