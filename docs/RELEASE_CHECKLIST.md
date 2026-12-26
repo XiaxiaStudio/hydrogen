@@ -8,7 +8,8 @@
 - [x] 版本号同步 `1.4.0` → `1.4.1`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
 - [x] M2 hc 扩展：String/堆、`for` 范围、`Array<Int|Bool|String>`、`match`/`if let`/`while let`/Option/Result/`?`、用户 struct/enum；`hc.hydro` 5005 行 + `hc_rt.hydro` 581 行 + `a64.hydro` 500 行；65 夹具 + 2 examples。
 - [x] 验证：`run_hc_checks.py` **339/339**；`fmt --check selfhost/src tests/selfhost/hc` 80 文件；M1 全语料 **930/930**（lexer/parser/AST/check）；`run_tests.py` 618/618；tooling 46/46。
-- [ ] 发布：`v1.4.1` tag 触发 npm 1.4.1 provenance + GitHub Release（待验证）。
+- [x] 发布：tag `v1.4.1`（commit `b58b5cb`）触发 Actions run [51991031507](https://github.com/XiaxiaStudio/hydrogen/actions/runs/51991031507)，1m45s 全部成功；`@xiaxia212/hydrogen@1.4.1`（latest、provenance，gitHead `b58b5cb…`）+ GitHub Release `v1.4.1` 附 `xiaxia212-hydrogen-1.4.1.tgz`。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm141 @xiaxia212/hydrogen@1.4.1` → version=1.4.1、hello 正常。
 
 ## 1.4.0 M2 早期垂直切片（2026-12-27）
 

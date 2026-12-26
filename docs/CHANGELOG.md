@@ -13,7 +13,7 @@
 - 限制：bump 堆无 GC/释放；数组仅标量元素；无用户 impl 方法/`self`/静态关联函数、无泛型/trait/闭包、无 Map/Set/Float/const/type alias/import/多文件/unsafe/FFI、无编译期穷尽性/不可达诊断、无聚合整体打印/相等；enum 结构体变体语法受参考解析器限制。
 - **用户 struct/enum 细节（提交待发布）**：`hc.hydro` 3673 → 5005 行；用户类型元数据表、两遍注册与前向引用、递归值类型拒绝（H0502 子集）；`struct` 字面量（任意字段顺序/全字段必需/未知/重复/缺失诊断）、字段读/写/复合与嵌套链、数组字段索引/push；`enum` 单元/元组变体构造（标签 0 起、0/1/多字段 payload 布局；参考解析器不支持 `Variant { ... }` 结构体变体语法）；递归克隆覆盖 struct/enum 字段与 payload；match/if let/while let 支持 struct/enum 模式（简写/重命名/`..` 剩余/嵌套/or/守卫）。新增 8 个夹具：struct_basic、struct_value_semantics、enum_basic、match_struct_patterns、match_enum_patterns、struct_enum_aggregates、struct_enum_forward_refs、struct_unwrap_panic；总计 65 夹具 + 2 examples，`run_hc_checks.py` **339/339**；M1 全语料 **930/930**。
 - 限制：无 impl 方法/`self`/静态关联函数（明确报错）；enum 结构体变体不支持；数组仅标量元素（无聚合数组/数组模式/结构体 for-in）；无 struct/enum 整体打印/格式化/相等/排序；无泛型/trait/闭包/Map/Set/Float/const/type alias/import/unsafe/FFI；bump 堆无 GC/释放；未穷尽 match 运行期陷阱；类型检查仍为 hc 子集检查器。
-- 发布：待 `v1.4.1` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- 发布（2026-12-27）：tag `v1.4.1`（commit `b58b5cb`）触发 Actions run 51991031507，1m45s 全部成功；`@xiaxia212/hydrogen@1.4.1` 已发布（`latest=1.4.1`，provenance，`gitHead=b58b5cb1…`），GitHub Release `v1.4.1` 自动创建并附 `xiaxia212-hydrogen-1.4.1.tgz`；registry 安装验证 `hydrogen version`=1.4.1、`hello` 正常。
 
 ## 2.0 M2 扩展：match、Option/Result 与 `?`（2026-12-27，尚未单独发版）
 
