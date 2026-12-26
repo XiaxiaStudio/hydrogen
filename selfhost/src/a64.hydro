@@ -165,6 +165,11 @@ fn a64_sub_sp_reg(a: *mut Asm, rm: Int) {
     a64_emit(a, 0xCB200000 | ( (rm & 31) << 16) | (3 << 13) | (31 << 5) | 31)
 }
 
+// add sp, sp, xm  (ADD extended register, UXTX; 31 is SP as Rn/Rd).
+fn a64_add_sp_reg(a: *mut Asm, rm: Int) {
+    a64_emit(a, 0x8B200000 | ( (rm & 31) << 16) | (3 << 13) | (31 << 5) | 31)
+}
+
 fn a64_add_imm(a: *mut Asm, rd: Int, rn: Int, imm: Int) {
     a64_emit(a, 0x91000000 | ( (imm & 0xFFF) << 10) | ( (rn & 31) << 5) | (rd & 31))
 }

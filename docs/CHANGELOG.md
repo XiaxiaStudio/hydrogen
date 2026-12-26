@@ -2,6 +2,18 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.4 M2：>8 参数、Array.sort 与完整 H 前端可由 hc 编译（2026-12-27）
+
+### Added / Changed
+
+- **>8 参数 ABI**：`hc` 私有 ABI 支持任意参数数量（0..7 走 x0..x7 快路径不变；第 8 个起调用方左到右求值入帧临时槽、逆序压 16 字节对齐栈槽，调用间不分配/GC；被调方从 `[x29+16+16*(i-8)]` 读入并先载入全部参数再克隆，值语义/GC 根安全）；移除 `HC_MAX_PARAMS`；9/10/11/12/16 参数、递归/互递归/嵌套/表达式内调用、混合 Int/Bool/Float/String/struct/enum/Array/Option/Result/pointer 参数均有测试。
+- **Array.sort()**：参考一致——原地升序、返回 Unit、要求可变 receiver；仅 Int/Float/String（Bool 与参考 sema 一致拒绝并报 `sort() requires Int, Float, or String elements, found Bool`）；Int 有符号升序、Float 参考比较器（-0.0/NaN 可见行为一致）、String 无符号字节字典序；三种编译期特化堆排助手（不分配/不 GC）；越界/只读 receiver/参数个数错误诊断与参考一致。
+- **完整 H 前端可由 hc 编译（里程碑）**：`hc` 编译 `selfhost/src/check_dump.hydro`（types 1004 + sema 11571 + check_dump 370 + parser/ast/lexer/token/diag，共约 1.6 万行）成功；`/tmp/hc_h`（stage0 构建 hc）产物与 `/tmp/hc_h1`（stage1 自举编译器）产物**逐字节一致**：**1,955,295 B、sha256 `a375fb1a0f0252d5cfc4adadb06eab8c51e8ea56055068b972def42ad1fe436f`**；stage1 编译 34.24s、302MB RSS、81 次 GC、最大活集≈56.6MiB。两者运行 check JSON 与 C++ 参考：**官方 330/330 夹具、全语料 978/978 文件逐字节一致（0 failed，18.7s）**。
+- **自编译链更新**：`selfhost/src/{hc.hydro 9698, a64.hydro 606, hc_rt.hydro 1923, hc_runtime_src.hydro 12 行/34.3KB}`；`hc_w1==hc_w2==hc_w3`（1,861,439 B、mode 755、sha256 `4bb169a023dc3d49084f3c104af2ffdcbdab58ac76459644624a0d0567fb90fa`；stage1 2.9s、stage2/3 各≈31.7s、RSS≈298MB）；各阶段编译 hello/GC/参数/排序夹具输出与金标一致；阶段1 编译 `parse_dump.hydro` 正常。
+- **测试**：新增 `many_params`、`many_params_gc`、`array_sort` 3 个夹具（总计 98 根夹具 + 9 helper + 2 examples）；`run_hc_checks.py` **529/529**；`fmt --check selfhost/src tests/selfhost/hc` 128 文件；M1 全语料 **978/978**（lexer 21/21、parser 4/4、AST 4/4、check 330+978）；`tests/run_tests.py` 618/618；`tooling` 46/46。
+- **限制**：保守 GC 256MiB 固定堆/单线程/raw_alloc 不作为根；`hc` 仍缺 impl 方法/`self`、泛型/trait、闭包/迭代器、Map/Set、type alias、FFI、线程/原子、`format`/`assert`/`read_line`、sin/cos 等、聚合整体打印/排序/更多方法；指针布局/无 repr 等既有差异；预编译二进制仍为 C++ 参考编译器。
+- 发布：待 `v1.4.4` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.3 M2 自举里程碑：Float、运行时 I/O、值堆 GC 与 stage1==stage2==stage3（2026-12-27）
 
 ### Added / Changed

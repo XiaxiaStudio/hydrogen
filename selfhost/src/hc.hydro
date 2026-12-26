@@ -17,9 +17,10 @@
 // process/file/environment I/O and filled_array):
 //   * top-level `fn` declarations with Int/Float/Bool/String/Unit/Array<T>/
 //     Option<T>/Result<T, E>/declared struct/declared enum/raw pointer
-//     parameters and return types (results in x0; arguments in x0..x7, at most
-//     8 params; Float values are passed/returned as raw 64-bit IEEE bits in the
-//     same registers/slots as other words)
+//     parameters and return types (results in x0; arguments 0..7 in x0..x7 and
+//     arguments 8+ in caller outgoing stack slots, arbitrary count within
+//     frame/stack limits; Float values are passed/returned as raw 64-bit IEEE
+//     bits in the same registers/slots as other words)
 //   * top-level `const NAME = expr` and typed `const NAME: Type = expr`
 //     declarations with Int, Bool or String values (the type annotation is
 //     optional; only Int/Bool/String constants are supported). Initializers are
@@ -90,12 +91,15 @@
 //     so NaN != NaN and -0.0 == 0.0) without mutating the array.
 //     `a.join(sep)` is defined for `Array<String>` only and returns the
 //     concatenated elements with `sep` (empty array => empty String; NUL/UTF-8
-//     bytes preserved). Array equality/ordering with `==`/`<`, array patterns,
-//     printing whole arrays, and other Array methods (is_empty, insert, remove,
-//     clear, reverse, sort, first, last, map/filter/reduce/any/all/find) are not
-//     supported in this slice. Mutating a `let` binding, a parameter, a
-//     temporary expression, or the root of an active for-in loop is rejected
-//     at compile time.
+//     bytes preserved). `a.sort()` requires a mutable array receiver and sorts
+//     an `Array<Int>`, `Array<Float>` or `Array<String>` in place in ascending
+//     order (Unit result; Float/String use the reference heapsort comparator,
+//     Int uses signed order). Array equality/ordering with `==`/`<`, array
+//     patterns, printing whole arrays, and other Array methods (is_empty,
+//     insert, remove, clear, reverse, first, last, map/filter/reduce/any/all/
+//     find) are not supported in this slice. Mutating a `let` binding, a
+//     parameter, a temporary expression, or the root of an active for-in loop
+//     is rejected at compile time.
 //   * user-defined `struct Name { field: Type, ... }` declarations (fields:
 //     any supported value type — Int, Float, Bool, String, Array<T>,
 //     Option/Result, raw pointers, declared structs/enums; forward references
@@ -341,13 +345,13 @@
 //   arrays/aggregates, ordering (`<` etc.) on arrays/structs/enums/Option/
 //   Result (structural `==`/`!=` is supported), recursive value types,
 //   `expect`/`map`/`and_then`/`map_err` and other Option/Result methods, Array
-//   methods other than len/push/pop/slice/contains/join (`is_empty`, `insert`,
-//   `remove`, `clear`, `reverse`, `sort`, `first`, `last`, `map`, `filter`,
+//   methods other than len/push/pop/slice/contains/join/sort (`is_empty`,
+//   `insert`, `remove`, `clear`, `reverse`, `first`, `last`, `map`, `filter`,
 //   `reduce`, `any`, `all`, `find`), String methods other than
 //   len/slice/contains/starts_with/ends_with/split/replace/repeat/to_lower/
 //   parse_int/parse_float (`is_empty`, `trim`, `to_upper`, `chars`),
-//   compile-time exhaustiveness/unreachability diagnostics, functions with
-//   more than 8 parameters, and code that the simple type checker here rejects.
+//   compile-time exhaustiveness/unreachability diagnostics, and code that the
+//   simple type checker here rejects.
 //   For Float: top-level `const` declarations still only support Int/Bool/
 //   String (no Float constants or builtin PI), arbitrary fractional `pow`
 //   exponents beyond the integer/0.5 algorithm are unsupported (current
@@ -457,7 +461,10 @@
 // the same heap and allocation behavior.
 //
 // Calling convention (private to hc-generated code):
-//   * arguments 0..7 in x0..x7, result in x0 (Bools are 0/1)
+//   * arguments 0..7 in x0..x7; arguments 8..n-1 in the caller's outgoing
+//     stack area at [sp+0], [sp+16], ... (16-byte slots), which the callee
+//     reads at [x29+16+16*(i-8)] after its standard prologue; result in x0
+//     (Bools are 0/1; Float args/results are raw IEEE-754 bits)
 //   * x19 = heap bump high-water, x20 = heap end, x21 = initial SP, x22..x28 =
 //     GC allocator state (callee-saved, initialized by _start; only the
 //     allocator/GC update x19 and the GC state); x17/x18 are reserved
@@ -507,7 +514,6 @@ const HC_TY_STRUCT = 10
 const HC_TY_ENUM = 11
 const HC_TY_POINTER = 12
 
-const HC_MAX_PARAMS = 8
 // The value heap/GC constants (HC_GC_HEAP_SIZE = 256 MiB, metadata, mark stack,
 // bitmap offsets and size classes) live in hc_rt.hydro and are imported here.
 
@@ -655,6 +661,9 @@ struct Compiler {
     rt_arr_set: Int,
     rt_arr_push: Int,
     rt_arr_pop: Int,
+    rt_arr_sort_int: Int,
+    rt_arr_sort_float: Int,
+    rt_arr_sort_str: Int,
     rt_print_int: Int,
     rt_print_bool: Int,
     rt_print_str: Int,
@@ -2050,10 +2059,6 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             (*c).fn_ptypes.push(pty)
         }
         let nparams = (*c).fn_ptypes.len() - pstart
-        if nparams > HC_MAX_PARAMS {
-            hc_fail(c, line, col, "functions with more than 8 parameters are not supported in this slice")
-            return
-        }
         let ret = hc_type_of(c, ast_get(arena, fnode, FN_RET_TYPE), line, col)
         if (*c).failed {
             return
@@ -6458,6 +6463,45 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_ERR
     }
     let pstart = (*c).fn_pstart[fidx]
+    // <=8 parameters keep the original fast path: evaluate each argument and
+    // push it on the stack, then pop all arguments into x0..x(argc-1).
+    if argc <= 8 {
+        var cur = args
+        var k = 0
+        while cur != 0 {
+            let anode = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            let pty = (*c).fn_ptypes[pstart + k]
+            let aty = hc_emit_expr_expected(c, anode, pty)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if !hc_ty_can_assign(c, aty, pty) && aty != HC_TY_NEVER {
+                hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + name + "': expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
+                return HC_TY_ERR
+            }
+            a64_str_pre_sp(a, 0)
+            k += 1
+        }
+        var r = argc - 1
+        while r >= 0 {
+            a64_ldr_post_sp(a, r)
+            r -= 1
+        }
+        let pos = a64_bl_ph(a)
+        (*c).call_pos.push(pos)
+        (*c).call_fn.push(fidx)
+        return (*c).fn_ret[fidx]
+    }
+    // >8 parameters (private hc ABI): arguments 0..7 travel in x0..x7, and
+    // arguments 8..argc-1 are placed in the caller's outgoing argument area at
+    // [sp + 0], [sp + 16], ... (16-byte slots), so the callee sees argument i
+    // at [x29 + 16 + 16*(i-8)] after its standard prologue. Evaluate each
+    // argument left-to-right into a frame temporary first (all of these slots
+    // are GC roots via the stack scan), then push stack arguments in reverse
+    // order, load x0..x7, call, and reclaim the outgoing area.
+    let arg_base = (*c).nslots
+    (*c).nslots = arg_base + argc
     var cur = args
     var k = 0
     while cur != 0 {
@@ -6472,17 +6516,28 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
             hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + name + "': expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
-        a64_str_pre_sp(a, 0)
+        hc_store_slot(c, arg_base + k, 0)
         k += 1
     }
-    var r = argc - 1
-    while r >= 0 {
-        a64_ldr_post_sp(a, r)
-        r -= 1
+    var sk = argc - 1
+    while sk >= 8 {
+        hc_load_slot(c, arg_base + sk, 0)
+        a64_str_pre_sp(a, 0)
+        sk -= 1
+    }
+    var rk = 0
+    while rk < 8 {
+        hc_load_slot(c, arg_base + rk, rk)
+        rk += 1
     }
     let pos = a64_bl_ph(a)
     (*c).call_pos.push(pos)
     (*c).call_fn.push(fidx)
+    let stack_bytes = (argc - 8) * 16
+    if stack_bytes > 0 {
+        a64_mov_imm(a, 16, stack_bytes)
+        a64_add_sp_reg(a, 16)
+    }
     return (*c).fn_ret[fidx]
 }
 
@@ -7485,6 +7540,30 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
         let done_pos = a64_here(a)
         a64_patch_b(a, done_branch, done_pos)
         return hc_ty_option(c, elem_ty)
+    }
+    if mname == "sort" {
+        if argc != 0 {
+            hc_fail_node(c, node, "sort() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let arr_ty = hc_mut_array_receiver(c, node, recv, "sort")
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let ety = hc_ty_elem(c, arr_ty)
+        if ety != HC_TY_INT && ety != HC_TY_FLOAT && ety != HC_TY_STRING {
+            hc_fail_node(c, recv, "sort() requires Int, Float, or String elements, found " + hc_ty_name(c, ety))
+            return HC_TY_ERR
+        }
+        hc_load_place_value(c, recv)
+        if ety == HC_TY_INT {
+            a64_bl(a, (*c).rt_arr_sort_int)
+        } else if ety == HC_TY_FLOAT {
+            a64_bl(a, (*c).rt_arr_sort_float)
+        } else {
+            a64_bl(a, (*c).rt_arr_sort_str)
+        }
+        return HC_TY_UNIT
     }
     if mname == "slice" {
         if argc != 2 {
@@ -8767,10 +8846,26 @@ unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
     let movz_pos = a64_here(a)
     a64_movz(a, 16, 0, 0)
     a64_sub_sp_reg(a, 16)
-    // Copy incoming argument registers x0..x(n-1) into the parameter slots.
+    // Copy incoming arguments into the parameter slots. Parameters 0..7
+    // arrive in x0..x7; parameters 8..n-1 arrive in the caller's outgoing
+    // stack argument area at [x29 + 16 + 16*(i-8)] (16-byte slots) and are
+    // loaded before any composite cloning or other allocation.
     var si = 0
-    while si < nparams {
+    let reg_params = 8
+    while si < nparams && si < reg_params {
         hc_store_slot(c, si, si)
+        si += 1
+    }
+    while si < nparams {
+        let off = 16 + 16 * (si - 8)
+        if off <= 32760 {
+            a64_ldr_off(a, 0, 29, off)
+        } else {
+            a64_mov_imm(a, 16, off)
+            a64_add_reg(a, 16, 29, 16)
+            a64_ldr_off(a, 0, 16, 0)
+        }
+        hc_store_slot(c, si, 0)
         si += 1
     }
     // Value semantics: array/Option/Result parameters are deep-cloned into
@@ -9024,6 +9119,9 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).rt_str_concat = hc_rt_str_concat(a, (*c).rt_alloc)
     (*c).rt_str_eq = hc_rt_str_eq(a)
     (*c).rt_str_cmp = hc_rt_str_cmp(a)
+    (*c).rt_arr_sort_int = hc_rt_arr_sort(a, (*c).rt_str_cmp, 0)
+    (*c).rt_arr_sort_float = hc_rt_arr_sort(a, (*c).rt_str_cmp, 1)
+    (*c).rt_arr_sort_str = hc_rt_arr_sort(a, (*c).rt_str_cmp, 2)
     (*c).rt_str_find_from = hc_rt_str_find_from(a)
     (*c).rt_str_slice = hc_rt_str_slice(a, (*c).rt_alloc)
     (*c).rt_str_index = hc_rt_str_index(a, (*c).rt_alloc, (*c).panic_str_oob)
@@ -9530,6 +9628,9 @@ fn main() -> Int {
         rt_arr_set: 0,
         rt_arr_push: 0,
         rt_arr_pop: 0,
+        rt_arr_sort_int: 0,
+        rt_arr_sort_float: 0,
+        rt_arr_sort_str: 0,
         rt_print_int: 0,
         rt_print_bool: 0,
         rt_print_str: 0,

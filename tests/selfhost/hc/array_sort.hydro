@@ -1,0 +1,86 @@
+// Array.sort(): in-place ascending sort, mutable receiver, Unit result.
+// Int (large >128 via heapsort), Float (including -0.0/0.0 and NaN/Inf),
+// String (unsigned-byte lexicographic), empty/single, field/index receivers.
+struct Holder { nums: Array<Int>, names: Array<String> }
+
+fn print_ints(a: Array<Int>) {
+    var i = 0
+    while i < a.len() {
+        if i > 0 { print(",") }
+        print(a[i])
+        i += 1
+    }
+    println("")
+}
+
+fn print_floats(a: Array<Float>) {
+    var i = 0
+    while i < a.len() {
+        if i > 0 { print(",") }
+        print(a[i])
+        i += 1
+    }
+    println("")
+}
+
+fn main() {
+    var a = [5,-2, 3, 0,-2, 9,-10, 1]
+    a.sort()
+    print_ints(a)
+
+    var big: Array<Int> = []
+    var i = 0
+    var sum = 0
+    while i < 300 {
+        big.push( (i * 73) % 211 - 100)
+        i += 1
+    }
+    big.sort()
+    var ok = 1
+    i = 1
+    while i < big.len() {
+        if big[i - 1] > big[i] {
+            ok = 0
+        }
+        sum += big[i]
+        i += 1
+    }
+    println("big len={} first={} last={} ok={} sum={}", big.len(), big[0], big[big.len() - 1], ok, sum + big[0])
+
+    var f = [1.5,-2.0, 0.0, 3.25,-0.5, 1.5, 2.0,-0.0]
+    f.sort()
+    print_floats(f)
+
+    var z = 0.0
+    var nan = 0.0 / z
+    var inf = 1.0 / z
+    var nf = [3.0, nan,-1.0, inf, 2.0, nan,-inf, 0.0]
+    nf.sort()
+    print_floats(nf)
+
+    var s = ["pear", "Apple", "banana", "", "apple", "Z", "aa", "A"]
+    s.sort()
+    println("{}", s.join("|"))
+    println("{} {} {}", s[0] == "", s[1], s[s.len() - 1])
+
+    var e: Array<Int> = []
+    e.sort()
+    print_ints(e)
+    var o = [7]
+    o.sort()
+    print_ints(o)
+    let u = o.sort()
+    println("unit={}", u)
+
+    var h = Holder { nums: [4, 1, 3, 2], names: ["b", "a", "c"] }
+    h.nums.sort()
+    h.names.sort()
+    print_ints(h.nums)
+    println("{}", h.names.join(","))
+
+    var grid: Array<Array<Int>> = [ [9, 3, 6], [8, 1, 5]]
+    grid[1].sort()
+    print_ints(grid[1])
+    grid[0].sort()
+    print_ints(grid[0])
+}

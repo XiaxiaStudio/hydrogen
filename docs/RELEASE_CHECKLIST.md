@@ -3,6 +3,14 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.4 M2：>8 参数、Array.sort 与完整 H 前端编译（2026-12-27）
+
+- [x] 版本号同步 `1.4.3` → `1.4.4`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：>8 参数栈传递 ABI（0..7 快路径、16B 对齐栈槽、GC 根/克隆）、Array.sort（Int/Float/String 参考比较器、Bool 参考拒绝、堆排助手）；新增夹具 many_params/many_params_gc/array_sort（总计 98 根 + 9 helper + 2 examples）；`hc.hydro` 9698 行、`a64.hydro` 606 行、`hc_rt.hydro` 1923 行。
+- [x] 验证：`run_hc_checks.py` **529/529**；fmt 128 文件；M1 全语料 **978/978**（lexer 21/21、parser 4/4、AST 4/4、check 330+978）；`run_tests.py` 618/618；tooling 46/46；完整前端 `check_dump.hydro` 经 hc 编译（stage0/stage1 产物同 sha256 `a375fb1a…`）且 check JSON 330/330 + 978/978 一致；自编译链 1,861,439 B / sha256 `4bb169a0…`（stage1 2.9s、stage2/3 31.7s）。
+- [ ] 发布：`v1.4.4` tag 触发 npm 1.4.4 provenance + GitHub Release（待验证）。
+- [ ] registry 安装验证：待 `v1.4.4` 发布后执行。
+
 ## 1.4.3 M2 自举里程碑：Float/运行时 I/O/GC 与 stage1==stage2==stage3（2026-12-27）
 
 - [x] 版本号同步 `1.4.2` → `1.4.3`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

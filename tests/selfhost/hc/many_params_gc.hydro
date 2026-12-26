@@ -1,0 +1,59 @@
+// GC + >8 parameters: stack-passed aggregates/pointers stay live and are
+// cloned/rooted correctly across collections triggered inside the callee.
+struct Box { tag: Int, label: String, nums: Array<Int> }
+struct TArena { vals: Array<Int> }
+
+fn churn_gc() {
+    var i = 0
+    while i < 40 {
+        var tmp: Array<Int> = filled_array(i, 30000)
+        i += 1
+    }
+}
+
+fn gc_args11(x0: Int, x1: Int, x2: Int, x3: Int, x4: Int, x5: Int, x6: Int, x7: Int, arr: Array<Int>, box: Box, s: String) -> Int {
+    var a = arr
+    var b = box
+    var base = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7
+    churn_gc()
+    var total = base + a[0] + a.len() + b.tag + b.nums[1] + b.label.len() + s.len()
+    a[0] = 123
+    b.tag = 456
+    return total + a[0] + b.tag
+}
+
+fn gc_ptr11(x0: Int, x1: Int, x2: Int, x3: Int, x4: Int, x5: Int, x6: Int, x7: Int, arr: Array<Int>, box: Box, p: *mut TArena) -> Int {
+    unsafe {
+        (*p).vals[1] = x0 + x7
+    }
+    churn_gc()
+    unsafe {
+        (*p).vals[0] = (*p).vals[0] + arr[0] + box.tag
+    }
+    return (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7) + arr.len() + box.tag + box.nums[1] + unsafe { (*p).vals[0] + (*p).vals[1] }
+}
+
+fn main() {
+    var arr = [11, 22, 33]
+    var box = Box { tag: 7, label: "orig", nums: [44, 55] }
+    var s = "hello"
+    var sum = 0
+    var k = 0
+    while k < 5 {
+        sum += gc_args11(1, 2, 3, 4, 5, 6, 7, 8, arr, box, s)
+        k += 1
+    }
+    println("sum={}", sum)
+    println("orig={} {} {} {} {} {}", arr[0], arr.len(), box.tag, box.label, box.nums[0], box.nums[1])
+    var ta = TArena { vals: [100, 0, 0] }
+    var acc = 0
+    k = 0
+    while k < 12 {
+        var tmp: Array<Int> = filled_array(k, 30000)
+        acc += gc_ptr11(k, k + 1, k + 2, k + 3, k + 4, k + 5, k + 6, k + 7, arr, box, addr_of_mut(ta)) + tmp[0]
+        k += 1
+    }
+    println("acc={}", acc)
+    println("ptrarena={} {}", ta.vals[0], ta.vals[1])
+    println("orig2={} {} {} {}", arr[0], box.tag, box.label, s)
+}

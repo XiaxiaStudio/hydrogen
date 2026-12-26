@@ -1,0 +1,116 @@
+// >8 parameters: 9/10/16 params, recursion and mutual recursion, nested and
+// mixed-type calls, stack-passed aggregates/Strings, value-copy isolation and
+// a types.hydro-style 10-parameter signature with *mut struct + Array + String.
+struct Box { tag: Int, label: String, nums: Array<Int> }
+enum Tag { A, B(Int), C(String) }
+struct TArena { vals: Array<Int> }
+
+fn sum9(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int {
+    return a + b + c + d + e + f + g + h + i
+}
+fn weights10(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int) -> Int {
+    return a * 1 + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9 + j * 10
+}
+fn sum16(a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int, a8: Int, a9: Int, a10: Int, a11: Int, a12: Int, a13: Int, a14: Int, a15: Int, a16: Int) -> Int {
+    return sum9(a1, a2, a3, a4, a5, a6, a7, a8, a9) + sum9(a10, a11, a12, a13, a14, a15, a16, a1 + a9, a8)
+}
+fn rec10(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int {
+    if n <= 0 {
+        return a + b + c + d + e + f + g + h + i
+    }
+    return rec10(n - 1, a + 1, b + 1, c, d, e, f, g, h, i)
+}
+fn ping10(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int {
+    if n <= 0 {
+        return a + b + c + d + e + f + g + h + i
+    }
+    return pong10(n - 1, a, b + 1, c, d, e, f, g, h, i)
+}
+fn pong10(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int {
+    if n <= 0 {
+        return a + b + c + d + e + f + g + h + i
+    }
+    return ping10(n - 1, a + 1, b, c, d, e, f, g, h, i)
+}
+fn mix10(a: Int, b: Bool, c: Float, d: String, e: Array<Int>, f: Box, g: Option<Int>, h: Result<Int, String>, i: Tag, j: Int) -> String {
+    var ename = "A"
+    var eval = 0
+    match i {
+        Tag::A => {}
+        Tag::B(n) => {
+            ename = "B"
+            eval = n
+        }
+        Tag::C(s) => {
+            ename = "C:" + s
+            eval = s.len()
+        }
+    }
+    var gv = 0
+    match g {
+        Option::Some(v) => {
+            gv = v
+        }
+        Option::None => {
+            gv = -1
+        }
+    }
+    var hrc = 0
+    var hrv = 0
+    match h {
+        Result::Ok(v) => {
+            hrc = 1
+            hrv = v
+        }
+        Result::Err(e2) => {
+            hrc = 2
+            hrv = e2.len()
+        }
+    }
+    var flag = 0
+    if b {
+        flag = 1
+    }
+    var fcmp = 0
+    if c > 1.25 && c < 1.75 {
+        fcmp = 1
+    }
+    return str(a) + "|" + str(flag) + "|" + str(fcmp) + "|" + d + "|" + str(e[0]) + "|" + str(e.len()) + "|" + str(f.tag) + "|" + f.label + "|" + str(f.nums[1]) + "|" + str(gv) + "|" + str(hrc) + "|" + str(hrv) + "|" + ename + "|" + str(eval) + "|" + str(j)
+}
+fn stack_aggs11(x0: Int, x1: Int, x2: Int, x3: Int, x4: Int, x5: Int, x6: Int, x7: Int, arr: Array<Int>, box: Box, s: String) -> String {
+    var a2 = arr
+    var b2 = box
+    a2[0] = 900 + x0
+    a2.push(x1)
+    b2.tag = 800 + x7
+    b2.label = "stackchanged"
+    b2.nums[0] = 77
+    return str(x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7) + ":" + str(a2[0]) + ":" + str(a2.len()) + ":" + str(b2.tag) + ":" + b2.label + ":" + str(b2.nums[0]) + ":" + s + ":" + str(arr[0]) + ":" + str(box.tag) + ":" + box.label
+}
+fn projection10(a: *mut TArena, base: Int, tr: Int, trait_name: String, assoc: String, assoc_idx: Int, bounds: Array<Int>, loc_line: Int, loc_col: Int, loc_file: Int) -> Int {
+    unsafe {
+        (*a).vals[0] = base + tr
+        (*a).vals[1] = bounds.len()
+    }
+    return trait_name.len() + assoc.len() + assoc_idx + bounds[0] + bounds[bounds.len() - 1] + loc_line + loc_col + loc_file
+}
+
+fn main() {
+    println("s9={}", sum9(1, 2, 3, 4, 5, 6, 7, 8, 9))
+    println("w10={}", weights10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+    println("s16={}", sum16(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))
+    println("rec={}", rec10(5, 1, 2, 3, 4, 5, 6, 7, 8, 9))
+    println("ping={}", ping10(7, 1, 2, 3, 4, 5, 6, 7, 8, 9))
+    println("nested={}", sum9(sum9(1, 1, 1, 1, 1, 1, 1, 1, 1), weights10(1, 1, 1, 1, 1, 1, 1, 1, 1, 1), sum9(2, 2, 2, 2, 2, 2, 2, 2, 2), 4, 5, 6, 7, 8, 9))
+    var arr = [11, 22, 33]
+    var box = Box { tag: 7, label: "orig", nums: [44, 55] }
+    var s = "hello"
+    println("mut={}", stack_aggs11(1, 2, 3, 4, 5, 6, 7, 8, arr, box, s))
+    println("orig={} {} {} {} {}", arr[0], arr[1], box.tag, box.label, box.nums[0])
+    println("{}", mix10(1, true, 1.5, "str", arr, box, Option::Some(5), Result::Err("bad"), Tag::B(9), 10))
+    println("{}", mix10(2, false, 2.5, "two", arr, box, Option::None, Result::Ok(8), Tag::C("xyz"), 20))
+    println("{}", mix10(3, true, 1.25, "three", arr, box, Option::Some(6), Result::Ok(7), Tag::A, 30))
+    var ta = TArena { vals: [0, 0, 0] }
+    println("proj={}", projection10(addr_of_mut(ta), 10, 5, "trait", "assoc", 3, [2, 4, 6], 100, 20, 3))
+    println("ta={} {}", ta.vals[0], ta.vals[1])
+}

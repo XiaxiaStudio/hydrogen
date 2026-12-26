@@ -1,0 +1,13 @@
+s9=45
+w10=385
+s16=154
+rec=55
+ping=52
+nested=121
+mut=36:901:4:808:stackchanged:77:hello:11:7:orig
+orig=11 22 7 orig 44
+1|1|1|str|11|3|7|orig|55|5|2|3|B|9|10
+2|0|0|two|11|3|7|orig|55|-1|1|8|C:xyz|3|20
+3|1|0|three|11|3|7|orig|55|6|1|7|A|0|30
+proj=144
+ta=15 3

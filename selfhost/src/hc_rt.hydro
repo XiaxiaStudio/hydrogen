@@ -9,9 +9,15 @@
 // involved. _start saves the initial stack pointer in x21 (argc/argv/envp),
 // initializes the GC state registers x22..x28, then calls main; all generated
 // code and helpers preserve x21 and x22..x28, and runtime helpers preserve
-// x3..x16 across hc_rt_alloc.
+// x3..x16 across hc_rt_alloc. User functions take arguments 0..7 in x0..x7 and
+// arguments 8+ in caller outgoing 16-byte stack slots at [x29+16+...]; the
+// callee copies them into its parameter slots before any allocation/cloning.
 //
 // Calling convention used by the helpers:
+//   hc_rt_arr_sort   : x0 = array -> in-place ascending Array.sort(), Unit in
+//                      x0; per-element-type helpers (Int/Float/String) use the
+//                      reference heapsort comparator; preserves x19..x30 and
+//                      SP; clobbers x0..x16.
 //   hc_rt_alloc      : x0 = requested size -> x0 = 16-byte-aligned payload
 //                      pointer (block header at x0-16). Heap/GC state lives in
 //                      callee-saved registers set up by _start:
@@ -1540,6 +1546,136 @@ fn hc_rt_arr_set(a: *mut Asm, panic_oob_off: Int) -> Int {
     a64_add_reg(a, 4, 4, 4)
     a64_add_reg(a, 3, 3, 4)
     a64_str_off(a, 2, 3, 0)
+    a64_mov_imm(a, 0, 0)
+    a64_ret(a)
+    return start
+}
+
+// ---------------------------------------------------------------------------
+// Array.sort() runtime support: in-place ascending heapsort matching the
+// reference sorter. Comparator per element type:
+//   kind 0 (Int):   signed 64-bit compare -> -1/0/1
+//   kind 1 (Float): fcmp + cset GT/MI (reference NaN/+-0 comparator semantics)
+//   kind 2 (String): hc_rt_str_cmp (unsigned-byte lexicographic, shorter first)
+// The heapsort (max-heap build then extract) is the same shape as the
+// reference h_rt_arr_sort, so Float/String ties (including -0.0/0.0 and NaN)
+// order the same way. ABI: x0 = array; returns Unit in x0; preserves
+// x19..x30 and SP; uses only x0..x16. Save/restore, no allocation, no GC.
+// Helpers emit the comparison/swap/sift bodies once at compile time.
+// ---------------------------------------------------------------------------
+
+// Load data[left] into x0 and data[right] into x1, then compare and leave the
+// cmp result (-1/0/1) in x0. State x10=data, x13=root, x14=child, x15=right
+// and x9=start counter stay intact; x16 is scratch, x0..x8 are clobbered.
+fn hc_rt_sort_cmp_pair(a: *mut Asm, str_cmp_off: Int, kind: Int, left_reg: Int, right_reg: Int) {
+    a64_lsl_imm(a, 16, left_reg, 3)
+    a64_add_reg(a, 16, 10, 16)
+    a64_ldr_off(a, 0, 16, 0)
+    a64_lsl_imm(a, 16, right_reg, 3)
+    a64_add_reg(a, 16, 10, 16)
+    a64_ldr_off(a, 1, 16, 0)
+    if kind == 0 {
+        a64_cmp(a, 0, 1)
+        a64_cset(a, 2, 12) // GT
+        a64_cset(a, 3, 11) // LT
+        a64_sub_reg(a, 0, 2, 3)
+    } else if kind == 1 {
+        a64_fmov_dx(a, 0, 0)
+        a64_fmov_dx(a, 1, 1)
+        a64_fcmp(a, 0, 1)
+        a64_cset(a, 2, 12) // GT
+        a64_cset(a, 3, 4) // MI
+        a64_sub_reg(a, 0, 2, 3)
+    } else {
+        a64_bl(a, str_cmp_off)
+    }
+}
+
+// Swap data[idx_a] and data[idx_b]; clobbers x0, x1, x16.
+fn hc_rt_sort_swap(a: *mut Asm, idx_a: Int, idx_b: Int) {
+    a64_lsl_imm(a, 16, idx_a, 3)
+    a64_add_reg(a, 16, 10, 16)
+    a64_ldr_off(a, 0, 16, 0)
+    a64_lsl_imm(a, 16, idx_b, 3)
+    a64_add_reg(a, 16, 10, 16)
+    a64_ldr_off(a, 1, 16, 0)
+    a64_str_off(a, 0, 16, 0)
+    a64_lsl_imm(a, 16, idx_a, 3)
+    a64_add_reg(a, 16, 10, 16)
+    a64_str_off(a, 1, 16, 0)
+}
+
+// Sift-down from root x13 with exclusive end x12; x10=data. Matches the
+// reference h_rt_arr_sort sift: choose the larger child (right only when
+// cmp(child,right) < 0), stop when cmp(root,child) >= 0, else swap and descend.
+fn hc_rt_sort_sift(a: *mut Asm, str_cmp_off: Int, kind: Int) {
+    let sift_loop = a64_here(a)
+    a64_lsl_imm(a, 14, 13, 1)
+    a64_add_imm(a, 14, 14, 1) // child = 2*root + 1
+    a64_cmp(a, 14, 12)
+    let b_child_end = a64_bcond_ph(a, 10) // b.ge -> sift_done
+    a64_add_imm(a, 15, 14, 1) // right = child + 1
+    a64_cmp(a, 15, 12)
+    let b_no_right = a64_bcond_ph(a, 10) // b.ge -> no_right (child stays)
+    hc_rt_sort_cmp_pair(a, str_cmp_off, kind, 14, 15)
+    a64_cmp_imm(a, 0, 0)
+    let b_child_ge_right = a64_bcond_ph(a, 10) // b.ge -> no_right
+    a64_mov_reg(a, 14, 15) // child = right
+    let no_right = a64_here(a)
+    a64_patch_bcond(a, b_no_right, no_right, 10)
+    a64_patch_bcond(a, b_child_ge_right, no_right, 10)
+    hc_rt_sort_cmp_pair(a, str_cmp_off, kind, 13, 14)
+    a64_cmp_imm(a, 0, 0)
+    let b_root_ge_child = a64_bcond_ph(a, 10) // b.ge -> sift_done
+    hc_rt_sort_swap(a, 13, 14)
+    a64_mov_reg(a, 13, 14)
+    a64_b(a, sift_loop)
+    let sift_done = a64_here(a)
+    a64_patch_bcond(a, b_child_end, sift_done, 10)
+    a64_patch_bcond(a, b_root_ge_child, sift_done, 10)
+}
+
+// x0 = array -> in-place ascending sort (Unit result). kind as above.
+// Register state during the sort: x9=start counter, x10=data, x11=len,
+// x12=end, x13=root, x14=child, x15=right; x16 scratch; x0..x8 comparator/
+// swap scratch. x30 is saved on the stack because String comparison calls
+// hc_rt_str_cmp via bl.
+fn hc_rt_arr_sort(a: *mut Asm, str_cmp_off: Int, kind: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30)
+    a64_ldr_off(a, 10, 0, 16) // data
+    a64_ldr_off(a, 11, 0, 0) // len
+    a64_cmp_imm(a, 11, 2)
+    let b_done = a64_bcond_ph(a, 11) // b.lt -> done (0 or 1 element)
+    // Build max-heap: for start = len/2 - 1 down to 0: sift(start, len).
+    a64_lsr_imm(a, 9, 11, 1)
+    a64_sub_imm(a, 9, 9, 1)
+    let build_loop = a64_here(a)
+    a64_cmp_imm(a, 9, 0)
+    let b_build_done = a64_bcond_ph(a, 11) // b.lt build_done
+    a64_mov_reg(a, 12, 11) // end = len
+    a64_mov_reg(a, 13, 9) // root = start
+    hc_rt_sort_sift(a, str_cmp_off, kind)
+    a64_sub_imm(a, 9, 9, 1)
+    a64_b(a, build_loop)
+    let build_done = a64_here(a)
+    a64_patch_bcond(a, b_build_done, build_done, 11)
+    // Extract: for end = len-1 down to 1: swap data[0], data[end];
+    // sift(0, end); then end = end - 1.
+    a64_sub_imm(a, 12, 11, 1)
+    let ext_loop = a64_here(a)
+    a64_cmp_imm(a, 12, 0)
+    let b_ext_done = a64_bcond_ph(a, 13) // b.le ext_done
+    a64_mov_imm(a, 13, 0)
+    hc_rt_sort_swap(a, 13, 12)
+    hc_rt_sort_sift(a, str_cmp_off, kind)
+    a64_sub_imm(a, 12, 12, 1)
+    a64_b(a, ext_loop)
+    let ext_done = a64_here(a)
+    a64_patch_bcond(a, b_ext_done, ext_done, 13)
+    let done = a64_here(a)
+    a64_patch_bcond(a, b_done, done, 11)
+    a64_ldr_post_sp(a, 30)
     a64_mov_imm(a, 0, 0)
     a64_ret(a)
     return start
