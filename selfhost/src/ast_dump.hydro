@@ -1,0 +1,1078 @@
+// Canonical AST structural dumper for the H parser (M1, fe-hardening).
+//
+// Development/test driver: parses a .hydro file with lexer.hydro + parser.hydro
+// and prints the same canonical dump as tests/selfhost/ast_dump.cpp, so the
+// H AST can be compared structurally (all syntax-derived fields, locations,
+// operators, literal values, attributes/hooks/link_name) against the C++
+// reference parser AST.
+//
+// Output:
+//   success : canonical dump, first line "PROGRAM"
+//   error   : ERR<TAB>line<TAB>col<TAB>message<LF>   (lex or parse error)
+//   read    : READERR<TAB>cannot open file<LF>       (exit code 2)
+//
+// Float literal values are dumped as 0x + 16 lowercase hex digits of the
+// IEEE-754 double bits (the H AST stores the value in ParseOutcome.floats and
+// is bitcast through a raw 8-byte scratch buffer). Unset optional locations
+// (hooks/attr/link_name when the attribute is absent) canonicalise to 0:0 on
+// both sides; C++ SourceLoc defaults to 1:1 but those fields are not
+// syntax-derived.
+
+import "parser.hydro"
+
+const AST_HEX_DIGITS = "0123456789abcdef"
+const AST_INDENT_MAX = 256
+
+struct AstDumper {
+    arena: *mut Int,
+    strings: Array<String>,
+    floats: Array<Float>,
+    indents: Array<String>,
+    scratch: *mut Bool,
+}
+
+fn ad_ib(v: Int) -> String {
+    if v != 0 {
+        return "1"
+    }
+    return "0"
+}
+
+fn ad_esc(s: String) -> String {
+    var out = "\""
+    var i = 0
+    while i < s.len() {
+        let ch = s[i]
+        if ch == "\\" {
+            out += "\\\\"
+        } else if ch == "\"" {
+            out += "\\\""
+        } else if ch == "\n" {
+            out += "\\n"
+        } else if ch == "\r" {
+            out += "\\r"
+        } else if ch == "\t" {
+            out += "\\t"
+        } else if ch == "\0" {
+            out += "\\0"
+        } else {
+            out += ch
+        }
+        i += 1
+    }
+    out += "\""
+    return out
+}
+
+fn ad_hex64(v: Int) -> String {
+    var s = "0x"
+    var shift = 60
+    while shift >= 0 {
+        let d = (v >> shift) & 15
+        s += AST_HEX_DIGITS[d]
+        shift -= 4
+    }
+    return s
+}
+
+unsafe fn ad_f64_bits(d: *mut AstDumper, x: Float) -> Int {
+    let mem = (*d).scratch
+    let fp = mem as *mut Float
+    *fp = x
+    let ip = mem as *mut Int
+    return *ip
+}
+
+unsafe fn ad_dstr(d: *mut AstDumper, idx: Int) -> String {
+    return (*d).strings[idx]
+}
+
+unsafe fn ad_line(d: *mut AstDumper, depth: Int, text: String) {
+    var s = ""
+    if depth < (*d).indents.len() {
+        s = (*d).indents[depth]
+    } else {
+        // Deep ASTs (e.g. long `+` chains) exceed the precomputed table.
+        // String.repeat allocates the indentation in one shot; building it
+        // with `s += " "` in a loop would be O(depth^2) per line and, with
+        // GC disabled by raw_alloc, would exhaust memory on deep files.
+        s = " ".repeat(depth * 2)
+    }
+    s += text
+    s += "\n"
+    // Print each line directly. Accumulating lines in an Array<String> and
+    // calling join("") at the end is O(n^2) in H (String concatenation), and
+    // raw_alloc (used by the parser arena) disables GC, so large dumps would
+    // exhaust memory. Direct print keeps memory bounded and is fast enough
+    // (tens of thousands of lines per file).
+    print(s)
+}
+
+unsafe fn ad_loc_of(d: *mut AstDumper, id: Int) -> String {
+    let arena = (*d).arena
+    return str(ast_get(arena, id, S_LINE)) + ":" + str(ast_get(arena, id, S_COL))
+}
+
+unsafe fn ad_bounds(d: *mut AstDumper, head: Int) -> String {
+    let arena = (*d).arena
+    var s = "["
+    var cur = head
+    var first = true
+    while cur != 0 {
+        if !first {
+            s += ","
+        }
+        first = false
+        s += ad_esc(ad_dstr(d, ast_get(arena, cur, L_VALUE)))
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    s += "]"
+    return s
+}
+
+unsafe fn ad_link_str(d: *mut AstDumper, h: Int) -> String {
+    let arena = (*d).arena
+    var count = 0
+    var hasv = 0
+    var sv = 0
+    var val = ""
+    var ll = 0
+    var lc = 0
+    if h != 0 {
+        count = ast_get(arena, h, HK_LINK_COUNT)
+        hasv = ast_get(arena, h, HK_LINK_HAS_VALUE)
+        sv = ast_get(arena, h, HK_LINK_STRING_VALUE)
+        val = ad_dstr(d, ast_get(arena, h, HK_LINK_VALUE))
+        ll = ast_get(arena, h, HK_LINK_LOC_LINE)
+        lc = ast_get(arena, h, HK_LINK_LOC_COL)
+    }
+    var loc = "0:0"
+    if count > 0 {
+        loc = str(ll) + ":" + str(lc)
+    }
+    return "link{count=" + str(count) + " hasValue=" + ad_ib(hasv) + " stringValue=" + ad_ib(sv) + " value=" + ad_esc(val) + " loc=" + loc + "}"
+}
+
+unsafe fn ad_hooks_str(d: *mut AstDumper, h: Int) -> String {
+    let arena = (*d).arena
+    var p = 0
+    var g = 0
+    var ll = 0
+    var lc = 0
+    if h != 0 {
+        p = ast_get(arena, h, HK_PANIC)
+        g = ast_get(arena, h, HK_GLOBAL)
+        ll = ast_get(arena, h, HK_LOC_LINE)
+        lc = ast_get(arena, h, HK_LOC_COL)
+    }
+    var loc = "0:0"
+    if p != 0 || g != 0 {
+        loc = str(ll) + ":" + str(lc)
+    }
+    return "hooks{panic=" + ad_ib(p) + " global=" + ad_ib(g) + " loc=" + loc + " " + ad_link_str(d, h) + "}"
+}
+
+unsafe fn ad_fn_attr_str(d: *mut AstDumper, id: Int) -> String {
+    let arena = (*d).arena
+    let p = ast_get(arena, id, FN_ATTR_PANIC)
+    let g = ast_get(arena, id, FN_ATTR_GLOBAL)
+    var loc = "0:0"
+    if p != 0 || g != 0 {
+        loc = str(ast_get(arena, id, FN_ATTR_LOC_LINE)) + ":" + str(ast_get(arena, id, FN_ATTR_LOC_COL))
+    }
+    return "attr{panic=" + ad_ib(p) + " global=" + ad_ib(g) + " loc=" + loc + " " + ad_link_str(d, ast_get(arena, id, FN_LINK)) + "}"
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+unsafe fn ad_dump_type(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "TYPE none")
+        return
+    }
+    let arena = (*d).arena
+    let kind = ast_get(arena, id, TY_KIND)
+    var kn = "Named"
+    if kind == TK_FUNCTION {
+        kn = "Function"
+    } else if kind == TK_DYN {
+        kn = "Dyn"
+    } else if kind == TK_PROJECTION {
+        kn = "Projection"
+    } else if kind == TK_POINTER {
+        kn = "Pointer"
+    }
+    let args = ast_get(arena, id, TY_ARGS)
+    let params = ast_get(arena, id, TY_PARAMS)
+    let ret = ast_get(arena, id, TY_RET)
+    let base = ast_get(arena, id, TY_BASE)
+    var s = "TYPE @" + ad_loc_of(d, id)
+    s += " kind=" + kn
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, TY_NAME)))
+    s += " args=" + str(ast_list_len(arena, args))
+    s += " params=" + str(ast_list_len(arena, params))
+    s += " ret=" + ad_ib(ret)
+    s += " base=" + ad_ib(base)
+    s += " assoc=" + ad_esc(ad_dstr(d, ast_get(arena, id, TY_ASSOC_NAME)))
+    s += " trait=" + ad_esc(ad_dstr(d, ast_get(arena, id, TY_TRAIT_NAME)))
+    s += " qualified=" + ad_ib(ast_get(arena, id, TY_QUALIFIED))
+    ad_line(d, depth, s)
+    if args != 0 {
+        ad_line(d, depth + 1, "ARGS " + str(ast_list_len(arena, args)))
+        var cur = args
+        while cur != 0 {
+            ad_dump_type(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if params != 0 {
+        ad_line(d, depth + 1, "PARAMS " + str(ast_list_len(arena, params)))
+        var cur = params
+        while cur != 0 {
+            ad_dump_type(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if ret != 0 {
+        ad_line(d, depth + 1, "RET:")
+        ad_dump_type(d, ret, depth + 2)
+    }
+    if base != 0 {
+        ad_line(d, depth + 1, "BASE:")
+        ad_dump_type(d, base, depth + 2)
+    }
+}
+
+unsafe fn ad_dump_type_params(d: *mut AstDumper, head: Int, depth: Int) {
+    let arena = (*d).arena
+    ad_line(d, depth, "TYPEPARAMS " + str(ast_list_len(arena, head)))
+    var cur = head
+    while cur != 0 {
+        let tp = ast_get(arena, cur, L_VALUE)
+        var s = "TYPEPARAM @" + ad_loc_of(d, tp)
+        s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, tp, TP_NAME)))
+        s += " bounds=" + ad_bounds(d, ast_get(arena, tp, TP_BOUNDS))
+        ad_line(d, depth + 1, s)
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+}
+
+unsafe fn ad_dump_param(d: *mut AstDumper, id: Int, depth: Int) {
+    let arena = (*d).arena
+    let ty = ast_get(arena, id, PARAM_TYPE)
+    var s = "PARAM @" + ad_loc_of(d, id)
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, PARAM_NAME)))
+    s += " type=" + ad_ib(ty)
+    s += " is_self=" + ad_ib(ast_get(arena, id, PARAM_IS_SELF))
+    ad_line(d, depth, s)
+    if ty != 0 {
+        ad_line(d, depth + 1, "TYPE:")
+        ad_dump_type(d, ty, depth + 2)
+    }
+}
+
+unsafe fn ad_dump_lambda_param(d: *mut AstDumper, id: Int, depth: Int) {
+    let arena = (*d).arena
+    let ty = ast_get(arena, id, LP_TYPE)
+    var s = "LPARAM @" + ad_loc_of(d, id)
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, LP_NAME)))
+    s += " type=" + ad_ib(ty)
+    ad_line(d, depth, s)
+    if ty != 0 {
+        ad_line(d, depth + 1, "TYPE:")
+        ad_dump_type(d, ty, depth + 2)
+    }
+}
+
+unsafe fn ad_dump_struct_field(d: *mut AstDumper, id: Int, depth: Int) {
+    let arena = (*d).arena
+    let ty = ast_get(arena, id, SF_TYPE)
+    var s = "FIELD @" + ad_loc_of(d, id)
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, SF_NAME)))
+    s += " type=" + ad_ib(ty)
+    ad_line(d, depth, s)
+    if ty != 0 {
+        ad_line(d, depth + 1, "TYPE:")
+        ad_dump_type(d, ty, depth + 2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patterns
+// ---------------------------------------------------------------------------
+
+unsafe fn ad_dump_pattern(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "PATTERN none")
+        return
+    }
+    let arena = (*d).arena
+    let kind = ast_get(arena, id, PT_KIND)
+    var kn = "Wildcard"
+    if kind == PK_BINDING {
+        kn = "Binding"
+    } else if kind == PK_INT_LIT {
+        kn = "IntLit"
+    } else if kind == PK_BOOL_LIT {
+        kn = "BoolLit"
+    } else if kind == PK_STRING_LIT {
+        kn = "StringLit"
+    } else if kind == PK_ENUM_VARIANT {
+        kn = "EnumVariant"
+    } else if kind == PK_OR {
+        kn = "Or"
+    } else if kind == PK_INT_RANGE {
+        kn = "IntRange"
+    } else if kind == PK_STRUCT {
+        kn = "Struct"
+    } else if kind == PK_ARRAY {
+        kn = "Array"
+    }
+    let args = ast_get(arena, id, PT_ARGS)
+    let sfs = ast_get(arena, id, PT_STRUCT_FIELDS)
+    var s = "PATTERN @" + ad_loc_of(d, id)
+    s += " kind=" + kn
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, PT_NAME)))
+    s += " int=" + str(ast_get(arena, id, PT_INT_VALUE))
+    s += " bool=" + ad_ib(ast_get(arena, id, PT_BOOL_VALUE))
+    s += " str=" + ad_esc(ad_dstr(d, ast_get(arena, id, PT_STR_VALUE)))
+    s += " range{has_lo=" + ad_ib(ast_get(arena, id, PT_RANGE_HAS_LO))
+    s += " has_hi=" + ad_ib(ast_get(arena, id, PT_RANGE_HAS_HI))
+    s += " inclusive=" + ad_ib(ast_get(arena, id, PT_RANGE_INCLUSIVE))
+    s += " lo_is_int=" + ad_ib(ast_get(arena, id, PT_RANGE_LO_IS_INT))
+    s += " hi_is_int=" + ad_ib(ast_get(arena, id, PT_RANGE_HI_IS_INT))
+    s += " lo=" + str(ast_get(arena, id, PT_RANGE_LO))
+    s += " hi=" + str(ast_get(arena, id, PT_RANGE_HI)) + "}"
+    s += " path=" + ad_esc(ad_dstr(d, ast_get(arena, id, PT_PATH)))
+    s += " args=" + str(ast_list_len(arena, args))
+    s += " has_parens=" + ad_ib(ast_get(arena, id, PT_HAS_PARENS))
+    s += " struct_fields=" + str(ast_list_len(arena, sfs))
+    s += " has_rest=" + ad_ib(ast_get(arena, id, PT_HAS_REST))
+    s += " rest_pos=" + str(ast_get(arena, id, PT_REST_POS))
+    s += " rest_has_binding=" + ad_ib(ast_get(arena, id, PT_REST_HAS_BINDING))
+    s += " rest_name=" + ad_esc(ad_dstr(d, ast_get(arena, id, PT_REST_NAME)))
+    s += " rest_duplicate=" + ad_ib(ast_get(arena, id, PT_REST_DUPLICATE))
+    ad_line(d, depth, s)
+    if args != 0 {
+        ad_line(d, depth + 1, "ARGS " + str(ast_list_len(arena, args)))
+        var cur = args
+        while cur != 0 {
+            ad_dump_pattern(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if sfs != 0 {
+        ad_line(d, depth + 1, "STRUCT_FIELDS " + str(ast_list_len(arena, sfs)))
+        var cur = sfs
+        while cur != 0 {
+            let sf = ast_get(arena, cur, L_VALUE)
+            ad_line(d, depth + 2, "SPFIELD name=" + ad_esc(ad_dstr(d, ast_get(arena, sf, SPF_NAME))))
+            ad_dump_pattern(d, ast_get(arena, sf, SPF_PATTERN), depth + 3)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+unsafe fn ad_dump_expr(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "EXPR none")
+        return
+    }
+    let arena = (*d).arena
+    let kind = ast_get(arena, id, EX_KIND)
+    var kn = "IntLit"
+    if kind == EK_FLOAT_LIT {
+        kn = "FloatLit"
+    } else if kind == EK_BOOL_LIT {
+        kn = "BoolLit"
+    } else if kind == EK_STRING_LIT {
+        kn = "StringLit"
+    } else if kind == EK_IDENT {
+        kn = "Ident"
+    } else if kind == EK_UNARY {
+        kn = "Unary"
+    } else if kind == EK_BINARY {
+        kn = "Binary"
+    } else if kind == EK_CAST {
+        kn = "Cast"
+    } else if kind == EK_ASSIGN {
+        kn = "Assign"
+    } else if kind == EK_CALL {
+        kn = "Call"
+    } else if kind == EK_METHOD_CALL {
+        kn = "MethodCall"
+    } else if kind == EK_FIELD {
+        kn = "Field"
+    } else if kind == EK_INDEX {
+        kn = "Index"
+    } else if kind == EK_ARRAY_LIT {
+        kn = "ArrayLit"
+    } else if kind == EK_MAP_LIT {
+        kn = "MapLit"
+    } else if kind == EK_SET_LIT {
+        kn = "SetLit"
+    } else if kind == EK_BLOCK {
+        kn = "Block"
+    } else if kind == EK_IF {
+        kn = "If"
+    } else if kind == EK_LAMBDA {
+        kn = "Lambda"
+    } else if kind == EK_MATCH {
+        kn = "Match"
+    } else if kind == EK_RANGE {
+        kn = "Range"
+    } else if kind == EK_TRY {
+        kn = "Try"
+    } else if kind == EK_STRUCT_INIT {
+        kn = "StructInit"
+    }
+    let sugar = ast_get(arena, id, EX_MATCH_SUGAR)
+    var sg = "None"
+    if sugar == MS_IF_LET {
+        sg = "IfLet"
+    } else if sugar == MS_IF_LET_NO_ELSE {
+        sg = "IfLetNoElse"
+    } else if sugar == MS_WHILE_LET {
+        sg = "WhileLet"
+    }
+    var fbits = "0x0000000000000000"
+    if kind == EK_FLOAT_LIT {
+        let fi = ast_get(arena, id, EX_FLOAT_INDEX)
+        let fv = (*d).floats[fi]
+        fbits = ad_hex64(ad_f64_bits(d, fv))
+    }
+    let a = ast_get(arena, id, EX_A)
+    let b = ast_get(arena, id, EX_B)
+    let c = ast_get(arena, id, EX_C)
+    let cast = ast_get(arena, id, EX_CAST_TYPE)
+    let ctas = ast_get(arena, id, EX_CALL_TYPE_ARGS)
+    let args = ast_get(arena, id, EX_ARGS)
+    let pairs = ast_get(arena, id, EX_PAIRS)
+    let fields = ast_get(arena, id, EX_FIELDS)
+    let arms = ast_get(arena, id, EX_ARMS)
+    let lps = ast_get(arena, id, EX_LAMBDA_PARAMS)
+    let block = ast_get(arena, id, EX_BLOCK)
+    let lbody = ast_get(arena, id, EX_LAMBDA_BODY)
+    let lret = ast_get(arena, id, EX_LAMBDA_RET)
+    var s = "EXPR @" + ad_loc_of(d, id)
+    s += " kind=" + kn
+    s += " match_sugar=" + sg
+    s += " int=" + str(ast_get(arena, id, EX_INT_VALUE))
+    s += " float=" + fbits
+    s += " bool=" + ad_ib(ast_get(arena, id, EX_BOOL_VALUE))
+    s += " str=" + ad_esc(ad_dstr(d, ast_get(arena, id, EX_STR_VALUE)))
+    s += " op=" + ad_esc(ad_dstr(d, ast_get(arena, id, EX_OP)))
+    s += " a=" + ad_ib(a)
+    s += " b=" + ad_ib(b)
+    s += " c=" + ad_ib(c)
+    s += " unsafe=" + ad_ib(ast_get(arena, id, EX_IS_UNSAFE))
+    s += " cast=" + ad_ib(cast)
+    s += " call_type_args=" + str(ast_list_len(arena, ctas))
+    s += " args=" + str(ast_list_len(arena, args))
+    s += " pairs=" + str(ast_list_len(arena, pairs))
+    s += " fields=" + str(ast_list_len(arena, fields))
+    s += " arms=" + str(ast_list_len(arena, arms))
+    s += " lambda_params=" + str(ast_list_len(arena, lps))
+    s += " block=" + ad_ib(block)
+    s += " lambda_body=" + ad_ib(lbody)
+    s += " lambda_is_block=" + ad_ib(ast_get(arena, id, EX_LAMBDA_IS_BLOCK))
+    s += " lambda_ret=" + ad_ib(lret)
+    s += " inclusive=" + ad_ib(ast_get(arena, id, EX_INCLUSIVE))
+    ad_line(d, depth, s)
+    if a != 0 {
+        ad_line(d, depth + 1, "A:")
+        ad_dump_expr(d, a, depth + 2)
+    }
+    if b != 0 {
+        ad_line(d, depth + 1, "B:")
+        ad_dump_expr(d, b, depth + 2)
+    }
+    if c != 0 {
+        ad_line(d, depth + 1, "C:")
+        ad_dump_expr(d, c, depth + 2)
+    }
+    if cast != 0 {
+        ad_line(d, depth + 1, "CAST_TYPE:")
+        ad_dump_type(d, cast, depth + 2)
+    }
+    if ctas != 0 {
+        ad_line(d, depth + 1, "CALL_TYPE_ARGS " + str(ast_list_len(arena, ctas)))
+        var cur = ctas
+        while cur != 0 {
+            ad_dump_type(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if args != 0 {
+        ad_line(d, depth + 1, "ARGS " + str(ast_list_len(arena, args)))
+        var cur = args
+        while cur != 0 {
+            ad_dump_expr(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if pairs != 0 {
+        ad_line(d, depth + 1, "PAIRS " + str(ast_list_len(arena, pairs)))
+        var cur = pairs
+        while cur != 0 {
+            let pr = ast_get(arena, cur, L_VALUE)
+            ad_line(d, depth + 2, "PAIR")
+            ad_line(d, depth + 3, "KEY:")
+            ad_dump_expr(d, ast_get(arena, pr, PAIR_A), depth + 4)
+            ad_line(d, depth + 3, "VALUE:")
+            ad_dump_expr(d, ast_get(arena, pr, PAIR_B), depth + 4)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if fields != 0 {
+        ad_line(d, depth + 1, "FIELDS " + str(ast_list_len(arena, fields)))
+        var cur = fields
+        while cur != 0 {
+            let pr = ast_get(arena, cur, L_VALUE)
+            ad_line(d, depth + 2, "INIT_FIELD name=" + ad_esc(ad_dstr(d, ast_get(arena, pr, PAIR_A))))
+            ad_line(d, depth + 3, "VALUE:")
+            ad_dump_expr(d, ast_get(arena, pr, PAIR_B), depth + 4)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if arms != 0 {
+        ad_line(d, depth + 1, "ARMS " + str(ast_list_len(arena, arms)))
+        var cur = arms
+        while cur != 0 {
+            let arm = ast_get(arena, cur, L_VALUE)
+            var astr = "ARM @" + ad_loc_of(d, arm)
+            astr += " synthetic=" + ad_ib(ast_get(arena, arm, ARM_SYNTHETIC))
+            astr += " guard=" + ad_ib(ast_get(arena, arm, ARM_GUARD))
+            ad_line(d, depth + 2, astr)
+            ad_line(d, depth + 3, "PATTERN:")
+            ad_dump_pattern(d, ast_get(arena, arm, ARM_PATTERN), depth + 4)
+            let g = ast_get(arena, arm, ARM_GUARD)
+            if g != 0 {
+                ad_line(d, depth + 3, "GUARD:")
+                ad_dump_expr(d, g, depth + 4)
+            }
+            ad_line(d, depth + 3, "BODY:")
+            ad_dump_expr(d, ast_get(arena, arm, ARM_BODY), depth + 4)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if lps != 0 {
+        ad_line(d, depth + 1, "LAMBDA_PARAMS " + str(ast_list_len(arena, lps)))
+        var cur = lps
+        while cur != 0 {
+            ad_dump_lambda_param(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if block != 0 {
+        ad_line(d, depth + 1, "BLOCK:")
+        ad_dump_block(d, block, depth + 2)
+    }
+    if lbody != 0 {
+        ad_line(d, depth + 1, "LAMBDA_BODY:")
+        ad_dump_expr(d, lbody, depth + 2)
+    }
+    if lret != 0 {
+        ad_line(d, depth + 1, "LAMBDA_RET:")
+        ad_dump_type(d, lret, depth + 2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocks and statements
+// ---------------------------------------------------------------------------
+
+unsafe fn ad_dump_block(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "BLOCK none")
+        return
+    }
+    let arena = (*d).arena
+    let stmts = ast_get(arena, id, BL_STMTS)
+    let tail = ast_get(arena, id, BL_TAIL)
+    var s = "BLOCK @" + ad_loc_of(d, id)
+    s += " stmts=" + str(ast_list_len(arena, stmts))
+    s += " tail=" + ad_ib(tail)
+    ad_line(d, depth, s)
+    if stmts != 0 {
+        ad_line(d, depth + 1, "STMTS " + str(ast_list_len(arena, stmts)))
+        var cur = stmts
+        while cur != 0 {
+            ad_dump_stmt(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if tail != 0 {
+        ad_line(d, depth + 1, "TAIL:")
+        ad_dump_expr(d, tail, depth + 2)
+    }
+}
+
+unsafe fn ad_dump_stmt(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "STMT none")
+        return
+    }
+    let arena = (*d).arena
+    let kind = ast_get(arena, id, SM_KIND)
+    var kn = "Let"
+    if kind == SK_VAR {
+        kn = "Var"
+    } else if kind == SK_EXPR {
+        kn = "Expr"
+    } else if kind == SK_ASSIGN {
+        kn = "Assign"
+    } else if kind == SK_RETURN {
+        kn = "Return"
+    } else if kind == SK_BREAK {
+        kn = "Break"
+    } else if kind == SK_CONTINUE {
+        kn = "Continue"
+    } else if kind == SK_WHILE {
+        kn = "While"
+    } else if kind == SK_FOR {
+        kn = "For"
+    } else if kind == SK_LOOP {
+        kn = "Loop"
+    } else if kind == SK_BLOCK {
+        kn = "Block"
+    }
+    let ta = ast_get(arena, id, SM_TYPE_ANN)
+    let ex = ast_get(arena, id, SM_EXPR)
+    let tgt = ast_get(arena, id, SM_TARGET)
+    let val = ast_get(arena, id, SM_VALUE)
+    let blk = ast_get(arena, id, SM_BLOCK)
+    let ie = ast_get(arena, id, SM_ITER_EXPR)
+    var s = "STMT @" + ad_loc_of(d, id)
+    s += " kind=" + kn
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, SM_NAME)))
+    s += " op=" + ad_esc(ad_dstr(d, ast_get(arena, id, SM_OP)))
+    s += " iter_name=" + ad_esc(ad_dstr(d, ast_get(arena, id, SM_ITER_NAME)))
+    s += " type_ann=" + ad_ib(ta)
+    s += " expr=" + ad_ib(ex)
+    s += " target=" + ad_ib(tgt)
+    s += " value=" + ad_ib(val)
+    s += " block=" + ad_ib(blk)
+    s += " iter_expr=" + ad_ib(ie)
+    ad_line(d, depth, s)
+    if ta != 0 {
+        ad_line(d, depth + 1, "TYPE_ANN:")
+        ad_dump_type(d, ta, depth + 2)
+    }
+    if ex != 0 {
+        ad_line(d, depth + 1, "EXPR:")
+        ad_dump_expr(d, ex, depth + 2)
+    }
+    if tgt != 0 {
+        ad_line(d, depth + 1, "TARGET:")
+        ad_dump_expr(d, tgt, depth + 2)
+    }
+    if val != 0 {
+        ad_line(d, depth + 1, "VALUE:")
+        ad_dump_expr(d, val, depth + 2)
+    }
+    if blk != 0 {
+        ad_line(d, depth + 1, "BLOCK:")
+        ad_dump_block(d, blk, depth + 2)
+    }
+    if ie != 0 {
+        ad_line(d, depth + 1, "ITER_EXPR:")
+        ad_dump_expr(d, ie, depth + 2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+// ---------------------------------------------------------------------------
+
+unsafe fn ad_dump_fn(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "FN none")
+        return
+    }
+    let arena = (*d).arena
+    let tps = ast_get(arena, id, FN_TYPE_PARAMS)
+    let params = ast_get(arena, id, FN_PARAMS)
+    let ret = ast_get(arena, id, FN_RET_TYPE)
+    let body = ast_get(arena, id, FN_BODY)
+    var s = "FN @" + ad_loc_of(d, id)
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, FN_NAME)))
+    s += " unsafe=" + ad_ib(ast_get(arena, id, FN_IS_UNSAFE))
+    s += " extern=" + ad_ib(ast_get(arena, id, FN_IS_EXTERN))
+    s += " abi=" + ad_esc(ad_dstr(d, ast_get(arena, id, FN_EXTERN_ABI)))
+    s += " type_params=" + str(ast_list_len(arena, tps))
+    s += " params=" + str(ast_list_len(arena, params))
+    s += " ret=" + ad_ib(ret)
+    s += " body=" + ad_ib(body)
+    ad_line(d, depth, s)
+    ad_line(d, depth + 1, ad_fn_attr_str(d, id))
+    ad_dump_type_params(d, tps, depth + 1)
+    if params != 0 {
+        ad_line(d, depth + 1, "PARAMS " + str(ast_list_len(arena, params)))
+        var cur = params
+        while cur != 0 {
+            ad_dump_param(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if ret != 0 {
+        ad_line(d, depth + 1, "RET:")
+        ad_dump_type(d, ret, depth + 2)
+    }
+    if body != 0 {
+        ad_line(d, depth + 1, "BODY:")
+        ad_dump_block(d, body, depth + 2)
+    }
+}
+
+unsafe fn ad_dump_struct(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "STRUCT none")
+        return
+    }
+    let arena = (*d).arena
+    let tps = ast_get(arena, id, ST_TYPE_PARAMS)
+    let fields = ast_get(arena, id, ST_FIELDS)
+    var s = "STRUCT @" + ad_loc_of(d, id)
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, ST_NAME)))
+    s += " type_params=" + str(ast_list_len(arena, tps))
+    s += " fields=" + str(ast_list_len(arena, fields))
+    s += " reprC=" + ad_ib(ast_get(arena, id, ST_REPR_C))
+    s += " reprPacked=" + ad_ib(ast_get(arena, id, ST_REPR_PACKED))
+    s += " reprAlign=" + str(ast_get(arena, id, ST_REPR_ALIGN))
+    s += " " + ad_hooks_str(d, ast_get(arena, id, ST_HOOKS))
+    ad_line(d, depth, s)
+    ad_dump_type_params(d, tps, depth + 1)
+    if fields != 0 {
+        ad_line(d, depth + 1, "FIELDS " + str(ast_list_len(arena, fields)))
+        var cur = fields
+        while cur != 0 {
+            ad_dump_struct_field(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+}
+
+unsafe fn ad_dump_enum(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "ENUM none")
+        return
+    }
+    let arena = (*d).arena
+    let tps = ast_get(arena, id, EN_TYPE_PARAMS)
+    let variants = ast_get(arena, id, EN_VARIANTS)
+    var s = "ENUM @" + ad_loc_of(d, id)
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, EN_NAME)))
+    s += " type_params=" + str(ast_list_len(arena, tps))
+    s += " variants=" + str(ast_list_len(arena, variants))
+    s += " reprC=" + ad_ib(ast_get(arena, id, EN_REPR_C))
+    s += " reprPacked=" + ad_ib(ast_get(arena, id, EN_REPR_PACKED))
+    s += " reprAlign=" + str(ast_get(arena, id, EN_REPR_ALIGN))
+    s += " " + ad_hooks_str(d, ast_get(arena, id, EN_HOOKS))
+    ad_line(d, depth, s)
+    ad_dump_type_params(d, tps, depth + 1)
+    if variants != 0 {
+        ad_line(d, depth + 1, "VARIANTS " + str(ast_list_len(arena, variants)))
+        var cur = variants
+        while cur != 0 {
+            let v = ast_get(arena, cur, L_VALUE)
+            let fts = ast_get(arena, v, EV_FIELD_TYPES)
+            var vs = "VARIANT @" + ad_loc_of(d, v)
+            vs += " name=" + ad_esc(ad_dstr(d, ast_get(arena, v, EV_NAME)))
+            vs += " field_types=" + str(ast_list_len(arena, fts))
+            ad_line(d, depth + 2, vs)
+            if fts != 0 {
+                ad_line(d, depth + 3, "FIELD_TYPES " + str(ast_list_len(arena, fts)))
+                var fcur = fts
+                while fcur != 0 {
+                    ad_dump_type(d, ast_get(arena, fcur, L_VALUE), depth + 4)
+                    fcur = ast_get(arena, fcur, L_NEXT)
+                }
+            }
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+}
+
+unsafe fn ad_dump_trait(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "TRAIT none")
+        return
+    }
+    let arena = (*d).arena
+    let assoc = ast_get(arena, id, TR_ASSOC_TYPES)
+    let methods = ast_get(arena, id, TR_METHODS)
+    var s = "TRAIT @" + ad_loc_of(d, id)
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, TR_NAME)))
+    s += " assoc_types=" + str(ast_list_len(arena, assoc))
+    s += " methods=" + str(ast_list_len(arena, methods))
+    s += " " + ad_hooks_str(d, ast_get(arena, id, TR_HOOKS))
+    ad_line(d, depth, s)
+    if assoc != 0 {
+        ad_line(d, depth + 1, "ASSOC_TYPES " + str(ast_list_len(arena, assoc)))
+        var cur = assoc
+        while cur != 0 {
+            let a = ast_get(arena, cur, L_VALUE)
+            var as_str = "ASSOC_TYPE @" + ad_loc_of(d, a)
+            as_str += " name=" + ad_esc(ad_dstr(d, ast_get(arena, a, AT_NAME)))
+            as_str += " bounds=" + ad_bounds(d, ast_get(arena, a, AT_BOUNDS))
+            ad_line(d, depth + 2, as_str)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if methods != 0 {
+        ad_line(d, depth + 1, "METHODS " + str(ast_list_len(arena, methods)))
+        var cur = methods
+        while cur != 0 {
+            ad_dump_fn(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+}
+
+unsafe fn ad_dump_impl(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "IMPL none")
+        return
+    }
+    let arena = (*d).arena
+    let tps = ast_get(arena, id, IM_TYPE_PARAMS)
+    let target = ast_get(arena, id, IM_TARGET)
+    let assoc = ast_get(arena, id, IM_ASSOC_TYPES)
+    let methods = ast_get(arena, id, IM_METHODS)
+    var s = "IMPL @" + ad_loc_of(d, id)
+    s += " trait_name=" + ad_esc(ad_dstr(d, ast_get(arena, id, IM_TRAIT_NAME)))
+    s += " type_params=" + str(ast_list_len(arena, tps))
+    s += " target=" + ad_ib(target)
+    s += " assoc_types=" + str(ast_list_len(arena, assoc))
+    s += " methods=" + str(ast_list_len(arena, methods))
+    s += " " + ad_hooks_str(d, ast_get(arena, id, IM_HOOKS))
+    ad_line(d, depth, s)
+    ad_dump_type_params(d, tps, depth + 1)
+    if target != 0 {
+        ad_line(d, depth + 1, "TARGET:")
+        ad_dump_type(d, target, depth + 2)
+    }
+    if assoc != 0 {
+        ad_line(d, depth + 1, "ASSOC_TYPES " + str(ast_list_len(arena, assoc)))
+        var cur = assoc
+        while cur != 0 {
+            let b = ast_get(arena, cur, L_VALUE)
+            let ty = ast_get(arena, b, AB_TYPE)
+            var bs = "ASSOC_BINDING @" + ad_loc_of(d, b)
+            bs += " name=" + ad_esc(ad_dstr(d, ast_get(arena, b, AB_NAME)))
+            bs += " type=" + ad_ib(ty)
+            ad_line(d, depth + 2, bs)
+            if ty != 0 {
+                ad_line(d, depth + 3, "TYPE:")
+                ad_dump_type(d, ty, depth + 4)
+            }
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+    if methods != 0 {
+        ad_line(d, depth + 1, "METHODS " + str(ast_list_len(arena, methods)))
+        var cur = methods
+        while cur != 0 {
+            ad_dump_fn(d, ast_get(arena, cur, L_VALUE), depth + 2)
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+    }
+}
+
+unsafe fn ad_dump_const(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "CONST none")
+        return
+    }
+    let arena = (*d).arena
+    let ta = ast_get(arena, id, CO_TYPE_ANN)
+    let val = ast_get(arena, id, CO_VALUE)
+    var s = "CONST @" + ad_loc_of(d, id)
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, CO_NAME)))
+    s += " type_ann=" + ad_ib(ta)
+    s += " value=" + ad_ib(val)
+    s += " " + ad_hooks_str(d, ast_get(arena, id, CO_HOOKS))
+    ad_line(d, depth, s)
+    if ta != 0 {
+        ad_line(d, depth + 1, "TYPE_ANN:")
+        ad_dump_type(d, ta, depth + 2)
+    }
+    if val != 0 {
+        ad_line(d, depth + 1, "VALUE:")
+        ad_dump_expr(d, val, depth + 2)
+    }
+}
+
+unsafe fn ad_dump_alias(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "ALIAS none")
+        return
+    }
+    let arena = (*d).arena
+    let target = ast_get(arena, id, TA_TARGET)
+    var s = "ALIAS @" + ad_loc_of(d, id)
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, TA_NAME)))
+    s += " target=" + ad_ib(target)
+    s += " " + ad_hooks_str(d, ast_get(arena, id, TA_HOOKS))
+    ad_line(d, depth, s)
+    if target != 0 {
+        ad_line(d, depth + 1, "TARGET:")
+        ad_dump_type(d, target, depth + 2)
+    }
+}
+
+unsafe fn ad_dump_import(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "IMPORT none")
+        return
+    }
+    let arena = (*d).arena
+    var s = "IMPORT @" + ad_loc_of(d, id)
+    s += " path=" + ad_esc(ad_dstr(d, ast_get(arena, id, IMP_PATH)))
+    s += " " + ad_hooks_str(d, ast_get(arena, id, IMP_HOOKS))
+    ad_line(d, depth, s)
+}
+
+unsafe fn ad_dump_test(d: *mut AstDumper, id: Int, depth: Int) {
+    if id == 0 {
+        ad_line(d, depth, "TEST none")
+        return
+    }
+    let arena = (*d).arena
+    let body = ast_get(arena, id, TE_BODY)
+    var s = "TEST @" + ad_loc_of(d, id)
+    s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, TE_NAME)))
+    s += " body=" + ad_ib(body)
+    s += " " + ad_hooks_str(d, ast_get(arena, id, TE_HOOKS))
+    ad_line(d, depth, s)
+    if body != 0 {
+        ad_line(d, depth + 1, "BODY:")
+        ad_dump_block(d, body, depth + 2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Program
+// ---------------------------------------------------------------------------
+
+unsafe fn ad_dump_program(d: *mut AstDumper, prog: Int) {
+    let arena = (*d).arena
+    ad_line(d, 0, "PROGRAM")
+    let structs = ast_get(arena, prog, PROG_STRUCTS)
+    ad_line(d, 1, "STRUCTS " + str(ast_list_len(arena, structs)))
+    var cur = structs
+    while cur != 0 {
+        ad_dump_struct(d, ast_get(arena, cur, L_VALUE), 2)
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    let enums = ast_get(arena, prog, PROG_ENUMS)
+    ad_line(d, 1, "ENUMS " + str(ast_list_len(arena, enums)))
+    cur = enums
+    while cur != 0 {
+        ad_dump_enum(d, ast_get(arena, cur, L_VALUE), 2)
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    let traits = ast_get(arena, prog, PROG_TRAITS)
+    ad_line(d, 1, "TRAITS " + str(ast_list_len(arena, traits)))
+    cur = traits
+    while cur != 0 {
+        ad_dump_trait(d, ast_get(arena, cur, L_VALUE), 2)
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    let fns = ast_get(arena, prog, PROG_FUNCTIONS)
+    ad_line(d, 1, "FUNCTIONS " + str(ast_list_len(arena, fns)))
+    cur = fns
+    while cur != 0 {
+        ad_dump_fn(d, ast_get(arena, cur, L_VALUE), 2)
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    let impls = ast_get(arena, prog, PROG_IMPLS)
+    ad_line(d, 1, "IMPLS " + str(ast_list_len(arena, impls)))
+    cur = impls
+    while cur != 0 {
+        ad_dump_impl(d, ast_get(arena, cur, L_VALUE), 2)
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    let consts = ast_get(arena, prog, PROG_CONSTS)
+    ad_line(d, 1, "CONSTS " + str(ast_list_len(arena, consts)))
+    cur = consts
+    while cur != 0 {
+        ad_dump_const(d, ast_get(arena, cur, L_VALUE), 2)
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    let aliases = ast_get(arena, prog, PROG_ALIASES)
+    ad_line(d, 1, "ALIASES " + str(ast_list_len(arena, aliases)))
+    cur = aliases
+    while cur != 0 {
+        ad_dump_alias(d, ast_get(arena, cur, L_VALUE), 2)
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    let imports = ast_get(arena, prog, PROG_IMPORTS)
+    ad_line(d, 1, "IMPORTS " + str(ast_list_len(arena, imports)))
+    cur = imports
+    while cur != 0 {
+        ad_dump_import(d, ast_get(arena, cur, L_VALUE), 2)
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    let tests = ast_get(arena, prog, PROG_TESTS)
+    ad_line(d, 1, "TESTS " + str(ast_list_len(arena, tests)))
+    cur = tests
+    while cur != 0 {
+        ad_dump_test(d, ast_get(arena, cur, L_VALUE), 2)
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    ad_line(d, 1, "FILES 0")
+}
+
+fn main() -> Int {
+    let argv = args()
+    if argv.len() < 2 {
+        return 2
+    }
+    let path = argv[1]
+    match read_file(path) {
+        Result::Ok(source) => {
+            let out = parse_source(source)
+            if !out.ok {
+                print("ERR\t" + str(out.err_line) + "\t" + str(out.err_col) + "\t" + out.err_message + "\n")
+                free_ast_arena(out.arena, out.arena_cap)
+                return 0
+            }
+            let scratch = unsafe { raw_alloc(16) }
+            var indents: Array<String> = [""]
+            var i = 0
+            while i < AST_INDENT_MAX {
+                let prev = indents[i]
+                indents.push(prev + "  ")
+                i += 1
+            }
+            var d = AstDumper {
+                arena: out.arena,
+                strings: out.strings,
+                floats: out.floats,
+                indents: indents,
+                scratch: scratch,
+            }
+            let dp = addr_of_mut(d)
+            unsafe {
+                ad_dump_program(dp, out.root)
+            }
+            unsafe {
+                raw_free(scratch, 16)
+            }
+            free_ast_arena(out.arena, out.arena_cap)
+            return 0
+        }
+        Result::Err(e) => {
+            print("READERR\tcannot open file\n")
+            return 2
+        }
+    }
+}

@@ -5,6 +5,7 @@
 // Lex errors are reported in the same ERR form.
 
 import "parser.hydro"
+import "diag.hydro"
 
 fn main() -> Int {
     let argv = args()
@@ -18,7 +19,7 @@ fn main() -> Int {
             if out.ok {
                 print("OK\n")
             } else {
-                print("ERR\t" + str(out.err_line) + "\t" + str(out.err_col) + "\t" + out.err_message + "\n")
+                print("ERR\t" + str(out.err_line) + "\t" + str(out.err_col) + "\t" + truncate_nul(out.err_message) + "\n")
             }
             free_ast_arena(out.arena, out.arena_cap)
             return 0

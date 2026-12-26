@@ -1,6 +1,6 @@
 # Hydrogen 路线图
 
-状态更新：2026-12-26（**1.2.0 已发布到 npm（latest=1.2.0）**；后续大版本规划见 [2.0_PLAN.md](2.0_PLAN.md)：M0 规划/差分骨架 + **2.0 MVP-0 自举最小闭环**已交付——`selfhost/hsc.hydro` 低层子集编译器在 aarch64-linux 完成 stage0→stage1→stage2→stage3 自举（stage2==stage3，`run_hsc_checks.py` 39/39）；完整 H 编译器与 M2 gate 仍未达成；M1 前端已交付 H 词法分析器（`selfhost/src/lexer.hydro`，853 语料 + 20 边界 token 差分 21/21）、诊断分类/JSON（375 消息一致）与完整 H 解析器/AST（`selfhost/src/{ast,parser}.hydro`，28 合成 + 858 语料 parse-only 差分 4/4 通过；AST 自测 1/1）。1.2 阶段一工具链/GC + 阶段二 Windows 原生编译器宿主、npm Linux ARM64 + Windows x64 双平台预编译；**1.1.0** 于 2026-12-20 发布；**1.0.0** 2026-12-20 正式发布）。
+状态更新：2026-12-26（**1.2.0 已发布到 npm（latest=1.2.0）**；后续大版本规划见 [2.0_PLAN.md](2.0_PLAN.md)：M0 规划/差分骨架 + **2.0 MVP-0 自举最小闭环**已交付——`selfhost/hsc.hydro` 低层子集编译器在 aarch64-linux 完成 stage0→stage1→stage2→stage3 自举（stage2==stage3，`run_hsc_checks.py` 39/39）；完整 H 编译器与 M2 gate 仍未达成；M1 前端已交付 H 词法分析器（`selfhost/src/lexer.hydro`，853 语料 + 20 边界 token 差分 21/21）、诊断分类/JSON（375 消息一致）与完整 H 解析器/AST（`selfhost/src/{ast,parser}.hydro`，28 合成 + 862 语料 parse-only 差分 4/4 通过；AST 自测 1/1），AST 结构差分 82 合成 + 862 语料逐字节一致（4/4）与 parser 变异 fuzz 1000/1000 通过。1.2 阶段一工具链/GC + 阶段二 Windows 原生编译器宿主、npm Linux ARM64 + Windows x64 双平台预编译；**1.1.0** 于 2026-12-20 发布；**1.0.0** 2026-12-20 正式发布）。
 
 **1.0 范围与跨平台设计（2026-12-19 扩展）**：[1.0_PLAN.md](1.0_PLAN.md)（能力对齐其他语言、系统编程语言能力、应用/游戏 profile、里程碑与退出标准）与 [CROSS_PLATFORM.md](CROSS_PLATFORM.md)（目标矩阵、Windows x86-64 PE64、**SSH→Windows 真机验证**、Linux x86-64 真机与图形/音频后端）。**H 只是编程语言：OS/内核/UEFI/引导/驱动/用户态项目不纳入 H 计划**（用户确认）。
 
