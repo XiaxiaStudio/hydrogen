@@ -100,7 +100,7 @@
 - 限制：无 impl 方法/`self`/静态关联函数（明确报错）；enum 结构体变体不支持；数组仅标量元素（无聚合数组/数组模式/结构体 for-in）；无 struct/enum 整体打印/格式化/相等/排序；无泛型/trait/闭包/Map/Set/Float/const/type alias/import/unsafe/FFI；bump 堆无 GC/释放；未穷尽 match 运行期陷阱；类型检查仍为 hc 子集检查器。
 - 发布（2026-12-27）：tag `v1.4.1`（commit `b58b5cb`）触发 Actions run 51991031507，1m45s 全部成功；`@xiaxia212/hydrogen@1.4.1` 已发布（`latest=1.4.1`，provenance，`gitHead=b58b5cb1…`），GitHub Release `v1.4.1` 自动创建并附 `xiaxia212-hydrogen-1.4.1.tgz`；registry 安装验证 `hydrogen version`=1.4.1、`hello` 正常。
 
-## 2.0 M2 扩展：match、Option/Result 与 `?`（2026-12-27，尚未单独发版）
+## 2.0 M2 扩展：match、Option/Result 与 `?`（2026-12-27，纳入 1.4.1）
 
 ### Added — 模式匹配与错误处理
 
