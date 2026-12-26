@@ -1,0 +1,5 @@
+// Float to_int()/int(Float) non-finite panic parity.
+fn main() {
+    let non = 0.0 / 0.0
+    println("{}", non.to_int())
+}

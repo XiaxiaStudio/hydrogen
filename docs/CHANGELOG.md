@@ -2,6 +2,19 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 2.0 M2 扩展：Float、数值转换与聚合相等（2026-12-27，尚未单独发版）
+
+### Added — Float 与参考一致格式化/解析
+
+- `selfhost/src/hc.hydro`（8072 → 8939 行）：Float 类型/字面量（编译期精确 IEEE 位）、8 字节槽、`+ - * / %`、一元 `-`、IEEE 比较/复合赋值、Float 局部/参数/返回/字段/枚举/Option/Result/数组/指针；`to_int`（截断/参考 panic 文本）、`to_float`、`str(Float)`/`{}` 格式化、`int`/`float`/`abs`/`min`/`max`/`sqrt`/`floor`/`ceil`/`round`/`pow`（整数与 0.5 指数）、`String.parse_int`/`parse_float`；`panic(String)`；新增聚合（数组/struct/enum/Option/Result）`==`/`!=` 结构相等；内部 builtins `__hc_panic_str`/`__hc_f64_bits`/`__hc_f64_from_bits`；嵌入运行时辅助源。
+- `selfhost/src/a64.hydro`（500 → 587 行）：浮点 AArch64 编码（fmov/fadd/fsub/fmul/fdiv/fneg/fcmp/scvtf/fcvtzs/fsqrt/frint* 等）。
+- `selfhost/src/hc_rt.hydro`（927 → 1033 行）：`hc_rt_fmod`（精确 IEEE 余数）、`hc_rt_panic_dyn`。
+- 新增 `selfhost/src/hc_runtime_src.hydro`（12 行/24.6 KB）：嵌入每个目标程序的 H 运行时源（`%.15g` 格式化、精确十进制 parse_float/parse_int、十六进制浮点、panic 消息、pow10）。
+- 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：新增 7 夹具（float_basic/float_aggregates/float_parse + float_toint_nonfinite/range、float_int_invalid、float_string_invalid panic）；`run_hc_checks.py` **474/474**；`fmt --check selfhost/src tests/selfhost/hc` 117 文件；M1 全语料 **967/967**（lexer 21/21、parser 4/4、AST 4/4、check 330+967）；`run_tests.py` 618/618；324 随机位型 + 120 随机字面量格式化、80 随机 17 位解析、长十进制、hex/特殊值/转换/NaN/数学/聚合相等探针与参考一致。
+- 自编译探针：`token.hydro`、`lexer.hydro`、`parser.hydro`、`ast.hydro` 均可由 hc 编译；lexer/parser 运行输出与参考一致；`hc.hydro` 自输入仅剩 `env`/`read_file`/`args`/`write_file`/`exec` + `filled_array` 阻塞（桩替换后可编译）；`sema.hydro` 首缺 >8 参数。
+- 限制：bump 堆无 GC；`pow` 仅整数/0.5 指数；无 sin/cos/tan/log/exp、顶层 Float 常量/PI、`format`/`assert`、运行时 I/O 内建、`filled_array`；Float 字面量模式被解析器拒绝；聚合排序/整体打印；hex parse_float >13 位有效数字截断；指针布局/无 repr 等既有差异。
+- 未单独发布 npm/GitHub 版本：随下一里程碑版本发布。
+
 ## 1.4.2 M2 后端扩展：const/import/通用数组/内建方法/unsafe 裸指针（2026-12-27）
 
 ### Added — H 编译器 `hc` 自编译关键路径

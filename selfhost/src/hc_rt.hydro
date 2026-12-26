@@ -28,6 +28,10 @@
 //   hc_rt_raw_free   : x0 = ptr, x1 = size -> munmap page-rounded region (no-op null)
 //   hc_rt_i64_to_str : x0 = Int -> x0 = fresh String with its decimal form
 //   hc_rt_bool_to_str: x0 = Bool -> x0 = String ("true" / "false")
+//   hc_rt_fmod       : x0 = a bits, x1 = b bits -> x0 = fmod(a,b) Float bits
+//                      (IEEE residual loop; preserves sign of a; NaN on 0/NaN/inf)
+//   hc_rt_panic_dyn  : x0 = message String -> writes "panic: <msg>\n" to fd 2
+//                      and exits 101 (dynamic panic messages from int()/float())
 //   hc_rt_arr_new    : x0 = len, x1 = cap -> x0 = new heap Array header
 //   hc_rt_arr_clone  : x0 = array -> x0 = fresh deep-copied array
 //   hc_rt_arr_get    : x0 = array, x1 = index -> x0 = element (bounds-checked)
@@ -911,6 +915,108 @@ fn hc_rt_arr_pop(a: *mut Asm) -> Int {
 
 // Emit a panic stub that writes "panic: <msg>\n" to stderr and exits with the
 // interpreter's panic status code 101 (matching the reference runtime).
+// Float remainder: x0 = a bits, x1 = b bits -> x0 = fmod(a, b) bits.
+// IEEE-754 exact residual loop matching the reference h_fmod helper: preserves
+// the sign of a (including -0.0), returns canonical NaN for zero divisor, NaN
+// or infinite dividend. Leaf routine; no runtime calls.
+fn hc_rt_fmod(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_fmov_dx(a, 0, 0) // d0 = a
+    a64_fmov_dx(a, 1, 1) // d1 = b
+    a64_fcmp(a, 0, 0)
+    let nan_b1 = a64_bcond_ph(a, 6) // VS: a is NaN
+    a64_fcmp(a, 1, 1)
+    let nan_b2 = a64_bcond_ph(a, 6) // VS: b is NaN
+    a64_fabs(a, 2, 0) // d2 = |a|
+    a64_fabs(a, 3, 1) // d3 = |b|
+    a64_mov_imm(a, 2, 0)
+    a64_fmov_dx(a, 4, 2) // d4 = 0.0
+    a64_fcmp(a, 3, 4)
+    let nan_b3 = a64_bcond_ph(a, 0) // EQ: b == 0
+    a64_fcmp(a, 3, 2)
+    let reta1 = a64_bcond_ph(a, 12) // GT: |b| > |a| -> a
+    a64_fcmp(a, 2, 3)
+    let reta2 = a64_bcond_ph(a, 4) // MI: |a| < |b| -> a
+    a64_mov_imm(a, 3, 0x7FF0000000000000)
+    a64_fmov_dx(a, 6, 3)
+    a64_fcmp(a, 2, 6)
+    let nan_b4 = a64_bcond_ph(a, 0) // EQ: |a| == inf -> NaN
+    let loop_top = a64_here(a)
+    a64_fdiv(a, 4, 2, 3) // q = x / y
+    a64_frintz(a, 4, 4) // trunc(q)
+    a64_fmsub(a, 5, 4, 3, 2) // r = x - q*y
+    a64_mov_imm(a, 2, 0)
+    a64_fmov_dx(a, 7, 2)
+    a64_fcmp(a, 5, 7)
+    let addy_b = a64_bcond_ph(a, 4) // MI: r < 0 -> r += y
+    let noadd_b = a64_b_ph(a)
+    let addy_pos = a64_here(a)
+    a64_patch_bcond(a, addy_b, addy_pos, 4)
+    a64_fadd(a, 5, 5, 3)
+    let noadd_pos = a64_here(a)
+    a64_patch_b(a, noadd_b, noadd_pos)
+    a64_fcmp(a, 5, 3)
+    let done_b = a64_bcond_ph(a, 4) // MI: r < y -> done
+    a64_fmov_xd(a, 16, 5)
+    a64_fmov_dx(a, 2, 16)
+    a64_b(a, loop_top)
+    let done_pos = a64_here(a)
+    a64_patch_bcond(a, done_b, done_pos, 4)
+    // Apply the sign of a (including -0.0).
+    a64_fmov_xd(a, 3, 0)
+    a64_mov_imm(a, 4,-9223372036854775807 - 1)
+    a64_and(a, 3, 3, 4)
+    let pos_b = a64_cbz_ph(a, 3)
+    a64_fneg(a, 5, 5)
+    let pos_pos = a64_here(a)
+    a64_patch_cbz(a, pos_b, pos_pos, 3)
+    a64_fmov_xd(a, 0, 5)
+    a64_ret(a)
+    let reta_pos = a64_here(a)
+    a64_patch_bcond(a, reta1, reta_pos, 12)
+    a64_patch_bcond(a, reta2, reta_pos, 4)
+    a64_fmov_xd(a, 0, 0)
+    a64_ret(a)
+    let nan_pos = a64_here(a)
+    a64_patch_bcond(a, nan_b1, nan_pos, 6)
+    a64_patch_bcond(a, nan_b2, nan_pos, 6)
+    a64_patch_bcond(a, nan_b3, nan_pos, 0)
+    a64_patch_bcond(a, nan_b4, nan_pos, 0)
+    a64_mov_imm(a, 0, 0x7FF8000000000000)
+    a64_ret(a)
+    return start
+}
+
+// Runtime panic with a dynamically built String message: x0 = message pointer
+// (length at -8). Writes "panic: " + message + "\n" to stderr and exits 101,
+// matching the reference panic format for dynamic errors such as invalid
+// int()/float() conversion strings.
+fn hc_rt_panic_dyn(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 0) // save x0 across the first write syscall
+    let off_pfx = a64_add_data(a, "panic: ")
+    a64_mov_imm(a, 0, 2)
+    a64_emit_addr(a, 1, off_pfx)
+    a64_mov_imm(a, 2, 7)
+    a64_mov_imm(a, 8, 64)
+    a64_svc(a, 0)
+    a64_ldr_post_sp(a, 1) // x1 = message pointer
+    a64_ldur(a, 2, 1,-8) // x2 = message length
+    a64_mov_imm(a, 0, 2)
+    a64_mov_imm(a, 8, 64)
+    a64_svc(a, 0)
+    let off_nl = a64_add_data(a, "\n")
+    a64_mov_imm(a, 0, 2)
+    a64_emit_addr(a, 1, off_nl)
+    a64_mov_imm(a, 2, 1)
+    a64_mov_imm(a, 8, 64)
+    a64_svc(a, 0)
+    a64_mov_imm(a, 0, 101)
+    a64_mov_imm(a, 8, 94)
+    a64_svc(a, 0)
+    return start
+}
+
 fn hc_rt_panic(a: *mut Asm, msg: String) -> Int {
     let text = "panic: " + msg + "\n"
     let off = a64_add_data(a, text)

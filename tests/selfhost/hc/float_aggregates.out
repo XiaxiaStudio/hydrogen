@@ -1,0 +1,28 @@
+1.5 2.25 3.75
+pattern 1.5 2.25
+eq true false true
+arr 1.5 2.5 4 true
+pop 4.5
+slice 2.5 3
+arreq true false
+sum 7
+opt 7.25 14.5
+none true 9.5 7.25
+opteq false true true
+ok 3.75
+ok? true true
+err bad
+reseq true false
+val 8.5
+valeq true true true
+valeqnan false
+ptr 11.75 11.75 11
+after 99.5
+ptreq true true true
+sum 7
+field 11 5.5
+optp 99.5
+farr 10.5 43 30.5
+farr2 43 30
+raw 2.25 3.75 true
+ptrptr 99.5 99.5 99.5

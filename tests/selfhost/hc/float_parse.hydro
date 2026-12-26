@@ -1,0 +1,92 @@
+// String -> numeric conversions: int(c)/int(s)/float(s), parse_int/parse_float
+// valid and invalid syntax, and a selfhost-lexer-style float literal scanner.
+fn showf(s: String) -> String {
+    match s.parse_float() {
+        Option::Some(v) => {
+            return "Some(" + str(v) + ")"
+        }
+        Option::None => {
+            return "None"
+        }
+    }
+}
+
+fn showi(s: String) -> String {
+    match s.parse_int() {
+        Option::Some(v) => {
+            return "Some(" + str(v) + ")"
+        }
+        Option::None => {
+            return "None"
+        }
+    }
+}
+
+fn is_digit(c: String) -> Bool {
+    return c >= "0" && c <= "9"
+}
+
+fn scan_float(src: String, start: Int) -> String {
+    var i = start
+    while i < src.len() && (is_digit(src[i]) || src[i] == "_") {
+        i += 1
+    }
+    if i < src.len() && src[i] == "." && i + 1 < src.len() && src[i + 1] != "." && is_digit(src[i + 1]) {
+        i += 1
+        while i < src.len() && (is_digit(src[i]) || src[i] == "_") {
+            i += 1
+        }
+    }
+    if i < src.len() && (src[i] == "e" || src[i] == "E") {
+        var j = i + 1
+        if j < src.len() && (src[j] == "+" || src[j] == "-") {
+            j += 1
+        }
+        var ed = 0
+        while j < src.len() && (is_digit(src[j]) || src[j] == "_") {
+            j += 1
+            ed += 1
+        }
+        if ed > 0 {
+            i = j
+        }
+    }
+    return src.slice(start, i)
+}
+
+fn main() {
+    let fs = ["1.5", "-2.25", "+3.5", "1e3", "1E-2", " 1.5", "1.5 ", " 1.5 ", "1.5x", "x1.5", "", "  ", ".5", "5.", "1_0.5", "0x1p2", "0x1.8p1", "0x1.8", "0x10", "0X1P2", "0x.8p1", "0x1.", "inf", "-inf", "infinity", "INF", "Infinity", "nan", "NaN", "-nan", "nan(abc)", "nan()", "1e400", "1e-400", "1e-323", "4.9e-324", "2.2250738585072014e-308", "2.225073858507201e-308", "1e-308", "1.7976931348623157e308", "1.7976931348623159e308", "0.0", "-0.0", "0e400", "-0e400", "1,5", "1e", "--1", "0x", "0xz", "0x1p", "0x1p3x", "infx", "inf ", "1.2345678901234567"]
+    var i = 0
+    while i < fs.len() {
+        println("f[{}]={}", fs[i], showf(fs[i]))
+        i += 1
+    }
+    let is = ["123", "-45", "+7", " 42", "42 ", " 42 ", "007", "", " ", "1.5", "1x", "x1", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "1_000", "0x10", "-0", "+0", "\t\r\n 12", "\x0b5", "\x0c6", "+", "-", "00", "-000", "  +00042", "999999999999999999999999", "-999999999999999999999999"]
+    i = 0
+    while i < is.len() {
+        println("i[{}]={}", is[i], showi(is[i]))
+        i += 1
+    }
+    println("conv {} {} {} {}", int("42"), int(" -7"), int("\t12"), int("+00042"))
+    println("conv {} {} {} {}", float("2.5"), float("1e2"), float("  -2.5"), float("0x1.8p1"))
+    println("pow10 {} {} {}", float("1e-100") == 1e-100, float("1e100") == 1e100, float("1.2345678901234567") == 1.2345678901234567)
+    println("exc {}", float("3.14") == 3.14)
+    let digits = "0123456789"
+    var ds = ""
+    i = 0
+    while i < digits.len() {
+        ds += str(int(digits[i]))
+        i += 1
+    }
+    println("digits {} {}", ds, int("7") + int("3"))
+    let samples = ["1.5+2.5e3", "3.14159", "1_000.25e-2", "42", ".5", "5.", "1e", "1e+", "2.5e-3x", "0.0"]
+    i = 0
+    while i < samples.len() {
+        let raw = scan_float(samples[i], 0)
+        let clean = raw.replace("_", "")
+        println("scan[{}]={} clean={} {}", samples[i], raw, clean, showf(clean))
+        i += 1
+    }
+    let lit = 1_000.25e-2
+    println("literal {} {}", lit, showf("1000.25e-2"))
+}

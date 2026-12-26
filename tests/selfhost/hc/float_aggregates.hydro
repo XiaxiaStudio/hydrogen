@@ -1,0 +1,146 @@
+// Float in structs, arrays, Option/Result, enums and raw pointers; formatting
+// values extracted from each context; equality/contains and pattern matching.
+struct Point {
+    x: Float,
+    y: Float,
+}
+
+struct Bag {
+    f: Float,
+    arr: Array<Float>,
+    opt: Option<Float>,
+    p: *mut Float,
+}
+
+enum Val {
+    Num(Int),
+    F(Float),
+    C,
+}
+
+fn addp(a: Float, b: Float) -> Float {
+    return a + b
+}
+
+fn getf(p: *const Point) -> Float {
+    return unsafe { (*p).x + (*p).y }
+}
+
+fn main() {
+    var p = Point { x: 1.5, y: 2.25 }
+    println("{} {} {}", p.x, p.y, addp(p.x, p.y))
+    match p {
+        Point { x, y } => println("pattern {} {}", x, y),
+    }
+    let p2 = Point { x: 1.5, y: 2.25 }
+    let p3 = Point { x: 1.5, y: 2.5 }
+    println("eq {} {} {}", p == p2, p == p3, p != p3)
+
+    var arr: Array<Float> = [1.5, 2.25, 3.0]
+    arr.push(4.5)
+    arr[1] = 2.5
+    println("arr {} {} {} {}", arr[0], arr[1], arr.len(), arr.contains(2.5))
+    match arr.pop() {
+        Option::Some(v) => println("pop {}", v),
+        Option::None => println("empty"),
+    }
+    let tail = arr.slice(1, 3)
+    println("slice {} {}", tail[0], tail[1])
+    let arr2: Array<Float> = [1.5, 2.5, 3.0]
+    println("arreq {} {}", arr == arr2, arr != arr2)
+    var sum = 0.0
+    for v in arr {
+        sum += v
+    }
+    println("sum {}", sum)
+
+    let o: Option<Float> = Option::Some(7.25)
+    match o {
+        Option::Some(v) => println("opt {} {}", v, v * 2.0),
+        Option::None => println("none"),
+    }
+    let n: Option<Float> = Option::None
+    println("none {} {} {}", n.is_none(), n.unwrap_or(9.5), str(o.unwrap()))
+    let o2: Option<Float> = Option::Some(0.0)
+    let o3: Option<Float> = Option::Some(-(0.0))
+    println("opteq {} {} {}", o == o2, o2 == o3, n == n)
+
+    let r: Result<Float, String> = Result::Ok(3.75)
+    match r {
+        Result::Ok(v) => println("ok {}", v),
+        Result::Err(e) => println("err {}", e),
+    }
+    let re: Result<Float, String> = Result::Err("bad")
+    println("ok? {} {}", r.is_ok(), re.is_err())
+    match re {
+        Result::Ok(v) => println("bad {}", v),
+        Result::Err(e) => println("err {}", e),
+    }
+    let r2: Result<Float, String> = Result::Ok(3.75)
+    println("reseq {} {}", r == r2, r == re)
+
+    let v1 = Val::F(8.5)
+    let v2 = Val::F(8.5)
+    let v3 = Val::C
+    let v4 = Val::C
+    match v1 {
+        Val::Num(i) => println("num {}", i),
+        Val::F(f) => println("val {}", f),
+        Val::C => println("unit"),
+    }
+    println("valeq {} {} {}", v1 == v2, v3 == v4, v1 != v3)
+    let nan = 0.0 / 0.0
+    let vn = Val::F(nan)
+    let vn2 = Val::F(nan)
+    println("valeqnan {}", vn == vn2)
+
+    var x = 10.0
+    var pf: *mut Float = addr_of_mut(x)
+    unsafe {
+        (*pf) = (*pf) + 1.5
+        *pf += 0.25
+        println("ptr {} {} {}", *pf, pf.read(), (*pf).to_int())
+        pf.write(99.5)
+        println("after {}", x)
+        println("ptreq {} {} {}", pf == addr_of_mut(x), pf != 0 as *mut Float, pf.read() == 99.5)
+    }
+    var q = Point { x: 3.0, y: 4.0 }
+    let pp: *const Point = addr_of(q)
+    println("sum {}", getf(pp))
+    var qp: *mut Point = addr_of_mut(q)
+    unsafe {
+        (*qp).x = 5.5
+        (*qp).y += 1.5
+        let fx = addr_of_mut( (*qp).x)
+        *fx *= 2.0
+        println("field {} {}", q.x, q.y)
+    }
+    var optp: Option<*const Float> = Option::Some(addr_of(x))
+    match optp {
+        Option::Some(p2) => println("optp {}", unsafe {*p2 }),
+        Option::None => println("null"),
+    }
+
+    var farr: Array<Float> = [10.5, 20.5, 30.5]
+    let ep: *mut Float = addr_of_mut(farr[1])
+    unsafe {
+        *ep = 21.5
+        (*ep) *= 2.0
+        let pnext = ep.add(1)
+        println("farr {} {} {}", farr[0], farr[1], *pnext)
+        *pnext -= 0.5
+        println("farr2 {} {}", farr[1], farr[2])
+    }
+    unsafe {
+        let raw = raw_alloc(32)
+        let fp: *mut Float = raw as *mut Float
+        fp.write(2.25)
+        (fp.add(1)).write(3.75)
+        println("raw {} {} {}", fp.read(), (fp.byte_add(8)).read(), ( (raw as Int) % 8) == 0)
+        raw_free(raw as *mut Bool, 32)
+    }
+    var ppf: *mut *mut Float = addr_of_mut(pf)
+    unsafe {
+        println("ptrptr {} {} {}", **ppf, *(*ppf), (*ppf).read())
+    }
+}

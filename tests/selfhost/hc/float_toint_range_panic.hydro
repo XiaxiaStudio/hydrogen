@@ -1,0 +1,4 @@
+// Float to_int() range panic parity.
+fn main() {
+    println("{}", (1e19).to_int())
+}

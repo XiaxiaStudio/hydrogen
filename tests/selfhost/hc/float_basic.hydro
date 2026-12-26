@@ -1,0 +1,70 @@
+// Float core: literals, formatting, arithmetic, comparisons, conversions,
+// compound assignment, basic math and edge values (NaN/inf/-0.0/subnormals).
+fn addf(a: Float, b: Float) -> Float {
+    return a + b
+}
+
+fn negf(v: Float) -> Float {
+    return -v
+}
+
+fn main() {
+    let nz = -(0.0)
+    println("fmt {} {} {} {} {}", 0.0, nz, 1.0, 1.5,-2.25)
+    println("fmt {} {} {} {} {}", 3.141592653589793, 2.718281828459045, 100.0, 1000.0, 0.5)
+    println("fmt {} {} {} {}", 1e15, 1e16, 1e-4, 1e-5)
+    println("fmt {} {} {}", 123456789012345.0, 1234567890123456.0, 0.000123456789012345)
+    println("fmt {} {} {}", 999999999999999.0, 1e100, 1e100 / 3.0)
+    println("fmt {} {}", 1.0 / 3.0, 2.0 / 3.0)
+    println("fmt {} {} {}", 1.2345678901234567, 1.234567890123456, 12345678901234.5)
+    println("fmt {} {}", 1e308, 2.2250738585072014e-308)
+    let mn = 2.2250738585072014e-308
+    println("sub {} {} {}", mn / 2.0, mn / 4.0, mn / 1e10)
+    let inf = 1.0 / 0.0
+    let ninf = -1.0 / 0.0
+    let nan = 0.0 / 0.0
+    println("special {} {} {} {}", inf, ninf, nan,-(0.0 / 0.0))
+    println("overflow {} {}", 1e308 * 10.0,-1e308 * 10.0)
+    println("underflow {}", mn * 0.5)
+
+    println("arith {} {} {} {}", 1.0 + 2.0 * 3.0, (1.0 + 2.0) * 3.0, 10.0 - 3.0 - 2.0, 12.0 / 3.0 / 2.0)
+    println("arith {} {} {} {}", addf(1.25, 2.5), negf(4.5),-(-3.5), 2.0 * -3.0)
+    println("fmod {} {} {} {}", 5.5 % 2.0, (-5.5) % 2.0, 5.5 % (-2.0), 1.0 % 0.0)
+    println("fmod {} {} {}", 2.0 % 5.5, nz % 3.0, 3.0 % inf)
+
+    println("cmp {} {} {} {}", 1.0 < 2.0, 2.0 <= 2.0, 3.0 > 2.0, 3.0 >= 3.0)
+    println("cmp {} {} {} {}", 1.0 == 1.0, 1.0 != 2.0, 0.0 == nz, 0.0 != nz)
+    println("cmp {} {} {} {} {} {}", nan == nan, nan != nan, nan < 1.0, nan <= 1.0, nan > 1.0, nan >= 1.0)
+    println("cmp {} {} {}", inf > 1e308, ninf < -1e308, inf == inf)
+
+    var x = 2.5
+    x += 1.5
+    x *= 2.0
+    x -= 1.0
+    x /= 3.0
+    println("compound {} {}", x, x % 2.0)
+    x %= 2.0
+    println("compound2 {}", x)
+
+    println("conv {} {} {} {}", int(true), int(false), int(3.9), int(-3.9))
+    println("conv {} {} {} {}", int("42"), int("  -7"), int("+0"), int("007"))
+    println("conv {} {} {} {}", int("9223372036854775807"), int("-9223372036854775808"), int("\t\r\n 12"), int("  +00042"))
+    println("conv {} {} {} {}", float(3), float(-3), float(1.5), float("2.5"))
+    println("conv {} {}", float("1e2"), float("  -2.5"))
+    println("conv {} {} {} {}", (3.9).to_int(), (-3.9).to_int(), 3.to_float(), float(-9223372036854775807 - 1).to_int())
+    println("conv {} {} {} {}", int(3.0), int(-3.0), int(nz), int(2.999))
+    println("str {} {} {} {}", 7.5.to_string(), 3.to_string(), true.to_string(), (-0.0).to_string())
+    println("str {} {} {}", str(2.5), str(-0.0), str(nan))
+    println("abs {} {} {} {}", abs(-2.5), abs(nz), abs(nan), abs(-inf))
+    println("intops {} {} {} {}", 5.abs(), (-5).abs(), (-5).to_string(), true.to_int())
+    println("minmax {} {} {} {}", min(1.0, 2.0), max(1.0, 2.0), min(nan, 1.0), max(1.0, nan))
+    println("minmax2 {} {} {}", min(1.0, nan), max(nan, 1.0), min(nan, nan))
+    println("minmax3 {} {} {}", min(3, 4), max(3, 4), max(-5,-9))
+    println("sqrt {} {} {}", sqrt(4.0), (2.0).sqrt(), sqrt(-1.0))
+    println("round {} {} {} {} {}", round(2.5), round(-2.5), round(2.4), round(-2.4), round(-0.4))
+    println("floorceil {} {} {} {}", floor(-2.5), ceil(-2.5), floor(2.5), ceil(2.5))
+    println("math {} {} {}", (7.5).floor(), (7.5).ceil(), (7.5).round())
+    println("pow {} {} {} {}", 2.0.pow(3.0), 2.0.pow(-2.0), 9.0.pow(0.5), pow(2.0, 0.0))
+    println("pow {} {}", (-2.0).pow(3.0), 1.5.pow(2.0))
+    println("eq {} {}", 1.5 == addf(0.5, 1.0), 1.5 != 1.5)
+}

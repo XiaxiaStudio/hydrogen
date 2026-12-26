@@ -1,0 +1,4 @@
+// int(String) invalid string panic parity.
+fn main() {
+    println("{}", int("abc"))
+}

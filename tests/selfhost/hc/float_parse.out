@@ -1,0 +1,102 @@
+f[1.5]=Some(1.5)
+f[-2.25]=Some(-2.25)
+f[+3.5]=Some(3.5)
+f[1e3]=Some(1000)
+f[1E-2]=Some(0.01)
+f[ 1.5]=Some(1.5)
+f[1.5 ]=None
+f[ 1.5 ]=None
+f[1.5x]=None
+f[x1.5]=None
+f[]=None
+f[  ]=None
+f[.5]=Some(0.5)
+f[5.]=Some(5)
+f[1_0.5]=None
+f[0x1p2]=Some(4)
+f[0x1.8p1]=Some(3)
+f[0x1.8]=Some(1.5)
+f[0x10]=Some(16)
+f[0X1P2]=Some(4)
+f[0x.8p1]=Some(1)
+f[0x1.]=Some(1)
+f[inf]=Some(inf)
+f[-inf]=Some(-inf)
+f[infinity]=Some(inf)
+f[INF]=Some(inf)
+f[Infinity]=Some(inf)
+f[nan]=Some(nan)
+f[NaN]=Some(nan)
+f[-nan]=Some(-nan)
+f[nan(abc)]=Some(nan)
+f[nan()]=Some(nan)
+f[1e400]=None
+f[1e-400]=None
+f[1e-323]=None
+f[4.9e-324]=None
+f[2.2250738585072014e-308]=Some(2.2250738585072e-308)
+f[2.225073858507201e-308]=None
+f[1e-308]=None
+f[1.7976931348623157e308]=Some(1.79769313486232e+308)
+f[1.7976931348623159e308]=None
+f[0.0]=Some(0)
+f[-0.0]=Some(-0)
+f[0e400]=Some(0)
+f[-0e400]=Some(-0)
+f[1,5]=None
+f[1e]=None
+f[--1]=None
+f[0x]=None
+f[0xz]=None
+f[0x1p]=None
+f[0x1p3x]=None
+f[infx]=None
+f[inf ]=None
+f[1.2345678901234567]=Some(1.23456789012346)
+i[123]=Some(123)
+i[-45]=Some(-45)
+i[+7]=Some(7)
+i[ 42]=Some(42)
+i[42 ]=None
+i[ 42 ]=None
+i[007]=Some(7)
+i[]=None
+i[ ]=None
+i[1.5]=None
+i[1x]=None
+i[x1]=None
+i[9223372036854775807]=Some(9223372036854775807)
+i[9223372036854775808]=None
+i[-9223372036854775808]=Some(-9223372036854775808)
+i[-9223372036854775809]=None
+i[1_000]=None
+i[0x10]=None
+i[-0]=Some(0)
+i[+0]=Some(0)
+i[	
+ 12]=Some(12)
+i[5]=Some(5)
+i[6]=Some(6)
+i[+]=None
+i[-]=None
+i[00]=Some(0)
+i[-000]=Some(0)
+i[  +00042]=Some(42)
+i[999999999999999999999999]=None
+i[-999999999999999999999999]=None
+conv 42 -7 12 42
+conv 2.5 100 -2.5 3
+pow10 true true true
+exc true
+digits 0123456789 10
+scan[1.5+2.5e3]=1.5 clean=1.5 Some(1.5)
+scan[3.14159]=3.14159 clean=3.14159 Some(3.14159)
+scan[1_000.25e-2]=1_000.25e-2 clean=1000.25e-2 Some(10.0025)
+scan[42]=42 clean=42 Some(42)
+scan[.5]=.5 clean=.5 Some(0.5)
+scan[5.]=5 clean=5 Some(5)
+scan[1e]=1 clean=1 Some(1)
+scan[1e+]=1 clean=1 Some(1)
+scan[2.5e-3x]=2.5e-3 clean=2.5e-3 Some(0.0025)
+scan[0.0]=0.0 clean=0.0 Some(0)
+literal 10.0025 Some(10.0025)

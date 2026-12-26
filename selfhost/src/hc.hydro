@@ -12,11 +12,13 @@
 //   hc <input.hydro> -o <output>          (also: hc build <input.hydro> -o <out>)
 //
 // Supported H subset (M2 early vertical slice + String/for/generic Array,
-// pattern matching, Option/Result, user struct/enum, const/import and builtin
-// Array/String method extensions):
-//   * top-level `fn` declarations with Int/Bool/String/Unit/Array<T>/
-//     Option<T>/Result<T, E>/declared struct/declared enum parameters and
-//     return types (results in x0; arguments in x0..x7, at most 8 params)
+// pattern matching, Option/Result, user struct/enum, const/import, raw
+// pointers/unsafe, Float and builtin Array/String/numeric method extensions):
+//   * top-level `fn` declarations with Int/Float/Bool/String/Unit/Array<T>/
+//     Option<T>/Result<T, E>/declared struct/declared enum/raw pointer
+//     parameters and return types (results in x0; arguments in x0..x7, at most
+//     8 params; Float values are passed/returned as raw 64-bit IEEE bits in the
+//     same registers/slots as other words)
 //   * top-level `const NAME = expr` and typed `const NAME: Type = expr`
 //     declarations with Int, Bool or String values (the type annotation is
 //     optional; only Int/Bool/String constants are supported). Initializers are
@@ -46,15 +48,16 @@
 //     files are rejected like same-file duplicates, and `main` may come from
 //     any loaded file (duplicate `main` is an error). The generated binary
 //     contains code/data for all reachable functions and constants.
-//   * `let` / `var` locals with inferred or annotated Int/Bool/String/Unit/
-//     Array<T>/Option<T>/Result<T, E>/struct/enum types; immutable String values are
+//   * `let` / `var` locals with inferred or annotated Int/Float/Bool/String/
+//     Unit/Array<T>/Option<T>/Result<T, E>/struct/enum/raw pointer types;
+//     immutable String values are
 //     single-word pointers to immutable bytes (length at [ptr - 8]), so
 //     copying a String shares the bytes (the observable value semantics are
 //     unchanged because strings never mutate); `+` / `+=` on Strings allocate
 //     a fresh concatenated String
 //   * heap-backed generic `Array<T>` values for every supported value type T:
-//     Int, Bool, String, declared structs/enums, Option<T>, Result<T,E> and
-//     arbitrarily nested arrays (`Array<Array<Int>>`, `Array<Array<Option<P>>>`,
+//     Int, Float, Bool, String, declared structs/enums, Option<T>, Result<T,E>,
+//     raw pointers and arbitrarily nested arrays (`Array<Array<Int>>`, `Array<Array<Option<P>>>`,
 //     ...); recursive value types through arrays are rejected like the
 //     reference. Literals `[a, b, ...]` infer their element type from the first
 //     element unless an expected Array<T> is available (annotation, assignment
@@ -64,8 +67,9 @@
 //     expected (unannotated `[[], [1]]` is rejected like the reference).
 //     Index read `a[i]` (bounds check: "panic: array index out of bounds" and
 //     exit 101), index assignment `a[i] = v` (deep-clones non-fresh aggregate
-//     RHS values), compound assignments `a[i] += v` etc. (Int and String `+=`;
-//     all other element types are rejected), field/index chains in mutable
+//     RHS values), compound assignments `a[i] += v` etc. (Int/Float arithmetic
+//     compounds and String `+=`; all other element types/operators rejected),
+//     field/index chains in mutable
 //     places (`arr[i].x =`, `m[i][j] +=`, `arr[i].push(...)`), `len(a)` /
 //     `a.len()`, `a.push(v)` on a mutable place root (growing the buffer in
 //     place), `a.pop() -> Option<T>` (empty => None; removes the last element,
@@ -80,8 +84,9 @@
 //     `a.slice(start, end)` clamps like the reference (start<0 => 0, end<0 => 0,
 //     end>len => len, start>end => empty), returns a fresh deep copy, and does
 //     not require a mutable receiver. `a.contains(v)` performs structural
-//     equality over all supported element types (Int/Bool/String, arrays,
-//     structs, enums, Option/Result recursively) without mutating the array.
+//     equality over all supported element types (Int/Float/Bool/String,
+//     arrays, structs, enums, Option/Result recursively; Float uses IEEE ==,
+//     so NaN != NaN and -0.0 == 0.0) without mutating the array.
 //     `a.join(sep)` is defined for `Array<String>` only and returns the
 //     concatenated elements with `sep` (empty array => empty String; NUL/UTF-8
 //     bytes preserved). Array equality/ordering with `==`/`<`, array patterns,
@@ -91,8 +96,9 @@
 //     temporary expression, or the root of an active for-in loop is rejected
 //     at compile time.
 //   * user-defined `struct Name { field: Type, ... }` declarations (fields:
-//     any supported value type — Int, Bool, String, Array<T>, Option/Result,
-//     declared structs/enums; forward references between declarations work,
+//     any supported value type — Int, Float, Bool, String, Array<T>,
+//     Option/Result, raw pointers, declared structs/enums; forward references
+//     between declarations work,
 //     recursive value types are rejected). Struct literals `Name { field: expr, ... }`
 //     accept fields in any order and require every field once; unknown,
 //     duplicate and missing fields are compile errors. Field reads `v.field`
@@ -120,8 +126,8 @@
 //     payloads clone aggregate fields; recursive value types are rejected.
 //   * built-in `Option<T>` (`Option::Some(x)` / `Option::None`) and
 //     `Result<T, E>` (`Result::Ok(x)` / `Result::Err(e)`) for any supported
-//     value payload type: Int, Bool, String, Array<T>, declared structs/enums
-//     and nested Option/Result (types, patterns and deep cloning recurse). Values are 16-byte
+//     value payload type: Int, Float, Bool, String, Array<T>, raw pointers,
+//     declared structs/enums and nested Option/Result (types, patterns and deep cloning recurse). Values are 16-byte
 //     heap boxes { tag, payload } with H value semantics: aggregate payloads are cloned on
 //     construction and on every copy (let/var initialization, whole-variable
 //     assignment, argument passing in the callee prologue, match/if-let
@@ -135,8 +141,8 @@
 //     unwraps panic with the reference messages "unwrap() called on None",
 //     "unwrap() called on Err" and "unwrap_err() called on Ok" (exit 101).
 //   * raw pointer types `*mut T` / `*const T` for every supported pointee type
-//     T (Int, Bool, String, arrays, structs, enums, Option/Result and other
-//     pointers). Pointers are 8-byte shallow-copied values storable in locals,
+//     T (Int, Float, Bool, String, arrays, structs, enums, Option/Result and
+//     other pointers). Pointers are 8-byte shallow-copied values storable in locals,
 //     parameters, returns, struct fields, enum payloads, arrays, Option and
 //     Result; they break value-type recursion (`struct Node { next: *const
 //     Node }` is allowed). Supported operations: safe `addr_of`/`addr_of_mut`
@@ -162,9 +168,9 @@
 //     functions require an unsafe context and are compile errors outside one.
 //     Per the reference/selfhost, address-of itself (`addr_of`/`addr_of_mut`)
 //     is safe; only using/casting/dereferencing writes need unsafe.
-//   * `match` expressions/statements over Int, Bool, String, arrays (bindings,
-//     wildcards, guards only; no array patterns), raw pointers (bindings/
-//     wildcards/guards only; no pointer literal patterns), Option<T>,
+//   * `match` expressions/statements over Int, Float, Bool, String, arrays
+//     (bindings/wildcards/guards only; no array patterns), raw pointers
+//     (bindings/wildcards/guards only; no pointer literal patterns), Option<T>,
 //     Result<T, E>, structs and enums:
 //     Int/Bool/String literals, `_`, variable bindings (immutable locals),
 //     `Option::Some(p)`/`Option::None`, `Result::Ok(p)`/`Result::Err(p)`,
@@ -189,11 +195,22 @@
 //     fresh Err box and returns); the success value is the payload, cloned if
 //     it is an aggregate. Works in nested expressions, match arms, if-let and
 //     while-let bodies; type mismatches are compile errors.
-//   * integer, boolean and string literals, local variable reads, constant reads
+//   * integer, Float, boolean and string literals, local variable reads,
+//     constant reads. Float literals (decimal/exponent with `_` separators,
+//     parsed by the reference frontend) become exact IEEE-754 binary64 bits at
+//     compile time; Float values are stored as 64-bit IEEE bits in hc's 8-byte
+//     value slots.
+//   * Float operations: `+ - * / %` (IEEE binary64; `/0.0` yields inf/NaN,
+//     `%` uses the reference fmod helper), unary `-`, comparisons
+//     `== != < <= > >=` with IEEE NaN rules (all ordered comparisons and `==`
+//     false, `!=` true; `-0.0 == 0.0`), compound `+= -= *= /= %=`, Float
+//     payloads in aggregates/arrays/Option/Result/pointers, and `==`/`!=`
+//     structural equality for arrays/structs/enums/Option/Result (ordering on
+//     those aggregates remains unsupported).
 //   * unary `-`, `!`, `~`, `*` (raw pointer dereference; unsafe); binary
-//     `+ - * / % & | ^ << >>`, comparisons `== != < <= > >=` (Int/Bool/pointer
-//     equality, Int + String ordering; String equality/ordering compares
-//     bytes), short-circuit `&&` `||`; casts `as` (Int<->raw pointer,
+//     `+ - * / % & | ^ << >>`, comparisons `== != < <= > >=` (Int/Float/Bool/
+//     pointer equality, Int/Float/String ordering; String equality/ordering
+//     compares bytes), short-circuit `&&` `||`; casts `as` (Int<->raw pointer,
 //     raw pointer<->raw pointer, Int<->Int); compound assignments
 //     `+= -= *= /= %= &= |= ^= <<= >>=`
 //   * `if` / `else if` / `else` as statement and as expression (yielding a
@@ -204,15 +221,44 @@
 //     `break`, `continue`, `return`; `for c in string` is not supported here
 //   * direct calls to named functions, including recursion and mutual
 //     recursion; `exit(n)` and `main() -> Int` / `main()` exit codes
-//   * builtins `str(Int)`, `str(Bool)`, `str(String)`, `len(String|Array<T>)`,
-//     `addr_of(place)`, `addr_of_mut(place)`, `raw_alloc(size)`,
-//     `raw_free(ptr, size)` and the methods `s.len()` / `a.len()`,
-//     `a.push(v)` / `a.pop()`,
+//   * builtins `str(Int|Float|Bool|String)`, `len(String|Array<T>)`,
+//     `int(Int|Float|Bool|String)`, `float(Int|Float|String)`,
+//     `abs(Int|Float)`, `min(Int|Float, same)`, `max(Int|Float, same)`,
+//     `sqrt(Float)`, `floor(Float)`, `ceil(Float)`, `round(Float)`,
+//     `pow(Float, Float)` (integer and 0.5 exponent algorithm, plus Float
+//     methods), `panic(String)`, `addr_of(place)`, `addr_of_mut(place)`,
+//     `raw_alloc(size)`, `raw_free(ptr, size)`, plus the methods
+//     `s.len()` / `a.len()`, `a.push(v)` / `a.pop()`,
 //     `a.slice(start, end)`, `a.contains(v)`, `a.join(sep)` (Array<String>),
 //     String `slice(start, end)`, `contains(sub)`, `starts_with(prefix)`,
 //     `ends_with(suffix)`, `split(sep)`, `replace(old, new)`, `repeat(n)`,
-//     `to_lower()`, byte indexing `s[i]` (1-byte String), plus the
-//     Option/Result methods listed above. String methods treat Strings as
+//     `to_lower()`, `parse_int() -> Option<Int>`, `parse_float() ->
+//     Option<Float>`, byte indexing `s[i]` (1-byte String), Int `abs()`,
+//     `to_float()`, `to_string()`, Float `abs()`, `sqrt()`, `floor()`,
+//     `ceil()`, `round()`, `pow(Float)`, `to_int()`, `to_string()`, Bool
+//     `to_int()`, `to_string()`, and the Option/Result methods listed above.
+//     `int(Float)`/`Float.to_int()` truncate toward zero (reference panic
+//     messages for NaN/inf and out-of-range values: "cannot convert non-finite
+//     Float to Int", "Float value is out of Int range"); `int(String)`/
+//     `int(char)` use the reference parse_int rules (leading whitespace,
+//     optional sign, full consumption, Int range; invalid strings panic with
+//     `invalid Int string: "<s>"`); `float(String)` uses parse_float and panics
+//     with `invalid Float string: "<s>"`; `String.parse_float` accepts reference
+//     syntax (leading whitespace, decimal/exponent, `.5`/`5.`, `inf`/`infinity`/
+//     `nan`/`nan(...)` case-insensitively, hex floats, full consumption) and
+//     returns None for invalid/out-of-range/underflow (subnormal) values.
+//     Decimal parse_float performs exact big-integer rounding to binary64;
+//     hex parse_float handles up to 13 significant hex digits exactly and
+//     truncates beyond that (caveat).
+//     Float `str()`/`{}` formatting matches the reference `h_rt_float_to_str`
+//     / printf `%.15g` algorithm: 15 significant digits, round-half-to-even,
+//     fixed vs scientific at decimal exponent -4/15, trailing zeros stripped,
+//     exponent sign with at least two digits, special values `inf`, `-inf`,
+//     `nan`, `-nan`, `0`, `-0`. The embedded runtime source (HC_RUNTIME_SRC,
+//     appended to every compiled program) supplies exact formatting, exact
+//     decimal parse_float, parse_int and dynamic panic messages as ordinary H
+//     functions; internal compiler builtins `__hc_f64_bits`/
+//     `__hc_f64_from_bits` bridge Float bits for the parser helper. String methods treat Strings as
 //     UTF-8 byte sequences: NUL and non-ASCII bytes are ordinary bytes, split
 //     with an empty separator yields per-byte Strings, replace with an empty
 //     pattern is a no-op, and to_lower lowercases ASCII A-Z only. Out-of-bounds
@@ -222,14 +268,17 @@
 //     (no panic), and `pop` on an empty array returns `Option::None` (no panic).
 //     Pointer methods: is_null/add/sub/offset/byte_add/byte_sub/read/write
 //     (+ read_volatile/write_volatile aliases) and Bool.to_int().
-//   * `print` / `println` / `eprint` / `eprintln` with Int, Bool or String
-//     argument values, or with a string literal format containing `{}`
-//     placeholders (`{{` / `}}` escapes) and Int/Bool/String arguments
-//     (including dynamic String values). The runtime prints through Linux
-//     write(2) syscalls.
+//   * `print` / `println` / `eprint` / `eprintln` with Int, Float, Bool or
+//     String argument values, or with a string literal format containing `{}`
+//     placeholders (`{{` / `}}` escapes) and Int/Float/Bool/String arguments
+//     (including dynamic String values). Float arguments use the same
+//     reference-exact formatter as `str(Float)`. The runtime prints through
+//     Linux write(2) syscalls.
 //   * division/modulo by zero, out-of-range shift counts, out-of-bounds array
 //     indexing, out-of-bounds String indexing, negative String.repeat counts,
-//     failed unwraps and non-exhaustive matches jump to runtime panic stubs
+//     failed unwraps, Float non-finite/out-of-range to_int conversions,
+//     invalid int()/float() strings and non-exhaustive matches jump to runtime
+//     panic stubs
 //     that print the reference runtime's message on stderr and exit 101 (the
 //     non-exhaustive match trap is this slice's fallback; the reference
 //     rejects non-exhaustive matches at compile time).
@@ -237,22 +286,30 @@
 // Deliberately unsupported (reported as errors, never silently miscompiled):
 //   traits, impl blocks/methods/`self`/associated functions, type aliases, user
 //   generics/functions, generic structs/enums, closures/lambdas, maps/sets,
-//   Float, non-pointer/Int casts (e.g. Bool/String<->Int, float casts),
-//   non-range/array `for` loops (e.g.
-//   `for c in "abc"` over String), `panic`/`assert`/`format` and other
-//   builtins, enum struct variant syntax `Rec { f: T }` (the shared parser and
-//   reference reject it), array patterns, printing whole arrays/aggregates or
-//   using `==`/ordering on arrays/structs/enums/Option/Result (structural
-//   equality is used by `Array.contains`, but the `==` operator remains
-//   scalar/String-only), recursive value types, `expect`/`map`/`and_then`/
-//   `map_err` and other Option/Result methods, Array methods other than
-//   len/push/pop/slice/contains/join (`is_empty`, `insert`, `remove`, `clear`,
-//   `reverse`, `sort`, `first`, `last`, `map`, `filter`, `reduce`, `any`, `all`,
-//   `find`), String methods other than len/slice/contains/starts_with/ends_with/
-//   split/replace/repeat/to_lower (`is_empty`, `trim`, `to_upper`,
-//   `parse_int`, `parse_float`, `chars`), compile-time exhaustiveness/
-//   unreachability diagnostics, functions with more than 8 parameters, and code
-//   that the simple type checker here rejects. For raw pointers: pointer
+//   non-pointer/Int casts (e.g. Bool/String<->Int or Float<->Int casts; use
+//   int()/to_int()/to_float()), non-range/array `for` loops (e.g.
+//   `for c in "abc"` over String), `assert`/`format` and other builtins beyond
+//   the list above, enum struct variant syntax `Rec { f: T }` (the shared
+//   parser and reference reject it), array patterns, printing whole
+//   arrays/aggregates, ordering (`<` etc.) on arrays/structs/enums/Option/
+//   Result (structural `==`/`!=` is supported), recursive value types,
+//   `expect`/`map`/`and_then`/`map_err` and other Option/Result methods, Array
+//   methods other than len/push/pop/slice/contains/join (`is_empty`, `insert`,
+//   `remove`, `clear`, `reverse`, `sort`, `first`, `last`, `map`, `filter`,
+//   `reduce`, `any`, `all`, `find`), String methods other than
+//   len/slice/contains/starts_with/ends_with/split/replace/repeat/to_lower/
+//   parse_int/parse_float (`is_empty`, `trim`, `to_upper`, `chars`),
+//   compile-time exhaustiveness/unreachability diagnostics, functions with
+//   more than 8 parameters, and code that the simple type checker here rejects.
+//   For Float: top-level `const` declarations still only support Int/Bool/
+//   String (no Float constants or builtin PI), arbitrary fractional `pow`
+//   exponents beyond the integer/0.5 algorithm are unsupported (current
+//   reference h_rt_pow supports general exponents), `sin`/`cos`/`tan`/`log`/
+//   `exp` builtins and Float methods are unsupported (reference has native math
+//   helpers), `format()`/`assert()` builtins are unsupported, Float literal
+//   match patterns are rejected by the shared parser (bindings/wildcards/guards
+//   work), and hex parse_float truncates beyond 13 significant hex digits.
+//   For raw pointers: pointer
 //   indexing/ordering (use `.add` and cast to Int for comparisons), printing or
 //   `str()` on pointers, pointers to Unit/Never, `addr_of` of temporaries or
 //   non-place expressions, `addr_of` on string elements/Bool array elements
@@ -264,7 +321,9 @@
 //   pointers in hc, so pointer `.add` uses 8-byte strides for those pointees
 //   and `addr_of` on a local struct addresses its value slot; this differs
 //   from the reference's inline layouts and field-address arithmetic across
-//   structs is a documented layout caveat.
+//   structs is a documented layout caveat. Float is an 8-byte scalar slot, so
+//   `*mut Float` reads/writes 8 bytes and pointer `.add` stride 8 matches the
+//   reference Float layout.
 //   Constant declarations are limited to Int/Bool/String scalar initializers
 //   made of literals, constant references and unary/binary operators: reference
 //   features such as struct/enum/array/Float constants, function calls in
@@ -276,9 +335,10 @@
 //   reference's relative/flat/dedup/duplicate rules but hc rejects import cycles
 //   (the reference tolerates them by deduplicating), canonicalizes paths
 //   lexically (symlinks are not resolved), and parses all flattened files as
-//   one source (subject to the parser's combined AST node limit). Semantic
-//   analysis is done by the small type checker integrated in this file
-//   (sema.hydro is not called; there are no exposed semantic tables yet).
+//   one source (subject to the parser's combined AST node limit; the embedded
+//   runtime helper source is appended after user sources). Semantic analysis is
+//   done by the small type checker integrated in this file (sema.hydro is not
+//   called; there are no exposed semantic tables yet).
 //
 // Memory model: strings, arrays (including generic/nested arrays and slices),
 // Option/Result boxes, struct blocks, enum boxes/payload blocks and String
@@ -311,7 +371,14 @@
 // whose element slots are 8-byte words; an Option/Result value is a pointer
 // to a 16-byte heap box { tag, payload } (Option: None=0/Some=1; Result:
 // Ok=0/Err=1). `.len()`/`len`, `is_some`/`is_none`/`is_ok`/`is_err` and tag
-// checks do not allocate.
+// checks do not allocate. Float values occupy ordinary 8-byte slots as raw
+// IEEE-754 binary64 bits; `str(Float)`/print formatting allocates temporary
+// strings and (in the formatter helper) integer arrays from the value heap,
+// and parse_float's exact big-integer rounding correction allocates helper
+// arrays/String slices there as well (no GC; bounded test programs only).
+// The embedded runtime helper source is compiled into every target program as
+// ordinary H functions (in addition to user functions), so helper code shares
+// the same heap and allocation behavior.
 //
 // Calling convention (private to hc-generated code):
 //   * arguments 0..7 in x0..x7, result in x0 (Bools are 0/1)
@@ -331,6 +398,7 @@
 import "parser.hydro"
 import "a64.hydro"
 import "hc_rt.hydro"
+import "hc_runtime_src.hydro"
 
 // ---------------------------------------------------------------------------
 // Type tags used by the small type checker
@@ -348,16 +416,17 @@ const HC_TY_UNIT = 0
 const HC_TY_INT = 1
 const HC_TY_BOOL = 2
 const HC_TY_STRING = 3
-const HC_TY_NEVER = 4
-const HC_TY_ERR = 5
-const HC_TY_BASE_COUNT = 6
+const HC_TY_FLOAT = 4
+const HC_TY_NEVER = 5
+const HC_TY_ERR = 6
+const HC_TY_BASE_COUNT = 7
 // Aggregate type kinds (kind values are independent of concrete type IDs).
-const HC_TY_ARRAY = 6
-const HC_TY_OPTION = 7
-const HC_TY_RESULT = 8
-const HC_TY_STRUCT = 9
-const HC_TY_ENUM = 10
-const HC_TY_POINTER = 11
+const HC_TY_ARRAY = 7
+const HC_TY_OPTION = 8
+const HC_TY_RESULT = 9
+const HC_TY_STRUCT = 10
+const HC_TY_ENUM = 11
+const HC_TY_POINTER = 12
 
 const HC_MAX_PARAMS = 8
 // Size of the anonymous mmap'd String heap created by _start (64 MiB of
@@ -421,6 +490,9 @@ struct Compiler {
     arena: *mut Int,
     root: Int,
     strings: Array<String>,
+    // Float literal values from the parser side table; EK_FLOAT_LIT carries an
+    // index into this array, which hc_float_bits turns into target bits.
+    floats: Array<Float>,
     // Concrete type table: IDs 0..5 are fixed scalar types; IDs >= 6 hold
     // registered struct/enum types and interned Array<T> (ty_a = element),
     // Option<T> (ty_a = payload) and Result<T,E> (ty_a = Ok, ty_b = Err).
@@ -497,6 +569,7 @@ struct Compiler {
     rt_alloc: Int,
     rt_raw_alloc: Int,
     rt_raw_free: Int,
+    rt_fmod: Int,
     rt_arr_new: Int,
     rt_arr_clone: Int,
     rt_arr_get: Int,
@@ -517,6 +590,7 @@ struct Compiler {
     rt_str_repeat: Int,
     rt_i64_to_str: Int,
     rt_bool_to_str: Int,
+    rt_panic_dyn: Int,
     rt_nl_off: Int,
     panic_div: Int,
     panic_mod: Int,
@@ -529,6 +603,9 @@ struct Compiler {
     panic_unwrap_err_on_ok: Int,
     panic_str_oob: Int,
     panic_repeat_neg: Int,
+    panic_float_nonfinite: Int,
+    panic_float_range: Int,
+    panic_pow_invalid: Int,
     failed: Bool,
     err_line: Int,
     err_col: Int,
@@ -573,6 +650,9 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
     }
     if k == HC_TY_STRING {
         return "String"
+    }
+    if k == HC_TY_FLOAT {
+        return "Float"
     }
     if k == HC_TY_ARRAY {
         return "Array<" + hc_ty_name(c, (*c).ty_a[t]) + ">"
@@ -623,6 +703,10 @@ unsafe fn hc_ty_is_enum(c: *mut Compiler, t: Int) -> Bool {
 
 unsafe fn hc_ty_is_pointer(c: *mut Compiler, t: Int) -> Bool {
     return hc_ty_kind(c, t) == HC_TY_POINTER
+}
+
+unsafe fn hc_ty_is_float(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_FLOAT
 }
 
 // Implicit conversions allowed at typed sink boundaries. Pointers may coerce
@@ -818,7 +902,7 @@ unsafe fn hc_ty_result_err(c: *mut Compiler, t: Int) -> Int {
 // 8-byte shallow values and do not create recursive value-type cycles.
 unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     let k = hc_ty_kind(c, t)
-    if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING {
+    if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT {
         return true
     }
     if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER {
@@ -1058,6 +1142,9 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     if name == "Int" {
         return HC_TY_INT
     }
+    if name == "Float" {
+        return HC_TY_FLOAT
+    }
     if name == "Bool" {
         return HC_TY_BOOL
     }
@@ -1132,6 +1219,58 @@ fn hc_reserved_type_name(name: String) -> Bool {
         return true
     }
     return false
+}
+
+// Convert a compile-time Float (one entry of the parser's float side table)
+// into its raw IEEE-754 binary64 bit pattern, viewed as a signed 64-bit Int.
+// hc.hydro itself is compiled by the reference compiler for hc_h (and later by
+// hc); both provide Float arithmetic, comparisons and int(Float) truncation.
+fn hc_float_bits(f: Float) -> Int {
+    if f == 0.0 {
+        return 0
+    }
+    var neg = false
+    var v = f
+    if v < 0.0 {
+        neg = true
+        v = -v
+    }
+    var e = 0
+    var scaled = v
+    while scaled >= 2.0 {
+        scaled = scaled / 2.0
+        e += 1
+    }
+    while scaled < 1.0 {
+        scaled = scaled * 2.0
+        e -= 1
+    }
+    var bits = 0
+    if e < -1022 {
+        // Subnormal: value = scaled * 2^e == M * 2^-1074.
+        var s = scaled
+        var k = e + 1074
+        var i = 0
+        while i < k {
+            s = s * 2.0
+            i += 1
+        }
+        bits = int(s)
+    } else {
+        // Normal: value = (1 + frac) * 2^e, e in [-1022, 1023].
+        var fr = scaled - 1.0
+        var i = 0
+        while i < 52 {
+            fr = fr * 2.0
+            i += 1
+        }
+        let mant = int(fr)
+        bits = ( (e + 1023) << 52) | mant
+    }
+    if neg {
+        return bits - 9223372036854775807 - 1
+    }
+    return bits
 }
 
 // Depth-first traversal of the user value-type graph used to reject recursive
@@ -2001,6 +2140,9 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
     if k == EK_STRING_LIT {
         return HC_TY_STRING
     }
+    if k == EK_FLOAT_LIT {
+        return HC_TY_FLOAT
+    }
     if k == EK_IDENT {
         let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
         let li = hc_find_local(c, name)
@@ -2027,9 +2169,16 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
             }
             return hc_ty_pointee(c, ot)
         }
-        if op == "-" || op == "~" {
+        if op == "-" {
+            if ot != HC_TY_INT && ot != HC_TY_FLOAT && ot != HC_TY_NEVER {
+                hc_fail_node(c, node, "unary '-' requires an Int or Float operand, found " + hc_ty_name(c, ot))
+                return HC_TY_ERR
+            }
+            return ot
+        }
+        if op == "~" {
             if ot != HC_TY_INT && ot != HC_TY_NEVER {
-                hc_fail_node(c, node, "unary '" + op + "' requires an Int operand, found " + hc_ty_name(c, ot))
+                hc_fail_node(c, node, "unary '~' requires an Int operand, found " + hc_ty_name(c, ot))
                 return HC_TY_ERR
             }
             return HC_TY_INT
@@ -2663,8 +2812,18 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
     }
     if kind == EK_BOOL_LIT {
         let v = ast_get(arena, node, EX_BOOL_VALUE)
-        a64_mov_imm(addr_of_mut( (*c).asm), 0, v)
+        let a = addr_of_mut( (*c).asm)
+        a64_mov_imm(a, 0, v)
         return HC_TY_BOOL
+    }
+    if kind == EK_FLOAT_LIT {
+        // The parser side table holds the exact reference-parsed Float; convert
+        // it to binary64 bits once at compile time and materialize the bits.
+        let fi = ast_get(arena, node, EX_FLOAT_INDEX)
+        let bits = hc_float_bits( (*c).floats[fi])
+        let a = addr_of_mut( (*c).asm)
+        a64_mov_imm(a, 0, bits)
+        return HC_TY_FLOAT
     }
     if kind == EK_IDENT {
         let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
@@ -2706,8 +2865,14 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             if (*c).failed {
                 return HC_TY_ERR
             }
+            if t == HC_TY_FLOAT {
+                a64_fmov_dx(a, 0, 0)
+                a64_fneg(a, 0, 0)
+                a64_fmov_xd(a, 0, 0)
+                return HC_TY_FLOAT
+            }
             if t != HC_TY_INT {
-                hc_fail_node(c, node, "unary '-' requires an Int operand, found " + hc_ty_name(c, t))
+                hc_fail_node(c, node, "unary '-' requires an Int or Float operand, found " + hc_ty_name(c, t))
                 return HC_TY_ERR
             }
             a64_neg(a, 0, 0)
@@ -2914,8 +3079,15 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
             a64_bl(a, (*c).rt_str_concat)
             return HC_TY_STRING
         }
+        if lt == HC_TY_FLOAT && rt == HC_TY_FLOAT {
+            a64_fmov_dx(a, 0, 0)
+            a64_fmov_dx(a, 1, 1)
+            a64_fadd(a, 2, 1, 0)
+            a64_fmov_xd(a, 0, 2)
+            return HC_TY_FLOAT
+        }
         if lt != HC_TY_INT || rt != HC_TY_INT {
-            hc_fail_node(c, node, "operator '+' requires two Int or two String operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
+            hc_fail_node(c, node, "operator '+' requires two Int, two Float or two String operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
             return HC_TY_ERR
         }
         a64_add_reg(a, 0, 1, 0)
@@ -2923,6 +3095,35 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
     }
     if op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
         a64_ldr_post_sp(a, 1)
+        if lt == HC_TY_FLOAT || rt == HC_TY_FLOAT {
+            if lt != HC_TY_FLOAT || rt != HC_TY_FLOAT {
+                hc_fail_node(c, node, "operator '" + op + "' requires matching Int, Float or String operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
+                return HC_TY_ERR
+            }
+            if op == "%" {
+                // fmod(left = x1, right = x0) -> x0 bits.
+                a64_mov_reg(a, 2, 0)
+                a64_mov_reg(a, 0, 1)
+                a64_mov_reg(a, 1, 2)
+                a64_bl(a, (*c).rt_fmod)
+                return HC_TY_FLOAT
+            }
+            if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
+                hc_fail_node(c, node, "operator '" + op + "' is not supported on Float")
+                return HC_TY_ERR
+            }
+            a64_fmov_dx(a, 0, 0)
+            a64_fmov_dx(a, 1, 1)
+            if op == "-" {
+                a64_fsub(a, 2, 1, 0)
+            } else if op == "*" {
+                a64_fmul(a, 2, 1, 0)
+            } else {
+                a64_fdiv(a, 2, 1, 0)
+            }
+            a64_fmov_xd(a, 0, 2)
+            return HC_TY_FLOAT
+        }
         if lt != HC_TY_INT || rt != HC_TY_INT {
             hc_fail_node(c, node, "operator '" + op + "' requires Int operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
             return HC_TY_ERR
@@ -2986,6 +3187,30 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
             }
             return HC_TY_BOOL
         }
+        if lt == HC_TY_FLOAT || rt == HC_TY_FLOAT {
+            if lt != HC_TY_FLOAT || rt != HC_TY_FLOAT {
+                hc_fail_node(c, node, "operator '" + op + "' requires matching Int, Float, String or raw pointer operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
+                return HC_TY_ERR
+            }
+            // Reference flags: == EQ, != NE, < MI, <= LS, > GT, >= GE.
+            a64_fmov_dx(a, 1, 1) // left
+            a64_fmov_dx(a, 0, 0) // right
+            a64_fcmp(a, 1, 0)
+            if op == "==" {
+                a64_cset(a, 0, 0)
+            } else if op == "!=" {
+                a64_cset(a, 0, 1)
+            } else if op == "<" {
+                a64_cset(a, 0, 4)
+            } else if op == "<=" {
+                a64_cset(a, 0, 9)
+            } else if op == ">" {
+                a64_cset(a, 0, 12)
+            } else {
+                a64_cset(a, 0, 10)
+            }
+            return HC_TY_BOOL
+        }
         if op == "==" || op == "!=" {
             if hc_ty_is_pointer(c, lt) && hc_ty_is_pointer(c, rt) {
                 if !hc_ty_can_assign(c, rt, lt) {
@@ -2997,6 +3222,22 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
                     a64_cset(a, 0, 0)
                 } else {
                     a64_cset(a, 0, 1)
+                }
+                return HC_TY_BOOL
+            }
+            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt)) {
+                let las = (*c).nslots
+                (*c).nslots = las + 1
+                let lbs = (*c).nslots
+                (*c).nslots = lbs + 1
+                a64_mov_reg(a, 2, 1) // left operand
+                a64_mov_reg(a, 0, 0) // right operand
+                hc_store_slot(c, las, 2)
+                hc_store_slot(c, lbs, 0)
+                hc_emit_eq_slots(c, lt, las, lbs)
+                if op == "!=" {
+                    a64_cmp_imm(a, 0, 0)
+                    a64_cset(a, 0, 0)
                 }
                 return HC_TY_BOOL
             }
@@ -4150,8 +4391,8 @@ unsafe fn hc_emit_match_expected(c: *mut Compiler, node: Int, expected_ty: Int) 
         return HC_TY_ERR
     }
     let sk = hc_ty_kind(c, sty)
-    if sk != HC_TY_INT && sk != HC_TY_BOOL && sk != HC_TY_STRING && !hc_ty_is_array(c, sty) && !hc_ty_is_option(c, sty) && !hc_ty_is_result(c, sty) && !hc_ty_is_struct(c, sty) && !hc_ty_is_enum(c, sty) && !hc_ty_is_pointer(c, sty) {
-        hc_fail_node(c, scrut, "match is only supported on Int, Bool, String, Array<T>, Option<T>, Result<T, E>, struct, enum and raw pointer values in this slice, found " + hc_ty_name(c, sty))
+    if sk != HC_TY_INT && sk != HC_TY_BOOL && sk != HC_TY_STRING && sk != HC_TY_FLOAT && !hc_ty_is_array(c, sty) && !hc_ty_is_option(c, sty) && !hc_ty_is_result(c, sty) && !hc_ty_is_struct(c, sty) && !hc_ty_is_enum(c, sty) && !hc_ty_is_pointer(c, sty) {
+        hc_fail_node(c, scrut, "match is only supported on Int, Float, Bool, String, Array<T>, Option<T>, Result<T, E>, struct, enum and raw pointer values in this slice, found " + hc_ty_name(c, sty))
         return HC_TY_ERR
     }
     let scrut_slot = (*c).nslots
@@ -4456,8 +4697,8 @@ unsafe fn hc_emit_deref_assign(c: *mut Compiler, node: Int, op: String) -> Int {
             hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for String pointer targets in this slice (only '+=')")
             return HC_TY_ERR
         }
-    } else if pointee != HC_TY_INT {
-        hc_fail_node(c, node, "compound assignment '" + op + "' through a raw pointer requires an Int or String pointee; found " + hc_ty_name(c, pointee))
+    } else if pointee != HC_TY_INT && pointee != HC_TY_FLOAT {
+        hc_fail_node(c, node, "compound assignment '" + op + "' through a raw pointer requires an Int, Float or String pointee; found " + hc_ty_name(c, pointee))
         return HC_TY_ERR
     }
     hc_load_slot(c, ps, 0)
@@ -4584,8 +4825,26 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
         hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for arrays in this slice")
         return HC_TY_ERR
     }
+    if lv.ty == HC_TY_FLOAT {
+        if op != "+=" && op != "-=" && op != "*=" && op != "/=" && op != "%=" {
+            hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for Float in this slice (only +=, -=, *=, /=, %=)")
+            return HC_TY_ERR
+        }
+        hc_load_slot(c, lv.slot, 0)
+        a64_str_pre_sp(a, 0)
+        let rty_f = hc_emit_expr(c, rhs)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let _res_f = hc_emit_binop(c, base, HC_TY_FLOAT, rty_f, node)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, lv.slot, 0)
+        return HC_TY_UNIT
+    }
     if lv.ty != HC_TY_INT {
-        hc_fail_node(c, node, "compound assignment '" + op + "' requires an Int variable; '" + name + "' has type " + hc_ty_name(c, lv.ty))
+        hc_fail_node(c, node, "compound assignment '" + op + "' requires an Int or Float variable; '" + name + "' has type " + hc_ty_name(c, lv.ty))
         return HC_TY_ERR
     }
     hc_load_slot(c, lv.slot, 0)
@@ -4669,8 +4928,13 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
             hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for String fields in this slice (only '+=')")
             return HC_TY_ERR
         }
+    } else if fty == HC_TY_FLOAT {
+        if op != "+=" && op != "-=" && op != "*=" && op != "/=" && op != "%=" {
+            hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for Float fields in this slice (only +=, -=, *=, /=, %=)")
+            return HC_TY_ERR
+        }
     } else if fty != HC_TY_INT {
-        hc_fail_node(c, node, "compound assignment '" + op + "' requires an Int or String field; '" + fname + "' has type " + hc_ty_name(c, fty))
+        hc_fail_node(c, node, "compound assignment '" + op + "' requires an Int, Float or String field; '" + fname + "' has type " + hc_ty_name(c, fty))
         return HC_TY_ERR
     }
     hc_load_slot(c, bs, 1)
@@ -4763,8 +5027,13 @@ unsafe fn hc_emit_index_assign(c: *mut Compiler, node: Int, op: String) -> Int {
             hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for String elements in this slice (only '+=')")
             return HC_TY_ERR
         }
+    } else if elem_ty == HC_TY_FLOAT {
+        if op != "+=" && op != "-=" && op != "*=" && op != "/=" && op != "%=" {
+            hc_fail_node(c, node, "compound assignment '" + op + "' is not supported for Float elements in this slice (only +=, -=, *=, /=, %=)")
+            return HC_TY_ERR
+        }
     } else if elem_ty != HC_TY_INT {
-        hc_fail_node(c, node, "compound assignment '" + op + "' requires Int or String elements; element type is " + hc_ty_name(c, elem_ty))
+        hc_fail_node(c, node, "compound assignment '" + op + "' requires Int, Float or String elements; element type is " + hc_ty_name(c, elem_ty))
         return HC_TY_ERR
     }
     hc_load_slot(c, sa, 0)
@@ -4979,11 +5248,55 @@ unsafe fn hc_emit_addr_of(c: *mut Compiler, node: Int, place: Int, want_mut: Boo
     return hc_ty_pointer(c, pty, want_mut)
 }
 
-// Emit print/println/eprint/eprintln. Int, Bool and String values are formatted
-// by runtime helpers; a string literal as the first argument is a format string
-// whose `{}` placeholders consume the remaining arguments (any expression of
-// type Int, Bool or String, including dynamic String values). All format
-// arguments are evaluated before any output, left to right.
+// Emit a direct call to a compiler-internal runtime helper function (appended
+// from HC_RUNTIME_SRC). Arguments are already in x0..; the result is in x0.
+// The helper's function offset is resolved with all other user calls after
+// every function has been compiled.
+unsafe fn hc_emit_helper_call(c: *mut Compiler, name: String) -> Bool {
+    let fidx = hc_find_func(c, name)
+    if fidx < 0 {
+        hc_fail(c, 1, 1, "internal error: missing runtime helper '" + name + "'")
+        return false
+    }
+    let a = addr_of_mut( (*c).asm)
+    let pos = a64_bl_ph(a)
+    (*c).call_pos.push(pos)
+    (*c).call_fn.push(fidx)
+    return true
+}
+
+// Checked Float -> Int conversion, matching the reference: NaN/inf panic with
+// "cannot convert non-finite Float to Int"; values outside [-2^63, 2^63) panic
+// with "Float value is out of Int range"; finite values truncate toward zero.
+// Input Float bits are in x0; result Int is left in x0.
+unsafe fn hc_emit_float_to_int_checked(c: *mut Compiler) {
+    let a = addr_of_mut( (*c).asm)
+    a64_fmov_dx(a, 0, 0)
+    a64_fcmp(a, 0, 0)
+    a64_bcond(a, 1, (*c).panic_float_nonfinite)
+    a64_mov_imm(a, 16, 0x7FF0000000000000)
+    a64_fmov_dx(a, 1, 16)
+    a64_fabs(a, 2, 0)
+    a64_fcmp(a, 2, 1)
+    a64_bcond(a, 10, (*c).panic_float_nonfinite)
+    a64_mov_imm(a, 16, 0x43E0000000000000)
+    a64_fmov_dx(a, 1, 16)
+    a64_fcmp(a, 0, 1)
+    a64_bcond(a, 10, (*c).panic_float_range)
+    a64_mov_imm(a, 16,-0x3C20000000000000)
+    a64_fmov_dx(a, 1, 16)
+    a64_fcmp(a, 0, 1)
+    a64_bcond(a, 11, (*c).panic_float_range)
+    a64_fcvtzs(a, 0, 0)
+}
+
+// Emit print/println/eprint/eprintln. Int, Float, Bool and String values are
+// formatted by runtime helpers (Float via the appended __hc_rt_float_to_str
+// helper, which matches the reference %.15g formatting); a string literal as
+// the first argument is a format string whose `{}` placeholders consume the
+// remaining arguments (any expression of type Int, Float, Bool or String,
+// including dynamic String values). All format arguments are evaluated before
+// any output, left to right.
 unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -5058,8 +5371,8 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
             if (*c).failed {
                 return HC_TY_ERR
             }
-            if ty != HC_TY_INT && ty != HC_TY_BOOL && ty != HC_TY_STRING {
-                hc_fail_node(c, anode, "format argument " + str(ai + 1) + " has unsupported type " + hc_ty_name(c, ty) + " (expected Int, Bool or String)")
+            if ty != HC_TY_INT && ty != HC_TY_FLOAT && ty != HC_TY_BOOL && ty != HC_TY_STRING {
+                hc_fail_node(c, anode, "format argument " + str(ai + 1) + " has unsupported type " + hc_ty_name(c, ty) + " (expected Int, Float, Bool or String)")
                 return HC_TY_ERR
             }
             hc_store_slot(c, temp_base + ai, 0)
@@ -5080,13 +5393,19 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
             }
             if ci < placeholders {
                 hc_load_slot(c, temp_base + ci, 0)
-                a64_mov_imm(a, 1, fd)
-                if arg_types[ci] == HC_TY_INT {
-                    a64_bl(a, (*c).rt_print_int)
-                } else if arg_types[ci] == HC_TY_BOOL {
-                    a64_bl(a, (*c).rt_print_bool)
-                } else {
+                if arg_types[ci] == HC_TY_FLOAT {
+                    hc_emit_helper_call(c, "__hc_rt_float_to_str")
+                    a64_mov_imm(a, 1, fd)
                     a64_bl(a, (*c).rt_print_str)
+                } else {
+                    a64_mov_imm(a, 1, fd)
+                    if arg_types[ci] == HC_TY_INT {
+                        a64_bl(a, (*c).rt_print_int)
+                    } else if arg_types[ci] == HC_TY_BOOL {
+                        a64_bl(a, (*c).rt_print_bool)
+                    } else {
+                        a64_bl(a, (*c).rt_print_str)
+                    }
                 }
             }
             ci += 1
@@ -5114,8 +5433,12 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
     } else if ty == HC_TY_STRING {
         a64_mov_imm(a, 1, fd)
         a64_bl(a, (*c).rt_print_str)
+    } else if ty == HC_TY_FLOAT {
+        hc_emit_helper_call(c, "__hc_rt_float_to_str")
+        a64_mov_imm(a, 1, fd)
+        a64_bl(a, (*c).rt_print_str)
     } else {
-        hc_fail_node(c, first, name + "() supports an Int, Bool or String value, or a string literal format (found " + hc_ty_name(c, ty) + ")")
+        hc_fail_node(c, first, name + "() supports an Int, Float, Bool or String value, or a string literal format (found " + hc_ty_name(c, ty) + ")")
         return HC_TY_ERR
     }
     if newline {
@@ -5189,10 +5512,14 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
             a64_bl(a, (*c).rt_bool_to_str)
             return HC_TY_STRING
         }
+        if ty == HC_TY_FLOAT {
+            hc_emit_helper_call(c, "__hc_rt_float_to_str")
+            return HC_TY_STRING
+        }
         if ty == HC_TY_STRING {
             return HC_TY_STRING
         }
-        hc_fail_node(c, anode, "str() supports Int, Bool or String in this slice, found " + hc_ty_name(c, ty))
+        hc_fail_node(c, anode, "str() supports Int, Float, Bool or String in this slice, found " + hc_ty_name(c, ty))
         return HC_TY_ERR
     }
     if name == "len" {
@@ -5290,6 +5617,261 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         a64_bl(a, (*c).rt_raw_free)
         a64_mov_imm(a, 0, 0)
         return HC_TY_UNIT
+    }
+    if name == "__hc_panic_str" || name == "panic" {
+        let argc = ast_list_len(arena, args)
+        if argc != 1 {
+            hc_fail_node(c, node, name + "() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr_expected(c, anode, HC_TY_STRING)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty != HC_TY_STRING {
+            hc_fail_node(c, anode, name + "() expects a String argument, found " + hc_ty_name(c, ty))
+            return HC_TY_ERR
+        }
+        a64_bl(a, (*c).rt_panic_dyn)
+        return HC_TY_NEVER
+    }
+    if name == "__hc_f64_bits" || name == "__hc_f64_from_bits" {
+        let argc = ast_list_len(arena, args)
+        if argc != 1 {
+            hc_fail_node(c, node, name + "() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        if name == "__hc_f64_bits" {
+            let ty = hc_emit_expr_expected(c, anode, HC_TY_FLOAT)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if ty == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
+            if ty != HC_TY_FLOAT {
+                hc_fail_node(c, anode, "__hc_f64_bits() expects a Float argument, found " + hc_ty_name(c, ty))
+                return HC_TY_ERR
+            }
+            return HC_TY_INT
+        }
+        let ty2 = hc_emit_expr_expected(c, anode, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty2 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty2 != HC_TY_INT {
+            hc_fail_node(c, anode, "__hc_f64_from_bits() expects an Int argument, found " + hc_ty_name(c, ty2))
+            return HC_TY_ERR
+        }
+        return HC_TY_FLOAT
+    }
+    if name == "int" {
+        let argc = ast_list_len(arena, args)
+        if argc != 1 {
+            hc_fail_node(c, node, "int() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr(c, anode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty == HC_TY_INT || ty == HC_TY_BOOL {
+            return HC_TY_INT
+        }
+        if ty == HC_TY_FLOAT {
+            hc_emit_float_to_int_checked(c)
+            return HC_TY_INT
+        }
+        if ty == HC_TY_STRING {
+            if !hc_emit_helper_call(c, "__hc_rt_int_from_str") {
+                return HC_TY_ERR
+            }
+            return HC_TY_INT
+        }
+        hc_fail_node(c, anode, "int() expects Int, Float, Bool, or String, found " + hc_ty_name(c, ty))
+        return HC_TY_ERR
+    }
+    if name == "float" {
+        let argc = ast_list_len(arena, args)
+        if argc != 1 {
+            hc_fail_node(c, node, "float() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr(c, anode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty == HC_TY_FLOAT {
+            return HC_TY_FLOAT
+        }
+        if ty == HC_TY_INT {
+            a64_scvtf(a, 0, 0)
+            a64_fmov_xd(a, 0, 0)
+            return HC_TY_FLOAT
+        }
+        if ty == HC_TY_STRING {
+            if !hc_emit_helper_call(c, "__hc_rt_float_from_str") {
+                return HC_TY_ERR
+            }
+            return HC_TY_FLOAT
+        }
+        hc_fail_node(c, anode, "float() expects Int, Float, or String, found " + hc_ty_name(c, ty))
+        return HC_TY_ERR
+    }
+    if name == "abs" {
+        let argc = ast_list_len(arena, args)
+        if argc != 1 {
+            hc_fail_node(c, node, "abs() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr(c, anode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty == HC_TY_INT {
+            a64_cmp_imm(a, 0, 0)
+            let nonneg = a64_bcond_ph(a, 10) // b.ge
+            a64_neg(a, 0, 0)
+            let done = a64_here(a)
+            a64_patch_bcond(a, nonneg, done, 10)
+            return HC_TY_INT
+        }
+        if ty == HC_TY_FLOAT {
+            a64_fmov_dx(a, 0, 0)
+            a64_fabs(a, 0, 0)
+            a64_fmov_xd(a, 0, 0)
+            return HC_TY_FLOAT
+        }
+        hc_fail_node(c, anode, "abs() expects Int or Float, found " + hc_ty_name(c, ty))
+        return HC_TY_ERR
+    }
+    if name == "min" || name == "max" {
+        let argc = ast_list_len(arena, args)
+        if argc != 2 {
+            hc_fail_node(c, node, name + "() expects exactly 2 arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let a0 = ast_get(arena, args, L_VALUE)
+        let a1 = ast_get(arena, ast_get(arena, args, L_NEXT), L_VALUE)
+        let t0 = hc_emit_expr(c, a0)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let ls = (*c).nslots
+        (*c).nslots = ls + 1
+        hc_store_slot(c, ls, 0)
+        let t1 = hc_emit_expr(c, a1)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 == HC_TY_NEVER || t1 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t0 == HC_TY_INT && t1 == HC_TY_INT {
+            hc_load_slot(c, ls, 1)
+            a64_cmp(a, 1, 0)
+            var cond = 12 // GT (max)
+            if name == "min" {
+                cond = 11 // LT
+            }
+            a64_csel(a, 0, 1, 0, cond)
+            return HC_TY_INT
+        }
+        if t0 == HC_TY_FLOAT && t1 == HC_TY_FLOAT {
+            hc_load_slot(c, ls, 1)
+            a64_fmov_dx(a, 1, 1)
+            a64_fmov_dx(a, 0, 0)
+            a64_fcmp(a, 1, 0)
+            var fcond = 12 // GT (max)
+            if name == "min" {
+                fcond = 4 // MI: ordered less (unordered/NaN picks second)
+            }
+            a64_csel(a, 2, 1, 0, fcond)
+            a64_mov_reg(a, 0, 2)
+            return HC_TY_FLOAT
+        }
+        hc_fail_node(c, node, name + "() expects two Int or two Float arguments, found " + hc_ty_name(c, t0) + " and " + hc_ty_name(c, t1))
+        return HC_TY_ERR
+    }
+    if name == "sqrt" || name == "floor" || name == "ceil" || name == "round" {
+        let argc = ast_list_len(arena, args)
+        if argc != 1 {
+            hc_fail_node(c, node, name + "() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr_expected(c, anode, HC_TY_FLOAT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty != HC_TY_FLOAT {
+            hc_fail_node(c, anode, name + "() expects a Float argument, found " + hc_ty_name(c, ty))
+            return HC_TY_ERR
+        }
+        a64_fmov_dx(a, 0, 0)
+        if name == "sqrt" {
+            a64_fsqrt(a, 0, 0)
+        } else if name == "floor" {
+            a64_frintm(a, 0, 0)
+        } else if name == "ceil" {
+            a64_frintp(a, 0, 0)
+        } else {
+            a64_frinta(a, 0, 0)
+        }
+        a64_fmov_xd(a, 0, 0)
+        return HC_TY_FLOAT
+    }
+    if name == "pow" {
+        let argc = ast_list_len(arena, args)
+        if argc != 2 {
+            hc_fail_node(c, node, "pow() expects exactly 2 arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let a0 = ast_get(arena, args, L_VALUE)
+        let a1 = ast_get(arena, ast_get(arena, args, L_NEXT), L_VALUE)
+        let t0 = hc_emit_expr_expected(c, a0, HC_TY_FLOAT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let bs = (*c).nslots
+        (*c).nslots = bs + 1
+        hc_store_slot(c, bs, 0)
+        let t1 = hc_emit_expr_expected(c, a1, HC_TY_FLOAT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 == HC_TY_NEVER || t1 == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if t0 != HC_TY_FLOAT || t1 != HC_TY_FLOAT {
+            hc_fail_node(c, node, "pow() expects two Float arguments, found " + hc_ty_name(c, t0) + " and " + hc_ty_name(c, t1))
+            return HC_TY_ERR
+        }
+        hc_emit_float_pow(c, bs)
+        return HC_TY_FLOAT
     }
     let fidx = hc_find_func(c, name)
     if fidx < 0 {
@@ -5633,6 +6215,16 @@ unsafe fn hc_emit_eq_slots(c: *mut Compiler, ty: Int, aslot: Int, bslot: Int) {
         a64_bl(a, (*c).rt_str_eq)
         return
     }
+    if ty == HC_TY_FLOAT {
+        // IEEE equality: NaN != NaN, -0.0 == 0.0 (used by ==/!= and contains).
+        hc_load_slot(c, aslot, 0)
+        hc_load_slot(c, bslot, 1)
+        a64_fmov_dx(a, 0, 0)
+        a64_fmov_dx(a, 1, 1)
+        a64_fcmp(a, 0, 1)
+        a64_cset(a, 0, 0) // EQ: ordered equal
+        return
+    }
     if hc_ty_is_array(c, ty) {
         let elem = hc_ty_elem(c, ty)
         let ia = (*c).nslots
@@ -5960,6 +6552,248 @@ unsafe fn hc_emit_eq_slots(c: *mut Compiler, ty: Int, aslot: Int, bslot: Int) {
 //     `a.join(sep)` for Array<String>.
 //   * String `contains`, `starts_with`, `ends_with`, `split`, `replace`,
 //     `repeat`, `to_lower` (byte-oriented; NUL/UTF-8 preserved).
+// Emit the already-evaluated float `pow(base_slot, x0)` reference algorithm:
+// x0 holds exponent bits, base bits are in frame slot `base_slot`. Integral
+// exponents use binary exponentiation (negative => reciprocal); exponent 0.5
+// uses sqrt; anything else calls the panic stub. Result Float bits in x0.
+unsafe fn hc_emit_float_pow(c: *mut Compiler, base_slot: Int) {
+    let a = addr_of_mut( (*c).asm)
+    a64_fmov_dx(a, 0, 0) // d0 = exponent
+    hc_load_slot(c, base_slot, 1)
+    a64_fmov_dx(a, 1, 1) // d1 = base
+    a64_fcvtzs(a, 2, 0)
+    a64_scvtf(a, 2, 2)
+    a64_fcmp(a, 0, 2)
+    let br_int = a64_bcond_ph(a, 0) // EQ -> integral
+    a64_fmov_xd(a, 3, 0)
+    a64_mov_imm(a, 4, 0x3FE0000000000000) // 0.5
+    a64_cmp(a, 3, 4)
+    let br_sqrt = a64_bcond_ph(a, 0) // EQ -> sqrt path
+    a64_b(a, (*c).panic_pow_invalid)
+    let sqrt_pos = a64_here(a)
+    a64_patch_bcond(a, br_sqrt, sqrt_pos, 0)
+    a64_fsqrt(a, 0, 1)
+    let br_sqrt_end = a64_b_ph(a)
+    let int_pos = a64_here(a)
+    a64_patch_bcond(a, br_int, int_pos, 0)
+    a64_mov_imm(a, 4, 0x3FF0000000000000) // 1.0
+    a64_fmov_dx(a, 3, 4) // d3 = result accumulator 1.0
+    a64_mov_imm(a, 3, 0) // x3 = negative exponent flag
+    a64_cmp_imm(a, 2, 0)
+    let pos_exp = a64_bcond_ph(a, 10) // b.ge
+    a64_neg(a, 2, 2)
+    a64_mov_imm(a, 3, 1)
+    let pos_exp_done = a64_here(a)
+    a64_patch_bcond(a, pos_exp, pos_exp_done, 10)
+    a64_mov_imm(a, 6, 1)
+    let loop_top = a64_here(a)
+    let br_done = a64_cbz_ph(a, 2)
+    a64_and(a, 5, 2, 6)
+    let br_nomul = a64_cbz_ph(a, 5)
+    a64_fmul(a, 3, 3, 1)
+    let nomul_pos = a64_here(a)
+    a64_patch_cbz(a, br_nomul, nomul_pos, 5)
+    a64_fmul(a, 1, 1, 1)
+    a64_lsrv(a, 2, 2, 6)
+    a64_b(a, loop_top)
+    let loop_done = a64_here(a)
+    a64_patch_cbz(a, br_done, loop_done, 2)
+    let br_positive = a64_cbz_ph(a, 3)
+    a64_mov_imm(a, 4, 0x3FF0000000000000)
+    a64_fmov_dx(a, 4, 4)
+    a64_fdiv(a, 0, 4, 3)
+    let br_int_end = a64_b_ph(a)
+    let positive_pos = a64_here(a)
+    a64_patch_cbz(a, br_positive, positive_pos, 3)
+    a64_fmov_xd(a, 4, 3)
+    a64_fmov_dx(a, 0, 4)
+    let int_end = a64_here(a)
+    a64_patch_b(a, br_int_end, int_end)
+    let end_pos = a64_here(a)
+    a64_patch_b(a, br_sqrt_end, end_pos)
+    a64_fmov_xd(a, 0, 0)
+}
+
+// Scalar methods on Int/Float/Bool: conversions, output and the basic math
+// surface (to_float, to_string, abs, sqrt, floor, ceil, round, pow, to_int).
+// Split out of hc_emit_method_call to keep that function's reference-backend
+// frame under the 4080-byte native limit.
+unsafe fn hc_emit_scalar_method_call(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let recv = ast_get(arena, node, EX_A)
+    let mname = (*c).strings[ast_get(arena, node, EX_OP)]
+    let margs = ast_get(arena, node, EX_ARGS)
+    let argc = ast_list_len(arena, margs)
+    if mname == "to_float" {
+        if argc != 0 {
+            hc_fail_node(c, node, "to_float() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if rty != HC_TY_INT {
+            hc_fail_node(c, node, "method 'to_float' is only supported on Int in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        a64_scvtf(a, 0, 0)
+        a64_fmov_xd(a, 0, 0)
+        return HC_TY_FLOAT
+    }
+    if mname == "to_string" {
+        if argc != 0 {
+            hc_fail_node(c, node, "to_string() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if rty == HC_TY_INT {
+            a64_bl(a, (*c).rt_i64_to_str)
+            return HC_TY_STRING
+        }
+        if rty == HC_TY_FLOAT {
+            if !hc_emit_helper_call(c, "__hc_rt_float_to_str") {
+                return HC_TY_ERR
+            }
+            return HC_TY_STRING
+        }
+        if rty == HC_TY_BOOL {
+            a64_bl(a, (*c).rt_bool_to_str)
+            return HC_TY_STRING
+        }
+        if rty == HC_TY_STRING {
+            return HC_TY_STRING
+        }
+        hc_fail_node(c, node, "method 'to_string' is only supported on Int, Float, Bool or String in this slice, found " + hc_ty_name(c, rty))
+        return HC_TY_ERR
+    }
+    if mname == "abs" {
+        if argc != 0 {
+            hc_fail_node(c, node, "abs() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if rty == HC_TY_INT {
+            a64_cmp_imm(a, 0, 0)
+            let nonneg = a64_bcond_ph(a, 10)
+            a64_neg(a, 0, 0)
+            let done = a64_here(a)
+            a64_patch_bcond(a, nonneg, done, 10)
+            return HC_TY_INT
+        }
+        if rty == HC_TY_FLOAT {
+            a64_fmov_dx(a, 0, 0)
+            a64_fabs(a, 0, 0)
+            a64_fmov_xd(a, 0, 0)
+            return HC_TY_FLOAT
+        }
+        hc_fail_node(c, node, "method 'abs' is only supported on Int and Float in this slice, found " + hc_ty_name(c, rty))
+        return HC_TY_ERR
+    }
+    if mname == "sqrt" || mname == "floor" || mname == "ceil" || mname == "round" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method '" + mname + "' expects 0 arguments, got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if rty != HC_TY_FLOAT {
+            hc_fail_node(c, node, "method '" + mname + "' is only supported on Float in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        a64_fmov_dx(a, 0, 0)
+        if mname == "sqrt" {
+            a64_fsqrt(a, 0, 0)
+        } else if mname == "floor" {
+            a64_frintm(a, 0, 0)
+        } else if mname == "ceil" {
+            a64_frintp(a, 0, 0)
+        } else {
+            a64_frinta(a, 0, 0)
+        }
+        a64_fmov_xd(a, 0, 0)
+        return HC_TY_FLOAT
+    }
+    if mname == "pow" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'pow' expects 1 argument, got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if rty != HC_TY_FLOAT {
+            hc_fail_node(c, node, "method 'pow' is only supported on Float in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        let bs = (*c).nslots
+        (*c).nslots = bs + 1
+        hc_store_slot(c, bs, 0)
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, HC_TY_FLOAT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if aty != HC_TY_FLOAT {
+            hc_fail_node(c, anode, "pow() argument must be Float, found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        hc_emit_float_pow(c, bs)
+        return HC_TY_FLOAT
+    }
+    if mname == "to_int" {
+        if argc != 0 {
+            hc_fail_node(c, node, "to_int() takes no arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if rty == HC_TY_BOOL {
+            return HC_TY_INT
+        }
+        if rty == HC_TY_FLOAT {
+            hc_emit_float_to_int_checked(c)
+            return HC_TY_INT
+        }
+        hc_fail_node(c, node, "method 'to_int' is only supported on Bool and Float in this slice, found " + hc_ty_name(c, rty))
+        return HC_TY_ERR
+    }
+    return HC_TY_ERR
+}
+
 unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -5967,6 +6801,33 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
     let mname = (*c).strings[ast_get(arena, node, EX_OP)]
     let margs = ast_get(arena, node, EX_ARGS)
     let argc = ast_list_len(arena, margs)
+    if mname == "parse_float" || mname == "parse_int" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method '" + mname + "' expects 0 arguments, got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if rty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if rty != HC_TY_STRING {
+            hc_fail_node(c, node, "method '" + mname + "' is only supported on String in this slice, found " + hc_ty_name(c, rty))
+            return HC_TY_ERR
+        }
+        if mname == "parse_float" {
+            if !hc_emit_helper_call(c, "__hc_rt_parse_float_opt") {
+                return HC_TY_ERR
+            }
+            return hc_ty_option(c, HC_TY_FLOAT)
+        }
+        if !hc_emit_helper_call(c, "__hc_rt_parse_int_opt") {
+            return HC_TY_ERR
+        }
+        return hc_ty_option(c, HC_TY_INT)
+    }
     if mname == "len" {
         if argc != 0 {
             hc_fail_node(c, node, "len() takes no arguments, found " + str(argc))
@@ -6733,22 +7594,10 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
         a64_mov_imm(a, 0, 0)
         return HC_TY_UNIT
     }
-    if mname == "to_int" {
-        if argc != 0 {
-            hc_fail_node(c, node, "to_int() takes no arguments, found " + str(argc))
-            return HC_TY_ERR
-        }
-        let rty = hc_emit_expr(c, recv)
-        if (*c).failed {
-            return HC_TY_ERR
-        }
-        if rty != HC_TY_BOOL {
-            hc_fail_node(c, node, "method 'to_int' is only supported on Bool in this slice, found " + hc_ty_name(c, rty))
-            return HC_TY_ERR
-        }
-        return HC_TY_INT
+    if mname == "to_float" || mname == "to_string" || mname == "abs" || mname == "sqrt" || mname == "floor" || mname == "ceil" || mname == "round" || mname == "pow" || mname == "to_int" {
+        return hc_emit_scalar_method_call(c, node)
     }
-    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (supported: len(), push/pop/slice/contains/join on arrays, String methods, Option/Result methods, raw-pointer is_null/add/sub/offset/byte_add/byte_sub/read/write, and Bool.to_int)")
+    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (supported: len(), push/pop/slice/contains/join on arrays, String methods, Option/Result methods, raw-pointer is_null/add/sub/offset/byte_add/byte_sub/read/write, and Int/Float/Bool conversions/math)")
     return HC_TY_ERR
 }
 
@@ -7500,9 +8349,13 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).panic_unwrap_err_on_ok = hc_rt_panic(a, "unwrap_err() called on Ok")
     (*c).panic_str_oob = hc_rt_panic(a, "string index out of bounds")
     (*c).panic_repeat_neg = hc_rt_panic(a, "repeat count must be non-negative")
+    (*c).panic_float_nonfinite = hc_rt_panic(a, "cannot convert non-finite Float to Int")
+    (*c).panic_float_range = hc_rt_panic(a, "Float value is out of Int range")
+    (*c).panic_pow_invalid = hc_rt_panic(a, "pow: only integer and 0.5 exponents are supported by the native backend")
     (*c).rt_alloc = hc_rt_alloc(a, (*c).panic_oom)
     (*c).rt_raw_alloc = hc_rt_raw_alloc(a)
     (*c).rt_raw_free = hc_rt_raw_free(a)
+    (*c).rt_fmod = hc_rt_fmod(a)
     (*c).rt_arr_new = hc_rt_arr_new(a, (*c).rt_alloc)
     (*c).rt_arr_clone = hc_rt_arr_clone(a, (*c).rt_alloc)
     (*c).rt_arr_get = hc_rt_arr_get(a, (*c).panic_oob)
@@ -7523,6 +8376,7 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).rt_str_repeat = hc_rt_str_repeat(a, (*c).rt_alloc, (*c).panic_repeat_neg)
     (*c).rt_i64_to_str = hc_rt_i64_to_str(a, (*c).rt_alloc)
     (*c).rt_bool_to_str = hc_rt_bool_to_str(a)
+    (*c).rt_panic_dyn = hc_rt_panic_dyn(a)
     (*c).rt_nl_off = a64_add_data(a, "\n")
     // Compile every user function.
     var i = 0
@@ -7935,6 +8789,13 @@ fn main() -> Int {
         next_line += nl
         fi += 1
     }
+    // Append the embedded runtime helper functions (Float formatting/parsing,
+    // parse_int, dynamic panic message concatenation) after the user source.
+    // They are ordinary H functions compiled into every target program; the
+    // compiler's internal helpers call them by name.
+    merged += "\n"
+    merged += HC_RUNTIME_SRC
+    merged += "\n"
     let out = parse_source(merged)
     if !out.ok {
         let mi = hc_map_segment(starts, out.err_line)
@@ -7949,9 +8810,10 @@ fn main() -> Int {
         arena: out.arena,
         root: out.root,
         strings: out.strings,
-        ty_kind: [HC_TY_UNIT, HC_TY_INT, HC_TY_BOOL, HC_TY_STRING, HC_TY_NEVER, HC_TY_ERR],
-        ty_a: [0, 0, 0, 0, 0, 0],
-        ty_b: [0, 0, 0, 0, 0, 0],
+        floats: out.floats,
+        ty_kind: [HC_TY_UNIT, HC_TY_INT, HC_TY_BOOL, HC_TY_STRING, HC_TY_FLOAT, HC_TY_NEVER, HC_TY_ERR],
+        ty_a: [0, 0, 0, 0, 0, 0, 0],
+        ty_b: [0, 0, 0, 0, 0, 0, 0],
         struct_names: [],
         struct_decls: [],
         struct_tids: [],
@@ -8004,6 +8866,7 @@ fn main() -> Int {
         rt_alloc: 0,
         rt_raw_alloc: 0,
         rt_raw_free: 0,
+        rt_fmod: 0,
         rt_arr_new: 0,
         rt_arr_clone: 0,
         rt_arr_get: 0,
@@ -8024,6 +8887,7 @@ fn main() -> Int {
         rt_str_repeat: 0,
         rt_i64_to_str: 0,
         rt_bool_to_str: 0,
+        rt_panic_dyn: 0,
         rt_nl_off: 0,
         panic_div: 0,
         panic_mod: 0,
@@ -8036,6 +8900,9 @@ fn main() -> Int {
         panic_unwrap_err_on_ok: 0,
         panic_str_oob: 0,
         panic_repeat_neg: 0,
+        panic_float_nonfinite: 0,
+        panic_float_range: 0,
+        panic_pow_invalid: 0,
         failed: false,
         err_line: 1,
         err_col: 1,

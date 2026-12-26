@@ -218,6 +218,93 @@ fn a64_asrv(a: *mut Asm, rd: Int, rn: Int, rm: Int) {
     a64_emit(a, 0x9AC02800 | ( (rm & 31) << 16) | ( (rn & 31) << 5) | (rd & 31))
 }
 
+fn a64_lsrv(a: *mut Asm, rd: Int, rn: Int, rm: Int) {
+    a64_emit(a, 0x9AC02400 | ( (rm & 31) << 16) | ( (rn & 31) << 5) | (rd & 31))
+}
+
+// csel rd, rn, rm, cond: rd = cond ? rn : rm.
+fn a64_csel(a: *mut Asm, rd: Int, rn: Int, rm: Int, cond: Int) {
+    a64_emit(a, 0x9A800000 | ( (rm & 31) << 16) | ( (cond & 15) << 12) | ( (rn & 31) << 5) | (rd & 31))
+}
+
+// ---------------------------------------------------------------------------
+// Scalar floating-point (binary64) encoders. hc stores a Float as its raw
+// IEEE-754 bit pattern in an ordinary 64-bit value slot/register; these move
+// and operate on those bits through the FP unit. Internal hc ABI passes Float
+// arguments and returns in x registers (bits), unlike the reference C ABI.
+// ---------------------------------------------------------------------------
+
+fn a64_fmov_dx(a: *mut Asm, d: Int, x: Int) {
+    a64_emit(a, 0x9E670000 | ( (x & 31) << 5) | (d & 31))
+}
+
+fn a64_fmov_xd(a: *mut Asm, x: Int, d: Int) {
+    a64_emit(a, 0x9E660000 | ( (d & 31) << 5) | (x & 31))
+}
+
+fn a64_fadd(a: *mut Asm, dd: Int, dn: Int, dm: Int) {
+    a64_emit(a, 0x1E602800 | ( (dm & 31) << 16) | ( (dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_fsub(a: *mut Asm, dd: Int, dn: Int, dm: Int) {
+    a64_emit(a, 0x1E603800 | ( (dm & 31) << 16) | ( (dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_fmul(a: *mut Asm, dd: Int, dn: Int, dm: Int) {
+    a64_emit(a, 0x1E600800 | ( (dm & 31) << 16) | ( (dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_fdiv(a: *mut Asm, dd: Int, dn: Int, dm: Int) {
+    a64_emit(a, 0x1E601800 | ( (dm & 31) << 16) | ( (dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_fmsub(a: *mut Asm, dd: Int, dn: Int, dm: Int, da: Int) {
+    a64_emit(a, 0x1F408000 | ( (dm & 31) << 16) | ( (da & 31) << 10) | ( (dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_fneg(a: *mut Asm, dd: Int, dn: Int) {
+    a64_emit(a, 0x1E614000 | ( (dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_fabs(a: *mut Asm, dd: Int, dn: Int) {
+    a64_emit(a, 0x1E60C000 | ( (dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_fsqrt(a: *mut Asm, dd: Int, dn: Int) {
+    a64_emit(a, 0x1E61C000 | ( (dn & 31) << 5) | (dd & 31))
+}
+
+// fcmp dn, dm: sets NZCV using the IEEE comparison (NaN -> unordered flags).
+fn a64_fcmp(a: *mut Asm, dn: Int, dm: Int) {
+    a64_emit(a, 0x1E602000 | ( (dm & 31) << 16) | ( (dn & 31) << 5))
+}
+
+// scvtf dd, xn: signed 64-bit Int -> double.
+fn a64_scvtf(a: *mut Asm, dd: Int, xn: Int) {
+    a64_emit(a, 0x9E620000 | ( (xn & 31) << 5) | (dd & 31))
+}
+
+// fcvtzs xd, dn: double -> signed 64-bit Int, truncating toward zero (saturating).
+fn a64_fcvtzs(a: *mut Asm, xd: Int, dn: Int) {
+    a64_emit(a, 0x9E780000 | ( (dn & 31) << 5) | (xd & 31))
+}
+
+fn a64_frinta(a: *mut Asm, dd: Int, dn: Int) {
+    a64_emit(a, 0x1E664000 | ( (dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_frintm(a: *mut Asm, dd: Int, dn: Int) {
+    a64_emit(a, 0x1E654000 | ( (dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_frintp(a: *mut Asm, dd: Int, dn: Int) {
+    a64_emit(a, 0x1E64C000 | ( (dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_frintz(a: *mut Asm, dd: Int, dn: Int) {
+    a64_emit(a, 0x1E65C000 | ( (dn & 31) << 5) | (dd & 31))
+}
+
 fn a64_cmp(a: *mut Asm, rn: Int, rm: Int) {
     a64_emit(a, 0xEB00001F | ( (rm & 31) << 16) | ( (rn & 31) << 5))
 }

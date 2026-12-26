@@ -1,0 +1,4 @@
+// float(String) invalid string panic parity (trailing space is rejected).
+fn main() {
+    println("{}", float("1.5 "))
+}
