@@ -8,8 +8,8 @@
 - [x] 版本号同步 `1.4.2` → `1.4.3`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
 - [x] 扩展：Float（类型/字面量/运算/精确格式化/解析/转换/数学内建/聚合相等）、运行时 I/O（args/env/read_file/write_file/exec）+ filled_array、值堆保守标记-清扫 GC（256MiB）+ 完整自编译链 stage1==stage2==stage3；`hc.hydro` 9597 行、`a64.hydro` 601 行、`hc_rt.hydro` 1787 行、`hc_runtime_src.hydro`（12 行/34.3KB）；95 根夹具 + 9 helper + 2 examples。
 - [x] 验证：`run_hc_checks.py` **514/514**；`fmt --check selfhost/src tests/selfhost/hc` 125 文件；M1 全语料 **975/975**（lexer/parser/AST/check）；`run_tests.py` 618/618；tooling 46/46；自编译 `hc_v1==hc_v2==hc_v3`（1,852,743 B，sha256 `9f98899f…`，stage2/3 约 27.4s）。
-- [ ] 发布：`v1.4.3` tag 触发 npm 1.4.3 provenance + GitHub Release（待验证）。
-- [ ] registry 安装验证：待 `v1.4.3` 发布后执行。
+- [x] 发布：tag `v1.4.3`（commit `dd19a32`）触发 Actions run [52017445379](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52017445379)，2m16s 全部成功；`@xiaxia212/hydrogen@1.4.3`（latest、provenance，gitHead `dd19a32c…`）+ GitHub Release `v1.4.3` 附 `xiaxia212-hydrogen-1.4.3.tgz`；selfhost-checks run 52017438717 success。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm143 @xiaxia212/hydrogen@1.4.3` → version=1.4.3、hello 正常；本地 `/tmp/hbuild143/hydrogen` run_tests 618/618、tooling 46/46。
 
 ## 1.4.2 M2 跨自举关键路径扩展（2026-12-27）
 

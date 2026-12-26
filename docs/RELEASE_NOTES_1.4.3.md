@@ -38,6 +38,11 @@
 - `hc` 语言面仍为自举子集：无 >8 参数、impl 方法/`self`、泛型/trait、闭包、Map/Set、type alias、FFI、线程/原子/同步；无 `format()`/`sin/cos/tan/log/exp`/任意分数 `pow`/顶层 Float 常量/PI/Float 字面量模式/十六进制 parse_float >13 位/聚合排序与整体打印；指针布局为 8 字节槽非参考 repr(C)/packed，无 size_of/align_of/offset_of/repr；import 循环拒绝（参考容忍）。
 - M2 全量门禁（stage2/3 跑全语料与套件）、1.5.0、x86_64/Windows 移植与 M3 2.0 语言增量尚未完成；预编译二进制仍为 C++ 参考编译器。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.3` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release 与 registry 安装验证结果。
+- **发布提交/tag**：commit `dd19a32` / tag `v1.4.3`。
+- **GitHub Actions**：run [52017445379](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52017445379) **2m16s 全部成功**（双平台参考编译器构建、prepack 校验、npm publish、GitHub Release 创建）；selfhost-checks run [52017438717](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52017438717) **success**（M1 全语料差分 + M2 hc 514 项）。
+- **npm**：`@xiaxia212/hydrogen@1.4.3`，`dist-tags.latest = 1.4.3`，带 SLSA provenance（gitHead `dd19a32c26c8a254da07739df6bf226344739c59`）；版本列表包含 1.4.3。
+- **GitHub Release**：`v1.4.3`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.3），资产 `xiaxia212-hydrogen-1.4.3.tgz`。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm143 @xiaxia212/hydrogen@1.4.3` → `hydrogen version`=`Hydrogen (H) 1.4.3`，`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild143/hydrogen`：`tests/run_tests.py` **618/618**、`tests/tools_cli/run_tooling_tests.py` **46/46**。

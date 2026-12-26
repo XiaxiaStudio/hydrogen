@@ -11,7 +11,7 @@
 - **值堆 GC 与完整自编译**：`hc_rt.hydro` 增至 1787 行——256 MiB 固定托管堆 + 16 MiB 位图/元数据 + 64 MiB 标记栈，保守标记-清扫（16B 块头、栈+寄存器根、内部指针、不移动）、大小类空闲链表/合并/切分、阈值 `max(8MiB, 2*live)`，真实活集超限才 panic OOM，`raw_alloc` 独立不扫描；`hc.hydro` 9597 行发射/集成；**stage0→stage1→stage2→stage3 自编译逐字节一致**（1,852,743 字节、mode 755、sha256 `9f98899f0762f489c47f6093e01a84c7bf5dfeaedcd28d836e5147adccfa8336`，stage2/3 各约 27.4s）；stage1 编译 hello/GC 夹具/`parse_dump.hydro` 并正确运行。
 - **测试**：`run_hc_checks.py` **514/514**（95 根夹具 + 9 helper + 2 examples；新增 3 GC 夹具、5 I/O 夹具、7 Float 夹具）；`fmt --check selfhost/src tests/selfhost/hc` 125 文件；M1 全语料 **975/975**（lexer 21/21、parser 4/4、AST 4/4、check 330+975）；`tests/run_tests.py` 618/618；`tests/tools_cli/run_tooling_tests.py` 46/46。
 - **限制**：保守 GC/固定 256MiB 无压缩/单线程/raw_alloc 不作为根；`hc` 仍为自举子集编译器，未覆盖 >8 参数/impl 方法/`self`/泛型/trait/闭包/Map/Set/FFI/threads/type alias/`assert`/`read_line`/`format()`/`sin..`/任意分数 `pow`/顶层 Float 常量/聚合排序整体打印等；指针布局/无 repr 等既有差异；M2 全量门禁/1.5.0、剩余语言面、x86_64/Windows、M3 语言增量待做；**预编译二进制仍为 C++ 参考编译器**（`hc` 自编译链仅 aarch64-linux 静态 ELF）。
-- 发布：待 `v1.4.3` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- 发布（2026-12-27）：tag `v1.4.3`（commit `dd19a32`）触发 Actions run [52017445379](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52017445379)，2m16s 全部成功；npm `@xiaxia212/hydrogen@1.4.3`（`latest=1.4.3`，SLSA provenance，gitHead `dd19a32c…`）、GitHub Release `v1.4.3` 自动创建并附 `xiaxia212-hydrogen-1.4.3.tgz`；从 registry 安装验证 `hydrogen version`=1.4.3、`run examples/hello.hydro` 正常；自举 CI（selfhost-checks）run [52017438717](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52017438717) success；本地 `/tmp/hbuild143/hydrogen` 回归 `run_tests.py` 618/618、tooling 46/46。
 
 ### 细节记录
 
