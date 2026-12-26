@@ -24,3 +24,11 @@
 
 - 版本标识 1.3.0 → 1.4.0 同步；推送 `v1.4.0` tag 自动构建 Linux ARM64 + Windows x64 二进制，`npm publish --provenance --access public --tag latest` 并自动创建 GitHub Release（附 npm tarball 与 release notes）。
 - 本地验证：`make BUILD_DIR=/tmp/hbuild140`；`/tmp/hbuild140/hydrogen version` = `Hydrogen (H) 1.4.0`；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46。
+
+## 发布结果（已验证）
+
+- GitHub Actions run [51978259399](https://github.com/XiaxiaStudio/hydrogen/actions/runs/51978259399)：tag `v1.4.0`（commit `c91f406`）触发，**1m41s 全部成功**（Linux ARM64 + Windows x64 构建、prepack 校验、npm publish、GitHub Release 创建）。
+- npm：`@xiaxia212/hydrogen@1.4.0`，`dist-tags.latest = 1.4.0`，带 SLSA provenance（`gitHead = c91f4069a861d2d71a8e3b841a86a106d3b3ae97`）。
+- GitHub Release `v1.4.0` 自动创建，资产 `xiaxia212-hydrogen-1.4.0.tgz`。
+- 从 registry 安装验证：`npm install -g --prefix /tmp/npm140 @xiaxia212/hydrogen@1.4.0` → `hydrogen version` = `Hydrogen (H) 1.4.0`，`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- 新增夹具后 `tests/run_tests.py` 618/618（3 个 hc 夹具已 fmt）、`run_hc_checks.py` 154/154、M1 全语料校验 895/895。

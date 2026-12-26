@@ -9,7 +9,8 @@
 - [x] M2 垂直切片：`selfhost/src/{hc.hydro,a64.hydro,hc_rt.hydro}`（1508/469/96 行）+ `tests/selfhost/run_hc_checks.py` + 30 个 `tests/selfhost/hc/` 夹具；`run_hc_checks.py` **154/154**；`hc_h` 输出静态 AArch64 ELF（fib 输出 `fib(20) = 6765`/退出 165 与 C++ 参考一致）。
 - [x] M1 回归：新增夹具后 `run_lexer_checks` 21/21（895 语料 + 20 边界）、`run_parser_checks` 4/4（28 + 895）、`run_ast_checks` 4/4（82 + 895）、`run_check_checks --full-corpus` 330/330 + 895/895。
 - [x] 本地回归：`make BUILD_DIR=/tmp/hbuild140`；`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46。
-- [ ] 发布：`v1.4.0` tag 触发 npm 1.4.0 provenance + GitHub Release（待验证）。
+- [x] 发布：tag `v1.4.0`（commit `c91f406`）触发 Actions run [51978259399](https://github.com/XiaxiaStudio/hydrogen/actions/runs/51978259399)，1m41s 全部成功；`npm publish --provenance --access public --tag latest` 完成（`latest=1.4.0`），GitHub Release `v1.4.0` 自动创建并附 `xiaxia212-hydrogen-1.4.0.tgz`。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm140 @xiaxia212/hydrogen@1.4.0` → version=1.4.0、hello 正常。
 
 ## 1.3.0 M1 里程碑（2026-12-27）
 

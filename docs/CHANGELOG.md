@@ -15,7 +15,7 @@
 - 验证（2026-12-27，aarch64-linux，stage0 `build/hydrogen` 1.2.0）：`python3 tests/selfhost/run_hc_checks.py` → **154 passed / 0 failed**；`hc_h tests/selfhost/hc/fib.hydro` 生成 930 字节静态 AArch64 ELF，输出 `fib(20) = 6765`/退出 165 与参考一致；新增夹具后 M1 全语料校验更新为 **895/895**（lexer 21/21、parser 4/4、AST 4/4、check 330+895）。
 - 限制：不支持 String 值/数组/struct/enum/trait/impl/泛型/方法/闭包/match/Float/import/unsafe/指针/`for` 等（明确报编译错误；不静默误编译）；类型检查为子集检查器，尚未接入 H `run_sema` 语义表；chmod 可执行位通过 best-effort `exec("chmod", ...)`。
 - 下一步：扩展 String/Array/struct/enum/match/方法/闭包/泛型/GC 运行时；接入 H sema；自编译与 M2 gate；x86_64/Windows 与 2.0 语言增量。
-- 发布：推送 `v1.4.0` tag 触发 GitHub Actions（npm 1.4.0 provenance + 自动创建 GitHub Release 附 tarball）；发布结果在验证后补充。
+- 发布（2026-12-27）：tag `v1.4.0`（commit `c91f406`）触发 GitHub Actions run 51978259399，1m41s 全部成功；`@xiaxia212/hydrogen@1.4.0` 已发布（`latest=1.4.0`，provenance，`gitHead=c91f4069…`），GitHub Release `v1.4.0` 自动创建并附 `xiaxia212-hydrogen-1.4.0.tgz`；registry 安装验证 `hydrogen version`=1.4.0、`hello` 输出正常。
 
 ## 1.3.0 M1 里程碑（2026-12-27）
 
