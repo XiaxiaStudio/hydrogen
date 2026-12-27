@@ -1,0 +1,44 @@
+fn main() {
+    let a = AtomicUsize::new(0)
+    let m = Mutex::new( [1, 2, 3])
+    let rw = RwLock::new("ok")
+    let cv = Condvar::new()
+    let once = Once::new()
+    var hs: Array<JoinHandle> = []
+    for w in 0..4 {
+        hs.push(spawn(|| {
+                var i = 0
+                while i < 20000 {
+                    let _r = a.fetch_add(1, Ordering::Relaxed)
+                    i += 1
+                }
+                let _x = m.with(|v| v)
+                let _xl = _x.len()
+                let g = rw.read()
+                let _v = g.get()
+                g.unlock()
+            }))
+    }
+    var s = ""
+    var j = 0
+    while j < 100000 {
+        s = str(j) + "gc"
+        j += 1
+    }
+    for h in hs { h.join() }
+    var k = 0
+    var z = 0
+    while k < 50000 {
+        z = z + (str(k) + "after").len()
+        k += 1
+    }
+    once.call_once(|| {
+            let _r = m.with(|v| v)
+            let _rl = _r.len()
+        })
+    let _n = cv.notify_one()
+    let rc = rw.read()
+    let s2 = rc.get()
+    rc.unlock()
+    println("a={} m={} rw={} once={} z={}", a.load(Ordering::SeqCst), m.with(|v| v).len(), s2, once.is_done(), z > 0)
+}

@@ -1,0 +1,1 @@
+type 'Mutex' has no static method 'foo'

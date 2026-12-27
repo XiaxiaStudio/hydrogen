@@ -501,6 +501,15 @@ fn a64_dmb_ish(a: *mut Asm) {
     a64_emit(a, 0xD5033BBF)
 }
 
+// DMB ISHLD / DMB ISHST: load-load / store-store barriers used by fence.
+fn a64_dmb_ishld(a: *mut Asm) {
+    a64_emit(a, 0xD50339BF)
+}
+
+fn a64_dmb_ishst(a: *mut Asm) {
+    a64_emit(a, 0xD5033ABF)
+}
+
 // ---------------------------------------------------------------------------
 // Control flow
 // ---------------------------------------------------------------------------

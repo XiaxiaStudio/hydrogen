@@ -1,0 +1,4 @@
+fn main() {
+    let rw = RwLock::new(0)
+    let x = rw.foo()
+}

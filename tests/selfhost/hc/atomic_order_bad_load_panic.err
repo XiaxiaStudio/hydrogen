@@ -1,0 +1,1 @@
+panic: invalid ordering for atomic load (load allows Relaxed, Acquire, or SeqCst)

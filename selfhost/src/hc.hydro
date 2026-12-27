@@ -897,6 +897,33 @@ const HC_TY_DYN = 21
 // elements and Map keys.
 const HC_TY_CHANNEL = 22
 const HC_TY_JOIN = 23
+// Atomic* shared handles (ty_a = atomic kind), Ordering scalar, and the
+// synchronization primitives (Mutex/RwLock and their guards carry a payload
+// type in ty_a; Condvar/Once are non-generic shared handles). Atomic* and
+// Ordering are seeds for the 14.5 race-free concurrency surface; sync
+// handles/guards break value-type recursion like Box<T>.
+const HC_TY_ATOMIC = 24
+const HC_TY_ORDERING = 25
+const HC_TY_MUTEX = 26
+const HC_TY_MUTEX_GUARD = 27
+const HC_TY_RWLOCK = 28
+const HC_TY_RWREAD_GUARD = 29
+const HC_TY_RWWRITE_GUARD = 30
+const HC_TY_CONDVAR = 31
+const HC_TY_ONCE = 32
+
+const HC_ATOMIC_BOOL = 0
+const HC_ATOMIC_U8 = 1
+const HC_ATOMIC_U16 = 2
+const HC_ATOMIC_U32 = 3
+const HC_ATOMIC_U64 = 4
+const HC_ATOMIC_USIZE = 5
+
+const HC_ORDER_RELAXED = 0
+const HC_ORDER_ACQUIRE = 1
+const HC_ORDER_RELEASE = 2
+const HC_ORDER_ACQREL = 3
+const HC_ORDER_SEQCST = 4
 // Runtime type-descriptor kinds (must match hc_runtime_src.hydro).
 const HC_DESC_INT = 1
 const HC_DESC_BOOL = 2
@@ -1223,6 +1250,8 @@ struct Compiler {
     uses_threads: Int,
     col_dispatch_handled: Int,
     col_dispatch_ret: Int,
+    conc_handled: Int,
+    conc_ret: Int,
     iter_cb_mode: Int,
     // Trait declarations/impls (static dispatch): trait metadata, associated
     // types, generic bounds on functions/methods/impls, and symbolic
@@ -1295,6 +1324,10 @@ struct Compiler {
     rt_thread_spawn: Int,
     rt_thread_join: Int,
     rt_sleep_ms: Int,
+    rt_atomic_load: Int,
+    rt_atomic_store: Int,
+    rt_atomic_rmw: Int,
+    rt_atomic_cas: Int,
     rt_raw_alloc: Int,
     rt_raw_free: Int,
     rt_fmod: Int,
@@ -1631,7 +1664,7 @@ unsafe fn hc_ty_has_infer(c: *mut Compiler, t: Int) -> Bool {
         }
         return false
     }
-    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL {
+    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD {
         return hc_ty_has_infer(c, (*c).ty_a[r])
     }
     if k == HC_TY_PROJECTION {
@@ -1702,7 +1735,7 @@ unsafe fn hc_ty_has_unresolved(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_MAP {
         return hc_ty_has_unresolved(c, (*c).ty_a[r]) || hc_ty_has_unresolved(c, (*c).ty_b[r])
     }
-    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL {
+    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD {
         return hc_ty_has_unresolved(c, (*c).ty_a[r])
     }
     if k == HC_TY_PROJECTION {
@@ -1773,7 +1806,7 @@ unsafe fn hc_ty_occurs(c: *mut Compiler, vf: Int, ty: Int) -> Bool {
     if k == HC_TY_MAP {
         return hc_ty_occurs(c, v, (*c).ty_a[r]) || hc_ty_occurs(c, v, (*c).ty_b[r])
     }
-    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL {
+    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD {
         return hc_ty_occurs(c, v, (*c).ty_a[r])
     }
     if k == HC_TY_PROJECTION {
@@ -1877,7 +1910,7 @@ unsafe fn hc_ty_unify(c: *mut Compiler, a: Int, b: Int) -> Bool {
     if ka != kb {
         return false
     }
-    if ka == HC_TY_ARRAY || ka == HC_TY_OPTION || ka == HC_TY_BOX || ka == HC_TY_SET || ka == HC_TY_ITER || ka == HC_TY_CHANNEL {
+    if ka == HC_TY_ARRAY || ka == HC_TY_OPTION || ka == HC_TY_BOX || ka == HC_TY_SET || ka == HC_TY_ITER || ka == HC_TY_CHANNEL || ka == HC_TY_MUTEX || ka == HC_TY_MUTEX_GUARD || ka == HC_TY_RWLOCK || ka == HC_TY_RWREAD_GUARD || ka == HC_TY_RWWRITE_GUARD {
         return hc_ty_unify(c, (*c).ty_a[ra], (*c).ty_a[rb])
     }
     if ka == HC_TY_PROJECTION {
@@ -1892,6 +1925,12 @@ unsafe fn hc_ty_unify(c: *mut Compiler, a: Int, b: Int) -> Bool {
         return (*c).ty_a[ra] == (*c).ty_a[rb]
     }
     if ka == HC_TY_JOIN {
+        return true
+    }
+    if ka == HC_TY_ATOMIC {
+        return (*c).ty_a[ra] == (*c).ty_a[rb]
+    }
+    if ka == HC_TY_ORDERING || ka == HC_TY_CONDVAR || ka == HC_TY_ONCE {
         return true
     }
     if ka == HC_TY_MAP {
@@ -2046,6 +2085,13 @@ unsafe fn hc_ty_force_resolve(c: *mut Compiler, t: Int) -> Int {
         let a = hc_ty_force_resolve(c, (*c).ty_a[r])
         if a != (*c).ty_a[r] {
             return hc_ty_channel(c, a)
+        }
+        return r
+    }
+    if k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD {
+        let a = hc_ty_force_resolve(c, (*c).ty_a[r])
+        if a != (*c).ty_a[r] {
+            return hc_ty_sync_generic(c, k, a)
         }
         return r
     }
@@ -2575,6 +2621,33 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
     if k == HC_TY_JOIN {
         return "JoinHandle"
     }
+    if k == HC_TY_ATOMIC {
+        return hc_atomic_name( (*c).ty_a[rt])
+    }
+    if k == HC_TY_ORDERING {
+        return "Ordering"
+    }
+    if k == HC_TY_MUTEX {
+        return "Mutex<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
+    }
+    if k == HC_TY_MUTEX_GUARD {
+        return "MutexGuard<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
+    }
+    if k == HC_TY_RWLOCK {
+        return "RwLock<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
+    }
+    if k == HC_TY_RWREAD_GUARD {
+        return "RwReadGuard<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
+    }
+    if k == HC_TY_RWWRITE_GUARD {
+        return "RwWriteGuard<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
+    }
+    if k == HC_TY_CONDVAR {
+        return "Condvar"
+    }
+    if k == HC_TY_ONCE {
+        return "Once"
+    }
     if k == HC_TY_PROJECTION {
         let pi = (*c).ty_b[rt]
         return hc_ty_name(c, (*c).ty_a[rt]) + "::" + (*c).proj_assoc[pi]
@@ -2646,6 +2719,169 @@ unsafe fn hc_ty_is_channel(c: *mut Compiler, t: Int) -> Bool {
 
 unsafe fn hc_ty_is_join(c: *mut Compiler, t: Int) -> Bool {
     return hc_ty_kind(c, t) == HC_TY_JOIN
+}
+
+unsafe fn hc_ty_is_atomic(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_ATOMIC
+}
+
+unsafe fn hc_ty_is_ordering(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_ORDERING
+}
+
+unsafe fn hc_ty_is_mutex(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_MUTEX
+}
+
+unsafe fn hc_ty_is_mutex_guard(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_MUTEX_GUARD
+}
+
+unsafe fn hc_ty_is_rwlock(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_RWLOCK
+}
+
+unsafe fn hc_ty_is_rwread_guard(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_RWREAD_GUARD
+}
+
+unsafe fn hc_ty_is_rwwrite_guard(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_RWWRITE_GUARD
+}
+
+unsafe fn hc_ty_is_condvar(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_CONDVAR
+}
+
+unsafe fn hc_ty_is_once(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_ONCE
+}
+
+// Mutex/RwLock/guard types carry one payload type in ty_a.
+unsafe fn hc_ty_is_sync_payload(c: *mut Compiler, t: Int) -> Bool {
+    let k = hc_ty_kind(c, t)
+    return k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD
+}
+
+unsafe fn hc_ty_is_sync_handle(c: *mut Compiler, t: Int) -> Bool {
+    let k = hc_ty_kind(c, t)
+    return k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD || k == HC_TY_CONDVAR || k == HC_TY_ONCE
+}
+
+// All shared runtime handles whose copies share one heap cell (Channel,
+// JoinHandle, atomics and synchronization primitives).
+unsafe fn hc_ty_is_shared_handle(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_is_channel(c, t) || hc_ty_is_join(c, t) || hc_ty_is_atomic(c, t) || hc_ty_is_sync_handle(c, t)
+}
+
+unsafe fn hc_ty_is_nonvalue_handle(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_is_shared_handle(c, t) || hc_ty_is_ordering(c, t)
+}
+
+unsafe fn hc_ty_atomic_kind(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_is_atomic(c, t) {
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_a[r]
+    }
+    return -1
+}
+
+unsafe fn hc_atomic_kind_from_name(name: String) -> Int {
+    if name == "AtomicBool" {
+        return HC_ATOMIC_BOOL
+    }
+    if name == "AtomicU8" {
+        return HC_ATOMIC_U8
+    }
+    if name == "AtomicU16" {
+        return HC_ATOMIC_U16
+    }
+    if name == "AtomicU32" {
+        return HC_ATOMIC_U32
+    }
+    if name == "AtomicU64" {
+        return HC_ATOMIC_U64
+    }
+    if name == "AtomicUsize" {
+        return HC_ATOMIC_USIZE
+    }
+    return -1
+}
+
+unsafe fn hc_atomic_name(kind: Int) -> String {
+    if kind == HC_ATOMIC_BOOL {
+        return "AtomicBool"
+    }
+    if kind == HC_ATOMIC_U8 {
+        return "AtomicU8"
+    }
+    if kind == HC_ATOMIC_U16 {
+        return "AtomicU16"
+    }
+    if kind == HC_ATOMIC_U32 {
+        return "AtomicU32"
+    }
+    if kind == HC_ATOMIC_U64 {
+        return "AtomicU64"
+    }
+    return "AtomicUsize"
+}
+
+unsafe fn hc_atomic_width(kind: Int) -> Int {
+    if kind == HC_ATOMIC_BOOL || kind == HC_ATOMIC_U8 {
+        return 1
+    }
+    if kind == HC_ATOMIC_U16 {
+        return 2
+    }
+    if kind == HC_ATOMIC_U32 {
+        return 4
+    }
+    return 8
+}
+
+unsafe fn hc_ordering_value_name(v: Int) -> String {
+    if v == HC_ORDER_RELAXED {
+        return "Relaxed"
+    }
+    if v == HC_ORDER_ACQUIRE {
+        return "Acquire"
+    }
+    if v == HC_ORDER_RELEASE {
+        return "Release"
+    }
+    if v == HC_ORDER_ACQREL {
+        return "AcqRel"
+    }
+    return "SeqCst"
+}
+
+// Return the value of a direct `Ordering::X` constant expression, or -1 when
+// the expression is not one of the five direct constants.
+unsafe fn hc_ordering_const_value(c: *mut Compiler, node: Int) -> Int {
+    if node == 0 || ast_kind( (*c).arena, node) != NK_EXPR {
+        return -1
+    }
+    if ast_get( (*c).arena, node, EX_KIND) != EK_IDENT {
+        return -1
+    }
+    let name = hc_str(c, ast_get( (*c).arena, node, EX_STR_VALUE))
+    if name == "Ordering::Relaxed" {
+        return HC_ORDER_RELAXED
+    }
+    if name == "Ordering::Acquire" {
+        return HC_ORDER_ACQUIRE
+    }
+    if name == "Ordering::Release" {
+        return HC_ORDER_RELEASE
+    }
+    if name == "Ordering::AcqRel" {
+        return HC_ORDER_ACQREL
+    }
+    if name == "Ordering::SeqCst" {
+        return HC_ORDER_SEQCST
+    }
+    return -1
 }
 
 unsafe fn hc_ty_is_float(c: *mut Compiler, t: Int) -> Bool {
@@ -3139,6 +3375,68 @@ unsafe fn hc_peek_type_node(c: *mut Compiler, node: Int) -> Int {
     if name == "Map" || name == "Set" || name == "Iterator" {
         return hc_peek_collection_type(c, name, targs)
     }
+    if name == "Channel" {
+        if targs == 0 || ast_list_len(arena, targs) != 1 {
+            return HC_TY_ERR
+        }
+        let et = hc_peek_type_node(c, ast_get(arena, targs, L_VALUE))
+        if et == HC_TY_ERR || !hc_ty_channel_elem_ok(c, et) {
+            return HC_TY_ERR
+        }
+        return hc_ty_channel(c, et)
+    }
+    if name == "JoinHandle" {
+        if targs != 0 {
+            return HC_TY_ERR
+        }
+        return hc_ty_join(c)
+    }
+    if name == "Mutex" || name == "MutexGuard" || name == "RwLock" || name == "RwReadGuard" || name == "RwWriteGuard" {
+        if targs == 0 || ast_list_len(arena, targs) != 1 {
+            return HC_TY_ERR
+        }
+        let pl = hc_peek_type_node(c, ast_get(arena, targs, L_VALUE))
+        if pl == HC_TY_ERR || (pl != HC_TY_UNIT && !hc_ty_supported_payload(c, pl)) {
+            return HC_TY_ERR
+        }
+        if name == "Mutex" {
+            return hc_ty_mutex(c, pl)
+        }
+        if name == "MutexGuard" {
+            return hc_ty_mutex_guard(c, pl)
+        }
+        if name == "RwLock" {
+            return hc_ty_rwlock(c, pl)
+        }
+        if name == "RwReadGuard" {
+            return hc_ty_rwread_guard(c, pl)
+        }
+        return hc_ty_rwwrite_guard(c, pl)
+    }
+    if name == "Condvar" {
+        if targs != 0 {
+            return HC_TY_ERR
+        }
+        return hc_ty_condvar(c)
+    }
+    if name == "Once" {
+        if targs != 0 {
+            return HC_TY_ERR
+        }
+        return hc_ty_once(c)
+    }
+    if hc_atomic_kind_from_name(name) >= 0 {
+        if targs != 0 {
+            return HC_TY_ERR
+        }
+        return hc_ty_atomic(c, hc_atomic_kind_from_name(name))
+    }
+    if name == "Ordering" {
+        if targs != 0 {
+            return HC_TY_ERR
+        }
+        return hc_ty_ordering(c)
+    }
     let gsi = hc_find_gstruct(c, name)
     if gsi >= 0 {
         if ast_list_len(arena, targs) != (*c).gstruct_pcount[gsi] {
@@ -3500,6 +3798,168 @@ unsafe fn hc_peek_callback_type(c: *mut Compiler, cb_node: Int, expected_params:
 // decide whether a method call dispatches to a user impl method before the
 // builtin String/array/Option/pointer method fast paths. It never emits code
 // and never reports errors; HC_TY_ERR means "unknown/let the normal path run".
+// Concurrency builtin method return-type peeks. Kept out of the huge
+// hc_peek_expr_type frame so adding atomics/sync does not exceed the
+// reference native backend's local-frame limit.
+unsafe fn hc_peek_concurrency_method_type(c: *mut Compiler, node: Int, rty: Int, mname: String) -> Int {
+    if (*c).uses_threads == 0 {
+        return HC_TY_ERR
+    }
+    if hc_ty_is_atomic(c, rty) {
+        let ak = hc_ty_atomic_kind(c, rty)
+        var elem = HC_TY_INT
+        if ak == HC_ATOMIC_BOOL {
+            elem = HC_TY_BOOL
+        }
+        if mname == "load" || mname == "swap" || mname == "fetch_add" || mname == "fetch_sub" || mname == "fetch_and" || mname == "fetch_or" || mname == "fetch_xor" {
+            return elem
+        }
+        if mname == "store" {
+            return HC_TY_UNIT
+        }
+        if mname == "compare_exchange" || mname == "compare_exchange_weak" {
+            return hc_ty_result(c, elem, elem)
+        }
+        return HC_TY_ERR
+    }
+    if hc_ty_is_ordering(c, rty) {
+        return HC_TY_ERR
+    }
+    if hc_ty_is_sync_payload(c, rty) {
+        let rk = hc_ty_kind(c, rty)
+        let rr = hc_ty_resolve(c, rty)
+        let pay = (*c).ty_a[rr]
+        if rk == HC_TY_MUTEX {
+            if mname == "lock" {
+                return hc_ty_mutex_guard(c, pay)
+            }
+            if mname == "try_lock" {
+                return hc_ty_option(c, hc_ty_mutex_guard(c, pay))
+            }
+            if mname == "with" {
+                return pay
+            }
+            return HC_TY_ERR
+        }
+        if rk == HC_TY_MUTEX_GUARD {
+            if mname == "get" {
+                return pay
+            }
+            if mname == "set" || mname == "unlock" {
+                return HC_TY_UNIT
+            }
+            return HC_TY_ERR
+        }
+        if rk == HC_TY_RWLOCK {
+            if mname == "read" {
+                return hc_ty_rwread_guard(c, pay)
+            }
+            if mname == "write" {
+                return hc_ty_rwwrite_guard(c, pay)
+            }
+            if mname == "try_read" {
+                return hc_ty_option(c, hc_ty_rwread_guard(c, pay))
+            }
+            if mname == "try_write" {
+                return hc_ty_option(c, hc_ty_rwwrite_guard(c, pay))
+            }
+            return HC_TY_ERR
+        }
+        if rk == HC_TY_RWREAD_GUARD {
+            if mname == "get" {
+                return pay
+            }
+            if mname == "unlock" {
+                return HC_TY_UNIT
+            }
+            return HC_TY_ERR
+        }
+        if rk == HC_TY_RWWRITE_GUARD {
+            if mname == "get" {
+                return pay
+            }
+            if mname == "set" || mname == "unlock" {
+                return HC_TY_UNIT
+            }
+            return HC_TY_ERR
+        }
+        return HC_TY_ERR
+    }
+    if hc_ty_is_condvar(c, rty) {
+        if mname == "wait" {
+            let margs1 = ast_get( (*c).arena, node, EX_ARGS)
+            if ast_list_len( (*c).arena, margs1) == 1 {
+                let gt = hc_peek_expr_type(c, ast_get( (*c).arena, margs1, L_VALUE))
+                if hc_ty_is_mutex_guard(c, gt) {
+                    let gr = hc_ty_resolve(c, gt)
+                    return hc_ty_mutex_guard(c, (*c).ty_a[gr])
+                }
+            }
+            return HC_TY_ERR
+        }
+        if mname == "notify_one" || mname == "notify_all" {
+            return HC_TY_UNIT
+        }
+        return HC_TY_ERR
+    }
+    if hc_ty_is_once(c, rty) {
+        if mname == "call_once" {
+            return HC_TY_UNIT
+        }
+        if mname == "is_done" {
+            return HC_TY_BOOL
+        }
+        return HC_TY_ERR
+    }
+    return HC_TY_ERR
+}
+
+unsafe fn hc_peek_concurrency_call_type(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
+    if (*c).uses_threads == 0 {
+        return HC_TY_ERR
+    }
+    let arena = (*c).arena
+    if name == "fence" || name == "compiler_fence" {
+        return HC_TY_UNIT
+    }
+    if name == "now_ms" || name == "monotonic_ms" {
+        return HC_TY_INT
+    }
+    if name == "clock" {
+        return HC_TY_FLOAT
+    }
+    if name == "Mutex::new" || name == "RwLock::new" {
+        if ast_list_len(arena, args) == 1 {
+            let at0 = hc_peek_expr_type(c, ast_get(arena, args, L_VALUE))
+            if at0 != HC_TY_ERR && at0 != HC_TY_NEVER && (at0 == HC_TY_UNIT || hc_ty_supported_payload(c, at0)) {
+                if name == "Mutex::new" {
+                    return hc_ty_mutex(c, at0)
+                }
+                return hc_ty_rwlock(c, at0)
+            }
+        }
+        return HC_TY_ERR
+    }
+    if name == "Condvar::new" || name == "Once::new" {
+        if ast_list_len(arena, args) == 0 {
+            if name == "Condvar::new" {
+                return hc_ty_condvar(c)
+            }
+            return hc_ty_once(c)
+        }
+        return HC_TY_ERR
+    }
+    var qhead = ""
+    var qtail = ""
+    if hc_path_split(c, name, addr_of_mut(qhead), addr_of_mut(qtail)) {
+        let ak0 = hc_atomic_kind_from_name(qhead)
+        if ak0 >= 0 && qtail == "new" && ast_list_len(arena, args) == 1 {
+            return hc_ty_atomic(c, ak0)
+        }
+    }
+    return HC_TY_ERR
+}
+
 unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
     let arena = (*c).arena
     if node == 0 || ast_kind(arena, node) != NK_EXPR {
@@ -3732,6 +4192,10 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         if name == "sleep_ms" {
             return HC_TY_UNIT
         }
+        let pcc0 = hc_peek_concurrency_call_type(c, node, name, ast_get(arena, node, EX_ARGS))
+        if pcc0 != HC_TY_ERR {
+            return pcc0
+        }
         let canon = hc_canonical_builtin_path(c, name)
         if canon == "Option::Some" {
             let args = ast_get(arena, node, EX_ARGS)
@@ -3858,6 +4322,10 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
                 return HC_TY_UNIT
             }
             return HC_TY_ERR
+        }
+        let pcm0 = hc_peek_concurrency_method_type(c, node, rty, mname)
+        if pcm0 != HC_TY_ERR {
+            return pcm0
         }
         if hc_ty_is_dyn(c, rty) {
             let dtid = (*c).ty_a[hc_ty_resolve(c, rty)]
@@ -4443,6 +4911,97 @@ unsafe fn hc_ty_join(c: *mut Compiler) -> Int {
     return (*c).ty_kind.len() - 1
 }
 
+unsafe fn hc_ty_atomic(c: *mut Compiler, kind: Int) -> Int {
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_ATOMIC && (*c).ty_a[i] == kind {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_ATOMIC)
+    (*c).ty_a.push(kind)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
+unsafe fn hc_ty_ordering(c: *mut Compiler) -> Int {
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_ORDERING {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_ORDERING)
+    (*c).ty_a.push(0)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
+unsafe fn hc_ty_sync_generic(c: *mut Compiler, kind: Int, payload: Int) -> Int {
+    let pl = hc_ty_resolve(c, payload)
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == kind && (*c).ty_a[i] == pl {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(kind)
+    (*c).ty_a.push(pl)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
+unsafe fn hc_ty_mutex(c: *mut Compiler, payload: Int) -> Int {
+    return hc_ty_sync_generic(c, HC_TY_MUTEX, payload)
+}
+
+unsafe fn hc_ty_mutex_guard(c: *mut Compiler, payload: Int) -> Int {
+    return hc_ty_sync_generic(c, HC_TY_MUTEX_GUARD, payload)
+}
+
+unsafe fn hc_ty_rwlock(c: *mut Compiler, payload: Int) -> Int {
+    return hc_ty_sync_generic(c, HC_TY_RWLOCK, payload)
+}
+
+unsafe fn hc_ty_rwread_guard(c: *mut Compiler, payload: Int) -> Int {
+    return hc_ty_sync_generic(c, HC_TY_RWREAD_GUARD, payload)
+}
+
+unsafe fn hc_ty_rwwrite_guard(c: *mut Compiler, payload: Int) -> Int {
+    return hc_ty_sync_generic(c, HC_TY_RWWRITE_GUARD, payload)
+}
+
+unsafe fn hc_ty_condvar(c: *mut Compiler) -> Int {
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_CONDVAR {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_CONDVAR)
+    (*c).ty_a.push(0)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
+unsafe fn hc_ty_once(c: *mut Compiler) -> Int {
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_ONCE {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_ONCE)
+    (*c).ty_a.push(0)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
 // Intern Map<key, value>, Set<elem> and Iterator<elem>.
 unsafe fn hc_ty_map(c: *mut Compiler, key: Int, val: Int) -> Int {
     let kr = hc_ty_resolve(c, key)
@@ -4781,8 +5340,77 @@ unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT {
         return true
     }
-    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_DYN || k == HC_TY_CHANNEL || k == HC_TY_JOIN {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_DYN || k == HC_TY_CHANNEL || k == HC_TY_JOIN || k == HC_TY_ATOMIC || k == HC_TY_ORDERING || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD || k == HC_TY_CONDVAR || k == HC_TY_ONCE {
         return true
+    }
+    return false
+}
+
+// True when `t` is or contains an Atomic* handle. Mirrors the reference's
+// typeContainsAtomic check used to reject static/const atomic initialization.
+unsafe fn hc_ty_contains_atomic(c: *mut Compiler, t: Int, depth: Int) -> Bool {
+    if depth > 128 || t == HC_TY_ERR {
+        return false
+    }
+    let k = hc_ty_kind(c, t)
+    if k == HC_TY_ATOMIC {
+        return true
+    }
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD {
+        return hc_ty_contains_atomic(c, (*c).ty_a[hc_ty_resolve(c, t)], depth + 1)
+    }
+    if k == HC_TY_RESULT || k == HC_TY_MAP {
+        let r = hc_ty_resolve(c, t)
+        if hc_ty_contains_atomic(c, (*c).ty_a[r], depth + 1) {
+            return true
+        }
+        return hc_ty_contains_atomic(c, (*c).ty_b[r], depth + 1)
+    }
+    if k == HC_TY_FUNCTION {
+        let sig = (*c).ty_a[hc_ty_resolve(c, t)]
+        let ps = (*c).fty_pstart[sig]
+        let pc = (*c).fty_pcount[sig]
+        var i = 0
+        while i < pc {
+            if hc_ty_contains_atomic(c, (*c).fty_params[ps + i], depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return hc_ty_contains_atomic(c, (*c).fty_ret[sig], depth + 1)
+    }
+    if k == HC_TY_STRUCT {
+        let si = (*c).ty_a[hc_ty_resolve(c, t)]
+        let st = (*c).struct_fstart[si]
+        let n = (*c).struct_fcount[si]
+        var i = 0
+        while i < n {
+            if hc_ty_contains_atomic(c, (*c).field_types[st + i], depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if k == HC_TY_ENUM {
+        let ei = (*c).ty_a[hc_ty_resolve(c, t)]
+        let vs = (*c).enum_vstart[ei]
+        let vc = (*c).enum_vcount[ei]
+        var vi = 0
+        while vi < vc {
+            let gv = vs + vi
+            let ps = (*c).variant_fstart[gv]
+            let pc = (*c).variant_fcount[gv]
+            var fi = 0
+            while fi < pc {
+                if hc_ty_contains_atomic(c, (*c).variant_field_types[ps + fi], depth + 1) {
+                    return true
+                }
+                fi += 1
+            }
+            vi += 1
+        }
+        return false
     }
     return false
 }
@@ -5156,6 +5784,63 @@ unsafe fn hc_type_of_vector(c: *mut Compiler, name: String, targs: Int, line: In
         }
         return hc_ty_join(c)
     }
+    if name == "Mutex" || name == "MutexGuard" || name == "RwLock" || name == "RwReadGuard" || name == "RwWriteGuard" {
+        let nargs = ast_list_len( (*c).arena, targs)
+        if nargs != 1 {
+            hc_fail(c, line, col, "type '" + name + "' expects 1 type argument, got " + str(nargs))
+            return HC_TY_ERR
+        }
+        let payload_node = ast_get( (*c).arena, targs, L_VALUE)
+        let payload = hc_type_of(c, payload_node, line, col)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if payload != HC_TY_UNIT && !hc_ty_supported_payload(c, payload) {
+            hc_fail(c, line, col, "unsupported " + name + " payload type " + hc_ty_name(c, payload))
+            return HC_TY_ERR
+        }
+        if name == "Mutex" {
+            return hc_ty_mutex(c, payload)
+        }
+        if name == "MutexGuard" {
+            return hc_ty_mutex_guard(c, payload)
+        }
+        if name == "RwLock" {
+            return hc_ty_rwlock(c, payload)
+        }
+        if name == "RwReadGuard" {
+            return hc_ty_rwread_guard(c, payload)
+        }
+        return hc_ty_rwwrite_guard(c, payload)
+    }
+    if name == "Condvar" {
+        if ast_list_len( (*c).arena, targs) != 0 {
+            hc_fail(c, line, col, "type 'Condvar' takes no type arguments")
+            return HC_TY_ERR
+        }
+        return hc_ty_condvar(c)
+    }
+    if name == "Once" {
+        if ast_list_len( (*c).arena, targs) != 0 {
+            hc_fail(c, line, col, "type 'Once' takes no type arguments")
+            return HC_TY_ERR
+        }
+        return hc_ty_once(c)
+    }
+    if hc_atomic_kind_from_name(name) >= 0 {
+        if ast_list_len( (*c).arena, targs) != 0 {
+            hc_fail(c, line, col, "type '" + name + "' takes no type arguments")
+            return HC_TY_ERR
+        }
+        return hc_ty_atomic(c, hc_atomic_kind_from_name(name))
+    }
+    if name == "Ordering" {
+        if ast_list_len( (*c).arena, targs) != 0 {
+            hc_fail(c, line, col, "type 'Ordering' takes no type arguments")
+            return HC_TY_ERR
+        }
+        return hc_ty_ordering(c)
+    }
     hc_fail(c, line, col, "internal error: unknown vector type '" + name + "'")
     return HC_TY_ERR
 }
@@ -5170,7 +5855,7 @@ unsafe fn hc_type_of_named(c: *mut Compiler, name: String, targs: Int, line: Int
         }
         return active0
     }
-    if name == "Array" || name == "Option" || name == "Result" || name == "Map" || name == "Set" || name == "Iterator" || name == "Channel" || name == "JoinHandle" || (name == "Box" && hc_builtin_box_available(c)) {
+    if name == "Array" || name == "Option" || name == "Result" || name == "Map" || name == "Set" || name == "Iterator" || name == "Channel" || name == "JoinHandle" || name == "Mutex" || name == "MutexGuard" || name == "RwLock" || name == "RwReadGuard" || name == "RwWriteGuard" || name == "Condvar" || name == "Once" || name == "Ordering" || hc_atomic_kind_from_name(name) >= 0 || (name == "Box" && hc_builtin_box_available(c)) {
         return hc_type_of_vector(c, name, targs, line, col)
     }
     let gsi = hc_find_gstruct(c, name)
@@ -5583,6 +6268,12 @@ unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
         return false
     }
     if k == HC_TY_JOIN {
+        return false
+    }
+    if k == HC_TY_ATOMIC || k == HC_TY_ORDERING || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD || k == HC_TY_CONDVAR || k == HC_TY_ONCE {
+        // Atomic/sync handles are heap indirections or scalar ordering values
+        // and never participate in value-type recursion. This matches the
+        // reference's `struct Node { next: Mutex<Option<Node>> }` support.
         return false
     }
     if k == HC_TY_CHANNEL {
@@ -5998,6 +6689,12 @@ unsafe fn hc_collect_trait_impls(c: *mut Compiler) -> Bool {
             return false
         } else if tkind == HC_TY_RESULT {
             hc_fail(c, iline, icol, "cannot implement traits for builtin type 'Result'")
+            return false
+        } else if tkind == HC_TY_ATOMIC {
+            hc_fail(c, iline, icol, "cannot implement traits for builtin type '" + hc_atomic_name(hc_ty_atomic_kind(c, target_ty)) + "'")
+            return false
+        } else if tkind == HC_TY_ORDERING {
+            hc_fail(c, iline, icol, "cannot implement traits for builtin type 'Ordering'")
             return false
         } else if tkind == HC_TY_BOX {
             base_kind = 3
@@ -7181,6 +7878,11 @@ unsafe fn hc_const_eval_expr(c: *mut Compiler, node: Int) -> HcConstVal {
     }
     if kind == EK_IDENT {
         let name = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
+        let ov = hc_ordering_const_value(c, node)
+        if ov >= 0 {
+            let ot = hc_ty_ordering(c)
+            return HcConstVal { ok: true, ty: ot, ival: ov, bval: false, sval: "" }
+        }
         let ci = hc_find_const(c, name)
         if ci >= 0 {
             if !hc_const_eval(c, ci) {
@@ -7385,9 +8087,27 @@ unsafe fn hc_const_eval(c: *mut Compiler, ci: Int) -> Bool {
         if (*c).failed {
             return false
         }
-        if want != HC_TY_INT && want != HC_TY_BOOL && want != HC_TY_STRING {
+        if want != HC_TY_INT && want != HC_TY_BOOL && want != HC_TY_STRING && !hc_ty_is_ordering(c, want) {
+            if hc_ty_contains_atomic(c, want, 0) {
+                hc_fail(c, line, col, "constant '" + (*c).const_names[ci] + "' cannot have a type containing an atomic (create Atomic* values at runtime with Atomic*::new; const Ordering values are allowed)")
+                return false
+            }
             hc_fail(c, line, col, "constant '" + (*c).const_names[ci] + "' of type " + hc_ty_name(c, want) + " is not supported in this slice (only Int, Bool and String constants are supported)")
             return false
+        }
+    }
+    if want == HC_TY_ERR && ast_kind(arena, vnode) == NK_EXPR && ast_get(arena, vnode, EX_KIND) == EK_CALL {
+        let callee0 = ast_get(arena, vnode, EX_A)
+        if ast_get(arena, callee0, EX_KIND) == EK_IDENT {
+            let cname0 = hc_str(c, ast_get(arena, callee0, EX_STR_VALUE))
+            var ch0 = ""
+            var ct0 = ""
+            if hc_path_split(c, cname0, addr_of_mut(ch0), addr_of_mut(ct0)) {
+                if hc_atomic_kind_from_name(ch0) >= 0 && ct0 == "new" {
+                    hc_fail(c, line, col, "constant '" + (*c).const_names[ci] + "' cannot have a type containing an atomic (create Atomic* values at runtime with Atomic*::new; const Ordering values are allowed)")
+                    return false
+                }
+            }
         }
     }
     let r = hc_const_eval_expr(c, vnode)
@@ -7481,6 +8201,10 @@ unsafe fn hc_emit_const_value(c: *mut Compiler, ci: Int, node: Int) -> Int {
         let off = a64_add_string(a, (*c).const_svals[ci])
         a64_emit_addr(a, 0, off)
         return HC_TY_STRING
+    }
+    if hc_ty_is_ordering(c, ty) {
+        a64_mov_imm(a, 0, (*c).const_ivals[ci])
+        return ty
     }
     hc_fail_node(c, node, "internal error: constant '" + (*c).const_names[ci] + "' was not evaluated")
     return HC_TY_ERR
@@ -9580,7 +10304,7 @@ unsafe fn hc_emit_generic_enum_ctor(c: *mut Compiler, node: Int, path: String, a
         let fty2 = hc_ty_force_resolve(c, (*c).variant_field_types[vs0 + k])
         if !hc_ty_can_assign(c, aty, fty2) && aty != HC_TY_NEVER {
             let fty3 = hc_ty_force_resolve(c, fty2)
-            hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + head + "::" + tail + "': expected " + hc_ty_name(c, fty3) + ", found " + hc_ty_name(c, aty))
+            hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, fty3) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
         let fty3 = hc_ty_force_resolve(c, fty2)
@@ -10144,7 +10868,8 @@ unsafe fn hc_emit_fn_value(c: *mut Compiler, fidx: Int, node: Int) -> Int {
 // state around the body, emits the closure prologue/epilogue and returns the
 // inferred/declared return type (HC_TY_ERR after failure).
 unsafe fn hc_lambda_ret_mismatch(c: *mut Compiler, node: Int, exp: String, got: String) {
-    if (*c).iter_cb_mode > 0 {
+    let block_body = node != 0 && ast_kind( (*c).arena, node) == NK_BLOCK
+    if (*c).iter_cb_mode > 0 || !block_body || got != "Unit" {
         hc_fail_node(c, node, "type mismatch: expected " + exp + ", found " + got)
     } else {
         hc_fail_node(c, node, "type mismatch in lambda body: expected " + exp + ", found " + got)
@@ -10643,7 +11368,38 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         if canon == "Option::None" {
             return hc_emit_constructor(c, "Option::None", 0, node, HC_TY_ERR)
         }
+        let ov0 = hc_ordering_const_value(c, node)
+        if ov0 >= 0 {
+            let a = addr_of_mut( (*c).asm)
+            a64_mov_imm(a, 0, ov0)
+            return hc_ty_ordering(c)
+        }
         if name.contains("::") {
+            var cqhead = ""
+            var cqtail = ""
+            if hc_path_split(c, name, addr_of_mut(cqhead), addr_of_mut(cqtail)) {
+                if cqhead == "Ordering" {
+                    hc_fail_node(c, node, "type 'Ordering' has no associated constant '" + cqtail + "' (expected Relaxed, Acquire, Release, AcqRel, or SeqCst)")
+                    return HC_TY_ERR
+                }
+                if cqhead == "Mutex" || cqhead == "MutexGuard" || cqhead == "RwLock" || cqhead == "RwReadGuard" || cqhead == "RwWriteGuard" || cqhead == "Condvar" || cqhead == "Once" {
+                    if cqtail == "new" && (cqhead == "Mutex" || cqhead == "RwLock" || cqhead == "Condvar" || cqhead == "Once") {
+                        hc_fail_node(c, node, "static method '" + name + "' must be called")
+                    } else {
+                        hc_fail_node(c, node, "type '" + cqhead + "' has no static method '" + cqtail + "'")
+                    }
+                    return HC_TY_ERR
+                }
+                let cak = hc_atomic_kind_from_name(cqhead)
+                if cak >= 0 {
+                    if cqtail == "new" {
+                        hc_fail_node(c, node, "static method '" + name + "' must be called")
+                    } else {
+                        hc_fail_node(c, node, "type '" + cqhead + "' has no static method '" + cqtail + "'")
+                    }
+                    return HC_TY_ERR
+                }
+            }
             var ihead0 = ""
             var itail0 = ""
             if hc_path_split(c, name, addr_of_mut(ihead0), addr_of_mut(itail0)) {
@@ -11114,7 +11870,7 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
                 hc_fail_node(c, node, "type mismatch: expected " + hc_ty_name(c, lt) + ", found " + hc_ty_name(c, rt))
                 return HC_TY_ERR
             }
-            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt) || hc_ty_is_box(c, lt) || hc_ty_is_map(c, lt) || hc_ty_is_set(c, lt) || hc_ty_is_iter(c, lt) || hc_ty_is_dyn(c, lt) || hc_ty_is_channel(c, lt) || hc_ty_is_join(c, lt)) {
+            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt) || hc_ty_is_box(c, lt) || hc_ty_is_map(c, lt) || hc_ty_is_set(c, lt) || hc_ty_is_iter(c, lt) || hc_ty_is_dyn(c, lt) || hc_ty_is_channel(c, lt) || hc_ty_is_join(c, lt) || hc_ty_is_nonvalue_handle(c, lt) || hc_ty_is_ordering(c, lt)) {
                 if !hc_ty_eq_ok(c, lt, 0) {
                     hc_fail_node(c, node, "operator '" + op + "' is not defined for " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
                     return HC_TY_ERR
@@ -11139,7 +11895,7 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
                 return HC_TY_ERR
             }
         } else if lt != HC_TY_INT || rt != HC_TY_INT {
-            hc_fail_node(c, node, "comparison '" + op + "' requires two Int or two String operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
+            hc_fail_node(c, node, "operator '" + op + "' requires matching Int, Float, or String operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
             return HC_TY_ERR
         }
         a64_cmp(a, 1, 0)
@@ -11705,7 +12461,7 @@ unsafe fn hc_desc_kind_of_type(c: *mut Compiler, ty: Int) -> Int {
     if hc_ty_is_dyn(c, ty) {
         return HC_DESC_DYN
     }
-    if hc_ty_is_channel(c, ty) || hc_ty_is_join(c, ty) {
+    if hc_ty_is_shared_handle(c, ty) || hc_ty_is_ordering(c, ty) {
         return HC_DESC_HANDLE
     }
     return HC_DESC_UNIT
@@ -14007,6 +14763,126 @@ unsafe fn hc_emit_addr_of(c: *mut Compiler, node: Int, place: Int, want_mut: Boo
 // user programs; they let the H runtime helpers implement args/env/file I/O
 // and exec with syscalls only and plain Int addresses, without libc.
 // ---------------------------------------------------------------------------
+// Low-level atomic/TLS/clock-epoch internal builtins used by the embedded
+// concurrency runtime helpers. Kept in a separate function so the large
+// internal-builtin dispatcher keeps a small frame.
+unsafe fn hc_emit_atomic_builtin_call(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    if name == "__hc_tpidr_el0" {
+        if argc != 0 {
+            hc_fail_node(c, node, "__hc_tpidr_el0() takes no arguments")
+            return HC_TY_ERR
+        }
+        a64_mrs_tpidr_el0(a, 0)
+        return HC_TY_INT
+    }
+    if name == "__hc_clock_epoch_addr" {
+        if argc != 0 {
+            hc_fail_node(c, node, "__hc_clock_epoch_addr() takes no arguments")
+            return HC_TY_ERR
+        }
+        a64_mov_reg(a, 0, 28)
+        a64_mov_imm(a, 9, HC_GC_OFF_CLOCK_START)
+        a64_add_reg(a, 0, 0, 9)
+        return HC_TY_INT
+    }
+    var want = 2
+    if name == "__hc_atomic_store_raw" {
+        want = 3
+    } else if name == "__hc_atomic_rmw_raw" {
+        want = 5
+    } else if name == "__hc_atomic_cas_raw" || name == "__hc_atomic_cas_try_raw" {
+        want = 4
+    }
+    if argc != want {
+        hc_fail_node(c, node, name + "() expects " + str(want) + " arguments")
+        return HC_TY_ERR
+    }
+    var slots: Array<Int> = []
+    var cur = args
+    var ai = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let ty = hc_emit_expr_expected(c, anode, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty != HC_TY_INT {
+            hc_fail_node(c, anode, name + "() argument " + str(ai + 1) + " must be Int, found " + hc_ty_name(c, ty))
+            return HC_TY_ERR
+        }
+        let s = (*c).nslots
+        (*c).nslots = s + 1
+        hc_store_slot(c, s, 0)
+        slots.push(s)
+        ai += 1
+    }
+    if name == "__hc_atomic_load_raw" {
+        hc_load_slot(c, slots[1], 1)
+        hc_load_slot(c, slots[0], 0)
+        a64_bl(a, (*c).rt_atomic_load)
+        return HC_TY_INT
+    }
+    if name == "__hc_atomic_store_raw" {
+        hc_load_slot(c, slots[2], 2)
+        hc_load_slot(c, slots[1], 1)
+        hc_load_slot(c, slots[0], 0)
+        a64_bl(a, (*c).rt_atomic_store)
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_INT
+    }
+    if name == "__hc_atomic_rmw_raw" {
+        hc_load_slot(c, slots[4], 4)
+        hc_load_slot(c, slots[3], 3)
+        hc_load_slot(c, slots[2], 2)
+        hc_load_slot(c, slots[1], 1)
+        hc_load_slot(c, slots[0], 0)
+        a64_bl(a, (*c).rt_atomic_rmw)
+        return HC_TY_INT
+    }
+    if name == "__hc_atomic_cas_try_raw" {
+        hc_load_slot(c, slots[3], 3)
+        hc_load_slot(c, slots[2], 2)
+        hc_load_slot(c, slots[1], 1)
+        hc_load_slot(c, slots[0], 0)
+        a64_bl(a, (*c).rt_atomic_cas)
+        a64_cmp_imm(a, 0, 0)
+        a64_cset(a, 0, 0)
+        return HC_TY_INT
+    }
+    // __hc_atomic_cas_raw: build a 16-byte Result<T,T> block (tag 0 = Ok,
+    // tag 1 = Err; payload at +8) from the helper's (tag, old) pair.
+    hc_load_slot(c, slots[3], 3)
+    hc_load_slot(c, slots[2], 2)
+    hc_load_slot(c, slots[1], 1)
+    hc_load_slot(c, slots[0], 0)
+    a64_bl(a, (*c).rt_atomic_cas)
+    let tag_slot = (*c).nslots
+    (*c).nslots = tag_slot + 1
+    let val_slot = (*c).nslots
+    (*c).nslots = val_slot + 1
+    hc_store_slot(c, tag_slot, 0)
+    hc_store_slot(c, val_slot, 1)
+    a64_mov_imm(a, 0, 16)
+    a64_bl(a, (*c).rt_alloc)
+    let box_slot = (*c).nslots
+    (*c).nslots = box_slot + 1
+    hc_store_slot(c, box_slot, 0)
+    hc_load_slot(c, tag_slot, 2)
+    hc_load_slot(c, box_slot, 3)
+    a64_str_off(a, 2, 3, 0)
+    hc_load_slot(c, val_slot, 2)
+    a64_str_off(a, 2, 3, 8)
+    hc_load_slot(c, box_slot, 0)
+    return HC_TY_INT
+}
+
 unsafe fn hc_emit_internal_builtin_call(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -14703,7 +15579,7 @@ unsafe fn hc_ty_format_direct_ok(c: *mut Compiler, ty: Int) -> Bool {
     if hc_ty_is_iter(c, ty) {
         return false
     }
-    if hc_ty_is_channel(c, ty) || hc_ty_is_join(c, ty) {
+    if hc_ty_is_nonvalue_handle(c, ty) {
         return false
     }
     if hc_ty_is_set(c, ty) {
@@ -14737,7 +15613,7 @@ unsafe fn hc_ty_contains_pointer(c: *mut Compiler, ty: Int, depth: Int) -> Bool 
     if hc_ty_is_pointer(c, ty) {
         return true
     }
-    if hc_ty_is_channel(c, ty) || hc_ty_is_join(c, ty) {
+    if hc_ty_is_nonvalue_handle(c, ty) {
         // Shared runtime handles: direct formatting is rejected (matching the
         // reference native-backend error for structs containing Channel), and
         // dyn Trait payloads containing a handle get an empty str thunk so
@@ -14886,7 +15762,7 @@ unsafe fn hc_ty_find_handle_type(c: *mut Compiler, ty: Int, depth: Int) -> Int {
         return HC_TY_ERR
     }
     let k = hc_ty_kind(c, ty)
-    if k == HC_TY_CHANNEL || k == HC_TY_JOIN {
+    if k == HC_TY_CHANNEL || k == HC_TY_JOIN || k == HC_TY_ATOMIC || k == HC_TY_ORDERING || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD || k == HC_TY_CONDVAR || k == HC_TY_ONCE {
         return ty
     }
     if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_SET {
@@ -14996,7 +15872,7 @@ unsafe fn hc_ty_find_iter_type(c: *mut Compiler, ty: Int, depth: Int) -> Int {
 }
 
 unsafe fn hc_check_formattable(c: *mut Compiler, node: Int, ty: Int) -> Bool {
-    if !hc_ty_is_channel(c, ty) && !hc_ty_is_join(c, ty) {
+    if !hc_ty_is_channel(c, ty) && !hc_ty_is_join(c, ty) && !hc_ty_is_nonvalue_handle(c, ty) {
         let hty = hc_ty_find_handle_type(c, ty, 0)
         if hty != HC_TY_ERR {
             hc_fail_node(c, node, "cannot format a value of type '" + hc_ty_name(c, hty) + "'")
@@ -15573,7 +16449,7 @@ unsafe fn hc_ty_generic_nesting(c: *mut Compiler, t: Int, guard: Int) -> Int {
         }
         return 1 + db
     }
-    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL {
+    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD {
         return 1 + hc_ty_generic_nesting(c, (*c).ty_a[rt], guard + 1)
     }
     if k == HC_TY_PROJECTION {
@@ -15791,7 +16667,7 @@ unsafe fn hc_emit_generic_call(c: *mut Compiler, node: Int, name: String, tmpl: 
         }
         if !hc_ty_can_assign(c, aty, pty) && aty != HC_TY_NEVER {
             let pname = hc_ty_force_resolve(c, shape.ptypes[k])
-            hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + name + "': expected " + hc_ty_name(c, pname) + ", found " + hc_ty_name(c, aty))
+            hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, pname) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
         hc_store_slot(c, arg_base + k, 0)
@@ -16121,7 +16997,7 @@ unsafe fn hc_ty_contains_polyrec(c: *mut Compiler, t: Int, depth: Int) -> Bool {
     if k == HC_TY_PROJECTION {
         return false
     }
-    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_POINTER || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_POINTER || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD {
         return hc_ty_contains_polyrec(c, (*c).ty_a[rt], depth + 1)
     }
     if k == HC_TY_RESULT || k == HC_TY_MAP {
@@ -16307,6 +17183,236 @@ unsafe fn hc_validate_generic_bodies(c: *mut Compiler) -> Bool {
     return true
 }
 
+// Static constructors for sync primitives and atomics. Sync payload new()
+// supports expected-type-driven inference (Mutex<Option<Int>> =
+// Mutex::new(Option::None)); aggregate payloads are deep-cloned at the
+// boundary and stored in the lock cell. Atomic new truncates the value in the
+// H helper according to the atomic width.
+unsafe fn hc_emit_sync_payload_new(c: *mut Compiler, node: Int, args: Int, expected_ty: Int, kind: Int) -> Int {
+    let anode = ast_get( (*c).arena, args, L_VALUE)
+    var prefix = "Mutex"
+    if kind == 1 {
+        prefix = "RwLock"
+    }
+    var want = HC_TY_ERR
+    if kind == 0 && hc_ty_is_mutex(c, expected_ty) {
+        let rr = hc_ty_resolve(c, expected_ty)
+        want = (*c).ty_a[rr]
+    } else if kind == 1 && hc_ty_is_rwlock(c, expected_ty) {
+        let rr2 = hc_ty_resolve(c, expected_ty)
+        want = (*c).ty_a[rr2]
+    }
+    if want == HC_TY_ERR {
+        want = hc_new_infer_var(c)
+    }
+    let aty = hc_emit_expr_expected(c, anode, want)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if aty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if want != HC_TY_ERR {
+        if !hc_ty_can_assign(c, aty, want) {
+            hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, want) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+    }
+    var payload = hc_ty_force_resolve(c, want)
+    if hc_ty_has_unresolved(c, payload) {
+        hc_fail_node(c, node, "cannot infer the type of the " + prefix + "::new payload; add a type annotation")
+        return HC_TY_ERR
+    }
+    payload = hc_ty_force_resolve(c, payload)
+    if payload != HC_TY_UNIT && !hc_ty_supported_payload(c, payload) {
+        hc_fail_node(c, anode, "unsupported " + prefix + " payload type " + hc_ty_name(c, payload))
+        return HC_TY_ERR
+    }
+    if hc_ty_is_composite(c, payload) {
+        hc_emit_clone_value(c, payload)
+    }
+    if payload == HC_TY_UNIT {
+        a64_mov_imm(addr_of_mut( (*c).asm), 0, 0)
+    }
+    let s = (*c).nslots
+    (*c).nslots = s + 1
+    hc_store_slot(c, s, 0)
+    hc_load_slot(c, s, 0)
+    var hname = "__hc_mutex_new"
+    if kind == 1 {
+        hname = "__hc_rwlock_new"
+    }
+    if !hc_emit_helper_call(c, hname) {
+        return HC_TY_ERR
+    }
+    if kind == 0 {
+        return hc_ty_mutex(c, payload)
+    }
+    return hc_ty_rwlock(c, payload)
+}
+
+unsafe fn hc_emit_sync_unit_new(c: *mut Compiler, node: Int, args: Int, is_once: Bool) -> Int {
+    let argc = ast_list_len( (*c).arena, args)
+    if argc != 0 {
+        var prefix = "Condvar"
+        if is_once {
+            prefix = "Once"
+        }
+        hc_fail_node(c, node, prefix + "::new expects no arguments, got " + str(argc))
+        return HC_TY_ERR
+    }
+    if is_once {
+        if !hc_emit_helper_call(c, "__hc_once_new") {
+            return HC_TY_ERR
+        }
+        return hc_ty_once(c)
+    }
+    if !hc_emit_helper_call(c, "__hc_condvar_new") {
+        return HC_TY_ERR
+    }
+    return hc_ty_condvar(c)
+}
+
+unsafe fn hc_emit_atomic_new_call(c: *mut Compiler, node: Int, args: Int, kind: Int, name: String) -> Int {
+    let argc = ast_list_len( (*c).arena, args)
+    if argc != 1 {
+        hc_fail_node(c, node, name + " expects 1 argument, got " + str(argc))
+        return HC_TY_ERR
+    }
+    let anode = ast_get( (*c).arena, args, L_VALUE)
+    var want = HC_TY_INT
+    if kind == HC_ATOMIC_BOOL {
+        want = HC_TY_BOOL
+    }
+    let aty = hc_emit_expr_expected(c, anode, want)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if aty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if !hc_ty_can_assign(c, aty, want) {
+        hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, want) + ", found " + hc_ty_name(c, aty))
+        return HC_TY_ERR
+    }
+    let vs = (*c).nslots
+    (*c).nslots = vs + 1
+    hc_store_slot(c, vs, 0)
+    let a = addr_of_mut( (*c).asm)
+    a64_mov_imm(a, 0, hc_atomic_width(kind))
+    hc_load_slot(c, vs, 1)
+    if !hc_emit_helper_call(c, "__hc_atomic_new") {
+        return HC_TY_ERR
+    }
+    return hc_ty_atomic(c, kind)
+}
+
+// fence(order) / compiler_fence(order). compiler_fence evaluates a dynamic
+// ordering argument but emits no instruction; fence emits DMB ISHLD/ISHST/ISH
+// for dynamic orderings and direct constants (Relaxed emits nothing). Invalid
+// direct Ordering operands are rejected while evaluating the argument.
+unsafe fn hc_emit_fence_call(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
+    let argc = ast_list_len( (*c).arena, args)
+    if argc != 1 {
+        hc_fail_node(c, node, "builtin '" + name + "' expects 1 argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let anode = ast_get( (*c).arena, args, L_VALUE)
+    let a = addr_of_mut( (*c).asm)
+    let ov = hc_ordering_const_value(c, anode)
+    let oty = hc_ty_ordering(c)
+    if name == "compiler_fence" {
+        if ov < 0 {
+            let ty0 = hc_emit_expr_expected(c, anode, oty)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if ty0 == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
+            if ty0 != oty {
+                hc_fail_node(c, anode, "type mismatch: expected Ordering, found " + hc_ty_name(c, ty0))
+                return HC_TY_ERR
+            }
+        }
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    if ov >= 0 {
+        if ov == HC_ORDER_ACQUIRE {
+            a64_dmb_ishld(a)
+        } else if ov == HC_ORDER_RELEASE {
+            a64_dmb_ishst(a)
+        } else if ov == HC_ORDER_ACQREL || ov == HC_ORDER_SEQCST {
+            a64_dmb_ish(a)
+        }
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    let ty = hc_emit_expr_expected(c, anode, oty)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if ty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if ty != oty {
+        hc_fail_node(c, anode, "type mismatch: expected Ordering, found " + hc_ty_name(c, ty))
+        return HC_TY_ERR
+    }
+    let b_zero = a64_cbz_ph(a, 0)
+    a64_cmp_imm(a, 0, 1)
+    let b_acq = a64_bcond_ph(a, 0)
+    a64_cmp_imm(a, 0, 2)
+    let b_rel = a64_bcond_ph(a, 0)
+    a64_dmb_ish(a)
+    let b_done = a64_b_ph(a)
+    let acq = a64_here(a)
+    a64_patch_bcond(a, b_acq, acq, 0)
+    a64_dmb_ishld(a)
+    let b_done2 = a64_b_ph(a)
+    let rel = a64_here(a)
+    a64_patch_bcond(a, b_rel, rel, 0)
+    a64_dmb_ishst(a)
+    let done = a64_here(a)
+    a64_patch_b(a, b_done, done)
+    a64_patch_b(a, b_done2, done)
+    a64_patch_cbz(a, b_zero, done, 0)
+    a64_mov_imm(a, 0, 0)
+    return HC_TY_UNIT
+}
+
+// Diagnose invalid static paths for Ordering/sync/atomic builtins (calls only;
+// valid constructors were already handled above). Returns true when it
+// reported an error.
+unsafe fn hc_reject_bad_concurrency_static(c: *mut Compiler, node: Int, name: String) -> Bool {
+    if !name.contains("::") {
+        return false
+    }
+    var h = ""
+    var t = ""
+    if !hc_path_split(c, name, addr_of_mut(h), addr_of_mut(t)) {
+        return false
+    }
+    if h == "Ordering" {
+        if t == "Relaxed" || t == "Acquire" || t == "Release" || t == "AcqRel" || t == "SeqCst" {
+            hc_fail_node(c, node, "Ordering::" + t + " is a constant, not a function")
+        } else {
+            hc_fail_node(c, node, "type 'Ordering' has no associated constant '" + t + "' (expected Relaxed, Acquire, Release, AcqRel, or SeqCst)")
+        }
+        return true
+    }
+    if hc_atomic_kind_from_name(h) >= 0 {
+        hc_fail_node(c, node, "type '" + h + "' has no static method '" + t + "'")
+        return true
+    }
+    if h == "Mutex" || h == "MutexGuard" || h == "RwLock" || h == "RwReadGuard" || h == "RwWriteGuard" || h == "Condvar" || h == "Once" {
+        hc_fail_node(c, node, "type '" + h + "' has no static method '" + t + "'")
+        return true
+    }
+    return false
+}
+
 // channel() / channel(capacity): both forms require a Channel<T> expected
 // type. The runtime helpers create a zeroed 56-byte channel block (cap = 0
 // means unbounded, cap > 0 bounds the queue); bounded construction panics for
@@ -16411,11 +17517,794 @@ unsafe fn hc_emit_sleep_ms_call(c: *mut Compiler, node: Int, args: Int) -> Int {
     return HC_TY_UNIT
 }
 
+// ---- Mutex / MutexGuard method codegen ----
+
+unsafe fn hc_emit_mutex_method_call(c: *mut Compiler, node: Int, recv: Int, rty: Int, mname: String, margs: Int, argc: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let rr = hc_ty_resolve(c, rty)
+    let k = hc_ty_kind(c, rty)
+    let pay = (*c).ty_a[rr]
+    if k == HC_TY_MUTEX {
+        if mname == "lock" {
+            if argc != 0 {
+                hc_fail_node(c, node, "method 'lock' expects 0 argument(s), got " + str(argc))
+                return HC_TY_ERR
+            }
+            let ct = hc_emit_expr(c, recv)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if ct == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
+            if !hc_emit_helper_call(c, "__hc_mutex_lock") {
+                return HC_TY_ERR
+            }
+            return hc_ty_mutex_guard(c, pay)
+        }
+        if mname == "try_lock" {
+            if argc != 0 {
+                hc_fail_node(c, node, "method 'try_lock' expects 0 argument(s), got " + str(argc))
+                return HC_TY_ERR
+            }
+            let ct = hc_emit_expr(c, recv)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if ct == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
+            if !hc_emit_helper_call(c, "__hc_mutex_try_lock") {
+                return HC_TY_ERR
+            }
+            return hc_ty_option(c, hc_ty_mutex_guard(c, pay))
+        }
+        if mname == "with" {
+            if argc != 1 {
+                hc_fail_node(c, node, "method 'with' expects 1 argument(s), got " + str(argc))
+                return HC_TY_ERR
+            }
+            let ct = hc_emit_expr(c, recv)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if ct == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
+            let ms = (*c).nslots
+            (*c).nslots = ms + 1
+            hc_store_slot(c, ms, 0)
+            let clnode = ast_get(arena, margs, L_VALUE)
+            var eps: Array<Int> = []
+            eps.push(pay)
+            let fty = hc_ty_function(c, eps, pay)
+            let cty = hc_emit_expr_expected(c, clnode, fty)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if cty == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
+            if !hc_ty_can_assign(c, cty, fty) {
+                hc_fail_node(c, clnode, "type mismatch: expected " + hc_ty_name(c, fty) + ", found " + hc_ty_name(c, cty))
+                return HC_TY_ERR
+            }
+            let cls = (*c).nslots
+            (*c).nslots = cls + 1
+            hc_store_slot(c, cls, 0)
+            if hc_ty_is_composite(c, pay) {
+                hc_emit_desc_addr(c, 2, pay)
+            } else {
+                a64_mov_imm(a, 2, 0)
+            }
+            hc_load_slot(c, cls, 1)
+            hc_load_slot(c, ms, 0)
+            if !hc_emit_helper_call(c, "__hc_mutex_with") {
+                return HC_TY_ERR
+            }
+            return pay
+        }
+        hc_fail_node(c, node, "Mutex has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    // MutexGuard
+    if mname == "get" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method 'get' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let ct = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ct == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        a64_ldr_off(a, 0, 0, 24)
+        if hc_ty_is_composite(c, pay) {
+            hc_emit_clone_value(c, pay)
+        }
+        return pay
+    }
+    if mname == "set" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'set' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let what = "receiver of mutating method 'set'"
+        if !hc_check_mutable_place(c, recv, node, what, "cannot mutate " + what + ": '", "' is immutable", "' is being iterated over by an active for loop") {
+            return HC_TY_ERR
+        }
+        let ct = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ct == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        let gs = (*c).nslots
+        (*c).nslots = gs + 1
+        hc_store_slot(c, gs, 0)
+        let vnode = ast_get(arena, margs, L_VALUE)
+        let vty = hc_emit_expr_expected(c, vnode, pay)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if vty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_ty_can_assign(c, vty, pay) {
+            hc_fail_node(c, vnode, "type mismatch: expected " + hc_ty_name(c, pay) + ", found " + hc_ty_name(c, vty))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, pay) {
+            if !hc_expr_is_fresh_composite(c, vnode) {
+                hc_emit_clone_value(c, pay)
+            }
+        }
+        if pay == HC_TY_UNIT {
+            a64_mov_imm(a, 0, 0)
+        }
+        hc_load_slot(c, gs, 1)
+        a64_str_off(a, 0, 1, 24)
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    if mname == "unlock" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method 'unlock' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let ct = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ct == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_emit_helper_call(c, "__hc_mutex_unlock") {
+            return HC_TY_ERR
+        }
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    hc_fail_node(c, node, "MutexGuard has no method '" + mname + "'")
+    return HC_TY_ERR
+}
+
+// ---- RwLock / read / write guard method codegen ----
+
+unsafe fn hc_emit_rwlock_method_call(c: *mut Compiler, node: Int, recv: Int, rty: Int, mname: String, margs: Int, argc: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let rr = hc_ty_resolve(c, rty)
+    let k = hc_ty_kind(c, rty)
+    let pay = (*c).ty_a[rr]
+    if k == HC_TY_RWLOCK {
+        if mname == "read" || mname == "write" || mname == "try_read" || mname == "try_write" {
+            if argc != 0 {
+                hc_fail_node(c, node, "method '" + mname + "' expects 0 argument(s), got " + str(argc))
+                return HC_TY_ERR
+            }
+            let ct = hc_emit_expr(c, recv)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if ct == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
+            var hname = "__hc_rwlock_read"
+            var is_try = false
+            if mname == "write" {
+                hname = "__hc_rwlock_write"
+            } else if mname == "try_read" {
+                hname = "__hc_rwlock_try_read"
+                is_try = true
+            } else if mname == "try_write" {
+                hname = "__hc_rwlock_try_write"
+                is_try = true
+            }
+            if !hc_emit_helper_call(c, hname) {
+                return HC_TY_ERR
+            }
+            var guard_ty = hc_ty_rwread_guard(c, pay)
+            if mname == "write" || mname == "try_write" {
+                guard_ty = hc_ty_rwwrite_guard(c, pay)
+            }
+            if is_try {
+                return hc_ty_option(c, guard_ty)
+            }
+            return guard_ty
+        }
+        hc_fail_node(c, node, "RwLock has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    if k == HC_TY_RWREAD_GUARD {
+        if mname == "get" {
+            if argc != 0 {
+                hc_fail_node(c, node, "method 'get' expects 0 argument(s), got " + str(argc))
+                return HC_TY_ERR
+            }
+            let ct = hc_emit_expr(c, recv)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if ct == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
+            a64_ldr_off(a, 0, 0, 16)
+            if hc_ty_is_composite(c, pay) {
+                hc_emit_clone_value(c, pay)
+            }
+            return pay
+        }
+        if mname == "unlock" {
+            if argc != 0 {
+                hc_fail_node(c, node, "method 'unlock' expects 0 argument(s), got " + str(argc))
+                return HC_TY_ERR
+            }
+            let ct = hc_emit_expr(c, recv)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if ct == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
+            if !hc_emit_helper_call(c, "__hc_rwlock_read_unlock") {
+                return HC_TY_ERR
+            }
+            a64_mov_imm(a, 0, 0)
+            return HC_TY_UNIT
+        }
+        hc_fail_node(c, node, "RwReadGuard has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    // RwWriteGuard
+    if mname == "get" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method 'get' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let ct = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ct == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        a64_ldr_off(a, 0, 0, 16)
+        if hc_ty_is_composite(c, pay) {
+            hc_emit_clone_value(c, pay)
+        }
+        return pay
+    }
+    if mname == "set" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'set' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let what = "receiver of mutating method 'set'"
+        if !hc_check_mutable_place(c, recv, node, what, "cannot mutate " + what + ": '", "' is immutable", "' is being iterated over by an active for loop") {
+            return HC_TY_ERR
+        }
+        let ct = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ct == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        let gs = (*c).nslots
+        (*c).nslots = gs + 1
+        hc_store_slot(c, gs, 0)
+        let vnode = ast_get(arena, margs, L_VALUE)
+        let vty = hc_emit_expr_expected(c, vnode, pay)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if vty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_ty_can_assign(c, vty, pay) {
+            hc_fail_node(c, vnode, "type mismatch: expected " + hc_ty_name(c, pay) + ", found " + hc_ty_name(c, vty))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, pay) {
+            if !hc_expr_is_fresh_composite(c, vnode) {
+                hc_emit_clone_value(c, pay)
+            }
+        }
+        if pay == HC_TY_UNIT {
+            a64_mov_imm(a, 0, 0)
+        }
+        hc_load_slot(c, gs, 1)
+        a64_str_off(a, 0, 1, 16)
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    if mname == "unlock" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method 'unlock' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let ct = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ct == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_emit_helper_call(c, "__hc_rwlock_write_unlock") {
+            return HC_TY_ERR
+        }
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    hc_fail_node(c, node, "RwWriteGuard has no method '" + mname + "'")
+    return HC_TY_ERR
+}
+
+unsafe fn hc_emit_condvar_method_call(c: *mut Compiler, node: Int, recv: Int, mname: String, margs: Int, argc: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    if mname == "wait" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'wait' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let ct = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ct == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        let cvs = (*c).nslots
+        (*c).nslots = cvs + 1
+        hc_store_slot(c, cvs, 0)
+        let gnode = ast_get(arena, margs, L_VALUE)
+        let gty = hc_emit_expr(c, gnode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if gty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_ty_is_mutex_guard(c, gty) {
+            hc_fail_node(c, gnode, "Condvar.wait expects a MutexGuard, found " + hc_ty_name(c, gty))
+            return HC_TY_ERR
+        }
+        let gr = hc_ty_resolve(c, gty)
+        let pay = (*c).ty_a[gr]
+        a64_mov_reg(a, 1, 0)
+        hc_load_slot(c, cvs, 0)
+        if !hc_emit_helper_call(c, "__hc_condvar_wait") {
+            return HC_TY_ERR
+        }
+        return hc_ty_mutex_guard(c, pay)
+    }
+    if mname == "notify_one" || mname == "notify_all" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method '" + mname + "' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let ct = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ct == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        var hname = "__hc_condvar_notify_one"
+        if mname == "notify_all" {
+            hname = "__hc_condvar_notify_all"
+        }
+        if !hc_emit_helper_call(c, hname) {
+            return HC_TY_ERR
+        }
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    hc_fail_node(c, node, "Condvar has no method '" + mname + "'")
+    return HC_TY_ERR
+}
+
+unsafe fn hc_emit_once_method_call(c: *mut Compiler, node: Int, recv: Int, mname: String, margs: Int, argc: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    if mname == "call_once" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'call_once' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let ct = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ct == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        let os = (*c).nslots
+        (*c).nslots = os + 1
+        hc_store_slot(c, os, 0)
+        let clnode = ast_get(arena, margs, L_VALUE)
+        var eps: Array<Int> = []
+        let fty = hc_ty_function(c, eps, HC_TY_UNIT)
+        let cty = hc_emit_expr_expected(c, clnode, fty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if cty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_ty_can_assign(c, cty, fty) {
+            hc_fail_node(c, clnode, "type mismatch: expected " + hc_ty_name(c, fty) + ", found " + hc_ty_name(c, cty))
+            return HC_TY_ERR
+        }
+        a64_mov_reg(a, 1, 0)
+        hc_load_slot(c, os, 0)
+        if !hc_emit_helper_call(c, "__hc_once_call_once") {
+            return HC_TY_ERR
+        }
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    if mname == "is_done" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method 'is_done' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let ct = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ct == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_emit_helper_call(c, "__hc_once_is_done") {
+            return HC_TY_ERR
+        }
+        return HC_TY_BOOL
+    }
+    hc_fail_node(c, node, "Once has no method '" + mname + "'")
+    return HC_TY_ERR
+}
+
+unsafe fn hc_emit_sync_method_call(c: *mut Compiler, node: Int, recv: Int, rty: Int, mname: String, margs: Int, argc: Int) -> Int {
+    let k = hc_ty_kind(c, rty)
+    if k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD {
+        return hc_emit_mutex_method_call(c, node, recv, rty, mname, margs, argc)
+    }
+    if k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD {
+        return hc_emit_rwlock_method_call(c, node, recv, rty, mname, margs, argc)
+    }
+    if k == HC_TY_CONDVAR {
+        return hc_emit_condvar_method_call(c, node, recv, mname, margs, argc)
+    }
+    return hc_emit_once_method_call(c, node, recv, mname, margs, argc)
+}
+
+// Try to dispatch an atomic/sync method call; returns the expression type, or
+// -1 when the receiver is not one of those builtins (so the caller continues
+// with the ordinary method dispatch).
+unsafe fn hc_emit_concurrency_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
+    (*c).conc_handled = 0
+    (*c).conc_ret = HC_TY_ERR
+    if (*c).uses_threads == 0 {
+        return 0
+    }
+    let recv = ast_get( (*c).arena, node, EX_A)
+    let mname = hc_str(c, ast_get( (*c).arena, node, EX_OP))
+    let margs = ast_get( (*c).arena, node, EX_ARGS)
+    let argc = ast_list_len( (*c).arena, margs)
+    let rty = hc_peek_expr_type(c, recv)
+    if hc_ty_is_atomic(c, rty) {
+        (*c).conc_ret = hc_emit_atomic_method_call(c, node, recv, rty, mname, margs, argc)
+        (*c).conc_handled = 1
+        return 0
+    }
+    if hc_ty_is_ordering(c, rty) {
+        hc_fail_node(c, node, "Ordering has no method '" + mname + "'")
+        (*c).conc_handled = 1
+        return 0
+    }
+    if hc_ty_is_sync_handle(c, rty) {
+        (*c).conc_ret = hc_emit_sync_method_call(c, node, recv, rty, mname, margs, argc)
+        (*c).conc_handled = 1
+        return 0
+    }
+    return 0
+}
+
 // Channel<T> methods: send/try_send/recv/try_recv/close/is_closed/is_empty/len.
 // The receiver is evaluated first and kept in a frame slot; send/try_send
 // deep-clone composite payloads before calling the runtime helper so channels
 // preserve H value semantics. Unknown methods use the reference wording
 // "Channel has no method '<name>'".
+// Evaluate an atomic ordering argument with the expected Ordering type and
+// validate direct Ordering::X constants against the allowed set. Returns the
+// direct constant value (>=0), -1 for a dynamic expression (its value is left
+// in x0), -2 on an error, or -3 for a Never expression.
+// allowed: 0 = any of the five, 1 = load, 2 = store, 3 = CAS failure.
+unsafe fn hc_emit_atomic_order_arg(c: *mut Compiler, argnode: Int, allowed: Int) -> Int {
+    let oty = hc_ty_ordering(c)
+    let ty = hc_emit_expr_expected(c, argnode, oty)
+    if (*c).failed {
+        return -2
+    }
+    if ty == HC_TY_NEVER {
+        return -3
+    }
+    if ty != oty {
+        hc_fail_node(c, argnode, "type mismatch: expected Ordering, found " + hc_ty_name(c, ty))
+        return -2
+    }
+    let ov = hc_ordering_const_value(c, argnode)
+    if ov >= 0 {
+        var ok = true
+        if allowed == 1 || allowed == 3 {
+            ok = ov == HC_ORDER_RELAXED || ov == HC_ORDER_ACQUIRE || ov == HC_ORDER_SEQCST
+        } else if allowed == 2 {
+            ok = ov == HC_ORDER_RELAXED || ov == HC_ORDER_RELEASE || ov == HC_ORDER_SEQCST
+        }
+        if !ok {
+            let on = hc_ordering_value_name(ov)
+            if allowed == 1 {
+                hc_fail_node(c, argnode, "invalid ordering for atomic load: '" + on + "' (load allows Relaxed, Acquire, or SeqCst)")
+            } else if allowed == 2 {
+                hc_fail_node(c, argnode, "invalid ordering for atomic store: '" + on + "' (store allows Relaxed, Release, or SeqCst)")
+            } else {
+                hc_fail_node(c, argnode, "invalid ordering for compare_exchange failure: '" + on + "' (failure must be Relaxed, Acquire, or SeqCst)")
+            }
+            return -2
+        }
+    }
+    return ov
+}
+
+unsafe fn hc_emit_atomic_method_call(c: *mut Compiler, node: Int, recv: Int, rty: Int, mname: String, margs: Int, argc: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let kind = hc_ty_atomic_kind(c, rty)
+    let aname = hc_atomic_name(kind)
+    let width = hc_atomic_width(kind)
+    let is_bool = kind == HC_ATOMIC_BOOL
+    var elem = HC_TY_INT
+    if is_bool {
+        elem = HC_TY_BOOL
+    }
+    let is_fetch = mname == "fetch_add" || mname == "fetch_sub" || mname == "fetch_and" || mname == "fetch_or" || mname == "fetch_xor"
+    if is_fetch && is_bool {
+        hc_fail_node(c, node, "AtomicBool has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    let is_cas = mname == "compare_exchange" || mname == "compare_exchange_weak"
+    if mname != "load" && mname != "store" && mname != "swap" && !is_fetch && !is_cas {
+        hc_fail_node(c, node, aname + " has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    var need = 1
+    if mname == "store" || mname == "swap" || is_fetch {
+        need = 2
+    } else if is_cas {
+        need = 4
+    }
+    if argc != need {
+        hc_fail_node(c, node, "method '" + mname + "' expects " + str(need) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    // Receiver first, then arguments left-to-right.
+    let cty = hc_emit_expr(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if cty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    let cell_slot = (*c).nslots
+    (*c).nslots = cell_slot + 1
+    hc_store_slot(c, cell_slot, 0)
+    if mname == "load" {
+        let onode = ast_get(arena, margs, L_VALUE)
+        let ov = hc_emit_atomic_order_arg(c, onode, 1)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ov == -3 {
+            return HC_TY_NEVER
+        }
+        a64_mov_reg(a, 2, 0)
+        hc_load_slot(c, cell_slot, 0)
+        a64_mov_imm(a, 1, width)
+        if !hc_emit_helper_call(c, "__hc_atomic_load") {
+            return HC_TY_ERR
+        }
+        if is_bool {
+            return HC_TY_BOOL
+        }
+        return HC_TY_INT
+    }
+    if mname == "store" {
+        let vnode = ast_get(arena, margs, L_VALUE)
+        let onode = ast_get(arena, ast_get(arena, margs, L_NEXT), L_VALUE)
+        let vty = hc_emit_expr_expected(c, vnode, elem)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if vty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_ty_can_assign(c, vty, elem) {
+            hc_fail_node(c, vnode, "type mismatch: expected " + hc_ty_name(c, elem) + ", found " + hc_ty_name(c, vty))
+            return HC_TY_ERR
+        }
+        let vs = (*c).nslots
+        (*c).nslots = vs + 1
+        hc_store_slot(c, vs, 0)
+        let ov = hc_emit_atomic_order_arg(c, onode, 2)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ov == -3 {
+            return HC_TY_NEVER
+        }
+        a64_mov_reg(a, 3, 0)
+        hc_load_slot(c, vs, 2)
+        hc_load_slot(c, cell_slot, 0)
+        a64_mov_imm(a, 1, width)
+        if !hc_emit_helper_call(c, "__hc_atomic_store") {
+            return HC_TY_ERR
+        }
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
+    if mname == "swap" || is_fetch {
+        let vnode = ast_get(arena, margs, L_VALUE)
+        let onode = ast_get(arena, ast_get(arena, margs, L_NEXT), L_VALUE)
+        let vty = hc_emit_expr_expected(c, vnode, elem)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if vty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_ty_can_assign(c, vty, elem) {
+            hc_fail_node(c, vnode, "type mismatch: expected " + hc_ty_name(c, elem) + ", found " + hc_ty_name(c, vty))
+            return HC_TY_ERR
+        }
+        let vs = (*c).nslots
+        (*c).nslots = vs + 1
+        hc_store_slot(c, vs, 0)
+        let ov = hc_emit_atomic_order_arg(c, onode, 0)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ov == -3 {
+            return HC_TY_NEVER
+        }
+        a64_mov_reg(a, 4, 0)
+        hc_load_slot(c, vs, 3)
+        var op = 0
+        if mname == "fetch_add" {
+            op = 1
+        } else if mname == "fetch_sub" {
+            op = 2
+        } else if mname == "fetch_and" {
+            op = 3
+        } else if mname == "fetch_or" {
+            op = 4
+        } else if mname == "fetch_xor" {
+            op = 5
+        }
+        a64_mov_imm(a, 2, op)
+        a64_mov_imm(a, 1, width)
+        hc_load_slot(c, cell_slot, 0)
+        if !hc_emit_helper_call(c, "__hc_atomic_rmw") {
+            return HC_TY_ERR
+        }
+        if is_bool {
+            return HC_TY_BOOL
+        }
+        return HC_TY_INT
+    }
+    // compare_exchange / compare_exchange_weak
+    let curnode = ast_get(arena, margs, L_VALUE)
+    let newnode = ast_get(arena, ast_get(arena, margs, L_NEXT), L_VALUE)
+    let succnode = ast_get(arena, ast_get(arena, ast_get(arena, margs, L_NEXT), L_NEXT), L_VALUE)
+    let failnode = ast_get(arena, ast_get(arena, ast_get(arena, ast_get(arena, margs, L_NEXT), L_NEXT), L_NEXT), L_VALUE)
+    let curty = hc_emit_expr_expected(c, curnode, elem)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if curty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if !hc_ty_can_assign(c, curty, elem) {
+        hc_fail_node(c, curnode, "type mismatch: expected " + hc_ty_name(c, elem) + ", found " + hc_ty_name(c, curty))
+        return HC_TY_ERR
+    }
+    let curs = (*c).nslots
+    (*c).nslots = curs + 1
+    hc_store_slot(c, curs, 0)
+    let newty = hc_emit_expr_expected(c, newnode, elem)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if newty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if !hc_ty_can_assign(c, newty, elem) {
+        hc_fail_node(c, newnode, "type mismatch: expected " + hc_ty_name(c, elem) + ", found " + hc_ty_name(c, newty))
+        return HC_TY_ERR
+    }
+    let news = (*c).nslots
+    (*c).nslots = news + 1
+    hc_store_slot(c, news, 0)
+    let succov = hc_emit_atomic_order_arg(c, succnode, 0)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if succov == -3 {
+        return HC_TY_NEVER
+    }
+    let succs = (*c).nslots
+    (*c).nslots = succs + 1
+    hc_store_slot(c, succs, 0)
+    let failov = hc_emit_atomic_order_arg(c, failnode, 3)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if failov == -3 {
+        return HC_TY_NEVER
+    }
+    if succov >= 0 && failov >= 0 {
+        var ok = true
+        if failov == HC_ORDER_ACQUIRE {
+            ok = succov == HC_ORDER_ACQUIRE || succov == HC_ORDER_RELEASE || succov == HC_ORDER_ACQREL || succov == HC_ORDER_SEQCST
+        } else if failov == HC_ORDER_SEQCST {
+            ok = succov == HC_ORDER_SEQCST
+        }
+        if !ok {
+            hc_fail_node(c, failnode, "failure ordering '" + hc_ordering_value_name(failov) + "' cannot be stronger than success ordering '" + hc_ordering_value_name(succov) + "'")
+            return HC_TY_ERR
+        }
+    }
+    let fails = (*c).nslots
+    (*c).nslots = fails + 1
+    hc_store_slot(c, fails, 0)
+    hc_load_slot(c, fails, 5)
+    hc_load_slot(c, succs, 4)
+    hc_load_slot(c, news, 3)
+    hc_load_slot(c, curs, 2)
+    a64_mov_imm(a, 1, width)
+    hc_load_slot(c, cell_slot, 0)
+    if !hc_emit_helper_call(c, "__hc_atomic_cas") {
+        return HC_TY_ERR
+    }
+    return hc_ty_result(c, elem, elem)
+}
+
 unsafe fn hc_emit_channel_method_call(c: *mut Compiler, node: Int, recv: Int, rty: Int, mname: String, margs: Int, argc: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -16574,6 +18463,60 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     if name == "sleep_ms" {
         return hc_emit_sleep_ms_call(c, node, args)
     }
+    if name == "Mutex::new" || name == "RwLock::new" {
+        let n1 = ast_list_len(arena, args)
+        if n1 != 1 {
+            var pre1 = "Mutex"
+            if name == "RwLock::new" {
+                pre1 = "RwLock"
+            }
+            hc_fail_node(c, node, pre1 + "::new expects 1 argument, got " + str(n1))
+            return HC_TY_ERR
+        }
+        if name == "Mutex::new" {
+            return hc_emit_sync_payload_new(c, node, args, expected_ty, 0)
+        }
+        return hc_emit_sync_payload_new(c, node, args, expected_ty, 1)
+    }
+    if name == "Condvar::new" || name == "Once::new" {
+        return hc_emit_sync_unit_new(c, node, args, name == "Once::new")
+    }
+    if name == "AtomicBool::new" || name == "AtomicU8::new" || name == "AtomicU16::new" || name == "AtomicU32::new" || name == "AtomicU64::new" || name == "AtomicUsize::new" {
+        var aq = ""
+        var at = ""
+        if hc_path_split(c, name, addr_of_mut(aq), addr_of_mut(at)) {
+            let ak = hc_atomic_kind_from_name(aq)
+            if ak >= 0 {
+                return hc_emit_atomic_new_call(c, node, args, ak, name)
+            }
+        }
+    }
+    if name == "fence" || name == "compiler_fence" {
+        return hc_emit_fence_call(c, node, name, args)
+    }
+    if name == "now_ms" || name == "monotonic_ms" || name == "clock" {
+        let argc_t = ast_list_len(arena, args)
+        if argc_t != 0 {
+            hc_fail_node(c, node, "builtin '" + name + "' expects 0 argument(s), got " + str(argc_t))
+            return HC_TY_ERR
+        }
+        if name == "now_ms" {
+            if !hc_emit_helper_call(c, "__hc_time_now_ms") {
+                return HC_TY_ERR
+            }
+            return HC_TY_INT
+        }
+        if name == "monotonic_ms" {
+            if !hc_emit_helper_call(c, "__hc_time_monotonic_ms") {
+                return HC_TY_ERR
+            }
+            return HC_TY_INT
+        }
+        if !hc_emit_helper_call(c, "__hc_time_clock") {
+            return HC_TY_ERR
+        }
+        return HC_TY_FLOAT
+    }
     if name == "Set::new" {
         return hc_emit_set_new(c, node, expected_ty, args, ast_get(arena, node, EX_CALL_TYPE_ARGS))
     }
@@ -16591,6 +18534,9 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     }
     if name == "Box::new" && hc_builtin_box_available(c) {
         return hc_emit_box_value_new(c, node, args, HC_TY_ERR)
+    }
+    if hc_reject_bad_concurrency_static(c, node, name) {
+        return HC_TY_ERR
     }
     if name.contains("::") {
         var ghead0 = ""
@@ -17102,6 +19048,9 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     if name == "filled_array" {
         return hc_emit_filled_array(c, node, HC_TY_ERR)
     }
+    if name == "__hc_atomic_load_raw" || name == "__hc_atomic_store_raw" || name == "__hc_atomic_rmw_raw" || name == "__hc_atomic_cas_raw" || name == "__hc_atomic_cas_try_raw" || name == "__hc_tpidr_el0" || name == "__hc_clock_epoch_addr" {
+        return hc_emit_atomic_builtin_call(c, node, name, args)
+    }
     if name == "__hc_initial_sp" || name == "__hc_syscall" || name == "__hc_alloc" || name == "__hc_load_u8" || name == "__hc_load_u64" || name == "__hc_store_u8" || name == "__hc_store_u64" || name == "__hc_str_data" || name == "__hc_str_from_buf" || name == "__hc_ok_unit" || name == "__hc_call_fn1" || name == "__hc_call_fn2" || name == "__hc_call_addr1" || name == "__hc_call_addr2" || name == "__hc_spin_lock" || name == "__hc_spin_unlock" {
         return hc_emit_internal_builtin_call(c, node, name, args)
     }
@@ -17145,7 +19094,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
                 return HC_TY_ERR
             }
             if !hc_ty_can_assign(c, aty, pty) && aty != HC_TY_NEVER {
-                hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + name + "': expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
+                hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
                 return HC_TY_ERR
             }
             a64_str_pre_sp(a, 0)
@@ -17181,7 +19130,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
             return HC_TY_ERR
         }
         if !hc_ty_can_assign(c, aty, pty) && aty != HC_TY_NEVER {
-            hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + name + "': expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
+            hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
             return HC_TY_ERR
         }
         hc_store_slot(c, arg_base + k, 0)
@@ -17511,7 +19460,7 @@ unsafe fn hc_ty_eq_ok(c: *mut Compiler, ty: Int, depth: Int) -> Bool {
     if k == HC_TY_DYN {
         return true
     }
-    if k == HC_TY_CHANNEL || k == HC_TY_JOIN {
+    if k == HC_TY_CHANNEL || k == HC_TY_JOIN || k == HC_TY_ATOMIC || k == HC_TY_ORDERING || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD || k == HC_TY_CONDVAR || k == HC_TY_ONCE {
         return false
     }
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER {
@@ -21244,6 +23193,9 @@ unsafe fn hc_builtin_method_precedence(c: *mut Compiler, rty: Int, mname: String
     if k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER {
         return true
     }
+    if hc_ty_is_atomic(c, rty) || hc_ty_is_ordering(c, rty) || hc_ty_is_sync_handle(c, rty) {
+        return true
+    }
     return false
 }
 
@@ -21663,6 +23615,10 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> 
     let mname = hc_str(c, ast_get(arena, node, EX_OP))
     let margs = ast_get(arena, node, EX_ARGS)
     let argc = ast_list_len(arena, margs)
+    hc_emit_concurrency_method_call(c, node, expected_ty)
+    if (*c).conc_handled != 0 {
+        return (*c).conc_ret
+    }
     // Shared-handle built-ins: Channel<T> and JoinHandle dispatch before
     // trait/inherent/collection method lookup.
     if mname == "send" || mname == "try_send" || mname == "recv" || mname == "try_recv" || mname == "close" || mname == "is_closed" || mname == "is_empty" || mname == "len" || mname == "join" {
@@ -24126,6 +26082,10 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         (*c).rt_panic_dyn = thread_common
         (*c).rt_thread_join = hc_rt_thread_join(a, thread_common)
         (*c).rt_sleep_ms = hc_rt_sleep_ms(a)
+        (*c).rt_atomic_load = hc_rt_atomic_load(a)
+        (*c).rt_atomic_store = hc_rt_atomic_store(a)
+        (*c).rt_atomic_rmw = hc_rt_atomic_rmw(a)
+        (*c).rt_atomic_cas = hc_rt_atomic_cas(a)
     } else {
         (*c).rt_panic_dyn = hc_rt_panic_dyn(a)
     }
@@ -24702,7 +26662,7 @@ fn hc_source_uses_threads(src: String) -> Bool {
                 }
             }
             let word = src.slice(i, j)
-            if word == "spawn" || word == "channel" || word == "Channel" || word == "JoinHandle" || word == "sleep_ms" {
+            if word == "spawn" || word == "channel" || word == "Channel" || word == "JoinHandle" || word == "sleep_ms" || word == "now_ms" || word == "monotonic_ms" || word == "clock" || word == "fence" || word == "compiler_fence" || word == "AtomicBool" || word == "AtomicU8" || word == "AtomicU16" || word == "AtomicU32" || word == "AtomicU64" || word == "AtomicUsize" || word == "Ordering" || word == "Mutex" || word == "MutexGuard" || word == "RwLock" || word == "RwReadGuard" || word == "RwWriteGuard" || word == "Condvar" || word == "Once" {
                 return true
             }
             i = j
@@ -24870,6 +26830,8 @@ fn main() -> Int {
         if use_threads != 0 {
             merged += "\n"
             merged += HC_RUNTIME_EXT_THREAD_SRC
+            merged += "\n"
+            merged += HC_RUNTIME_EXT_SYNC_SRC
         }
     }
     merged += "\n"
@@ -25044,6 +27006,8 @@ fn main() -> Int {
         uses_threads: use_threads,
         col_dispatch_handled: 0,
         col_dispatch_ret: 0,
+        conc_handled: 0,
+        conc_ret: 0,
         iter_cb_mode: 0,
         trait_names: [],
         trait_decls: [],
@@ -25113,6 +27077,10 @@ fn main() -> Int {
         rt_thread_spawn: 0,
         rt_thread_join: 0,
         rt_sleep_ms: 0,
+        rt_atomic_load: 0,
+        rt_atomic_store: 0,
+        rt_atomic_rmw: 0,
+        rt_atomic_cas: 0,
         rt_raw_alloc: 0,
         rt_raw_free: 0,
         rt_fmod: 0,

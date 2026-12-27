@@ -1,0 +1,8 @@
+struct W {
+    m: Mutex<Int>
+    }
+
+fn main() {
+    let w = W { m: Mutex::new(1) }
+    println("{}", w)
+}

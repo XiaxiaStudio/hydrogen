@@ -2,6 +2,23 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.14 M2 atomics 与同步原语（2026-12-27）
+
+### Added / Changed
+
+- **Atomics**：AtomicBool/AtomicU8/AtomicU16/AtomicU32/AtomicU64/AtomicUsize（8 字节 GC 共享 cell）；`new/load/store/swap/compare_exchange/compare_exchange_weak/fetch_add/sub/and/or/xor`；精确宽度截断/零扩展/回绕（U64 负位型、AtomicBool 0/1；AtomicBool 拒绝 fetch_*）；共享句柄可放入 struct/泛型 struct/泛型函数/Array/Map/Box/Option/闭包/dyn payload/递归 `Mutex<Option<Node>>`；CAS Result 契约与 CAS-loop/spinlock 线程压力；LDR/LDAR/STLR + LDXR/STXR + DMB ISH/ISHLD/ISHST；安全操作（无需 unsafe）；不可打印/不可比较、拒绝作 Set 元素/Map 键；const 含 atomics 拒绝（含推断初始化）。
+- **Ordering/fence**：Ordering 标量类型与五常量（表达式/值/struct 字段/`const O: Ordering`/动态参数）；非法 ordering 的静态与运行时诊断/panic 文案；`fence`/`compiler_fence` 全部 ordering。
+- **Mutex<T>/MutexGuard<T>**：`new` 期望类型驱动 payload 推断/深克隆；`lock/try_lock/with`；guard `get/set/unlock`、guard 拷贝/别名、`set` 变异接收者检查；payload 支持 Unit/Float/String/Option/Array/Box/struct/泛型/dyn/Atomic/Ordering；futex 锁 + 自死锁检测与精确 deadlock/unlock panic；`with` 闭包 panic 时锁保持持有。
+- **RwLock<T>/RwReadGuard/RwWriteGuard**：`new/read/write/try_read/try_write`；guard `get/set/unlock`；并发读者+写者排他；try 状态语义；非法 read-after-write/unlock panic 文案；共享句柄/别名。
+- **Condvar**：`new/wait/notify_one/notify_all`；mutex 释放/重获 + futex 序列协议、predicate 循环、多等待者唤醒、guard 类型检查。
+- **Once**：`new/call_once/is_done`；并发 claim/wait/done、重复调用抑制、初始化 panic 保持 running 状态。
+- **时间内建**：`now_ms`/`monotonic_ms`/`clock`（lazy epoch 存 GC 元数据尾）与既有 `sleep_ms`；仅时间源码也会选入并发运行时。
+- **运行期/GC**：原子/同步 cell 为 GC 堆块（8/32/24/16 字节）；sync helper 用 TPIDR owner id（+1）+ futex；沿用 worker 存活不 GC、join 后恢复；递归类型经 Mutex/RwLock/guard/Atomic/Ordering 允许；guard/atomic handles 浅拷贝；dyn payload 含 handle 显示 `<unprintable>` 且不可比较。
+- **测试**：18 正夹具 + 42 负夹具（145 新 fixture 文件，60 新 `.hydro`）；`run_hc_checks.py` **1437/1437**（1263+18×5+42×2）；fmt selfhost/src+tests/selfhost/hc **462**（全仓 1316）；M1 全语料 **1312/1312**（lexer 21/21、parser 4/4、AST 4/4、check 330+1312）；`run_tests.py` 618/618；tooling 46/46；diag 375；fuzz 300。上游原子/同步 11/11 运行夹具匹配；累计目标运行夹具 29/29（11 新 + thread/channel/iterator/dyn 18）；21/21 原子/同步 compile_fail 匹配。
+- **自编译/门禁**：v1.4.13 bootstrap `hc-aarch64-linux`（7b9572aa）→ **fix1==fix2 2,648,745 B、sha256 `70b45a2b3cfb15271fddc41cf00cc8a9eeeae1f914556611ed5acf9b31d3e282`**（87.31s/87.23s）；v1.4.12 固定种子 → 同 sha 88.25s（CI 兼容）；官方 `--hc /tmp/hc-aarch64-linux --with-stage1` 全通过（stage0/stage1 check_dump 同 sha `9fb9d5359e276e4fe84eba15bec0a0cecd8e37e6b323de295e78a2e0daebc570`，1,968,987 B，330+1312）。
+- **限制**：`#[panic_handler]`/`#[global_allocator]`/内建 `Allocator` trait/hooks 延后；锁 poisoning、timed Condvar wait、AtomicI*/AtomicPtr、wait/wake/fetch_min/max 不在参考面/范围外；`const Channel<T>`/`const JoinHandle` 仍不支持；无类型 `Mutex::new(Option::None)` 沿用既有 Option 推断文案差异；混合多 handles 结构格式化字段选择与参考有差异；线程栈保持映射；FFI、CLI/工具链、x86_64/Windows、M3 2.0 增量与既有预编译二进制为 C++ 参考等限制不变。
+- 发布：待 `v1.4.14` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+
 ## 1.4.13 M2 并发运行时：spawn/JoinHandle 与 Channel<T>（2026-12-27）
 
 ### Added / Changed

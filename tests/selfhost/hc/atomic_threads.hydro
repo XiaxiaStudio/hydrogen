@@ -1,0 +1,58 @@
+fn main() {
+    let c = AtomicUsize::new(100)
+    var hs: Array<JoinHandle> = []
+    for w in 0..4 {
+        hs.push(spawn(|| {
+                for i in 0..250 {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+                for i in 0..50 {
+                    c.fetch_sub(1, Ordering::Relaxed);
+                }
+            }))
+    }
+    for h in hs { h.join() }
+    println("counter {}", c.load(Ordering::SeqCst))
+
+    let lock = AtomicBool::new(false)
+    let body = AtomicUsize::new(0)
+    var ws: Array<JoinHandle> = []
+    for w in 0..4 {
+        ws.push(spawn(|| {
+                for i in 0..100 {
+                    var got = false
+                    while !got {
+                        let r = lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                        match r {
+                            Result::Ok(v) => { got = true }
+                            Result::Err(v) => {}
+                        }
+                    }
+                    body.fetch_add(1, Ordering::Relaxed);
+                    lock.store(false, Ordering::Release)
+                }
+            }))
+    }
+    for h in ws { h.join() }
+    println("spin {}", body.load(Ordering::SeqCst))
+
+    let next = AtomicU32::new(0)
+    var cs: Array<JoinHandle> = []
+    for w in 0..3 {
+        cs.push(spawn(|| {
+                for i in 0..200 {
+                    var done = false
+                    while !done {
+                        let cur = next.load(Ordering::Relaxed)
+                        let r = next.compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+                        match r {
+                            Result::Ok(v) => { done = true }
+                            Result::Err(v) => {}
+                        }
+                    }
+                }
+            }))
+    }
+    for h in cs { h.join() }
+    println("cas {}", next.load(Ordering::SeqCst))
+}

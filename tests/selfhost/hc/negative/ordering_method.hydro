@@ -1,0 +1,4 @@
+fn main() {
+    let x = Ordering::Relaxed
+    x.load(Ordering::Relaxed)
+}

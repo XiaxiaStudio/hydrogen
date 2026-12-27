@@ -1,0 +1,1 @@
+type 'Ordering' has no associated constant 'Fast' (expected Relaxed, Acquire, Release, AcqRel, or SeqCst)

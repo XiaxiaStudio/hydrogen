@@ -1,0 +1,6 @@
+fn main() {
+    let a = AtomicU32::new(1)
+    let o: Ordering = Ordering::Release
+    let v = a.load(o)
+    println("{}", v)
+}

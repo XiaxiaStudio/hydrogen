@@ -1,0 +1,87 @@
+fn bump(m: Mutex<Int>, n: Int) {
+    for i in 0..n {
+        let _v = m.with(|v| v + 1)
+    }
+}
+
+fn nothing() {}
+
+fn make<T>(v: T) -> Mutex<T> {
+    return Mutex::new(v)
+}
+
+fn with_lock<T>(m: Mutex<T>, f: fn (T) -> T) -> T {
+    return m.with(f)
+}
+
+fn main() {
+    let m = Mutex::new(0)
+    let done: Channel<Int> = channel()
+    var hs: Array<JoinHandle> = []
+    for w in 0..4 {
+        let id = w
+        hs.push(spawn(|| {
+                bump(m, 100)
+                var g = m.lock()
+                g.set(g.get() + 10)
+                g.unlock()
+                done.send(id)
+            }))
+    }
+    bump(m, 50)
+    var notified = 0
+    for i in 0..4 {
+        let _id = done.recv()
+        notified += 1
+    }
+    for h in hs { h.join() }
+    println("workers={} counter={}", notified, m.with(|v| v))
+
+    var g = m.lock()
+    println("try_while_locked={} {}", m.try_lock().is_none(), m.try_lock().is_none())
+    g.set(g.get() + 1)
+    println("guard={}", g.get())
+    g.unlock()
+    let tried = m.try_lock()
+    println("try_after={}", tried.is_some())
+    var tg = tried.unwrap()
+    tg.set(tg.get() * 2)
+    tg.unlock()
+    println("doubled={}", m.with(|v| v))
+
+    let alias = m
+    let newv = alias.with(|v| v + 5)
+    println("alias={} returned={}", m.with(|v| v), newv)
+
+    let mf: Mutex<Float> = Mutex::new(1.5)
+    let mv = mf.with(|v| v * 2.0)
+    var gf = mf.lock()
+    let fv = gf.get()
+    gf.set(fv + 0.25)
+    gf.unlock()
+    println("float={} returned={} now={}", fv, mv, mf.with(|v| v))
+
+    let ma = Mutex::new( [1, 2])
+    var ga = ma.lock()
+    var arr = ga.get()
+    arr.push(3)
+    ga.set(arr)
+    ga.unlock()
+    let arr2 = ma.with(|a| {
+            var b = a
+            b.push(4)
+            b
+        })
+    println("array={} returned={}", ma.with(|a| a), arr2)
+
+    let mp = Mutex::new("s")
+    let rp = with_lock(mp, |v| v + "!")
+    println("string={} ret={}", mp.with(|v| v), rp)
+
+    let mu = Mutex::new(nothing())
+    var gu = mu.lock()
+    let _u = gu.get()
+    gu.set(nothing())
+    gu.unlock()
+    println("unit={}", mu.with(|u| { nothing() }))
+}

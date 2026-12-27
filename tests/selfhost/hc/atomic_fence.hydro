@@ -1,0 +1,52 @@
+fn main() {
+    let payload = AtomicU64::new(0)
+    let ready = AtomicBool::new(false)
+    let producer = spawn(|| {
+            payload.store(1234567890123, Ordering::Relaxed)
+            ready.store(true, Ordering::Release)
+        })
+    while !ready.load(Ordering::Acquire) {}
+    println("handshake {} {}", payload.load(Ordering::Relaxed), ready.load(Ordering::Relaxed))
+    producer.join()
+
+    let data2 = AtomicU32::new(0)
+    let flag2 = AtomicBool::new(false)
+    let maker = spawn(|| {
+            data2.store(777, Ordering::Relaxed)
+            fence(Ordering::Release)
+            flag2.store(true, Ordering::Relaxed)
+        })
+    while !flag2.load(Ordering::Relaxed) {}
+    fence(Ordering::Acquire)
+    println("fence handshake {} {}", data2.load(Ordering::Relaxed), flag2.load(Ordering::Relaxed))
+    maker.join()
+
+    fence(Ordering::Relaxed)
+    fence(Ordering::Acquire)
+    fence(Ordering::Release)
+    fence(Ordering::AcqRel)
+    fence(Ordering::SeqCst)
+    compiler_fence(Ordering::Relaxed)
+    compiler_fence(Ordering::Acquire)
+    compiler_fence(Ordering::Release)
+    compiler_fence(Ordering::AcqRel)
+    compiler_fence(Ordering::SeqCst)
+    let o1: Ordering = Ordering::Release
+    let o2: Ordering = Ordering::Acquire
+    fence(o1)
+    fence(o2)
+    compiler_fence(o1)
+    println("fences ok")
+
+    let shared = AtomicUsize::new(0)
+    var ts: Array<JoinHandle> = []
+    for w in 0..3 {
+        ts.push(spawn(|| {
+                for i in 0..100 {
+                    shared.fetch_add(1, Ordering::SeqCst);
+                }
+            }))
+    }
+    for h in ts { h.join() }
+    println("seqcst {}", shared.load(Ordering::SeqCst))
+}

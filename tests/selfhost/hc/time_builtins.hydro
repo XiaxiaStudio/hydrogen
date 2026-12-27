@@ -1,0 +1,15 @@
+fn main() {
+    let a = now_ms()
+    let b = monotonic_ms()
+    let c = clock()
+    sleep_ms(10)
+    let a2 = now_ms()
+    let b2 = monotonic_ms()
+    let c2 = clock()
+    println("now_pos={}", a > 0)
+    println("mono_pos={}", b > 0)
+    println("clock_first={}", c >= 0.0 && c < 10.0)
+    println("now_inc={}", a2 >= a)
+    println("mono_inc={}", b2 >= b)
+    println("clock_inc={}", c2 > c)
+}

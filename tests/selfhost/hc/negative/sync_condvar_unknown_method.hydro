@@ -1,0 +1,4 @@
+fn main() {
+    let cv = Condvar::new()
+    let x = cv.foo()
+}

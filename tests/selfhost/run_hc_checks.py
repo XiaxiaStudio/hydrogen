@@ -52,8 +52,8 @@ check-corpus inputs:
     inherent/other-trait/static calls, ordering, Map keys, dyn impl targets and
     receiver mutation. Supertraits, generic trait declarations, associated type
     defaults, and `const dyn Trait` remain deferred (the shared parser rejects
-    the first three; hc constants remain limited to Int/Bool/String), as do the
-    builtin Allocator hooks used by some upstream fixtures.
+    the first three; hc constants remain limited to Int/Bool/String/Ordering),
+    as do the builtin Allocator hooks used by some upstream fixtures.
   * fixtures cover H concurrency part 1: `spawn`/`JoinHandle` (named function
     values, closures and captures, nested spawn/join, join twice, handles in
     Array/Option/Map/Box/struct, worker panic propagation incl. dynamic panic
@@ -69,11 +69,39 @@ check-corpus inputs:
     recv arity and payload types, unknown Channel/JoinHandle methods,
     spawn argument/arity/return type, formatting, equality, Set/Map-key
     restrictions, generic type arguments, recursive Channel types, sleep_ms
-    argument types and channel().send() without type context. Atomics,
-    Ordering/fence, Mutex/RwLock/Condvar/Once and Allocator hooks remain
-    deferred to task 82; `const Channel`/`const JoinHandle` (reference accepts
-    these, hc constants are Int/Bool/String) and `now_ms`/`monotonic_ms`/`clock`
-    remain deferred; `sleep_ms` is implemented for the thread/channel fixtures.
+    argument types and channel().send() without type context. `const Channel`/
+    `const JoinHandle` (reference accepts these; hc constants are Int/Bool/
+    String/Ordering) and lock poisoning remain deferred.
+  * fixtures cover H concurrency part 2: `AtomicBool`/`AtomicU8`/`AtomicU16`/
+    `AtomicU32`/`AtomicU64`/`AtomicUsize` (new/load/store/swap/
+    compare_exchange(-weak)/fetch_add/sub/and/or/xor with width truncation,
+    zero-extension and wrapping incl. AtomicBool CAS/swap, shared handle
+    semantics in structs/generic structs/generic functions/Array/Map/Box/
+    Option/closure/dyn and recursive `Mutex<Option<Node>>` types, sequential
+    consistency and acquire/release handshakes, spinlock and CAS-loop thread
+    stress); `Ordering` values/constants (including `const O: Ordering`, struct
+    fields and dynamic ordering arguments), `fence`/`compiler_fence` with all
+    five orderings and dynamic expressions, and runtime validation of invalid
+    dynamic load/failure/strength orderings; `Mutex<T>`/`MutexGuard<T>`
+    (new/with/lock/try_lock/get/set/unlock, RAII-scope unlock, guard copies and
+    aliases, Unit/Float/String/Option/Array/Box/struct/generic/dyn payloads,
+    multi-thread counters); `RwLock<T>`/read/write guards (concurrent readers,
+    writer exclusion, try_read/try_write, illegal self-deadlock/unlock panics);
+    `Condvar` (wait/notify_one/notify_all predicate loops and close wakeups);
+    `Once` (concurrent call_once, is_done, repeated initialization suppression);
+    worker/main panic exit/stderr goldens for mutex/rwlock deadlocks and unlock
+    misuse; GC stress with atomic/sync cells and workers alive/after join;
+    `now_ms`/`monotonic_ms`/`clock`/`sleep_ms` time checks. Negative
+    diagnostics cover invalid direct orderings, AtomicBool fetch rejection,
+    unknown methods, const atomic-containing types (annotated and inferred),
+    argument type mismatches, atomic/sync formatting/equality/Set/Map-key
+    restrictions, static constructor/method misuse, bare constructor values,
+    Ordering constants/methods/formatting/equality, fence argument type,
+    sync constructor arity, Mutex/RwLock/guard/Condvar/Once misuse and
+    immutable guard set. `#[panic_handler]`, `#[global_allocator]`/`Allocator`
+    hooks and the remaining raw_alloc bootstrap surface are deferred to the
+    next task; lock poisoning, timed Condvar waits and `AtomicI*`/`AtomicPtr`
+    remain out of scope.
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
     adjacent `.needle` file (used for self/immutability, alias,

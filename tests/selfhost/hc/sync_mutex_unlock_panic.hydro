@@ -1,0 +1,6 @@
+fn main() {
+    let m = Mutex::new(1)
+    let g = m.lock()
+    g.unlock()
+    g.unlock()
+}

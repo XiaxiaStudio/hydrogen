@@ -1,0 +1,1 @@
+invalid ordering for atomic store: 'Acquire' (store allows Relaxed, Release, or SeqCst)

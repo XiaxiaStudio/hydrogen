@@ -1,0 +1,6 @@
+fn main() {
+    let rw = RwLock::new(1)
+    let g = rw.write()
+    let r = rw.read()
+    println("{}", r.get())
+}

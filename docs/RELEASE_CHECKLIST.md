@@ -3,6 +3,16 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.14 M2：atomics 与同步原语（2026-12-27）
+
+- [x] 版本号同步 `1.4.13` → `1.4.14`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：Atomic*/Ordering/fence/compiler_fence、Mutex<T>/MutexGuard、RwLock<T>/读写 guards、Condvar、Once、now_ms/monotonic_ms/clock；18 正 +42 负夹具；`hc.hydro` 27161 行、`a64.hydro` 729 行、`hc_rt.hydro` 2517 行、`hc_runtime_src.hydro` 33 行/178.6KB。
+- [x] 验证：`run_hc_checks.py` **1437/1437**（`--compiler /tmp/hbuild1413/hydrogen`）；fmt 462（全仓 1316）；M1 语料 **1312/1312**；run_tests 618/618；tooling 46/46；check_dump 同 sha `9fb9d535…`（1,968,987 B，stage0/stage1 一致，330/330+1312/1312）；fixpoint fix1==fix2（2,648,745 B sha `70b45a2b…`，87.31s/87.23s；v1.4.12 种子同 sha 88.25s）；官方 bootstrap 门禁（v1.4.13 与 v1.4.12 种子）全通过。
+- [x] 上游原子/同步 11/11 运行夹具、累计目标 29/29、compile_fail 21/21 匹配。
+- [ ] 发布：`v1.4.14` tag 触发 npm 1.4.14 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
+- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
+- [ ] registry 安装验证：待 `v1.4.14` 发布后执行。
+
 ## 1.4.13 M2：线程与 Channel（2026-12-27）
 
 - [x] 版本号同步 `1.4.12` → `1.4.13`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

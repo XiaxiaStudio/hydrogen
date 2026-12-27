@@ -117,6 +117,7 @@ const HC_GC_OFF_FLAGS = 24
 const HC_GC_OFF_THREADS = 8500000
 const HC_GC_OFF_ALLOC_LOCK = 8500008
 const HC_GC_OFF_BUMP = 8500016
+const HC_GC_OFF_CLOCK_START = 8500024
 // ThreadState layout (GC-managed 128-byte block). The closure and error are
 // H strings/function values (GC pointers); the remaining words are machine
 // state (initial stack pointer, saved frame registers, stack mapping, tid).
@@ -2382,6 +2383,135 @@ fn hc_rt_sleep_ms(a: *mut Asm) -> Int {
     let nonpos = a64_here(a)
     a64_patch_bcond(a, b_nonpos, nonpos, 13)
     a64_mov_imm(a, 0, 0)
+    a64_ret(a)
+    return start
+}
+
+// ---------------------------------------------------------------------------
+// Atomic machine helpers (emitted for concurrency programs; called from the
+// H helper extension via internal builtins). All cells are 8-byte aligned
+// GC-heap words allocated by __hc_atomic_new. Width truncation/zero-extension
+// and ordering validation are performed in the H wrappers; these helpers
+// operate on the full 64-bit word and use the ARMv8 LSE-free exclusive/barrier
+// scheme (LDR/LDAR/STLR + LDXR/STXR with DMB ISH for SeqCst). Using 64-bit
+// exclusive accesses for every atomic width is sound because each Atomic*
+// owns a dedicated 8-byte cell and never overlaps another atomic.
+//   hc_rt_atomic_load(x0=addr, x1=mode 0=relaxed/1=acquire/2=seqcst) -> x0
+fn hc_rt_atomic_load(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_cmp_imm(a, 1, 0)
+    let b_relaxed = a64_bcond_ph(a, 0)
+    a64_ldar(a, 0, 0)
+    a64_cmp_imm(a, 1, 2)
+    let b_no_dmb = a64_bcond_ph(a, 1)
+    a64_dmb_ish(a)
+    let seq_done = a64_here(a)
+    a64_patch_bcond(a, b_no_dmb, seq_done, 1)
+    let b_end = a64_b_ph(a)
+    let relaxed = a64_here(a)
+    a64_patch_bcond(a, b_relaxed, relaxed, 0)
+    a64_ldr_off(a, 0, 0, 0)
+    let end = a64_here(a)
+    a64_patch_b(a, b_end, end)
+    a64_ret(a)
+    return start
+}
+
+// hc_rt_atomic_store(x0=addr, x1=value, x2=mode 0=relaxed/1=release/2=seqcst)
+fn hc_rt_atomic_store(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_cmp_imm(a, 2, 0)
+    let b_relaxed = a64_bcond_ph(a, 0)
+    a64_stlr(a, 1, 0)
+    a64_cmp_imm(a, 2, 2)
+    let b_no_dmb = a64_bcond_ph(a, 1)
+    a64_dmb_ish(a)
+    let seq_done = a64_here(a)
+    a64_patch_bcond(a, b_no_dmb, seq_done, 1)
+    let b_end = a64_b_ph(a)
+    let relaxed = a64_here(a)
+    a64_patch_bcond(a, b_relaxed, relaxed, 0)
+    a64_str_off(a, 1, 0, 0)
+    let end = a64_here(a)
+    a64_patch_b(a, b_end, end)
+    a64_ret(a)
+    return start
+}
+
+// hc_rt_atomic_rmw(x0=addr, x1=op (0 swap,1 add,2 sub,3 and,4 or,5 xor),
+//                  x2=value, x3=mask (0 = full 64-bit), x4=seq flag) -> old word.
+// Exclusive loop with LDXR/STXR; SeqCst adds DMB ISH before and after.
+fn hc_rt_atomic_rmw(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    let b_pre_skip = a64_cbz_ph(a, 4)
+    a64_dmb_ish(a)
+    let pre_done = a64_here(a)
+    a64_patch_cbz(a, b_pre_skip, pre_done, 4)
+    let rmw_loop = a64_here(a)
+    a64_ldaxr(a, 9, 0)
+    // Compute every candidate, then select by op.
+    a64_orr(a, 11, 9, 2)
+    a64_eor(a, 12, 9, 2)
+    a64_and(a, 13, 9, 2)
+    a64_add_reg(a, 14, 9, 2)
+    a64_sub_reg(a, 15, 9, 2)
+    a64_mov_reg(a, 10, 12) // default op 5: xor
+    a64_cmp_imm(a, 1, 4)
+    a64_csel(a, 10, 11, 10, 0) // op 4: or
+    a64_cmp_imm(a, 1, 3)
+    a64_csel(a, 10, 13, 10, 0) // op 3: and
+    a64_cmp_imm(a, 1, 2)
+    a64_csel(a, 10, 15, 10, 0) // op 2: sub
+    a64_cmp_imm(a, 1, 1)
+    a64_csel(a, 10, 14, 10, 0) // op 1: add
+    a64_cmp_imm(a, 1, 0)
+    a64_csel(a, 10, 2, 10, 0) // op 0: swap (value)
+    let b_nomask = a64_cbz_ph(a, 3)
+    a64_and(a, 10, 10, 3)
+    let mask_done = a64_here(a)
+    a64_patch_cbz(a, b_nomask, mask_done, 3)
+    a64_stlxr(a, 11, 10, 0)
+    a64_cbnz(a, 11, rmw_loop)
+    let b_post_skip = a64_cbz_ph(a, 4)
+    a64_dmb_ish(a)
+    let post_done = a64_here(a)
+    a64_patch_cbz(a, b_post_skip, post_done, 4)
+    a64_mov_reg(a, 0, 9)
+    a64_ret(a)
+    return start
+}
+
+// hc_rt_atomic_cas(x0=addr, x1=expected, x2=new, x3=seq flag) ->
+// x0 = tag (0 Ok/1 Err), x1 = old/actual word. Exclusive loop with
+// LDAXR/STLXR; CLREX on mismatch; DMB ISH around SeqCst operations.
+fn hc_rt_atomic_cas(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    let b_pre_skip = a64_cbz_ph(a, 3)
+    a64_dmb_ish(a)
+    let pre_done = a64_here(a)
+    a64_patch_cbz(a, b_pre_skip, pre_done, 3)
+    let cas_loop = a64_here(a)
+    a64_ldaxr(a, 9, 0)
+    a64_cmp(a, 9, 1)
+    let b_mismatch = a64_bcond_ph(a, 1) // NE
+    a64_stlxr(a, 10, 2, 0)
+    a64_cbnz(a, 10, cas_loop)
+    let b_succ_skip = a64_cbz_ph(a, 3)
+    a64_dmb_ish(a)
+    let succ_done = a64_here(a)
+    a64_patch_cbz(a, b_succ_skip, succ_done, 3)
+    a64_mov_imm(a, 0, 0)
+    a64_mov_reg(a, 1, 9)
+    a64_ret(a)
+    let mismatch = a64_here(a)
+    a64_patch_bcond(a, b_mismatch, mismatch, 1)
+    a64_clrex(a)
+    let b_fail_skip = a64_cbz_ph(a, 3)
+    a64_dmb_ish(a)
+    let fail_done = a64_here(a)
+    a64_patch_cbz(a, b_fail_skip, fail_done, 3)
+    a64_mov_imm(a, 0, 1)
+    a64_mov_reg(a, 1, 9)
     a64_ret(a)
     return start
 }

@@ -1,0 +1,3 @@
+fn main() {
+    let x = AtomicU32::load(Ordering::Relaxed)
+}

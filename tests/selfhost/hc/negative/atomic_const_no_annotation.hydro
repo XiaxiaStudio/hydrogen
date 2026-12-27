@@ -1,0 +1,5 @@
+const COUNTER = AtomicU32::new(0)
+
+fn main() {
+    println("{}", COUNTER.load(Ordering::Relaxed))
+}

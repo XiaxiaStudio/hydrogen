@@ -1,0 +1,1 @@
+constant 'COUNTER' cannot have a type containing an atomic (create Atomic* values at runtime with Atomic*::new; const Ordering values are allowed)

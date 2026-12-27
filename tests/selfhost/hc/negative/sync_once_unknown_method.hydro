@@ -1,0 +1,4 @@
+fn main() {
+    let once = Once::new()
+    let x = once.foo()
+}

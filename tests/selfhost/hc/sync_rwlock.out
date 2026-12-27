@@ -1,0 +1,7 @@
+a=200 b=200 bad=0 readers=2
+two_readers=true true
+write_while_read=true
+write_after_one=true
+write_got=10 read_while_write=true write_while_write=true
+after_write=15
+alias=7

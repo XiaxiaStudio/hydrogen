@@ -1,0 +1,3 @@
+fn main() {
+    let m: Map<AtomicU32, Int> = Map {}
+}
