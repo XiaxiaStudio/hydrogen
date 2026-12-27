@@ -1,0 +1,11 @@
+W { v: 5 } W { v: hi } Pair { a: 1, b: x } Phantom {} W { v: 7 }
+L(4) R(right) L(9)
+false true
+4
+2
+9
+10
+Node { v: 1, next: Some(Box(Node { v: 2, next: None })) } Node { v: a, next: None }
+2
+5
+true

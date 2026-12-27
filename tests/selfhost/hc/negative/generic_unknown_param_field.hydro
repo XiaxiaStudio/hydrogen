@@ -1,0 +1,2 @@
+struct W<T> { v: U }
+fn main() {}

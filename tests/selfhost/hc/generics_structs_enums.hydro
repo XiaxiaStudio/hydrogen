@@ -1,0 +1,39 @@
+// Generic structs/enums: inference from expected types and fields, aliases,
+// formatting, equality, patterns, and recursive types through built-in Box<T>.
+struct W<T> { v: T }
+struct Pair<A, B> { a: A, b: B }
+struct Phantom<T> {}
+struct Node<T> { v: T, next: Option<Box<Node<T>>> }
+enum E<A, B> { L(A), R(B) }
+
+type IntW = W<Int>
+    type EI = E<Int, String>
+
+    fn build_node<T>(v: T, next: Option<Box<Node<T>>>) -> Node<T> {
+    Node { v: v, next: next }
+}
+
+fn main() {
+    let a = W { v: 5 }
+    let b: W<String> = W { v: "hi" }
+    let p = Pair { a: 1, b: "x" }
+    let ph: Phantom<Int> = Phantom {}
+    let ai: IntW = W { v: 7 }
+    let e: E<Int, String> = E::L(4)
+    let er: E<Bool, String> = E::R("right")
+    let ei: EI = EI::L(9)
+    println("{} {} {} {} {}", a, b, p, ph, ai)
+    println("{} {} {}", e, er, ei)
+    println("{} {}", a == ai, e == EI::L(4))
+    println("{}", match e { E::L(x) => x, E::R(_) => -1 })
+    println("{}", match p { Pair { a: a, b: b } => a + b.len() })
+    println("{}", match ei { EI::L(x) => x, EI::R(_) => -1 })
+    println("{}", match a { W { v: v } => v * 2 })
+    let leaf = Node { v: 2, next: Option::None }
+    let root = build_node(1, Option::Some(Box::new(leaf)))
+    let root2: Node<String> = build_node("a", Option::None)
+    println("{} {}", root, root2)
+    println("{}", match root.next { Option::Some(b) => b.get().v, Option::None => 0 })
+    println("{}", match er { E::L(_) => 0, E::R(s) => s.len() })
+    println("{}", a == W { v: 5 })
+}

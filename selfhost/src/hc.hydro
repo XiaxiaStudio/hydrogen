@@ -15,7 +15,9 @@
 // Supported H subset (M2 early vertical slice + String/for/generic Array,
 // pattern matching, Option/Result, user struct/enum, const/import, raw
 // pointers/unsafe, Float, inherent impl methods/associated functions,
-// non-generic type aliases, closures/function values/higher-order calls,
+// generic functions/structs/enums and generic/specialized inherent impls and
+// methods, type aliases (including generic instantiations),
+// closures/function values/higher-order calls,
 // Option/Result/Array combinators, built-in Box<T>, aggregate str/{}
 // formatting, variadic format(), assert(), read_line(), common collection
 // methods, builtin Array/String/numeric method extensions,
@@ -86,18 +88,106 @@
 //     methods per type, self not first/annotated, static methods conflicting
 //     with enum variants, static called via instance and instance called via
 //     `Type::` are compile errors. Unsafe methods require an unsafe context.
-//     Trait impls, generic impls/methods, impls on builtins/primitives and the
-//     `Self` type are rejected in this slice.
+//     Generic impls/methods and specializations follow the bullets below.
+//     Trait impls, impls on builtins/primitives and the `Self` type are
+//     rejected in this slice.
+//   * generic functions `fn name<T, U, ...>(params...) -> R { body }`: type
+//     parameters may appear anywhere in parameter/return types (nested in
+//     arrays/Option/Result/Box/pointers/functions/user generic types) and in
+//     reference-typed locals/turbofish bodies. Parameters without explicit
+//     annotation are not supported (H requires annotations); returned and
+//     argument generic expressions infer type arguments from actual arguments,
+//     expected return/let/assignment/field/payload types, callback expected
+//     function types and nested generic constructors. Recursive/mutual generic
+//     calls, generic-calling-generic, arrays/Option/Result/`?`, closures and
+//     higher-order callbacks inside generic bodies, and generic functions used
+//     as function values in expected function-type contexts (let annotations,
+//     parameters/fields/payloads/arrays/callbacks/returns) are supported.
+//     Generic values are monomorphized per concrete type-argument tuple with a
+//     cache (same-argument recursion is compiled once). Unbound type
+//     parameters report the reference messages (`cannot infer type parameter i
+//     of function 'f'; add a type annotation`, generic function value without
+//     a context, wrong argument counts). Recursive polymorphic instantiation
+//     (type arguments growing monotonically, e.g. `f([x])`) stops at nesting
+//     limit 32 with the reference backend diagnostic `native backend: generic
+//     function instantiation type is nested too deeply (limit 32); recursive
+//     polymorphic recursion is not supported`. hc additionally accepts free
+//     explicit call syntax `f::<T>(...)` as a superset extension; the reference
+//     rejects all user explicit type arguments (`explicit type arguments are
+//     only supported for size_of, align_of, and offset_of`), and explicit
+//     generic function *values* are parser-rejected in the shared parser.
+//   * generic structs/enums `struct W<T> { ... }`, `enum E<A, B> { ... }`:
+//     templates are registered and duplicate/reserved type-parameter names are
+//     rejected (`type parameter name 'X' is reserved`, `duplicate type
+//     parameter 'T'`). Fields/variants may use type parameters nested in any
+//     supported composite; unknown parameter/type names in fields, signatures
+//     and impl targets are reported even when a template is never used. Struct
+//     literals infer type arguments from expected types, field expressions and
+//     nested constructors (`W { v: 5 }`, `let w: W<String> = ...`); enum
+//     constructors infer from expected types and payload arguments (`E::L(4)`,
+//     `let e: E<Int, String> = ...`, `M::N`); unbound arguments report
+//     `cannot infer type argument i of struct 'W'` or `... of enum 'M'; add a
+//     type annotation`. Aliases to concrete generic instantiations are
+//     usable in annotations, literals, constructors, patterns, equality,
+//     methods and static paths. Instances carry concrete field/variant/tag
+//     metadata and descriptor/clone/format/equality behavior; formatting uses
+//     the base names (`W { v: 1 }`, `E::L(4)`). Same-argument recursive types
+//     through built-in Box<T> work (`Node<T> { next: Option<Box<Node<T>>> }`)
+//     and recursive value cycles are rejected with `recursive value type is
+//     not supported (break the cycle with Box<T>)`. Growing polymorphic
+//     recursion through Box is lazily erased to a placeholder so declarations
+//     and non-helper uses compile like the reference; string/clone helper
+//     generation for such types reports the reference nesting diagnostics
+//     (`ensureStrHelper`/`ensureCloneHelper` type is nested too deeply
+//     (limit 32); recursive polymorphic recursion is not supported), and
+//     equality is rejected like the reference. A user generic struct/enum
+//     named `Box` shadows the built-in Box<T> for the whole program. Type
+//     parameters shadow user/built-in type names except the reserved builtin
+//     names (e.g. `<Box>` is legal, `<Option>`/`<Array>` are reserved).
+//   * generic inherent impls and methods: `impl <T> W<T> { ... }`,
+//     `impl W<Int> { ... }` (specialized), `impl <T> W<Option<T>> { ... }`
+//     (partial), generic methods `fn m<U>(...)`, static generic/associated
+//     methods, aliases as impl targets/receivers (`type WI = W<Int>`), and
+//     generic methods on non-generic declared types are supported. Instance
+//     methods bind the receiver against the impl target (specified impl args
+//     inferred from receiver, method args and expected return; specialized
+//     impls only apply to matching concrete instantiations and otherwise
+//     report `no method 'm' on type 'W<String>'`), static calls resolve the
+//     prefix template/alias/concrete type and infer impl+method args from
+//     arguments and expected return. Concrete methods are instantiated/cached
+//     per template and concrete type arguments, may recursively call
+//     themselves/other generic methods, and participate in body typechecking.
+//     Unbound method parameters report `cannot infer type parameter 'U' of
+//     method 'm'` (instance) or `cannot infer type parameters of static method
+//     'W::m'`; duplicate method names across generic/specialized/concrete
+//     impls for one base type report `duplicate method 'm' for type 'W'`.
+//     Polymorphic method recursion uses the same nesting limit 32 with the
+//     `native backend: generic method instantiation type is nested too deeply
+//     (limit 32); recursive polymorphic recursion is not supported`
+//     diagnostic. Trait declarations/impls and trait bounds remain rejected
+//     (trait declarations fail up front with `trait declarations and trait
+//     impls are not supported in this slice`; bounds without a declared trait
+//     report `unknown trait 'X'`).
+//   * generic declaration checking: generic function/method signatures, impl
+//     targets and bodies, and generic struct/enum field/variant types are
+//     typechecked at declaration time even when never instantiated. Bodies are
+//     checked once in a throwaway compiler copy with opaque type parameters, so
+//     unknown identifiers/type errors in unused generic bodies are still
+//     reported (reference-like diagnostics; line/col may point at the enclosing
+//     declaration for some monomorphization errors). Code generation remains
+//     lazy per concrete instantiation.
 //   * non-generic `type Alias = Type;` declarations for any supported target
 //     type (Int/Float/Bool/String/Unit, Array<T>, Option<T>, Result<T, E>,
-//     raw pointers, structs, enums and alias chains; forward references and
-//     targets declared later work; recursive alias cycles, reserved names and
-//     duplicate type names are rejected). Aliases are usable in local/param/
-//     return/struct-field/enum-payload/pointer/const annotations and nested
-//     generic arguments, struct literals (`Alias { ... }`), enum/unit variant
+//     raw pointers, structs, enums, generic instantiations such as `type
+//     IntW = W<Int>` and alias chains; forward references and targets declared
+//     later work; recursive alias cycles, reserved names and duplicate type
+//     names are rejected). Aliases are usable in local/param/return/struct-
+//     field/enum-payload/pointer/const annotations and nested generic
+//     arguments, struct literals (`Alias { ... }`), enum/unit variant
 //     constructors, Option/Result constructors and match patterns, qualified
 //     `Alias::static_method` calls, `impl Alias` targets and `match` patterns.
-//     Generic type aliases are rejected by the shared parser.
+//     Generic type alias declarations (`type Alias<T> = ...`) are rejected by
+//     the shared parser (`generic type aliases are not supported yet`).
 //   * top-level `const NAME = expr` and typed `const NAME: Type = expr`
 //     declarations with Int, Bool or String values (the type annotation is
 //     optional; only Int/Bool/String constants are supported). Initializers are
@@ -270,8 +360,12 @@
 //     Nested aggregates recurse; function values nested in aggregates render
 //     as `<unprintable>` (like the reference) while top-level function values,
 //     `Box<fn(...)>` and pointers are rejected with "cannot be formatted";
-//     raw pointers nested in aggregate fields are also rejected. `str` works
-//     for all scalar/composite formattable types; `println`/`print`/`eprintln`/
+//     raw pointers nested in aggregate fields are also rejected. Inside a
+//     generic instantiation the reference defers formattability of a type
+//     parameter to monomorphized helper generation, so function/pointer type
+//     arguments format as `<unprintable>` (hc matches this, while concrete
+//     non-generic direct formatting still rejects). `str` works for all
+//     scalar/composite formattable types; `println`/`print`/`eprintln`/
 //     `eprint` print whole aggregates directly or through `{}` placeholders,
 //     including in String concatenation; `format("{}", ...)` accepts the same
 //     types. Value semantics/equality are unchanged by formatting.
@@ -501,9 +595,14 @@
 //     rejects non-exhaustive matches at compile time).
 //
 // Deliberately unsupported (reported as errors, never silently miscompiled):
-//   traits / trait declarations / trait impls, generic impl blocks and generic
-//   methods, inherent impls on builtins/primitives, the `Self` type, user
-//   generics/functions, generic structs/enums, generic closures, maps/sets,
+//   traits / trait declarations / trait impls and trait bounds against declared
+//   traits (declarations are rejected up front; unknown traits in bounds give
+//   `unknown trait`), `where` clauses, const generics and generic type alias
+//   declarations (the shared parser rejects these), dynamic trait objects
+//   (`dyn Trait`), associated types/projections, inherent impls on
+//   builtins/primitives, the `Self` type, generic closures with their own type
+//   parameter lists, explicit method/type-path turbofish syntax (parser
+//   rejects), maps/sets,
 //   non-pointer/Int casts (e.g. Bool/String<->Int or Float<->Int casts; use
 //   int()/to_int()/to_float()), non-range/array `for` loops (e.g.
 //   `for c in "abc"` over String), builtins beyond the list above, Unit
@@ -512,7 +611,10 @@
 //   struct variant syntax `Rec { f: T }` (the shared parser and reference
 //   reject it), array patterns, ordering (`<` etc.) on arrays/structs/enums/
 //   Option/Result (structural `==`/`!=` is supported), recursive value types
-//   not broken by Box<T>, Option.unwrap_or_else/filter/or/ok/err and
+//   not broken by Box<T> (including direct/growing generic value cycles;
+//   same-argument recursion through Box works and Box-broken growing
+//   polymorphic recursion follows the lazy-placeholder/backend-helper rules
+//   in the generic bullets above), Option.unwrap_or_else/filter/or/ok/err and
 //   Result.and_then/ok/err, Array.for_each/fold/iter/next, explicit
 //   `Array<Unit>` annotations, top-level formatting/printing of function
 //   values or pointers, comparing function values with `==`/`!=` (reference
@@ -538,8 +640,8 @@
 //   non-place expressions, `addr_of` on string elements/Bool array elements
 //   (reference-compatible rejections), pointer fields in `const` initializers,
 //   `repr(C)`/`repr(packed)`/`repr(align)` and `size_of`/`align_of`/`offset_of`
-//   (and therefore reference inline-layout field-offset recipes), atomics and
-//   generic pointer functions. Raw pointer values can be captured by closures
+//   (and therefore reference inline-layout field-offset recipes), and atomics.
+//   Raw pointer values can be captured by closures
 //   (the pointer word is copied read-only; mutations through it still require
 //   unsafe). Struct/enum/
 //   Option/Result/array values are heap-boxed
@@ -693,6 +795,8 @@ const HC_TY_ENUM = 11
 const HC_TY_POINTER = 12
 const HC_TY_FUNCTION = 13
 const HC_TY_BOX = 14
+const HC_TY_INFER = 15
+const HC_TY_OPAQUE = 16
 // Runtime type-descriptor kinds (must match hc_runtime_src.hydro).
 const HC_DESC_INT = 1
 const HC_DESC_BOOL = 2
@@ -823,6 +927,67 @@ struct Compiler {
     alias_decls: Array<Int>,
     alias_targets: Array<Int>,
     alias_states: Array<Int>,
+    // ---- Generics: templates, active type env and monomorphization ----
+    ty_param_names: Array<String>,
+    ty_param_types: Array<Int>,
+    opaque_names: Array<String>,
+    opaque_polyrec: Array<Bool>,
+    box_depth: Int,
+    ty_infer_count: Int,
+    gstruct_names: Array<String>,
+    gstruct_decls: Array<Int>,
+    gstruct_pstart: Array<Int>,
+    gstruct_pcount: Array<Int>,
+    gstruct_params: Array<String>,
+    genum_names: Array<String>,
+    genum_decls: Array<Int>,
+    genum_pstart: Array<Int>,
+    genum_pcount: Array<Int>,
+    genum_params: Array<String>,
+    struct_displays: Array<String>,
+    enum_displays: Array<String>,
+    struct_gbase: Array<Int>,
+    struct_garg_start: Array<Int>,
+    struct_garg_count: Array<Int>,
+    struct_gargs: Array<Int>,
+    enum_gbase: Array<Int>,
+    enum_garg_start: Array<Int>,
+    enum_garg_count: Array<Int>,
+    enum_gargs: Array<Int>,
+    gstruct_active: Array<Int>,
+    genum_active: Array<Int>,
+    gfn_names: Array<String>,
+    gfn_decls: Array<Int>,
+    gfn_pstart: Array<Int>,
+    gfn_pcount: Array<Int>,
+    gfn_params: Array<String>,
+    fn_env_start: Array<Int>,
+    fn_env_count: Array<Int>,
+    fn_env_names: Array<String>,
+    fn_env_types: Array<Int>,
+    fn_display: Array<String>,
+    gfn_inst_tmpl: Array<Int>,
+    gfn_inst_start: Array<Int>,
+    gfn_inst_count: Array<Int>,
+    gfn_inst_args: Array<Int>,
+    gfn_inst_fidx: Array<Int>,
+    mtmpl_names: Array<String>,
+    mtmpl_nodes: Array<Int>,
+    mtmpl_has_self: Array<Bool>,
+    mtmpl_owner_kind: Array<Int>,
+    mtmpl_owner: Array<Int>,
+    mtmpl_target_node: Array<Int>,
+    mtmpl_impl_pstart: Array<Int>,
+    mtmpl_impl_pcount: Array<Int>,
+    mtmpl_impl_params: Array<String>,
+    mtmpl_m_pstart: Array<Int>,
+    mtmpl_m_pcount: Array<Int>,
+    mtmpl_m_params: Array<String>,
+    mtmpl_inst_tmpl: Array<Int>,
+    mtmpl_inst_start: Array<Int>,
+    mtmpl_inst_count: Array<Int>,
+    mtmpl_inst_args: Array<Int>,
+    mtmpl_inst_fidx: Array<Int>,
     // Function type signatures. A HC_TY_FUNCTION descriptor's ty_a holds an
     // index into these tables; params are stored in a flat array.
     fty_pstart: Array<Int>,
@@ -950,15 +1115,910 @@ unsafe fn hc_fail_node(c: *mut Compiler, node: Int, msg: String) {
     hc_fail(c, ast_line( (*c).arena, node), ast_col( (*c).arena, node), msg)
 }
 
-unsafe fn hc_ty_kind(c: *mut Compiler, t: Int) -> Int {
-    if t < 0 || t >= (*c).ty_kind.len() {
+// ---------------------------------------------------------------------------
+// Generics support: type-parameter environment, inference variables,
+// unification, and generic type instantiation.
+// ---------------------------------------------------------------------------
+
+// Collect and validate a generic parameter list. Returns the parameter names
+// in source order (empty on error). Bounds are deferred unsupported traits.
+unsafe fn hc_gparams_collect(c: *mut Compiler, list_node: Int) -> Array<String> {
+    var names: Array<String> = []
+    let arena = (*c).arena
+    var cur = list_node
+    while cur != 0 {
+        let tp = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pname = (*c).strings[ast_get(arena, tp, TP_NAME)]
+        if hc_reserved_type_name(pname) {
+            hc_fail_node(c, tp, "type parameter name '" + pname + "' is reserved")
+            return names
+        }
+        var j = 0
+        while j < names.len() {
+            if names[j] == pname {
+                hc_fail_node(c, tp, "duplicate type parameter '" + pname + "'")
+                return names
+            }
+            j += 1
+        }
+        let bcur = ast_get(arena, tp, TP_BOUNDS)
+        if bcur != 0 {
+            let bname = (*c).strings[ast_get(arena, bcur, L_VALUE)]
+            hc_fail_node(c, tp, "unknown trait '" + bname + "'")
+            return names
+        }
+        names.push(pname)
+    }
+    return names
+}
+
+unsafe fn hc_find_gstruct(c: *mut Compiler, name: String) -> Int {
+    var i = 0
+    while i < (*c).gstruct_names.len() {
+        if (*c).gstruct_names[i] == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+unsafe fn hc_find_genum(c: *mut Compiler, name: String) -> Int {
+    var i = 0
+    while i < (*c).genum_names.len() {
+        if (*c).genum_names[i] == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+unsafe fn hc_find_gfn(c: *mut Compiler, name: String) -> Int {
+    var i = 0
+    while i < (*c).gfn_names.len() {
+        if (*c).gfn_names[i] == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Active type-parameter environment helpers. The environment is a stack so
+// nested instantiations (and generic impl+method params) can push/pop.
+unsafe fn hc_push_type_env(c: *mut Compiler, names: Array<String>, types: Array<Int>) {
+    var i = 0
+    while i < names.len() {
+        (*c).ty_param_names.push(names[i])
+        (*c).ty_param_types.push(types[i])
+        i += 1
+    }
+}
+
+unsafe fn hc_pop_type_env(c: *mut Compiler, n: Int) {
+    while (*c).ty_param_names.len() > n {
+        let _a = (*c).ty_param_names.pop()
+        let _b = (*c).ty_param_types.pop()
+    }
+}
+
+unsafe fn hc_active_type_param(c: *mut Compiler, name: String) -> Int {
+    var i = (*c).ty_param_names.len() - 1
+    while i >= 0 {
+        if (*c).ty_param_names[i] == name {
+            return (*c).ty_param_types[i]
+        }
+        i -= 1
+    }
+    return HC_TY_ERR
+}
+
+unsafe fn hc_new_infer_var(c: *mut Compiler) -> Int {
+    (*c).ty_kind.push(HC_TY_INFER)
+    (*c).ty_a.push(-1)
+    (*c).ty_b.push(0)
+    (*c).ty_infer_count = (*c).ty_infer_count + 1
+    return (*c).ty_kind.len() - 1
+}
+
+unsafe fn hc_ty_resolve(c: *mut Compiler, t: Int) -> Int {
+    var cur = t
+    var guard = 0
+    while cur >= 0 && cur < (*c).ty_kind.len() && (*c).ty_kind[cur] == HC_TY_INFER && (*c).ty_a[cur] >= 0 && guard < 64 {
+        cur = (*c).ty_a[cur]
+        guard += 1
+    }
+    if cur != t && t >= 0 && t < (*c).ty_kind.len() && (*c).ty_kind[t] == HC_TY_INFER {
+        (*c).ty_a[t] = cur
+    }
+    return cur
+}
+
+// True when any inference variable (bound or not) occurs in `t`. Used to gate
+// unification work; non-generic compiler runs have ty_infer_count == 0.
+unsafe fn hc_ty_has_infer(c: *mut Compiler, t: Int) -> Bool {
+    let r = hc_ty_resolve(c, t)
+    if r < 0 || r >= (*c).ty_kind.len() {
+        return false
+    }
+    let k = (*c).ty_kind[r]
+    if k == HC_TY_INFER {
+        return true
+    }
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_BOX || k == HC_TY_POINTER {
+        if hc_ty_has_infer(c, (*c).ty_a[r]) {
+            return true
+        }
+        if k == HC_TY_RESULT && hc_ty_has_infer(c, (*c).ty_b[r]) {
+            return true
+        }
+        if k == HC_TY_POINTER {
+            return false
+        }
+        return false
+    }
+    if k == HC_TY_FUNCTION {
+        let sig = (*c).ty_a[r]
+        let ps = (*c).fty_pstart[sig]
+        let pc = (*c).fty_pcount[sig]
+        var i = 0
+        while i < pc {
+            if hc_ty_has_infer(c, (*c).fty_params[ps + i]) {
+                return true
+            }
+            i += 1
+        }
+        return hc_ty_has_infer(c, (*c).fty_ret[sig])
+    }
+    if k == HC_TY_STRUCT {
+        let si = (*c).ty_a[r]
+        if (*c).struct_gbase[si] >= 0 {
+            let st = (*c).struct_garg_start[si]
+            let cnt = (*c).struct_garg_count[si]
+            var i = 0
+            while i < cnt {
+                if hc_ty_has_infer(c, (*c).struct_gargs[st + i]) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+    if k == HC_TY_ENUM {
+        let ei = (*c).ty_a[r]
+        if (*c).enum_gbase[ei] >= 0 {
+            let st = (*c).enum_garg_start[ei]
+            let cnt = (*c).enum_garg_count[ei]
+            var i = 0
+            while i < cnt {
+                if hc_ty_has_infer(c, (*c).enum_gargs[st + i]) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+    return false
+}
+
+// True when an unbound inference variable remains anywhere in `t`.
+unsafe fn hc_ty_has_unresolved(c: *mut Compiler, t: Int) -> Bool {
+    let r = hc_ty_resolve(c, t)
+    if r < 0 || r >= (*c).ty_kind.len() {
+        return false
+    }
+    let k = (*c).ty_kind[r]
+    if k == HC_TY_INFER {
+        return (*c).ty_a[r] < 0
+    }
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_POINTER {
+        return hc_ty_has_unresolved(c, (*c).ty_a[r])
+    }
+    if k == HC_TY_RESULT {
+        return hc_ty_has_unresolved(c, (*c).ty_a[r]) || hc_ty_has_unresolved(c, (*c).ty_b[r])
+    }
+    if k == HC_TY_FUNCTION {
+        let sig = (*c).ty_a[r]
+        let ps = (*c).fty_pstart[sig]
+        let pc = (*c).fty_pcount[sig]
+        var i = 0
+        while i < pc {
+            if hc_ty_has_unresolved(c, (*c).fty_params[ps + i]) {
+                return true
+            }
+            i += 1
+        }
+        return hc_ty_has_unresolved(c, (*c).fty_ret[sig])
+    }
+    if k == HC_TY_STRUCT {
+        let si = (*c).ty_a[r]
+        if (*c).struct_gbase[si] >= 0 {
+            let st = (*c).struct_garg_start[si]
+            let cnt = (*c).struct_garg_count[si]
+            var i = 0
+            while i < cnt {
+                if hc_ty_has_unresolved(c, (*c).struct_gargs[st + i]) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+    if k == HC_TY_ENUM {
+        let ei = (*c).ty_a[r]
+        if (*c).enum_gbase[ei] >= 0 {
+            let st = (*c).enum_garg_start[ei]
+            let cnt = (*c).enum_garg_count[ei]
+            var i = 0
+            while i < cnt {
+                if hc_ty_has_unresolved(c, (*c).enum_gargs[st + i]) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+    return false
+}
+
+unsafe fn hc_ty_occurs(c: *mut Compiler, vf: Int, ty: Int) -> Bool {
+    let v = hc_ty_resolve(c, vf)
+    let r = hc_ty_resolve(c, ty)
+    if r == v {
+        return true
+    }
+    if r < 0 || r >= (*c).ty_kind.len() {
+        return false
+    }
+    let k = (*c).ty_kind[r]
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_POINTER {
+        return hc_ty_occurs(c, v, (*c).ty_a[r])
+    }
+    if k == HC_TY_RESULT {
+        return hc_ty_occurs(c, v, (*c).ty_a[r]) || hc_ty_occurs(c, v, (*c).ty_b[r])
+    }
+    if k == HC_TY_FUNCTION {
+        let sig = (*c).ty_a[r]
+        let ps = (*c).fty_pstart[sig]
+        let pc = (*c).fty_pcount[sig]
+        var i = 0
+        while i < pc {
+            if hc_ty_occurs(c, v, (*c).fty_params[ps + i]) {
+                return true
+            }
+            i += 1
+        }
+        return hc_ty_occurs(c, v, (*c).fty_ret[sig])
+    }
+    if k == HC_TY_STRUCT {
+        let si = (*c).ty_a[r]
+        if (*c).struct_gbase[si] >= 0 {
+            let st = (*c).struct_garg_start[si]
+            let cnt = (*c).struct_garg_count[si]
+            var i = 0
+            while i < cnt {
+                if hc_ty_occurs(c, v, (*c).struct_gargs[st + i]) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+    if k == HC_TY_ENUM {
+        let ei = (*c).ty_a[r]
+        if (*c).enum_gbase[ei] >= 0 {
+            let st = (*c).enum_garg_start[ei]
+            let cnt = (*c).enum_garg_count[ei]
+            var i = 0
+            while i < cnt {
+                if hc_ty_occurs(c, v, (*c).enum_gargs[st + i]) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+    return false
+}
+
+unsafe fn hc_ty_bind_infer(c: *mut Compiler, vf: Int, ty: Int) -> Bool {
+    let v = hc_ty_resolve(c, vf)
+    if v < 0 || v >= (*c).ty_kind.len() || (*c).ty_kind[v] != HC_TY_INFER {
+        return hc_ty_can_assign(c, vf, ty)
+    }
+    let t = hc_ty_resolve(c, ty)
+    if v == t {
+        return true
+    }
+    if hc_ty_occurs(c, v, t) {
+        return false
+    }
+    (*c).ty_a[v] = t
+    return true
+}
+
+// Structural unification with inference variables, used during generic call
+// and constructor inference. Concrete matches return true immediately.
+unsafe fn hc_ty_unify(c: *mut Compiler, a: Int, b: Int) -> Bool {
+    var ra = hc_ty_resolve(c, a)
+    var rb = hc_ty_resolve(c, b)
+    if ra == rb {
+        return true
+    }
+    if (*c).ty_infer_count > 0 && ra != HC_TY_ERR && rb != HC_TY_ERR && ra != HC_TY_NEVER && rb != HC_TY_NEVER {
+        // Force only when neither side is an unbound variable; otherwise keep
+        // the variable node so it can be bound by the unification below.
+        if (*c).ty_kind[ra] != HC_TY_INFER && (*c).ty_kind[rb] != HC_TY_INFER {
+            ra = hc_ty_force_resolve(c, ra)
+            rb = hc_ty_force_resolve(c, rb)
+            if ra == rb {
+                return true
+            }
+        }
+    }
+    if ra < 0 || rb < 0 || ra >= (*c).ty_kind.len() || rb >= (*c).ty_kind.len() {
+        return false
+    }
+    if ra == HC_TY_ERR || rb == HC_TY_ERR || ra == HC_TY_NEVER || rb == HC_TY_NEVER {
+        return false
+    }
+    let ka = (*c).ty_kind[ra]
+    let kb = (*c).ty_kind[rb]
+    if ka == HC_TY_INFER {
+        return hc_ty_bind_infer(c, ra, rb)
+    }
+    if kb == HC_TY_INFER {
+        return hc_ty_bind_infer(c, rb, ra)
+    }
+    if ka != kb {
+        return false
+    }
+    if ka == HC_TY_ARRAY || ka == HC_TY_OPTION || ka == HC_TY_BOX {
+        return hc_ty_unify(c, (*c).ty_a[ra], (*c).ty_a[rb])
+    }
+    if ka == HC_TY_POINTER {
+        let ma = (*c).ty_b[ra]
+        let mb = (*c).ty_b[rb]
+        if ma == 0 && mb == 1 {
+            return false
+        }
+        return hc_ty_unify(c, (*c).ty_a[ra], (*c).ty_a[rb])
+    }
+    if ka == HC_TY_RESULT {
+        if !hc_ty_unify(c, (*c).ty_a[ra], (*c).ty_a[rb]) {
+            return false
+        }
+        return hc_ty_unify(c, (*c).ty_b[ra], (*c).ty_b[rb])
+    }
+    if ka == HC_TY_FUNCTION {
+        let sa = (*c).ty_a[ra]
+        let sb = (*c).ty_a[rb]
+        if (*c).fty_pcount[sa] != (*c).fty_pcount[sb] {
+            return false
+        }
+        let pa = (*c).fty_pstart[sa]
+        let pb = (*c).fty_pstart[sb]
+        var i = 0
+        while i < (*c).fty_pcount[sa] {
+            if !hc_ty_unify(c, (*c).fty_params[pa + i], (*c).fty_params[pb + i]) {
+                return false
+            }
+            i += 1
+        }
+        return hc_ty_unify(c, (*c).fty_ret[sa], (*c).fty_ret[sb])
+    }
+    if ka == HC_TY_STRUCT {
+        let sia = (*c).ty_a[ra]
+        let sib = (*c).ty_a[rb]
+        let ba = (*c).struct_gbase[sia]
+        let bb = (*c).struct_gbase[sib]
+        if ba >= 0 && ba == bb && (*c).struct_garg_count[sia] == (*c).struct_garg_count[sib] {
+            let pa = (*c).struct_garg_start[sia]
+            let pb = (*c).struct_garg_start[sib]
+            var i = 0
+            while i < (*c).struct_garg_count[sia] {
+                if !hc_ty_unify(c, (*c).struct_gargs[pa + i], (*c).struct_gargs[pb + i]) {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        return false
+    }
+    if ka == HC_TY_ENUM {
+        let eia = (*c).ty_a[ra]
+        let eib = (*c).ty_a[rb]
+        let ba = (*c).enum_gbase[eia]
+        let bb = (*c).enum_gbase[eib]
+        if ba >= 0 && ba == bb && (*c).enum_garg_count[eia] == (*c).enum_garg_count[eib] {
+            let pa = (*c).enum_garg_start[eia]
+            let pb = (*c).enum_garg_start[eib]
+            var i = 0
+            while i < (*c).enum_garg_count[eia] {
+                if !hc_ty_unify(c, (*c).enum_gargs[pa + i], (*c).enum_gargs[pb + i]) {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        return false
+    }
+    return false
+}
+
+// Resolve every bound inference variable and rebuild canonical composite type
+// IDs. Unbound variables are left in place (callers check with
+// hc_ty_has_unresolved before emitting/instantiating).
+unsafe fn hc_ty_force_resolve(c: *mut Compiler, t: Int) -> Int {
+    let r = hc_ty_resolve(c, t)
+    if r != t {
+        return hc_ty_force_resolve(c, r)
+    }
+    if (*c).ty_infer_count == 0 {
+        return t
+    }
+    let k = hc_ty_kind(c, r)
+    if k == HC_TY_ARRAY {
+        let e = hc_ty_force_resolve(c, (*c).ty_a[r])
+        if e != (*c).ty_a[r] {
+            return hc_ty_array(c, e)
+        }
+        return r
+    }
+    if k == HC_TY_OPTION {
+        let e = hc_ty_force_resolve(c, (*c).ty_a[r])
+        if e != (*c).ty_a[r] {
+            return hc_ty_option(c, e)
+        }
+        return r
+    }
+    if k == HC_TY_BOX {
+        let e = hc_ty_force_resolve(c, (*c).ty_a[r])
+        if e != (*c).ty_a[r] {
+            return hc_ty_box(c, e)
+        }
+        return r
+    }
+    if k == HC_TY_POINTER {
+        let e = hc_ty_force_resolve(c, (*c).ty_a[r])
+        if e != (*c).ty_a[r] {
+            return hc_ty_pointer(c, e, (*c).ty_b[r] != 0)
+        }
+        return r
+    }
+    if k == HC_TY_RESULT {
+        let a = hc_ty_force_resolve(c, (*c).ty_a[r])
+        let b = hc_ty_force_resolve(c, (*c).ty_b[r])
+        if a != (*c).ty_a[r] || b != (*c).ty_b[r] {
+            return hc_ty_result(c, a, b)
+        }
+        return r
+    }
+    if k == HC_TY_FUNCTION {
+        let sig = (*c).ty_a[r]
+        let ps = (*c).fty_pstart[sig]
+        let pc = (*c).fty_pcount[sig]
+        var changed = false
+        var ps2: Array<Int> = []
+        var i = 0
+        while i < pc {
+            let orig = (*c).fty_params[ps + i]
+            let res = hc_ty_force_resolve(c, orig)
+            ps2.push(res)
+            if res != orig {
+                changed = true
+            }
+            i += 1
+        }
+        let rr = hc_ty_force_resolve(c, (*c).fty_ret[sig])
+        if rr != (*c).fty_ret[sig] {
+            changed = true
+        }
+        if changed {
+            return hc_ty_function(c, ps2, rr)
+        }
+        return r
+    }
+    if k == HC_TY_STRUCT {
+        let si = (*c).ty_a[r]
+        let base = (*c).struct_gbase[si]
+        if base >= 0 {
+            let st = (*c).struct_garg_start[si]
+            let cnt = (*c).struct_garg_count[si]
+            var changed = false
+            var args: Array<Int> = []
+            var i = 0
+            while i < cnt {
+                let orig = (*c).struct_gargs[st + i]
+                let res = hc_ty_force_resolve(c, orig)
+                args.push(res)
+                if res != orig {
+                    changed = true
+                }
+                i += 1
+            }
+            if changed {
+                var unresolved = false
+                i = 0
+                while i < args.len() {
+                    if hc_ty_has_unresolved(c, args[i]) {
+                        unresolved = true
+                    }
+                    i += 1
+                }
+                if !unresolved {
+                    return hc_instantiate_gstruct(c, base, args, 0, 0)
+                }
+            }
+        }
+        return r
+    }
+    if k == HC_TY_ENUM {
+        let ei = (*c).ty_a[r]
+        let base = (*c).enum_gbase[ei]
+        if base >= 0 {
+            let st = (*c).enum_garg_start[ei]
+            let cnt = (*c).enum_garg_count[ei]
+            var changed = false
+            var args: Array<Int> = []
+            var i = 0
+            while i < cnt {
+                let orig = (*c).enum_gargs[st + i]
+                let res = hc_ty_force_resolve(c, orig)
+                args.push(res)
+                if res != orig {
+                    changed = true
+                }
+                i += 1
+            }
+            if changed {
+                var unresolved = false
+                i = 0
+                while i < args.len() {
+                    if hc_ty_has_unresolved(c, args[i]) {
+                        unresolved = true
+                    }
+                    i += 1
+                }
+                if !unresolved {
+                    return hc_instantiate_genum(c, base, args, 0, 0)
+                }
+            }
+        }
+        return r
+    }
+    return r
+}
+
+unsafe fn hc_gtype_display(c: *mut Compiler, base: String, args: Array<Int>) -> String {
+    var out = base
+    if args.len() > 0 {
+        out += "<"
+        var i = 0
+        while i < args.len() {
+            if i > 0 {
+                out += ", "
+            }
+            out += hc_ty_name(c, args[i])
+            i += 1
+        }
+        out += ">"
+    }
+    return out
+}
+
+unsafe fn hc_gstruct_find_inst(c: *mut Compiler, tmpl: Int, args: Array<Int>) -> Int {
+    var si = 0
+    while si < (*c).struct_names.len() {
+        if (*c).struct_gbase[si] == tmpl && (*c).struct_garg_count[si] == args.len() {
+            let st = (*c).struct_garg_start[si]
+            var same = true
+            var j = 0
+            while j < args.len() {
+                if (*c).struct_gargs[st + j] != args[j] {
+                    same = false
+                    break
+                }
+                j += 1
+            }
+            if same {
+                return si
+            }
+        }
+        si += 1
+    }
+    return -1
+}
+
+unsafe fn hc_genum_find_inst(c: *mut Compiler, tmpl: Int, args: Array<Int>) -> Int {
+    var ei = 0
+    while ei < (*c).enum_names.len() {
+        if (*c).enum_gbase[ei] == tmpl && (*c).enum_garg_count[ei] == args.len() {
+            let st = (*c).enum_garg_start[ei]
+            var same = true
+            var j = 0
+            while j < args.len() {
+                if (*c).enum_gargs[st + j] != args[j] {
+                    same = false
+                    break
+                }
+                j += 1
+            }
+            if same {
+                return ei
+            }
+        }
+        ei += 1
+    }
+    return -1
+}
+
+unsafe fn hc_gstruct_active_has(c: *mut Compiler, tmpl: Int) -> Bool {
+    var i = 0
+    while i < (*c).gstruct_active.len() {
+        if (*c).gstruct_active[i] == tmpl {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+unsafe fn hc_genum_active_has(c: *mut Compiler, tmpl: Int) -> Bool {
+    var i = 0
+    while i < (*c).genum_active.len() {
+        if (*c).genum_active[i] == tmpl {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+unsafe fn hc_ensure_cycle_state(c: *mut Compiler) {
+    while (*c).cycle_state.len() < (*c).ty_kind.len() {
+        (*c).cycle_state.push(0)
+    }
+}
+
+unsafe fn hc_reset_cycle_state(c: *mut Compiler) {
+    hc_ensure_cycle_state(c)
+    var i = 0
+    while i < (*c).cycle_state.len() {
+        (*c).cycle_state[i] = 0
+        i += 1
+    }
+}
+
+// Instantiate a generic struct template with concrete (or inference-var)
+// arguments. Fields are resolved under a temporary type-parameter environment
+// and cached by (template, args); recursive references find the in-progress
+// type ID before fields are resolved.
+unsafe fn hc_instantiate_gstruct(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int, col: Int) -> Int {
+    if tmpl < 0 || tmpl >= (*c).gstruct_names.len() {
+        hc_fail(c, line, col, "internal error: unknown generic struct template")
         return HC_TY_ERR
     }
-    return (*c).ty_kind[t]
+    let existing = hc_gstruct_find_inst(c, tmpl, args)
+    if existing >= 0 {
+        return (*c).struct_tids[existing]
+    }
+    let arena = (*c).arena
+    let d = (*c).gstruct_decls[tmpl]
+    let sname = (*c).gstruct_names[tmpl]
+    if hc_gstruct_active_has(c, tmpl) {
+        if (*c).box_depth > 0 {
+            // Growing polymorphic recursion is lazily erased through Box<T>:
+            // keep a placeholder type for the recursive instantiation so the
+            // enclosing (otherwise finite) value type can be declared/used.
+            return hc_new_polyrec_opaque(c, hc_gtype_display(c, sname, args))
+        }
+        hc_fail_node(c, d, "recursive value type is not supported (break the cycle with Box<T>)")
+        return HC_TY_ERR
+    }
+    let si = (*c).struct_names.len()
+    (*c).struct_names.push(sname)
+    (*c).struct_displays.push(hc_gtype_display(c, sname, args))
+    (*c).struct_decls.push(d)
+    (*c).struct_tids.push(-1)
+    (*c).struct_fstart.push(0)
+    (*c).struct_fcount.push(0)
+    (*c).struct_gbase.push(tmpl)
+    (*c).struct_garg_start.push( (*c).struct_gargs.len())
+    (*c).struct_garg_count.push(args.len())
+    var ai = 0
+    while ai < args.len() {
+        if args[ai] == HC_TY_ERR {
+            return HC_TY_ERR
+        }
+        (*c).struct_gargs.push(args[ai])
+        ai += 1
+    }
+    let tid = (*c).ty_kind.len()
+    (*c).ty_kind.push(HC_TY_STRUCT)
+    (*c).ty_a.push(si)
+    (*c).ty_b.push(0)
+    (*c).struct_tids[si] = tid
+    let oldn = (*c).ty_param_names.len()
+    var pi = 0
+    while pi < args.len() {
+        let pn = (*c).gstruct_params[ (*c).gstruct_pstart[tmpl] + pi]
+        (*c).ty_param_names.push(pn)
+        (*c).ty_param_types.push(args[pi])
+        pi += 1
+    }
+    (*c).gstruct_active.push(tmpl)
+    (*c).struct_fstart[si] = (*c).field_names.len()
+    let start = (*c).field_names.len()
+    var ok = true
+    var cur = ast_get(arena, d, ST_FIELDS)
+    while cur != 0 && ok {
+        let fnode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let fname = (*c).strings[ast_get(arena, fnode, SF_NAME)]
+        var seen = start
+        while seen < (*c).field_names.len() {
+            if (*c).field_names[seen] == fname {
+                hc_fail_node(c, fnode, "duplicate field '" + fname + "' in struct '" + sname + "'")
+                ok = false
+            }
+            seen += 1
+        }
+        if ok {
+            let fty_node = ast_get(arena, fnode, SF_TYPE)
+            let fty = hc_type_of(c, fty_node, ast_line(arena, fty_node), ast_col(arena, fty_node))
+            if (*c).failed {
+                ok = false
+            } else if !hc_ty_supported_payload(c, fty) {
+                hc_fail_node(c, fnode, "unsupported field type " + hc_ty_name(c, fty) + " for field '" + fname + "' in struct '" + sname + "' in this slice")
+                ok = false
+            } else {
+                (*c).field_names.push(fname)
+                (*c).field_types.push(fty)
+            }
+        }
+    }
+    (*c).struct_fcount[si] = (*c).field_names.len() - start
+    hc_pop_type_env(c, oldn)
+    let _a = (*c).gstruct_active.pop()
+    if !ok {
+        return HC_TY_ERR
+    }
+    hc_reset_cycle_state(c)
+    if hc_type_cycle_visit(c, tid) {
+        hc_fail_node(c, d, "recursive value type is not supported (break the cycle with Box<T>)")
+        return HC_TY_ERR
+    }
+    return tid
+}
+
+// Instantiate a generic enum template (same caching/recursion rules as
+// structs). Variant metadata is duplicated per instantiation so tags and
+// payload types are concrete for descriptors/codegen.
+unsafe fn hc_instantiate_genum(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int, col: Int) -> Int {
+    if tmpl < 0 || tmpl >= (*c).genum_names.len() {
+        hc_fail(c, line, col, "internal error: unknown generic enum template")
+        return HC_TY_ERR
+    }
+    let existing = hc_genum_find_inst(c, tmpl, args)
+    if existing >= 0 {
+        return (*c).enum_tids[existing]
+    }
+    let arena = (*c).arena
+    let d = (*c).genum_decls[tmpl]
+    let ename = (*c).genum_names[tmpl]
+    if hc_genum_active_has(c, tmpl) {
+        if (*c).box_depth > 0 {
+            return hc_new_polyrec_opaque(c, hc_gtype_display(c, ename, args))
+        }
+        hc_fail_node(c, d, "recursive value type is not supported (break the cycle with Box<T>)")
+        return HC_TY_ERR
+    }
+    let ei = (*c).enum_names.len()
+    (*c).enum_names.push(ename)
+    (*c).enum_displays.push(hc_gtype_display(c, ename, args))
+    (*c).enum_decls.push(d)
+    (*c).enum_tids.push(-1)
+    (*c).enum_vstart.push(0)
+    (*c).enum_vcount.push(0)
+    (*c).enum_gbase.push(tmpl)
+    (*c).enum_garg_start.push( (*c).enum_gargs.len())
+    (*c).enum_garg_count.push(args.len())
+    var ai = 0
+    while ai < args.len() {
+        if args[ai] == HC_TY_ERR {
+            return HC_TY_ERR
+        }
+        (*c).enum_gargs.push(args[ai])
+        ai += 1
+    }
+    let tid = (*c).ty_kind.len()
+    (*c).ty_kind.push(HC_TY_ENUM)
+    (*c).ty_a.push(ei)
+    (*c).ty_b.push(0)
+    (*c).enum_tids[ei] = tid
+    let oldn = (*c).ty_param_names.len()
+    var pi = 0
+    while pi < args.len() {
+        let pn = (*c).genum_params[ (*c).genum_pstart[tmpl] + pi]
+        (*c).ty_param_names.push(pn)
+        (*c).ty_param_types.push(args[pi])
+        pi += 1
+    }
+    (*c).genum_active.push(tmpl)
+    (*c).enum_vstart[ei] = (*c).variant_names.len()
+    let vstart = (*c).enum_vstart[ei]
+    var ok = true
+    var vcur = ast_get(arena, d, EN_VARIANTS)
+    while vcur != 0 && ok {
+        let vnode = ast_get(arena, vcur, L_VALUE)
+        vcur = ast_get(arena, vcur, L_NEXT)
+        let vname = (*c).strings[ast_get(arena, vnode, EV_NAME)]
+        var seen = vstart
+        while seen < (*c).variant_names.len() {
+            if (*c).variant_names[seen] == vname {
+                hc_fail_node(c, vnode, "duplicate variant '" + vname + "' in enum '" + ename + "'")
+                ok = false
+            }
+            seen += 1
+        }
+        if ok {
+            (*c).variant_names.push(vname)
+            (*c).variant_fstart.push( (*c).variant_field_types.len())
+            var n = 0
+            var tcur = ast_get(arena, vnode, EV_FIELD_TYPES)
+            while tcur != 0 && ok {
+                let tnode = ast_get(arena, tcur, L_VALUE)
+                tcur = ast_get(arena, tcur, L_NEXT)
+                let vty = hc_type_of(c, tnode, ast_line(arena, tnode), ast_col(arena, tnode))
+                if (*c).failed {
+                    ok = false
+                } else if !hc_ty_supported_payload(c, vty) {
+                    hc_fail_node(c, tnode, "unsupported payload type " + hc_ty_name(c, vty) + " in variant '" + ename + "::" + vname + "' in this slice")
+                    ok = false
+                } else {
+                    (*c).variant_field_types.push(vty)
+                    n += 1
+                }
+            }
+            (*c).variant_fcount.push(n)
+        }
+    }
+    (*c).enum_vcount[ei] = (*c).variant_names.len() - vstart
+    hc_pop_type_env(c, oldn)
+    let _a = (*c).genum_active.pop()
+    if !ok {
+        return HC_TY_ERR
+    }
+    hc_reset_cycle_state(c)
+    if hc_type_cycle_visit(c, tid) {
+        hc_fail_node(c, d, "recursive value type is not supported (break the cycle with Box<T>)")
+        return HC_TY_ERR
+    }
+    return tid
+}
+
+unsafe fn hc_ty_kind(c: *mut Compiler, t: Int) -> Int {
+    let r = hc_ty_resolve(c, t)
+    if r < 0 || r >= (*c).ty_kind.len() {
+        return HC_TY_ERR
+    }
+    return (*c).ty_kind[r]
 }
 
 unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
-    let k = hc_ty_kind(c, t)
+    let rt = hc_ty_resolve(c, t)
+    let k = hc_ty_kind(c, rt)
     if k == HC_TY_UNIT {
         return "Unit"
     }
@@ -975,34 +2035,34 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
         return "Float"
     }
     if k == HC_TY_ARRAY {
-        return "Array<" + hc_ty_name(c, (*c).ty_a[t]) + ">"
+        return "Array<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
     }
     if k == HC_TY_OPTION {
-        return "Option<" + hc_ty_name(c, (*c).ty_a[t]) + ">"
+        return "Option<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
     }
     if k == HC_TY_RESULT {
-        return "Result<" + hc_ty_name(c, (*c).ty_a[t]) + ", " + hc_ty_name(c, (*c).ty_b[t]) + ">"
+        return "Result<" + hc_ty_name(c, (*c).ty_a[rt]) + ", " + hc_ty_name(c, (*c).ty_b[rt]) + ">"
     }
     if k == HC_TY_STRUCT {
-        return (*c).struct_names[ (*c).ty_a[t]]
+        return (*c).struct_displays[ (*c).ty_a[rt]]
     }
     if k == HC_TY_ENUM {
-        return (*c).enum_names[ (*c).ty_a[t]]
+        return (*c).enum_displays[ (*c).ty_a[rt]]
     }
     if k == HC_TY_POINTER {
-        if (*c).ty_b[t] != 0 {
-            return "*mut " + hc_ty_name(c, (*c).ty_a[t])
+        if (*c).ty_b[rt] != 0 {
+            return "*mut " + hc_ty_name(c, (*c).ty_a[rt])
         }
-        return "*const " + hc_ty_name(c, (*c).ty_a[t])
+        return "*const " + hc_ty_name(c, (*c).ty_a[rt])
     }
     if k == HC_TY_NEVER {
         return "Never"
     }
     if k == HC_TY_BOX {
-        return "Box<" + hc_ty_name(c, (*c).ty_a[t]) + ">"
+        return "Box<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
     }
     if k == HC_TY_FUNCTION {
-        let sig = (*c).ty_a[t]
+        let sig = (*c).ty_a[rt]
         var out = "fn("
         let ps = (*c).fty_pstart[sig]
         let pc = (*c).fty_pcount[sig]
@@ -1017,6 +2077,12 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
         out += ") -> "
         out += hc_ty_name(c, (*c).fty_ret[sig])
         return out
+    }
+    if k == HC_TY_INFER {
+        return "_"
+    }
+    if k == HC_TY_OPAQUE {
+        return (*c).opaque_names[ (*c).ty_b[rt]]
     }
     return "<error>"
 }
@@ -1060,7 +2126,8 @@ unsafe fn hc_ty_is_box(c: *mut Compiler, t: Int) -> Bool {
 // Function signature accessors (valid only when hc_ty_is_function is true).
 unsafe fn hc_ty_fn_sig(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_function(c, t) {
-        return (*c).ty_a[t]
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_a[r]
     }
     return -1
 }
@@ -1134,15 +2201,24 @@ unsafe fn hc_ty_function(c: *mut Compiler, params: Array<Int>, ret: Int) -> Int 
 // Implicit conversions allowed at typed sink boundaries. Pointers may coerce
 // from `*mut T` to `*const T`; everything else must match exactly.
 unsafe fn hc_ty_can_assign(c: *mut Compiler, actual: Int, expected: Int) -> Bool {
-    if actual == expected {
+    var ra = hc_ty_resolve(c, actual)
+    var re = hc_ty_resolve(c, expected)
+    if (*c).ty_infer_count > 0 {
+        ra = hc_ty_force_resolve(c, ra)
+        re = hc_ty_force_resolve(c, re)
+    }
+    if ra == re {
         return true
     }
-    if actual == HC_TY_NEVER || actual == HC_TY_ERR || expected == HC_TY_ERR {
+    if ra == HC_TY_NEVER || ra == HC_TY_ERR || re == HC_TY_ERR {
         return false
     }
-    if hc_ty_is_pointer(c, actual) && hc_ty_is_pointer(c, expected) {
-        if (*c).ty_a[actual] == (*c).ty_a[expected] {
-            if (*c).ty_b[expected] == 0 {
+    if (*c).ty_infer_count > 0 && (hc_ty_has_infer(c, ra) || hc_ty_has_infer(c, re)) {
+        return hc_ty_unify(c, ra, re)
+    }
+    if hc_ty_is_pointer(c, ra) && hc_ty_is_pointer(c, re) {
+        if (*c).ty_a[ra] == (*c).ty_a[re] {
+            if (*c).ty_b[re] == 0 {
                 return true
             }
         }
@@ -1152,14 +2228,16 @@ unsafe fn hc_ty_can_assign(c: *mut Compiler, actual: Int, expected: Int) -> Bool
 
 unsafe fn hc_ty_pointee(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_pointer(c, t) {
-        return (*c).ty_a[t]
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_a[r]
     }
     return HC_TY_ERR
 }
 
 unsafe fn hc_ty_ptr_is_mut(c: *mut Compiler, t: Int) -> Bool {
     if hc_ty_is_pointer(c, t) {
-        return (*c).ty_b[t] != 0
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_b[r] != 0
     }
     return false
 }
@@ -1170,14 +2248,16 @@ unsafe fn hc_ty_is_composite(c: *mut Compiler, t: Int) -> Bool {
 
 unsafe fn hc_ty_struct_index(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_struct(c, t) {
-        return (*c).ty_a[t]
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_a[r]
     }
     return -1
 }
 
 unsafe fn hc_ty_enum_index(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_enum(c, t) {
-        return (*c).ty_a[t]
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_a[r]
     }
     return -1
 }
@@ -1414,6 +2494,13 @@ unsafe fn hc_peek_type_node(c: *mut Compiler, node: Int) -> Int {
     }
     let name = (*c).strings[ast_get(arena, node, TY_NAME)]
     let targs = ast_get(arena, node, TY_ARGS)
+    let active0 = hc_active_type_param(c, name)
+    if active0 != HC_TY_ERR {
+        if targs != 0 {
+            return HC_TY_ERR
+        }
+        return active0
+    }
     if name == "Array" {
         if targs == 0 || ast_list_len(arena, targs) != 1 {
             return HC_TY_ERR
@@ -1452,7 +2539,9 @@ unsafe fn hc_peek_type_node(c: *mut Compiler, node: Int) -> Int {
         if targs == 0 || ast_list_len(arena, targs) != 1 {
             return HC_TY_ERR
         }
+        (*c).box_depth += 1
         let payload = hc_peek_type_node(c, ast_get(arena, targs, L_VALUE))
+        (*c).box_depth -= 1
         if payload == HC_TY_ERR {
             return HC_TY_ERR
         }
@@ -1460,6 +2549,40 @@ unsafe fn hc_peek_type_node(c: *mut Compiler, node: Int) -> Int {
             return HC_TY_ERR
         }
         return hc_ty_box(c, payload)
+    }
+    let gsi = hc_find_gstruct(c, name)
+    if gsi >= 0 {
+        if ast_list_len(arena, targs) != (*c).gstruct_pcount[gsi] {
+            return HC_TY_ERR
+        }
+        var args: Array<Int> = []
+        var acur = targs
+        while acur != 0 {
+            let at = hc_peek_type_node(c, ast_get(arena, acur, L_VALUE))
+            if at == HC_TY_ERR {
+                return HC_TY_ERR
+            }
+            args.push(at)
+            acur = ast_get(arena, acur, L_NEXT)
+        }
+        return hc_instantiate_gstruct(c, gsi, args, ast_line(arena, node), ast_col(arena, node))
+    }
+    let gei = hc_find_genum(c, name)
+    if gei >= 0 {
+        if ast_list_len(arena, targs) != (*c).genum_pcount[gei] {
+            return HC_TY_ERR
+        }
+        var args: Array<Int> = []
+        var acur = targs
+        while acur != 0 {
+            let at = hc_peek_type_node(c, ast_get(arena, acur, L_VALUE))
+            if at == HC_TY_ERR {
+                return HC_TY_ERR
+            }
+            args.push(at)
+            acur = ast_get(arena, acur, L_NEXT)
+        }
+        return hc_instantiate_genum(c, gei, args, ast_line(arena, node), ast_col(arena, node))
     }
     if targs != 0 {
         return HC_TY_ERR
@@ -1590,8 +2713,8 @@ unsafe fn hc_peek_pat_bindings(c: *mut Compiler, pat: Int, ty: Int) -> Bool {
             return false
         }
         if hc_ty_is_enum(c, ty) {
-            let gv = hc_find_enum_variant_gv(c, path)
-            if gv < 0 || hc_gv_enum(c, gv) != hc_ty_enum_index(c, ty) {
+            let gv = hc_enum_variant_for_type(c, ty, path)
+            if gv < 0 {
                 return false
             }
             if argc != (*c).variant_fcount[gv] {
@@ -1806,6 +2929,14 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
     if k == EK_IDENT {
         let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
         if name.contains("::") {
+            var phead0 = ""
+            var ptail0 = ""
+            if hc_path_split(c, name, addr_of_mut(phead0), addr_of_mut(ptail0)) {
+                let pgi0 = hc_find_genum(c, phead0)
+                if pgi0 >= 0 && hc_genum_template_has_variant(c, pgi0, ptail0) {
+                    return hc_peek_generic_enum_ctor_type(c, node, name, 0)
+                }
+            }
             let gv = hc_find_enum_variant_gv(c, name)
             if gv >= 0 && (*c).variant_fcount[gv] == 0 {
                 return (*c).enum_tids[hc_gv_enum(c, gv)]
@@ -1830,6 +2961,9 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
                 fi += 1
             }
             return hc_ty_function(c, fps, (*c).fn_ret[fpi])
+        }
+        if hc_find_gfn(c, name) >= 0 {
+            return HC_TY_ERR
         }
         return HC_TY_ERR
     }
@@ -1946,6 +3080,10 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         if name.contains("::") {
             return HC_TY_ERR
         }
+        let gsi = hc_find_gstruct(c, name)
+        if gsi >= 0 {
+            return hc_peek_generic_struct_lit_type(c, node, gsi)
+        }
         let si = hc_find_struct(c, name)
         if si >= 0 {
             return (*c).struct_tids[si]
@@ -2008,6 +3146,14 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             return HC_TY_ERR
         }
         if name.contains("::") {
+            var pqhead0 = ""
+            var pqtail0 = ""
+            if hc_path_split(c, name, addr_of_mut(pqhead0), addr_of_mut(pqtail0)) {
+                let pqgi0 = hc_find_genum(c, pqhead0)
+                if pqgi0 >= 0 && hc_genum_template_has_variant(c, pqgi0, pqtail0) {
+                    return hc_peek_generic_enum_ctor_type(c, node, name, ast_get(arena, node, EX_ARGS))
+                }
+            }
             let gv = hc_find_enum_variant_gv(c, name)
             if gv >= 0 {
                 return (*c).enum_tids[hc_gv_enum(c, gv)]
@@ -2015,12 +3161,23 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             var head = ""
             var tail = ""
             if hc_path_split(c, name, addr_of_mut(head), addr_of_mut(tail)) {
+                let smi = hc_find_static_method_template(c, head, tail)
+                if smi >= 0 {
+                    if !(*c).mtmpl_has_self[smi] {
+                        return hc_peek_generic_static_method_type(c, node, smi)
+                    }
+                    return HC_TY_ERR
+                }
                 let fidx = hc_peek_static_method_fidx(c, head, tail)
                 if fidx >= 0 {
                     return (*c).fn_ret[fidx]
                 }
             }
             return HC_TY_ERR
+        }
+        let gfi = hc_find_gfn(c, name)
+        if gfi >= 0 {
+            return hc_peek_generic_call_type(c, node, gfi)
         }
         let fidx = hc_find_func(c, name)
         if fidx >= 0 {
@@ -2063,6 +3220,10 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             let fidx = hc_find_method(c, rty, mname)
             if fidx >= 0 && (*c).fn_method_has_self[fidx] {
                 return (*c).fn_ret[fidx]
+            }
+            let gmi = hc_find_method_template(c, rty, mname)
+            if gmi >= 0 && (*c).mtmpl_has_self[gmi] {
+                return hc_peek_generic_instance_method_type(c, node, rty, gmi)
             }
             return HC_TY_ERR
         }
@@ -2486,28 +3647,32 @@ unsafe fn hc_emit_static_method_call(c: *mut Compiler, node: Int, fidx: Int, pre
 
 unsafe fn hc_ty_option_payload(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_option(c, t) {
-        return (*c).ty_a[t]
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_a[r]
     }
     return HC_TY_ERR
 }
 
 unsafe fn hc_ty_box_payload(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_box(c, t) {
-        return (*c).ty_a[t]
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_a[r]
     }
     return HC_TY_ERR
 }
 
 unsafe fn hc_ty_result_ok(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_result(c, t) {
-        return (*c).ty_a[t]
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_a[r]
     }
     return HC_TY_ERR
 }
 
 unsafe fn hc_ty_result_err(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_result(c, t) {
-        return (*c).ty_b[t]
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_b[r]
     }
     return HC_TY_ERR
 }
@@ -2515,15 +3680,16 @@ unsafe fn hc_ty_result_err(c: *mut Compiler, t: Int) -> Int {
 // Intern Box<payload>. Box is a heap indirection (one 8-byte GC cell holding
 // the payload word) and therefore breaks recursive value-type cycles.
 unsafe fn hc_ty_box(c: *mut Compiler, payload: Int) -> Int {
+    let pl = hc_ty_resolve(c, payload)
     var i = HC_TY_BASE_COUNT
     while i < (*c).ty_kind.len() {
-        if (*c).ty_kind[i] == HC_TY_BOX && (*c).ty_a[i] == payload {
+        if (*c).ty_kind[i] == HC_TY_BOX && (*c).ty_a[i] == pl {
             return i
         }
         i += 1
     }
     (*c).ty_kind.push(HC_TY_BOX)
-    (*c).ty_a.push(payload)
+    (*c).ty_a.push(pl)
     (*c).ty_b.push(0)
     return (*c).ty_kind.len() - 1
 }
@@ -2538,7 +3704,7 @@ unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT {
         return true
     }
-    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE {
         return true
     }
     return false
@@ -2546,22 +3712,24 @@ unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
 
 unsafe fn hc_ty_elem(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_array(c, t) {
-        return (*c).ty_a[t]
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_a[r]
     }
     return HC_TY_ERR
 }
 
 // Intern Array<elem>: structurally equal array types share one type ID.
 unsafe fn hc_ty_array(c: *mut Compiler, elem: Int) -> Int {
+    let el = hc_ty_resolve(c, elem)
     var i = HC_TY_BASE_COUNT
     while i < (*c).ty_kind.len() {
-        if (*c).ty_kind[i] == HC_TY_ARRAY && (*c).ty_a[i] == elem {
+        if (*c).ty_kind[i] == HC_TY_ARRAY && (*c).ty_a[i] == el {
             return i
         }
         i += 1
     }
     (*c).ty_kind.push(HC_TY_ARRAY)
-    (*c).ty_a.push(elem)
+    (*c).ty_a.push(el)
     (*c).ty_b.push(0)
     return (*c).ty_kind.len() - 1
 }
@@ -2570,49 +3738,53 @@ unsafe fn hc_ty_array(c: *mut Compiler, elem: Int) -> Int {
 // otherwise append a new table entry. Interned IDs make type equality a
 // simple integer comparison.
 unsafe fn hc_ty_option(c: *mut Compiler, payload: Int) -> Int {
+    let pl = hc_ty_resolve(c, payload)
     var i = HC_TY_BASE_COUNT
     while i < (*c).ty_kind.len() {
-        if (*c).ty_kind[i] == HC_TY_OPTION && (*c).ty_a[i] == payload {
+        if (*c).ty_kind[i] == HC_TY_OPTION && (*c).ty_a[i] == pl {
             return i
         }
         i += 1
     }
     (*c).ty_kind.push(HC_TY_OPTION)
-    (*c).ty_a.push(payload)
+    (*c).ty_a.push(pl)
     (*c).ty_b.push(0)
     return (*c).ty_kind.len() - 1
 }
 
 // Intern Result<ok, err>.
 unsafe fn hc_ty_result(c: *mut Compiler, ok: Int, err: Int) -> Int {
+    let okr = hc_ty_resolve(c, ok)
+    let errr = hc_ty_resolve(c, err)
     var i = HC_TY_BASE_COUNT
     while i < (*c).ty_kind.len() {
-        if (*c).ty_kind[i] == HC_TY_RESULT && (*c).ty_a[i] == ok && (*c).ty_b[i] == err {
+        if (*c).ty_kind[i] == HC_TY_RESULT && (*c).ty_a[i] == okr && (*c).ty_b[i] == errr {
             return i
         }
         i += 1
     }
     (*c).ty_kind.push(HC_TY_RESULT)
-    (*c).ty_a.push(ok)
-    (*c).ty_b.push(err)
+    (*c).ty_a.push(okr)
+    (*c).ty_b.push(errr)
     return (*c).ty_kind.len() - 1
 }
 
 // Intern a raw pointer type *mut T (is_mut != 0) / *const T (is_mut == 0).
 unsafe fn hc_ty_pointer(c: *mut Compiler, pointee: Int, is_mut: Bool) -> Int {
+    let poi = hc_ty_resolve(c, pointee)
     var m = 0
     if is_mut {
         m = 1
     }
     var i = HC_TY_BASE_COUNT
     while i < (*c).ty_kind.len() {
-        if (*c).ty_kind[i] == HC_TY_POINTER && (*c).ty_a[i] == pointee && (*c).ty_b[i] == m {
+        if (*c).ty_kind[i] == HC_TY_POINTER && (*c).ty_a[i] == poi && (*c).ty_b[i] == m {
             return i
         }
         i += 1
     }
     (*c).ty_kind.push(HC_TY_POINTER)
-    (*c).ty_a.push(pointee)
+    (*c).ty_a.push(poi)
     (*c).ty_b.push(m)
     return (*c).ty_kind.len() - 1
 }
@@ -2726,6 +3898,15 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     }
     let name = (*c).strings[ast_get( (*c).arena, node, TY_NAME)]
     let targs = ast_get( (*c).arena, node, TY_ARGS)
+    // Type parameters shadow built-in and user type names (e.g. <Box>, <Foo>).
+    let active0 = hc_active_type_param(c, name)
+    if active0 != HC_TY_ERR {
+        if targs != 0 {
+            hc_fail(c, line, col, "type parameter '" + name + "' cannot take type arguments")
+            return HC_TY_ERR
+        }
+        return active0
+    }
     if name == "Array" {
         if targs == 0 {
             hc_fail(c, line, col, "Array requires a type argument such as Array<Int>")
@@ -2806,7 +3987,9 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
             return HC_TY_ERR
         }
         let payload_node = ast_get( (*c).arena, targs, L_VALUE)
+        (*c).box_depth += 1
         let payload = hc_type_of(c, payload_node, line, col)
+        (*c).box_depth -= 1
         if (*c).failed {
             return HC_TY_ERR
         }
@@ -2816,8 +3999,55 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         }
         return hc_ty_box(c, payload)
     }
+    let gsi = hc_find_gstruct(c, name)
+    if gsi >= 0 {
+        let expect = (*c).gstruct_pcount[gsi]
+        let nargs = ast_list_len( (*c).arena, targs)
+        if nargs != expect {
+            hc_fail(c, line, col, "type '" + name + "' expects " + str(expect) + " type argument(s), got " + str(nargs))
+            return HC_TY_ERR
+        }
+        var args: Array<Int> = []
+        var acur = targs
+        while acur != 0 {
+            let anode = ast_get( (*c).arena, acur, L_VALUE)
+            acur = ast_get( (*c).arena, acur, L_NEXT)
+            let at = hc_type_of(c, anode, line, col)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            args.push(at)
+        }
+        return hc_instantiate_gstruct(c, gsi, args, line, col)
+    }
+    let gei = hc_find_genum(c, name)
+    if gei >= 0 {
+        let expect = (*c).genum_pcount[gei]
+        let nargs = ast_list_len( (*c).arena, targs)
+        if nargs != expect {
+            hc_fail(c, line, col, "type '" + name + "' expects " + str(expect) + " type argument(s), got " + str(nargs))
+            return HC_TY_ERR
+        }
+        var args: Array<Int> = []
+        var acur = targs
+        while acur != 0 {
+            let anode = ast_get( (*c).arena, acur, L_VALUE)
+            acur = ast_get( (*c).arena, acur, L_NEXT)
+            let at = hc_type_of(c, anode, line, col)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            args.push(at)
+        }
+        return hc_instantiate_genum(c, gei, args, line, col)
+    }
     if targs != 0 {
-        hc_fail(c, line, col, "unsupported type: generic type arguments are only supported for Array, Option, Result and Box in this slice")
+        let si0 = hc_find_struct(c, name)
+        if si0 >= 0 || hc_find_enum(c, name) >= 0 {
+            hc_fail(c, line, col, "type '" + name + "' expects 0 type argument(s), got " + str(ast_list_len( (*c).arena, targs)))
+            return HC_TY_ERR
+        }
+        hc_fail(c, line, col, "unknown type '" + name + "'")
         return HC_TY_ERR
     }
     if name == "Int" {
@@ -2847,7 +4077,7 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     if ai >= 0 {
         return hc_alias_type(c, ai, line, col)
     }
-    hc_fail(c, line, col, "unsupported type '" + name + "': this slice supports Int, Bool, String, Unit, Array<T>, Option<T>, Result<T, E>, declared structs, declared enums, type aliases and raw pointer types")
+    hc_fail(c, line, col, "unknown type '" + name + "'")
     return HC_TY_ERR
 }
 
@@ -2891,6 +4121,13 @@ unsafe fn hc_has_method_named(c: *mut Compiler, name: String) -> Bool {
         }
         i += 1
     }
+    i = 0
+    while i < (*c).mtmpl_names.len() {
+        if (*c).mtmpl_names[i] == name {
+            return true
+        }
+        i += 1
+    }
     return false
 }
 
@@ -2916,6 +4153,12 @@ unsafe fn hc_builtin_box_available(c: *mut Compiler) -> Bool {
         return false
     }
     if hc_find_enum(c, "Box") >= 0 {
+        return false
+    }
+    if hc_find_gstruct(c, "Box") >= 0 {
+        return false
+    }
+    if hc_find_genum(c, "Box") >= 0 {
         return false
     }
     if hc_find_alias(c, "Box") >= 0 {
@@ -3074,14 +4317,15 @@ fn hc_float_bits(f: Float) -> Int {
 // Depth-first traversal of the user value-type graph used to reject recursive
 // value types (the reference rejects cycles not broken by Box<T>).
 unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
-    let k = hc_ty_kind(c, tid)
+    let rtid = hc_ty_resolve(c, tid)
+    let k = hc_ty_kind(c, rtid)
     if k == HC_TY_POINTER || k == HC_TY_BOX {
         // Raw pointers and Box<T> are 8-byte references and break value-type
         // recursion (e.g. `struct Node { next: Option<Box<Node>> }` is allowed).
         return false
     }
     if k == HC_TY_ARRAY {
-        return hc_type_cycle_visit(c, (*c).ty_a[tid])
+        return hc_type_cycle_visit(c, (*c).ty_a[rtid])
     }
     if k == HC_TY_OPTION {
         return hc_type_cycle_visit(c, hc_ty_option_payload(c, tid))
@@ -3093,18 +4337,19 @@ unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
         return hc_type_cycle_visit(c, hc_ty_result_err(c, tid))
     }
     if k == HC_TY_STRUCT || k == HC_TY_ENUM {
+        hc_ensure_cycle_state(c)
         if tid < 0 || tid >= (*c).cycle_state.len() {
             return false
         }
-        if (*c).cycle_state[tid] == 1 {
+        if (*c).cycle_state[rtid] == 1 {
             return true
         }
-        if (*c).cycle_state[tid] == 2 {
+        if (*c).cycle_state[rtid] == 2 {
             return false
         }
-        (*c).cycle_state[tid] = 1
+        (*c).cycle_state[rtid] = 1
         if k == HC_TY_STRUCT {
-            let si = (*c).ty_a[tid]
+            let si = (*c).ty_a[rtid]
             let start = (*c).struct_fstart[si]
             let count = (*c).struct_fcount[si]
             var i = 0
@@ -3115,7 +4360,7 @@ unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
                 i += 1
             }
         } else {
-            let ei = (*c).ty_a[tid]
+            let ei = (*c).ty_a[rtid]
             let vs = (*c).enum_vstart[ei]
             let vc = (*c).enum_vcount[ei]
             var i = 0
@@ -3133,7 +4378,7 @@ unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
                 i += 1
             }
         }
-        (*c).cycle_state[tid] = 2
+        (*c).cycle_state[rtid] = 2
         return false
     }
     return false
@@ -3146,17 +4391,14 @@ unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
 unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
     let arena = (*c).arena
     let root = (*c).root
-    // ---- pass 1: names and type IDs ----
+    // ---- pass 1: names and type IDs (non-generic concrete types plus
+    // generic declaration templates) ----
     var cur = ast_get(arena, root, PROG_STRUCTS)
     while cur != 0 {
         let d = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
         let line = ast_line(arena, d)
         let col = ast_col(arena, d)
-        if ast_get(arena, d, ST_TYPE_PARAMS) != 0 {
-            hc_fail(c, line, col, "generic structs are not supported in this slice")
-            return false
-        }
         if ast_get(arena, d, ST_REPR_C) != 0 || ast_get(arena, d, ST_REPR_PACKED) != 0 || ast_get(arena, d, ST_REPR_ALIGN) != 0 {
             hc_fail(c, line, col, "struct repr attributes are not supported in this slice")
             return false
@@ -3166,21 +4408,42 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
             hc_fail(c, line, col, "type name '" + name + "' is reserved in this slice")
             return false
         }
-        if hc_find_struct(c, name) >= 0 || hc_find_enum(c, name) >= 0 {
+        if hc_find_struct(c, name) >= 0 || hc_find_enum(c, name) >= 0 || hc_find_gstruct(c, name) >= 0 || hc_find_genum(c, name) >= 0 {
             hc_fail(c, line, col, "duplicate type name '" + name + "'")
             return false
         }
-        let si = (*c).struct_names.len()
-        (*c).struct_names.push(name)
-        (*c).struct_decls.push(d)
-        (*c).struct_tids.push(-1)
-        (*c).struct_fstart.push(0)
-        (*c).struct_fcount.push(0)
-        let tid = (*c).ty_kind.len()
-        (*c).ty_kind.push(HC_TY_STRUCT)
-        (*c).ty_a.push(si)
-        (*c).ty_b.push(0)
-        (*c).struct_tids[si] = tid
+        let tplist = ast_get(arena, d, ST_TYPE_PARAMS)
+        if tplist != 0 {
+            let pnames = hc_gparams_collect(c, tplist)
+            if (*c).failed {
+                return false
+            }
+            (*c).gstruct_names.push(name)
+            (*c).gstruct_decls.push(d)
+            (*c).gstruct_pstart.push( (*c).gstruct_params.len())
+            (*c).gstruct_pcount.push(pnames.len())
+            var pj = 0
+            while pj < pnames.len() {
+                (*c).gstruct_params.push(pnames[pj])
+                pj += 1
+            }
+        } else {
+            let si = (*c).struct_names.len()
+            (*c).struct_names.push(name)
+            (*c).struct_displays.push(name)
+            (*c).struct_decls.push(d)
+            (*c).struct_tids.push(-1)
+            (*c).struct_fstart.push(0)
+            (*c).struct_fcount.push(0)
+            (*c).struct_gbase.push(-1)
+            (*c).struct_garg_start.push(0)
+            (*c).struct_garg_count.push(0)
+            let tid = (*c).ty_kind.len()
+            (*c).ty_kind.push(HC_TY_STRUCT)
+            (*c).ty_a.push(si)
+            (*c).ty_b.push(0)
+            (*c).struct_tids[si] = tid
+        }
     }
     cur = ast_get(arena, root, PROG_ENUMS)
     while cur != 0 {
@@ -3188,10 +4451,6 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         cur = ast_get(arena, cur, L_NEXT)
         let line = ast_line(arena, d)
         let col = ast_col(arena, d)
-        if ast_get(arena, d, EN_TYPE_PARAMS) != 0 {
-            hc_fail(c, line, col, "generic enums are not supported in this slice")
-            return false
-        }
         if ast_get(arena, d, EN_REPR_C) != 0 || ast_get(arena, d, EN_REPR_PACKED) != 0 || ast_get(arena, d, EN_REPR_ALIGN) != 0 {
             hc_fail(c, line, col, "enum repr attributes are not supported in this slice")
             return false
@@ -3201,21 +4460,42 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
             hc_fail(c, line, col, "type name '" + name + "' is reserved in this slice")
             return false
         }
-        if hc_find_struct(c, name) >= 0 || hc_find_enum(c, name) >= 0 {
+        if hc_find_struct(c, name) >= 0 || hc_find_enum(c, name) >= 0 || hc_find_gstruct(c, name) >= 0 || hc_find_genum(c, name) >= 0 {
             hc_fail(c, line, col, "duplicate type name '" + name + "'")
             return false
         }
-        let ei = (*c).enum_names.len()
-        (*c).enum_names.push(name)
-        (*c).enum_decls.push(d)
-        (*c).enum_tids.push(-1)
-        (*c).enum_vstart.push(0)
-        (*c).enum_vcount.push(0)
-        let tid = (*c).ty_kind.len()
-        (*c).ty_kind.push(HC_TY_ENUM)
-        (*c).ty_a.push(ei)
-        (*c).ty_b.push(0)
-        (*c).enum_tids[ei] = tid
+        let tplist = ast_get(arena, d, EN_TYPE_PARAMS)
+        if tplist != 0 {
+            let pnames = hc_gparams_collect(c, tplist)
+            if (*c).failed {
+                return false
+            }
+            (*c).genum_names.push(name)
+            (*c).genum_decls.push(d)
+            (*c).genum_pstart.push( (*c).genum_params.len())
+            (*c).genum_pcount.push(pnames.len())
+            var pj = 0
+            while pj < pnames.len() {
+                (*c).genum_params.push(pnames[pj])
+                pj += 1
+            }
+        } else {
+            let ei = (*c).enum_names.len()
+            (*c).enum_names.push(name)
+            (*c).enum_displays.push(name)
+            (*c).enum_decls.push(d)
+            (*c).enum_tids.push(-1)
+            (*c).enum_vstart.push(0)
+            (*c).enum_vcount.push(0)
+            (*c).enum_gbase.push(-1)
+            (*c).enum_garg_start.push(0)
+            (*c).enum_garg_count.push(0)
+            let tid = (*c).ty_kind.len()
+            (*c).ty_kind.push(HC_TY_ENUM)
+            (*c).ty_a.push(ei)
+            (*c).ty_b.push(0)
+            (*c).enum_tids[ei] = tid
+        }
     }
     // ---- pass 1b: type alias names, then resolve every alias target ----
     var acur = ast_get(arena, root, PROG_ALIASES)
@@ -3229,7 +4509,7 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
             hc_fail(c, line, col, "type alias name '" + aname + "' is reserved")
             return false
         }
-        if hc_find_struct(c, aname) >= 0 || hc_find_enum(c, aname) >= 0 || hc_find_alias(c, aname) >= 0 {
+        if hc_find_struct(c, aname) >= 0 || hc_find_enum(c, aname) >= 0 || hc_find_gstruct(c, aname) >= 0 || hc_find_genum(c, aname) >= 0 || hc_find_alias(c, aname) >= 0 {
             hc_fail(c, line, col, "duplicate type name '" + aname + "'")
             return false
         }
@@ -3248,9 +4528,15 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         }
         ari += 1
     }
-    // ---- pass 2: resolve fields and variant payload types ----
+    // ---- pass 2: resolve fields and variant payload types for non-generic
+    // concrete declarations (generic instantiations resolve on demand) ----
+    let nstruct0 = (*c).struct_names.len()
     var si = 0
-    while si < (*c).struct_names.len() {
+    while si < nstruct0 {
+        if (*c).struct_gbase[si] >= 0 {
+            si += 1
+            continue
+        }
         let d = (*c).struct_decls[si]
         let sname = (*c).struct_names[si]
         (*c).struct_fstart[si] = (*c).field_names.len()
@@ -3282,8 +4568,13 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         (*c).struct_fcount[si] = (*c).field_names.len() - start
         si += 1
     }
+    let nenum0 = (*c).enum_names.len()
     var ei = 0
-    while ei < (*c).enum_names.len() {
+    while ei < nenum0 {
+        if (*c).enum_gbase[ei] >= 0 {
+            ei += 1
+            continue
+        }
         let d = (*c).enum_decls[ei]
         let ename = (*c).enum_names[ei]
         (*c).enum_vstart[ei] = (*c).variant_names.len()
@@ -3324,30 +4615,57 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         (*c).enum_vcount[ei] = (*c).variant_names.len() - vstart
         ei += 1
     }
-    // ---- pass 3: reject recursive value types ----
-    while (*c).cycle_state.len() > 0 {
-        let _x = (*c).cycle_state.pop()
+    // ---- pass 2c: validate generic struct/enum templates even if never
+    // instantiated by user code (unknown field types, recursive cycles) ----
+    var gti = 0
+    while gti < (*c).gstruct_names.len() {
+        let n = (*c).gstruct_pcount[gti]
+        var gargs: Array<Int> = []
+        var gi = 0
+        while gi < n {
+            gargs.push(hc_new_infer_var(c))
+            gi += 1
+        }
+        let gd = (*c).gstruct_decls[gti]
+        let gtid = hc_instantiate_gstruct(c, gti, gargs, ast_line(arena, gd), ast_col(arena, gd))
+        if (*c).failed || gtid == HC_TY_ERR {
+            return false
+        }
+        gti += 1
     }
+    gti = 0
+    while gti < (*c).genum_names.len() {
+        let n = (*c).genum_pcount[gti]
+        var gargs: Array<Int> = []
+        var gi = 0
+        while gi < n {
+            gargs.push(hc_new_infer_var(c))
+            gi += 1
+        }
+        let gd = (*c).genum_decls[gti]
+        let gtid = hc_instantiate_genum(c, gti, gargs, ast_line(arena, gd), ast_col(arena, gd))
+        if (*c).failed || gtid == HC_TY_ERR {
+            return false
+        }
+        gti += 1
+    }
+    // ---- pass 3: reject recursive value types ----
+    hc_reset_cycle_state(c)
     var ti = 0
-    while ti < (*c).ty_kind.len() {
-        (*c).cycle_state.push(0)
+    while ti < (*c).struct_tids.len() {
+        if hc_type_cycle_visit(c, (*c).struct_tids[ti]) {
+            hc_fail_node(c, (*c).struct_decls[ti], "recursive value type is not supported (break the cycle with Box<T>)")
+            return false
+        }
         ti += 1
     }
-    si = 0
-    while si < (*c).struct_tids.len() {
-        if hc_type_cycle_visit(c, (*c).struct_tids[si]) {
-            hc_fail_node(c, (*c).struct_decls[si], "recursive value type is not supported (break the cycle with Box<T>)")
+    ti = 0
+    while ti < (*c).enum_tids.len() {
+        if hc_type_cycle_visit(c, (*c).enum_tids[ti]) {
+            hc_fail_node(c, (*c).enum_decls[ti], "recursive value type is not supported (break the cycle with Box<T>)")
             return false
         }
-        si += 1
-    }
-    ei = 0
-    while ei < (*c).enum_tids.len() {
-        if hc_type_cycle_visit(c, (*c).enum_tids[ei]) {
-            hc_fail_node(c, (*c).enum_decls[ei], "recursive value type is not supported (break the cycle with Box<T>)")
-            return false
-        }
-        ei += 1
+        ti += 1
     }
     return true
 }
@@ -3766,12 +5084,37 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             hc_fail(c, line, col, "function attributes (#[panic_handler]/#[global_allocator]/#[link_name]) are not supported in this slice")
             return
         }
-        if ast_get(arena, fnode, FN_TYPE_PARAMS) != 0 {
-            hc_fail(c, line, col, "generic functions are not supported in this slice")
-            return
-        }
         let name = (*c).strings[ast_get(arena, fnode, FN_NAME)]
-        if hc_find_func(c, name) >= 0 {
+        let tplist = ast_get(arena, fnode, FN_TYPE_PARAMS)
+        if tplist != 0 {
+            if hc_find_func(c, name) >= 0 || hc_find_gfn(c, name) >= 0 {
+                hc_fail(c, line, col, "duplicate function '" + name + "'")
+                return
+            }
+            let pnames = hc_gparams_collect(c, tplist)
+            if (*c).failed {
+                return
+            }
+            if ast_get(arena, fnode, FN_BODY) == 0 {
+                hc_fail(c, line, col, "function '" + name + "' has no body (extern functions are not supported)")
+                return
+            }
+            (*c).gfn_names.push(name)
+            (*c).gfn_decls.push(fnode)
+            (*c).gfn_pstart.push( (*c).gfn_params.len())
+            (*c).gfn_pcount.push(pnames.len())
+            var gj = 0
+            while gj < pnames.len() {
+                (*c).gfn_params.push(pnames[gj])
+                gj += 1
+            }
+            let newgt = (*c).gfn_names.len() - 1
+            if !hc_validate_gfn_signature(c, newgt, line, col) {
+                return
+            }
+            continue
+        }
+        if hc_find_func(c, name) >= 0 || hc_find_gfn(c, name) >= 0 {
             hc_fail(c, line, col, "duplicate function '" + name + "'")
             return
         }
@@ -3816,14 +5159,70 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
         (*c).fn_pstart.push(pstart)
         (*c).fn_nodes.push(fnode)
         (*c).fn_code.push(-1)
+        (*c).fn_env_start.push( (*c).fn_env_names.len())
+        (*c).fn_env_count.push(0)
+        (*c).fn_display.push(name)
     }
 }
 
-// Collect inherent impl methods after top-level functions. Methods are stored
-// in the same function table with fn_is_method=true and their owning type ID;
-// instance methods have an implicit first `self` parameter whose type is the
-// impl target. All signatures are registered before any body is compiled so
-// self/method/static/recursive calls resolve forward.
+// Base name used in duplicate-method diagnostics for an owner key.
+unsafe fn hc_method_owner_name(c: *mut Compiler, owner_kind: Int, owner: Int) -> String {
+    if owner_kind == 1 {
+        return (*c).gstruct_names[owner]
+    }
+    if owner_kind == 2 {
+        return (*c).genum_names[owner]
+    }
+    let si = hc_ty_struct_index(c, owner)
+    if si >= 0 {
+        return (*c).struct_names[si]
+    }
+    let ei = hc_ty_enum_index(c, owner)
+    if ei >= 0 {
+        return (*c).enum_names[ei]
+    }
+    return "?"
+}
+
+unsafe fn hc_method_dup_exists(c: *mut Compiler, owner_kind: Int, owner: Int, mname: String) -> Bool {
+    var i = 0
+    while i < (*c).mtmpl_names.len() {
+        if (*c).mtmpl_owner_kind[i] == owner_kind && (*c).mtmpl_owner[i] == owner && (*c).mtmpl_names[i] == mname {
+            return true
+        }
+        i += 1
+    }
+    if owner_kind == 0 {
+        i = 0
+        while i < (*c).fn_is_method.len() {
+            if (*c).fn_is_method[i] && (*c).fn_method_type[i] == owner && (*c).fn_names[i] == mname {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+unsafe fn hc_genum_template_has_variant(c: *mut Compiler, gei: Int, vname: String) -> Bool {
+    let arena = (*c).arena
+    let d = (*c).genum_decls[gei]
+    var cur = ast_get(arena, d, EN_VARIANTS)
+    while cur != 0 {
+        let v = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        if (*c).strings[ast_get(arena, v, EV_NAME)] == vname {
+            return true
+        }
+    }
+    return false
+}
+
+// Collect inherent impl methods after top-level functions. Non-generic impls
+// with non-generic methods keep eager concrete registration. Generic impls,
+// specialized impls on generic instantiations, and generic methods become
+// method templates instantiated on demand. All declarations are collected
+// before bodies are compiled so forward/self/recursive calls resolve.
 unsafe fn hc_collect_methods(c: *mut Compiler) {
     let arena = (*c).arena
     var icur = ast_get(arena, (*c).root, PROG_IMPLS)
@@ -3840,25 +5239,91 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
             hc_fail(c, line, col, "trait impl blocks are not supported in this slice")
             return
         }
-        if ast_get(arena, implnode, IM_TYPE_PARAMS) != 0 {
-            hc_fail(c, line, col, "generic impl blocks are not supported in this slice")
-            return
-        }
         let assoc = ast_get(arena, implnode, IM_ASSOC_TYPES)
         if assoc != 0 {
             hc_fail_node(c, ast_get(arena, assoc, L_VALUE), "associated types are only allowed in trait impls")
             return
         }
-        let tarb = ast_get(arena, implnode, IM_TARGET)
-        let tid = hc_type_of(c, tarb, ast_line(arena, tarb), ast_col(arena, tarb))
-        if (*c).failed {
-            return
+        let impl_tplist = ast_get(arena, implnode, IM_TYPE_PARAMS)
+        var impl_params: Array<String> = []
+        if impl_tplist != 0 {
+            impl_params = hc_gparams_collect(c, impl_tplist)
+            if (*c).failed {
+                return
+            }
         }
-        if !hc_ty_is_struct(c, tid) && !hc_ty_is_enum(c, tid) {
+        let tarb = ast_get(arena, implnode, IM_TARGET)
+        let tk = ast_get(arena, tarb, TY_KIND)
+        if tk != TK_NAMED {
             hc_fail(c, line, col, "inherent impl target must be a struct or enum type")
             return
         }
-        let tname = hc_ty_name(c, tid)
+        let tname = (*c).strings[ast_get(arena, tarb, TY_NAME)]
+        let targs = ast_get(arena, tarb, TY_ARGS)
+        let gsi = hc_find_gstruct(c, tname)
+        let gei = hc_find_genum(c, tname)
+        var owner_kind = 0
+        var owner = 0
+        var target_tid = 0
+        var is_generic_impl = false
+        if gsi >= 0 || gei >= 0 {
+            var expect = 0
+            if gsi >= 0 {
+                expect = (*c).gstruct_pcount[gsi]
+            } else {
+                expect = (*c).genum_pcount[gei]
+            }
+            let got = ast_list_len(arena, targs)
+            if got != expect {
+                hc_fail(c, line, col, "type '" + tname + "' expects " + str(expect) + " type argument(s), got " + str(got))
+                return
+            }
+            if gsi >= 0 {
+                owner_kind = 1
+                owner = gsi
+            } else {
+                owner_kind = 2
+                owner = gei
+            }
+            is_generic_impl = true
+        } else {
+            let tt = hc_type_of(c, tarb, line, col)
+            if (*c).failed {
+                return
+            }
+            if !hc_ty_is_struct(c, tt) && !hc_ty_is_enum(c, tt) {
+                hc_fail(c, line, col, "inherent impl target must be a struct or enum type")
+                return
+            }
+            target_tid = tt
+            if hc_ty_is_struct(c, tt) {
+                let si = hc_ty_struct_index(c, tt)
+                let gb = (*c).struct_gbase[si]
+                if gb >= 0 {
+                    owner_kind = 1
+                    owner = gb
+                    is_generic_impl = true
+                } else {
+                    owner_kind = 0
+                    owner = tt
+                }
+            } else {
+                let ei = hc_ty_enum_index(c, tt)
+                let gb = (*c).enum_gbase[ei]
+                if gb >= 0 {
+                    owner_kind = 2
+                    owner = gb
+                    is_generic_impl = true
+                } else {
+                    owner_kind = 0
+                    owner = tt
+                }
+            }
+        }
+        if impl_params.len() > 0 {
+            is_generic_impl = true
+        }
+        let oname = hc_method_owner_name(c, owner_kind, owner)
         var mcur = ast_get(arena, implnode, IM_METHODS)
         while mcur != 0 {
             let mnode = ast_get(arena, mcur, L_VALUE)
@@ -3885,13 +5350,84 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                 hc_fail(c, mline, mcol, "method attributes (#[panic_handler]/#[global_allocator]/#[link_name]) are not supported in this slice")
                 return
             }
-            if ast_get(arena, mnode, FN_TYPE_PARAMS) != 0 {
-                hc_fail(c, mline, mcol, "generic methods are not supported in this slice")
-                return
-            }
             let mname = (*c).strings[ast_get(arena, mnode, FN_NAME)]
-            if hc_find_method(c, tid, mname) >= 0 {
-                hc_fail(c, mline, mcol, "duplicate method '" + mname + "' for type '" + tname + "'")
+            let mtplist = ast_get(arena, mnode, FN_TYPE_PARAMS)
+            var mparams: Array<String> = []
+            if mtplist != 0 {
+                mparams = hc_gparams_collect(c, mtplist)
+                if (*c).failed {
+                    return
+                }
+            }
+            if is_generic_impl || mparams.len() > 0 {
+                // Validate receiver placement and body presence, then record a
+                // template; signatures resolve per instantiation.
+                var first = true
+                var has_self = false
+                var pcur0 = ast_get(arena, mnode, FN_PARAMS)
+                while pcur0 != 0 {
+                    let pnode = ast_get(arena, pcur0, L_VALUE)
+                    pcur0 = ast_get(arena, pcur0, L_NEXT)
+                    if ast_kind(arena, pnode) != NK_PARAM {
+                        hc_fail_node(c, pnode, "internal error: expected a parameter node")
+                        return
+                    }
+                    if ast_get(arena, pnode, PARAM_IS_SELF) != 0 {
+                        if !first {
+                            hc_fail_node(c, pnode, "self must be the first parameter")
+                            return
+                        }
+                        has_self = true
+                    } else {
+                        let pname = (*c).strings[ast_get(arena, pnode, PARAM_NAME)]
+                        if pname == "self" {
+                            hc_fail_node(c, pnode, "self must be written without a type annotation")
+                            return
+                        }
+                    }
+                    first = false
+                }
+                if ast_get(arena, mnode, FN_BODY) == 0 {
+                    hc_fail(c, mline, mcol, "method '" + mname + "' has no body (extern methods are not supported)")
+                    return
+                }
+                if !has_self && owner_kind == 2 && hc_genum_template_has_variant(c, owner, mname) {
+                    hc_fail(c, mline, mcol, "static method '" + mname + "' conflicts with enum variant '" + mname + "'")
+                    return
+                }
+                if hc_method_dup_exists(c, owner_kind, owner, mname) {
+                    hc_fail(c, mline, mcol, "duplicate method '" + mname + "' for type '" + oname + "'")
+                    return
+                }
+                (*c).mtmpl_names.push(mname)
+                (*c).mtmpl_nodes.push(mnode)
+                (*c).mtmpl_has_self.push(has_self)
+                (*c).mtmpl_owner_kind.push(owner_kind)
+                (*c).mtmpl_owner.push(owner)
+                (*c).mtmpl_target_node.push(tarb)
+                (*c).mtmpl_impl_pstart.push( (*c).mtmpl_impl_params.len())
+                (*c).mtmpl_impl_pcount.push(impl_params.len())
+                var ip = 0
+                while ip < impl_params.len() {
+                    (*c).mtmpl_impl_params.push(impl_params[ip])
+                    ip += 1
+                }
+                (*c).mtmpl_m_pstart.push( (*c).mtmpl_m_params.len())
+                (*c).mtmpl_m_pcount.push(mparams.len())
+                var mp = 0
+                while mp < mparams.len() {
+                    (*c).mtmpl_m_params.push(mparams[mp])
+                    mp += 1
+                }
+                let newmi = (*c).mtmpl_names.len() - 1
+                if !hc_validate_mt_signature(c, newmi, mline, mcol) {
+                    return
+                }
+                continue
+            }
+            // Non-generic concrete method: preserve eager signature registration.
+            if hc_find_method(c, target_tid, mname) >= 0 || hc_method_dup_exists(c, owner_kind, owner, mname) {
+                hc_fail(c, mline, mcol, "duplicate method '" + mname + "' for type '" + oname + "'")
                 return
             }
             let pstart = (*c).fn_ptypes.len()
@@ -3912,7 +5448,7 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                         return
                     }
                     has_self = true
-                    (*c).fn_ptypes.push(tid)
+                    (*c).fn_ptypes.push(target_tid)
                 } else {
                     let pname = (*c).strings[ast_get(arena, pnode, PARAM_NAME)]
                     if pname == "self" {
@@ -3941,8 +5477,8 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                 hc_fail(c, mline, mcol, "method '" + mname + "' has no body (extern methods are not supported)")
                 return
             }
-            if !has_self && hc_ty_is_enum(c, tid) {
-                let ei = hc_ty_enum_index(c, tid)
+            if !has_self && hc_ty_is_enum(c, target_tid) {
+                let ei = hc_ty_enum_index(c, target_tid)
                 if hc_find_enum_variant(c, ei, mname) >= 0 {
                     hc_fail(c, mline, mcol, "static method '" + mname + "' conflicts with enum variant '" + mname + "'")
                     return
@@ -3950,13 +5486,16 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
             }
             (*c).fn_names.push(mname)
             (*c).fn_is_method.push(true)
-            (*c).fn_method_type.push(tid)
+            (*c).fn_method_type.push(target_tid)
             (*c).fn_method_has_self.push(has_self)
             (*c).fn_nparams.push(nparams)
             (*c).fn_ret.push(ret)
             (*c).fn_pstart.push(pstart)
             (*c).fn_nodes.push(mnode)
             (*c).fn_code.push(-1)
+            (*c).fn_env_start.push( (*c).fn_env_names.len())
+            (*c).fn_env_count.push(0)
+            (*c).fn_display.push(mname)
         }
     }
 }
@@ -4578,13 +6117,200 @@ unsafe fn hc_emit_field_read(c: *mut Compiler, node: Int) -> Int {
 // unknown/duplicate/missing fields are errors, and field expressions are
 // evaluated left to right in literal order. Aggregate field values are cloned
 // unless the expression already produced a fresh value.
-unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int) -> Int {
+// Emit a generic struct literal with type arguments inferred from the expected
+// type (if it names the same generic struct) and field value types. Field
+// metadata comes from a temporary instantiation using inference variables; the
+// canonical concrete instantiation is produced after solving.
+unsafe fn hc_emit_generic_struct_lit(c: *mut Compiler, node: Int, expected_ty: Int, gsi: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let name = (*c).gstruct_names[gsi]
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let nparams = (*c).gstruct_pcount[gsi]
+    var args: Array<Int> = []
+    var from_expected = false
+    var ety = expected_ty
+    if ety != HC_TY_ERR {
+        ety = hc_ty_force_resolve(c, ety)
+        if hc_ty_is_struct(c, ety) {
+            let esi = hc_ty_struct_index(c, ety)
+            if (*c).struct_gbase[esi] == gsi && (*c).struct_garg_count[esi] == nparams {
+                let st = (*c).struct_garg_start[esi]
+                var ei = 0
+                while ei < nparams {
+                    args.push( (*c).struct_gargs[st + ei])
+                    ei += 1
+                }
+                from_expected = true
+            }
+        }
+    }
+    if !from_expected {
+        var vi = 0
+        while vi < nparams {
+            args.push(hc_new_infer_var(c))
+            vi += 1
+        }
+    }
+    let tid0 = hc_instantiate_gstruct(c, gsi, args, line, col)
+    if (*c).failed || tid0 == HC_TY_ERR {
+        return HC_TY_ERR
+    }
+    let si = hc_ty_struct_index(c, tid0)
+    let count = (*c).struct_fcount[si]
+    let start = (*c).struct_fstart[si]
+    let fields = ast_get(arena, node, EX_FIELDS)
+    var seen: Array<Int> = []
+    var i = 0
+    while i < count {
+        seen.push(0)
+        i += 1
+    }
+    var cur = fields
+    while cur != 0 {
+        let pair = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let fname = (*c).strings[ast_get(arena, pair, PAIR_A)]
+        let fi = hc_find_struct_field(c, si, fname)
+        if fi < 0 {
+            hc_fail_node(c, node, "struct '" + name + "' has no field '" + fname + "'")
+            return HC_TY_ERR
+        }
+        if seen[fi] != 0 {
+            hc_fail_node(c, node, "duplicate field '" + fname + "' in struct literal")
+            return HC_TY_ERR
+        }
+        seen[fi] = 1
+    }
+    var missing = ""
+    i = 0
+    while i < count {
+        if seen[i] == 0 {
+            if missing != "" {
+                missing += ", "
+            }
+            missing += (*c).field_names[start + i]
+        }
+        i += 1
+    }
+    if missing != "" {
+        hc_fail_node(c, node, "missing field(s) in struct literal: " + missing)
+        return HC_TY_ERR
+    }
+    var size = 8 * count
+    if size < 8 {
+        size = 8
+    }
+    a64_mov_imm(a, 0, size)
+    a64_bl(a, (*c).rt_alloc)
+    let block_slot = (*c).nslots
+    (*c).nslots = block_slot + 1
+    hc_store_slot(c, block_slot, 0)
+    cur = fields
+    while cur != 0 {
+        let pair = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let fname = (*c).strings[ast_get(arena, pair, PAIR_A)]
+        let value = ast_get(arena, pair, PAIR_B)
+        let fi = hc_find_struct_field(c, si, fname)
+        let fty = hc_ty_force_resolve(c, (*c).field_types[start + fi])
+        let vty = hc_emit_expr_expected(c, value, fty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let fty2 = hc_ty_force_resolve(c, (*c).field_types[start + fi])
+        if !hc_ty_can_assign(c, vty, fty2) && vty != HC_TY_NEVER {
+            let fty3 = hc_ty_force_resolve(c, fty2)
+            hc_fail_node(c, value, "field '" + fname + "' of struct '" + name + "': expected " + hc_ty_name(c, fty3) + ", found " + hc_ty_name(c, vty))
+            return HC_TY_ERR
+        }
+        let fty3 = hc_ty_force_resolve(c, fty2)
+        if hc_ty_is_composite(c, fty3) && !hc_expr_is_fresh_composite(c, value) {
+            hc_emit_clone_value(c, fty3)
+        }
+        hc_store_field_slot(c, block_slot, fi, 0)
+    }
+    var resolved: Array<Int> = []
+    i = 0
+    while i < args.len() {
+        let r = hc_ty_force_resolve(c, args[i])
+        if hc_ty_has_unresolved(c, r) {
+            hc_fail_node(c, node, "cannot infer type argument " + str(i + 1) + " of struct '" + name + "'")
+            return HC_TY_ERR
+        }
+        resolved.push(hc_ty_force_resolve(c, r))
+        i += 1
+    }
+    let tid = hc_instantiate_gstruct(c, gsi, resolved, line, col)
+    if (*c).failed || tid == HC_TY_ERR {
+        return HC_TY_ERR
+    }
+    hc_load_slot(c, block_slot, 0)
+    return tid
+}
+
+unsafe fn hc_peek_generic_struct_lit_type(c: *mut Compiler, node: Int, gsi: Int) -> Int {
+    let arena = (*c).arena
+    let nparams = (*c).gstruct_pcount[gsi]
+    var args: Array<Int> = []
+    var i = 0
+    while i < nparams {
+        args.push(hc_new_infer_var(c))
+        i += 1
+    }
+    let tid0 = hc_instantiate_gstruct(c, gsi, args, ast_line(arena, node), ast_col(arena, node))
+    if (*c).failed || tid0 == HC_TY_ERR {
+        return HC_TY_ERR
+    }
+    let si = hc_ty_struct_index(c, tid0)
+    let start = (*c).struct_fstart[si]
+    var cur = ast_get(arena, node, EX_FIELDS)
+    while cur != 0 {
+        let pair = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let fname = (*c).strings[ast_get(arena, pair, PAIR_A)]
+        let value = ast_get(arena, pair, PAIR_B)
+        let fi = hc_find_struct_field(c, si, fname)
+        if fi < 0 {
+            return HC_TY_ERR
+        }
+        let aty = hc_peek_expr_type(c, value)
+        if aty != HC_TY_ERR {
+            let fty = hc_ty_force_resolve(c, (*c).field_types[start + fi])
+            if !hc_ty_unify(c, aty, fty) {
+                return HC_TY_ERR
+            }
+        }
+    }
+    var resolved: Array<Int> = []
+    i = 0
+    while i < args.len() {
+        let r = hc_ty_force_resolve(c, args[i])
+        if hc_ty_has_unresolved(c, r) {
+            return HC_TY_ERR
+        }
+        resolved.push(r)
+        i += 1
+    }
+    let tid = hc_instantiate_gstruct(c, gsi, resolved, ast_line(arena, node), ast_col(arena, node))
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    return tid
+}
+
+unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
     let name = (*c).strings[ast_get(arena, node, EX_OP)]
     if name.contains("::") {
         hc_fail_node(c, node, "enum struct variants are not supported in this slice (declare tuple variants and use a struct payload instead)")
         return HC_TY_ERR
+    }
+    let gsi = hc_find_gstruct(c, name)
+    if gsi >= 0 {
+        return hc_emit_generic_struct_lit(c, node, expected_ty, gsi)
     }
     var si = hc_find_struct(c, name)
     if si < 0 {
@@ -4680,6 +6406,234 @@ unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int) -> Int {
 // variants accept zero arguments). A 0-field variant stores no payload, a
 // 1-field variant stores its value directly at box+8, and a multi-field
 // variant allocates a payload block (8 bytes per field) at box+8.
+// Resolve an enum variant path against a concrete enum type (including generic
+// instantiations and aliases naming a concrete instantiation).
+unsafe fn hc_enum_variant_for_type(c: *mut Compiler, ty: Int, path: String) -> Int {
+    var head = ""
+    var tail = ""
+    if !hc_path_split(c, path, addr_of_mut(head), addr_of_mut(tail)) {
+        return -1
+    }
+    let ei = hc_ty_enum_index(c, ty)
+    if ei < 0 {
+        return -1
+    }
+    var ok = head == (*c).enum_names[ei]
+    if !ok {
+        let ai = hc_find_alias(c, head)
+        if ai >= 0 && hc_alias_resolved_target(c, ai) == ty {
+            ok = true
+        }
+    }
+    if !ok {
+        return -1
+    }
+    let vi = hc_find_enum_variant(c, ei, tail)
+    if vi < 0 {
+        return -1
+    }
+    return (*c).enum_vstart[ei] + vi
+}
+
+// Emit a generic enum constructor (`E::Variant` or `E::Variant(args...)`).
+// Type arguments are inferred from the expected enum type and constructor
+// arguments, then the concrete enum instantiation is built.
+unsafe fn hc_emit_generic_enum_ctor(c: *mut Compiler, node: Int, path: String, args: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    var head = ""
+    var tail = ""
+    if !hc_path_split(c, path, addr_of_mut(head), addr_of_mut(tail)) {
+        hc_fail_node(c, node, "unsupported enum constructor path '" + path + "'")
+        return HC_TY_ERR
+    }
+    let gei = hc_find_genum(c, head)
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let nparams = (*c).genum_pcount[gei]
+    var targs: Array<Int> = []
+    var from_expected = false
+    var ety = expected_ty
+    if ety != HC_TY_ERR {
+        ety = hc_ty_force_resolve(c, ety)
+        if hc_ty_is_enum(c, ety) {
+            let eei = hc_ty_enum_index(c, ety)
+            if (*c).enum_gbase[eei] == gei && (*c).enum_garg_count[eei] == nparams {
+                let st = (*c).enum_garg_start[eei]
+                var ei = 0
+                while ei < nparams {
+                    targs.push( (*c).enum_gargs[st + ei])
+                    ei += 1
+                }
+                from_expected = true
+            }
+        }
+    }
+    if !from_expected {
+        var vi = 0
+        while vi < nparams {
+            targs.push(hc_new_infer_var(c))
+            vi += 1
+        }
+    }
+    let tid0 = hc_instantiate_genum(c, gei, targs, line, col)
+    if (*c).failed || tid0 == HC_TY_ERR {
+        return HC_TY_ERR
+    }
+    let ei0 = hc_ty_enum_index(c, tid0)
+    let vi0 = hc_find_enum_variant(c, ei0, tail)
+    if vi0 < 0 {
+        hc_fail_node(c, node, "enum '" + head + "' has no variant '" + tail + "'")
+        return HC_TY_ERR
+    }
+    let gv0 = (*c).enum_vstart[ei0] + vi0
+    let count = (*c).variant_fcount[gv0]
+    let argc = ast_list_len(arena, args)
+    if argc != count {
+        hc_fail_node(c, node, "constructor '" + head + "::" + tail + "' expects " + str(count) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let arg_base = (*c).nslots
+    (*c).nslots = arg_base + count
+    var cur = args
+    var k = 0
+    let vs0 = (*c).variant_fstart[gv0]
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let fty = hc_ty_force_resolve(c, (*c).variant_field_types[vs0 + k])
+        let aty = hc_emit_expr_expected(c, anode, fty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let fty2 = hc_ty_force_resolve(c, (*c).variant_field_types[vs0 + k])
+        if !hc_ty_can_assign(c, aty, fty2) && aty != HC_TY_NEVER {
+            let fty3 = hc_ty_force_resolve(c, fty2)
+            hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + head + "::" + tail + "': expected " + hc_ty_name(c, fty3) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        let fty3 = hc_ty_force_resolve(c, fty2)
+        if hc_ty_is_composite(c, fty3) && !hc_expr_is_fresh_composite(c, anode) {
+            hc_emit_clone_value(c, fty3)
+        }
+        hc_store_slot(c, arg_base + k, 0)
+        k += 1
+    }
+    var resolved: Array<Int> = []
+    var i = 0
+    while i < targs.len() {
+        let r = hc_ty_force_resolve(c, targs[i])
+        if hc_ty_has_unresolved(c, r) {
+            hc_fail_node(c, node, "cannot infer type argument " + str(i + 1) + " of enum '" + head + "'; add a type annotation")
+            return HC_TY_ERR
+        }
+        resolved.push(hc_ty_force_resolve(c, r))
+        i += 1
+    }
+    let tid = hc_instantiate_genum(c, gei, resolved, line, col)
+    if (*c).failed || tid == HC_TY_ERR {
+        return HC_TY_ERR
+    }
+    let ei = hc_ty_enum_index(c, tid)
+    let vi = hc_find_enum_variant(c, ei, tail)
+    let gv = (*c).enum_vstart[ei] + vi
+    let vs = (*c).variant_fstart[gv]
+    let tag = gv - (*c).enum_vstart[ei]
+    if count == 0 {
+        hc_emit_box_new(c, tag,-1)
+        return tid
+    }
+    if count == 1 {
+        hc_emit_box_new(c, tag, arg_base)
+        return tid
+    }
+    a64_mov_imm(a, 0, 8 * count)
+    a64_bl(a, (*c).rt_alloc)
+    let pslot = (*c).nslots
+    (*c).nslots = pslot + 1
+    hc_store_slot(c, pslot, 0)
+    i = 0
+    while i < count {
+        hc_load_slot(c, arg_base + i, 0)
+        hc_store_field_slot(c, pslot, i, 0)
+        i += 1
+    }
+    a64_mov_imm(a, 0, 16)
+    a64_bl(a, (*c).rt_alloc)
+    a64_mov_reg(a, 1, 0)
+    a64_mov_imm(a, 2, tag)
+    a64_str_off(a, 2, 1, 0)
+    hc_load_slot(c, pslot, 2)
+    a64_str_off(a, 2, 1, 8)
+    a64_mov_reg(a, 0, 1)
+    return tid
+}
+
+// Peek the concrete enum type of a generic constructor expression (used for
+// method dispatch/field access and generic-call argument inference).
+unsafe fn hc_peek_generic_enum_ctor_type(c: *mut Compiler, node: Int, path: String, args: Int) -> Int {
+    let arena = (*c).arena
+    var head = ""
+    var tail = ""
+    if !hc_path_split(c, path, addr_of_mut(head), addr_of_mut(tail)) {
+        return HC_TY_ERR
+    }
+    let gei = hc_find_genum(c, head)
+    if gei < 0 {
+        return HC_TY_ERR
+    }
+    let nparams = (*c).genum_pcount[gei]
+    var targs: Array<Int> = []
+    var i = 0
+    while i < nparams {
+        targs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    let tid0 = hc_instantiate_genum(c, gei, targs, ast_line(arena, node), ast_col(arena, node))
+    if (*c).failed || tid0 == HC_TY_ERR {
+        return HC_TY_ERR
+    }
+    let ei0 = hc_ty_enum_index(c, tid0)
+    let vi0 = hc_find_enum_variant(c, ei0, tail)
+    if vi0 < 0 {
+        return HC_TY_ERR
+    }
+    let gv0 = (*c).enum_vstart[ei0] + vi0
+    if ast_list_len(arena, args) != (*c).variant_fcount[gv0] {
+        return HC_TY_ERR
+    }
+    let vs0 = (*c).variant_fstart[gv0]
+    var cur = args
+    var k = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let aty = hc_peek_expr_type(c, anode)
+        if aty != HC_TY_ERR {
+            let fty = hc_ty_force_resolve(c, (*c).variant_field_types[vs0 + k])
+            if !hc_ty_unify(c, aty, fty) {
+                return HC_TY_ERR
+            }
+        }
+        k += 1
+    }
+    var resolved: Array<Int> = []
+    i = 0
+    while i < targs.len() {
+        let r = hc_ty_force_resolve(c, targs[i])
+        if hc_ty_has_unresolved(c, r) {
+            return HC_TY_ERR
+        }
+        resolved.push(r)
+        i += 1
+    }
+    let tid = hc_instantiate_genum(c, gei, resolved, ast_line(arena, node), ast_col(arena, node))
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    return tid
+}
+
 unsafe fn hc_emit_enum_ctor(c: *mut Compiler, gv: Int, args: Int, node: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -5607,6 +7561,15 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             return hc_emit_constructor(c, "Option::None", 0, node, HC_TY_ERR)
         }
         if name.contains("::") {
+            var ihead0 = ""
+            var itail0 = ""
+            if hc_path_split(c, name, addr_of_mut(ihead0), addr_of_mut(itail0)) {
+                let igi0 = hc_find_genum(c, ihead0)
+                if igi0 >= 0 && hc_genum_template_has_variant(c, igi0, itail0) {
+                    let itid = hc_emit_generic_enum_ctor(c, node, name, 0, HC_TY_ERR)
+                    return itid
+                }
+            }
             let gv = hc_find_enum_variant_gv(c, name)
             if gv >= 0 {
                 let count = (*c).variant_fcount[gv]
@@ -5623,6 +7586,11 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             var qhead = ""
             var qtail = ""
             if hc_path_split(c, name, addr_of_mut(qhead), addr_of_mut(qtail)) {
+                let qsmi = hc_find_static_method_template(c, qhead, qtail)
+                if qsmi >= 0 && !(*c).mtmpl_has_self[qsmi] {
+                    hc_fail_node(c, node, "static method '" + name + "' must be called")
+                    return HC_TY_ERR
+                }
                 let qtid = hc_peek_user_type_for_prefix(c, qhead)
                 if qtid != HC_TY_ERR {
                     let qfidx = hc_find_method(c, qtid, qtail)
@@ -5644,6 +7612,11 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         let ci = hc_find_const(c, name)
         if ci >= 0 {
             return hc_emit_const_value(c, ci, node)
+        }
+        let gfi = hc_find_gfn(c, name)
+        if gfi >= 0 {
+            hc_fail_node(c, node, "generic function '" + name + "' needs a function type context or must be called directly")
+            return HC_TY_ERR
         }
         let vfidx = hc_find_func(c, name)
         if vfidx >= 0 {
@@ -5813,7 +7786,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             return HC_TY_ERR
         }
         a64_str_pre_sp(a, 0)
-        let rt = hc_emit_expr(c, bnode)
+        let rt = hc_emit_expr_expected(c, bnode, lt)
         if (*c).failed {
             return HC_TY_ERR
         }
@@ -5823,13 +7796,13 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         return hc_emit_assign(c, node)
     }
     if kind == EK_CALL {
-        return hc_emit_call(c, node)
+        return hc_emit_call(c, node, HC_TY_ERR)
     }
     if kind == EK_IF {
         return hc_emit_if(c, node)
     }
     if kind == EK_METHOD_CALL {
-        return hc_emit_method_call(c, node)
+        return hc_emit_method_call(c, node, HC_TY_ERR)
     }
     if kind == EK_BLOCK {
         return hc_emit_block_expr_expected(c, node, HC_TY_ERR)
@@ -5853,7 +7826,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         return hc_emit_field_read(c, node)
     }
     if kind == EK_STRUCT_INIT {
-        return hc_emit_struct_lit(c, node)
+        return hc_emit_struct_lit(c, node, HC_TY_ERR)
     }
     if kind == EK_LAMBDA {
         return hc_emit_lambda(c, node, HC_TY_ERR)
@@ -6106,11 +8079,34 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
         if k == EK_LAMBDA {
             return hc_emit_lambda(c, node, expected_ty)
         }
+        if k == EK_STRUCT_INIT {
+            return hc_emit_struct_lit(c, node, expected_ty)
+        }
+        if k == EK_METHOD_CALL {
+            return hc_emit_method_call(c, node, expected_ty)
+        }
         if k == EK_IDENT {
             let nm = (*c).strings[ast_get( (*c).arena, node, EX_STR_VALUE)]
-            let cnm = hc_canonical_builtin_path(c, nm)
-            if cnm == "Option::None" {
-                return hc_emit_constructor(c, "Option::None", 0, node, expected_ty)
+            // Locals/constants shadow generic function and enum template names.
+            if hc_find_local(c, nm) < 0 && hc_find_const(c, nm) < 0 {
+                let gfi = hc_find_gfn(c, nm)
+                if gfi >= 0 {
+                    return hc_emit_generic_fn_value(c, node, gfi, expected_ty)
+                }
+                if nm.contains("::") {
+                    var ehead0 = ""
+                    var etail0 = ""
+                    if hc_path_split(c, nm, addr_of_mut(ehead0), addr_of_mut(etail0)) {
+                        let egi0 = hc_find_genum(c, ehead0)
+                        if egi0 >= 0 && hc_genum_template_has_variant(c, egi0, etail0) {
+                            return hc_emit_generic_enum_ctor(c, node, nm, 0, expected_ty)
+                        }
+                    }
+                }
+                let cnm = hc_canonical_builtin_path(c, nm)
+                if cnm == "Option::None" {
+                    return hc_emit_constructor(c, "Option::None", 0, node, expected_ty)
+                }
             }
         }
         if k == EK_CALL {
@@ -6128,6 +8124,7 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
                     return hc_emit_filled_array(c, node, expected_ty)
                 }
             }
+            return hc_emit_call(c, node, expected_ty)
         }
         if expected_ty != HC_TY_ERR {
             if k == EK_IF {
@@ -6601,6 +8598,11 @@ unsafe fn hc_finalize_descriptors(c: *mut Compiler) {
 // bindings, unwrap/unwrap_or and `?` payloads.
 unsafe fn hc_emit_clone_value(c: *mut Compiler, ty: Int) {
     let a = addr_of_mut( (*c).asm)
+    let clone_kind = hc_ty_kind(c, ty)
+    if (clone_kind == HC_TY_STRUCT || clone_kind == HC_TY_ENUM || clone_kind == HC_TY_ARRAY) && hc_ty_contains_polyrec(c, ty, 0) {
+        hc_fail(c, 1, 1, "native backend: ensureCloneHelper type is nested too deeply (limit 32); recursive polymorphic recursion is not supported")
+        return
+    }
     if hc_ty_is_box(c, ty) {
         // Box<T>: one fresh 8-byte cell holding a deep clone of the payload.
         // Composite payloads are cloned by the runtime descriptor helper so
@@ -7138,8 +9140,8 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
         if hc_ty_is_enum(c, ty) {
             let ei = hc_ty_enum_index(c, ty)
             let ename = (*c).enum_names[ei]
-            let gv = hc_find_enum_variant_gv(c, path)
-            if gv < 0 || hc_gv_enum(c, gv) != ei {
+            let gv = hc_enum_variant_for_type(c, ty, path)
+            if gv < 0 {
                 hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + ename)
                 return false
             }
@@ -7398,8 +9400,8 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
         if hc_ty_is_enum(c, ty) {
             let ei = hc_ty_enum_index(c, ty)
             let ename = (*c).enum_names[ei]
-            let gv = hc_find_enum_variant_gv(c, path)
-            if gv < 0 || hc_gv_enum(c, gv) != ei {
+            let gv = hc_enum_variant_for_type(c, ty, path)
+            if gv < 0 {
                 hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + ename)
                 return
             }
@@ -8941,6 +10943,12 @@ unsafe fn hc_ty_format_direct_ok(c: *mut Compiler, ty: Int) -> Bool {
         return false
     }
     if hc_ty_is_function(c, ty) || hc_ty_is_pointer(c, ty) {
+        // Inside a generic instantiation the reference defers formattability
+        // to the monomorphized runtime formatter (which renders these as
+        // <unprintable>); concrete non-generic contexts still reject.
+        if (*c).ty_param_names.len() > 0 {
+            return true
+        }
         return false
     }
     if hc_ty_is_box(c, ty) {
@@ -9015,6 +11023,12 @@ unsafe fn hc_ty_contains_pointer(c: *mut Compiler, ty: Int, depth: Int) -> Bool 
 }
 
 unsafe fn hc_ty_format_ok(c: *mut Compiler, ty: Int) -> Bool {
+    if (*c).ty_param_names.len() > 0 {
+        if ty == HC_TY_ERR || ty == HC_TY_NEVER {
+            return false
+        }
+        return true
+    }
     if !hc_ty_format_direct_ok(c, ty) {
         return false
     }
@@ -9037,6 +11051,15 @@ unsafe fn hc_check_formattable(c: *mut Compiler, node: Int, ty: Int) -> Bool {
 // unchanged; aggregate/Box values call the descriptor-driven runtime formatter.
 unsafe fn hc_emit_value_to_string(c: *mut Compiler, ty: Int) {
     let a = addr_of_mut( (*c).asm)
+    if hc_ty_contains_polyrec(c, ty, 0) {
+        hc_fail(c, 1, 1, "native backend: ensureStrHelper type is nested too deeply (limit 32); recursive polymorphic recursion is not supported")
+        return
+    }
+    if hc_ty_is_function(c, ty) || hc_ty_is_pointer(c, ty) {
+        let uoff = a64_add_string(a, "<unprintable>")
+        a64_emit_addr(a, 0, uoff)
+        return
+    }
     if ty == HC_TY_INT {
         a64_bl(a, (*c).rt_i64_to_str)
         return
@@ -9473,7 +11496,751 @@ unsafe fn hc_emit_indirect_call(c: *mut Compiler, node: Int, callee: Int) -> Int
     return hc_ty_fn_ret(c, cty)
 }
 
-unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
+// ---------------------------------------------------------------------------
+// Generic function monomorphization and call/function-value inference.
+// ---------------------------------------------------------------------------
+
+struct GfnShape {
+    ptypes: Array<Int>,
+    ret: Int,
+}
+
+unsafe fn hc_gfn_find_inst(c: *mut Compiler, tmpl: Int, args: Array<Int>) -> Int {
+    var i = 0
+    while i < (*c).gfn_inst_tmpl.len() {
+        if (*c).gfn_inst_tmpl[i] == tmpl && (*c).gfn_inst_count[i] == args.len() {
+            let st = (*c).gfn_inst_start[i]
+            var same = true
+            var j = 0
+            while j < args.len() {
+                if (*c).gfn_inst_args[st + j] != args[j] {
+                    same = false
+                    break
+                }
+                j += 1
+            }
+            if same {
+                return (*c).gfn_inst_fidx[i]
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+unsafe fn hc_gfn_shape(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int, col: Int) -> GfnShape {
+    var out = GfnShape { ptypes: [], ret: HC_TY_ERR }
+    let arena = (*c).arena
+    let fnode = (*c).gfn_decls[tmpl]
+    let expect = (*c).gfn_pcount[tmpl]
+    if args.len() != expect {
+        hc_fail(c, line, col, "function '" + (*c).gfn_names[tmpl] + "' expects " + str(expect) + " type argument(s), got " + str(args.len()))
+        return out
+    }
+    let oldn = (*c).ty_param_names.len()
+    var pi = 0
+    while pi < args.len() {
+        (*c).ty_param_names.push( (*c).gfn_params[ (*c).gfn_pstart[tmpl] + pi])
+        (*c).ty_param_types.push(args[pi])
+        pi += 1
+    }
+    var ok = true
+    var pcur = ast_get(arena, fnode, FN_PARAMS)
+    while pcur != 0 && ok {
+        let pnode = ast_get(arena, pcur, L_VALUE)
+        pcur = ast_get(arena, pcur, L_NEXT)
+        if ast_get(arena, pnode, PARAM_IS_SELF) != 0 {
+            hc_fail_node(c, pnode, "self parameters / methods are not supported for generic functions")
+            ok = false
+        } else {
+            let pty = hc_type_of(c, ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+            if (*c).failed {
+                ok = false
+            } else if !hc_ty_supported_payload(c, pty) {
+                hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(c, pty) + ": parameters must be Int, Bool, String, Array<T>, Option<T> or Result<T, E> in this slice")
+                ok = false
+            } else {
+                out.ptypes.push(pty)
+            }
+        }
+    }
+    var ret = HC_TY_ERR
+    if ok {
+        ret = hc_type_of(c, ast_get(arena, fnode, FN_RET_TYPE), line, col)
+        if (*c).failed {
+            ok = false
+        }
+    }
+    hc_pop_type_env(c, oldn)
+    if ok {
+        out.ret = ret
+    }
+    return out
+}
+
+// Nesting depth of a type tree. Used to bound recursive polymorphic generic
+// instantiation (reference limit: 32), preventing unbounded monomorphization.
+unsafe fn hc_ty_generic_nesting(c: *mut Compiler, t: Int, guard: Int) -> Int {
+    if guard > 64 {
+        return guard
+    }
+    let rt = hc_ty_resolve(c, t)
+    let k = hc_ty_kind(c, rt)
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_POINTER {
+        return 1 + hc_ty_generic_nesting(c, (*c).ty_a[rt], guard + 1)
+    }
+    if k == HC_TY_RESULT {
+        let da = hc_ty_generic_nesting(c, (*c).ty_a[rt], guard + 1)
+        let db = hc_ty_generic_nesting(c, (*c).ty_b[rt], guard + 1)
+        if da > db {
+            return 1 + da
+        }
+        return 1 + db
+    }
+    if k == HC_TY_STRUCT {
+        let si = hc_ty_struct_index(c, rt)
+        let gb = (*c).struct_gbase[si]
+        if gb >= 0 {
+            var m = 0
+            let st = (*c).struct_garg_start[si]
+            let n = (*c).struct_garg_count[si]
+            var i = 0
+            while i < n {
+                let d = hc_ty_generic_nesting(c, (*c).struct_gargs[st + i], guard + 1)
+                if d > m {
+                    m = d
+                }
+                i += 1
+            }
+            return 1 + m
+        }
+        return 0
+    }
+    if k == HC_TY_ENUM {
+        let ei = hc_ty_enum_index(c, rt)
+        let gb = (*c).enum_gbase[ei]
+        if gb >= 0 {
+            var m = 0
+            let st = (*c).enum_garg_start[ei]
+            let n = (*c).enum_garg_count[ei]
+            var i = 0
+            while i < n {
+                let d = hc_ty_generic_nesting(c, (*c).enum_gargs[st + i], guard + 1)
+                if d > m {
+                    m = d
+                }
+                i += 1
+            }
+            return 1 + m
+        }
+        return 0
+    }
+    if k == HC_TY_FUNCTION {
+        var m = 0
+        let n = hc_ty_fn_arity(c, rt)
+        var i = 0
+        while i < n {
+            let d = hc_ty_generic_nesting(c, hc_ty_fn_param(c, rt, i), guard + 1)
+            if d > m {
+                m = d
+            }
+            i += 1
+        }
+        let dr = hc_ty_generic_nesting(c, hc_ty_fn_ret(c, rt), guard + 1)
+        if dr > m {
+            m = dr
+        }
+        return 1 + m
+    }
+    return 0
+}
+
+unsafe fn hc_gargs_nesting(c: *mut Compiler, args: Array<Int>) -> Int {
+    var m = 0
+    var i = 0
+    while i < args.len() {
+        let d = hc_ty_generic_nesting(c, args[i], 0)
+        if d > m {
+            m = d
+        }
+        i += 1
+    }
+    return m
+}
+
+unsafe fn hc_instantiate_gfn(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int, col: Int) -> Int {
+    let existing = hc_gfn_find_inst(c, tmpl, args)
+    if existing >= 0 {
+        return existing
+    }
+    if hc_gargs_nesting(c, args) > 32 {
+        let arena0 = (*c).arena
+        let dnode = (*c).gfn_decls[tmpl]
+        hc_fail(c, ast_line(arena0, dnode), ast_col(arena0, dnode), "native backend: generic function instantiation type is nested too deeply (limit 32); recursive polymorphic recursion is not supported")
+        return HC_TY_ERR
+    }
+    let shape = hc_gfn_shape(c, tmpl, args, line, col)
+    if (*c).failed || shape.ret == HC_TY_ERR {
+        return HC_TY_ERR
+    }
+    let arena = (*c).arena
+    let fnode = (*c).gfn_decls[tmpl]
+    let name = (*c).gfn_names[tmpl]
+    let fidx = (*c).fn_names.len()
+    let pstart = (*c).fn_ptypes.len()
+    var i = 0
+    while i < shape.ptypes.len() {
+        (*c).fn_ptypes.push(shape.ptypes[i])
+        i += 1
+    }
+    var mname = "#hc_gfn#" + str(tmpl)
+    i = 0
+    while i < args.len() {
+        mname += "_" + str(args[i])
+        i += 1
+    }
+    (*c).fn_names.push(mname)
+    (*c).fn_is_method.push(false)
+    (*c).fn_method_type.push(0)
+    (*c).fn_method_has_self.push(false)
+    (*c).fn_nparams.push(shape.ptypes.len())
+    (*c).fn_ret.push(shape.ret)
+    (*c).fn_pstart.push(pstart)
+    (*c).fn_nodes.push(fnode)
+    (*c).fn_code.push(-1)
+    (*c).fn_env_start.push( (*c).fn_env_names.len())
+    (*c).fn_env_count.push(args.len())
+    i = 0
+    while i < args.len() {
+        (*c).fn_env_names.push( (*c).gfn_params[ (*c).gfn_pstart[tmpl] + i])
+        (*c).fn_env_types.push(args[i])
+        i += 1
+    }
+    (*c).fn_display.push(name)
+    (*c).gfn_inst_tmpl.push(tmpl)
+    (*c).gfn_inst_start.push( (*c).gfn_inst_args.len())
+    (*c).gfn_inst_count.push(args.len())
+    i = 0
+    while i < args.len() {
+        (*c).gfn_inst_args.push(args[i])
+        i += 1
+    }
+    (*c).gfn_inst_fidx.push(fidx)
+    return fidx
+}
+
+// Emit a call to a generic function. Inference variables are created for the
+// template parameters, the expected return type and evaluated arguments unify
+// them, then the concrete function is instantiated. Arguments are evaluated
+// left-to-right into frame slots so the call ABI (including >8 params) is
+// shared with ordinary calls.
+unsafe fn hc_emit_generic_call(c: *mut Compiler, node: Int, name: String, tmpl: Int, args: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let tcount = (*c).gfn_pcount[tmpl]
+    let explicit = ast_get(arena, node, EX_CALL_TYPE_ARGS)
+    var targs: Array<Int> = []
+    var ivars: Array<Int> = []
+    if explicit != 0 {
+        let got = ast_list_len(arena, explicit)
+        if got != tcount {
+            hc_fail_node(c, node, "function '" + name + "' expects " + str(tcount) + " type argument(s), got " + str(got))
+            return HC_TY_ERR
+        }
+        var ecur = explicit
+        while ecur != 0 {
+            let tnode = ast_get(arena, ecur, L_VALUE)
+            ecur = ast_get(arena, ecur, L_NEXT)
+            let ta = hc_type_of(c, tnode, ast_line(arena, tnode), ast_col(arena, tnode))
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            targs.push(ta)
+        }
+    } else {
+        var ti = 0
+        while ti < tcount {
+            let v = hc_new_infer_var(c)
+            targs.push(v)
+            ivars.push(v)
+            ti += 1
+        }
+    }
+    let shape = hc_gfn_shape(c, tmpl, targs, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if expected_ty != HC_TY_ERR {
+        if !hc_ty_unify(c, expected_ty, shape.ret) {
+            // Leave the concrete mismatch for the surrounding sink check; the
+            // argument checks below still run and report the first error.
+        }
+    }
+    let pcount = shape.ptypes.len()
+    let argc = ast_list_len(arena, args)
+    if argc != pcount {
+        hc_fail_node(c, node, "function '" + name + "' expects " + str(pcount) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let arg_base = (*c).nslots
+    (*c).nslots = arg_base + pcount
+    var cur = args
+    var k = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = hc_ty_force_resolve(c, shape.ptypes[k])
+        let aty = hc_emit_expr_expected(c, anode, pty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_can_assign(c, aty, pty) && aty != HC_TY_NEVER {
+            let pname = hc_ty_force_resolve(c, shape.ptypes[k])
+            hc_fail_node(c, anode, "argument " + str(k + 1) + " of '" + name + "': expected " + hc_ty_name(c, pname) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, arg_base + k, 0)
+        k += 1
+    }
+    // Solve template parameter variables after all arguments have been typed.
+    var resolved: Array<Int> = []
+    var i = 0
+    while i < targs.len() {
+        var r = hc_ty_force_resolve(c, targs[i])
+        if hc_ty_has_unresolved(c, r) && explicit == 0 {
+            hc_fail_node(c, node, "cannot infer type parameter " + str(i + 1) + " of function '" + name + "'; add a type annotation")
+            return HC_TY_ERR
+        }
+        r = hc_ty_force_resolve(c, r)
+        resolved.push(r)
+        i += 1
+    }
+    let fidx = hc_instantiate_gfn(c, tmpl, resolved, line, col)
+    if (*c).failed || fidx < 0 {
+        return HC_TY_ERR
+    }
+    hc_emit_call_slots(c, fidx, arg_base, pcount)
+    return hc_ty_force_resolve(c, (*c).fn_ret[fidx])
+}
+
+// Peek the generic function signature whose type parameters have been solved by
+// unifying against a (possibly partially unknown) expected function type.
+// Returns HC_TY_ERR when the expected context does not determine every param.
+unsafe fn hc_peek_generic_fn_value_type(c: *mut Compiler, tmpl: Int, expected_ty: Int) -> Int {
+    if expected_ty == HC_TY_ERR || !hc_ty_is_function(c, expected_ty) {
+        return HC_TY_ERR
+    }
+    let tcount = (*c).gfn_pcount[tmpl]
+    var targs: Array<Int> = []
+    var i = 0
+    while i < tcount {
+        targs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    let shape = hc_gfn_shape(c, tmpl, targs, 1, 1)
+    if (*c).failed {
+        (*c).failed = false
+        (*c).err_line = 1
+        (*c).err_col = 1
+        (*c).err_msg = ""
+        return HC_TY_ERR
+    }
+    let fshape = hc_ty_function(c, shape.ptypes, shape.ret)
+    if !hc_ty_unify(c, expected_ty, fshape) {
+        return HC_TY_ERR
+    }
+    let ret = hc_ty_force_resolve(c, shape.ret)
+    var ps: Array<Int> = []
+    i = 0
+    while i < shape.ptypes.len() {
+        let p = hc_ty_force_resolve(c, shape.ptypes[i])
+        if hc_ty_has_unresolved(c, p) {
+            return HC_TY_ERR
+        }
+        ps.push(p)
+        i += 1
+    }
+    if hc_ty_has_unresolved(c, ret) {
+        return HC_TY_ERR
+    }
+    return hc_ty_function(c, ps, ret)
+}
+
+// Emit a generic function used as a value. Requires an expected function type
+// to infer every template parameter (reference behavior).
+unsafe fn hc_emit_generic_fn_value(c: *mut Compiler, node: Int, tmpl: Int, expected_ty: Int) -> Int {
+    let name = (*c).gfn_names[tmpl]
+    let line = ast_line( (*c).arena, node)
+    let col = ast_col( (*c).arena, node)
+    if expected_ty == HC_TY_ERR || !hc_ty_is_function(c, expected_ty) {
+        hc_fail(c, line, col, "generic function '" + name + "' needs a function type context or must be called directly")
+        return HC_TY_ERR
+    }
+    let tcount = (*c).gfn_pcount[tmpl]
+    var targs: Array<Int> = []
+    var i = 0
+    while i < tcount {
+        targs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    let shape = hc_gfn_shape(c, tmpl, targs, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let fshape = hc_ty_function(c, shape.ptypes, shape.ret)
+    if !hc_ty_unify(c, expected_ty, fshape) {
+        hc_fail(c, line, col, "type mismatch: expected " + hc_ty_name(c, expected_ty) + ", found " + hc_ty_name(c, fshape))
+        return HC_TY_ERR
+    }
+    var resolved: Array<Int> = []
+    i = 0
+    while i < targs.len() {
+        let r = hc_ty_force_resolve(c, targs[i])
+        if hc_ty_has_unresolved(c, r) {
+            hc_fail(c, line, col, "cannot infer type parameter " + str(i + 1) + " of function '" + name + "'; add a type annotation")
+            return HC_TY_ERR
+        }
+        resolved.push(r)
+        i += 1
+    }
+    let fidx = hc_instantiate_gfn(c, tmpl, resolved, line, col)
+    if (*c).failed || fidx < 0 {
+        return HC_TY_ERR
+    }
+    return hc_emit_fn_value(c, fidx, node)
+}
+
+// Peek a generic function call for type-directed dispatch/field access. Uses
+// expression peeks and template signatures only; returns HC_TY_ERR when the
+// template parameters cannot be inferred from the call context.
+unsafe fn hc_peek_generic_call_type(c: *mut Compiler, node: Int, tmpl: Int) -> Int {
+    let arena = (*c).arena
+    let tcount = (*c).gfn_pcount[tmpl]
+    let explicit = ast_get(arena, node, EX_CALL_TYPE_ARGS)
+    var targs: Array<Int> = []
+    if explicit != 0 {
+        if ast_list_len(arena, explicit) != tcount {
+            return HC_TY_ERR
+        }
+        var ecur = explicit
+        while ecur != 0 {
+            let tnode = ast_get(arena, ecur, L_VALUE)
+            ecur = ast_get(arena, ecur, L_NEXT)
+            let ta = hc_peek_type_node(c, tnode)
+            if ta == HC_TY_ERR {
+                return HC_TY_ERR
+            }
+            targs.push(ta)
+        }
+    } else {
+        var ti = 0
+        while ti < tcount {
+            targs.push(hc_new_infer_var(c))
+            ti += 1
+        }
+    }
+    let shape = hc_gfn_shape(c, tmpl, targs, ast_line(arena, node), ast_col(arena, node))
+    if (*c).failed {
+        (*c).failed = false
+        (*c).err_line = 1
+        (*c).err_col = 1
+        (*c).err_msg = ""
+        return HC_TY_ERR
+    }
+    var cur = ast_get(arena, node, EX_ARGS)
+    var k = 0
+    while cur != 0 && k < shape.ptypes.len() {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = hc_ty_force_resolve(c, shape.ptypes[k])
+        var aty = HC_TY_ERR
+        let ak = ast_get(arena, anode, EX_KIND)
+        if ak == EK_LAMBDA && hc_ty_is_function(c, pty) {
+            var eps: Array<Int> = []
+            var pi = 0
+            while pi < hc_ty_fn_arity(c, pty) {
+                eps.push(hc_ty_fn_param(c, pty, pi))
+                pi += 1
+            }
+            aty = hc_peek_callback_type(c, anode, eps, HC_TY_ERR)
+        } else if ak == EK_IDENT {
+            let nm = (*c).strings[ast_get(arena, anode, EX_STR_VALUE)]
+            let gfi = hc_find_gfn(c, nm)
+            if gfi >= 0 {
+                aty = hc_peek_generic_fn_value_type(c, gfi, pty)
+            } else {
+                aty = hc_peek_expr_type(c, anode)
+            }
+        } else {
+            aty = hc_peek_expr_type(c, anode)
+        }
+        if aty != HC_TY_ERR {
+            if !hc_ty_unify(c, aty, pty) {
+                return HC_TY_ERR
+            }
+        }
+        k += 1
+    }
+    let ret = hc_ty_force_resolve(c, shape.ret)
+    if hc_ty_has_unresolved(c, ret) {
+        return HC_TY_ERR
+    }
+    return ret
+}
+
+// Validate a generic function signature at declaration time (parameter and
+// return type names/payloads) even when it is never called.
+unsafe fn hc_validate_gfn_signature(c: *mut Compiler, tmpl: Int, line: Int, col: Int) -> Bool {
+    let n = (*c).gfn_pcount[tmpl]
+    var vars: Array<Int> = []
+    var i = 0
+    while i < n {
+        vars.push(hc_new_infer_var(c))
+        i += 1
+    }
+    let shape = hc_gfn_shape(c, tmpl, vars, line, col)
+    if (*c).failed || shape.ret == HC_TY_ERR {
+        return false
+    }
+    return true
+}
+
+// Validate a generic/specialized method template signature and impl target
+// at declaration time using fresh type variables.
+unsafe fn hc_validate_mt_signature(c: *mut Compiler, mi: Int, line: Int, col: Int) -> Bool {
+    let ic = (*c).mtmpl_impl_pcount[mi]
+    let mc = (*c).mtmpl_m_pcount[mi]
+    var iargs: Array<Int> = []
+    var i = 0
+    while i < ic {
+        iargs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    var margs: Array<Int> = []
+    i = 0
+    while i < mc {
+        margs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    if (*c).mtmpl_owner_kind[mi] != 0 {
+        let tt = hc_mt_resolve_target(c, mi, iargs, line, col)
+        if (*c).failed || tt == HC_TY_ERR {
+            return false
+        }
+    }
+    let shape = hc_mt_shape(c, mi, iargs, margs, line, col)
+    if (*c).failed || shape.ret == HC_TY_ERR {
+        return false
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Declaration-time generic body validation. The reference typechecks generic
+// bodies once with type parameters as opaque types; hc monomorphizes lazily,
+// so an unused generic body with an error would otherwise go undetected. Each
+// template body is compiled once in a deep copy of the compiler with opaque
+// type parameters; emitted code/metadata are discarded and only diagnostics are
+// propagated to the real compiler.
+// ---------------------------------------------------------------------------
+
+unsafe fn hc_new_opaque(c: *mut Compiler, name: String) -> Int {
+    (*c).ty_kind.push(HC_TY_OPAQUE)
+    (*c).ty_a.push(0)
+    (*c).ty_b.push( (*c).opaque_names.len())
+    (*c).opaque_names.push(name)
+    (*c).opaque_polyrec.push(false)
+    return (*c).ty_kind.len() - 1
+}
+
+unsafe fn hc_new_polyrec_opaque(c: *mut Compiler, name: String) -> Int {
+    (*c).ty_kind.push(HC_TY_OPAQUE)
+    (*c).ty_a.push(0)
+    (*c).ty_b.push( (*c).opaque_names.len())
+    (*c).opaque_names.push(name)
+    (*c).opaque_polyrec.push(true)
+    return (*c).ty_kind.len() - 1
+}
+
+// True when a value type's fields/variants contain a lazy placeholder created
+// for Box-broken polymorphic generic recursion. Generating the reference
+// string/clone helpers for such a type exceeds the backend nesting limit.
+unsafe fn hc_ty_contains_polyrec(c: *mut Compiler, t: Int, depth: Int) -> Bool {
+    if depth > 48 {
+        return false
+    }
+    let rt = hc_ty_resolve(c, t)
+    let k = hc_ty_kind(c, rt)
+    if k == HC_TY_OPAQUE {
+        let oi = (*c).ty_b[rt]
+        if oi >= 0 && oi < (*c).opaque_polyrec.len() {
+            return (*c).opaque_polyrec[oi]
+        }
+        return false
+    }
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_POINTER {
+        return hc_ty_contains_polyrec(c, (*c).ty_a[rt], depth + 1)
+    }
+    if k == HC_TY_RESULT {
+        if hc_ty_contains_polyrec(c, (*c).ty_a[rt], depth + 1) {
+            return true
+        }
+        return hc_ty_contains_polyrec(c, (*c).ty_b[rt], depth + 1)
+    }
+    if k == HC_TY_FUNCTION {
+        let n = hc_ty_fn_arity(c, rt)
+        var i = 0
+        while i < n {
+            if hc_ty_contains_polyrec(c, hc_ty_fn_param(c, rt, i), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return hc_ty_contains_polyrec(c, hc_ty_fn_ret(c, rt), depth + 1)
+    }
+    if k == HC_TY_STRUCT {
+        let si = hc_ty_struct_index(c, rt)
+        let st = (*c).struct_fstart[si]
+        let n = (*c).struct_fcount[si]
+        var i = 0
+        while i < n {
+            if hc_ty_contains_polyrec(c, (*c).field_types[st + i], depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if k == HC_TY_ENUM {
+        let ei = hc_ty_enum_index(c, rt)
+        let vs = (*c).enum_vstart[ei]
+        var vi = 0
+        while vi < (*c).enum_vcount[ei] {
+            let fs = (*c).variant_fstart[vs + vi]
+            var fi = 0
+            while fi < (*c).variant_fcount[vs + vi] {
+                if hc_ty_contains_polyrec(c, (*c).variant_field_types[fs + fi], depth + 1) {
+                    return true
+                }
+                fi += 1
+            }
+            vi += 1
+        }
+        return false
+    }
+    return false
+}
+
+unsafe fn hc_validate_gfn_body(c: *mut Compiler, tmpl: Int) -> Bool {
+    let arena = (*c).arena
+    let fnode = (*c).gfn_decls[tmpl]
+    let line = ast_line(arena, fnode)
+    let col = ast_col(arena, fnode)
+    var tmp = *c
+    tmp.failed = false
+    tmp.err_line = 0
+    tmp.err_col = 0
+    tmp.err_msg = ""
+    tmp.ty_param_names = []
+    tmp.ty_param_types = []
+    tmp.box_depth = 0
+    let n = (*c).gfn_pcount[tmpl]
+    var args: Array<Int> = []
+    var i = 0
+    while i < n {
+        args.push(hc_new_opaque(addr_of_mut(tmp), (*c).gfn_params[ (*c).gfn_pstart[tmpl] + i]))
+        i += 1
+    }
+    let tfidx = hc_instantiate_gfn(addr_of_mut(tmp), tmpl, args, line, col)
+    if tmp.failed {
+        hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
+        return false
+    }
+    if tfidx < 0 {
+        hc_fail(c, line, col, "internal error: could not validate generic function '" + (*c).gfn_names[tmpl] + "'")
+        return false
+    }
+    hc_compile_fn(addr_of_mut(tmp), tfidx)
+    if tmp.failed {
+        hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
+        return false
+    }
+    return true
+}
+
+unsafe fn hc_validate_mt_body(c: *mut Compiler, mi: Int) -> Bool {
+    let arena = (*c).arena
+    let mnode = (*c).mtmpl_nodes[mi]
+    let line = ast_line(arena, mnode)
+    let col = ast_col(arena, mnode)
+    var tmp = *c
+    tmp.failed = false
+    tmp.err_line = 0
+    tmp.err_col = 0
+    tmp.err_msg = ""
+    tmp.ty_param_names = []
+    tmp.ty_param_types = []
+    tmp.box_depth = 0
+    let ic = (*c).mtmpl_impl_pcount[mi]
+    var iargs: Array<Int> = []
+    var i = 0
+    while i < ic {
+        iargs.push(hc_new_opaque(addr_of_mut(tmp), (*c).mtmpl_impl_params[ (*c).mtmpl_impl_pstart[mi] + i]))
+        i += 1
+    }
+    let mc = (*c).mtmpl_m_pcount[mi]
+    var margs: Array<Int> = []
+    i = 0
+    while i < mc {
+        margs.push(hc_new_opaque(addr_of_mut(tmp), (*c).mtmpl_m_params[ (*c).mtmpl_m_pstart[mi] + i]))
+        i += 1
+    }
+    let target_tid = hc_mt_resolve_target(addr_of_mut(tmp), mi, iargs, line, col)
+    if tmp.failed {
+        hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
+        return false
+    }
+    if target_tid == HC_TY_ERR {
+        hc_fail(c, line, col, "internal error: could not validate method '" + (*c).mtmpl_names[mi] + "' target")
+        return false
+    }
+    let tfidx = hc_instantiate_gmethod(addr_of_mut(tmp), mi, iargs, margs, target_tid, line, col)
+    if tmp.failed {
+        hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
+        return false
+    }
+    if tfidx < 0 {
+        hc_fail(c, line, col, "internal error: could not validate method '" + (*c).mtmpl_names[mi] + "'")
+        return false
+    }
+    hc_compile_fn(addr_of_mut(tmp), tfidx)
+    if tmp.failed {
+        hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
+        return false
+    }
+    return true
+}
+
+unsafe fn hc_validate_generic_bodies(c: *mut Compiler) -> Bool {
+    var i = 0
+    while i < (*c).gfn_names.len() {
+        if !hc_validate_gfn_body(c, i) {
+            return false
+        }
+        i += 1
+    }
+    i = 0
+    while i < (*c).mtmpl_names.len() {
+        if !hc_validate_mt_body(c, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
     let callee = ast_get(arena, node, EX_A)
@@ -9493,6 +12260,14 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         return hc_emit_box_value_new(c, node, args, HC_TY_ERR)
     }
     if name.contains("::") {
+        var ghead0 = ""
+        var gtail0 = ""
+        if hc_path_split(c, name, addr_of_mut(ghead0), addr_of_mut(gtail0)) {
+            let ggei0 = hc_find_genum(c, ghead0)
+            if ggei0 >= 0 && hc_genum_template_has_variant(c, ggei0, gtail0) {
+                return hc_emit_generic_enum_ctor(c, node, name, args, expected_ty)
+            }
+        }
         let gv = hc_find_enum_variant_gv(c, name)
         if gv >= 0 {
             return hc_emit_enum_ctor(c, gv, args, node)
@@ -9505,6 +12280,22 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         }
         if head == "Box" && hc_builtin_box_available(c) {
             hc_fail_node(c, node, "type 'Box' has no static method '" + tail + "'")
+            return HC_TY_ERR
+        }
+        let smi = hc_find_static_method_template(c, head, tail)
+        if smi >= 0 {
+            if (*c).mtmpl_has_self[smi] {
+                hc_fail_node(c, node, "method '" + head + "::" + tail + "' requires a receiver; call it as value." + tail + "(...)")
+                return HC_TY_ERR
+            }
+            if ast_get(arena, (*c).mtmpl_nodes[smi], FN_IS_UNSAFE) != 0 && (*c).unsafe_depth <= 0 {
+                hc_fail_node(c, node, "calling unsafe function '" + head + "::" + tail + "' is unsafe and requires an unsafe block or unsafe fn")
+                return HC_TY_ERR
+            }
+            return hc_emit_generic_static_method(c, node, smi, head, expected_ty)
+        }
+        if hc_find_gstruct(c, head) >= 0 || hc_find_genum(c, head) >= 0 {
+            hc_fail_node(c, node, "type '" + head + "' has no static method '" + tail + "'")
             return HC_TY_ERR
         }
         var tid = HC_TY_ERR
@@ -9973,6 +12764,14 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     if name == "__hc_initial_sp" || name == "__hc_syscall" || name == "__hc_alloc" || name == "__hc_load_u8" || name == "__hc_load_u64" || name == "__hc_store_u8" || name == "__hc_store_u64" || name == "__hc_str_data" || name == "__hc_str_from_buf" || name == "__hc_ok_unit" {
         return hc_emit_internal_builtin_call(c, node, name, args)
     }
+    let gfi = hc_find_gfn(c, name)
+    if gfi >= 0 {
+        return hc_emit_generic_call(c, node, name, gfi, args, expected_ty)
+    }
+    if ast_get(arena, node, EX_CALL_TYPE_ARGS) != 0 {
+        hc_fail_node(c, node, "function '" + name + "' is not generic")
+        return HC_TY_ERR
+    }
     let fidx = hc_find_func(c, name)
     if fidx < 0 {
         hc_fail_node(c, callee, "call to unknown function '" + name + "'")
@@ -10364,6 +13163,9 @@ unsafe fn hc_ty_eq_ok(c: *mut Compiler, ty: Int, depth: Int) -> Bool {
     }
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER {
         return true
+    }
+    if hc_ty_contains_polyrec(c, ty, 0) {
+        return false
     }
     var i = 0
     while i < (*c).eq_active.len() {
@@ -12115,7 +14917,743 @@ unsafe fn hc_emit_expect_method(c: *mut Compiler, node: Int, margs: Int, argc: I
     return payload
 }
 
-unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
+// ---------------------------------------------------------------------------
+// Generic inherent-impl method templates: binding, shape, instantiation and
+// instance/static call emission.
+// ---------------------------------------------------------------------------
+
+struct MtShape {
+    ptypes: Array<Int>,
+    ret: Int,
+}
+
+struct MtBind {
+    ok: Bool,
+    impl_args: Array<Int>,
+}
+
+unsafe fn hc_mt_push_env(c: *mut Compiler, mi: Int, impl_args: Array<Int>, method_args: Array<Int>) {
+    let ip = (*c).mtmpl_impl_pstart[mi]
+    let ic = (*c).mtmpl_impl_pcount[mi]
+    var i = 0
+    while i < ic {
+        (*c).ty_param_names.push( (*c).mtmpl_impl_params[ip + i])
+        (*c).ty_param_types.push(impl_args[i])
+        i += 1
+    }
+    let mp = (*c).mtmpl_m_pstart[mi]
+    let mc = (*c).mtmpl_m_pcount[mi]
+    i = 0
+    while i < mc {
+        (*c).ty_param_names.push( (*c).mtmpl_m_params[mp + i])
+        (*c).ty_param_types.push(method_args[i])
+        i += 1
+    }
+}
+
+// Resolve a method's explicit parameter types (excluding self) and return type
+// under the supplied impl/method type arguments.
+unsafe fn hc_mt_shape(c: *mut Compiler, mi: Int, impl_args: Array<Int>, method_args: Array<Int>, line: Int, col: Int) -> MtShape {
+    var out = MtShape { ptypes: [], ret: HC_TY_ERR }
+    let arena = (*c).arena
+    let mnode = (*c).mtmpl_nodes[mi]
+    let oldn = (*c).ty_param_names.len()
+    hc_mt_push_env(c, mi, impl_args, method_args)
+    var ok = true
+    var pcur = ast_get(arena, mnode, FN_PARAMS)
+    while pcur != 0 && ok {
+        let pnode = ast_get(arena, pcur, L_VALUE)
+        pcur = ast_get(arena, pcur, L_NEXT)
+        if ast_get(arena, pnode, PARAM_IS_SELF) == 0 {
+            let pty = hc_type_of(c, ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+            if (*c).failed {
+                ok = false
+            } else if !hc_ty_supported_payload(c, pty) {
+                hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(c, pty) + " for method '" + (*c).mtmpl_names[mi] + "'")
+                ok = false
+            } else {
+                out.ptypes.push(pty)
+            }
+        }
+    }
+    var ret = HC_TY_ERR
+    if ok {
+        ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
+        if (*c).failed {
+            ok = false
+        }
+    }
+    hc_pop_type_env(c, oldn)
+    if ok {
+        out.ret = ret
+    }
+    return out
+}
+
+// Resolve an impl target type node under the impl type arguments (no method
+// params are in scope for the target).
+unsafe fn hc_mt_resolve_target(c: *mut Compiler, mi: Int, impl_args: Array<Int>, line: Int, col: Int) -> Int {
+    let oldn = (*c).ty_param_names.len()
+    let ip = (*c).mtmpl_impl_pstart[mi]
+    let ic = (*c).mtmpl_impl_pcount[mi]
+    var i = 0
+    while i < ic {
+        (*c).ty_param_names.push( (*c).mtmpl_impl_params[ip + i])
+        (*c).ty_param_types.push(impl_args[i])
+        i += 1
+    }
+    let t = hc_type_of(c, (*c).mtmpl_target_node[mi], line, col)
+    hc_pop_type_env(c, oldn)
+    return hc_ty_force_resolve(c, t)
+}
+
+// Bind a receiver type to a method template's impl target. Fresh inference
+// variables stand for impl type parameters not fixed by the receiver. Returns
+// ok=false when a specialized target does not match the receiver.
+unsafe fn hc_mt_bind_receiver(c: *mut Compiler, mi: Int, rtid: Int, line: Int, col: Int) -> MtBind {
+    var bind = MtBind { ok: true, impl_args: [] }
+    let ic = (*c).mtmpl_impl_pcount[mi]
+    if ic > 0 {
+        var vars: Array<Int> = []
+        var i = 0
+        while i < ic {
+            vars.push(hc_new_infer_var(c))
+            i += 1
+        }
+        let oldn = (*c).ty_param_names.len()
+        let ip = (*c).mtmpl_impl_pstart[mi]
+        i = 0
+        while i < ic {
+            (*c).ty_param_names.push( (*c).mtmpl_impl_params[ip + i])
+            (*c).ty_param_types.push(vars[i])
+            i += 1
+        }
+        let tt = hc_type_of(c, (*c).mtmpl_target_node[mi], line, col)
+        hc_pop_type_env(c, oldn)
+        if (*c).failed {
+            bind.ok = false
+            return bind
+        }
+        let rt = hc_ty_force_resolve(c, rtid)
+        if !hc_ty_unify(c, tt, rt) {
+            bind.ok = false
+            return bind
+        }
+        bind.impl_args = vars
+    } else {
+        let tt = hc_mt_resolve_target(c, mi, [], line, col)
+        if (*c).failed {
+            bind.ok = false
+            return bind
+        }
+        let rt = hc_ty_force_resolve(c, rtid)
+        if !hc_ty_unify(c, tt, rt) {
+            bind.ok = false
+            return bind
+        }
+        bind.impl_args = []
+    }
+    return bind
+}
+
+// Find the method template for a concrete receiver type. Duplicate names across
+// impls are rejected at collection, so at most one template matches a name for
+// a base type.
+unsafe fn hc_find_method_template(c: *mut Compiler, rtid: Int, mname: String) -> Int {
+    let rt = hc_ty_resolve(c, rtid)
+    var okind = 0
+    var oid = 0
+    let k = hc_ty_kind(c, rt)
+    if k == HC_TY_STRUCT {
+        let si = hc_ty_struct_index(c, rt)
+        let gb = (*c).struct_gbase[si]
+        if gb >= 0 {
+            okind = 1
+            oid = gb
+        } else {
+            okind = 0
+            oid = rt
+        }
+    } else if k == HC_TY_ENUM {
+        let ei = hc_ty_enum_index(c, rt)
+        let gb = (*c).enum_gbase[ei]
+        if gb >= 0 {
+            okind = 2
+            oid = gb
+        } else {
+            okind = 0
+            oid = rt
+        }
+    } else {
+        return -1
+    }
+    var i = 0
+    while i < (*c).mtmpl_names.len() {
+        if (*c).mtmpl_owner_kind[i] == okind && (*c).mtmpl_owner[i] == oid && (*c).mtmpl_names[i] == mname {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Find a method template from a type/alias prefix (static-associated lookup).
+unsafe fn hc_find_static_method_template(c: *mut Compiler, head: String, mname: String) -> Int {
+    var okind = 0
+    var oid = 0
+    var known = false
+    let gsi = hc_find_gstruct(c, head)
+    let gei = hc_find_genum(c, head)
+    if gsi >= 0 {
+        okind = 1
+        oid = gsi
+        known = true
+    } else if gei >= 0 {
+        okind = 2
+        oid = gei
+        known = true
+    } else {
+        let ai = hc_find_alias(c, head)
+        var tid = HC_TY_ERR
+        if ai >= 0 {
+            tid = hc_alias_resolved_target(c, ai)
+        } else {
+            let si = hc_find_struct(c, head)
+            if si >= 0 {
+                tid = (*c).struct_tids[si]
+            } else {
+                let ei = hc_find_enum(c, head)
+                if ei >= 0 {
+                    tid = (*c).enum_tids[ei]
+                }
+            }
+        }
+        if tid >= 0 && (hc_ty_is_struct(c, tid) || hc_ty_is_enum(c, tid)) {
+            known = true
+            if hc_ty_is_struct(c, tid) {
+                let si = hc_ty_struct_index(c, tid)
+                let gb = (*c).struct_gbase[si]
+                if gb >= 0 {
+                    okind = 1
+                    oid = gb
+                } else {
+                    okind = 0
+                    oid = tid
+                }
+            } else {
+                let ei = hc_ty_enum_index(c, tid)
+                let gb = (*c).enum_gbase[ei]
+                if gb >= 0 {
+                    okind = 2
+                    oid = gb
+                } else {
+                    okind = 0
+                    oid = tid
+                }
+            }
+        }
+    }
+    if !known {
+        return -1
+    }
+    var i = 0
+    while i < (*c).mtmpl_names.len() {
+        if (*c).mtmpl_owner_kind[i] == okind && (*c).mtmpl_owner[i] == oid && (*c).mtmpl_names[i] == mname {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+unsafe fn hc_mt_inst_find(c: *mut Compiler, mi: Int, all_args: Array<Int>) -> Int {
+    var i = 0
+    while i < (*c).mtmpl_inst_tmpl.len() {
+        if (*c).mtmpl_inst_tmpl[i] == mi && (*c).mtmpl_inst_count[i] == all_args.len() {
+            let st = (*c).mtmpl_inst_start[i]
+            var same = true
+            var j = 0
+            while j < all_args.len() {
+                if (*c).mtmpl_inst_args[st + j] != all_args[j] {
+                    same = false
+                    break
+                }
+                j += 1
+            }
+            if same {
+                return (*c).mtmpl_inst_fidx[i]
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Instantiate one concrete method from a method template. `self_tid` is the
+// concrete owning type (receiver instantiation for instance methods, resolved
+// target for static methods); `impl_args`/`method_args` are the concrete type
+// arguments in template order.
+unsafe fn hc_instantiate_gmethod(c: *mut Compiler, mi: Int, impl_args: Array<Int>, method_args: Array<Int>, self_tid: Int, line: Int, col: Int) -> Int {
+    var all_args: Array<Int> = []
+    var i = 0
+    while i < impl_args.len() {
+        all_args.push(impl_args[i])
+        i += 1
+    }
+    i = 0
+    while i < method_args.len() {
+        all_args.push(method_args[i])
+        i += 1
+    }
+    let existing = hc_mt_inst_find(c, mi, all_args)
+    if existing >= 0 {
+        return existing
+    }
+    if hc_gargs_nesting(c, all_args) > 32 {
+        let arena0 = (*c).arena
+        let dnode0 = (*c).mtmpl_nodes[mi]
+        hc_fail(c, ast_line(arena0, dnode0), ast_col(arena0, dnode0), "native backend: generic method instantiation type is nested too deeply (limit 32); recursive polymorphic recursion is not supported")
+        return HC_TY_ERR
+    }
+    let arena = (*c).arena
+    let mnode = (*c).mtmpl_nodes[mi]
+    let mname = (*c).mtmpl_names[mi]
+    let oldn = (*c).ty_param_names.len()
+    hc_mt_push_env(c, mi, impl_args, method_args)
+    var ptypes: Array<Int> = []
+    var ok = true
+    let has_self = (*c).mtmpl_has_self[mi]
+    var pcur = ast_get(arena, mnode, FN_PARAMS)
+    while pcur != 0 && ok {
+        let pnode = ast_get(arena, pcur, L_VALUE)
+        pcur = ast_get(arena, pcur, L_NEXT)
+        if ast_get(arena, pnode, PARAM_IS_SELF) != 0 {
+            ptypes.push(self_tid)
+        } else {
+            let pty = hc_type_of(c, ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+            if (*c).failed {
+                ok = false
+            } else if !hc_ty_supported_payload(c, pty) {
+                hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(c, pty) + " for method '" + mname + "'")
+                ok = false
+            } else {
+                ptypes.push(pty)
+            }
+        }
+    }
+    var ret = HC_TY_ERR
+    if ok {
+        ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
+        if (*c).failed {
+            ok = false
+        }
+    }
+    hc_pop_type_env(c, oldn)
+    if !ok {
+        return HC_TY_ERR
+    }
+    let fidx = (*c).fn_names.len()
+    let pstart = (*c).fn_ptypes.len()
+    i = 0
+    while i < ptypes.len() {
+        (*c).fn_ptypes.push(ptypes[i])
+        i += 1
+    }
+    var mangle = "#hc_mth#" + str(mi)
+    i = 0
+    while i < all_args.len() {
+        mangle += "_" + str(all_args[i])
+        i += 1
+    }
+    (*c).fn_names.push(mangle)
+    (*c).fn_is_method.push(true)
+    (*c).fn_method_type.push(self_tid)
+    (*c).fn_method_has_self.push(has_self)
+    (*c).fn_nparams.push(ptypes.len())
+    (*c).fn_ret.push(ret)
+    (*c).fn_pstart.push(pstart)
+    (*c).fn_nodes.push(mnode)
+    (*c).fn_code.push(-1)
+    (*c).fn_env_start.push( (*c).fn_env_names.len())
+    (*c).fn_env_count.push(impl_args.len() + method_args.len())
+    let ip = (*c).mtmpl_impl_pstart[mi]
+    let ic = (*c).mtmpl_impl_pcount[mi]
+    i = 0
+    while i < ic {
+        (*c).fn_env_names.push( (*c).mtmpl_impl_params[ip + i])
+        (*c).fn_env_types.push(impl_args[i])
+        i += 1
+    }
+    let mp = (*c).mtmpl_m_pstart[mi]
+    let mc = (*c).mtmpl_m_pcount[mi]
+    i = 0
+    while i < mc {
+        (*c).fn_env_names.push( (*c).mtmpl_m_params[mp + i])
+        (*c).fn_env_types.push(method_args[i])
+        i += 1
+    }
+    (*c).fn_display.push(mname)
+    (*c).mtmpl_inst_tmpl.push(mi)
+    (*c).mtmpl_inst_start.push( (*c).mtmpl_inst_args.len())
+    (*c).mtmpl_inst_count.push(all_args.len())
+    i = 0
+    while i < all_args.len() {
+        (*c).mtmpl_inst_args.push(all_args[i])
+        i += 1
+    }
+    (*c).mtmpl_inst_fidx.push(fidx)
+    return fidx
+}
+
+unsafe fn hc_emit_generic_instance_method(c: *mut Compiler, node: Int, recv: Int, mi: Int, rtid: Int, mname: String, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let bind = hc_mt_bind_receiver(c, mi, rtid, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !bind.ok {
+        hc_fail_node(c, node, "no method '" + mname + "' on type '" + hc_ty_name(c, rtid) + "'")
+        return HC_TY_ERR
+    }
+    let mc = (*c).mtmpl_m_pcount[mi]
+    var margs: Array<Int> = []
+    var i = 0
+    while i < mc {
+        margs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    let shape = hc_mt_shape(c, mi, bind.impl_args, margs, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if expected_ty != HC_TY_ERR {
+        if !hc_ty_unify(c, expected_ty, shape.ret) {
+            // surrounding sink reports concrete mismatch
+        }
+    }
+    let argc = ast_list_len(arena, ast_get(arena, node, EX_ARGS))
+    if argc != shape.ptypes.len() {
+        hc_fail_node(c, node, "method '" + mname + "' expects " + str(shape.ptypes.len()) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let total = 1 + argc
+    let base = (*c).nslots
+    (*c).nslots = base + total
+    let self_ty = hc_ty_force_resolve(c, rtid)
+    let rty = hc_emit_expr_expected(c, recv, self_ty)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !hc_ty_can_assign(c, rty, self_ty) {
+        hc_fail_node(c, recv, "method '" + mname + "' receiver type mismatch: expected " + hc_ty_name(c, self_ty) + ", found " + hc_ty_name(c, rty))
+        return HC_TY_ERR
+    }
+    hc_store_slot(c, base, 0)
+    var cur = ast_get(arena, node, EX_ARGS)
+    var k = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = hc_ty_force_resolve(c, shape.ptypes[k])
+        let aty = hc_emit_expr_expected(c, anode, pty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let pty2 = hc_ty_force_resolve(c, shape.ptypes[k])
+        if !hc_ty_can_assign(c, aty, pty2) && aty != HC_TY_NEVER {
+            let pty3 = hc_ty_force_resolve(c, pty2)
+            hc_fail_node(c, anode, "argument " + str(k + 1) + " of method '" + mname + "': expected " + hc_ty_name(c, pty3) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, base + 1 + k, 0)
+        k += 1
+    }
+    var ri: Array<Int> = []
+    i = 0
+    while i < bind.impl_args.len() {
+        let r = hc_ty_force_resolve(c, bind.impl_args[i])
+        if hc_ty_has_unresolved(c, r) {
+            let ip = (*c).mtmpl_impl_pstart[mi]
+            hc_fail_node(c, node, "cannot infer type parameter '" + (*c).mtmpl_impl_params[ip + i] + "' of method '" + mname + "'")
+            return HC_TY_ERR
+        }
+        ri.push(hc_ty_force_resolve(c, r))
+        i += 1
+    }
+    var rm: Array<Int> = []
+    i = 0
+    while i < margs.len() {
+        let r = hc_ty_force_resolve(c, margs[i])
+        if hc_ty_has_unresolved(c, r) {
+            let mp = (*c).mtmpl_m_pstart[mi]
+            hc_fail_node(c, node, "cannot infer type parameter '" + (*c).mtmpl_m_params[mp + i] + "' of method '" + mname + "'")
+            return HC_TY_ERR
+        }
+        rm.push(hc_ty_force_resolve(c, r))
+        i += 1
+    }
+    let fidx = hc_instantiate_gmethod(c, mi, ri, rm, self_ty, line, col)
+    if (*c).failed || fidx < 0 {
+        return HC_TY_ERR
+    }
+    hc_emit_call_slots(c, fidx, base, total)
+    return hc_ty_force_resolve(c, (*c).fn_ret[fidx])
+}
+
+unsafe fn hc_emit_generic_static_method(c: *mut Compiler, node: Int, mi: Int, head: String, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let mname = (*c).mtmpl_names[mi]
+    let ic = (*c).mtmpl_impl_pcount[mi]
+    let mc = (*c).mtmpl_m_pcount[mi]
+    var iargs: Array<Int> = []
+    var i = 0
+    while i < ic {
+        iargs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    var margs: Array<Int> = []
+    i = 0
+    while i < mc {
+        margs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    let shape = hc_mt_shape(c, mi, iargs, margs, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if expected_ty != HC_TY_ERR {
+        if !hc_ty_unify(c, expected_ty, shape.ret) {
+            // surrounding sink reports concrete mismatch
+        }
+    }
+    let args = ast_get(arena, node, EX_ARGS)
+    let argc = ast_list_len(arena, args)
+    if argc != shape.ptypes.len() {
+        hc_fail_node(c, node, "static method '" + head + "::" + mname + "' expects " + str(shape.ptypes.len()) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let base = (*c).nslots
+    (*c).nslots = base + argc
+    var cur = args
+    var k = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = hc_ty_force_resolve(c, shape.ptypes[k])
+        let aty = hc_emit_expr_expected(c, anode, pty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let pty2 = hc_ty_force_resolve(c, shape.ptypes[k])
+        if !hc_ty_can_assign(c, aty, pty2) && aty != HC_TY_NEVER {
+            let pty3 = hc_ty_force_resolve(c, pty2)
+            hc_fail_node(c, anode, "argument " + str(k + 1) + " of static method '" + head + "::" + mname + "': expected " + hc_ty_name(c, pty3) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, base + k, 0)
+        k += 1
+    }
+    var ri: Array<Int> = []
+    i = 0
+    while i < iargs.len() {
+        let r = hc_ty_force_resolve(c, iargs[i])
+        if hc_ty_has_unresolved(c, r) {
+            hc_fail_node(c, node, "cannot infer type parameters of static method '" + head + "::" + mname + "'")
+            return HC_TY_ERR
+        }
+        ri.push(hc_ty_force_resolve(c, r))
+        i += 1
+    }
+    var rm: Array<Int> = []
+    i = 0
+    while i < margs.len() {
+        let r = hc_ty_force_resolve(c, margs[i])
+        if hc_ty_has_unresolved(c, r) {
+            hc_fail_node(c, node, "cannot infer type parameters of static method '" + head + "::" + mname + "'")
+            return HC_TY_ERR
+        }
+        rm.push(hc_ty_force_resolve(c, r))
+        i += 1
+    }
+    let target_tid = hc_mt_resolve_target(c, mi, ri, line, col)
+    if (*c).failed || target_tid == HC_TY_ERR || hc_ty_has_unresolved(c, target_tid) {
+        if !(*c).failed {
+            hc_fail_node(c, node, "cannot resolve target type of static method '" + head + "::" + mname + "'")
+        }
+        return HC_TY_ERR
+    }
+    let fidx = hc_instantiate_gmethod(c, mi, ri, rm, target_tid, line, col)
+    if (*c).failed || fidx < 0 {
+        return HC_TY_ERR
+    }
+    hc_emit_call_slots(c, fidx, base, argc)
+    return hc_ty_force_resolve(c, (*c).fn_ret[fidx])
+}
+
+unsafe fn hc_peek_generic_instance_method_type(c: *mut Compiler, node: Int, rtid: Int, mi: Int) -> Int {
+    let arena = (*c).arena
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let bind = hc_mt_bind_receiver(c, mi, rtid, line, col)
+    if (*c).failed || !bind.ok {
+        return HC_TY_ERR
+    }
+    let mc = (*c).mtmpl_m_pcount[mi]
+    var margs: Array<Int> = []
+    var i = 0
+    while i < mc {
+        margs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    let shape = hc_mt_shape(c, mi, bind.impl_args, margs, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let args = ast_get(arena, node, EX_ARGS)
+    if ast_list_len(arena, args) != shape.ptypes.len() {
+        return HC_TY_ERR
+    }
+    var cur = args
+    var k = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = hc_ty_force_resolve(c, shape.ptypes[k])
+        var aty = HC_TY_ERR
+        let ak = ast_get(arena, anode, EX_KIND)
+        if ak == EK_LAMBDA && hc_ty_is_function(c, pty) {
+            var eps: Array<Int> = []
+            var pi = 0
+            while pi < hc_ty_fn_arity(c, pty) {
+                eps.push(hc_ty_fn_param(c, pty, pi))
+                pi += 1
+            }
+            aty = hc_peek_callback_type(c, anode, eps, HC_TY_ERR)
+        } else if ak == EK_IDENT {
+            let nm = (*c).strings[ast_get(arena, anode, EX_STR_VALUE)]
+            let gfi = hc_find_gfn(c, nm)
+            if gfi >= 0 {
+                aty = hc_peek_generic_fn_value_type(c, gfi, pty)
+            } else {
+                aty = hc_peek_expr_type(c, anode)
+            }
+        } else {
+            aty = hc_peek_expr_type(c, anode)
+        }
+        if aty != HC_TY_ERR {
+            if !hc_ty_unify(c, aty, pty) {
+                return HC_TY_ERR
+            }
+        }
+        k += 1
+    }
+    i = 0
+    while i < bind.impl_args.len() {
+        if hc_ty_has_unresolved(c, hc_ty_force_resolve(c, bind.impl_args[i])) {
+            return HC_TY_ERR
+        }
+        i += 1
+    }
+    i = 0
+    while i < margs.len() {
+        if hc_ty_has_unresolved(c, hc_ty_force_resolve(c, margs[i])) {
+            return HC_TY_ERR
+        }
+        i += 1
+    }
+    let ret = hc_ty_force_resolve(c, shape.ret)
+    if hc_ty_has_unresolved(c, ret) {
+        return HC_TY_ERR
+    }
+    return ret
+}
+
+unsafe fn hc_peek_generic_static_method_type(c: *mut Compiler, node: Int, mi: Int) -> Int {
+    let arena = (*c).arena
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let ic = (*c).mtmpl_impl_pcount[mi]
+    let mc = (*c).mtmpl_m_pcount[mi]
+    var iargs: Array<Int> = []
+    var i = 0
+    while i < ic {
+        iargs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    var margs: Array<Int> = []
+    i = 0
+    while i < mc {
+        margs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    let shape = hc_mt_shape(c, mi, iargs, margs, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let args = ast_get(arena, node, EX_ARGS)
+    if ast_list_len(arena, args) != shape.ptypes.len() {
+        return HC_TY_ERR
+    }
+    var cur = args
+    var k = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = hc_ty_force_resolve(c, shape.ptypes[k])
+        var aty = HC_TY_ERR
+        let ak = ast_get(arena, anode, EX_KIND)
+        if ak == EK_LAMBDA && hc_ty_is_function(c, pty) {
+            var eps: Array<Int> = []
+            var pi = 0
+            while pi < hc_ty_fn_arity(c, pty) {
+                eps.push(hc_ty_fn_param(c, pty, pi))
+                pi += 1
+            }
+            aty = hc_peek_callback_type(c, anode, eps, HC_TY_ERR)
+        } else if ak == EK_IDENT {
+            let nm = (*c).strings[ast_get(arena, anode, EX_STR_VALUE)]
+            let gfi = hc_find_gfn(c, nm)
+            if gfi >= 0 {
+                aty = hc_peek_generic_fn_value_type(c, gfi, pty)
+            } else {
+                aty = hc_peek_expr_type(c, anode)
+            }
+        } else {
+            aty = hc_peek_expr_type(c, anode)
+        }
+        if aty != HC_TY_ERR {
+            if !hc_ty_unify(c, aty, pty) {
+                return HC_TY_ERR
+            }
+        }
+        k += 1
+    }
+    i = 0
+    while i < iargs.len() {
+        if hc_ty_has_unresolved(c, hc_ty_force_resolve(c, iargs[i])) {
+            return HC_TY_ERR
+        }
+        i += 1
+    }
+    i = 0
+    while i < margs.len() {
+        if hc_ty_has_unresolved(c, hc_ty_force_resolve(c, margs[i])) {
+            return HC_TY_ERR
+        }
+        i += 1
+    }
+    let ret = hc_ty_force_resolve(c, shape.ret)
+    if hc_ty_has_unresolved(c, ret) {
+        return HC_TY_ERR
+    }
+    return ret
+}
+
+unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
     let recv = ast_get(arena, node, EX_A)
@@ -12140,6 +15678,18 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
                     return HC_TY_ERR
                 }
                 return hc_emit_user_method_call(c, node, fidx, recv)
+            }
+            let gmi = hc_find_method_template(c, peek_ty, mname)
+            if gmi >= 0 {
+                if !(*c).mtmpl_has_self[gmi] {
+                    hc_fail_node(c, node, "method '" + mname + "' is static; call it as " + hc_ty_name(c, peek_ty) + "::" + mname + "(...)")
+                    return HC_TY_ERR
+                }
+                if ast_get(arena, (*c).mtmpl_nodes[gmi], FN_IS_UNSAFE) != 0 && (*c).unsafe_depth <= 0 {
+                    hc_fail_node(c, node, "calling unsafe method '" + mname + "' is unsafe and requires an unsafe block or unsafe fn")
+                    return HC_TY_ERR
+                }
+                return hc_emit_generic_instance_method(c, node, recv, gmi, peek_ty, mname, expected_ty)
             }
             if hc_ty_is_struct(c, peek_ty) {
                 let fi = hc_type_field_index(c, peek_ty, mname)
@@ -12992,6 +16542,11 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
         hc_fail_node(c, node, "no method '" + mname + "' on type '" + hc_ty_name(c, brty) + "'")
         return HC_TY_ERR
     }
+    let tail_ty = hc_peek_expr_type(c, recv)
+    if hc_ty_is_struct(c, tail_ty) || hc_ty_is_enum(c, tail_ty) {
+        hc_fail_node(c, node, "no method '" + mname + "' on type '" + hc_ty_name(c, tail_ty) + "'")
+        return HC_TY_ERR
+    }
     hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (supported: len(), push/pop/slice/contains/join on arrays, String methods, Option/Result methods, raw-pointer is_null/add/sub/offset/byte_add/byte_sub/read/write, and Int/Float/Bool conversions/math)")
     return HC_TY_ERR
 }
@@ -13565,7 +17120,7 @@ unsafe fn hc_reset_fn_state(c: *mut Compiler) {
     }
 }
 
-unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
+unsafe fn hc_compile_fn_inner(c: *mut Compiler, fidx: Int) {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
     let fnode = (*c).fn_nodes[fidx]
@@ -13649,7 +17204,7 @@ unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
         return
     }
     let ret = (*c).cur_ret
-    let fname = (*c).fn_names[fidx]
+    let fname = (*c).fn_display[fidx]
     if !hc_ty_can_assign(c, bt, ret) && bt != HC_TY_NEVER {
         if ret == HC_TY_UNIT {
             hc_fail_node(c, body, "function '" + fname + "' returns Unit, but its body has type " + hc_ty_name(c, bt))
@@ -13678,6 +17233,23 @@ unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
         return
     }
     a64_write_word(a, movz_pos, 0xD2800000 | ( (frame & 0xFFFF) << 5) | 16)
+}
+
+// Push the concrete function's saved type-parameter environment, compile its
+// body, then restore the enclosing environment (nested instantiation during
+// body compilation must not leak template parameters).
+unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
+    let oldn = (*c).ty_param_names.len()
+    let st = (*c).fn_env_start[fidx]
+    let cnt = (*c).fn_env_count[fidx]
+    var i = 0
+    while i < cnt {
+        (*c).ty_param_names.push( (*c).fn_env_names[st + i])
+        (*c).ty_param_types.push( (*c).fn_env_types[st + i])
+        i += 1
+    }
+    hc_compile_fn_inner(c, fidx)
+    hc_pop_type_env(c, oldn)
 }
 
 // ---------------------------------------------------------------------------
@@ -13710,6 +17282,9 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         return false
     }
     if !hc_register_consts(c) {
+        return false
+    }
+    if !hc_validate_generic_bodies(c) {
         return false
     }
     let mi = hc_find_func(c, "main")
@@ -14381,6 +17956,66 @@ fn main() -> Int {
         alias_decls: [],
         alias_targets: [],
         alias_states: [],
+        ty_param_names: [],
+        ty_param_types: [],
+        opaque_names: [],
+        opaque_polyrec: [],
+        box_depth: 0,
+        ty_infer_count: 0,
+        gstruct_names: [],
+        gstruct_decls: [],
+        gstruct_pstart: [],
+        gstruct_pcount: [],
+        gstruct_params: [],
+        genum_names: [],
+        genum_decls: [],
+        genum_pstart: [],
+        genum_pcount: [],
+        genum_params: [],
+        struct_displays: [],
+        enum_displays: [],
+        struct_gbase: [],
+        struct_garg_start: [],
+        struct_garg_count: [],
+        struct_gargs: [],
+        enum_gbase: [],
+        enum_garg_start: [],
+        enum_garg_count: [],
+        enum_gargs: [],
+        gstruct_active: [],
+        genum_active: [],
+        gfn_names: [],
+        gfn_decls: [],
+        gfn_pstart: [],
+        gfn_pcount: [],
+        gfn_params: [],
+        fn_env_start: [],
+        fn_env_count: [],
+        fn_env_names: [],
+        fn_env_types: [],
+        fn_display: [],
+        gfn_inst_tmpl: [],
+        gfn_inst_start: [],
+        gfn_inst_count: [],
+        gfn_inst_args: [],
+        gfn_inst_fidx: [],
+        mtmpl_names: [],
+        mtmpl_nodes: [],
+        mtmpl_has_self: [],
+        mtmpl_owner_kind: [],
+        mtmpl_owner: [],
+        mtmpl_target_node: [],
+        mtmpl_impl_pstart: [],
+        mtmpl_impl_pcount: [],
+        mtmpl_impl_params: [],
+        mtmpl_m_pstart: [],
+        mtmpl_m_pcount: [],
+        mtmpl_m_params: [],
+        mtmpl_inst_tmpl: [],
+        mtmpl_inst_start: [],
+        mtmpl_inst_count: [],
+        mtmpl_inst_args: [],
+        mtmpl_inst_fidx: [],
         fty_pstart: [],
         fty_pcount: [],
         fty_ret: [],

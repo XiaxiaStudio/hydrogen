@@ -1,0 +1,3 @@
+struct W<T> { v: T }
+impl W<Int> { fn only_int(self) -> Int { self.v } }
+fn main() { let w: W<String> = W { v: "x" }; println("{}", w.only_int()) }

@@ -2,6 +2,18 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.8 M2 语言扩展：泛型函数/结构体/枚举/impl 单态化（2026-12-27）
+
+### Added / Changed
+
+- **泛型函数**：`fn id<T>(x: T) -> T`、多类型参数、递归/互递归、泛型调用泛型、Array/Option/Result/Box/指针/函数类型实参、闭包与高阶回调、期望函数类型上下文中的泛型函数值、单态化缓存；声明期用不透明类型参数检查签名与函数体（未实例化也报错）；嵌套/多态递归上限 32 并给参考风格诊断。显式自由调用 `f::<T>(...)` 为 hc 扩展（参考拒绝所有用户显式类型实参）；方法 turbofish 同参考 parser 拒绝。
+- **泛型 struct/enum**：多类型参数、字段/期望/参数/嵌套构造器推导、嵌套泛型、别名到实例化、模式匹配、格式化（基名）/相等/克隆/描述符/GC、经 Box 的同参递归；直接/增长值递归拒绝；Box 打破的增长多态递归按参考产生 ensureStrHelper/ensureCloneHelper 嵌套诊断。类型参数可遮蔽用户/内建类型（保留名除外）；未绑定/非法参数诊断。
+- **泛型固有 impl/方法**：`impl <T> W<T>`、特化 `impl W<Int>`、部分 `impl <T> W<Option<T>>`、泛型方法、静态/关联函数、泛型方法用于普通类型、别名、跨泛型/特化 impl 重复方法检查、接收者/目标匹配与适用性、未绑定方法/静态函数诊断、多态递归限制；impl 目标/模板字段/变体声明期校验。
+- **测试**：4 正夹具（generics_functions、generics_structs_enums、generics_impl_methods、generics_gc_values）+ 24 负夹具（保留/重复类型参数、未绑定 fn/struct/enum/method/static、函数值无上下文/arity、类型实参个数、递归值/增长递归、未知字段/签名/目标、重复方法、特化错误接收者、未知 trait bound、where/const/generic alias parser 错误、未调用非法泛型体；4 个 parser/corpus 边界为 `.hydro.txt`）；`run_hc_checks.py` **822/822**（754+4×5+24×2）；fmt 全仓 1085 文件（selfhost/src + tests/selfhost/hc 231）；M1 全语料 **1081/1081**（lexer 21/21、parser 4/4、AST 4/4、check 330+1081）；`run_tests.py` 618/618。
+- **前端/自编译**：`check_dump` 不变 **1,968,723 B、sha256 `6a8862b8…`**；stage0/stage1 产物逐字节一致；官方 330/330 + 全语料 1081/1081 差分通过。自编译 fixpoint 由 1.4.7 fixpoint `/tmp/hc_b2`（`a84e3878…`）直接引导：**g1==g2==g3 2,184,985 B、sha256 `4395f3419704f8271bea6f0054300fc44c94bde9debdade05b6de16dd44a4bce`**（53.63/53.62/53.60s；g3 编译 hello 正常）；本机 8GB 标准参考 stage0 自编译仍 OOM，CI runner 验证（1.4.7 run 52040579807 通过）。
+- **限制**：traits/trait impl/trait bounds 未实现（trait 声明直接拒绝；未知 trait 报 unknown trait）；dyn Trait、关联类型/projection、where 子句、const 泛型、泛型类型别名声明、方法 turbofish 仍不支持/parser 拒绝；M1 H 前端对特化 impl 错误接收者的诊断与参考不同（H0900 vs 参考 no method；该负夹具保留为 `.hydro.txt` 待前端 follow-up）；既有保守 GC 256MiB/单线程/raw_alloc/指针布局/预编译二进制为 C++ 参考等限制不变。
+- 发布：待 `v1.4.8` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.7 M2 运行时与标准库扩展：Box<T>、聚合格式化、format/assert/read_line 与常用方法（2026-12-27）
 
 ### Added / Changed

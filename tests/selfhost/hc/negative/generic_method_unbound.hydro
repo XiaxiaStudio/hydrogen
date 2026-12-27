@@ -1,0 +1,6 @@
+struct W<T> { v: T }
+impl <T> W<T> { fn none<U>(self) -> Option<U> { Option::None } }
+fn main() {
+    let w: W<Int> = W { v: 1 }
+    let o = w.none()
+}

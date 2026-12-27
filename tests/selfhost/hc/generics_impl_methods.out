@@ -1,0 +1,10 @@
+W { v: 3 } W { v: 4 } 4
+W { v: 4 } 4 4 W { v: 5 }
+W { v: Some(6) } opt opt
+Pair { a: 1, b: x } Pair { a: x, b: 1 } x true
+7 [z, z] 2 1
+true Some(8) false None
+Box { value: 10 } Box { value: 20 } 20
+s t
+None None
+3!

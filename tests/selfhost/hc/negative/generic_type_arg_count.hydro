@@ -1,0 +1,2 @@
+struct W<T> { v: T }
+fn main() { let w: W<Int, String> = W { v: 1 } }

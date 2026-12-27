@@ -1,0 +1,2 @@
+struct Node<T> { v: T, next: Node<T> }
+fn main() {}

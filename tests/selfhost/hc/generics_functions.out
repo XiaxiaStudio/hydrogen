@@ -1,0 +1,15 @@
+1 hi
+[x, x, x]
+4 2
+10 d
+Some(7) None
+Ok(5) Err(bad)
+Some(9) None None
+7 5
+42
+[5]5 [s]s
+[2, 4, 6] [a!, b!]
+6
+Pair { a: 1, b: a } Pair { a: a, b: 1 } a
+L:5 R:5
+3 4 8

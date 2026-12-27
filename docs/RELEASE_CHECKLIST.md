@@ -3,6 +3,14 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.8 M2：泛型单态化（2026-12-27）
+
+- [x] 版本号同步 `1.4.7` → `1.4.8`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：泛型函数/struct/enum/固有 impl/泛型方法、特化/部分 impl、显式自由 `f::<T>`（hc 扩展）、递归经 Box、描述符/格式化/GC/闭包集成；4 正 +24 负夹具；`hc.hydro` 18135 行。
+- [x] 验证：`run_hc_checks.py` **822/822**；fmt 全仓 1085 文件；M1 全语料 **1081/1081**；`run_tests.py` 618/618；check_dump 同 sha `6a8862b8…`（1,968,723 B，stage0/stage1 一致，330/330+1081/1081）；fixpoint g1==g2==g3（2,184,985 B sha `4395f341…`，53.6s/阶段；本机 8GB stage0 自编译 OOM，CI 标准链验证）。
+- [ ] 发布：`v1.4.8` tag 触发 npm 1.4.8 provenance + GitHub Release（待验证）。
+- [ ] registry 安装验证：待 `v1.4.8` 发布后执行。
+
 ## 1.4.7 M2：Box/聚合格式化/format/assert/read_line/常用方法（2026-12-27）
 
 - [x] 版本号同步 `1.4.6` → `1.4.7`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

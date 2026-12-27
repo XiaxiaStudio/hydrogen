@@ -1,0 +1,3 @@
+struct P<T> {}
+impl <T> P<T> { fn make() -> P<T> { P {} } }
+fn main() { let p = P::make() }

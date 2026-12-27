@@ -1,0 +1,2 @@
+enum M<T> { N }
+fn main() { let m = M::N }

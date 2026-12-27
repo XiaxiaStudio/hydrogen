@@ -1,0 +1,90 @@
+// Generic inherent impls and methods: inference, specialized and partial
+// impls, static methods, aliases, generic methods on plain types, and a user
+// generic Box<T> shadowing the built-in Box.
+struct W<T> { v: T }
+struct Pair<A, B> { a: A, b: B }
+struct Plain { v: Int }
+struct Box<T> { value: T }
+enum E<T> { A(T), B }
+
+type WI = W<Int>
+
+    impl <T> W<T> {
+    fn get(self) -> T { self.v }
+    fn map<U>(self, f: fn (T) -> U) -> W<U> { W { v: f(self.v) } }
+    fn apply<U>(self, f: fn (T) -> U) -> U { f(self.v) }
+    fn none<U>(self) -> Option<U> { Option::None }
+    fn make(x: T) -> W<T> { W { v: x } }
+}
+
+impl W<Int> {
+    fn only_int(self) -> Int { self.v }
+    fn make_special(x: Int) -> W<Int> { W { v: x } }
+}
+
+impl <T> W<Option<T>> {
+    fn opt_tag(self) -> String { "opt" }
+}
+
+impl <A, B> Pair<A, B> {
+    fn swap(self) -> Pair<B, A> { Pair { a: self.b, b: self.a } }
+    fn first(self) -> A { self.a }
+    fn make(a: A, b: B) -> Pair<A, B> { Pair { a: a, b: b } }
+}
+
+impl Plain {
+    fn tag(self) -> Int { self.v }
+    fn wrap<T>(self, x: T) -> Array<T> { [x, x] }
+    fn make<T>(x: T) -> Plain { Plain { v: 1 } }
+}
+
+impl <T> E<T> {
+    fn is_a(self) -> Bool {
+        match self {
+            E::A(_) => true,
+            E::B => false,
+        }
+    }
+    fn get(self) -> Option<T> {
+        match self {
+            E::A(x) => Option::Some(x),
+            E::B => Option::None,
+        }
+    }
+    fn make_a(x: T) -> E<T> { E::A(x) }
+}
+
+impl <T> Box<T> {
+    fn new(v: T) -> Box<T> { Box { value: v } }
+    fn get(self) -> T { self.value }
+    fn set(self, v: T) -> Box<T> { Box { value: v } }
+}
+
+fn main() {
+    let w = W { v: 3 }
+    let w2 = w.map(|x| x + 1)
+    println("{} {} {}", w, w2, w2.get())
+    let wi: WI = WI::make(4)
+    println("{} {} {} {}", wi, wi.get(), wi.only_int(), W::make_special(5))
+    let wo: W<Option<Int>> = W { v: Option::Some(6) }
+    let won: W<Option<String>> = W { v: Option::None }
+    println("{} {} {}", wo, wo.opt_tag(), won.opt_tag())
+    let p = Pair::make(1, "x")
+    let q = p.swap()
+    println("{} {} {} {}", p, q, q.first(), q.a == p.b)
+    let pl = Plain { v: 7 }
+    let arr = pl.wrap("z")
+    println("{} {} {} {}", pl.tag(), arr, arr.len(), Plain::make(9).tag())
+    let e = E::make_a(8)
+    let en: E<String> = E::B
+    println("{} {} {} {}", e.is_a(), e.get(), en.is_a(), en.get())
+    let b = Box::new(10)
+    let b2 = b.set(20)
+    println("{} {} {}", b, b2, b2.get())
+    let bn: Box<String> = Box::new("s")
+    println("{} {}", bn.get(), bn.set("t").get())
+    let x: Option<String> = w.none()
+    let oi: Option<Int> = w.none()
+    println("{} {}", x, oi)
+    println("{}", w.apply(|v| str(v) + "!"))
+}

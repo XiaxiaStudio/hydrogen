@@ -26,7 +26,12 @@ check-corpus inputs:
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
     adjacent `.needle` file (used for self/immutability, alias,
-    closure/function-type, Box, formatting and assert diagnostics).
+    closure/function-type, Box, formatting, assert and generic diagnostics).
+    `negative/*.hydro.txt` sources (parser-level rejections such as where/const
+    generics and generic type aliases, plus diagnostics that the M1 H frontend
+    corpus driver does not model identically) are copied to a `.hydro` path in
+    the work directory for compilation so they never enter repo-wide formatter
+    or `.hydro` corpus scans.
 
 This slice of hc targets aarch64-linux only. On other hosts the script prints
 SKIP and exits 0.
@@ -281,23 +286,36 @@ def main() -> int:
         # .needle file exists, its first line must appear in each diagnostic.
         neg_dir = FIXTURE_DIR / "negative"
         if neg_dir.is_dir():
-            for nsrc in sorted(neg_dir.glob("*.hydro")):
-                if args.filter and args.filter not in nsrc.stem:
+            # `.hydro` covers semantic failures; `.hydro.txt` sources hold
+            # parser-level rejections that must not enter the formatter/corpus
+            # `.hydro` scans. Both are presented to the compilers as a `.hydro`
+            # path inside the temporary work directory.
+            neg_sources = sorted(list(neg_dir.glob("*.hydro")) + list(neg_dir.glob("*.hydro.txt")))
+            for nsrc in neg_sources:
+                if nsrc.name.endswith(".hydro.txt"):
+                    nname = nsrc.name[:-len(".hydro.txt")]
+                else:
+                    nname = nsrc.stem
+                if args.filter and args.filter not in nname:
                     continue
-                nname = nsrc.stem
                 nlabel = f"negative {nname}"
-                needle_path = nsrc.with_suffix(".needle")
+                needle_path = neg_dir / f"{nname}.needle"
                 needle = (needle_path.read_text(encoding="utf-8").strip()
                           if needle_path.is_file() else "")
                 suffix = " with expected diagnostic" if needle else ""
+                src_for_compile = work / f"{nname}.neg.hydro"
+                if nsrc.name.endswith(".hydro.txt"):
+                    src_for_compile.write_text(nsrc.read_text(encoding="utf-8"), encoding="utf-8")
+                else:
+                    src_for_compile = nsrc
                 ref_bin_neg = work / f"{nname}.negref"
-                r_ref = run([str(compiler), "build", str(nsrc), "-o", str(ref_bin_neg)], timeout=60.0)
+                r_ref = run([str(compiler), "build", str(src_for_compile), "-o", str(ref_bin_neg)], timeout=60.0)
                 ref_msg = (r_ref.stdout + r_ref.stderr).decode("utf-8", "replace")
                 ok_ref = r_ref.returncode != 0 and (not needle or needle in ref_msg)
                 check(f"reference rejects {nlabel}{suffix}", ok_ref,
                       f"exit={r_ref.returncode} diagnostic={ref_msg[:1000]}")
                 hc_bin_neg = work / f"{nname}.neghc"
-                r_hc = run([str(hc_h), str(nsrc), "-o", str(hc_bin_neg)], timeout=60.0)
+                r_hc = run([str(hc_h), str(src_for_compile), "-o", str(hc_bin_neg)], timeout=60.0)
                 hc_msg = (r_hc.stdout + r_hc.stderr).decode("utf-8", "replace")
                 ok_hc = (r_hc.returncode != 0 and not hc_bin_neg.exists()
                          and (not needle or needle in hc_msg))

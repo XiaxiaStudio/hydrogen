@@ -1,0 +1,2 @@
+struct Bad<T> { v: T, next: Bad<Array<T>> }
+fn main() {}

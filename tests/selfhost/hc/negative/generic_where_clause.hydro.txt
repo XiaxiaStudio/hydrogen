@@ -1,0 +1,2 @@
+fn f<T>(x: T) -> T where T: Int { x }
+fn main() {}

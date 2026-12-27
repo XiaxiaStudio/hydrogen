@@ -1,0 +1,2 @@
+struct W<const N> { v: Int }
+fn main() {}

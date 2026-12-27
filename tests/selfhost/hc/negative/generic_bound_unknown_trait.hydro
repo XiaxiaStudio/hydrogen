@@ -1,0 +1,2 @@
+fn show<T: Show>(x: T) -> String { "x" }
+fn main() {}

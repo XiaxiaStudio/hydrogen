@@ -1,0 +1,8 @@
+5
+15
+3
+Node { v: a, next: Some(Box(Node { v: b, next: Some(Box(Node { v: c, next: None })) })) }
+Node { v: 1, next: Some(Box(Node { v: 2, next: None })) } Node { v: 1, next: Some(Box(Node { v: 2, next: None })) }
+true
+300 44850 W { v: 7 }
+true

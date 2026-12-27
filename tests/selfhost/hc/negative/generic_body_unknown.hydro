@@ -1,0 +1,2 @@
+fn bad<T>(x: T) -> T { nope }
+fn main() {}

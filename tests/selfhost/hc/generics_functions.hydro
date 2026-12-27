@@ -1,0 +1,100 @@
+// Generic function monomorphization: inference, explicit expected types,
+// recursion, higher-order callbacks, closures and generic function values.
+struct Pair<A, B> { a: A, b: B }
+enum Either<A, B> { Left(A), Right(B) }
+
+fn id<T>(x: T) -> T { x }
+
+fn repeat<T>(x: T, n: Int) -> Array<T> {
+    if n <= 0 { [] } else {
+        var a = repeat(x, n - 1)
+        a.push(x)
+        a
+    }
+}
+
+fn count<T>(xs: Array<T>) -> Int {
+    if xs.len() == 0 { 0 } else { 1 + count(xs.slice(1, xs.len())) }
+}
+
+fn first_or<T>(xs: Array<T>, d: T) -> T {
+    match xs.first() {
+        Option::Some(v) => v,
+        Option::None => d,
+    }
+}
+
+fn inc_first<T>(xs: Array<T>) -> Option<T> {
+    let x = xs.first()?
+    Option::Some(x)
+}
+
+fn ok_or<T>(xs: Array<T>, msg: String) -> Result<T, String> {
+    match xs.first() {
+        Option::Some(v) => Result::Ok(v),
+        Option::None => Result::Err(msg),
+    }
+}
+
+fn make_some<T>(x: T) -> Option<T> { Option::Some(x) }
+fn make_none<T>() -> Option<T> { Option::None }
+
+fn apply_twice<T>(x: T, f: fn (T) -> T) -> T { f(f(x)) }
+
+fn make_keeper<T>(x: T) -> fn () -> T {|| x }
+
+fn with_local<T>(x: T) -> String {
+    let show = |y: T| "[" + str(y) + "]"
+    show(x) + str(x)
+}
+
+fn map_all<T>(xs: Array<T>, f: fn (T) -> T) -> Array<T> { xs.map(f) }
+
+fn fold<T, U>(xs: Array<T>, init: U, f: fn (U, T) -> U) -> U { xs.reduce(init, f) }
+
+fn pair_up<A, B>(a: A, b: B) -> Pair<A, B> { Pair { a: a, b: b } }
+
+fn flip<A, B>(p: Pair<A, B>) -> Pair<B, A> { Pair { a: p.b, b: p.a } }
+
+fn show_either<A, B>(e: Either<A, B>) -> String {
+    match e {
+        Either::Left(a) => "L:" + str(a),
+        Either::Right(b) => "R:" + str(b),
+    }
+}
+
+fn swap_either<A, B>(e: Either<A, B>) -> Either<B, A> {
+    match e {
+        Either::Left(a) => Either::Right(a),
+        Either::Right(b) => Either::Left(b),
+    }
+}
+
+fn main() {
+    println("{} {}", id(1), id("hi"))
+    println("{}", repeat("x", 3))
+    println("{} {}", count( [1, 2, 3, 4]), count( ["a", "b"]))
+    println("{} {}", first_or( [10, 20], 0), first_or( [], "d"))
+    let empty_inc: Option<Int> = inc_first( [])
+    println("{} {}", inc_first( [7, 8]), empty_inc)
+    let empty_ok: Result<Int, String> = ok_or( [], "bad")
+    println("{} {}", ok_or( [5], "bad"), empty_ok)
+    let none_s: Option<String> = make_none()
+    let none_i: Option<Int> = make_none()
+    println("{} {} {}", make_some(9), none_s, none_i)
+    println("{} {}", apply_twice(5, |x| x + 1), apply_twice(5, id))
+    let keeper = make_keeper(42)
+    println("{}", keeper())
+    println("{} {}", with_local(5), with_local("s"))
+    println("{} {}", map_all( [1, 2, 3], |x| x * 2), map_all( ["a", "b"], |s| s + "!"))
+    println("{}", fold( [1, 2, 3], 0, |acc, x| acc + x))
+    let p = pair_up(1, "a")
+    let q = flip(p)
+    println("{} {} {}", p, q, q.a)
+    let e: Either<Int, String> = Either::Left(5)
+    let s = swap_either(e)
+    println("{} {}", show_either(e), show_either(s))
+    let f: fn (Int) -> Int = id
+    let fns: Array<fn (Int) -> Int> = [id, |x| x * 2]
+    println("{} {} {}", f(3), fns[0](4), fns[1](4))
+}

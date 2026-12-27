@@ -1,0 +1,66 @@
+// Generic values under GC: recursive Node<T> through Box<T>, generic function
+// recursion on boxed nodes, arrays of generic structs, formatting/equality.
+struct W<T> { v: T }
+struct Node<T> { v: T, next: Option<Box<Node<T>>> }
+
+fn list_len<T>(head: Option<Box<Node<T>>>) -> Int {
+    match head {
+        Option::Some(b) => 1 + list_len(b.get().next),
+        Option::None => 0,
+    }
+}
+
+fn build<T>(xs: Array<T>) -> Option<Box<Node<T>>> {
+    var acc: Option<Box<Node<T>>> = Option::None
+    var i = xs.len()
+    while i > 0 {
+        i -= 1
+        let v = xs[i]
+        acc = Option::Some(Box::new(Node { v: v, next: acc }))
+    }
+    acc
+}
+
+fn sum_node(n: Node<Int>) -> Int {
+    match n.next {
+        Option::Some(b) => n.v + sum_node(b.get()),
+        Option::None => n.v,
+    }
+}
+
+fn main() {
+    let ints = [1, 2, 3, 4, 5]
+    let head = build(ints)
+    println("{}", list_len(head))
+    match head {
+        Option::Some(b) => { println("{}", sum_node(b.get())) }
+        Option::None => { println("none") }
+    }
+    let strs = ["a", "b", "c"]
+    let shead = build(strs)
+    println("{}", list_len(shead))
+    match shead {
+        Option::Some(b) => { println("{}", b.get()) }
+        Option::None => { println("none") }
+    }
+    let node: Node<Int> = Node { v: 1, next: Option::Some(Box::new(Node { v: 2, next: Option::None })) }
+    let copy = node
+    println("{} {}", node, copy)
+    println("{}", node == node)
+    var arr: Array<W<Int>> = []
+    var i = 0
+    while i < 300 {
+        arr.push(W { v: i })
+        i += 1
+    }
+    var sum = 0
+    i = 0
+    while i < arr.len() {
+        sum += arr[i].v
+        i += 1
+    }
+    println("{} {} {}", arr.len(), sum, arr[7])
+    let a = W { v: 1 }
+    let b = W { v: 1 }
+    println("{}", a == b)
+}

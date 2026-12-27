@@ -1,0 +1,4 @@
+struct W<T> { v: T }
+impl <T> W<T> { fn tag(self) -> Int { 1 } }
+impl W<Int> { fn tag(self) -> Int { 2 } }
+fn main() {}
