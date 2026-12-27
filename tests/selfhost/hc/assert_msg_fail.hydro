@@ -1,0 +1,8 @@
+// A failing assert(cond, msg) evaluates and prints the custom message.
+fn main() {
+    println("checking")
+    let msg = "custom failed"
+    var side = 0
+    assert(false, { side += 1; msg })
+    println("unreachable {}", side)
+}

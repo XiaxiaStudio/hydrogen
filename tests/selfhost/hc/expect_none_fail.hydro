@@ -1,0 +1,6 @@
+// Option.expect panics with its custom message and exit 101 on None.
+fn main() {
+    println("before")
+    let x: Option<Int> = Option::None
+    println("{}", x.expect("boom"))
+}

@@ -1,0 +1,80 @@
+// Reference-supported common methods: Array is_empty/first/last/reverse/
+// clear/insert/remove, String is_empty/trim/to_upper/chars and Option/Result
+// expect (including custom panic message evaluation on success).
+struct P { x: Int, y: Int }
+struct BoxA { a: Array<Int> }
+
+fn array_ops() {
+    let a = [1, 2, 3]
+    let e: Array<Int> = []
+    println("empty={} {} {}", a.is_empty(), e.is_empty(), a.first().unwrap_or(-1))
+    println("first={} last={}", a.first(), a.last())
+    println("efirst={} elast={}", e.first(), e.last())
+    let ps = [P { x: 1, y: 2 }, P { x: 3, y: 4 }]
+    var fp = ps.first().unwrap()
+    fp.x = 99
+    println("pfirst={} orig={}", ps.first().unwrap(), ps[0])
+    let pt = ps.last().unwrap()
+    println("plast={}", pt)
+    var r = a
+    r.reverse()
+    println("rev={}", r)
+    var re: Array<Int> = []
+    re.reverse()
+    println("revempty={}", re)
+    var c = a
+    c.clear()
+    println("clear={} empty={}", c, c.is_empty())
+    var ins = [1, 4]
+    ins.insert(0, 0)
+    ins.insert(2, 2)
+    ins.insert(4, 5)
+    println("insert={}", ins)
+    var grow = [1, 2]
+    var i = 0
+    while i < 6 {
+        grow.insert(grow.len(), i * 10)
+        i += 1
+    }
+    println("grow={}", grow)
+    var rem = [10, 20, 30]
+    let r0 = rem.remove(0)
+    let r2 = rem.remove(1)
+    println("remove={} {} {}", rem, r0, r2)
+    var obs = [P { x: 1, y: 2 }, P { x: 3, y: 4 }]
+    let p0 = obs.remove(0)
+    println("prem={} {}", obs, p0)
+    var b = BoxA { a: [1, 2, 3] }
+    b.a.insert(1, 9)
+    b.a.remove(2)
+    b.a.reverse()
+    println("field={}", b)
+}
+
+fn string_ops() {
+    var s = "  Hello\tWorld \n "
+    println("trim=[{}] upper=[{}] empty={} chars={}", s.trim(), "aBc".to_upper(), "".is_empty(), "abc".chars())
+    let chars = "abc".chars()
+    println("charslen={} c0={} c2={}", chars.len(), chars[0], chars[2])
+    println("trimempty=[{}] trimall=[{}]", "   ".trim(), " \t\r\n\x0b\x0c x \t".trim())
+    println("issome={} {}", "x".is_empty(), " ".is_empty())
+}
+
+fn expect_ops() {
+    println("expect={}", Option::Some(7).expect("no"))
+    let rr: Result<Int, String> = Result::Ok(8)
+    println("rexpect={}", rr.expect("no"))
+    let o: Option<P> = Option::Some(P { x: 5, y: 6 })
+    var got = o.expect("no")
+    got.x = 99
+    println("expect_clone={}", o.expect("no"))
+    var side = 0
+    let v = o.expect({ side += 1; "unused" })
+    println("lazy={} v={}", side, v.x)
+}
+
+fn main() {
+    array_ops()
+    string_ops()
+    expect_ops()
+}

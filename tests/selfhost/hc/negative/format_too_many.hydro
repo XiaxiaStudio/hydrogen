@@ -1,0 +1,1 @@
+fn main() { println(format("x {}", 1, 2)) }

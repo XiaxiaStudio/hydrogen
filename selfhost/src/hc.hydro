@@ -1,3 +1,4 @@
+//@hc-bootstrap-runtime-base-only-9f3c1a7e
 // Hydrogen 2.0 native compiler (hc): H frontend AST -> AArch64 ELF64.
 //
 // hc loads an H source file plus its transitive imports, flattens them into one
@@ -15,8 +16,10 @@
 // pattern matching, Option/Result, user struct/enum, const/import, raw
 // pointers/unsafe, Float, inherent impl methods/associated functions,
 // non-generic type aliases, closures/function values/higher-order calls,
-// Option/Result/Array combinators, builtin Array/String/numeric method
-// extensions, process/file/environment I/O and filled_array):
+// Option/Result/Array combinators, built-in Box<T>, aggregate str/{}
+// formatting, variadic format(), assert(), read_line(), common collection
+// methods, builtin Array/String/numeric method extensions,
+// process/file/environment I/O and filled_array):
 //   * top-level `fn` declarations with Int/Float/Bool/String/Unit/Array<T>/
 //     Option<T>/Result<T, E>/declared struct/declared enum/raw pointer/
 //     function (`fn(...) -> T` or bare `(...) -> T`) parameters and return
@@ -133,9 +136,10 @@
 //     a fresh concatenated String
 //   * heap-backed generic `Array<T>` values for every supported value type T:
 //     Int, Float, Bool, String, declared structs/enums, Option<T>, Result<T,E>,
-//     raw pointers and arbitrarily nested arrays (`Array<Array<Int>>`, `Array<Array<Option<P>>>`,
-//     ...); recursive value types through arrays are rejected like the
-//     reference. Literals `[a, b, ...]` infer their element type from the first
+//     raw pointers, Box<T>, function values and arbitrarily nested arrays
+//     (`Array<Array<Int>>`, `Array<Array<Option<P>>>`, ...); recursive value
+//     types through arrays are rejected like the reference unless the cycle
+//     closes through Box<T>. Literals `[a, b, ...]` infer their element type from the first
 //     element unless an expected Array<T> is available (annotation, assignment
 //     target, function argument/return type, struct field/enum payload,
 //     push/contains argument, array-literal element, match/if/block tails);
@@ -168,18 +172,23 @@
 //     bytes preserved). `a.sort()` requires a mutable array receiver and sorts
 //     an `Array<Int>`, `Array<Float>` or `Array<String>` in place in ascending
 //     order (Unit result; Float/String use the reference heapsort comparator,
-//     Int uses signed order). Array equality/ordering with `==`/`<`, array
-//     patterns, printing whole arrays, and other Array methods (is_empty,
-//     insert, remove, clear, reverse, first, last, for_each, fold, iter/next)
-//     are not supported in this slice; map/filter/reduce/any/all/find are
-//     supported via the combinator methods above. Mutating a `let` binding, a
-//     parameter, a temporary expression, or the root of an active for-in loop
-//     is rejected at compile time.
+//     Int uses signed order). `a.is_empty()`, `a.first() -> Option<T>`,
+//     `a.last() -> Option<T>` (composite elements are cloned into Some),
+//     `a.reverse()`, `a.clear()`, `a.insert(idx, value)` (mutable receiver;
+//     panics "insert index out of bounds") and `a.remove(idx) -> T` (mutable
+//     receiver; shifts left; panics "remove index out of bounds") follow the
+//     reference. Array equality/ordering with `==`/`<`, array patterns and
+//     reference-unsupported methods (for_each/fold/iter/next) are not
+//     supported; map/filter/reduce/any/all/find are supported via the
+//     combinator methods above. Mutating a `let` binding, a parameter, a
+//     temporary expression, or the root of an active for-in loop is rejected
+//     at compile time.
 //   * user-defined `struct Name { field: Type, ... }` declarations (fields:
 //     any supported value type — Int, Float, Bool, String, Array<T>,
-//     Option/Result, raw pointers, declared structs/enums; forward references
-//     between declarations work,
-//     recursive value types are rejected). Struct literals `Name { field: expr, ... }`
+//     Option/Result, Box<T>, function values, raw pointers, declared
+//     structs/enums; forward references between declarations work; recursive
+//     value types are rejected unless the cycle closes through Box<T>).
+//     Struct literals `Name { field: expr, ... }`
 //     accept fields in any order and require every field once; unknown,
 //     duplicate and missing fields are compile errors. Field reads `v.field`
 //     work on any struct expression (including chains `a.b.c`), field writes
@@ -203,7 +212,8 @@
 //     order; 0-field variants store no payload (word 0), 1-field variants store
 //     the value directly, multi-field variants store a pointer to an 8-byte-
 //     per-field payload block. Enum construction, copies, bindings and `?`
-//     payloads clone aggregate fields; recursive value types are rejected.
+//     payloads clone aggregate fields; recursive value types are rejected
+//     unless the cycle closes through Box<T>.
 //   * built-in `Option<T>` (`Option::Some(x)` / `Option::None`) and
 //     `Result<T, E>` (`Result::Ok(x)` / `Result::Err(e)`) for any supported
 //     value payload type: Int, Float, Bool, String, Array<T>, raw pointers,
@@ -222,10 +232,78 @@
 //     arm/if branch, or function-body tail); `Option::Some(x)` can also infer
 //     its payload type from x. Methods: `is_some`/`is_none`, `is_ok`/`is_err`,
 //     `unwrap`, `unwrap_err` (Result only), `unwrap_or(default)` (default
-//     evaluated eagerly like the reference), plus the map/and_then/map_err
-//     combinators above; failed unwraps panic with the reference messages
-//     "unwrap() called on None", "unwrap() called on Err" and "unwrap_err()
-//     called on Ok" (exit 101).
+//     evaluated eagerly like the reference), `expect(message)` (message
+//     evaluated before the tag check; failure panics with the message text
+//     and exit 101), plus the map/and_then/map_err combinators above; failed
+//     unwraps panic with the reference messages "unwrap() called on None",
+//     "unwrap() called on Err" and "unwrap_err() called on Ok" (exit 101).
+//   * built-in `Box<T>`: `Box::new(v)` allocates an 8-byte GC cell holding
+//     an owned payload (aggregate payloads deep-cloned; scalar/String/
+//     pointer/function payloads copied; `Box<Unit>` stores 0). `Box<T>` is
+//     accepted anywhere supported value types are (aliases, locals, params,
+//     returns, arrays, structs/enums, Option/Result, function types, raw
+//     pointers) and breaks recursive value-type cycles such as
+//     `struct Node { value: Int, next: Option<Box<Node>> }` or recursive
+//     enums; value-type cycles not broken by Box remain rejected with the
+//     reference diagnostic. Box values are counted in deep copies/equality:
+//     let/var copies, assignment, parameter passing, return, field/element/
+//     Option/Result/enum propagation, closure capture and `?` clone the cell
+//     and its payload; `b.get()` returns a cloned payload; `b.set(v)` requires
+//     a mutable place receiver and stores an owned clone (returning Unit);
+//     structural `==`/`!=` compares payloads recursively (function payloads
+//     are not equality-comparable). `Box::new` infers its payload type from
+//     the argument or an expected `Box<T>` context (including `Option::None`
+//     and lambda payloads); wrong arity/type, `Box` without a type argument,
+//     `Box::new` used as a value, unknown static/method names and unsafe
+//     function payload formatting errors use reference-style diagnostics. A
+//     user struct/enum/alias named `Box` shadows the builtin for the program.
+//     Box payloads/values format as `Box(<payload>)`; `Box<T>` is formattable
+//     exactly when T is formattable at a top-level display position. Box
+//     constants (`const B: Box<Int> = Box::new(...)`) remain unsupported
+//     because hc constants are limited to Int/Bool/String scalars.
+//   * aggregate formatting with `str(x)` and `{}` placeholders: exact
+//     reference forms are `[a, b]` for Arrays (empty `[]`), `Name { f: v, ... }`
+//     for non-empty structs and `Name {}` for empty structs, `Variant` /
+//     `Variant(a, b)` for enums, `Some(v)`/`None` for Option, `Ok(v)`/`Err(e)`
+//     for Result, `()` for Unit, `Box(v)` for Box, raw unquoted String values
+//     nested inside aggregates, and the reference Float/Int/Bool formatters.
+//     Nested aggregates recurse; function values nested in aggregates render
+//     as `<unprintable>` (like the reference) while top-level function values,
+//     `Box<fn(...)>` and pointers are rejected with "cannot be formatted";
+//     raw pointers nested in aggregate fields are also rejected. `str` works
+//     for all scalar/composite formattable types; `println`/`print`/`eprintln`/
+//     `eprint` print whole aggregates directly or through `{}` placeholders,
+//     including in String concatenation; `format("{}", ...)` accepts the same
+//     types. Value semantics/equality are unchanged by formatting.
+//   * variadic `format(fmt, args...) -> String`: requires at least one argument
+//     and a String format (literal or expression); supports `{}` placeholders
+//     and `{{`/`}}` escapes. A literal format string is validated at compile
+//     time with the reference sema messages ("invalid format string: unmatched
+//     '{'/'}'" and "format string expects N argument(s), got M"); dynamic
+//     format strings are parsed at run time and panic with the reference
+//     runtime messages ("not enough arguments for format string", "too many
+//     arguments for format string", unmatched brace messages). `format(s)`
+//     with a single dynamic String returns it unchanged; a literal single
+//     argument still validates/unescapes. Arguments are evaluated left to
+//     right and converted with the aggregate formatter above; the result is a
+//     fresh String.
+//   * `assert(cond)` / `assert(cond, msg) -> Unit`: 1 or 2 arguments; cond must
+//     be Bool and msg (if present) String; the message expression is evaluated
+//     only when cond is false; failure panics with `msg` (or "assertion failed"
+//     when omitted) and exit 101. `read_line() -> Option<String>` reads stdin
+//     one byte at a time: a trailing newline is stripped, carriage returns are
+//     kept, empty lines yield `Some("")`, an unterminated final line yields
+//     `Some(line)` at EOF, immediate/subsequent EOF yields `None`, lines of any
+//     length grow the buffer, and EINTR retries; repeated calls consume
+//     successive lines.
+//   * additional reference-supported common methods: Array `is_empty`, `first`,
+//     `last`, `reverse`, `clear`, `insert`, `remove`; String `is_empty`, `trim`
+//     (ASCII space/tab/newline/carriage-return/vertical-tab/form-feed),
+//     `to_upper` (ASCII A-Z only), `chars` (Array<String> of 1-byte Strings),
+//     plus existing `to_lower`; Option and Result `expect(msg)`. Mutating
+//     Array methods require a mutable place receiver and preserve value
+//     semantics/clone composite elements; insert/remove bound failures use the
+//     reference panic messages and exit 101.
 //   * `filled_array(value, count) -> Array<T>`: evaluates `value` once and
 //     `count` once (value first), infers T from an expected `Array<T>` (e.g.
 //     an annotation) or from the value expression, panics with "filled_array
@@ -314,7 +392,9 @@
 //     `break`, `continue`, `return`; `for c in string` is not supported here
 //   * direct calls to named functions, including recursion and mutual
 //     recursion; `exit(n)` and `main() -> Int` / `main()` exit codes
-//   * builtins `str(Int|Float|Bool|String|Unit)`, `len(String|Array<T>)`,
+//   * builtins `str(x)` (all formattable scalar/composite/Box values),
+//     `len(String|Array<T>)`, `format(fmt, args...)`, `assert(cond[, msg])`,
+//     `read_line() -> Option<String>`,
 //     `int(Int|Float|Bool|String)`, `float(Int|Float|String)`,
 //     `abs(Int|Float)`, `min(Int|Float, same)`, `max(Int|Float, same)`,
 //     `sqrt(Float)`, `floor(Float)`, `ceil(Float)`, `round(Float)`,
@@ -326,14 +406,19 @@
 //     the methods
 //     `s.len()` / `a.len()`, `a.push(v)` / `a.pop()`,
 //     `a.slice(start, end)`, `a.contains(v)`, `a.join(sep)` (Array<String>),
+//     `a.is_empty()`, `a.first()`, `a.last()`, `a.reverse()`, `a.clear()`,
+//     `a.insert(idx, v)`, `a.remove(idx)`,
 //     String `slice(start, end)`, `contains(sub)`, `starts_with(prefix)`,
 //     `ends_with(suffix)`, `split(sep)`, `replace(old, new)`, `repeat(n)`,
-//     `to_lower()`, `parse_int() -> Option<Int>`, `parse_float() ->
+//     `to_lower()`, `to_upper()`, `trim()`, `is_empty()`, `chars()`,
+//     `parse_int() -> Option<Int>`, `parse_float() ->
 //     Option<Float>`, byte indexing `s[i]` (1-byte String), Int `abs()`,
 //     `to_float()`, `to_string()`, Float `abs()`, `sqrt()`, `floor()`,
 //     `ceil()`, `round()`, `pow(Float)`, `to_int()`, `to_string()`, Bool
-//     `to_int()`, `to_string()`, and the Option/Result/Array combinator methods
-//     listed above.
+//     `to_int()`, `to_string()`, `is_empty()`, `trim()`, `to_upper()`,
+//     `chars()`, `expect(msg)`, Box `get()`/`set(v)`, the Array/String methods
+//     listed above, and the Option/Result/Array combinator methods listed
+//     above.
 //     `int(Float)`/`Float.to_int()` truncate toward zero (reference panic
 //     messages for NaN/inf and out-of-range values: "cannot convert non-finite
 //     Float to Int", "Float value is out of Int range"); `int(String)`/
@@ -351,10 +436,15 @@
 //     / printf `%.15g` algorithm: 15 significant digits, round-half-to-even,
 //     fixed vs scientific at decimal exponent -4/15, trailing zeros stripped,
 //     exponent sign with at least two digits, special values `inf`, `-inf`,
-//     `nan`, `-nan`, `0`, `-0`. The embedded runtime source (HC_RUNTIME_SRC,
-//     appended to every compiled program) supplies exact formatting, exact
-//     decimal parse_float, parse_int and dynamic panic messages as ordinary H
-//     functions; internal compiler builtins `__hc_f64_bits`/
+//     `nan`, `-nan`, `0`, `-0`. The embedded runtime sources appended to
+//     compiled programs (base HC_RUNTIME_SRC plus optional HC_RUNTIME_EXT_SRC;
+//     the compiler bootstrap source, whose first line is the internal magic
+//     comment `//@hc-bootstrap-runtime-base-only-9f3c1a7e`, receives the
+//     minimal HC_RUNTIME_BOOT_SRC subset it executes) supply exact formatting,
+//     exact
+//     decimal parse_float, parse_int, dynamic panic messages, descriptor clone/
+//     equality/aggregate formatting, read_line and common-method helpers as
+//     ordinary H functions; internal compiler builtins `__hc_f64_bits`/
 //     `__hc_f64_from_bits` bridge Float bits for the parser helper. String methods treat Strings as
 //     UTF-8 byte sequences: NUL and non-ASCII bytes are ordinary bytes, split
 //     with an empty separator yields per-byte Strings, replace with an empty
@@ -416,24 +506,22 @@
 //   generics/functions, generic structs/enums, generic closures, maps/sets,
 //   non-pointer/Int casts (e.g. Bool/String<->Int or Float<->Int casts; use
 //   int()/to_int()/to_float()), non-range/array `for` loops (e.g.
-//   `for c in "abc"` over String), `assert`/`format`/`read_line` and other
-//   builtins beyond the list above, Unit outside Option/Result payloads (and
+//   `for c in "abc"` over String), builtins beyond the list above, Unit
+//   outside Option/Result payloads (and
 //   the shared parser does not parse a `()` Unit literal expression), enum
 //   struct variant syntax `Rec { f: T }` (the shared parser and reference
-//   reject it), array patterns, printing whole
-//   arrays/aggregates, ordering (`<` etc.) on arrays/structs/enums/Option/
-//   Result (structural `==`/`!=` is supported), recursive value types,
-//   `expect`/`unwrap_or_else`/Option.filter/or/ok/err and other Option/Result
-//   methods beyond those listed above, Result.and_then, Array methods other
-//   than len/push/pop/slice/contains/join/sort/map/filter/reduce/any/all/find
-//   (e.g. is_empty/insert/remove/clear/reverse/first/last/for_each/fold/iter/
-//   next), explicit `Array<Unit>` annotations, printing/formatting function
-//   values or comparing them with `==`/`!=` (reference rejects both), use of a
-//   static associated function/unsafe function/builtin function as a value,
-//   closure recursion (a closure cannot name itself; reference rejects it),
-//   using method names as standalone values, String methods other than
+//   reject it), array patterns, ordering (`<` etc.) on arrays/structs/enums/
+//   Option/Result (structural `==`/`!=` is supported), recursive value types
+//   not broken by Box<T>, Option.unwrap_or_else/filter/or/ok/err and
+//   Result.and_then/ok/err, Array.for_each/fold/iter/next, explicit
+//   `Array<Unit>` annotations, top-level formatting/printing of function
+//   values or pointers, comparing function values with `==`/`!=` (reference
+//   rejects all of these), Box constants, use of a static associated function/
+//   unsafe function/builtin function as a value, closure recursion (a closure
+//   cannot name itself; reference rejects it), using method names as
+//   standalone values, String methods other than the implemented
 //   len/slice/contains/starts_with/ends_with/split/replace/repeat/to_lower/
-//   parse_int/parse_float (`is_empty`, `trim`, `to_upper`, `chars`),
+//   to_upper/trim/is_empty/chars/parse_int/parse_float,
 //   compile-time exhaustiveness/unreachability diagnostics, and code that the
 //   simple type checker here rejects.
 //   For Float: top-level `const` declarations still only support Int/Bool/
@@ -441,7 +529,7 @@
 //   exponents beyond the integer/0.5 algorithm are unsupported (current
 //   reference h_rt_pow supports general exponents), `sin`/`cos`/`tan`/`log`/
 //   `exp` builtins and Float methods are unsupported (reference has native math
-//   helpers), `format()`/`assert()` builtins are unsupported, Float literal
+//   helpers), Float literal
 //   match patterns are rejected by the shared parser (bindings/wildcards/guards
 //   work), and hex parse_float truncates beyond 13 significant hex digits.
 //   For raw pointers: pointer
@@ -479,7 +567,9 @@
 //
 // Memory model: runtime strings, arrays (including generic/nested arrays and
 // slices), Option/Result boxes, struct blocks, enum boxes/payload blocks,
-// closure/function-value blocks [code address, captured values...] and
+// Box<T> cells, closure/function-value blocks [code address, captured values...]
+// and read-only runtime type descriptors (allocated in the static data pool
+// for Box deep clone/equality and aggregate formatting; no GC roots) plus
 // String helper results created at run time (`+`, `str(...)`, array literals,
 // `push` growth buffers, `pop`/slice/split/replace allocations, String helper
 // results, array/box/struct/enum clones for value copies, constructor boxes,
@@ -602,6 +692,19 @@ const HC_TY_STRUCT = 10
 const HC_TY_ENUM = 11
 const HC_TY_POINTER = 12
 const HC_TY_FUNCTION = 13
+const HC_TY_BOX = 14
+// Runtime type-descriptor kinds (must match hc_runtime_src.hydro).
+const HC_DESC_INT = 1
+const HC_DESC_BOOL = 2
+const HC_DESC_STRING = 3
+const HC_DESC_FLOAT = 4
+const HC_DESC_UNIT = 5
+const HC_DESC_POINTER = 6
+const HC_DESC_FUNCTION = 7
+const HC_DESC_ARRAY = 8
+const HC_DESC_STRUCT = 9
+const HC_DESC_ENUM = 10
+const HC_DESC_BOX = 11
 
 // The value heap/GC constants (HC_GC_HEAP_SIZE = 256 MiB, metadata, mark stack,
 // bitmap offsets and size classes) live in hc_rt.hydro and are imported here.
@@ -763,6 +866,21 @@ struct Compiler {
     // Scratch identifier-use set for closure capture analysis (cleared per
     // lambda scan; stores referenced names, not scopes).
     capture_scan: Array<String>,
+    // Runtime type-descriptor registry for Box deep clone/equality and
+    // aggregate formatting. Slots are interned by type ID; child descriptors
+    // are registered eagerly. References from code are patched after all
+    // functions (and therefore all descriptor uses) have been emitted.
+    desc_types: Array<Int>,
+    desc_doff: Array<Int>,
+    desc_sizes: Array<Int>,
+    desc_ref_pos: Array<Int>,
+    desc_ref_slot: Array<Int>,
+    desc_blob: String,
+    desc_names: String,
+    // Active type IDs during recursive equality-comparability checks.
+    eq_active: Array<Int>,
+    // Active type IDs during formattability pointer scans.
+    fmt_ptr_active: Array<Int>,
     rt_alloc: Int,
     rt_raw_alloc: Int,
     rt_raw_free: Int,
@@ -880,6 +998,9 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
     if k == HC_TY_NEVER {
         return "Never"
     }
+    if k == HC_TY_BOX {
+        return "Box<" + hc_ty_name(c, (*c).ty_a[t]) + ">"
+    }
     if k == HC_TY_FUNCTION {
         let sig = (*c).ty_a[t]
         var out = "fn("
@@ -930,6 +1051,10 @@ unsafe fn hc_ty_is_float(c: *mut Compiler, t: Int) -> Bool {
 
 unsafe fn hc_ty_is_function(c: *mut Compiler, t: Int) -> Bool {
     return hc_ty_kind(c, t) == HC_TY_FUNCTION
+}
+
+unsafe fn hc_ty_is_box(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_BOX
 }
 
 // Function signature accessors (valid only when hc_ty_is_function is true).
@@ -1040,7 +1165,7 @@ unsafe fn hc_ty_ptr_is_mut(c: *mut Compiler, t: Int) -> Bool {
 }
 
 unsafe fn hc_ty_is_composite(c: *mut Compiler, t: Int) -> Bool {
-    return hc_ty_is_array(c, t) || hc_ty_is_option(c, t) || hc_ty_is_result(c, t) || hc_ty_is_struct(c, t) || hc_ty_is_enum(c, t)
+    return hc_ty_is_array(c, t) || hc_ty_is_option(c, t) || hc_ty_is_result(c, t) || hc_ty_is_struct(c, t) || hc_ty_is_enum(c, t) || hc_ty_is_box(c, t)
 }
 
 unsafe fn hc_ty_struct_index(c: *mut Compiler, t: Int) -> Int {
@@ -1322,6 +1447,19 @@ unsafe fn hc_peek_type_node(c: *mut Compiler, node: Int) -> Int {
             return HC_TY_ERR
         }
         return hc_ty_result(c, ok, err)
+    }
+    if name == "Box" && hc_builtin_box_available(c) {
+        if targs == 0 || ast_list_len(arena, targs) != 1 {
+            return HC_TY_ERR
+        }
+        let payload = hc_peek_type_node(c, ast_get(arena, targs, L_VALUE))
+        if payload == HC_TY_ERR {
+            return HC_TY_ERR
+        }
+        if payload != HC_TY_UNIT && !hc_ty_supported_payload(c, payload) {
+            return HC_TY_ERR
+        }
+        return hc_ty_box(c, payload)
     }
     if targs != 0 {
         return HC_TY_ERR
@@ -1891,8 +2029,27 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         if name == "len" || name == "int" {
             return HC_TY_INT
         }
-        if name == "str" {
+        if name == "str" || name == "format" {
             return HC_TY_STRING
+        }
+        if name == "assert" {
+            return HC_TY_UNIT
+        }
+        if name == "read_line" {
+            return hc_ty_option(c, HC_TY_STRING)
+        }
+        if name == "panic" {
+            return HC_TY_NEVER
+        }
+        if name == "Box::new" && hc_builtin_box_available(c) {
+            let barg = ast_get(arena, node, EX_ARGS)
+            if ast_list_len(arena, barg) == 1 {
+                let bt = hc_peek_expr_type(c, ast_get(arena, barg, L_VALUE))
+                if bt != HC_TY_ERR && bt != HC_TY_NEVER && (bt == HC_TY_UNIT || hc_ty_supported_payload(c, bt)) {
+                    return hc_ty_box(c, bt)
+                }
+            }
+            return HC_TY_ERR
         }
         return HC_TY_ERR
     }
@@ -1906,6 +2063,15 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             let fidx = hc_find_method(c, rty, mname)
             if fidx >= 0 && (*c).fn_method_has_self[fidx] {
                 return (*c).fn_ret[fidx]
+            }
+            return HC_TY_ERR
+        }
+        if hc_ty_is_box(c, rty) {
+            if mname == "get" {
+                return hc_ty_box_payload(c, rty)
+            }
+            if mname == "set" {
+                return HC_TY_UNIT
             }
             return HC_TY_ERR
         }
@@ -1931,10 +2097,13 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             if mname == "str" {
                 return HC_TY_STRING
             }
-            if mname == "slice" || mname == "replace" || mname == "to_lower" || mname == "repeat" || mname == "to_string" {
+            if mname == "slice" || mname == "replace" || mname == "to_lower" || mname == "to_upper" || mname == "trim" || mname == "repeat" || mname == "to_string" {
                 return HC_TY_STRING
             }
-            if mname == "split" {
+            if mname == "is_empty" {
+                return HC_TY_BOOL
+            }
+            if mname == "chars" || mname == "split" {
                 return hc_ty_array(c, HC_TY_STRING)
             }
             if mname == "starts_with" || mname == "ends_with" || mname == "contains" {
@@ -1968,8 +2137,20 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             if mname == "pop" || mname == "find" {
                 return hc_ty_option(c, elemt)
             }
-            if mname == "sort" || mname == "push" {
+            if mname == "sort" || mname == "push" || mname == "reverse" || mname == "clear" || mname == "insert" {
                 return HC_TY_UNIT
+            }
+            if mname == "is_empty" {
+                return HC_TY_BOOL
+            }
+            if mname == "first" || mname == "last" {
+                return hc_ty_option(c, elemt)
+            }
+            if mname == "remove" {
+                return elemt
+            }
+            if mname == "expect" {
+                return elemt
             }
             if mname == "map" {
                 let args = ast_get(arena, node, EX_ARGS)
@@ -2006,6 +2187,9 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             if mname == "unwrap" || mname == "unwrap_or" {
                 return pl
             }
+            if mname == "expect" {
+                return pl
+            }
             if mname == "map" || mname == "and_then" {
                 let args = ast_get(arena, node, EX_ARGS)
                 if ast_list_len(arena, args) == 1 {
@@ -2040,6 +2224,9 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             }
             if mname == "unwrap_err" {
                 return er
+            }
+            if mname == "expect" {
+                return ok
             }
             if mname == "map" || mname == "map_err" {
                 let args = ast_get(arena, node, EX_ARGS)
@@ -2304,6 +2491,13 @@ unsafe fn hc_ty_option_payload(c: *mut Compiler, t: Int) -> Int {
     return HC_TY_ERR
 }
 
+unsafe fn hc_ty_box_payload(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_is_box(c, t) {
+        return (*c).ty_a[t]
+    }
+    return HC_TY_ERR
+}
+
 unsafe fn hc_ty_result_ok(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_result(c, t) {
         return (*c).ty_a[t]
@@ -2318,6 +2512,22 @@ unsafe fn hc_ty_result_err(c: *mut Compiler, t: Int) -> Int {
     return HC_TY_ERR
 }
 
+// Intern Box<payload>. Box is a heap indirection (one 8-byte GC cell holding
+// the payload word) and therefore breaks recursive value-type cycles.
+unsafe fn hc_ty_box(c: *mut Compiler, payload: Int) -> Int {
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_BOX && (*c).ty_a[i] == payload {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_BOX)
+    (*c).ty_a.push(payload)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
 // True for types that may be used as an array element, struct field, enum
 // payload, Option payload, Result Ok/Err payload or pointer pointee in this
 // slice: Int, Bool, String, Array<T> (recursively nested), Option, Result, user
@@ -2328,7 +2538,7 @@ unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT {
         return true
     }
-    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX {
         return true
     }
     return false
@@ -2585,8 +2795,29 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         }
         return hc_ty_result(c, ok, err)
     }
+    if name == "Box" && hc_builtin_box_available(c) {
+        if targs == 0 {
+            hc_fail(c, line, col, "type 'Box' expects 1 type argument, got 0")
+            return HC_TY_ERR
+        }
+        let nargs = ast_list_len( (*c).arena, targs)
+        if nargs != 1 {
+            hc_fail(c, line, col, "type 'Box' expects 1 type argument, got " + str(nargs))
+            return HC_TY_ERR
+        }
+        let payload_node = ast_get( (*c).arena, targs, L_VALUE)
+        let payload = hc_type_of(c, payload_node, line, col)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if payload != HC_TY_UNIT && !hc_ty_supported_payload(c, payload) {
+            hc_fail(c, line, col, "unsupported Box payload type " + hc_ty_name(c, payload) + ": Box payloads must be Int, Float, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs/enums, raw pointers, function values or Unit in this slice")
+            return HC_TY_ERR
+        }
+        return hc_ty_box(c, payload)
+    }
     if targs != 0 {
-        hc_fail(c, line, col, "unsupported type: generic type arguments are only supported for Array, Option and Result in this slice")
+        hc_fail(c, line, col, "unsupported type: generic type arguments are only supported for Array, Option, Result and Box in this slice")
         return HC_TY_ERR
     }
     if name == "Int" {
@@ -2678,6 +2909,21 @@ unsafe fn hc_has_fn_field_named(c: *mut Compiler, name: String) -> Bool {
 }
 
 // Alias table lookup and lazy resolution with cycle detection.
+// Built-in Box<T> is shadowed for the whole program by a user struct, enum or
+// alias named Box (matching the reference prelude/shadowing rule).
+unsafe fn hc_builtin_box_available(c: *mut Compiler) -> Bool {
+    if hc_find_struct(c, "Box") >= 0 {
+        return false
+    }
+    if hc_find_enum(c, "Box") >= 0 {
+        return false
+    }
+    if hc_find_alias(c, "Box") >= 0 {
+        return false
+    }
+    return true
+}
+
 unsafe fn hc_find_alias(c: *mut Compiler, name: String) -> Int {
     var i = 0
     while i < (*c).alias_names.len() {
@@ -2829,9 +3075,9 @@ fn hc_float_bits(f: Float) -> Int {
 // value types (the reference rejects cycles not broken by Box<T>).
 unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
     let k = hc_ty_kind(c, tid)
-    if k == HC_TY_POINTER {
-        // Raw pointers are 8-byte references and break value-type recursion
-        // (e.g. `struct Node { next: *const Node }` is allowed).
+    if k == HC_TY_POINTER || k == HC_TY_BOX {
+        // Raw pointers and Box<T> are 8-byte references and break value-type
+        // recursion (e.g. `struct Node { next: Option<Box<Node>> }` is allowed).
         return false
     }
     if k == HC_TY_ARRAY {
@@ -3090,7 +3336,7 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
     si = 0
     while si < (*c).struct_tids.len() {
         if hc_type_cycle_visit(c, (*c).struct_tids[si]) {
-            hc_fail_node(c, (*c).struct_decls[si], "recursive value types are not supported in this slice (break the cycle with a non-recursive representation)")
+            hc_fail_node(c, (*c).struct_decls[si], "recursive value type is not supported (break the cycle with Box<T>)")
             return false
         }
         si += 1
@@ -3098,7 +3344,7 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
     ei = 0
     while ei < (*c).enum_tids.len() {
         if hc_type_cycle_visit(c, (*c).enum_tids[ei]) {
-            hc_fail_node(c, (*c).enum_decls[ei], "recursive value types are not supported in this slice (break the cycle with a non-recursive representation)")
+            hc_fail_node(c, (*c).enum_decls[ei], "recursive value type is not supported (break the cycle with Box<T>)")
             return false
         }
         ei += 1
@@ -4513,6 +4759,139 @@ unsafe fn hc_emit_enum_ctor(c: *mut Compiler, gv: Int, args: Int, node: Int) -> 
     return tid
 }
 
+// Emit `Box::new(v)`. `expected_ty` (when Box<T>) propagates T into the
+// argument so payload inference works for typed bindings, returns, fields and
+// other sink positions (e.g. `let b: Box<Option<Int>> = Box::new(Option::None)`).
+// The payload is stored owned: aggregate payloads are deep-cloned, scalars are
+// copied, and Box<Unit> stores 0.
+unsafe fn hc_emit_box_value_new(c: *mut Compiler, node: Int, args: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    if argc != 1 {
+        hc_fail_node(c, node, "Box::new expects 1 argument, got " + str(argc))
+        return HC_TY_ERR
+    }
+    var want = HC_TY_ERR
+    if hc_ty_is_box(c, expected_ty) {
+        want = hc_ty_box_payload(c, expected_ty)
+    }
+    let anode = ast_get(arena, args, L_VALUE)
+    let aty = hc_emit_expr_expected(c, anode, want)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if aty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    var payload = aty
+    if want != HC_TY_ERR {
+        if !hc_ty_can_assign(c, aty, want) {
+            hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, want) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        payload = want
+    }
+    if payload != HC_TY_UNIT && !hc_ty_supported_payload(c, payload) {
+        hc_fail_node(c, anode, "unsupported Box payload type " + hc_ty_name(c, payload) + " in this slice")
+        return HC_TY_ERR
+    }
+    if hc_ty_is_composite(c, payload) {
+        hc_emit_clone_value(c, payload)
+    }
+    if payload == HC_TY_UNIT {
+        a64_mov_imm(a, 0, 0)
+    }
+    let ps = (*c).nslots
+    (*c).nslots = ps + 1
+    hc_store_slot(c, ps, 0)
+    a64_mov_imm(a, 0, 8)
+    a64_bl(a, (*c).rt_alloc)
+    let cs = (*c).nslots
+    (*c).nslots = cs + 1
+    hc_store_slot(c, cs, 0)
+    hc_load_slot(c, cs, 1)
+    hc_load_slot(c, ps, 0)
+    a64_str_off(a, 0, 1, 0)
+    hc_load_slot(c, cs, 0)
+    return hc_ty_box(c, payload)
+}
+
+// Box<T>.get()/set(v) method dispatch (evaluates the receiver once). `get`
+// returns a deep clone of the payload; `set` requires a mutable place receiver
+// and stores an owned clone. Kept separate from hc_emit_method_call to stay
+// within the reference compiler's native frame limit.
+unsafe fn hc_emit_box_method_call(c: *mut Compiler, node: Int, mname: String, margs: Int, argc: Int, recv: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    if mname == "get" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method 'get' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_box(c, rty) {
+            hc_fail_node(c, node, "no method 'get' on type '" + hc_ty_name(c, rty) + "'")
+            return HC_TY_ERR
+        }
+        let payload = hc_ty_box_payload(c, rty)
+        a64_ldr_off(a, 0, 0, 0)
+        if hc_ty_is_composite(c, payload) {
+            hc_emit_clone_value(c, payload)
+        }
+        return payload
+    }
+    if argc != 1 {
+        hc_fail_node(c, node, "method 'set' expects 1 argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let what = "receiver of mutating method 'set'"
+    if !hc_check_mutable_place(c, recv, node, what, "cannot mutate " + what + ": '", "' is immutable", "' is being iterated over by an active for loop") {
+        return HC_TY_ERR
+    }
+    let rty = hc_place_type(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !hc_ty_is_box(c, rty) {
+        hc_fail_node(c, node, "no method 'set' on type '" + hc_ty_name(c, rty) + "'")
+        return HC_TY_ERR
+    }
+    let payload = hc_ty_box_payload(c, rty)
+    let cell_slot = (*c).nslots
+    (*c).nslots = cell_slot + 1
+    hc_load_place_value(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    hc_store_slot(c, cell_slot, 0)
+    let anode = ast_get(arena, margs, L_VALUE)
+    let aty = hc_emit_expr_expected(c, anode, payload)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if aty == HC_TY_NEVER {
+        return HC_TY_UNIT
+    }
+    if !hc_ty_can_assign(c, aty, payload) {
+        hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, payload) + ", found " + hc_ty_name(c, aty))
+        return HC_TY_ERR
+    }
+    if hc_ty_is_composite(c, payload) {
+        hc_emit_clone_value(c, payload)
+    }
+    if payload == HC_TY_UNIT {
+        a64_mov_imm(a, 0, 0)
+    }
+    hc_load_slot(c, cell_slot, 1)
+    a64_str_off(a, 0, 1, 0)
+    a64_mov_imm(a, 0, 0)
+    return HC_TY_UNIT
+}
+
 // ---------------------------------------------------------------------------
 // Expressions
 // ---------------------------------------------------------------------------
@@ -5237,6 +5616,10 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
                 }
                 return hc_emit_enum_ctor(c, gv, 0, node)
             }
+            if name == "Box::new" && hc_builtin_box_available(c) {
+                hc_fail_node(c, node, "static method 'Box::new' must be called")
+                return HC_TY_ERR
+            }
             var qhead = ""
             var qtail = ""
             if hc_path_split(c, name, addr_of_mut(qhead), addr_of_mut(qtail)) {
@@ -5657,7 +6040,15 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
                 }
                 return HC_TY_BOOL
             }
-            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt)) {
+            if (hc_ty_is_box(c, lt) || hc_ty_is_box(c, rt)) && lt != rt {
+                hc_fail_node(c, node, "type mismatch: expected " + hc_ty_name(c, lt) + ", found " + hc_ty_name(c, rt))
+                return HC_TY_ERR
+            }
+            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt) || hc_ty_is_box(c, lt)) {
+                if !hc_ty_eq_ok(c, lt, 0) {
+                    hc_fail_node(c, node, "operator '" + op + "' is not defined for " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
+                    return HC_TY_ERR
+                }
                 let las = (*c).nslots
                 (*c).nslots = las + 1
                 let lbs = (*c).nslots
@@ -5729,6 +6120,9 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
                 let cnm = hc_canonical_builtin_path(c, nm)
                 if cnm == "Option::Some" || cnm == "Option::None" || cnm == "Result::Ok" || cnm == "Result::Err" {
                     return hc_emit_constructor(c, cnm, ast_get( (*c).arena, node, EX_ARGS), node, expected_ty)
+                }
+                if nm == "Box::new" && hc_builtin_box_available(c) {
+                    return hc_emit_box_value_new(c, node, ast_get( (*c).arena, node, EX_ARGS), expected_ty)
                 }
                 if nm == "filled_array" && hc_ty_is_array(c, expected_ty) {
                     return hc_emit_filled_array(c, node, expected_ty)
@@ -5879,6 +6273,9 @@ unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
             if cnm == "Option::Some" || cnm == "Option::None" || cnm == "Result::Ok" || cnm == "Result::Err" {
                 return true
             }
+            if nm == "Box::new" && hc_builtin_box_available(c) {
+                return true
+            }
             if nm.contains("::") {
                 if hc_find_enum_variant_gv(c, nm) >= 0 {
                     return true
@@ -5889,6 +6286,313 @@ unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
     return false
 }
 
+// ---------------------------------------------------------------------------
+// Runtime type descriptors (Box deep clone/equality and aggregate formatting)
+// ---------------------------------------------------------------------------
+unsafe fn hc_desc_kind_of_type(c: *mut Compiler, ty: Int) -> Int {
+    if ty == HC_TY_INT {
+        return HC_DESC_INT
+    }
+    if ty == HC_TY_BOOL {
+        return HC_DESC_BOOL
+    }
+    if ty == HC_TY_STRING {
+        return HC_DESC_STRING
+    }
+    if ty == HC_TY_FLOAT {
+        return HC_DESC_FLOAT
+    }
+    if ty == HC_TY_UNIT {
+        return HC_DESC_UNIT
+    }
+    if hc_ty_is_pointer(c, ty) {
+        return HC_DESC_POINTER
+    }
+    if hc_ty_is_function(c, ty) {
+        return HC_DESC_FUNCTION
+    }
+    if hc_ty_is_array(c, ty) {
+        return HC_DESC_ARRAY
+    }
+    if hc_ty_is_struct(c, ty) {
+        return HC_DESC_STRUCT
+    }
+    if hc_ty_is_enum(c, ty) || hc_ty_is_option(c, ty) || hc_ty_is_result(c, ty) {
+        return HC_DESC_ENUM
+    }
+    if hc_ty_is_box(c, ty) {
+        return HC_DESC_BOX
+    }
+    return HC_DESC_UNIT
+}
+
+// Intern a descriptor slot for `ty` and eagerly register every child type
+// reachable through composite fields (pushing the slot first breaks recursive
+// graphs that close through Box<T>).
+unsafe fn hc_desc_slot(c: *mut Compiler, ty: Int) -> Int {
+    var i = 0
+    while i < (*c).desc_types.len() {
+        if (*c).desc_types[i] == ty {
+            return i
+        }
+        i += 1
+    }
+    let slot = (*c).desc_types.len()
+    (*c).desc_types.push(ty)
+    if hc_ty_is_array(c, ty) {
+        let _s = hc_desc_slot(c, hc_ty_elem(c, ty))
+    } else if hc_ty_is_option(c, ty) {
+        let _s = hc_desc_slot(c, hc_ty_option_payload(c, ty))
+    } else if hc_ty_is_result(c, ty) {
+        let _s1 = hc_desc_slot(c, hc_ty_result_ok(c, ty))
+        let _s2 = hc_desc_slot(c, hc_ty_result_err(c, ty))
+    } else if hc_ty_is_box(c, ty) {
+        let _s = hc_desc_slot(c, hc_ty_box_payload(c, ty))
+    } else if hc_ty_is_struct(c, ty) {
+        let si = hc_ty_struct_index(c, ty)
+        let start = (*c).struct_fstart[si]
+        let count = (*c).struct_fcount[si]
+        var fi = 0
+        while fi < count {
+            let _s = hc_desc_slot(c, (*c).field_types[start + fi])
+            fi += 1
+        }
+    } else if hc_ty_is_enum(c, ty) {
+        let ei = hc_ty_enum_index(c, ty)
+        let vs = (*c).enum_vstart[ei]
+        let vc = (*c).enum_vcount[ei]
+        var vi = 0
+        while vi < vc {
+            let gv = vs + vi
+            let ps = (*c).variant_fstart[gv]
+            let pc = (*c).variant_fcount[gv]
+            var fj = 0
+            while fj < pc {
+                let _s = hc_desc_slot(c, (*c).variant_field_types[ps + fj])
+                fj += 1
+            }
+            vi += 1
+        }
+    }
+    return slot
+}
+
+// Materialize the absolute address of `ty`'s runtime descriptor in `reg`.
+// Emits a placeholder data reference that hc_finalize_descriptors patches.
+unsafe fn hc_emit_desc_addr(c: *mut Compiler, reg: Int, ty: Int) {
+    let slot = hc_desc_slot(c, ty)
+    let idx = a64_emit_addr_ph(addr_of_mut( (*c).asm), reg)
+    (*c).desc_ref_pos.push(idx)
+    (*c).desc_ref_slot.push(slot)
+}
+
+unsafe fn hc_desc_size_of_type(c: *mut Compiler, ty: Int) -> Int {
+    let kind = hc_desc_kind_of_type(c, ty)
+    if kind == HC_DESC_ARRAY || kind == HC_DESC_BOX {
+        return 40
+    }
+    if kind == HC_DESC_STRUCT {
+        let si = hc_ty_struct_index(c, ty)
+        return 32 + 24 * (*c).struct_fcount[si]
+    }
+    if kind == HC_DESC_ENUM {
+        if hc_ty_is_option(c, ty) {
+            return 88
+        }
+        if hc_ty_is_result(c, ty) {
+            return 96
+        }
+        let ei = hc_ty_enum_index(c, ty)
+        let vs = (*c).enum_vstart[ei]
+        let vc = (*c).enum_vcount[ei]
+        var total = 32
+        var vi = 0
+        while vi < vc {
+            total += 24 + 8 * (*c).variant_fcount[vs + vi]
+            vi += 1
+        }
+        return total
+    }
+    return 32
+}
+
+unsafe fn hc_desc_put64(c: *mut Compiler, v: Int) {
+    var i = 0
+    while i < 8 {
+        (*c).desc_blob += A64_BYTE_CHARS[ (v >>(i * 8)) & 255]
+        i += 1
+    }
+}
+
+unsafe fn hc_desc_append_name(c: *mut Compiler, slot: Int, name: String, names_start: Int) {
+    let rel = names_start + (*c).desc_names.len() - (*c).desc_doff[slot]
+    hc_desc_put64(c, rel)
+    hc_desc_put64(c, name.len())
+    (*c).desc_names += name
+}
+
+unsafe fn hc_desc_put_typerel(c: *mut Compiler, slot: Int, child_ty: Int) {
+    let cs = hc_desc_slot(c, child_ty)
+    if cs >= (*c).desc_doff.len() {
+        hc_fail(c, 1, 1, "internal error: descriptor child slot was not registered")
+        return
+    }
+    hc_desc_put64(c, (*c).desc_doff[cs] - (*c).desc_doff[slot])
+}
+
+unsafe fn hc_desc_put_header(c: *mut Compiler, slot: Int, kind: Int, count: Int, names_start: Int) {
+    let ty = (*c).desc_types[slot]
+    hc_desc_put64(c, kind)
+    if kind == HC_DESC_STRUCT {
+        let si = hc_ty_struct_index(c, ty)
+        hc_desc_append_name(c, slot, (*c).struct_names[si], names_start)
+    } else if kind == HC_DESC_ENUM {
+        var nm = ""
+        if hc_ty_is_option(c, ty) {
+            nm = "Option"
+        } else if hc_ty_is_result(c, ty) {
+            nm = "Result"
+        } else {
+            nm = (*c).enum_names[hc_ty_enum_index(c, ty)]
+        }
+        hc_desc_append_name(c, slot, nm, names_start)
+    } else {
+        hc_desc_put64(c, 0)
+        hc_desc_put64(c, 0)
+    }
+    hc_desc_put64(c, count)
+}
+
+unsafe fn hc_desc_ser_struct(c: *mut Compiler, slot: Int, names_start: Int) {
+    let ty = (*c).desc_types[slot]
+    let si = hc_ty_struct_index(c, ty)
+    let start = (*c).struct_fstart[si]
+    let count = (*c).struct_fcount[si]
+    hc_desc_put_header(c, slot, HC_DESC_STRUCT, count, names_start)
+    var i = 0
+    while i < count {
+        hc_desc_append_name(c, slot, (*c).field_names[start + i], names_start)
+        hc_desc_put_typerel(c, slot, (*c).field_types[start + i])
+        i += 1
+    }
+}
+
+unsafe fn hc_desc_ser_option(c: *mut Compiler, slot: Int, names_start: Int) {
+    let ty = (*c).desc_types[slot]
+    let payload = hc_ty_option_payload(c, ty)
+    hc_desc_put_header(c, slot, HC_DESC_ENUM, 2, names_start)
+    hc_desc_append_name(c, slot, "None", names_start)
+    hc_desc_put64(c, 0)
+    hc_desc_append_name(c, slot, "Some", names_start)
+    hc_desc_put64(c, 1)
+    hc_desc_put_typerel(c, slot, payload)
+}
+
+unsafe fn hc_desc_ser_result(c: *mut Compiler, slot: Int, names_start: Int) {
+    let ty = (*c).desc_types[slot]
+    let ok = hc_ty_result_ok(c, ty)
+    let err = hc_ty_result_err(c, ty)
+    hc_desc_put_header(c, slot, HC_DESC_ENUM, 2, names_start)
+    hc_desc_append_name(c, slot, "Ok", names_start)
+    hc_desc_put64(c, 1)
+    hc_desc_put_typerel(c, slot, ok)
+    hc_desc_append_name(c, slot, "Err", names_start)
+    hc_desc_put64(c, 1)
+    hc_desc_put_typerel(c, slot, err)
+}
+
+unsafe fn hc_desc_ser_enum_user(c: *mut Compiler, slot: Int, names_start: Int) {
+    let ty = (*c).desc_types[slot]
+    let ei = hc_ty_enum_index(c, ty)
+    let vs = (*c).enum_vstart[ei]
+    let vc = (*c).enum_vcount[ei]
+    hc_desc_put_header(c, slot, HC_DESC_ENUM, vc, names_start)
+    var vi = 0
+    while vi < vc {
+        let gv = vs + vi
+        let ps = (*c).variant_fstart[gv]
+        let pc = (*c).variant_fcount[gv]
+        hc_desc_append_name(c, slot, (*c).variant_names[gv], names_start)
+        hc_desc_put64(c, pc)
+        var fi = 0
+        while fi < pc {
+            hc_desc_put_typerel(c, slot, (*c).variant_field_types[ps + fi])
+            fi += 1
+        }
+        vi += 1
+    }
+}
+
+unsafe fn hc_desc_serialize_one(c: *mut Compiler, slot: Int, names_start: Int) {
+    let ty = (*c).desc_types[slot]
+    let kind = hc_desc_kind_of_type(c, ty)
+    if kind == HC_DESC_STRUCT {
+        hc_desc_ser_struct(c, slot, names_start)
+        return
+    }
+    if kind == HC_DESC_ENUM {
+        if hc_ty_is_option(c, ty) {
+            hc_desc_ser_option(c, slot, names_start)
+        } else if hc_ty_is_result(c, ty) {
+            hc_desc_ser_result(c, slot, names_start)
+        } else {
+            hc_desc_ser_enum_user(c, slot, names_start)
+        }
+        return
+    }
+    if kind == HC_DESC_ARRAY {
+        hc_desc_put_header(c, slot, HC_DESC_ARRAY, 0, names_start)
+        hc_desc_put_typerel(c, slot, hc_ty_elem(c, ty))
+        return
+    }
+    if kind == HC_DESC_BOX {
+        hc_desc_put_header(c, slot, HC_DESC_BOX, 0, names_start)
+        hc_desc_put_typerel(c, slot, hc_ty_box_payload(c, ty))
+        return
+    }
+    hc_desc_put_header(c, slot, kind, 0, names_start)
+}
+
+// Lay out and append all descriptors after all code has been emitted, then
+// patch every descriptor-address placeholder emitted by hc_emit_desc_addr.
+unsafe fn hc_finalize_descriptors(c: *mut Compiler) {
+    let n = (*c).desc_types.len()
+    if n == 0 {
+        return
+    }
+    while (*c).desc_doff.len() > 0 {
+        let _x = (*c).desc_doff.pop()
+    }
+    while (*c).desc_sizes.len() > 0 {
+        let _x = (*c).desc_sizes.pop()
+    }
+    (*c).desc_blob = ""
+    (*c).desc_names = ""
+    var total = 0
+    var i = 0
+    while i < n {
+        let sz = hc_desc_size_of_type(c, (*c).desc_types[i])
+        (*c).desc_sizes.push(sz)
+        (*c).desc_doff.push(total)
+        total += sz
+        i += 1
+    }
+    i = 0
+    while i < n {
+        hc_desc_serialize_one(c, i, total)
+        i += 1
+    }
+    let all = (*c).desc_blob + (*c).desc_names
+    let a = addr_of_mut( (*c).asm)
+    let base = a64_add_data(a, all)
+    var ri = 0
+    while ri < (*c).desc_ref_pos.len() {
+        let slot = (*c).desc_ref_slot[ri]
+        a64_patch_data_ref(a, (*c).desc_ref_pos[ri], base + (*c).desc_doff[slot])
+        ri += 1
+    }
+}
+
 // Emit a deep clone of the value in x0 according to its static type `ty`,
 // leaving an independent value in x0. Scalars and immutable Strings are
 // unchanged; arrays are cloned by the runtime; Option<T>/Result<T,E> boxes
@@ -5897,6 +6601,32 @@ unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
 // bindings, unwrap/unwrap_or and `?` payloads.
 unsafe fn hc_emit_clone_value(c: *mut Compiler, ty: Int) {
     let a = addr_of_mut( (*c).asm)
+    if hc_ty_is_box(c, ty) {
+        // Box<T>: one fresh 8-byte cell holding a deep clone of the payload.
+        // Composite payloads are cloned by the runtime descriptor helper so
+        // recursive types through Box<T> do not recurse at compile time.
+        let src_slot = (*c).nslots
+        (*c).nslots = src_slot + 1
+        hc_store_slot(c, src_slot, 0)
+        let dst_slot = (*c).nslots
+        (*c).nslots = dst_slot + 1
+        a64_mov_imm(a, 0, 8)
+        a64_bl(a, (*c).rt_alloc)
+        hc_store_slot(c, dst_slot, 0)
+        hc_load_slot(c, src_slot, 0)
+        a64_ldr_off(a, 0, 0, 0) // payload word
+        let elem = hc_ty_box_payload(c, ty)
+        if hc_ty_is_composite(c, elem) {
+            hc_emit_desc_addr(c, 1, elem)
+            if !hc_emit_helper_call(c, "__hc_rt_clone_value") {
+                return
+            }
+        }
+        hc_load_slot(c, dst_slot, 1)
+        a64_str_off(a, 0, 1, 0)
+        hc_load_slot(c, dst_slot, 0)
+        return
+    }
     if hc_ty_is_array(c, ty) {
         let elem = hc_ty_elem(c, ty)
         if !hc_ty_is_composite(c, elem) {
@@ -8198,13 +8928,308 @@ unsafe fn hc_emit_float_to_int_checked(c: *mut Compiler) {
     a64_fcvtzs(a, 0, 0)
 }
 
-// Emit print/println/eprint/eprintln. Int, Float, Bool and String values are
-// formatted by runtime helpers (Float via the appended __hc_rt_float_to_str
-// helper, which matches the reference %.15g formatting); a string literal as
-// the first argument is a format string whose `{}` placeholders consume the
-// remaining arguments (any expression of type Int, Float, Bool or String,
-// including dynamic String values). All format arguments are evaluated before
-// any output, left to right.
+// ---------------------------------------------------------------------------
+// Formatting, format(), assert() and read_line()
+// ---------------------------------------------------------------------------
+// True when `ty` may be rendered at a top-level display position. Function
+// values and pointers cannot be formatted directly; Box<T> is transparent for
+// this rule (matching reference isPrintableType), so Box<fn(..)> is rejected
+// while Box<Struct { fn-field }> is accepted because struct fields are only
+// checked for pointers below.
+unsafe fn hc_ty_format_direct_ok(c: *mut Compiler, ty: Int) -> Bool {
+    if ty == HC_TY_ERR || ty == HC_TY_NEVER {
+        return false
+    }
+    if hc_ty_is_function(c, ty) || hc_ty_is_pointer(c, ty) {
+        return false
+    }
+    if hc_ty_is_box(c, ty) {
+        return hc_ty_format_direct_ok(c, hc_ty_box_payload(c, ty))
+    }
+    return true
+}
+
+// Raw pointers nested inside aggregate fields are rejected by the reference
+// native formatter (function fields render as <unprintable>). Cycle-safe
+// depth guard covers recursive types through Box<T>.
+unsafe fn hc_ty_contains_pointer(c: *mut Compiler, ty: Int, depth: Int) -> Bool {
+    if depth > 128 {
+        return false
+    }
+    if hc_ty_is_pointer(c, ty) {
+        return true
+    }
+    if hc_ty_is_array(c, ty) || hc_ty_is_option(c, ty) || hc_ty_is_result(c, ty) || hc_ty_is_box(c, ty) || hc_ty_is_struct(c, ty) || hc_ty_is_enum(c, ty) {
+        var ai = 0
+        while ai < (*c).fmt_ptr_active.len() {
+            if (*c).fmt_ptr_active[ai] == ty {
+                return false
+            }
+            ai += 1
+        }
+    } else {
+        return false
+    }
+    (*c).fmt_ptr_active.push(ty)
+    var res = false
+    if hc_ty_is_array(c, ty) {
+        res = hc_ty_contains_pointer(c, hc_ty_elem(c, ty), depth + 1)
+    } else if hc_ty_is_option(c, ty) {
+        res = hc_ty_contains_pointer(c, hc_ty_option_payload(c, ty), depth + 1)
+    } else if hc_ty_is_result(c, ty) {
+        res = hc_ty_contains_pointer(c, hc_ty_result_ok(c, ty), depth + 1) || hc_ty_contains_pointer(c, hc_ty_result_err(c, ty), depth + 1)
+    } else if hc_ty_is_box(c, ty) {
+        res = hc_ty_contains_pointer(c, hc_ty_box_payload(c, ty), depth + 1)
+    } else if hc_ty_is_struct(c, ty) {
+        let si = hc_ty_struct_index(c, ty)
+        let start = (*c).struct_fstart[si]
+        let count = (*c).struct_fcount[si]
+        var fi = 0
+        while fi < count && !res {
+            if hc_ty_contains_pointer(c, (*c).field_types[start + fi], depth + 1) {
+                res = true
+            }
+            fi += 1
+        }
+    } else if hc_ty_is_enum(c, ty) {
+        let ei = hc_ty_enum_index(c, ty)
+        let vs = (*c).enum_vstart[ei]
+        let vc = (*c).enum_vcount[ei]
+        var vi = 0
+        while vi < vc && !res {
+            let gv = vs + vi
+            let ps = (*c).variant_fstart[gv]
+            let pc = (*c).variant_fcount[gv]
+            var fj = 0
+            while fj < pc && !res {
+                if hc_ty_contains_pointer(c, (*c).variant_field_types[ps + fj], depth + 1) {
+                    res = true
+                }
+                fj += 1
+            }
+            vi += 1
+        }
+    }
+    let _p = (*c).fmt_ptr_active.pop()
+    return res
+}
+
+unsafe fn hc_ty_format_ok(c: *mut Compiler, ty: Int) -> Bool {
+    if !hc_ty_format_direct_ok(c, ty) {
+        return false
+    }
+    if hc_ty_contains_pointer(c, ty, 0) {
+        return false
+    }
+    return true
+}
+
+unsafe fn hc_check_formattable(c: *mut Compiler, node: Int, ty: Int) -> Bool {
+    if hc_ty_format_ok(c, ty) {
+        return true
+    }
+    hc_fail_node(c, node, "value of type " + hc_ty_name(c, ty) + " cannot be formatted")
+    return false
+}
+
+// Convert the value bits in x0 (of static type `ty`) to a String in x0.
+// Int/Float/Bool/Unit use the scalar runtime helpers; String is returned
+// unchanged; aggregate/Box values call the descriptor-driven runtime formatter.
+unsafe fn hc_emit_value_to_string(c: *mut Compiler, ty: Int) {
+    let a = addr_of_mut( (*c).asm)
+    if ty == HC_TY_INT {
+        a64_bl(a, (*c).rt_i64_to_str)
+        return
+    }
+    if ty == HC_TY_BOOL {
+        a64_bl(a, (*c).rt_bool_to_str)
+        return
+    }
+    if ty == HC_TY_FLOAT {
+        let _ok = hc_emit_helper_call(c, "__hc_rt_float_to_str")
+        return
+    }
+    if ty == HC_TY_STRING {
+        return
+    }
+    if ty == HC_TY_UNIT {
+        let uoff = a64_add_string(a, "()")
+        a64_emit_addr(a, 0, uoff)
+        return
+    }
+    if hc_ty_is_composite(c, ty) {
+        hc_emit_desc_addr(c, 1, ty)
+        let _ok2 = hc_emit_helper_call(c, "__hc_rt_format_value")
+        return
+    }
+    let empty_off = a64_add_string(a, "")
+    a64_emit_addr(a, 0, empty_off)
+}
+
+fn hc_format_has_brace(s: String) -> Bool {
+    var i = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == "{" || c == "}" {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Compile-time validation of a literal format string, matching the reference
+// sema checker (used for print/println with >=2 args and always for format()).
+unsafe fn hc_format_literal_check(c: *mut Compiler, node: Int, fmt: String, arg_count: Int) -> Bool {
+    var placeholders = 0
+    var i = 0
+    while i < fmt.len() {
+        let ch = fmt[i]
+        if ch == "{" {
+            if i + 1 < fmt.len() && fmt[i + 1] == "{" {
+                i += 2
+            } else if i + 1 < fmt.len() && fmt[i + 1] == "}" {
+                placeholders += 1
+                i += 2
+            } else {
+                hc_fail_node(c, node, "invalid format string: unmatched '{'")
+                return false
+            }
+        } else if ch == "}" {
+            if i + 1 < fmt.len() && fmt[i + 1] == "}" {
+                i += 2
+            } else {
+                hc_fail_node(c, node, "invalid format string: unmatched '}'")
+                return false
+            }
+        } else {
+            i += 1
+        }
+    }
+    if placeholders != arg_count {
+        hc_fail_node(c, node, "format string expects " + str(placeholders) + " argument(s), got " + str(arg_count))
+        return false
+    }
+    return true
+}
+
+// Evaluate a format-string call's arguments left-to-right, convert every
+// argument to String, build an Array<String>, and call the runtime format
+// helper (which handles {{ / }} escapes, placeholders and dynamic errors).
+// `args` starts with the format argument; `literal_fmt` is true when it is a
+// string literal (whose text is already compile-time validated by the caller).
+// Returns HC_TY_STRING (x0 = formatted String) or a divergence/error type.
+unsafe fn hc_emit_format_runtime(c: *mut Compiler, node: Int, args: Int, literal_fmt: Bool) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    let first = ast_get(arena, args, L_VALUE)
+    let base = (*c).nslots
+    (*c).nslots = base + argc
+    if literal_fmt {
+        let fmt_s = (*c).strings[ast_get(arena, first, EX_STR_VALUE)]
+        let foff = a64_add_string(a, fmt_s)
+        a64_emit_addr(a, 0, foff)
+        hc_store_slot(c, base, 0)
+    } else {
+        let ft = hc_emit_expr(c, first)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ft == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ft != HC_TY_STRING {
+            hc_fail_node(c, first, "type mismatch: expected String, found " + hc_ty_name(c, ft))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, base, 0)
+    }
+    var cur = ast_get(arena, args, L_NEXT)
+    var i = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let aty = hc_emit_expr(c, anode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_check_formattable(c, anode, aty) {
+            return HC_TY_ERR
+        }
+        hc_emit_value_to_string(c, aty)
+        hc_store_slot(c, base + 1 + i, 0)
+        i += 1
+    }
+    let nargs = argc - 1
+    a64_mov_imm(a, 0, nargs)
+    a64_mov_imm(a, 1, nargs)
+    a64_bl(a, (*c).rt_arr_new)
+    let hdr = (*c).nslots
+    (*c).nslots = hdr + 1
+    hc_store_slot(c, hdr, 0)
+    var j = 0
+    while j < nargs {
+        hc_load_slot(c, base + 1 + j, 0)
+        hc_array_store_const(c, hdr, j, 0)
+        j += 1
+    }
+    hc_load_slot(c, base, 0)
+    hc_load_slot(c, hdr, 1)
+    if !hc_emit_helper_call(c, "__hc_rt_format_args") {
+        return HC_TY_ERR
+    }
+    return HC_TY_STRING
+}
+
+// `format(fmt, args...) -> String`. Literal format strings are compile-time
+// validated; dynamic format strings are interpreted at run time by the helper
+// (with the reference runtime panic messages on placeholder/brace errors).
+unsafe fn hc_emit_format_call(c: *mut Compiler, node: Int, args: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    if argc == 0 {
+        hc_fail_node(c, node, "builtin 'format' expects at least 1 argument")
+        return HC_TY_ERR
+    }
+    let first = ast_get(arena, args, L_VALUE)
+    if ast_get(arena, first, EX_KIND) == EK_STRING_LIT {
+        let fmt_s = (*c).strings[ast_get(arena, first, EX_STR_VALUE)]
+        if !hc_format_literal_check(c, first, fmt_s, argc - 1) {
+            return HC_TY_ERR
+        }
+        if argc == 1 && !hc_format_has_brace(fmt_s) {
+            let off = a64_add_string(a, fmt_s)
+            a64_emit_addr(a, 0, off)
+            return HC_TY_STRING
+        }
+        return hc_emit_format_runtime(c, node, args, true)
+    }
+    if argc == 1 {
+        let ft = hc_emit_expr(c, first)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ft == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ft != HC_TY_STRING {
+            hc_fail_node(c, first, "type mismatch: expected String, found " + hc_ty_name(c, ft))
+            return HC_TY_ERR
+        }
+        return HC_TY_STRING
+    }
+    return hc_emit_format_runtime(c, node, args, false)
+}
+
+// Emit print/println/eprint/eprintln. A literal format string uses `{{`/`}}`
+// escapes and `{}` placeholders; multiple arguments require a String format
+// expression, evaluated first, then arguments left to right. Single
+// non-literal values are formatted directly (a String is printed verbatim).
 unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -8224,144 +9249,133 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
         return HC_TY_UNIT
     }
     let first = ast_get(arena, args, L_VALUE)
-    if ast_get(arena, first, EX_KIND) == EK_STRING_LIT {
-        let fmt = (*c).strings[ast_get(arena, first, EX_STR_VALUE)]
-        // Split the format string into literal chunks around `{}` placeholders.
-        var chunks: Array<String> = []
-        var chunk = ""
-        var placeholders = 0
-        var i = 0
-        while i < fmt.len() {
-            let ch = fmt[i]
-            if ch == "{" {
-                if i + 1 < fmt.len() && fmt[i + 1] == "}" {
-                    chunks.push(chunk)
-                    chunk = ""
-                    placeholders += 1
-                    i += 2
-                } else if i + 1 < fmt.len() && fmt[i + 1] == "{" {
-                    chunk += "{"
-                    i += 2
-                } else {
-                    hc_fail_node(c, first, "invalid format string: expected '{}' or '{{' after '{'")
-                    return HC_TY_ERR
-                }
-            } else if ch == "}" {
-                if i + 1 < fmt.len() && fmt[i + 1] == "}" {
-                    chunk += "}"
-                    i += 2
-                } else {
-                    hc_fail_node(c, first, "invalid format string: expected '}}' after '}'")
-                    return HC_TY_ERR
-                }
-            } else {
-                chunk += ch
-                i += 1
-            }
-        }
-        chunks.push(chunk)
-        let extra = argc - 1
-        if placeholders != extra {
-            hc_fail_node(c, first, "format string expects " + str(placeholders) + " argument(s), got " + str(extra))
+    if argc == 1 && ast_get(arena, first, EX_KIND) != EK_STRING_LIT {
+        let ty = hc_emit_expr(c, first)
+        if (*c).failed {
             return HC_TY_ERR
         }
-        // Evaluate all format arguments first, left to right; their values live
-        // in temporary frame slots until their placeholder is printed.
-        let temp_base = (*c).nslots
-        (*c).nslots = temp_base + placeholders
-        var arg_types: Array<Int> = []
-        var acur = ast_get(arena, args, L_NEXT)
-        var ai = 0
-        while ai < placeholders {
-            let anode = ast_get(arena, acur, L_VALUE)
-            acur = ast_get(arena, acur, L_NEXT)
-            let ty = hc_emit_expr(c, anode)
-            if (*c).failed {
-                return HC_TY_ERR
-            }
-            if ty != HC_TY_INT && ty != HC_TY_FLOAT && ty != HC_TY_BOOL && ty != HC_TY_STRING && ty != HC_TY_UNIT {
-                hc_fail_node(c, anode, "format argument " + str(ai + 1) + " has unsupported type " + hc_ty_name(c, ty) + " (expected Int, Float, Bool, String or Unit)")
-                return HC_TY_ERR
-            }
-            hc_store_slot(c, temp_base + ai, 0)
-            arg_types.push(ty)
-            ai += 1
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
         }
-        // Emit literal chunks and formatted arguments, then the trailing newline.
-        var ci = 0
-        while ci < chunks.len() {
-            let chunk_s = chunks[ci]
-            if chunk_s.len() > 0 {
-                // Literal text goes through the same looping print helper as
-                // dynamic Strings (handles large chunks / partial writes).
-                let off = a64_add_string(a, chunk_s)
-                a64_emit_addr(a, 0, off)
-                a64_mov_imm(a, 1, fd)
-                a64_bl(a, (*c).rt_print_str)
-            }
-            if ci < placeholders {
-                hc_load_slot(c, temp_base + ci, 0)
-                if arg_types[ci] == HC_TY_FLOAT {
-                    hc_emit_helper_call(c, "__hc_rt_float_to_str")
-                    a64_mov_imm(a, 1, fd)
-                    a64_bl(a, (*c).rt_print_str)
-                } else if arg_types[ci] == HC_TY_UNIT {
-                    let uoff = a64_add_string(a, "()")
-                    a64_emit_addr(a, 0, uoff)
-                    a64_mov_imm(a, 1, fd)
-                    a64_bl(a, (*c).rt_print_str)
-                } else {
-                    a64_mov_imm(a, 1, fd)
-                    if arg_types[ci] == HC_TY_INT {
-                        a64_bl(a, (*c).rt_print_int)
-                    } else if arg_types[ci] == HC_TY_BOOL {
-                        a64_bl(a, (*c).rt_print_bool)
-                    } else {
-                        a64_bl(a, (*c).rt_print_str)
-                    }
-                }
-            }
-            ci += 1
+        if !hc_check_formattable(c, first, ty) {
+            return HC_TY_ERR
         }
+        hc_emit_value_to_string(c, ty)
+        a64_mov_imm(a, 1, fd)
+        a64_bl(a, (*c).rt_print_str)
         if newline {
             hc_emit_write_data(c, fd, (*c).rt_nl_off, 1)
         }
         return HC_TY_UNIT
     }
-    // A non-literal argument must be the only argument and have a printable type.
-    if argc != 1 {
-        hc_fail_node(c, node, name + "() with a non-literal first argument takes exactly one argument")
-        return HC_TY_ERR
+    if ast_get(arena, first, EX_KIND) == EK_STRING_LIT {
+        if argc == 1 {
+            let fmt_s = (*c).strings[ast_get(arena, first, EX_STR_VALUE)]
+            if !hc_format_has_brace(fmt_s) {
+                let off = a64_add_string(a, fmt_s)
+                a64_emit_addr(a, 0, off)
+                a64_mov_imm(a, 1, fd)
+                a64_bl(a, (*c).rt_print_str)
+                if newline {
+                    hc_emit_write_data(c, fd, (*c).rt_nl_off, 1)
+                }
+                return HC_TY_UNIT
+            }
+            let ft = hc_emit_format_runtime(c, node, args, true)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if ft == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
+            a64_mov_imm(a, 1, fd)
+            a64_bl(a, (*c).rt_print_str)
+            if newline {
+                hc_emit_write_data(c, fd, (*c).rt_nl_off, 1)
+            }
+            return HC_TY_UNIT
+        }
+        let fmt_s = (*c).strings[ast_get(arena, first, EX_STR_VALUE)]
+        if !hc_format_literal_check(c, first, fmt_s, argc - 1) {
+            return HC_TY_ERR
+        }
+        let ft = hc_emit_format_runtime(c, node, args, true)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ft == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        a64_mov_imm(a, 1, fd)
+        a64_bl(a, (*c).rt_print_str)
+        if newline {
+            hc_emit_write_data(c, fd, (*c).rt_nl_off, 1)
+        }
+        return HC_TY_UNIT
     }
-    let ty = hc_emit_expr(c, first)
+    let ft = hc_emit_format_runtime(c, node, args, false)
     if (*c).failed {
         return HC_TY_ERR
     }
-    if ty == HC_TY_INT {
-        a64_mov_imm(a, 1, fd)
-        a64_bl(a, (*c).rt_print_int)
-    } else if ty == HC_TY_BOOL {
-        a64_mov_imm(a, 1, fd)
-        a64_bl(a, (*c).rt_print_bool)
-    } else if ty == HC_TY_STRING {
-        a64_mov_imm(a, 1, fd)
-        a64_bl(a, (*c).rt_print_str)
-    } else if ty == HC_TY_FLOAT {
-        hc_emit_helper_call(c, "__hc_rt_float_to_str")
-        a64_mov_imm(a, 1, fd)
-        a64_bl(a, (*c).rt_print_str)
-    } else if ty == HC_TY_UNIT {
-        let uoff2 = a64_add_string(a, "()")
-        a64_emit_addr(a, 0, uoff2)
-        a64_mov_imm(a, 1, fd)
-        a64_bl(a, (*c).rt_print_str)
-    } else {
-        hc_fail_node(c, first, name + "() supports an Int, Float, Bool, String or Unit value, or a string literal format (found " + hc_ty_name(c, ty) + ")")
-        return HC_TY_ERR
+    if ft == HC_TY_NEVER {
+        return HC_TY_NEVER
     }
+    a64_mov_imm(a, 1, fd)
+    a64_bl(a, (*c).rt_print_str)
     if newline {
         hc_emit_write_data(c, fd, (*c).rt_nl_off, 1)
     }
+    return HC_TY_UNIT
+}
+
+// `assert(cond)` / `assert(cond, msg)`: the message is evaluated only when the
+// condition is false; failure panics with the message or "assertion failed".
+unsafe fn hc_emit_assert_call(c: *mut Compiler, node: Int, args: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    if argc != 1 && argc != 2 {
+        hc_fail_node(c, node, "assert() expects 1 or 2 arguments")
+        return HC_TY_ERR
+    }
+    let cond = ast_get(arena, args, L_VALUE)
+    let cty = hc_emit_expr(c, cond)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if cty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if cty != HC_TY_BOOL {
+        hc_fail_node(c, cond, "type mismatch: expected Bool, found " + hc_ty_name(c, cty))
+        return HC_TY_ERR
+    }
+    let fail_b = a64_cbz_ph(a, 0)
+    let ok_b = a64_b_ph(a)
+    let fail_pos = a64_here(a)
+    a64_patch_cbz(a, fail_b, fail_pos, 0)
+    if argc == 2 {
+        let msg = ast_get(arena, ast_get(arena, args, L_NEXT), L_VALUE)
+        let mty = hc_emit_expr(c, msg)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if mty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if mty != HC_TY_STRING {
+            hc_fail_node(c, msg, "type mismatch: expected String, found " + hc_ty_name(c, mty))
+            return HC_TY_ERR
+        }
+        a64_bl(a, (*c).rt_panic_dyn)
+    } else {
+        let off = a64_add_string(a, "assertion failed")
+        a64_emit_addr(a, 0, off)
+        a64_bl(a, (*c).rt_panic_dyn)
+    }
+    let ok_pos = a64_here(a)
+    a64_patch_b(a, ok_b, ok_pos)
+    a64_mov_imm(a, 0, 0)
     return HC_TY_UNIT
 }
 
@@ -8475,6 +9489,9 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     if canon == "Option::Some" || canon == "Option::None" || canon == "Result::Ok" || canon == "Result::Err" {
         return hc_emit_constructor(c, canon, args, node, HC_TY_ERR)
     }
+    if name == "Box::new" && hc_builtin_box_available(c) {
+        return hc_emit_box_value_new(c, node, args, HC_TY_ERR)
+    }
     if name.contains("::") {
         let gv = hc_find_enum_variant_gv(c, name)
         if gv >= 0 {
@@ -8484,6 +9501,10 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         var tail = ""
         if !hc_path_split(c, name, addr_of_mut(head), addr_of_mut(tail)) {
             hc_fail_node(c, node, "unknown enum variant or associated function '" + name + "'")
+            return HC_TY_ERR
+        }
+        if head == "Box" && hc_builtin_box_available(c) {
+            hc_fail_node(c, node, "type 'Box' has no static method '" + tail + "'")
             return HC_TY_ERR
         }
         var tid = HC_TY_ERR
@@ -8555,6 +9576,23 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
     if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
         return hc_emit_print(c, node, name, args)
     }
+    if name == "format" {
+        return hc_emit_format_call(c, node, args)
+    }
+    if name == "assert" {
+        return hc_emit_assert_call(c, node, args)
+    }
+    if name == "read_line" {
+        let argc = ast_list_len(arena, args)
+        if argc != 0 {
+            hc_fail_node(c, node, "read_line() expects exactly 0 arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+        if !hc_emit_helper_call(c, "__hc_rt_read_line") {
+            return HC_TY_ERR
+        }
+        return hc_ty_option(c, HC_TY_STRING)
+    }
     if name == "str" {
         let argc = ast_list_len(arena, args)
         if argc != 1 {
@@ -8566,28 +9604,14 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        if ty == HC_TY_INT {
-            a64_bl(a, (*c).rt_i64_to_str)
-            return HC_TY_STRING
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
         }
-        if ty == HC_TY_BOOL {
-            a64_bl(a, (*c).rt_bool_to_str)
-            return HC_TY_STRING
+        if !hc_check_formattable(c, anode, ty) {
+            return HC_TY_ERR
         }
-        if ty == HC_TY_FLOAT {
-            hc_emit_helper_call(c, "__hc_rt_float_to_str")
-            return HC_TY_STRING
-        }
-        if ty == HC_TY_STRING {
-            return HC_TY_STRING
-        }
-        if ty == HC_TY_UNIT {
-            let uoff3 = a64_add_string(a, "()")
-            a64_emit_addr(a, 0, uoff3)
-            return HC_TY_STRING
-        }
-        hc_fail_node(c, anode, "str() supports Int, Float, Bool, String or Unit in this slice, found " + hc_ty_name(c, ty))
-        return HC_TY_ERR
+        hc_emit_value_to_string(c, ty)
+        return HC_TY_STRING
     }
     if name == "len" {
         let argc = ast_list_len(arena, args)
@@ -9326,6 +10350,72 @@ unsafe fn hc_emit_array_slice_slots(c: *mut Compiler, arr_slot: Int, s1: Int, s2
 // (field-wise), Option/Result (tag + payload), and enum (tag + active variant
 // payload fields); comparisons are byte-wise and arrays/Option/Result/struct/
 // enum are recursive. Used by Array.contains; it does not mutate or allocate.
+// Structural equality comparability (mirrors reference isEqualityComparable):
+// scalars/pointers/Unit/String/Float are comparable; function values are not;
+// composites recurse into fields/payloads, with re-entry through Box<T>
+// allowed because values of recursive types are finite.
+unsafe fn hc_ty_eq_ok(c: *mut Compiler, ty: Int, depth: Int) -> Bool {
+    if depth > 256 {
+        return false
+    }
+    let k = hc_ty_kind(c, ty)
+    if k == HC_TY_FUNCTION || k == HC_TY_NEVER || k == HC_TY_ERR {
+        return false
+    }
+    if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER {
+        return true
+    }
+    var i = 0
+    while i < (*c).eq_active.len() {
+        if (*c).eq_active[i] == ty {
+            return true
+        }
+        i += 1
+    }
+    (*c).eq_active.push(ty)
+    var ok = true
+    if hc_ty_is_array(c, ty) {
+        ok = hc_ty_eq_ok(c, hc_ty_elem(c, ty), depth + 1)
+    } else if hc_ty_is_option(c, ty) {
+        ok = hc_ty_eq_ok(c, hc_ty_option_payload(c, ty), depth + 1)
+    } else if hc_ty_is_result(c, ty) {
+        ok = hc_ty_eq_ok(c, hc_ty_result_ok(c, ty), depth + 1) && hc_ty_eq_ok(c, hc_ty_result_err(c, ty), depth + 1)
+    } else if hc_ty_is_box(c, ty) {
+        ok = hc_ty_eq_ok(c, hc_ty_box_payload(c, ty), depth + 1)
+    } else if hc_ty_is_struct(c, ty) {
+        let si = hc_ty_struct_index(c, ty)
+        let start = (*c).struct_fstart[si]
+        let count = (*c).struct_fcount[si]
+        var fi = 0
+        while fi < count && ok {
+            if !hc_ty_eq_ok(c, (*c).field_types[start + fi], depth + 1) {
+                ok = false
+            }
+            fi += 1
+        }
+    } else if hc_ty_is_enum(c, ty) {
+        let ei = hc_ty_enum_index(c, ty)
+        let vs = (*c).enum_vstart[ei]
+        let vc = (*c).enum_vcount[ei]
+        var vi = 0
+        while vi < vc && ok {
+            let gv = vs + vi
+            let ps = (*c).variant_fstart[gv]
+            let pc = (*c).variant_fcount[gv]
+            var fj = 0
+            while fj < pc && ok {
+                if !hc_ty_eq_ok(c, (*c).variant_field_types[ps + fj], depth + 1) {
+                    ok = false
+                }
+                fj += 1
+            }
+            vi += 1
+        }
+    }
+    let _p = (*c).eq_active.pop()
+    return ok
+}
+
 unsafe fn hc_emit_eq_slots(c: *mut Compiler, ty: Int, aslot: Int, bslot: Int) {
     let a = addr_of_mut( (*c).asm)
     if ty == HC_TY_INT || ty == HC_TY_BOOL || hc_ty_is_pointer(c, ty) {
@@ -9353,6 +10443,30 @@ unsafe fn hc_emit_eq_slots(c: *mut Compiler, ty: Int, aslot: Int, bslot: Int) {
         a64_fmov_dx(a, 1, 1)
         a64_fcmp(a, 0, 1)
         a64_cset(a, 0, 0) // EQ: ordered equal
+        return
+    }
+    if hc_ty_is_box(c, ty) {
+        let elem = hc_ty_box_payload(c, ty)
+        let pa = (*c).nslots
+        (*c).nslots = pa + 1
+        let pb = (*c).nslots
+        (*c).nslots = pb + 1
+        hc_load_slot(c, aslot, 0)
+        a64_ldr_off(a, 0, 0, 0)
+        hc_store_slot(c, pa, 0)
+        hc_load_slot(c, bslot, 0)
+        a64_ldr_off(a, 0, 0, 0)
+        hc_store_slot(c, pb, 0)
+        if hc_ty_is_composite(c, elem) {
+            hc_load_slot(c, pa, 0)
+            hc_load_slot(c, pb, 1)
+            hc_emit_desc_addr(c, 2, elem)
+            if !hc_emit_helper_call(c, "__hc_rt_eq_value") {
+                return
+            }
+            return
+        }
+        hc_emit_eq_slots(c, elem, pa, pb)
         return
     }
     if hc_ty_is_array(c, ty) {
@@ -10701,6 +11815,306 @@ unsafe fn hc_emit_combinator_method(c: *mut Compiler, node: Int, recv: Int, mnam
     return HC_TY_ERR
 }
 
+// Optional reference-supported common methods: Array.is_empty/first/last/
+// reverse/clear/insert/remove, String.is_empty/trim/to_upper/chars and
+// Option/Result.expect. Kept in helpers so hc_emit_method_call stays within
+// the reference compiler's native frame limit.
+unsafe fn hc_emit_extra_method_call(c: *mut Compiler, node: Int, mname: String, margs: Int, argc: Int, recv: Int) -> Int {
+    if mname == "is_empty" || mname == "trim" || mname == "to_upper" || mname == "chars" {
+        return hc_emit_string_extra_method(c, node, mname, argc, recv)
+    }
+    if mname == "expect" {
+        return hc_emit_expect_method(c, node, margs, argc, recv)
+    }
+    return hc_emit_array_extra_method(c, node, mname, margs, argc, recv)
+}
+
+unsafe fn hc_emit_string_extra_method(c: *mut Compiler, node: Int, mname: String, argc: Int, recv: Int) -> Int {
+    let a = addr_of_mut( (*c).asm)
+    if argc != 0 {
+        hc_fail_node(c, node, "method '" + mname + "' expects 0 argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let rty = hc_emit_expr(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if mname == "is_empty" {
+        if rty == HC_TY_STRING {
+            a64_ldur(a, 0, 0,-8)
+            a64_cmp_imm(a, 0, 0)
+            a64_cset(a, 0, 0)
+            return HC_TY_BOOL
+        }
+        if hc_ty_is_array(c, rty) {
+            a64_ldr_off(a, 0, 0, 0)
+            a64_cmp_imm(a, 0, 0)
+            a64_cset(a, 0, 0)
+            return HC_TY_BOOL
+        }
+        hc_fail_node(c, node, "no method 'is_empty' on type '" + hc_ty_name(c, rty) + "'")
+        return HC_TY_ERR
+    }
+    if rty != HC_TY_STRING {
+        hc_fail_node(c, node, "no method '" + mname + "' on type '" + hc_ty_name(c, rty) + "'")
+        return HC_TY_ERR
+    }
+    if mname == "trim" {
+        if !hc_emit_helper_call(c, "__hc_rt_str_trim") {
+            return HC_TY_ERR
+        }
+        return HC_TY_STRING
+    }
+    if mname == "to_upper" {
+        if !hc_emit_helper_call(c, "__hc_rt_str_to_upper") {
+            return HC_TY_ERR
+        }
+        return HC_TY_STRING
+    }
+    if !hc_emit_helper_call(c, "__hc_rt_str_chars") {
+        return HC_TY_ERR
+    }
+    return hc_ty_array(c, HC_TY_STRING)
+}
+
+unsafe fn hc_emit_array_extra_method(c: *mut Compiler, node: Int, mname: String, margs: Int, argc: Int, recv: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    if mname == "is_empty" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method 'is_empty' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_array(c, rty) {
+            hc_fail_node(c, node, "no method 'is_empty' on type '" + hc_ty_name(c, rty) + "'")
+            return HC_TY_ERR
+        }
+        a64_ldr_off(a, 0, 0, 0)
+        a64_cmp_imm(a, 0, 0)
+        a64_cset(a, 0, 0)
+        return HC_TY_BOOL
+    }
+    if mname == "first" || mname == "last" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method '" + mname + "' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let rty = hc_emit_expr(c, recv)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_is_array(c, rty) {
+            hc_fail_node(c, node, "no method '" + mname + "' on type '" + hc_ty_name(c, rty) + "'")
+            return HC_TY_ERR
+        }
+        let elem = hc_ty_elem(c, rty)
+        let arr_slot = (*c).nslots
+        (*c).nslots = arr_slot + 1
+        hc_store_slot(c, arr_slot, 0)
+        let len_slot = (*c).nslots
+        (*c).nslots = len_slot + 1
+        a64_ldr_off(a, 1, 0, 0)
+        hc_store_slot(c, len_slot, 1)
+        hc_load_slot(c, len_slot, 0)
+        let empty_b = a64_cbz_ph(a, 0)
+        let idx_slot = (*c).nslots
+        (*c).nslots = idx_slot + 1
+        if mname == "first" {
+            a64_mov_imm(a, 0, 0)
+        } else {
+            hc_load_slot(c, len_slot, 0)
+            a64_sub_imm(a, 0, 0, 1)
+        }
+        hc_store_slot(c, idx_slot, 0)
+        hc_load_slot(c, arr_slot, 0)
+        hc_load_slot(c, idx_slot, 1)
+        a64_bl(a, (*c).rt_arr_get)
+        if hc_ty_is_composite(c, elem) {
+            hc_emit_clone_value(c, elem)
+        }
+        let ps = (*c).nslots
+        (*c).nslots = ps + 1
+        hc_store_slot(c, ps, 0)
+        hc_emit_box_new(c, 1, ps)
+        let done_b = a64_b_ph(a)
+        let empty_pos = a64_here(a)
+        a64_patch_cbz(a, empty_b, empty_pos, 0)
+        hc_emit_box_new(c, 0,-1)
+        let done_pos = a64_here(a)
+        a64_patch_b(a, done_b, done_pos)
+        return hc_ty_option(c, elem)
+    }
+    if mname == "reverse" || mname == "clear" {
+        if argc != 0 {
+            hc_fail_node(c, node, "method '" + mname + "' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let arr_ty = hc_mut_array_receiver(c, node, recv, mname)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        hc_load_place_value(c, recv)
+        if mname == "reverse" {
+            if !hc_emit_helper_call(c, "__hc_rt_arr_reverse") {
+                return HC_TY_ERR
+            }
+        } else {
+            if !hc_emit_helper_call(c, "__hc_rt_arr_clear") {
+                return HC_TY_ERR
+            }
+        }
+        return HC_TY_UNIT
+    }
+    if mname == "insert" {
+        if argc != 2 {
+            hc_fail_node(c, node, "method 'insert' expects 2 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let arr_ty = hc_mut_array_receiver(c, node, recv, "insert")
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let elem = hc_ty_elem(c, arr_ty)
+        let a0 = ast_get(arena, margs, L_VALUE)
+        let t0 = hc_emit_expr_expected(c, a0, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 != HC_TY_INT && t0 != HC_TY_NEVER {
+            hc_fail_node(c, a0, "insert() index must be Int, found " + hc_ty_name(c, t0))
+            return HC_TY_ERR
+        }
+        let idx_slot = (*c).nslots
+        (*c).nslots = idx_slot + 1
+        hc_store_slot(c, idx_slot, 0)
+        let a1 = ast_get(arena, ast_get(arena, margs, L_NEXT), L_VALUE)
+        let t1 = hc_emit_expr_expected(c, a1, elem)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_can_assign(c, t1, elem) && t1 != HC_TY_NEVER {
+            hc_fail_node(c, a1, "insert() value type mismatch: expected " + hc_ty_name(c, elem) + ", found " + hc_ty_name(c, t1))
+            return HC_TY_ERR
+        }
+        if hc_ty_is_composite(c, elem) && !hc_expr_is_fresh_composite(c, a1) {
+            hc_emit_clone_value(c, elem)
+        }
+        let val_slot = (*c).nslots
+        (*c).nslots = val_slot + 1
+        hc_store_slot(c, val_slot, 0)
+        let arr_slot = (*c).nslots
+        (*c).nslots = arr_slot + 1
+        hc_load_place_value(c, recv)
+        hc_store_slot(c, arr_slot, 0)
+        hc_load_slot(c, arr_slot, 0)
+        hc_load_slot(c, idx_slot, 1)
+        hc_load_slot(c, val_slot, 2)
+        if !hc_emit_helper_call(c, "__hc_rt_arr_insert") {
+            return HC_TY_ERR
+        }
+        return HC_TY_UNIT
+    }
+    if mname == "remove" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method 'remove' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let arr_ty = hc_mut_array_receiver(c, node, recv, "remove")
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let elem = hc_ty_elem(c, arr_ty)
+        let a0 = ast_get(arena, margs, L_VALUE)
+        let t0 = hc_emit_expr_expected(c, a0, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 != HC_TY_INT && t0 != HC_TY_NEVER {
+            hc_fail_node(c, a0, "remove() index must be Int, found " + hc_ty_name(c, t0))
+            return HC_TY_ERR
+        }
+        let idx_slot = (*c).nslots
+        (*c).nslots = idx_slot + 1
+        hc_store_slot(c, idx_slot, 0)
+        let arr_slot = (*c).nslots
+        (*c).nslots = arr_slot + 1
+        hc_load_place_value(c, recv)
+        hc_store_slot(c, arr_slot, 0)
+        hc_load_slot(c, arr_slot, 0)
+        hc_load_slot(c, idx_slot, 1)
+        if !hc_emit_helper_call(c, "__hc_rt_arr_remove") {
+            return HC_TY_ERR
+        }
+        return elem
+    }
+    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice")
+    return HC_TY_ERR
+}
+
+unsafe fn hc_emit_expect_method(c: *mut Compiler, node: Int, margs: Int, argc: Int, recv: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    if argc != 1 {
+        hc_fail_node(c, node, "method 'expect' expects 1 argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let rty = hc_emit_expr(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    var payload = HC_TY_ERR
+    var ok_tag = 0
+    if hc_ty_is_option(c, rty) {
+        payload = hc_ty_option_payload(c, rty)
+        ok_tag = 1
+    } else if hc_ty_is_result(c, rty) {
+        payload = hc_ty_result_ok(c, rty)
+        ok_tag = 0
+    } else {
+        hc_fail_node(c, node, "no method 'expect' on type '" + hc_ty_name(c, rty) + "'")
+        return HC_TY_ERR
+    }
+    let rs = (*c).nslots
+    (*c).nslots = rs + 1
+    hc_store_slot(c, rs, 0)
+    let msg = ast_get(arena, margs, L_VALUE)
+    let mty = hc_emit_expr_expected(c, msg, HC_TY_STRING)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if mty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if mty != HC_TY_STRING {
+        hc_fail_node(c, msg, "type mismatch: expected String, found " + hc_ty_name(c, mty))
+        return HC_TY_ERR
+    }
+    let ms = (*c).nslots
+    (*c).nslots = ms + 1
+    hc_store_slot(c, ms, 0)
+    hc_load_slot(c, rs, 1)
+    a64_ldr_off(a, 1, 1, 0)
+    a64_cmp_imm(a, 1, ok_tag)
+    let fail_b = a64_bcond_ph(a, 1)
+    let ok_b = a64_b_ph(a)
+    let fail_pos = a64_here(a)
+    a64_patch_bcond(a, fail_b, fail_pos, 1)
+    hc_load_slot(c, ms, 0)
+    a64_bl(a, (*c).rt_panic_dyn)
+    let ok_pos = a64_here(a)
+    a64_patch_b(a, ok_b, ok_pos)
+    hc_load_slot(c, rs, 0)
+    a64_ldr_off(a, 0, 0, 8)
+    if hc_ty_is_composite(c, payload) {
+        hc_emit_clone_value(c, payload)
+    }
+    return payload
+}
+
 unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -10743,6 +12157,12 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
                 return HC_TY_ERR
             }
         }
+    }
+    if mname == "get" || mname == "set" {
+        return hc_emit_box_method_call(c, node, mname, margs, argc, recv)
+    }
+    if mname == "is_empty" || mname == "first" || mname == "last" || mname == "reverse" || mname == "clear" || mname == "insert" || mname == "remove" || mname == "trim" || mname == "to_upper" || mname == "chars" || mname == "expect" {
+        return hc_emit_extra_method_call(c, node, mname, margs, argc, recv)
     }
     if mname == "parse_float" || mname == "parse_int" {
         if argc != 0 {
@@ -11566,6 +12986,11 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int) -> Int {
     }
     if mname == "to_float" || mname == "to_string" || mname == "abs" || mname == "sqrt" || mname == "floor" || mname == "ceil" || mname == "round" || mname == "pow" || mname == "to_int" {
         return hc_emit_scalar_method_call(c, node)
+    }
+    let brty = hc_peek_expr_type(c, recv)
+    if hc_ty_is_box(c, brty) {
+        hc_fail_node(c, node, "no method '" + mname + "' on type '" + hc_ty_name(c, brty) + "'")
+        return HC_TY_ERR
     }
     hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (supported: len(), push/pop/slice/contains/join on arrays, String methods, Option/Result methods, raw-pointer is_null/add/sub/offset/byte_add/byte_sub/read/write, and Int/Float/Bool conversions/math)")
     return HC_TY_ERR
@@ -12483,6 +13908,7 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         k += 1
     }
     a64_patch_bl(a, blpos, (*c).fn_code[mi])
+    hc_finalize_descriptors(c)
     (*c).elf = a64_finish(a, 0)
     return true
 }
@@ -12852,6 +14278,15 @@ fn main() -> Int {
     var next_line = 1
     var fi = 0
     let nfiles = unsafe { (*lp).paths.len() }
+    // Internal bootstrap magic: only the compiler's own bootstrap source puts
+    // this exact magic comment on its first line. Require an exact prefix match
+    // on the root source so arbitrary user comments/strings cannot disable the
+    // full runtime.
+    var base_only = false
+    if nfiles > 0 {
+        let root_text = unsafe { (*lp).sources[0] }
+        base_only = root_text.starts_with("//@hc-bootstrap-runtime-base-only-9f3c1a7e\n")
+    }
     while fi < nfiles {
         starts.push(next_line)
         let text = unsafe { (*lp).sources[fi] }
@@ -12880,9 +14315,19 @@ fn main() -> Int {
     // Append the embedded runtime helper functions (Float formatting/parsing,
     // parse_int, dynamic panic message concatenation) after the user source.
     // They are ordinary H functions compiled into every target program; the
-    // compiler's internal helpers call them by name.
+    // compiler's internal helpers call them by name. The optional extension
+    // (descriptor clone/equality, aggregate formatting, read_line and optional
+    // collection helpers) is omitted only for the compiler bootstrap source,
+    // whose exact internal first-line magic was matched above; every other
+    // root gets the full base+extension runtime.
     merged += "\n"
-    merged += HC_RUNTIME_SRC
+    if base_only {
+        merged += HC_RUNTIME_BOOT_SRC
+    } else {
+        merged += HC_RUNTIME_SRC
+        merged += "\n"
+        merged += HC_RUNTIME_EXT_SRC
+    }
     merged += "\n"
     let out = parse_source(merged)
     if !out.ok {
@@ -12965,6 +14410,15 @@ fn main() -> Int {
         fnval_patch_pos: [],
         fnval_patch_fn: [],
         capture_scan: [],
+        desc_types: [],
+        desc_doff: [],
+        desc_sizes: [],
+        desc_ref_pos: [],
+        desc_ref_slot: [],
+        desc_blob: "",
+        desc_names: "",
+        eq_active: [],
+        fmt_ptr_active: [],
         rt_alloc: 0,
         rt_raw_alloc: 0,
         rt_raw_free: 0,

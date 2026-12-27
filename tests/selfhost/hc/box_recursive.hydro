@@ -1,0 +1,138 @@
+// Box<T> breaks recursive value-type cycles: linked lists, binary trees and
+// recursive enums; deep clone/equality/formatting through Box, closures and
+// methods capturing recursive values, plus GC stress over a Box chain.
+struct Node { value: Int, next: Option<Box<Node>> }
+struct Tree { value: Int, left: Option<Box<Tree>>, right: Option<Box<Tree>> }
+enum List { Nil, Cons(Int, Box<List>) }
+
+impl Node {
+    fn head(self) -> Int { return self.value }
+}
+
+fn build_nodes(n: Int) -> Option<Box<Node>> {
+    var head: Option<Box<Node>> = Option::None
+    var i = 0
+    while i < n {
+        head = Option::Some(Box::new(Node { value: i, next: head }))
+        i += 1
+    }
+    return head
+}
+fn sum_nodes(h: Option<Box<Node>>) -> Int {
+    var total = 0
+    var cur = h
+    var done = false
+    while !done {
+        match cur {
+            Option::Some(b) => {
+                let n = b.get()
+                total += n.value
+                cur = n.next
+            }
+            Option::None => { done = true }
+        }
+    }
+    return total
+}
+fn leaf(v: Int) -> Option<Box<Tree>> {
+    return Option::Some(Box::new(Tree { value: v, left: Option::None, right: Option::None }))
+}
+fn insert(t: Option<Box<Tree>>, v: Int) -> Option<Box<Tree>> {
+    match t {
+        Option::None => { return leaf(v) }
+        Option::Some(b) => {
+            let n = b.get()
+            if v < n.value {
+                return Option::Some(Box::new(Tree { value: n.value, left: insert(n.left, v), right: n.right }))
+            }
+            if v > n.value {
+                return Option::Some(Box::new(Tree { value: n.value, left: n.left, right: insert(n.right, v) }))
+            }
+            return Option::Some(Box::new(n))
+        }
+    }
+}
+fn sum_tree(t: Option<Box<Tree>>) -> Int {
+    match t {
+        Option::None => { return 0 }
+        Option::Some(b) => {
+            let n = b.get()
+            return n.value + sum_tree(n.left) + sum_tree(n.right)
+        }
+    }
+}
+fn depth(t: Option<Box<Tree>>) -> Int {
+    match t {
+        Option::None => { return 0 }
+        Option::Some(b) => {
+            let n = b.get()
+            let l = depth(n.left)
+            let r = depth(n.right)
+            if l > r { return 1 + l }
+            return 1 + r
+        }
+    }
+}
+fn churn(n: Int) -> Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        let g = [i, i + 1, i + 2, i + 3]
+        acc += g[1]
+        i += 1
+    }
+    return acc
+}
+
+fn list_part() {
+    let h = build_nodes(5)
+    println("list={}", h)
+    println("sum={} eq={}", sum_nodes(h), h == build_nodes(5))
+    let copy = h
+    let n = h.unwrap().get()
+    println("head={} next={} copy_eq={}", n.head(), match n.next { Option::Some(x) => x.get().value, Option::None => -1 }, h == copy)
+    let l = List::Cons(1, Box::new(List::Cons(2, Box::new(List::Nil))))
+    println("enum={} eq={}", l, l == List::Cons(1, Box::new(List::Cons(2, Box::new(List::Nil)))))
+    let getter = || h
+    println("closure={}", sum_nodes(getter()))
+    let nil: Option<Box<Node>> = Option::None
+    println("nil={} sum={}", nil, sum_nodes(nil))
+}
+
+fn tree_part() {
+    var t: Option<Box<Tree>> = Option::None
+    t = insert(t, 8)
+    t = insert(t, 3)
+    t = insert(t, 10)
+    t = insert(t, 6)
+    t = insert(t, 14)
+    t = insert(t, 13)
+    println("tree={}", t)
+    println("sum={} depth={}", sum_tree(t), depth(t))
+    let tc = t
+    let other = insert(Option::None, 8)
+    println("eq={} other={}", t == tc, t == other)
+    var tb = t.unwrap()
+    let inner = tb.get()
+    println("root={} left={} right={}", inner.value, inner.left.unwrap().get().value, depth(inner.right))
+    let wrapped: Box<Option<Box<Tree>>> = Box::new(t)
+    println("wrapped={}", wrapped)
+    let forest: Array<Option<Box<Tree>>> = [leaf(1), Option::None, t]
+    println("forest={}", forest)
+    let forest_copy = forest
+    var changed = forest
+    changed[2] = leaf(99)
+    println("forest_indep={} {}", sum_tree(forest_copy[2]), sum_tree(changed[2]))
+}
+
+fn gc_part() {
+    let head = build_nodes(300)
+    let acc = churn(40000)
+    println("gc={} sum={}", head == build_nodes(300), sum_nodes(head) + acc)
+}
+
+fn main() {
+    list_part()
+    tree_part()
+    gc_part()
+}

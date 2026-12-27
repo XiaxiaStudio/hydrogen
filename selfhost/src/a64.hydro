@@ -118,6 +118,33 @@ fn a64_emit_addr(a: *mut Asm, reg: Int, data_off: Int) {
     }
 }
 
+// Emit a four-instruction absolute data-address materialization whose target
+// data offset is supplied later by a64_patch_data_ref. Returns an index into
+// the data-reference fixup arrays. Used by hc for runtime type descriptors
+// that are laid out only after all code (and thus descriptor references) has
+// been emitted.
+fn a64_emit_addr_ph(a: *mut Asm, reg: Int) -> Int {
+    let p = a64_here(a)
+    a64_movz(a, reg, 0, 0)
+    a64_movk(a, reg, 0, 1)
+    a64_movk(a, reg, 0, 2)
+    a64_movk(a, reg, 0, 3)
+    let idx = unsafe { (*a).ref_pos.len() }
+    unsafe {
+        (*a).ref_pos.push(p)
+        (*a).ref_off.push(0)
+        (*a).ref_reg.push(reg)
+    }
+    return idx
+}
+
+// Bind the data offset of a placeholder emitted by a64_emit_addr_ph.
+fn a64_patch_data_ref(a: *mut Asm, idx: Int, data_off: Int) {
+    unsafe {
+        (*a).ref_off[idx] = data_off
+    }
+}
+
 // Materialize the absolute runtime address of code byte offset `code_off`
 // (ELF base + header + code offset) in `reg`. Used for closure-body and
 // top-level-function values. The emitted four-instruction movz/movk sequence

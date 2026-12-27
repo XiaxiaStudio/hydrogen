@@ -1,0 +1,1 @@
+fn main() { let b: Box<Int, Int> = Box::new(1) }

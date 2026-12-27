@@ -1,0 +1,4 @@
+fn main() {
+    let b: Box<fn (Int) -> Int> = Box::new(|x: Int| x)
+    println("{}", b)
+}

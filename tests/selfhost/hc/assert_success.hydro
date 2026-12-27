@@ -1,0 +1,17 @@
+// assert(cond) / assert(cond, msg): successful asserts return Unit and the
+// message expression is evaluated only when the condition is false.
+fn check(x: Int) {
+    assert(x > 0)
+}
+
+fn main() {
+    assert(true)
+    assert(1 + 1 == 2)
+    var x = 0
+    assert(true, { x += 1; "not shown" })
+    println("lazy={}", x)
+    check(3)
+    let ok = true
+    assert(ok, "ok message")
+    println("done")
+}

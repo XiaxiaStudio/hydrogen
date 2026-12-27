@@ -1,0 +1,6 @@
+// Array.insert panics with the reference out-of-bounds message.
+fn main() {
+    var a = [1, 2]
+    a.insert(3, 5)
+    println("{}", a)
+}

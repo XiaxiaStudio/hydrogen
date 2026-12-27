@@ -1,0 +1,6 @@
+// A dynamic format string with too many arguments panics at run time.
+fn main() {
+    let f = "{}"
+    let s = format(f, 1, 2)
+    println("after {}", s)
+}

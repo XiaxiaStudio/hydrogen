@@ -1,0 +1,1 @@
+operator '==' is not defined for Box<fn(Int) -> Int> and Box<fn(Int) -> Int>

@@ -1,0 +1,26 @@
+cell=Box(2) Box(1) get=2
+assign=Box(10) Box(30)
+param=99 caller=Box(P { x: 1, y: 2 })
+return=Box(8)
+getclone=Box(P { x: 5, y: 2 })
+new=Box(P { x: 8, y: 9 }) Box(P { x: 3, y: 4 })
+string=Box(world) Box(hello) eq=true
+float=Box(2.25) get=2.25 eq=true
+bool=Box(false) get=false
+nested=Box(Box(9)) Box(Box(1)) inner=Box(5)
+unit=Box(()) get=() eq=true
+unit2=Box(())
+array=Box([1, 2, 3, 4]) Box([1, 2, 3]) 4 eq=true
+field=Holder { tag: h, boxed: Box(P { x: 6, y: 7 }) } copy=Holder { tag: h, boxed: Box(P { x: 4, y: 5 }) }
+elem=[Box(P { x: 9, y: 9 }), Box(P { x: 2, y: 2 })] copy=[Box(P { x: 1, y: 1 }), Box(P { x: 2, y: 2 })]
+enum=One(Box(5)) Pair(Box(P { x: 7, y: 8 }), Box(P { x: 0, y: 0 })) Empty eq=true
+optbox=Box(None) none=true
+opt=Some(Box(9)) res=Ok(Box(10))
+alias=Box(P { x: 11, y: 12 })
+boxbox=Box(Box(42)) getget=42
+ptr=11 12
+fnbox=5
+hopt=HOpt { b: Box(None) }
+closure=50 cap=Box(60)
+sel=20
+str=Box(P { x: 1, y: 2 }) fmt=Box([3, 4])

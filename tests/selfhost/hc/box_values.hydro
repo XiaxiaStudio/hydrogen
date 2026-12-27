@@ -1,0 +1,134 @@
+// Built-in Box<T>: type aliases, expected-type inference, deep value semantics
+// on let/assign/parameter/return/field/element/enum/Option/Result copies,
+// get()/set(), structural equality, composite payloads, Box<Unit>, Box<fn>
+// values and Box formatting.
+struct P { x: Int, y: Int }
+struct Holder { tag: String, boxed: Box<P> }
+struct HOpt { b: Box<Option<Int>> }
+enum W { One(Box<Int>), Pair(Box<P>, Box<P>), Empty }
+type IP = Box<P>
+    type IB = Box<Int>
+
+    fn mutate_copy(p: IP) -> Int {
+    var local = p
+    local.set(P { x: 99, y: 99 })
+    return local.get().x
+}
+fn bump(b: IB) -> IB {
+    let v = b.get()
+    return Box::new(v + 1)
+}
+fn make_opt_box() -> Box<Option<Int>> {
+    return Box::new(Option::None)
+}
+fn make_holder() -> Holder {
+    return Holder { tag: "h", boxed: Box::new(P { x: 4, y: 5 }) }
+}
+fn make_opt() -> Option<Box<Int>> {
+    return Option::Some(Box::new(9))
+}
+fn make_res() -> Result<Box<Int>, String> {
+    return Result::Ok(Box::new(10))
+}
+fn unitfn() {}
+
+fn cell_ops() {
+    var a = Box::new(1)
+    let b = a
+    a.set(2)
+    println("cell={} {} get={}", a, b, a.get())
+    var c = Box::new(10)
+    var d = Box::new(20)
+    d = c
+    d.set(30)
+    println("assign={} {}", c, d)
+    var pb = Box::new(P { x: 1, y: 2 })
+    println("param={} caller={}", mutate_copy(pb), pb)
+    let original = bump(Box::new(7))
+    println("return={}", original)
+    var got = pb.get()
+    got.x = 5
+    pb.set(got)
+    println("getclone={}", pb)
+    var origin = Box::new(P { x: 0, y: 0 })
+    origin.set(P { x: 3, y: 4 })
+    println("new={} {}", Box::new(P { x: 8, y: 9 }), origin)
+    var s = Box::new("hello")
+    let sc = s
+    s.set("world")
+    println("string={} {} eq={}", s, sc, s == Box::new("world"))
+    var f = Box::new(1.5)
+    f.set(2.25)
+    println("float={} get={} eq={}", f, f.get(), f == Box::new(2.25))
+    var flag = Box::new(true)
+    flag.set(false)
+    println("bool={} get={}", flag, flag.get())
+    var bb = Box::new(Box::new(1))
+    let bbc = bb
+    var inner_mut = bb.get()
+    inner_mut.set(5)
+    bb.set(Box::new(9))
+    println("nested={} {} inner={}", bb, bbc, inner_mut)
+    var u: Box<Unit> = Box::new(unitfn())
+    let uc = u
+    u.set(unitfn())
+    println("unit={} get={} eq={}", u, u.get(), u == uc)
+    let ub = Box::new(unitfn())
+    println("unit2={}", ub)
+}
+
+fn aggregates() {
+    var ba = Box::new( [1, 2, 3])
+    let bac = ba
+    var inner = ba.get()
+    inner.push(4)
+    ba.set(inner)
+    var r = ba.get()
+    r.push(99)
+    println("array={} {} {} eq={}", ba, bac, ba.get().len(), ba == Box::new( [1, 2, 3, 4]))
+    var holder = make_holder()
+    let hcopy = holder
+    holder.boxed.set(P { x: 6, y: 7 })
+    println("field={} copy={}", holder, hcopy)
+    var arr = [Box::new(P { x: 1, y: 1 }), Box::new(P { x: 2, y: 2 })]
+    let arrc = arr
+    arr[0].set(P { x: 9, y: 9 })
+    println("elem={} copy={}", arr, arrc)
+    let w1 = W::One(Box::new(5))
+    let w2 = W::Pair(Box::new(P { x: 7, y: 8 }), Box::new(P { x: 0, y: 0 }))
+    println("enum={} {} {} eq={}", w1, w2, W::Empty, w1 == W::One(Box::new(5)))
+    let ob = make_opt_box()
+    println("optbox={} none={}", ob, ob.get().is_none())
+    let o = make_opt()
+    let r2 = make_res()
+    println("opt={} res={}", o, r2)
+    let alias: IP = Box::new(P { x: 11, y: 12 })
+    println("alias={}", alias)
+    let boxedbox: Box<Box<Int>> = Box::new(Box::new(42))
+    println("boxbox={} getget={}", boxedbox, boxedbox.get().get())
+    let fp: *const Box<P> = addr_of(alias)
+    unsafe { println("ptr={} {}", (*fp).get().x, (*fp).get().y) }
+}
+
+fn functions_and_closures() {
+    let f = |x: Int| x + 1
+    let fb: Box<fn (Int) -> Int> = Box::new(f)
+    let got = fb.get()
+    println("fnbox={}", got(4))
+    let holder = HOpt { b: Box::new(Option::None) }
+    println("hopt={}", holder)
+    var cap = Box::new(50)
+    let getter = || cap.get()
+    cap.set(60)
+    println("closure={} cap={}", getter(), cap)
+    let tree = Box::new(P { x: 20, y: 22 })
+    let selector = |p: *const Box<P>| unsafe { (*p).get().x }
+    println("sel={}", selector(addr_of(tree)))
+    println("str={} fmt={}", str(Box::new(P { x: 1, y: 2 })), format("{}", Box::new( [3, 4])))
+}
+
+fn main() {
+    cell_ops()
+    aggregates()
+    functions_and_closures()
+}

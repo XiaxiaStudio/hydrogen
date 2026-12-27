@@ -1,0 +1,6 @@
+// Array.remove panics with the reference out-of-bounds message.
+fn main() {
+    var a = [1, 2]
+    let v = a.remove(0 - 1)
+    println("{} {}", a, v)
+}

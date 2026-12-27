@@ -2,6 +2,20 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.7 M2 运行时与标准库扩展：Box<T>、聚合格式化、format/assert/read_line 与常用方法（2026-12-27）
+
+### Added / Changed
+
+- **Box<T>**：内置 `Box<T>`（类型/别名/字段/参数/返回/数组/Option/Result/枚举/指针）；`Box::new(v)`、`.get()`、`.set(v)`、深值语义克隆、经 Box 的递归值类型（如 `Node { next: Option<Box<Node>> }`）、相等、格式化与 GC 描述符；Box 常量仍不支持（const 仅 Int/Bool/String）。
+- **聚合格式化与 format()**：`str`/`{}` 对 Array/struct/enum/Option/Result/Unit/Box 的参考精确输出（嵌套/空/String/`<unprintable>` 函数值等）；`format(fmt, args...) -> String`（字面量编译期校验、动态运行时解析与参考 panic 文本、`{{`/`}}`）；`println/print/eprintln/eprint` 复用同一格式化。
+- **assert/read_line**：`assert(cond)`/`assert(cond, msg)`（默认 `assertion failed`、msg 仅失败时求值、panic exit 101）；`read_line() -> Option<String>`（仅剥 LF、保留 CR、EOF/空行/长行；`run_hc_checks.py` 新增 `.in` sidecar）。
+- **常用方法**：Array `is_empty/first/last/reverse/clear/insert/remove`；String `is_empty/trim/to_upper/chars`；Option/Result `expect`。未实现（参考同样无或后续）：Option `unwrap_or_else/filter/or`、Result `and_then/ok/err`、Array `for_each/fold/iter/next`、String `find/insert/remove/reverse`。
+- **测试**：新增 14 正夹具 + 29 负夹具（`tests/selfhost/hc/` 与 `negative/`；总计 128 正 + 55 负 + helpers + 2 examples）；`run_hc_checks.py` **754/754**（626+14×5+29×2）；`fmt --check selfhost/src tests/selfhost/hc` **207 文件**；M1 全语料 **1057/1057**（lexer 21/21、parser 4/4、AST 4/4、check 330+1057）；`run_tests.py` 618/618；`tooling` 46/46。
+- **完整前端**：`check_dump.hydro` 由 hc 编译为 **1,968,723 B、sha256 `6a8862b8160a04ea7021b0714e1dec40297bd54b5d3cedc9397a5a460fae3346`**；stage0 构建与 stage1 fixpoint hc 构建产物逐字节一致；官方 330/330 + 全语料 1057/1057 check JSON 逐字节一致（全语料 25.4s）。
+- **自编译与内存限制**：本机 8GB 内存下，参考编译器构建的 stage0 `hc_h` 编译当前 `hc.hydro` 峰值≈7.0GB（`hc_boot` 7,041,360kB anon-rss）被 OOM kill；因此本机验证采用**上一代 hc 引导**：task-75 `/tmp/hc_h3`（sha `35c9fff8…`）→ b1（2,068,687 B `bc876fa1…`，52.8s）→ b2（2,063,361 B `a84e3878…`，45.3s）→ b3（同 sha，45.7s）；**b2==b3 字节一致**，b3 编译 hello 正常；b2 构建 check_dump 与 stage0 hc 构建一致。`hc.hydro` 顶部增加内部引导标记 `//@hc-bootstrap-runtime-base-only-9f3c1a7e`（仅编译器源码自身触发 base-only runtime；所有用户程序仍得到完整 base+extension runtime）；标准参考 stage0 自编译链预计在更大内存 CI runner 验证。预编译二进制仍为 C++ 参考编译器。
+- **限制**：Box 常量、泛型 fn/struct/enum/impl、traits、Map/Set、FFI/线程、`read_line` 之外的 stdin/JSON 等仍缺；捕获/接收者推断基于 AST peek；保守 GC 256MiB 固定堆/单线程/raw_alloc 不作为根；指针布局/无 repr 等既有差异。
+- 发布：待 `v1.4.7` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.6 M2 语言扩展：闭包/函数类型与函数值、高阶调用与组合子（2026-12-27）
 
 ### Added / Changed

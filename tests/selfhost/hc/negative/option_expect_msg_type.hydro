@@ -1,0 +1,1 @@
+fn main() { let x: Option<Int> = Option::Some(1); println("{}", x.expect(2)) }

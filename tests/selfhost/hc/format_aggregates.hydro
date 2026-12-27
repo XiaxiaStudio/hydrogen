@@ -1,0 +1,69 @@
+// Exact reference aggregate formatting for str()/{}: Arrays, structs, enums,
+// Option/Result, Unit, Box, strings (raw, unquoted), empty/nested aggregates
+// and function fields rendered as <unprintable>.
+struct Empty {}
+struct P { x: Int, y: String, f: Float, b: Bool }
+struct F { f: fn (Int) -> Int }
+struct Boxed { tag: String, boxed: Box<P>, items: Array<Int> }
+enum E { U, V(Int), W(String, Int), Nested(P) }
+fn mk() {}
+
+fn scalars() {
+    println("ints={} {}", 42,-7)
+    println("bools={} {}", true, false)
+    println("floats={} {} {}", 1.5, 0.0 - 0.0, 0.25)
+    println("unit={} strunit={}", mk(), str(mk()))
+    println("str={} {}", "raw", str("raw"))
+    println("empty_str={}", "")
+}
+
+fn arrays() {
+    let ei: Array<Int> = []
+    let es: Array<String> = []
+    let en: Array<Array<Int>> = []
+    println("ints={} {} {}", [1, 2, 3], ei, [1])
+    println("strs={} {}", ["a", "b c", ""], es)
+    println("bools={}", [true, false])
+    println("floats={}", [1.5, 2.0])
+    println("nested={} {}", [ [1, 2], [], [3]], en)
+    println("boxes={} boxp={}", [Box::new(1)], [Box::new(P { x: 2, y: "s", f: 1.5, b: true })])
+}
+
+fn compounds() {
+    let onone: Option<Int> = Option::None
+    let r1: Result<Int, String> = Result::Ok(1)
+    let r2: Result<Int, String> = Result::Err("bad")
+    let uo: Option<Unit> = Option::Some(mk())
+    println("opt={} {} {} {}", Option::Some(1), onone, Option::Some(Option::Some("x")), uo)
+    println("res={} {}", r1, r2)
+    println("empty={} {}", Empty {}, str(Empty {}))
+    println("struct={}", P { x: -2, y: "hi", f: 0.25, b: false })
+    println("enum={} {} {} {}", E::U, E::V(3), E::W("z", 4), E::Nested(P { x: 1, y: "q", f: 1.0, b: true }))
+    println("box={}", Box::new(P { x: 1, y: "s", f: 1.5, b: true }))
+    println("boxed={}", Boxed { tag: "t", boxed: Box::new(P { x: 7, y: "v", f: 2.5, b: false }), items: [1, 2] })
+    println("deep={}", Option::Some( [E::W("k", 2), E::U]))
+    let fh = F { f: |x: Int| x + 1 }
+    println("fnfield={}", fh)
+    println("fnarr={}", [|x: Int| x, |x: Int| x + 1])
+}
+
+fn strings_and_streams() {
+    let a = [1, 2]
+    let p = P { x: 7, y: "v", f: 2.5, b: false }
+    println("concat={} {}", "a=" + str(a) + "!", "p=" + str(p))
+    println("strarr={} strstruct={}", str( ["x", "y"]), str(p))
+    println("multi={} {} {}", [1], Option::Some("s"), E::V(9))
+    print("printarr=")
+    print(a)
+    print("!")
+    println()
+    eprintln("eprint-err={} {}", p, [true, false])
+    println("after")
+}
+
+fn main() {
+    scalars()
+    arrays()
+    compounds()
+    strings_and_streams()
+}

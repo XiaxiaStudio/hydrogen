@@ -1,0 +1,14 @@
+list=Some(Box(Node { value: 4, next: Some(Box(Node { value: 3, next: Some(Box(Node { value: 2, next: Some(Box(Node { value: 1, next: Some(Box(Node { value: 0, next: None })) })) })) })) }))
+sum=10 eq=true
+head=4 next=3 copy_eq=true
+enum=Cons(1, Box(Cons(2, Box(Nil)))) eq=true
+closure=10
+nil=None sum=0
+tree=Some(Box(Tree { value: 8, left: Some(Box(Tree { value: 3, left: None, right: Some(Box(Tree { value: 6, left: None, right: None })) })), right: Some(Box(Tree { value: 10, left: None, right: Some(Box(Tree { value: 14, left: Some(Box(Tree { value: 13, left: None, right: None })), right: None })) })) }))
+sum=54 depth=4
+eq=true other=false
+root=8 left=3 right=3
+wrapped=Box(Some(Box(Tree { value: 8, left: Some(Box(Tree { value: 3, left: None, right: Some(Box(Tree { value: 6, left: None, right: None })) })), right: Some(Box(Tree { value: 10, left: None, right: Some(Box(Tree { value: 14, left: Some(Box(Tree { value: 13, left: None, right: None })), right: None })) })) })))
+forest=[Some(Box(Tree { value: 1, left: None, right: None })), None, Some(Box(Tree { value: 8, left: Some(Box(Tree { value: 3, left: None, right: Some(Box(Tree { value: 6, left: None, right: None })) })), right: Some(Box(Tree { value: 10, left: None, right: Some(Box(Tree { value: 14, left: Some(Box(Tree { value: 13, left: None, right: None })), right: None })) })) }))]
+forest_indep=54 99
+gc=true sum=800064850

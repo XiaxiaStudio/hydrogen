@@ -1,0 +1,13 @@
+fmt=a=1 b=two arr=[3, 4] box=Box(P { x: 5, y: six })
+esc={} x }{ x{y}z
+dyn=dyn Some(7) Err(e)
+bare=literal-no-placeholders
+onearg=plain
+nested=[1, 2]
+rawprint=braces {} kept
+braces {} kept
+dynprint=[1, 2] Box(s)
+cat=x=P { x: 3, y: q }
+lf={}=9 {
+dynlit=1 2
+mixed=1 [1, 2]

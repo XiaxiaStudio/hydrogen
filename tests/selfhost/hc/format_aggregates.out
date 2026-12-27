@@ -1,0 +1,27 @@
+ints=42 -7
+bools=true false
+floats=1.5 0 0.25
+unit=() strunit=()
+str=raw raw
+empty_str=
+ints=[1, 2, 3] [] [1]
+strs=[a, b c, ] []
+bools=[true, false]
+floats=[1.5, 2]
+nested=[[1, 2], [], [3]] []
+boxes=[Box(1)] boxp=[Box(P { x: 2, y: s, f: 1.5, b: true })]
+opt=Some(1) None Some(Some(x)) Some(())
+res=Ok(1) Err(bad)
+empty=Empty {} Empty {}
+struct=P { x: -2, y: hi, f: 0.25, b: false }
+enum=U V(3) W(z, 4) Nested(P { x: 1, y: q, f: 1, b: true })
+box=Box(P { x: 1, y: s, f: 1.5, b: true })
+boxed=Boxed { tag: t, boxed: Box(P { x: 7, y: v, f: 2.5, b: false }), items: [1, 2] }
+deep=Some([W(k, 2), U])
+fnfield=F { f: <unprintable> }
+fnarr=[<unprintable>, <unprintable>]
+concat=a=[1, 2]! p=P { x: 7, y: v, f: 2.5, b: false }
+strarr=[x, y] strstruct=P { x: 7, y: v, f: 2.5, b: false }
+multi=[1] Some(s) V(9)
+printarr=[1, 2]!
+after

@@ -1,0 +1,7 @@
+// A dynamic format string with too few arguments panics at run time.
+fn main() {
+    println("before")
+    let f = "{} {}"
+    println(f, 1)
+    println("after")
+}

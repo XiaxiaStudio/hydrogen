@@ -1,0 +1,30 @@
+// format() and dynamic-format print/println/eprintln: literal and variable
+// format strings, {{ / }} escapes, aggregate/Box arguments, nested format(),
+// single-argument strings printed verbatim, and format() identity behavior.
+struct P { x: Int, y: String }
+fn rerr() -> Result<Int, String> { return Result::Err("e") }
+
+fn main() {
+    let s = format("a={} b={} arr={} box={}", 1, "two", [3, 4], Box::new(P { x: 5, y: "six" }))
+    println("fmt={}", s)
+    println("esc={} {}", format("{{}} {} }}{{", "x"), format("x{{y}}z"))
+    let f = "dyn {} {}"
+    println("dyn={}", format(f, Option::Some(7), rerr()))
+    let bare = "literal-no-placeholders"
+    println("bare={}", format(bare))
+    println("onearg={}", format("plain"))
+    println("nested={}", format("{}", format("{}", [1, 2])))
+    let rawfmt = "braces {} kept"
+    println("rawprint={}", rawfmt)
+    println(rawfmt)
+    print("dynprint=")
+    print("{} {}", [1, 2], Box::new("s"))
+    println()
+    eprintln("dynerr={} {}", format("{}", true), ["e"])
+    println("cat={}", "x=" + format("{}", P { x: 3, y: "q" }))
+    let lf = "{{}}={} {{"
+    println("lf={}", format(lf, 9))
+    let lit = "{} {}"
+    println("dynlit={}", format(lit, 1, 2))
+    println("mixed={} {}", format("{}", 1), format("{}", [1, 2]))
+}

@@ -1,0 +1,6 @@
+// A failing assert() panics with the reference default message and exit 101.
+fn main() {
+    println("before")
+    assert(false)
+    println("after")
+}

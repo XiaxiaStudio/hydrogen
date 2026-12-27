@@ -1,0 +1,2 @@
+struct Node { next: Option<Array<Node>> }
+fn main() {}

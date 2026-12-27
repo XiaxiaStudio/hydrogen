@@ -12,11 +12,12 @@ check-corpus inputs:
   * builds the source with the reference compiler and runs it, checking the
     result against the case's .exit / .out / .err goldens (for the examples the
     goldens are tests/selfhost/hc/examples_fib.* and examples_fizzbuzz.*).
-    Optional fixture sidecars feed the process environment and CLI:
+    Optional fixture sidecars feed the process environment, CLI and stdin:
     <fixture>.args holds one CLI argument per line (passing no args when
-    absent), and <fixture>.env holds KEY=VALUE lines merged over the inherited
-    environment (passing the inherited environment when absent). Both the
-    reference and hc binaries receive the same args/env;
+    absent), <fixture>.env holds KEY=VALUE lines merged over the inherited
+    environment (passing the inherited environment when absent), and
+    <fixture>.in supplies raw stdin bytes (empty stdin when absent). Both the
+    reference and hc binaries receive the same args/env/stdin;
   * builds the source with the H compiler (hc_h) and validates that the output
     is a static aarch64-linux ELF64 executable (ET_EXEC, one PT_LOAD, no
     interpreter) with the executable bit set;
@@ -24,8 +25,8 @@ check-corpus inputs:
     the reference run;
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
-    adjacent `.needle` file (used for self/immutability, alias and
-    closure/function-type diagnostics).
+    adjacent `.needle` file (used for self/immutability, alias,
+    closure/function-type, Box, formatting and assert diagnostics).
 
 This slice of hc targets aarch64-linux only. On other hosts the script prints
 SKIP and exits 0.
@@ -136,9 +137,11 @@ def basic_elf_check(path: pathlib.Path) -> tuple[bool, str]:
 
 def run(cmd: list[str], *, timeout: float = 60.0,
         cwd: pathlib.Path = ROOT,
-        env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=timeout, cwd=str(cwd), env=env)
+        env: dict[str, str] | None = None,
+        input_data: bytes | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, input=input_data, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=timeout, cwd=str(cwd),
+                          env=env)
 
 
 def read_golden(path: pathlib.Path, default: bytes = b"") -> bytes:
@@ -242,7 +245,10 @@ def main() -> int:
                     if "=" in eline:
                         ekey, evalue = eline.split("=", 1)
                         run_env[ekey] = evalue
-            ref_run = run([str(ref_bin), *extra_args], timeout=30.0, cwd=work, env=run_env)
+            stdin_data = golden_base.with_suffix(".in")
+            input_bytes = stdin_data.read_bytes() if stdin_data.exists() else None
+            ref_run = run([str(ref_bin), *extra_args], timeout=30.0, cwd=work,
+                          env=run_env, input_data=input_bytes)
             golden_ok = (ref_run.returncode == expected_rc and ref_run.stdout == expected_out
                          and ref_run.stderr == expected_err)
             check(f"reference run of {label} matches .exit/.out/.err goldens", golden_ok,
@@ -262,7 +268,8 @@ def main() -> int:
             ok_elf, elf_detail = valid_hc_elf(hc_bin)
             check(f"hc_h output for {label} is a static executable aarch64 ELF", ok_elf, elf_detail)
 
-            hc_run = run([str(hc_bin), *extra_args], timeout=30.0, cwd=work, env=run_env)
+            hc_run = run([str(hc_bin), *extra_args], timeout=30.0, cwd=work,
+                         env=run_env, input_data=input_bytes)
             same = (hc_run.returncode == ref_run.returncode and hc_run.stdout == ref_run.stdout
                     and hc_run.stderr == ref_run.stderr)
             check(f"hc_h binary for {label} matches reference rc/stdout/stderr", same,

@@ -3,6 +3,14 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.7 M2：Box/聚合格式化/format/assert/read_line/常用方法（2026-12-27）
+
+- [x] 版本号同步 `1.4.6` → `1.4.7`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：Box<T>、聚合 str/{}/格式、format(fmt,args...)、assert、read_line、Array/String/Option/Result 常用方法；14 正 +29 负夹具；`hc.hydro` 14500 行、`a64.hydro` 673 行；内部引导标记。
+- [x] 验证：`run_hc_checks.py` **754/754**；fmt 207 文件；M1 全语料 **1057/1057**；`run_tests.py` 618/618、tooling 46/46；check_dump 1,968,723 B sha `6a8862b8…`（stage0/stage1 一致，330/330+1057/1057）；fixpoint b2==b3（2,063,361 B sha `a84e3878…`，45.3/45.7s；前代引导，8GB 本机 stage0 自编译 OOM）。
+- [ ] 发布：`v1.4.7` tag 触发 npm 1.4.7 provenance + GitHub Release（待验证）。
+- [ ] registry 安装验证：待 `v1.4.7` 发布后执行。
+
 ## 1.4.6 M2：闭包/函数值/组合子 + CI 前端门禁（2026-12-27）
 
 - [x] 版本号同步 `1.4.5` → `1.4.6`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

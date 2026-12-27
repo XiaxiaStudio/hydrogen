@@ -1,0 +1,14 @@
+// read_line() reads one line per call: strips '\n' only, keeps '\r', returns
+// Some("") for a blank line, returns the final unterminated line at EOF, and
+// returns None for every call after EOF.
+fn main() {
+    var i = 0
+    while i < 8 {
+        let line = read_line()
+        match line {
+            Option::Some(s) => println("{}:{}:{}", i, s, s.len())
+            Option::None => println("{}:none", i)
+        }
+        i += 1
+    }
+}
