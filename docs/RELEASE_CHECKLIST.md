@@ -9,9 +9,8 @@
 - [x] 扩展：Atomic*/Ordering/fence/compiler_fence、Mutex<T>/MutexGuard、RwLock<T>/读写 guards、Condvar、Once、now_ms/monotonic_ms/clock；18 正 +42 负夹具；`hc.hydro` 27161 行、`a64.hydro` 729 行、`hc_rt.hydro` 2517 行、`hc_runtime_src.hydro` 33 行/178.6KB。
 - [x] 验证：`run_hc_checks.py` **1437/1437**（`--compiler /tmp/hbuild1413/hydrogen`）；fmt 462（全仓 1316）；M1 语料 **1312/1312**；run_tests 618/618；tooling 46/46；check_dump 同 sha `9fb9d535…`（1,968,987 B，stage0/stage1 一致，330/330+1312/1312）；fixpoint fix1==fix2（2,648,745 B sha `70b45a2b…`，87.31s/87.23s；v1.4.12 种子同 sha 88.25s）；官方 bootstrap 门禁（v1.4.13 与 v1.4.12 种子）全通过。
 - [x] 上游原子/同步 11/11 运行夹具、累计目标 29/29、compile_fail 21/21 匹配。
-- [ ] 发布：`v1.4.14` tag 触发 npm 1.4.14 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
-- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
-- [ ] registry 安装验证：待 `v1.4.14` 发布后执行。
+- [x] 发布：tag `v1.4.14`（commit `5e74556`）触发 npm-publish run 52105086608 成功；`@xiaxia212/hydrogen@1.4.14`（latest、provenance，gitHead `5e745561…`）+ GitHub Release `v1.4.14` 附 tarball 与 `hc-aarch64-linux`（2,648,745 B `70b45a2b…`）；selfhost-checks run 52105078502 success（4m51s，v1.4.12 H bootstrap → stage1 门禁，330+1312）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1414 @xiaxia212/hydrogen@1.4.14` → version=1.4.14、hello 正常；`hc-aarch64-linux` 资产下载与 sha 核验通过；本地 `/tmp/hbuild1414/hydrogen` 618/618、tooling 46/46。
 
 ## 1.4.13 M2：线程与 Channel（2026-12-27）
 

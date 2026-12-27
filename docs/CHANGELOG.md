@@ -17,7 +17,7 @@
 - **测试**：18 正夹具 + 42 负夹具（145 新 fixture 文件，60 新 `.hydro`）；`run_hc_checks.py` **1437/1437**（1263+18×5+42×2）；fmt selfhost/src+tests/selfhost/hc **462**（全仓 1316）；M1 全语料 **1312/1312**（lexer 21/21、parser 4/4、AST 4/4、check 330+1312）；`run_tests.py` 618/618；tooling 46/46；diag 375；fuzz 300。上游原子/同步 11/11 运行夹具匹配；累计目标运行夹具 29/29（11 新 + thread/channel/iterator/dyn 18）；21/21 原子/同步 compile_fail 匹配。
 - **自编译/门禁**：v1.4.13 bootstrap `hc-aarch64-linux`（7b9572aa）→ **fix1==fix2 2,648,745 B、sha256 `70b45a2b3cfb15271fddc41cf00cc8a9eeeae1f914556611ed5acf9b31d3e282`**（87.31s/87.23s）；v1.4.12 固定种子 → 同 sha 88.25s（CI 兼容）；官方 `--hc /tmp/hc-aarch64-linux --with-stage1` 全通过（stage0/stage1 check_dump 同 sha `9fb9d5359e276e4fe84eba15bec0a0cecd8e37e6b323de295e78a2e0daebc570`，1,968,987 B，330+1312）。
 - **限制**：`#[panic_handler]`/`#[global_allocator]`/内建 `Allocator` trait/hooks 延后；锁 poisoning、timed Condvar wait、AtomicI*/AtomicPtr、wait/wake/fetch_min/max 不在参考面/范围外；`const Channel<T>`/`const JoinHandle` 仍不支持；无类型 `Mutex::new(Option::None)` 沿用既有 Option 推断文案差异；混合多 handles 结构格式化字段选择与参考有差异；线程栈保持映射；FFI、CLI/工具链、x86_64/Windows、M3 2.0 增量与既有预编译二进制为 C++ 参考等限制不变。
-- 发布：待 `v1.4.14` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+- **发布（2026-12-27）**：tag `v1.4.14`（commit `5e74556`）触发 npm-publish run 52105086608 成功：npm `@xiaxia212/hydrogen@1.4.14`（`latest=1.4.14`、SLSA provenance、gitHead `5e745561…`；安装验证 version=1.4.14、hello 正常）、GitHub Release `v1.4.14` 附 `xiaxia212-hydrogen-1.4.14.tgz` 与 `hc-aarch64-linux`（2,648,745 B，sha256 `70b45a2b…`）；selfhost-checks run 52105078502 success（4m51s：参考 stage0 构建 + M1/M2 hc 夹具 + v1.4.12 H bootstrap → stage1 门禁，330+1312 两阶段一致）。
 
 ## 1.4.13 M2 并发运行时：spawn/JoinHandle 与 Channel<T>（2026-12-27）
 
