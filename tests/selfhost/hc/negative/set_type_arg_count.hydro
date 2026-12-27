@@ -1,0 +1,1 @@
+fn main() -> Int { let s: Set<String, Int> = Set {}; return 0 }

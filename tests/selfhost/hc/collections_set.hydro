@@ -1,0 +1,55 @@
+struct Point { x: Int, y: Int }
+struct Wrap<T> { value: T }
+
+fn main() -> Int {
+    let s = Set { 3, 1, 2, 1 }
+    println(s)
+    println(s.len())
+    println(len(s))
+    println(s.is_empty())
+    println(s.contains(2))
+    println(s.contains(9))
+    println(s.values())
+    println(s == Set { 1, 2, 3 })
+    println(s == Set { 1, 2 })
+    println(Set { 1, 2, 2 } == Set { 2, 1 })
+    println(Set { 0.0 } == Set {-0.0 })
+    println(Set { 0.0 }.contains(-0.0))
+    let nan = 0.0 / 0.0
+    println(Set { nan, nan }.len())
+    println(Set { nan } == Set { nan })
+
+    var t: Set<Int> = Set::new()
+    println(t.is_empty())
+    println(t.insert(3))
+    println(t.insert(1))
+    println(t.insert(3))
+    println(t.insert(2))
+    println(t)
+    println(t.remove(1))
+    println(t.remove(9))
+    println(t)
+    t.clear()
+    println(t.is_empty())
+
+    var names = Set::new::<String>()
+    names.insert("b")
+    names.insert("a")
+    names.insert("b")
+    println(names)
+    println(names.values())
+
+    let pt = Point { x: 1, y: 2 }
+    let pts = Set { pt, Point { x: 1, y: 2 }, Point { x: 3, y: 4 } }
+    println(pts)
+    println(pts.contains(Point { x: 3, y: 4 }))
+    println(Set { [1, 2] })
+    println(Set { Box::new(1) })
+    println(Set { Map { 1: 2 } })
+    println(Set { 5, 6 }.iter().collect())
+    println(Set { 5, 6 }.into_iter().map(|x| x * 2).collect())
+    let w = Wrap { value: Set { 7, 8 } }
+    println(w)
+    println(Set::new::<Int>())
+    return 0
+}

@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let p: *const Int = 0 as *const Int;
+    println(Set { p });
+    return 0
+}

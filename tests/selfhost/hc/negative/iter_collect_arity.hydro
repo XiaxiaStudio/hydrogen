@@ -1,0 +1,1 @@
+fn main() -> Int { let x = [1].iter().collect(1); return 0 }

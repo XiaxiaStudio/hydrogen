@@ -1,0 +1,50 @@
+struct P { a: Int, b: String }
+
+fn pair(x: Int, y: String) -> IterPair<Int, String> {
+    return IterPair { first: x, second: y }
+}
+
+fn indexed(x: Int, y: String) -> Indexed<String> {
+    return Indexed { index: x, value: y }
+}
+
+fn main() -> Int {
+    let p = IterPair { first: 1, second: "a" }
+    let q = IterPair { first: 1, second: "a" }
+    let r = IterPair { first: 2, second: "b" }
+    println(p)
+    println(p == q)
+    println(p == r)
+    println(p.first)
+    println(p.second)
+    let i = Indexed { index: 3, value: 7 }
+    println(i)
+    println(i.index)
+    println(i.value)
+    println(i == Indexed { index: 3, value: 7 })
+    println(pair(5, "z"))
+    println(indexed(4, "w"))
+    let arr = [p, r]
+    println(arr)
+    println(arr[1].second)
+    match p {
+        IterPair { first: x, second: y } => println("{} {}", x, y)
+    }
+    match indexed(2, "q") {
+        Indexed { index: idx, value: val } => println("{} {}", idx, val)
+    }
+    let s = Set { p, r, p }
+    println(s)
+    let m = Map { 1: p, 2: r }
+    println(m)
+    let wrapped = Option::Some(IterPair { first: 7, second: "x" })
+    println(wrapped)
+    let res: Result<Indexed<String>, Int> = Result::Ok(Indexed { index: 9, value: "ok" })
+    println(res)
+    println( [1, 2, 3].iter().enumerate().zip( ["a", "b"].iter()).collect())
+    let boxed = Box::new(Indexed { index: 0, value: "boxed" })
+    println(boxed)
+    var pi = p
+    println(pi == p)
+    return 0
+}

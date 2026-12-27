@@ -1,0 +1,1 @@
+fn main() -> Int { let m = Map { 1: 2 }; m.insert(3, 4); return 0 }

@@ -1,0 +1,1 @@
+fn main() -> Int { var s = Set { 1 }; s.insert(); return 0 }

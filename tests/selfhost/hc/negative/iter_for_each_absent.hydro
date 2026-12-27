@@ -1,0 +1,1 @@
+fn main() -> Int { let x = [1].iter().for_each(|v| println(v)); return 0 }

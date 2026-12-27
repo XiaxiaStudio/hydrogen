@@ -1,0 +1,22 @@
+IterPair { first: 1, second: a }
+true
+false
+1
+a
+Indexed { index: 3, value: 7 }
+3
+7
+true
+IterPair { first: 5, second: z }
+Indexed { index: 4, value: w }
+[IterPair { first: 1, second: a }, IterPair { first: 2, second: b }]
+b
+1 a
+2 q
+Set([IterPair { first: 1, second: a }, IterPair { first: 2, second: b }])
+{1: IterPair { first: 1, second: a }, 2: IterPair { first: 2, second: b }}
+Some(IterPair { first: 7, second: x })
+Ok(Indexed { index: 9, value: ok })
+[IterPair { first: Indexed { index: 0, value: 1 }, second: a }, IterPair { first: Indexed { index: 1, value: 2 }, second: b }]
+Box(Indexed { index: 0, value: boxed })
+true

@@ -1,0 +1,2 @@
+struct Set { a: Int }
+fn main() -> Int { return 0 }

@@ -1,0 +1,74 @@
+struct Boxed<T> { value: T }
+struct PairSet<T> { items: Set<T> }
+struct Node { it: Iterator<Int>, name: String }
+
+fn set_len<T>(s: Set<T>) -> Int { return s.len() }
+fn set_values<T>(s: Set<T>) -> Array<T> { return s.values() }
+fn map_len<K, V>(m: Map<K, V>) -> Int { return m.len() }
+fn map_has<K, V>(m: Map<K, V>, k: K) -> Bool { return m.contains_key(k) }
+fn map_get<K, V>(m: Map<K, V>, k: K) -> Option<V> { return m.get(k) }
+fn iter_collect<T>(it: Iterator<T>) -> Array<T> { return it.collect() }
+fn iter_count<T>(it: Iterator<T>) -> Int { return it.count() }
+fn iter_rev<T>(it: Iterator<T>) -> Iterator<T> { return it.rev() }
+fn identity<T>(x: T) -> T { return x }
+fn wrap_iter<T>(it: Iterator<T>) -> Iterator<T> { return it.map(|x| x) }
+fn map_generic<T, U>(it: Iterator<T>, f: fn (T) -> U) -> Iterator<U> { return it.map(f) }
+fn filter_generic<T>(it: Iterator<T>, f: fn (T) -> Bool) -> Iterator<T> { return it.filter(f) }
+fn chain3<T>(a: Iterator<T>, b: Iterator<T>, c: Iterator<T>) -> Iterator<T> {
+    return a.chain(b).chain(c)
+}
+fn make_iter(n: Int) -> Iterator<Int> { return (0..n).iter().map(|x| x + 1) }
+fn first_of(it: Iterator<Int>) -> Option<Int> {
+    for x in it { return Option::Some(x) }
+    return Option::None
+}
+fn try_sum(it: Iterator<Int>) -> Option<Int> {
+    var it2 = it
+    let a = it2.next()?
+    let b = it2.next()?
+    return Option::Some(a + b)
+}
+
+fn main() -> Int {
+    let s = Set { 1, 2, 3 }
+    println(set_len(s))
+    println(set_values(s))
+    let m = Map { "a": 1, "b": 2 }
+    println(map_len(m))
+    println(map_has(m, "a"))
+    println(map_get(m, "b"))
+    println(iter_collect( [1, 2, 3].iter()))
+    println(iter_count( [4, 5].iter()))
+    println(iter_rev( [1, 2, 3].iter()).collect())
+    println(identity(s))
+    println(identity(m))
+    println(wrap_iter( [7, 8].iter()).collect())
+    println(map_generic( [1, 2].iter(), |x| x + 3).collect())
+    println(filter_generic( [1, 2, 3, 4].iter(), |x| x % 2 == 0).collect())
+    println(chain3( [1].iter(), [2].iter(), [3].iter()).collect())
+    println(make_iter(4).collect())
+    println(first_of( [7, 8].iter()))
+    let empty: Array<Int> = []
+    println(first_of(empty.iter()))
+    println(try_sum( [1, 2, 3].iter()))
+    let ps = PairSet { items: s }
+    println(ps)
+    let bx = Boxed { value: [1, 2].iter() }
+    println(bx.value.collect())
+    let boxed_set = Boxed { value: Set { 9, 8 } }
+    println(boxed_set)
+    let node = Node { it: (0..3).iter(), name: "n" }
+    println(node.name)
+    println(node.it.collect())
+    var holders: Array<Iterator<Int>> = [ [1, 2].iter(), [3, 4].iter()]
+    var holders_copy = holders
+    println("{} {} {}", holders[0].next().unwrap(), holders[1].next().unwrap(), holders_copy[0].next().unwrap())
+    holders[0] = [9].iter()
+    println("{} {}", holders[0].next().unwrap(), holders_copy[0].next().unwrap())
+    var opt: Option<Iterator<Int>> = Option::Some( (10..12).iter())
+    let opt_copy = opt
+    var iopt = opt.unwrap()
+    var icopy = opt_copy.unwrap()
+    println("{} {}", iopt.next().unwrap(), icopy.next().unwrap())
+    return 0
+}

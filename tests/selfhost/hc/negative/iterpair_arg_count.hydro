@@ -1,0 +1,1 @@
+fn main() -> Int { let p: IterPair<Int> = IterPair { first: 1, second: 2 }; return 0 }

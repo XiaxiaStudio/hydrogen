@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let m = Map { 1: [2, 3].iter() }
+    println(m)
+    return 0
+}

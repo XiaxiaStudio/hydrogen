@@ -3,6 +3,14 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.9 M2：Map/Set/Iterator（2026-12-27）
+
+- [x] 版本号同步 `1.4.8` → `1.4.9`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：Set/Map/Iterator 核心与适配器、IterPair/Indexed、集合字面量/方法/索引 lvalue/迭代器源/for-in、运行时按需 collection 扩展；6 正 +55 负夹具；`hc.hydro` 20766 行、`hc_runtime_src.hydro` 24 行/118.6KB。
+- [x] 验证：`run_hc_checks.py` **962/962**；fmt selfhost/src+tests/selfhost/hc 292（全仓 1146）；M1 全语料 **1142/1142**；`run_tests.py` 618/618；check_dump 同 sha `6a8862b8…`（1,968,723 B，stage0/stage1-fixpoint 一致，330/330+1142/1142）；fixpoint m1==m2==m3（2,327,129 B sha `76a2b503…`，68.5s/阶段；本机 8GB 自举 hc 256MiB 绝对路径自编译 OOM，相对路径正常，CI 标准链验证）。
+- [ ] 发布：`v1.4.9` tag 触发 npm 1.4.9 provenance + GitHub Release（待验证）。
+- [ ] registry 安装验证：待 `v1.4.9` 发布后执行。
+
 ## 1.4.8 M2：泛型单态化（2026-12-27）
 
 - [x] 版本号同步 `1.4.7` → `1.4.8`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

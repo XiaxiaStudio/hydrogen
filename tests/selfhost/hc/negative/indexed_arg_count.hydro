@@ -1,0 +1,1 @@
+fn main() -> Int { let p: Indexed<Int, Int> = Indexed { index: 1, value: 2 }; return 0 }

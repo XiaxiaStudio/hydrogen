@@ -1,0 +1,1 @@
+fn main() -> Int { let x = [1, 2].iter().filter_map(|v| Option::None); println(x); return 0 }

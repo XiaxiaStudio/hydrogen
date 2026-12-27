@@ -1,0 +1,1 @@
+fn main() -> Int { let x = [1, 2].iter().filter(|v| 1).collect(); return 0 }

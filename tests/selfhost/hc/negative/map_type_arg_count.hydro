@@ -1,0 +1,1 @@
+fn main() -> Int { let m: Map<Int> = Map {}; return 0 }

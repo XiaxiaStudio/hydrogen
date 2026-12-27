@@ -1,0 +1,1 @@
+fn main() -> Int { let m = Map { 1: "a" }; println(m["x"]); return 0 }

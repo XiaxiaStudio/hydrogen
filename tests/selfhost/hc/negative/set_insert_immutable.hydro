@@ -1,0 +1,1 @@
+fn main() -> Int { let s = Set { 1 }; s.insert(2); return 0 }

@@ -1,0 +1,2 @@
+struct N { s: Set<N> }
+fn main() -> Int { return 0 }

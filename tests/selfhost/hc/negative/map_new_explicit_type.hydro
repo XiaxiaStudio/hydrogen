@@ -1,0 +1,1 @@
+fn main() -> Int { let x = Map::new::<Int, Int>(); return 0 }

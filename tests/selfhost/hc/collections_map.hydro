@@ -1,0 +1,86 @@
+struct P { x: Int, y: Int }
+struct Wrap<T> { value: T }
+
+fn inc(x: Int) -> Int { return x + 1 }
+fn triple(x: Int) -> Int { return x * 3 }
+
+fn main() -> Int {
+    let m = Map { "b": 2, "a": 1, "c": 3 }
+    println(m)
+    println(m.len())
+    println(len(m))
+    println(m.is_empty())
+    println(m.get("a"))
+    println(m.get("zz"))
+    println(m.contains_key("c"))
+    println(m.contains_key("zz"))
+    println(m["b"])
+    println(m.keys())
+    println(m.values())
+    println(m == Map { "c": 3, "a": 1, "b": 2 })
+    println(m == Map { "a": 1 })
+
+    var d: Map<String, Int> = Map {}
+    println(d.is_empty())
+    println(d.insert("a", 1))
+    println(d.insert("b", 2))
+    println(d.insert("c", 3))
+    println(d.insert("d", 4))
+    println(d)
+    d["b"] = 20
+    println(d)
+    d["e"] = 5
+    println(d)
+    println(d.remove("a"))
+    println(d.remove("zz"))
+    println(d)
+    d["b"] += 5
+    d["e"] *= 2
+    println(d)
+    println(d["b"])
+    println(d.keys())
+    println(d.values())
+    d.clear()
+    println(d.is_empty())
+
+    let mixed = Map { 1: "int", 2: "two" }
+    println(mixed)
+    let fm = Map { 2.5: "float" }
+    println(fm)
+    println(fm.get(2.5))
+    let bm = Map { true: "bool" }
+    println(bm)
+    println(bm.get(true))
+    let sm = Map { "s": "string" }
+    println(sm)
+
+    var mp = Map { "p": P { x: 1, y: 2 }, "q": P { x: 3, y: 4 } }
+    mp["p"].x = 5
+    mp["p"].y += 3
+    println(mp)
+    println(mp["p"])
+    var mp_copy = mp
+    mp_copy["q"].x = 99
+    println(mp["q"].x)
+    println(mp_copy["q"].x)
+
+    var arr = Map { 1: [1, 2] }
+    arr[1].push(3)
+    println(arr)
+
+    let fnmap: Map<String, fn (Int) -> Int> = Map { "inc": inc, "triple": triple }
+    println(fnmap)
+    println(fnmap["inc"](5))
+    println(fnmap.get("triple").unwrap()(4))
+
+    println(Map { 1: Set { 2, 3 }, 4: Set { 5 } })
+    let nan = 0.0 / 0.0
+    println(Map { nan: 1 }.get(nan))
+    println(Map { 0.0: 1 } == Map {-0.0: 1 })
+    let w = Wrap { value: Map { 9: "x" } }
+    println(w)
+    println(Map { "k": 1 }.iter().collect())
+    println(Map { "k": 1 }.keys_iter().collect())
+    println(Map { "k": 1 }.values_iter().collect())
+    return 0
+}

@@ -1,0 +1,1 @@
+fn main() -> Int { println( [1].iter()); return 0 }

@@ -1,0 +1,1 @@
+fn main() -> Int { let x = Set::new::<Int>(1); return 0 }

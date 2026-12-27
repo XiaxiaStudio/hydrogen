@@ -2,6 +2,20 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.9 M2 集合与迭代器：Map<K,V>、Set<T>、Iterator<T>（2026-12-27）
+
+### Added / Changed
+
+- **Set<T>**：内建泛型类型/字面量 `Set {}`/`Set { ... }`、`Set::new()` 期望类型推断（`::<Int>` turbofish）；`insert/remove/contains/len/is_empty/clear/values/iter/into_iter`、`len(set)`；插入顺序确定性、无序结构相等（Float NaN 语义）、深克隆/GC/描述符、`Set([..])` 格式化；元素/键类型规则（Int/Float/Bool/String/Unit/struct/enum/Option/Result/Array/Map/Set 支持；function/Box/Iterator/handle 等拒绝）；递归值类型检查。
+- **Map<K,V>**：内建泛型类型/字面量 `Map {}`/`Map { k: v, ... }`；`insert/get/contains_key/remove/clear/keys/values/len/is_empty/iter/into_iter/keys_iter/values_iter`、`len(map)`；索引读写、复合赋值与字段 lvalue 变异（`m[k].field = ...`）、缺失 key panic；`IterPair<A,B>` 内建泛型 struct；结构相等/格式化/深克隆/GC；Map 可含闭包/函数值；键规则与递归检查。参考无 `Map::new`，hc 同样拒绝。
+- **Iterator<T>**：`.iter()/.into_iter()` 源覆盖 Array/String/Set/Map/range（快照语义）；`next`（可变接收者、临时值拒绝）、`collect`、`map/filter/filter_map/fold/reduce/count/any/all/find/skip/take/zip/enumerate`；`Indexed` 内建 struct；`for x in iterator`；惰性/短路/回调推断/值语义/闭包与函数值集成。参考无 `Iterator.for_each`，hc 同样拒绝。
+- **运行时**：源码扫描仅在用户源码使用 Set/Map/Iterator 或 `.iter/.into_iter` 时附加 collection 运行时扩展；普通程序保持 baseline 运行时，`check_dump` 哈希不变。
+- **测试**：6 正夹具（collections_set/map/iterator/iterpair_indexed/generics、map_panic）+ 55 负夹具；`run_hc_checks.py` **962/962**（822+6×5+55×2）；fmt selfhost/src+tests/selfhost/hc **292**、全仓 **1146** 文件；M1 全语料 **1142/1142**（lexer 21/21、parser 4/4、AST 4/4、check 330+1142）；`run_tests.py` 618/618。上游 collections/iterators_core/map_struct/map_fn/reduce_fn/set_basics/set_generics_iter/infer_literals 8 项匹配参考输出。
+- **自编译/前端**：`check_dump` 不变 **1,968,723 B、sha256 `6a8862b8…`**（stage0/stage1-fixpoint 一致；330+1142 差分通过）；自编译 fixpoint 由 1.4.8 fixpoint hc 引导：**m1==m2==m3 2,327,129 B、sha256 `76a2b50389cb878d1987ff1f7bca93a9b810310f41aaf0ba8f1fa6082d5dc678`**（68.51/68.58/68.57s；m3 编译 hello 正常）。
+- **本地内存边界**：自举 hc 的固定 256MiB GC heap 在**绝对路径**编译当前 hc.hydro 时可能 OOM（`panic: out of memory`）；相对路径自编译 fixpoint 正常，stage1-fixpoint hc 编译 check_dump 正常；本机 8GB 无法跑参考-built stage0 自编译（约 7.0GB OOM），CI 标准链验证。后续可评估增大自举编译器堆或降低编译期分配。
+- **限制**：const Set/Map 延后；`Array.map` 回调返回 Never 仍未支持；上游 iterators_consumers/for_control 依赖 Channel、iterators_semantics 依赖 trait、set_elements 依赖 const Set；traits/dyn/关联类型、FFI/线程、CLI/工具链、x86_64/Windows 与 M3 待做；保守 GC 256MiB/单线程/raw_alloc/指针布局/预编译二进制为 C++ 参考等既有差异不变。
+- 发布：待 `v1.4.9` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.8 M2 语言扩展：泛型函数/结构体/枚举/impl 单态化（2026-12-27）
 
 ### Added / Changed

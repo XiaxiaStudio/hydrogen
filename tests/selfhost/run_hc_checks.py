@@ -23,6 +23,12 @@ check-corpus inputs:
     interpreter) with the executable bit set;
   * runs the hc-produced binary and compares exit code, stdout and stderr with
     the reference run;
+  * fixtures also cover built-in Set<T>/Map<K,V>/Iterator<T> (including
+    IterPair/Indexed, lazy/snapshot adapter semantics, generic wrappers and
+    Map key-not-found runtime panics), with matching negative diagnostics for
+    collection type restrictions, method arity/mutability, Set::new/Map::new,
+    callback inference and formatting/equality rules. Constants of Set/Map
+    type remain intentionally deferred.
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
     adjacent `.needle` file (used for self/immutability, alias,

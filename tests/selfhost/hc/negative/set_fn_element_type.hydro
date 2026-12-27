@@ -1,0 +1,2 @@
+fn f(x: Int) -> Int { return x }
+fn main() -> Int { let s: Set<fn (Int) -> Int> = Set { f }; return 0 }

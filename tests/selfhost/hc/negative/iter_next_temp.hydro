@@ -1,0 +1,1 @@
+fn main() -> Int { let x = [1].iter().next().unwrap(); println(x); return 0 }

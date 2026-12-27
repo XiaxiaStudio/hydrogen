@@ -1,0 +1,1 @@
+fn main() -> Int { var m = Map { 1: 2 }; m.insert(1); return 0 }
