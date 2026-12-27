@@ -9,8 +9,8 @@
 - [x] 扩展：静态 traits/impl/default 方法/Self/泛型约束/关联类型与投影；a64 32 位代码缓冲；5 正 +40 负夹具；`hc.hydro` 23574 行、`a64.hydro` 676 行。
 - [x] 验证：`run_hc_checks.py` **1067/1067**；fmt selfhost/src+tests/selfhost/hc 334（全仓 1188）；M1 全语料 **1184/1184**；`run_tests.py` 618/618；check_dump 同 sha `6a8862b8…`（1,968,723 B，stage0/stage1 一致，330/330+1184/1184）；fixpoint g1==g2==g3（2,441,969 B sha `ef1d25eb…`，79/81s；新 hc 绝对路径自编译 77.85s 同 sha；旧 1.4.9 hc 经 inter2 5038a6bf… 过渡）；官方 stage0+stage1 门禁通过。
 - [x] 上游 trait 运行夹具 12/13 匹配（独立复测 12/12 PASS）；trait compile_fail needle 30/42。
-- [ ] 发布：`v1.4.10` tag 触发 npm 1.4.10 provenance + GitHub Release（待验证）。
-- [ ] registry 安装验证：待 `v1.4.10` 发布后执行。
+- [x] 发布：tag `v1.4.10`（commit `f9ff407`）触发 npm-publish run 52072670875 成功；`@xiaxia212/hydrogen@1.4.10`（latest、provenance，gitHead `f9ff407c…`）+ GitHub Release `v1.4.10` 附 tarball；selfhost-checks run 52072665362 success（标准 stage0 自编译链与 stage0/stage1 前端门禁）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1410 @xiaxia212/hydrogen@1.4.10` → version=1.4.10、hello 正常；本地 `/tmp/hbuild1410/hydrogen` 618/618、tooling 46/46。
 
 ## 1.4.9 M2：Map/Set/Iterator（2026-12-27）
 
