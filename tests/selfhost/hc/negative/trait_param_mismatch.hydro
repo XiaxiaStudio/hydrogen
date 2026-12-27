@@ -1,0 +1,4 @@
+trait A { fn a(self, x: Int) -> Int }
+struct P {}
+impl A for P { fn a(self, x: String) -> Int { 1 } }
+fn main() {}

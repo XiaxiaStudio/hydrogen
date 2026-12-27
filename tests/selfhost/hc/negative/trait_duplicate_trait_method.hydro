@@ -1,0 +1,5 @@
+trait A {
+    fn a(self)
+    fn a(self)
+}
+fn main() {}

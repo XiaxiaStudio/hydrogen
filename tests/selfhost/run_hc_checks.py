@@ -29,6 +29,17 @@ check-corpus inputs:
     collection type restrictions, method arity/mutability, Set::new/Map::new,
     callback inference and formatting/equality rules. Constants of Set/Map
     type remain intentionally deferred.
+  * fixtures cover static traits: trait declarations and impls for structs,
+    enums, primitives, String/Bool and built-in Box<T>; default methods and
+    overrides; generic bounds on functions, methods and impls; `Self`;
+    associated types, generic impl associated bindings, projections (local,
+    qualified, nested, in fields/aliases/signatures) with associated bounds;
+    negative diagnostics for missing/extra methods, signature mismatches,
+    bound violations, ambiguous methods/associated types, duplicate impls,
+    unknown traits, and recursive associated types. Supertraits, generic trait
+    declarations, associated type defaults and `dyn Trait` objects remain
+    deferred (the shared parser rejects the first three; hc rejects `dyn Trait`
+    with an explicit unsupported diagnostic) and are covered by negative tests.
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
     adjacent `.needle` file (used for self/immutability, alias,

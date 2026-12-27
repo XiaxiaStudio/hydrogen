@@ -1,0 +1,4 @@
+trait A { fn a(self) -> Int }
+struct P {}
+impl Nope for P {}
+fn main() {}

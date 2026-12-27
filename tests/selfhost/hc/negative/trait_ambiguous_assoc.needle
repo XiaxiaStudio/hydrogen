@@ -1,0 +1,1 @@
+ambiguous associated type 'X' for type 'P' (declared by traits 'A', 'B'); use '<P as Trait>::X'

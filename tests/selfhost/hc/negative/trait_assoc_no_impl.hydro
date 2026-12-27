@@ -1,0 +1,3 @@
+trait A { type Item; fn a(self) }
+struct P {}
+fn main() { let x: P::Item = 1; }

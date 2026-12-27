@@ -1,0 +1,3 @@
+trait A { fn a(self) -> Int }
+struct W<T: A> { v: T }
+fn main() {}

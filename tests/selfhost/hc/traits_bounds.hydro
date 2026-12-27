@@ -1,0 +1,102 @@
+trait Show {
+    fn show(self) -> String
+}
+
+trait Describe {
+    fn describe(self) -> String
+}
+
+trait Mapper {
+    fn value(self) -> Int
+    fn map_with<U>(self, f: fn (Int) -> U) -> U { f(self.value()) }
+    fn convert<U: Show>(self, f: fn (Int) -> U) -> String { "conv:" + f(self.value()).show() }
+    fn label<U: Show>(self, tag: String, x: U) -> String { tag + "=" + x.show() }
+}
+
+struct WrapBox<T> { value: T }
+struct Pair<A, B> { a: A, b: B }
+struct Inc { base: Int }
+struct Dec { base: Int }
+
+impl Show for Int {
+    fn show(self) -> String { "I" + str(self) }
+}
+
+impl Show for String {
+    fn show(self) -> String { "S" + self }
+}
+
+impl Show for Bool {
+    fn show(self) -> String { if self { "T" } else { "F" } }
+}
+
+impl <T: Show> Show for WrapBox<T> {
+    fn show(self) -> String { "WrapBox(" + self.value.show() + ")" }
+}
+
+impl <A: Show, B: Show> Show for Pair<A, B> {
+    fn show(self) -> String { self.a.show() + ":" + self.b.show() }
+}
+
+impl <T: Show> WrapBox<T> {
+    fn show_static(x: T) -> String { x.show() }
+    fn show_self(self) -> String { "self(" + self.value.show() + ")" }
+}
+
+impl <T: Show> Describe for Box<T> {
+    fn describe(self) -> String { "desc(" + self.get().show() + ")" }
+}
+
+impl Show for Inc {
+    fn show(self) -> String { "Inc" + str(self.base) }
+}
+
+impl Show for Dec {
+    fn show(self) -> String { "Dec" + str(self.base) }
+}
+
+impl Mapper for Inc {
+    fn value(self) -> Int { self.base }
+}
+
+impl Mapper for Dec {
+    fn value(self) -> Int { self.base }
+    fn map_with<U>(self, f: fn (Int) -> U) -> U { f(0 - self.base) }
+}
+
+fn show_twice<T: Show>(v: T) -> String { v.show() + " / " + v.show() }
+
+fn show_box<T: Show>(b: WrapBox<T>) -> String { b.show() }
+
+fn show_pair<A: Show, B: Show>(p: Pair<A, B>) -> String { p.show() }
+
+fn apply_twice<T: Mapper>(m: T, delta: Int) -> Int { m.map_with(|v| v + delta) }
+
+fn describe_inc<T: Mapper>(m: T) -> String { m.convert(|v| v * 3) }
+
+fn tag_it<T: Mapper>(m: T) -> String { m.label("v", m.value()) }
+
+fn main() -> Int {
+    println("{}", show_twice(4))
+    println("{}", show_twice("abc"))
+    println("{}", show_twice(false))
+    let b = WrapBox { value: 9 }
+    println("{}", b.show())
+    println("{}", show_box(b))
+    println("{}", WrapBox::show_static(5))
+    println("{}", WrapBox { value: "z" }.show_self())
+    let p = Pair { a: 1, b: "x" }
+    println("{}", p.show())
+    println("{}", show_pair(Pair { a: true, b: 3 }))
+    println("{}", Box::new(8).describe())
+    let inc = Inc { base: 6 }
+    println("{}", inc.map_with(|v| v * 10))
+    println("{}", apply_twice(inc, 2))
+    println("{}", describe_inc(inc))
+    println("{}", tag_it(inc))
+    let dec = Dec { base: 4 }
+    println("{}", dec.map_with(|v| v + 100))
+    println("{}", inc.convert(|v| v > 5))
+    println("{}", inc.label("n", "val"))
+    0
+}

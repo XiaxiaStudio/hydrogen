@@ -1,0 +1,4 @@
+trait A { type X; fn first(self) -> Option<Self::X> }
+struct P {}
+impl A for P { type X = Int; fn first(self) -> Self::X { 1 } }
+fn main() {}

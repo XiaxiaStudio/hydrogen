@@ -1,0 +1,4 @@
+trait Converter { fn convert<U>(self) -> Int }
+struct P {}
+impl Converter for P { fn convert<U>(self) -> Int { 1 } }
+fn main() { let d: dyn Converter = P {}; }

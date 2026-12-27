@@ -1,0 +1,4 @@
+trait A { fn a(self) -> Int }
+struct W<T> { v: T }
+impl <T: Nope> A for W<T> { fn a(self) -> Int { 1 } }
+fn main() {}

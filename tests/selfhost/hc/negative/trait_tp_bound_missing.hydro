@@ -1,0 +1,5 @@
+trait Show { fn show(self) -> String }
+trait A { fn a<U: Show>(self, u: U) -> String }
+struct P {}
+impl A for P { fn a<U>(self, u: U) -> String { "x" } }
+fn main() {}

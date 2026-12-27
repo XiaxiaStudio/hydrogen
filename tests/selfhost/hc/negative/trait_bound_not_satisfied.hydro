@@ -1,0 +1,4 @@
+trait Show { fn show(self) -> String }
+struct P { x: Int }
+fn f<T: Show>(x: T) { let s = x.show(); }
+fn main() { f(P { x: 1 }); }

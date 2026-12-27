@@ -1,0 +1,18 @@
+Point(2,3)
+Point(2,3)/Point(2,3)
+Hello, Point!
+Hi, Point
+Hello, Point!
+10
+Point(2,3) / Point(2,3)
+18
+Int:7
+Int:7/Int:7
+Hello, int:7!
+15
+str:hi / str:hi
+yes / yes
+green / green
+Hello, blue!
+inherent
+trait / trait

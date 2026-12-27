@@ -1,0 +1,6 @@
+trait A { type X; fn a(self) }
+trait B { type X; fn b(self) }
+struct P {}
+impl A for P { type X = Int; fn a(self) {} }
+impl B for P { type X = Int; fn b(self) {} }
+fn main() { let x: P::X = 1; }

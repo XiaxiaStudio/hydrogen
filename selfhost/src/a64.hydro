@@ -35,27 +35,24 @@ struct Asm {
 // ---------------------------------------------------------------------------
 
 // Current code offset (byte offset relative to the first code byte).
+// The code buffer stores one 32-bit instruction word per element so growth
+// stays compact (a byte-array buffer needs a 4x larger contiguous allocation
+// when the bootstrap compiler builds itself).
 fn a64_here(a: *mut Asm) -> Int {
-    return unsafe { (*a).code.len() }
+    return unsafe { (*a).code.len() * 4 }
 }
 
 // Append one 32-bit instruction word (little-endian) to the code buffer.
 fn a64_emit(a: *mut Asm, w: Int) {
     unsafe {
-        (*a).code.push(w & 255)
-        (*a).code.push( (w >> 8) & 255)
-        (*a).code.push( (w >> 16) & 255)
-        (*a).code.push( (w >> 24) & 255)
+        (*a).code.push(w)
     }
 }
 
 // Overwrite the instruction word at code offset `pos`.
 fn a64_write_word(a: *mut Asm, pos: Int, w: Int) {
     unsafe {
-        (*a).code[pos] = w & 255
-        (*a).code[pos + 1] = (w >> 8) & 255
-        (*a).code[pos + 2] = (w >> 16) & 255
-        (*a).code[pos + 3] = (w >> 24) & 255
+        (*a).code[pos / 4] = w
     }
 }
 
@@ -595,7 +592,7 @@ fn a64_put64(buf: *mut Array<Int>, off: Int, v: Int) {
 // 0x400000), flags R|X, so the image is a static ET_EXEC with no interpreter
 // and no section headers.
 unsafe fn a64_finish(a: *mut Asm, entry_off: Int) -> String {
-    let code_len = (*a).code.len()
+    let code_len = (*a).code.len() * 4
     let data = (*a).data
     let data_base = ( (A64_HDR_SIZE + code_len + 7) / 8) * 8
     let total = data_base + data.len()
@@ -647,17 +644,23 @@ unsafe fn a64_finish(a: *mut Asm, entry_off: Int) -> String {
         j += 1
     }
     out += hstring
-    // Code bytes, converted to String in chunks to keep concatenation linear.
+    // Code bytes (one 32-bit word per element, emitted little-endian),
+    // converted to String in chunks to keep concatenation linear.
+    let nwords = (*a).code.len()
     var ci = 0
-    while ci < code_len {
+    while ci < nwords {
         var chunk = ""
         var k = ci
-        var stop = ci + 512
-        if stop > code_len {
-            stop = code_len
+        var stop = ci + 128
+        if stop > nwords {
+            stop = nwords
         }
         while k < stop {
-            chunk += A64_BYTE_CHARS[ (*a).code[k]]
+            let w = (*a).code[k]
+            chunk += A64_BYTE_CHARS[w & 255]
+            chunk += A64_BYTE_CHARS[ (w >> 8) & 255]
+            chunk += A64_BYTE_CHARS[ (w >> 16) & 255]
+            chunk += A64_BYTE_CHARS[ (w >> 24) & 255]
             k += 1
         }
         out += chunk

@@ -1,0 +1,1 @@
+type 'P' does not implement trait 'Show' required by 'T'

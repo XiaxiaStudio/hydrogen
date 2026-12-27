@@ -1,0 +1,1 @@
+trait 'Show' cannot be used as a type; use 'dyn Show'

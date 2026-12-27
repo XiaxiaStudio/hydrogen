@@ -215,10 +215,11 @@
 //     Polymorphic method recursion uses the same nesting limit 32 with the
 //     `native backend: generic method instantiation type is nested too deeply
 //     (limit 32); recursive polymorphic recursion is not supported`
-//     diagnostic. Trait declarations/impls and trait bounds remain rejected
-//     (trait declarations fail up front with `trait declarations and trait
-//     impls are not supported in this slice`; bounds without a declared trait
-//     report `unknown trait 'X'`).
+//     diagnostic. Trait declarations/impls (including default methods, generic
+//     impl/method bounds, `Self`, and associated types/projections) are
+//     supported with static dispatch; unknown traits in bounds report
+//     `unknown trait 'X'`. Dynamic trait objects (`dyn Trait`) remain rejected
+//     with `dyn trait objects are not supported in this slice`.
 //   * generic declaration checking: generic function/method signatures, impl
 //     targets and bodies, and generic struct/enum field/variant types are
 //     typechecked at declaration time even when never instantiated. Bodies are
@@ -646,14 +647,13 @@
 //     rejects non-exhaustive matches at compile time).
 //
 // Deliberately unsupported (reported as errors, never silently miscompiled):
-//   traits / trait declarations / trait impls and trait bounds against declared
-//   traits (declarations are rejected up front; unknown traits in bounds give
-//   `unknown trait`), `where` clauses, const generics and generic type alias
-//   declarations (the shared parser rejects these), dynamic trait objects
-//   (`dyn Trait`), associated types/projections, inherent impls on
-//   builtins/primitives, the `Self` type, generic closures with their own type
-//   parameter lists, explicit method/type-path turbofish syntax (parser
-//   rejects), maps/sets,
+//   dynamic trait objects (`dyn Trait`), supertraits / generic trait
+//   declarations / associated type defaults (the shared parser rejects these),
+//   `where` clauses, const generics and generic type alias declarations, and
+//   trait declarations with generic parameters, inherent impls on
+//   builtins/primitives, `Self` outside trait impl/default contexts, generic
+//   closures with their own type parameter lists, explicit method/type-path
+//   turbofish syntax (parser rejects), `const` Set/Map (task limitation),
 //   non-pointer/Int casts (e.g. Bool/String<->Int or Float<->Int casts; use
 //   int()/to_int()/to_float()), non-range/array `for` loops (e.g.
 //   `for c in "abc"` over String), builtins beyond the list above, Unit
@@ -817,6 +817,22 @@ import "a64.hydro"
 import "hc_rt.hydro"
 import "hc_runtime_src.hydro"
 
+// Generic parameter list: names plus per-parameter trait bounds (flat trait-id
+// storage; bstart/bcount are indexed parallel to names). Used by generic
+// functions/methods/impls and trait method declarations.
+struct GParams {
+    names: Array<String>,
+    bstart: Array<Int>,
+    bcount: Array<Int>,
+    bounds: Array<Int>,
+}
+
+// Result of matching a trait impl target against a concrete type.
+struct HcTraitMatch {
+    ok: Bool,
+    args: Array<Int>,
+}
+
 // ---------------------------------------------------------------------------
 // Type tags used by the small type checker
 // ---------------------------------------------------------------------------
@@ -851,6 +867,7 @@ const HC_TY_OPAQUE = 16
 const HC_TY_MAP = 17
 const HC_TY_SET = 18
 const HC_TY_ITER = 19
+const HC_TY_PROJECTION = 20
 // Runtime type-descriptor kinds (must match hc_runtime_src.hydro).
 const HC_DESC_INT = 1
 const HC_DESC_BOOL = 2
@@ -894,6 +911,43 @@ struct PatBind {
 // depth-first relative to the importing file, deduplicated by lexically
 // normalized absolute path, and merged into one flat program before parsing
 // (H imports share one flat namespace).
+// Parse result without the token array or a copied string table. The string
+// table is referenced by a raw pointer into the parser's Array<String> so the
+// long-lived Compiler does not deep-copy every interned identifier and literal;
+// the interior pointer keeps the array and its Strings marked by the GC.
+struct HcParsed {
+    ok: Bool,
+    err_line: Int,
+    err_col: Int,
+    err_message: String,
+    root: Int,
+    arena: *mut Int,
+    arena_cap: Int,
+    strings_ptr: *const String,
+    strings_len: Int,
+    floats: Array<Float>,
+}
+
+fn hc_parse_root(text: String) -> HcParsed {
+    let out = parse_source(text)
+    var sp: *const String = 0 as *const String
+    if out.strings.len() > 0 {
+        sp = unsafe { addr_of(out.strings[0]) }
+    }
+    return HcParsed {
+        ok: out.ok,
+        err_line: out.err_line,
+        err_col: out.err_col,
+        err_message: out.err_message,
+        root: out.root,
+        arena: out.arena,
+        arena_cap: out.arena_cap,
+        strings_ptr: sp,
+        strings_len: out.strings.len(),
+        floats: out.floats,
+    }
+}
+
 struct HcImportList {
     paths: Array<String>,
     lines: Array<Int>,
@@ -930,7 +984,8 @@ struct Compiler {
     asm: Asm,
     arena: *mut Int,
     root: Int,
-    strings: Array<String>,
+    strings_ptr: *const String,
+    strings_len: Int,
     // Float literal values from the parser side table; EK_FLOAT_LIT carries an
     // index into this array, which hc_float_bits turns into target bits.
     floats: Array<Float>,
@@ -1111,6 +1166,73 @@ struct Compiler {
     col_dispatch_handled: Int,
     col_dispatch_ret: Int,
     iter_cb_mode: Int,
+    // Trait declarations/impls (static dispatch): trait metadata, associated
+    // types, generic bounds on functions/methods/impls, and symbolic
+    // projection types for generic declaration validation.
+    trait_names: Array<String>,
+    trait_decls: Array<Int>,
+    trait_assoc_start: Array<Int>,
+    trait_assoc_count: Array<Int>,
+    trait_m_start: Array<Int>,
+    trait_m_count: Array<Int>,
+    trait_assoc_names: Array<String>,
+    trait_assoc_bstart: Array<Int>,
+    trait_assoc_bcount: Array<Int>,
+    trait_assoc_bounds: Array<Int>,
+    trait_m_names: Array<String>,
+    trait_m_nodes: Array<Int>,
+    trait_m_has_body: Array<Bool>,
+    trait_m_pstart: Array<Int>,
+    trait_m_pcount: Array<Int>,
+    trait_m_params: Array<String>,
+    trait_m_bstart: Array<Int>,
+    trait_m_bcount: Array<Int>,
+    trait_m_bounds: Array<Int>,
+    timpl_trait: Array<Int>,
+    timpl_decls: Array<Int>,
+    timpl_target_nodes: Array<Int>,
+    timpl_params: Array<String>,
+    timpl_pstart: Array<Int>,
+    timpl_pcount: Array<Int>,
+    timpl_bstart: Array<Int>,
+    timpl_bcount: Array<Int>,
+    timpl_bounds: Array<Int>,
+    timpl_assoc_names: Array<String>,
+    timpl_assoc_nodes: Array<Int>,
+    timpl_assoc_start: Array<Int>,
+    timpl_assoc_count: Array<Int>,
+    timpl_base_names: Array<String>,
+    timpl_base_kinds: Array<Int>,
+    gfn_bstart: Array<Int>,
+    gfn_bcount: Array<Int>,
+    gfn_bounds: Array<Int>,
+    mtmpl_impl_bstart: Array<Int>,
+    mtmpl_impl_bcount: Array<Int>,
+    mtmpl_impl_bounds: Array<Int>,
+    mtmpl_m_bstart: Array<Int>,
+    mtmpl_m_bcount: Array<Int>,
+    mtmpl_m_bounds: Array<Int>,
+    opaque_bstart: Array<Int>,
+    opaque_bcount: Array<Int>,
+    opaque_bounds: Array<Int>,
+    infer_bstart: Array<Int>,
+    infer_bcount: Array<Int>,
+    infer_bounds: Array<Int>,
+    proj_trait: Array<Int>,
+    proj_assoc: Array<String>,
+    proj_active_trait: Array<Int>,
+    proj_active_base: Array<Int>,
+    proj_active_assoc: Array<String>,
+    cur_trait_ctx: Int,
+    cur_timpl_ctx: Int,
+    fn_trait_ctx: Array<Int>,
+    fn_timpl_ctx: Array<Int>,
+    trait_dispatch_handled: Int,
+    trait_dispatch_ret: Int,
+    trait_choice_nodes: Array<Int>,
+    trait_choice_traits: Array<Int>,
+    pat_ti: Int,
+    pat_args: Array<Int>,
     rt_alloc: Int,
     rt_raw_alloc: Int,
     rt_raw_free: Int,
@@ -1185,37 +1307,107 @@ unsafe fn hc_fail_node(c: *mut Compiler, node: Int, msg: String) {
 // unification, and generic type instantiation.
 // ---------------------------------------------------------------------------
 
-// Collect and validate a generic parameter list. Returns the parameter names
-// in source order (empty on error). Bounds are deferred unsupported traits.
-unsafe fn hc_gparams_collect(c: *mut Compiler, list_node: Int) -> Array<String> {
-    var names: Array<String> = []
+// Reject #[link_name] on declarations other than extern functions.
+unsafe fn hc_reject_link_hook(c: *mut Compiler, hooks: Int, fallback: Int) -> Bool {
+    if hooks != 0 && ast_get( (*c).arena, hooks, HK_LINK_COUNT) != 0 {
+        let l = ast_get( (*c).arena, hooks, HK_LINK_LOC_LINE)
+        let co = ast_get( (*c).arena, hooks, HK_LINK_LOC_COL)
+        if l > 0 {
+            hc_fail(c, l, co, "attribute '#[link_name]' is only supported on extern functions")
+        } else {
+            hc_fail_node(c, fallback, "attribute '#[link_name]' is only supported on extern functions")
+        }
+        return false
+    }
+    return true
+}
+
+// Read one interned source string through the compiler's raw string-table
+// pointer (see HcParsed).
+unsafe fn hc_str(c: *mut Compiler, idx: Int) -> String {
+    return unsafe {*( (*c).strings_ptr.byte_add(idx * 8)) }
+}
+
+// Find a declared trait by name, or -1.
+unsafe fn hc_find_trait(c: *mut Compiler, name: String) -> Int {
+    var i = 0
+    while i < (*c).trait_names.len() {
+        if (*c).trait_names[i] == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Collect and validate a generic parameter list with trait bounds.
+unsafe fn hc_gparams_collect(c: *mut Compiler, list_node: Int) -> GParams {
+    var out = GParams { names: [], bstart: [], bcount: [], bounds: [] }
     let arena = (*c).arena
     var cur = list_node
     while cur != 0 {
         let tp = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
-        let pname = (*c).strings[ast_get(arena, tp, TP_NAME)]
+        let pname = hc_str(c, ast_get(arena, tp, TP_NAME))
         if hc_reserved_type_name(pname) {
             hc_fail_node(c, tp, "type parameter name '" + pname + "' is reserved")
-            return names
+            return out
         }
         var j = 0
-        while j < names.len() {
-            if names[j] == pname {
+        while j < out.names.len() {
+            if out.names[j] == pname {
                 hc_fail_node(c, tp, "duplicate type parameter '" + pname + "'")
-                return names
+                return out
             }
             j += 1
         }
+        out.bstart.push(out.bounds.len())
+        var bc = 0
         let bcur = ast_get(arena, tp, TP_BOUNDS)
-        if bcur != 0 {
-            let bname = (*c).strings[ast_get(arena, bcur, L_VALUE)]
-            hc_fail_node(c, tp, "unknown trait '" + bname + "'")
-            return names
+        var bn = bcur
+        while bn != 0 {
+            let bname = hc_str(c, ast_get(arena, bn, L_VALUE))
+            let tid = hc_find_trait(c, bname)
+            if tid < 0 {
+                hc_fail_node(c, tp, "unknown trait '" + bname + "'")
+                return out
+            }
+            out.bounds.push(tid)
+            bc += 1
+            bn = ast_get(arena, bn, L_NEXT)
         }
-        names.push(pname)
+        out.bcount.push(bc)
+        out.names.push(pname)
     }
-    return names
+    return out
+}
+
+// First generic parameter node carrying a bound, or 0.
+unsafe fn hc_gparams_first_bound_node(c: *mut Compiler, list_node: Int) -> Int {
+    let arena = (*c).arena
+    var cur = list_node
+    while cur != 0 {
+        let tp = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        if ast_get(arena, tp, TP_BOUNDS) != 0 {
+            return tp
+        }
+    }
+    return 0
+}
+
+// True when any generic parameter in `list_node` carries a trait bound.
+unsafe fn hc_gparams_have_bounds(c: *mut Compiler, list_node: Int) -> Bool {
+    let arena = (*c).arena
+    var cur = list_node
+    while cur != 0 {
+        let tp = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        if ast_get(arena, tp, TP_BOUNDS) != 0 {
+            return true
+        }
+    }
+    return false
 }
 
 unsafe fn hc_find_gstruct(c: *mut Compiler, name: String) -> Int {
@@ -1281,11 +1473,27 @@ unsafe fn hc_active_type_param(c: *mut Compiler, name: String) -> Int {
 }
 
 unsafe fn hc_new_infer_var(c: *mut Compiler) -> Int {
+    let ii = (*c).infer_bstart.len()
     (*c).ty_kind.push(HC_TY_INFER)
     (*c).ty_a.push(-1)
-    (*c).ty_b.push(0)
+    (*c).ty_b.push(ii)
+    (*c).infer_bstart.push( (*c).infer_bounds.len())
+    (*c).infer_bcount.push(0)
     (*c).ty_infer_count = (*c).ty_infer_count + 1
     return (*c).ty_kind.len() - 1
+}
+
+// Create an inference variable carrying template trait bounds.
+unsafe fn hc_new_infer_b(c: *mut Compiler, bounds: Array<Int>) -> Int {
+    let v = hc_new_infer_var(c)
+    let ii = (*c).ty_b[v]
+    var i = 0
+    while i < bounds.len() {
+        (*c).infer_bounds.push(bounds[i])
+        (*c).infer_bcount[ii] = (*c).infer_bcount[ii] + 1
+        i += 1
+    }
+    return v
 }
 
 unsafe fn hc_ty_resolve(c: *mut Compiler, t: Int) -> Int {
@@ -1331,6 +1539,9 @@ unsafe fn hc_ty_has_infer(c: *mut Compiler, t: Int) -> Bool {
         return false
     }
     if k == HC_TY_SET || k == HC_TY_ITER {
+        return hc_ty_has_infer(c, (*c).ty_a[r])
+    }
+    if k == HC_TY_PROJECTION {
         return hc_ty_has_infer(c, (*c).ty_a[r])
     }
     if k == HC_TY_FUNCTION {
@@ -1401,6 +1612,9 @@ unsafe fn hc_ty_has_unresolved(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_SET || k == HC_TY_ITER {
         return hc_ty_has_unresolved(c, (*c).ty_a[r])
     }
+    if k == HC_TY_PROJECTION {
+        return hc_ty_has_unresolved(c, (*c).ty_a[r])
+    }
     if k == HC_TY_FUNCTION {
         let sig = (*c).ty_a[r]
         let ps = (*c).fty_pstart[sig]
@@ -1467,6 +1681,9 @@ unsafe fn hc_ty_occurs(c: *mut Compiler, vf: Int, ty: Int) -> Bool {
         return hc_ty_occurs(c, v, (*c).ty_a[r]) || hc_ty_occurs(c, v, (*c).ty_b[r])
     }
     if k == HC_TY_SET || k == HC_TY_ITER {
+        return hc_ty_occurs(c, v, (*c).ty_a[r])
+    }
+    if k == HC_TY_PROJECTION {
         return hc_ty_occurs(c, v, (*c).ty_a[r])
     }
     if k == HC_TY_FUNCTION {
@@ -1568,6 +1785,14 @@ unsafe fn hc_ty_unify(c: *mut Compiler, a: Int, b: Int) -> Bool {
         return false
     }
     if ka == HC_TY_ARRAY || ka == HC_TY_OPTION || ka == HC_TY_BOX || ka == HC_TY_SET || ka == HC_TY_ITER {
+        return hc_ty_unify(c, (*c).ty_a[ra], (*c).ty_a[rb])
+    }
+    if ka == HC_TY_PROJECTION {
+        let pa = (*c).ty_b[ra]
+        let pb = (*c).ty_b[rb]
+        if (*c).proj_trait[pa] != (*c).proj_trait[pb] || (*c).proj_assoc[pa] != (*c).proj_assoc[pb] {
+            return false
+        }
         return hc_ty_unify(c, (*c).ty_a[ra], (*c).ty_a[rb])
     }
     if ka == HC_TY_MAP {
@@ -1715,6 +1940,18 @@ unsafe fn hc_ty_force_resolve(c: *mut Compiler, t: Int) -> Int {
         let a = hc_ty_force_resolve(c, (*c).ty_a[r])
         if a != (*c).ty_a[r] {
             return hc_ty_iter(c, a)
+        }
+        return r
+    }
+    if k == HC_TY_PROJECTION {
+        let a = hc_ty_force_resolve(c, (*c).ty_a[r])
+        if a != (*c).ty_a[r] {
+            let pi = (*c).ty_b[r]
+            let ak = hc_ty_kind(c, a)
+            if ak != HC_TY_INFER && ak != HC_TY_OPAQUE && ak != HC_TY_PROJECTION && ak != HC_TY_ERR {
+                return hc_projection_normalize(c, a, (*c).proj_trait[pi], (*c).proj_assoc[pi], 1, 1)
+            }
+            return hc_ty_projection_id(c, a, (*c).proj_trait[pi], (*c).proj_assoc[pi])
         }
         return r
     }
@@ -2021,7 +2258,7 @@ unsafe fn hc_instantiate_gstruct(c: *mut Compiler, tmpl: Int, args: Array<Int>, 
     while cur != 0 && ok {
         let fnode = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
-        let fname = (*c).strings[ast_get(arena, fnode, SF_NAME)]
+        let fname = hc_str(c, ast_get(arena, fnode, SF_NAME))
         var seen = start
         while seen < (*c).field_names.len() {
             if (*c).field_names[seen] == fname {
@@ -2119,7 +2356,7 @@ unsafe fn hc_instantiate_genum(c: *mut Compiler, tmpl: Int, args: Array<Int>, li
     while vcur != 0 && ok {
         let vnode = ast_get(arena, vcur, L_VALUE)
         vcur = ast_get(arena, vcur, L_NEXT)
-        let vname = (*c).strings[ast_get(arena, vnode, EV_NAME)]
+        let vname = hc_str(c, ast_get(arena, vnode, EV_NAME))
         var seen = vstart
         while seen < (*c).variant_names.len() {
             if (*c).variant_names[seen] == vname {
@@ -2225,6 +2462,10 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
     }
     if k == HC_TY_ITER {
         return "Iterator<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
+    }
+    if k == HC_TY_PROJECTION {
+        let pi = (*c).ty_b[rt]
+        return hc_ty_name(c, (*c).ty_a[rt]) + "::" + (*c).proj_assoc[pi]
     }
     if k == HC_TY_FUNCTION {
         let sig = (*c).ty_a[rt]
@@ -2700,13 +2941,13 @@ unsafe fn hc_peek_type_node(c: *mut Compiler, node: Int) -> Int {
         if pt == HC_TY_ERR || !hc_ty_supported_payload(c, pt) {
             return HC_TY_ERR
         }
-        let pname = (*c).strings[ast_get(arena, node, TY_NAME)]
+        let pname = hc_str(c, ast_get(arena, node, TY_NAME))
         return hc_ty_pointer(c, pt, pname == "mut")
     }
     if ast_get(arena, node, TY_KIND) != TK_NAMED {
         return HC_TY_ERR
     }
-    let name = (*c).strings[ast_get(arena, node, TY_NAME)]
+    let name = hc_str(c, ast_get(arena, node, TY_NAME))
     let targs = ast_get(arena, node, TY_ARGS)
     let active0 = hc_active_type_param(c, name)
     if active0 != HC_TY_ERR {
@@ -2850,7 +3091,7 @@ unsafe fn hc_peek_block_type(c: *mut Compiler, block: Int) -> Int {
         cur = ast_get(arena, cur, L_NEXT)
         let kind = ast_get(arena, snode, SM_KIND)
         if kind == SK_LET || kind == SK_VAR {
-            let sname = (*c).strings[ast_get(arena, snode, SM_NAME)]
+            let sname = hc_str(c, ast_get(arena, snode, SM_NAME))
             let ann = ast_get(arena, snode, SM_TYPE_ANN)
             var vty = HC_TY_ERR
             if ann != 0 {
@@ -2896,7 +3137,7 @@ unsafe fn hc_peek_pat_bindings(c: *mut Compiler, pat: Int, ty: Int) -> Bool {
     }
     let k = ast_get(arena, pat, PT_KIND)
     if k == PK_BINDING {
-        let name = (*c).strings[ast_get(arena, pat, PT_NAME)]
+        let name = hc_str(c, ast_get(arena, pat, PT_NAME))
         (*c).locals.push(LocalVar { name: name, ty: ty, slot: 0, mutable: false, captured: false })
         return true
     }
@@ -2907,7 +3148,7 @@ unsafe fn hc_peek_pat_bindings(c: *mut Compiler, pat: Int, ty: Int) -> Bool {
         return true
     }
     if k == PK_ENUM_VARIANT {
-        let path = (*c).strings[ast_get(arena, pat, PT_PATH)]
+        let path = hc_str(c, ast_get(arena, pat, PT_PATH))
         let cpath = hc_canonical_builtin_path(c, path)
         let args = ast_get(arena, pat, PT_ARGS)
         let argc = ast_list_len(arena, args)
@@ -2957,7 +3198,7 @@ unsafe fn hc_peek_pat_bindings(c: *mut Compiler, pat: Int, ty: Int) -> Bool {
         }
         let si = hc_ty_struct_index(c, ty)
         let sname = (*c).struct_names[si]
-        let pname = (*c).strings[ast_get(arena, pat, PT_NAME)]
+        let pname = hc_str(c, ast_get(arena, pat, PT_NAME))
         var ok = pname == sname
         if !ok {
             let pai = hc_find_alias(c, pname)
@@ -2972,7 +3213,7 @@ unsafe fn hc_peek_pat_bindings(c: *mut Compiler, pat: Int, ty: Int) -> Bool {
         while cur != 0 {
             let sf = ast_get(arena, cur, L_VALUE)
             cur = ast_get(arena, cur, L_NEXT)
-            let fname = (*c).strings[ast_get(arena, sf, SPF_NAME)]
+            let fname = hc_str(c, ast_get(arena, sf, SPF_NAME))
             let fi = hc_find_struct_field(c, si, fname)
             if fi < 0 {
                 return false
@@ -2994,7 +3235,7 @@ unsafe fn hc_peek_place_type(c: *mut Compiler, node: Int) -> Int {
     }
     let k = ast_get(arena, node, EX_KIND)
     if k == EK_IDENT {
-        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let name = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         let li = hc_find_local(c, name)
         if li >= 0 {
             return (*c).locals[li].ty
@@ -3004,7 +3245,7 @@ unsafe fn hc_peek_place_type(c: *mut Compiler, node: Int) -> Int {
     if k == EK_FIELD {
         let bty = hc_peek_place_type(c, ast_get(arena, node, EX_A))
         if hc_ty_is_struct(c, bty) {
-            let fi = hc_type_field_index(c, bty, (*c).strings[ast_get(arena, node, EX_OP)])
+            let fi = hc_type_field_index(c, bty, hc_str(c, ast_get(arena, node, EX_OP)))
             if fi >= 0 {
                 return hc_type_field_type(c, bty, fi)
             }
@@ -3024,7 +3265,7 @@ unsafe fn hc_peek_place_type(c: *mut Compiler, node: Int) -> Int {
         }
         return HC_TY_ERR
     }
-    if k == EK_UNARY && (*c).strings[ast_get(arena, node, EX_OP)] == "*" {
+    if k == EK_UNARY && hc_str(c, ast_get(arena, node, EX_OP)) == "*" {
         let pt = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
         if hc_ty_is_pointer(c, pt) {
             return hc_ty_pointee(c, pt)
@@ -3048,7 +3289,7 @@ unsafe fn hc_peek_lambda_fn_type(c: *mut Compiler, node: Int, expected_params: A
     while pcur != 0 {
         let lp = ast_get(arena, pcur, L_VALUE)
         pcur = ast_get(arena, pcur, L_NEXT)
-        let pname = (*c).strings[ast_get(arena, lp, LP_NAME)]
+        let pname = hc_str(c, ast_get(arena, lp, LP_NAME))
         var dup = false
         var j = 0
         while j < pnames.len() {
@@ -3147,7 +3388,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_FLOAT
     }
     if k == EK_IDENT {
-        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let name = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         if name.contains("::") {
             var phead0 = ""
             var ptail0 = ""
@@ -3188,7 +3429,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_ERR
     }
     if k == EK_BINARY {
-        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let op = hc_str(c, ast_get(arena, node, EX_OP))
         let lt = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
         let rt = hc_peek_expr_type(c, ast_get(arena, node, EX_B))
         if op == "&&" || op == "||" {
@@ -3243,7 +3484,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         return hc_peek_lambda_fn_type(c, node, no_params, HC_TY_ERR)
     }
     if k == EK_UNARY {
-        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let op = hc_str(c, ast_get(arena, node, EX_OP))
         let ot = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
         if op == "*" {
             if hc_ty_is_pointer(c, ot) {
@@ -3274,7 +3515,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
     if k == EK_FIELD {
         let bty = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
         if hc_ty_is_struct(c, bty) {
-            let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+            let fname = hc_str(c, ast_get(arena, node, EX_OP))
             let fi = hc_type_field_index(c, bty, fname)
             if fi >= 0 {
                 return hc_type_field_type(c, bty, fi)
@@ -3299,7 +3540,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         return hc_peek_type_node(c, ast_get(arena, node, EX_CAST_TYPE))
     }
     if k == EK_STRUCT_INIT {
-        let name = (*c).strings[ast_get(arena, node, EX_OP)]
+        let name = hc_str(c, ast_get(arena, node, EX_OP))
         if name.contains("::") {
             return HC_TY_ERR
         }
@@ -3329,7 +3570,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             }
             return HC_TY_ERR
         }
-        let name = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
+        let name = hc_str(c, ast_get(arena, callee, EX_STR_VALUE))
         if !name.contains("::") {
             let cli = hc_find_local(c, name)
             if cli >= 0 {
@@ -3379,7 +3620,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             }
             return HC_TY_ERR
         }
-        if name.contains("::") {
+        if name.contains("::") && !(name == "Box::new" && hc_builtin_box_available(c)) {
             var pqhead0 = ""
             var pqtail0 = ""
             if hc_path_split(c, name, addr_of_mut(pqhead0), addr_of_mut(pqtail0)) {
@@ -3445,7 +3686,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_ERR
     }
     if k == EK_METHOD_CALL {
-        let mname = (*c).strings[ast_get(arena, node, EX_OP)]
+        let mname = hc_str(c, ast_get(arena, node, EX_OP))
         if (mname == "iter" || mname == "into_iter") && ast_get(arena, node, EX_A) != 0 && ast_kind(arena, ast_get(arena, node, EX_A)) == NK_EXPR && ast_get(arena, ast_get(arena, node, EX_A), EX_KIND) == EK_RANGE {
             return hc_ty_iter(c, HC_TY_INT)
         }
@@ -3465,7 +3706,19 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             if gmi >= 0 && (*c).mtmpl_has_self[gmi] {
                 return hc_peek_generic_instance_method_type(c, node, rty, gmi)
             }
+            if (*c).trait_names.len() > 0 {
+                let tr = hc_peek_trait_method_type(c, node, rty, mname)
+                if tr != HC_TY_ERR {
+                    return tr
+                }
+            }
             return HC_TY_ERR
+        }
+        if (*c).trait_names.len() > 0 && !hc_ty_is_map(c, rty) && !hc_ty_is_set(c, rty) && !hc_ty_is_iter(c, rty) && !hc_builtin_method_precedence(c, rty, mname) {
+            let tr = hc_peek_trait_method_type(c, node, rty, mname)
+            if tr != HC_TY_ERR {
+                return tr
+            }
         }
         if hc_ty_is_box(c, rty) {
             if mname == "get" {
@@ -4011,6 +4264,129 @@ unsafe fn hc_ty_iter(c: *mut Compiler, elem: Int) -> Int {
     return (*c).ty_kind.len() - 1
 }
 
+// Intern a symbolic associated-type projection (raw; normalization happens in
+// hc_type_of_projection when the base type is concrete).
+unsafe fn hc_ty_projection_id(c: *mut Compiler, base: Int, tid: Int, assoc: String) -> Int {
+    let b = hc_ty_resolve(c, base)
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_PROJECTION && (*c).ty_a[i] == b {
+            let pi = (*c).ty_b[i]
+            if (*c).proj_trait[pi] == tid && (*c).proj_assoc[pi] == assoc {
+                return i
+            }
+        }
+        i += 1
+    }
+    let pi = (*c).proj_trait.len()
+    (*c).proj_trait.push(tid)
+    (*c).proj_assoc.push(assoc)
+    (*c).ty_kind.push(HC_TY_PROJECTION)
+    (*c).ty_a.push(b)
+    (*c).ty_b.push(pi)
+    return (*c).ty_kind.len() - 1
+}
+
+unsafe fn hc_ty_is_projection(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_PROJECTION
+}
+
+unsafe fn hc_ty_is_opaque(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_OPAQUE
+}
+
+// Global associated-type entry index for trait `tid`, or -1.
+unsafe fn hc_trait_has_assoc(c: *mut Compiler, tid: Int, name: String) -> Int {
+    if tid < 0 || tid >= (*c).trait_names.len() {
+        return -1
+    }
+    let st = (*c).trait_assoc_start[tid]
+    let cnt = (*c).trait_assoc_count[tid]
+    var i = 0
+    while i < cnt {
+        if (*c).trait_assoc_names[st + i] == name {
+            return st + i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Global trait-method entry index for trait `tid`, or -1.
+unsafe fn hc_trait_find_method(c: *mut Compiler, tid: Int, name: String) -> Int {
+    if tid < 0 || tid >= (*c).trait_names.len() {
+        return -1
+    }
+    let st = (*c).trait_m_start[tid]
+    let cnt = (*c).trait_m_count[tid]
+    var i = 0
+    while i < cnt {
+        if (*c).trait_m_names[st + i] == name {
+            return st + i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Trait impl associated binding global index, or -1.
+unsafe fn hc_find_timpl_assoc(c: *mut Compiler, ti: Int, name: String) -> Int {
+    let st = (*c).timpl_assoc_start[ti]
+    let cnt = (*c).timpl_assoc_count[ti]
+    var i = 0
+    while i < cnt {
+        if (*c).timpl_assoc_names[st + i] == name {
+            return st + i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Number of trait bounds attached to an opaque type or projection type.
+unsafe fn hc_ty_bound_count(c: *mut Compiler, ty: Int) -> Int {
+    let rt = hc_ty_resolve(c, ty)
+    let k = hc_ty_kind(c, rt)
+    if k == HC_TY_OPAQUE {
+        let oi = (*c).ty_b[rt]
+        return (*c).opaque_bcount[oi]
+    }
+    if k == HC_TY_INFER {
+        let ii = (*c).ty_b[rt]
+        return (*c).infer_bcount[ii]
+    }
+    if k == HC_TY_PROJECTION {
+        let pi = (*c).ty_b[rt]
+        let ga = hc_trait_has_assoc(c, (*c).proj_trait[pi], (*c).proj_assoc[pi])
+        if ga >= 0 {
+            return (*c).trait_assoc_bcount[ga]
+        }
+    }
+    return 0
+}
+
+// Trait id of bound `bi` attached to an opaque/projection type.
+unsafe fn hc_ty_bound_at(c: *mut Compiler, ty: Int, bi: Int) -> Int {
+    let rt = hc_ty_resolve(c, ty)
+    let k = hc_ty_kind(c, rt)
+    if k == HC_TY_OPAQUE {
+        let oi = (*c).ty_b[rt]
+        return (*c).opaque_bounds[ (*c).opaque_bstart[oi] + bi]
+    }
+    if k == HC_TY_INFER {
+        let ii = (*c).ty_b[rt]
+        return (*c).infer_bounds[ (*c).infer_bstart[ii] + bi]
+    }
+    if k == HC_TY_PROJECTION {
+        let pi = (*c).ty_b[rt]
+        let ga = hc_trait_has_assoc(c, (*c).proj_trait[pi], (*c).proj_assoc[pi])
+        if ga >= 0 {
+            return (*c).trait_assoc_bounds[ (*c).trait_assoc_bstart[ga] + bi]
+        }
+    }
+    return -1
+}
+
 unsafe fn hc_ty_iterpair(c: *mut Compiler, a: Int, b: Int, line: Int, col: Int) -> Int {
     let gsi = hc_find_gstruct(c, "IterPair")
     if gsi < 0 {
@@ -4062,7 +4438,7 @@ unsafe fn hc_ty_iter_elem(c: *mut Compiler, t: Int) -> Int {
 
 unsafe fn hc_ty_map_key_ok(c: *mut Compiler, k: Int) -> Bool {
     let kk = hc_ty_kind(c, k)
-    if kk == HC_TY_INT || kk == HC_TY_FLOAT || kk == HC_TY_BOOL || kk == HC_TY_STRING || kk == HC_TY_INFER || kk == HC_TY_OPAQUE {
+    if kk == HC_TY_INT || kk == HC_TY_FLOAT || kk == HC_TY_BOOL || kk == HC_TY_STRING || kk == HC_TY_INFER || kk == HC_TY_OPAQUE || kk == HC_TY_PROJECTION {
         return true
     }
     return false
@@ -4087,7 +4463,7 @@ unsafe fn hc_ty_set_elem_ok(c: *mut Compiler, ty: Int, depth: Int) -> Bool {
         return true
     }
     let k = hc_ty_kind(c, ty)
-    if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER || k == HC_TY_INFER || k == HC_TY_OPAQUE {
+    if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION {
         return true
     }
     if k == HC_TY_FUNCTION || k == HC_TY_ITER || k == HC_TY_NEVER || k == HC_TY_ERR {
@@ -4165,7 +4541,7 @@ unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT {
         return true
     }
-    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER {
         return true
     }
     return false
@@ -4557,6 +4933,10 @@ unsafe fn hc_type_of_named(c: *mut Compiler, name: String, targs: Int, line: Int
     if ai >= 0 {
         return hc_alias_type(c, ai, line, col)
     }
+    if hc_find_trait(c, name) >= 0 {
+        hc_fail(c, line, col, "trait '" + name + "' cannot be used as a type; use 'dyn " + name + "'")
+        return HC_TY_ERR
+    }
     hc_fail(c, line, col, "unknown type '" + name + "'")
     return HC_TY_ERR
 }
@@ -4596,6 +4976,13 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         }
         return hc_ty_function(c, param_types, rty)
     }
+    if ast_get( (*c).arena, node, TY_KIND) == TK_PROJECTION {
+        return hc_type_of_projection(c, node, ast_line( (*c).arena, node), ast_col( (*c).arena, node))
+    }
+    if ast_get( (*c).arena, node, TY_KIND) == TK_DYN {
+        hc_fail(c, line, col, "dyn trait objects are not supported in this slice")
+        return HC_TY_ERR
+    }
     if ast_get( (*c).arena, node, TY_KIND) == TK_POINTER {
         let pargs = ast_get( (*c).arena, node, TY_ARGS)
         if pargs == 0 || ast_list_len( (*c).arena, pargs) != 1 {
@@ -4611,14 +4998,14 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
             hc_fail(c, line, col, "unsupported pointer pointee type " + hc_ty_name(c, pointee) + ": pointer targets must be Int, Bool, String, Array<T>, Option<T>, Result<T, E>, declared structs, declared enums or other raw pointers in this slice")
             return HC_TY_ERR
         }
-        let pname = (*c).strings[ast_get( (*c).arena, node, TY_NAME)]
+        let pname = hc_str(c, ast_get( (*c).arena, node, TY_NAME))
         return hc_ty_pointer(c, pointee, pname == "mut")
     }
     if ast_get( (*c).arena, node, TY_KIND) != TK_NAMED {
         hc_fail(c, line, col, "unsupported type: only Int, Bool, String, Unit, Array<T>, Option<T>, Result<T, E>, fn(...) -> ... and raw pointer types are supported in this slice")
         return HC_TY_ERR
     }
-    let name = (*c).strings[ast_get( (*c).arena, node, TY_NAME)]
+    let name = hc_str(c, ast_get( (*c).arena, node, TY_NAME))
     let targs = ast_get( (*c).arena, node, TY_ARGS)
     return hc_type_of_named(c, name, targs, line, col)
 
@@ -4937,6 +5324,1115 @@ unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
 // collected. Pass 1 reserves names and type IDs (so forward references between
 // declarations work); pass 2 resolves field/variant types; pass 3 rejects
 // recursive value types.
+// ---------------------------------------------------------------------------
+// Static traits: declaration and trait-impl metadata registration
+// ---------------------------------------------------------------------------
+
+// Collect trait declarations (names, associated types, method declarations and
+// method-level generic bounds). Bodies and signatures are validated later once
+// all declarations are known.
+unsafe fn hc_register_traits(c: *mut Compiler) -> Bool {
+    let arena = (*c).arena
+    let root = (*c).root
+    // Pass 1: reserve every trait name so bounds and associated-type bounds can
+    // refer to traits declared later.
+    var cur = ast_get(arena, root, PROG_TRAITS)
+    while cur != 0 {
+        let d = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let name = hc_str(c, ast_get(arena, d, TR_NAME))
+        let line = ast_line(arena, d)
+        let col = ast_col(arena, d)
+        if !hc_reject_link_hook(c, ast_get(arena, d, TR_HOOKS), d) {
+            return false
+        }
+        if hc_reserved_type_name(name) {
+            hc_fail(c, line, col, "trait name '" + name + "' is reserved")
+            return false
+        }
+        if hc_find_trait(c, name) >= 0 {
+            hc_fail(c, line, col, "duplicate type name '" + name + "'")
+            return false
+        }
+        let tid = (*c).trait_names.len()
+        (*c).trait_names.push(name)
+        (*c).trait_decls.push(d)
+        (*c).trait_assoc_start.push( (*c).trait_assoc_names.len())
+        (*c).trait_assoc_count.push(0)
+        (*c).trait_m_start.push( (*c).trait_m_names.len())
+        (*c).trait_m_count.push(0)
+        let _tid = tid
+    }
+    // Pass 2: associated types and methods per trait.
+    var ti = 0
+    while ti < (*c).trait_names.len() {
+        let tname = (*c).trait_names[ti]
+        let d = (*c).trait_decls[ti]
+        let astart = (*c).trait_assoc_names.len()
+        var an = ast_get(arena, d, TR_ASSOC_TYPES)
+        while an != 0 {
+            let anode = ast_get(arena, an, L_VALUE)
+            an = ast_get(arena, an, L_NEXT)
+            let aname = hc_str(c, ast_get(arena, anode, AT_NAME))
+            var seen = astart
+            while seen < (*c).trait_assoc_names.len() {
+                if (*c).trait_assoc_names[seen] == aname {
+                    hc_fail_node(c, anode, "duplicate associated type '" + aname + "' in trait '" + tname + "'")
+                    return false
+                }
+                seen += 1
+            }
+            (*c).trait_assoc_names.push(aname)
+            (*c).trait_assoc_bstart.push( (*c).trait_assoc_bounds.len())
+            var bc = 0
+            var bn = ast_get(arena, anode, AT_BOUNDS)
+            while bn != 0 {
+                let bname = hc_str(c, ast_get(arena, bn, L_VALUE))
+                bn = ast_get(arena, bn, L_NEXT)
+                let btid = hc_find_trait(c, bname)
+                if btid < 0 {
+                    hc_fail_node(c, anode, "unknown trait '" + bname + "' in bound of associated type '" + aname + "'")
+                    return false
+                }
+                (*c).trait_assoc_bounds.push(btid)
+                bc += 1
+            }
+            (*c).trait_assoc_bcount.push(bc)
+        }
+        (*c).trait_assoc_start[ti] = astart
+        (*c).trait_assoc_count[ti] = (*c).trait_assoc_names.len() - astart
+        let mstart = (*c).trait_m_names.len()
+        var mn = ast_get(arena, d, TR_METHODS)
+        while mn != 0 {
+            let mnode = ast_get(arena, mn, L_VALUE)
+            mn = ast_get(arena, mn, L_NEXT)
+            let mname = hc_str(c, ast_get(arena, mnode, FN_NAME))
+            var seenm = mstart
+            while seenm < (*c).trait_m_names.len() {
+                if (*c).trait_m_names[seenm] == mname {
+                    hc_fail_node(c, mnode, "duplicate method '" + mname + "' in trait '" + tname + "'")
+                    return false
+                }
+                seenm += 1
+            }
+            // Trait methods must take self as their first parameter.
+            let pfirst = ast_get(arena, mnode, FN_PARAMS)
+            var first_ok = false
+            if pfirst != 0 {
+                let pnode0 = ast_get(arena, pfirst, L_VALUE)
+                if ast_get(arena, pnode0, PARAM_IS_SELF) != 0 {
+                    first_ok = true
+                }
+            }
+            if !first_ok {
+                hc_fail_node(c, mnode, "trait method '" + mname + "' must take self as its first parameter")
+                return false
+            }
+            // Validate method parameter names/types annotations locally.
+            var pcur = ast_get(arena, mnode, FN_PARAMS)
+            var pidx = 0
+            var pnames: Array<String> = []
+            while pcur != 0 {
+                let pnode = ast_get(arena, pcur, L_VALUE)
+                pcur = ast_get(arena, pcur, L_NEXT)
+                if ast_get(arena, pnode, PARAM_IS_SELF) != 0 {
+                    if pidx != 0 {
+                        hc_fail_node(c, pnode, "self must be the first parameter")
+                        return false
+                    }
+                } else {
+                    let pn = hc_str(c, ast_get(arena, pnode, PARAM_NAME))
+                    if pn == "self" {
+                        hc_fail_node(c, pnode, "self must be written without a type annotation")
+                        return false
+                    }
+                    var dup = false
+                    var pi2 = 0
+                    while pi2 < pnames.len() {
+                        if pnames[pi2] == pn {
+                            dup = true
+                        }
+                        pi2 += 1
+                    }
+                    if dup {
+                        hc_fail_node(c, pnode, "duplicate parameter '" + pn + "'")
+                        return false
+                    }
+                    pnames.push(pn)
+                }
+                pidx += 1
+            }
+            let mtplist = ast_get(arena, mnode, FN_TYPE_PARAMS)
+            var mgp = GParams { names: [], bstart: [], bcount: [], bounds: [] }
+            if mtplist != 0 {
+                mgp = hc_gparams_collect(c, mtplist)
+                if (*c).failed {
+                    return false
+                }
+            }
+            (*c).trait_m_names.push(mname)
+            (*c).trait_m_nodes.push(mnode)
+            var hb = false
+            if ast_get(arena, mnode, FN_BODY) != 0 {
+                hb = true
+            }
+            (*c).trait_m_has_body.push(hb)
+            (*c).trait_m_pstart.push( (*c).trait_m_params.len())
+            (*c).trait_m_pcount.push(mgp.names.len())
+            var mi2 = 0
+            while mi2 < mgp.names.len() {
+                (*c).trait_m_params.push(mgp.names[mi2])
+                (*c).trait_m_bstart.push( (*c).trait_m_bounds.len())
+                (*c).trait_m_bcount.push(mgp.bcount[mi2])
+                var bi2 = 0
+                while bi2 < mgp.bcount[mi2] {
+                    (*c).trait_m_bounds.push(mgp.bounds[mgp.bstart[mi2] + bi2])
+                    bi2 += 1
+                }
+                mi2 += 1
+            }
+        }
+        (*c).trait_m_start[ti] = mstart
+        (*c).trait_m_count[ti] = (*c).trait_m_names.len() - mstart
+        ti += 1
+    }
+    return true
+}
+
+// True when a type AST node mentions type parameter `name`.
+unsafe fn hc_type_node_mentions(c: *mut Compiler, node: Int, name: String, depth: Int) -> Bool {
+    if depth > 64 || node == 0 {
+        return false
+    }
+    let arena = (*c).arena
+    if ast_kind(arena, node) != NK_TYPE {
+        return false
+    }
+    let tk = ast_get(arena, node, TY_KIND)
+    if tk == TK_NAMED {
+        if hc_str(c, ast_get(arena, node, TY_NAME)) == name {
+            return true
+        }
+        var cur = ast_get(arena, node, TY_ARGS)
+        while cur != 0 {
+            let an = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            if hc_type_node_mentions(c, an, name, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if tk == TK_PROJECTION {
+        if hc_type_node_mentions(c, ast_get(arena, node, TY_BASE), name, depth + 1) {
+            return true
+        }
+        return false
+    }
+    if tk == TK_FUNCTION {
+        var cur = ast_get(arena, node, TY_PARAMS)
+        while cur != 0 {
+            let an = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            if hc_type_node_mentions(c, an, name, depth + 1) {
+                return true
+            }
+        }
+        return hc_type_node_mentions(c, ast_get(arena, node, TY_RET), name, depth + 1)
+    }
+    if tk == TK_POINTER {
+        var cur = ast_get(arena, node, TY_ARGS)
+        while cur != 0 {
+            let an = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            if hc_type_node_mentions(c, an, name, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
+// AST node of generic parameter `name` in a type-parameter list, or 0.
+unsafe fn hc_gparams_tp_node(c: *mut Compiler, list_node: Int, name: String) -> Int {
+    let arena = (*c).arena
+    var cur = list_node
+    while cur != 0 {
+        let tp = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        if hc_str(c, ast_get(arena, tp, TP_NAME)) == name {
+            return tp
+        }
+    }
+    return 0
+}
+
+// Build the bound array for one generic parameter.
+fn hc_gp_param_bounds(gp: GParams, i: Int) -> Array<Int> {
+    var out: Array<Int> = []
+    var k = 0
+    while k < gp.bcount[i] {
+        out.push(gp.bounds[gp.bstart[i] + k])
+        k += 1
+    }
+    return out
+}
+
+// Collect metadata for all trait impl blocks (before fields/aliases resolve so
+// projections and impl targets are known). Inherent impls still go through
+// hc_collect_methods.
+unsafe fn hc_collect_trait_impls(c: *mut Compiler) -> Bool {
+    let arena = (*c).arena
+    var icur = ast_get(arena, (*c).root, PROG_IMPLS)
+    while icur != 0 {
+        let d = ast_get(arena, icur, L_VALUE)
+        icur = ast_get(arena, icur, L_NEXT)
+        let trait_name_node = ast_get(arena, d, IM_TRAIT_NAME)
+        if trait_name_node == 0 {
+            continue
+        }
+        let tname = hc_str(c, trait_name_node)
+        let tid = hc_find_trait(c, tname)
+        let iline = ast_line(arena, d)
+        let icol = ast_col(arena, d)
+        if !hc_reject_link_hook(c, ast_get(arena, d, IM_HOOKS), d) {
+            return false
+        }
+        if tid < 0 {
+            hc_fail(c, iline, icol, "unknown trait '" + tname + "'")
+            return false
+        }
+        let tplist = ast_get(arena, d, IM_TYPE_PARAMS)
+        var gp = GParams { names: [], bstart: [], bcount: [], bounds: [] }
+        if tplist != 0 {
+            gp = hc_gparams_collect(c, tplist)
+            if (*c).failed {
+                return false
+            }
+        }
+        // Every impl type parameter must occur in the target type.
+        // Validate target kind and base identity under opaque impl params.
+        var iargs: Array<Int> = []
+        var pi = 0
+        while pi < gp.names.len() {
+            let bs = hc_gp_param_bounds(gp, pi)
+            iargs.push(hc_new_opaque_b(c, gp.names[pi], bs))
+            pi += 1
+        }
+        let oldn = (*c).ty_param_names.len()
+        pi = 0
+        while pi < gp.names.len() {
+            (*c).ty_param_names.push(gp.names[pi])
+            (*c).ty_param_types.push(iargs[pi])
+            pi += 1
+        }
+        let target_node = ast_get(arena, d, IM_TARGET)
+        let target_ty = hc_type_of(c, target_node, iline, icol)
+        hc_pop_type_env(c, oldn)
+        if (*c).failed || target_ty == HC_TY_ERR {
+            return false
+        }
+        let tkind = hc_ty_kind(c, target_ty)
+        var base_kind = 0
+        var base_name = ""
+        if tkind == HC_TY_STRUCT {
+            let si = hc_ty_struct_index(c, target_ty)
+            let gb = (*c).struct_gbase[si]
+            if gb >= 0 {
+                base_name = (*c).gstruct_names[gb]
+            } else {
+                base_name = (*c).struct_names[si]
+            }
+            base_kind = 1
+        } else if tkind == HC_TY_ENUM {
+            let ei = hc_ty_enum_index(c, target_ty)
+            let gb = (*c).enum_gbase[ei]
+            if gb >= 0 {
+                base_name = (*c).genum_names[gb]
+            } else {
+                base_name = (*c).enum_names[ei]
+            }
+            base_kind = 2
+        } else if tkind == HC_TY_OPTION {
+            hc_fail(c, iline, icol, "cannot implement traits for builtin type 'Option'")
+            return false
+        } else if tkind == HC_TY_RESULT {
+            hc_fail(c, iline, icol, "cannot implement traits for builtin type 'Result'")
+            return false
+        } else if tkind == HC_TY_BOX {
+            base_kind = 3
+            base_name = "Box"
+        } else if tkind == HC_TY_INT {
+            base_kind = 3
+            base_name = "Int"
+        } else if tkind == HC_TY_FLOAT {
+            base_kind = 3
+            base_name = "Float"
+        } else if tkind == HC_TY_BOOL {
+            base_kind = 3
+            base_name = "Bool"
+        } else if tkind == HC_TY_STRING {
+            base_kind = 3
+            base_name = "String"
+        } else {
+            hc_fail(c, iline, icol, "trait impl target must be a struct, enum, or primitive type")
+            return false
+        }
+        // Every impl type parameter must be used in the target type.
+        var upi = 0
+        while upi < gp.names.len() {
+            if !hc_type_node_mentions(c, target_node, gp.names[upi], 0) {
+                let tpnode = hc_gparams_tp_node(c, tplist, gp.names[upi])
+                hc_fail_node(c, tpnode, "impl type parameter '" + gp.names[upi] + "' is not used in the impl target type")
+                return false
+            }
+            upi += 1
+        }
+        // Duplicate trait impl for the same base type.
+        var dup = false
+        var di = 0
+        while di < (*c).timpl_trait.len() {
+            if (*c).timpl_trait[di] == tid && (*c).timpl_base_kinds[di] == base_kind && (*c).timpl_base_names[di] == base_name {
+                dup = true
+            }
+            di += 1
+        }
+        if dup {
+            if base_kind == 1 || base_kind == 2 {
+                hc_fail(c, iline, icol, "trait '" + tname + "' is already implemented for '" + base_name + "'")
+            } else {
+                hc_fail(c, iline, icol, "trait '" + tname + "' is already implemented for this type")
+            }
+            return false
+        }
+        // Associated type bindings.
+        let astart = (*c).timpl_assoc_names.len()
+        var an = ast_get(arena, d, IM_ASSOC_TYPES)
+        while an != 0 {
+            let bnode = ast_get(arena, an, L_VALUE)
+            an = ast_get(arena, an, L_NEXT)
+            let bname2 = hc_str(c, ast_get(arena, bnode, AB_NAME))
+            var seen2 = astart
+            while seen2 < (*c).timpl_assoc_names.len() {
+                if (*c).timpl_assoc_names[seen2] == bname2 {
+                    hc_fail_node(c, bnode, "duplicate associated type '" + bname2 + "' in impl of trait '" + tname + "'")
+                    return false
+                }
+                seen2 += 1
+            }
+            if hc_trait_has_assoc(c, tid, bname2) < 0 {
+                hc_fail_node(c, bnode, "trait '" + tname + "' has no associated type '" + bname2 + "'")
+                return false
+            }
+            (*c).timpl_assoc_names.push(bname2)
+            (*c).timpl_assoc_nodes.push(ast_get(arena, bnode, AB_TYPE))
+        }
+        let acount = (*c).timpl_assoc_names.len() - astart
+        // Every trait associated type must be defined.
+        var ta = 0
+        while ta < (*c).trait_assoc_count[tid] {
+            let tname2 = (*c).trait_assoc_names[ (*c).trait_assoc_start[tid] + ta]
+            var found = false
+            var f = 0
+            while f < acount {
+                if (*c).timpl_assoc_names[astart + f] == tname2 {
+                    found = true
+                }
+                f += 1
+            }
+            if !found {
+                hc_fail(c, iline, icol, "trait impl for '" + tname + "' is missing associated type '" + tname2 + "'")
+                return false
+            }
+            ta += 1
+        }
+        // Store the trait impl row.
+        (*c).timpl_trait.push(tid)
+        (*c).timpl_decls.push(d)
+        (*c).timpl_target_nodes.push(target_node)
+        (*c).timpl_pstart.push( (*c).timpl_params.len())
+        (*c).timpl_pcount.push(gp.names.len())
+        pi = 0
+        while pi < gp.names.len() {
+            (*c).timpl_params.push(gp.names[pi])
+            (*c).timpl_bstart.push( (*c).timpl_bounds.len())
+            (*c).timpl_bcount.push(gp.bcount[pi])
+            var bi = 0
+            while bi < gp.bcount[pi] {
+                (*c).timpl_bounds.push(gp.bounds[gp.bstart[pi] + bi])
+                bi += 1
+            }
+            pi += 1
+        }
+        (*c).timpl_assoc_start.push(astart)
+        (*c).timpl_assoc_count.push(acount)
+        (*c).timpl_base_names.push(base_name)
+        (*c).timpl_base_kinds.push(base_kind)
+    }
+    // Validate associated-type binding types and their declared bounds now that
+    // every trait impl row exists (bound satisfaction may query later impls).
+    var ti = 0
+    while ti < (*c).timpl_trait.len() {
+        let tid = (*c).timpl_trait[ti]
+        let tname = (*c).trait_names[tid]
+        let oldn = (*c).ty_param_names.len()
+        let ic = (*c).timpl_pcount[ti]
+        var args: Array<Int> = []
+        var pi = 0
+        while pi < ic {
+            let idx = (*c).timpl_pstart[ti] + pi
+            var bs: Array<Int> = []
+            var bi = 0
+            while bi < (*c).timpl_bcount[idx] {
+                bs.push( (*c).timpl_bounds[ (*c).timpl_bstart[idx] + bi])
+                bi += 1
+            }
+            args.push(hc_new_opaque_b(c, (*c).timpl_params[idx], bs))
+            (*c).ty_param_names.push( (*c).timpl_params[idx])
+            (*c).ty_param_types.push(args[pi])
+            pi += 1
+        }
+        let target_node = (*c).timpl_target_nodes[ti]
+        let target_ty = hc_type_of(c, target_node, 1, 1)
+        if (*c).failed {
+            hc_pop_type_env(c, oldn)
+            return false
+        }
+        (*c).ty_param_names.push("Self")
+        (*c).ty_param_types.push(target_ty)
+        let old_trait = (*c).cur_trait_ctx
+        let old_timpl = (*c).cur_timpl_ctx
+        (*c).cur_trait_ctx = tid + 1
+        (*c).cur_timpl_ctx = ti
+        let astart = (*c).timpl_assoc_start[ti]
+        let acount = (*c).timpl_assoc_count[ti]
+        var k = 0
+        while k < acount {
+            let bnode = ast_get(arena, (*c).timpl_decls[ti], IM_ASSOC_TYPES)
+            // locate the AST binding node by walking the source assoc list with
+            // the stored order (timpl_assoc_nodes stores the type node, not the
+            // binding node; errors use the type node location).
+            let tnode = (*c).timpl_assoc_nodes[astart + k]
+            let aty = hc_type_of(c, tnode, ast_line(arena, tnode), ast_col(arena, tnode))
+            if (*c).failed {
+                (*c).cur_trait_ctx = old_trait
+                (*c).cur_timpl_ctx = old_timpl
+                hc_pop_type_env(c, oldn)
+                return false
+            }
+            let aname = (*c).timpl_assoc_names[astart + k]
+            let ga = hc_trait_has_assoc(c, tid, aname)
+            if ga >= 0 {
+                var bi = 0
+                while bi < (*c).trait_assoc_bcount[ga] {
+                    let bound = (*c).trait_assoc_bounds[ (*c).trait_assoc_bstart[ga] + bi]
+                    if !hc_ty_implements_trait(c, aty, bound, 0) {
+                        hc_fail(c, ast_line(arena, tnode), ast_col(arena, tnode), "type '" + hc_ty_name(c, aty) + "' does not implement trait '" + (*c).trait_names[bound] + "' required by associated type '" + aname + "' of trait '" + tname + "'")
+                        (*c).cur_trait_ctx = old_trait
+                        (*c).cur_timpl_ctx = old_timpl
+                        hc_pop_type_env(c, oldn)
+                        return false
+                    }
+                    bi += 1
+                }
+            }
+            k += 1
+        }
+        (*c).cur_trait_ctx = old_trait
+        (*c).cur_timpl_ctx = old_timpl
+        hc_pop_type_env(c, oldn)
+        ti += 1
+    }
+    return true
+}
+
+// Structural pattern match for a trait impl target type expression against a
+// concrete (or opaque/inference) type. Binds impl type parameters into
+// pat_args without constructing speculative generic instantiations (which
+// would pollute struct/field metadata mid-registration).
+unsafe fn hc_timpl_pat_match(c: *mut Compiler, node: Int, base_in: Int, depth: Int) -> Bool {
+    if depth > 64 {
+        return false
+    }
+    let arena = (*c).arena
+    if ast_kind(arena, node) != NK_TYPE {
+        return false
+    }
+    let tk = ast_get(arena, node, TY_KIND)
+    let base = hc_ty_resolve(c, base_in)
+    let bk = hc_ty_kind(c, base)
+    if tk == TK_FUNCTION {
+        if bk != HC_TY_FUNCTION {
+            return false
+        }
+        let pn = ast_get(arena, node, TY_PARAMS)
+        let sig = (*c).ty_a[base]
+        if ast_list_len(arena, pn) != (*c).fty_pcount[sig] {
+            return false
+        }
+        let ps = (*c).fty_pstart[sig]
+        var cur = pn
+        var i = 0
+        while cur != 0 {
+            let pnode = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            if !hc_timpl_pat_match(c, pnode, (*c).fty_params[ps + i], depth + 1) {
+                return false
+            }
+            i += 1
+        }
+        return hc_timpl_pat_match(c, ast_get(arena, node, TY_RET), (*c).fty_ret[sig], depth + 1)
+    }
+    if tk == TK_POINTER {
+        if bk != HC_TY_POINTER {
+            return false
+        }
+        let args = ast_get(arena, node, TY_ARGS)
+        if args == 0 || ast_list_len(arena, args) != 1 {
+            return false
+        }
+        let muts = hc_str(c, ast_get(arena, node, TY_NAME)) == "mut"
+        if ( (*c).ty_b[base] != 0) != muts {
+            return false
+        }
+        return hc_timpl_pat_match(c, ast_get(arena, args, L_VALUE), (*c).ty_a[base], depth + 1)
+    }
+    if tk != TK_NAMED {
+        return false
+    }
+    let name = hc_str(c, ast_get(arena, node, TY_NAME))
+    let targs = ast_get(arena, node, TY_ARGS)
+    let nargs = ast_list_len(arena, targs)
+    // Impl type parameter pattern.
+    let ti = (*c).pat_ti
+    let ps0 = (*c).timpl_pstart[ti]
+    let pc0 = (*c).timpl_pcount[ti]
+    var pi = 0
+    while pi < pc0 {
+        if (*c).timpl_params[ps0 + pi] == name {
+            if nargs != 0 {
+                return false
+            }
+            if (*c).pat_args[pi] == HC_TY_ERR {
+                (*c).pat_args[pi] = base
+                return true
+            }
+            return (*c).pat_args[pi] == base
+        }
+        pi += 1
+    }
+    if name == "Int" {
+        return bk == HC_TY_INT
+    }
+    if name == "Float" {
+        return bk == HC_TY_FLOAT
+    }
+    if name == "Bool" {
+        return bk == HC_TY_BOOL
+    }
+    if name == "String" {
+        return bk == HC_TY_STRING
+    }
+    if name == "Array" || name == "Option" || name == "Result" || name == "Map" || name == "Set" || name == "Iterator" {
+        if nargs == 0 {
+            return false
+        }
+        if name == "Array" {
+            if bk != HC_TY_ARRAY || nargs != 1 {
+                return false
+            }
+            return hc_timpl_pat_match(c, ast_get(arena, targs, L_VALUE), (*c).ty_a[base], depth + 1)
+        }
+        if name == "Option" {
+            if bk != HC_TY_OPTION || nargs != 1 {
+                return false
+            }
+            return hc_timpl_pat_match(c, ast_get(arena, targs, L_VALUE), (*c).ty_a[base], depth + 1)
+        }
+        if name == "Result" || name == "Map" {
+            if nargs != 2 {
+                return false
+            }
+            if name == "Result" {
+                if bk != HC_TY_RESULT {
+                    return false
+                }
+            } else {
+                if bk != HC_TY_MAP {
+                    return false
+                }
+            }
+            let a0 = ast_get(arena, targs, L_VALUE)
+            let a1 = ast_get(arena, ast_get(arena, targs, L_NEXT), L_VALUE)
+            return hc_timpl_pat_match(c, a0, (*c).ty_a[base], depth + 1) && hc_timpl_pat_match(c, a1, (*c).ty_b[base], depth + 1)
+        }
+        if name == "Set" || name == "Iterator" {
+            if nargs != 1 {
+                return false
+            }
+            if name == "Set" {
+                if bk != HC_TY_SET {
+                    return false
+                }
+            } else {
+                if bk != HC_TY_ITER {
+                    return false
+                }
+            }
+            return hc_timpl_pat_match(c, ast_get(arena, targs, L_VALUE), (*c).ty_a[base], depth + 1)
+        }
+    }
+    if name == "Box" && hc_builtin_box_available(c) {
+        if bk != HC_TY_BOX || nargs != 1 {
+            return false
+        }
+        return hc_timpl_pat_match(c, ast_get(arena, targs, L_VALUE), (*c).ty_a[base], depth + 1)
+    }
+    let gsi = hc_find_gstruct(c, name)
+    if gsi >= 0 {
+        if bk != HC_TY_STRUCT || nargs != (*c).gstruct_pcount[gsi] {
+            return false
+        }
+        let si = (*c).ty_a[base]
+        if (*c).struct_gbase[si] != gsi || (*c).struct_garg_count[si] != nargs {
+            return false
+        }
+        let gst = (*c).struct_garg_start[si]
+        var cur = targs
+        var i = 0
+        while cur != 0 {
+            let anode = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            if !hc_timpl_pat_match(c, anode, (*c).struct_gargs[gst + i], depth + 1) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    let gei = hc_find_genum(c, name)
+    if gei >= 0 {
+        if bk != HC_TY_ENUM || nargs != (*c).genum_pcount[gei] {
+            return false
+        }
+        let ei = (*c).ty_a[base]
+        if (*c).enum_gbase[ei] != gei || (*c).enum_garg_count[ei] != nargs {
+            return false
+        }
+        let gst = (*c).enum_garg_start[ei]
+        var cur = targs
+        var i = 0
+        while cur != 0 {
+            let anode = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            if !hc_timpl_pat_match(c, anode, (*c).enum_gargs[gst + i], depth + 1) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if nargs != 0 {
+        return false
+    }
+    let si = hc_find_struct(c, name)
+    if si >= 0 {
+        return bk == HC_TY_STRUCT && (*c).ty_a[base] == si && (*c).struct_gbase[si] < 0
+    }
+    let ei = hc_find_enum(c, name)
+    if ei >= 0 {
+        return bk == HC_TY_ENUM && (*c).ty_a[base] == ei && (*c).enum_gbase[ei] < 0
+    }
+    let ai = hc_find_alias(c, name)
+    if ai >= 0 {
+        let at = hc_alias_type(c, ai, 1, 1)
+        return at == base
+    }
+    return false
+}
+
+// Match a trait impl target against a concrete type, binding its impl type
+// arguments. Does not check impl parameter bounds.
+unsafe fn hc_timpl_match(c: *mut Compiler, ti: Int, tid: Int, line: Int, col: Int) -> HcTraitMatch {
+    var out = HcTraitMatch { ok: false, args: [] }
+    let _ln = line
+    let _cl = col
+    let ic = (*c).timpl_pcount[ti]
+    (*c).pat_ti = ti
+    var args: Array<Int> = []
+    var i = 0
+    while i < ic {
+        args.push(HC_TY_ERR)
+        i += 1
+    }
+    (*c).pat_args = args
+    let ok = hc_timpl_pat_match(c, (*c).timpl_target_nodes[ti], tid, 0)
+    if !ok {
+        return out
+    }
+    i = 0
+    while i < ic {
+        if (*c).pat_args[i] == HC_TY_ERR {
+            return out
+        }
+        out.args.push( (*c).pat_args[i])
+        i += 1
+    }
+    out.ok = true
+    return out
+}
+
+// True when every impl type parameter satisfies its declared trait bounds under
+// `args` (recursive satisfaction depth guards polymorphic recursion).
+unsafe fn hc_timpl_bounds_satisfied(c: *mut Compiler, ti: Int, args: Array<Int>, depth: Int) -> Bool {
+    if depth > 32 {
+        return false
+    }
+    let ic = (*c).timpl_pcount[ti]
+    var i = 0
+    while i < ic {
+        let idx = (*c).timpl_pstart[ti] + i
+        var bi = 0
+        while bi < (*c).timpl_bcount[idx] {
+            let bound = (*c).timpl_bounds[ (*c).timpl_bstart[idx] + bi]
+            if !hc_ty_implements_trait(c, args[i], bound, depth + 1) {
+                return false
+            }
+            bi += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+// True when `ty` implements `trait_id` (via a matching trait impl whose impl
+// parameter bounds hold, or via an opaque/projection bound in a generic
+// validation environment).
+unsafe fn hc_ty_implements_trait(c: *mut Compiler, ty: Int, trait_id: Int, depth: Int) -> Bool {
+    if depth > 32 {
+        return false
+    }
+    let rt = hc_ty_resolve(c, ty)
+    let k = hc_ty_kind(c, rt)
+    if k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_INFER {
+        var bi = 0
+        while bi < hc_ty_bound_count(c, rt) {
+            if hc_ty_bound_at(c, rt, bi) == trait_id {
+                return true
+            }
+            bi += 1
+        }
+        return false
+    }
+    var i = 0
+    while i < (*c).timpl_trait.len() {
+        if (*c).timpl_trait[i] == trait_id {
+            let m = hc_timpl_match(c, i, rt, 1, 1)
+            if m.ok && hc_timpl_bounds_satisfied(c, i, m.args, depth + 1) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// Report a bound failure: "type 'X' does not implement trait 'T' required by 'P'".
+unsafe fn hc_check_trait_bound(c: *mut Compiler, ty: Int, bound: Int, pname: String, line: Int, col: Int) -> Bool {
+    if !hc_ty_implements_trait(c, ty, bound, 0) {
+        hc_fail(c, line, col, "type '" + hc_ty_name(c, ty) + "' does not implement trait '" + (*c).trait_names[bound] + "' required by '" + pname + "'")
+        return false
+    }
+    return true
+}
+
+// Validate all bounds of a trait method's impl/method generic parameters using
+// the active position (call node or declaration node).
+unsafe fn hc_gfn_check_bounds(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int, col: Int) -> Bool {
+    let ps = (*c).gfn_pstart[tmpl]
+    var i = 0
+    while i < (*c).gfn_pcount[tmpl] {
+        var bi = 0
+        let bidx = ps + i
+        while bi < (*c).gfn_bcount[bidx] {
+            let bound = (*c).gfn_bounds[ (*c).gfn_bstart[bidx] + bi]
+            if !hc_check_trait_bound(c, args[i], bound, (*c).gfn_params[bidx], line, col) {
+                return false
+            }
+            bi += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+unsafe fn hc_mt_check_bounds(c: *mut Compiler, mi: Int, impl_args: Array<Int>, method_args: Array<Int>, line: Int, col: Int) -> Bool {
+    let ips = (*c).mtmpl_impl_pstart[mi]
+    var i = 0
+    while i < (*c).mtmpl_impl_pcount[mi] {
+        let idx = ips + i
+        var bi = 0
+        while bi < (*c).mtmpl_impl_bcount[idx] {
+            let bound = (*c).mtmpl_impl_bounds[ (*c).mtmpl_impl_bstart[idx] + bi]
+            if !hc_check_trait_bound(c, impl_args[i], bound, (*c).mtmpl_impl_params[idx], line, col) {
+                return false
+            }
+            bi += 1
+        }
+        i += 1
+    }
+    let mps = (*c).mtmpl_m_pstart[mi]
+    i = 0
+    while i < (*c).mtmpl_m_pcount[mi] {
+        let idx = mps + i
+        var bi = 0
+        while bi < (*c).mtmpl_m_bcount[idx] {
+            let bound = (*c).mtmpl_m_bounds[ (*c).mtmpl_m_bstart[idx] + bi]
+            if !hc_check_trait_bound(c, method_args[i], bound, (*c).mtmpl_m_params[idx], line, col) {
+                return false
+            }
+            bi += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+// Normalize a projection with a concrete base type through trait impls and
+// associated bindings. Symbolic bases stay as projection types.
+unsafe fn hc_projection_normalize(c: *mut Compiler, base: Int, trait_id: Int, assoc: String, line: Int, col: Int) -> Int {
+    let br = hc_ty_resolve(c, base)
+    let bk = hc_ty_kind(c, br)
+    if bk == HC_TY_OPAQUE || bk == HC_TY_PROJECTION || bk == HC_TY_INFER {
+        return hc_ty_projection_id(c, br, trait_id, assoc)
+    }
+    // Locate the matching trait impl(s).
+    var found_ti = -1
+    var found_args: Array<Int> = []
+    var i = 0
+    while i < (*c).timpl_trait.len() {
+        if (*c).timpl_trait[i] == trait_id {
+            let m = hc_timpl_match(c, i, br, line, col)
+            if m.ok {
+                if found_ti >= 0 {
+                    hc_fail(c, line, col, "conflicting trait impls for trait '" + (*c).trait_names[trait_id] + "' and type '" + hc_ty_name(c, br) + "'")
+                    return HC_TY_ERR
+                }
+                found_ti = i
+                found_args = m.args
+            }
+        }
+        i += 1
+    }
+    if found_ti < 0 {
+        hc_fail(c, line, col, "type '" + hc_ty_name(c, br) + "' does not implement trait '" + (*c).trait_names[trait_id] + "' required by associated type projection '" + hc_ty_name(c, br) + "::" + assoc + "'")
+        return HC_TY_ERR
+    }
+    // Impl parameter bounds must hold.
+    let ic = (*c).timpl_pcount[found_ti]
+    var has_inf = false
+    i = 0
+    while i < ic {
+        if hc_ty_has_infer(c, found_args[i]) {
+            has_inf = true
+        }
+        i += 1
+    }
+    if !has_inf {
+        i = 0
+        while i < ic {
+            let idx = (*c).timpl_pstart[found_ti] + i
+            var bi = 0
+            while bi < (*c).timpl_bcount[idx] {
+                let bound = (*c).timpl_bounds[ (*c).timpl_bstart[idx] + bi]
+                if !hc_check_trait_bound(c, found_args[i], bound, (*c).timpl_params[idx], line, col) {
+                    return HC_TY_ERR
+                }
+                bi += 1
+            }
+            i += 1
+        }
+    }
+    let bi = hc_find_timpl_assoc(c, found_ti, assoc)
+    if bi < 0 {
+        hc_fail(c, line, col, "trait impl for '" + (*c).trait_names[trait_id] + "' for type '" + hc_ty_name(c, br) + "' does not define associated type '" + assoc + "'")
+        return HC_TY_ERR
+    }
+    // Cycle detection.
+    i = 0
+    while i < (*c).proj_active_trait.len() {
+        if (*c).proj_active_trait[i] == trait_id && (*c).proj_active_base[i] == br && (*c).proj_active_assoc[i] == assoc {
+            hc_fail(c, line, col, "recursive associated type '" + assoc + "' of trait '" + (*c).trait_names[trait_id] + "' for type '" + hc_ty_name(c, br) + "'")
+            return HC_TY_ERR
+        }
+        i += 1
+    }
+    (*c).proj_active_trait.push(trait_id)
+    (*c).proj_active_base.push(br)
+    (*c).proj_active_assoc.push(assoc)
+    let oldn = (*c).ty_param_names.len()
+    i = 0
+    while i < ic {
+        let idx = (*c).timpl_pstart[found_ti] + i
+        (*c).ty_param_names.push( (*c).timpl_params[idx])
+        (*c).ty_param_types.push(found_args[i])
+        i += 1
+    }
+    (*c).ty_param_names.push("Self")
+    (*c).ty_param_types.push(br)
+    let old_trait = (*c).cur_trait_ctx
+    let old_timpl = (*c).cur_timpl_ctx
+    (*c).cur_trait_ctx = trait_id + 1
+    (*c).cur_timpl_ctx = found_ti
+    let aty = hc_type_of(c, (*c).timpl_assoc_nodes[bi], line, col)
+    (*c).cur_trait_ctx = old_trait
+    (*c).cur_timpl_ctx = old_timpl
+    hc_pop_type_env(c, oldn)
+    let _pa = (*c).proj_active_trait.pop()
+    let _pb = (*c).proj_active_base.pop()
+    let _pc = (*c).proj_active_assoc.pop()
+    return aty
+}
+
+// Resolve a parsed associated-type projection type node.
+unsafe fn hc_type_of_projection(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
+    let arena = (*c).arena
+    let assoc = hc_str(c, ast_get(arena, node, TY_ASSOC_NAME))
+    let base_node = ast_get(arena, node, TY_BASE)
+    let base = hc_type_of(c, base_node, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let qualified = ast_get(arena, node, TY_QUALIFIED) != 0
+    let bkind = hc_ty_kind(c, base)
+    let bname = hc_ty_name(c, base)
+    var is_self = false
+    if ast_kind(arena, base_node) == NK_TYPE && ast_get(arena, base_node, TY_KIND) == TK_NAMED && ast_get(arena, base_node, TY_ARGS) == 0 {
+        if hc_str(c, ast_get(arena, base_node, TY_NAME)) == "Self" {
+            is_self = true
+        }
+    }
+    if qualified {
+        let tname = hc_str(c, ast_get(arena, node, TY_TRAIT_NAME))
+        let tid = hc_find_trait(c, tname)
+        if tid < 0 {
+            hc_fail(c, line, col, "unknown trait '" + tname + "' in associated type projection")
+            return HC_TY_ERR
+        }
+        if hc_trait_has_assoc(c, tid, assoc) < 0 {
+            hc_fail(c, line, col, "trait '" + tname + "' has no associated type '" + assoc + "'")
+            return HC_TY_ERR
+        }
+        if bkind == HC_TY_OPAQUE || bkind == HC_TY_PROJECTION {
+            var bounded = false
+            var bi = 0
+            while bi < hc_ty_bound_count(c, base) {
+                if hc_ty_bound_at(c, base, bi) == tid {
+                    bounded = true
+                }
+                bi += 1
+            }
+            if !bounded {
+                var what = "type '" + bname + "'"
+                if bkind == HC_TY_OPAQUE {
+                    what = "type parameter '" + bname + "'"
+                }
+                hc_fail(c, line, col, what + " is not bounded by trait '" + tname + "' required for projection '<" + bname + " as " + tname + ">::" + assoc + "'")
+                return HC_TY_ERR
+            }
+        }
+        return hc_projection_normalize(c, base, tid, assoc, line, col)
+    }
+    // Unqualified projection: `Self::Item` inside a trait context uses the
+    // current trait; otherwise derive it from the base's trait bounds or impls.
+    if is_self && (*c).cur_trait_ctx > 0 {
+        let tid = (*c).cur_trait_ctx - 1
+        if hc_trait_has_assoc(c, tid, assoc) >= 0 {
+            return hc_projection_normalize(c, base, tid, assoc, line, col)
+        }
+    }
+    if bkind == HC_TY_OPAQUE || bkind == HC_TY_PROJECTION || bkind == HC_TY_INFER {
+        var cands: Array<Int> = []
+        var bi = 0
+        while bi < hc_ty_bound_count(c, base) {
+            let tid = hc_ty_bound_at(c, base, bi)
+            if hc_trait_has_assoc(c, tid, assoc) >= 0 {
+                var has = false
+                var ci = 0
+                while ci < cands.len() {
+                    if cands[ci] == tid {
+                        has = true
+                    }
+                    ci += 1
+                }
+                if !has {
+                    cands.push(tid)
+                }
+            }
+            bi += 1
+        }
+        if cands.len() == 0 {
+            if bkind == HC_TY_OPAQUE {
+                hc_fail(c, line, col, "type parameter '" + bname + "' has no trait bound declaring associated type '" + assoc + "' (add a trait bound that declares it)")
+            } else {
+                hc_fail(c, line, col, "type '" + bname + "' has no trait bound declaring associated type '" + assoc + "'")
+            }
+            return HC_TY_ERR
+        }
+        if cands.len() > 1 {
+            var what = "type '" + bname + "'"
+            if bkind == HC_TY_OPAQUE {
+                what = "type parameter '" + bname + "'"
+            }
+            hc_fail(c, line, col, "ambiguous associated type '" + assoc + "' for " + what + " (declared by traits '" + (*c).trait_names[cands[0]] + "' and '" + (*c).trait_names[cands[1]] + "'); use '<" + bname + " as Trait>::" + assoc + "'")
+            return HC_TY_ERR
+        }
+        return hc_projection_normalize(c, base, cands[0], assoc, line, col)
+    }
+    // Concrete base: find implemented traits that declare this associated type.
+    var traits: Array<Int> = []
+    var i = 0
+    while i < (*c).timpl_trait.len() {
+        let tid = (*c).timpl_trait[i]
+        if hc_trait_has_assoc(c, tid, assoc) >= 0 {
+            let m = hc_timpl_match(c, i, base, line, col)
+            if m.ok {
+                var has = false
+                var k = 0
+                while k < traits.len() {
+                    if traits[k] == tid {
+                        has = true
+                    }
+                    k += 1
+                }
+                if !has {
+                    traits.push(tid)
+                }
+            }
+        }
+        i += 1
+    }
+    if traits.len() == 0 {
+        hc_fail(c, line, col, "no associated type '" + assoc + "' for type '" + bname + "' (no implemented trait declares it)")
+        return HC_TY_ERR
+    }
+    if traits.len() > 1 {
+        var names = ""
+        var k = 0
+        while k < traits.len() {
+            if k > 0 {
+                names += ", "
+            }
+            names += "'" + (*c).trait_names[traits[k]] + "'"
+            k += 1
+        }
+        hc_fail(c, line, col, "ambiguous associated type '" + assoc + "' for type '" + bname + "' (declared by traits " + names + "); use '<" + bname + " as Trait>::" + assoc + "'")
+        return HC_TY_ERR
+    }
+    return hc_projection_normalize(c, base, traits[0], assoc, line, col)
+}
+
 unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
     let arena = (*c).arena
     let root = (*c).root
@@ -4968,28 +6464,33 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
             hc_fail(c, line, col, "struct repr attributes are not supported in this slice")
             return false
         }
-        let name = (*c).strings[ast_get(arena, d, ST_NAME)]
+        let name = hc_str(c, ast_get(arena, d, ST_NAME))
         if hc_reserved_type_name(name) {
             hc_fail(c, line, col, "type name '" + name + "' is reserved in this slice")
             return false
         }
-        if hc_find_struct(c, name) >= 0 || hc_find_enum(c, name) >= 0 || hc_find_gstruct(c, name) >= 0 || hc_find_genum(c, name) >= 0 {
+        if hc_find_struct(c, name) >= 0 || hc_find_enum(c, name) >= 0 || hc_find_gstruct(c, name) >= 0 || hc_find_genum(c, name) >= 0 || hc_find_trait(c, name) >= 0 {
             hc_fail(c, line, col, "duplicate type name '" + name + "'")
             return false
         }
         let tplist = ast_get(arena, d, ST_TYPE_PARAMS)
         if tplist != 0 {
-            let pnames = hc_gparams_collect(c, tplist)
+            let bnode = hc_gparams_first_bound_node(c, tplist)
+            if bnode != 0 {
+                hc_fail_node(c, bnode, "trait bounds on struct type parameters are not supported yet")
+                return false
+            }
+            let gp = hc_gparams_collect(c, tplist)
             if (*c).failed {
                 return false
             }
             (*c).gstruct_names.push(name)
             (*c).gstruct_decls.push(d)
             (*c).gstruct_pstart.push( (*c).gstruct_params.len())
-            (*c).gstruct_pcount.push(pnames.len())
+            (*c).gstruct_pcount.push(gp.names.len())
             var pj = 0
-            while pj < pnames.len() {
-                (*c).gstruct_params.push(pnames[pj])
+            while pj < gp.names.len() {
+                (*c).gstruct_params.push(gp.names[pj])
                 pj += 1
             }
         } else {
@@ -5020,28 +6521,33 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
             hc_fail(c, line, col, "enum repr attributes are not supported in this slice")
             return false
         }
-        let name = (*c).strings[ast_get(arena, d, EN_NAME)]
+        let name = hc_str(c, ast_get(arena, d, EN_NAME))
         if hc_reserved_type_name(name) {
             hc_fail(c, line, col, "type name '" + name + "' is reserved in this slice")
             return false
         }
-        if hc_find_struct(c, name) >= 0 || hc_find_enum(c, name) >= 0 || hc_find_gstruct(c, name) >= 0 || hc_find_genum(c, name) >= 0 {
+        if hc_find_struct(c, name) >= 0 || hc_find_enum(c, name) >= 0 || hc_find_gstruct(c, name) >= 0 || hc_find_genum(c, name) >= 0 || hc_find_trait(c, name) >= 0 {
             hc_fail(c, line, col, "duplicate type name '" + name + "'")
             return false
         }
         let tplist = ast_get(arena, d, EN_TYPE_PARAMS)
         if tplist != 0 {
-            let pnames = hc_gparams_collect(c, tplist)
+            let bnode = hc_gparams_first_bound_node(c, tplist)
+            if bnode != 0 {
+                hc_fail_node(c, bnode, "trait bounds on enum type parameters are not supported yet")
+                return false
+            }
+            let gp = hc_gparams_collect(c, tplist)
             if (*c).failed {
                 return false
             }
             (*c).genum_names.push(name)
             (*c).genum_decls.push(d)
             (*c).genum_pstart.push( (*c).genum_params.len())
-            (*c).genum_pcount.push(pnames.len())
+            (*c).genum_pcount.push(gp.names.len())
             var pj = 0
-            while pj < pnames.len() {
-                (*c).genum_params.push(pnames[pj])
+            while pj < gp.names.len() {
+                (*c).genum_params.push(gp.names[pj])
                 pj += 1
             }
         } else {
@@ -5069,12 +6575,12 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         acur = ast_get(arena, acur, L_NEXT)
         let line = ast_line(arena, d)
         let col = ast_col(arena, d)
-        let aname = (*c).strings[ast_get(arena, d, TA_NAME)]
+        let aname = hc_str(c, ast_get(arena, d, TA_NAME))
         if hc_reserved_type_name(aname) {
             hc_fail(c, line, col, "type alias name '" + aname + "' is reserved")
             return false
         }
-        if hc_find_struct(c, aname) >= 0 || hc_find_enum(c, aname) >= 0 || hc_find_gstruct(c, aname) >= 0 || hc_find_genum(c, aname) >= 0 || hc_find_alias(c, aname) >= 0 {
+        if hc_find_struct(c, aname) >= 0 || hc_find_enum(c, aname) >= 0 || hc_find_gstruct(c, aname) >= 0 || hc_find_genum(c, aname) >= 0 || hc_find_alias(c, aname) >= 0 || hc_find_trait(c, aname) >= 0 {
             hc_fail(c, line, col, "duplicate type name '" + aname + "'")
             return false
         }
@@ -5082,6 +6588,10 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         (*c).alias_decls.push(d)
         (*c).alias_targets.push(-1)
         (*c).alias_states.push(0)
+    }
+    // Trait impl metadata is needed before aliases/fields resolve projections.
+    if !hc_collect_trait_impls(c) {
+        return false
     }
     var ari = 0
     while ari < (*c).alias_names.len() {
@@ -5110,7 +6620,7 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         while fcur != 0 {
             let fnode = ast_get(arena, fcur, L_VALUE)
             fcur = ast_get(arena, fcur, L_NEXT)
-            let fname = (*c).strings[ast_get(arena, fnode, SF_NAME)]
+            let fname = hc_str(c, ast_get(arena, fnode, SF_NAME))
             var seen = start
             while seen < (*c).field_names.len() {
                 if (*c).field_names[seen] == fname {
@@ -5148,7 +6658,7 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         while vcur != 0 {
             let vnode = ast_get(arena, vcur, L_VALUE)
             vcur = ast_get(arena, vcur, L_NEXT)
-            let vname = (*c).strings[ast_get(arena, vnode, EV_NAME)]
+            let vname = hc_str(c, ast_get(arena, vnode, EV_NAME))
             var seen = vstart
             while seen < (*c).variant_names.len() {
                 if (*c).variant_names[seen] == vname {
@@ -5313,11 +6823,11 @@ unsafe fn hc_const_eval_expr(c: *mut Compiler, node: Int) -> HcConstVal {
         return HcConstVal { ok: true, ty: HC_TY_BOOL, ival: 0, bval: b, sval: "" }
     }
     if kind == EK_STRING_LIT {
-        let s = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let s = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         return HcConstVal { ok: true, ty: HC_TY_STRING, ival: 0, bval: false, sval: s }
     }
     if kind == EK_IDENT {
-        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let name = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         let ci = hc_find_const(c, name)
         if ci >= 0 {
             if !hc_const_eval(c, ci) {
@@ -5333,7 +6843,7 @@ unsafe fn hc_const_eval_expr(c: *mut Compiler, node: Int) -> HcConstVal {
         return hc_const_bad()
     }
     if kind == EK_UNARY {
-        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let op = hc_str(c, ast_get(arena, node, EX_OP))
         let operand = ast_get(arena, node, EX_A)
         let v = hc_const_eval_expr(c, operand)
         if !v.ok {
@@ -5364,7 +6874,7 @@ unsafe fn hc_const_eval_expr(c: *mut Compiler, node: Int) -> HcConstVal {
         return hc_const_bad()
     }
     if kind == EK_BINARY {
-        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let op = hc_str(c, ast_get(arena, node, EX_OP))
         let lnode = ast_get(arena, node, EX_A)
         let rnode = ast_get(arena, node, EX_B)
         let l = hc_const_eval_expr(c, lnode)
@@ -5564,7 +7074,7 @@ unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
             hc_fail(c, line, col, "attributes on const declarations are not supported in this slice")
             return false
         }
-        let name = (*c).strings[ast_get(arena, d, CO_NAME)]
+        let name = hc_str(c, ast_get(arena, d, CO_NAME))
         if hc_const_builtin_name(name) {
             hc_fail(c, line, col, "cannot redefine builtin '" + name + "'")
             return false
@@ -5653,14 +7163,14 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             hc_fail(c, line, col, "function attributes (#[panic_handler]/#[global_allocator]/#[link_name]) are not supported in this slice")
             return
         }
-        let name = (*c).strings[ast_get(arena, fnode, FN_NAME)]
+        let name = hc_str(c, ast_get(arena, fnode, FN_NAME))
         let tplist = ast_get(arena, fnode, FN_TYPE_PARAMS)
         if tplist != 0 {
             if hc_find_func(c, name) >= 0 || hc_find_gfn(c, name) >= 0 {
                 hc_fail(c, line, col, "duplicate function '" + name + "'")
                 return
             }
-            let pnames = hc_gparams_collect(c, tplist)
+            let gp = hc_gparams_collect(c, tplist)
             if (*c).failed {
                 return
             }
@@ -5671,10 +7181,17 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             (*c).gfn_names.push(name)
             (*c).gfn_decls.push(fnode)
             (*c).gfn_pstart.push( (*c).gfn_params.len())
-            (*c).gfn_pcount.push(pnames.len())
+            (*c).gfn_pcount.push(gp.names.len())
             var gj = 0
-            while gj < pnames.len() {
-                (*c).gfn_params.push(pnames[gj])
+            while gj < gp.names.len() {
+                (*c).gfn_params.push(gp.names[gj])
+                (*c).gfn_bstart.push( (*c).gfn_bounds.len())
+                (*c).gfn_bcount.push(gp.bcount[gj])
+                var gbk = 0
+                while gbk < gp.bcount[gj] {
+                    (*c).gfn_bounds.push(gp.bounds[gp.bstart[gj] + gbk])
+                    gbk += 1
+                }
                 gj += 1
             }
             let newgt = (*c).gfn_names.len() - 1
@@ -5720,6 +7237,8 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             return
         }
         (*c).fn_names.push(name)
+        (*c).fn_trait_ctx.push(0)
+        (*c).fn_timpl_ctx.push(-1)
         (*c).fn_is_method.push(false)
         (*c).fn_method_type.push(0)
         (*c).fn_method_has_self.push(0)
@@ -5780,7 +7299,7 @@ unsafe fn hc_genum_template_has_variant(c: *mut Compiler, gei: Int, vname: Strin
     while cur != 0 {
         let v = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
-        if (*c).strings[ast_get(arena, v, EV_NAME)] == vname {
+        if hc_str(c, ast_get(arena, v, EV_NAME)) == vname {
             return true
         }
     }
@@ -5805,7 +7324,10 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
         let line = ast_line(arena, implnode)
         let col = ast_col(arena, implnode)
         if ast_get(arena, implnode, IM_TRAIT_NAME) != 0 {
-            hc_fail(c, line, col, "trait impl blocks are not supported in this slice")
+            // Trait impls are collected separately (hc_collect_trait_methods).
+            continue
+        }
+        if !hc_reject_link_hook(c, ast_get(arena, implnode, IM_HOOKS), implnode) {
             return
         }
         let assoc = ast_get(arena, implnode, IM_ASSOC_TYPES)
@@ -5814,12 +7336,14 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
             return
         }
         let impl_tplist = ast_get(arena, implnode, IM_TYPE_PARAMS)
+        var impl_gp = GParams { names: [], bstart: [], bcount: [], bounds: [] }
         var impl_params: Array<String> = []
         if impl_tplist != 0 {
-            impl_params = hc_gparams_collect(c, impl_tplist)
+            impl_gp = hc_gparams_collect(c, impl_tplist)
             if (*c).failed {
                 return
             }
+            impl_params = impl_gp.names
         }
         let tarb = ast_get(arena, implnode, IM_TARGET)
         let tk = ast_get(arena, tarb, TY_KIND)
@@ -5827,10 +7351,20 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
             hc_fail(c, line, col, "inherent impl target must be a struct or enum type")
             return
         }
-        let tname = (*c).strings[ast_get(arena, tarb, TY_NAME)]
+        let tname = hc_str(c, ast_get(arena, tarb, TY_NAME))
         let targs = ast_get(arena, tarb, TY_ARGS)
         let gsi = hc_find_gstruct(c, tname)
         let gei = hc_find_genum(c, tname)
+        if gsi < 0 && gei < 0 && hc_find_struct(c, tname) < 0 && hc_find_enum(c, tname) < 0 && hc_find_alias(c, tname) < 0 {
+            if tname == "Option" || tname == "Result" {
+                hc_fail(c, line, col, "cannot add inherent methods to builtin type '" + tname + "'")
+                return
+            }
+            if tname == "Box" || tname == "Array" || tname == "Map" || tname == "Set" || tname == "Iterator" || tname == "Unit" || tname == "Int" || tname == "Float" || tname == "Bool" || tname == "String" {
+                hc_fail(c, line, col, "inherent impl target must be a struct or enum type")
+                return
+            }
+        }
         var owner_kind = 0
         var owner = 0
         var target_tid = 0
@@ -5919,14 +7453,16 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                 hc_fail(c, mline, mcol, "method attributes (#[panic_handler]/#[global_allocator]/#[link_name]) are not supported in this slice")
                 return
             }
-            let mname = (*c).strings[ast_get(arena, mnode, FN_NAME)]
+            let mname = hc_str(c, ast_get(arena, mnode, FN_NAME))
             let mtplist = ast_get(arena, mnode, FN_TYPE_PARAMS)
+            var mgp = GParams { names: [], bstart: [], bcount: [], bounds: [] }
             var mparams: Array<String> = []
             if mtplist != 0 {
-                mparams = hc_gparams_collect(c, mtplist)
+                mgp = hc_gparams_collect(c, mtplist)
                 if (*c).failed {
                     return
                 }
+                mparams = mgp.names
             }
             if is_generic_impl || mparams.len() > 0 {
                 // Validate receiver placement and body presence, then record a
@@ -5948,7 +7484,7 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                         }
                         has_self = true
                     } else {
-                        let pname = (*c).strings[ast_get(arena, pnode, PARAM_NAME)]
+                        let pname = hc_str(c, ast_get(arena, pnode, PARAM_NAME))
                         if pname == "self" {
                             hc_fail_node(c, pnode, "self must be written without a type annotation")
                             return
@@ -5979,6 +7515,13 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                 var ip = 0
                 while ip < impl_params.len() {
                     (*c).mtmpl_impl_params.push(impl_params[ip])
+                    (*c).mtmpl_impl_bstart.push( (*c).mtmpl_impl_bounds.len())
+                    (*c).mtmpl_impl_bcount.push(impl_gp.bcount[ip])
+                    var ibi = 0
+                    while ibi < impl_gp.bcount[ip] {
+                        (*c).mtmpl_impl_bounds.push(impl_gp.bounds[impl_gp.bstart[ip] + ibi])
+                        ibi += 1
+                    }
                     ip += 1
                 }
                 (*c).mtmpl_m_pstart.push( (*c).mtmpl_m_params.len())
@@ -5986,6 +7529,13 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                 var mp = 0
                 while mp < mparams.len() {
                     (*c).mtmpl_m_params.push(mparams[mp])
+                    (*c).mtmpl_m_bstart.push( (*c).mtmpl_m_bounds.len())
+                    (*c).mtmpl_m_bcount.push(mgp.bcount[mp])
+                    var mbi = 0
+                    while mbi < mgp.bcount[mp] {
+                        (*c).mtmpl_m_bounds.push(mgp.bounds[mgp.bstart[mp] + mbi])
+                        mbi += 1
+                    }
                     mp += 1
                 }
                 let newmi = (*c).mtmpl_names.len() - 1
@@ -6019,7 +7569,7 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                     has_self = true
                     (*c).fn_ptypes.push(target_tid)
                 } else {
-                    let pname = (*c).strings[ast_get(arena, pnode, PARAM_NAME)]
+                    let pname = hc_str(c, ast_get(arena, pnode, PARAM_NAME))
                     if pname == "self" {
                         hc_fail_node(c, pnode, "self must be written without a type annotation")
                         return
@@ -6054,6 +7604,8 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                 }
             }
             (*c).fn_names.push(mname)
+            (*c).fn_trait_ctx.push(0)
+            (*c).fn_timpl_ctx.push(-1)
             (*c).fn_is_method.push(true)
             (*c).fn_method_type.push(target_tid)
             var hs_i = 0
@@ -6071,6 +7623,568 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
             (*c).fn_display.push(mname)
         }
     }
+}
+
+// Register one trait-impl (explicit override or injected default) method as a
+// method template owned by trait impl `ti`. Returns the template index or -1.
+unsafe fn hc_push_trait_template(c: *mut Compiler, ti: Int, mnode: Int, mname: String, mgp: GParams, has_self: Bool, line: Int, col: Int) -> Int {
+    let tid = (*c).timpl_trait[ti]
+    (*c).mtmpl_names.push(mname)
+    (*c).mtmpl_nodes.push(mnode)
+    (*c).mtmpl_has_self.push(has_self)
+    (*c).mtmpl_owner_kind.push(3)
+    (*c).mtmpl_owner.push(ti)
+    (*c).mtmpl_target_node.push( (*c).timpl_target_nodes[ti])
+    (*c).mtmpl_impl_pstart.push( (*c).mtmpl_impl_params.len())
+    (*c).mtmpl_impl_pcount.push( (*c).timpl_pcount[ti])
+    var ip = 0
+    while ip < (*c).timpl_pcount[ti] {
+        let idx = (*c).timpl_pstart[ti] + ip
+        (*c).mtmpl_impl_params.push( (*c).timpl_params[idx])
+        (*c).mtmpl_impl_bstart.push( (*c).mtmpl_impl_bounds.len())
+        (*c).mtmpl_impl_bcount.push( (*c).timpl_bcount[idx])
+        var ibi = 0
+        while ibi < (*c).timpl_bcount[idx] {
+            (*c).mtmpl_impl_bounds.push( (*c).timpl_bounds[ (*c).timpl_bstart[idx] + ibi])
+            ibi += 1
+        }
+        ip += 1
+    }
+    (*c).mtmpl_m_pstart.push( (*c).mtmpl_m_params.len())
+    (*c).mtmpl_m_pcount.push(mgp.names.len())
+    var mp = 0
+    while mp < mgp.names.len() {
+        (*c).mtmpl_m_params.push(mgp.names[mp])
+        (*c).mtmpl_m_bstart.push( (*c).mtmpl_m_bounds.len())
+        (*c).mtmpl_m_bcount.push(mgp.bcount[mp])
+        var mbi = 0
+        while mbi < mgp.bcount[mp] {
+            (*c).mtmpl_m_bounds.push(mgp.bounds[mgp.bstart[mp] + mbi])
+            mbi += 1
+        }
+        mp += 1
+    }
+    let mi = (*c).mtmpl_names.len() - 1
+    let _tid = tid
+    if !hc_validate_mt_signature(c, mi, line, col) {
+        return -1
+    }
+    return mi
+}
+
+// Collect methods of all trait impls: explicit overrides become trait method
+// templates (owner_kind=3); trait methods with bodies not overridden are
+// injected as templates per impl (matching reference default-method semantics).
+unsafe fn hc_collect_trait_methods(c: *mut Compiler) -> Bool {
+    let arena = (*c).arena
+    var ti = 0
+    while ti < (*c).timpl_trait.len() {
+        let tid = (*c).timpl_trait[ti]
+        let tname = (*c).trait_names[tid]
+        let d = (*c).timpl_decls[ti]
+        // Explicit impl methods.
+        var mcur = ast_get(arena, d, IM_METHODS)
+        while mcur != 0 {
+            let mnode = ast_get(arena, mcur, L_VALUE)
+            mcur = ast_get(arena, mcur, L_NEXT)
+            if ast_kind(arena, mnode) != NK_FN {
+                hc_fail_node(c, mnode, "internal error: expected a method declaration")
+                return false
+            }
+            let mline = ast_line(arena, mnode)
+            let mcol = ast_col(arena, mnode)
+            let mname = hc_str(c, ast_get(arena, mnode, FN_NAME))
+            if hc_find_timpl_template(c, ti, mname) >= 0 {
+                hc_fail_node(c, mnode, "duplicate method '" + mname + "' in trait impl")
+                return false
+            }
+            let tm = hc_trait_find_method(c, tid, mname)
+            if tm < 0 {
+                hc_fail_node(c, mnode, "method '" + mname + "' is not part of trait '" + tname + "'")
+                return false
+            }
+            // Receiver placement.
+            let pfirst = ast_get(arena, mnode, FN_PARAMS)
+            var has_self = false
+            if pfirst != 0 {
+                var pcurv = pfirst
+                var firstp = true
+                while pcurv != 0 {
+                    let pnode = ast_get(arena, pcurv, L_VALUE)
+                    pcurv = ast_get(arena, pcurv, L_NEXT)
+                    if ast_get(arena, pnode, PARAM_IS_SELF) != 0 {
+                        if !firstp {
+                            hc_fail_node(c, pnode, "self must be the first parameter")
+                            return false
+                        }
+                        has_self = true
+                    } else {
+                        let pn = hc_str(c, ast_get(arena, pnode, PARAM_NAME))
+                        if pn == "self" {
+                            hc_fail_node(c, pnode, "self must be written without a type annotation")
+                            return false
+                        }
+                    }
+                    firstp = false
+                }
+            }
+            if !has_self {
+                if pfirst == 0 {
+                    hc_fail_node(c, mnode, "trait method '" + mname + "' must take self")
+                } else {
+                    hc_fail_node(c, mnode, "trait method '" + mname + "' must take self as its first parameter")
+                }
+                return false
+            }
+            if ast_get(arena, mnode, FN_BODY) == 0 {
+                hc_fail_node(c, mnode, "method '" + mname + "' has no body (extern methods are not supported)")
+                return false
+            }
+            let mtplist = ast_get(arena, mnode, FN_TYPE_PARAMS)
+            var mgp = GParams { names: [], bstart: [], bcount: [], bounds: [] }
+            if mtplist != 0 {
+                mgp = hc_gparams_collect(c, mtplist)
+                if (*c).failed {
+                    return false
+                }
+            }
+            let mi = hc_push_trait_template(c, ti, mnode, mname, mgp, true, mline, mcol)
+            if (*c).failed || mi < 0 {
+                return false
+            }
+        }
+        // Inject default methods that this impl does not override.
+        var tm = (*c).trait_m_start[tid]
+        let tmend = tm + (*c).trait_m_count[tid]
+        while tm < tmend {
+            let mname = (*c).trait_m_names[tm]
+            if hc_find_timpl_template(c, ti, mname) < 0 {
+                if !(*c).trait_m_has_body[tm] {
+                    let iline = ast_line(arena, d)
+                    let icol = ast_col(arena, d)
+                    hc_fail(c, iline, icol, "trait impl for '" + tname + "' is missing method '" + mname + "'")
+                    return false
+                }
+                var dgp = GParams { names: [], bstart: [], bcount: [], bounds: [] }
+                let pst = (*c).trait_m_pstart[tm]
+                var pj = 0
+                while pj < (*c).trait_m_pcount[tm] {
+                    let idx = pst + pj
+                    dgp.names.push( (*c).trait_m_params[idx])
+                    dgp.bstart.push(dgp.bounds.len())
+                    dgp.bcount.push( (*c).trait_m_bcount[idx])
+                    var bi = 0
+                    while bi < (*c).trait_m_bcount[idx] {
+                        dgp.bounds.push( (*c).trait_m_bounds[ (*c).trait_m_bstart[idx] + bi])
+                        bi += 1
+                    }
+                    pj += 1
+                }
+                let mnode = (*c).trait_m_nodes[tm]
+                let mi = hc_push_trait_template(c, ti, mnode, mname, dgp, true, ast_line(arena, mnode), ast_col(arena, mnode))
+                if (*c).failed || mi < 0 {
+                    return false
+                }
+            }
+            tm += 1
+        }
+        ti += 1
+    }
+    return true
+}
+
+// Validate trait method signatures with Self as an opaque type bounded by the
+// trait itself and method type parameters as bounded opaque types.
+unsafe fn hc_validate_trait_declarations(c: *mut Compiler) -> Bool {
+    let arena = (*c).arena
+    var tid = 0
+    while tid < (*c).trait_names.len() {
+        var sbs: Array<Int> = []
+        sbs.push(tid)
+        let self_t = hc_new_opaque_b(c, "Self", sbs)
+        let oldn = (*c).ty_param_names.len()
+        let old_trait = (*c).cur_trait_ctx
+        let old_timpl = (*c).cur_timpl_ctx
+        (*c).cur_trait_ctx = tid + 1
+        (*c).cur_timpl_ctx = -1
+        (*c).ty_param_names.push("Self")
+        (*c).ty_param_types.push(self_t)
+        let tmstart = (*c).trait_m_start[tid]
+        let tmcnt = (*c).trait_m_count[tid]
+        var mi = 0
+        while mi < tmcnt {
+            let tm = tmstart + mi
+            let mnode = (*c).trait_m_nodes[tm]
+            let mname = (*c).trait_m_names[tm]
+            let mline = ast_line(arena, mnode)
+            let mcol = ast_col(arena, mnode)
+            let m_oldn = (*c).ty_param_names.len()
+            let pst = (*c).trait_m_pstart[tm]
+            var j = 0
+            while j < (*c).trait_m_pcount[tm] {
+                let idx = pst + j
+                var bs: Array<Int> = []
+                var bi = 0
+                while bi < (*c).trait_m_bcount[idx] {
+                    bs.push( (*c).trait_m_bounds[ (*c).trait_m_bstart[idx] + bi])
+                    bi += 1
+                }
+                let op = hc_new_opaque_b(c, (*c).trait_m_params[idx], bs)
+                (*c).ty_param_names.push( (*c).trait_m_params[idx])
+                (*c).ty_param_types.push(op)
+                j += 1
+            }
+            var pcur = ast_get(arena, mnode, FN_PARAMS)
+            while pcur != 0 {
+                let pnode = ast_get(arena, pcur, L_VALUE)
+                pcur = ast_get(arena, pcur, L_NEXT)
+                if ast_get(arena, pnode, PARAM_IS_SELF) == 0 {
+                    let pty = hc_type_of(c, ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+                    if (*c).failed {
+                        hc_pop_type_env(c, oldn)
+                        (*c).cur_trait_ctx = old_trait
+                        (*c).cur_timpl_ctx = old_timpl
+                        return false
+                    }
+                    if !hc_ty_supported_payload(c, pty) {
+                        hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(c, pty) + " for method '" + mname + "'")
+                        hc_pop_type_env(c, oldn)
+                        (*c).cur_trait_ctx = old_trait
+                        (*c).cur_timpl_ctx = old_timpl
+                        return false
+                    }
+                }
+            }
+            let _rt = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
+            hc_pop_type_env(c, m_oldn)
+            if (*c).failed {
+                (*c).cur_trait_ctx = old_trait
+                (*c).cur_timpl_ctx = old_timpl
+                hc_pop_type_env(c, oldn)
+                return false
+            }
+            mi += 1
+        }
+        hc_pop_type_env(c, oldn)
+        (*c).cur_trait_ctx = old_trait
+        (*c).cur_timpl_ctx = old_timpl
+        tid += 1
+    }
+    return true
+}
+
+// Validate one trait impl's overridden methods against the trait declarations.
+unsafe fn hc_validate_one_timpl_sigs(c: *mut Compiler, ti: Int) -> Bool {
+    let arena = (*c).arena
+    let tid = (*c).timpl_trait[ti]
+    let tname = (*c).trait_names[tid]
+    let d = (*c).timpl_decls[ti]
+    let oldn = (*c).ty_param_names.len()
+    let old_trait = (*c).cur_trait_ctx
+    let old_timpl = (*c).cur_timpl_ctx
+    // Impl type parameters as bounded opaque types.
+    var ip = 0
+    while ip < (*c).timpl_pcount[ti] {
+        let idx = (*c).timpl_pstart[ti] + ip
+        var bs: Array<Int> = []
+        var bi = 0
+        while bi < (*c).timpl_bcount[idx] {
+            bs.push( (*c).timpl_bounds[ (*c).timpl_bstart[idx] + bi])
+            bi += 1
+        }
+        let op = hc_new_opaque_b(c, (*c).timpl_params[idx], bs)
+        (*c).ty_param_names.push( (*c).timpl_params[idx])
+        (*c).ty_param_types.push(op)
+        ip += 1
+    }
+    (*c).cur_trait_ctx = tid + 1
+    (*c).cur_timpl_ctx = ti
+    let tline = ast_line(arena, (*c).timpl_target_nodes[ti])
+    let tcol = ast_col(arena, (*c).timpl_target_nodes[ti])
+    let target = hc_type_of(c, (*c).timpl_target_nodes[ti], tline, tcol)
+    if (*c).failed {
+        hc_pop_type_env(c, oldn)
+        (*c).cur_trait_ctx = old_trait
+        (*c).cur_timpl_ctx = old_timpl
+        return false
+    }
+    (*c).ty_param_names.push("Self")
+    (*c).ty_param_types.push(target)
+    // Check each explicit impl method.
+    var mcur = ast_get(arena, d, IM_METHODS)
+    while mcur != 0 {
+        let mnode = ast_get(arena, mcur, L_VALUE)
+        mcur = ast_get(arena, mcur, L_NEXT)
+        let mname = hc_str(c, ast_get(arena, mnode, FN_NAME))
+        let tm = hc_trait_find_method(c, tid, mname)
+        if tm < 0 {
+            continue
+        }
+        let mline = ast_line(arena, mnode)
+        let mcol = ast_col(arena, mnode)
+        // Locate the registered template for method bounds/parameter names.
+        let mi2 = hc_find_timpl_template(c, ti, mname)
+        if mi2 < 0 {
+            continue
+        }
+        // Method-level type parameter count.
+        if (*c).trait_m_pcount[tm] != (*c).mtmpl_m_pcount[mi2] {
+            hc_fail(c, mline, mcol, "method '" + mname + "' has wrong number of type parameters for trait '" + tname + "'")
+            hc_pop_type_env(c, oldn)
+            (*c).cur_trait_ctx = old_trait
+            (*c).cur_timpl_ctx = old_timpl
+            return false
+        }
+        // Impl method must carry at least the trait method's bounds.
+        var tj = 0
+        let tps = (*c).trait_m_pstart[tm]
+        let mps = (*c).mtmpl_m_pstart[mi2]
+        while tj < (*c).trait_m_pcount[tm] {
+            let tidx = tps + tj
+            let midx = mps + tj
+            var tbi = 0
+            while tbi < (*c).trait_m_bcount[tidx] {
+                let bound = (*c).trait_m_bounds[ (*c).trait_m_bstart[tidx] + tbi]
+                var hasb = false
+                var mbi = 0
+                while mbi < (*c).mtmpl_m_bcount[midx] {
+                    if (*c).mtmpl_m_bounds[ (*c).mtmpl_m_bstart[midx] + mbi] == bound {
+                        hasb = true
+                    }
+                    mbi += 1
+                }
+                if !hasb {
+                    hc_fail(c, mline, mcol, "method '" + mname + "' type parameter '" + (*c).mtmpl_m_params[midx] + "' is missing trait bound '" + (*c).trait_names[bound] + "' from trait '" + tname + "'")
+                    hc_pop_type_env(c, oldn)
+                    (*c).cur_trait_ctx = old_trait
+                    (*c).cur_timpl_ctx = old_timpl
+                    return false
+                }
+                tbi += 1
+            }
+            tj += 1
+        }
+        // Parameter count (including self).
+        let tnode = (*c).trait_m_nodes[tm]
+        if ast_list_len(arena, ast_get(arena, tnode, FN_PARAMS)) != ast_list_len(arena, ast_get(arena, mnode, FN_PARAMS)) {
+            hc_fail(c, mline, mcol, "method '" + mname + "' has wrong number of parameters for trait '" + tname + "'")
+            hc_pop_type_env(c, oldn)
+            (*c).cur_trait_ctx = old_trait
+            (*c).cur_timpl_ctx = old_timpl
+            return false
+        }
+        // Method type parameters: trait and impl names both map to the same
+        // fresh opaque placeholders.
+        let mold = (*c).ty_param_names.len()
+        var ops: Array<Int> = []
+        var fp = 0
+        while fp < (*c).trait_m_pcount[tm] {
+            let op = hc_new_opaque(c, "U")
+            ops.push(op)
+            (*c).ty_param_names.push( (*c).trait_m_params[tps + fp])
+            (*c).ty_param_types.push(op)
+            fp += 1
+        }
+        fp = 0
+        while fp < (*c).mtmpl_m_pcount[mi2] {
+            (*c).ty_param_names.push( (*c).mtmpl_m_params[mps + fp])
+            (*c).ty_param_types.push(ops[fp])
+            fp += 1
+        }
+        // Trait expected signature.
+        var expected_ps: Array<Int> = []
+        var tpc = ast_get(arena, tnode, FN_PARAMS)
+        var skip_self = true
+        while tpc != 0 {
+            let pnode = ast_get(arena, tpc, L_VALUE)
+            tpc = ast_get(arena, tpc, L_NEXT)
+            if skip_self {
+                skip_self = false
+            } else {
+                let pty = hc_type_of(c, ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+                expected_ps.push(pty)
+            }
+        }
+        let expected_ret = hc_type_of(c, ast_get(arena, tnode, FN_RET_TYPE), ast_line(arena, tnode), ast_col(arena, tnode))
+        // Actual impl signature.
+        var actual_ps: Array<Int> = []
+        var mpc = ast_get(arena, mnode, FN_PARAMS)
+        skip_self = true
+        while mpc != 0 {
+            let pnode = ast_get(arena, mpc, L_VALUE)
+            mpc = ast_get(arena, mpc, L_NEXT)
+            if skip_self {
+                skip_self = false
+            } else {
+                let pty = hc_type_of(c, ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+                actual_ps.push(pty)
+            }
+        }
+        let actual_ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
+        hc_pop_type_env(c, mold)
+        if (*c).failed {
+            hc_pop_type_env(c, oldn)
+            (*c).cur_trait_ctx = old_trait
+            (*c).cur_timpl_ctx = old_timpl
+            return false
+        }
+        var pi2 = 0
+        while pi2 < expected_ps.len() && pi2 < actual_ps.len() {
+            if !hc_ty_unify(c, expected_ps[pi2], actual_ps[pi2]) {
+                hc_fail(c, mline, mcol, "method '" + mname + "' parameter " + str(pi2 + 2) + " does not match trait signature")
+                hc_pop_type_env(c, oldn)
+                (*c).cur_trait_ctx = old_trait
+                (*c).cur_timpl_ctx = old_timpl
+                return false
+            }
+            pi2 += 1
+        }
+        if !hc_ty_unify(c, expected_ret, actual_ret) {
+            hc_fail(c, mline, mcol, "method '" + mname + "' return type does not match trait signature")
+            hc_pop_type_env(c, oldn)
+            (*c).cur_trait_ctx = old_trait
+            (*c).cur_timpl_ctx = old_timpl
+            return false
+        }
+    }
+    hc_pop_type_env(c, oldn)
+    (*c).cur_trait_ctx = old_trait
+    (*c).cur_timpl_ctx = old_timpl
+    return true
+}
+
+unsafe fn hc_validate_trait_impl_signatures(c: *mut Compiler) -> Bool {
+    var ti = 0
+    while ti < (*c).timpl_trait.len() {
+        if !hc_validate_one_timpl_sigs(c, ti) {
+            return false
+        }
+        ti += 1
+    }
+    return true
+}
+
+// Validate one trait default method body in a throwaway compiler copy with
+// Self and method type parameters as bounded opaque types. This catches errors
+// even for traits that no impl uses (matching the reference).
+unsafe fn hc_validate_one_trait_default(c: *mut Compiler, tid: Int, tm: Int) -> Bool {
+    let arena = (*c).arena
+    let mnode = (*c).trait_m_nodes[tm]
+    let mname = (*c).trait_m_names[tm]
+    let mline = ast_line(arena, mnode)
+    let mcol = ast_col(arena, mnode)
+    var tmp = *c
+    tmp.failed = false
+    tmp.err_line = 0
+    tmp.err_col = 0
+    tmp.err_msg = ""
+    tmp.ty_param_names = []
+    tmp.ty_param_types = []
+    tmp.box_depth = 0
+    var sbs: Array<Int> = []
+    sbs.push(tid)
+    let self_t = hc_new_opaque_b(addr_of_mut(tmp), "Self", sbs)
+    var envnames: Array<String> = []
+    var envtypes: Array<Int> = []
+    envnames.push("Self")
+    envtypes.push(self_t)
+    let pst = (*c).trait_m_pstart[tm]
+    var ptypes: Array<Int> = []
+    ptypes.push(self_t)
+    var j = 0
+    while j < (*c).trait_m_pcount[tm] {
+        let idx = pst + j
+        var bs: Array<Int> = []
+        var bi = 0
+        while bi < (*c).trait_m_bcount[idx] {
+            bs.push( (*c).trait_m_bounds[ (*c).trait_m_bstart[idx] + bi])
+            bi += 1
+        }
+        let op = hc_new_opaque_b(addr_of_mut(tmp), (*c).trait_m_params[idx], bs)
+        envnames.push( (*c).trait_m_params[idx])
+        envtypes.push(op)
+        j += 1
+    }
+    tmp.ty_param_names = envnames
+    tmp.ty_param_types = envtypes
+    tmp.cur_trait_ctx = tid + 1
+    tmp.cur_timpl_ctx = -1
+    var pcur = ast_get(arena, mnode, FN_PARAMS)
+    var firstp = true
+    while pcur != 0 {
+        let pnode = ast_get(arena, pcur, L_VALUE)
+        pcur = ast_get(arena, pcur, L_NEXT)
+        if firstp {
+            firstp = false
+        } else {
+            let pty = hc_type_of(addr_of_mut(tmp), ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+            if tmp.failed {
+                hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
+                return false
+            }
+            ptypes.push(pty)
+        }
+    }
+    let ret = hc_type_of(addr_of_mut(tmp), ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
+    if tmp.failed {
+        hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
+        return false
+    }
+    tmp.ty_param_names = []
+    tmp.ty_param_types = []
+    let fidx = tmp.fn_names.len()
+    tmp.fn_names.push("#hc_trait_default#" + str(tm))
+    tmp.fn_trait_ctx.push(tid + 1)
+    tmp.fn_timpl_ctx.push(-1)
+    tmp.fn_is_method.push(true)
+    tmp.fn_method_type.push(self_t)
+    tmp.fn_method_has_self.push(1)
+    tmp.fn_nparams.push(ptypes.len())
+    tmp.fn_ret.push(ret)
+    tmp.fn_pstart.push(tmp.fn_ptypes.len())
+    j = 0
+    while j < ptypes.len() {
+        tmp.fn_ptypes.push(ptypes[j])
+        j += 1
+    }
+    tmp.fn_nodes.push(mnode)
+    tmp.fn_code.push(-1)
+    tmp.fn_env_start.push(tmp.fn_env_names.len())
+    tmp.fn_env_count.push(envnames.len())
+    j = 0
+    while j < envnames.len() {
+        tmp.fn_env_names.push(envnames[j])
+        tmp.fn_env_types.push(envtypes[j])
+        j += 1
+    }
+    tmp.fn_display.push(mname)
+    hc_compile_fn(addr_of_mut(tmp), fidx)
+    if tmp.failed {
+        hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
+        return false
+    }
+    (*c).trait_choice_nodes = tmp.trait_choice_nodes
+    (*c).trait_choice_traits = tmp.trait_choice_traits
+    return true
+}
+
+unsafe fn hc_validate_trait_default_bodies(c: *mut Compiler) -> Bool {
+    var tid = 0
+    while tid < (*c).trait_names.len() {
+        let st = (*c).trait_m_start[tid]
+        var i = 0
+        while i < (*c).trait_m_count[tid] {
+            let tm = st + i
+            if (*c).trait_m_has_body[tm] {
+                if !hc_validate_one_trait_default(c, tid, tm) {
+                    return false
+                }
+            }
+            i += 1
+        }
+        tid += 1
+    }
+    return true
 }
 
 // ---------------------------------------------------------------------------
@@ -6226,7 +8340,7 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_FLOAT
     }
     if k == EK_IDENT {
-        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let name = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         let li = hc_find_local(c, name)
         if li >= 0 {
             return (*c).locals[li].ty
@@ -6239,7 +8353,7 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_ERR
     }
     if k == EK_UNARY {
-        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let op = hc_str(c, ast_get(arena, node, EX_OP))
         let ot = hc_expr_type_hint(c, ast_get(arena, node, EX_A))
         if (*c).failed {
             return HC_TY_ERR
@@ -6277,7 +8391,7 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
     }
     if k == EK_FIELD {
         let base = ast_get(arena, node, EX_A)
-        let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+        let fname = hc_str(c, ast_get(arena, node, EX_OP))
         let bty = hc_expr_type_hint(c, base)
         if (*c).failed {
             return HC_TY_ERR
@@ -6318,7 +8432,7 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
     if k == EK_CALL {
         let callee = ast_get(arena, node, EX_A)
         if ast_get(arena, callee, EX_KIND) == EK_IDENT {
-            let name = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
+            let name = hc_str(c, ast_get(arena, callee, EX_STR_VALUE))
             if name == "raw_alloc" {
                 return hc_ty_pointer(c, HC_TY_BOOL, true)
             }
@@ -6355,7 +8469,7 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        let mname = (*c).strings[ast_get(arena, node, EX_OP)]
+        let mname = hc_str(c, ast_get(arena, node, EX_OP))
         if hc_ty_is_pointer(c, rty) {
             if mname == "is_null" {
                 return HC_TY_BOOL
@@ -6377,7 +8491,7 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_ERR
     }
     if k == EK_STRUCT_INIT {
-        let name = (*c).strings[ast_get(arena, node, EX_OP)]
+        let name = hc_str(c, ast_get(arena, node, EX_OP))
         let si = hc_find_struct(c, name)
         if si >= 0 {
             return (*c).struct_tids[si]
@@ -6401,7 +8515,7 @@ unsafe fn hc_check_mutable_place(c: *mut Compiler, node: Int, err_node: Int, wha
     }
     let k = ast_get(arena, node, EX_KIND)
     if k == EK_IDENT {
-        let rname = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let rname = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         let li = hc_find_local(c, rname)
         if li < 0 {
             hc_fail_node(c, node, "unknown variable '" + rname + "'")
@@ -6425,7 +8539,7 @@ unsafe fn hc_check_mutable_place(c: *mut Compiler, node: Int, err_node: Int, wha
     if k == EK_FIELD || k == EK_INDEX {
         return hc_check_mutable_place(c, ast_get(arena, node, EX_A), err_node, what, prefix, imm_suffix, iter_suffix)
     }
-    if k == EK_UNARY && (*c).strings[ast_get(arena, node, EX_OP)] == "*" {
+    if k == EK_UNARY && hc_str(c, ast_get(arena, node, EX_OP)) == "*" {
         let pt = hc_expr_type_hint(c, ast_get(arena, node, EX_A))
         if (*c).failed {
             return false
@@ -6469,7 +8583,7 @@ unsafe fn hc_place_mutable_root(c: *mut Compiler, node: Int, err_node: Int, pref
     if root == 0 {
         return -2
     }
-    let rname = (*c).strings[ast_get( (*c).arena, root, EX_STR_VALUE)]
+    let rname = hc_str(c, ast_get( (*c).arena, root, EX_STR_VALUE))
     let li = hc_find_local(c, rname)
     if li < 0 {
         hc_fail_node(c, root, "unknown variable '" + rname + "'")
@@ -6503,7 +8617,7 @@ unsafe fn hc_place_type(c: *mut Compiler, node: Int) -> Int {
     }
     let k = ast_get(arena, node, EX_KIND)
     if k == EK_IDENT {
-        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let name = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         let li = hc_find_local(c, name)
         if li < 0 {
             hc_fail_node(c, node, "unknown variable '" + name + "'")
@@ -6513,7 +8627,7 @@ unsafe fn hc_place_type(c: *mut Compiler, node: Int) -> Int {
     }
     if k == EK_FIELD {
         let base = ast_get(arena, node, EX_A)
-        let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+        let fname = hc_str(c, ast_get(arena, node, EX_OP))
         let bty = hc_place_type(c, base)
         if (*c).failed {
             return HC_TY_ERR
@@ -6548,7 +8662,7 @@ unsafe fn hc_place_type(c: *mut Compiler, node: Int) -> Int {
         hc_fail_node(c, node, "indexing requires an array, String, or Map base, found " + hc_ty_name(c, bty))
         return HC_TY_ERR
     }
-    if k == EK_UNARY && (*c).strings[ast_get(arena, node, EX_OP)] == "*" {
+    if k == EK_UNARY && hc_str(c, ast_get(arena, node, EX_OP)) == "*" {
         let pt = hc_expr_type_hint(c, ast_get(arena, node, EX_A))
         if (*c).failed {
             return HC_TY_ERR
@@ -6572,7 +8686,7 @@ unsafe fn hc_load_place_value(c: *mut Compiler, node: Int) {
     let a = addr_of_mut( (*c).asm)
     let k = ast_get(arena, node, EX_KIND)
     if k == EK_IDENT {
-        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let name = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         let li = hc_find_local(c, name)
         if li < 0 {
             hc_fail_node(c, node, "unknown variable '" + name + "'")
@@ -6583,7 +8697,7 @@ unsafe fn hc_load_place_value(c: *mut Compiler, node: Int) {
     }
     if k == EK_FIELD {
         let base = ast_get(arena, node, EX_A)
-        let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+        let fname = hc_str(c, ast_get(arena, node, EX_OP))
         let bty = hc_place_type(c, base)
         if (*c).failed {
             return
@@ -6655,7 +8769,7 @@ unsafe fn hc_load_place_value(c: *mut Compiler, node: Int) {
         a64_bl(a, (*c).rt_arr_get)
         return
     }
-    if k == EK_UNARY && (*c).strings[ast_get(arena, node, EX_OP)] == "*" {
+    if k == EK_UNARY && hc_str(c, ast_get(arena, node, EX_OP)) == "*" {
         let pt = hc_emit_expr(c, ast_get(arena, node, EX_A))
         if (*c).failed {
             return
@@ -6698,7 +8812,7 @@ unsafe fn hc_mut_array_receiver(c: *mut Compiler, node: Int, recv: Int, mname: S
 unsafe fn hc_emit_field_read(c: *mut Compiler, node: Int) -> Int {
     let arena = (*c).arena
     let base = ast_get(arena, node, EX_A)
-    let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+    let fname = hc_str(c, ast_get(arena, node, EX_OP))
     let bty = hc_emit_expr(c, base)
     if (*c).failed {
         return HC_TY_ERR
@@ -6775,7 +8889,7 @@ unsafe fn hc_emit_generic_struct_lit(c: *mut Compiler, node: Int, expected_ty: I
     while cur != 0 {
         let pair = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
-        let fname = (*c).strings[ast_get(arena, pair, PAIR_A)]
+        let fname = hc_str(c, ast_get(arena, pair, PAIR_A))
         let fi = hc_find_struct_field(c, si, fname)
         if fi < 0 {
             hc_fail_node(c, node, "struct '" + name + "' has no field '" + fname + "'")
@@ -6815,7 +8929,7 @@ unsafe fn hc_emit_generic_struct_lit(c: *mut Compiler, node: Int, expected_ty: I
     while cur != 0 {
         let pair = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
-        let fname = (*c).strings[ast_get(arena, pair, PAIR_A)]
+        let fname = hc_str(c, ast_get(arena, pair, PAIR_A))
         let value = ast_get(arena, pair, PAIR_B)
         let fi = hc_find_struct_field(c, si, fname)
         let fty = hc_ty_force_resolve(c, (*c).field_types[start + fi])
@@ -6873,7 +8987,7 @@ unsafe fn hc_peek_generic_struct_lit_type(c: *mut Compiler, node: Int, gsi: Int)
     while cur != 0 {
         let pair = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
-        let fname = (*c).strings[ast_get(arena, pair, PAIR_A)]
+        let fname = hc_str(c, ast_get(arena, pair, PAIR_A))
         let value = ast_get(arena, pair, PAIR_B)
         let fi = hc_find_struct_field(c, si, fname)
         if fi < 0 {
@@ -6907,7 +9021,7 @@ unsafe fn hc_peek_generic_struct_lit_type(c: *mut Compiler, node: Int, gsi: Int)
 unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
-    let name = (*c).strings[ast_get(arena, node, EX_OP)]
+    let name = hc_str(c, ast_get(arena, node, EX_OP))
     if name.contains("::") {
         hc_fail_node(c, node, "enum struct variants are not supported in this slice (declare tuple variants and use a struct payload instead)")
         return HC_TY_ERR
@@ -6945,7 +9059,7 @@ unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> I
     while cur != 0 {
         let pair = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
-        let fname = (*c).strings[ast_get(arena, pair, PAIR_A)]
+        let fname = hc_str(c, ast_get(arena, pair, PAIR_A))
         let fi = hc_find_struct_field(c, si, fname)
         if fi < 0 {
             hc_fail_node(c, node, "struct '" + name + "' has no field '" + fname + "'")
@@ -6985,7 +9099,7 @@ unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> I
     while cur != 0 {
         let pair = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
-        let fname = (*c).strings[ast_get(arena, pair, PAIR_A)]
+        let fname = hc_str(c, ast_get(arena, pair, PAIR_A))
         let value = ast_get(arena, pair, PAIR_B)
         let fi = hc_find_struct_field(c, si, fname)
         let fty = (*c).field_types[start + fi]
@@ -7564,7 +9678,7 @@ unsafe fn hc_scan_expr_idents(c: *mut Compiler, node: Int) {
     }
     let k = ast_get(arena, node, EX_KIND)
     if k == EK_IDENT {
-        hc_scan_name(c, (*c).strings[ast_get(arena, node, EX_STR_VALUE)])
+        hc_scan_name(c, hc_str(c, ast_get(arena, node, EX_STR_VALUE)))
         return
     }
     if k == EK_UNARY || k == EK_CAST || k == EK_TRY {
@@ -8004,7 +10118,7 @@ unsafe fn hc_emit_lambda(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     while pcur != 0 {
         let lp = ast_get(arena, pcur, L_VALUE)
         pcur = ast_get(arena, pcur, L_NEXT)
-        let pname = (*c).strings[ast_get(arena, lp, LP_NAME)]
+        let pname = hc_str(c, ast_get(arena, lp, LP_NAME))
         var dup = false
         var sj = 0
         while sj < seen.len() {
@@ -8167,7 +10281,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_FLOAT
     }
     if kind == EK_IDENT {
-        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let name = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         let canon = hc_canonical_builtin_path(c, name)
         if canon == "Option::None" {
             return hc_emit_constructor(c, "Option::None", 0, node, HC_TY_ERR)
@@ -8250,7 +10364,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         return HC_TY_ERR
     }
     if kind == EK_UNARY {
-        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let op = hc_str(c, ast_get(arena, node, EX_OP))
         let operand = ast_get(arena, node, EX_A)
         let a = addr_of_mut( (*c).asm)
         if op == "-" {
@@ -8343,7 +10457,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         return target
     }
     if kind == EK_BINARY {
-        let op = (*c).strings[ast_get(arena, node, EX_OP)]
+        let op = hc_str(c, ast_get(arena, node, EX_OP))
         let a = addr_of_mut( (*c).asm)
         let anode = ast_get(arena, node, EX_A)
         let bnode = ast_get(arena, node, EX_B)
@@ -8426,7 +10540,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
     if kind == EK_STRING_LIT {
         // Materialize the pointer to this literal's bytes in the data pool;
         // its length header sits at [ptr - 8] (see a64_add_string).
-        let s = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let s = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         let a = addr_of_mut( (*c).asm)
         let off = a64_add_string(a, s)
         a64_emit_addr(a, 0, off)
@@ -8714,7 +10828,7 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
             return hc_emit_method_call(c, node, expected_ty)
         }
         if k == EK_IDENT {
-            let nm = (*c).strings[ast_get( (*c).arena, node, EX_STR_VALUE)]
+            let nm = hc_str(c, ast_get( (*c).arena, node, EX_STR_VALUE))
             // Locals/constants shadow generic function and enum template names.
             if hc_find_local(c, nm) < 0 && hc_find_const(c, nm) < 0 {
                 let gfi = hc_find_gfn(c, nm)
@@ -8740,7 +10854,7 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
         if k == EK_CALL {
             let callee = ast_get( (*c).arena, node, EX_A)
             if ast_get( (*c).arena, callee, EX_KIND) == EK_IDENT {
-                let nm = (*c).strings[ast_get( (*c).arena, callee, EX_STR_VALUE)]
+                let nm = hc_str(c, ast_get( (*c).arena, callee, EX_STR_VALUE))
                 let cnm = hc_canonical_builtin_path(c, nm)
                 if cnm == "Option::Some" || cnm == "Option::None" || cnm == "Result::Ok" || cnm == "Result::Err" {
                     return hc_emit_constructor(c, cnm, ast_get( (*c).arena, node, EX_ARGS), node, expected_ty)
@@ -9128,7 +11242,7 @@ unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
         return true
     }
     if k == EK_IDENT {
-        let nm = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let nm = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         let cnm = hc_canonical_builtin_path(c, nm)
         if cnm == "Option::None" {
             return true
@@ -9144,7 +11258,7 @@ unsafe fn hc_expr_is_fresh_composite(c: *mut Compiler, node: Int) -> Bool {
     if k == EK_CALL {
         let callee = ast_get(arena, node, EX_A)
         if ast_get(arena, callee, EX_KIND) == EK_IDENT {
-            let nm = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
+            let nm = hc_str(c, ast_get(arena, callee, EX_STR_VALUE))
             let cnm = hc_canonical_builtin_path(c, nm)
             if cnm == "Option::Some" || cnm == "Option::None" || cnm == "Result::Ok" || cnm == "Result::Err" {
                 return true
@@ -10003,7 +12117,7 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
         return true
     }
     if k == PK_BINDING {
-        let name = (*c).strings[ast_get(arena, pat, PT_NAME)]
+        let name = hc_str(c, ast_get(arena, pat, PT_NAME))
         var i = bind_mark
         while i < (*c).pat_binds.len() {
             if (*c).pat_binds[i].name == name {
@@ -10026,7 +12140,7 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
         return true
     }
     if k == PK_ENUM_VARIANT {
-        let path = (*c).strings[ast_get(arena, pat, PT_PATH)]
+        let path = hc_str(c, ast_get(arena, pat, PT_PATH))
         let cpath = hc_canonical_builtin_path(c, path)
         let args = ast_get(arena, pat, PT_ARGS)
         let argc = ast_list_len(arena, args)
@@ -10102,7 +12216,7 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
         }
         let si = hc_ty_struct_index(c, ty)
         let sname = (*c).struct_names[si]
-        let pname = (*c).strings[ast_get(arena, pat, PT_NAME)]
+        let pname = hc_str(c, ast_get(arena, pat, PT_NAME))
         var p_ok = pname == sname
         if !p_ok {
             let pai = hc_find_alias(c, pname)
@@ -10126,7 +12240,7 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
         while cur != 0 {
             let sf = ast_get(arena, cur, L_VALUE)
             cur = ast_get(arena, cur, L_NEXT)
-            let fname = (*c).strings[ast_get(arena, sf, SPF_NAME)]
+            let fname = hc_str(c, ast_get(arena, sf, SPF_NAME))
             let fi = hc_find_struct_field(c, si, fname)
             if fi < 0 {
                 hc_fail_node(c, sf, "struct '" + sname + "' has no field '" + fname + "'")
@@ -10226,7 +12340,7 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
             hc_fail_node(c, pat, "string pattern cannot match value of type " + hc_ty_name(c, ty))
             return
         }
-        let lit = (*c).strings[ast_get(arena, pat, PT_STR_VALUE)]
+        let lit = hc_str(c, ast_get(arena, pat, PT_STR_VALUE))
         let off = a64_add_string(a, lit)
         hc_load_slot(c, src_slot, 0)
         a64_emit_addr(a, 1, off)
@@ -10322,7 +12436,7 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
         return
     }
     if k == PK_ENUM_VARIANT {
-        let path = (*c).strings[ast_get(arena, pat, PT_PATH)]
+        let path = hc_str(c, ast_get(arena, pat, PT_PATH))
         let cpath = hc_canonical_builtin_path(c, path)
         let args = ast_get(arena, pat, PT_ARGS)
         let argc = ast_list_len(arena, args)
@@ -10441,7 +12555,7 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
         }
         let si = hc_ty_struct_index(c, ty)
         let sname = (*c).struct_names[si]
-        let pname = (*c).strings[ast_get(arena, pat, PT_NAME)]
+        let pname = hc_str(c, ast_get(arena, pat, PT_NAME))
         var p_ok = pname == sname
         if !p_ok {
             let pai = hc_find_alias(c, pname)
@@ -10458,7 +12572,7 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
         while cur != 0 {
             let sf = ast_get(arena, cur, L_VALUE)
             cur = ast_get(arena, cur, L_NEXT)
-            let fname = (*c).strings[ast_get(arena, sf, SPF_NAME)]
+            let fname = hc_str(c, ast_get(arena, sf, SPF_NAME))
             let fi = hc_find_struct_field(c, si, fname)
             if fi < 0 {
                 hc_fail_node(c, sf, "struct '" + sname + "' has no field '" + fname + "'")
@@ -10866,7 +12980,7 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
     let a = addr_of_mut( (*c).asm)
     let target = ast_get(arena, node, EX_A)
     let rhs = ast_get(arena, node, EX_B)
-    let op = (*c).strings[ast_get(arena, node, EX_OP)]
+    let op = hc_str(c, ast_get(arena, node, EX_OP))
     let tkind = ast_get(arena, target, EX_KIND)
     if tkind == EK_INDEX {
         return hc_emit_index_assign(c, node, op)
@@ -10874,14 +12988,14 @@ unsafe fn hc_emit_assign(c: *mut Compiler, node: Int) -> Int {
     if tkind == EK_FIELD {
         return hc_emit_field_assign(c, node, op)
     }
-    if tkind == EK_UNARY && (*c).strings[ast_get(arena, target, EX_OP)] == "*" {
+    if tkind == EK_UNARY && hc_str(c, ast_get(arena, target, EX_OP)) == "*" {
         return hc_emit_deref_assign(c, node, op)
     }
     if tkind != EK_IDENT {
         hc_fail_node(c, node, "only assignment to local variables, array elements or struct fields is supported in this slice")
         return HC_TY_ERR
     }
-    let name = (*c).strings[ast_get(arena, target, EX_STR_VALUE)]
+    let name = hc_str(c, ast_get(arena, target, EX_STR_VALUE))
     let li = hc_find_local(c, name)
     if li < 0 {
         if hc_find_const(c, name) >= 0 {
@@ -11017,7 +13131,7 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     let target = ast_get(arena, node, EX_A)
     let rhs = ast_get(arena, node, EX_B)
     let base = ast_get(arena, target, EX_A)
-    let fname = (*c).strings[ast_get(arena, target, EX_OP)]
+    let fname = hc_str(c, ast_get(arena, target, EX_OP))
     let bty = hc_place_type(c, base)
     if (*c).failed {
         return HC_TY_ERR
@@ -11317,7 +13431,7 @@ unsafe fn hc_emit_place_address(c: *mut Compiler, node: Int) -> Int {
     let a = addr_of_mut( (*c).asm)
     let k = ast_get(arena, node, EX_KIND)
     if k == EK_IDENT {
-        let name = (*c).strings[ast_get(arena, node, EX_STR_VALUE)]
+        let name = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
         let li = hc_find_local(c, name)
         if li < 0 {
             hc_fail_node(c, node, "unknown variable '" + name + "'")
@@ -11328,7 +13442,7 @@ unsafe fn hc_emit_place_address(c: *mut Compiler, node: Int) -> Int {
     }
     if k == EK_FIELD {
         let base = ast_get(arena, node, EX_A)
-        let fname = (*c).strings[ast_get(arena, node, EX_OP)]
+        let fname = hc_str(c, ast_get(arena, node, EX_OP))
         let bty = hc_place_type(c, base)
         if (*c).failed {
             return HC_TY_ERR
@@ -11397,7 +13511,7 @@ unsafe fn hc_emit_place_address(c: *mut Compiler, node: Int) -> Int {
         a64_bl(a, (*c).rt_arr_addr)
         return elem_ty
     }
-    if k == EK_UNARY && (*c).strings[ast_get(arena, node, EX_OP)] == "*" {
+    if k == EK_UNARY && hc_str(c, ast_get(arena, node, EX_OP)) == "*" {
         let pt = hc_emit_expr(c, ast_get(arena, node, EX_A))
         if (*c).failed {
             return HC_TY_ERR
@@ -11428,7 +13542,7 @@ unsafe fn hc_emit_addr_of(c: *mut Compiler, node: Int, place: Int, want_mut: Boo
     }
     let kind = ast_get(arena, place, EX_KIND)
     var is_deref = false
-    if kind == EK_UNARY && (*c).strings[ast_get(arena, place, EX_OP)] == "*" {
+    if kind == EK_UNARY && hc_str(c, ast_get(arena, place, EX_OP)) == "*" {
         is_deref = true
     }
     if kind != EK_IDENT && kind != EK_FIELD && kind != EK_INDEX && !is_deref {
@@ -11436,7 +13550,7 @@ unsafe fn hc_emit_addr_of(c: *mut Compiler, node: Int, place: Int, want_mut: Boo
         return HC_TY_ERR
     }
     if kind == EK_IDENT {
-        let vname = (*c).strings[ast_get(arena, place, EX_STR_VALUE)]
+        let vname = hc_str(c, ast_get(arena, place, EX_STR_VALUE))
         let li_v = hc_find_local(c, vname)
         if li_v < 0 {
             hc_fail_node(c, place, "cannot take the address of '" + vname + "' (not a variable or place)")
@@ -12085,6 +14199,9 @@ unsafe fn hc_ty_format_direct_ok(c: *mut Compiler, ty: Int) -> Bool {
     if ty == HC_TY_ERR || ty == HC_TY_NEVER {
         return false
     }
+    if hc_ty_kind(c, ty) == HC_TY_PROJECTION && (*c).ty_param_names.len() > 0 {
+        return true
+    }
     if hc_ty_is_iter(c, ty) {
         return false
     }
@@ -12432,7 +14549,7 @@ unsafe fn hc_emit_format_runtime(c: *mut Compiler, node: Int, args: Int, literal
     let base = (*c).nslots
     (*c).nslots = base + argc
     if literal_fmt {
-        let fmt_s = (*c).strings[ast_get(arena, first, EX_STR_VALUE)]
+        let fmt_s = hc_str(c, ast_get(arena, first, EX_STR_VALUE))
         let foff = a64_add_string(a, fmt_s)
         a64_emit_addr(a, 0, foff)
         hc_store_slot(c, base, 0)
@@ -12503,7 +14620,7 @@ unsafe fn hc_emit_format_call(c: *mut Compiler, node: Int, args: Int) -> Int {
     }
     let first = ast_get(arena, args, L_VALUE)
     if ast_get(arena, first, EX_KIND) == EK_STRING_LIT {
-        let fmt_s = (*c).strings[ast_get(arena, first, EX_STR_VALUE)]
+        let fmt_s = hc_str(c, ast_get(arena, first, EX_STR_VALUE))
         if !hc_format_literal_check(c, first, fmt_s, argc - 1) {
             return HC_TY_ERR
         }
@@ -12575,7 +14692,7 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
     }
     if ast_get(arena, first, EX_KIND) == EK_STRING_LIT {
         if argc == 1 {
-            let fmt_s = (*c).strings[ast_get(arena, first, EX_STR_VALUE)]
+            let fmt_s = hc_str(c, ast_get(arena, first, EX_STR_VALUE))
             if !hc_format_has_brace(fmt_s) {
                 let off = a64_add_string(a, fmt_s)
                 a64_emit_addr(a, 0, off)
@@ -12600,7 +14717,7 @@ unsafe fn hc_emit_print(c: *mut Compiler, node: Int, name: String, args: Int) ->
             }
             return HC_TY_UNIT
         }
-        let fmt_s = (*c).strings[ast_get(arena, first, EX_STR_VALUE)]
+        let fmt_s = hc_str(c, ast_get(arena, first, EX_STR_VALUE))
         if !hc_format_literal_check(c, first, fmt_s, argc - 1) {
             return HC_TY_ERR
         }
@@ -12882,6 +14999,9 @@ unsafe fn hc_ty_generic_nesting(c: *mut Compiler, t: Int, guard: Int) -> Int {
     if k == HC_TY_SET || k == HC_TY_ITER {
         return 1 + hc_ty_generic_nesting(c, (*c).ty_a[rt], guard + 1)
     }
+    if k == HC_TY_PROJECTION {
+        return 1 + hc_ty_generic_nesting(c, (*c).ty_a[rt], guard + 1)
+    }
     if k == HC_TY_STRUCT {
         let si = hc_ty_struct_index(c, rt)
         let gb = (*c).struct_gbase[si]
@@ -12958,6 +15078,9 @@ unsafe fn hc_instantiate_gfn(c: *mut Compiler, tmpl: Int, args: Array<Int>, line
     if existing >= 0 {
         return existing
     }
+    if !hc_gfn_check_bounds(c, tmpl, args, line, col) {
+        return HC_TY_ERR
+    }
     if hc_gargs_nesting(c, args) > 32 {
         let arena0 = (*c).arena
         let dnode = (*c).gfn_decls[tmpl]
@@ -12985,6 +15108,8 @@ unsafe fn hc_instantiate_gfn(c: *mut Compiler, tmpl: Int, args: Array<Int>, line
         i += 1
     }
     (*c).fn_names.push(mname)
+    (*c).fn_trait_ctx.push(0)
+    (*c).fn_timpl_ctx.push(-1)
     (*c).fn_is_method.push(false)
     (*c).fn_method_type.push(0)
     (*c).fn_method_has_self.push(0)
@@ -13046,7 +15171,14 @@ unsafe fn hc_emit_generic_call(c: *mut Compiler, node: Int, name: String, tmpl: 
     } else {
         var ti = 0
         while ti < tcount {
-            let v = hc_new_infer_var(c)
+            let idx = (*c).gfn_pstart[tmpl] + ti
+            var bs: Array<Int> = []
+            var bi = 0
+            while bi < (*c).gfn_bcount[idx] {
+                bs.push( (*c).gfn_bounds[ (*c).gfn_bstart[idx] + bi])
+                bi += 1
+            }
+            let v = hc_new_infer_b(c, bs)
             targs.push(v)
             ivars.push(v)
             ti += 1
@@ -13250,7 +15382,7 @@ unsafe fn hc_peek_generic_call_type(c: *mut Compiler, node: Int, tmpl: Int) -> I
             }
             aty = hc_peek_callback_type(c, anode, eps, HC_TY_ERR)
         } else if ak == EK_IDENT {
-            let nm = (*c).strings[ast_get(arena, anode, EX_STR_VALUE)]
+            let nm = hc_str(c, ast_get(arena, anode, EX_STR_VALUE))
             let gfi = hc_find_gfn(c, nm)
             if gfi >= 0 {
                 aty = hc_peek_generic_fn_value_type(c, gfi, pty)
@@ -13281,7 +15413,14 @@ unsafe fn hc_validate_gfn_signature(c: *mut Compiler, tmpl: Int, line: Int, col:
     var vars: Array<Int> = []
     var i = 0
     while i < n {
-        vars.push(hc_new_infer_var(c))
+        let idx = (*c).gfn_pstart[tmpl] + i
+        var bs: Array<Int> = []
+        var bi = 0
+        while bi < (*c).gfn_bcount[idx] {
+            bs.push( (*c).gfn_bounds[ (*c).gfn_bstart[idx] + bi])
+            bi += 1
+        }
+        vars.push(hc_new_opaque_b(c, (*c).gfn_params[idx], bs))
         i += 1
     }
     let shape = hc_gfn_shape(c, tmpl, vars, line, col)
@@ -13299,13 +15438,27 @@ unsafe fn hc_validate_mt_signature(c: *mut Compiler, mi: Int, line: Int, col: In
     var iargs: Array<Int> = []
     var i = 0
     while i < ic {
-        iargs.push(hc_new_infer_var(c))
+        let idx = (*c).mtmpl_impl_pstart[mi] + i
+        var bs: Array<Int> = []
+        var bi = 0
+        while bi < (*c).mtmpl_impl_bcount[idx] {
+            bs.push( (*c).mtmpl_impl_bounds[ (*c).mtmpl_impl_bstart[idx] + bi])
+            bi += 1
+        }
+        iargs.push(hc_new_opaque_b(c, (*c).mtmpl_impl_params[idx], bs))
         i += 1
     }
     var margs: Array<Int> = []
     i = 0
     while i < mc {
-        margs.push(hc_new_infer_var(c))
+        let idx = (*c).mtmpl_m_pstart[mi] + i
+        var bs: Array<Int> = []
+        var bi = 0
+        while bi < (*c).mtmpl_m_bcount[idx] {
+            bs.push( (*c).mtmpl_m_bounds[ (*c).mtmpl_m_bstart[idx] + bi])
+            bi += 1
+        }
+        margs.push(hc_new_opaque_b(c, (*c).mtmpl_m_params[idx], bs))
         i += 1
     }
     if (*c).mtmpl_owner_kind[mi] != 0 {
@@ -13336,7 +15489,29 @@ unsafe fn hc_new_opaque(c: *mut Compiler, name: String) -> Int {
     (*c).ty_b.push( (*c).opaque_names.len())
     (*c).opaque_names.push(name)
     (*c).opaque_polyrec.push(false)
+    (*c).opaque_bstart.push( (*c).opaque_bounds.len())
+    (*c).opaque_bcount.push(0)
     return (*c).ty_kind.len() - 1
+}
+
+// Create an opaque type parameter with attached trait bounds (declaration
+// validation copies).
+unsafe fn hc_new_opaque_b(c: *mut Compiler, name: String, bounds: Array<Int>) -> Int {
+    let t = hc_new_opaque(c, name)
+    let oi = (*c).ty_b[t]
+    var i = 0
+    while i < bounds.len() {
+        (*c).opaque_bounds.push(bounds[i])
+        (*c).opaque_bcount[oi] = (*c).opaque_bcount[oi] + 1
+        i += 1
+    }
+    return t
+}
+
+// Trait bound at index `bi` of opaque type `t`.
+unsafe fn hc_opaque_bound_at(c: *mut Compiler, t: Int, bi: Int) -> Int {
+    let oi = (*c).ty_b[t]
+    return (*c).opaque_bounds[ (*c).opaque_bstart[oi] + bi]
 }
 
 unsafe fn hc_new_polyrec_opaque(c: *mut Compiler, name: String) -> Int {
@@ -13345,6 +15520,8 @@ unsafe fn hc_new_polyrec_opaque(c: *mut Compiler, name: String) -> Int {
     (*c).ty_b.push( (*c).opaque_names.len())
     (*c).opaque_names.push(name)
     (*c).opaque_polyrec.push(true)
+    (*c).opaque_bstart.push( (*c).opaque_bounds.len())
+    (*c).opaque_bcount.push(0)
     return (*c).ty_kind.len() - 1
 }
 
@@ -13362,6 +15539,9 @@ unsafe fn hc_ty_contains_polyrec(c: *mut Compiler, t: Int, depth: Int) -> Bool {
         if oi >= 0 && oi < (*c).opaque_polyrec.len() {
             return (*c).opaque_polyrec[oi]
         }
+        return false
+    }
+    if k == HC_TY_PROJECTION {
         return false
     }
     if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_POINTER || k == HC_TY_SET || k == HC_TY_ITER {
@@ -13434,7 +15614,14 @@ unsafe fn hc_validate_gfn_body(c: *mut Compiler, tmpl: Int) -> Bool {
     var args: Array<Int> = []
     var i = 0
     while i < n {
-        args.push(hc_new_opaque(addr_of_mut(tmp), (*c).gfn_params[ (*c).gfn_pstart[tmpl] + i]))
+        let idx = (*c).gfn_pstart[tmpl] + i
+        var bs: Array<Int> = []
+        var bi = 0
+        while bi < (*c).gfn_bcount[idx] {
+            bs.push( (*c).gfn_bounds[ (*c).gfn_bstart[idx] + bi])
+            bi += 1
+        }
+        args.push(hc_new_opaque_b(addr_of_mut(tmp), (*c).gfn_params[idx], bs))
         i += 1
     }
     let tfidx = hc_instantiate_gfn(addr_of_mut(tmp), tmpl, args, line, col)
@@ -13451,6 +15638,8 @@ unsafe fn hc_validate_gfn_body(c: *mut Compiler, tmpl: Int) -> Bool {
         hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
         return false
     }
+    (*c).trait_choice_nodes = tmp.trait_choice_nodes
+    (*c).trait_choice_traits = tmp.trait_choice_traits
     return true
 }
 
@@ -13471,14 +15660,28 @@ unsafe fn hc_validate_mt_body(c: *mut Compiler, mi: Int) -> Bool {
     var iargs: Array<Int> = []
     var i = 0
     while i < ic {
-        iargs.push(hc_new_opaque(addr_of_mut(tmp), (*c).mtmpl_impl_params[ (*c).mtmpl_impl_pstart[mi] + i]))
+        let idx = (*c).mtmpl_impl_pstart[mi] + i
+        var bs: Array<Int> = []
+        var bi = 0
+        while bi < (*c).mtmpl_impl_bcount[idx] {
+            bs.push( (*c).mtmpl_impl_bounds[ (*c).mtmpl_impl_bstart[idx] + bi])
+            bi += 1
+        }
+        iargs.push(hc_new_opaque_b(addr_of_mut(tmp), (*c).mtmpl_impl_params[idx], bs))
         i += 1
     }
     let mc = (*c).mtmpl_m_pcount[mi]
     var margs: Array<Int> = []
     i = 0
     while i < mc {
-        margs.push(hc_new_opaque(addr_of_mut(tmp), (*c).mtmpl_m_params[ (*c).mtmpl_m_pstart[mi] + i]))
+        let idx = (*c).mtmpl_m_pstart[mi] + i
+        var bs: Array<Int> = []
+        var bi = 0
+        while bi < (*c).mtmpl_m_bcount[idx] {
+            bs.push( (*c).mtmpl_m_bounds[ (*c).mtmpl_m_bstart[idx] + bi])
+            bi += 1
+        }
+        margs.push(hc_new_opaque_b(addr_of_mut(tmp), (*c).mtmpl_m_params[idx], bs))
         i += 1
     }
     let target_tid = hc_mt_resolve_target(addr_of_mut(tmp), mi, iargs, line, col)
@@ -13504,6 +15707,8 @@ unsafe fn hc_validate_mt_body(c: *mut Compiler, mi: Int) -> Bool {
         hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
         return false
     }
+    (*c).trait_choice_nodes = tmp.trait_choice_nodes
+    (*c).trait_choice_traits = tmp.trait_choice_traits
     return true
 }
 
@@ -13532,7 +15737,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     if ast_get(arena, callee, EX_KIND) != EK_IDENT {
         return hc_emit_indirect_call(c, node, callee)
     }
-    let name = (*c).strings[ast_get(arena, callee, EX_STR_VALUE)]
+    let name = hc_str(c, ast_get(arena, callee, EX_STR_VALUE))
     if !name.contains("::") && hc_find_local(c, name) >= 0 {
         return hc_emit_indirect_call(c, node, callee)
     }
@@ -13576,6 +15781,10 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
         }
         if head == "Box" && hc_builtin_box_available(c) {
             hc_fail_node(c, node, "type 'Box' has no static method '" + tail + "'")
+            return HC_TY_ERR
+        }
+        if hc_find_trait(c, head) >= 0 {
+            hc_fail_node(c, node, "trait '" + head + "' has no associated functions: trait methods take self and are called on a 'dyn " + head + "' value (not '" + name + "')")
             return HC_TY_ERR
         }
         let smi = hc_find_static_method_template(c, head, tail)
@@ -14458,6 +16667,9 @@ unsafe fn hc_ty_eq_ok(c: *mut Compiler, ty: Int, depth: Int) -> Bool {
         return false
     }
     let k = hc_ty_kind(c, ty)
+    if k == HC_TY_PROJECTION {
+        return true
+    }
     if k == HC_TY_FUNCTION || k == HC_TY_NEVER || k == HC_TY_ERR || k == HC_TY_ITER {
         return false
     }
@@ -14981,7 +17193,7 @@ unsafe fn hc_emit_scalar_method_call(c: *mut Compiler, node: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
     let recv = ast_get(arena, node, EX_A)
-    let mname = (*c).strings[ast_get(arena, node, EX_OP)]
+    let mname = hc_str(c, ast_get(arena, node, EX_OP))
     let margs = ast_get(arena, node, EX_ARGS)
     let argc = ast_list_len(arena, margs)
     if mname == "to_float" {
@@ -15159,7 +17371,7 @@ unsafe fn hc_emit_scalar_method_call(c: *mut Compiler, node: Int) -> Int {
 unsafe fn hc_emit_field_fn_call(c: *mut Compiler, node: Int, recv: Int, fty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
-    let mname = (*c).strings[ast_get(arena, node, EX_OP)]
+    let mname = hc_str(c, ast_get(arena, node, EX_OP))
     let margs = ast_get(arena, node, EX_ARGS)
     let argc = ast_list_len(arena, margs)
     let bty = hc_emit_expr(c, recv)
@@ -16271,7 +18483,19 @@ unsafe fn hc_mt_shape(c: *mut Compiler, mi: Int, impl_args: Array<Int>, method_a
     let arena = (*c).arena
     let mnode = (*c).mtmpl_nodes[mi]
     let oldn = (*c).ty_param_names.len()
+    let old_trait = (*c).cur_trait_ctx
+    let old_timpl = (*c).cur_timpl_ctx
     hc_mt_push_env(c, mi, impl_args, method_args)
+    if (*c).mtmpl_owner_kind[mi] == 3 {
+        let ti = (*c).mtmpl_owner[mi]
+        (*c).cur_trait_ctx = (*c).timpl_trait[ti] + 1
+        (*c).cur_timpl_ctx = ti
+        let self_t = hc_type_of(c, (*c).timpl_target_nodes[ti], line, col)
+        if !(*c).failed {
+            (*c).ty_param_names.push("Self")
+            (*c).ty_param_types.push(self_t)
+        }
+    }
     var ok = true
     var pcur = ast_get(arena, mnode, FN_PARAMS)
     while pcur != 0 && ok {
@@ -16297,6 +18521,8 @@ unsafe fn hc_mt_shape(c: *mut Compiler, mi: Int, impl_args: Array<Int>, method_a
         }
     }
     hc_pop_type_env(c, oldn)
+    (*c).cur_trait_ctx = old_trait
+    (*c).cur_timpl_ctx = old_timpl
     if ok {
         out.ret = ret
     }
@@ -16403,6 +18629,18 @@ unsafe fn hc_find_method_template(c: *mut Compiler, rtid: Int, mname: String) ->
     var i = 0
     while i < (*c).mtmpl_names.len() {
         if (*c).mtmpl_owner_kind[i] == okind && (*c).mtmpl_owner[i] == oid && (*c).mtmpl_names[i] == mname {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Find a method template belonging to trait impl `ti`.
+unsafe fn hc_find_timpl_template(c: *mut Compiler, ti: Int, mname: String) -> Int {
+    var i = 0
+    while i < (*c).mtmpl_names.len() {
+        if (*c).mtmpl_owner_kind[i] == 3 && (*c).mtmpl_owner[i] == ti && (*c).mtmpl_names[i] == mname {
             return i
         }
         i += 1
@@ -16522,6 +18760,9 @@ unsafe fn hc_instantiate_gmethod(c: *mut Compiler, mi: Int, impl_args: Array<Int
     if existing >= 0 {
         return existing
     }
+    if !hc_mt_check_bounds(c, mi, impl_args, method_args, line, col) {
+        return HC_TY_ERR
+    }
     if hc_gargs_nesting(c, all_args) > 32 {
         let arena0 = (*c).arena
         let dnode0 = (*c).mtmpl_nodes[mi]
@@ -16532,7 +18773,17 @@ unsafe fn hc_instantiate_gmethod(c: *mut Compiler, mi: Int, impl_args: Array<Int
     let mnode = (*c).mtmpl_nodes[mi]
     let mname = (*c).mtmpl_names[mi]
     let oldn = (*c).ty_param_names.len()
+    let old_trait = (*c).cur_trait_ctx
+    let old_timpl = (*c).cur_timpl_ctx
     hc_mt_push_env(c, mi, impl_args, method_args)
+    let is_trait = (*c).mtmpl_owner_kind[mi] == 3
+    if is_trait {
+        let ti0 = (*c).mtmpl_owner[mi]
+        (*c).cur_trait_ctx = (*c).timpl_trait[ti0] + 1
+        (*c).cur_timpl_ctx = ti0
+        (*c).ty_param_names.push("Self")
+        (*c).ty_param_types.push(self_tid)
+    }
     var ptypes: Array<Int> = []
     var ok = true
     let has_self = (*c).mtmpl_has_self[mi]
@@ -16562,6 +18813,8 @@ unsafe fn hc_instantiate_gmethod(c: *mut Compiler, mi: Int, impl_args: Array<Int
         }
     }
     hc_pop_type_env(c, oldn)
+    (*c).cur_trait_ctx = old_trait
+    (*c).cur_timpl_ctx = old_timpl
     if !ok {
         return HC_TY_ERR
     }
@@ -16579,6 +18832,13 @@ unsafe fn hc_instantiate_gmethod(c: *mut Compiler, mi: Int, impl_args: Array<Int
         i += 1
     }
     (*c).fn_names.push(mangle)
+    if (*c).mtmpl_owner_kind[mi] == 3 {
+        (*c).fn_trait_ctx.push( (*c).timpl_trait[ (*c).mtmpl_owner[mi]] + 1)
+        (*c).fn_timpl_ctx.push( (*c).mtmpl_owner[mi])
+    } else {
+        (*c).fn_trait_ctx.push(0)
+        (*c).fn_timpl_ctx.push(-1)
+    }
     (*c).fn_is_method.push(true)
     (*c).fn_method_type.push(self_tid)
     var hs_i = 0
@@ -16592,7 +18852,11 @@ unsafe fn hc_instantiate_gmethod(c: *mut Compiler, mi: Int, impl_args: Array<Int
     (*c).fn_nodes.push(mnode)
     (*c).fn_code.push(-1)
     (*c).fn_env_start.push( (*c).fn_env_names.len())
-    (*c).fn_env_count.push(impl_args.len() + method_args.len())
+    var envcnt = impl_args.len() + method_args.len()
+    if is_trait {
+        envcnt += 1
+    }
+    (*c).fn_env_count.push(envcnt)
     let ip = (*c).mtmpl_impl_pstart[mi]
     let ic = (*c).mtmpl_impl_pcount[mi]
     i = 0
@@ -16608,6 +18872,10 @@ unsafe fn hc_instantiate_gmethod(c: *mut Compiler, mi: Int, impl_args: Array<Int
         (*c).fn_env_names.push( (*c).mtmpl_m_params[mp + i])
         (*c).fn_env_types.push(method_args[i])
         i += 1
+    }
+    if is_trait {
+        (*c).fn_env_names.push("Self")
+        (*c).fn_env_types.push(self_tid)
     }
     (*c).fn_display.push(mname)
     (*c).mtmpl_inst_tmpl.push(mi)
@@ -16851,7 +19119,7 @@ unsafe fn hc_peek_generic_instance_method_type(c: *mut Compiler, node: Int, rtid
             }
             aty = hc_peek_callback_type(c, anode, eps, HC_TY_ERR)
         } else if ak == EK_IDENT {
-            let nm = (*c).strings[ast_get(arena, anode, EX_STR_VALUE)]
+            let nm = hc_str(c, ast_get(arena, anode, EX_STR_VALUE))
             let gfi = hc_find_gfn(c, nm)
             if gfi >= 0 {
                 aty = hc_peek_generic_fn_value_type(c, gfi, pty)
@@ -16932,7 +19200,7 @@ unsafe fn hc_peek_generic_static_method_type(c: *mut Compiler, node: Int, mi: In
             }
             aty = hc_peek_callback_type(c, anode, eps, HC_TY_ERR)
         } else if ak == EK_IDENT {
-            let nm = (*c).strings[ast_get(arena, anode, EX_STR_VALUE)]
+            let nm = hc_str(c, ast_get(arena, anode, EX_STR_VALUE))
             let gfi = hc_find_gfn(c, nm)
             if gfi >= 0 {
                 aty = hc_peek_generic_fn_value_type(c, gfi, pty)
@@ -18077,13 +20345,466 @@ unsafe fn hc_emit_iter_method(c: *mut Compiler, node: Int, recv: Int, ity: Int, 
     return HC_TY_ERR
 }
 
+// Built-in method names that take precedence over user trait methods for a
+// concrete receiver type (probed against the reference: Box.get/set, String
+// methods, array adapters, Option/Result methods, numeric conversions). Trait
+// methods with other names (or built-in-looking names not applicable to the
+// receiver type, e.g. Int.len) are resolved through trait dispatch.
+unsafe fn hc_builtin_method_precedence(c: *mut Compiler, rty: Int, mname: String) -> Bool {
+    let k = hc_ty_kind(c, rty)
+    if k == HC_TY_BOX {
+        return mname == "get" || mname == "set"
+    }
+    if k == HC_TY_POINTER {
+        return mname == "is_null" || mname == "read" || mname == "read_volatile" || mname == "write" || mname == "write_volatile" || mname == "add" || mname == "sub" || mname == "offset" || mname == "byte_add" || mname == "byte_sub"
+    }
+    if k == HC_TY_STRING {
+        if mname == "len" || mname == "is_empty" || mname == "trim" || mname == "to_upper" || mname == "to_lower" || mname == "starts_with" || mname == "ends_with" || mname == "contains" || mname == "split" || mname == "replace" || mname == "repeat" || mname == "slice" || mname == "chars" || mname == "parse_int" || mname == "parse_float" || mname == "to_string" || mname == "to_float" || mname == "to_int" || mname == "iter" || mname == "into_iter" || mname == "str" {
+            return true
+        }
+        return false
+    }
+    if k == HC_TY_ARRAY {
+        if mname == "len" || mname == "is_empty" || mname == "push" || mname == "pop" || mname == "insert" || mname == "remove" || mname == "clear" || mname == "reverse" || mname == "sort" || mname == "slice" || mname == "contains" || mname == "join" || mname == "first" || mname == "last" || mname == "iter" || mname == "into_iter" || mname == "map" || mname == "filter" || mname == "reduce" || mname == "any" || mname == "all" || mname == "find" || mname == "expect" {
+            return true
+        }
+        return false
+    }
+    if k == HC_TY_OPTION {
+        if mname == "is_some" || mname == "is_none" || mname == "unwrap" || mname == "unwrap_or" || mname == "expect" || mname == "map" || mname == "and_then" {
+            return true
+        }
+        return false
+    }
+    if k == HC_TY_RESULT {
+        if mname == "is_ok" || mname == "is_err" || mname == "unwrap" || mname == "unwrap_or" || mname == "unwrap_err" || mname == "expect" || mname == "map" || mname == "map_err" {
+            return true
+        }
+        return false
+    }
+    if k == HC_TY_INT {
+        return mname == "to_float" || mname == "to_string" || mname == "abs" || mname == "to_int"
+    }
+    if k == HC_TY_FLOAT {
+        return mname == "to_int" || mname == "to_string" || mname == "abs" || mname == "sqrt" || mname == "floor" || mname == "ceil" || mname == "round" || mname == "pow"
+    }
+    if k == HC_TY_BOOL {
+        return mname == "to_int" || mname == "to_string"
+    }
+    if k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER {
+        return true
+    }
+    return false
+}
+
+// Symbolic trait-method call on an opaque type parameter or projection type.
+// Used while validating generic declarations/bodies; real code generation always
+// monomorphizes to concrete receivers and uses concrete trait dispatch below.
+unsafe fn hc_emit_symbolic_trait_call(c: *mut Compiler, node: Int, recv: Int, rtid: Int, tid: Int, mname: String, margs: Int, argc: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let tm = hc_trait_find_method(c, tid, mname)
+    if tm < 0 {
+        hc_fail_node(c, node, "no method '" + mname + "' on type parameter '" + hc_ty_name(c, rtid) + "' (add a trait bound that declares it)")
+        return HC_TY_ERR
+    }
+    let mnode = (*c).trait_m_nodes[tm]
+    let oldn = (*c).ty_param_names.len()
+    let old_trait = (*c).cur_trait_ctx
+    let old_timpl = (*c).cur_timpl_ctx
+    (*c).cur_trait_ctx = tid + 1
+    (*c).cur_timpl_ctx = -1
+    (*c).ty_param_names.push("Self")
+    (*c).ty_param_types.push(rtid)
+    let mc = (*c).trait_m_pcount[tm]
+    var ivars: Array<Int> = []
+    let mps = (*c).trait_m_pstart[tm]
+    var i = 0
+    while i < mc {
+        let iv = hc_new_infer_var(c)
+        ivars.push(iv)
+        (*c).ty_param_names.push( (*c).trait_m_params[mps + i])
+        (*c).ty_param_types.push(iv)
+        i += 1
+    }
+    var ptypes: Array<Int> = []
+    var ok = true
+    var pcur = ast_get(arena, mnode, FN_PARAMS)
+    while pcur != 0 {
+        let pnode = ast_get(arena, pcur, L_VALUE)
+        pcur = ast_get(arena, pcur, L_NEXT)
+        if ast_get(arena, pnode, PARAM_IS_SELF) == 0 {
+            let pty = hc_type_of(c, ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+            if (*c).failed {
+                ok = false
+            } else {
+                ptypes.push(pty)
+            }
+        }
+    }
+    var ret = HC_TY_ERR
+    if ok {
+        ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
+        if (*c).failed {
+            ok = false
+        }
+    }
+    if ok && expected_ty != HC_TY_ERR {
+        let _u = hc_ty_unify(c, expected_ty, ret)
+    }
+    if ok && argc != ptypes.len() {
+        hc_fail_node(c, node, "method '" + mname + "' expects " + str(ptypes.len()) + " argument(s), got " + str(argc))
+        ok = false
+    }
+    if ok {
+        let rty = hc_emit_expr_expected(c, recv, rtid)
+        if (*c).failed {
+            ok = false
+        } else if !hc_ty_can_assign(c, rty, rtid) && rty != HC_TY_NEVER {
+            hc_fail_node(c, recv, "method '" + mname + "' receiver type mismatch: expected " + hc_ty_name(c, rtid) + ", found " + hc_ty_name(c, rty))
+            ok = false
+        }
+    }
+    var cur = margs
+    var k = 0
+    while ok && cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = hc_ty_force_resolve(c, ptypes[k])
+        let aty = hc_emit_expr_expected(c, anode, pty)
+        if (*c).failed {
+            ok = false
+        } else if !hc_ty_can_assign(c, aty, pty) && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "argument " + str(k + 1) + " of method '" + mname + "': expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
+            ok = false
+        }
+        k += 1
+    }
+    if ok {
+        i = 0
+        while i < mc {
+            let ra = hc_ty_force_resolve(c, ivars[i])
+            if hc_ty_has_unresolved(c, ra) {
+                hc_fail_node(c, node, "cannot infer type parameter '" + (*c).trait_m_params[mps + i] + "' of method '" + mname + "'")
+                ok = false
+            } else {
+                let idx = mps + i
+                var bi = 0
+                while bi < (*c).trait_m_bcount[idx] {
+                    let bound = (*c).trait_m_bounds[ (*c).trait_m_bstart[idx] + bi]
+                    if !hc_check_trait_bound(c, ra, bound, (*c).trait_m_params[idx], line, col) {
+                        ok = false
+                    }
+                    bi += 1
+                }
+            }
+            i += 1
+        }
+    }
+    if ok {
+        ret = hc_ty_force_resolve(c, ret)
+    }
+    hc_pop_type_env(c, oldn)
+    (*c).cur_trait_ctx = old_trait
+    (*c).cur_timpl_ctx = old_timpl
+    if !ok {
+        return HC_TY_ERR
+    }
+    a64_mov_imm(a, 0, 0)
+    return ret
+}
+
+// Record/read the trait chosen for a method-call AST node during generic
+// validation; concrete monomorphization reuses this choice so bound dispatch
+// is not re-resolved by concrete type (which could be ambiguous or prefer an
+// inherent method).
+unsafe fn hc_trait_choice_get(c: *mut Compiler, node: Int) -> Int {
+    var i = (*c).trait_choice_nodes.len() - 1
+    while i >= 0 {
+        if (*c).trait_choice_nodes[i] == node {
+            return (*c).trait_choice_traits[i]
+        }
+        i -= 1
+    }
+    return -1
+}
+
+unsafe fn hc_trait_choice_set(c: *mut Compiler, node: Int, tid: Int) {
+    var i = 0
+    while i < (*c).trait_choice_nodes.len() {
+        if (*c).trait_choice_nodes[i] == node {
+            (*c).trait_choice_traits[i] = tid
+            return
+        }
+        i += 1
+    }
+    (*c).trait_choice_nodes.push(node)
+    (*c).trait_choice_traits.push(tid)
+}
+
+// Try to resolve and emit a trait-method call. Sets trait_dispatch_handled=1
+// when the call was handled (including diagnostics) and trait_dispatch_ret.
+unsafe fn hc_try_trait_method_call(c: *mut Compiler, node: Int, recv: Int, rtid: Int, mname: String, margs: Int, argc: Int, expected_ty: Int) {
+    (*c).trait_dispatch_handled = 0
+    (*c).trait_dispatch_ret = HC_TY_ERR
+    let arena = (*c).arena
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let rt = hc_ty_resolve(c, rtid)
+    let k = hc_ty_kind(c, rt)
+    if k == HC_TY_OPAQUE || k == HC_TY_PROJECTION {
+        var cands: Array<Int> = []
+        var bi = 0
+        while bi < hc_ty_bound_count(c, rt) {
+            let tid = hc_ty_bound_at(c, rt, bi)
+            if hc_trait_find_method(c, tid, mname) >= 0 {
+                var has = false
+                var ci = 0
+                while ci < cands.len() {
+                    if cands[ci] == tid {
+                        has = true
+                    }
+                    ci += 1
+                }
+                if !has {
+                    cands.push(tid)
+                }
+            }
+            bi += 1
+        }
+        if cands.len() == 0 {
+            return
+        }
+        if cands.len() > 1 {
+            hc_fail_node(c, node, "ambiguous trait method '" + mname + "' for type parameter '" + hc_ty_name(c, rt) + "'")
+            (*c).trait_dispatch_handled = 1
+            return
+        }
+        hc_trait_choice_set(c, node, cands[0])
+        let sr = hc_emit_symbolic_trait_call(c, node, recv, rt, cands[0], mname, margs, argc, expected_ty)
+        (*c).trait_dispatch_handled = 1
+        (*c).trait_dispatch_ret = sr
+        return
+    }
+    if k == HC_TY_ERR || k == HC_TY_INFER {
+        return
+    }
+    // Concrete receiver: find matching trait impls that declare this method.
+    var ctis: Array<Int> = []
+    var cmis: Array<Int> = []
+    var i = 0
+    while i < (*c).timpl_trait.len() {
+        let tid = (*c).timpl_trait[i]
+        if hc_trait_find_method(c, tid, mname) >= 0 {
+            let m = hc_timpl_match(c, i, rt, line, col)
+            if m.ok {
+                let mi = hc_find_timpl_template(c, i, mname)
+                if mi >= 0 {
+                    ctis.push(tid)
+                    cmis.push(mi)
+                }
+            }
+        }
+        i += 1
+    }
+    if ctis.len() == 0 {
+        return
+    }
+    if ctis.len() > 1 {
+        hc_fail_node(c, node, "ambiguous trait method '" + mname + "' for type '" + hc_ty_name(c, rt) + "' (implemented by traits '" + (*c).trait_names[ctis[0]] + "' and '" + (*c).trait_names[ctis[1]] + "')")
+        (*c).trait_dispatch_handled = 1
+        return
+    }
+    let gr = hc_emit_generic_instance_method(c, node, recv, cmis[0], rt, mname, expected_ty)
+    (*c).trait_dispatch_handled = 1
+    (*c).trait_dispatch_ret = gr
+}
+
+// Best-effort return type of a trait method call for peek/chain resolution.
+unsafe fn hc_peek_trait_method_type(c: *mut Compiler, node: Int, rtid: Int, mname: String) -> Int {
+    if (*c).trait_names.len() == 0 {
+        return HC_TY_ERR
+    }
+    let arena = (*c).arena
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let rt = hc_ty_resolve(c, rtid)
+    let k = hc_ty_kind(c, rt)
+    if k == HC_TY_OPAQUE || k == HC_TY_PROJECTION {
+        var chosen = -1
+        var bi = 0
+        while bi < hc_ty_bound_count(c, rt) {
+            let tid = hc_ty_bound_at(c, rt, bi)
+            if hc_trait_find_method(c, tid, mname) >= 0 {
+                if chosen >= 0 {
+                    return HC_TY_ERR
+                }
+                chosen = tid
+            }
+            bi += 1
+        }
+        if chosen < 0 {
+            return HC_TY_ERR
+        }
+        let tm = hc_trait_find_method(c, chosen, mname)
+        let mnode = (*c).trait_m_nodes[tm]
+        let oldn = (*c).ty_param_names.len()
+        let old_trait = (*c).cur_trait_ctx
+        let old_timpl = (*c).cur_timpl_ctx
+        (*c).cur_trait_ctx = chosen + 1
+        (*c).cur_timpl_ctx = -1
+        (*c).ty_param_names.push("Self")
+        (*c).ty_param_types.push(rt)
+        let mc = (*c).trait_m_pcount[tm]
+        let mps = (*c).trait_m_pstart[tm]
+        var i = 0
+        while i < mc {
+            (*c).ty_param_names.push( (*c).trait_m_params[mps + i])
+            (*c).ty_param_types.push(hc_new_infer_var(c))
+            i += 1
+        }
+        let ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
+        hc_pop_type_env(c, oldn)
+        (*c).cur_trait_ctx = old_trait
+        (*c).cur_timpl_ctx = old_timpl
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let rr = hc_ty_force_resolve(c, ret)
+        if hc_ty_has_unresolved(c, rr) {
+            return HC_TY_ERR
+        }
+        return rr
+    }
+    if k == HC_TY_ERR || k == HC_TY_INFER {
+        return HC_TY_ERR
+    }
+    var mi_found = -1
+    var args_found: Array<Int> = []
+    var i = 0
+    while i < (*c).timpl_trait.len() {
+        let tid = (*c).timpl_trait[i]
+        if hc_trait_find_method(c, tid, mname) >= 0 {
+            let m = hc_timpl_match(c, i, rt, line, col)
+            if m.ok {
+                if mi_found >= 0 {
+                    return HC_TY_ERR
+                }
+                mi_found = hc_find_timpl_template(c, i, mname)
+                args_found = m.args
+            }
+        }
+        i += 1
+    }
+    if mi_found < 0 {
+        return HC_TY_ERR
+    }
+    let mc = (*c).mtmpl_m_pcount[mi_found]
+    var margs: Array<Int> = []
+    i = 0
+    while i < mc {
+        margs.push(hc_new_infer_var(c))
+        i += 1
+    }
+    let shape = hc_mt_shape(c, mi_found, args_found, margs, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let rr = hc_ty_force_resolve(c, shape.ret)
+    if hc_ty_has_unresolved(c, rr) {
+        return HC_TY_ERR
+    }
+    return rr
+}
+
+// Emit a method call whose trait was fixed by generic validation (recorded on
+// the AST node). Concrete receivers still select the matching impl method.
+unsafe fn hc_emit_recorded_trait_call(c: *mut Compiler, node: Int, recv: Int, tid: Int, mname: String, margs: Int, argc: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let rt = hc_peek_expr_type(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    let k = hc_ty_kind(c, rt)
+    if k == HC_TY_OPAQUE || k == HC_TY_PROJECTION {
+        return hc_emit_symbolic_trait_call(c, node, recv, rt, tid, mname, margs, argc, expected_ty)
+    }
+    var found = -1
+    var i = 0
+    while i < (*c).timpl_trait.len() {
+        if (*c).timpl_trait[i] == tid {
+            let m = hc_timpl_match(c, i, rt, line, col)
+            if m.ok {
+                let mi = hc_find_timpl_template(c, i, mname)
+                if mi >= 0 {
+                    found = mi
+                }
+            }
+        }
+        i += 1
+    }
+    if found < 0 {
+        hc_fail_node(c, node, "type '" + hc_ty_name(c, rt) + "' does not implement trait '" + (*c).trait_names[tid] + "'")
+        return HC_TY_ERR
+    }
+    return hc_emit_generic_instance_method(c, node, recv, found, rt, mname, expected_ty)
+}
+
+// Trait-dispatch prelude for hc_emit_method_call: reuse a recorded generic
+// trait choice, then handle opaque/projection receivers and non-struct concrete
+// receivers where built-in methods do not take precedence.
+unsafe fn hc_try_trait_method_prelude(c: *mut Compiler, node: Int, expected_ty: Int) {
+    (*c).trait_dispatch_handled = 0
+    (*c).trait_dispatch_ret = HC_TY_ERR
+    let arena = (*c).arena
+    let recv = ast_get(arena, node, EX_A)
+    let mname = hc_str(c, ast_get(arena, node, EX_OP))
+    let margs = ast_get(arena, node, EX_ARGS)
+    let argc = ast_list_len(arena, margs)
+    let recorded = hc_trait_choice_get(c, node)
+    if recorded >= 0 {
+        let rr = hc_emit_recorded_trait_call(c, node, recv, recorded, mname, margs, argc, expected_ty)
+        (*c).trait_dispatch_handled = 1
+        (*c).trait_dispatch_ret = rr
+        return
+    }
+    let tpk = hc_peek_expr_type(c, recv)
+    let tpk_kind = hc_ty_kind(c, tpk)
+    if tpk_kind == HC_TY_OPAQUE || tpk_kind == HC_TY_PROJECTION {
+        hc_try_trait_method_call(c, node, recv, tpk, mname, margs, argc, expected_ty)
+        if (*c).trait_dispatch_handled != 0 {
+            return
+        }
+        var what = "type '" + hc_ty_name(c, tpk) + "'"
+        if tpk_kind == HC_TY_OPAQUE {
+            what = "type parameter '" + hc_ty_name(c, tpk) + "'"
+        }
+        hc_fail_node(c, node, "no method '" + mname + "' on " + what + " (add a trait bound that declares it)")
+        (*c).trait_dispatch_handled = 1
+        return
+    }
+    if tpk_kind != HC_TY_STRUCT && tpk_kind != HC_TY_ENUM && !hc_builtin_method_precedence(c, tpk, mname) {
+        hc_try_trait_method_call(c, node, recv, tpk, mname, margs, argc, expected_ty)
+    }
+}
+
 unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
     let recv = ast_get(arena, node, EX_A)
-    let mname = (*c).strings[ast_get(arena, node, EX_OP)]
+    let mname = hc_str(c, ast_get(arena, node, EX_OP))
     let margs = ast_get(arena, node, EX_ARGS)
     let argc = ast_list_len(arena, margs)
+    if (*c).trait_names.len() > 0 {
+        hc_try_trait_method_prelude(c, node, expected_ty)
+        if (*c).trait_dispatch_handled != 0 {
+            return (*c).trait_dispatch_ret
+        }
+    }
     // User struct/enum receivers resolve inherent impl methods first (even
     // when the method name matches a builtin such as len/push/to_string).
     // Gate the type-peek on an existing method name so builtin-only programs
@@ -18114,6 +20835,12 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> 
                     return HC_TY_ERR
                 }
                 return hc_emit_generic_instance_method(c, node, recv, gmi, peek_ty, mname, expected_ty)
+            }
+            if (*c).trait_names.len() > 0 {
+                hc_try_trait_method_call(c, node, recv, peek_ty, mname, margs, argc, expected_ty)
+                if (*c).trait_dispatch_handled != 0 {
+                    return (*c).trait_dispatch_ret
+                }
             }
             if hc_ty_is_struct(c, peek_ty) {
                 let fi = hc_type_field_index(c, peek_ty, mname)
@@ -19266,7 +21993,7 @@ unsafe fn hc_emit_for(c: *mut Compiler, snode: Int) -> Int {
         hc_fail_node(c, snode, "for loops are only supported over Int ranges or arrays in this slice")
         return HC_TY_ERR
     }
-    let vname = (*c).strings[ast_get(arena, snode, SM_ITER_NAME)]
+    let vname = hc_str(c, ast_get(arena, snode, SM_ITER_NAME))
     if ast_get(arena, iter, EX_KIND) == EK_RANGE {
         // ---- Int range ----
         let lo = ast_get(arena, iter, EX_A)
@@ -19347,7 +22074,7 @@ unsafe fn hc_emit_for(c: *mut Compiler, snode: Int) -> Int {
     var root_slot = -1
     let iroot = hc_place_root_ident(c, iter)
     if iroot != 0 {
-        let rname = (*c).strings[ast_get(arena, iroot, EX_STR_VALUE)]
+        let rname = hc_str(c, ast_get(arena, iroot, EX_STR_VALUE))
         let rli = hc_find_local(c, rname)
         if rli >= 0 {
             root_slot = (*c).locals[rli].slot
@@ -19482,7 +22209,7 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
     }
     let kind = ast_get(arena, snode, SM_KIND)
     if kind == SK_LET || kind == SK_VAR {
-        let sname = (*c).strings[ast_get(arena, snode, SM_NAME)]
+        let sname = hc_str(c, ast_get(arena, snode, SM_NAME))
         let init = ast_get(arena, snode, SM_EXPR)
         let ann = ast_get(arena, snode, SM_TYPE_ANN)
         var ann_ty = HC_TY_ERR
@@ -19670,7 +22397,7 @@ unsafe fn hc_compile_fn_inner(c: *mut Compiler, fidx: Int) {
     while pcur != 0 {
         let pnode = ast_get(arena, pcur, L_VALUE)
         pcur = ast_get(arena, pcur, L_NEXT)
-        let pname = (*c).strings[ast_get(arena, pnode, PARAM_NAME)]
+        let pname = hc_str(c, ast_get(arena, pnode, PARAM_NAME))
         let pty = (*c).fn_ptypes[pstart + pi]
         (*c).locals.push(LocalVar { name: pname, ty: pty, slot: pi, mutable: false, captured: false })
         pi += 1
@@ -19769,6 +22496,10 @@ unsafe fn hc_compile_fn_inner(c: *mut Compiler, fidx: Int) {
 // body compilation must not leak template parameters).
 unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
     let oldn = (*c).ty_param_names.len()
+    let old_trait = (*c).cur_trait_ctx
+    let old_timpl = (*c).cur_timpl_ctx
+    (*c).cur_trait_ctx = (*c).fn_trait_ctx[fidx]
+    (*c).cur_timpl_ctx = (*c).fn_timpl_ctx[fidx]
     let st = (*c).fn_env_start[fidx]
     let cnt = (*c).fn_env_count[fidx]
     var i = 0
@@ -19779,6 +22510,8 @@ unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
     }
     hc_compile_fn_inner(c, fidx)
     hc_pop_type_env(c, oldn)
+    (*c).cur_trait_ctx = old_trait
+    (*c).cur_timpl_ctx = old_timpl
 }
 
 // ---------------------------------------------------------------------------
@@ -19794,9 +22527,7 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     }
     // Imports were resolved and flattened into the source before hc_build;
     // PROG_IMPORTS is informational here.
-    let trait_items = ast_get(arena, root, PROG_TRAITS)
-    if trait_items != 0 {
-        hc_fail_node(c, ast_get(arena, trait_items, L_VALUE), "trait declarations and trait impls are not supported in this slice")
+    if !hc_register_traits(c) {
         return false
     }
     if !hc_register_types(c) {
@@ -19810,7 +22541,19 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     if (*c).failed {
         return false
     }
+    if !hc_collect_trait_methods(c) {
+        return false
+    }
+    if !hc_validate_trait_declarations(c) {
+        return false
+    }
+    if !hc_validate_trait_impl_signatures(c) {
+        return false
+    }
     if !hc_register_consts(c) {
+        return false
+    }
+    if !hc_validate_trait_default_bodies(c) {
         return false
     }
     if !hc_validate_generic_bodies(c) {
@@ -20530,7 +23273,7 @@ fn main() -> Int {
         }
     }
     merged += "\n"
-    let out = parse_source(merged)
+    var out = hc_parse_root(merged)
     if !out.ok {
         let mi = hc_map_segment(starts, out.err_line)
         let fline = out.err_line - starts[mi] + 1
@@ -20543,7 +23286,8 @@ fn main() -> Int {
         asm: Asm { code: [], data: "", ref_pos: [], ref_off: [], ref_reg: [] },
         arena: out.arena,
         root: out.root,
-        strings: out.strings,
+        strings_ptr: out.strings_ptr,
+        strings_len: out.strings_len,
         floats: out.floats,
         ty_kind: [HC_TY_UNIT, HC_TY_INT, HC_TY_BOOL, HC_TY_STRING, HC_TY_FLOAT, HC_TY_NEVER, HC_TY_ERR],
         ty_a: [0, 0, 0, 0, 0, 0, 0],
@@ -20685,6 +23429,70 @@ fn main() -> Int {
         col_dispatch_handled: 0,
         col_dispatch_ret: 0,
         iter_cb_mode: 0,
+        trait_names: [],
+        trait_decls: [],
+        trait_assoc_start: [],
+        trait_assoc_count: [],
+        trait_m_start: [],
+        trait_m_count: [],
+        trait_assoc_names: [],
+        trait_assoc_bstart: [],
+        trait_assoc_bcount: [],
+        trait_assoc_bounds: [],
+        trait_m_names: [],
+        trait_m_nodes: [],
+        trait_m_has_body: [],
+        trait_m_pstart: [],
+        trait_m_pcount: [],
+        trait_m_params: [],
+        trait_m_bstart: [],
+        trait_m_bcount: [],
+        trait_m_bounds: [],
+        timpl_trait: [],
+        timpl_decls: [],
+        timpl_target_nodes: [],
+        timpl_params: [],
+        timpl_pstart: [],
+        timpl_pcount: [],
+        timpl_bstart: [],
+        timpl_bcount: [],
+        timpl_bounds: [],
+        timpl_assoc_names: [],
+        timpl_assoc_nodes: [],
+        timpl_assoc_start: [],
+        timpl_assoc_count: [],
+        timpl_base_names: [],
+        timpl_base_kinds: [],
+        gfn_bstart: [],
+        gfn_bcount: [],
+        gfn_bounds: [],
+        mtmpl_impl_bstart: [],
+        mtmpl_impl_bcount: [],
+        mtmpl_impl_bounds: [],
+        mtmpl_m_bstart: [],
+        mtmpl_m_bcount: [],
+        mtmpl_m_bounds: [],
+        opaque_bstart: [],
+        opaque_bcount: [],
+        opaque_bounds: [],
+        infer_bstart: [],
+        infer_bcount: [],
+        infer_bounds: [],
+        proj_trait: [],
+        proj_assoc: [],
+        proj_active_trait: [],
+        proj_active_base: [],
+        proj_active_assoc: [],
+        cur_trait_ctx: 0,
+        cur_timpl_ctx: -1,
+        fn_trait_ctx: [],
+        fn_timpl_ctx: [],
+        trait_dispatch_handled: 0,
+        trait_dispatch_ret: 0,
+        trait_choice_nodes: [],
+        trait_choice_traits: [],
+        pat_ti: 0,
+        pat_args: [],
         rt_alloc: 0,
         rt_raw_alloc: 0,
         rt_raw_free: 0,

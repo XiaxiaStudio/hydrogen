@@ -1,0 +1,4 @@
+trait Show { fn show(self) -> String }
+struct Box<T> { value: T }
+impl <T: Show> Show for Box<T> { fn show(self) -> String { self.value.show() } }
+fn main() { let b = Box { value: 1 }; b.show(); }

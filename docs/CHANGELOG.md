@@ -2,6 +2,18 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.10 M2 语言扩展：静态 traits/impl/泛型约束/关联类型（2026-12-27）
+
+### Added / Changed
+
+- **静态 traits**：trait 声明（方法签名、默认方法）；`impl Trait for Type` 支持 struct/enum/`Int`/`Float`/`Bool`/`String`/`Box<T>`；默认方法/覆盖/`Self`；固有方法、内建方法与 trait 方法优先级；泛型 bounds（fn/方法/impl，多约束，调用/实例化检查）；泛型 impl/方法模板与无副作用目标匹配；trait 声明/impl override 参数、返回、类型参数、约束校验；未使用 trait 的默认体也校验；重复/缺失/多余/误用、trait-as-type、静态 trait 调用、link_name hook 拒绝等诊断。
+- **关联类型**：`trait { type Item; }` 声明/约束、impl 绑定、泛型 impl 绑定；`T::Item` 本地/限定/嵌套/`Self::Item` 投影；字段/别名/签名中的投影；递归、缺失、歧义检查。
+- **a64 代码缓冲**：32 位 word-oriented code buffer + 原始 string-table 指针，降低自编译峰值 heap（输出 ELF 字节不变）。
+- **测试**：5 正夹具 + 40 负夹具（37 `.hydro` + 3 parser `.hydro.txt`）；`run_hc_checks.py` **1067/1067**（962+5×5+40×2）；fmt selfhost/src+tests/selfhost/hc **334**、全仓 **1188**；M1 全语料 **1184/1184**（lexer 21/21、parser 4/4、AST 4/4、check 330+1184）；`run_tests.py` 618/618。上游 trait 运行夹具 12/13 匹配参考（独立复测 12/12 PASS；`set_elements` 受 const Set 延后影响）；trait 相关 compile_fail needle 30/42 匹配（未匹配主要为 dyn 延后、Allocator/global_allocator hooks、generic impl 提前校验诊断差异）。
+- **自编译/前端**：`check_dump` 不变 **1,968,723 B、sha256 `6a8862b8…`**（参考构建 hc、g1/g2/g3 与官方 stage0+stage1 门禁产物一致；330+1184 差分通过）。自编译 fixpoint **g1==g2==g3：2,441,969 B、sha256 `ef1d25eb7b86430ffc76ed984552f144262cb4e5265b4273af20a8c123315dd1`**（79/79/81s）；新 hc 绝对路径自编译 77.85s 产同 sha；**旧 1.4.9 fixpoint hc 直接编译最终源码在本机 256MiB heap 下 OOM**（旧 code buffer 需 32MiB 连续块，最大空闲块约 25.6MiB），经 inter2（2,443,593 B `5038a6bf…`，由预格式化功能快照 + 当前 a64 构建）过渡到 g1；官方 `run_hc_frontend_checks.py --with-stage1` 通过。
+- **限制**：`dyn Trait` 对象显式拒绝（`dyn trait objects are not supported in this slice`；无 vtable/object-safety/coercion）；supertraits、泛型 trait 声明、关联类型默认值仍 parser 拒绝；`Allocator`/`global_allocator` hooks 未支持；`generic_trait_method_arg_mismatch` 因泛型 impl body 提前校验与参考诊断不同；const Set/Map、FFI/线程、CLI/工具链、x86_64/Windows、M3 2.0 增量与既有保守 GC/指针布局/预编译二进制为 C++ 参考等限制不变。
+- 发布：待 `v1.4.10` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.9 M2 集合与迭代器：Map<K,V>、Set<T>、Iterator<T>（2026-12-27）
 
 ### Added / Changed

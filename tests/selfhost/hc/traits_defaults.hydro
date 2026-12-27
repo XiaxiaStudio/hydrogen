@@ -1,0 +1,106 @@
+trait Show {
+    fn show(self) -> String
+}
+
+impl Show for Int {
+    fn show(self) -> String { "i" + str(self) }
+}
+
+impl Show for String {
+    fn show(self) -> String { "s" + self }
+}
+
+impl Show for Bool {
+    fn show(self) -> String { if self { "true" } else { "false" } }
+}
+
+trait Chain {
+    fn base(self) -> String
+    fn wrap(self) -> String { "[" + self.base() + "]" }
+    fn twice(self) -> String { self.wrap() + self.wrap() }
+    fn same(self) -> Self {
+        let copy: Self = self
+        copy
+    }
+    fn pair(self, other: Self) -> String { self.base() + "+" + other.base() }
+    fn pair_wrap(self, other: Self) -> String { "(" + self.pair(other) + ")" }
+}
+
+struct A { x: Int }
+struct B { s: String }
+
+impl Chain for A {
+    fn base(self) -> String { "A" + str(self.x) }
+}
+
+impl Chain for B {
+    fn base(self) -> String { "B" + self.s }
+    fn wrap(self) -> String { "<" + self.base() + ">" }
+}
+
+impl Chain for Int {
+    fn base(self) -> String { "N" + str(self) }
+}
+
+trait Report {
+    fn title(self) -> String
+    fn report(self) {
+        println("report: {}", self.title())
+        self.header()
+    }
+    fn header(self) { println("header: {}", self.title()) }
+}
+
+impl Report for A {
+    fn title(self) -> String { "A" + str(self.x) }
+}
+
+trait Mapper {
+    fn value(self) -> Int;
+    fn map_with<U>(self, f: fn (Int) -> U) -> U { f(self.value()) }
+    fn convert<U: Show>(self, f: fn (Int) -> U) -> String { "conv:" + f(self.value()).show() }
+}
+
+struct Inc { base: Int }
+struct Dec { base: Int }
+
+impl Mapper for Inc {
+    fn value(self) -> Int { self.base }
+}
+
+impl Mapper for Dec {
+    fn value(self) -> Int { self.base }
+    fn map_with<U>(self, f: fn (Int) -> U) -> U { f(0 - self.base) }
+}
+
+fn chain_twice<T: Chain>(v: T) -> String { v.twice() }
+
+fn chain_same<T: Chain>(v: T) -> String { v.same().base() }
+
+fn map_double<T: Mapper>(m: T) -> Int { m.map_with(|v| v * 2) }
+
+fn convert_bool<T: Mapper>(m: T) -> String { m.convert(|v| v > 3) }
+
+fn main() -> Int {
+    let a = A { x: 2 }
+    let b = B { s: "x" }
+    println("{}", a.wrap())
+    println("{}", a.twice())
+    println("{}", chain_twice(a))
+    println("{}", a.pair(A { x: 5 }))
+    println("{}", a.pair_wrap(A { x: 6 }))
+    println("{}", chain_same(a))
+    println("{}", b.wrap())
+    println("{}", b.twice())
+    println("{}", (9).wrap())
+    a.report()
+    let inc = Inc { base: 4 }
+    let dec = Dec { base: 5 }
+    println("{}", map_double(inc))
+    println("{}", dec.map_with(|v| v + 100))
+    println("{}", convert_bool(inc))
+    println("{}", convert_bool(dec))
+    let f = |n: Int| n + 1
+    println("{}", inc.map_with(f))
+    0
+}

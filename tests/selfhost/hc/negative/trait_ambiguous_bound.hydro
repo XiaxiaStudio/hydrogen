@@ -1,0 +1,4 @@
+trait A { fn f(self) -> Int }
+trait B { fn f(self) -> Int }
+fn g < T: A + B >(x: T) -> Int { x.f() }
+fn main() {}

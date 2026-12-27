@@ -1,0 +1,2 @@
+trait A { type Item = Int; fn a(self) }
+fn main() {}

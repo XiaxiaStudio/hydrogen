@@ -1,0 +1,2 @@
+trait A { type X; type X; fn a(self) }
+fn main() {}

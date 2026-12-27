@@ -1,0 +1,1 @@
+method 'a' type parameter 'U' is missing trait bound 'Show' from trait 'A'
