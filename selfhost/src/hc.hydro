@@ -6930,7 +6930,7 @@ fn hc_const_builtin_name(name: String) -> Bool {
     if name == "json_parse" || name == "json_stringify" || name == "json_stringify_pretty" || name == "json_null" || name == "json_bool" || name == "json_int" || name == "json_float" || name == "json_string" || name == "json_array" || name == "json_object" {
         return true
     }
-    if name == "addr_of" || name == "addr_of_mut" || name == "size_of" || name == "align_of" || name == "offset_of" || name == "fence" || name == "compiler_fence" || name == "raw_alloc" || name == "raw_free" {
+    if name == "addr_of" || name == "addr_of_mut" || name == "size_of" || name == "align_of" || name == "offset_of" || name == "fence" || name == "compiler_fence" || name == "raw_alloc" || name == "raw_alloc_keepgc" || name == "raw_free" {
         return true
     }
     return false
@@ -8590,7 +8590,7 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
         let callee = ast_get(arena, node, EX_A)
         if ast_get(arena, callee, EX_KIND) == EK_IDENT {
             let name = hc_str(c, ast_get(arena, callee, EX_STR_VALUE))
-            if name == "raw_alloc" {
+            if name == "raw_alloc" || name == "raw_alloc_keepgc" {
                 return hc_ty_pointer(c, HC_TY_BOOL, true)
             }
             if name == "raw_free" {
@@ -16194,14 +16194,14 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
         let place = ast_get(arena, args, L_VALUE)
         return hc_emit_addr_of(c, node, place, name == "addr_of_mut")
     }
-    if name == "raw_alloc" {
+    if name == "raw_alloc" || name == "raw_alloc_keepgc" {
         let argc = ast_list_len(arena, args)
         if argc != 1 {
-            hc_fail_node(c, node, "raw_alloc() expects exactly 1 argument, found " + str(argc))
+            hc_fail_node(c, node, name + "() expects exactly 1 argument, found " + str(argc))
             return HC_TY_ERR
         }
         if (*c).unsafe_depth <= 0 {
-            hc_fail_node(c, node, "calling unsafe function 'raw_alloc' is unsafe and requires an unsafe block or unsafe fn")
+            hc_fail_node(c, node, "calling unsafe function '" + name + "' is unsafe and requires an unsafe block or unsafe fn")
             return HC_TY_ERR
         }
         let anode = ast_get(arena, args, L_VALUE)
@@ -16210,7 +16210,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
             return HC_TY_ERR
         }
         if ty != HC_TY_INT && ty != HC_TY_NEVER {
-            hc_fail_node(c, anode, "raw_alloc() expects an Int byte size, found " + hc_ty_name(c, ty))
+            hc_fail_node(c, anode, name + "() expects an Int byte size, found " + hc_ty_name(c, ty))
             return HC_TY_ERR
         }
         a64_bl(a, (*c).rt_raw_alloc)

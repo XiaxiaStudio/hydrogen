@@ -7904,7 +7904,7 @@ struct X64Codegen::Impl {
             }
             return;
         }
-        if (name == "raw_alloc") {
+        if (name == "raw_alloc" || name == "raw_alloc_keepgc") {
             if (target_ == X64Target::Windows) {
                 unsupported(e->loc,
                             "raw_alloc/raw_free are not supported by the x86_64-windows target yet");
@@ -7912,7 +7912,7 @@ struct X64Codegen::Impl {
             need(1);
             evalExpr(e->args[0]);
             a_.mov(RDI, RAX);
-            a_.call("h_rt_raw_alloc");
+            a_.call(name == "raw_alloc" ? "h_rt_raw_alloc" : "h_rt_raw_alloc_keepgc");
             return;
         }
         if (name == "raw_free") {
@@ -11374,7 +11374,7 @@ struct X64Codegen::Impl {
         if (!e || depth > 256) return false;
         if (e->kind == Expr::Kind::Call && e->a && e->a->kind == Expr::Kind::Ident) {
             const std::string& n = e->a->str_value.empty() ? e->a->ref_name : e->a->str_value;
-            if (n == "raw_alloc" || n == "raw_free") return true;
+            if (n == "raw_alloc" || n == "raw_alloc_keepgc" || n == "raw_free") return true;
         }
         if (exprMentionsRawAlloc(e->a, depth + 1) || exprMentionsRawAlloc(e->b, depth + 1) ||
             exprMentionsRawAlloc(e->c, depth + 1)) {

@@ -2,6 +2,17 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.12 M2 bootstrap 修复：raw_alloc_keepgc 保持 GC + 恢复 stage0/stage1 自编译门禁（2026-12-27）
+
+### Added / Changed
+
+- **`raw_alloc_keepgc`（unsafe 内建）**：与 `raw_alloc` 相同的 mmap 原始块语义（16 字节对齐、零初始化、独立于 H 堆/全局分配器、`raw_free` 兼容），但**不设置 GC sticky 关闭**，保持保守标记-清扫运行；块仍不在 GC 区域表/不被扫描，不得只在其中保存 H 堆值。实现覆盖参考 C++ sema、ARM64 `native_runtime`/`native_codegen`、x86-64 Linux `x64_gc`/`x64_codegen`（Windows 随 `raw_alloc` 拒绝）；H sema 与 `hc` 同步支持（hc 将 keepgc 作为 `raw_alloc` 别名，hc 自身 GC 不因 raw_alloc 关闭）。
+- **自举编译器 arena 迁移**：`selfhost/src/parser.hydro`、`types.hydro`、`sema.hydro` 的整数 arena 从 `raw_alloc` 改为 `raw_alloc_keepgc`；参考编译器构建的 stage0 `hc_h` 编译 `hc.hydro` 时参考 GC 保持开启，内存大幅下降（本机 8GB 成功；此前 1.4.10/1.4.11 参考 stage0 自编译因 sticky 关闭 GC 在 8GB/CI 8GB OOM）；`raw_alloc` 的既有关闭 GC 行为与 `tests/gc` 期望不变。
+- **验证**：`run_hc_checks.py` **1141/1141**、`run_tests.py` 618/618、tooling 46/46、fmt selfhost/src+tests/selfhost/hc 365（全仓 1219）；M1 全语料 **1215/1215**（lexer 21/21、parser 4/4、AST 4/4、官方 check 330/330）。自编译：参考 stage0 hc_h（1,982,664 B sha `5f0ae10a…`）→ hc1（**122.72s**，本机 8GB 成功）；hc1 → hc2（84s）；**hc1==hc2：2,512,649 B、sha256 `df978b3a78f9137d98626c36aac246dacb174514dea69d22af0d7a845c7ec080`**；官方 `run_hc_frontend_checks.py --with-stage1`（新参考构建）全通过：stage0 hc 编译 check_dump 45.25s、stage1 自编译 122.72s、stage1 check_dump 37.57s，stage0/stage1 check_dump 同 sha `9fb9d5359e276e4fe84eba15bec0a0cecd8e37e6b323de295e78a2e0daebc570`（**1,968,987 B**；官方 330/330 + 全语料 1215/1215；sha/大小因 keepgc 内建字面量变化，行为/输出不变）。`raw_alloc_keepgc` 手工 ARM64 验证通过；x64 构建产物生成（本机无 qemu，未运行）。
+- **1.4.11 回顾**：npm-publish run 52079909869 成功（npm `@xiaxia212/hydrogen@1.4.11`、GitHub Release `v1.4.11`）；selfhost-checks run 52079902032 失败于 stage1 自编译 `panic: out of memory`（参考 stage0 hc 编译 hc.hydro 超过 CI 8GB）；本版本修复并在 CI 复验。
+- **限制不变**：const dyn、supertraits/泛型 trait/关联类型默认值/Allocator hooks、const Set/Map、FFI/线程、CLI/工具链、x86_64/Windows、M3 2.0 增量与既有保守 GC 256MiB/单线程/指针布局/预编译二进制为 C++ 参考等。
+- 发布：待 `v1.4.12` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.11 M2 语言扩展：dyn Trait 对象（vtable/coercion/值语义/相等/格式化/对象安全）（2026-12-27）
 
 ### Added / Changed
@@ -13,7 +24,7 @@
 - **测试**：4 正夹具（dyn_dispatch、dyn_value_semantics、dyn_eq_panic、dyn_gc_stress）+ 27 负夹具；`run_hc_checks.py` **1141/1141**（1067+4×5+27×2）；fmt selfhost/src+tests/selfhost/hc **365**、全仓 **1219**；M1 全语料 **1215/1215**（lexer 21/21、parser 4/4、AST 4/4、check 330+1215）；`run_tests.py` 618/618。上游 dyn 运行夹具 `dyn_trait_basic`/`dyn_trait_advanced`/`dyn_trait_eq_panic` 匹配参考（`dyn_trait_value_semantics` 受未支持 `Channel` 阻断）；13/13 dyn compile_fail needles 匹配；上游 trait 运行夹具 12/13（set_elements 受 const Set 影响）；broader trait/dyn/assoc/allocator compile_fail 39 项匹配 33（剩余 Allocator hooks 与 generic_trait_method_arg_mismatch 诊断差异）。
 - **自编译/前端**：`check_dump` 不变 **1,968,723 B、sha256 `6a8862b8…`**（stage0/stage1 一致；330+1215 差分通过）；自编译 fixpoint 由 1.4.10 fixpoint g1（`ef1d25eb…`）引导：**hc1==hc2==hc3 2,512,265 B、sha256 `8dbb2990b2e029f543c46c7e6b88f0642572e380e2cb473e77fc535f6f1bbcff`**（≈81–83s；绝对路径自编译 83.46s 产同 sha）；官方 `run_hc_frontend_checks.py --with-stage1` 全通过。
 - **限制**：`const dyn Trait` 不支持（常量仅 Int/Bool/String；参考接受，hc 报专用错误）；supertraits、泛型 trait 声明、关联类型默认值仍 parser 拒绝；Allocator/global_allocator hooks 未支持；`Channel` 内建未支持致 `dyn_trait_value_semantics` 未编译；`generic_trait_method_arg_mismatch` 因泛型 impl body 提前校验诊断不同；const Set/Map、FFI/线程、CLI/工具链、x86_64/Windows、M3 与既有保守 GC/指针布局/预编译二进制为 C++ 参考等限制不变。
-- 发布：待 `v1.4.11` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- **发布（2026-12-27）**：tag `v1.4.11`（commit `b2fe263`）触发 npm-publish run 52079909869 成功（npm `@xiaxia212/hydrogen@1.4.11`、GitHub Release `v1.4.11` 附 tarball）；selfhost-checks run 52079902032 **失败**于 `M2 hc-built full frontend differential (stage0 + stage1)` 的 stage1 自编译（`panic: out of memory`，参考 stage0 hc 编译 hc.hydro 超过 CI 8GB）；1.4.12 以 `raw_alloc_keepgc` 修复并恢复门禁。
 
 ## 1.4.10 M2 语言扩展：静态 traits/impl/泛型约束/关联类型（2026-12-27）
 

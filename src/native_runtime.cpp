@@ -1180,51 +1180,60 @@ NativeRuntime emitNativeRuntime(Asm& a, const NativeRuntimeHooks& hooks) {
     // size > 1 TiB returns null instead of panicking. Layout: [chunk+8] =
     // total mmap length; returned pointer = chunk + 16.
     {
-        a.bind("h_rt_raw_alloc");
-        // raw_alloc returns OS mappings outside the GC region table; user
-        // code may keep H pointers only inside those raw blocks, which the
-        // conservative scan does not cover. raw_alloc and GC therefore never
-        // coexist: the first raw_alloc call permanently disables collection.
-        a.movAbs(X9, "h_gc_disabled");
-        a.movz(X10, 1);
-        a.str(X10, X9, 0);
-        std::string fail = a.newLabel("raw_alloc_fail");
-        a.cmpi(X0, 0);
-        a.bcond(LE, fail);
-        a.movImm(X9, kMaxRawAllocBytes);
-        a.cmp(X0, X9);
-        a.bcond(HI, fail);
-        saveRegs(a, {X19});
-        // total = (size + 16 + 4095) & ~4095 (4111 does not fit the 12-bit
-        // addi immediate, so materialize it in a register).
-        a.movImm(X9, 16 + 4095);
-        a.add(X19, X0, X9);
-        a.movImm(X9, ~4095ULL);
-        a.and_(X19, X19, X9);  // total = (size + 16 + 4095) & ~4095
-        a.movz(X0, 0);
-        a.mov(X1, X19);
-        a.movz(X2, 3);      // PROT_READ | PROT_WRITE
-        a.movz(X3, 0x22);   // MAP_PRIVATE | MAP_ANONYMOUS
-        a.movImm(X4, 0xFFFFFFFFFFFFFFFFULL);
-        a.movz(X5, 0);
-        a.movz(X8, 222);    // mmap
-        a.svc(0);
-        a.movImm(X9, 0xFFFFFFFFFFFFF000ULL);
-        a.cmp(X0, X9);
-        std::string ok = a.newLabel("raw_alloc_ok");
-        a.bcond(CC, ok);
-        restoreRegs(a, {X19});
-        a.movz(X0, 0);
-        a.ret();
-        a.bind(ok);
-        a.addi(X9, X0, 8);
-        a.str(X19, X9, 0);     // total mmap length
-        a.addi(X0, X0, 16);
-        restoreRegs(a, {X19});
-        a.ret();
-        a.bind(fail);
-        a.movz(X0, 0);
-        a.ret();
+        auto emitRawAlloc = [&](const char* label, bool disableGc) {
+            a.bind(label);
+            // raw_alloc returns OS mappings outside the GC region table; user
+            // code may keep H pointers only inside those raw blocks, which the
+            // conservative scan does not cover. raw_alloc and GC therefore never
+            // coexist: the first raw_alloc call permanently disables collection.
+            // raw_alloc_keepgc is the bootstrap variant used for compiler-side
+            // integer arenas and leaves the collector active; the mapping is
+            // still outside the GC region table (and raw blocks are not roots).
+            if (disableGc) {
+                a.movAbs(X9, "h_gc_disabled");
+                a.movz(X10, 1);
+                a.str(X10, X9, 0);
+            }
+            std::string fail = a.newLabel("raw_alloc_fail");
+            a.cmpi(X0, 0);
+            a.bcond(LE, fail);
+            a.movImm(X9, kMaxRawAllocBytes);
+            a.cmp(X0, X9);
+            a.bcond(HI, fail);
+            saveRegs(a, {X19});
+            // total = (size + 16 + 4095) & ~4095 (4111 does not fit the 12-bit
+            // addi immediate, so materialize it in a register).
+            a.movImm(X9, 16 + 4095);
+            a.add(X19, X0, X9);
+            a.movImm(X9, ~4095ULL);
+            a.and_(X19, X19, X9);  // total = (size + 16 + 4095) & ~4095
+            a.movz(X0, 0);
+            a.mov(X1, X19);
+            a.movz(X2, 3);      // PROT_READ | PROT_WRITE
+            a.movz(X3, 0x22);   // MAP_PRIVATE | MAP_ANONYMOUS
+            a.movImm(X4, 0xFFFFFFFFFFFFFFFFULL);
+            a.movz(X5, 0);
+            a.movz(X8, 222);    // mmap
+            a.svc(0);
+            a.movImm(X9, 0xFFFFFFFFFFFFF000ULL);
+            a.cmp(X0, X9);
+            std::string ok = a.newLabel("raw_alloc_ok");
+            a.bcond(CC, ok);
+            restoreRegs(a, {X19});
+            a.movz(X0, 0);
+            a.ret();
+            a.bind(ok);
+            a.addi(X9, X0, 8);
+            a.str(X19, X9, 0);     // total mmap length
+            a.addi(X0, X0, 16);
+            restoreRegs(a, {X19});
+            a.ret();
+            a.bind(fail);
+            a.movz(X0, 0);
+            a.ret();
+        };
+        emitRawAlloc("h_rt_raw_alloc", true);
+        emitRawAlloc("h_rt_raw_alloc_keepgc", false);
     }
 
     // h_rt_raw_free(x0 = ptr, x1 = size): release a block from h_rt_raw_alloc.

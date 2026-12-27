@@ -3,6 +3,17 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.12 M2：raw_alloc_keepgc bootstrap 修复（2026-12-27）
+
+- [x] 版本号同步 `1.4.11` → `1.4.12`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：`raw_alloc_keepgc`（参考 C++ sema/runtime/codegen ARM64+x64、H sema、hc）；parser/types/sema arena 迁移；`raw_alloc` sticky 语义不变；SPEC §14.7 说明。
+- [x] 验证：`run_hc_checks.py` **1141/1141**（`--compiler /tmp/hbuild1412/hydrogen`）；fmt selfhost/src+tests/selfhost/hc 365（全仓 1219）；M1 全语料 **1215/1215**（lexer 21/21、parser 4/4、AST 4/4、check 330+1215）；`run_tests.py` 618/618；tooling 46/46；官方 `run_hc_frontend_checks.py --with-stage1` 全通过（stage0 hc 编译 hc.hydro 122.72s → hc1 2,512,649 B sha `df978b3a…`；hc1→hc2 同 sha 84s；check_dump 1,968,987 B sha `9fb9d535…`，stage0/stage1 一致，330/330+1215/1215）。
+- [x] `raw_alloc_keepgc` ARM64 手工运行验证；x64 ELF 构建验证（本机无 qemu，未运行）。
+- [x] 修复 1.4.11 CI selfhost stage1 自编译 OOM；`build/hydrogen` 共享二进制保持旧 1.2.0（本地 M1/M2 验证请用 `--compiler /tmp/hbuild1412/hydrogen`；CI/新构建使用新源码）。
+- [ ] 发布：`v1.4.12` tag 触发 npm 1.4.12 provenance + GitHub Release（待验证）。
+- [ ] selfhost-checks 新 run stage0/stage1 门禁验证（待验证）。
+- [ ] registry 安装验证：待 `v1.4.12` 发布后执行。
+
 ## 1.4.11 M2：dyn Trait 对象（2026-12-27）
 
 - [x] 版本号同步 `1.4.10` → `1.4.11`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

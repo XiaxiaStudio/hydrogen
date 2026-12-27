@@ -7216,10 +7216,10 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
         asm_.movImm(X0, static_cast<uint64_t>(e->int_value));
         return;
     }
-    if (name == "raw_alloc") {
+    if (name == "raw_alloc" || name == "raw_alloc_keepgc") {
         need(1);
         evalExpr(e->args[0]);
-        asm_.bl("h_rt_raw_alloc");
+        asm_.bl(name == "raw_alloc" ? "h_rt_raw_alloc" : "h_rt_raw_alloc_keepgc");
         return;
     }
     if (name == "raw_free") {

@@ -1163,40 +1163,46 @@ inline void emitX64AllocRuntime(Asm& a, X64RuntimeData& data, X64Target target,
     // the global allocator.  Calling raw_alloc disables GC permanently: raw
     // blocks live outside the region table and may contain arbitrary pointers.
     {
-        std::string fail = a.newLabel("raw_alloc_fail");
-        std::string failPushed = a.newLabel("raw_alloc_failpushed");
-        a.bind("h_rt_raw_alloc");
-        a.movImm(RAX, 1);
-        a.movSymbolStore("h_gc_disabled", RAX);
-        a.test(RDI, RDI);
-        a.jcc(LE, fail);
-        a.movImm(RAX, 1ULL << 40);
-        a.cmp(RDI, RAX);
-        a.jcc(A, fail);
-        a.addImm(RDI, 16 + 4095);
-        a.andImm(RDI, -4096);
-        a.push(RBX);
-        a.mov(RBX, RDI);
-        a.movImm(RDI, 0);
-        a.mov(RSI, RBX);
-        a.movImm(RDX, 3);
-        a.movImm(R10, 0x22);
-        a.movImm(R8, 0xFFFFFFFFFFFFFFFFULL);
-        a.movImm(R9, 0);
-        a.movImm(RAX, kGcSysMmap);
-        a.syscall();
-        a.movImm(RCX, kGcMmapErrorLimit);
-        a.cmp(RAX, RCX);
-        a.jcc(AE, failPushed);
-        a.mov(Mem::at(RAX, 8), RBX);
-        a.addImm(RAX, 16);
-        a.pop(RBX);
-        a.ret();
-        a.bind(failPushed);
-        a.pop(RBX);
-        a.bind(fail);
-        a.movImm(RAX, 0);
-        a.ret();
+        auto emitRawAlloc = [&](const char* label, bool disableGc) {
+            std::string fail = a.newLabel("raw_alloc_fail");
+            std::string failPushed = a.newLabel("raw_alloc_failpushed");
+            a.bind(label);
+            if (disableGc) {
+                a.movImm(RAX, 1);
+                a.movSymbolStore("h_gc_disabled", RAX);
+            }
+            a.test(RDI, RDI);
+            a.jcc(LE, fail);
+            a.movImm(RAX, 1ULL << 40);
+            a.cmp(RDI, RAX);
+            a.jcc(A, fail);
+            a.addImm(RDI, 16 + 4095);
+            a.andImm(RDI, -4096);
+            a.push(RBX);
+            a.mov(RBX, RDI);
+            a.movImm(RDI, 0);
+            a.mov(RSI, RBX);
+            a.movImm(RDX, 3);
+            a.movImm(R10, 0x22);
+            a.movImm(R8, 0xFFFFFFFFFFFFFFFFULL);
+            a.movImm(R9, 0);
+            a.movImm(RAX, kGcSysMmap);
+            a.syscall();
+            a.movImm(RCX, kGcMmapErrorLimit);
+            a.cmp(RAX, RCX);
+            a.jcc(AE, failPushed);
+            a.mov(Mem::at(RAX, 8), RBX);
+            a.addImm(RAX, 16);
+            a.pop(RBX);
+            a.ret();
+            a.bind(failPushed);
+            a.pop(RBX);
+            a.bind(fail);
+            a.movImm(RAX, 0);
+            a.ret();
+        };
+        emitRawAlloc("h_rt_raw_alloc", true);
+        emitRawAlloc("h_rt_raw_alloc_keepgc", false);
     }
     {
         std::string done = a.newLabel("raw_free_done");

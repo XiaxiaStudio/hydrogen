@@ -23,7 +23,7 @@ void Sema::initBuiltins() {
         "json_int", "json_float", "json_string", "json_array", "json_object",
         "addr_of", "addr_of_mut", "size_of", "align_of", "offset_of",
         "fence", "compiler_fence",
-        "raw_alloc", "raw_free",
+        "raw_alloc", "raw_alloc_keepgc", "raw_free",
     };
 }
 
@@ -6114,15 +6114,19 @@ TypePtr Sema::checkBuiltinCall(const ExprPtr& e, const std::string& name,
         return unit();
     }
 
-    if (name == "raw_alloc" || name == "raw_free") {
+    if (name == "raw_alloc" || name == "raw_alloc_keepgc" || name == "raw_free") {
         // Raw OS memory builtins for custom allocators (SPEC §14.7). They map
         // directly to mmap/munmap and bypass the H heap, so a global allocator
         // hook can call them without recursing into itself. Like raw pointer
         // operations they require an unsafe context. The byte pointer type is
-        // `*mut Bool` (1-byte ldrb/strb; H has no U8 type).
+        // `*mut Bool` (1-byte ldrb/strb; H has no U8 type). `raw_alloc_keepgc`
+        // is the bootstrap variant that leaves the conservative collector
+        // active (used for compiler-side integer arenas; the block is still
+        // outside the GC region table and must not be the sole owner of H
+        // heap values).
         requireUnsafe(e->loc, "calling unsafe function '" + name + "'");
         TypePtr bytePtr = makePointerType(boolT(), true);
-        if (name == "raw_alloc") {
+        if (name == "raw_alloc" || name == "raw_alloc_keepgc") {
             needArgs(1);
             arg(0, intT());
             if (anyNever) return makePrimType(TypeKind::Never);

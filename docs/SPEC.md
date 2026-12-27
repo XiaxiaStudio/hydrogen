@@ -1513,6 +1513,7 @@ unsafe {
 
 - 签名：`raw_alloc(size: Int) -> *mut Bool`、`raw_free(ptr: *mut Bool, size: Int)`（内建函数，不能重定义/作为函数值）。两者都是 **unsafe 操作**：在 safe 代码调用报 `calling unsafe function 'raw_alloc' is unsafe and requires an unsafe block or unsafe fn` / `raw_free` 同理。
 - `raw_alloc(size)`：直接 `mmap(anonymous, private, RW)` 一页或更多页（`round_up(size + 16, 4096)`），返回**16 字节对齐、零初始化**的指针（`mmap` 页零 + 16 字节隐藏块头 `[ptr-8] = 映射长度`）；**完全不经过 H 堆与全局分配器**，因此分配器钩子可以安全调用（不会递归）。`size <= 0`、`size > 1 TiB` 或 `mmap` 失败返回空指针（不 panic；调用者自行处理）。`size` 为字节数；`p.add(n)` 按 1 字节步进（`*mut Bool`）；可用 `p as *mut Int` 等按 8 字节读写（`raw_free` 前需保证对齐）。
+- **`raw_alloc_keepgc`（bootstrap/内部变体，1.4.12 新增）**：签名同 `raw_alloc`（`raw_alloc_keepgc(size: Int) -> *mut Bool`，同样必须位于 unsafe 上下文、同样的对齐/清零/失败语义与 `raw_free` 兼容）；区别是**不设置 `h_gc_disabled`**，保持保守 GC 运行（用于自举编译器的整数 arena：`selfhost/src/{parser,types,sema}.hydro`）。块仍在 GC 区域表之外、不被扫描，因此不得只在其中保存 H 堆值；普通程序仍应使用 `raw_alloc`（sticky 关闭 GC）。ARM64 与 x86-64 Linux 实现；x86_64-windows 随 `raw_alloc` 一起整体拒绝；H sema、`hc`（作为 `raw_alloc` 别名）支持。
 - `raw_free(ptr, size)`：对 `raw_alloc` 返回的非空指针执行 `munmap`（`munmap` 长度取自隐藏块头；`size` 应与 `raw_alloc` 时一致，主要用于契约/文档，运行时并不依赖它）；`ptr` 为空时是 no-op。释放后再次使用该指针是未定义行为；不支持部分释放/`mremap`/可执行内存/固定地址映射。`raw_alloc`/`raw_free` 自身线程安全（直接系统调用），不保证返回内存与其它分配器块的关系。
 - 与 `*mut Bool` 的字节语义：`*p` 读 1 字节原始值（作为 `Bool` 值保存该字节；`(*p).to_int()` 得到 0..255），`*p = true/false` 写 1/0；写任意字节请用 `p as *mut Int` 等更宽视图（对齐后）或逐字节 0/1。不要用 `Bool` 的打印/逻辑语义解释非 0/1 字节。
 

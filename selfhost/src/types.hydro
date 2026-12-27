@@ -91,10 +91,10 @@ struct TypeArena {
 }
 
 fn new_type_arena() -> TypeArena {
-    let mem = unsafe { raw_alloc(TA_MAX_TYPES * TA_STRIDE * 8) }
-    let args = unsafe { raw_alloc(TA_MAX_ARGS * 8) }
-    let bnds = unsafe { raw_alloc(TA_MAX_BOUNDS * 8) }
-    let prims = unsafe { raw_alloc(TA_PRIM_COUNT * 8) } as *mut Int
+    let mem = unsafe { raw_alloc_keepgc(TA_MAX_TYPES * TA_STRIDE * 8) }
+    let args = unsafe { raw_alloc_keepgc(TA_MAX_ARGS * 8) }
+    let bnds = unsafe { raw_alloc_keepgc(TA_MAX_BOUNDS * 8) }
+    let prims = unsafe { raw_alloc_keepgc(TA_PRIM_COUNT * 8) } as *mut Int
     var k = 0
     while k < TA_PRIM_COUNT {
         unsafe {

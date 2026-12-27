@@ -2562,7 +2562,7 @@ fn parse_source(source: String) -> ParseOutcome {
             }
         }
         Option::None => {
-            let mem = unsafe { raw_alloc(AST_MAX_NODES * AST_STRIDE * 8) }
+            let mem = unsafe { raw_alloc_keepgc(AST_MAX_NODES * AST_STRIDE * 8) }
             if (mem as Int) == 0 {
                 return ParseOutcome {
                     ok: false,

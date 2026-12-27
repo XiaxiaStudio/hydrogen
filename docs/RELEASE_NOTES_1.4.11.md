@@ -18,6 +18,9 @@
 - `const dyn Trait` 不支持（常量仅 Int/Bool/String；参考接受）；supertraits、泛型 trait 声明、关联类型默认值仍 parser 拒绝；Allocator/global_allocator hooks 未支持；`Channel` 内建未支持阻断 `dyn_trait_value_semantics`；`generic_trait_method_arg_mismatch` 诊断差异。
 - const Set/Map、FFI/线程、CLI/工具链、x86_64/Windows、M3 2.0 增量仍待做；本机 8GB 参考 stage0 自编译 OOM，CI 标准链验证；既有保守 GC 256MiB/单线程/raw_alloc/指针布局/预编译二进制为 C++ 参考等限制不变。
 
-## 发布结果（待验证）
+## 发布结果
 
-- 推送 `v1.4.11` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release 与 registry 安装验证结果。
+- **发布提交/tag**：commit `b2fe263` / tag `v1.4.11`。
+- **npm-publish**：run 52079909869 成功；npm `@xiaxia212/hydrogen@1.4.11`（provenance）、GitHub Release `v1.4.11` 附 `xiaxia212-hydrogen-1.4.11.tgz`。
+- **selfhost-checks**：run 52079902032 **失败**于 `M2 hc-built full frontend differential (stage0 + stage1)` 的 stage1 自编译（`panic: out of memory`）：旧 `raw_alloc` sticky 关闭参考 GC，参考 stage0 hc 编译 1.4.11 的 hc.hydro 超过 CI 8GB。
+- **修复**：1.4.12 引入 `raw_alloc_keepgc` 并迁移自举 arena，标准 stage0/stage1 门禁恢复（见 RELEASE_NOTES_1.4.12.md）。
