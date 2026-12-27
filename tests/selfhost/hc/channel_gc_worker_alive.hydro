@@ -1,0 +1,30 @@
+fn main() {
+    let gate: Channel<Int> = channel()
+    let out: Channel<Int> = channel()
+    let h = spawn(|| {
+            var s = ""
+            var i = 0
+            while i < 80000 {
+                s = str(i) + "worker-padding"
+                i += 1
+            }
+            gate.recv()
+            out.send(s.len())
+        })
+    var t = ""
+    var j = 0
+    while j < 80000 {
+        t = str(j) + "main-padding"
+        j += 1
+    }
+    gate.send(1)
+    let n = out.recv()
+    h.join()
+    var k = 0
+    var z = 0
+    while k < 50000 {
+        z = z + (str(k) + "after").len()
+        k += 1
+    }
+    println("n={} z={}", n, z > 0)
+}

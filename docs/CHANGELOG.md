@@ -2,6 +2,18 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.13 M2 并发运行时：spawn/JoinHandle 与 Channel<T>（2026-12-27）
+
+### Added / Changed
+
+- **spawn / JoinHandle**：`spawn(|| ...)`/命名函数值（期望 `fn() -> Unit`，闭包按值捕获）→ `JoinHandle`；join 多次/嵌套 spawn/join；handle 放入 Array/Option/Map/Box/struct；worker panic 在 join 时向调用线程重抛（支持动态消息、嵌套传播），未 join 的 worker panic 静默；main panic `exit_group(101)`；worker 内 `args()`/`env()`/打印/文件 I/O 使用复制的初始栈指针；`sleep_ms`（EINTR 重试，ms<=0 no-op）。
+- **Channel<T>**：内建泛型类型；`channel()`/`channel(cap)` 期望类型驱动构造（cap<=0 panic `channel capacity must be positive`）；`send`/`try_send`/`recv`/`try_recv`/`close`/`is_closed`/`is_empty`/`len`；无界/有界阻塞、FIFO、close 唤醒阻塞收发、closed panic 文案（`send() on a closed channel`、`recv() on a closed empty channel`、try_send/try_recv 语义）；共享句柄（拷贝不深克隆，元素 send 时深克隆）；`Channel<Unit>`/函数/`dyn Trait`/`Channel`/`JoinHandle`/聚合/嵌套容器；递归 `Channel<Node>` 按当前参考拒绝；格式化/相等/Set/Map-key 诊断匹配参考。
+- **线程运行时（aarch64-linux）**：真实 `clone(2)`（CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS）+ 1MiB mmap 线程栈 + `futex(2)` + 线程 exit + `TPIDR_EL0` ThreadState；GC 管理的 128B ThreadState/channel block/node；分配器 spinlock（共享 bump 高水位存 GC 元数据尾部），GC worker 存活门控、全部 join 后恢复；worker OOM 释放分配锁；线程栈不解除映射（SPEC §11.1/参考）。参考构建 hc_h 条件分支超范围修复（`Array<Bool>` 访问拆小函数并提前预热，不改变运行时行为）。
+- **测试**：16 正夹具 + 21 负夹具（100 新 fixture 文件，37 新 `.hydro`）；`run_hc_checks.py` **1263/1263**（1141+16×5+21×2）；fmt selfhost/src+tests/selfhost/hc **402**（全仓 1256）；M1 全语料 **1252/1252**（lexer 21/21、parser 4/4、AST 4/4、check 330+1252）；`run_tests.py` 618/618。上游 12/12 线程/Channel 夹具匹配（`thread_panic` 为 `.err` 子串语义）；4/4 `dyn_trait_*` 运行夹具通过（含 `dyn_trait_value_semantics`）；13/13 `dyn_*` compile_fail 匹配；既有 trait/container 12/12 通过（`set_elements` 仍受 const Set 影响）。
+- **自编译/门禁/发布链**：1.4.12 H bootstrap `hc-aarch64-linux`（2,512,649 B `df978b3a…`）→ `fix1` **2,559,849 B、sha256 `7b9572aa59c0fed5c86ea1d5da1287ecb19b8bbb49c593b9c978626c194694bf`**（87.58s）；`fix1` → `fix2` 85.41s 同 sha。官方 `run_hc_frontend_checks.py --hc /tmp/hc-aarch64-linux --with-stage1` 全通过：stage0/stage1 check_dump 同 sha `9fb9d5359e276e4fe84eba15bec0a0cecd8e37e6b323de295e78a2e0daebc570`（1,968,987 B；330/330+1252/1252）。参考构建 hc_h 在本机 8GB 编译当前 hc.hydro 于 stage1 自编译 OOM（基线 1.4.12 亦如此）；CI workflows（`.github/workflows/selfhost-checks.yml`、`npm-publish.yml`）改为下载已发布 **v1.4.12 `hc-aarch64-linux`** 作为 H bootstrap 验证/发布新 `hc-aarch64-linux` 资产（固定种子，未来需要时升级）。
+- **限制**：atomics/Ordering/fence/Mutex/RwLock/Condvar/Once/Allocator hooks 延后；`const Channel<T>`/`const JoinHandle` 不支持（参考接受，hc 明确报错）；`now_ms`/`monotonic_ms`/`clock` 未支持；递归 `Channel<Node>` 按当前参考拒绝；线程栈 1MiB 不解除映射；FFI、CLI/工具链、x86_64/Windows、M3 2.0 增量与既有预编译二进制为 C++ 参考等限制不变。
+- 发布：待 `v1.4.13` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+
 ## 1.4.12 M2 bootstrap 修复：raw_alloc_keepgc 保持 GC + 恢复 stage0/stage1 自编译门禁（2026-12-27）
 
 ### Added / Changed

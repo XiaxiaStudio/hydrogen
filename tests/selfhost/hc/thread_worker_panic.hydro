@@ -1,0 +1,12 @@
+fn main() {
+    let ignored = spawn(|| {
+            panic("ignored worker")
+        })
+    let h = spawn(|| {
+            let x = 7
+            panic("worker failed " + str(x))
+        })
+    println("before join")
+    h.join()
+    println("unreachable")
+}

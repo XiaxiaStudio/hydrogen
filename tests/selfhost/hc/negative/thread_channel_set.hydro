@@ -1,0 +1,4 @@
+fn main() {
+    var s: Set<Channel<Int>> = Set::new()
+    println("{}", s.len())
+}

@@ -458,6 +458,50 @@ fn a64_ret(a: *mut Asm) {
 }
 
 // ---------------------------------------------------------------------------
+// Thread identity, atomics and barriers (AArch64 Linux)
+// ---------------------------------------------------------------------------
+
+fn a64_mrs_tpidr_el0(a: *mut Asm, rt: Int) {
+    a64_emit(a, 0xD53BD040 | (rt & 31))
+}
+
+fn a64_msr_tpidr_el0(a: *mut Asm, rt: Int) {
+    a64_emit(a, 0xD51BD040 | (rt & 31))
+}
+
+// LDAXR Xt, [Xn]
+fn a64_ldaxr(a: *mut Asm, rt: Int, rn: Int) {
+    a64_emit(a, 0xC85FFC00 | ( (rn & 31) << 5) | (rt & 31))
+}
+
+// STLXR Ws, Xt, [Xn] (Ws receives the exclusive-store status)
+fn a64_stlxr(a: *mut Asm, rs: Int, rt: Int, rn: Int) {
+    a64_emit(a, 0xC800FC00 | ( (rs & 31) << 16) | ( (rn & 31) << 5) | (rt & 31))
+}
+
+// LDAR Xt, [Xn]
+fn a64_ldar(a: *mut Asm, rt: Int, rn: Int) {
+    a64_emit(a, 0xC8DFFC00 | ( (rn & 31) << 5) | (rt & 31))
+}
+
+// STLR Xt, [Xn]
+fn a64_stlr(a: *mut Asm, rt: Int, rn: Int) {
+    a64_emit(a, 0xC89FFC00 | ( (rn & 31) << 5) | (rt & 31))
+}
+
+fn a64_clrex(a: *mut Asm) {
+    a64_emit(a, 0xD5033F5F)
+}
+
+fn a64_yield(a: *mut Asm) {
+    a64_emit(a, 0xD503203F)
+}
+
+fn a64_dmb_ish(a: *mut Asm) {
+    a64_emit(a, 0xD5033BBF)
+}
+
+// ---------------------------------------------------------------------------
 // Control flow
 // ---------------------------------------------------------------------------
 

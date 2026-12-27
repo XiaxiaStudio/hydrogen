@@ -1,0 +1,7 @@
+fn main() {
+    let a = spawn(|| {})
+    let b = spawn(|| {})
+    println("{}", a == b)
+    a.join()
+    b.join()
+}

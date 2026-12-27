@@ -1,0 +1,11 @@
+named worker
+named joined twice
+snapshot=[1, 2, 3] main=[1, 2, 9]
+inner
+outer
+batch_sum=30 handles=3
+container
+option
+map
+box
+done

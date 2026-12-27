@@ -95,6 +95,19 @@ jobs:
           esac
           npm publish --provenance --access public --tag "$dist_tag"
 
+      - name: Build H bootstrap compiler from released seed
+        run: |
+          # Bootstrap seed: H-built hc from v1.4.12 (supports raw_alloc_keepgc).
+          # Update this pinned release when future compiler sources need newer
+          # H language features not understood by the seed.
+          curl -fsSL -o /tmp/hc-bootstrap \
+            https://github.com/XiaxiaStudio/hydrogen/releases/download/v1.4.12/hc-aarch64-linux
+          chmod +x /tmp/hc-bootstrap
+          ls -lh /tmp/hc-bootstrap
+          time /tmp/hc-bootstrap selfhost/src/hc.hydro -o /tmp/hc-aarch64-linux
+          chmod +x /tmp/hc-aarch64-linux
+          ls -lh /tmp/hc-aarch64-linux
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -102,18 +115,21 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           tarball="/tmp/npm-release/xiaxia212-hydrogen-${version}.tgz"
+          hcbin="/tmp/hc-aarch64-linux"
           test -f "$tarball"
+          test -x "$hcbin"
           notes="docs/RELEASE_NOTES_${version}.md"
           extra=()
           case "$version" in
             *-*) extra=(--prerelease) ;;
           esac
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "GitHub Release $GITHUB_REF_NAME already exists; leaving it as-is."
+            echo "GitHub Release $GITHUB_REF_NAME already exists; ensuring assets are uploaded."
+            gh release upload "$GITHUB_REF_NAME" "$tarball" "$hcbin" --clobber
           elif [ -f "$notes" ]; then
-            gh release create "$GITHUB_REF_NAME" "$tarball" \
+            gh release create "$GITHUB_REF_NAME" "$tarball" "$hcbin" \
               --title "Hydrogen (H) $version" --notes-file "$notes" "${extra[@]}"
           else
-            gh release create "$GITHUB_REF_NAME" "$tarball" \
+            gh release create "$GITHUB_REF_NAME" "$tarball" "$hcbin" \
               --title "Hydrogen (H) $version" --generate-notes "${extra[@]}"
           fi

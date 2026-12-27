@@ -1,0 +1,4 @@
+fn main() {
+    var m: Map<Channel<Int>, Int> = Map::new()
+    println("{}", m.len())
+}

@@ -1,0 +1,5 @@
+fn main() {
+    let a: Channel<Int> = channel()
+    let b: Channel<Int> = channel()
+    println("{}", a == b)
+}

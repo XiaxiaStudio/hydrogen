@@ -1,0 +1,13 @@
+unit_len=1 opt=Some(())
+fn=12
+inner=9
+dyn=5 hi
+generic_i=3
+generic_s=ok
+generic_a=[1, 2]
+struct=8 4
+arr=9 2
+map=11
+box=12
+opt=13
+capture=14

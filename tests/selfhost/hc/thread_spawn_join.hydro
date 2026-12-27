@@ -1,0 +1,68 @@
+fn worker() {
+    println("named worker")
+}
+
+fn main() {
+    let h = spawn(worker)
+    h.join()
+    h.join()
+    println("named joined twice")
+
+    var a = [1, 2]
+    let ch: Channel<Array<Int>> = channel()
+    let h2 = spawn(|| {
+            var snap = a
+            snap.push(3)
+            ch.send(snap)
+        })
+    a.push(9)
+    h2.join()
+    println("snapshot={} main={}", ch.recv(), a)
+
+    let h3 = spawn(|| {
+            let inner = spawn(|| {
+                println("inner")
+            })
+            inner.join()
+            println("outer")
+        })
+    h3.join()
+
+    let nums: Channel<Int> = channel()
+    var hs: Array<JoinHandle> = []
+    var i = 0
+    while i < 3 {
+        let id = i
+        hs.push(spawn(|| {
+                nums.send(id * 10)
+            }))
+        i += 1
+    }
+    for hh in hs {
+        hh.join()
+    }
+    let sum = nums.recv() + nums.recv() + nums.recv()
+    println("batch_sum={} handles={}", sum, hs.len())
+
+    let h4 = spawn(|| {
+            println("container")
+        })
+    let arr: Array<JoinHandle> = [h4]
+    let h5 = arr[0]
+    h5.join()
+    h4.join()
+    let o: Option<JoinHandle> = Option::Some(spawn(|| {
+            println("option")
+        }))
+    let oh = o.unwrap()
+    oh.join()
+    let m: Map<String, JoinHandle> = Map { "k": spawn(|| {
+                println("map")
+            }) }
+    m["k"].join()
+    let b: Box<JoinHandle> = Box::new(spawn(|| {
+            println("box")
+        }))
+    b.get().join()
+    println("done")
+}

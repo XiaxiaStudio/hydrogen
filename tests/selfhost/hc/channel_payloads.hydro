@@ -1,0 +1,86 @@
+trait Show {
+    fn show(self) -> String
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        return str(self)
+    }
+}
+
+impl Show for String {
+    fn show(self) -> String {
+        return self
+    }
+}
+
+struct Holder {
+    ch: Channel<Int>,
+    n: Int
+}
+
+fn nothing() -> Unit {}
+
+fn roundtrip<T>(ch: Channel<T>, v: T) -> T {
+    ch.send(v)
+    return ch.recv()
+}
+
+fn main() {
+    let cu: Channel<Unit> = channel()
+    cu.send(nothing())
+    println("unit_len={} opt={}", cu.len(), cu.try_recv())
+
+    let cf: Channel<fn (Int) -> Int> = channel()
+    cf.send(|x: Int| x * 3)
+    let f = cf.recv()
+    println("fn={}", f(4))
+
+    let cc: Channel<Channel<Int>> = channel()
+    let inner: Channel<Int> = channel()
+    cc.send(inner)
+    let inner2 = cc.recv()
+    inner2.send(9)
+    println("inner={}", inner.recv())
+
+    let cd: Channel<dyn Show> = channel()
+    let d: dyn Show = 5
+    cd.send(d)
+    cd.send("hi")
+    let x = cd.recv()
+    let y = cd.recv()
+    println("dyn={} {}", x.show(), y.show())
+
+    println("generic_i={}", roundtrip(inner, 3))
+    let gs: Channel<String> = channel()
+    println("generic_s={}", roundtrip(gs, "ok"))
+    let ga: Channel<Array<Int>> = channel()
+    println("generic_a={}", roundtrip(ga, [1, 2]))
+
+    let h = Holder { ch: channel(), n: 4 }
+    h.ch.send(8)
+    println("struct={} {}", h.ch.recv(), h.n)
+    var arr: Array<Holder> = [h]
+    arr.push(Holder { ch: channel(1), n: 5 })
+    arr[1].ch.send(9)
+    println("arr={} {}", arr[1].ch.recv(), arr.len())
+
+    var m: Map<String, Channel<Int>> = Map { "k": channel() }
+    m["k"].send(11)
+    println("map={}", m["k"].recv())
+
+    let b: Box<Channel<Int>> = Box::new(channel())
+    b.get().send(12)
+    println("box={}", b.get().recv())
+
+    let o: Option<Channel<Int>> = Option::Some(channel())
+    o.unwrap().send(13)
+    println("opt={}", o.unwrap().recv())
+
+    let cap: Channel<Int> = channel()
+    let h2 = spawn(|| {
+            cap.send(14)
+        })
+    println("capture={}", cap.recv())
+    h2.join()
+}

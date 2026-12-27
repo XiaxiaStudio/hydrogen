@@ -1,0 +1,29 @@
+fn main() {
+    let ch: Channel<Array<String>> = channel()
+    let h = spawn(|| {
+            var s = ""
+            var i = 0
+            while i < 40000 {
+                s = str(i) + "worker-gc-padding"
+                i += 1
+            }
+            ch.send( ["a", "b"])
+            ch.send( [s.slice(0, 5), "d"])
+        })
+    var t = ""
+    var j = 0
+    while j < 30000 {
+        t = str(j) + "main-padding"
+        j += 1
+    }
+    h.join()
+    var k = 0
+    var z = 0
+    while k < 40000 {
+        z = z + (str(k) + "after-join").len()
+        k += 1
+    }
+    let r = ch.recv()
+    let r2 = ch.recv()
+    println("{} {} {} {}", r, r2, ch.len(), z > 0)
+}

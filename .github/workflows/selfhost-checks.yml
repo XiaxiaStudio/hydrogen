@@ -43,5 +43,16 @@ jobs:
       - name: M2 hc vertical-slice checks
         run: python3 tests/selfhost/run_hc_checks.py
 
-      - name: M2 hc-built full frontend differential (stage0 + stage1)
-        run: python3 tests/selfhost/run_hc_frontend_checks.py --with-stage1
+      - name: Fetch published H bootstrap compiler
+        run: |
+          curl -fsSL -o /tmp/hc-aarch64-linux \
+            https://github.com/XiaxiaStudio/hydrogen/releases/download/v1.4.12/hc-aarch64-linux
+          chmod +x /tmp/hc-aarch64-linux
+          ls -lh /tmp/hc-aarch64-linux
+
+      - name: M2 H-bootstrap full frontend differential (bootstrap + stage1)
+        run: |
+          python3 tests/selfhost/run_hc_frontend_checks.py \
+            --compiler ./build/hydrogen \
+            --hc /tmp/hc-aarch64-linux \
+            --with-stage1

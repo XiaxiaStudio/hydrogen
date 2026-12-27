@@ -1,0 +1,9 @@
+struct W {
+    ch: Channel<Int>,
+    n: Int
+}
+
+fn main() {
+    let w = W { ch: channel(), n: 1 }
+    println("{}", w)
+}

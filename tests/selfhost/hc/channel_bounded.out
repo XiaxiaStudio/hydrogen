@@ -1,0 +1,7 @@
+armed=armed len=1 full_try=false
+first=1 second=2 third=3
+sent=sent
+len=0 empty=true
+cap=2 true true false len=2
+closed=true recv1=a recv2=b try=None
+total=16200 empty=true len=0

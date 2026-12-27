@@ -890,6 +890,13 @@ const HC_TY_PROJECTION = 20
 // ty_a holds the trait id. Trait objects are leaves for value-type recursion
 // because the payload is indirect.
 const HC_TY_DYN = 21
+// Channel<T>: shared heap handle (8-byte pointer to a runtime channel block);
+// ty_a holds the element type. JoinHandle: shared heap handle to a
+// ThreadState block; no type arguments. Both copy by handle (never deep
+// cloned), are not equality-comparable/formattable, and are rejected as Set
+// elements and Map keys.
+const HC_TY_CHANNEL = 22
+const HC_TY_JOIN = 23
 // Runtime type-descriptor kinds (must match hc_runtime_src.hydro).
 const HC_DESC_INT = 1
 const HC_DESC_BOOL = 2
@@ -906,6 +913,10 @@ const HC_DESC_SET = 12
 const HC_DESC_MAP = 13
 const HC_DESC_ITER = 14
 const HC_DESC_DYN = 15
+// Shared non-printable heap handle (Channel<T>, JoinHandle). Runtime clone is
+// the identity and formatting is never requested (dyn str thunks are empty
+// and direct formatting is rejected at compile time).
+const HC_DESC_HANDLE = 16
 
 // The value heap/GC constants (HC_GC_HEAP_SIZE = 256 MiB, metadata, mark stack,
 // bitmap offsets and size classes) live in hc_rt.hydro and are imported here.
@@ -1206,6 +1217,10 @@ struct Compiler {
     // Non-zero once any Map/Set/Iterator type appears; gates collection method
     // dispatch in the compiler so bootstrap (which uses none) keeps its speed.
     has_collections: Int,
+    // Non-zero when the user source mentions spawn/channel/Channel/JoinHandle/
+    // sleep_ms outside strings/comments: emits the thread runtime, thread-aware
+    // panic handler, locked allocator entry and thread/channel H helpers.
+    uses_threads: Int,
     col_dispatch_handled: Int,
     col_dispatch_ret: Int,
     iter_cb_mode: Int,
@@ -1277,6 +1292,9 @@ struct Compiler {
     pat_ti: Int,
     pat_args: Array<Int>,
     rt_alloc: Int,
+    rt_thread_spawn: Int,
+    rt_thread_join: Int,
+    rt_sleep_ms: Int,
     rt_raw_alloc: Int,
     rt_raw_free: Int,
     rt_fmod: Int,
@@ -1326,6 +1344,38 @@ struct Compiler {
     err_col: Int,
     err_msg: String,
     elf: String,
+}
+
+// ---------------------------------------------------------------------------
+// Bool-array access helpers. The reference backend emits a direct conditional
+// branch to the shared h_rt_panic_oob stub for bit-packed Array<Bool> index
+// reads/writes; that branch only reaches ±1 MiB. Keeping every Bool-table
+// access in these tiny helpers (warmed early from main's dead reference block)
+// prevents later-emitted functions from acquiring out-of-range branches.
+// ---------------------------------------------------------------------------
+
+unsafe fn hc_c_fn_is_method(c: *mut Compiler, i: Int) -> Bool {
+    return (*c).fn_is_method[i]
+}
+
+unsafe fn hc_c_mtmpl_has_self(c: *mut Compiler, i: Int) -> Bool {
+    return (*c).mtmpl_has_self[i]
+}
+
+unsafe fn hc_c_trait_m_has_body(c: *mut Compiler, i: Int) -> Bool {
+    return (*c).trait_m_has_body[i]
+}
+
+unsafe fn hc_c_opaque_polyrec(c: *mut Compiler, i: Int) -> Bool {
+    return (*c).opaque_polyrec[i]
+}
+
+unsafe fn hc_c_const_bval(c: *mut Compiler, i: Int) -> Bool {
+    return (*c).const_bvals[i]
+}
+
+unsafe fn hc_c_set_const_bval(c: *mut Compiler, i: Int, v: Bool) {
+    (*c).const_bvals[i] = v
 }
 
 // ---------------------------------------------------------------------------
@@ -1581,7 +1631,7 @@ unsafe fn hc_ty_has_infer(c: *mut Compiler, t: Int) -> Bool {
         }
         return false
     }
-    if k == HC_TY_SET || k == HC_TY_ITER {
+    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL {
         return hc_ty_has_infer(c, (*c).ty_a[r])
     }
     if k == HC_TY_PROJECTION {
@@ -1652,7 +1702,7 @@ unsafe fn hc_ty_has_unresolved(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_MAP {
         return hc_ty_has_unresolved(c, (*c).ty_a[r]) || hc_ty_has_unresolved(c, (*c).ty_b[r])
     }
-    if k == HC_TY_SET || k == HC_TY_ITER {
+    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL {
         return hc_ty_has_unresolved(c, (*c).ty_a[r])
     }
     if k == HC_TY_PROJECTION {
@@ -1723,7 +1773,7 @@ unsafe fn hc_ty_occurs(c: *mut Compiler, vf: Int, ty: Int) -> Bool {
     if k == HC_TY_MAP {
         return hc_ty_occurs(c, v, (*c).ty_a[r]) || hc_ty_occurs(c, v, (*c).ty_b[r])
     }
-    if k == HC_TY_SET || k == HC_TY_ITER {
+    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL {
         return hc_ty_occurs(c, v, (*c).ty_a[r])
     }
     if k == HC_TY_PROJECTION {
@@ -1827,7 +1877,7 @@ unsafe fn hc_ty_unify(c: *mut Compiler, a: Int, b: Int) -> Bool {
     if ka != kb {
         return false
     }
-    if ka == HC_TY_ARRAY || ka == HC_TY_OPTION || ka == HC_TY_BOX || ka == HC_TY_SET || ka == HC_TY_ITER {
+    if ka == HC_TY_ARRAY || ka == HC_TY_OPTION || ka == HC_TY_BOX || ka == HC_TY_SET || ka == HC_TY_ITER || ka == HC_TY_CHANNEL {
         return hc_ty_unify(c, (*c).ty_a[ra], (*c).ty_a[rb])
     }
     if ka == HC_TY_PROJECTION {
@@ -1840,6 +1890,9 @@ unsafe fn hc_ty_unify(c: *mut Compiler, a: Int, b: Int) -> Bool {
     }
     if ka == HC_TY_DYN {
         return (*c).ty_a[ra] == (*c).ty_a[rb]
+    }
+    if ka == HC_TY_JOIN {
+        return true
     }
     if ka == HC_TY_MAP {
         if !hc_ty_unify(c, (*c).ty_a[ra], (*c).ty_a[rb]) {
@@ -1986,6 +2039,13 @@ unsafe fn hc_ty_force_resolve(c: *mut Compiler, t: Int) -> Int {
         let a = hc_ty_force_resolve(c, (*c).ty_a[r])
         if a != (*c).ty_a[r] {
             return hc_ty_iter(c, a)
+        }
+        return r
+    }
+    if k == HC_TY_CHANNEL {
+        let a = hc_ty_force_resolve(c, (*c).ty_a[r])
+        if a != (*c).ty_a[r] {
+            return hc_ty_channel(c, a)
         }
         return r
     }
@@ -2509,6 +2569,12 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
     if k == HC_TY_ITER {
         return "Iterator<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
     }
+    if k == HC_TY_CHANNEL {
+        return "Channel<" + hc_ty_name(c, (*c).ty_a[rt]) + ">"
+    }
+    if k == HC_TY_JOIN {
+        return "JoinHandle"
+    }
     if k == HC_TY_PROJECTION {
         let pi = (*c).ty_b[rt]
         return hc_ty_name(c, (*c).ty_a[rt]) + "::" + (*c).proj_assoc[pi]
@@ -2572,6 +2638,14 @@ unsafe fn hc_ty_is_pointer(c: *mut Compiler, t: Int) -> Bool {
 
 unsafe fn hc_ty_is_dyn(c: *mut Compiler, t: Int) -> Bool {
     return hc_ty_kind(c, t) == HC_TY_DYN
+}
+
+unsafe fn hc_ty_is_channel(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_CHANNEL
+}
+
+unsafe fn hc_ty_is_join(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_JOIN
 }
 
 unsafe fn hc_ty_is_float(c: *mut Compiler, t: Int) -> Bool {
@@ -3652,6 +3726,12 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             }
             return HC_TY_ERR
         }
+        if name == "spawn" {
+            return hc_ty_join(c)
+        }
+        if name == "sleep_ms" {
+            return HC_TY_UNIT
+        }
         let canon = hc_canonical_builtin_path(c, name)
         if canon == "Option::Some" {
             let args = ast_get(arena, node, EX_ARGS)
@@ -3695,7 +3775,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             if hc_path_split(c, name, addr_of_mut(head), addr_of_mut(tail)) {
                 let smi = hc_find_static_method_template(c, head, tail)
                 if smi >= 0 {
-                    if !(*c).mtmpl_has_self[smi] {
+                    if !hc_c_mtmpl_has_self(c, smi) {
                         return hc_peek_generic_static_method_type(c, node, smi)
                     }
                     return HC_TY_ERR
@@ -3751,6 +3831,34 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         if rty == HC_TY_ERR {
             return HC_TY_ERR
         }
+        if hc_ty_is_channel(c, rty) {
+            let elem = hc_ty_channel_elem(c, rty)
+            if mname == "send" {
+                return HC_TY_UNIT
+            }
+            if mname == "try_send" || mname == "is_closed" || mname == "is_empty" {
+                return HC_TY_BOOL
+            }
+            if mname == "recv" {
+                return elem
+            }
+            if mname == "try_recv" {
+                return hc_ty_option(c, elem)
+            }
+            if mname == "close" {
+                return HC_TY_UNIT
+            }
+            if mname == "len" {
+                return HC_TY_INT
+            }
+            return HC_TY_ERR
+        }
+        if hc_ty_is_join(c, rty) {
+            if mname == "join" {
+                return HC_TY_UNIT
+            }
+            return HC_TY_ERR
+        }
         if hc_ty_is_dyn(c, rty) {
             let dtid = (*c).ty_a[hc_ty_resolve(c, rty)]
             if hc_trait_find_method(c, dtid, mname) >= 0 {
@@ -3773,7 +3881,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
                 return (*c).fn_ret[fidx]
             }
             let gmi = hc_find_method_template(c, rty, mname)
-            if gmi >= 0 && (*c).mtmpl_has_self[gmi] {
+            if gmi >= 0 && hc_c_mtmpl_has_self(c, gmi) {
                 return hc_peek_generic_instance_method_type(c, node, rty, gmi)
             }
             if (*c).trait_names.len() > 0 {
@@ -4304,6 +4412,37 @@ unsafe fn hc_ty_dyn(c: *mut Compiler, tid: Int) -> Int {
     return (*c).ty_kind.len() - 1
 }
 
+// Intern Channel<elem>: structurally equal channel types share one type ID.
+unsafe fn hc_ty_channel(c: *mut Compiler, elem: Int) -> Int {
+    let el = hc_ty_resolve(c, elem)
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_CHANNEL && (*c).ty_a[i] == el {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_CHANNEL)
+    (*c).ty_a.push(el)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
+// Intern the non-generic JoinHandle type.
+unsafe fn hc_ty_join(c: *mut Compiler) -> Int {
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_JOIN {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_JOIN)
+    (*c).ty_a.push(0)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
 // Intern Map<key, value>, Set<elem> and Iterator<elem>.
 unsafe fn hc_ty_map(c: *mut Compiler, key: Int, val: Int) -> Int {
     let kr = hc_ty_resolve(c, key)
@@ -4538,6 +4677,20 @@ unsafe fn hc_ty_map_value_ok(c: *mut Compiler, v: Int) -> Bool {
     return hc_ty_supported_payload(c, v)
 }
 
+// Channel<T> accepts every supported payload type plus Unit and function
+// values (the reference allows Channel<fn(..)>, Channel<Unit>, Channel<dyn>,
+// Channel<Channel<T>> and shared handles as elements).
+unsafe fn hc_ty_channel_elem_ok(c: *mut Compiler, ty: Int) -> Bool {
+    let k = hc_ty_kind(c, ty)
+    if k == HC_TY_NEVER || k == HC_TY_ERR {
+        return false
+    }
+    if ty == HC_TY_UNIT {
+        return true
+    }
+    return hc_ty_supported_payload(c, ty)
+}
+
 unsafe fn hc_ty_iter_elem_ok(c: *mut Compiler, v: Int) -> Bool {
     if v == HC_TY_UNIT {
         return true
@@ -4628,7 +4781,7 @@ unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT {
         return true
     }
-    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_DYN {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_DYN || k == HC_TY_CHANNEL || k == HC_TY_JOIN {
         return true
     }
     return false
@@ -4636,6 +4789,14 @@ unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
 
 unsafe fn hc_ty_elem(c: *mut Compiler, t: Int) -> Int {
     if hc_ty_is_array(c, t) {
+        let r = hc_ty_resolve(c, t)
+        return (*c).ty_a[r]
+    }
+    return HC_TY_ERR
+}
+
+unsafe fn hc_ty_channel_elem(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_is_channel(c, t) {
         let r = hc_ty_resolve(c, t)
         return (*c).ty_a[r]
     }
@@ -4971,6 +5132,30 @@ unsafe fn hc_type_of_vector(c: *mut Compiler, name: String, targs: Int, line: In
     if name == "Map" || name == "Set" || name == "Iterator" {
         return hc_type_of_collection(c, name, targs, line, col)
     }
+    if name == "Channel" {
+        let nargs = ast_list_len( (*c).arena, targs)
+        if nargs != 1 {
+            hc_fail(c, line, col, "type 'Channel' expects 1 type argument, got " + str(nargs))
+            return HC_TY_ERR
+        }
+        let enode = ast_get( (*c).arena, targs, L_VALUE)
+        let et = hc_type_of(c, enode, line, col)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_channel_elem_ok(c, et) {
+            hc_fail(c, line, col, "unsupported Channel element type " + hc_ty_name(c, et))
+            return HC_TY_ERR
+        }
+        return hc_ty_channel(c, et)
+    }
+    if name == "JoinHandle" {
+        if ast_list_len( (*c).arena, targs) != 0 {
+            hc_fail(c, line, col, "type 'JoinHandle' takes no type arguments")
+            return HC_TY_ERR
+        }
+        return hc_ty_join(c)
+    }
     hc_fail(c, line, col, "internal error: unknown vector type '" + name + "'")
     return HC_TY_ERR
 }
@@ -4985,7 +5170,7 @@ unsafe fn hc_type_of_named(c: *mut Compiler, name: String, targs: Int, line: Int
         }
         return active0
     }
-    if name == "Array" || name == "Option" || name == "Result" || name == "Map" || name == "Set" || name == "Iterator" || (name == "Box" && hc_builtin_box_available(c)) {
+    if name == "Array" || name == "Option" || name == "Result" || name == "Map" || name == "Set" || name == "Iterator" || name == "Channel" || name == "JoinHandle" || (name == "Box" && hc_builtin_box_available(c)) {
         return hc_type_of_vector(c, name, targs, line, col)
     }
     let gsi = hc_find_gstruct(c, name)
@@ -5161,7 +5346,7 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
 unsafe fn hc_find_func(c: *mut Compiler, name: String) -> Int {
     var i = 0
     while i < (*c).fn_names.len() {
-        if !(*c).fn_is_method[i] && (*c).fn_names[i] == name {
+        if !hc_c_fn_is_method(c, i) && (*c).fn_names[i] == name {
             return i
         }
         i += 1
@@ -5175,7 +5360,7 @@ unsafe fn hc_find_func(c: *mut Compiler, name: String) -> Int {
 unsafe fn hc_find_method(c: *mut Compiler, tid: Int, name: String) -> Int {
     var i = 0
     while i < (*c).fn_names.len() {
-        if (*c).fn_is_method[i] && (*c).fn_method_type[i] == tid && (*c).fn_names[i] == name {
+        if hc_c_fn_is_method(c, i) && (*c).fn_method_type[i] == tid && (*c).fn_names[i] == name {
             return i
         }
         i += 1
@@ -5189,7 +5374,7 @@ unsafe fn hc_find_method(c: *mut Compiler, tid: Int, name: String) -> Int {
 unsafe fn hc_has_method_named(c: *mut Compiler, name: String) -> Bool {
     var i = 0
     while i < (*c).fn_names.len() {
-        if (*c).fn_is_method[i] && (*c).fn_names[i] == name {
+        if hc_c_fn_is_method(c, i) && (*c).fn_names[i] == name {
             return true
         }
         i += 1
@@ -5396,6 +5581,17 @@ unsafe fn hc_type_cycle_visit(c: *mut Compiler, tid: Int) -> Bool {
         // Raw pointers, Box<T> and Iterator<T> are heap indirections and break
         // value-type recursion (e.g. `struct Node { next: Option<Box<Node>> }`).
         return false
+    }
+    if k == HC_TY_JOIN {
+        return false
+    }
+    if k == HC_TY_CHANNEL {
+        // Match the reference compiler 1.4.x: Channel<T>'s type argument is
+        // still checked for value-type recursion even though the handle is
+        // heap-allocated (SPEC §7 lists Channel as an indirection, but the
+        // current reference rejects `struct Node { ch: Channel<Node> }` with
+        // the recursive value type diagnostic).
+        return hc_type_cycle_visit(c, (*c).ty_a[rtid])
     }
     if k == HC_TY_ARRAY || k == HC_TY_SET {
         return hc_type_cycle_visit(c, (*c).ty_a[rtid])
@@ -6990,7 +7186,7 @@ unsafe fn hc_const_eval_expr(c: *mut Compiler, node: Int) -> HcConstVal {
             if !hc_const_eval(c, ci) {
                 return hc_const_bad()
             }
-            return HcConstVal { ok: true, ty: (*c).const_tys[ci], ival: (*c).const_ivals[ci], bval: (*c).const_bvals[ci], sval: (*c).const_svals[ci] }
+            return HcConstVal { ok: true, ty: (*c).const_tys[ci], ival: (*c).const_ivals[ci], bval: hc_c_const_bval(c, ci), sval: (*c).const_svals[ci] }
         }
         if hc_const_builtin_name(name) || hc_find_func(c, name) >= 0 {
             hc_fail_node(c, node, "non-constant identifier '" + name + "' in constant initializer")
@@ -7204,7 +7400,7 @@ unsafe fn hc_const_eval(c: *mut Compiler, ci: Int) -> Bool {
     }
     (*c).const_tys[ci] = r.ty
     (*c).const_ivals[ci] = r.ival
-    (*c).const_bvals[ci] = r.bval
+    hc_c_set_const_bval(c, ci, r.bval)
     (*c).const_svals[ci] = r.sval
     (*c).const_states[ci] = 2
     return true
@@ -7275,7 +7471,7 @@ unsafe fn hc_emit_const_value(c: *mut Compiler, ci: Int, node: Int) -> Int {
     }
     if ty == HC_TY_BOOL {
         var v = 0
-        if (*c).const_bvals[ci] {
+        if hc_c_const_bval(c, ci) {
             v = 1
         }
         a64_mov_imm(a, 0, v)
@@ -7440,7 +7636,7 @@ unsafe fn hc_method_dup_exists(c: *mut Compiler, owner_kind: Int, owner: Int, mn
     if owner_kind == 0 {
         i = 0
         while i < (*c).fn_is_method.len() {
-            if (*c).fn_is_method[i] && (*c).fn_method_type[i] == owner && (*c).fn_names[i] == mname {
+            if hc_c_fn_is_method(c, i) && (*c).fn_method_type[i] == owner && (*c).fn_names[i] == mname {
                 return true
             }
             i += 1
@@ -7916,7 +8112,7 @@ unsafe fn hc_collect_trait_methods(c: *mut Compiler) -> Bool {
         while tm < tmend {
             let mname = (*c).trait_m_names[tm]
             if hc_find_timpl_template(c, ti, mname) < 0 {
-                if !(*c).trait_m_has_body[tm] {
+                if !hc_c_trait_m_has_body(c, tm) {
                     let iline = ast_line(arena, d)
                     let icol = ast_col(arena, d)
                     hc_fail(c, iline, icol, "trait impl for '" + tname + "' is missing method '" + mname + "'")
@@ -8332,7 +8528,7 @@ unsafe fn hc_validate_trait_default_bodies(c: *mut Compiler) -> Bool {
         var i = 0
         while i < (*c).trait_m_count[tid] {
             let tm = st + i
-            if (*c).trait_m_has_body[tm] {
+            if hc_c_trait_m_has_body(c, tm) {
                 if !hc_validate_one_trait_default(c, tid, tm) {
                     return false
                 }
@@ -9957,7 +10153,7 @@ unsafe fn hc_lambda_ret_mismatch(c: *mut Compiler, node: Int, exp: String, got: 
 
 unsafe fn hc_compile_closure_body(c: *mut Compiler, lam_node: Int, body_node: Int, is_block: Bool,
     param_names: Array<String>, param_types: Array<Int>,
-    cap_names: Array<String>, cap_types: Array<Int>, cap_muts: Array<Bool>,
+    cap_names: Array<String>, cap_types: Array<Int>, cap_muts: Array<Int>,
     ret_known: Bool, ret_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -10040,7 +10236,7 @@ unsafe fn hc_compile_closure_body(c: *mut Compiler, lam_node: Int, body_node: In
     }
     var ci = 0
     while ci < ncap {
-        (*c).locals.push(LocalVar { name: cap_names[ci], ty: cap_types[ci], slot: nparams + ci, mutable: cap_muts[ci], captured: true })
+        (*c).locals.push(LocalVar { name: cap_names[ci], ty: cap_types[ci], slot: nparams + ci, mutable: cap_muts[ci] != 0, captured: true })
         ci += 1
     }
     var pi = 0
@@ -10339,7 +10535,7 @@ unsafe fn hc_emit_lambda(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     var cap_names: Array<String> = []
     var cap_types: Array<Int> = []
     var cap_slots: Array<Int> = []
-    var cap_muts: Array<Bool> = []
+    var cap_muts: Array<Int> = []
     var li = (*c).locals.len() - 1
     while li >= 0 {
         let lv = (*c).locals[li]
@@ -10363,7 +10559,11 @@ unsafe fn hc_emit_lambda(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
             cap_names.push(lv.name)
             cap_types.push(lv.ty)
             cap_slots.push(lv.slot)
-            cap_muts.push(lv.mutable)
+            if lv.mutable {
+                cap_muts.push(1)
+            } else {
+                cap_muts.push(0)
+            }
         }
         li -= 1
     }
@@ -10474,7 +10674,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             var qtail = ""
             if hc_path_split(c, name, addr_of_mut(qhead), addr_of_mut(qtail)) {
                 let qsmi = hc_find_static_method_template(c, qhead, qtail)
-                if qsmi >= 0 && !(*c).mtmpl_has_self[qsmi] {
+                if qsmi >= 0 && !hc_c_mtmpl_has_self(c, qsmi) {
                     hc_fail_node(c, node, "static method '" + name + "' must be called")
                     return HC_TY_ERR
                 }
@@ -10914,7 +11114,7 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
                 hc_fail_node(c, node, "type mismatch: expected " + hc_ty_name(c, lt) + ", found " + hc_ty_name(c, rt))
                 return HC_TY_ERR
             }
-            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt) || hc_ty_is_box(c, lt) || hc_ty_is_map(c, lt) || hc_ty_is_set(c, lt) || hc_ty_is_iter(c, lt) || hc_ty_is_dyn(c, lt)) {
+            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt) || hc_ty_is_box(c, lt) || hc_ty_is_map(c, lt) || hc_ty_is_set(c, lt) || hc_ty_is_iter(c, lt) || hc_ty_is_dyn(c, lt) || hc_ty_is_channel(c, lt) || hc_ty_is_join(c, lt)) {
                 if !hc_ty_eq_ok(c, lt, 0) {
                     hc_fail_node(c, node, "operator '" + op + "' is not defined for " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
                     return HC_TY_ERR
@@ -11504,6 +11704,9 @@ unsafe fn hc_desc_kind_of_type(c: *mut Compiler, ty: Int) -> Int {
     }
     if hc_ty_is_dyn(c, ty) {
         return HC_DESC_DYN
+    }
+    if hc_ty_is_channel(c, ty) || hc_ty_is_join(c, ty) {
+        return HC_DESC_HANDLE
     }
     return HC_DESC_UNIT
 }
@@ -14150,6 +14353,51 @@ unsafe fn hc_emit_internal_builtin_call(c: *mut Compiler, node: Int, name: Strin
         a64_str_off(a, 1, 0, 8)
         return hc_ty_result(c, HC_TY_UNIT, HC_TY_STRING)
     }
+    if name == "__hc_spin_lock" || name == "__hc_spin_unlock" {
+        if argc != 1 {
+            hc_fail_node(c, node, name + "() expects 1 argument")
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr_expected(c, anode, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty != HC_TY_INT {
+            hc_fail_node(c, anode, name + "() expects an Int address, found " + hc_ty_name(c, ty))
+            return HC_TY_ERR
+        }
+        if name == "__hc_spin_unlock" {
+            a64_mov_imm(a, 9, 0)
+            a64_stlr(a, 9, 0)
+            a64_mov_imm(a, 0, 0)
+            return HC_TY_UNIT
+        }
+        // Test-and-test-and-set spinlock with acquire/release semantics. The
+        // address is in x0; all scratch registers are caller-saved.
+        a64_mov_imm(a, 11, 1)
+        let lock_try = a64_here(a)
+        a64_ldaxr(a, 12, 0)
+        let b_lock_busy = a64_cbnz_ph(a, 12)
+        a64_stlxr(a, 13, 11, 0)
+        a64_cbnz(a, 13, lock_try)
+        let b_lock_done = a64_b_ph(a)
+        let lock_busy = a64_here(a)
+        a64_patch_cbnz(a, b_lock_busy, lock_busy, 12)
+        a64_clrex(a)
+        a64_yield(a)
+        a64_ldr_off(a, 12, 0, 0)
+        let b_lock_busy2 = a64_cbnz_ph(a, 12)
+        a64_b(a, lock_try)
+        a64_patch_cbnz(a, b_lock_busy2, lock_busy, 12)
+        let lock_done = a64_here(a)
+        a64_patch_b(a, b_lock_done, lock_done)
+        a64_mov_imm(a, 0, 0)
+        return HC_TY_UNIT
+    }
     hc_fail_node(c, node, "unknown internal builtin '" + name + "'")
     return HC_TY_ERR
 }
@@ -14455,6 +14703,9 @@ unsafe fn hc_ty_format_direct_ok(c: *mut Compiler, ty: Int) -> Bool {
     if hc_ty_is_iter(c, ty) {
         return false
     }
+    if hc_ty_is_channel(c, ty) || hc_ty_is_join(c, ty) {
+        return false
+    }
     if hc_ty_is_set(c, ty) {
         return hc_ty_format_direct_ok(c, hc_ty_set_elem(c, ty))
     }
@@ -14484,6 +14735,13 @@ unsafe fn hc_ty_contains_pointer(c: *mut Compiler, ty: Int, depth: Int) -> Bool 
         return false
     }
     if hc_ty_is_pointer(c, ty) {
+        return true
+    }
+    if hc_ty_is_channel(c, ty) || hc_ty_is_join(c, ty) {
+        // Shared runtime handles: direct formatting is rejected (matching the
+        // reference native-backend error for structs containing Channel), and
+        // dyn Trait payloads containing a handle get an empty str thunk so
+        // they render as <unprintable>.
         return true
     }
     if hc_ty_is_array(c, ty) || hc_ty_is_option(c, ty) || hc_ty_is_result(c, ty) || hc_ty_is_box(c, ty) || hc_ty_is_struct(c, ty) || hc_ty_is_enum(c, ty) || hc_ty_is_map(c, ty) || hc_ty_is_set(c, ty) {
@@ -14618,6 +14876,68 @@ unsafe fn hc_ty_find_pointer_type(c: *mut Compiler, ty: Int, depth: Int) -> Int 
     return HC_TY_ERR
 }
 
+// Find a nested shared runtime handle (Channel<T> / JoinHandle) inside a
+// composite being formatted. The reference native backend reports the concrete
+// handle type in its "cannot format a value of type '<T>'" diagnostic for
+// structs/arrays/Options/Maps containing a handle; top-level handles keep the
+// generic "value of type ... cannot be formatted" diagnostic.
+unsafe fn hc_ty_find_handle_type(c: *mut Compiler, ty: Int, depth: Int) -> Int {
+    if depth > 64 || ty == HC_TY_ERR {
+        return HC_TY_ERR
+    }
+    let k = hc_ty_kind(c, ty)
+    if k == HC_TY_CHANNEL || k == HC_TY_JOIN {
+        return ty
+    }
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_SET {
+        return hc_ty_find_handle_type(c, (*c).ty_a[hc_ty_resolve(c, ty)], depth + 1)
+    }
+    if k == HC_TY_RESULT || k == HC_TY_MAP {
+        let rt = hc_ty_resolve(c, ty)
+        let a = hc_ty_find_handle_type(c, (*c).ty_a[rt], depth + 1)
+        if a != HC_TY_ERR {
+            return a
+        }
+        return hc_ty_find_handle_type(c, (*c).ty_b[rt], depth + 1)
+    }
+    if k == HC_TY_STRUCT {
+        let si = hc_ty_struct_index(c, ty)
+        let start = (*c).struct_fstart[si]
+        let count = (*c).struct_fcount[si]
+        var i = 0
+        while i < count {
+            let r = hc_ty_find_handle_type(c, (*c).field_types[start + i], depth + 1)
+            if r != HC_TY_ERR {
+                return r
+            }
+            i += 1
+        }
+        return HC_TY_ERR
+    }
+    if k == HC_TY_ENUM {
+        let ei = hc_ty_enum_index(c, ty)
+        let vs = (*c).enum_vstart[ei]
+        let vc = (*c).enum_vcount[ei]
+        var vi = 0
+        while vi < vc {
+            let gv = vs + vi
+            let ps = (*c).variant_fstart[gv]
+            let pc = (*c).variant_fcount[gv]
+            var fj = 0
+            while fj < pc {
+                let r = hc_ty_find_handle_type(c, (*c).variant_field_types[ps + fj], depth + 1)
+                if r != HC_TY_ERR {
+                    return r
+                }
+                fj += 1
+            }
+            vi += 1
+        }
+        return HC_TY_ERR
+    }
+    return HC_TY_ERR
+}
+
 unsafe fn hc_ty_find_iter_type(c: *mut Compiler, ty: Int, depth: Int) -> Int {
     if depth > 64 || ty == HC_TY_ERR {
         return HC_TY_ERR
@@ -14676,6 +14996,13 @@ unsafe fn hc_ty_find_iter_type(c: *mut Compiler, ty: Int, depth: Int) -> Int {
 }
 
 unsafe fn hc_check_formattable(c: *mut Compiler, node: Int, ty: Int) -> Bool {
+    if !hc_ty_is_channel(c, ty) && !hc_ty_is_join(c, ty) {
+        let hty = hc_ty_find_handle_type(c, ty, 0)
+        if hty != HC_TY_ERR {
+            hc_fail_node(c, node, "cannot format a value of type '" + hc_ty_name(c, hty) + "'")
+            return false
+        }
+    }
     if hc_ty_is_map(c, ty) {
         let ity = hc_ty_find_iter_type(c, hc_ty_map_value(c, ty), 0)
         if ity != HC_TY_ERR {
@@ -15246,7 +15573,7 @@ unsafe fn hc_ty_generic_nesting(c: *mut Compiler, t: Int, guard: Int) -> Int {
         }
         return 1 + db
     }
-    if k == HC_TY_SET || k == HC_TY_ITER {
+    if k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL {
         return 1 + hc_ty_generic_nesting(c, (*c).ty_a[rt], guard + 1)
     }
     if k == HC_TY_PROJECTION {
@@ -15787,14 +16114,14 @@ unsafe fn hc_ty_contains_polyrec(c: *mut Compiler, t: Int, depth: Int) -> Bool {
     if k == HC_TY_OPAQUE {
         let oi = (*c).ty_b[rt]
         if oi >= 0 && oi < (*c).opaque_polyrec.len() {
-            return (*c).opaque_polyrec[oi]
+            return hc_c_opaque_polyrec(c, oi)
         }
         return false
     }
     if k == HC_TY_PROJECTION {
         return false
     }
-    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_POINTER || k == HC_TY_SET || k == HC_TY_ITER {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_POINTER || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL {
         return hc_ty_contains_polyrec(c, (*c).ty_a[rt], depth + 1)
     }
     if k == HC_TY_RESULT || k == HC_TY_MAP {
@@ -15980,6 +16307,252 @@ unsafe fn hc_validate_generic_bodies(c: *mut Compiler) -> Bool {
     return true
 }
 
+// channel() / channel(capacity): both forms require a Channel<T> expected
+// type. The runtime helpers create a zeroed 56-byte channel block (cap = 0
+// means unbounded, cap > 0 bounds the queue); bounded construction panics for
+// capacity <= 0 inside the helper.
+unsafe fn hc_emit_channel_new(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let args = ast_get(arena, node, EX_ARGS)
+    let argc = ast_list_len(arena, args)
+    if argc > 1 {
+        hc_fail_node(c, node, "builtin 'channel' expects 0 or 1 argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    if !hc_ty_is_channel(c, expected_ty) {
+        hc_fail_node(c, node, "cannot infer the element type of channel(); add a type annotation (for example let ch: Channel<Int> = channel())")
+        return HC_TY_ERR
+    }
+    if argc == 1 {
+        let anode = ast_get(arena, args, L_VALUE)
+        let ty = hc_emit_expr_expected(c, anode, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ty != HC_TY_INT {
+            hc_fail_node(c, anode, "type mismatch: expected Int, found " + hc_ty_name(c, ty))
+            return HC_TY_ERR
+        }
+        if !hc_emit_helper_call(c, "__hc_ch_new_bounded") {
+            return HC_TY_ERR
+        }
+    } else {
+        if !hc_emit_helper_call(c, "__hc_ch_new_unbounded") {
+            return HC_TY_ERR
+        }
+    }
+    return expected_ty
+}
+
+// spawn(f): evaluate f with expected type fn() -> Unit (closures get the Unit
+// return expectation), call the machine thread-spawn helper with the closure
+// function-value block pointer, and return JoinHandle. The closure is rooted
+// in a frame slot across the helper call (which may allocate thread state).
+unsafe fn hc_emit_spawn_call(c: *mut Compiler, node: Int, args: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    if argc != 1 {
+        hc_fail_node(c, node, "builtin 'spawn' expects 1 argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    var no_params: Array<Int> = []
+    let fn_ty = hc_ty_function(c, no_params, HC_TY_UNIT)
+    let anode = ast_get(arena, args, L_VALUE)
+    let aty = hc_emit_expr_expected(c, anode, fn_ty)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if aty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    var ok = false
+    if hc_ty_is_function(c, aty) && hc_ty_can_assign(c, aty, fn_ty) {
+        ok = true
+    }
+    if !ok {
+        hc_fail_node(c, anode, "type mismatch: expected fn() -> Unit, found " + hc_ty_name(c, aty))
+        return HC_TY_ERR
+    }
+    let slot = (*c).nslots
+    (*c).nslots = slot + 1
+    hc_store_slot(c, slot, 0)
+    hc_load_slot(c, slot, 0)
+    a64_bl(a, (*c).rt_thread_spawn)
+    return hc_ty_join(c)
+}
+
+// sleep_ms(ms) -> Unit.
+unsafe fn hc_emit_sleep_ms_call(c: *mut Compiler, node: Int, args: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    if argc != 1 {
+        hc_fail_node(c, node, "builtin 'sleep_ms' expects 1 argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let anode = ast_get(arena, args, L_VALUE)
+    let ty = hc_emit_expr_expected(c, anode, HC_TY_INT)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if ty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if ty != HC_TY_INT {
+        hc_fail_node(c, anode, "type mismatch: expected Int, found " + hc_ty_name(c, ty))
+        return HC_TY_ERR
+    }
+    a64_bl(a, (*c).rt_sleep_ms)
+    return HC_TY_UNIT
+}
+
+// Channel<T> methods: send/try_send/recv/try_recv/close/is_closed/is_empty/len.
+// The receiver is evaluated first and kept in a frame slot; send/try_send
+// deep-clone composite payloads before calling the runtime helper so channels
+// preserve H value semantics. Unknown methods use the reference wording
+// "Channel has no method '<name>'".
+unsafe fn hc_emit_channel_method_call(c: *mut Compiler, node: Int, recv: Int, rty: Int, mname: String, margs: Int, argc: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    var expect_args = 0
+    if mname == "send" || mname == "try_send" {
+        expect_args = 1
+    } else if mname == "recv" || mname == "try_recv" || mname == "close" || mname == "is_closed" || mname == "is_empty" || mname == "len" {
+        expect_args = 0
+    } else {
+        hc_fail_node(c, node, "Channel has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    if argc != expect_args {
+        hc_fail_node(c, node, "method '" + mname + "' expects " + str(expect_args) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let rslot = (*c).nslots
+    (*c).nslots = rslot + 1
+    let got = hc_emit_expr(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if got == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if !hc_ty_is_channel(c, got) {
+        hc_fail_node(c, node, "Channel has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    hc_store_slot(c, rslot, 0)
+    let elem = hc_ty_channel_elem(c, rty)
+    if mname == "send" || mname == "try_send" {
+        let anode = ast_get(arena, margs, L_VALUE)
+        let aty = hc_emit_expr_expected(c, anode, elem)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_ty_can_assign(c, aty, elem) {
+            hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, elem) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        let aslot = (*c).nslots
+        (*c).nslots = aslot + 1
+        hc_store_slot(c, aslot, 0)
+        if hc_ty_is_composite(c, elem) {
+            hc_load_slot(c, aslot, 0)
+            hc_emit_clone_value(c, elem)
+            hc_store_slot(c, aslot, 0)
+        }
+        hc_load_slot(c, rslot, 0)
+        hc_load_slot(c, aslot, 1)
+        if mname == "send" {
+            if !hc_emit_helper_call(c, "__hc_ch_send") {
+                return HC_TY_ERR
+            }
+            return HC_TY_UNIT
+        }
+        if !hc_emit_helper_call(c, "__hc_ch_try_send") {
+            return HC_TY_ERR
+        }
+        return HC_TY_BOOL
+    }
+    if mname == "recv" {
+        hc_load_slot(c, rslot, 0)
+        if !hc_emit_helper_call(c, "__hc_ch_recv") {
+            return HC_TY_ERR
+        }
+        return elem
+    }
+    if mname == "try_recv" {
+        hc_load_slot(c, rslot, 0)
+        if !hc_emit_helper_call(c, "__hc_ch_try_recv") {
+            return HC_TY_ERR
+        }
+        return hc_ty_option(c, elem)
+    }
+    if mname == "close" {
+        hc_load_slot(c, rslot, 0)
+        if !hc_emit_helper_call(c, "__hc_ch_close") {
+            return HC_TY_ERR
+        }
+        return HC_TY_UNIT
+    }
+    if mname == "is_closed" {
+        hc_load_slot(c, rslot, 0)
+        if !hc_emit_helper_call(c, "__hc_ch_is_closed") {
+            return HC_TY_ERR
+        }
+        return HC_TY_BOOL
+    }
+    if mname == "is_empty" {
+        hc_load_slot(c, rslot, 0)
+        if !hc_emit_helper_call(c, "__hc_ch_is_empty") {
+            return HC_TY_ERR
+        }
+        return HC_TY_BOOL
+    }
+    hc_load_slot(c, rslot, 0)
+    if !hc_emit_helper_call(c, "__hc_ch_len") {
+        return HC_TY_ERR
+    }
+    return HC_TY_INT
+}
+
+// JoinHandle.join() -> Unit; unknown methods use the reference wording.
+unsafe fn hc_emit_join_method_call(c: *mut Compiler, node: Int, recv: Int, mname: String, argc: Int) -> Int {
+    let a = addr_of_mut( (*c).asm)
+    if mname != "join" {
+        hc_fail_node(c, node, "JoinHandle has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    if argc != 0 {
+        hc_fail_node(c, node, "method 'join' expects 0 argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let rslot = (*c).nslots
+    (*c).nslots = rslot + 1
+    let got = hc_emit_expr(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if got == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if !hc_ty_is_join(c, got) {
+        hc_fail_node(c, node, "JoinHandle has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    hc_store_slot(c, rslot, 0)
+    hc_load_slot(c, rslot, 0)
+    a64_bl(a, (*c).rt_thread_join)
+    return HC_TY_UNIT
+}
+
 unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -15992,6 +16565,15 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
         return hc_emit_indirect_call(c, node, callee)
     }
     let args = ast_get(arena, node, EX_ARGS)
+    if name == "channel" {
+        return hc_emit_channel_new(c, node, expected_ty)
+    }
+    if name == "spawn" {
+        return hc_emit_spawn_call(c, node, args)
+    }
+    if name == "sleep_ms" {
+        return hc_emit_sleep_ms_call(c, node, args)
+    }
     if name == "Set::new" {
         return hc_emit_set_new(c, node, expected_ty, args, ast_get(arena, node, EX_CALL_TYPE_ARGS))
     }
@@ -16039,7 +16621,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
         }
         let smi = hc_find_static_method_template(c, head, tail)
         if smi >= 0 {
-            if (*c).mtmpl_has_self[smi] {
+            if hc_c_mtmpl_has_self(c, smi) {
                 hc_fail_node(c, node, "method '" + head + "::" + tail + "' requires a receiver; call it as value." + tail + "(...)")
                 return HC_TY_ERR
             }
@@ -16520,7 +17102,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     if name == "filled_array" {
         return hc_emit_filled_array(c, node, HC_TY_ERR)
     }
-    if name == "__hc_initial_sp" || name == "__hc_syscall" || name == "__hc_alloc" || name == "__hc_load_u8" || name == "__hc_load_u64" || name == "__hc_store_u8" || name == "__hc_store_u64" || name == "__hc_str_data" || name == "__hc_str_from_buf" || name == "__hc_ok_unit" || name == "__hc_call_fn1" || name == "__hc_call_fn2" || name == "__hc_call_addr1" || name == "__hc_call_addr2" {
+    if name == "__hc_initial_sp" || name == "__hc_syscall" || name == "__hc_alloc" || name == "__hc_load_u8" || name == "__hc_load_u64" || name == "__hc_store_u8" || name == "__hc_store_u64" || name == "__hc_str_data" || name == "__hc_str_from_buf" || name == "__hc_ok_unit" || name == "__hc_call_fn1" || name == "__hc_call_fn2" || name == "__hc_call_addr1" || name == "__hc_call_addr2" || name == "__hc_spin_lock" || name == "__hc_spin_unlock" {
         return hc_emit_internal_builtin_call(c, node, name, args)
     }
     let gfi = hc_find_gfn(c, name)
@@ -16928,6 +17510,9 @@ unsafe fn hc_ty_eq_ok(c: *mut Compiler, ty: Int, depth: Int) -> Bool {
     // and non-comparable payloads panic at runtime (never at compile time).
     if k == HC_TY_DYN {
         return true
+    }
+    if k == HC_TY_CHANNEL || k == HC_TY_JOIN {
+        return false
     }
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER {
         return true
@@ -19051,7 +19636,7 @@ unsafe fn hc_instantiate_gmethod(c: *mut Compiler, mi: Int, impl_args: Array<Int
     }
     var ptypes: Array<Int> = []
     var ok = true
-    let has_self = (*c).mtmpl_has_self[mi]
+    let has_self = hc_c_mtmpl_has_self(c, mi)
     var pcur = ast_get(arena, mnode, FN_PARAMS)
     while pcur != 0 && ok {
         let pnode = ast_get(arena, pcur, L_VALUE)
@@ -21078,6 +21663,27 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> 
     let mname = hc_str(c, ast_get(arena, node, EX_OP))
     let margs = ast_get(arena, node, EX_ARGS)
     let argc = ast_list_len(arena, margs)
+    // Shared-handle built-ins: Channel<T> and JoinHandle dispatch before
+    // trait/inherent/collection method lookup.
+    if mname == "send" || mname == "try_send" || mname == "recv" || mname == "try_recv" || mname == "close" || mname == "is_closed" || mname == "is_empty" || mname == "len" || mname == "join" {
+        let handle_ty = hc_peek_expr_type(c, recv)
+        if hc_ty_is_channel(c, handle_ty) {
+            return hc_emit_channel_method_call(c, node, recv, handle_ty, mname, margs, argc)
+        }
+        if hc_ty_is_join(c, handle_ty) {
+            return hc_emit_join_method_call(c, node, recv, mname, argc)
+        }
+        if handle_ty == HC_TY_ERR && ast_get(arena, recv, EX_KIND) == EK_CALL {
+            let chandle_callee = ast_get(arena, recv, EX_A)
+            if ast_get(arena, chandle_callee, EX_KIND) == EK_IDENT {
+                let chandle_name = hc_str(c, ast_get(arena, chandle_callee, EX_STR_VALUE))
+                if chandle_name == "channel" {
+                    hc_fail_node(c, node, "cannot infer the element type of channel(); add a type annotation (for example let ch: Channel<Int> = channel())")
+                    return HC_TY_ERR
+                }
+            }
+        }
+    }
     if (*c).trait_names.len() > 0 {
         hc_try_trait_method_prelude(c, node, expected_ty)
         if (*c).trait_dispatch_handled != 0 {
@@ -21105,7 +21711,7 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> 
             }
             let gmi = hc_find_method_template(c, peek_ty, mname)
             if gmi >= 0 {
-                if !(*c).mtmpl_has_self[gmi] {
+                if !hc_c_mtmpl_has_self(c, gmi) {
                     hc_fail_node(c, node, "method '" + mname + "' is static; call it as " + hc_ty_name(c, peek_ty) + "::" + mname + "(...)")
                     return HC_TY_ERR
                 }
@@ -21972,6 +22578,14 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> 
         return hc_emit_scalar_method_call(c, node)
     }
     let brty = hc_peek_expr_type(c, recv)
+    if hc_ty_is_channel(c, brty) {
+        hc_fail_node(c, node, "Channel has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    if hc_ty_is_join(c, brty) {
+        hc_fail_node(c, node, "JoinHandle has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
     if hc_ty_is_box(c, brty) {
         hc_fail_node(c, node, "no method '" + mname + "' on type '" + hc_ty_name(c, brty) + "'")
         return HC_TY_ERR
@@ -23410,6 +24024,15 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     a64_add_reg(a, 27, 25, 27)
     a64_mov_imm(a, 0, HC_GC_INIT_THRESHOLD)
     a64_str_off(a, 0, 28, HC_GC_OFF_THRESH)
+    if (*c).uses_threads != 0 {
+        // Thread-using programs: initialize the shared bump pointer in GC
+        // metadata and clear the main thread's TPIDR_EL0 identity.
+        a64_mov_imm(a, 0, HC_GC_OFF_BUMP)
+        a64_add_reg(a, 0, 28, 0)
+        a64_str_off(a, 22, 0, 0)
+        a64_mov_imm(a, 0, 0)
+        a64_msr_tpidr_el0(a, 0)
+    }
     let init_done = a64_here(a)
     a64_patch_b(a, b_heap_fail, init_done)
     a64_patch_b(a, b_meta_fail, init_done)
@@ -23419,25 +24042,59 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     a64_svc(a, 0)
     // Panic stubs first, then runtime helpers, then user functions: every
     // helper's code offset is known when later code branches/calls to it.
-    (*c).panic_div = hc_rt_panic(a, "division by zero")
-    (*c).panic_mod = hc_rt_panic(a, "modulo by zero")
-    (*c).panic_shift = hc_rt_panic(a, "shift count out of range (expected 0..63)")
-    (*c).panic_oom = hc_rt_panic(a, "out of memory")
-    (*c).panic_oob = hc_rt_panic(a, "array index out of bounds")
-    (*c).panic_match = hc_rt_panic(a, "non-exhaustive match")
-    (*c).panic_unwrap_none = hc_rt_panic(a, "unwrap() called on None")
-    (*c).panic_unwrap_err = hc_rt_panic(a, "unwrap() called on Err")
-    (*c).panic_unwrap_err_on_ok = hc_rt_panic(a, "unwrap_err() called on Ok")
-    (*c).panic_str_oob = hc_rt_panic(a, "string index out of bounds")
-    (*c).panic_repeat_neg = hc_rt_panic(a, "repeat count must be non-negative")
-    (*c).panic_filled_negative = hc_rt_panic(a, "filled_array count must be non-negative")
-    (*c).panic_float_nonfinite = hc_rt_panic(a, "cannot convert non-finite Float to Int")
-    (*c).panic_float_range = hc_rt_panic(a, "Float value is out of Int range")
-    (*c).panic_pow_invalid = hc_rt_panic(a, "pow: only integer and 0.5 exponents are supported by the native backend")
+    var thread_common = 0
+    var panic_oom_normal = 0
+    var panic_thread_fail = 0
+    if (*c).uses_threads != 0 {
+        thread_common = hc_rt_panic_common(a, HC_GC_OFF_THREADS)
+        panic_oom_normal = hc_rt_panic_threaded(a, "out of memory", thread_common)
+        (*c).panic_div = hc_rt_panic_threaded(a, "division by zero", thread_common)
+        (*c).panic_mod = hc_rt_panic_threaded(a, "modulo by zero", thread_common)
+        (*c).panic_shift = hc_rt_panic_threaded(a, "shift count out of range (expected 0..63)", thread_common)
+        (*c).panic_oom = hc_rt_panic_oom_threaded(a, "out of memory", thread_common, HC_GC_OFF_ALLOC_LOCK)
+        (*c).panic_oob = hc_rt_panic_threaded(a, "array index out of bounds", thread_common)
+        (*c).panic_match = hc_rt_panic_threaded(a, "non-exhaustive match", thread_common)
+        (*c).panic_unwrap_none = hc_rt_panic_threaded(a, "unwrap() called on None", thread_common)
+        (*c).panic_unwrap_err = hc_rt_panic_threaded(a, "unwrap() called on Err", thread_common)
+        (*c).panic_unwrap_err_on_ok = hc_rt_panic_threaded(a, "unwrap_err() called on Ok", thread_common)
+        (*c).panic_str_oob = hc_rt_panic_threaded(a, "string index out of bounds", thread_common)
+        (*c).panic_repeat_neg = hc_rt_panic_threaded(a, "repeat count must be non-negative", thread_common)
+        (*c).panic_filled_negative = hc_rt_panic_threaded(a, "filled_array count must be non-negative", thread_common)
+        (*c).panic_float_nonfinite = hc_rt_panic_threaded(a, "cannot convert non-finite Float to Int", thread_common)
+        (*c).panic_float_range = hc_rt_panic_threaded(a, "Float value is out of Int range", thread_common)
+        (*c).panic_pow_invalid = hc_rt_panic_threaded(a, "pow: only integer and 0.5 exponents are supported by the native backend", thread_common)
+        panic_thread_fail = hc_rt_panic_threaded(a, "failed to create thread", thread_common)
+    } else {
+        (*c).panic_div = hc_rt_panic(a, "division by zero")
+        (*c).panic_mod = hc_rt_panic(a, "modulo by zero")
+        (*c).panic_shift = hc_rt_panic(a, "shift count out of range (expected 0..63)")
+        (*c).panic_oom = hc_rt_panic(a, "out of memory")
+        (*c).panic_oob = hc_rt_panic(a, "array index out of bounds")
+        (*c).panic_match = hc_rt_panic(a, "non-exhaustive match")
+        (*c).panic_unwrap_none = hc_rt_panic(a, "unwrap() called on None")
+        (*c).panic_unwrap_err = hc_rt_panic(a, "unwrap() called on Err")
+        (*c).panic_unwrap_err_on_ok = hc_rt_panic(a, "unwrap_err() called on Ok")
+        (*c).panic_str_oob = hc_rt_panic(a, "string index out of bounds")
+        (*c).panic_repeat_neg = hc_rt_panic(a, "repeat count must be non-negative")
+        (*c).panic_filled_negative = hc_rt_panic(a, "filled_array count must be non-negative")
+        (*c).panic_float_nonfinite = hc_rt_panic(a, "cannot convert non-finite Float to Int")
+        (*c).panic_float_range = hc_rt_panic(a, "Float value is out of Int range")
+        (*c).panic_pow_invalid = hc_rt_panic(a, "pow: only integer and 0.5 exponents are supported by the native backend")
+    }
     let gc_mark = hc_rt_gc_mark_word(a)
-    let gc_collect = hc_rt_gc_collect(a, gc_mark)
+    var gc_threads = 0
+    if (*c).uses_threads != 0 {
+        gc_threads = HC_GC_OFF_THREADS
+    }
+    let gc_collect = hc_rt_gc_collect(a, gc_mark, gc_threads)
     let gc_take = hc_rt_gc_take_free(a)
-    (*c).rt_alloc = hc_rt_alloc(a, (*c).panic_oom, gc_collect, gc_take)
+    let alloc_core = hc_rt_alloc(a, (*c).panic_oom, gc_collect, gc_take)
+    if (*c).uses_threads != 0 {
+        (*c).rt_alloc = hc_rt_alloc_threaded(a, alloc_core, HC_GC_OFF_ALLOC_LOCK, HC_GC_OFF_BUMP, panic_oom_normal)
+        (*c).rt_thread_spawn = hc_rt_thread_spawn(a, (*c).rt_alloc, panic_oom_normal, panic_thread_fail, HC_GC_OFF_THREADS, HC_GC_OFF_BUMP)
+    } else {
+        (*c).rt_alloc = alloc_core
+    }
     (*c).rt_raw_alloc = hc_rt_raw_alloc(a)
     (*c).rt_raw_free = hc_rt_raw_free(a)
     (*c).rt_fmod = hc_rt_fmod(a)
@@ -23465,7 +24122,13 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).rt_i64_to_str = hc_rt_i64_to_str(a, (*c).rt_alloc)
     (*c).rt_bool_to_str = hc_rt_bool_to_str(a)
     (*c).rt_str_from_buf = hc_rt_str_from_buf(a, (*c).rt_alloc)
-    (*c).rt_panic_dyn = hc_rt_panic_dyn(a)
+    if (*c).uses_threads != 0 {
+        (*c).rt_panic_dyn = thread_common
+        (*c).rt_thread_join = hc_rt_thread_join(a, thread_common)
+        (*c).rt_sleep_ms = hc_rt_sleep_ms(a)
+    } else {
+        (*c).rt_panic_dyn = hc_rt_panic_dyn(a)
+    }
     (*c).rt_nl_off = a64_add_data(a, "\n")
     // Compile every user function.
     var i = 0
@@ -23969,8 +24632,108 @@ fn hc_source_uses_dyn(src: String) -> Bool {
     return false
 }
 
+// True when the merged user source mentions the concurrency surface outside
+// strings and comments: spawn/channel builtins, Channel/JoinHandle types, or
+// sleep_ms (the reference thread fixtures use sleep_ms for deterministic
+// wakeup ordering). Such programs receive the thread-aware panic handler, the
+// locked allocator entry, the thread runtime helpers and the H channel helper
+// extension; all other programs keep the baseline runtime bytes untouched.
+fn hc_source_uses_threads(src: String) -> Bool {
+    let n = src.len()
+    var i = 0
+    var in_line = false
+    var in_block = false
+    var in_str = false
+    while i < n {
+        let ch = src[i]
+        if in_line {
+            if ch == "\n" {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if ch == "\\" {
+                i += 2
+                continue
+            }
+            if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "/" && i + 1 < n {
+            let nxt = src[i + 1]
+            if nxt == "/" {
+                in_line = true
+                i += 2
+                continue
+            }
+            if nxt == "*" {
+                in_block = true
+                i += 2
+                continue
+            }
+        }
+        if ch == "\"" {
+            in_str = true
+            i += 1
+            continue
+        }
+        if (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch == "_" {
+            var j = i + 1
+            while j < n {
+                let cj = src[j]
+                if (cj >= "A" && cj <= "Z") || (cj >= "a" && cj <= "z") || (cj >= "0" && cj <= "9") || cj == "_" {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            let word = src.slice(i, j)
+            if word == "spawn" || word == "channel" || word == "Channel" || word == "JoinHandle" || word == "sleep_ms" {
+                return true
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
 fn main() -> Int {
     let argv = args()
+    // Reference-stage0 emission-order workaround: hc_peek_expr_type is a very
+    // large function whose internal array bounds checks branch to the shared
+    // h_rt_panic_oob stub near the start of the code image. The reference
+    // AArch64 assembler encodes conditional branches with a ±1 MiB range; as
+    // hc grows, emitting the big type-peek function late pushes those branches
+    // out of range ("conditional branch out of range"). A never-taken early
+    // reference makes the reference backend ensureFunction() it immediately
+    // after main, keeping its range checks in range without changing runtime
+    // behavior. The H compiler used for self-hosting already emits it later;
+    // this guard is only observable to the bootstrap assembler.
+    if argv.len() < 0 {
+        let _peek_early = unsafe { hc_peek_expr_type(0 as *mut Compiler, 0) }
+        let _b0 = unsafe { hc_c_fn_is_method(0 as *mut Compiler, 0) }
+        let _b1 = unsafe { hc_c_mtmpl_has_self(0 as *mut Compiler, 0) }
+        let _b2 = unsafe { hc_c_trait_m_has_body(0 as *mut Compiler, 0) }
+        let _b3 = unsafe { hc_c_opaque_polyrec(0 as *mut Compiler, 0) }
+        let _b4 = unsafe { hc_c_const_bval(0 as *mut Compiler, 0) }
+        let _b5 = unsafe { hc_c_set_const_bval(0 as *mut Compiler, 0, false) }
+    }
     var input = ""
     var output = ""
     var i = 1
@@ -24074,6 +24837,13 @@ fn main() -> Int {
         next_line += nl
         fi += 1
     }
+    var use_threads = 0
+    if hc_source_uses_threads(merged) {
+        use_threads = 1
+    }
+    if base_only {
+        use_threads = 0
+    }
     // Append the embedded runtime helper functions (Float formatting/parsing,
     // parse_int, dynamic panic message concatenation) after the user source.
     // They are ordinary H functions compiled into every target program; the
@@ -24096,6 +24866,10 @@ fn main() -> Int {
             merged += HC_RUNTIME_EXT_COLLECTION_SRC
         } else {
             merged += HC_RUNTIME_EXT_SRC
+        }
+        if use_threads != 0 {
+            merged += "\n"
+            merged += HC_RUNTIME_EXT_THREAD_SRC
         }
     }
     merged += "\n"
@@ -24267,6 +25041,7 @@ fn main() -> Int {
         fmt_ptr_active: [],
         set_elem_active: [],
         has_collections: 0,
+        uses_threads: use_threads,
         col_dispatch_handled: 0,
         col_dispatch_ret: 0,
         iter_cb_mode: 0,
@@ -24335,6 +25110,9 @@ fn main() -> Int {
         pat_ti: 0,
         pat_args: [],
         rt_alloc: 0,
+        rt_thread_spawn: 0,
+        rt_thread_join: 0,
+        rt_sleep_ms: 0,
         rt_raw_alloc: 0,
         rt_raw_free: 0,
         rt_fmod: 0,

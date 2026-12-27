@@ -1,0 +1,44 @@
+struct Item {
+    name: String,
+    vals: Array<Int>
+    }
+
+fn main() {
+    let c: Channel<Int> = channel()
+    println("init len={} empty={} closed={}", c.len(), c.is_empty(), c.is_closed())
+    let a = c.try_send(5)
+    let b = c.try_send(6)
+    c.send(7)
+    println("try={} {} len={}", a, b, c.len())
+    println("recv={} {} {} len={}", c.recv(), c.recv(), c.recv(), c.len())
+    println("empty={} try={} try={}", c.is_empty(), c.try_recv(), c.try_recv())
+
+    let cs: Channel<String> = channel()
+    cs.send("hello")
+    cs.close()
+    println("closed={} drain={} try={} empty={}", cs.is_closed(), cs.recv(), cs.try_recv(), cs.is_empty())
+
+    let ca: Channel<Array<Int>> = channel()
+    var arr = [1, 2]
+    let ok = ca.try_send(arr)
+    arr.push(3)
+    var got = ca.recv()
+    got.push(4)
+    println("clone={} arr={} got={}", ok, arr, got)
+
+    let ci: Channel<Item> = channel()
+    var item = Item { name: "x", vals: [9] }
+    ci.send(item)
+    item.vals.push(8)
+    let ri = ci.recv()
+    println("item={} orig={}", ri, item)
+
+    let shared = c
+    let c2 = shared
+    c2.send(11)
+    println("shared={} len={}", c.recv(), c.len())
+    let cclose = c
+    cclose.close()
+    c.close()
+    println("closed2={} empty2={} try2={}", cclose.is_closed(), cclose.is_empty(), cclose.try_recv())
+}

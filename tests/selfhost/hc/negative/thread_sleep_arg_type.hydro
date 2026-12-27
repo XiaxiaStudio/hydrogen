@@ -1,0 +1,3 @@
+fn main() {
+    sleep_ms("x")
+}

@@ -1,0 +1,4 @@
+args_ok=true
+env=worker-env
+write_ok=true
+file=worker-data

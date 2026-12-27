@@ -1,0 +1,25 @@
+fn main() {
+    let h = spawn(|| {
+            let a = args()
+            println("args_ok={}", a.len() > 0)
+            match env("HC_TEST_WORKER_ENV") {
+                Option::Some(v) => {
+                    println("env={}", v)
+                }
+                Option::None => {
+                    println("env=missing")
+                }
+            }
+            let w = write_file("worker_io_tmp.txt", "worker-data")
+            println("write_ok={}", w.is_ok())
+            match read_file("worker_io_tmp.txt") {
+                Result::Ok(s) => {
+                    println("file={}", s)
+                }
+                Result::Err(e) => {
+                    println("file_err={}", e)
+                }
+            }
+        })
+    h.join()
+}

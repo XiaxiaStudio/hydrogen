@@ -53,7 +53,27 @@ check-corpus inputs:
     receiver mutation. Supertraits, generic trait declarations, associated type
     defaults, and `const dyn Trait` remain deferred (the shared parser rejects
     the first three; hc constants remain limited to Int/Bool/String), as do the
-    builtin Channel/allocator hooks used by some upstream fixtures.
+    builtin Allocator hooks used by some upstream fixtures.
+  * fixtures cover H concurrency part 1: `spawn`/`JoinHandle` (named function
+    values, closures and captures, nested spawn/join, join twice, handles in
+    Array/Option/Map/Box/struct, worker panic propagation incl. dynamic panic
+    messages, unjoined workers and main-panic exit); `Channel<T>` (unbounded
+    and bounded constructors with runtime capacity validation, send/try_send/
+    recv/try_recv/close/is_closed/is_empty/len, FIFO and blocking behavior,
+    multi-producer/consumer stress, close wakeups for blocked senders and
+    receivers, shared-handle value semantics and deep-cloned elements,
+    Channel<Unit>/Channel<fn>/Channel<dyn Trait>/Channel<Channel<T>>/
+    Channel<JoinHandle>, generic functions over Channel<T>, worker
+    args/env/printing/file I/O, and GC/allocator stress with workers alive and
+    after join). Negative diagnostics cover channel context inference, send/
+    recv arity and payload types, unknown Channel/JoinHandle methods,
+    spawn argument/arity/return type, formatting, equality, Set/Map-key
+    restrictions, generic type arguments, recursive Channel types, sleep_ms
+    argument types and channel().send() without type context. Atomics,
+    Ordering/fence, Mutex/RwLock/Condvar/Once and Allocator hooks remain
+    deferred to task 82; `const Channel`/`const JoinHandle` (reference accepts
+    these, hc constants are Int/Bool/String) and `now_ms`/`monotonic_ms`/`clock`
+    remain deferred; `sleep_ms` is implemented for the thread/channel fixtures.
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
     adjacent `.needle` file (used for self/immutability, alias,

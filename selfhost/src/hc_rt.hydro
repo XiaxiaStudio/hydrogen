@@ -109,6 +109,36 @@ const HC_GC_OFF_ALLOC = 0
 const HC_GC_OFF_THRESH = 8
 const HC_GC_OFF_LIVE = 16
 const HC_GC_OFF_FLAGS = 24
+// Thread/channel runtime globals stored at the unused tail of the GC metadata
+// mmap (the block/mark bitmaps end at 8,423,488 bytes; the mapping is 16 MiB).
+// All three words are zero-filled by mmap. HC_GC_OFF_BUMP is the shared bump
+// high-water used by the locked allocator path; HC_GC_OFF_THREADS is the live
+// worker count (the collector only runs while it is zero).
+const HC_GC_OFF_THREADS = 8500000
+const HC_GC_OFF_ALLOC_LOCK = 8500008
+const HC_GC_OFF_BUMP = 8500016
+// ThreadState layout (GC-managed 128-byte block). The closure and error are
+// H strings/function values (GC pointers); the remaining words are machine
+// state (initial stack pointer, saved frame registers, stack mapping, tid).
+const HC_THREAD_STATE_CLOSURE = 0
+const HC_THREAD_STATE_STACK_BASE = 8
+const HC_THREAD_STATE_STACK_SIZE = 16
+const HC_THREAD_STATE_ERROR = 24
+const HC_THREAD_STATE_DONE = 32
+const HC_THREAD_STATE_TID = 40
+const HC_THREAD_STATE_INITIAL_SP = 48
+const HC_THREAD_STATE_X20 = 56
+const HC_THREAD_STATE_X22 = 64
+const HC_THREAD_STATE_X23 = 72
+const HC_THREAD_STATE_X24 = 80
+const HC_THREAD_STATE_X25 = 88
+const HC_THREAD_STATE_X26 = 96
+const HC_THREAD_STATE_X27 = 104
+const HC_THREAD_STATE_X28 = 112
+const HC_THREAD_STATE_SIZE = 128
+const HC_THREAD_STACK_BYTES = 1048576
+// clone(2) flags: CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS.
+const HC_CLONE_THREAD_FLAGS = 0xD0F00
 const HC_GC_FREELIST_OFF = 64
 const HC_GC_FREELIST_COUNT = 4352
 const HC_GC_LARGE_HEAD = 4351
@@ -767,8 +797,31 @@ fn hc_rt_gc_mark_word(a: *mut Asm) -> Int {
 // Full collection: scan stack roots and heap object payloads, then sweep and
 // rebuild the free lists. Saves/restores x0..x18, x29 and x30 in a 192-byte
 // frame; the saved-register frame itself is part of the scanned stack range.
-fn hc_rt_gc_collect(a: *mut Asm, mark_off: Int) -> Int {
+fn hc_rt_gc_collect(a: *mut Asm, mark_off: Int, threads_off: Int) -> Int {
     let start = a64_here(a)
+    if threads_off > 0 {
+        // Worker liveness gate: while any spawned worker is alive the
+        // collector must not run (worker stacks are never scanned and heap
+        // state is mutated concurrently). The count is read atomically by the
+        // thread runtime; the caller holds the allocator lock. Preserve x9
+        // because GC collection's public contract preserves x0..x18.
+        a64_sub_imm(a, 31, 31, 16)
+        a64_str_off(a, 9, 31, 0)
+        a64_mov_imm(a, 9, threads_off)
+        a64_add_reg(a, 9, 28, 9)
+        a64_ldr_off(a, 9, 9, 0)
+        let b_workers = a64_cbnz_ph(a, 9)
+        let b_done = a64_b_ph(a)
+        let gate_skip = a64_here(a)
+        a64_patch_cbnz(a, b_workers, gate_skip, 9)
+        a64_ldr_off(a, 9, 31, 0)
+        a64_add_imm(a, 31, 31, 16)
+        a64_ret(a)
+        let gate_done = a64_here(a)
+        a64_patch_b(a, b_done, gate_done)
+        a64_ldr_off(a, 9, 31, 0)
+        a64_add_imm(a, 31, 31, 16)
+    }
     a64_sub_imm(a, 31, 31, 192)
     var si = 0
     while si <= 18 {
@@ -1919,5 +1972,416 @@ fn hc_rt_panic(a: *mut Asm, msg: String) -> Int {
     a64_mov_imm(a, 0, 101)
     a64_mov_imm(a, 8, 94)
     a64_svc(a, 0)
+    return start
+}
+
+// ---------------------------------------------------------------------------
+// Thread / JoinHandle / sleep runtime (emitted only for thread-using sources)
+// ---------------------------------------------------------------------------
+//
+// The current worker's ThreadState pointer lives in TPIDR_EL0 (0 on the main
+// thread). The main thread clears TPIDR_EL0 in _start when thread support is
+// emitted. Worker stacks are 1 MiB anonymous mmap regions and, matching the
+// reference runtime, are not unmapped (SPEC §11.1). ThreadState, channel
+// blocks and queue nodes are ordinary GC-managed value-heap blocks.
+
+// Common panic handler for thread-using programs: x0 = message String data
+// pointer (length at [x0-8]). Main thread: write "panic: <msg>\n" to fd 2 and
+// exit_group(101). Worker thread: store the message in state->error, publish
+// done=1, wake joiners, drop the live-worker count, and exit only this thread.
+fn hc_rt_panic_common(a: *mut Asm, threads_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_mrs_tpidr_el0(a, 16)
+    let b_main = a64_cbz_ph(a, 16)
+    // ---- worker path (x16 = ThreadState*) ----
+    a64_str_off(a, 0, 16, HC_THREAD_STATE_ERROR)
+    a64_dmb_ish(a)
+    a64_mov_imm(a, 1, 1)
+    a64_add_imm(a, 10, 16, HC_THREAD_STATE_DONE)
+    a64_stlr(a, 1, 10)
+    a64_add_imm(a, 0, 16, HC_THREAD_STATE_DONE)
+    a64_mov_imm(a, 1, 1)
+    a64_mov_imm(a, 2, 0x7FFFFFFF)
+    a64_mov_imm(a, 3, 0)
+    a64_mov_imm(a, 4, 0)
+    a64_mov_imm(a, 5, 0)
+    a64_mov_imm(a, 8, 98)
+    a64_svc(a, 0)
+    // live_dec on the shared worker counter
+    a64_mov_imm(a, 9, threads_off)
+    a64_add_reg(a, 9, 28, 9)
+    a64_mov_imm(a, 10, 1)
+    let dec_loop = a64_here(a)
+    a64_ldaxr(a, 11, 9)
+    a64_sub_reg(a, 11, 11, 10)
+    a64_stlxr(a, 12, 11, 9)
+    a64_cbnz(a, 12, dec_loop)
+    a64_mov_imm(a, 0, 0)
+    a64_mov_imm(a, 8, 93)
+    a64_svc(a, 0)
+    let worker_halt = a64_here(a)
+    a64_b(a, worker_halt)
+    // ---- main-thread path ----
+    let main_lbl = a64_here(a)
+    a64_patch_cbz(a, b_main, main_lbl, 16)
+    a64_sub_imm(a, 31, 31, 16)
+    a64_str_off(a, 0, 31, 0)
+    let off_pfx = a64_add_data(a, "panic: ")
+    a64_mov_imm(a, 0, 2)
+    a64_emit_addr(a, 1, off_pfx)
+    a64_mov_imm(a, 2, 7)
+    a64_mov_imm(a, 8, 64)
+    a64_svc(a, 0)
+    a64_ldr_off(a, 1, 31, 0)
+    a64_ldur(a, 2, 1,-8)
+    a64_mov_imm(a, 0, 2)
+    a64_mov_imm(a, 8, 64)
+    a64_svc(a, 0)
+    let off_nl = a64_add_data(a, "\n")
+    a64_mov_imm(a, 0, 2)
+    a64_emit_addr(a, 1, off_nl)
+    a64_mov_imm(a, 2, 1)
+    a64_mov_imm(a, 8, 64)
+    a64_svc(a, 0)
+    a64_add_imm(a, 31, 31, 16)
+    a64_mov_imm(a, 0, 101)
+    a64_mov_imm(a, 8, 94)
+    a64_svc(a, 0)
+    return start
+}
+
+// Fixed-message panic stub for threaded programs: load the H String data
+// pointer for `msg` and tail-branch to the common thread-aware handler.
+fn hc_rt_panic_threaded(a: *mut Asm, msg: String, common_off: Int) -> Int {
+    let off = a64_add_string(a, msg)
+    let start = a64_here(a)
+    a64_emit_addr(a, 0, off)
+    a64_b(a, common_off)
+    return start
+}
+
+// Allocator OOM stub for threaded programs: the locked allocator wrapper still
+// holds the allocator spinlock when the allocator core runs out of space, so
+// release it before reporting the panic.
+fn hc_rt_panic_oom_threaded(a: *mut Asm, msg: String, common_off: Int, lock_off: Int) -> Int {
+    let off = a64_add_string(a, msg)
+    let start = a64_here(a)
+    a64_mov_imm(a, 1, lock_off)
+    a64_add_reg(a, 1, 28, 1)
+    a64_mov_imm(a, 2, 0)
+    a64_stlr(a, 2, 1)
+    a64_emit_addr(a, 0, off)
+    a64_b(a, common_off)
+    return start
+}
+
+// Locked allocator entry used for thread-using programs. The existing
+// hc_rt_alloc core stays unchanged; this wrapper serializes all threads,
+// loads/stores the shared bump high-water in GC metadata and preserves the
+// allocator's register contract (x3..x16, x20..x28, SP preserved; x19 holds
+// the bump high-water). A worker OOM releases the lock in its panic stub.
+fn hc_rt_alloc_threaded(a: *mut Asm, core_off: Int, lock_off: Int, bump_off: Int, oom_normal_off: Int) -> Int {
+    let start = a64_here(a)
+    let b_no_meta = a64_cbz_ph(a, 28)
+    a64_stp_pre(a, 29, 30, 31,-16)
+    a64_sub_imm(a, 31, 31, 16)
+    a64_str_off(a, 0, 31, 0)
+    // test-and-test-and-set spinlock on the allocator lock word
+    a64_mov_imm(a, 2, lock_off)
+    a64_add_reg(a, 1, 28, 2)
+    a64_mov_imm(a, 2, 1)
+    let try_loop = a64_here(a)
+    a64_ldaxr(a, 17, 1)
+    let b_busy = a64_cbnz_ph(a, 17)
+    a64_stlxr(a, 18, 2, 1)
+    a64_cbnz(a, 18, try_loop)
+    let b_locked = a64_b_ph(a)
+    let busy = a64_here(a)
+    a64_patch_cbnz(a, b_busy, busy, 17)
+    a64_clrex(a)
+    a64_yield(a)
+    a64_ldr_off(a, 17, 1, 0)
+    let b_busy2 = a64_cbnz_ph(a, 17)
+    a64_b(a, try_loop)
+    a64_patch_cbnz(a, b_busy2, busy, 17)
+    let locked = a64_here(a)
+    a64_patch_b(a, b_locked, locked)
+    // x19 = shared bump high-water
+    a64_mov_imm(a, 2, bump_off)
+    a64_add_reg(a, 2, 28, 2)
+    a64_ldr_off(a, 19, 2, 0)
+    a64_ldr_off(a, 0, 31, 0)
+    a64_bl(a, core_off)
+    a64_str_off(a, 0, 31, 8)
+    a64_mov_imm(a, 2, bump_off)
+    a64_add_reg(a, 2, 28, 2)
+    a64_str_off(a, 19, 2, 0)
+    // release the allocator lock with release semantics
+    a64_mov_imm(a, 2, lock_off)
+    a64_add_reg(a, 1, 28, 2)
+    a64_mov_imm(a, 2, 0)
+    a64_stlr(a, 2, 1)
+    a64_ldr_off(a, 0, 31, 8)
+    a64_add_imm(a, 31, 31, 16)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_ret(a)
+    // Metadata mmap failed before the lock could be addressed: use the normal
+    // OOM stub (the core itself checks x28 == 0 as well).
+    let no_meta = a64_here(a)
+    a64_patch_cbz(a, b_no_meta, no_meta, 28)
+    a64_b(a, oom_normal_off)
+    return start
+}
+
+// spawn(closure) -> ThreadState*. x0 = closure function-value block pointer.
+// Allocates a 128-byte GC-managed ThreadState, mmaps a 1 MiB stack, increments
+// the live-worker count (which disables GC), clone(2)s the child, and returns
+// the ThreadState pointer as the JoinHandle. The child initializes the GC state
+// registers from the state, invokes the closure with the standard hc function
+// value ABI (x8 = closure+8 capture area, x9 = closure), then publishes done,
+// wakes joiners, decrements the live count and exits only the worker thread.
+fn hc_rt_thread_spawn(a: *mut Asm, alloc_off: Int, oom_panic_off: Int, clone_panic_off: Int, threads_off: Int, bump_off: Int) -> Int {
+    let start = a64_here(a)
+    // stack slots: 0 closure, 8 state, 16 stack_base, 24 stack_top
+    a64_stp_pre(a, 29, 30, 31,-16)
+    a64_sub_imm(a, 31, 31, 64)
+    a64_str_off(a, 0, 31, 0)
+    // ThreadState (GC heap) sized 128 bytes; zeroed by the allocator.
+    a64_mov_imm(a, 0, HC_THREAD_STATE_SIZE)
+    a64_bl(a, alloc_off)
+    a64_str_off(a, 0, 31, 8)
+    // closure + fields
+    a64_ldr_off(a, 0, 31, 8)
+    a64_ldr_off(a, 9, 31, 0)
+    a64_str_off(a, 9, 0, HC_THREAD_STATE_CLOSURE)
+    a64_mov_imm(a, 9, 0)
+    a64_str_off(a, 9, 0, HC_THREAD_STATE_ERROR)
+    a64_str_off(a, 9, 0, HC_THREAD_STATE_DONE)
+    a64_str_off(a, 9, 0, HC_THREAD_STATE_TID)
+    a64_str_off(a, 21, 0, HC_THREAD_STATE_INITIAL_SP)
+    a64_str_off(a, 20, 0, HC_THREAD_STATE_X20)
+    a64_str_off(a, 22, 0, HC_THREAD_STATE_X22)
+    a64_str_off(a, 23, 0, HC_THREAD_STATE_X23)
+    a64_str_off(a, 24, 0, HC_THREAD_STATE_X24)
+    a64_str_off(a, 25, 0, HC_THREAD_STATE_X25)
+    a64_str_off(a, 26, 0, HC_THREAD_STATE_X26)
+    a64_str_off(a, 27, 0, HC_THREAD_STATE_X27)
+    a64_str_off(a, 28, 0, HC_THREAD_STATE_X28)
+    // mmap(0, 1 MiB, RW, PRIVATE|ANON, -1, 0)
+    a64_mov_imm(a, 0, 0)
+    a64_mov_imm(a, 1, HC_THREAD_STACK_BYTES)
+    a64_mov_imm(a, 2, 3)
+    a64_mov_imm(a, 3, 0x22)
+    a64_mov_imm(a, 4,-1)
+    a64_mov_imm(a, 5, 0)
+    a64_mov_imm(a, 8, 222)
+    a64_svc(a, 0)
+    a64_cmp_imm(a, 0, 0)
+    let b_stack_fail = a64_bcond_ph(a, 11)
+    // stack_base / stack_size / stack_top
+    a64_ldr_off(a, 9, 31, 8)
+    a64_str_off(a, 0, 9, HC_THREAD_STATE_STACK_BASE)
+    a64_mov_imm(a, 10, HC_THREAD_STACK_BYTES)
+    a64_str_off(a, 10, 9, HC_THREAD_STATE_STACK_SIZE)
+    a64_add_reg(a, 10, 0, 10)
+    a64_str_off(a, 10, 31, 24)
+    // live_inc before clone so the count can never be decremented too early
+    a64_mov_imm(a, 9, threads_off)
+    a64_add_reg(a, 9, 28, 9)
+    a64_mov_imm(a, 10, 1)
+    let inc_loop = a64_here(a)
+    a64_ldaxr(a, 11, 9)
+    a64_add_reg(a, 11, 11, 10)
+    a64_stlxr(a, 12, 11, 9)
+    a64_cbnz(a, 12, inc_loop)
+    // clone(flags, stack_top, 0, tls=state, 0)
+    a64_ldr_off(a, 9, 31, 8)
+    a64_mov_imm(a, 0, HC_CLONE_THREAD_FLAGS)
+    a64_ldr_off(a, 1, 31, 24)
+    a64_mov_imm(a, 2, 0)
+    a64_mov_reg(a, 3, 9)
+    a64_mov_imm(a, 4, 0)
+    a64_mov_imm(a, 8, 220)
+    a64_dmb_ish(a)
+    a64_svc(a, 0)
+    let b_child = a64_cbz_ph(a, 0)
+    // parent: negative errno => clone failed
+    a64_cmp_imm(a, 0, 0)
+    let b_clone_fail = a64_bcond_ph(a, 11)
+    a64_ldr_off(a, 9, 31, 8)
+    a64_str_off(a, 0, 9, HC_THREAD_STATE_TID)
+    a64_ldr_off(a, 0, 31, 8)
+    a64_add_imm(a, 31, 31, 64)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_ret(a)
+    // ---- failure paths ----
+    let stack_fail = a64_here(a)
+    a64_patch_bcond(a, b_stack_fail, stack_fail, 11)
+    a64_add_imm(a, 31, 31, 64)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_b(a, oom_panic_off)
+    let clone_fail = a64_here(a)
+    a64_patch_bcond(a, b_clone_fail, clone_fail, 11)
+    // undo live_inc
+    a64_mov_imm(a, 9, threads_off)
+    a64_add_reg(a, 9, 28, 9)
+    a64_mov_imm(a, 10, 1)
+    let dec_loop = a64_here(a)
+    a64_ldaxr(a, 11, 9)
+    a64_sub_reg(a, 11, 11, 10)
+    a64_stlxr(a, 12, 11, 9)
+    a64_cbnz(a, 12, dec_loop)
+    a64_add_imm(a, 31, 31, 64)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_b(a, clone_panic_off)
+    // ---- child entry (SP is the new stack top) ----
+    let child = a64_here(a)
+    a64_patch_cbz(a, b_child, child, 0)
+    a64_mrs_tpidr_el0(a, 9)
+    // x28 = metadata first, then restore the saved GC/stack registers.
+    a64_ldr_off(a, 28, 9, HC_THREAD_STATE_X28)
+    a64_ldr_off(a, 20, 9, HC_THREAD_STATE_X20)
+    a64_ldr_off(a, 21, 9, HC_THREAD_STATE_INITIAL_SP)
+    a64_ldr_off(a, 22, 9, HC_THREAD_STATE_X22)
+    a64_ldr_off(a, 23, 9, HC_THREAD_STATE_X23)
+    a64_ldr_off(a, 24, 9, HC_THREAD_STATE_X24)
+    a64_ldr_off(a, 25, 9, HC_THREAD_STATE_X25)
+    a64_ldr_off(a, 26, 9, HC_THREAD_STATE_X26)
+    a64_ldr_off(a, 27, 9, HC_THREAD_STATE_X27)
+    // x19 = shared bump high-water
+    a64_mov_imm(a, 10, bump_off)
+    a64_add_reg(a, 10, 28, 10)
+    a64_ldr_off(a, 19, 10, 0)
+    // closure ABI: x9 = closure block, x8 = closure+8, no arguments
+    a64_ldr_off(a, 9, 9, HC_THREAD_STATE_CLOSURE)
+    a64_add_imm(a, 8, 9, 8)
+    a64_mov_imm(a, 0, 0)
+    a64_mov_imm(a, 1, 0)
+    a64_mov_imm(a, 2, 0)
+    a64_mov_imm(a, 3, 0)
+    a64_mov_imm(a, 4, 0)
+    a64_mov_imm(a, 5, 0)
+    a64_mov_imm(a, 6, 0)
+    a64_mov_imm(a, 7, 0)
+    a64_mov_imm(a, 29, 0)
+    a64_ldr_off(a, 16, 9, 0)
+    a64_blr(a, 16)
+    // normal completion: publish done=1 (release), wake joiners, live_dec,
+    // then exit only this thread. The closure's stores are ordered by dmb.
+    a64_mrs_tpidr_el0(a, 9)
+    a64_dmb_ish(a)
+    a64_mov_imm(a, 10, 1)
+    a64_add_imm(a, 11, 9, HC_THREAD_STATE_DONE)
+    a64_stlr(a, 10, 11)
+    a64_add_imm(a, 0, 9, HC_THREAD_STATE_DONE)
+    a64_mov_imm(a, 1, 1)
+    a64_mov_imm(a, 2, 0x7FFFFFFF)
+    a64_mov_imm(a, 3, 0)
+    a64_mov_imm(a, 4, 0)
+    a64_mov_imm(a, 5, 0)
+    a64_mov_imm(a, 8, 98)
+    a64_svc(a, 0)
+    a64_mov_imm(a, 9, threads_off)
+    a64_add_reg(a, 9, 28, 9)
+    a64_mov_imm(a, 10, 1)
+    let worker_dec = a64_here(a)
+    a64_ldaxr(a, 11, 9)
+    a64_sub_reg(a, 11, 11, 10)
+    a64_stlxr(a, 12, 11, 9)
+    a64_cbnz(a, 12, worker_dec)
+    a64_mov_imm(a, 0, 0)
+    a64_mov_imm(a, 8, 93)
+    a64_svc(a, 0)
+    let child_halt = a64_here(a)
+    a64_b(a, child_halt)
+    return start
+}
+
+// join(handle) -> Unit. Waits for done, atomically claims and clears the
+// worker panic message, and re-panics on the joining thread when non-zero.
+fn hc_rt_thread_join(a: *mut Asm, panic_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_stp_pre(a, 29, 30, 31,-16)
+    a64_sub_imm(a, 31, 31, 16)
+    a64_str_off(a, 19, 31, 0)
+    a64_mov_reg(a, 19, 0)
+    let b_none = a64_cbz_ph(a, 19)
+    let wait_loop = a64_here(a)
+    a64_add_imm(a, 10, 19, HC_THREAD_STATE_DONE)
+    a64_ldar(a, 9, 10)
+    let b_done = a64_cbnz_ph(a, 9)
+    a64_mov_reg(a, 0, 10)
+    a64_mov_imm(a, 1, 0)
+    a64_mov_imm(a, 2, 0)
+    a64_mov_imm(a, 3, 0)
+    a64_mov_imm(a, 4, 0)
+    a64_mov_imm(a, 5, 0)
+    a64_mov_imm(a, 8, 98)
+    a64_svc(a, 0)
+    a64_b(a, wait_loop)
+    let wait_done = a64_here(a)
+    a64_patch_cbnz(a, b_done, wait_done, 9)
+    // claim error atomically (load and clear)
+    a64_add_imm(a, 10, 19, HC_THREAD_STATE_ERROR)
+    a64_mov_imm(a, 11, 0)
+    let claim_loop = a64_here(a)
+    a64_ldaxr(a, 9, 10)
+    a64_stlxr(a, 12, 11, 10)
+    a64_cbnz(a, 12, claim_loop)
+    let b_err = a64_cbnz_ph(a, 9)
+    a64_mov_imm(a, 0, 0)
+    a64_ldr_off(a, 19, 31, 0)
+    a64_add_imm(a, 31, 31, 16)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_ret(a)
+    let err_lbl = a64_here(a)
+    a64_patch_cbnz(a, b_err, err_lbl, 9)
+    a64_mov_reg(a, 0, 9)
+    a64_ldr_off(a, 19, 31, 0)
+    a64_add_imm(a, 31, 31, 16)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_b(a, panic_off)
+    let none_lbl = a64_here(a)
+    a64_patch_cbz(a, b_none, none_lbl, 19)
+    a64_mov_imm(a, 0, 0)
+    a64_ldr_off(a, 19, 31, 0)
+    a64_add_imm(a, 31, 31, 16)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_ret(a)
+    return start
+}
+
+// sleep_ms(ms) -> Unit: nanosleep(2), retrying on EINTR; ms <= 0 returns
+// immediately. Mirrors the reference h_rt_sleep_ms behavior.
+fn hc_rt_sleep_ms(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_cmp_imm(a, 0, 0)
+    let b_nonpos = a64_bcond_ph(a, 13)
+    a64_sub_imm(a, 31, 31, 16)
+    a64_mov_imm(a, 10, 1000)
+    a64_udiv(a, 11, 0, 10)
+    a64_msub(a, 12, 11, 10, 0)
+    a64_mov_imm(a, 13, 1000000)
+    a64_mul(a, 12, 12, 13)
+    a64_str_off(a, 11, 31, 0)
+    a64_str_off(a, 12, 31, 8)
+    let sleep_loop = a64_here(a)
+    a64_add_imm(a, 0, 31, 0)
+    a64_mov_imm(a, 1, 0)
+    a64_mov_imm(a, 8, 101)
+    a64_svc(a, 0)
+    a64_mov_imm(a, 9,-4)
+    a64_cmp(a, 0, 9)
+    let b_done = a64_bcond_ph(a, 1)
+    a64_b(a, sleep_loop)
+    let sleep_done = a64_here(a)
+    a64_patch_bcond(a, b_done, sleep_done, 1)
+    a64_add_imm(a, 31, 31, 16)
+    a64_mov_imm(a, 0, 0)
+    a64_ret(a)
+    let nonpos = a64_here(a)
+    a64_patch_bcond(a, b_nonpos, nonpos, 13)
+    a64_mov_imm(a, 0, 0)
+    a64_ret(a)
     return start
 }

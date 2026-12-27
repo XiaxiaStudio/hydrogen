@@ -3,6 +3,17 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.13 M2：线程与 Channel（2026-12-27）
+
+- [x] 版本号同步 `1.4.12` → `1.4.13`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：spawn/JoinHandle + Channel<T>（clone/mmap/futex 真线程，无界/有界/close/try_send/try_recv、线程 panic 传播、线程安全分配器、GC worker 门控、sleep_ms）；16 正 +21 负夹具；`hc.hydro` 25193 行、`a64.hydro` 720 行、`hc_rt.hydro` 2387 行、`hc_runtime_src.hydro` 29 行/166.6KB。
+- [x] 验证：`run_hc_checks.py` **1263/1263**（`--compiler /tmp/hbuild1412/hydrogen`）；fmt 402（全仓 1256）；M1 语料 **1252/1252**；`run_tests.py` 618/618；check_dump 同 sha `9fb9d535…`（1,968,987 B，stage0/stage1 一致，330/330+1252/1252）；fixpoint fix1==fix2（2,559,849 B sha `7b9572aa…`，87.58s/85.41s；1.4.12 bootstrap → fix1）；官方 bootstrap `--hc /tmp/hc-aarch64-linux --with-stage1` 门禁全通过。
+- [x] 上游线程/Channel 12/12 夹具（含 thread_panic 子串语义）、`dyn_trait_*` 4/4、dyn compile_fail 13/13、既有 trait/container 12/12。
+- [x] v1.4.12 发布上传 `hc-aarch64-linux` bootstrap 资产；selfhost-checks/npm-publish workflows 改用该 bootstrap。
+- [ ] 发布：`v1.4.13` tag 触发 npm 1.4.13 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
+- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
+- [ ] registry 安装验证：待 `v1.4.13` 发布后执行。
+
 ## 1.4.12 M2：raw_alloc_keepgc bootstrap 修复（2026-12-27）
 
 - [x] 版本号同步 `1.4.11` → `1.4.12`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
