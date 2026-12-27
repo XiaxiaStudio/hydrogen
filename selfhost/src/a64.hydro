@@ -118,6 +118,41 @@ fn a64_emit_addr(a: *mut Asm, reg: Int, data_off: Int) {
     }
 }
 
+// Materialize the absolute runtime address of code byte offset `code_off`
+// (ELF base + header + code offset) in `reg`. Used for closure-body and
+// top-level-function values. The emitted four-instruction movz/movk sequence
+// can be patched later with a64_patch_code_addr once all function offsets are
+// known (top-level function values are created before later functions are
+// compiled).
+fn a64_emit_code_addr(a: *mut Asm, reg: Int, code_off: Int) {
+    let addr = A64_ELF_BASE + A64_HDR_SIZE + code_off
+    a64_movz(a, reg, addr & 0xFFFF, 0)
+    a64_movk(a, reg, (addr >> 16) & 0xFFFF, 1)
+    a64_movk(a, reg, (addr >> 32) & 0xFFFF, 2)
+    a64_movk(a, reg, (addr >> 48) & 0xFFFF, 3)
+}
+
+// Reserve a four-instruction code-address materialization for later patching;
+// returns the code offset of its first instruction.
+fn a64_emit_code_addr_ph(a: *mut Asm, reg: Int) -> Int {
+    let p = a64_here(a)
+    a64_movz(a, reg, 0, 0)
+    a64_movk(a, reg, 0, 1)
+    a64_movk(a, reg, 0, 2)
+    a64_movk(a, reg, 0, 3)
+    return p
+}
+
+// Patch a placeholder produced by a64_emit_code_addr_ph to the absolute
+// runtime address of code byte offset `code_off`.
+fn a64_patch_code_addr(a: *mut Asm, pos: Int, reg: Int, code_off: Int) {
+    let addr = A64_ELF_BASE + A64_HDR_SIZE + code_off
+    a64_write_word(a, pos, 0xD2800000 | ( (addr & 0xFFFF) << 5) | reg)
+    a64_write_word(a, pos + 4, 0xF2800000 | (1 << 21) | ( ( (addr >> 16) & 0xFFFF) << 5) | reg)
+    a64_write_word(a, pos + 8, 0xF2800000 | (2 << 21) | ( ( (addr >> 32) & 0xFFFF) << 5) | reg)
+    a64_write_word(a, pos + 12, 0xF2800000 | (3 << 21) | ( ( (addr >> 48) & 0xFFFF) << 5) | reg)
+}
+
 // ---------------------------------------------------------------------------
 // Data-processing encoders
 // ---------------------------------------------------------------------------
@@ -417,6 +452,11 @@ fn a64_b_ph(a: *mut Asm) -> Int {
 fn a64_patch_b(a: *mut Asm, pos: Int, target: Int) {
     let delta = (target - pos) / 4
     a64_write_word(a, pos, 0x14000000 | (delta & 0x03FFFFFF))
+}
+
+// Indirect call through register `rn` (BLR Xn).
+fn a64_blr(a: *mut Asm, rn: Int) {
+    a64_emit(a, 0xD63F0000 | ( (rn & 31) << 5))
 }
 
 fn a64_bl(a: *mut Asm, target: Int) {

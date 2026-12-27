@@ -2,6 +2,18 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.6 M2 语言扩展：闭包/函数类型与函数值、高阶调用与组合子（2026-12-27）
+
+### Added / Changed
+
+- **函数类型与函数值**：`fn(T,...) -> R` 与裸 `(T,...) -> R`（别名/参数/返回/字段/枚举/数组/Option/Result/指针）；函数值 8 字节 GC 块 `[code_addr, captures...]`；顶层非泛型函数名作值（8 字节代码指针块）；间接调用隐藏 `x8` 环境指针，保留 x0..x7 + >8 栈参数 ABI；`a64.hydro` 新增 code address/placeholder patch 与 `blr`；函数值浅共享（同参考 `needsClone(Function)=false`）；unsafe/静态方法/内建函数作值拒绝；非函数调用/arity/类型错误诊断。
+- **闭包**：`|x: T| expr`、`|| expr`、块体、零/多参、显式/期望类型推断、返回类型推断（首具体返回/尾，Unit 回退）、嵌套/返回闭包、方法内 `self` 捕获、unsafe 上下文继承、体含循环/break/continue/match/`?`；捕获按值快照（复合值创建时深克隆；String/裸指针/函数值浅拷贝）；捕获只读（写/`push`/`addr_of` 拒绝）、闭包副本/返回独立、返回复合捕获结果深克隆；捕获环境由 GC 保守扫描；调用方式覆盖变量/参数/字段 `v.field(args)`/数组元素/返回值/立即应用/Option/Result/枚举载荷。
+- **组合子**：`Option.map`/`and_then`、`Result.map`/`map_err`、`Array.map`/`filter`/`reduce`/`any`/`all`/`find`（回调可为闭包/顶层函数值/字段函数/数组元素；无注解 lambda 参数由期望类型推断；回调只求值一次、空数组仍求值回调、any/all/find 短路、复合元素深拷贝、reduce 返回克隆初值；`unwrap_or` 既有）。
+- **测试**：新增 5 正夹具（closures、fn_values、closure_methods、closures_gc 60k GC 循环、combinators）+ 16 负夹具（捕获可变/push/addr_of/self、lambda 缺类型/重复参数/arity/body 类型、函数值 arity/类型、调用非函数、回调类型/返回、unsafe/static 函数值、递归闭包）；`run_hc_checks.py` **626/626**（569 + 5×5 + 16×2）；fmt 164 文件；M1 全语料 **1014/1014**（lexer 21/21、parser 4/4、AST 4/4、check 330+1014）；`run_tests.py` 618/618；`tooling` 46/46。
+- **自编译链**：`hc_y1==hc_y2==hc_y3`（**1,982,495 B、mode 755、sha256 `35c9fff8b26a54d994e9d37a0e3e30ed2bdcd0bc84a6fbcb1d51195d8ca40c4c`**；stage1 4.99s、stage2 42.80s、stage3 42.68s、RSS≈304MB）；`check_dump` 仍同 sha `a375fb1a…`（1,955,295 B）；官方 330/330 + 全语料 1014/1014 check JSON 一致（hc 构建前端 19.4s）；CI 新增 `tests/selfhost/run_hc_frontend_checks.py --with-stage1` 门禁（stage0/stage1 前端产物逐字节一致 + 双重 330/1014 差分），在 e916dc4 已通过。
+- **限制**：未实现 Option/Result.expect、Option.unwrap_or_else/filter/or、Result.and_then、Array.for_each/fold/is_empty/insert/remove/clear/reverse/first/last/iter-next；泛型 fn/struct/enum/impl、traits、Map/Set/Box、FFI/线程、聚合打印、`format`/`assert`/`read_line` 等仍缺；无注解闭包 `?` 需显式/期望 Option/Result 返回；函数值打印/相等与递归闭包参考同样拒绝；捕获分析为语法扫描可能过度捕获同名遮蔽绑定（不影响语义）；`Array<Unit>` 显式注解拒绝；保守 GC 256MiB 固定堆/单线程；接收者/回调返回推断基于 AST peek；预编译二进制仍为 C++ 参考编译器。
+- 发布：待 `v1.4.6` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.5 M2 语言扩展：impl 固有方法/self/关联函数与 type alias（2026-12-27）
 
 ### Added / Changed

@@ -1,0 +1,10 @@
+add=19
+selfcopy=5 3 4 3
+apply=12
+local=104
+map=2 4
+nested=104
+callself=198
+withclosure=107
+shape=9 19
+circle=13

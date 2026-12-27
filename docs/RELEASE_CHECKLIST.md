@@ -3,6 +3,14 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.6 M2：闭包/函数值/组合子 + CI 前端门禁（2026-12-27）
+
+- [x] 版本号同步 `1.4.5` → `1.4.6`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：闭包（捕获按值只读/复合深克隆/嵌套/返回/self 捕获/unsafe 继承/GC 环境）、函数类型与函数值（8 字节 `[code_addr, captures]`、顶层函数值、x8 环境 ABI、blr）、高阶调用、Option/Result/Array 组合子；5 正夹具 + 16 负夹具；`hc.hydro` 13046 行、`a64.hydro` 646 行。
+- [x] 验证：`run_hc_checks.py` **626/626**；fmt 164 文件；M1 全语料 **1014/1014**；`run_tests.py` 618/618；tooling 46/46；自编译 `hc_y1==hc_y2==hc_y3`（1,982,495 B，sha256 `35c9fff8…`）；check_dump 同 sha `a375fb1a…` 且 330/330 + 1014/1014；新 CI 门禁 e916dc4 通过。
+- [ ] 发布：`v1.4.6` tag 触发 npm 1.4.6 provenance + GitHub Release（待验证）。
+- [ ] registry 安装验证：待 `v1.4.6` 发布后执行。
+
 ## 1.4.5 M2：impl 固有方法/self/静态关联函数与 type alias（2026-12-27）
 
 - [x] 版本号同步 `1.4.4` → `1.4.5`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

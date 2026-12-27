@@ -1,0 +1,128 @@
+// Option/Result/Array combinator methods: closure and function-value
+// callbacks, inference, evaluation order, short-circuiting, empty arrays and
+// value semantics of composite payloads/elements.
+struct P { x: Int, y: Int }
+enum Choice { One(P), None }
+
+impl P {
+    fn new(x: Int) -> P { return P { x: x, y: x * 2 } }
+    fn sum(self) -> Int { return self.x + self.y }
+}
+
+fn double(x: Int) -> Int { return x * 2 }
+fn is_even(x: Int) -> Bool { return x % 2 == 0 }
+fn parse_ok(x: Int) -> Option<Int> {
+    if x > 0 {
+        return Option::Some(x * 10)
+    }
+    return Option::None
+}
+fn pick(flag: Bool, a: Int, b: Int) -> Int {
+    if flag {
+        return a
+    }
+    return b
+}
+
+fn option_suite() {
+    let o1: Option<Int> = Option::Some(4)
+    let o2: Option<Int> = Option::None
+    println("omap={} {}", o1.map(|x| x + 1).unwrap(), o2.map(|x| x + 1).unwrap_or(-1))
+    println("omapfn={} {}", o1.map(double).unwrap(), o2.map(double).unwrap_or(-1))
+    println("oand={} {}", o1.and_then(|x| parse_ok(x)).unwrap_or(-1), o2.and_then(parse_ok).unwrap_or(-1))
+    let chain = o1.map(|x| x + 6).and_then(|x| if x > 5 { Option::Some(x * 2) } else { Option::None })
+    println("ochain={}", chain.unwrap_or(-1))
+    let k = 7
+    let op = o1.map(|p| P { x: p, y: k }).unwrap()
+    println("pchain={} {}", op.sum(), o1.map(|p| P::new(p)).unwrap().sum())
+
+    // Option/Result composite payload propagation and callback arguments.
+    let os: Option<Array<Int>> = Option::Some( [1, 2, 3])
+    let os2 = os.map(|arr| { var a = arr; a.push(k); a })
+    var r = os2.unwrap()
+    r.push(99)
+    println("oarr={} {}", os.unwrap().len(), os2.unwrap().len())
+    let ob = Option::Some(Choice::One(P { x: 5, y: 1 }))
+    let ob2 = ob.map(|c| match c { Choice::One(p) => P { x: p.x + k, y: 0 }, Choice::None => P { x: 0, y: 0 } })
+    println("obox={} {}", match ob.unwrap() { Choice::One(p) => p.x, Choice::None => -1 }, ob2.unwrap().x)
+
+    // Callback expression evaluation order (before None branches/empty loops).
+    let mf = o2.map({ println("cb-none"); |x: Int| x + 1 })
+    println("cb-none-res={}", mf.unwrap_or(-1))
+    let of = o1.unwrap_or({ println("uor-side"); 9 })
+    println("uor={}", of)
+
+}
+
+fn result_suite() {
+    // Result.map / map_err with composites and value semantics.
+    let r1: Result<Int, String> = Result::Ok(5)
+    let r2: Result<Int, String> = Result::Err("bad")
+    println("rmap={} {}", r1.map(|x| x + 2).unwrap(), r2.map(|x| x + 2).unwrap_or(-2))
+    let rm1 = r2.map_err(|e| e + "!")
+    let rm2 = r1.map_err(|e| e + "!")
+    println("rmerr={} {}", match rm1 { Result::Ok(v) => v, Result::Err(e) => e.len() }, match rm2 { Result::Ok(v) => v, Result::Err(e) => e.len() })
+    println("rmapfn={} {}", r1.map(double).unwrap(), r2.map(double).unwrap_or(-2))
+    let re: Result<Int, Array<Int>> = Result::Err( [1, 2, 3])
+    let rme = re.map(|x| x + 1)
+    var earr = match rme { Result::Ok(v) => [v], Result::Err(a) => a }
+    earr.push(99)
+    println("rerr={} {}", match re { Result::Err(a) => a.len(), Result::Ok(_) => -1 }, match rme { Result::Err(a) => a.len(), Result::Ok(_) => -1 })
+    let ro: Result<Array<Int>, String> = Result::Ok( [4, 5])
+    let roe = ro.map_err(|s| s + "?")
+    var okv = match roe { Result::Ok(a) => a, Result::Err(_) => [0] }
+    okv.push(7)
+    println("rok={} {}", match ro { Result::Ok(a) => a.len(), Result::Err(_) => -1 }, okv.len())
+
+}
+
+fn array_suite() {
+    // Array map/filter/reduce/any/all/find and composite value semantics.
+    let empty: Array<Int> = []
+    let em = empty.map({ println("cb-empty"); |x: Int| x * 2 })
+    println("cb-empty-res={}", em.len())
+    let arr = [1, 2, 3, 4, 5]
+    let mapped = arr.map(|x| x * 3)
+    let filtered = arr.filter(|x| x % 2 == 1)
+    let total = arr.reduce(0, |acc, x| acc + x)
+    println("arr={} {} {} {} {} {}", mapped.len(), filtered.len(), total, arr.any(|x| x == 4), arr.all(|x| x > 0), arr.find(|x| x > 3).unwrap_or(-1))
+    println("arrfn={} {} {}", arr.map(double).len(), arr.filter(is_even).len(), arr.any(is_even))
+    println("empty={} {} {} {}", empty.map(|x| x + 1).len(), empty.filter(|x| true).len(), empty.any(|x| true), empty.all(|x| false))
+    println("emptyreduce={}", empty.reduce(42, |a, b| a + b))
+    let boxes = [P { x: 1, y: 1 }, P { x: 2, y: 2 }]
+    var bm = boxes.map(|b| P { x: b.x + 10, y: b.y })
+    bm[0].x = 99
+    println("boxmap={} {}", boxes[0].x, bm[0].x)
+    let boxf = boxes.filter(|b| b.x > 1)
+    let boxfind = boxes.find(|b| b.x == 2)
+    var bf = boxfind.unwrap()
+    bf.x = 88
+    println("boxsel={} {} {}", boxes[1].x, boxf[0].x, bf.x)
+    var init = [100]
+    let red = [1, 2, 3].reduce(init, |acc, x| { var out = acc; out.push(x); out })
+    init.push(99)
+    println("reducecomp={} {} {}", init.len(), red.len(), red[3])
+
+}
+
+fn order_suite() {
+    // Short-circuiting order and nested chains.
+    let arr = [1, 2, 3, 4, 5]
+    let big = [1, 2, 3, 4]
+    let ea = big.any(|x| { println("any{}", x); x == 2 })
+    println("shortany={}", ea)
+    let ef = big.find(|x| { println("find{}", x); x == 3 })
+    println("shortfind={}", ef.unwrap_or(-1))
+    let eall = big.all(|x| { println("all{}", x); x < 2 })
+    println("shortall={}", eall)
+    let nested = big.filter(|x| x % 2 == 0).map(|x| x * x).reduce(1, |a, b| a * b)
+    println("nested={} {}", nested, pick(true, 7, 0))
+    let um = arr.map(|x: Int| println("u{}", x))
+    println("unitmap={}", um.len()) }
+
+fn main() {
+    option_suite()
+    result_suite()
+    array_suite()
+    order_suite()
+}

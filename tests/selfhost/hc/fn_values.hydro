@@ -1,0 +1,70 @@
+// Function types and values: annotations/inference, top-level functions as
+// values, higher-order calls, function values in aggregates and >8-argument
+// indirect calls.
+type IntFn = fn (Int) -> Int
+
+struct Holder { f: fn (Int) -> Int, label: String }
+enum Choice { One(fn (Int) -> Int), None }
+
+fn inc(x: Int) -> Int { return x + 1 }
+fn add(a: Int, b: Int) -> Int { return a + b }
+fn hello() { println("hello") }
+fn noop() -> Unit {}
+fn double_apply(f: (Int) -> Int, x: Int) -> Int { return f(f(x)) }
+fn make_adder(k: Int) -> IntFn { return |x| x + k }
+fn pick(flag: Bool, a: fn (Int) -> Int, b: fn (Int) -> Int) -> fn (Int) -> Int {
+    if flag {
+        return a
+    }
+    return b
+}
+fn many(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int, arr: Array<Int>, s: String) -> Int {
+    return a + b + c + d + e + f + g + h + i + j + arr.len() + s.len()
+}
+fn call_many(f: fn (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Array<Int>, String) -> Int) -> Int {
+    return f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, [100, 200], "abc")
+}
+
+fn main() {
+    let f1: fn (Int) -> Int = inc
+    let f2: (Int) -> Int = |x: Int| x * 2
+    let f3 = add
+    println("basic={} {} {}", f1(4), f2(5), f3(6, 7))
+    hello()
+    let h: fn () -> Unit = hello
+    h()
+    let z: fn () -> Unit = || println("zero")
+    z()
+    let n: fn () -> Unit = noop
+    n()
+    let alias: IntFn = make_adder(10)
+    println("alias={}", alias(5))
+    println("apply={} {}", double_apply(|x: Int| x + 3, 4), double_apply(inc, 9))
+
+    let hd = Holder { f: |x| x + 100, label: "h" }
+    println("holder={} {}", hd.f(2), hd.label)
+    let hd2 = Holder { f: inc, label: "inc" }
+    println("holder2={}", hd2.f(41))
+
+    let arr: Array<fn (Int) -> Int> = [|x| x + 1, inc, |x: Int| x * 5]
+    println("arr={} {} {}", arr[0](10), arr[1](10), arr[2](10))
+    let opt: Option<fn (Int) -> Int> = Option::Some(|x| x - 1)
+    println("opt={}", opt.unwrap()(10))
+    let res: Result<fn (Int) -> Int, String> = Result::Ok(|x| x * 7)
+    println("res={}", match res { Result::Ok(f) => f(3), Result::Err(e) => e.len() })
+    let ch = Choice::One(|x| x + 50)
+    println("enum={}", match ch { Choice::One(f) => f(1), Choice::None => -1 })
+    let chs: Array<Choice> = [Choice::None, Choice::One(inc)]
+    println("enums={} {}", match chs[0] { Choice::One(f) => f(1), Choice::None => 0 }, match chs[1] { Choice::One(f) => f(1), Choice::None => 0 })
+
+    println("returned={} {}", make_adder(3)(4), pick(true, inc, |x: Int| x * 2)(5))
+    println("picked={}", pick(false, inc, |x: Int| x * 2)(5))
+    println("immediate={}", (|x: Int| x * 3)(14))
+    println("hof={} {}", double_apply(hd.f, 1), make_adder(0)(8))
+
+    let cm = |a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int, arr: Array<Int>, s: String| a + b + c + d + e + f + g + h + i + j + arr.len() + s.len()
+    println("many={} {}", call_many(many), call_many(cm))
+
+    let inc = |x: Int| x - 1
+    println("shadow={}", inc(10))
+}

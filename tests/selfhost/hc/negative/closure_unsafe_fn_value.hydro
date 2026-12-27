@@ -1,0 +1,5 @@
+unsafe fn raw() -> Int { return 1 }
+fn main() {
+    let f = raw
+    println("{}", f())
+}

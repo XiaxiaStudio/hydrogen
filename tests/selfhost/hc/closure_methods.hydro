@@ -1,0 +1,80 @@
+// Closures inside inherent methods: self/parameter/local captures, closures
+// returned from methods, closures calling other methods, closures passed as
+// method arguments, and enum methods returning closures.
+struct P { x: Int, data: Array<Int> }
+enum Shape { Dot, Circle(Int), Box(P) }
+
+impl P {
+    fn new(x: Int, data: Array<Int>) -> P {
+        return P { x: x, data: data }
+    }
+    fn doubled(self) -> Int { return self.x * 2 }
+    fn make_adder(self, k: Int) -> fn (Int) -> Int {
+        return |x: Int| x + self.x + self.data.len() + k
+    }
+    fn make_self(self) -> fn () -> P {
+        return || self
+    }
+    fn apply_twice(self, f: fn (Int) -> Int, x: Int) -> Int {
+        return f(f(x))
+    }
+    fn use_local(self) -> Int {
+        let base = self.x
+        let f = |d: Int| base + d
+        return f(5)
+    }
+    fn map_data(self, f: fn (Int) -> Int) -> Array<Int> {
+        return self.data.map(|x| f(x))
+    }
+    fn nested(self) -> fn (Int) -> fn (Int) -> Int {
+        return |a: Int| |b: Int| a + b + self.x
+    }
+    fn call_self(self) -> Int {
+        let g = || self.doubled()
+        return g()
+    }
+    fn with_closure(self, f: fn (Int) -> Int) -> fn (Int) -> Int {
+        return |x: Int| f(x) + self.x
+    }
+}
+
+impl Shape {
+    fn score(self) -> Int {
+        match self {
+            Shape::Dot => -1,
+            Shape::Circle(r) => r * 2,
+            Shape::Box(p) => p.x + p.data.len(),
+        }
+    }
+    fn closure(self) -> fn (Int) -> Int {
+        return |x: Int| self.score() + x
+    }
+}
+
+fn main() {
+    var p = P::new(5, [1, 2, 3])
+    let add = p.make_adder(10)
+    println("add={}", add(1))
+    let selfcopy = p.make_self()
+    p.x = 99
+    p.data.push(9)
+    let s1 = selfcopy()
+    var s2 = selfcopy()
+    s2.data.push(77)
+    let s3 = selfcopy()
+    println("selfcopy={} {} {} {}", s1.x, s1.data.len(), s2.data.len(), s3.data.len())
+    println("apply={}", p.apply_twice(|x| x * 2, 3))
+    println("local={}", p.use_local())
+    let mapped = p.map_data(|x| x + 1)
+    println("map={} {}", mapped[0], mapped.len())
+    let nested = p.nested()
+    println("nested={}", nested(2)(3))
+    println("callself={}", p.call_self())
+    let wc = p.with_closure(|x| x * 2)
+    println("withclosure={}", wc(4))
+    let shape = Shape::Box(P::new(7, [4, 5]))
+    let sc = shape.closure()
+    println("shape={} {}", shape.score(), sc(10))
+    let circle = Shape::Circle(6)
+    println("circle={}", circle.closure()(1))
+}

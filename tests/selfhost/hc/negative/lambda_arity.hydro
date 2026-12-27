@@ -1,0 +1,4 @@
+fn apply(f: fn (Int) -> Int, x: Int) -> Int { return f(x) }
+fn main() {
+    println("{}", apply(|a: Int, b: Int| a + b, 1))
+}

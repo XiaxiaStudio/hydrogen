@@ -24,7 +24,8 @@ check-corpus inputs:
     the reference run;
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
-    adjacent `.needle` file (used for self/immutability and alias diagnostics).
+    adjacent `.needle` file (used for self/immutability, alias and
+    closure/function-type diagnostics).
 
 This slice of hc targets aarch64-linux only. On other hosts the script prints
 SKIP and exits 0.

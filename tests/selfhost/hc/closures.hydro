@@ -1,0 +1,117 @@
+// Closure syntax, capture-by-value snapshots, nested/returning closures,
+// block/return/loop/try bodies, raw-pointer capture, closure copies and
+// closures capturing struct method receivers.
+struct Pair { a: Int, b: Array<Int> }
+enum Kind { Num(Int), Pair(Pair) }
+
+impl Pair {
+    fn make_adder(self, k: Int) -> fn (Int) -> Int {
+        return |x| x + self.a + self.b.len() + k
+    }
+}
+
+impl Kind {
+    fn total(self) -> Int {
+        match self {
+            Kind::Num(n) => n,
+            Kind::Pair(p) => p.a * 10 + p.b.len(),
+        }
+    }
+}
+
+fn parse_pos(x: Int) -> Option<Int> {
+    if x > 0 {
+        return Option::Some(x * 2)
+    }
+    return Option::None
+}
+
+fn main() {
+    let zero: fn () -> Int = || 42
+    println("zero={}", zero())
+    let typed: fn (Int) -> Int = |x| x * 3
+    println("typed={}", typed(4))
+    let block = |x: Int| { let y = x + 1; y * 2 }
+    println("block={}", block(6))
+    let ann = |x: Int| -> Int { if x > 0 { x } else {-x } }
+    println("ann={}", ann(-7))
+
+    // Snapshots of mutable outer variables and composite values.
+    var base = 10
+    let addbase = |x: Int| x + base
+    base = 100
+    println("snap={} {}", addbase(5), base)
+    var arr = [1, 2, 3]
+    let getarr = || arr
+    arr.push(4)
+    let first = getarr()
+    var copy = getarr()
+    copy.push(9)
+    println("arr={} {} {}", getarr().len(), first.len(), copy.len())
+    let text = "hello"
+    let pair = Pair { a: 7, b: [8, 9] }
+    let getter = || text.len() + pair.a + pair.b.len()
+    println("composite={}", getter())
+    let get2 = getarr
+    var c1 = get2()
+    c1.push(99)
+    println("copy={} {}", get2().len(), getarr().len())
+
+    // Nested and returned closures; a closure captured as a value.
+    let outer = |a: Int| {
+        let b = a * 2
+        return || a + b
+    }
+    println("nested={} {}", outer(5)(), outer(8)())
+    let factory = |k: Int| |x: Int| x + k
+    let add7 = factory(7)
+    println("chain={} {}", add7(1), factory(20)(3))
+    let capfn = || factory(100)
+    println("capfn={}", capfn()(2))
+
+    // Block-local mutation/returns, loop control and the try operator.
+    let accumulate = |n: Int| {
+        var sum = 0
+        var i = 0
+        while i < n { sum += i; i += 1 }
+        sum
+    }
+    println("acc={}", accumulate(6))
+    let infer = |x: Int| { if x > 0 { return x } return -x }
+    println("infer={}", infer(-9))
+    let loopf = |n: Int| {
+        var s = 0
+        for i in 0..n {
+            if i == 2 { continue }
+            if i == 5 { break }
+            s += i
+        }
+        s
+    }
+    println("loop={}", loopf(10))
+    let tryf = |x: Int| -> Option<Int> {
+        let y = parse_pos(x)?
+        return Option::Some(y + 1)
+    }
+    println("try={} {}", tryf(2).unwrap_or(-1), tryf(-1).unwrap_or(-1))
+
+    // Raw-pointer capture, unsafe context inheritance and Float closures.
+    var raw = 5
+    let p = addr_of_mut(raw)
+    let bump = || unsafe {*p = *p + 1 }
+    bump()
+    bump()
+    println("raw={}", raw)
+    let unsafe_in_block = unsafe {|x: Int| {*p = *p + x; *p } }
+    println("u={}", unsafe_in_block(10))
+    let scale = 2.5
+    let ff = |x: Float| x * scale
+    println("float={}", ff(4.0))
+
+    // Closures capturing method receivers (self) and enum payloads.
+    let obj = Pair { a: 11, b: [1] }
+    let selfc = obj.make_adder(5)
+    println("self={}", selfc(2))
+    let e = Kind::Pair(Pair { a: 3, b: [4] })
+    println("enum={}", e.total())
+}

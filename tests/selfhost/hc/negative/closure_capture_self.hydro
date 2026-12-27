@@ -1,0 +1,8 @@
+struct P { x: Int }
+impl P {
+    fn bad(self) {
+        let f = || self.x = 5
+        f()
+    }
+}
+fn main() { let p = P { x: 1 }; p.bad(); println("{}", p.x) }

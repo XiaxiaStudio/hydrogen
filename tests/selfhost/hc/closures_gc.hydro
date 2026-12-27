@@ -1,0 +1,37 @@
+// Closure/function-value GC stress: closure environments, captured aggregates
+// and closures stored in arrays are allocated and discarded across collections.
+struct Box { v: Int, data: Array<Int> }
+
+fn main() {
+    var total = 0
+    var i = 0
+    while i < 60000 {
+        let k = i % 7
+        let cap = [i, i + 1]
+        let f = |x: Int| x + cap[0] + k
+        total += f(1)
+        let b = Box { v: i, data: [i, k] }
+        let g = |v: Int| v + b.v + b.data[1]
+        total += g(2)
+        let label = "gc"
+        let h = || label.len() + k
+        total += h()
+        let arr = [1, 2, 3]
+        let kk = k
+        let mapped = arr.map(|x| x * 2 + kk)
+        let filt = mapped.filter(|x| x % 2 == 0)
+        let red = filt.reduce(0, |a, b2| a + b2)
+        total += red
+        let o: Option<Int> = Option::Some(i)
+        total += o.map(|x| x % 11).unwrap_or(0)
+        let fs: Array<fn (Int) -> Int> = [|x: Int| x + 1, |x: Int| x + 2]
+        total += fs[i % 2](i % 5)
+        let holder = |x: Int| {
+            let nested = || |y: Int| y + x + k
+            return nested()(3)
+        }
+        total += holder(i % 13)
+        i += 1
+    }
+    println("gc={}", total % 1000000007)
+}

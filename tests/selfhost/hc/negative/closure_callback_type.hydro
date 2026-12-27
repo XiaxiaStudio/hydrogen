@@ -1,0 +1,4 @@
+fn main() {
+    let o: Option<Int> = Option::Some(1)
+    println("{}", o.map(|x: String| x.len()).unwrap())
+}

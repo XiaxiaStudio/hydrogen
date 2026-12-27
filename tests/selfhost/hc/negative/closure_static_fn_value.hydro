@@ -1,0 +1,6 @@
+struct P { x: Int }
+impl P { fn new(x: Int) -> P { return P { x: x } } }
+fn main() {
+    let f = P::new
+    println("{}", f(1).x)
+}

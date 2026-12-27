@@ -1,0 +1,6 @@
+fn main() {
+    var a = [1, 2]
+    let f = || a.push(3)
+    f()
+    println("{}", a.len())
+}

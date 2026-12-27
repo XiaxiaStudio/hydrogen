@@ -1,0 +1,42 @@
+omap=5 -1
+omapfn=8 -1
+oand=40 -1
+ochain=20
+pchain=11 12
+oarr=3 4
+obox=5 12
+cb-none
+cb-none-res=-1
+uor-side
+uor=4
+rmap=7 -2
+rmerr=4 5
+rmapfn=10 -2
+rerr=3 3
+rok=2 3
+cb-empty
+cb-empty-res=0
+arr=5 3 15 true true 4
+arrfn=5 2 true
+empty=0 0 false true
+emptyreduce=42
+boxmap=1 99
+boxsel=2 2 88
+reducecomp=2 4 3
+any1
+any2
+shortany=true
+find1
+find2
+find3
+shortfind=3
+all1
+all2
+shortall=false
+nested=64 7
+u1
+u2
+u3
+u4
+u5
+unitmap=5
