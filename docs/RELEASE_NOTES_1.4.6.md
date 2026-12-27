@@ -19,6 +19,11 @@
 - 无注解闭包 `?` 需显式/期望 Option/Result 返回；函数值打印/相等与递归闭包参考同样拒绝；捕获分析为语法扫描可能过度捕获同名遮蔽绑定（不影响语义）；显式 `Array<Unit>` 注解拒绝；保守 GC 256MiB 固定堆/单线程。
 - 类型/回调/接收者推断基于 AST 静态 peek，特殊链式表达式可能回落未支持错误；预编译二进制仍为 C++ 参考编译器；M2 全量门禁/1.5.0、x86_64/Windows 与 M3 语言增量待做。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.6` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release 与 registry 安装验证结果。
+- **发布提交/tag**：commit `9659749` / tag `v1.4.6`。
+- **GitHub Actions**：npm-publish run [52032035670](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52032035670) 成功；selfhost-checks run [52032029959](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52032029959) success（含 stage0+stage1 hc 前端 330+1014 差分门禁）。
+- **npm**：`@xiaxia212/hydrogen@1.4.6`，`dist-tags.latest = 1.4.6`，SLSA provenance，gitHead `9659749650601d0db92aeb5a13dd79253f813d7f`（传播延迟后重查可见）。
+- **GitHub Release**：`v1.4.6`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.6），资产 `xiaxia212-hydrogen-1.4.6.tgz`。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm146 @xiaxia212/hydrogen@1.4.6` → `hydrogen version`=1.4.6，`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild146/hydrogen`：`run_tests.py` 618/618、tooling 46/46。
