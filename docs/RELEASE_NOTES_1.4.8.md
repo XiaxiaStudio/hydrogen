@@ -19,6 +19,11 @@
 - hc 接受自由显式 `f::<T>`（参考拒绝）；既有保守 GC 256MiB 固定堆/单线程/raw_alloc 不作为根、指针布局/无 repr、预编译二进制为 C++ 参考等限制不变。
 - 本机 8GB 上参考 stage0 hc 自编译仍 OOM（约 7.0GB 峰值）；标准参考 stage0 链由更大内存 CI runner 验证（1.4.7 run 52040579807 通过）。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.8` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release 与 registry 安装验证结果。
+- **发布提交/tag**：commit `e3f2828` / tag `v1.4.8`。
+- **GitHub Actions**：npm-publish run [52048783388](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52048783388) 成功；selfhost-checks run [52048777176](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52048777176) success（标准参考 stage0 自编译链、822 hc 夹具、词法/诊断/parser/AST/check 全语料 1081、stage0+stage1 前端门禁）。
+- **npm**：`@xiaxia212/hydrogen@1.4.8`，`dist-tags.latest = 1.4.8`，SLSA provenance，gitHead `e3f28281c109041afc5d7dcfc4fccca592013b99`（传播延迟后重查可见）。
+- **GitHub Release**：`v1.4.8`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.8），资产 `xiaxia212-hydrogen-1.4.8.tgz`。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm148 @xiaxia212/hydrogen@1.4.8` → `hydrogen version`=1.4.8、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild148/hydrogen`：`run_tests.py` 618/618、tooling 46/46。
