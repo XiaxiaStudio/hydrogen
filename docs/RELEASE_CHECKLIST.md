@@ -10,9 +10,8 @@
 - [x] 验证：`run_hc_checks.py` **1141/1141**（`--compiler /tmp/hbuild1412/hydrogen`）；fmt selfhost/src+tests/selfhost/hc 365（全仓 1219）；M1 全语料 **1215/1215**（lexer 21/21、parser 4/4、AST 4/4、check 330+1215）；`run_tests.py` 618/618；tooling 46/46；官方 `run_hc_frontend_checks.py --with-stage1` 全通过（stage0 hc 编译 hc.hydro 122.72s → hc1 2,512,649 B sha `df978b3a…`；hc1→hc2 同 sha 84s；check_dump 1,968,987 B sha `9fb9d535…`，stage0/stage1 一致，330/330+1215/1215）。
 - [x] `raw_alloc_keepgc` ARM64 手工运行验证；x64 ELF 构建验证（本机无 qemu，未运行）。
 - [x] 修复 1.4.11 CI selfhost stage1 自编译 OOM；`build/hydrogen` 共享二进制保持旧 1.2.0（本地 M1/M2 验证请用 `--compiler /tmp/hbuild1412/hydrogen`；CI/新构建使用新源码）。
-- [ ] 发布：`v1.4.12` tag 触发 npm 1.4.12 provenance + GitHub Release（待验证）。
-- [ ] selfhost-checks 新 run stage0/stage1 门禁验证（待验证）。
-- [ ] registry 安装验证：待 `v1.4.12` 发布后执行。
+- [x] 发布：tag `v1.4.12`（commit `da9d467`）触发 npm-publish run 52082661941 成功；`@xiaxia212/hydrogen@1.4.12`（latest、provenance，gitHead `da9d467b…`）+ GitHub Release `v1.4.12` 附 tarball；selfhost-checks run 52082654979 success（3m52s，标准参考 stage0 keepgc 自编译链 + stage0/stage1 前端门禁）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1412 @xiaxia212/hydrogen@1.4.12` → version=1.4.12、hello 正常；本地 `/tmp/hbuild1412/hydrogen` 618/618、tooling 46/46、hc 1141/1141。
 
 ## 1.4.11 M2：dyn Trait 对象（2026-12-27）
 

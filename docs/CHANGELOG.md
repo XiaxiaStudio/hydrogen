@@ -11,7 +11,7 @@
 - **验证**：`run_hc_checks.py` **1141/1141**、`run_tests.py` 618/618、tooling 46/46、fmt selfhost/src+tests/selfhost/hc 365（全仓 1219）；M1 全语料 **1215/1215**（lexer 21/21、parser 4/4、AST 4/4、官方 check 330/330）。自编译：参考 stage0 hc_h（1,982,664 B sha `5f0ae10a…`）→ hc1（**122.72s**，本机 8GB 成功）；hc1 → hc2（84s）；**hc1==hc2：2,512,649 B、sha256 `df978b3a78f9137d98626c36aac246dacb174514dea69d22af0d7a845c7ec080`**；官方 `run_hc_frontend_checks.py --with-stage1`（新参考构建）全通过：stage0 hc 编译 check_dump 45.25s、stage1 自编译 122.72s、stage1 check_dump 37.57s，stage0/stage1 check_dump 同 sha `9fb9d5359e276e4fe84eba15bec0a0cecd8e37e6b323de295e78a2e0daebc570`（**1,968,987 B**；官方 330/330 + 全语料 1215/1215；sha/大小因 keepgc 内建字面量变化，行为/输出不变）。`raw_alloc_keepgc` 手工 ARM64 验证通过；x64 构建产物生成（本机无 qemu，未运行）。
 - **1.4.11 回顾**：npm-publish run 52079909869 成功（npm `@xiaxia212/hydrogen@1.4.11`、GitHub Release `v1.4.11`）；selfhost-checks run 52079902032 失败于 stage1 自编译 `panic: out of memory`（参考 stage0 hc 编译 hc.hydro 超过 CI 8GB）；本版本修复并在 CI 复验。
 - **限制不变**：const dyn、supertraits/泛型 trait/关联类型默认值/Allocator hooks、const Set/Map、FFI/线程、CLI/工具链、x86_64/Windows、M3 2.0 增量与既有保守 GC 256MiB/单线程/指针布局/预编译二进制为 C++ 参考等。
-- 发布：待 `v1.4.12` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- **发布（2026-12-27）**：tag `v1.4.12`（commit `da9d467`）触发 npm-publish run 52082661941 成功：npm `@xiaxia212/hydrogen@1.4.12`（`latest=1.4.12`、SLSA provenance、gitHead `da9d467b…`；安装验证 version=1.4.12、hello 正常）、GitHub Release `v1.4.12` 附 `xiaxia212-hydrogen-1.4.12.tgz`；selfhost-checks run 52082654979 success（3m52s：标准参考 stage0 自编译链（keepgc，本机 8GB 不再 OOM）+ stage0/stage1 前端门禁，1141 hc 夹具 + 1215 语料）；本地 `/tmp/hbuild1412/hydrogen` 回归 run_tests 618/618、tooling 46/46、run_hc_checks 1141/1141。
 
 ## 1.4.11 M2 语言扩展：dyn Trait 对象（vtable/coercion/值语义/相等/格式化/对象安全）（2026-12-27）
 

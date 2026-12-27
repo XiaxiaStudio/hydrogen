@@ -21,6 +21,11 @@
 
 - const dyn、supertraits/泛型 trait/关联类型默认值/Allocator hooks、const Set/Map、FFI/线程、CLI/工具链、x86_64/Windows、M3 2.0 增量仍待做；既有保守 GC 256MiB/单线程/raw_alloc 不作为根/指针布局/预编译二进制为 C++ 参考等限制不变。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.12` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release 与 registry 安装验证结果。
+- **发布提交/tag**：commit `da9d467` / tag `v1.4.12`。
+- **GitHub Actions**：npm-publish run 52082661941 成功；selfhost-checks run 52082654979 **success**（3m52s：标准参考 stage0 在 keepgc 下自编译 hc.hydro + stage0/stage1 前端门禁，1141 hc 夹具 + 1215 语料）。
+- **npm**：`@xiaxia212/hydrogen@1.4.12`，`dist-tags.latest = 1.4.12`，SLSA provenance，gitHead `da9d467b50f7737b30725d45eed79617231b5652`。
+- **GitHub Release**：`v1.4.12`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.12），资产 `xiaxia212-hydrogen-1.4.12.tgz`。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm1412 @xiaxia212/hydrogen@1.4.12` → `hydrogen version`=1.4.12、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild1412/hydrogen`：`run_tests.py` 618/618、tooling 46/46、`run_hc_checks.py` 1141/1141。
