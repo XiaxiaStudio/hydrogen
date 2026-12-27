@@ -1,0 +1,40 @@
+// GC stress: repeatedly allocate trait objects whose concrete payload owns a
+// heap array, overwrite the only reference, dispatch through the vtable and
+// verify the accumulated result. Object cells, vtables and payload graphs must
+// survive tracing and be reclaimed without corruption.
+
+trait Counter { fn get(self) -> Int }
+trait Show { fn show(self) -> String }
+
+struct Payload { vals: Array<Int> }
+
+impl Counter for Payload {
+    fn get(self) -> Int { self.vals[0] + self.vals[255] }
+}
+impl Show for Payload {
+    fn show(self) -> String { "P" + str(self.vals[0]) }
+}
+
+fn run_loop(n: Int) -> Int {
+    var acc = 0
+    var i = 0
+    while i < n {
+        var vals: Array<Int> = filled_array(i, 256)
+        let p = Payload { vals: vals }
+        var d: dyn Counter = p
+        acc = acc + d.get()
+        if i % 10000 == 0 {
+            let s: dyn Show = Payload { vals: vals }
+            if s.show() != "P" + str(i) {
+                acc = acc + 1000000
+            }
+        }
+        i += 1
+    }
+    return acc
+}
+
+fn main() -> Int {
+    println("{}", run_loop(120000))
+    0
+}

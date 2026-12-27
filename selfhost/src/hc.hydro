@@ -218,8 +218,16 @@
 //     diagnostic. Trait declarations/impls (including default methods, generic
 //     impl/method bounds, `Self`, and associated types/projections) are
 //     supported with static dispatch; unknown traits in bounds report
-//     `unknown trait 'X'`. Dynamic trait objects (`dyn Trait`) remain rejected
-//     with `dyn trait objects are not supported in this slice`.
+//     `unknown trait 'X'`. Trait objects (`dyn Trait`) are supported as
+//     8-byte heap cells `[vtable, payload]`: expected-type coercion builds a
+//     vtable per (trait, concrete payload), dynamic calls dispatch through the
+//     vtable (including default methods, generics instantiated with dyn and
+//     methods taking/returning dyn), and clone/equality/formatting use runtime
+//     helpers with structural payload semantics (`<unprintable>` for
+//     unprintable payloads and a controlled panic for same-type non-comparable
+//     payloads). Object-safety and coercion diagnostics mirror the reference.
+//     `const dyn Trait` remains unsupported because constants in this slice
+//     are limited to Int/Bool/String.
 //   * generic declaration checking: generic function/method signatures, impl
 //     targets and bodies, and generic struct/enum field/variant types are
 //     typechecked at declaration time even when never instantiated. Bodies are
@@ -647,8 +655,9 @@
 //     rejects non-exhaustive matches at compile time).
 //
 // Deliberately unsupported (reported as errors, never silently miscompiled):
-//   dynamic trait objects (`dyn Trait`), supertraits / generic trait
-//   declarations / associated type defaults (the shared parser rejects these),
+//   `const` trait objects (`const` values remain limited to Int/Bool/String),
+//   supertraits / generic trait declarations / associated type defaults (the
+//   shared parser rejects these),
 //   `where` clauses, const generics and generic type alias declarations, and
 //   trait declarations with generic parameters, inherent impls on
 //   builtins/primitives, `Self` outside trait impl/default contexts, generic
@@ -833,6 +842,15 @@ struct HcTraitMatch {
     args: Array<Int>,
 }
 
+// Resolved signature and declaration-order vtable slot of a trait method
+// called through a `dyn Trait` receiver.
+struct HcDynShape {
+    ok: Bool,
+    slot: Int,
+    params: Array<Int>,
+    ret: Int,
+}
+
 // ---------------------------------------------------------------------------
 // Type tags used by the small type checker
 // ---------------------------------------------------------------------------
@@ -868,6 +886,10 @@ const HC_TY_MAP = 17
 const HC_TY_SET = 18
 const HC_TY_ITER = 19
 const HC_TY_PROJECTION = 20
+// Trait object value: one 8-byte pointer to a heap cell [vtable, payload].
+// ty_a holds the trait id. Trait objects are leaves for value-type recursion
+// because the payload is indirect.
+const HC_TY_DYN = 21
 // Runtime type-descriptor kinds (must match hc_runtime_src.hydro).
 const HC_DESC_INT = 1
 const HC_DESC_BOOL = 2
@@ -883,6 +905,7 @@ const HC_DESC_BOX = 11
 const HC_DESC_SET = 12
 const HC_DESC_MAP = 13
 const HC_DESC_ITER = 14
+const HC_DESC_DYN = 15
 
 // The value heap/GC constants (HC_GC_HEAP_SIZE = 256 MiB, metadata, mark stack,
 // bitmap offsets and size classes) live in hc_rt.hydro and are imported here.
@@ -1154,6 +1177,26 @@ struct Compiler {
     desc_ref_slot: Array<Int>,
     desc_blob: String,
     desc_names: String,
+    // Trait-object (dyn Trait) vtables and their runtime thunks. A vtable is
+    // interned per (trait id, concrete payload type); its method entries are
+    // concrete trait-impl function indices resolved when the coercion is
+    // emitted. Vtable data and thunk code addresses are materialized after
+    // every user function has been compiled.
+    dyn_vt_trait: Array<Int>,
+    dyn_vt_ty: Array<Int>,
+    dyn_vt_mstart: Array<Int>,
+    dyn_vt_mcount: Array<Int>,
+    dyn_vt_mfidx: Array<Int>,
+    dyn_vt_ref_pos: Array<Int>,
+    dyn_vt_ref_idx: Array<Int>,
+    dyn_vt_doff: Array<Int>,
+    dyn_clone_thunk_ty: Array<Int>,
+    dyn_clone_thunk_off: Array<Int>,
+    dyn_eq_thunk_ty: Array<Int>,
+    dyn_eq_thunk_off: Array<Int>,
+    dyn_str_thunk_ty: Array<Int>,
+    dyn_str_thunk_off: Array<Int>,
+    dyn_vt_blob: String,
     // Active type IDs during recursive equality-comparability checks.
     eq_active: Array<Int>,
     // Active type IDs during formattability pointer scans.
@@ -1794,6 +1837,9 @@ unsafe fn hc_ty_unify(c: *mut Compiler, a: Int, b: Int) -> Bool {
             return false
         }
         return hc_ty_unify(c, (*c).ty_a[ra], (*c).ty_a[rb])
+    }
+    if ka == HC_TY_DYN {
+        return (*c).ty_a[ra] == (*c).ty_a[rb]
     }
     if ka == HC_TY_MAP {
         if !hc_ty_unify(c, (*c).ty_a[ra], (*c).ty_a[rb]) {
@@ -2467,6 +2513,13 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
         let pi = (*c).ty_b[rt]
         return hc_ty_name(c, (*c).ty_a[rt]) + "::" + (*c).proj_assoc[pi]
     }
+    if k == HC_TY_DYN {
+        let tid = (*c).ty_a[rt]
+        if tid >= 0 && tid < (*c).trait_names.len() {
+            return "dyn " + (*c).trait_names[tid]
+        }
+        return "dyn <error>"
+    }
     if k == HC_TY_FUNCTION {
         let sig = (*c).ty_a[rt]
         var out = "fn("
@@ -2515,6 +2568,10 @@ unsafe fn hc_ty_is_enum(c: *mut Compiler, t: Int) -> Bool {
 
 unsafe fn hc_ty_is_pointer(c: *mut Compiler, t: Int) -> Bool {
     return hc_ty_kind(c, t) == HC_TY_POINTER
+}
+
+unsafe fn hc_ty_is_dyn(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_DYN
 }
 
 unsafe fn hc_ty_is_float(c: *mut Compiler, t: Int) -> Bool {
@@ -2661,7 +2718,7 @@ unsafe fn hc_ty_ptr_is_mut(c: *mut Compiler, t: Int) -> Bool {
 }
 
 unsafe fn hc_ty_is_composite(c: *mut Compiler, t: Int) -> Bool {
-    return hc_ty_is_array(c, t) || hc_ty_is_option(c, t) || hc_ty_is_result(c, t) || hc_ty_is_struct(c, t) || hc_ty_is_enum(c, t) || hc_ty_is_box(c, t) || hc_ty_is_map(c, t) || hc_ty_is_set(c, t) || hc_ty_is_iter(c, t)
+    return hc_ty_is_array(c, t) || hc_ty_is_option(c, t) || hc_ty_is_result(c, t) || hc_ty_is_struct(c, t) || hc_ty_is_enum(c, t) || hc_ty_is_box(c, t) || hc_ty_is_map(c, t) || hc_ty_is_set(c, t) || hc_ty_is_iter(c, t) || hc_ty_is_dyn(c, t)
 }
 
 unsafe fn hc_ty_struct_index(c: *mut Compiler, t: Int) -> Int {
@@ -3658,7 +3715,7 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         if fidx >= 0 {
             return (*c).fn_ret[fidx]
         }
-        if name == "len" || name == "int" || name == "__hc_call_fn1" || name == "__hc_call_fn2" {
+        if name == "len" || name == "int" || name == "__hc_call_fn1" || name == "__hc_call_fn2" || name == "__hc_call_addr1" || name == "__hc_call_addr2" {
             return HC_TY_INT
         }
         if name == "str" || name == "format" {
@@ -3692,6 +3749,19 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         }
         let rty = hc_peek_expr_type(c, ast_get(arena, node, EX_A))
         if rty == HC_TY_ERR {
+            return HC_TY_ERR
+        }
+        if hc_ty_is_dyn(c, rty) {
+            let dtid = (*c).ty_a[hc_ty_resolve(c, rty)]
+            if hc_trait_find_method(c, dtid, mname) >= 0 {
+                let dshape = hc_dyn_shape(c, rty, dtid, mname, ast_line(arena, node), ast_col(arena, node))
+                if (*c).failed {
+                    return HC_TY_ERR
+                }
+                if dshape.ok {
+                    return hc_ty_force_resolve(c, dshape.ret)
+                }
+            }
             return HC_TY_ERR
         }
         if hc_ty_is_set(c, rty) || hc_ty_is_map(c, rty) || hc_ty_is_iter(c, rty) {
@@ -4217,6 +4287,23 @@ unsafe fn hc_ty_box(c: *mut Compiler, payload: Int) -> Int {
     return (*c).ty_kind.len() - 1
 }
 
+// Intern dyn Trait. The trait id is the only structural component; trait
+// object values are single heap pointers and do not participate in value-type
+// recursion checks.
+unsafe fn hc_ty_dyn(c: *mut Compiler, tid: Int) -> Int {
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_DYN && (*c).ty_a[i] == tid {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_DYN)
+    (*c).ty_a.push(tid)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
 // Intern Map<key, value>, Set<elem> and Iterator<elem>.
 unsafe fn hc_ty_map(c: *mut Compiler, key: Int, val: Int) -> Int {
     let kr = hc_ty_resolve(c, key)
@@ -4463,7 +4550,7 @@ unsafe fn hc_ty_set_elem_ok(c: *mut Compiler, ty: Int, depth: Int) -> Bool {
         return true
     }
     let k = hc_ty_kind(c, ty)
-    if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION {
+    if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER || k == HC_TY_DYN || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION {
         return true
     }
     if k == HC_TY_FUNCTION || k == HC_TY_ITER || k == HC_TY_NEVER || k == HC_TY_ERR {
@@ -4541,7 +4628,7 @@ unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT {
         return true
     }
-    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_DYN {
         return true
     }
     return false
@@ -4670,6 +4757,52 @@ fn hc_expr_kind_name(k: Int) -> String {
         return "struct literal"
     }
     return "expression kind " + str(k)
+}
+
+// Object-safety check performed when a `dyn Trait` type is formed. Static
+// dispatch may still use traits with associated types, generic methods or
+// Self in method signatures; only trait objects reject those declarations.
+unsafe fn hc_dyn_check_object_safe(c: *mut Compiler, tid: Int, line: Int, col: Int) -> Bool {
+    let tname = (*c).trait_names[tid]
+    if (*c).trait_assoc_count[tid] > 0 {
+        let ai = (*c).trait_assoc_start[tid]
+        hc_fail(c, line, col, "trait '" + tname + "' is not object safe: trait declares associated type '" + (*c).trait_assoc_names[ai] + "'; associated types are not supported in trait objects")
+        return false
+    }
+    let mstart = (*c).trait_m_start[tid]
+    let mcount = (*c).trait_m_count[tid]
+    let arena = (*c).arena
+    var mi = 0
+    while mi < mcount {
+        let tm = mstart + mi
+        let mname = (*c).trait_m_names[tm]
+        if (*c).trait_m_pcount[tm] > 0 {
+            hc_fail(c, line, col, "trait '" + tname + "' is not object safe: method '" + mname + "' is generic; a trait object cannot dispatch to a generic method")
+            return false
+        }
+        let mnode = (*c).trait_m_nodes[tm]
+        var pcur = ast_get(arena, mnode, FN_PARAMS)
+        var pidx = 0
+        while pcur != 0 {
+            let pnode = ast_get(arena, pcur, L_VALUE)
+            pcur = ast_get(arena, pcur, L_NEXT)
+            pidx += 1
+            if ast_get(arena, pnode, PARAM_IS_SELF) == 0 {
+                let ptype = ast_get(arena, pnode, PARAM_TYPE)
+                if ptype != 0 && hc_type_node_mentions(c, ptype, "Self", 0) {
+                    hc_fail(c, line, col, "trait '" + tname + "' is not object safe: method '" + mname + "' parameter " + str(pidx) + " uses Self; only the self receiver may be Self")
+                    return false
+                }
+            }
+        }
+        let rtype = ast_get(arena, mnode, FN_RET_TYPE)
+        if rtype != 0 && hc_type_node_mentions(c, rtype, "Self", 0) {
+            hc_fail(c, line, col, "trait '" + tname + "' is not object safe: method '" + mname + "' returns Self (or a type mentioning Self); a trait object cannot dispatch to a method whose result type depends on the concrete type")
+            return false
+        }
+        mi += 1
+    }
+    return true
 }
 
 // Resolve an NK_TYPE node to one of the supported type IDs. A missing return
@@ -4980,8 +5113,18 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         return hc_type_of_projection(c, node, ast_line( (*c).arena, node), ast_col( (*c).arena, node))
     }
     if ast_get( (*c).arena, node, TY_KIND) == TK_DYN {
-        hc_fail(c, line, col, "dyn trait objects are not supported in this slice")
-        return HC_TY_ERR
+        let tname = hc_str(c, ast_get( (*c).arena, node, TY_NAME))
+        let dline = ast_line( (*c).arena, node)
+        let dcol = ast_col( (*c).arena, node)
+        let tid = hc_find_trait(c, tname)
+        if tid < 0 {
+            hc_fail(c, dline, dcol, "unknown trait '" + tname + "' in 'dyn " + tname + "'")
+            return HC_TY_ERR
+        }
+        if !hc_dyn_check_object_safe(c, tid, dline, dcol) {
+            return HC_TY_ERR
+        }
+        return hc_ty_dyn(c, tid)
     }
     if ast_get( (*c).arena, node, TY_KIND) == TK_POINTER {
         let pargs = ast_get( (*c).arena, node, TY_ARGS)
@@ -5898,6 +6041,17 @@ unsafe fn hc_timpl_pat_match(c: *mut Compiler, node: Int, base_in: Int, depth: I
         }
         return hc_timpl_pat_match(c, ast_get(arena, args, L_VALUE), (*c).ty_a[base], depth + 1)
     }
+    if tk == TK_DYN {
+        if bk != HC_TY_DYN {
+            return false
+        }
+        let dname = hc_str(c, ast_get(arena, node, TY_NAME))
+        let dtid = hc_find_trait(c, dname)
+        if dtid < 0 {
+            return false
+        }
+        return (*c).ty_a[base] == dtid
+    }
     if tk != TK_NAMED {
         return false
     }
@@ -6115,6 +6269,9 @@ unsafe fn hc_ty_implements_trait(c: *mut Compiler, ty: Int, trait_id: Int, depth
     }
     let rt = hc_ty_resolve(c, ty)
     let k = hc_ty_kind(c, rt)
+    if k == HC_TY_DYN {
+        return (*c).ty_a[rt] == trait_id
+    }
     if k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_INFER {
         var bi = 0
         while bi < hc_ty_bound_count(c, rt) {
@@ -10675,6 +10832,10 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
     }
     if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
         a64_ldr_post_sp(a, 1)
+        if (op == "<" || op == "<=" || op == ">" || op == ">=") && (hc_ty_is_dyn(c, lt) || hc_ty_is_dyn(c, rt)) {
+            hc_fail_node(c, node, "operator '" + op + "' requires matching Int, Float, or String operands, found " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
+            return HC_TY_ERR
+        }
         if lt == HC_TY_STRING && rt == HC_TY_STRING {
             // String equality/order compares bytes through the runtime helpers.
             a64_mov_reg(a, 2, 0)
@@ -10753,7 +10914,7 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
                 hc_fail_node(c, node, "type mismatch: expected " + hc_ty_name(c, lt) + ", found " + hc_ty_name(c, rt))
                 return HC_TY_ERR
             }
-            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt) || hc_ty_is_box(c, lt) || hc_ty_is_map(c, lt) || hc_ty_is_set(c, lt) || hc_ty_is_iter(c, lt)) {
+            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt) || hc_ty_is_box(c, lt) || hc_ty_is_map(c, lt) || hc_ty_is_set(c, lt) || hc_ty_is_iter(c, lt) || hc_ty_is_dyn(c, lt)) {
                 if !hc_ty_eq_ok(c, lt, 0) {
                     hc_fail_node(c, node, "operator '" + op + "' is not defined for " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
                     return HC_TY_ERR
@@ -10806,26 +10967,45 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
 // unknown). The expectation is consumed by typed empty array literals,
 // Option/Result constructors (Option::None, Result::Ok/Err, nested payloads)
 // and propagated into if/else, block, match and constructor payload contexts.
+// Finish an expected-type emission: apply the expected-type-driven
+// concrete-to-trait-object coercion when the expected type is `dyn Trait`.
+unsafe fn hc_emit_expr_expected_done(c: *mut Compiler, node: Int, got: Int, expected_ty: Int) -> Int {
+    if (*c).failed {
+        return got
+    }
+    if got == HC_TY_ERR || got == HC_TY_NEVER {
+        return got
+    }
+    if expected_ty != HC_TY_ERR && hc_ty_is_dyn(c, expected_ty) {
+        let re = hc_ty_resolve(c, expected_ty)
+        let rg = hc_ty_force_resolve(c, got)
+        if rg != re {
+            return hc_emit_dyn_coerce(c, node, rg, re)
+        }
+    }
+    return got
+}
+
 unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     if node != 0 && ast_kind( (*c).arena, node) == NK_EXPR {
         let k = ast_get( (*c).arena, node, EX_KIND)
         if k == EK_ARRAY_LIT {
-            return hc_emit_array_lit(c, node, expected_ty)
+            return hc_emit_expr_expected_done(c, node, hc_emit_array_lit(c, node, expected_ty), expected_ty)
         }
         if k == EK_SET_LIT {
-            return hc_emit_set_lit(c, node, expected_ty)
+            return hc_emit_expr_expected_done(c, node, hc_emit_set_lit(c, node, expected_ty), expected_ty)
         }
         if k == EK_MAP_LIT {
-            return hc_emit_map_lit(c, node, expected_ty)
+            return hc_emit_expr_expected_done(c, node, hc_emit_map_lit(c, node, expected_ty), expected_ty)
         }
         if k == EK_LAMBDA {
-            return hc_emit_lambda(c, node, expected_ty)
+            return hc_emit_expr_expected_done(c, node, hc_emit_lambda(c, node, expected_ty), expected_ty)
         }
         if k == EK_STRUCT_INIT {
-            return hc_emit_struct_lit(c, node, expected_ty)
+            return hc_emit_expr_expected_done(c, node, hc_emit_struct_lit(c, node, expected_ty), expected_ty)
         }
         if k == EK_METHOD_CALL {
-            return hc_emit_method_call(c, node, expected_ty)
+            return hc_emit_expr_expected_done(c, node, hc_emit_method_call(c, node, expected_ty), expected_ty)
         }
         if k == EK_IDENT {
             let nm = hc_str(c, ast_get( (*c).arena, node, EX_STR_VALUE))
@@ -10833,7 +11013,7 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
             if hc_find_local(c, nm) < 0 && hc_find_const(c, nm) < 0 {
                 let gfi = hc_find_gfn(c, nm)
                 if gfi >= 0 {
-                    return hc_emit_generic_fn_value(c, node, gfi, expected_ty)
+                    return hc_emit_expr_expected_done(c, node, hc_emit_generic_fn_value(c, node, gfi, expected_ty), expected_ty)
                 }
                 if nm.contains("::") {
                     var ehead0 = ""
@@ -10841,13 +11021,13 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
                     if hc_path_split(c, nm, addr_of_mut(ehead0), addr_of_mut(etail0)) {
                         let egi0 = hc_find_genum(c, ehead0)
                         if egi0 >= 0 && hc_genum_template_has_variant(c, egi0, etail0) {
-                            return hc_emit_generic_enum_ctor(c, node, nm, 0, expected_ty)
+                            return hc_emit_expr_expected_done(c, node, hc_emit_generic_enum_ctor(c, node, nm, 0, expected_ty), expected_ty)
                         }
                     }
                 }
                 let cnm = hc_canonical_builtin_path(c, nm)
                 if cnm == "Option::None" {
-                    return hc_emit_constructor(c, "Option::None", 0, node, expected_ty)
+                    return hc_emit_expr_expected_done(c, node, hc_emit_constructor(c, "Option::None", 0, node, expected_ty), expected_ty)
                 }
             }
         }
@@ -10857,30 +11037,30 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
                 let nm = hc_str(c, ast_get( (*c).arena, callee, EX_STR_VALUE))
                 let cnm = hc_canonical_builtin_path(c, nm)
                 if cnm == "Option::Some" || cnm == "Option::None" || cnm == "Result::Ok" || cnm == "Result::Err" {
-                    return hc_emit_constructor(c, cnm, ast_get( (*c).arena, node, EX_ARGS), node, expected_ty)
+                    return hc_emit_expr_expected_done(c, node, hc_emit_constructor(c, cnm, ast_get( (*c).arena, node, EX_ARGS), node, expected_ty), expected_ty)
                 }
                 if nm == "Box::new" && hc_builtin_box_available(c) {
-                    return hc_emit_box_value_new(c, node, ast_get( (*c).arena, node, EX_ARGS), expected_ty)
+                    return hc_emit_expr_expected_done(c, node, hc_emit_box_value_new(c, node, ast_get( (*c).arena, node, EX_ARGS), expected_ty), expected_ty)
                 }
                 if nm == "filled_array" && hc_ty_is_array(c, expected_ty) {
-                    return hc_emit_filled_array(c, node, expected_ty)
+                    return hc_emit_expr_expected_done(c, node, hc_emit_filled_array(c, node, expected_ty), expected_ty)
                 }
             }
-            return hc_emit_call(c, node, expected_ty)
+            return hc_emit_expr_expected_done(c, node, hc_emit_call(c, node, expected_ty), expected_ty)
         }
         if expected_ty != HC_TY_ERR {
             if k == EK_IF {
-                return hc_emit_if_expected(c, node, expected_ty)
+                return hc_emit_expr_expected_done(c, node, hc_emit_if_expected(c, node, expected_ty), expected_ty)
             }
             if k == EK_BLOCK {
-                return hc_emit_block_expr_expected(c, node, expected_ty)
+                return hc_emit_expr_expected_done(c, node, hc_emit_block_expr_expected(c, node, expected_ty), expected_ty)
             }
             if k == EK_MATCH {
-                return hc_emit_match_expected(c, node, expected_ty)
+                return hc_emit_expr_expected_done(c, node, hc_emit_match_expected(c, node, expected_ty), expected_ty)
             }
         }
     }
-    return hc_emit_expr(c, node)
+    return hc_emit_expr_expected_done(c, node, hc_emit_expr(c, node), expected_ty)
 }
 
 // Store register `val_reg` into the element at compile-time index `idx` of the
@@ -11322,6 +11502,9 @@ unsafe fn hc_desc_kind_of_type(c: *mut Compiler, ty: Int) -> Int {
     if hc_ty_is_iter(c, ty) {
         return HC_DESC_ITER
     }
+    if hc_ty_is_dyn(c, ty) {
+        return HC_DESC_DYN
+    }
     return HC_DESC_UNIT
 }
 
@@ -11629,6 +11812,13 @@ unsafe fn hc_emit_clone_value(c: *mut Compiler, ty: Int) {
     let clone_kind = hc_ty_kind(c, ty)
     if (clone_kind == HC_TY_STRUCT || clone_kind == HC_TY_ENUM || clone_kind == HC_TY_ARRAY) && hc_ty_contains_polyrec(c, ty, 0) {
         hc_fail(c, 1, 1, "native backend: ensureCloneHelper type is nested too deeply (limit 32); recursive polymorphic recursion is not supported")
+        return
+    }
+    if hc_ty_is_dyn(c, ty) {
+        hc_emit_desc_addr(c, 1, ty)
+        if !hc_emit_helper_call(c, "__hc_rt_clone_value") {
+            return
+        }
         return
     }
     if hc_ty_is_map(c, ty) || hc_ty_is_set(c, ty) || hc_ty_is_iter(c, ty) {
@@ -13703,6 +13893,66 @@ unsafe fn hc_emit_internal_builtin_call(c: *mut Compiler, node: Int, name: Strin
         a64_ldr_off(a, 16, 9, 0)
         a64_add_imm(a, 8, 9, 8)
         a64_blr(a, 16)
+        return HC_TY_INT
+    }
+    if name == "__hc_call_addr1" || name == "__hc_call_addr2" {
+        var want_args = 2
+        if name == "__hc_call_addr2" {
+            want_args = 3
+        }
+        if argc != want_args {
+            hc_fail_node(c, node, name + "() expects " + str(want_args) + " arguments")
+            return HC_TY_ERR
+        }
+        let fnode = ast_get(arena, args, L_VALUE)
+        let ft = hc_emit_expr_expected(c, fnode, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ft != HC_TY_INT && ft != HC_TY_NEVER {
+            hc_fail_node(c, fnode, name + "() function address must be Int bits, found " + hc_ty_name(c, ft))
+            return HC_TY_ERR
+        }
+        let fslot = (*c).nslots
+        (*c).nslots = fslot + 1
+        hc_store_slot(c, fslot, 0)
+        var a0slot = (*c).nslots
+        (*c).nslots = a0slot + 1
+        var a1slot = 0
+        if name == "__hc_call_addr2" {
+            a1slot = (*c).nslots
+            (*c).nslots = a1slot + 1
+        }
+        let n0 = ast_get(arena, args, L_NEXT)
+        let anode0 = ast_get(arena, n0, L_VALUE)
+        let t0 = hc_emit_expr_expected(c, anode0, HC_TY_INT)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if t0 != HC_TY_INT && t0 != HC_TY_NEVER {
+            hc_fail_node(c, anode0, name + "() argument 1 must be Int bits, found " + hc_ty_name(c, t0))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, a0slot, 0)
+        if name == "__hc_call_addr2" {
+            let n1 = ast_get(arena, n0, L_NEXT)
+            let anode1 = ast_get(arena, n1, L_VALUE)
+            let t1 = hc_emit_expr_expected(c, anode1, HC_TY_INT)
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if t1 != HC_TY_INT && t1 != HC_TY_NEVER {
+                hc_fail_node(c, anode1, name + "() argument 2 must be Int bits, found " + hc_ty_name(c, t1))
+                return HC_TY_ERR
+            }
+            hc_store_slot(c, a1slot, 0)
+        }
+        hc_load_slot(c, fslot, 9)
+        hc_load_slot(c, a0slot, 0)
+        if name == "__hc_call_addr2" {
+            hc_load_slot(c, a1slot, 1)
+        }
+        a64_blr(a, 9)
         return HC_TY_INT
     }
     if name == "__hc_initial_sp" {
@@ -16270,7 +16520,7 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     if name == "filled_array" {
         return hc_emit_filled_array(c, node, HC_TY_ERR)
     }
-    if name == "__hc_initial_sp" || name == "__hc_syscall" || name == "__hc_alloc" || name == "__hc_load_u8" || name == "__hc_load_u64" || name == "__hc_store_u8" || name == "__hc_store_u64" || name == "__hc_str_data" || name == "__hc_str_from_buf" || name == "__hc_ok_unit" || name == "__hc_call_fn1" || name == "__hc_call_fn2" {
+    if name == "__hc_initial_sp" || name == "__hc_syscall" || name == "__hc_alloc" || name == "__hc_load_u8" || name == "__hc_load_u64" || name == "__hc_store_u8" || name == "__hc_store_u64" || name == "__hc_str_data" || name == "__hc_str_from_buf" || name == "__hc_ok_unit" || name == "__hc_call_fn1" || name == "__hc_call_fn2" || name == "__hc_call_addr1" || name == "__hc_call_addr2" {
         return hc_emit_internal_builtin_call(c, node, name, args)
     }
     let gfi = hc_find_gfn(c, name)
@@ -16673,6 +16923,12 @@ unsafe fn hc_ty_eq_ok(c: *mut Compiler, ty: Int, depth: Int) -> Bool {
     if k == HC_TY_FUNCTION || k == HC_TY_NEVER || k == HC_TY_ERR || k == HC_TY_ITER {
         return false
     }
+    // Trait objects are dynamically equality-checked: different concrete
+    // payload types compare false, comparable payloads use their eq thunk,
+    // and non-comparable payloads panic at runtime (never at compile time).
+    if k == HC_TY_DYN {
+        return true
+    }
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER {
         return true
     }
@@ -16761,6 +17017,15 @@ unsafe fn hc_emit_eq_slots(c: *mut Compiler, ty: Int, aslot: Int, bslot: Int) {
         a64_fmov_dx(a, 1, 1)
         a64_fcmp(a, 0, 1)
         a64_cset(a, 0, 0) // EQ: ordered equal
+        return
+    }
+    if hc_ty_is_dyn(c, ty) {
+        hc_load_slot(c, aslot, 0)
+        hc_load_slot(c, bslot, 1)
+        hc_emit_desc_addr(c, 2, ty)
+        if !hc_emit_helper_call(c, "__hc_rt_eq_value") {
+            return
+        }
         return
     }
     if hc_ty_is_map(c, ty) || hc_ty_is_set(c, ty) {
@@ -20733,6 +20998,14 @@ unsafe fn hc_emit_recorded_trait_call(c: *mut Compiler, node: Int, recv: Int, ti
     if k == HC_TY_OPAQUE || k == HC_TY_PROJECTION {
         return hc_emit_symbolic_trait_call(c, node, recv, rt, tid, mname, margs, argc, expected_ty)
     }
+    if k == HC_TY_DYN {
+        let dt = (*c).ty_a[hc_ty_resolve(c, rt)]
+        if dt != tid {
+            hc_fail_node(c, node, "type '" + hc_ty_name(c, rt) + "' does not implement trait '" + (*c).trait_names[tid] + "'")
+            return HC_TY_ERR
+        }
+        return hc_emit_dyn_method_call(c, node, recv, rt, mname, margs, argc, expected_ty)
+    }
     var found = -1
     var i = 0
     while i < (*c).timpl_trait.len() {
@@ -20774,6 +21047,12 @@ unsafe fn hc_try_trait_method_prelude(c: *mut Compiler, node: Int, expected_ty: 
     }
     let tpk = hc_peek_expr_type(c, recv)
     let tpk_kind = hc_ty_kind(c, tpk)
+    if tpk_kind == HC_TY_DYN {
+        let rr = hc_emit_dyn_method_call(c, node, recv, tpk, mname, margs, argc, expected_ty)
+        (*c).trait_dispatch_handled = 1
+        (*c).trait_dispatch_ret = rr
+        return
+    }
     if tpk_kind == HC_TY_OPAQUE || tpk_kind == HC_TY_PROJECTION {
         hc_try_trait_method_call(c, node, recv, tpk, mname, margs, argc, expected_ty)
         if (*c).trait_dispatch_handled != 0 {
@@ -22515,6 +22794,463 @@ unsafe fn hc_compile_fn(c: *mut Compiler, fidx: Int) {
 }
 
 // ---------------------------------------------------------------------------
+// Trait objects (dyn Trait)
+// ---------------------------------------------------------------------------
+
+// Instantiate the concrete trait-impl method function for `mname` on payload
+// type `ty`. Returns the function index (compiled later by the main loop).
+unsafe fn hc_dyn_method_fidx(c: *mut Compiler, tid: Int, ty: Int, mname: String, line: Int, col: Int) -> Int {
+    var ti = 0
+    while ti < (*c).timpl_trait.len() {
+        if (*c).timpl_trait[ti] == tid {
+            let m = hc_timpl_match(c, ti, ty, line, col)
+            if m.ok {
+                let mi = hc_find_timpl_template(c, ti, mname)
+                if mi >= 0 {
+                    let b = hc_mt_bind_receiver(c, mi, ty, line, col)
+                    if (*c).failed {
+                        return -1
+                    }
+                    if b.ok {
+                        var iargs: Array<Int> = []
+                        var i = 0
+                        var bad = false
+                        while i < b.impl_args.len() {
+                            let r = hc_ty_force_resolve(c, b.impl_args[i])
+                            if hc_ty_has_unresolved(c, r) {
+                                bad = true
+                                break
+                            }
+                            iargs.push(r)
+                            i += 1
+                        }
+                        if !bad {
+                            var margs: Array<Int> = []
+                            let fidx = hc_instantiate_gmethod(c, mi, iargs, margs, ty, line, col)
+                            if (*c).failed {
+                                return -1
+                            }
+                            if fidx >= 0 {
+                                return fidx
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ti += 1
+    }
+    return -1
+}
+
+// Intern a vtable for (trait id, concrete payload type) and resolve every
+// declared trait method (abstract, override or default) to its concrete
+// implementation function. Method entries follow trait declaration order.
+unsafe fn hc_dyn_vtable_get(c: *mut Compiler, tid: Int, ty: Int, line: Int, col: Int) -> Int {
+    var i = 0
+    while i < (*c).dyn_vt_trait.len() {
+        if (*c).dyn_vt_trait[i] == tid && (*c).dyn_vt_ty[i] == ty {
+            return i
+        }
+        i += 1
+    }
+    let idx = (*c).dyn_vt_trait.len()
+    (*c).dyn_vt_trait.push(tid)
+    (*c).dyn_vt_ty.push(ty)
+    let mstart = (*c).dyn_vt_mfidx.len()
+    (*c).dyn_vt_mstart.push(mstart)
+    let mcount = (*c).trait_m_count[tid]
+    (*c).dyn_vt_mcount.push(mcount)
+    let tms = (*c).trait_m_start[tid]
+    i = 0
+    while i < mcount {
+        let mname = (*c).trait_m_names[tms + i]
+        let fidx = hc_dyn_method_fidx(c, tid, ty, mname, line, col)
+        if (*c).failed {
+            return -1
+        }
+        if fidx < 0 {
+            hc_fail(c, line, col, "internal error: trait object coercion cannot resolve method '" + mname + "' for trait '" + (*c).trait_names[tid] + "' (payload " + hc_ty_name(c, ty) + ")")
+            return -1
+        }
+        (*c).dyn_vt_mfidx.push(fidx)
+        i += 1
+    }
+    return idx
+}
+
+// Expected-type-driven coercion to `dyn Trait`. Concrete payloads are deep
+// cloned into a fresh 16-byte heap cell [vtable, payload]; dyn-to-same-dyn is
+// an identity (value copies happen at the surrounding composite-copy paths),
+// dyn-to-other-dyn is rejected, and missing impls report the reference error.
+unsafe fn hc_emit_dyn_coerce(c: *mut Compiler, node: Int, actual: Int, expected: Int) -> Int {
+    let a = addr_of_mut( (*c).asm)
+    let arena = (*c).arena
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let ra = hc_ty_force_resolve(c, actual)
+    let re = hc_ty_force_resolve(c, expected)
+    if hc_ty_is_dyn(c, ra) {
+        if hc_ty_is_dyn(c, re) && (*c).ty_a[hc_ty_resolve(c, ra)] == (*c).ty_a[hc_ty_resolve(c, re)] {
+            return re
+        }
+        hc_fail_node(c, node, "cannot coerce trait object '" + hc_ty_name(c, ra) + "' to '" + hc_ty_name(c, re) + "'")
+        return HC_TY_ERR
+    }
+    if !hc_ty_is_dyn(c, re) {
+        return ra
+    }
+    let tid = (*c).ty_a[hc_ty_resolve(c, re)]
+    if !hc_ty_implements_trait(c, ra, tid, 0) {
+        hc_fail_node(c, node, "type '" + hc_ty_name(c, ra) + "' does not implement trait '" + (*c).trait_names[tid] + "'; cannot coerce to '" + hc_ty_name(c, re) + "'")
+        return HC_TY_ERR
+    }
+    let kind = hc_ty_kind(c, ra)
+    if kind == HC_TY_OPAQUE || kind == HC_TY_PROJECTION || kind == HC_TY_INFER {
+        // Generic-body validation only. The real monomorphization substitutes
+        // concrete type arguments and builds the matching vtable then.
+        return re
+    }
+    let vi = hc_dyn_vtable_get(c, tid, ra, line, col)
+    if (*c).failed || vi < 0 {
+        return HC_TY_ERR
+    }
+    let payload_slot = (*c).nslots
+    (*c).nslots = payload_slot + 1
+    hc_store_slot(c, payload_slot, 0)
+    a64_mov_imm(a, 0, 16)
+    a64_bl(a, (*c).rt_alloc)
+    let cell_slot = (*c).nslots
+    (*c).nslots = cell_slot + 1
+    hc_store_slot(c, cell_slot, 0)
+    // Deep-clone the payload before storing it into the object cell.
+    hc_load_slot(c, payload_slot, 0)
+    hc_emit_clone_value(c, ra)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    hc_load_slot(c, cell_slot, 1)
+    a64_str_off(a, 0, 1, 8)
+    // Materialize the vtable pointer and store [0] = vtable.
+    let pos = a64_emit_addr_ph(a, 2)
+    (*c).dyn_vt_ref_pos.push(pos)
+    (*c).dyn_vt_ref_idx.push(vi)
+    hc_load_slot(c, cell_slot, 1)
+    a64_str_off(a, 2, 1, 0)
+    hc_load_slot(c, cell_slot, 0)
+    return re
+}
+
+// Resolve a trait method's declared parameter/return types for a dyn receiver.
+unsafe fn hc_dyn_shape(c: *mut Compiler, dyn_ty: Int, tid: Int, mname: String, line: Int, col: Int) -> HcDynShape {
+    var out = HcDynShape { ok: false, slot: -1, params: [], ret: HC_TY_ERR }
+    let tm = hc_trait_find_method(c, tid, mname)
+    if tm < 0 {
+        return out
+    }
+    out.slot = tm - (*c).trait_m_start[tid]
+    let mnode = (*c).trait_m_nodes[tm]
+    let arena = (*c).arena
+    let oldn = (*c).ty_param_names.len()
+    let old_trait = (*c).cur_trait_ctx
+    let old_timpl = (*c).cur_timpl_ctx
+    (*c).cur_trait_ctx = tid + 1
+    (*c).cur_timpl_ctx = -1
+    (*c).ty_param_names.push("Self")
+    (*c).ty_param_types.push(dyn_ty)
+    var ok = true
+    var pcur = ast_get(arena, mnode, FN_PARAMS)
+    while pcur != 0 && ok {
+        let pnode = ast_get(arena, pcur, L_VALUE)
+        pcur = ast_get(arena, pcur, L_NEXT)
+        if ast_get(arena, pnode, PARAM_IS_SELF) == 0 {
+            let pty = hc_type_of(c, ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+            if (*c).failed {
+                ok = false
+            } else if !hc_ty_supported_payload(c, pty) {
+                hc_fail_node(c, pnode, "unsupported parameter type " + hc_ty_name(c, pty) + " for method '" + mname + "'")
+                ok = false
+            } else {
+                out.params.push(pty)
+            }
+        }
+    }
+    if ok {
+        out.ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
+        if (*c).failed {
+            ok = false
+        }
+    }
+    hc_pop_type_env(c, oldn)
+    (*c).cur_trait_ctx = old_trait
+    (*c).cur_timpl_ctx = old_timpl
+    out.ok = ok
+    return out
+}
+
+// Dynamic dispatch through the receiver's vtable. The payload is loaded from
+// the object cell into x0 (matching the concrete method ABI, including Float
+// payloads since hc passes all scalar words in x registers); arguments use
+// x1..x7 and the usual 16-byte outgoing slots beyond eight parameters.
+unsafe fn hc_emit_dyn_method_call(c: *mut Compiler, node: Int, recv: Int, dyn_ty: Int, mname: String, margs: Int, argc: Int, expected_ty: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let line = ast_line(arena, node)
+    let col = ast_col(arena, node)
+    let rt = hc_ty_resolve(c, dyn_ty)
+    let tid = (*c).ty_a[rt]
+    let shape = hc_dyn_shape(c, rt, tid, mname, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !shape.ok {
+        hc_fail_node(c, node, "no method '" + mname + "' on trait object '" + hc_ty_name(c, rt) + "' (only methods declared by trait '" + (*c).trait_names[tid] + "' can be called dynamically)")
+        return HC_TY_ERR
+    }
+    if argc != shape.params.len() {
+        hc_fail_node(c, node, "method '" + mname + "' expects " + str(shape.params.len()) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    if expected_ty != HC_TY_ERR {
+        let _u = hc_ty_unify(c, expected_ty, shape.ret)
+    }
+    let total = 1 + argc
+    let base = (*c).nslots
+    (*c).nslots = base + total
+    let rty = hc_emit_expr_expected(c, recv, rt)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if !hc_ty_can_assign(c, rty, rt) && rty != HC_TY_NEVER {
+        hc_fail_node(c, recv, "method '" + mname + "' receiver type mismatch: expected " + hc_ty_name(c, rt) + ", found " + hc_ty_name(c, rty))
+        return HC_TY_ERR
+    }
+    hc_store_slot(c, base, 0)
+    var cur = margs
+    var k = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = hc_ty_force_resolve(c, shape.params[k])
+        let aty = hc_emit_expr_expected(c, anode, pty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        let pty2 = hc_ty_force_resolve(c, shape.params[k])
+        if !hc_ty_can_assign(c, aty, pty2) && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "argument " + str(k + 1) + " of method '" + mname + "': expected " + hc_ty_name(c, pty2) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, base + 1 + k, 0)
+        k += 1
+    }
+    let vtoff = (4 + shape.slot) * 8
+    if total <= 8 {
+        hc_load_slot(c, base, 9)
+        a64_ldr_off(a, 0, 9, 8)
+        var i = 0
+        while i < argc {
+            hc_load_slot(c, base + 1 + i, i + 1)
+            i += 1
+        }
+        hc_load_slot(c, base, 9)
+        a64_ldr_off(a, 9, 9, 0)
+        a64_ldr_off(a, 16, 9, vtoff)
+        a64_blr(a, 16)
+    } else {
+        var j = total - 1
+        while j >= 8 {
+            hc_load_slot(c, base + j, 0)
+            a64_str_pre_sp(a, 0)
+            j -= 1
+        }
+        hc_load_slot(c, base, 9)
+        a64_ldr_off(a, 0, 9, 8)
+        var r = 1
+        while r < 8 {
+            hc_load_slot(c, base + r, r)
+            r += 1
+        }
+        hc_load_slot(c, base, 9)
+        a64_ldr_off(a, 9, 9, 0)
+        a64_ldr_off(a, 16, 9, vtoff)
+        a64_blr(a, 16)
+        a64_mov_imm(a, 16, (total - 8) * 16)
+        a64_add_sp_reg(a, 16)
+    }
+    return hc_ty_force_resolve(c, shape.ret)
+}
+
+unsafe fn hc_dyn_put64(c: *mut Compiler, v: Int) {
+    var i = 0
+    while i < 8 {
+        (*c).dyn_vt_blob += A64_BYTE_CHARS[ (v >>(i * 8)) & 255]
+        i += 1
+    }
+}
+
+// Emit one tail-call thunk per unique concrete payload type: clone thunk
+// (calls the descriptor clone helper), equality thunk (0 when the payload is
+// not equality-comparable) and str thunk (0 when the payload is not
+// printable). Helpers are already compiled, so the thunk tail-branches
+// directly to their code offsets.
+unsafe fn hc_dyn_ensure_thunks(c: *mut Compiler) {
+    let a = addr_of_mut( (*c).asm)
+    var vi = 0
+    while vi < (*c).dyn_vt_ty.len() {
+        let ty = (*c).dyn_vt_ty[vi]
+        var found = false
+        var ci = 0
+        while ci < (*c).dyn_clone_thunk_ty.len() {
+            if (*c).dyn_clone_thunk_ty[ci] == ty {
+                found = true
+            }
+            ci += 1
+        }
+        if !found {
+            let hf = hc_find_func(c, "__hc_rt_clone_value")
+            if hf < 0 {
+                hc_fail(c, 1, 1, "internal error: missing runtime helper '__hc_rt_clone_value' for dyn Trait")
+                return
+            }
+            let off = a64_here(a)
+            hc_emit_desc_addr(c, 1, ty)
+            a64_b(a, (*c).fn_code[hf])
+            (*c).dyn_clone_thunk_ty.push(ty)
+            (*c).dyn_clone_thunk_off.push(off)
+        }
+        found = false
+        ci = 0
+        while ci < (*c).dyn_eq_thunk_ty.len() {
+            if (*c).dyn_eq_thunk_ty[ci] == ty {
+                found = true
+            }
+            ci += 1
+        }
+        if !found {
+            if hc_ty_eq_ok(c, ty, 0) {
+                let hf = hc_find_func(c, "__hc_rt_eq_value")
+                if hf < 0 {
+                    hc_fail(c, 1, 1, "internal error: missing runtime helper '__hc_rt_eq_value' for dyn Trait")
+                    return
+                }
+                let off = a64_here(a)
+                hc_emit_desc_addr(c, 2, ty)
+                a64_b(a, (*c).fn_code[hf])
+                (*c).dyn_eq_thunk_ty.push(ty)
+                (*c).dyn_eq_thunk_off.push(off)
+            } else {
+                (*c).dyn_eq_thunk_ty.push(ty)
+                (*c).dyn_eq_thunk_off.push(-1)
+            }
+        }
+        found = false
+        ci = 0
+        while ci < (*c).dyn_str_thunk_ty.len() {
+            if (*c).dyn_str_thunk_ty[ci] == ty {
+                found = true
+            }
+            ci += 1
+        }
+        if !found {
+            if hc_ty_format_direct_ok(c, ty) && !hc_ty_contains_pointer(c, ty, 0) {
+                let hf = hc_find_func(c, "__hc_rt_format_value")
+                if hf < 0 {
+                    hc_fail(c, 1, 1, "internal error: missing runtime helper '__hc_rt_format_value' for dyn Trait")
+                    return
+                }
+                let off = a64_here(a)
+                hc_emit_desc_addr(c, 1, ty)
+                a64_b(a, (*c).fn_code[hf])
+                (*c).dyn_str_thunk_ty.push(ty)
+                (*c).dyn_str_thunk_off.push(off)
+            } else {
+                (*c).dyn_str_thunk_ty.push(ty)
+                (*c).dyn_str_thunk_off.push(-1)
+            }
+        }
+        vi += 1
+    }
+}
+
+// Materialize all vtable blobs in the data pool and patch every coercion's
+// vtable-address placeholder. Layout: [type id, clone thunk, eq thunk,
+// str thunk, method entries...] as 64-bit absolute addresses/ids.
+unsafe fn hc_dyn_finalize_vtables(c: *mut Compiler) {
+    let n = (*c).dyn_vt_trait.len()
+    if n == 0 {
+        return
+    }
+    while (*c).dyn_vt_doff.len() > 0 {
+        let _x = (*c).dyn_vt_doff.pop()
+    }
+    (*c).dyn_vt_blob = ""
+    var total = 0
+    var i = 0
+    while i < n {
+        (*c).dyn_vt_doff.push(total)
+        total += 8 * (4 + (*c).dyn_vt_mcount[i])
+        i += 1
+    }
+    i = 0
+    while i < n {
+        hc_dyn_put64(c, (*c).dyn_vt_ty[i])
+        var ty = (*c).dyn_vt_ty[i]
+        var thoff = 0
+        var ci = 0
+        while ci < (*c).dyn_clone_thunk_ty.len() {
+            if (*c).dyn_clone_thunk_ty[ci] == ty {
+                thoff = (*c).dyn_clone_thunk_off[ci]
+            }
+            ci += 1
+        }
+        hc_dyn_put64(c, A64_ELF_BASE + A64_HDR_SIZE + thoff)
+        thoff = -1
+        ci = 0
+        while ci < (*c).dyn_eq_thunk_ty.len() {
+            if (*c).dyn_eq_thunk_ty[ci] == ty {
+                thoff = (*c).dyn_eq_thunk_off[ci]
+            }
+            ci += 1
+        }
+        if thoff >= 0 {
+            hc_dyn_put64(c, A64_ELF_BASE + A64_HDR_SIZE + thoff)
+        } else {
+            hc_dyn_put64(c, 0)
+        }
+        thoff = -1
+        ci = 0
+        while ci < (*c).dyn_str_thunk_ty.len() {
+            if (*c).dyn_str_thunk_ty[ci] == ty {
+                thoff = (*c).dyn_str_thunk_off[ci]
+            }
+            ci += 1
+        }
+        if thoff >= 0 {
+            hc_dyn_put64(c, A64_ELF_BASE + A64_HDR_SIZE + thoff)
+        } else {
+            hc_dyn_put64(c, 0)
+        }
+        let ms = (*c).dyn_vt_mstart[i]
+        var j = 0
+        while j < (*c).dyn_vt_mcount[i] {
+            let fidx = (*c).dyn_vt_mfidx[ms + j]
+            hc_dyn_put64(c, A64_ELF_BASE + A64_HDR_SIZE + (*c).fn_code[fidx])
+            j += 1
+        }
+        i += 1
+    }
+    let a = addr_of_mut( (*c).asm)
+    let base = a64_add_data(a, (*c).dyn_vt_blob)
+    var ri = 0
+    while ri < (*c).dyn_vt_ref_pos.len() {
+        let vi = (*c).dyn_vt_ref_idx[ri]
+        a64_patch_data_ref(a, (*c).dyn_vt_ref_pos[ri], base + (*c).dyn_vt_doff[vi])
+        ri += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Whole-program build
 // ---------------------------------------------------------------------------
 
@@ -22739,6 +23475,16 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
             return false
         }
         i += 1
+    }
+    // Materialize trait-object thunks/vtables now that every function offset
+    // (including the appended dyn runtime helpers) is known.
+    hc_dyn_ensure_thunks(c)
+    if (*c).failed {
+        return false
+    }
+    hc_dyn_finalize_vtables(c)
+    if (*c).failed {
+        return false
     }
     // Patch top-level function-value code addresses now that all function
     // offsets are known.
@@ -23145,6 +23891,84 @@ fn hc_source_uses_collections(src: String) -> Bool {
     return false
 }
 
+// True when the merged user source contains the contextual `dyn` type
+// keyword outside strings and comments. Such programs receive the trait-object
+// runtime extension (which is a superset of the collection extension);
+// dyn-free programs keep the baseline runtime bytes unchanged.
+fn hc_source_uses_dyn(src: String) -> Bool {
+    let n = src.len()
+    var i = 0
+    var in_line = false
+    var in_block = false
+    var in_str = false
+    while i < n {
+        let ch = src[i]
+        if in_line {
+            if ch == "\n" {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if ch == "\\" {
+                i += 2
+                continue
+            }
+            if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "/" && i + 1 < n {
+            let nxt = src[i + 1]
+            if nxt == "/" {
+                in_line = true
+                i += 2
+                continue
+            }
+            if nxt == "*" {
+                in_block = true
+                i += 2
+                continue
+            }
+        }
+        if ch == "\"" {
+            in_str = true
+            i += 1
+            continue
+        }
+        if (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch == "_" {
+            var j = i + 1
+            while j < n {
+                let cj = src[j]
+                if (cj >= "A" && cj <= "Z") || (cj >= "a" && cj <= "z") || (cj >= "0" && cj <= "9") || cj == "_" {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if src.slice(i, j) == "dyn" {
+                return true
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
 fn main() -> Int {
     let argv = args()
     var input = ""
@@ -23266,7 +24090,9 @@ fn main() -> Int {
     } else {
         merged += HC_RUNTIME_SRC
         merged += "\n"
-        if hc_source_uses_collections(merged) {
+        if hc_source_uses_dyn(merged) {
+            merged += HC_RUNTIME_EXT_DYN_COLLECTION_SRC
+        } else if hc_source_uses_collections(merged) {
             merged += HC_RUNTIME_EXT_COLLECTION_SRC
         } else {
             merged += HC_RUNTIME_EXT_SRC
@@ -23422,6 +24248,21 @@ fn main() -> Int {
         desc_ref_slot: [],
         desc_blob: "",
         desc_names: "",
+        dyn_vt_trait: [],
+        dyn_vt_ty: [],
+        dyn_vt_mstart: [],
+        dyn_vt_mcount: [],
+        dyn_vt_mfidx: [],
+        dyn_vt_ref_pos: [],
+        dyn_vt_ref_idx: [],
+        dyn_vt_doff: [],
+        dyn_clone_thunk_ty: [],
+        dyn_clone_thunk_off: [],
+        dyn_eq_thunk_ty: [],
+        dyn_eq_thunk_off: [],
+        dyn_str_thunk_ty: [],
+        dyn_str_thunk_off: [],
+        dyn_vt_blob: "",
         eq_active: [],
         fmt_ptr_active: [],
         set_elem_active: [],

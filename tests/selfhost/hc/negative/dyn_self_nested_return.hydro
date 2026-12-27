@@ -1,0 +1,4 @@
+trait T { fn f(self) -> Option<Self> }
+struct A { x: Int }
+impl T for A { fn f(self) -> Option<Self> { Option::Some(self) } }
+fn main() -> Int { let d: dyn T = A { x: 1 }; 0 }

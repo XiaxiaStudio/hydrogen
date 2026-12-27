@@ -36,10 +36,24 @@ check-corpus inputs:
     qualified, nested, in fields/aliases/signatures) with associated bounds;
     negative diagnostics for missing/extra methods, signature mismatches,
     bound violations, ambiguous methods/associated types, duplicate impls,
-    unknown traits, and recursive associated types. Supertraits, generic trait
-    declarations, associated type defaults and `dyn Trait` objects remain
-    deferred (the shared parser rejects the first three; hc rejects `dyn Trait`
-    with an explicit unsupported diagnostic) and are covered by negative tests.
+    unknown traits, and recursive associated types.
+  * fixtures cover `dyn Trait` trait objects: expected-type-driven coercion
+    in lets/vars/assignments/arguments/returns/fields/enum payloads/arrays/
+    Options/Results/Maps/Boxes/closures/function values/raw pointers; vtable
+    dispatch with defaults, overrides and generic bounds/impls; methods taking
+    or returning dyn values (including >8 arguments and Float payloads);
+    recursive and nested dyn values; deep-clone/value semantics; dynamic
+    equality (different concrete types false, structural comparison for
+    comparable payloads, controlled panic/exit 101 for same-type non-comparable
+    payloads); formatting (including `<unprintable>` payloads); Map/Set/Array
+    operations and GC stress. Negative diagnostics cover object safety
+    (associated types, generic methods, Self parameters/returns), unknown/
+    non-trait targets, trait-as-type, missing impl/cross-trait coercion,
+    inherent/other-trait/static calls, ordering, Map keys, dyn impl targets and
+    receiver mutation. Supertraits, generic trait declarations, associated type
+    defaults, and `const dyn Trait` remain deferred (the shared parser rejects
+    the first three; hc constants remain limited to Int/Bool/String), as do the
+    builtin Channel/allocator hooks used by some upstream fixtures.
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
     adjacent `.needle` file (used for self/immutability, alias,

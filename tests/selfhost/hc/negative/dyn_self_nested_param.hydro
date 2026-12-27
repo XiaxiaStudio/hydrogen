@@ -1,0 +1,4 @@
+trait T { fn f(self, xs: Array<Self>) -> Int }
+struct A { x: Int }
+impl T for A { fn f(self, xs: Array<Self>) -> Int { self.x } }
+fn main() -> Int { let d: dyn T = A { x: 1 }; 0 }

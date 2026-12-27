@@ -1,0 +1,4 @@
+trait Show { fn show(self) -> String }
+struct Plain { x: Int }
+struct Holder { d: dyn Show }
+fn main() -> Int { let h = Holder { d: Plain { x: 1 } }; 0 }

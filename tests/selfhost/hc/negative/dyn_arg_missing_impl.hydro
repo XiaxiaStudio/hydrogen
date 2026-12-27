@@ -1,0 +1,4 @@
+trait Show { fn show(self) -> String }
+struct Plain { x: Int }
+fn take(d: dyn Show) -> String { d.show() }
+fn main() -> Int { take(Plain { x: 1 }) }

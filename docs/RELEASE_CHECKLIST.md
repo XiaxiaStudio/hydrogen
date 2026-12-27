@@ -3,6 +3,15 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.11 M2：dyn Trait 对象（2026-12-27）
+
+- [x] 版本号同步 `1.4.10` → `1.4.11`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：dyn Trait（vtable/coercion/全位置/动态分发/深克隆/GC/相等含受控 panic/格式化/对象安全）；4 正 +27 负夹具；`hc.hydro` 24415 行、`hc_runtime_src.hydro` 28 行/160.3KB。
+- [x] 验证：`run_hc_checks.py` **1141/1141**；fmt selfhost/src+tests/selfhost/hc 365（全仓 1219）；M1 全语料 **1215/1215**；`run_tests.py` 618/618；check_dump 同 sha `6a8862b8…`（1,968,723 B，stage0/stage1 一致，330/330+1215/1215）；fixpoint hc1==hc2==hc3（2,512,265 B sha `8dbb2990…`，≈81–83s；绝对路径自编译 83.46s 同 sha）；官方 stage0+stage1 门禁通过。
+- [x] 上游 dyn 运行夹具 3/4（value_semantics 受 Channel 阻断）匹配、13/13 dyn compile_fail needles 匹配；上游 trait 12/13。
+- [ ] 发布：`v1.4.11` tag 触发 npm 1.4.11 provenance + GitHub Release（待验证）。
+- [ ] registry 安装验证：待 `v1.4.11` 发布后执行。
+
 ## 1.4.10 M2：静态 traits/关联类型 + a64 代码缓冲（2026-12-27）
 
 - [x] 版本号同步 `1.4.9` → `1.4.10`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

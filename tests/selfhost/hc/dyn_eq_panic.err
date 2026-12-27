@@ -1,0 +1,1 @@
+panic: cannot compare trait objects: concrete payload type is not equality-comparable

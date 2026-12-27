@@ -1,0 +1,21 @@
+// Comparing trait objects with different concrete payload types is false;
+// comparing the same non-equality-comparable concrete payload type panics
+// with the controlled runtime diagnostic and exit code 101.
+
+trait Show { fn show(self) -> String }
+
+struct WithFn { f: fn (Int) -> Int, n: Int }
+struct Plain { n: Int }
+
+impl Show for WithFn { fn show(self) -> String { "wf" + str(self.n) } }
+impl Show for Plain { fn show(self) -> String { "p" + str(self.n) } }
+
+fn main() -> Int {
+    let a: dyn Show = WithFn { f: |x: Int| x + 1, n: 1 }
+    let b: dyn Show = WithFn { f: |x: Int| x + 2, n: 2 }
+    let p: dyn Show = Plain { n: 3 }
+    println("{}", a == p)
+    println("{}", a == a)
+    println("unreachable")
+    0
+}

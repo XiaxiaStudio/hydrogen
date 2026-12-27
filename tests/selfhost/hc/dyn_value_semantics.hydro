@@ -1,0 +1,163 @@
+// dyn Trait values: coercion/storage copies deep-clone trait objects and
+// payloads; equality is structural for comparable payloads and false for
+// different concrete types; formatting recursively renders payloads and uses
+// <unprintable> for unprintable payloads.
+
+trait Counter { fn get(self) -> Int }
+trait Show { fn show(self) -> String }
+
+struct Cell { value: Int }
+struct Pair { a: Int, b: Int }
+struct WithFn { f: fn (Int) -> Int, n: Int }
+struct Ptr { p: *const Int }
+struct Holder { item: dyn Counter }
+struct Nested { inner: dyn Counter }
+struct Wrap<T> { v: T }
+enum Boxed { One(dyn Counter), Two(dyn Counter, Int), Empty }
+
+impl Counter for Cell { fn get(self) -> Int { self.value } }
+impl Counter for Pair { fn get(self) -> Int { self.a + self.b } }
+impl Counter for Int { fn get(self) -> Int { self } }
+impl Counter for WithFn { fn get(self) -> Int { self.n } }
+impl Counter for Ptr { fn get(self) -> Int { 99 } }
+impl Counter for Holder { fn get(self) -> Int { self.item.get() + 100 } }
+impl Counter for Nested { fn get(self) -> Int { self.inner.get() * 2 } }
+impl <T: Counter> Counter for Wrap<T> { fn get(self) -> Int { self.v.get() + 1 } }
+impl Show for Cell { fn show(self) -> String { "C" + str(self.value) } }
+impl Show for Pair { fn show(self) -> String { "P" + str(self.a) + "," + str(self.b) } }
+impl Show for Int { fn show(self) -> String { "I" + str(self) } }
+impl Show for Nested { fn show(self) -> String { "N(" + str(self.inner.get()) + ")" } }
+
+fn test_value_copies() {
+    var c = Cell { value: 1 }
+    let d: dyn Counter = c
+    c.value = 9
+    println("{} {}", d.get(), c.value)
+
+    var b: Box<dyn Counter> = Box::new(Cell { value: 10 })
+    let bcopy = b
+    let got = b.get()
+    b.set(Cell { value: 20 })
+    println("{} {} {}", b.get().get(), bcopy.get().get(), got.get())
+    println("{}", bcopy)
+
+    var holder = Holder { item: Pair { a: 1, b: 2 } }
+    let saved = holder.item
+    holder.item = Pair { a: 3, b: 4 }
+    println("{} {} {}", saved.get(), holder.item.get(), holder.get())
+
+    var arr: Array<dyn Counter> = [Cell { value: 1 }, Pair { a: 2, b: 3 }, 4]
+    let first = arr[0]
+    arr[0] = Cell { value: 100 }
+    let a0 = arr[0]
+    println("{} {} {}", first.get(), a0.get(), arr.len())
+
+    let opt: Option<dyn Counter> = Option::Some(Pair { a: 5, b: 6 })
+    let unwrapped = opt.unwrap()
+    let mapped = opt.map(|x: dyn Counter| x.get() * 2)
+    println("{} {} {}", opt.is_some(), unwrapped.get(), mapped.unwrap())
+    let optd: Option<dyn Counter> = opt.map(|x: dyn Counter| x)
+    println("{}", optd.unwrap().get())
+    let res: Result<dyn Counter, String> = Result::Ok(Cell { value: 8 })
+    let okval = res.unwrap()
+    println("{}", okval.get())
+    let reserr: Result<String, dyn Counter> = Result::Err(Pair { a: 2, b: 5 })
+    println("{}", reserr.unwrap_err().get())
+
+    let m: Map<String, dyn Counter> = Map { "a": Cell { value: 7 }, "b": Pair { a: 1, b: 1 } }
+    var mcell = Cell { value: 1 }
+    var m2: Map<String, dyn Counter> = Map { "k": mcell }
+    mcell.value = 50
+    println("{} {}", m["a"].get(), m2["k"].get())
+    m2.insert("k", Cell { value: 2 })
+    println("{} {} {}", m2["k"].get(), m2.len(), m.len())
+
+    var cap = Cell { value: 5 }
+    let dyn_cap: dyn Counter = cap
+    cap.value = 6
+    let f = |n: Int| dyn_cap.get() + n
+    println("{}", f(10))
+    let idfn = |x: dyn Counter| x
+    let idc = idfn(Cell { value: 11 })
+    println("{}", idc.get())
+
+}
+
+fn test_formatting() {
+    let fcell: dyn Counter = Cell { value: 3 }
+    let fpair: dyn Counter = Pair { a: 1, b: 2 }
+    let fint: dyn Counter = 12
+    println("{} | {} | {}", fcell, fpair, fint)
+    let wf: dyn Counter = WithFn { f: |x: Int| x + 1, n: 4 }
+    println("{}", wf)
+    println("{}", str(wf.get()))
+    let pd: dyn Counter = Ptr { p: 0 as *const Int }
+    println("{}", pd)
+    let wd: dyn Counter = Wrap { v: Pair { a: 2, b: 3 } }
+    println("{}", wd)
+    let hd: dyn Counter = Holder { item: Cell { value: 4 } }
+    println("{}", hd)
+    let nd: dyn Counter = Nested { inner: Pair { a: 1, b: 5 } }
+    println("{}", nd)
+
+}
+
+fn test_equality() {
+    let a: dyn Counter = Cell { value: 1 }
+    let b1: dyn Counter = Cell { value: 1 }
+    let b2: dyn Counter = Cell { value: 2 }
+    let p: dyn Counter = Pair { a: 1, b: 1 }
+    println("{} {} {} {}", a == b1, a == b2, a == p, a != p)
+    let h1: dyn Counter = Holder { item: Cell { value: 4 } }
+    let h2: dyn Counter = Holder { item: Cell { value: 4 } }
+    let h3: dyn Counter = Holder { item: Cell { value: 5 } }
+    let h4: dyn Counter = Holder { item: Pair { a: 1, b: 3 } }
+    println("{} {} {} {}", h1 == h2, h1 == h3, h1 == h4, h1)
+    let n1: dyn Counter = Nested { inner: Cell { value: 6 } }
+    let n2: dyn Counter = Nested { inner: Cell { value: 6 } }
+    let n3: dyn Counter = Nested { inner: Pair { a: 1, b: 5 } }
+    println("{} {} {} {}", n1 == n2, n1 == n3, n1.get(), n3.get())
+    let w1: dyn Counter = Wrap { v: 5 }
+    let w2: dyn Counter = Wrap { v: 5 }
+    let w3: dyn Counter = Wrap { v: 6 }
+    println("{} {} {}", w1 == w2, w1 == w3, w1.get())
+
+    let o1: Option<dyn Counter> = Option::Some(Cell { value: 1 })
+    let o2: Option<dyn Counter> = Option::Some(Cell { value: 1 })
+    let o3: Option<dyn Counter> = Option::Some(Pair { a: 0, b: 1 })
+    println("{} {}", o1 == o2, o1 == o3)
+    let r1: Result<dyn Counter, String> = Result::Ok(Cell { value: 2 })
+    let r2: Result<dyn Counter, String> = Result::Ok(Cell { value: 2 })
+    let r3: Result<dyn Counter, String> = Result::Ok(Pair { a: 1, b: 1 })
+    println("{} {} {}", r1 == r2, r1 == r3, r1)
+
+    let ar1: Array<dyn Counter> = [Cell { value: 1 }, Pair { a: 2, b: 3 }, 4]
+    let ar2: Array<dyn Counter> = [Cell { value: 1 }, Pair { a: 2, b: 3 }, 4]
+    let ar3: Array<dyn Counter> = [Cell { value: 1 }, Pair { a: 2, b: 4 }, 4]
+    println("{} {} {}", ar1 == ar2, ar1 == ar3, ar1)
+    let mm1: Map<String, dyn Counter> = Map { "a": Cell { value: 1 }, "b": Pair { a: 2, b: 3 } }
+    let mm2: Map<String, dyn Counter> = Map { "a": Cell { value: 1 }, "b": Pair { a: 2, b: 3 } }
+    let mm3: Map<String, dyn Counter> = Map { "a": Cell { value: 1 }, "b": Pair { a: 2, b: 4 } }
+    println("{} {} {}", mm1 == mm2, mm1 == mm3, mm1)
+    let s1: Set<dyn Counter> = Set { Cell { value: 1 }, Pair { a: 1, b: 1 } }
+    let s2: Set<dyn Counter> = Set { Pair { a: 1, b: 1 }, Cell { value: 1 } }
+    let s3: Set<dyn Counter> = Set { Cell { value: 1 }, Cell { value: 2 } }
+    println("{} {} {} {}", s1 == s2, s1.contains(Cell { value: 1 }), s1.contains(Pair { a: 1, b: 1 }), s1 == s3)
+    println("{}", s1)
+
+    let e1: Boxed = Boxed::One(Cell { value: 6 })
+    let e2: Boxed = Boxed::One(Cell { value: 6 })
+    let e3: Boxed = Boxed::One(Pair { a: 1, b: 5 })
+    println("{} {} {} {}", e1 == e2, e1 == e3, e1, e3)
+
+    let c1: dyn Show = Cell { value: 1 }
+    let c2: dyn Show = 1
+    println("{}", c1 == c2)
+}
+
+fn main() -> Int {
+    test_value_copies()
+    test_formatting()
+    test_equality()
+    0
+}

@@ -1,0 +1,37 @@
+A10 A10 Balias
+A11 A1 Btwo
+A1;Bb;I3;F2.5;s;
+A2;Bthree;I4;
+A5
+true
+A6
+Berr
+A7 Beight
+A12 B13
+A9
+Bnew
+B15
+B16
+A17
+B18 3
+W(A19)
+W(I20)
+W(Bnested) W(I21)
+A10 W(Bnested)
+A22 dummy:B23
+A24#
+A25/A25
+2 (Bm)
+Bsome?
+[A2][A2] [A2] [A2][A2]
+[A3]
+N1->A9
+BA4-5 made:BA4-1
+A3+Bb 7.5
+F1.5+A1 3
+A1 3 A1 I7
+155
+T1:30 | T2:30
+1->2->A3
+A31
+A32/A32

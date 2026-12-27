@@ -1,0 +1,6 @@
+trait Show { fn show(self) -> String }
+impl Show for Int { fn show(self) -> String { str(self) } }
+fn main() -> Int {
+    let m: Map<dyn Show, Int> = Map {}
+    0
+}

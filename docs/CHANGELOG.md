@@ -2,6 +2,19 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.11 M2 语言扩展：dyn Trait 对象（vtable/coercion/值语义/相等/格式化/对象安全）（2026-12-27）
+
+### Added / Changed
+
+- **dyn Trait 类型与强制转换**：`HC_TY_DYN`；`dyn Trait` 可用于局部/var/赋值/参数/返回/struct 字段/枚举负载/Array/Option/Result/Map/Set/Box/别名/泛型实参/裸指针/闭包/函数值/嵌套组合；期望类型驱动 coercion 把具体 payload 深克隆进 16 字节 GC cell `[vtable,payload]`；同 dyn 恒等；跨 dyn 与缺 impl 诊断；泛型 bound 与包装 payload（`Wrap<T>`/`Box<T>` 等）支持。
+- **vtable 与动态分发**：按 `(trait, concrete)` 内联 `[type id, clone/eq/str thunks, 方法表]`；动态调用支持 default/override 方法、收/返 dyn、`Array<dyn>`、>8 参数栈传递、Float payload、空 trait、多 trait 同名方法、链式 dyn 返回、裸指针接收者、泛型 `T=dyn`；新增内部 `__hc_call_addr1/__hc_call_addr2`。
+- **值语义/GC/相等/格式化**：dyn 纳入复合 clone 与描述符 kind 15，深拷贝贯穿 struct/enum/Array/Option/Result/Map/Set/Box/字段/get/set/闭包捕获；`HC_RUNTIME_EXT_DYN_COLLECTION_SRC` 仅源码含 dyn 关键字（字符串/注释外）时附加（普通程序与 `check_dump` 保持 baseline 字节）；相等：不同 concrete type false、同类型可比较按结构相等（含嵌套 dyn）、不可比较同类型受控 panic `cannot compare trait objects: concrete payload type is not equality-comparable`（exit 101）；格式化 payload 递归、`<unprintable>`、函数字段、嵌套 dyn。
+- **对象安全/误用诊断**：关联类型、泛型方法、Self 参数/返回/嵌套、未知/非 trait、trait-as-type、coercion、方法可见性、ordering、Map key、impl 目标、接收者变异；诊断位置指向 `dyn` token。
+- **测试**：4 正夹具（dyn_dispatch、dyn_value_semantics、dyn_eq_panic、dyn_gc_stress）+ 27 负夹具；`run_hc_checks.py` **1141/1141**（1067+4×5+27×2）；fmt selfhost/src+tests/selfhost/hc **365**、全仓 **1219**；M1 全语料 **1215/1215**（lexer 21/21、parser 4/4、AST 4/4、check 330+1215）；`run_tests.py` 618/618。上游 dyn 运行夹具 `dyn_trait_basic`/`dyn_trait_advanced`/`dyn_trait_eq_panic` 匹配参考（`dyn_trait_value_semantics` 受未支持 `Channel` 阻断）；13/13 dyn compile_fail needles 匹配；上游 trait 运行夹具 12/13（set_elements 受 const Set 影响）；broader trait/dyn/assoc/allocator compile_fail 39 项匹配 33（剩余 Allocator hooks 与 generic_trait_method_arg_mismatch 诊断差异）。
+- **自编译/前端**：`check_dump` 不变 **1,968,723 B、sha256 `6a8862b8…`**（stage0/stage1 一致；330+1215 差分通过）；自编译 fixpoint 由 1.4.10 fixpoint g1（`ef1d25eb…`）引导：**hc1==hc2==hc3 2,512,265 B、sha256 `8dbb2990b2e029f543c46c7e6b88f0642572e380e2cb473e77fc535f6f1bbcff`**（≈81–83s；绝对路径自编译 83.46s 产同 sha）；官方 `run_hc_frontend_checks.py --with-stage1` 全通过。
+- **限制**：`const dyn Trait` 不支持（常量仅 Int/Bool/String；参考接受，hc 报专用错误）；supertraits、泛型 trait 声明、关联类型默认值仍 parser 拒绝；Allocator/global_allocator hooks 未支持；`Channel` 内建未支持致 `dyn_trait_value_semantics` 未编译；`generic_trait_method_arg_mismatch` 因泛型 impl body 提前校验诊断不同；const Set/Map、FFI/线程、CLI/工具链、x86_64/Windows、M3 与既有保守 GC/指针布局/预编译二进制为 C++ 参考等限制不变。
+- 发布：待 `v1.4.11` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.10 M2 语言扩展：静态 traits/impl/泛型约束/关联类型（2026-12-27）
 
 ### Added / Changed

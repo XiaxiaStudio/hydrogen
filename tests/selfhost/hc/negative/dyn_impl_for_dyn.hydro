@@ -1,0 +1,3 @@
+trait Show { fn show(self) -> String }
+impl Show for dyn Show { fn show(self) -> String { "dyn" } }
+fn main() -> Int { 0 }

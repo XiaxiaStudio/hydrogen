@@ -1,0 +1,11 @@
+trait A { fn a(self) -> Int }
+trait B { fn b(self) -> Int }
+struct P { x: Int }
+impl A for P { fn a(self) -> Int { self.x } }
+impl B for P { fn b(self) -> Int { self.x } }
+fn main() -> Int {
+    let x: dyn A = P { x: 1 }
+    let y: dyn B = P { x: 2 }
+    println("{}", x == y)
+    0
+}

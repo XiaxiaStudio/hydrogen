@@ -1,0 +1,1 @@
+not object safe: method 'f' returns Self (or a type mentioning Self)

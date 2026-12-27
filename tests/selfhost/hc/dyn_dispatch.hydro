@@ -1,0 +1,197 @@
+// dyn Trait objects: expected-type coercion, dynamic dispatch, defaults,
+// method chains, generic bounds/impls, methods taking/returning dyn,
+// >8 arguments, Float payloads, raw pointers, closures and function values.
+
+trait Show { fn show(self) -> String }
+trait Greeter {
+    fn name(self) -> String
+    fn greet(self) -> String { "Hello, " + self.name() + "!" }
+}
+trait Chain {
+    fn base(self) -> String
+    fn wrap(self) -> String { "[" + self.base() + "]" }
+    fn twice(self) -> String { self.wrap() + self.wrap() }
+    fn as_dyn(self) -> dyn Chain { self }
+}
+trait Factory {
+    fn make(self, n: Int) -> dyn Show
+    fn describe(self) -> String { "made:" + self.make(1).show() }
+}
+trait Combiner {
+    fn combine(self, other: dyn Show) -> String
+    fn scale(self, k: Float) -> Float
+}
+trait Pack {
+    fn pack(self) -> Array<dyn Show>
+        fn first_show(self) -> String { self.pack()[0].show() }
+}
+trait Many {
+    fn sum(self, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int) -> Int
+}
+trait T1 { fn label(self) -> String }
+trait T2 { fn label(self) -> String }
+trait Empty {}
+
+struct A { x: Int }
+struct B { s: String }
+struct Holder { item: dyn Show }
+enum Color { Red, Green, Blue }
+enum Boxed { One(dyn Show), Two(dyn Show, Int), Empty }
+struct Node { v: Int, next: Option<dyn Show> }
+struct Wrap<T> { v: T }
+type AnyShow = dyn Show
+
+impl Show for A { fn show(self) -> String { "A" + str(self.x) } }
+impl Show for B { fn show(self) -> String { "B" + self.s } }
+impl Show for Int { fn show(self) -> String { "I" + str(self) } }
+impl Show for Float { fn show(self) -> String { "F" + str(self) } }
+impl Show for String { fn show(self) -> String { self } }
+impl Show for Node {
+    fn show(self) -> String {
+        match self.next {
+            Option::Some(n) => str(self.v) + "->" + n.show(),
+            Option::None => str(self.v),
+        }
+    }
+}
+impl <T: Show> Show for Wrap<T> {
+    fn show(self) -> String { "W(" + self.v.show() + ")" }
+}
+impl Greeter for A { fn name(self) -> String { "A" + str(self.x) } }
+impl Greeter for B {
+    fn name(self) -> String { "B" + self.s }
+    fn greet(self) -> String { "Hi " + self.name() }
+}
+impl Chain for A { fn base(self) -> String { "A" + str(self.x) } }
+impl Chain for Node { fn base(self) -> String { "N" + self.show() } }
+impl Chain for Int { fn base(self) -> String { "I" + str(self) } }
+impl Factory for A { fn make(self, n: Int) -> dyn Show { B { s: "A" + str(self.x) + "-" + str(n) } } }
+impl Factory for B { fn make(self, n: Int) -> dyn Show { A { x: n } } }
+impl Combiner for A {
+    fn combine(self, other: dyn Show) -> String { self.show() + "+" + other.show() }
+    fn scale(self, k: Float) -> Float { float(self.x) * k }
+}
+impl Combiner for Float {
+    fn combine(self, other: dyn Show) -> String { self.show() + "+" + other.show() }
+    fn scale(self, k: Float) -> Float { self * k }
+}
+impl Pack for A {
+    fn pack(self) -> Array<dyn Show> { [self, B { s: "pack" }, 7] }
+}
+impl Many for A {
+    fn sum(self, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int) -> Int {
+        self.x + a + b + c + d + e + f + g + h + i + j
+    }
+}
+impl T1 for A { fn label(self) -> String { "T1:" + str(self.x) } }
+impl T2 for A { fn label(self) -> String { "T2:" + str(self.x) } }
+impl Empty for A {}
+
+fn take(d: dyn Show) -> String { d.show() }
+fn make(flag: Bool) -> dyn Show {
+    if flag { A { x: 1 } } else { B { s: "two" } }
+}
+fn make_arr() -> Array<dyn Show> { [A { x: 2 }, B { s: "three" }, 4] }
+fn make_opt(flag: Bool) -> Option<dyn Show> {
+    if flag { Option::Some(A { x: 5 }) } else { Option::None }
+}
+fn make_res(flag: Bool) -> Result<dyn Show, dyn Show> {
+    if flag { Result::Ok(A { x: 6 }) } else { Result::Err(B { s: "err" }) }
+}
+fn make_map() -> Map<String, dyn Show> { Map { "a": A { x: 7 }, "b": B { s: "eight" } } }
+fn make_box() -> Box<dyn Show> { Box::new(A { x: 9 }) }
+fn show_all<T: Show>(items: Array<T>) -> String {
+    var out = ""
+    for it in items { out = out + it.show() + ";" }
+    out
+}
+fn twice_chain<T: Chain>(x: T) -> String { x.twice() }
+fn make_dyn_chain<T: Chain>(x: T) -> dyn Chain { x }
+fn call_with<T: Show>(x: T) -> String { take(x) + "/" + x.show() }
+fn show_all_dummy(d: dyn Show) -> String { "dummy:" + d.show() }
+fn id<T>(x: T) -> T { x }
+
+fn main() -> Int {
+    let d: dyn Show = A { x: 10 }
+    let copy: AnyShow = d
+    let alias: AnyShow = B { s: "alias" }
+    println("{} {} {}", d.show(), copy.show(), alias.show())
+    println("{} {} {}", take(A { x: 11 }), make(true).show(), make(false).show())
+    let mixed: Array<dyn Show> = [A { x: 1 }, B { s: "b" }, 3, 2.5, "s"]
+    println("{}", show_all(mixed))
+    println("{}", show_all(make_arr()))
+    println("{}", make_opt(true).unwrap().show())
+    println("{}", make_opt(false).is_none())
+    println("{}", make_res(true).unwrap().show())
+    println("{}", make_res(false).unwrap_err().show())
+    let m: Map<String, dyn Show> = make_map()
+    println("{} {}", m["a"].show(), m["b"].show())
+    var m2: Map<String, dyn Show> = Map {}
+    m2.insert("x", A { x: 12 })
+    m2["y"] = B { s: "13" }
+    println("{} {}", m2["x"].show(), m2["y"].show())
+    var b: Box<dyn Show> = make_box()
+    println("{}", b.get().show())
+    b.set(B { s: "new" })
+    println("{}", b.get().show())
+    var h = Holder { item: A { x: 14 } }
+    h.item = B { s: "15" }
+    println("{}", h.item.show())
+    var arr: Array<dyn Show> = [A { x: 1 }]
+    arr[0] = B { s: "16" }
+    println("{}", arr[0].show())
+    let e1: Boxed = Boxed::One(A { x: 17 })
+    let e2: Boxed = Boxed::Two(B { s: "18" }, 3)
+    match e1 { Boxed::One(x) => println("{}", x.show()), Boxed::Two(x, _) => println("{}", x.show()), Boxed::Empty => println("empty") }
+    match e2 { Boxed::One(x) => println("{}", x.show()), Boxed::Two(x, n) => println("{} {}", x.show(), n), Boxed::Empty => println("empty") }
+    let w: Wrap<dyn Show> = Wrap { v: A { x: 19 } }
+    println("{}", w.show())
+    let w2: Wrap<dyn Show> = Wrap { v: 20 }
+    println("{}", w2.show())
+    let wd: dyn Show = Wrap { v: B { s: "nested" } }
+    let wd2: dyn Show = Wrap { v: 21 }
+    println("{} {}", wd.show(), wd2.show())
+    let same = id(d)
+    let same2: dyn Show = id(wd)
+    println("{} {}", same.show(), same2.show())
+    let fnval: fn (dyn Show) -> String = take
+    let fnval2: fn (dyn Show) -> String = show_all_dummy
+    println("{} {}", fnval(A { x: 22 }), fnval2(B { s: "23" }))
+    let lam = |x: dyn Show| x.show() + "#"
+    println("{}", lam(A { x: 24 }))
+    println("{}", call_with(A { x: 25 }))
+    let arr3: Array<dyn Show> = [A { x: 1 }, B { s: "m" }]
+    let mapped = arr3.map(|x: dyn Show| "(" + x.show() + ")")
+    println("{} {}", mapped.len(), mapped[1])
+    let opt3: Option<dyn Show> = Option::Some(B { s: "some" })
+    println("{}", opt3.map(|x: dyn Show| x.show() + "?").unwrap())
+
+    let c: dyn Chain = A { x: 2 }
+    println("{} {} {}", c.twice(), c.as_dyn().wrap(), twice_chain(c))
+    println("{}", make_dyn_chain(A { x: 3 }).wrap())
+    let cn: dyn Chain = Node { v: 1, next: Option::Some(A { x: 9 }) }
+    println("{}", cn.base())
+    let fac: dyn Factory = A { x: 4 }
+    println("{} {}", fac.make(5).show(), fac.describe())
+    let comb: dyn Combiner = A { x: 3 }
+    println("{} {}", comb.combine(B { s: "b" }), comb.scale(2.5))
+    let fcomb: dyn Combiner = 1.5
+    println("{} {}", fcomb.combine(A { x: 1 }), fcomb.scale(2.0))
+    let pk: dyn Pack = A { x: 1 }
+    let packed = pk.pack()
+    println("{} {} {} {}", pk.first_show(), packed.len(), packed[0].show(), packed[2].show())
+    let many: dyn Many = A { x: 100 }
+    println("{}", many.sum(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+    let t1: dyn T1 = A { x: 30 }
+    let t2: dyn T2 = A { x: 30 }
+    println("{} | {}", t1.label(), t2.label())
+    let empty: dyn Empty = A { x: 1 }
+    let _e = empty
+    let list: dyn Show = Node { v: 1, next: Option::Some(Node { v: 2, next: Option::Some(A { x: 3 }) }) }
+    println("{}", list.show())
+    let pshow: dyn Show = A { x: 31 }
+    let ptr: *const dyn Show = addr_of(pshow)
+    println("{}", unsafe { (*ptr).show() })
+    println("{}", call_with(A { x: 32 }))
+    0
+}
