@@ -17,6 +17,11 @@
 - atomics/`Ordering`/`fence`/`Mutex`/`RwLock`/`Condvar`/`Once`/Allocator hooks 延后；`const Channel<T>`/`const JoinHandle` 不支持；`now_ms`/`monotonic_ms`/`clock` 未支持；递归 `Channel<Node>` 按当前参考拒绝；线程栈不复用。
 - FFI、H 实现 CLI/工具链、x86_64/Windows、M3 2.0 增量与既有保守 GC/指针布局/预编译二进制为 C++ 参考等限制不变。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.13` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release（含 `hc-aarch64-linux` 资产）与 registry 安装验证结果。
+- **发布提交/tag**：commit `400ee8b` / tag `v1.4.13`。
+- **GitHub Actions**：npm-publish run 52094465274 成功；selfhost-checks run 52094453890 **success（4m32s）**：标准参考 stage0 构建 + M1/M2 hc 夹具（1263）+ 下载 v1.4.12 `hc-aarch64-linux` 作为 H bootstrap 的 bootstrap+stage1 前端门禁（330+1252 两阶段一致）。
+- **npm**：`@xiaxia212/hydrogen@1.4.13`，`dist-tags.latest = 1.4.13`，SLSA provenance，gitHead `400ee8bff6aa51e2e9b34a5f7408b67cf3d87fd3`。
+- **GitHub Release**：`v1.4.13`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.13），资产 `xiaxia212-hydrogen-1.4.13.tgz` 与 `hc-aarch64-linux`（2,559,849 B，sha256 `7b9572aa59c0fed5c86ea1d5da1287ecb19b8bbb49c593b9c978626c194694bf`；下载核验通过）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm1413 @xiaxia212/hydrogen@1.4.13` → `hydrogen version`=1.4.13、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild1413/hydrogen`：`run_tests.py` 618/618、tooling 46/46。

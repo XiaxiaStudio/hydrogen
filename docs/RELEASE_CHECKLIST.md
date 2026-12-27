@@ -10,9 +10,8 @@
 - [x] 验证：`run_hc_checks.py` **1263/1263**（`--compiler /tmp/hbuild1412/hydrogen`）；fmt 402（全仓 1256）；M1 语料 **1252/1252**；`run_tests.py` 618/618；check_dump 同 sha `9fb9d535…`（1,968,987 B，stage0/stage1 一致，330/330+1252/1252）；fixpoint fix1==fix2（2,559,849 B sha `7b9572aa…`，87.58s/85.41s；1.4.12 bootstrap → fix1）；官方 bootstrap `--hc /tmp/hc-aarch64-linux --with-stage1` 门禁全通过。
 - [x] 上游线程/Channel 12/12 夹具（含 thread_panic 子串语义）、`dyn_trait_*` 4/4、dyn compile_fail 13/13、既有 trait/container 12/12。
 - [x] v1.4.12 发布上传 `hc-aarch64-linux` bootstrap 资产；selfhost-checks/npm-publish workflows 改用该 bootstrap。
-- [ ] 发布：`v1.4.13` tag 触发 npm 1.4.13 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
-- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
-- [ ] registry 安装验证：待 `v1.4.13` 发布后执行。
+- [x] 发布：tag `v1.4.13`（commit `400ee8b`）触发 npm-publish run 52094465274 成功；`@xiaxia212/hydrogen@1.4.13`（latest、provenance，gitHead `400ee8bf…`）+ GitHub Release `v1.4.13` 附 tarball 与 `hc-aarch64-linux`（2,559,849 B `7b9572aa…`）；selfhost-checks run 52094453890 success（4m32s，v1.4.12 H bootstrap → stage1 门禁，330+1252）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1413 @xiaxia212/hydrogen@1.4.13` → version=1.4.13、hello 正常；`hc-aarch64-linux` 资产下载与 sha 核验通过；本地 `/tmp/hbuild1413/hydrogen` 618/618、tooling 46/46。
 
 ## 1.4.12 M2：raw_alloc_keepgc bootstrap 修复（2026-12-27）
 
