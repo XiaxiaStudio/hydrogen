@@ -14,7 +14,7 @@
 - **自编译/前端**：`check_dump` 不变 **1,968,723 B、sha256 `6a8862b8…`**（stage0/stage1-fixpoint 一致；330+1142 差分通过）；自编译 fixpoint 由 1.4.8 fixpoint hc 引导：**m1==m2==m3 2,327,129 B、sha256 `76a2b50389cb878d1987ff1f7bca93a9b810310f41aaf0ba8f1fa6082d5dc678`**（68.51/68.58/68.57s；m3 编译 hello 正常）。
 - **本地内存边界**：自举 hc 的固定 256MiB GC heap 在**绝对路径**编译当前 hc.hydro 时可能 OOM（`panic: out of memory`）；相对路径自编译 fixpoint 正常，stage1-fixpoint hc 编译 check_dump 正常；本机 8GB 无法跑参考-built stage0 自编译（约 7.0GB OOM），CI 标准链验证。后续可评估增大自举编译器堆或降低编译期分配。
 - **限制**：const Set/Map 延后；`Array.map` 回调返回 Never 仍未支持；上游 iterators_consumers/for_control 依赖 Channel、iterators_semantics 依赖 trait、set_elements 依赖 const Set；traits/dyn/关联类型、FFI/线程、CLI/工具链、x86_64/Windows 与 M3 待做；保守 GC 256MiB/单线程/raw_alloc/指针布局/预编译二进制为 C++ 参考等既有差异不变。
-- 发布：待 `v1.4.9` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- **发布（2026-12-27）**：tag `v1.4.9`（commit `6aefa08`）触发 npm-publish run [52060339278](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52060339278) 成功；npm `@xiaxia212/hydrogen@1.4.9`（`latest=1.4.9`、SLSA provenance、gitHead `6aefa08e…`；传播延迟后安装验证通过）、GitHub Release `v1.4.9` 附 `xiaxia212-hydrogen-1.4.9.tgz`；selfhost-checks run [52060334334](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52060334334) success（标准参考 stage0 自编译链 + 962 hc 夹具 + 1142 语料 + 前端 stage0/stage1 门禁，确认 CI 环境通过绝对路径 hc 自编译）；本地 `/tmp/hbuild149/hydrogen` 回归 618/618、tooling 46/46。
 
 ## 1.4.8 M2 语言扩展：泛型函数/结构体/枚举/impl 单态化（2026-12-27）
 

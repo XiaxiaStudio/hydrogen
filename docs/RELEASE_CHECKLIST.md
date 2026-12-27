@@ -8,8 +8,8 @@
 - [x] 版本号同步 `1.4.8` → `1.4.9`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
 - [x] 扩展：Set/Map/Iterator 核心与适配器、IterPair/Indexed、集合字面量/方法/索引 lvalue/迭代器源/for-in、运行时按需 collection 扩展；6 正 +55 负夹具；`hc.hydro` 20766 行、`hc_runtime_src.hydro` 24 行/118.6KB。
 - [x] 验证：`run_hc_checks.py` **962/962**；fmt selfhost/src+tests/selfhost/hc 292（全仓 1146）；M1 全语料 **1142/1142**；`run_tests.py` 618/618；check_dump 同 sha `6a8862b8…`（1,968,723 B，stage0/stage1-fixpoint 一致，330/330+1142/1142）；fixpoint m1==m2==m3（2,327,129 B sha `76a2b503…`，68.5s/阶段；本机 8GB 自举 hc 256MiB 绝对路径自编译 OOM，相对路径正常，CI 标准链验证）。
-- [ ] 发布：`v1.4.9` tag 触发 npm 1.4.9 provenance + GitHub Release（待验证）。
-- [ ] registry 安装验证：待 `v1.4.9` 发布后执行。
+- [x] 发布：tag `v1.4.9`（commit `6aefa08`）触发 npm-publish run 52060339278 成功；`@xiaxia212/hydrogen@1.4.9`（latest、provenance，gitHead `6aefa08e…`）+ GitHub Release `v1.4.9` 附 tarball；selfhost-checks run 52060334334 success（标准 stage0 自编译链与 stage0/stage1 前端门禁通过）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm149 @xiaxia212/hydrogen@1.4.9` → version=1.4.9、hello 正常；本地 `/tmp/hbuild149/hydrogen` 618/618、tooling 46/46。
 
 ## 1.4.8 M2：泛型单态化（2026-12-27）
 

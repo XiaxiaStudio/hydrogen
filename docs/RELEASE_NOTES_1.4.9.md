@@ -19,6 +19,11 @@
 - 自举 hc 固定 256MiB GC heap 在绝对路径自编译当前 hc.hydro 时可能 OOM（相对路径 fixpoint 正常；stage1-fixpoint hc 编译 check_dump 正常）；本机 8GB 参考 stage0 自编译 OOM，CI 标准链验证。
 - 上游 iterators_consumers/for_control 依赖 Channel、iterators_semantics 依赖 trait、set_elements 依赖 const Set；traits/dyn/关联类型、FFI/线程、CLI/工具链、x86_64/Windows 与 M3 待做；既有保守 GC 256MiB/单线程/raw_alloc/指针布局/预编译二进制为 C++ 参考等限制不变。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.9` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release 与 registry 安装验证结果。
+- **发布提交/tag**：commit `6aefa08` / tag `v1.4.9`。
+- **GitHub Actions**：npm-publish run [52060339278](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52060339278) 成功；selfhost-checks run [52060334334](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52060334334) success（标准参考 stage0 自编译链、962 hc 夹具、1142 全语料、前端 stage0+stage1 门禁；CI 环境确认绝对路径 hc 自编译通过）。
+- **npm**：`@xiaxia212/hydrogen@1.4.9`，`dist-tags.latest = 1.4.9`，SLSA provenance，gitHead `6aefa08e6723c4633f96d315affc12738d705fde`（传播延迟后重查可见）。
+- **GitHub Release**：`v1.4.9`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.9），资产 `xiaxia212-hydrogen-1.4.9.tgz`。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm149 @xiaxia212/hydrogen@1.4.9` → `hydrogen version`=1.4.9、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild149/hydrogen`：`run_tests.py` 618/618、tooling 46/46。
