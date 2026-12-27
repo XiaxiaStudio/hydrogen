@@ -18,6 +18,11 @@
 - 本机 8GB 内存下参考 stage0 hc 编译当前 hc.hydro 峰值≈7.0GB 被 OOM kill；标准 stage0 自编译链需更大内存（CI runner）；本机采用上一代 hc 引导验证 fixpoint。`hc.hydro` 顶部内部标记 `//@hc-bootstrap-runtime-base-only-9f3c1a7e` 仅用于编译器自身 base-only runtime 引导，用户程序始终获得完整 runtime。
 - 仍缺：Box 常量、泛型 fn/struct/enum/impl、traits、Map/Set、FFI/线程、Option unwrap_or_else/filter/or、Result and_then/ok/err、Array for_each/fold/iter/next、String find/insert/remove/reverse 等；接收者/回调推断基于 AST peek；保守 GC 256MiB 固定堆/单线程/raw_alloc 不作为根；指针布局/无 repr 等既有差异；预编译二进制仍为 C++ 参考编译器。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.7` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release 与 registry 安装验证结果。
+- **发布提交/tag**：commit `6e5a6c6` / tag `v1.4.7`。
+- **GitHub Actions**：npm-publish run [52040585631](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52040585631) 成功；selfhost-checks run [52040579807](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52040579807) success（3m23s；含 754 hc 夹具、词法/诊断/parser/AST/check 全语料与 `run_hc_frontend_checks.py --with-stage1`）——**CI runner 成功跑通标准参考 stage0 自编译链（stage0 构建 hc → hc stage1 → 逐字节一致前端 + 330/1057 差分）**，证实本机 8GB 的 stage0 OOM 是宿主内存限制。
+- **npm**：`@xiaxia212/hydrogen@1.4.7`，`dist-tags.latest = 1.4.7`，SLSA provenance，gitHead `6e5a6c6ea0380c84b1198be6b1783ac858ad3b30`（传播延迟后重查可见）。
+- **GitHub Release**：`v1.4.7`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.7），资产 `xiaxia212-hydrogen-1.4.7.tgz`。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm147 @xiaxia212/hydrogen@1.4.7` → `hydrogen version`=1.4.7、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild147/hydrogen`：`run_tests.py` 618/618、tooling 46/46。

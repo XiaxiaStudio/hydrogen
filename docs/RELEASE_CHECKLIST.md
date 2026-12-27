@@ -8,8 +8,8 @@
 - [x] 版本号同步 `1.4.6` → `1.4.7`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
 - [x] 扩展：Box<T>、聚合 str/{}/格式、format(fmt,args...)、assert、read_line、Array/String/Option/Result 常用方法；14 正 +29 负夹具；`hc.hydro` 14500 行、`a64.hydro` 673 行；内部引导标记。
 - [x] 验证：`run_hc_checks.py` **754/754**；fmt 207 文件；M1 全语料 **1057/1057**；`run_tests.py` 618/618、tooling 46/46；check_dump 1,968,723 B sha `6a8862b8…`（stage0/stage1 一致，330/330+1057/1057）；fixpoint b2==b3（2,063,361 B sha `a84e3878…`，45.3/45.7s；前代引导，8GB 本机 stage0 自编译 OOM）。
-- [ ] 发布：`v1.4.7` tag 触发 npm 1.4.7 provenance + GitHub Release（待验证）。
-- [ ] registry 安装验证：待 `v1.4.7` 发布后执行。
+- [x] 发布：tag `v1.4.7`（commit `6e5a6c6`）触发 npm-publish run 52040585631 成功；`@xiaxia212/hydrogen@1.4.7`（latest、provenance，gitHead `6e5a6c6e…`）+ GitHub Release `v1.4.7` 附 tarball；selfhost-checks run 52040579807 success（CI 标准 stage0 自编译链与前端门禁通过，3m23s）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm147 @xiaxia212/hydrogen@1.4.7` → version=1.4.7、hello 正常；本地 `/tmp/hbuild147/hydrogen` 618/618、tooling 46/46。
 
 ## 1.4.6 M2：闭包/函数值/组合子 + CI 前端门禁（2026-12-27）
 

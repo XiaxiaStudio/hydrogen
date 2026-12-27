@@ -14,7 +14,7 @@
 - **完整前端**：`check_dump.hydro` 由 hc 编译为 **1,968,723 B、sha256 `6a8862b8160a04ea7021b0714e1dec40297bd54b5d3cedc9397a5a460fae3346`**；stage0 构建与 stage1 fixpoint hc 构建产物逐字节一致；官方 330/330 + 全语料 1057/1057 check JSON 逐字节一致（全语料 25.4s）。
 - **自编译与内存限制**：本机 8GB 内存下，参考编译器构建的 stage0 `hc_h` 编译当前 `hc.hydro` 峰值≈7.0GB（`hc_boot` 7,041,360kB anon-rss）被 OOM kill；因此本机验证采用**上一代 hc 引导**：task-75 `/tmp/hc_h3`（sha `35c9fff8…`）→ b1（2,068,687 B `bc876fa1…`，52.8s）→ b2（2,063,361 B `a84e3878…`，45.3s）→ b3（同 sha，45.7s）；**b2==b3 字节一致**，b3 编译 hello 正常；b2 构建 check_dump 与 stage0 hc 构建一致。`hc.hydro` 顶部增加内部引导标记 `//@hc-bootstrap-runtime-base-only-9f3c1a7e`（仅编译器源码自身触发 base-only runtime；所有用户程序仍得到完整 base+extension runtime）；标准参考 stage0 自编译链预计在更大内存 CI runner 验证。预编译二进制仍为 C++ 参考编译器。
 - **限制**：Box 常量、泛型 fn/struct/enum/impl、traits、Map/Set、FFI/线程、`read_line` 之外的 stdin/JSON 等仍缺；捕获/接收者推断基于 AST peek；保守 GC 256MiB 固定堆/单线程/raw_alloc 不作为根；指针布局/无 repr 等既有差异。
-- 发布：待 `v1.4.7` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- **发布（2026-12-27）**：tag `v1.4.7`（commit `6e5a6c6`）触发 npm-publish run [52040585631](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52040585631) 成功；npm `@xiaxia212/hydrogen@1.4.7`（`latest=1.4.7`、SLSA provenance、gitHead `6e5a6c6e…`；传播延迟后安装验证通过）、GitHub Release `v1.4.7` 附 `xiaxia212-hydrogen-1.4.7.tgz`；selfhost-checks run [52040579807](https://github.com/XiaxiaStudio/hydrogen/actions/runs/52040579807) success（3m23s）：**CI runner 成功完成标准参考 stage0 链（含 stage0+stage1 前端门禁）**，确认本机 8GB OOM 为宿主内存限制；本地 `/tmp/hbuild147/hydrogen` 回归 618/618、tooling 46/46。
 
 ## 1.4.6 M2 语言扩展：闭包/函数类型与函数值、高阶调用与组合子（2026-12-27）
 
