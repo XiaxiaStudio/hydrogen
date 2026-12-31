@@ -2,6 +2,21 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.20 M2 CLI 阶段 2b（2027-01-01）
+
+### Added / Changed
+
+- **test / test-mode（worker-thread runner）**：`hc_rt_thread_join_capture` 运行时 + `JoinHandle.__hc_join_capture()` codegen 捕获 worker panic 而不重抛；`build/run --test-mode` 将根文件 test block 转换为 worker runner（每 test spawn + capture-join、逐 test ok/FAILED、`P passed, F failed`/`no tests found`/退出码、stdout 与 `--` 参数转发）；`hydrogen test` 改为每个文件编译成 test-mode worker runner 并执行（替换逐 test 合成 main 子进程）；`test --` 与参考一致拒绝；覆盖 tests/test_blocks core/目录（含 lib/helper）、`--backend=native`、tour lesson 10 自测与 `cli/test_mode_args`/`test_blocks`/`test_directory`/`project_commands`。**剩余**：缓存路径仍 `<stem>`（参考 `<stem>_<hash>/<stem>`）；test-mode 仅收集根文件 test block；test 编译失败输出可能不同。
+- **项目模式（path/git 依赖 + lock + 搜索路径）**：`[dependencies]` 支持 path/git + `rev` + 基础 semver（`^`/`~`/`>=`/`=`）、依赖 `src` 根与 `searchPaths` 进入 import 搜索、`hydrogen.lock`（source/version/rev/commit 格式与参考一致）、版本不匹配 H0900；新增 `cli/project_path_dependency`，手动差分 path/git+lock+缓存重跑/版本诊断字节一致。**剩余**：`[ffi] includes/libs/abi` 尚未应用到 H 编译；项目内显式文件调用不加载项目 deps/search paths；git 缓存目录 `.hydrogen/deps/<name>`（参考 `<name>-<hash>`）；semver 仅子集（`*`/范围/prerelease 未处理）。
+- **doc**：新增 `impl` 符号、方法（`Type::method`）、跨行 `fn` 签名、struct/enum/test 与 `//!` 模块文档；markdown/json/`--out`/目录扫描保持；新增 `cli/doc_impl`。**剩余**：stdlib 符号 369 vs 参考 470（const/type/trait 等未全）；绝对目录输入模块签名/路径为绝对（参考相对 cwd）。
+- **explain 全量**：内置全部 **34 诊断码 + 12 主题**（human+JSON 共 46 项）；46 查询/小写/`--list`/`--list --json`/`--json`/未知查询手动差分 0 diff；新增 `cli/explain_full`。
+- **tour 全量**：10 课数据与 `--list`/`--self-test`/`--lesson`/`--dir`/`--help`/交互（Enter 检查、s 跳过、q 退出、EOF、错误路径）；`tour --self-test` 与参考逐字节一致；新增 `cli/tour_basic`。
+- **fmt**：仍仅单行简单函数体规范化 + `--check`/`--quiet`/`-q`/递归跳过/消息/H0103；3 个 CLI fmt 场景通过；**完整 token/parser/注释/空白行/struct/match/多行格式化仍未移植**。
+- **覆盖**：`run_cli_checks.py` 新增 5 场景（explain_full/doc_impl/tour_basic/test_mode_args/project_path_dependency）及可选 cwd 支持，共 **39**；无新 `.hydro` 夹具（M1 语料仍 1414）；`tests/selfhost/cli/README.md` 更新；CLI 差分 **34/39**（剩余 mcp×2、lsp×2、x86_64 build）；登记 task-92（CLI 阶段 2c）补齐剩余，task-89 依赖之。
+- **版本**：`1.4.19` → **`1.4.20`**（5 个版本文件 + hc CLI version/help/doctor 字符串）。
+- **验证**：reference `run_tests.py` **634/634**、tooling **46/46**、x64 **307/307**、fmt 全仓 1418；H `run_hc_checks.py` **1725/1725**、tests/run survey **142/142**、M1 **338+1414**（task-91 验证，1.4.19 参考）；`run_cli_checks.py` **34/39**；boot-1419 fixpoint **3,104,809 B、sha256 `8243c571225ff43fd3bd17b460892337f2d069a370fb458ec11d63ba493606de`**（111/113/113s，fix1==fix2==fix3）；check_dump 不变 **1,976,219 B `0fb5dbe0…`**；seed 门禁 1.4.19 为 hc_h1 3,104,921 B `011ecd51…`（1.4.20 CI 待验证）。
+- 发布：待 `v1.4.20` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+
 ## 1.4.19 M2 CLI 阶段 2 子集（2027-01-01）
 
 ### Added / Changed

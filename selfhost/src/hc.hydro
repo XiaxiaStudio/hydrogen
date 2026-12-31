@@ -830,11 +830,11 @@ import "hc_layout_patch.hydro"
 import "hc_tcp_src.hydro"
 import "hc_host_src.hydro"
 
-// CLI text/version shared with the reference interface (1.4.19).
-const HC_CLI_VERSION = "Hydrogen (H) 1.4.19"
-const HC_CLI_HELP = "Hydrogen (H) 1.4.19 — a lightweight compiled language\n\nUsage:\n  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n  hydrogen check [file.hydro] [--message-format human|json]\n  hydrogen new <name> [--template basic|cli|lib]\n  hydrogen init\n  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n  hydrogen explain [--list] [--json] <code|topic>\n  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n  hydrogen doctor\n  hydrogen mcp\n  hydrogen lsp\n  hydrogen version\n  hydrogen help\n\nBackend: native only — self-contained AArch64 or x86-64 machine code + ELF64 emitted\ndirectly (no C/C++ compiler, assembler, linker, libc or libm for programs;\nprograms with extern \"C\" declarations emit a dynamic ELF linked against C/C++\nlibraries). C++ backend and --emit-cpp have been removed; --backend native is\naccepted for compatibility. With no input file, build/run/check/test use the\nnearest hydrogen.toml. -g/--debug emit DWARF debug info (.symtab,\n.debug_info, .debug_line) for static aarch64-linux builds; --release remains a\nno-op and x86-64 targets do not emit debug info yet.\n\nTargets: --target selects the native backend. auto/host (default) picks\nx86_64-windows on Windows hosts, x86_64-linux on x86-64 Linux hosts and\naarch64-linux on ARM64 Linux hosts; the explicit values accept\naarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\nx86_64-windows/x86-64-windows/x64-windows/win64.\nx86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\nC/C++ libraries when the program declares extern \"C\" functions; when running\nan x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\nqemu-x86_64-static binary (otherwise run reports an error). On Windows hosts\nx86_64-windows (PE32+) is the native target and run/test execute it directly;\nELF targets can be built (cross-compiled) there but not run. check/fmt are\ntarget-independent and always use the syntax/sema front end.\n\nx86_64-windows output is a PE32+ console executable; print/println/eprintln,\npanic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\nfiles/env/time/exec, threads/TLS/Channel/JoinHandle, TCP/DNS/IPv6 (Winsock2),\nand --test-mode work. extern \"C\" FFI loads DLLs dynamically through KERNEL32\n(LoadLibraryW/GetProcAddress) with the Win64 ABI; unsafe/raw pointers/volatile/\nlayout (addr_of/repr/size_of) are supported. Still rejected on this target:\narray patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\nand no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\nOn Windows hosts `hydrogen run`/`test` execute the PE natively; on Linux/macOS\nhosts `run` cannot run a PE (build it and run it on Windows, e.g. with\ntests/tools/remote_run.py).\n\nFFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\nlocated DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\nresolve at startup via GetProcAddress and a missing DLL/symbol panics),\n--ffi-abi name=kind overrides the C return ABI\n(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n"
+// CLI text/version shared with the reference interface (1.4.20).
+const HC_CLI_VERSION = "Hydrogen (H) 1.4.20"
+const HC_CLI_HELP = "Hydrogen (H) 1.4.20 — a lightweight compiled language\n\nUsage:\n  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n  hydrogen check [file.hydro] [--message-format human|json]\n  hydrogen new <name> [--template basic|cli|lib]\n  hydrogen init\n  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n  hydrogen explain [--list] [--json] <code|topic>\n  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n  hydrogen doctor\n  hydrogen mcp\n  hydrogen lsp\n  hydrogen version\n  hydrogen help\n\nBackend: native only — self-contained AArch64 or x86-64 machine code + ELF64 emitted\ndirectly (no C/C++ compiler, assembler, linker, libc or libm for programs;\nprograms with extern \"C\" declarations emit a dynamic ELF linked against C/C++\nlibraries). C++ backend and --emit-cpp have been removed; --backend native is\naccepted for compatibility. With no input file, build/run/check/test use the\nnearest hydrogen.toml. -g/--debug emit DWARF debug info (.symtab,\n.debug_info, .debug_line) for static aarch64-linux builds; --release remains a\nno-op and x86-64 targets do not emit debug info yet.\n\nTargets: --target selects the native backend. auto/host (default) picks\nx86_64-windows on Windows hosts, x86_64-linux on x86-64 Linux hosts and\naarch64-linux on ARM64 Linux hosts; the explicit values accept\naarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\nx86_64-windows/x86-64-windows/x64-windows/win64.\nx86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\nC/C++ libraries when the program declares extern \"C\" functions; when running\nan x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\nqemu-x86_64-static binary (otherwise run reports an error). On Windows hosts\nx86_64-windows (PE32+) is the native target and run/test execute it directly;\nELF targets can be built (cross-compiled) there but not run. check/fmt are\ntarget-independent and always use the syntax/sema front end.\n\nx86_64-windows output is a PE32+ console executable; print/println/eprintln,\npanic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\nfiles/env/time/exec, threads/TLS/Channel/JoinHandle, TCP/DNS/IPv6 (Winsock2),\nand --test-mode work. extern \"C\" FFI loads DLLs dynamically through KERNEL32\n(LoadLibraryW/GetProcAddress) with the Win64 ABI; unsafe/raw pointers/volatile/\nlayout (addr_of/repr/size_of) are supported. Still rejected on this target:\narray patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\nand no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\nOn Windows hosts `hydrogen run`/`test` execute the PE natively; on Linux/macOS\nhosts `run` cannot run a PE (build it and run it on Windows, e.g. with\ntests/tools/remote_run.py).\n\nFFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\nlocated DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\nresolve at startup via GetProcAddress and a missing DLL/symbol panics),\n--ffi-abi name=kind overrides the C return ABI\n(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n"
 
-// New/init project templates (substituted from reference 1.4.19 output).
+// New/init project templates (substituted from reference 1.4.20 output).
 const HC_T_IGNORE = ".hydrogen/\ntarget/\n"
 const HC_T_TOML = "[package]\nname = \"@NAME@\"\nversion = \"0.1.0\"\nentry = \"src/main.hydro\"\n\n[dependencies]\n\n[ffi]\nincludes = []\nlibs = []\n"
 const HC_T_BASIC_MAIN = "fn main() {\n    println(\"Hello from @NAME@!\")\n}\n"
@@ -848,12 +848,6 @@ const HC_T_INIT_TEST = "test \"smoke\" {\n    assert(1 + 1 == 2)\n}\n"
 // Offline explain database entries used by phase-2 CLI subsets.
 const HC_EXPLAIN_LIST = "Diagnostic codes:\n  H0001  文件 / 项目 / IO 错误\n  H0002  命令行用法错误\n  H0100  语法错误（通用）\n  H0101  意外的 token / 字符\n  H0102  字面量/注释未闭合\n  H0103  缺少或多余的分隔符 / 期望的 token\n  H0104  非法字面量\n  H0200  类型不匹配（type mismatch）\n  H0201  运算符不适用于当前操作数\n  H0202  参数个数 / 格式占位符数量不匹配\n  H0204  值/类型不满足操作、格式或容器要求\n  H0701  原子 / 同步原语用法错误\n  H0203  `?` 的错误类型不匹配\n  H0300  未知标识符 / 类型 / trait\n  H0301  类型没有该字段 / 方法 / 关联项\n  H0302  重复定义\n  H0303  不可变绑定 / 需要 `var`\n  H0304  保留名 / 位置不合法的语句\n  H0400  match 未穷尽（non-exhaustive match）\n  H0401  不可达的模式分支\n  H0402  模式类型 / 绑定错误\n  H0403  for / range 用法错误\n  H0500  trait 实现 / 约束错误\n  H0501  trait 不是对象安全的（不能用于 dyn Trait）\n  H0502  递归值类型\n  H0503  泛型 / 类型参数错误\n  H0600  extern / FFI 错误\n  H0601  属性 / 全局钩子错误\n  H0700  unsafe / 裸指针错误\n  H0800  常量求值错误\n  H0801  超出编译器限制\n  H0802  当前目标不支持的特性\n  H0900  内部错误 / 未分类错误\n  H0901  宿主 / 子进程运行错误\n\nTopics:\n  mutability, value-semantics, strings, memory, closures, match, option-result, testing, modules, ffi, gui, agent\n\nUse `hydrogen explain <code|topic>` for details.\n"
 const HC_EXPLAIN_LIST_JSON = "{\"codes\":[{\"code\":\"H0001\",\"title\":\"文件 / 项目 / IO 错误\"},{\"code\":\"H0002\",\"title\":\"命令行用法错误\"},{\"code\":\"H0100\",\"title\":\"语法错误（通用）\"},{\"code\":\"H0101\",\"title\":\"意外的 token / 字符\"},{\"code\":\"H0102\",\"title\":\"字面量/注释未闭合\"},{\"code\":\"H0103\",\"title\":\"缺少或多余的分隔符 / 期望的 token\"},{\"code\":\"H0104\",\"title\":\"非法字面量\"},{\"code\":\"H0200\",\"title\":\"类型不匹配（type mismatch）\"},{\"code\":\"H0201\",\"title\":\"运算符不适用于当前操作数\"},{\"code\":\"H0202\",\"title\":\"参数个数 / 格式占位符数量不匹配\"},{\"code\":\"H0204\",\"title\":\"值/类型不满足操作、格式或容器要求\"},{\"code\":\"H0701\",\"title\":\"原子 / 同步原语用法错误\"},{\"code\":\"H0203\",\"title\":\"`?` 的错误类型不匹配\"},{\"code\":\"H0300\",\"title\":\"未知标识符 / 类型 / trait\"},{\"code\":\"H0301\",\"title\":\"类型没有该字段 / 方法 / 关联项\"},{\"code\":\"H0302\",\"title\":\"重复定义\"},{\"code\":\"H0303\",\"title\":\"不可变绑定 / 需要 `var`\"},{\"code\":\"H0304\",\"title\":\"保留名 / 位置不合法的语句\"},{\"code\":\"H0400\",\"title\":\"match 未穷尽（non-exhaustive match）\"},{\"code\":\"H0401\",\"title\":\"不可达的模式分支\"},{\"code\":\"H0402\",\"title\":\"模式类型 / 绑定错误\"},{\"code\":\"H0403\",\"title\":\"for / range 用法错误\"},{\"code\":\"H0500\",\"title\":\"trait 实现 / 约束错误\"},{\"code\":\"H0501\",\"title\":\"trait 不是对象安全的（不能用于 dyn Trait）\"},{\"code\":\"H0502\",\"title\":\"递归值类型\"},{\"code\":\"H0503\",\"title\":\"泛型 / 类型参数错误\"},{\"code\":\"H0600\",\"title\":\"extern / FFI 错误\"},{\"code\":\"H0601\",\"title\":\"属性 / 全局钩子错误\"},{\"code\":\"H0700\",\"title\":\"unsafe / 裸指针错误\"},{\"code\":\"H0800\",\"title\":\"常量求值错误\"},{\"code\":\"H0801\",\"title\":\"超出编译器限制\"},{\"code\":\"H0802\",\"title\":\"当前目标不支持的特性\"},{\"code\":\"H0900\",\"title\":\"内部错误 / 未分类错误\"},{\"code\":\"H0901\",\"title\":\"宿主 / 子进程运行错误\"}],\"topics\":[\"mutability\",\"value-semantics\",\"strings\",\"memory\",\"closures\",\"match\",\"option-result\",\"testing\",\"modules\",\"ffi\",\"gui\",\"agent\"]}\n"
-const HC_EXPLAIN_H0200 = "H0200 - 类型不匹配（type mismatch）\n\n**何时出现**：`expected 期望类型, found 实际类型` —— 赋值、传参、返回值、数组元素、分支结果或 `if` 条件类型不一致。\n\n**关键规则**：H **没有隐式数值转换**：`Int` 与 `Float` 不能混用。\n- `Int -> Float`：`x.to_float()`；`Float -> Int`：`x.to_int()`（截断）。\n- `Bool -> Int`：`b.to_int()`；`Int -> String`：`str(x)` 或 `\"...{}\", x`。\n- `if`/`match` 各分支的表达式类型必须一致；不返回值时写 `-> Unit` 或省略返回类型，块内不产生值。\n**例**：`let n: Int = 1.5` 错；`let n: Int = 1.5.to_int()` 对。\n\n"
-const HC_EXPLAIN_H0200_JSON = "{\"code\":\"H0200\",\"title\":\"类型不匹配（type mismatch）\",\"text\":\"**何时出现**：`expected 期望类型, found 实际类型` —— 赋值、传参、返回值、数组元素、分支结果或 `if` 条件类型不一致。\\n\\n**关键规则**：H **没有隐式数值转换**：`Int` 与 `Float` 不能混用。\\n- `Int -> Float`：`x.to_float()`；`Float -> Int`：`x.to_int()`（截断）。\\n- `Bool -> Int`：`b.to_int()`；`Int -> String`：`str(x)` 或 `\\\"...{}\\\", x`。\\n- `if`/`match` 各分支的表达式类型必须一致；不返回值时写 `-> Unit` 或省略返回类型，块内不产生值。\\n**例**：`let n: Int = 1.5` 错；`let n: Int = 1.5.to_int()` 对。\\n\"}\n"
-const HC_EXPLAIN_MUTABILITY = "# 可变性与 let/var\n\n- `let x = ...` 只读；需要重新赋值用 `var x = ...`。\n- 函数参数、`self`、`match`/`if let` 的模式绑定都是只读的；先复制到 `var` 再改。\n- 闭包按值捕获外层变量且只读；闭包内自己的 `var` 可以修改。\n- `for x in arr` 循环体内不能修改 `arr` 根变量；需要修改请复制：`let copy = arr.slice(0, arr.len())`，遍历 `copy` 修改 `arr`。\n\n"
-const HC_EXPLAIN_H0700 = "H0700 - unsafe / 裸指针错误\n\n**何时出现**：在安全代码中解引用裸指针、做指针运算、调用 `read_volatile`/`write_volatile`、`raw_alloc`/`raw_free`，或缺少 `unsafe` 块/`unsafe fn`。\n\n**怎么修**：把相关操作放进 `unsafe { ... }` 或标为 `unsafe fn`；裸指针是 `*const T` / `*mut T`，\n读写用 `p.read()`/`p.write(v)` 或 `.read_volatile()`/`.write_volatile(v)`，偏移用 `p.add(n)`；\n指针只保证不悬垂由你自己保证：不要解引用空指针/未初始化内存，注意对齐与边界。\n参考 `docs/SPEC.md` §14 与 `examples/`、`tests/run/systems_*.hydro`。\n\n"
-const HC_EXPLAIN_STRINGS = "# 字符串（UTF-8 字节）\n\n- `String` 是 UTF-8 字节序列；`s[i]` 返回单字节 `String`，`s.len()` 是**字节数**不是字符数。\n- 索引越界 panic；切片/`split` 也按字节，切在多字节字符中间会得到无效片段；ASCII 文本可放心按字节处理。\n- 拼接用 `+` 或 `format`/`println(\"{} {}\", a, b)；`str(x)` 把数字/布尔转字符串；`\"...{}\", x` 格式化。\n- 字面量格式串的 `{}` 数量在编译期检查；变量格式串在运行期检查。\n- 常用方法：`len`, `trim`, `contains`, `starts_with`, `ends_with`, `replace`, `to_upper`, `to_lower`, `split`, `slice`, `parse_int`, `parse_float`, `repeat`。\n\n"
-const HC_EXPLAIN_MEMORY = "# 内存模型\n\n- 没有 tracing GC/引用计数；原生运行时目前使用 bump allocator（mmap/VirtualAlloc 区域），分配的内存默认**不回收**。\n- 长运行程序（服务主循环、GUI 每帧循环）必须避免每帧做堆分配：复用常驻容器/Canvas，用裸指针或原地修改（参见 examples/gui_demo.hydro）。\n- `Box<T>`/`dyn Trait` 对象/闭包/迭代器/线程栈/Channel 节点也都由堆分配且不回收。\n- 可安装自定义全局分配器（`#[global_allocator]` + `Allocator` trait，支持 ARM64 与 x86-64 Linux；Windows 目标暂不支持）。\n- 详细规则见 SPEC §11 与 §14.7；GC/分配器改进见 1.2 计划。\n\n"
 
 // Generic parameter list: names plus per-parameter trait bounds (flat trait-id
 // storage; bstart/bcount are indexed parallel to names). Used by generic
@@ -1071,6 +1065,8 @@ struct Loader {
     sources: Array<String>,
     // Canonical paths currently on the DFS stack (import cycle detection).
     loading: Array<String>,
+    // Extra project dependency/search paths for import resolution.
+    search: Array<String>,
     failed: Bool,
     err_file: String,
     err_line: Int,
@@ -1413,6 +1409,7 @@ struct Compiler {
     rt_alloc: Int,
     rt_thread_spawn: Int,
     rt_thread_join: Int,
+    rt_thread_join_capture: Int,
     rt_sleep_ms: Int,
     rt_atomic_load: Int,
     rt_atomic_store: Int,
@@ -20378,15 +20375,16 @@ unsafe fn hc_emit_channel_method_call(c: *mut Compiler, node: Int, recv: Int, rt
     return HC_TY_INT
 }
 
-// JoinHandle.join() -> Unit; unknown methods use the reference wording.
+// JoinHandle.join() -> Unit; internal __hc_join_capture() -> String returns the
+// worker panic message (or "") without re-panicking; used by --test-mode.
 unsafe fn hc_emit_join_method_call(c: *mut Compiler, node: Int, recv: Int, mname: String, argc: Int) -> Int {
     let a = addr_of_mut( (*c).asm)
-    if mname != "join" {
+    if mname != "join" && mname != "__hc_join_capture" {
         hc_fail_node(c, node, "JoinHandle has no method '" + mname + "'")
         return HC_TY_ERR
     }
     if argc != 0 {
-        hc_fail_node(c, node, "method 'join' expects 0 argument(s), got " + str(argc))
+        hc_fail_node(c, node, "method '" + mname + "' expects 0 argument(s), got " + str(argc))
         return HC_TY_ERR
     }
     let rslot = (*c).nslots
@@ -20404,6 +20402,15 @@ unsafe fn hc_emit_join_method_call(c: *mut Compiler, node: Int, recv: Int, mname
     }
     hc_store_slot(c, rslot, 0)
     hc_load_slot(c, rslot, 0)
+    if mname == "__hc_join_capture" {
+        let empty_off = a64_add_string(a, "")
+        a64_bl(a, (*c).rt_thread_join_capture)
+        let b_nonzero = a64_cbnz_ph(a, 0)
+        a64_emit_addr(a, 0, empty_off)
+        let done = a64_here(a)
+        a64_patch_cbnz(a, b_nonzero, done, 0)
+        return HC_TY_STRING
+    }
     a64_bl(a, (*c).rt_thread_join)
     return HC_TY_UNIT
 }
@@ -26185,7 +26192,7 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> 
     }
     // Shared-handle built-ins: Channel<T> and JoinHandle dispatch before
     // trait/inherent/collection method lookup.
-    if mname == "send" || mname == "try_send" || mname == "recv" || mname == "try_recv" || mname == "close" || mname == "is_closed" || mname == "is_empty" || mname == "len" || mname == "join" {
+    if mname == "send" || mname == "try_send" || mname == "recv" || mname == "try_recv" || mname == "close" || mname == "is_closed" || mname == "is_empty" || mname == "len" || mname == "join" || mname == "__hc_join_capture" {
         let handle_ty = hc_peek_expr_type(c, recv)
         if hc_ty_is_channel(c, handle_ty) {
             return hc_emit_channel_method_call(c, node, recv, handle_ty, mname, margs, argc)
@@ -29139,6 +29146,7 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     if (*c).uses_threads != 0 {
         (*c).rt_panic_dyn = thread_common
         (*c).rt_thread_join = hc_rt_thread_join(a, thread_common)
+        (*c).rt_thread_join_capture = hc_rt_thread_join_capture(a)
         (*c).rt_sleep_ms = hc_rt_sleep_ms(a)
         (*c).rt_atomic_load = hc_rt_atomic_load(a)
         (*c).rt_atomic_store = hc_rt_atomic_store(a)
@@ -29519,6 +29527,16 @@ unsafe fn hc_loader_load(l: *mut Loader, raw_path: String, canon: String) -> Boo
                 if hc_file_readable(c3) {
                     target = c3
                     found = true
+                } else {
+                    var si = 0
+                    while si < (*l).search.len() && !found {
+                        let c4 = hc_path_make_abs( (*l).search[si], rel)
+                        if hc_file_readable(c4) {
+                            target = c4
+                            found = true
+                        }
+                        si += 1
+                    }
                 }
             }
         }
@@ -30381,42 +30399,41 @@ fn hc_cli_emit_error(file_path: String, line: Int, col: Int, msg: String, json_m
 
 fn hc_cli_execute(bin_path: String, run_args: Array<String>) -> Int {
     let err_path = bin_path + ".err"
+    let rc_path = bin_path + ".rc"
     match write_file(err_path, "") {
         Result::Ok(_) => {}
         Result::Err(_) => {}
     }
-    let script = "bin=\"$1\"; shift; \"$bin\" \"$@\" 2>" + err_path
-    var shargs: Array<String> = ["-c", script, "sh", bin_path]
+    match write_file(rc_path, "") {
+        Result::Ok(_) => {}
+        Result::Err(_) => {}
+    }
+    let script = "bin=\"$1\"; err=\"$2\"; rcfile=\"$3\"; shift 3; \"$bin\" \"$@\" 2>\"$err\"; echo $? > \"$rcfile\""
+    var shargs: Array<String> = ["-c", script, "sh", bin_path, err_path, rc_path]
     var ai = 0
     while ai < run_args.len() {
         shargs.push(run_args[ai])
         ai += 1
     }
-    var rc = 0
     match exec("/bin/sh", shargs) {
         Result::Ok(out) => {
-            print("{}", out)
-            rc = 0
-        }
-        Result::Err(e) => {
-            if e.starts_with("command failed with exit code ") {
-                let suffix = e.slice(30, e.len())
-                rc = hc_cli_parse_uint(suffix)
-                if rc < 0 {
-                    rc = 1
-                }
-            } else if e.starts_with("command failed with signal ") {
-                let suffix2 = e.slice(27, e.len())
-                let sig = hc_cli_parse_uint(suffix2)
-                if sig >= 0 {
-                    rc = 128 + sig
-                } else {
-                    rc = 1
-                }
-            } else {
-                rc = 1
+            if out != "" {
+                print("{}", out)
             }
         }
+        Result::Err(_) => {
+            print("{}", "")
+        }
+    }
+    var rc = 1
+    match read_file(rc_path) {
+        Result::Ok(t) => {
+            let v = hc_cli_parse_uint(hc_cli_trim(t))
+            if v >= 0 {
+                rc = v
+            }
+        }
+        Result::Err(_) => {}
     }
     match read_file(err_path) {
         Result::Ok(errtext) => {
@@ -30436,6 +30453,259 @@ fn hc_cli_execute(bin_path: String, run_args: Array<String>) -> Int {
 fn hc_cli_missing_file(path: String, json_mode: Bool) -> Int {
     hc_cli_diag(path, 1, 1, "H0001", "文件 / 项目 / IO 错误", "file not found", "check the path, import location, or hydrogen.toml entry", json_mode)
     return 1
+}
+
+struct HC_ProjectInfo {
+    search: Array<String>,
+    error: String,
+}
+
+fn hc_cli_inline_get(inner: String, key: String) -> String {
+    let parts = inner.split(",")
+    var i = 0
+    while i < parts.len() {
+        let part = hc_cli_trim(parts[i])
+        if part.starts_with(key) {
+            let rest = hc_cli_trim(part.slice(key.len(), part.len()))
+            if rest.len() > 0 && rest[0] == "=" {
+                var v = hc_cli_trim(rest.slice(1, rest.len()))
+                if v.len() >= 2 && ( (v[0] == "\"" && v[v.len() - 1] == "\"") || (v[0] == "'" && v[v.len() - 1] == "'")) {
+                    v = v.slice(1, v.len() - 1)
+                }
+                return v
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn hc_cli_parse_ver_num(s: String) -> Int {
+    var n = 0
+    var i = 0
+    while i < s.len() && hc_cli_digit(s[i]) >= 0 {
+        n = n * 10 + hc_cli_digit(s[i])
+        i += 1
+    }
+    return n
+}
+
+fn hc_cli_version_parts(s: String) -> Array<Int> {
+    let ps = s.split(".")
+    var out: Array<Int> = [0, 0, 0]
+    var i = 0
+    while i < ps.len() && i < 3 {
+        out[i] = hc_cli_parse_ver_num(hc_cli_trim(ps[i]))
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_ver_cmp(a: Array<Int>, b: Array<Int>) -> Int {
+    var i = 0
+    while i < 3 {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn hc_cli_version_satisfies(ver: String, cons: String) -> Bool {
+    var c = hc_cli_trim(cons)
+    if c == "" {
+        return true
+    }
+    var op = "="
+    if c.starts_with("^") {
+        op = "^"
+        c = hc_cli_trim(c.slice(1, c.len()))
+    } else if c.starts_with("~") {
+        op = "~"
+        c = hc_cli_trim(c.slice(1, c.len()))
+    } else if c.starts_with(">=") {
+        op = ">="
+        c = hc_cli_trim(c.slice(2, c.len()))
+    } else if c.starts_with("=") {
+        c = hc_cli_trim(c.slice(1, c.len()))
+    }
+    let v = hc_cli_version_parts(ver)
+    let r = hc_cli_version_parts(c)
+    if op == "^" {
+        if r[0] > 0 {
+            return v[0] == r[0] && hc_cli_ver_cmp(v, r) >= 0
+        }
+        if r[1] > 0 {
+            return v[0] == 0 && v[1] == r[1] && hc_cli_ver_cmp(v, r) >= 0
+        }
+        return v[0] == 0 && v[1] == 0 && v[2] == r[2]
+    }
+    if op == "~" {
+        return v[0] == r[0] && v[1] == r[1] && hc_cli_ver_cmp(v, r) >= 0
+    }
+    if op == ">=" {
+        return hc_cli_ver_cmp(v, r) >= 0
+    }
+    return hc_cli_ver_cmp(v, r) == 0
+}
+
+fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
+    let project_dir = hc_path_dir_name(mf)
+    var search: Array<String> = []
+    let lines = text.split("\n")
+    // searchPaths entries (may appear in [package] or at top level).
+    var li = 0
+    while li < lines.len() {
+        let line = hc_cli_trim(lines[li])
+        if line.starts_with("searchPaths") {
+            let rest = hc_cli_trim(line.slice(11, line.len()))
+            if rest.len() > 0 && rest[0] == "=" {
+                let arr = hc_cli_trim(rest.slice(1, rest.len()))
+                if arr.len() >= 2 && arr[0] == "[" && arr[arr.len() - 1] == "]" {
+                    let elems = arr.slice(1, arr.len() - 1).split(",")
+                    var ei = 0
+                    while ei < elems.len() {
+                        var e = hc_cli_trim(elems[ei])
+                        if e.len() >= 2 && e[0] == "\"" && e[e.len() - 1] == "\"" {
+                            e = e.slice(1, e.len() - 1)
+                        }
+                        if e != "" {
+                            if hc_path_is_abs(e) {
+                                search.push(e)
+                            } else {
+                                search.push(hc_path_make_abs(project_dir, e))
+                            }
+                        }
+                        ei += 1
+                    }
+                }
+            }
+        }
+        li += 1
+    }
+    var lock = "# Generated by Hydrogen. Do not edit by hand.\nversion = 1\n"
+    var section = ""
+    var i = 0
+    while i < lines.len() {
+        let line = hc_cli_trim(lines[i])
+        if line.len() > 1 && line[0] == "[" {
+            var close = line.len() - 1
+            while close > 0 && line[close] != "]" {
+                close -= 1
+            }
+            if line[close] == "]" {
+                section = line.slice(1, close)
+            }
+        } else if section == "dependencies" && line != "" && !line.starts_with("#") {
+            let eq = hc_cli_index_of(line, "=")
+            if eq > 0 {
+                let name = hc_cli_trim(line.slice(0, eq))
+                var rest = hc_cli_trim(line.slice(eq + 1, line.len()))
+                if rest.len() >= 2 && rest[0] == "{" && rest[rest.len() - 1] == "}" {
+                    rest = rest.slice(1, rest.len() - 1)
+                }
+                let dpath = hc_cli_inline_get(rest, "path")
+                let dgit = hc_cli_inline_get(rest, "git")
+                let drev = hc_cli_inline_get(rest, "rev")
+                let dver_req = hc_cli_inline_get(rest, "version")
+                var source = ""
+                var version = ""
+                var commit = ""
+                var depdir = ""
+                if dpath != "" {
+                    depdir = hc_path_make_abs(project_dir, dpath)
+                    source = "path:" + dpath
+                } else if dgit != "" {
+                    depdir = project_dir + "/.hydrogen/deps/" + name
+                    if !hc_cli_is_dir(depdir) {
+                        match exec("mkdir", ["-p", project_dir + "/.hydrogen/deps"]) {
+                            Result::Ok(_) => {}
+                            Result::Err(_) => {}
+                        }
+                        match exec("git", ["clone", "-q", dgit, depdir]) {
+                            Result::Ok(_) => {}
+                            Result::Err(_) => {
+                                return HC_ProjectInfo {
+                                    search: search,
+                                    error: "failed to fetch git dependency '" + name + "'",
+                                }
+                            }
+                        }
+                    }
+                    if drev != "" {
+                        match exec("git", ["-C", depdir, "checkout", "-q", drev]) {
+                            Result::Ok(_) => {}
+                            Result::Err(_) => {
+                                return HC_ProjectInfo {
+                                    search: search,
+                                    error: "failed to checkout git dependency '" + name + "' rev '" + drev + "'",
+                                }
+                            }
+                        }
+                    }
+                    match exec("git", ["-C", depdir, "rev-parse", "HEAD"]) {
+                        Result::Ok(o) => {
+                            commit = hc_cli_trim(o)
+                        }
+                        Result::Err(_) => {
+                            return HC_ProjectInfo {
+                                search: search,
+                                error: "failed to resolve git dependency '" + name + "'",
+                            }
+                        }
+                    }
+                    source = "git:" + dgit
+                } else {
+                    i += 1
+                    continue
+                }
+                let dep_toml = depdir + "/hydrogen.toml"
+                var dep_text = ""
+                match read_file(dep_toml) {
+                    Result::Ok(t) => {
+                        dep_text = t
+                    }
+                    Result::Err(_) => {
+                        return HC_ProjectInfo {
+                            search: search,
+                            error: "dependency '" + name + "' has no hydrogen.toml",
+                        }
+                    }
+                }
+                version = hc_cli_manifest_get(dep_text, "package", "version")
+                if !hc_cli_version_satisfies(version, dver_req) {
+                    return HC_ProjectInfo {
+                        search: search,
+                        error: "dependency '" + name + "' version " + version + " does not satisfy " + dver_req,
+                    }
+                }
+                search.push(depdir + "/src")
+                search.push(depdir)
+                lock += "\n[package." + name + "]\nsource = \"" + source + "\"\nversion = \"" + version + "\"\n"
+                if dgit != "" {
+                    if drev != "" {
+                        lock += "rev = \"" + drev + "\"\n"
+                    }
+                    lock += "commit = \"" + commit + "\"\n"
+                }
+            }
+        }
+        i += 1
+    }
+    if !hc_cli_write_ok(project_dir + "/hydrogen.lock", lock) {
+        return HC_ProjectInfo {
+            search: search,
+            error: "cannot write hydrogen.lock in " + project_dir,
+        }
+    }
+    return HC_ProjectInfo {
+        search: search,
+        error: "",
+    }
 }
 
 struct HC_DocSym {
@@ -30582,6 +30852,247 @@ fn hc_cli_manifest_get(text: String, section: String, key: String) -> String {
     return ""
 }
 
+struct HC_ExplainEntry {
+    key: String,
+    human: String,
+    json: String,
+}
+
+fn hc_cli_explain_entries() -> Array<HC_ExplainEntry> {
+    return [
+        HC_ExplainEntry {
+            key: "h0001",
+            human: "H0001 - 文件 / 项目 / IO 错误\n\n**何时出现**：找不到源文件、import 路径无法解析、读写文件失败、hydrogen.toml 配置/依赖问题。\n\n**怎么修**：\n- 相对 import 以**当前文件所在目录**为基准（`import \"../util.hydro\"`）；找不到时检查路径与扩展名（可省略 `.hydro`）。\n- 入口文件必须存在；项目模式看 `hydrogen.toml` 的 `[package].entry`。\n- 不要在 `.hydrogen/`、`target/` 里找源码或放源码。\n- 读写文件前确认父目录已存在（`write_file` 不自动建目录，参见 SPEC §10）。\n\n",
+            json: "{\"code\":\"H0001\",\"title\":\"文件 / 项目 / IO 错误\",\"text\":\"**何时出现**：找不到源文件、import 路径无法解析、读写文件失败、hydrogen.toml 配置/依赖问题。\\n\\n**怎么修**：\\n- 相对 import 以**当前文件所在目录**为基准（`import \\\"../util.hydro\\\"`）；找不到时检查路径与扩展名（可省略 `.hydro`）。\\n- 入口文件必须存在；项目模式看 `hydrogen.toml` 的 `[package].entry`。\\n- 不要在 `.hydrogen/`、`target/` 里找源码或放源码。\\n- 读写文件前确认父目录已存在（`write_file` 不自动建目录，参见 SPEC §10）。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0002",
+            human: "H0002 - 命令行用法错误\n\n**何时出现**：未知子命令/选项、缺少参数值、多余参数、目标名拼写错误。\n\n**怎么修**：运行 `hydrogen help`；常用命令：`hydrogen run/check/test/build/fmt/doc/explain/doctor/tour/new/init/lsp`。\n目标名：`auto`、`aarch64-linux`、`x86_64-linux`、`x86_64-windows`。\n\n",
+            json: "{\"code\":\"H0002\",\"title\":\"命令行用法错误\",\"text\":\"**何时出现**：未知子命令/选项、缺少参数值、多余参数、目标名拼写错误。\\n\\n**怎么修**：运行 `hydrogen help`；常用命令：`hydrogen run/check/test/build/fmt/doc/explain/doctor/tour/new/init/lsp`。\\n目标名：`auto`、`aarch64-linux`、`x86_64-linux`、`x86_64-windows`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0100",
+            human: "H0100 - 语法错误（通用）\n\n**何时出现**：源码不符合 H 语法，解析器无法继续。\n\n**常见原因**：\n- 语句末尾误加分号 `;`（H 不用分号，语句按换行分隔）。\n- 使用了中文标点（`；`、`（`、`）`、`“”`）或花括号不配对。\n- `fn` 缺少参数/返回类型（`fn f(x: Int) -> Int { ... }`）、`if` 条件缺括号外花括号。\n- `match` 分支写成 `模式 => 表达式,`；分支体是表达式，也可以是块 `{ ... }`。\n**提示**：先跑 `hydrogen fmt --check` 或 `hydrogen check`，从最早一条错误开始修。\n\n",
+            json: "{\"code\":\"H0100\",\"title\":\"语法错误（通用）\",\"text\":\"**何时出现**：源码不符合 H 语法，解析器无法继续。\\n\\n**常见原因**：\\n- 语句末尾误加分号 `;`（H 不用分号，语句按换行分隔）。\\n- 使用了中文标点（`；`、`（`、`）`、`“”`）或花括号不配对。\\n- `fn` 缺少参数/返回类型（`fn f(x: Int) -> Int { ... }`）、`if` 条件缺括号外花括号。\\n- `match` 分支写成 `模式 => 表达式,`；分支体是表达式，也可以是块 `{ ... }`。\\n**提示**：先跑 `hydrogen fmt --check` 或 `hydrogen check`，从最早一条错误开始修。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0101",
+            human: "H0101 - 意外的 token / 字符\n\n**何时出现**：解析器遇到不符合当前语法位置的 token 或非法字符。\n\n**怎么修**：检查错误列附近是否漏了 `)`/`]`/`}`、逗号、`:`、`->`；是否拼错关键字；是否混入中文标点或不可见字符。\n示例错误：`let x = (1 + 2;` → 补上 `)` 并去掉 `;`。\n\n",
+            json: "{\"code\":\"H0101\",\"title\":\"意外的 token / 字符\",\"text\":\"**何时出现**：解析器遇到不符合当前语法位置的 token 或非法字符。\\n\\n**怎么修**：检查错误列附近是否漏了 `)`/`]`/`}`、逗号、`:`、`->`；是否拼错关键字；是否混入中文标点或不可见字符。\\n示例错误：`let x = (1 + 2;` → 补上 `)` 并去掉 `;`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0102",
+            human: "H0102 - 字面量/注释未闭合\n\n**何时出现**：字符串或块注释没有正确的结束符。\n\n**怎么修**：H 字符串用双引号 `\"...\"`，字符串不能跨行，换行需写 `\\n`；检查是否漏了结尾 `\"` 或转义 `\\\\` 把引号吃掉了。\n\n",
+            json: "{\"code\":\"H0102\",\"title\":\"字面量/注释未闭合\",\"text\":\"**何时出现**：字符串或块注释没有正确的结束符。\\n\\n**怎么修**：H 字符串用双引号 `\\\"...\\\"`，字符串不能跨行，换行需写 `\\\\n`；检查是否漏了结尾 `\\\"` 或转义 `\\\\\\\\` 把引号吃掉了。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0103",
+            human: "H0103 - 缺少或多余的分隔符 / 期望的 token\n\n**何时出现**：期望 `)`、`]`、`}`、`:`、`=`、类型标注或块，但遇到别的内容。\n\n**怎么修**：检查括号配对；`fn` 参数需 `name: Type`；`let x = 值` 必须有初始值；`if cond { ... } else { ... }`；\n`struct P { x: Int, y: Int }` 字段用逗号分隔。\n\n",
+            json: "{\"code\":\"H0103\",\"title\":\"缺少或多余的分隔符 / 期望的 token\",\"text\":\"**何时出现**：期望 `)`、`]`、`}`、`:`、`=`、类型标注或块，但遇到别的内容。\\n\\n**怎么修**：检查括号配对；`fn` 参数需 `name: Type`；`let x = 值` 必须有初始值；`if cond { ... } else { ... }`；\\n`struct P { x: Int, y: Int }` 字段用逗号分隔。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0104",
+            human: "H0104 - 非法字面量\n\n**何时出现**：整数/浮点/转义/字符字面量写法不合法。\n\n**怎么修**：整数可用十进制/`0x`/`0o`/`0b` 与 `_` 分隔；浮点需小数点（`1.0`）；转义仅支持常见序列（`\\n`、`\\t`、`\\r`、`\\\\`、`\\\"`、`\\0` 等）。\n\n",
+            json: "{\"code\":\"H0104\",\"title\":\"非法字面量\",\"text\":\"**何时出现**：整数/浮点/转义/字符字面量写法不合法。\\n\\n**怎么修**：整数可用十进制/`0x`/`0o`/`0b` 与 `_` 分隔；浮点需小数点（`1.0`）；转义仅支持常见序列（`\\\\n`、`\\\\t`、`\\\\r`、`\\\\\\\\`、`\\\\\\\"`、`\\\\0` 等）。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0200",
+            human: "H0200 - 类型不匹配（type mismatch）\n\n**何时出现**：`expected 期望类型, found 实际类型` —— 赋值、传参、返回值、数组元素、分支结果或 `if` 条件类型不一致。\n\n**关键规则**：H **没有隐式数值转换**：`Int` 与 `Float` 不能混用。\n- `Int -> Float`：`x.to_float()`；`Float -> Int`：`x.to_int()`（截断）。\n- `Bool -> Int`：`b.to_int()`；`Int -> String`：`str(x)` 或 `\"...{}\", x`。\n- `if`/`match` 各分支的表达式类型必须一致；不返回值时写 `-> Unit` 或省略返回类型，块内不产生值。\n**例**：`let n: Int = 1.5` 错；`let n: Int = 1.5.to_int()` 对。\n\n",
+            json: "{\"code\":\"H0200\",\"title\":\"类型不匹配（type mismatch）\",\"text\":\"**何时出现**：`expected 期望类型, found 实际类型` —— 赋值、传参、返回值、数组元素、分支结果或 `if` 条件类型不一致。\\n\\n**关键规则**：H **没有隐式数值转换**：`Int` 与 `Float` 不能混用。\\n- `Int -> Float`：`x.to_float()`；`Float -> Int`：`x.to_int()`（截断）。\\n- `Bool -> Int`：`b.to_int()`；`Int -> String`：`str(x)` 或 `\\\"...{}\\\", x`。\\n- `if`/`match` 各分支的表达式类型必须一致；不返回值时写 `-> Unit` 或省略返回类型，块内不产生值。\\n**例**：`let n: Int = 1.5` 错；`let n: Int = 1.5.to_int()` 对。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0201",
+            human: "H0201 - 运算符不适用于当前操作数\n\n**何时出现**：操作数类型不支持该运算符/比较（例如 `MutexGuard<Int> == MutexGuard<Int>`、`dyn Show < dyn Show`、字符串与其他类型比较）。\n\n**怎么修**：先把操作数转换成相同且支持运算的类型（如 `.to_int()`/`.to_float()`/`str(x)`），或先解包/取值（如 `g.get()`）再比较；\n结构体/枚举的比较需要实现 `Eq`/`Compare`（或 `Show` 用于格式化）。\n\n",
+            json: "{\"code\":\"H0201\",\"title\":\"运算符不适用于当前操作数\",\"text\":\"**何时出现**：操作数类型不支持该运算符/比较（例如 `MutexGuard<Int> == MutexGuard<Int>`、`dyn Show < dyn Show`、字符串与其他类型比较）。\\n\\n**怎么修**：先把操作数转换成相同且支持运算的类型（如 `.to_int()`/`.to_float()`/`str(x)`），或先解包/取值（如 `g.get()`）再比较；\\n结构体/枚举的比较需要实现 `Eq`/`Compare`（或 `Show` 用于格式化）。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0202",
+            human: "H0202 - 参数个数 / 格式占位符数量不匹配\n\n**何时出现**：函数/方法调用实参个数不对，或 `\"{} {}\"` 占位符与实参数量不一致。\n\n**怎么修**：数清形参与 `{}`；字面量格式串在编译期检查（`format string expects N argument(s)`），变量格式串在运行时 panic。\n要输出字面花括号写 `{{` / `}}`；打印一个值直接 `println(\"{}\", x)`。\n\n",
+            json: "{\"code\":\"H0202\",\"title\":\"参数个数 / 格式占位符数量不匹配\",\"text\":\"**何时出现**：函数/方法调用实参个数不对，或 `\\\"{} {}\\\"` 占位符与实参数量不一致。\\n\\n**怎么修**：数清形参与 `{}`；字面量格式串在编译期检查（`format string expects N argument(s)`），变量格式串在运行时 panic。\\n要输出字面花括号写 `{{` / `}}`；打印一个值直接 `println(\\\"{}\\\", x)`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0204",
+            human: "H0204 - 值/类型不满足操作、格式或容器要求\n\n**何时出现**：把不支持格式化的类型直接传给 `println`/`format`（如 `Mutex<Int>`、`AtomicU32`、函数、迭代器等）；\n或容器元素/键类型不满足要求：`Map` 键必须是 `Int`/`Float`/`Bool`/`String`；`Set` 元素必须可相等比较且可克隆（不能是 `Atomic*`、迭代器、函数或不可比较类型）。\n\n**怎么修**：\n- 打印前先取出实际负载：`g.get()`、`m.with(|v| ...)` 或在 `match` 中解包；自定义类型实现 `Show` trait 以支持 `{}` 格式化。\n- `Map` 键改用基本类型（如整数 ID 或 `String`）；需要复合键时先 `str()`/编码成 `String`。\n- `Set` 元素使用基本类型或实现了相等比较/克隆的结构体（参见 SPEC 的 `Eq`/`Set` 章节）。\n\n",
+            json: "{\"code\":\"H0204\",\"title\":\"值/类型不满足操作、格式或容器要求\",\"text\":\"**何时出现**：把不支持格式化的类型直接传给 `println`/`format`（如 `Mutex<Int>`、`AtomicU32`、函数、迭代器等）；\\n或容器元素/键类型不满足要求：`Map` 键必须是 `Int`/`Float`/`Bool`/`String`；`Set` 元素必须可相等比较且可克隆（不能是 `Atomic*`、迭代器、函数或不可比较类型）。\\n\\n**怎么修**：\\n- 打印前先取出实际负载：`g.get()`、`m.with(|v| ...)` 或在 `match` 中解包；自定义类型实现 `Show` trait 以支持 `{}` 格式化。\\n- `Map` 键改用基本类型（如整数 ID 或 `String`）；需要复合键时先 `str()`/编码成 `String`。\\n- `Set` 元素使用基本类型或实现了相等比较/克隆的结构体（参见 SPEC 的 `Eq`/`Set` 章节）。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0701",
+            human: "H0701 - 原子 / 同步原语用法错误\n\n**何时出现**：原子操作使用了不合法的 `Ordering`（`load` 只允许 `Relaxed`/`Acquire`/`SeqCst`；`store` 只允许 `Relaxed`/`Release`/`SeqCst`；\n`compare_exchange` 的失败序不能是 `Release`/`AcqRel` 且不能强于成功序）；或 `Condvar.wait` 传入了非 `MutexGuard`；或对锁/原子值直接格式化。\n\n**怎么修**：按操作语义选择内存序（一般 `SeqCst` 或 `Acquire`/`Release` 配对）；`Condvar.wait` 的第一个参数必须是该互斥锁的 `MutexGuard`；\n锁/原子/守卫先取值再打印（`g.get()`、`m.with(|v| ...)`）。详见 SPEC §14.5/§14.6。\n\n",
+            json: "{\"code\":\"H0701\",\"title\":\"原子 / 同步原语用法错误\",\"text\":\"**何时出现**：原子操作使用了不合法的 `Ordering`（`load` 只允许 `Relaxed`/`Acquire`/`SeqCst`；`store` 只允许 `Relaxed`/`Release`/`SeqCst`；\\n`compare_exchange` 的失败序不能是 `Release`/`AcqRel` 且不能强于成功序）；或 `Condvar.wait` 传入了非 `MutexGuard`；或对锁/原子值直接格式化。\\n\\n**怎么修**：按操作语义选择内存序（一般 `SeqCst` 或 `Acquire`/`Release` 配对）；`Condvar.wait` 的第一个参数必须是该互斥锁的 `MutexGuard`；\\n锁/原子/守卫先取值再打印（`g.get()`、`m.with(|v| ...)`）。详见 SPEC §14.5/§14.6。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0203",
+            human: "H0203 - `?` 的错误类型不匹配\n\n**何时出现**：`?` 的错误类型/None 与当前函数返回类型不一致。\n\n**怎么修**：让函数返回 `Result<_, E>`（与 `?` 的错误类型相同），或改用 `match`/`if let` 显式处理不同错误类型并自行合并。\n\n",
+            json: "{\"code\":\"H0203\",\"title\":\"`?` 的错误类型不匹配\",\"text\":\"**何时出现**：`?` 的错误类型/None 与当前函数返回类型不一致。\\n\\n**怎么修**：让函数返回 `Result<_, E>`（与 `?` 的错误类型相同），或改用 `match`/`if let` 显式处理不同错误类型并自行合并。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0300",
+            human: "H0300 - 未知标识符 / 类型 / trait\n\n**何时出现**：名字不在作用域、拼写错误、未 import 对应文件，或类型名写错。\n\n**怎么修**：\n- 检查拼写与大小写（类型首字母大写）。\n- 跨文件使用需 `import \"相对路径.hydro\";`（import 会把该文件顶层声明并入当前程序）。\n- 先声明后使用（函数/类型顺序一般不限，但 import 必须能解析）。\n- 使用标准库模块时按示例相对路径 import，如 `import \"../stdlib/gfx/gfx.hydro\";`。\n\n",
+            json: "{\"code\":\"H0300\",\"title\":\"未知标识符 / 类型 / trait\",\"text\":\"**何时出现**：名字不在作用域、拼写错误、未 import 对应文件，或类型名写错。\\n\\n**怎么修**：\\n- 检查拼写与大小写（类型首字母大写）。\\n- 跨文件使用需 `import \\\"相对路径.hydro\\\";`（import 会把该文件顶层声明并入当前程序）。\\n- 先声明后使用（函数/类型顺序一般不限，但 import 必须能解析）。\\n- 使用标准库模块时按示例相对路径 import，如 `import \\\"../stdlib/gfx/gfx.hydro\\\";`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0301",
+            human: "H0301 - 类型没有该字段 / 方法 / 关联项\n\n**何时出现**：访问不存在的字段或方法、遗漏关联类型/常量、`Box`/`Mutex` 等句柄没有目标方法。\n\n**怎么修**：查 `docs/SPEC.md`、`docs/STDLIB.md` 或生成的 `hydrogen doc`；\n字段名/方法名区分大小写；确认类型（`Box<Int>` 不能 `.push`）；结构体字面量要写全所有字段（`P { x: 1, y: 2 }`）。\n\n",
+            json: "{\"code\":\"H0301\",\"title\":\"类型没有该字段 / 方法 / 关联项\",\"text\":\"**何时出现**：访问不存在的字段或方法、遗漏关联类型/常量、`Box`/`Mutex` 等句柄没有目标方法。\\n\\n**怎么修**：查 `docs/SPEC.md`、`docs/STDLIB.md` 或生成的 `hydrogen doc`；\\n字段名/方法名区分大小写；确认类型（`Box<Int>` 不能 `.push`）；结构体字面量要写全所有字段（`P { x: 1, y: 2 }`）。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0302",
+            human: "H0302 - 重复定义\n\n**何时出现**：同名函数/类型/字段/方法重复，重复 `impl`，或同一 trait 对同一类型实现多次。\n\n**怎么修**：改名或合并定义；同一类型同一 trait 只保留一个 `impl`；同一 `struct` 不重复声明字段。\n\n",
+            json: "{\"code\":\"H0302\",\"title\":\"重复定义\",\"text\":\"**何时出现**：同名函数/类型/字段/方法重复，重复 `impl`，或同一 trait 对同一类型实现多次。\\n\\n**怎么修**：改名或合并定义；同一类型同一 trait 只保留一个 `impl`；同一 `struct` 不重复声明字段。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0303",
+            human: "H0303 - 不可变绑定 / 需要 `var`\n\n**何时出现**：给 `let` 变量、函数参数、`self` 或模式绑定（`match`/`if let` 绑定）赋值；闭包内修改被捕获变量；在 `for` 循环体内修改被迭代的数组根变量。\n\n**怎么修**：\n- 需要重新赋值的局部变量用 `var x = ...`（`let` 只读）。\n- `match`/`if let` 的模式绑定是只读快照；需要修改请绑定到 `var` 局部副本（`var v = bound`）。\n- 闭包按值捕获外层变量且只读：把可变状态放在闭包内部的局部 `var`，或通过参数/返回值传递。\n- 遍历时不能修改被迭代的根数组：先复制 `let copy = arr.slice(0, arr.len())` 再遍历/修改原数组。\n\n",
+            json: "{\"code\":\"H0303\",\"title\":\"不可变绑定 / 需要 `var`\",\"text\":\"**何时出现**：给 `let` 变量、函数参数、`self` 或模式绑定（`match`/`if let` 绑定）赋值；闭包内修改被捕获变量；在 `for` 循环体内修改被迭代的数组根变量。\\n\\n**怎么修**：\\n- 需要重新赋值的局部变量用 `var x = ...`（`let` 只读）。\\n- `match`/`if let` 的模式绑定是只读快照；需要修改请绑定到 `var` 局部副本（`var v = bound`）。\\n- 闭包按值捕获外层变量且只读：把可变状态放在闭包内部的局部 `var`，或通过参数/返回值传递。\\n- 遍历时不能修改被迭代的根数组：先复制 `let copy = arr.slice(0, arr.len())` 再遍历/修改原数组。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0304",
+            human: "H0304 - 保留名 / 位置不合法的语句\n\n**何时出现**：使用保留类型名（如 `Map`/`Set`/`String` 不能当作用户类型名）、在函数外写 `return`、非法 `self` 用法等。\n\n**怎么修**：换一个名字；`return`/`?` 只能出现在函数体内；`self` 只能用于 impl 方法首参。\n\n",
+            json: "{\"code\":\"H0304\",\"title\":\"保留名 / 位置不合法的语句\",\"text\":\"**何时出现**：使用保留类型名（如 `Map`/`Set`/`String` 不能当作用户类型名）、在函数外写 `return`、非法 `self` 用法等。\\n\\n**怎么修**：换一个名字；`return`/`?` 只能出现在函数体内；`self` 只能用于 impl 方法首参。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0400",
+            human: "H0400 - match 未穷尽（non-exhaustive match）\n\n**何时出现**：`match` 没有覆盖 scrutinee 类型的所有可能值/变体。\n\n**怎么修**：补齐缺失的枚举变体/模式，或加兜底分支 `_ => { ... }`；`Bool` 可用 `true`/`false`；\n`Array` 模式可加 `..` 覆盖剩余元素（如 `[first, ..]`）。\n\n",
+            json: "{\"code\":\"H0400\",\"title\":\"match 未穷尽（non-exhaustive match）\",\"text\":\"**何时出现**：`match` 没有覆盖 scrutinee 类型的所有可能值/变体。\\n\\n**怎么修**：补齐缺失的枚举变体/模式，或加兜底分支 `_ => { ... }`；`Bool` 可用 `true`/`false`；\\n`Array` 模式可加 `..` 覆盖剩余元素（如 `[first, ..]`）。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0401",
+            human: "H0401 - 不可达的模式分支\n\n**何时出现**：某个分支之前的模式已经覆盖了它，或重复模式。\n\n**怎么修**：删除多余分支，把更具体的模式移到宽泛模式（如 `_`、`..`）之前，去掉重复的 arm。\n\n",
+            json: "{\"code\":\"H0401\",\"title\":\"不可达的模式分支\",\"text\":\"**何时出现**：某个分支之前的模式已经覆盖了它，或重复模式。\\n\\n**怎么修**：删除多余分支，把更具体的模式移到宽泛模式（如 `_`、`..`）之前，去掉重复的 arm。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0402",
+            human: "H0402 - 模式类型 / 绑定错误\n\n**何时出现**：模式与值的类型不匹配（如整数用数组模式、字符串值用范围模式）、结构体模式缺字段或字段名错、重复绑定同名变量、\nrange 模式边界不是整数字面量或范围反了、在 or-pattern 各分支绑定变量（暂不支持）。\n\n**怎么修**：模式与类型对应；结构体模式写全字段或 `..`；每个名字只绑定一次；范围写 `lo..hi`/`lo..=hi` 且 `lo <= hi`；\nor-pattern 需要绑定时改写成多个 arm 或先匹配再在分支内取字段。\n\n",
+            json: "{\"code\":\"H0402\",\"title\":\"模式类型 / 绑定错误\",\"text\":\"**何时出现**：模式与值的类型不匹配（如整数用数组模式、字符串值用范围模式）、结构体模式缺字段或字段名错、重复绑定同名变量、\\nrange 模式边界不是整数字面量或范围反了、在 or-pattern 各分支绑定变量（暂不支持）。\\n\\n**怎么修**：模式与类型对应；结构体模式写全字段或 `..`；每个名字只绑定一次；范围写 `lo..hi`/`lo..=hi` 且 `lo <= hi`；\\nor-pattern 需要绑定时改写成多个 arm 或先匹配再在分支内取字段。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0403",
+            human: "H0403 - for / range 用法错误\n\n**何时出现**：`for` 迭代了不支持的值（只能是 `Array`、`String`、整数范围或实现迭代协议的值）；或把 range 表达式用在 `for` 之外。\n\n**怎么修**：`for x in 0..10 { ... }` / `for x in arr { ... }` / `for x in arr.iter() { ... }`；\n需要普通循环时用 `while` 或 `loop`；索引遍历用 `var i = 0; while i < n { ...; i += 1 }`。\n\n",
+            json: "{\"code\":\"H0403\",\"title\":\"for / range 用法错误\",\"text\":\"**何时出现**：`for` 迭代了不支持的值（只能是 `Array`、`String`、整数范围或实现迭代协议的值）；或把 range 表达式用在 `for` 之外。\\n\\n**怎么修**：`for x in 0..10 { ... }` / `for x in arr { ... }` / `for x in arr.iter() { ... }`；\\n需要普通循环时用 `while` 或 `loop`；索引遍历用 `var i = 0; while i < n { ...; i += 1 }`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0500",
+            human: "H0500 - trait 实现 / 约束错误\n\n**何时出现**：类型未实现所需 trait（如 `Show`/`Eq`）、impl 缺少方法或关联类型、方法签名与 trait 声明不一致、trait 方法首参不是 `self`。\n\n**怎么修**：按 trait 声明补全 `impl Trait for Type { ... }`；方法名/参数/返回类型逐字对齐；\ntrait 方法要能对接收者分派，首参需为 `self`（`&self` 语法不存在，H 统一 `self`）。\n\n",
+            json: "{\"code\":\"H0500\",\"title\":\"trait 实现 / 约束错误\",\"text\":\"**何时出现**：类型未实现所需 trait（如 `Show`/`Eq`）、impl 缺少方法或关联类型、方法签名与 trait 声明不一致、trait 方法首参不是 `self`。\\n\\n**怎么修**：按 trait 声明补全 `impl Trait for Type { ... }`；方法名/参数/返回类型逐字对齐；\\ntrait 方法要能对接收者分派，首参需为 `self`（`&self` 语法不存在，H 统一 `self`）。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0501",
+            human: "H0501 - trait 不是对象安全的（不能用于 dyn Trait）\n\n**何时出现**：trait 含泛型方法、返回 `Self`、带 `Self` 参数、或声明关联类型时，不能写成 `dyn Trait`。\n\n**怎么修**：需要动态分派时把 trait 改为对象安全（去掉泛型方法/关联类型，用具体类型替代 `Self` 返回值），\n或改用泛型 `fn f<T: Trait>(x: T)` 静态分派；关联类型可用具体类型参数替代。\n\n",
+            json: "{\"code\":\"H0501\",\"title\":\"trait 不是对象安全的（不能用于 dyn Trait）\",\"text\":\"**何时出现**：trait 含泛型方法、返回 `Self`、带 `Self` 参数、或声明关联类型时，不能写成 `dyn Trait`。\\n\\n**怎么修**：需要动态分派时把 trait 改为对象安全（去掉泛型方法/关联类型，用具体类型替代 `Self` 返回值），\\n或改用泛型 `fn f<T: Trait>(x: T)` 静态分派；关联类型可用具体类型参数替代。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0502",
+            human: "H0502 - 递归值类型\n\n**何时出现**：结构体/枚举通过字段直接或间接包含自身（无限大小），或递归类型别名。\n\n**怎么修**：用 `Box<T>` 在堆上断环：\n```hydro\nstruct Node { value: Int, next: Option<Box<Node>> }\n```\n\n",
+            json: "{\"code\":\"H0502\",\"title\":\"递归值类型\",\"text\":\"**何时出现**：结构体/枚举通过字段直接或间接包含自身（无限大小），或递归类型别名。\\n\\n**怎么修**：用 `Box<T>` 在堆上断环：\\n```hydro\\nstruct Node { value: Int, next: Option<Box<Node>> }\\n```\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0503",
+            human: "H0503 - 泛型 / 类型参数错误\n\n**何时出现**：类型实参个数不对、类型参数缺少对应 trait 约束里的关联类型、对泛型 trait/泛型类型别名（暂不支持）、\n把保留名当类型名/类型参数名。\n\n**怎么修**：按声明补齐 `<...>` 实参（如 `Map<String, Int>`、`Mutex<Int>`、`AtomicU32` 无泛型）；\n在泛型参数上声明所需约束（`fn f<T: Show>(x: T)`）；给别名/类型换一个非保留名。\n\n",
+            json: "{\"code\":\"H0503\",\"title\":\"泛型 / 类型参数错误\",\"text\":\"**何时出现**：类型实参个数不对、类型参数缺少对应 trait 约束里的关联类型、对泛型 trait/泛型类型别名（暂不支持）、\\n把保留名当类型名/类型参数名。\\n\\n**怎么修**：按声明补齐 `<...>` 实参（如 `Map<String, Int>`、`Mutex<Int>`、`AtomicU32` 无泛型）；\\n在泛型参数上声明所需约束（`fn f<T: Show>(x: T)`）；给别名/类型换一个非保留名。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0600",
+            human: "H0600 - extern / FFI 错误\n\n**何时出现**：`extern` 声明写法或 ABI 不受支持、给 extern 函数写了函数体、`#[link_name]` 用错位置、\n或当前目标不支持该 ABI/声明。\n\n**怎么修**：\n- 一般 C 函数：`extern \"C\" fn puts(s: String) -> Int;`（ABI 常用 `\"C\"`；Linux x86-64 也接受 `\"sysv\"`，AArch64 接受 `\"aapcs64\"`）。\n- 给 C 符号改 H 名：`#[link_name = \"symbol\"] extern \"C\" fn alias(...)`。\n- 编译时提供头文件与库：`--include <header>` / `--link <lib>`（或写入 `hydrogen.toml` 的 `[ffi]`）。\n- FFI 只支持标量/字符串/Unit 参数与返回（无结构体按值、无回调）；详见 `docs/SPEC.md` §6 与 `docs/FFI_DESIGN.md`。\n\n",
+            json: "{\"code\":\"H0600\",\"title\":\"extern / FFI 错误\",\"text\":\"**何时出现**：`extern` 声明写法或 ABI 不受支持、给 extern 函数写了函数体、`#[link_name]` 用错位置、\\n或当前目标不支持该 ABI/声明。\\n\\n**怎么修**：\\n- 一般 C 函数：`extern \\\"C\\\" fn puts(s: String) -> Int;`（ABI 常用 `\\\"C\\\"`；Linux x86-64 也接受 `\\\"sysv\\\"`，AArch64 接受 `\\\"aapcs64\\\"`）。\\n- 给 C 符号改 H 名：`#[link_name = \\\"symbol\\\"] extern \\\"C\\\" fn alias(...)`。\\n- 编译时提供头文件与库：`--include <header>` / `--link <lib>`（或写入 `hydrogen.toml` 的 `[ffi]`）。\\n- FFI 只支持标量/字符串/Unit 参数与返回（无结构体按值、无回调）；详见 `docs/SPEC.md` §6 与 `docs/FFI_DESIGN.md`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0601",
+            human: "H0601 - 属性 / 全局钩子错误\n\n**何时出现**：属性写法/位置不支持或重复；`#[panic_handler]` 签名不对；`#[global_allocator]` 工厂不合法。\n\n**怎么修**：\n- `#[panic_handler]` 必须是顶层函数 `fn on_panic(msg: String) -> Never` 且全局只能一个。\n- `#[global_allocator]` 必须标记在**无参数**的顶层工厂函数上，返回一个实现内建 `Allocator` trait 的具体类型（实现 `alloc(self, size: Int) -> *mut Bool` 与 `dealloc(self, ptr: *mut Bool, size: Int)`）；\n  工厂里不能分配 H 堆值（详见 SPEC §14.7）。\n- `#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]` 只用于结构体/枚举定义；`#[link_name]` 只用于顶层 `extern` 声明。\n\n",
+            json: "{\"code\":\"H0601\",\"title\":\"属性 / 全局钩子错误\",\"text\":\"**何时出现**：属性写法/位置不支持或重复；`#[panic_handler]` 签名不对；`#[global_allocator]` 工厂不合法。\\n\\n**怎么修**：\\n- `#[panic_handler]` 必须是顶层函数 `fn on_panic(msg: String) -> Never` 且全局只能一个。\\n- `#[global_allocator]` 必须标记在**无参数**的顶层工厂函数上，返回一个实现内建 `Allocator` trait 的具体类型（实现 `alloc(self, size: Int) -> *mut Bool` 与 `dealloc(self, ptr: *mut Bool, size: Int)`）；\\n  工厂里不能分配 H 堆值（详见 SPEC §14.7）。\\n- `#[repr(C)]`/`#[repr(packed)]`/`#[repr(align(N))]` 只用于结构体/枚举定义；`#[link_name]` 只用于顶层 `extern` 声明。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0700",
+            human: "H0700 - unsafe / 裸指针错误\n\n**何时出现**：在安全代码中解引用裸指针、做指针运算、调用 `read_volatile`/`write_volatile`、`raw_alloc`/`raw_free`，或缺少 `unsafe` 块/`unsafe fn`。\n\n**怎么修**：把相关操作放进 `unsafe { ... }` 或标为 `unsafe fn`；裸指针是 `*const T` / `*mut T`，\n读写用 `p.read()`/`p.write(v)` 或 `.read_volatile()`/`.write_volatile(v)`，偏移用 `p.add(n)`；\n指针只保证不悬垂由你自己保证：不要解引用空指针/未初始化内存，注意对齐与边界。\n参考 `docs/SPEC.md` §14 与 `examples/`、`tests/run/systems_*.hydro`。\n\n",
+            json: "{\"code\":\"H0700\",\"title\":\"unsafe / 裸指针错误\",\"text\":\"**何时出现**：在安全代码中解引用裸指针、做指针运算、调用 `read_volatile`/`write_volatile`、`raw_alloc`/`raw_free`，或缺少 `unsafe` 块/`unsafe fn`。\\n\\n**怎么修**：把相关操作放进 `unsafe { ... }` 或标为 `unsafe fn`；裸指针是 `*const T` / `*mut T`，\\n读写用 `p.read()`/`p.write(v)` 或 `.read_volatile()`/`.write_volatile(v)`，偏移用 `p.add(n)`；\\n指针只保证不悬垂由你自己保证：不要解引用空指针/未初始化内存，注意对齐与边界。\\n参考 `docs/SPEC.md` §14 与 `examples/`、`tests/run/systems_*.hydro`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0800",
+            human: "H0800 - 常量求值错误\n\n**何时出现**：`const` 初始化依赖自身/形成循环、数组长度/模式边界不是编译期常量、编译期求值失败。\n\n**怎么修**：常量用字面量或可常量求值的表达式；循环依赖拆开命名；\n需要运行时计算的值不要放入 `const`。\n\n",
+            json: "{\"code\":\"H0800\",\"title\":\"常量求值错误\",\"text\":\"**何时出现**：`const` 初始化依赖自身/形成循环、数组长度/模式边界不是编译期常量、编译期求值失败。\\n\\n**怎么修**：常量用字面量或可常量求值的表达式；循环依赖拆开命名；\\n需要运行时计算的值不要放入 `const`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0801",
+            human: "H0801 - 超出编译器限制\n\n**何时出现**：源码嵌套、语义递归、import 深度、泛型实例化数量/深度超过稳定边界。\n\n**怎么修**：拆分过深表达式与函数；减少不必要的嵌套泛型；把大文件拆成多个 import。\n上限见 `docs/STABILITY.md` / SPEC §16（嵌套 256、语义递归 512、import 256、实例化 8192）。\n\n",
+            json: "{\"code\":\"H0801\",\"title\":\"超出编译器限制\",\"text\":\"**何时出现**：源码嵌套、语义递归、import 深度、泛型实例化数量/深度超过稳定边界。\\n\\n**怎么修**：拆分过深表达式与函数；减少不必要的嵌套泛型；把大文件拆成多个 import。\\n上限见 `docs/STABILITY.md` / SPEC §16（嵌套 256、语义递归 512、import 256、实例化 8192）。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0802",
+            human: "H0802 - 当前目标不支持的特性\n\n**何时出现**：使用了该后端/目标尚未实现的能力，或当前平台不可用。\n\n**怎么修**：查看 `docs/SPEC.md` 平台矩阵与 `docs/X64_BACKEND.md` / `docs/WINDOWS_BACKEND.md`；\nx86_64-windows 原生目标目前对系统钩子/同步原语/原子/Set/数组模式等有明确拒绝项；可改用 `--target=x86_64-linux` 或已有支持的组合。\n\n",
+            json: "{\"code\":\"H0802\",\"title\":\"当前目标不支持的特性\",\"text\":\"**何时出现**：使用了该后端/目标尚未实现的能力，或当前平台不可用。\\n\\n**怎么修**：查看 `docs/SPEC.md` 平台矩阵与 `docs/X64_BACKEND.md` / `docs/WINDOWS_BACKEND.md`；\\nx86_64-windows 原生目标目前对系统钩子/同步原语/原子/Set/数组模式等有明确拒绝项；可改用 `--target=x86_64-linux` 或已有支持的组合。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0900",
+            human: "H0900 - 内部错误 / 未分类错误\n\n**何时出现**：编译器内部不变量被打破，或未被分类的错误。\n\n**怎么修**：把完整命令、源码最小复现与 stderr 记录下来反馈；先尝试 `hydrogen check` 与 `--message-format=json` 获取结构化诊断。\n\n",
+            json: "{\"code\":\"H0900\",\"title\":\"内部错误 / 未分类错误\",\"text\":\"**何时出现**：编译器内部不变量被打破，或未被分类的错误。\\n\\n**怎么修**：把完整命令、源码最小复现与 stderr 记录下来反馈；先尝试 `hydrogen check` 与 `--message-format=json` 获取结构化诊断。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "h0901",
+            human: "H0901 - 宿主 / 子进程运行错误\n\n**何时出现**：本机无法运行目标二进制（例如在 ARM64 Linux 上 `hydrogen run --target=x86_64-linux` 却没有设置 `HYDROGEN_QEMU`；\n或 `hydrogen run --target=x86_64-windows` 在非 Windows 主机上）；或子进程启动失败。\n\n**怎么修**：只构建不运行用 `hydrogen build`；x86-64 Linux 在 ARM64 主机上运行需 `export HYDROGEN_QEMU=/path/qemu-x86_64-static`；\nWindows PE 请复制到 Windows 上运行；用 `hydrogen doctor` 检查当前环境。\n\n",
+            json: "{\"code\":\"H0901\",\"title\":\"宿主 / 子进程运行错误\",\"text\":\"**何时出现**：本机无法运行目标二进制（例如在 ARM64 Linux 上 `hydrogen run --target=x86_64-linux` 却没有设置 `HYDROGEN_QEMU`；\\n或 `hydrogen run --target=x86_64-windows` 在非 Windows 主机上）；或子进程启动失败。\\n\\n**怎么修**：只构建不运行用 `hydrogen build`；x86-64 Linux 在 ARM64 主机上运行需 `export HYDROGEN_QEMU=/path/qemu-x86_64-static`；\\nWindows PE 请复制到 Windows 上运行；用 `hydrogen doctor` 检查当前环境。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "mutability",
+            human: "# 可变性与 let/var\n\n- `let x = ...` 只读；需要重新赋值用 `var x = ...`。\n- 函数参数、`self`、`match`/`if let` 的模式绑定都是只读的；先复制到 `var` 再改。\n- 闭包按值捕获外层变量且只读；闭包内自己的 `var` 可以修改。\n- `for x in arr` 循环体内不能修改 `arr` 根变量；需要修改请复制：`let copy = arr.slice(0, arr.len())`，遍历 `copy` 修改 `arr`。\n\n",
+            json: "{\"topic\":\"mutability\",\"text\":\"# 可变性与 let/var\\n\\n- `let x = ...` 只读；需要重新赋值用 `var x = ...`。\\n- 函数参数、`self`、`match`/`if let` 的模式绑定都是只读的；先复制到 `var` 再改。\\n- 闭包按值捕获外层变量且只读；闭包内自己的 `var` 可以修改。\\n- `for x in arr` 循环体内不能修改 `arr` 根变量；需要修改请复制：`let copy = arr.slice(0, arr.len())`，遍历 `copy` 修改 `arr`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "value-semantics",
+            human: "# 值语义与拷贝（重要）\n\n- 所有 H 值（Array/Map/Set/String/struct/enum/Box…）都是值语义：`let b = a`、传参、返回、存入容器会**深拷贝**，\n  修改 b 不影响 a。\n- 因此大数组/大字符串放心传递（参数只读时编译器可按引用传递优化），但循环里频繁复制大容器会产生很多分配。\n- 需要共享可变状态时用内置句柄类型：`Mutex<T>`、`RwLock<T>`、`Atomic*`、`Channel<T>`、`JoinHandle<T>`。\n- 没有引用/借用语法；`*const T`/`*mut T` 只存在于 unsafe 边界，不参与值语义深拷贝。\n\n",
+            json: "{\"topic\":\"value-semantics\",\"text\":\"# 值语义与拷贝（重要）\\n\\n- 所有 H 值（Array/Map/Set/String/struct/enum/Box…）都是值语义：`let b = a`、传参、返回、存入容器会**深拷贝**，\\n  修改 b 不影响 a。\\n- 因此大数组/大字符串放心传递（参数只读时编译器可按引用传递优化），但循环里频繁复制大容器会产生很多分配。\\n- 需要共享可变状态时用内置句柄类型：`Mutex<T>`、`RwLock<T>`、`Atomic*`、`Channel<T>`、`JoinHandle<T>`。\\n- 没有引用/借用语法；`*const T`/`*mut T` 只存在于 unsafe 边界，不参与值语义深拷贝。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "strings",
+            human: "# 字符串（UTF-8 字节）\n\n- `String` 是 UTF-8 字节序列；`s[i]` 返回单字节 `String`，`s.len()` 是**字节数**不是字符数。\n- 索引越界 panic；切片/`split` 也按字节，切在多字节字符中间会得到无效片段；ASCII 文本可放心按字节处理。\n- 拼接用 `+` 或 `format`/`println(\"{} {}\", a, b)；`str(x)` 把数字/布尔转字符串；`\"...{}\", x` 格式化。\n- 字面量格式串的 `{}` 数量在编译期检查；变量格式串在运行期检查。\n- 常用方法：`len`, `trim`, `contains`, `starts_with`, `ends_with`, `replace`, `to_upper`, `to_lower`, `split`, `slice`, `parse_int`, `parse_float`, `repeat`。\n\n",
+            json: "{\"topic\":\"strings\",\"text\":\"# 字符串（UTF-8 字节）\\n\\n- `String` 是 UTF-8 字节序列；`s[i]` 返回单字节 `String`，`s.len()` 是**字节数**不是字符数。\\n- 索引越界 panic；切片/`split` 也按字节，切在多字节字符中间会得到无效片段；ASCII 文本可放心按字节处理。\\n- 拼接用 `+` 或 `format`/`println(\\\"{} {}\\\", a, b)；`str(x)` 把数字/布尔转字符串；`\\\"...{}\\\", x` 格式化。\\n- 字面量格式串的 `{}` 数量在编译期检查；变量格式串在运行期检查。\\n- 常用方法：`len`, `trim`, `contains`, `starts_with`, `ends_with`, `replace`, `to_upper`, `to_lower`, `split`, `slice`, `parse_int`, `parse_float`, `repeat`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "memory",
+            human: "# 内存模型\n\n- 没有 tracing GC/引用计数；原生运行时目前使用 bump allocator（mmap/VirtualAlloc 区域），分配的内存默认**不回收**。\n- 长运行程序（服务主循环、GUI 每帧循环）必须避免每帧做堆分配：复用常驻容器/Canvas，用裸指针或原地修改（参见 examples/gui_demo.hydro）。\n- `Box<T>`/`dyn Trait` 对象/闭包/迭代器/线程栈/Channel 节点也都由堆分配且不回收。\n- 可安装自定义全局分配器（`#[global_allocator]` + `Allocator` trait，支持 ARM64 与 x86-64 Linux；Windows 目标暂不支持）。\n- 详细规则见 SPEC §11 与 §14.7；GC/分配器改进见 1.2 计划。\n\n",
+            json: "{\"topic\":\"memory\",\"text\":\"# 内存模型\\n\\n- 没有 tracing GC/引用计数；原生运行时目前使用 bump allocator（mmap/VirtualAlloc 区域），分配的内存默认**不回收**。\\n- 长运行程序（服务主循环、GUI 每帧循环）必须避免每帧做堆分配：复用常驻容器/Canvas，用裸指针或原地修改（参见 examples/gui_demo.hydro）。\\n- `Box<T>`/`dyn Trait` 对象/闭包/迭代器/线程栈/Channel 节点也都由堆分配且不回收。\\n- 可安装自定义全局分配器（`#[global_allocator]` + `Allocator` trait，支持 ARM64 与 x86-64 Linux；Windows 目标暂不支持）。\\n- 详细规则见 SPEC §11 与 §14.7；GC/分配器改进见 1.2 计划。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "closures",
+            human: "# 闭包\n\n- 语法：`let add = |a: Int, b: Int| -> Int { a + b };`，简写 `|x| x + 1`、无参 `|| 42`。\n- 按值捕获外层变量，捕获后只读；闭包内部可以声明并修改自己的 `var`。\n- 闭包本身是值：复制/传参/返回会深克隆其捕获的变量状态；不存在共享的可变捕获。\n\n",
+            json: "{\"topic\":\"closures\",\"text\":\"# 闭包\\n\\n- 语法：`let add = |a: Int, b: Int| -> Int { a + b };`，简写 `|x| x + 1`、无参 `|| 42`。\\n- 按值捕获外层变量，捕获后只读；闭包内部可以声明并修改自己的 `var`。\\n- 闭包本身是值：复制/传参/返回会深克隆其捕获的变量状态；不存在共享的可变捕获。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "match",
+            human: "# match 与模式匹配\n\n- `match x { 模式 => { ... } ... }`，分支体是块；必须穷尽，可加 `_ => { ... }`。\n- 支持字面量、变量绑定、`_`、枚举变体/负载、结构体字段、数组模式（`[a, b, ..]`）、整数范围模式（`0..=9`）、or-pattern（`1 | 2`）与 guard。\n- 绑定是只读副本；模式不修改被匹配值。\n- `if let 模式 = expr { ... }` / `while let 模式 = expr { ... }` 是单分支简写。\n\n",
+            json: "{\"topic\":\"match\",\"text\":\"# match 与模式匹配\\n\\n- `match x { 模式 => { ... } ... }`，分支体是块；必须穷尽，可加 `_ => { ... }`。\\n- 支持字面量、变量绑定、`_`、枚举变体/负载、结构体字段、数组模式（`[a, b, ..]`）、整数范围模式（`0..=9`）、or-pattern（`1 | 2`）与 guard。\\n- 绑定是只读副本；模式不修改被匹配值。\\n- `if let 模式 = expr { ... }` / `while let 模式 = expr { ... }` 是单分支简写。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "option-result",
+            human: "# Option / Result 与 `?`\n\n- `Option<T>`：`Some(v)` / `None`；`Result<T, E>`：`Ok(v)` / `Err(e)`。\n- `?`：`Result<T,E>` 在 `Err` 时提前返回错误，要求当前函数返回同错误类型（否则用 `match`）。\n- 常用：`unwrap()`（失败 panic）、`unwrap_or(default)`、`get()`、`is_some()`/`is_none()`、`match`/`if let` 解包。\n- 打印/格式化 `Result` 与 `Option` 时需 `Debug`/`Display` 支持或先解包。\n\n",
+            json: "{\"topic\":\"option-result\",\"text\":\"# Option / Result 与 `?`\\n\\n- `Option<T>`：`Some(v)` / `None`；`Result<T, E>`：`Ok(v)` / `Err(e)`。\\n- `?`：`Result<T,E>` 在 `Err` 时提前返回错误，要求当前函数返回同错误类型（否则用 `match`）。\\n- 常用：`unwrap()`（失败 panic）、`unwrap_or(default)`、`get()`、`is_some()`/`is_none()`、`match`/`if let` 解包。\\n- 打印/格式化 `Result` 与 `Option` 时需 `Debug`/`Display` 支持或先解包。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "testing",
+            human: "# 测试\n\n- 在任意 `.hydro` 文件写 `test \"名称\" { assert(条件); ... }`。\n- `hydrogen test [文件或目录]`：把 test 块编译成测试运行器，每个测试在 worker 线程运行，失败/panic 捕获为 `FAILED` 并继续。\n- 无参数时：项目根自动找 `tests/`；非项目目录收集当前目录下 `.hydro`。\n- `assert(cond)` 失败会 panic；常用 `assert(a == b)`、`assert(x > 0)`。\n\n",
+            json: "{\"topic\":\"testing\",\"text\":\"# 测试\\n\\n- 在任意 `.hydro` 文件写 `test \\\"名称\\\" { assert(条件); ... }`。\\n- `hydrogen test [文件或目录]`：把 test 块编译成测试运行器，每个测试在 worker 线程运行，失败/panic 捕获为 `FAILED` 并继续。\\n- 无参数时：项目根自动找 `tests/`；非项目目录收集当前目录下 `.hydro`。\\n- `assert(cond)` 失败会 panic；常用 `assert(a == b)`、`assert(x > 0)`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "modules",
+            human: "# 模块 / import / 项目\n\n- 没有 namespace/mod 块：`import \"path.hydro\";` 把该文件顶层声明并入当前程序（所有导入共享一个平面命名空间）。\n- 相对路径相对于**当前文件所在目录**；不存在隐式 stdlib 搜索路径，标准库用相对路径导入（如 `import \"../stdlib/gfx/gfx.hydro\";`）。\n- 项目用 `hydrogen.toml`：`[package]`（name/version/entry）、`[dependencies]`（path/git/version）、`[ffi]`（includes/libs/abi）。\n- `hydrogen new <name>` 创建新项目；`hydrogen init` 在当前目录初始化；`hydrogen run/check/test/build` 可省略入口文件自动读 `hydrogen.toml`。\n\n",
+            json: "{\"topic\":\"modules\",\"text\":\"# 模块 / import / 项目\\n\\n- 没有 namespace/mod 块：`import \\\"path.hydro\\\";` 把该文件顶层声明并入当前程序（所有导入共享一个平面命名空间）。\\n- 相对路径相对于**当前文件所在目录**；不存在隐式 stdlib 搜索路径，标准库用相对路径导入（如 `import \\\"../stdlib/gfx/gfx.hydro\\\";`）。\\n- 项目用 `hydrogen.toml`：`[package]`（name/version/entry）、`[dependencies]`（path/git/version）、`[ffi]`（includes/libs/abi）。\\n- `hydrogen new <name>` 创建新项目；`hydrogen init` 在当前目录初始化；`hydrogen run/check/test/build` 可省略入口文件自动读 `hydrogen.toml`。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "ffi",
+            human: "# FFI（C 互操作）\n\n- 声明：`extern \"C\" fn puts(s: String) -> Int;`；可选 `#[link_name = \"c_symbol\"]` 改符号名。\n- 头文件用 `--include <header>` 或 `[ffi] includes`；库用 `--link <lib>` 或 `[ffi] libs`；ABI 返回覆盖 `--ffi-abi name=kind`。\n- 支持标量（Int/Float/Bool）与 String/Unit 参数与返回；无结构体按值/回调/函数指针；内存/生命周期需自己保证。\n- 详见 docs/FFI_DESIGN.md、docs/WINDOWS_BACKEND.md 与 SPEC §6。\n\n",
+            json: "{\"topic\":\"ffi\",\"text\":\"# FFI（C 互操作）\\n\\n- 声明：`extern \\\"C\\\" fn puts(s: String) -> Int;`；可选 `#[link_name = \\\"c_symbol\\\"]` 改符号名。\\n- 头文件用 `--include <header>` 或 `[ffi] includes`；库用 `--link <lib>` 或 `[ffi] libs`；ABI 返回覆盖 `--ffi-abi name=kind`。\\n- 支持标量（Int/Float/Bool）与 String/Unit 参数与返回；无结构体按值/回调/函数指针；内存/生命周期需自己保证。\\n- 详见 docs/FFI_DESIGN.md、docs/WINDOWS_BACKEND.md 与 SPEC §6。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "gui",
+            human: "# 图形界面 / 游戏（stdlib/gfx）\n\n- 纯 H 实现：`stdlib/gfx/gfx.hydro`（Canvas/GfxCmd 光栅化/PNG 截图/字体）+ `stdlib/gfx/backend.hydro`（X11+ALSA Linux / User32+GDI32+WinMM Windows 窗口）。\n- 窗口循环：`gfx_window_open` → `gfx_window_poll` → `gfx_input_*` → `gfx_window_present`；无窗口用 `gfx_render(...).save_png(...)` 做确定性像素测试。\n- 完整示例见 `examples/gui_demo.hydro` 与 `examples/games/*`；长运行必须避免每帧分配（bump allocator 不回收）。\n- 更多见 docs/GAME_DEV.md、docs/STDLIB.md。\n\n",
+            json: "{\"topic\":\"gui\",\"text\":\"# 图形界面 / 游戏（stdlib/gfx）\\n\\n- 纯 H 实现：`stdlib/gfx/gfx.hydro`（Canvas/GfxCmd 光栅化/PNG 截图/字体）+ `stdlib/gfx/backend.hydro`（X11+ALSA Linux / User32+GDI32+WinMM Windows 窗口）。\\n- 窗口循环：`gfx_window_open` → `gfx_window_poll` → `gfx_input_*` → `gfx_window_present`；无窗口用 `gfx_render(...).save_png(...)` 做确定性像素测试。\\n- 完整示例见 `examples/gui_demo.hydro` 与 `examples/games/*`；长运行必须避免每帧分配（bump allocator 不回收）。\\n- 更多见 docs/GAME_DEV.md、docs/STDLIB.md。\\n\"}\n",
+        },
+        HC_ExplainEntry {
+            key: "agent",
+            human: "# Agent / 自动化使用\n\n- 先读仓库根 `AGENTS.md` 与 `docs/llm/cheatsheet.md`；错误快速对照见 `docs/llm/errors.md`。\n- 机器可读诊断：`hydrogen check file.hydro --message-format=json`（每条错误一行 JSON，含 code/file/line/column/message/help）。\n- 离线解释：`hydrogen explain H0200` / `hydrogen explain mutability`；文档生成：`hydrogen doc --format=json`。\n- 评测任务集：`tests/agent_eval/run_agent_eval.py --reference`。\n\n",
+            json: "{\"topic\":\"agent\",\"text\":\"# Agent / 自动化使用\\n\\n- 先读仓库根 `AGENTS.md` 与 `docs/llm/cheatsheet.md`；错误快速对照见 `docs/llm/errors.md`。\\n- 机器可读诊断：`hydrogen check file.hydro --message-format=json`（每条错误一行 JSON，含 code/file/line/column/message/help）。\\n- 离线解释：`hydrogen explain H0200` / `hydrogen explain mutability`；文档生成：`hydrogen doc --format=json`。\\n- 评测任务集：`tests/agent_eval/run_agent_eval.py --reference`。\\n\"}\n",
+        },
+    ]
+}
+
 fn hc_cli_cmd_explain(argv: Array<String>) -> Int {
     var list = false
     var json = false
@@ -30589,7 +31100,7 @@ fn hc_cli_cmd_explain(argv: Array<String>) -> Int {
     var i = 2
     while i < argv.len() {
         let a = argv[i]
-        if a == "--list" {
+        if a == "--list" || a == "-l" {
             list = true
             i += 1
         } else if a == "--json" {
@@ -30600,7 +31111,7 @@ fn hc_cli_cmd_explain(argv: Array<String>) -> Int {
             println("  <code>   diagnostic code such as H0200")
             println("  <topic>  concept such as mutability, strings, memory, ffi, gui")
             return 0
-        } else if a.starts_with("-") {
+        } else if a.starts_with("-") && !a.starts_with("--list") {
             eprintln("hydrogen: unknown explain option '{}'", a)
             return 2
         } else if query == "" {
@@ -30626,29 +31137,18 @@ fn hc_cli_cmd_explain(argv: Array<String>) -> Int {
         return 0
     }
     let q = query.to_lower()
-    if q == "h0200" {
-        if json {
-            print("{}", HC_EXPLAIN_H0200_JSON)
-        } else {
-            print("{}", HC_EXPLAIN_H0200)
+    let entries = hc_cli_explain_entries()
+    var ei = 0
+    while ei < entries.len() {
+        if entries[ei].key == q {
+            if json {
+                print("{}", entries[ei].json)
+            } else {
+                print("{}", entries[ei].human)
+            }
+            return 0
         }
-        return 0
-    }
-    if q == "h0700" && !json {
-        print("{}", HC_EXPLAIN_H0700)
-        return 0
-    }
-    if q == "mutability" && !json {
-        print("{}", HC_EXPLAIN_MUTABILITY)
-        return 0
-    }
-    if q == "strings" && !json {
-        print("{}", HC_EXPLAIN_STRINGS)
-        return 0
-    }
-    if q == "memory" && !json {
-        print("{}", HC_EXPLAIN_MEMORY)
-        return 0
+        ei += 1
     }
     eprintln("hydrogen: unknown code or topic '{}' (run `hydrogen explain --list`)", query)
     return 1
@@ -30658,7 +31158,7 @@ fn hc_cli_cmd_doctor(argv: Array<String>) -> Int {
     let cwd = hc_cwd_path()
     let mf = hc_cli_find_manifest(cwd)
     println("Hydrogen doctor")
-    println("  version: 1.4.19")
+    println("  version: 1.4.20")
     println("  host: linux-aarch64")
     println("  default target: aarch64-linux")
     println("  supported targets: aarch64-linux, x86_64-linux, x86_64-windows")
@@ -30799,6 +31299,87 @@ fn hc_cli_is_ident_char(ch: String) -> Bool {
     return (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch == "_"
 }
 
+fn hc_cli_doc_brace_delta(line: String) -> Int {
+    var d = 0
+    var i = 0
+    var in_str = false
+    var esc = false
+    while i < line.len() {
+        let c = line[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == "\\" {
+                esc = true
+            } else if c == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if c == "/" && i + 1 < line.len() && line[i + 1] == "/" {
+            break
+        }
+        if c == "\"" {
+            in_str = true
+        } else if c == "{" {
+            d += 1
+        } else if c == "}" {
+            d -= 1
+        }
+        i += 1
+    }
+    return d
+}
+
+fn hc_cli_doc_impl_owner(line: String) -> String {
+    var body = hc_cli_trim(line)
+    if body.starts_with("impl") {
+        body = hc_cli_trim(body.slice(4, body.len()))
+    }
+    let for_pos = hc_cli_index_of(body, " for ")
+    if for_pos >= 0 {
+        body = hc_cli_trim(body.slice(for_pos + 5, body.len()))
+    }
+    // Skip generic parameter list if present.
+    if body.starts_with("<") {
+        let gt = hc_cli_index_of(body, ">")
+        if gt >= 0 {
+            body = hc_cli_trim(body.slice(gt + 1, body.len()))
+        }
+    }
+    var name = ""
+    var i = 0
+    while i < body.len() && hc_cli_is_ident_char(body[i]) {
+        name += body[i]
+        i += 1
+    }
+    return name
+}
+
+fn hc_cli_doc_parse_fn(body: String) -> Array<String> {
+    // returns [name, signature]
+    var s2 = body
+    if s2.starts_with("pub ") {
+        s2 = hc_cli_trim(s2.slice(4, s2.len()))
+    }
+    var sig = s2
+    let brace = hc_cli_index_of(sig, "{")
+    if brace >= 0 {
+        sig = hc_cli_trim(sig.slice(0, brace))
+    }
+    var name = ""
+    var j = hc_cli_index_of(s2, "fn") + 2
+    while j < s2.len() && (s2[j] == " " || s2[j] == "\t") {
+        j += 1
+    }
+    while j < s2.len() && hc_cli_is_ident_char(s2[j]) {
+        name += s2[j]
+        j += 1
+    }
+    return [name, sig]
+}
+
 fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
     var syms: Array<HC_DocSym> = []
     let lines = text.split("\n")
@@ -30832,12 +31413,15 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
     }
     var pending = ""
     var pending_line = 0
+    var in_impl = false
+    var impl_owner = ""
+    var impl_depth = 0
     var i = 0
     while i < lines.len() {
         let raw = lines[i]
         let trimmed = hc_cli_trim(raw)
         if trimmed.starts_with("///") {
-            var piece = raw.slice(3, raw.len())
+            var piece = raw.slice(hc_cli_index_of(raw, "///") + 3, raw.len())
             if piece.starts_with(" ") {
                 piece = piece.slice(1, piece.len())
             }
@@ -30854,6 +31438,84 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
         if trimmed == "" {
             pending = ""
             pending_line = 0
+            if in_impl {
+                impl_depth += hc_cli_doc_brace_delta(raw)
+                if impl_depth <= 0 {
+                    in_impl = false
+                }
+            }
+            i += 1
+            continue
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with("#[") {
+            i += 1
+            continue
+        }
+        if in_impl {
+            if (trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") || trimmed == "fn" || trimmed == "pub fn") && raw.starts_with(" ") {
+                var body = trimmed
+                if trimmed == "fn" || trimmed == "pub fn" {
+                    var j = i + 1
+                    while j < lines.len() && hc_cli_trim(lines[j]) == "" {
+                        j += 1
+                    }
+                    if j < lines.len() {
+                        body = "fn " + hc_cli_trim(lines[j])
+                        i = j
+                    }
+                }
+                let parts = hc_cli_doc_parse_fn(body)
+                let base = parts[0]
+                var sym_line = i + 1
+                if pending_line > 0 {
+                    sym_line = pending_line
+                }
+                syms.push(HC_DocSym {
+                        name: impl_owner + "::" + base,
+                        kind: "method",
+                        sig: parts[1],
+                        doc: pending,
+                        file: file,
+                        line: sym_line,
+                        documented: pending != "",
+                    })
+                pending = ""
+                pending_line = 0
+                impl_depth += hc_cli_doc_brace_delta(body)
+                i += 1
+                continue
+            }
+            impl_depth += hc_cli_doc_brace_delta(raw)
+            if impl_depth <= 0 {
+                in_impl = false
+            }
+            i += 1
+            continue
+        }
+        if raw.starts_with("impl ") {
+            impl_owner = hc_cli_doc_impl_owner(trimmed)
+            var impl_sig = trimmed
+            let impl_brace = hc_cli_index_of(impl_sig, "{")
+            if impl_brace >= 0 {
+                impl_sig = hc_cli_trim(impl_sig.slice(0, impl_brace))
+            }
+            var impl_line = i + 1
+            if pending_line > 0 {
+                impl_line = pending_line
+            }
+            syms.push(HC_DocSym {
+                    name: impl_owner,
+                    kind: "impl",
+                    sig: impl_sig,
+                    doc: pending,
+                    file: file,
+                    line: impl_line,
+                    documented: pending != "",
+                })
+            pending = ""
+            pending_line = 0
+            impl_depth = hc_cli_doc_brace_delta(raw)
+            in_impl = impl_depth > 0
             i += 1
             continue
         }
@@ -30864,22 +31526,23 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
         var kind = ""
         var name = ""
         var sig = ""
-        if trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") {
-            let body = hc_cli_trim(trimmed.slice(hc_cli_index_of(trimmed, "fn"), trimmed.len()))
-            var s2 = body
-            let brace = hc_cli_index_of(s2, "{")
-            if brace >= 0 {
-                s2 = hc_cli_trim(s2.slice(0, brace))
-            }
-            sig = s2
-            var j = hc_cli_index_of(body, "fn") + 2
-            while j < body.len() && (body[j] == " " || body[j] == "\t") {
+        var decl_line = i + 1
+        if trimmed == "fn" || trimmed == "pub fn" {
+            var j = i + 1
+            while j < lines.len() && hc_cli_trim(lines[j]) == "" {
                 j += 1
             }
-            while j < body.len() && hc_cli_is_ident_char(body[j]) {
-                name += body[j]
-                j += 1
+            if j < lines.len() {
+                let parts = hc_cli_doc_parse_fn("fn " + hc_cli_trim(lines[j]))
+                name = parts[0]
+                sig = parts[1]
+                kind = "fn"
+                i = j
             }
+        } else if trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") {
+            let parts = hc_cli_doc_parse_fn(trimmed)
+            name = parts[0]
+            sig = parts[1]
             kind = "fn"
         } else if trimmed.starts_with("struct ") || trimmed.starts_with("pub struct ") {
             let body = hc_cli_trim(trimmed.slice(hc_cli_index_of(trimmed, "struct"), trimmed.len()))
@@ -30933,7 +31596,7 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
             kind = "test"
         }
         if kind != "" {
-            var sym_line = i + 1
+            var sym_line = decl_line
             if pending_line > 0 {
                 sym_line = pending_line
             }
@@ -31173,6 +31836,158 @@ fn hc_cli_list_hydro(dir: String) -> Array<String> {
     return files
 }
 
+fn hc_cli_rename_main(src: String) -> String {
+    let n = src.len()
+    var out = ""
+    var i = 0
+    var in_line = false
+    var in_block = false
+    var in_str = false
+    var esc = false
+    while i < n {
+        let ch = src[i]
+        if in_line {
+            out += ch
+            if ch == "\n" {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
+                out += "*/"
+                in_block = false
+                i += 2
+                continue
+            }
+            out += ch
+            i += 1
+            continue
+        }
+        if in_str {
+            out += ch
+            if esc {
+                esc = false
+            } else if ch == "\\" {
+                esc = true
+            } else if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "/" && i + 1 < n {
+            if src[i + 1] == "/" {
+                in_line = true
+                out += "//"
+                i += 2
+                continue
+            }
+            if src[i + 1] == "*" {
+                in_block = true
+                out += "/*"
+                i += 2
+                continue
+            }
+        }
+        if ch == "\"" {
+            in_str = true
+            out += ch
+            i += 1
+            continue
+        }
+        if hc_json_ident_start(ch) {
+            var word = ""
+            while i < n && hc_json_ident_char(src[i]) {
+                word += src[i]
+                i += 1
+            }
+            out += word
+            if word == "fn" {
+                var j = i
+                while j < n && (src[j] == " " || src[j] == "\t" || src[j] == "\n" || src[j] == "\r") {
+                    out += src[j]
+                    j += 1
+                }
+                var w2 = ""
+                while j < n && hc_json_ident_char(src[j]) {
+                    w2 += src[j]
+                    j += 1
+                }
+                if w2 == "main" {
+                    out += "__hc_orig_main"
+                } else {
+                    out += w2
+                }
+                i = j
+            }
+            continue
+        }
+        out += ch
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_h_escape(s: String) -> String {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == "\\" {
+            out += "\\\\"
+        } else if c == "\"" {
+            out += "\\\""
+        } else if c == "\n" {
+            out += "\\n"
+        } else if c == "\r" {
+            out += "\\r"
+        } else if c == "\t" {
+            out += "\\t"
+        } else {
+            out += c
+        }
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_make_testmode_source(src: String) -> String {
+    let tests = hc_cli_scan_tests(src)
+    var out = hc_cli_rename_main(src)
+    out += "\n"
+    var ti = 0
+    while ti < tests.len() {
+        out += "fn __hc_test_" + str(ti) + "() {\n"
+        out += tests[ti].body
+        out += "\n}\n"
+        ti += 1
+    }
+    out += "fn main() -> Int {\n    var __passed = 0\n    var __failed = 0\n"
+    if tests.len() == 0 {
+        out += "    println(\"no tests found\")\n"
+    } else {
+        ti = 0
+        while ti < tests.len() {
+            let n = hc_cli_h_escape(tests[ti].name)
+            out += "    let __h" + str(ti) + " = spawn(|| { __hc_test_" + str(ti) + "() })\n"
+            out += "    let __m" + str(ti) + " = __h" + str(ti) + ".__hc_join_capture()\n"
+            out += "    if __m" + str(ti) + " == \"\" {\n"
+            out += "        println(\"{}\", \"test " + n + " ... ok\")\n"
+            out += "        __passed += 1\n"
+            out += "    } else {\n"
+            out += "        eprintln(\"{}\", \"test " + n + " ... FAILED: \" + __m" + str(ti) + ")\n"
+            out += "        __failed += 1\n"
+            out += "    }\n"
+            ti += 1
+        }
+        out += "    println(\"{} passed, {} failed\", __passed, __failed)\n"
+    }
+    out += "    if __failed > 0 {\n        1\n    } else {\n        0\n    }\n}\n"
+    return out
+}
+
 fn hc_cli_scan_tests(src: String) -> Array<HC_TestBlock> {
     var tests: Array<HC_TestBlock> = []
     let n = src.len()
@@ -31358,12 +32173,19 @@ fn hc_cli_test_failure_message(errtext: String) -> String {
 
 fn hc_cli_cmd_test(argv: Array<String>) -> Int {
     var raw_args: Array<String> = []
+    var pass_args: Array<String> = []
     var i = 2
     while i < argv.len() {
         let a = argv[i]
-        if a == "--" {
-            i = argv.len()
-        } else if a == "--test-mode" {
+        if a == "--test-mode" {
+            i += 1
+        } else if a == "--backend" || a == "--include" || a == "--link" || a == "--target" {
+            if i + 1 >= argv.len() {
+                eprintln("hydrogen: missing argument after '{}'", a)
+                return 2
+            }
+            i += 2
+        } else if a.starts_with("--backend=") || a.starts_with("--include=") || a.starts_with("--link=") || a.starts_with("--target=") {
             i += 1
         } else if a.starts_with("-") {
             eprintln("hydrogen: unknown test option '{}'", a)
@@ -31423,88 +32245,39 @@ fn hc_cli_cmd_test(argv: Array<String>) -> Int {
             }
         }
         println("== {} ==", file)
-        let tests = hc_cli_scan_tests(src)
-        if tests.len() == 0 {
-            println("no tests found")
-            fi += 1
-            continue
-        }
         let dir = hc_path_dir_name(file)
-        let synth = dir + "/.hc_test_tmp.hydro"
         let bin = dir + "/.hc_test_tmp_bin"
         let errpath = bin + ".err"
-        var passed = 0
-        var failed = 0
-        var ti = 0
-        while ti < tests.len() {
-            let block = tests[ti]
-            let synthetic = src + "\nfn main() {\n" + block.body + "\n}\n"
-            var compiled = hc_cli_write_ok(synth, synthetic)
-            if compiled {
-                match exec(self_path, ["build", synth, "-o", bin]) {
-                    Result::Ok(_) => {}
-                    Result::Err(_) => {
-                        compiled = false
-                    }
-                }
+        var compiled = true
+        match exec(self_path, ["build", "--test-mode", file, "-o", bin]) {
+            Result::Ok(_) => {}
+            Result::Err(_) => {
+                compiled = false
             }
-            if !compiled {
-                eprintln("test {} ... FAILED: compile failed", block.name)
-                failed += 1
-                ti += 1
-                continue
-            }
-            match write_file(errpath, "") {
+        }
+        if !compiled {
+            eprintln("test file '{}' failed to compile", file)
+            failed_files += 1
+            match exec("rm", ["-f", bin, errpath]) {
                 Result::Ok(_) => {}
                 Result::Err(_) => {}
             }
-            let shargs: Array<String> = ["-c", "\"$1\" 2>\"$2\"", "sh", bin, errpath]
-            var rc = 0
-            match exec("/bin/sh", shargs) {
-                Result::Ok(_) => {
-                    rc = 0
-                }
-                Result::Err(e) => {
-                    if e.starts_with("command failed with exit code ") {
-                        rc = hc_cli_parse_uint(e.slice(30, e.len()))
-                        if rc < 0 {
-                            rc = 1
-                        }
-                    } else if e.starts_with("command failed with signal ") {
-                        let sig = hc_cli_parse_uint(e.slice(27, e.len()))
-                        if sig >= 0 {
-                            rc = 128 + sig
-                        } else {
-                            rc = 1
-                        }
-                    } else {
-                        rc = 1
-                    }
-                }
-            }
-            var errtext = ""
-            match read_file(errpath) {
-                Result::Ok(t) => {
-                    errtext = t
-                }
-                Result::Err(_) => {}
-            }
-            if rc == 0 {
-                println("test {} ... ok", block.name)
-                passed += 1
-            } else {
-                eprintln("test {} ... FAILED: {}", block.name, hc_cli_test_failure_message(errtext))
-                failed += 1
-            }
-            ti += 1
+            fi += 1
+            continue
         }
-        match exec("rm", ["-f", synth, bin, errpath]) {
+        let res = hc_cli_capture_cmd(bin, [], errpath)
+        if res.out != "" {
+            print("{}", res.out)
+        }
+        if res.err != "" {
+            hc_cli_eprint_raw(res.err)
+        }
+        if res.rc != 0 {
+            failed_files += 1
+        }
+        match exec("rm", ["-f", bin, errpath]) {
             Result::Ok(_) => {}
             Result::Err(_) => {}
-        }
-        println("{} passed, {} failed", passed, failed)
-        if failed > 0 {
-            failed_files += 1
         }
         fi += 1
     }
@@ -31791,6 +32564,424 @@ fn hc_cli_cmd_init(argv: Array<String>) -> Int {
     return 0
 }
 
+fn hc_cli_eprint_raw(s: String) -> Unit {
+    if s != "" {
+        var n = s.len()
+        if s[n - 1] == "\n" {
+            n -= 1
+        }
+        eprintln("{}", s.slice(0, n))
+    }
+}
+
+struct HC_TourLesson {
+    id: String,
+    title: String,
+    prompt: String,
+    starter: String,
+    solution: String,
+    expected: String,
+    test_mode: Bool,
+}
+
+struct HC_CmdResult {
+    rc: Int,
+    out: String,
+    err: String,
+}
+
+fn hc_cli_tour_lessons() -> Array<HC_TourLesson> {
+    return [
+        HC_TourLesson {
+            id: "hello",
+            title: "Lesson 1: Hello, Hydrogen",
+            prompt: "用 println 打印一行文字。\n目标：让程序输出 `Hello, Hydrogen!`（注意大小写与感叹号）。",
+            starter: "fn main() {\n    println(\"Hello, World!\")\n}\n",
+            solution: "fn main() {\n    println(\"Hello, Hydrogen!\")\n}\n",
+            expected: "Hello, Hydrogen!",
+            test_mode: false,
+        },
+        HC_TourLesson {
+            id: "variables",
+            title: "Lesson 2: let / var 与算术",
+            prompt: "`let` 只读、`var` 可重新赋值。\n目标：把 b 改成 6，使程序输出 `7 * 6 = 42`。",
+            starter: "fn main() {\n    let a = 7\n    let b = 5\n    println(\"{} * {} = {}\", a, b, a * b)\n}\n",
+            solution: "fn main() {\n    let a = 7\n    let b = 6\n    println(\"{} * {} = {}\", a, b, a * b)\n}\n",
+            expected: "7 * 6 = 42",
+            test_mode: false,
+        },
+        HC_TourLesson {
+            id: "functions",
+            title: "Lesson 3: 函数与返回值",
+            prompt: "函数体最后一个表达式（不带分号）就是返回值。\n目标：修正 `add`，让程序输出 `3 + 4 = 7`。",
+            starter: "fn add(a: Int, b: Int) -> Int {\n    a - b\n}\n\nfn main() {\n    println(\"3 + 4 = {}\", add(3, 4))\n}\n",
+            solution: "fn add(a: Int, b: Int) -> Int {\n    a + b\n}\n\nfn main() {\n    println(\"3 + 4 = {}\", add(3, 4))\n}\n",
+            expected: "3 + 4 = 7",
+            test_mode: false,
+        },
+        HC_TourLesson {
+            id: "conditionals",
+            title: "Lesson 4: if / else if / else",
+            prompt: "`if` 是表达式，每个分支返回同类型的值。\n目标：补全 `classify` 使 0 输出 `zero`。\n期望输出三行：neg、zero、pos。",
+            starter: "fn classify(n: Int) -> String {\n    if n < 0 {\n        \"neg\"\n    } else {\n        \"pos\"\n    }\n}\n\nfn main() {\n    let xs = [-2, 0, 5]\n    var i = 0\n    while i < xs.len() {\n        println(\"{}\", classify(xs[i]))\n        i += 1\n    }\n}\n",
+            solution: "fn classify(n: Int) -> String {\n    if n < 0 {\n        \"neg\"\n    } else if n == 0 {\n        \"zero\"\n    } else {\n        \"pos\"\n    }\n}\n\nfn main() {\n    let xs = [-2, 0, 5]\n    var i = 0\n    while i < xs.len() {\n        println(\"{}\", classify(xs[i]))\n        i += 1\n    }\n}\n",
+            expected: "neg\nzero\npos",
+            test_mode: false,
+        },
+        HC_TourLesson {
+            id: "loops",
+            title: "Lesson 5: while 循环与数组",
+            prompt: "数组下标从 0 开始，`xs.len()` 是元素个数。\n目标：修正循环边界，使输出 `sum = 15`。",
+            starter: "fn main() {\n    let xs = [1, 2, 3, 4, 5]\n    var sum = 0\n    var i = 0\n    while i < xs.len() - 1 {\n        sum += xs[i]\n        i += 1\n    }\n    println(\"sum = {}\", sum)\n}\n",
+            solution: "fn main() {\n    let xs = [1, 2, 3, 4, 5]\n    var sum = 0\n    var i = 0\n    while i < xs.len() {\n        sum += xs[i]\n        i += 1\n    }\n    println(\"sum = {}\", sum)\n}\n",
+            expected: "sum = 15",
+            test_mode: false,
+        },
+        HC_TourLesson {
+            id: "strings",
+            title: "Lesson 6: 字符串方法",
+            prompt: "字符串是 UTF-8 字节序列，`len()` 返回字节数。\n目标：让程序输出 `HYDROGEN (8)`（大写 + 字节长度）。",
+            starter: "fn main() {\n    let s = \"Hydrogen\"\n    println(\"{} ({})\", s, s.len())\n}\n",
+            solution: "fn main() {\n    let s = \"Hydrogen\"\n    println(\"{} ({})\", s.to_upper(), s.len())\n}\n",
+            expected: "HYDROGEN (8)",
+            test_mode: false,
+        },
+        HC_TourLesson {
+            id: "structs",
+            title: "Lesson 7: 结构体与方法",
+            prompt: "`impl` 为类型添加方法，`self` 是接收者。\n目标：修正 `sum`，使输出 `point = (3, 4), sum = 7`。",
+            starter: "struct Point {\n    x: Int,\n    y: Int,\n}\n\nimpl Point {\n    fn sum(self) -> Int {\n        self.x\n    }\n}\n\nfn main() {\n    let p = Point { x: 3, y: 4 }\n    println(\"point = ({}, {}), sum = {}\", p.x, p.y, p.sum())\n}\n",
+            solution: "struct Point {\n    x: Int,\n    y: Int,\n}\n\nimpl Point {\n    fn sum(self) -> Int {\n        self.x + self.y\n    }\n}\n\nfn main() {\n    let p = Point { x: 3, y: 4 }\n    println(\"point = ({}, {}), sum = {}\", p.x, p.y, p.sum())\n}\n",
+            expected: "point = (3, 4), sum = 7",
+            test_mode: false,
+        },
+        HC_TourLesson {
+            id: "enums",
+            title: "Lesson 8: 枚举与 match",
+            prompt: "`match` 必须穷尽所有变体；`Square(s)` 把负载绑定到 s。\n目标：修正 area，使输出两行：25 和 12。",
+            starter: "enum Shape {\n    Square(Int),\n    Rect(Int, Int),\n}\n\nfn area(sh: Shape) -> Int {\n    match sh {\n        Shape::Square(s) => s,\n        Shape::Rect(w, h) => w * h,\n    }\n}\n\nfn main() {\n    println(\"{}\", area(Shape::Square(5)))\n    println(\"{}\", area(Shape::Rect(3, 4)))\n}\n",
+            solution: "enum Shape {\n    Square(Int),\n    Rect(Int, Int),\n}\n\nfn area(sh: Shape) -> Int {\n    match sh {\n        Shape::Square(s) => s * s,\n        Shape::Rect(w, h) => w * h,\n    }\n}\n\nfn main() {\n    println(\"{}\", area(Shape::Square(5)))\n    println(\"{}\", area(Shape::Rect(3, 4)))\n}\n",
+            expected: "25\n12",
+            test_mode: false,
+        },
+        HC_TourLesson {
+            id: "options",
+            title: "Lesson 9: Option、match 与 ?",
+            prompt: "`Option<T>` 表示可能缺失的值；`?` 在 None 时提前返回。\n目标：修正 `quarter`，使 20 -> 5、10 -> none。\n期望输出两行：5、none。",
+            starter: "fn half(n: Int) -> Option<Int> {\n    if n % 2 == 0 {\n        Option::Some(n / 2)\n    } else {\n        Option::None\n    }\n}\n\nfn quarter(n: Int) -> Option<Int> {\n    half(n)\n}\n\nfn show(o: Option<Int>) -> String {\n    match o {\n        Option::Some(v) => str(v),\n        Option::None => \"none\",\n    }\n}\n\nfn main() {\n    println(\"{}\", show(quarter(20)))\n    println(\"{}\", show(quarter(10)))\n}\n",
+            solution: "fn half(n: Int) -> Option<Int> {\n    if n % 2 == 0 {\n        Option::Some(n / 2)\n    } else {\n        Option::None\n    }\n}\n\nfn quarter(n: Int) -> Option<Int> {\n    let h = half(n)?\n    half(h)\n}\n\nfn show(o: Option<Int>) -> String {\n    match o {\n        Option::Some(v) => str(v),\n        Option::None => \"none\",\n    }\n}\n\nfn main() {\n    println(\"{}\", show(quarter(20)))\n    println(\"{}\", show(quarter(10)))\n}\n",
+            expected: "5\nnone",
+            test_mode: false,
+        },
+        HC_TourLesson {
+            id: "tests",
+            title: "Lesson 10: 写测试",
+            prompt: "`test \"名称\" { assert(条件) }` 定义一个测试；`hydrogen test file.hydro` 运行它们。\n目标：修正 `square`，让 `hydrogen test` 全部通过。",
+            starter: "fn square(n: Int) -> Int {\n    n * n\n}\n\ntest \"square\" {\n    assert(square(4) == 15)\n}\n\nfn main() {\n    println(\"{}\", square(4))\n}\n",
+            solution: "fn square(n: Int) -> Int {\n    n * n\n}\n\ntest \"square\" {\n    assert(square(4) == 16)\n}\n\nfn main() {\n    println(\"{}\", square(4))\n}\n",
+            expected: "all tests pass",
+            test_mode: true,
+        },
+    ]
+}
+
+fn hc_cli_rtrim_nl(s: String) -> String {
+    var n = s.len()
+    while n > 0 && (s[n - 1] == "\n" || s[n - 1] == "\r") {
+        n -= 1
+    }
+    return s.slice(0, n)
+}
+
+fn hc_cli_read_line_shell() -> HC_CmdResult {
+    match exec("/bin/sh", ["-c", "IFS= read -r line; [ $? -eq 0 ] || exit 3; printf '%s' \"$line\""]) {
+        Result::Ok(o) => {
+            return HC_CmdResult {
+                rc: 0,
+                out: o,
+                err: "",
+            }
+        }
+        Result::Err(e) => {
+            return HC_CmdResult {
+                rc: 1,
+                out: "",
+                err: e,
+            }
+        }
+    }
+}
+
+fn hc_cli_capture_cmd(cmd: String, args: Array<String>, errpath: String) -> HC_CmdResult {
+    match write_file(errpath, "") {
+        Result::Ok(_) => {}
+        Result::Err(_) => {}
+    }
+    let rcpath = errpath + ".rc"
+    match write_file(rcpath, "") {
+        Result::Ok(_) => {}
+        Result::Err(_) => {}
+    }
+    var shargs: Array<String> = ["-c", "bin=\"$1\"; err=\"$2\"; rcfile=\"$3\"; shift 3; \"$bin\" \"$@\" 2>\"$err\"; echo $? > \"$rcfile\"", "sh", cmd, errpath, rcpath]
+    var ai = 0
+    while ai < args.len() {
+        shargs.push(args[ai])
+        ai += 1
+    }
+    var rc = 1
+    var out = ""
+    match exec("/bin/sh", shargs) {
+        Result::Ok(o) => {
+            out = o
+        }
+        Result::Err(_) => {
+            rc = 1
+        }
+    }
+    match read_file(rcpath) {
+        Result::Ok(t) => {
+            let v = hc_cli_parse_uint(hc_cli_trim(t))
+            if v >= 0 {
+                rc = v
+            }
+        }
+        Result::Err(_) => {}
+    }
+    var err = ""
+    match read_file(errpath) {
+        Result::Ok(t) => {
+            err = t
+        }
+        Result::Err(_) => {}
+    }
+    match exec("rm", ["-f", rcpath]) {
+        Result::Ok(_) => {}
+        Result::Err(_) => {}
+    }
+    return HC_CmdResult {
+        rc: rc,
+        out: out,
+        err: err,
+    }
+}
+
+fn hc_cli_tour_check(cmd: String, lesson: HC_TourLesson, file: String, errpath: String) -> Bool {
+    if lesson.test_mode {
+        let res = hc_cli_capture_cmd(cmd, ["test", file], errpath)
+        return res.rc == 0 && hc_cli_index_of(res.out, "all test files passed") >= 0
+    }
+    let res = hc_cli_capture_cmd(cmd, ["run", file], errpath)
+    return res.rc == 0 && hc_cli_rtrim_nl(res.out) == lesson.expected
+}
+
+fn hc_cli_cmd_tour(argv: Array<String>) -> Int {
+    var list = false
+    var self_test = false
+    var start_lesson = 1
+    var dir_arg = "hydrogen-tour"
+    var dir_set = false
+    var i = 2
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--list" || a == "-l" {
+            list = true
+            i += 1
+        } else if a == "--self-test" {
+            self_test = true
+            i += 1
+        } else if a == "--lesson" || a == "-n" {
+            if i + 1 >= argv.len() {
+                eprintln("hydrogen: --lesson requires a number")
+                return 2
+            }
+            let v = hc_cli_parse_uint(argv[i + 1])
+            if v < 0 {
+                eprintln("hydrogen: invalid --lesson value")
+                return 2
+            }
+            start_lesson = v
+            i += 2
+        } else if a == "--dir" {
+            if i + 1 >= argv.len() {
+                eprintln("hydrogen: --dir requires a path")
+                return 2
+            }
+            dir_arg = argv[i + 1]
+            dir_set = true
+            i += 2
+        } else if a == "--help" || a == "-h" {
+            println("Usage: hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]")
+            println("Interactive lessons: edit the generated .hydro file, press Enter to check,")
+            println("type 's' to skip and 'q' to quit. --list shows the lesson list;")
+            println("--self-test verifies every built-in reference solution.")
+            return 0
+        } else {
+            eprintln("hydrogen: unknown tour option '{}'", a)
+            return 2
+        }
+    }
+    let lessons = hc_cli_tour_lessons()
+    if list {
+        var li = 0
+        while li < lessons.len() {
+            println("{}. {}  [{}]", li + 1, lessons[li].title, lessons[li].id)
+            li += 1
+        }
+        return 0
+    }
+    let self_path = argv[0]
+    if self_test {
+        var tmpbase = "/tmp"
+        match env("TMPDIR") {
+            Option::Some(t) => {
+                if t != "" {
+                    tmpbase = t
+                }
+            }
+            Option::None => {}
+        }
+        var tdir = ""
+        match exec("mktemp", ["-d", tmpbase + "/hc-tour-XXXXXX"]) {
+            Result::Ok(o) => {
+                tdir = hc_cli_trim(o)
+            }
+            Result::Err(_) => {
+                eprintln("hydrogen: cannot create temporary directory for tour self-test")
+                return 1
+            }
+        }
+        let errpath = tdir + "/err.txt"
+        var failed = 0
+        var ti = 0
+        while ti < lessons.len() {
+            let L = lessons[ti]
+            let f = tdir + "/lesson-" + str(ti + 1) + "-" + L.id + ".hydro"
+            let _w1 = hc_cli_write_ok(f, L.solution)
+            let ok = hc_cli_tour_check(self_path, L, f, errpath)
+            if ok {
+                println("PASS  lesson {} {}", ti + 1, L.id)
+            } else {
+                let res = hc_cli_capture_cmd(self_path, if L.test_mode { ["test", f] } else { ["run", f] }, errpath)
+                println("FAIL  lesson {} {}  rc={}", ti + 1, L.id, res.rc)
+                if res.out != "" {
+                    print("{}", res.out)
+                }
+                if res.err != "" {
+                    hc_cli_eprint_raw(res.err)
+                }
+                failed += 1
+            }
+            ti += 1
+        }
+        match exec("rm", ["-rf", tdir]) {
+            Result::Ok(_) => {}
+            Result::Err(_) => {}
+        }
+        if failed > 0 {
+            eprintln("{} lesson(s) failed self-test", failed)
+            return 1
+        }
+        println("all {} lessons passed self-test", lessons.len())
+        return 0
+    }
+    if start_lesson < 1 || start_lesson > lessons.len() {
+        eprintln("hydrogen: --lesson must be between 1 and {}", lessons.len())
+        return 2
+    }
+    var dir_file = dir_arg
+    if !dir_set {
+        dir_file = hc_cwd_path() + "/hydrogen-tour"
+    }
+    let dir_abs = hc_path_make_abs("", dir_file)
+    match exec("mkdir", ["-p", dir_abs]) {
+        Result::Ok(_) => {}
+        Result::Err(_) => {}
+    }
+    println("Hydrogen tour - lessons in {}", dir_abs)
+    println("Edit the file in your editor, save it, then press Enter here to check.")
+    println("Commands: Enter = check, s = skip lesson, q = quit.")
+    println("")
+    let errpath = dir_abs + "/.hc_tour_err.txt"
+    var li = start_lesson - 1
+    while li < lessons.len() {
+        let L = lessons[li]
+        let filename = "lesson-" + str(li + 1) + "-" + L.id + ".hydro"
+        let file = dir_file + "/" + filename
+        if !hc_cli_file_exists(file) {
+            let _w2 = hc_cli_write_ok(file, L.starter)
+        }
+        println("============================================================")
+        println("{}", L.title)
+        println("File: {}", file)
+        println("")
+        println("{}", L.prompt)
+        println("------------------------------------------------------------")
+        var passed = false
+        while !passed {
+            print("{}", "Press Enter to check (s = skip, q = quit): ")
+            var line = ""
+            let got_line = hc_cli_read_line_shell()
+            if got_line.rc != 0 {
+                println("")
+                return 0
+            }
+            line = got_line.out
+            if line.ends_with("\r") {
+                line = line.slice(0, line.len() - 1)
+            }
+            if line == "q" || line == "quit" {
+                println("bye - progress is saved in {}", dir_abs)
+                return 0
+            }
+            if line == "s" || line == "skip" {
+                println("skipped {}", L.title)
+                println("")
+                passed = true
+                break
+            }
+            if L.test_mode {
+                let res = hc_cli_capture_cmd(self_path, ["test", file], errpath)
+                let ok = res.rc == 0 && hc_cli_index_of(res.out, "all test files passed") >= 0
+                if ok {
+                    println("PASS! {}", L.title)
+                    println("")
+                    passed = true
+                } else {
+                    println("Not yet (exit {}).", res.rc)
+                    if res.out != "" {
+                        print("{}", res.out)
+                    }
+                    if res.err != "" {
+                        hc_cli_eprint_raw(res.err)
+                    }
+                }
+            } else {
+                let res = hc_cli_capture_cmd(self_path, ["run", file], errpath)
+                let got = hc_cli_rtrim_nl(res.out)
+                if res.rc == 0 && got == L.expected {
+                    println("PASS! {}", L.title)
+                    println("")
+                    passed = true
+                } else {
+                    println("Not yet (exit {}).", res.rc)
+                    if res.err != "" {
+                        hc_cli_eprint_raw(res.err)
+                    }
+                    println("Expected output:")
+                    println("  {}", L.expected)
+                    println("Actual output:")
+                    println("  {}", got)
+                }
+            }
+        }
+        li += 1
+    }
+    println("Congratulations! You finished the Hydrogen tour.")
+    println("Next: read docs/learn/README.md, run `hydrogen new --template cli myapp`,")
+    println("or explore examples/ and `hydrogen explain --list`.")
+    return 0
+}
+
 fn main() -> Int {
     let argv = args()
     // Reference-stage0 emission-order workaround: hc_peek_expr_type is a very
@@ -31822,12 +33013,14 @@ fn main() -> Int {
         let _cli_doc = hc_cli_cmd_doc(argv)
         let _cli_t = hc_cli_cmd_test(argv)
         let _cli_f = hc_cli_cmd_fmt(argv)
+        let _cli_tour = hc_cli_cmd_tour(argv)
     }
     var input = ""
     var output = ""
     var include_count = 0
     var json_mode = false
     var mode = 0
+    var test_mode = false
     var run_args: Array<String> = []
     var target = "auto"
     let argc = argv.len()
@@ -31868,7 +33061,9 @@ fn main() -> Int {
         return hc_cli_cmd_test(argv)
     } else if first == "fmt" {
         return hc_cli_cmd_fmt(argv)
-    } else if first == "tour" || first == "lsp" || first == "mcp" || first == "project" || first == "targets" {
+    } else if first == "tour" {
+        return hc_cli_cmd_tour(argv)
+    } else if first == "lsp" || first == "mcp" || first == "project" || first == "targets" {
         eprintln("hydrogen: error: command '{}' is not implemented in this hc build yet", first)
         return 1
     } else if first.starts_with("-") {
@@ -31976,7 +33171,10 @@ fn main() -> Int {
         } else if arg == "--emit-cpp" || arg.starts_with("--emit-cpp=") {
             eprintln("hydrogen: error: --emit-cpp is no longer supported: the C++ backend has been removed")
             return 1
-        } else if arg == "--release" || arg == "-g" || arg == "--debug" || arg == "--test-mode" {
+        } else if arg == "--test-mode" {
+            test_mode = true
+            i += 1
+        } else if arg == "--release" || arg == "-g" || arg == "--debug" {
             i += 1
         } else if arg == "--help" || arg == "-h" {
             print("{}", HC_CLI_HELP)
@@ -31998,6 +33196,7 @@ fn main() -> Int {
             return 2
         }
     }
+    var project_search: Array<String> = []
     if input == "" {
         let mf0 = hc_cli_find_manifest(hc_cwd_path())
         if mf0 == "" {
@@ -32012,6 +33211,12 @@ fn main() -> Int {
             }
             Result::Err(_) => {}
         }
+        let pinfo = hc_cli_project_prepare(mf0, mtext0)
+        if pinfo.error != "" {
+            hc_cli_diag(mf0, 1, 1, "H0900", "内部或未分类错误", pinfo.error, "internal or uncategorized error; report with a minimal repro", false)
+            return 1
+        }
+        project_search = pinfo.search
         var entry0 = hc_cli_manifest_get(mtext0, "package", "entry")
         if entry0 == "" {
             entry0 = "src/main.hydro"
@@ -32066,6 +33271,26 @@ fn main() -> Int {
             return hc_cli_missing_file(input, json_mode)
         }
     }
+    var testmode_temp = ""
+    if test_mode && (mode == 1 || mode == 3) {
+        var src0 = ""
+        match read_file(input) {
+            Result::Ok(t) => {
+                src0 = t
+            }
+            Result::Err(_) => {
+                return hc_cli_missing_file(input, json_mode)
+            }
+        }
+        let gen = hc_cli_make_testmode_source(src0)
+        let idir = hc_path_dir_name(input)
+        testmode_temp = idir + "/.hc_testmode_tmp.hydro"
+        if !hc_cli_write_ok(testmode_temp, gen) {
+            eprintln("hydrogen: error: cannot write test-mode temporary source")
+            return 2
+        }
+        input = testmode_temp
+    }
     // Load the root file and its transitive imports (relative to each
     // importing file, deduplicated by normalized absolute path, cycles
     // rejected), then merge all sources into one flat program in load order.
@@ -32075,6 +33300,7 @@ fn main() -> Int {
         paths: [],
         sources: [],
         loading: [],
+        search: project_search,
         failed: false,
         err_file: "",
         err_line: 1,
@@ -32089,6 +33315,12 @@ fn main() -> Int {
         let ec = unsafe { (*lp).err_col }
         let em = unsafe { (*lp).err_msg }
         hc_cli_emit_error(ef, el, ec, em, json_mode)
+        if testmode_temp != "" {
+            match exec("rm", ["-f", testmode_temp]) {
+                Result::Ok(_) => {}
+                Result::Err(_) => {}
+            }
+        }
         return 1
     }
     var merged = ""
@@ -32216,6 +33448,12 @@ fn main() -> Int {
         let fpath = unsafe { (*lp).paths[mi] }
         hc_cli_emit_error(fpath, fline, out.err_col, out.err_message, json_mode)
         free_ast_arena(out.arena, out.arena_cap)
+        if testmode_temp != "" {
+            match exec("rm", ["-f", testmode_temp]) {
+                Result::Ok(_) => {}
+                Result::Err(_) => {}
+            }
+        }
         return 1
     }
     var comp = Compiler {
@@ -32483,6 +33721,7 @@ fn main() -> Int {
         rt_alloc: 0,
         rt_thread_spawn: 0,
         rt_thread_join: 0,
+        rt_thread_join_capture: 0,
         rt_sleep_ms: 0,
         rt_atomic_load: 0,
         rt_atomic_store: 0,
@@ -32549,6 +33788,12 @@ fn main() -> Int {
         let fline = line - starts[mi] + 1
         let fpath = unsafe { (*lp).paths[mi] }
         hc_cli_emit_error(fpath, fline, col, msg, json_mode)
+        if testmode_temp != "" {
+            match exec("rm", ["-f", testmode_temp]) {
+                Result::Ok(_) => {}
+                Result::Err(_) => {}
+            }
+        }
         return 1
     }
     if mode == 2 {
@@ -32556,6 +33801,12 @@ fn main() -> Int {
         return 0
     }
     let elf = unsafe { (*cp).elf }
+    if testmode_temp != "" {
+        match exec("rm", ["-f", testmode_temp]) {
+            Result::Ok(_) => {}
+            Result::Err(_) => {}
+        }
+    }
     match write_file(output, elf) {
         Result::Ok(_) => {}
         Result::Err(e) => {

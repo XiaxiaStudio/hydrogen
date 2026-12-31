@@ -2505,6 +2505,61 @@ fn hc_rt_thread_join(a: *mut Asm, panic_off: Int) -> Int {
     return start
 }
 
+// join_capture(handle) -> String (internal): waits for done, claims the worker
+// panic message and returns it (or 0 when the worker succeeded) without
+// re-panicking; used by the CLI-generated --test-mode runner.
+fn hc_rt_thread_join_capture(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    a64_stp_pre(a, 29, 30, 31,-16)
+    a64_sub_imm(a, 31, 31, 16)
+    a64_str_off(a, 19, 31, 0)
+    a64_mov_reg(a, 19, 0)
+    let b_none = a64_cbz_ph(a, 19)
+    let wait_loop = a64_here(a)
+    a64_add_imm(a, 10, 19, HC_THREAD_STATE_DONE)
+    a64_ldar(a, 9, 10)
+    let b_done = a64_cbnz_ph(a, 9)
+    a64_mov_reg(a, 0, 10)
+    a64_mov_imm(a, 1, 0)
+    a64_mov_imm(a, 2, 0)
+    a64_mov_imm(a, 3, 0)
+    a64_mov_imm(a, 4, 0)
+    a64_mov_imm(a, 5, 0)
+    a64_mov_imm(a, 8, 98)
+    a64_svc(a, 0)
+    a64_b(a, wait_loop)
+    let wait_done = a64_here(a)
+    a64_patch_cbnz(a, b_done, wait_done, 9)
+    // claim error atomically (load and clear)
+    a64_add_imm(a, 10, 19, HC_THREAD_STATE_ERROR)
+    a64_mov_imm(a, 11, 0)
+    let claim_loop = a64_here(a)
+    a64_ldaxr(a, 9, 10)
+    a64_stlxr(a, 12, 11, 10)
+    a64_cbnz(a, 12, claim_loop)
+    let b_noerr = a64_cbz_ph(a, 9)
+    a64_mov_reg(a, 0, 9)
+    a64_ldr_off(a, 19, 31, 0)
+    a64_add_imm(a, 31, 31, 16)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_ret(a)
+    let noerr_lbl = a64_here(a)
+    a64_patch_cbz(a, b_noerr, noerr_lbl, 9)
+    a64_mov_imm(a, 0, 0)
+    a64_ldr_off(a, 19, 31, 0)
+    a64_add_imm(a, 31, 31, 16)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_ret(a)
+    let none_lbl = a64_here(a)
+    a64_patch_cbz(a, b_none, none_lbl, 19)
+    a64_mov_imm(a, 0, 0)
+    a64_ldr_off(a, 19, 31, 0)
+    a64_add_imm(a, 31, 31, 16)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_ret(a)
+    return start
+}
+
 // sleep_ms(ms) -> Unit: nanosleep(2), retrying on EINTR; ms <= 0 returns
 // immediately. Mirrors the reference h_rt_sleep_ms behavior.
 fn hc_rt_sleep_ms(a: *mut Asm) -> Int {

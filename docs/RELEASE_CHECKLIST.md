@@ -3,6 +3,15 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.20 M2：CLI 阶段 2b（2027-01-01）
+
+- [x] 版本号同步 `1.4.19` → `1.4.20`（5 个版本文件 + `selfhost/src/hc.hydro` CLI version/help/doctor）。
+- [x] test/test-mode worker-thread runner（`hc_rt_thread_join_capture` + `__hc_join_capture`）；项目 path/git deps + hydrogen.lock + searchPaths + 基础 semver；doc impl 符号/跨行；explain 全 34 码 + 12 主题；tour 全 10 课；run_cli_checks 新增 5 场景共 39；`tests/selfhost/cli/README.md` 更新；未实现项登记 task-92。
+- [x] 验证：CLI **34/39**（剩余 mcp×2/lsp×2/x86_64 build）；reference run_tests **634**、tooling **46**、x64 **307**（qemu）、fmt 1418；H `run_hc_checks` **1725/1725**、survey **142/142**、M1 **338+1414**；fixpoint **3,104,809 B `8243c571…`**（boot-1419 111/113/113s）；check_dump **1,976,219 B `0fb5dbe0…`** 不变；seed gate 1.4.19 hc_h1 **3,104,921 B `011ecd51…`**（1.4.20 CI 待验）。
+- [ ] 发布：`v1.4.20` tag 触发 npm 1.4.20 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
+- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
+- [ ] registry 安装验证：待 `v1.4.20` 发布后执行。
+
 ## 1.4.19 M2：CLI 阶段 2 子集（2027-01-01）
 
 - [x] 版本号同步 `1.4.18` → `1.4.19`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`、`selfhost/src/hc.hydro` CLI version/help）。

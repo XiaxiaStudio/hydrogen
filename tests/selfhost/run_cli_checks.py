@@ -91,13 +91,13 @@ class Driver:
     def _record(self, label: str, rc: int, out: str, err: str) -> None:
         self.transcript.append((label, rc, self.normalize(out), self.normalize(err)))
 
-    def sh(self, *args: str, stdin: str | None = None, timeout: float | None = None, label: str | None = None) -> CmdResult:
+    def sh(self, *args: str, stdin: str | None = None, timeout: float | None = None, label: str | None = None, cwd: str | None = None) -> CmdResult:
         argv = [str(self.binary), *args]
         label = label or " ".join(["hydrogen", *args])
         try:
             p = subprocess.run(
                 argv,
-                cwd=str(self.workdir),
+                cwd=str(self.workdir / cwd) if cwd else str(self.workdir),
                 input=stdin,
                 capture_output=True,
                 text=True,
@@ -360,6 +360,106 @@ def _(h: Driver) -> None:
     h.sh("build")
     if h.exists("target/p"):
         h.run_program("target/p")
+
+
+@scenario("explain_full")
+def _(h: Driver) -> None:
+    h.sh("explain", "--list")
+    h.sh("explain", "--list", "--json")
+    h.sh("explain", "H0001")
+    h.sh("explain", "h0700", "--json")
+    h.sh("explain", "strings")
+    h.sh("explain", "memory", "--json")
+    h.sh("explain", "--bogus")
+    h.sh("explain", "ZZZZ")
+
+
+@scenario("doc_impl")
+def _(h: Driver) -> None:
+    h.write(
+        "sample.hydro",
+        '/// A 2D point.\n'
+        'struct Point {\n'
+        '    x: Int,\n'
+        '    y: Int,\n'
+        '}\n\n'
+        'impl Point {\n'
+        '    /// Return x doubled.\n'
+        '    fn double_x(self) -> Int {\n'
+        '        self.x * 2\n'
+        '    }\n'
+        '}\n\n'
+        '/// Sum the coordinates of a point.\n'
+        'fn sum(p: Point) -> Int {\n'
+        '    p.x + p.y\n'
+        '}\n\n'
+        '/// Maximum of two ints.\n'
+        'fn\n'
+        'max2(a: Int, b: Int) -> Int {\n'
+        '    if a > b { a } else { b }\n'
+        '}\n\n'
+        'test "sum works" {\n'
+        '    assert(sum(Point { x: 1, y: 2 }) == 3)\n'
+        '}\n',
+    )
+    h.sh("doc", "--format", "json", "sample.hydro")
+    h.sh("doc", "sample.hydro")
+    h.sh("doc", "--format", "json", "--out", "api.json", "sample.hydro")
+    h.snapshot("doc impl outputs")
+
+
+@scenario("tour_basic")
+def _(h: Driver) -> None:
+    h.sh("tour", "--list")
+    h.sh("tour", "--self-test", timeout=120)
+    h.sh("tour", "--lesson", "99")
+    h.sh("tour", "--dir", "tourdir", stdin="s\nq\n")
+    h.write("tourdir/lesson-1-hello.hydro", 'fn main() {\n    println("Hello, Hydrogen!")\n}\n')
+    h.sh("tour", "--lesson", "1", "--dir", "tourdir", stdin="\n", timeout=120)
+
+
+@scenario("test_mode_args")
+def _(h: Driver) -> None:
+    h.write(
+        "tm.hydro",
+        'test "args" {\n'
+        '    println("arg={}", args()[1])\n'
+        '    assert(args().len() == 2)\n'
+        '}\n',
+    )
+    h.sh("run", "--test-mode", "tm.hydro", "--", "alpha")
+    h.sh("build", "--test-mode", "tm.hydro", "-o", "tm.bin")
+    if h.exists("tm.bin"):
+        h.run_program("tm.bin", "beta")
+    h.sh("test", "tm.hydro", "--", "x")
+    h.sh("test", "tm.hydro", "--backend=native")
+
+
+@scenario("project_path_dependency")
+def _(h: Driver) -> None:
+    h.write(
+        "util/hydrogen.toml",
+        '[package]\nname = "util"\nversion = "0.3.0"\nentry = "src/main.hydro"\n',
+    )
+    h.write("util/src/util.hydro", 'fn greet(name: String) -> String { "Hi, " + name }\n')
+    h.write("util/src/main.hydro", 'fn main() { println("util") }\n')
+    h.write(
+        "app/hydrogen.toml",
+        '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n'
+        '[dependencies]\nutil = { path = "../util", version = "^0.3.0" }\n',
+    )
+    h.write(
+        "app/src/main.hydro",
+        'import "util.hydro"\nfn main() { println(greet("Hydrogen")) }\n',
+    )
+    h.sh("run", cwd="app")
+    h.sh("check", cwd="app")
+    h.write(
+        "app/hydrogen.toml",
+        '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n'
+        '[dependencies]\nutil = { path = "../util", version = "^0.4.0" }\n',
+    )
+    h.sh("run", cwd="app")
 
 
 @scenario("removed_options")
