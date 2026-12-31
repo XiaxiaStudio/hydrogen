@@ -15,7 +15,7 @@
 - **覆盖**：`run_cli_checks.py` 新增 5 场景（explain_full/doc_impl/tour_basic/test_mode_args/project_path_dependency）及可选 cwd 支持，共 **39**；无新 `.hydro` 夹具（M1 语料仍 1414）；`tests/selfhost/cli/README.md` 更新；CLI 差分 **34/39**（剩余 mcp×2、lsp×2、x86_64 build）；登记 task-92（CLI 阶段 2c）补齐剩余，task-89 依赖之。
 - **版本**：`1.4.19` → **`1.4.20`**（5 个版本文件 + hc CLI version/help/doctor 字符串）。
 - **验证**：reference `run_tests.py` **634/634**、tooling **46/46**、x64 **307/307**、fmt 全仓 1418；H `run_hc_checks.py` **1725/1725**、tests/run survey **142/142**、M1 **338+1414**（task-91 验证，1.4.19 参考）；`run_cli_checks.py` **34/39**；boot-1419 fixpoint **3,104,809 B、sha256 `8243c571225ff43fd3bd17b460892337f2d069a370fb458ec11d63ba493606de`**（111/113/113s，fix1==fix2==fix3）；check_dump 不变 **1,976,219 B `0fb5dbe0…`**；seed 门禁 1.4.19 为 hc_h1 3,104,921 B `011ecd51…`（1.4.20 CI 待验证）。
-- 发布：待 `v1.4.20` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+- **发布（2027-01-01）**：tag `v1.4.20`（commit `14722ab`）触发 npm-publish run 53039819144 成功：npm `@xiaxia212/hydrogen@1.4.20`（`latest=1.4.20`、SLSA provenance、gitHead `14722ab989bb3b797822d9a83252e3c29c3c14a5`；安装验证 version=1.4.20、hello 正常）、GitHub Release `v1.4.20` 附 tarball 与 `hc-aarch64-linux`（3,104,921 B，sha256 `ba8cc7c7f30bbf72c64a65aac6df615c4d92e0198f2851e7935576c850b4597b`）；selfhost-checks run 53039809700 success（v1.4.12 H bootstrap → stage1 门禁，338+1414 两阶段一致，check_dump `0fb5dbe0…`）。
 
 ## 1.4.19 M2 CLI 阶段 2 子集（2027-01-01）
 

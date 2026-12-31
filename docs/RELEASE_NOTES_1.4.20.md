@@ -19,6 +19,11 @@
 - **doc**：stdlib 符号覆盖 369 vs 470；绝对目录输入的模块签名/路径与参考有差异。
 - **MCP/LSP**（task-89）与 `--target=x86_64-linux` build 未实现；CLI check 仍复用编译管线+dummy main；run shell 包装/结束后回放；Windows 真机测试暂停。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.20` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release（含 `hc-aarch64-linux` 资产）与 registry 安装验证结果。
+- **发布提交/tag**：commit `14722ab` / tag `v1.4.20`。
+- **GitHub Actions**：npm-publish run 53039819144 成功；selfhost-checks run 53039809700 success（v1.4.12 H bootstrap → stage1 门禁，338+1414 两阶段一致，check_dump `0fb5dbe0…`）。
+- **npm**：`@xiaxia212/hydrogen@1.4.20`，`dist-tags.latest = 1.4.20`，SLSA provenance，gitHead `14722ab989bb3b797822d9a83252e3c29c3c14a5`。
+- **GitHub Release**：`v1.4.20`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.20），资产 `xiaxia212-hydrogen-1.4.20.tgz` 与 `hc-aarch64-linux`（3,104,921 B，sha256 `ba8cc7c7f30bbf72c64a65aac6df615c4d92e0198f2851e7935576c850b4597b`；下载核验通过）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm1420 @xiaxia212/hydrogen@1.4.20` → `hydrogen version`=1.4.20、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地验证**：`/tmp/hbuild1420rel/hydrogen`（1.4.20）：run_tests 634/634、tooling 46/46、x64 307/307（qemu）、fmt 全仓 1418；`run_cli_checks.py` 34/39；`run_hc_checks.py` 1725/1725、tests/run survey 142/142、M1 338+1414（task-91 于 1.4.19 参考）；独立 fixpoint boot-1419→fix1==fix2==fix3 3,104,809 B `8243c571…`（111/113/113s）；check_dump 1,976,219 B `0fb5dbe0…` 不变。

@@ -8,9 +8,8 @@
 - [x] 版本号同步 `1.4.19` → `1.4.20`（5 个版本文件 + `selfhost/src/hc.hydro` CLI version/help/doctor）。
 - [x] test/test-mode worker-thread runner（`hc_rt_thread_join_capture` + `__hc_join_capture`）；项目 path/git deps + hydrogen.lock + searchPaths + 基础 semver；doc impl 符号/跨行；explain 全 34 码 + 12 主题；tour 全 10 课；run_cli_checks 新增 5 场景共 39；`tests/selfhost/cli/README.md` 更新；未实现项登记 task-92。
 - [x] 验证：CLI **34/39**（剩余 mcp×2/lsp×2/x86_64 build）；reference run_tests **634**、tooling **46**、x64 **307**（qemu）、fmt 1418；H `run_hc_checks` **1725/1725**、survey **142/142**、M1 **338+1414**；fixpoint **3,104,809 B `8243c571…`**（boot-1419 111/113/113s）；check_dump **1,976,219 B `0fb5dbe0…`** 不变；seed gate 1.4.19 hc_h1 **3,104,921 B `011ecd51…`**（1.4.20 CI 待验）。
-- [ ] 发布：`v1.4.20` tag 触发 npm 1.4.20 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
-- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
-- [ ] registry 安装验证：待 `v1.4.20` 发布后执行。
+- [x] 发布：tag `v1.4.20`（commit `14722ab`）触发 npm-publish run 53039819144 成功；npm latest=1.4.20 + provenance（gitHead `14722ab9…`）+ GitHub Release `v1.4.20` 附 tarball 与 `hc-aarch64-linux`（3,104,921 B `ba8cc7c7…`）；selfhost-checks run 53039809700 success（v1.4.12 bootstrap → stage1，338+1414）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1420 @xiaxia212/hydrogen@1.4.20` → version=1.4.20、hello 正常；`hc-aarch64-linux` 下载与 sha 核验通过。
 
 ## 1.4.19 M2：CLI 阶段 2 子集（2027-01-01）
 
