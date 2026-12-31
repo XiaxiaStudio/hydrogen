@@ -1,6 +1,8 @@
 # Windows 原生编译器宿主（hydrogen.exe）
 
 > 状态：**1.2.0 阶段二实现并在真实 Windows 11 x64 上验证**（2026-12-26）；npm 包 `@xiaxia212/hydrogen@1.2.0` 已发布（`latest=1.2.0`），单包双平台预编译（Linux ARM64 + Windows x64），本地打包 + Windows 真机安装 + registry 安装均验证通过。
+> **2027-01-01 验证说明**：用户已开通云端 Windows Server 2022（SSH 别名 `winsrv`，101.34.245.83）；后续 Windows 真机测试仅在云端进行，不再使用局域网 `win`（192.168.1.11）。1.4.21 用 MinGW-w64 GCC 14-posix 交叉构建的 `hydrogen.exe` 在云端 `run_windows_host_tests.py --host winsrv` **62/62 通过**；云端部署便携 Python 3.12.10（`C:/H/python`），host 测试 harness 已兼容 OpenSSH 默认 PowerShell（`cmd /c` 建目录 + 显式 PowerShell 调用）。
+>
 > `hydrogen.exe` 是编译器的 Windows 原生 PE64 构建：它本身在 Windows 上原生运行
 > （不需要 WSL / MSYS 运行时 / Python / Linux），编译产物仍是自包含的
 > `x86_64-windows` PE32+ 或交叉编译的 Linux ELF。运行时后端 W0–W5 见

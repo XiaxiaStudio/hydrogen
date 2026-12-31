@@ -16,8 +16,14 @@
 - **FFI**：`[ffi] libs`/`[ffi.abi]` 尚未应用到 H 编译；H 后端缺 `--link`/`--ffi-abi` 动态库名映射与 ABI 覆盖。
 - **test 导入收集**：无全局 seen 集合（diamond 重复 import 可能重复 test blocks）；深度上限 32。
 - **git**：旧 lock commit 精确 checkout 仍简化（按配置 rev）；缓存目录命名已对齐。
-- **MCP/LSP**（task-89）与 `--target=x86_64-linux` build 未实现；Windows 真机测试暂停。
+- **MCP/LSP**（task-89）与 `--target=x86_64-linux` build 未实现；Windows 测试改为仅在云端 `winsrv` 进行（1.4.21 host_tests 62/62）。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.21` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release（含 `hc-aarch64-linux` 资产）与 registry 安装验证结果。
+- **发布提交/tag**：commit `6d28168` / tag `v1.4.21`。
+- **GitHub Actions**：npm-publish run 53046744006 成功；selfhost-checks run 53046736992 success（v1.4.12 H bootstrap → stage1 门禁，338+1414 两阶段一致，check_dump `0fb5dbe0…`）。
+- **npm**：`@xiaxia212/hydrogen@1.4.21`，`dist-tags.latest = 1.4.21`，SLSA provenance，gitHead `6d2816819b22fc79e4ff053c6fa7f3f14beb752e`。
+- **GitHub Release**：`v1.4.21`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.21），资产 `xiaxia212-hydrogen-1.4.21.tgz` 与 `hc-aarch64-linux`（3,433,129 B，sha256 `ae9fd312724efea16ca79001f389d540f118461f81d03635e0fde66670efe95c`；下载核验通过）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm1421 @xiaxia212/hydrogen@1.4.21` → `hydrogen version`=1.4.21、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地验证**：`/tmp/hbuild1421rel/hydrogen`（1.4.21）：run_tests 634/634、tooling 46/46、x64 307/307（qemu）、fmt 全仓 1418；`run_cli_checks.py` 37/42；`run_hc_checks.py` 1725/1725、tests/run survey 142/142、M1 338+1414（task-92 于 1.4.20 参考）；独立 fixpoint boot-1420→fix1==fix2==fix3 3,433,009 B `db5cd310…`（123/131/130s）；check_dump 1,976,219 B `0fb5dbe0…` 不变。
+- **Windows 云服务器验证**：Windows 测试迁移到云端 `winsrv`（101.34.245.83，Windows Server 2022 10.0.20348），后续不再使用局域网 `win`；便携 Python 3.12.10 部署于 `C:/H/python`；MinGW-w64 GCC 14-posix 交叉构建 1.4.21 `hydrogen.exe`（8,301,379 B）；`run_windows_host_tests.py --host winsrv` **62/62 通过**（MCP/LSP、FFI、project/test/fmt 等）；修复 harness 对 OpenSSH 默认 PowerShell 的目录创建/调用兼容性（`cmd /c` + 显式 PowerShell 调用）。完整 Windows PE 远程套件（`run_windows_tests.py --host winsrv`）仍在运行，结果随后补充。

@@ -76,8 +76,10 @@ def main(argv=None):
         kw.setdefault("capture_output", True)
         return subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", **kw)
 
+    # `cmd /c` works whether the OpenSSH default shell is cmd.exe or
+    # PowerShell (Windows Server defaults to PowerShell).
     mk = _run([args.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", args.host,
-               f'if not exist "{win_dir}" mkdir "{win_dir}"'])
+               f'cmd /c if not exist "{win_dir}" mkdir "{win_dir}"'])
     if mk.returncode != 0:
         print(mk.stdout, mk.stderr, file=sys.stderr)
         return mk.returncode
@@ -88,9 +90,14 @@ def main(argv=None):
         if up.returncode != 0:
             print(up.stdout, up.stderr, file=sys.stderr)
             return up.returncode
-    remote_cmd = f'"{args.python}" "{remote_runner}" --hydrogen "{remote_exe}"'
+    # Invoke through Windows PowerShell explicitly so this works whether the
+    # OpenSSH default shell is cmd.exe or PowerShell (Windows Server defaults
+    # to PowerShell, where a bare quoted executable path is not callable).
+    remote_cmd = ("powershell -NoProfile -NonInteractive -Command \"& '"
+                  + args.python + "' '" + remote_runner + "' --hydrogen '" + remote_exe + "'")
     if args.keep:
         remote_cmd += " --keep"
+    remote_cmd += "\""
     print(f"running on {args.host}: {remote_cmd}")
     r = _run([args.ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", args.host, remote_cmd],
              timeout=args.timeout)

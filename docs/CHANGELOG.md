@@ -13,7 +13,8 @@
 - **覆盖**：`run_cli_checks.py` 新增 `fmt_full`/`test_imported_blocks`/`project_explicit_dependency`，共 **42 场景**；CLI 差分 **37/42**（剩余 mcp×2、lsp×2、x86_64 build）；无新 `.hydro` 夹具（M1 语料仍 1414）；`tests/selfhost/cli/README.md` 更新；登记 task-93（CLI 阶段 2d：H FFI libs/abi、test 导入去重、git 旧 lock）→ task-89。
 - **版本**：`1.4.20` → **`1.4.21`**（5 个版本文件 + hc CLI version/help/doctor）。
 - **验证**：reference run_tests **634/634**、tooling **46/46**、x64 **307/307**、fmt 全仓 1418；H `run_hc_checks` **1725/1725**、survey **142/142**、M1 **338+1414**（task-92 于 1.4.20 参考）；`run_cli_checks` **37/42**；boot-1420 fixpoint **3,433,009 B、sha256 `db5cd310d8c7998a5d1da171a600813e7dec1ad8901a47f4e915281213c3b25a`**（123/131/130s，fix1==fix2==fix3）；check_dump 不变 **1,976,219 B `0fb5dbe0…`**；seed 门禁 1.4.20 为 hc_h1 3,433,129 B `a6e452e1…`（1.4.21 CI 待验证）。
-- 发布：待 `v1.4.21` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+- **发布（2027-01-01）**：tag `v1.4.21`（commit `6d28168`）触发 npm-publish run 53046744006 成功：npm `@xiaxia212/hydrogen@1.4.21`（`latest=1.4.21`、SLSA provenance、gitHead `6d2816819b22fc79e4ff053c6fa7f3f14beb752e`；安装验证 version=1.4.21、hello 正常）、GitHub Release `v1.4.21` 附 tarball 与 `hc-aarch64-linux`（3,433,129 B，sha256 `ae9fd312724efea16ca79001f389d540f118461f81d03635e0fde66670efe95c`）；selfhost-checks run 53046736992 success（v1.4.12 H bootstrap → stage1 门禁，338+1414 两阶段一致，check_dump `0fb5dbe0…`）。
+- **Windows 云服务器验证（2027-01-01）**：用户开通云端 Windows Server 2022（`winsrv` 101.34.245.83，10.0.20348，后续 Windows 测试仅在云端进行，不再使用局域网 `win`）；部署便携 Python 3.12.10 到 `C:/H/python`；用提取的 MinGW-w64 GCC 14-posix 交叉构建 1.4.21 `hydrogen.exe`（8,301,379 B）；`run_windows_host_tests.py --host winsrv` **62/62 通过**（含 MCP/LSP、FFI、project/test/fmt）；修复 harness 在 OpenSSH 默认 PowerShell 下的目录创建/调用（`cmd /c` + 显式 PowerShell）。完整 Windows PE 远程套件（`run_windows_tests.py --host winsrv`）运行中/结果随后补充。
 
 ## 1.4.20 M2 CLI 阶段 2b（2027-01-01）
 
