@@ -17,6 +17,12 @@
 - `hydrogen test` 未转发 `--include`/`--link`/`--ffi-abi`，且 test-mode 线程未初始化 glibc TLS，在测试线程内调用 libc FFI 会崩溃（`build`/`run`/`check` FFI 正常）。
 - MCP/LSP（task-89/94）与 `--target=x86_64-linux` build 未实现；Windows 1.4.22 重新验证待做（上一版云端 `winsrv` host 62/62 + PE 768/768）。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.22` tag 后补充 Actions run、npm provenance/latest、GitHub Release `hc-aarch64-linux` 资产与 registry 安装验证。
+- **发布提交/tag**：commit `6f0bd3b` / tag `v1.4.22`。
+- **GitHub Actions**：npm-publish run 53057328017 成功；selfhost-checks run 53057321342 success（v1.4.12 seed → stage1 门禁，338+1417 双阶段，stage1 hc_h1 3,441,313 B `50d42381…`，check_dump `0cf2b612…`）。
+- **npm**：`@xiaxia212/hydrogen@1.4.22`，`dist-tags.latest = 1.4.22`，SLSA provenance，gitHead `6f0bd3b5e72e6c394b5633ca7003d4c72464f73f`。
+- **GitHub Release**：`v1.4.22`，资产 `xiaxia212-hydrogen-1.4.22.tgz` 与 `hc-aarch64-linux`（3,441,313 B，sha256 `50d42381099033983ff011bc5975c962b435375810bf0581b76fe30e116be2f1`；下载核验通过）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm1422 @xiaxia212/hydrogen@1.4.22` → version=1.4.22、`run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **Bootstrap seed 更新**：CI 两个 workflow 的 seed 从 v1.4.12 更新为 v1.4.22 `hc-aarch64-linux`（AST_MAX_NODES 1,048,576）；后续 MCP/LSP/M3 可使用完整 4x 节点余量；1.4.22 tag CI 仍由旧 seed 编译当前 261,738 节点通过。
+- **Windows 云端验证**：MinGW-w64 GCC 14-posix 交叉构建 1.4.22 `hydrogen.exe`（8,301,379 B）；`run_windows_host_tests.py --host winsrv` **62/62 通过**；完整 PE 远程套件运行中（1.4.21 为 768/768），结果待补。

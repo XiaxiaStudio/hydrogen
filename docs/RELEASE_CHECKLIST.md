@@ -7,9 +7,10 @@
 
 - [x] 版本 `1.4.21` → `1.4.22`（5 版本文件 + hc CLI）；FFI `--link`/`--ffi-abi`、项目 `[ffi] libs/abi`；test diamond 去重；git 旧 lock commit；AST 节点 261,738、`AST_MAX_NODES` 1,048,576；check_dump `0cf2b612…`（预期）。
 - [x] 验证：CLI **41/46**；reference run_tests 634、tooling 46、x64 307、fmt 1421；H run_hc_checks **1734/1734**（worker，独立复跑确认中）、M1 **338+1417**、survey 142；fixpoint **3,441,169 B `84b1e228…`**（boot-1421 120/124/116s）；seed12 gate **hc_h1 3,441,313 B `50d42381…`**、338+1417 双阶段、check_dump 一致。
-- [ ] 发布：`v1.4.22` tag 触发 npm 1.4.22 provenance + GitHub Release（含 `hc-aarch64-linux` 新 seed 资产，待验证）。
-- [ ] 发布后将 `.github/workflows/selfhost-checks.yml` seed 从 v1.4.12 更新到 v1.4.22 `hc-aarch64-linux`（更大 AST 上限）。
-- [ ] registry 安装验证与 Windows 云端复验（host 62/62、PE 768/768）待发布后执行。
+- [x] 发布：tag `v1.4.22`（commit `6f0bd3b`）触发 npm-publish run 53057328017 成功；npm latest=1.4.22 + provenance（gitHead `6f0bd3b5…`）+ GitHub Release `v1.4.22` 附 tarball 与 `hc-aarch64-linux` 3,441,313 B `50d42381…`；selfhost-checks run 53057321342 success（v1.4.12 seed → stage1，338+1417 双阶段）。
+- [x] 发布后将 `.github/workflows/selfhost-checks.yml` 与 `npm-publish.yml` seed 从 v1.4.12 更新到 v1.4.22 `hc-aarch64-linux`（AST_MAX_NODES 1,048,576）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1422 @xiaxia212/hydrogen@1.4.22` → version=1.4.22、hello 正常；`hc-aarch64-linux` 资产下载与 sha 核验通过。
+- [x] Windows 云端 host 复验：MinGW 交叉构建 1.4.22 hydrogen.exe（8,301,379 B），`run_windows_host_tests.py --host winsrv` **62/62**；PE 远程套件运行中（1.4.21 为 768/768）。
 
 ## 1.4.21 M2：CLI 阶段 2c（2027-01-01）
 
