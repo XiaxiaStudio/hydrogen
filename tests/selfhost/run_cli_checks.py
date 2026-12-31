@@ -403,6 +403,104 @@ def _(h: Driver) -> None:
     )
 
 
+@scenario("build_and_run_errors")
+def _(h: Driver) -> None:
+    h.write("bad.hydro", CHECK_ERR)
+    h.sh("build", "bad.hydro", "-o", "bad.bin")
+    h.sh("build", "bad.hydro", "-o", "bad.bin", "--message-format=json")
+    h.sh("run", "bad.hydro")
+    h.sh("run", "bad.hydro", "--message-format=json")
+    h.write("nomain.hydro", "fn helper() -> Int {\n    1\n}\n")
+    h.sh("build", "nomain.hydro", "-o", "nomain.bin")
+
+
+@scenario("import_multi_file")
+def _(h: Driver) -> None:
+    h.write("lib.hydro", 'fn greet(name: String) -> String {\n    "hi " + name\n}\n')
+    h.write("main.hydro", 'import "lib.hydro"\n\nfn main() {\n    println("{}", greet("H"))\n}\n')
+    h.sh("check", "main.hydro")
+    h.sh("run", "main.hydro")
+    h.sh("build", "main.hydro", "-o", "main.bin")
+    if h.exists("main.bin"):
+        h.run_program("main.bin")
+
+
+@scenario("doc_out_and_errors")
+def _(h: Driver) -> None:
+    h.write("d.hydro", "/// Adds one.\nfn add(a: Int, b: Int) -> Int { a + b }\n\nfn main() { println(\"{}\", add(1, 2)) }\n")
+    h.sh("doc", "--format", "json", "--out", "api.json", "d.hydro")
+    h.sh("doc", "--format", "markdown", "--out", "api.md", "d.hydro")
+    h.sh("doc", "--format", "xml", "d.hydro")
+    h.snapshot("doc outputs", ignore=(".hydrogen", "target"))
+
+
+@scenario("fmt_directory")
+def _(h: Driver) -> None:
+    h.write("fmtcase/a.hydro", 'fn main(){println("a")}\n')
+    h.write("fmtcase/sub/b.hydro", "fn main() { println(\"b\") }\n")
+    h.sh("fmt", "--check", "fmtcase")
+    h.sh("fmt", "fmtcase")
+    h.snapshot("formatted dir", ignore=(".hydrogen", "target"))
+    h.sh("fmt", "--check", "--quiet", "fmtcase")
+
+
+@scenario("project_doctor")
+def _(h: Driver) -> None:
+    h.write("hydrogen.toml", '[package]\nname = "proj"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n[dependencies]\n')
+    h.write("src/main.hydro", HELLO)
+    h.sh("doctor")
+
+
+@scenario("new_invalid_template")
+def _(h: Driver) -> None:
+    h.sh("new", "demo", "--template", "nope")
+
+
+@scenario("test_directory")
+def _(h: Driver) -> None:
+    h.write("suite/a.hydro", 'test "a" {\n    assert(1 == 1)\n}\n')
+    h.write("suite/sub/b.hydro", 'test "b" {\n    assert(2 + 2 == 4)\n}\n')
+    h.sh("test", "suite")
+    h.write("suite/sub/c.hydro", 'test "c" {\n    assert(1 == 2, "boom")\n}\n')
+    h.sh("test", "suite")
+
+
+@scenario("check_and_build_targets")
+def _(h: Driver) -> None:
+    h.write("hello.hydro", HELLO)
+    h.sh("check", "hello.hydro", "--target=bogus")
+    h.sh("check", "hello.hydro", "--target=x86_64-linux")
+    h.sh("build", "hello.hydro", "--target=x86_64-linux", "-o", "hello.x64")
+    h.sh("build", "hello.hydro", "--target=auto", "-o", "hello.auto")
+
+
+@scenario("mcp_tools_call")
+def _(h: Driver) -> None:
+    h.mcp(
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "cli-checks", "version": "1"}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "hydrogen_explain", "arguments": {"query": "H0200"}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "unknown/method", "params": {}},
+        ]
+    )
+
+
+@scenario("lsp_diagnostics")
+def _(h: Driver) -> None:
+    h.write("err.hydro", CHECK_ERR)
+    uri = "file://" + str(h.path("err.hydro"))
+    h.lsp(
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": None, "capabilities": {}}},
+            {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+            {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "hydro", "version": 1, "text": CHECK_ERR}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None},
+            {"jsonrpc": "2.0", "method": "exit", "params": None},
+        ]
+    )
+
+
 def run_scenario(name: str, fn, binary: pathlib.Path, timeout: float, normalize_version: bool, keep: bool) -> tuple[list, pathlib.Path | None]:
     base = pathlib.Path(tempfile.mkdtemp(prefix="hydrogen_cli_"))
     # Use a fixed leaf name: project `init` derives the package name from the
