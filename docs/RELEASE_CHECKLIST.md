@@ -10,7 +10,7 @@
 - [x] 验证：CLI **37/42**（剩余 mcp×2/lsp×2/x86_64 build）；reference run_tests **634**、tooling **46**、x64 **307**（qemu）、fmt 1418；H `run_hc_checks` **1725/1725**、survey **142/142**、M1 **338+1414**；fixpoint **3,433,009 B `db5cd310…`**（boot-1420 123/131/130s）；check_dump **1,976,219 B `0fb5dbe0…`** 不变；seed gate 1.4.20 hc_h1 **3,433,129 B `a6e452e1…`**（1.4.21 CI 待验）。
 - [x] 发布：tag `v1.4.21`（commit `6d28168`）触发 npm-publish run 53046744006 成功；npm latest=1.4.21 + provenance（gitHead `6d281681…`）+ GitHub Release `v1.4.21` 附 tarball 与 `hc-aarch64-linux`（3,433,129 B `ae9fd312…`）；selfhost-checks run 53046736992 success（v1.4.12 bootstrap → stage1，338+1414）。
 - [x] registry 安装验证：`npm install -g --prefix /tmp/npm1421 @xiaxia212/hydrogen@1.4.21` → version=1.4.21、hello 正常；`hc-aarch64-linux` 下载与 sha 核验通过。
-- [x] Windows 云服务器：MinGW-w64 GCC 14-posix 交叉构建 1.4.21 `hydrogen.exe`（8,301,379 B）；云 `winsrv`（Windows Server 2022，后续 Windows 测试仅云端）部署便携 Python 3.12.10；`run_windows_host_tests.py --host winsrv` **62/62**；修复 harness PowerShell/cmd 兼容；完整 Windows PE 远程套件运行中。
+- [x] Windows 云服务器：MinGW-w64 GCC 14-posix 交叉构建 1.4.21 `hydrogen.exe`（8,301,379 B）；云 `winsrv`（Windows Server 2022，后续 Windows 测试仅云端）部署便携 Python 3.12.10；`run_windows_host_tests.py --host winsrv` **62/62**；修复 harness PowerShell/cmd 兼容；完整 Windows PE 远程套件 **768/768**（winsrv）。
 
 ## 1.4.20 M2：CLI 阶段 2b（2027-01-01）
 
