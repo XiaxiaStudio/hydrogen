@@ -20,6 +20,11 @@
 - Windows 真机验证按用户要求暂停；`x86_64-windows` 目标未做真机确认。
 - const dyn、supertraits/泛型 trait/关联类型默认值、lock poisoning/AtomicI*/AtomicPtr/timed Condvar、H 实现 CLI/工具链、x86_64/Windows 后端与 M3 语言增量仍待后续。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.16` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release（含 `hc-aarch64-linux` 资产）与 registry 安装验证结果。
+- **发布提交/tag**：commit `2ab7864` / tag `v1.4.16`。
+- **GitHub Actions**：npm-publish run 53005613155 成功；selfhost-checks run 53005597849 **success**（v1.4.12 H bootstrap → stage1 门禁，330+1373 两阶段一致，check_dump `9fb9d535…`）。
+- **npm**：`@xiaxia212/hydrogen@1.4.16`，`dist-tags.latest = 1.4.16`，SLSA provenance，gitHead `2ab78645bb8d7badc386cdc1201d938b1e97c394`。
+- **GitHub Release**：`v1.4.16`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.16），资产 `xiaxia212-hydrogen-1.4.16.tgz` 与 `hc-aarch64-linux`（2,787,041 B，sha256 `8b6dbf08d6c244e29aed87c5705419c7a472e8fabb38f35b61fe39b4527817be`；下载核验通过）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm1416 @xiaxia212/hydrogen@1.4.16` → `hydrogen version`=1.4.16、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild1417/hydrogen`：`run_tests.py` 618/618、tooling 46/46；`run_hc_checks.py --compiler /tmp/hbuild1416/hydrogen` 独立验证 1623/1623、M1 1373/1373、tests/run 调查 129/134、fixpoint 475eef46 独立复测。

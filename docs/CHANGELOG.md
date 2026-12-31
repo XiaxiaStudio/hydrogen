@@ -13,7 +13,7 @@
 - **模块/测试**：新增 `selfhost/src/hc_layout.hydro`（269 行）与 `hc_layout_patch.hydro`（35 行）；`hc.hydro` 29629 行、`hc_rt.hydro` 2670 行、`hc_runtime_src.hydro` 35 行/209.1KB；10 正 +17 负夹具（含 systems_allocator_pool.stress=5）；`run_hc_checks.py` **1623/1623**；fmt 523（全仓 1377）；M1 语料 **1373/1373**（lexer 21/21、parser 4/4、AST 4/4、check 330+1373）；diag 375；fuzz 300；run_tests 618/618；tooling 46/46；tests/run 调查 **129/134 通过、5 编译失败（FFI 3、TCP 2）、0 mismatch**。
 - **自举/门禁**：fix1==fix2==fix3 **2,787,025 B、sha256 `475eef466ef5daf59232637bd4ffd66f3ef1108a2751d6b370a25d181bccdc2a`**（v1.4.15 bootstrap 104s/107s/105s）；v1.4.12 种子门禁 hc_h1 2,787,041 B `8b6dbf08…`；check_dump 不变 **1,968,987 B、`9fb9d535…`**（330+1373 两阶段一致）；官方两 seed 门禁通过。
 - **预留/文档**：CLI 侦察已归档 `docs/SELF_HOST.md` §12，task-87/88/89 建立；`tests/selfhost/run_cli_checks.py` 24 场景自检通过；参考侧宿主 OS 原语在隔离分支 `host-builtins-ref`（72fb3e0，634/307 测试通过）待与 H 侧一起合并；Windows 真机测试按用户要求暂停。
-- 发布：待 `v1.4.16` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+- **发布（2027-01-01）**：tag `v1.4.16`（commit `2ab7864`）触发 npm-publish run 53005613155 成功：npm `@xiaxia212/hydrogen@1.4.16`（`latest=1.4.16`、SLSA provenance、gitHead `2ab78645…`；安装验证 version=1.4.16、hello 正常）、GitHub Release `v1.4.16` 附 `xiaxia212-hydrogen-1.4.16.tgz` 与 `hc-aarch64-linux`（2,787,041 B，sha256 `8b6dbf08d6c244e29aed87c5705419c7a472e8fabb38f35b61fe39b4527817be`）；selfhost-checks run 53005597849 success（v1.4.12 H bootstrap → stage1 门禁，330+1373 两阶段一致；初次 npm 查询短暂延迟后成功）。
 
 ## 1.4.15 M2 语言完备性（通用 const/数组模式/Never/求值顺序/OOM）与并发 lost-wakeup 修复（2026-12-31）
 
