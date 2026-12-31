@@ -2,6 +2,19 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.21 M2 CLI 阶段 2c（2027-01-01）
+
+### Added / Changed
+
+- **fmt 完整移植**：参考 `fmt.cpp` 的 token 布局/注释/空白行/续行/缩进规则移植进 hc（word/operator 间距、泛型 `<>`/闭包 `|`/指针 `*`/二元一元、行/块注释合并与多行块注释、括号缩进、续行、空行折叠、尾换行归一化）；`tests/fmt/messy.input.txt` → `messy.expected.txt` diff 0；`fmt --check tests/fmt tests/run`（143 文件）与 examples（28）干净；`run_tests` fmt/*（formats/check_clean/idempotent/check_dirty/project_default/syntax_error/repo_clean）通过；新增 `cli/fmt_full`（`run_cli_checks` 42 场景）。
+- **项目模式**：`[ffi] includes` 现在对项目模式 extern 声明生效；显式文件调用（项目内）加载 `[dependencies]`/search paths/`[ffi] includes`；git 缓存目录命名改为参考算法 `<name>-<fnv1a(git+"\n"+rev)>`（验证 `gitlib-6db085dcfb0c8210`）；semver 对齐参考（空/`*`、精确串含 `-`/`+`、`^`/`~` 数值范围）；新增 `cli/project_explicit_dependency`。**剩余**：`[ffi] libs`/`[ffi.abi]` 尚未应用到 H 编译（H 后端缺 `--link`/`--ffi-abi` 动态库/ABI 覆盖）；git 旧 lock commit 精确 checkout 简化（按配置 rev）。
+- **test/test-mode 缓存与导入**：实现 libstdc++ `std::hash<string>`（MurmurHash2 64-bit seed `0xc70f6907`，low32 十进制），`run`/`test` 缓存路径改为参考布局 `<cwd>/.hydrogen/<run|test>/<stem>_<hash>/<stem>`（共享工作目录验证 `hashprobe_3539849929`、`r_3438078103`、`t_3344882621` 逐字节一致）；`--test-mode` 递归收集 import 文件中的 test blocks（相对 importer/cwd/cwd/src，根先收集，深度≤32）；`hydrogen test` 编译失败输出（header + 原路径 H0200 + `N test file(s) failed`）对齐；新增 `cli/test_imported_blocks`。**剩余**：import 收集无全局 seen 集合（diamond 重复 import 可能重复 test blocks）。
+- **doc 全量对齐**：补 `const`（含参考 contiguous-const 合并 quirk）、`extern fn`、`type`、`trait`、`unsafe fn`、impl 标签（保留 `Trait for Type`，方法前缀取 `for` 后类型）、多行声明/方法合并、声明行号、cwd/项目根相对显示路径；`doc --format=json stdlib` **470 symbols、0 diffs**（const 24/struct 31/fn 276/extern fn 77/impl 7/method 52/enum 3）；tools_cli doc/* 全部通过。
+- **覆盖**：`run_cli_checks.py` 新增 `fmt_full`/`test_imported_blocks`/`project_explicit_dependency`，共 **42 场景**；CLI 差分 **37/42**（剩余 mcp×2、lsp×2、x86_64 build）；无新 `.hydro` 夹具（M1 语料仍 1414）；`tests/selfhost/cli/README.md` 更新；登记 task-93（CLI 阶段 2d：H FFI libs/abi、test 导入去重、git 旧 lock）→ task-89。
+- **版本**：`1.4.20` → **`1.4.21`**（5 个版本文件 + hc CLI version/help/doctor）。
+- **验证**：reference run_tests **634/634**、tooling **46/46**、x64 **307/307**、fmt 全仓 1418；H `run_hc_checks` **1725/1725**、survey **142/142**、M1 **338+1414**（task-92 于 1.4.20 参考）；`run_cli_checks` **37/42**；boot-1420 fixpoint **3,433,009 B、sha256 `db5cd310d8c7998a5d1da171a600813e7dec1ad8901a47f4e915281213c3b25a`**（123/131/130s，fix1==fix2==fix3）；check_dump 不变 **1,976,219 B `0fb5dbe0…`**；seed 门禁 1.4.20 为 hc_h1 3,433,129 B `a6e452e1…`（1.4.21 CI 待验证）。
+- 发布：待 `v1.4.21` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+
 ## 1.4.20 M2 CLI 阶段 2b（2027-01-01）
 
 ### Added / Changed

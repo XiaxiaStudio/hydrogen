@@ -830,11 +830,11 @@ import "hc_layout_patch.hydro"
 import "hc_tcp_src.hydro"
 import "hc_host_src.hydro"
 
-// CLI text/version shared with the reference interface (1.4.20).
-const HC_CLI_VERSION = "Hydrogen (H) 1.4.20"
-const HC_CLI_HELP = "Hydrogen (H) 1.4.20 — a lightweight compiled language\n\nUsage:\n  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n  hydrogen check [file.hydro] [--message-format human|json]\n  hydrogen new <name> [--template basic|cli|lib]\n  hydrogen init\n  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n  hydrogen explain [--list] [--json] <code|topic>\n  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n  hydrogen doctor\n  hydrogen mcp\n  hydrogen lsp\n  hydrogen version\n  hydrogen help\n\nBackend: native only — self-contained AArch64 or x86-64 machine code + ELF64 emitted\ndirectly (no C/C++ compiler, assembler, linker, libc or libm for programs;\nprograms with extern \"C\" declarations emit a dynamic ELF linked against C/C++\nlibraries). C++ backend and --emit-cpp have been removed; --backend native is\naccepted for compatibility. With no input file, build/run/check/test use the\nnearest hydrogen.toml. -g/--debug emit DWARF debug info (.symtab,\n.debug_info, .debug_line) for static aarch64-linux builds; --release remains a\nno-op and x86-64 targets do not emit debug info yet.\n\nTargets: --target selects the native backend. auto/host (default) picks\nx86_64-windows on Windows hosts, x86_64-linux on x86-64 Linux hosts and\naarch64-linux on ARM64 Linux hosts; the explicit values accept\naarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\nx86_64-windows/x86-64-windows/x64-windows/win64.\nx86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\nC/C++ libraries when the program declares extern \"C\" functions; when running\nan x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\nqemu-x86_64-static binary (otherwise run reports an error). On Windows hosts\nx86_64-windows (PE32+) is the native target and run/test execute it directly;\nELF targets can be built (cross-compiled) there but not run. check/fmt are\ntarget-independent and always use the syntax/sema front end.\n\nx86_64-windows output is a PE32+ console executable; print/println/eprintln,\npanic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\nfiles/env/time/exec, threads/TLS/Channel/JoinHandle, TCP/DNS/IPv6 (Winsock2),\nand --test-mode work. extern \"C\" FFI loads DLLs dynamically through KERNEL32\n(LoadLibraryW/GetProcAddress) with the Win64 ABI; unsafe/raw pointers/volatile/\nlayout (addr_of/repr/size_of) are supported. Still rejected on this target:\narray patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\nand no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\nOn Windows hosts `hydrogen run`/`test` execute the PE natively; on Linux/macOS\nhosts `run` cannot run a PE (build it and run it on Windows, e.g. with\ntests/tools/remote_run.py).\n\nFFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\nlocated DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\nresolve at startup via GetProcAddress and a missing DLL/symbol panics),\n--ffi-abi name=kind overrides the C return ABI\n(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n"
+// CLI text/version shared with the reference interface (1.4.21).
+const HC_CLI_VERSION = "Hydrogen (H) 1.4.21"
+const HC_CLI_HELP = "Hydrogen (H) 1.4.21 — a lightweight compiled language\n\nUsage:\n  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n  hydrogen check [file.hydro] [--message-format human|json]\n  hydrogen new <name> [--template basic|cli|lib]\n  hydrogen init\n  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n  hydrogen explain [--list] [--json] <code|topic>\n  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n  hydrogen doctor\n  hydrogen mcp\n  hydrogen lsp\n  hydrogen version\n  hydrogen help\n\nBackend: native only — self-contained AArch64 or x86-64 machine code + ELF64 emitted\ndirectly (no C/C++ compiler, assembler, linker, libc or libm for programs;\nprograms with extern \"C\" declarations emit a dynamic ELF linked against C/C++\nlibraries). C++ backend and --emit-cpp have been removed; --backend native is\naccepted for compatibility. With no input file, build/run/check/test use the\nnearest hydrogen.toml. -g/--debug emit DWARF debug info (.symtab,\n.debug_info, .debug_line) for static aarch64-linux builds; --release remains a\nno-op and x86-64 targets do not emit debug info yet.\n\nTargets: --target selects the native backend. auto/host (default) picks\nx86_64-windows on Windows hosts, x86_64-linux on x86-64 Linux hosts and\naarch64-linux on ARM64 Linux hosts; the explicit values accept\naarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\nx86_64-windows/x86-64-windows/x64-windows/win64.\nx86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\nC/C++ libraries when the program declares extern \"C\" functions; when running\nan x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\nqemu-x86_64-static binary (otherwise run reports an error). On Windows hosts\nx86_64-windows (PE32+) is the native target and run/test execute it directly;\nELF targets can be built (cross-compiled) there but not run. check/fmt are\ntarget-independent and always use the syntax/sema front end.\n\nx86_64-windows output is a PE32+ console executable; print/println/eprintln,\npanic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\nfiles/env/time/exec, threads/TLS/Channel/JoinHandle, TCP/DNS/IPv6 (Winsock2),\nand --test-mode work. extern \"C\" FFI loads DLLs dynamically through KERNEL32\n(LoadLibraryW/GetProcAddress) with the Win64 ABI; unsafe/raw pointers/volatile/\nlayout (addr_of/repr/size_of) are supported. Still rejected on this target:\narray patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\nand no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\nOn Windows hosts `hydrogen run`/`test` execute the PE natively; on Linux/macOS\nhosts `run` cannot run a PE (build it and run it on Windows, e.g. with\ntests/tools/remote_run.py).\n\nFFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\nlocated DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\nresolve at startup via GetProcAddress and a missing DLL/symbol panics),\n--ffi-abi name=kind overrides the C return ABI\n(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n"
 
-// New/init project templates (substituted from reference 1.4.20 output).
+// New/init project templates (substituted from reference 1.4.21 output).
 const HC_T_IGNORE = ".hydrogen/\ntarget/\n"
 const HC_T_TOML = "[package]\nname = \"@NAME@\"\nversion = \"0.1.0\"\nentry = \"src/main.hydro\"\n\n[dependencies]\n\n[ffi]\nincludes = []\nlibs = []\n"
 const HC_T_BASIC_MAIN = "fn main() {\n    println(\"Hello from @NAME@!\")\n}\n"
@@ -30458,6 +30458,7 @@ fn hc_cli_missing_file(path: String, json_mode: Bool) -> Int {
 struct HC_ProjectInfo {
     search: Array<String>,
     error: String,
+    includes_count: Int,
 }
 
 fn hc_cli_inline_get(inner: String, key: String) -> String {
@@ -30516,46 +30517,120 @@ fn hc_cli_ver_cmp(a: Array<Int>, b: Array<Int>) -> Int {
 }
 
 fn hc_cli_version_satisfies(ver: String, cons: String) -> Bool {
-    var c = hc_cli_trim(cons)
-    if c == "" {
+    let c = hc_cli_trim(cons)
+    if c == "" || c == "*" {
         return true
     }
-    var op = "="
-    if c.starts_with("^") {
-        op = "^"
-        c = hc_cli_trim(c.slice(1, c.len()))
-    } else if c.starts_with("~") {
-        op = "~"
-        c = hc_cli_trim(c.slice(1, c.len()))
-    } else if c.starts_with(">=") {
-        op = ">="
-        c = hc_cli_trim(c.slice(2, c.len()))
-    } else if c.starts_with("=") {
-        c = hc_cli_trim(c.slice(1, c.len()))
+    if c[0] != "^" && c[0] != "~" {
+        return ver == c
     }
-    let v = hc_cli_version_parts(ver)
-    let r = hc_cli_version_parts(c)
-    if op == "^" {
-        if r[0] > 0 {
-            return v[0] == r[0] && hc_cli_ver_cmp(v, r) >= 0
+    let h = hc_cli_version_parts(ver)
+    let w = hc_cli_version_parts(c.slice(1, c.len()))
+    if hc_cli_ver_cmp(h, w) < 0 {
+        return false
+    }
+    if c[0] == "^" {
+        if w[0] > 0 {
+            return h[0] == w[0]
         }
-        if r[1] > 0 {
-            return v[0] == 0 && v[1] == r[1] && hc_cli_ver_cmp(v, r) >= 0
+        if w[1] > 0 {
+            return h[0] == 0 && h[1] == w[1]
         }
-        return v[0] == 0 && v[1] == 0 && v[2] == r[2]
+        return h[0] == 0 && h[1] == 0 && h[2] == w[2]
     }
-    if op == "~" {
-        return v[0] == r[0] && v[1] == r[1] && hc_cli_ver_cmp(v, r) >= 0
+    return h[0] == w[0] && h[1] == w[1]
+}
+
+fn hc_cli_lsr(x: Int, n: Int) -> Int {
+    if n <= 0 {
+        return x
     }
-    if op == ">=" {
-        return hc_cli_ver_cmp(v, r) >= 0
+    if n >= 64 {
+        return 0
     }
-    return hc_cli_ver_cmp(v, r) == 0
+    let mask = (1 << (64 - n)) - 1
+    return (x >> n) & mask
+}
+
+fn hc_cli_byte_of(c: String) -> Int {
+    let idx = hc_cli_index_of(BYTE_CHARS, c)
+    if idx < 0 {
+        return 0
+    }
+    return idx
+}
+
+fn hc_cli_fnv1a(s: String) -> Int {
+    var h = 1469598103934665603
+    var i = 0
+    while i < s.len() {
+        h = h ^ hc_cli_byte_of(s[i])
+        h = h * 1099511628211
+        i += 1
+    }
+    return h
+}
+
+fn hc_cli_hex_u64(v: Int) -> String {
+    let digits = "0123456789abcdef"
+    var out = ""
+    var started = false
+    var sh = 60
+    while sh >= 0 {
+        let nib = hc_cli_lsr(v, sh) & 15
+        if nib != 0 || started {
+            out += digits[nib]
+            started = true
+        }
+        sh -= 4
+    }
+    if out == "" {
+        return "0"
+    }
+    return out
+}
+
+fn hc_cli_std_hash_str(s: String) -> String {
+    // libstdc++ std::hash<std::string>: MurmurHash2 64-bit with seed
+    // 0xc70f6907; cache suffixes use the low 32 bits in decimal.
+    let m = -4132994306676758123
+    var h = 3339675911 ^ (s.len() * m)
+    var i = 0
+    var n = s.len()
+    while i + 8 <= n {
+        var k = 0
+        var j = 0
+        while j < 8 {
+            k = k | (hc_cli_byte_of(s[i + j]) << (8 * j))
+            j += 1
+        }
+        k = k * m
+        k = k ^ hc_cli_lsr(k, 47)
+        k = k * m
+        h = h ^ k
+        h = h * m
+        i += 8
+    }
+    let rem = n - i
+    var j = 0
+    while j < rem {
+        h = h ^ (hc_cli_byte_of(s[i + j]) << (8 * j))
+        j += 1
+    }
+    if rem > 0 {
+        h = h * m
+    }
+    h = h ^ hc_cli_lsr(h, 47)
+    h = h * m
+    h = h ^ hc_cli_lsr(h, 47)
+    let low = h & 4294967295
+    return str(low)
 }
 
 fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
     let project_dir = hc_path_dir_name(mf)
     var search: Array<String> = []
+    var includes_count = 0
     let lines = text.split("\n")
     // searchPaths entries (may appear in [package] or at top level).
     var li = 0
@@ -30600,6 +30675,21 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
             if line[close] == "]" {
                 section = line.slice(1, close)
             }
+        } else if section == "ffi" && line.starts_with("includes") {
+            let eq0 = hc_cli_index_of(line, "=")
+            if eq0 > 0 {
+                let arr0 = hc_cli_trim(line.slice(eq0 + 1, line.len()))
+                if arr0.len() >= 2 && arr0[0] == "[" && arr0[arr0.len() - 1] == "]" {
+                    let elems0 = arr0.slice(1, arr0.len() - 1).split(",")
+                    var ei0 = 0
+                    while ei0 < elems0.len() {
+                        if hc_cli_trim(elems0[ei0]) != "" {
+                            includes_count += 1
+                        }
+                        ei0 += 1
+                    }
+                }
+            }
         } else if section == "dependencies" && line != "" && !line.starts_with("#") {
             let eq = hc_cli_index_of(line, "=")
             if eq > 0 {
@@ -30620,7 +30710,12 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
                     depdir = hc_path_make_abs(project_dir, dpath)
                     source = "path:" + dpath
                 } else if dgit != "" {
-                    depdir = project_dir + "/.hydrogen/deps/" + name
+                    var rev_hash = drev
+                    if rev_hash == "" {
+                        rev_hash = "HEAD"
+                    }
+                    let cache_name = name + "-" + hc_cli_hex_u64(hc_cli_fnv1a(dgit + "\n" + rev_hash))
+                    depdir = project_dir + "/.hydrogen/deps/" + cache_name
                     if !hc_cli_is_dir(depdir) {
                         match exec("mkdir", ["-p", project_dir + "/.hydrogen/deps"]) {
                             Result::Ok(_) => {}
@@ -30631,6 +30726,7 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
                             Result::Err(_) => {
                                 return HC_ProjectInfo {
                                     search: search,
+                                    includes_count: includes_count,
                                     error: "failed to fetch git dependency '" + name + "'",
                                 }
                             }
@@ -30642,6 +30738,7 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
                             Result::Err(_) => {
                                 return HC_ProjectInfo {
                                     search: search,
+                                    includes_count: includes_count,
                                     error: "failed to checkout git dependency '" + name + "' rev '" + drev + "'",
                                 }
                             }
@@ -30654,6 +30751,7 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
                         Result::Err(_) => {
                             return HC_ProjectInfo {
                                 search: search,
+                                includes_count: includes_count,
                                 error: "failed to resolve git dependency '" + name + "'",
                             }
                         }
@@ -30672,6 +30770,7 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
                     Result::Err(_) => {
                         return HC_ProjectInfo {
                             search: search,
+                            includes_count: includes_count,
                             error: "dependency '" + name + "' has no hydrogen.toml",
                         }
                     }
@@ -30680,6 +30779,7 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
                 if !hc_cli_version_satisfies(version, dver_req) {
                     return HC_ProjectInfo {
                         search: search,
+                        includes_count: includes_count,
                         error: "dependency '" + name + "' version " + version + " does not satisfy " + dver_req,
                     }
                 }
@@ -30699,11 +30799,13 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
     if !hc_cli_write_ok(project_dir + "/hydrogen.lock", lock) {
         return HC_ProjectInfo {
             search: search,
+            includes_count: includes_count,
             error: "cannot write hydrogen.lock in " + project_dir,
         }
     }
     return HC_ProjectInfo {
         search: search,
+        includes_count: includes_count,
         error: "",
     }
 }
@@ -31158,7 +31260,7 @@ fn hc_cli_cmd_doctor(argv: Array<String>) -> Int {
     let cwd = hc_cwd_path()
     let mf = hc_cli_find_manifest(cwd)
     println("Hydrogen doctor")
-    println("  version: 1.4.20")
+    println("  version: 1.4.21")
     println("  host: linux-aarch64")
     println("  default target: aarch64-linux")
     println("  supported targets: aarch64-linux, x86_64-linux, x86_64-windows")
@@ -31299,6 +31401,97 @@ fn hc_cli_is_ident_char(ch: String) -> Bool {
     return (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch == "_"
 }
 
+fn hc_cli_doc_strip_for_braces(line: String) -> String {
+    var out = ""
+    var in_str = false
+    var i = 0
+    while i < line.len() {
+        let c = line[i]
+        if in_str {
+            if c == "\\" && i + 1 < line.len() {
+                i += 2
+                continue
+            }
+            if c == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if c == "\"" {
+            in_str = true
+            i += 1
+            continue
+        }
+        if c == "/" && i + 1 < line.len() && line[i + 1] == "/" {
+            break
+        }
+        out += c
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_doc_has_terminator(s: String) -> Bool {
+    let code = hc_cli_doc_strip_for_braces(s)
+    var i = 0
+    while i < code.len() {
+        if code[i] == "{" || code[i] == ";" {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn hc_cli_doc_header_before_brace(raw: String) -> String {
+    let code = hc_cli_doc_strip_for_braces(raw)
+    let idx = hc_cli_index_of(code, "{")
+    if idx >= 0 {
+        return hc_cli_trim(raw.slice(0, idx))
+    }
+    return hc_cli_trim(raw)
+}
+
+fn hc_cli_doc_collapse_ws(s: String) -> String {
+    var out = ""
+    var sp = false
+    var i = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == " " || c == "\t" || c == "\n" || c == "\r" {
+            sp = true
+        } else {
+            if sp && out != "" {
+                out += " "
+            }
+            sp = false
+            out += c
+        }
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_doc_starts_item(t: String) -> Bool {
+    var u = t
+    if u.starts_with("pub ") {
+        u = hc_cli_trim(u.slice(4, u.len()))
+    }
+    let kws = ["fn", "struct", "enum", "trait", "const", "type", "impl", "test", "extern", "unsafe"]
+    var i = 0
+    while i < kws.len() {
+        let kw = kws[i]
+        if u.starts_with(kw) {
+            if u.len() == kw.len() || u[kw.len()] == " " || u[kw.len()] == "\t" || u[kw.len()] == "<" {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
 fn hc_cli_doc_brace_delta(line: String) -> Int {
     var d = 0
     var i = 0
@@ -31355,6 +31548,37 @@ fn hc_cli_doc_impl_owner(line: String) -> String {
         i += 1
     }
     return name
+}
+
+fn hc_cli_doc_impl_label(line: String) -> String {
+    var rest = hc_cli_trim(line)
+    if rest.starts_with("impl") {
+        rest = hc_cli_trim(rest.slice(4, rest.len()))
+    }
+    if rest.starts_with("<") {
+        var d = 0
+        var p = 0
+        while p < rest.len() {
+            if rest[p] == "<" {
+                d += 1
+            } else if rest[p] == ">" {
+                d -= 1
+                if d == 0 {
+                    p += 1
+                    break
+                }
+            }
+            p += 1
+        }
+        if p <= rest.len() {
+            rest = hc_cli_trim(rest.slice(p, rest.len()))
+        }
+    }
+    let brace = hc_cli_index_of(rest, "{")
+    if brace >= 0 {
+        rest = hc_cli_trim(rest.slice(0, brace))
+    }
+    return rest
 }
 
 fn hc_cli_doc_parse_fn(body: String) -> Array<String> {
@@ -31453,6 +31677,7 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
         }
         if in_impl {
             if (trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") || trimmed == "fn" || trimmed == "pub fn") && raw.starts_with(" ") {
+                let decl_start = i + 1
                 var body = trimmed
                 if trimmed == "fn" || trimmed == "pub fn" {
                     var j = i + 1
@@ -31464,9 +31689,22 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
                         i = j
                     }
                 }
+                if !hc_cli_doc_has_terminator(body) {
+                    var join_limit = i
+                    var scan_all = body
+                    while !hc_cli_doc_has_terminator(scan_all) && join_limit + 1 < lines.len() && join_limit - i < 12 && hc_cli_trim(lines[join_limit + 1]) != "" && !hc_cli_trim(lines[join_limit + 1]).starts_with("///") {
+                        join_limit += 1
+                        let cont = hc_cli_trim(lines[join_limit])
+                        body += " " + cont
+                        scan_all += " " + cont
+                    }
+                    if join_limit > i {
+                        i = join_limit
+                    }
+                }
                 let parts = hc_cli_doc_parse_fn(body)
                 let base = parts[0]
-                var sym_line = i + 1
+                var sym_line = decl_start
                 if pending_line > 0 {
                     sym_line = pending_line
                 }
@@ -31494,6 +31732,7 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
         }
         if raw.starts_with("impl ") {
             impl_owner = hc_cli_doc_impl_owner(trimmed)
+            let impl_label = hc_cli_doc_impl_label(trimmed)
             var impl_sig = trimmed
             let impl_brace = hc_cli_index_of(impl_sig, "{")
             if impl_brace >= 0 {
@@ -31504,7 +31743,7 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
                 impl_line = pending_line
             }
             syms.push(HC_DocSym {
-                    name: impl_owner,
+                    name: impl_label,
                     kind: "impl",
                     sig: impl_sig,
                     doc: pending,
@@ -31527,25 +31766,106 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
         var name = ""
         var sig = ""
         var decl_line = i + 1
-        if trimmed == "fn" || trimmed == "pub fn" {
-            var j = i + 1
-            while j < lines.len() && hc_cli_trim(lines[j]) == "" {
-                j += 1
+        var decl_text = trimmed
+        var skip_to = i
+        if hc_cli_doc_starts_item(decl_text) {
+            var scan_all = decl_text
+            var join_limit = i
+            while !hc_cli_doc_has_terminator(scan_all) && join_limit + 1 < lines.len() && join_limit - i < 12 && hc_cli_trim(lines[join_limit + 1]) != "" && !hc_cli_trim(lines[join_limit + 1]).starts_with("///") {
+                join_limit += 1
+                scan_all += " " + hc_cli_trim(lines[join_limit])
             }
-            if j < lines.len() {
-                let parts = hc_cli_doc_parse_fn("fn " + hc_cli_trim(lines[j]))
-                name = parts[0]
-                sig = parts[1]
-                kind = "fn"
-                i = j
+            if join_limit > i {
+                var full = decl_text
+                var jj = i + 1
+                while jj <= join_limit {
+                    full += " " + hc_cli_trim(lines[jj])
+                    jj += 1
+                }
+                decl_text = hc_cli_trim(full)
+                skip_to = join_limit
             }
-        } else if trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") {
-            let parts = hc_cli_doc_parse_fn(trimmed)
+        }
+        if decl_text.starts_with("fn ") || decl_text.starts_with("pub fn ") || decl_text.starts_with("unsafe fn ") || decl_text.starts_with("pub unsafe fn ") {
+            let parts = hc_cli_doc_parse_fn(decl_text)
             name = parts[0]
             sig = parts[1]
             kind = "fn"
-        } else if trimmed.starts_with("struct ") || trimmed.starts_with("pub struct ") {
-            let body = hc_cli_trim(trimmed.slice(hc_cli_index_of(trimmed, "struct"), trimmed.len()))
+        } else if decl_text.starts_with("const ") || decl_text.starts_with("pub const ") {
+            let body = hc_cli_trim(decl_text.slice(hc_cli_index_of(decl_text, "const"), decl_text.len()))
+            sig = body
+            let brace = hc_cli_index_of(sig, "{")
+            if brace >= 0 {
+                sig = hc_cli_trim(sig.slice(0, brace))
+            }
+            if sig.ends_with(";") {
+                sig = hc_cli_trim(sig.slice(0, sig.len() - 1))
+            }
+            var j = hc_cli_index_of(body, "const") + 5
+            while j < body.len() && (body[j] == " " || body[j] == "\t") {
+                j += 1
+            }
+            while j < body.len() && hc_cli_is_ident_char(body[j]) {
+                name += body[j]
+                j += 1
+            }
+            kind = "const"
+        } else if decl_text.starts_with("type ") || decl_text.starts_with("pub type ") {
+            let body = hc_cli_trim(decl_text.slice(hc_cli_index_of(decl_text, "type"), decl_text.len()))
+            sig = body
+            let brace = hc_cli_index_of(sig, "{")
+            if brace >= 0 {
+                sig = hc_cli_trim(sig.slice(0, brace))
+            }
+            if sig.ends_with(";") {
+                sig = hc_cli_trim(sig.slice(0, sig.len() - 1))
+            }
+            var j = hc_cli_index_of(body, "type") + 4
+            while j < body.len() && (body[j] == " " || body[j] == "\t") {
+                j += 1
+            }
+            while j < body.len() && hc_cli_is_ident_char(body[j]) {
+                name += body[j]
+                j += 1
+            }
+            kind = "type"
+        } else if decl_text.starts_with("trait ") || decl_text.starts_with("pub trait ") {
+            let body = hc_cli_trim(decl_text.slice(hc_cli_index_of(decl_text, "trait"), decl_text.len()))
+            sig = body
+            let brace = hc_cli_index_of(sig, "{")
+            if brace >= 0 {
+                sig = hc_cli_trim(sig.slice(0, brace))
+            }
+            var j = hc_cli_index_of(body, "trait") + 5
+            while j < body.len() && (body[j] == " " || body[j] == "\t") {
+                j += 1
+            }
+            while j < body.len() && hc_cli_is_ident_char(body[j]) {
+                name += body[j]
+                j += 1
+            }
+            kind = "trait"
+        } else if decl_text.starts_with("extern ") || decl_text.starts_with("pub extern ") {
+            let body = decl_text
+            sig = body
+            let brace = hc_cli_index_of(sig, "{")
+            if brace >= 0 {
+                sig = hc_cli_trim(sig.slice(0, brace))
+            }
+            if sig.ends_with(";") {
+                sig = hc_cli_trim(sig.slice(0, sig.len() - 1))
+            }
+            var j = hc_cli_index_of(body, "fn") + 2
+            while j < body.len() && (body[j] == " " || body[j] == "\t") {
+                j += 1
+            }
+            while j < body.len() && hc_cli_is_ident_char(body[j]) {
+                name += body[j]
+                j += 1
+            }
+            kind = "extern fn"
+        } else if decl_text.starts_with("struct ") || decl_text.starts_with("pub struct ") {
+            let body = hc_cli_trim(decl_text.slice(hc_cli_index_of(decl_text, "struct"), decl_text.len()))
             var s2 = body
             let brace = hc_cli_index_of(s2, "{")
             if brace >= 0 {
@@ -31561,8 +31881,8 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
                 j += 1
             }
             kind = "struct"
-        } else if trimmed.starts_with("enum ") || trimmed.starts_with("pub enum ") {
-            let body = hc_cli_trim(trimmed.slice(hc_cli_index_of(trimmed, "enum"), trimmed.len()))
+        } else if decl_text.starts_with("enum ") || decl_text.starts_with("pub enum ") {
+            let body = hc_cli_trim(decl_text.slice(hc_cli_index_of(decl_text, "enum"), decl_text.len()))
             var s2 = body
             let brace = hc_cli_index_of(s2, "{")
             if brace >= 0 {
@@ -31578,22 +31898,29 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
                 j += 1
             }
             kind = "enum"
-        } else if trimmed.starts_with("test ") {
-            var s2 = trimmed
+        } else if decl_text.starts_with("test ") {
+            var s2 = decl_text
             let brace = hc_cli_index_of(s2, "{")
             if brace >= 0 {
                 s2 = hc_cli_trim(s2.slice(0, brace))
             }
             sig = s2
-            let q1 = hc_cli_index_of(trimmed, "\"")
+            let q1 = hc_cli_index_of(decl_text, "\"")
             if q1 >= 0 {
                 var j = q1 + 1
-                while j < trimmed.len() && trimmed[j] != "\"" {
-                    name += trimmed[j]
+                while j < decl_text.len() && decl_text[j] != "\"" {
+                    name += decl_text[j]
                     j += 1
                 }
             }
             kind = "test"
+        }
+        if sig != "" {
+            let semi0 = hc_cli_index_of(sig, ";")
+            if semi0 >= 0 {
+                sig = hc_cli_trim(sig.slice(0, semi0))
+            }
+            sig = hc_cli_doc_collapse_ws(sig)
         }
         if kind != "" {
             var sym_line = decl_line
@@ -31612,6 +31939,9 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
         }
         pending = ""
         pending_line = 0
+        if skip_to > i {
+            i = skip_to
+        }
         i += 1
     }
     return syms
@@ -31690,6 +32020,7 @@ fn hc_cli_cmd_doc(argv: Array<String>) -> Int {
     var fmt = "markdown"
     var out_path = ""
     var inputs: Array<String> = []
+    var display_base = ""
     var i = 2
     while i < argv.len() {
         let a = argv[i]
@@ -31731,28 +32062,14 @@ fn hc_cli_cmd_doc(argv: Array<String>) -> Int {
     if inputs.len() == 0 {
         let mf = hc_cli_find_manifest(hc_cwd_path())
         if mf != "" {
-            var mtext = ""
-            match read_file(mf) {
-                Result::Ok(t) => {
-                    mtext = t
-                }
-                Result::Err(_) => {}
-            }
-            var entry = hc_cli_manifest_get(mtext, "package", "entry")
-            if entry == "" {
-                entry = "src/main.hydro"
-            }
-            let base = hc_path_dir_name(mf)
-            if hc_path_is_abs(entry) {
-                inputs.push(entry)
-            } else {
-                inputs.push(base + "/" + entry)
-            }
+            display_base = hc_path_dir_name(mf)
+            inputs.push(display_base)
+        } else {
+            display_base = hc_cwd_path()
+            inputs.push(display_base)
         }
-    }
-    if inputs.len() == 0 {
-        eprintln("hydrogen: error: no input files")
-        return 2
+    } else {
+        display_base = hc_cwd_path()
     }
     var files: Array<String> = []
     var k = 0
@@ -31777,6 +32094,22 @@ fn hc_cli_cmd_doc(argv: Array<String>) -> Int {
         }
         k += 1
     }
+    var display_files: Array<String> = []
+    var di0 = 0
+    while di0 < files.len() {
+        var dp = files[di0]
+        match exec("realpath", ["--relative-to=" + display_base, files[di0]]) {
+            Result::Ok(o) => {
+                let t = hc_cli_trim(o)
+                if t != "" {
+                    dp = t
+                }
+            }
+            Result::Err(_) => {}
+        }
+        display_files.push(dp)
+        di0 += 1
+    }
     var per_file: Array<Array<HC_DocSym>> = []
     var all: Array<HC_DocSym> = []
     var fi = 0
@@ -31791,7 +32124,7 @@ fn hc_cli_cmd_doc(argv: Array<String>) -> Int {
                 return 2
             }
         }
-        let syms = hc_cli_doc_symbols(files[fi], text)
+        let syms = hc_cli_doc_symbols(display_files[fi], text)
         per_file.push(syms)
         var si = 0
         while si < syms.len() {
@@ -31804,7 +32137,7 @@ fn hc_cli_cmd_doc(argv: Array<String>) -> Int {
     if fmt == "json" {
         content = hc_cli_doc_json(all)
     } else {
-        content = hc_cli_doc_markdown(per_file, files, all.len())
+        content = hc_cli_doc_markdown(per_file, display_files, all.len())
     }
     if out_path != "" {
         if !hc_cli_write_ok(out_path, content) {
@@ -31953,8 +32286,166 @@ fn hc_cli_h_escape(s: String) -> String {
     return out
 }
 
-fn hc_cli_make_testmode_source(src: String) -> String {
-    let tests = hc_cli_scan_tests(src)
+fn hc_cli_extract_imports(src: String) -> Array<String> {
+    var out: Array<String> = []
+    let n = src.len()
+    var i = 0
+    var in_line = false
+    var in_block = false
+    var in_str = false
+    var esc = false
+    while i < n {
+        let ch = src[i]
+        if in_line {
+            if ch == "\n" {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if esc {
+                esc = false
+            } else if ch == "\\" {
+                esc = true
+            } else if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "/" && i + 1 < n {
+            if src[i + 1] == "/" {
+                in_line = true
+                i += 2
+                continue
+            }
+            if src[i + 1] == "*" {
+                in_block = true
+                i += 2
+                continue
+            }
+        }
+        if ch == "\"" {
+            in_str = true
+            i += 1
+            continue
+        }
+        if hc_json_ident_start(ch) {
+            var word = ""
+            while i < n && hc_json_ident_char(src[i]) {
+                word += src[i]
+                i += 1
+            }
+            if word == "import" {
+                var j = i
+                while j < n && (src[j] == " " || src[j] == "\t" || src[j] == "\n" || src[j] == "\r") {
+                    j += 1
+                }
+                if j < n && src[j] == "\"" {
+                    j += 1
+                    var path = ""
+                    while j < n && src[j] != "\"" {
+                        if src[j] == "\\" && j + 1 < n {
+                            j += 1
+                        }
+                        path += src[j]
+                        j += 1
+                    }
+                    if path != "" {
+                        out.push(path)
+                    }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_list_contains(arr: Array<String>, v: String) -> Bool {
+    var i = 0
+    while i < arr.len() {
+        if arr[i] == v {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn hc_cli_import_path_with_ext(imp: String) -> String {
+    let dot = hc_cli_last_index_of(imp, ".")
+    let slash = hc_cli_last_index_of(imp, "/")
+    if dot > slash + 1 {
+        return imp
+    }
+    return imp + ".hydro"
+}
+
+fn hc_cli_collect_tests_rec(src: String, base_dir: String, depth: Int) -> Array<HC_TestBlock> {
+    var out: Array<HC_TestBlock> = []
+    var own = hc_cli_scan_tests(src)
+    var ti = 0
+    while ti < own.len() {
+        out.push(own[ti])
+        ti += 1
+    }
+    if depth >= 32 {
+        return out
+    }
+    let imps = hc_cli_extract_imports(src)
+    let cwd = hc_cwd_path()
+    var ii = 0
+    while ii < imps.len() {
+        let rel = hc_cli_import_path_with_ext(imps[ii])
+        var target = ""
+        let c1 = hc_path_make_abs(base_dir, rel)
+        if hc_cli_file_exists(c1) {
+            target = c1
+        } else {
+            let c2 = hc_path_make_abs(cwd, rel)
+            if hc_cli_file_exists(c2) {
+                target = c2
+            } else {
+                let c3 = hc_path_make_abs(cwd + "/src", rel)
+                if hc_cli_file_exists(c3) {
+                    target = c3
+                }
+            }
+        }
+        if target != "" {
+            var text = ""
+            match read_file(target) {
+                Result::Ok(t) => {
+                    text = t
+                }
+                Result::Err(_) => {}
+            }
+            let sub = hc_cli_collect_tests_rec(text, hc_path_dir_name(target), depth + 1)
+            var si = 0
+            while si < sub.len() {
+                out.push(sub[si])
+                si += 1
+            }
+        }
+        ii += 1
+    }
+    return out
+}
+
+fn hc_cli_make_testmode_source(src: String, base_file: String) -> String {
+    let tests = hc_cli_collect_tests_rec(src, hc_path_dir_name(hc_path_make_abs("", base_file)), 0)
     var out = hc_cli_rename_main(src)
     out += "\n"
     var ti = 0
@@ -32245,8 +32736,14 @@ fn hc_cli_cmd_test(argv: Array<String>) -> Int {
             }
         }
         println("== {} ==", file)
-        let dir = hc_path_dir_name(file)
-        let bin = dir + "/.hc_test_tmp_bin"
+        let cache_key = hc_path_make_abs("", file)
+        let cache_suffix = hc_cli_std_hash_str(cache_key)
+        let cache_dir = hc_cwd_path() + "/.hydrogen/test/" + hc_cli_stem(file) + "_" + cache_suffix
+        match exec("mkdir", ["-p", cache_dir]) {
+            Result::Ok(_) => {}
+            Result::Err(_) => {}
+        }
+        let bin = cache_dir + "/" + hc_cli_stem(file)
         let errpath = bin + ".err"
         var compiled = true
         match exec(self_path, ["build", "--test-mode", file, "-o", bin]) {
@@ -32256,12 +32753,7 @@ fn hc_cli_cmd_test(argv: Array<String>) -> Int {
             }
         }
         if !compiled {
-            eprintln("test file '{}' failed to compile", file)
             failed_files += 1
-            match exec("rm", ["-f", bin, errpath]) {
-                Result::Ok(_) => {}
-                Result::Err(_) => {}
-            }
             fi += 1
             continue
         }
@@ -32275,7 +32767,7 @@ fn hc_cli_cmd_test(argv: Array<String>) -> Int {
         if res.rc != 0 {
             failed_files += 1
         }
-        match exec("rm", ["-f", bin, errpath]) {
+        match exec("rm", ["-f", errpath]) {
             Result::Ok(_) => {}
             Result::Err(_) => {}
         }
@@ -32287,6 +32779,464 @@ fn hc_cli_cmd_test(argv: Array<String>) -> Int {
     }
     println("all test files passed")
     return 0
+}
+
+struct HcFmtComment {
+    start: Int,
+    end: Int,
+    line: Int,
+    col: Int,
+    block: Bool,
+    text: String,
+}
+
+struct HcFmtPiece {
+    is_comment: Bool,
+    block: Bool,
+    kind: TokKind,
+    text: String,
+    offset: Int,
+    line: Int,
+}
+
+struct HcFmtLayout {
+    space_before: Array<Bool>,
+    unary: Array<Bool>,
+    generic_lt: Array<Bool>,
+    generic_close: Array<Bool>,
+}
+
+fn hc_fmt_is_word_kind(k: TokKind) -> Bool {
+    match k {
+        TokKind::Ident => true,
+        TokKind::IntLit => true,
+        TokKind::FloatLit => true,
+        TokKind::StringLit => true,
+        TokKind::KwFn => true,
+        TokKind::KwLet => true,
+        TokKind::KwVar => true,
+        TokKind::KwIf => true,
+        TokKind::KwElse => true,
+        TokKind::KwWhile => true,
+        TokKind::KwFor => true,
+        TokKind::KwIn => true,
+        TokKind::KwLoop => true,
+        TokKind::KwBreak => true,
+        TokKind::KwContinue => true,
+        TokKind::KwReturn => true,
+        TokKind::KwMatch => true,
+        TokKind::KwStruct => true,
+        TokKind::KwEnum => true,
+        TokKind::KwImpl => true,
+        TokKind::KwTrait => true,
+        TokKind::KwImport => true,
+        TokKind::KwConst => true,
+        TokKind::KwType => true,
+        TokKind::KwTrue => true,
+        TokKind::KwFalse => true,
+        TokKind::KwExtern => true,
+        TokKind::KwTest => true,
+        _ => false,
+    }
+}
+
+fn hc_fmt_is_open_delim(k: TokKind) -> Bool {
+    match k {
+        TokKind::LParen => true,
+        TokKind::LBracket => true,
+        TokKind::LBrace => true,
+        _ => false,
+    }
+}
+
+fn hc_fmt_is_binary_op(k: TokKind) -> Bool {
+    match k {
+        TokKind::Eq => true,
+        TokKind::Plus => true,
+        TokKind::Minus => true,
+        TokKind::Star => true,
+        TokKind::Slash => true,
+        TokKind::Percent => true,
+        TokKind::EqEq => true,
+        TokKind::BangEq => true,
+        TokKind::Lt => true,
+        TokKind::LtEq => true,
+        TokKind::Gt => true,
+        TokKind::GtEq => true,
+        TokKind::AmpAmp => true,
+        TokKind::PipePipe => true,
+        TokKind::Amp => true,
+        TokKind::Caret => true,
+        TokKind::LtLt => true,
+        TokKind::GtGt => true,
+        TokKind::PlusEq => true,
+        TokKind::MinusEq => true,
+        TokKind::StarEq => true,
+        TokKind::SlashEq => true,
+        TokKind::PercentEq => true,
+        TokKind::AmpEq => true,
+        TokKind::PipeEq => true,
+        TokKind::CaretEq => true,
+        TokKind::LtLtEq => true,
+        TokKind::GtGtEq => true,
+        TokKind::Arrow => true,
+        TokKind::FatArrow => true,
+        TokKind::DotDot => true,
+        TokKind::DotDotEq => true,
+        TokKind::Pipe => true,
+        _ => false,
+    }
+}
+
+fn hc_fmt_is_cont_tail(k: TokKind, unary: Bool) -> Bool {
+    if unary {
+        return false
+    }
+    match k {
+        TokKind::Plus => true,
+        TokKind::Minus => true,
+        TokKind::Star => true,
+        TokKind::Slash => true,
+        TokKind::Percent => true,
+        TokKind::Eq => true,
+        TokKind::EqEq => true,
+        TokKind::BangEq => true,
+        TokKind::Lt => true,
+        TokKind::LtEq => true,
+        TokKind::Gt => true,
+        TokKind::GtEq => true,
+        TokKind::AmpAmp => true,
+        TokKind::PipePipe => true,
+        TokKind::Amp => true,
+        TokKind::Caret => true,
+        TokKind::Pipe => true,
+        TokKind::LtLt => true,
+        TokKind::GtGt => true,
+        TokKind::PlusEq => true,
+        TokKind::MinusEq => true,
+        TokKind::StarEq => true,
+        TokKind::SlashEq => true,
+        TokKind::PercentEq => true,
+        TokKind::AmpEq => true,
+        TokKind::PipeEq => true,
+        TokKind::CaretEq => true,
+        TokKind::LtLtEq => true,
+        TokKind::GtGtEq => true,
+        TokKind::Arrow => true,
+        TokKind::FatArrow => true,
+        TokKind::Dot => true,
+        TokKind::DotDot => true,
+        TokKind::DotDotEq => true,
+        TokKind::Colon => true,
+        _ => false,
+    }
+}
+
+fn hc_fmt_is_line_starter(k: TokKind) -> Bool {
+    match k {
+        TokKind::Dot => true,
+        TokKind::Plus => true,
+        TokKind::Minus => true,
+        TokKind::Slash => true,
+        TokKind::Percent => true,
+        TokKind::EqEq => true,
+        TokKind::BangEq => true,
+        TokKind::Lt => true,
+        TokKind::LtEq => true,
+        TokKind::Gt => true,
+        TokKind::GtEq => true,
+        TokKind::AmpAmp => true,
+        TokKind::PipePipe => true,
+        TokKind::Amp => true,
+        TokKind::Caret => true,
+        TokKind::Pipe => true,
+        TokKind::LtLt => true,
+        TokKind::GtGt => true,
+        TokKind::DotDot => true,
+        TokKind::DotDotEq => true,
+        _ => false,
+    }
+}
+
+fn hc_fmt_unary_context(has_prev: Bool, prev: TokKind, prev_unary: Bool) -> Bool {
+    if !has_prev {
+        return true
+    }
+    if prev_unary {
+        return true
+    }
+    if hc_fmt_is_open_delim(prev) {
+        return true
+    }
+    match prev {
+        TokKind::Comma => true,
+        TokKind::Semicolon => true,
+        TokKind::Colon => true,
+        TokKind::Arrow => true,
+        TokKind::FatArrow => true,
+        TokKind::Question => true,
+        TokKind::KwReturn => true,
+        TokKind::KwIn => true,
+        TokKind::KwIf => true,
+        TokKind::KwWhile => true,
+        TokKind::KwMatch => true,
+        TokKind::KwLet => true,
+        TokKind::KwVar => true,
+        TokKind::KwConst => true,
+        TokKind::KwElse => true,
+        _ => hc_fmt_is_binary_op(prev) && prev != TokKind::Pipe,
+    }
+}
+
+fn hc_fmt_is_generic_lt(kinds: Array<TokKind>, i: Int) -> Bool {
+    if kinds[i] != TokKind::Lt {
+        return false
+    }
+    var depth = 1
+    var idents = 0
+    var j = i + 1
+    while j < kinds.len() {
+        let k = kinds[j]
+        if k == TokKind::Lt {
+            depth += 1
+            j += 1
+            continue
+        }
+        if k == TokKind::Gt {
+            depth -= 1
+            if depth == 0 {
+                return idents > 0
+            }
+            j += 1
+            continue
+        }
+        if k == TokKind::GtGt {
+            depth -= 2
+            if depth <= 0 {
+                return idents > 0
+            }
+            j += 1
+            continue
+        }
+        match k {
+            TokKind::Ident => {
+                idents += 1
+            }
+            TokKind::Comma => {}
+            TokKind::Colon => {}
+            TokKind::ColonColon => {}
+            TokKind::LParen => {}
+            TokKind::RParen => {}
+            TokKind::LBracket => {}
+            TokKind::RBracket => {}
+            TokKind::Arrow => {}
+            TokKind::KwFn => {}
+            TokKind::Star => {}
+            TokKind::KwConst => {}
+            _ => {
+                return false
+            }
+        }
+        if depth <= 0 {
+            return idents > 0
+        }
+        j += 1
+    }
+    return false
+}
+
+fn hc_fmt_bools(n: Int) -> Array<Bool> {
+    var a: Array<Bool> = []
+    var i = 0
+    while i < n {
+        a.push(false)
+        i += 1
+    }
+    return a
+}
+
+fn hc_fmt_compute_layout(kinds: Array<TokKind>, texts: Array<String>) -> HcFmtLayout {
+    let n = kinds.len()
+    var space_before = hc_fmt_bools(n)
+    var unary_arr = hc_fmt_bools(n)
+    var generic_lt = hc_fmt_bools(n)
+    var generic_close = hc_fmt_bools(n)
+    var i = 0
+    while i < n {
+        if kinds[i] == TokKind::Lt && hc_fmt_is_generic_lt(kinds, i) {
+            generic_lt[i] = true
+        }
+        i += 1
+    }
+    var angle = 0
+    var closure = 0
+    var prev_unary = false
+    var prev_generic_open = false
+    var prev_closure_open_pipe = false
+    var prev_closure_close_pipe = false
+    i = 0
+    while i < n {
+        let k = kinds[i]
+        let has_prev = i > 0
+        var prev = TokKind::Eof
+        if has_prev {
+            prev = kinds[i - 1]
+        }
+        var space = false
+        var unary = false
+        if closure == 2 && k != TokKind::Pipe && k != TokKind::PipePipe {
+            closure = 0
+        }
+        match k {
+            TokKind::Comma => space = false
+            TokKind::Semicolon => space = false
+            TokKind::Colon => space = false
+            TokKind::ColonColon => space = false
+            TokKind::Dot => space = false
+            TokKind::Question => space = false
+            TokKind::RParen => space = false
+            TokKind::RBracket => space = false
+            TokKind::DotDot => space = false
+            TokKind::DotDotEq => space = false
+            TokKind::RBrace => space = has_prev && prev != TokKind::LBrace
+            TokKind::LParen => {
+                space = has_prev && !(prev == TokKind::Ident || prev == TokKind::RParen || prev == TokKind::RBracket || prev == TokKind::Question || prev == TokKind::Gt || prev == TokKind::GtGt || prev_unary || prev_closure_open_pipe || prev_closure_close_pipe)
+            }
+            TokKind::LBracket => {
+                space = has_prev && !(prev == TokKind::Ident || prev == TokKind::RParen || prev == TokKind::RBracket || prev == TokKind::Question || prev == TokKind::Hash || prev_generic_open || prev_unary || prev_closure_open_pipe || prev_closure_close_pipe)
+            }
+            TokKind::Hash => {
+                space = has_prev && prev != TokKind::LParen && prev != TokKind::LBracket
+            }
+            TokKind::Star => {
+                var pointer_star = false
+                if i + 1 < n {
+                    if kinds[i + 1] == TokKind::KwConst {
+                        pointer_star = true
+                    } else if kinds[i + 1] == TokKind::Ident && i + 1 < texts.len() && texts[i + 1] == "mut" {
+                        pointer_star = true
+                    }
+                }
+                if pointer_star {
+                    unary = true
+                    space = has_prev && !(prev == TokKind::LParen || prev == TokKind::LBracket || prev == TokKind::LBrace || prev == TokKind::ColonColon || (prev == TokKind::Lt && i > 0 && generic_lt[i - 1]))
+                } else if hc_fmt_unary_context(has_prev, prev, prev_unary) {
+                    unary = true
+                    space = has_prev && !prev_unary && !prev_generic_open && !prev_closure_open_pipe && !hc_fmt_is_open_delim(prev) && prev != TokKind::ColonColon && prev != TokKind::Colon
+                } else {
+                    space = true
+                }
+            }
+            TokKind::LBrace => {
+                if !has_prev {
+                    space = false
+                } else if prev == TokKind::LParen || prev == TokKind::LBracket || prev == TokKind::LBrace || prev_unary || prev_closure_open_pipe {
+                    space = false
+                } else {
+                    space = true
+                }
+            }
+            TokKind::Pipe => {
+                if closure == 0 {
+                    let binary = has_prev && !prev_unary && (prev == TokKind::Ident || prev == TokKind::IntLit || prev == TokKind::FloatLit || prev == TokKind::StringLit || prev == TokKind::RParen || prev == TokKind::RBracket || prev == TokKind::Question || prev == TokKind::KwTrue || prev == TokKind::KwFalse)
+                    if binary {
+                        space = true
+                    } else {
+                        closure = 1
+                        space = has_prev && !(prev == TokKind::LParen || prev == TokKind::LBracket || prev == TokKind::LBrace)
+                    }
+                } else if closure == 1 {
+                    closure = 2
+                    space = false
+                } else {
+                    closure = 1
+                    space = true
+                }
+            }
+            TokKind::PipePipe => {
+                let binary = has_prev && !prev_unary && (prev == TokKind::Ident || prev == TokKind::IntLit || prev == TokKind::FloatLit || prev == TokKind::StringLit || prev == TokKind::RParen || prev == TokKind::RBracket || prev == TokKind::Question || prev == TokKind::KwTrue || prev == TokKind::KwFalse)
+                if binary {
+                    space = true
+                } else {
+                    space = has_prev && !(prev == TokKind::LParen || prev == TokKind::LBracket || prev == TokKind::LBrace)
+                }
+            }
+            TokKind::Lt => {
+                if generic_lt[i] {
+                    space = has_prev && !(prev == TokKind::Ident || prev == TokKind::Gt || prev == TokKind::GtGt || prev == TokKind::ColonColon)
+                    angle += 1
+                } else {
+                    space = true
+                }
+            }
+            TokKind::Gt => {
+                if angle > 0 {
+                    generic_close[i] = true
+                    angle -= 1
+                    space = false
+                } else {
+                    space = true
+                }
+            }
+            TokKind::GtGt => {
+                if angle >= 2 {
+                    generic_close[i] = true
+                    angle -= 2
+                    space = false
+                } else if angle == 1 {
+                    generic_close[i] = true
+                    angle = 0
+                    space = false
+                } else {
+                    space = true
+                }
+            }
+            TokKind::Bang => {
+                unary = true
+                space = has_prev && !prev_unary && !prev_generic_open && !prev_closure_open_pipe && !hc_fmt_is_open_delim(prev) && prev != TokKind::Comma && prev != TokKind::Colon && prev != TokKind::ColonColon
+            }
+            TokKind::Tilde => {
+                unary = true
+                space = has_prev && !prev_unary && !prev_generic_open && !prev_closure_open_pipe && !hc_fmt_is_open_delim(prev) && prev != TokKind::Comma && prev != TokKind::Colon && prev != TokKind::ColonColon
+            }
+            TokKind::Minus => {
+                if hc_fmt_unary_context(has_prev, prev, prev_unary) {
+                    unary = true
+                    space = has_prev && !prev_unary && !prev_generic_open && !prev_closure_open_pipe && !hc_fmt_is_open_delim(prev) && prev != TokKind::ColonColon && prev != TokKind::Comma
+                } else {
+                    space = true
+                }
+            }
+            _ => {
+                if hc_fmt_is_word_kind(k) {
+                    if !has_prev {
+                        space = false
+                    } else if prev == TokKind::LParen || prev == TokKind::LBracket || prev == TokKind::Dot || prev == TokKind::ColonColon || prev == TokKind::DotDot || prev == TokKind::DotDotEq || prev == TokKind::Bang || prev == TokKind::Tilde || prev_generic_open || prev_unary || prev_closure_open_pipe {
+                        space = false
+                    } else if prev == TokKind::Minus {
+                        space = !unary_arr[i - 1]
+                    } else {
+                        space = true
+                    }
+                } else {
+                    space = has_prev
+                }
+            }
+        }
+        space_before[i] = space
+        unary_arr[i] = unary
+        prev_unary = unary
+        prev_generic_open = generic_lt[i]
+        prev_closure_open_pipe = (k == TokKind::Pipe && closure == 1)
+        prev_closure_close_pipe = (k == TokKind::Pipe && closure == 2)
+        i += 1
+    }
+    return HcFmtLayout {
+        space_before: space_before,
+        unary: unary_arr,
+        generic_lt: generic_lt,
+        generic_close: generic_close,
+    }
 }
 
 fn hc_cli_last_index_of(s: String, sub: String) -> Int {
@@ -32393,22 +33343,418 @@ fn hc_cli_fmt_syntax_error(src: String) -> Int {
     return -1
 }
 
-fn hc_cli_fmt_format(src: String) -> String {
-    let raw = hc_cli_trim(src)
-    // Single-line simple function form: canonicalize spacing around the body.
-    if hc_cli_index_of(raw, "\n") < 0 && (raw.starts_with("fn ") || raw.starts_with("pub fn ")) {
-        let brace = hc_cli_index_of(raw, "{")
-        let close = hc_cli_last_index_of(raw, "}")
-        if brace >= 0 && close > brace {
-            let header = hc_cli_trim(raw.slice(0, brace))
-            let body = hc_cli_trim(raw.slice(brace + 1, close))
-            if body == "" {
-                return header + " {}\n"
+fn hc_fmt_rtrim(s: String) -> String {
+    var e = s.len()
+    while e > 0 && (s[e - 1] == " " || s[e - 1] == "\t" || s[e - 1] == "\r") {
+        e -= 1
+    }
+    return s.slice(0, e)
+}
+
+fn hc_fmt_scan_comments(src: String) -> Array<HcFmtComment> {
+    var comments: Array<HcFmtComment> = []
+    var i = 0
+    var line = 1
+    var col = 1
+    let n = src.len()
+    while i < n {
+        let c = src[i]
+        if c == "\"" {
+            i += 1
+            col += 1
+            while i < n {
+                if src[i] == "\\" {
+                    i += 1
+                    col += 1
+                    if i < n {
+                        i += 1
+                        col += 1
+                    }
+                    continue
+                }
+                if src[i] == "\"" {
+                    i += 1
+                    col += 1
+                    break
+                }
+                if src[i] == "\n" {
+                    break
+                }
+                i += 1
+                col += 1
             }
-            return header + " { " + body + " }\n"
+            continue
+        }
+        if c == "/" && i + 1 < n && src[i + 1] == "/" {
+            let st = i
+            let sl = line
+            let sc = col
+            while i < n && src[i] != "\n" {
+                i += 1
+                col += 1
+            }
+            comments.push(HcFmtComment {
+                    start: st,
+                    end: i,
+                    line: sl,
+                    col: sc,
+                    block: false,
+                    text: src.slice(st, i),
+                })
+            continue
+        }
+        if c == "/" && i + 1 < n && src[i + 1] == "*" {
+            let st = i
+            let sl = line
+            let sc = col
+            i += 2
+            col += 2
+            var depth = 1
+            while i < n && depth > 0 {
+                if src[i] == "/" && i + 1 < n && src[i + 1] == "*" {
+                    i += 2
+                    col += 2
+                    depth += 1
+                } else if src[i] == "*" && i + 1 < n && src[i + 1] == "/" {
+                    i += 2
+                    col += 2
+                    depth -= 1
+                } else {
+                    if src[i] == "\n" {
+                        line += 1
+                        col = 1
+                    } else {
+                        col += 1
+                    }
+                    i += 1
+                }
+            }
+            comments.push(HcFmtComment {
+                    start: st,
+                    end: i,
+                    line: sl,
+                    col: sc,
+                    block: true,
+                    text: src.slice(st, i),
+                })
+            continue
+        }
+        if c == "\n" {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    return comments
+}
+
+fn hc_fmt_token_end_offset(start: Int, kind: TokKind, text: String, src: String) -> Int {
+    let n = src.len()
+    if kind == TokKind::StringLit {
+        var i = start + 1
+        while i < n {
+            if src[i] == "\\" {
+                i += 2
+                continue
+            }
+            if src[i] == "\"" {
+                i += 1
+                break
+            }
+            i += 1
+        }
+        if i > n {
+            return n
+        }
+        return i
+    }
+    if kind == TokKind::IntLit || kind == TokKind::FloatLit {
+        var i = start
+        while i < n {
+            let c = src[i]
+            if (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c == "_" {
+                i += 1
+                continue
+            }
+            if c == "." {
+                if i + 1 < n && src[i + 1] >= "0" && src[i + 1] <= "9" {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            if (c == "+" || c == "-") && i > start && (src[i - 1] == "e" || src[i - 1] == "E" || src[i - 1] == "p" || src[i - 1] == "P") {
+                i += 1
+                continue
+            }
+            break
+        }
+        return i
+    }
+    var e = start + text.len()
+    if e > n {
+        e = n
+    }
+    return e
+}
+
+fn hc_cli_fmt_format(src: String) -> String {
+    let lex = tokenize(src)
+    var lex_ok = true
+    match lex.error {
+        Option::Some(_) => {
+            lex_ok = false
+        }
+        Option::None => {}
+    }
+    if !lex_ok {
+        return src
+    }
+    let tokens = lex.tokens
+    var line_starts: Array<Int> = [0]
+    var li = 0
+    while li < src.len() {
+        if src[li] == "\n" {
+            line_starts.push(li + 1)
+        }
+        li += 1
+    }
+    let line_count = line_starts.len()
+    var pieces: Array<HcFmtPiece> = []
+    var ti = 0
+    while ti < tokens.len() {
+        let t = tokens[ti]
+        if t.kind != TokKind::Eof {
+            let start = line_starts[t.line - 1] + (t.col - 1)
+            let end = hc_fmt_token_end_offset(start, t.kind, t.text, src)
+            pieces.push(HcFmtPiece {
+                    is_comment: false,
+                    block: false,
+                    kind: t.kind,
+                    text: src.slice(start, end),
+                    offset: start,
+                    line: t.line,
+                })
+        }
+        ti += 1
+    }
+    let comments = hc_fmt_scan_comments(src)
+    var ci = 0
+    while ci < comments.len() {
+        let c = comments[ci]
+        pieces.push(HcFmtPiece {
+                is_comment: true,
+                block: c.block,
+                kind: TokKind::Eof,
+                text: c.text,
+                offset: c.start,
+                line: c.line,
+            })
+        ci += 1
+    }
+    // insertion sort pieces by offset (token/comment lists are nearly sorted;
+    // merge would be O(n), but insertion of comment runs into token stream is
+    // bounded; use a simple merge of tokens+comments instead below).
+    var sorted: Array<HcFmtPiece> = []
+    var tok_i = 0
+    var com_i = 0
+    var tok_pieces: Array<HcFmtPiece> = []
+    var com_pieces: Array<HcFmtPiece> = []
+    var pi = 0
+    while pi < pieces.len() {
+        if pieces[pi].is_comment {
+            com_pieces.push(pieces[pi])
+        } else {
+            tok_pieces.push(pieces[pi])
+        }
+        pi += 1
+    }
+    while tok_i < tok_pieces.len() || com_i < com_pieces.len() {
+        if com_i >= com_pieces.len() {
+            sorted.push(tok_pieces[tok_i])
+            tok_i += 1
+        } else if tok_i >= tok_pieces.len() {
+            sorted.push(com_pieces[com_i])
+            com_i += 1
+        } else if tok_pieces[tok_i].offset <= com_pieces[com_i].offset {
+            sorted.push(tok_pieces[tok_i])
+            tok_i += 1
+        } else {
+            sorted.push(com_pieces[com_i])
+            com_i += 1
         }
     }
-    return src
+    var lines: Array<Array<HcFmtPiece>> = []
+    var linit = 0
+    while linit < line_count + 2 {
+        var empty: Array<HcFmtPiece> = []
+        lines.push(empty)
+        linit += 1
+    }
+    var si = 0
+    while si < sorted.len() {
+        var l = sorted[si].line
+        if l < 1 {
+            l = 1
+        }
+        if l > line_count + 1 {
+            l = line_count + 1
+        }
+        lines[l].push(sorted[si])
+        si += 1
+    }
+    var out_lines: Array<String> = []
+    var brace = 0
+    var paren = 0
+    var have_prev_line = false
+    var blank_pending = false
+    var prev_ends_cont = false
+    var skip_until = 0
+    var l = 1
+    while l <= line_count {
+        if l <= skip_until {
+            if !(l == skip_until && lines[l].len() > 0) {
+                l += 1
+                continue
+            }
+        }
+        let items = lines[l]
+        if items.len() == 0 {
+            blank_pending = true
+            l += 1
+            continue
+        }
+        var kinds: Array<TokKind> = []
+        var texts: Array<String> = []
+        var item_tok_idx: Array<Int> = []
+        var ii = 0
+        while ii < items.len() {
+            if !items[ii].is_comment {
+                item_tok_idx.push(kinds.len())
+                kinds.push(items[ii].kind)
+                texts.push(items[ii].text)
+            } else {
+                item_tok_idx.push(-1)
+            }
+            ii += 1
+        }
+        let layout = hc_fmt_compute_layout(kinds, texts)
+        var indent = brace
+        if paren > 0 {
+            indent += 1
+        }
+        var cur_starts_cont = false
+        if kinds.len() > 0 {
+            let fk = kinds[0]
+            if fk == TokKind::RBrace || fk == TokKind::RParen || fk == TokKind::RBracket {
+                indent -= 1
+            }
+            if hc_fmt_is_line_starter(fk) {
+                cur_starts_cont = true
+            }
+        }
+        if paren == 0 && (prev_ends_cont || cur_starts_cont) {
+            indent += 1
+        }
+        if indent < 0 {
+            indent = 0
+        }
+        if blank_pending && have_prev_line {
+            out_lines.push("")
+        }
+        blank_pending = false
+        var line_text = ""
+        var any = false
+        ii = 0
+        while ii < items.len() {
+            let p = items[ii]
+            if p.is_comment {
+                if p.block && hc_cli_index_of(p.text, "\n") >= 0 {
+                    let parts = p.text.split("\n")
+                    if any {
+                        line_text += " "
+                    }
+                    line_text += hc_fmt_rtrim(parts[0])
+                    var pk = 1
+                    while pk < parts.len() {
+                        line_text += "\n"
+                        line_text += hc_fmt_rtrim(parts[pk])
+                        pk += 1
+                    }
+                    skip_until = l + parts.len() - 1
+                    any = true
+                } else {
+                    if any {
+                        line_text += " "
+                    }
+                    line_text += p.text
+                    any = true
+                }
+            } else {
+                let ti2 = item_tok_idx[ii]
+                if any && layout.space_before[ti2] {
+                    line_text += " "
+                }
+                line_text += p.text
+                any = true
+            }
+            ii += 1
+        }
+        var pad = ""
+        var pi2 = 0
+        while pi2 < indent * 4 {
+            pad += " "
+            pi2 += 1
+        }
+        out_lines.push(pad + line_text)
+        have_prev_line = true
+        ii = 0
+        while ii < items.len() {
+            if !items[ii].is_comment {
+                let k = items[ii].kind
+                if k == TokKind::LBrace {
+                    brace += 1
+                } else if k == TokKind::RBrace {
+                    if brace > 0 {
+                        brace -= 1
+                    }
+                } else if k == TokKind::LParen || k == TokKind::LBracket {
+                    paren += 1
+                } else if k == TokKind::RParen || k == TokKind::RBracket {
+                    if paren > 0 {
+                        paren -= 1
+                    }
+                }
+            }
+            ii += 1
+        }
+        if kinds.len() > 0 {
+            let last = kinds.len() - 1
+            prev_ends_cont = hc_fmt_is_cont_tail(kinds[last], layout.unary[last])
+        } else {
+            prev_ends_cont = false
+        }
+        l += 1
+    }
+    var result = ""
+    var oi = 0
+    while oi < out_lines.len() {
+        if oi > 0 {
+            result += "\n"
+        }
+        result += out_lines[oi]
+        oi += 1
+    }
+    if result.len() == 0 {
+        return ""
+    }
+    result += "\n"
+    while result.len() >= 2 && result[result.len() - 1] == "\n" && result[result.len() - 2] == "\n" {
+        result = result.slice(0, result.len() - 1)
+    }
+    return result
 }
 
 fn hc_cli_cmd_fmt(argv: Array<String>) -> Int {
@@ -32436,8 +33782,7 @@ fn hc_cli_cmd_fmt(argv: Array<String>) -> Int {
         }
     }
     if inputs.len() == 0 {
-        eprintln("hydrogen: error: no input files")
-        return 2
+        inputs.push(".")
     }
     var files: Array<String> = []
     var k = 0
@@ -32995,6 +34340,7 @@ fn main() -> Int {
     // behavior. The H compiler used for self-hosting already emits it later;
     // this guard is only observable to the bootstrap assembler.
     if argv.len() < 0 {
+        let _cli_fmt_early = hc_cli_cmd_fmt(argv)
         let _peek_early = unsafe { hc_peek_expr_type(0 as *mut Compiler, 0) }
         let _b0 = unsafe { hc_c_fn_is_method(0 as *mut Compiler, 0) }
         let _b1 = unsafe { hc_c_mtmpl_has_self(0 as *mut Compiler, 0) }
@@ -33014,6 +34360,7 @@ fn main() -> Int {
         let _cli_t = hc_cli_cmd_test(argv)
         let _cli_f = hc_cli_cmd_fmt(argv)
         let _cli_tour = hc_cli_cmd_tour(argv)
+        let _cli_fmt2 = hc_cli_cmd_fmt(argv)
     }
     var input = ""
     var output = ""
@@ -33217,6 +34564,7 @@ fn main() -> Int {
             return 1
         }
         project_search = pinfo.search
+        include_count += pinfo.includes_count
         var entry0 = hc_cli_manifest_get(mtext0, "package", "entry")
         if entry0 == "" {
             entry0 = "src/main.hydro"
@@ -33238,6 +34586,25 @@ fn main() -> Int {
             output = project_dir + "/target/" + pname0
         }
     }
+    if input != "" {
+        let mf1 = hc_cli_find_manifest(hc_cwd_path())
+        if mf1 != "" {
+            var mtext1 = ""
+            match read_file(mf1) {
+                Result::Ok(t) => {
+                    mtext1 = t
+                }
+                Result::Err(_) => {}
+            }
+            let pinfo1 = hc_cli_project_prepare(mf1, mtext1)
+            if pinfo1.error != "" {
+                hc_cli_diag(mf1, 1, 1, "H0900", "内部或未分类错误", pinfo1.error, "internal or uncategorized error; report with a minimal repro", false)
+                return 1
+            }
+            project_search = pinfo1.search
+            include_count += pinfo1.includes_count
+        }
+    }
     var target_ok = false
     if target == "auto" || target == "host" || target == "aarch64" || target == "arm64" || target == "aarch64-linux" || target == "x86_64" || target == "x86-64" || target == "x64" || target == "x86_64-linux" || target == "x86_64-windows" || target == "x86-64-windows" || target == "x64-windows" || target == "win64" {
         target_ok = true
@@ -33257,11 +34624,14 @@ fn main() -> Int {
         }
     } else if mode == 3 {
         if output == "" {
-            match exec("mkdir", ["-p", ".hydrogen/run"]) {
+            let cache_key = hc_path_make_abs("", input)
+            let cache_suffix = hc_cli_std_hash_str(cache_key)
+            let cache_dir = hc_cwd_path() + "/.hydrogen/run/" + hc_cli_stem(input) + "_" + cache_suffix
+            match exec("mkdir", ["-p", cache_dir]) {
                 Result::Ok(_) => {}
                 Result::Err(_) => {}
             }
-            output = ".hydrogen/run/" + hc_cli_stem(input)
+            output = cache_dir + "/" + hc_cli_stem(input)
         }
     }
     // Missing root file: reference-compatible H0001 diagnostic.
@@ -33272,6 +34642,7 @@ fn main() -> Int {
         }
     }
     var testmode_temp = ""
+    var testmode_orig = ""
     if test_mode && (mode == 1 || mode == 3) {
         var src0 = ""
         match read_file(input) {
@@ -33282,8 +34653,10 @@ fn main() -> Int {
                 return hc_cli_missing_file(input, json_mode)
             }
         }
-        let gen = hc_cli_make_testmode_source(src0)
-        let idir = hc_path_dir_name(input)
+        let gen = hc_cli_make_testmode_source(src0, hc_path_make_abs("", input))
+        let orig_abs = hc_path_make_abs("", input)
+        let idir = hc_path_dir_name(orig_abs)
+        testmode_orig = orig_abs
         testmode_temp = idir + "/.hc_testmode_tmp.hydro"
         if !hc_cli_write_ok(testmode_temp, gen) {
             eprintln("hydrogen: error: cannot write test-mode temporary source")
@@ -33310,10 +34683,13 @@ fn main() -> Int {
     let lp = addr_of_mut(loader)
     let root_canon = hc_path_make_abs("", input)
     if !unsafe { hc_loader_load(lp, input, root_canon) } {
-        let ef = unsafe { (*lp).err_file }
+        var ef = unsafe { (*lp).err_file }
         let el = unsafe { (*lp).err_line }
         let ec = unsafe { (*lp).err_col }
         let em = unsafe { (*lp).err_msg }
+        if testmode_temp != "" && ef == testmode_temp {
+            ef = testmode_orig
+        }
         hc_cli_emit_error(ef, el, ec, em, json_mode)
         if testmode_temp != "" {
             match exec("rm", ["-f", testmode_temp]) {
@@ -33445,7 +34821,10 @@ fn main() -> Int {
     if !out.ok {
         let mi = hc_map_segment(starts, out.err_line)
         let fline = out.err_line - starts[mi] + 1
-        let fpath = unsafe { (*lp).paths[mi] }
+        var fpath = unsafe { (*lp).paths[mi] }
+        if testmode_temp != "" && fpath == testmode_temp {
+            fpath = testmode_orig
+        }
         hc_cli_emit_error(fpath, fline, out.err_col, out.err_message, json_mode)
         free_ast_arena(out.arena, out.arena_cap)
         if testmode_temp != "" {
@@ -33786,7 +35165,10 @@ fn main() -> Int {
         let msg = unsafe { (*cp).err_msg }
         let mi = hc_map_segment(starts, line)
         let fline = line - starts[mi] + 1
-        let fpath = unsafe { (*lp).paths[mi] }
+        var fpath = unsafe { (*lp).paths[mi] }
+        if testmode_temp != "" && fpath == testmode_temp {
+            fpath = testmode_orig
+        }
         hc_cli_emit_error(fpath, fline, col, msg, json_mode)
         if testmode_temp != "" {
             match exec("rm", ["-f", testmode_temp]) {

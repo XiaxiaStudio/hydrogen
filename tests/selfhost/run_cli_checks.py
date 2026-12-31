@@ -462,6 +462,62 @@ def _(h: Driver) -> None:
     h.sh("run", cwd="app")
 
 
+@scenario("fmt_full")
+def _(h: Driver) -> None:
+    h.write("messy.hydro", (ROOT / "tests" / "fmt" / "messy.input.txt").read_text())
+    h.sh("fmt", "--check", "messy.hydro")
+    h.sh("fmt", "messy.hydro")
+    h.sh("fmt", "--check", "messy.hydro")
+    h.sh("fmt", "--check", "--quiet", "messy.hydro")
+    h.snapshot("formatted full")
+
+
+@scenario("test_imported_blocks")
+def _(h: Driver) -> None:
+    h.write("sub/t.hydro", 'test "subtest" {\n    assert(1 == 1)\n}\n')
+    h.write(
+        "main.hydro",
+        'test "root" {\n    assert(2 == 2)\n}\n\n'
+        'import "sub/t.hydro"\n\n'
+        'fn main() { println("hi") }\n',
+    )
+    h.sh("test", "main.hydro")
+    h.sh("run", "--test-mode", "main.hydro")
+
+
+@scenario("project_explicit_dependency")
+def _(h: Driver) -> None:
+    h.write(
+        "util/hydrogen.toml",
+        '[package]\nname = "util"\nversion = "0.3.0"\nentry = "src/main.hydro"\n',
+    )
+    h.write("util/src/util.hydro", 'fn greet(name: String) -> String { "Hi, " + name }\n')
+    h.write("util/src/main.hydro", 'fn main() { println("util") }\n')
+    h.write(
+        "app/hydrogen.toml",
+        '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n'
+        '[dependencies]\nutil = { path = "../util", version = "*" }\n\n'
+        '[ffi]\nincludes = ["stdio.h"]\nlibs = ["c"]\n',
+    )
+    h.write(
+        "app/src/main.hydro",
+        'import "util.hydro"\n'
+        'extern "C" fn puts(s: String) -> Int;\n'
+        'fn main() { println(greet("Hydrogen")) }\n',
+    )
+    h.sh("run", "src/main.hydro", cwd="app")
+    h.sh("check", "src/main.hydro", cwd="app")
+    h.sh("build", "src/main.hydro", "-o", "app.bin", cwd="app")
+    if h.exists("app/app.bin"):
+        h.run_program("app/app.bin")
+    h.write(
+        "app/hydrogen.toml",
+        '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n'
+        '[dependencies]\nutil = { path = "../util", version = "^0.4.0" }\n',
+    )
+    h.sh("run", "src/main.hydro", cwd="app")
+
+
 @scenario("removed_options")
 def _(h: Driver) -> None:
     h.write("hello.hydro", HELLO)

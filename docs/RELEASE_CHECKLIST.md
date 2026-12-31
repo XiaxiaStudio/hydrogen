@@ -3,6 +3,15 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.21 M2：CLI 阶段 2c（2027-01-01）
+
+- [x] 版本号同步 `1.4.20` → `1.4.21`（5 个版本文件 + `selfhost/src/hc.hydro` CLI version/help/doctor）。
+- [x] 完整 fmt 移植；项目 `[ffi] includes`/显式文件 deps/搜索路径/git FNV 缓存名/semver；std::hash<string> 缓存路径；test-mode 递归收集 import test blocks 与编译失败输出；doc 全量（470 symbols）；run_cli_checks 42 场景（新增 3）；未实现项登记 task-93（→ task-89）。
+- [x] 验证：CLI **37/42**（剩余 mcp×2/lsp×2/x86_64 build）；reference run_tests **634**、tooling **46**、x64 **307**（qemu）、fmt 1418；H `run_hc_checks` **1725/1725**、survey **142/142**、M1 **338+1414**；fixpoint **3,433,009 B `db5cd310…`**（boot-1420 123/131/130s）；check_dump **1,976,219 B `0fb5dbe0…`** 不变；seed gate 1.4.20 hc_h1 **3,433,129 B `a6e452e1…`**（1.4.21 CI 待验）。
+- [ ] 发布：`v1.4.21` tag 触发 npm 1.4.21 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
+- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
+- [ ] registry 安装验证：待 `v1.4.21` 发布后执行。
+
 ## 1.4.20 M2：CLI 阶段 2b（2027-01-01）
 
 - [x] 版本号同步 `1.4.19` → `1.4.20`（5 个版本文件 + `selfhost/src/hc.hydro` CLI version/help/doctor）。
