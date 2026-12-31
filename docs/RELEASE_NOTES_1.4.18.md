@@ -18,6 +18,11 @@
 - H 宿主 runtime 仅 aarch64-linux syscall；用户自定义 `ProcessOutput` 在 hc 得到重名错误而非参考的 reserved 诊断；FFI+线程、TCP DNS 等沿用 1.4.17 限制；Windows 真机测试暂停。
 - `run_cli_checks.py` 19 项延后场景属于 task-88/89 范围（fmt/doc/explain/doctor/tour/new/init/test/project/MCP/LSP、x86_64 build）。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.18` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release（含 `hc-aarch64-linux` 资产）与 registry 安装验证结果。
+- **发布提交/tag**：commit `ce00c1f` / tag `v1.4.18`。
+- **GitHub Actions**：npm-publish run 53025595052 成功；selfhost-checks run 53025587030 **success**（v1.4.12 H bootstrap → stage1 门禁，338+1414 两阶段一致，check_dump `0fb5dbe0…`）。
+- **npm**：`@xiaxia212/hydrogen@1.4.18`，`dist-tags.latest = 1.4.18`，SLSA provenance，gitHead `ce00c1f9df843e09df70288e221bf6cc50006d48`。
+- **GitHub Release**：`v1.4.18`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.18），资产 `xiaxia212-hydrogen-1.4.18.tgz` 与 `hc-aarch64-linux`（2,926,745 B，sha256 `ccf3fb99e7a69580b277a94f1bd9540ac00dca8c82ab88f1c1ca9e666f510870`；下载核验通过）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm1418 @xiaxia212/hydrogen@1.4.18` → `hydrogen version`=1.4.18、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地验证**：`/tmp/hbuild1418rel/hydrogen`（1.4.18）：run_tests 634/634、tooling 46/46；独立复测 run_hc_checks 1725/1725、tests/run 142/142、x64 307/307（qemu）、M1 338/338+1414/1414（修复后的 `run_check_checks.py --compiler --full-corpus`）；独立 stage1 自编译 2,926,737 B `75e68db7…`（108.8s）。
