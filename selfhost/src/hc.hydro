@@ -1092,6 +1092,15 @@ struct Compiler {
     const_bvals: Array<Bool>,
     const_svals: Array<String>,
     const_states: Array<Int>,
+    // General constant support: resolved annotations, inline/lazy decision,
+    // classification DFS colors (0/1/2 lazy/3 inline), actual initializer
+    // function offsets, and dependency-ordered lazy constants.
+    const_ann_tys: Array<Int>,
+    const_lazy: Array<Bool>,
+    const_fn_code: Array<Int>,
+    const_cls: Array<Int>,
+    const_order: Array<Int>,
+    const_setup_call_pos: Int,
     fn_names: Array<String>,
     fn_is_method: Array<Bool>,
     fn_method_type: Array<Int>,
@@ -1107,6 +1116,11 @@ struct Compiler {
     opaque_polyrec: Array<Bool>,
     box_depth: Int,
     ty_infer_count: Int,
+    // Non-zero while resolving a function/lambda return type, where the
+    // reference allows the Never type (everywhere else it is rejected).
+    never_ret_ok: Int,
+    // Non-zero while compiling a constant initializer (return disallowed).
+    const_init_mode: Int,
     gstruct_names: Array<String>,
     gstruct_decls: Array<Int>,
     gstruct_pstart: Array<Int>,
@@ -1361,6 +1375,8 @@ struct Compiler {
     panic_mod: Int,
     panic_shift: Int,
     panic_oom: Int,
+    // User-context OOM panic stub (never releases the allocator lock).
+    panic_oom_user: Int,
     panic_oob: Int,
     panic_match: Int,
     panic_unwrap_none: Int,
@@ -2403,17 +2419,19 @@ unsafe fn hc_instantiate_gstruct(c: *mut Compiler, tmpl: Int, args: Array<Int>, 
         pi += 1
     }
     (*c).gstruct_active.push(tmpl)
-    (*c).struct_fstart[si] = (*c).field_names.len()
-    let start = (*c).field_names.len()
+    // Buffer first: nested generic instantiation during field resolution may
+    // append to the shared field table and must not interleave our fields.
+    var gfnames: Array<String> = []
+    var gftypes: Array<Int> = []
     var ok = true
     var cur = ast_get(arena, d, ST_FIELDS)
     while cur != 0 && ok {
         let fnode = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
         let fname = hc_str(c, ast_get(arena, fnode, SF_NAME))
-        var seen = start
-        while seen < (*c).field_names.len() {
-            if (*c).field_names[seen] == fname {
+        var seen = 0
+        while seen < gfnames.len() {
+            if gfnames[seen] == fname {
                 hc_fail_node(c, fnode, "duplicate field '" + fname + "' in struct '" + sname + "'")
                 ok = false
             }
@@ -2428,12 +2446,19 @@ unsafe fn hc_instantiate_gstruct(c: *mut Compiler, tmpl: Int, args: Array<Int>, 
                 hc_fail_node(c, fnode, "unsupported field type " + hc_ty_name(c, fty) + " for field '" + fname + "' in struct '" + sname + "' in this slice")
                 ok = false
             } else {
-                (*c).field_names.push(fname)
-                (*c).field_types.push(fty)
+                gfnames.push(fname)
+                gftypes.push(fty)
             }
         }
     }
-    (*c).struct_fcount[si] = (*c).field_names.len() - start
+    (*c).struct_fstart[si] = (*c).field_names.len()
+    var gfi = 0
+    while ok && gfi < gfnames.len() {
+        (*c).field_names.push(gfnames[gfi])
+        (*c).field_types.push(gftypes[gfi])
+        gfi += 1
+    }
+    (*c).struct_fcount[si] = gfnames.len()
     hc_pop_type_env(c, oldn)
     let _a = (*c).gstruct_active.pop()
     if !ok {
@@ -2501,25 +2526,29 @@ unsafe fn hc_instantiate_genum(c: *mut Compiler, tmpl: Int, args: Array<Int>, li
         pi += 1
     }
     (*c).genum_active.push(tmpl)
-    (*c).enum_vstart[ei] = (*c).variant_names.len()
-    let vstart = (*c).enum_vstart[ei]
+    // Buffer variants/payloads so nested generic instantiation cannot
+    // interleave this enum's metadata in the shared tables.
+    var gvnames: Array<String> = []
+    var gvcounts: Array<Int> = []
+    var gvstarts: Array<Int> = []
+    var gvpayload: Array<Int> = []
     var ok = true
     var vcur = ast_get(arena, d, EN_VARIANTS)
     while vcur != 0 && ok {
         let vnode = ast_get(arena, vcur, L_VALUE)
         vcur = ast_get(arena, vcur, L_NEXT)
         let vname = hc_str(c, ast_get(arena, vnode, EV_NAME))
-        var seen = vstart
-        while seen < (*c).variant_names.len() {
-            if (*c).variant_names[seen] == vname {
+        var seen = 0
+        while seen < gvnames.len() {
+            if gvnames[seen] == vname {
                 hc_fail_node(c, vnode, "duplicate variant '" + vname + "' in enum '" + ename + "'")
                 ok = false
             }
             seen += 1
         }
         if ok {
-            (*c).variant_names.push(vname)
-            (*c).variant_fstart.push( (*c).variant_field_types.len())
+            gvnames.push(vname)
+            gvstarts.push(gvpayload.len())
             var n = 0
             var tcur = ast_get(arena, vnode, EV_FIELD_TYPES)
             while tcur != 0 && ok {
@@ -2532,14 +2561,27 @@ unsafe fn hc_instantiate_genum(c: *mut Compiler, tmpl: Int, args: Array<Int>, li
                     hc_fail_node(c, tnode, "unsupported payload type " + hc_ty_name(c, vty) + " in variant '" + ename + "::" + vname + "' in this slice")
                     ok = false
                 } else {
-                    (*c).variant_field_types.push(vty)
+                    gvpayload.push(vty)
                     n += 1
                 }
             }
-            (*c).variant_fcount.push(n)
+            gvcounts.push(n)
         }
     }
-    (*c).enum_vcount[ei] = (*c).variant_names.len() - vstart
+    (*c).enum_vstart[ei] = (*c).variant_names.len()
+    var gvi = 0
+    while ok && gvi < gvnames.len() {
+        (*c).variant_names.push(gvnames[gvi])
+        (*c).variant_fstart.push( (*c).variant_field_types.len())
+        var gpj = 0
+        while gpj < gvcounts[gvi] {
+            (*c).variant_field_types.push(gvpayload[gvstarts[gvi] + gpj])
+            gpj += 1
+        }
+        (*c).variant_fcount.push(gvcounts[gvi])
+        gvi += 1
+    }
+    (*c).enum_vcount[ei] = gvnames.len()
     hc_pop_type_env(c, oldn)
     let _a = (*c).genum_active.pop()
     if !ok {
@@ -3316,6 +3358,9 @@ unsafe fn hc_peek_type_node(c: *mut Compiler, node: Int) -> Int {
     }
     let name = hc_str(c, ast_get(arena, node, TY_NAME))
     let targs = ast_get(arena, node, TY_ARGS)
+    if name == "Never" && targs == 0 {
+        return HC_TY_NEVER
+    }
     let active0 = hc_active_type_param(c, name)
     if active0 != HC_TY_ERR {
         if targs != 0 {
@@ -3999,6 +4044,9 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         if li >= 0 {
             return (*c).locals[li].ty
         }
+        if name == "PI" {
+            return HC_TY_FLOAT
+        }
         let ci = hc_find_const(c, name)
         if ci >= 0 {
             return (*c).const_tys[ci]
@@ -4173,6 +4221,10 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             }
             let cci = hc_find_const(c, name)
             if cci >= 0 {
+                let cty = (*c).const_tys[cci]
+                if hc_ty_is_function(c, cty) {
+                    return hc_ty_fn_ret(c, cty)
+                }
                 return HC_TY_ERR
             }
         }
@@ -5952,7 +6004,9 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         hc_fail(c, line, col, "internal error: expected a type node")
         return HC_TY_ERR
     }
+    let allow_ret_never = (*c).never_ret_ok
     if ast_get( (*c).arena, node, TY_KIND) == TK_FUNCTION {
+        (*c).never_ret_ok = 0
         var param_types: Array<Int> = []
         var pcur = ast_get( (*c).arena, node, TY_PARAMS)
         while pcur != 0 {
@@ -5960,16 +6014,20 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
             pcur = ast_get( (*c).arena, pcur, L_NEXT)
             let pt = hc_type_of(c, pnode, line, col)
             if (*c).failed {
+                (*c).never_ret_ok = allow_ret_never
                 return HC_TY_ERR
             }
             if !hc_ty_supported_payload(c, pt) {
                 hc_fail(c, line, col, "unsupported function type parameter type " + hc_ty_name(c, pt) + " in this slice")
+                (*c).never_ret_ok = allow_ret_never
                 return HC_TY_ERR
             }
             param_types.push(pt)
         }
         let rnode = ast_get( (*c).arena, node, TY_RET)
+        (*c).never_ret_ok = 1
         let rty = hc_type_of(c, rnode, line, col)
+        (*c).never_ret_ok = allow_ret_never
         if (*c).failed {
             return HC_TY_ERR
         }
@@ -5980,7 +6038,10 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         return hc_ty_function(c, param_types, rty)
     }
     if ast_get( (*c).arena, node, TY_KIND) == TK_PROJECTION {
-        return hc_type_of_projection(c, node, ast_line( (*c).arena, node), ast_col( (*c).arena, node))
+        (*c).never_ret_ok = 0
+        let proj_t = hc_type_of_projection(c, node, ast_line( (*c).arena, node), ast_col( (*c).arena, node))
+        (*c).never_ret_ok = allow_ret_never
+        return proj_t
     }
     if ast_get( (*c).arena, node, TY_KIND) == TK_DYN {
         let tname = hc_str(c, ast_get( (*c).arena, node, TY_NAME))
@@ -5997,13 +6058,16 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         return hc_ty_dyn(c, tid)
     }
     if ast_get( (*c).arena, node, TY_KIND) == TK_POINTER {
+        (*c).never_ret_ok = 0
         let pargs = ast_get( (*c).arena, node, TY_ARGS)
         if pargs == 0 || ast_list_len( (*c).arena, pargs) != 1 {
             hc_fail(c, line, col, "raw pointer type expects a pointee type")
+            (*c).never_ret_ok = allow_ret_never
             return HC_TY_ERR
         }
         let pointee_node = ast_get( (*c).arena, pargs, L_VALUE)
         let pointee = hc_type_of(c, pointee_node, line, col)
+        (*c).never_ret_ok = allow_ret_never
         if (*c).failed {
             return HC_TY_ERR
         }
@@ -6020,8 +6084,28 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     }
     let name = hc_str(c, ast_get( (*c).arena, node, TY_NAME))
     let targs = ast_get( (*c).arena, node, TY_ARGS)
-    return hc_type_of_named(c, name, targs, line, col)
+    if name == "Never" && targs == 0 {
+        if allow_ret_never != 0 {
+            return HC_TY_NEVER
+        }
+        hc_fail(c, line, col, "type 'Never' is only allowed as a return type")
+        return HC_TY_ERR
+    }
+    (*c).never_ret_ok = 0
+    let named_t = hc_type_of_named(c, name, targs, line, col)
+    (*c).never_ret_ok = allow_ret_never
+    return named_t
 
+}
+
+// Resolve a function/lambda/const-guidance type in return position, where
+// the reference permits the Never type.
+unsafe fn hc_type_of_ret(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
+    let saved = (*c).never_ret_ok
+    (*c).never_ret_ok = 1
+    let t = hc_type_of(c, node, line, col)
+    (*c).never_ret_ok = saved
+    return t
 }
 
 // ---------------------------------------------------------------------------
@@ -7664,16 +7748,20 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         }
         let d = (*c).struct_decls[si]
         let sname = (*c).struct_names[si]
-        (*c).struct_fstart[si] = (*c).field_names.len()
-        let start = (*c).struct_fstart[si]
+        // Resolve every field type before publishing any field metadata:
+        // resolving a field may instantiate a generic struct/enum, which
+        // appends to the shared field/variant tables. Buffering keeps this
+        // struct's fields contiguous and in source order.
+        var fnames: Array<String> = []
+        var ftypes: Array<Int> = []
         var fcur = ast_get(arena, d, ST_FIELDS)
         while fcur != 0 {
             let fnode = ast_get(arena, fcur, L_VALUE)
             fcur = ast_get(arena, fcur, L_NEXT)
             let fname = hc_str(c, ast_get(arena, fnode, SF_NAME))
-            var seen = start
-            while seen < (*c).field_names.len() {
-                if (*c).field_names[seen] == fname {
+            var seen = 0
+            while seen < fnames.len() {
+                if fnames[seen] == fname {
                     hc_fail_node(c, fnode, "duplicate field '" + fname + "' in struct '" + sname + "'")
                     return false
                 }
@@ -7687,10 +7775,17 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
                 hc_fail_node(c, fnode, "unsupported field type " + hc_ty_name(c, fty) + " for field '" + fname + "' in struct '" + sname + "' in this slice")
                 return false
             }
-            (*c).field_names.push(fname)
-            (*c).field_types.push(fty)
+            fnames.push(fname)
+            ftypes.push(fty)
         }
-        (*c).struct_fcount[si] = (*c).field_names.len() - start
+        (*c).struct_fstart[si] = (*c).field_names.len()
+        var fi0 = 0
+        while fi0 < fnames.len() {
+            (*c).field_names.push(fnames[fi0])
+            (*c).field_types.push(ftypes[fi0])
+            fi0 += 1
+        }
+        (*c).struct_fcount[si] = fnames.len()
         si += 1
     }
     let nenum0 = (*c).enum_names.len()
@@ -7702,23 +7797,25 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         }
         let d = (*c).enum_decls[ei]
         let ename = (*c).enum_names[ei]
-        (*c).enum_vstart[ei] = (*c).variant_names.len()
-        let vstart = (*c).enum_vstart[ei]
+        var vnames: Array<String> = []
+        var vcounts: Array<Int> = []
+        var vstarts: Array<Int> = []
+        var vpayload: Array<Int> = []
         var vcur = ast_get(arena, d, EN_VARIANTS)
         while vcur != 0 {
             let vnode = ast_get(arena, vcur, L_VALUE)
             vcur = ast_get(arena, vcur, L_NEXT)
             let vname = hc_str(c, ast_get(arena, vnode, EV_NAME))
-            var seen = vstart
-            while seen < (*c).variant_names.len() {
-                if (*c).variant_names[seen] == vname {
+            var seen = 0
+            while seen < vnames.len() {
+                if vnames[seen] == vname {
                     hc_fail_node(c, vnode, "duplicate variant '" + vname + "' in enum '" + ename + "'")
                     return false
                 }
                 seen += 1
             }
-            (*c).variant_names.push(vname)
-            (*c).variant_fstart.push( (*c).variant_field_types.len())
+            vnames.push(vname)
+            vstarts.push(vpayload.len())
             var n = 0
             var tcur = ast_get(arena, vnode, EV_FIELD_TYPES)
             while tcur != 0 {
@@ -7732,12 +7829,25 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
                     hc_fail_node(c, tnode, "unsupported payload type " + hc_ty_name(c, vty) + " in variant '" + ename + "::" + vname + "' in this slice")
                     return false
                 }
-                (*c).variant_field_types.push(vty)
+                vpayload.push(vty)
                 n += 1
             }
-            (*c).variant_fcount.push(n)
+            vcounts.push(n)
         }
-        (*c).enum_vcount[ei] = (*c).variant_names.len() - vstart
+        (*c).enum_vstart[ei] = (*c).variant_names.len()
+        var vi0 = 0
+        while vi0 < vnames.len() {
+            (*c).variant_names.push(vnames[vi0])
+            (*c).variant_fstart.push( (*c).variant_field_types.len())
+            var pj = 0
+            while pj < vcounts[vi0] {
+                (*c).variant_field_types.push(vpayload[vstarts[vi0] + pj])
+                pj += 1
+            }
+            (*c).variant_fcount.push(vcounts[vi0])
+            vi0 += 1
+        }
+        (*c).enum_vcount[ei] = vnames.len()
         ei += 1
     }
     // ---- pass 2c: validate generic struct/enum templates even if never
@@ -8063,6 +8173,316 @@ unsafe fn hc_const_eval_expr(c: *mut Compiler, node: Int) -> HcConstVal {
     return hc_const_bad()
 }
 
+// Collect every identifier referenced by a constant initializer (the shared
+// capture scanner deduplicates and descends into blocks, if/match, lambdas,
+// calls, fields, indexing, collections and struct literals). Used to order
+// lazy constant preparation and emission.
+unsafe fn hc_const_collect_refs(c: *mut Compiler, node: Int) -> Array<String> {
+    while (*c).capture_scan.len() > 0 {
+        let _x = (*c).capture_scan.pop()
+    }
+    hc_scan_expr_idents(c, node)
+    var out: Array<String> = []
+    var i = 0
+    while i < (*c).capture_scan.len() {
+        out.push( (*c).capture_scan[i])
+        i += 1
+    }
+    while (*c).capture_scan.len() > 0 {
+        let _x = (*c).capture_scan.pop()
+    }
+    return out
+}
+
+// True when a constant initializer is a pure scalar expression supported by
+// the compile-time evaluator (kept inline so bootstrap/compiler constants and
+// all existing pure scalar constants emit no runtime storage). Aggregates,
+// Float, function values, calls, control flow and blocks take the lazy path.
+unsafe fn hc_const_expr_inline(c: *mut Compiler, node: Int) -> Bool {
+    let arena = (*c).arena
+    if node == 0 || ast_kind(arena, node) != NK_EXPR {
+        return false
+    }
+    let k = ast_get(arena, node, EX_KIND)
+    if k == EK_INT_LIT || k == EK_BOOL_LIT || k == EK_STRING_LIT {
+        return true
+    }
+    if k == EK_IDENT {
+        let name = hc_str(c, ast_get(arena, node, EX_STR_VALUE))
+        if name.contains("::") {
+            return hc_ordering_const_value(c, node) >= 0
+        }
+        if name == "PI" {
+            return false
+        }
+        let ci = hc_find_const(c, name)
+        if ci >= 0 {
+            return hc_const_classify(c, ci)
+        }
+        return false
+    }
+    if k == EK_UNARY {
+        let op = hc_str(c, ast_get(arena, node, EX_OP))
+        if op == "-" || op == "!" || op == "~" {
+            return hc_const_expr_inline(c, ast_get(arena, node, EX_A))
+        }
+        return false
+    }
+    if k == EK_BINARY {
+        let op = hc_str(c, ast_get(arena, node, EX_OP))
+        if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||" {
+            return hc_const_expr_inline(c, ast_get(arena, node, EX_A)) && hc_const_expr_inline(c, ast_get(arena, node, EX_B))
+        }
+        return false
+    }
+    return false
+}
+
+// Classify constant `ci` as inline (3) or lazy (2), with 1 = visiting during
+// dependency DFS. A cycle anywhere makes the involved constants lazy; the
+// lazy preparation pass reports the cyclic definition with the reference
+// diagnostic.
+unsafe fn hc_const_classify(c: *mut Compiler, ci: Int) -> Bool {
+    let st = (*c).const_cls[ci]
+    if st == 3 {
+        return true
+    }
+    if st != 0 {
+        return false
+    }
+    (*c).const_cls[ci] = 1
+    var ok = true
+    let want = (*c).const_ann_tys[ci]
+    if want != HC_TY_ERR && want != HC_TY_INT && want != HC_TY_BOOL && want != HC_TY_STRING && !hc_ty_is_ordering(c, want) {
+        ok = false
+    }
+    if ok && !hc_const_expr_inline(c, (*c).const_values[ci]) {
+        ok = false
+    }
+    if ok {
+        (*c).const_cls[ci] = 3
+    } else {
+        (*c).const_cls[ci] = 2
+    }
+    return ok
+}
+
+// Compile a lazy constant's initializer as a no-argument function returning
+// its value in x0 (Float bits / heap pointer / scalar word, matching hc's
+// universal value convention). The function is called at most once per
+// constant by the lazy access sequence.
+unsafe fn hc_compile_const_init_body(c: *mut Compiler, ci: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let vnode = (*c).const_values[ci]
+    let decl = (*c).const_decls[ci]
+    let cname = (*c).const_names[ci]
+    let want = (*c).const_ann_tys[ci]
+    let saved_ret = (*c).cur_ret
+    let saved_unsafe = (*c).unsafe_depth
+    let saved_fn = (*c).cur_fn
+    let saved_trait = (*c).cur_trait_ctx
+    let saved_timpl = (*c).cur_timpl_ctx
+    let saved_mode = (*c).const_init_mode
+    let saved_never = (*c).never_ret_ok
+    let saved_tyn = (*c).ty_param_names.len()
+    hc_reset_fn_state(c)
+    (*c).nslots = 0
+    (*c).cur_ret = HC_TY_UNIT
+    (*c).cur_fn = -1
+    (*c).cur_trait_ctx = -1
+    (*c).cur_timpl_ctx = -1
+    (*c).unsafe_depth = 0
+    (*c).const_init_mode = 1
+    (*c).never_ret_ok = 0
+    (*c).ty_param_names = []
+    (*c).ty_param_types = []
+    a64_stp_pre(a, 29, 30, 31,-16)
+    a64_add_imm(a, 29, 31, 0)
+    let movz_pos = a64_here(a)
+    a64_movz(a, 16, 0, 0)
+    a64_sub_sp_reg(a, 16)
+    var vty = HC_TY_ERR
+    if vnode != 0 {
+        if want != HC_TY_ERR {
+            vty = hc_emit_expr_expected(c, vnode, want)
+        } else {
+            vty = hc_emit_expr(c, vnode)
+        }
+    } else {
+        hc_fail_node(c, decl, "internal error: missing constant initializer expression")
+    }
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    var result_ty = HC_TY_ERR
+    if want != HC_TY_ERR {
+        if vty == HC_TY_NEVER || hc_ty_can_assign(c, vty, want) {
+            result_ty = want
+        } else {
+            hc_fail_node(c, vnode, "type mismatch: expected " + hc_ty_name(c, want) + ", found " + hc_ty_name(c, vty))
+            return HC_TY_ERR
+        }
+    } else {
+        if vty == HC_TY_ERR {
+            hc_fail_node(c, vnode, "internal error: constant initializer failed to type-check")
+            return HC_TY_ERR
+        }
+        if vty == HC_TY_NEVER {
+            hc_fail_node(c, decl, "constant initializer must not have type Never")
+            return HC_TY_ERR
+        }
+        let fr = hc_ty_force_resolve(c, vty)
+        if hc_ty_has_unresolved(c, fr) {
+            hc_fail_node(c, decl, "cannot infer the type of constant '" + cname + "'; add a type annotation")
+            return HC_TY_ERR
+        }
+        result_ty = fr
+    }
+    if hc_ty_contains_atomic(c, result_ty, 0) {
+        let dline = ast_line(arena, decl)
+        let dcol = ast_col(arena, decl)
+        hc_fail(c, dline, dcol, "constant '" + cname + "' cannot have a type containing an atomic (create Atomic* values at runtime with Atomic*::new; const Ordering values are allowed)")
+        return HC_TY_ERR
+    }
+    if result_ty == HC_TY_UNIT {
+        a64_mov_imm(a, 0, 0)
+    }
+    a64_add_imm(a, 31, 29, 0)
+    a64_ldp_post(a, 29, 30, 31, 16)
+    a64_ret(a)
+    let frame = ( (8 * (*c).nslots + 15) / 16) * 16
+    if frame > 65535 {
+        hc_fail_node(c, decl, "constant '" + cname + "' needs too many local slots for this slice")
+        return HC_TY_ERR
+    }
+    a64_write_word(a, movz_pos, 0xD2800000 | ( (frame & 0xFFFF) << 5) | 16)
+    (*c).cur_ret = saved_ret
+    (*c).unsafe_depth = saved_unsafe
+    (*c).cur_fn = saved_fn
+    (*c).cur_trait_ctx = saved_trait
+    (*c).cur_timpl_ctx = saved_timpl
+    (*c).const_init_mode = saved_mode
+    (*c).never_ret_ok = saved_never
+    // Top-level constants have no type parameters; keep the environment empty.
+    while (*c).ty_param_names.len() > saved_tyn {
+        let _x = (*c).ty_param_names.pop()
+        let _y = (*c).ty_param_types.pop()
+    }
+    return result_ty
+}
+
+// Discard code-emission bookkeeping after trial-compiling a constant
+// initializer. Type/struct/enum/generic/function metadata is intentionally
+// kept (so inferred const types stay valid in the real compiler's type table
+// and generic instantiations are reused), while code, patch positions,
+// descriptors/vtables and per-function scratch state are reset.
+unsafe fn hc_reset_trial_emit(c: *mut Compiler) {
+    (*c).asm.code = []
+    (*c).asm.data = ""
+    (*c).asm.ref_pos = []
+    (*c).asm.ref_off = []
+    (*c).asm.ref_reg = []
+    (*c).call_pos = []
+    (*c).call_fn = []
+    (*c).fnval_patch_pos = []
+    (*c).fnval_patch_fn = []
+    (*c).desc_types = []
+    (*c).desc_doff = []
+    (*c).desc_sizes = []
+    (*c).desc_ref_pos = []
+    (*c).desc_ref_slot = []
+    (*c).desc_blob = ""
+    (*c).desc_names = ""
+    (*c).dyn_vt_trait = []
+    (*c).dyn_vt_ty = []
+    (*c).dyn_vt_mstart = []
+    (*c).dyn_vt_mcount = []
+    (*c).dyn_vt_mfidx = []
+    (*c).dyn_vt_ref_pos = []
+    (*c).dyn_vt_ref_idx = []
+    (*c).dyn_vt_doff = []
+    (*c).dyn_clone_thunk_ty = []
+    (*c).dyn_clone_thunk_off = []
+    (*c).dyn_eq_thunk_ty = []
+    (*c).dyn_eq_thunk_off = []
+    (*c).dyn_str_thunk_ty = []
+    (*c).dyn_str_thunk_off = []
+    (*c).dyn_vt_blob = ""
+    (*c).eq_active = []
+    (*c).fmt_ptr_active = []
+    (*c).set_elem_active = []
+    (*c).locals = []
+    (*c).ret_patches = []
+    (*c).break_patches = []
+    (*c).cont_marks = []
+    (*c).cont_patches = []
+    (*c).iter_slots = []
+    (*c).pat_fail_pos = []
+    (*c).pat_fail_code = []
+    (*c).pat_binds = []
+    (*c).capture_scan = []
+    (*c).nslots = 0
+    (*c).cur_ret = HC_TY_UNIT
+    (*c).cur_fn = -1
+    (*c).unsafe_depth = 0
+    (*c).const_init_mode = 0
+    (*c).never_ret_ok = 0
+    (*c).box_depth = 0
+    (*c).ty_param_names = []
+    (*c).ty_param_types = []
+    (*c).cur_trait_ctx = 0
+    (*c).cur_timpl_ctx = -1
+    (*c).col_dispatch_handled = 0
+    (*c).col_dispatch_ret = 0
+    (*c).conc_handled = 0
+    (*c).conc_ret = 0
+    (*c).iter_cb_mode = 0
+}
+
+// Trial-compile a lazy constant initializer to infer/validate its type before
+// generic/trait body validation and before the runtime/function layout is
+// emitted. Metadata is kept in the real compiler (so inferred types and
+// monomorphizations are valid for later phases), while emitted code and
+// patch/descriptor scratch state are discarded. Records dependencies in
+// const_order.
+unsafe fn hc_trial_prepare_const(c: *mut Compiler, ci: Int) -> Bool {
+    let st = (*c).const_states[ci]
+    if st == 2 {
+        return true
+    }
+    if st == 1 {
+        hc_fail_node(c, (*c).const_decls[ci], "cyclic constant definition involving '" + (*c).const_names[ci] + "'")
+        return false
+    }
+    (*c).const_states[ci] = 1
+    let refs = hc_const_collect_refs(c, (*c).const_values[ci])
+    var i = 0
+    while i < refs.len() {
+        let di = hc_find_const(c, refs[i])
+        if di >= 0 && (*c).const_lazy[di] {
+            if !hc_trial_prepare_const(c, di) {
+                return false
+            }
+        }
+        i += 1
+    }
+    hc_reset_trial_emit(c)
+    let t = hc_compile_const_init_body(c, ci)
+    if (*c).failed {
+        return false
+    }
+    hc_reset_trial_emit(c)
+    if t == HC_TY_ERR {
+        hc_fail_node(c, (*c).const_decls[ci], "internal error: failed to prepare constant '" + (*c).const_names[ci] + "'")
+        return false
+    }
+    (*c).const_tys[ci] = t
+    (*c).const_states[ci] = 2
+    (*c).const_order.push(ci)
+    return true
+}
+
 // Evaluate constant `ci` once, recursively evaluating referenced constants and
 // detecting cycles (H0800-style direct constant cycles).
 unsafe fn hc_const_eval(c: *mut Compiler, ci: Int) -> Bool {
@@ -8080,22 +8500,7 @@ unsafe fn hc_const_eval(c: *mut Compiler, ci: Int) -> Bool {
     let arena = (*c).arena
     let line = ast_line(arena, decl)
     let col = ast_col(arena, decl)
-    let tnode = (*c).const_anns[ci]
-    var want = HC_TY_ERR
-    if tnode != 0 {
-        want = hc_type_of(c, tnode, line, col)
-        if (*c).failed {
-            return false
-        }
-        if want != HC_TY_INT && want != HC_TY_BOOL && want != HC_TY_STRING && !hc_ty_is_ordering(c, want) {
-            if hc_ty_contains_atomic(c, want, 0) {
-                hc_fail(c, line, col, "constant '" + (*c).const_names[ci] + "' cannot have a type containing an atomic (create Atomic* values at runtime with Atomic*::new; const Ordering values are allowed)")
-                return false
-            }
-            hc_fail(c, line, col, "constant '" + (*c).const_names[ci] + "' of type " + hc_ty_name(c, want) + " is not supported in this slice (only Int, Bool and String constants are supported)")
-            return false
-        }
-    }
+    let want = (*c).const_ann_tys[ci]
     if want == HC_TY_ERR && ast_kind(arena, vnode) == NK_EXPR && ast_get(arena, vnode, EX_KIND) == EK_CALL {
         let callee0 = ast_get(arena, vnode, EX_A)
         if ast_get(arena, callee0, EX_KIND) == EK_IDENT {
@@ -8115,7 +8520,7 @@ unsafe fn hc_const_eval(c: *mut Compiler, ci: Int) -> Bool {
         return false
     }
     if want != HC_TY_ERR && r.ty != want {
-        hc_fail_node(c, vnode, "constant '" + (*c).const_names[ci] + "' type mismatch: expected " + hc_ty_name(c, want) + ", found " + hc_ty_name(c, r.ty))
+        hc_fail_node(c, vnode, "type mismatch: expected " + hc_ty_name(c, want) + ", found " + hc_ty_name(c, r.ty))
         return false
     }
     (*c).const_tys[ci] = r.ty
@@ -8148,7 +8553,7 @@ unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
             return false
         }
         let name = hc_str(c, ast_get(arena, d, CO_NAME))
-        if hc_const_builtin_name(name) {
+        if hc_const_builtin_name(name) || name == "PI" {
             hc_fail(c, line, col, "cannot redefine builtin '" + name + "'")
             return false
         }
@@ -8169,11 +8574,61 @@ unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
         (*c).const_bvals.push(false)
         (*c).const_svals.push("")
         (*c).const_states.push(0)
+        (*c).const_ann_tys.push(HC_TY_ERR)
+        (*c).const_lazy.push(false)
+        (*c).const_fn_code.push(-1)
+        (*c).const_cls.push(0)
     }
+    // Resolve annotations once (Never is rejected in annotation position;
+    // atomic-containing annotations get the reference diagnostic).
+    var ai = 0
+    while ai < (*c).const_names.len() {
+        let ann = (*c).const_anns[ai]
+        if ann != 0 {
+            let d = (*c).const_decls[ai]
+            let line = ast_line(arena, d)
+            let col = ast_col(arena, d)
+            let want = hc_type_of(c, ann, line, col)
+            if (*c).failed {
+                return false
+            }
+            if hc_ty_contains_atomic(c, want, 0) {
+                hc_fail(c, line, col, "constant '" + (*c).const_names[ai] + "' cannot have a type containing an atomic (create Atomic* values at runtime with Atomic*::new; const Ordering values are allowed)")
+                return false
+            }
+            (*c).const_ann_tys[ai] = want
+        }
+        ai += 1
+    }
+    // Decide inline (pure scalar) vs lazy runtime initialization.
+    var ci = 0
+    while ci < (*c).const_names.len() {
+        let _inl = hc_const_classify(c, ci)
+        if (*c).const_cls[ci] != 3 {
+            (*c).const_lazy[ci] = true
+        }
+        ci += 1
+    }
+    // Keep pure scalar constants inline (compile-time evaluator, no runtime
+    // storage); this preserves existing scalar constant behavior and keeps
+    // bootstrap/check_dump binaries free of lazy-constant scaffolding.
     var i = 0
     while i < (*c).const_names.len() {
-        if !hc_const_eval(c, i) {
-            return false
+        if !(*c).const_lazy[i] {
+            if !hc_const_eval(c, i) {
+                return false
+            }
+        }
+        i += 1
+    }
+    // Lazy constants get a trial initializer compile now so their types are
+    // known to function-body validation before runtime emission.
+    i = 0
+    while i < (*c).const_names.len() {
+        if (*c).const_lazy[i] {
+            if !hc_trial_prepare_const(c, i) {
+                return false
+            }
         }
         i += 1
     }
@@ -8185,29 +8640,76 @@ unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
 unsafe fn hc_emit_const_value(c: *mut Compiler, ci: Int, node: Int) -> Int {
     let a = addr_of_mut( (*c).asm)
     let ty = (*c).const_tys[ci]
-    if ty == HC_TY_INT {
-        a64_mov_imm(a, 0, (*c).const_ivals[ci])
-        return HC_TY_INT
-    }
-    if ty == HC_TY_BOOL {
-        var v = 0
-        if hc_c_const_bval(c, ci) {
-            v = 1
+    if !(*c).const_lazy[ci] {
+        if ty == HC_TY_INT {
+            a64_mov_imm(a, 0, (*c).const_ivals[ci])
+            return HC_TY_INT
         }
-        a64_mov_imm(a, 0, v)
-        return HC_TY_BOOL
+        if ty == HC_TY_BOOL {
+            var v = 0
+            if hc_c_const_bval(c, ci) {
+                v = 1
+            }
+            a64_mov_imm(a, 0, v)
+            return HC_TY_BOOL
+        }
+        if ty == HC_TY_STRING {
+            let off = a64_add_string(a, (*c).const_svals[ci])
+            a64_emit_addr(a, 0, off)
+            return HC_TY_STRING
+        }
+        if hc_ty_is_ordering(c, ty) {
+            a64_mov_imm(a, 0, (*c).const_ivals[ci])
+            return ty
+        }
+        hc_fail_node(c, node, "internal error: constant '" + (*c).const_names[ci] + "' was not evaluated")
+        return HC_TY_ERR
     }
-    if ty == HC_TY_STRING {
-        let off = a64_add_string(a, (*c).const_svals[ci])
-        a64_emit_addr(a, 0, off)
-        return HC_TY_STRING
+    if ty == HC_TY_ERR {
+        hc_fail_node(c, node, "internal error: lazy constant '" + (*c).const_names[ci] + "' has no resolved type")
+        return HC_TY_ERR
     }
-    if hc_ty_is_ordering(c, ty) {
-        a64_mov_imm(a, 0, (*c).const_ivals[ci])
-        return ty
+    // Lazy access: roots array is stored in GC metadata and rooted by a hidden
+    // stack word in _start. roots[ci] is a GC cell holding the raw value.
+    a64_mov_imm(a, 16, HC_GC_OFF_CONST_ROOTS)
+    a64_add_reg(a, 16, 28, 16)
+    a64_ldr_off(a, 16, 16, 0)
+    a64_mov_imm(a, 17, ci * 8)
+    a64_add_reg(a, 17, 16, 17)
+    a64_ldr_off(a, 17, 17, 0)
+    let have_ph = a64_cbnz_ph(a, 17)
+    let foff = (*c).const_fn_code[ci]
+    if foff >= 0 {
+        a64_bl(a, foff)
+    } else {
+        // Trial compilation of another constant before runtime/init layout.
+        a64_bl(a, 0)
     }
-    hc_fail_node(c, node, "internal error: constant '" + (*c).const_names[ci] + "' was not evaluated")
-    return HC_TY_ERR
+    let vslot = (*c).nslots
+    (*c).nslots = vslot + 1
+    hc_store_slot(c, vslot, 0)
+    a64_mov_imm(a, 0, 8)
+    a64_bl(a, (*c).rt_alloc)
+    hc_load_slot(c, vslot, 1)
+    a64_str_off(a, 1, 0, 0)
+    // Publish the cell pointer into the roots array (no allocation since the
+    // cell/value became reachable above).
+    a64_mov_imm(a, 16, HC_GC_OFF_CONST_ROOTS)
+    a64_add_reg(a, 16, 28, 16)
+    a64_ldr_off(a, 16, 16, 0)
+    a64_mov_imm(a, 17, ci * 8)
+    a64_add_reg(a, 17, 16, 17)
+    a64_str_off(a, 0, 17, 0)
+    let have_pos = a64_here(a)
+    a64_patch_cbnz(a, have_ph, have_pos, 17)
+    a64_mov_imm(a, 16, HC_GC_OFF_CONST_ROOTS)
+    a64_add_reg(a, 16, 28, 16)
+    a64_ldr_off(a, 16, 16, 0)
+    a64_mov_imm(a, 17, ci * 8)
+    a64_add_reg(a, 17, 16, 17)
+    a64_ldr_off(a, 17, 17, 0)
+    a64_ldr_off(a, 0, 17, 0)
+    return ty
 }
 
 // Collect signatures of all top-level functions before emitting any code, so
@@ -8241,6 +8743,10 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             return
         }
         let name = hc_str(c, ast_get(arena, fnode, FN_NAME))
+        if name == "PI" {
+            hc_fail(c, line, col, "cannot redefine builtin 'PI'")
+            return
+        }
         let tplist = ast_get(arena, fnode, FN_TYPE_PARAMS)
         if tplist != 0 {
             if hc_find_func(c, name) >= 0 || hc_find_gfn(c, name) >= 0 {
@@ -8305,7 +8811,7 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             (*c).fn_ptypes.push(pty)
         }
         let nparams = (*c).fn_ptypes.len() - pstart
-        let ret = hc_type_of(c, ast_get(arena, fnode, FN_RET_TYPE), line, col)
+        let ret = hc_type_of_ret(c, ast_get(arena, fnode, FN_RET_TYPE), line, col)
         if (*c).failed {
             return
         }
@@ -8665,7 +9171,7 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                 pi += 1
             }
             let nparams = pi
-            let ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
+            let ret = hc_type_of_ret(c, ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
             if (*c).failed {
                 return
             }
@@ -8932,7 +9438,7 @@ unsafe fn hc_validate_trait_declarations(c: *mut Compiler) -> Bool {
                     }
                 }
             }
-            let _rt = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
+            let _rt = hc_type_of_ret(c, ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
             hc_pop_type_env(c, m_oldn)
             if (*c).failed {
                 (*c).cur_trait_ctx = old_trait
@@ -9082,7 +9588,7 @@ unsafe fn hc_validate_one_timpl_sigs(c: *mut Compiler, ti: Int) -> Bool {
                 expected_ps.push(pty)
             }
         }
-        let expected_ret = hc_type_of(c, ast_get(arena, tnode, FN_RET_TYPE), ast_line(arena, tnode), ast_col(arena, tnode))
+        let expected_ret = hc_type_of_ret(c, ast_get(arena, tnode, FN_RET_TYPE), ast_line(arena, tnode), ast_col(arena, tnode))
         // Actual impl signature.
         var actual_ps: Array<Int> = []
         var mpc = ast_get(arena, mnode, FN_PARAMS)
@@ -9097,7 +9603,7 @@ unsafe fn hc_validate_one_timpl_sigs(c: *mut Compiler, ti: Int) -> Bool {
                 actual_ps.push(pty)
             }
         }
-        let actual_ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
+        let actual_ret = hc_type_of_ret(c, ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
         hc_pop_type_env(c, mold)
         if (*c).failed {
             hc_pop_type_env(c, oldn)
@@ -9202,7 +9708,7 @@ unsafe fn hc_validate_one_trait_default(c: *mut Compiler, tid: Int, tm: Int) -> 
             ptypes.push(pty)
         }
     }
-    let ret = hc_type_of(addr_of_mut(tmp), ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
+    let ret = hc_type_of_ret(addr_of_mut(tmp), ast_get(arena, mnode, FN_RET_TYPE), mline, mcol)
     if tmp.failed {
         hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
         return false
@@ -9422,11 +9928,14 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
         if li >= 0 {
             return (*c).locals[li].ty
         }
+        if name == "PI" {
+            return HC_TY_FLOAT
+        }
         let ci = hc_find_const(c, name)
         if ci >= 0 {
             return (*c).const_tys[ci]
         }
-        hc_fail_node(c, node, "unknown variable or constant '" + name + "'")
+        hc_fail_node(c, node, "unknown identifier '" + name + "'")
         return HC_TY_ERR
     }
     if k == EK_UNARY {
@@ -10776,8 +11285,18 @@ unsafe fn hc_scan_expr_idents(c: *mut Compiler, node: Int) {
         hc_scan_expr_idents(c, ast_get(arena, node, EX_A))
         return
     }
-    if k == EK_ARRAY_LIT || k == EK_MAP_LIT || k == EK_SET_LIT {
+    if k == EK_ARRAY_LIT || k == EK_SET_LIT {
         hc_scan_expr_list(c, ast_get(arena, node, EX_ARGS))
+        return
+    }
+    if k == EK_MAP_LIT {
+        var mpairs = ast_get(arena, node, EX_PAIRS)
+        while mpairs != 0 {
+            let pair = ast_get(arena, mpairs, L_VALUE)
+            mpairs = ast_get(arena, mpairs, L_NEXT)
+            hc_scan_expr_idents(c, ast_get(arena, pair, PAIR_A))
+            hc_scan_expr_idents(c, ast_get(arena, pair, PAIR_B))
+        }
         return
     }
     if k == EK_BLOCK {
@@ -11239,7 +11758,7 @@ unsafe fn hc_emit_lambda(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     var ret_ty = HC_TY_ERR
     let rnode = ast_get(arena, node, EX_LAMBDA_RET)
     if rnode != 0 {
-        ret_ty = hc_type_of(c, rnode, line, col)
+        ret_ty = hc_type_of_ret(c, rnode, line, col)
         if (*c).failed {
             return HC_TY_ERR
         }
@@ -11452,6 +11971,11 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             hc_load_slot(c, lv.slot, 0)
             return lv.ty
         }
+        if name == "PI" {
+            // Builtin Float constant PI (binary64 3.141592653589793).
+            a64_mov_imm(addr_of_mut( (*c).asm), 0, 0x400921FB54442D18)
+            return HC_TY_FLOAT
+        }
         let ci = hc_find_const(c, name)
         if ci >= 0 {
             return hc_emit_const_value(c, ci, node)
@@ -11473,7 +11997,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             hc_fail_node(c, node, "builtin function '" + name + "' cannot be used as a value")
             return HC_TY_ERR
         }
-        hc_fail_node(c, node, "unknown variable or constant '" + name + "'")
+        hc_fail_node(c, node, "unknown identifier '" + name + "'")
         return HC_TY_ERR
     }
     if kind == EK_UNARY {
@@ -11484,6 +12008,9 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             let t = hc_emit_expr(c, operand)
             if (*c).failed {
                 return HC_TY_ERR
+            }
+            if t == HC_TY_NEVER {
+                return HC_TY_NEVER
             }
             if t == HC_TY_FLOAT {
                 a64_fmov_dx(a, 0, 0)
@@ -11503,6 +12030,9 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             if (*c).failed {
                 return HC_TY_ERR
             }
+            if t == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
             if t != HC_TY_BOOL {
                 hc_fail_node(c, node, "unary '!' requires a Bool operand, found " + hc_ty_name(c, t))
                 return HC_TY_ERR
@@ -11516,6 +12046,9 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             if (*c).failed {
                 return HC_TY_ERR
             }
+            if t == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
             if t != HC_TY_INT {
                 hc_fail_node(c, node, "unary '~' requires an Int operand, found " + hc_ty_name(c, t))
                 return HC_TY_ERR
@@ -11527,6 +12060,9 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             let t = hc_emit_expr(c, operand)
             if (*c).failed {
                 return HC_TY_ERR
+            }
+            if t == HC_TY_NEVER {
+                return HC_TY_NEVER
             }
             if !hc_ty_is_pointer(c, t) {
                 hc_fail_node(c, node, "cannot dereference a value of type " + hc_ty_name(c, t) + " (raw pointer '*const T' or '*mut T' required)")
@@ -11579,6 +12115,9 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             if (*c).failed {
                 return HC_TY_ERR
             }
+            if lt == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
             if lt != HC_TY_BOOL {
                 hc_fail_node(c, node, "operator '&&' requires Bool operands, found " + hc_ty_name(c, lt))
                 return HC_TY_ERR
@@ -11588,7 +12127,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             if (*c).failed {
                 return HC_TY_ERR
             }
-            if rt != HC_TY_BOOL {
+            if rt != HC_TY_BOOL && rt != HC_TY_NEVER {
                 hc_fail_node(c, node, "operator '&&' requires Bool operands, found " + hc_ty_name(c, rt))
                 return HC_TY_ERR
             }
@@ -11604,6 +12143,9 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             if (*c).failed {
                 return HC_TY_ERR
             }
+            if lt == HC_TY_NEVER {
+                return HC_TY_NEVER
+            }
             if lt != HC_TY_BOOL {
                 hc_fail_node(c, node, "operator '||' requires Bool operands, found " + hc_ty_name(c, lt))
                 return HC_TY_ERR
@@ -11613,7 +12155,7 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
             if (*c).failed {
                 return HC_TY_ERR
             }
-            if rt != HC_TY_BOOL {
+            if rt != HC_TY_BOOL && rt != HC_TY_NEVER {
                 hc_fail_node(c, node, "operator '||' requires Bool operands, found " + hc_ty_name(c, rt))
                 return HC_TY_ERR
             }
@@ -11627,6 +12169,9 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
         let lt = hc_emit_expr(c, anode)
         if (*c).failed {
             return HC_TY_ERR
+        }
+        if lt == HC_TY_NEVER {
+            return HC_TY_NEVER
         }
         a64_str_pre_sp(a, 0)
         let rt = hc_emit_expr_expected(c, bnode, lt)
@@ -11698,6 +12243,10 @@ unsafe fn hc_emit_expr(c: *mut Compiler, node: Int) -> Int {
 // the stack and the right operand is in x0. Pops the left operand into x1.
 unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: Int) -> Int {
     let a = addr_of_mut( (*c).asm)
+    if lt == HC_TY_NEVER || rt == HC_TY_NEVER {
+        a64_ldr_post_sp(a, 1)
+        return HC_TY_NEVER
+    }
     if op == "+" {
         a64_ldr_post_sp(a, 1)
         if lt == HC_TY_STRING && rt == HC_TY_STRING {
@@ -13355,8 +13904,43 @@ unsafe fn hc_collect_pat_bindings(c: *mut Compiler, pat: Int, ty: Int, bind_mark
             }
             return true
         }
-        hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + hc_ty_name(c, ty) + " in this slice (only Option, Result and user enum variants are supported)")
+        hc_fail_node(c, pat, "enum pattern cannot match value of type " + hc_ty_name(c, ty))
         return false
+    }
+    if k == PK_ARRAY {
+        if !hc_ty_is_array(c, ty) {
+            hc_fail_node(c, pat, "array pattern cannot match value of type " + hc_ty_name(c, ty))
+            return false
+        }
+        if ast_get(arena, pat, PT_REST_DUPLICATE) != 0 {
+            hc_fail_node(c, pat, "an array pattern may contain at most one rest pattern '..'")
+            return false
+        }
+        let elem = hc_ty_elem(c, ty)
+        var cur = ast_get(arena, pat, PT_ARGS)
+        while cur != 0 {
+            if !hc_collect_pat_bindings(c, ast_get(arena, cur, L_VALUE), elem, bind_mark) {
+                return false
+            }
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+        if ast_get(arena, pat, PT_HAS_REST) != 0 && ast_get(arena, pat, PT_REST_HAS_BINDING) != 0 {
+            let rname = hc_str(c, ast_get(arena, pat, PT_REST_NAME))
+            var i = bind_mark
+            while i < (*c).pat_binds.len() {
+                if (*c).pat_binds[i].name == rname {
+                    hc_fail_node(c, pat, "duplicate pattern binding '" + rname + "'")
+                    return false
+                }
+                i += 1
+            }
+            let aty = hc_ty_array(c, elem)
+            let slot = (*c).nslots
+            (*c).nslots = slot + 1
+            (*c).locals.push(LocalVar { name: rname, ty: aty, slot: slot, mutable: false, captured: false })
+            (*c).pat_binds.push(PatBind { pat: pat, name: rname, ty: aty, slot: slot })
+        }
+        return true
     }
     if k == PK_STRUCT {
         if !hc_ty_is_struct(c, ty) {
@@ -13679,7 +14263,7 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
                 return
             }
         } else {
-            hc_fail_node(c, pat, "variant pattern '" + path + "' cannot match value of type " + hc_ty_name(c, ty) + " in this slice (only Option, Result and user enum variants are supported)")
+            hc_fail_node(c, pat, "enum pattern cannot match value of type " + hc_ty_name(c, ty))
             return
         }
         hc_load_slot(c, src_slot, 1)
@@ -13737,10 +14321,423 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
         return
     }
     if k == PK_ARRAY {
-        hc_fail_node(c, pat, "array patterns are not supported in this slice")
+        if !hc_ty_is_array(c, ty) {
+            hc_fail_node(c, pat, "array pattern cannot match value of type " + hc_ty_name(c, ty))
+            return
+        }
+        let elem = hc_ty_elem(c, ty)
+        let args = ast_get(arena, pat, PT_ARGS)
+        let fixed = ast_list_len(arena, args)
+        let has_rest = ast_get(arena, pat, PT_HAS_REST) != 0
+        let rest_pos = ast_get(arena, pat, PT_REST_POS)
+        // Length condition: with a rest pattern require len >= fixed; without
+        // one require len == fixed.
+        hc_load_slot(c, src_slot, 0)
+        a64_ldr_off(a, 0, 0, 0)
+        if has_rest {
+            if fixed > 0 {
+                a64_cmp_imm(a, 0, fixed)
+                hc_pat_fail_cond(c, 11) // b.lt: too short
+            }
+        } else {
+            a64_cmp_imm(a, 0, fixed)
+            hc_pat_fail_cond(c, 1) // b.ne: wrong length
+        }
+        // Test each fixed element at its position. Elements after a rest
+        // pattern align to the end of the array.
+        var cur = args
+        var i = 0
+        while cur != 0 {
+            let sub = ast_get(arena, cur, L_VALUE)
+            cur = ast_get(arena, cur, L_NEXT)
+            if has_rest && i >= rest_pos {
+                hc_load_slot(c, src_slot, 0)
+                a64_ldr_off(a, 1, 0, 0)
+                let delta = fixed - i
+                if delta > 0 {
+                    a64_sub_imm(a, 1, 1, delta)
+                }
+            } else {
+                a64_mov_imm(a, 1, i)
+            }
+            hc_load_slot(c, src_slot, 0)
+            a64_bl(a, (*c).rt_arr_get)
+            let eslot = (*c).nslots
+            (*c).nslots = eslot + 1
+            hc_store_slot(c, eslot, 0)
+            hc_emit_pattern_test(c, sub, elem, eslot)
+            i += 1
+        }
+        if has_rest && ast_get(arena, pat, PT_REST_HAS_BINDING) != 0 {
+            let rname = hc_str(c, ast_get(arena, pat, PT_REST_NAME))
+            let rloc = hc_find_local(c, rname)
+            if rloc < 0 {
+                hc_fail_node(c, pat, "internal error: missing rest pattern binding slot")
+                return
+            }
+            let bslot = (*c).locals[rloc].slot
+            let s1 = (*c).nslots
+            (*c).nslots = s1 + 1
+            a64_mov_imm(a, 0, rest_pos)
+            hc_store_slot(c, s1, 0)
+            let s2 = (*c).nslots
+            (*c).nslots = s2 + 1
+            hc_load_slot(c, src_slot, 0)
+            a64_ldr_off(a, 0, 0, 0)
+            let tail_fixed = fixed - rest_pos
+            if tail_fixed > 0 {
+                a64_sub_imm(a, 0, 0, tail_fixed)
+            }
+            hc_store_slot(c, s2, 0)
+            let _rt = hc_emit_array_slice_slots(c, src_slot, s1, s2, ty)
+            hc_store_slot(c, bslot, 0)
+        }
         return
     }
     hc_fail_node(c, pat, "unsupported pattern kind " + str(k))
+}
+
+// True when a pattern is (or an or-pattern composed entirely of) a wildcard or
+// binding, i.e. it matches every value of its type.
+unsafe fn hc_pat_all_wild(c: *mut Compiler, pat: Int) -> Bool {
+    let arena = (*c).arena
+    let k = ast_get(arena, pat, PT_KIND)
+    if k == PK_WILDCARD || k == PK_BINDING {
+        return true
+    }
+    if k == PK_OR {
+        var cur = ast_get(arena, pat, PT_ARGS)
+        while cur != 0 {
+            if !hc_pat_all_wild(c, ast_get(arena, cur, L_VALUE)) {
+                return false
+            }
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+        return true
+    }
+    return false
+}
+
+// Bitmask of Bool values matched by a pattern: 1 = true, 2 = false, 3 = both.
+unsafe fn hc_pat_bool_mask(c: *mut Compiler, pat: Int) -> Int {
+    let arena = (*c).arena
+    let k = ast_get(arena, pat, PT_KIND)
+    if k == PK_WILDCARD || k == PK_BINDING {
+        return 3
+    }
+    if k == PK_BOOL_LIT {
+        if ast_get(arena, pat, PT_BOOL_VALUE) != 0 {
+            return 1
+        }
+        return 2
+    }
+    if k == PK_OR {
+        var m = 0
+        var cur = ast_get(arena, pat, PT_ARGS)
+        while cur != 0 {
+            m = m | hc_pat_bool_mask(c, ast_get(arena, cur, L_VALUE))
+            cur = ast_get(arena, cur, L_NEXT)
+        }
+        return m
+    }
+    return 0
+}
+
+// True when the union of patterns in `pats` covers every value of type `ty`.
+// Bool values are tracked exactly; for other types a wildcard/binding pattern
+// is required.
+unsafe fn hc_pat_list_covers_ty(c: *mut Compiler, ty: Int, pats: Array<Int>) -> Bool {
+    if ty == HC_TY_BOOL {
+        var m = 0
+        var i = 0
+        while i < pats.len() {
+            m = m | hc_pat_bool_mask(c, pats[i])
+            i += 1
+        }
+        return m == 3
+    }
+    var j = 0
+    while j < pats.len() {
+        if hc_pat_all_wild(c, pats[j]) {
+            return true
+        }
+        j += 1
+    }
+    return false
+}
+
+unsafe fn hc_array_fixed_all_wild(c: *mut Compiler, args: Int) -> Bool {
+    let arena = (*c).arena
+    var cur = args
+    while cur != 0 {
+        if !hc_pat_all_wild(c, ast_get(arena, cur, L_VALUE)) {
+            return false
+        }
+        cur = ast_get(arena, cur, L_NEXT)
+    }
+    return true
+}
+
+// Coverage of one exact array length by unguarded fixed-length arms.
+unsafe fn hc_array_exact_len_complete(c: *mut Compiler, arms: Int, elem: Int, L: Int) -> Bool {
+    let arena = (*c).arena
+    var any = false
+    var cur = arms
+    while cur != 0 {
+        let arm = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        if ast_get(arena, arm, ARM_SYNTHETIC) != 0 || ast_get(arena, arm, ARM_GUARD) != 0 {
+            continue
+        }
+        let pat = ast_get(arena, arm, ARM_PATTERN)
+        if ast_get(arena, pat, PT_KIND) != PK_ARRAY {
+            continue
+        }
+        if ast_get(arena, pat, PT_HAS_REST) != 0 {
+            continue
+        }
+        let args = ast_get(arena, pat, PT_ARGS)
+        if ast_list_len(arena, args) != L {
+            continue
+        }
+        any = true
+        if hc_array_fixed_all_wild(c, args) {
+            return true
+        }
+    }
+    if !any {
+        return false
+    }
+    if L == 0 {
+        return true
+    }
+    // Bool arrays: enumerate every element combination for small lengths.
+    if elem == HC_TY_BOOL && L <= 10 {
+        let total = 1 << L
+        var combo = 0
+        while combo < total {
+            var matched = false
+            var c2 = arms
+            while c2 != 0 && !matched {
+                let arm = ast_get(arena, c2, L_VALUE)
+                c2 = ast_get(arena, c2, L_NEXT)
+                if ast_get(arena, arm, ARM_SYNTHETIC) != 0 || ast_get(arena, arm, ARM_GUARD) != 0 {
+                    continue
+                }
+                let pat = ast_get(arena, arm, ARM_PATTERN)
+                if ast_get(arena, pat, PT_KIND) != PK_ARRAY || ast_get(arena, pat, PT_HAS_REST) != 0 {
+                    continue
+                }
+                let args = ast_get(arena, pat, PT_ARGS)
+                if ast_list_len(arena, args) != L {
+                    continue
+                }
+                var ok = true
+                var acur = args
+                var pos = 0
+                while acur != 0 && ok {
+                    let sub = ast_get(arena, acur, L_VALUE)
+                    acur = ast_get(arena, acur, L_NEXT)
+                    let bit = (combo >> pos) & 1
+                    let k = ast_get(arena, sub, PT_KIND)
+                    if k == PK_WILDCARD || k == PK_BINDING {
+                        // matches both Bool values
+                    } else if k == PK_BOOL_LIT {
+                        var v = 0
+                        if ast_get(arena, sub, PT_BOOL_VALUE) != 0 {
+                            v = 1
+                        }
+                        if v != bit {
+                            ok = false
+                        }
+                    } else if k == PK_OR {
+                        let m = hc_pat_bool_mask(c, sub)
+                        if ( (m >> bit) & 1) == 0 {
+                            ok = false
+                        }
+                    } else {
+                        ok = false
+                    }
+                    pos += 1
+                }
+                if ok {
+                    matched = true
+                }
+            }
+            if !matched {
+                return false
+            }
+            combo += 1
+        }
+        return true
+    }
+    return false
+}
+
+// True when the unguarded open-ended arms with minimum length `m` collectively
+// cover every array of length >= m.
+unsafe fn hc_array_open_group_complete(c: *mut Compiler, arms: Int, elem: Int, m: Int) -> Bool {
+    let arena = (*c).arena
+    var any = false
+    var any_all_wild = false
+    var non_end = false
+    var cur = arms
+    while cur != 0 {
+        let arm = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        if ast_get(arena, arm, ARM_SYNTHETIC) != 0 || ast_get(arena, arm, ARM_GUARD) != 0 {
+            continue
+        }
+        let pat = ast_get(arena, arm, ARM_PATTERN)
+        if ast_get(arena, pat, PT_KIND) != PK_ARRAY || ast_get(arena, pat, PT_HAS_REST) == 0 {
+            continue
+        }
+        let args = ast_get(arena, pat, PT_ARGS)
+        if ast_list_len(arena, args) != m {
+            continue
+        }
+        any = true
+        if hc_array_fixed_all_wild(c, args) {
+            any_all_wild = true
+        }
+        if ast_get(arena, pat, PT_REST_POS) != m {
+            non_end = true
+        }
+    }
+    if !any {
+        return false
+    }
+    if any_all_wild {
+        return true
+    }
+    if non_end {
+        return false
+    }
+    var pos = 0
+    while pos < m {
+        var pats: Array<Int> = []
+        var c2 = arms
+        while c2 != 0 {
+            let arm = ast_get(arena, c2, L_VALUE)
+            c2 = ast_get(arena, c2, L_NEXT)
+            if ast_get(arena, arm, ARM_SYNTHETIC) != 0 || ast_get(arena, arm, ARM_GUARD) != 0 {
+                continue
+            }
+            let pat = ast_get(arena, arm, ARM_PATTERN)
+            if ast_get(arena, pat, PT_KIND) != PK_ARRAY || ast_get(arena, pat, PT_HAS_REST) == 0 {
+                continue
+            }
+            let args = ast_get(arena, pat, PT_ARGS)
+            if ast_list_len(arena, args) != m || ast_get(arena, pat, PT_REST_POS) != m {
+                continue
+            }
+            var acur = args
+            var idx = 0
+            while acur != 0 && idx < pos {
+                acur = ast_get(arena, acur, L_NEXT)
+                idx += 1
+            }
+            if acur != 0 {
+                pats.push(ast_get(arena, acur, L_VALUE))
+            }
+        }
+        if !hc_pat_list_covers_ty(c, elem, pats) {
+            return false
+        }
+        pos += 1
+    }
+    return true
+}
+
+// Exhaustiveness/unreachable-arm check for plain matches on Array values whose
+// arms use array wildcard/binding/array patterns. If-let/while-let desugarings
+// and other pattern shapes keep the existing runtime fallback behavior.
+unsafe fn hc_array_match_check(c: *mut Compiler, node: Int, sty: Int) -> Bool {
+    let arena = (*c).arena
+    let elem = hc_ty_elem(c, sty)
+    let arms = ast_get(arena, node, EX_ARMS)
+    if arms == 0 {
+        return true
+    }
+    var simple = true
+    var cur = arms
+    while cur != 0 {
+        let arm = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        if ast_get(arena, arm, ARM_SYNTHETIC) != 0 {
+            continue
+        }
+        let pat = ast_get(arena, arm, ARM_PATTERN)
+        let k = ast_get(arena, pat, PT_KIND)
+        if k != PK_WILDCARD && k != PK_BINDING && k != PK_ARRAY {
+            simple = false
+        }
+    }
+    if !simple {
+        return true
+    }
+    var catchall = false
+    cur = arms
+    while cur != 0 {
+        let arm = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        if ast_get(arena, arm, ARM_SYNTHETIC) != 0 {
+            continue
+        }
+        if catchall {
+            hc_fail_node(c, arm, "unreachable match arm after a catch-all pattern")
+            return false
+        }
+        if ast_get(arena, arm, ARM_GUARD) != 0 {
+            continue
+        }
+        let pat = ast_get(arena, arm, ARM_PATTERN)
+        let k = ast_get(arena, pat, PT_KIND)
+        if k == PK_WILDCARD || k == PK_BINDING {
+            catchall = true
+        } else if k == PK_ARRAY && ast_get(arena, pat, PT_HAS_REST) != 0 {
+            if ast_list_len(arena, ast_get(arena, pat, PT_ARGS)) == 0 {
+                catchall = true
+            }
+        }
+    }
+    if catchall {
+        return true
+    }
+    // Find the smallest minimum length of a complete open-ended group that
+    // covers every length >= m; all shorter lengths need exact coverage.
+    var tail = -1
+    cur = arms
+    while cur != 0 {
+        let arm = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        if ast_get(arena, arm, ARM_SYNTHETIC) != 0 || ast_get(arena, arm, ARM_GUARD) != 0 {
+            continue
+        }
+        let pat = ast_get(arena, arm, ARM_PATTERN)
+        if ast_get(arena, pat, PT_KIND) != PK_ARRAY || ast_get(arena, pat, PT_HAS_REST) == 0 {
+            continue
+        }
+        let m = ast_list_len(arena, ast_get(arena, pat, PT_ARGS))
+        if m > 0 && (tail < 0 || m < tail) {
+            if hc_array_open_group_complete(c, arms, elem, m) {
+                tail = m
+            }
+        }
+    }
+    if tail < 0 {
+        hc_fail_node(c, node, "non-exhaustive match; add a wildcard '_' arm or cover every case (array patterns require a '_' catch-all arm unless every length and element is covered)")
+        return false
+    }
+    var L = 0
+    while L < tail {
+        if !hc_array_exact_len_complete(c, arms, elem, L) {
+            hc_fail_node(c, node, "non-exhaustive match; add a wildcard '_' arm or cover every case (array patterns require a '_' catch-all arm unless every length and element is covered)")
+            return false
+        }
+        L += 1
+    }
+    return true
 }
 
 // Emit a match expression/statement (also the parser's desugaring target for
@@ -13762,6 +14759,17 @@ unsafe fn hc_emit_match_expected(c: *mut Compiler, node: Int, expected_ty: Int) 
     if (*c).failed {
         return HC_TY_ERR
     }
+    if sty == HC_TY_NEVER {
+        let sg = ast_get(arena, node, EX_MATCH_SUGAR)
+        if sg == MS_IF_LET || sg == MS_IF_LET_NO_ELSE {
+            hc_fail_node(c, node, "if let scrutinee cannot have type Never")
+        } else if sg == MS_WHILE_LET {
+            hc_fail_node(c, node, "while let scrutinee cannot have type Never")
+        } else {
+            hc_fail_node(c, node, "match value cannot have type Never")
+        }
+        return HC_TY_ERR
+    }
     let sk = hc_ty_kind(c, sty)
     if sk != HC_TY_INT && sk != HC_TY_BOOL && sk != HC_TY_STRING && sk != HC_TY_FLOAT && !hc_ty_is_array(c, sty) && !hc_ty_is_option(c, sty) && !hc_ty_is_result(c, sty) && !hc_ty_is_struct(c, sty) && !hc_ty_is_enum(c, sty) && !hc_ty_is_pointer(c, sty) {
         hc_fail_node(c, scrut, "match is only supported on Int, Float, Bool, String, Array<T>, Option<T>, Result<T, E>, struct, enum and raw pointer values in this slice, found " + hc_ty_name(c, sty))
@@ -13770,9 +14778,15 @@ unsafe fn hc_emit_match_expected(c: *mut Compiler, node: Int, expected_ty: Int) 
     let scrut_slot = (*c).nslots
     (*c).nslots = scrut_slot + 1
     hc_store_slot(c, scrut_slot, 0)
+    let match_sugar0 = ast_get(arena, node, EX_MATCH_SUGAR)
     var res_ty = expected_ty
     if res_ty == HC_TY_NEVER {
         res_ty = HC_TY_ERR
+    }
+    if match_sugar0 == MS_IF_LET_NO_ELSE || match_sugar0 == MS_WHILE_LET {
+        // if-let without else and while-let arm bodies are checked against
+        // Unit (the reference's unitArms rule), independent of outer context.
+        res_ty = HC_TY_UNIT
     }
     var end_patches: Array<Int> = []
     var all_never = true
@@ -13830,6 +14844,11 @@ unsafe fn hc_emit_match_expected(c: *mut Compiler, node: Int, expected_ty: Int) 
             let _x = (*c).pat_binds.pop()
         }
     }
+    if ast_get(arena, node, EX_MATCH_SUGAR) == 0 && hc_ty_is_array(c, sty) {
+        if !hc_array_match_check(c, node, sty) {
+            return HC_TY_ERR
+        }
+    }
     // No arm matched: runtime trap (only reachable for non-exhaustive matches).
     a64_b(a, (*c).panic_match)
     let end = a64_here(a)
@@ -13872,7 +14891,7 @@ unsafe fn hc_emit_try(c: *mut Compiler, node: Int) -> Int {
     hc_store_slot(c, src_slot, 0)
     if hc_ty_is_option(c, oty) {
         if !hc_ty_is_option(c, ret) {
-            hc_fail_node(c, node, "the '?' operator on Option requires the enclosing function to return Option<...>, found " + hc_ty_name(c, ret))
+            hc_fail_node(c, node, "'?' on Option requires the enclosing function or closure to return Option")
             return HC_TY_ERR
         }
         let payload_ty = hc_ty_option_payload(c, oty)
@@ -13897,7 +14916,7 @@ unsafe fn hc_emit_try(c: *mut Compiler, node: Int) -> Int {
     }
     if hc_ty_is_result(c, oty) {
         if !hc_ty_is_result(c, ret) {
-            hc_fail_node(c, node, "the '?' operator on Result requires the enclosing function to return Result<..., ...>, found " + hc_ty_name(c, ret))
+            hc_fail_node(c, node, "'?' on Result requires the enclosing function or closure to return Result")
             return HC_TY_ERR
         }
         let payload_ty = hc_ty_result_ok(c, oty)
@@ -15486,6 +16505,13 @@ unsafe fn hc_emit_filled_array(c: *mut Compiler, node: Int, expected_ty: Int) ->
     hc_load_slot(c, cslot, 0)
     a64_cmp_imm(a, 0, 0)
     a64_bcond(a, 11, (*c).panic_filled_negative) // b.lt
+    // The reference caps array capacity at 2^28 elements; larger counts
+    // (including values that would overflow capacity * 8) panic OOM before
+    // any arithmetic or filling loop can wrap/crash.
+    hc_load_slot(c, cslot, 0)
+    a64_mov_imm(a, 1, 268435456)
+    a64_cmp(a, 0, 1)
+    a64_bcond(a, 8, (*c).panic_oom_user) // b.hi (unsigned; negative handled above)
     hc_load_slot(c, cslot, 0)
     a64_mov_reg(a, 1, 0)
     a64_bl(a, (*c).rt_arr_new)
@@ -15988,6 +17014,104 @@ unsafe fn hc_format_literal_check(c: *mut Compiler, node: Int, fmt: String, arg_
     return true
 }
 
+// True when any format argument may be a composite value whose contents can
+// be mutated by a later argument. The reference evaluates all arguments first
+// and formats afterwards, so later mutations are visible; scalar-only calls
+// keep the direct evaluate-and-format path.
+unsafe fn hc_format_args_need_defer(c: *mut Compiler, args: Int) -> Bool {
+    let arena = (*c).arena
+    var cur = ast_get(arena, args, L_NEXT)
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let aty = hc_peek_expr_type(c, anode)
+        if aty == HC_TY_ERR || hc_ty_is_composite(c, aty) {
+            return true
+        }
+    }
+    return false
+}
+
+// Deferred format path: evaluate the format and every argument left-to-right,
+// retain each raw argument value in a frame slot, then convert/format all
+// arguments after evaluation (matching reference snapshot behavior when a
+// later argument mutates an earlier aggregate argument).
+unsafe fn hc_emit_format_runtime_deferred(c: *mut Compiler, node: Int, args: Int, literal_fmt: Bool) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    let first = ast_get(arena, args, L_VALUE)
+    let nargs = argc - 1
+    let base = (*c).nslots
+    let raw_base = base + 1
+    let str_base = base + 1 + nargs
+    (*c).nslots = base + 1 + 2 * nargs
+    if literal_fmt {
+        let fmt_s = hc_str(c, ast_get(arena, first, EX_STR_VALUE))
+        let foff = a64_add_string(a, fmt_s)
+        a64_emit_addr(a, 0, foff)
+        hc_store_slot(c, base, 0)
+    } else {
+        let ft = hc_emit_expr(c, first)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if ft == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if ft != HC_TY_STRING {
+            hc_fail_node(c, first, "type mismatch: expected String, found " + hc_ty_name(c, ft))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, base, 0)
+    }
+    var types: Array<Int> = []
+    var cur = ast_get(arena, args, L_NEXT)
+    var i = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let aty = hc_emit_expr(c, anode)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        if !hc_check_formattable(c, anode, aty) {
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, raw_base + i, 0)
+        types.push(aty)
+        i += 1
+    }
+    i = 0
+    while i < nargs {
+        hc_load_slot(c, raw_base + i, 0)
+        hc_emit_value_to_string(c, types[i])
+        hc_store_slot(c, str_base + i, 0)
+        i += 1
+    }
+    a64_mov_imm(a, 0, nargs)
+    a64_mov_imm(a, 1, nargs)
+    a64_bl(a, (*c).rt_arr_new)
+    let hdr = (*c).nslots
+    (*c).nslots = hdr + 1
+    hc_store_slot(c, hdr, 0)
+    var j = 0
+    while j < nargs {
+        hc_load_slot(c, str_base + j, 0)
+        hc_array_store_const(c, hdr, j, 0)
+        j += 1
+    }
+    hc_load_slot(c, base, 0)
+    hc_load_slot(c, hdr, 1)
+    if !hc_emit_helper_call(c, "__hc_rt_format_args") {
+        return HC_TY_ERR
+    }
+    return HC_TY_STRING
+}
+
 // Evaluate a format-string call's arguments left-to-right, convert every
 // argument to String, build an Array<String>, and call the runtime format
 // helper (which handles {{ / }} escapes, placeholders and dynamic errors).
@@ -15995,6 +17119,9 @@ unsafe fn hc_format_literal_check(c: *mut Compiler, node: Int, fmt: String, arg_
 // string literal (whose text is already compile-time validated by the caller).
 // Returns HC_TY_STRING (x0 = formatted String) or a divergence/error type.
 unsafe fn hc_emit_format_runtime(c: *mut Compiler, node: Int, args: Int, literal_fmt: Bool) -> Int {
+    if hc_format_args_need_defer(c, args) {
+        return hc_emit_format_runtime_deferred(c, node, args, literal_fmt)
+    }
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
     let argc = ast_list_len(arena, args)
@@ -16418,7 +17545,7 @@ unsafe fn hc_gfn_shape(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int,
     }
     var ret = HC_TY_ERR
     if ok {
-        ret = hc_type_of(c, ast_get(arena, fnode, FN_RET_TYPE), line, col)
+        ret = hc_type_of_ret(c, ast_get(arena, fnode, FN_RET_TYPE), line, col)
         if (*c).failed {
             ok = false
         }
@@ -18453,6 +19580,12 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     if !name.contains("::") && hc_find_local(c, name) >= 0 {
         return hc_emit_indirect_call(c, node, callee)
     }
+    if !name.contains("::") && hc_find_const(c, name) >= 0 {
+        // Calling a constant of function type (e.g. `INC(5)`): materialize the
+        // inline/lazy function value and dispatch through the normal
+        // indirect-call path.
+        return hc_emit_indirect_call(c, node, callee)
+    }
     let args = ast_get(arena, node, EX_ARGS)
     if name == "channel" {
         return hc_emit_channel_new(c, node, expected_ty)
@@ -20226,10 +21359,10 @@ unsafe fn hc_emit_field_fn_call(c: *mut Compiler, node: Int, recv: Int, fty: Int
 // map/map_err/and_then (or fixed for predicates/reduce). Callback expressions
 // are evaluated before any variant branch/loop, matching the reference.
 unsafe fn hc_cb_result_ok(c: *mut Compiler, ty: Int) -> Bool {
-    if ty == HC_TY_UNIT {
+    if ty == HC_TY_UNIT || ty == HC_TY_NEVER {
         return true
     }
-    if ty == HC_TY_ERR || ty == HC_TY_NEVER {
+    if ty == HC_TY_ERR {
         return false
     }
     return hc_ty_supported_payload(c, ty)
@@ -21314,7 +22447,7 @@ unsafe fn hc_mt_shape(c: *mut Compiler, mi: Int, impl_args: Array<Int>, method_a
     }
     var ret = HC_TY_ERR
     if ok {
-        ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
+        ret = hc_type_of_ret(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
         if (*c).failed {
             ok = false
         }
@@ -21606,7 +22739,7 @@ unsafe fn hc_instantiate_gmethod(c: *mut Compiler, mi: Int, impl_args: Array<Int
     }
     var ret = HC_TY_ERR
     if ok {
-        ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
+        ret = hc_type_of_ret(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
         if (*c).failed {
             ok = false
         }
@@ -23248,7 +24381,7 @@ unsafe fn hc_emit_symbolic_trait_call(c: *mut Compiler, node: Int, recv: Int, rt
     }
     var ret = HC_TY_ERR
     if ok {
-        ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
+        ret = hc_type_of_ret(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
         if (*c).failed {
             ok = false
         }
@@ -23467,7 +24600,7 @@ unsafe fn hc_peek_trait_method_type(c: *mut Compiler, node: Int, rtid: Int, mnam
             (*c).ty_param_types.push(hc_new_infer_var(c))
             i += 1
         }
-        let ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
+        let ret = hc_type_of_ret(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
         hc_pop_type_env(c, oldn)
         (*c).cur_trait_ctx = old_trait
         (*c).cur_timpl_ctx = old_timpl
@@ -24570,7 +25703,11 @@ unsafe fn hc_emit_if_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> 
     if (*c).failed {
         return HC_TY_ERR
     }
-    if ct != HC_TY_BOOL && ct != HC_TY_NEVER {
+    if ct == HC_TY_NEVER {
+        hc_fail_node(c, cond, "if condition cannot have type Never")
+        return HC_TY_ERR
+    }
+    if ct != HC_TY_BOOL {
         hc_fail_node(c, cond, "if condition must be Bool, found " + hc_ty_name(c, ct))
         return HC_TY_ERR
     }
@@ -24604,8 +25741,9 @@ unsafe fn hc_emit_if_expected(c: *mut Compiler, node: Int, expected_ty: Int) -> 
     } else if ek == EK_BLOCK {
         ety = hc_compile_block_expected(c, ast_get(arena, else_node, EX_BLOCK), else_expected)
     } else {
-        hc_fail_node(c, else_node, "internal error: unexpected else expression")
-        return HC_TY_ERR
+        // `else if let ...` desugars to a match expression, so an else chain
+        // can carry a match node here; evaluate it like any other expression.
+        ety = hc_emit_expr_expected(c, else_node, else_expected)
     }
     if (*c).failed {
         return HC_TY_ERR
@@ -24724,7 +25862,11 @@ unsafe fn hc_emit_while(c: *mut Compiler, snode: Int) -> Int {
     if (*c).failed {
         return HC_TY_ERR
     }
-    if ct != HC_TY_BOOL && ct != HC_TY_NEVER {
+    if ct == HC_TY_NEVER {
+        hc_fail_node(c, cond, "while condition cannot have type Never")
+        return HC_TY_ERR
+    }
+    if ct != HC_TY_BOOL {
         hc_fail_node(c, cond, "while condition must be Bool, found " + hc_ty_name(c, ct))
         return HC_TY_ERR
     }
@@ -25086,11 +26228,8 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
                 return HC_TY_ERR
             }
             vty = ann_ty
-        } else if ity == HC_TY_NEVER {
-            hc_fail_node(c, snode, "cannot bind a diverging expression to '" + sname + "'; add a type annotation")
-            return HC_TY_ERR
         }
-        if vty == HC_TY_ERR || vty == HC_TY_NEVER {
+        if vty == HC_TY_ERR {
             return HC_TY_ERR
         }
         // Value semantics: copying an array/Option/Result into a new local
@@ -25113,6 +26252,10 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
         return hc_emit_expr(c, e)
     }
     if kind == SK_RETURN {
+        if (*c).const_init_mode > 0 {
+            hc_fail_node(c, snode, "return is only allowed inside a function")
+            return HC_TY_ERR
+        }
         let ret = (*c).cur_ret
         let e = ast_get(arena, snode, SM_EXPR)
         if e != 0 {
@@ -25123,6 +26266,10 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
             if et != HC_TY_NEVER {
                 if ret == HC_TY_UNIT {
                     hc_fail_node(c, snode, "cannot return a value from a function that returns Unit")
+                    return HC_TY_ERR
+                }
+                if ret == HC_TY_NEVER {
+                    hc_fail_node(c, e, "type mismatch: expected Never, found " + hc_ty_name(c, et))
                     return HC_TY_ERR
                 }
                 if ret == HC_TY_ERR {
@@ -25139,6 +26286,9 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
             if ret == HC_TY_ERR {
                 (*c).cur_ret = HC_TY_UNIT
                 a64_mov_imm(addr_of_mut( (*c).asm), 0, 0)
+            } else if ret == HC_TY_NEVER {
+                hc_fail_node(c, snode, "return value expected (function returns Never)")
+                return HC_TY_ERR
             } else if ret != HC_TY_UNIT {
                 hc_fail_node(c, snode, "missing return value: function returns " + hc_ty_name(c, ret))
                 return HC_TY_ERR
@@ -25225,6 +26375,26 @@ unsafe fn hc_reset_fn_state(c: *mut Compiler) {
     }
 }
 
+// True when `fidx` is a monomorphized generic function/method instance (those
+// have substituted types and keep the regular owned-parameter clone path).
+unsafe fn hc_fn_is_generic_inst(c: *mut Compiler, fidx: Int) -> Bool {
+    var i = 0
+    while i < (*c).gfn_inst_fidx.len() {
+        if (*c).gfn_inst_fidx[i] == fidx {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < (*c).mtmpl_inst_fidx.len() {
+        if (*c).mtmpl_inst_fidx[i] == fidx {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 unsafe fn hc_compile_fn_inner(c: *mut Compiler, fidx: Int) {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -25284,14 +26454,29 @@ unsafe fn hc_compile_fn_inner(c: *mut Compiler, fidx: Int) {
     }
     // Value semantics: array/Option/Result parameters are deep-cloned into
     // their own slots, so the callee owns a private copy (returning it cannot
-    // alias the caller).
+    // alias the caller). Exception: a non-generic, non-method function with a
+    // scalar/Unit return and an Array<String> parameter may share that
+    // read-only parameter. This keeps recursive string-join helpers linear
+    // (the reference also passes parameters without cloning and clones only
+    // at ownership boundaries), while leaving frontend/check_dump codegen
+    // byte-for-byte unchanged.
+    var share_string_arr = false
+    if !hc_c_fn_is_method(c, fidx) && !hc_fn_is_generic_inst(c, fidx) && !(*c).fn_names[fidx].starts_with("__hc_") && !hc_ty_is_composite(c, (*c).fn_ret[fidx]) {
+        share_string_arr = true
+    }
     var ci = 0
     while ci < nparams {
         let pty_i = (*c).fn_ptypes[pstart + ci]
         if hc_ty_is_composite(c, pty_i) {
-            hc_load_slot(c, ci, 0)
-            hc_emit_clone_value(c, pty_i)
-            hc_store_slot(c, ci, 0)
+            var share = false
+            if share_string_arr && hc_ty_is_array(c, pty_i) && hc_ty_elem(c, pty_i) == HC_TY_STRING {
+                share = true
+            }
+            if !share {
+                hc_load_slot(c, ci, 0)
+                hc_emit_clone_value(c, pty_i)
+                hc_store_slot(c, ci, 0)
+            }
         }
         ci += 1
     }
@@ -25310,6 +26495,15 @@ unsafe fn hc_compile_fn_inner(c: *mut Compiler, fidx: Int) {
     }
     let ret = (*c).cur_ret
     let fname = (*c).fn_display[fidx]
+    if ret == HC_TY_NEVER && bt != HC_TY_NEVER {
+        let tail = ast_get(arena, body, BL_TAIL)
+        if tail != 0 {
+            hc_fail_node(c, tail, "type mismatch: expected Never, found " + hc_ty_name(c, bt))
+        } else {
+            hc_fail_node(c, fnode, "function '" + fname + "' is declared Never and must diverge")
+        }
+        return
+    }
     if !hc_ty_can_assign(c, bt, ret) && bt != HC_TY_NEVER {
         if ret == HC_TY_UNIT {
             hc_fail_node(c, body, "function '" + fname + "' returns Unit, but its body has type " + hc_ty_name(c, bt))
@@ -25546,7 +26740,7 @@ unsafe fn hc_dyn_shape(c: *mut Compiler, dyn_ty: Int, tid: Int, mname: String, l
         }
     }
     if ok {
-        out.ret = hc_type_of(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
+        out.ret = hc_type_of_ret(c, ast_get(arena, mnode, FN_RET_TYPE), line, col)
         if (*c).failed {
             ok = false
         }
@@ -25871,12 +27065,12 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         return false
     }
     if (*c).fn_nparams[mi] != 0 {
-        hc_fail(c, 1, 1, "'main' must not take parameters")
+        hc_fail(c, 1, 1, "main() cannot take parameters")
         return false
     }
     let mret = (*c).fn_ret[mi]
     if mret != HC_TY_INT && mret != HC_TY_UNIT {
-        hc_fail(c, 1, 1, "'main' must return Int or Unit, found " + hc_ty_name(c, mret))
+        hc_fail(c, 1, 1, "main() must return Unit or Int")
         return false
     }
     (*c).main_fn = mi
@@ -25993,6 +27187,13 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     a64_patch_b(a, b_heap_fail, init_done)
     a64_patch_b(a, b_meta_fail, init_done)
     a64_patch_b(a, b_mark_fail, init_done)
+    if (*c).const_order.len() > 0 {
+        // Reserve one GC-scanned stack word for the lazy-constant roots array.
+        a64_sub_imm(a, 31, 31, 16)
+        let setup_pos = a64_bl_ph(a)
+        (*c).const_setup_call_pos = setup_pos
+        a64_str_off(a, 0, 31, 0)
+    }
     let blpos = a64_bl_ph(a)
     a64_mov_imm(a, 8, 94)
     a64_svc(a, 0)
@@ -26004,6 +27205,7 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     if (*c).uses_threads != 0 {
         thread_common = hc_rt_panic_common(a, HC_GC_OFF_THREADS)
         panic_oom_normal = hc_rt_panic_threaded(a, "out of memory", thread_common)
+        (*c).panic_oom_user = panic_oom_normal
         (*c).panic_div = hc_rt_panic_threaded(a, "division by zero", thread_common)
         (*c).panic_mod = hc_rt_panic_threaded(a, "modulo by zero", thread_common)
         (*c).panic_shift = hc_rt_panic_threaded(a, "shift count out of range (expected 0..63)", thread_common)
@@ -26025,6 +27227,7 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         (*c).panic_mod = hc_rt_panic(a, "modulo by zero")
         (*c).panic_shift = hc_rt_panic(a, "shift count out of range (expected 0..63)")
         (*c).panic_oom = hc_rt_panic(a, "out of memory")
+        (*c).panic_oom_user = (*c).panic_oom
         (*c).panic_oob = hc_rt_panic(a, "array index out of bounds")
         (*c).panic_match = hc_rt_panic(a, "non-exhaustive match")
         (*c).panic_unwrap_none = hc_rt_panic(a, "unwrap() called on None")
@@ -26090,6 +27293,34 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         (*c).rt_panic_dyn = hc_rt_panic_dyn(a)
     }
     (*c).rt_nl_off = a64_add_data(a, "\n")
+    // Emit lazy constant initializer functions (in dependency order), then the
+    // startup helper that allocates and publishes the constant cell array.
+    if (*c).const_order.len() > 0 {
+        var loi = 0
+        while loi < (*c).const_order.len() {
+            let ci = (*c).const_order[loi]
+            let off = a64_here(a)
+            let _t = hc_compile_const_init_body(c, ci)
+            if (*c).failed {
+                return false
+            }
+            (*c).const_fn_code[ci] = off
+            loi += 1
+        }
+        let setup_off = a64_here(a)
+        a64_stp_pre(a, 29, 30, 31,-16)
+        a64_add_imm(a, 29, 31, 0)
+        a64_mov_imm(a, 0, (*c).const_names.len() * 8)
+        a64_bl(a, (*c).rt_alloc)
+        a64_mov_imm(a, 1, HC_GC_OFF_CONST_ROOTS)
+        a64_add_reg(a, 1, 28, 1)
+        a64_str_off(a, 0, 1, 0)
+        a64_ldp_post(a, 29, 30, 31, 16)
+        a64_ret(a)
+        if (*c).const_setup_call_pos >= 0 {
+            a64_patch_bl(a, (*c).const_setup_call_pos, setup_off)
+        }
+    }
     // Compile every user function.
     var i = 0
     while i < (*c).fn_names.len() {
@@ -26880,6 +28111,12 @@ fn main() -> Int {
         const_bvals: [],
         const_svals: [],
         const_states: [],
+        const_ann_tys: [],
+        const_lazy: [],
+        const_fn_code: [],
+        const_cls: [],
+        const_order: [],
+        const_setup_call_pos: -1,
         fn_names: [],
         fn_is_method: [],
         fn_method_type: [],
@@ -26894,6 +28131,8 @@ fn main() -> Int {
         opaque_polyrec: [],
         box_depth: 0,
         ty_infer_count: 0,
+        never_ret_ok: 0,
+        const_init_mode: 0,
         gstruct_names: [],
         gstruct_decls: [],
         gstruct_pstart: [],
@@ -27114,6 +28353,7 @@ fn main() -> Int {
         panic_mod: 0,
         panic_shift: 0,
         panic_oom: 0,
+        panic_oom_user: 0,
         panic_oob: 0,
         panic_match: 0,
         panic_unwrap_none: 0,

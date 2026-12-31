@@ -1,0 +1,18 @@
+// Channel and JoinHandle constants are initialized lazily at first use too.
+const CH: Channel<Int> = channel()
+const JH: JoinHandle = spawn(worker)
+
+fn worker() -> Unit {
+    println("worker start")
+    CH.send(42)
+    println("worker end")
+}
+
+fn main() {
+    println("start")
+    let ch: Channel<Int> = CH
+    let h = JH
+    println("recv={}", ch.recv())
+    h.join()
+    println("done")
+}

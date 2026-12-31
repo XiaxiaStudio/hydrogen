@@ -3,6 +3,16 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.15 M2：语言完备性与并发修复（2026-12-31）
+
+- [x] 版本号同步 `1.4.14` → `1.4.15`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：通用 lazy const、数组模式、Never/if-let-else、types_order、复合参数延迟格式化、filled_array OOM、Array<String> 共享优化；Mutex lost-wakeup、RwLock read_unlock、Condvar acquire、`.stress`/sync_contention；12 正 +20 负夹具；`hc.hydro` 28401 行、`hc_rt.hydro` 2521 行、`hc_runtime_src.hydro` 33 行/178.6KB。
+- [x] 验证：`run_hc_checks.py` **1538/1538**（3 次全绿）；stress sync_mutex 200/200 独立复测、sync_contention 30/30；fmt selfhost/src+tests/selfhost/hc 494（全仓 1348）；M1 语料 **1344/1344**；run_tests 618/618；tooling 46/46；check_dump 同 sha `9fb9d535…`（1,968,987 B，stage0/stage1 一致，330/330+1344/1344）；fix2==fix3（2,686,625 B sha `fb7b8005…`；fix1 ff0b7f19 2,686,641 B）；官方 v1.4.14/v1.4.12 种子门禁通过。
+- [x] tests/run 调查 122/134 通过、12 编译失败（列出：FFI/json/tcp/panic_handler/global_allocator/Allocator/#[repr]/layout）、0 mismatch。
+- [ ] 发布：`v1.4.15` tag 触发 npm 1.4.15 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
+- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
+- [ ] registry 安装验证：待 `v1.4.15` 发布后执行。
+
 ## 1.4.14 M2：atomics 与同步原语（2026-12-27）
 
 - [x] 版本号同步 `1.4.13` → `1.4.14`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

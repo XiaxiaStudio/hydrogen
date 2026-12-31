@@ -16,8 +16,12 @@ check-corpus inputs:
     <fixture>.args holds one CLI argument per line (passing no args when
     absent), <fixture>.env holds KEY=VALUE lines merged over the inherited
     environment (passing the inherited environment when absent), and
-    <fixture>.in supplies raw stdin bytes (empty stdin when absent). Both the
-    reference and hc binaries receive the same args/env/stdin;
+    <fixture>.in supplies raw stdin bytes (empty stdin when absent). A
+    <fixture>.stress sidecar containing an integer N additionally runs the
+    hc-produced binary N times and requires every run to match the reference
+    rc/stdout/stderr (used for concurrency/futex race regressions; each stress
+    run has a short deadlock timeout). Both the reference and hc binaries
+    receive the same args/env/stdin;
   * builds the source with the H compiler (hc_h) and validates that the output
     is a static aarch64-linux ELF64 executable (ET_EXEC, one PT_LOAD, no
     interpreter) with the executable bit set;
@@ -27,8 +31,25 @@ check-corpus inputs:
     IterPair/Indexed, lazy/snapshot adapter semantics, generic wrappers and
     Map key-not-found runtime panics), with matching negative diagnostics for
     collection type restrictions, method arity/mutability, Set::new/Map::new,
-    callback inference and formatting/equality rules. Constants of Set/Map
-    type remain intentionally deferred.
+    callback inference and formatting/equality rules.
+  * fixtures cover general top-level constants: the existing scalar inline
+    fast path plus lazy runtime initialization on first use (side effects once,
+    dependency order, forward references, control-flow/block initializers),
+    Float/PI arithmetic, Array/Map/Set/Box/struct/enum/Option/Result values,
+    function values, closures and function-valued constants, unannotated
+    inference, generic constructors/functions, Channel/JoinHandle constants and
+    GC stress across lazy constant cells. Negative diagnostics cover Never
+    initializers/annotations, return/try misuse in constants, cycles, typed
+    mismatches and builtin PI redefinition.
+  * fixtures cover array patterns (exact lengths, rest `..` in every position
+    with snapshot bindings, nested array/struct/enum patterns, guards,
+    or-patterns/ranges, generic element types, if-let/while-let sugar and
+    exhaustive Bool/length coverage); Never-returning functions and Never
+    callback results; if-let else-if chains; left-to-right format argument
+    evaluation with deferred formatting/snapshot visibility; and the
+    filled_array 2^28 capacity OOM panic. Negative diagnostics cover
+    non-exhaustive/open array matches, unreachable catch-all arms, multiple
+    rest patterns, non-array/element-type mismatches and duplicate bindings.
   * fixtures cover static traits: trait declarations and impls for structs,
     enums, primitives, String/Bool and built-in Box<T>; default methods and
     overrides; generic bounds on functions, methods and impls; `Self`;
@@ -52,7 +73,7 @@ check-corpus inputs:
     inherent/other-trait/static calls, ordering, Map keys, dyn impl targets and
     receiver mutation. Supertraits, generic trait declarations, associated type
     defaults, and `const dyn Trait` remain deferred (the shared parser rejects
-    the first three; hc constants remain limited to Int/Bool/String/Ordering),
+    the first three; hc general constants otherwise support non-atomic types),
     as do the builtin Allocator hooks used by some upstream fixtures.
   * fixtures cover H concurrency part 1: `spawn`/`JoinHandle` (named function
     values, closures and captures, nested spawn/join, join twice, handles in
@@ -70,8 +91,11 @@ check-corpus inputs:
     spawn argument/arity/return type, formatting, equality, Set/Map-key
     restrictions, generic type arguments, recursive Channel types, sleep_ms
     argument types and channel().send() without type context. `const Channel`/
-    `const JoinHandle` (reference accepts these; hc constants are Int/Bool/
-    String/Ordering) and lock poisoning remain deferred.
+    `const JoinHandle` are covered by the general constant fixtures; lock
+    poisoning remains deferred.
+  * `sync_contention.hydro` is a repeated-run high-contention regression for
+    the Mutex/RwLock/Condvar/Once futex protocols (the `.stress` sidecar runs
+    the hc binary 20 times after the normal golden comparison).
   * fixtures cover H concurrency part 2: `AtomicBool`/`AtomicU8`/`AtomicU16`/
     `AtomicU32`/`AtomicU64`/`AtomicUsize` (new/load/store/swap/
     compare_exchange(-weak)/fetch_add/sub/and/or/xor with width truncation,
@@ -105,7 +129,8 @@ check-corpus inputs:
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
     adjacent `.needle` file (used for self/immutability, alias,
-    closure/function-type, Box, formatting, assert and generic diagnostics).
+    closure/function-type, Box, formatting, assert, generic, constant, Never
+    and array-pattern diagnostics).
     `negative/*.hydro.txt` sources (parser-level rejections such as where/const
     generics and generic type aliases, plus diagnostics that the M1 H frontend
     corpus driver does not model identically) are copied to a `.hydro` path in
@@ -359,6 +384,24 @@ def main() -> int:
             check(f"hc_h binary for {label} matches reference rc/stdout/stderr", same,
                   f"reference rc={ref_run.returncode} out={ref_run.stdout!r} err={ref_run.stderr!r}\n"
                   f"hc        rc={hc_run.returncode} out={hc_run.stdout!r} err={hc_run.stderr!r}")
+            stress_file = golden_base.with_suffix(".stress")
+            if stress_file.is_file():
+                stress_runs = int(stress_file.read_text(encoding="utf-8").strip() or "1")
+                stress_ok = True
+                stress_detail = ""
+                for si in range(stress_runs):
+                    sr = run([str(hc_bin), *extra_args], timeout=10.0, cwd=work,
+                             env=run_env, input_data=input_bytes)
+                    if (sr.returncode != ref_run.returncode or sr.stdout != ref_run.stdout
+                            or sr.stderr != ref_run.stderr):
+                        stress_ok = False
+                        stress_detail = (
+                            f"stress run {si + 1}/{stress_runs} failed\n"
+                            f"reference rc={ref_run.returncode} out={ref_run.stdout!r} err={ref_run.stderr!r}\n"
+                            f"hc        rc={sr.returncode} out={sr.stdout!r} err={sr.stderr!r}")
+                        break
+                check(f"hc_h binary for {label} passes {stress_runs}-run stress", stress_ok,
+                      stress_detail)
 
         # 2b. Negative compile-failure fixtures under negative/ (not part of the
         # top-level fixture glob). Both compilers must reject the source; when a

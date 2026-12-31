@@ -2,6 +2,20 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.15 M2 语言完备性（通用 const/数组模式/Never/求值顺序/OOM）与并发 lost-wakeup 修复（2026-12-31）
+
+### Added / Changed
+
+- **通用 lazy const**：首次使用一次初始化、依赖顺序、GC-rooted const cells/roots array；Int/Bool/String/Ordering 内联快路径保留；支持 Float/PI、Array/Map/Set/Box/struct/enum/Option/Result、函数值/闭包、泛型 ctor/fn、Channel/JoinHandle、未标注推断（保留 metadata）、map 字面量依赖扫描；const 负诊断与 PI 内建/重定义拒绝。
+- **数组模式**：定长 `[a, b]`、`..rest`（快照绑定）、嵌套、泛型、if-let/while-let、穷尽性/不可达检查（对奇异跨 min/open group 保守）。
+- **Never / if-let-else**：`Never` 返回类型、回调（含 `Array.map` 回调 Never）、运算符/let/if/while/if-let/while-let/match 诊断；`if let ... else` 链；上游 if-let compile_fail 对齐。
+- **语义/诊断修复**：`types_order` 泛型 struct/enum 元数据交错修复；**复合参数延迟格式化**（参数左到右求值、格式化在参数求值后；标量快路径不变以保持 check_dump 字节一致；修复 `basic` 求值顺序）；`filled_array` >2^28 OOM panic `panic: out of memory` exit 101；`Array<String>` 只读参数共享优化（非泛型/非方法/标量返回；game_codecs 33.8s→0.043s，所有权语义验证）。
+- **并发 lost-wakeup 修复（关键）**：`__hc_mutex_lock` slow path 原忽略 CAS(1→2) 结果后以 reload 值 futex 等待，可能在未设置 waiter bit 时睡在 expected=1，unlock(old==1) 不唤醒→偶发挂起（sync_mutex 1/40、sync_contention 旧 hc 7/20 超时）。修复：仅 state==2 或 CAS(1→2) 成功时以 expected=2 等待，CAS 失败则继续锁循环；RwLock read_unlock 在剩余低 31 位为 0 时唤醒 writer；Condvar wait 持锁下 acquire 加载 seq；审计 Once/channel/thread/allocator 协议。新增 `.stress` 可选侧车与 `sync_contention` 回归夹具（8×4000 Mutex ops+RwLock/Condvar/Once/channel；旧 hc 7/20 超时，新 hc 100/100；sync_mutex 820/820、rwlock/condvar/once/atomic/channel/thread/GC 压力零挂起）。
+- **测试**：12 正 +20 负夹具；`run_hc_checks.py` **1538/1538**（1437+11×5+20×2+sync_contention 5+stress 1）；fmt selfhost/src+tests/selfhost/hc **494**（全仓 1348）；M1 语料 **1344/1344**（lexer 21/21、parser 4/4、AST 4/4、check 330+1344）；diag 375；fuzz 300；`run_tests.py` 618/618；tooling 46/46。完整 tests/run 调查：**122 OK / 12 compile-fail / 0 mismatch**（剩余 12：ffi_abi_aapcs64、ffi_demo、ffi_link_name、json_builtins、stdlib_httpc、tcp_repeated_connect、systems_allocator_pool、systems_layout_queries、systems_panic_assert、systems_panic_handler、systems_panic_oom、systems_raw_ptr_layout）。
+- **自编译/门禁**：fix2==fix3 **2,686,625 B、sha256 `fb7b80057b5763c8ef9bc3273f42aa48f908fca8e4e391f76f7235bceb58de4a`**；bootstrap v1.4.14 `hc-boot-1414` → fix1 2,686,641 B `ff0b7f19…`（102s）→ fix2 95s → fix3 97s 同 sha；v1.4.12 固定种子同 fix1（CI 兼容）；官方 `--with-stage1` 门禁两 seed 均全通过；check_dump 不变 **1,968,987 B、`9fb9d535…`**（330+1344 两阶段一致）。
+- **限制**：剩余 12 个 reference 夹具（FFI、json/tcp 内建、panic_handler/global_allocator/Allocator hooks、#[repr]/layout）待下一任务；const dyn/supertraits/泛型 trait/关联类型默认值未支持；lock poisoning/AtomicI*/AtomicPtr/timed Condvar 等范围外；数组穷尽性对奇异跨 min/open group 保守；FFI/CLI/工具链/x86_64/Windows/M3 2.0 增量与既有预编译二进制为 C++ 参考等限制不变。
+- 发布：待 `v1.4.15` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+
 ## 1.4.14 M2 atomics 与同步原语（2026-12-27）
 
 ### Added / Changed

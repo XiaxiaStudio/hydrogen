@@ -1,0 +1,5 @@
+fn f() -> Never {
+    1
+}
+
+fn main() {}

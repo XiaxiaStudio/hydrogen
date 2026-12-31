@@ -1,0 +1,17 @@
+// Format arguments are evaluated left-to-right, but formatting happens after
+// all arguments are evaluated; later mutations of composite arguments are
+// therefore visible to earlier composite placeholders.
+fn noise(tag: String, value: Int) -> Int {
+    println("eval {}", tag)
+    value
+}
+
+fn main() {
+    var a = [1, 2, 3]
+    println("a={} pop={}", a, a.pop())
+    println("after={}", a)
+    println("a={} push={} now={}", a, a.push(9), a)
+    var fmt = "dyn {} {} {}"
+    println(fmt, a, a.len(), "tail")
+    println("{} {} {}", noise("first", 1), noise("second", 2), noise("third", 3))
+}

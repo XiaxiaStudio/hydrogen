@@ -1,0 +1,37 @@
+// Never-returning functions: panic, explicit return of a diverging expression,
+// loops, and Never values in if/match branches and callback results.
+fn fail(msg: String) -> Never {
+    panic(msg)
+}
+
+fn fail_tail() -> Never {
+    return fail("tail")
+}
+
+fn diverge() -> Never {
+    loop {}
+}
+
+fn choose(flag: Bool) -> Int {
+    if flag {
+        fail("flag")
+    } else {
+        42
+    }
+}
+
+fn maybe_fail(value: Option<Int>) -> Int {
+    match value {
+        Option::Some(v) => v,
+        Option::None => fail("none"),
+    }
+}
+
+fn main() {
+    println("before")
+    println("choose={}", choose(false))
+    println("maybe={}", maybe_fail(Option::Some(7)))
+    let a = [1, 2]
+    let b = a.map(|x: Int| fail("map"))
+    println("after {}", b.len())
+}

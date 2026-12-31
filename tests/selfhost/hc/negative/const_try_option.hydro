@@ -1,0 +1,3 @@
+const X: Option<Int> = Option::Some(1)?
+
+fn main() {}

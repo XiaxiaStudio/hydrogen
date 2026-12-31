@@ -1,0 +1,2 @@
+A=[1, 2] B=Set([true, false]) C={1: a, 2: b} D=Box(s)
+E=[1.5, 2.5] F=BoxWrap { value: x } G=[3, 4] H=7

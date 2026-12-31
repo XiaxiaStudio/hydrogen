@@ -1,0 +1,70 @@
+// General constants: dynamic initializers run lazily on first use (once),
+// aggregates keep value semantics, and Float/PI/function/closure constants
+// work without losing the scalar inline fast path.
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+struct Wrap<T> {
+    value: T,
+}
+
+enum Color {
+    Red,
+    Green(Int),
+}
+
+fn side() -> Int {
+    println("side ran")
+    7
+}
+
+fn msg() -> String {
+    "hi" + "!"
+}
+
+fn id<T>(value: T) -> T {
+    value
+}
+
+const A: Int = side()
+const MSG: String = msg()
+const HALF: Float = 0.5
+const TWOPI: Float = 2.0 * PI
+const ARR: Array<Int> = [1, 2, 3]
+const ARR2: Array<String> = ["x", "yy", "zzz"]
+const MP: Map<String, Int> = Map { "a": 1, "b": 2 }
+const ST: Set<Int> = Set { 1, 2, 2, 3 }
+const BX: Box<Int> = Box::new(9)
+const PT: Point = Point { x: 3, y: 4 }
+const COL: Color = Color::Green(5)
+const WRAPPED: Wrap<Int> = Wrap { value: 12 }
+const INC: fn (Int) -> Int = |x| x + 1
+const INC2: fn (Int) -> Int = {
+    let k = 10
+        |x| x + k
+}
+const FNS: Array<fn (Int) -> Int> = [|x| x * 2, |x| x + 100]
+const OPT: Option<Int> = Option::Some(11)
+const RES: Result<Int, String> = Result::Ok(12)
+const NONE: Option<Int> = Option::None
+const UN_F = 1.5
+const UN_A = [4, 5]
+const UN_P = Point { x: 8, y: 9 }
+const UN_S = Set { 4, 5 }
+const UN_M = Map { "k": 1 }
+const IDV: Int = id(7)
+
+fn main() {
+    println("start")
+    println("A={} twice={} msg={}", A, A, MSG)
+    println("float={} twopi={} pi={}", HALF, TWOPI, PI)
+    println("arr={} arr2={} opt={} res={} none={}", ARR, ARR2, OPT, RES, NONE)
+    println("map={} get={} set={} has={}", MP, MP["b"], ST, ST.contains(2))
+    println("box={} pt={} col={} wrapped={}", BX, PT, COL, WRAPPED)
+    println("inc={} inc2={} fns={}", INC(5), INC2(5), FNS[0](7))
+    let f: fn (Int) -> Int = INC
+    println("f={} fns1={} idv={}", f(8), FNS[1](8), IDV)
+    println("unannot={} {} {} {} {}", UN_F, UN_A, UN_P, UN_S, UN_M)
+}

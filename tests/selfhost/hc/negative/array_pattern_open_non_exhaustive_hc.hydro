@@ -1,0 +1,8 @@
+fn main() {
+    let xs = [true, false]
+    let a = match xs {
+        [] => 0,
+        [true,..] => 1,
+    }
+    println("{}", a)
+}

@@ -1,0 +1,23 @@
+// Unannotated lazy constants with distinct inferred aggregate/generic types
+// must keep their own type metadata across dependency preparation.
+struct BoxWrap<T> {
+    value: T,
+}
+
+fn id<T>(value: T) -> T {
+    value
+}
+
+const A = [1, 2]
+const B = Set { true, false }
+const C = Map { 1: "a", 2: "b" }
+const D = Box::new("s")
+const E = [1.5, 2.5]
+const F = BoxWrap { value: "x" }
+const G = id( [3, 4])
+const H = |x: Int| x + 5
+
+fn main() {
+    println("A={} B={} C={} D={}", A, B, C, D)
+    println("E={} F={} G={} H={}", E, F, G, H(2))
+}

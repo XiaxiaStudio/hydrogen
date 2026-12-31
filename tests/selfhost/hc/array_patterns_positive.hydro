@@ -1,0 +1,109 @@
+// Array patterns: exact/rest/nested shapes, guards, or/range elements,
+// if-let/while-let sugar, generic element types, and exhaustive matches.
+struct Item {
+    value: Int,
+    tags: Array<Int>,
+}
+
+fn describe(xs: Array<Int>) -> String {
+    match xs {
+        [] => "empty",
+        [x] => format("one:{}", x),
+        [x, y] if x == y => format("pair-equal:{}", x),
+        [x, y] => format("pair:{}:{}", x, y),
+        [first,..rest] => format("many:{}:{}:{}", first, rest.len(), rest),
+    }
+}
+
+fn bool_lengths(xs: Array<Bool>) -> Int {
+    match xs {
+        [] => 0,
+        [_] => 1,
+        [true, true] => 2,
+        [true, false] => 3,
+        [false, true] => 4,
+        [false, false] => 5,
+        [_, _, _] => 6,
+        [_, _, _,..] => 7,
+    }
+}
+
+fn classify_small(xs: Array<Int>) -> Int {
+    match xs {
+        [] => 0,
+        [0,..rest] => 10 + rest.len(),
+        [1..=9,..rest] => 20 + rest.len(),
+        [_,..rest] => 30 + rest.len(),
+    }
+}
+
+fn first_or<T>(xs: Array<T>, fallback: T) -> T {
+    match xs {
+        [first,..] => first,
+        [] => fallback,
+    }
+}
+
+fn main() {
+    println("{}", describe( []))
+    println("{}", describe( [7]))
+    println("{}", describe( [3, 3]))
+    println("{}", describe( [3, 4]))
+    println("{}", describe( [1, 2, 3, 4]))
+    println("{}", bool_lengths( []))
+    println("{}", bool_lengths( [true, false]))
+    println("{}", bool_lengths( [false, false, false, true]))
+    println("{}", classify_small( []))
+    println("{}", classify_small( [0, 5]))
+    println("{}", classify_small( [4, 5, 6]))
+    println("{}", classify_small( [42, 1]))
+    let empty: Array<Int> = []
+    println("{} {} {}", first_or( [9, 8], 0), first_or(empty, 0), first_or( ["a", "b"], "z"))
+    let xs = [10, 20, 30, 40]
+    println("{}", match xs {
+            [first,..rest] => first * 100 + rest.len(),
+            _ => -1,
+        })
+    println("{}", match xs {
+            [..init, last] => init.len() * 100 + last,
+            _ => -1,
+        })
+    println("{}", match xs {
+            [a,.., z] => a * 100 + z,
+            _ => -1,
+        })
+    println("{}", match xs {
+            [..all] => all.len(),
+        })
+    println("{}", match [1, 2, 3] {
+            [1 | 2, 2..=3, x] => x,
+            [..] => 0,
+        })
+    println("{}", match [Item { value: 1, tags: [1, 2] }, Item { value: 2, tags: [3] }] {
+            [Item { value: 1, tags: [a, b] },..rest] => a + b + rest.len(),
+            _ => -1,
+        })
+    if let [first, second,..rest] = xs {
+        println("iflet {} {} {} {}", first, second, rest.len(), rest)
+    } else {
+        println("iflet no")
+    }
+    var lists: Array<Array<Int>> = [ [10, 11], [20], [30, 31, 32]]
+    var i = 0
+    while let [head,..tail] = lists[i] {
+        println("while {} {} {}", head, tail, i)
+        i += 1
+        if i == lists.len() {
+            break
+        }
+    }
+    var ys = [1, 2, 3]
+    let middle = match ys {
+        [h,..mid, t] => {
+            ys.push(4)
+            format("{} {} {} {}", h, mid, t, ys)
+        }
+        _ => "",
+    }
+    println("{}", middle)
+}

@@ -1,0 +1,8 @@
+a=[1, 2] pop=Some(3)
+after=[1, 2]
+a=[1, 2, 9] push=() now=[1, 2, 9]
+dyn [1, 2, 9] 3 tail
+eval first
+eval second
+eval third
+1 2 3

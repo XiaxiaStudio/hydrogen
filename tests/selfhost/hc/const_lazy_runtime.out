@@ -1,0 +1,10 @@
+start
+side ran
+A=7 twice=7 msg=hi!
+float=0.5 twopi=6.28318530717959 pi=3.14159265358979
+arr=[1, 2, 3] arr2=[x, yy, zzz] opt=Some(11) res=Ok(12) none=None
+map={a: 1, b: 2} get=2 set=Set([1, 2, 3]) has=true
+box=Box(9) pt=Point { x: 3, y: 4 } col=Green(5) wrapped=Wrap { value: 12 }
+inc=6 inc2=15 fns=14
+f=9 fns1=108 idv=7
+unannot=1.5 [4, 5] Point { x: 8, y: 9 } Set([4, 5]) {k: 1}

@@ -1,0 +1,36 @@
+// Lazy initializers may use control flow, blocks and forward constant
+// references; dependencies initialize on demand and only once.
+const FWD: Int = LATER + 1
+
+fn later() -> Int {
+    println("later ran")
+    9
+}
+
+const LATER: Int = later()
+const CHOOSE: Int = if true {
+    1
+} else {
+    2
+}
+const PICK: Int = match Option::Some(4) {
+    Option::Some(v) => v + 1,
+    Option::None => 0,
+}
+const BLOCK: Int = {
+    let a = 3
+    a * 2
+}
+const MSG: String = {
+    let p = "ab"
+    p + "cd"
+}
+const COLL: Map<String, Int> = Map { "later": LATER, "sum": FWD + LATER }
+const LIST: Array<Int> = [FWD, LATER]
+const UNIQUE: Set<Int> = Set { FWD, LATER }
+
+fn main() {
+    println("start")
+    println("{} {} {} {} {} {}", FWD, LATER, CHOOSE, PICK, BLOCK, MSG)
+    println("{} {} {}", COLL, LIST, UNIQUE)
+}

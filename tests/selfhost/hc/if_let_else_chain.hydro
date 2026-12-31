@@ -1,0 +1,31 @@
+// if-let chains whose else branch is another if-let (including arrays and
+// Option/Result patterns), with final catch-all else.
+fn classify(value: Option<Array<Int>>) -> String {
+    if let Option::Some( []) = value {
+        return "empty"
+    } else if let Option::Some( [x]) = value {
+        return format("one:{}", x)
+    } else if let Option::Some( [a, b]) = value {
+        return format("two:{}:{}", a, b)
+    } else if let Option::Some( [first,..rest]) = value {
+        return format("many:{}:{}", first, rest.len())
+    } else if let Option::None = value {
+        return "none"
+    } else {
+        return "other"
+    }
+}
+
+fn main() {
+    println("{}", classify(Option::Some( [])))
+    println("{}", classify(Option::Some( [5])))
+    println("{}", classify(Option::Some( [2, 3])))
+    println("{}", classify(Option::Some( [1, 2, 3, 4])))
+    println("{}", classify(Option::None))
+    let pair: Result<Array<Int>, String> = Result::Ok( [9, 8])
+    if let Result::Ok( [a, b]) = pair {
+        println("pair {} {}", a, b)
+    } else if let Result::Err(e) = pair {
+        println("err {}", e)
+    }
+}

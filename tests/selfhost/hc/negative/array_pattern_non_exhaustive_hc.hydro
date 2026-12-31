@@ -1,0 +1,7 @@
+fn main() {
+    let xs = [1, 2]
+    let a = match xs {
+        [x, y] => x + y,
+    }
+    println("{}", a)
+}

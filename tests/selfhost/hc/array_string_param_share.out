@@ -1,0 +1,3 @@
+x 2 [x, y] [x, y]
+a=[x, y, z] first=x copy=[x, y, z]
+a=[x, y, z, w] b=[x, y, z]

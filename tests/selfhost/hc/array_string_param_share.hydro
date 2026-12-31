@@ -1,0 +1,29 @@
+// Read-only Array<String> parameters may share caller storage, while
+// returning an Array value or copying it into a new binding still produces an
+// owned snapshot (reference value semantics).
+fn first(xs: Array<String>) -> String {
+    xs[0]
+}
+
+fn length(xs: Array<String>) -> Int {
+    xs.len()
+}
+
+fn copy_out(xs: Array<String>) -> Array<String> {
+    xs
+}
+
+fn via_let(xs: Array<String>) -> Array<String> {
+    let ys = xs
+    ys
+}
+
+fn main() {
+    var a = ["x", "y"]
+    println("{} {} {} {}", first(a), length(a), copy_out(a), via_let(a))
+    a.push("z")
+    println("a={} first={} copy={}", a, first(a), copy_out(a))
+    let b = copy_out(a)
+    a.push("w")
+    println("a={} b={}", a, b)
+}

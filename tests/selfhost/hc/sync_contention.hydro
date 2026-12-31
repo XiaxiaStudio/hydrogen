@@ -1,0 +1,144 @@
+// High-contention regression for the futex-based sync runtime: Mutex waiter
+// marking, RwLock reader/writer handoff, Condvar wait/notify and Once.
+struct CvQ {
+    items: Int,
+    done: Bool,
+}
+
+fn main() {
+    let m = Mutex::new(0)
+    var hs: Array<JoinHandle> = []
+    for w in 0..8 {
+        hs.push(spawn(|| {
+                for i in 0..4000 {
+                    let _v = m.with(|v| v + 1)
+                    if (i & 63) == 0 {
+                        var g = m.lock()
+                        g.set(g.get() + 1)
+                        g.unlock()
+                    }
+                }
+            }))
+    }
+    for h in hs {
+        h.join()
+    }
+    println("mutex={}", m.with(|v| v))
+
+    let rw = RwLock::new(0)
+    var rhs: Array<JoinHandle> = []
+    for w in 0..4 {
+        rhs.push(spawn(|| {
+                for i in 0..200 {
+                    var g = rw.write()
+                    g.set(g.get() + 1)
+                    g.unlock()
+                    let rg = rw.read()
+                    let _v = rg.get()
+                    rg.unlock()
+                }
+            }))
+    }
+    for h in rhs {
+        h.join()
+    }
+    let fg = rw.read()
+    let fin = fg.get()
+    fg.unlock()
+    println("rw={}", fin)
+
+    let qm = Mutex::new(CvQ { items: 0, done: false })
+    let qcv = Condvar::new()
+    let counts: Channel<Int> = channel()
+    var cs: Array<JoinHandle> = []
+    for c in 0..4 {
+        cs.push(spawn(|| {
+                var total = 0
+                var g = qm.lock()
+                loop {
+                    let s = g.get()
+                    if s.items > 0 {
+                        var ns = s
+                        ns.items = ns.items - 1
+                        g.set(ns)
+                        total += 1
+                        g.unlock()
+                        qcv.notify_one()
+                        g = qm.lock()
+                    } else if s.done {
+                        break
+                    } else {
+                        g = qcv.wait(g)
+                    }
+                }
+                g.unlock()
+                counts.send(total)
+            }))
+    }
+    var ps: Array<JoinHandle> = []
+    for p in 0..2 {
+        ps.push(spawn(|| {
+                for i in 0..100 {
+                    var g = qm.lock()
+                    var s = g.get()
+                    s.items = s.items + 1
+                    g.set(s)
+                    g.unlock()
+                    qcv.notify_one()
+                }
+            }))
+    }
+    for h in ps {
+        h.join()
+    }
+    var g = qm.lock()
+    var s = g.get()
+    s.done = true
+    g.set(s)
+    g.unlock()
+    qcv.notify_all()
+    var consumed = 0
+    for c in 0..4 {
+        consumed += counts.recv()
+    }
+    for h in cs {
+        h.join()
+    }
+    let fq = qm.lock()
+    let fi = fq.get().items
+    fq.unlock()
+    println("condvar={} items={}", consumed, fi)
+
+    let once = Once::new()
+    let oc = Mutex::new(0)
+    var ohs: Array<JoinHandle> = []
+    for w in 0..8 {
+        ohs.push(spawn(|| {
+                once.call_once(|| {
+                    let _r = oc.with(|v| v + 1)
+                })
+                let _r2 = oc.with(|v| v + 1)
+            }))
+    }
+    for h in ohs {
+        h.join()
+    }
+    println("once={} done={}", oc.with(|v| v), once.is_done())
+
+    let done: Channel<Int> = channel()
+    var chs: Array<JoinHandle> = []
+    for w in 0..8 {
+        let id = w
+        chs.push(spawn(|| {
+                done.send(id)
+            }))
+    }
+    var sum = 0
+    for i in 0..8 {
+        sum += done.recv()
+    }
+    for h in chs {
+        h.join()
+    }
+    println("channel={}", sum)
+}

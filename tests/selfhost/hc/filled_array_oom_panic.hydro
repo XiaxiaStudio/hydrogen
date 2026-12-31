@@ -1,0 +1,7 @@
+// filled_array counts above the reference 2^28-element capacity panic OOM
+// before any huge allocation or filling-loop overflow.
+fn main() {
+    println("before")
+    let a = filled_array(1, 268435457)
+    println("{}", a.len())
+}

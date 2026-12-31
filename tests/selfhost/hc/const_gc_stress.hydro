@@ -1,0 +1,32 @@
+// Lazy constant cells and aggregate payloads stay reachable (and keep their
+// value semantics) across GC cycles triggered after initialization.
+fn side() -> Int {
+    println("side ran")
+    5
+}
+
+const C1: Array<String> = ["alpha", "beta", "gamma"]
+const C2: Array<Int> = [10, 20, 30]
+const C3: String = "hello" + " " + "world"
+const C4: fn (Int) -> Int = |x| x + FB
+const FB: Int = side()
+const MAYBE: Option<Int> = Option::Some(6)
+
+fn stress() {
+    var junk: Array<Int> = []
+    var i = 0
+    while i < 20000 {
+        junk.push(i)
+        if junk.len() > 5000 {
+            junk = []
+        }
+        i += 1
+    }
+}
+
+fn main() {
+    println("start")
+    stress()
+    println("C1={} C2={} C3={}", C1, C2, C3)
+    println("C4={} FB={} MAYBE={} map={}", C4(3), FB, MAYBE, MAYBE.map(|x: Int| x + 1))
+}

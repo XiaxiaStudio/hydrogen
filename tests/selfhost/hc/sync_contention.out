@@ -1,0 +1,5 @@
+mutex=32504
+rw=800
+condvar=200 items=0
+once=9 done=true
+channel=28
