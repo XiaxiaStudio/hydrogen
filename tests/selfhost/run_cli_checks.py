@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Differential CLI checks for the H compiler (stage0 reference vs candidate).
+
+Each scenario runs the same commands in two fresh temporary directories, one
+with the reference compiler and one with the candidate compiler (e.g. the
+self-hosted ``hc``), then compares rc/stdout/stderr byte-for-byte after
+normalizing the temporary directory and the compiler path. Scenarios that
+create or reformat files can snapshot the resulting tree.
+
+Usage:
+  python3 tests/selfhost/run_cli_checks.py \
+      --reference /tmp/hbuild1416/hydrogen --candidate /tmp/hc_h
+  python3 tests/selfhost/run_cli_checks.py --reference X --candidate X \
+      --filter fmt --keep-work
+
+Options: --reference PATH (or REFERENCE_HYDROGEN), --candidate PATH (or
+HYDROGEN_BIN), --filter TEXT, --list, --json, --keep-work, --timeout SECONDS,
+--normalize-version (replace version literals in version/help/doctor/mcp/lsp
+scenario output; off by default so version drift is reported).
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import difflib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+
+
+@dataclasses.dataclass
+class CmdResult:
+    rc: int
+    out: str
+    err: str
+
+
+class Driver:
+    def __init__(self, binary: pathlib.Path, workdir: pathlib.Path, timeout: float, normalize_version: bool):
+        self.binary = binary
+        self.workdir = workdir
+        self.timeout = timeout
+        self.normalize_version = normalize_version
+        self.transcript: list[tuple[str, int, str, str]] = []
+
+    # -- filesystem helpers -------------------------------------------------
+    def path(self, rel: str) -> pathlib.Path:
+        return self.workdir / rel
+
+    def write(self, rel: str, content: str) -> None:
+        p = self.path(rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    def write_bytes(self, rel: str, content: bytes) -> None:
+        p = self.path(rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+
+    def mkdir(self, rel: str) -> None:
+        self.path(rel).mkdir(parents=True, exist_ok=True)
+
+    def read(self, rel: str) -> str:
+        return self.path(rel).read_text(encoding="utf-8", errors="replace")
+
+    def exists(self, rel: str) -> bool:
+        return self.path(rel).exists()
+
+    # -- normalization ------------------------------------------------------
+    def normalize(self, text: str) -> str:
+        work = str(self.workdir)
+        candidates = {work, os.path.realpath(work), str(self.binary), os.path.realpath(str(self.binary))}
+        out = text
+        for value in sorted(candidates, key=len, reverse=True):
+            if value:
+                out = out.replace(value, "<WORK>" if value in (work, os.path.realpath(work)) else "<BIN>")
+        if self.normalize_version:
+            out = re.sub(r"Hydrogen \(H\) \d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", "Hydrogen (H) <VER>", out)
+            out = re.sub(r"version: \d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", "version: <VER>", out)
+            out = re.sub(r'"version":"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?"', '"version":"<VER>"', out)
+        return out
+
+    # -- command execution --------------------------------------------------
+    def _record(self, label: str, rc: int, out: str, err: str) -> None:
+        self.transcript.append((label, rc, self.normalize(out), self.normalize(err)))
+
+    def sh(self, *args: str, stdin: str | None = None, timeout: float | None = None, label: str | None = None) -> CmdResult:
+        argv = [str(self.binary), *args]
+        label = label or " ".join(["hydrogen", *args])
+        try:
+            p = subprocess.run(
+                argv,
+                cwd=str(self.workdir),
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=timeout or self.timeout,
+            )
+            r = CmdResult(p.returncode, p.stdout, p.stderr)
+        except subprocess.TimeoutExpired as e:
+            r = CmdResult(124, (e.stdout or "") if isinstance(e.stdout, str) else "", f"timeout after {timeout or self.timeout}s\n")
+        self._record(label, r.rc, r.out, r.err)
+        return r
+
+    def run_program(self, rel: str, *args: str, stdin: str | None = None, timeout: float | None = None) -> CmdResult:
+        argv = [str(self.path(rel)), *args]
+        label = f"exec {rel}" + ((" " + " ".join(args)) if args else "")
+        try:
+            p = subprocess.run(
+                argv,
+                cwd=str(self.workdir),
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=timeout or self.timeout,
+            )
+            r = CmdResult(p.returncode, p.stdout, p.stderr)
+        except subprocess.TimeoutExpired:
+            r = CmdResult(124, "", f"timeout after {timeout or self.timeout}s\n")
+        self._record(label, r.rc, r.out, r.err)
+        return r
+
+    def snapshot(self, label: str, ignore: tuple[str, ...] = (".hydrogen", "target")) -> None:
+        files: list[str] = []
+        for p in sorted(self.workdir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(self.workdir).as_posix()
+            if any(rel == item or rel.startswith(item + "/") for item in ignore):
+                continue
+            files.append(rel)
+        blob = []
+        for rel in files:
+            data = self.path(rel).read_bytes()
+            try:
+                text = data.decode("utf-8")
+                blob.append((rel, text))
+            except UnicodeDecodeError:
+                blob.append((rel, f"<binary {len(data)} bytes>"))
+        rendered = json.dumps(blob, ensure_ascii=False, indent=1)
+        self._record(f"files: {label}", 0, rendered, "")
+
+    def mcp(self, messages: list[dict]) -> CmdResult:
+        payload = "".join(json.dumps(m, separators=(",", ":")) + "\n" for m in messages)
+        return self.sh("mcp", stdin=payload, timeout=min(self.timeout, 30.0), label="mcp session")
+
+    def lsp(self, messages: list[dict]) -> CmdResult:
+        payload = b""
+        for m in messages:
+            body = json.dumps(m, separators=(",", ":")).encode("utf-8")
+            payload += b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+        label = "lsp session"
+        try:
+            p = subprocess.run(
+                [str(self.binary), "lsp"],
+                cwd=str(self.workdir),
+                input=payload,
+                capture_output=True,
+                timeout=min(self.timeout, 30.0),
+            )
+            out = p.stdout.decode("utf-8", errors="replace")
+            err = p.stderr.decode("utf-8", errors="replace")
+            r = CmdResult(p.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            r = CmdResult(124, "", "timeout\n")
+        self._record(label, r.rc, r.out, r.err)
+        return r
+
+
+SCENARIOS: list[tuple[str, callable]] = []
+
+
+def scenario(name: str):
+    def deco(fn):
+        SCENARIOS.append((name, fn))
+        return fn
+    return deco
+
+
+HELLO = 'fn main() {\n    println("Hello, Hydrogen!")\n}\n'
+CHECK_OK = 'fn main() {\n    let x: Int = 1\n    println("{}", x)\n}\n'
+CHECK_ERR = 'fn main() {\n    let x: Int = "hi"\n    println("{}", x)\n}\n'
+
+
+@scenario("version")
+def _(h: Driver) -> None:
+    h.sh("version")
+
+
+@scenario("help")
+def _(h: Driver) -> None:
+    h.sh("help")
+
+
+@scenario("no_args")
+def _(h: Driver) -> None:
+    h.sh()
+
+
+@scenario("check_ok")
+def _(h: Driver) -> None:
+    h.write("ok.hydro", CHECK_OK)
+    h.sh("check", "ok.hydro")
+    h.sh("check", "ok.hydro", "--message-format=json")
+    h.sh("check", "ok.hydro", "--message-format", "json")
+
+
+@scenario("check_error")
+def _(h: Driver) -> None:
+    h.write("bad.hydro", CHECK_ERR)
+    h.sh("check", "bad.hydro")
+    h.sh("check", "bad.hydro", "--message-format=json")
+    h.sh("check", "bad.hydro", "--message-format", "json")
+
+
+@scenario("check_missing_file")
+def _(h: Driver) -> None:
+    h.sh("check", "missing.hydro")
+
+
+@scenario("check_missing_import")
+def _(h: Driver) -> None:
+    h.write("m.hydro", 'import "nope.hydro"\n\nfn main() {}\n')
+    h.sh("check", "m.hydro")
+    h.sh("check", "m.hydro", "--message-format=json")
+
+
+@scenario("run_hello")
+def _(h: Driver) -> None:
+    h.write("hello.hydro", HELLO)
+    h.sh("run", "hello.hydro")
+
+
+@scenario("run_args_stdin")
+def _(h: Driver) -> None:
+    h.write(
+        "prog.hydro",
+        'fn main() {\n'
+        '    let a = args()\n'
+        '    println("n={}", a.len())\n'
+        '    if a.len() > 1 { println("a1={}", a[1]) }\n'
+        '    if a.len() > 2 { println("a2={}", a[2]) }\n'
+        '    println("in={}", read_line())\n'
+        '}\n',
+    )
+    h.sh("run", "prog.hydro", "--", "alpha", "two words", stdin="hello world\n")
+
+
+@scenario("run_exit_code")
+def _(h: Driver) -> None:
+    h.write("exit7.hydro", "fn main() -> Int {\n    7\n}\n")
+    h.sh("run", "exit7.hydro")
+
+
+@scenario("run_panic")
+def _(h: Driver) -> None:
+    h.write("p.hydro", 'fn main() {\n    panic("boom")\n}\n')
+    h.sh("run", "p.hydro")
+
+
+@scenario("build_and_execute")
+def _(h: Driver) -> None:
+    h.write("hello.hydro", HELLO)
+    h.sh("build", "hello.hydro", "-o", "hello.bin")
+    if h.exists("hello.bin"):
+        h.run_program("hello.bin")
+    h.sh("build", "hello.hydro")
+    if h.exists("hello"):
+        h.run_program("hello")
+
+
+@scenario("fmt_check_and_write")
+def _(h: Driver) -> None:
+    h.write("d.hydro", 'fn main(){println("x")}\n')
+    h.sh("fmt", "--check", "d.hydro")
+    h.sh("fmt", "d.hydro")
+    h.snapshot("after fmt")
+    h.write("c.hydro", 'fn main() { println("x") }\n')
+    h.sh("fmt", "--check", "c.hydro")
+    h.sh("fmt", "--check", "--quiet", "c.hydro")
+
+
+@scenario("fmt_syntax_error")
+def _(h: Driver) -> None:
+    h.write("bad.hydro", "fn main( {\n")
+    h.sh("fmt", "bad.hydro")
+    h.snapshot("unchanged")
+
+
+@scenario("explain")
+def _(h: Driver) -> None:
+    h.sh("explain", "--list")
+    h.sh("explain", "H0200")
+    h.sh("explain", "H0200", "--json")
+    h.sh("explain", "mutability")
+    h.sh("explain", "H9999")
+
+
+@scenario("doc")
+def _(h: Driver) -> None:
+    h.write(
+        "docdemo.hydro",
+        "//! Module docs\n\n"
+        "/// Adds one.\n"
+        "fn add(a: Int, b: Int) -> Int { a + b }\n\n"
+        'fn main() { println("{}", add(1, 2)) }\n',
+    )
+    h.sh("doc", "--format", "markdown", "docdemo.hydro")
+    h.sh("doc", "--format", "json", "docdemo.hydro")
+
+
+@scenario("doctor")
+def _(h: Driver) -> None:
+    h.sh("doctor")
+
+
+@scenario("new_templates")
+def _(h: Driver) -> None:
+    for name, template in (("basicapp", "basic"), ("cliapp", "cli"), ("libapp", "lib")):
+        h.sh("new", name, "--template", template)
+    h.snapshot("new projects")
+    h.sh("new", "basicapp")
+
+
+@scenario("init_project")
+def _(h: Driver) -> None:
+    h.sh("init")
+    h.snapshot("init files")
+
+
+@scenario("test_blocks")
+def _(h: Driver) -> None:
+    h.write("pass.hydro", 'test "ok" {\n    assert(1 + 1 == 2)\n}\n')
+    h.write("fail.hydro", 'test "bad" {\n    assert(1 == 2, "one is not two")\n}\n')
+    h.write("none.hydro", "fn helper() -> Int { 1 }\n")
+    h.sh("test", "pass.hydro")
+    h.sh("test", "fail.hydro")
+    h.sh("test", "none.hydro")
+
+
+@scenario("project_commands")
+def _(h: Driver) -> None:
+    h.write(
+        "hydrogen.toml",
+        '[package]\nname = "p"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n'
+        "[dependencies]\n\n[ffi]\nincludes = []\nlibs = []\n",
+    )
+    h.write("src/main.hydro", HELLO)
+    h.write("tests/test_blocks/basic.hydro", 'fn add(a: Int, b: Int) -> Int { a + b }\n\ntest "addition" {\n    assert(add(2, 3) == 5)\n}\n')
+    h.sh("check")
+    h.sh("run")
+    h.sh("test")
+    h.sh("build")
+    if h.exists("target/p"):
+        h.run_program("target/p")
+
+
+@scenario("removed_options")
+def _(h: Driver) -> None:
+    h.write("hello.hydro", HELLO)
+    h.sh("build", "hello.hydro", "--emit-cpp")
+    h.sh("build", "hello.hydro", "--backend=cpp")
+    h.sh("build", "hello.hydro", "--backend", "cpp")
+    h.sh("run", "hello.hydro", "--unknown-flag")
+
+
+@scenario("mcp_session")
+def _(h: Driver) -> None:
+    h.mcp(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "run_cli_checks", "version": "1"},
+                },
+            },
+            {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+        ]
+    )
+
+
+@scenario("lsp_session")
+def _(h: Driver) -> None:
+    h.lsp(
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": None, "capabilities": {}}},
+            {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None},
+            {"jsonrpc": "2.0", "method": "exit", "params": None},
+        ]
+    )
+
+
+def run_scenario(name: str, fn, binary: pathlib.Path, timeout: float, normalize_version: bool, keep: bool) -> tuple[list, pathlib.Path | None]:
+    base = pathlib.Path(tempfile.mkdtemp(prefix="hydrogen_cli_"))
+    # Use a fixed leaf name: project `init` derives the package name from the
+    # current directory's basename, and both sides must see the same name.
+    workdir = base / "work"
+    workdir.mkdir()
+    try:
+        d = Driver(binary, workdir, timeout, normalize_version)
+        fn(d)
+        return d.transcript, (workdir if keep else None)
+    finally:
+        if not keep:
+            shutil.rmtree(base, ignore_errors=True)
+
+
+def render_transcript(items) -> str:
+    parts = []
+    for label, rc, out, err in items:
+        parts.append(f"$ {label}\nrc={rc}\n--- stdout ---\n{out}\n--- stderr ---\n{err}\n")
+    return "\n".join(parts)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--reference", default=os.environ.get("REFERENCE_HYDROGEN", str(ROOT / "build" / "hydrogen")))
+    ap.add_argument("--candidate", default=os.environ.get("HYDROGEN_BIN", ""))
+    ap.add_argument("--filter", default="")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--keep-work", action="store_true")
+    ap.add_argument("--normalize-version", action="store_true")
+    ap.add_argument("--timeout", type=float, default=60.0)
+    args = ap.parse_args()
+
+    scenarios = [(n, f) for n, f in SCENARIOS if args.filter in n]
+    if args.list:
+        for n, _ in scenarios:
+            print(n)
+        return 0
+    if not args.candidate:
+        print("run_cli_checks.py: --candidate (or HYDROGEN_BIN) is required", file=sys.stderr)
+        return 2
+    ref = pathlib.Path(args.reference).resolve()
+    cand = pathlib.Path(args.candidate).resolve()
+    for label, path in (("reference", ref), ("candidate", cand)):
+        if not path.is_file() or not os.access(path, os.X_OK):
+            print(f"run_cli_checks.py: {label} compiler not executable: {path}", file=sys.stderr)
+            return 2
+
+    passed = failed = 0
+    failures: list[str] = []
+    results = []
+    for name, fn in scenarios:
+        ref_items, ref_dir = run_scenario(name, fn, ref, args.timeout, args.normalize_version, args.keep_work)
+        cand_items, cand_dir = run_scenario(name, fn, cand, args.timeout, args.normalize_version, args.keep_work)
+        ok = ref_items == cand_items
+        results.append({"name": name, "ok": ok, "reference_dir": str(ref_dir) if ref_dir else None, "candidate_dir": str(cand_dir) if cand_dir else None})
+        if ok:
+            passed += 1
+            print(f"PASS  cli/{name}")
+        else:
+            failed += 1
+            failures.append(name)
+            print(f"FAIL  cli/{name}")
+            ref_text = render_transcript(ref_items).splitlines()
+            cand_text = render_transcript(cand_items).splitlines()
+            for line in list(difflib.unified_diff(ref_text, cand_text, fromfile="reference", tofile="candidate", lineterm=""))[:80]:
+                print(f"      {line}")
+            if ref_dir:
+                print(f"      reference workdir kept: {ref_dir}")
+            if cand_dir:
+                print(f"      candidate workdir kept: {cand_dir}")
+    print()
+    print(f"CLI CHECK SUMMARY: {passed} passed, {failed} failed, {passed + failed} total")
+    if failures:
+        print("failed checks:")
+        for f in failures:
+            print(f"  - cli/{f}")
+    if args.json:
+        print(json.dumps({"passed": passed, "failed": failed, "scenarios": results}, ensure_ascii=False))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
