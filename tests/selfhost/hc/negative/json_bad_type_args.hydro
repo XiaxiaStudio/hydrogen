@@ -1,0 +1,1 @@
+fn main() { let x: Json<Int> = json_null() }

@@ -1,0 +1,3 @@
+#[panic_handler]
+fn bad(x: Int) -> Never { exit(1) }
+fn main() {}

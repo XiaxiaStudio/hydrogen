@@ -1,0 +1,7 @@
+text pool-0-1-2-3-4-5-6-7-8-9
+nums len=24 sum=4324
+closure [202, 204, 206]
+box 5 6
+pair 8 7
+map len=3 a=1 c=3
+threads 79800

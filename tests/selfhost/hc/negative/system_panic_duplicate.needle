@@ -1,0 +1,1 @@
+duplicate #[panic_handler] attribute (first handler is 'a')

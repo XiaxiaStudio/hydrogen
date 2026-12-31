@@ -1,0 +1,41 @@
+// Additional Json stringify/pretty/is_*/as_* /as_object/at/equality coverage.
+fn try_parse(label: String, text: String) {
+    match json_parse(text) {
+        Result::Ok(j) => println("{} OK {}", label, j),
+        Result::Err(e) => println("{} ERR {}", label, e),
+    }
+}
+
+fn main() {
+    let text = "{\"z\": [1, 2.5, true, false, null, \"a\\nb\"], \"a\": {\"k\": \"v\"}, \"dup\": 1, \"dup\": 2}"
+    match json_parse(text) {
+        Result::Ok(j) => {
+            println("compact={}", j)
+            println("stringify={}", json_stringify(j))
+            println("pretty={}", j.to_pretty())
+            println("prettystr={}", json_stringify_pretty(j))
+            println("dups={} zlen={} aname={}", j.get("dup").unwrap().as_int().unwrap(), j.get("z").unwrap().len(), j.get("a").unwrap().as_object().unwrap().get("k").unwrap().as_string().unwrap())
+            println("types {} {} {} {} {} {} {}", j.is_object(), j.get("z").unwrap().is_array(), j.get("z").unwrap().at(0).unwrap().is_int(), j.get("z").unwrap().at(1).unwrap().is_float(), j.get("z").unwrap().at(2).unwrap().is_bool(), j.get("z").unwrap().at(4).unwrap().is_null(), j.get("z").unwrap().at(5).unwrap().is_string())
+            println("as {} {} {} {}", j.get("z").unwrap().at(1).unwrap().as_float().unwrap(), j.get("z").unwrap().at(0).unwrap().as_float().unwrap(), j.get("z").unwrap().at(2).unwrap().as_bool().unwrap(), j.get("z").unwrap().at(5).unwrap().as_string().unwrap())
+            println("badtypes {} {} {} {}", j.get("a").unwrap().as_int().is_none(), j.get("z").unwrap().as_string().is_none(), j.get("a").unwrap().as_array().is_none(), j.get("z").unwrap().as_object().is_none())
+        }
+        Result::Err(e) => println("parse_err={}", e),
+    }
+    println("eqint={} eqfloat={} eqobj={}", json_int(1) == json_int(1), json_int(1) == json_float(1.0), json_object(Map { "b": json_int(2), "a": json_int(1) }) == json_object(Map { "a": json_int(1), "b": json_int(2) }))
+    println("floatfmt={} {} {} {}", json_float(2.0), json_float(-0.0), json_float(1.5), json_float(3.25))
+    let obj = json_object(Map { "b": json_string("x\"y"), "a": json_null() })
+    println("obj={}", obj)
+    println("objget={} missing={}", obj.get("b").unwrap().as_string().unwrap(), obj.get("missing").is_none())
+    let a = json_array( [json_int(1), json_int(2), json_int(3)])
+    println("at0={} atbad={} len={}", a.at(0).unwrap().as_int().unwrap(), a.at(9).is_none(), a.len())
+    println("emptyarr={} emptyobj={}", json_array( []), json_object(Map {}))
+    println("esc={}", json_string("tab\t nl\n quote\" slash\\ ctrl\x01"))
+    let agg_arr = [json_int(1), json_string("x")]
+    let agg_map = Map { "k": json_bool(true) }
+    println("agg={} {} eq={}", agg_arr, agg_map, [json_int(1)] == [json_int(1)])
+    try_parse("trail", "true x")
+    try_parse("arr", "[1,")
+    try_parse("obj", "{\"a\":}")
+    try_parse("hex", "\"\\u12x4\"")
+    try_parse("surr", "\"\\ud800\"")
+}

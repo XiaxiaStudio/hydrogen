@@ -73,8 +73,7 @@ check-corpus inputs:
     inherent/other-trait/static calls, ordering, Map keys, dyn impl targets and
     receiver mutation. Supertraits, generic trait declarations, associated type
     defaults, and `const dyn Trait` remain deferred (the shared parser rejects
-    the first three; hc general constants otherwise support non-atomic types),
-    as do the builtin Allocator hooks used by some upstream fixtures.
+    the first three; hc general constants otherwise support non-atomic types).
   * fixtures cover H concurrency part 1: `spawn`/`JoinHandle` (named function
     values, closures and captures, nested spawn/join, join twice, handles in
     Array/Option/Map/Box/struct, worker panic propagation incl. dynamic panic
@@ -122,10 +121,21 @@ check-corpus inputs:
     restrictions, static constructor/method misuse, bare constructor values,
     Ordering constants/methods/formatting/equality, fence argument type,
     sync constructor arity, Mutex/RwLock/guard/Condvar/Once misuse and
-    immutable guard set. `#[panic_handler]`, `#[global_allocator]`/`Allocator`
-    hooks and the remaining raw_alloc bootstrap surface are deferred to the
-    next task; lock poisoning, timed Condvar waits and `AtomicI*`/`AtomicPtr`
-    remain out of scope.
+    immutable guard set. Lock poisoning, timed Condvar waits and
+    `AtomicI*`/`AtomicPtr` remain out of scope.
+  * fixtures cover the system/runtime surface: `#[repr(C)]`,
+    `#[repr(packed)]`, `#[repr(align(N))]`, `size_of`/`align_of`/`offset_of`
+    layout queries and real struct memory layout; `#[panic_handler]` routing
+    for explicit panic, assert, array bounds and OOM with custom exit codes;
+    `trait Allocator`/`#[global_allocator]` hook accounting, dealloc on array
+    growth, OOM handling and multi-thread allocation (with a repeated-run
+    stress sidecar); and Json builtins (`json_parse`, `json_stringify`,
+    `json_stringify_pretty`, constructors), methods (`get`, `at`, `as_*`,
+    `is_*`, `len`, `to_string`, `to_pretty`), equality, formatting and parser
+    diagnostics. Negative diagnostics cover handler signature/return/duplicate/
+    placement, allocator reserved/missing/unknown method and signature checks,
+    factory return/genericity, layout query misuse and Json argument/method/
+    type-argument errors.
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
     adjacent `.needle` file (used for self/immutability, alias,

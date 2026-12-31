@@ -122,6 +122,13 @@ const HC_GC_OFF_ALLOC_LOCK = 8500008
 const HC_GC_OFF_BUMP = 8500016
 const HC_GC_OFF_CLOCK_START = 8500024
 const HC_GC_OFF_CONST_ROOTS = 8500032
+// System hook metadata: panic handler code address and custom-allocator hooks
+// (code addresses + instance/ready flag), written by _start before main.
+const HC_GC_OFF_PANIC_HANDLER = 8500040
+const HC_GC_OFF_ALLOC_READY = 8500048
+const HC_GC_OFF_ALLOC_SELF = 8500056
+const HC_GC_OFF_ALLOC_FN = 8500064
+const HC_GC_OFF_DEALLOC_FN = 8500072
 // ThreadState layout (GC-managed 128-byte block). The closure and error are
 // H strings/function values (GC pointers); the remaining words are machine
 // state (initial stack pointer, saved frame registers, stack mapping, tid).
@@ -1400,6 +1407,59 @@ fn hc_rt_alloc(a: *mut Asm, oom_off: Int, gc_off: Int, take_off: Int) -> Int {
     return start
 }
 
+// Custom #[global_allocator] wrapper around the normal allocator. The hook is
+// invoked with the reference-compatible rounded block size
+// (align16(size + 16)) and receives the allocator instance from metadata as
+// `self`; a null return routes to the OOM panic stub. The actual hc GC heap is
+// still used for storage (the hook is a faithful allocation accounting/OOM
+// surface, not an alternative memory arena).
+fn hc_rt_alloc_custom(a: *mut Asm, base_off: Int, oom_off: Int) -> Int {
+    let start = a64_here(a)
+    a64_str_pre_sp(a, 30)
+    a64_str_pre_sp(a, 0)
+    var rr = 3
+    while rr <= 16 {
+        a64_str_pre_sp(a, rr)
+        rr += 1
+    }
+    // Stack: x16@0, x15@16, ..., x3@208, x0@224, x30@240.
+    a64_mov_imm(a, 17, HC_GC_OFF_ALLOC_READY)
+    a64_add_reg(a, 17, 28, 17)
+    a64_ldr_off(a, 17, 17, 0)
+    let b_skip = a64_cbz_ph(a, 17)
+    a64_ldr_off(a, 0, 31, 224)
+    a64_add_imm(a, 1, 0, 31)
+    a64_mov_imm(a, 2,-16)
+    a64_and(a, 1, 1, 2)
+    a64_mov_imm(a, 2, HC_GC_OFF_ALLOC_SELF)
+    a64_add_reg(a, 2, 28, 2)
+    a64_ldr_off(a, 0, 2, 0)
+    a64_mov_imm(a, 2, HC_GC_OFF_ALLOC_FN)
+    a64_add_reg(a, 2, 28, 2)
+    a64_ldr_off(a, 16, 2, 0)
+    let b_nofn = a64_cbz_ph(a, 16)
+    a64_blr(a, 16)
+    let b_oom = a64_cbz_ph(a, 0)
+    let hook_done = a64_here(a)
+    a64_patch_cbz(a, b_skip, hook_done, 17)
+    a64_patch_cbz(a, b_nofn, hook_done, 16)
+    var ri = 16
+    var off = 0
+    while ri >= 3 {
+        a64_ldr_off(a, ri, 31, off)
+        ri -= 1
+        off += 16
+    }
+    a64_ldr_off(a, 0, 31, 224)
+    a64_ldr_off(a, 30, 31, 240)
+    a64_add_imm(a, 31, 31, 256)
+    a64_b(a, base_off)
+    let oom = a64_here(a)
+    a64_patch_cbz(a, b_oom, oom, 0)
+    a64_b(a, oom_off)
+    return start
+}
+
 // Raw byte allocator used by the `raw_alloc` builtin. x0 = requested size in
 // bytes -> x0 = page-aligned (hence >=16-byte aligned) zero-initialized mapping,
 // or null when size <= 0 or mmap fails. raw_alloc maps directly from the kernel
@@ -1743,7 +1803,7 @@ fn hc_rt_arr_sort(a: *mut Asm, str_cmp_off: Int, kind: Int) -> Int {
 // (new cap = 4 for an empty array, else 2 * cap) and leaks the old buffer (no
 // GC). The header address is stable; the compiler only allows push on a
 // mutable local array variable.
-fn hc_rt_arr_push(a: *mut Asm, alloc_off: Int) -> Int {
+fn hc_rt_arr_push(a: *mut Asm, alloc_off: Int, custom: Bool) -> Int {
     let start = a64_here(a)
     a64_str_pre_sp(a, 30)
     a64_mov_reg(a, 3, 0) // arr
@@ -1786,6 +1846,42 @@ fn hc_rt_arr_push(a: *mut Asm, alloc_off: Int) -> Int {
     a64_patch_bcond(a, copy_done, lcopy_done, 10)
     a64_str_off(a, 7, 3, 8) // cap = new_cap
     a64_str_off(a, 9, 3, 16) // data = new data
+    if custom {
+        // Release the old data buffer through the global allocator's dealloc
+        // hook (mirroring the reference h_rt_realloc alloc-new/copy/dealloc-old
+        // protocol). The empty first-growth case has no old buffer.
+        let b_no_old = a64_cbz_ph(a, 10)
+        a64_mov_imm(a, 17, HC_GC_OFF_ALLOC_READY)
+        a64_add_reg(a, 17, 28, 17)
+        a64_ldr_off(a, 17, 17, 0)
+        let b_skip = a64_cbz_ph(a, 17)
+        a64_mov_imm(a, 2, HC_GC_OFF_ALLOC_SELF)
+        a64_add_reg(a, 2, 28, 2)
+        a64_ldr_off(a, 0, 2, 0)
+        a64_mov_imm(a, 2, HC_GC_OFF_DEALLOC_FN)
+        a64_add_reg(a, 2, 28, 2)
+        a64_ldr_off(a, 16, 2, 0)
+        let b_nofn = a64_cbz_ph(a, 16)
+        a64_sub_imm(a, 1, 10, 16)
+        a64_mov_reg(a, 2, 6)
+        a64_add_reg(a, 2, 2, 2)
+        a64_add_reg(a, 2, 2, 2)
+        a64_add_reg(a, 2, 2, 2)
+        a64_add_imm(a, 2, 2, 31)
+        a64_mov_imm(a, 17,-16)
+        a64_and(a, 2, 2, 17)
+        a64_str_pre_sp(a, 3)
+        a64_str_pre_sp(a, 4)
+        a64_str_pre_sp(a, 5)
+        a64_blr(a, 16)
+        a64_ldr_post_sp(a, 5)
+        a64_ldr_post_sp(a, 4)
+        a64_ldr_post_sp(a, 3)
+        let dealloc_done = a64_here(a)
+        a64_patch_cbz(a, b_no_old, dealloc_done, 10)
+        a64_patch_cbz(a, b_skip, dealloc_done, 17)
+        a64_patch_cbz(a, b_nofn, dealloc_done, 16)
+    }
     // Store value at data[len] and bump len (both the grow and no-grow paths).
     let lspace = a64_here(a)
     a64_patch_bcond(a, has_space, lspace, 11)
@@ -1962,6 +2058,59 @@ fn hc_rt_panic_dyn(a: *mut Asm) -> Int {
     a64_mov_imm(a, 0, 101)
     a64_mov_imm(a, 8, 94)
     a64_svc(a, 0)
+    return start
+}
+
+// Handler-dispatch entry for #[panic_handler] programs: x0 = message String
+// data pointer (length at [x0-8]). Loads the handler code address stored in GC
+// metadata by _start and calls it with x0; a non-returning handler is required,
+// so a fall-through exits with status 101 instead of returning into the
+// default panic path.
+fn hc_rt_panic_handler_entry(a: *mut Asm) -> Int {
+    let start = a64_here(a)
+    let b_no_meta = a64_cbz_ph(a, 28)
+    // Panic handlers may format/print using ordinary H allocations. Disable
+    // the custom allocator hook for the handler (so an OOM panic cannot
+    // recurse through its own hook); the bootstrap heap takes over.
+    a64_mov_imm(a, 16, HC_GC_OFF_ALLOC_READY)
+    a64_add_reg(a, 16, 28, 16)
+    a64_mov_imm(a, 17, 0)
+    a64_str_off(a, 17, 16, 0)
+    a64_mov_imm(a, 16, HC_GC_OFF_PANIC_HANDLER)
+    a64_add_reg(a, 16, 28, 16)
+    a64_ldr_off(a, 16, 16, 0)
+    let b_no_fn = a64_cbz_ph(a, 16)
+    a64_blr(a, 16)
+    let trap = a64_here(a)
+    a64_patch_cbz(a, b_no_meta, trap, 28)
+    a64_patch_cbz(a, b_no_fn, trap, 16)
+    a64_mov_imm(a, 0, 101)
+    a64_mov_imm(a, 8, 94)
+    a64_svc(a, 0)
+    return start
+}
+
+// Fixed-message stub for handler programs: materialize the H String value for
+// `msg` in x0 and tail-branch to the handler-dispatch entry.
+fn hc_rt_panic_handler_fixed(a: *mut Asm, msg: String, entry_off: Int) -> Int {
+    let off = a64_add_string(a, msg)
+    let start = a64_here(a)
+    a64_emit_addr(a, 0, off)
+    a64_b(a, entry_off)
+    return start
+}
+
+// OOM variant for threaded programs: release the allocator spinlock before
+// entering the panic handler (the handler may allocate).
+fn hc_rt_panic_handler_fixed_oom(a: *mut Asm, msg: String, entry_off: Int, lock_off: Int) -> Int {
+    let off = a64_add_string(a, msg)
+    let start = a64_here(a)
+    a64_mov_imm(a, 1, lock_off)
+    a64_add_reg(a, 1, 28, 1)
+    a64_mov_imm(a, 2, 0)
+    a64_stlr(a, 2, 1)
+    a64_emit_addr(a, 0, off)
+    a64_b(a, entry_off)
     return start
 }
 

@@ -1,0 +1,1 @@
+global allocator impl for type 'A<Int>' must not be generic

@@ -1,0 +1,57 @@
+// Additional repr(C)/packed/align and Bool/Unit/enum layout coverage.
+#[repr(C)]
+struct CBox { a: Bool, b: Bool, c: Int, d: Bool }
+
+#[repr(packed)]
+struct PBox { a: Bool, b: Int, c: Bool, d: Float }
+
+#[repr(C, align(16))]
+struct Aligned { flag: Bool, n: Int }
+
+#[repr(align(32))]
+struct Align32 { x: Bool }
+
+struct Default { flag: Bool, n: Int, flag2: Bool }
+#[repr(C)]
+struct Nested { inner: CBox, flag: Bool }
+#[repr(C)]
+struct Pair<T> { left: T, right: T }
+
+#[repr(packed)]
+struct PBool<T> { a: Bool, b: T, c: Bool }
+
+enum Tagged { None, One(Int) }
+
+fn main() {
+    println("cbox {} {} {} {} {} {}", size_of::<CBox>(), align_of::<CBox>(), offset_of::<CBox>("a"), offset_of::<CBox>("b"), offset_of::<CBox>("c"), offset_of::<CBox>("d"))
+    println("pbox {} {} {} {} {} {}", size_of::<PBox>(), align_of::<PBox>(), offset_of::<PBox>("a"), offset_of::<PBox>("b"), offset_of::<PBox>("c"), offset_of::<PBox>("d"))
+    println("aligned {} {} {}", size_of::<Aligned>(), align_of::<Aligned>(), offset_of::<Aligned>("n"))
+    println("align32 {} {} {}", size_of::<Align32>(), align_of::<Align32>(), offset_of::<Align32>("x"))
+    println("default {} {} {}", size_of::<Default>(), align_of::<Default>(), offset_of::<Default>("flag2"))
+    println("nested {} {} {}", size_of::<Nested>(), align_of::<Nested>(), offset_of::<Nested>("flag"))
+    println("enum {} {}", size_of::<Tagged>(), align_of::<Tagged>())
+
+    let pr: Pair<Int> = Pair { left: 11, right: 22 }
+    let pg: Pair<Bool> = Pair { left: true, right: false }
+    println("pair {} {} {} {} {} {}", size_of::<Pair<Bool>>(), size_of::<Pair<Int>>(), offset_of::<Pair<Bool>>("right"), pr.left, pr.right, pg.right)
+    let pb: PBool<Int> = PBool { a: true, b: 7, c: false }
+    println("pbool {} {} {} {} {}", size_of::<PBool<Int>>(), offset_of::<PBool<Int>>("b"), pb.a, pb.b, pb.c)
+
+    var c = CBox { a: true, b: false, c: 1234567890123, d: true }
+    c.a = false
+    c.b = true
+    c.d = false
+    println("c fields {} {} {} {}", c.a, c.b, c.c, c.d)
+
+    var p = PBox { a: true, b: 7, c: false, d: 1.5 }
+    p.a = false
+    p.b = 9000000007
+    p.c = true
+    p.d = 2.5
+    println("p fields {} {} {} {}", p.a, p.b, p.c, p.d)
+
+    var a = Aligned { flag: true, n: 44 }
+    println("a fields {} {}", a.flag, a.n)
+    var n = Nested { inner: CBox { a: false, b: true, c: 9, d: true }, flag: true }
+    println("n fields {} {} {} {} {}", n.inner.a, n.inner.b, n.inner.c, n.inner.d, n.flag)
+}

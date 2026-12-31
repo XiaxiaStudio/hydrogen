@@ -1,0 +1,48 @@
+compact={"a":{"k":"v"},"dup":2,"z":[1,2.5,true,false,null,"a\nb"]}
+stringify={"a":{"k":"v"},"dup":2,"z":[1,2.5,true,false,null,"a\nb"]}
+pretty={
+  "a": {
+    "k": "v"
+  },
+  "dup": 2,
+  "z": [
+    1,
+    2.5,
+    true,
+    false,
+    null,
+    "a\nb"
+  ]
+}
+prettystr={
+  "a": {
+    "k": "v"
+  },
+  "dup": 2,
+  "z": [
+    1,
+    2.5,
+    true,
+    false,
+    null,
+    "a\nb"
+  ]
+}
+dups=2 zlen=6 aname=v
+types true true true true true true true
+as 2.5 1 true a
+b
+badtypes true true true true
+eqint=true eqfloat=false eqobj=true
+floatfmt=2.0 -0.0 1.5 3.25
+obj={"a":null,"b":"x\"y"}
+objget=x"y missing=true
+at0=1 atbad=true len=3
+emptyarr=[] emptyobj={}
+esc="tab\t nl\n quote\" slash\\ ctrl\u0001"
+agg=[1, "x"] {k: true} eq=true
+trail ERR JSON parse error at byte 5: unexpected trailing characters
+arr ERR JSON parse error at byte 3: unexpected end of input
+obj ERR JSON parse error at byte 5: unexpected character '}'
+hex ERR JSON parse error at byte 6: invalid hex digit in unicode escape
+surr ERR JSON parse error at byte 7: unpaired high surrogate

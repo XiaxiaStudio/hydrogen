@@ -2,6 +2,19 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.16 M2 系统/布局/Json/钩子（2027-01-01）
+
+### Added / Changed
+
+- **repr 感知布局**：`#[repr(C)]`、`#[repr(packed)]`、`#[repr(align(N))]`（可组合）；`size_of`/`align_of`/`offset_of` 与参考一致；struct 字段加载/存储/新描述符（Bool 1 字节/Unit 0/其他 8 字节 cell 模型；嵌套/枚举）；默认 struct 程序保留旧 8 字节路径，使 check_dump 字节不变。
+- **`#[panic_handler]`**：顶层函数签名 `fn(String) -> Never`、重复/位置/返回类型诊断；所有 panic 入口（assert、OOB、除零、unwrap、OOM 等）分发；处理器入口临时禁用自定义分配器。
+- **`trait Allocator` + `#[global_allocator]`**：alloc/dealloc 校验、工厂签名/返回类型/泛型限制、重复/位置/缺方法诊断；hook 启动、GC 禁用、reference-rounded `(size+31)&~15` 尺寸、null → OOM、数组增长 dealloc；仅声明 Allocator impl/工厂时注册 builtin trait。实现为 hc 堆上的 hook/计数包装（非 arena 替代；raw_alloc/raw_free 绕过；通用回收不调用 dealloc）。
+- **Json**：`Json` 类型、json_* 内建（parse/stringify/pretty/null/bool/int/float/string/array/object）、方法与格式化/相等；按需发射 `HC_RUNTIME_EXT_JSON_SRC`（raw 16 字节 tagged 节点）；JSON 聚合通过条件 patch 描述符；float 用既有格式化（极端精度/量级与参考有差异，1e-400 拒绝，极大整数 token 溢出行为不同）。
+- **模块/测试**：新增 `selfhost/src/hc_layout.hydro`（269 行）与 `hc_layout_patch.hydro`（35 行）；`hc.hydro` 29629 行、`hc_rt.hydro` 2670 行、`hc_runtime_src.hydro` 35 行/209.1KB；10 正 +17 负夹具（含 systems_allocator_pool.stress=5）；`run_hc_checks.py` **1623/1623**；fmt 523（全仓 1377）；M1 语料 **1373/1373**（lexer 21/21、parser 4/4、AST 4/4、check 330+1373）；diag 375；fuzz 300；run_tests 618/618；tooling 46/46；tests/run 调查 **129/134 通过、5 编译失败（FFI 3、TCP 2）、0 mismatch**。
+- **自举/门禁**：fix1==fix2==fix3 **2,787,025 B、sha256 `475eef466ef5daf59232637bd4ffd66f3ef1108a2751d6b370a25d181bccdc2a`**（v1.4.15 bootstrap 104s/107s/105s）；v1.4.12 种子门禁 hc_h1 2,787,041 B `8b6dbf08…`；check_dump 不变 **1,968,987 B、`9fb9d535…`**（330+1373 两阶段一致）；官方两 seed 门禁通过。
+- **预留/文档**：CLI 侦察已归档 `docs/SELF_HOST.md` §12，task-87/88/89 建立；`tests/selfhost/run_cli_checks.py` 24 场景自检通过；参考侧宿主 OS 原语在隔离分支 `host-builtins-ref`（72fb3e0，634/307 测试通过）待与 H 侧一起合并；Windows 真机测试按用户要求暂停。
+- 发布：待 `v1.4.16` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+
 ## 1.4.15 M2 语言完备性（通用 const/数组模式/Never/求值顺序/OOM）与并发 lost-wakeup 修复（2026-12-31）
 
 ### Added / Changed

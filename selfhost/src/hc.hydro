@@ -825,6 +825,8 @@ import "parser.hydro"
 import "a64.hydro"
 import "hc_rt.hydro"
 import "hc_runtime_src.hydro"
+import "hc_layout.hydro"
+import "hc_layout_patch.hydro"
 
 // Generic parameter list: names plus per-parameter trait bounds (flat trait-id
 // storage; bstart/bcount are indexed parallel to names). Used by generic
@@ -911,6 +913,7 @@ const HC_TY_RWREAD_GUARD = 29
 const HC_TY_RWWRITE_GUARD = 30
 const HC_TY_CONDVAR = 31
 const HC_TY_ONCE = 32
+const HC_TY_JSON = 33
 
 const HC_ATOMIC_BOOL = 0
 const HC_ATOMIC_U8 = 1
@@ -944,6 +947,7 @@ const HC_DESC_DYN = 15
 // the identity and formatting is never requested (dyn str thunks are empty
 // and direct formatting is rejected at compile time).
 const HC_DESC_HANDLE = 16
+const HC_DESC_JSON = 17
 
 // The value heap/GC constants (HC_GC_HEAP_SIZE = 256 MiB, metadata, mark stack,
 // bitmap offsets and size classes) live in hc_rt.hydro and are imported here.
@@ -1045,6 +1049,17 @@ struct Compiler {
     asm: Asm,
     arena: *mut Int,
     root: Int,
+    // System hooks (#[panic_handler] / #[global_allocator]).
+    panic_handler_fidx: Int,
+    global_allocator_fidx: Int,
+    allocator_tid: Int,
+    allocator_alloc_fidx: Int,
+    allocator_dealloc_fidx: Int,
+    custom_allocator: Int,
+    custom_layout: Int,
+    panic_entry: Int,
+    panic_oom_normal_val: Int,
+    panic_thread_fail_val: Int,
     strings_ptr: *const String,
     strings_len: Int,
     // Float literal values from the parser side table; EK_FLOAT_LIT carries an
@@ -1069,6 +1084,13 @@ struct Compiler {
     struct_fcount: Array<Int>,
     field_names: Array<String>,
     field_types: Array<Int>,
+    // Repr-aware struct layout metadata: per-field byte offsets (parallel to
+    // field_types) and per-struct total size/alignment. Default structs keep
+    // 8-byte field cells at i*8; repr(C)/repr(packed)/repr(align(N)) use the
+    // reference C-like/packed layout (Bool=1, Unit=0, every other value=8).
+    field_offsets: Array<Int>,
+    struct_sizes: Array<Int>,
+    struct_aligns: Array<Int>,
     enum_names: Array<String>,
     enum_decls: Array<Int>,
     enum_tids: Array<Int>,
@@ -1096,7 +1118,7 @@ struct Compiler {
     // classification DFS colors (0/1/2 lazy/3 inline), actual initializer
     // function offsets, and dependency-ordered lazy constants.
     const_ann_tys: Array<Int>,
-    const_lazy: Array<Bool>,
+    const_lazy: Array<Int>,
     const_fn_code: Array<Int>,
     const_cls: Array<Int>,
     const_order: Array<Int>,
@@ -1126,6 +1148,9 @@ struct Compiler {
     gstruct_pstart: Array<Int>,
     gstruct_pcount: Array<Int>,
     gstruct_params: Array<String>,
+    gstruct_repr_c: Array<Bool>,
+    gstruct_repr_packed: Array<Bool>,
+    gstruct_repr_align: Array<Int>,
     genum_names: Array<String>,
     genum_decls: Array<Int>,
     genum_pstart: Array<Int>,
@@ -1266,6 +1291,8 @@ struct Compiler {
     col_dispatch_ret: Int,
     conc_handled: Int,
     conc_ret: Int,
+    json_handled: Int,
+    json_ret: Int,
     iter_cb_mode: Int,
     // Trait declarations/impls (static dispatch): trait metadata, associated
     // types, generic bounds on functions/methods/impls, and symbolic
@@ -1460,6 +1487,38 @@ unsafe fn hc_reject_link_hook(c: *mut Compiler, hooks: Int, fallback: Int) -> Bo
             hc_fail_node(c, fallback, "attribute '#[link_name]' is only supported on extern functions")
         }
         return false
+    }
+    return true
+}
+
+// Reject #[panic_handler]/#[global_allocator]/#[link_name] on declarations
+// that are not top-level functions (matching the reference system-hook
+// validation pass).
+unsafe fn hc_reject_hook_attrs(c: *mut Compiler, hooks: Int, fallback: Int) -> Bool {
+    if hooks == 0 {
+        return true
+    }
+    let arena = (*c).arena
+    let pl = ast_get(arena, hooks, HK_LOC_LINE)
+    let pc = ast_get(arena, hooks, HK_LOC_COL)
+    if ast_get(arena, hooks, HK_PANIC) != 0 {
+        if pl > 0 {
+            hc_fail(c, pl, pc, "attribute '#[panic_handler]' is only supported on top-level functions")
+        } else {
+            hc_fail_node(c, fallback, "attribute '#[panic_handler]' is only supported on top-level functions")
+        }
+        return false
+    }
+    if ast_get(arena, hooks, HK_GLOBAL) != 0 {
+        if pl > 0 {
+            hc_fail(c, pl, pc, "attribute '#[global_allocator]' is only supported on top-level functions")
+        } else {
+            hc_fail_node(c, fallback, "attribute '#[global_allocator]' is only supported on top-level functions")
+        }
+        return false
+    }
+    if ast_get(arena, hooks, HK_LINK_COUNT) != 0 {
+        return hc_reject_link_hook(c, hooks, fallback)
     }
     return true
 }
@@ -2345,6 +2404,8 @@ unsafe fn hc_instantiate_gstruct(c: *mut Compiler, tmpl: Int, args: Array<Int>, 
         (*c).struct_tids.push(-1)
         (*c).struct_fstart.push(0)
         (*c).struct_fcount.push(0)
+        (*c).struct_sizes.push(0)
+        (*c).struct_aligns.push(0)
         (*c).struct_gbase.push(tmpl)
         (*c).struct_garg_start.push( (*c).struct_gargs.len())
         (*c).struct_garg_count.push(args.len())
@@ -2365,16 +2426,21 @@ unsafe fn hc_instantiate_gstruct(c: *mut Compiler, tmpl: Int, args: Array<Int>, 
         if sname == "IterPair" {
             (*c).field_names.push("first")
             (*c).field_types.push(args[0])
+            (*c).field_offsets.push(0)
             (*c).field_names.push("second")
             (*c).field_types.push(args[1])
+            (*c).field_offsets.push(0)
             (*c).struct_fcount[si0] = 2
         } else {
             (*c).field_names.push("index")
             (*c).field_types.push(HC_TY_INT)
+            (*c).field_offsets.push(0)
             (*c).field_names.push("value")
             (*c).field_types.push(args[0])
+            (*c).field_offsets.push(0)
             (*c).struct_fcount[si0] = 2
         }
+        hc_compute_struct_layout(c, si0, false, false, 0)
         return tidb
     }
     if hc_gstruct_active_has(c, tmpl) {
@@ -2394,6 +2460,8 @@ unsafe fn hc_instantiate_gstruct(c: *mut Compiler, tmpl: Int, args: Array<Int>, 
     (*c).struct_tids.push(-1)
     (*c).struct_fstart.push(0)
     (*c).struct_fcount.push(0)
+    (*c).struct_sizes.push(0)
+    (*c).struct_aligns.push(0)
     (*c).struct_gbase.push(tmpl)
     (*c).struct_garg_start.push( (*c).struct_gargs.len())
     (*c).struct_garg_count.push(args.len())
@@ -2452,13 +2520,17 @@ unsafe fn hc_instantiate_gstruct(c: *mut Compiler, tmpl: Int, args: Array<Int>, 
         }
     }
     (*c).struct_fstart[si] = (*c).field_names.len()
-    var gfi = 0
-    while ok && gfi < gfnames.len() {
-        (*c).field_names.push(gfnames[gfi])
-        (*c).field_types.push(gftypes[gfi])
-        gfi += 1
+    if ok {
+        var gfi = 0
+        while ok && gfi < gfnames.len() {
+            (*c).field_names.push(gfnames[gfi])
+            (*c).field_types.push(gftypes[gfi])
+            (*c).field_offsets.push(0)
+            gfi += 1
+        }
+        (*c).struct_fcount[si] = gfnames.len()
+        hc_compute_struct_layout(c, si, (*c).gstruct_repr_c[tmpl], (*c).gstruct_repr_packed[tmpl], (*c).gstruct_repr_align[tmpl])
     }
-    (*c).struct_fcount[si] = gfnames.len()
     hc_pop_type_env(c, oldn)
     let _a = (*c).gstruct_active.pop()
     if !ok {
@@ -2690,6 +2762,9 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
     if k == HC_TY_ONCE {
         return "Once"
     }
+    if k == HC_TY_JSON {
+        return "Json"
+    }
     if k == HC_TY_PROJECTION {
         let pi = (*c).ty_b[rt]
         return hc_ty_name(c, (*c).ty_a[rt]) + "::" + (*c).proj_assoc[pi]
@@ -2761,6 +2836,10 @@ unsafe fn hc_ty_is_channel(c: *mut Compiler, t: Int) -> Bool {
 
 unsafe fn hc_ty_is_join(c: *mut Compiler, t: Int) -> Bool {
     return hc_ty_kind(c, t) == HC_TY_JOIN
+}
+
+unsafe fn hc_ty_is_json(c: *mut Compiler, t: Int) -> Bool {
+    return hc_ty_kind(c, t) == HC_TY_JSON
 }
 
 unsafe fn hc_ty_is_atomic(c: *mut Compiler, t: Int) -> Bool {
@@ -3360,6 +3439,12 @@ unsafe fn hc_peek_type_node(c: *mut Compiler, node: Int) -> Int {
     let targs = ast_get(arena, node, TY_ARGS)
     if name == "Never" && targs == 0 {
         return HC_TY_NEVER
+    }
+    if name == "Json" {
+        if targs != 0 {
+            return HC_TY_ERR
+        }
+        return hc_ty_json(c)
     }
     let active0 = hc_active_type_param(c, name)
     if active0 != HC_TY_ERR {
@@ -4238,6 +4323,9 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             }
             return HC_TY_ERR
         }
+        if name == "size_of" || name == "align_of" || name == "offset_of" {
+            return HC_TY_INT
+        }
         if name == "spawn" {
             return hc_ty_join(c)
         }
@@ -4322,6 +4410,15 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         }
         if name == "read_line" {
             return hc_ty_option(c, HC_TY_STRING)
+        }
+        if name == "json_parse" {
+            return hc_ty_result(c, hc_ty_json(c), HC_TY_STRING)
+        }
+        if name == "json_stringify" || name == "json_stringify_pretty" {
+            return HC_TY_STRING
+        }
+        if name == "json_null" || name == "json_bool" || name == "json_int" || name == "json_float" || name == "json_string" || name == "json_array" || name == "json_object" {
+            return hc_ty_json(c)
         }
         if name == "panic" {
             return HC_TY_NEVER
@@ -4439,6 +4536,39 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
             }
             if mname == "write" || mname == "write_volatile" {
                 return HC_TY_UNIT
+            }
+            return HC_TY_ERR
+        }
+        if hc_ty_kind(c, rty) == HC_TY_JSON {
+            if mname == "is_null" || mname == "is_bool" || mname == "is_int" || mname == "is_float" || mname == "is_string" || mname == "is_array" || mname == "is_object" {
+                return HC_TY_BOOL
+            }
+            if mname == "as_bool" {
+                return hc_ty_option(c, HC_TY_BOOL)
+            }
+            if mname == "as_int" {
+                return hc_ty_option(c, HC_TY_INT)
+            }
+            if mname == "as_float" {
+                return hc_ty_option(c, HC_TY_FLOAT)
+            }
+            if mname == "as_string" {
+                return hc_ty_option(c, HC_TY_STRING)
+            }
+            if mname == "as_array" {
+                return hc_ty_option(c, hc_ty_array(c, hc_ty_json(c)))
+            }
+            if mname == "as_object" {
+                return hc_ty_option(c, hc_ty_map(c, HC_TY_STRING, hc_ty_json(c)))
+            }
+            if mname == "get" || mname == "at" {
+                return hc_ty_option(c, hc_ty_json(c))
+            }
+            if mname == "len" {
+                return HC_TY_INT
+            }
+            if mname == "to_string" || mname == "to_pretty" {
+                return HC_TY_STRING
             }
             return HC_TY_ERR
         }
@@ -5392,7 +5522,7 @@ unsafe fn hc_ty_supported_payload(c: *mut Compiler, t: Int) -> Bool {
     if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT {
         return true
     }
-    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_DYN || k == HC_TY_CHANNEL || k == HC_TY_JOIN || k == HC_TY_ATOMIC || k == HC_TY_ORDERING || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD || k == HC_TY_CONDVAR || k == HC_TY_ONCE {
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_RESULT || k == HC_TY_STRUCT || k == HC_TY_ENUM || k == HC_TY_POINTER || k == HC_TY_FUNCTION || k == HC_TY_BOX || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_DYN || k == HC_TY_CHANNEL || k == HC_TY_JOIN || k == HC_TY_ATOMIC || k == HC_TY_ORDERING || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD || k == HC_TY_CONDVAR || k == HC_TY_ONCE || k == HC_TY_JSON {
         return true
     }
     return false
@@ -5717,6 +5847,13 @@ unsafe fn hc_type_of_collection(c: *mut Compiler, name: String, targs: Int, line
 }
 
 unsafe fn hc_type_of_vector(c: *mut Compiler, name: String, targs: Int, line: Int, col: Int) -> Int {
+    if name == "Json" {
+        if ast_list_len( (*c).arena, targs) != 0 {
+            hc_fail(c, line, col, "type 'Json' takes no type arguments")
+            return HC_TY_ERR
+        }
+        return hc_ty_json(c)
+    }
     if name == "Array" {
         if targs == 0 {
             hc_fail(c, line, col, "Array requires a type argument such as Array<Int>")
@@ -5907,7 +6044,7 @@ unsafe fn hc_type_of_named(c: *mut Compiler, name: String, targs: Int, line: Int
         }
         return active0
     }
-    if name == "Array" || name == "Option" || name == "Result" || name == "Map" || name == "Set" || name == "Iterator" || name == "Channel" || name == "JoinHandle" || name == "Mutex" || name == "MutexGuard" || name == "RwLock" || name == "RwReadGuard" || name == "RwWriteGuard" || name == "Condvar" || name == "Once" || name == "Ordering" || hc_atomic_kind_from_name(name) >= 0 || (name == "Box" && hc_builtin_box_available(c)) {
+    if name == "Array" || name == "Option" || name == "Result" || name == "Map" || name == "Set" || name == "Iterator" || name == "Channel" || name == "JoinHandle" || name == "Mutex" || name == "MutexGuard" || name == "RwLock" || name == "RwReadGuard" || name == "RwWriteGuard" || name == "Condvar" || name == "Once" || name == "Ordering" || name == "Json" || hc_atomic_kind_from_name(name) >= 0 || (name == "Box" && hc_builtin_box_available(c)) {
         return hc_type_of_vector(c, name, targs, line, col)
     }
     let gsi = hc_find_gstruct(c, name)
@@ -6457,7 +6594,7 @@ unsafe fn hc_register_traits(c: *mut Compiler) -> Bool {
         let name = hc_str(c, ast_get(arena, d, TR_NAME))
         let line = ast_line(arena, d)
         let col = ast_col(arena, d)
-        if !hc_reject_link_hook(c, ast_get(arena, d, TR_HOOKS), d) {
+        if !hc_reject_hook_attrs(c, ast_get(arena, d, TR_HOOKS), d) {
             return false
         }
         if hc_reserved_type_name(name) {
@@ -6610,6 +6747,53 @@ unsafe fn hc_register_traits(c: *mut Compiler) -> Bool {
         (*c).trait_m_count[ti] = (*c).trait_m_names.len() - mstart
         ti += 1
     }
+    // Builtin global-allocator hook trait (SPEC 14.7). Register it only when
+    // the program actually uses #[global_allocator] or an Allocator impl so
+    // unrelated programs keep the baseline trait table (and byte-identical
+    // codegen/check_dump output). trait_decls == 0 marks the builtin.
+    var needs_allocator = false
+    var aicur = ast_get(arena, root, PROG_IMPLS)
+    while aicur != 0 && !needs_allocator {
+        let ad = ast_get(arena, aicur, L_VALUE)
+        aicur = ast_get(arena, aicur, L_NEXT)
+        let atn = ast_get(arena, ad, IM_TRAIT_NAME)
+        if atn != 0 && hc_str(c, atn) == "Allocator" {
+            needs_allocator = true
+        }
+    }
+    var afcur = ast_get(arena, root, PROG_FUNCTIONS)
+    while afcur != 0 && !needs_allocator {
+        let afd = ast_get(arena, afcur, L_VALUE)
+        afcur = ast_get(arena, afcur, L_NEXT)
+        if ast_get(arena, afd, FN_ATTR_GLOBAL) != 0 {
+            needs_allocator = true
+        }
+    }
+    if !needs_allocator {
+        return true
+    }
+    let atid = (*c).trait_names.len()
+    (*c).trait_names.push("Allocator")
+    (*c).trait_decls.push(0)
+    (*c).trait_assoc_start.push( (*c).trait_assoc_names.len())
+    (*c).trait_assoc_count.push(0)
+    (*c).trait_m_start.push( (*c).trait_m_names.len())
+    (*c).trait_m_names.push("alloc")
+    (*c).trait_m_nodes.push(0)
+    (*c).trait_m_has_body.push(false)
+    (*c).trait_m_pstart.push( (*c).trait_m_params.len())
+    (*c).trait_m_pcount.push(0)
+    (*c).trait_m_bstart.push( (*c).trait_m_bounds.len())
+    (*c).trait_m_bcount.push(0)
+    (*c).trait_m_names.push("dealloc")
+    (*c).trait_m_nodes.push(0)
+    (*c).trait_m_has_body.push(false)
+    (*c).trait_m_pstart.push( (*c).trait_m_params.len())
+    (*c).trait_m_pcount.push(0)
+    (*c).trait_m_bstart.push( (*c).trait_m_bounds.len())
+    (*c).trait_m_bcount.push(0)
+    (*c).trait_m_count.push(2)
+    (*c).allocator_tid = atid
     return true
 }
 
@@ -6710,7 +6894,7 @@ unsafe fn hc_collect_trait_impls(c: *mut Compiler) -> Bool {
         let tid = hc_find_trait(c, tname)
         let iline = ast_line(arena, d)
         let icol = ast_col(arena, d)
-        if !hc_reject_link_hook(c, ast_get(arena, d, IM_HOOKS), d) {
+        if !hc_reject_hook_attrs(c, ast_get(arena, d, IM_HOOKS), d) {
             return false
         }
         if tid < 0 {
@@ -7580,11 +7764,17 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         (*c).gstruct_pcount.push(2)
         (*c).gstruct_params.push("A")
         (*c).gstruct_params.push("B")
+        (*c).gstruct_repr_c.push(false)
+        (*c).gstruct_repr_packed.push(false)
+        (*c).gstruct_repr_align.push(0)
         (*c).gstruct_names.push("Indexed")
         (*c).gstruct_decls.push(0)
         (*c).gstruct_pstart.push(2)
         (*c).gstruct_pcount.push(1)
         (*c).gstruct_params.push("T")
+        (*c).gstruct_repr_c.push(false)
+        (*c).gstruct_repr_packed.push(false)
+        (*c).gstruct_repr_align.push(0)
     }
     // ---- pass 1: names and type IDs (non-generic concrete types plus
     // generic declaration templates) ----
@@ -7594,8 +7784,7 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         cur = ast_get(arena, cur, L_NEXT)
         let line = ast_line(arena, d)
         let col = ast_col(arena, d)
-        if ast_get(arena, d, ST_REPR_C) != 0 || ast_get(arena, d, ST_REPR_PACKED) != 0 || ast_get(arena, d, ST_REPR_ALIGN) != 0 {
-            hc_fail(c, line, col, "struct repr attributes are not supported in this slice")
+        if !hc_reject_hook_attrs(c, ast_get(arena, d, ST_HOOKS), d) {
             return false
         }
         let name = hc_str(c, ast_get(arena, d, ST_NAME))
@@ -7622,6 +7811,9 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
             (*c).gstruct_decls.push(d)
             (*c).gstruct_pstart.push( (*c).gstruct_params.len())
             (*c).gstruct_pcount.push(gp.names.len())
+            (*c).gstruct_repr_c.push(ast_get(arena, d, ST_REPR_C) != 0)
+            (*c).gstruct_repr_packed.push(ast_get(arena, d, ST_REPR_PACKED) != 0)
+            (*c).gstruct_repr_align.push(ast_get(arena, d, ST_REPR_ALIGN))
             var pj = 0
             while pj < gp.names.len() {
                 (*c).gstruct_params.push(gp.names[pj])
@@ -7635,6 +7827,8 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
             (*c).struct_tids.push(-1)
             (*c).struct_fstart.push(0)
             (*c).struct_fcount.push(0)
+            (*c).struct_sizes.push(0)
+            (*c).struct_aligns.push(0)
             (*c).struct_gbase.push(-1)
             (*c).struct_garg_start.push(0)
             (*c).struct_garg_count.push(0)
@@ -7651,8 +7845,7 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         cur = ast_get(arena, cur, L_NEXT)
         let line = ast_line(arena, d)
         let col = ast_col(arena, d)
-        if ast_get(arena, d, EN_REPR_C) != 0 || ast_get(arena, d, EN_REPR_PACKED) != 0 || ast_get(arena, d, EN_REPR_ALIGN) != 0 {
-            hc_fail(c, line, col, "enum repr attributes are not supported in this slice")
+        if !hc_reject_hook_attrs(c, ast_get(arena, d, EN_HOOKS), d) {
             return false
         }
         let name = hc_str(c, ast_get(arena, d, EN_NAME))
@@ -7709,6 +7902,9 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         acur = ast_get(arena, acur, L_NEXT)
         let line = ast_line(arena, d)
         let col = ast_col(arena, d)
+        if !hc_reject_hook_attrs(c, ast_get(arena, d, TA_HOOKS), d) {
+            return false
+        }
         let aname = hc_str(c, ast_get(arena, d, TA_NAME))
         if hc_reserved_type_name(aname) {
             hc_fail(c, line, col, "type alias name '" + aname + "' is reserved")
@@ -7783,9 +7979,11 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         while fi0 < fnames.len() {
             (*c).field_names.push(fnames[fi0])
             (*c).field_types.push(ftypes[fi0])
+            (*c).field_offsets.push(0)
             fi0 += 1
         }
         (*c).struct_fcount[si] = fnames.len()
+        hc_compute_struct_layout(c, si, ast_get(arena, d, ST_REPR_C) != 0, ast_get(arena, d, ST_REPR_PACKED) != 0, ast_get(arena, d, ST_REPR_ALIGN))
         si += 1
     }
     let nenum0 = (*c).enum_names.len()
@@ -8460,7 +8658,7 @@ unsafe fn hc_trial_prepare_const(c: *mut Compiler, ci: Int) -> Bool {
     var i = 0
     while i < refs.len() {
         let di = hc_find_const(c, refs[i])
-        if di >= 0 && (*c).const_lazy[di] {
+        if di >= 0 && (*c).const_lazy[di] != 0 {
             if !hc_trial_prepare_const(c, di) {
                 return false
             }
@@ -8547,9 +8745,7 @@ unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
         }
         let line = ast_line(arena, d)
         let col = ast_col(arena, d)
-        let hooks = ast_get(arena, d, CO_HOOKS)
-        if hooks != 0 && (ast_get(arena, hooks, HK_PANIC) != 0 || ast_get(arena, hooks, HK_GLOBAL) != 0 || ast_get(arena, hooks, HK_LINK_COUNT) != 0) {
-            hc_fail(c, line, col, "attributes on const declarations are not supported in this slice")
+        if !hc_reject_hook_attrs(c, ast_get(arena, d, CO_HOOKS), d) {
             return false
         }
         let name = hc_str(c, ast_get(arena, d, CO_NAME))
@@ -8575,7 +8771,7 @@ unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
         (*c).const_svals.push("")
         (*c).const_states.push(0)
         (*c).const_ann_tys.push(HC_TY_ERR)
-        (*c).const_lazy.push(false)
+        (*c).const_lazy.push(0)
         (*c).const_fn_code.push(-1)
         (*c).const_cls.push(0)
     }
@@ -8605,7 +8801,7 @@ unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
     while ci < (*c).const_names.len() {
         let _inl = hc_const_classify(c, ci)
         if (*c).const_cls[ci] != 3 {
-            (*c).const_lazy[ci] = true
+            (*c).const_lazy[ci] = 1
         }
         ci += 1
     }
@@ -8614,7 +8810,7 @@ unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
     // bootstrap/check_dump binaries free of lazy-constant scaffolding.
     var i = 0
     while i < (*c).const_names.len() {
-        if !(*c).const_lazy[i] {
+        if (*c).const_lazy[i] == 0 {
             if !hc_const_eval(c, i) {
                 return false
             }
@@ -8625,7 +8821,7 @@ unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
     // known to function-body validation before runtime emission.
     i = 0
     while i < (*c).const_names.len() {
-        if (*c).const_lazy[i] {
+        if (*c).const_lazy[i] != 0 {
             if !hc_trial_prepare_const(c, i) {
                 return false
             }
@@ -8640,7 +8836,7 @@ unsafe fn hc_register_consts(c: *mut Compiler) -> Bool {
 unsafe fn hc_emit_const_value(c: *mut Compiler, ci: Int, node: Int) -> Int {
     let a = addr_of_mut( (*c).asm)
     let ty = (*c).const_tys[ci]
-    if !(*c).const_lazy[ci] {
+    if (*c).const_lazy[ci] == 0 {
         if ty == HC_TY_INT {
             a64_mov_imm(a, 0, (*c).const_ivals[ci])
             return HC_TY_INT
@@ -8730,16 +8926,9 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
             hc_fail(c, line, col, "extern functions are not supported in this slice")
             return
         }
-        var has_attr = false
-        if ast_get(arena, fnode, FN_ATTR_PANIC) != 0 || ast_get(arena, fnode, FN_ATTR_GLOBAL) != 0 {
-            has_attr = true
-        }
         let hooks = ast_get(arena, fnode, FN_LINK)
         if hooks != 0 && ast_get(arena, hooks, HK_LINK_COUNT) != 0 {
-            has_attr = true
-        }
-        if has_attr {
-            hc_fail(c, line, col, "function attributes (#[panic_handler]/#[global_allocator]/#[link_name]) are not supported in this slice")
+            let _okl = hc_reject_link_hook(c, hooks, fnode)
             return
         }
         let name = hc_str(c, ast_get(arena, fnode, FN_NAME))
@@ -8749,6 +8938,18 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
         }
         let tplist = ast_get(arena, fnode, FN_TYPE_PARAMS)
         if tplist != 0 {
+            if ast_get(arena, fnode, FN_ATTR_PANIC) != 0 {
+                let al = ast_get(arena, fnode, FN_ATTR_LOC_LINE)
+                let ac = ast_get(arena, fnode, FN_ATTR_LOC_COL)
+                hc_fail(c, al, ac, "panic handler '" + name + "' must have signature 'fn(String) -> Never'")
+                return
+            }
+            if ast_get(arena, fnode, FN_ATTR_GLOBAL) != 0 {
+                let al2 = ast_get(arena, fnode, FN_ATTR_LOC_LINE)
+                let ac2 = ast_get(arena, fnode, FN_ATTR_LOC_COL)
+                hc_fail(c, al2, ac2, "global allocator function '" + name + "' must take no parameters and be non-generic")
+                return
+            }
             if hc_find_func(c, name) >= 0 || hc_find_gfn(c, name) >= 0 {
                 hc_fail(c, line, col, "duplicate function '" + name + "'")
                 return
@@ -8910,7 +9111,7 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
             // Trait impls are collected separately (hc_collect_trait_methods).
             continue
         }
-        if !hc_reject_link_hook(c, ast_get(arena, implnode, IM_HOOKS), implnode) {
+        if !hc_reject_hook_attrs(c, ast_get(arena, implnode, IM_HOOKS), implnode) {
             return
         }
         let assoc = ast_get(arena, implnode, IM_ASSOC_TYPES)
@@ -9024,16 +9225,7 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
                 hc_fail(c, mline, mcol, "extern methods are not supported in this slice")
                 return
             }
-            var has_attr = false
-            if ast_get(arena, mnode, FN_ATTR_PANIC) != 0 || ast_get(arena, mnode, FN_ATTR_GLOBAL) != 0 {
-                has_attr = true
-            }
-            let mhooks = ast_get(arena, mnode, FN_LINK)
-            if mhooks != 0 && ast_get(arena, mhooks, HK_LINK_COUNT) != 0 {
-                has_attr = true
-            }
-            if has_attr {
-                hc_fail(c, mline, mcol, "method attributes (#[panic_handler]/#[global_allocator]/#[link_name]) are not supported in this slice")
+            if !hc_reject_hook_attrs(c, ast_get(arena, mnode, FN_LINK), mnode) {
                 return
             }
             let mname = hc_str(c, ast_get(arena, mnode, FN_NAME))
@@ -9382,6 +9574,10 @@ unsafe fn hc_validate_trait_declarations(c: *mut Compiler) -> Bool {
     let arena = (*c).arena
     var tid = 0
     while tid < (*c).trait_names.len() {
+        if (*c).trait_decls[tid] == 0 {
+            tid += 1
+            continue
+        }
         var sbs: Array<Int> = []
         sbs.push(tid)
         let self_t = hc_new_opaque_b(c, "Self", sbs)
@@ -9456,11 +9652,144 @@ unsafe fn hc_validate_trait_declarations(c: *mut Compiler) -> Bool {
     return true
 }
 
+// Builtin Allocator impl signature check (allocator trait methods have no
+// AST declaration node, so the generic node-driven checker cannot run).
+unsafe fn hc_validate_allocator_timpl_sigs(c: *mut Compiler, ti: Int) -> Bool {
+    let arena = (*c).arena
+    let d = (*c).timpl_decls[ti]
+    let oldn = (*c).ty_param_names.len()
+    let old_trait = (*c).cur_trait_ctx
+    let old_timpl = (*c).cur_timpl_ctx
+    var ip = 0
+    while ip < (*c).timpl_pcount[ti] {
+        let idx = (*c).timpl_pstart[ti] + ip
+        var bs: Array<Int> = []
+        var bi = 0
+        while bi < (*c).timpl_bcount[idx] {
+            bs.push( (*c).timpl_bounds[ (*c).timpl_bstart[idx] + bi])
+            bi += 1
+        }
+        let op = hc_new_opaque_b(c, (*c).timpl_params[idx], bs)
+        (*c).ty_param_names.push( (*c).timpl_params[idx])
+        (*c).ty_param_types.push(op)
+        ip += 1
+    }
+    (*c).cur_trait_ctx = (*c).trait_names.len()
+    (*c).cur_timpl_ctx = ti
+    let tline = ast_line(arena, (*c).timpl_target_nodes[ti])
+    let tcol = ast_col(arena, (*c).timpl_target_nodes[ti])
+    let target = hc_type_of(c, (*c).timpl_target_nodes[ti], tline, tcol)
+    if (*c).failed {
+        hc_pop_type_env(c, oldn)
+        (*c).cur_trait_ctx = old_trait
+        (*c).cur_timpl_ctx = old_timpl
+        return false
+    }
+    (*c).ty_param_names.push("Self")
+    (*c).ty_param_types.push(target)
+    let byte_ptr = hc_ty_pointer(c, HC_TY_BOOL, true)
+    var mcur = ast_get(arena, d, IM_METHODS)
+    while mcur != 0 {
+        let mnode = ast_get(arena, mcur, L_VALUE)
+        mcur = ast_get(arena, mcur, L_NEXT)
+        let mname = hc_str(c, ast_get(arena, mnode, FN_NAME))
+        let mline = ast_line(arena, mnode)
+        let mcol = ast_col(arena, mnode)
+        var expected_pcount = 0
+        var expected_ret = HC_TY_ERR
+        if mname == "alloc" {
+            expected_pcount = 1
+            expected_ret = byte_ptr
+        } else if mname == "dealloc" {
+            expected_pcount = 2
+            expected_ret = HC_TY_UNIT
+        } else {
+            mcur = 0
+            break
+        }
+        if ast_list_len(arena, ast_get(arena, mnode, FN_TYPE_PARAMS)) != 0 {
+            hc_fail(c, mline, mcol, "method '" + mname + "' has wrong number of type parameters for trait 'Allocator'")
+            hc_pop_type_env(c, oldn)
+            (*c).cur_trait_ctx = old_trait
+            (*c).cur_timpl_ctx = old_timpl
+            return false
+        }
+        let plist = ast_get(arena, mnode, FN_PARAMS)
+        var nself = 0
+        var pcur = plist
+        while pcur != 0 {
+            let pnode = ast_get(arena, pcur, L_VALUE)
+            pcur = ast_get(arena, pcur, L_NEXT)
+            if ast_get(arena, pnode, PARAM_IS_SELF) != 0 {
+                nself += 1
+            }
+        }
+        let actual_pcount = ast_list_len(arena, plist) - nself
+        if nself != 1 || actual_pcount != expected_pcount {
+            hc_fail(c, mline, mcol, "method '" + mname + "' has wrong number of parameters for trait 'Allocator'")
+            hc_pop_type_env(c, oldn)
+            (*c).cur_trait_ctx = old_trait
+            (*c).cur_timpl_ctx = old_timpl
+            return false
+        }
+        pcur = plist
+        var pidx = 0
+        while pcur != 0 {
+            let pnode = ast_get(arena, pcur, L_VALUE)
+            pcur = ast_get(arena, pcur, L_NEXT)
+            if ast_get(arena, pnode, PARAM_IS_SELF) != 0 {
+                continue
+            }
+            let aty = hc_type_of(c, ast_get(arena, pnode, PARAM_TYPE), ast_line(arena, pnode), ast_col(arena, pnode))
+            if (*c).failed {
+                hc_pop_type_env(c, oldn)
+                (*c).cur_trait_ctx = old_trait
+                (*c).cur_timpl_ctx = old_timpl
+                return false
+            }
+            var ety = HC_TY_INT
+            if mname == "dealloc" && pidx == 0 {
+                ety = byte_ptr
+            }
+            if !hc_ty_can_assign(c, aty, ety) {
+                hc_fail(c, mline, mcol, "method '" + mname + "' parameter " + str(pidx + 2) + " does not match trait signature")
+                hc_pop_type_env(c, oldn)
+                (*c).cur_trait_ctx = old_trait
+                (*c).cur_timpl_ctx = old_timpl
+                return false
+            }
+            pidx += 1
+        }
+        let rnode = ast_get(arena, mnode, FN_RET_TYPE)
+        let actual_ret = hc_type_of_ret(c, rnode, mline, mcol)
+        if (*c).failed {
+            hc_pop_type_env(c, oldn)
+            (*c).cur_trait_ctx = old_trait
+            (*c).cur_timpl_ctx = old_timpl
+            return false
+        }
+        if !hc_ty_can_assign(c, actual_ret, expected_ret) {
+            hc_fail(c, mline, mcol, "method '" + mname + "' return type does not match trait signature")
+            hc_pop_type_env(c, oldn)
+            (*c).cur_trait_ctx = old_trait
+            (*c).cur_timpl_ctx = old_timpl
+            return false
+        }
+    }
+    hc_pop_type_env(c, oldn)
+    (*c).cur_trait_ctx = old_trait
+    (*c).cur_timpl_ctx = old_timpl
+    return true
+}
+
 // Validate one trait impl's overridden methods against the trait declarations.
 unsafe fn hc_validate_one_timpl_sigs(c: *mut Compiler, ti: Int) -> Bool {
     let arena = (*c).arena
     let tid = (*c).timpl_trait[ti]
     let tname = (*c).trait_names[tid]
+    if tid == (*c).allocator_tid {
+        return hc_validate_allocator_timpl_sigs(c, ti)
+    }
     let d = (*c).timpl_decls[ti]
     let oldn = (*c).ty_param_names.len()
     let old_trait = (*c).cur_trait_ctx
@@ -9647,6 +9976,158 @@ unsafe fn hc_validate_trait_impl_signatures(c: *mut Compiler) -> Bool {
     return true
 }
 
+// Validate #[panic_handler]/#[global_allocator] (SPEC 14.7), record hook
+// function indices, and force-instantiate the concrete allocator methods.
+unsafe fn hc_validate_system_hooks(c: *mut Compiler) -> Bool {
+    let arena = (*c).arena
+    var panic_fidx = -1
+    var panic_name = ""
+    var factory_fidx = -1
+    var factory_name = ""
+    var i = 0
+    while i < (*c).fn_names.len() {
+        let fnode = (*c).fn_nodes[i]
+        let al = ast_get(arena, fnode, FN_ATTR_LOC_LINE)
+        var ac = ast_get(arena, fnode, FN_ATTR_LOC_COL)
+        var aline = al
+        if aline <= 0 {
+            aline = ast_line(arena, fnode)
+            ac = ast_col(arena, fnode)
+        }
+        if ast_get(arena, fnode, FN_ATTR_PANIC) != 0 {
+            if panic_fidx >= 0 {
+                hc_fail(c, aline, ac, "duplicate #[panic_handler] attribute (first handler is '" + panic_name + "')")
+                return false
+            }
+            var sig_ok = true
+            if (*c).fn_nparams[i] != 1 {
+                sig_ok = false
+            } else if (*c).fn_ptypes[ (*c).fn_pstart[i]] != HC_TY_STRING {
+                sig_ok = false
+            }
+            if !sig_ok {
+                hc_fail(c, aline, ac, "panic handler '" + (*c).fn_names[i] + "' must have signature 'fn(String) -> Never'")
+                return false
+            }
+            if (*c).fn_ret[i] != HC_TY_NEVER {
+                hc_fail(c, aline, ac, "panic handler '" + (*c).fn_names[i] + "' must return Never")
+                return false
+            }
+            panic_fidx = i
+            panic_name = (*c).fn_names[i]
+        }
+        if ast_get(arena, fnode, FN_ATTR_GLOBAL) != 0 {
+            if factory_fidx >= 0 {
+                hc_fail(c, aline, ac, "duplicate #[global_allocator] attribute (first factory is '" + factory_name + "')")
+                return false
+            }
+            if (*c).fn_nparams[i] != 0 {
+                hc_fail(c, aline, ac, "global allocator function '" + (*c).fn_names[i] + "' must take no parameters and be non-generic")
+                return false
+            }
+            factory_fidx = i
+            factory_name = (*c).fn_names[i]
+        }
+        i += 1
+    }
+    if factory_fidx >= 0 {
+        let fline0 = ast_get(arena, (*c).fn_nodes[factory_fidx], FN_ATTR_LOC_LINE)
+        let fcol0 = ast_get(arena, (*c).fn_nodes[factory_fidx], FN_ATTR_LOC_COL)
+        var fline = fline0
+        if fline <= 0 {
+            fline = ast_line(arena, (*c).fn_nodes[factory_fidx])
+        }
+        let ret = hc_ty_resolve(c, (*c).fn_ret[factory_fidx])
+        let rk = hc_ty_kind(c, ret)
+        var allowed = false
+        var tbase_kind = 0
+        var tbase_name = ""
+        if rk == HC_TY_STRUCT {
+            let si = hc_ty_struct_index(c, ret)
+            let gb = (*c).struct_gbase[si]
+            allowed = true
+            tbase_kind = 1
+            if gb >= 0 {
+                tbase_name = (*c).gstruct_names[gb]
+            } else {
+                tbase_name = (*c).struct_names[si]
+            }
+        } else if rk == HC_TY_ENUM {
+            let ei = hc_ty_enum_index(c, ret)
+            let gb = (*c).enum_gbase[ei]
+            allowed = true
+            tbase_kind = 2
+            if gb >= 0 {
+                tbase_name = (*c).genum_names[gb]
+            } else {
+                tbase_name = (*c).enum_names[ei]
+            }
+        } else if rk == HC_TY_INT {
+            allowed = true
+            tbase_kind = 3
+            tbase_name = "Int"
+        } else if rk == HC_TY_BOOL {
+            allowed = true
+            tbase_kind = 3
+            tbase_name = "Bool"
+        } else if rk == HC_TY_STRING {
+            allowed = true
+            tbase_kind = 3
+            tbase_name = "String"
+        } else if rk == HC_TY_BOX {
+            allowed = true
+            tbase_kind = 3
+            tbase_name = "Box"
+        }
+        var found = -1
+        var found_generic = false
+        if allowed {
+            var ti = 0
+            while ti < (*c).timpl_trait.len() {
+                if (*c).timpl_trait[ti] == (*c).allocator_tid && (*c).timpl_base_kinds[ti] == tbase_kind && (*c).timpl_base_names[ti] == tbase_name {
+                    found = ti
+                    if (*c).timpl_pcount[ti] != 0 {
+                        found_generic = true
+                    }
+                    ti = (*c).timpl_trait.len()
+                } else {
+                    ti += 1
+                }
+            }
+        }
+        if !allowed || found < 0 {
+            hc_fail(c, fline, fcol0, "global allocator function '" + factory_name + "' must return a concrete non-Float type that implements the builtin 'Allocator' trait")
+            return false
+        }
+        if found_generic {
+            hc_fail(c, fline, fcol0, "global allocator impl for type '" + hc_ty_name(c, ret) + "' must not be generic")
+            return false
+        }
+        let mi_a = hc_find_timpl_template(c, found, "alloc")
+        let mi_d = hc_find_timpl_template(c, found, "dealloc")
+        if mi_a < 0 || mi_d < 0 {
+            hc_fail(c, fline, fcol0, "global allocator impl for type '" + hc_ty_name(c, ret) + "' must implement 'alloc' and 'dealloc'")
+            return false
+        }
+        let dline = ast_line(arena, (*c).timpl_decls[found])
+        let dcol = ast_col(arena, (*c).timpl_decls[found])
+        let fa = hc_instantiate_gmethod(c, mi_a, [], [], ret, dline, dcol)
+        if (*c).failed || fa < 0 {
+            return false
+        }
+        let fd = hc_instantiate_gmethod(c, mi_d, [], [], ret, dline, dcol)
+        if (*c).failed || fd < 0 {
+            return false
+        }
+        (*c).allocator_alloc_fidx = fa
+        (*c).allocator_dealloc_fidx = fd
+        (*c).custom_allocator = 1
+    }
+    (*c).panic_handler_fidx = panic_fidx
+    (*c).global_allocator_fidx = factory_fidx
+    return true
+}
+
 // Validate one trait default method body in a throwaway compiler copy with
 // Self and method type parameters as bounded opaque types. This catches errors
 // even for traits that no impl uses (matching the reference).
@@ -9814,7 +10295,7 @@ unsafe fn hc_load_slot(c: *mut Compiler, slot: Int, reg: Int) {
 unsafe fn hc_load_field_into(c: *mut Compiler, base_reg: Int, idx: Int, dest_reg: Int) {
     let a = addr_of_mut( (*c).asm)
     let off = 8 * idx
-    if off <= 32760 {
+    if off <= 32760 && off % 8 == 0 {
         a64_ldr_off(a, dest_reg, base_reg, off)
     } else {
         a64_mov_imm(a, 16, off)
@@ -9832,7 +10313,7 @@ unsafe fn hc_load_field_reg(c: *mut Compiler, reg: Int, idx: Int) {
 unsafe fn hc_store_field_reg(c: *mut Compiler, base_reg: Int, idx: Int, val_reg: Int) {
     let a = addr_of_mut( (*c).asm)
     let off = 8 * idx
-    if off <= 32760 {
+    if off <= 32760 && off % 8 == 0 {
         a64_str_off(a, val_reg, base_reg, off)
     } else {
         a64_mov_imm(a, 16, off)
@@ -9846,6 +10327,95 @@ unsafe fn hc_store_field_reg(c: *mut Compiler, base_reg: Int, idx: Int, val_reg:
 unsafe fn hc_store_field_slot(c: *mut Compiler, block_slot: Int, idx: Int, val_reg: Int) {
     hc_load_slot(c, block_slot, 1)
     hc_store_field_reg(c, 1, idx, val_reg)
+}
+
+// Repr-aware struct field access. Unlike enum payload blocks (always 8-byte
+// slots), struct fields live at the compiled layout offsets with Bool stored in
+// one byte and Unit occupying no storage.
+unsafe fn hc_struct_field_load_into(c: *mut Compiler, base_reg: Int, tid: Int, fi: Int, dest_reg: Int) {
+    let a = addr_of_mut( (*c).asm)
+    if (*c).custom_layout == 0 {
+        let off = 8 * fi
+        if off <= 32760 {
+            a64_ldr_off(a, dest_reg, base_reg, off)
+        } else {
+            a64_mov_imm(a, 16, off)
+            a64_add_reg(a, 16, base_reg, 16)
+            a64_ldr_off(a, dest_reg, 16, 0)
+        }
+        return
+    }
+    let si = hc_ty_struct_index(c, tid)
+    let fty = hc_ty_resolve(c, (*c).field_types[ (*c).struct_fstart[si] + fi])
+    if fty == HC_TY_UNIT {
+        a64_mov_imm(a, dest_reg, 0)
+        return
+    }
+    let off = hc_struct_field_offset(c, si, fi)
+    if fty == HC_TY_BOOL {
+        if off <= 4095 {
+            a64_ldrb_off(a, dest_reg, base_reg, off)
+        } else {
+            a64_mov_imm(a, 16, off)
+            a64_add_reg(a, 16, base_reg, 16)
+            a64_ldrb_off(a, dest_reg, 16, 0)
+        }
+        return
+    }
+    if off <= 32760 && off % 8 == 0 {
+        a64_ldr_off(a, dest_reg, base_reg, off)
+    } else {
+        a64_mov_imm(a, 16, off)
+        a64_add_reg(a, 16, base_reg, 16)
+        a64_ldr_off(a, dest_reg, 16, 0)
+    }
+}
+
+unsafe fn hc_struct_field_store(c: *mut Compiler, base_reg: Int, tid: Int, fi: Int, val_reg: Int) {
+    let a = addr_of_mut( (*c).asm)
+    if (*c).custom_layout == 0 {
+        let off = 8 * fi
+        if off <= 32760 {
+            a64_str_off(a, val_reg, base_reg, off)
+        } else {
+            a64_mov_imm(a, 16, off)
+            a64_add_reg(a, 16, base_reg, 16)
+            a64_str_off(a, val_reg, 16, 0)
+        }
+        return
+    }
+    let si = hc_ty_struct_index(c, tid)
+    let fty = hc_ty_resolve(c, (*c).field_types[ (*c).struct_fstart[si] + fi])
+    if fty == HC_TY_UNIT {
+        return
+    }
+    let off = hc_struct_field_offset(c, si, fi)
+    if fty == HC_TY_BOOL {
+        if off <= 4095 {
+            a64_strb_off(a, val_reg, base_reg, off)
+        } else {
+            a64_mov_imm(a, 16, off)
+            a64_add_reg(a, 16, base_reg, 16)
+            a64_strb_off(a, val_reg, 16, 0)
+        }
+        return
+    }
+    if off <= 32760 && off % 8 == 0 {
+        a64_str_off(a, val_reg, base_reg, off)
+    } else {
+        a64_mov_imm(a, 16, off)
+        a64_add_reg(a, 16, base_reg, 16)
+        a64_str_off(a, val_reg, 16, 0)
+    }
+}
+
+unsafe fn hc_struct_field_load(c: *mut Compiler, reg: Int, tid: Int, fi: Int) {
+    hc_struct_field_load_into(c, reg, tid, fi, reg)
+}
+
+unsafe fn hc_struct_field_store_slot(c: *mut Compiler, block_slot: Int, tid: Int, fi: Int) {
+    hc_load_slot(c, block_slot, 1)
+    hc_struct_field_store(c, 1, tid, fi, 0)
 }
 
 // Load/store primitives for raw pointer dereferences. Bool pointees use the
@@ -10035,6 +10605,9 @@ unsafe fn hc_expr_type_hint(c: *mut Compiler, node: Int) -> Int {
                     }
                     return hc_ty_pointer(c, pt, name == "addr_of_mut")
                 }
+            }
+            if name == "size_of" || name == "align_of" || name == "offset_of" {
+                return HC_TY_INT
             }
             if name == "len" {
                 return HC_TY_INT
@@ -10299,7 +10872,7 @@ unsafe fn hc_load_place_value(c: *mut Compiler, node: Int) {
             return
         }
         hc_load_place_value(c, base)
-        hc_load_field_reg(c, 0, fi)
+        hc_struct_field_load(c, 0, bty, fi)
         return
     }
     if k == EK_INDEX {
@@ -10413,7 +10986,7 @@ unsafe fn hc_emit_field_read(c: *mut Compiler, node: Int) -> Int {
         hc_fail_node(c, node, "struct '" + (*c).struct_names[si] + "' has no field '" + fname + "'")
         return HC_TY_ERR
     }
-    hc_load_field_reg(c, 0, fi)
+    hc_struct_field_load(c, 0, bty, fi)
     return hc_type_field_type(c, bty, fi)
 }
 
@@ -10502,16 +11075,13 @@ unsafe fn hc_emit_generic_struct_lit(c: *mut Compiler, node: Int, expected_ty: I
         hc_fail_node(c, node, "missing field(s) in struct literal: " + missing)
         return HC_TY_ERR
     }
-    var size = 8 * count
-    if size < 8 {
-        size = 8
-    }
-    a64_mov_imm(a, 0, size)
-    a64_bl(a, (*c).rt_alloc)
-    let block_slot = (*c).nslots
-    (*c).nslots = block_slot + 1
-    hc_store_slot(c, block_slot, 0)
+    // Evaluate every field expression first (left to right) into frame slots;
+    // the concrete layout (and therefore field offsets) is only known after
+    // the generic type arguments are solved.
+    let val_base = (*c).nslots
+    (*c).nslots = val_base + count
     cur = fields
+    var vk = 0
     while cur != 0 {
         let pair = ast_get(arena, cur, L_VALUE)
         cur = ast_get(arena, cur, L_NEXT)
@@ -10529,11 +11099,8 @@ unsafe fn hc_emit_generic_struct_lit(c: *mut Compiler, node: Int, expected_ty: I
             hc_fail_node(c, value, "field '" + fname + "' of struct '" + name + "': expected " + hc_ty_name(c, fty3) + ", found " + hc_ty_name(c, vty))
             return HC_TY_ERR
         }
-        let fty3 = hc_ty_force_resolve(c, fty2)
-        if hc_ty_is_composite(c, fty3) && !hc_expr_is_fresh_composite(c, value) {
-            hc_emit_clone_value(c, fty3)
-        }
-        hc_store_field_slot(c, block_slot, fi, 0)
+        hc_store_slot(c, val_base + vk, 0)
+        vk += 1
     }
     var resolved: Array<Int> = []
     i = 0
@@ -10549,6 +11116,32 @@ unsafe fn hc_emit_generic_struct_lit(c: *mut Compiler, node: Int, expected_ty: I
     let tid = hc_instantiate_gstruct(c, gsi, resolved, line, col)
     if (*c).failed || tid == HC_TY_ERR {
         return HC_TY_ERR
+    }
+    let fsi = hc_ty_struct_index(c, tid)
+    var size = (*c).struct_sizes[fsi]
+    if size < 8 {
+        size = 8
+    }
+    a64_mov_imm(a, 0, size)
+    a64_bl(a, (*c).rt_alloc)
+    let block_slot = (*c).nslots
+    (*c).nslots = block_slot + 1
+    hc_store_slot(c, block_slot, 0)
+    cur = fields
+    vk = 0
+    while cur != 0 {
+        let pair = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let fname = hc_str(c, ast_get(arena, pair, PAIR_A))
+        let value = ast_get(arena, pair, PAIR_B)
+        let fi = hc_find_struct_field(c, fsi, fname)
+        hc_load_slot(c, val_base + vk, 0)
+        let fty = hc_ty_force_resolve(c, (*c).field_types[ (*c).struct_fstart[fsi] + fi])
+        if hc_ty_is_composite(c, fty) && !hc_expr_is_fresh_composite(c, value) {
+            hc_emit_clone_value(c, fty)
+        }
+        hc_struct_field_store_slot(c, block_slot, tid, fi)
+        vk += 1
     }
     hc_load_slot(c, block_slot, 0)
     return tid
@@ -10672,7 +11265,7 @@ unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> I
         hc_fail_node(c, node, "missing field(s) in struct literal: " + missing)
         return HC_TY_ERR
     }
-    var size = 8 * count
+    var size = (*c).struct_sizes[si]
     if size < 8 {
         size = 8
     }
@@ -10700,7 +11293,7 @@ unsafe fn hc_emit_struct_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> I
         if hc_ty_is_composite(c, fty) && !hc_expr_is_fresh_composite(c, value) {
             hc_emit_clone_value(c, fty)
         }
-        hc_store_field_slot(c, block_slot, fi, 0)
+        hc_struct_field_store_slot(c, block_slot, (*c).struct_tids[si], fi)
     }
     hc_load_slot(c, block_slot, 0)
     return (*c).struct_tids[si]
@@ -12419,7 +13012,7 @@ unsafe fn hc_emit_binop(c: *mut Compiler, op: String, lt: Int, rt: Int, node: In
                 hc_fail_node(c, node, "type mismatch: expected " + hc_ty_name(c, lt) + ", found " + hc_ty_name(c, rt))
                 return HC_TY_ERR
             }
-            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt) || hc_ty_is_box(c, lt) || hc_ty_is_map(c, lt) || hc_ty_is_set(c, lt) || hc_ty_is_iter(c, lt) || hc_ty_is_dyn(c, lt) || hc_ty_is_channel(c, lt) || hc_ty_is_join(c, lt) || hc_ty_is_nonvalue_handle(c, lt) || hc_ty_is_ordering(c, lt)) {
+            if lt == rt && (hc_ty_is_array(c, lt) || hc_ty_is_option(c, lt) || hc_ty_is_result(c, lt) || hc_ty_is_struct(c, lt) || hc_ty_is_enum(c, lt) || hc_ty_is_box(c, lt) || hc_ty_is_map(c, lt) || hc_ty_is_set(c, lt) || hc_ty_is_iter(c, lt) || hc_ty_is_dyn(c, lt) || hc_ty_is_channel(c, lt) || hc_ty_is_join(c, lt) || hc_ty_is_nonvalue_handle(c, lt) || hc_ty_is_ordering(c, lt) || hc_ty_is_json(c, lt)) {
                 if !hc_ty_eq_ok(c, lt, 0) {
                     hc_fail_node(c, node, "operator '" + op + "' is not defined for " + hc_ty_name(c, lt) + " and " + hc_ty_name(c, rt))
                     return HC_TY_ERR
@@ -13010,6 +13603,9 @@ unsafe fn hc_desc_kind_of_type(c: *mut Compiler, ty: Int) -> Int {
     if hc_ty_is_dyn(c, ty) {
         return HC_DESC_DYN
     }
+    if hc_ty_is_json(c, ty) {
+        return HC_DESC_JSON
+    }
     if hc_ty_is_shared_handle(c, ty) || hc_ty_is_ordering(c, ty) {
         return HC_DESC_HANDLE
     }
@@ -13093,7 +13689,10 @@ unsafe fn hc_desc_size_of_type(c: *mut Compiler, ty: Int) -> Int {
     }
     if kind == HC_DESC_STRUCT {
         let si = hc_ty_struct_index(c, ty)
-        return 32 + 24 * (*c).struct_fcount[si]
+        if (*c).custom_layout == 0 {
+            return 32 + 24 * (*c).struct_fcount[si]
+        }
+        return 40 + 32 * (*c).struct_fcount[si]
     }
     if kind == HC_DESC_ENUM {
         if hc_ty_is_option(c, ty) {
@@ -13169,10 +13768,21 @@ unsafe fn hc_desc_ser_struct(c: *mut Compiler, slot: Int, names_start: Int) {
     let start = (*c).struct_fstart[si]
     let count = (*c).struct_fcount[si]
     hc_desc_put_header(c, slot, HC_DESC_STRUCT, count, names_start)
+    if (*c).custom_layout == 0 {
+        var i0 = 0
+        while i0 < count {
+            hc_desc_append_name(c, slot, (*c).field_names[start + i0], names_start)
+            hc_desc_put_typerel(c, slot, (*c).field_types[start + i0])
+            i0 += 1
+        }
+        return
+    }
+    hc_desc_put64(c, (*c).struct_sizes[si])
     var i = 0
     while i < count {
         hc_desc_append_name(c, slot, (*c).field_names[start + i], names_start)
         hc_desc_put_typerel(c, slot, (*c).field_types[start + i])
+        hc_desc_put64(c, hc_struct_field_offset(c, si, i))
         i += 1
     }
 }
@@ -13318,6 +13928,10 @@ unsafe fn hc_finalize_descriptors(c: *mut Compiler) {
 unsafe fn hc_emit_clone_value(c: *mut Compiler, ty: Int) {
     let a = addr_of_mut( (*c).asm)
     let clone_kind = hc_ty_kind(c, ty)
+    if clone_kind == HC_TY_JSON {
+        // Json values are immutable tagged-node handles; copy the word.
+        return
+    }
     if (clone_kind == HC_TY_STRUCT || clone_kind == HC_TY_ENUM || clone_kind == HC_TY_ARRAY) && hc_ty_contains_polyrec(c, ty, 0) {
         hc_fail(c, 1, 1, "native backend: ensureCloneHelper type is nested too deeply (limit 32); recursive polymorphic recursion is not supported")
         return
@@ -13510,7 +14124,7 @@ unsafe fn hc_emit_clone_value(c: *mut Compiler, ty: Int) {
         let dst_slot = (*c).nslots
         (*c).nslots = dst_slot + 1
         hc_store_slot(c, src_slot, 0)
-        var size = 8 * count
+        var size = (*c).struct_sizes[si]
         if size < 8 {
             size = 8
         }
@@ -13520,9 +14134,9 @@ unsafe fn hc_emit_clone_value(c: *mut Compiler, ty: Int) {
         var i = 0
         while i < count {
             hc_load_slot(c, src_slot, 0)
-            hc_load_field_reg(c, 0, i)
+            hc_struct_field_load(c, 0, ty, i)
             hc_emit_clone_value(c, (*c).field_types[start + i])
-            hc_store_field_slot(c, dst_slot, i, 0)
+            hc_struct_field_store_slot(c, dst_slot, ty, i)
             i += 1
         }
         hc_load_slot(c, dst_slot, 0)
@@ -14314,7 +14928,7 @@ unsafe fn hc_emit_pattern_test(c: *mut Compiler, pat: Int, ty: Int, src_slot: In
             let fslot = (*c).nslots
             (*c).nslots = fslot + 1
             hc_load_slot(c, src_slot, 0)
-            hc_load_field_reg(c, 0, fi)
+            hc_struct_field_load(c, 0, ty, fi)
             hc_store_slot(c, fslot, 0)
             hc_emit_pattern_test(c, ast_get(arena, sf, SPF_PATTERN), (*c).field_types[start + fi], fslot)
         }
@@ -15340,7 +15954,7 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         hc_store_slot(c, rs, 0)
         hc_load_slot(c, bs, 1)
         hc_load_slot(c, rs, 0)
-        hc_store_field_reg(c, 1, fi, 0)
+        hc_struct_field_store(c, 1, bty, fi, 0)
         return HC_TY_UNIT
     }
     let base_op = hc_compound_base_op(op)
@@ -15363,7 +15977,7 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
         return HC_TY_ERR
     }
     hc_load_slot(c, bs, 1)
-    hc_load_field_into(c, 1, fi, 0)
+    hc_struct_field_load_into(c, 1, bty, fi, 0)
     a64_str_pre_sp(a, 0)
     let rty = hc_emit_expr_expected(c, rhs, fty)
     if (*c).failed {
@@ -15373,7 +15987,7 @@ unsafe fn hc_emit_field_assign(c: *mut Compiler, node: Int, op: String) -> Int {
     if (*c).failed {
         return HC_TY_ERR
     }
-    hc_store_field_slot(c, bs, fi, 0)
+    hc_struct_field_store_slot(c, bs, bty, fi)
     return HC_TY_UNIT
 }
 
@@ -15630,7 +16244,7 @@ unsafe fn hc_emit_place_address(c: *mut Compiler, node: Int) -> Int {
         if (*c).failed {
             return HC_TY_ERR
         }
-        let off = 8 * fi
+        let off = hc_struct_field_offset(c, hc_ty_struct_index(c, bty), fi)
         if off <= 4095 {
             a64_add_imm(a, 0, 0, off)
         } else {
@@ -16951,6 +17565,10 @@ unsafe fn hc_emit_value_to_string(c: *mut Compiler, ty: Int) {
         return
     }
     if ty == HC_TY_STRING {
+        return
+    }
+    if hc_ty_kind(c, ty) == HC_TY_JSON {
+        let _okj = hc_emit_helper_call(c, "__hc_json_to_string")
         return
     }
     if ty == HC_TY_UNIT {
@@ -19569,6 +20187,285 @@ unsafe fn hc_emit_join_method_call(c: *mut Compiler, node: Int, recv: Int, mname
     return HC_TY_UNIT
 }
 
+// Compile-time layout queries: size_of::<T>(), align_of::<T>() and
+// offset_of::<Struct>("field"). Results are constants in x0; no runtime work.
+unsafe fn hc_emit_layout_builtin(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    if name == "offset_of" {
+        if argc != 1 {
+            hc_fail_node(c, node, "offset_of() expects exactly 1 argument, found " + str(argc))
+            return HC_TY_ERR
+        }
+    } else {
+        if argc != 0 {
+            hc_fail_node(c, node, name + "() expects exactly 0 arguments, found " + str(argc))
+            return HC_TY_ERR
+        }
+    }
+    let targs = ast_get(arena, node, EX_CALL_TYPE_ARGS)
+    let nt = ast_list_len(arena, targs)
+    if nt != 1 {
+        hc_fail_node(c, node, "builtin '" + name + "' expects 1 type argument, got " + str(nt))
+        return HC_TY_ERR
+    }
+    let tnode = ast_get(arena, targs, L_VALUE)
+    let t = hc_type_of(c, tnode, ast_line(arena, tnode), ast_col(arena, tnode))
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if name == "offset_of" {
+        if !hc_ty_is_struct(c, t) {
+            hc_fail_node(c, node, "offset_of requires a struct type, found '" + hc_ty_name(c, t) + "'")
+            return HC_TY_ERR
+        }
+        let arg0 = ast_get(arena, args, L_VALUE)
+        if ast_get(arena, arg0, EX_KIND) != EK_STRING_LIT {
+            hc_fail_node(c, arg0, "offset_of requires a field name string literal")
+            return HC_TY_ERR
+        }
+        let fname = hc_str(c, ast_get(arena, arg0, EX_STR_VALUE))
+        let si = hc_ty_struct_index(c, t)
+        let fi = hc_find_struct_field(c, si, fname)
+        if fi < 0 {
+            hc_fail_node(c, node, "struct '" + (*c).struct_names[si] + "' has no field '" + fname + "'")
+            return HC_TY_ERR
+        }
+        if hc_ty_layout_size(c, t) < 0 {
+            hc_fail_node(c, node, "cannot compute offset_of for type '" + hc_ty_name(c, t) + "' at compile time (type must be concrete and sized)")
+            return HC_TY_ERR
+        }
+        a64_mov_imm(a, 0, hc_struct_field_offset(c, si, fi))
+        return HC_TY_INT
+    }
+    var v = 0
+    if name == "size_of" {
+        v = hc_ty_layout_size(c, t)
+    } else {
+        v = hc_ty_layout_align(c, t)
+    }
+    if v < 0 {
+        hc_fail_node(c, node, "cannot compute " + name + " of type '" + hc_ty_name(c, t) + "' at compile time (type must be concrete and sized)")
+        return HC_TY_ERR
+    }
+    a64_mov_imm(a, 0, v)
+    return HC_TY_INT
+}
+
+// ---- Json builtins and methods -------------------------------------------
+// Json values are opaque 8-byte handles to runtime tagged nodes (see the
+// __hc_json_* helpers in hc_runtime_src.hydro). Helper calls are emitted
+// directly because Json nodes have no H-visible enum definition.
+
+unsafe fn hc_json_check_arg(c: *mut Compiler, anode: Int, expected: Int, fname: String) -> Int {
+    let ty = hc_emit_expr_expected(c, anode, expected)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if ty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if !hc_ty_can_assign(c, ty, expected) {
+        hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, expected) + ", found " + hc_ty_name(c, ty))
+        return HC_TY_ERR
+    }
+    return ty
+}
+
+unsafe fn hc_emit_json_builtin_call(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
+    let arena = (*c).arena
+    let a = addr_of_mut( (*c).asm)
+    let argc = ast_list_len(arena, args)
+    if name == "json_null" {
+        if argc != 0 {
+            hc_fail_node(c, node, "builtin 'json_null' expects 0 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        if !hc_emit_helper_call(c, "__hc_json_null") {
+            return HC_TY_ERR
+        }
+        return hc_ty_json(c)
+    }
+    var expected = HC_TY_ERR
+    var helper = ""
+    var ret = HC_TY_ERR
+    if name == "json_parse" {
+        expected = HC_TY_STRING
+        helper = "__hc_json_parse"
+        ret = hc_ty_result(c, hc_ty_json(c), HC_TY_STRING)
+    } else if name == "json_stringify" {
+        expected = hc_ty_json(c)
+        helper = "__hc_json_to_string"
+        ret = HC_TY_STRING
+    } else if name == "json_stringify_pretty" {
+        expected = hc_ty_json(c)
+        helper = "__hc_json_to_pretty"
+        ret = HC_TY_STRING
+    } else if name == "json_bool" {
+        expected = HC_TY_BOOL
+        helper = "__hc_json_bool"
+        ret = hc_ty_json(c)
+    } else if name == "json_int" {
+        expected = HC_TY_INT
+        helper = "__hc_json_int"
+        ret = hc_ty_json(c)
+    } else if name == "json_float" {
+        expected = HC_TY_FLOAT
+        helper = "__hc_json_float"
+        ret = hc_ty_json(c)
+    } else if name == "json_string" {
+        expected = HC_TY_STRING
+        helper = "__hc_json_string"
+        ret = hc_ty_json(c)
+    } else if name == "json_array" {
+        expected = hc_ty_array(c, hc_ty_json(c))
+        helper = "__hc_json_array"
+        ret = hc_ty_json(c)
+    } else if name == "json_object" {
+        expected = hc_ty_map(c, HC_TY_STRING, hc_ty_json(c))
+        helper = "__hc_json_object"
+        ret = hc_ty_json(c)
+    }
+    if argc != 1 {
+        hc_fail_node(c, node, "builtin '" + name + "' expects 1 argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let anode = ast_get(arena, args, L_VALUE)
+    let aty = hc_json_check_arg(c, anode, expected, name)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if aty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if !hc_emit_helper_call(c, helper) {
+        return HC_TY_ERR
+    }
+    return ret
+}
+
+unsafe fn hc_emit_json_method_call(c: *mut Compiler, node: Int, recv: Int, mname: String, margs: Int, argc: Int) -> Int {
+    let arena = (*c).arena
+    let rslot = (*c).nslots
+    (*c).nslots = rslot + 1
+    let rty = hc_emit_expr(c, recv)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if rty == HC_TY_NEVER {
+        return HC_TY_NEVER
+    }
+    if hc_ty_kind(c, rty) != HC_TY_JSON {
+        hc_fail_node(c, node, "method '" + mname + "' is only supported on Json in this slice, found " + hc_ty_name(c, rty))
+        return HC_TY_ERR
+    }
+    hc_store_slot(c, rslot, 0)
+    if mname == "get" || mname == "at" {
+        if argc != 1 {
+            hc_fail_node(c, node, "method '" + mname + "' expects 1 argument(s), got " + str(argc))
+            return HC_TY_ERR
+        }
+        let anode = ast_get(arena, margs, L_VALUE)
+        var expected = HC_TY_STRING
+        if mname == "at" {
+            expected = HC_TY_INT
+        }
+        let aslot = (*c).nslots
+        (*c).nslots = aslot + 1
+        let aty = hc_json_check_arg(c, anode, expected, mname)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty == HC_TY_NEVER {
+            return HC_TY_NEVER
+        }
+        hc_store_slot(c, aslot, 0)
+        hc_load_slot(c, rslot, 0)
+        hc_load_slot(c, aslot, 1)
+        var hname = "__hc_json_get"
+        if mname == "at" {
+            hname = "__hc_json_at"
+        }
+        if !hc_emit_helper_call(c, hname) {
+            return HC_TY_ERR
+        }
+        return hc_ty_option(c, hc_ty_json(c))
+    }
+    var helper = ""
+    var ret = HC_TY_ERR
+    if mname == "is_null" || mname == "is_bool" || mname == "is_int" || mname == "is_float" || mname == "is_string" || mname == "is_array" || mname == "is_object" {
+        helper = "__hc_json_" + mname
+        ret = HC_TY_BOOL
+    } else if mname == "as_bool" {
+        helper = "__hc_json_as_bool"
+        ret = hc_ty_option(c, HC_TY_BOOL)
+    } else if mname == "as_int" {
+        helper = "__hc_json_as_int"
+        ret = hc_ty_option(c, HC_TY_INT)
+    } else if mname == "as_float" {
+        helper = "__hc_json_as_float"
+        ret = hc_ty_option(c, HC_TY_FLOAT)
+    } else if mname == "as_string" {
+        helper = "__hc_json_as_string"
+        ret = hc_ty_option(c, HC_TY_STRING)
+    } else if mname == "as_array" {
+        helper = "__hc_json_as_array"
+        ret = hc_ty_option(c, hc_ty_array(c, hc_ty_json(c)))
+    } else if mname == "as_object" {
+        helper = "__hc_json_as_object"
+        ret = hc_ty_option(c, hc_ty_map(c, HC_TY_STRING, hc_ty_json(c)))
+    } else if mname == "len" {
+        helper = "__hc_json_len"
+        ret = HC_TY_INT
+    } else if mname == "to_string" {
+        helper = "__hc_json_to_string"
+        ret = HC_TY_STRING
+    } else if mname == "to_pretty" {
+        helper = "__hc_json_to_pretty"
+        ret = HC_TY_STRING
+    } else {
+        hc_fail_node(c, node, "Json has no method '" + mname + "'")
+        return HC_TY_ERR
+    }
+    if argc != 0 {
+        hc_fail_node(c, node, "method '" + mname + "' expects 0 argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    hc_load_slot(c, rslot, 0)
+    if !hc_emit_helper_call(c, helper) {
+        return HC_TY_ERR
+    }
+    return ret
+}
+
+unsafe fn hc_fail_unknown_method(c: *mut Compiler, node: Int, recv: Int, mname: String) {
+    let rty = hc_peek_expr_type(c, recv)
+    if hc_ty_kind(c, rty) == HC_TY_JSON {
+        hc_fail_node(c, node, "Json has no method '" + mname + "'")
+        return
+    }
+    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (supported: len(), push/pop/slice/contains/join on arrays, String methods, Option/Result methods, raw-pointer is_null/add/sub/offset/byte_add/byte_sub/read/write, and Int/Float/Bool conversions/math)")
+}
+
+unsafe fn hc_emit_json_method_pre(c: *mut Compiler, node: Int, expected_ty: Int) {
+    (*c).json_handled = 0
+    let arena = (*c).arena
+    let mname = hc_str(c, ast_get(arena, node, EX_OP))
+    if !(mname == "is_null" || mname == "is_bool" || mname == "is_int" || mname == "is_float" || mname == "is_string" || mname == "is_array" || mname == "is_object" || mname == "as_bool" || mname == "as_int" || mname == "as_float" || mname == "as_string" || mname == "as_array" || mname == "as_object" || mname == "get" || mname == "at" || mname == "len" || mname == "to_string" || mname == "to_pretty") {
+        return
+    }
+    let recv = ast_get(arena, node, EX_A)
+    let rty = hc_peek_expr_type(c, recv)
+    if hc_ty_kind(c, rty) != HC_TY_JSON {
+        return
+    }
+    let margs = ast_get(arena, node, EX_ARGS)
+    let argc = ast_list_len(arena, margs)
+    (*c).json_ret = hc_emit_json_method_call(c, node, recv, mname, margs, argc)
+    (*c).json_handled = 1
+}
+
 unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -19649,6 +20546,9 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
             return HC_TY_ERR
         }
         return HC_TY_FLOAT
+    }
+    if name == "size_of" || name == "align_of" || name == "offset_of" {
+        return hc_emit_layout_builtin(c, node, name, args)
     }
     if name == "Set::new" {
         return hc_emit_set_new(c, node, expected_ty, args, ast_get(arena, node, EX_CALL_TYPE_ARGS))
@@ -19799,6 +20699,9 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
             return HC_TY_ERR
         }
         return hc_ty_option(c, HC_TY_STRING)
+    }
+    if name == "json_parse" || name == "json_stringify" || name == "json_stringify_pretty" || name == "json_null" || name == "json_bool" || name == "json_int" || name == "json_float" || name == "json_string" || name == "json_array" || name == "json_object" {
+        return hc_emit_json_builtin_call(c, node, name, args)
     }
     if name == "str" {
         let argc = ast_list_len(arena, args)
@@ -20596,7 +21499,7 @@ unsafe fn hc_ty_eq_ok(c: *mut Compiler, ty: Int, depth: Int) -> Bool {
     if k == HC_TY_CHANNEL || k == HC_TY_JOIN || k == HC_TY_ATOMIC || k == HC_TY_ORDERING || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD || k == HC_TY_CONDVAR || k == HC_TY_ONCE {
         return false
     }
-    if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER {
+    if k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT || k == HC_TY_UNIT || k == HC_TY_POINTER || k == HC_TY_JSON {
         return true
     }
     if hc_ty_contains_polyrec(c, ty, 0) {
@@ -20670,6 +21573,12 @@ unsafe fn hc_emit_eq_slots(c: *mut Compiler, ty: Int, aslot: Int, bslot: Int) {
         hc_load_slot(c, aslot, 0)
         hc_load_slot(c, bslot, 1)
         a64_bl(a, (*c).rt_str_eq)
+        return
+    }
+    if hc_ty_kind(c, ty) == HC_TY_JSON {
+        hc_load_slot(c, aslot, 0)
+        hc_load_slot(c, bslot, 1)
+        let _oke = hc_emit_helper_call(c, "__hc_json_eq")
         return
     }
     if ty == HC_TY_UNIT {
@@ -20808,10 +21717,10 @@ unsafe fn hc_emit_eq_slots(c: *mut Compiler, ty: Int, aslot: Int, bslot: Int) {
         var i = 0
         while i < count {
             hc_load_slot(c, pa, 0)
-            hc_load_field_reg(c, 0, i)
+            hc_struct_field_load(c, 0, ty, i)
             hc_store_slot(c, ea, 0)
             hc_load_slot(c, pb, 0)
-            hc_load_field_reg(c, 0, i)
+            hc_struct_field_load(c, 0, ty, i)
             hc_store_slot(c, eb, 0)
             hc_emit_eq_slots(c, (*c).field_types[start + i], ea, eb)
             fails.push(a64_cbz_ph(a, 0))
@@ -21319,7 +22228,7 @@ unsafe fn hc_emit_field_fn_call(c: *mut Compiler, node: Int, recv: Int, fty: Int
         hc_fail_node(c, node, "struct '" + hc_ty_name(c, bty) + "' has no field '" + mname + "'")
         return HC_TY_ERR
     }
-    hc_load_field_reg(c, 0, fi)
+    hc_struct_field_load(c, 0, bty, fi)
     let callee_slot = (*c).nslots
     (*c).nslots = callee_slot + 1
     hc_store_slot(c, callee_slot, 0)
@@ -24326,6 +25235,12 @@ unsafe fn hc_builtin_method_precedence(c: *mut Compiler, rty: Int, mname: String
     if k == HC_TY_MAP || k == HC_TY_SET || k == HC_TY_ITER {
         return true
     }
+    if k == HC_TY_JSON {
+        if mname == "is_null" || mname == "is_bool" || mname == "is_int" || mname == "is_float" || mname == "is_string" || mname == "is_array" || mname == "is_object" || mname == "as_bool" || mname == "as_int" || mname == "as_float" || mname == "as_string" || mname == "as_array" || mname == "as_object" || mname == "get" || mname == "at" || mname == "len" || mname == "to_string" || mname == "to_pretty" {
+            return true
+        }
+        return false
+    }
     if hc_ty_is_atomic(c, rty) || hc_ty_is_ordering(c, rty) || hc_ty_is_sync_handle(c, rty) {
         return true
     }
@@ -24772,6 +25687,10 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> 
                 }
             }
         }
+    }
+    hc_emit_json_method_pre(c, node, expected_ty)
+    if (*c).json_handled != 0 {
+        return (*c).json_ret
     }
     if (*c).trait_names.len() > 0 {
         hc_try_trait_method_prelude(c, node, expected_ty)
@@ -25684,7 +26603,7 @@ unsafe fn hc_emit_method_call(c: *mut Compiler, node: Int, expected_ty: Int) -> 
         hc_fail_node(c, node, "no method '" + mname + "' on type '" + hc_ty_name(c, tail_ty) + "'")
         return HC_TY_ERR
     }
-    hc_fail_node(c, node, "unsupported method '" + mname + "' in this slice (supported: len(), push/pop/slice/contains/join on arrays, String methods, Option/Result methods, raw-pointer is_null/add/sub/offset/byte_add/byte_sub/read/write, and Int/Float/Bool conversions/math)")
+    hc_fail_unknown_method(c, node, recv, mname)
     return HC_TY_ERR
 }
 
@@ -26467,7 +27386,15 @@ unsafe fn hc_compile_fn_inner(c: *mut Compiler, fidx: Int) {
     var ci = 0
     while ci < nparams {
         let pty_i = (*c).fn_ptypes[pstart + ci]
-        if hc_ty_is_composite(c, pty_i) {
+        // Allocator hook methods are invoked from allocation paths: cloning
+        // the allocator `self` struct would itself allocate and recurse into
+        // the hook. Use the startup instance by reference for these methods
+        // (matching the reference hook dispatch, which borrows the instance).
+        var skip_alloc_self = false
+        if ci == 0 && (*c).allocator_tid >= 0 && (*c).fn_trait_ctx[fidx] == (*c).allocator_tid + 1 && (*c).fn_method_has_self[fidx] != 0 {
+            skip_alloc_self = true
+        }
+        if hc_ty_is_composite(c, pty_i) && !skip_alloc_self {
             var share = false
             if share_string_arr && hc_ty_is_array(c, pty_i) && hc_ty_elem(c, pty_i) == HC_TY_STRING {
                 share = true
@@ -27014,6 +27941,128 @@ unsafe fn hc_dyn_finalize_vtables(c: *mut Compiler) {
     }
 }
 
+// Emit _start hook installation (panic handler address, allocator factory call
+// and allocator method addresses/ready flag). Split out of hc_build to keep
+// its generated branches within the reference assembler's range.
+unsafe fn hc_emit_system_hook_startup(c: *mut Compiler) {
+    let a = addr_of_mut( (*c).asm)
+    if (*c).panic_handler_fidx >= 0 {
+        let hp = a64_emit_code_addr_ph(a, 16)
+        (*c).fnval_patch_pos.push(hp)
+        (*c).fnval_patch_fn.push( (*c).panic_handler_fidx)
+        a64_mov_imm(a, 17, HC_GC_OFF_PANIC_HANDLER)
+        a64_add_reg(a, 17, 28, 17)
+        a64_str_off(a, 16, 17, 0)
+    }
+    if (*c).global_allocator_fidx >= 0 {
+        // Reference semantics: programs with a custom #[global_allocator]
+        // disable the collector permanently (hook-owned blocks are not GC
+        // regions; accounting must not be invalidated by collection).
+        a64_mov_imm(a, 16, HC_GC_OFF_THRESH)
+        a64_add_reg(a, 16, 28, 16)
+        a64_mov_imm(a, 17, 0x7FFFFFFFFFFFFFFF)
+        a64_str_off(a, 17, 16, 0)
+        let fpos = a64_bl_ph(a)
+        (*c).call_pos.push(fpos)
+        (*c).call_fn.push( (*c).global_allocator_fidx)
+        a64_mov_imm(a, 17, HC_GC_OFF_ALLOC_SELF)
+        a64_add_reg(a, 17, 28, 17)
+        a64_str_off(a, 0, 17, 0)
+        let ap = a64_emit_code_addr_ph(a, 16)
+        (*c).fnval_patch_pos.push(ap)
+        (*c).fnval_patch_fn.push( (*c).allocator_alloc_fidx)
+        a64_mov_imm(a, 17, HC_GC_OFF_ALLOC_FN)
+        a64_add_reg(a, 17, 28, 17)
+        a64_str_off(a, 16, 17, 0)
+        let dp = a64_emit_code_addr_ph(a, 16)
+        (*c).fnval_patch_pos.push(dp)
+        (*c).fnval_patch_fn.push( (*c).allocator_dealloc_fidx)
+        a64_mov_imm(a, 17, HC_GC_OFF_DEALLOC_FN)
+        a64_add_reg(a, 17, 28, 17)
+        a64_str_off(a, 16, 17, 0)
+        a64_mov_imm(a, 17, HC_GC_OFF_ALLOC_READY)
+        a64_add_reg(a, 17, 28, 17)
+        a64_mov_imm(a, 16, 1)
+        a64_str_off(a, 16, 17, 0)
+    }
+}
+
+// Emit all runtime panic stubs and choose the dynamic-panic target. With a
+// #[panic_handler] every route calls the handler entry; otherwise the
+// reference default stubs (thread-aware when spawn is used) are emitted.
+unsafe fn hc_emit_panic_stubs(c: *mut Compiler) {
+    let a = addr_of_mut( (*c).asm)
+    var thread_common = 0
+    var panic_oom_normal = 0
+    var panic_thread_fail = 0
+    if (*c).panic_handler_fidx >= 0 {
+        thread_common = hc_rt_panic_handler_entry(a)
+        let entry = thread_common
+        panic_oom_normal = hc_rt_panic_handler_fixed(a, "out of memory", entry)
+        (*c).panic_oom_user = panic_oom_normal
+        (*c).panic_div = hc_rt_panic_handler_fixed(a, "division by zero", entry)
+        (*c).panic_mod = hc_rt_panic_handler_fixed(a, "modulo by zero", entry)
+        (*c).panic_shift = hc_rt_panic_handler_fixed(a, "shift count out of range (expected 0..63)", entry)
+        (*c).panic_oob = hc_rt_panic_handler_fixed(a, "array index out of bounds", entry)
+        (*c).panic_match = hc_rt_panic_handler_fixed(a, "non-exhaustive match", entry)
+        (*c).panic_unwrap_none = hc_rt_panic_handler_fixed(a, "unwrap() called on None", entry)
+        (*c).panic_unwrap_err = hc_rt_panic_handler_fixed(a, "unwrap() called on Err", entry)
+        (*c).panic_unwrap_err_on_ok = hc_rt_panic_handler_fixed(a, "unwrap_err() called on Ok", entry)
+        (*c).panic_str_oob = hc_rt_panic_handler_fixed(a, "string index out of bounds", entry)
+        (*c).panic_repeat_neg = hc_rt_panic_handler_fixed(a, "repeat count must be non-negative", entry)
+        (*c).panic_filled_negative = hc_rt_panic_handler_fixed(a, "filled_array count must be non-negative", entry)
+        (*c).panic_float_nonfinite = hc_rt_panic_handler_fixed(a, "cannot convert non-finite Float to Int", entry)
+        (*c).panic_float_range = hc_rt_panic_handler_fixed(a, "Float value is out of Int range", entry)
+        (*c).panic_pow_invalid = hc_rt_panic_handler_fixed(a, "pow: only integer and 0.5 exponents are supported by the native backend", entry)
+        panic_thread_fail = hc_rt_panic_handler_fixed(a, "failed to create thread", entry)
+        if (*c).uses_threads != 0 {
+            (*c).panic_oom = hc_rt_panic_handler_fixed_oom(a, "out of memory", entry, HC_GC_OFF_ALLOC_LOCK)
+        } else {
+            (*c).panic_oom = panic_oom_normal
+        }
+    } else if (*c).uses_threads != 0 {
+        thread_common = hc_rt_panic_common(a, HC_GC_OFF_THREADS)
+        panic_oom_normal = hc_rt_panic_threaded(a, "out of memory", thread_common)
+        (*c).panic_oom_user = panic_oom_normal
+        (*c).panic_div = hc_rt_panic_threaded(a, "division by zero", thread_common)
+        (*c).panic_mod = hc_rt_panic_threaded(a, "modulo by zero", thread_common)
+        (*c).panic_shift = hc_rt_panic_threaded(a, "shift count out of range (expected 0..63)", thread_common)
+        (*c).panic_oom = hc_rt_panic_oom_threaded(a, "out of memory", thread_common, HC_GC_OFF_ALLOC_LOCK)
+        (*c).panic_oob = hc_rt_panic_threaded(a, "array index out of bounds", thread_common)
+        (*c).panic_match = hc_rt_panic_threaded(a, "non-exhaustive match", thread_common)
+        (*c).panic_unwrap_none = hc_rt_panic_threaded(a, "unwrap() called on None", thread_common)
+        (*c).panic_unwrap_err = hc_rt_panic_threaded(a, "unwrap() called on Err", thread_common)
+        (*c).panic_unwrap_err_on_ok = hc_rt_panic_threaded(a, "unwrap_err() called on Ok", thread_common)
+        (*c).panic_str_oob = hc_rt_panic_threaded(a, "string index out of bounds", thread_common)
+        (*c).panic_repeat_neg = hc_rt_panic_threaded(a, "repeat count must be non-negative", thread_common)
+        (*c).panic_filled_negative = hc_rt_panic_threaded(a, "filled_array count must be non-negative", thread_common)
+        (*c).panic_float_nonfinite = hc_rt_panic_threaded(a, "cannot convert non-finite Float to Int", thread_common)
+        (*c).panic_float_range = hc_rt_panic_threaded(a, "Float value is out of Int range", thread_common)
+        (*c).panic_pow_invalid = hc_rt_panic_threaded(a, "pow: only integer and 0.5 exponents are supported by the native backend", thread_common)
+        panic_thread_fail = hc_rt_panic_threaded(a, "failed to create thread", thread_common)
+    } else {
+        (*c).panic_div = hc_rt_panic(a, "division by zero")
+        (*c).panic_mod = hc_rt_panic(a, "modulo by zero")
+        (*c).panic_shift = hc_rt_panic(a, "shift count out of range (expected 0..63)")
+        (*c).panic_oom = hc_rt_panic(a, "out of memory")
+        (*c).panic_oom_user = (*c).panic_oom
+        (*c).panic_oob = hc_rt_panic(a, "array index out of bounds")
+        (*c).panic_match = hc_rt_panic(a, "non-exhaustive match")
+        (*c).panic_unwrap_none = hc_rt_panic(a, "unwrap() called on None")
+        (*c).panic_unwrap_err = hc_rt_panic(a, "unwrap() called on Err")
+        (*c).panic_unwrap_err_on_ok = hc_rt_panic(a, "unwrap_err() called on Ok")
+        (*c).panic_str_oob = hc_rt_panic(a, "string index out of bounds")
+        (*c).panic_repeat_neg = hc_rt_panic(a, "repeat count must be non-negative")
+        (*c).panic_filled_negative = hc_rt_panic(a, "filled_array count must be non-negative")
+        (*c).panic_float_nonfinite = hc_rt_panic(a, "cannot convert non-finite Float to Int")
+        (*c).panic_float_range = hc_rt_panic(a, "Float value is out of Int range")
+        (*c).panic_pow_invalid = hc_rt_panic(a, "pow: only integer and 0.5 exponents are supported by the native backend")
+    }
+    (*c).panic_entry = thread_common
+    (*c).panic_oom_normal_val = panic_oom_normal
+    (*c).panic_thread_fail_val = panic_thread_fail
+}
+
 // ---------------------------------------------------------------------------
 // Whole-program build
 // ---------------------------------------------------------------------------
@@ -27048,6 +28097,9 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         return false
     }
     if !hc_validate_trait_impl_signatures(c) {
+        return false
+    }
+    if !hc_validate_system_hooks(c) {
         return false
     }
     if !hc_register_consts(c) {
@@ -27183,6 +28235,7 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         a64_mov_imm(a, 0, 0)
         a64_msr_tpidr_el0(a, 0)
     }
+    hc_emit_system_hook_startup(c)
     let init_done = a64_here(a)
     a64_patch_b(a, b_heap_fail, init_done)
     a64_patch_b(a, b_meta_fail, init_done)
@@ -27199,47 +28252,10 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     a64_svc(a, 0)
     // Panic stubs first, then runtime helpers, then user functions: every
     // helper's code offset is known when later code branches/calls to it.
-    var thread_common = 0
-    var panic_oom_normal = 0
-    var panic_thread_fail = 0
-    if (*c).uses_threads != 0 {
-        thread_common = hc_rt_panic_common(a, HC_GC_OFF_THREADS)
-        panic_oom_normal = hc_rt_panic_threaded(a, "out of memory", thread_common)
-        (*c).panic_oom_user = panic_oom_normal
-        (*c).panic_div = hc_rt_panic_threaded(a, "division by zero", thread_common)
-        (*c).panic_mod = hc_rt_panic_threaded(a, "modulo by zero", thread_common)
-        (*c).panic_shift = hc_rt_panic_threaded(a, "shift count out of range (expected 0..63)", thread_common)
-        (*c).panic_oom = hc_rt_panic_oom_threaded(a, "out of memory", thread_common, HC_GC_OFF_ALLOC_LOCK)
-        (*c).panic_oob = hc_rt_panic_threaded(a, "array index out of bounds", thread_common)
-        (*c).panic_match = hc_rt_panic_threaded(a, "non-exhaustive match", thread_common)
-        (*c).panic_unwrap_none = hc_rt_panic_threaded(a, "unwrap() called on None", thread_common)
-        (*c).panic_unwrap_err = hc_rt_panic_threaded(a, "unwrap() called on Err", thread_common)
-        (*c).panic_unwrap_err_on_ok = hc_rt_panic_threaded(a, "unwrap_err() called on Ok", thread_common)
-        (*c).panic_str_oob = hc_rt_panic_threaded(a, "string index out of bounds", thread_common)
-        (*c).panic_repeat_neg = hc_rt_panic_threaded(a, "repeat count must be non-negative", thread_common)
-        (*c).panic_filled_negative = hc_rt_panic_threaded(a, "filled_array count must be non-negative", thread_common)
-        (*c).panic_float_nonfinite = hc_rt_panic_threaded(a, "cannot convert non-finite Float to Int", thread_common)
-        (*c).panic_float_range = hc_rt_panic_threaded(a, "Float value is out of Int range", thread_common)
-        (*c).panic_pow_invalid = hc_rt_panic_threaded(a, "pow: only integer and 0.5 exponents are supported by the native backend", thread_common)
-        panic_thread_fail = hc_rt_panic_threaded(a, "failed to create thread", thread_common)
-    } else {
-        (*c).panic_div = hc_rt_panic(a, "division by zero")
-        (*c).panic_mod = hc_rt_panic(a, "modulo by zero")
-        (*c).panic_shift = hc_rt_panic(a, "shift count out of range (expected 0..63)")
-        (*c).panic_oom = hc_rt_panic(a, "out of memory")
-        (*c).panic_oom_user = (*c).panic_oom
-        (*c).panic_oob = hc_rt_panic(a, "array index out of bounds")
-        (*c).panic_match = hc_rt_panic(a, "non-exhaustive match")
-        (*c).panic_unwrap_none = hc_rt_panic(a, "unwrap() called on None")
-        (*c).panic_unwrap_err = hc_rt_panic(a, "unwrap() called on Err")
-        (*c).panic_unwrap_err_on_ok = hc_rt_panic(a, "unwrap_err() called on Ok")
-        (*c).panic_str_oob = hc_rt_panic(a, "string index out of bounds")
-        (*c).panic_repeat_neg = hc_rt_panic(a, "repeat count must be non-negative")
-        (*c).panic_filled_negative = hc_rt_panic(a, "filled_array count must be non-negative")
-        (*c).panic_float_nonfinite = hc_rt_panic(a, "cannot convert non-finite Float to Int")
-        (*c).panic_float_range = hc_rt_panic(a, "Float value is out of Int range")
-        (*c).panic_pow_invalid = hc_rt_panic(a, "pow: only integer and 0.5 exponents are supported by the native backend")
-    }
+    hc_emit_panic_stubs(c)
+    let thread_common = (*c).panic_entry
+    let panic_oom_normal = (*c).panic_oom_normal_val
+    let panic_thread_fail = (*c).panic_thread_fail_val
     let gc_mark = hc_rt_gc_mark_word(a)
     var gc_threads = 0
     if (*c).uses_threads != 0 {
@@ -27248,11 +28264,21 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     let gc_collect = hc_rt_gc_collect(a, gc_mark, gc_threads)
     let gc_take = hc_rt_gc_take_free(a)
     let alloc_core = hc_rt_alloc(a, (*c).panic_oom, gc_collect, gc_take)
+    var base_alloc = alloc_core
     if (*c).uses_threads != 0 {
-        (*c).rt_alloc = hc_rt_alloc_threaded(a, alloc_core, HC_GC_OFF_ALLOC_LOCK, HC_GC_OFF_BUMP, panic_oom_normal)
-        (*c).rt_thread_spawn = hc_rt_thread_spawn(a, (*c).rt_alloc, panic_oom_normal, panic_thread_fail, HC_GC_OFF_THREADS, HC_GC_OFF_BUMP)
+        base_alloc = hc_rt_alloc_threaded(a, alloc_core, HC_GC_OFF_ALLOC_LOCK, HC_GC_OFF_BUMP, panic_oom_normal)
+    }
+    if (*c).custom_allocator != 0 {
+        var custom_oom = (*c).panic_oom
+        if (*c).uses_threads != 0 {
+            custom_oom = panic_oom_normal
+        }
+        (*c).rt_alloc = hc_rt_alloc_custom(a, base_alloc, custom_oom)
     } else {
-        (*c).rt_alloc = alloc_core
+        (*c).rt_alloc = base_alloc
+    }
+    if (*c).uses_threads != 0 {
+        (*c).rt_thread_spawn = hc_rt_thread_spawn(a, (*c).rt_alloc, panic_oom_normal, panic_thread_fail, HC_GC_OFF_THREADS, HC_GC_OFF_BUMP)
     }
     (*c).rt_raw_alloc = hc_rt_raw_alloc(a)
     (*c).rt_raw_free = hc_rt_raw_free(a)
@@ -27262,7 +28288,7 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).rt_arr_get = hc_rt_arr_get(a, (*c).panic_oob)
     (*c).rt_arr_addr = hc_rt_arr_addr(a, (*c).panic_oob)
     (*c).rt_arr_set = hc_rt_arr_set(a, (*c).panic_oob)
-    (*c).rt_arr_push = hc_rt_arr_push(a, (*c).rt_alloc)
+    (*c).rt_arr_push = hc_rt_arr_push(a, (*c).rt_alloc, (*c).custom_allocator != 0)
     (*c).rt_arr_pop = hc_rt_arr_pop(a)
     (*c).rt_print_int = hc_rt_print_int(a)
     (*c).rt_print_bool = hc_rt_print_bool(a)
@@ -27290,7 +28316,11 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         (*c).rt_atomic_rmw = hc_rt_atomic_rmw(a)
         (*c).rt_atomic_cas = hc_rt_atomic_cas(a)
     } else {
-        (*c).rt_panic_dyn = hc_rt_panic_dyn(a)
+        if (*c).panic_handler_fidx >= 0 {
+            (*c).rt_panic_dyn = thread_common
+        } else {
+            (*c).rt_panic_dyn = hc_rt_panic_dyn(a)
+        }
     }
     (*c).rt_nl_off = a64_add_data(a, "\n")
     // Emit lazy constant initializer functions (in dependency order), then the
@@ -27653,6 +28683,164 @@ fn hc_map_segment(starts: Array<Int>, line: Int) -> Int {
 // ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
+
+fn hc_json_ident_start(ch: String) -> Bool {
+    return ch == "_" || (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")
+}
+
+fn hc_json_ident_char(ch: String) -> Bool {
+    return hc_json_ident_start(ch) || (ch >= "0" && ch <= "9")
+}
+
+fn hc_source_uses_custom_layout(src: String) -> Bool {
+    let n = src.len()
+    var i = 0
+    var in_line = false
+    var in_block = false
+    var in_str = false
+    var esc = false
+    while i < n {
+        let ch = src[i]
+        if in_line {
+            if ch == "\n" {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if esc {
+                esc = false
+            } else if ch == "\\" {
+                esc = true
+            } else if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "/" && i + 1 < n {
+            if src[i + 1] == "/" {
+                in_line = true
+                i += 2
+                continue
+            }
+            if src[i + 1] == "*" {
+                in_block = true
+                i += 2
+                continue
+            }
+        }
+        if ch == "\"" {
+            in_str = true
+            i += 1
+            continue
+        }
+        if ch == "#" {
+            var j = i + 1
+            while j < n && (src[j] == " " || src[j] == "\t" || src[j] == "\n" || src[j] == "\r") {
+                j += 1
+            }
+            if j < n && src[j] == "[" {
+                j += 1
+                while j < n && (src[j] == " " || src[j] == "\t" || src[j] == "\n" || src[j] == "\r") {
+                    j += 1
+                }
+                var word = ""
+                while j < n && hc_json_ident_char(src[j]) {
+                    word += src[j]
+                    j += 1
+                }
+                if word == "repr" {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// True when the merged user source references the Json builtins/type outside
+// strings and comments. The embedded JSON helpers are appended only for such
+// programs so unrelated binaries keep the baseline runtime layout.
+fn hc_source_uses_json(src: String) -> Bool {
+    let n = src.len()
+    var i = 0
+    var in_line = false
+    var in_block = false
+    var in_str = false
+    var esc = false
+    while i < n {
+        let ch = src[i]
+        if in_line {
+            if ch == "\n" {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if esc {
+                esc = false
+            } else if ch == "\\" {
+                esc = true
+            } else if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "/" && i + 1 < n {
+            if src[i + 1] == "/" {
+                in_line = true
+                i += 2
+                continue
+            }
+            if src[i + 1] == "*" {
+                in_block = true
+                i += 2
+                continue
+            }
+        }
+        if ch == "\"" {
+            in_str = true
+            i += 1
+            continue
+        }
+        if hc_json_ident_start(ch) {
+            var word = ""
+            while i < n && hc_json_ident_char(src[i]) {
+                word += src[i]
+                i += 1
+            }
+            if word == "Json" || word == "json_parse" || word == "json_stringify" || word == "json_stringify_pretty" || word == "json_null" || word == "json_bool" || word == "json_int" || word == "json_float" || word == "json_string" || word == "json_array" || word == "json_object" {
+                return true
+            }
+            continue
+        }
+        i += 1
+    }
+    return false
+}
 
 // True when the merged user source can require the Set/Map/Iterator runtime
 // helpers. Scans outside strings and comments (so compiler/frontend sources
@@ -28032,6 +29220,18 @@ fn main() -> Int {
     if hc_source_uses_threads(merged) {
         use_threads = 1
     }
+    var use_json = false
+    if !base_only && hc_source_uses_json(merged) {
+        use_json = true
+    }
+    var use_layout = false
+    if !base_only && hc_source_uses_custom_layout(merged) {
+        use_layout = true
+    }
+    var custom_layout_flag = 0
+    if use_layout {
+        custom_layout_flag = 1
+    }
     if base_only {
         use_threads = 0
     }
@@ -28051,18 +29251,28 @@ fn main() -> Int {
     } else {
         merged += HC_RUNTIME_SRC
         merged += "\n"
+        var ext_src = HC_RUNTIME_EXT_SRC
         if hc_source_uses_dyn(merged) {
-            merged += HC_RUNTIME_EXT_DYN_COLLECTION_SRC
+            ext_src = HC_RUNTIME_EXT_DYN_COLLECTION_SRC
         } else if hc_source_uses_collections(merged) {
-            merged += HC_RUNTIME_EXT_COLLECTION_SRC
-        } else {
-            merged += HC_RUNTIME_EXT_SRC
+            ext_src = HC_RUNTIME_EXT_COLLECTION_SRC
         }
+        if use_layout {
+            ext_src = hc_apply_layout_runtime_patch(ext_src)
+        }
+        if use_json {
+            ext_src = hc_apply_json_runtime_patch(ext_src)
+        }
+        merged += ext_src
         if use_threads != 0 {
             merged += "\n"
             merged += HC_RUNTIME_EXT_THREAD_SRC
             merged += "\n"
             merged += HC_RUNTIME_EXT_SYNC_SRC
+        }
+        if use_json {
+            merged += "\n"
+            merged += HC_RUNTIME_EXT_JSON_SRC
         }
     }
     merged += "\n"
@@ -28079,6 +29289,16 @@ fn main() -> Int {
         asm: Asm { code: [], data: "", ref_pos: [], ref_off: [], ref_reg: [] },
         arena: out.arena,
         root: out.root,
+        panic_handler_fidx: -1,
+        global_allocator_fidx: -1,
+        allocator_tid: -1,
+        allocator_alloc_fidx: -1,
+        allocator_dealloc_fidx: -1,
+        custom_allocator: 0,
+        custom_layout: custom_layout_flag,
+        panic_entry: 0,
+        panic_oom_normal_val: 0,
+        panic_thread_fail_val: 0,
         strings_ptr: out.strings_ptr,
         strings_len: out.strings_len,
         floats: out.floats,
@@ -28092,6 +29312,9 @@ fn main() -> Int {
         struct_fcount: [],
         field_names: [],
         field_types: [],
+        field_offsets: [],
+        struct_sizes: [],
+        struct_aligns: [],
         enum_names: [],
         enum_decls: [],
         enum_tids: [],
@@ -28138,6 +29361,9 @@ fn main() -> Int {
         gstruct_pstart: [],
         gstruct_pcount: [],
         gstruct_params: [],
+        gstruct_repr_c: [],
+        gstruct_repr_packed: [],
+        gstruct_repr_align: [],
         genum_names: [],
         genum_decls: [],
         genum_pstart: [],
@@ -28247,6 +29473,8 @@ fn main() -> Int {
         col_dispatch_ret: 0,
         conc_handled: 0,
         conc_ret: 0,
+        json_handled: 0,
+        json_ret: 0,
         iter_cb_mode: 0,
         trait_names: [],
         trait_decls: [],

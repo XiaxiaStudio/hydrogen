@@ -1,0 +1,1 @@
+attribute '#[panic_handler]' is only supported on top-level functions

@@ -1,0 +1,11 @@
+// A bounds-check panic routes to #[panic_handler] with the runtime message.
+#[panic_handler]
+fn on_panic(msg: String) -> Never {
+    eprintln("route={}", msg)
+    exit(13)
+}
+
+fn main() {
+    let a = [1, 2]
+    println("index={}", a[5])
+}

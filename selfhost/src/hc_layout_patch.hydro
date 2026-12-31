@@ -1,0 +1,35 @@
+// Runtime descriptor patch snippets for repr(C)/packed/align struct layouts.
+// The baseline runtime helpers assume 8-byte struct field cells; custom
+// layouts replace the three struct kind-9 blocks only for programs that
+// declare #repr attributes, keeping default binaries byte-identical.
+
+const HC_LAYOUT_OLD_CLONE = "    if kind == 9 {\n        let count = __hc_load_u64(desc + 24)\n        var size = count * 8\n        if size < 8 {\n            size = 8\n        }\n        let block = __hc_alloc(size)\n        var off = 32\n        var i = 0\n        while i < count {\n            let fdesc = desc + __hc_load_u64(desc + off + 16)\n            let val = __hc_load_u64(v + i * 8)\n            let cp = __hc_rt_clone_value(val, fdesc)\n            __hc_store_u64(block + i * 8, cp)\n            off += 24\n            i += 1\n        }\n        return block\n    }\n"
+const HC_LAYOUT_NEW_CLONE = "    if kind == 9 {\n        let count = __hc_load_u64(desc + 24)\n        var size = __hc_load_u64(desc + 32)\n        if size < 8 {\n            size = 8\n        }\n        let block = __hc_alloc(size)\n        var off = 40\n        var i = 0\n        while i < count {\n            let fdesc = desc + __hc_load_u64(desc + off + 16)\n            let foff = __hc_load_u64(desc + off + 24)\n            let fk = __hc_load_u64(fdesc)\n            if fk == 2 {\n                __hc_store_u8(block + foff, __hc_load_u8(v + foff))\n            } else if fk == 5 {\n            } else {\n                let cp = __hc_rt_clone_value(__hc_load_u64(v + foff), fdesc)\n                __hc_store_u64(block + foff, cp)\n            }\n            off += 32\n            i += 1\n        }\n        return block\n    }\n"
+
+const HC_LAYOUT_OLD_EQ = "    if kind == 9 {\n        let count = __hc_load_u64(desc + 24)\n        var off = 32\n        var i = 0\n        while i < count {\n            let fdesc = desc + __hc_load_u64(desc + off + 16)\n            if !__hc_rt_eq_value(__hc_load_u64(a + i * 8), __hc_load_u64(b + i * 8), fdesc) {\n                return false\n            }\n            off += 24\n            i += 1\n        }\n        return true\n    }\n"
+const HC_LAYOUT_NEW_EQ = "    if kind == 9 {\n        let count = __hc_load_u64(desc + 24)\n        var off = 40\n        var i = 0\n        while i < count {\n            let fdesc = desc + __hc_load_u64(desc + off + 16)\n            let foff = __hc_load_u64(desc + off + 24)\n            let fk = __hc_load_u64(fdesc)\n            var va = 0\n            var vb = 0\n            if fk == 2 {\n                va = __hc_load_u8(a + foff)\n                vb = __hc_load_u8(b + foff)\n            } else if fk == 5 {\n                va = 0\n                vb = 0\n            } else {\n                va = __hc_load_u64(a + foff)\n                vb = __hc_load_u64(b + foff)\n            }\n            if !__hc_rt_eq_value(va, vb, fdesc) {\n                return false\n            }\n            off += 32\n            i += 1\n        }\n        return true\n    }\n"
+
+const HC_LAYOUT_OLD_FMT = "    if kind == 9 {\n        let count = __hc_load_u64(desc + 24)\n        let name = __hc_rt_desc_name(desc, 8)\n        if count == 0 {\n            return name + \" {}\"\n        }\n        var out = name + \" {\"\n        var off = 32\n        var i = 0\n        while i < count {\n            if i > 0 {\n                out += \", \"\n            } else {\n                out += \" \"\n            }\n            out += __hc_rt_desc_name(desc, off) + \": \"\n            let fdesc = desc + __hc_load_u64(desc + off + 16)\n            out += __hc_rt_format_value(__hc_load_u64(v + i * 8), fdesc)\n            off += 24\n            i += 1\n        }\n        out += \" }\"\n        return out\n    }\n"
+const HC_LAYOUT_NEW_FMT = "    if kind == 9 {\n        let count = __hc_load_u64(desc + 24)\n        let name = __hc_rt_desc_name(desc, 8)\n        if count == 0 {\n            return name + \" {}\"\n        }\n        var out = name + \" {\"\n        var off = 40\n        var i = 0\n        while i < count {\n            if i > 0 {\n                out += \", \"\n            } else {\n                out += \" \"\n            }\n            out += __hc_rt_desc_name(desc, off) + \": \"\n            let fdesc = desc + __hc_load_u64(desc + off + 16)\n            let foff = __hc_load_u64(desc + off + 24)\n            let fk = __hc_load_u64(fdesc)\n            var fv = 0\n            if fk == 2 {\n                fv = __hc_load_u8(v + foff)\n            } else if fk == 5 {\n                fv = 0\n            } else {\n                fv = __hc_load_u64(v + foff)\n            }\n            out += __hc_rt_format_value(fv, fdesc)\n            off += 32\n            i += 1\n        }\n        out += \" }\"\n        return out\n    }\n"
+
+fn hc_apply_layout_runtime_patch(src: String) -> String {
+    var out = src
+    out = out.replace(HC_LAYOUT_OLD_CLONE, HC_LAYOUT_NEW_CLONE)
+    out = out.replace(HC_LAYOUT_OLD_EQ, HC_LAYOUT_NEW_EQ)
+    out = out.replace(HC_LAYOUT_OLD_FMT, HC_LAYOUT_NEW_FMT)
+    return out
+}
+const HC_JSON_OLD_CLONE = "fn __hc_rt_clone_value(v: Int, desc: Int) -> Int {\n    let kind = __hc_load_u64(desc)\n"
+const HC_JSON_NEW_CLONE = "fn __hc_rt_clone_value(v: Int, desc: Int) -> Int {\n    let kind = __hc_load_u64(desc)\n    if kind == 17 {\n        return v\n    }\n"
+const HC_JSON_OLD_EQ = "fn __hc_rt_eq_value(a: Int, b: Int, desc: Int) -> Bool {\n    let kind = __hc_load_u64(desc)\n"
+const HC_JSON_NEW_EQ = "fn __hc_rt_eq_value(a: Int, b: Int, desc: Int) -> Bool {\n    let kind = __hc_load_u64(desc)\n    if kind == 17 {\n        return __hc_json_eq(a, b)\n    }\n"
+const HC_JSON_OLD_FMT = "fn __hc_rt_format_value(v: Int, desc: Int) -> String {\n    let kind = __hc_load_u64(desc)\n"
+const HC_JSON_NEW_FMT = "fn __hc_rt_format_value(v: Int, desc: Int) -> String {\n    let kind = __hc_load_u64(desc)\n    if kind == 17 {\n        return __hc_json_to_string(v)\n    }\n"
+
+fn hc_apply_json_runtime_patch(src: String) -> String {
+    var out = src
+    out = out.replace(HC_JSON_OLD_CLONE, HC_JSON_NEW_CLONE)
+    out = out.replace(HC_JSON_OLD_EQ, HC_JSON_NEW_EQ)
+    out = out.replace(HC_JSON_OLD_FMT, HC_JSON_NEW_FMT)
+    return out
+}

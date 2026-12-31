@@ -1,0 +1,269 @@
+// Repr-aware layout helpers (imported by hc.hydro; appended after the root
+// source when flattening so they do not shift root function offsets).
+// Matches the reference types.cpp computeStructLayout / typeSizeOf model.
+
+// ---------------------------------------------------------------------------
+// Repr-aware layout (matches the reference types.cpp computeStructLayout /
+// typeSizeOf / typeAlignOf model). A field occupies 1 byte for Bool, 0 for
+// Unit and one 8-byte cell for every other H value (strings, pointers,
+// aggregates, handles). Default structs place fields at i*8; repr(C) uses
+// declaration order with C-like padding; repr(packed) removes padding;
+// repr(align(N)) raises the struct alignment.
+// ---------------------------------------------------------------------------
+
+unsafe fn hc_ty_json(c: *mut Compiler) -> Int {
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_JSON {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_JSON)
+    (*c).ty_a.push(0)
+    (*c).ty_b.push(0)
+    return (*c).ty_kind.len() - 1
+}
+
+fn hc_align_up(v: Int, a: Int) -> Int {
+    if a <= 1 {
+        return v
+    }
+    let r = v % a
+    if r == 0 {
+        return v
+    }
+    return v + (a - r)
+}
+
+unsafe fn hc_field_storage_size(c: *mut Compiler, t: Int) -> Int {
+    let k = hc_ty_kind(c, t)
+    if k == HC_TY_BOOL {
+        return 1
+    }
+    if k == HC_TY_UNIT {
+        return 0
+    }
+    return 8
+}
+
+unsafe fn hc_field_storage_align(c: *mut Compiler, t: Int) -> Int {
+    let k = hc_ty_kind(c, t)
+    if k == HC_TY_BOOL || k == HC_TY_UNIT {
+        return 1
+    }
+    return 8
+}
+
+// Compute and store the layout of concrete struct index `si`. Fields must
+// already be published in field_types/field_offsets.
+unsafe fn hc_compute_struct_layout(c: *mut Compiler, si: Int, rc: Bool, rp: Bool, ra: Int) {
+    let start = (*c).struct_fstart[si]
+    let n = (*c).struct_fcount[si]
+    var size = 0
+    var align = 1
+    if !rc && !rp {
+        if n > 0 {
+            align = 8
+        } else {
+            align = 1
+        }
+        if ra > align {
+            align = ra
+        }
+        var i = 0
+        while i < n {
+            (*c).field_offsets[start + i] = i * 8
+            i += 1
+        }
+        size = hc_align_up(n * 8, align)
+    } else if rp {
+        var cur = 0
+        var i = 0
+        while i < n {
+            (*c).field_offsets[start + i] = cur
+            cur += hc_field_storage_size(c, (*c).field_types[start + i])
+            i += 1
+        }
+        align = 1
+        size = cur
+    } else {
+        var cur = 0
+        var max_align = 1
+        var i = 0
+        while i < n {
+            let fty = (*c).field_types[start + i]
+            let sz = hc_field_storage_size(c, fty)
+            let al = hc_field_storage_align(c, fty)
+            cur = hc_align_up(cur, al)
+            (*c).field_offsets[start + i] = cur
+            cur += sz
+            if al > max_align {
+                max_align = al
+            }
+            i += 1
+        }
+        align = max_align
+        if ra > align {
+            align = ra
+        }
+        if align < 1 {
+            align = 1
+        }
+        size = hc_align_up(cur, align)
+    }
+    (*c).struct_sizes[si] = size
+    (*c).struct_aligns[si] = align
+}
+
+// True when `t` contains a type parameter/inference variable/projection/Never
+// anywhere, matching the reference hasUnresolvedLayout recursive check. This
+// rejects layout queries on generic placeholders even for handle-like types
+// such as Array<T> or *mut T.
+unsafe fn hc_ty_layout_unresolved(c: *mut Compiler, t: Int, depth: Int) -> Bool {
+    if depth > 64 {
+        return true
+    }
+    let r = hc_ty_resolve(c, t)
+    if r < 0 || r >= (*c).ty_kind.len() {
+        return true
+    }
+    let k = hc_ty_kind(c, r)
+    if k == HC_TY_NEVER || k == HC_TY_ERR || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION {
+        return true
+    }
+    if k == HC_TY_UNIT || k == HC_TY_INT || k == HC_TY_BOOL || k == HC_TY_STRING || k == HC_TY_FLOAT {
+        return false
+    }
+    if k == HC_TY_STRUCT {
+        let si = hc_ty_struct_index(c, r)
+        if si < 0 {
+            return true
+        }
+        let gb = (*c).struct_gbase[si]
+        if gb >= 0 {
+            let st = (*c).struct_garg_start[si]
+            let cnt = (*c).struct_garg_count[si]
+            var i = 0
+            while i < cnt {
+                if hc_ty_layout_unresolved(c, (*c).struct_gargs[st + i], depth + 1) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+    if k == HC_TY_ENUM {
+        let ei = hc_ty_enum_index(c, r)
+        if ei < 0 {
+            return true
+        }
+        let gb = (*c).enum_gbase[ei]
+        if gb >= 0 {
+            let st = (*c).enum_garg_start[ei]
+            let cnt = (*c).enum_garg_count[ei]
+            var i = 0
+            while i < cnt {
+                if hc_ty_layout_unresolved(c, (*c).enum_gargs[st + i], depth + 1) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+    if k == HC_TY_ARRAY || k == HC_TY_OPTION || k == HC_TY_BOX || k == HC_TY_SET || k == HC_TY_ITER || k == HC_TY_CHANNEL || k == HC_TY_MUTEX || k == HC_TY_MUTEX_GUARD || k == HC_TY_RWLOCK || k == HC_TY_RWREAD_GUARD || k == HC_TY_RWWRITE_GUARD || k == HC_TY_POINTER {
+        return hc_ty_layout_unresolved(c, (*c).ty_a[r], depth + 1)
+    }
+    if k == HC_TY_RESULT || k == HC_TY_MAP {
+        if hc_ty_layout_unresolved(c, (*c).ty_a[r], depth + 1) {
+            return true
+        }
+        return hc_ty_layout_unresolved(c, (*c).ty_b[r], depth + 1)
+    }
+    if k == HC_TY_FUNCTION {
+        let sig = (*c).ty_a[r]
+        let ps = (*c).fty_pstart[sig]
+        let pc = (*c).fty_pcount[sig]
+        var i = 0
+        while i < pc {
+            if hc_ty_layout_unresolved(c, (*c).fty_params[ps + i], depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return hc_ty_layout_unresolved(c, (*c).fty_ret[sig], depth + 1)
+    }
+    return false
+}
+
+unsafe fn hc_ty_layout_size(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_layout_unresolved(c, t, 0) {
+        return -1
+    }
+    let r = hc_ty_resolve(c, t)
+    if r < 0 || r >= (*c).ty_kind.len() {
+        return -1
+    }
+    let k = hc_ty_kind(c, r)
+    if k == HC_TY_NEVER || k == HC_TY_ERR || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION {
+        return -1
+    }
+    if k == HC_TY_UNIT {
+        return 0
+    }
+    if k == HC_TY_BOOL {
+        return 1
+    }
+    if k == HC_TY_INT || k == HC_TY_FLOAT {
+        return 8
+    }
+    if k == HC_TY_STRUCT {
+        let si = hc_ty_struct_index(c, r)
+        if si < 0 || si >= (*c).struct_sizes.len() {
+            return -1
+        }
+        return (*c).struct_sizes[si]
+    }
+    return 8
+}
+
+unsafe fn hc_ty_layout_align(c: *mut Compiler, t: Int) -> Int {
+    if hc_ty_layout_unresolved(c, t, 0) {
+        return -1
+    }
+    let r = hc_ty_resolve(c, t)
+    if r < 0 || r >= (*c).ty_kind.len() {
+        return -1
+    }
+    let k = hc_ty_kind(c, r)
+    if k == HC_TY_NEVER || k == HC_TY_ERR || k == HC_TY_INFER || k == HC_TY_OPAQUE || k == HC_TY_PROJECTION {
+        return -1
+    }
+    if k == HC_TY_BOOL || k == HC_TY_UNIT {
+        return 1
+    }
+    if k == HC_TY_STRUCT {
+        let si = hc_ty_struct_index(c, r)
+        if si < 0 || si >= (*c).struct_aligns.len() {
+            return -1
+        }
+        return (*c).struct_aligns[si]
+    }
+    return 8
+}
+
+unsafe fn hc_struct_field_offset(c: *mut Compiler, si: Int, fi: Int) -> Int {
+    return (*c).field_offsets[ (*c).struct_fstart[si] + fi]
+}
+
+// Layout query result for a struct field, or -1 after reporting an error.
+unsafe fn hc_layout_of_type(c: *mut Compiler, node: Int, t: Int, what: String) -> Int {
+    let v = hc_ty_layout_size(c, t)
+    if v < 0 {
+        hc_fail_node(c, node, "cannot compute " + what + " of type '" + hc_ty_name(c, t) + "' at compile time (type must be concrete and sized)")
+        return -1
+    }
+    return v
+}

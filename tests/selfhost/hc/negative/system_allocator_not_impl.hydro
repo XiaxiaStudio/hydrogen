@@ -1,0 +1,4 @@
+struct A { x: Int }
+#[global_allocator]
+fn make() -> A { A { x: 0 } }
+fn main() {}

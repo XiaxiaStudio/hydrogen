@@ -1,0 +1,2 @@
+trait Allocator { fn a(self) {} }
+fn main() {}

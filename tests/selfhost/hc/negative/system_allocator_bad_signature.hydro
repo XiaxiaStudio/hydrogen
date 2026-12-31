@@ -1,0 +1,6 @@
+struct A { x: Int }
+impl Allocator for A {
+    fn alloc(self) -> *mut Bool { 0 as *mut Bool }
+    fn dealloc(self, ptr: *mut Bool, size: Int) {}
+}
+fn main() {}

@@ -3,6 +3,15 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.16 M2：系统/布局/JSON/钩子（2027-01-01）
+
+- [x] 版本号同步 `1.4.15` → `1.4.16`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 扩展：`#[repr]` 布局 + size_of/align_of/offset_of、struct 字段/描述符（默认路径兼容）、`#[panic_handler]`、`#[global_allocator]`/`Allocator`、Json 类型/内建/方法/parse/stringify/pretty；`hc_layout.hydro` 269 + `hc_layout_patch.hydro` 35；10 正 + 17 负夹具。
+- [x] 验证：`run_hc_checks.py` **1623/1623**；fmt selfhost/src+tests/selfhost/hc 523（全仓 1377）；M1 语料 **1373/1373**；run_tests 618/618；tooling 46/46；check_dump 同 sha `9fb9d535…`（1,968,987 B，stage0/stage1 一致，330/330+1373/1373）；fix1==fix2==fix3（2,787,025 B sha `475eef46…`；v1.4.15 boot 104/107/105s；v1.4.12 种子 hc_h1 2,787,041 B `8b6dbf08…`）；官方两 seed 门禁通过；tests/run 调查 129/134、剩余 5（FFI 3、TCP 2）、0 mismatch。
+- [ ] 发布：`v1.4.16` tag 触发 npm 1.4.16 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
+- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
+- [ ] registry 安装验证：待 `v1.4.16` 发布后执行。
+
 ## 1.4.15 M2：语言完备性与并发修复（2026-12-31）
 
 - [x] 版本号同步 `1.4.14` → `1.4.15`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

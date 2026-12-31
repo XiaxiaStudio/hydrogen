@@ -1,0 +1,13 @@
+cbox 24 8 0 1 8 16
+pbox 18 1 0 1 9 10
+aligned 16 16 8
+align32 32 32 0
+default 24 8 16
+nested 16 8 8
+enum 8 8
+pair 2 16 1 11 22 false
+pbool 10 1 true 7 false
+c fields false true 1234567890123 false
+p fields false 9000000007 true 2.5
+a fields true 44
+n fields false true 9 true true
