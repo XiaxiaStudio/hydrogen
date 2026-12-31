@@ -3,6 +3,15 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.19 M2：CLI 阶段 2 子集（2027-01-01）
+
+- [x] 版本号同步 `1.4.18` → `1.4.19`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`、`selfhost/src/hc.hydro` CLI version/help）。
+- [x] hc CLI 阶段 2 子集：new/init、项目 [package] 发现/无参命令/target 输出、test（递归/项目默认/合成 main 子进程/汇总）、fmt（--check/--quiet/递归/消息/H0103 语法诊断）、doc（模块/top-level 符号/markdown/json/--out）、explain（list/json/部分内置）、doctor；新增 `tests/selfhost/cli/README.md`；未实现项登记 task-91。
+- [x] 验证：`run_cli_checks.py` **29/34**（剩余 mcp×2/lsp×2/x86_64 build）；reference run_tests **634**、tooling **46**、x64 **307**（qemu）、fmt 全仓 1418；H `run_hc_checks.py` **1725/1725**、survey **142/142**、M1 **338+1414**；fix1==fix2==fix3 **3,000,473 B `f4d8bd05…`**（boot-1418 106/105/105s）；seed12 gate stage1 hc_h1 **3,000,577 B `4db9e6f4…`**；check_dump **1,976,219 B `0fb5dbe0…`** 不变（338+1414 两阶段一致）。
+- [ ] 发布：`v1.4.19` tag 触发 npm 1.4.19 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
+- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
+- [ ] registry 安装验证：待 `v1.4.19` 发布后执行。
+
 ## 1.4.18 M2：宿主 OS 原语与 CLI 阶段 1（2027-01-01）
 
 - [x] 版本号同步 `1.4.17` → `1.4.18`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

@@ -2,6 +2,23 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.19 M2 CLI 阶段 2 子集（2027-01-01）
+
+### Added / Changed
+
+- **hc CLI 阶段 2 子集**（`selfhost/src/hc.hydro` 32579 行；`version`/`help` 更新到 1.4.19；仅用既有 H 内建 + `exec` shell 保持 seed12/1.4.18 自举兼容）：
+  - `new`/`init`：basic/cli/lib 模板逐字节（按项目名替换）、`.gitignore`/`hydrogen.toml`/tests；非空目录拒绝、未知模板 rc2、已有 `hydrogen.toml` 拒绝；项目 `[package].entry/name`、无参 `check`/`run`/`build` 向上查找、`target/<name>` 默认输出。
+  - `test`：文件/目录递归、项目默认 `tests/test_blocks→tests→项目根`；逐 test block 生成临时合成 main 并通过本 hc 子进程编译运行，捕获 panic/自定义 assert 文本，输出逐文件 `== path ==`/`test N ... ok`/`FAILED: msg`/汇总/退出码；`no tests found`/`all test files passed`/`N test file(s) failed` 与参考一致。
+  - `fmt`：`--check`/`--quiet`/`-q`、文件/目录递归（跳过 `.hydrogen`/`target`/`.git`/`node_modules`、字节排序）、已格式化/需重排消息、空参数表 `{` 的 H0103 诊断且不改文件；**仅单行简单函数体规范化**，多行/注释/复杂结构待 task-91。
+  - `doc`：`//!` 模块文档 + 顶层 `///` fn/struct/enum/test 符号，markdown/json/`--out`、目录扫描、未知格式错误；**无 impl 方法/跨行签名/完整归一化**。
+  - `explain`：`--list`、`--list --json`、`--json`、大小写不敏感；内置 H0200/H0700、mutability/strings/memory 与未知查询错误；**其余 code/topic 待 task-91**。
+  - `doctor`：version/host/default target/supported targets/hydrogen.toml 向上查找/编译器路径/PATH/gcc/git/HYDROGEN_QEMU/Next steps 与参考一致。
+  - **未实现**：worker-thread test-mode/PROG_TESTS（`--test-mode` 仍忽略、测试 stdout 丢弃、`--` 参数未转发、`native_test/*` 未移植）；项目依赖 path/git/版本约束、hydrogen.lock、`[ffi] includes/libs/abi`、searchPaths；完整 fmt/doc/explain；`tour`；MCP/LSP（task-89）；`--target=x86_64-linux` build。已建 task-91 补齐 CLI 阶段 2b，task-89 依赖其完成。
+- **测试/夹具**：`run_cli_checks.py` 对 `/tmp/hbuild1419rel/hydrogen`：**29/34 通过**（核心 15 + 全部 14 个阶段 2 场景；剩余 mcp×2、lsp×2 与 `check_and_build_targets` 的 x86_64 build）；无新增 `.hydro` 夹具，M1 语料仍 **1414**；reference `run_tests.py` **634/634**、tooling **46/46**、x64 **307/307**、fmt 全仓 1418；`run_hc_checks.py` **1725/1725**；tests/run survey **142/142**；M1 **338+1414**；`tests/selfhost/cli/README.md` 记录夹具/运行方式。
+- **自举/门禁**：boot-1418 → fix1==fix2==fix3 **3,000,473 B、sha256 `f4d8bd05c0126706d3bfe4918c30113a003b8d65a91135c0a64d86e1e2f6e74b`**（106/105/105s）；seed12 门禁（`--with-stage1`）通过，stage1 hc_h1 **3,000,577 B `4db9e6f457a716c26b25a0d5e1998a4b7c41c052372b217dc81f32cbd20cf541`**，338+1414 两阶段一致；check_dump 不变 **1,976,219 B `0fb5dbe00e965a99645a8142c557e1b02af1640b95809e427897f74f8b45f9c7`**（stage0/stage1 一致）。
+- **限制**：CLI `check` 仍复用 hc 编译管线+dummy main；`run` 经 shell 包装器、stdout/stderr 结束后回放、缓存 `.hydrogen/run/<stem>`；`run_inferit`/项目依赖/完整 fmt·doc·explain·tour/test-mode 待 task-91；Windows 真机测试暂停。
+- 发布：待 `v1.4.19` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+
 ## 1.4.18 M2 宿主 OS 原语与 CLI 阶段 1（2027-01-01）
 
 ### Added / Changed
