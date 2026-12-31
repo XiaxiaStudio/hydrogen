@@ -2,6 +2,21 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.22 M2 CLI 阶段 2d（2027-01-01）
+
+### Added / Changed
+
+- **FFI 链接**：H 编译器 `--link <lib>`/`--link=<lib>` 与项目 `[ffi] libs` 合并并写入动态 ELF `DT_NEEDED`/`DT_RUNPATH`；已知库名映射与参考一致（`c→libc.so.6`、`m→libm.so.6`、`stdc++→libstdc++.so.6`、`gcc_s→libgcc_s.so.1`、`pthread/dl/rt→libc.so.6`），默认补 `libc.so.6`/`libm.so.6`；用户 `.so` 按 cwd/项目/源目录/search 路径定位，`DT_NEEDED` 用 basename 并加 `DT_RUNPATH`；空库名/静态 `.a`/未知 `-lfoo` 诊断与参考一致（已验证 `--link m --link stdc++`、自定义 `libx.so` 的 `readelf -d` 与运行）。
+- **FFI ABI**：`--ffi-abi name=kind`/`--ffi-abi=...` 与 `[ffi.abi]`（manifest 先、CLI 覆盖）应用到 extern 返回 ABI 推断/校验；支持 `s32/i32/int`、`u32`、`s64/i64/long`、`u64/size_t/usize`、`f64/double`、`cstr/char*/str`、`bool`、`void`、`raw`；非法格式/kind 与 H 返回类型冲突诊断对齐；`atoi=u32` 得到 `42947256` 类无符号结果（实测 `4294967256`）。新增 run_cli 场景 `ffi_link_abi`/`ffi_project_abi` 与 hc 夹具 `ffi_prod_abi`、`negative/ffi_abi_conflict`、`negative/ffi_link_unknown`。
+- **test 导入去重**：`--test-mode` 复用 loader 的 import 扫描并维护全局 seen 集（规范化绝对路径去重），根文件 test 优先、随后 DFS 导入顺序，深度上限 32；diamond import 结果与参考逐字节一致（root, b, a, c）；新增 `test_diamond_imports`。
+- **git 旧 lock checkout**：读取 `hydrogen.lock` 的 source/rev/commit；source 与配置 rev 匹配时 checkout lock commit（缓存目录命名仍 `<name>-<fnv1a(git+"\n"+rev)>`）；checkout 失败时 fetch --all --tags 重试；配置 rev 变化则用新 rev 并更新 lock；新增 `project_git_lock_commit` 场景。
+- **AST 自举上限治理**：task-93 实现后合并源码 AST 节点 263,763（超旧 262,144 上限 1,619）致 boot-1421 `AST arena exhausted`；通过压缩/重构新增 FFI/ABI/manifest/doc/git/test 收集代码与移除 12 个未使用 helper，降至 **261,738**（低于旧 seed 上限 406），同时将 `selfhost/src/ast.hydro` 的 `AST_MAX_NODES` 提升至 **1,048,576**（4× 余量，供后续 MCP/LSP/M3）。check_dump 二进制仍 1,976,219 B，但 sha256 由 `0fb5dbe0…` 变为 **`0cf2b612dcc4792fb06d0dcfa39257f8bd87e513f558d54b64b7f6724516fcc2`**（AST 上限常量进入 parse 代码，属预期变化，stage0/stage1 一致）。
+- **覆盖与文档**：`run_cli_checks.py` 新增 4 个场景共 **46**（**41/46**，剩余 mcp×2、lsp×2、x86_64 build）；新增 3 个 `.hydro` 夹具（M1 语料 **1417**）；`run_hc_checks.py` **1734/1734**；`tests/selfhost/cli/README.md` 与 `docs/SELF_HOST.md` §16 更新。
+- **版本**：`1.4.21` → **`1.4.22`**（5 个版本文件 + hc CLI version/help/doctor）。
+- **验证（2027-01-01）**：reference `run_tests.py` **634/634**、tooling **46/46**、x64 **307/307**（qemu）、fmt 全仓 **1421**；H 侧 M1 **338+1417**、`tests/run` survey **142/142**（`/tmp/hc22_fix1`）、`run_hc_checks.py` **1734/1734**（独立复跑确认）；fixpoint boot-1421 → fix1==fix2==fix3 **3,441,169 B、sha256 `84b1e228b6b2e42b79f5d8a38486689f3402d7004adfeb8baeef9c48d1452652`**（120/124/116s）；seed12 gate `--with-stage1` 全过（**338+1417** 双阶段，stage1 hc_h1 **3,441,313 B `50d42381099033983ff011bc5975c962b435375810bf0581b76fe30e116be2f1`**，check_dump `0cf2b612…` 双阶段一致）。
+- **限制**：自定义共享库仅 basename DT_NEEDED（不解析 DT_SONAME/传递依赖/符号图）；多个 RUNPATH 只保留最后一个；`hydrogen test` 未转发 FFI 选项且 test-mode 线程未初始化 glibc TLS（测试线程内 libc FFI 会崩溃，build/run/check 正常）；MCP/LSP（task-89/94）、x86_64 build、Windows 1.4.22 重新验证待做；1.4.22 后 CI bootstrap seed 将更新至新 `hc-aarch64-linux`。
+- **发布**：待 `v1.4.22` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.21 M2 CLI 阶段 2c（2027-01-01）
 
 ### Added / Changed

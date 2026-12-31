@@ -28,7 +28,7 @@
 // It only defines constants and raw arena accessors; it has no dependencies.
 
 const AST_STRIDE = 32
-const AST_MAX_NODES = 262144
+const AST_MAX_NODES = 1048576
 
 // ---------------------------------------------------------------------------
 // Node kinds

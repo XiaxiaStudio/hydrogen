@@ -1,0 +1,6 @@
+extern "C" fn atoi(s: String) -> Int;
+extern "C" fn abs(x: Int) -> Int;
+
+fn main() {
+    println("atoi={} abs={}", atoi("-40"), abs(-7))
+}

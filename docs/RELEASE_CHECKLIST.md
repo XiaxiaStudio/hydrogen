@@ -3,6 +3,14 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.22 M2：CLI 阶段 2d（2027-01-01）
+
+- [x] 版本 `1.4.21` → `1.4.22`（5 版本文件 + hc CLI）；FFI `--link`/`--ffi-abi`、项目 `[ffi] libs/abi`；test diamond 去重；git 旧 lock commit；AST 节点 261,738、`AST_MAX_NODES` 1,048,576；check_dump `0cf2b612…`（预期）。
+- [x] 验证：CLI **41/46**；reference run_tests 634、tooling 46、x64 307、fmt 1421；H run_hc_checks **1734/1734**（worker，独立复跑确认中）、M1 **338+1417**、survey 142；fixpoint **3,441,169 B `84b1e228…`**（boot-1421 120/124/116s）；seed12 gate **hc_h1 3,441,313 B `50d42381…`**、338+1417 双阶段、check_dump 一致。
+- [ ] 发布：`v1.4.22` tag 触发 npm 1.4.22 provenance + GitHub Release（含 `hc-aarch64-linux` 新 seed 资产，待验证）。
+- [ ] 发布后将 `.github/workflows/selfhost-checks.yml` seed 从 v1.4.12 更新到 v1.4.22 `hc-aarch64-linux`（更大 AST 上限）。
+- [ ] registry 安装验证与 Windows 云端复验（host 62/62、PE 768/768）待发布后执行。
+
 ## 1.4.21 M2：CLI 阶段 2c（2027-01-01）
 
 - [x] 版本号同步 `1.4.20` → `1.4.21`（5 个版本文件 + `selfhost/src/hc.hydro` CLI version/help/doctor）。

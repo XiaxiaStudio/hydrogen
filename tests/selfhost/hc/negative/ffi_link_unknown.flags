@@ -1,0 +1,1 @@
+--include stdlib.h --link -lfoo --ffi-abi atoi=s32

@@ -830,11 +830,11 @@ import "hc_layout_patch.hydro"
 import "hc_tcp_src.hydro"
 import "hc_host_src.hydro"
 
-// CLI text/version shared with the reference interface (1.4.21).
-const HC_CLI_VERSION = "Hydrogen (H) 1.4.21"
-const HC_CLI_HELP = "Hydrogen (H) 1.4.21 — a lightweight compiled language\n\nUsage:\n  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n  hydrogen check [file.hydro] [--message-format human|json]\n  hydrogen new <name> [--template basic|cli|lib]\n  hydrogen init\n  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n  hydrogen explain [--list] [--json] <code|topic>\n  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n  hydrogen doctor\n  hydrogen mcp\n  hydrogen lsp\n  hydrogen version\n  hydrogen help\n\nBackend: native only — self-contained AArch64 or x86-64 machine code + ELF64 emitted\ndirectly (no C/C++ compiler, assembler, linker, libc or libm for programs;\nprograms with extern \"C\" declarations emit a dynamic ELF linked against C/C++\nlibraries). C++ backend and --emit-cpp have been removed; --backend native is\naccepted for compatibility. With no input file, build/run/check/test use the\nnearest hydrogen.toml. -g/--debug emit DWARF debug info (.symtab,\n.debug_info, .debug_line) for static aarch64-linux builds; --release remains a\nno-op and x86-64 targets do not emit debug info yet.\n\nTargets: --target selects the native backend. auto/host (default) picks\nx86_64-windows on Windows hosts, x86_64-linux on x86-64 Linux hosts and\naarch64-linux on ARM64 Linux hosts; the explicit values accept\naarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\nx86_64-windows/x86-64-windows/x64-windows/win64.\nx86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\nC/C++ libraries when the program declares extern \"C\" functions; when running\nan x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\nqemu-x86_64-static binary (otherwise run reports an error). On Windows hosts\nx86_64-windows (PE32+) is the native target and run/test execute it directly;\nELF targets can be built (cross-compiled) there but not run. check/fmt are\ntarget-independent and always use the syntax/sema front end.\n\nx86_64-windows output is a PE32+ console executable; print/println/eprintln,\npanic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\nfiles/env/time/exec, threads/TLS/Channel/JoinHandle, TCP/DNS/IPv6 (Winsock2),\nand --test-mode work. extern \"C\" FFI loads DLLs dynamically through KERNEL32\n(LoadLibraryW/GetProcAddress) with the Win64 ABI; unsafe/raw pointers/volatile/\nlayout (addr_of/repr/size_of) are supported. Still rejected on this target:\narray patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\nand no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\nOn Windows hosts `hydrogen run`/`test` execute the PE natively; on Linux/macOS\nhosts `run` cannot run a PE (build it and run it on Windows, e.g. with\ntests/tools/remote_run.py).\n\nFFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\nlocated DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\nresolve at startup via GetProcAddress and a missing DLL/symbol panics),\n--ffi-abi name=kind overrides the C return ABI\n(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n"
+// CLI text/version shared with the reference interface (1.4.22).
+const HC_CLI_VERSION = "Hydrogen (H) 1.4.22"
+const HC_CLI_HELP = "Hydrogen (H) 1.4.22 — a lightweight compiled language\n\nUsage:\n  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n  hydrogen check [file.hydro] [--message-format human|json]\n  hydrogen new <name> [--template basic|cli|lib]\n  hydrogen init\n  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n  hydrogen explain [--list] [--json] <code|topic>\n  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n  hydrogen doctor\n  hydrogen mcp\n  hydrogen lsp\n  hydrogen version\n  hydrogen help\n\nBackend: native only — self-contained AArch64 or x86-64 machine code + ELF64 emitted\ndirectly (no C/C++ compiler, assembler, linker, libc or libm for programs;\nprograms with extern \"C\" declarations emit a dynamic ELF linked against C/C++\nlibraries). C++ backend and --emit-cpp have been removed; --backend native is\naccepted for compatibility. With no input file, build/run/check/test use the\nnearest hydrogen.toml. -g/--debug emit DWARF debug info (.symtab,\n.debug_info, .debug_line) for static aarch64-linux builds; --release remains a\nno-op and x86-64 targets do not emit debug info yet.\n\nTargets: --target selects the native backend. auto/host (default) picks\nx86_64-windows on Windows hosts, x86_64-linux on x86-64 Linux hosts and\naarch64-linux on ARM64 Linux hosts; the explicit values accept\naarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\nx86_64-windows/x86-64-windows/x64-windows/win64.\nx86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\nC/C++ libraries when the program declares extern \"C\" functions; when running\nan x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\nqemu-x86_64-static binary (otherwise run reports an error). On Windows hosts\nx86_64-windows (PE32+) is the native target and run/test execute it directly;\nELF targets can be built (cross-compiled) there but not run. check/fmt are\ntarget-independent and always use the syntax/sema front end.\n\nx86_64-windows output is a PE32+ console executable; print/println/eprintln,\npanic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\nfiles/env/time/exec, threads/TLS/Channel/JoinHandle, TCP/DNS/IPv6 (Winsock2),\nand --test-mode work. extern \"C\" FFI loads DLLs dynamically through KERNEL32\n(LoadLibraryW/GetProcAddress) with the Win64 ABI; unsafe/raw pointers/volatile/\nlayout (addr_of/repr/size_of) are supported. Still rejected on this target:\narray patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\nand no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\nOn Windows hosts `hydrogen run`/`test` execute the PE natively; on Linux/macOS\nhosts `run` cannot run a PE (build it and run it on Windows, e.g. with\ntests/tools/remote_run.py).\n\nFFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\nlocated DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\nresolve at startup via GetProcAddress and a missing DLL/symbol panics),\n--ffi-abi name=kind overrides the C return ABI\n(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n"
 
-// New/init project templates (substituted from reference 1.4.21 output).
+// New/init project templates (substituted from reference 1.4.22 output).
 const HC_T_IGNORE = ".hydrogen/\ntarget/\n"
 const HC_T_TOML = "[package]\nname = \"@NAME@\"\nversion = \"0.1.0\"\nentry = \"src/main.hydro\"\n\n[dependencies]\n\n[ffi]\nincludes = []\nlibs = []\n"
 const HC_T_BASIC_MAIN = "fn main() {\n    println(\"Hello from @NAME@!\")\n}\n"
@@ -1097,6 +1097,11 @@ struct Compiler {
     // FFI/TCP state.
     include_count: Int,
     use_ffi: Int,
+    ffi_libs: Array<String>,
+    ffi_abi_specs: Array<String>,
+    ffi_search: Array<String>,
+    ffi_needed: Array<String>,
+    ffi_runpath: String,
     panic_entry: Int,
     panic_oom_normal_val: Int,
     panic_thread_fail_val: Int,
@@ -1644,19 +1649,6 @@ unsafe fn hc_gparams_first_bound_node(c: *mut Compiler, list_node: Int) -> Int {
 }
 
 // True when any generic parameter in `list_node` carries a trait bound.
-unsafe fn hc_gparams_have_bounds(c: *mut Compiler, list_node: Int) -> Bool {
-    let arena = (*c).arena
-    var cur = list_node
-    while cur != 0 {
-        let tp = ast_get(arena, cur, L_VALUE)
-        cur = ast_get(arena, cur, L_NEXT)
-        if ast_get(arena, tp, TP_BOUNDS) != 0 {
-            return true
-        }
-    }
-    return false
-}
-
 unsafe fn hc_find_gstruct(c: *mut Compiler, name: String) -> Int {
     var i = 0
     while i < (*c).gstruct_names.len() {
@@ -1692,15 +1684,6 @@ unsafe fn hc_find_gfn(c: *mut Compiler, name: String) -> Int {
 
 // Active type-parameter environment helpers. The environment is a stack so
 // nested instantiations (and generic impl+method params) can push/pop.
-unsafe fn hc_push_type_env(c: *mut Compiler, names: Array<String>, types: Array<Int>) {
-    var i = 0
-    while i < names.len() {
-        (*c).ty_param_names.push(names[i])
-        (*c).ty_param_types.push(types[i])
-        i += 1
-    }
-}
-
 unsafe fn hc_pop_type_env(c: *mut Compiler, n: Int) {
     while (*c).ty_param_names.len() > n {
         let _a = (*c).ty_param_names.pop()
@@ -2908,14 +2891,6 @@ unsafe fn hc_ty_is_rwlock(c: *mut Compiler, t: Int) -> Bool {
     return hc_ty_kind(c, t) == HC_TY_RWLOCK
 }
 
-unsafe fn hc_ty_is_rwread_guard(c: *mut Compiler, t: Int) -> Bool {
-    return hc_ty_kind(c, t) == HC_TY_RWREAD_GUARD
-}
-
-unsafe fn hc_ty_is_rwwrite_guard(c: *mut Compiler, t: Int) -> Bool {
-    return hc_ty_kind(c, t) == HC_TY_RWWRITE_GUARD
-}
-
 unsafe fn hc_ty_is_condvar(c: *mut Compiler, t: Int) -> Bool {
     return hc_ty_kind(c, t) == HC_TY_CONDVAR
 }
@@ -3049,10 +3024,6 @@ unsafe fn hc_ordering_const_value(c: *mut Compiler, node: Int) -> Int {
         return HC_ORDER_SEQCST
     }
     return -1
-}
-
-unsafe fn hc_ty_is_float(c: *mut Compiler, t: Int) -> Bool {
-    return hc_ty_kind(c, t) == HC_TY_FLOAT
 }
 
 unsafe fn hc_ty_is_function(c: *mut Compiler, t: Int) -> Bool {
@@ -5298,14 +5269,6 @@ unsafe fn hc_ty_projection_id(c: *mut Compiler, base: Int, tid: Int, assoc: Stri
     (*c).ty_a.push(b)
     (*c).ty_b.push(pi)
     return (*c).ty_kind.len() - 1
-}
-
-unsafe fn hc_ty_is_projection(c: *mut Compiler, t: Int) -> Bool {
-    return hc_ty_kind(c, t) == HC_TY_PROJECTION
-}
-
-unsafe fn hc_ty_is_opaque(c: *mut Compiler, t: Int) -> Bool {
-    return hc_ty_kind(c, t) == HC_TY_OPAQUE
 }
 
 // Global associated-type entry index for trait `tid`, or -1.
@@ -9076,7 +9039,11 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
                 hc_fail(c, line, col, "type '" + hc_ty_name(c, ret_e) + "' is not supported as an extern function return type (supported: Int, Float, Bool, String, Unit)")
                 return
             }
-            let table = hc_ffi_builtin_ret(symbol)
+            var table = hc_ffi_builtin_ret(symbol)
+            let abi_override = hc_ffi_lookup_abi_override(c, symbol)
+            if abi_override >= 0 {
+                table = abi_override
+            }
             var ret_abi = HC_CABI_RAW
             if table < 0 {
                 if ret_e == HC_TY_INT {
@@ -10952,33 +10919,6 @@ unsafe fn hc_place_root_ident(c: *mut Compiler, node: Int) -> Int {
 // Validate that the root binding of a field/index place is a mutable local
 // variable. Returns the root local index, -1 after reporting an error, or -2
 // when the root is not a plain local variable identifier.
-unsafe fn hc_place_mutable_root(c: *mut Compiler, node: Int, err_node: Int, prefix: String, imm_suffix: String, iter_suffix: String) -> Int {
-    let root = hc_place_root_ident(c, node)
-    if root == 0 {
-        return -2
-    }
-    let rname = hc_str(c, ast_get( (*c).arena, root, EX_STR_VALUE))
-    let li = hc_find_local(c, rname)
-    if li < 0 {
-        hc_fail_node(c, root, "unknown variable '" + rname + "'")
-        return -1
-    }
-    let lv = (*c).locals[li]
-    if !lv.mutable {
-        hc_fail_node(c, err_node, prefix + rname + imm_suffix)
-        return -1
-    }
-    if lv.captured {
-        hc_fail_node(c, err_node, prefix + rname + "' is captured by value in a closure")
-        return -1
-    }
-    if hc_slot_in_iters(c, lv.slot) {
-        hc_fail_node(c, err_node, prefix + rname + iter_suffix)
-        return -1
-    }
-    return li
-}
-
 // Compile-time type of an IDENT/FIELD/INDEX place expression, reporting
 // unknown variables, non-struct field bases, non-array/String index bases and
 // unknown fields. String index expressions type as String (assignment to them
@@ -18925,11 +18865,6 @@ unsafe fn hc_new_opaque_b(c: *mut Compiler, name: String, bounds: Array<Int>) ->
 }
 
 // Trait bound at index `bi` of opaque type `t`.
-unsafe fn hc_opaque_bound_at(c: *mut Compiler, t: Int, bi: Int) -> Int {
-    let oi = (*c).ty_b[t]
-    return (*c).opaque_bounds[ (*c).opaque_bstart[oi] + bi]
-}
-
 unsafe fn hc_new_polyrec_opaque(c: *mut Compiler, name: String) -> Int {
     (*c).ty_kind.push(HC_TY_OPAQUE)
     (*c).ty_a.push(0)
@@ -28586,16 +28521,160 @@ unsafe fn hc_emit_panic_stubs(c: *mut Compiler) {
     (*c).panic_thread_fail_val = panic_thread_fail
 }
 
+fn hc_cli_path_is_file(p: String) -> Bool {
+    match exec("/bin/sh", ["-c", "[ -f \"$1\" ]", "sh", p]) {
+        Result::Ok(_) => {
+            return true
+        }
+        Result::Err(_) => {
+            return false
+        }
+    }
+}
+
+fn hc_cli_ffi_abi_kind(kind: String) -> Int {
+    let k = kind.to_lower()
+    let names = ["s32", "i32", "int", "u32", "s64", "i64", "long", "u64", "size_t", "usize", "f64", "double", "cstr", "char*", "str", "bool", "void", "raw"]
+    let vals = [HC_CABI_S32, HC_CABI_S32, HC_CABI_S32, HC_CABI_U32, HC_CABI_S64, HC_CABI_S64, HC_CABI_S64, HC_CABI_U64, HC_CABI_U64, HC_CABI_U64, HC_CABI_F64, HC_CABI_F64, HC_CABI_CSTR, HC_CABI_CSTR, HC_CABI_CSTR, HC_CABI_BOOL, HC_CABI_VOID, HC_CABI_RAW]
+    var i = 0
+    while i < names.len() {
+        if names[i] == k {
+            return vals[i]
+        }
+        i += 1
+    }
+    return -1
+}
+
+unsafe fn hc_ffi_lookup_abi_override(c: *mut Compiler, symbol: String) -> Int {
+    var out = -1
+    var i = 0
+    while i < (*c).ffi_abi_specs.len() {
+        let s = hc_cli_trim( (*c).ffi_abi_specs[i])
+        let eq = hc_cli_index_of(s, "=")
+        if eq > 0 {
+            let name = hc_cli_trim(s.slice(0, eq))
+            if name == symbol {
+                let kind = hc_cli_trim(s.slice(eq + 1, s.len()))
+                let k = hc_cli_ffi_abi_kind(kind)
+                if k >= 0 {
+                    out = k
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_ffi_map_known(v: String) -> String {
+    let names = ["c", "m", "stdc++", "gcc_s", "pthread", "dl", "rt"]
+    let vals = ["libc.so.6", "libm.so.6", "libstdc++.so.6", "libgcc_s.so.1", "libc.so.6", "libc.so.6", "libc.so.6"]
+    var i = 0
+    while i < names.len() {
+        if names[i] == v {
+            return vals[i]
+        }
+        i += 1
+    }
+    return ""
+}
+
+struct HcFfiPlan {
+    needed: Array<String>,
+    runpath: String,
+    error: String,
+}
+
+fn hc_cli_ffi_locate(name: String, search: Array<String>) -> String {
+    let a = hc_path_make_abs("", name)
+    if hc_cli_path_is_file(a) {
+        return a
+    }
+    var i = 0
+    while i < search.len() {
+        let b = hc_path_make_abs(search[i], name)
+        if hc_cli_path_is_file(b) {
+            return b
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn hc_cli_ffi_resolve_libs(libs: Array<String>, search: Array<String>) -> HcFfiPlan {
+    var needed: Array<String> = []
+    var runpath = ""
+    var error = ""
+    var i = 0
+    while i < libs.len() && error == "" {
+        let spec = hc_cli_trim(libs[i])
+        var v = spec
+        var dash = false
+        if spec == "" {
+            error = "empty library name for --link"
+        } else {
+            if v.starts_with("-l") {
+                dash = true
+                v = hc_cli_trim(v.slice(2, v.len()))
+                if v.starts_with(":") {
+                    v = v.slice(1, v.len())
+                }
+                if v == "" {
+                    error = "invalid --link value '" + libs[i] + "'"
+                }
+            }
+            if error == "" && v.ends_with(".a") {
+                error = "static library '" + spec + "' cannot be linked by the native backend (pass a shared .so or wrap it)"
+            }
+            if error == "" {
+                let mapped = hc_cli_ffi_map_known(v)
+                if mapped != "" {
+                    if !hc_cli_list_contains(needed, mapped) {
+                        needed.push(mapped)
+                    }
+                } else {
+                    var found = hc_cli_ffi_locate(v, search)
+                    if found == "" && hc_cli_index_of(v, ".so") < 0 {
+                        found = hc_cli_ffi_locate("lib" + v + ".so", search)
+                    }
+                    if found != "" {
+                        let base = hc_path_base_name(found)
+                        let dir = hc_path_dir_name(found)
+                        if !hc_cli_list_contains(needed, base) {
+                            needed.push(base)
+                        }
+                        if dir != "" {
+                            runpath = dir
+                        }
+                    } else if dash {
+                        error = "cannot find library '-l" + v + "' (searched project paths, LD_LIBRARY_PATH and standard library directories); pass the .so path or add its directory to LD_LIBRARY_PATH"
+                    } else if !hc_cli_list_contains(needed, v) {
+                        needed.push(v)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if error == "" {
+        if !hc_cli_list_contains(needed, "libc.so.6") {
+            needed.push("libc.so.6")
+        }
+        if !hc_cli_list_contains(needed, "libm.so.6") {
+            needed.push("libm.so.6")
+        }
+    }
+    return HcFfiPlan {
+        needed: needed,
+        runpath: runpath,
+        error: error,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FFI dynamic ELF image builder
 // ---------------------------------------------------------------------------
-
-fn hc_bin_u16(s: String, v: Int) -> String {
-    var out = s
-    out += A64_BYTE_CHARS[v & 255]
-    out += A64_BYTE_CHARS[ (v >> 8) & 255]
-    return out
-}
 
 fn hc_bin_u32(s: String, v: Int) -> String {
     var out = s
@@ -28652,13 +28731,32 @@ unsafe fn hc_finish_elf_dynamic(c: *mut Compiler) -> String {
     let got_len = got_count * 8
     let data_off = ( (got_len + 7) / 8) * 8
     let data_len = (*a).data.len()
+    var needed: Array<String> = []
+    var ni0 = 0
+    while ni0 < (*c).ffi_needed.len() {
+        needed.push( (*c).ffi_needed[ni0])
+        ni0 += 1
+    }
+    if needed.len() == 0 {
+        needed.push("libc.so.6")
+        needed.push("libm.so.6")
+    }
+    let runpath = (*c).ffi_runpath
     var dynstr = A64_BYTE_CHARS[0]
-    let libc_off = dynstr.len()
-    dynstr += "libc.so.6"
-    dynstr += A64_BYTE_CHARS[0]
-    let libm_off = dynstr.len()
-    dynstr += "libm.so.6"
-    dynstr += A64_BYTE_CHARS[0]
+    var needed_offs: Array<Int> = []
+    ni0 = 0
+    while ni0 < needed.len() {
+        needed_offs.push(dynstr.len())
+        dynstr += needed[ni0]
+        dynstr += A64_BYTE_CHARS[0]
+        ni0 += 1
+    }
+    var runpath_off = 0
+    if runpath != "" {
+        runpath_off = dynstr.len()
+        dynstr += runpath
+        dynstr += A64_BYTE_CHARS[0]
+    }
     var name_offs: Array<Int> = []
     var si = 0
     while si < n {
@@ -28676,7 +28774,11 @@ unsafe fn hc_finish_elf_dynamic(c: *mut Compiler) -> String {
     let rela_off = ( (hash_off + hash_len + 7) / 8) * 8
     let rela_len = 24 * n
     let dynamic_off = ( (rela_off + rela_len + 7) / 8) * 8
-    let dynamic_len = 16 * 15
+    let dynamic_entries = needed.len() + 13
+    var dynamic_len = 16 * dynamic_entries
+    if runpath != "" {
+        dynamic_len += 16
+    }
     let rw_size = dynamic_off + dynamic_len
     var dynsym = hc_bin_pad("", 24)
     si = 0
@@ -28714,10 +28816,16 @@ unsafe fn hc_finish_elf_dynamic(c: *mut Compiler) -> String {
         si += 1
     }
     var dyn = ""
-    dyn = hc_bin_u64(dyn, 1)
-    dyn = hc_bin_u64(dyn, libc_off)
-    dyn = hc_bin_u64(dyn, 1)
-    dyn = hc_bin_u64(dyn, libm_off)
+    var dli = 0
+    while dli < needed.len() {
+        dyn = hc_bin_u64(dyn, 1)
+        dyn = hc_bin_u64(dyn, needed_offs[dli])
+        dli += 1
+    }
+    if runpath != "" {
+        dyn = hc_bin_u64(dyn, 29)
+        dyn = hc_bin_u64(dyn, runpath_off)
+    }
     dyn = hc_bin_u64(dyn, 4)
     dyn = hc_bin_u64(dyn, rw_vaddr + hash_off)
     dyn = hc_bin_u64(dyn, 5)
@@ -28919,6 +29027,13 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
             hc_fail_node(c, (*c).fn_nodes[first_extern_fi], "extern function '" + (*c).fn_names[first_extern_fi] + "' requires at least one header (use --include <header> or [ffi] includes in hydrogen.toml)")
             return false
         }
+        let fplan = hc_cli_ffi_resolve_libs( (*c).ffi_libs, (*c).ffi_search)
+        if fplan.error != "" {
+            hc_fail_node(c, (*c).fn_nodes[first_extern_fi], "native backend: native FFI: " + fplan.error)
+            return false
+        }
+        (*c).ffi_needed = fplan.needed
+        (*c).ffi_runpath = fplan.runpath
         (*c).use_ffi = 1
         (*c).asm.elf_code_off = HC_FFI_CODE_OFF
     }
@@ -30394,6 +30509,10 @@ fn hc_cli_emit_error(file_path: String, line: Int, col: Int, msg: String, json_m
         hc_cli_diag(file_path, line, col, "H0300", "未知标识符 / 类型 / trait", msg, "unknown name: check spelling, imports, or scope", json_mode)
         return
     }
+    if hc_cli_index_of(msg, "FFI:") >= 0 || hc_cli_index_of(msg, "extern function") >= 0 {
+        hc_cli_diag(file_path, line, col, "H0600", "extern / FFI 错误", msg, "FFI declaration/ABI issue; see 'hydrogen explain ffi'", json_mode)
+        return
+    }
     hc_cli_diag(file_path, line, col, "H0900", "内部或未分类错误", msg, "internal or uncategorized error; report with a minimal repro", json_mode)
 }
 
@@ -30627,11 +30746,57 @@ fn hc_cli_std_hash_str(s: String) -> String {
     return str(low)
 }
 
+fn hc_cli_lock_get(text: String, package: String, key: String) -> String {
+    let lines = hc_cli_manifest_section_lines(text, "package." + package)
+    var i = 0
+    while i < lines.len() {
+        if lines[i].starts_with(key) {
+            let rest = hc_cli_trim(lines[i].slice(key.len(), lines[i].len()))
+            if rest.len() > 0 && rest[0] == "=" {
+                var v = hc_cli_trim(rest.slice(1, rest.len()))
+                if v.len() >= 2 && v[0] == "\"" && v[v.len() - 1] == "\"" {
+                    v = v.slice(1, v.len() - 1)
+                }
+                return v
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn hc_cli_git_checkout(depdir: String, wanted: String) -> Bool {
+    match exec("git", ["-C", depdir, "checkout", "-q", wanted]) {
+        Result::Ok(_) => {
+            return true
+        }
+        Result::Err(_) => {}
+    }
+    match exec("git", ["-C", depdir, "fetch", "--all", "--tags", "--quiet"]) {
+        Result::Ok(_) => {}
+        Result::Err(_) => {}
+    }
+    match exec("git", ["-C", depdir, "checkout", "-q", wanted]) {
+        Result::Ok(_) => {
+            return true
+        }
+        Result::Err(_) => {}
+    }
+    return false
+}
+
 fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
     let project_dir = hc_path_dir_name(mf)
     var search: Array<String> = []
     var includes_count = 0
     let lines = text.split("\n")
+    var old_lock = ""
+    match read_file(project_dir + "/hydrogen.lock") {
+        Result::Ok(t) => {
+            old_lock = t
+        }
+        Result::Err(_) => {}
+    }
     // searchPaths entries (may appear in [package] or at top level).
     var li = 0
     while li < lines.len() {
@@ -30716,10 +30881,25 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
                     }
                     let cache_name = name + "-" + hc_cli_hex_u64(hc_cli_fnv1a(dgit + "\n" + rev_hash))
                     depdir = project_dir + "/.hydrogen/deps/" + cache_name
-                    if !hc_cli_is_dir(depdir) {
+                    let git_source = "git:" + dgit
+                    var wanted = rev_hash
+                    let old_src = hc_cli_lock_get(old_lock, name, "source")
+                    let old_rev = hc_cli_lock_get(old_lock, name, "rev")
+                    let old_commit = hc_cli_lock_get(old_lock, name, "commit")
+                    if old_src == git_source && old_rev == drev && old_commit != "" {
+                        wanted = old_commit
+                    }
+                    let cached = hc_cli_file_exists(depdir + "/hydrogen.toml")
+                    if !cached {
                         match exec("mkdir", ["-p", project_dir + "/.hydrogen/deps"]) {
                             Result::Ok(_) => {}
                             Result::Err(_) => {}
+                        }
+                        if hc_cli_is_dir(depdir) {
+                            match exec("rm", ["-rf", depdir]) {
+                                Result::Ok(_) => {}
+                                Result::Err(_) => {}
+                            }
                         }
                         match exec("git", ["clone", "-q", dgit, depdir]) {
                             Result::Ok(_) => {}
@@ -30732,16 +30912,11 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
                             }
                         }
                     }
-                    if drev != "" {
-                        match exec("git", ["-C", depdir, "checkout", "-q", drev]) {
-                            Result::Ok(_) => {}
-                            Result::Err(_) => {
-                                return HC_ProjectInfo {
-                                    search: search,
-                                    includes_count: includes_count,
-                                    error: "failed to checkout git dependency '" + name + "' rev '" + drev + "'",
-                                }
-                            }
+                    if wanted != "HEAD" && !hc_cli_git_checkout(depdir, wanted) {
+                        return HC_ProjectInfo {
+                            search: search,
+                            includes_count: includes_count,
+                            error: "failed to checkout git dependency '" + name + "' rev '" + drev + "'",
                         }
                     }
                     match exec("git", ["-C", depdir, "rev-parse", "HEAD"]) {
@@ -30756,7 +30931,7 @@ fn hc_cli_project_prepare(mf: String, text: String) -> HC_ProjectInfo {
                             }
                         }
                     }
-                    source = "git:" + dgit
+                    source = git_source
                 } else {
                     i += 1
                     continue
@@ -31195,6 +31370,124 @@ fn hc_cli_explain_entries() -> Array<HC_ExplainEntry> {
     ]
 }
 
+fn hc_cli_manifest_section_lines(text: String, section: String) -> Array<String> {
+    var out: Array<String> = []
+    let lines = text.split("\n")
+    var cur = ""
+    var i = 0
+    while i < lines.len() {
+        let line = hc_cli_trim(lines[i])
+        if line.len() > 1 && line[0] == "[" {
+            let close = hc_cli_index_of(line, "]")
+            if close > 0 {
+                cur = line.slice(1, close)
+            }
+        } else if cur == section && line != "" && !line.starts_with("#") {
+            out.push(line)
+        }
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_manifest_array(text: String, section: String, key: String) -> Array<String> {
+    var out: Array<String> = []
+    let lines = hc_cli_manifest_section_lines(text, section)
+    var i = 0
+    while i < lines.len() {
+        if lines[i].starts_with(key) {
+            let rest = hc_cli_trim(lines[i].slice(key.len(), lines[i].len()))
+            if rest.len() > 0 && rest[0] == "=" {
+                let arr = hc_cli_trim(rest.slice(1, rest.len()))
+                if arr.len() >= 2 && arr[0] == "[" && arr[arr.len() - 1] == "]" {
+                    let elems = arr.slice(1, arr.len() - 1).split(",")
+                    var ei = 0
+                    while ei < elems.len() {
+                        var e = hc_cli_trim(elems[ei])
+                        if e.len() >= 2 && ( (e[0] == "\"" && e[e.len() - 1] == "\"") || (e[0] == "'" && e[e.len() - 1] == "'")) {
+                            e = e.slice(1, e.len() - 1)
+                        }
+                        if e != "" {
+                            out.push(e)
+                        }
+                        ei += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_manifest_ffi_abi(text: String) -> Array<String> {
+    var out: Array<String> = []
+    let lines = hc_cli_manifest_section_lines(text, "ffi.abi")
+    var i = 0
+    while i < lines.len() {
+        let parts = lines[i].split("=")
+        if parts.len() >= 2 {
+            let key = hc_cli_trim(parts[0])
+            var v = hc_cli_trim(parts[1])
+            if v.len() >= 2 && v[0] == "\"" && v[v.len() - 1] == "\"" {
+                v = v.slice(1, v.len() - 1)
+            }
+            if key != "" && v != "" {
+                out.push(key + "=" + v)
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_validate_ffi_abis(cli_specs: Array<String>, project_abis: Array<String>) -> String {
+    let all = hc_cli_concat_arrays(cli_specs, project_abis)
+    var i = 0
+    while i < all.len() {
+        let spec = all[i]
+        let s = hc_cli_trim(spec)
+        let eq = hc_cli_index_of(s, "=")
+        if eq < 0 {
+            return "invalid --ffi-abi '" + spec + "' (expected name=s32|u32|s64|u64|f64|cstr|bool|void|raw)"
+        }
+        let symbol = hc_cli_trim(s.slice(0, eq))
+        let kind = hc_cli_trim(s.slice(eq + 1, s.len()))
+        if symbol == "" || kind == "" {
+            return "invalid --ffi-abi '" + spec + "' (expected name=kind)"
+        }
+        if hc_cli_ffi_abi_kind(kind) < 0 {
+            return "invalid C ABI kind '" + kind.to_lower() + "' in --ffi-abi '" + spec + "'"
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn hc_cli_concat_arrays(a: Array<String>, b: Array<String>) -> Array<String> {
+    var out = a
+    var i = 0
+    while i < b.len() {
+        out.push(b[i])
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_make_ffi_search(project_dir: String, search: Array<String>, input: String) -> Array<String> {
+    var out: Array<String> = []
+    if project_dir != "" {
+        out.push(project_dir)
+    }
+    var i = 0
+    while i < search.len() {
+        out.push(search[i])
+        i += 1
+    }
+    out.push(hc_path_dir_name(hc_path_make_abs("", input)))
+    return out
+}
+
 fn hc_cli_cmd_explain(argv: Array<String>) -> Int {
     var list = false
     var json = false
@@ -31260,7 +31553,7 @@ fn hc_cli_cmd_doctor(argv: Array<String>) -> Int {
     let cwd = hc_cwd_path()
     let mf = hc_cli_find_manifest(cwd)
     println("Hydrogen doctor")
-    println("  version: 1.4.21")
+    println("  version: 1.4.22")
     println("  host: linux-aarch64")
     println("  default target: aarch64-linux")
     println("  supported targets: aarch64-linux, x86_64-linux, x86_64-windows")
@@ -31415,18 +31708,13 @@ fn hc_cli_doc_strip_for_braces(line: String) -> String {
             if c == "\"" {
                 in_str = false
             }
-            i += 1
-            continue
-        }
-        if c == "\"" {
+        } else if c == "\"" {
             in_str = true
-            i += 1
-            continue
-        }
-        if c == "/" && i + 1 < line.len() && line[i + 1] == "/" {
+        } else if c == "/" && i + 1 < line.len() && line[i + 1] == "/" {
             break
+        } else {
+            out += c
         }
-        out += c
         i += 1
     }
     return out
@@ -31442,15 +31730,6 @@ fn hc_cli_doc_has_terminator(s: String) -> Bool {
         i += 1
     }
     return false
-}
-
-fn hc_cli_doc_header_before_brace(raw: String) -> String {
-    let code = hc_cli_doc_strip_for_braces(raw)
-    let idx = hc_cli_index_of(code, "{")
-    if idx >= 0 {
-        return hc_cli_trim(raw.slice(0, idx))
-    }
-    return hc_cli_trim(raw)
 }
 
 fn hc_cli_doc_collapse_ws(s: String) -> String {
@@ -31482,10 +31761,8 @@ fn hc_cli_doc_starts_item(t: String) -> Bool {
     var i = 0
     while i < kws.len() {
         let kw = kws[i]
-        if u.starts_with(kw) {
-            if u.len() == kw.len() || u[kw.len()] == " " || u[kw.len()] == "\t" || u[kw.len()] == "<" {
-                return true
-            }
+        if u.starts_with(kw) && (u.len() == kw.len() || u[kw.len()] == " " || u[kw.len()] == "\t" || u[kw.len()] == "<") {
+            return true
         }
         i += 1
     }
@@ -31493,31 +31770,13 @@ fn hc_cli_doc_starts_item(t: String) -> Bool {
 }
 
 fn hc_cli_doc_brace_delta(line: String) -> Int {
+    let code = hc_cli_doc_strip_for_braces(line)
     var d = 0
     var i = 0
-    var in_str = false
-    var esc = false
-    while i < line.len() {
-        let c = line[i]
-        if in_str {
-            if esc {
-                esc = false
-            } else if c == "\\" {
-                esc = true
-            } else if c == "\"" {
-                in_str = false
-            }
-            i += 1
-            continue
-        }
-        if c == "/" && i + 1 < line.len() && line[i + 1] == "/" {
-            break
-        }
-        if c == "\"" {
-            in_str = true
-        } else if c == "{" {
+    while i < code.len() {
+        if code[i] == "{" {
             d += 1
-        } else if c == "}" {
+        } else if code[i] == "}" {
             d -= 1
         }
         i += 1
@@ -31526,20 +31785,10 @@ fn hc_cli_doc_brace_delta(line: String) -> Int {
 }
 
 fn hc_cli_doc_impl_owner(line: String) -> String {
-    var body = hc_cli_trim(line)
-    if body.starts_with("impl") {
-        body = hc_cli_trim(body.slice(4, body.len()))
-    }
-    let for_pos = hc_cli_index_of(body, " for ")
-    if for_pos >= 0 {
-        body = hc_cli_trim(body.slice(for_pos + 5, body.len()))
-    }
-    // Skip generic parameter list if present.
-    if body.starts_with("<") {
-        let gt = hc_cli_index_of(body, ">")
-        if gt >= 0 {
-            body = hc_cli_trim(body.slice(gt + 1, body.len()))
-        }
+    var body = hc_cli_doc_impl_label(line)
+    let fp = hc_cli_index_of(body, " for ")
+    if fp >= 0 {
+        body = hc_cli_trim(body.slice(fp + 5, body.len()))
     }
     var name = ""
     var i = 0
@@ -31570,9 +31819,7 @@ fn hc_cli_doc_impl_label(line: String) -> String {
             }
             p += 1
         }
-        if p <= rest.len() {
-            rest = hc_cli_trim(rest.slice(p, rest.len()))
-        }
+        rest = hc_cli_trim(rest.slice(p, rest.len()))
     }
     let brace = hc_cli_index_of(rest, "{")
     if brace >= 0 {
@@ -31592,16 +31839,36 @@ fn hc_cli_doc_parse_fn(body: String) -> Array<String> {
     if brace >= 0 {
         sig = hc_cli_trim(sig.slice(0, brace))
     }
+    return [hc_cli_doc_name_after(s2, "fn"), sig]
+}
+
+fn hc_cli_doc_has_kw(t: String, kw: String) -> Bool {
+    return t.starts_with(kw + " ") || t.starts_with("pub " + kw + " ")
+}
+
+fn hc_cli_doc_name_after(t: String, kw: String) -> String {
     var name = ""
-    var j = hc_cli_index_of(s2, "fn") + 2
-    while j < s2.len() && (s2[j] == " " || s2[j] == "\t") {
+    var j = hc_cli_index_of(t, kw) + kw.len()
+    while j < t.len() && (t[j] == " " || t[j] == "\t") {
         j += 1
     }
-    while j < s2.len() && hc_cli_is_ident_char(s2[j]) {
-        name += s2[j]
+    while j < t.len() && hc_cli_is_ident_char(t[j]) {
+        name += t[j]
         j += 1
     }
-    return [name, sig]
+    return name
+}
+
+fn hc_cli_doc_kw_sig(t: String, kw: String, strip_semi: Bool) -> String {
+    var s = hc_cli_trim(t.slice(hc_cli_index_of(t, kw), t.len()))
+    let brace = hc_cli_index_of(s, "{")
+    if brace >= 0 {
+        s = hc_cli_trim(s.slice(0, brace))
+    }
+    if strip_semi && s.ends_with(";") {
+        s = hc_cli_trim(s.slice(0, s.len() - 1))
+    }
+    return s
 }
 
 fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
@@ -31791,112 +32058,29 @@ fn hc_cli_doc_symbols(file: String, text: String) -> Array<HC_DocSym> {
             name = parts[0]
             sig = parts[1]
             kind = "fn"
-        } else if decl_text.starts_with("const ") || decl_text.starts_with("pub const ") {
-            let body = hc_cli_trim(decl_text.slice(hc_cli_index_of(decl_text, "const"), decl_text.len()))
-            sig = body
-            let brace = hc_cli_index_of(sig, "{")
-            if brace >= 0 {
-                sig = hc_cli_trim(sig.slice(0, brace))
-            }
-            if sig.ends_with(";") {
-                sig = hc_cli_trim(sig.slice(0, sig.len() - 1))
-            }
-            var j = hc_cli_index_of(body, "const") + 5
-            while j < body.len() && (body[j] == " " || body[j] == "\t") {
-                j += 1
-            }
-            while j < body.len() && hc_cli_is_ident_char(body[j]) {
-                name += body[j]
-                j += 1
-            }
+        } else if hc_cli_doc_has_kw(decl_text, "const") {
+            sig = hc_cli_doc_kw_sig(decl_text, "const", true)
+            name = hc_cli_doc_name_after(decl_text, "const")
             kind = "const"
-        } else if decl_text.starts_with("type ") || decl_text.starts_with("pub type ") {
-            let body = hc_cli_trim(decl_text.slice(hc_cli_index_of(decl_text, "type"), decl_text.len()))
-            sig = body
-            let brace = hc_cli_index_of(sig, "{")
-            if brace >= 0 {
-                sig = hc_cli_trim(sig.slice(0, brace))
-            }
-            if sig.ends_with(";") {
-                sig = hc_cli_trim(sig.slice(0, sig.len() - 1))
-            }
-            var j = hc_cli_index_of(body, "type") + 4
-            while j < body.len() && (body[j] == " " || body[j] == "\t") {
-                j += 1
-            }
-            while j < body.len() && hc_cli_is_ident_char(body[j]) {
-                name += body[j]
-                j += 1
-            }
+        } else if hc_cli_doc_has_kw(decl_text, "type") {
+            sig = hc_cli_doc_kw_sig(decl_text, "type", true)
+            name = hc_cli_doc_name_after(decl_text, "type")
             kind = "type"
-        } else if decl_text.starts_with("trait ") || decl_text.starts_with("pub trait ") {
-            let body = hc_cli_trim(decl_text.slice(hc_cli_index_of(decl_text, "trait"), decl_text.len()))
-            sig = body
-            let brace = hc_cli_index_of(sig, "{")
-            if brace >= 0 {
-                sig = hc_cli_trim(sig.slice(0, brace))
-            }
-            var j = hc_cli_index_of(body, "trait") + 5
-            while j < body.len() && (body[j] == " " || body[j] == "\t") {
-                j += 1
-            }
-            while j < body.len() && hc_cli_is_ident_char(body[j]) {
-                name += body[j]
-                j += 1
-            }
+        } else if hc_cli_doc_has_kw(decl_text, "trait") {
+            sig = hc_cli_doc_kw_sig(decl_text, "trait", true)
+            name = hc_cli_doc_name_after(decl_text, "trait")
             kind = "trait"
-        } else if decl_text.starts_with("extern ") || decl_text.starts_with("pub extern ") {
-            let body = decl_text
-            sig = body
-            let brace = hc_cli_index_of(sig, "{")
-            if brace >= 0 {
-                sig = hc_cli_trim(sig.slice(0, brace))
-            }
-            if sig.ends_with(";") {
-                sig = hc_cli_trim(sig.slice(0, sig.len() - 1))
-            }
-            var j = hc_cli_index_of(body, "fn") + 2
-            while j < body.len() && (body[j] == " " || body[j] == "\t") {
-                j += 1
-            }
-            while j < body.len() && hc_cli_is_ident_char(body[j]) {
-                name += body[j]
-                j += 1
-            }
+        } else if hc_cli_doc_has_kw(decl_text, "extern") {
+            sig = hc_cli_doc_kw_sig(decl_text, "extern", true)
+            name = hc_cli_doc_name_after(decl_text, "fn")
             kind = "extern fn"
-        } else if decl_text.starts_with("struct ") || decl_text.starts_with("pub struct ") {
-            let body = hc_cli_trim(decl_text.slice(hc_cli_index_of(decl_text, "struct"), decl_text.len()))
-            var s2 = body
-            let brace = hc_cli_index_of(s2, "{")
-            if brace >= 0 {
-                s2 = hc_cli_trim(s2.slice(0, brace))
-            }
-            sig = s2
-            var j = hc_cli_index_of(body, "struct") + 6
-            while j < body.len() && (body[j] == " " || body[j] == "\t") {
-                j += 1
-            }
-            while j < body.len() && hc_cli_is_ident_char(body[j]) {
-                name += body[j]
-                j += 1
-            }
+        } else if hc_cli_doc_has_kw(decl_text, "struct") {
+            sig = hc_cli_doc_kw_sig(decl_text, "struct", false)
+            name = hc_cli_doc_name_after(decl_text, "struct")
             kind = "struct"
-        } else if decl_text.starts_with("enum ") || decl_text.starts_with("pub enum ") {
-            let body = hc_cli_trim(decl_text.slice(hc_cli_index_of(decl_text, "enum"), decl_text.len()))
-            var s2 = body
-            let brace = hc_cli_index_of(s2, "{")
-            if brace >= 0 {
-                s2 = hc_cli_trim(s2.slice(0, brace))
-            }
-            sig = s2
-            var j = hc_cli_index_of(body, "enum") + 4
-            while j < body.len() && (body[j] == " " || body[j] == "\t") {
-                j += 1
-            }
-            while j < body.len() && hc_cli_is_ident_char(body[j]) {
-                name += body[j]
-                j += 1
-            }
+        } else if hc_cli_doc_has_kw(decl_text, "enum") {
+            sig = hc_cli_doc_kw_sig(decl_text, "enum", false)
+            name = hc_cli_doc_name_after(decl_text, "enum")
             kind = "enum"
         } else if decl_text.starts_with("test ") {
             var s2 = decl_text
@@ -32286,93 +32470,6 @@ fn hc_cli_h_escape(s: String) -> String {
     return out
 }
 
-fn hc_cli_extract_imports(src: String) -> Array<String> {
-    var out: Array<String> = []
-    let n = src.len()
-    var i = 0
-    var in_line = false
-    var in_block = false
-    var in_str = false
-    var esc = false
-    while i < n {
-        let ch = src[i]
-        if in_line {
-            if ch == "\n" {
-                in_line = false
-            }
-            i += 1
-            continue
-        }
-        if in_block {
-            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
-                in_block = false
-                i += 2
-                continue
-            }
-            i += 1
-            continue
-        }
-        if in_str {
-            if esc {
-                esc = false
-            } else if ch == "\\" {
-                esc = true
-            } else if ch == "\"" {
-                in_str = false
-            }
-            i += 1
-            continue
-        }
-        if ch == "/" && i + 1 < n {
-            if src[i + 1] == "/" {
-                in_line = true
-                i += 2
-                continue
-            }
-            if src[i + 1] == "*" {
-                in_block = true
-                i += 2
-                continue
-            }
-        }
-        if ch == "\"" {
-            in_str = true
-            i += 1
-            continue
-        }
-        if hc_json_ident_start(ch) {
-            var word = ""
-            while i < n && hc_json_ident_char(src[i]) {
-                word += src[i]
-                i += 1
-            }
-            if word == "import" {
-                var j = i
-                while j < n && (src[j] == " " || src[j] == "\t" || src[j] == "\n" || src[j] == "\r") {
-                    j += 1
-                }
-                if j < n && src[j] == "\"" {
-                    j += 1
-                    var path = ""
-                    while j < n && src[j] != "\"" {
-                        if src[j] == "\\" && j + 1 < n {
-                            j += 1
-                        }
-                        path += src[j]
-                        j += 1
-                    }
-                    if path != "" {
-                        out.push(path)
-                    }
-                }
-            }
-            continue
-        }
-        i += 1
-    }
-    return out
-}
-
 fn hc_cli_list_contains(arr: Array<String>, v: String) -> Bool {
     var i = 0
     while i < arr.len() {
@@ -32393,8 +32490,14 @@ fn hc_cli_import_path_with_ext(imp: String) -> String {
     return imp + ".hydro"
 }
 
-fn hc_cli_collect_tests_rec(src: String, base_dir: String, depth: Int) -> Array<HC_TestBlock> {
+struct HC_TestCollect {
+    tests: Array<HC_TestBlock>,
+    seen: Array<String>,
+}
+
+fn hc_cli_collect_tests_rec(src: String, base_dir: String, depth: Int, seen_in: Array<String>) -> HC_TestCollect {
     var out: Array<HC_TestBlock> = []
+    var seen = seen_in
     var own = hc_cli_scan_tests(src)
     var ti = 0
     while ti < own.len() {
@@ -32402,29 +32505,28 @@ fn hc_cli_collect_tests_rec(src: String, base_dir: String, depth: Int) -> Array<
         ti += 1
     }
     if depth >= 32 {
-        return out
+        return HC_TestCollect {
+            tests: out,
+            seen: seen,
+        }
     }
-    let imps = hc_cli_extract_imports(src)
+    let imps = unsafe { hc_loader_scan_imports(src).paths }
     let cwd = hc_cwd_path()
     var ii = 0
     while ii < imps.len() {
-        let rel = hc_cli_import_path_with_ext(imps[ii])
-        var target = ""
-        let c1 = hc_path_make_abs(base_dir, rel)
-        if hc_cli_file_exists(c1) {
-            target = c1
-        } else {
-            let c2 = hc_path_make_abs(cwd, rel)
-            if hc_cli_file_exists(c2) {
-                target = c2
-            } else {
-                let c3 = hc_path_make_abs(cwd + "/src", rel)
-                if hc_cli_file_exists(c3) {
-                    target = c3
+        let rel = hc_import_path_with_ext(imps[ii])
+        var target = hc_path_make_abs(base_dir, rel)
+        if !hc_cli_file_exists(target) {
+            target = hc_path_make_abs(cwd, rel)
+            if !hc_cli_file_exists(target) {
+                target = hc_path_make_abs(cwd + "/src", rel)
+                if !hc_cli_file_exists(target) {
+                    target = ""
                 }
             }
         }
-        if target != "" {
+        if target != "" && !hc_cli_list_contains(seen, target) {
+            seen.push(target)
             var text = ""
             match read_file(target) {
                 Result::Ok(t) => {
@@ -32432,20 +32534,27 @@ fn hc_cli_collect_tests_rec(src: String, base_dir: String, depth: Int) -> Array<
                 }
                 Result::Err(_) => {}
             }
-            let sub = hc_cli_collect_tests_rec(text, hc_path_dir_name(target), depth + 1)
+            let sub = hc_cli_collect_tests_rec(text, hc_path_dir_name(target), depth + 1, seen)
+            seen = sub.seen
             var si = 0
-            while si < sub.len() {
-                out.push(sub[si])
+            while si < sub.tests.len() {
+                out.push(sub.tests[si])
                 si += 1
             }
         }
         ii += 1
     }
-    return out
+    return HC_TestCollect {
+        tests: out,
+        seen: seen,
+    }
 }
 
 fn hc_cli_make_testmode_source(src: String, base_file: String) -> String {
-    let tests = hc_cli_collect_tests_rec(src, hc_path_dir_name(hc_path_make_abs("", base_file)), 0)
+    let root_abs = hc_path_make_abs("", base_file)
+    var seen0: Array<String> = [root_abs]
+    let collected = hc_cli_collect_tests_rec(src, hc_path_dir_name(root_abs), 0, seen0)
+    let tests = collected.tests
     var out = hc_cli_rename_main(src)
     out += "\n"
     var ti = 0
@@ -32461,14 +32570,15 @@ fn hc_cli_make_testmode_source(src: String, base_file: String) -> String {
     } else {
         ti = 0
         while ti < tests.len() {
+            let k = str(ti)
             let n = hc_cli_h_escape(tests[ti].name)
-            out += "    let __h" + str(ti) + " = spawn(|| { __hc_test_" + str(ti) + "() })\n"
-            out += "    let __m" + str(ti) + " = __h" + str(ti) + ".__hc_join_capture()\n"
-            out += "    if __m" + str(ti) + " == \"\" {\n"
+            out += "    let __h" + k + " = spawn(|| { __hc_test_" + k + "() })\n"
+            out += "    let __m" + k + " = __h" + k + ".__hc_join_capture()\n"
+            out += "    if __m" + k + " == \"\" {\n"
             out += "        println(\"{}\", \"test " + n + " ... ok\")\n"
             out += "        __passed += 1\n"
             out += "    } else {\n"
-            out += "        eprintln(\"{}\", \"test " + n + " ... FAILED: \" + __m" + str(ti) + ")\n"
+            out += "        eprintln(\"{}\", \"test " + n + " ... FAILED: \" + __m" + k + ")\n"
             out += "        __failed += 1\n"
             out += "    }\n"
             ti += 1
@@ -32649,17 +32759,6 @@ fn hc_cli_scan_tests(src: String) -> Array<HC_TestBlock> {
         i += 1
     }
     return tests
-}
-
-fn hc_cli_test_failure_message(errtext: String) -> String {
-    var s = hc_cli_trim(errtext)
-    if s.starts_with("panic: ") {
-        s = hc_cli_trim(s.slice(7, s.len()))
-    }
-    if s == "" {
-        return "test failed"
-    }
-    return s
 }
 
 fn hc_cli_cmd_test(argv: Array<String>) -> Int {
@@ -34370,6 +34469,11 @@ fn main() -> Int {
     var test_mode = false
     var run_args: Array<String> = []
     var target = "auto"
+    var link_libs: Array<String> = []
+    var ffi_abi_specs: Array<String> = []
+    var project_libs: Array<String> = []
+    var project_abis: Array<String> = []
+    var ffi_project_dir = ""
     let argc = argv.len()
     if argc <= 1 {
         print("{}", HC_CLI_HELP)
@@ -34483,13 +34587,25 @@ fn main() -> Int {
         } else if arg.starts_with("--target=") {
             target = arg.slice(9, arg.len())
             i += 1
-        } else if arg == "--link" || arg == "--ffi-abi" {
+        } else if arg == "--link" {
             if i + 1 >= argc {
-                eprintln("hydrogen: missing argument after '{}'", arg)
+                eprintln("hydrogen: missing argument after '--link'")
                 return 2
             }
+            link_libs.push(argv[i + 1])
             i += 2
-        } else if arg.starts_with("--link=") || arg.starts_with("--ffi-abi=") {
+        } else if arg.starts_with("--link=") {
+            link_libs.push(arg.slice(7, arg.len()))
+            i += 1
+        } else if arg == "--ffi-abi" {
+            if i + 1 >= argc {
+                eprintln("hydrogen: missing argument after '--ffi-abi'")
+                return 2
+            }
+            ffi_abi_specs.push(argv[i + 1])
+            i += 2
+        } else if arg.starts_with("--ffi-abi=") {
+            ffi_abi_specs.push(arg.slice(10, arg.len()))
             i += 1
         } else if arg == "--backend" {
             if i + 1 >= argc {
@@ -34565,6 +34681,9 @@ fn main() -> Int {
         }
         project_search = pinfo.search
         include_count += pinfo.includes_count
+        project_libs = hc_cli_manifest_array(mtext0, "ffi", "libs")
+        project_abis = hc_cli_manifest_ffi_abi(mtext0)
+        ffi_project_dir = project_dir
         var entry0 = hc_cli_manifest_get(mtext0, "package", "entry")
         if entry0 == "" {
             entry0 = "src/main.hydro"
@@ -34603,6 +34722,9 @@ fn main() -> Int {
             }
             project_search = pinfo1.search
             include_count += pinfo1.includes_count
+            project_libs = hc_cli_manifest_array(mtext1, "ffi", "libs")
+            project_abis = hc_cli_manifest_ffi_abi(mtext1)
+            ffi_project_dir = hc_path_dir_name(mf1)
         }
     }
     var target_ok = false
@@ -34835,6 +34957,14 @@ fn main() -> Int {
         }
         return 1
     }
+    let abi_err = hc_cli_validate_ffi_abis(ffi_abi_specs, project_abis)
+    if abi_err != "" {
+        eprintln("hydrogen: error: {}", abi_err)
+        return 1
+    }
+    let ffi_search = hc_cli_make_ffi_search(ffi_project_dir, project_search, input)
+    let all_link_libs = hc_cli_concat_arrays(link_libs, project_libs)
+    let all_ffi_abi = hc_cli_concat_arrays(project_abis, ffi_abi_specs)
     var comp = Compiler {
         asm: Asm { code: [], data: "", ref_pos: [], ref_off: [], ref_reg: [], elf_code_off: A64_HDR_SIZE },
         arena: out.arena,
@@ -34848,6 +34978,11 @@ fn main() -> Int {
         custom_layout: custom_layout_flag,
         include_count: include_count,
         use_ffi: 0,
+        ffi_libs: all_link_libs,
+        ffi_abi_specs: all_ffi_abi,
+        ffi_search: ffi_search,
+        ffi_needed: [],
+        ffi_runpath: "",
         panic_entry: 0,
         panic_oom_normal_val: 0,
         panic_thread_fail_val: 0,

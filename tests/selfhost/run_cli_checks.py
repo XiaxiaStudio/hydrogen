@@ -518,6 +518,103 @@ def _(h: Driver) -> None:
     h.sh("run", "src/main.hydro", cwd="app")
 
 
+@scenario("ffi_link_abi")
+def _(h: Driver) -> None:
+    h.write(
+        "ffi.hydro",
+        'extern "C" fn atoi(s: String) -> Int;\n\n'
+        'fn main() { println("atoi={}", atoi("-40")) }\n',
+    )
+    h.sh("run", "ffi.hydro", "--include", "stdlib.h", "--ffi-abi", "atoi=u32")
+    h.sh("run", "ffi.hydro", "--include", "stdlib.h", "--ffi-abi=atoi=u32")
+    h.sh(
+        "build", "ffi.hydro", "--include", "stdlib.h",
+        "--link", "m", "--link", "stdc++", "-o", "ffi.bin",
+    )
+    if h.exists("ffi.bin"):
+        h.run_program("ffi.bin")
+    h.sh("build", "ffi.hydro", "--include", "stdlib.h", "--ffi-abi", "bad", "-o", "bad.bin")
+    h.sh("build", "ffi.hydro", "--include", "stdlib.h", "--ffi-abi", "atoi=nope", "-o", "bad.bin")
+    h.sh("build", "ffi.hydro", "--include", "stdlib.h", "--link", "-lfoo", "-o", "bad.bin")
+
+
+@scenario("ffi_project_abi")
+def _(h: Driver) -> None:
+    h.write(
+        "app/hydrogen.toml",
+        '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n'
+        '[ffi]\nincludes = ["stdlib.h"]\nlibs = ["m", "stdc++"]\n\n'
+        '[ffi.abi]\natoi = "u32"\n',
+    )
+    h.write(
+        "app/src/main.hydro",
+        'extern "C" fn atoi(s: String) -> Int;\n\n'
+        'fn main() { println("atoi={}", atoi("-40")) }\n',
+    )
+    h.sh("run", cwd="app")
+    h.sh("run", "src/main.hydro", cwd="app")
+    h.sh("check", "src/main.hydro", cwd="app")
+
+
+@scenario("test_diamond_imports")
+def _(h: Driver) -> None:
+    h.write("sub/a.hydro", 'test "a" { assert(true) }\n')
+    h.write("sub/b.hydro", 'import "sub/a.hydro"\ntest "b" { assert(true) }\n')
+    h.write("sub/c.hydro", 'import "sub/a.hydro"\ntest "c" { assert(true) }\n')
+    h.write(
+        "main.hydro",
+        'import "sub/b.hydro"\nimport "sub/c.hydro"\n'
+        'test "root" { assert(true) }\n\n'
+        'fn main() { println("hi") }\n',
+    )
+    h.sh("test", "main.hydro")
+    h.sh("run", "--test-mode", "main.hydro")
+
+
+@scenario("project_git_lock_commit")
+def _(h: Driver) -> None:
+    env = dict(os.environ)
+    env.update({
+        "GIT_AUTHOR_NAME": "cli-check",
+        "GIT_AUTHOR_EMAIL": "cli-check@example.com",
+        "GIT_COMMITTER_NAME": "cli-check",
+        "GIT_COMMITTER_EMAIL": "cli-check@example.com",
+    })
+    glib = h.path("gitlib")
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", *args], cwd=glib, env=env, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    h.write("gitlib/hydrogen.toml",
+            '[package]\nname = "gitlib"\nversion = "0.9.3"\nentry = "src/main.hydro"\n')
+    h.write("gitlib/src/gitlib.hydro", "fn answer() -> Int { 1 }\n")
+    h.write("gitlib/src/main.hydro", 'fn main() { println("{}", answer()) }\n')
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "v1")
+    git("branch", "-M", "main")
+    glib_abs = str(glib)
+    config = (
+        '[package]\nname = "gitapp"\nversion = "0.1.0"\nentry = "src/main.hydro"\n\n'
+        '[dependencies]\n'
+        f'gitlib = {{ git = "{glib_abs}", rev = "main", version = "*" }}\n'
+    )
+    h.write("gitapp/hydrogen.toml", config)
+    h.write("gitapp/src/main.hydro",
+            'import "gitlib.hydro"\n\nfn main() { println("{}", answer()) }\n')
+    h.sh("run", cwd="gitapp")
+    h.write("gitlib/src/gitlib.hydro", "fn answer() -> Int { 2 }\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "v2")
+    git("branch", "v2")
+    h.sh("run", cwd="gitapp")
+    h.write("gitapp/hydrogen.toml", config.replace('rev = "main"', 'rev = "v2"'))
+    h.sh("run", cwd="gitapp")
+
+
 @scenario("removed_options")
 def _(h: Driver) -> None:
     h.write("hello.hydro", HELLO)
