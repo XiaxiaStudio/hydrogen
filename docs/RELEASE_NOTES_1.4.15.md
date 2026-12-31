@@ -18,6 +18,11 @@
 - const dyn、supertraits/泛型 trait/关联类型默认值、lock poisoning、AtomicI*/AtomicPtr、timed Condvar 等未支持/范围外；数组穷尽性对奇异跨 min/open group 保守。
 - FFI、H 实现 CLI/工具链、x86_64/Windows、M3 2.0 增量与既有保守 GC/指针布局/预编译二进制为 C++ 参考等限制不变。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.15` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release（含 `hc-aarch64-linux` 资产）与 registry 安装验证结果。
+- **发布提交/tag**：commit `15c5b82` / tag `v1.4.15`。
+- **GitHub Actions**：npm-publish run 52981002766 成功；selfhost-checks run 52980993350 首次因 `const_channel` 夹具调度竞态失败（1537/1538：worker 打印 `worker end` 与 main `recv=42` 顺序非确定）；夹具改为先 `join` 再 `recv`（commit `2460482`），复跑 run 52981525029 **success**（v1.4.12 H bootstrap → stage1 门禁，330+1344 两阶段一致）。
+- **npm**：`@xiaxia212/hydrogen@1.4.15`，`dist-tags.latest = 1.4.15`，SLSA provenance，gitHead `15c5b8294c92d5e90506ee33e0058f2a425b11c7`。
+- **GitHub Release**：`v1.4.15`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.15），资产 `xiaxia212-hydrogen-1.4.15.tgz` 与 `hc-aarch64-linux`（2,686,641 B，sha256 `ff0b7f190dd554f94af3a1ab6b8ddaba98d757a7cfbcec4ed5273459418371fb`；下载核验通过）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm1415 @xiaxia212/hydrogen@1.4.15` → `hydrogen version`=1.4.15、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地构建回归**：`/tmp/hbuild1416/hydrogen`：`run_tests.py` 618/618、tooling 46/46。
