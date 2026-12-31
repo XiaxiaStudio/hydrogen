@@ -9,9 +9,8 @@
 - [x] FFI：`extern "C"`/`"aapcs64"`、`--include`、`#[link_name]`、libc/libm 返回宽度表、String/Int/Float ABI、动态 ELF64（PT_INTERP/PT_DYNAMIC/DT_NEEDED/PLT/GOT/BIND_NOW，无外部链接器）；非 FFI 静态 ELF 与 check_dump 不变。
 - [x] TCP：`hc_tcp_src.hydro` 按需发射；`tcp_listen/accept/connect/read/write/close`、IPv4/IPv6/localhost、repeated-connect 候选表重置、参考错误文案、`stdlib/httpc` 编译与 HTTP golden；5 正 +14 负夹具（`.flags`/动态 ELF 校验）。
 - [x] 验证：`run_hc_checks.py` **1677/1677**；tests/run **134/134**；M1 语料 **1393/1393**；run_tests 618/618；tooling 46/46；fmt 全仓干净；check_dump 1,968,987 B `9fb9d535…`（330+1393 两阶段一致）；fix1==fix2==fix3 **2,845,497 B `5c3e8ae0…`**（boot-1416 113/137/130s；负责人独立 stage1 144s 同 sha）；seed12 门禁 hc_h1 **2,845,489 B `56a39619…`**；官方两 seed 门禁通过。
-- [ ] 发布：`v1.4.17` tag 触发 npm 1.4.17 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
-- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
-- [ ] registry 安装验证：待 `v1.4.17` 发布后执行。
+- [x] 发布：tag `v1.4.17`（commit `90219c5`）触发 npm-publish run 53014190151 成功；`@xiaxia212/hydrogen@1.4.17`（latest、provenance，gitHead `90219c57…`）+ GitHub Release `v1.4.17` 附 tarball 与 `hc-aarch64-linux`（2,845,489 B `56a39619…`）；selfhost-checks run 53014182532 success（v1.4.12 H bootstrap → stage1 门禁，330+1393）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1417 @xiaxia212/hydrogen@1.4.17` → version=1.4.17、hello 正常；`hc-aarch64-linux` 下载与 sha 核验通过；本地 `/tmp/hbuild1417b/hydrogen` 618/618、tooling 46/46。
 
 ## 1.4.16 M2：系统/布局/JSON/钩子（2027-01-01）
 

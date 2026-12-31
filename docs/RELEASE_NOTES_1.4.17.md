@@ -17,6 +17,11 @@
 - Windows 真机测试暂停；x86_64/Windows 自举目标、H CLI/工具链、M3 语言增量的 H 侧移植仍待后续。
 - 参考侧 M3 参考实现（where/关联类型默认值/supertrait/struct·enum 泛型 bound）位于隔离分支，未包含在本版发布。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.17` tag 后补充 GitHub Actions run、npm provenance/latest、GitHub Release（含 `hc-aarch64-linux` 资产）与 registry 安装验证结果。
+- **发布提交/tag**：commit `90219c5` / tag `v1.4.17`。
+- **GitHub Actions**：npm-publish run 53014190151 成功；selfhost-checks run 53014182532 **success**（v1.4.12 H bootstrap → stage1 门禁，330+1393 两阶段一致，check_dump `9fb9d535…`）。
+- **npm**：`@xiaxia212/hydrogen@1.4.17`，`dist-tags.latest = 1.4.17`，SLSA provenance，gitHead `90219c57faabe226db792f6c46194f15de8e7bec`。
+- **GitHub Release**：`v1.4.17`（https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.4.17），资产 `xiaxia212-hydrogen-1.4.17.tgz` 与 `hc-aarch64-linux`（2,845,489 B，sha256 `56a39619d005d9d3456e0e75c179e5b341a26645597f8d9964db455188ac82ab`；下载核验通过）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm1417 @xiaxia212/hydrogen@1.4.17` → `hydrogen version`=1.4.17、`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地验证**：`/tmp/hbuild1417b/hydrogen`（1.4.17）：run_tests 618/618、tooling 46/46；`run_hc_checks.py --compiler /tmp/hbuild1417/hydrogen` 独立 1677/1677；tests/run 调查独立 134/134；M1 语料 1393（CI）；fix1==fix2==fix3 2,845,497 B `5c3e8ae0…`（独立 stage1 144.3s 同 sha）；seed12 gate hc_h1 2,845,489 B `56a39619…`。

@@ -11,7 +11,7 @@
 - **测试/夹具**：新增 5 个正夹具（`ffi_demo`、`ffi_abi_aapcs64`、`ffi_link_name`、`tcp_repeated_connect` 含 5-run `.stress`、`stdlib_httpc`）+14 个负夹具（FFI 10、TCP 4）；`run_hc_checks.py` 支持 `.flags` sidecar（shlex 传给参考与 hc）及动态 ELF 结构校验；`run_hc_checks.py` **1677/1677**（1623+54）；tests/run 全量调查 **134/134 通过、0 compile-fail、0 mismatch**；完整体验 M1 语料 **1393/1393**（lexer 21、parser 4、AST 4、check 330+1393、diag 375、fuzz 300）；run_tests 618/618、tooling 46/46、fmt 全仓干净。
 - **自举/门禁**：fix1==fix2==fix3 **2,845,497 B、sha256 `5c3e8ae08c3b08b593d52e57fd23f91bfa56d3e7527b3f7a06e33005f6e55023`**（v1.4.16 bootstrap 113s/137s/130s；负责人独立 stage1 复测 2m24s 同 sha）；v1.4.12 种子门禁 hc_h1 **2,845,489 B `56a39619…`**；check_dump 不变 **1,968,987 B `9fb9d535…`**（330+1393 两阶段一致）；官方两 seed 门禁通过。
 - **限制**：FFI 头文件仅用于满足 `--include` 要求，不解析原型；ABI/返回宽度基于内建 libc/libm 表，未知符号按 64 位 Int/double/CStr 回退；默认每个 extern 声明都生成 eager import（即使未调用）；`--link`/自定义 DSO/`--ffi-abi` 覆盖未实现；FFI 与线程组合未测试/不支持（TPIDR_EL0 TLS 交互）；TCP 只解析 IPv4/IPv6 字面量与 `localhost`，任意主机名不做 DNS（错误 `connect: cannot resolve host <host>`）；TCP listener 为 IPv4 基础。Windows 真机验证按用户要求暂停。
-- 发布：待 `v1.4.17` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+- **发布（2027-01-01）**：tag `v1.4.17`（commit `90219c5`）触发 npm-publish run 53014190151 成功：npm `@xiaxia212/hydrogen@1.4.17`（`latest=1.4.17`、SLSA provenance、gitHead `90219c57…`；安装验证 version=1.4.17、hello 正常）、GitHub Release `v1.4.17` 附 `xiaxia212-hydrogen-1.4.17.tgz` 与 `hc-aarch64-linux`（2,845,489 B，sha256 `56a39619d005d9d3456e0e75c179e5b341a26645597f8d9964db455188ac82ab`）；selfhost-checks run 53014182532 success（v1.4.12 H bootstrap → stage1 门禁，330+1393 两阶段一致，check_dump `9fb9d535…`）。
 
 ## 1.4.16 M2 系统/布局/Json/钩子（2027-01-01）
 
