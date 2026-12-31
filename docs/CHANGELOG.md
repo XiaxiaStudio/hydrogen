@@ -17,7 +17,7 @@
 - **测试/夹具**：`run_cli_checks.py` 对 `/tmp/hbuild1419rel/hydrogen`：**29/34 通过**（核心 15 + 全部 14 个阶段 2 场景；剩余 mcp×2、lsp×2 与 `check_and_build_targets` 的 x86_64 build）；无新增 `.hydro` 夹具，M1 语料仍 **1414**；reference `run_tests.py` **634/634**、tooling **46/46**、x64 **307/307**、fmt 全仓 1418；`run_hc_checks.py` **1725/1725**；tests/run survey **142/142**；M1 **338+1414**；`tests/selfhost/cli/README.md` 记录夹具/运行方式。
 - **自举/门禁**：boot-1418 → fix1==fix2==fix3 **3,000,473 B、sha256 `f4d8bd05c0126706d3bfe4918c30113a003b8d65a91135c0a64d86e1e2f6e74b`**（106/105/105s）；seed12 门禁（`--with-stage1`）通过，stage1 hc_h1 **3,000,577 B `4db9e6f457a716c26b25a0d5e1998a4b7c41c052372b217dc81f32cbd20cf541`**，338+1414 两阶段一致；check_dump 不变 **1,976,219 B `0fb5dbe00e965a99645a8142c557e1b02af1640b95809e427897f74f8b45f9c7`**（stage0/stage1 一致）。
 - **限制**：CLI `check` 仍复用 hc 编译管线+dummy main；`run` 经 shell 包装器、stdout/stderr 结束后回放、缓存 `.hydrogen/run/<stem>`；`run_inferit`/项目依赖/完整 fmt·doc·explain·tour/test-mode 待 task-91；Windows 真机测试暂停。
-- 发布：待 `v1.4.19` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+- **发布（2027-01-01）**：tag `v1.4.19`（commit `ebe262b`）触发 npm-publish run 53033321256 成功：npm `@xiaxia212/hydrogen@1.4.19`（`latest=1.4.19`、SLSA provenance、gitHead `ebe262b3ec2b52c62c4d8b4f1d75099a81b2336b`；安装验证 version=1.4.19、hello 正常）、GitHub Release `v1.4.19` 附 tarball 与 `hc-aarch64-linux`（3,000,577 B，sha256 `4db9e6f457a716c26b25a0d5e1998a4b7c41c052372b217dc81f32cbd20cf541`）；selfhost-checks run 53033314595 success（v1.4.12 H bootstrap → stage1 门禁，338+1414 两阶段一致，check_dump `0fb5dbe0…`）。
 
 ## 1.4.18 M2 宿主 OS 原语与 CLI 阶段 1（2027-01-01）
 

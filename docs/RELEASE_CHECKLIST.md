@@ -8,9 +8,8 @@
 - [x] 版本号同步 `1.4.18` → `1.4.19`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`、`selfhost/src/hc.hydro` CLI version/help）。
 - [x] hc CLI 阶段 2 子集：new/init、项目 [package] 发现/无参命令/target 输出、test（递归/项目默认/合成 main 子进程/汇总）、fmt（--check/--quiet/递归/消息/H0103 语法诊断）、doc（模块/top-level 符号/markdown/json/--out）、explain（list/json/部分内置）、doctor；新增 `tests/selfhost/cli/README.md`；未实现项登记 task-91。
 - [x] 验证：`run_cli_checks.py` **29/34**（剩余 mcp×2/lsp×2/x86_64 build）；reference run_tests **634**、tooling **46**、x64 **307**（qemu）、fmt 全仓 1418；H `run_hc_checks.py` **1725/1725**、survey **142/142**、M1 **338+1414**；fix1==fix2==fix3 **3,000,473 B `f4d8bd05…`**（boot-1418 106/105/105s）；seed12 gate stage1 hc_h1 **3,000,577 B `4db9e6f4…`**；check_dump **1,976,219 B `0fb5dbe0…`** 不变（338+1414 两阶段一致）。
-- [ ] 发布：`v1.4.19` tag 触发 npm 1.4.19 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
-- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
-- [ ] registry 安装验证：待 `v1.4.19` 发布后执行。
+- [x] 发布：tag `v1.4.19`（commit `ebe262b`）触发 npm-publish run 53033321256 成功；npm 1.4.19 latest+provenance（gitHead `ebe262b3…`）+ GitHub Release `v1.4.19` 附 tarball 与 `hc-aarch64-linux`（3,000,577 B `4db9e6f4…`）；selfhost-checks run 53033314595 success（v1.4.12 bootstrap → stage1，338+1414）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1419 @xiaxia212/hydrogen@1.4.19` → version=1.4.19、hello 正常；`hc-aarch64-linux` 下载与 sha 核验通过；本地 `/tmp/hbuild1419rel/hydrogen` 634/634、tooling 46/46、x64 307/307。
 
 ## 1.4.18 M2：宿主 OS 原语与 CLI 阶段 1（2027-01-01）
 
