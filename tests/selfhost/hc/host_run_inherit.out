@@ -1,0 +1,14 @@
+inherited ok
+echo_code=0
+a b c
+echo_args_code=0
+exit_code=7
+signal_code=137
+true_code=0
+missing_err=command not found: no-such-cmd-xyz
+script-ran
+script_code=0
+noexec_err=failed to execute command: <TMP>/noexec: Permission denied
+missing_path_err=command not found: <TMP>/missing
+cleanup=ok
+gone=true

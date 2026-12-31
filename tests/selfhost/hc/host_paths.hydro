@@ -1,0 +1,38 @@
+fn main() {
+    let base = temp_dir() + "/hydrogen_host_paths_" + str(process_id())
+    match remove_dir_all(base) { Result::Ok(_) => {}, Result::Err(e) => println("preclean_err={}", e) }
+    println("cwd_nonempty={}", cwd().len() > 0)
+    match canonical_path(".") {
+        Result::Ok(p) => println("cwd_is_canonical={}", p == cwd()),
+        Result::Err(e) => println("cwd_canon_err={}", e),
+    }
+    match canonical_path(cwd() + "/././") {
+        Result::Ok(p) => println("canon_relative_ok={}", p == cwd()),
+        Result::Err(e) => println("canon_relative_err={}", e),
+    }
+    match create_dir_all(base + "/real") { Result::Ok(_) => {}, Result::Err(e) => println("mkdir_err={}", e) }
+    match run_inherit("ln", ["-s", base + "/real", base + "/link"]) {
+        Result::Ok(c) => println("ln_code={}", c),
+        Result::Err(e) => println("ln_err={}", e),
+    }
+    match canonical_path(base + "/link") {
+        Result::Ok(p) => println("canon_symlink_eq_real={}", p == base + "/real"),
+        Result::Err(e) => println("canon_symlink_err={}", e),
+    }
+    match canonical_path(base + "/missing") {
+        Result::Ok(_) => println("canon_missing=unexpected"),
+        Result::Err(e) => println("canon_missing_err={}", e.replace(base, "<TMP>")),
+    }
+    match canonical_path(base + "/link/../link") {
+        Result::Ok(p) => println("canon_dotdot_ok={}", p == base + "/real"),
+        Result::Err(e) => println("canon_dotdot_err={}", e),
+    }
+    println("self_exe_nonempty={} self_exe_is_file={}", self_exe_path().len() > 0, is_file(self_exe_path()))
+    let ht = host_target()
+    let known = ht == "aarch64-linux" || ht == "x86_64-linux" || ht == "x86_64-windows"
+    println("host_target_known={} host_target_len={}", known, ht.len() >= 11)
+    println("temp_dir_is_dir={} temp_dir_nonempty={}", is_dir(temp_dir()), temp_dir().len() > 0)
+    println("pid_positive={}", process_id() > 0)
+    match remove_dir_all(base) { Result::Ok(_) => println("cleanup=ok"), Result::Err(e) => println("cleanup_err={}", e) }
+    println("gone={}",!is_dir(base))
+}

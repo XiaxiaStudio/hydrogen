@@ -54,6 +54,11 @@ struct SemaResult {
     //   Indexed<T> { index: Int, value: T }      (enumerate)
     StructDecl* iter_pair_def = nullptr;
     StructDecl* indexed_def = nullptr;
+    // Built-in `ProcessOutput` struct returned by `capture_process`:
+    //   ProcessOutput { exit_code: Int, stdout: String, stderr: String,
+    //                   timed_out: Bool }
+    // (fields in this exact declaration order; see registerBuiltinEnums).
+    StructDecl* process_output_def = nullptr;
 
     std::unordered_map<std::string, FnDecl*> functions;
     std::unordered_map<std::string, StructDecl*> structs;

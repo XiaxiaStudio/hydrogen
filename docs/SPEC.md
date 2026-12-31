@@ -1104,6 +1104,38 @@ fn main() {
 - JSON：`json_parse(text) -> Result<Json, String>`；`json_stringify(j) -> String`；`json_stringify_pretty(j) -> String`；构造器 `json_null()`, `json_bool(b)`, `json_int(i)`, `json_float(f)`, `json_string(s)`, `json_array(a)`, `json_object(m)`。
 - 并发：`spawn(f) -> JoinHandle`（`f: fn() -> Unit`，启动系统线程）；`channel<T>() -> Channel<T>`（无界）或 `channel<T>(capacity) -> Channel<T>`（有界，`capacity` 为运行时 `Int` 表达式且需 `> 0`）；需要类型上下文或标注，如 `let ch: Channel<Int> = channel()` 或 `let ch: Channel<Int> = channel(4)`。
 
+### 9.1 宿主 OS 内建函数（2.0 M2；ARM64 Linux 与 x86-64 Linux）
+
+供 H 编译器 CLI/工具链使用的附加宿主原语（1.x 兼容，纯追加）。`ProcessOutput` 是预置内建结构体（保留名，用户不可重声明），字段与顺序固定：`exit_code: Int`、`stdout: String`、`stderr: String`、`timed_out: Bool`（默认 8 字节槽布局：偏移 0/8/16/24，`timed_out` 为 1 字节布尔；可作为普通结构体访问字段、比较、格式化、克隆）。测试见 `tests/run/host_*.hydro` 与同名 `.out`/`.in`。
+
+**目标覆盖**：`aarch64-linux` 与 `x86_64-linux` 完整实现（语义一致；x86-64 已用 qemu-x86_64 验证与 ARM64 逐字节同输出）；`x86_64-windows` 上除 `host_target()`（返回 `"x86_64-windows"`）外均在代码生成期报明确诊断：
+`x64 backend: builtin '<name>' is not supported by the x86_64-windows target yet (implemented on aarch64-linux and x86_64-linux)`（不生成无效代码，不影响未使用这些内建函数的 Windows 程序）。
+
+**通用约定**：
+- 路径错误信息格式：`<prefix><path>: <strerror(errno)>`；`strerror` 文本为 glibc 风格（包含 1/2/9/11/12/13/14/16/17/20/21/22/23/24/28/30/34/36/38/39/40 等常见 errno；未知 errno 为 `Unknown error <N>`）。
+- 路径均为原始字节（不要求 UTF-8）；空路径对 `read_dir`/`canonical_path` 返回 `Err`，对 `is_file`/`is_dir` 返回 `false`；`remove_dir_all("")` 返回 `Ok(Unit)`；`create_dir_all("")` 返回 `Err("failed to create directory: : No such file or directory")`。
+- `is_file(path)` / `is_dir(path)`：`newfstatat(AT_FDCWD, path, ..., 0)`，跟随符号链接（等同 `std::filesystem::is_regular_file`/`is_directory`）；仅 `S_IFREG`/`S_IFDIR` 为真，任何 stat 失败（不存在、权限、悬空链接、空路径）均返回 `false`，不抛错。
+- `read_dir(path) -> Result<Array<String>, String>`：`openat(O_RDONLY|O_DIRECTORY|O_CLOEXEC)`（跟随指向目录的符号链接，文件/缺失报错）；`getdents64`（32 KiB 缓冲，retry `EINTR`）收集目录项，排除 `.` 与 `..`，按原始字节无符号字典序升序排序（前缀短者在前，如 `.hidden`, `10.txt`, `2.txt`, `Z.txt`, `a.txt`）；每项为独立 `String`；返回 `Ok(Array<String>)`（空目录 `Ok([])`）。错误：`cannot open directory: <path>: <strerror>`（open 失败，如缺失/非目录）、`failed to read directory: <path>: <strerror>`（getdents 失败）。
+- `create_dir_all(path) -> Result<Unit, String>`：等价 `mkdir -p`，逐前缀 `mkdirat(..., 0777)`（受 umask 影响）；已存在且为目录（含指向目录的符号链接）视为成功；尾随 `/` 接受；任何已存在但非目录的成分返回 `Err("failed to create directory: <path>: File exists")`（errno `EEXIST`；含直接对文件路径调用或父成分是文件）；其他 mkdir/stat 失败返回 `Err("failed to create directory: <path>: <strerror>")`；空路径 `Err(...: No such file or directory)`。
+- `create_dir(path) -> Result<Unit, String>`：单层 `mkdirat(..., 0777)`；已存在（`EEXIST`）报错；错误前缀 `failed to create directory: `。
+- `remove_file(path) -> Result<Unit, String>`：`unlinkat(..., 0)`；不存在也报错；错误前缀 `failed to remove file: `；不删除目录。
+- `remove_dir_all(path) -> Result<Unit, String>`：类似 `rm -rf`；不存在（`ENOENT`，含空路径）返回 `Ok(Unit)`；普通文件或符号链接（无论指向文件/目录）只删除链接本身（`unlinkat(..., 0)`），绝不跟随符号链接；真实目录递归删除内容后 `unlinkat(..., AT_REMOVEDIR)`；符号链接指向的外部目录保持不变；子目录内不可读时传播 `read_dir` 的 `Err` 文本；删除/`rmdir` 失败返回 `Err("failed to remove: <path>: <strerror>")`（`ENOENT` 竞态仍视为成功）。进入时先去除末尾多余的 `/`（根 `/` 除外），因此 `remove_dir_all("link/")` 同样只删除符号链接自身而不跟随到目标目录（顶层路径中的 `link/.`、`link/..` 等中间成分仍按内核路径解析规则处理）。
+- `chmod(path, mode: Int) -> Result<Unit, String>`：`fchmodat(AT_FDCWD, path, mode, 0)`，跟随符号链接；`mode` 取低权限位（如 `493` = 0755、`420` = 0644）；失败 `Err("failed to change mode: <path>: <strerror>")`。
+- `cwd() -> String`：`getcwd`（缓冲 4096 起，`ERANGE` 时翻倍至 1 MiB）；成功返回绝对路径，失败返回空串 `""`（无错误类型）。
+- `canonical_path(path) -> Result<String, String>`：真实路径解析（等价 `realpath`，路径必须存在）：`openat(O_PATH|O_CLOEXEC)` 后 `readlinkat("/proc/self/fd/<fd>")`，解析全部符号链接与 `.`/`..`，返回绝对路径（无尾随 `/`，根为 `/`）；缺失/无权限/`/proc` 不可用返回 `Err("failed to resolve path: <path>: <strerror>")`；结果超过 1 MiB 返回 `Err(...: File name too long)`。需要 `/proc` 已挂载。
+- `self_exe_path() -> String`：`readlinkat("/proc/self/exe")`（缓冲 4096 起，最多 1 MiB）；成功返回可执行文件绝对路径，失败返回空串 `""`。
+- `host_target() -> String`：编译期目标名，`"aarch64-linux"` / `"x86_64-linux"` / `"x86_64-windows"`（由代码生成直接内联为常量字符串；无需运行时）。
+- `read_stdin(max: Int) -> String`：从 fd 0 读取至多 `max` 字节（`max <= 0` 立即返回空串）；读到 EOF 或读错误结束（`EINTR` 重试），返回已读字节；保留任意字节（含 NUL），不按行/UTF-8 处理；缓冲从 `min(max, 4096)` 起按需翻倍（不超过 `max`）。
+- `run_inherit(cmd: String, args: Array<String>) -> Result<Int, String>`：PATH 搜索（`cmd` 含 `/` 时仅按该路径执行；否则按 `PATH` 以 `:` 分隔的各目录搜索，未设置 `PATH` 时默认 `/bin:/usr/bin`，空成分表示 `.`）；`fork+execve`，子进程继承 stdin/stdout/stderr；`ENOEXEC`（无 `#!` 脚本/格式不匹配）时按 `execvp` 回退用 `/bin/sh <candidate> <args...>`；子进程与父进程间用 `O_CLOEXEC` 错误管道区分 exec 失败与命令自身退出 127。成功返回 `Ok(status)`：正常退出为退出码 `0..255`，被信号杀死为 `128 + signal`；exec 失败（所有候选均失败）返回 `Err`：最终 errno 为 `ENOENT` 时 `Err("command not found: <cmd>")`，否则 `Err("failed to execute command: <cmd>: <strerror>")`；`pipe2`/`fork`/`wait4` 失败分别 `Err("pipe: <strerror>")`、`Err("fork: <strerror>")`、`Err("wait: <strerror>")`。不超时；不创建新进程组。
+- `capture_process(cmd: String, args: Array<String>, cwd: String, stdin: String, timeout_ms: Int) -> Result<ProcessOutput, String>`：`fork+execve`（PATH/ENOEXEC 规则同 `run_inherit`），stdin/stdout/stderr 均通过 `pipe2(O_CLOEXEC)` 连接；父进程向 stdin 管道写入 `stdin` 全部字节（空串表示立即关闭写端，子进程读 EOF；每次 `poll` 后最多写 4096 字节保证不阻塞），并用 `poll` 并发排空 stdout/stderr（避免大流量死锁；输出缓冲从 4096 起翻倍）。
+  - `cwd` 为空串表示继承当前目录；否则子进程 `chdir(cwd)`，失败返回 `Err("cannot change directory: <cwd>: <strerror>")`。
+  - `timeout_ms <= 0` 表示不超时；`> 0` 时用 `CLOCK_MONOTONIC` 计算截止时间，`ppoll` 等待；超时后向子进程所在进程组发送 `SIGKILL`（子进程 `setpgid(0,0)`；失败时回退仅杀直接子进程），`wait4` 回收，再把 stdout/stderr 管道剩余数据读至 EOF，返回 `Ok(ProcessOutput { exit_code: 124, stdout, stderr, timed_out: true })`（不是 `Err`；已收集及杀后管道中残留输出均保留）。
+  - 正常结束（含非零退出/被信号杀死）返回 `Ok(ProcessOutput { exit_code, stdout, stderr, timed_out: false })`，`exit_code` 规则同 `run_inherit`（退出码或 `128+signal`）。
+  - 启动失败（在进入轮询前通过错误管道判定）：`ENOENT` → `Err("command not found: <cmd>")`；其他 → `Err("failed to execute command: <cmd>: <strerror>")`；`pipe2`/`fork`/`poll`/`wait4` 失败 → `Err("pipe: ...")`、`Err("fork: ...")`、`Err("poll: ...")`、`Err("wait: ...")`；chdir 失败见上。
+  - SIGPIPE：父进程写 stdin 期间仅在当前线程临时屏蔽 `SIGPIPE`（`fork` 之后设置，子进程继承调用前的默认处置/掩码，不受影响），若子进程提前关闭 stdin，`write` 返回 `EPIPE` 时停止写入并正常继续；返回前恢复调用者原信号掩码，并消费本次写入产生的 pending `SIGPIPE`（若调用前该线程已屏蔽 `SIGPIPE`，则保留 pending 状态不消费）。因此该内建函数不依赖调用进程忽略 `SIGPIPE`。
+- `temp_dir() -> String`：环境变量 `TMPDIR` 非空时取之，否则 `"/tmp"`。
+- `process_id() -> Int`：`getpid()`。
+
 ---
 
 ## 10. 错误模型与 panic

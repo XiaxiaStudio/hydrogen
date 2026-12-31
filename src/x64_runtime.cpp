@@ -3735,6 +3735,2419 @@ void emitX64WinIoRuntime(Asm& a) {
 //   _to_cstr/_get_envp/_env_value_cstr/_build_candidates/_errno_str/
 //   _clock_ms/_clock_ns.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// x86-64 Linux runtime for the additive host OS builtins (direct syscalls).
+// Mirrors src/native_rt_io.cpp's emitNativeHostRuntime semantics exactly:
+//   h_rt_read_dir, h_rt_is_file, h_rt_is_dir, h_rt_create_dir_all,
+//   h_rt_remove_dir_all, h_rt_cwd, h_rt_canonical_path, h_rt_self_exe_path,
+//   h_rt_read_stdin, h_rt_run_inherit, h_rt_capture_process, h_rt_chmod,
+//   h_rt_temp_dir, h_rt_process_id, h_rt_remove_file, h_rt_create_dir.
+// x86-64 syscall ABI: RAX=number, RDI/RSI/RDX/R10/R8/R9=args; RCX/R11 are
+// clobbered.  Only RBP is used as a frame pointer (callee-saved); all other
+// state lives in caller-saved registers or stack slots.
+// ---------------------------------------------------------------------------
+static void emitX64HostRuntime(Asm& a) {
+    auto epilogue = [&]() {
+        a.mov(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
+    };
+    auto hstr = [&](int reg, const std::string& header) {
+        a.movAbs(reg, header);
+        a.addImm(reg, 8);
+    };
+    auto St = [&](int off, int reg) { a.mov(Mem::at(RBP, off), reg); };
+    auto newLbl = [&](const char* p) { return a.newLabel(p); };
+
+    // Static data (H strings; bytes are NUL-terminated after the length).
+    const std::string sColonSpace = a.addString(": ");
+    const std::string sCannotOpenDir = a.addString("cannot open directory: ");
+    const std::string sReadDirFail = a.addString("failed to read directory: ");
+    const std::string sCreateDirFail = a.addString("failed to create directory: ");
+    const std::string sRemoveFail = a.addString("failed to remove: ");
+    const std::string sRemoveFileFail = a.addString("failed to remove file: ");
+    const std::string sChmodFail = a.addString("failed to change mode: ");
+    const std::string sResolveFail = a.addString("failed to resolve path: ");
+    const std::string sCmdNotFound = a.addString("command not found: ");
+    const std::string sExecFail = a.addString("failed to execute command: ");
+    const std::string sChdirFail = a.addString("cannot change directory: ");
+    const std::string sWaitPrefix = a.addString("wait: ");
+    const std::string sPollPrefix = a.addString("poll: ");
+    const std::string sPipePrefix = a.addString("pipe: ");
+    const std::string sForkPrefix = a.addString("fork: ");
+    const std::string sShell = a.addString("/bin/sh");
+    const std::string sSlash = a.addString("/");
+    const std::string sProcExe = a.addString("/proc/self/exe");
+    const std::string sProcFd = a.addString("/proc/self/fd/");
+    const std::string sTmpdirName = a.addString("TMPDIR");
+    const std::string sSlashTmp = a.addString("/tmp");
+
+    // =======================================================================
+    // Internal helpers
+    // =======================================================================
+
+    // h_rt_io_make_errno1(RDI=prefix String, RSI=positive errno) ->
+    //     Result Err(prefix + strerror(errno))
+    {
+        a.bind("h_rt_io_make_errno1");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        St(-8, RDI);
+        St(-16, RSI);
+        a.mov(RDI, Mem::at(RBP, -16));
+        a.call("h_rt_io_errno_str");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.call("h_rt_str_concat");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 1);
+        a.call("h_rt_io_make_block");
+        epilogue();
+    }
+
+    // h_rt_io_err_errno(RDI=prefix, RSI=arg, RDX=positive errno) ->
+    //     Result Err(prefix + arg + ": " + strerror(errno))
+    {
+        a.bind("h_rt_io_err_errno");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        St(-8, RDI);
+        St(-16, RSI);
+        St(-24, RDX);
+        a.call("h_rt_str_concat");
+        St(-32, RAX);
+        a.mov(RDI, RAX);
+        hstr(RSI, sColonSpace);
+        a.call("h_rt_str_concat");
+        St(-32, RAX);
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.call("h_rt_io_errno_str");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, -32));
+        a.call("h_rt_str_concat");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 1);
+        a.call("h_rt_io_make_block");
+        epilogue();
+    }
+
+    // h_rt_io_strcmp(RDI=a, RSI=b) -> RAX = -1/0/1 (unsigned bytewise)
+    {
+        a.bind("h_rt_io_strcmp");
+        a.mov(R10, Mem::at(RDI, -8));
+        a.mov(R11, Mem::at(RSI, -8));
+        a.cmp(R10, R11);
+        a.cmov(A, R10, R11);  // min(la, lb)
+        a.xor_(R8, R8);       // i
+        std::string loop = newLbl("xsc_loop");
+        std::string tail = newLbl("xsc_tail");
+        std::string less = newLbl("xsc_less");
+        std::string greater = newLbl("xsc_greater");
+        a.bind(loop);
+        a.cmp(R8, R10);
+        a.jcc(AE, tail);
+        a.mov(RAX, RDI);
+        a.add(RAX, R8);
+        a.ldrb(R9, Mem::at(RAX, 0));
+        a.mov(RCX, RSI);
+        a.add(RCX, R8);
+        a.ldrb(RDX, Mem::at(RCX, 0));
+        a.cmp(R9, RDX);
+        a.jcc(B, less);
+        a.jcc(A, greater);
+        a.inc(R8);
+        a.jmp(loop);
+        a.bind(tail);
+        a.mov(R10, Mem::at(RDI, -8));
+        a.mov(R11, Mem::at(RSI, -8));
+        a.cmp(R10, R11);
+        a.jcc(B, less);
+        a.jcc(A, greater);
+        a.xor_(RAX, RAX);
+        a.ret();
+        a.bind(less);
+        a.movImm(RAX, static_cast<uint64_t>(-1));
+        a.ret();
+        a.bind(greater);
+        a.movImm(RAX, 1);
+        a.ret();
+    }
+
+    // h_rt_io_sort_strings(RDI=Array<String>): in-place shell sort ascending
+    {
+        a.bind("h_rt_io_sort_strings");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        St(-8, RDI);  // arr
+        a.mov(R8, Mem::at(RDI, 0));
+        St(-16, R8);  // len
+        a.mov(RAX, R8);
+        a.xor_(RDX, RDX);
+        a.movImm(RCX, 2);
+        a.div(RCX);
+        St(-24, RAX);  // gap = len/2
+        std::string gapLoop = newLbl("xss_gap");
+        std::string gapDone = newLbl("xss_gapdone");
+        std::string outer = newLbl("xss_outer");
+        std::string outerDone = newLbl("xss_outerdone");
+        std::string inner = newLbl("xss_inner");
+        std::string innerDone = newLbl("xss_innerdone");
+        a.bind(gapLoop);
+        a.mov(R8, Mem::at(RBP, -24));
+        a.test(R8, R8);
+        a.jcc(E, gapDone);
+        St(-32, R8);  // i = gap
+        a.bind(outer);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.mov(R9, Mem::at(RBP, -16));
+        a.cmp(R8, R9);
+        a.jcc(AE, outerDone);
+        a.mov(R10, Mem::at(RBP, -8));
+        a.addImm(R10, 16);
+        a.mov(RAX, Mem::indexed(R10, R8, 8, 0));
+        St(-48, RAX);  // key
+        St(-40, R8);   // j = i
+        a.bind(inner);
+        a.mov(R8, Mem::at(RBP, -40));  // j
+        a.mov(R9, Mem::at(RBP, -24));  // gap
+        a.cmp(R8, R9);
+        a.jcc(B, innerDone);  // j < gap
+        a.mov(RDX, R8);
+        a.sub(RDX, R9);  // j - gap
+        a.mov(R10, Mem::at(RBP, -8));
+        a.addImm(R10, 16);
+        a.mov(RDI, Mem::indexed(R10, RDX, 8, 0));
+        a.mov(RSI, Mem::at(RBP, -48));
+        a.call("h_rt_io_strcmp");
+        a.test(RAX, RAX);
+        a.jcc(LE, innerDone);
+        a.mov(R8, Mem::at(RBP, -40));
+        a.mov(R9, Mem::at(RBP, -24));
+        a.mov(RDX, R8);
+        a.sub(RDX, R9);
+        a.mov(R10, Mem::at(RBP, -8));
+        a.addImm(R10, 16);
+        a.mov(RAX, Mem::indexed(R10, RDX, 8, 0));
+        a.mov(R10, Mem::at(RBP, -8));
+        a.addImm(R10, 16);
+        a.mov(Mem::indexed(R10, R8, 8, 0), RAX);
+        St(-40, RDX);
+        a.jmp(inner);
+        a.bind(innerDone);
+        a.mov(R8, Mem::at(RBP, -40));
+        a.mov(R10, Mem::at(RBP, -8));
+        a.addImm(R10, 16);
+        a.mov(RAX, Mem::at(RBP, -48));
+        a.mov(Mem::indexed(R10, R8, 8, 0), RAX);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.inc(R8);
+        St(-32, R8);
+        a.jmp(outer);
+        a.bind(outerDone);
+        a.mov(RAX, Mem::at(RBP, -24));
+        a.xor_(RDX, RDX);
+        a.movImm(RCX, 2);
+        a.div(RCX);
+        St(-24, RAX);
+        a.jmp(gapLoop);
+        a.bind(gapDone);
+        epilogue();
+    }
+
+    // h_rt_io_join_path(RDI=dir, RSI=name) -> String
+    {
+        a.bind("h_rt_io_join_path");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        St(-8, RDI);
+        St(-16, RSI);
+        a.mov(R8, Mem::at(RDI, -8));
+        std::string direct = newLbl("xjp_direct");
+        std::string done = newLbl("xjp_done");
+        a.test(R8, R8);
+        a.jcc(E, direct);
+        a.mov(RAX, RDI);
+        a.add(RAX, R8);
+        a.ldrb(R9, Mem::at(RAX, -1));
+        a.cmpImm(R9, 47);
+        a.jcc(E, direct);
+        hstr(RSI, sSlash);
+        a.call("h_rt_str_concat");
+        a.mov(RDI, RAX);
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.call("h_rt_str_concat");
+        a.jmp(done);
+        a.bind(direct);
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.call("h_rt_str_concat");
+        a.bind(done);
+        epilogue();
+    }
+
+    // h_rt_io_build_argv(RDI=cmd C string, RSI=args Array<String>) -> argv
+    {
+        a.bind("h_rt_io_build_argv");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        St(-8, RDI);
+        St(-16, RSI);
+        a.mov(R8, Mem::at(RSI, 0));
+        St(-24, R8);  // n
+        a.mov(RDI, R8);
+        a.addImm(RDI, 2);
+        a.shlImm(RDI, 3);
+        a.call("h_rt_alloc");
+        St(-32, RAX);
+        a.mov(R8, Mem::at(RBP, -8));
+        a.mov(Mem::at(RAX, 0), R8);
+        a.movImm(R8, 0);
+        St(-40, R8);  // i
+        std::string loop = newLbl("xba_loop");
+        std::string done = newLbl("xba_done");
+        a.bind(loop);
+        a.mov(R8, Mem::at(RBP, -40));
+        a.mov(R9, Mem::at(RBP, -24));
+        a.cmp(R8, R9);
+        a.jcc(AE, done);
+        a.mov(R10, Mem::at(RBP, -16));
+        a.addImm(R10, 16);
+        a.mov(RDI, Mem::indexed(R10, R8, 8, 0));
+        a.call("h_rt_io_to_cstr");
+        a.mov(R8, Mem::at(RBP, -40));
+        a.mov(R10, Mem::at(RBP, -32));
+        a.mov(Mem::indexed(R10, R8, 8, 8), RAX);
+        a.inc(R8);
+        St(-40, R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.mov(R8, Mem::at(RBP, -24));
+        a.mov(R10, Mem::at(RBP, -32));
+        a.movImm(R9, 0);
+        a.mov(Mem::indexed(R10, R8, 8, 8), R9);
+        a.mov(RAX, R10);
+        epilogue();
+    }
+
+    // h_rt_io_build_shell_argv(RDI=argv, RSI=n) -> ["/bin/sh", _, args..., 0]
+    {
+        a.bind("h_rt_io_build_shell_argv");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        St(-8, RDI);
+        St(-16, RSI);
+        a.mov(RDI, RSI);
+        a.addImm(RDI, 3);
+        a.shlImm(RDI, 3);
+        a.call("h_rt_alloc");
+        St(-24, RAX);
+        hstr(R9, sShell);
+        a.mov(RAX, Mem::at(RBP, -24));
+        a.mov(Mem::at(RAX, 0), R9);
+        a.movImm(R9, 0);
+        a.mov(Mem::at(RAX, 8), R9);
+        a.movImm(R8, 0);
+        St(-32, R8);
+        std::string loop = newLbl("xbs_loop");
+        std::string done = newLbl("xbs_done");
+        a.bind(loop);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.mov(R9, Mem::at(RBP, -16));
+        a.cmp(R8, R9);
+        a.jcc(AE, done);
+        a.mov(R10, Mem::at(RBP, -8));
+        a.mov(RAX, Mem::indexed(R10, R8, 8, 8));  // argv[i+1]
+        a.mov(R10, Mem::at(RBP, -24));
+        a.mov(Mem::indexed(R10, R8, 8, 16), RAX);  // fallback[i+2]
+        a.inc(R8);
+        St(-32, R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.mov(R8, Mem::at(RBP, -16));
+        a.mov(R10, Mem::at(RBP, -24));
+        a.movImm(R9, 0);
+        a.mov(Mem::indexed(R10, R8, 8, 16), R9);
+        a.mov(RAX, R10);
+        epilogue();
+    }
+
+    // h_rt_io_is_type(RDI=path String, RSI=wanted S_IFMT bits) -> Bool
+    // newfstatat(AT_FDCWD, path, &st, 0): follows symlinks; x86-64 struct
+    // stat st_mode is at offset 24.
+    {
+        a.bind("h_rt_io_is_type");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 224);
+        St(-8, RDI);
+        St(-16, RSI);
+        a.call("h_rt_io_to_cstr");
+        St(-24, RAX);
+        a.movImm(RDI, -100);
+        a.mov(RSI, RAX);
+        a.lea(RDX, Mem::at(RBP, -224));
+        a.movImm(R10, 0);
+        a.movImm(RAX, 262);  // newfstatat
+        a.syscall();
+        std::string fail = newLbl("xit_fail");
+        a.test(RAX, RAX);
+        a.jcc(S, fail);
+        a.mov32(R8, Mem::at(RBP, -200));  // st_mode at -224 + 24
+        a.andImm(R8, 0xF000);
+        a.mov(R9, Mem::at(RBP, -16));
+        a.cmp(R8, R9);
+        a.setcc(E, RAX);
+        a.movzx8(RAX, RAX);
+        epilogue();
+        a.bind(fail);
+        a.xor_(RAX, RAX);
+        epilogue();
+    }
+
+    // =======================================================================
+    // Public: directory listing and predicates
+    // =======================================================================
+
+    {
+        a.bind("h_rt_is_file");
+        a.movImm(RSI, 0x8000);
+        a.jmp("h_rt_io_is_type");
+    }
+    {
+        a.bind("h_rt_is_dir");
+        a.movImm(RSI, 0x4000);
+        a.jmp("h_rt_io_is_type");
+    }
+
+    // h_rt_read_dir(RDI=path String) -> Result<Array<String>,String>
+    {
+        a.bind("h_rt_read_dir");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 128);
+        St(-8, RDI);
+        a.call("h_rt_io_to_cstr");
+        St(-16, RAX);
+        a.movImm(RDI, -100);
+        a.mov(RSI, RAX);
+        a.movImm(RDX, 0x90000);  // O_RDONLY|O_DIRECTORY|O_CLOEXEC
+        a.movImm(R10, 0);
+        a.movImm(RAX, 257);  // openat
+        a.syscall();
+        std::string openFail = newLbl("xrd_openfail");
+        std::string mainLoop = newLbl("xrd_loop");
+        std::string getFail = newLbl("xrd_getfail");
+        std::string parseLoop = newLbl("xrd_parse");
+        std::string skipEntry = newLbl("xrd_skip");
+        std::string nextEntry = newLbl("xrd_next");
+        std::string done = newLbl("xrd_done");
+        std::string ret = newLbl("xrd_ret");
+        a.test(RAX, RAX);
+        a.jcc(S, openFail);
+        St(-24, RAX);
+        a.movImm(RDI, 16);
+        a.call("h_rt_arr_new");
+        St(-32, RAX);
+        a.movImm(RDI, 16384);
+        a.call("h_rt_alloc");
+        St(-40, RAX);
+        a.bind(mainLoop);
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.mov(RSI, Mem::at(RBP, -40));
+        a.movImm(RDX, 16384);
+        a.movImm(RAX, 217);  // getdents64
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, getFail);
+        a.test(RAX, RAX);
+        a.jcc(E, done);
+        St(-48, RAX);  // n
+        a.movImm(R8, 0);
+        St(-56, R8);  // pos
+        a.bind(parseLoop);
+        a.mov(R8, Mem::at(RBP, -56));
+        a.mov(R9, Mem::at(RBP, -48));
+        a.cmp(R8, R9);
+        a.jcc(AE, mainLoop);
+        a.mov(R10, Mem::at(RBP, -40));
+        a.add(R10, R8);
+        St(-64, R10);  // entry ptr
+        a.ldrh(RDX, Mem::at(R10, 16));
+        St(-72, RDX);  // reclen
+        a.lea(RAX, Mem::at(R10, 19));  // d_name
+        St(-80, RAX);
+        a.ldrb(RCX, Mem::at(RAX, 0));
+        a.cmpImm(RCX, 46);
+        a.jcc(NE, nextEntry);
+        a.ldrb(RCX, Mem::at(RAX, 1));
+        a.test(RCX, RCX);
+        a.jcc(E, skipEntry);
+        a.cmpImm(RCX, 46);
+        a.jcc(NE, nextEntry);
+        a.ldrb(RCX, Mem::at(RAX, 2));
+        a.test(RCX, RCX);
+        a.jcc(E, skipEntry);
+        a.jmp(nextEntry);
+        a.bind(skipEntry);
+        a.mov(R8, Mem::at(RBP, -56));
+        a.mov(R9, Mem::at(RBP, -72));
+        a.add(R8, R9);
+        St(-56, R8);
+        a.jmp(parseLoop);
+        a.bind(nextEntry);
+        a.mov(RDI, Mem::at(RBP, -80));
+        a.call("h_rt_cstr_to_str");
+        a.mov(RSI, RAX);
+        a.mov(RDI, Mem::at(RBP, -32));
+        a.call("h_rt_arr_push");
+        St(-32, RAX);
+        a.mov(R8, Mem::at(RBP, -56));
+        a.mov(R9, Mem::at(RBP, -72));
+        a.add(R8, R9);
+        St(-56, R8);
+        a.jmp(parseLoop);
+        a.bind(getFail);
+        a.neg(RAX);
+        St(-88, RAX);
+        a.cmpImm(RAX, 4);  // EINTR retry
+        a.jcc(E, mainLoop);
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.movImm(RAX, 3);
+        a.syscall();
+        hstr(RDI, sReadDirFail);
+        a.mov(RSI, Mem::at(RBP, -8));
+        a.mov(RDX, Mem::at(RBP, -88));
+        a.call("h_rt_io_err_errno");
+        a.jmp(ret);
+        a.bind(done);
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.mov(RDI, Mem::at(RBP, -32));
+        a.call("h_rt_io_sort_strings");
+        a.mov(RSI, Mem::at(RBP, -32));
+        a.movImm(RDI, 0);
+        a.call("h_rt_io_make_block");
+        a.jmp(ret);
+        a.bind(openFail);
+        a.neg(RAX);
+        St(-88, RAX);
+        hstr(RDI, sCannotOpenDir);
+        a.mov(RSI, Mem::at(RBP, -8));
+        a.mov(RDX, Mem::at(RBP, -88));
+        a.call("h_rt_io_err_errno");
+        a.bind(ret);
+        epilogue();
+    }
+
+    // =======================================================================
+    // Public: directory mutation
+    // =======================================================================
+
+    // h_rt_create_dir_all(RDI=path String) -> Result<Unit,String>
+    {
+        a.bind("h_rt_create_dir_all");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 256);
+        St(-8, RDI);
+        a.mov(R8, Mem::at(RDI, -8));
+        std::string emptyFail = newLbl("xcda_empty");
+        std::string loop = newLbl("xcda_loop");
+        std::string isSlash = newLbl("xcda_slash");
+        std::string next = newLbl("xcda_next");
+        std::string process = newLbl("xcda_proc");
+        std::string done = newLbl("xcda_done");
+        std::string fail = newLbl("xcda_fail");
+        std::string mkOk = newLbl("xcda_mkok");
+        std::string mkFailRestore = newLbl("xcda_mkfailrestore");
+        std::string statFail = newLbl("xcda_statfail");
+        std::string ep = newLbl("xcda_ret");
+        a.test(R8, R8);
+        a.jcc(E, emptyFail);
+        a.call("h_rt_io_to_cstr");
+        St(-16, RAX);
+        a.mov(R8, Mem::at(RBP, -8));
+        a.mov(R8, Mem::at(R8, -8));
+        St(-24, R8);  // len
+        a.movImm(R8, 0);
+        St(-32, R8);  // i
+        a.bind(loop);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.mov(R9, Mem::at(RBP, -24));
+        a.cmp(R8, R9);
+        a.jcc(AE, done);
+        a.mov(R10, Mem::at(RBP, -8));
+        a.add(R10, R8);
+        a.ldrb(RCX, Mem::at(R10, 0));
+        a.cmpImm(RCX, 47);
+        a.jcc(E, isSlash);
+        a.mov(R11, R8);
+        a.inc(R11);
+        a.cmp(R11, R9);
+        a.jcc(NE, next);
+        a.mov(R11, R9);
+        St(-40, R11);
+        a.jmp(process);
+        a.bind(isSlash);
+        St(-40, R8);
+        a.bind(process);
+        a.mov(R11, Mem::at(RBP, -40));
+        a.test(R11, R11);
+        a.jcc(E, next);
+        a.mov(R10, Mem::at(RBP, -16));
+        a.add(R10, R11);
+        a.ldrb(R8, Mem::at(R10, 0));
+        St(-48, R8);
+        a.xor_(R9, R9);
+        a.strb(R9, R10, 0);
+        a.movImm(RDI, -100);
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.movImm(RDX, 511);
+        a.movImm(RAX, 258);  // mkdirat
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(NS, mkOk);
+        a.neg(RAX);
+        St(-56, RAX);
+        a.cmpImm(RAX, 17);
+        a.jcc(NE, mkFailRestore);
+        a.movImm(RDI, -100);
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.lea(RDX, Mem::at(RBP, -256));
+        a.movImm(R10, 0);
+        a.movImm(RAX, 262);
+        a.syscall();
+        a.mov(R10, Mem::at(RBP, -16));
+        a.mov(R11, Mem::at(RBP, -40));
+        a.add(R10, R11);
+        a.mov(R8, Mem::at(RBP, -48));
+        a.strb(R8, R10, 0);
+        a.test(RAX, RAX);
+        a.jcc(S, statFail);
+        a.mov32(R8, Mem::at(RBP, -232));  // st_mode
+        a.andImm(R8, 0xF000);
+        a.cmpImm(R8, 0x4000);
+        a.jcc(E, next);
+        a.movImm(R8, 17);
+        St(-56, R8);
+        a.jmp(fail);
+        a.bind(mkOk);
+        a.mov(R10, Mem::at(RBP, -16));
+        a.mov(R11, Mem::at(RBP, -40));
+        a.add(R10, R11);
+        a.mov(R8, Mem::at(RBP, -48));
+        a.strb(R8, R10, 0);
+        a.jmp(next);
+        a.bind(mkFailRestore);
+        a.mov(R10, Mem::at(RBP, -16));
+        a.mov(R11, Mem::at(RBP, -40));
+        a.add(R10, R11);
+        a.mov(R8, Mem::at(RBP, -48));
+        a.strb(R8, R10, 0);
+        a.jmp(fail);
+        a.bind(statFail);
+        a.neg(RAX);
+        St(-56, RAX);
+        a.jmp(fail);
+        a.bind(next);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.inc(R8);
+        St(-32, R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.movImm(RDI, 0);
+        a.movImm(RSI, 0);
+        a.call("h_rt_io_make_block");
+        a.jmp(ep);
+        a.bind(emptyFail);
+        a.movImm(R8, 2);
+        St(-56, R8);
+        a.bind(fail);
+        hstr(RDI, sCreateDirFail);
+        a.mov(RSI, Mem::at(RBP, -8));
+        a.mov(RDX, Mem::at(RBP, -56));
+        a.call("h_rt_io_err_errno");
+        a.bind(ep);
+        epilogue();
+    }
+
+    // h_rt_remove_dir_all(RDI=path String) -> Result<Unit,String>
+    {
+        a.bind("h_rt_remove_dir_all");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 96);
+        {
+            // Strip trailing '/' characters (except for the root itself) so
+            // a symlink path like "link/" is not resolved through the trailing
+            // slash and the symlink itself is unlinked (never followed).
+            std::string trimLoop = newLbl("xrda_trim");
+            std::string trimDone = newLbl("xrda_trimdone");
+            std::string trimUse = newLbl("xrda_trimuse");
+            a.mov(R8, Mem::at(RDI, -8));
+            a.cmpImm(R8, 1);
+            a.jcc(LE, trimUse);
+            a.mov(R9, R8);
+            a.bind(trimLoop);
+            a.cmpImm(R9, 1);
+            a.jcc(LE, trimDone);
+            a.mov(RAX, RDI);
+            a.add(RAX, R9);
+            a.ldrb(R10, Mem::at(RAX, -1));
+            a.cmpImm(R10, 47);
+            a.jcc(NE, trimDone);
+            a.dec(R9);
+            a.jmp(trimLoop);
+            a.bind(trimDone);
+            a.cmp(R9, R8);
+            a.jcc(E, trimUse);
+            a.mov(RSI, R9);
+            a.call("h_rt_str_from_buf");
+            a.mov(RDI, RAX);
+            a.bind(trimUse);
+        }
+        St(-8, RDI);
+        a.mov(R8, Mem::at(RDI, -8));
+        std::string okLabel = newLbl("xrda_ok");
+        std::string openFail = newLbl("xrda_openfail");
+        std::string unlinkFile = newLbl("xrda_unlinkfile");
+        std::string fail = newLbl("xrda_fail");
+        std::string retResult = newLbl("xrda_retres");
+        std::string loop = newLbl("xrda_loop");
+        std::string afterLoop = newLbl("xrda_after");
+        std::string ep = newLbl("xrda_ret");
+        a.test(R8, R8);
+        a.jcc(E, okLabel);
+        a.call("h_rt_io_to_cstr");
+        St(-16, RAX);
+        a.movImm(RDI, -100);
+        a.mov(RSI, RAX);
+        a.movImm(RDX, 0xB0000);  // O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW
+        a.movImm(R10, 0);
+        a.movImm(RAX, 257);
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, openFail);
+        a.mov(RDI, RAX);
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.call("h_rt_read_dir");
+        a.mov(R8, Mem::at(RAX, 0));
+        a.test(R8, R8);
+        a.jcc(NE, retResult);
+        a.mov(R8, Mem::at(RAX, 8));
+        St(-24, R8);  // array
+        a.mov(R8, Mem::at(R8, 0));
+        St(-32, R8);  // len
+        a.movImm(R8, 0);
+        St(-40, R8);  // i
+        a.bind(loop);
+        a.mov(R8, Mem::at(RBP, -40));
+        a.mov(R9, Mem::at(RBP, -32));
+        a.cmp(R8, R9);
+        a.jcc(AE, afterLoop);
+        a.mov(R10, Mem::at(RBP, -24));
+        a.addImm(R10, 16);
+        a.mov(RSI, Mem::indexed(R10, R8, 8, 0));
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.call("h_rt_io_join_path");
+        a.mov(RDI, RAX);
+        a.call("h_rt_remove_dir_all");
+        a.mov(R8, Mem::at(RAX, 0));
+        a.test(R8, R8);
+        a.jcc(NE, retResult);
+        a.mov(R8, Mem::at(RBP, -40));
+        a.inc(R8);
+        St(-40, R8);
+        a.jmp(loop);
+        a.bind(afterLoop);
+        a.movImm(RDI, -100);
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.movImm(RDX, 0x200);
+        a.movImm(RAX, 263);  // unlinkat
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(NS, okLabel);
+        a.neg(RAX);
+        St(-64, RAX);
+        a.cmpImm(RAX, 2);
+        a.jcc(E, okLabel);
+        a.jmp(fail);
+        a.bind(openFail);
+        a.neg(RAX);
+        St(-64, RAX);
+        a.cmpImm(RAX, 2);
+        a.jcc(E, okLabel);
+        a.cmpImm(RAX, 20);
+        a.jcc(E, unlinkFile);
+        a.cmpImm(RAX, 40);
+        a.jcc(E, unlinkFile);
+        a.jmp(fail);
+        a.bind(unlinkFile);
+        a.movImm(RDI, -100);
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.xor_(RDX, RDX);
+        a.movImm(RAX, 263);
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(NS, okLabel);
+        a.neg(RAX);
+        St(-64, RAX);
+        a.cmpImm(RAX, 2);
+        a.jcc(E, okLabel);
+        a.bind(fail);
+        hstr(RDI, sRemoveFail);
+        a.mov(RSI, Mem::at(RBP, -8));
+        a.mov(RDX, Mem::at(RBP, -64));
+        a.call("h_rt_io_err_errno");
+        a.jmp(ep);
+        a.bind(okLabel);
+        a.movImm(RDI, 0);
+        a.movImm(RSI, 0);
+        a.call("h_rt_io_make_block");
+        a.jmp(ep);
+        a.bind(retResult);
+        a.bind(ep);
+        epilogue();
+    }
+
+    // h_rt_remove_file(RDI=path String) -> Result<Unit,String>
+    {
+        a.bind("h_rt_remove_file");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        St(-8, RDI);
+        a.call("h_rt_io_to_cstr");
+        St(-16, RAX);
+        a.movImm(RDI, -100);
+        a.mov(RSI, RAX);
+        a.xor_(RDX, RDX);
+        a.movImm(RAX, 263);  // unlinkat
+        a.syscall();
+        std::string ok = newLbl("xrmf_ok");
+        std::string done = newLbl("xrmf_done");
+        a.test(RAX, RAX);
+        a.jcc(NS, ok);
+        a.neg(RAX);
+        St(-24, RAX);
+        hstr(RDI, sRemoveFileFail);
+        a.mov(RSI, Mem::at(RBP, -8));
+        a.mov(RDX, Mem::at(RBP, -24));
+        a.call("h_rt_io_err_errno");
+        a.jmp(done);
+        a.bind(ok);
+        a.movImm(RDI, 0);
+        a.movImm(RSI, 0);
+        a.call("h_rt_io_make_block");
+        a.bind(done);
+        epilogue();
+    }
+
+    // h_rt_create_dir(RDI=path String) -> Result<Unit,String>
+    {
+        a.bind("h_rt_create_dir");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 32);
+        St(-8, RDI);
+        a.call("h_rt_io_to_cstr");
+        St(-16, RAX);
+        a.movImm(RDI, -100);
+        a.mov(RSI, RAX);
+        a.movImm(RDX, 511);
+        a.movImm(RAX, 258);
+        a.syscall();
+        std::string ok = newLbl("xmkd_ok");
+        std::string done = newLbl("xmkd_done");
+        a.test(RAX, RAX);
+        a.jcc(NS, ok);
+        a.neg(RAX);
+        St(-24, RAX);
+        hstr(RDI, sCreateDirFail);
+        a.mov(RSI, Mem::at(RBP, -8));
+        a.mov(RDX, Mem::at(RBP, -24));
+        a.call("h_rt_io_err_errno");
+        a.jmp(done);
+        a.bind(ok);
+        a.movImm(RDI, 0);
+        a.movImm(RSI, 0);
+        a.call("h_rt_io_make_block");
+        a.bind(done);
+        epilogue();
+    }
+
+    // h_rt_chmod(RDI=path, RSI=mode) -> Result<Unit,String>
+    {
+        a.bind("h_rt_chmod");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 48);
+        St(-8, RDI);
+        St(-16, RSI);
+        a.call("h_rt_io_to_cstr");
+        St(-24, RAX);
+        a.movImm(RDI, -100);
+        a.mov(RSI, RAX);
+        a.mov(RDX, Mem::at(RBP, -16));
+        a.movImm(R10, 0);
+        a.movImm(RAX, 268);  // fchmodat
+        a.syscall();
+        std::string ok = newLbl("xchm_ok");
+        std::string done = newLbl("xchm_done");
+        a.test(RAX, RAX);
+        a.jcc(NS, ok);
+        a.neg(RAX);
+        St(-32, RAX);
+        hstr(RDI, sChmodFail);
+        a.mov(RSI, Mem::at(RBP, -8));
+        a.mov(RDX, Mem::at(RBP, -32));
+        a.call("h_rt_io_err_errno");
+        a.jmp(done);
+        a.bind(ok);
+        a.movImm(RDI, 0);
+        a.movImm(RSI, 0);
+        a.call("h_rt_io_make_block");
+        a.bind(done);
+        epilogue();
+    }
+
+    // =======================================================================
+    // Public: working directory, canonical paths, executable, misc
+    // =======================================================================
+
+    // h_rt_cwd() -> String (empty on failure)
+    {
+        a.bind("h_rt_cwd");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        a.movImm(RDI, 4096);
+        a.call("h_rt_alloc");
+        St(-8, RAX);
+        a.movImm(R8, 4096);
+        St(-16, R8);
+        std::string loop = newLbl("xcwd_loop");
+        std::string ok = newLbl("xcwd_ok");
+        std::string fail = newLbl("xcwd_fail");
+        std::string scan = newLbl("xcwd_scan");
+        std::string found = newLbl("xcwd_found");
+        a.bind(loop);
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.movImm(RAX, 79);  // getcwd
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(NS, ok);
+        a.neg(RAX);
+        St(-24, RAX);
+        a.cmpImm(RAX, 34);  // ERANGE
+        a.jcc(NE, fail);
+        a.mov(R8, Mem::at(RBP, -16));
+        a.movImm(R9, 0x100000);
+        a.cmp(R8, R9);
+        a.jcc(AE, fail);
+        a.shlImm(R8, 1);
+        St(-16, R8);
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.mov(RSI, R8);
+        a.call("h_rt_realloc");
+        St(-8, RAX);
+        a.jmp(loop);
+        a.bind(ok);
+        a.xor_(R8, R8);
+        a.bind(scan);
+        a.mov(R9, Mem::at(RBP, -8));
+        a.add(R9, R8);
+        a.ldrb(R10, Mem::at(R9, 0));
+        a.test(R10, R10);
+        a.jcc(E, found);
+        a.inc(R8);
+        a.jmp(scan);
+        a.bind(found);
+        a.mov(RDI, Mem::at(RBP, -8));
+        a.mov(RSI, R8);
+        a.call("h_rt_str_from_buf");
+        epilogue();
+        a.bind(fail);
+        a.xor_(RDI, RDI);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_str_from_buf");
+        epilogue();
+    }
+
+    // h_rt_canonical_path(RDI=path String) -> Result<String,String>
+    {
+        a.bind("h_rt_canonical_path");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 96);
+        St(-8, RDI);
+        a.call("h_rt_io_to_cstr");
+        St(-16, RAX);
+        a.movImm(RDI, -100);
+        a.mov(RSI, RAX);
+        a.movImm(RDX, 0x280000);  // O_PATH|O_CLOEXEC
+        a.movImm(R10, 0);
+        a.movImm(RAX, 257);
+        a.syscall();
+        std::string openFail = newLbl("xcan_openfail");
+        std::string readFail = newLbl("xcan_readfail");
+        std::string tooLong = newLbl("xcan_toolong");
+        std::string loop = newLbl("xcan_loop");
+        std::string gotLen = newLbl("xcan_gotlen");
+        std::string fail = newLbl("xcan_fail");
+        std::string ep = newLbl("xcan_ret");
+        a.test(RAX, RAX);
+        a.jcc(S, openFail);
+        St(-24, RAX);  // fd
+        a.mov(RDI, RAX);
+        a.call("h_rt_i64_to_str");
+        a.mov(RSI, RAX);
+        hstr(RDI, sProcFd);
+        a.call("h_rt_str_concat");
+        St(-32, RAX);  // link H string
+        a.mov(RDI, RAX);
+        a.call("h_rt_io_to_cstr");
+        St(-40, RAX);  // link C string
+        a.movImm(R8, 4096);
+        St(-56, R8);
+        a.mov(RDI, R8);
+        a.call("h_rt_alloc");
+        St(-48, RAX);
+        a.bind(loop);
+        a.movImm(RDI, -100);
+        a.mov(RSI, Mem::at(RBP, -40));
+        a.mov(RDX, Mem::at(RBP, -48));
+        a.mov(R10, Mem::at(RBP, -56));
+        a.movImm(RAX, 267);  // readlinkat
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, readFail);
+        a.mov(R8, Mem::at(RBP, -56));
+        a.cmp(RAX, R8);
+        a.jcc(B, gotLen);
+        a.movImm(R9, 0x100000);
+        a.cmp(R8, R9);
+        a.jcc(AE, tooLong);
+        a.shlImm(R8, 1);
+        St(-56, R8);
+        a.mov(RDI, Mem::at(RBP, -48));
+        a.mov(RSI, R8);
+        a.call("h_rt_realloc");
+        St(-48, RAX);
+        a.jmp(loop);
+        a.bind(gotLen);
+        St(-64, RAX);
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.mov(RDI, Mem::at(RBP, -48));
+        a.mov(RSI, Mem::at(RBP, -64));
+        a.call("h_rt_str_from_buf");
+        a.mov(RSI, RAX);
+        a.movImm(RDI, 0);
+        a.call("h_rt_io_make_block");
+        a.jmp(ep);
+        a.bind(readFail);
+        a.neg(RAX);
+        St(-72, RAX);
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.jmp(fail);
+        a.bind(tooLong);
+        a.mov(RDI, Mem::at(RBP, -24));
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.movImm(R8, 36);
+        St(-72, R8);
+        a.jmp(fail);
+        a.bind(openFail);
+        a.neg(RAX);
+        St(-72, RAX);
+        a.bind(fail);
+        hstr(RDI, sResolveFail);
+        a.mov(RSI, Mem::at(RBP, -8));
+        a.mov(RDX, Mem::at(RBP, -72));
+        a.call("h_rt_io_err_errno");
+        a.bind(ep);
+        epilogue();
+    }
+
+    // h_rt_self_exe_path() -> String (empty on failure)
+    {
+        a.bind("h_rt_self_exe_path");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        a.movImm(R8, 4096);
+        St(-8, R8);
+        a.mov(RDI, R8);
+        a.call("h_rt_alloc");
+        St(-16, RAX);
+        std::string loop = newLbl("xsep_loop");
+        std::string got = newLbl("xsep_got");
+        std::string fail = newLbl("xsep_fail");
+        a.bind(loop);
+        a.movImm(RDI, -100);
+        hstr(RSI, sProcExe);
+        a.mov(RDX, Mem::at(RBP, -16));
+        a.mov(R10, Mem::at(RBP, -8));
+        a.movImm(RAX, 267);
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, fail);
+        St(-24, RAX);
+        a.mov(R8, Mem::at(RBP, -8));
+        a.cmp(RAX, R8);
+        a.jcc(B, got);
+        a.movImm(R9, 0x100000);
+        a.cmp(R8, R9);
+        a.jcc(AE, fail);
+        a.shlImm(R8, 1);
+        St(-8, R8);
+        a.mov(RDI, Mem::at(RBP, -16));
+        a.mov(RSI, R8);
+        a.call("h_rt_realloc");
+        St(-16, RAX);
+        a.jmp(loop);
+        a.bind(got);
+        a.mov(RDI, Mem::at(RBP, -16));
+        a.mov(RSI, Mem::at(RBP, -24));
+        a.call("h_rt_str_from_buf");
+        epilogue();
+        a.bind(fail);
+        a.xor_(RDI, RDI);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_str_from_buf");
+        epilogue();
+    }
+
+    // h_rt_temp_dir() -> String (TMPDIR if set and non-empty, else "/tmp")
+    {
+        a.bind("h_rt_temp_dir");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 16);
+        hstr(RDI, sTmpdirName);
+        a.call("h_rt_io_env_value_cstr");
+        std::string fallback = newLbl("xtd_fallback");
+        a.test(RAX, RAX);
+        a.jcc(E, fallback);
+        a.ldrb(R8, Mem::at(RAX, 0));
+        a.test(R8, R8);
+        a.jcc(E, fallback);
+        a.mov(RDI, RAX);
+        a.call("h_rt_cstr_to_str");
+        epilogue();
+        a.bind(fallback);
+        hstr(RAX, sSlashTmp);
+        epilogue();
+    }
+
+    // h_rt_process_id() -> Int
+    {
+        a.bind("h_rt_process_id");
+        a.movImm(RAX, 39);
+        a.syscall();
+        a.ret();
+    }
+
+    // h_rt_read_stdin(RDI=max Int) -> String
+    {
+        a.bind("h_rt_read_stdin");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 64);
+        std::string empty = newLbl("xrs_empty");
+        std::string loop = newLbl("xrs_loop");
+        std::string space = newLbl("xrs_space");
+        std::string got = newLbl("xrs_got");
+        std::string done = newLbl("xrs_done");
+        a.test(RDI, RDI);
+        a.jcc(LE, empty);
+        St(-8, RDI);  // max
+        a.mov(R8, RDI);
+        a.movImm(R9, 4096);
+        a.cmp(R8, R9);
+        a.cmov(B, R9, R8);  // if max < 4096 -> max else 4096
+        St(-24, R9);        // cap
+        a.mov(RDI, R9);
+        a.call("h_rt_alloc");
+        St(-16, RAX);  // buf
+        a.movImm(R8, 0);
+        St(-32, R8);  // total
+        a.bind(loop);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.mov(R9, Mem::at(RBP, -8));
+        a.cmp(R8, R9);
+        a.jcc(AE, done);
+        a.mov(R9, Mem::at(RBP, -24));
+        a.cmp(R8, R9);
+        a.jcc(B, space);
+        // grow cap = min(cap*2, max)
+        a.mov(R10, R9);
+        a.shlImm(R10, 1);
+        a.mov(R11, Mem::at(RBP, -8));
+        a.cmp(R10, R11);
+        a.cmov(A, R10, R11);
+        St(-24, R10);
+        a.mov(RDI, Mem::at(RBP, -16));
+        a.mov(RSI, R10);
+        a.call("h_rt_realloc");
+        St(-16, RAX);
+        a.bind(space);
+        a.xor_(RDI, RDI);
+        a.mov(RSI, Mem::at(RBP, -16));
+        a.mov(R8, Mem::at(RBP, -32));
+        a.add(RSI, R8);
+        a.mov(R9, Mem::at(RBP, -24));
+        a.mov(RDX, R9);
+        a.sub(RDX, R8);
+        a.xor_(RAX, RAX);  // read
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(G, got);
+        a.jcc(E, done);
+        a.neg(RAX);
+        a.cmpImm(RAX, 4);
+        a.jcc(E, loop);
+        a.jmp(done);
+        a.bind(got);
+        a.mov(R8, Mem::at(RBP, -32));
+        a.add(R8, RAX);
+        St(-32, R8);
+        a.jmp(loop);
+        a.bind(done);
+        a.mov(RDI, Mem::at(RBP, -16));
+        a.mov(RSI, Mem::at(RBP, -32));
+        a.call("h_rt_str_from_buf");
+        epilogue();
+        a.bind(empty);
+        a.xor_(RDI, RDI);
+        a.xor_(RSI, RSI);
+        a.call("h_rt_str_from_buf");
+        epilogue();
+    }
+
+    // =======================================================================
+    // Public: subprocess with inherited stdio (run_inherit)
+    // =======================================================================
+    {
+        a.bind("h_rt_run_inherit");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 128);
+        const int S_CMD = -8, S_ARGS = -16, S_CMDCSTR = -24, S_CMDLEN = -32,
+                  S_ARGV = -40, S_FALLBACK = -48, S_CAND = -56, S_ENVP = -64,
+                  S_FDS = -72, S_PID = -80, S_STATUS = -88, S_ERRBUF = -96,
+                  S_NREAD = -104, S_ERRNO = -112;
+        St(S_CMD, RDI);
+        St(S_ARGS, RSI);
+        a.mov(R8, Mem::at(RDI, -8));
+        St(S_CMDLEN, R8);
+        a.call("h_rt_io_get_envp");
+        St(S_ENVP, RAX);
+        a.mov(RDI, Mem::at(RBP, S_CMD));
+        a.call("h_rt_io_to_cstr");
+        St(S_CMDCSTR, RAX);
+        a.mov(RDI, Mem::at(RBP, S_CMDCSTR));
+        a.mov(RSI, Mem::at(RBP, S_ARGS));
+        a.call("h_rt_io_build_argv");
+        St(S_ARGV, RAX);
+        a.mov(RDI, Mem::at(RBP, S_ARGV));
+        a.mov(R8, Mem::at(RBP, S_ARGS));
+        a.mov(RSI, Mem::at(R8, 0));
+        a.call("h_rt_io_build_shell_argv");
+        St(S_FALLBACK, RAX);
+        a.mov(RDI, Mem::at(RBP, S_CMDCSTR));
+        a.mov(RSI, Mem::at(RBP, S_CMDLEN));
+        a.call("h_rt_io_build_candidates");
+        St(S_CAND, RAX);
+        std::string pipeFail = newLbl("xri_pipefail");
+        std::string forkFail = newLbl("xri_forkfail");
+        std::string child = newLbl("xri_child");
+        std::string readLoop = newLbl("xri_read");
+        std::string readPos = newLbl("xri_readpos");
+        std::string readDone = newLbl("xri_readdone");
+        std::string waitLoop = newLbl("xri_wait");
+        std::string waitDone = newLbl("xri_waitdone");
+        std::string execOk = newLbl("xri_execok");
+        std::string execOther = newLbl("xri_execother");
+        std::string signaled = newLbl("xri_sig");
+        std::string makeOk = newLbl("xri_makeok");
+        std::string ep = newLbl("xri_ret");
+        a.lea(RDI, Mem::at(RBP, S_FDS));
+        a.movImm(RSI, 0x80000);
+        a.movImm(RAX, 293);  // pipe2
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, pipeFail);
+        a.movImm(RDI, 17);  // SIGCHLD
+        a.xor_(RSI, RSI);
+        a.xor_(RDX, RDX);
+        a.xor_(R10, R10);
+        a.xor_(R8, R8);
+        a.movImm(RAX, 56);  // clone
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, forkFail);
+        a.jcc(E, child);
+        // ---------------- parent ----------------
+        St(S_PID, RAX);
+        a.mov32(RDI, Mem::at(RBP, S_FDS + 4));
+        a.movImm(RAX, 3);
+        a.syscall();  // close write end
+        a.movImm(R8, 0);
+        St(S_NREAD, R8);
+        a.bind(readLoop);
+        a.mov32(RDI, Mem::at(RBP, S_FDS));
+        a.lea(RSI, Mem::at(RBP, S_ERRBUF));
+        a.mov(R8, Mem::at(RBP, S_NREAD));
+        a.add(RSI, R8);
+        a.movImm(RDX, 4);
+        a.sub(RDX, R8);
+        a.xor_(RAX, RAX);
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(G, readPos);
+        a.jcc(E, readDone);
+        a.neg(RAX);
+        a.cmpImm(RAX, 4);
+        a.jcc(E, readLoop);
+        a.jmp(readDone);
+        a.bind(readPos);
+        a.mov(R8, Mem::at(RBP, S_NREAD));
+        a.add(R8, RAX);
+        St(S_NREAD, R8);
+        a.cmpImm(R8, 4);
+        a.jcc(B, readLoop);
+        a.bind(readDone);
+        a.mov32(RDI, Mem::at(RBP, S_FDS));
+        a.movImm(RAX, 3);
+        a.syscall();  // close read end
+        a.bind(waitLoop);
+        a.mov(RDI, Mem::at(RBP, S_PID));
+        a.lea(RSI, Mem::at(RBP, S_STATUS));
+        a.xor_(RDX, RDX);
+        a.xor_(R10, R10);
+        a.movImm(RAX, 61);  // wait4
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(NS, waitDone);
+        a.neg(RAX);
+        a.cmpImm(RAX, 4);
+        a.jcc(E, waitLoop);
+        St(S_ERRNO, RAX);
+        hstr(RDI, sWaitPrefix);
+        a.mov(RSI, Mem::at(RBP, S_ERRNO));
+        a.call("h_rt_io_make_errno1");
+        a.jmp(ep);
+        a.bind(waitDone);
+        a.mov(R8, Mem::at(RBP, S_NREAD));
+        a.test(R8, R8);
+        a.jcc(E, execOk);
+        // exec failed: 4-byte errno was written by the child.
+        a.mov32(R8, Mem::at(RBP, S_ERRBUF));
+        St(S_ERRNO, R8);
+        a.cmpImm(R8, 2);
+        a.jcc(NE, execOther);
+        hstr(RDI, sCmdNotFound);
+        a.mov(RSI, Mem::at(RBP, S_CMD));
+        a.call("h_rt_io_make_err2");
+        a.jmp(ep);
+        a.bind(execOther);
+        hstr(RDI, sExecFail);
+        a.mov(RSI, Mem::at(RBP, S_CMD));
+        a.mov(RDX, Mem::at(RBP, S_ERRNO));
+        a.call("h_rt_io_err_errno");
+        a.jmp(ep);
+        a.bind(execOk);
+        a.mov(R9, Mem::at(RBP, S_STATUS));
+        a.mov(R11, R9);
+        a.andImm(R11, 0x7f);
+        a.test(R11, R11);
+        a.jcc(NE, signaled);
+        a.mov(R8, R9);
+        a.shrImm(R8, 8);
+        a.andImm(R8, 0xff);
+        a.jmp(makeOk);
+        a.bind(signaled);
+        a.mov(R8, R11);
+        a.addImm(R8, 128);
+        a.bind(makeOk);
+        a.mov(RSI, R8);
+        a.movImm(RDI, 0);
+        a.call("h_rt_io_make_block");
+        a.jmp(ep);
+        a.bind(pipeFail);
+        a.neg(RAX);
+        St(S_ERRNO, RAX);
+        hstr(RDI, sPipePrefix);
+        a.mov(RSI, Mem::at(RBP, S_ERRNO));
+        a.call("h_rt_io_make_errno1");
+        a.jmp(ep);
+        a.bind(forkFail);
+        a.neg(RAX);
+        St(S_ERRNO, RAX);
+        a.mov32(RDI, Mem::at(RBP, S_FDS));
+        a.movImm(RAX, 3);
+        a.syscall();
+        a.mov32(RDI, Mem::at(RBP, S_FDS + 4));
+        a.movImm(RAX, 3);
+        a.syscall();
+        hstr(RDI, sForkPrefix);
+        a.mov(RSI, Mem::at(RBP, S_ERRNO));
+        a.call("h_rt_io_make_errno1");
+        a.jmp(ep);
+        // ---------------- child ----------------
+        a.bind(child);
+        a.mov32(RDI, Mem::at(RBP, S_FDS));
+        a.movImm(RAX, 3);
+        a.syscall();  // close read end
+        {
+            std::string execLoop = newLbl("xri_cexec");
+            std::string execNext = newLbl("xri_cnext");
+            std::string shellTry = newLbl("xri_cshell");
+            std::string fbEnoent = newLbl("xri_cfbenoent");
+            std::string recShell = newLbl("xri_crecshell");
+            std::string execAllFail = newLbl("xri_cfail");
+            std::string haveReport = newLbl("xri_chave");
+            a.mov(R12, Mem::at(RBP, S_CAND));
+            a.mov(R13, Mem::at(RBP, S_ARGV));
+            a.mov(R14, Mem::at(RBP, S_ENVP));
+            a.mov(R15, Mem::at(RBP, S_FALLBACK));
+            a.xor_(R8, R8);  // recorded non-ENOENT errno
+            a.bind(execLoop);
+            a.mov(RDI, Mem::at(R12, 0));
+            a.test(RDI, RDI);
+            a.jcc(E, execAllFail);
+            a.mov(RSI, R13);
+            a.mov(RDX, R14);
+            a.movImm(RAX, 59);
+            a.syscall();
+            a.mov(R9, RAX);
+            a.neg(R9);
+            a.cmpImm(R9, 8);  // ENOEXEC -> /bin/sh fallback
+            a.jcc(E, shellTry);
+            a.cmpImm(R9, 2);
+            a.jcc(E, execNext);
+            a.mov(R8, R9);
+            a.jmp(execNext);
+            a.bind(shellTry);
+            a.mov(R10, Mem::at(R12, 0));
+            a.mov(Mem::at(R15, 8), R10);
+            a.mov(RDI, Mem::at(R15, 0));
+            a.mov(RSI, R15);
+            a.mov(RDX, R14);
+            a.movImm(RAX, 59);
+            a.syscall();
+            a.mov(R9, RAX);
+            a.neg(R9);
+            a.cmpImm(R9, 2);
+            a.jcc(E, fbEnoent);
+            a.bind(recShell);
+            a.mov(R8, R9);
+            a.jmp(execNext);
+            a.bind(fbEnoent);
+            a.test(R8, R8);
+            a.jcc(NE, execNext);
+            a.movImm(R8, 8);
+            a.bind(execNext);
+            a.addImm(R12, 8);
+            a.jmp(execLoop);
+            a.bind(execAllFail);
+            a.test(R8, R8);
+            a.jcc(NE, haveReport);
+            a.movImm(R8, 2);
+            a.bind(haveReport);
+            a.mov32(Mem::at(RBP, S_ERRBUF), R8);
+            a.mov32(RDI, Mem::at(RBP, S_FDS + 4));
+            a.lea(RSI, Mem::at(RBP, S_ERRBUF));
+            a.movImm(RDX, 4);
+            a.movImm(RAX, 1);
+            a.syscall();
+            a.mov32(RDI, Mem::at(RBP, S_FDS + 4));
+            a.movImm(RAX, 3);
+            a.syscall();
+            a.movImm(RDI, 127);
+            a.movImm(RAX, 231);
+            a.syscall();
+            a.ud2();
+        }
+        a.bind(ep);
+        epilogue();
+    }
+
+    // =======================================================================
+    // Public: subprocess with pipes, cwd, stdin and timeout (capture_process)
+    // =======================================================================
+    {
+        a.bind("h_rt_capture_process");
+        a.push(RBP);
+        a.mov(RBP, RSP);
+        a.subImm(RSP, 496);
+        const int C_CMD = -8, C_ARGS = -16, C_CWD = -24, C_STDIN = -32, C_TIMEOUT = -40,
+                  C_CMDCSTR = -48, C_CMDLEN = -56, C_ARGV = -64, C_FALLBACK = -72,
+                  C_CAND = -80, C_ENVP = -88, C_CWDCSTR = -96, C_STDINPTR = -104,
+                  C_STDINLEN = -112, C_STDINOFF = -120, C_PID = -128, C_STATUS = -136,
+                  C_OUTBUF = -144, C_OUTLEN = -152, C_OUTCAP = -160, C_ERRBUF = -168,
+                  C_ERRLEN = -176, C_ERRCAP = -184, C_DEADLINE = -192, C_TIMEDOUT = -200,
+                  C_CHANBUF = -208, C_POLL = -240, C_TS = -256, C_ERRNO = -264,
+                  C_OUTSTR = -328, C_ERRSTR = -336, F_INR = -320, F_INW = -316,
+                  F_OUTR = -312, F_OUTW = -308, F_ERRR = -304, F_ERRW = -300,
+                  F_CHANR = -296, F_CHANW = -292, C_SIGSET = -344, C_SIGOLD = -352,
+                  C_SIGFLAG = -360, C_SAWEPIPE = -368, C_SIGINFO = -496;
+        St(C_CMD, RDI);
+        St(C_ARGS, RSI);
+        St(C_CWD, RDX);
+        St(C_STDIN, RCX);
+        St(C_TIMEOUT, R8);
+        a.movImm(R8, 0xFFFFFFFFULL);
+        for (int off = F_INR; off <= F_CHANW; off += 4) {
+            a.mov32(Mem::at(RBP, off), R8);
+        }
+        a.mov(RDI, Mem::at(RBP, C_CMD));
+        a.call("h_rt_io_to_cstr");
+        St(C_CMDCSTR, RAX);
+        a.mov(R8, Mem::at(RBP, C_CMD));
+        a.mov(R8, Mem::at(R8, -8));
+        St(C_CMDLEN, R8);
+        a.call("h_rt_io_get_envp");
+        St(C_ENVP, RAX);
+        a.mov(RDI, Mem::at(RBP, C_CMDCSTR));
+        a.mov(RSI, Mem::at(RBP, C_ARGS));
+        a.call("h_rt_io_build_argv");
+        St(C_ARGV, RAX);
+        a.mov(RDI, Mem::at(RBP, C_ARGV));
+        a.mov(R8, Mem::at(RBP, C_ARGS));
+        a.mov(RSI, Mem::at(R8, 0));
+        a.call("h_rt_io_build_shell_argv");
+        St(C_FALLBACK, RAX);
+        a.mov(RDI, Mem::at(RBP, C_CMDCSTR));
+        a.mov(RSI, Mem::at(RBP, C_CMDLEN));
+        a.call("h_rt_io_build_candidates");
+        St(C_CAND, RAX);
+        // cwd: empty means inherit
+        {
+            std::string have = newLbl("xcp_cwdhave");
+            std::string done = newLbl("xcp_cwddone");
+            a.mov(R8, Mem::at(RBP, C_CWD));
+            a.mov(R9, Mem::at(R8, -8));
+            a.test(R9, R9);
+            a.jcc(NE, have);
+            a.movImm(R8, 0);
+            St(C_CWDCSTR, R8);
+            a.jmp(done);
+            a.bind(have);
+            a.mov(RDI, R8);
+            a.call("h_rt_io_to_cstr");
+            St(C_CWDCSTR, RAX);
+            a.bind(done);
+        }
+        a.mov(R8, Mem::at(RBP, C_STDIN));
+        St(C_STDINPTR, R8);
+        a.mov(R9, Mem::at(R8, -8));
+        St(C_STDINLEN, R9);
+        a.movImm(R8, 0);
+        St(C_STDINOFF, R8);
+        // deadline
+        {
+            std::string none = newLbl("xcp_notimeout");
+            std::string done = newLbl("xcp_dldone");
+            a.mov(R8, Mem::at(RBP, C_TIMEOUT));
+            a.test(R8, R8);
+            a.jcc(LE, none);
+            a.movImm(RDI, 1);
+            a.call("h_rt_io_clock_ns");
+            a.mov(R8, RAX);
+            a.mov(R9, Mem::at(RBP, C_TIMEOUT));
+            a.movImm(R10, 1000000);
+            a.imul(R9, R10);
+            a.add(R9, R8);
+            St(C_DEADLINE, R9);
+            a.jmp(done);
+            a.bind(none);
+            a.movImm(R8, 0);
+            St(C_DEADLINE, R8);
+            a.bind(done);
+        }
+        a.movImm(R8, 0);
+        St(C_TIMEDOUT, R8);
+        St(C_SIGFLAG, R8);
+        St(C_SAWEPIPE, R8);
+
+        std::string cleanupPipe = newLbl("xcp_cleanpipe");
+        std::string cleanupFork = newLbl("xcp_cleanfork");
+        std::string ep = newLbl("xcp_ret");
+        auto loadFd = [&](int reg, int off) {
+            a.mov32(reg, Mem::at(RBP, off));
+            a.movsx32(reg, reg);
+        };
+        auto closeSlot = [&](int off) {
+            std::string skip = newLbl("xcp_cskip");
+            loadFd(R8, off);
+            a.test(R8, R8);
+            a.jcc(S, skip);
+            a.mov(RDI, R8);
+            a.movImm(RAX, 3);
+            a.syscall();
+            a.movImm(R8, 0xFFFFFFFFULL);
+            a.mov32(Mem::at(RBP, off), R8);
+            a.bind(skip);
+        };
+        auto closeAll = [&]() {
+            for (int off = F_INR; off <= F_CHANW; off += 4) closeSlot(off);
+        };
+        auto killTree = [&]() {
+            loadFd(RDI, C_PID);
+            a.neg(RDI);
+            a.movImm(RSI, 9);
+            a.movImm(RAX, 62);  // kill
+            a.syscall();
+            std::string ok = newLbl("xcp_killok");
+            a.test(RAX, RAX);
+            a.jcc(NS, ok);
+            loadFd(RDI, C_PID);
+            a.movImm(RSI, 9);
+            a.movImm(RAX, 62);
+            a.syscall();
+            a.bind(ok);
+        };
+        auto mkPipe = [&](int off) {
+            a.lea(RDI, Mem::at(RBP, off));
+            a.movImm(RSI, 0x80000);
+            a.movImm(RAX, 293);
+            a.syscall();
+            std::string ok = newLbl("xcp_pipeok");
+            a.test(RAX, RAX);
+            a.jcc(NS, ok);
+            a.neg(RAX);
+            St(C_ERRNO, RAX);
+            a.jmp(cleanupPipe);
+            a.bind(ok);
+        };
+        mkPipe(F_INR);
+        mkPipe(F_OUTR);
+        mkPipe(F_ERRR);
+        mkPipe(F_CHANR);
+
+        std::string child = newLbl("xcp_child");
+        a.movImm(RDI, 17);
+        a.xor_(RSI, RSI);
+        a.xor_(RDX, RDX);
+        a.xor_(R10, R10);
+        a.xor_(R8, R8);
+        a.movImm(RAX, 56);
+        a.syscall();
+        {
+            std::string ok = newLbl("xcp_forkok");
+            a.test(RAX, RAX);
+            a.jcc(NS, ok);
+            a.neg(RAX);
+            St(C_ERRNO, RAX);
+            a.jmp(cleanupFork);
+            a.bind(ok);
+        }
+        a.jcc(E, child);
+        // ---------------- parent ----------------
+        St(C_PID, RAX);
+        {
+            // Block SIGPIPE in this thread so that writing to the child's
+            // stdin pipe after it closed the read end returns EPIPE instead of
+            // killing the process. Restored in the epilogue; the child was
+            // forked before the mask change and is unaffected.
+            a.movImm(R8, 0x1000);  // SIGPIPE = 13 -> bit 12
+            St(C_SIGSET, R8);
+            a.xor_(RDI, RDI);  // SIG_BLOCK
+            a.lea(RSI, Mem::at(RBP, C_SIGSET));
+            a.lea(RDX, Mem::at(RBP, C_SIGOLD));
+            a.movImm(R10, 8);
+            a.movImm(RAX, 14);  // rt_sigprocmask
+            a.syscall();
+            std::string failed = newLbl("xcp_sigblockfail");
+            a.test(RAX, RAX);
+            a.jcc(S, failed);
+            a.movImm(R8, 1);
+            St(C_SIGFLAG, R8);
+            a.bind(failed);
+        }
+        closeSlot(F_INR);
+        closeSlot(F_OUTW);
+        closeSlot(F_ERRW);
+        closeSlot(F_CHANW);
+        // Read child setup report (blocking); 0 bytes = exec succeeded.
+        {
+            std::string loop = newLbl("xcp_chanloop");
+            std::string got = newLbl("xcp_changot");
+            std::string done = newLbl("xcp_chandone");
+            a.movImm(R8, 0);
+            St(C_ERRNO, R8);  // total read (temporary)
+            a.bind(loop);
+            loadFd(RDI, F_CHANR);
+            a.test(RDI, RDI);
+            a.jcc(S, done);
+            a.lea(RSI, Mem::at(RBP, C_CHANBUF));
+            a.mov(R8, Mem::at(RBP, C_ERRNO));
+            a.add(RSI, R8);
+            a.movImm(RDX, 8);
+            a.sub(RDX, R8);
+            a.xor_(RAX, RAX);
+            a.syscall();
+            a.test(RAX, RAX);
+            a.jcc(G, got);
+            a.jcc(E, done);
+            a.neg(RAX);
+            a.cmpImm(RAX, 4);
+            a.jcc(E, loop);
+            a.jmp(done);
+            a.bind(got);
+            a.mov(R8, Mem::at(RBP, C_ERRNO));
+            a.add(R8, RAX);
+            St(C_ERRNO, R8);
+            a.cmpImm(R8, 8);
+            a.jcc(B, loop);
+            a.bind(done);
+        }
+        closeSlot(F_CHANR);
+        std::string childErr = newLbl("xcp_childerr");
+        {
+            std::string after = newLbl("xcp_afterchan");
+            a.mov(R8, Mem::at(RBP, C_ERRNO));
+            a.test(R8, R8);
+            a.jcc(E, after);
+            a.jmp(childErr);
+            a.bind(after);
+        }
+        // Output buffers.
+        a.movImm(RDI, 4096);
+        a.call("h_rt_alloc");
+        St(C_OUTBUF, RAX);
+        a.movImm(RDI, 4096);
+        a.call("h_rt_alloc");
+        St(C_ERRBUF, RAX);
+        a.movImm(R8, 0);
+        St(C_OUTLEN, R8);
+        St(C_ERRLEN, R8);
+        a.movImm(R9, 4096);
+        St(C_OUTCAP, R9);
+        St(C_ERRCAP, R9);
+        {
+            std::string open = newLbl("xcp_stdinopen");
+            a.mov(R8, Mem::at(RBP, C_STDINLEN));
+            a.test(R8, R8);
+            a.jcc(NE, open);
+            closeSlot(F_INW);
+            a.bind(open);
+        }
+        // poll events: stdin POLLOUT, stdout/stderr POLLIN
+        a.movImm(R10, 4);
+        a.strh(R10, Mem::at(RBP, C_POLL + 4));
+        a.movImm(R10, 1);
+        a.strh(R10, Mem::at(RBP, C_POLL + 12));
+        a.strh(R10, Mem::at(RBP, C_POLL + 20));
+
+        std::string pollLoop = newLbl("xcp_poll");
+        std::string timeoutReached = newLbl("xcp_timeout");
+        std::string pollError = newLbl("xcp_pollerr");
+        std::string waitAndFinish = newLbl("xcp_waitfinish");
+        std::string finish = newLbl("xcp_finish");
+        a.bind(pollLoop);
+        loadFd(R8, F_INW);
+        a.mov32(Mem::at(RBP, C_POLL), R8);
+        loadFd(R8, F_OUTR);
+        a.mov32(Mem::at(RBP, C_POLL + 8), R8);
+        loadFd(R8, F_ERRR);
+        a.mov32(Mem::at(RBP, C_POLL + 16), R8);
+        a.xor_(R8, R8);
+        a.strh(R8, Mem::at(RBP, C_POLL + 6));
+        a.strh(R8, Mem::at(RBP, C_POLL + 14));
+        a.strh(R8, Mem::at(RBP, C_POLL + 22));
+        {
+            std::string noTimeout = newLbl("xcp_notimeout2");
+            std::string doPoll = newLbl("xcp_dopoll");
+            a.mov(R8, Mem::at(RBP, C_DEADLINE));
+            a.test(R8, R8);
+            a.jcc(E, noTimeout);
+            a.movImm(RDI, 1);
+            a.call("h_rt_io_clock_ns");
+            a.mov(R9, Mem::at(RBP, C_DEADLINE));
+            a.cmp(RAX, R9);
+            a.jcc(AE, timeoutReached);
+            a.mov(R10, R9);
+            a.sub(R10, RAX);  // remaining ns
+            a.mov(RAX, R10);
+            a.xor_(RDX, RDX);
+            a.movImm(R10, 1000000000);
+            a.div(R10);
+            St(C_TS, RAX);
+            St(C_TS + 8, RDX);
+            a.lea(RDX, Mem::at(RBP, C_TS));
+            a.jmp(doPoll);
+            a.bind(noTimeout);
+            a.xor_(RDX, RDX);
+            a.bind(doPoll);
+        }
+        a.lea(RDI, Mem::at(RBP, C_POLL));
+        a.movImm(RSI, 3);
+        a.xor_(R10, R10);
+        a.movImm(R8, 8);
+        a.movImm(RAX, 271);  // ppoll
+        a.syscall();
+        a.test(RAX, RAX);
+        a.jcc(S, pollError);
+        // ---- stdin writable ----
+        {
+            std::string inDone = newLbl("xcp_indone");
+            std::string inClose = newLbl("xcp_inclose");
+            std::string inWrote = newLbl("xcp_inwrote");
+            a.ldrh(R9, Mem::at(RBP, C_POLL + 6));
+            a.mov(R10, R9);
+            a.andImm(R10, 0x1C);
+            a.test(R10, R10);
+            a.jcc(E, inDone);
+            a.mov(R10, R9);
+            a.andImm(R10, 4);
+            a.test(R10, R10);
+            a.jcc(E, inClose);
+            loadFd(RDI, F_INW);
+            a.test(RDI, RDI);
+            a.jcc(S, inDone);
+            a.mov(R8, Mem::at(RBP, C_STDINOFF));
+            a.mov(R9, Mem::at(RBP, C_STDINLEN));
+            a.mov(RDX, R9);
+            a.sub(RDX, R8);
+            a.movImm(R10, 4096);
+            a.cmp(RDX, R10);
+            a.cmov(A, RDX, R10);
+            a.mov(RSI, Mem::at(RBP, C_STDINPTR));
+            a.add(RSI, R8);
+            a.movImm(RAX, 1);
+            a.syscall();
+            a.test(RAX, RAX);
+            a.jcc(G, inWrote);
+            a.cmpImm(RAX, -32);  // -EPIPE
+            std::string notEpipe = newLbl("xcp_notepipe");
+            a.jcc(NE, notEpipe);
+            a.movImm(R8, 1);
+            St(C_SAWEPIPE, R8);
+            a.bind(notEpipe);
+            a.jmp(inClose);
+            a.bind(inWrote);
+            a.mov(R8, Mem::at(RBP, C_STDINOFF));
+            a.add(R8, RAX);
+            St(C_STDINOFF, R8);
+            a.mov(R9, Mem::at(RBP, C_STDINLEN));
+            a.cmp(R8, R9);
+            a.jcc(B, inDone);
+            a.bind(inClose);
+            closeSlot(F_INW);
+            a.bind(inDone);
+        }
+        // ---- stdout readable ----
+        {
+            std::string outDone = newLbl("xcp_outdone");
+            std::string outSpace = newLbl("xcp_outspace");
+            std::string outGot = newLbl("xcp_outgot");
+            std::string outEof = newLbl("xcp_outeof");
+            a.ldrh(R9, Mem::at(RBP, C_POLL + 14));
+            a.mov(R10, R9);
+            a.andImm(R10, 0x19);
+            a.test(R10, R10);
+            a.jcc(E, outDone);
+            loadFd(R8, F_OUTR);
+            a.test(R8, R8);
+            a.jcc(S, outDone);
+            a.mov(R9, Mem::at(RBP, C_OUTLEN));
+            a.mov(R10, Mem::at(RBP, C_OUTCAP));
+            a.mov(R11, R10);
+            a.sub(R11, R9);
+            a.test(R11, R11);
+            a.jcc(NE, outSpace);
+            a.add(R10, R10);
+            St(C_OUTCAP, R10);
+            a.mov(RDI, Mem::at(RBP, C_OUTBUF));
+            a.mov(RSI, R10);
+            a.call("h_rt_realloc");
+            St(C_OUTBUF, RAX);
+            a.bind(outSpace);
+            loadFd(RDI, F_OUTR);
+            a.mov(RSI, Mem::at(RBP, C_OUTBUF));
+            a.mov(R9, Mem::at(RBP, C_OUTLEN));
+            a.add(RSI, R9);
+            a.mov(RDX, Mem::at(RBP, C_OUTCAP));
+            a.sub(RDX, R9);
+            a.xor_(RAX, RAX);
+            a.syscall();
+            a.test(RAX, RAX);
+            a.jcc(G, outGot);
+            a.jcc(E, outEof);
+            a.neg(RAX);
+            a.cmpImm(RAX, 4);
+            a.jcc(E, outDone);
+            a.jmp(outEof);
+            a.bind(outGot);
+            a.mov(R9, Mem::at(RBP, C_OUTLEN));
+            a.add(R9, RAX);
+            St(C_OUTLEN, R9);
+            a.jmp(outDone);
+            a.bind(outEof);
+            closeSlot(F_OUTR);
+            a.bind(outDone);
+        }
+        // ---- stderr readable ----
+        {
+            std::string errDone = newLbl("xcp_errdone");
+            std::string errSpace = newLbl("xcp_errspace");
+            std::string errGot = newLbl("xcp_errgot");
+            std::string errEof = newLbl("xcp_erreof");
+            a.ldrh(R9, Mem::at(RBP, C_POLL + 22));
+            a.mov(R10, R9);
+            a.andImm(R10, 0x19);
+            a.test(R10, R10);
+            a.jcc(E, errDone);
+            loadFd(R8, F_ERRR);
+            a.test(R8, R8);
+            a.jcc(S, errDone);
+            a.mov(R9, Mem::at(RBP, C_ERRLEN));
+            a.mov(R10, Mem::at(RBP, C_ERRCAP));
+            a.mov(R11, R10);
+            a.sub(R11, R9);
+            a.test(R11, R11);
+            a.jcc(NE, errSpace);
+            a.add(R10, R10);
+            St(C_ERRCAP, R10);
+            a.mov(RDI, Mem::at(RBP, C_ERRBUF));
+            a.mov(RSI, R10);
+            a.call("h_rt_realloc");
+            St(C_ERRBUF, RAX);
+            a.bind(errSpace);
+            loadFd(RDI, F_ERRR);
+            a.mov(RSI, Mem::at(RBP, C_ERRBUF));
+            a.mov(R9, Mem::at(RBP, C_ERRLEN));
+            a.add(RSI, R9);
+            a.mov(RDX, Mem::at(RBP, C_ERRCAP));
+            a.sub(RDX, R9);
+            a.xor_(RAX, RAX);
+            a.syscall();
+            a.test(RAX, RAX);
+            a.jcc(G, errGot);
+            a.jcc(E, errEof);
+            a.neg(RAX);
+            a.cmpImm(RAX, 4);
+            a.jcc(E, errDone);
+            a.jmp(errEof);
+            a.bind(errGot);
+            a.mov(R9, Mem::at(RBP, C_ERRLEN));
+            a.add(R9, RAX);
+            St(C_ERRLEN, R9);
+            a.jmp(errDone);
+            a.bind(errEof);
+            closeSlot(F_ERRR);
+            a.bind(errDone);
+        }
+        // Done when stdin write end and both read ends are closed.
+        loadFd(R8, F_INW);
+        a.test(R8, R8);
+        a.jcc(NS, pollLoop);
+        loadFd(R8, F_OUTR);
+        a.test(R8, R8);
+        a.jcc(NS, pollLoop);
+        loadFd(R8, F_ERRR);
+        a.test(R8, R8);
+        a.jcc(NS, pollLoop);
+        a.jmp(waitAndFinish);
+
+        // ---------------- normal completion ----------------
+        a.bind(waitAndFinish);
+        {
+            std::string waitLoop = newLbl("xcp_wait");
+            std::string waitDone = newLbl("xcp_waitdone");
+            std::string waitSig = newLbl("xcp_waitsig");
+            std::string waitHave = newLbl("xcp_waithave");
+            a.bind(waitLoop);
+            a.mov(RDI, Mem::at(RBP, C_PID));
+            a.lea(RSI, Mem::at(RBP, C_STATUS));
+            a.xor_(RDX, RDX);
+            a.xor_(R10, R10);
+            a.movImm(RAX, 61);
+            a.syscall();
+            a.test(RAX, RAX);
+            a.jcc(NS, waitDone);
+            a.neg(RAX);
+            a.cmpImm(RAX, 4);
+            a.jcc(E, waitLoop);
+            St(C_ERRNO, RAX);
+            closeAll();
+            hstr(RDI, sWaitPrefix);
+            a.mov(RSI, Mem::at(RBP, C_ERRNO));
+            a.call("h_rt_io_make_errno1");
+            a.jmp(ep);
+            a.bind(waitDone);
+            a.mov(R9, Mem::at(RBP, C_STATUS));
+            a.mov(R11, R9);
+            a.andImm(R11, 0x7f);
+            a.test(R11, R11);
+            a.jcc(NE, waitSig);
+            a.mov(R8, R9);
+            a.shrImm(R8, 8);
+            a.andImm(R8, 0xff);
+            a.jmp(waitHave);
+            a.bind(waitSig);
+            a.mov(R8, R11);
+            a.addImm(R8, 128);
+            a.bind(waitHave);
+            St(C_STATUS, R8);
+            a.movImm(R8, 0);
+            St(C_TIMEDOUT, R8);
+            a.jmp(finish);
+        }
+
+        // ---------------- poll error ----------------
+        a.bind(pollError);
+        {
+            a.neg(RAX);
+            St(C_ERRNO, RAX);
+            killTree();
+            std::string wl = newLbl("xcp_pwait");
+            std::string wd = newLbl("xcp_pwaitdone");
+            a.bind(wl);
+            a.mov(RDI, Mem::at(RBP, C_PID));
+            a.lea(RSI, Mem::at(RBP, C_STATUS));
+            a.xor_(RDX, RDX);
+            a.xor_(R10, R10);
+            a.movImm(RAX, 61);
+            a.syscall();
+            a.test(RAX, RAX);
+            a.jcc(NS, wd);
+            a.neg(RAX);
+            a.cmpImm(RAX, 4);
+            a.jcc(E, wl);
+            a.bind(wd);
+            closeAll();
+            hstr(RDI, sPollPrefix);
+            a.mov(RSI, Mem::at(RBP, C_ERRNO));
+            a.call("h_rt_io_make_errno1");
+            a.jmp(ep);
+        }
+
+        // ---------------- timeout: SIGKILL + wait + drain ----------------
+        a.bind(timeoutReached);
+        a.movImm(R8, 1);
+        St(C_TIMEDOUT, R8);
+        killTree();
+        {
+            std::string wl = newLbl("xcp_twait");
+            std::string wd = newLbl("xcp_twaitdone");
+            a.bind(wl);
+            a.mov(RDI, Mem::at(RBP, C_PID));
+            a.lea(RSI, Mem::at(RBP, C_STATUS));
+            a.xor_(RDX, RDX);
+            a.xor_(R10, R10);
+            a.movImm(RAX, 61);
+            a.syscall();
+            a.test(RAX, RAX);
+            a.jcc(NS, wd);
+            a.neg(RAX);
+            a.cmpImm(RAX, 4);
+            a.jcc(E, wl);
+            St(C_ERRNO, RAX);
+            closeAll();
+            hstr(RDI, sWaitPrefix);
+            a.mov(RSI, Mem::at(RBP, C_ERRNO));
+            a.call("h_rt_io_make_errno1");
+            a.jmp(ep);
+            a.bind(wd);
+        }
+        closeSlot(F_INW);
+        {
+            auto emitDrain = [&](int bufOff, int lenOff, int capOff, int fdOff) {
+                std::string loop = newLbl("xcp_drain");
+                std::string space = newLbl("xcp_drainspace");
+                std::string got = newLbl("xcp_draingot");
+                std::string eof = newLbl("xcp_draineof");
+                a.bind(loop);
+                a.mov(R9, Mem::at(RBP, lenOff));
+                a.mov(R10, Mem::at(RBP, capOff));
+                a.mov(R11, R10);
+                a.sub(R11, R9);
+                a.test(R11, R11);
+                a.jcc(NE, space);
+                a.add(R10, R10);
+                St(capOff, R10);
+                a.mov(RDI, Mem::at(RBP, bufOff));
+                a.mov(RSI, R10);
+                a.call("h_rt_realloc");
+                St(bufOff, RAX);
+                a.bind(space);
+                loadFd(RDI, fdOff);
+                a.mov(RSI, Mem::at(RBP, bufOff));
+                a.mov(R9, Mem::at(RBP, lenOff));
+                a.add(RSI, R9);
+                a.mov(RDX, Mem::at(RBP, capOff));
+                a.sub(RDX, R9);
+                a.xor_(RAX, RAX);
+                a.syscall();
+                a.test(RAX, RAX);
+                a.jcc(G, got);
+                a.jcc(E, eof);
+                a.neg(RAX);
+                a.cmpImm(RAX, 4);
+                a.jcc(E, loop);
+                a.jmp(eof);
+                a.bind(got);
+                a.mov(R9, Mem::at(RBP, lenOff));
+                a.add(R9, RAX);
+                St(lenOff, R9);
+                a.jmp(loop);
+                a.bind(eof);
+                closeSlot(fdOff);
+            };
+            emitDrain(C_OUTBUF, C_OUTLEN, C_OUTCAP, F_OUTR);
+            emitDrain(C_ERRBUF, C_ERRLEN, C_ERRCAP, F_ERRR);
+        }
+        closeAll();
+        a.movImm(R8, 124);
+        St(C_STATUS, R8);
+        a.movImm(R8, 1);
+        St(C_TIMEDOUT, R8);
+        a.jmp(finish);
+
+        // ---------------- child ----------------
+        a.bind(child);
+        a.xor_(RDI, RDI);
+        a.xor_(RSI, RSI);
+        a.movImm(RAX, 109);  // setpgid(0,0)
+        a.syscall();
+        closeSlot(F_INW);
+        closeSlot(F_OUTR);
+        closeSlot(F_ERRR);
+        closeSlot(F_CHANR);
+        std::string setupFail = newLbl("xcp_setupfail");
+        std::string chdirFail = newLbl("xcp_chdirfail");
+        std::string writeChan = newLbl("xcp_writechan");
+        {
+            std::string ready = newLbl("xcp_inready");
+            loadFd(R8, F_INR);
+            a.test(R8, R8);
+            a.jcc(E, ready);
+            a.mov(RDI, R8);
+            a.xor_(RSI, RSI);
+            a.xor_(RDX, RDX);
+            a.movImm(RAX, 292);  // dup3
+            a.syscall();
+            a.test(RAX, RAX);
+            a.jcc(NS, ready);
+            a.neg(RAX);
+            St(C_ERRNO, RAX);
+            a.jmp(setupFail);
+            a.bind(ready);
+            // close original only if it was not 0; check
+            loadFd(R8, F_INR);
+            a.test(R8, R8);
+            std::string skip = newLbl("xcp_incloseok");
+            a.jcc(E, skip);
+            a.mov(RDI, R8);
+            a.movImm(RAX, 3);
+            a.syscall();
+            a.bind(skip);
+        }
+        {
+            std::string ready = newLbl("xcp_outready");
+            loadFd(R8, F_OUTW);
+            a.test(R8, R8);
+            // if fd == 1 nothing to do
+            a.movImm(R9, 1);
+            a.cmp(R8, R9);
+            a.jcc(E, ready);
+            a.mov(RDI, R8);
+            a.movImm(RSI, 1);
+            a.xor_(RDX, RDX);
+            a.movImm(RAX, 292);
+            a.syscall();
+            a.test(RAX, RAX);
+            std::string ok = newLbl("xcp_outdupok");
+            a.jcc(NS, ok);
+            a.neg(RAX);
+            St(C_ERRNO, RAX);
+            a.jmp(setupFail);
+            a.bind(ok);
+            loadFd(RDI, F_OUTW);
+            a.movImm(RAX, 3);
+            a.syscall();
+            a.bind(ready);
+        }
+        {
+            std::string ready = newLbl("xcp_errready");
+            loadFd(R8, F_ERRW);
+            a.movImm(R9, 2);
+            a.cmp(R8, R9);
+            a.jcc(E, ready);
+            a.mov(RDI, R8);
+            a.movImm(RSI, 2);
+            a.xor_(RDX, RDX);
+            a.movImm(RAX, 292);
+            a.syscall();
+            a.test(RAX, RAX);
+            std::string ok = newLbl("xcp_errdupok");
+            a.jcc(NS, ok);
+            a.neg(RAX);
+            St(C_ERRNO, RAX);
+            a.jmp(setupFail);
+            a.bind(ok);
+            loadFd(RDI, F_ERRW);
+            a.movImm(RAX, 3);
+            a.syscall();
+            a.bind(ready);
+        }
+        {
+            std::string done = newLbl("xcp_chdirdone");
+            a.mov(R8, Mem::at(RBP, C_CWDCSTR));
+            a.test(R8, R8);
+            a.jcc(E, done);
+            a.mov(RDI, R8);
+            a.movImm(RAX, 80);  // chdir
+            a.syscall();
+            a.test(RAX, RAX);
+            a.jcc(NS, done);
+            a.neg(RAX);
+            St(C_ERRNO, RAX);
+            a.jmp(chdirFail);
+            a.bind(done);
+        }
+        {
+            std::string execLoop = newLbl("xcp_cexec");
+            std::string execNext = newLbl("xcp_cnext");
+            std::string shellTry = newLbl("xcp_cshell");
+            std::string fbEnoent = newLbl("xcp_cfbenoent");
+            std::string recShell = newLbl("xcp_crecshell");
+            std::string execAllFail = newLbl("xcp_cfail");
+            std::string haveReport = newLbl("xcp_chave");
+            a.mov(R12, Mem::at(RBP, C_CAND));
+            a.mov(R13, Mem::at(RBP, C_ARGV));
+            a.mov(R14, Mem::at(RBP, C_ENVP));
+            a.mov(R15, Mem::at(RBP, C_FALLBACK));
+            a.xor_(R8, R8);
+            a.bind(execLoop);
+            a.mov(RDI, Mem::at(R12, 0));
+            a.test(RDI, RDI);
+            a.jcc(E, execAllFail);
+            a.mov(RSI, R13);
+            a.mov(RDX, R14);
+            a.movImm(RAX, 59);
+            a.syscall();
+            a.mov(R9, RAX);
+            a.neg(R9);
+            a.cmpImm(R9, 8);
+            a.jcc(E, shellTry);
+            a.cmpImm(R9, 2);
+            a.jcc(E, execNext);
+            a.mov(R8, R9);
+            a.jmp(execNext);
+            a.bind(shellTry);
+            a.mov(R10, Mem::at(R12, 0));
+            a.mov(Mem::at(R15, 8), R10);
+            a.mov(RDI, Mem::at(R15, 0));
+            a.mov(RSI, R15);
+            a.mov(RDX, R14);
+            a.movImm(RAX, 59);
+            a.syscall();
+            a.mov(R9, RAX);
+            a.neg(R9);
+            a.cmpImm(R9, 2);
+            a.jcc(E, fbEnoent);
+            a.bind(recShell);
+            a.mov(R8, R9);
+            a.jmp(execNext);
+            a.bind(fbEnoent);
+            a.test(R8, R8);
+            a.jcc(NE, execNext);
+            a.movImm(R8, 8);
+            a.bind(execNext);
+            a.addImm(R12, 8);
+            a.jmp(execLoop);
+            a.bind(execAllFail);
+            a.test(R8, R8);
+            a.jcc(NE, haveReport);
+            a.movImm(R8, 2);
+            a.bind(haveReport);
+            a.movImm(R9, 2);
+            a.mov32(Mem::at(RBP, C_CHANBUF), R9);
+            a.mov32(Mem::at(RBP, C_CHANBUF + 4), R8);
+            a.jmp(writeChan);
+        }
+        a.bind(setupFail);
+        {
+            a.movImm(R9, 2);
+            a.mov32(Mem::at(RBP, C_CHANBUF), R9);
+            a.mov(R8, Mem::at(RBP, C_ERRNO));
+            a.mov32(Mem::at(RBP, C_CHANBUF + 4), R8);
+            a.jmp(writeChan);
+        }
+        a.bind(chdirFail);
+        {
+            a.movImm(R9, 1);
+            a.mov32(Mem::at(RBP, C_CHANBUF), R9);
+            a.mov(R8, Mem::at(RBP, C_ERRNO));
+            a.mov32(Mem::at(RBP, C_CHANBUF + 4), R8);
+        }
+        a.bind(writeChan);
+        loadFd(RDI, F_CHANW);
+        a.lea(RSI, Mem::at(RBP, C_CHANBUF));
+        a.movImm(RDX, 8);
+        a.movImm(RAX, 1);
+        a.syscall();
+        a.movImm(RDI, 127);
+        a.movImm(RAX, 231);
+        a.syscall();
+        a.ud2();
+
+        // ---------------- parent: child setup failure ----------------
+        a.bind(childErr);
+        {
+            a.mov(R8, Mem::at(RBP, C_ERRNO));  // bytes read into C_CHANBUF
+            a.cmpImm(R8, 8);
+            std::string have = newLbl("xcp_cerrhave");
+            a.jcc(AE, have);
+            a.movImm(R9, 2);
+            a.mov32(Mem::at(RBP, C_CHANBUF), R9);
+            a.mov32(Mem::at(RBP, C_CHANBUF + 4), R9);
+            a.bind(have);
+            std::string wl = newLbl("xcp_cwait");
+            std::string wd = newLbl("xcp_cwaitdone");
+            a.bind(wl);
+            a.mov(RDI, Mem::at(RBP, C_PID));
+            a.lea(RSI, Mem::at(RBP, C_STATUS));
+            a.xor_(RDX, RDX);
+            a.xor_(R10, R10);
+            a.movImm(RAX, 61);
+            a.syscall();
+            a.test(RAX, RAX);
+            a.jcc(NS, wd);
+            a.neg(RAX);
+            a.cmpImm(RAX, 4);
+            a.jcc(E, wl);
+            a.bind(wd);
+            a.mov32(R8, Mem::at(RBP, C_CHANBUF));      // stage
+            a.mov32(R9, Mem::at(RBP, C_CHANBUF + 4));  // errno
+            St(C_DEADLINE, R8);
+            St(C_ERRNO, R9);
+            closeAll();
+            std::string ceExec = newLbl("xcp_cexec");
+            std::string ceOther = newLbl("xcp_ceother");
+            a.mov(R8, Mem::at(RBP, C_DEADLINE));
+            a.cmpImm(R8, 1);
+            a.jcc(NE, ceExec);
+            hstr(RDI, sChdirFail);
+            a.mov(RSI, Mem::at(RBP, C_CWD));
+            a.mov(RDX, Mem::at(RBP, C_ERRNO));
+            a.call("h_rt_io_err_errno");
+            a.jmp(ep);
+            a.bind(ceExec);
+            a.mov(R8, Mem::at(RBP, C_ERRNO));
+            a.cmpImm(R8, 2);
+            a.jcc(NE, ceOther);
+            hstr(RDI, sCmdNotFound);
+            a.mov(RSI, Mem::at(RBP, C_CMD));
+            a.call("h_rt_io_make_err2");
+            a.jmp(ep);
+            a.bind(ceOther);
+            hstr(RDI, sExecFail);
+            a.mov(RSI, Mem::at(RBP, C_CMD));
+            a.mov(RDX, Mem::at(RBP, C_ERRNO));
+            a.call("h_rt_io_err_errno");
+            a.jmp(ep);
+        }
+
+        // ---------------- finish: wrap ProcessOutput in Ok ----------------
+        a.bind(finish);
+        {
+            a.mov(RDI, Mem::at(RBP, C_OUTBUF));
+            a.mov(RSI, Mem::at(RBP, C_OUTLEN));
+            a.call("h_rt_str_from_buf");
+            St(C_OUTSTR, RAX);
+            a.mov(RDI, Mem::at(RBP, C_ERRBUF));
+            a.mov(RSI, Mem::at(RBP, C_ERRLEN));
+            a.call("h_rt_str_from_buf");
+            St(C_ERRSTR, RAX);
+            a.movImm(RDI, 32);
+            a.call("h_rt_alloc");
+            a.mov(R8, Mem::at(RBP, C_STATUS));
+            a.mov(Mem::at(RAX, 0), R8);
+            a.mov(R8, Mem::at(RBP, C_OUTSTR));
+            a.mov(Mem::at(RAX, 8), R8);
+            a.mov(R8, Mem::at(RBP, C_ERRSTR));
+            a.mov(Mem::at(RAX, 16), R8);
+            a.mov(R8, Mem::at(RBP, C_TIMEDOUT));
+            a.strb(R8, RAX, 24);
+            a.mov(RSI, RAX);
+            a.movImm(RDI, 0);
+            a.call("h_rt_io_make_block");
+            a.jmp(ep);
+        }
+
+        // ---------------- shared error paths ----------------
+        a.bind(cleanupPipe);
+        closeAll();
+        hstr(RDI, sPipePrefix);
+        a.mov(RSI, Mem::at(RBP, C_ERRNO));
+        a.call("h_rt_io_make_errno1");
+        a.jmp(ep);
+
+        a.bind(cleanupFork);
+        closeAll();
+        hstr(RDI, sForkPrefix);
+        a.mov(RSI, Mem::at(RBP, C_ERRNO));
+        a.call("h_rt_io_make_errno1");
+        a.jmp(ep);
+
+        a.bind(ep);
+        St(C_ERRNO, RAX);  // preserve the Result across the signal-mask calls
+        {
+            std::string skip = newLbl("xcp_sigskip");
+            std::string skipRestore = newLbl("xcp_sigrestore");
+            a.mov(R8, Mem::at(RBP, C_SIGFLAG));
+            a.test(R8, R8);
+            a.jcc(E, skip);
+            a.mov(R9, Mem::at(RBP, C_SAWEPIPE));
+            a.test(R9, R9);
+            a.jcc(E, skipRestore);
+            a.mov(R10, Mem::at(RBP, C_SIGOLD));
+            a.mov(R11, R10);
+            a.andImm(R11, 0x1000);
+            a.test(R11, R11);
+            a.jcc(NE, skipRestore);
+            a.movImm(R8, 0);
+            St(C_TS, R8);
+            St(C_TS + 8, R8);
+            a.lea(RDI, Mem::at(RBP, C_SIGSET));
+            a.lea(RSI, Mem::at(RBP, C_SIGINFO));
+            a.lea(RDX, Mem::at(RBP, C_TS));
+            a.movImm(R10, 8);
+            a.movImm(RAX, 128);  // rt_sigtimedwait
+            a.syscall();
+            a.bind(skipRestore);
+            a.movImm(RDI, 2);  // SIG_SETMASK
+            a.lea(RSI, Mem::at(RBP, C_SIGOLD));
+            a.xor_(RDX, RDX);
+            a.movImm(R10, 8);
+            a.movImm(RAX, 14);
+            a.syscall();
+            a.bind(skip);
+        }
+        a.mov(RAX, Mem::at(RBP, C_ERRNO));
+        epilogue();
+    }
+}
+
 void emitX64IoRuntime(Asm& a, X64Target target, const X64RuntimeHooks& hooks) {
     using namespace x64;
     auto St = [&](int off, int reg) { a.mov(Mem::at(RBP, off), reg); };
@@ -3980,6 +6393,17 @@ void emitX64IoRuntime(Asm& a, X64Target target, const X64RuntimeHooks& hooks) {
     const std::string sErrNfile = a.addString("Too many open files in system");
     const std::string sErrMfile = a.addString("Too many open files");
     const std::string sErrNosys = a.addString("Function not implemented");
+    const std::string sErrExist = a.addString("File exists");
+    const std::string sErrNotdir = a.addString("Not a directory");
+    const std::string sErrIsdir = a.addString("Is a directory");
+    const std::string sErrNospc = a.addString("No space left on device");
+    const std::string sErrRofs = a.addString("Read-only file system");
+    const std::string sErrNametoolong = a.addString("File name too long");
+    const std::string sErrNotempty = a.addString("Directory not empty");
+    const std::string sErrLoop = a.addString("Too many levels of symbolic links");
+    const std::string sErrRange = a.addString("Numerical result out of range");
+    const std::string sErrBusy = a.addString("Device or resource busy");
+    const std::string sErrFault = a.addString("Bad address");
     a.addGlobal("h_io_envp", 0);
     a.addGlobal("h_io_empty_envp", 0);
     a.addGlobal("h_io_clock_start_ns", 0);
@@ -4261,8 +6685,11 @@ void emitX64IoRuntime(Asm& a, X64Target target, const X64RuntimeHooks& hooks) {
         };
         ErrEnt ents[] = {
             {1, &sErrPerm},   {2, &sErrNoent},  {9, &sErrBadf},   {11, &sErrAgain},
-            {12, &sErrNomem}, {13, &sErrAcces}, {22, &sErrInval}, {23, &sErrNfile},
-            {24, &sErrMfile}, {38, &sErrNosys},
+            {12, &sErrNomem}, {13, &sErrAcces}, {14, &sErrFault}, {16, &sErrBusy},
+            {17, &sErrExist}, {20, &sErrNotdir}, {21, &sErrIsdir}, {22, &sErrInval},
+            {23, &sErrNfile}, {24, &sErrMfile},  {28, &sErrNospc}, {30, &sErrRofs},
+            {34, &sErrRange}, {36, &sErrNametoolong}, {38, &sErrNosys},
+            {39, &sErrNotempty}, {40, &sErrLoop},
         };
         std::string lDone = a.newLabel("ees_done");
         a.bind("h_rt_io_errno_str");
@@ -5086,6 +7513,8 @@ void emitX64IoRuntime(Asm& a, X64Target target, const X64RuntimeHooks& hooks) {
         a.bind(lEpilogue);
         epilogue();
     }
+
+    emitX64HostRuntime(a);
 }
 
 // ---------------------------------------------------------------------------

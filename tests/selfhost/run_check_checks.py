@@ -62,7 +62,8 @@ def main() -> int:
             return 1
         print(f"PASS  stage0 builds H check driver ({check_bin.stat().st_size} bytes)")
 
-        cmd = [sys.executable, str(DIFF), "--candidate", str(check_bin), "--skip-run", "--suite", "all"]
+        cmd = [sys.executable, str(DIFF), "--reference", str(compiler),
+               "--candidate", str(check_bin), "--skip-run", "--suite", "all"]
         if args.filter:
             cmd += ["--filter", args.filter]
         r = subprocess.run(cmd, cwd=str(ROOT), timeout=300)

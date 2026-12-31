@@ -18,6 +18,10 @@ void Sema::initBuiltins() {
         "read_line", "read_file", "write_file", "exit", "clock",
         "filled_array", "spawn", "channel",
         "now_ms", "monotonic_ms", "sleep_ms", "exec",
+        "read_dir", "is_file", "is_dir", "create_dir_all", "remove_dir_all",
+        "cwd", "canonical_path", "self_exe_path", "host_target", "read_stdin",
+        "run_inherit", "capture_process",
+        "chmod", "temp_dir", "process_id", "remove_file", "create_dir",
         "tcp_listen", "tcp_accept", "tcp_read", "tcp_write", "tcp_close", "tcp_connect",
         "json_parse", "json_stringify", "json_stringify_pretty", "json_null", "json_bool",
         "json_int", "json_float", "json_string", "json_array", "json_object",
@@ -130,6 +134,7 @@ static bool isReservedTypeName(const std::string& name) {
         "AtomicBool", "AtomicU8", "AtomicU16", "AtomicU32", "AtomicU64",
         "AtomicUsize", "Ordering",
         "Allocator",
+        "ProcessOutput",
         "Self",
     };
     return reserved.count(name) != 0;
@@ -321,6 +326,25 @@ void Sema::registerBuiltinEnums() {
     res_.indexed_def = indexed.get();
     res_.structs[indexed->name] = indexed.get();
     res_.owned_structs.push_back(indexed);
+
+    // Built-in `ProcessOutput` struct returned by `capture_process`:
+    //   ProcessOutput { exit_code: Int, stdout: String, stderr: String,
+    //                   timed_out: Bool }
+    // Field order is part of the runtime layout ([0]=exit_code, [8]=stdout,
+    // [16]=stderr, [24]=timed_out byte) emitted by h_rt_capture_process.
+    auto processOutput = std::make_shared<StructDecl>();
+    processOutput->name = "ProcessOutput";
+    processOutput->owner_id = freshOwnerId();
+    processOutput->fields.push_back(StructField{"exit_code", nullptr, SourceLoc{}});
+    processOutput->fields.push_back(StructField{"stdout", nullptr, SourceLoc{}});
+    processOutput->fields.push_back(StructField{"stderr", nullptr, SourceLoc{}});
+    processOutput->fields.push_back(StructField{"timed_out", nullptr, SourceLoc{}});
+    processOutput->resolved_field_types = {
+        makePrimType(TypeKind::Int), makePrimType(TypeKind::String),
+        makePrimType(TypeKind::String), makePrimType(TypeKind::Bool)};
+    res_.process_output_def = processOutput.get();
+    res_.structs[processOutput->name] = processOutput.get();
+    res_.owned_structs.push_back(processOutput);
 }
 
 SemaResult Sema::run() {
@@ -6377,6 +6401,69 @@ TypePtr Sema::checkBuiltinCall(const ExprPtr& e, const std::string& name,
         arg(1, makeArrayType(strT()));
         if (anyNever) return makePrimType(TypeKind::Never);
         return res(strT(), strT());
+    }
+    if (name == "read_dir") {
+        needArgs(1);
+        arg(0, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(makeArrayType(strT()), strT());
+    }
+    if (name == "is_file" || name == "is_dir") {
+        needArgs(1);
+        arg(0, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return boolT();
+    }
+    if (name == "create_dir_all" || name == "remove_dir_all" || name == "remove_file" ||
+        name == "create_dir") {
+        needArgs(1);
+        arg(0, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(unit(), strT());
+    }
+    if (name == "chmod") {
+        needArgs(2);
+        arg(0, strT());
+        arg(1, intT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(unit(), strT());
+    }
+    if (name == "cwd" || name == "self_exe_path" || name == "host_target" || name == "temp_dir") {
+        needArgs(0);
+        return strT();
+    }
+    if (name == "canonical_path") {
+        needArgs(1);
+        arg(0, strT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(strT(), strT());
+    }
+    if (name == "read_stdin") {
+        needArgs(1);
+        arg(0, intT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return strT();
+    }
+    if (name == "process_id") {
+        needArgs(0);
+        return intT();
+    }
+    if (name == "run_inherit") {
+        needArgs(2);
+        arg(0, strT());
+        arg(1, makeArrayType(strT()));
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(intT(), strT());
+    }
+    if (name == "capture_process") {
+        needArgs(5);
+        arg(0, strT());
+        arg(1, makeArrayType(strT()));
+        arg(2, strT());
+        arg(3, strT());
+        arg(4, intT());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return res(makeStructType(res_.process_output_def, {}), strT());
     }
     if (name == "tcp_listen" || name == "tcp_accept") {
         needArgs(1);

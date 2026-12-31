@@ -43,6 +43,9 @@ void restoreRegs(Asm& a, std::initializer_list<int> regs) {
 
 }  // namespace
 
+// Host filesystem/process builtins; defined at the end of this file.
+static void emitNativeHostRuntime(a64::Asm& a);
+
 void emitNativeIoRuntime(Asm& a) {
     // -----------------------------------------------------------------------
     // Static data: H strings (len header + bytes + NUL) and globals.
@@ -70,6 +73,17 @@ void emitNativeIoRuntime(Asm& a) {
     const std::string sErrNfile = a.addString("Too many open files in system");
     const std::string sErrMfile = a.addString("Too many open files");
     const std::string sErrNosys = a.addString("Function not implemented");
+    const std::string sErrExist = a.addString("File exists");
+    const std::string sErrNotdir = a.addString("Not a directory");
+    const std::string sErrIsdir = a.addString("Is a directory");
+    const std::string sErrNospc = a.addString("No space left on device");
+    const std::string sErrRofs = a.addString("Read-only file system");
+    const std::string sErrNametoolong = a.addString("File name too long");
+    const std::string sErrNotempty = a.addString("Directory not empty");
+    const std::string sErrLoop = a.addString("Too many levels of symbolic links");
+    const std::string sErrRange = a.addString("Numerical result out of range");
+    const std::string sErrBusy = a.addString("Device or resource busy");
+    const std::string sErrFault = a.addString("Bad address");
     a.addGlobal("h_io_envp", 0);        // cached envp; 0 = derive lazily
     a.addGlobal("h_io_empty_envp", 0);  // NULL envp entry for empty environment
     // h_rt_clock() epoch: CLOCK_MONOTONIC nanoseconds captured on the first
@@ -437,8 +451,11 @@ void emitNativeIoRuntime(Asm& a) {
         };
         ErrEnt ents[] = {
             {1, &sErrPerm},    {2, &sErrNoent},  {9, &sErrBadf},   {11, &sErrAgain},
-            {12, &sErrNomem},  {13, &sErrAcces}, {22, &sErrInval}, {23, &sErrNfile},
-            {24, &sErrMfile},  {38, &sErrNosys},
+            {12, &sErrNomem},  {13, &sErrAcces}, {14, &sErrFault}, {16, &sErrBusy},
+            {17, &sErrExist},  {20, &sErrNotdir}, {21, &sErrIsdir}, {22, &sErrInval},
+            {23, &sErrNfile},  {24, &sErrMfile},  {28, &sErrNospc}, {30, &sErrRofs},
+            {34, &sErrRange},  {36, &sErrNametoolong}, {38, &sErrNosys},
+            {39, &sErrNotempty}, {40, &sErrLoop},
         };
         std::string done = a.newLabel("ees_done");
         for (const auto& e : ents) {
@@ -1251,6 +1268,2263 @@ void emitNativeIoRuntime(Asm& a) {
 
         a.bind(epilogue);
         a.addi(SP, SP, 96);
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28});
+        a.ret();
+    }
+
+    emitNativeHostRuntime(a);
+}
+
+// ---------------------------------------------------------------------------
+// Host filesystem / process / stdin builtins (aarch64-linux)
+//
+// Public labels (all follow the H AArch64 ABI described in native_rt_io.hpp):
+//   h_rt_read_dir(x0=path String) -> Result<Array<String>,String>
+//   h_rt_is_file(x0=path) -> Bool (0/1), h_rt_is_dir(x0=path) -> Bool (0/1)
+//   h_rt_create_dir_all(x0=path) -> Result<Unit,String>
+//   h_rt_remove_dir_all(x0=path) -> Result<Unit,String>
+//   h_rt_cwd() -> String
+//   h_rt_canonical_path(x0=path) -> Result<String,String>
+//   h_rt_self_exe_path() -> String
+//   h_rt_read_stdin(x0=max Int) -> String
+//   h_rt_run_inherit(x0=cmd,x1=args) -> Result<Int,String>
+//   h_rt_capture_process(x0=cmd,x1=args,x2=cwd,x3=stdin,x4=timeoutMs)
+//       -> Result<ProcessOutput,String>
+//   h_rt_chmod(x0=path,x1=mode) -> Result<Unit,String>
+//   h_rt_temp_dir() -> String, h_rt_process_id() -> Int
+//   h_rt_remove_file(x0=path) -> Result<Unit,String>
+//   h_rt_create_dir(x0=path) -> Result<Unit,String>
+//
+// See docs/SPEC.md §Host OS builtins for the exact observable semantics.
+// ---------------------------------------------------------------------------
+static void emitNativeHostRuntime(a64::Asm& a) {
+    using namespace a64;
+    auto hstr = [&](int reg, const std::string& header) {
+        a.movAbs(reg, header);
+        a.addi(reg, reg, 8);
+    };
+    auto newLbl = [&](const char* p) { return a.newLabel(p); };
+
+    // Static data (H strings; bytes are NUL-terminated after the length).
+    const std::string sColonSpace = a.addString(": ");
+    const std::string sCannotOpenDir = a.addString("cannot open directory: ");
+    const std::string sReadDirFail = a.addString("failed to read directory: ");
+    const std::string sCreateDirFail = a.addString("failed to create directory: ");
+    const std::string sRemoveFail = a.addString("failed to remove: ");
+    const std::string sRemoveFileFail = a.addString("failed to remove file: ");
+    const std::string sChmodFail = a.addString("failed to change mode: ");
+    const std::string sResolveFail = a.addString("failed to resolve path: ");
+    const std::string sCmdNotFound = a.addString("command not found: ");
+    const std::string sExecFail = a.addString("failed to execute command: ");
+    const std::string sChdirFail = a.addString("cannot change directory: ");
+    const std::string sWaitPrefix = a.addString("wait: ");
+    const std::string sPollPrefix = a.addString("poll: ");
+    const std::string sPipePrefix = a.addString("pipe: ");
+    const std::string sForkPrefix = a.addString("fork: ");
+    const std::string sShell = a.addString("/bin/sh");
+    const std::string sSlash = a.addString("/");
+    const std::string sProcExe = a.addString("/proc/self/exe");
+    const std::string sProcFd = a.addString("/proc/self/fd/");
+    const std::string sTmpdirName = a.addString("TMPDIR");
+    const std::string sSlashTmp = a.addString("/tmp");
+
+    // =======================================================================
+    // Internal helpers
+    // =======================================================================
+
+    // h_rt_io_make_errno1(x0=prefix String, x1=positive errno) ->
+    //     Result Err(prefix + strerror(errno))
+    {
+        a.bind("h_rt_io_make_errno1");
+        saveRegs(a, {X19, X20});
+        a.mov(X19, X0);
+        a.mov(X20, X1);
+        a.mov(X0, X20);
+        a.bl("h_rt_io_errno_str");
+        a.mov(X1, X0);
+        a.mov(X0, X19);
+        a.bl("h_rt_str_concat");
+        a.mov(X1, X0);
+        a.movz(X0, 1);
+        a.bl("h_rt_io_make_block");
+        restoreRegs(a, {X19, X20});
+        a.ret();
+    }
+
+    // h_rt_io_err_errno(x0=prefix String, x1=arg String, x2=positive errno) ->
+    //     Result Err(prefix + arg + ": " + strerror(errno))
+    {
+        a.bind("h_rt_io_err_errno");
+        saveRegs(a, {X19, X20, X21, X22});
+        a.mov(X19, X0);
+        a.mov(X20, X1);
+        a.mov(X21, X2);
+        a.mov(X0, X19);
+        a.mov(X1, X20);
+        a.bl("h_rt_str_concat");
+        a.mov(X22, X0);
+        a.mov(X0, X22);
+        hstr(X1, sColonSpace);
+        a.bl("h_rt_str_concat");
+        a.mov(X22, X0);
+        a.mov(X0, X21);
+        a.bl("h_rt_io_errno_str");
+        a.mov(X1, X0);
+        a.mov(X0, X22);
+        a.bl("h_rt_str_concat");
+        a.mov(X22, X0);
+        a.mov(X1, X22);
+        a.movz(X0, 1);
+        a.bl("h_rt_io_make_block");
+        restoreRegs(a, {X19, X20, X21, X22});
+        a.ret();
+    }
+
+    // h_rt_io_strcmp(x0=a, x1=b) -> -1 / 0 / 1 (unsigned bytewise, shorter
+    // prefix sorts first)
+    {
+        a.bind("h_rt_io_strcmp");
+        a.ldur(X9, X0, -8);
+        a.ldur(X10, X1, -8);
+        a.cmp(X9, X10);
+        a.csel(X11, X9, X10, LS);  // min(la, lb)
+        a.movz(X12, 0);
+        std::string loop = newLbl("hsc_loop");
+        std::string tail = newLbl("hsc_tail");
+        std::string less = newLbl("hsc_less");
+        std::string greater = newLbl("hsc_greater");
+        a.bind(loop);
+        a.cmp(X12, X11);
+        a.bcond(GE, tail);
+        a.add(X13, X0, X12);
+        a.ldrb(X14, X13, 0);
+        a.add(X15, X1, X12);
+        a.ldrb(X16, X15, 0);
+        a.cmp(X14, X16);
+        a.bcond(LT, less);
+        a.bcond(GT, greater);
+        a.addi(X12, X12, 1);
+        a.b(loop);
+        a.bind(tail);
+        a.cmp(X9, X10);
+        a.bcond(LT, less);
+        a.bcond(GT, greater);
+        a.movz(X0, 0);
+        a.ret();
+        a.bind(less);
+        a.movImm(X0, static_cast<uint64_t>(-1));
+        a.ret();
+        a.bind(greater);
+        a.movz(X0, 1);
+        a.ret();
+    }
+
+    // h_rt_io_sort_strings(x0=Array<String>): in-place shell sort, ascending
+    // bytewise order.
+    {
+        a.bind("h_rt_io_sort_strings");
+        saveRegs(a, {X19, X20, X21, X22, X23, X24});
+        a.mov(X19, X0);
+        a.ldr(X20, X19, 0);  // len
+        a.movz(X10, 2);
+        a.udiv(X21, X20, X10);  // gap = len / 2
+        std::string gapLoop = newLbl("hss_gap");
+        std::string gapDone = newLbl("hss_gapdone");
+        std::string outer = newLbl("hss_outer");
+        std::string outerDone = newLbl("hss_outerdone");
+        std::string inner = newLbl("hss_inner");
+        std::string innerDone = newLbl("hss_innerdone");
+        a.bind(gapLoop);
+        a.cbz(X21, gapDone);
+        a.mov(X22, X21);  // i = gap
+        a.bind(outer);
+        a.cmp(X22, X20);
+        a.bcond(GE, outerDone);
+        a.addi(X9, X19, 16);
+        a.ldrReg(X23, X9, X22);  // key = arr[i]
+        a.mov(X24, X22);         // j = i
+        a.bind(inner);
+        a.cmp(X24, X21);
+        a.bcond(LT, innerDone);
+        a.sub(X10, X24, X21);  // j - gap
+        a.addi(X9, X19, 16);
+        a.ldrReg(X0, X9, X10);
+        a.mov(X1, X23);
+        a.bl("h_rt_io_strcmp");
+        a.cmpi(X0, 0);
+        a.bcond(LE, innerDone);
+        a.sub(X10, X24, X21);
+        a.addi(X9, X19, 16);
+        a.ldrReg(X11, X9, X10);
+        a.strReg(X11, X9, X24);
+        a.mov(X24, X10);
+        a.b(inner);
+        a.bind(innerDone);
+        a.addi(X9, X19, 16);
+        a.strReg(X23, X9, X24);
+        a.addi(X22, X22, 1);
+        a.b(outer);
+        a.bind(outerDone);
+        a.movz(X10, 2);
+        a.udiv(X21, X21, X10);
+        a.b(gapLoop);
+        a.bind(gapDone);
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24});
+        a.ret();
+    }
+
+    // h_rt_io_join_path(x0=dir String, x1=name String) -> String
+    // dir + "/" + name, unless dir already ends in '/' or is empty.
+    {
+        a.bind("h_rt_io_join_path");
+        saveRegs(a, {X19, X20});
+        a.mov(X19, X0);
+        a.mov(X20, X1);
+        a.ldur(X9, X19, -8);
+        std::string direct = newLbl("hjp_direct");
+        std::string done = newLbl("hjp_done");
+        a.cbz(X9, direct);
+        a.add(X10, X19, X9);
+        a.subi(X10, X10, 1);
+        a.ldrb(X11, X10, 0);
+        a.cmpi(X11, 47);
+        a.bcond(EQ, direct);
+        a.mov(X0, X19);
+        hstr(X1, sSlash);
+        a.bl("h_rt_str_concat");
+        a.mov(X1, X20);
+        a.bl("h_rt_str_concat");
+        a.b(done);
+        a.bind(direct);
+        a.mov(X0, X19);
+        a.mov(X1, X20);
+        a.bl("h_rt_str_concat");
+        a.bind(done);
+        restoreRegs(a, {X19, X20});
+        a.ret();
+    }
+
+    // h_rt_io_build_argv(x0=cmd C string, x1=args Array<String>) ->
+    //     x0 = NULL-terminated char* argv array [cmd, args..., NULL]
+    {
+        a.bind("h_rt_io_build_argv");
+        saveRegs(a, {X19, X20, X21, X22, X23});
+        a.mov(X19, X0);
+        a.mov(X20, X1);
+        a.ldr(X21, X20, 0);  // n
+        a.addi(X0, X21, 2);
+        a.movz(X9, 8);
+        a.mul(X0, X0, X9);
+        a.bl("h_rt_alloc");
+        a.mov(X22, X0);
+        a.str(X19, X22, 0);
+        a.movz(X23, 0);
+        std::string loop = newLbl("hba_loop");
+        std::string done = newLbl("hba_done");
+        a.bind(loop);
+        a.cmp(X23, X21);
+        a.bcond(GE, done);
+        a.addi(X9, X20, 16);
+        a.ldrReg(X0, X9, X23);
+        a.bl("h_rt_io_to_cstr");
+        a.addi(X9, X23, 1);
+        a.strReg(X0, X22, X9);
+        a.addi(X23, X23, 1);
+        a.b(loop);
+        a.bind(done);
+        a.addi(X9, X21, 1);
+        a.strReg(XZR, X22, X9);
+        a.mov(X0, X22);
+        restoreRegs(a, {X19, X20, X21, X22, X23});
+        a.ret();
+    }
+
+    // h_rt_io_build_shell_argv(x0=argv, x1=argc) -> fallback = ["/bin/sh",
+    // candidate placeholder, args..., NULL] (argv[0] is the command; argv[1..]
+    // are the arguments).
+    {
+        a.bind("h_rt_io_build_shell_argv");
+        saveRegs(a, {X19, X20, X21, X22});
+        a.mov(X19, X0);
+        a.mov(X20, X1);
+        a.addi(X0, X20, 3);
+        a.movz(X9, 8);
+        a.mul(X0, X0, X9);
+        a.bl("h_rt_alloc");
+        a.mov(X21, X0);
+        hstr(X9, sShell);
+        a.str(X9, X21, 0);
+        a.str(XZR, X21, 8);
+        a.movz(X22, 0);
+        std::string loop = newLbl("hbs_loop");
+        std::string done = newLbl("hbs_done");
+        a.bind(loop);
+        a.cmp(X22, X20);
+        a.bcond(GE, done);
+        a.addi(X9, X22, 1);
+        a.ldrReg(X10, X19, X9);
+        a.addi(X9, X22, 2);
+        a.strReg(X10, X21, X9);
+        a.addi(X22, X22, 1);
+        a.b(loop);
+        a.bind(done);
+        a.addi(X9, X20, 2);
+        a.strReg(XZR, X21, X9);
+        a.mov(X0, X21);
+        restoreRegs(a, {X19, X20, X21, X22});
+        a.ret();
+    }
+
+    // h_rt_io_is_type(x0=path String, x1=wanted S_IFMT bits) -> Bool
+    // newfstatat(AT_FDCWD, path, &st, 0): follows symlinks.
+    {
+        a.bind("h_rt_io_is_type");
+        saveRegs(a, {X19, X20, X21});
+        a.subi(SP, SP, 160);
+        a.mov(X19, X0);
+        a.mov(X20, X1);
+        a.bl("h_rt_io_to_cstr");
+        a.mov(X21, X0);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X21);
+        a.addi(X2, SP, 0);
+        a.movz(X3, 0);
+        a.movz(X8, 79);  // newfstatat
+        a.svc(0);
+        std::string fail = newLbl("hit_fail");
+        std::string done = newLbl("hit_done");
+        a.cmpi(X0, 0);
+        a.bcond(LT, fail);
+        a.ldrW(X9, SP, 16);  // st_mode (aarch64 struct stat offset 16)
+        a.movz(X10, 0xF000);
+        a.and_(X9, X9, X10);
+        a.cmp(X9, X20);
+        a.cset(X0, EQ);
+        a.b(done);
+        a.bind(fail);
+        a.movz(X0, 0);
+        a.bind(done);
+        a.addi(SP, SP, 160);
+        restoreRegs(a, {X19, X20, X21});
+        a.ret();
+    }
+
+    // =======================================================================
+    // Public: directory listing and predicates
+    // =======================================================================
+
+    // h_rt_is_file(x0=path String) -> Bool
+    {
+        a.bind("h_rt_is_file");
+        a.movz(X1, 0x8000);  // S_IFREG
+        a.b("h_rt_io_is_type");
+    }
+
+    // h_rt_is_dir(x0=path String) -> Bool
+    {
+        a.bind("h_rt_is_dir");
+        a.movz(X1, 0x4000);  // S_IFDIR
+        a.b("h_rt_io_is_type");
+    }
+
+    // h_rt_read_dir(x0=path String) -> Result<Array<String>,String>
+    {
+        a.bind("h_rt_read_dir");
+        saveRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27});
+        a.subi(SP, SP, 32);
+        a.mov(X19, X0);
+        a.bl("h_rt_io_to_cstr");
+        a.mov(X20, X0);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X20);
+        a.movImm(X2, 0x84000);  // O_RDONLY|O_DIRECTORY|O_CLOEXEC (aarch64: O_DIRECTORY=0x4000)
+        a.movz(X3, 0);
+        a.movz(X8, 56);  // openat
+        a.svc(0);
+        std::string openFail = newLbl("rd_openfail");
+        std::string mainLoop = newLbl("rd_loop");
+        std::string getdentFail = newLbl("rd_getfail");
+        std::string parseLoop = newLbl("rd_parse");
+        std::string skipEntry = newLbl("rd_skip");
+        std::string nextEntry = newLbl("rd_next");
+        std::string done = newLbl("rd_done");
+        std::string epilogue = newLbl("rd_ret");
+        a.cmpi(X0, 0);
+        a.bcond(LT, openFail);
+        a.mov(X21, X0);
+        a.movz(X0, 16);
+        a.bl("h_rt_arr_new");
+        a.mov(X22, X0);
+        a.movImm(X0, 16384);
+        a.bl("h_rt_alloc");
+        a.mov(X23, X0);
+        a.bind(mainLoop);
+        a.mov(X0, X21);
+        a.mov(X1, X23);
+        a.movImm(X2, 16384);
+        a.movz(X8, 61);  // getdents64
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(LT, getdentFail);
+        a.cbz(X0, done);
+        a.mov(X24, X0);  // n bytes
+        a.movz(X25, 0);  // pos
+        a.bind(parseLoop);
+        a.cmp(X25, X24);
+        a.bcond(GE, mainLoop);
+        a.add(X26, X23, X25);  // struct linux_dirent64*
+        a.ldrh(X27, X26, 16);  // d_reclen
+        a.addi(X9, X26, 19);   // d_name
+        a.ldrb(X10, X9, 0);
+        a.cmpi(X10, 46);  // '.'
+        a.bcond(NE, nextEntry);
+        a.ldrb(X10, X9, 1);
+        a.cbz(X10, skipEntry);  // "."
+        a.cmpi(X10, 46);
+        a.bcond(NE, nextEntry);
+        a.ldrb(X10, X9, 2);
+        a.cbz(X10, skipEntry);  // ".."
+        a.b(nextEntry);
+        a.bind(skipEntry);
+        a.add(X25, X25, X27);
+        a.b(parseLoop);
+        a.bind(nextEntry);
+        a.mov(X0, X9);
+        a.bl("h_rt_cstr_to_str");
+        a.mov(X1, X0);
+        a.mov(X0, X22);
+        a.bl("h_rt_arr_push");
+        a.mov(X22, X0);
+        a.add(X25, X25, X27);
+        a.b(parseLoop);
+        a.bind(getdentFail);
+        a.neg(X24, X0);
+        a.movImm(X9, 4);  // EINTR
+        a.cmp(X24, X9);
+        a.bcond(EQ, mainLoop);
+        a.mov(X0, X21);
+        a.movz(X8, 57);
+        a.svc(0);
+        hstr(X0, sReadDirFail);
+        a.mov(X1, X19);
+        a.mov(X2, X24);
+        a.bl("h_rt_io_err_errno");
+        a.b(epilogue);
+        a.bind(done);
+        a.mov(X0, X21);
+        a.movz(X8, 57);
+        a.svc(0);
+        a.mov(X0, X22);
+        a.bl("h_rt_io_sort_strings");
+        a.mov(X1, X22);
+        a.movz(X0, 0);
+        a.bl("h_rt_io_make_block");
+        a.b(epilogue);
+        a.bind(openFail);
+        a.neg(X24, X0);
+        hstr(X0, sCannotOpenDir);
+        a.mov(X1, X19);
+        a.mov(X2, X24);
+        a.bl("h_rt_io_err_errno");
+        a.bind(epilogue);
+        a.addi(SP, SP, 32);
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27});
+        a.ret();
+    }
+
+    // =======================================================================
+    // Public: directory mutation
+    // =======================================================================
+
+    // h_rt_create_dir_all(x0=path String) -> Result<Unit,String>
+    {
+        a.bind("h_rt_create_dir_all");
+        saveRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27});
+        a.subi(SP, SP, 160);
+        a.mov(X19, X0);
+        a.ldur(X9, X19, -8);
+        std::string emptyFail = newLbl("cda_empty");
+        std::string loop = newLbl("cda_loop");
+        std::string isSlash = newLbl("cda_slash");
+        std::string next = newLbl("cda_next");
+        std::string process = newLbl("cda_proc");
+        std::string done = newLbl("cda_done");
+        std::string fail = newLbl("cda_fail");
+        std::string statFail = newLbl("cda_statfail");
+        std::string epilogue = newLbl("cda_ret");
+        a.cbz(X9, emptyFail);
+        a.bl("h_rt_io_to_cstr");
+        a.mov(X20, X0);
+        a.ldur(X21, X19, -8);  // len
+        a.movz(X22, 0);        // i
+        a.bind(loop);
+        a.cmp(X22, X21);
+        a.bcond(GE, done);
+        a.add(X9, X19, X22);
+        a.ldrb(X10, X9, 0);
+        a.cmpi(X10, 47);  // '/'
+        a.bcond(EQ, isSlash);
+        a.addi(X11, X22, 1);
+        a.cmp(X11, X21);
+        a.bcond(NE, next);
+        a.mov(X23, X21);  // final component
+        a.b(process);
+        a.bind(isSlash);
+        a.mov(X23, X22);
+        a.bind(process);
+        a.cbz(X23, next);
+        a.add(X9, X20, X23);
+        a.ldrb(X24, X9, 0);
+        a.strb(XZR, X9, 0);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X20);
+        a.movz(X2, 511);  // 0777
+        a.movz(X8, 34);   // mkdirat
+        a.svc(0);
+        std::string mkOk = newLbl("cda_mkok");
+        std::string mkDone = newLbl("cda_mkdone");
+        a.cmpi(X0, 0);
+        a.bcond(GE, mkOk);
+        a.neg(X25, X0);
+        a.movImm(X9, 17);  // EEXIST
+        a.cmp(X25, X9);
+        a.bcond(NE, mkDone);
+        // Existing path: accept only if it is a directory (follow symlinks).
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X20);
+        a.addi(X2, SP, 0);
+        a.movz(X3, 0);
+        a.movz(X8, 79);  // newfstatat
+        a.svc(0);
+        a.add(X9, X20, X23);
+        a.strb(X24, X9, 0);
+        a.cmpi(X0, 0);
+        a.bcond(LT, statFail);
+        a.ldrW(X9, SP, 16);
+        a.movz(X10, 0xF000);
+        a.and_(X9, X9, X10);
+        a.movz(X11, 0x4000);
+        a.cmp(X9, X11);
+        a.bcond(EQ, next);
+        a.movz(X25, 17);
+        a.b(fail);
+        a.bind(mkOk);
+        a.add(X9, X20, X23);
+        a.strb(X24, X9, 0);
+        a.b(next);
+        a.bind(mkDone);
+        a.add(X9, X20, X23);
+        a.strb(X24, X9, 0);
+        a.b(fail);
+        a.bind(statFail);
+        a.neg(X25, X0);
+        a.b(fail);
+        a.bind(next);
+        a.addi(X22, X22, 1);
+        a.b(loop);
+        a.bind(done);
+        a.movz(X0, 0);
+        a.movz(X1, 0);
+        a.bl("h_rt_io_make_block");
+        a.b(epilogue);
+        a.bind(emptyFail);
+        a.movz(X25, 2);  // ENOENT
+        a.bind(fail);
+        hstr(X0, sCreateDirFail);
+        a.mov(X1, X19);
+        a.mov(X2, X25);
+        a.bl("h_rt_io_err_errno");
+        a.bind(epilogue);
+        a.addi(SP, SP, 160);
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27});
+        a.ret();
+    }
+
+    // h_rt_remove_dir_all(x0=path String) -> Result<Unit,String>
+    // Nonexistent paths (including "") return Ok(Unit). Symlinks are removed
+    // themselves (never followed). A non-directory path is unlinked.
+    {
+        a.bind("h_rt_remove_dir_all");
+        saveRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27});
+        a.subi(SP, SP, 32);
+        a.mov(X19, X0);
+        {
+            // Strip trailing '/' characters (except for the root itself) so
+            // a symlink path like "link/" is not resolved through the trailing
+            // slash and the symlink itself is unlinked (never followed).
+            std::string trimLoop = newLbl("rda_trim");
+            std::string trimDone = newLbl("rda_trimdone");
+            std::string trimUse = newLbl("rda_trimuse");
+            a.ldur(X9, X19, -8);
+            a.cmpi(X9, 1);
+            a.bcond(LE, trimUse);
+            a.mov(X20, X9);
+            a.bind(trimLoop);
+            a.cmpi(X20, 1);
+            a.bcond(LE, trimDone);
+            a.add(X9, X19, X20);
+            a.subi(X9, X9, 1);
+            a.ldrb(X10, X9, 0);
+            a.cmpi(X10, 47);
+            a.bcond(NE, trimDone);
+            a.subi(X20, X20, 1);
+            a.b(trimLoop);
+            a.bind(trimDone);
+            a.ldur(X9, X19, -8);
+            a.cmp(X20, X9);
+            a.bcond(EQ, trimUse);
+            a.mov(X0, X19);
+            a.mov(X1, X20);
+            a.bl("h_rt_io_str_from_buf");
+            a.mov(X19, X0);
+            a.bind(trimUse);
+        }
+        a.ldur(X9, X19, -8);
+        std::string okLabel = newLbl("rda_ok");
+        std::string openFail = newLbl("rda_openfail");
+        std::string unlinkFile = newLbl("rda_unlinkfile");
+        std::string failRemove = newLbl("rda_fail");
+        std::string retResult = newLbl("rda_retres");
+        std::string epilogue = newLbl("rda_ret");
+        std::string loop = newLbl("rda_loop");
+        std::string afterLoop = newLbl("rda_after");
+        std::string recursive = newLbl("rda_rec");
+        a.cbz(X9, okLabel);
+        a.bl("h_rt_io_to_cstr");
+        a.mov(X20, X0);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X20);
+        a.movImm(X2, 0x8C000);  // O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW (aarch64)
+        a.movz(X3, 0);
+        a.movz(X8, 56);
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(LT, openFail);
+        a.mov(X0, X0);
+        a.movz(X8, 57);
+        a.svc(0);  // close the probe fd; read_dir reopens
+        a.mov(X0, X19);
+        a.bl("h_rt_read_dir");
+        a.ldr(X9, X0, 0);
+        a.cbnz(X9, retResult);
+        a.ldr(X22, X0, 8);  // array
+        a.ldr(X23, X22, 0);  // len
+        a.movz(X24, 0);      // i
+        a.bind(loop);
+        a.cmp(X24, X23);
+        a.bcond(GE, afterLoop);
+        a.addi(X9, X22, 16);
+        a.ldrReg(X25, X9, X24);  // entry name
+        a.mov(X0, X19);
+        a.mov(X1, X25);
+        a.bl("h_rt_io_join_path");
+        a.bind(recursive);
+        a.bl("h_rt_remove_dir_all");
+        a.ldr(X9, X0, 0);
+        a.cbnz(X9, retResult);
+        a.addi(X24, X24, 1);
+        a.b(loop);
+        a.bind(afterLoop);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X20);
+        a.movImm(X2, 0x200);  // AT_REMOVEDIR
+        a.movz(X8, 35);       // unlinkat
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(GE, okLabel);
+        a.neg(X25, X0);
+        a.movImm(X9, 2);
+        a.cmp(X25, X9);
+        a.bcond(EQ, okLabel);
+        a.b(failRemove);
+        a.bind(openFail);
+        a.neg(X25, X0);
+        a.movImm(X9, 2);  // ENOENT -> Ok
+        a.cmp(X25, X9);
+        a.bcond(EQ, okLabel);
+        a.movImm(X9, 20);  // ENOTDIR -> regular file / symlink
+        a.cmp(X25, X9);
+        a.bcond(EQ, unlinkFile);
+        a.movImm(X9, 40);  // ELOOP -> symlink with O_NOFOLLOW|O_DIRECTORY
+        a.cmp(X25, X9);
+        a.bcond(EQ, unlinkFile);
+        a.b(failRemove);
+        a.bind(unlinkFile);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X20);
+        a.movz(X2, 0);
+        a.movz(X8, 35);
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(GE, okLabel);
+        a.neg(X25, X0);
+        a.movImm(X9, 2);
+        a.cmp(X25, X9);
+        a.bcond(EQ, okLabel);
+        a.bind(failRemove);
+        hstr(X0, sRemoveFail);
+        a.mov(X1, X19);
+        a.mov(X2, X25);
+        a.bl("h_rt_io_err_errno");
+        a.b(epilogue);
+        a.bind(okLabel);
+        a.movz(X0, 0);
+        a.movz(X1, 0);
+        a.bl("h_rt_io_make_block");
+        a.b(epilogue);
+        a.bind(retResult);
+        a.bind(epilogue);
+        a.addi(SP, SP, 32);
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27});
+        a.ret();
+    }
+
+    // h_rt_remove_file(x0=path String) -> Result<Unit,String>
+    {
+        a.bind("h_rt_remove_file");
+        saveRegs(a, {X19, X20});
+        a.mov(X19, X0);
+        a.bl("h_rt_io_to_cstr");
+        a.mov(X20, X0);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X20);
+        a.movz(X2, 0);
+        a.movz(X8, 35);  // unlinkat
+        a.svc(0);
+        std::string ok = newLbl("rmf_ok");
+        std::string done = newLbl("rmf_done");
+        a.cmpi(X0, 0);
+        a.bcond(GE, ok);
+        a.neg(X20, X0);
+        hstr(X0, sRemoveFileFail);
+        a.mov(X1, X19);
+        a.mov(X2, X20);
+        a.bl("h_rt_io_err_errno");
+        a.b(done);
+        a.bind(ok);
+        a.movz(X0, 0);
+        a.movz(X1, 0);
+        a.bl("h_rt_io_make_block");
+        a.bind(done);
+        restoreRegs(a, {X19, X20});
+        a.ret();
+    }
+
+    // h_rt_create_dir(x0=path String) -> Result<Unit,String>
+    {
+        a.bind("h_rt_create_dir");
+        saveRegs(a, {X19, X20});
+        a.mov(X19, X0);
+        a.bl("h_rt_io_to_cstr");
+        a.mov(X20, X0);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X20);
+        a.movz(X2, 511);
+        a.movz(X8, 34);  // mkdirat
+        a.svc(0);
+        std::string ok = newLbl("mkd_ok");
+        std::string done = newLbl("mkd_done");
+        a.cmpi(X0, 0);
+        a.bcond(GE, ok);
+        a.neg(X20, X0);
+        hstr(X0, sCreateDirFail);
+        a.mov(X1, X19);
+        a.mov(X2, X20);
+        a.bl("h_rt_io_err_errno");
+        a.b(done);
+        a.bind(ok);
+        a.movz(X0, 0);
+        a.movz(X1, 0);
+        a.bl("h_rt_io_make_block");
+        a.bind(done);
+        restoreRegs(a, {X19, X20});
+        a.ret();
+    }
+
+    // h_rt_chmod(x0=path String, x1=mode Int) -> Result<Unit,String>
+    {
+        a.bind("h_rt_chmod");
+        saveRegs(a, {X19, X20, X21});
+        a.mov(X19, X0);
+        a.mov(X20, X1);
+        a.bl("h_rt_io_to_cstr");
+        a.mov(X21, X0);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X21);
+        a.mov(X2, X20);
+        a.movz(X3, 0);
+        a.movz(X8, 53);  // fchmodat
+        a.svc(0);
+        std::string ok = newLbl("chm_ok");
+        std::string done = newLbl("chm_done");
+        a.cmpi(X0, 0);
+        a.bcond(GE, ok);
+        a.neg(X20, X0);
+        hstr(X0, sChmodFail);
+        a.mov(X1, X19);
+        a.mov(X2, X20);
+        a.bl("h_rt_io_err_errno");
+        a.b(done);
+        a.bind(ok);
+        a.movz(X0, 0);
+        a.movz(X1, 0);
+        a.bl("h_rt_io_make_block");
+        a.bind(done);
+        restoreRegs(a, {X19, X20, X21});
+        a.ret();
+    }
+
+    // =======================================================================
+    // Public: working directory, canonical paths, executable, misc
+    // =======================================================================
+
+    // h_rt_cwd() -> String (empty string if getcwd fails)
+    {
+        a.bind("h_rt_cwd");
+        saveRegs(a, {X19, X20, X21, X22});
+        a.movz(X0, 4096);
+        a.bl("h_rt_alloc");
+        a.mov(X19, X0);  // buffer
+        a.movz(X21, 4096);
+        std::string loop = newLbl("cwd_loop");
+        std::string success = newLbl("cwd_ok");
+        std::string fail = newLbl("cwd_fail");
+        std::string scan = newLbl("cwd_scan");
+        std::string done = newLbl("cwd_done");
+        a.bind(loop);
+        a.mov(X0, X19);
+        a.mov(X1, X21);
+        a.movz(X8, 17);  // getcwd
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(GE, success);
+        a.neg(X22, X0);
+        a.movImm(X9, 34);  // ERANGE
+        a.cmp(X22, X9);
+        a.bcond(NE, fail);
+        a.movImm(X9, 0x100000);
+        a.cmp(X21, X9);
+        a.bcond(CS, fail);
+        a.add(X21, X21, X21);
+        a.mov(X0, X19);
+        a.mov(X1, X21);
+        a.bl("h_rt_realloc");
+        a.mov(X19, X0);
+        a.b(loop);
+        a.bind(success);
+        a.movz(X20, 0);
+        a.bind(scan);
+        a.add(X9, X19, X20);
+        a.ldrb(X10, X9, 0);
+        a.cbz(X10, done);
+        a.addi(X20, X20, 1);
+        a.b(scan);
+        a.bind(done);
+        a.mov(X0, X19);
+        a.mov(X1, X20);
+        a.bl("h_rt_io_str_from_buf");
+        a.b(fail);  // fallthrough to epilogue is via fail label (x0 set)
+        a.bind(fail);
+        restoreRegs(a, {X19, X20, X21, X22});
+        a.ret();
+    }
+
+    // h_rt_canonical_path(x0=path String) -> Result<String,String>
+    // Resolves symlinks / "." / ".." by opening the path with O_PATH and
+    // reading /proc/self/fd/<fd>. Path must exist; requires /proc.
+    {
+        a.bind("h_rt_canonical_path");
+        saveRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27});
+        a.mov(X19, X0);
+        a.bl("h_rt_io_to_cstr");
+        a.mov(X20, X0);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X20);
+        a.movImm(X2, 0x280000);  // O_PATH|O_CLOEXEC
+        a.movz(X3, 0);
+        a.movz(X8, 56);
+        a.svc(0);
+        std::string openFail = newLbl("can_openfail");
+        std::string readFail = newLbl("can_readfail");
+        std::string tooLong = newLbl("can_toolong");
+        std::string loop = newLbl("can_loop");
+        std::string gotLen = newLbl("can_gotlen");
+        std::string fail = newLbl("can_fail");
+        std::string done = newLbl("can_done");
+        std::string epilogue = newLbl("can_ret");
+        a.cmpi(X0, 0);
+        a.bcond(LT, openFail);
+        a.mov(X21, X0);  // fd
+        hstr(X22, sProcFd);
+        a.mov(X0, X21);
+        a.bl("h_rt_i64_to_str");
+        a.mov(X1, X0);
+        a.mov(X0, X22);
+        a.bl("h_rt_str_concat");
+        a.mov(X0, X0);
+        a.bl("h_rt_io_to_cstr");
+        a.mov(X23, X0);  // link cstr
+        a.movImm(X24, 4096);  // cap
+        a.mov(X0, X24);
+        a.bl("h_rt_alloc");
+        a.mov(X25, X0);  // buffer
+        a.bind(loop);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X23);
+        a.mov(X2, X25);
+        a.mov(X3, X24);
+        a.movz(X8, 78);  // readlinkat
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(LT, readFail);
+        a.cmp(X0, X24);
+        a.bcond(LT, gotLen);
+        a.movImm(X9, 0x100000);
+        a.cmp(X24, X9);
+        a.bcond(CS, tooLong);
+        a.add(X24, X24, X24);
+        a.mov(X0, X25);
+        a.mov(X1, X24);
+        a.bl("h_rt_realloc");
+        a.mov(X25, X0);
+        a.b(loop);
+        a.bind(gotLen);
+        a.mov(X26, X0);
+        a.mov(X0, X21);
+        a.movz(X8, 57);
+        a.svc(0);
+        a.mov(X0, X25);
+        a.mov(X1, X26);
+        a.bl("h_rt_io_str_from_buf");
+        a.mov(X1, X0);
+        a.movz(X0, 0);
+        a.bl("h_rt_io_make_block");
+        a.b(epilogue);
+        a.bind(readFail);
+        a.neg(X27, X0);
+        a.mov(X0, X21);
+        a.movz(X8, 57);
+        a.svc(0);
+        a.b(fail);
+        a.bind(tooLong);
+        a.mov(X0, X21);
+        a.movz(X8, 57);
+        a.svc(0);
+        a.movz(X27, 36);  // ENAMETOOLONG
+        a.b(fail);
+        a.bind(openFail);
+        a.neg(X27, X0);
+        a.bind(fail);
+        hstr(X0, sResolveFail);
+        a.mov(X1, X19);
+        a.mov(X2, X27);
+        a.bl("h_rt_io_err_errno");
+        a.bind(epilogue);
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27});
+        a.ret();
+    }
+
+    // h_rt_self_exe_path() -> String (empty string on failure)
+    {
+        a.bind("h_rt_self_exe_path");
+        saveRegs(a, {X19, X20, X21, X22});
+        hstr(X19, sProcExe);
+        a.movImm(X20, 4096);
+        a.mov(X0, X20);
+        a.bl("h_rt_alloc");
+        a.mov(X21, X0);
+        std::string loop = newLbl("sep_loop");
+        std::string got = newLbl("sep_got");
+        std::string fail = newLbl("sep_fail");
+        std::string done = newLbl("sep_done");
+        a.bind(loop);
+        a.movImm(X0, static_cast<uint64_t>(-100));
+        a.mov(X1, X19);
+        a.mov(X2, X21);
+        a.mov(X3, X20);
+        a.movz(X8, 78);
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(LT, fail);
+        a.cmp(X0, X20);
+        a.bcond(LT, got);
+        a.movImm(X9, 0x100000);
+        a.cmp(X20, X9);
+        a.bcond(CS, fail);
+        a.add(X20, X20, X20);
+        a.mov(X0, X21);
+        a.mov(X1, X20);
+        a.bl("h_rt_realloc");
+        a.mov(X21, X0);
+        a.b(loop);
+        a.bind(got);
+        a.mov(X22, X0);
+        a.mov(X0, X21);
+        a.mov(X1, X22);
+        a.bl("h_rt_io_str_from_buf");
+        a.b(done);
+        a.bind(fail);
+        a.movz(X0, 0);
+        a.movz(X1, 0);
+        a.bl("h_rt_io_str_from_buf");
+        a.bind(done);
+        restoreRegs(a, {X19, X20, X21, X22});
+        a.ret();
+    }
+
+    // h_rt_temp_dir() -> String (TMPDIR if set and non-empty, else "/tmp")
+    {
+        a.bind("h_rt_temp_dir");
+        saveRegs(a, {X19});
+        hstr(X0, sTmpdirName);
+        a.bl("h_rt_io_env_value_cstr");
+        std::string fallback = newLbl("td_fallback");
+        std::string done = newLbl("td_done");
+        a.cbz(X0, fallback);
+        a.ldrb(X9, X0, 0);
+        a.cbz(X9, fallback);
+        a.bl("h_rt_cstr_to_str");
+        a.b(done);
+        a.bind(fallback);
+        hstr(X0, sSlashTmp);
+        a.bind(done);
+        restoreRegs(a, {X19});
+        a.ret();
+    }
+
+    // h_rt_process_id() -> Int (getpid)
+    {
+        a.bind("h_rt_process_id");
+        a.movz(X8, 172);
+        a.svc(0);
+        a.ret();
+    }
+
+    // h_rt_read_stdin(x0=max Int) -> String
+    {
+        a.bind("h_rt_read_stdin");
+        saveRegs(a, {X19, X20, X21, X22, X23, X24});
+        std::string empty = newLbl("rs_empty");
+        std::string loop = newLbl("rs_loop");
+        std::string grow = newLbl("rs_grow");
+        std::string haveSpace = newLbl("rs_space");
+        std::string got = newLbl("rs_got");
+        std::string done = newLbl("rs_done");
+        std::string epilogue = newLbl("rs_ret");
+        a.mov(X19, X0);  // max
+        a.cmpi(X19, 0);
+        a.bcond(LE, empty);
+        // cap = min(max, 4096)
+        a.movz(X21, 4096);
+        a.cmp(X19, X21);
+        a.csel(X21, X19, X21, LT);  // if max < 4096 -> max else 4096
+        a.mov(X0, X21);
+        a.bl("h_rt_alloc");
+        a.mov(X20, X0);  // buffer
+        a.movz(X22, 0);  // total
+        a.bind(loop);
+        a.cmp(X22, X19);
+        a.bcond(GE, done);
+        a.cmp(X22, X21);
+        a.bcond(LT, haveSpace);
+        a.bind(grow);
+        a.add(X21, X21, X21);
+        a.cmp(X21, X19);
+        a.csel(X21, X19, X21, HI);  // if max < newcap -> max (unsigned)
+        a.mov(X0, X20);
+        a.mov(X1, X21);
+        a.bl("h_rt_realloc");
+        a.mov(X20, X0);
+        a.bind(haveSpace);
+        a.movz(X0, 0);
+        a.add(X1, X20, X22);
+        a.sub(X2, X21, X22);
+        a.movz(X8, 63);  // read(0, ...)
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(GT, got);
+        a.bcond(EQ, done);
+        a.neg(X9, X0);
+        a.movImm(X10, 4);
+        a.cmp(X9, X10);
+        a.bcond(EQ, loop);  // EINTR
+        a.b(done);
+        a.bind(got);
+        a.add(X22, X22, X0);
+        a.b(loop);
+        a.bind(done);
+        a.mov(X0, X20);
+        a.mov(X1, X22);
+        a.bl("h_rt_io_str_from_buf");
+        a.b(epilogue);
+        a.bind(empty);
+        a.movz(X0, 0);
+        a.movz(X1, 0);
+        a.bl("h_rt_io_str_from_buf");
+        a.bind(epilogue);
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24});
+        a.ret();
+    }
+
+    // =======================================================================
+    // Public: subprocess with inherited stdio
+    // =======================================================================
+
+    // h_rt_run_inherit(x0=cmd String, x1=args Array<String>) ->
+    //     Result<Int,String>. Exit status: normal exit code (0..255), or
+    //     128+signal when killed by a signal.
+    {
+        a.bind("h_rt_run_inherit");
+        saveRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27});
+        a.subi(SP, SP, 128);
+        const int S_CMD = 0, S_ARGS = 8, S_CMDCSTR = 16, S_CMDLEN = 24,
+                  S_ARGV = 32, S_FALLBACK = 40, S_CAND = 48, S_ENVP = 56,
+                  S_FDS = 64, S_PID = 72, S_STATUS = 80, S_ERRBUF = 88;
+        a.str(X0, SP, S_CMD);
+        a.str(X1, SP, S_ARGS);
+        a.ldur(X9, X0, -8);
+        a.str(X9, SP, S_CMDLEN);
+        a.bl("h_rt_io_get_envp");
+        a.str(X0, SP, S_ENVP);
+        a.ldr(X0, SP, S_CMD);
+        a.bl("h_rt_io_to_cstr");
+        a.str(X0, SP, S_CMDCSTR);
+        a.ldr(X0, SP, S_CMDCSTR);
+        a.ldr(X1, SP, S_ARGS);
+        a.bl("h_rt_io_build_argv");
+        a.str(X0, SP, S_ARGV);
+        a.ldr(X0, SP, S_ARGV);
+        a.ldr(X9, SP, S_ARGS);
+        a.ldr(X1, X9, 0);
+        a.bl("h_rt_io_build_shell_argv");
+        a.str(X0, SP, S_FALLBACK);
+        a.ldr(X0, SP, S_CMDCSTR);
+        a.ldr(X1, SP, S_CMDLEN);
+        a.bl("h_rt_io_build_candidates");
+        a.str(X0, SP, S_CAND);
+        std::string pipeFail = newLbl("ri_pipefail");
+        std::string forkFail = newLbl("ri_forkfail");
+        std::string child = newLbl("ri_child");
+        std::string readLoop = newLbl("ri_read");
+        std::string readPos = newLbl("ri_readpos");
+        std::string readDone = newLbl("ri_readdone");
+        std::string waitLoop = newLbl("ri_wait");
+        std::string waitDone = newLbl("ri_waitdone");
+        std::string execFail = newLbl("ri_execfail");
+        std::string execOther = newLbl("ri_execother");
+        std::string execOk = newLbl("ri_execok");
+        std::string signaled = newLbl("ri_sig");
+        std::string makeOk = newLbl("ri_makeok");
+        std::string epilogue = newLbl("ri_ret");
+        a.addi(X0, SP, S_FDS);
+        a.movImm(X1, 0x80000);  // O_CLOEXEC
+        a.movz(X8, 59);         // pipe2
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(LT, pipeFail);
+        a.movz(X0, 17);  // SIGCHLD
+        a.movz(X1, 0);
+        a.movz(X2, 0);
+        a.movz(X3, 0);
+        a.movz(X4, 0);
+        a.movz(X8, 220);  // clone
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(LT, forkFail);
+        a.cbz(X0, child);
+        // ---------------- parent ----------------
+        a.str(X0, SP, S_PID);
+        a.ldrW(X0, SP, S_FDS + 4);
+        a.movz(X8, 57);
+        a.svc(0);  // close write end
+        a.movz(X26, 0);  // nread
+        a.bind(readLoop);
+        a.ldrW(X0, SP, S_FDS);
+        a.addi(X1, SP, S_ERRBUF);
+        a.add(X1, X1, X26);
+        a.movz(X2, 4);
+        a.sub(X2, X2, X26);
+        a.movz(X8, 63);
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(GT, readPos);
+        a.bcond(EQ, readDone);
+        a.neg(X9, X0);
+        a.movImm(X10, 4);
+        a.cmp(X9, X10);
+        a.bcond(EQ, readLoop);
+        a.b(readDone);
+        a.bind(readPos);
+        a.add(X26, X26, X0);
+        a.movImm(X9, 4);
+        a.cmp(X26, X9);
+        a.bcond(LT, readLoop);
+        a.bind(readDone);
+        a.ldrW(X0, SP, S_FDS);
+        a.movz(X8, 57);
+        a.svc(0);  // close read end
+        a.bind(waitLoop);
+        a.ldr(X0, SP, S_PID);
+        a.addi(X1, SP, S_STATUS);
+        a.movz(X2, 0);
+        a.movz(X3, 0);
+        a.movz(X8, 260);  // wait4
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(GE, waitDone);
+        a.neg(X9, X0);
+        a.movImm(X10, 4);
+        a.cmp(X9, X10);
+        a.bcond(EQ, waitLoop);
+        a.neg(X25, X0);
+        hstr(X0, sWaitPrefix);
+        a.mov(X1, X25);
+        a.bl("h_rt_io_make_errno1");
+        a.b(epilogue);
+        a.bind(waitDone);
+        a.cbz(X26, execOk);  // nread == 0 -> exec succeeded
+        a.bind(execFail);
+        a.ldrW(X25, SP, S_ERRBUF);
+        a.movImm(X9, 2);
+        a.cmp(X25, X9);
+        a.bcond(NE, execOther);
+        hstr(X0, sCmdNotFound);
+        a.ldr(X1, SP, S_CMD);
+        a.bl("h_rt_io_make_err2");
+        a.b(epilogue);
+        a.bind(execOther);
+        hstr(X0, sExecFail);
+        a.ldr(X1, SP, S_CMD);
+        a.mov(X2, X25);
+        a.bl("h_rt_io_err_errno");
+        a.b(epilogue);
+        a.bind(execOk);
+        a.ldr(X9, SP, S_STATUS);
+        a.movImm(X10, 0x7f);
+        a.and_(X11, X9, X10);
+        a.cbnz(X11, signaled);
+        a.movz(X12, 8);
+        a.lsrv(X13, X9, X12);
+        a.movImm(X10, 0xff);
+        a.and_(X13, X13, X10);
+        a.b(makeOk);
+        a.bind(signaled);
+        a.movz(X10, 128);
+        a.add(X13, X11, X10);
+        a.bind(makeOk);
+        a.mov(X1, X13);
+        a.movz(X0, 0);
+        a.bl("h_rt_io_make_block");
+        a.b(epilogue);
+        a.bind(pipeFail);
+        a.neg(X25, X0);
+        hstr(X0, sPipePrefix);
+        a.mov(X1, X25);
+        a.bl("h_rt_io_make_errno1");
+        a.b(epilogue);
+        a.bind(forkFail);
+        a.neg(X25, X0);
+        a.ldrW(X0, SP, S_FDS);
+        a.movz(X8, 57);
+        a.svc(0);
+        a.ldrW(X0, SP, S_FDS + 4);
+        a.movz(X8, 57);
+        a.svc(0);
+        hstr(X0, sForkPrefix);
+        a.mov(X1, X25);
+        a.bl("h_rt_io_make_errno1");
+        a.b(epilogue);
+        // ---------------- child ----------------
+        a.bind(child);
+        a.ldrW(X0, SP, S_FDS);
+        a.movz(X8, 57);
+        a.svc(0);  // close read end
+        a.movz(X22, 0);  // recorded non-ENOENT errno
+        a.ldr(X19, SP, S_CAND);
+        a.ldr(X20, SP, S_ARGV);
+        a.ldr(X21, SP, S_ENVP);
+        a.ldr(X24, SP, S_FALLBACK);
+        std::string execLoop = newLbl("ri_cexec");
+        std::string execNext = newLbl("ri_cnext");
+        std::string record25 = newLbl("ri_crecord");
+        std::string execAllFail = newLbl("ri_cfail");
+        std::string haveReport = newLbl("ri_chave");
+        std::string writeErr = newLbl("ri_cwrite");
+        a.bind(execLoop);
+        a.ldr(X0, X19, 0);
+        a.cbz(X0, execAllFail);
+        a.mov(X1, X20);
+        a.mov(X2, X21);
+        a.movz(X8, 221);  // execve
+        a.svc(0);
+        a.neg(X25, X0);
+        a.movImm(X9, 8);  // ENOEXEC
+        a.cmp(X25, X9);
+        a.bcond(NE, record25);
+        a.ldr(X9, X19, 0);
+        a.str(X9, X24, 8);
+        a.ldr(X0, X24, 0);
+        a.mov(X1, X24);
+        a.mov(X2, X21);
+        a.movz(X8, 221);
+        a.svc(0);
+        a.neg(X25, X0);
+        a.movImm(X9, 2);
+        a.cmp(X25, X9);
+        a.bcond(NE, record25);
+        a.cbnz(X22, execNext);
+        a.movImm(X22, 8);
+        a.b(execNext);
+        a.bind(record25);
+        a.movImm(X9, 2);
+        a.cmp(X25, X9);
+        a.bcond(EQ, execNext);
+        a.mov(X22, X25);
+        a.bind(execNext);
+        a.addi(X19, X19, 8);
+        a.b(execLoop);
+        a.bind(execAllFail);
+        a.cbnz(X22, haveReport);
+        a.movz(X22, 2);
+        a.bind(haveReport);
+        a.bind(writeErr);
+        a.strW(X22, SP, S_ERRBUF);
+        a.ldrW(X0, SP, S_FDS + 4);
+        a.addi(X1, SP, S_ERRBUF);
+        a.movz(X2, 4);
+        a.movz(X8, 64);  // write
+        a.svc(0);
+        a.ldrW(X0, SP, S_FDS + 4);
+        a.movz(X8, 57);
+        a.svc(0);
+        a.movz(X0, 127);
+        a.movz(X8, 94);  // exit_group
+        a.svc(0);
+        a.b(execAllFail);
+        a.bind(epilogue);
+        a.addi(SP, SP, 128);
+        restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27});
+        a.ret();
+    }
+
+    // =======================================================================
+    // Public: subprocess with pipes, cwd, stdin and timeout (capture_process)
+    // =======================================================================
+    {
+        a.bind("h_rt_capture_process");
+        saveRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28});
+        a.subi(SP, SP, 480);
+        const int C_CMD = 0, C_ARGS = 8, C_CWD = 16, C_STDIN = 24, C_TIMEOUT = 32,
+                  C_CMDCSTR = 40, C_CMDLEN = 48, C_ARGV = 56, C_FALLBACK = 64,
+                  C_CAND = 72, C_ENVP = 80, C_CWDCSTR = 88, C_STDINPTR = 96,
+                  C_STDINLEN = 104, C_STDINOFF = 112, C_PID = 120, C_STATUS = 128,
+                  C_OUTBUF = 136, C_OUTLEN = 144, C_OUTCAP = 152, C_ERRBUF = 160,
+                  C_ERRLEN = 168, C_ERRCAP = 176, C_DEADLINE = 184, C_TIMEDOUT = 192,
+                  C_CHAN_STAGE = 200, C_CHAN_ERRNO = 204, C_POLL = 208, C_TS = 232,
+                  C_ERRNO = 256, F_INR = 264, F_INW = 268, F_OUTR = 272,
+                  F_OUTW = 276, F_ERRR = 280, F_ERRW = 284, F_CHANR = 288,
+                  F_CHANW = 292, C_SIGSET = 320, C_SIGOLD = 328, C_SIGFLAG = 336,
+                  C_SAWEPIPE = 344, C_SIGINFO = 352;
+        a.str(X0, SP, C_CMD);
+        a.str(X1, SP, C_ARGS);
+        a.str(X2, SP, C_CWD);
+        a.str(X3, SP, C_STDIN);
+        a.str(X4, SP, C_TIMEOUT);
+        for (int off = F_INR; off <= F_CHANW; off += 4) {
+            a.movImm(X9, 0xFFFFFFFFULL);
+            a.strW(X9, SP, off);
+        }
+        a.ldr(X0, SP, C_CMD);
+        a.bl("h_rt_io_to_cstr");
+        a.str(X0, SP, C_CMDCSTR);
+        a.ldr(X9, SP, C_CMD);
+        a.ldur(X10, X9, -8);
+        a.str(X10, SP, C_CMDLEN);
+        a.bl("h_rt_io_get_envp");
+        a.str(X0, SP, C_ENVP);
+        a.ldr(X0, SP, C_CMDCSTR);
+        a.ldr(X1, SP, C_ARGS);
+        a.bl("h_rt_io_build_argv");
+        a.str(X0, SP, C_ARGV);
+        a.ldr(X0, SP, C_ARGV);
+        a.ldr(X9, SP, C_ARGS);
+        a.ldr(X1, X9, 0);
+        a.bl("h_rt_io_build_shell_argv");
+        a.str(X0, SP, C_FALLBACK);
+        a.ldr(X0, SP, C_CMDCSTR);
+        a.ldr(X1, SP, C_CMDLEN);
+        a.bl("h_rt_io_build_candidates");
+        a.str(X0, SP, C_CAND);
+        // cwd: empty means inherit
+        {
+            a.ldr(X9, SP, C_CWD);
+            a.ldur(X10, X9, -8);
+            std::string have = newLbl("cp_cwdhave");
+            std::string done = newLbl("cp_cwddone");
+            a.cbnz(X10, have);
+            a.str(XZR, SP, C_CWDCSTR);
+            a.b(done);
+            a.bind(have);
+            a.mov(X0, X9);
+            a.bl("h_rt_io_to_cstr");
+            a.str(X0, SP, C_CWDCSTR);
+            a.bind(done);
+        }
+        // stdin buffer / length
+        a.ldr(X9, SP, C_STDIN);
+        a.str(X9, SP, C_STDINPTR);
+        a.ldur(X10, X9, -8);
+        a.str(X10, SP, C_STDINLEN);
+        a.str(XZR, SP, C_STDINOFF);
+        // deadline = now + timeout_ms * 1e6 (0 = no timeout)
+        {
+            a.ldr(X9, SP, C_TIMEOUT);
+            std::string none = newLbl("cp_notimeout_");
+            std::string done = newLbl("cp_dldone");
+            a.cmpi(X9, 0);
+            a.bcond(LE, none);
+            a.movz(X0, 1);
+            a.bl("h_rt_io_clock_ns");
+            a.mov(X19, X0);
+            a.ldr(X9, SP, C_TIMEOUT);
+            a.movImm(X10, 1000000);
+            a.mul(X9, X9, X10);
+            a.add(X9, X19, X9);
+            a.str(X9, SP, C_DEADLINE);
+            a.b(done);
+            a.bind(none);
+            a.str(XZR, SP, C_DEADLINE);
+            a.bind(done);
+        }
+        a.str(XZR, SP, C_TIMEDOUT);
+        a.str(XZR, SP, C_SIGFLAG);
+        a.str(XZR, SP, C_SAWEPIPE);
+
+        std::string cleanupPipe = newLbl("cp_cleanpipe");
+        std::string cleanupFork = newLbl("cp_cleanfork");
+        std::string epilogue = newLbl("cp_ret");
+        auto closeSlot = [&](int off) {
+            std::string skip = newLbl("cp_cskip");
+            a.ldrW(X9, SP, off);
+            a.sxtw(X9, X9);
+            a.cmpi(X9, 0);
+            a.bcond(LT, skip);
+            a.mov(X0, X9);
+            a.movz(X8, 57);
+            a.svc(0);
+            a.movImm(X9, 0xFFFFFFFFULL);
+            a.strW(X9, SP, off);
+            a.bind(skip);
+        };
+        auto closeAll = [&]() {
+            for (int off = F_INR; off <= F_CHANW; off += 4) closeSlot(off);
+        };
+        // Kill the child's whole process group (the child calls setpgid(0,0)),
+        // falling back to the direct child when the group is not created yet.
+        auto killTree = [&]() {
+            a.ldr(X0, SP, C_PID);
+            a.neg(X0, X0);
+            a.movz(X1, 9);  // SIGKILL
+            a.movz(X8, 129);  // kill
+            a.svc(0);
+            std::string ok = newLbl("cp_killok");
+            a.cmpi(X0, 0);
+            a.bcond(GE, ok);
+            a.ldr(X0, SP, C_PID);
+            a.movz(X1, 9);
+            a.movz(X8, 129);
+            a.svc(0);
+            a.bind(ok);
+        };
+        auto mkPipe = [&](int off) {
+            a.addi(X0, SP, off);
+            a.movImm(X1, 0x80000);  // O_CLOEXEC
+            a.movz(X8, 59);         // pipe2
+            a.svc(0);
+            std::string ok = newLbl("cp_pipeok");
+            a.cmpi(X0, 0);
+            a.bcond(GE, ok);
+            a.neg(X9, X0);
+            a.str(X9, SP, C_ERRNO);
+            a.b(cleanupPipe);
+            a.bind(ok);
+        };
+        mkPipe(F_INR);
+        mkPipe(F_OUTR);
+        mkPipe(F_ERRR);
+        mkPipe(F_CHANR);
+
+        std::string child = newLbl("cp_child");
+        a.movz(X0, 17);  // SIGCHLD
+        a.movz(X1, 0);
+        a.movz(X2, 0);
+        a.movz(X3, 0);
+        a.movz(X4, 0);
+        a.movz(X8, 220);  // clone
+        a.svc(0);
+        {
+            std::string ok = newLbl("cp_forkok");
+            a.cmpi(X0, 0);
+            a.bcond(GE, ok);
+            a.neg(X9, X0);
+            a.str(X9, SP, C_ERRNO);
+            a.b(cleanupFork);
+            a.bind(ok);
+        }
+        a.cbz(X0, child);
+        // ---------------- parent ----------------
+        a.str(X0, SP, C_PID);
+        {
+            // Block SIGPIPE in this thread while we may write to the child's
+            // stdin pipe after it closed the read end: write(2) then returns
+            // EPIPE instead of killing the process. Restored in the epilogue;
+            // the child was forked before the mask change and is unaffected.
+            a.str(XZR, SP, C_SIGSET);
+            a.movImm(X9, 0x1000);  // SIGPIPE = 13 -> bit 12
+            a.str(X9, SP, C_SIGSET);
+            a.movz(X0, 0);  // SIG_BLOCK
+            a.addi(X1, SP, C_SIGSET);
+            a.addi(X2, SP, C_SIGOLD);
+            a.movz(X3, 8);
+            a.movz(X8, 135);  // rt_sigprocmask
+            a.svc(0);
+            std::string failed = newLbl("cp_sigblockfail");
+            a.cmpi(X0, 0);
+            a.bcond(LT, failed);
+            a.movz(X9, 1);
+            a.str(X9, SP, C_SIGFLAG);
+            a.bind(failed);
+        }
+        closeSlot(F_INR);
+        closeSlot(F_OUTW);
+        closeSlot(F_ERRW);
+        closeSlot(F_CHANW);
+        // Read the child setup report (blocking): 0 bytes = exec succeeded.
+        {
+            std::string loop = newLbl("cp_chanloop");
+            std::string got = newLbl("cp_changot");
+            std::string done = newLbl("cp_chandone");
+            a.movz(X19, 0);
+            a.bind(loop);
+            a.ldrW(X0, SP, F_CHANR);
+            a.sxtw(X0, X0);
+            a.cmpi(X0, 0);
+            a.bcond(LT, done);
+            a.addi(X1, SP, C_CHAN_STAGE);
+            a.add(X1, X1, X19);
+            a.movz(X2, 8);
+            a.sub(X2, X2, X19);
+            a.movz(X8, 63);  // read
+            a.svc(0);
+            a.cmpi(X0, 0);
+            a.bcond(GT, got);
+            a.bcond(EQ, done);
+            a.neg(X9, X0);
+            a.movImm(X10, 4);
+            a.cmp(X9, X10);
+            a.bcond(EQ, loop);
+            a.b(done);
+            a.bind(got);
+            a.add(X19, X19, X0);
+            a.movImm(X9, 8);
+            a.cmp(X19, X9);
+            a.bcond(LT, loop);
+            a.bind(done);
+        }
+        closeSlot(F_CHANR);
+        std::string childErr = newLbl("cp_childerr");
+        {
+            std::string after = newLbl("cp_afterchan");
+            a.cbz(X19, after);
+            a.b(childErr);
+            a.bind(after);
+        }
+        // Output buffers.
+        a.movImm(X0, 4096);
+        a.bl("h_rt_alloc");
+        a.str(X0, SP, C_OUTBUF);
+        a.movImm(X0, 4096);
+        a.bl("h_rt_alloc");
+        a.str(X0, SP, C_ERRBUF);
+        a.str(XZR, SP, C_OUTLEN);
+        a.movImm(X9, 4096);
+        a.str(X9, SP, C_OUTCAP);
+        a.str(XZR, SP, C_ERRLEN);
+        a.str(X9, SP, C_ERRCAP);
+        // Empty stdin: close the write end immediately so the child sees EOF.
+        {
+            a.ldr(X9, SP, C_STDINLEN);
+            std::string open = newLbl("cp_stdinopen");
+            a.cbnz(X9, open);
+            closeSlot(F_INW);
+            a.bind(open);
+        }
+        // poll events (constant): stdin POLLOUT, stdout/stderr POLLIN.
+        a.movz(X10, 4);
+        a.strh(X10, SP, C_POLL + 4);
+        a.movz(X10, 1);
+        a.strh(X10, SP, C_POLL + 12);
+        a.strh(X10, SP, C_POLL + 20);
+
+        std::string pollLoop = newLbl("cp_poll");
+        std::string timeoutReached = newLbl("cp_timeout");
+        std::string pollError = newLbl("cp_pollerr");
+        std::string waitAndFinish = newLbl("cp_waitfinish");
+        std::string finish = newLbl("cp_finish");
+        a.bind(pollLoop);
+        // Refresh pollfd fds and clear revents.
+        a.ldrW(X9, SP, F_INW);
+        a.sxtw(X9, X9);
+        a.strW(X9, SP, C_POLL);
+        a.ldrW(X9, SP, F_OUTR);
+        a.sxtw(X9, X9);
+        a.strW(X9, SP, C_POLL + 8);
+        a.ldrW(X9, SP, F_ERRR);
+        a.sxtw(X9, X9);
+        a.strW(X9, SP, C_POLL + 16);
+        a.strh(XZR, SP, C_POLL + 6);
+        a.strh(XZR, SP, C_POLL + 14);
+        a.strh(XZR, SP, C_POLL + 22);
+        // Poll timeout from the monotonic deadline.
+        {
+            std::string noTimeout = newLbl("cp_notimeout2");
+            std::string doPoll = newLbl("cp_dopoll");
+            a.ldr(X19, SP, C_DEADLINE);
+            a.cbz(X19, noTimeout);
+            a.movz(X0, 1);
+            a.bl("h_rt_io_clock_ns");
+            a.mov(X20, X0);
+            a.cmp(X20, X19);
+            a.bcond(CS, timeoutReached);  // now >= deadline
+            a.sub(X21, X19, X20);
+            a.movImm(X22, 1000000000);
+            a.udiv(X23, X21, X22);
+            a.msub(X24, X23, X22, X21);
+            a.str(X23, SP, C_TS);
+            a.str(X24, SP, C_TS + 8);
+            a.addi(X25, SP, C_TS);
+            a.b(doPoll);
+            a.bind(noTimeout);
+            a.movz(X25, 0);
+            a.bind(doPoll);
+        }
+        a.addi(X0, SP, C_POLL);
+        a.movz(X1, 3);
+        a.mov(X2, X25);
+        a.movz(X3, 0);
+        a.movz(X4, 8);  // sigsetsize
+        a.movz(X8, 73);  // ppoll
+        a.svc(0);
+        a.cmpi(X0, 0);
+        a.bcond(LT, pollError);
+        // ---- stdin writable ----
+        {
+            std::string inDone = newLbl("cp_indone");
+            std::string inClose = newLbl("cp_inclose");
+            std::string inWrote = newLbl("cp_inwrote");
+            a.ldrh(X9, SP, C_POLL + 6);
+            a.movImm(X10, 0x1C);  // POLLOUT|POLLERR|POLLHUP
+            a.and_(X10, X9, X10);
+            a.cbz(X10, inDone);
+            a.movz(X10, 4);
+            a.and_(X10, X9, X10);
+            a.cbz(X10, inClose);
+            a.ldrW(X26, SP, F_INW);
+            a.sxtw(X26, X26);
+            a.cmpi(X26, 0);
+            a.bcond(LT, inDone);
+            a.ldr(X27, SP, C_STDINOFF);
+            a.ldr(X28, SP, C_STDINLEN);
+            a.sub(X2, X28, X27);
+            a.movImm(X3, 4096);
+            a.cmp(X2, X3);
+            a.csel(X2, X2, X3, LS);  // n = min(remaining, 4096)
+            a.ldr(X1, SP, C_STDINPTR);
+            a.add(X1, X1, X27);
+            a.mov(X0, X26);
+            a.movz(X8, 64);  // write
+            a.svc(0);
+            a.cmpi(X0, 0);
+            a.bcond(GT, inWrote);
+            a.movImm(X9, static_cast<uint64_t>(-32));  // -EPIPE
+            a.cmp(X0, X9);
+            std::string notEpipe = newLbl("cp_notepipe");
+            a.bcond(NE, notEpipe);
+            a.movz(X9, 1);
+            a.str(X9, SP, C_SAWEPIPE);
+            a.bind(notEpipe);
+            a.b(inClose);
+            a.bind(inWrote);
+            a.ldr(X27, SP, C_STDINOFF);
+            a.add(X27, X27, X0);
+            a.str(X27, SP, C_STDINOFF);
+            a.ldr(X28, SP, C_STDINLEN);
+            a.cmp(X27, X28);
+            a.bcond(LT, inDone);
+            a.bind(inClose);
+            closeSlot(F_INW);
+            a.bind(inDone);
+        }
+        // ---- stdout readable ----
+        {
+            std::string outDone = newLbl("cp_outdone");
+            std::string outSpace = newLbl("cp_outspace");
+            std::string outGot = newLbl("cp_outgot");
+            std::string outEof = newLbl("cp_outeof");
+            a.ldrh(X9, SP, C_POLL + 14);
+            a.movImm(X10, 0x19);  // POLLIN|POLLERR|POLLHUP
+            a.and_(X10, X9, X10);
+            a.cbz(X10, outDone);
+            a.ldrW(X26, SP, F_OUTR);
+            a.sxtw(X26, X26);
+            a.cmpi(X26, 0);
+            a.bcond(LT, outDone);
+            a.ldr(X27, SP, C_OUTLEN);
+            a.ldr(X28, SP, C_OUTCAP);
+            a.sub(X11, X28, X27);
+            a.cbnz(X11, outSpace);
+            a.add(X28, X28, X28);
+            a.str(X28, SP, C_OUTCAP);
+            a.ldr(X0, SP, C_OUTBUF);
+            a.mov(X1, X28);
+            a.bl("h_rt_realloc");
+            a.str(X0, SP, C_OUTBUF);
+            a.bind(outSpace);
+            a.ldr(X0, SP, F_OUTR);
+            a.sxtw(X0, X0);
+            a.ldr(X1, SP, C_OUTBUF);
+            a.ldr(X2, SP, C_OUTLEN);
+            a.add(X1, X1, X2);
+            a.ldr(X3, SP, C_OUTCAP);
+            a.sub(X2, X3, X2);
+            a.movz(X8, 63);  // read
+            a.svc(0);
+            a.cmpi(X0, 0);
+            a.bcond(GT, outGot);
+            a.bcond(EQ, outEof);
+            a.neg(X9, X0);
+            a.movImm(X10, 4);
+            a.cmp(X9, X10);
+            a.bcond(EQ, outDone);
+            a.b(outEof);
+            a.bind(outGot);
+            a.ldr(X9, SP, C_OUTLEN);
+            a.add(X9, X9, X0);
+            a.str(X9, SP, C_OUTLEN);
+            a.b(outDone);
+            a.bind(outEof);
+            closeSlot(F_OUTR);
+            a.bind(outDone);
+        }
+        // ---- stderr readable ----
+        {
+            std::string errDone = newLbl("cp_errdone");
+            std::string errSpace = newLbl("cp_errspace");
+            std::string errGot = newLbl("cp_errgot");
+            std::string errEof = newLbl("cp_erreof");
+            a.ldrh(X9, SP, C_POLL + 22);
+            a.movImm(X10, 0x19);
+            a.and_(X10, X9, X10);
+            a.cbz(X10, errDone);
+            a.ldrW(X26, SP, F_ERRR);
+            a.sxtw(X26, X26);
+            a.cmpi(X26, 0);
+            a.bcond(LT, errDone);
+            a.ldr(X27, SP, C_ERRLEN);
+            a.ldr(X28, SP, C_ERRCAP);
+            a.sub(X11, X28, X27);
+            a.cbnz(X11, errSpace);
+            a.add(X28, X28, X28);
+            a.str(X28, SP, C_ERRCAP);
+            a.ldr(X0, SP, C_ERRBUF);
+            a.mov(X1, X28);
+            a.bl("h_rt_realloc");
+            a.str(X0, SP, C_ERRBUF);
+            a.bind(errSpace);
+            a.ldr(X0, SP, F_ERRR);
+            a.sxtw(X0, X0);
+            a.ldr(X1, SP, C_ERRBUF);
+            a.ldr(X2, SP, C_ERRLEN);
+            a.add(X1, X1, X2);
+            a.ldr(X3, SP, C_ERRCAP);
+            a.sub(X2, X3, X2);
+            a.movz(X8, 63);
+            a.svc(0);
+            a.cmpi(X0, 0);
+            a.bcond(GT, errGot);
+            a.bcond(EQ, errEof);
+            a.neg(X9, X0);
+            a.movImm(X10, 4);
+            a.cmp(X9, X10);
+            a.bcond(EQ, errDone);
+            a.b(errEof);
+            a.bind(errGot);
+            a.ldr(X9, SP, C_ERRLEN);
+            a.add(X9, X9, X0);
+            a.str(X9, SP, C_ERRLEN);
+            a.b(errDone);
+            a.bind(errEof);
+            closeSlot(F_ERRR);
+            a.bind(errDone);
+        }
+        // Done when stdin write end and both read ends are closed.
+        a.ldrW(X9, SP, F_INW);
+        a.sxtw(X9, X9);
+        a.cmpi(X9, 0);
+        a.bcond(GE, pollLoop);
+        a.ldrW(X9, SP, F_OUTR);
+        a.sxtw(X9, X9);
+        a.cmpi(X9, 0);
+        a.bcond(GE, pollLoop);
+        a.ldrW(X9, SP, F_ERRR);
+        a.sxtw(X9, X9);
+        a.cmpi(X9, 0);
+        a.bcond(GE, pollLoop);
+        a.b(waitAndFinish);
+
+        // ---------------- normal completion ----------------
+        a.bind(waitAndFinish);
+        {
+            std::string waitLoop = newLbl("cp_wait");
+            std::string waitDone = newLbl("cp_waitdone");
+            std::string waitSig = newLbl("cp_waitsig");
+            std::string waitHave = newLbl("cp_waithave");
+            a.bind(waitLoop);
+            a.ldr(X0, SP, C_PID);
+            a.addi(X1, SP, C_STATUS);
+            a.movz(X2, 0);
+            a.movz(X3, 0);
+            a.movz(X8, 260);  // wait4
+            a.svc(0);
+            a.cmpi(X0, 0);
+            a.bcond(GE, waitDone);
+            a.neg(X9, X0);
+            a.movImm(X10, 4);
+            a.cmp(X9, X10);
+            a.bcond(EQ, waitLoop);
+            a.neg(X19, X0);
+            closeAll();
+            hstr(X0, sWaitPrefix);
+            a.mov(X1, X19);
+            a.bl("h_rt_io_make_errno1");
+            a.b(epilogue);
+            a.bind(waitDone);
+            a.ldr(X9, SP, C_STATUS);
+            a.movImm(X10, 0x7f);
+            a.and_(X11, X9, X10);
+            a.cbnz(X11, waitSig);
+            a.movz(X12, 8);
+            a.lsrv(X13, X9, X12);
+            a.movImm(X10, 0xff);
+            a.and_(X13, X13, X10);
+            a.b(waitHave);
+            a.bind(waitSig);
+            a.movz(X10, 128);
+            a.add(X13, X11, X10);
+            a.bind(waitHave);
+            a.mov(X25, X13);
+            a.movz(X26, 0);
+            a.b(finish);
+        }
+
+        // ---------------- poll error ----------------
+        a.bind(pollError);
+        {
+            a.neg(X19, X0);
+            killTree();
+            std::string wl = newLbl("cp_pwait");
+            std::string wd = newLbl("cp_pwaitdone");
+            a.bind(wl);
+            a.ldr(X0, SP, C_PID);
+            a.addi(X1, SP, C_STATUS);
+            a.movz(X2, 0);
+            a.movz(X3, 0);
+            a.movz(X8, 260);
+            a.svc(0);
+            a.cmpi(X0, 0);
+            a.bcond(GE, wd);
+            a.neg(X9, X0);
+            a.movImm(X10, 4);
+            a.cmp(X9, X10);
+            a.bcond(EQ, wl);
+            a.bind(wd);
+            closeAll();
+            hstr(X0, sPollPrefix);
+            a.mov(X1, X19);
+            a.bl("h_rt_io_make_errno1");
+            a.b(epilogue);
+        }
+
+        // ---------------- timeout: SIGKILL + wait + drain ----------------
+        a.bind(timeoutReached);
+        a.movImm(X9, 1);
+        a.str(X9, SP, C_TIMEDOUT);
+        killTree();
+        {
+            std::string wl = newLbl("cp_twait");
+            std::string wd = newLbl("cp_twaitdone");
+            a.bind(wl);
+            a.ldr(X0, SP, C_PID);
+            a.addi(X1, SP, C_STATUS);
+            a.movz(X2, 0);
+            a.movz(X3, 0);
+            a.movz(X8, 260);
+            a.svc(0);
+            a.cmpi(X0, 0);
+            a.bcond(GE, wd);
+            a.neg(X9, X0);
+            a.movImm(X10, 4);
+            a.cmp(X9, X10);
+            a.bcond(EQ, wl);
+            a.neg(X19, X0);
+            closeAll();
+            hstr(X0, sWaitPrefix);
+            a.mov(X1, X19);
+            a.bl("h_rt_io_make_errno1");
+            a.b(epilogue);
+            a.bind(wd);
+        }
+        closeSlot(F_INW);
+        {
+            auto emitDrain = [&](int bufOff, int lenOff, int capOff, int fdOff) {
+                std::string loop = newLbl("cp_drain");
+                std::string space = newLbl("cp_drainspace");
+                std::string got = newLbl("cp_draingot");
+                std::string eof = newLbl("cp_draineof");
+                a.bind(loop);
+                a.ldr(X9, SP, lenOff);
+                a.ldr(X10, SP, capOff);
+                a.sub(X11, X10, X9);
+                a.cbnz(X11, space);
+                a.add(X10, X10, X10);
+                a.str(X10, SP, capOff);
+                a.ldr(X0, SP, bufOff);
+                a.mov(X1, X10);
+                a.bl("h_rt_realloc");
+                a.str(X0, SP, bufOff);
+                a.bind(space);
+                a.ldrW(X0, SP, fdOff);
+                a.sxtw(X0, X0);
+                a.ldr(X1, SP, bufOff);
+                a.ldr(X2, SP, lenOff);
+                a.add(X1, X1, X2);
+                a.ldr(X3, SP, capOff);
+                a.sub(X2, X3, X2);
+                a.movz(X8, 63);
+                a.svc(0);
+                a.cmpi(X0, 0);
+                a.bcond(GT, got);
+                a.bcond(EQ, eof);
+                a.neg(X9, X0);
+                a.movImm(X10, 4);
+                a.cmp(X9, X10);
+                a.bcond(EQ, loop);
+                a.b(eof);
+                a.bind(got);
+                a.ldr(X9, SP, lenOff);
+                a.add(X9, X9, X0);
+                a.str(X9, SP, lenOff);
+                a.b(loop);
+                a.bind(eof);
+                closeSlot(fdOff);
+            };
+            emitDrain(C_OUTBUF, C_OUTLEN, C_OUTCAP, F_OUTR);
+            emitDrain(C_ERRBUF, C_ERRLEN, C_ERRCAP, F_ERRR);
+        }
+        closeAll();
+        a.movImm(X25, 124);
+        a.movz(X26, 1);
+        a.b(finish);
+
+        // ---------------- child setup / exec failure report ----------------
+        a.bind(child);
+        a.movz(X0, 0);
+        a.movz(X1, 0);
+        a.movz(X8, 154);  // setpgid(0, 0): own process group for timeout kill
+        a.svc(0);
+        closeSlot(F_INW);
+        closeSlot(F_OUTR);
+        closeSlot(F_ERRR);
+        closeSlot(F_CHANR);
+        std::string setupFail = newLbl("cp_setupfail");
+        std::string chdirFail = newLbl("cp_chdirfail");
+        std::string writeChan = newLbl("cp_writechan");
+        {
+            // fd 0 <- inR
+            std::string ready = newLbl("cp_inready");
+            a.ldrW(X9, SP, F_INR);
+            a.sxtw(X9, X9);
+            a.cmpi(X9, 0);
+            a.bcond(EQ, ready);
+            a.mov(X0, X9);
+            a.movz(X1, 0);
+            a.movz(X2, 0);
+            a.movz(X8, 24);  // dup3
+            a.svc(0);
+            a.neg(X10, X0);
+            a.cmpi(X0, 0);
+            a.bcond(LT, setupFail);
+            a.ldrW(X0, SP, F_INR);
+            a.sxtw(X0, X0);
+            a.movz(X8, 57);
+            a.svc(0);
+            a.bind(ready);
+        }
+        {
+            // fd 1 <- outW
+            std::string ready = newLbl("cp_outready");
+            a.ldrW(X9, SP, F_OUTW);
+            a.sxtw(X9, X9);
+            a.cmpi(X9, 1);
+            a.bcond(EQ, ready);
+            a.mov(X0, X9);
+            a.movz(X1, 1);
+            a.movz(X2, 0);
+            a.movz(X8, 24);
+            a.svc(0);
+            a.neg(X10, X0);
+            a.cmpi(X0, 0);
+            a.bcond(LT, setupFail);
+            a.ldrW(X0, SP, F_OUTW);
+            a.sxtw(X0, X0);
+            a.movz(X8, 57);
+            a.svc(0);
+            a.bind(ready);
+        }
+        {
+            // fd 2 <- errW
+            std::string ready = newLbl("cp_errready");
+            a.ldrW(X9, SP, F_ERRW);
+            a.sxtw(X9, X9);
+            a.cmpi(X9, 2);
+            a.bcond(EQ, ready);
+            a.mov(X0, X9);
+            a.movz(X1, 2);
+            a.movz(X2, 0);
+            a.movz(X8, 24);
+            a.svc(0);
+            a.neg(X10, X0);
+            a.cmpi(X0, 0);
+            a.bcond(LT, setupFail);
+            a.ldrW(X0, SP, F_ERRW);
+            a.sxtw(X0, X0);
+            a.movz(X8, 57);
+            a.svc(0);
+            a.bind(ready);
+        }
+        {
+            std::string done = newLbl("cp_chdirdone");
+            a.ldr(X9, SP, C_CWDCSTR);
+            a.cbz(X9, done);
+            a.mov(X0, X9);
+            a.movz(X8, 49);  // chdir
+            a.svc(0);
+            a.neg(X10, X0);
+            a.cmpi(X0, 0);
+            a.bcond(LT, chdirFail);
+            a.bind(done);
+        }
+        // exec loop
+        {
+            std::string execLoop = newLbl("cp_cexec");
+            std::string execNext = newLbl("cp_cnext");
+            std::string record25 = newLbl("cp_crecord");
+            std::string execAllFail = newLbl("cp_cfail");
+            std::string haveReport = newLbl("cp_chave");
+            a.ldr(X19, SP, C_CAND);
+            a.ldr(X20, SP, C_ARGV);
+            a.ldr(X21, SP, C_ENVP);
+            a.ldr(X24, SP, C_FALLBACK);
+            a.movz(X22, 0);
+            a.bind(execLoop);
+            a.ldr(X0, X19, 0);
+            a.cbz(X0, execAllFail);
+            a.mov(X1, X20);
+            a.mov(X2, X21);
+            a.movz(X8, 221);  // execve
+            a.svc(0);
+            a.neg(X25, X0);
+            a.movImm(X9, 8);  // ENOEXEC
+            a.cmp(X25, X9);
+            a.bcond(NE, record25);
+            a.ldr(X9, X19, 0);
+            a.str(X9, X24, 8);
+            a.ldr(X0, X24, 0);
+            a.mov(X1, X24);
+            a.mov(X2, X21);
+            a.movz(X8, 221);
+            a.svc(0);
+            a.neg(X25, X0);
+            a.movImm(X9, 2);
+            a.cmp(X25, X9);
+            a.bcond(NE, record25);
+            a.cbnz(X22, execNext);
+            a.movImm(X22, 8);
+            a.b(execNext);
+            a.bind(record25);
+            a.movImm(X9, 2);
+            a.cmp(X25, X9);
+            a.bcond(EQ, execNext);
+            a.mov(X22, X25);
+            a.bind(execNext);
+            a.addi(X19, X19, 8);
+            a.b(execLoop);
+            a.bind(execAllFail);
+            a.cbnz(X22, haveReport);
+            a.movz(X22, 2);
+            a.bind(haveReport);
+            a.mov(X11, X22);
+            a.movz(X10, 2);  // stage 2: exec failure
+            a.b(writeChan);
+        }
+        a.bind(setupFail);
+        a.mov(X11, X10);
+        a.movz(X10, 2);
+        a.b(writeChan);
+        a.bind(chdirFail);
+        a.mov(X11, X10);
+        a.movz(X10, 1);  // stage 1: chdir failure
+        a.bind(writeChan);
+        a.strW(X10, SP, C_CHAN_STAGE);
+        a.strW(X11, SP, C_CHAN_ERRNO);
+        a.ldrW(X0, SP, F_CHANW);
+        a.sxtw(X0, X0);
+        a.addi(X1, SP, C_CHAN_STAGE);
+        a.movz(X2, 8);
+        a.movz(X8, 64);  // write
+        a.svc(0);
+        a.movz(X0, 127);
+        a.movz(X8, 94);  // exit_group
+        a.svc(0);
+        a.b(writeChan);
+
+        // ---------------- parent: child setup failure ----------------
+        a.bind(childErr);
+        {
+            std::string have = newLbl("cp_cerrhave");
+            a.movImm(X9, 8);
+            a.cmp(X19, X9);
+            a.bcond(GE, have);
+            a.movz(X9, 2);
+            a.strW(X9, SP, C_CHAN_STAGE);
+            a.strW(X9, SP, C_CHAN_ERRNO);
+            a.bind(have);
+            std::string wl = newLbl("cp_cwait");
+            std::string wd = newLbl("cp_cwaitdone");
+            a.bind(wl);
+            a.ldr(X0, SP, C_PID);
+            a.addi(X1, SP, C_STATUS);
+            a.movz(X2, 0);
+            a.movz(X3, 0);
+            a.movz(X8, 260);
+            a.svc(0);
+            a.cmpi(X0, 0);
+            a.bcond(GE, wd);
+            a.neg(X9, X0);
+            a.movImm(X10, 4);
+            a.cmp(X9, X10);
+            a.bcond(EQ, wl);
+            a.bind(wd);
+            a.ldrW(X21, SP, C_CHAN_STAGE);
+            a.ldrW(X22, SP, C_CHAN_ERRNO);
+            closeAll();
+            std::string ceExec = newLbl("cp_cexec");
+            std::string ceOther = newLbl("cp_ceother");
+            a.cmpi(X21, 1);
+            a.bcond(NE, ceExec);
+            hstr(X0, sChdirFail);
+            a.ldr(X1, SP, C_CWD);
+            a.mov(X2, X22);
+            a.bl("h_rt_io_err_errno");
+            a.b(epilogue);
+            a.bind(ceExec);
+            a.movImm(X9, 2);
+            a.cmp(X22, X9);
+            a.bcond(NE, ceOther);
+            hstr(X0, sCmdNotFound);
+            a.ldr(X1, SP, C_CMD);
+            a.bl("h_rt_io_make_err2");
+            a.b(epilogue);
+            a.bind(ceOther);
+            hstr(X0, sExecFail);
+            a.ldr(X1, SP, C_CMD);
+            a.mov(X2, X22);
+            a.bl("h_rt_io_err_errno");
+            a.b(epilogue);
+        }
+
+        // ---------------- finish: wrap ProcessOutput in Ok ----------------
+        a.bind(finish);
+        {
+            a.ldr(X0, SP, C_OUTBUF);
+            a.ldr(X1, SP, C_OUTLEN);
+            a.bl("h_rt_io_str_from_buf");
+            a.mov(X27, X0);
+            a.ldr(X0, SP, C_ERRBUF);
+            a.ldr(X1, SP, C_ERRLEN);
+            a.bl("h_rt_io_str_from_buf");
+            a.mov(X28, X0);
+            a.movz(X0, 32);
+            a.bl("h_rt_alloc");
+            a.str(X25, X0, 0);
+            a.str(X27, X0, 8);
+            a.str(X28, X0, 16);
+            a.strb(X26, X0, 24);
+            a.mov(X1, X0);
+            a.movz(X0, 0);
+            a.bl("h_rt_io_make_block");
+            a.b(epilogue);
+        }
+
+        // ---------------- shared error paths ----------------
+        a.bind(cleanupPipe);
+        closeAll();
+        hstr(X0, sPipePrefix);
+        a.ldr(X1, SP, C_ERRNO);
+        a.bl("h_rt_io_make_errno1");
+        a.b(epilogue);
+
+        a.bind(cleanupFork);
+        closeAll();
+        hstr(X0, sForkPrefix);
+        a.ldr(X1, SP, C_ERRNO);
+        a.bl("h_rt_io_make_errno1");
+        a.b(epilogue);
+
+        a.bind(epilogue);
+        a.mov(X19, X0);  // preserve the Result across the signal-mask calls
+        {
+            std::string skip = newLbl("cp_sigskip");
+            std::string skipRestore = newLbl("cp_sigrestore");
+            a.ldr(X9, SP, C_SIGFLAG);
+            a.cbz(X9, skip);
+            // Consume the SIGPIPE we generated (if the old mask did not have
+            // SIGPIPE blocked) before restoring the caller's signal mask.
+            a.ldr(X10, SP, C_SAWEPIPE);
+            a.cbz(X10, skipRestore);
+            a.ldr(X11, SP, C_SIGOLD);
+            a.movImm(X12, 0x1000);
+            a.and_(X13, X11, X12);
+            a.cbnz(X13, skipRestore);
+            a.str(XZR, SP, C_TS);
+            a.str(XZR, SP, C_TS + 8);
+            a.addi(X0, SP, C_SIGSET);
+            a.addi(X1, SP, C_SIGINFO);
+            a.addi(X2, SP, C_TS);
+            a.movz(X3, 8);
+            a.movz(X8, 137);  // rt_sigtimedwait
+            a.svc(0);
+            a.bind(skipRestore);
+            a.movz(X0, 2);  // SIG_SETMASK
+            a.addi(X1, SP, C_SIGOLD);
+            a.movz(X2, 0);
+            a.movz(X3, 8);
+            a.movz(X8, 135);  // rt_sigprocmask
+            a.svc(0);
+            a.bind(skip);
+        }
+        a.mov(X0, X19);
+        a.addi(SP, SP, 480);
         restoreRegs(a, {X19, X20, X21, X22, X23, X24, X25, X26, X27, X28});
         a.ret();
     }

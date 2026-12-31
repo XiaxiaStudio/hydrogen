@@ -8165,6 +8165,126 @@ struct X64Codegen::Impl {
             a_.call("h_rt_exec");
             return;
         }
+        if (name == "host_target") {
+            need(0);
+            loadStrValue(RAX, target_ == X64Target::Windows ? "x86_64-windows"
+                                                             : "x86_64-linux");
+            return;
+        }
+        {
+            // Host OS builtins implemented by the Linux runtime only; the
+            // Windows target reports a clear compile-time diagnostic.
+            static const char* const kHostBuiltins[] = {
+                "read_dir", "is_file", "is_dir", "create_dir_all", "remove_dir_all",
+                "cwd", "canonical_path", "self_exe_path", "read_stdin", "run_inherit",
+                "capture_process", "chmod", "temp_dir", "process_id", "remove_file",
+                "create_dir",
+            };
+            bool isHostBuiltin = false;
+            for (const char* n : kHostBuiltins) {
+                if (name == n) { isHostBuiltin = true; break; }
+            }
+            if (isHostBuiltin && target_ == X64Target::Windows) {
+                unsupported(e->loc, "builtin '" + name +
+                                        "' is not supported by the x86_64-windows target yet "
+                                        "(implemented on aarch64-linux and x86_64-linux)");
+            }
+            if (isHostBuiltin) {
+                if (name == "read_dir") {
+                    need(1); evalExpr(e->args[0]); a_.mov(RDI, RAX);
+                    a_.call("h_rt_read_dir"); return;
+                }
+                if (name == "is_file") {
+                    need(1); evalExpr(e->args[0]); a_.mov(RDI, RAX);
+                    a_.call("h_rt_is_file"); return;
+                }
+                if (name == "is_dir") {
+                    need(1); evalExpr(e->args[0]); a_.mov(RDI, RAX);
+                    a_.call("h_rt_is_dir"); return;
+                }
+                if (name == "create_dir_all") {
+                    need(1); evalExpr(e->args[0]); a_.mov(RDI, RAX);
+                    a_.call("h_rt_create_dir_all"); return;
+                }
+                if (name == "remove_dir_all") {
+                    need(1); evalExpr(e->args[0]); a_.mov(RDI, RAX);
+                    a_.call("h_rt_remove_dir_all"); return;
+                }
+                if (name == "cwd") {
+                    need(0); a_.call("h_rt_cwd"); return;
+                }
+                if (name == "canonical_path") {
+                    need(1); evalExpr(e->args[0]); a_.mov(RDI, RAX);
+                    a_.call("h_rt_canonical_path"); return;
+                }
+                if (name == "self_exe_path") {
+                    need(0); a_.call("h_rt_self_exe_path"); return;
+                }
+                if (name == "read_stdin") {
+                    need(1); evalExpr(e->args[0]); a_.mov(RDI, RAX);
+                    a_.call("h_rt_read_stdin"); return;
+                }
+                if (name == "run_inherit") {
+                    need(2);
+                    evalExpr(e->args[0]);
+                    int cmdSlot = allocSlot();
+                    a_.mov(slotMem(cmdSlot), RAX);
+                    evalExpr(e->args[1]);
+                    a_.mov(RSI, RAX);
+                    a_.mov(RDI, slotMem(cmdSlot));
+                    a_.call("h_rt_run_inherit");
+                    return;
+                }
+                if (name == "capture_process") {
+                    need(5);
+                    evalExpr(e->args[0]);
+                    int cmdSlot = allocSlot();
+                    a_.mov(slotMem(cmdSlot), RAX);
+                    evalExpr(e->args[1]);
+                    int argsSlot = allocSlot();
+                    a_.mov(slotMem(argsSlot), RAX);
+                    evalExpr(e->args[2]);
+                    int cwdSlot = allocSlot();
+                    a_.mov(slotMem(cwdSlot), RAX);
+                    evalExpr(e->args[3]);
+                    int stdinSlot = allocSlot();
+                    a_.mov(slotMem(stdinSlot), RAX);
+                    evalExpr(e->args[4]);
+                    a_.mov(R8, RAX);
+                    a_.mov(RDI, slotMem(cmdSlot));
+                    a_.mov(RSI, slotMem(argsSlot));
+                    a_.mov(RDX, slotMem(cwdSlot));
+                    a_.mov(RCX, slotMem(stdinSlot));
+                    a_.call("h_rt_capture_process");
+                    return;
+                }
+                if (name == "chmod") {
+                    need(2);
+                    evalExpr(e->args[0]);
+                    int pathSlot = allocSlot();
+                    a_.mov(slotMem(pathSlot), RAX);
+                    evalExpr(e->args[1]);
+                    a_.mov(RSI, RAX);
+                    a_.mov(RDI, slotMem(pathSlot));
+                    a_.call("h_rt_chmod");
+                    return;
+                }
+                if (name == "temp_dir") {
+                    need(0); a_.call("h_rt_temp_dir"); return;
+                }
+                if (name == "process_id") {
+                    need(0); a_.call("h_rt_process_id"); return;
+                }
+                if (name == "remove_file") {
+                    need(1); evalExpr(e->args[0]); a_.mov(RDI, RAX);
+                    a_.call("h_rt_remove_file"); return;
+                }
+                if (name == "create_dir") {
+                    need(1); evalExpr(e->args[0]); a_.mov(RDI, RAX);
+                    a_.call("h_rt_create_dir"); return;
+                }
+            }
+        }
         if (name == "clock") {
             need(0);
             a_.call("h_rt_clock");

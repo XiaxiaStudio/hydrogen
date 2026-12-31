@@ -1,0 +1,9 @@
+file=true dir=true file_as_dir=false dir_as_file=false
+missing_file=false missing_dir=false
+empty_file=false empty_dir=false
+ln_file_code=0
+ln_dir_code=0
+link_is_file=true link_is_dir=true
+link_dir_entries=inner
+cleanup=ok
+gone=true

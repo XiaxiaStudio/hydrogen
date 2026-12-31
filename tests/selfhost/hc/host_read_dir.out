@@ -1,0 +1,7 @@
+empty_len=0
+sorted=.hidden,10.txt,2.txt,Z.txt,a.txt,aa.txt,b.txt,dir1,empty
+missing_err=cannot open directory: <TMP>/missing: No such file or directory
+file_err=cannot open directory: <TMP>/a.txt: Not a directory
+empty_path_err=cannot open directory: : No such file or directory
+cleanup=ok
+gone=true

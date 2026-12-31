@@ -1,0 +1,44 @@
+fn main() {
+    let base = temp_dir() + "/hydrogen_host_readdir_" + str(process_id())
+    match remove_dir_all(base) {
+        Result::Ok(_) => {}
+        Result::Err(e) => println("preclean_err={}", e),
+    }
+    match create_dir_all(base + "/empty") {
+        Result::Ok(_) => {}
+        Result::Err(e) => println("mkdir_err={}", e),
+    }
+    match write_file(base + "/b.txt", "b") { Result::Ok(_) => {}, Result::Err(e) => println("w_err={}", e) }
+    match write_file(base + "/a.txt", "a") { Result::Ok(_) => {}, Result::Err(e) => println("w_err={}", e) }
+    match write_file(base + "/Z.txt", "z") { Result::Ok(_) => {}, Result::Err(e) => println("w_err={}", e) }
+    match write_file(base + "/aa.txt", "aa") { Result::Ok(_) => {}, Result::Err(e) => println("w_err={}", e) }
+    match write_file(base + "/10.txt", "10") { Result::Ok(_) => {}, Result::Err(e) => println("w_err={}", e) }
+    match write_file(base + "/2.txt", "2") { Result::Ok(_) => {}, Result::Err(e) => println("w_err={}", e) }
+    match write_file(base + "/.hidden", "h") { Result::Ok(_) => {}, Result::Err(e) => println("w_err={}", e) }
+    match create_dir(base + "/dir1") { Result::Ok(_) => {}, Result::Err(e) => println("mkdir1_err={}", e) }
+    match read_dir(base + "/empty") {
+        Result::Ok(v) => println("empty_len={}", v.len()),
+        Result::Err(e) => println("empty_err={}", e),
+    }
+    match read_dir(base) {
+        Result::Ok(v) => println("sorted={}", v.join(",")),
+        Result::Err(e) => println("list_err={}", e),
+    }
+    match read_dir(base + "/missing") {
+        Result::Ok(_) => println("missing=unexpected"),
+        Result::Err(e) => println("missing_err={}", e.replace(base, "<TMP>")),
+    }
+    match read_dir(base + "/a.txt") {
+        Result::Ok(_) => println("file_dir=unexpected"),
+        Result::Err(e) => println("file_err={}", e.replace(base, "<TMP>")),
+    }
+    match read_dir("") {
+        Result::Ok(_) => println("empty_path=unexpected"),
+        Result::Err(e) => println("empty_path_err={}", e.replace(base, "<TMP>")),
+    }
+    match remove_dir_all(base) {
+        Result::Ok(_) => println("cleanup=ok"),
+        Result::Err(e) => println("cleanup_err={}", e),
+    }
+    println("gone={}",!is_dir(base))
+}

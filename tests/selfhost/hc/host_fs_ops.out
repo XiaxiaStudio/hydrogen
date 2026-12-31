@@ -1,0 +1,30 @@
+mkdir_nested: ok
+mkdir_existing: ok
+mkdir_again_slash: ok
+write_file: ok
+mkdir_on_file: err[failed to create directory: <TMP>/f: File exists]
+mkdir_under_file: err[failed to create directory: <TMP>/f/sub: File exists]
+single_dir: ok
+single_dir_again: err[failed to create directory: <TMP>/one: File exists]
+mkdir_tree: ok
+mkdir_outside: ok
+write_script: ok
+write_script2: ok
+write_outside: ok
+symlink_out: ok(0)
+symlink_top: ok(0)
+remove_file: ok
+remove_file_missing: err[failed to remove file: <TMP>/f: No such file or directory]
+remove_tree: ok
+tree_gone=true outside_kept=true
+remove_symlink_slash: ok
+link_top_gone=true outside_kept_after_symlink=true
+remove_missing_dir: ok
+remove_empty_path: ok
+remove_file_via_tree: ok
+one_gone=true
+chmod: ok
+chmod_executable=true
+chmod_missing: err[failed to change mode: <TMP>/nope: No such file or directory]
+cleanup: ok
+gone=true

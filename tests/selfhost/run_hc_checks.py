@@ -147,6 +147,12 @@ check-corpus inputs:
     loopback listener, repeated-connect stress sidecar) and the stdlib_httpc
     import/protocol golden. Negative diagnostics cover extern ABI/header/
     link_name/body/genericity/parameter-return-type errors and TCP arity/types.
+  * fixtures cover the host OS primitives (read_dir byte-sorted listing,
+    is_file/is_dir, create_dir_all/create_dir/remove_dir_all/remove_file,
+    chmod, cwd, canonical_path, self_exe_path, host_target, read_stdin,
+    run_inherit and capture_process including timeout kill/124, signal status,
+    large/binary stdin/stdout/stderr, PATH lookup and ProcessOutput fields);
+    negative diagnostics cover host builtin arity/type checks.
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
     adjacent `.needle` file (used for self/immutability, alias,

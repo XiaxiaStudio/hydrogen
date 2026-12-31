@@ -1,0 +1,51 @@
+fn show(label: String, r: Result<Unit, String>, base: String) {
+    match r {
+        Result::Ok(_) => println("{}: ok", label),
+        Result::Err(e) => println("{}: err[{}]", label, e.replace(base, "<TMP>")),
+    }
+}
+
+fn showi(label: String, r: Result<Int, String>, base: String) {
+    match r {
+        Result::Ok(c) => println("{}: ok({})", label, c),
+        Result::Err(e) => println("{}: err[{}]", label, e.replace(base, "<TMP>")),
+    }
+}
+
+fn main() {
+    let base = temp_dir() + "/hydrogen_host_ops_" + str(process_id())
+    match remove_dir_all(base) { Result::Ok(_) => {}, Result::Err(e) => println("preclean_err={}", e) }
+    show("mkdir_nested", create_dir_all(base + "/a/b"), base)
+    show("mkdir_existing", create_dir_all(base + "/a/b"), base)
+    show("mkdir_again_slash", create_dir_all(base + "/a/b/"), base)
+    show("write_file", write_file(base + "/f", "x"), base)
+    show("mkdir_on_file", create_dir_all(base + "/f"), base)
+    show("mkdir_under_file", create_dir_all(base + "/f/sub"), base)
+    show("single_dir", create_dir(base + "/one"), base)
+    show("single_dir_again", create_dir(base + "/one"), base)
+    show("mkdir_tree", create_dir_all(base + "/tree/sub"), base)
+    show("mkdir_outside", create_dir_all(base + "/outside"), base)
+    show("write_script", write_file(base + "/tree/keep.txt", "k"), base)
+    show("write_script2", write_file(base + "/tree/sub/deep.txt", "d"), base)
+    show("write_outside", write_file(base + "/outside/keep.txt", "o"), base)
+    showi("symlink_out", run_inherit("ln", ["-s", base + "/outside", base + "/tree/link"]), base)
+    showi("symlink_top", run_inherit("ln", ["-s", base + "/outside", base + "/link_top"]), base)
+    show("remove_file", remove_file(base + "/f"), base)
+    show("remove_file_missing", remove_file(base + "/f"), base)
+    show("remove_tree", remove_dir_all(base + "/tree"), base)
+    println("tree_gone={} outside_kept={}",!is_dir(base + "/tree"), is_file(base + "/outside/keep.txt"))
+    show("remove_symlink_slash", remove_dir_all(base + "/link_top/"), base)
+    println("link_top_gone={} outside_kept_after_symlink={}",!is_dir(base + "/link_top"), is_file(base + "/outside/keep.txt"))
+    show("remove_missing_dir", remove_dir_all(base + "/never"), base)
+    show("remove_empty_path", remove_dir_all(""), base)
+    show("remove_file_via_tree", remove_dir_all(base + "/one"), base)
+    println("one_gone={}",!is_dir(base + "/one"))
+    show("chmod", chmod(base + "/outside/keep.txt", 493), base)
+    match run_inherit("test", ["-x", base + "/outside/keep.txt"]) {
+        Result::Ok(c) => println("chmod_executable={}", c == 0),
+        Result::Err(e) => println("chmod_test_err={}", e),
+    }
+    show("chmod_missing", chmod(base + "/nope", 493), base)
+    show("cleanup", remove_dir_all(base), base)
+    println("gone={}",!is_dir(base))
+}

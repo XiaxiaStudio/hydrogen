@@ -3,6 +3,15 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.18 M2：宿主 OS 原语与 CLI 阶段 1（2027-01-01）
+
+- [x] 版本号同步 `1.4.17` → `1.4.18`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] 参考侧宿主原语（`host-builtins-ref` 72fb3e0 合入：`src/{sema,sema.hpp,lsp,native_codegen,native_rt_io,x64_codegen,x64_runtime}` + SPEC §9.1 + 8 组 tests/run/host_*）；H 侧 `sema.hydro` + `hc_host_src.hydro` + hc 实现（8 正 + 4 负）；hc CLI 阶段 1（version/help/build/check/run、选项、人类/JSON 诊断、缓存运行、参数/退出码）；修复 `run_check_checks.py` 的 `--reference` 传递。
+- [x] 验证：tests/run **142/142**；run_tests **634/634**；tooling 46/46；x64 **307/307**（qemu 复核）；run_hc_checks **1725/1725**；M1 **338+1414**；run_cli_checks **15/34**（19 项延后）；fmt 全仓干净；fix1==fix2==fix3 **2,926,737 B `75e68db7…`**（boot-1417 109/121/121s；负责人独立 stage1 108.8s 同 sha）；seed12 gate hc_h1 **2,926,745 B `ccf3fb99…`**；check_dump **1,976,219 B `0fb5dbe0…`**（338+1414 两阶段一致）。
+- [ ] 发布：`v1.4.18` tag 触发 npm 1.4.18 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
+- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
+- [ ] registry 安装验证：待 `v1.4.18` 发布后执行。
+
 ## 1.4.17 M2：FFI 动态 ELF 与 TCP 运行时（2027-01-01）
 
 - [x] 版本号同步 `1.4.16` → `1.4.17`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

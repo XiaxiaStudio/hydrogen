@@ -1,0 +1,4 @@
+zero_len=0 neg_len=0
+a=[hello] a_len=5
+b_len=11 b_starts_nl=true b_eq=true
+eof_len=0

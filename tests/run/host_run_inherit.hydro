@@ -1,0 +1,52 @@
+fn main() {
+    let base = temp_dir() + "/hydrogen_host_run_" + str(process_id())
+    match remove_dir_all(base) { Result::Ok(_) => {}, Result::Err(e) => println("preclean_err={}", e) }
+    match run_inherit("echo", ["inherited", "ok"]) {
+        Result::Ok(c) => println("echo_code={}", c),
+        Result::Err(e) => println("echo_err={}", e),
+    }
+    match run_inherit("echo", ["a b", "c"]) {
+        Result::Ok(c) => println("echo_args_code={}", c),
+        Result::Err(e) => println("echo_args_err={}", e),
+    }
+    match run_inherit("/bin/sh", ["-c", "exit 7"]) {
+        Result::Ok(c) => println("exit_code={}", c),
+        Result::Err(e) => println("exit_err={}", e),
+    }
+    match run_inherit("/bin/sh", ["-c", "kill -9 $$"]) {
+        Result::Ok(c) => println("signal_code={}", c),
+        Result::Err(e) => println("signal_err={}", e),
+    }
+    match run_inherit("/bin/true", []) {
+        Result::Ok(c) => println("true_code={}", c),
+        Result::Err(e) => println("true_err={}", e),
+    }
+    match run_inherit("no-such-cmd-xyz", []) {
+        Result::Ok(c) => println("missing_code={}", c),
+        Result::Err(e) => println("missing_err={}", e),
+    }
+    match create_dir_all(base) { Result::Ok(_) => {}, Result::Err(e) => println("mkdir_err={}", e) }
+    match write_file(base + "/script", "echo script-ran\n") {
+        Result::Ok(_) => {}
+        Result::Err(e) => println("script_write_err={}", e),
+    }
+    match chmod(base + "/script", 493) { Result::Ok(_) => {}, Result::Err(e) => println("script_chmod_err={}", e) }
+    match run_inherit(base + "/script", ["arg"]) {
+        Result::Ok(c) => println("script_code={}", c),
+        Result::Err(e) => println("script_err={}", e),
+    }
+    match write_file(base + "/noexec", "x") {
+        Result::Ok(_) => {}
+        Result::Err(e) => println("noexec_write_err={}", e),
+    }
+    match run_inherit(base + "/noexec", []) {
+        Result::Ok(c) => println("noexec_code={}", c),
+        Result::Err(e) => println("noexec_err={}", e.replace(base, "<TMP>")),
+    }
+    match run_inherit(base + "/missing", []) {
+        Result::Ok(c) => println("missing_path_code={}", c),
+        Result::Err(e) => println("missing_path_err={}", e.replace(base, "<TMP>")),
+    }
+    match remove_dir_all(base) { Result::Ok(_) => println("cleanup=ok"), Result::Err(e) => println("cleanup_err={}", e) }
+    println("gone={}",!is_dir(base))
+}

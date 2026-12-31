@@ -276,6 +276,7 @@ struct Sema {
     builtin_result: Int,
     builtin_iter_pair: Int,
     builtin_indexed: Int,
+    builtin_process_output: Int,
     builtin_allocator: Int,
 }
 
@@ -1226,14 +1227,14 @@ unsafe fn type_name_in_use(s: *mut Sema, name_idx: Int) -> Bool {
 }
 
 unsafe fn is_reserved_type_name(name: String) -> Bool {
-    if name == "Int" || name == "Float" || name == "Bool" || name == "String" || name == "Unit" || name == "Never" || name == "Array" || name == "Map" || name == "Set" || name == "Option" || name == "Result" || name == "Channel" || name == "JoinHandle" || name == "Json" || name == "Iterator" || name == "IterPair" || name == "Indexed" || name == "Mutex" || name == "MutexGuard" || name == "RwLock" || name == "RwReadGuard" || name == "RwWriteGuard" || name == "Condvar" || name == "Once" || name == "AtomicBool" || name == "AtomicU8" || name == "AtomicU16" || name == "AtomicU32" || name == "AtomicU64" || name == "AtomicUsize" || name == "Ordering" || name == "Allocator" || name == "Self" {
+    if name == "Int" || name == "Float" || name == "Bool" || name == "String" || name == "Unit" || name == "Never" || name == "Array" || name == "Map" || name == "Set" || name == "Option" || name == "Result" || name == "Channel" || name == "JoinHandle" || name == "Json" || name == "Iterator" || name == "IterPair" || name == "Indexed" || name == "ProcessOutput" || name == "Mutex" || name == "MutexGuard" || name == "RwLock" || name == "RwReadGuard" || name == "RwWriteGuard" || name == "Condvar" || name == "Once" || name == "AtomicBool" || name == "AtomicU8" || name == "AtomicU16" || name == "AtomicU32" || name == "AtomicU64" || name == "AtomicUsize" || name == "Ordering" || name == "Allocator" || name == "Self" {
         return true
     }
     return false
 }
 
 unsafe fn is_builtin_func_name(name: String) -> Bool {
-    if name == "print" || name == "println" || name == "eprintln" || name == "format" || name == "panic" || name == "assert" || name == "len" || name == "str" || name == "int" || name == "float" || name == "abs" || name == "min" || name == "max" || name == "sqrt" || name == "pow" || name == "floor" || name == "ceil" || name == "round" || name == "sin" || name == "cos" || name == "tan" || name == "log" || name == "exp" || name == "args" || name == "env" || name == "read_line" || name == "read_file" || name == "write_file" || name == "exit" || name == "clock" || name == "filled_array" || name == "spawn" || name == "channel" || name == "now_ms" || name == "monotonic_ms" || name == "sleep_ms" || name == "exec" || name == "tcp_listen" || name == "tcp_accept" || name == "tcp_read" || name == "tcp_write" || name == "tcp_close" || name == "tcp_connect" || name == "json_parse" || name == "json_stringify" || name == "json_stringify_pretty" || name == "json_null" || name == "json_bool" || name == "json_int" || name == "json_float" || name == "json_string" || name == "json_array" || name == "json_object" || name == "addr_of" || name == "addr_of_mut" || name == "size_of" || name == "align_of" || name == "offset_of" || name == "fence" || name == "compiler_fence" || name == "raw_alloc" || name == "raw_alloc_keepgc" || name == "raw_free" {
+    if name == "print" || name == "println" || name == "eprintln" || name == "format" || name == "panic" || name == "assert" || name == "len" || name == "str" || name == "int" || name == "float" || name == "abs" || name == "min" || name == "max" || name == "sqrt" || name == "pow" || name == "floor" || name == "ceil" || name == "round" || name == "sin" || name == "cos" || name == "tan" || name == "log" || name == "exp" || name == "args" || name == "env" || name == "read_line" || name == "read_file" || name == "write_file" || name == "exit" || name == "clock" || name == "filled_array" || name == "spawn" || name == "channel" || name == "now_ms" || name == "monotonic_ms" || name == "sleep_ms" || name == "exec" || name == "read_dir" || name == "is_file" || name == "is_dir" || name == "create_dir_all" || name == "remove_dir_all" || name == "cwd" || name == "canonical_path" || name == "self_exe_path" || name == "host_target" || name == "read_stdin" || name == "run_inherit" || name == "capture_process" || name == "chmod" || name == "temp_dir" || name == "process_id" || name == "remove_file" || name == "create_dir" || name == "tcp_listen" || name == "tcp_accept" || name == "tcp_read" || name == "tcp_write" || name == "tcp_close" || name == "tcp_connect" || name == "json_parse" || name == "json_stringify" || name == "json_stringify_pretty" || name == "json_null" || name == "json_bool" || name == "json_int" || name == "json_float" || name == "json_string" || name == "json_array" || name == "json_object" || name == "addr_of" || name == "addr_of_mut" || name == "size_of" || name == "align_of" || name == "offset_of" || name == "fence" || name == "compiler_fence" || name == "raw_alloc" || name == "raw_alloc_keepgc" || name == "raw_free" {
         return true
     }
     return false
@@ -2525,6 +2526,26 @@ unsafe fn init_builtin_enums(s: *mut Sema) {
     stset(s, sid, RST_FIELD_COUNT, 2)
     unsafe {
         (*s).builtin_indexed = sid
+    }
+    // ProcessOutput { exit_code: Int, stdout: String, stderr: String, timed_out: Bool }
+    owner = alloc_owner(s)
+    sid = new_struct_rec(s)
+    stset(s, sid, RST_NAME, sintern(s, "ProcessOutput"))
+    stset(s, sid, RST_OWNER, owner)
+    stset(s, sid, RST_FILE,-1)
+    stset(s, sid, RST_BUILTIN, 1)
+    stset(s, sid, RST_RESOLVED, 1)
+    stset(s, sid, RST_TP_START, 0)
+    stset(s, sid, RST_TP_COUNT, 0)
+    fstart = unsafe { (*s).frec.len() / RFD_STRIDE }
+    stset(s, sid, RST_FIELD_START, fstart)
+    let _fpo1 = add_field_rec(s, sintern(s, "exit_code"), make_prim(ta, YT_INT),-1, 0, 0)
+    let _fpo2 = add_field_rec(s, sintern(s, "stdout"), make_prim(ta, YT_STRING),-1, 0, 0)
+    let _fpo3 = add_field_rec(s, sintern(s, "stderr"), make_prim(ta, YT_STRING),-1, 0, 0)
+    let _fpo4 = add_field_rec(s, sintern(s, "timed_out"), make_prim(ta, YT_BOOL),-1, 0, 0)
+    stset(s, sid, RST_FIELD_COUNT, 4)
+    unsafe {
+        (*s).builtin_process_output = sid
     }
 }
 
@@ -4886,6 +4907,7 @@ fn run_sema(files: Array<LoadedFile>) -> SemaError {
             builtin_result: 0,
             builtin_iter_pair: 0,
             builtin_indexed: 0,
+            builtin_process_output: 0,
             builtin_allocator: 0,
         }
         let s = addr_of_mut(st)
@@ -5003,6 +5025,10 @@ unsafe fn iter_pair_type(s: *mut Sema, a: Int, b: Int) -> Int {
 
 unsafe fn indexed_type(s: *mut Sema, t: Int) -> Int {
     return make_struct_type( (*s).ta, (*s).builtin_indexed, "Indexed", [t])
+}
+
+unsafe fn process_output_type(s: *mut Sema) -> Int {
+    return make_struct_type( (*s).ta, (*s).builtin_process_output, "ProcessOutput", [])
 }
 
 unsafe fn push_scope(s: *mut Sema) {
@@ -9976,6 +10002,104 @@ unsafe fn check_builtin_call(s: *mut Sema, fi: Int, e: Int, name: String, expect
             return make_prim(ta, YT_NEVER)
         }
         return res_type(s, tstr(s), tstr(s))
+    }
+    if name == "read_dir" {
+        if !need_builtin_args(s, fi, e, name, 1) {
+            return 0
+        }
+        let _a = call_arg(s, fi, e, 0, tstr(s), np)
+        if any_never {
+            return make_prim(ta, YT_NEVER)
+        }
+        return res_type(s, make_array_type(ta, tstr(s)), tstr(s))
+    }
+    if name == "is_file" || name == "is_dir" {
+        if !need_builtin_args(s, fi, e, name, 1) {
+            return 0
+        }
+        let _a = call_arg(s, fi, e, 0, tstr(s), np)
+        if any_never {
+            return make_prim(ta, YT_NEVER)
+        }
+        return make_prim(ta, YT_BOOL)
+    }
+    if name == "create_dir_all" || name == "remove_dir_all" || name == "remove_file" || name == "create_dir" {
+        if !need_builtin_args(s, fi, e, name, 1) {
+            return 0
+        }
+        let _a = call_arg(s, fi, e, 0, tstr(s), np)
+        if any_never {
+            return make_prim(ta, YT_NEVER)
+        }
+        return res_type(s, tunit(s), tstr(s))
+    }
+    if name == "chmod" {
+        if !need_builtin_args(s, fi, e, name, 2) {
+            return 0
+        }
+        let _a = call_arg(s, fi, e, 0, tstr(s), np)
+        let _b = call_arg(s, fi, e, 1, tint(s), np)
+        if any_never {
+            return make_prim(ta, YT_NEVER)
+        }
+        return res_type(s, tunit(s), tstr(s))
+    }
+    if name == "cwd" || name == "self_exe_path" || name == "host_target" || name == "temp_dir" {
+        if !need_builtin_args(s, fi, e, name, 0) {
+            return 0
+        }
+        return tstr(s)
+    }
+    if name == "canonical_path" {
+        if !need_builtin_args(s, fi, e, name, 1) {
+            return 0
+        }
+        let _a = call_arg(s, fi, e, 0, tstr(s), np)
+        if any_never {
+            return make_prim(ta, YT_NEVER)
+        }
+        return res_type(s, tstr(s), tstr(s))
+    }
+    if name == "read_stdin" {
+        if !need_builtin_args(s, fi, e, name, 1) {
+            return 0
+        }
+        let _a = call_arg(s, fi, e, 0, tint(s), np)
+        if any_never {
+            return make_prim(ta, YT_NEVER)
+        }
+        return tstr(s)
+    }
+    if name == "process_id" {
+        if !need_builtin_args(s, fi, e, name, 0) {
+            return 0
+        }
+        return tint(s)
+    }
+    if name == "run_inherit" {
+        if !need_builtin_args(s, fi, e, name, 2) {
+            return 0
+        }
+        let _a = call_arg(s, fi, e, 0, tstr(s), np)
+        let _b = call_arg(s, fi, e, 1, make_array_type(ta, tstr(s)), np)
+        if any_never {
+            return make_prim(ta, YT_NEVER)
+        }
+        return res_type(s, tint(s), tstr(s))
+    }
+    if name == "capture_process" {
+        if !need_builtin_args(s, fi, e, name, 5) {
+            return 0
+        }
+        let _a = call_arg(s, fi, e, 0, tstr(s), np)
+        let _b = call_arg(s, fi, e, 1, make_array_type(ta, tstr(s)), np)
+        let _c = call_arg(s, fi, e, 2, tstr(s), np)
+        let _d = call_arg(s, fi, e, 3, tstr(s), np)
+        let _e2 = call_arg(s, fi, e, 4, tint(s), np)
+        if any_never {
+            return make_prim(ta, YT_NEVER)
+        }
+        return res_type(s, process_output_type(s), tstr(s))
     }
     if name == "tcp_listen" || name == "tcp_accept" {
         if !need_builtin_args(s, fi, e, name, 1) {

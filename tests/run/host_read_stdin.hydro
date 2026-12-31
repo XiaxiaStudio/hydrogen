@@ -1,0 +1,11 @@
+fn main() {
+    let zero = read_stdin(0)
+    let neg = read_stdin(-5)
+    println("zero_len={} neg_len={}", zero.len(), neg.len())
+    let a = read_stdin(5)
+    println("a=[{}] a_len={}", a, a.len())
+    let b = read_stdin(100)
+    println("b_len={} b_starts_nl={} b_eq={}", b.len(), b.starts_with("\n"), b == "\nworld\nrest")
+    let c = read_stdin(10)
+    println("eof_len={}", c.len())
+}

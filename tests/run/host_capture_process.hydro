@@ -1,0 +1,86 @@
+fn main() {
+    let base = temp_dir() + "/hydrogen_host_cap_" + str(process_id())
+    match remove_dir_all(base) { Result::Ok(_) => {}, Result::Err(e) => println("preclean_err={}", e) }
+    match capture_process("echo", ["hello"], "", "", 0) {
+        Result::Ok(o) => println("stdout exit={} out={} err_len={} timed={}",
+            o.exit_code, o.stdout.trim(), o.stderr.len(), o.timed_out),
+        Result::Err(e) => println("stdout_err={}", e),
+    }
+    match capture_process("/bin/sh", ["-c", "printf e1 >&2; exit 3"], "", "", 0) {
+        Result::Ok(o) => println("stderr exit={} err={} out_len={} timed={}",
+            o.exit_code, o.stderr, o.stdout.len(), o.timed_out),
+        Result::Err(e) => println("stderr_err={}", e),
+    }
+    match capture_process("cat", [], "", "piped-in\n", 0) {
+        Result::Ok(o) => println("stdin exit={} out={} eq={}", o.exit_code, o.stdout.trim(), o.stdout == "piped-in\n"),
+        Result::Err(e) => println("stdin_err={}", e),
+    }
+    match create_dir_all(base + "/sub") { Result::Ok(_) => {}, Result::Err(e) => println("mkdir_err={}", e) }
+    match canonical_path(base + "/sub") {
+        Result::Ok(cp) => {
+            match capture_process("pwd", [], cp, "", 0) {
+                Result::Ok(o) => println("cwd exit={} matches={}", o.exit_code, o.stdout.trim() == cp),
+                Result::Err(e) => println("cwd_err={}", e),
+            }
+        }
+        Result::Err(e) => println("cwd_canon_err={}", e),
+    }
+    let t0 = monotonic_ms()
+    match capture_process("sleep", ["5"], "", "", 200) {
+        Result::Ok(o) => println("timeout exit={} timed={} elapsed_ok={}", o.exit_code, o.timed_out, monotonic_ms() - t0 < 3000),
+        Result::Err(e) => println("timeout_err={}", e),
+    }
+    let t1 = monotonic_ms()
+    match capture_process("/bin/sh", ["-c", "printf partial; sleep 10"], "", "", 250) {
+        Result::Ok(o) => println("partial exit={} timed={} out={} elapsed_ok={}",
+            o.exit_code, o.timed_out, o.stdout, monotonic_ms() - t1 < 3000),
+        Result::Err(e) => println("partial_err={}", e),
+    }
+    match capture_process("/bin/sh", ["-c", "kill -9 $$"], "", "", 0) {
+        Result::Ok(o) => println("signal exit={} timed={}", o.exit_code, o.timed_out),
+        Result::Err(e) => println("signal_err={}", e),
+    }
+    match capture_process("no-such-cmd-xyz", [], "", "", 0) {
+        Result::Ok(o) => println("missing_code={}", o.exit_code),
+        Result::Err(e) => println("missing_err={}", e),
+    }
+    match capture_process("echo", ["x"], "/definitely/missing/dir", "", 0) {
+        Result::Ok(o) => println("badcwd_code={}", o.exit_code),
+        Result::Err(e) => println("badcwd_err={}", e),
+    }
+    let bin = "a\0b\0c"
+    match capture_process("cat", [], "", bin, 0) {
+        Result::Ok(o) => println("binary len={} eq={}", o.stdout.len(), o.stdout == bin),
+        Result::Err(e) => println("binary_err={}", e),
+    }
+    match capture_process("cat", [], "", "", 0) {
+        Result::Ok(o) => println("empty_stdin exit={} out_len={}", o.exit_code, o.stdout.len()),
+        Result::Err(e) => println("empty_stdin_err={}", e),
+    }
+    match capture_process("/bin/sh", ["-c", "sleep 0.1; echo done"], "", "",-5) {
+        Result::Ok(o) => println("neg_timeout exit={} timed={} out={}", o.exit_code, o.timed_out, o.stdout.trim()),
+        Result::Err(e) => println("neg_timeout_err={}", e),
+    }
+    let big = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n".repeat(3000)
+    match capture_process("cat", [], "", big, 0) {
+        Result::Ok(o) => println("large_io exit={} inlen={} outlen={} eq={}",
+            o.exit_code, big.len(), o.stdout.len(), o.stdout == big),
+        Result::Err(e) => println("large_io_err={}", e),
+    }
+    match capture_process("/bin/sh", ["-c", "i=0; while [ $i -lt 3000 ]; do echo out-line; echo err-line >&2; i=$((i+1)); done"], "", "", 0) {
+        Result::Ok(o) => println("large_both exit={} out_ok={} err_ok={}",
+            o.exit_code, o.stdout == "out-line\n".repeat(3000), o.stderr == "err-line\n".repeat(3000)),
+        Result::Err(e) => println("large_both_err={}", e),
+    }
+    let big2 = "z".repeat(100000)
+    match capture_process("/bin/sh", ["-c", "exec 0<&-; echo closed-stdin"], "", big2, 0) {
+        Result::Ok(o) => println("closed_stdin exit={} out={} timed={}", o.exit_code, o.stdout.trim(), o.timed_out),
+        Result::Err(e) => println("closed_stdin_err={}", e),
+    }
+    match capture_process("/bin/sh", ["-c", "kill -13 $$; echo alive"], "", "", 0) {
+        Result::Ok(o) => println("child_sigpipe exit={} out_len={} timed={}", o.exit_code, o.stdout.len(), o.timed_out),
+        Result::Err(e) => println("child_sigpipe_err={}", e),
+    }
+    match remove_dir_all(base) { Result::Ok(_) => println("cleanup=ok"), Result::Err(e) => println("cleanup_err={}", e) }
+    println("gone={}",!is_dir(base))
+}

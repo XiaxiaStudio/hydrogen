@@ -828,6 +828,11 @@ import "hc_runtime_src.hydro"
 import "hc_layout.hydro"
 import "hc_layout_patch.hydro"
 import "hc_tcp_src.hydro"
+import "hc_host_src.hydro"
+
+// CLI text/version shared with the reference interface (1.4.17).
+const HC_CLI_VERSION = "Hydrogen (H) 1.4.17"
+const HC_CLI_HELP = "Hydrogen (H) 1.4.17 — a lightweight compiled language\n\nUsage:\n  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n  hydrogen check [file.hydro] [--message-format human|json]\n  hydrogen new <name> [--template basic|cli|lib]\n  hydrogen init\n  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n  hydrogen explain [--list] [--json] <code|topic>\n  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n  hydrogen doctor\n  hydrogen mcp\n  hydrogen lsp\n  hydrogen version\n  hydrogen help\n\nBackend: native only — self-contained AArch64 or x86-64 machine code + ELF64 emitted\ndirectly (no C/C++ compiler, assembler, linker, libc or libm for programs;\nprograms with extern \"C\" declarations emit a dynamic ELF linked against C/C++\nlibraries). C++ backend and --emit-cpp have been removed; --backend native is\naccepted for compatibility. With no input file, build/run/check/test use the\nnearest hydrogen.toml. -g/--debug emit DWARF debug info (.symtab,\n.debug_info, .debug_line) for static aarch64-linux builds; --release remains a\nno-op and x86-64 targets do not emit debug info yet.\n\nTargets: --target selects the native backend. auto/host (default) picks\nx86_64-windows on Windows hosts, x86_64-linux on x86-64 Linux hosts and\naarch64-linux on ARM64 Linux hosts; the explicit values accept\naarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\nx86_64-windows/x86-64-windows/x64-windows/win64.\nx86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\nC/C++ libraries when the program declares extern \"C\" functions; when running\nan x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\nqemu-x86_64-static binary (otherwise run reports an error). On Windows hosts\nx86_64-windows (PE32+) is the native target and run/test execute it directly;\nELF targets can be built (cross-compiled) there but not run. check/fmt are\ntarget-independent and always use the syntax/sema front end.\n\nx86_64-windows output is a PE32+ console executable; print/println/eprintln,\npanic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\nfiles/env/time/exec, threads/TLS/Channel/JoinHandle, TCP/DNS/IPv6 (Winsock2),\nand --test-mode work. extern \"C\" FFI loads DLLs dynamically through KERNEL32\n(LoadLibraryW/GetProcAddress) with the Win64 ABI; unsafe/raw pointers/volatile/\nlayout (addr_of/repr/size_of) are supported. Still rejected on this target:\narray patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\nand no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\nOn Windows hosts `hydrogen run`/`test` execute the PE natively; on Linux/macOS\nhosts `run` cannot run a PE (build it and run it on Windows, e.g. with\ntests/tools/remote_run.py).\n\nFFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\nlocated DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\nresolve at startup via GetProcAddress and a missing DLL/symbol panics),\n--ffi-abi name=kind overrides the C return ABI\n(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n"
 
 // Generic parameter list: names plus per-parameter trait bounds (flat trait-id
 // storage; bstart/bcount are indexed parallel to names). Used by generic
@@ -8149,6 +8154,9 @@ fn hc_const_builtin_name(name: String) -> Bool {
         return true
     }
     if name == "tcp_listen" || name == "tcp_accept" || name == "tcp_read" || name == "tcp_write" || name == "tcp_close" || name == "tcp_connect" {
+        return true
+    }
+    if name == "read_dir" || name == "is_file" || name == "is_dir" || name == "create_dir_all" || name == "remove_dir_all" || name == "cwd" || name == "canonical_path" || name == "self_exe_path" || name == "host_target" || name == "read_stdin" || name == "run_inherit" || name == "capture_process" || name == "chmod" || name == "temp_dir" || name == "process_id" || name == "remove_file" || name == "create_dir" {
         return true
     }
     if name == "json_parse" || name == "json_stringify" || name == "json_stringify_pretty" || name == "json_null" || name == "json_bool" || name == "json_int" || name == "json_float" || name == "json_string" || name == "json_array" || name == "json_object" {
@@ -20828,6 +20836,113 @@ unsafe fn hc_emit_tcp_builtin_call(c: *mut Compiler, node: Int, name: String, ar
     return hc_ty_result(c, okty, HC_TY_STRING)
 }
 
+// Emit a host OS builtin call by validating arguments and calling its appended
+// H runtime helper.
+unsafe fn hc_emit_host_builtin_call(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
+    let arena = (*c).arena
+    let argc = ast_list_len(arena, args)
+    var want = 1
+    if name == "cwd" || name == "host_target" || name == "temp_dir" || name == "process_id" || name == "self_exe_path" {
+        want = 0
+    } else if name == "chmod" || name == "run_inherit" {
+        want = 2
+    } else if name == "capture_process" {
+        want = 5
+    }
+    if argc != want {
+        hc_fail_node(c, node, "builtin '" + name + "' expects " + str(want) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let base = (*c).nslots
+    (*c).nslots = base + want
+    let str_arr = hc_ty_array(c, HC_TY_STRING)
+    var cur = args
+    var k = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        var ety = HC_TY_STRING
+        if name == "read_stdin" {
+            ety = HC_TY_INT
+        } else if name == "chmod" && k == 1 {
+            ety = HC_TY_INT
+        } else if name == "run_inherit" && k == 1 {
+            ety = str_arr
+        } else if name == "capture_process" {
+            if k == 1 {
+                ety = str_arr
+            } else if k == 4 {
+                ety = HC_TY_INT
+            }
+        }
+        let aty = hc_emit_expr_expected(c, anode, ety)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != ety && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, ety) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, base + k, 0)
+        k += 1
+    }
+    var kk = 0
+    while kk < want {
+        hc_load_slot(c, base + kk, kk)
+        kk += 1
+    }
+    var hname = "__hc_host_" + name
+    if name == "host_target" {
+        hname = "__hc_host_host_target"
+    } else if name == "is_file" {
+        hname = "__hc_host_is_file"
+    } else if name == "is_dir" {
+        hname = "__hc_host_is_dir"
+    } else if name == "self_exe_path" {
+        hname = "__hc_host_self_exe_path"
+    } else if name == "read_stdin" {
+        hname = "__hc_host_read_stdin"
+    } else if name == "capture_process" {
+        hname = "__hc_host_capture_process"
+    } else if name == "process_id" {
+        hname = "__hc_host_process_id"
+    } else if name == "cwd" {
+        hname = "__hc_host_cwd"
+    } else if name == "temp_dir" {
+        hname = "__hc_host_temp_dir"
+    } else if name == "host_target" {
+        hname = "__hc_host_host_target"
+    }
+    if !hc_emit_helper_call(c, hname) {
+        return HC_TY_ERR
+    }
+    if name == "is_file" || name == "is_dir" {
+        return HC_TY_BOOL
+    }
+    if name == "cwd" || name == "self_exe_path" || name == "host_target" || name == "temp_dir" || name == "read_stdin" {
+        return HC_TY_STRING
+    }
+    if name == "process_id" {
+        return HC_TY_INT
+    }
+    var okty = HC_TY_INT
+    if name == "read_dir" {
+        okty = str_arr
+    } else if name == "create_dir_all" || name == "remove_dir_all" || name == "remove_file" || name == "create_dir" || name == "chmod" {
+        okty = HC_TY_UNIT
+    } else if name == "canonical_path" {
+        okty = HC_TY_STRING
+    } else if name == "capture_process" {
+        let si = hc_find_struct(c, "ProcessOutput")
+        if si < 0 {
+            hc_fail_node(c, node, "internal error: ProcessOutput builtin struct missing")
+            return HC_TY_ERR
+        }
+        okty = (*c).struct_tids[si]
+    }
+    return hc_ty_result(c, okty, HC_TY_STRING)
+}
+
 unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -20851,6 +20966,9 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
         if efidx >= 0 && (*c).fn_is_extern[efidx] {
             return hc_emit_extern_call(c, node, efidx, args)
         }
+    }
+    if name == "read_dir" || name == "is_file" || name == "is_dir" || name == "create_dir_all" || name == "remove_dir_all" || name == "cwd" || name == "canonical_path" || name == "self_exe_path" || name == "host_target" || name == "read_stdin" || name == "run_inherit" || name == "capture_process" || name == "chmod" || name == "temp_dir" || name == "process_id" || name == "remove_file" || name == "create_dir" {
+        return hc_emit_host_builtin_call(c, node, name, args)
     }
     if name == "tcp_listen" || name == "tcp_accept" || name == "tcp_read" || name == "tcp_write" || name == "tcp_close" || name == "tcp_connect" {
         return hc_emit_tcp_builtin_call(c, node, name, args)
@@ -27520,7 +27638,7 @@ unsafe fn hc_compile_stmt(c: *mut Compiler, snode: Int) -> Int {
         var vty = ity
         if ann != 0 {
             if !hc_ty_can_assign(c, ity, ann_ty) && ity != HC_TY_NEVER {
-                hc_fail_node(c, snode, "type mismatch in declaration of '" + sname + "': expected " + hc_ty_name(c, ann_ty) + ", found " + hc_ty_name(c, ity))
+                hc_fail_node(c, init, "type mismatch: expected " + hc_ty_name(c, ann_ty) + ", found " + hc_ty_name(c, ity))
                 return HC_TY_ERR
             }
             vty = ann_ty
@@ -29115,6 +29233,22 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
 // ---------------------------------------------------------------------------
 
 fn hc_cwd_path() -> String {
+    // Real process cwd, not the inherited PWD environment (callers such as
+    // test harnesses may chdir without updating PWD). The compiler already
+    // shells out to chmod for output permissions; pwd is the bootstrap-safe
+    // way to query cwd with H primitives available since 1.4.x.
+    match exec("pwd", []) {
+        Result::Ok(s) => {
+            var n = s.len()
+            while n > 0 && (s[n - 1] == "\n" || s[n - 1] == "\r") {
+                n -= 1
+            }
+            if n > 0 {
+                return s.slice(0, n)
+            }
+        }
+        Result::Err(_) => {}
+    }
     match env("PWD") {
         Option::Some(p) => {
             if p.len() > 0 {
@@ -29562,6 +29696,159 @@ fn hc_source_uses_tcp(src: String) -> Bool {
     return false
 }
 
+// True when the source has a `fn main` token outside strings and comments
+// (used only by the CLI check driver to synthesize a dummy main for check-only
+// programs, matching reference sema which does not require main in check mode).
+fn hc_source_has_main_token(src: String) -> Bool {
+    let n = src.len()
+    var i = 0
+    var in_line = false
+    var in_block = false
+    var in_str = false
+    var esc = false
+    var saw_fn = false
+    while i < n {
+        let ch = src[i]
+        if in_line {
+            if ch == "\n" {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if esc {
+                esc = false
+            } else if ch == "\\" {
+                esc = true
+            } else if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "/" && i + 1 < n {
+            if src[i + 1] == "/" {
+                in_line = true
+                i += 2
+                continue
+            }
+            if src[i + 1] == "*" {
+                in_block = true
+                i += 2
+                continue
+            }
+        }
+        if ch == "\"" {
+            in_str = true
+            saw_fn = false
+            i += 1
+            continue
+        }
+        if hc_json_ident_start(ch) {
+            var word = ""
+            while i < n && hc_json_ident_char(src[i]) {
+                word += src[i]
+                i += 1
+            }
+            if saw_fn {
+                saw_fn = false
+                if word == "main" {
+                    return true
+                }
+            } else if word == "fn" {
+                saw_fn = true
+            }
+            continue
+        }
+        if ch != " " && ch != "\t" && ch != "\n" && ch != "\r" {
+            saw_fn = false
+        }
+        i += 1
+    }
+    return false
+}
+
+// True when the merged source uses host OS builtins or ProcessOutput outside
+// strings/comments.
+fn hc_source_uses_host(src: String) -> Bool {
+    let n = src.len()
+    var i = 0
+    var in_line = false
+    var in_block = false
+    var in_str = false
+    var esc = false
+    while i < n {
+        let ch = src[i]
+        if in_line {
+            if ch == "\n" {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if esc {
+                esc = false
+            } else if ch == "\\" {
+                esc = true
+            } else if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "/" && i + 1 < n {
+            if src[i + 1] == "/" {
+                in_line = true
+                i += 2
+                continue
+            }
+            if src[i + 1] == "*" {
+                in_block = true
+                i += 2
+                continue
+            }
+        }
+        if ch == "\"" {
+            in_str = true
+            i += 1
+            continue
+        }
+        if hc_json_ident_start(ch) {
+            var word = ""
+            while i < n && hc_json_ident_char(src[i]) {
+                word += src[i]
+                i += 1
+            }
+            if word == "ProcessOutput" || word == "read_dir" || word == "is_file" || word == "is_dir" || word == "create_dir_all" || word == "remove_dir_all" || word == "cwd" || word == "canonical_path" || word == "self_exe_path" || word == "host_target" || word == "read_stdin" || word == "run_inherit" || word == "capture_process" || word == "chmod" || word == "temp_dir" || word == "process_id" || word == "remove_file" || word == "create_dir" {
+                return true
+            }
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
 // True when the merged user source references the Json builtins/type outside
 // strings and comments. The embedded JSON helpers are appended only for such
 // programs so unrelated binaries keep the baseline runtime layout.
@@ -29884,6 +30171,252 @@ fn hc_source_uses_threads(src: String) -> Bool {
     return false
 }
 
+fn hc_cli_digit(ch: String) -> Int {
+    if ch == "0" {
+        return 0
+    }
+    if ch == "1" {
+        return 1
+    }
+    if ch == "2" {
+        return 2
+    }
+    if ch == "3" {
+        return 3
+    }
+    if ch == "4" {
+        return 4
+    }
+    if ch == "5" {
+        return 5
+    }
+    if ch == "6" {
+        return 6
+    }
+    if ch == "7" {
+        return 7
+    }
+    if ch == "8" {
+        return 8
+    }
+    if ch == "9" {
+        return 9
+    }
+    return -1
+}
+
+fn hc_cli_parse_uint(s: String) -> Int {
+    var v = 0
+    var i = 0
+    while i < s.len() {
+        let d = hc_cli_digit(s[i])
+        if d < 0 {
+            return -1
+        }
+        v = v * 10 + d
+        i += 1
+    }
+    return v
+}
+
+fn hc_cli_stem(path: String) -> String {
+    var start = 0
+    var i = 0
+    while i < path.len() {
+        if path[i] == "/" {
+            start = i + 1
+        }
+        i += 1
+    }
+    var name = path.slice(start, path.len())
+    if name.len() > 6 && name.slice(name.len() - 6, name.len()) == ".hydro" {
+        name = name.slice(0, name.len() - 6)
+    }
+    if name == "" {
+        return "main"
+    }
+    return name
+}
+
+fn hc_cli_json_escape(s: String) -> String {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        let ch = s[i]
+        if ch == "\\" {
+            out += "\\\\"
+        } else if ch == "\"" {
+            out += "\\\""
+        } else if ch == "\n" {
+            out += "\\n"
+        } else if ch == "\r" {
+            out += "\\r"
+        } else if ch == "\t" {
+            out += "\\t"
+        } else {
+            out += ch
+        }
+        i += 1
+    }
+    return out
+}
+
+fn hc_cli_line_of(path: String, want: Int) -> String {
+    if want <= 0 {
+        return ""
+    }
+    match read_file(path) {
+        Result::Ok(text) => {
+            var line = 1
+            var start = 0
+            var i = 0
+            while i <= text.len() {
+                if i == text.len() || text[i] == "\n" {
+                    if line == want {
+                        var e = i
+                        if e > start && text[e - 1] == "\r" {
+                            e = e - 1
+                        }
+                        return text.slice(start, e)
+                    }
+                    line += 1
+                    start = i + 1
+                }
+                i += 1
+            }
+            return ""
+        }
+        Result::Err(_) => {
+            return ""
+        }
+    }
+}
+
+fn hc_cli_diag(file_path: String, line: Int, col: Int, code: String, title: String, msg: String, help: String, json_mode: Bool) {
+    let src = hc_cli_line_of(file_path, line)
+    if json_mode {
+        var out = "{\"severity\":\"error\",\"code\":\""
+        out += hc_cli_json_escape(code)
+        out += "\",\"title\":\""
+        out += hc_cli_json_escape(title)
+        out += "\",\"message\":\""
+        out += hc_cli_json_escape(msg)
+        out += "\",\"file\":\""
+        out += hc_cli_json_escape(file_path)
+        out += "\",\"line\":"
+        out += str(line)
+        out += ",\"column\":"
+        out += str(col)
+        out += ",\"source\":\""
+        out += hc_cli_json_escape(src)
+        out += "\",\"help\":\""
+        out += hc_cli_json_escape(help)
+        out += "\"}"
+        eprintln("{}", out)
+        return
+    }
+    eprintln("{}:{}:{}: error: [{}] {}", file_path, line, col, code, msg)
+    if src != "" {
+        eprintln("  {}", src)
+        var pad = ""
+        var p = 0
+        var n = 2
+        if col > 1 {
+            n += col - 1
+        }
+        while p < n {
+            pad += " "
+            p += 1
+        }
+        eprintln("{}^", pad)
+    }
+    eprintln("  = help: {}", help)
+}
+
+fn hc_cli_emit_error(file_path: String, line: Int, col: Int, msg: String, json_mode: Bool) {
+    if msg == "no 'main' function found" {
+        if json_mode {
+            hc_cli_diag("<native>", 1, 1, "H0900", "内部或未分类错误", "native backend: no main function found (add 'fn main() { ... }')", "internal or uncategorized error; report with a minimal repro", true)
+        } else {
+            eprintln("{}", "<native>:1:1: error: [H0900] native backend: no main function found (add 'fn main() { ... }')")
+            eprintln("{}", "  = help: internal or uncategorized error; report with a minimal repro")
+        }
+        return
+    }
+    if msg.starts_with("type mismatch") {
+        hc_cli_diag(file_path, line, col, "H0200", "类型不匹配（type mismatch）", msg, "types must match exactly; use to_float()/to_int()/str() conversions", json_mode)
+        return
+    }
+    if msg.starts_with("cannot resolve import") || msg.contains("file not found") {
+        hc_cli_diag(file_path, line, col, "H0001", "文件 / 项目 / IO 错误", msg, "check the path, import location, or hydrogen.toml entry", json_mode)
+        return
+    }
+    if msg.starts_with("unknown function") {
+        hc_cli_diag(file_path, line, col, "H0300", "未知标识符 / 类型 / trait", msg, "unknown name: check spelling, imports, or scope", json_mode)
+        return
+    }
+    hc_cli_diag(file_path, line, col, "H0900", "内部或未分类错误", msg, "internal or uncategorized error; report with a minimal repro", json_mode)
+}
+
+fn hc_cli_execute(bin_path: String, run_args: Array<String>) -> Int {
+    let err_path = bin_path + ".err"
+    match write_file(err_path, "") {
+        Result::Ok(_) => {}
+        Result::Err(_) => {}
+    }
+    let script = "bin=\"$1\"; shift; \"$bin\" \"$@\" 2>" + err_path
+    var shargs: Array<String> = ["-c", script, "sh", bin_path]
+    var ai = 0
+    while ai < run_args.len() {
+        shargs.push(run_args[ai])
+        ai += 1
+    }
+    var rc = 0
+    match exec("/bin/sh", shargs) {
+        Result::Ok(out) => {
+            print("{}", out)
+            rc = 0
+        }
+        Result::Err(e) => {
+            if e.starts_with("command failed with exit code ") {
+                let suffix = e.slice(30, e.len())
+                rc = hc_cli_parse_uint(suffix)
+                if rc < 0 {
+                    rc = 1
+                }
+            } else if e.starts_with("command failed with signal ") {
+                let suffix2 = e.slice(27, e.len())
+                let sig = hc_cli_parse_uint(suffix2)
+                if sig >= 0 {
+                    rc = 128 + sig
+                } else {
+                    rc = 1
+                }
+            } else {
+                rc = 1
+            }
+        }
+    }
+    match read_file(err_path) {
+        Result::Ok(errtext) => {
+            if errtext.len() > 0 {
+                var elen = errtext.len()
+                if errtext[elen - 1] == "\n" {
+                    elen -= 1
+                }
+                eprintln("{}", errtext.slice(0, elen))
+            }
+        }
+        Result::Err(_) => {}
+    }
+    return rc
+}
+
+fn hc_cli_missing_file(path: String, json_mode: Bool) -> Int {
+    hc_cli_diag(path, 1, 1, "H0001", "文件 / 项目 / IO 错误", "file not found", "check the path, import location, or hydrogen.toml entry", json_mode)
+    return 1
+}
+
 fn main() -> Int {
     let argv = args()
     // Reference-stage0 emission-order workaround: hc_peek_expr_type is a very
@@ -29907,26 +30440,73 @@ fn main() -> Int {
         let _ffi1 = unsafe { hc_finish_elf_dynamic(0 as *mut Compiler) }
         let _ffi2 = unsafe { hc_emit_extern_call(0 as *mut Compiler, 0, 0, 0) }
         let _tcp1 = unsafe { hc_emit_tcp_builtin_call(0 as *mut Compiler, 0, "", 0) }
+        let _host1 = unsafe { hc_emit_host_builtin_call(0 as *mut Compiler, 0, "", 0) }
     }
     var input = ""
     var output = ""
     var include_count = 0
+    var json_mode = false
+    var mode = 0
+    var run_args: Array<String> = []
+    var target = "auto"
+    let argc = argv.len()
+    if argc <= 1 {
+        print("{}", HC_CLI_HELP)
+        return 0
+    }
+    let first = argv[1]
+    if first == "version" || first == "--version" || first == "-V" {
+        println("{}", HC_CLI_VERSION)
+        return 0
+    }
+    if first == "help" || first == "--help" || first == "-h" {
+        print("{}", HC_CLI_HELP)
+        return 0
+    }
     var i = 1
-    if argv.len() > 1 && argv[1] == "build" {
+    if first == "build" {
+        mode = 1
+        i = 2
+    } else if first == "check" {
+        mode = 2
+        i = 2
+    } else if first == "run" {
+        mode = 3
+        i = 2
+    } else if first == "fmt" || first == "doc" || first == "explain" || first == "doctor" || first == "tour" || first == "new" || first == "init" || first == "test" || first == "lsp" || first == "mcp" || first == "project" || first == "targets" {
+        eprintln("hydrogen: error: command '{}' is not implemented in this hc build yet", first)
+        return 1
+    } else if first.starts_with("-") {
+        eprintln("hydrogen: unknown option '{}'", first)
+        return 2
+    } else {
+        mode = 0
+        input = first
         i = 2
     }
-    while i < argv.len() {
+    while i < argc {
         let arg = argv[i]
-        if arg == "-o" {
-            if i + 1 >= argv.len() {
-                eprintln("hc: missing argument after '-o'")
+        if mode == 3 && arg == "--" {
+            i += 1
+            while i < argc {
+                run_args.push(argv[i])
+                i += 1
+            }
+            break
+        }
+        if arg == "-o" || arg == "--output" {
+            if i + 1 >= argc {
+                eprintln("hydrogen: missing argument after '{}'", arg)
                 return 2
             }
             output = argv[i + 1]
             i += 2
+        } else if arg.starts_with("--output=") {
+            output = arg.slice(9, arg.len())
+            i += 1
         } else if arg == "--include" {
-            if i + 1 >= argv.len() {
-                eprintln("hc: missing argument after '--include'")
+            if i + 1 >= argc {
+                eprintln("hydrogen: missing argument after '--include'")
                 return 2
             }
             include_count += 1
@@ -29934,28 +30514,130 @@ fn main() -> Int {
         } else if arg.starts_with("--include=") {
             include_count += 1
             i += 1
-        } else if arg.starts_with("-") {
-            eprintln("hc: unknown option '{}'", arg)
-            return 2
-        } else {
-            if input != "" {
-                eprintln("hc: multiple input files given")
+        } else if arg == "--message-format" {
+            if i + 1 >= argc {
+                eprintln("hydrogen: missing argument after '--message-format'")
                 return 2
             }
+            let mv = argv[i + 1]
+            if mv == "json" {
+                json_mode = true
+            } else if mv != "human" {
+                eprintln("hydrogen: invalid value '{}' for '--message-format' (expected human or json)", mv)
+                return 2
+            }
+            i += 2
+        } else if arg.starts_with("--message-format=") {
+            let mv2 = arg.slice(17, arg.len())
+            if mv2 == "json" {
+                json_mode = true
+            } else if mv2 != "human" {
+                eprintln("hydrogen: invalid value '{}' for '--message-format' (expected human or json)", mv2)
+                return 2
+            }
+            i += 1
+        } else if arg == "--target" {
+            if i + 1 >= argc {
+                eprintln("hydrogen: missing argument after '--target'")
+                return 2
+            }
+            target = argv[i + 1]
+            i += 2
+        } else if arg.starts_with("--target=") {
+            target = arg.slice(9, arg.len())
+            i += 1
+        } else if arg == "--link" || arg == "--ffi-abi" {
+            if i + 1 >= argc {
+                eprintln("hydrogen: missing argument after '{}'", arg)
+                return 2
+            }
+            i += 2
+        } else if arg.starts_with("--link=") || arg.starts_with("--ffi-abi=") {
+            i += 1
+        } else if arg == "--backend" {
+            if i + 1 >= argc {
+                eprintln("hydrogen: missing argument after '--backend'")
+                return 2
+            }
+            let bv = argv[i + 1]
+            if bv == "cpp" {
+                eprintln("hydrogen: error: --backend=cpp is no longer supported: the C++ backend has been removed; the native backend is the only backend")
+                return 1
+            } else if bv != "native" {
+                eprintln("hydrogen: unknown backend '{}' (native is the only backend)", bv)
+                return 2
+            }
+            i += 2
+        } else if arg.starts_with("--backend=") {
+            let bv2 = arg.slice(10, arg.len())
+            if bv2 == "cpp" {
+                eprintln("hydrogen: error: --backend=cpp is no longer supported: the C++ backend has been removed; the native backend is the only backend")
+                return 1
+            } else if bv2 != "native" {
+                eprintln("hydrogen: unknown backend '{}' (native is the only backend)", bv2)
+                return 2
+            }
+            i += 1
+        } else if arg == "--emit-cpp" || arg.starts_with("--emit-cpp=") {
+            eprintln("hydrogen: error: --emit-cpp is no longer supported: the C++ backend has been removed")
+            return 1
+        } else if arg == "--release" || arg == "-g" || arg == "--debug" || arg == "--test-mode" {
+            i += 1
+        } else if arg == "--help" || arg == "-h" {
+            print("{}", HC_CLI_HELP)
+            return 0
+        } else if arg.starts_with("-") {
+            if mode == 3 {
+                eprintln("hydrogen: unknown run option '{}'", arg)
+            } else if mode == 2 {
+                eprintln("hydrogen: unknown check option '{}'", arg)
+            } else {
+                eprintln("hydrogen: unknown build option '{}'", arg)
+            }
+            return 2
+        } else if input == "" {
             input = arg
             i += 1
+        } else {
+            eprintln("hydrogen: multiple input files given")
+            return 2
         }
     }
-    if input == "" || output == "" {
-        eprintln("usage: hc <input.hydro> -o <output>")
+    if input == "" {
+        eprintln("hydrogen: error: no input file")
         return 2
     }
-    // Preserve the CLI read error/exit code for a missing root file.
+    var target_ok = false
+    if target == "auto" || target == "host" || target == "aarch64" || target == "arm64" || target == "aarch64-linux" || target == "x86_64" || target == "x86-64" || target == "x64" || target == "x86_64-linux" || target == "x86_64-windows" || target == "x86-64-windows" || target == "x64-windows" || target == "win64" {
+        target_ok = true
+    }
+    if !target_ok {
+        eprintln("hydrogen: error: unknown target '{}' (expected auto, host, aarch64, arm64, aarch64-linux, x86_64, x86-64, x64, x86_64-linux, x86_64-windows, x86-64-windows, x64-windows, or win64)", target)
+        return 1
+    }
+    let target_native = target == "auto" || target == "host" || target == "aarch64" || target == "arm64" || target == "aarch64-linux"
+    if mode != 2 && !target_native {
+        eprintln("hydrogen: error: target '{}' is not supported by this compiler build (only aarch64-linux)", target)
+        return 1
+    }
+    if mode == 1 || mode == 0 {
+        if output == "" {
+            output = hc_cli_stem(input)
+        }
+    } else if mode == 3 {
+        if output == "" {
+            match exec("mkdir", ["-p", ".hydrogen/run"]) {
+                Result::Ok(_) => {}
+                Result::Err(_) => {}
+            }
+            output = ".hydrogen/run/" + hc_cli_stem(input)
+        }
+    }
+    // Missing root file: reference-compatible H0001 diagnostic.
     match read_file(input) {
         Result::Ok(_) => {}
         Result::Err(_) => {
-            eprintln("hc: cannot read '{}'", input)
-            return 2
+            return hc_cli_missing_file(input, json_mode)
         }
     }
     // Load the root file and its transitive imports (relative to each
@@ -29980,7 +30662,7 @@ fn main() -> Int {
         let el = unsafe { (*lp).err_line }
         let ec = unsafe { (*lp).err_col }
         let em = unsafe { (*lp).err_msg }
-        eprintln("{}:{}:{}: error: {}", ef, el, ec, em)
+        hc_cli_emit_error(ef, el, ec, em, json_mode)
         return 1
     }
     var merged = ""
@@ -30038,6 +30720,10 @@ fn main() -> Int {
     if !base_only && hc_source_uses_tcp(merged) {
         use_tcp = true
     }
+    var use_host = false
+    if !base_only && hc_source_uses_host(merged) {
+        use_host = true
+    }
     var custom_layout_flag = 0
     if use_layout {
         custom_layout_flag = 1
@@ -30088,14 +30774,21 @@ fn main() -> Int {
             merged += "\n"
             merged += HC_RUNTIME_EXT_TCP_SRC
         }
+        if use_host {
+            merged += "\n"
+            merged += HC_RUNTIME_EXT_HOST_SRC
+        }
     }
     merged += "\n"
+    if mode == 2 && !hc_source_has_main_token(merged) {
+        merged += "fn main() {}\n"
+    }
     var out = hc_parse_root(merged)
     if !out.ok {
         let mi = hc_map_segment(starts, out.err_line)
         let fline = out.err_line - starts[mi] + 1
         let fpath = unsafe { (*lp).paths[mi] }
-        eprintln("{}:{}:{}: error: {}", fpath, fline, out.err_col, out.err_message)
+        hc_cli_emit_error(fpath, fline, out.err_col, out.err_message, json_mode)
         free_ast_arena(out.arena, out.arena_cap)
         return 1
     }
@@ -30429,8 +31122,12 @@ fn main() -> Int {
         let mi = hc_map_segment(starts, line)
         let fline = line - starts[mi] + 1
         let fpath = unsafe { (*lp).paths[mi] }
-        eprintln("{}:{}:{}: error: {}", fpath, fline, col, msg)
+        hc_cli_emit_error(fpath, fline, col, msg, json_mode)
         return 1
+    }
+    if mode == 2 {
+        println("ok: {}", input)
+        return 0
     }
     let elf = unsafe { (*cp).elf }
     match write_file(output, elf) {
@@ -30445,6 +31142,12 @@ fn main() -> Int {
     match exec("chmod", ["755", output]) {
         Result::Ok(_) => {}
         Result::Err(_) => {}
+    }
+    if mode == 3 {
+        return hc_cli_execute(output, run_args)
+    }
+    if mode == 1 {
+        println("built {}", output)
     }
     return 0
 }

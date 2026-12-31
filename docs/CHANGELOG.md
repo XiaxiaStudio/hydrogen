@@ -2,6 +2,19 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.18 M2 宿主 OS 原语与 CLI 阶段 1（2027-01-01）
+
+### Added / Changed
+
+- **宿主 OS 原语（参考 C++ + H 自举编译器）**：`read_dir`、`is_file`、`is_dir`、`create_dir_all`、`create_dir`、`remove_dir_all`、`remove_file`、`chmod`、`cwd`、`canonical_path`、`self_exe_path`、`host_target`、`read_stdin`、`run_inherit`、`capture_process`（内建 `ProcessOutput { exit_code, stdout, stderr, timed_out }`）、`temp_dir`、`process_id`；aarch64-linux 与 x86_64-linux 完整实现、Windows 除 `host_target` 外明确拒绝（H0802/H0900 类诊断）；见 SPEC §9.1。
+  - 参考侧：`src/{sema,sema.hpp,lsp,native_codegen,native_rt_io,x64_codegen,x64_runtime}.cpp` + `docs/SPEC.md`；8 组 `tests/run/host_*` 夹具（+16 项 run/native_run）。
+  - H 侧：`selfhost/src/sema.hydro` 注册 `ProcessOutput` 与全部内建签名；新增 `selfhost/src/hc_host_src.hydro`（syscall-only：getdents64/newfstatat/mkdirat/unlinkat/fchmodat/getcwd/canonical_path O_PATH+`/proc/self/fd`/readlink/read_stdin/run_inherit/capture_process 四管道 ppoll/timeout SIGKILL+124/SIGPIPE 保护等）；8 个 H 正夹具 + 4 个负夹具。
+- **hc CLI 阶段 1**：`version`/`help`/无参 help/`build`/`check`/`run` + 旧式 `hc <in> -o <out>`；`-o/--output`、`--message-format human|json`、`--target` 校验（check 目标无关；build/run 接受 aarch64-linux/auto/host）、`--include`/`--link`/`--ffi-abi`、`--release`/`-g`/`--debug`/`--test-mode`、`--emit-cpp`/`--backend cpp` 移除错误、`--` 参数、未知选项 rc2；人类诊断（path:line:col + 源码/caret/help）与 JSON 键序、no-main 文案；`check` 输出 `ok:`（无 main 时合成为 dummy main 后语义扫描）；`build` 默认 `<stem>` 并输出 `built <path>`；`run` 编译到 `.hydrogen/run/<stem>`，经 shell 包装器继承 stdin、传递 `--` 参数、退出码传播、stdout/stderr 回放；源码定位使用实际 `cwd`。
+- **测试/夹具**：tests/run **142/142**（134 + 8 组 host）；run_tests **634/634**；tooling 46/46；x64 **307/307**（qemu 复核）；`run_hc_checks.py` **1725/1725**；M1 语料 **1414**（lexer 21、parser 4、AST 4、check 338+1414、diag 375、fuzz 300）；`run_cli_checks.py` **15/34**（通过 version/help/no-args/check/run/build/错误与选项场景；19 项为 fmt/doc/explain/doctor/tour/new/init/test/project/MCP/LSP 延后命令与 x86_64 build）。修复 `run_check_checks.py` 未向 `run_selfhost_diff.py` 传递 `--reference` 的 harness 缺陷。
+- **自举/门禁**：fix1==fix2==fix3 **2,926,737 B、sha256 `75e68db7b69ecdb1d6f21c12fad1dbc3213dadf9765c427e40f9c06542ad525f`**（boot-1417 109s/121s/121s；负责人独立 stage1 108.8s 同 sha）；seed12 门禁 hc_h1 **2,926,745 B `ccf3fb99…`**；check_dump **1,976,219 B `0fb5dbe00e965a99645a8142c557e1b02af1640b95809e427897f74f8b45f9c7`**（330+1393 → 338+1414；H sema 注册 ProcessOutput/宿主内建导致增大）；两 seed 门禁通过，stage0/stage1 check_dump 逐字节一致。
+- **限制**：hc `check` 复用编译管线+dummy main，尚非独立 check_dump 前端，部分 codegen-only 限制/诊断分类可能不同；`run` 使用既有 `exec` shell 包装器（为保持 boot-1417/seed12 可编译 hc 源码），stdout/stderr 在子进程结束后回放而非实时交织，stderr 末尾换行归一化，缓存路径为 `.hydrogen/run/<stem>`（非 `<stem>_<hash>`）；import 搜索路径/项目模式未实现；build/run 仅 aarch64-linux（x86_64 build 未支持）；宿主 runtime 为 aarch64-linux syscall 实现；用户自定义 `ProcessOutput` 在 hc 得到重名错误而非 reserved 诊断；Windows 真机测试暂停。
+- 发布：待 `v1.4.18` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+
 ## 1.4.17 M2 FFI 动态 ELF 与 TCP 运行时（2027-01-01）
 
 ### Added / Changed

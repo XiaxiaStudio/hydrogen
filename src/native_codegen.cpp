@@ -7443,6 +7443,130 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
         asm_.bl("h_rt_exec");
         return;
     }
+    if (name == "read_dir") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_read_dir");
+        return;
+    }
+    if (name == "is_file") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_is_file");
+        return;
+    }
+    if (name == "is_dir") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_is_dir");
+        return;
+    }
+    if (name == "create_dir_all") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_create_dir_all");
+        return;
+    }
+    if (name == "remove_dir_all") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_remove_dir_all");
+        return;
+    }
+    if (name == "cwd") {
+        need(0);
+        asm_.bl("h_rt_cwd");
+        return;
+    }
+    if (name == "canonical_path") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_canonical_path");
+        return;
+    }
+    if (name == "self_exe_path") {
+        need(0);
+        asm_.bl("h_rt_self_exe_path");
+        return;
+    }
+    if (name == "host_target") {
+        need(0);
+        loadStringPtr(X0, "aarch64-linux");
+        return;
+    }
+    if (name == "read_stdin") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_read_stdin");
+        return;
+    }
+    if (name == "run_inherit") {
+        need(2);
+        int cmdSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, cmdSlot);
+        evalExpr(e->args[1]);
+        asm_.mov(X1, X0);
+        ldLocal(X0, cmdSlot);
+        asm_.bl("h_rt_run_inherit");
+        return;
+    }
+    if (name == "capture_process") {
+        need(5);
+        int cmdSlot = allocSlot();
+        int argsSlot = allocSlot();
+        int cwdSlot = allocSlot();
+        int stdinSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, cmdSlot);
+        evalExpr(e->args[1]);
+        stLocal(X0, argsSlot);
+        evalExpr(e->args[2]);
+        stLocal(X0, cwdSlot);
+        evalExpr(e->args[3]);
+        stLocal(X0, stdinSlot);
+        evalExpr(e->args[4]);
+        asm_.mov(X4, X0);
+        ldLocal(X0, cmdSlot);
+        ldLocal(X1, argsSlot);
+        ldLocal(X2, cwdSlot);
+        ldLocal(X3, stdinSlot);
+        asm_.bl("h_rt_capture_process");
+        return;
+    }
+    if (name == "chmod") {
+        need(2);
+        int pathSlot = allocSlot();
+        evalExpr(e->args[0]);
+        stLocal(X0, pathSlot);
+        evalExpr(e->args[1]);
+        asm_.mov(X1, X0);
+        ldLocal(X0, pathSlot);
+        asm_.bl("h_rt_chmod");
+        return;
+    }
+    if (name == "temp_dir") {
+        need(0);
+        asm_.bl("h_rt_temp_dir");
+        return;
+    }
+    if (name == "process_id") {
+        need(0);
+        asm_.bl("h_rt_process_id");
+        return;
+    }
+    if (name == "remove_file") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_remove_file");
+        return;
+    }
+    if (name == "create_dir") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_create_dir");
+        return;
+    }
     if (name == "clock") {
         need(0);
         asm_.bl("h_rt_clock");

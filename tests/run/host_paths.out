@@ -1,0 +1,13 @@
+cwd_nonempty=true
+cwd_is_canonical=true
+canon_relative_ok=true
+ln_code=0
+canon_symlink_eq_real=true
+canon_missing_err=failed to resolve path: <TMP>/missing: No such file or directory
+canon_dotdot_ok=true
+self_exe_nonempty=true self_exe_is_file=true
+host_target_known=true host_target_len=true
+temp_dir_is_dir=true temp_dir_nonempty=true
+pid_positive=true
+cleanup=ok
+gone=true

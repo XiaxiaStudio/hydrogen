@@ -1,0 +1,29 @@
+fn main() {
+    let base = temp_dir() + "/hydrogen_host_pred_" + str(process_id())
+    match remove_dir_all(base) {
+        Result::Ok(_) => {}
+        Result::Err(e) => println("preclean_err={}", e),
+    }
+    match create_dir_all(base + "/d") { Result::Ok(_) => {}, Result::Err(e) => println("mkdir_err={}", e) }
+    match write_file(base + "/f", "x") { Result::Ok(_) => {}, Result::Err(e) => println("write_err={}", e) }
+    match write_file(base + "/d/inner", "y") { Result::Ok(_) => {}, Result::Err(e) => println("write_err={}", e) }
+    println("file={} dir={} file_as_dir={} dir_as_file={}",
+        is_file(base + "/f"), is_dir(base + "/d"), is_dir(base + "/f"), is_file(base + "/d"))
+    println("missing_file={} missing_dir={}", is_file(base + "/nope"), is_dir(base + "/nope"))
+    println("empty_file={} empty_dir={}", is_file(""), is_dir(""))
+    match run_inherit("ln", ["-s", base + "/f", base + "/link_f"]) {
+        Result::Ok(c) => println("ln_file_code={}", c),
+        Result::Err(e) => println("ln_file_err={}", e),
+    }
+    match run_inherit("ln", ["-s", base + "/d", base + "/link_d"]) {
+        Result::Ok(c) => println("ln_dir_code={}", c),
+        Result::Err(e) => println("ln_dir_err={}", e),
+    }
+    println("link_is_file={} link_is_dir={}", is_file(base + "/link_f"), is_dir(base + "/link_d"))
+    match read_dir(base + "/link_d") {
+        Result::Ok(v) => println("link_dir_entries={}", v.join(",")),
+        Result::Err(e) => println("link_dir_err={}", e),
+    }
+    match remove_dir_all(base) { Result::Ok(_) => println("cleanup=ok"), Result::Err(e) => println("cleanup_err={}", e) }
+    println("gone={}",!is_dir(base))
+}

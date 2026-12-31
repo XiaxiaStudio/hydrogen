@@ -1,0 +1,6 @@
+fn main() {
+    let s = read_stdin(100)
+    println("len={} eq={} has_nul={} a_eq={}", s.len(), s == "a\0b\0c", s.contains("\0"), s == "a\0b\0c")
+    let t = read_stdin(10)
+    println("after_eof={}", t.len())
+}

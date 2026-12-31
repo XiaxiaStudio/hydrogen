@@ -1,0 +1,1 @@
+fn main() { let x = read_dir(); println("{}", x); }
