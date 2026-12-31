@@ -12,7 +12,7 @@ fn main() {
     println("start")
     let ch: Channel<Int> = CH
     let h = JH
-    println("recv={}", ch.recv())
     h.join()
+    println("recv={}", ch.recv())
     println("done")
 }
