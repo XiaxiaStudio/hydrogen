@@ -16,7 +16,9 @@ check-corpus inputs:
     <fixture>.args holds one CLI argument per line (passing no args when
     absent), <fixture>.env holds KEY=VALUE lines merged over the inherited
     environment (passing the inherited environment when absent), and
-    <fixture>.in supplies raw stdin bytes (empty stdin when absent). A
+    <fixture>.in supplies raw stdin bytes (empty stdin when absent), and
+    <fixture>.flags supplies compile flags (for example FFI --include options)
+    passed to both compilers. A
     <fixture>.stress sidecar containing an integer N additionally runs the
     hc-produced binary N times and requires every run to match the reference
     rc/stdout/stderr (used for concurrency/futex race regressions; each stress
@@ -136,6 +138,15 @@ check-corpus inputs:
     placement, allocator reserved/missing/unknown method and signature checks,
     factory return/genericity, layout query misuse and Json argument/method/
     type-argument errors.
+  * fixtures cover FFI: extern "C"/"aapcs64" declarations, #[link_name]
+    mapping, compile-time --include flags passed to both compilers, dynamic
+    ELF64 output (PT_INTERP/PT_DYNAMIC, libc/libm DT_NEEDED, eager PLT/GOT
+    relocations), String/Int/Float C ABI adaptation and the built-in libc/libm
+    return-width table. TCP fixtures cover tcp_listen/tcp_connect/tcp_accept/
+    tcp_read/tcp_write/tcp_close (IPv4/IPv6 literals, localhost fallback,
+    loopback listener, repeated-connect stress sidecar) and the stdlib_httpc
+    import/protocol golden. Negative diagnostics cover extern ABI/header/
+    link_name/body/genericity/parameter-return-type errors and TCP arity/types.
   * compiles each `negative/*.hydro` fixture with both compilers and checks
     that both reject it, optionally requiring the diagnostic substring in the
     adjacent `.needle` file (used for self/immutability, alias,
@@ -161,6 +172,7 @@ import argparse
 import os
 import pathlib
 import platform
+import shlex
 import shutil
 import struct
 import subprocess
@@ -233,6 +245,80 @@ def valid_hc_elf(path: pathlib.Path) -> tuple[bool, str]:
     if not (os.stat(path).st_mode & 0o111):
         return False, "output is not marked executable"
     return True, ""
+
+def valid_hc_dynamic_elf(path: pathlib.Path) -> tuple[bool, str]:
+    """Validate an FFI dynamic executable produced by hc."""
+    try:
+        data = path.read_bytes()
+        info = parse_elf(data)
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+    if info["class"] != 2 or info["data"] != 1:
+        return False, "expected ELF64 little-endian"
+    if info["type"] != 2 or info["machine"] != 183:
+        return False, f"expected ET_EXEC/EM_AARCH64, got {info['type']}/{info['machine']}"
+    if info["ehsize"] != 64 or info["phoff"] != 64 or info["phentsize"] != 56:
+        return False, f"unexpected header geometry: {info}"
+    phdrs = info["phdrs"]
+    types = [p["type"] for p in phdrs]
+    for need, label in ((3, "PT_INTERP"), (2, "PT_DYNAMIC"), (6, "PT_PHDR")):
+        if need not in types:
+            return False, f"missing {label}"
+    loads = [p for p in phdrs if p["type"] == 1]
+    rx = [p for p in loads if p["flags"] == 5]
+    rw = [p for p in loads if p["flags"] == 6]
+    if len(rx) != 1 or len(rw) != 1:
+        return False, f"expected one R|X and one R|W PT_LOAD, got {loads}"
+    if rx[0]["offset"] != 0 or rx[0]["vaddr"] != 0x400000 or rx[0]["align"] != 0x10000:
+        return False, f"unexpected RX segment: {rx[0]}"
+    if rw[0]["offset"] % 0x10000 or rw[0]["vaddr"] != 0x400000 + rw[0]["offset"]:
+        return False, f"unexpected RW segment: {rw[0]}"
+    if not (rx[0]["vaddr"] <= info["entry"] < rx[0]["vaddr"] + rx[0]["filesz"]):
+        return False, f"entry {info['entry']:#x} outside RX segment"
+
+    def vaddr_to_off(addr: int) -> int | None:
+        for p in loads:
+            if p["vaddr"] <= addr < p["vaddr"] + p["filesz"]:
+                return p["offset"] + (addr - p["vaddr"])
+        return None
+
+    interp = next(p for p in phdrs if p["type"] == 3)
+    interpreter = data[interp["offset"]:interp["offset"] + interp["filesz"]].split(b"\0", 1)[0]
+    if interpreter != b"/lib/ld-linux-aarch64.so.1":
+        return False, f"unexpected interpreter {interpreter!r}"
+    dyn = next(p for p in phdrs if p["type"] == 2)
+    dyn_data = data[dyn["offset"]:dyn["offset"] + dyn["filesz"]]
+    entries = []
+    for i in range(0, len(dyn_data) - 15, 16):
+        tag, val = struct.unpack_from("<QQ", dyn_data, i)
+        entries.append((tag, val))
+        if tag == 0:
+            break
+    tags = dict(entries)
+    if tags.get(1) is None:
+        return False, "missing DT_NEEDED"
+    strtab_va = tags.get(5)
+    strsz = tags.get(10, 0)
+    if strtab_va is None:
+        return False, "missing DT_STRTAB"
+    strtab_off = vaddr_to_off(strtab_va)
+    if strtab_off is None:
+        return False, "DT_STRTAB outside LOAD segments"
+    strtab = data[strtab_off:strtab_off + strsz]
+    needed = []
+    for tag, val in entries:
+        if tag == 1:
+            end = strtab.find(b"\0", val)
+            needed.append(strtab[val:end].decode("ascii", "replace"))
+    for lib in ("libc.so.6", "libm.so.6"):
+        if lib not in needed:
+            return False, f"missing DT_NEEDED {lib}: {needed}"
+    if tags.get(3) is None or tags.get(23) is None or tags.get(2, 0) <= 0 or tags.get(20) != 7:
+        return False, "missing PLT/GOT dynamic tags (PLTGOT/JMPREL/PLTRELSZ/PLTREL)"
+    if not (os.stat(path).st_mode & 0o111):
+        return False, "output is not marked executable"
+    return True, ""
+
 
 def basic_elf_check(path: pathlib.Path) -> tuple[bool, str]:
     """Lighter check for the stage0-built hc_h itself (stage0 uses its own ELF layout)."""
@@ -339,10 +425,15 @@ def main() -> int:
             label = f"{kind} {name}"
             if kind == "example":
                 label = f"example {source.relative_to(ROOT)}"
+            # Optional compile-option sidecar (e.g. FFI --include flags); passed
+            # verbatim to both the reference compiler and hc.
+            flags_path = golden_base.with_suffix(".flags")
+            build_flags = shlex.split(flags_path.read_text(encoding="utf-8")) if flags_path.exists() else []
+            expects_dynamic = any(f == "--include" or f.startswith("--include=") for f in build_flags)
 
             # Reference build + run + golden check.
             ref_bin = work / f"{name}.ref"
-            r = run([str(compiler), "build", str(source), "-o", str(ref_bin)], timeout=120.0)
+            r = run([str(compiler), "build", str(source), *build_flags, "-o", str(ref_bin)], timeout=120.0)
             if r.returncode != 0:
                 check(f"reference builds {label}", False,
                       f"exit={r.returncode} stderr={r.stderr.decode('utf-8', 'replace')}")
@@ -376,7 +467,7 @@ def main() -> int:
 
             # H compiler build.
             hc_bin = work / f"{name}.hc"
-            r = run([str(hc_h), str(source), "-o", str(hc_bin)], timeout=60.0, cwd=work)
+            r = run([str(hc_h), str(source), *build_flags, "-o", str(hc_bin)], timeout=60.0, cwd=work)
             if r.returncode != 0 or not hc_bin.is_file():
                 check(f"hc_h compiles {label}", False,
                       f"exit={r.returncode}\nstdout={r.stdout.decode('utf-8', 'replace')}\n"
@@ -384,8 +475,12 @@ def main() -> int:
                 continue
             check(f"hc_h compiles {label}", True)
 
-            ok_elf, elf_detail = valid_hc_elf(hc_bin)
-            check(f"hc_h output for {label} is a static executable aarch64 ELF", ok_elf, elf_detail)
+            if expects_dynamic:
+                ok_elf, elf_detail = valid_hc_dynamic_elf(hc_bin)
+                check(f"hc_h output for {label} is a dynamic executable aarch64 ELF", ok_elf, elf_detail)
+            else:
+                ok_elf, elf_detail = valid_hc_elf(hc_bin)
+                check(f"hc_h output for {label} is a static executable aarch64 ELF", ok_elf, elf_detail)
 
             hc_run = run([str(hc_bin), *extra_args], timeout=30.0, cwd=work,
                          env=run_env, input_data=input_bytes)
@@ -441,13 +536,15 @@ def main() -> int:
                 else:
                     src_for_compile = nsrc
                 ref_bin_neg = work / f"{nname}.negref"
-                r_ref = run([str(compiler), "build", str(src_for_compile), "-o", str(ref_bin_neg)], timeout=60.0)
+                nflags_path = neg_dir / f"{nname}.flags"
+                nflags = shlex.split(nflags_path.read_text(encoding="utf-8")) if nflags_path.exists() else []
+                r_ref = run([str(compiler), "build", str(src_for_compile), *nflags, "-o", str(ref_bin_neg)], timeout=60.0)
                 ref_msg = (r_ref.stdout + r_ref.stderr).decode("utf-8", "replace")
                 ok_ref = r_ref.returncode != 0 and (not needle or needle in ref_msg)
                 check(f"reference rejects {nlabel}{suffix}", ok_ref,
                       f"exit={r_ref.returncode} diagnostic={ref_msg[:1000]}")
                 hc_bin_neg = work / f"{nname}.neghc"
-                r_hc = run([str(hc_h), str(src_for_compile), "-o", str(hc_bin_neg)], timeout=60.0)
+                r_hc = run([str(hc_h), str(src_for_compile), *nflags, "-o", str(hc_bin_neg)], timeout=60.0)
                 hc_msg = (r_hc.stdout + r_hc.stderr).decode("utf-8", "replace")
                 ok_hc = (r_hc.returncode != 0 and not hc_bin_neg.exists()
                          and (not needle or needle in hc_msg))

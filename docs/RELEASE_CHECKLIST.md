@@ -3,6 +3,16 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.17 M2：FFI 动态 ELF 与 TCP 运行时（2027-01-01）
+
+- [x] 版本号同步 `1.4.16` → `1.4.17`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。
+- [x] FFI：`extern "C"`/`"aapcs64"`、`--include`、`#[link_name]`、libc/libm 返回宽度表、String/Int/Float ABI、动态 ELF64（PT_INTERP/PT_DYNAMIC/DT_NEEDED/PLT/GOT/BIND_NOW，无外部链接器）；非 FFI 静态 ELF 与 check_dump 不变。
+- [x] TCP：`hc_tcp_src.hydro` 按需发射；`tcp_listen/accept/connect/read/write/close`、IPv4/IPv6/localhost、repeated-connect 候选表重置、参考错误文案、`stdlib/httpc` 编译与 HTTP golden；5 正 +14 负夹具（`.flags`/动态 ELF 校验）。
+- [x] 验证：`run_hc_checks.py` **1677/1677**；tests/run **134/134**；M1 语料 **1393/1393**；run_tests 618/618；tooling 46/46；fmt 全仓干净；check_dump 1,968,987 B `9fb9d535…`（330+1393 两阶段一致）；fix1==fix2==fix3 **2,845,497 B `5c3e8ae0…`**（boot-1416 113/137/130s；负责人独立 stage1 144s 同 sha）；seed12 门禁 hc_h1 **2,845,489 B `56a39619…`**；官方两 seed 门禁通过。
+- [ ] 发布：`v1.4.17` tag 触发 npm 1.4.17 provenance + GitHub Release（含 `hc-aarch64-linux` 资产，待验证）。
+- [ ] selfhost-checks 新 run H bootstrap 门禁验证（待验证）。
+- [ ] registry 安装验证：待 `v1.4.17` 发布后执行。
+
 ## 1.4.16 M2：系统/布局/JSON/钩子（2027-01-01）
 
 - [x] 版本号同步 `1.4.15` → `1.4.16`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`）。

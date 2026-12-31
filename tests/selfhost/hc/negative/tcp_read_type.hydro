@@ -1,0 +1,1 @@
+fn main() { let r = tcp_read(1, "x"); println("{}", r); }

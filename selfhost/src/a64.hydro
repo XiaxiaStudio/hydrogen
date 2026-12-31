@@ -28,6 +28,11 @@ struct Asm {
     ref_pos: Array<Int>,
     ref_off: Array<Int>,
     ref_reg: Array<Int>,
+    // Byte offset of the first code byte in the final ELF image. Static
+    // programs use A64_HDR_SIZE (120); FFI programs reserve 6 program headers
+    // (400 bytes) and keep the same base 0x400000, so code addresses written
+    // into data/instructions must use this value instead of the constant.
+    elf_code_off: Int,
 }
 
 // ---------------------------------------------------------------------------
@@ -149,7 +154,8 @@ fn a64_patch_data_ref(a: *mut Asm, idx: Int, data_off: Int) {
 // known (top-level function values are created before later functions are
 // compiled).
 fn a64_emit_code_addr(a: *mut Asm, reg: Int, code_off: Int) {
-    let addr = A64_ELF_BASE + A64_HDR_SIZE + code_off
+    let base_off = unsafe { (*a).elf_code_off }
+    let addr = A64_ELF_BASE + base_off + code_off
     a64_movz(a, reg, addr & 0xFFFF, 0)
     a64_movk(a, reg, (addr >> 16) & 0xFFFF, 1)
     a64_movk(a, reg, (addr >> 32) & 0xFFFF, 2)
@@ -170,7 +176,8 @@ fn a64_emit_code_addr_ph(a: *mut Asm, reg: Int) -> Int {
 // Patch a placeholder produced by a64_emit_code_addr_ph to the absolute
 // runtime address of code byte offset `code_off`.
 fn a64_patch_code_addr(a: *mut Asm, pos: Int, reg: Int, code_off: Int) {
-    let addr = A64_ELF_BASE + A64_HDR_SIZE + code_off
+    let base_off = unsafe { (*a).elf_code_off }
+    let addr = A64_ELF_BASE + base_off + code_off
     a64_write_word(a, pos, 0xD2800000 | ( (addr & 0xFFFF) << 5) | reg)
     a64_write_word(a, pos + 4, 0xF2800000 | (1 << 21) | ( ( (addr >> 16) & 0xFFFF) << 5) | reg)
     a64_write_word(a, pos + 8, 0xF2800000 | (2 << 21) | ( ( (addr >> 32) & 0xFFFF) << 5) | reg)
@@ -204,6 +211,15 @@ fn a64_mov_imm(a: *mut Asm, rd: Int, v: Int) {
     if c3 != 0 {
         a64_movk(a, rd, c3, 3)
     }
+}
+
+// Sign/zero extend the low 32 bits of Xn into Xd (C int/unsigned return ABI).
+fn a64_sxtw(a: *mut Asm, rd: Int, rn: Int) {
+    a64_emit(a, 0x93407C00 | ( (rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_uxtw(a: *mut Asm, rd: Int, rn: Int) {
+    a64_emit(a, 0xD3407C00 | ( (rn & 31) << 5) | (rd & 31))
 }
 
 fn a64_mov_reg(a: *mut Asm, rd: Int, rm: Int) {

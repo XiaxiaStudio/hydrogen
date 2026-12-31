@@ -2,6 +2,17 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.17 M2 FFI 动态 ELF 与 TCP 运行时（2027-01-01）
+
+### Added / Changed
+
+- **FFI（`extern "C"` / `extern "aapcs64"`）**：H 编译器 `hc` 收集 extern 声明、校验 ABI/签名/#[link_name]/泛型/重复与缺少 `--include`；`--include <header>`/`--include=<header>` 至少一个头文件；`#[link_name = "..."]` 符号映射；libc/libm 返回宽度表（`strlen` U64、`atoi`/`abs` S32、`sin`/`cos` F64 等）；String 实参拷贝为 NUL 结尾 C 串、整数/指针参数 `x0..x7`、Float `d0..d7`、PCS 返回值适配（`sxtw`/`uxtw`/Float bits/char*→String/Bool/Unit）；按需动态 ELF64（ET_EXEC `0x400000`，PT_PHDR/PT_INTERP/PT_DYNAMIC/PT_GNU_STACK，RX/RW LOAD，`libc.so.6`/`libm.so.6` DT_NEEDED，SysV DT_HASH、dynsym/dynstr、PLTGOT/JMPREL/PLTRELSZ、BIND_NOW，按导入的 GOT 间接 PLT stub）；FFI+Json >64K 时 RW 段按 64K 边界移动；非 FFI 保持静态 ELF 与 check_dump 字节不变。
+- **TCP 运行时（`hc_tcp_src.hydro`，仅引用 tcp_* 时发射）**：`tcp_listen`/`tcp_accept`/`tcp_connect`/`tcp_read`/`tcp_write`/`tcp_close` 类型与参数诊断；原始 Linux syscall 实现（无 libc）；IPv4 通配监听 + SO_REUSEADDR、每次 connect 全新候选表（修复旧候选残留）、IPv4/IPv6 字面量/`[::1]`/`localhost` 解析、参考错误文案（`connect: Connection refused` 等）、`tcp_read` <=0→4096/上限 1MiB/EINTR 重试/EOF→Ok("")、`tcp_write` MSG_NOSIGNAL 循环、`tcp_accept`；`stdlib/httpc.hydro` 全辅助函数可编译并匹配 HTTP 解析金标。
+- **测试/夹具**：新增 5 个正夹具（`ffi_demo`、`ffi_abi_aapcs64`、`ffi_link_name`、`tcp_repeated_connect` 含 5-run `.stress`、`stdlib_httpc`）+14 个负夹具（FFI 10、TCP 4）；`run_hc_checks.py` 支持 `.flags` sidecar（shlex 传给参考与 hc）及动态 ELF 结构校验；`run_hc_checks.py` **1677/1677**（1623+54）；tests/run 全量调查 **134/134 通过、0 compile-fail、0 mismatch**；完整体验 M1 语料 **1393/1393**（lexer 21、parser 4、AST 4、check 330+1393、diag 375、fuzz 300）；run_tests 618/618、tooling 46/46、fmt 全仓干净。
+- **自举/门禁**：fix1==fix2==fix3 **2,845,497 B、sha256 `5c3e8ae08c3b08b593d52e57fd23f91bfa56d3e7527b3f7a06e33005f6e55023`**（v1.4.16 bootstrap 113s/137s/130s；负责人独立 stage1 复测 2m24s 同 sha）；v1.4.12 种子门禁 hc_h1 **2,845,489 B `56a39619…`**；check_dump 不变 **1,968,987 B `9fb9d535…`**（330+1393 两阶段一致）；官方两 seed 门禁通过。
+- **限制**：FFI 头文件仅用于满足 `--include` 要求，不解析原型；ABI/返回宽度基于内建 libc/libm 表，未知符号按 64 位 Int/double/CStr 回退；默认每个 extern 声明都生成 eager import（即使未调用）；`--link`/自定义 DSO/`--ffi-abi` 覆盖未实现；FFI 与线程组合未测试/不支持（TPIDR_EL0 TLS 交互）；TCP 只解析 IPv4/IPv6 字面量与 `localhost`，任意主机名不做 DNS（错误 `connect: cannot resolve host <host>`）；TCP listener 为 IPv4 基础。Windows 真机验证按用户要求暂停。
+- 发布：待 `v1.4.17` tag 触发 npm publish + GitHub Release（含 `hc-aarch64-linux` 资产）；结果验证后补充。
+
 ## 1.4.16 M2 系统/布局/Json/钩子（2027-01-01）
 
 ### Added / Changed

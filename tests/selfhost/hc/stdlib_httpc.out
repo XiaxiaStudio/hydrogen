@@ -1,0 +1,77 @@
+url[http://example.com/]=OK host=[example.com] port=80 path=[/]
+url[http://example.com]=OK host=[example.com] port=80 path=[/]
+url[http://example.com:8080/a/b?x=1#frag]=OK host=[example.com] port=8080 path=[/a/b?x=1]
+url[http://example.com?q=1]=OK host=[example.com] port=80 path=[/?q=1]
+url[http://127.0.0.1:8080/x]=OK host=[127.0.0.1] port=8080 path=[/x]
+url[http://[::1]:8080/p]=OK host=[::1] port=8080 path=[/p]
+url[http://[::1]/p]=OK host=[::1] port=80 path=[/p]
+url[http://example.com:80/]=OK host=[example.com] port=80 path=[/]
+url[https://example.com/]=ERR https URLs are not supported: this client has no TLS (use http://)
+url[ftp://example.com/]=ERR unsupported URL 'ftp://example.com/': expected http://host[:port]/path
+url[http://]=ERR invalid URL: missing host
+url[http:///path]=ERR invalid URL: missing host
+url[http://user:pw@example.com/]=ERR invalid URL: userinfo ('user@host') is not supported
+url[http://example.com:0/]=ERR invalid port '0': must be 1..65535
+url[http://example.com:65536/]=ERR invalid port '65536': must be 1..65535
+url[http://example.com:abc/]=ERR invalid port 'abc': expected digits
+url[http://example.com:/]=ERR invalid port: empty port after ':'
+url[http://example.com:80:90/]=ERR invalid URL: IPv6 hosts must be bracketed (e.g. http://[::1]:8080/)
+url[http://::1/p]=ERR invalid URL: IPv6 hosts must be bracketed (e.g. http://[::1]:8080/)
+url[http://exa mple.com/]=ERR invalid URL: contains whitespace or control characters
+url[http://[::1/p]=ERR invalid URL: missing ']' in IPv6 host
+url[http://example.com:999999999999999999999999/]=ERR invalid port '999999999999999999999999': must be 1..65535
+url[]=ERR empty URL: expected http://host[:port]/path
+req-get=OK [GET /a?q=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n]
+req-head=OK [HEAD /a HTTP/1.1\r\nHost: example.com:8080\r\nConnection: close\r\n\r\n]
+req-post=OK [POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nhello]
+req-sort=OK [GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nB: 3\r\nZ-A: 1\r\na-b: 2\r\n\r\n]
+req-ipv6=OK [GET /p HTTP/1.1\r\nHost: [::1]:9090\r\nConnection: close\r\nX-Test: yes\r\n\r\n]
+req-post-empty=OK [POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n]
+req-badname=ERR invalid header name 'Bad Name': expected an RFC 7230 token
+req-badname2=ERR invalid header name 'X:Y': expected an RFC 7230 token
+req-badval=ERR invalid header value for 'X-Test': CR, LF and NUL are not allowed
+req-badval2=ERR invalid header value for 'X-Test': CR, LF and NUL are not allowed
+req-badmethod=ERR unsupported HTTP method 'PUT': supported methods are GET, HEAD, POST
+req-getbody=ERR GET request must not have a body
+req-headbody=ERR HEAD request must not have a body
+req-badurl=ERR https URLs are not supported: this client has no TLS (use http://)
+req-badport=ERR invalid port '70000': must be 1..65535
+r1=OK 200 [OK] success=true ct=[text/plain; charset=utf-8] body=[hello] dup=[a, b] missing=[<none>]
+r-lf=OK 404 [Not Found] success=false ct=[text/html] body=[not here]
+r-http10=OK 200 [OK] success=true ct=[<none>] body=[hi]
+r-204=OK 204 [No Content] success=true ct=[<none>] body=[]
+r-shortcl=OK 200 [OK] success=true ct=[<none>] body=[he]
+r-emptybody=OK 200 [OK] success=true ct=[<none>] body=[]
+r-head=OK 200 [OK] success=true ct=[<none>] body=[]
+r-head-as-get=ERR truncated HTTP response body: Content-Length is 100 but only 0 bytes were received
+r-noheaders=OK 200 [OK] success=true ct=[<none>] body=[]
+r-crlf-body=OK 200 [OK] success=true ct=[<none>] body=[a\r\nb\n]
+chunked=OK 200 [OK] success=true ct=[<none>] body=[hello world]
+chunked-lf=OK 200 [OK] success=true ct=[<none>] body=[abc]
+chunked-clignored=OK 200 [OK] success=true ct=[<none>] body=[hi]
+chunked-badhex=ERR malformed chunked body: invalid chunk size 'zz'
+chunked-trunc=ERR truncated chunked body: chunk of 5 bytes at offset 3 exceeds remaining data
+chunked-nocrlf=ERR malformed chunked body: missing line ending after chunk data
+chunked-missing=ERR malformed chunked body: missing chunk size line
+chunked-emptyline=ERR malformed chunked body: empty chunk size
+chunked-gzip=ERR unsupported Transfer-Encoding 'gzip': only chunked/identity are supported
+e-noterm=ERR malformed HTTP response: missing header terminator
+e-empty=ERR malformed HTTP response: missing header terminator
+e-status1=ERR malformed HTTP response: invalid status code '20'
+e-status2=ERR malformed HTTP response: status code 99 out of range 100..599
+e-status3=ERR malformed HTTP response: status code 600 out of range 100..599
+e-status4=ERR malformed HTTP response: invalid status code 'abc'
+e-version=ERR unsupported HTTP version 'HTTP/2': only HTTP/1.0 and HTTP/1.1 are supported
+e-nocolon=ERR malformed HTTP response: invalid header line 'BadHeader'
+e-badheader=ERR malformed HTTP response: invalid header name 'Bad Name'
+e-trunc=ERR truncated HTTP response body: Content-Length is 10 but only 3 bytes were received
+e-badcl=ERR invalid Content-Length 'abc': expected a non-negative decimal integer
+e-negcl=ERR invalid Content-Length '-1': expected a non-negative decimal integer
+e-dupcl=ERR invalid Content-Length '3, 4': expected a non-negative decimal integer
+e-statusline-empty=ERR malformed HTTP response: missing status line
+net-https=ERR https URLs are not supported: this client has no TLS (use http://)
+net-empty=ERR empty URL: expected http://host[:port]/path
+net-head-ftp=ERR unsupported URL 'ftp://example.com/': expected http://host[:port]/path
+net-post-https=ERR https URLs are not supported: this client has no TLS (use http://)
+net-badmethod=ERR unsupported HTTP method 'PUT': supported methods are GET, HEAD, POST
+net-userinfo=ERR invalid URL: userinfo ('user@host') is not supported

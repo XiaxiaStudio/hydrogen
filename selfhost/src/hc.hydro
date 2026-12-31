@@ -827,6 +827,7 @@ import "hc_rt.hydro"
 import "hc_runtime_src.hydro"
 import "hc_layout.hydro"
 import "hc_layout_patch.hydro"
+import "hc_tcp_src.hydro"
 
 // Generic parameter list: names plus per-parameter trait bounds (flat trait-id
 // storage; bstart/bcount are indexed parallel to names). Used by generic
@@ -949,6 +950,20 @@ const HC_DESC_DYN = 15
 const HC_DESC_HANDLE = 16
 const HC_DESC_JSON = 17
 
+// C ABI return metadata classes used by extern FFI calls (mirrors the
+// reference native_ffi CAbiRet table).
+const HC_CABI_RAW = 0
+const HC_CABI_S32 = 1
+const HC_CABI_U32 = 2
+const HC_CABI_S64 = 3
+const HC_CABI_U64 = 4
+const HC_CABI_F64 = 5
+const HC_CABI_CSTR = 6
+const HC_CABI_BOOL = 7
+const HC_CABI_VOID = 8
+// FFI dynamic ELF reserve: ELF header (64) + 6 program headers (6*56 = 336).
+const HC_FFI_CODE_OFF = 400
+
 // The value heap/GC constants (HC_GC_HEAP_SIZE = 256 MiB, metadata, mark stack,
 // bitmap offsets and size classes) live in hc_rt.hydro and are imported here.
 
@@ -1057,6 +1072,9 @@ struct Compiler {
     allocator_dealloc_fidx: Int,
     custom_allocator: Int,
     custom_layout: Int,
+    // FFI/TCP state.
+    include_count: Int,
+    use_ffi: Int,
     panic_entry: Int,
     panic_oom_normal_val: Int,
     panic_thread_fail_val: Int,
@@ -1178,6 +1196,11 @@ struct Compiler {
     fn_env_names: Array<String>,
     fn_env_types: Array<Int>,
     fn_display: Array<String>,
+    fn_is_extern: Array<Bool>,
+    fn_ffi_import: Array<Int>,
+    fn_ffi_ret: Array<Int>,
+    ffi_symbols: Array<String>,
+    ffi_plt_pos: Array<Int>,
     gfn_inst_tmpl: Array<Int>,
     gfn_inst_start: Array<Int>,
     gfn_inst_count: Array<Int>,
@@ -8908,6 +8931,27 @@ unsafe fn hc_emit_const_value(c: *mut Compiler, ci: Int, node: Int) -> Int {
     return ty
 }
 
+// Built-in libc/libm C return-type metadata (kept in sync with the reference
+// native_ffi kBuiltinAbi table). Returns -1 when the symbol is unregistered.
+unsafe fn hc_ffi_builtin_ret(symbol: String) -> Int {
+    if symbol == "strlen" {
+        return HC_CABI_U64
+    }
+    if symbol == "atoi" || symbol == "abs" || symbol == "strcmp" || symbol == "strncmp" || symbol == "memcmp" || symbol == "getpid" || symbol == "getppid" || symbol == "rand" || symbol == "open" || symbol == "close" || symbol == "puts" || symbol == "putchar" {
+        return HC_CABI_S32
+    }
+    if symbol == "sin" || symbol == "cos" || symbol == "atof" || symbol == "sqrt" || symbol == "pow" || symbol == "fabs" || symbol == "floor" || symbol == "ceil" || symbol == "exp" || symbol == "log" {
+        return HC_CABI_F64
+    }
+    if symbol == "atol" || symbol == "labs" || symbol == "llabs" || symbol == "read" || symbol == "write" || symbol == "time" {
+        return HC_CABI_S64
+    }
+    if symbol == "getenv" {
+        return HC_CABI_CSTR
+    }
+    return -1
+}
+
 // Collect signatures of all top-level functions before emitting any code, so
 // calls (including recursion and mutual recursion) can be checked and patched.
 unsafe fn hc_collect_funcs(c: *mut Compiler) {
@@ -8923,8 +8967,144 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
         let line = ast_line(arena, fnode)
         let col = ast_col(arena, fnode)
         if ast_get(arena, fnode, FN_IS_EXTERN) != 0 {
-            hc_fail(c, line, col, "extern functions are not supported in this slice")
-            return
+            let abi = hc_str(c, ast_get(arena, fnode, FN_EXTERN_ABI))
+            if abi != "C" && abi != "aapcs64" && abi != "sysv" && abi != "win64" {
+                hc_fail(c, line, col, "unknown extern ABI '" + abi + "' (supported: \"C\", \"aapcs64\", \"sysv\", \"win64\")")
+                return
+            }
+            if abi == "sysv" || abi == "win64" {
+                hc_fail(c, line, col, "extern \"" + abi + "\" ABI is not supported for the aarch64-linux target (use extern \"C\" or extern \"aapcs64\")")
+                return
+            }
+            let name_e = hc_str(c, ast_get(arena, fnode, FN_NAME))
+            let hooks_e = ast_get(arena, fnode, FN_LINK)
+            var symbol = name_e
+            var has_link = false
+            if hooks_e != 0 && ast_get(arena, hooks_e, HK_LINK_COUNT) != 0 {
+                let hline = ast_get(arena, hooks_e, HK_LINK_LOC_LINE)
+                let hcol = ast_get(arena, hooks_e, HK_LINK_LOC_COL)
+                if ast_get(arena, hooks_e, HK_LINK_COUNT) > 1 {
+                    if hline > 0 {
+                        hc_fail(c, hline, hcol, "duplicate '#[link_name]' attribute")
+                    } else {
+                        hc_fail_node(c, fnode, "duplicate '#[link_name]' attribute")
+                    }
+                    return
+                }
+                if ast_get(arena, hooks_e, HK_LINK_HAS_VALUE) == 0 || ast_get(arena, hooks_e, HK_LINK_STRING_VALUE) == 0 {
+                    if hline > 0 {
+                        hc_fail(c, hline, hcol, "attribute '#[link_name]' requires a string literal argument: #[link_name = \"symbol\"]")
+                    } else {
+                        hc_fail_node(c, fnode, "attribute '#[link_name]' requires a string literal argument: #[link_name = \"symbol\"]")
+                    }
+                    return
+                }
+                symbol = hc_str(c, ast_get(arena, hooks_e, HK_LINK_VALUE))
+                if symbol == "" {
+                    if hline > 0 {
+                        hc_fail(c, hline, hcol, "#[link_name] symbol must not be empty")
+                    } else {
+                        hc_fail_node(c, fnode, "#[link_name] symbol must not be empty")
+                    }
+                    return
+                }
+                has_link = true
+            }
+            if ast_get(arena, fnode, FN_TYPE_PARAMS) != 0 {
+                hc_fail(c, line, col, "extern functions cannot be generic")
+                return
+            }
+            if ast_get(arena, fnode, FN_BODY) != 0 {
+                hc_fail(c, line, col, "extern functions cannot have a body")
+                return
+            }
+            if hc_find_func(c, name_e) >= 0 || hc_find_gfn(c, name_e) >= 0 {
+                hc_fail(c, line, col, "duplicate function '" + name_e + "'")
+                return
+            }
+            let pstart_e = (*c).fn_ptypes.len()
+            var pcur_e = ast_get(arena, fnode, FN_PARAMS)
+            while pcur_e != 0 {
+                let pnode_e = ast_get(arena, pcur_e, L_VALUE)
+                pcur_e = ast_get(arena, pcur_e, L_NEXT)
+                if ast_kind(arena, pnode_e) != NK_PARAM {
+                    hc_fail_node(c, pnode_e, "internal error: expected a parameter node")
+                    return
+                }
+                let pty_e = hc_type_of(c, ast_get(arena, pnode_e, PARAM_TYPE), ast_line(arena, pnode_e), ast_col(arena, pnode_e))
+                if (*c).failed {
+                    return
+                }
+                if pty_e != HC_TY_INT && pty_e != HC_TY_FLOAT && pty_e != HC_TY_BOOL && pty_e != HC_TY_STRING {
+                    hc_fail(c, line, col, "type '" + hc_ty_name(c, pty_e) + "' is not supported in extern function parameters (supported: Int, Float, Bool, String)")
+                    return
+                }
+                (*c).fn_ptypes.push(pty_e)
+            }
+            let nparams_e = (*c).fn_ptypes.len() - pstart_e
+            let ret_e = hc_type_of_ret(c, ast_get(arena, fnode, FN_RET_TYPE), line, col)
+            if (*c).failed {
+                return
+            }
+            if ret_e != HC_TY_INT && ret_e != HC_TY_FLOAT && ret_e != HC_TY_BOOL && ret_e != HC_TY_STRING && ret_e != HC_TY_UNIT {
+                hc_fail(c, line, col, "type '" + hc_ty_name(c, ret_e) + "' is not supported as an extern function return type (supported: Int, Float, Bool, String, Unit)")
+                return
+            }
+            let table = hc_ffi_builtin_ret(symbol)
+            var ret_abi = HC_CABI_RAW
+            if table < 0 {
+                if ret_e == HC_TY_INT {
+                    ret_abi = HC_CABI_RAW
+                } else if ret_e == HC_TY_FLOAT {
+                    ret_abi = HC_CABI_F64
+                } else if ret_e == HC_TY_BOOL {
+                    ret_abi = HC_CABI_BOOL
+                } else if ret_e == HC_TY_STRING {
+                    ret_abi = HC_CABI_CSTR
+                } else {
+                    ret_abi = HC_CABI_VOID
+                }
+            } else {
+                var ok_abi = false
+                if ret_e == HC_TY_INT || ret_e == HC_TY_BOOL {
+                    ok_abi = table == HC_CABI_S32 || table == HC_CABI_U32 || table == HC_CABI_S64 || table == HC_CABI_U64 || table == HC_CABI_BOOL || table == HC_CABI_RAW
+                } else if ret_e == HC_TY_FLOAT {
+                    ok_abi = table == HC_CABI_F64
+                } else if ret_e == HC_TY_STRING {
+                    ok_abi = table == HC_CABI_CSTR
+                } else if ret_e == HC_TY_UNIT {
+                    ok_abi = true
+                }
+                if !ok_abi {
+                    var ld_e = ""
+                    if has_link {
+                        ld_e = " (link_name '" + symbol + "')"
+                    }
+                    hc_fail(c, line, col, "extern function '" + name_e + "'" + ld_e + " has C ABI return metadata that conflicts with its Hydrogen return type (use --ffi-abi name=kind to override)")
+                    return
+                }
+                ret_abi = table
+            }
+            let impidx = (*c).ffi_symbols.len()
+            (*c).ffi_symbols.push(symbol)
+            (*c).fn_names.push(name_e)
+            (*c).fn_trait_ctx.push(0)
+            (*c).fn_timpl_ctx.push(-1)
+            (*c).fn_is_method.push(false)
+            (*c).fn_method_type.push(0)
+            (*c).fn_method_has_self.push(0)
+            (*c).fn_nparams.push(nparams_e)
+            (*c).fn_ret.push(ret_e)
+            (*c).fn_pstart.push(pstart_e)
+            (*c).fn_nodes.push(fnode)
+            (*c).fn_code.push(-1)
+            (*c).fn_env_start.push( (*c).fn_env_names.len())
+            (*c).fn_env_count.push(0)
+            (*c).fn_display.push(name_e)
+            (*c).fn_is_extern.push(true)
+            (*c).fn_ffi_import.push(impidx)
+            (*c).fn_ffi_ret.push(ret_abi)
+            continue
         }
         let hooks = ast_get(arena, fnode, FN_LINK)
         if hooks != 0 && ast_get(arena, hooks, HK_LINK_COUNT) != 0 {
@@ -9034,6 +9214,9 @@ unsafe fn hc_collect_funcs(c: *mut Compiler) {
         (*c).fn_env_start.push( (*c).fn_env_names.len())
         (*c).fn_env_count.push(0)
         (*c).fn_display.push(name)
+        (*c).fn_is_extern.push(false)
+        (*c).fn_ffi_import.push(-1)
+        (*c).fn_ffi_ret.push(0)
     }
 }
 
@@ -9396,6 +9579,9 @@ unsafe fn hc_collect_methods(c: *mut Compiler) {
             (*c).fn_env_start.push( (*c).fn_env_names.len())
             (*c).fn_env_count.push(0)
             (*c).fn_display.push(mname)
+            (*c).fn_is_extern.push(false)
+            (*c).fn_ffi_import.push(-1)
+            (*c).fn_ffi_ret.push(0)
         }
     }
 }
@@ -10222,6 +10408,9 @@ unsafe fn hc_validate_one_trait_default(c: *mut Compiler, tid: Int, tm: Int) -> 
         j += 1
     }
     tmp.fn_display.push(mname)
+    tmp.fn_is_extern.push(false)
+    tmp.fn_ffi_import.push(-1)
+    tmp.fn_ffi_ret.push(0)
     hc_compile_fn(addr_of_mut(tmp), fidx)
     if tmp.failed {
         hc_fail(c, tmp.err_line, tmp.err_col, tmp.err_msg)
@@ -18325,6 +18514,9 @@ unsafe fn hc_instantiate_gfn(c: *mut Compiler, tmpl: Int, args: Array<Int>, line
         i += 1
     }
     (*c).fn_display.push(name)
+    (*c).fn_is_extern.push(false)
+    (*c).fn_ffi_import.push(-1)
+    (*c).fn_ffi_ret.push(0)
     (*c).gfn_inst_tmpl.push(tmpl)
     (*c).gfn_inst_start.push( (*c).gfn_inst_args.len())
     (*c).gfn_inst_count.push(args.len())
@@ -20466,6 +20658,176 @@ unsafe fn hc_emit_json_method_pre(c: *mut Compiler, node: Int, expected_ty: Int)
     (*c).json_handled = 1
 }
 
+// Emit a call to an extern "C"/"aapcs64" declaration: evaluate arguments
+// left-to-right into frame slots, convert String arguments to NUL-terminated
+// C copies, place integer/pointer args in x0..x7 and Float args in d0..d7,
+// call the per-import PLT stub, then adapt the C return value to the H type.
+unsafe fn hc_emit_extern_call(c: *mut Compiler, node: Int, fidx: Int, args: Int) -> Int {
+    let a = addr_of_mut( (*c).asm)
+    let arena = (*c).arena
+    let nparams = (*c).fn_nparams[fidx]
+    let argc = ast_list_len(arena, args)
+    if argc != nparams {
+        hc_fail_node(c, node, "extern function '" + (*c).fn_names[fidx] + "' expects " + str(nparams) + " argument(s), found " + str(argc))
+        return HC_TY_ERR
+    }
+    let pstart = (*c).fn_pstart[fidx]
+    let arg_base = (*c).nslots
+    (*c).nslots = arg_base + nparams
+    var cur = args
+    var k = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let pty = (*c).fn_ptypes[pstart + k]
+        let aty = hc_emit_expr_expected(c, anode, pty)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if !hc_ty_can_assign(c, aty, pty) && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, pty) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        if pty == HC_TY_STRING {
+            if !hc_emit_helper_call(c, "__hc_rt_str_to_cstr") {
+                return HC_TY_ERR
+            }
+        } else if pty == HC_TY_UNIT {
+            a64_mov_imm(a, 0, 0)
+        }
+        hc_store_slot(c, arg_base + k, 0)
+        k += 1
+    }
+    var xi = 0
+    var di = 0
+    var k2 = 0
+    while k2 < nparams {
+        let pty2 = (*c).fn_ptypes[pstart + k2]
+        if pty2 == HC_TY_FLOAT {
+            if di >= 8 {
+                hc_fail_node(c, node, "native FFI: calls with more than 8 integer/pointer or 8 Float arguments are not supported by the native backend yet")
+                return HC_TY_ERR
+            }
+            hc_load_slot(c, arg_base + k2, 16)
+            a64_fmov_dx(a, di, 16)
+            di += 1
+        } else {
+            if xi >= 8 {
+                hc_fail_node(c, node, "native FFI: calls with more than 8 integer/pointer or 8 Float arguments are not supported by the native backend yet")
+                return HC_TY_ERR
+            }
+            hc_load_slot(c, arg_base + k2, xi)
+            xi += 1
+        }
+        k2 += 1
+    }
+    let pos = a64_bl_ph(a)
+    (*c).call_pos.push(pos)
+    (*c).call_fn.push(fidx)
+    let rty = (*c).fn_ret[fidx]
+    let rabi = (*c).fn_ffi_ret[fidx]
+    if rty == HC_TY_INT {
+        if rabi == HC_CABI_S32 {
+            a64_sxtw(a, 0, 0)
+        } else if rabi == HC_CABI_U32 || rabi == HC_CABI_BOOL {
+            a64_uxtw(a, 0, 0)
+        }
+    } else if rty == HC_TY_BOOL {
+        if rabi == HC_CABI_S64 || rabi == HC_CABI_U64 {
+            a64_cmp_imm(a, 0, 0)
+            a64_cset(a, 0, 1)
+        } else {
+            a64_uxtw(a, 0, 0)
+            a64_cmp_imm(a, 0, 0)
+            a64_cset(a, 0, 1)
+        }
+    } else if rty == HC_TY_FLOAT {
+        a64_fmov_xd(a, 0, 0)
+    } else if rty == HC_TY_STRING {
+        let b_nonnull = a64_cbnz_ph(a, 0)
+        let empty_off = a64_add_string(a, "")
+        a64_emit_addr(a, 0, empty_off)
+        let b_done = a64_b_ph(a)
+        let nn_pos = a64_here(a)
+        a64_patch_cbnz(a, b_nonnull, nn_pos, 0)
+        if !hc_emit_helper_call(c, "__hc_rt_cstr_to_str") {
+            return HC_TY_ERR
+        }
+        let done_pos = a64_here(a)
+        a64_patch_b(a, b_done, done_pos)
+    } else {
+        a64_mov_imm(a, 0, 0)
+    }
+    return rty
+}
+
+// Emit a tcp_* builtin call by evaluating/checking arguments and calling the
+// corresponding H runtime helper appended for TCP programs.
+unsafe fn hc_emit_tcp_builtin_call(c: *mut Compiler, node: Int, name: String, args: Int) -> Int {
+    let arena = (*c).arena
+    let argc = ast_list_len(arena, args)
+    var want = 1
+    if name == "tcp_read" || name == "tcp_write" || name == "tcp_connect" {
+        want = 2
+    }
+    if argc != want {
+        hc_fail_node(c, node, "builtin '" + name + "' expects " + str(want) + " argument(s), got " + str(argc))
+        return HC_TY_ERR
+    }
+    let base = (*c).nslots
+    (*c).nslots = base + want
+    var cur = args
+    var k = 0
+    while cur != 0 {
+        let anode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        var ety = HC_TY_INT
+        if name == "tcp_connect" && k == 0 {
+            ety = HC_TY_STRING
+        }
+        if name == "tcp_write" && k == 1 {
+            ety = HC_TY_STRING
+        }
+        let aty = hc_emit_expr_expected(c, anode, ety)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        if aty != ety && aty != HC_TY_NEVER {
+            hc_fail_node(c, anode, "type mismatch: expected " + hc_ty_name(c, ety) + ", found " + hc_ty_name(c, aty))
+            return HC_TY_ERR
+        }
+        hc_store_slot(c, base + k, 0)
+        k += 1
+    }
+    var kk = 0
+    while kk < want {
+        hc_load_slot(c, base + kk, kk)
+        kk += 1
+    }
+    var hname = "__hc_tcp_listen"
+    if name == "tcp_accept" {
+        hname = "__hc_tcp_accept"
+    } else if name == "tcp_read" {
+        hname = "__hc_tcp_read"
+    } else if name == "tcp_write" {
+        hname = "__hc_tcp_write"
+    } else if name == "tcp_close" {
+        hname = "__hc_tcp_close"
+    } else if name == "tcp_connect" {
+        hname = "__hc_tcp_connect"
+    }
+    if !hc_emit_helper_call(c, hname) {
+        return HC_TY_ERR
+    }
+    var okty = HC_TY_INT
+    if name == "tcp_read" {
+        okty = HC_TY_STRING
+    } else if name == "tcp_write" || name == "tcp_close" {
+        okty = HC_TY_UNIT
+    }
+    return hc_ty_result(c, okty, HC_TY_STRING)
+}
+
 unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     let arena = (*c).arena
     let a = addr_of_mut( (*c).asm)
@@ -20484,6 +20846,15 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
         return hc_emit_indirect_call(c, node, callee)
     }
     let args = ast_get(arena, node, EX_ARGS)
+    if !name.contains("::") {
+        let efidx = hc_find_func(c, name)
+        if efidx >= 0 && (*c).fn_is_extern[efidx] {
+            return hc_emit_extern_call(c, node, efidx, args)
+        }
+    }
+    if name == "tcp_listen" || name == "tcp_accept" || name == "tcp_read" || name == "tcp_write" || name == "tcp_close" || name == "tcp_connect" {
+        return hc_emit_tcp_builtin_call(c, node, name, args)
+    }
     if name == "channel" {
         return hc_emit_channel_new(c, node, expected_ty)
     }
@@ -21102,6 +21473,9 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     if fidx < 0 {
         hc_fail_node(c, callee, "call to unknown function '" + name + "'")
         return HC_TY_ERR
+    }
+    if (*c).fn_is_extern[fidx] {
+        return hc_emit_extern_call(c, node, fidx, args)
     }
     if ast_get(arena, (*c).fn_nodes[fidx], FN_IS_UNSAFE) != 0 {
         if (*c).unsafe_depth <= 0 {
@@ -23719,6 +24093,9 @@ unsafe fn hc_instantiate_gmethod(c: *mut Compiler, mi: Int, impl_args: Array<Int
         (*c).fn_env_types.push(self_tid)
     }
     (*c).fn_display.push(mname)
+    (*c).fn_is_extern.push(false)
+    (*c).fn_ffi_import.push(-1)
+    (*c).fn_ffi_ret.push(0)
     (*c).mtmpl_inst_tmpl.push(mi)
     (*c).mtmpl_inst_start.push( (*c).mtmpl_inst_args.len())
     (*c).mtmpl_inst_count.push(all_args.len())
@@ -27895,7 +28272,7 @@ unsafe fn hc_dyn_finalize_vtables(c: *mut Compiler) {
             }
             ci += 1
         }
-        hc_dyn_put64(c, A64_ELF_BASE + A64_HDR_SIZE + thoff)
+        hc_dyn_put64(c, A64_ELF_BASE + (*c).asm.elf_code_off + thoff)
         thoff = -1
         ci = 0
         while ci < (*c).dyn_eq_thunk_ty.len() {
@@ -27905,7 +28282,7 @@ unsafe fn hc_dyn_finalize_vtables(c: *mut Compiler) {
             ci += 1
         }
         if thoff >= 0 {
-            hc_dyn_put64(c, A64_ELF_BASE + A64_HDR_SIZE + thoff)
+            hc_dyn_put64(c, A64_ELF_BASE + (*c).asm.elf_code_off + thoff)
         } else {
             hc_dyn_put64(c, 0)
         }
@@ -27918,7 +28295,7 @@ unsafe fn hc_dyn_finalize_vtables(c: *mut Compiler) {
             ci += 1
         }
         if thoff >= 0 {
-            hc_dyn_put64(c, A64_ELF_BASE + A64_HDR_SIZE + thoff)
+            hc_dyn_put64(c, A64_ELF_BASE + (*c).asm.elf_code_off + thoff)
         } else {
             hc_dyn_put64(c, 0)
         }
@@ -27926,7 +28303,7 @@ unsafe fn hc_dyn_finalize_vtables(c: *mut Compiler) {
         var j = 0
         while j < (*c).dyn_vt_mcount[i] {
             let fidx = (*c).dyn_vt_mfidx[ms + j]
-            hc_dyn_put64(c, A64_ELF_BASE + A64_HDR_SIZE + (*c).fn_code[fidx])
+            hc_dyn_put64(c, A64_ELF_BASE + (*c).asm.elf_code_off + (*c).fn_code[fidx])
             j += 1
         }
         i += 1
@@ -28064,6 +28441,300 @@ unsafe fn hc_emit_panic_stubs(c: *mut Compiler) {
 }
 
 // ---------------------------------------------------------------------------
+// FFI dynamic ELF image builder
+// ---------------------------------------------------------------------------
+
+fn hc_bin_u16(s: String, v: Int) -> String {
+    var out = s
+    out += A64_BYTE_CHARS[v & 255]
+    out += A64_BYTE_CHARS[ (v >> 8) & 255]
+    return out
+}
+
+fn hc_bin_u32(s: String, v: Int) -> String {
+    var out = s
+    out += A64_BYTE_CHARS[v & 255]
+    out += A64_BYTE_CHARS[ (v >> 8) & 255]
+    out += A64_BYTE_CHARS[ (v >> 16) & 255]
+    out += A64_BYTE_CHARS[ (v >> 24) & 255]
+    return out
+}
+
+fn hc_bin_u64(s: String, v: Int) -> String {
+    var out = s
+    out += A64_BYTE_CHARS[v & 255]
+    out += A64_BYTE_CHARS[ (v >> 8) & 255]
+    out += A64_BYTE_CHARS[ (v >> 16) & 255]
+    out += A64_BYTE_CHARS[ (v >> 24) & 255]
+    out += A64_BYTE_CHARS[ (v >> 32) & 255]
+    out += A64_BYTE_CHARS[ (v >> 40) & 255]
+    out += A64_BYTE_CHARS[ (v >> 48) & 255]
+    out += A64_BYTE_CHARS[ (v >> 56) & 255]
+    return out
+}
+
+fn hc_bin_pad(s: String, n: Int) -> String {
+    var out = s
+    var i = 0
+    while i < n {
+        out += A64_BYTE_CHARS[0]
+        i += 1
+    }
+    return out
+}
+
+// Build a dynamic ET_EXEC ELF64 for FFI programs:
+//   [ELF header + 6 phdrs (400 bytes)][code][interp string]
+//   [pad to 64K][RW: GOT | data pool | .dynstr | .dynsym | .hash | .rela.plt | .dynamic]
+// The RX segment starts at 0x400000; the RW segment is placed at a 64K-aligned
+// file offset/vaddr above the RX image. All imported functions are resolved
+// eagerly through R_AARCH64_JUMP_SLOT relocations into GOT slots; PLT stubs
+// are movz/movk + ldr + br trampolines patched here once the GOT address is
+// known. No external linker or compiler is invoked.
+unsafe fn hc_finish_elf_dynamic(c: *mut Compiler) -> String {
+    let a = addr_of_mut( (*c).asm)
+    let code_len = (*a).code.len() * 4
+    let code_off = (*a).elf_code_off
+    let n = (*c).ffi_symbols.len()
+    var interp = "/lib/ld-linux-aarch64.so.1"
+    interp += A64_BYTE_CHARS[0]
+    let interp_off = code_off + code_len
+    let rx_size = interp_off + interp.len()
+    var rw_file_off = ( (rx_size + 0xFFFF) / 0x10000) * 0x10000
+    let rw_vaddr = A64_ELF_BASE + rw_file_off
+    let got_count = 3 + n
+    let got_len = got_count * 8
+    let data_off = ( (got_len + 7) / 8) * 8
+    let data_len = (*a).data.len()
+    var dynstr = A64_BYTE_CHARS[0]
+    let libc_off = dynstr.len()
+    dynstr += "libc.so.6"
+    dynstr += A64_BYTE_CHARS[0]
+    let libm_off = dynstr.len()
+    dynstr += "libm.so.6"
+    dynstr += A64_BYTE_CHARS[0]
+    var name_offs: Array<Int> = []
+    var si = 0
+    while si < n {
+        name_offs.push(dynstr.len())
+        dynstr += (*c).ffi_symbols[si]
+        dynstr += A64_BYTE_CHARS[0]
+        si += 1
+    }
+    let dynstr_off = ( (data_off + data_len + 7) / 8) * 8
+    let dynsym_off = ( (dynstr_off + dynstr.len() + 7) / 8) * 8
+    let sym_count = n + 1
+    let dynsym_len = 24 * sym_count
+    let hash_off = ( (dynsym_off + dynsym_len + 7) / 8) * 8
+    let hash_len = 8 + 4 + 4 * sym_count
+    let rela_off = ( (hash_off + hash_len + 7) / 8) * 8
+    let rela_len = 24 * n
+    let dynamic_off = ( (rela_off + rela_len + 7) / 8) * 8
+    let dynamic_len = 16 * 15
+    let rw_size = dynamic_off + dynamic_len
+    var dynsym = hc_bin_pad("", 24)
+    si = 0
+    while si < n {
+        dynsym = hc_bin_u32(dynsym, name_offs[si])
+        dynsym = hc_bin_u32(dynsym, 0x12)
+        dynsym = hc_bin_u64(dynsym, 0)
+        dynsym = hc_bin_u64(dynsym, 0)
+        si += 1
+    }
+    var hash = hc_bin_u32("", 1)
+    hash = hc_bin_u32(hash, sym_count)
+    if n > 0 {
+        hash = hc_bin_u32(hash, 1)
+    } else {
+        hash = hc_bin_u32(hash, 0)
+    }
+    var hi = 0
+    while hi < sym_count {
+        if hi == 0 {
+            hash = hc_bin_u32(hash, 0)
+        } else if hi < n {
+            hash = hc_bin_u32(hash, hi + 1)
+        } else {
+            hash = hc_bin_u32(hash, 0)
+        }
+        hi += 1
+    }
+    var rela = ""
+    si = 0
+    while si < n {
+        rela = hc_bin_u64(rela, rw_vaddr + (3 + si) * 8)
+        rela = hc_bin_u64(rela, ( (si + 1) << 32) | 1026)
+        rela = hc_bin_u64(rela, 0)
+        si += 1
+    }
+    var dyn = ""
+    dyn = hc_bin_u64(dyn, 1)
+    dyn = hc_bin_u64(dyn, libc_off)
+    dyn = hc_bin_u64(dyn, 1)
+    dyn = hc_bin_u64(dyn, libm_off)
+    dyn = hc_bin_u64(dyn, 4)
+    dyn = hc_bin_u64(dyn, rw_vaddr + hash_off)
+    dyn = hc_bin_u64(dyn, 5)
+    dyn = hc_bin_u64(dyn, rw_vaddr + dynstr_off)
+    dyn = hc_bin_u64(dyn, 6)
+    dyn = hc_bin_u64(dyn, rw_vaddr + dynsym_off)
+    dyn = hc_bin_u64(dyn, 10)
+    dyn = hc_bin_u64(dyn, dynstr.len())
+    dyn = hc_bin_u64(dyn, 11)
+    dyn = hc_bin_u64(dyn, 24)
+    dyn = hc_bin_u64(dyn, 3)
+    dyn = hc_bin_u64(dyn, rw_vaddr)
+    dyn = hc_bin_u64(dyn, 2)
+    dyn = hc_bin_u64(dyn, rela_len)
+    dyn = hc_bin_u64(dyn, 20)
+    dyn = hc_bin_u64(dyn, 7)
+    dyn = hc_bin_u64(dyn, 23)
+    dyn = hc_bin_u64(dyn, rw_vaddr + rela_off)
+    dyn = hc_bin_u64(dyn, 30)
+    dyn = hc_bin_u64(dyn, 8)
+    dyn = hc_bin_u64(dyn, 0x6ffffffb)
+    dyn = hc_bin_u64(dyn, 1)
+    dyn = hc_bin_u64(dyn, 24)
+    dyn = hc_bin_u64(dyn, 0)
+    dyn = hc_bin_u64(dyn, 0)
+    dyn = hc_bin_u64(dyn, 0)
+    var rw = hc_bin_pad("", got_len)
+    rw = hc_bin_pad(rw, data_off - rw.len())
+    rw += (*a).data
+    rw = hc_bin_pad(rw, dynstr_off - rw.len())
+    rw += dynstr
+    rw = hc_bin_pad(rw, dynsym_off - rw.len())
+    rw += dynsym
+    rw = hc_bin_pad(rw, hash_off - rw.len())
+    rw += hash
+    rw = hc_bin_pad(rw, rela_off - rw.len())
+    rw += rela
+    rw = hc_bin_pad(rw, dynamic_off - rw.len())
+    rw += dyn
+    rw = hc_bin_pad(rw, rw_size - rw.len())
+    var pi = 0
+    while pi < (*c).ffi_plt_pos.len() {
+        let stub = (*c).ffi_plt_pos[pi]
+        let addr = rw_vaddr + (3 + pi) * 8
+        a64_write_word(a, stub, 0xD2800000 | ( (addr & 0xFFFF) << 5) | 16)
+        a64_write_word(a, stub + 4, 0xF2800000 | (1 << 21) | ( ( (addr >> 16) & 0xFFFF) << 5) | 16)
+        a64_write_word(a, stub + 8, 0xF2800000 | (2 << 21) | ( ( (addr >> 32) & 0xFFFF) << 5) | 16)
+        a64_write_word(a, stub + 12, 0xF2800000 | (3 << 21) | ( ( (addr >> 48) & 0xFFFF) << 5) | 16)
+        pi += 1
+    }
+    var ri = 0
+    while ri < (*a).ref_pos.len() {
+        let pos = (*a).ref_pos[ri]
+        let off = (*a).ref_off[ri]
+        let reg = (*a).ref_reg[ri]
+        let addr = rw_vaddr + data_off + off
+        a64_write_word(a, pos, 0xD2800000 | ( (addr & 0xFFFF) << 5) | reg)
+        a64_write_word(a, pos + 4, 0xF2800000 | (1 << 21) | ( ( (addr >> 16) & 0xFFFF) << 5) | reg)
+        a64_write_word(a, pos + 8, 0xF2800000 | (2 << 21) | ( ( (addr >> 32) & 0xFFFF) << 5) | reg)
+        a64_write_word(a, pos + 12, 0xF2800000 | (3 << 21) | ( ( (addr >> 48) & 0xFFFF) << 5) | reg)
+        ri += 1
+    }
+    var hdr: Array<Int> = filled_array(0, 400)
+    let hp = addr_of_mut(hdr)
+    a64_put32(hp, 0, 0x464C457F)
+    a64_put32(hp, 4, 0x00010102)
+    a64_put16(hp, 16, 2)
+    a64_put16(hp, 18, 183)
+    a64_put32(hp, 20, 1)
+    a64_put64(hp, 24, A64_ELF_BASE + code_off)
+    a64_put64(hp, 32, 64)
+    a64_put32(hp, 48, 0)
+    a64_put16(hp, 52, 64)
+    a64_put16(hp, 54, 56)
+    a64_put16(hp, 56, 6)
+    a64_put16(hp, 58, 64)
+    a64_put32(hp, 64, 6)
+    a64_put32(hp, 68, 4)
+    a64_put64(hp, 72, 64)
+    a64_put64(hp, 80, A64_ELF_BASE + 64)
+    a64_put64(hp, 88, A64_ELF_BASE + 64)
+    a64_put64(hp, 96, 336)
+    a64_put64(hp, 104, 336)
+    a64_put64(hp, 112, 8)
+    a64_put32(hp, 120, 3)
+    a64_put32(hp, 124, 4)
+    a64_put64(hp, 128, interp_off)
+    a64_put64(hp, 136, A64_ELF_BASE + interp_off)
+    a64_put64(hp, 144, A64_ELF_BASE + interp_off)
+    a64_put64(hp, 152, interp.len())
+    a64_put64(hp, 160, interp.len())
+    a64_put64(hp, 168, 1)
+    a64_put32(hp, 176, 1)
+    a64_put32(hp, 180, 5)
+    a64_put64(hp, 184, 0)
+    a64_put64(hp, 192, A64_ELF_BASE)
+    a64_put64(hp, 200, A64_ELF_BASE)
+    a64_put64(hp, 208, rx_size)
+    a64_put64(hp, 216, rx_size)
+    a64_put64(hp, 224, 0x10000)
+    a64_put32(hp, 232, 1)
+    a64_put32(hp, 236, 6)
+    a64_put64(hp, 240, rw_file_off)
+    a64_put64(hp, 248, rw_vaddr)
+    a64_put64(hp, 256, rw_vaddr)
+    a64_put64(hp, 264, rw_size)
+    a64_put64(hp, 272, rw_size)
+    a64_put64(hp, 280, 0x10000)
+    a64_put32(hp, 288, 2)
+    a64_put32(hp, 292, 6)
+    a64_put64(hp, 296, rw_file_off + dynamic_off)
+    a64_put64(hp, 304, rw_vaddr + dynamic_off)
+    a64_put64(hp, 312, rw_vaddr + dynamic_off)
+    a64_put64(hp, 320, dynamic_len)
+    a64_put64(hp, 328, dynamic_len)
+    a64_put64(hp, 336, 8)
+    a64_put32(hp, 344, 0x6474e551)
+    a64_put32(hp, 348, 6)
+    a64_put64(hp, 352, 0)
+    a64_put64(hp, 360, 0)
+    a64_put64(hp, 368, 0)
+    a64_put64(hp, 376, 0)
+    a64_put64(hp, 384, 0)
+    a64_put64(hp, 392, 16)
+    var out = ""
+    var hstr = ""
+    var j = 0
+    while j < 400 {
+        hstr += A64_BYTE_CHARS[hdr[j]]
+        j += 1
+    }
+    out += hstr
+    let nwords = (*a).code.len()
+    var ci = 0
+    while ci < nwords {
+        var chunk = ""
+        var k = ci
+        var stop = ci + 128
+        if stop > nwords {
+            stop = nwords
+        }
+        while k < stop {
+            let w = (*a).code[k]
+            chunk += A64_BYTE_CHARS[w & 255]
+            chunk += A64_BYTE_CHARS[ (w >> 8) & 255]
+            chunk += A64_BYTE_CHARS[ (w >> 16) & 255]
+            chunk += A64_BYTE_CHARS[ (w >> 24) & 255]
+            k += 1
+        }
+        out += chunk
+        ci = stop
+    }
+    out += interp
+    var pad = rw_file_off - out.len()
+    while pad > 0 {
+        out += A64_BYTE_CHARS[0]
+        pad -= 1
+    }
+    out += rw
+    return out
+}
+
+// ---------------------------------------------------------------------------
 // Whole-program build
 // ---------------------------------------------------------------------------
 
@@ -28085,6 +28756,25 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     hc_collect_funcs(c)
     if (*c).failed {
         return false
+    }
+    // FFI mode: any extern declaration switches the image to a dynamic ELF
+    // (unless diagnostics already rejected the declaration above).
+    var first_extern_fi = -1
+    var fe_i = 0
+    while fe_i < (*c).fn_names.len() {
+        if (*c).fn_is_extern[fe_i] {
+            first_extern_fi = fe_i
+            break
+        }
+        fe_i += 1
+    }
+    if first_extern_fi >= 0 {
+        if (*c).include_count == 0 {
+            hc_fail_node(c, (*c).fn_nodes[first_extern_fi], "extern function '" + (*c).fn_names[first_extern_fi] + "' requires at least one header (use --include <header> or [ffi] includes in hydrogen.toml)")
+            return false
+        }
+        (*c).use_ffi = 1
+        (*c).asm.elf_code_off = HC_FFI_CODE_OFF
     }
     hc_collect_methods(c)
     if (*c).failed {
@@ -28354,9 +29044,11 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     // Compile every user function.
     var i = 0
     while i < (*c).fn_names.len() {
-        hc_compile_fn(c, i)
-        if (*c).failed {
-            return false
+        if !(*c).fn_is_extern[i] {
+            hc_compile_fn(c, i)
+            if (*c).failed {
+                return false
+            }
         }
         i += 1
     }
@@ -28369,6 +29061,30 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     hc_dyn_finalize_vtables(c)
     if (*c).failed {
         return false
+    }
+    // Emit one PLT/GOT trampoline per extern declaration. The movz/movk
+    // sequence is patched with the final GOT slot address in the dynamic ELF
+    // builder; calls to extern functions patch to fn_code[fidx] below.
+    if (*c).use_ffi != 0 {
+        var ei = 0
+        while ei < (*c).fn_names.len() {
+            if (*c).fn_is_extern[ei] {
+                while a64_here(a) % 16 != 0 {
+                    a64_emit(a, 0xD503201F)
+                }
+                let stub = a64_here(a)
+                a64_emit(a, 0xD2800000 | (16 << 5))
+                a64_emit(a, 0xF2800000 | (1 << 21) | (16 << 5))
+                a64_emit(a, 0xF2800000 | (2 << 21) | (16 << 5))
+                a64_emit(a, 0xF2800000 | (3 << 21) | (16 << 5))
+                a64_ldr_off(a, 16, 16, 0)
+                a64_emit(a, 0xD61F0200)
+                a64_emit(a, 0xD503201F)
+                (*c).fn_code[ei] = stub
+                (*c).ffi_plt_pos.push(stub)
+            }
+            ei += 1
+        }
     }
     // Patch top-level function-value code addresses now that all function
     // offsets are known.
@@ -28386,7 +29102,11 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     }
     a64_patch_bl(a, blpos, (*c).fn_code[mi])
     hc_finalize_descriptors(c)
-    (*c).elf = a64_finish(a, 0)
+    if (*c).use_ffi != 0 {
+        (*c).elf = hc_finish_elf_dynamic(c)
+    } else {
+        (*c).elf = a64_finish(a, 0)
+    }
     return true
 }
 
@@ -28770,6 +29490,78 @@ fn hc_source_uses_custom_layout(src: String) -> Bool {
     return false
 }
 
+// True when the merged source calls the TCP runtime builtins outside strings
+// and comments (so compiler sources mentioning their names in diagnostics stay
+// on the baseline runtime layout).
+fn hc_source_uses_tcp(src: String) -> Bool {
+    let n = src.len()
+    var i = 0
+    var in_line = false
+    var in_block = false
+    var in_str = false
+    var esc = false
+    while i < n {
+        let ch = src[i]
+        if in_line {
+            if ch == "\n" {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if esc {
+                esc = false
+            } else if ch == "\\" {
+                esc = true
+            } else if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "/" && i + 1 < n {
+            if src[i + 1] == "/" {
+                in_line = true
+                i += 2
+                continue
+            }
+            if src[i + 1] == "*" {
+                in_block = true
+                i += 2
+                continue
+            }
+        }
+        if ch == "\"" {
+            in_str = true
+            i += 1
+            continue
+        }
+        if hc_json_ident_start(ch) {
+            var word = ""
+            while i < n && hc_json_ident_char(src[i]) {
+                word += src[i]
+                i += 1
+            }
+            if word == "tcp_listen" || word == "tcp_accept" || word == "tcp_read" || word == "tcp_write" || word == "tcp_close" || word == "tcp_connect" {
+                return true
+            }
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
 // True when the merged user source references the Json builtins/type outside
 // strings and comments. The embedded JSON helpers are appended only for such
 // programs so unrelated binaries keep the baseline runtime layout.
@@ -29112,9 +29904,13 @@ fn main() -> Int {
         let _b3 = unsafe { hc_c_opaque_polyrec(0 as *mut Compiler, 0) }
         let _b4 = unsafe { hc_c_const_bval(0 as *mut Compiler, 0) }
         let _b5 = unsafe { hc_c_set_const_bval(0 as *mut Compiler, 0, false) }
+        let _ffi1 = unsafe { hc_finish_elf_dynamic(0 as *mut Compiler) }
+        let _ffi2 = unsafe { hc_emit_extern_call(0 as *mut Compiler, 0, 0, 0) }
+        let _tcp1 = unsafe { hc_emit_tcp_builtin_call(0 as *mut Compiler, 0, "", 0) }
     }
     var input = ""
     var output = ""
+    var include_count = 0
     var i = 1
     if argv.len() > 1 && argv[1] == "build" {
         i = 2
@@ -29128,6 +29924,16 @@ fn main() -> Int {
             }
             output = argv[i + 1]
             i += 2
+        } else if arg == "--include" {
+            if i + 1 >= argv.len() {
+                eprintln("hc: missing argument after '--include'")
+                return 2
+            }
+            include_count += 1
+            i += 2
+        } else if arg.starts_with("--include=") {
+            include_count += 1
+            i += 1
         } else if arg.starts_with("-") {
             eprintln("hc: unknown option '{}'", arg)
             return 2
@@ -29228,6 +30034,10 @@ fn main() -> Int {
     if !base_only && hc_source_uses_custom_layout(merged) {
         use_layout = true
     }
+    var use_tcp = false
+    if !base_only && hc_source_uses_tcp(merged) {
+        use_tcp = true
+    }
     var custom_layout_flag = 0
     if use_layout {
         custom_layout_flag = 1
@@ -29274,6 +30084,10 @@ fn main() -> Int {
             merged += "\n"
             merged += HC_RUNTIME_EXT_JSON_SRC
         }
+        if use_tcp {
+            merged += "\n"
+            merged += HC_RUNTIME_EXT_TCP_SRC
+        }
     }
     merged += "\n"
     var out = hc_parse_root(merged)
@@ -29286,7 +30100,7 @@ fn main() -> Int {
         return 1
     }
     var comp = Compiler {
-        asm: Asm { code: [], data: "", ref_pos: [], ref_off: [], ref_reg: [] },
+        asm: Asm { code: [], data: "", ref_pos: [], ref_off: [], ref_reg: [], elf_code_off: A64_HDR_SIZE },
         arena: out.arena,
         root: out.root,
         panic_handler_fidx: -1,
@@ -29296,6 +30110,8 @@ fn main() -> Int {
         allocator_dealloc_fidx: -1,
         custom_allocator: 0,
         custom_layout: custom_layout_flag,
+        include_count: include_count,
+        use_ffi: 0,
         panic_entry: 0,
         panic_oom_normal_val: 0,
         panic_thread_fail_val: 0,
@@ -29391,6 +30207,11 @@ fn main() -> Int {
         fn_env_names: [],
         fn_env_types: [],
         fn_display: [],
+        fn_is_extern: [],
+        fn_ffi_import: [],
+        fn_ffi_ret: [],
+        ffi_symbols: [],
+        ffi_plt_pos: [],
         gfn_inst_tmpl: [],
         gfn_inst_start: [],
         gfn_inst_count: [],

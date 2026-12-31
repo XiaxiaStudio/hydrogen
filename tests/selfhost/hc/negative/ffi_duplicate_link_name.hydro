@@ -1,0 +1,4 @@
+#[link_name = "strlen"]
+#[link_name = "atoi"]
+extern "C" fn f(s: String) -> Int;
+fn main() { println("{}", f("x")); }

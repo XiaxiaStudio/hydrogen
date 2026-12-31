@@ -1,0 +1,2 @@
+extern "C" fn f<T>(s: String) -> Int;
+fn main() { println("{}", f("x")); }
