@@ -30,7 +30,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 | `H0203` | `?` 错误类型不匹配 | `'?' error type mismatch` |
 | `H0204` | 值/类型不满足格式或容器要求 | `value of type Mutex<Int> cannot be formatted`, `Set element type must be equality-comparable…`, `map key type must be …` |
 | `H0300` | 未知标识符 / 类型 / trait | `unknown identifier 'x'`, `unknown trait '…'` |
-| `H0301` | 类型没有该字段 / 方法 / 关联项 | `no method 'push' on type 'Box<Int>'`, `struct 'P' has no field 'z'` |
+| `H0301` | 类型没有该字段 / 方法 / 关联项 | `no method 'push' on type 'Box<Int>'`, `struct 'P' has no field 'z'`, `ambiguous associated type 'Out' for type 'A' (declared by traits 'Convert<Int>', 'Convert<String>'); use '<Foo as Trait>::Out'` |
 | `H0302` | 重复定义 | `duplicate function 'f'`, `is already implemented for 'P'` |
 | `H0303` | 不可变绑定 / 需要 `var` | `'x' is immutable`, `'x' is being iterated over by an active for loop` |
 | `H0304` | 保留名 / 位置不合法的语句 | `type name 'Map' is reserved`, `return is only allowed inside a function` |
@@ -38,10 +38,10 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 | `H0401` | 不可达模式分支 | `unreachable match arm` |
 | `H0402` | 模式类型 / 绑定错误 | `struct pattern cannot match …`, `duplicate pattern binding 'x'`, `or-pattern bindings are not supported yet` |
 | `H0403` | for / range 用法错误 | `for loop expects an Array, String, or range …`, `range expressions are only allowed directly in for loops` |
-| `H0500` | trait 实现 / 约束错误 | `does not implement trait 'Show'`, `cannot coerce trait object 'dyn A' to 'dyn X'`, `trait impl for 'Greeter' is missing method 'name'`, `method 'f' must take self` |
-| `H0501` | trait 非对象安全（`dyn Trait`） | `not object safe: method 'convert' is generic` |
+| `H0500` | trait 实现 / 约束错误 | `does not implement trait 'Show'`, `does not implement trait 'Convert<String>' required by 'T'`, `cannot coerce trait object 'dyn A' to 'dyn X'`, `trait impl for 'Greeter' is missing method 'name'`, `method 'f' must take self`, `trait 'Convert<Int>' is already implemented for 'A'`, `impl of trait 'Sub' for type 'A' requires trait 'Convert<Int>' to be implemented too` |
+| `H0501` | trait 非对象安全（`dyn Trait`） | `not object safe: method 'convert' is generic`, `not object safe: generic traits cannot be used as trait objects; use a generic type parameter with a trait bound instead` |
 | `H0502` | 递归值类型 | `recursive value type is not supported (break the cycle with Box<T>)` |
-| `H0503` | 泛型 / 类型参数错误 | `type 'Mutex' expects 1 type argument, got 0`, `generic traits are not supported yet` |
+| `H0503` | 泛型 / 类型参数错误 | `type 'Mutex' expects 1 type argument, got 0`, `trait 'Convert' expects 1 type argument, got 0`（泛型 trait 实参缺失/过多；trait 不再拒绝泛型参数） |
 | `H0600` | extern / FFI 错误 | `unknown extern ABI 'stdcall'`, `extern functions cannot have a body`, `attribute '#[link_name]' is only supported on extern functions` |
 | `H0601` | 属性 / 全局钩子错误 | `duplicate #[panic_handler] attribute`, `panic handler 'on_panic' must have signature 'fn(String) -> Never'`, `global allocator function 'make_alloc' must take no parameters` |
 | `H0700` | unsafe / 裸指针错误 | `dereferencing a raw pointer is unsafe and requires an unsafe block or unsafe fn`, `volatile read through a raw pointer is unsafe …` |
@@ -54,6 +54,8 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 
 > 说明：分类依据错误消息模式（编译器各阶段以英文稳定消息为主）；如出现未分类消息会归入 `H0900`，请报告并补充规则。模式顺序与完整规则在 `src/common.cpp::classifyDiagnostic`。
 > 细节：`expected X, found Y` 根据 `found` 后的 token 区分——类型名（大写字母/`Self`/`fn(`/`dyn `/`_`）归 `H0200`，语法 token（`'}'`、`identifier`、`end of file`、`expression` 等）归 `H0103`；后端前缀 `x64 backend: `/`native backend: ` 若消息含 `not supported`/`unsupported` 归 `H0802`，否则剥离前缀后按内容分类；`'?' error type mismatch` 归 `H0203`。
+>
+> 泛型 trait 相关诊断（2027-01-01）：实参缺失/过多（`trait 'Convert' expects 1 type argument, got 0`）归 `H0503`；`dyn` 泛型 trait（`trait 'Convert' is not object safe: generic traits cannot be used as trait objects; ...`）归 `H0501`；约束不满足/重复或重叠 impl/supertrait 证明失败（`does not implement trait 'Convert<String>' required by 'T'`、`trait 'Convert<Int>' is already implemented for 'A'`、`impl of trait 'Sub' for type 'A' requires trait 'Convert<Int>' to be implemented too`、`ambiguous trait method ... add a type annotation to select one`）归 `H0500`；`trait 'Convert' has no associated type` 等沿用既有 `H0503`/`H0301` 规则。详见 [SPEC_2.0_DELTA.md](SPEC_2.0_DELTA.md) §8。
 
 ## 机器可读诊断：`--message-format=json`
 

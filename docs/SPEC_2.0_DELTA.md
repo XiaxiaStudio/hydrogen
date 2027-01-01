@@ -1,6 +1,6 @@
 # Hydrogen 2.0 规范增量（草案）
 
-> 状态：**M0 规划草案（2026-12-26；M3 首批增量已实现，2027-01-01）**；基线 [SPEC.md](SPEC.md) v1.2.0。本文件记录 2.0 拟新增/调整的语义方向与**待冻结决策**；部分条目已在 M3 落地（见 §8），其余未实现，本文件也不是最终规范；每项在进入对应里程碑前必须先冻结语法、语义、诊断码与测试。
+> 状态：**M0 规划草案（2026-12-26；M3 首批增量与泛型 trait 参数已实现，2027-01-01）**；基线 [SPEC.md](SPEC.md) v1.2.0。本文件记录 2.0 拟新增/调整的语义方向与**待冻结决策**；部分条目已在 M3 落地（见 §8），其余未实现，本文件也不是最终规范；每项在进入对应里程碑前必须先冻结语法、语义、诊断码与测试。
 >
 > 全局原则：**保持 1.x 语言向后兼容**——新增能力走新增语法/新内建/新 trait，不改变既有 `.hydro` 程序的含义。任何破坏性变更必须先在 [DEPRECATIONS.md](DEPRECATIONS.md) 登记、经历弃用周期并配套迁移说明。
 
@@ -10,7 +10,7 @@
 
 - **`where` 约束**：允许在 `fn`/方法/结构体/枚举/trait/impl/类型别名上写
   `where T: Trait, U: Trait<Int>`；与现有参数内 bound 语法等价，可混用；冲突/未知类型参数给出明确诊断（沿用 `H0xxx` 分类，新增码在实现前登记）。
-- **泛型 trait 参数**：`trait Convert<T> { fn convert(self) -> T; }`；impl 与 bound 中可写 `Convert<Int>`；静态分派保持单态化；`dyn Convert<Int>` 按现有 `dyn Trait` 规则判断对象安全（方法接收者不能是泛型/无 `self` 等）。
+- **泛型 trait 参数**（2027-01-01 已实现，见 §8）：`trait Convert<T> { fn convert(self) -> T; }`；impl 与 bound 中可写 `Convert<Int>`；静态分派保持单态化；`dyn` 泛型 trait 冻结为拒绝（对象安全诊断，见 §8）。
 - **泛型参数上的 trait 约束**：`struct Pair<T: Show, U: Show>` / `enum ...` 允许；枚举/结构体类型参数当前限制补齐。
 - **supertrait**：`trait Sub: Super { ... }`；实现 `Sub` 必须能证明 `Super`；`dyn Sub` 可向上强转为 `dyn Super`（若对象安全）；方法解析按现有优先级。
 - **关联类型默认值**：`trait Iter { type Item = Int; ... }`；impl 未指定时使用默认；指定则按现有投影规则检查约束。
@@ -69,7 +69,7 @@
 
 | 项 | 建议默认 | 状态 |
 |---|---|---|
-| `where`/泛型 trait/约束/supertrait/关联类型默认值 | 2.0 做 | 部分实现：where/关联类型默认值/supertrait/dyn 向上强转/struct·enum bound 已落地（参考+H）；泛型 trait 参数未做 |
+| `where`/泛型 trait/约束/supertrait/关联类型默认值 | 2.0 做 | 已实现（参考）：where/关联类型默认值/supertrait/dyn 向上强转/struct·enum bound（参考+H，1.4.26）与泛型 trait 声明/实参/bound/impl/关联类型/supertrait（参考，2027-01-01）；H 侧泛型 trait 移植另派；`dyn` 泛型 trait 冻结为拒绝 |
 | `impl Trait` 参数/返回 | 2.0 做（M3），TAIT/字段暂不做 | 已实现：参数位置单态化 + 返回位置单 bound dyn 对象；TAIT/字段未做 |
 | 显式类型实参 `::<>` | 2.0 做 | 已实现：函数/枚举构造器/泛型静态方法/Box；其余内建未做 |
 | const 泛型最小集（仅 Int） | 2.0 做 | 待确认（表达式范围待冻结） |
@@ -90,3 +90,13 @@
 - **`impl Trait` 返回位置（新，dyn 对象实现）**：`fn f(...) -> impl Show` 以单 bound `dyn Show` 对象 cell 表示（保留 `impl Trait` 显示标记）；调用方只能通过 trait 方法/约束使用返回值，不能命名具体类型；支持自由函数、固有方法、泛型函数（`fn wrap<T: Show>(v: T) -> impl Show`）与 `impl Trait` 参数互通，返回非实现类型给出 `type 'Int' does not implement trait 'Show'; cannot coerce to 'impl Show'`；trait 需对象安全。**限制/冻结**：仅单 trait bound（多 bound 诊断 `impl Trait return position supports a single trait bound`）；采用动态分派而非具体类型单态化（与 `dyn Trait` 可互转）；字段/别名/局部标注中的 `impl Trait` 拒绝。测试：`tests/run/impl_trait_return.hydro`、`compile_fail/impl_trait_return`、`impl_trait_return_{multi,unknown}`、`impl_trait_field`。
 - **`impl Trait` 参数位置（新）**：`fn f(x: impl Show)` 解析为独立匿名类型参数（单态化/方法解析与新特性一致；可多个参数、与显式泛型参数混用，方法/trait 方法参数亦支持；`impl Show + Debug` 多 bound）；字段/别名/局部等非参数非返回位置拒绝 `impl Trait is only supported in function parameter and return position`（H0503）。测试：`tests/run/impl_trait_param.hydro`、`compile_fail/impl_trait_{field,unknown}`。**未实现**：TAIT、LSP 完整 hover 显示。
 - **struct/enum 泛型参数 bound（`2a8a9a2`）**：`struct Pair<T: Show, U: Show>`、`enum Wrap<T: Show>`（内联与 `where` 均可）；实例化延迟到 impl 注册后校验，覆盖显式类型标注、struct 字面量推断、enum 构造推断与泛型函数内使用；未知 trait 诊断。测试：`tests/run/generic_bounds.hydro`、`compile_fail/generic_bounds_{struct,enum,unknown}`、原 `where_struct_bound` 改为缺 impl 错误。
+- **泛型 trait 声明与泛型 trait 参数（新，参考实现；H 侧另行移植）**：`trait Convert<T> { fn convert(self) -> T; }` 支持 trait 级类型参数（`trait Convert<T, U: Show>`）；参数可用于方法签名、关联类型声明/约束/默认值、默认方法体与 supertrait 实参。冻结语义与限制：
+  - **声明**：`trait Name<T, U: Bound>`；`T`/`U` 在 trait 方法、关联类型与 supertrait 中可见；参数名不能为 `Self`、不能重复（`duplicate type parameter 'T'`），未知 bound trait 报 `unknown trait 'X'`；允许未使用的 trait 参数（可作为标记参数）；trait 参数 bound 在该 trait 的 impl 注册后校验其实参：`type 'Bool' does not implement trait 'Show' required by trait 'Convert' type parameter 'T' in impl of trait 'Convert'`。
+  - **bound/实参位置**：`impl Convert<Int> for Foo { ... }`；`T: Convert<Int>`（内联泛型参数与 struct/enum 字段）、`where T: Convert<Int>`、supertrait（`trait Sub: Convert<Int>` / `trait Sub<U>: Convert<U>`）、`impl Trait` 参数（`fn f(x: impl Convert<Int>)`）均可写实参；缺/多实参报 `trait 'X' expects N type argument(s), got M`（H0503）。调用点 bound 检查消息带实参：`type 'A' does not implement trait 'Convert<String>' required by 'T'`。
+  - **impl 与静态分派**：按接收者类型 + trait 实参匹配 impl，保持单态化；同一 trait 对同一目标类型可有多实现当且仅当 trait 实参（及目标类型实参）不重叠（`impl Convert<Int> for Foo` 与 `impl Convert<String> for Foo` 可共存）；重叠/重复（含泛型 impl 覆盖具体实参）报 `trait 'Convert<Int>' is already implemented for 'Foo'`（保守重叠判定：impl 自身类型参数视为通配）。impl 类型参数必须出现在目标类型或 trait 实参中。方法签名按 `Self` + trait 实参代入后与 trait 声明比较，沿用既有 `method 'x' ... does not match trait signature` / `is missing method` / `is missing associated type` 诊断。
+  - **方法解析**：具体类型上同名方法由多个 impl 提供时，按期望返回类型消歧（`let n: Int = x.convert()` 选 `Convert<Int>`；`let s: String = x.convert()` 选 `Convert<String>`）；无法唯一确定报 `ambiguous trait method 'convert' for type 'Foo' (implemented by traits 'Convert<Int>', 'Convert<String>'); add a type annotation to select one`。类型参数/关联类型投影接收者用 bound 的实参代入方法签名（`fn f<T: Convert<Int>>(x: T) -> Int { x.convert() }`），多个 bound 提供同名方法时同样按期望返回类型消歧。`impl Trait` 参数等价于匿名类型参数 bound。
+  - **默认方法与关联类型**：默认方法按每个 impl 的 `Self` + trait 实参生成并检查；trait 参数名在默认方法/关联类型默认值中绑定到 impl 的 trait 实参（手写 impl 方法中 impl 自身同名类型参数优先）。关联类型投影支持泛型 trait：未限定 `Foo::Out` 在唯一匹配 impl 时可用，多 impl 声明同名关联类型报歧义（`ambiguous associated type 'Out' for type 'Foo' (declared by traits 'Convert<Int>', 'Convert<String>'); use '<Foo as Trait>::Out'`）；限定 `<Foo as Convert<Int>>::Out`、泛型函数内 `<F as Convert<Int>>::Input`/`F::Input` 按实参匹配 impl，实参无对应 impl 报 `type 'Foo' does not implement trait 'Convert<String>' required by associated type projection ...`；关联类型约束（`type Item: Show;`）按实参代入校验。
+  - **supertrait**：bound 展开按实参代入传递（`T: ToText` 隐含 `T: Convert<String>`，可用于方法解析与调用点检查）；impl `Sub` 必须证明目标类型实现每个 supertrait 实例，否则 `impl of trait 'Sub' for type 'A' requires trait 'Convert<Int>' to be implemented too`。
+  - **`dyn`/`impl Trait` 返回冻结为拒绝**：泛型 trait、带实参的 supertrait 与 `-> impl Convert<Int>` 不能作为 trait object：`dyn Convert<Int>` 报 `trait 'Convert' is not object safe: generic traits cannot be used as trait objects; use a generic type parameter with a trait bound instead`（H0501；`dyn Convert` 缺实参先报实参数量 H0503）；`dyn Sub` 若 supertrait 含泛型实参报 `... generic supertrait 'Convert<Int>' cannot be used in a trait object ...`。泛型 trait 的 dyn vtable ABI 未定义，留待后续里程碑；非泛型 trait 的 `dyn` 规则不变；`impl Trait` 参数位置（静态分派）不受限。
+  - **工具链**：fmt 沿用 token 级格式化（泛型 trait 声明/实参/where/限定投影可 `fmt --check`）；LSP trait 签名与类型参数显示包含 trait 泛型参数与 bound 实参；doc 输出不变（trait 签名显示参数）。
+  - **测试**：正例 `tests/run/generic_trait.hydro`（参数化方法、多 impl、泛型函数/where/impl Trait bound、默认方法、trait 参数 bound）、`generic_trait_assoc.hydro`（关联类型/默认值/限定与未限定投影/多 impl 消歧）、`generic_trait_supertrait.hydro`（supertrait 实参与传递 bound 方法解析）。负例 `tests/compile_fail/generic_trait_{impl_missing_args,impl_extra_args,bound_missing_args,where_missing_args,bound_not_satisfied,duplicate_impl,overlapping_impl,signature_mismatch,missing_method,missing_assoc,ambiguous_method,dyn,dyn_missing_args,projection_args_mismatch,projection_ambiguous,duplicate_param,param_bound_missing,supertrait_missing,unknown_arg}`。验证：参考 `tests/run_tests.py` 与 `tests/tools_cli/run_tooling_tests.py`、`tests/x64/run_x64_tests.py`（见验收记录）。

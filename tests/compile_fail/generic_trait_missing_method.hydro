@@ -1,0 +1,16 @@
+trait Convert<T> {
+    fn convert(self) -> T;
+    fn extra(self) -> Int;
+}
+
+struct A {
+    v: Int,
+}
+
+impl Convert<Int> for A {
+    fn convert(self) -> Int {
+        self.v
+    }
+}
+
+fn main() {}

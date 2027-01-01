@@ -1,0 +1,11 @@
+trait Convert<T> {
+    fn convert(self) -> T;
+}
+
+fn need<T: Convert>(x: T) -> Int {
+    1
+}
+
+fn main() {
+    println("{}", need(1))
+}

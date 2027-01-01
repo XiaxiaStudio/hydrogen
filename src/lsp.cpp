@@ -854,13 +854,28 @@ struct HoverCtx {
     const std::string* text = nullptr;
 };
 
+std::string typeExprDisplay(const TypeExprPtr& te);
+
+std::string traitBoundText(const TraitBoundDecl& b) {
+    std::string s = b.name;
+    if (!b.args.empty()) {
+        s += "<";
+        for (size_t i = 0; i < b.args.size(); ++i) {
+            if (i) s += ", ";
+            s += typeExprDisplay(b.args[i]);
+        }
+        s += ">";
+    }
+    return s;
+}
+
 std::string typeParamsText(const std::vector<TypeParamDecl>& tps) {
     if (tps.empty()) return "";
     std::string s = "<";
     for (size_t i = 0; i < tps.size(); ++i) {
         if (i) s += ", ";
         s += tps[i].name;
-        for (auto& b : tps[i].bounds) s += ": " + b;
+        for (auto& b : tps[i].bounds) s += ": " + traitBoundText(b);
     }
     s += ">";
     return s;
@@ -1132,7 +1147,7 @@ void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) 
     for (auto& tp : prog.traits) {
         const TraitDecl* t = tp.get();
         SourceLoc nameLoc = findNameLoc(t->loc, t->name, text);
-        std::string sig = "trait " + t->name + " { ";
+        std::string sig = "trait " + t->name + typeParamsText(t->type_params) + " { ";
         bool firstMember = true;
         for (auto& a : t->assoc_types) {
             if (!firstMember) sig += "; ";
@@ -1142,8 +1157,7 @@ void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) 
                 sig += ": ";
                 for (size_t bi = 0; bi < a.resolved_bounds.size(); ++bi) {
                     if (bi) sig += " + ";
-                    sig += a.resolved_bounds[bi] ? a.resolved_bounds[bi]->name
-                                                  : std::string("?");
+                    sig += traitRefToString(a.resolved_bounds[bi]);
                 }
             }
             std::string ahov = "associated type " + a.name + " (trait " + t->name + ")";
@@ -1151,8 +1165,7 @@ void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) 
                 ahov += ": ";
                 for (size_t bi = 0; bi < a.resolved_bounds.size(); ++bi) {
                     if (bi) ahov += " + ";
-                    ahov += a.resolved_bounds[bi] ? a.resolved_bounds[bi]->name
-                                                   : std::string("?");
+                    ahov += traitRefToString(a.resolved_bounds[bi]);
                 }
             }
             ctx.declHover[keyOf(a.loc.line, a.loc.col)] = ahov;
@@ -2040,8 +2053,8 @@ void collectMemberItems(const Program& prog, const SemaResult* sema, const TypeP
         return;
     }
     if (rt->kind == TypeKind::TypeParam || rt->kind == TypeKind::Projection) {
-        for (TraitDecl* bound : rt->bounds) {
-            if (bound) addTraitMethodItems(bound, view, out);
+        for (const TraitRef& boundRef : rt->bounds) {
+            if (boundRef.trait) addTraitMethodItems(boundRef.trait, view, out);
         }
         return;
     }
@@ -3800,12 +3813,25 @@ std::string typeExprDisplay(const TypeExprPtr& te) {
             return std::string(te->name == "mut" ? "*mut " : "*const ") +
                    (te->args.empty() ? std::string("?") : typeExprDisplay(te->args[0]));
         case TypeExpr::Kind::Projection:
+            if (te->qualified) {
+                std::string s = "<" + (te->base ? typeExprDisplay(te->base) : std::string("?"));
+                s += " as " + te->trait_name;
+                if (!te->trait_args.empty()) {
+                    s += "<";
+                    for (size_t i = 0; i < te->trait_args.size(); ++i) {
+                        if (i) s += ", ";
+                        s += typeExprDisplay(te->trait_args[i]);
+                    }
+                    s += ">";
+                }
+                return s + ">::" + te->assoc_name;
+            }
             return (te->base ? typeExprDisplay(te->base) + "::" : std::string()) + te->assoc_name;
         case TypeExpr::Kind::ImplTrait: {
             std::string s = "impl ";
-            for (size_t i = 0; i < te->trait_names.size(); ++i) {
+            for (size_t i = 0; i < te->trait_bounds.size(); ++i) {
                 if (i) s += " + ";
-                s += te->trait_names[i];
+                s += traitBoundText(te->trait_bounds[i]);
             }
             return s;
         }
@@ -3953,7 +3979,7 @@ Json handleDocumentSymbol(const Json& params, std::map<std::string, std::string>
                     detail += ": ";
                     for (size_t bi = 0; bi < at.bounds.size(); ++bi) {
                         if (bi) detail += " + ";
-                        detail += at.bounds[bi];
+                        detail += traitBoundText(at.bounds[bi]);
                     }
                 }
                 children.push_back(makeDocSymbol(at.name, 26, as, ae, as, nameEnd(as, at.name),

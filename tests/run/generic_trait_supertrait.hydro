@@ -1,0 +1,51 @@
+trait Convert<T> {
+    fn convert(self) -> T;
+}
+
+impl Convert<Int> for Int {
+    fn convert(self) -> Int {
+        self
+    }
+}
+
+impl Convert<String> for Int {
+    fn convert(self) -> String {
+        "s" + str(self)
+    }
+}
+
+trait ToText: Convert<String> {
+    fn to_text(self) -> String {
+        let text: String = self.convert()
+        text + "!"
+    }
+}
+
+impl ToText for Int {}
+
+trait Both: Convert<Int> + Convert<String> {}
+
+impl Both for Int {}
+
+fn int_of<T: Convert<Int>>(x: T) -> Int {
+    x.convert()
+}
+
+fn text_of<T: ToText>(x: T) -> String {
+    x.to_text()
+}
+
+fn both_int<T: Both>(x: T) -> Int {
+    x.convert()
+}
+
+fn main() {
+    let n: Int = (5).convert()
+    let s: String = (5).convert()
+    println("{} {}", n, s)
+    println("{}", int_of(7))
+    println("{}", text_of(8))
+    println("{}", both_int(9))
+    let t: String = (4).to_text()
+    println("{}", t)
+}

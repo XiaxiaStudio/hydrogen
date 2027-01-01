@@ -1,0 +1,22 @@
+trait Convert<T> {
+    fn convert(self) -> T;
+}
+
+struct A {
+    v: Int,
+}
+
+impl Convert<Int> for A {
+    fn convert(self) -> Int {
+        self.v
+    }
+}
+
+fn need<T: Convert<String>>(x: T) -> String {
+    x.convert()
+}
+
+fn main() {
+    let a = A { v: 1 }
+    println("{}", need(a))
+}

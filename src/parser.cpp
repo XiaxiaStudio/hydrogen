@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 
 Parser::Parser(std::vector<Token> tokens, std::string file)
     : toks_(std::move(tokens)), file_(std::move(file)) {}
@@ -141,8 +142,7 @@ TypeExprPtr Parser::parseType() {
         auto t = newTypeExpr(kw.loc);
         t->kind = TypeExpr::Kind::ImplTrait;
         while (true) {
-            const Token& bound = expectIdent("trait name");
-            t->trait_names.push_back(bound.text);
+            t->trait_bounds.push_back(parseTraitBound("trait name"));
             if (!match(TokKind::Plus)) break;
         }
         return t;
@@ -199,6 +199,20 @@ TypeExprPtr Parser::parseType() {
         }
         advance();
         const Token& traitName = expectIdent("trait name");
+        std::vector<TypeExprPtr> traitArgs;
+        if (consumeTypeLt()) {
+            if (check(TokKind::Gt) || check(TokKind::GtGt)) {
+                errorHere("expected type argument");
+            }
+            while (true) {
+                traitArgs.push_back(parseType());
+                if (match(TokKind::Comma)) continue;
+                break;
+            }
+            if (!consumeTypeGt()) {
+                errorHere("expected '>' to close trait type arguments");
+            }
+        }
         if (!consumeTypeGt()) {
             errorHere("expected '>' after trait name in qualified associated type projection");
         }
@@ -209,6 +223,7 @@ TypeExprPtr Parser::parseType() {
         proj->base = base;
         proj->qualified = true;
         proj->trait_name = traitName.text;
+        proj->trait_args = std::move(traitArgs);
         proj->assoc_name = assoc.text;
         proj->name = assoc.text;
         TypeExprPtr cur = proj;
@@ -234,6 +249,17 @@ TypeExprPtr Parser::parseType() {
         const Token& traitName = advance();
         t->kind = TypeExpr::Kind::Dyn;
         t->name = traitName.text;
+        if (consumeTypeLt()) {
+            if (check(TokKind::Gt) || check(TokKind::GtGt)) {
+                errorHere("expected type argument");
+            }
+            while (true) {
+                t->args.push_back(parseType());
+                if (match(TokKind::Comma)) continue;
+                break;
+            }
+            if (!consumeTypeGt()) errorHere("expected '>' to close trait type arguments");
+        }
         return t;
     }
     if (consumeTypeLt()) {
@@ -271,6 +297,25 @@ TypeExprPtr Parser::parseType() {
     return t;
 }
 
+TraitBoundDecl Parser::parseTraitBound(const std::string& what) {
+    const Token& name = expectIdent(what);
+    TraitBoundDecl b;
+    b.name = name.text;
+    b.loc = name.loc;
+    if (consumeTypeLt()) {
+        if (check(TokKind::Gt) || check(TokKind::GtGt)) {
+            errorHere("expected type argument");
+        }
+        while (true) {
+            b.args.push_back(parseType());
+            if (match(TokKind::Comma)) continue;
+            break;
+        }
+        if (!consumeTypeGt()) errorHere("expected '>' to close trait type arguments");
+    }
+    return b;
+}
+
 std::vector<TypeParamDecl> Parser::parseGenericParams() {
     std::vector<TypeParamDecl> out;
     if (!match(TokKind::Lt)) return out;
@@ -282,8 +327,7 @@ std::vector<TypeParamDecl> Parser::parseGenericParams() {
         p.loc = name.loc;
         if (match(TokKind::Colon)) {
             while (true) {
-                const Token& b = expectIdent("trait name");
-                p.bounds.push_back(b.text);
+                p.bounds.push_back(parseTraitBound("trait name"));
                 if (!match(TokKind::Plus)) break;
             }
         }
@@ -307,13 +351,9 @@ void Parser::parseWhereClause(std::vector<TypeParamDecl>& params) {
     while (true) {
         const Token& name = expectIdent("type parameter name in where clause");
         expect(TokKind::Colon, "':' after type parameter in where clause");
-        std::vector<std::string> bounds;
+        std::vector<TraitBoundDecl> bounds;
         while (true) {
-            const Token& bound = expectIdent("trait name in where clause");
-            if (check(TokKind::Lt)) {
-                errorHere("generic trait bounds are not supported yet");
-            }
-            bounds.push_back(bound.text);
+            bounds.push_back(parseTraitBound("trait name in where clause"));
             if (!match(TokKind::Plus)) break;
         }
         TypeParamDecl* target = nullptr;
@@ -326,8 +366,34 @@ void Parser::parseWhereClause(std::vector<TypeParamDecl>& params) {
         if (!target) {
             error(name, "unknown type parameter '" + name.text + "' in where clause");
         }
-        for (const std::string& bound : bounds) {
-            if (std::find(target->bounds.begin(), target->bounds.end(), bound) == target->bounds.end()) {
+        auto sameBound = [](const TraitBoundDecl& a, const TraitBoundDecl& b) {
+            if (a.name != b.name || a.args.size() != b.args.size()) return false;
+            std::function<bool(const TypeExprPtr&, const TypeExprPtr&)> sameExpr =
+                [&](const TypeExprPtr& x, const TypeExprPtr& y) -> bool {
+                if (!x || !y) return x == y;
+                if (x->kind != y->kind || x->name != y->name ||
+                    x->args.size() != y->args.size()) {
+                    return false;
+                }
+                for (size_t i = 0; i < x->args.size(); ++i) {
+                    if (!sameExpr(x->args[i], y->args[i])) return false;
+                }
+                return true;
+            };
+            for (size_t i = 0; i < a.args.size(); ++i) {
+                if (!sameExpr(a.args[i], b.args[i])) return false;
+            }
+            return true;
+        };
+        for (const TraitBoundDecl& bound : bounds) {
+            bool present = false;
+            for (const TraitBoundDecl& existing : target->bounds) {
+                if (sameBound(existing, bound)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) {
                 target->bounds.push_back(bound);
             }
         }
@@ -704,7 +770,7 @@ void Parser::desugarImplTraitParams(FnDecl* fn) {
         names.insert(name);
         TypeParamDecl tp;
         tp.name = name;
-        tp.bounds = p.type->trait_names;
+        tp.bounds = p.type->trait_bounds;
         tp.loc = p.type->loc;
         fn->type_params.push_back(tp);
         auto named = newTypeExpr(p.type->loc);
@@ -806,10 +872,11 @@ ImplDeclPtr Parser::parseImplDecl() {
     d->type_params = parseGenericParams();
     TypeExprPtr first = parseType();
     if (match(TokKind::KwFor)) {
-        if (first->kind != TypeExpr::Kind::Named || !first->args.empty()) {
+        if (first->kind != TypeExpr::Kind::Named) {
             error(kw, "expected a trait name before 'for' in impl");
         }
         d->trait_name = first->name;
+        d->trait_args = first->args;
         d->target = parseType();
     } else {
         d->target = first;
@@ -844,13 +911,10 @@ TraitDeclPtr Parser::parseTraitDecl() {
     auto d = std::make_shared<TraitDecl>();
     d->name = name.text;
     d->loc = kw.loc;
-    if (check(TokKind::Lt)) {
-        errorHere("generic traits are not supported yet");
-    }
+    d->type_params = parseGenericParams();
     if (match(TokKind::Colon)) {
         while (true) {
-            const Token& super = expectIdent("supertrait name");
-            d->supertraits.push_back(super.text);
+            d->supertraits.push_back(parseTraitBound("supertrait name"));
             if (!match(TokKind::Plus)) break;
         }
     }
@@ -865,8 +929,7 @@ TraitDeclPtr Parser::parseTraitDecl() {
             a.loc = name.loc;
             if (match(TokKind::Colon)) {
                 while (true) {
-                    const Token& b = expectIdent("trait name");
-                    a.bounds.push_back(b.text);
+                    a.bounds.push_back(parseTraitBound("trait name"));
                     if (!match(TokKind::Plus)) break;
                 }
             }

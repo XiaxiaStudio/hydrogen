@@ -1,0 +1,8 @@
+trait Convert<T> {
+    fn convert(self) -> T;
+}
+
+fn main() {
+    let x: dyn Convert<Int> = 1
+    println("{}", x.convert())
+}
