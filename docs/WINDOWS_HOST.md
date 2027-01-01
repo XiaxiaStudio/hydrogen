@@ -239,3 +239,51 @@ make -f Makefile.win -j4 \
   （Linux 端通过 SSH 上传并运行）、`tests/npm/check_npm_package.py`（npm 打包/内容/离线安装自检，21 项）。
 - `npm/package.json`、`npm/bin/hydrogen.js`、`npm/scripts/prepare-package.js`、`npm/README.md`：单包双平台
   npm 预编译（1.2.0；版本/PE/ELF 校验，Windows shim 行为）。
+
+## 8. WSL1 x86_64 Linux 测试环境（winsrv，2027-01-01）
+
+云端 Windows 测试机 `winsrv`（101.34.245.83，Windows Server 2022 Datacenter 10.0.20348）已启用
+**WSL1** 并导入 Ubuntu 22.04.5 LTS（jammy，x86_64），作为 x86_64 Linux 补充测试环境：
+
+- **为什么是 WSL1**：该云主机未暴露嵌套虚拟化（`Win32_Processor` 的 `SLAT` /
+  `VMMonitorModeExtensions` 为 false，`HypervisorPresent` 为 true），因此 WSL2/VirtualMachinePlatform
+  不可用；WSL1 只依赖 `Microsoft-Windows-Subsystem-Linux` 可选功能（启用后 2027-01-01 09:40 重启一次），
+  无需 VT-x/SLAT，直接用 syscall 翻译运行 x86_64 Linux 用户态程序。
+- **安装**：`dism /online /enable-feature /featurename:Microsoft-Windows-Subsystem-Linux /all /norestart`
+  → 重启 → 下载 Ubuntu jammy WSL rootfs（`https://cloud-images.ubuntu.com/wsl/jammy/current/ubuntu-jammy-wsl-amd64-ubuntu22.04lts.rootfs.tar.gz`，
+  341,130,963 B）到 `C:\WSL\ubuntu-jammy-amd64.tar.gz` →
+  `wsl --set-default-version 1` → `wsl --import Ubuntu2204 C:\WSL\Ubuntu2204 C:\WSL\ubuntu-jammy-amd64.tar.gz --version 1`；
+  发行版为 `Ubuntu2204`（WSL1，root 用户）。`apt-get install build-essential` 提供 g++ 11.4.0、make；
+  git/python3/curl 已随 rootfs 提供。资源：2 vCPU、2 GiB 内存、C: 约 20 GiB 可用。
+- **使用方式**：
+  - 运行命令：`ssh winsrv 'wsl -d Ubuntu2204 -u root -- bash /mnt/c/WSL/<script>.sh'`
+    （winsrv 的 SSH 默认 shell 是 PowerShell，复杂命令建议写成脚本经 scp 放到 `C:/WSL/` 后用
+    `/mnt/c/WSL/...` 执行；`wsl -l -v` 输出为 UTF-16LE）。
+  - 文件交换：`scp FILE winsrv:C:/WSL/FILE`，WSL 内为 `/mnt/c/WSL/FILE`；执行 ELF 前先复制到
+    `/tmp` 并 `chmod +x`（`/mnt/c` 挂载无可靠执行位）。
+  - 仓库与构建：Ubuntu 内 `/root/hydrogen` 为 GitHub tag `v1.4.24` 的浅克隆；`make -j1
+    BUILD_DIR=/tmp/hbuild`（g++ 11.4）163 s 得到参考 `/tmp/hbuild/hydrogen`（1.4.24）。
+- **实测结果（2027-01-01，参考 1.4.24，WSL1，非 qemu）**：
+  - `tests/tools_cli/run_tooling_tests.py`：**46 passed, 0 failed**。
+  - `tests/run_tests.py`：**630 passed, 4 failed / 634**。失败均为测试脚本按 AArch64 宿主假设：
+    `run/ffi_abi_aapcs64` 与 `native_run/ffi_abi_aapcs64`（x86_64-linux 正确拒绝 `extern "aapcs64"`）、
+    `native/self_contained_elf` 与 `native/default_backend_self_contained`（断言 ELF machine=183，
+    x86_64 产物为 62 且无 interp）。在任何真实 x86_64 Linux 宿主上同样会出现，非 WSL1 引入。
+  - `tests/x64/run_x64_tests.py`：**302 passed, 3 failed / 305**（在 x86_64 宿主上总数为 305，较
+    ARM64+qemu 的 307 少 2 项宿主条件检查）。失败为 `x64/tcp_errors`、`x64/tcp_loopback`、
+    `x64/tcp_peer_closed`：WSL1 套接字语义与真实 Linux 不同（重复 bind/listen 未报
+    `Address already in use`；对端关闭后 `write` 返回 ok 而非 `Broken pipe`）。同一批夹具在
+    ARM64 宿主用 qemu-user 跑真实 Linux 内核时 307/307 通过；TCP 语义/端口占用类验证不要以
+    WSL1 结果为准。
+  - **H 编译器 x86_64 宿主**：在 WSL 内用参考 1.4.24 执行
+    `hydrogen build selfhost/src/hc.hydro --target=x86_64-linux -o /tmp/hc_x64`（约 1 s）得到
+    x86_64 ELF（3,044,531 B）；`/tmp/hc_x64 version/check/fmt` 与默认 `build`（仍输出 AArch64 ELF）
+    正常。`/tmp/hc_x64 build --target=x86_64-linux` 返回
+    `target 'x86_64-linux' is not supported by this compiler build (only aarch64-linux)`
+    ——H 编译器自己的 x86_64-linux 后端（x64 机器码/ELF 生成）尚未实现，WSL 可作为该后端的原生
+    x86_64 测试宿主；实现后可用上述命令先以参考编译出 x86_64 宿主二进制，再在 WSL 内跑
+    CLI/x64 套件。
+- **限制**：WSL1 是 syscall 翻译层而非真实 Linux 内核（TCP 语义差异见上，另有少量 `/proc`、信号、
+  时序行为差异）；2 GiB 内存下避免并行重编译。WSL2 需云厂商开放嵌套虚拟化（或在
+  `Enable-VMPlatform` 后由平台暴露 SLAT/VT-x）。除 WSL 外，真实 x86_64 Linux 内核验证仍以
+  qemu-user（ARM64 宿主，x64 307/307）、原生 x86_64 云主机或 CI runner 为准。
