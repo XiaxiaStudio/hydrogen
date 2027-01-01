@@ -3,6 +3,13 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.24 M2：CLI 阶段 3b（部分）LSP 框架与诊断（2027-01-01）
+
+- [x] 版本 `1.4.23` → `1.4.24`（5 版本文件 + hc CLI/MCP/LSP serverInfo）；新增 `hc_lsp.hydro` 嵌入 helper+LSP 框架/诊断；CLI **45/46**（剩 x86_64 build）。
+- [x] 验证：reference run_tests 634、tooling 46、x64 307、fmt 1422；H run_hc_checks 1734、M1 338+1418、survey 142；fixpoint **3,510,913 B `a9061d8b…`**（hc-boot-1423 117/127/183s）；gate 全过（hc_h1 3,510,913 B `a9061d8b…`、check_dump `0cf2b612…` 不变）；Windows 云端 host 62/62。
+- [ ] **LSP 语义查询**（completion/hover/definition/documentSymbol/rename/formatting、跨文件、tests/lsp 2/27→全绿）与 M2 全量 gate；task-94 保持 in_progress。
+- [ ] 发布：`v1.4.24` tag 触发 npm/Release（待验证）；发布后 seed 更新至 v1.4.24。
+
 ## 1.4.23 M2：CLI 阶段 3a MCP（2027-01-01）
 
 - [x] 版本 `1.4.22` → `1.4.23`（5 版本文件 + hc CLI + MCP serverInfo 版本）；H `hydrogen mcp` + 8 tools/resources/超时/canonical JSON；test/fmt/doc CLI 对齐；无新 `.hydro` 夹具。

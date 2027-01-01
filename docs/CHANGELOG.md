@@ -2,6 +2,16 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.24 M2 CLI 阶段 3b（部分）：LSP 框架与诊断（2027-01-01）
+
+### Added / Changed
+
+- **H `hydrogen lsp` 基础框架**（`selfhost/src/hc.hydro` + 新 `selfhost/src/hc_lsp.hydro` 38 行嵌入 helper 源）：由于参考 AArch64 后端存在 ±1MiB 条件分支限制，LSP 服务以嵌入源码形式由运行中的 `hydrogen` 编译到 `/tmp/hydrogen-lsp-<version+source hash>` 并通过继承 stdin/stdout（`/proc/$PPID/fd/0|1`）启动；实现 Content-Length 帧（CRLF、精确 body、EOF）、`initialize`（capabilities/serverInfo `hydrogen-lsp` 1.4.24）、`shutdown`/`exit`、`didOpen`/`didChange`/`didSave`/`didClose`、`textDocument/publishDiagnostics`（同目录临时文件调用自身 `check --message-format=json` 并映射 LSP range/severity/source）；未知请求返回 `null`/`[]` 占位。
+- **版本**：`1.4.23` → **`1.4.24`**（5 个版本文件 + hc CLI/MCP serverInfo/LSP serverInfo）；新增 `hc_lsp.hydro`（M1 语料 1417→**1418**）。
+- **验证（2027-01-01）**：CLI 差分（`/tmp/hc24_fix1`）**45/46**（`lsp_session`/`lsp_diagnostics` 通过；仅剩 `check_and_build_targets` x86_64 build）；reference `run_tests.py` **634/634**、tooling **46/46**、x64 **307/307**、fmt **1422**；H `run_hc_checks.py` **1734/1734**、M1 **338+1418**、survey **142/142**；fixpoint `hc-boot-1423` → fix1==fix2==fix3 **3,510,913 B、sha256 `a9061d8be55f0af7f17e567cfe9e9f6baeb85f97c35006d75888600f4205cbee`**（117/127/183s）；gate `--hc hc-boot-1423 --with-stage1` 全过：**338+1418** 双阶段，stage1 hc_h1 **3,510,913 B `a9061d8b…`**，check_dump **1,976,219 B `0cf2b612…`** 不变；Windows 云端 1.4.24 `hydrogen.exe`（8,301,379 B）host **62/62**（PE 1.4.22 768/768，未重跑）。
+- **未完成/限制（task-94 保持 in_progress）**：LSP 语义查询（completion/hover/definition/documentSymbol/prepareRename/rename/formatting）仍为占位；`tests/lsp/run_lsp_tests.py` 对 H 候选 **2/27**（25 个语义失败）；跨文件 import 图/类型推断/occurrence 重命名未移植；M2 全量 gate 未完全绿；LSP helper 仅 Linux（`/proc`、`/bin/sh`、`/usr/bin/head`、`/tmp`），Windows H LSP 未覆盖；MCP 3 个既有非 MCP tooling 失败未处理。
+- **发布**：待 `v1.4.24` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.23 M2 CLI 阶段 3a：MCP（2027-01-01）
 
 ### Added / Changed
