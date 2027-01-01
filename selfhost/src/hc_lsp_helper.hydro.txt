@@ -1,6 +1,6 @@
 // Embedded Hydrogen LSP helper (compiled on first use by `hydrogen lsp`).
 
-const INIT_RESULT = "{\"capabilities\":{\"completionProvider\":{\"resolveProvider\":false,\"triggerCharacters\":[\".\",\":\",\"<\"]},\"definitionProvider\":true,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"hoverProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"textDocumentSync\":1},\"serverInfo\":{\"name\":\"hydrogen-lsp\",\"version\":\"1.4.25\"}}"
+const INIT_RESULT = "{\"capabilities\":{\"completionProvider\":{\"resolveProvider\":false,\"triggerCharacters\":[\".\",\":\",\"<\"]},\"definitionProvider\":true,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"hoverProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"textDocumentSync\":1},\"serverInfo\":{\"name\":\"hydrogen-lsp\",\"version\":\"1.4.26\"}}"
 
 fn lsp_trim(s: String) -> String {
     var a = 0

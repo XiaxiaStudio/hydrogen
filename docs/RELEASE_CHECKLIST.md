@@ -3,6 +3,18 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.26 M3 首批语言增量 + H x86_64-linux 后端 + 512MiB GC（2027-01-01）
+
+- [x] 版本 `1.4.25` → `1.4.26`（`src/main.cpp`/`src/mcp.hpp`/`src/lsp.cpp`/`resources/hydrogen.exe.manifest`/`npm/package.json` + `hc.hydro` 6 处 + `hc_lsp_helper.hydro.txt`，重生成 `hc_lsp.hydro` gzip+base64 payload）。
+- [x] M3 首批语言增量（参考 + H，task-95，commit `0edff3f`）：声明级 `where`、关联类型默认值、supertrait（`dyn Sub` 继承派发 + `dyn Sub → dyn Super` 强转，多父/传递/连续）、struct/enum 泛型 bound、`impl Trait` 参数（单态化）与返回（单 bound dyn 对象）、显式类型实参（函数/枚举构造器/泛型静态方法/Set/Box）；AST dump NUL 截断与 M3 字段；分类器 `impl Trait`→H0503、`cannot coerce trait object`→H0500。新增 `tests/run/` 15、`tests/compile_fail/` 52、H `tests/selfhost/hc/` 15 正 + 26 负夹具。
+- [x] H x86_64-linux 后端首版（commit `4cb8fc3`，`hc_x64.hydro` 2,034 行 + `hc.hydro`/`a64.hydro` 目标分发 + `docs/X64_BACKEND_H.md` + `tests/selfhost/hc_x64/` 13 正/2 拒绝/24 检查）；`run_cli_checks.py` **46/46**（`check_and_build_targets` 转绿）。
+- [x] H GC 堆 256→512 MiB、meta 16→32 MiB、markstack 64→128 MiB，运行时全局区迁至元数据 24 MiB 偏移；`gc_stress_alloc` 循环 300→600；新编译器 `_start` 实测映射 512/32/128 MiB。
+- [x] 验证：reference `run_tests` **690/690**、tooling **46/46**、x64 **307/307**、fmt **1520**；H `run_hc_checks` **1861/1861**、`hc_x64` **24/24**、CLI **46/46**、LSP H **33/33**、M1 lexer 21 + diag 401 + parser 4 + AST 4 + fuzz 300 + 官方 379 + 全语料 **1516/1516**；gate 全过（check_dump **2,062,891 B `ac23afc5…`** 不变，官方 379 + 全语料 1516 双阶段，stage0/stage1 一致）；fixpoint boot1==boot2==boot3 **3,730,393 B `eb1f37fa…`**（183/177/166s，RSS ≈617 MB）。
+- [ ] Windows 云端 1.4.26 `hydrogen.exe` host **62/62** + PE 套件 **768/768**。
+- [ ] Bootstrap：发布 `bootstrap-1.4.26` 过渡预发布资产（512 MiB H-built seed `hc-aarch64-linux`，3,730,393 B `eb1f37fa…`），两个 workflow 指向它；push main 后 selfhost-checks 绿；tag `v1.4.26` 后 npm-publish 成功；发布后 seed 切到 `v1.4.26/hc-aarch64-linux`。
+- [ ] 发布/registry 验证：npm `@xiaxia212/hydrogen@1.4.26`（latest+provenance）；GitHub Release `v1.4.26` 附 tarball 与 `hc-aarch64-linux`（3,730,393 B `eb1f37fa…`）；registry 安装 version=1.4.26、hello 正常。
+- [ ] 结果文档回填（CHANGELOG/RELEASE_NOTES_1.4.26/SELF_HOST/2.0_PLAN/ROADMAP/AGENTS/WINDOWS_HOST/X64_BACKEND_H）+ seed 更新提交。
+
 ## 1.4.25 M2：CLI 阶段 3b 完成——语义 LSP 补全（2027-01-01）
 
 - [x] 版本 `1.4.24` → `1.4.25`；`hc_lsp.hydro` gzip+base64 helper（24,748 B）+ `hc_lsp_helper.hydro.txt` 明文源；语义 LSP 全部实现（hover/definition/completion/documentSymbol/rename/formatting/diagnostics）。

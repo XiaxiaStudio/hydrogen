@@ -11,7 +11,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 
 - 诊断码与 `help` 提示由统一的分类器 `classifyDiagnostic`（`src/common.cpp`）根据错误消息生成。
 - 具体解释用离线命令 `hydrogen explain <code>`（或 `hydrogen explain <topic>`），全部内置在编译器单二进制中。
-- 分类经 `tests/compile_fail/` 全部 199 个失败夹具验证（每个夹具都命中明确类别，无 H0900 兜底），测试见 `tests/tools_cli/run_tooling_tests.py`。
+- 分类经 `tests/compile_fail/` 全部 225 个失败夹具验证（每个夹具都命中明确类别，无 H0900 兜底），测试见 `tests/tools_cli/run_tooling_tests.py`。
 
 ## 诊断码表
 
@@ -38,7 +38,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 | `H0401` | 不可达模式分支 | `unreachable match arm` |
 | `H0402` | 模式类型 / 绑定错误 | `struct pattern cannot match …`, `duplicate pattern binding 'x'`, `or-pattern bindings are not supported yet` |
 | `H0403` | for / range 用法错误 | `for loop expects an Array, String, or range …`, `range expressions are only allowed directly in for loops` |
-| `H0500` | trait 实现 / 约束错误 | `does not implement trait 'Show'`, `trait impl for 'Greeter' is missing method 'name'`, `method 'f' must take self` |
+| `H0500` | trait 实现 / 约束错误 | `does not implement trait 'Show'`, `cannot coerce trait object 'dyn A' to 'dyn X'`, `trait impl for 'Greeter' is missing method 'name'`, `method 'f' must take self` |
 | `H0501` | trait 非对象安全（`dyn Trait`） | `not object safe: method 'convert' is generic` |
 | `H0502` | 递归值类型 | `recursive value type is not supported (break the cycle with Box<T>)` |
 | `H0503` | 泛型 / 类型参数错误 | `type 'Mutex' expects 1 type argument, got 0`, `generic traits are not supported yet` |

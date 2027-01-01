@@ -2,6 +2,38 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.26 M3 首批语言增量 + H 512MiB GC + H x86_64-linux 后端（2027-01-01）
+
+### Added / Changed
+
+- **M3 语言增量（参考 C++ 与 H `hc` 同步，task-95 完成）**：
+  - 声明级 `where`：`fn`/方法/`impl` 支持 `where T: Trait + ...`，与内联 bound 合并且去重；未知类型参数、泛型 trait bound、struct/enum 上的 where bound 走既有诊断（`tests/run/where_clause.hydro`、`where_clause_more.hydro` 等）。
+  - 关联类型默认值：`trait T { type Item: Show = Int; }`；impl 省略时继承默认、显式绑定可覆盖；默认在 trait 作用域校验并在 impl 以 `Self` 解析，`Self::Item` 与泛型投影均可用（`tests/run/assoc_type_default.hydro`）。
+  - supertrait：`trait Sub: Super + Other`；未知/循环诊断、bound 传递展开、impl 必须证明全部祖先、对象安全递归校验、`dyn Sub` 继承方法动态派发（多父/默认方法/Float payload thunk）、`dyn Sub → dyn Super` 向上强转（vtable 祖先指针表，支持多父/传递/连续强转）；arm64 与 x64 一致（`tests/run/supertrait.hydro`、`dyn_supertrait_methods.hydro`、`dyn_upcast.hydro`）。
+  - struct/enum 泛型参数 bound：`struct Pair<T: Show, U: Show>`、`enum Wrap<T: Show>`（内联与 `where`），实例化/字面量/构造/泛型函数内使用均校验（`tests/run/generic_bounds.hydro`）。
+  - `impl Trait`：参数位置（`fn f(x: impl Show)`，匿名类型参数单态化，可多参数/与显式泛型混用/多 bound，方法参数亦支持）；返回位置（单 bound，`dyn` 对象表示，保留 `impl` 显示，与参数互通；非实现类型/多 bound 给出明确诊断；字段/别名/局部等位置拒绝 `impl Trait is only supported in function parameter and return position`）。
+  - 显式类型实参：`f::<T>(...)`、枚举构造器（`Enum::Variant::<T>`/`Enum::<T>::Variant`）、泛型静态方法（`Type::<T>::assoc`/`Enum::<T>::assoc`）、`Set::<T>::new`、`Box::<T>::new`；数量/bound/unknown 校验。
+  - AST/诊断：H `ast_dump.hydro` 同步 M3 AST 字段（TYPE `traits`、TRAIT `supertraits`、ASSOC_TYPE `default_type`+`DEFAULT_TYPE` 子树、ImplTrait kind）、错误消息 NUL 截断（`diag.truncate_nul`），合成用例 82→98；分类器将 `impl Trait` 相关错误归 H0503、`cannot coerce trait object '...' to '...'` 归 H0500（参考 `src/common.cpp` 与 H `diag.hydro` 同步）。
+  - 新增夹具：`tests/run/` 15 个正例、`tests/compile_fail/` 52 个负例、`tests/selfhost/hc/` 15 正 + 26 负；3 个旧负夹具升级为 M3 语义；`docs/SPEC_2.0_DELTA.md` §7/§8 更新为已实现状态。
+- **H 编译器 x86_64-linux 后端首版**：新增 `selfhost/src/hc_x64.hydro`（2,034 行）把共享 AArch64 指令流翻译为 x86-64（含 emulated 寄存器文件、syscall 桥、静态 x86-64 ELF64 生成与运行时源码补丁）；`a64.hydro` 增加 `x64_mode` 分发；`hc.hydro` 支持 `--target=x86_64-linux`（别名 `x86_64`/`x86-64`/`x64`）、`check --target=x86_64-linux`、经 `$HYDROGEN_QEMU` 的 `run`，并清晰拒绝线程/Channel（含 `--test-mode`）与 `extern "C"` FFI。新增 `docs/X64_BACKEND_H.md`、`tests/selfhost/hc_x64/`（13 正 + 2 拒绝 + 24 项 `checks.py`）。`run_cli_checks.py` 由 45/46 → **46/46**（`check_and_build_targets` 转绿）。
+- **H 运行时 GC 堆 256→512 MiB**（bootstrap 过渡）：`selfhost/src/hc_rt.hydro` 的 `HC_GC_HEAP_SIZE` 0x10000000→0x20000000、`HC_GC_META_SIZE` 0x1000000→0x2000000、`HC_GC_MARKSTACK_SIZE` 0x4000000→0x8000000；运行时全局区 `HC_GC_OFF_THREADS..HC_GC_OFF_DEALLOC_FN` 从 8,500,000+ 迁到 25,165,824+（24 MiB，block/mark 位图止于 16,812,096）。原因：256 MiB 非移动 GC 堆在 `Asm.code` 4→8 MiB 连续扩容时找不到 8 MiB 空洞（当时 live 仅 46.75 MiB；1.4.25 基线只是险过），M3 源码增长触发 OOM；临时参考运行时补丁仅用于本机引导验证、未进入仓库。`hc.hydro` 与 `docs/SELF_HOST.md` 注释同步；`gc_stress_alloc.hydro` 循环 300→600（分配量超过 512 MiB，输出不变）。新编译器 `_start` 实测映射 536,870,912 / 33,554,432 / 134,217,728 字节；H 侧自编译峰值 RSS ≈617 MB（旧 256 MiB seed 无法完成）。
+- **Bootstrap 过渡**：v1.4.25 seed（256 MiB 堆）无法编译新源码；用 1.4.26 源码构建 H-built 512 MiB seed 作为 `bootstrap-1.4.26` 过渡预发布资产，两个 workflow 在发布前指向它，v1.4.26 发布后切换到 `v1.4.26/hc-aarch64-linux`。
+
+### 验证（2027-01-01）
+
+- **参考**：`tests/run_tests.py` **690/690**、`tests/tools_cli/run_tooling_tests.py` **46/46**、`tests/x64/run_x64_tests.py` **307/307**、`fmt --check` 全仓 **1520** 文件；M1：lexer **21**（1516 语料）、diag **401 消息**、parser **4**（1516）、AST **4**（1516）、fuzz **300**、check 官方 **379** + 全语料 **1516/1516**；LSP 参考 `run_tests.py::test_lsp` **13/13**。
+- **H**：`run_hc_checks.py --compiler build/hydrogen` **1861/1861**（+15 正 / +26 负 M3 夹具）；`tests/selfhost/hc_x64/checks.py --compiler <seed>` **24/24**；`run_cli_checks.py --reference build/hydrogen --candidate <seed>` **46/46**；`tests/lsp/run_lsp_tests.py` H 候选 **33/33**；`run_hc_frontend_checks.py --compiler build/hydrogen --hc <seed> --with-stage1` 全过：check_dump **2,062,891 B `ac23afc5009afe55c45d65d454a82be67af7ea4631c1ba7df8dc0b7e0cbd45cf`**（stage0/stage1 逐字节一致），官方 379 + 全语料 1516 双阶段；tests/run 调查 **157/157**、0 mismatch。
+- **自举 fixpoint**：过渡 512 MiB seed → 1.4.26 源码 boot1==boot2==boot3 **3,730,393 B `eb1f37fa393d5bc4a68db8641bf78f4a7920e086c6e51204c97fc7acae8253bf`**（183/177/166s，峰值 RSS 617,744 KB）；`hc-boot-1426` 即该二进制。
+- **Windows 云端**：1.4.26 `hydrogen.exe` host **62/62**、PE 远程套件 **768/768**（发布后回填具体 run）。
+- **发布**：待发布后回填（commit/tag、CI run、npm、GitHub Release 资产、seed 切换）。
+
+### 限制
+
+- H `--target=x86_64-linux`：线程/Channel 与 `extern "C"` FFI 明确拒绝；Float 格式化/解析沿用共享运行时（非参考 x86-64 最短往返/次正规数语义）；`auto` 在 x86-64 宿主上仍默认 aarch64；`tests/x64` 调查 174 通过/47 跳过/12 失败（36 线程、6 FFI、5 前端缺口、2 Float、若干既有运行时缺口，详见 X64_BACKEND_H.md）。
+- H 运行时 GC 仍为固定堆、非移动、保守标记-清扫；虚拟地址预留 512+32+128 MiB（RSS 由触达页决定）。
+- M3 未实现：泛型 trait 声明、const 泛型、用户自定义 `Iterator`/`IntoIterator`、基础 `async/await`；`impl Trait` 返回仅单 bound 且用 `dyn` 对象表示；显式类型实参未覆盖 `Map::<K,V>::new` 等其余内建类型；trait 对象的 LSP 完整 hover 未补齐。
+- H tooling 3 个既有非 MCP 失败不变；Windows H 编译器未做；M2 全量 gate/1.5.0 仍待后续里程碑。
+
 ## 1.4.25 M2 CLI 阶段 3b 完成：语义 LSP 补全（2027-01-01）
 
 ### Added / Changed

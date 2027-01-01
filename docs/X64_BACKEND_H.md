@@ -1,10 +1,14 @@
 # x86_64-linux backend for the self-hosted H compiler (`hc`)
 
-Status: **working vertical slice** (2027-01). The self-hosted H compiler
+Status: **working vertical slice, merged for 1.4.26** (2027-01-01). The self-hosted H compiler
 (`selfhost/src/hc.hydro`) now accepts `--target=x86_64-linux` (aliases
 `x86_64`, `x86-64`, `x64`) and emits a native, static x86-64 ELF64 executable.
 The default target of this compiler build remains `aarch64-linux`, so all
 existing self-hosted behaviour and tests are unchanged.
+
+Merged-tree status (task-95 + x64 backend, 1.4.26): `hc_x64` checks **24/24**,
+`run_hc_checks` **1861/1861**, CLI **46/46**, H fixpoint
+**3,730,393 B `eb1f37fa…`** (see §5).
 
 Files:
 
@@ -255,11 +259,16 @@ compile time when targeting x86_64-linux:
 
 ## 5. Verification performed
 
-Build the H compiler with the reference 1.4.25 compiler:
+Build the H compiler with the reference compiler from the same tree:
 
 ```
-/tmp/hbuild1425rel/hydrogen build selfhost/src/hc.hydro -o /tmp/x64dev/hc
+./build/hydrogen build selfhost/src/hc.hydro -o /tmp/x64dev/hc
 ```
+
+(The backend was originally developed in an isolated worktree against the
+1.4.25 reference compiler; it was rebased onto task-95 and re-verified on the
+merged 1.4.26 tree as listed below.) The original worktree runs and the
+merged-tree runs agree on the results in the table.
 
 Compile and run a program:
 
@@ -268,14 +277,21 @@ Compile and run a program:
 /tmp/qemu-user/usr/bin/qemu-x86_64 ./hello.x64
 ```
 
-Test results in this worktree (with the compiler built as above):
+Test results (merged 1.4.26 tree, compiler built as above with the H 512 MiB seed):
 
 | test | result |
 | --- | --- |
-| `tests/selfhost/run_cli_checks.py --reference /tmp/hbuild1425rel/hydrogen --candidate /tmp/x64dev/hc3` | **46/46 passed** (CLI differential, including `check_and_build_targets` x86_64 build) |
-| `tests/selfhost/run_hc_checks.py --compiler /tmp/hbuild1425rel/hydrogen` (rebuilds `selfhost/src/hc.hydro` and runs the aarch64 fixtures) | **1734/1734 passed** (default aarch64-linux behaviour preserved) |
-| `tests/selfhost/hc_x64/checks.py --compiler /tmp/x64dev/hc3` | **24/24 passed** (13 positive fixtures + 2 clean-rejection fixtures + CLI/target/run checks; ELF shape validated) |
+| `tests/selfhost/run_cli_checks.py --reference ./build/hydrogen --candidate <seed>` | **46/46 passed** (CLI differential, including `check_and_build_targets` x86_64 build) |
+| `tests/selfhost/run_hc_checks.py --compiler ./build/hydrogen` (rebuilds `selfhost/src/hc.hydro` and runs the aarch64 fixtures) | **1861/1861 passed** (default aarch64-linux behaviour preserved) |
+| `tests/selfhost/hc_x64/checks.py --compiler <seed>` | **24/24 passed** (13 positive fixtures + 2 clean-rejection fixtures + CLI/target/run checks; ELF shape validated) |
 | `tests/x64/` root-fixture survey (233 fixtures, ad-hoc runner that passes `.args`/`.in`/`.env` and compares `.out`/`.exit`/`.err`) | **174 pass, 47 skipped (rejected: 36 thread/channel, 6 `extern "C"` FFI, 5 pre-existing frontend gaps), 12 fail** — see §6 |
+
+Merged-tree integration validation (2027-01-01): the H 512 MiB seed
+self-compiles `hc.hydro` to a byte-identical fixpoint (boot1==boot2==boot3
+3,730,393 B `eb1f37fa393d5bc4a68db8641bf78f4a7920e086c6e51204c97fc7acae8253bf`),
+and `run_hc_frontend_checks.py --hc <seed> --with-stage1` passes with
+check_dump 2,062,891 B `ac23afc5…` (official 379 + full corpus 1516 on both
+stages).
 
 Manual probes also verified `args`/`env`/files/`exec`, stdin/`read_line`,
 JSON (non-float-precision paths), `dyn Trait`, Set/Map/Iterator, atomics/Mutex,
@@ -363,7 +379,7 @@ earlier high/descending-segment image even though qemu and Linux accept it.
   * target parse/dispatch (`target_x64`), thread/FFI diagnostics, `run` qemu
     path, chmod fallbacks;
   * runtime-source patches for base and host extension sources.
-* **Bootstrap assembler range workaround**: the reference 1.4.25 C++ compiler
+* **Bootstrap assembler range workaround**: the reference C++ compiler
   (stage0) encodes conditional branches with a ±1 MiB range. Functions that
   index `Array<Bool>` branch to the shared `h_rt_panic_oob` stub; growing the
   compiler can push them out of range ("native assembler: conditional branch

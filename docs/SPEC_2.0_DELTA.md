@@ -81,7 +81,7 @@
 
 ## 8. M3 首批语言增量实现（参考 + H，2027-01-01）
 
-> 以下各项已在参考 C++ 编译器与 H 自举编译器（`hc`）中实现并通过正/负金标与回归（H 侧移植随 task-95 合入；此前记录的隔离分支 `m3-where` 已整合）。验证：参考 `run_tests.py` **690/690**、x64 套件 **307/307**、全仓 `fmt --check` **1504** 文件干净；H `run_hc_checks.py` **1861/1861**、M1 语料 **1500/1500**（官方 379/379）、前端 gate check_dump 2,062,803 B `b0809c74…`（stage0/stage1 一致）、H 自编译 fixpoint **3,616,281 B `5eaec396…`**。
+> 以下各项已在参考 C++ 编译器与 H 自举编译器（`hc`）中实现并通过正/负金标与回归（H 侧移植随 task-95 合入；此前记录的隔离分支 `m3-where` 已整合）。验证：参考 `run_tests.py` **690/690**、x64 套件 **307/307**、全仓 `fmt --check` **1520** 文件干净；H `run_hc_checks.py` **1861/1861**、M1 语料 **1516/1516**（官方 379/379）、前端 gate check_dump 2,062,891 B `ac23afc5…`（stage0/stage1 一致）、H 自编译 fixpoint **3,730,393 B `eb1f37fa…`**。
 
 - **声明级 `where`（`a972bbe`）**：`fn`/方法/`impl` 支持 `where T: Trait + ...`，与内联 bound 合并且去重；未知类型参数、泛型 trait bound、struct/enum 上的 where bound 走既有诊断。测试：`tests/run/where_clause.hydro`、`compile_fail/where_struct_bound`、`where_unknown_trait`。
 - **关联类型默认值（`52b1dbb`）**：`trait T { type Item: Show = Int; }`；impl 省略绑定继承默认（默认在 trait 作用域校验、impl 中以 `Self` 解析并走 bound/投影归一化），显式绑定覆盖默认；`Self::Item` 方法与泛型调用均可用。测试：`tests/run/assoc_type_default.hydro`。
