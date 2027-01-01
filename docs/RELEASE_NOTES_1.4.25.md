@@ -9,7 +9,7 @@
 2. **helper 压缩内嵌**：明文 helper（`selfhost/src/hc_lsp_helper.hydro.txt`，3,434 行/114,906 B）以 gzip+base64（24,748 B）内嵌于 `hc_lsp.hydro`，首次使用解压/编译到 `/tmp/hydrogen-lsp-<version+hash>`；将 H 前端 check hc.hydro 从 38s 压回 20s（通过 30s 语料超时约束）。
 3. **测试**：`tests/lsp/run_lsp_tests.py` H 候选 **33/33**（此前 2/27）；参考 `run_tests.py::test_lsp` 13/13；CLI **45/46**（仅剩 x86_64 build）；reference run_tests **634**、tooling **46**、x64 **307**、fmt **1422**；H `run_hc_checks` **1734/1734**、M1 **338+1418**、survey **142/142**。
 4. **自举**：bootstrap `hc-boot-1424` → fix1==fix2==fix3 **3,539,577 B、sha256 `7ed44765…`**（145/119/113s）；gate `--with-stage1` 全过（338+1418 双阶段，stage1 hc_h1 3,539,577 B `7ed44765…`，check_dump 1,976,219 B `0cf2b612…` 不变）。
-5. **Windows 云端**：1.4.25 `hydrogen.exe` host **62/62**（PE 1.4.22 768/768，未重跑）。
+5. **Windows 云端**：1.4.25 `hydrogen.exe` host **62/62**；PE 远程套件 **768/768**（2027-01-01 复核）。
 
 ## 已知限制
 
@@ -24,4 +24,4 @@
 - **npm**：`@xiaxia212/hydrogen@1.4.25`，`latest=1.4.25`，SLSA provenance，gitHead `1a5939f0a3cf5e581cacdec95a0f0e02811df369`；registry 安装验证 version=1.4.25、`run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
 - **GitHub Release**：`v1.4.25`，资产 `xiaxia212-hydrogen-1.4.25.tgz` 与 `hc-aarch64-linux`（3,539,577 B，sha256 `7ed447657fbac5ed8e0b7bd83a44fce0d1c6022fefd5e13af184fac072cadae0`；下载核验 + `version` 输出 1.4.25）。
 - **Bootstrap seed**：两个 workflow 的 seed 已从 v1.4.24 更新到 v1.4.25 `hc-aarch64-linux`。
-- **Windows 云端验证（1.4.25）**：MinGW-w64 GCC 14-posix 交叉构建 `hydrogen.exe`（8,301,379 B）；`run_windows_host_tests.py --host winsrv` **62/62 通过**；PE 远程套件 1.4.22 为 768/768（1.4.25 仅参考侧版本串/LSP serverInfo 变化，未重跑）。
+- **Windows 云端验证（1.4.25）**：MinGW-w64 GCC 14-posix 交叉构建 `hydrogen.exe`（8,301,379 B）；`run_windows_host_tests.py --host winsrv` **62/62 通过**；PE 远程套件 **768/768**（2027-01-01 在 winsrv 复核，约 10 分钟）。
