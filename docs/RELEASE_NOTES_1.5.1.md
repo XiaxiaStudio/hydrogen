@@ -58,7 +58,13 @@ hydrogen run "$PKG/examples/gui_demo.hydro" \
 - **本地全量门禁**：`python3 tests/release_check.py --skip-build`（QEMU/X64_TOOLS 已配置）**18/18 步全部通过**：run_tests **742/742**、tooling **46/46**、learn **13/13**、agent_eval **25/25**、runtime-safety **12/12**、GC ARM64 **14/14** + x64 **34/34**、golden-audit **496/496**、DWARF **272/272**、x64 suite **309/309**、x64-corpus **231（0 failures）**、stability 44、large-frame 20、games **38/38**、win-structural **765/765**、remote-selftest 20、x64-selftest ALL CHECKS PASSED；fmt 干净。
 - **Windows 云端**：`build/win/hydrogen.exe` 1.5.1 在 winsrv 运行 host 测试 **62/62 通过**（TEMP/TMP 指向已排除的 `C:\H\hydrogen-remote\tmp`，规避 Defender 对默认临时目录 exe 的误报）；`--version` 显示 1.5.1。
 - **npm 本地预检**：`npm pack` 得到 `xiaxia212-hydrogen-1.5.1.tgz`（**6,022,299 B**，153 个文件，sha256 `b8be711ffae188b1993ce521a73efb6b5f2c57fd79babcc8dbdf8b2881c87380`）；包内含 `examples/` 42 文件、`stdlib/` 34 文件、`docs/` 71 文件。安装本地 tarball 到 `/tmp/npmtest151` 后 `hydrogen version` = 1.5.1、`hydrogen run <pkg>/examples/hello.hydro` 输出 `Hello, Hydrogen!`；用包内 `gui_demo.hydro` + 包内 FFI 头/标准库无头运行 2 帧成功（`hash=751b61435811749a`，与 1.5.0 仓库示例一致）。
-- **CI/发布**：待 `v1.5.1` 标签发布后回填。
+- **CI**：Reference compiler checks run **53159801222**（main，commit `fc01706`）success（约 77 s）。
+- **npm-publish**：run **53160071236**（tag `v1.5.1` 触发，15:38:58Z→15:40:44Z，约 1m46s）success；Linux ARM64 + Windows x64 预编译构建、npm 打包（154 文件，包内 6.0 MB）、Trusted Publishing + provenance 与 GitHub Release 创建均完成。
+- **npm 发布**：`@xiaxia212/hydrogen@1.5.1`（`latest=1.5.1`）；gitHead `fc0170675b05418977111f6f24679b23bcde03fa`，shasum `4f0a608e669d128f39457dd37e4ab02df874b2ed`，integrity `sha512-jaGWnf8TfpcX9OFk+kPcVO1WmVsmqX+YCV3qjqmfo3RWh4MxFVZ31bXAaEsfZBdFUlDulARXFm5mbY3AfrS8XA==`；registry tarball **5,972,080 B**，sha256 `e716e05811358965b9188dd6fc09bf76fbc08ee18219c2991d93bd03556658d5`。
+- **GitHub Release**：`v1.5.1` 已创建（非草稿/非预发布，`https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.5.1`），资产 `xiaxia212-hydrogen-1.5.1.tgz`（5,972,080 B，sha256 `e716e058…`，与 npm registry tarball 一致；154 个文件）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm151 @xiaxia212/hydrogen@1.5.1` 成功；`hydrogen version` = `Hydrogen (H) 1.5.1`；包内 `examples/hello.hydro` 运行输出 `Hello, Hydrogen!`；包内 `gui_demo.hydro` + 包内 `stdlib/gfx` 无头 2 帧成功（hash `751b61435811749a`）；包内含 `examples/`、`stdlib/`、`docs/`。
+- 本地预检 tarball（仅记录）：6,022,299 B、153 文件、sha256 `b8be711f…`；CI 产物与 registry/Release 资产一致。
+- 发布后文档回填提交不移动 `v1.5.1` 标签；GitHub Release notes 同步更新为最终版。
 
 ## 已知限制（未变化）
 
