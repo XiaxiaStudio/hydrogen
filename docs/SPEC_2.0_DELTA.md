@@ -111,10 +111,10 @@
 
 - 正例：`tests/run/async_basic.hydro`（await、泛型/const 泛型 async、早期 return、值捕获、`block_on`、`join_all`、`select` 空/非空、`timeout` 成功/超时、取消级联、panic 捕获为 `Result::Err`）；`tests/run/async_gc_stress.hydro`（16 个任务/多轮分配 + GC 触发）；`tests/run/async_panic.hydro`（panic 跨父子任务传播到进程退出码 101）。
 - 负例：`async_main`、`async_method`、`await_outside_async`、`await_non_task`。
-- x64：`tests/x64/async_basic.hydro`；ARM64/x64 实测输出一致；`x86_64-windows` 目标构建通过（真实 Windows 上未专项运行）。
+- x64：`tests/x64/async_basic.hydro`；ARM64/x64 实测输出一致；`x86_64-windows` 目标构建通过，且同一 `async_basic` 可执行文件在真实 Windows Server 2022（winsrv）上运行输出与 ARM64 金标完全一致（2027-01-01 云端复核）。
 - 兼容性：未使用 async 的既有测试全部通过；`.await` 与 `async` 保持上下文相关；预置 `Task`/`TaskResult` 与内部 `__` 名称为保留名（用户定义同名会报重复定义）。
 - 已知限制（明确留到后续版本）：async 方法/trait 方法、async 块/闭包、状态机/无栈协程、异步 IO/TCP adapter、`select` 多路复用/取消安全析构（H 无 Drop）、任务结果多消费者、公平调度/无锁 executor、任务线程资源回收（watcher detached、线程栈不回收）。`select` 轮询间隔 1 ms；`.timeout` 遇到任务 panic 仍 panic。
-- 验证记录（2027-01-01）：参考 `tests/run_tests.py` **742/742**、`tests/tools_cli/run_tooling_tests.py` **46/46**、`tests/x64/run_x64_tests.py` **309/309**、`fmt --check --quiet` 干净；`tests/x64/async_basic.hydro` 与 ARM64 输出一致；`x86_64-windows` 目标构建通过；`tests/compile_fail` 261 个夹具全部命中已登记类别（无 H0900）。
+- 验证记录（2027-01-01）：参考 `tests/run_tests.py` **742/742**、`tests/tools_cli/run_tooling_tests.py` **46/46**、`tests/x64/run_x64_tests.py` **309/309**、`fmt --check --quiet` 干净；`tests/x64/async_basic.hydro` 与 ARM64 输出一致；`x86_64-windows` 目标构建通过，真实 Windows 运行 `async_basic` 输出一致；`tests/compile_fail` 261 个夹具全部命中已登记类别（无 H0900）。性能基线（ARM64 宿主）：32 个空任务 `join_all` 内部 elapsed ≈2 ms、进程墙钟 ≈11 ms（`monotonic_ms` 采样，仅作首版参考）。
 
 ## 6. 兼容性与诊断
 

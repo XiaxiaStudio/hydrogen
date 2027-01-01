@@ -3,6 +3,26 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.5.0 原 2.0 语言增量 MVP（参考编译器；H 自举冻结）（2027-01-01）
+
+- [x] 版本 `1.4.26` → `1.5.0`：`src/main.cpp`（usage/`version`/doctor 3 处）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`（1.5.0.0）、`npm/package.json`；H `selfhost/src/hc.hydro` 等保持 1.4.26（冻结实验性，不随 1.5.0 发布）。
+- [x] 语言增量全部完成并合入 main：
+  - 泛型 trait 声明（`ff740e5`；4 正 + 22 compile_fail；静态分派 ARM64/x64；`dyn` 泛型 trait 拒绝）。
+  - 显式类型实参补齐 `Map::<K,V>::new`/`Map::new::<K,V>()`（`12cf670`；1 正 + 4 compile_fail；H0304 静态构造器误用）。
+  - 用户 `Iterator`/`IntoIterator` 设计门冻结（`12cf670`，`SPEC_2.0_DELTA.md` §4；1.5.0 不实现，推迟 2.x）。
+  - const 泛型最小集（`9b84ef8`；struct/自由函数/固有 impl，`const NAME: Int`；ARM64/x64 单态化；1 正 + 9 compile_fail；x64 夹具）。
+  - 基础 async/await + 最小结构化并发（`7a67865`；`async fn`/`.await`/`Task<T>`/`block_on`/`join_all`/`select`/`cancel`/`timeout`；线程支持 eager 模型，worker+watcher 双线程/任务、1 ms 轮询、panic 传播与协作取消；3 正 + 4 compile_fail；x64 夹具）。
+- [x] 范围/发布体系重定（`d1b8fc2` 及后续）：`docs/2.0_PLAN.md` §12、`docs/ROADMAP.md`、`docs/SELF_HOST.md`、`docs/SPEC_2.0_DELTA.md`；`.github/workflows/reference-checks.yml` 替代 `selfhost-checks.yml`；`npm-publish.yml` 移除 H seed/bootstrap 步骤与 H 资产，仅构建双平台参考编译器、发布 npm tarball 与 GitHub Release。
+- [x] 参考本地全量门禁（`tests/release_check.py --skip-build`，QEMU_X86_64=/tmp/qemu-user/usr/bin/qemu-x86_64，X64_TOOLS_DIR=/tmp/x64tools）：**18/18 步通过**（run_tests 742、tooling 46、learn 13、agent_eval 25、runtime-safety 12、GC 14+34、golden-audit 496、DWARF 272、x64 309、x64-corpus 231/失败 0、stability 44、large-frame 20、games 38、win-structural 765、remote-selftest 20、x64-selftest ALL CHECKS PASSED、fmt 干净）；compile_fail 261 个全部命中已登记类别（无 H0900）。
+- [x] Windows 云端（winsrv，Windows Server 2022）：
+  - MinGW-w64 GCC 14-posix 交叉构建 `build/win/hydrogen.exe` **8,523,302 B**（sha256 `f93cfd14571f32cb299161b2ba09a7931b452e7b66ed203bc8a442c1bb3fefdd`，version 1.5.0）；Linux ARM64 `build/hydrogen` **4,698,888 B**（sha256 `ed7b16b7eccd29305a9d1d6b3f8743b179ce94547abccd819c3b0c9f735746bb`）。
+  - host 测试 **62/62**（TEMP/TMP 指向已排除的 `C:\H\hydrogen-remote\tmp`；默认临时目录下 lesson-5 夹具 exe 被 Defender 误报拦截，属环境问题，已记录）。
+  - PE 远程套件 **768/768**（`run_windows_tests.py --host winsrv --remote-dir C:/H/hydrogen-winpe`）。
+  - `async_basic` Windows 产物在 winsrv 直接运行输出与 ARM64 金标一致（14 行）。
+- [x] 文档同步：`SPEC.md`（§4.2/§8 Task<T>/§12/§13）、`SPEC_2.0_DELTA.md`（§3/§4/§5/§7）、`2.0_PLAN.md`、`ROADMAP.md`、`CHANGELOG.md`、`DIAGNOSTICS.md`、`learn/05-systems-unsafe-ffi.md`、`RELEASE_NOTES_1.5.0.md`、`WINDOWS_HOST.md`、`AGENTS.md`。
+- [ ] 发布提交/tag `v1.5.0`；push main + tag（SSH），reference-checks 成功；npm-publish 工作流成功（Linux ARM64 + Windows x64 构建、npm Trusted Publishing + provenance、GitHub Release 附 tarball 与 notes）。
+- [ ] 发布后验证：npm registry `@xiaxia212/hydrogen@1.5.0`（latest、provenance、gitHead、shasum）、registry 安装运行 `version`/hello、GitHub Release tarball 大小/sha256 与 npm tarball 一致、Release notes 回填并 push 文档更新（不移动 tag）。
+
 ## 1.4.26 M3 首批语言增量 + H x86_64-linux 后端 + 512MiB GC（2027-01-01）
 
 - [x] 版本 `1.4.25` → `1.4.26`（`src/main.cpp`/`src/mcp.hpp`/`src/lsp.cpp`/`resources/hydrogen.exe.manifest`/`npm/package.json` + `hc.hydro` 6 处 + `hc_lsp_helper.hydro.txt`，重生成 `hc_lsp.hydro` gzip+base64 payload）。

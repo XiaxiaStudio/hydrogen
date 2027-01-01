@@ -207,6 +207,15 @@ make -f Makefile.win -j4 \
 - **Linux 回归**：`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、tour
   10/10；其余见 `AGENTS.md` §10 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### 1.5.0 云端复核（2027-01-01，winsrv）
+
+- MinGW-w64 GCC 14-posix 交叉构建 `build/win/hydrogen.exe`（**8,523,302 B**，sha256 `f93cfd14571f32cb299161b2ba09a7931b452e7b66ed203bc8a442c1bb3fefdd`，版本 1.5.0；Linux ARM64 参考构建 4,698,888 B）。
+- `run_windows_host_tests.py --host winsrv --hydrogen build/win/hydrogen.exe --remote-dir C:/H/hydrogen-remote --python C:/H/python/python.exe`：**62/62 通过**。
+  - 首次运行 61/62：`tour --self-test` 的 lesson-5 编译产物位于默认 `%TEMP%\hydrogen-host-test-*`，被 Defender 以“文件包含病毒或潜在的垃圾软件”拦截（rc=127）。改用排除目录内的 `TEMP`/`TMP`（`C:\H\hydrogen-remote\tmp`）复跑 62/62；属环境拦截，非代码回归。
+- PE 远程套件 `tests/windows/run_windows_tests.py --host winsrv --remote-dir C:/H/hydrogen-winpe`：**768/768 通过**（gfx 硬件探针输出包含 Session 0 无音频设备信息，与既有记录一致）。
+- 1.5.0 参考编译器生成的 `tests/run/async_basic.hydro` Windows 可执行文件在 winsrv 直接运行，输出与 ARM64 金标逐字节一致（async/await、Task、join_all/select/cancel/timeout 均在 Windows 运行时上验证）。
+- 本地参考全量门禁见 `docs/RELEASE_NOTES_1.5.0.md` 与 `docs/RELEASE_CHECKLIST.md`。
+
 ### 1.4.26 云端复核（2027-01-01，winsrv）
 
 - MinGW-w64 GCC 14-posix 交叉构建 `hydrogen.exe`（8,349,149 B，版本 1.4.26）；`run_windows_host_tests.py --host winsrv --hydrogen /tmp/buildwin1426/hydrogen.exe` **62/62 通过**。

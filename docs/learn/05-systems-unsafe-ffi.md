@@ -235,7 +235,7 @@ fn main() -> Int {
 | `unsafe`/裸指针/volatile/布局/`repr` | 支持 | 支持 | 支持（W5 起；能力集会随版本变化） |
 | `raw_alloc`/`raw_free`、panic handler、全局分配器 | 支持 | 支持 | 拒绝 |
 | 原子类型、`Mutex`/`RwLock`/`Condvar`/`Once` | 支持 | 支持 | 拒绝 |
-| `async`/`await`、`Task<T>`、`block_on`/`join_all`/`select`/`cancel`/`timeout` | 支持 | 支持 | 目标生成支持（复用线程/Channel；真实 Windows 未专项运行） |
+| `async`/`await`、`Task<T>`、`block_on`/`join_all`/`select`/`cancel`/`timeout` | 支持 | 支持 | 支持（Win32 x64 云端实测 `async_basic` 输出与 ARM64 一致） |
 | X11/ALSA 窗口与音频 | 支持（需 FFI flags） | 支持（需 FFI flags） | 用 Win32/WinMM（不同 flags） |
 
 其它限制：运行时堆带保守标记-清除 GC + 空闲链表（1.2 起；不可达堆块回收；线程栈/区域映射不回收；`raw_alloc` 程序与自定义 `#[global_allocator]` 程序禁用 GC；保守扫描可能保留假阳性）；没有生命周期/别名/空指针运行时检查；没有全局变量；无宏、内联汇编、`no_std` freestanding；async 仅为最小线程化实现（见上）。准确细节以 [README](../../README.md) §8 与 [SPEC](../SPEC.md) 为准；本文档与编译器实测冲突时以 `./build/hydrogen` 为准。

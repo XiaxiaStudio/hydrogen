@@ -2,7 +2,7 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
-## Unreleased（2027-01-01，1.5.0 语言增量进行中）
+## 1.5.0 原 2.0 语言增量 MVP（参考编译器；H 自举冻结）（2027-01-01）
 
 ### Added / Changed
 
@@ -12,7 +12,9 @@
 - **用户 `Iterator`/`IntoIterator` 设计门冻结**：保留内建 `Iterator<T>`；冻结 `Iter<T>`/`IntoIterator<T>` 协议、`for` desugar、值语义/GC/`dyn` 边界；1.5.0 不实现，推迟 2.x（依赖 `mut self` 可变接收者）。
 - **const 泛型最小集（仅 Int）**：struct、自由函数、固有 impl 支持 `const NAME: Int`（类型参数之后）；实参为非负整数字面量/可见 Int 顶层常量/外层 const 参数且必须显式写全；`N` 在函数/方法体内作编译期 Int 值；不同 const 值为不同具体类型并分别单态化（ARM64+x64）；不引入内建 `Array<T,N>`。方法级 const 参数、trait impl/trait/enum/类型别名的 const 参数首版不支持。新增 `tests/run/const_generics.hydro`、`tests/x64/const_generics.hydro` 与 9 个 compile_fail；`SPEC.md` §6.1、`SPEC_2.0_DELTA.md` §3、`DIAGNOSTICS.md` 与 LSP/fmt 同步。
 - **基础 async/await 与最小结构化并发**：`async fn`/`.await`（仅自由函数、上下文关键字，`.await` 在 async 上下文外保持字段访问兼容）；`Task<T>` 与 `block_on`、`join_all`、`select`、`Task.cancel`/`Task.timeout`；任务在调用时立即启动（线程支持 eager 模型），worker+watcher 双线程 + 1 ms 轮询，通过内部 `__join_capture` 捕获 worker panic 并跨 `.await`/任务链传播；取消为协作式并在 `.await` 检查点级联到子任务；结果通道单消费者。实现由 prelude 组合现有线程/Channel/JoinHandle（未使用 async 不发射相关泛型函数）。新增 `tests/run/async_basic.hydro`、`async_gc_stress.hydro`、`async_panic.hydro`（panic 传播 exit 101）、`tests/x64/async_basic.hydro` 与 4 个 compile_fail（async main/method、外部 await、非 Task await）；`SPEC.md` §4.2/§8/§12/§13、`SPEC_2.0_DELTA.md` §5、`DIAGNOSTICS.md`、`docs/learn/05-systems-unsafe-ffi.md` 与 LSP/doc/fmt 同步。限制：不支持 async 方法/trait 方法与 async 块/闭包、无异步 IO adapter/无栈状态机/高性能 executor、取消不强制终止 CPU 循环。
-- 验证（2027-01-01）：`tests/run_tests.py` **742/742**、`tests/tools_cli/run_tooling_tests.py` **46/46**、`tests/x64/run_x64_tests.py` **309/309**、`fmt --check --quiet` 干净；编译失败语料 261 个全部命中已登记类别（无 H0900）。
+- 参考全量门禁（2027-01-01，`tests/release_check.py --skip-build`，QEMU/X64_TOOLS 已配置）：**18/18 步通过**——run_tests **742/742**、tooling **46/46**、learn **13/13**、agent_eval **25/25**、runtime-safety **12/12**、GC ARM64 **14/14** + x64 **34/34**、golden-audit **496/496**、DWARF **272/272**、x64 **309/309**、x64-corpus **231（228 matched / 1 unsupported / 0 failures）**、stability 44、large-frame 20、games **38/38**、win-structural **765/765**、remote-selftest 20、x64-selftest ALL CHECKS PASSED、fmt 干净；compile_fail 261 个全部命中已登记类别（无 H0900）。
+- Windows 云端（winsrv，Windows Server 2022）：MinGW-w64 GCC 14-posix 交叉构建 `hydrogen.exe` 1.5.0（8,523,302 B，sha256 `f93cfd14…`；Linux ARM64 4,698,888 B）；host 测试 **62/62**（首次默认 TEMP 下 lesson-5 夹具 exe 被 Defender 误报拦截，改用排除目录 TEMP 后全过，环境问题非回归）；PE 远程套件 **768/768**；`async_basic` Windows 产物在 winsrv 运行输出与 ARM64 金标一致。
+- 发布记录：待 `v1.5.0` 标签发布后回填（npm ^1.5.0 provenance/gitHead/shasum、GitHub Release tarball、CI run）。
 
 ## 1.4.26 M3 首批语言增量 + H 512MiB GC + H x86_64-linux 后端（2027-01-01）
 
