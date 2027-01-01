@@ -33,6 +33,10 @@ struct Asm {
     // (400 bytes) and keep the same base 0x400000, so code addresses written
     // into data/instructions must use this value instead of the constant.
     elf_code_off: Int,
+    // Target selector: 0 = aarch64-linux (native AArch64 emission, default),
+    // 1 = x86_64-linux (a64_finish hands the final AArch64 code buffer to the
+    // x64 translator in hc_x64.hydro, which emits a native x86-64 ELF).
+    x64_mode: Int,
 }
 
 // ---------------------------------------------------------------------------
@@ -661,6 +665,13 @@ fn a64_put64(buf: *mut Array<Int>, off: Int, v: Int) {
 // 0x400000), flags R|X, so the image is a static ET_EXEC with no interpreter
 // and no section headers.
 unsafe fn a64_finish(a: *mut Asm, entry_off: Int) -> String {
+    // x86_64-linux target: the whole frontend/codegen above is shared and emits
+    // the same AArch64 code buffer for both targets; when x64_mode is set the
+    // final AArch64 instruction stream is translated to native x86-64 machine
+    // code and wrapped in an x86-64 ELF64 image by hc_x64.hydro.
+    if (*a).x64_mode != 0 {
+        return x64_finish(a, entry_off)
+    }
     let code_len = (*a).code.len() * 4
     let data = (*a).data
     let data_base = ( (A64_HDR_SIZE + code_len + 7) / 8) * 8

@@ -1,0 +1,17 @@
+fn main() -> Int {
+    let s = "Hello, World"
+    println("{}|{}|{}", s, s.len(), s.slice(7, 12))
+    println("{}", "abc" + "def" + "!")
+    println("{} {} {}", s.contains("World"), s.starts_with("Hell"), s.ends_with("ld"))
+    println("{}", s.to_lower())
+    println("{}", "  padded  ".trim())
+    println("a,b,c".split(",")[1])
+    println("{}", "ha".repeat(3))
+    println("{}", format("x={} y={} z={}", 1, "two", true))
+    println("{}", 12345)
+    println("{}",-9876543210)
+    println("{}", true)
+    let parts = "one two three".split(" ")
+    println("{} {}", parts.len(), parts.join("-"))
+    return 0
+}

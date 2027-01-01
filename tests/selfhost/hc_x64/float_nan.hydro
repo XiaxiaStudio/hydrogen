@@ -1,0 +1,7 @@
+fn main() -> Int {
+    let nan = 0.0 / 0.0
+    let neg = -nan
+    println("{} {} {}", nan, neg, nan == nan)
+    println("{}", Box::new(nan))
+    return 0
+}

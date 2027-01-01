@@ -1,0 +1,10 @@
+fn main() -> Int {
+    let a = AtomicUsize::new(5)
+    println("{} {}", a.load(Ordering::SeqCst), a.fetch_add(3, Ordering::SeqCst))
+    a.store(7, Ordering::SeqCst)
+    println("{} {}", a.load(Ordering::Relaxed), a.compare_exchange(7, 20, Ordering::SeqCst, Ordering::SeqCst).is_ok())
+    let m = Mutex::new(41)
+    let r = m.with(|v: Int| v + 1)
+    println("{}", r)
+    return 0
+}

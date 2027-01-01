@@ -1,0 +1,23 @@
+trait Show {
+    fn show(self) -> String
+}
+struct Dog { name: String }
+struct Cat { name: String, lives: Int }
+impl Show for Dog {
+    fn show(self) -> String { return "dog:" + self.name }
+}
+impl Show for Cat {
+    fn show(self) -> String { return "cat:" + self.name + ":" + str(self.lives) }
+}
+fn describe(x: dyn Show) -> String {
+    return "[" + x.show() + "]"
+}
+fn main() -> Int {
+    let d: dyn Show = Dog { name: "rex" }
+    let c: dyn Show = Cat { name: "mew", lives: 9 }
+    println("{}", describe(d))
+    println("{}", describe(c))
+    let items: Array<dyn Show> = [d, c]
+    for it in items { println("{}", it.show()) }
+    return 0
+}

@@ -1,0 +1,6 @@
+fn main() -> Int {
+    let a = [1, 2, 3]
+    println("before")
+    println("{}", a[5])
+    return 0
+}

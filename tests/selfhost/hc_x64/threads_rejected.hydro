@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let h = spawn(|| { 1 })
+    println("{}", h.__hc_join())
+    return 0
+}

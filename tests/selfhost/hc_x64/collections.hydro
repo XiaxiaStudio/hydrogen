@@ -1,0 +1,22 @@
+fn main() -> Int {
+    var s = Set { 3, 1, 2, 3 }
+    println("{} {} {}", s.len(), s.contains(2), s.contains(9))
+    s.insert(4)
+    s.remove(1)
+    println("{}", s.len())
+    var m = Map { "a": 1, "b": 2 }
+    println("{} {} {}", m["a"], m.len(), m.contains_key("b"))
+    m["c"] = 3
+    m["a"] = 10
+    println("{} {}", m["a"], m.len())
+    let a = [1, 2, 3, 4, 5, 6]
+    let evens = a.iter().filter(|x: Int| x % 2 == 0).map(|x: Int| x * 10).collect()
+    var out: Array<String> = []
+    for x in evens { out.push(str(x)) }
+    println("{}", out.join(" "))
+    println("{} {}", a.iter().count(), a.iter().any(|x: Int| x > 5))
+    var acc = ""
+    for x in 1..=3 { acc += str(x) }
+    println("{}", acc)
+    return 0
+}

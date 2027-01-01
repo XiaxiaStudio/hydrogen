@@ -1,0 +1,29 @@
+fn sum(a: Array<Int>) -> Int {
+    var s = 0
+    for v in a { s += v }
+    return s
+}
+fn make(n: Int) -> Array<Int> {
+    var out: Array<Int> = []
+    var i = 0
+    while i < n {
+        out.push(i * i)
+        i += 1
+    }
+    return out
+}
+fn main() -> Int {
+    var a = [5, 3, 1, 4, 2]
+    a.sort()
+    println("{}", sum(a))
+    var b = make(6)
+    println("{} {}", b.len(), b[5])
+    b[2] = 100
+    println("{} {}", b[2], b.pop())
+    let c = b.slice(1, 4)
+    println("{}", sum(c))
+    let nested = [ [1, 2], [3, 4, 5]]
+    println("{} {}", nested[0][1], nested[1][2])
+    println("{} {}", a.len(), a.is_empty())
+    return 0
+}

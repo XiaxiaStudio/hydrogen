@@ -823,6 +823,7 @@
 
 import "parser.hydro"
 import "a64.hydro"
+import "hc_x64.hydro"
 import "hc_rt.hydro"
 import "hc_runtime_src.hydro"
 import "hc_layout.hydro"
@@ -29264,6 +29265,10 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
         fe_i += 1
     }
     if first_extern_fi >= 0 {
+        if (*c).asm.x64_mode != 0 {
+            hc_fail_node(c, (*c).fn_nodes[first_extern_fi], "x86_64-linux target does not support extern \"C\" FFI in this compiler build (use aarch64-linux)")
+            return false
+        }
         if (*c).include_count == 0 {
             hc_fail_node(c, (*c).fn_nodes[first_extern_fi], "extern function '" + (*c).fn_names[first_extern_fi] + "' requires at least one header (use --include <header> or [ffi] includes in hydrogen.toml)")
             return false
@@ -30757,7 +30762,7 @@ fn hc_cli_emit_error(file_path: String, line: Int, col: Int, msg: String, json_m
     hc_cli_diag(file_path, line, col, "H0900", "内部或未分类错误", msg, "internal or uncategorized error; report with a minimal repro", json_mode)
 }
 
-fn hc_cli_execute(bin_path: String, run_args: Array<String>) -> Int {
+fn hc_cli_execute(bin_path: String, run_args: Array<String>, qemu: String) -> Int {
     let err_path = bin_path + ".err"
     let rc_path = bin_path + ".rc"
     match write_file(err_path, "") {
@@ -30770,6 +30775,11 @@ fn hc_cli_execute(bin_path: String, run_args: Array<String>) -> Int {
     }
     let script = "bin=\"$1\"; err=\"$2\"; rcfile=\"$3\"; shift 3; \"$bin\" \"$@\" 2>\"$err\"; echo $? > \"$rcfile\""
     var shargs: Array<String> = ["-c", script, "sh", bin_path, err_path, rc_path]
+    if qemu != "" {
+        // x86_64-linux target on a non-x86-64 host: run through $HYDROGEN_QEMU.
+        let qscript = "q=\"$1\"; bin=\"$2\"; err=\"$3\"; rcfile=\"$4\"; shift 4; \"$q\" \"$bin\" \"$@\" 2>\"$err\"; echo $? > \"$rcfile\""
+        shargs = ["-c", qscript, "sh", qemu, bin_path, err_path, rc_path]
+    }
     var ai = 0
     while ai < run_args.len() {
         shargs.push(run_args[ai])
@@ -36088,6 +36098,20 @@ fn main() -> Int {
     // behavior. The H compiler used for self-hosting already emits it later;
     // this guard is only observable to the bootstrap assembler.
     if argv.len() < 0 {
+        // Early references for every function that indexes an Array<Bool>:
+        // the reference bootstrap assembler encodes those bounds checks with
+        // conditional branches to the shared h_rt_panic_oob stub, whose +-1 MiB
+        // range must cover these functions. Placing them first keeps them
+        // closest to the stub even as the compiler grows (x86_64 backend).
+        let _bo6 = hc_cli_fmt_format("")
+        let _fk: Array<TokKind> = []
+        let _ft: Array<String> = []
+        let _bo7 = hc_fmt_compute_layout(_fk, _ft)
+        let _bo1 = unsafe { hc_emit_call(0 as *mut Compiler, 0, 0) }
+        let _bo2 = unsafe { hc_instantiate_gstruct(0 as *mut Compiler, 0, [], 0, 0) }
+        let _bo3 = unsafe { hc_emit_field_assign(0 as *mut Compiler, 0, "") }
+        let _bo4 = hc_cli_ver_cmp( [], [])
+        let _bo5 = unsafe { hc_build(0 as *mut Compiler) }
         let _cli_fmt_early = hc_cli_cmd_fmt(argv)
         let _peek_early = unsafe { hc_peek_expr_type(0 as *mut Compiler, 0) }
         let _b0 = unsafe { hc_c_fn_is_method(0 as *mut Compiler, 0) }
@@ -36388,8 +36412,9 @@ fn main() -> Int {
         return 1
     }
     let target_native = target == "auto" || target == "host" || target == "aarch64" || target == "arm64" || target == "aarch64-linux"
-    if mode != 2 && !target_native {
-        eprintln("hydrogen: error: target '{}' is not supported by this compiler build (only aarch64-linux)", target)
+    let target_x64 = target == "x86_64" || target == "x86-64" || target == "x64" || target == "x86_64-linux"
+    if mode != 2 && !target_native && !target_x64 {
+        eprintln("hydrogen: error: target '{}' is not supported by this compiler build (supported: aarch64-linux, x86_64-linux)", target)
         return 1
     }
     if mode == 1 || mode == 0 {
@@ -36516,6 +36541,10 @@ fn main() -> Int {
     if hc_source_uses_threads(merged) {
         use_threads = 1
     }
+    if mode != 2 && target_x64 && use_threads != 0 && hc_source_uses_thread_api(merged) {
+        eprintln("hydrogen: error: target 'x86_64-linux' does not support threads/channels yet (spawn, Channel, JoinHandle)")
+        return 1
+    }
     var use_json = false
     if !base_only && hc_source_uses_json(merged) {
         use_json = true
@@ -36553,7 +36582,11 @@ fn main() -> Int {
     if base_only {
         merged += HC_RUNTIME_BOOT_SRC
     } else {
-        merged += HC_RUNTIME_SRC
+        var base_rt = HC_RUNTIME_SRC
+        if target_x64 {
+            base_rt = hc_x64_patch_runtime_src(base_rt)
+        }
+        merged += base_rt
         merged += "\n"
         var ext_src = HC_RUNTIME_EXT_SRC
         if hc_source_uses_dyn(merged) {
@@ -36584,7 +36617,11 @@ fn main() -> Int {
         }
         if use_host {
             merged += "\n"
-            merged += HC_RUNTIME_EXT_HOST_SRC
+            if target_x64 {
+                merged += hc_x64_patch_host_src(HC_RUNTIME_EXT_HOST_SRC)
+            } else {
+                merged += HC_RUNTIME_EXT_HOST_SRC
+            }
         }
     }
     merged += "\n"
@@ -36618,7 +36655,7 @@ fn main() -> Int {
     let all_link_libs = hc_cli_concat_arrays(link_libs, project_libs)
     let all_ffi_abi = hc_cli_concat_arrays(project_abis, ffi_abi_specs)
     var comp = Compiler {
-        asm: Asm { code: [], data: "", ref_pos: [], ref_off: [], ref_reg: [], elf_code_off: A64_HDR_SIZE },
+        asm: Asm { code: [], data: "", ref_pos: [], ref_off: [], ref_reg: [], elf_code_off: A64_HDR_SIZE, x64_mode: 0 },
         arena: out.arena,
         root: out.root,
         panic_handler_fidx: -1,
@@ -36947,6 +36984,9 @@ fn main() -> Int {
         elf: "",
     }
     let cp = addr_of_mut(comp)
+    if target_x64 && mode != 2 {
+        unsafe { (*cp).asm.x64_mode = 1 }
+    }
     let ok = unsafe { hc_build(cp) }
     if !ok || unsafe { (*cp).failed } {
         let line = unsafe { (*cp).err_line }
@@ -36987,12 +37027,38 @@ fn main() -> Int {
     }
     // H has no chmod builtin. Best-effort set the executable bit on the output
     // we just wrote so it can be run directly; failure here is non-fatal.
+    // Fall back to absolute chmod paths so builds still produce executable
+    // files when PATH is minimal (e.g. PATH=/nonexistent in x64 test harnesses).
     match exec("chmod", ["755", output]) {
         Result::Ok(_) => {}
-        Result::Err(_) => {}
+        Result::Err(_) => {
+            match exec("/bin/chmod", ["755", output]) {
+                Result::Ok(_) => {}
+                Result::Err(_) => {
+                    match exec("/usr/bin/chmod", ["755", output]) {
+                        Result::Ok(_) => {}
+                        Result::Err(_) => {}
+                    }
+                }
+            }
+        }
     }
     if mode == 3 {
-        return hc_cli_execute(output, run_args)
+        if target_x64 {
+            var qemu = ""
+            match env("HYDROGEN_QEMU") {
+                Option::Some(q) => {
+                    qemu = q
+                }
+                Option::None => {}
+            }
+            if qemu == "" {
+                eprintln("hydrogen: error: cannot run x86_64-linux binary '{}' on this host: set HYDROGEN_QEMU to a qemu-x86_64 executable", output)
+                return 1
+            }
+            return hc_cli_execute(output, run_args, qemu)
+        }
+        return hc_cli_execute(output, run_args, "")
     }
     if mode == 1 {
         println("built {}", output)

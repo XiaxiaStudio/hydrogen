@@ -1,0 +1,10 @@
+fn main() -> Int {
+    let a = args()
+    println("n={} first={}", a.len(), a[1])
+    let line = read_line()
+    match line {
+        Option::Some(s) => { println("line={}", s.trim()) }
+        Option::None => { println("none") }
+    }
+    return 0
+}

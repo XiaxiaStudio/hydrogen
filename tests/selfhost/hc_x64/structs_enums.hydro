@@ -1,0 +1,39 @@
+struct Point { x: Int, y: Int }
+enum Shape {
+    Circle(Int),
+    Rect(Int, Int),
+    Empty,
+}
+fn area(s: Shape) -> Int {
+    match s {
+        Shape::Circle(r) => { return 3 * r * r }
+        Shape::Rect(w, h) => { return w * h }
+        Shape::Empty => { return 0 }
+    }
+}
+fn checked(v: Int) -> Result<Int, String> {
+    if v < 0 { return Result::Err("negative") }
+    return Result::Ok(v * 2)
+}
+fn use_checked(v: Int) -> Result<Int, String> {
+    let r = checked(v)?
+    return Result::Ok(r + 1)
+}
+fn main() -> Int {
+    let p = Point { x: 3, y: 4 }
+    println("{} {} {}", p.x, p.y, p.x + p.y)
+    println("{} {} {}", area(Shape::Rect(5, 6)), area(Shape::Circle(2)), area(Shape::Empty))
+    match use_checked(5) {
+        Result::Ok(v) => { println("ok {}", v) }
+        Result::Err(e) => { println("err {}", e) }
+    }
+    match use_checked(-1) {
+        Result::Ok(v) => { println("ok {}", v) }
+        Result::Err(e) => { println("err {}", e) }
+    }
+    let o: Option<Int> = Option::Some(9)
+    println("{} {}", o.is_some(), o.unwrap_or(0))
+    let n: Option<Int> = Option::None
+    println("{} {}", n.is_none(), n.unwrap_or(7))
+    return 0
+}

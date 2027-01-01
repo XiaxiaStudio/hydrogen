@@ -1,0 +1,24 @@
+fn main() -> Int {
+    let a = 17
+    let b = 5
+    println("{} {} {} {} {}", a + b, a - b, a * b, a / b, a % b)
+    println("{} {} {} {} {}",-a,~a, a << 3, a >> 2, a & b)
+    println("{} {} {}", a | b, a ^ b, a / -b)
+    println("{} {}", true && false, true || false)
+    println("{} {} {} {} {}", a < b, a <= 17, a > b, a >= 17, b > a)
+    let big = 9223372036854775807
+    let minv = -9223372036854775807 - 1
+    println("{} {} {}", big, minv, minv / -1)
+    var x = 10
+    x += 5
+    x -= 3
+    x *= 4
+    x /= 6
+    x %= 5
+    x <<= 4
+    x |= 1
+    x &= 30
+    x ^= 3
+    println("{}", x)
+    return 3
+}

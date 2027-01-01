@@ -1,0 +1,12 @@
+fn main() -> Int {
+    println("{} {} {} {}", 1.5 + 2.25, 5.0 - 0.5, 2.5 * 4.0, 7.0 / 2.0)
+    println("{} {} {} {}", 3.0 == 3.0, 3.0 != 4.0, 2.5 < 3.0, 2.5 >= 3.0)
+    println("{} {} {} {}", floor(2.7), ceil(2.1), round(2.5), round(-2.5))
+    println("{} {} {}", sqrt(9.0), abs(-3.5), min(2.5, 7.5))
+    println("{} {}", 5.5 % 2.0, max(2.5, 7.5))
+    println("{} {} {}", 1.0 / 0.0,-1.0 / 0.0, 0.0 / 0.0)
+    let f = 3.75
+    println("{} {}", int(f), f.to_int())
+    println("{} {}", float(4), 4.to_float() + 0.5)
+    return 0
+}

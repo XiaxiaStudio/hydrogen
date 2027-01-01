@@ -1,0 +1,26 @@
+struct Box2<T> { value: T }
+fn twice<T>(x: T) -> T { return x }
+fn apply(f: fn (Int) -> Int, x: Int) -> Int { return f(x) }
+struct Counter { n: Int }
+impl Counter {
+    fn bump(self, by: Int) -> Int { return self.n + by }
+}
+fn main() -> Int {
+    let f = |x: Int| x * 2
+    let g = |x: Int| x + 1
+    println("{} {}", f(21), g(41))
+    println("{} {}", apply(f, 10), apply(g, 10))
+    let add = |a: Int, b: Int| a + b
+    println("{}", add(20, 22))
+    println("{}", twice(99))
+    let b = Box2 { value: "boxed" }
+    println("{}", b.value)
+    let c = Counter { n: 5 }
+    println("{}", c.bump(7))
+    let arr = [1, 2, 3, 4, 5]
+    let mapped = arr.map(|x: Int| x * x)
+    let filtered = mapped.filter(|x: Int| x > 10)
+    let total = filtered.reduce(0, |acc: Int, x: Int| acc + x)
+    println("{}", total)
+    return 0
+}

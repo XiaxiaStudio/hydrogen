@@ -1,0 +1,2034 @@
+// Hydrogen self-hosted compiler: x86_64-linux backend.
+//
+// Design: the whole H frontend and native code generator is shared with the
+// aarch64-linux target and emits its usual AArch64 instruction stream into
+// Asm.code. When Asm.x64_mode is set, a64_finish hands the final (already
+// patched) AArch64 code buffer to x64_finish below, which
+//   1. decodes every emitted AArch64 instruction (the closed set in a64.hydro),
+//   2. translates it to x86-64 machine code that keeps the AArch64 virtual
+//      register file (x0..x31, d0..d31) in a fixed context page in the data
+//      segment and uses the real x86-64 stack only for call/return addresses,
+//   3. translates Linux syscalls (AArch64 numbers/register order -> x86-64) in
+//      a small runtime bridge emitted ahead of the translated code, and
+//   4. wraps the result in a static x86_64-linux ELF64 image (ET_EXEC, two
+//      PT_LOAD segments: RX code at 0x400000, RW data at 0x2000000 whose BSS
+//      tail is the dedicated 4 MiB hardware call stack).
+//
+// No external assembler/linker is involved. This keeps aarch64-linux output
+// byte-for-byte unchanged and leaves the shared frontend/codegen untouched.
+
+// ---------------------------------------------------------------------------
+// ELF / memory layout constants
+// ---------------------------------------------------------------------------
+const X64_CODE_PAGE = 0x400000 // vaddr of file offset 0 (ELF header)
+const X64_CODE_BASE = 0x401000 // vaddr of the first code byte (file off 0x1000)
+const X64_DATA_PAGE = 0x2000000 // vaddr of the context page
+const X64_DATA_BASE = 0x2001000 // vaddr of the literal data pool
+const X64_CTX_BASE = 0x2000000 // virtual register file base
+const X64_FP_BASE = 0x2000100 // d0..d31
+const X64_FLAG_A = 0x2000200 // last comparison left operand (transformed for fcmp)
+const X64_FLAG_B = 0x2000208 // last comparison right operand
+const X64_TPIDR = 0x2000210 // emulated TPIDR_EL0
+const X64_EXCL_ADDR = 0x2000218 // exclusive monitor address
+const X64_EXCL_VAL = 0x2000220 // exclusive monitor expected value
+// The dedicated hardware call stack is the BSS tail of the RW data segment:
+// it starts at the page after the literal pool and is 4 MiB long. Its top is
+// computed in x64_finish once the data length is known.
+const X64_STACK_SIZE = 0x400000
+
+// x86-64 register numbers used internally.
+const X64_RAX = 0
+const X64_RCX = 1
+const X64_RDX = 2
+const X64_RBX = 3
+const X64_RSP = 4
+const X64_RBP = 5
+const X64_RSI = 6
+const X64_RDI = 7
+const X64_R8 = 8
+const X64_R9 = 9
+const X64_R10 = 10
+const X64_R11 = 11
+const X64_R12 = 12
+
+// Decoded instruction kinds.
+const XK_BAD = 0
+const XK_NOP = 1
+const XK_MOVZ = 2
+const XK_MOVK = 3
+const XK_MOVABS = 4
+const XK_SXTW = 5
+const XK_UXTW = 6
+const XK_ADD = 7
+const XK_SUB = 8
+const XK_ADD_SP = 9
+const XK_SUB_SP = 10
+const XK_ADD_IMM = 11
+const XK_SUB_IMM = 12
+const XK_MUL = 13
+const XK_SDIV = 14
+const XK_UDIV = 15
+const XK_MSUB = 16
+const XK_MVN = 17
+const XK_AND = 18
+const XK_ORR = 19
+const XK_EOR = 20
+const XK_LSLV = 21
+const XK_ASRV = 22
+const XK_LSRV = 23
+const XK_LSR_IMM = 24
+const XK_LSL_IMM = 25
+const XK_CLZ = 26
+const XK_CSEL = 27
+const XK_CSET = 28
+const XK_FMOV_DX = 29
+const XK_FMOV_XD = 30
+const XK_FADD = 31
+const XK_FSUB = 32
+const XK_FMUL = 33
+const XK_FDIV = 34
+const XK_FMSUB = 35
+const XK_FNEG = 36
+const XK_FABS = 37
+const XK_FSQRT = 38
+const XK_FCMP = 39
+const XK_SCVTF = 40
+const XK_FCVTZS = 41
+const XK_FRINTA = 42
+const XK_FRINTM = 43
+const XK_FRINTP = 44
+const XK_FRINTZ = 45
+const XK_CMP = 46
+const XK_CMP_IMM = 47
+const XK_LDUR = 48
+const XK_STUR = 49
+const XK_LDR = 50
+const XK_STR = 51
+const XK_STRB = 52
+const XK_LDRB = 53
+const XK_STP_PRE = 54
+const XK_LDP_POST = 55
+const XK_STR_PRE_SP = 56
+const XK_LDR_POST_SP = 57
+const XK_SVC = 58
+const XK_RET = 59
+const XK_MRS = 60
+const XK_MSR = 61
+const XK_LDAXR = 62
+const XK_STLXR = 63
+const XK_LDAR = 64
+const XK_STLR = 65
+const XK_CLREX = 66
+const XK_YIELD = 67
+const XK_DMB = 68
+const XK_B = 69
+const XK_BL = 70
+const XK_BLR = 71
+const XK_CBZ = 72
+const XK_CBNZ = 73
+const XK_BCOND = 74
+
+// AArch64 syscall number -> x86-64 syscall number. Only the numbers used by
+// the embedded runtime and common H host builtins are listed; anything else
+// returns -ENOSYS from the bridge. Linux syscall arguments are identical in
+// order for all mapped calls (the bridge only reorders registers). AArch64 and
+// x86-64 share the same ABI for these; newfstatat(79) needs a struct stat
+// conversion which the bridge handles specially.
+const X64_MAP_A64 = [17, 23, 24, 25, 34, 35, 48, 49, 52, 53, 56, 57, 59, 61, 62, 63, 64, 73, 78, 79, 80, 93, 94, 96, 98, 101, 113, 124, 129, 134, 160, 172, 173, 174, 175, 176, 177, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 214, 215, 220, 221, 222, 226, 260]
+const X64_MAP_X86 = [79, 32, 292, 72, 258, 263, 269, 80, 91, 268, 257, 3, 293, 217, 8, 0, 1, 271, 267, 262, 5, 60, 231, 218, 202, 35, 228, 24, 62, 13, 63, 39, 110, 102, 107, 104, 108, 41, 53, 49, 50, 43, 42, 51, 52, 44, 45, 54, 55, 48, 46, 47, 12, 11, 56, 59, 9, 10, 61]
+
+// ---------------------------------------------------------------------------
+// Low-level byte / x86-64 instruction emission
+// ---------------------------------------------------------------------------
+unsafe fn x64_eb(out: *mut Array<Int>, v: Int) {
+    (*out).push(v & 255)
+}
+
+unsafe fn x64_eb32(out: *mut Array<Int>, v: Int) {
+    (*out).push(v & 255)
+    (*out).push( (v >> 8) & 255)
+    (*out).push( (v >> 16) & 255)
+    (*out).push( (v >> 24) & 255)
+}
+
+unsafe fn x64_eb64(out: *mut Array<Int>, v: Int) {
+    var i = 0
+    while i < 8 {
+        (*out).push( (v >>(i * 8)) & 255)
+        i += 1
+    }
+}
+
+unsafe fn x64_rex(out: *mut Array<Int>, w: Int, r: Int, x: Int, b: Int) {
+    let v = 0x40 | (w << 3) | (r << 2) | (x << 1) | b
+    if v != 0x40 {
+        (*out).push(v)
+    }
+}
+
+// mov r64, [abs32]
+unsafe fn x64_mov_abs_to_reg(out: *mut Array<Int>, dst: Int, addr: Int) {
+    var r = 0
+    if dst >= 8 {
+        r = 1
+    }
+    x64_rex(out, 1, r, 0, 0)
+    x64_eb(out, 0x8B)
+    x64_eb(out, ( (dst & 7) << 3) | 4)
+    x64_eb(out, 0x25)
+    x64_eb32(out, addr)
+}
+
+// mov [abs32], r64
+unsafe fn x64_mov_reg_to_abs(out: *mut Array<Int>, src: Int, addr: Int) {
+    var r = 0
+    if src >= 8 {
+        r = 1
+    }
+    x64_rex(out, 1, r, 0, 0)
+    x64_eb(out, 0x89)
+    x64_eb(out, ( (src & 7) << 3) | 4)
+    x64_eb(out, 0x25)
+    x64_eb32(out, addr)
+}
+
+// movabs r64, imm64
+unsafe fn x64_movabs(out: *mut Array<Int>, dst: Int, imm: Int) {
+    var b = 0
+    if dst >= 8 {
+        b = 1
+    }
+    x64_rex(out, 1, 0, 0, b)
+    x64_eb(out, 0xB8 + (dst & 7))
+    x64_eb64(out, imm)
+}
+
+// mov r64, r64
+unsafe fn x64_mov_rr(out: *mut Array<Int>, dst: Int, src: Int) {
+    var r = 0
+    var b = 0
+    if src >= 8 { r = 1 }
+    if dst >= 8 { b = 1 }
+    x64_rex(out, 1, r, 0, b)
+    x64_eb(out, 0x89)
+    x64_eb(out, 0xC0 | ( (src & 7) << 3) | (dst & 7))
+}
+
+// xor r32, r32 (zero-extends to 64 bits)
+unsafe fn x64_zero(out: *mut Array<Int>, reg: Int) {
+    var b = 0
+    if reg >= 8 { b = 1 }
+    x64_rex(out, 0, 0, 0, b)
+    x64_eb(out, 0x31)
+    x64_eb(out, 0xC0 | ( (reg & 7) << 3) | (reg & 7))
+}
+
+// mov r32, r32 (zero-extends to 64 bits)
+unsafe fn x64_mov32(out: *mut Array<Int>, dst: Int, src: Int) {
+    var r = 0
+    var b = 0
+    if src >= 8 { r = 1 }
+    if dst >= 8 { b = 1 }
+    x64_rex(out, 0, r, 0, b)
+    x64_eb(out, 0x89)
+    x64_eb(out, 0xC0 | ( (src & 7) << 3) | (dst & 7))
+}
+
+// ALU r64, r64: op is the x86 opcode (0x01 add, 0x29 sub, 0x21 and, 0x09 or,
+// 0x31 xor, 0x39 cmp, 0x85 test). dst is r/m, src is reg.
+unsafe fn x64_alu_rr(out: *mut Array<Int>, op: Int, dst: Int, src: Int) {
+    var r = 0
+    var b = 0
+    if src >= 8 { r = 1 }
+    if dst >= 8 { b = 1 }
+    x64_rex(out, 1, r, 0, b)
+    x64_eb(out, op)
+    x64_eb(out, 0xC0 | ( (src & 7) << 3) | (dst & 7))
+}
+
+// ALU r64, imm32 (sign-extended): 81 /ext id. ext: 0 add, 1 or, 4 and, 5 sub,
+// 6 xor, 7 cmp.
+unsafe fn x64_alu_ri(out: *mut Array<Int>, ext: Int, dst: Int, imm: Int) {
+    var b = 0
+    if dst >= 8 { b = 1 }
+    x64_rex(out, 1, 0, 0, b)
+    x64_eb(out, 0x81)
+    x64_eb(out, 0xC0 | (ext << 3) | (dst & 7))
+    x64_eb32(out, imm)
+}
+
+// shift r64 by cl: ext 4 shl, 5 shr, 7 sar.
+unsafe fn x64_shift_cl(out: *mut Array<Int>, ext: Int, dst: Int) {
+    var b = 0
+    if dst >= 8 { b = 1 }
+    x64_rex(out, 1, 0, 0, b)
+    x64_eb(out, 0xD3)
+    x64_eb(out, 0xC0 | (ext << 3) | (dst & 7))
+}
+
+// shift r64 by imm8.
+unsafe fn x64_shift_imm(out: *mut Array<Int>, ext: Int, dst: Int, imm: Int) {
+    var b = 0
+    if dst >= 8 { b = 1 }
+    x64_rex(out, 1, 0, 0, b)
+    x64_eb(out, 0xC1)
+    x64_eb(out, 0xC0 | (ext << 3) | (dst & 7))
+    x64_eb(out, imm & 63)
+}
+
+// unary r64: ext 2 not, 3 neg, 4 mul, 6 div, 7 idiv.
+unsafe fn x64_unary(out: *mut Array<Int>, ext: Int, dst: Int) {
+    var b = 0
+    if dst >= 8 { b = 1 }
+    x64_rex(out, 1, 0, 0, b)
+    x64_eb(out, 0xF7)
+    x64_eb(out, 0xC0 | (ext << 3) | (dst & 7))
+}
+
+// imul dst, src (dst = dst * src, low 64 bits)
+unsafe fn x64_imul_rr(out: *mut Array<Int>, dst: Int, src: Int) {
+    var r = 0
+    var b = 0
+    if dst >= 8 { r = 1 }
+    if src >= 8 { b = 1 }
+    x64_rex(out, 1, r, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0xAF)
+    x64_eb(out, 0xC0 | ( (dst & 7) << 3) | (src & 7))
+}
+
+// setcc al/cl/dl (cc = x86 condition code 0..15)
+unsafe fn x64_setcc(out: *mut Array<Int>, cc: Int, reg8: Int) {
+    var b = 0
+    if reg8 >= 8 { b = 1 }
+    x64_rex(out, 0, 0, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x90 + cc)
+    x64_eb(out, 0xC0 | (reg8 & 7))
+}
+
+// movzx r32, r8 (source/dest al/cl/dl or r8b)
+unsafe fn x64_movzx8(out: *mut Array<Int>, dst: Int, src: Int) {
+    var r = 0
+    var b = 0
+    if dst >= 8 { r = 1 }
+    if src >= 8 { b = 1 }
+    x64_rex(out, 0, r, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0xB6)
+    x64_eb(out, 0xC0 | ( (dst & 7) << 3) | (src & 7))
+}
+
+// cmovcc dst, src
+unsafe fn x64_cmovcc(out: *mut Array<Int>, cc: Int, dst: Int, src: Int) {
+    var r = 0
+    var b = 0
+    if dst >= 8 { r = 1 }
+    if src >= 8 { b = 1 }
+    x64_rex(out, 1, r, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x40 + cc)
+    x64_eb(out, 0xC0 | ( (dst & 7) << 3) | (src & 7))
+}
+
+// movsxd r64, r/m32
+unsafe fn x64_movsxd(out: *mut Array<Int>, dst: Int, src: Int) {
+    var r = 0
+    var b = 0
+    if dst >= 8 { r = 1 }
+    if src >= 8 { b = 1 }
+    x64_rex(out, 1, r, 0, b)
+    x64_eb(out, 0x63)
+    x64_eb(out, 0xC0 | ( (dst & 7) << 3) | (src & 7))
+}
+
+// bsr dst, src
+unsafe fn x64_bsr(out: *mut Array<Int>, dst: Int, src: Int) {
+    var r = 0
+    var b = 0
+    if dst >= 8 { r = 1 }
+    if src >= 8 { b = 1 }
+    x64_rex(out, 1, r, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0xBD)
+    x64_eb(out, 0xC0 | ( (dst & 7) << 3) | (src & 7))
+}
+
+// btc/btr r64, imm8: ext 7 btc, 6 btr.
+unsafe fn x64_bit_imm(out: *mut Array<Int>, ext: Int, dst: Int, imm: Int) {
+    var b = 0
+    if dst >= 8 { b = 1 }
+    x64_rex(out, 1, 0, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0xBA)
+    x64_eb(out, 0xC0 | (ext << 3) | (dst & 7))
+    x64_eb(out, imm & 63)
+}
+
+// jcc rel32 (placeholder emitter returning the start position; rel32 at pos+2)
+unsafe fn x64_jcc_ph(out: *mut Array<Int>, cc: Int) -> Int {
+    let p = (*out).len()
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x80 + cc)
+    x64_eb32(out, 0)
+    return p
+}
+
+// jmp rel32 placeholder; rel32 at pos+1
+unsafe fn x64_jmp_ph(out: *mut Array<Int>) -> Int {
+    let p = (*out).len()
+    x64_eb(out, 0xE9)
+    x64_eb32(out, 0)
+    return p
+}
+
+unsafe fn x64_patch_jcc(out: *mut Array<Int>, pos: Int, target: Int) {
+    let rel = target - (pos + 6)
+    (*out)[pos + 2] = rel & 255
+    (*out)[pos + 3] = (rel >> 8) & 255
+    (*out)[pos + 4] = (rel >> 16) & 255
+    (*out)[pos + 5] = (rel >> 24) & 255
+}
+
+unsafe fn x64_patch_jmp(out: *mut Array<Int>, pos: Int, target: Int) {
+    let rel = target - (pos + 5)
+    (*out)[pos + 1] = rel & 255
+    (*out)[pos + 2] = (rel >> 8) & 255
+    (*out)[pos + 3] = (rel >> 16) & 255
+    (*out)[pos + 4] = (rel >> 24) & 255
+}
+
+// call r64
+unsafe fn x64_call_reg(out: *mut Array<Int>, reg: Int) {
+    var b = 0
+    if reg >= 8 { b = 1 }
+    x64_rex(out, 0, 0, 0, b)
+    x64_eb(out, 0xFF)
+    x64_eb(out, 0xD0 | (reg & 7))
+}
+
+// mov reg, [base + disp]
+unsafe fn x64_load_m(out: *mut Array<Int>, dst: Int, base: Int, disp: Int) {
+    var r = 0
+    var b = 0
+    if dst >= 8 { r = 1 }
+    if base >= 8 { b = 1 }
+    x64_rex(out, 1, r, 0, b)
+    x64_eb(out, 0x8B)
+    if disp == 0 {
+        x64_eb(out, ( (dst & 7) << 3) | (base & 7))
+    } else if disp >= -128 && disp <= 127 {
+        x64_eb(out, 0x40 | ( (dst & 7) << 3) | (base & 7))
+        x64_eb(out, disp & 255)
+    } else {
+        x64_eb(out, 0x80 | ( (dst & 7) << 3) | (base & 7))
+        x64_eb32(out, disp)
+    }
+}
+
+// mov [base + disp], reg
+unsafe fn x64_store_m(out: *mut Array<Int>, base: Int, src: Int, disp: Int) {
+    var r = 0
+    var b = 0
+    if src >= 8 { r = 1 }
+    if base >= 8 { b = 1 }
+    x64_rex(out, 1, r, 0, b)
+    x64_eb(out, 0x89)
+    if disp == 0 {
+        x64_eb(out, ( (src & 7) << 3) | (base & 7))
+    } else if disp >= -128 && disp <= 127 {
+        x64_eb(out, 0x40 | ( (src & 7) << 3) | (base & 7))
+        x64_eb(out, disp & 255)
+    } else {
+        x64_eb(out, 0x80 | ( (src & 7) << 3) | (base & 7))
+        x64_eb32(out, disp)
+    }
+}
+
+// movzx ecx, byte [base + disp] (zero-extends into rcx)
+unsafe fn x64_loadb_m(out: *mut Array<Int>, dst: Int, base: Int, disp: Int) {
+    var r = 0
+    var b = 0
+    if dst >= 8 { r = 1 }
+    if base >= 8 { b = 1 }
+    x64_rex(out, 0, r, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0xB6)
+    if disp == 0 {
+        x64_eb(out, ( (dst & 7) << 3) | (base & 7))
+    } else {
+        x64_eb(out, 0x40 | ( (dst & 7) << 3) | (base & 7))
+        x64_eb(out, disp & 255)
+    }
+}
+
+// mov [base + disp], cl
+unsafe fn x64_storeb_m(out: *mut Array<Int>, base: Int, src: Int, disp: Int) {
+    var r = 0
+    var b = 0
+    if src >= 8 { r = 1 }
+    if base >= 8 { b = 1 }
+    x64_rex(out, 0, r, 0, b)
+    x64_eb(out, 0x88)
+    if disp == 0 {
+        x64_eb(out, ( (src & 7) << 3) | (base & 7))
+    } else {
+        x64_eb(out, 0x40 | ( (src & 7) << 3) | (base & 7))
+        x64_eb(out, disp & 255)
+    }
+}
+
+// SSE helpers
+unsafe fn x64_sse_load(xmm: Int, addr: Int, out: *mut Array<Int>) {
+    x64_eb(out, 0xF2)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x10)
+    x64_eb(out, ( (xmm & 7) << 3) | 4)
+    x64_eb(out, 0x25)
+    x64_eb32(out, addr)
+}
+
+unsafe fn x64_sse_store(out: *mut Array<Int>, xmm: Int, addr: Int) {
+    x64_eb(out, 0xF2)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x11)
+    x64_eb(out, ( (xmm & 7) << 3) | 4)
+    x64_eb(out, 0x25)
+    x64_eb32(out, addr)
+}
+
+// scalar double op: op 0x58 add, 0x5C sub, 0x59 mul, 0x5E div
+unsafe fn x64_sse_op(out: *mut Array<Int>, op: Int, dst: Int, src: Int) {
+    x64_eb(out, 0xF2)
+    x64_eb(out, 0x0F)
+    x64_eb(out, op)
+    x64_eb(out, 0xC0 | ( (dst & 7) << 3) | (src & 7))
+}
+
+// ucomisd xmm0, xmm1 (64-bit doubles)
+unsafe fn x64_ucomisd(out: *mut Array<Int>) {
+    x64_eb(out, 0x66)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x2E)
+    x64_eb(out, 0xC1)
+}
+
+// roundsd xmm0, xmm0, imm
+unsafe fn x64_roundsd0(out: *mut Array<Int>, imm: Int) {
+    x64_eb(out, 0x66)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x3A)
+    x64_eb(out, 0x0B)
+    x64_eb(out, 0xC0)
+    x64_eb(out, imm)
+}
+
+// roundsd xmm_dst, xmm_src, imm
+unsafe fn x64_roundsd_xmm(out: *mut Array<Int>, dst: Int, src: Int, imm: Int) {
+    x64_eb(out, 0x66)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x3A)
+    x64_eb(out, 0x0B)
+    x64_eb(out, 0xC0 | ( (dst & 7) << 3) | (src & 7))
+    x64_eb(out, imm)
+}
+
+// movq xmm, r64
+unsafe fn x64_movq_xr(out: *mut Array<Int>, xmm: Int, r: Int) {
+    x64_eb(out, 0x66)
+    var b = 0
+    if r >= 8 { b = 1 }
+    x64_rex(out, 1, 0, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x6E)
+    x64_eb(out, 0xC0 | ( (xmm & 7) << 3) | (r & 7))
+}
+
+// movq r64, xmm
+unsafe fn x64_movq_rx(out: *mut Array<Int>, r: Int, xmm: Int) {
+    x64_eb(out, 0x66)
+    var b = 0
+    if r >= 8 { b = 1 }
+    x64_rex(out, 1, 0, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x7E)
+    x64_eb(out, 0xC0 | ( (xmm & 7) << 3) | (r & 7))
+}
+
+// ---------------------------------------------------------------------------
+// Virtual register file access
+// ---------------------------------------------------------------------------
+// x0..x31 live at X64_CTX_BASE + 8*reg (x31 is SP); d0..d31 at X64_FP_BASE.
+unsafe fn x64_ld_v(out: *mut Array<Int>, xr: Int, vr: Int) {
+    x64_mov_abs_to_reg(out, xr, X64_CTX_BASE + vr * 8)
+}
+
+unsafe fn x64_st_v(out: *mut Array<Int>, vr: Int, xr: Int) {
+    x64_mov_reg_to_abs(out, xr, X64_CTX_BASE + vr * 8)
+}
+
+// Load with XZR semantics: register 31 reads as zero.
+unsafe fn x64_ld_z(out: *mut Array<Int>, xr: Int, vr: Int) {
+    if vr == 31 {
+        x64_zero(out, xr)
+    } else {
+        x64_ld_v(out, xr, vr)
+    }
+}
+
+// Store with XZR semantics: writes to register 31 are discarded.
+unsafe fn x64_st_z(out: *mut Array<Int>, vr: Int, xr: Int) {
+    if vr != 31 {
+        x64_st_v(out, vr, xr)
+    }
+}
+
+unsafe fn x64_ld_fp(out: *mut Array<Int>, xmm: Int, fr: Int) {
+    x64_sse_load(xmm, X64_FP_BASE + fr * 8, out)
+}
+
+unsafe fn x64_st_fp(out: *mut Array<Int>, fr: Int, xmm: Int) {
+    x64_sse_store(out, xmm, X64_FP_BASE + fr * 8)
+}
+
+// AArch64 condition code -> x86 jcc condition code.
+// 0 EQ, 1 NE, 2 CS, 3 CC, 4 MI, 5 PL, 6 VS, 7 VC, 8 HI, 9 LS, 10 GE,
+// 11 LT, 12 GT, 13 LE, 14 AL, 15 NV.
+fn x64_cond_cc(cond: Int) -> Int {
+    if cond == 0 { return 4 }
+    if cond == 1 { return 5 }
+    if cond == 2 { return 3 }
+    if cond == 3 { return 2 }
+    if cond == 4 { return 8 }
+    if cond == 5 { return 9 }
+    if cond == 6 { return 0 }
+    if cond == 7 { return 1 }
+    if cond == 8 { return 7 }
+    if cond == 9 { return 6 }
+    if cond == 10 { return 13 }
+    if cond == 11 { return 12 }
+    if cond == 12 { return 15 }
+    if cond == 13 { return 14 }
+    return 4
+}
+
+// ---------------------------------------------------------------------------
+// Decoder
+// ---------------------------------------------------------------------------
+struct X64Ins {
+    kind: Int,
+    rd: Int,
+    rn: Int,
+    rm: Int,
+    ra: Int,
+    imm: Int,
+    cond: Int,
+    target: Int,
+    nwords: Int,
+}
+
+fn x64_sext(v: Int, bits: Int) -> Int {
+    let sign = 1 << (bits - 1)
+    if (v & sign) != 0 {
+        return v - (sign << 1)
+    }
+    return v
+}
+
+unsafe fn x64_decode(code: *mut Array<Int>, i: Int, n: Int) -> X64Ins {
+    let w = (*code)[i]
+    let pos = i * 4
+    let rd = w & 31
+    let rn = (w >> 5) & 31
+    let rm = (w >> 16) & 31
+
+    // Four-instruction absolute address materialization (movz + 3x movk):
+    // merge into one movabs so addresses can be remapped to the x86 image.
+    if (w & 0xFF800000) == 0xD2800000 && i + 3 < n {
+        let w1 = (*code)[i + 1]
+        let w2 = (*code)[i + 2]
+        let w3 = (*code)[i + 3]
+        if ( (w1 & 0xFF800000) == 0xF2800000) && ( ( (w1 >> 21) & 3) == 1) && ( (w1 & 31) == rd) && ( (w2 & 0xFF800000) == 0xF2800000) && ( ( (w2 >> 21) & 3) == 2) && ( (w2 & 31) == rd) && ( (w3 & 0xFF800000) == 0xF2800000) && ( ( (w3 >> 21) & 3) == 3) && ( (w3 & 31) == rd) {
+            let v0 = (w >> 5) & 0xFFFF
+            let v1 = (w1 >> 5) & 0xFFFF
+            let v2 = (w2 >> 5) & 0xFFFF
+            let v3 = (w3 >> 5) & 0xFFFF
+            let val = v0 | (v1 << 16) | (v2 << 32) | (v3 << 48)
+            return X64Ins { kind: XK_MOVABS, rd: rd, rn: 0, rm: 0, ra: 0, imm: val, cond: 0, target: 0, nwords: 4 }
+        }
+    }
+
+    // Exact system instructions.
+    if w == 0xD5033F5F { return X64Ins { kind: XK_CLREX, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if w == 0xD503203F { return X64Ins { kind: XK_YIELD, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if w == 0xD5033BBF || w == 0xD50339BF || w == 0xD5033ABF { return X64Ins { kind: XK_DMB, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if w == 0xD503201F { return X64Ins { kind: XK_NOP, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+
+    // Branches.
+    if (w & 0xFC000000) == 0x14000000 {
+        let off = x64_sext(w & 0x03FFFFFF, 26) * 4
+        return X64Ins { kind: XK_B, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: pos + off, nwords: 1 }
+    }
+    if (w & 0xFC000000) == 0x94000000 {
+        let off = x64_sext(w & 0x03FFFFFF, 26) * 4
+        return X64Ins { kind: XK_BL, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: pos + off, nwords: 1 }
+    }
+    if (w & 0xFFFFFC1F) == 0xD63F0000 {
+        return X64Ins { kind: XK_BLR, rd: 0, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFFFFC1F) == 0xD65F0000 {
+        return X64Ins { kind: XK_RET, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFF000010) == 0x54000000 {
+        let off = x64_sext( (w >> 5) & 0x7FFFF, 19) * 4
+        return X64Ins { kind: XK_BCOND, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: w & 15, target: pos + off, nwords: 1 }
+    }
+    if (w & 0xFF000000) == 0xB4000000 {
+        let off = x64_sext( (w >> 5) & 0x7FFFF, 19) * 4
+        return X64Ins { kind: XK_CBZ, rd: rd, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: pos + off, nwords: 1 }
+    }
+    if (w & 0xFF000000) == 0xB5000000 {
+        let off = x64_sext( (w >> 5) & 0x7FFFF, 19) * 4
+        return X64Ins { kind: XK_CBNZ, rd: rd, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: pos + off, nwords: 1 }
+    }
+    if (w & 0xFFE0001F) == 0xD4000001 {
+        return X64Ins { kind: XK_SVC, rd: 0, rn: 0, rm: 0, ra: 0, imm: (w >> 5) & 0xFFFF, cond: 0, target: 0, nwords: 1 }
+    }
+
+    // MOVZ / MOVK.
+    if (w & 0xFF800000) == 0xD2800000 {
+        return X64Ins { kind: XK_MOVZ, rd: rd, rn: 0, rm: 0, ra: (w >> 21) & 3, imm: (w >> 5) & 0xFFFF, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFF800000) == 0xF2800000 {
+        return X64Ins { kind: XK_MOVK, rd: rd, rn: 0, rm: 0, ra: (w >> 21) & 3, imm: (w >> 5) & 0xFFFF, cond: 0, target: 0, nwords: 1 }
+    }
+
+    // Push/pop single stack slots (must precede the generic LDUR/STUR forms).
+    if (w & 0xFFFFFFE0) == 0xF81F0FE0 {
+        return X64Ins { kind: XK_STR_PRE_SP, rd: rd, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFFFFFE0) == 0xF84107E0 {
+        return X64Ins { kind: XK_LDR_POST_SP, rd: rd, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+
+    // Loads / stores.
+    if (w & 0xFFC00000) == 0xF9400000 {
+        return X64Ins { kind: XK_LDR, rd: rd, rn: rn, rm: 0, ra: 0, imm: ( (w >> 10) & 0xFFF) * 8, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFC00000) == 0xF9000000 {
+        return X64Ins { kind: XK_STR, rd: rd, rn: rn, rm: 0, ra: 0, imm: ( (w >> 10) & 0xFFF) * 8, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFC00000) == 0x39400000 {
+        return X64Ins { kind: XK_LDRB, rd: rd, rn: rn, rm: 0, ra: 0, imm: (w >> 10) & 0xFFF, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFC00000) == 0x39000000 {
+        return X64Ins { kind: XK_STRB, rd: rd, rn: rn, rm: 0, ra: 0, imm: (w >> 10) & 0xFFF, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFE00000) == 0xF8400000 {
+        return X64Ins { kind: XK_LDUR, rd: rd, rn: rn, rm: 0, ra: 0, imm: x64_sext( (w >> 12) & 0x1FF, 9), cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFE00000) == 0xF8000000 {
+        return X64Ins { kind: XK_STUR, rd: rd, rn: rn, rm: 0, ra: 0, imm: x64_sext( (w >> 12) & 0x1FF, 9), cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFC00000) == 0xA9800000 {
+        let rt2 = (w >> 10) & 31
+        let off = x64_sext( (w >> 15) & 0x7F, 7) * 8
+        return X64Ins { kind: XK_STP_PRE, rd: rd, rn: rn, rm: rt2, ra: 0, imm: off, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFC00000) == 0xA8C00000 {
+        let rt2 = (w >> 10) & 31
+        let off = x64_sext( (w >> 15) & 0x7F, 7) * 8
+        return X64Ins { kind: XK_LDP_POST, rd: rd, rn: rn, rm: rt2, ra: 0, imm: off, cond: 0, target: 0, nwords: 1 }
+    }
+
+    // Thread identity / atomics.
+    if (w & 0xFFFFFFE0) == 0xD53BD040 {
+        return X64Ins { kind: XK_MRS, rd: rd, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFFFFFE0) == 0xD51BD040 {
+        return X64Ins { kind: XK_MSR, rd: rd, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFFFFC00) == 0xC85FFC00 {
+        return X64Ins { kind: XK_LDAXR, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFE0FC00) == 0xC800FC00 {
+        return X64Ins { kind: XK_STLXR, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFFFFC00) == 0xC8DFFC00 {
+        return X64Ins { kind: XK_LDAR, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFFFFC00) == 0xC89FFC00 {
+        return X64Ins { kind: XK_STLR, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+
+    // Scalar FP.
+    if (w & 0xFFFFFC00) == 0x9E670000 {
+        return X64Ins { kind: XK_FMOV_DX, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFFFFC00) == 0x9E660000 {
+        return X64Ins { kind: XK_FMOV_XD, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFE0FC00) == 0x1E602800 { return X64Ins { kind: XK_FADD, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x1E603800 { return X64Ins { kind: XK_FSUB, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x1E600800 { return X64Ins { kind: XK_FMUL, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x1E601800 { return X64Ins { kind: XK_FDIV, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE08000) == 0x1F408000 {
+        let da = (w >> 10) & 31
+        return X64Ins { kind: XK_FMSUB, rd: rd, rn: rn, rm: rm, ra: da, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFFFFC00) == 0x1E614000 { return X64Ins { kind: XK_FNEG, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFFFFC00) == 0x1E60C000 { return X64Ins { kind: XK_FABS, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFFFFC00) == 0x1E61C000 { return X64Ins { kind: XK_FSQRT, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFFFFC00) == 0x1E664000 { return X64Ins { kind: XK_FRINTA, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFFFFC00) == 0x1E654000 { return X64Ins { kind: XK_FRINTM, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFFFFC00) == 0x1E64C000 { return X64Ins { kind: XK_FRINTP, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFFFFC00) == 0x1E65C000 { return X64Ins { kind: XK_FRINTZ, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC1F) == 0x1E602000 {
+        let dm = rm
+        return X64Ins { kind: XK_FCMP, rd: 0, rn: rn, rm: dm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFFFFC00) == 0x9E620000 { return X64Ins { kind: XK_SCVTF, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFFFFC00) == 0x9E780000 { return X64Ins { kind: XK_FCVTZS, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+
+    // Integer data processing.
+    if (w & 0xFFFFFC00) == 0x93407C00 { return X64Ins { kind: XK_SXTW, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFFFFC00) == 0xD3407C00 { return X64Ins { kind: XK_UXTW, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFC00000) == 0xD3400000 {
+        let immr = (w >> 16) & 63
+        let imms = (w >> 10) & 63
+        if imms == 63 {
+            return X64Ins { kind: XK_LSR_IMM, rd: rd, rn: rn, rm: 0, ra: 0, imm: immr, cond: 0, target: 0, nwords: 1 }
+        }
+        let shift = 63 - imms
+        if immr == ( (64 - shift) & 63) {
+            return X64Ins { kind: XK_LSL_IMM, rd: rd, rn: rn, rm: 0, ra: 0, imm: shift, cond: 0, target: 0, nwords: 1 }
+        }
+    }
+    if (w & 0xFFE0FFE0) == 0xAA2003E0 { return X64Ins { kind: XK_MVN, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0xAA000000 { return X64Ins { kind: XK_ORR, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFC00000) == 0x91000000 { return X64Ins { kind: XK_ADD_IMM, rd: rd, rn: rn, rm: 0, ra: 0, imm: (w >> 10) & 0xFFF, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFC00000) == 0xD1000000 { return X64Ins { kind: XK_SUB_IMM, rd: rd, rn: rn, rm: 0, ra: 0, imm: (w >> 10) & 0xFFF, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x8B206000 { return X64Ins { kind: XK_ADD_SP, rd: 0, rn: 0, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0xCB206000 { return X64Ins { kind: XK_SUB_SP, rd: 0, rn: 0, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x8B000000 { return X64Ins { kind: XK_ADD, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0xCB000000 { return X64Ins { kind: XK_SUB, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x9B007C00 { return X64Ins { kind: XK_MUL, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x9AC00C00 { return X64Ins { kind: XK_SDIV, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x9AC00800 { return X64Ins { kind: XK_UDIV, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE08000) == 0x9B008000 {
+        let ra = (w >> 10) & 31
+        return X64Ins { kind: XK_MSUB, rd: rd, rn: rn, rm: rm, ra: ra, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFE0FC00) == 0x8A000000 { return X64Ins { kind: XK_AND, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0xCA000000 { return X64Ins { kind: XK_EOR, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x9AC02000 { return X64Ins { kind: XK_LSLV, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x9AC02400 { return X64Ins { kind: XK_LSRV, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE0FC00) == 0x9AC02800 { return X64Ins { kind: XK_ASRV, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFFFFC00) == 0xDAC01000 { return X64Ins { kind: XK_CLZ, rd: rd, rn: rn, rm: 0, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 } }
+    if (w & 0xFFE00C00) == 0x9A800000 {
+        let cond = (w >> 12) & 15
+        return X64Ins { kind: XK_CSEL, rd: rd, rn: rn, rm: rm, ra: 0, imm: 0, cond: cond, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFE00C00) == 0x9A800400 {
+        // CSINC Xd, XZR, XZR, cond^1 == CSET Xd, cond.
+        if rn == 31 && rm == 31 {
+            let cond = ( ( (w >> 12) & 15) ^ 1) & 15
+            return X64Ins { kind: XK_CSET, rd: rd, rn: 0, rm: 0, ra: 0, imm: 0, cond: cond, target: 0, nwords: 1 }
+        }
+    }
+    if (w & 0xFFE0FC1F) == 0xEB00001F {
+        return X64Ins { kind: XK_CMP, rd: 0, rn: rn, rm: rm, ra: 0, imm: 0, cond: 0, target: 0, nwords: 1 }
+    }
+    if (w & 0xFFC0001F) == 0xF100001F {
+        return X64Ins { kind: XK_CMP_IMM, rd: 0, rn: rn, rm: 0, ra: 0, imm: (w >> 10) & 0xFFF, cond: 0, target: 0, nwords: 1 }
+    }
+
+    return X64Ins { kind: XK_BAD, rd: 0, rn: 0, rm: 0, ra: 0, imm: w, cond: 0, target: 0, nwords: 1 }
+}
+
+// movsd xmm_dst, xmm_src (register-register)
+unsafe fn x64_movsd_rr(out: *mut Array<Int>, dst: Int, src: Int) {
+    x64_eb(out, 0xF2)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x10)
+    x64_eb(out, 0xC0 | ( (dst & 7) << 3) | (src & 7))
+}
+
+// comisd xmm_a, xmm_b
+unsafe fn x64_comisd_rr(out: *mut Array<Int>, a: Int, b: Int) {
+    x64_eb(out, 0x66)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x2F)
+    x64_eb(out, 0xC0 | ( (a & 7) << 3) | (b & 7))
+}
+
+// cvtsi2sd xmm, r64
+unsafe fn x64_cvtsi2sd(out: *mut Array<Int>, xmm: Int, r: Int) {
+    x64_eb(out, 0xF2)
+    var b = 0
+    if r >= 8 { b = 1 }
+    x64_rex(out, 1, 0, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x2A)
+    x64_eb(out, 0xC0 | ( (xmm & 7) << 3) | (r & 7))
+}
+
+// cvttsd2si r64, xmm
+unsafe fn x64_cvttsd2si(out: *mut Array<Int>, r: Int, xmm: Int) {
+    x64_eb(out, 0xF2)
+    var b = 0
+    if r >= 8 { b = 1 }
+    x64_rex(out, 1, 0, 0, b)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x2C)
+    x64_eb(out, 0xC0 | ( (xmm & 7) << 3) | (r & 7))
+}
+
+// ---------------------------------------------------------------------------
+// Instruction translation helpers
+// ---------------------------------------------------------------------------
+
+// Load a 64-bit value (or byte) from [ctx[rn] + off] into virtual register rt.
+// rn == 31 denotes SP for the regular load/store forms.
+unsafe fn x64_emit_loadm(out: *mut Array<Int>, rt: Int, rn: Int, off: Int, is_byte: Int) {
+    x64_ld_v(out, X64_RAX, rn)
+    if off != 0 {
+        x64_alu_ri(out, 0, X64_RAX, off)
+    }
+    if is_byte != 0 {
+        x64_loadb_m(out, X64_RCX, X64_RAX, 0)
+    } else {
+        x64_load_m(out, X64_RCX, X64_RAX, 0)
+    }
+    x64_st_z(out, rt, X64_RCX)
+}
+
+// Store virtual register rt to [ctx[rn] + off] (8 bytes or one byte).
+unsafe fn x64_emit_storem(out: *mut Array<Int>, rt: Int, rn: Int, off: Int, is_byte: Int) {
+    x64_ld_v(out, X64_RAX, rn)
+    if off != 0 {
+        x64_alu_ri(out, 0, X64_RAX, off)
+    }
+    x64_ld_z(out, X64_RCX, rt)
+    if is_byte != 0 {
+        x64_storeb_m(out, X64_RAX, X64_RCX, 0)
+    } else {
+        x64_store_m(out, X64_RAX, X64_RCX, 0)
+    }
+}
+
+unsafe fn x64_emit_sdiv(out: *mut Array<Int>, ins: X64Ins) {
+    x64_ld_z(out, X64_RAX, ins.rn)
+    x64_ld_z(out, X64_RCX, ins.rm)
+    x64_alu_rr(out, 0x85, X64_RCX, X64_RCX)
+    let jnz = x64_jcc_ph(out, 5) // divisor != 0
+    x64_zero(out, X64_RAX)
+    let jdone1 = x64_jmp_ph(out)
+    let l1 = (*out).len()
+    x64_patch_jcc(out, jnz, l1)
+    x64_alu_ri(out, 7, X64_RCX,-1) // cmp rcx, -1
+    let jne = x64_jcc_ph(out, 5)
+    x64_unary(out, 3, X64_RAX) // neg rax (INT64_MIN / -1 wraps to INT64_MIN)
+    let jdone2 = x64_jmp_ph(out)
+    let l2 = (*out).len()
+    x64_patch_jcc(out, jne, l2)
+    x64_eb(out, 0x48)
+    x64_eb(out, 0x99) // cqo
+    x64_unary(out, 7, X64_RCX) // idiv rcx
+    let done = (*out).len()
+    x64_patch_jmp(out, jdone1, done)
+    x64_patch_jmp(out, jdone2, done)
+    x64_st_z(out, ins.rd, X64_RAX)
+}
+
+unsafe fn x64_emit_udiv(out: *mut Array<Int>, ins: X64Ins) {
+    x64_ld_z(out, X64_RAX, ins.rn)
+    x64_ld_z(out, X64_RCX, ins.rm)
+    x64_alu_rr(out, 0x85, X64_RCX, X64_RCX)
+    let jnz = x64_jcc_ph(out, 5)
+    x64_zero(out, X64_RAX)
+    let jdone = x64_jmp_ph(out)
+    let l1 = (*out).len()
+    x64_patch_jcc(out, jnz, l1)
+    x64_zero(out, X64_RDX)
+    x64_unary(out, 6, X64_RCX) // div rcx
+    let done = (*out).len()
+    x64_patch_jmp(out, jdone, done)
+    x64_st_z(out, ins.rd, X64_RAX)
+}
+
+unsafe fn x64_emit_clz(out: *mut Array<Int>, ins: X64Ins) {
+    x64_ld_z(out, X64_RAX, ins.rn)
+    x64_alu_rr(out, 0x85, X64_RAX, X64_RAX) // test rax, rax
+    x64_setcc(out, 4, X64_RDX) // sete dl
+    x64_movzx8(out, X64_RDX, X64_RDX)
+    x64_bsr(out, X64_RCX, X64_RAX)
+    x64_movabs(out, X64_RAX, 63)
+    x64_alu_rr(out, 0x29, X64_RAX, X64_RCX) // sub rax, rcx
+    x64_movabs(out, X64_RCX, 64)
+    x64_alu_rr(out, 0x85, X64_RDX, X64_RDX) // test rdx, rdx
+    x64_cmovcc(out, 5, X64_RAX, X64_RCX) // cmovne rax, rcx
+    x64_st_z(out, ins.rd, X64_RAX)
+}
+
+unsafe fn x64_emit_fcmp(out: *mut Array<Int>, ins: X64Ins) {
+    x64_ld_fp(out, 0, ins.rn)
+    x64_ld_fp(out, 1, ins.rm)
+    x64_ucomisd(out)
+    // Transform the comparison into an integer compare pair (A, B) so that
+    // every AArch64 condition code (EQ/NE/CS/CC/MI/PL/VS/VC/HI/LS/GE/LT/GT/LE)
+    // behaves exactly like FCMP: ordered less -> (0,1), equal -> (0,0),
+    // greater -> (1,0), unordered -> (INT64_MIN, 1) which yields NZCV=0011.
+    x64_setcc(out, 7, X64_RAX) // seta al (ordered greater)
+    x64_setcc(out, 10, X64_RDX) // setp dl (unordered)
+    x64_setcc(out, 2, X64_RCX) // setb cl (less or unordered)
+    x64_movzx8(out, X64_RAX, X64_RAX)
+    x64_movzx8(out, X64_RDX, X64_RDX)
+    x64_movzx8(out, X64_RCX, X64_RCX)
+    x64_shift_imm(out, 4, X64_RDX, 63)
+    x64_alu_rr(out, 0x09, X64_RAX, X64_RDX) // or rax, rdx
+    x64_mov_reg_to_abs(out, X64_RAX, X64_FLAG_A)
+    x64_mov_reg_to_abs(out, X64_RCX, X64_FLAG_B)
+}
+
+unsafe fn x64_emit_frinta(out: *mut Array<Int>, ins: X64Ins) {
+    // AArch64 FRINTA = round to nearest, ties away from zero. x86 SSE4.1
+    // roundsd only provides ties-to-even, so round with roundsd(mode 0) and
+    // then, only when |x - r| is exactly 0.5 (a tie), step one away from zero
+    // in the direction of x. NaN, infinities and large magnitudes are left
+    // unchanged by roundsd and never compare equal to 0.5.
+    x64_ld_fp(out, 0, ins.rn)
+    x64_movsd_rr(out, 1, 0)
+    x64_roundsd_xmm(out, 1, 1, 0) // xmm1 = nearest-even(x)
+    x64_movsd_rr(out, 2, 0)
+    x64_sse_op(out, 0x5C, 2, 1) // xmm2 = x - r
+    x64_movq_rx(out, X64_RAX, 2)
+    x64_bit_imm(out, 6, X64_RAX, 63) // |x - r|
+    x64_movq_xr(out, 2, X64_RAX)
+    x64_movabs(out, X64_RDX, 0x3FE0000000000000)
+    x64_movq_xr(out, 4, X64_RDX) // xmm4 = 0.5
+    x64_comisd_rr(out, 2, 4)
+    let jp = x64_jcc_ph(out, 10) // unordered -> keep r
+    let jne = x64_jcc_ph(out, 5) // not a tie -> keep r
+    // tie: result = trunc(x) + copysign(1.0, x)
+    x64_roundsd_xmm(out, 1, 0, 3) // xmm1 = trunc(x)
+    x64_mov_abs_to_reg(out, X64_RAX, X64_FP_BASE + ins.rn * 8)
+    x64_mov_rr(out, X64_RDX, X64_RAX)
+    x64_movabs(out, X64_R8, 0 - 9223372036854775807 - 1)
+    x64_alu_rr(out, 0x21, X64_RDX, X64_R8) // sign bit
+    x64_movabs(out, X64_R8, 0x3FF0000000000000)
+    x64_alu_rr(out, 0x09, X64_RDX, X64_R8)
+    x64_movq_xr(out, 3, X64_RDX)
+    x64_sse_op(out, 0x58, 1, 3) // r += copysign(1.0, x)
+    let done = (*out).len()
+    x64_patch_jcc(out, jp, done)
+    x64_patch_jcc(out, jne, done)
+    x64_movsd_rr(out, 0, 1)
+    x64_st_fp(out, ins.rd, 0)
+}
+
+// AArch64 returns the positive default NaN 0x7FF8000000000000 for invalid
+// floating-point operations (0/0, inf-inf, sqrt(-1), ...); x86 returns the
+// "QNaN indefinite" 0xFFF8000000000000. If the result in xmm0 is NaN and none
+// of the source operands (up to three FP registers) is NaN, replace it with
+// the AArch64 default NaN. NaN operands are propagated unchanged, matching
+// AArch64 NaN propagation.
+unsafe fn x64_fp_canon_nan(out: *mut Array<Int>, ins: X64Ins, count: Int) {
+    x64_comisd_rr(out, 0, 0)
+    let jdone0 = x64_jcc_ph(out, 11) // jnp: result is not NaN
+    if count >= 1 {
+        x64_ld_fp(out, 1, ins.rn)
+        x64_comisd_rr(out, 1, 1)
+        let j1 = x64_jcc_ph(out, 10) // jp: source NaN -> propagate
+        if count >= 2 {
+            x64_ld_fp(out, 1, ins.rm)
+            x64_comisd_rr(out, 1, 1)
+            let j2 = x64_jcc_ph(out, 10)
+            if count >= 3 {
+                x64_ld_fp(out, 1, ins.ra)
+                x64_comisd_rr(out, 1, 1)
+                let j3 = x64_jcc_ph(out, 10)
+                x64_movabs(out, X64_RAX, 0x7FF8000000000000)
+                x64_movq_xr(out, 0, X64_RAX)
+                let d3 = (*out).len()
+                x64_patch_jcc(out, jdone0, d3)
+                x64_patch_jcc(out, j1, d3)
+                x64_patch_jcc(out, j2, d3)
+                x64_patch_jcc(out, j3, d3)
+                return
+            }
+            x64_movabs(out, X64_RAX, 0x7FF8000000000000)
+            x64_movq_xr(out, 0, X64_RAX)
+            let d2 = (*out).len()
+            x64_patch_jcc(out, jdone0, d2)
+            x64_patch_jcc(out, j1, d2)
+            x64_patch_jcc(out, j2, d2)
+            return
+        }
+        x64_movabs(out, X64_RAX, 0x7FF8000000000000)
+        x64_movq_xr(out, 0, X64_RAX)
+        let d1 = (*out).len()
+        x64_patch_jcc(out, jdone0, d1)
+        x64_patch_jcc(out, j1, d1)
+        return
+    }
+    x64_movabs(out, X64_RAX, 0x7FF8000000000000)
+    x64_movq_xr(out, 0, X64_RAX)
+    let d0 = (*out).len()
+    x64_patch_jcc(out, jdone0, d0)
+}
+
+// Emit the x86 translation of one decoded instruction. pass == 0 is the
+// sizing pass (branch displacements / address remaps are placeholders, lengths
+// are identical to pass 1); pass != 0 emits final code with resolved targets.
+unsafe fn x64_emit_ins(out: *mut Array<Int>, ins: X64Ins, pass: Int, xmap: *mut Array<Int>, a64_data_addr: Int, a64_code_addr: Int, a64_data_len: Int, a64_code_len: Int, bridge_off: Int) {
+    let k = ins.kind
+    if k == XK_NOP {
+        x64_eb(out, 0x90)
+        return
+    }
+    if k == XK_RET {
+        x64_eb(out, 0xC3)
+        return
+    }
+    if k == XK_BAD {
+        x64_eb(out, 0x0F)
+        x64_eb(out, 0x0B) // ud2: hard trap for an unsupported AArch64 form
+        return
+    }
+    if k == XK_MOVZ {
+        if ins.rd != 31 {
+            x64_movabs(out, X64_RAX, ins.imm << (ins.ra * 16))
+            x64_st_v(out, ins.rd, X64_RAX)
+        }
+        return
+    }
+    if k == XK_MOVK {
+        if ins.rd != 31 {
+            let sh = ins.ra * 16
+            x64_ld_v(out, X64_RAX, ins.rd)
+            x64_movabs(out, X64_RCX,~(0xFFFF << sh))
+            x64_alu_rr(out, 0x21, X64_RAX, X64_RCX)
+            x64_movabs(out, X64_RCX, ins.imm << sh)
+            x64_alu_rr(out, 0x09, X64_RAX, X64_RCX)
+            x64_st_v(out, ins.rd, X64_RAX)
+        }
+        return
+    }
+    if k == XK_MOVABS {
+        var v = ins.imm
+        if pass != 0 {
+            if v >= a64_code_addr && v < a64_code_addr + a64_code_len && ( (v - a64_code_addr) % 4) == 0 {
+                let idx = (v - a64_code_addr) / 4
+                if idx >= 0 && idx < (*xmap).len() {
+                    v = X64_CODE_BASE + (*xmap)[idx]
+                }
+            } else if v >= a64_data_addr && v < a64_data_addr + a64_data_len {
+                v = X64_DATA_BASE + (v - a64_data_addr)
+            }
+        }
+        if ins.rd != 31 {
+            x64_movabs(out, X64_RAX, v)
+            x64_st_v(out, ins.rd, X64_RAX)
+        }
+        return
+    }
+    if k == XK_SXTW {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_movsxd(out, X64_RAX, X64_RAX)
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_UXTW {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_mov32(out, X64_RAX, X64_RAX)
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_ADD || k == XK_SUB || k == XK_AND || k == XK_ORR || k == XK_EOR {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_ld_z(out, X64_RCX, ins.rm)
+        var op = 0x01
+        if k == XK_SUB { op = 0x29 }
+        if k == XK_AND { op = 0x21 }
+        if k == XK_ORR { op = 0x09 }
+        if k == XK_EOR { op = 0x31 }
+        x64_alu_rr(out, op, X64_RAX, X64_RCX)
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_ADD_SP || k == XK_SUB_SP {
+        x64_ld_v(out, X64_RAX, 31)
+        x64_ld_z(out, X64_RCX, ins.rm)
+        if k == XK_ADD_SP {
+            x64_alu_rr(out, 0x01, X64_RAX, X64_RCX)
+        } else {
+            x64_alu_rr(out, 0x29, X64_RAX, X64_RCX)
+        }
+        x64_st_v(out, 31, X64_RAX)
+        return
+    }
+    if k == XK_ADD_IMM || k == XK_SUB_IMM {
+        x64_ld_v(out, X64_RAX, ins.rn)
+        if k == XK_ADD_IMM {
+            x64_alu_ri(out, 0, X64_RAX, ins.imm)
+        } else {
+            x64_alu_ri(out, 5, X64_RAX, ins.imm)
+        }
+        x64_st_v(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_MUL {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_ld_z(out, X64_RCX, ins.rm)
+        x64_imul_rr(out, X64_RAX, X64_RCX)
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_SDIV {
+        x64_emit_sdiv(out, ins)
+        return
+    }
+    if k == XK_UDIV {
+        x64_emit_udiv(out, ins)
+        return
+    }
+    if k == XK_MSUB {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_ld_z(out, X64_RCX, ins.rm)
+        x64_imul_rr(out, X64_RAX, X64_RCX)
+        x64_ld_z(out, X64_RCX, ins.ra)
+        x64_alu_rr(out, 0x29, X64_RCX, X64_RAX) // rcx = ra - rn*rm
+        x64_st_z(out, ins.rd, X64_RCX)
+        return
+    }
+    if k == XK_MVN {
+        x64_ld_z(out, X64_RAX, ins.rm)
+        x64_unary(out, 2, X64_RAX)
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_LSLV || k == XK_LSRV || k == XK_ASRV {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_ld_z(out, X64_RCX, ins.rm)
+        var ext = 4
+        if k == XK_LSRV { ext = 5 }
+        if k == XK_ASRV { ext = 7 }
+        x64_shift_cl(out, ext, X64_RAX)
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_LSR_IMM || k == XK_LSL_IMM {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        if ins.imm != 0 {
+            if k == XK_LSR_IMM {
+                x64_shift_imm(out, 5, X64_RAX, ins.imm)
+            } else {
+                x64_shift_imm(out, 4, X64_RAX, ins.imm)
+            }
+        }
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_CLZ {
+        x64_emit_clz(out, ins)
+        return
+    }
+    if k == XK_CSEL {
+        x64_ld_z(out, X64_RAX, ins.rm)
+        x64_ld_z(out, X64_RCX, ins.rn)
+        if ins.cond >= 14 {
+            x64_mov_rr(out, X64_RAX, X64_RCX)
+        } else {
+            x64_mov_abs_to_reg(out, X64_RDX, X64_FLAG_A)
+            x64_mov_abs_to_reg(out, X64_R8, X64_FLAG_B)
+            x64_alu_rr(out, 0x39, X64_RDX, X64_R8)
+            x64_cmovcc(out, x64_cond_cc(ins.cond), X64_RAX, X64_RCX)
+        }
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_CSET {
+        if ins.cond >= 14 {
+            x64_movabs(out, X64_RAX, 1)
+        } else {
+            x64_mov_abs_to_reg(out, X64_RAX, X64_FLAG_A)
+            x64_mov_abs_to_reg(out, X64_RCX, X64_FLAG_B)
+            x64_alu_rr(out, 0x39, X64_RAX, X64_RCX)
+            x64_setcc(out, x64_cond_cc(ins.cond), X64_RAX)
+            x64_movzx8(out, X64_RAX, X64_RAX)
+        }
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_FMOV_DX {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_mov_reg_to_abs(out, X64_RAX, X64_FP_BASE + ins.rd * 8)
+        return
+    }
+    if k == XK_FMOV_XD {
+        x64_mov_abs_to_reg(out, X64_RAX, X64_FP_BASE + ins.rn * 8)
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_FADD || k == XK_FSUB || k == XK_FMUL || k == XK_FDIV {
+        var op = 0x58
+        if k == XK_FSUB { op = 0x5C }
+        if k == XK_FMUL { op = 0x59 }
+        if k == XK_FDIV { op = 0x5E }
+        x64_ld_fp(out, 0, ins.rn)
+        x64_ld_fp(out, 1, ins.rm)
+        x64_sse_op(out, op, 0, 1)
+        x64_fp_canon_nan(out, ins, 2)
+        x64_st_fp(out, ins.rd, 0)
+        return
+    }
+    if k == XK_FMSUB {
+        x64_ld_fp(out, 0, ins.rn)
+        x64_ld_fp(out, 1, ins.rm)
+        x64_sse_op(out, 0x59, 0, 1) // xmm0 = dn * dm
+        x64_ld_fp(out, 1, ins.ra)
+        x64_sse_op(out, 0x5C, 1, 0) // xmm1 = da - dn*dm
+        // Move the result into xmm0 for the shared NaN canonicalizer.
+        x64_movsd_rr(out, 0, 1)
+        x64_fp_canon_nan(out, ins, 3)
+        x64_st_fp(out, ins.rd, 0)
+        return
+    }
+    if k == XK_FNEG || k == XK_FABS {
+        x64_mov_abs_to_reg(out, X64_RAX, X64_FP_BASE + ins.rn * 8)
+        if k == XK_FNEG {
+            x64_bit_imm(out, 7, X64_RAX, 63) // btc rax, 63
+        } else {
+            x64_bit_imm(out, 6, X64_RAX, 63) // btr rax, 63
+        }
+        x64_mov_reg_to_abs(out, X64_RAX, X64_FP_BASE + ins.rd * 8)
+        return
+    }
+    if k == XK_FSQRT {
+        x64_ld_fp(out, 0, ins.rn)
+        x64_eb(out, 0xF2)
+        x64_eb(out, 0x0F)
+        x64_eb(out, 0x51)
+        x64_eb(out, 0xC0)
+        x64_fp_canon_nan(out, ins, 1)
+        x64_st_fp(out, ins.rd, 0)
+        return
+    }
+    if k == XK_FCMP {
+        x64_emit_fcmp(out, ins)
+        return
+    }
+    if k == XK_SCVTF {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_cvtsi2sd(out, 0, X64_RAX)
+        x64_st_fp(out, ins.rd, 0)
+        return
+    }
+    if k == XK_FCVTZS {
+        x64_ld_fp(out, 0, ins.rn)
+        x64_cvttsd2si(out, X64_RAX, 0)
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_FRINTM || k == XK_FRINTP || k == XK_FRINTZ {
+        var mode = 1
+        if k == XK_FRINTP { mode = 2 }
+        if k == XK_FRINTZ { mode = 3 }
+        x64_ld_fp(out, 0, ins.rn)
+        x64_roundsd0(out, mode)
+        x64_st_fp(out, ins.rd, 0)
+        return
+    }
+    if k == XK_FRINTA {
+        x64_emit_frinta(out, ins)
+        return
+    }
+    if k == XK_CMP || k == XK_CMP_IMM {
+        if k == XK_CMP {
+            x64_ld_z(out, X64_RAX, ins.rn)
+            x64_ld_z(out, X64_RCX, ins.rm)
+        } else {
+            x64_ld_v(out, X64_RAX, ins.rn)
+            x64_movabs(out, X64_RCX, ins.imm)
+        }
+        x64_mov_reg_to_abs(out, X64_RAX, X64_FLAG_A)
+        x64_mov_reg_to_abs(out, X64_RCX, X64_FLAG_B)
+        return
+    }
+    if k == XK_LDR {
+        x64_emit_loadm(out, ins.rd, ins.rn, ins.imm, 0)
+        return
+    }
+    if k == XK_STR {
+        x64_emit_storem(out, ins.rd, ins.rn, ins.imm, 0)
+        return
+    }
+    if k == XK_LDRB {
+        x64_emit_loadm(out, ins.rd, ins.rn, ins.imm, 1)
+        return
+    }
+    if k == XK_STRB {
+        x64_emit_storem(out, ins.rd, ins.rn, ins.imm, 1)
+        return
+    }
+    if k == XK_LDUR {
+        x64_emit_loadm(out, ins.rd, ins.rn, ins.imm, 0)
+        return
+    }
+    if k == XK_STUR {
+        x64_emit_storem(out, ins.rd, ins.rn, ins.imm, 0)
+        return
+    }
+    if k == XK_STP_PRE {
+        x64_ld_v(out, X64_RAX, ins.rn)
+        if ins.imm != 0 {
+            x64_alu_ri(out, 0, X64_RAX, ins.imm)
+        }
+        x64_ld_z(out, X64_RCX, ins.rd)
+        x64_store_m(out, X64_RAX, X64_RCX, 0)
+        x64_ld_z(out, X64_RCX, ins.rm)
+        x64_store_m(out, X64_RAX, X64_RCX, 8)
+        x64_st_v(out, ins.rn, X64_RAX)
+        return
+    }
+    if k == XK_LDP_POST {
+        x64_ld_v(out, X64_RAX, ins.rn)
+        x64_load_m(out, X64_RCX, X64_RAX, 0)
+        x64_st_z(out, ins.rd, X64_RCX)
+        x64_load_m(out, X64_RCX, X64_RAX, 8)
+        x64_st_z(out, ins.rm, X64_RCX)
+        if ins.imm != 0 {
+            x64_alu_ri(out, 0, X64_RAX, ins.imm)
+        }
+        x64_st_v(out, ins.rn, X64_RAX)
+        return
+    }
+    if k == XK_STR_PRE_SP {
+        x64_ld_v(out, X64_RAX, 31)
+        x64_alu_ri(out, 5, X64_RAX, 16)
+        x64_st_v(out, 31, X64_RAX)
+        x64_ld_z(out, X64_RCX, ins.rd)
+        x64_store_m(out, X64_RAX, X64_RCX, 0)
+        return
+    }
+    if k == XK_LDR_POST_SP {
+        x64_ld_v(out, X64_RAX, 31)
+        x64_load_m(out, X64_RCX, X64_RAX, 0)
+        x64_st_z(out, ins.rd, X64_RCX)
+        x64_alu_ri(out, 0, X64_RAX, 16)
+        x64_st_v(out, 31, X64_RAX)
+        return
+    }
+    if k == XK_MRS {
+        x64_mov_abs_to_reg(out, X64_RAX, X64_TPIDR)
+        x64_st_z(out, ins.rd, X64_RAX)
+        return
+    }
+    if k == XK_MSR {
+        x64_ld_z(out, X64_RAX, ins.rd)
+        x64_mov_reg_to_abs(out, X64_RAX, X64_TPIDR)
+        return
+    }
+    if k == XK_LDAXR {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_load_m(out, X64_RCX, X64_RAX, 0)
+        x64_st_z(out, ins.rd, X64_RCX)
+        x64_mov_reg_to_abs(out, X64_RCX, X64_EXCL_VAL)
+        x64_mov_reg_to_abs(out, X64_RAX, X64_EXCL_ADDR)
+        return
+    }
+    if k == XK_STLXR {
+        // A64 fields: Rt = ins.rd (value), Rs = ins.rm (status), Rn = base.
+        x64_ld_z(out, X64_RCX, ins.rn)
+        x64_ld_z(out, X64_RDX, ins.rd)
+        x64_mov_abs_to_reg(out, X64_RAX, X64_EXCL_VAL)
+        x64_eb(out, 0xF0)
+        x64_rex(out, 1, 0, 0, 0)
+        x64_eb(out, 0x0F)
+        x64_eb(out, 0xB1)
+        x64_eb(out, 0x11) // lock cmpxchg [rcx], rdx
+        x64_setcc(out, 5, X64_RAX) // setne al (0 on success, 1 on failure)
+        x64_movzx8(out, X64_RAX, X64_RAX)
+        x64_st_z(out, ins.rm, X64_RAX)
+        return
+    }
+    if k == XK_LDAR {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_load_m(out, X64_RCX, X64_RAX, 0)
+        x64_st_z(out, ins.rd, X64_RCX)
+        return
+    }
+    if k == XK_STLR {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_ld_z(out, X64_RCX, ins.rd)
+        x64_store_m(out, X64_RAX, X64_RCX, 0)
+        return
+    }
+    if k == XK_CLREX {
+        x64_zero(out, X64_RAX)
+        x64_mov_reg_to_abs(out, X64_RAX, X64_EXCL_ADDR)
+        x64_mov_reg_to_abs(out, X64_RAX, X64_EXCL_VAL)
+        return
+    }
+    if k == XK_YIELD {
+        x64_eb(out, 0xF3)
+        x64_eb(out, 0x90)
+        return
+    }
+    if k == XK_DMB {
+        x64_eb(out, 0x0F)
+        x64_eb(out, 0xAE)
+        x64_eb(out, 0xF0)
+        return
+    }
+    if k == XK_SVC {
+        let cur = (*out).len()
+        x64_eb(out, 0xE8)
+        var rel = 0
+        if pass != 0 {
+            rel = bridge_off - (cur + 5)
+        }
+        x64_eb32(out, rel)
+        return
+    }
+    if k == XK_B {
+        let cur = (*out).len()
+        var rel = 0
+        if pass != 0 {
+            rel = (*xmap)[ins.target / 4] - (cur + 5)
+        }
+        x64_eb(out, 0xE9)
+        x64_eb32(out, rel)
+        return
+    }
+    if k == XK_BL {
+        let cur = (*out).len()
+        var rel = 0
+        if pass != 0 {
+            rel = (*xmap)[ins.target / 4] - (cur + 5)
+        }
+        x64_eb(out, 0xE8)
+        x64_eb32(out, rel)
+        return
+    }
+    if k == XK_BLR {
+        x64_ld_z(out, X64_RAX, ins.rn)
+        x64_call_reg(out, X64_RAX)
+        return
+    }
+    if k == XK_CBZ || k == XK_CBNZ {
+        x64_ld_z(out, X64_RAX, ins.rd)
+        x64_alu_rr(out, 0x85, X64_RAX, X64_RAX)
+        let cur = (*out).len()
+        var rel = 0
+        if pass != 0 {
+            rel = (*xmap)[ins.target / 4] - (cur + 6)
+        }
+        x64_eb(out, 0x0F)
+        if k == XK_CBZ {
+            x64_eb(out, 0x84)
+        } else {
+            x64_eb(out, 0x85)
+        }
+        x64_eb32(out, rel)
+        return
+    }
+    if k == XK_BCOND {
+        x64_mov_abs_to_reg(out, X64_RAX, X64_FLAG_A)
+        x64_mov_abs_to_reg(out, X64_RCX, X64_FLAG_B)
+        x64_alu_rr(out, 0x39, X64_RAX, X64_RCX)
+        let cur = (*out).len()
+        var rel = 0
+        if ins.cond >= 14 {
+            if pass != 0 {
+                rel = (*xmap)[ins.target / 4] - (cur + 5)
+            }
+            x64_eb(out, 0xE9)
+            x64_eb32(out, rel)
+        } else {
+            if pass != 0 {
+                rel = (*xmap)[ins.target / 4] - (cur + 6)
+            }
+            x64_eb(out, 0x0F)
+            x64_eb(out, 0x80 + x64_cond_cc(ins.cond))
+            x64_eb32(out, rel)
+        }
+        return
+    }
+    // Unknown kind: trap.
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x0B)
+}
+
+// ---------------------------------------------------------------------------
+// Prelude: entry init + Linux syscall bridge
+// ---------------------------------------------------------------------------
+// The generated code begins after the init (23 bytes) and the bridge. The init
+// saves the process's initial stack pointer into virtual x31 (so _start can
+// copy it to x21 for argc/argv/envp), switches the hardware stack pointer to
+// the dedicated BSS call stack (so x86 call/ret return addresses never
+// overlap the virtual stack frames in the process stack), and jumps over the
+// bridge to the translated _start code.
+const X64_INIT_LEN = 23
+
+unsafe fn x64_build_prelude(stack_top: Int) -> Array<Int> {
+    var out: Array<Int> = []
+    let p = addr_of_mut(out)
+    // mov qword [X64_CTX_BASE + 31*8], rsp
+    x64_eb(p, 0x48)
+    x64_eb(p, 0x89)
+    x64_eb(p, 0x24)
+    x64_eb(p, 0x25)
+    x64_eb32(p, X64_CTX_BASE + 31 * 8)
+    // mov rsp, stack_top (top of the anonymous BSS call stack)
+    x64_eb(p, 0x48)
+    x64_eb(p, 0xBC)
+    x64_eb64(p, stack_top)
+    // jmp rel32 -> generated code (start of code buffer + prelude length)
+    let jpos = x64_jmp_ph(p)
+    x64_emit_bridge(p)
+    let total = (*p).len()
+    x64_patch_jmp(p, jpos, total)
+    return out
+}
+
+// The bridge is called (via a normal x86 call) by every translated SVC. Virtual
+// x8 selects the AArch64 syscall number; virtual x0..x5 hold arguments. The
+// bridge maps the number to x86-64, loads the x86-64 syscall registers, runs
+// `syscall`, and writes the result back to virtual x0. It also converts the
+// one struct that the runtime reads with an architecture-specific layout:
+// newfstatat(79) x86 st_mode ([buf+24], 4 bytes) -> AArch64 st_mode ([buf+16]).
+unsafe fn x64_emit_bridge(out: *mut Array<Int>) {
+    x64_mov_abs_to_reg(out, X64_R12, X64_CTX_BASE + 8 * 8) // r12 = virtual x8 (nr)
+    var jmps: Array<Int> = []
+    var i = 0
+    while i < X64_MAP_A64.len() {
+        // cmp r12, a64nr
+        x64_alu_ri(out, 7, X64_R12, X64_MAP_A64[i])
+        let jn = x64_jcc_ph(out, 5) // jne next entry
+        // mov eax, x86nr
+        x64_eb(out, 0xB8)
+        x64_eb32(out, X64_MAP_X86[i])
+        let jm = x64_jmp_ph(out)
+        jmps.push(jm)
+        let next = (*out).len()
+        x64_patch_jcc(out, jn, next)
+        i += 1
+    }
+    // default: rax = -ENOSYS (sign-extended imm32)
+    x64_eb(out, 0x48)
+    x64_eb(out, 0xC7)
+    x64_eb(out, 0xC0)
+    x64_eb32(out,-38)
+    let done = (*out).len()
+    i = 0
+    while i < jmps.len() {
+        x64_patch_jmp(out, jmps[i], done)
+        i += 1
+    }
+    // x86-64 syscall argument registers
+    x64_mov_abs_to_reg(out, X64_RDI, X64_CTX_BASE + 0)
+    x64_mov_abs_to_reg(out, X64_RSI, X64_CTX_BASE + 8)
+    x64_mov_abs_to_reg(out, X64_RDX, X64_CTX_BASE + 16)
+    x64_mov_abs_to_reg(out, X64_R10, X64_CTX_BASE + 24)
+    x64_mov_abs_to_reg(out, X64_R8, X64_CTX_BASE + 32)
+    x64_mov_abs_to_reg(out, X64_R9, X64_CTX_BASE + 40)
+    x64_eb(out, 0x0F)
+    x64_eb(out, 0x05) // syscall
+    // newfstatat (AArch64 79 -> x86 262) struct stat fixup
+    x64_alu_ri(out, 7, X64_R12, 79)
+    let jskip1 = x64_jcc_ph(out, 5)
+    x64_alu_rr(out, 0x85, X64_RAX, X64_RAX) // test rax, rax
+    let jskip2 = x64_jcc_ph(out, 8) // js (error)
+    x64_mov_abs_to_reg(out, X64_RSI, X64_CTX_BASE + 16) // statbuf = virtual x2
+    x64_eb(out, 0x8B)
+    x64_eb(out, 0x4E)
+    x64_eb(out, 0x18) // mov ecx, [rsi+24]
+    x64_eb(out, 0x89)
+    x64_eb(out, 0x4E)
+    x64_eb(out, 0x10) // mov [rsi+16], ecx
+    let skip = (*out).len()
+    x64_patch_jcc(out, jskip1, skip)
+    x64_patch_jcc(out, jskip2, skip)
+    x64_mov_reg_to_abs(out, X64_RAX, X64_CTX_BASE + 0)
+    x64_eb(out, 0xC3) // ret
+}
+
+// ---------------------------------------------------------------------------
+// Data pool code-address remapping
+// ---------------------------------------------------------------------------
+// The only absolute AArch64 code addresses stored inside the data pool are the
+// dyn-trait vtable entries emitted by hc_dyn_finalize_vtables (... plus thunk
+// method addresses). They are written as 64-bit A64_ELF_BASE-relative values at
+// 8-byte-aligned data offsets; rewrite any aligned qword that falls inside the
+// AArch64 code range to the corresponding translated x86-64 address.
+fn x64_char_byte(c: String) -> Int {
+    var lo = -1
+    var hi = 256
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if A64_BYTE_CHARS[mid] < c {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    if hi < 256 && A64_BYTE_CHARS[hi] == c {
+        return hi
+    }
+    return 0
+}
+
+unsafe fn x64_remap_data(a: *mut Asm, xmap: *mut Array<Int>, a64_code_addr: Int, a64_code_len: Int) -> String {
+    let n = (*a).data.len()
+    var bytes: Array<Int> = []
+    let bp = addr_of_mut(bytes)
+    var i = 0
+    while i < n {
+        (*bp).push(x64_char_byte( (*a).data[i]))
+        i += 1
+    }
+    var q = 0
+    while q + 8 <= n {
+        var v = 0
+        var sh = 0
+        while sh < 8 {
+            let b = bytes[q + sh]
+            if b != 0 {
+                v = v | (b << (sh * 8))
+            }
+            sh += 1
+        }
+        if v >= a64_code_addr && v < a64_code_addr + a64_code_len && ( (v - a64_code_addr) % 4) == 0 {
+            let idx = (v - a64_code_addr) / 4
+            if idx >= 0 && idx < (*xmap).len() {
+                let nv = X64_CODE_BASE + (*xmap)[idx]
+                var nsh = 0
+                while nsh < 8 {
+                    bytes[q + nsh] = (nv >>(nsh * 8)) & 255
+                    nsh += 1
+                }
+            }
+        }
+        q += 8
+    }
+    // Rebuild the String in chunks.
+    var out = ""
+    var chunk = ""
+    i = 0
+    while i < n {
+        chunk += A64_BYTE_CHARS[bytes[i]]
+        if chunk.len() >= 4096 {
+            out += chunk
+            chunk = ""
+        }
+        i += 1
+    }
+    out += chunk
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// ELF64 image builder
+// ---------------------------------------------------------------------------
+unsafe fn x64_put16(buf: *mut Array<Int>, off: Int, v: Int) {
+    (*buf)[off] = v & 255
+    (*buf)[off + 1] = (v >> 8) & 255
+}
+
+unsafe fn x64_put32(buf: *mut Array<Int>, off: Int, v: Int) {
+    (*buf)[off] = v & 255
+    (*buf)[off + 1] = (v >> 8) & 255
+    (*buf)[off + 2] = (v >> 16) & 255
+    (*buf)[off + 3] = (v >> 24) & 255
+}
+
+unsafe fn x64_put64(buf: *mut Array<Int>, off: Int, v: Int) {
+    var i = 0
+    while i < 8 {
+        (*buf)[off + i] = (v >>(i * 8)) & 255
+        i += 1
+    }
+}
+
+unsafe fn x64_finish(a: *mut Asm, entry_off: Int) -> String {
+    let code = addr_of_mut( (*a).code)
+    let n = (*a).code.len()
+    let a64_len = n * 4
+    let data_base = ( (A64_HDR_SIZE + a64_len + 7) / 8) * 8
+    let data_len = (*a).data.len()
+
+    // 1. Patch data-address materializations into the A64 code, exactly as the
+    //    AArch64 finalizer does, so the translator sees the final addresses.
+    var i = 0
+    while i < (*a).ref_pos.len() {
+        let pos = (*a).ref_pos[i]
+        let off = (*a).ref_off[i]
+        let reg = (*a).ref_reg[i]
+        let addr = A64_ELF_BASE + data_base + off
+        a64_write_word(a, pos, 0xD2800000 | ( (addr & 0xFFFF) << 5) | reg)
+        a64_write_word(a, pos + 4, 0xF2800000 | (1 << 21) | ( ( (addr >> 16) & 0xFFFF) << 5) | reg)
+        a64_write_word(a, pos + 8, 0xF2800000 | (2 << 21) | ( ( (addr >> 32) & 0xFFFF) << 5) | reg)
+        a64_write_word(a, pos + 12, 0xF2800000 | (3 << 21) | ( ( (addr >> 48) & 0xFFFF) << 5) | reg)
+        i += 1
+    }
+    let a64_code_addr = A64_ELF_BASE + (*a).elf_code_off
+    let a64_data_addr = A64_ELF_BASE + data_base
+
+    // 2. Build the init + syscall bridge prelude and size pass mapping. The
+    // hardware call stack is the 4 MiB BSS tail of the RW data segment, placed
+    // on the page after the literal pool.
+    let stack_base = ( (X64_DATA_BASE + data_len + 0xFFF) / 0x1000) * 0x1000
+    let stack_top = stack_base + X64_STACK_SIZE - 16
+    let prelude = x64_build_prelude(stack_top)
+    let plen = prelude.len()
+    var xmap: Array<Int> = filled_array(0, n + 1)
+    let xmap_p = addr_of_mut(xmap)
+    var scratch: Array<Int> = []
+    let scratch_p = addr_of_mut(scratch)
+    var cur = plen
+    i = 0
+    while i < n {
+        let ins = x64_decode(code, i, n)
+        let before = scratch.len()
+        x64_emit_ins(scratch_p, ins, 0, xmap_p, a64_data_addr, a64_code_addr, data_len, a64_len, X64_INIT_LEN)
+        let ilen = scratch.len() - before
+        var kk = 0
+        while kk < ins.nwords {
+            xmap[i + kk] = cur
+            kk += 1
+        }
+        cur += ilen
+        i += ins.nwords
+    }
+    xmap[n] = cur
+
+    // 3. Remap code addresses stored in the data pool (dyn vtables).
+    let data_str = x64_remap_data(a, xmap_p, a64_code_addr, a64_len)
+    let data_len2 = data_str.len()
+
+    // 4. Final translation pass.
+    var xout: Array<Int> = []
+    let xout_p = addr_of_mut(xout)
+    i = 0
+    while i < plen {
+        xout.push(prelude[i])
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let ins = x64_decode(code, i, n)
+        x64_emit_ins(xout_p, ins, 1, xmap_p, a64_data_addr, a64_code_addr, data_len, a64_len, X64_INIT_LEN)
+        i += ins.nwords
+    }
+    let xlen = xout.len() - plen
+
+    // 5. ELF header + two program headers (RX code; RW data + BSS call stack).
+    var hdr: Array<Int> = filled_array(0, 64 + 2 * 56)
+    let hp = addr_of_mut(hdr)
+    x64_put32(hp, 0, 0x464C457F)
+    x64_put32(hp, 4, 0x00010102)
+    x64_put16(hp, 16, 2) // ET_EXEC
+    x64_put16(hp, 18, 62) // EM_X86_64
+    x64_put32(hp, 20, 1)
+    x64_put64(hp, 24, X64_CODE_BASE + entry_off)
+    x64_put64(hp, 32, 64)
+    x64_put32(hp, 48, 0)
+    x64_put16(hp, 52, 64)
+    x64_put16(hp, 54, 56)
+    x64_put16(hp, 56, 2)
+    x64_put16(hp, 58, 64)
+    // ph0: RX code (file offset 0 mapped at X64_CODE_PAGE; code begins at +0x1000)
+    let code_filesz = 0x1000 + xout.len()
+    x64_put32(hp, 64, 1)
+    x64_put32(hp, 68, 5)
+    x64_put64(hp, 72, 0)
+    x64_put64(hp, 80, X64_CODE_PAGE)
+    x64_put64(hp, 88, X64_CODE_PAGE)
+    x64_put64(hp, 96, code_filesz)
+    x64_put64(hp, 104, code_filesz)
+    x64_put64(hp, 112, 0x1000)
+    // ph1: RW data: one zero context page, literal pool, and the anonymous
+    // BSS call stack tail (p_memsz > p_filesz so the kernel zero-fills it).
+    let data_off = ( (code_filesz + 0xFFF) / 0x1000) * 0x1000
+    let data_filesz = 0x1000 + data_len2
+    let data_memsz = stack_top + 16 - X64_DATA_PAGE
+    x64_put32(hp, 120, 1)
+    x64_put32(hp, 124, 6)
+    x64_put64(hp, 128, data_off)
+    x64_put64(hp, 136, X64_DATA_PAGE)
+    x64_put64(hp, 144, X64_DATA_PAGE)
+    x64_put64(hp, 152, data_filesz)
+    x64_put64(hp, 160, data_memsz)
+    x64_put64(hp, 168, 0x1000)
+
+    // 6. Assemble file image: headers, padding, code, padding, ctx page, data.
+    var out = ""
+    var chunk = ""
+    i = 0
+    while i < 64 + 2 * 56 {
+        chunk += A64_BYTE_CHARS[hdr[i]]
+        if chunk.len() >= 4096 {
+            out += chunk
+            chunk = ""
+        }
+        i += 1
+    }
+    var pad = 0x1000 - (64 + 2 * 56)
+    while pad > 0 {
+        chunk += "\0"
+        if chunk.len() >= 4096 {
+            out += chunk
+            chunk = ""
+        }
+        pad -= 1
+    }
+    out += chunk
+    chunk = ""
+    i = 0
+    while i < xout.len() {
+        chunk += A64_BYTE_CHARS[xout[i]]
+        if chunk.len() >= 4096 {
+            out += chunk
+            chunk = ""
+        }
+        i += 1
+    }
+    let used = 0x1000 + xout.len()
+    pad = data_off - used
+    while pad > 0 {
+        chunk += "\0"
+        if chunk.len() >= 4096 {
+            out += chunk
+            chunk = ""
+        }
+        pad -= 1
+    }
+    // context page
+    pad = 0x1000
+    while pad > 0 {
+        chunk += "\0"
+        if chunk.len() >= 4096 {
+            out += chunk
+            chunk = ""
+        }
+        pad -= 1
+    }
+    out += chunk
+    chunk = ""
+    i = 0
+    while i < data_len2 {
+        chunk += data_str[i]
+        if chunk.len() >= 4096 {
+            out += chunk
+            chunk = ""
+        }
+        i += 1
+    }
+    out += chunk
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Target gating helper used by hc.hydro main
+// ---------------------------------------------------------------------------
+// True when the source mentions thread/channel APIs that the x86_64-linux
+// backend does not implement yet (spawn, Channel, JoinHandle, channel). The
+// scan skips comments and string literals, mirroring hc_source_uses_threads.
+fn hc_source_uses_thread_api(src: String) -> Bool {
+    let n = src.len()
+    var i = 0
+    var in_line = false
+    var in_block = false
+    var in_str = false
+    while i < n {
+        let ch = src[i]
+        if in_line {
+            if ch == "\n" {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if ch == "*" && i + 1 < n && src[i + 1] == "/" {
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if ch == "\\" {
+                i += 2
+                continue
+            }
+            if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "/" && i + 1 < n {
+            let nxt = src[i + 1]
+            if nxt == "/" {
+                in_line = true
+                i += 2
+                continue
+            }
+            if nxt == "*" {
+                in_block = true
+                i += 2
+                continue
+            }
+        }
+        if ch == "\"" {
+            in_str = true
+            i += 1
+            continue
+        }
+        if (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch == "_" {
+            var j = i + 1
+            while j < n {
+                let cj = src[j]
+                if (cj >= "A" && cj <= "Z") || (cj >= "a" && cj <= "z") || (cj >= "0" && cj <= "9") || cj == "_" {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            let word = src.slice(i, j)
+            if word == "spawn" || word == "channel" || word == "Channel" || word == "JoinHandle" {
+                return true
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// x86_64 runtime source adjustments
+// ---------------------------------------------------------------------------
+// The embedded H runtime matches the reference aarch64 backend semantics. The
+// reference x86_64 backend differs in a few user-visible details; patch the
+// base runtime source when targeting x86_64-linux:
+//   * NaN formatting ignores the sign bit ("nan" for negative NaNs too; the
+//     reference x86_64 float formatter never prints "-nan").
+fn hc_x64_patch_runtime_src(src: String) -> String {
+    var out = src
+    out = out.replace("return sign + \"nan\"", "return \"nan\"")
+    return out
+}
+
+// host_target() reports the compiled target; the shared host runtime is written
+// for aarch64-linux, so rewrite its constant for x86_64-linux builds.
+fn hc_x64_patch_host_src(src: String) -> String {
+    var out = src
+    out = out.replace("return \"aarch64-linux\"", "return \"x86_64-linux\"")
+    return out
+}
