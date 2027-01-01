@@ -24,8 +24,9 @@
 - **参考**：`tests/run_tests.py` **690/690**、`tests/tools_cli/run_tooling_tests.py` **46/46**、`tests/x64/run_x64_tests.py` **307/307**、`fmt --check` 全仓 **1520** 文件；M1：lexer **21**（1516 语料）、diag **401 消息**、parser **4**（1516）、AST **4**（1516）、fuzz **300**、check 官方 **379** + 全语料 **1516/1516**；LSP 参考 `run_tests.py::test_lsp` **13/13**。
 - **H**：`run_hc_checks.py --compiler build/hydrogen` **1861/1861**（+15 正 / +26 负 M3 夹具）；`tests/selfhost/hc_x64/checks.py --compiler <seed>` **24/24**；`run_cli_checks.py --reference build/hydrogen --candidate <seed>` **46/46**；`tests/lsp/run_lsp_tests.py` H 候选 **33/33**；`run_hc_frontend_checks.py --compiler build/hydrogen --hc <seed> --with-stage1` 全过：check_dump **2,062,891 B `ac23afc5009afe55c45d65d454a82be67af7ea4631c1ba7df8dc0b7e0cbd45cf`**（stage0/stage1 逐字节一致），官方 379 + 全语料 1516 双阶段；tests/run 调查 **157/157**、0 mismatch。
 - **自举 fixpoint**：过渡 512 MiB seed → 1.4.26 源码 boot1==boot2==boot3 **3,730,393 B `eb1f37fa393d5bc4a68db8641bf78f4a7920e086c6e51204c97fc7acae8253bf`**（183/177/166s，峰值 RSS 617,744 KB）；`hc-boot-1426` 即该二进制。
-- **Windows 云端**：1.4.26 `hydrogen.exe` host **62/62**、PE 远程套件 **768/768**（发布后回填具体 run）。
-- **发布**：待发布后回填（commit/tag、CI run、npm、GitHub Release 资产、seed 切换）。
+- **Windows 云端**：1.4.26 `hydrogen.exe`（8,349,149 B）host **62/62**；PE 远程套件 **768/768**（winsrv 串行运行，约 10 分钟）。注：winsrv 的 Defender 曾把新构建的 `channel` 与 gfx 探针 `prog.exe` 误报为 `Trojan:Win32/Wacatac.*!ml` 并隔离（2 例 `Start-Process` 找不到文件）；为 `C:\H\hydrogen-winpe`/`hydrogen-remote`/`hydrogen-winpe-test` 添加测试目录排除后过滤复跑与全量复跑均通过，属环境问题非代码回归。
+- **发布（2027-01-01）**：commit `4472515` / tag `v1.4.26`；npm-publish run 53109151546 成功（3m46s）：npm `@xiaxia212/hydrogen@1.4.26`（latest、provenance、gitHead `4472515faeb28c33a432f3ebb0486ee8ca82dbf0`，shasum `243ad7dae5ec12ad7f92f19777999f26f7057be0`；registry 安装验证 version=1.4.26、`run examples/hello.hydro` 输出 `Hello, Hydrogen!`）、GitHub Release `v1.4.26` 附 tarball（4,808,389 B）与 `hc-aarch64-linux`（3,730,393 B，sha256 `eb1f37fa393d5bc4a68db8641bf78f4a7920e086c6e51204c97fc7acae8253bf`）；selfhost-checks run 53108488479 success（5m52s，`bootstrap-1.4.26` → stage1 门禁，379+1516 双阶段，check_dump `ac23afc5…`）。
+- **Seed 切换**：`bootstrap-1.4.26` 过渡预发布资产（3,730,393 B `eb1f37fa…`）已发布并核验；两个 workflow 的 seed 已从它切换到 `v1.4.26/hc-aarch64-linux`（Bootstrap seed 更新提交见 1.4.26 结果文档）。
 
 ### 限制
 

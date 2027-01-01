@@ -207,6 +207,12 @@ make -f Makefile.win -j4 \
 - **Linux 回归**：`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、tour
   10/10；其余见 `AGENTS.md` §10 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### 1.4.26 云端复核（2027-01-01，winsrv）
+
+- MinGW-w64 GCC 14-posix 交叉构建 `hydrogen.exe`（8,349,149 B，版本 1.4.26）；`run_windows_host_tests.py --host winsrv --hydrogen /tmp/buildwin1426/hydrogen.exe` **62/62 通过**。
+- PE 远程套件 **768/768 通过**（`HYDROGEN_BIN=build/hydrogen python3 tests/windows/run_windows_tests.py --host winsrv --remote-dir C:/H/hydrogen-winpe`，约 10 分钟，WSL 保持 Stopped）。
+- 环境注意：winsrv 的 Windows Defender 曾将新构建的 `channel` 夹具与 gfx 硬件探针 `prog.exe` 误报为 `Trojan:Win32/Wacatac.B!ml` / `C!ml` 并隔离，表现为 `Start-Process` 报找不到文件（首次跑 766/768，过滤复跑同样 2 例失败）；为测试目录 `C:\H\hydrogen-winpe`、`C:\H\hydrogen-remote`、`C:\H\hydrogen-winpe-test` 添加 Defender 排除路径后过滤复跑 2/2、全量复跑 768/768 通过。属 Defender ML 误报，非编译器回归；后续如需更严格的“干净环境”验证，可先清空测试目录并在无排除条件下复跑。
+
 ## 6. 已知限制与未验证项
 
 - **构建脚本**：§3.2 的 Windows 本地构建方式未在装有 MinGW-w64 的 Windows 上实际运行（本环境

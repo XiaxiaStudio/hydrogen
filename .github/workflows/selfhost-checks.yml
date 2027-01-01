@@ -45,11 +45,12 @@ jobs:
 
       - name: Fetch published H bootstrap compiler
         run: |
-          # Transition seed for 1.4.26: H-built hc with the 512 MiB GC heap.
-          # (The v1.4.25 seed's 256 MiB heap cannot compile the M3 sources.)
-          # After v1.4.26 is released this moves to releases/download/v1.4.26.
+          # Pinned bootstrap seed: H-built hc from v1.4.26 (512 MiB GC heap).
+          # The v1.4.25 seed (256 MiB heap) cannot compile the M3-era sources.
+          # Update this pinned release when future compiler sources need
+          # newer H language features not understood by the seed.
           curl -fsSL -o /tmp/hc-aarch64-linux \
-            https://github.com/XiaxiaStudio/hydrogen/releases/download/bootstrap-1.4.26/hc-aarch64-linux
+            https://github.com/XiaxiaStudio/hydrogen/releases/download/v1.4.26/hc-aarch64-linux
           chmod +x /tmp/hc-aarch64-linux
           ls -lh /tmp/hc-aarch64-linux
 

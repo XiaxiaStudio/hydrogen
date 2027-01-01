@@ -10,10 +10,10 @@
 - [x] H x86_64-linux 后端首版（commit `4cb8fc3`，`hc_x64.hydro` 2,034 行 + `hc.hydro`/`a64.hydro` 目标分发 + `docs/X64_BACKEND_H.md` + `tests/selfhost/hc_x64/` 13 正/2 拒绝/24 检查）；`run_cli_checks.py` **46/46**（`check_and_build_targets` 转绿）。
 - [x] H GC 堆 256→512 MiB、meta 16→32 MiB、markstack 64→128 MiB，运行时全局区迁至元数据 24 MiB 偏移；`gc_stress_alloc` 循环 300→600；新编译器 `_start` 实测映射 512/32/128 MiB。
 - [x] 验证：reference `run_tests` **690/690**、tooling **46/46**、x64 **307/307**、fmt **1520**；H `run_hc_checks` **1861/1861**、`hc_x64` **24/24**、CLI **46/46**、LSP H **33/33**、M1 lexer 21 + diag 401 + parser 4 + AST 4 + fuzz 300 + 官方 379 + 全语料 **1516/1516**；gate 全过（check_dump **2,062,891 B `ac23afc5…`** 不变，官方 379 + 全语料 1516 双阶段，stage0/stage1 一致）；fixpoint boot1==boot2==boot3 **3,730,393 B `eb1f37fa…`**（183/177/166s，RSS ≈617 MB）。
-- [ ] Windows 云端 1.4.26 `hydrogen.exe` host **62/62** + PE 套件 **768/768**。
-- [ ] Bootstrap：发布 `bootstrap-1.4.26` 过渡预发布资产（512 MiB H-built seed `hc-aarch64-linux`，3,730,393 B `eb1f37fa…`），两个 workflow 指向它；push main 后 selfhost-checks 绿；tag `v1.4.26` 后 npm-publish 成功；发布后 seed 切到 `v1.4.26/hc-aarch64-linux`。
-- [ ] 发布/registry 验证：npm `@xiaxia212/hydrogen@1.4.26`（latest+provenance）；GitHub Release `v1.4.26` 附 tarball 与 `hc-aarch64-linux`（3,730,393 B `eb1f37fa…`）；registry 安装 version=1.4.26、hello 正常。
-- [ ] 结果文档回填（CHANGELOG/RELEASE_NOTES_1.4.26/SELF_HOST/2.0_PLAN/ROADMAP/AGENTS/WINDOWS_HOST/X64_BACKEND_H）+ seed 更新提交。
+- [x] Windows 云端 1.4.26 `hydrogen.exe`（8,349,149 B）host **62/62** + PE 套件 **768/768**（winsrv 串行；Defender 误报隔离 `channel`/gfx 探针 2 例，添加 `C:\H\hydrogen-winpe`/`hydrogen-remote`/`hydrogen-winpe-test` 排除后全量复跑通过）。
+- [x] Bootstrap：发布 `bootstrap-1.4.26` 过渡预发布资产（512 MiB H-built seed `hc-aarch64-linux`，3,730,393 B `eb1f37fa…`），两个 workflow 指向它；push main 后 selfhost-checks **53108488479**（5m52s）绿；tag `v1.4.26` 后 npm-publish **53109151546**（3m46s）成功；seed 切到 `v1.4.26/hc-aarch64-linux`。
+- [x] 发布/registry 验证：npm `@xiaxia212/hydrogen@1.4.26`（latest+provenance，gitHead `4472515f…`，shasum `243ad7da…`）；GitHub Release `v1.4.26` 附 tarball（4,808,389 B）与 `hc-aarch64-linux`（3,730,393 B `eb1f37fa…`，下载核验）；registry 安装 version=1.4.26、hello 正常。
+- [x] 结果文档回填（CHANGELOG/RELEASE_NOTES_1.4.26/SELF_HOST/2.0_PLAN/ROADMAP/AGENTS/WINDOWS_HOST/X64_BACKEND_H/docs/learn）+ seed 更新提交。
 
 ## 1.4.25 M2：CLI 阶段 3b 完成——语义 LSP 补全（2027-01-01）
 

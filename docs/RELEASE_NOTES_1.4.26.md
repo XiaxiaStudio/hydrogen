@@ -19,6 +19,11 @@
 - M3 未实现项：泛型 trait 声明、const 泛型、用户自定义 `Iterator`/`IntoIterator`、基础 `async/await`；`impl Trait` 返回仅单 bound 且用 `dyn` 对象表示；显式类型实参未覆盖 `Map::<K,V>::new` 等其余内建类型。
 - H tooling 3 个既有非 MCP 失败不变；Windows H 编译器未做；M2 全量 gate/1.5.0 仍待后续里程碑。
 
-## 发布结果
+## 发布结果（已验证）
 
-- 待发布后回填（commit/tag、CI run、npm、GitHub Release 资产、seed 切换、Windows 云端验证）。
+- **发布提交/tag**：commit `4472515faeb28c33a432f3ebb0486ee8ca82dbf0` / tag `v1.4.26`（含 `0edff3f` task-95、`4cb8fc3` x64 后端、`259a134` 诊断分类、`4472515` 发布准备）。
+- **GitHub Actions**：selfhost-checks run **53108488479** success（5m52s，`bootstrap-1.4.26` → stage1 门禁，379+1516 双阶段，check_dump `ac23afc5…`）；npm-publish run **53109151546** 成功（3m46s，`bootstrap-1.4.26` → `hc-aarch64-linux` 3,730,393 B `eb1f37fa…`）。
+- **npm**：`@xiaxia212/hydrogen@1.4.26`，`latest=1.4.26`，SLSA provenance，gitHead `4472515faeb28c33a432f3ebb0486ee8ca82dbf0`，shasum `243ad7dae5ec12ad7f92f19777999f26f7057be0`；registry 安装验证 version=1.4.26、`run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **GitHub Release**：`v1.4.26`，资产 `xiaxia212-hydrogen-1.4.26.tgz`（4,808,389 B）与 `hc-aarch64-linux`（3,730,393 B，sha256 `eb1f37fa…`；下载核验 + `version`=1.4.26、编译 hello 成功）。
+- **Bootstrap seed**：`bootstrap-1.4.26` 过渡预发布资产已发布并核验（3,730,393 B `eb1f37fa…`）；发布后两个 workflow 的 seed 已切到 `v1.4.26/hc-aarch64-linux`。
+- **Windows 云端验证（1.4.26）**：MinGW-w64 GCC 14-posix 交叉构建 `hydrogen.exe`（8,349,149 B）；`run_windows_host_tests.py --host winsrv` **62/62 通过**；PE 远程套件 **768/768**（winsrv 串行运行，约 10 分钟）。注：winsrv Defender 将新构建的 `channel` 与 gfx 探针 `prog.exe` 误报为 `Trojan:Win32/Wacatac.*!ml` 并隔离，导致 2 例 `Start-Process` 找不到文件；为 `C:\H\hydrogen-winpe`、`C:\H\hydrogen-remote`、`C:\H\hydrogen-winpe-test` 添加 Defender 排除路径后全量复跑 768/768（过滤复跑与全量复跑均通过）；非代码回归。
