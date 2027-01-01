@@ -140,7 +140,7 @@ hydrogen new <name> --template basic|cli|lib  hydrogen init  hydrogen lsp
 ```
 
 - 诊断：`path:line:col: error: [Hxxxx] msg` + 源码行 + `^` + `= help:`；`--message-format=json` 每条诊断一行 JSON 到 stderr（字段见 `docs/DIAGNOSTICS.md`）。
-- 编译器设置（1.6.0）：`hydrogen config list|get KEY|set KEY VALUE|unset KEY|path`；键 `lang`（en/zh-CN）、`color`（auto/always/never）、`default-target`（auto/aarch64-linux/x86_64-linux/x86_64-windows）、`message-format`（human/json）；优先级 `--lang`/`--color`/`--default-target` > `HYDROGEN_*` 环境变量 > `hydrogen.toml [compiler]` > 全局配置 > 默认。详见 `docs/SETTINGS.md`。
+- 编译器设置（1.6.0）：`hydrogen config list|get KEY|set KEY VALUE|unset KEY|path`；键 `lang`（en/zh-CN）、`color`（auto/always/never）、`default-target`（auto/aarch64-linux/x86_64-linux/x86_64-windows）、`message-format`（human/json）；优先级 `--lang`/`--color`/`--default-target` > `HYDROGEN_*` 环境变量 > `hydrogen.toml [compiler]` > 全局配置 > 默认。`lang=zh-CN` 时诊断与 `hydrogen help`/子命令 `--help` 均为中文（1.6.1）。详见 `docs/SETTINGS.md`。
 - `hydrogen help` 总览；`run/build/check/test/new --help` 报 unknown option(exit 2),`fmt/doc/explain/tour/doctor --help` 可用；失败退出码 1、用法 2、panic 101。
 - 原生后端唯一；`--emit-cpp`/`--backend=cpp|auto` 已移除；`--release` 无操作；`-g` 仅 aarch64-linux。
 - `--target` 默认宿主(Linux:aarch64/x86_64-linux；Win:x86_64-windows 可 run/test)；异平台产物只可 build；ARM64:x86_64-linux run/test 需 `HYDROGEN_QEMU=qemu-x86_64-static`；Win 拒绝 `Set`/数组模式/原子/同步/系统钩子（H0802），支持 unsafe/裸指针/线程/Channel/TCP/FFI；`check` 与目标无关。

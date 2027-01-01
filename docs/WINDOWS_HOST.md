@@ -207,6 +207,11 @@ make -f Makefile.win -j4 \
 - **Linux 回归**：`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、tour
   10/10；其余见 `AGENTS.md` §10 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### 1.6.1 云端复核（2027-01-02，winsrv）
+
+- `build/win/hydrogen.exe` 1.6.1（8,819,585 B，sha256 `aa80f812c3c12e91e758fc7b726775334309bdf8415568c3e078bc314c29a0b5`）host 测试 **62/62**（TEMP/TMP 指向排除目录）。
+- `--lang zh-CN help` 与 `--lang zh-CN config --help` 在 Windows 输出中文；用 `cmd /c ... > help.txt` 重定向后校验原始字节为合法 UTF-8（首行 `Hydrogen (H) 1.6.1 — 轻量级编译型语言`、`用法：`）。PowerShell 5.1 把原生程序输出接入管道时会按本地代码页解码（属于 PowerShell 编码行为，不是编译器输出错误）。
+
 ### 1.6.0 云端复核（2027-01-02，winsrv）
 
 - MinGW-w64 GCC 14-posix 交叉构建 `build/win/hydrogen.exe`（**8,811,905 B**，sha256 `16b06a47d9a0277c47baf8e119789834edb328a4780927129f810b699037cbee`，版本 1.6.0；Linux ARM64 `build/hydrogen` 4,935,040 B，sha256 `c92284e0…`）。

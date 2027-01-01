@@ -456,7 +456,63 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 }
 
 void printUsage(std::ostream& os) {
-    os << "Hydrogen (H) 1.6.0 — a lightweight compiled language\n\n"
+    if (diagnosticLanguage() == "zh-CN") {
+        os << "Hydrogen (H) 1.6.1 — 轻量级编译型语言\n\n"
+           << "用法：\n"
+           << "  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- 程序参数...]\n"
+           << "  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n"
+           << "  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n"
+           << "  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n"
+           << "  hydrogen new <name> [--template basic|cli|lib]\n"
+           << "  hydrogen init\n"
+           << "  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n"
+           << "  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n"
+           << "  hydrogen explain [--list] [--json] <code|topic>\n"
+           << "  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n"
+           << "  hydrogen doctor\n"
+           << "  hydrogen config [list|get KEY|set KEY VALUE|unset KEY|path]\n"
+           << "  hydrogen mcp\n"
+           << "  hydrogen lsp\n"
+           << "  hydrogen version\n"
+           << "  hydrogen help\n\n"
+           << "后端：仅原生 —— 直接发射自包含的 AArch64 或 x86-64 机器码与 ELF64\n"
+           << "（程序无需 C/C++ 编译器、汇编器、链接器、libc 或 libm；含 extern \"C\" 声明的\n"
+           << "程序会生成链接 C/C++ 库的动态 ELF）。C++ 后端与 --emit-cpp 已移除；--backend native\n"
+           << "为兼容而保留。未指定输入文件时，build/run/check/test 使用最近的\n"
+           << "hydrogen.toml。-g/--debug 为静态 aarch64-linux 构建生成 DWARF 调试信息\n"
+           << "（.symtab/.debug_info/.debug_line）；--release 仍是空操作，x86-64 目标暂不发射调试信息。\n\n"
+           << "目标：--target 选择原生后端。auto/host（默认）在 Windows 宿主选 x86_64-windows，\n"
+           << "x86-64 Linux 宿主选 x86_64-linux，ARM64 Linux 宿主选 aarch64-linux；显式值接受\n"
+           << "aarch64/arm64/aarch64-linux、x86_64/x86-64/x64/x86_64-linux 与\n"
+           << "x86_64-windows/x86-64-windows/x64-windows/win64。\n"
+           << "x86-64 Linux 产物是仅用系统调用的静态 ELF；程序声明 extern \"C\" 函数时生成链接\n"
+           << "C/C++ 库的动态 ELF。在 ARM64 宿主上运行 x86-64 二进制需把 HYDROGEN_QEMU 指向\n"
+           << "qemu-x86_64-static（否则 run 报错）。Windows 宿主上 x86_64-windows（PE32+）是原生目标，\n"
+           << "run/test 直接执行；ELF 目标可在 Windows 上交叉构建但不能运行。check/fmt 与目标无关，\n"
+           << "始终使用语法/语义前端。\n\n"
+           << "x86_64-windows 产物是 PE32+ 控制台可执行文件；print/println/eprintln、panic/assert/exit、\n"
+           << "字符串/数组/format/数学/parse/Map/Json、args()/stdin/文件/env/时间/exec、线程/TLS/Channel/\n"
+           << "JoinHandle、TCP/DNS/IPv6（Winsock2）与 --test-mode 可用。extern \"C\" FFI 通过 KERNEL32\n"
+           << "（LoadLibraryW/GetProcAddress）动态加载 DLL，使用 Win64 ABI；支持 unsafe/裸指针/volatile/\n"
+           << "布局（addr_of/repr/size_of）。该目标仍拒绝：数组模式、Set<T>、原子、同步原语\n"
+           << "（Mutex/RwLock/Condvar/Once）和 no_std 风格系统钩子（panic_handler/global_allocator/\n"
+           << "raw_alloc/free）。Windows 宿主上 `hydrogen run`/`test` 原生执行 PE；Linux/macOS 宿主上\n"
+           << "`run` 不能运行 PE（可构建后到 Windows 运行，例如 tests/tools/remote_run.py）。\n\n"
+           << "FFI：--include <hdr> 选择 C 头文件（解析原型并推断 ABI）；\n"
+           << "--link <lib> 在 x86_64-linux 映射为 DT_NEEDED（m/stdc++/c/... 或 .so 名称/路径；\n"
+           << "定位到的 DSO 会校验并写入 DT_RUNPATH），在 x86_64-windows 映射为 DLL 名称\n"
+           << "（裸名 -> <name>.dll，c/m -> ucrtbase.dll，或以 .dll 结尾的路径；符号在启动时通过\n"
+           << "GetProcAddress 解析，缺失 DLL/符号会 panic）；--ffi-abi name=kind 覆盖 C 返回 ABI\n"
+           << "（s32|u32|s64|u64|f64|cstr|bool|void|raw）。hydrogen.toml 的 [ffi.abi] 同样有效。\n\n"
+           << "编译器设置（用户全局配置 + `hydrogen config`；项目 `hydrogen.toml` 的 `[compiler]`；\n"
+           << "环境变量 HYDROGEN_LANG/HYDROGEN_COLOR/HYDROGEN_DEFAULT_TARGET/HYDROGEN_MESSAGE_FORMAT；\n"
+           << "命令行 --lang en|zh-CN、--color auto|always|never、\n"
+           << "--default-target auto|aarch64-linux|x86_64-linux|x86_64-windows）：\n"
+           << "  lang、color、default-target、message-format；优先级：命令行 > 环境变量 > 项目 > 全局配置。\n"
+           << "  `hydrogen config list` 显示生效值及来源；`--lang zh-CN` 启用中文诊断与中文帮助。\n";
+        return;
+    }
+    os << "Hydrogen (H) 1.6.1 — a lightweight compiled language\n\n"
        << "Usage:\n"
        << "  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n"
        << "  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n"
@@ -1039,9 +1095,15 @@ int cmdFmt(const std::vector<std::string>& args) {
         } else if (a == "--quiet" || a == "-q") {
             quiet = true;
         } else if (a == "-h" || a == "--help") {
-            std::cout << "Usage: hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n"
-                      << "Formats Hydrogen source files in place; --check exits non-zero if any\n"
-                      << "file would change. With no paths, formats the current project or directory.\n";
+            if (diagnosticLanguage() == "zh-CN") {
+                std::cout << "用法：hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n"
+                          << "原地格式化 Hydrogen 源文件；--check 在文件会变化时以非零状态退出。\n"
+                          << "未指定路径时，格式化当前项目或目录。\n";
+            } else {
+                std::cout << "Usage: hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n"
+                          << "Formats Hydrogen source files in place; --check exits non-zero if any\n"
+                          << "file would change. With no paths, formats the current project or directory.\n";
+            }
             return 0;
         } else if (!a.empty() && a[0] == '-') {
             std::cerr << "hydrogen: unknown fmt option '" << a << "'\n";
@@ -1236,10 +1298,16 @@ int cmdTour(const std::vector<std::string>& args) {
             }
             dir = args[++i];
         } else if (a == "--help" || a == "-h") {
-            std::cout << "Usage: hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n"
-                      << "Interactive lessons: edit the generated .hydro file, press Enter to check,\n"
-                      << "type 's' to skip and 'q' to quit. --list shows the lesson list;\n"
-                      << "--self-test verifies every built-in reference solution.\n";
+            if (diagnosticLanguage() == "zh-CN") {
+                std::cout << "用法：hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n"
+                          << "交互式课程：编辑生成的 .hydro 文件并按回车检查；输入 's' 跳过、'q' 退出。\n"
+                          << "--list 显示课程列表；--self-test 验证全部内置参考解。\n";
+            } else {
+                std::cout << "Usage: hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n"
+                          << "Interactive lessons: edit the generated .hydro file, press Enter to check,\n"
+                          << "type 's' to skip and 'q' to quit. --list shows the lesson list;\n"
+                          << "--self-test verifies every built-in reference solution.\n";
+            }
             return 0;
         } else {
             std::cerr << "hydrogen: unknown tour option '" << a << "'\n";
@@ -1380,9 +1448,15 @@ int cmdExplain(const std::vector<std::string>& args) {
         if (a == "--list" || a == "-l") list = true;
         else if (a == "--json") json = true;
         else if (a == "--help" || a == "-h") {
-            std::cout << "Usage: hydrogen explain [--list] [--json] <code|topic>\n"
-                      << "  <code>   diagnostic code such as H0200\n"
-                      << "  <topic>  concept such as mutability, strings, memory, ffi, gui\n";
+            if (diagnosticLanguage() == "zh-CN") {
+                std::cout << "用法：hydrogen explain [--list] [--json] <code|topic>\n"
+                          << "  <code>   诊断码，例如 H0200\n"
+                          << "  <topic>  概念主题，例如 mutability、strings、memory、ffi、gui、settings\n";
+            } else {
+                std::cout << "Usage: hydrogen explain [--list] [--json] <code|topic>\n"
+                          << "  <code>   diagnostic code such as H0200\n"
+                          << "  <topic>  concept such as mutability, strings, memory, ffi, gui\n";
+            }
             return 0;
         } else if (!a.empty() && a[0] == '-') {
             std::cerr << "hydrogen: unknown explain option '" << a << "'\n";
@@ -1408,24 +1482,32 @@ int cmdExplain(const std::vector<std::string>& args) {
             }
             std::cout << "]}\n";
         } else {
-            std::cout << "Diagnostic codes:\n";
+            const bool zh = diagnosticLanguage() == "zh-CN";
+            std::cout << (zh ? "诊断码：\n" : "Diagnostic codes:\n");
             for (const auto& e : explainCodeEntries()) {
                 std::cout << "  " << e.code << "  " << e.title << "\n";
             }
-            std::cout << "\nTopics:\n  ";
+            std::cout << (zh ? "\n主题：\n  " : "\nTopics:\n  ");
             const auto& ts = explainTopicEntries();
             for (size_t i = 0; i < ts.size(); ++i) {
                 if (i) std::cout << ", ";
                 std::cout << ts[i].name;
             }
-            std::cout << "\n\nUse `hydrogen explain <code|topic>` for details.\n";
+            std::cout << (zh ? "\n\n使用 `hydrogen explain <code|topic>` 查看详情。\n"
+                             : "\n\nUse `hydrogen explain <code|topic>` for details.\n");
         }
         return 0;
     }
     if (topics.empty()) {
-        std::cout << "Usage: hydrogen explain [--list] [--json] <code|topic>\n";
-        std::cout << "Examples: hydrogen explain H0200 | hydrogen explain mutability\n";
-        std::cout << "Run `hydrogen explain --list` to see all codes and topics.\n";
+        if (diagnosticLanguage() == "zh-CN") {
+            std::cout << "用法：hydrogen explain [--list] [--json] <code|topic>\n";
+            std::cout << "示例：hydrogen explain H0200 | hydrogen explain mutability\n";
+            std::cout << "运行 `hydrogen explain --list` 查看全部诊断码和主题。\n";
+        } else {
+            std::cout << "Usage: hydrogen explain [--list] [--json] <code|topic>\n";
+            std::cout << "Examples: hydrogen explain H0200 | hydrogen explain mutability\n";
+            std::cout << "Run `hydrogen explain --list` to see all codes and topics.\n";
+        }
         return 0;
     }
     for (const auto& q : topics) {
@@ -1473,9 +1555,15 @@ int cmdDoc(const std::vector<std::string>& args) {
             }
             outFile = args[++i];
         } else if (a == "--help" || a == "-h") {
-            std::cout << "Usage: hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n"
-                      << "Generates documentation from /// doc comments and declarations.\n"
-                      << "With no paths, scans the current project (hydrogen.toml) or directory.\n";
+            if (diagnosticLanguage() == "zh-CN") {
+                std::cout << "用法：hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n"
+                          << "从 /// 文档注释和声明生成文档。\n"
+                          << "未指定路径时，扫描当前项目（hydrogen.toml）或目录。\n";
+            } else {
+                std::cout << "Usage: hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n"
+                          << "Generates documentation from /// doc comments and declarations.\n"
+                          << "With no paths, scans the current project (hydrogen.toml) or directory.\n";
+            }
             return 0;
         } else if (!a.empty() && a[0] == '-') {
             std::cerr << "hydrogen: unknown doc option '" << a << "'\n";
@@ -1531,6 +1619,18 @@ int cmdDoc(const std::vector<std::string>& args) {
 
 int cmdConfig(const std::vector<std::string>& args) {
     auto usage = [&]() {
+        if (diagnosticLanguage() == "zh-CN") {
+            std::cout << "用法：hydrogen config [list|get KEY|set KEY VALUE|unset KEY|path]\n"
+                      << "设置项：\n"
+                      << "  lang            en | zh-CN          诊断显示语言\n"
+                      << "  color           auto | always | never   人类可读诊断的 ANSI 颜色\n"
+                      << "  default-target  auto | aarch64-linux | x86_64-linux | x86_64-windows\n"
+                      << "  message-format  human | json        默认诊断输出格式\n"
+                      << "\n优先级：--flag > HYDROGEN_* 环境变量 > hydrogen.toml [compiler] > 全局配置 > 默认值\n"
+                      << "全局配置文件：" << globalConfigPath().string() << "\n"
+                      << "  （可用 HYDROGEN_CONFIG 覆盖路径；项目覆盖写在 hydrogen.toml [compiler]）\n";
+            return;
+        }
         std::cout << "Usage: hydrogen config [list|get KEY|set KEY VALUE|unset KEY|path]\n"
                   << "Settings:\n"
                   << "  lang            en | zh-CN          diagnostic display language\n"
@@ -1645,16 +1745,21 @@ int cmdConfig(const std::vector<std::string>& args) {
 int cmdDoctor(const std::vector<std::string>& args) {
     for (const auto& a : args) {
         if (a == "--help" || a == "-h") {
-            std::cout << "Usage: hydrogen doctor\n"
-                      << "Checks the compiler environment: host platform, default target,\n"
-                      << "project detection, PATH, and external tools (gcc/qemu/git).\n";
+            if (diagnosticLanguage() == "zh-CN") {
+                std::cout << "用法：hydrogen doctor\n"
+                          << "检查编译器环境：宿主平台、默认目标、项目检测、PATH 与外部工具（gcc/qemu/git）。\n";
+            } else {
+                std::cout << "Usage: hydrogen doctor\n"
+                          << "Checks the compiler environment: host platform, default target,\n"
+                          << "project detection, PATH, and external tools (gcc/qemu/git).\n";
+            }
             return 0;
         }
         std::cerr << "hydrogen: unknown doctor option '" << a << "'\n";
         return 2;
     }
     std::cout << "Hydrogen doctor\n";
-    std::cout << "  version: 1.6.0\n";
+    std::cout << "  version: 1.6.1\n";
 #if defined(__aarch64__)
     const char* hostArch = "aarch64";
 #elif defined(__x86_64__)
@@ -1859,7 +1964,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (cmd == "version" || cmd == "--version" || cmd == "-V") {
-            std::cout << "Hydrogen (H) 1.6.0\n";
+            std::cout << "Hydrogen (H) 1.6.1\n";
             return 0;
         }
         std::vector<std::string> rest(args.begin() + 1, args.end());

@@ -3,6 +3,15 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.6.1 中文帮助（2027-01-02）
+
+- [x] `hydrogen help`/`--help`/无参数与 `fmt`/`tour`/`explain`/`doc`/`config`/`doctor` 的 `--help` 随 `lang` 输出中文；`explain --list` 标题/提示/无参数用法中文化；默认英文不变。
+- [x] 版本同步 1.6.1：`src/main.cpp`（4 处）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`（1.6.1.0）、`npm/package.json`；Linux/Windows 构建成功（4,934,944 B sha256 `f851d2e5…`；8,819,585 B sha256 `aa80f812…`）。
+- [x] 文档：`SETTINGS.md`/`SPEC.md`（v1.6.1）/`DIAGNOSTICS.md`/`CHANGELOG.md`/`RELEASE_NOTES_1.6.1.md`/`npm/README.md`/`AGENTS.md`/`2.0_PLAN.md`/`ROADMAP.md`/`WINDOWS_HOST.md`/`docs/llm/cheatsheet.md`。
+- [x] 测试：tooling 新增 4 项 help 检查 → **65/65**；`release_check.py --skip-build` **18/18**（run_tests **742/742**、learn 13、agent_eval 25、GC 14+34、x64 309、games 38、fmt 干净）。
+- [x] Windows winsrv：host **62/62**；`--lang zh-CN help` 与 `config --help` 中文输出（cmd 重定向原始字节为 UTF-8）验证通过。
+- [ ] 提交/tag `v1.6.1`、reference-checks 与 npm-publish 成功、npm registry/Release 验证与文档回填。
+
 ## 1.6.0 编译器设置 + 中文诊断（2027-01-02）
 
 - [x] 设置子系统：新增 `src/settings.{hpp,cpp}`；全局配置（TOML 子集，`HYDROGEN_CONFIG` 可覆盖路径）、项目 `hydrogen.toml [compiler]`、环境变量、CLI 覆盖；`hydrogen config list|get|set|unset|path`。

@@ -683,6 +683,43 @@ def test_settings(res: Results, tmp: pathlib.Path) -> None:
               and "config file:" in p.stdout and "default target: x86_64-windows" in p.stdout,
               p.stdout + p.stderr)
 
+    # Help/usage text follows the display language (1.6.1).
+    p = run([str(HYDROGEN), "help", "--lang", "zh-CN"], cwd=str(empty), env=denv)
+    q = run([str(HYDROGEN), "help"], cwd=str(empty), env=denv)
+    res.check("help/zh-main",
+              p.returncode == 0 and "用法：" in p.stdout and "后端：仅原生" in p.stdout
+              and "编译器设置" in p.stdout and "Usage:" not in p.stdout
+              and q.returncode == 0 and "Usage:" in q.stdout and "Backend:" in q.stdout,
+              p.stdout + p.stderr + q.stdout)
+    help_cfg = tmp / "settings-help-zh.toml"
+    help_cfg.write_text('lang = "zh-CN"\n')
+    p = run([str(HYDROGEN), "help"], cwd=str(empty), env=clean_env(help_cfg))
+    q = run([str(HYDROGEN), "help"], cwd=str(empty),
+            env=clean_env(help_cfg, HYDROGEN_LANG="en"))
+    res.check("help/config-lang-precedence",
+              p.returncode == 0 and "用法：" in p.stdout
+              and q.returncode == 0 and "Usage:" in q.stdout and "用法：" not in q.stdout,
+              p.stdout + q.stdout)
+    p = run([str(HYDROGEN), "config", "--help", "--lang", "zh-CN"], cwd=str(empty), env=denv)
+    q = run([str(HYDROGEN), "doctor", "--help", "--lang", "zh-CN"], cwd=str(empty), env=denv)
+    r = run([str(HYDROGEN), "explain", "--help", "--lang", "zh-CN"], cwd=str(empty), env=denv)
+    s = run([str(HYDROGEN), "fmt", "--help", "--lang", "zh-CN"], cwd=str(empty), env=denv)
+    t = run([str(HYDROGEN), "doc", "--help", "--lang", "zh-CN"], cwd=str(empty), env=denv)
+    u = run([str(HYDROGEN), "tour", "--help", "--lang", "zh-CN"], cwd=str(empty), env=denv)
+    res.check("help/command-zh",
+              all(x.returncode == 0 and "用法：" in x.stdout for x in (p, q, r, s, t, u))
+              and "诊断显示语言" in p.stdout and "检查编译器环境" in q.stdout
+              and "概念主题" in r.stdout and "原地格式化" in s.stdout
+              and "生成文档" in t.stdout and "交互式课程" in u.stdout,
+              "\n".join(x.stdout + x.stderr for x in (p, q, r, s, t, u)))
+    p = run([str(HYDROGEN), "explain", "--list", "--lang", "zh-CN"], cwd=str(empty), env=denv)
+    q = run([str(HYDROGEN), "explain", "--list"], cwd=str(empty), env=denv)
+    res.check("help/explain-list",
+              p.returncode == 0 and "诊断码：" in p.stdout and "主题：" in p.stdout
+              and "查看详情" in p.stdout
+              and q.returncode == 0 and "Diagnostic codes:" in q.stdout and "Topics:" in q.stdout,
+              p.stdout[-500:] + q.stdout[-300:] + p.stderr + q.stderr)
+
 
 def main() -> int:
     if not HYDROGEN.exists():

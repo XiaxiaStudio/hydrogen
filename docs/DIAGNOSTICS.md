@@ -17,7 +17,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 
 - **`lang`**（`en` 默认 / `zh-CN`）：通过 `hydrogen config set lang zh-CN`、项目 `hydrogen.toml [compiler] lang = "zh-CN"`、环境变量 `HYDROGEN_LANG` 或命令行 `--lang zh-CN` 设置；优先级 CLI > 环境 > 项目 > 全局 > 默认。中文模式下人类标签为 `错误:`/`帮助:`，全部诊断码的 help 与**常见错误消息**翻译为中文；未覆盖的消息回退英文（分类码始终基于英文消息）。JSON 的 `message`/`help` 同样本地化，`code`/`severity`/`file`/`line`/`column`/`source` 不变，`title` 沿用既有中文标题。
 - **`color`**（`auto` 默认 / `always` / `never`）：人类诊断可着色（标签红色加粗、help 标签青色）；`auto` 仅在 POSIX stderr 为终端且未设置非空 `NO_COLOR` 时启用，Windows 控制台 `auto` 关闭（可用 `always`）；JSON 永不着色。
-- 完整设置列表、优先级、配置文件位置与别名见 [SETTINGS.md](SETTINGS.md)。`hydrogen explain` 内容本身为中文；`hydrogen help` 与用法文案保持英文。
+- 完整设置列表、优先级、配置文件位置与别名见 [SETTINGS.md](SETTINGS.md)。`hydrogen explain` 内容本身为中文；`hydrogen help`、`fmt`/`tour`/`explain`/`doc`/`config`/`doctor` 的 `--help` 及 `explain --list` 提示自 1.6.1 起随 `lang` 切换中文；未覆盖的 CLI 参数错误保持英文。
 
 ## 诊断码表
 

@@ -1,4 +1,4 @@
-# Hydrogen (H) 语言规范 v1.6.0
+# Hydrogen (H) 语言规范 v1.6.1
 
 本文档描述 Hydrogen 1.6.0（在 1.0–1.5 基础上纳入 1.5.0 语言增量：泛型 trait、const 泛型、显式类型实参、基础 async/await，以及 1.6.0 的编译器设置与诊断本地化；语言保持 1.x 兼容）已实现的语法和语义。未标注“计划”的内容均已有端到端测试覆盖。
 
@@ -1627,7 +1627,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 ### 15.2 `hydrogen explain`
 
 - `hydrogen explain <code>`：按码输出中文解释（原因、常见触发、修复建议、示例），如 `hydrogen explain H0200`、`hydrogen explain H0303`；`--json` 输出 `{"code","title","text"}`。
-- `hydrogen explain <topic>`：概念主题（`mutability`、`value-semantics`、`strings`、`memory`、`closures`、`match`、`option-result`、`testing`、`modules`、`ffi`、`gui`、`settings`、`agent`）。
+- `hydrogen explain <topic>`：概念主题（`mutability`、`value-semantics`、`strings`、`memory`、`closures`、`match`、`option-result`、`testing`、`modules`、`ffi`、`gui`、`settings`、`agent`）。`--list` 的标题与提示随 `lang` 本地化（1.6.1）。
 - `hydrogen explain --list`（可加 `--json`）列出全部诊断码与主题；内容内嵌在编译器二进制中，离线可用。未知代码/主题退出码 1；未知选项退出码 2。
 
 ### 15.3 `///` 文档注释与 `hydrogen doc`
@@ -1695,5 +1695,5 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 - 项目级：`[compiler]` 表（与 `[package]`/`[dependencies]`/`[ffi]` 并列）；未知键/非法值报 H0001（`hydrogen.toml [compiler] ...`）。普通构建/运行/检查/测试命令在读取项目时校验并报错。
 - `default-target` 作用于未显式传 `--target` 的 `build/run/check/test`；显式 `--target` 始终优先。`hydrogen config` 的 `get/list` 返回合并后的有效值，`list` 在每项后标注来源（`cli`/`env`/`project`/`global`/`default`）并显示全局/项目配置文件路径。
 - 环境变量非法值在启动时分命令前报错（退出码 2）；全局配置解析错误报路径/行号（退出码 1）；CLI 非法值退出码 2。`run -- <args>` 中 `--` 之后的参数不参与设置/编译器选项解析。
-- 诊断本地化：`lang=zh-CN` 时标签、全部诊断码 help 与常见错误消息中文化；未覆盖的消息保持英文。`hydrogen explain` 内容本身为中文；`hydrogen help`、用法文本与未覆盖的 CLI 消息保持英文。
+- 诊断本地化：`lang=zh-CN` 时标签、全部诊断码 help 与常见错误消息中文化；未覆盖的消息保持英文。`hydrogen explain` 内容本身为中文；`hydrogen help` 与 `fmt`/`tour`/`explain`/`doc`/`config`/`doctor` 的 `--help` 及 `explain --list` 标题/无参用法自 1.6.1 起随 `lang` 切换中文；未覆盖的 CLI 参数错误保持英文。
 - 详见 [SETTINGS.md](SETTINGS.md)；测试见 `tests/tools_cli/run_tooling_tests.py` 的 `config/*`、`diag/zh-*`、`diag/color`、`doctor/settings` 等用例。

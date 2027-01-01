@@ -116,7 +116,8 @@ hydrogen check bad.hydro --message-format=json   # 既有参数
 - **未翻译的消息回退英文**（标签与 help 仍为中文），例如部分较新的专用诊断或较长的内部组合消息。可在后续版本继续补全，不影响程序行为。
 - JSON 诊断的 `code`/`file`/`line`/`column`/`source`/`severity` 保持稳定；`message` 与 `help` 随 `lang` 本地化，`title` 使用既有中文诊断标题（`explain` 数据本身为中文）。
 - 诊断分类（`Hxxxx`）始终基于稳定的英文诊断消息计算，与显示语言无关；JSON 字段结构不变。
-- `hydrogen explain` 内容本身为中文；`hydrogen help`/CLI 用法文本与未覆盖的 CLI 错误消息保持英文。程序运行时的 `panic:` 文本由程序自身决定，不随编译器设置改变。
+- **帮助文本（1.6.1 起）**：`hydrogen help`（无参数/`--help` 也可）与 `fmt`、`tour`、`explain`、`doc`、`config`、`doctor` 的 `--help` 随 `lang` 显示中文；`explain --list` 的标题、提示与无参数用法也本地化；默认英文输出与 1.6.0 一致。
+- `hydrogen explain` 的正文内容本身为中文；程序运行时的 `panic:` 文本由程序自身决定，不随编译器设置改变；未覆盖的 CLI 参数错误消息保持英文。
 
 ## 颜色（`color`）
 
@@ -133,6 +134,6 @@ hydrogen check bad.hydro --message-format=json   # 既有参数
 
 ## 与其他功能的关系
 
-- 语言语义、目标代码生成、运行时与 GC 行为不受这些设置影响（除 `default-target` 选择编译目标外）；设置只改变诊断呈现与默认编译目标/格式。
+- 语言语义、目标代码生成、运行时与 GC 行为不受这些设置影响（除 `default-target` 选择编译目标外）；设置只改变诊断呈现、帮助文本与默认编译目标/格式。
 - 自动化/测试：测试脚本可通过 `HYDROGEN_CONFIG=/tmp/nonexistent.toml` 隔离用户全局配置，通过清除 `HYDROGEN_LANG` 等环境变量避免外部设置影响；`tests/run_tests.py`、`tests/tools_cli/run_tooling_tests.py`、`tests/x64/run_x64_tests.py`、`tests/learn/check_learn_examples.py`、`tests/release_check.py` 等已内置隔离。
 - H 自举编译器不随 1.6.0 发布，也未实现这些设置；H 侧行为保持冻结。

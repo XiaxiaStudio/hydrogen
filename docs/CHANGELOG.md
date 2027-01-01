@@ -2,6 +2,14 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.6.1 中文帮助（2027-01-02）
+
+- **帮助文本本地化**：`hydrogen help`/`--help`/无参数与 `fmt`/`tour`/`explain`/`doc`/`config`/`doctor` 的 `--help` 在 `lang=zh-CN` 时输出中文（用法列表、后端/目标/Windows 限制/FFI/设置说明）；`explain --list` 标题 `诊断码：`/`主题：`、提示与无参数用法同步中文化；默认英文输出保持 1.6.0 原文。
+- **语言来源**：与诊断一致（`--lang` > `HYDROGEN_LANG` > 项目 `[compiler]` > 全局配置 > `en`）；`docs/SETTINGS.md`、`SPEC.md`、`DIAGNOSTICS.md` 更新帮助语言说明。
+- **版本/包**：`src/main.cpp`（4 处）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`（1.6.1.0）、`npm/package.json` 同步 **1.6.1**；npm 包继续附带 `examples/`、`stdlib/`、`docs/`。
+- **测试/验证**：tooling 新增 `help/zh-main`、`help/config-lang-precedence`、`help/command-zh`、`help/explain-list` → **65/65**；`release_check` **18/18**（run_tests 742、x64 309、games 38 等，fmt 干净）；winsrv host **62/62**；Linux 4,934,944 B sha256 `f851d2e5…`、Windows 8,819,585 B sha256 `aa80f812…`；Windows `--lang zh-CN help`/`config --help` 实测中文正常。
+- **发布记录**：待 `v1.6.1` 标签发布后回填。
+
 ## 1.6.0 编译器设置与中文诊断（2027-01-02）
 
 - **编译器设置（`hydrogen config`）**：新增 `src/settings.{hpp,cpp}`（简单 TOML 全局配置、校验/规范化、环境变量、四层合并）；`hydrogen config list|get KEY|set KEY VALUE|unset KEY|path`；项目 `hydrogen.toml [compiler]`（`Manifest::compiler`）；全局配置路径（Linux `$XDG_CONFIG_HOME`/`~/.config`、Windows `%APPDATA%`、`HYDROGEN_CONFIG` 覆盖）；优先级 CLI > 环境 > 项目 > 全局 > 默认。

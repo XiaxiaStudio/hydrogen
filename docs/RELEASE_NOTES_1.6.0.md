@@ -70,7 +70,7 @@ src/main.hydro:2:18: 错误: [H0200] 类型不匹配：期望 Int，实际为 St
 - **常见诊断消息**中文化：类型不匹配、未知标识符/类型/trait/函数、重复定义、不可变绑定、语法错误（意外 token/字符、期望 token、未闭合字面量/注释、整数字面量超范围）、import/文件错误、match 穷尽/模式、for/范围、格式字符串/参数数量、泛型与 trait 常见错误、const 泛型/async 常见错误、原子/FFI 常见错误、Map::new/impl Trait 等。
 - **未翻译的消息回退英文**（标签与 help 仍为中文）；诊断分类始终按稳定英文消息计算，码/Golden/分类规则不受语言影响。
 - `--message-format=json` 在中文模式下仍输出同样的字段结构：`code`/`severity`/`file`/`line`/`column`/`source` 不变，`message` 与 `help` 本地化，`title` 沿用既有中文标题。
-- 未覆盖范围：`hydrogen help`/用法文本与少量 CLI 参数错误仍为英文；`hydrogen explain` 数据本身为中文；运行期程序输出/`panic:` 不受编译器语言设置影响。
+- 未覆盖范围（1.6.0 当时）：`hydrogen help`/用法文本与少量 CLI 参数错误仍为英文；**1.6.1 已补全中文 help/子命令 `--help`/`explain --list`**。`hydrogen explain` 数据本身为中文；运行期程序输出/`panic:` 不受编译器语言设置影响。
 
 ### 3. 兼容性
 
