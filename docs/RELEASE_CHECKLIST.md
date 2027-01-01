@@ -14,6 +14,7 @@
 - [x] Bootstrap：发布 `bootstrap-1.4.26` 过渡预发布资产（512 MiB H-built seed `hc-aarch64-linux`，3,730,393 B `eb1f37fa…`），两个 workflow 指向它；push main 后 selfhost-checks **53108488479**（5m52s）绿；tag `v1.4.26` 后 npm-publish **53109151546**（3m46s）成功；seed 切到 `v1.4.26/hc-aarch64-linux`。
 - [x] 发布/registry 验证：npm `@xiaxia212/hydrogen@1.4.26`（latest+provenance，gitHead `4472515f…`，shasum `243ad7da…`）；GitHub Release `v1.4.26` 附 tarball（4,808,389 B）与 `hc-aarch64-linux`（3,730,393 B `eb1f37fa…`，下载核验）；registry 安装 version=1.4.26、hello 正常。
 - [x] 结果文档回填（CHANGELOG/RELEASE_NOTES_1.4.26/SELF_HOST/2.0_PLAN/ROADMAP/AGENTS/WINDOWS_HOST/X64_BACKEND_H/docs/learn）+ seed 更新提交。
+- [x] Seed 更新提交 `747317c`（两个 workflow 指向 `v1.4.26/hc-aarch64-linux`）；selfhost-checks run **53111179397** success（6m22s，v1.4.26 seed 拉取与 stage1 门禁 379+1516）；Release tarball sha256 `fed4b261…` 与 npm registry tarball 一致。
 
 ## 1.4.25 M2：CLI 阶段 3b 完成——语义 LSP 补全（2027-01-01）
 
