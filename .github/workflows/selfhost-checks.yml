@@ -46,7 +46,7 @@ jobs:
       - name: Fetch published H bootstrap compiler
         run: |
           curl -fsSL -o /tmp/hc-aarch64-linux \
-            https://github.com/XiaxiaStudio/hydrogen/releases/download/v1.4.24/hc-aarch64-linux
+            https://github.com/XiaxiaStudio/hydrogen/releases/download/v1.4.25/hc-aarch64-linux
           chmod +x /tmp/hc-aarch64-linux
           ls -lh /tmp/hc-aarch64-linux
 

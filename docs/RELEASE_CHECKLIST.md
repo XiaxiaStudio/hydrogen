@@ -7,7 +7,8 @@
 
 - [x] 版本 `1.4.24` → `1.4.25`；`hc_lsp.hydro` gzip+base64 helper（24,748 B）+ `hc_lsp_helper.hydro.txt` 明文源；语义 LSP 全部实现（hover/definition/completion/documentSymbol/rename/formatting/diagnostics）。
 - [x] 验证：LSP H **33/33**（参考 test_lsp 13/13）、CLI **45/46**（仅剩 x86_64 build）、reference run_tests 634、tooling 46、x64 307、fmt 1422；H run_hc_checks 1734、M1 338+1418、survey 142；fixpoint **3,539,577 B `7ed44765…`**（boot-1424 145/119/113s）；gate 全过（hc_h1 3,539,577 B `7ed44765…`、check_dump `0cf2b612…` 不变，338+1418）；Windows 云端 host 62/62。
-- [ ] 发布：`v1.4.25` tag 触发 npm/Release（待验证）；发布后 seed 更新至 v1.4.25。
+- [x] 发布：tag `v1.4.25`（commit `1a5939f`）触发 npm-publish run 53074997413 成功；npm latest=1.4.25+provenance（gitHead `1a5939f0…`）+ GitHub Release `v1.4.25` 附 tarball 与 `hc-aarch64-linux` 3,539,577 B `7ed44765…`；selfhost-checks run 53074990599 success（v1.4.24 seed → stage1，338+1418 双阶段）；两个 workflow 的 seed 更新至 v1.4.25。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1425 @xiaxia212/hydrogen@1.4.25` → version=1.4.25、hello 正常；`hc-aarch64-linux` 资产下载/sha/version 核验通过。
 - [ ] 后续（非 task-94）：H x86_64-linux 后端（CLI 最后失败）、H tooling 3 个非 MCP 失败、H Windows 编译器、M3 H 侧语言移植（task-95）。
 
 ## 1.4.24 M2：CLI 阶段 3b（部分）LSP 框架与诊断（2027-01-01）

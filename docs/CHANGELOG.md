@@ -10,7 +10,8 @@
 - **验证（2027-01-01）**：CLI 差分（`/tmp/hc25_fix1`）**45/46**（仅剩 x86_64 build；`lsp_session`/`lsp_diagnostics` 通过）；`tests/lsp/run_lsp_tests.py` H **33/33**（此前 2/27）；参考 `run_tests.py::test_lsp` 13/13；reference run_tests **634/634**、tooling **46/46**、x64 **307/307**、fmt **1422**；H `run_hc_checks` **1734/1734**、M1 **338+1418**、survey **142/142**；fixpoint `hc-boot-1424` → fix1==fix2==fix3 **3,539,577 B、sha256 `7ed447657fbac5ed8e0b7bd83a44fce0d1c6022fefd5e13af184fac072cadae0`**（145/119/113s）；gate `--hc hc-boot-1424 --with-stage1` 全过：**338+1418** 双阶段（48s），stage1 hc_h1 **3,539,577 B `7ed44765…`**，check_dump **1,976,219 B `0cf2b612…`** 不变；Windows 云端 1.4.25 `hydrogen.exe`（8,301,379 B）host **62/62**（PE 1.4.22 768/768，未重跑）。
 - **task-94 完成**：LSP 会话/诊断/语义/重命名/格式化全部通过；M2 前端 gate 通过。
 - **未完成/限制**：H 编译器 `--target=x86_64-linux` 仍未支持（x64 后端待实现）；LSP helper Linux-only、`didChange` 全量文档、语义分析器为自包含实现（覆盖当前 tests/lsp，不声称任意边界语法）；H tooling 3 个既有非 MCP 失败（`diag/compile-fail-corpus`、`diag/sample-code-mapping`、`doctor/bad-option`）。
-- **发布**：待 `v1.4.25` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- **发布（2027-01-01）**：tag `v1.4.25`（commit `1a5939f`）触发 npm-publish run 53074997413 成功（3m26s）：npm `@xiaxia212/hydrogen@1.4.25`（`latest=1.4.25`、SLSA provenance、gitHead `1a5939f0a3cf5e581cacdec95a0f0e02811df369`；registry 安装验证 version=1.4.25、hello 正常）、GitHub Release `v1.4.25` 附 tarball 与 `hc-aarch64-linux`（3,539,577 B，sha256 `7ed447657fbac5ed8e0b7bd83a44fce0d1c6022fefd5e13af184fac072cadae0`）；selfhost-checks run 53074990599 success（5m43s，v1.4.24 seed → stage1 门禁，338+1418 双阶段）；先前 WSL 文档提交 `36cac96` 的 selfhost-checks run 53072381165 也成功。
+- **Bootstrap seed 更新**：两个 workflow 的 seed 从 v1.4.24 更新为 v1.4.25 `hc-aarch64-linux`（同 AST_MAX_NODES 1,048,576；资产已下载核验）。
 
 ## 1.4.24 M2 CLI 阶段 3b（部分）：LSP 框架与诊断（2027-01-01）
 
