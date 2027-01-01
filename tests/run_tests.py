@@ -3,11 +3,18 @@
 
 Run from anywhere: python3 tests/run_tests.py
 Requires build/hydrogen (make test builds it first).
+
+Host-architecture expectations: the native/default target is the host itself
+(aarch64-linux on AArch64, x86_64-linux on x86-64), so architecture-specific
+checks below are selected from platform.machine() instead of assuming AArch64:
+self-contained ELF checks assert the host's e_machine, and the AAPCS64 FFI
+fixture must run on AArch64 hosts but be rejected with H0802 on x86-64 hosts.
 """
 from __future__ import annotations
 
 import os
 import pathlib
+import platform
 import shlex
 import subprocess
 import sys
@@ -19,6 +26,23 @@ TEST_BLOCK_DIR = ROOT / "tests" / "test_blocks"
 COMPILE_FAIL_DIR = ROOT / "tests" / "compile_fail"
 CLI_DIR = ROOT / "tests" / "cli"
 NATIVE_DIR = ROOT / "tests" / "native"
+
+# e_machine of the native backend's output for the host's default target.
+# The backend emits a static ELF for the host (183 = AArch64, 62 = x86-64);
+# static/no-interp/execution requirements are identical on both hosts.
+HOST_ELF_MACHINE = {"aarch64": 183, "x86_64": 62}
+
+AAPCS64_HOST_ERROR = 'extern "aapcs64" ABI is not supported for the x86_64-linux target'
+
+
+def host_arch() -> str:
+    """Return the normalized host architecture ("aarch64" or "x86_64")."""
+    machine = platform.machine().lower()
+    if machine in ("amd64", "x64"):
+        return "x86_64"
+    if machine == "arm64":
+        return "aarch64"
+    return machine
 
 
 class Results:
@@ -79,6 +103,31 @@ def diff_text(expected: str, actual: str) -> str:
     return "\n".join(lines[:12])
 
 
+def check_host_arch_run(
+    p: subprocess.CompletedProcess, stem: str
+) -> tuple[bool, str] | None:
+    """Return (ok, detail) for run fixtures whose result depends on the host
+    architecture, or None to let the caller apply the normal golden check.
+
+    tests/run/ffi_abi_aapcs64 is native AAPCS64 FFI: on an AArch64 Linux host
+    (default target aarch64-linux) it builds and prints the .out golden.  On an
+    x86-64 Linux host the default target is x86_64-linux, whose backend only
+    lowers SysV/extern "C" FFI, so the compiler must reject the program with
+    H0802 before running it.  Both expectations keep the check count stable.
+    """
+    if stem != "ffi_abi_aapcs64":
+        return None
+    if host_arch() == "x86_64":
+        ok = (
+            p.returncode != 0
+            and p.stdout == ""
+            and "H0802" in p.stderr
+            and AAPCS64_HOST_ERROR in p.stderr
+        )
+        return ok, f"exit={p.returncode}\nstdout={p.stdout!r}\nstderr={p.stderr!r}"
+    return None
+
+
 def test_run_files(res: Results) -> None:
     for hy in sorted(RUN_DIR.glob("*.hydro")):
         base = hy.with_suffix("")
@@ -110,6 +159,10 @@ def test_run_files(res: Results) -> None:
             p = run_cmd(args, input_text=input_text)
         except subprocess.TimeoutExpired:
             res.check(name, False, "timed out")
+            continue
+        arch_result = check_host_arch_run(p, hy.stem)
+        if arch_result is not None:
+            res.check(name, arch_result[0], arch_result[1])
             continue
         detail = ""
         ok = True
@@ -415,6 +468,7 @@ def elf_info(path: pathlib.Path) -> dict | None:
 
 def test_native(res: Results) -> None:
     hy = str(HYDROGEN)
+    expected_machine = HOST_ELF_MACHINE.get(host_arch())
     for hy_file in sorted(NATIVE_DIR.glob("*.hydro")):
         base = hy_file.with_suffix("")
         name = f"native/{hy_file.name}"
@@ -477,10 +531,14 @@ def test_native(res: Results) -> None:
     ok = (
         p.returncode == 0
         and info is not None
-        and info["machine"] == 183
+        and expected_machine is not None
+        and info["machine"] == expected_machine
         and not info["interp"]
     )
-    detail = f"exit={p.returncode}\n{p.stdout}\n{p.stderr}\nelf={info}"
+    detail = (
+        f"exit={p.returncode}\n{p.stdout}\n{p.stderr}\nelf={info}\n"
+        f"expected e_machine={expected_machine} for host {host_arch()}"
+    )
     if ok:
         q = subprocess.run([str(binp)], capture_output=True, text=True, env=env)
         ok = q.returncode == 0 and q.stdout == expected
@@ -496,8 +554,17 @@ def test_native(res: Results) -> None:
         cwd=str(ROOT), env=env, capture_output=True, text=True,
     )
     info = elf_info(def_bin)
-    ok = p.returncode == 0 and info is not None and info["machine"] == 183 and not info["interp"]
-    detail = f"exit={p.returncode}\n{p.stdout}\n{p.stderr}\nelf={info}"
+    ok = (
+        p.returncode == 0
+        and info is not None
+        and expected_machine is not None
+        and info["machine"] == expected_machine
+        and not info["interp"]
+    )
+    detail = (
+        f"exit={p.returncode}\n{p.stdout}\n{p.stderr}\nelf={info}\n"
+        f"expected e_machine={expected_machine} for host {host_arch()}"
+    )
     if ok:
         q = subprocess.run([str(def_bin)], capture_output=True, text=True, env=env)
         ok = q.returncode == 0 and q.stdout == expected
@@ -569,6 +636,10 @@ def test_native_run_parity(res: Results) -> None:
             p = run_cmd(args, input_text=input_text, timeout=60)
         except subprocess.TimeoutExpired:
             res.check(name, False, "timed out")
+            continue
+        arch_result = check_host_arch_run(p, hy_file.stem)
+        if arch_result is not None:
+            res.check(name, arch_result[0], arch_result[1])
             continue
         ok = True
         detail = ""

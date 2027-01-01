@@ -90,6 +90,19 @@ tests/tools/remote_run.py --host).
 qemu discovery order: $QEMU_X86_64, /tmp/x64tools/qstatic/usr/bin/
 qemu-x86_64-static, qemu-x86_64-static on PATH, qemu-x86_64 on PATH.  On an
 x86-64 host the built binaries are executed directly if no emulator is found.
+
+Check-count note: the suite has 305 checks on an x86-64 host and 307 on an
+AArch64 host with qemu.  The two extra checks are intentional: test_cli
+verifies one `run` behavior when the x86-64 target is native (direct
+execution) but three when it is foreign (missing-qemu error, qemu run, and
+bad-qemu error).
+
+WSL1 note: the TCP fixtures (tcp_loopback, tcp_errors, tcp_peer_closed)
+assume real Linux socket semantics.  WSL1's syscall translation layer deviates
+(duplicate bind/listen is accepted; writing after the peer closes succeeds),
+so those three checks can fail on WSL1.  They are not treated as expected
+failures; validate socket behavior on a real Linux kernel (native x86-64 host
+or qemu-user on AArch64).
 Exits non-zero if any check fails.
 """
 from __future__ import annotations
@@ -1272,6 +1285,9 @@ def test_cli(res: Results, tmp: pathlib.Path, qemu: Optional[str]) -> None:
     )
 
     # --- run: direct on x86-64 hosts, via $HYDROGEN_QEMU on cross hosts ---
+    # This branch contributes 1 check on x86-64 (direct run) vs 3 on
+    # AArch64+qemu (missing-qemu error, qemu run, bad-qemu error), which is
+    # the 305 vs 307 total difference noted in the module docstring.
     if on_x86_host:
         p = run_cmd([str(HYDROGEN), "run", str(hello), f"--target={TARGET}"], cwd=tmp,
                     env=minimal_env())

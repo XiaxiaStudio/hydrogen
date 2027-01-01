@@ -261,20 +261,31 @@ make -f Makefile.win -j4 \
     `/mnt/c/WSL/...` 执行；`wsl -l -v` 输出为 UTF-16LE）。
   - 文件交换：`scp FILE winsrv:C:/WSL/FILE`，WSL 内为 `/mnt/c/WSL/FILE`；执行 ELF 前先复制到
     `/tmp` 并 `chmod +x`（`/mnt/c` 挂载无可靠执行位）。
-  - 仓库与构建：Ubuntu 内 `/root/hydrogen` 为 GitHub tag `v1.4.24` 的浅克隆；`make -j1
-    BUILD_DIR=/tmp/hbuild`（g++ 11.4）163 s 得到参考 `/tmp/hbuild/hydrogen`（1.4.24）。
-- **实测结果（2027-01-01，参考 1.4.24，WSL1，非 qemu）**：
-  - `tests/tools_cli/run_tooling_tests.py`：**46 passed, 0 failed**。
-  - `tests/run_tests.py`：**630 passed, 4 failed / 634**。失败均为测试脚本按 AArch64 宿主假设：
-    `run/ffi_abi_aapcs64` 与 `native_run/ffi_abi_aapcs64`（x86_64-linux 正确拒绝 `extern "aapcs64"`）、
-    `native/self_contained_elf` 与 `native/default_backend_self_contained`（断言 ELF machine=183，
-    x86_64 产物为 62 且无 interp）。在任何真实 x86_64 Linux 宿主上同样会出现，非 WSL1 引入。
-  - `tests/x64/run_x64_tests.py`：**302 passed, 3 failed / 305**（在 x86_64 宿主上总数为 305，较
-    ARM64+qemu 的 307 少 2 项宿主条件检查）。失败为 `x64/tcp_errors`、`x64/tcp_loopback`、
-    `x64/tcp_peer_closed`：WSL1 套接字语义与真实 Linux 不同（重复 bind/listen 未报
-    `Address already in use`；对端关闭后 `write` 返回 ok 而非 `Broken pipe`）。同一批夹具在
-    ARM64 宿主用 qemu-user 跑真实 Linux 内核时 307/307 通过；TCP 语义/端口占用类验证不要以
-    WSL1 结果为准。
+  - 仓库与构建：Ubuntu 内 `/root/hydrogen` 为 GitHub tag `v1.4.24` 的浅克隆（本任务已将其
+    `src/` 与测试文件更新到 1.4.25 对应提交并增量重建）；`make -j1 BUILD_DIR=/tmp/hbuild`
+    （g++ 11.4）全量约 163 s 得到参考 `/tmp/hbuild/hydrogen`。
+- **实测结果（2027-01-01，WSL1，非 qemu）**：
+  - **测试脚本按宿主架构修正后（参考 1.4.25 + 本任务测试脚本改动）**：
+    - `tests/tools_cli/run_tooling_tests.py`：**46 passed, 0 failed**。
+    - `tests/run_tests.py`：**634 passed, 0 failed / 634**。测试脚本现在按宿主选择期望：
+      x86_64 宿主的默认目标是 x86_64-linux，`run/ffi_abi_aapcs64` 与
+      `native_run/ffi_abi_aapcs64` 断言编译器以 `H0802` 拒绝 `extern "aapcs64"`
+      （`extern "aapcs64" ABI is not supported for the x86_64-linux target`，stdout 为空、
+      退出码非 0）；`native/self_contained_elf` 与 `native/default_backend_self_contained`
+      断言与宿主匹配的静态 ELF（x86_64 `e_machine=62`，AArch64 宿主仍为 183）且无
+      `PT_INTERP`，并实际执行验证输出。AArch64 宿主行为保持不变（aapcs64 正常运行、
+      `e_machine=183`；本地 AArch64 复核同为 634/634）。测试数量不因架构而改变。
+    - `tests/x64/run_x64_tests.py`：**302 passed, 3 failed / 305**。x86_64 宿主总数为 305、
+      ARM64+qemu 为 307：`test_cli` 在目标==宿主时只检查 1 项直接执行（x86_64 分支），
+      跨宿主时检查 3 项（缺 qemu 报错、qemu 运行、坏 qemu 报错），相差 2 项是宿主条件分支，
+      并非遗漏。3 项失败为 `x64/tcp_errors`、`x64/tcp_loopback`、`x64/tcp_peer_closed`：
+      WSL1 套接字语义与真实 Linux 不同（重复 bind/listen 未报 `Address already in use`；
+      对端关闭后 `write` 返回 ok 而非 `Broken pipe`）。这 3 项没有标记为预期失败；同一批夹具
+      在 ARM64 宿主用 qemu-user 跑真实 Linux 内核时 307/307 通过；真实 x86_64 Linux 宿主应为
+      305/305。**WSL1 结果不能验证真实 Linux 套接字语义**，TCP/端口占用类验证以真实内核为准。
+  - **修正前基线（参考 1.4.24，历史记录）**：`run_tests.py` 630 passed, 4 failed / 634（4 项均为
+    测试脚本的 AArch64 宿主假设：aapcs64×2、self_contained_elf×2）；tooling 46/46；x64
+    302 passed, 3 failed / 305（同为上述 WSL1 TCP 差异）。
   - **H 编译器 x86_64 宿主**：在 WSL 内用参考 1.4.24 执行
     `hydrogen build selfhost/src/hc.hydro --target=x86_64-linux -o /tmp/hc_x64`（约 1 s）得到
     x86_64 ELF（3,044,531 B）；`/tmp/hc_x64 version/check/fmt` 与默认 `build`（仍输出 AArch64 ELF）

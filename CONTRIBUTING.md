@@ -8,7 +8,7 @@ Requirements: Linux with `g++` (C++20, e.g. GCC 14), Python 3, GNU make. For x86
 
 ```sh
 make -j4                 # build ./build/hydrogen
-python3 tests/run_tests.py           # end-to-end suite (ARM64 native)
+python3 tests/run_tests.py           # end-to-end suite (host-native: AArch64 or x86-64)
 python3 tests/native_diff.py         # frozen golden audit
 python3 tests/x64/run_x64_tests.py   # x86-64 suite (qemu on ARM64 hosts)
 python3 tests/x64_corpus_audit.py    # cross-target corpus audit
@@ -18,6 +18,15 @@ bash tests/run_sanitizers.sh         # ASan/UBSan suite (slow; --full gate)
 python3 tests/release_check.py --full  # release gate
 ./build/hydrogen fmt --check --quiet # formatting
 ```
+
+`tests/run_tests.py` is host-architecture-aware: on AArch64 Linux the default target is
+aarch64-linux (AAPCS64 FFI runs; self-contained ELF `e_machine=183`), while on x86-64 Linux
+the default target is x86_64-linux (the AAPCS64 FFI fixture must be rejected with H0802;
+static ELF `e_machine=62`). Both hosts report 634 checks. `tests/x64/run_x64_tests.py` reports
+307 checks on an AArch64 host with qemu and 305 on an x86-64 host, because the
+`$HYDROGEN_QEMU` cross-run checks only apply when target != host. WSL1 is a syscall
+translation layer, not a real Linux kernel, and can fail the three TCP fixtures; do not use
+it to validate Linux socket semantics.
 
 Read `docs/COMPILER.md` (architecture), `docs/SPEC.md` (language), `docs/X64_BACKEND.md`, `docs/WINDOWS_BACKEND.md`, `docs/CROSS_PLATFORM.md`, `docs/1.0_PLAN.md` (scope and L0/L1/L2 priorities), `docs/RELEASE_CHECKLIST.md`.
 
