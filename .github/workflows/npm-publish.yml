@@ -97,11 +97,11 @@ jobs:
 
       - name: Build H bootstrap compiler from released seed
         run: |
-          # Bootstrap seed: H-built hc from v1.4.23 (AST_MAX_NODES=1048576; supports raw_alloc_keepgc).
+          # Bootstrap seed: H-built hc from v1.4.24 (AST_MAX_NODES=1048576; supports raw_alloc_keepgc).
           # Update this pinned release when future compiler sources need newer
           # H language features not understood by the seed.
           curl -fsSL -o /tmp/hc-bootstrap \
-            https://github.com/XiaxiaStudio/hydrogen/releases/download/v1.4.23/hc-aarch64-linux
+            https://github.com/XiaxiaStudio/hydrogen/releases/download/v1.4.24/hc-aarch64-linux
           chmod +x /tmp/hc-bootstrap
           ls -lh /tmp/hc-bootstrap
           time /tmp/hc-bootstrap selfhost/src/hc.hydro -o /tmp/hc-aarch64-linux

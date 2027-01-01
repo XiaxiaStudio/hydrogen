@@ -17,6 +17,11 @@
 - LSP helper 依赖 Linux `/proc`、`/bin/sh`、`/usr/bin/head`、`/tmp`，Windows H LSP 未覆盖。
 - x86_64-linux build 场景未实现；H tooling 仍有 3 个非 MCP 既有失败（diag×2、doctor bad-option）。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.24` tag 后补充 Actions run、npm provenance/latest、GitHub Release `hc-aarch64-linux` 资产与 registry 安装验证。
+- **发布提交/tag**：commit `1ce729a` / tag `v1.4.24`。
+- **GitHub Actions**：npm-publish run 53067872748 成功；selfhost-checks run 53067865467 success（v1.4.23 seed → stage1，338+1418 双阶段，check_dump `0cf2b612…`）。
+- **npm**：`@xiaxia212/hydrogen@1.4.24`，`latest=1.4.24`，SLSA provenance，gitHead `1ce729a16fc83c93b3c8ac2017c5153b83587b6f`；registry 安装验证通过（`npm install -g --prefix /tmp/npm1424 @xiaxia212/hydrogen@1.4.24` → version=1.4.24、hello 正常）。
+- **GitHub Release**：`v1.4.24`，资产 `xiaxia212-hydrogen-1.4.24.tgz` 与 `hc-aarch64-linux`（3,510,913 B，sha256 `a9061d8be55f0af7f17e567cfe9e9f6baeb85f97c35006d75888600f4205cbee`；下载核验通过）。
+- **Bootstrap seed**：两个 workflow 的 seed 已从 v1.4.23 更新到 v1.4.24 `hc-aarch64-linux`。
+- **Windows 云端验证（1.4.24）**：MinGW-w64 GCC 14-posix 交叉构建 `hydrogen.exe`（8,301,379 B）；`run_windows_host_tests.py --host winsrv` **62/62 通过**；PE 远程套件 1.4.22 为 768/768（1.4.24 仅参考侧版本串/LSP serverInfo 变化，未重跑）。

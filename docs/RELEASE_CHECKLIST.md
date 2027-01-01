@@ -8,7 +8,8 @@
 - [x] 版本 `1.4.23` → `1.4.24`（5 版本文件 + hc CLI/MCP/LSP serverInfo）；新增 `hc_lsp.hydro` 嵌入 helper+LSP 框架/诊断；CLI **45/46**（剩 x86_64 build）。
 - [x] 验证：reference run_tests 634、tooling 46、x64 307、fmt 1422；H run_hc_checks 1734、M1 338+1418、survey 142；fixpoint **3,510,913 B `a9061d8b…`**（hc-boot-1423 117/127/183s）；gate 全过（hc_h1 3,510,913 B `a9061d8b…`、check_dump `0cf2b612…` 不变）；Windows 云端 host 62/62。
 - [ ] **LSP 语义查询**（completion/hover/definition/documentSymbol/rename/formatting、跨文件、tests/lsp 2/27→全绿）与 M2 全量 gate；task-94 保持 in_progress。
-- [ ] 发布：`v1.4.24` tag 触发 npm/Release（待验证）；发布后 seed 更新至 v1.4.24。
+- [x] 发布：tag `v1.4.24`（commit `1ce729a`）触发 npm-publish run 53067872748 成功；npm latest=1.4.24+provenance（gitHead `1ce729a1…`）+ GitHub Release `v1.4.24` 附 tarball 与 `hc-aarch64-linux` 3,510,913 B `a9061d8b…`；selfhost-checks run 53067865467 success（v1.4.23 seed → stage1，338+1418 双阶段）；两个 workflow 的 seed 更新至 v1.4.24。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1424 @xiaxia212/hydrogen@1.4.24` → version=1.4.24、hello 正常（tarball 传播延迟后成功）。
 
 ## 1.4.23 M2：CLI 阶段 3a MCP（2027-01-01）
 

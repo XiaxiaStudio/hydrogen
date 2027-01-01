@@ -10,7 +10,8 @@
 - **版本**：`1.4.23` → **`1.4.24`**（5 个版本文件 + hc CLI/MCP serverInfo/LSP serverInfo）；新增 `hc_lsp.hydro`（M1 语料 1417→**1418**）。
 - **验证（2027-01-01）**：CLI 差分（`/tmp/hc24_fix1`）**45/46**（`lsp_session`/`lsp_diagnostics` 通过；仅剩 `check_and_build_targets` x86_64 build）；reference `run_tests.py` **634/634**、tooling **46/46**、x64 **307/307**、fmt **1422**；H `run_hc_checks.py` **1734/1734**、M1 **338+1418**、survey **142/142**；fixpoint `hc-boot-1423` → fix1==fix2==fix3 **3,510,913 B、sha256 `a9061d8be55f0af7f17e567cfe9e9f6baeb85f97c35006d75888600f4205cbee`**（117/127/183s）；gate `--hc hc-boot-1423 --with-stage1` 全过：**338+1418** 双阶段，stage1 hc_h1 **3,510,913 B `a9061d8b…`**，check_dump **1,976,219 B `0cf2b612…`** 不变；Windows 云端 1.4.24 `hydrogen.exe`（8,301,379 B）host **62/62**（PE 1.4.22 768/768，未重跑）。
 - **未完成/限制（task-94 保持 in_progress）**：LSP 语义查询（completion/hover/definition/documentSymbol/prepareRename/rename/formatting）仍为占位；`tests/lsp/run_lsp_tests.py` 对 H 候选 **2/27**（25 个语义失败）；跨文件 import 图/类型推断/occurrence 重命名未移植；M2 全量 gate 未完全绿；LSP helper 仅 Linux（`/proc`、`/bin/sh`、`/usr/bin/head`、`/tmp`），Windows H LSP 未覆盖；MCP 3 个既有非 MCP tooling 失败未处理。
-- **发布**：待 `v1.4.24` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- **发布（2027-01-01）**：tag `v1.4.24`（commit `1ce729a`）触发 npm-publish run 53067872748 成功：npm `@xiaxia212/hydrogen@1.4.24`（`latest=1.4.24`、SLSA provenance、gitHead `1ce729a16fc83c93b3c8ac2017c5153b83587b6f`）、GitHub Release `v1.4.24` 附 tarball 与 `hc-aarch64-linux`（3,510,913 B，sha256 `a9061d8be55f0af7f17e567cfe9e9f6baeb85f97c35006d75888600f4205cbee`）；selfhost-checks run 53067865467 success（v1.4.23 seed → stage1 门禁，338+1418 双阶段，check_dump `0cf2b612…`）。registry 安装验证：`npm install -g --prefix /tmp/npm1424 @xiaxia212/hydrogen@1.4.24` → version=1.4.24、`run examples/hello.hydro` 输出 `Hello, Hydrogen!`（tarball 短暂传播延迟后成功）。
+- **Bootstrap seed 更新**：两个 workflow 的 seed 从 v1.4.23 更新为 v1.4.24 `hc-aarch64-linux`（已下载核验）。
 
 ## 1.4.23 M2 CLI 阶段 3a：MCP（2027-01-01）
 
