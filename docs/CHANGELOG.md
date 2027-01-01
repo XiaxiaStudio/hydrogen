@@ -13,7 +13,8 @@
 - **版本**：`1.4.22` → **`1.4.23`**（5 个版本文件 + hc CLI version/help/doctor + MCP serverInfo 版本字符串）。
 - **验证（2027-01-01）**：CLI 差分（`/tmp/hc23_fix1`，self-hosted）**43/46**（mcp×2 通过；剩 lsp×2、x86_64 build）；reference `run_tests.py` **634/634**、tooling **46/46**、x64 **307/307**、fmt **1421**；H `run_hc_checks.py` **1734/1734**（独立复跑）、M1 **338+1417**、survey **142/142**；fixpoint `hc-boot-1422` → fix1==fix2==fix3 **3,487,457 B、sha256 `0d0048c688c26f4abe246a54d9dcf18a793ac32fd19baaeecde841b667bd77da`**（113/123/147s）；gate `--hc hc-boot-1422 --with-stage1` 全过：**338+1417** 双阶段，stage1 hc_h1 **3,487,457 B `0d0048c6…`**，check_dump **1,976,219 B `0cf2b612…`** 不变；Windows 云端 1.4.23 `hydrogen.exe`（8,301,379 B）host 测试 **62/62**（PE 1.4.22 为 768/768，未重跑）。
 - **限制**：MCP 仅 Linux 实现（H 编译器当前仅 aarch64-linux）；超时按退出码 124 判定；LSP 仍 not implemented（task-94）；MCP serverInfo/工具 schema 内嵌版本文本需随发布同步；H tooling 3 个非 MCP 既有失败（diag/compile-fail-corpus、diag/sample-code-mapping、doctor/bad-option）；x86_64 build 未支持。
-- **发布**：待 `v1.4.23` tag 触发 npm publish + GitHub Release；结果验证后补充。
+- **发布（2027-01-01）**：tag `v1.4.23`（commit `bae2c41`）触发 npm-publish run 53062735591 成功：npm `@xiaxia212/hydrogen@1.4.23`（`latest=1.4.23`、SLSA provenance、gitHead `bae2c41799dd20efd85e49e3f4edc1c7730a55a3`；registry 安装验证 version=1.4.23、hello 正常）、GitHub Release `v1.4.23` 附 tarball 与 `hc-aarch64-linux`（3,487,457 B，sha256 `0d0048c688c26f4abe246a54d9dcf18a793ac32fd19baaeecde841b667bd77da`）；selfhost-checks run 53062727937 success（v1.4.22 seed → stage1 门禁，338+1417 双阶段，check_dump `0cf2b612…`）。
+- **Bootstrap seed 更新**：两个 workflow 的 seed 从 v1.4.22 更新为 v1.4.23 `hc-aarch64-linux`（同 AST_MAX_NODES 1,048,576；新 release 资产已下载核验）。
 
 ## 1.4.22 M2 CLI 阶段 2d（2027-01-01）
 

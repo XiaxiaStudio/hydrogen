@@ -17,6 +17,12 @@
 - 超时按退出码 124 判定；服务器返回版本/schema 内嵌文本需随发布同步。
 - LSP 仍为 clean not implemented（task-94）；x86_64 build 未实现；H tooling 3 个非 MCP 既有失败（diag×2、doctor bad-option）。
 
-## 发布结果（待验证）
+## 发布结果（已验证）
 
-- 推送 `v1.4.23` tag 后补充 Actions run、npm provenance/latest、GitHub Release `hc-aarch64-linux` 资产与 registry 安装验证。
+- **发布提交/tag**：commit `bae2c41` / tag `v1.4.23`。
+- **GitHub Actions**：npm-publish run 53062735591 成功；selfhost-checks run 53062727937 success（v1.4.22 seed → stage1，338+1417 双阶段，check_dump `0cf2b612…`）。
+- **npm**：`@xiaxia212/hydrogen@1.4.23`，`latest=1.4.23`，SLSA provenance，gitHead `bae2c41799dd20efd85e49e3f4edc1c7730a55a3`。
+- **GitHub Release**：`v1.4.23`，资产 `xiaxia212-hydrogen-1.4.23.tgz` 与 `hc-aarch64-linux`（3,487,457 B，sha256 `0d0048c688c26f4abe246a54d9dcf18a793ac32fd19baaeecde841b667bd77da`；下载核验通过）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm1423 @xiaxia212/hydrogen@1.4.23` → version=1.4.23、`run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **Bootstrap seed**：两个 workflow 的 seed 已从 v1.4.22 更新到 v1.4.23 `hc-aarch64-linux`（AST_MAX_NODES 1,048,576）。
+- **Windows 云端验证（1.4.23）**：MinGW-w64 GCC 14-posix 交叉构建 `hydrogen.exe`（8,301,379 B）；`run_windows_host_tests.py --host winsrv` **62/62 通过**；完整 PE 远程套件 1.4.22 为 768/768（1.4.23 仅参考侧版本串/MCP 版本变化，未重跑）。

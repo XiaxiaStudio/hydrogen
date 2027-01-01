@@ -8,8 +8,9 @@
 - [x] 版本 `1.4.22` → `1.4.23`（5 版本文件 + hc CLI + MCP serverInfo 版本）；H `hydrogen mcp` + 8 tools/resources/超时/canonical JSON；test/fmt/doc CLI 对齐；无新 `.hydro` 夹具。
 - [x] 验证：CLI **43/46**；reference run_tests 634、tooling 46、x64 307、fmt 1421；H run_hc_checks **1734/1734**、M1 **338+1417**、survey 142；fixpoint **3,487,457 B `0d0048c6…`**（hc-boot-1422 113/123/147s）；gate 全过（hc_h1 3,487,457 B `0d0048c6…`，check_dump `0cf2b612…` 不变）。
 - [x] Windows 云端 host 测试 1.4.23 **62/62**（PE 1.4.22 768/768，未重跑）。
-- [ ] 发布：`v1.4.23` tag 触发 npm 1.4.23 provenance + GitHub Release（含新 `hc-aarch64-linux` 资产，待验证）。
-- [ ] registry 安装验证待发布后执行。
+- [x] 发布：tag `v1.4.23`（commit `bae2c41`）触发 npm-publish run 53062735591 成功；npm latest=1.4.23 + provenance（gitHead `bae2c417…`）+ GitHub Release `v1.4.23` 附 tarball 与 `hc-aarch64-linux` 3,487,457 B `0d0048c6…`；selfhost-checks run 53062727937 success（v1.4.22 seed → stage1，338+1417 双阶段）。
+- [x] registry 安装验证：`npm install -g --prefix /tmp/npm1423 @xiaxia212/hydrogen@1.4.23` → version=1.4.23、hello 正常；`hc-aarch64-linux` 资产下载与 sha 核验通过。
+- [x] 两个 workflow 的 bootstrap seed 从 v1.4.22 更新到 v1.4.23 `hc-aarch64-linux`。
 
 ## 1.4.22 M2：CLI 阶段 2d（2027-01-01）
 
