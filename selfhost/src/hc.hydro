@@ -736,7 +736,7 @@
 // `push` growth buffers, `pop`/slice/split/replace allocations, String helper
 // results, array/box/struct/enum clones for value copies, constructor boxes,
 // lambda environments and top-level function-value objects) live in one fixed
-// 256 MiB anonymous mmap managed by a conservative,
+// 512 MiB anonymous mmap managed by a conservative,
 // non-moving mark-sweep GC in hc_rt.hydro. Every allocation is a block
 // [chunk, chunk+total) with a 16-byte header (total at [chunk], reserved word
 // at [chunk+8]); user payloads start at chunk+16, so H String data pointers are
@@ -774,7 +774,7 @@
 // argv copies from the managed heap; read_file keeps its streaming buffer in
 // raw_alloc memory and frees it before returning the final String.
 // `raw_alloc` is separate: it maps a fresh anonymous page-rounded region
-// directly with mmap (independent of the 256 MiB managed heap, so large AST
+// directly with mmap (independent of the 512 MiB managed heap, so large AST
 // arenas work), zero-initialized by the kernel and page-aligned (thus
 // >=16-byte aligned); size<=0 or mmap failure yields null. `raw_free` munmaps
 // the page-rounded region (reclaiming raw blocks; null/<=0 is a no-op). Raw
@@ -985,8 +985,9 @@ const HC_CABI_VOID = 8
 // FFI dynamic ELF reserve: ELF header (64) + 6 program headers (6*56 = 336).
 const HC_FFI_CODE_OFF = 400
 
-// The value heap/GC constants (HC_GC_HEAP_SIZE = 256 MiB, metadata, mark stack,
-// bitmap offsets and size classes) live in hc_rt.hydro and are imported here.
+// The value heap/GC constants (HC_GC_HEAP_SIZE = 512 MiB, 32 MiB metadata,
+// 128 MiB mark stack, bitmap offsets and size classes) live in hc_rt.hydro and
+// are imported here.
 
 struct LocalVar {
     name: String,
@@ -1359,6 +1360,7 @@ struct Compiler {
     trait_assoc_bcount: Array<Int>,
     trait_assoc_bounds: Array<Int>,
     trait_m_names: Array<String>,
+    trait_m_owner: Array<Int>,
     trait_m_nodes: Array<Int>,
     trait_m_has_body: Array<Bool>,
     trait_m_pstart: Array<Int>,
@@ -1367,6 +1369,7 @@ struct Compiler {
     trait_m_bstart: Array<Int>,
     trait_m_bcount: Array<Int>,
     trait_m_bounds: Array<Int>,
+    trait_supers: Array<Int>,
     timpl_trait: Array<Int>,
     timpl_decls: Array<Int>,
     timpl_target_nodes: Array<Int>,
@@ -1614,7 +1617,8 @@ unsafe fn hc_gparams_collect(c: *mut Compiler, list_node: Int) -> GParams {
             }
             j += 1
         }
-        out.bstart.push(out.bounds.len())
+        let bstart_cur = out.bounds.len()
+        out.bstart.push(bstart_cur)
         var bc = 0
         let bcur = ast_get(arena, tp, TP_BOUNDS)
         var bn = bcur
@@ -1622,11 +1626,28 @@ unsafe fn hc_gparams_collect(c: *mut Compiler, list_node: Int) -> GParams {
             let bname = hc_str(c, ast_get(arena, bn, L_VALUE))
             let tid = hc_find_trait(c, bname)
             if tid < 0 {
-                hc_fail_node(c, tp, "unknown trait '" + bname + "'")
+                hc_fail_node(c, tp, "unknown trait '" + bname + "' in bound of type parameter '" + pname + "'")
                 return out
             }
-            out.bounds.push(tid)
-            bc += 1
+            var one: Array<Int> = [tid]
+            let exp = hc_trait_expand_into(c, one, [])
+            var exi = 0
+            while exi < exp.len() {
+                let eb = exp[exi]
+                var exists = false
+                var q = bstart_cur
+                while q < out.bounds.len() {
+                    if out.bounds[q] == eb {
+                        exists = true
+                    }
+                    q += 1
+                }
+                if !exists {
+                    out.bounds.push(eb)
+                    bc += 1
+                }
+                exi += 1
+            }
             bn = ast_get(arena, bn, L_NEXT)
         }
         out.bcount.push(bc)
@@ -2412,9 +2433,70 @@ unsafe fn hc_reset_cycle_state(c: *mut Compiler) {
 // arguments. Fields are resolved under a temporary type-parameter environment
 // and cached by (template, args); recursive references find the in-progress
 // type ID before fields are resolved.
+unsafe fn hc_check_gstruct_bounds(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int, col: Int) -> Bool {
+    let d = (*c).gstruct_decls[tmpl]
+    if d == 0 {
+        return true
+    }
+    let arena = (*c).arena
+    var pcur = ast_get(arena, d, ST_TYPE_PARAMS)
+    var i = 0
+    while pcur != 0 && i < args.len() {
+        let tpnode = ast_get(arena, pcur, L_VALUE)
+        pcur = ast_get(arena, pcur, L_NEXT)
+        let ak = hc_ty_kind(c, hc_ty_resolve(c, args[i]))
+        if ak != HC_TY_INFER && ak != HC_TY_ERR {
+            let pname = hc_str(c, ast_get(arena, tpnode, TP_NAME))
+            var bn = ast_get(arena, tpnode, TP_BOUNDS)
+            while bn != 0 {
+                let bname = hc_str(c, ast_get(arena, bn, L_VALUE))
+                bn = ast_get(arena, bn, L_NEXT)
+                let bound = hc_find_trait(c, bname)
+                if bound >= 0 && !hc_check_trait_bound(c, args[i], bound, pname, line, col) {
+                    return false
+                }
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+unsafe fn hc_check_genum_bounds(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int, col: Int) -> Bool {
+    let d = (*c).genum_decls[tmpl]
+    if d == 0 {
+        return true
+    }
+    let arena = (*c).arena
+    var pcur = ast_get(arena, d, EN_TYPE_PARAMS)
+    var i = 0
+    while pcur != 0 && i < args.len() {
+        let tpnode = ast_get(arena, pcur, L_VALUE)
+        pcur = ast_get(arena, pcur, L_NEXT)
+        let ak = hc_ty_kind(c, hc_ty_resolve(c, args[i]))
+        if ak != HC_TY_INFER && ak != HC_TY_ERR {
+            let pname = hc_str(c, ast_get(arena, tpnode, TP_NAME))
+            var bn = ast_get(arena, tpnode, TP_BOUNDS)
+            while bn != 0 {
+                let bname = hc_str(c, ast_get(arena, bn, L_VALUE))
+                bn = ast_get(arena, bn, L_NEXT)
+                let bound = hc_find_trait(c, bname)
+                if bound >= 0 && !hc_check_trait_bound(c, args[i], bound, pname, line, col) {
+                    return false
+                }
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
 unsafe fn hc_instantiate_gstruct(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int, col: Int) -> Int {
     if tmpl < 0 || tmpl >= (*c).gstruct_names.len() {
         hc_fail(c, line, col, "internal error: unknown generic struct template")
+        return HC_TY_ERR
+    }
+    if !hc_check_gstruct_bounds(c, tmpl, args, line, col) {
         return HC_TY_ERR
     }
     let existing = hc_gstruct_find_inst(c, tmpl, args)
@@ -2580,6 +2662,9 @@ unsafe fn hc_instantiate_gstruct(c: *mut Compiler, tmpl: Int, args: Array<Int>, 
 unsafe fn hc_instantiate_genum(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int, col: Int) -> Int {
     if tmpl < 0 || tmpl >= (*c).genum_names.len() {
         hc_fail(c, line, col, "internal error: unknown generic enum template")
+        return HC_TY_ERR
+    }
+    if !hc_check_genum_bounds(c, tmpl, args, line, col) {
         return HC_TY_ERR
     }
     let existing = hc_genum_find_inst(c, tmpl, args)
@@ -2802,6 +2887,9 @@ unsafe fn hc_ty_name(c: *mut Compiler, t: Int) -> String {
     if k == HC_TY_DYN {
         let tid = (*c).ty_a[rt]
         if tid >= 0 && tid < (*c).trait_names.len() {
+            if (*c).ty_b[rt] == 1 {
+                return "impl " + (*c).trait_names[tid]
+            }
             return "dyn " + (*c).trait_names[tid]
         }
         return "dyn <error>"
@@ -4496,14 +4584,12 @@ unsafe fn hc_peek_expr_type(c: *mut Compiler, node: Int) -> Int {
         }
         if hc_ty_is_dyn(c, rty) {
             let dtid = (*c).ty_a[hc_ty_resolve(c, rty)]
-            if hc_trait_find_method(c, dtid, mname) >= 0 {
-                let dshape = hc_dyn_shape(c, rty, dtid, mname, ast_line(arena, node), ast_col(arena, node))
-                if (*c).failed {
-                    return HC_TY_ERR
-                }
-                if dshape.ok {
-                    return hc_ty_force_resolve(c, dshape.ret)
-                }
+            let dshape = hc_dyn_shape(c, rty, dtid, mname, ast_line(arena, node), ast_col(arena, node))
+            if (*c).failed {
+                return HC_TY_ERR
+            }
+            if dshape.ok {
+                return hc_ty_force_resolve(c, dshape.ret)
             }
             return HC_TY_ERR
         }
@@ -5069,7 +5155,7 @@ unsafe fn hc_ty_box(c: *mut Compiler, payload: Int) -> Int {
 unsafe fn hc_ty_dyn(c: *mut Compiler, tid: Int) -> Int {
     var i = HC_TY_BASE_COUNT
     while i < (*c).ty_kind.len() {
-        if (*c).ty_kind[i] == HC_TY_DYN && (*c).ty_a[i] == tid {
+        if (*c).ty_kind[i] == HC_TY_DYN && (*c).ty_a[i] == tid && (*c).ty_b[i] == 0 {
             return i
         }
         i += 1
@@ -5745,6 +5831,17 @@ fn hc_expr_kind_name(k: Int) -> String {
 // Self in method signatures; only trait objects reject those declarations.
 unsafe fn hc_dyn_check_object_safe(c: *mut Compiler, tid: Int, line: Int, col: Int) -> Bool {
     let tname = (*c).trait_names[tid]
+    let ssup = hc_trait_ancestor_list(c, tid)
+    var ssi = 0
+    while ssi < ssup.len() {
+        let supd = (*c).trait_decls[ssup[ssi]]
+        if supd != 0 {
+            if !hc_dyn_check_object_safe(c, ssup[ssi], line, col) {
+                return false
+            }
+        }
+        ssi += 1
+    }
     if (*c).trait_assoc_count[tid] > 0 {
         let ai = (*c).trait_assoc_start[tid]
         hc_fail(c, line, col, "trait '" + tname + "' is not object safe: trait declares associated type '" + (*c).trait_assoc_names[ai] + "'; associated types are not supported in trait objects")
@@ -6190,6 +6287,9 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
         (*c).never_ret_ok = allow_ret_never
         return proj_t
     }
+    if ast_get( (*c).arena, node, TY_KIND) == TK_IMPL_TRAIT {
+        return hc_impl_trait_not_allowed(c, line, col)
+    }
     if ast_get( (*c).arena, node, TY_KIND) == TK_DYN {
         let tname = hc_str(c, ast_get( (*c).arena, node, TY_NAME))
         let dline = ast_line( (*c).arena, node)
@@ -6246,11 +6346,11 @@ unsafe fn hc_type_of(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
 }
 
 // Resolve a function/lambda/const-guidance type in return position, where
-// the reference permits the Never type.
+// the reference permits the Never type and top-level `impl Trait`.
 unsafe fn hc_type_of_ret(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
     let saved = (*c).never_ret_ok
     (*c).never_ret_ok = 1
-    let t = hc_type_of(c, node, line, col)
+    let t = hc_type_of_ret_impl(c, node, line, col)
     (*c).never_ret_ok = saved
     return t
 }
@@ -6624,6 +6724,9 @@ unsafe fn hc_register_traits(c: *mut Compiler) -> Bool {
         (*c).trait_m_count.push(0)
         let _tid = tid
     }
+    if !hc_resolve_trait_supers(c) {
+        return false
+    }
     // Pass 2: associated types and methods per trait.
     var ti = 0
     while ti < (*c).trait_names.len() {
@@ -6732,6 +6835,7 @@ unsafe fn hc_register_traits(c: *mut Compiler) -> Bool {
                 }
             }
             (*c).trait_m_names.push(mname)
+            (*c).trait_m_owner.push(ti)
             (*c).trait_m_nodes.push(mnode)
             var hb = false
             if ast_get(arena, mnode, FN_BODY) != 0 {
@@ -6789,6 +6893,7 @@ unsafe fn hc_register_traits(c: *mut Compiler) -> Bool {
     (*c).trait_assoc_count.push(0)
     (*c).trait_m_start.push( (*c).trait_m_names.len())
     (*c).trait_m_names.push("alloc")
+    (*c).trait_m_owner.push(atid)
     (*c).trait_m_nodes.push(0)
     (*c).trait_m_has_body.push(false)
     (*c).trait_m_pstart.push( (*c).trait_m_params.len())
@@ -6796,6 +6901,7 @@ unsafe fn hc_register_traits(c: *mut Compiler) -> Bool {
     (*c).trait_m_bstart.push( (*c).trait_m_bounds.len())
     (*c).trait_m_bcount.push(0)
     (*c).trait_m_names.push("dealloc")
+    (*c).trait_m_owner.push(atid)
     (*c).trait_m_nodes.push(0)
     (*c).trait_m_has_body.push(false)
     (*c).trait_m_pstart.push( (*c).trait_m_params.len())
@@ -7042,11 +7148,12 @@ unsafe fn hc_collect_trait_impls(c: *mut Compiler) -> Bool {
             (*c).timpl_assoc_names.push(bname2)
             (*c).timpl_assoc_nodes.push(ast_get(arena, bnode, AB_TYPE))
         }
-        let acount = (*c).timpl_assoc_names.len() - astart
-        // Every trait associated type must be defined.
+        var acount = (*c).timpl_assoc_names.len() - astart
+        // Every trait associated type must be defined or have a default.
         var ta = 0
         while ta < (*c).trait_assoc_count[tid] {
-            let tname2 = (*c).trait_assoc_names[ (*c).trait_assoc_start[tid] + ta]
+            let arec = (*c).trait_assoc_start[tid] + ta
+            let tname2 = (*c).trait_assoc_names[arec]
             var found = false
             var f = 0
             while f < acount {
@@ -7056,8 +7163,23 @@ unsafe fn hc_collect_trait_impls(c: *mut Compiler) -> Bool {
                 f += 1
             }
             if !found {
-                hc_fail(c, iline, icol, "trait impl for '" + tname + "' is missing associated type '" + tname2 + "'")
-                return false
+                var dnode = 0
+                var tdn = ast_get(arena, (*c).trait_decls[tid], TR_ASSOC_TYPES)
+                while tdn != 0 {
+                    let tan = ast_get(arena, tdn, L_VALUE)
+                    tdn = ast_get(arena, tdn, L_NEXT)
+                    if hc_str(c, ast_get(arena, tan, AT_NAME)) == tname2 {
+                        dnode = ast_get(arena, tan, AT_DEFAULT_TYPE)
+                    }
+                }
+                if dnode != 0 {
+                    (*c).timpl_assoc_names.push(tname2)
+                    (*c).timpl_assoc_nodes.push(dnode)
+                    acount += 1
+                } else {
+                    hc_fail(c, iline, icol, "trait impl for '" + tname + "' is missing associated type '" + tname2 + "'")
+                    return false
+                }
             }
             ta += 1
         }
@@ -7156,6 +7278,47 @@ unsafe fn hc_collect_trait_impls(c: *mut Compiler) -> Bool {
         (*c).cur_trait_ctx = old_trait
         (*c).cur_timpl_ctx = old_timpl
         hc_pop_type_env(c, oldn)
+        ti += 1
+    }
+    // Every trait impl must also implement all transitive supertraits of its trait.
+    ti = 0
+    while ti < (*c).timpl_trait.len() {
+        let stid = (*c).timpl_trait[ti]
+        let ancs = hc_trait_ancestor_list(c, stid)
+        if ancs.len() > 0 {
+            let oldn2 = (*c).ty_param_names.len()
+            let ic2 = (*c).timpl_pcount[ti]
+            var pi2 = 0
+            while pi2 < ic2 {
+                let idx2 = (*c).timpl_pstart[ti] + pi2
+                var bs2: Array<Int> = []
+                var bi2 = 0
+                while bi2 < (*c).timpl_bcount[idx2] {
+                    bs2.push( (*c).timpl_bounds[ (*c).timpl_bstart[idx2] + bi2])
+                    bi2 += 1
+                }
+                let op2 = hc_new_opaque_b(c, (*c).timpl_params[idx2], bs2)
+                (*c).ty_param_names.push( (*c).timpl_params[idx2])
+                (*c).ty_param_types.push(op2)
+                pi2 += 1
+            }
+            let tn2 = (*c).timpl_target_nodes[ti]
+            let tt2 = hc_type_of(c, tn2, ast_line(arena, tn2), ast_col(arena, tn2))
+            hc_pop_type_env(c, oldn2)
+            if (*c).failed {
+                return false
+            }
+            let sd2 = (*c).timpl_decls[ti]
+            var ai2 = 0
+            while ai2 < ancs.len() {
+                let sup2 = ancs[ai2]
+                if !hc_ty_implements_trait(c, tt2, sup2, 0) {
+                    hc_fail(c, ast_line(arena, sd2), ast_col(arena, sd2), "impl of trait '" + (*c).trait_names[stid] + "' for type '" + hc_ty_name(c, tt2) + "' requires trait '" + (*c).trait_names[sup2] + "' to be implemented too")
+                    return false
+                }
+                ai2 += 1
+            }
+        }
         ti += 1
     }
     return true
@@ -7441,7 +7604,18 @@ unsafe fn hc_ty_implements_trait(c: *mut Compiler, ty: Int, trait_id: Int, depth
     let rt = hc_ty_resolve(c, ty)
     let k = hc_ty_kind(c, rt)
     if k == HC_TY_DYN {
-        return (*c).ty_a[rt] == trait_id
+        if (*c).ty_a[rt] == trait_id {
+            return true
+        }
+        let ancs = hc_trait_ancestor_list(c, (*c).ty_a[rt])
+        var ai = 0
+        while ai < ancs.len() {
+            if ancs[ai] == trait_id {
+                return true
+            }
+            ai += 1
+        }
+        return false
     }
     if k == HC_TY_OPAQUE || k == HC_TY_PROJECTION || k == HC_TY_INFER {
         var bi = 0
@@ -7808,11 +7982,6 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         }
         let tplist = ast_get(arena, d, ST_TYPE_PARAMS)
         if tplist != 0 {
-            let bnode = hc_gparams_first_bound_node(c, tplist)
-            if bnode != 0 {
-                hc_fail_node(c, bnode, "trait bounds on struct type parameters are not supported yet")
-                return false
-            }
             let gp = hc_gparams_collect(c, tplist)
             if (*c).failed {
                 return false
@@ -7869,11 +8038,6 @@ unsafe fn hc_register_types(c: *mut Compiler) -> Bool {
         }
         let tplist = ast_get(arena, d, EN_TYPE_PARAMS)
         if tplist != 0 {
-            let bnode = hc_gparams_first_bound_node(c, tplist)
-            if bnode != 0 {
-                hc_fail_node(c, bnode, "trait bounds on enum type parameters are not supported yet")
-                return false
-            }
             let gp = hc_gparams_collect(c, tplist)
             if (*c).failed {
                 return false
@@ -9758,8 +9922,8 @@ unsafe fn hc_validate_trait_declarations(c: *mut Compiler) -> Bool {
             tid += 1
             continue
         }
-        var sbs: Array<Int> = []
-        sbs.push(tid)
+        var sbs0: Array<Int> = [tid]
+        var sbs = hc_trait_expand_into(c, sbs0, [])
         let self_t = hc_new_opaque_b(c, "Self", sbs)
         let oldn = (*c).ty_param_names.len()
         let old_trait = (*c).cur_trait_ctx
@@ -10325,8 +10489,8 @@ unsafe fn hc_validate_one_trait_default(c: *mut Compiler, tid: Int, tm: Int) -> 
     tmp.ty_param_names = []
     tmp.ty_param_types = []
     tmp.box_depth = 0
-    var sbs: Array<Int> = []
-    sbs.push(tid)
+    var sbs0: Array<Int> = [tid]
+    var sbs = hc_trait_expand_into(c, sbs0, [])
     let self_t = hc_new_opaque_b(addr_of_mut(tmp), "Self", sbs)
     var envnames: Array<String> = []
     var envtypes: Array<Int> = []
@@ -11503,31 +11667,9 @@ unsafe fn hc_emit_generic_enum_ctor(c: *mut Compiler, node: Int, path: String, a
     let gei = hc_find_genum(c, head)
     let line = ast_line(arena, node)
     let col = ast_col(arena, node)
-    let nparams = (*c).genum_pcount[gei]
-    var targs: Array<Int> = []
-    var from_expected = false
-    var ety = expected_ty
-    if ety != HC_TY_ERR {
-        ety = hc_ty_force_resolve(c, ety)
-        if hc_ty_is_enum(c, ety) {
-            let eei = hc_ty_enum_index(c, ety)
-            if (*c).enum_gbase[eei] == gei && (*c).enum_garg_count[eei] == nparams {
-                let st = (*c).enum_garg_start[eei]
-                var ei = 0
-                while ei < nparams {
-                    targs.push( (*c).enum_gargs[st + ei])
-                    ei += 1
-                }
-                from_expected = true
-            }
-        }
-    }
-    if !from_expected {
-        var vi = 0
-        while vi < nparams {
-            targs.push(hc_new_infer_var(c))
-            vi += 1
-        }
+    let targs = hc_enum_ctor_targs(c, node, head, gei, expected_ty, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
     }
     let tid0 = hc_instantiate_genum(c, gei, targs, line, col)
     if (*c).failed || tid0 == HC_TY_ERR {
@@ -11782,6 +11924,13 @@ unsafe fn hc_emit_box_value_new(c: *mut Compiler, node: Int, args: Int, expected
     var want = HC_TY_ERR
     if hc_ty_is_box(c, expected_ty) {
         want = hc_ty_box_payload(c, expected_ty)
+    }
+    let bexp = hc_box_explicit_payload(c, node)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if bexp != HC_TY_ERR {
+        want = bexp
     }
     let anode = ast_get(arena, args, L_VALUE)
     let aty = hc_emit_expr_expected(c, anode, want)
@@ -13291,7 +13440,11 @@ unsafe fn hc_emit_expr_expected(c: *mut Compiler, node: Int, expected_ty: Int) -
                 let nm = hc_str(c, ast_get( (*c).arena, callee, EX_STR_VALUE))
                 let cnm = hc_canonical_builtin_path(c, nm)
                 if cnm == "Option::Some" || cnm == "Option::None" || cnm == "Result::Ok" || cnm == "Result::Err" {
-                    return hc_emit_expr_expected_done(c, node, hc_emit_constructor(c, cnm, ast_get( (*c).arena, node, EX_ARGS), node, expected_ty), expected_ty)
+                    let cexp = hc_ctor_call_expected(c, node, cnm, expected_ty)
+                    if (*c).failed {
+                        return HC_TY_ERR
+                    }
+                    return hc_emit_expr_expected_done(c, node, hc_emit_constructor(c, cnm, ast_get( (*c).arena, node, EX_ARGS), node, cexp), expected_ty)
                 }
                 if nm == "Box::new" && hc_builtin_box_available(c) {
                     return hc_emit_expr_expected_done(c, node, hc_emit_box_value_new(c, node, ast_get( (*c).arena, node, EX_ARGS), expected_ty), expected_ty)
@@ -13627,6 +13780,7 @@ unsafe fn hc_emit_map_lit(c: *mut Compiler, node: Int, expected_ty: Int) -> Int 
 // `Set::new()` / `Set::new::<T>()`. The element type comes from the explicit
 // type argument or the expected Set<T> type; an untyped empty call is rejected.
 unsafe fn hc_emit_set_new(c: *mut Compiler, node: Int, expected_ty: Int, args: Int, targs: Int) -> Int {
+    (*c).has_collections = 1
     let arena = (*c).arena
     let argc = ast_list_len(arena, args)
     if argc != 0 {
@@ -18428,12 +18582,12 @@ unsafe fn hc_gargs_nesting(c: *mut Compiler, args: Array<Int>) -> Int {
 }
 
 unsafe fn hc_instantiate_gfn(c: *mut Compiler, tmpl: Int, args: Array<Int>, line: Int, col: Int) -> Int {
+    if !hc_gfn_check_bounds(c, tmpl, args, line, col) {
+        return HC_TY_ERR
+    }
     let existing = hc_gfn_find_inst(c, tmpl, args)
     if existing >= 0 {
         return existing
-    }
-    if !hc_gfn_check_bounds(c, tmpl, args, line, col) {
-        return HC_TY_ERR
     }
     if hc_gargs_nesting(c, args) > 32 {
         let arena0 = (*c).arena
@@ -18512,7 +18666,7 @@ unsafe fn hc_emit_generic_call(c: *mut Compiler, node: Int, name: String, tmpl: 
     if explicit != 0 {
         let got = ast_list_len(arena, explicit)
         if got != tcount {
-            hc_fail_node(c, node, "function '" + name + "' expects " + str(tcount) + " type argument(s), got " + str(got))
+            hc_fail_node(c, node, "wrong number of type arguments for function '" + name + "'")
             return HC_TY_ERR
         }
         var ecur = explicit
@@ -18706,6 +18860,9 @@ unsafe fn hc_peek_generic_call_type(c: *mut Compiler, node: Int, tmpl: Int) -> I
                 return HC_TY_ERR
             }
             targs.push(ta)
+        }
+        if !hc_peek_generic_explicit_bounds(c, tmpl, targs, node) {
+            return HC_TY_ERR
         }
     } else {
         var ti = 0
@@ -21016,7 +21173,11 @@ unsafe fn hc_emit_call(c: *mut Compiler, node: Int, expected_ty: Int) -> Int {
     }
     let canon = hc_canonical_builtin_path(c, name)
     if canon == "Option::Some" || canon == "Option::None" || canon == "Result::Ok" || canon == "Result::Err" {
-        return hc_emit_constructor(c, canon, args, node, HC_TY_ERR)
+        let ctor_expect = hc_ctor_call_expected(c, node, canon, HC_TY_ERR)
+        if (*c).failed {
+            return HC_TY_ERR
+        }
+        return hc_emit_constructor(c, canon, args, node, ctor_expect)
     }
     if name == "Box::new" && hc_builtin_box_available(c) {
         return hc_emit_box_value_new(c, node, args, HC_TY_ERR)
@@ -24295,11 +24456,20 @@ unsafe fn hc_emit_generic_static_method(c: *mut Compiler, node: Int, mi: Int, he
     let ic = (*c).mtmpl_impl_pcount[mi]
     let mc = (*c).mtmpl_m_pcount[mi]
     var iargs: Array<Int> = []
-    var i = 0
-    while i < ic {
-        iargs.push(hc_new_infer_var(c))
-        i += 1
+    let sexp = hc_ctor_explicit_targs(c, node, head, ic, line, col)
+    if (*c).failed {
+        return HC_TY_ERR
     }
+    if sexp.len() > 0 {
+        iargs = sexp
+    } else {
+        var i = 0
+        while i < ic {
+            iargs.push(hc_new_infer_var(c))
+            i += 1
+        }
+    }
+    var i = 0
     var margs: Array<Int> = []
     i = 0
     while i < mc {
@@ -28009,21 +28179,32 @@ unsafe fn hc_dyn_vtable_get(c: *mut Compiler, tid: Int, ty: Int, line: Int, col:
     (*c).dyn_vt_ty.push(ty)
     let mstart = (*c).dyn_vt_mfidx.len()
     (*c).dyn_vt_mstart.push(mstart)
-    let mcount = (*c).trait_m_count[tid]
+    let flat = hc_trait_flat_methods(c, tid)
+    let mcount = flat.len()
     (*c).dyn_vt_mcount.push(mcount)
-    let tms = (*c).trait_m_start[tid]
     i = 0
     while i < mcount {
-        let mname = (*c).trait_m_names[tms + i]
-        let fidx = hc_dyn_method_fidx(c, tid, ty, mname, line, col)
+        let tm = flat[i]
+        let owner = (*c).trait_m_owner[tm]
+        let mname = (*c).trait_m_names[tm]
+        let fidx = hc_dyn_method_fidx(c, owner, ty, mname, line, col)
         if (*c).failed {
             return -1
         }
         if fidx < 0 {
-            hc_fail(c, line, col, "internal error: trait object coercion cannot resolve method '" + mname + "' for trait '" + (*c).trait_names[tid] + "' (payload " + hc_ty_name(c, ty) + ")")
+            hc_fail(c, line, col, "internal error: trait object coercion cannot resolve method '" + mname + "' for trait '" + (*c).trait_names[owner] + "' (payload " + hc_ty_name(c, ty) + ")")
             return -1
         }
         (*c).dyn_vt_mfidx.push(fidx)
+        i += 1
+    }
+    let ancs = hc_trait_ancestor_list(c, tid)
+    i = 0
+    while i < ancs.len() {
+        let avi = hc_dyn_vtable_get(c, ancs[i], ty, line, col)
+        if (*c).failed || avi < 0 {
+            return -1
+        }
         i += 1
     }
     return idx
@@ -28041,11 +28222,55 @@ unsafe fn hc_emit_dyn_coerce(c: *mut Compiler, node: Int, actual: Int, expected:
     let ra = hc_ty_force_resolve(c, actual)
     let re = hc_ty_force_resolve(c, expected)
     if hc_ty_is_dyn(c, ra) {
-        if hc_ty_is_dyn(c, re) && (*c).ty_a[hc_ty_resolve(c, ra)] == (*c).ty_a[hc_ty_resolve(c, re)] {
+        let ra_tid = (*c).ty_a[hc_ty_resolve(c, ra)]
+        if hc_ty_is_dyn(c, re) && ra_tid == (*c).ty_a[hc_ty_resolve(c, re)] {
             return re
         }
-        hc_fail_node(c, node, "cannot coerce trait object '" + hc_ty_name(c, ra) + "' to '" + hc_ty_name(c, re) + "'")
-        return HC_TY_ERR
+        var aw = -1
+        if hc_ty_is_dyn(c, re) {
+            let re_tid = (*c).ty_a[hc_ty_resolve(c, re)]
+            let ancs = hc_trait_ancestor_list(c, ra_tid)
+            var ai = 0
+            while ai < ancs.len() {
+                if ancs[ai] == re_tid {
+                    aw = ai
+                }
+                ai += 1
+            }
+        }
+        if aw < 0 {
+            hc_fail_node(c, node, "cannot coerce trait object '" + hc_ty_name(c, ra) + "' to '" + hc_ty_name(c, re) + "'")
+            return HC_TY_ERR
+        }
+        let flat = hc_trait_flat_methods(c, ra_tid)
+        let off = (4 + flat.len() + aw) * 8
+        let obj_slot = (*c).nslots
+        (*c).nslots = obj_slot + 1
+        hc_store_slot(c, obj_slot, 0)
+        let vt_slot = (*c).nslots
+        (*c).nslots = vt_slot + 1
+        let pay_slot = (*c).nslots
+        (*c).nslots = pay_slot + 1
+        hc_load_slot(c, obj_slot, 9)
+        a64_ldr_off(a, 10, 9, 0)
+        a64_ldr_off(a, 11, 10, off)
+        a64_add_reg(a, 10, 10, 11)
+        hc_store_slot(c, vt_slot, 10)
+        hc_load_slot(c, obj_slot, 9)
+        a64_ldr_off(a, 11, 9, 8)
+        hc_store_slot(c, pay_slot, 11)
+        a64_mov_imm(a, 0, 16)
+        a64_bl(a, (*c).rt_alloc)
+        let cell_slot = (*c).nslots
+        (*c).nslots = cell_slot + 1
+        hc_store_slot(c, cell_slot, 0)
+        hc_load_slot(c, cell_slot, 9)
+        hc_load_slot(c, vt_slot, 10)
+        a64_str_off(a, 10, 9, 0)
+        hc_load_slot(c, pay_slot, 11)
+        a64_str_off(a, 11, 9, 8)
+        hc_load_slot(c, cell_slot, 0)
+        return re
     }
     if !hc_ty_is_dyn(c, re) {
         return ra
@@ -28094,17 +28319,31 @@ unsafe fn hc_emit_dyn_coerce(c: *mut Compiler, node: Int, actual: Int, expected:
 // Resolve a trait method's declared parameter/return types for a dyn receiver.
 unsafe fn hc_dyn_shape(c: *mut Compiler, dyn_ty: Int, tid: Int, mname: String, line: Int, col: Int) -> HcDynShape {
     var out = HcDynShape { ok: false, slot: -1, params: [], ret: HC_TY_ERR }
-    let tm = hc_trait_find_method(c, tid, mname)
-    if tm < 0 {
+    let flat = hc_trait_flat_methods(c, tid)
+    var tm = 0
+    var slot = -1
+    var fi = 0
+    while fi < flat.len() {
+        if (*c).trait_m_names[flat[fi]] == mname {
+            tm = flat[fi]
+            slot = fi
+        }
+        fi += 1
+    }
+    if slot < 0 {
         return out
     }
-    out.slot = tm - (*c).trait_m_start[tid]
+    out.slot = slot
     let mnode = (*c).trait_m_nodes[tm]
     let arena = (*c).arena
     let oldn = (*c).ty_param_names.len()
     let old_trait = (*c).cur_trait_ctx
     let old_timpl = (*c).cur_timpl_ctx
-    (*c).cur_trait_ctx = tid + 1
+    var owner = (*c).trait_m_owner[tm]
+    if owner < 0 {
+        owner = tid
+    }
+    (*c).cur_trait_ctx = owner + 1
     (*c).cur_timpl_ctx = -1
     (*c).ty_param_names.push("Self")
     (*c).ty_param_types.push(dyn_ty)
@@ -28339,7 +28578,7 @@ unsafe fn hc_dyn_finalize_vtables(c: *mut Compiler) {
     var i = 0
     while i < n {
         (*c).dyn_vt_doff.push(total)
-        total += 8 * (4 + (*c).dyn_vt_mcount[i])
+        total += hc_dyn_finalize_entry_size(c, i)
         i += 1
     }
     i = 0
@@ -28388,6 +28627,7 @@ unsafe fn hc_dyn_finalize_vtables(c: *mut Compiler) {
             hc_dyn_put64(c, A64_ELF_BASE + (*c).asm.elf_code_off + (*c).fn_code[fidx])
             j += 1
         }
+        hc_dyn_finalize_anc_entries(c, i, n)
         i += 1
     }
     let a = addr_of_mut( (*c).asm)
@@ -29080,8 +29320,8 @@ unsafe fn hc_build(c: *mut Compiler) -> Bool {
     (*c).main_fn = mi
     let a = addr_of_mut( (*c).asm)
     // _start (code offset 0): capture the initial SP in x21 (argc/argv/envp
-    // root area top), mmap the 256 MiB managed value heap, the 16 MiB GC
-    // metadata/bitmap area and the 64 MiB mark stack, initialize the allocator
+    // root area top), mmap the 512 MiB managed value heap, the 32 MiB GC
+    // metadata/bitmap area and the 128 MiB mark stack, initialize the allocator
     // and GC state registers, then call main and exit_group. Any mmap failure
     // leaves x28 = 0 so the first hc_rt_alloc jumps to the OOM panic stub.
     a64_add_imm(a, 21, 31, 0) // x21 = sp (initial argc/argv/envp block)
@@ -35427,6 +35667,414 @@ fn hc_cli_cmd_mcp(argv: Array<String>) -> Int {
     return 0
 }
 
+unsafe fn hc_trait_super_start(c: *mut Compiler, tid: Int) -> Int {
+    var p = 0
+    var t = 0
+    while t < tid {
+        while p < (*c).trait_supers.len() && (*c).trait_supers[p] != -1 {
+            p += 1
+        }
+        p += 1
+        t += 1
+    }
+    return p
+}
+
+unsafe fn hc_trait_super_count(c: *mut Compiler, tid: Int) -> Int {
+    var p = hc_trait_super_start(c, tid)
+    var n = 0
+    while p < (*c).trait_supers.len() && (*c).trait_supers[p] != -1 {
+        n += 1
+        p += 1
+    }
+    return n
+}
+
+unsafe fn hc_trait_ancestors(c: *mut Compiler, tid: Int, outIn: Array<Int>) -> Array<Int> {
+    var out = outIn
+    let n = hc_trait_super_count(c, tid)
+    let st = hc_trait_super_start(c, tid)
+    var i = 0
+    while i < n {
+        let sup = (*c).trait_supers[st + i]
+        var dup = sup == tid
+        var k = 0
+        while k < out.len() {
+            if out[k] == sup {
+                dup = true
+            }
+            k += 1
+        }
+        if !dup {
+            out.push(sup)
+            out = hc_trait_ancestors(c, sup, out)
+        }
+        i += 1
+    }
+    return out
+}
+
+unsafe fn hc_trait_ancestor_list(c: *mut Compiler, tid: Int) -> Array<Int> {
+    return hc_trait_ancestors(c, tid, [])
+}
+
+unsafe fn hc_resolve_trait_supers(c: *mut Compiler) -> Bool {
+    let arena = (*c).arena
+    var ti = 0
+    while ti < (*c).trait_names.len() {
+        let d = (*c).trait_decls[ti]
+        if d != 0 {
+            let line = ast_line(arena, d)
+            let col = ast_col(arena, d)
+            var cur = ast_get(arena, d, TR_SUPERTRAITS)
+            var local: Array<Int> = []
+            while cur != 0 {
+                let sname = hc_str(c, ast_get(arena, cur, L_VALUE))
+                cur = ast_get(arena, cur, L_NEXT)
+                let sup = hc_find_trait(c, sname)
+                if sup < 0 {
+                    hc_fail(c, line, col, "unknown supertrait '" + sname + "' of trait '" + (*c).trait_names[ti] + "'")
+                    return false
+                }
+                var dup = false
+                var dk = 0
+                while dk < local.len() {
+                    if local[dk] == sup {
+                        dup = true
+                    }
+                    dk += 1
+                }
+                if !dup {
+                    local.push(sup)
+                    (*c).trait_supers.push(sup)
+                }
+            }
+            (*c).trait_supers.push(-1)
+        } else {
+            (*c).trait_supers.push(-1)
+        }
+        ti += 1
+    }
+    ti = 0
+    while ti < (*c).trait_names.len() {
+        if (*c).trait_decls[ti] != 0 {
+            var stack: Array<Int> = []
+            let n0 = hc_trait_super_count(c, ti)
+            let st0 = hc_trait_super_start(c, ti)
+            var k = 0
+            while k < n0 {
+                stack.push( (*c).trait_supers[st0 + k])
+                k += 1
+            }
+            var seen: Array<Int> = []
+            var cyc = false
+            while stack.len() > 0 && !cyc {
+                let sl = stack.len() - 1
+                let s = stack[sl]
+                let _p = stack.pop()
+                if s == ti {
+                    cyc = true
+                } else {
+                    var dup = false
+                    var q = 0
+                    while q < seen.len() {
+                        if seen[q] == s {
+                            dup = true
+                        }
+                        q += 1
+                    }
+                    if !dup {
+                        seen.push(s)
+                        let ns = hc_trait_super_count(c, s)
+                        let ss = hc_trait_super_start(c, s)
+                        var j = 0
+                        while j < ns {
+                            stack.push( (*c).trait_supers[ss + j])
+                            j += 1
+                        }
+                    }
+                }
+            }
+            if cyc {
+                let sd = (*c).trait_decls[ti]
+                hc_fail(c, ast_line(arena, sd), ast_col(arena, sd), "cyclic supertrait relationship involving trait '" + (*c).trait_names[ti] + "'")
+                return false
+            }
+        }
+        ti += 1
+    }
+    return true
+}
+
+unsafe fn hc_trait_expand_into(c: *mut Compiler, direct: Array<Int>, outIn: Array<Int>) -> Array<Int> {
+    var out = outIn
+    var i = 0
+    while i < direct.len() {
+        let tid = direct[i]
+        if tid >= 0 {
+            var dup = false
+            var k = 0
+            while k < out.len() {
+                if out[k] == tid {
+                    dup = true
+                }
+                k += 1
+            }
+            if !dup {
+                out.push(tid)
+                if tid < (*c).trait_names.len() {
+                    let ss = hc_trait_super_start(c, tid)
+                    let sc = hc_trait_super_count(c, tid)
+                    var sups: Array<Int> = []
+                    var j = 0
+                    while j < sc {
+                        sups.push( (*c).trait_supers[ss + j])
+                        j += 1
+                    }
+                    out = hc_trait_expand_into(c, sups, out)
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+unsafe fn hc_enum_ctor_targs(c: *mut Compiler, node: Int, head: String, gei: Int, expected_ty: Int, line: Int, col: Int) -> Array<Int> {
+    let nparams = (*c).genum_pcount[gei]
+    let exp_ta = hc_ctor_explicit_targs(c, node, head, nparams, line, col)
+    if (*c).failed {
+        return []
+    }
+    if exp_ta.len() > 0 {
+        return exp_ta
+    }
+    var targs: Array<Int> = []
+    var ety = expected_ty
+    if ety != HC_TY_ERR {
+        ety = hc_ty_force_resolve(c, ety)
+        if hc_ty_is_enum(c, ety) {
+            let eei = hc_ty_enum_index(c, ety)
+            if (*c).enum_gbase[eei] == gei && (*c).enum_garg_count[eei] == nparams {
+                let st = (*c).enum_garg_start[eei]
+                var ei = 0
+                while ei < nparams {
+                    targs.push( (*c).enum_gargs[st + ei])
+                    ei += 1
+                }
+                return targs
+            }
+        }
+    }
+    var vi = 0
+    while vi < nparams {
+        targs.push(hc_new_infer_var(c))
+        vi += 1
+    }
+    return targs
+}
+
+unsafe fn hc_ctor_call_expected(c: *mut Compiler, node: Int, canon: String, expected_ty: Int) -> Int {
+    let ce = hc_builtin_ctor_explicit_expected(c, node, canon)
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if ce != HC_TY_ERR {
+        return ce
+    }
+    return expected_ty
+}
+
+unsafe fn hc_builtin_ctor_explicit_expected(c: *mut Compiler, node: Int, canon: String) -> Int {
+    let arena = (*c).arena
+    let exp = ast_get(arena, node, EX_CALL_TYPE_ARGS)
+    if exp == 0 {
+        return HC_TY_ERR
+    }
+    var head = "Option"
+    var want = 1
+    if canon == "Result::Ok" || canon == "Result::Err" {
+        head = "Result"
+        want = 2
+    }
+    let ts = hc_ctor_explicit_targs(c, node, head, want, ast_line(arena, node), ast_col(arena, node))
+    if (*c).failed {
+        return HC_TY_ERR
+    }
+    if want == 1 {
+        return hc_ty_option(c, ts[0])
+    }
+    return hc_ty_result(c, ts[0], ts[1])
+}
+
+unsafe fn hc_ctor_explicit_targs(c: *mut Compiler, node: Int, head: String, want: Int, line: Int, col: Int) -> Array<Int> {
+    var out: Array<Int> = []
+    let arena = (*c).arena
+    let exp = ast_get(arena, node, EX_CALL_TYPE_ARGS)
+    if exp == 0 {
+        return out
+    }
+    let got = ast_list_len(arena, exp)
+    if got != want {
+        hc_fail(c, line, col, "type '" + head + "' expects " + str(want) + " type argument(s), got " + str(got))
+        return out
+    }
+    var cur = exp
+    while cur != 0 {
+        let tnode = ast_get(arena, cur, L_VALUE)
+        cur = ast_get(arena, cur, L_NEXT)
+        let t = hc_type_of(c, tnode, ast_line(arena, tnode), ast_col(arena, tnode))
+        if (*c).failed {
+            return out
+        }
+        out.push(t)
+    }
+    return out
+}
+
+unsafe fn hc_ty_impl_trait(c: *mut Compiler, tid: Int) -> Int {
+    var i = HC_TY_BASE_COUNT
+    while i < (*c).ty_kind.len() {
+        if (*c).ty_kind[i] == HC_TY_DYN && (*c).ty_a[i] == tid && (*c).ty_b[i] == 1 {
+            return i
+        }
+        i += 1
+    }
+    (*c).ty_kind.push(HC_TY_DYN)
+    (*c).ty_a.push(tid)
+    (*c).ty_b.push(1)
+    return (*c).ty_kind.len() - 1
+}
+
+unsafe fn hc_impl_trait_not_allowed(c: *mut Compiler, line: Int, col: Int) -> Int {
+    hc_fail(c, line, col, "impl Trait is only supported in function parameter and return position")
+    return HC_TY_ERR
+}
+
+unsafe fn hc_resolve_impl_trait_ret(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
+    let arena = (*c).arena
+    var bhead = ast_get(arena, node, TY_BOUNDS)
+    var count = 0
+    var bname = ""
+    while bhead != 0 {
+        if count == 0 {
+            bname = hc_str(c, ast_get(arena, bhead, L_VALUE))
+        }
+        count += 1
+        bhead = ast_get(arena, bhead, L_NEXT)
+    }
+    if count == 0 {
+        hc_fail(c, line, col, "impl Trait requires a trait bound")
+        return HC_TY_ERR
+    }
+    if count != 1 {
+        hc_fail(c, line, col, "impl Trait return position supports a single trait bound")
+        return HC_TY_ERR
+    }
+    let tid = hc_find_trait(c, bname)
+    if tid < 0 {
+        hc_fail(c, line, col, "unknown trait '" + bname + "' in 'impl " + bname + "'")
+        return HC_TY_ERR
+    }
+    if !hc_dyn_check_object_safe(c, tid, line, col) {
+        return HC_TY_ERR
+    }
+    return hc_ty_impl_trait(c, tid)
+}
+
+unsafe fn hc_type_of_ret_impl(c: *mut Compiler, node: Int, line: Int, col: Int) -> Int {
+    if node != 0 && ast_kind( (*c).arena, node) == NK_TYPE && ast_get( (*c).arena, node, TY_KIND) == TK_IMPL_TRAIT {
+        return hc_resolve_impl_trait_ret(c, node, line, col)
+    }
+    return hc_type_of(c, node, line, col)
+}
+
+unsafe fn hc_trait_flat_methods(c: *mut Compiler, tid: Int) -> Array<Int> {
+    var out: Array<Int> = []
+    let ms = (*c).trait_m_start[tid]
+    let mc = (*c).trait_m_count[tid]
+    var i = 0
+    while i < mc {
+        out.push(ms + i)
+        i += 1
+    }
+    let n = hc_trait_super_count(c, tid)
+    let st = hc_trait_super_start(c, tid)
+    i = 0
+    while i < n {
+        let sup = (*c).trait_supers[st + i]
+        let sub = hc_trait_flat_methods(c, sup)
+        var j = 0
+        while j < sub.len() {
+            out.push(sub[j])
+            j += 1
+        }
+        i += 1
+    }
+    return out
+}
+
+unsafe fn hc_trait_flat_find(c: *mut Compiler, tid: Int, mname: String) -> Int {
+    let flat = hc_trait_flat_methods(c, tid)
+    var i = 0
+    while i < flat.len() {
+        if (*c).trait_m_names[flat[i]] == mname {
+            return flat[i]
+        }
+        i += 1
+    }
+    return -1
+}
+
+unsafe fn hc_dyn_finalize_entry_size(c: *mut Compiler, i: Int) -> Int {
+    let ancs0 = hc_trait_ancestor_list(c, (*c).dyn_vt_trait[i])
+    return 8 * (4 + (*c).dyn_vt_mcount[i] + ancs0.len())
+}
+
+unsafe fn hc_dyn_finalize_anc_entries(c: *mut Compiler, i: Int, n: Int) {
+    let vty = (*c).dyn_vt_ty[i]
+    let vtid = (*c).dyn_vt_trait[i]
+    let ancs1 = hc_trait_ancestor_list(c, vtid)
+    var j = 0
+    while j < ancs1.len() {
+        var aidx = -1
+        var k = 0
+        while k < n {
+            if (*c).dyn_vt_trait[k] == ancs1[j] && (*c).dyn_vt_ty[k] == vty {
+                aidx = k
+            }
+            k += 1
+        }
+        if aidx >= 0 {
+            hc_dyn_put64(c, (*c).dyn_vt_doff[aidx] - (*c).dyn_vt_doff[i])
+        } else {
+            hc_dyn_put64(c, 0)
+        }
+        j += 1
+    }
+}
+
+unsafe fn hc_box_explicit_payload(c: *mut Compiler, node: Int) -> Int {
+    let arena = (*c).arena
+    let ts = hc_ctor_explicit_targs(c, node, "Box", 1, ast_line(arena, node), ast_col(arena, node))
+    if (*c).failed || ts.len() == 0 {
+        return HC_TY_ERR
+    }
+    return ts[0]
+}
+
+unsafe fn hc_peek_generic_explicit_bounds(c: *mut Compiler, tmpl: Int, targs: Array<Int>, node: Int) -> Bool {
+    let line = ast_line( (*c).arena, node)
+    let col = ast_col( (*c).arena, node)
+    if !hc_gfn_check_bounds(c, tmpl, targs, line, col) {
+        return false
+    }
+    if (*c).failed {
+        return false
+    }
+    return true
+}
+
 fn main() -> Int {
     let argv = args()
     // Reference-stage0 emission-order workaround: hc_peek_expr_type is a very
@@ -36182,6 +36830,7 @@ fn main() -> Int {
         trait_assoc_bstart: [],
         trait_assoc_bcount: [],
         trait_assoc_bounds: [],
+        trait_m_owner: [],
         trait_m_names: [],
         trait_m_nodes: [],
         trait_m_has_body: [],
@@ -36190,6 +36839,7 @@ fn main() -> Int {
         trait_m_params: [],
         trait_m_bstart: [],
         trait_m_bcount: [],
+        trait_supers: [],
         trait_m_bounds: [],
         timpl_trait: [],
         timpl_decls: [],

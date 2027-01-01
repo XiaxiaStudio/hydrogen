@@ -1,0 +1,29 @@
+trait A {
+    fn a(self) -> Int;
+}
+
+trait X {
+    fn x(self) -> Int;
+}
+
+struct S {
+    v: Int,
+}
+
+impl A for S {
+    fn a(self) -> Int {
+        self.v
+    }
+}
+
+impl X for S {
+    fn x(self) -> Int {
+        self.v
+    }
+}
+
+fn main() {
+    let a: dyn A = S { v: 1 }
+    let x: dyn X = a
+    println("{}", x.x())
+}

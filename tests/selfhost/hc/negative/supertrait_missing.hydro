@@ -1,0 +1,17 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+trait Named: Show {
+    fn name(self) -> String;
+}
+
+impl Named for Int {
+    fn name(self) -> String {
+        "name"
+    }
+}
+
+fn main() {
+    println("{}", 1.name())
+}

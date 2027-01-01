@@ -1,0 +1,10 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+struct S {
+    x: impl Show,
+}
+
+fn main() {
+}

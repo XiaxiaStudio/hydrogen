@@ -1,0 +1,11 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+fn make() -> impl Nope {
+    1
+}
+
+fn main() {
+    println("{}", make())
+}

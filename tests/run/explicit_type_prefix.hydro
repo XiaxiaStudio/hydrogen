@@ -1,0 +1,8 @@
+fn main() {
+    let a = Option::<Int>::None
+    let b = Option::<Int>::Some(3)
+    let c = Result::<Int, String>::Ok(1)
+    var s = Set::<Int>::new()
+    s.insert(4)
+    println("{} {} {} {}", a, b, c, s.len())
+}

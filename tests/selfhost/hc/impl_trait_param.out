@@ -1,0 +1,6 @@
+int|int
+str:hi|str:hi
+int
+S(str:x)
+7+int
+int-name|int

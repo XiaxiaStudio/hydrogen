@@ -364,6 +364,7 @@ SemaResult Sema::run() {
     checkRecursiveTypes();
     checkAllConsts();
     checkAllBodies();
+    flushDeferredTypeBounds();
     return std::move(res_);
 }
 
@@ -1182,11 +1183,40 @@ TypePtr Sema::resolveProjectionType(
     return proj;
 }
 
+TypePtr Sema::resolveReturnTypeExpr(const TypeExprPtr& te,
+                                   const std::unordered_map<std::string, TypePtr>& tparams,
+                                   const SourceLoc& loc) {
+    if (!te) return makePrimType(TypeKind::Unit);
+    if (te->kind != TypeExpr::Kind::ImplTrait) return resolveTypeExpr(te, tparams, true);
+    if (te->trait_names.empty()) {
+        fail(te->loc, "impl Trait requires a trait bound");
+    }
+    if (te->trait_names.size() != 1) {
+        fail(te->loc, "impl Trait return position supports a single trait bound");
+    }
+    auto tit = res_.traits.find(te->trait_names[0]);
+    if (tit == res_.traits.end()) {
+        fail(te->loc, "unknown trait '" + te->trait_names[0] + "' in 'impl " +
+                         te->trait_names[0] + "'");
+    }
+    if (!traitsResolved_) {
+        pendingDynChecks_.push_back({tit->second, te->loc});
+    } else {
+        checkObjectSafety(tit->second, te->loc);
+    }
+    TypePtr t = makeDynType(tit->second);
+    t->impl_trait = true;
+    return t;
+}
+
 TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
                               const std::unordered_map<std::string, TypePtr>& tparams,
                               bool allow_never) {
     DepthGuard dg(*this, te->loc);
     if (!te) return makePrimType(TypeKind::Unit);
+    if (te->kind == TypeExpr::Kind::ImplTrait) {
+        fail(te->loc, "impl Trait is only supported in function parameter and return position");
+    }
     if (te->kind == TypeExpr::Kind::Function) {
         std::vector<TypePtr> ps;
         for (auto& p : te->params) ps.push_back(resolveTypeExpr(p, tparams, false));
@@ -1324,6 +1354,7 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
         checkTypeArity(name, te->args.size(), sit->second->type_params.size(), te->loc);
         std::vector<TypePtr> args;
         for (auto& a : te->args) args.push_back(resolveTypeExpr(a, tparams, false));
+        deferTypeBoundCheck(sit->second->type_params, args, te->loc);
         return makeStructType(sit->second, args);
     }
     auto eit = res_.enums.find(name);
@@ -1331,6 +1362,7 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
         checkTypeArity(name, te->args.size(), eit->second->type_params.size(), te->loc);
         std::vector<TypePtr> args;
         for (auto& a : te->args) args.push_back(resolveTypeExpr(a, tparams, false));
+        deferTypeBoundCheck(eit->second->type_params, args, te->loc);
         return makeEnumType(eit->second, args);
     }
     if (alias_decls_.count(name)) {
@@ -1569,6 +1601,12 @@ static bool typeMentionsSelf(const TypePtr& tIn, TraitDecl* trait) {
 // concrete type at the call site.
 void Sema::checkObjectSafety(TraitDecl* trait, const SourceLoc& loc) {
     if (!trait) return;
+    // A subtrait object must also satisfy the object-safety rules of every
+    // supertrait: its method set and Self-dependent signatures are part of the
+    // inherited contract even when dynamic calls only dispatch Sub's methods.
+    for (TraitDecl* sup : trait->resolved_supertraits) {
+        checkObjectSafety(sup, loc);
+    }
     if (!trait->assoc_types.empty()) {
         fail(loc, "trait '" + trait->name + "' is not object safe: trait declares associated "
                   "type '" + trait->assoc_types[0].name + "'; associated types are not "
@@ -1608,7 +1646,10 @@ bool Sema::typeImplementsTrait(const TypePtr& concreteIn, TraitDecl* trait) {
     if (concrete->kind == TypeKind::Dyn) {
         // A trait object `dyn Trait` implements Trait dynamically, so generic
         // functions bounded by Trait can be instantiated with a trait object.
-        return concrete->tdef == trait;
+        if (concrete->tdef == trait) return true;
+        std::vector<TraitDecl*> supers;
+        addTraitToBounds(supers, concrete->tdef);
+        return std::find(supers.begin(), supers.end(), trait) != supers.end();
     }
     if (concrete->kind == TypeKind::TypeParam) {
         for (TraitDecl* b : concrete->bounds) {
@@ -1642,6 +1683,53 @@ bool Sema::typeImplementsTrait(const TypePtr& concreteIn, TraitDecl* trait) {
         if (boundsOk) return true;
     }
     return false;
+}
+
+void Sema::addTraitToBounds(std::vector<TraitDecl*>& bounds, TraitDecl* trait) {
+    if (!trait) return;
+    if (std::find(bounds.begin(), bounds.end(), trait) != bounds.end()) return;
+    bounds.push_back(trait);
+    for (TraitDecl* sup : trait->resolved_supertraits) {
+        addTraitToBounds(bounds, sup);
+    }
+}
+
+void Sema::addTraitToTypeBounds(const TypePtr& type, TraitDecl* trait) {
+    addTraitToBounds(type->bounds, trait);
+}
+
+void Sema::deferTypeBoundCheck(const std::vector<TypeParamDecl>& params,
+                               const std::vector<TypePtr>& args, const SourceLoc& loc) {
+    bool anyBound = false;
+    for (const auto& tp : params) anyBound = anyBound || !tp.bounds.empty();
+    if (!anyBound) return;
+    deferredTypeBoundChecks_.push_back(DeferredTypeBoundCheck{&params, args, loc});
+}
+
+void Sema::checkTypeParamBoundsNow(const std::vector<TypeParamDecl>& params,
+                                   const std::vector<TypePtr>& args, const SourceLoc& loc) {
+    std::vector<TypePtr> tps;
+    for (size_t i = 0; i < params.size(); ++i) {
+        const TypeParamDecl& tp = params[i];
+        TypePtr pt = makeTypeParamType(-1, static_cast<int>(i), tp.name);
+        for (const std::string& b : tp.bounds) {
+            auto it = res_.traits.find(b);
+            if (it == res_.traits.end()) {
+                fail(loc, "unknown trait '" + b + "' in bound of type parameter '" +
+                              tp.name + "'");
+            }
+            addTraitToTypeBounds(pt, it->second);
+        }
+        tps.push_back(pt);
+    }
+    checkTraitBounds(tps, args, loc);
+}
+
+void Sema::flushDeferredTypeBounds() {
+    for (auto& chk : deferredTypeBoundChecks_) {
+        checkTypeParamBoundsNow(*chk.params, chk.args, chk.loc);
+    }
+    deferredTypeBoundChecks_.clear();
 }
 
 void Sema::checkTraitBounds(const std::vector<TypePtr>& typeParams,
@@ -1756,9 +1844,6 @@ void Sema::registerTypes() {
             if (isReservedTypeName(tp.name)) {
                 fail(tp.loc, "type parameter name '" + tp.name + "' is reserved");
             }
-            if (!tp.bounds.empty()) {
-                fail(tp.loc, "trait bounds on struct type parameters are not supported yet");
-            }
             if (!tpNames.insert(tp.name).second) {
                 fail(tp.loc, "duplicate type parameter '" + tp.name + "'");
             }
@@ -1784,9 +1869,6 @@ void Sema::registerTypes() {
         for (auto& tp : d->type_params) {
             if (isReservedTypeName(tp.name)) {
                 fail(tp.loc, "type parameter name '" + tp.name + "' is reserved");
-            }
-            if (!tp.bounds.empty()) {
-                fail(tp.loc, "trait bounds on enum type parameters are not supported yet");
             }
             if (!tpNames.insert(tp.name).second) {
                 fail(tp.loc, "duplicate type parameter '" + tp.name + "'");
@@ -2003,10 +2085,41 @@ void Sema::registerTraits() {
                     fail(a.loc, "unknown trait '" + b + "' in bound of associated type '" +
                                     a.name + "'");
                 }
-                a.resolved_bounds.push_back(it->second);
+                addTraitToBounds(a.resolved_bounds, it->second);
             }
         }
         res_.traits[t->name] = t;
+    }
+    // Resolve supertraits after all trait names are known, then reject cycles.
+    for (auto& tp : prog_.traits) {
+        TraitDecl* t = tp.get();
+        for (const std::string& name : t->supertraits) {
+            auto it = res_.traits.find(name);
+            if (it == res_.traits.end()) {
+                fail(t->loc, "unknown supertrait '" + name + "' of trait '" + t->name + "'");
+            }
+            if (std::find(t->resolved_supertraits.begin(), t->resolved_supertraits.end(),
+                          it->second) == t->resolved_supertraits.end()) {
+                t->resolved_supertraits.push_back(it->second);
+            }
+        }
+    }
+    {
+        std::unordered_map<TraitDecl*, int> state;  // 0 unvisited, 1 visiting, 2 done
+        std::function<void(TraitDecl*)> visit = [&](TraitDecl* t) {
+            state[t] = 1;
+            for (TraitDecl* sup : t->resolved_supertraits) {
+                if (state[sup] == 1) {
+                    fail(sup->loc, "cyclic supertrait relationship involving trait '" +
+                                       sup->name + "'");
+                }
+                if (state[sup] == 0) visit(sup);
+            }
+            state[t] = 2;
+        };
+        for (auto& tp : prog_.traits) {
+            if (state[tp.get()] == 0) visit(tp.get());
+        }
     }
     // Pass 2: resolve method signatures, including method-level generic
     // parameters (`fn map<U: Show>(...)`) and `Self::Assoc` projections.
@@ -2015,10 +2128,18 @@ void Sema::registerTraits() {
         TypePtr selfType = makeTypeParamType(t->owner_id, 0, "Self");
         // `Self` is known to implement its own trait; this lets default method
         // bodies call other methods of the same trait on `self`.
-        selfType->bounds.push_back(t);
-        std::unordered_map<std::string, TypePtr> tscope;
-        tscope["Self"] = selfType;
-        std::unordered_set<std::string> methodNames;
+        addTraitToTypeBounds(selfType, t);
+            std::unordered_map<std::string, TypePtr> tscope;
+            tscope["Self"] = selfType;
+            for (auto& a : t->assoc_types) {
+                if (a.default_type) {
+                    // Validate the default in the trait's own scope. The impl
+                    // resolves the raw expression again with `Self` bound to
+                    // its concrete target type.
+                    (void)resolveTypeExpr(a.default_type, tscope, false);
+                }
+            }
+            std::unordered_set<std::string> methodNames;
         for (auto& mp : t->methods) {
             FnDecl* m = mp.get();
             if (!methodNames.insert(m->name).second) {
@@ -2044,7 +2165,7 @@ void Sema::registerTraits() {
                 for (const std::string& b : mtp.bounds) {
                     auto bit = res_.traits.find(b);
                     if (bit == res_.traits.end()) fail(mtp.loc, "unknown trait '" + b + "'");
-                    pt->bounds.push_back(bit->second);
+                    addTraitToTypeBounds(pt, bit->second);
                 }
                 methodTps.push_back(pt);
                 mscope[mtp.name] = pt;
@@ -2066,7 +2187,7 @@ void Sema::registerTraits() {
                 }
             }
             m->resolved_params = pts;
-            m->resolved_ret = m->ret_type ? resolveTypeExpr(m->ret_type, mscope, true)
+            m->resolved_ret = m->ret_type ? resolveReturnTypeExpr(m->ret_type, mscope, m->ret_type->loc)
                                           : makePrimType(TypeKind::Unit);
             m->is_method = true;
             m->is_self_method = true;
@@ -2098,7 +2219,7 @@ void Sema::resolveFunctionSignature(FnDecl* fn, const std::string& what) {
         for (const std::string& b : tp.bounds) {
             auto it = res_.traits.find(b);
             if (it == res_.traits.end()) fail(tp.loc, "unknown trait '" + b + "'");
-            pt->bounds.push_back(it->second);
+            addTraitToTypeBounds(pt, it->second);
         }
         fn->resolved_type_params.push_back(pt);
         scope[tp.name] = pt;
@@ -2112,7 +2233,7 @@ void Sema::resolveFunctionSignature(FnDecl* fn, const std::string& what) {
         }
         fn->resolved_params.push_back(resolveTypeExpr(p.type, scope, false));
     }
-    fn->resolved_ret = fn->ret_type ? resolveTypeExpr(fn->ret_type, scope, true)
+    fn->resolved_ret = fn->ret_type ? resolveReturnTypeExpr(fn->ret_type, scope, fn->ret_type->loc)
                                     : makePrimType(TypeKind::Unit);
     fn->type_param_count = static_cast<int>(fn->type_params.size());
     if (fn->name == "main") {
@@ -2243,7 +2364,7 @@ void Sema::registerImpls() {
             for (const std::string& b : tp.bounds) {
                 auto it = res_.traits.find(b);
                 if (it == res_.traits.end()) fail(tp.loc, "unknown trait '" + b + "'");
-                pt->bounds.push_back(it->second);
+                addTraitToTypeBounds(pt, it->second);
             }
             info->type_params.push_back(pt);
             tscope[tp.name] = pt;
@@ -2315,6 +2436,19 @@ void Sema::registerImpls() {
                 info->assoc_bindings[b.name] = resolveTypeExpr(b.type, bscope, false);
                 info->assoc_binding_locs[b.name] = b.loc;
                 info->assoc_binding_order.push_back(b.name);
+            }
+            // Trait declarations may provide default associated types; an
+            // impl that omits a binding inherits the default expression with
+            // `Self` bound to the impl target.
+            for (auto& a : info->trait->assoc_types) {
+                if (info->assoc_bindings.count(a.name)) continue;
+                if (!a.default_type) continue;
+                std::unordered_map<std::string, TypePtr> defaultScope = tscope;
+                defaultScope["Self"] = target;
+                info->assoc_bindings[a.name] =
+                    resolveTypeExpr(a.default_type, defaultScope, false);
+                info->assoc_binding_locs[a.name] = a.loc;
+                info->assoc_binding_order.push_back(a.name);
             }
             for (auto& a : info->trait->assoc_types) {
                 if (!info->assoc_bindings.count(a.name)) {
@@ -2411,7 +2545,7 @@ void Sema::registerImpls() {
                 for (const std::string& b : tp.bounds) {
                     auto bit = res_.traits.find(b);
                     if (bit == res_.traits.end()) fail(tp.loc, "unknown trait '" + b + "'");
-                    pt->bounds.push_back(bit->second);
+                    addTraitToTypeBounds(pt, bit->second);
                 }
                 mi.method_type_params.push_back(pt);
                 mscope[tp.name] = pt;
@@ -2448,7 +2582,7 @@ void Sema::registerImpls() {
             if (info->is_trait && !mi.has_self) {
                 fail(m->loc, "trait method '" + m->name + "' must take self");
             }
-            mi.ret_type = m->ret_type ? resolveTypeExpr(m->ret_type, mscope, true)
+            mi.ret_type = m->ret_type ? resolveReturnTypeExpr(m->ret_type, mscope, m->ret_type->loc)
                                       : makePrimType(TypeKind::Unit);
             m->resolved_params = mi.param_types;
             m->resolved_ret = mi.ret_type;
@@ -2601,6 +2735,29 @@ void Sema::checkImplTraitMethodSignatures(ImplInfo* info) {
 }
 
 void Sema::finalizeTypesAndImpls() {
+    // 0. Validate declared generic type-parameter bounds and deferred
+    // instantiation checks (struct/enum bounds need all impls registered).
+    for (auto& sp : prog_.structs) {
+        for (auto& tp : sp->type_params) {
+            for (auto& b : tp.bounds) {
+                if (!res_.traits.count(b)) {
+                    fail(tp.loc, "unknown trait '" + b + "' in bound of type parameter '" +
+                                     tp.name + "'");
+                }
+            }
+        }
+    }
+    for (auto& ep : prog_.enums) {
+        for (auto& tp : ep->type_params) {
+            for (auto& b : tp.bounds) {
+                if (!res_.traits.count(b)) {
+                    fail(tp.loc, "unknown trait '" + b + "' in bound of type parameter '" +
+                                     tp.name + "'");
+                }
+            }
+        }
+    }
+    flushDeferredTypeBounds();
     // 1. Normalize associated type bindings (with cycle detection).
     for (auto& ip : res_.impls) {
         ImplInfo* info = ip.get();
@@ -2633,6 +2790,20 @@ void Sema::finalizeTypesAndImpls() {
                                   "' required by associated type '" + a.name + "' of trait '" +
                                   info->trait->name + "'");
                 }
+            }
+        }
+    }
+    // 2b. Every impl of a subtrait requires the target to implement each
+    // (transitive) supertrait as well. All impls are registered by now.
+    for (auto& ip : res_.impls) {
+        ImplInfo* info = ip.get();
+        if (!info->is_trait || !info->trait) continue;
+        for (TraitDecl* sup : info->trait->resolved_supertraits) {
+            if (!typeImplementsTrait(info->target, sup)) {
+                fail(info->decl->loc, "impl of trait '" + info->trait->name + "' for type '" +
+                                          typeToString(info->target) +
+                                          "' requires trait '" + sup->name +
+                                          "' to be implemented too");
             }
         }
     }
@@ -3669,6 +3840,7 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
                 }
                 freshArgs[i] = arg;
             }
+            deferTypeBoundCheck(sdef->type_params, freshArgs, e->loc);
             t = makeStructType(sdef, freshArgs);
             break;
         }
@@ -3697,8 +3869,17 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
                     e->type = ex;
                     t = ex;
                 } else if (ex->kind == TypeKind::Dyn && t->kind == TypeKind::Dyn) {
-                    fail(e->loc, "cannot coerce trait object '" + typeToString(t) + "' to '" +
-                                     typeToString(ex) + "'");
+                    if (ex->tdef && t->tdef && ex->tdef != t->tdef &&
+                        traitIsAncestor(t->tdef, ex->tdef)) {
+                        // `dyn Sub` upcasts to `dyn Super` (the vtable stores
+                        // pointers to its supertrait vtables).
+                        e->coerce_from = t;
+                        e->type = ex;
+                        t = ex;
+                    } else {
+                        fail(e->loc, "cannot coerce trait object '" + typeToString(t) +
+                                         "' to '" + typeToString(ex) + "'");
+                    }
                 } else if (ex->kind == TypeKind::Dyn) {
                     fail(e->loc, "type '" + typeToString(t) + "' does not implement trait '" +
                                      (ex->tdef ? ex->tdef->name : std::string("?")) +
@@ -3870,7 +4051,8 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
 TypePtr Sema::checkEnumConstructor(const ExprPtr& e, EnumDecl* edef,
                                    const std::string& variantName, bool isCall,
                                    const TypePtr& expected,
-                                   const TypePtr& fixedEnumType) {
+                                   const TypePtr& fixedEnumType,
+                                   const std::vector<TypePtr>* explicitArgs) {
     int vidx = -1;
     for (size_t i = 0; i < edef->variants.size(); ++i) {
         if (edef->variants[i].name == variantName) { vidx = static_cast<int>(i); break; }
@@ -3887,6 +4069,11 @@ TypePtr Sema::checkEnumConstructor(const ExprPtr& e, EnumDecl* edef,
             fail(e->loc, "internal error: enum alias type does not match constructor");
         }
         freshArgs = ft->args;
+        for (int i = 0; i < edef->type_param_count; ++i) {
+            subst[typeParamKey(edef->owner_id, i)] = freshArgs[i];
+        }
+    } else if (explicitArgs) {
+        freshArgs = *explicitArgs;
         for (int i = 0; i < edef->type_param_count; ++i) {
             subst[typeParamKey(edef->owner_id, i)] = freshArgs[i];
         }
@@ -3945,6 +4132,9 @@ TypePtr Sema::checkEnumConstructor(const ExprPtr& e, EnumDecl* edef,
         return makePrimType(TypeKind::Never);
     }
     TypePtr resultType = makeEnumType(edef, concrete);
+    if (!anyNever) {
+        deferTypeBoundCheck(edef->type_params, concrete, e->loc);
+    }
     if (isCall) {
         ExprPtr callee = e->a;
         callee->ref_kind = RefKind::EnumCtor;
@@ -5061,10 +5251,149 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
     if (callee->kind == Expr::Kind::Ident) {
         const std::string& name = callee->str_value;
         if (!e->call_type_args.empty()) {
+            // Explicit type arguments on an enum constructor:
+            // `Enum::Variant::<T>(...)` or `Option::None::<T>`.
+            size_t esep = name.find("::");
+            if (esep != std::string::npos) {
+                std::string prefix = name.substr(0, esep);
+                std::string suffix = name.substr(esep + 2);
+                auto eeit = res_.enums.find(prefix);
+                if (eeit != res_.enums.end() && suffix.find("::") == std::string::npos) {
+                    bool suffixIsVariant = false;
+                    for (auto& v : eeit->second->variants) {
+                        if (v.name == suffix) { suffixIsVariant = true; break; }
+                    }
+                    bool hasStatic = false;
+                    auto implit = res_.enum_impls.find(eeit->second);
+                    if (!suffixIsVariant && implit != res_.enum_impls.end()) {
+                        for (ImplInfo* impl : implit->second) {
+                            auto mit = impl->method_index.find(suffix);
+                            if (mit != impl->method_index.end() &&
+                                !impl->methods[mit->second].has_self) {
+                                hasStatic = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (hasStatic) {
+                        checkTypeArity(prefix, e->call_type_args.size(),
+                                       eeit->second->type_params.size(), e->loc);
+                        std::vector<TypePtr> concrete;
+                        for (auto& te : e->call_type_args) {
+                            concrete.push_back(pruneType(normalizeType(
+                                resolveTypeExpr(te, current_type_params_, false), true, e->loc)));
+                        }
+                        deferTypeBoundCheck(eeit->second->type_params, concrete, e->loc);
+                        return checkStaticMethodCall(e, prefix, suffix, expected, &concrete);
+                    }
+                    checkTypeArity(prefix, e->call_type_args.size(),
+                                   eeit->second->type_params.size(), e->loc);
+                    std::vector<TypePtr> concrete;
+                    for (auto& te : e->call_type_args) {
+                        concrete.push_back(pruneType(normalizeType(
+                            resolveTypeExpr(te, current_type_params_, false), true, e->loc)));
+                    }
+                    deferTypeBoundCheck(eeit->second->type_params, concrete, e->loc);
+                    return checkEnumConstructor(e, eeit->second, suffix, true, expected,
+                                                nullptr, &concrete);
+                }
+                // Explicit type arguments on a static method of a generic
+                // struct: `Pair::<Int>::make(x)`.
+                auto ssit = res_.structs.find(prefix);
+                if (ssit != res_.structs.end() && suffix.find("::") == std::string::npos) {
+                    checkTypeArity(prefix, e->call_type_args.size(),
+                                   ssit->second->type_params.size(), e->loc);
+                    std::vector<TypePtr> concrete;
+                    for (auto& te : e->call_type_args) {
+                        concrete.push_back(pruneType(normalizeType(
+                            resolveTypeExpr(te, current_type_params_, false), true, e->loc)));
+                    }
+                    deferTypeBoundCheck(ssit->second->type_params, concrete, e->loc);
+                    return checkStaticMethodCall(e, prefix, suffix, expected, &concrete);
+                }
+            }
             if (name == "Set::new") {
                 callee->ref_kind = RefKind::BuiltinFunc;
                 callee->ref_name = name;
                 return checkSetNewCall(e, expected);
+            }
+            if (name == "Box::new" && !res_.structs.count("Box") &&
+                !res_.enums.count("Box") && !alias_decls_.count("Box")) {
+                checkTypeArity("Box", e->call_type_args.size(), 1, e->loc);
+                TypePtr concrete = pruneType(normalizeType(
+                    resolveTypeExpr(e->call_type_args[0], current_type_params_, false), true,
+                    e->loc));
+                if (e->args.size() != 1) {
+                    fail(e->loc, "Box::new expects 1 argument, got " +
+                                     std::to_string(e->args.size()));
+                }
+                TypePtr at = pruneType(checkExpr(e->args[0], concrete));
+                if (at->kind == TypeKind::Never) {
+                    callee->ref_kind = RefKind::BuiltinFunc;
+                    callee->ref_name = "Box::new";
+                    callee->type = makeFunctionType({concrete}, makeBoxType(concrete));
+                    return makePrimType(TypeKind::Never);
+                }
+                if (!unify(concrete, at) && concrete->kind != TypeKind::Dyn) {
+                    fail(e->loc, "type mismatch: expected " + typeToString(concrete) +
+                                     ", found " + typeToString(at));
+                }
+                callee->ref_kind = RefKind::BuiltinFunc;
+                callee->ref_name = "Box::new";
+                callee->type = makeFunctionType({concrete}, makeBoxType(concrete));
+                return makeBoxType(concrete);
+            }
+            // Explicit turbofish on a generic free function: `f::<T>(args)`.
+            auto fit = res_.functions.find(name);
+            if (fit != res_.functions.end() && !lookupVar(name) &&
+                !res_.consts.count(name)) {
+                FnDecl* fn = fit->second;
+                if (fn->is_unsafe) {
+                    requireUnsafe(e->loc, "calling unsafe function '" + name + "'");
+                }
+                size_t n = fn->resolved_params.size();
+                if (e->args.size() != n) {
+                    fail(e->loc, "function '" + name + "' expects " + std::to_string(n) +
+                                     " argument(s), got " + std::to_string(e->args.size()));
+                }
+                if (e->call_type_args.size() != fn->resolved_type_params.size()) {
+                    fail(e->loc, "wrong number of type arguments for function '" + name + "'");
+                }
+                std::vector<TypePtr> concrete;
+                for (auto& te : e->call_type_args) {
+                    concrete.push_back(pruneType(normalizeType(
+                        resolveTypeExpr(te, current_type_params_, false), true, e->loc)));
+                }
+                checkTraitBounds(fn->resolved_type_params, concrete, e->loc);
+                std::unordered_map<long long, TypePtr> subst;
+                for (size_t i = 0; i < concrete.size(); ++i) {
+                    subst[typeParamKey(fn->owner_id, static_cast<int>(i))] = concrete[i];
+                }
+                std::vector<TypePtr> instParams;
+                for (auto& pt : fn->resolved_params) {
+                    instParams.push_back(pruneType(normalizeType(
+                        substituteType(pt, subst), true, e->loc)));
+                }
+                TypePtr instRet = pruneType(normalizeType(
+                    substituteType(fn->resolved_ret, subst), true, e->loc));
+                bool anyNever = false;
+                for (size_t i = 0; i < n; ++i) {
+                    TypePtr at = pruneType(checkExpr(e->args[i], instParams[i]));
+                    if (at->kind == TypeKind::Never) anyNever = true;
+                }
+                if (!anyNever && expected) {
+                    TypePtr ex = pruneType(expected);
+                    if (instRet->kind != TypeKind::Never && !unify(ex, instRet) &&
+                        ex->kind != TypeKind::Dyn) {
+                        fail(e->loc, "type mismatch: expected " + typeToString(ex) +
+                                         ", found " + typeToString(instRet));
+                    }
+                }
+                callee->ref_kind = RefKind::Function;
+                callee->ref_name = name;
+                callee->ref_type_args = concrete;
+                callee->type = makeFunctionType(instParams, instRet);
+                return anyNever ? makePrimType(TypeKind::Never) : instRet;
             }
             if (name != "size_of" && name != "align_of" && name != "offset_of") {
                 fail(e->loc, "explicit type arguments are only supported for size_of, "
@@ -5382,14 +5711,19 @@ TypePtr Sema::checkSetNewCall(const ExprPtr& e, const TypePtr& expected) {
 }
 
 TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeName,
-                                    const std::string& methodName, const TypePtr& expected) {
+                                    const std::string& methodName, const TypePtr& expected,
+                                    const std::vector<TypePtr>* prefixArgs) {
     ExprPtr callee = e->a;
     std::vector<ImplInfo*> impls;
     TypePtr aliasTarget;
+    StructDecl* targetStruct = nullptr;
+    EnumDecl* targetEnum = nullptr;
     if (auto sit = res_.structs.find(typeName); sit != res_.structs.end()) {
+        targetStruct = sit->second;
         auto it = res_.struct_impls.find(sit->second);
         if (it != res_.struct_impls.end()) impls = it->second;
     } else if (auto eit = res_.enums.find(typeName); eit != res_.enums.end()) {
+        targetEnum = eit->second;
         if (eit->second->builtin) {
             fail(e->loc, "builtin type '" + typeName + "' has no static methods");
         }
@@ -5445,11 +5779,25 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
     std::vector<TypePtr> freshArgs;
     int totalTypeParams = foundImpl->type_param_count +
                           static_cast<int>(found->method_type_params.size());
-    if (aliasTarget) {
+    TypePtr explicitReceiver;
+    if (prefixArgs) {
+        if (targetStruct) {
+            explicitReceiver = makeStructType(targetStruct, *prefixArgs);
+        } else if (targetEnum) {
+            explicitReceiver = makeEnumType(targetEnum, *prefixArgs);
+        } else {
+            fail(e->loc, "explicit type arguments are not supported for static method '" +
+                             typeName + "::" + methodName + "'");
+        }
+    }
+    if (aliasTarget || explicitReceiver) {
         std::unordered_map<long long, TypePtr> implBinds;
-        if (!matchTypePattern(foundImpl->target, aliasTarget, implBinds)) {
+        if (!matchTypePattern(foundImpl->target,
+                              aliasTarget ? aliasTarget : explicitReceiver, implBinds)) {
             fail(e->loc, "static method '" + typeName + "::" + methodName +
-                             "' is not available for the alias target type");
+                             (explicitReceiver
+                                  ? "' is not available for the supplied type arguments"
+                                  : "' is not available for the alias target type"));
         }
         for (int i = 0; i < foundImpl->type_param_count; ++i) {
             auto bit = implBinds.find(typeParamKey(foundImpl->owner_id, i));
@@ -5590,8 +5938,13 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
         TraitDecl* tr = rt->tdef;
         if (!tr) fail(e->loc, "internal error: trait object without a trait");
         FnDecl* found = nullptr;
-        for (auto& mp : tr->methods) {
-            if (mp->name == name) { found = mp.get(); break; }
+        TraitDecl* owner = nullptr;
+        for (auto& fm : flattenTraitMethods(tr)) {
+            if (fm.decl->name == name) {
+                found = fm.decl;
+                owner = fm.trait;
+                break;
+            }
         }
         if (!found) {
             fail(e->loc, "no method '" + name + "' on trait object '" + typeToString(rt) +
@@ -5602,7 +5955,7 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             requireUnsafe(e->loc, "calling unsafe method '" + name + "'");
         }
         std::unordered_map<long long, TypePtr> subst;
-        subst[typeParamKey(tr->owner_id, 0)] = rt;
+        subst[typeParamKey(owner->owner_id, 0)] = rt;
         size_t n = found->resolved_params.size();
         if (e->args.size() + 1 != n) {
             fail(e->loc, "method '" + name + "' expects " + std::to_string(n - 1) +
@@ -5624,7 +5977,7 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             }
         }
         e->method_kind = MethodKind::Trait;
-        e->method_trait = tr->name;
+        e->method_trait = owner->name;
         return anyNever ? makePrimType(TypeKind::Never) : retT;
     }
 

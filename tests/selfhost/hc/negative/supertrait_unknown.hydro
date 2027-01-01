@@ -1,0 +1,6 @@
+trait Bad: Nope {
+    fn value(self) -> Int;
+}
+
+fn main() {
+}

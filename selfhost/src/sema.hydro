@@ -104,6 +104,8 @@ const RTR_COL = 10
 const RTR_HOOK_FILE = 11
 const RTR_HOOK_NODE = 12
 const RTR_RESOLVED = 13
+const RTR_SUPER_START = 14
+const RTR_SUPER_COUNT = 15
 
 const RAS_STRIDE = 8
 const RAS_NAME = 0
@@ -112,6 +114,8 @@ const RAS_BOUND_COUNT = 2
 const RAS_FILE = 3
 const RAS_LINE = 4
 const RAS_COL = 5
+const RAS_DEFAULT_NODE = 6
+const RAS_DEFAULT_FILE = 7
 
 const RMT_STRIDE = 24
 const RMT_NAME = 0
@@ -264,6 +268,16 @@ struct Sema {
     norm_stack: Array<Int>,
     pending_dyn: Array<Int>,
     active_types: Array<String>,
+    supers: Array<Int>,
+    supstate: Array<Int>,
+    defer_kind: Array<Int>,
+    defer_id: Array<Int>,
+    defer_fstart: Array<Int>,
+    defer_fcount: Array<Int>,
+    defer_fi: Array<Int>,
+    defer_line: Array<Int>,
+    defer_col: Array<Int>,
+    defer_args: Array<Int>,
     cur_ret: Int,
     lambda_depth: Int,
     loop_depth: Int,
@@ -1113,11 +1127,9 @@ unsafe fn tp_add_ast(s: *mut Sema, fi: Int, params_head: Int, owner: Int, base_i
             let bidx = unsafe { (*s).str_map[off + local] }
             let bname = str_of(unsafe { (*s).ta }, bidx)
             let tr = find_trait(s, bname)
-            if tr == 0 {
-                fail_node(s, fi, node, "unknown trait '" + bname + "'")
-                return count
+            if tr != 0 {
+                bounds.push(tr)
             }
-            bounds.push(tr)
             bc = ag(s, fi, bc, L_NEXT)
         }
         let pt = make_type_param(unsafe { (*s).ta }, owner, base_index + count, name, bounds)
@@ -1324,6 +1336,50 @@ unsafe fn tr_name_str(s: *mut Sema, id: Int) -> String {
     return str_of(unsafe { (*s).ta }, trget(s, id, RTR_NAME))
 }
 
+unsafe fn resolve_return_type_expr(s: *mut Sema, fi: Int, node: Int) -> Int {
+    if node == 0 {
+        return make_prim( (*s).ta, YT_UNIT)
+    }
+    if ag(s, fi, node, TY_KIND) != TK_IMPL_TRAIT {
+        return resolve_type_expr(s, fi, node, true)
+    }
+    let bhead = ag(s, fi, node, TY_BOUNDS)
+    let bcount = list_len_s(s, fi, bhead)
+    if bcount == 0 {
+        fail_node(s, fi, node, "impl Trait requires a trait bound")
+        return 0
+    }
+    if bcount != 1 {
+        fail_node(s, fi, node, "impl Trait return position supports a single trait bound")
+        return 0
+    }
+    let local = list_at(s, fi, bhead, 0)
+    let off = unsafe { (*s).str_off[fi] }
+    let bidx = unsafe { (*s).str_map[off + local] }
+    let bname = str_of(unsafe { (*s).ta }, bidx)
+    let tr = find_trait(s, bname)
+    if tr == 0 {
+        fail_node(s, fi, node, "unknown trait '" + bname + "' in 'impl " + bname + "'")
+        return 0
+    }
+    if !unsafe { (*s).traits_resolved } {
+        unsafe {
+            (*s).pending_dyn.push(fi)
+            (*s).pending_dyn.push(tr)
+            (*s).pending_dyn.push(ag(s, fi, node, S_LINE))
+            (*s).pending_dyn.push(ag(s, fi, node, S_COL))
+        }
+    } else {
+        check_object_safety(s, tr, fi, ag(s, fi, node, S_LINE), ag(s, fi, node, S_COL))
+    }
+    let ta = unsafe { (*s).ta }
+    let t = make_dyn_type(ta, tr, bname)
+    unsafe {
+        tset(ta, t, TS_IMPLTRAIT, 1)
+    }
+    return t
+}
+
 unsafe fn resolve_type_expr(s: *mut Sema, fi: Int, node: Int, allow_never: Bool) -> Int {
     let ta = unsafe { (*s).ta }
     if node == 0 {
@@ -1341,6 +1397,13 @@ unsafe fn resolve_type_expr(s: *mut Sema, fi: Int, node: Int, allow_never: Bool)
         return 0
     }
     let k = ag(s, fi, node, TY_KIND)
+    if k == TK_IMPL_TRAIT {
+        fail_node(s, fi, node, "impl Trait is only supported in function parameter and return position")
+        unsafe {
+            (*s).sema_depth -= 1
+        }
+        return 0
+    }
     if k == TK_FUNCTION {
         let phead = ag(s, fi, node, TY_PARAMS)
         var params: Array<Int> = []
@@ -1605,6 +1668,7 @@ unsafe fn resolve_type_expr(s: *mut Sema, fi: Int, node: Int, allow_never: Bool)
             args.push(resolve_type_expr(s, fi, ag(s, fi, cur, L_VALUE), false))
             cur = ag(s, fi, cur, L_NEXT)
         }
+        defer_bound_check(s, 1, sid, args, fi, ag(s, fi, node, S_LINE), ag(s, fi, node, S_COL))
         unsafe {
             (*s).sema_depth -= 1
         }
@@ -1622,6 +1686,7 @@ unsafe fn resolve_type_expr(s: *mut Sema, fi: Int, node: Int, allow_never: Bool)
             args.push(resolve_type_expr(s, fi, ag(s, fi, cur, L_VALUE), false))
             cur = ag(s, fi, cur, L_NEXT)
         }
+        defer_bound_check(s, 2, eid, args, fi, ag(s, fi, node, S_LINE), ag(s, fi, node, S_COL))
         unsafe {
             (*s).sema_depth -= 1
         }
@@ -1837,7 +1902,11 @@ unsafe fn type_implements_trait_depth(s: *mut Sema, concrete_in: Int, trait_id: 
     }
     let k = tkind(ta, concrete)
     if k == YT_DYN {
-        return unsafe { tget(ta, concrete, TS_DEF) } == trait_id
+        let dt = unsafe { tget(ta, concrete, TS_DEF) }
+        if dt == trait_id {
+            return true
+        }
+        return trait_is_ancestor(s, dt, trait_id)
     }
     if k == YT_TYPEPARAM || k == YT_PROJECTION {
         let n = tbounds_count(ta, concrete)
@@ -1921,6 +1990,107 @@ unsafe fn check_trait_bounds(s: *mut Sema, tparams: Array<Int>, targs: Array<Int
     }
 }
 
+struct TraitExp {
+    out: Array<Int>,
+    seen: Array<Int>,
+}
+
+unsafe fn trait_expand_rec(s: *mut Sema, tr: Int, e: TraitExp) -> TraitExp {
+    var out = e.out
+    var seen = e.seen
+    if tr == 0 {
+        return TraitExp { out: out, seen: seen }
+    }
+    var dup = false
+    var i = 0
+    while i < seen.len() {
+        if seen[i] == tr {
+            dup = true
+        }
+        i += 1
+    }
+    if dup {
+        return TraitExp { out: out, seen: seen }
+    }
+    seen.push(tr)
+    out.push(tr)
+    let ss = trget(s, tr, RTR_SUPER_START)
+    let sc = trget(s, tr, RTR_SUPER_COUNT)
+    var j = 0
+    while j < sc {
+        let sup = unsafe { (*s).supers[ss + j] }
+        let r = trait_expand_rec(s, sup, TraitExp { out: out, seen: seen })
+        out = r.out
+        seen = r.seen
+        j += 1
+    }
+    return TraitExp { out: out, seen: seen }
+}
+
+unsafe fn expand_trait_bounds(s: *mut Sema, direct: Array<Int>) -> Array<Int> {
+    var e = TraitExp { out: [], seen: [] }
+    var i = 0
+    while i < direct.len() {
+        e = trait_expand_rec(s, direct[i], e)
+        i += 1
+    }
+    return e.out
+}
+
+unsafe fn trait_is_ancestor(s: *mut Sema, sub: Int, anc: Int) -> Bool {
+    if sub == 0 || anc == 0 {
+        return false
+    }
+    var queue: Array<Int> = []
+    queue.push(sub)
+    var qi = 0
+    var guard = 0
+    while qi < queue.len() && guard < 4096 {
+        let tr = queue[qi]
+        let ss = trget(s, tr, RTR_SUPER_START)
+        let sc = trget(s, tr, RTR_SUPER_COUNT)
+        var j = 0
+        while j < sc {
+            let sup = unsafe { (*s).supers[ss + j] }
+            if sup == anc {
+                return true
+            }
+            queue.push(sup)
+            j += 1
+        }
+        qi += 1
+        guard += 1
+    }
+    return false
+}
+
+unsafe fn super_dfs(s: *mut Sema, id: Int) -> Bool {
+    unsafe {
+        (*s).supstate[id] = 1
+    }
+    let ss = trget(s, id, RTR_SUPER_START)
+    let sc = trget(s, id, RTR_SUPER_COUNT)
+    var j = 0
+    while j < sc {
+        let sup = unsafe { (*s).supers[ss + j] }
+        let st = unsafe { (*s).supstate[sup] }
+        if st == 1 {
+            fail_node(s, trget(s, sup, RTR_FILE), trget(s, sup, RTR_NODE), "cyclic supertrait relationship involving trait '" + tr_name_str(s, sup) + "'")
+            return false
+        }
+        if st == 0 {
+            if !super_dfs(s, sup) {
+                return false
+            }
+        }
+        j += 1
+    }
+    unsafe {
+        (*s).supstate[id] = 2
+    }
+    return true
+}
+
 unsafe fn type_mentions_self(ta: *mut TypeArena, t_in: Int, trait_owner: Int) -> Bool {
     let t = prune_type(ta, t_in)
     if t <= 0 {
@@ -1950,6 +2120,16 @@ unsafe fn type_mentions_self(ta: *mut TypeArena, t_in: Int, trait_owner: Int) ->
 unsafe fn check_object_safety(s: *mut Sema, tr: Int, fi: Int, line: Int, col: Int) {
     if tr <= 0 {
         return
+    }
+    let ss = trget(s, tr, RTR_SUPER_START)
+    let sc = trget(s, tr, RTR_SUPER_COUNT)
+    var si = 0
+    while si < sc {
+        check_object_safety(s, unsafe { (*s).supers[ss + si] }, fi, line, col)
+        if failed(s) {
+            return
+        }
+        si += 1
     }
     let name = tr_name_str(s, tr)
     if trget(s, tr, RTR_ASSOC_COUNT) > 0 {
@@ -2643,6 +2823,8 @@ unsafe fn preregister_trait_names(s: *mut Sema) {
                 asset(s, aid, RAS_FILE, fi)
                 asset(s, aid, RAS_LINE, ag(s, fi, anode, S_LINE))
                 asset(s, aid, RAS_COL, ag(s, fi, anode, S_COL))
+                asset(s, aid, RAS_DEFAULT_NODE, ag(s, fi, anode, AT_DEFAULT_TYPE))
+                asset(s, aid, RAS_DEFAULT_FILE, fi)
                 acount += 1
                 acur = ag(s, fi, acur, L_NEXT)
             }
@@ -2685,6 +2867,75 @@ unsafe fn check_type_params_simple(s: *mut Sema, fi: Int, head: Int, allow_bound
         cur = ag(s, fi, cur, L_NEXT)
     }
     return true
+}
+
+unsafe fn defer_bound_check(s: *mut Sema, kind: Int, id: Int, args: Array<Int>, fi: Int, line: Int, col: Int) {
+    let start = unsafe { (*s).defer_args.len() }
+    var i = 0
+    while i < args.len() {
+        unsafe {
+            (*s).defer_args.push(args[i])
+        }
+        i += 1
+    }
+    unsafe {
+        (*s).defer_kind.push(kind)
+        (*s).defer_id.push(id)
+        (*s).defer_fstart.push(start)
+        (*s).defer_fcount.push(args.len())
+        (*s).defer_fi.push(fi)
+        (*s).defer_line.push(line)
+        (*s).defer_col.push(col)
+    }
+}
+
+unsafe fn flush_deferred_bounds(s: *mut Sema) {
+    let n = unsafe { (*s).defer_kind.len() }
+    var r = 0
+    while r < n && !failed(s) {
+        let kind = unsafe { (*s).defer_kind[r] }
+        let id = unsafe { (*s).defer_id[r] }
+        let start = unsafe { (*s).defer_fstart[r] }
+        let count = unsafe { (*s).defer_fcount[r] }
+        let fi = unsafe { (*s).defer_fi[r] }
+        let line = unsafe { (*s).defer_line[r] }
+        let col = unsafe { (*s).defer_col[r] }
+        var tps: Array<Int> = []
+        var tstart = 0
+        var tcount = 0
+        if kind == 1 {
+            tstart = stget(s, id, RST_TP_START)
+            tcount = stget(s, id, RST_TP_COUNT)
+        } else {
+            tstart = enget(s, id, REN_TP_START)
+            tcount = enget(s, id, REN_TP_COUNT)
+        }
+        var ti = 0
+        while ti < tcount {
+            tps.push(tp_at(s, tstart + ti))
+            ti += 1
+        }
+        var args: Array<Int> = []
+        var ai = 0
+        while ai < count {
+            args.push(unsafe { (*s).defer_args[start + ai] })
+            ai += 1
+        }
+        check_trait_bounds(s, tps, args, fi, line, col)
+        r += 1
+    }
+    if n > 0 {
+        unsafe {
+            (*s).defer_kind = []
+            (*s).defer_id = []
+            (*s).defer_fstart = []
+            (*s).defer_fcount = []
+            (*s).defer_fi = []
+            (*s).defer_line = []
+            (*s).defer_col = []
+            (*s).defer_args = []
+        }
+    }
 }
 
 unsafe fn register_types(s: *mut Sema) {
@@ -2862,10 +3113,6 @@ unsafe fn check_struct_enum_tparams(s: *mut Sema, fi: Int, head: Int, what: Stri
         let name = astr(s, fi, node, TP_NAME)
         if is_reserved_type_name(name) {
             fail_node(s, fi, node, "type parameter name '" + name + "' is reserved")
-            return false
-        }
-        if ag(s, fi, node, TP_BOUNDS) != 0 {
-            fail_node(s, fi, node, "trait bounds on " + what + " type parameters are not supported yet")
             return false
         }
         let nidx = sintern(s, name)
@@ -3113,6 +3360,66 @@ unsafe fn register_traits(s: *mut Sema) {
         }
         id += 1
     }
+    // Resolve supertraits after all trait names are known, then reject cycles.
+    id = 1
+    while id <= unsafe { (*s).tnext } && !failed(s) {
+        if trget(s, id, RTR_BUILTIN) == 0 {
+            let fi = trget(s, id, RTR_FILE)
+            let node = trget(s, id, RTR_NODE)
+            let start = unsafe { (*s).supers.len() }
+            var count = 0
+            var supcur = ag(s, fi, node, TR_SUPERTRAITS)
+            while supcur != 0 && !failed(s) {
+                let local = ag(s, fi, supcur, L_VALUE)
+                let off = unsafe { (*s).str_off[fi] }
+                let bidx = unsafe { (*s).str_map[off + local] }
+                let sname = str_of(unsafe { (*s).ta }, bidx)
+                let sup = find_trait(s, sname)
+                if sup == 0 {
+                    fail_node(s, fi, node, "unknown supertrait '" + sname + "' of trait '" + tr_name_str(s, id) + "'")
+                    return
+                }
+                var dup = false
+                var k = 0
+                while k < count {
+                    if unsafe { (*s).supers[start + k] } == sup {
+                        dup = true
+                    }
+                    k += 1
+                }
+                if !dup {
+                    unsafe {
+                        (*s).supers.push(sup)
+                    }
+                    count += 1
+                }
+                supcur = ag(s, fi, supcur, L_NEXT)
+            }
+            trset(s, id, RTR_SUPER_START, start)
+            trset(s, id, RTR_SUPER_COUNT, count)
+        }
+        id += 1
+    }
+    if !failed(s) {
+        var starr: Array<Int> = []
+        var ki = 0
+        while ki <= unsafe { (*s).tnext } {
+            starr.push(0)
+            ki += 1
+        }
+        unsafe {
+            (*s).supstate = starr
+        }
+        id = 1
+        while id <= unsafe { (*s).tnext } && !failed(s) {
+            if trget(s, id, RTR_BUILTIN) == 0 && unsafe { (*s).supstate[id] } == 0 {
+                if !super_dfs(s, id) {
+                    return
+                }
+            }
+            id += 1
+        }
+    }
     // Pass 2: resolve trait method signatures.
     id = 1
     while id <= unsafe { (*s).tnext } && !failed(s) {
@@ -3121,9 +3428,25 @@ unsafe fn register_traits(s: *mut Sema) {
             let node = trget(s, id, RTR_NODE)
             let owner = trget(s, id, RTR_OWNER)
             let ta = unsafe { (*s).ta }
-            let self_ty = make_type_param(ta, owner, 0, "Self", [id])
+            var self_direct: Array<Int> = [id]
+            let self_bounds = expand_trait_bounds(s, self_direct)
+            let self_ty = make_type_param(ta, owner, 0, "Self", self_bounds)
             tp_clear(s)
             tp_add(s, sintern(s, "Self"), self_ty)
+            let dstart = trget(s, id, RTR_ASSOC_START)
+            let dcount = trget(s, id, RTR_ASSOC_COUNT)
+            var di = 0
+            while di < dcount && !failed(s) {
+                let dnode = asget(s, dstart + di, RAS_DEFAULT_NODE)
+                if dnode != 0 {
+                    let dfi = asget(s, dstart + di, RAS_DEFAULT_FILE)
+                    let _dt = resolve_type_expr(s, dfi, dnode, false)
+                    if failed(s) {
+                        return
+                    }
+                }
+                di += 1
+            }
             let base_tp_names = unsafe { (*s).tp_names }
             let base_tp_types = unsafe { (*s).tp_types }
             let mstart = unsafe { (*s).mrec.len() / RMT_STRIDE }
@@ -3193,7 +3516,8 @@ unsafe fn register_traits(s: *mut Sema) {
                         bounds.push(btr)
                         bcur = ag(s, fi, bcur, L_NEXT)
                     }
-                    let pt = make_type_param(ta, owner, 1 + mtpc, tpname, bounds)
+                    let xbounds = expand_trait_bounds(s, bounds)
+                    let pt = make_type_param(ta, owner, 1 + mtpc, tpname, xbounds)
                     let _idx = push_tp(s, pt)
                     tp_add(s, tpname_idx, pt)
                     mtpc += 1
@@ -3250,7 +3574,7 @@ unsafe fn register_traits(s: *mut Sema) {
                 let retnode = ag(s, fi, mnode, FN_RET_TYPE)
                 var ret = make_prim(ta, YT_UNIT)
                 if retnode != 0 {
-                    ret = resolve_type_expr(s, fi, retnode, true)
+                    ret = resolve_return_type_expr(s, fi, retnode)
                 }
                 let mid = new_method_rec(s)
                 mtset(s, mid, RMT_NAME, mname_idx)
@@ -3351,7 +3675,8 @@ unsafe fn register_functions(s: *mut Sema) {
                     bounds.push(btr)
                     bcur = ag(s, fi, bcur, L_NEXT)
                 }
-                let pt = make_type_param(unsafe { (*s).ta }, owner, tpc, tpname, bounds)
+                let xbounds = expand_trait_bounds(s, bounds)
+                let pt = make_type_param(unsafe { (*s).ta }, owner, tpc, tpname, xbounds)
                 let _idx = push_tp(s, pt)
                 tp_add(s, tpname_idx, pt)
                 tpc += 1
@@ -3396,7 +3721,7 @@ unsafe fn register_functions(s: *mut Sema) {
             let retnode = ag(s, fi, node, FN_RET_TYPE)
             var ret = make_prim(unsafe { (*s).ta }, YT_UNIT)
             if retnode != 0 {
-                ret = resolve_type_expr(s, fi, retnode, true)
+                ret = resolve_return_type_expr(s, fi, retnode)
             }
             if name == "main" {
                 if pc != 0 {
@@ -3583,6 +3908,37 @@ unsafe fn method_lookup(s: *mut Sema, start: Int, count: Int, name_idx: Int) -> 
     return 0
 }
 
+unsafe fn collect_trait_methods(s: *mut Sema, tr: Int, outIn: Array<Int>) -> Array<Int> {
+    var out = outIn
+    let ms = trget(s, tr, RTR_METHOD_START)
+    let mc = trget(s, tr, RTR_METHOD_COUNT)
+    var i = 0
+    while i < mc {
+        out.push(ms + i)
+        i += 1
+    }
+    let ss = trget(s, tr, RTR_SUPER_START)
+    let sc = trget(s, tr, RTR_SUPER_COUNT)
+    var j = 0
+    while j < sc {
+        out = collect_trait_methods(s, unsafe { (*s).supers[ss + j] }, out)
+        j += 1
+    }
+    return out
+}
+
+unsafe fn dyn_method_lookup(s: *mut Sema, tr: Int, name_idx: Int) -> Int {
+    let flat = collect_trait_methods(s, tr, [])
+    var i = 0
+    while i < flat.len() {
+        if mtget(s, flat[i], RMT_NAME) == name_idx {
+            return flat[i]
+        }
+        i += 1
+    }
+    return 0
+}
+
 unsafe fn prior_inherent_has_method(s: *mut Sema, cur_impl: Int, sdef: Int, edef: Int, name_idx: Int) -> Bool {
     let n = unsafe { (*s).inext }
     var id = 1
@@ -3665,7 +4021,8 @@ unsafe fn register_impls(s: *mut Sema) {
                     bounds.push(btr)
                     bcur = ag(s, fi, bcur, L_NEXT)
                 }
-                let pt = make_type_param(unsafe { (*s).ta }, owner, tpc, tpname, bounds)
+                let xbounds = expand_trait_bounds(s, bounds)
+                let pt = make_type_param(unsafe { (*s).ta }, owner, tpc, tpname, xbounds)
                 let _idx = push_tp(s, pt)
                 tp_add(s, tpname_idx, pt)
                 tpc += 1
@@ -3782,6 +4139,38 @@ unsafe fn register_impls(s: *mut Sema) {
                     bset(s, bid, RAB_LINE, ag(s, fi, bnode, S_LINE))
                     bset(s, bid, RAB_COL, ag(s, fi, bnode, S_COL))
                     bcur = ag(s, fi, bcur, L_NEXT)
+                }
+                // Trait associated type defaults inherited when omitted.
+                let as_start0 = trget(s, tr, RTR_ASSOC_START)
+                let as_count0 = trget(s, tr, RTR_ASSOC_COUNT)
+                var dai = 0
+                while dai < as_count0 && !failed(s) {
+                    let arec = as_start0 + dai
+                    let aname = asget(s, arec, RAS_NAME)
+                    var has = false
+                    var bi2 = 0
+                    while bi2 < bnames.len() {
+                        if bnames[bi2] == aname {
+                            has = true
+                        }
+                        bi2 += 1
+                    }
+                    if !has && asget(s, arec, RAS_DEFAULT_NODE) != 0 {
+                        let dfi = asget(s, arec, RAS_DEFAULT_FILE)
+                        let dnode = asget(s, arec, RAS_DEFAULT_NODE)
+                        let bty = resolve_type_expr(s, dfi, dnode, false)
+                        if failed(s) {
+                            return
+                        }
+                        let bid = new_bind_rec(s)
+                        bset(s, bid, RAB_NAME, aname)
+                        bset(s, bid, RAB_TYPE, bty)
+                        bset(s, bid, RAB_FILE, dfi)
+                        bset(s, bid, RAB_LINE, asget(s, arec, RAS_LINE))
+                        bset(s, bid, RAB_COL, asget(s, arec, RAS_COL))
+                        bnames.push(aname)
+                    }
+                    dai += 1
                 }
                 imset(s, id, RIM_ASSOC_COUNT, unsafe { (*s).brec.len() / RAB_STRIDE } - astart)
                 // Every trait associated type must be provided.
@@ -3931,7 +4320,8 @@ unsafe fn register_impls(s: *mut Sema) {
                         bounds.push(btr)
                         bcur = ag(s, fi, bcur, L_NEXT)
                     }
-                    let pt = make_type_param(unsafe { (*s).ta }, owner, tpc + mtpc, mtpname, bounds)
+                    let xbounds = expand_trait_bounds(s, bounds)
+                    let pt = make_type_param(unsafe { (*s).ta }, owner, tpc + mtpc, mtpname, xbounds)
                     let _idx = push_tp(s, pt)
                     tp_add(s, mtpname_idx, pt)
                     mtpc += 1
@@ -3998,7 +4388,7 @@ unsafe fn register_impls(s: *mut Sema) {
                 let retnode = ag(s, fi, mnode, FN_RET_TYPE)
                 var ret = make_prim(unsafe { (*s).ta }, YT_UNIT)
                 if retnode != 0 {
-                    ret = resolve_type_expr(s, fi, retnode, true)
+                    ret = resolve_return_type_expr(s, fi, retnode)
                 }
                 if !is_trait && has_self == 0 && edef != 0 {
                     // Static method conflicts with enum variant names.
@@ -4150,6 +4540,67 @@ unsafe fn unify(s: *mut Sema, a: Int, b: Int) -> Bool {
 
 unsafe fn finalize_types_and_impls(s: *mut Sema) {
     let ta = unsafe { (*s).ta }
+    // 0. Validate declared generic struct/enum bounds and deferred instantiations.
+    var vi = 1
+    while vi <= unsafe { (*s).snext } && !failed(s) {
+        let fi = stget(s, vi, RST_FILE)
+        let node = stget(s, vi, RST_NODE)
+        if fi < 0 || node == 0 || stget(s, vi, RST_BUILTIN) != 0 {
+            vi += 1
+            continue
+        }
+        var tpcur = ag(s, fi, node, ST_TYPE_PARAMS)
+        while tpcur != 0 && !failed(s) {
+            let tpnode = ag(s, fi, tpcur, L_VALUE)
+            let tpname = astr(s, fi, tpnode, TP_NAME)
+            var bcur = ag(s, fi, tpnode, TP_BOUNDS)
+            while bcur != 0 && !failed(s) {
+                let local = ag(s, fi, bcur, L_VALUE)
+                let off = unsafe { (*s).str_off[fi] }
+                let bidx = unsafe { (*s).str_map[off + local] }
+                let bname = str_of(ta, bidx)
+                if find_trait(s, bname) == 0 {
+                    fail_node(s, fi, tpnode, "unknown trait '" + bname + "' in bound of type parameter '" + tpname + "'")
+                    return
+                }
+                bcur = ag(s, fi, bcur, L_NEXT)
+            }
+            tpcur = ag(s, fi, tpcur, L_NEXT)
+        }
+        vi += 1
+    }
+    vi = 1
+    while vi <= unsafe { (*s).enext } && !failed(s) {
+        let fi = enget(s, vi, REN_FILE)
+        let node = enget(s, vi, REN_NODE)
+        if fi < 0 || node == 0 || enget(s, vi, REN_BUILTIN) != 0 {
+            vi += 1
+            continue
+        }
+        var tpcur = ag(s, fi, node, EN_TYPE_PARAMS)
+        while tpcur != 0 && !failed(s) {
+            let tpnode = ag(s, fi, tpcur, L_VALUE)
+            let tpname = astr(s, fi, tpnode, TP_NAME)
+            var bcur = ag(s, fi, tpnode, TP_BOUNDS)
+            while bcur != 0 && !failed(s) {
+                let local = ag(s, fi, bcur, L_VALUE)
+                let off = unsafe { (*s).str_off[fi] }
+                let bidx = unsafe { (*s).str_map[off + local] }
+                let bname = str_of(ta, bidx)
+                if find_trait(s, bname) == 0 {
+                    fail_node(s, fi, tpnode, "unknown trait '" + bname + "' in bound of type parameter '" + tpname + "'")
+                    return
+                }
+                bcur = ag(s, fi, bcur, L_NEXT)
+            }
+            tpcur = ag(s, fi, tpcur, L_NEXT)
+        }
+        vi += 1
+    }
+    flush_deferred_bounds(s)
+    if failed(s) {
+        return
+    }
     // 1. Normalize associated type bindings.
     var id = 1
     while id <= unsafe { (*s).inext } && !failed(s) {
@@ -4210,6 +4661,26 @@ unsafe fn finalize_types_and_impls(s: *mut Sema) {
                     }
                 }
                 ai += 1
+            }
+        }
+        id += 1
+    }
+    // 2b. Every impl of a subtrait requires its (transitive) supertraits.
+    id = 1
+    while id <= unsafe { (*s).inext } && !failed(s) {
+        if imget(s, id, RIM_IS_TRAIT) != 0 {
+            let tr = imget(s, id, RIM_TRAIT)
+            let target = imget(s, id, RIM_TARGET)
+            let ss = trget(s, tr, RTR_SUPER_START)
+            let sc = trget(s, tr, RTR_SUPER_COUNT)
+            var si = 0
+            while si < sc && !failed(s) {
+                let sup = unsafe { (*s).supers[ss + si] }
+                if !type_implements_trait(s, target, sup) {
+                    fail_node(s, imget(s, id, RIM_FILE), imget(s, id, RIM_NODE), "impl of trait '" + tr_name_str(s, tr) + "' for type '" + type_to_string(ta, target) + "' requires trait '" + tr_name_str(s, sup) + "' to be implemented too")
+                    return
+                }
+                si += 1
             }
         }
         id += 1
@@ -4895,6 +5366,16 @@ fn run_sema(files: Array<LoadedFile>) -> SemaError {
             norm_stack: [],
             pending_dyn: [],
             active_types: [],
+            supers: [],
+            supstate: [],
+            defer_kind: [],
+            defer_id: [],
+            defer_fstart: [],
+            defer_fcount: [],
+            defer_fi: [],
+            defer_line: [],
+            defer_col: [],
+            defer_args: [],
             cur_ret: 0,
             lambda_depth: 0,
             loop_depth: 0,
@@ -4953,6 +5434,9 @@ fn run_sema(files: Array<LoadedFile>) -> SemaError {
         }
         if !failed(s) {
             check_all_bodies(s)
+        }
+        if !failed(s) {
+            flush_deferred_bounds(s)
         }
         if failed(s) {
             var fp = ""
@@ -6214,7 +6698,14 @@ unsafe fn check_expr(s: *mut Sema, fi: Int, e: Int, expected: Int) -> Int {
                     set_node_type(s, fi, e, ex)
                     t = ex
                 } else if tkind(ta, ex) == YT_DYN && tkind(ta, t) == YT_DYN {
-                    fail_node(s, fi, e, "cannot coerce trait object '" + type_to_string(ta, t) + "' to '" + type_to_string(ta, ex) + "'")
+                    let dt = unsafe { tget(ta, t, TS_DEF) }
+                    let de = unsafe { tget(ta, ex, TS_DEF) }
+                    if dt != 0 && de != 0 && dt != de && trait_is_ancestor(s, dt, de) {
+                        set_node_type(s, fi, e, ex)
+                        t = ex
+                    } else {
+                        fail_node(s, fi, e, "cannot coerce trait object '" + type_to_string(ta, t) + "' to '" + type_to_string(ta, ex) + "'")
+                    }
                 } else if tkind(ta, ex) == YT_DYN {
                     fail_node(s, fi, e, "type '" + type_to_string(ta, t) + "' does not implement trait '" + tr_name_str(s, unsafe { tget(ta, ex, TS_DEF) }) + "'; cannot coerce to '" + type_to_string(ta, ex) + "'")
                 } else {
@@ -6616,10 +7107,11 @@ unsafe fn check_struct_init(s: *mut Sema, fi: Int, e: Int, expected: Int) -> Int
         concrete.push(a)
         ai += 1
     }
+    defer_bound_check(s, 1, sdef, concrete, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL))
     return make_struct_type(ta, sdef, st_name_str(s, sdef), concrete)
 }
 
-unsafe fn check_enum_constructor(s: *mut Sema, fi: Int, e: Int, edef: Int, variant_name: String, is_call: Bool, expected: Int, fixed_enum_type: Int) -> Int {
+unsafe fn check_enum_constructor(s: *mut Sema, fi: Int, e: Int, edef: Int, variant_name: String, is_call: Bool, expected: Int, fixed_enum_type: Int, explicit_args: Array<Int>) -> Int {
     let ta = (*s).ta
     let vstart = enget(s, edef, REN_VAR_START)
     let vcount = enget(s, edef, REN_VAR_COUNT)
@@ -6652,6 +7144,20 @@ unsafe fn check_enum_constructor(s: *mut Sema, fi: Int, e: Int, edef: Int, varia
         while j < tpc {
             keys.push(tp_key(owner, j))
             vals.push(fresh[j])
+            j += 1
+        }
+    } else if explicit_args.len() > 0 {
+        var j = 0
+        while j < tpc {
+            var a = 0
+            if j < explicit_args.len() {
+                a = prune_type(ta, explicit_args[j])
+            } else {
+                a = fresh_tvar(s)
+            }
+            fresh.push(a)
+            keys.push(tp_key(owner, j))
+            vals.push(a)
             j += 1
         }
     } else {
@@ -6710,6 +7216,7 @@ unsafe fn check_enum_constructor(s: *mut Sema, fi: Int, e: Int, edef: Int, varia
     if any_never {
         return make_prim(ta, YT_NEVER)
     }
+    defer_bound_check(s, 2, edef, concrete, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL))
     return make_enum_type(ta, edef, en_name_str(s, edef), concrete)
 }
 
@@ -6847,7 +7354,7 @@ unsafe fn check_ident_expr(s: *mut Sema, fi: Int, e: Int, expected: Int) -> Int 
         }
         let eid = find_enum(s, sintern(s, prefix))
         if eid != 0 {
-            return check_enum_constructor(s, fi, e, eid, suffix, false, expected, 0)
+            return check_enum_constructor(s, fi, e, eid, suffix, false, expected, 0, [])
         }
         if find_struct(s, sintern(s, prefix)) != 0 {
             fail_node(s, fi, e, "static method '" + name + "' must be called")
@@ -6869,7 +7376,7 @@ unsafe fn check_ident_expr(s: *mut Sema, fi: Int, e: Int, expected: Int) -> Int 
                     i += 1
                 }
                 if hasv {
-                    return check_enum_constructor(s, fi, e, edef, suffix, false, expected, at)
+                    return check_enum_constructor(s, fi, e, edef, suffix, false, expected, at, [])
                 }
                 fail_node(s, fi, e, "unknown name '" + name + "' (static methods must be called)")
                 return 0
@@ -8234,7 +8741,7 @@ unsafe fn impl_target_matches(s: *mut Sema, impl_id: Int, t: Int, keys: *mut Arr
     return match_type_pattern(ta, imget(s, impl_id, RIM_TARGET), t, keys, vals)
 }
 
-unsafe fn check_static_method_call(s: *mut Sema, fi: Int, e: Int, type_name: String, method_name: String, expected: Int) -> Int {
+unsafe fn check_static_method_call(s: *mut Sema, fi: Int, e: Int, type_name: String, method_name: String, expected: Int, prefix_args: Array<Int>) -> Int {
     let ta = (*s).ta
     let tname_idx = sintern(s, type_name)
     var sdef = find_struct(s, tname_idx)
@@ -8263,6 +8770,17 @@ unsafe fn check_static_method_call(s: *mut Sema, fi: Int, e: Int, type_name: Str
             }
         } else if enget(s, edef, REN_BUILTIN) != 0 {
             fail_node(s, fi, e, "builtin type '" + type_name + "' has no static methods")
+            return 0
+        }
+    }
+    var explicit_receiver = 0
+    if prefix_args.len() > 0 {
+        if sdef != 0 {
+            explicit_receiver = make_struct_type(ta, sdef, st_name_str(s, sdef), prefix_args)
+        } else if edef != 0 {
+            explicit_receiver = make_enum_type(ta, edef, en_name_str(s, edef), prefix_args)
+        } else {
+            fail_node(s, fi, e, "explicit type arguments are not supported for static method '" + type_name + "::" + method_name + "'")
             return 0
         }
     }
@@ -8305,11 +8823,20 @@ unsafe fn check_static_method_call(s: *mut Sema, fi: Int, e: Int, type_name: Str
     let owner = imget(s, found_impl, RIM_OWNER)
     let itpc = imget(s, found_impl, RIM_TP_COUNT)
     let mtpc = mtget(s, found, RMT_MTP_COUNT)
-    if alias_target != 0 {
+    if alias_target != 0 || explicit_receiver != 0 {
         var ak: Array<Int> = []
         var av: Array<Int> = []
-        if !match_type_pattern(ta, imget(s, found_impl, RIM_TARGET), alias_target, addr_of_mut(ak), addr_of_mut(av)) {
-            fail_node(s, fi, e, "static method '" + type_name + "::" + method_name + "' is not available for the alias target type")
+        var recv_type = alias_target
+        if explicit_receiver != 0 {
+            recv_type = explicit_receiver
+        }
+        recv_type = prune_type(ta, recv_type)
+        if !match_type_pattern(ta, imget(s, found_impl, RIM_TARGET), recv_type, addr_of_mut(ak), addr_of_mut(av)) {
+            if explicit_receiver != 0 {
+                fail_node(s, fi, e, "static method '" + type_name + "::" + method_name + "' is not available for the supplied type arguments")
+            } else {
+                fail_node(s, fi, e, "static method '" + type_name + "::" + method_name + "' is not available for the alias target type")
+            }
             return 0
         }
         var i = 0
@@ -8417,10 +8944,172 @@ unsafe fn check_call(s: *mut Sema, fi: Int, e: Int, expected: Int) -> Int {
         let name = str_of(ta, name_idx)
         let targs = call_targs(s, fi, e)
         if targs.len() > 0 {
+            let sep = str_find2(name, "::")
+            if sep >= 0 {
+                let prefix = name.slice(0, sep)
+                let suffix = name.slice(sep + 2, name.len())
+                if str_find2(suffix, "::") < 0 {
+                    let eid = find_enum(s, sintern(s, prefix))
+                    if eid != 0 {
+                        let vs = enget(s, eid, REN_VAR_START)
+                        let vn = enget(s, eid, REN_VAR_COUNT)
+                        var hasv = false
+                        var vi = 0
+                        while vi < vn {
+                            if str_of(ta, vrget(s, vs + vi, RVA_NAME)) == suffix {
+                                hasv = true
+                            }
+                            vi += 1
+                        }
+                        var has_static = false
+                        if !hasv {
+                            var ii = 1
+                            while ii <= (*s).inext && !has_static {
+                                if imget(s, ii, RIM_IS_TRAIT) == 0 && imget(s, ii, RIM_EDEF) == eid {
+                                    let mid = method_lookup(s, imget(s, ii, RIM_METHOD_START), imget(s, ii, RIM_METHOD_COUNT), sintern(s, suffix))
+                                    if mid != 0 && mtget(s, mid, RMT_HAS_SELF) == 0 {
+                                        has_static = true
+                                    }
+                                }
+                                ii += 1
+                            }
+                        }
+                        let want = enget(s, eid, REN_TP_COUNT)
+                        if targs.len() != want {
+                            fail_node(s, fi, e, "type '" + prefix + "' expects " + str(want) + " type argument(s), got " + str(targs.len()))
+                            return 0
+                        }
+                        var concrete: Array<Int> = []
+                        var ci = 0
+                        while ci < targs.len() {
+                            concrete.push(prune_type(ta, normalize_type(s, targs[ci], true, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL))))
+                            ci += 1
+                        }
+                        defer_bound_check(s, 2, eid, concrete, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL))
+                        if has_static {
+                            return check_static_method_call(s, fi, e, prefix, suffix, expected, concrete)
+                        }
+                        return check_enum_constructor(s, fi, e, eid, suffix, true, expected, 0, concrete)
+                    }
+                    let sid = find_struct(s, sintern(s, prefix))
+                    if sid != 0 {
+                        let want = stget(s, sid, RST_TP_COUNT)
+                        if targs.len() != want {
+                            fail_node(s, fi, e, "type '" + prefix + "' expects " + str(want) + " type argument(s), got " + str(targs.len()))
+                            return 0
+                        }
+                        var concrete: Array<Int> = []
+                        var ci = 0
+                        while ci < targs.len() {
+                            concrete.push(prune_type(ta, normalize_type(s, targs[ci], true, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL))))
+                            ci += 1
+                        }
+                        defer_bound_check(s, 1, sid, concrete, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL))
+                        return check_static_method_call(s, fi, e, prefix, suffix, expected, concrete)
+                    }
+                }
+            }
             if name == "Set::new" {
                 let r = check_set_new_call(s, fi, e, expected, targs)
                 set_node_type(s, fi, callee, make_function_type(ta, [], r))
                 return r
+            }
+            if name == "Box::new" && builtin_box_available(s) {
+                if targs.len() != 1 {
+                    fail_node(s, fi, e, "type 'Box' expects 1 type argument(s), got " + str(targs.len()))
+                    return 0
+                }
+                let concrete = prune_type(ta, normalize_type(s, targs[0], true, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL)))
+                if argc != 1 {
+                    fail_node(s, fi, e, "Box::new expects 1 argument, got " + str(argc))
+                    return 0
+                }
+                let at = prune_type(ta, check_expr(s, fi, list_at(s, fi, ag(s, fi, e, EX_ARGS), 0), concrete))
+                if tkind(ta, at) == YT_NEVER {
+                    set_node_type(s, fi, callee, make_function_type(ta, [concrete], make_box_type(ta, concrete)))
+                    return make_prim(ta, YT_NEVER)
+                }
+                if !unify(s, concrete, at) && tkind(ta, concrete) != YT_DYN {
+                    fail_node(s, fi, e, "type mismatch: expected " + type_to_string(ta, concrete) + ", found " + type_to_string(ta, at))
+                    return 0
+                }
+                set_node_type(s, fi, callee, make_function_type(ta, [concrete], make_box_type(ta, concrete)))
+                return make_box_type(ta, concrete)
+            }
+            let is_local0 = lookup_var(s, name_idx) != 0
+            let is_const0 = find_const(s, name_idx) != 0
+            let fn_id0 = find_func(s, name_idx)
+            if fn_id0 != 0 && !is_local0 && !is_const0 {
+                if fnget(s, fn_id0, RFN_UNSAFE) != 0 {
+                    require_unsafe(s, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL), "calling unsafe function '" + name + "'")
+                }
+                let pc = fnget(s, fn_id0, RFN_PARAM_COUNT)
+                if argc != pc {
+                    fail_node(s, fi, e, "function '" + name + "' expects " + str(pc) + " argument(s), got " + str(argc))
+                    return 0
+                }
+                let tpc = fnget(s, fn_id0, RFN_TP_COUNT)
+                if targs.len() != tpc {
+                    fail_node(s, fi, e, "wrong number of type arguments for function '" + name + "'")
+                    return 0
+                }
+                var concrete: Array<Int> = []
+                var ci = 0
+                while ci < targs.len() {
+                    concrete.push(prune_type(ta, normalize_type(s, targs[ci], true, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL))))
+                    ci += 1
+                }
+                var tpids: Array<Int> = []
+                let tps = fnget(s, fn_id0, RFN_TP_START)
+                var qi = 0
+                while qi < tpc {
+                    tpids.push(tp_at(s, tps + qi))
+                    qi += 1
+                }
+                check_trait_bounds(s, tpids, concrete, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL))
+                if failed(s) {
+                    return 0
+                }
+                let owner = fnget(s, fn_id0, RFN_OWNER)
+                var keys: Array<Int> = []
+                var vals: Array<Int> = []
+                var i = 0
+                while i < concrete.len() {
+                    keys.push(tp_key(owner, i))
+                    vals.push(concrete[i])
+                    i += 1
+                }
+                let ps = fnget(s, fn_id0, RFN_PARAM_START)
+                var inst_params: Array<Int> = []
+                var pi = 0
+                while pi < pc {
+                    let sub = substitute_type(ta, pp_at(s, ps + pi), keys, vals)
+                    inst_params.push(prune_type(ta, normalize_type(s, sub, true, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL))))
+                    pi += 1
+                }
+                let inst_ret = prune_type(ta, normalize_type(s, substitute_type(ta, fnget(s, fn_id0, RFN_RET), keys, vals), true, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL)))
+                var any_never = false
+                var cur = ag(s, fi, e, EX_ARGS)
+                var ai = 0
+                while cur != 0 && !failed(s) {
+                    let at = prune_type(ta, check_expr(s, fi, ag(s, fi, cur, L_VALUE), inst_params[ai]))
+                    if tkind(ta, at) == YT_NEVER {
+                        any_never = true
+                    }
+                    ai += 1
+                    cur = ag(s, fi, cur, L_NEXT)
+                }
+                if !any_never && expected != 0 && !failed(s) {
+                    let ex = prune_type(ta, expected)
+                    if tkind(ta, inst_ret) != YT_NEVER && !unify(s, ex, inst_ret) && tkind(ta, ex) != YT_DYN {
+                        fail_node(s, fi, e, "type mismatch: expected " + type_to_string(ta, ex) + ", found " + type_to_string(ta, inst_ret))
+                        return 0
+                    }
+                }
+                if any_never {
+                    return make_prim(ta, YT_NEVER)
+                }
+                return inst_ret
             }
             if name != "size_of" && name != "align_of" && name != "offset_of" {
                 fail_node(s, fi, e, "explicit type arguments are only supported for size_of, align_of, and offset_of (got '" + name + "')")
@@ -8667,12 +9356,12 @@ unsafe fn check_call(s: *mut Sema, fi: Int, e: Int, expected: Int) -> Int {
                         vi += 1
                     }
                     if hasv {
-                        return check_enum_constructor(s, fi, e, eid, suffix, true, expected, 0)
+                        return check_enum_constructor(s, fi, e, eid, suffix, true, expected, 0, [])
                     }
-                    return check_static_method_call(s, fi, e, prefix, suffix, expected)
+                    return check_static_method_call(s, fi, e, prefix, suffix, expected, [])
                 }
                 if find_struct(s, sintern(s, prefix)) != 0 {
-                    return check_static_method_call(s, fi, e, prefix, suffix, expected)
+                    return check_static_method_call(s, fi, e, prefix, suffix, expected, [])
                 }
                 let aid = find_alias(s, sintern(s, prefix))
                 if aid != 0 {
@@ -8690,12 +9379,12 @@ unsafe fn check_call(s: *mut Sema, fi: Int, e: Int, expected: Int) -> Int {
                             vi += 1
                         }
                         if hasv {
-                            return check_enum_constructor(s, fi, e, edef, suffix, true, expected, at)
+                            return check_enum_constructor(s, fi, e, edef, suffix, true, expected, at, [])
                         }
-                        return check_static_method_call(s, fi, e, prefix, suffix, expected)
+                        return check_static_method_call(s, fi, e, prefix, suffix, expected, [])
                     }
                     if tkind(ta, at) == YT_STRUCT {
-                        return check_static_method_call(s, fi, e, prefix, suffix, expected)
+                        return check_static_method_call(s, fi, e, prefix, suffix, expected, [])
                     }
                     fail_node(s, fi, e, "type alias '" + prefix + "' does not name a struct or enum")
                     return 0
@@ -8934,19 +9623,18 @@ unsafe fn check_method_call(s: *mut Sema, fi: Int, e: Int, expected: Int) -> Int
     // Trait object receivers.
     if k == YT_DYN {
         let tr = unsafe { tget(ta, rt, TS_DEF) }
-        let ms = trget(s, tr, RTR_METHOD_START)
-        let mc = trget(s, tr, RTR_METHOD_COUNT)
-        let mid = method_lookup(s, ms, mc, name_idx)
+        let mid = dyn_method_lookup(s, tr, name_idx)
         if mid == 0 {
             fail_node(s, fi, e, "no method '" + name + "' on trait object '" + type_to_string(ta, rt) + "' (only methods declared by trait '" + tr_name_str(s, tr) + "' can be called dynamically)")
             return 0
         }
+        let owner = mtget(s, mid, RMT_TRAIT)
         if mtget(s, mid, RMT_UNSAFE) != 0 {
             require_unsafe(s, fi, ag(s, fi, e, S_LINE), ag(s, fi, e, S_COL), "calling unsafe method '" + name + "'")
         }
         var keys: Array<Int> = []
         var vals: Array<Int> = []
-        keys.push(tp_key(trget(s, tr, RTR_OWNER), 0))
+        keys.push(tp_key(trget(s, owner, RTR_OWNER), 0))
         vals.push(rt)
         let pc = mtget(s, mid, RMT_PARAM_COUNT)
         let argc = list_len_s(s, fi, ag(s, fi, e, EX_ARGS))

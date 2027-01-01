@@ -35,7 +35,7 @@ using TestDeclPtr = std::shared_ptr<TestDecl>;
 // ---------------------------------------------------------------------------
 
 struct TypeExpr {
-    enum class Kind { Named, Function, Dyn, Projection, Pointer };
+    enum class Kind { Named, Function, Dyn, Projection, Pointer, ImplTrait };
     Kind kind = Kind::Named;
     SourceLoc loc;
     std::string name;
@@ -50,6 +50,9 @@ struct TypeExpr {
     std::string assoc_name;
     std::string trait_name;
     bool qualified = false;
+    // `impl Trait` (parameter position): trait bound names, desugared by the
+    // parser into synthetic type parameters on the enclosing function.
+    std::vector<std::string> trait_names;
 };
 using TypeExprPtr = std::shared_ptr<TypeExpr>;
 
@@ -444,6 +447,8 @@ struct EnumDecl {
 struct AssocTypeDecl {
     std::string name;
     std::vector<std::string> bounds;
+    // `type Item = Int;` default type in a trait declaration (optional).
+    TypeExprPtr default_type;
     SourceLoc loc;  // name token location
     std::vector<TraitDecl*> resolved_bounds;
 };
@@ -458,12 +463,76 @@ struct AssocTypeBinding {
 struct TraitDecl {
     std::string name;
     SourceLoc loc;
+    // `trait Sub: Super + Other { ... }` (static supertraits; resolved by
+    // Sema after all traits are registered).
+    std::vector<std::string> supertraits;
+    std::vector<TraitDecl*> resolved_supertraits;
     std::vector<AssocTypeDecl> assoc_types;
     std::vector<FnDeclPtr> methods;
     HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)
 
     int owner_id = -1;
 };
+
+// One dynamic-dispatch slot: the trait that declares the method (which may be
+// a supertrait) and the method declaration itself.
+struct DynTraitMethod {
+    TraitDecl* trait = nullptr;
+    FnDecl* decl = nullptr;
+};
+
+inline void flattenTraitMethodsInto(TraitDecl* tr, std::vector<DynTraitMethod>& out,
+                                    std::vector<TraitDecl*>& seen) {
+    if (!tr) return;
+    for (TraitDecl* s : seen) {
+        if (s == tr) return;
+    }
+    seen.push_back(tr);
+    // Own methods first, then supertraits (depth-first). This preserves the
+    // existing vtable slots for a trait while making inherited methods
+    // dispatchable on `dyn Sub`.
+    for (auto& m : tr->methods) out.push_back(DynTraitMethod{tr, m.get()});
+    for (TraitDecl* sup : tr->resolved_supertraits) flattenTraitMethodsInto(sup, out, seen);
+}
+
+inline std::vector<DynTraitMethod> flattenTraitMethods(TraitDecl* tr) {
+    std::vector<DynTraitMethod> out;
+    std::vector<TraitDecl*> seen;
+    flattenTraitMethodsInto(tr, out, seen);
+    return out;
+}
+
+inline void collectTraitAncestorsInto(TraitDecl* tr, std::vector<TraitDecl*>& out,
+                                      std::vector<TraitDecl*>& seen) {
+    if (!tr) return;
+    for (TraitDecl* sup : tr->resolved_supertraits) {
+        if (!sup) continue;
+        bool already = false;
+        for (TraitDecl* s : seen) {
+            if (s == sup) { already = true; break; }
+        }
+        if (already) continue;
+        seen.push_back(sup);
+        out.push_back(sup);
+        collectTraitAncestorsInto(sup, out, seen);
+    }
+}
+
+inline std::vector<TraitDecl*> traitAncestors(TraitDecl* tr) {
+    std::vector<TraitDecl*> out;
+    std::vector<TraitDecl*> seen;
+    if (tr) seen.push_back(tr);
+    collectTraitAncestorsInto(tr, out, seen);
+    return out;
+}
+
+inline bool traitIsAncestor(TraitDecl* sub, TraitDecl* anc) {
+    if (!sub || !anc) return false;
+    for (TraitDecl* t : traitAncestors(sub)) {
+        if (t == anc) return true;
+    }
+    return false;
+}
 
 struct ImplDecl {
     SourceLoc loc;

@@ -1,0 +1,22 @@
+enum Maybe<T> {
+    Just(T),
+    Nothing,
+}
+
+impl <T> Maybe<T> {
+    fn just(x: T) -> Maybe<T> {
+        Maybe::Just(x)
+    }
+
+    fn is_just(self) -> Bool {
+        match self {
+            Maybe::Just(_) => true,
+            Maybe::Nothing => false,
+        }
+    }
+}
+
+fn main() {
+    let a = Maybe::<Int>::just(5)
+    println("{}", a.is_just())
+}

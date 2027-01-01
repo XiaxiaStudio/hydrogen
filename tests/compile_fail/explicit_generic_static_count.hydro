@@ -1,0 +1,14 @@
+struct Pair<T> {
+    v: T,
+}
+
+impl <T> Pair<T> {
+    fn make(x: T) -> Pair<T> {
+        Pair { v: x }
+    }
+}
+
+fn main() {
+    let a = Pair::<Int, String>::make(5)
+    println("{}", a.v)
+}

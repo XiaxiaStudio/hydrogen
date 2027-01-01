@@ -1,0 +1,4 @@
+fn main() {
+    let a = Box::<Int, String>::new(5)
+    println("{}", a.get())
+}

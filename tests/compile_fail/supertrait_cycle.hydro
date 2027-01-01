@@ -1,0 +1,10 @@
+trait A: B {
+    fn a(self) -> Int;
+}
+
+trait B: A {
+    fn b(self) -> Int;
+}
+
+fn main() {
+}

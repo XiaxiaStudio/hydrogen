@@ -1,0 +1,12 @@
+trait Cloneable {
+    fn clone_self(self) -> Self;
+}
+
+trait Named: Cloneable {
+    fn name(self) -> String;
+}
+
+fn main() {
+    let d: dyn Named = 1
+    println("{}", d.name())
+}

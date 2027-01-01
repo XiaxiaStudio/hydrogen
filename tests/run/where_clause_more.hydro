@@ -1,0 +1,49 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "int"
+    }
+}
+
+trait Render {
+    fn render<T>(self, x: T) -> String where T: Show;
+}
+
+struct S {
+    tag: String,
+}
+
+impl Render for S {
+    fn render<T>(self, x: T) -> String where T: Show {
+        self.tag + ":" + x.show()
+    }
+}
+
+enum Maybe<T> where T: Show {
+    Some(T),
+    None,
+}
+
+struct Wrapped<T: Show> where T: Show {
+    v: T,
+}
+
+fn pair<T, U>(x: T, y: U) -> String where T: Show, U: Show, T: Show {
+    x.show() + "+" + y.show()
+}
+
+fn main() {
+    let s = S { tag: "S" }
+    println("{}", s.render(7))
+    let m: Maybe<Int> = Maybe::Some(4)
+    match m {
+        Maybe::Some(v) => println("{}", v.show()),
+        Maybe::None => println("none"),
+    }
+    let w = Wrapped { v: 5 }
+    println("{}", w.v.show())
+    println("{}", pair(1, 2))
+}

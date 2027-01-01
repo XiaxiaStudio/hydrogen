@@ -1,0 +1,66 @@
+trait A {
+    fn a(self) -> Int;
+
+    fn twice(self) -> Int {
+        self.a() * 2
+    }
+}
+
+trait C {
+    fn c(self) -> Int;
+}
+
+trait B: A + C {
+    fn b(self) -> Int;
+}
+
+struct S {
+    x: Int,
+}
+
+impl A for S {
+    fn a(self) -> Int {
+        self.x
+    }
+}
+
+impl C for S {
+    fn c(self) -> Int {
+        self.x + 10
+    }
+}
+
+impl B for S {
+    fn b(self) -> Int {
+        self.x + 20
+    }
+}
+
+impl A for Float {
+    fn a(self) -> Int {
+        self.to_int()
+    }
+}
+
+impl C for Float {
+    fn c(self) -> Int {
+        self.to_int() + 10
+    }
+}
+
+impl B for Float {
+    fn b(self) -> Int {
+        self.to_int() + 20
+    }
+}
+
+fn use_b(v: dyn B) -> Int {
+    v.a() + v.c() + v.b() + v.twice()
+}
+
+fn main() {
+    let s: dyn B = S { x: 1 }
+    let f: dyn B = 4.5
+    println("{}", use_b(s))
+    println("{}", use_b(f))
+}

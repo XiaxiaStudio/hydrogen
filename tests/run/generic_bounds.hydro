@@ -1,0 +1,39 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "int"
+    }
+}
+
+struct Pair<T: Show, U: Show> {
+    a: T,
+    b: U,
+}
+
+enum Wrap<T: Show> {
+    One(T),
+    Zero,
+}
+
+fn make_pair<T: Show>(x: T) -> Pair<T, T> {
+    Pair { a: x, b: x }
+}
+
+fn first_of<T: Show>(w: Wrap<T>) -> T {
+    match w {
+        Wrap::One(v) => v,
+        Wrap::Zero => panic("empty"),
+    }
+}
+
+fn main() {
+    let p = Pair { a: 1, b: 2 }
+    println("{} {}", p.a.show(), p.b.show())
+    let q = make_pair(3)
+    println("{} {}", q.a.show(), q.b.show())
+    let e: Wrap<Int> = Wrap::One(3)
+    println("{}", first_of(e).show())
+}

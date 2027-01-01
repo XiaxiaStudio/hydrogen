@@ -164,7 +164,7 @@ DiagnosticInfo classifyDiagnostic(const std::string& message) {
     } else if (hasSub(m, "generic trait") || hasSub(m, "generic type alias") ||
                hasSub(m, "generic type") || hasSub(m, "generic method") ||
                hasSub(m, "type parameter") || hasSub(m, "type argument") ||
-               hasSub(m, "type arguments")) {
+               hasSub(m, "type arguments") || hasSub(m, "impl Trait")) {
         code = "H0503";
     } else if (hasSub(m, "does not implement trait") || hasSub(m, "trait signature") ||
                hasSub(m, "trait impl") || hasSub(m, "trait method") ||

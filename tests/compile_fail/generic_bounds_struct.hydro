@@ -1,0 +1,19 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "int"
+    }
+}
+
+struct Pair<T: Show, U: Show> {
+    a: T,
+    b: U,
+}
+
+fn main() {
+    let p: Pair<Int, Bool> = Pair { a: 1, b: true }
+    println("ok")
+}

@@ -1,0 +1,32 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "int"
+    }
+}
+
+struct Wrap<T: Show> {
+    v: T,
+}
+
+impl <T: Show> Wrap<T> {
+    fn make(x: T) -> Wrap<T> {
+        Wrap { v: x }
+    }
+
+    fn tag(self) -> String {
+        self.v.show()
+    }
+}
+
+fn generic<U: Show>(x: U) -> String {
+    Wrap::<U>::make(x).tag()
+}
+
+fn main() {
+    let a = Wrap::<Bool>::make(true)
+    println("{} {}", a.tag())
+}

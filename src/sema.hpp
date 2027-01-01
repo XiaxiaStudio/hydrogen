@@ -90,6 +90,15 @@ struct SemaResult {
     TraitDeclPtr allocator_trait;
 };
 
+// Deferred trait-bound check for generic struct/enum instantiations. Type
+// resolution happens before impls are registered, so checks run once every
+// impl is known (finalizeTypesAndImpls).
+struct DeferredTypeBoundCheck {
+    const std::vector<TypeParamDecl>* params = nullptr;
+    std::vector<TypePtr> args;
+    SourceLoc loc;
+};
+
 // Memory ordering values (`Ordering::Relaxed` = 0, Acquire = 1, Release = 2,
 // AcqRel = 3, SeqCst = 4). The numeric encoding is what the native codegen
 // tests at runtime: bit 0 = acquire, bit 1 = release, value 4 = SeqCst.
@@ -178,6 +187,11 @@ private:
     TypePtr freshTypeVar() { return makeTypeVarType(next_var_id_++); }
 
     // Type resolution
+    // Resolve a return type: accepts `impl Trait` (single bound) by lowering it
+    // to a `dyn Trait` object with the `impl_trait` marker for display.
+    TypePtr resolveReturnTypeExpr(const TypeExprPtr& te,
+                                  const std::unordered_map<std::string, TypePtr>& tparams,
+                                  const SourceLoc& loc);
     TypePtr resolveTypeExpr(const TypeExprPtr& te,
                             const std::unordered_map<std::string, TypePtr>& tparams,
                             bool allow_never = false);
@@ -228,6 +242,16 @@ private:
     void resolveTypeDefinitions();
     void validateSetElementTypes();
     void registerTraits();
+    // Add a trait bound plus all of its (transitive) supertraits, avoiding
+    // duplicates.
+    void addTraitToBounds(std::vector<TraitDecl*>& bounds, TraitDecl* trait);
+    void addTraitToTypeBounds(const TypePtr& type, TraitDecl* trait);
+    void deferTypeBoundCheck(const std::vector<TypeParamDecl>& params,
+                             const std::vector<TypePtr>& args, const SourceLoc& loc);
+    void checkTypeParamBoundsNow(const std::vector<TypeParamDecl>& params,
+                                 const std::vector<TypePtr>& args, const SourceLoc& loc);
+    void flushDeferredTypeBounds();
+    std::vector<DeferredTypeBoundCheck> deferredTypeBoundChecks_;
     void registerFunctions();
     void registerConsts();
     void registerImpls();
@@ -280,13 +304,15 @@ private:
     TypePtr checkBuiltinMethod(const ExprPtr& e, const TypePtr& receiverType,
                                const std::string& name, const TypePtr& expected);
     TypePtr checkStaticMethodCall(const ExprPtr& e, const std::string& typeName,
-                                  const std::string& methodName, const TypePtr& expected);
+                                  const std::string& methodName, const TypePtr& expected,
+                                  const std::vector<TypePtr>* prefixArgs = nullptr);
     // `Set::new()` / `Set::new::<T>()`: empty set; T comes from the explicit
     // type argument or from the expected `Set<T>` type.
     TypePtr checkSetNewCall(const ExprPtr& e, const TypePtr& expected);
     TypePtr checkEnumConstructor(const ExprPtr& e, EnumDecl* edef, const std::string& variantName,
                                  bool isCall, const TypePtr& expected,
-                                 const TypePtr& fixedEnumType = nullptr);
+                                 const TypePtr& fixedEnumType = nullptr,
+                                 const std::vector<TypePtr>* explicitArgs = nullptr);
     TypePtr checkIdent(const ExprPtr& e, const TypePtr& expected);
     TypePtr checkAssign(const ExprPtr& e, const TypePtr& expected);
     TypePtr checkBinary(const ExprPtr& e, const TypePtr& expected);

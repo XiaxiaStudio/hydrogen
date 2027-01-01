@@ -1,0 +1,30 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "int"
+    }
+}
+
+enum Wrap<T: Show> {
+    One(T),
+    None,
+}
+
+fn main() {
+    let a: Option<Int> = Option::None::<Int>()
+    let b = Option::Some::<Int>(7)
+    let c = Wrap::One::<Int>(4)
+    let d = Wrap::None::<Int>
+        let r = Result::Ok::<Int, String>(5)
+    println("{}", a)
+    println("{}", b)
+    match c {
+        Wrap::One(v) => println("{}", v.show()),
+        Wrap::None => println("none"),
+    }
+    println("{}", d)
+    println("{}", r)
+}

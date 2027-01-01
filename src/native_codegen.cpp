@@ -2744,7 +2744,7 @@ void NativeCodegen::emitStrHelper(const TypePtr& tIn, const std::string& label) 
 //           [1] = clone thunk   (x0 = payload bits -> x0 = cloned payload bits)
 //           [2] = eq thunk      (x0 = a, x1 = b -> x0 = Bool; 0 = not comparable)
 //           [3] = str thunk     (x0 = payload bits -> x0 = String; 0 = unprintable)
-//           [4 + i] = method i of the trait, in declaration order
+//           [4 + i] = method i: own trait methods first, then supertraits
 // A vtable is built whenever a concrete value is coerced into a trait object;
 // method thunks are the concrete impl method labels (a forwarding thunk is
 // used only when the concrete receiver is Float, whose ABI passes `self` in
@@ -2878,16 +2878,18 @@ void NativeCodegen::emitDynHelpers() {
     }
 }
 
-std::string NativeCodegen::ensureDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& fromIn) {
+std::string NativeCodegen::ensureDynMethodThunk(TraitDecl* owner, FnDecl* tm,
+                                               const TypePtr& fromIn) {
     TypePtr from = concrete(fromIn);
-    std::string key = "dynm:" + (tr ? tr->name : std::string("?")) + ":" +
-                      std::to_string(slot) + ":" + mangleType(from);
+    std::string ownerName = owner ? owner->name : std::string("?");
+    std::string methodName = tm ? tm->name : std::string("?");
+    std::string key = "dynm:" + ownerName + ":" + methodName + ":" + mangleType(from);
     auto it = helperLabels_.find(key);
     if (it != helperLabels_.end()) return it->second;
-    std::string label = "h_dynm_" + mangleName(tr ? tr->name : std::string("t")) + "_" +
-                        std::to_string(slot) + "_" + mangleType(from);
+    std::string label = "h_dynm_" + mangleName(ownerName) + "_" + mangleName(methodName) +
+                        "_" + mangleType(from);
     helperLabels_[key] = label;
-    pushWork([this, tr, slot, from, label]() { emitDynMethodThunk(tr, slot, from, label); });
+    pushWork([this, owner, tm, from, label]() { emitDynMethodThunk(owner, tm, from, label); });
     return label;
 }
 
@@ -2896,33 +2898,32 @@ std::string NativeCodegen::ensureDynMethodThunk(TraitDecl* tr, int slot, const T
 // non-Float slot), while the concrete method expects `self` in D0.  The thunk
 // receives the parameters in trait-object ABI order, re-stages them, and calls
 // the concrete method with its own parameter types.
-void NativeCodegen::emitDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& fromIn,
+void NativeCodegen::emitDynMethodThunk(TraitDecl* owner, FnDecl* tm, const TypePtr& fromIn,
                                        const std::string& label) {
-    if (!tr || slot < 0 || slot >= static_cast<int>(tr->methods.size())) {
+    if (!owner || !tm) {
         unsupported(SourceLoc{}, "internal error: invalid trait method thunk");
     }
-    FnDecl* tm = tr->methods[slot].get();
     TypePtr from = concrete(fromIn);
     std::vector<TypePtr> implArgs;
-    ImplInfo* impl = resolveTraitImplType(from, tr->name, implArgs);
+    ImplInfo* impl = resolveTraitImplType(from, owner->name, implArgs);
     if (!impl) {
-        unsupported(SourceLoc{}, "internal error: no implementation of trait '" + tr->name +
+        unsupported(SourceLoc{}, "internal error: no implementation of trait '" + owner->name +
                                      "' for type '" + typeToString(from) + "'");
     }
     auto mit = impl->method_index.find(tm->name);
     if (mit == impl->method_index.end()) {
-        unsupported(SourceLoc{}, "internal error: trait impl for '" + tr->name +
+        unsupported(SourceLoc{}, "internal error: trait impl for '" + owner->name +
                                      "' lacks method '" + tm->name + "'");
     }
     int mIdx = static_cast<int>(mit->second);
     std::string concreteLabel = ensureMethod(impl, mIdx, implArgs);
     std::unordered_map<long long, TypePtr> sub;
-    sub[typeParamKey(tr->owner_id, 0)] = makeDynType(tr);
+    sub[typeParamKey(owner->owner_id, 0)] = makeDynType(owner);
     std::vector<std::string> names;
     std::vector<TypePtr> traitParamTypes;
     std::vector<TypePtr> concreteParamTypes;
     names.push_back("self");
-    traitParamTypes.push_back(makeDynType(tr));
+    traitParamTypes.push_back(makeDynType(owner));
     concreteParamTypes.push_back(from);
     for (size_t i = 1; i < tm->resolved_params.size(); ++i) {
         TypePtr pt = concrete(pruneType(substituteType(tm->resolved_params[i], sub)));
@@ -2949,21 +2950,7 @@ void NativeCodegen::emitDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& f
     helperEpilogue(frameAt);
 }
 
-void NativeCodegen::emitDynBox(const TypePtr& fromIn, const TypePtr& dynTIn) {
-    TypePtr from = concrete(fromIn);
-    TypePtr dynT = concrete(dynTIn);
-    if (!dynT || dynT->kind != TypeKind::Dyn || !dynT->tdef) {
-        unsupported(SourceLoc{}, "internal error: trait-object coercion without a target trait");
-    }
-    if (!from) {
-        unsupported(SourceLoc{}, "internal error: trait-object coercion without a source type");
-    }
-    if (from->kind == TypeKind::Dyn) {
-        if (from->tdef == dynT->tdef) return;  // generic pass-through: already an object
-        unsupported(SourceLoc{}, "cannot coerce trait object '" + typeToString(from) + "' to '" +
-                                     typeToString(dynT) + "'");
-    }
-    TraitDecl* tr = dynT->tdef;
+int NativeCodegen::emitBuildDynVtable(const TypePtr& from, TraitDecl* tr) {
     requireConcrete(from, SourceLoc{}, "trait-object payload");
     std::vector<TypePtr> implArgs;
     ImplInfo* impl = resolveTraitImplType(from, tr->name, implArgs);
@@ -2972,15 +2959,9 @@ void NativeCodegen::emitDynBox(const TypePtr& fromIn, const TypePtr& dynTIn) {
                                      typeToString(from) + "'");
     }
     ensureDynHelpers();
-    int payloadSlot = allocSlot();
-    if (from->kind == TypeKind::Float) {
-        asm_.fmovXD(X16, D0);
-        stLocal(X16, payloadSlot);
-    } else {
-        if (from->kind == TypeKind::Unit) asm_.movz(X0, 0);
-        stLocal(X0, payloadSlot);
-    }
-    size_t nslots = 4 + tr->methods.size();
+    std::vector<DynTraitMethod> flat = flattenTraitMethods(tr);
+    std::vector<TraitDecl*> ancestors = traitAncestors(tr);
+    size_t nslots = 4 + flat.size() + ancestors.size();
     int vtSlot = allocSlot();
     asm_.movImm(X0, static_cast<uint64_t>(nslots * 8));
     asm_.bl("h_rt_alloc");
@@ -3015,25 +2996,107 @@ void NativeCodegen::emitDynBox(const TypePtr& fromIn, const TypePtr& dynTIn) {
         asm_.movz(X0, 0);
     }
     asm_.str(X0, X1, 24);
-    // [4 + i] methods in trait declaration order.
-    for (size_t i = 0; i < tr->methods.size(); ++i) {
-        FnDecl* tm = tr->methods[i].get();
-        auto mit = impl->method_index.find(tm->name);
-        if (mit == impl->method_index.end()) {
-            unsupported(SourceLoc{}, "internal error: trait impl for '" + tr->name +
+    // [4 + i] methods: own trait methods first, then inherited supertrait
+    // methods (see flattenTraitMethods).
+    for (size_t i = 0; i < flat.size(); ++i) {
+        TraitDecl* owner = flat[i].trait;
+        FnDecl* tm = flat[i].decl;
+        std::vector<TypePtr> slotImplArgs;
+        ImplInfo* slotImpl = impl;
+        if (owner != tr) {
+            slotImpl = resolveTraitImplType(from, owner->name, slotImplArgs);
+            if (!slotImpl) {
+                unsupported(SourceLoc{}, "internal error: no implementation of trait '" +
+                                             owner->name + "' for type '" +
+                                             typeToString(from) + "'");
+            }
+        } else {
+            slotImplArgs = implArgs;
+        }
+        auto mit = slotImpl->method_index.find(tm->name);
+        if (mit == slotImpl->method_index.end()) {
+            unsupported(SourceLoc{}, "internal error: trait impl for '" + owner->name +
                                          "' lacks method '" + tm->name + "'");
         }
         int mIdx = static_cast<int>(mit->second);
         std::string mlbl;
         if (from->kind == TypeKind::Float) {
-            mlbl = ensureDynMethodThunk(tr, static_cast<int>(i), from);
+            mlbl = ensureDynMethodThunk(owner, tm, from);
         } else {
-            mlbl = ensureMethod(impl, mIdx, implArgs);
+            mlbl = ensureMethod(slotImpl, mIdx, slotImplArgs);
         }
         ldLocal(X1, vtSlot);
         asm_.movAbs(X0, mlbl);
         asm_.str(X0, X1, static_cast<uint32_t>((4 + i) * 8));
     }
+    // [4 + flat.size() + i] = vtable pointer for ancestor i, enabling
+    // `dyn Sub -> dyn Super` upcasts.
+    for (size_t i = 0; i < ancestors.size(); ++i) {
+        int ancSlot = emitBuildDynVtable(from, ancestors[i]);
+        ldLocal(X1, vtSlot);
+        ldLocal(X0, ancSlot);
+        asm_.str(X0, X1, static_cast<uint32_t>((4 + flat.size() + i) * 8));
+    }
+    return vtSlot;
+}
+
+void NativeCodegen::emitDynBox(const TypePtr& fromIn, const TypePtr& dynTIn) {
+    TypePtr from = concrete(fromIn);
+    TypePtr dynT = concrete(dynTIn);
+    if (!dynT || dynT->kind != TypeKind::Dyn || !dynT->tdef) {
+        unsupported(SourceLoc{}, "internal error: trait-object coercion without a target trait");
+    }
+    if (!from) {
+        unsupported(SourceLoc{}, "internal error: trait-object coercion without a source type");
+    }
+    if (from->kind == TypeKind::Dyn) {
+        if (from->tdef == dynT->tdef) return;  // generic pass-through: already an object
+        TraitDecl* src = from->tdef;
+        TraitDecl* dst = dynT->tdef;
+        std::vector<TraitDecl*> ancestors = traitAncestors(src);
+        int aw = -1;
+        for (size_t i = 0; i < ancestors.size(); ++i) {
+            if (ancestors[i] == dst) { aw = static_cast<int>(i); break; }
+        }
+        if (aw < 0) {
+            unsupported(SourceLoc{}, "cannot coerce trait object '" + typeToString(from) +
+                                         "' to '" + typeToString(dynT) + "'");
+        }
+        int objSlot = allocSlot();
+        stLocal(X0, objSlot);
+        int vtSlot = allocSlot();
+        ldLocal(X1, objSlot);
+        asm_.ldr(X2, X1, 0);
+        size_t off = (4 + flattenTraitMethods(src).size() + static_cast<size_t>(aw)) * 8;
+        asm_.ldr(X2, X2, static_cast<uint32_t>(off));
+        stLocal(X2, vtSlot);
+        int payloadSlot = allocSlot();
+        ldLocal(X1, objSlot);
+        asm_.ldr(X2, X1, 8);
+        stLocal(X2, payloadSlot);
+        asm_.movImm(X0, 16);
+        asm_.bl("h_rt_alloc");
+        stLocal(X0, objSlot);
+        ldLocal(X1, objSlot);
+        ldLocal(X2, vtSlot);
+        asm_.str(X2, X1, 0);
+        ldLocal(X2, payloadSlot);
+        asm_.str(X2, X1, 8);
+        ldLocal(X0, objSlot);
+        return;
+    }
+    TraitDecl* tr = dynT->tdef;
+    requireConcrete(from, SourceLoc{}, "trait-object payload");
+    ensureDynHelpers();
+    int payloadSlot = allocSlot();
+    if (from->kind == TypeKind::Float) {
+        asm_.fmovXD(X16, D0);
+        stLocal(X16, payloadSlot);
+    } else {
+        if (from->kind == TypeKind::Unit) asm_.movz(X0, 0);
+        stLocal(X0, payloadSlot);
+    }
+    int vtSlot = emitBuildDynVtable(from, tr);
     int objSlot = allocSlot();
     asm_.movImm(X0, 16);
     asm_.bl("h_rt_alloc");
@@ -3055,10 +3118,13 @@ void NativeCodegen::emitDynMethodCall(const ExprPtr& e, const TypePtr& rtIn,
     TraitDecl* tr = rt->tdef;
     int slot = -1;
     FnDecl* tm = nullptr;
-    for (size_t i = 0; i < tr->methods.size(); ++i) {
-        if (tr->methods[i]->name == name) {
+    TraitDecl* owner = nullptr;
+    std::vector<DynTraitMethod> flat = flattenTraitMethods(tr);
+    for (size_t i = 0; i < flat.size(); ++i) {
+        if (flat[i].decl->name == name) {
             slot = static_cast<int>(i);
-            tm = tr->methods[i].get();
+            tm = flat[i].decl;
+            owner = flat[i].trait;
             break;
         }
     }
@@ -3067,7 +3133,7 @@ void NativeCodegen::emitDynMethodCall(const ExprPtr& e, const TypePtr& rtIn,
                                 "'");
     }
     std::unordered_map<long long, TypePtr> sub;
-    sub[typeParamKey(tr->owner_id, 0)] = rt;
+    sub[typeParamKey(owner->owner_id, 0)] = rt;
     std::vector<TypePtr> paramTypes;
     paramTypes.push_back(rt);  // receiver payload (passed as a non-Float slot)
     for (size_t i = 1; i < tm->resolved_params.size(); ++i) {

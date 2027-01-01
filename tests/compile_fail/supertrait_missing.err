@@ -1,0 +1,1 @@
+impl of trait 'Named' for type 'Int' requires trait 'Show' to be implemented too

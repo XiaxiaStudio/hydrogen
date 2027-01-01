@@ -11,6 +11,10 @@
 //   error   : ERR<TAB>line<TAB>col<TAB>message<LF>   (lex or parse error)
 //   read    : READERR<TAB>cannot open file<LF>       (exit code 2)
 //
+// Error messages are truncated at the first NUL byte via diag.truncate_nul,
+// matching C++ CompileError::what() (a C string). Success dumps escape NUL as
+// `\0` inside quoted strings on both sides.
+//
 // Float literal values are dumped as 0x + 16 lowercase hex digits of the
 // IEEE-754 double bits (the H AST stores the value in ParseOutcome.floats and
 // is bitcast through a raw 8-byte scratch buffer). Unset optional locations
@@ -19,6 +23,7 @@
 // syntax-derived.
 
 import "parser.hydro"
+import "diag.hydro"
 
 const AST_HEX_DIGITS = "0123456789abcdef"
 const AST_INDENT_MAX = 256
@@ -203,6 +208,8 @@ unsafe fn ad_dump_type(d: *mut AstDumper, id: Int, depth: Int) {
         kn = "Projection"
     } else if kind == TK_POINTER {
         kn = "Pointer"
+    } else if kind == TK_IMPL_TRAIT {
+        kn = "ImplTrait"
     }
     let args = ast_get(arena, id, TY_ARGS)
     let params = ast_get(arena, id, TY_PARAMS)
@@ -217,6 +224,7 @@ unsafe fn ad_dump_type(d: *mut AstDumper, id: Int, depth: Int) {
     s += " base=" + ad_ib(base)
     s += " assoc=" + ad_esc(ad_dstr(d, ast_get(arena, id, TY_ASSOC_NAME)))
     s += " trait=" + ad_esc(ad_dstr(d, ast_get(arena, id, TY_TRAIT_NAME)))
+    s += " traits=" + ad_bounds(d, ast_get(arena, id, TY_BOUNDS))
     s += " qualified=" + ad_ib(ast_get(arena, id, TY_QUALIFIED))
     ad_line(d, depth, s)
     if args != 0 {
@@ -810,6 +818,7 @@ unsafe fn ad_dump_trait(d: *mut AstDumper, id: Int, depth: Int) {
     let methods = ast_get(arena, id, TR_METHODS)
     var s = "TRAIT @" + ad_loc_of(d, id)
     s += " name=" + ad_esc(ad_dstr(d, ast_get(arena, id, TR_NAME)))
+    s += " supertraits=" + ad_bounds(d, ast_get(arena, id, TR_SUPERTRAITS))
     s += " assoc_types=" + str(ast_list_len(arena, assoc))
     s += " methods=" + str(ast_list_len(arena, methods))
     s += " " + ad_hooks_str(d, ast_get(arena, id, TR_HOOKS))
@@ -819,10 +828,16 @@ unsafe fn ad_dump_trait(d: *mut AstDumper, id: Int, depth: Int) {
         var cur = assoc
         while cur != 0 {
             let a = ast_get(arena, cur, L_VALUE)
+            let dt = ast_get(arena, a, AT_DEFAULT_TYPE)
             var as_str = "ASSOC_TYPE @" + ad_loc_of(d, a)
             as_str += " name=" + ad_esc(ad_dstr(d, ast_get(arena, a, AT_NAME)))
             as_str += " bounds=" + ad_bounds(d, ast_get(arena, a, AT_BOUNDS))
+            as_str += " default_type=" + ad_ib(dt)
             ad_line(d, depth + 2, as_str)
+            if dt != 0 {
+                ad_line(d, depth + 3, "DEFAULT_TYPE:")
+                ad_dump_type(d, dt, depth + 4)
+            }
             cur = ast_get(arena, cur, L_NEXT)
         }
     }
@@ -1041,7 +1056,7 @@ fn main() -> Int {
         Result::Ok(source) => {
             let out = parse_source(source)
             if !out.ok {
-                print("ERR\t" + str(out.err_line) + "\t" + str(out.err_col) + "\t" + out.err_message + "\n")
+                print("ERR\t" + str(out.err_line) + "\t" + str(out.err_col) + "\t" + truncate_nul(out.err_message) + "\n")
                 free_ast_arena(out.arena, out.arena_cap)
                 return 0
             }

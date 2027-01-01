@@ -1,0 +1,40 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+trait Named: Show {
+    fn name(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "show"
+    }
+}
+
+impl Named for Int {
+    fn name(self) -> String {
+        "name:" + self.show()
+    }
+}
+
+trait Loud: Named {
+    fn loud(self) -> String {
+        self.name() + "!"
+    }
+}
+
+impl Loud for Int {}
+
+fn describe<T: Named>(x: T) -> String {
+    x.name() + "|" + x.show()
+}
+
+fn shout<T: Loud>(x: T) -> String {
+    x.loud() + "|" + x.name()
+}
+
+fn main() {
+    println("{}", describe(7))
+    println("{}", shout(7))
+}

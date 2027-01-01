@@ -362,7 +362,9 @@ std::string typeToString(const TypePtr& tIn) {
         case TypeKind::Atomic: return atomicKindName(t->atomic_kind);
         case TypeKind::Ordering: return "Ordering";
         case TypeKind::Json: return "Json";
-        case TypeKind::Dyn: return "dyn " + (t->tdef ? t->tdef->name : std::string("<trait>"));
+        case TypeKind::Dyn:
+            if (t->impl_trait && t->tdef) return "impl " + t->tdef->name;
+            return "dyn " + (t->tdef ? t->tdef->name : std::string("<trait>"));
         case TypeKind::Projection: {
             std::string b = t->base ? typeToString(t->base) : std::string("<unknown>");
             return b + "::" + t->assoc_name;

@@ -48,6 +48,11 @@ private:
     bool consumeTypeLt();
     std::vector<TypeParamDecl> parseGenericParams();
     std::vector<Param> parseParams();
+    // `where T: Trait + Other, U: Trait` after a declaration header. Bounds
+    // are merged into the matching type parameter declarations as a
+    // desugaring of the existing inline-bound representation.
+    void parseWhereClause(std::vector<TypeParamDecl>& params);
+    void desugarImplTraitParams(FnDecl* fn);
 
     // Items
     struct ItemAttrs {

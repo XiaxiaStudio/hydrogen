@@ -1,0 +1,17 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "int"
+    }
+}
+
+fn first<T: Show>(x: T) -> T {
+    x
+}
+
+fn main() {
+    println("{}", first::<Bool>(true).show())
+}

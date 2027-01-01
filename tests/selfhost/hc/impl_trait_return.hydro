@@ -1,0 +1,54 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+impl Show for Point {
+    fn show(self) -> String {
+        "(" + self.x.to_string() + "," + self.y.to_string() + ")"
+    }
+}
+
+fn make_point(x: Int) -> impl Show {
+    Point { x: x, y: x + 1 }
+}
+
+fn describe(v: impl Show) -> String {
+    v.show() + "!"
+}
+
+fn wrap<T: Show>(v: T) -> impl Show {
+    v
+}
+
+impl Point {
+    fn make(v: Int) -> impl Show {
+        Point { x: v, y: v * 2 }
+    }
+}
+
+trait Maker {
+    fn make(self) -> impl Show;
+}
+
+impl Maker for Int {
+    fn make(self) -> impl Show {
+        Point { x: self, y: self + 8 }
+    }
+}
+
+fn main() {
+    let a = make_point(1)
+    println("{}", a.show())
+    println("{}", describe(make_point(2)))
+    let w = wrap(Point { x: 3, y: 4 })
+    println("{}", w.show())
+    println("{}", Point::make(5).show())
+    let d: dyn Show = make_point(6)
+    println("{}", d.show())
+    println("{}", 2.make().show())
+}

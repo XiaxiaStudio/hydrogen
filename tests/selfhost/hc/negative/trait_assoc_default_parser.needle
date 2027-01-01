@@ -1,1 +1,1 @@
-expected ';' or a newline after associated type declaration
+expected type name, found ';'

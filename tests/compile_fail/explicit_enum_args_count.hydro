@@ -1,0 +1,9 @@
+enum Wrap<T> {
+    One(T),
+    None,
+}
+
+fn main() {
+    let w = Wrap::One::<Int, String>(1)
+    println("{}", w)
+}

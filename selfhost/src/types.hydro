@@ -27,6 +27,7 @@ const TS_LOC_LINE = 15
 const TS_LOC_COL = 16
 const TS_LOC_FILE = 17
 const TS_ATOMIC = 18
+const TS_IMPLTRAIT = 19
 
 // Type kinds (mirrors TypeKind).
 const YT_INT = 1
@@ -926,6 +927,9 @@ fn type_to_string(ta: *mut TypeArena, t_in: Int) -> String {
         return "<unknown>"
     }
     if k == YT_DYN {
+        if unsafe { tget(ta, t, TS_IMPLTRAIT) } != 0 {
+            return "impl " + str_of(ta, unsafe { tget(ta, t, TS_NAME) })
+        }
         return "dyn " + str_of(ta, unsafe { tget(ta, t, TS_NAME) })
     }
     if k == YT_PROJECTION {

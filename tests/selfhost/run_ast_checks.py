@@ -7,14 +7,16 @@ then compares their canonical structural dumps byte-for-byte on the whole
 .hydro corpus (tests/examples/stdlib/selfhost) plus synthetic syntax snippets.
 
 The dump covers every syntax-derived AST field: Program declaration
-categories; Fn/Struct/Enum/Trait/Impl/Const/TypeAlias/Test/Import; types,
-patterns, expressions, statements, blocks; attributes/hooks/#[link_name];
+categories; Fn/Struct/Enum/Trait/Impl/Const/TypeAlias/Test/Import; types
+(including ImplTrait trait_names), patterns, expressions, statements, blocks;
+attributes/hooks/#[link_name]; trait supertraits and associated type defaults;
 literal values (including IEEE-754 float bits), operators and strings; source
 locations for every node. Semantic-analysis fields that the parser leaves
 unfilled (resolved types, ref kinds, owner ids, Program.files, ...) are not
 dumped. Unset optional attribute/link locations canonicalise to 0:0 on both
 sides (C++ SourceLoc defaults to 1:1, the H arena to 0:0; these fields are not
-syntax-derived).
+syntax-derived). Error messages are compared through the C-string truncation
+semantics of CompileError::what() (first NUL byte); success dumps escape NUL.
 
 Both drivers print:
   success : canonical dump, first line "PROGRAM"
@@ -127,6 +129,26 @@ SYNTHETIC_CASES = {
     "error_lex_comment": "fn main() { /* oops\n}\n",
     "error_toplevel_stmt": "let x = 1\n",
     "error_deep_nesting": "fn f() { let x = " + "(" * 300 + "1" + ")" * 300 + " }\n",
+    # 2.0 M3 syntax: impl Trait, where clauses, supertraits, associated type
+    # defaults, type-prefixed turbofish paths.
+    "impl_trait_where": "trait Base { type Item; }\ntrait Sub: Base + Other {\n  type Item = Int;\n  type Other: Show + Clone = String;\n  fn m(self);\n}\nfn f(x: impl Show) -> impl Clone { x }\nfn g<__impl0, T>(a: impl Show + Clone, b: T) -> T where T: Tr + Base, T: Tr { b }\nfn h<T>(x: T) where T: Show, { x }\nstruct S<T> where T: Show { x: T }\nenum E<T> where T: Clone { A(T) }\nimpl<T> S<T> where T: Show { fn m(self) {} }\nextern \"C\" fn ext<T>(x: T) where T: Show;\ntrait Tr { fn m<U>(x: U) where U: Show; }\n",
+    "impl_trait_types": "struct S { x: impl Show }\nfn f() { let a: impl Show = 1; let b: Array<impl Show> = []; let c: Map<Int, impl Show> = Map {} }\n",
+    "where_bounds_merge": "fn f<T: A, U: B + A>(x: T, y: U) where T: B, T: A, U: C { }\n",
+    "turbofish_paths": "fn f() { let a = Foo::bar::<Int>(1); let b = Enum::<Int>::Variant; let c = Set::<Int>::new(); let d = Foo::<Int>::bar; let e = Map::<Int, String>::new() }\n",
+    "error_turbofish_no_paren": "fn f() { let a = size_of::<Int> }\n",
+    "error_impl_trait_no_name": "fn f(x: impl) {}\n",
+    "error_where_no_name": "fn f<T>() where {}\n",
+    "error_where_unknown_param": "fn f<T>() where U: Show {}\n",
+    "error_where_no_colon": "fn f<T>() where T Show {}\n",
+    "error_where_generic_bound": "fn f<T>() where T: Tr<X> {}\n",
+    "error_trait_empty_supertraits": "trait T: {}\n",
+    # NUL bytes: lexer errors must truncate the message at the first NUL like
+    # C++ CompileError::what(); success strings keep and escape the NUL.
+    "error_lex_nul_stray": "fn main() {\x00}\n",
+    "error_lex_nul_escape": 'fn main() { let s = "\\\x00" }\n',
+    "nul_in_string": 'fn main() { let s = "a\x00b" }\n',
+    "nul_in_comment": "// \x00\nfn main() {}\n",
+    "nul_in_metadata": "import \"x\x00y.hydro\"\n#[link_name = \"s\x00t\"]\nextern \"C\" fn f();\ntest \"a\x00b\" { }\nfn main() { let s = \"q\x00r\" }\n",
 }
 
 

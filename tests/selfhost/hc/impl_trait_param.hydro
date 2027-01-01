@@ -1,0 +1,67 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "int"
+    }
+}
+
+impl Show for String {
+    fn show(self) -> String {
+        "str:" + self
+    }
+}
+
+trait Named: Show {
+    fn name(self) -> String;
+}
+
+impl Named for Int {
+    fn name(self) -> String {
+        "int-name"
+    }
+}
+
+fn describe(x: impl Named) -> String {
+    x.name() + "|" + x.show()
+}
+
+fn show_twice(x: impl Show) -> String {
+    x.show() + "|" + x.show()
+}
+
+fn leading<T>(a: T, b: impl Show) -> String {
+    b.show()
+}
+
+struct S {
+    v: Int,
+}
+
+impl S {
+    fn describe(self, x: impl Show) -> String {
+        "S(" + x.show() + ")"
+    }
+}
+
+trait Pairer {
+    fn pair(self, other: impl Show) -> String;
+}
+
+impl Pairer for Int {
+    fn pair(self, other: impl Show) -> String {
+        str(self) + "+" + other.show()
+    }
+}
+
+fn main() {
+    println("{}", show_twice(3))
+    println("{}", show_twice("hi"))
+    println("{}", leading(true, 5))
+    let s = S { v: 1 }
+    println("{}", s.describe("x"))
+    println("{}", 7.pair(9))
+    println("{}", describe(3))
+}

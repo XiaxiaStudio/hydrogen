@@ -1,0 +1,11 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+fn pair<T: Show, U: Show>(a: T, b: U) -> Int {
+    1
+}
+
+fn main() {
+    println("{}", pair::<Int>(1, 2))
+}

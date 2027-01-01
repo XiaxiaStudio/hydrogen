@@ -1,0 +1,55 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "int:" + str(self)
+    }
+}
+
+impl Show for String {
+    fn show(self) -> String {
+        "str:" + self
+    }
+}
+
+trait Iter {
+    type Item: Show = Int;
+
+    fn first(self) -> Option<Self::Item>;
+}
+
+struct A {
+    v: Int,
+}
+
+impl Iter for A {
+    fn first(self) -> Option<Self::Item> {
+        Option::Some(self.v)
+    }
+}
+
+struct B {
+    s: String,
+}
+
+impl Iter for B {
+    type Item = String;
+
+    fn first(self) -> Option<String> {
+        Option::Some(self.s)
+    }
+}
+
+fn first_show<T: Iter>(x: T) -> String {
+    x.first().unwrap().show()
+}
+
+fn main() {
+    let a = A { v: 7 }
+    let b = B { s: "x" }
+    println("{}", a.first().unwrap().show())
+    println("{}", first_show(a))
+    println("{}", first_show(b))
+}

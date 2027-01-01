@@ -1,0 +1,7 @@
+fn first<T>(x: T) -> T {
+    x
+}
+
+fn main() {
+    println("{}", first::<Nope>(1))
+}

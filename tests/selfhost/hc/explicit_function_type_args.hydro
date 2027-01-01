@@ -1,0 +1,37 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "int"
+    }
+}
+
+impl Show for String {
+    fn show(self) -> String {
+        "str:" + self
+    }
+}
+
+fn first<T: Show>(x: T) -> T {
+    x
+}
+
+fn nothing<T: Show>() -> Option<T> {
+    Option::None
+}
+
+fn wrap<T: Show>(x: T) -> String {
+    first::<T>(x).show()
+}
+
+fn main() {
+    println("{}", first::<Int>(7).show())
+    println("{}", first::<String>("hi").show())
+    println("{}", wrap(5))
+    match nothing::<Int>() {
+        Option::Some(_) => println("some"),
+        Option::None => println("none"),
+    }
+}

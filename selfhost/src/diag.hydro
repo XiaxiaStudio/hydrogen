@@ -245,7 +245,7 @@ fn classify_diagnostic(message: String) -> DiagnosticInfo {
     } else if has_sub(m, "generic trait") || has_sub(m, "generic type alias") ||
         has_sub(m, "generic type") || has_sub(m, "generic method") ||
         has_sub(m, "type parameter") || has_sub(m, "type argument") ||
-        has_sub(m, "type arguments") {
+        has_sub(m, "type arguments") || has_sub(m, "impl Trait") {
         code = "H0503"
     } else if has_sub(m, "does not implement trait") || has_sub(m, "trait signature") ||
         has_sub(m, "trait impl") || has_sub(m, "trait method") ||

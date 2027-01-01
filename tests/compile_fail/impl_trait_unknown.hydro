@@ -1,0 +1,7 @@
+fn need(x: impl Nope) -> Int {
+    x.value()
+}
+
+fn main() {
+    println("{}", need(1))
+}

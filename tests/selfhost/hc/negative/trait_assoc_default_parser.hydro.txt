@@ -1,2 +1,2 @@
-trait A { type Item = Int; fn a(self) }
+trait A { type Item = ; fn a(self) }
 fn main() {}

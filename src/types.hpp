@@ -86,6 +86,10 @@ struct Type {
     // Raw pointer (`*mut T` when isMut, else `*const T`); args[0] = pointee.
     bool isMut = false;
 
+    // `-> impl Trait` return-position sugar: represented as a `dyn Trait`
+    // object cell (single bound) and printed as `impl Trait`.
+    bool impl_trait = false;
+
     // TypeKind::Atomic: selects AtomicBool/AtomicU8/.../AtomicUsize.
     AtomicKind atomic_kind = AtomicKind::U32;
 

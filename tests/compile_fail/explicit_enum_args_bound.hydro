@@ -1,0 +1,13 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+enum Wrap<T: Show> {
+    One(T),
+    None,
+}
+
+fn main() {
+    let w = Wrap::One::<Bool>(true)
+    println("{}", w)
+}

@@ -1,6 +1,6 @@
 # Hydrogen 2.0 规范增量（草案）
 
-> 状态：**M0 规划草案（2026-12-26）**；基线 [SPEC.md](SPEC.md) v1.2.0。本文件只记录 2.0 拟新增/调整的语义方向与**待冻结决策**，**尚未实现**，也不是最终规范；每项在进入对应里程碑前必须先冻结语法、语义、诊断码与测试。
+> 状态：**M0 规划草案（2026-12-26；M3 首批增量已实现，2027-01-01）**；基线 [SPEC.md](SPEC.md) v1.2.0。本文件记录 2.0 拟新增/调整的语义方向与**待冻结决策**；部分条目已在 M3 落地（见 §8），其余未实现，本文件也不是最终规范；每项在进入对应里程碑前必须先冻结语法、语义、诊断码与测试。
 >
 > 全局原则：**保持 1.x 语言向后兼容**——新增能力走新增语法/新内建/新 trait，不改变既有 `.hydro` 程序的含义。任何破坏性变更必须先在 [DEPRECATIONS.md](DEPRECATIONS.md) 登记、经历弃用周期并配套迁移说明。
 
@@ -69,10 +69,24 @@
 
 | 项 | 建议默认 | 状态 |
 |---|---|---|
-| `where`/泛型 trait/约束/supertrait/关联类型默认值 | 2.0 做 | 待用户确认 / 进入 M3 前冻结 |
-| `impl Trait` 参数/返回 | 2.0 做（M3），TAIT/字段暂不做 | 待确认 |
-| 显式类型实参 `::<>` | 2.0 做 | 待确认 |
+| `where`/泛型 trait/约束/supertrait/关联类型默认值 | 2.0 做 | 部分实现：where/关联类型默认值/supertrait/dyn 向上强转/struct·enum bound 已落地（参考+H）；泛型 trait 参数未做 |
+| `impl Trait` 参数/返回 | 2.0 做（M3），TAIT/字段暂不做 | 已实现：参数位置单态化 + 返回位置单 bound dyn 对象；TAIT/字段未做 |
+| 显式类型实参 `::<>` | 2.0 做 | 已实现：函数/枚举构造器/泛型静态方法/Box；其余内建未做 |
 | const 泛型最小集（仅 Int） | 2.0 做 | 待确认（表达式范围待冻结） |
 | 用户 Iterator/IntoIterator | 2.0 先做设计门；实现可 2.0 或 2.x | 高风险待评审 |
 | 基础 async/await + 结构化并发最小集 | 2.0 做（M3）；完整生态 2.x | 待确认 |
-| 关键字策略 | 上下文关键字优先 | 待确认 |
+| 关键字策略 | 上下文关键字优先 | where 已按上下文关键字实现；async/await 待定 |
+
+- **`dyn Sub` 继承方法动态派发（新）**：supertrait 方法可在 `dyn Sub` 上调用（含多父 trait、默认方法、Float payload 的转发 thunk）；vtable 布局为自身方法后接父 trait 方法（含传递父 trait，重复祖先去重），方法调用/派发/超类型实现在 arm64 与 x64 两端一致；`tests/run/dyn_supertrait_methods.hydro`。`dyn Sub` → `dyn Super` 向上强转已实现（vtable 头部后附各祖先 trait 的 vtable 指针表，运行时零开销查找并可连续/多父向上强转；`tests/run/dyn_upcast.hydro`、`compile_fail/dyn_upcast_unrelated`）。
+
+## 8. M3 首批语言增量实现（参考 + H，2027-01-01）
+
+> 以下各项已在参考 C++ 编译器与 H 自举编译器（`hc`）中实现并通过正/负金标与回归（H 侧移植随 task-95 合入；此前记录的隔离分支 `m3-where` 已整合）。验证：参考 `run_tests.py` **690/690**、x64 套件 **307/307**、全仓 `fmt --check` **1504** 文件干净；H `run_hc_checks.py` **1861/1861**、M1 语料 **1500/1500**（官方 379/379）、前端 gate check_dump 2,062,803 B `b0809c74…`（stage0/stage1 一致）、H 自编译 fixpoint **3,616,281 B `5eaec396…`**。
+
+- **声明级 `where`（`a972bbe`）**：`fn`/方法/`impl` 支持 `where T: Trait + ...`，与内联 bound 合并且去重；未知类型参数、泛型 trait bound、struct/enum 上的 where bound 走既有诊断。测试：`tests/run/where_clause.hydro`、`compile_fail/where_struct_bound`、`where_unknown_trait`。
+- **关联类型默认值（`52b1dbb`）**：`trait T { type Item: Show = Int; }`；impl 省略绑定继承默认（默认在 trait 作用域校验、impl 中以 `Self` 解析并走 bound/投影归一化），显式绑定覆盖默认；`Self::Item` 方法与泛型调用均可用。测试：`tests/run/assoc_type_default.hydro`。
+- **静态 supertrait（`6dcc273`）**：`trait Sub: Super + Other`；未知/循环 supertrait 诊断；super bound 传递展开使 `T: Sub` 可用 `Super` 方法与约束，默认方法内 `self` 可调用 super 方法；实现 `Sub` 必须证明全部（传递）supertrait；trait object 绑定穿透（`dyn Sub` 可满足 `Super` 约束）。对象安全校验递归到全部 supertrait（`dyn Sub` 不再绕过父 trait 的 Self/泛型方法限制）。`dyn Sub` → `dyn Super` 运行时向上强转已支持（祖先 vtable 指针表，含多父/传递/连续强转）。测试：`tests/run/supertrait.hydro`、`compile_fail/supertrait_{missing,unknown,cycle}`。
+- **显式类型实参（自由函数 turbofish）**：`f::<T>(args)` 支持显式提供类型实参（含返回位置推断困难的 `nothing::<Int>()`、泛型函数体内 `first::<T>(x)` 引用当前类型参数；数量/bound/未知类型校验）；测试：`tests/run/explicit_function_type_args.hydro`、`compile_fail/explicit_type_args_{bound,count,unknown}`、`tests/run/explicit_enum_type_args.hydro`、`compile_fail/explicit_enum_args_{bound,count}`。枚举构造器形式已支持：`Enum::Variant::<T>(args)` / 无参 `Enum::Variant::<T>` 与类型前缀 `Enum::<T>::Variant`（如 `Option::None::<Int>`、`Option::<Int>::Some(7)`、`Result::<Int, String>::Ok(5)`、带 bound 的泛型枚举，数量/bound 校验）；类型前缀 `Set::<T>::new()` 与泛型 struct 的静态方法 `Type::<T>::assoc(...)`（无 `self` 关联函数，含泛型函数体内引用当前类型参数、数量/trait bound 校验；`tests/run/explicit_generic_static.hydro`、`compile_fail/explicit_generic_static_{bound,count}`）亦支持。泛型 enum 的静态方法显式前缀 `Enum::<T>::assoc(...)` 亦支持（前缀与变体同名时仍按构造器解析；内置 Option/Result 构造器如 `Option::<T>::Some` 不受影响；`tests/run/explicit_generic_enum_static.hydro`、`compile_fail/explicit_generic_enum_static_{bound,count}`）。内建 `Box::<T>::new(x)` 显式类型实参亦支持（payload 类型校验/推断；`tests/run/explicit_box_type_args.hydro`、`compile_fail/explicit_box_type_args_{mismatch,count}`）。**未实现**：`Map::<K,V>::new` 等其余内建类型实参与普通 `Type::<T>` 表达式形式。
+- **`impl Trait` 返回位置（新，dyn 对象实现）**：`fn f(...) -> impl Show` 以单 bound `dyn Show` 对象 cell 表示（保留 `impl Trait` 显示标记）；调用方只能通过 trait 方法/约束使用返回值，不能命名具体类型；支持自由函数、固有方法、泛型函数（`fn wrap<T: Show>(v: T) -> impl Show`）与 `impl Trait` 参数互通，返回非实现类型给出 `type 'Int' does not implement trait 'Show'; cannot coerce to 'impl Show'`；trait 需对象安全。**限制/冻结**：仅单 trait bound（多 bound 诊断 `impl Trait return position supports a single trait bound`）；采用动态分派而非具体类型单态化（与 `dyn Trait` 可互转）；字段/别名/局部标注中的 `impl Trait` 拒绝。测试：`tests/run/impl_trait_return.hydro`、`compile_fail/impl_trait_return`、`impl_trait_return_{multi,unknown}`、`impl_trait_field`。
+- **`impl Trait` 参数位置（新）**：`fn f(x: impl Show)` 解析为独立匿名类型参数（单态化/方法解析与新特性一致；可多个参数、与显式泛型参数混用，方法/trait 方法参数亦支持；`impl Show + Debug` 多 bound）；字段/别名/局部等非参数非返回位置拒绝 `impl Trait is only supported in function parameter and return position`（H0503）。测试：`tests/run/impl_trait_param.hydro`、`compile_fail/impl_trait_{field,unknown}`。**未实现**：TAIT、LSP 完整 hover 显示。
+- **struct/enum 泛型参数 bound（`2a8a9a2`）**：`struct Pair<T: Show, U: Show>`、`enum Wrap<T: Show>`（内联与 `where` 均可）；实例化延迟到 impl 注册后校验，覆盖显式类型标注、struct 字面量推断、enum 构造推断与泛型函数内使用；未知 trait 诊断。测试：`tests/run/generic_bounds.hydro`、`compile_fail/generic_bounds_{struct,enum,unknown}`、原 `where_struct_bound` 改为缺 impl 错误。

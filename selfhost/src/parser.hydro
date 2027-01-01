@@ -347,6 +347,23 @@ unsafe fn parse_type(p: *mut ParserState) -> Result<Int, ParseErr> {
 }
 
 unsafe fn parse_type_inner(p: *mut ParserState) -> Result<Int, ParseErr> {
+    // `impl Trait` in parameter/return position; desugared for params by
+    // parse_fn_decl, rejected in other positions by sema.
+    if check(p, TokKind::KwImpl) {
+        let kw = advance(p)
+        let t = alloc_node(p, NK_TYPE, kw.line, kw.col)
+        nset(p, t, TY_KIND, TK_IMPL_TRAIT)
+        var bounds = 0
+        while true {
+            let b = expect_ident(p, "trait name")?
+            bounds = list_push(p, bounds, intern(p, b.text))
+            if !match_tok(p, TokKind::Plus) {
+                break
+            }
+        }
+        nset(p, t, TY_BOUNDS, list_reverse(p, bounds))
+        return Result::Ok(t)
+    }
     // Raw pointer type: `*const T` / `*mut T`.
     if check(p, TokKind::Star) {
         let star = advance(p)
@@ -518,6 +535,162 @@ unsafe fn parse_generic_params(p: *mut ParserState) -> Result<Int, ParseErr> {
         return Result::Err(err_here(p, "expected '>' to close type parameters"))
     }
     return Result::Ok(list_reverse(p, out))
+}
+
+unsafe fn parse_where_clause(p: *mut ParserState, params: Int) -> Result<Int, ParseErr> {
+    if !check_ident(p, "where") {
+        return Result::Ok(0)
+    }
+    let _w = advance(p)
+    if !check(p, TokKind::Ident) {
+        return Result::Err(err_here(p, "expected type parameter name in where clause"))
+    }
+    while true {
+        let name = expect_ident(p, "type parameter name in where clause")?
+        let _c = expect(p, TokKind::Colon, "':' after type parameter in where clause")?
+        var newb = 0
+        while true {
+            let b = expect_ident(p, "trait name in where clause")?
+            if check(p, TokKind::Lt) {
+                return Result::Err(err_here(p, "generic trait bounds are not supported yet"))
+            }
+            newb = list_push(p, newb, intern(p, b.text))
+            if !match_tok(p, TokKind::Plus) {
+                break
+            }
+        }
+        let newb_rev = list_reverse(p, newb)
+        var target = 0
+        var cur = params
+        while cur != 0 {
+            let tp = ast_get( (*p).arena, cur, L_VALUE)
+            let nm = ast_get( (*p).arena, tp, TP_NAME)
+            if (*p).strs[nm] == name.text {
+                target = tp
+                break
+            }
+            cur = ast_get( (*p).arena, cur, L_NEXT)
+        }
+        if target == 0 {
+            return Result::Err(err_tok(name, "unknown type parameter '" + name.text + "' in where clause"))
+        }
+        // Existing bounds in source order.
+        var vals: Array<Int> = []
+        var bc = ast_get( (*p).arena, target, TP_BOUNDS)
+        while bc != 0 {
+            vals.push(ast_get( (*p).arena, bc, L_VALUE))
+            bc = ast_get( (*p).arena, bc, L_NEXT)
+        }
+        var nc = newb_rev
+        while nc != 0 {
+            let bv = ast_get( (*p).arena, nc, L_VALUE)
+            var dup = false
+            var q = 0
+            while q < vals.len() {
+                if (*p).strs[vals[q]] == (*p).strs[bv] {
+                    dup = true
+                }
+                q += 1
+            }
+            if !dup {
+                vals.push(bv)
+            }
+            nc = ast_get( (*p).arena, nc, L_NEXT)
+        }
+        var merged = 0
+        var vi = 0
+        while vi < vals.len() {
+            merged = list_push(p, merged, vals[vi])
+            vi += 1
+        }
+        nset(p, target, TP_BOUNDS, list_reverse(p, merged))
+        if match_tok(p, TokKind::Comma) {
+            if check(p, TokKind::LBrace) || check(p, TokKind::Semicolon) || check(p, TokKind::Eof) {
+                break
+            }
+            continue
+        }
+        break
+    }
+    return Result::Ok(0)
+}
+
+unsafe fn desugar_impl_trait_params(p: *mut ParserState, fnnode: Int) -> Result<Int, ParseErr> {
+    var names: Array<String> = []
+    var cur = ast_get( (*p).arena, fnnode, FN_TYPE_PARAMS)
+    while cur != 0 {
+        let tp = ast_get( (*p).arena, cur, L_VALUE)
+        let nm = ast_get( (*p).arena, tp, TP_NAME)
+        names.push( (*p).strs[nm])
+        cur = ast_get( (*p).arena, cur, L_NEXT)
+    }
+    var idx = 0
+    var pc = ast_get( (*p).arena, fnnode, FN_PARAMS)
+    var synth: Array<Int> = []
+    while pc != 0 {
+        let prm = ast_get( (*p).arena, pc, L_VALUE)
+        let ty = ast_get( (*p).arena, prm, PARAM_TYPE)
+        if ty != 0 && ast_get( (*p).arena, ty, TY_KIND) == TK_IMPL_TRAIT {
+            var chosen = ""
+            var found = false
+            while !found {
+                chosen = "__impl" + str(idx)
+                idx += 1
+                found = true
+                var ni = 0
+                while ni < names.len() {
+                    if names[ni] == chosen {
+                        found = false
+                    }
+                    ni += 1
+                }
+            }
+            names.push(chosen)
+            let tp = alloc_node(p, NK_TYPE_PARAM, ast_get( (*p).arena, ty, S_LINE), ast_get( (*p).arena, ty, S_COL))
+            nset(p, tp, TP_NAME, intern(p, chosen))
+            // copy trait bounds
+            var vals: Array<Int> = []
+            var bc = ast_get( (*p).arena, ty, TY_BOUNDS)
+            while bc != 0 {
+                vals.push(ast_get( (*p).arena, bc, L_VALUE))
+                bc = ast_get( (*p).arena, bc, L_NEXT)
+            }
+            var nb = 0
+            var vi = 0
+            while vi < vals.len() {
+                nb = list_push(p, nb, vals[vi])
+                vi += 1
+            }
+            nset(p, tp, TP_BOUNDS, list_reverse(p, nb))
+            synth.push(tp)
+            let named = alloc_node(p, NK_TYPE, ast_get( (*p).arena, ty, S_LINE), ast_get( (*p).arena, ty, S_COL))
+            nset(p, named, TY_KIND, TK_NAMED)
+            nset(p, named, TY_NAME, intern(p, chosen))
+            nset(p, prm, PARAM_TYPE, named)
+        }
+        pc = ast_get( (*p).arena, pc, L_NEXT)
+    }
+    if synth.len() > 0 {
+        var vals: Array<Int> = []
+        var cur2 = ast_get( (*p).arena, fnnode, FN_TYPE_PARAMS)
+        while cur2 != 0 {
+            vals.push(ast_get( (*p).arena, cur2, L_VALUE))
+            cur2 = ast_get( (*p).arena, cur2, L_NEXT)
+        }
+        var si = 0
+        while si < synth.len() {
+            vals.push(synth[si])
+            si += 1
+        }
+        var nl = 0
+        var vi = 0
+        while vi < vals.len() {
+            nl = list_push(p, nl, vals[vi])
+            vi += 1
+        }
+        nset(p, fnnode, FN_TYPE_PARAMS, list_reverse(p, nl))
+    }
+    return Result::Ok(0)
 }
 
 unsafe fn parse_params(p: *mut ParserState) -> Result<Int, ParseErr> {
@@ -956,10 +1129,12 @@ unsafe fn parse_fn_decl(p: *mut ParserState, require_body: Bool) -> Result<Int, 
     nset(p, fnode, FN_TYPE_PARAMS, tps)
     let params = parse_params(p)?
     nset(p, fnode, FN_PARAMS, params)
+    let _dg = desugar_impl_trait_params(p, fnode)?
     if match_tok(p, TokKind::Arrow) {
         let rt = parse_type(p)?
         nset(p, fnode, FN_RET_TYPE, rt)
     }
+    let _wh = parse_where_clause(p, ast_get( (*p).arena, fnode, FN_TYPE_PARAMS))?
     if require_body {
         let body = parse_block(p)?
         nset(p, fnode, FN_BODY, body)
@@ -994,6 +1169,7 @@ unsafe fn parse_extern_fn_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
         let rt = parse_type(p)?
         nset(p, fnode, FN_RET_TYPE, rt)
     }
+    let _wh2 = parse_where_clause(p, ast_get( (*p).arena, fnode, FN_TYPE_PARAMS))?
     if check(p, TokKind::LBrace) {
         let body = parse_block(p)?
         nset(p, fnode, FN_BODY, body)
@@ -1011,6 +1187,7 @@ unsafe fn parse_struct_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
     nset(p, d, ST_NAME, intern(p, name.text))
     let tps = parse_generic_params(p)?
     nset(p, d, ST_TYPE_PARAMS, tps)
+    let _wst = parse_where_clause(p, tps)?
     let _t42 = expect(p, TokKind::LBrace, "'{' after struct name")?
     var fields = 0
     while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
@@ -1037,6 +1214,7 @@ unsafe fn parse_enum_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
     nset(p, d, EN_NAME, intern(p, name.text))
     let tps = parse_generic_params(p)?
     nset(p, d, EN_TYPE_PARAMS, tps)
+    let _wen = parse_where_clause(p, tps)?
     let _t45 = expect(p, TokKind::LBrace, "'{' after enum name")?
     var variants = 0
     while !check(p, TokKind::RBrace) && !check(p, TokKind::Eof) {
@@ -1089,6 +1267,7 @@ unsafe fn parse_impl_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
     } else {
         nset(p, d, IM_TARGET, first)
     }
+    let _wim = parse_where_clause(p, tps)?
     let _t48 = expect(p, TokKind::LBrace, "'{' after impl header")?
     var assoc = 0
     var methods = 0
@@ -1128,6 +1307,17 @@ unsafe fn parse_trait_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
     if check(p, TokKind::Lt) {
         return Result::Err(err_here(p, "generic traits are not supported yet"))
     }
+    if match_tok(p, TokKind::Colon) {
+        var sups = 0
+        while true {
+            let sup = expect_ident(p, "supertrait name")?
+            sups = list_push(p, sups, intern(p, sup.text))
+            if !match_tok(p, TokKind::Plus) {
+                break
+            }
+        }
+        nset(p, d, TR_SUPERTRAITS, list_reverse(p, sups))
+    }
     let _t53 = expect(p, TokKind::LBrace, "'{' after trait name")?
     var assoc = 0
     var methods = 0
@@ -1151,6 +1341,10 @@ unsafe fn parse_trait_decl(p: *mut ParserState) -> Result<Int, ParseErr> {
                     }
                 }
                 nset(p, a, AT_BOUNDS, list_reverse(p, bounds))
+            }
+            if match_tok(p, TokKind::Eq) {
+                let dt = parse_type(p)?
+                nset(p, a, AT_DEFAULT_TYPE, dt)
             }
             if !match_tok(p, TokKind::Semicolon) && !at_line_end(p) {
                 return Result::Err(err_here(p, "expected ';' or a newline after associated type declaration"))
@@ -1858,8 +2052,9 @@ unsafe fn parse_primary(p: *mut ParserState) -> Result<Int, ParseErr> {
             if !consume_type_gt(p) {
                 return Result::Err(err_here(p, "expected '>' to close type arguments"))
             }
-            if !check(p, TokKind::LParen) {
-                return Result::Err(err_here(p, "expected '(' after explicit type arguments"))
+            if match_tok(p, TokKind::ColonColon) {
+                let part = expect_ident(p, "name after '::'")?
+                path += "::" + part.text
             }
             let call = alloc_node(p, NK_EXPR, loc.line, loc.col)
             nset(p, call, EX_KIND, EK_CALL)
@@ -1868,8 +2063,12 @@ unsafe fn parse_primary(p: *mut ParserState) -> Result<Int, ParseErr> {
             nset(p, callee, EX_STR_VALUE, intern(p, path))
             nset(p, call, EX_A, callee)
             nset(p, call, EX_CALL_TYPE_ARGS, list_reverse(p, type_args))
-            let args = parse_arg_list(p)?
-            nset(p, call, EX_ARGS, args)
+            if check(p, TokKind::LParen) {
+                let args = parse_arg_list(p)?
+                nset(p, call, EX_ARGS, args)
+            } else if !path.contains("::") {
+                return Result::Err(err_here(p, "expected '(' after explicit type arguments"))
+            }
             return Result::Ok(call)
         }
         if (*p).allow_struct_lit && check(p, TokKind::LBrace) {

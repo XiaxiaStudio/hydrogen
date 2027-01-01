@@ -18,11 +18,17 @@
 // IEEE-754 double bits (0x0000000000000000 when the field is not populated).
 //
 // Semantic-analysis fields (resolved types, ref kinds, owner ids, variant
-// indexes, EnumDecl::builtin, ...) are not populated by the parser and are not
-// part of this dump. Program.files is dumped for completeness (the parser
-// leaves it empty). Unset optional attribute/link locations canonicalise to
-// 0:0 on both sides: C++ SourceLoc defaults to 1:1 while the H arena is
-// zero-initialised, and those fields are not syntax-derived.
+// indexes, EnumDecl::builtin, trait supertrait resolutions, ...) are not
+// populated by the parser and are not part of this dump. Program.files is
+// dumped for completeness (the parser leaves it empty). Unset optional
+// attribute/link locations canonicalise to 0:0 on both sides: C++ SourceLoc
+// defaults to 1:1 while the H arena is zero-initialised, and those fields are
+// not syntax-derived.
+//
+// Error messages are printed through CompileError::what(), i.e. as a C string:
+// the C++ oracle naturally truncates at the first NUL byte. The H dumper
+// mirrors this with truncate_nul (diag.hydro). Success dumps escape NUL as
+// `\0` inside quoted strings on both sides.
 
 #include "ast.hpp"
 #include "lexer.hpp"
@@ -160,7 +166,7 @@ public:
             line(depth, "TYPE none");
             return;
         }
-        static const char* kinds[] = {"Named", "Function", "Dyn", "Projection", "Pointer"};
+        static const char* kinds[] = {"Named", "Function", "Dyn", "Projection", "Pointer", "ImplTrait"};
         std::string s = "TYPE @" + loc_str(t->loc);
         s += " kind=" + std::string(kinds[static_cast<int>(t->kind)]);
         s += " name=" + esc(t->name);
@@ -170,6 +176,7 @@ public:
         s += " base=" + bool_str(t->base != nullptr);
         s += " assoc=" + esc(t->assoc_name);
         s += " trait=" + esc(t->trait_name);
+        s += " traits=" + bounds_str(t->trait_names);
         s += " qualified=" + bool_str(t->qualified);
         line(depth, s);
         if (!t->args.empty()) {
@@ -545,6 +552,7 @@ public:
         }
         std::string s = "TRAIT @" + loc_str(d->loc);
         s += " name=" + esc(d->name);
+        s += " supertraits=" + bounds_str(d->supertraits);
         s += " assoc_types=" + std::to_string(d->assoc_types.size());
         s += " methods=" + std::to_string(d->methods.size());
         s += " " + hooks_str(d->hooks);
@@ -555,7 +563,12 @@ public:
                 std::string as = "ASSOC_TYPE @" + loc_str(a.loc);
                 as += " name=" + esc(a.name);
                 as += " bounds=" + bounds_str(a.bounds);
+                as += " default_type=" + bool_str(a.default_type != nullptr);
                 line(depth + 2, as);
+                if (a.default_type) {
+                    line(depth + 3, "DEFAULT_TYPE:");
+                    dump_type(a.default_type, depth + 4);
+                }
             }
         }
         if (!d->methods.empty()) {

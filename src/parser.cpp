@@ -1,5 +1,6 @@
 #include "parser.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 
 Parser::Parser(std::vector<Token> tokens, std::string file)
@@ -133,6 +134,19 @@ bool Parser::consumeTypeGt() {
 
 TypeExprPtr Parser::parseType() {
     NestGuard ng(*this);
+    // `impl Trait` in parameter position; desugared by parseFnDecl into a
+    // synthetic type parameter. Rejected elsewhere by Sema.
+    if (check(TokKind::KwImpl)) {
+        const Token& kw = advance();
+        auto t = newTypeExpr(kw.loc);
+        t->kind = TypeExpr::Kind::ImplTrait;
+        while (true) {
+            const Token& bound = expectIdent("trait name");
+            t->trait_names.push_back(bound.text);
+            if (!match(TokKind::Plus)) break;
+        }
+        return t;
+    }
     // Raw pointer type: `*const T` / `*mut T`.
     if (check(TokKind::Star)) {
         const Token& star = advance();
@@ -282,6 +296,44 @@ std::vector<TypeParamDecl> Parser::parseGenericParams() {
     }
     if (!consumeTypeGt()) errorHere("expected '>' to close type parameters");
     return out;
+}
+
+void Parser::parseWhereClause(std::vector<TypeParamDecl>& params) {
+    if (!checkIdent("where")) return;
+    advance(); // `where` (contextual keyword, not a reserved word)
+    if (!check(TokKind::Ident)) {
+        errorHere("expected type parameter name in where clause");
+    }
+    while (true) {
+        const Token& name = expectIdent("type parameter name in where clause");
+        expect(TokKind::Colon, "':' after type parameter in where clause");
+        std::vector<std::string> bounds;
+        while (true) {
+            const Token& bound = expectIdent("trait name in where clause");
+            if (check(TokKind::Lt)) {
+                errorHere("generic trait bounds are not supported yet");
+            }
+            bounds.push_back(bound.text);
+            if (!match(TokKind::Plus)) break;
+        }
+        TypeParamDecl* target = nullptr;
+        for (auto& p : params) {
+            if (p.name == name.text) {
+                target = &p;
+                break;
+            }
+        }
+        if (!target) {
+            error(name, "unknown type parameter '" + name.text + "' in where clause");
+        }
+        for (const std::string& bound : bounds) {
+            if (std::find(target->bounds.begin(), target->bounds.end(), bound) == target->bounds.end()) {
+                target->bounds.push_back(bound);
+            }
+        }
+        if (!match(TokKind::Comma)) break;
+        if (check(TokKind::LBrace) || check(TokKind::Semicolon) || check(TokKind::Eof)) break;
+    }
 }
 
 std::vector<Param> Parser::parseParams() {
@@ -621,9 +673,11 @@ FnDeclPtr Parser::parseFnDecl(bool require_body) {
     fn->is_unsafe = isUnsafe;
     fn->type_params = parseGenericParams();
     fn->params = parseParams();
+    desugarImplTraitParams(fn.get());
     if (match(TokKind::Arrow)) {
         fn->ret_type = parseType();
     }
+    parseWhereClause(fn->type_params);
     if (require_body) {
         fn->body = parseBlock();
     } else {
@@ -635,6 +689,29 @@ FnDeclPtr Parser::parseFnDecl(bool require_body) {
         }
     }
     return fn;
+}
+
+void Parser::desugarImplTraitParams(FnDecl* fn) {
+    std::unordered_set<std::string> names;
+    for (auto& tp : fn->type_params) names.insert(tp.name);
+    int index = 0;
+    for (auto& p : fn->params) {
+        if (!p.type || p.type->kind != TypeExpr::Kind::ImplTrait) continue;
+        std::string name;
+        do {
+            name = "__impl" + std::to_string(index++);
+        } while (names.count(name));
+        names.insert(name);
+        TypeParamDecl tp;
+        tp.name = name;
+        tp.bounds = p.type->trait_names;
+        tp.loc = p.type->loc;
+        fn->type_params.push_back(tp);
+        auto named = newTypeExpr(p.type->loc);
+        named->kind = TypeExpr::Kind::Named;
+        named->name = name;
+        p.type = named;
+    }
 }
 
 FnDeclPtr Parser::parseExternFnDecl() {
@@ -654,6 +731,7 @@ FnDeclPtr Parser::parseExternFnDecl() {
     fn->type_params = parseGenericParams();
     fn->params = parseParams();
     if (match(TokKind::Arrow)) fn->ret_type = parseType();
+    parseWhereClause(fn->type_params);
     if (check(TokKind::LBrace)) {
         // Parsed permissively; Sema rejects extern declarations with a body.
         fn->body = parseBlock();
@@ -671,6 +749,7 @@ StructDeclPtr Parser::parseStructDecl() {
     d->name = name.text;
     d->loc = kw.loc;
     d->type_params = parseGenericParams();
+    parseWhereClause(d->type_params);
     expect(TokKind::LBrace, "'{' after struct name");
     while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
         const Token& fname = expectIdent("field name");
@@ -693,6 +772,7 @@ EnumDeclPtr Parser::parseEnumDecl() {
     d->name = name.text;
     d->loc = kw.loc;
     d->type_params = parseGenericParams();
+    parseWhereClause(d->type_params);
     expect(TokKind::LBrace, "'{' after enum name");
     while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
         const Token& vname = expectIdent("variant name");
@@ -734,6 +814,7 @@ ImplDeclPtr Parser::parseImplDecl() {
     } else {
         d->target = first;
     }
+    parseWhereClause(d->type_params);
     expect(TokKind::LBrace, "'{' after impl header");
     while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
         if (check(TokKind::Semicolon)) { advance(); continue; }
@@ -766,6 +847,13 @@ TraitDeclPtr Parser::parseTraitDecl() {
     if (check(TokKind::Lt)) {
         errorHere("generic traits are not supported yet");
     }
+    if (match(TokKind::Colon)) {
+        while (true) {
+            const Token& super = expectIdent("supertrait name");
+            d->supertraits.push_back(super.text);
+            if (!match(TokKind::Plus)) break;
+        }
+    }
     expect(TokKind::LBrace, "'{' after trait name");
     while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
         if (check(TokKind::Semicolon)) { advance(); continue; }
@@ -781,6 +869,9 @@ TraitDeclPtr Parser::parseTraitDecl() {
                     a.bounds.push_back(b.text);
                     if (!match(TokKind::Plus)) break;
                 }
+            }
+            if (match(TokKind::Eq)) {
+                a.default_type = parseType();
             }
             if (!match(TokKind::Semicolon) && !atLineEnd()) {
                 errorHere("expected ';' or a newline after associated type declaration");
@@ -1400,15 +1491,23 @@ ExprPtr Parser::parsePrimary() {
                     break;
                 }
                 if (!consumeTypeGt()) errorHere("expected '>' to close type arguments");
-                if (!check(TokKind::LParen)) {
-                    errorHere("expected '(' after explicit type arguments");
+                // Type-prefixed form: `Enum::<T>::Variant`, `Set::<T>::new`.
+                if (match(TokKind::ColonColon)) {
+                    const Token& part = expectIdent("name after '::'");
+                    path += "::" + part.text;
                 }
                 auto call = newExpr(Expr::Kind::Call, loc);
                 auto callee = newExpr(Expr::Kind::Ident, loc);
                 callee->str_value = path;
                 call->a = callee;
                 call->call_type_args = std::move(typeArgs);
-                call->args = parseArgList();
+                // `Enum::Variant::<T>` (unit variant) omits the argument list;
+                // path-qualified names are the only no-paren turbofish form.
+                if (check(TokKind::LParen)) {
+                    call->args = parseArgList();
+                } else if (path.find("::") == std::string::npos) {
+                    errorHere("expected '(' after explicit type arguments");
+                }
                 return call;
             }
             if (allow_struct_lit_ && check(TokKind::LBrace)) {

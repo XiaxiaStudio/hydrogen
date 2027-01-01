@@ -1,3 +1,6 @@
 trait A { fn a(self) -> Int }
-struct W<T: A> { v: T }
-fn main() {}
+struct W<T: Nope> { v: T }
+fn main() {
+    let w: W<Int> = W { v: 1 }
+    println("{}", w.v)
+}

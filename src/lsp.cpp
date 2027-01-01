@@ -3801,6 +3801,14 @@ std::string typeExprDisplay(const TypeExprPtr& te) {
                    (te->args.empty() ? std::string("?") : typeExprDisplay(te->args[0]));
         case TypeExpr::Kind::Projection:
             return (te->base ? typeExprDisplay(te->base) + "::" : std::string()) + te->assoc_name;
+        case TypeExpr::Kind::ImplTrait: {
+            std::string s = "impl ";
+            for (size_t i = 0; i < te->trait_names.size(); ++i) {
+                if (i) s += " + ";
+                s += te->trait_names[i];
+            }
+            return s;
+        }
         case TypeExpr::Kind::Function: {
             std::string s = "fn(";
             for (size_t i = 0; i < te->params.size(); ++i) {

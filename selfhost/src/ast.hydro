@@ -70,6 +70,7 @@ const TK_FUNCTION = 1
 const TK_DYN = 2
 const TK_PROJECTION = 3
 const TK_POINTER = 4
+const TK_IMPL_TRAIT = 5
 
 // ---------------------------------------------------------------------------
 // Pattern kinds (NK_PATTERN, slot PT_KIND)
@@ -178,6 +179,7 @@ const EV_FIELD_TYPES = 4
 // NK_ASSOC_TYPE (trait `type Item;`): name (string idx), bounds (list of string idx)
 const AT_NAME = 3
 const AT_BOUNDS = 4
+const AT_DEFAULT_TYPE = 5
 
 // NK_ASSOC_BINDING (impl `type Item = T;`): name (string idx), type (NK_TYPE)
 const AB_NAME = 3
@@ -244,6 +246,7 @@ const TR_NAME = 3
 const TR_ASSOC_TYPES = 4
 const TR_METHODS = 5
 const TR_HOOKS = 6
+const TR_SUPERTRAITS = 7
 
 // NK_CONST
 const CO_NAME = 3
@@ -354,6 +357,7 @@ const TY_BASE = 8
 const TY_ASSOC_NAME = 9
 const TY_TRAIT_NAME = 10
 const TY_QUALIFIED = 11
+const TY_BOUNDS = 12
 
 // ---------------------------------------------------------------------------
 // Raw arena accessors (shared by parser, sema and codegen)

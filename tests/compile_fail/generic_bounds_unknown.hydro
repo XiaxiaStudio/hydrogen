@@ -1,0 +1,8 @@
+struct Bad<T: Nope> {
+    v: T,
+}
+
+fn main() {
+    let b: Bad<Int> = Bad { v: 1 }
+    println("{}", b.v)
+}

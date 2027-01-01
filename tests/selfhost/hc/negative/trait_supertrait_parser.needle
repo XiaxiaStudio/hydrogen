@@ -1,1 +1,1 @@
-expected '{' after trait name, found ':'
+expected supertrait name, found '{'

@@ -1,0 +1,5 @@
+fn main() {
+    let a = Box::<Int>::new(5)
+    let b: Box<String> = Box::<String>::new("hi")
+    println("{} {}", a.get(), b.get())
+}

@@ -1,0 +1,12 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+struct S<T> where T: Show {
+    v: T,
+}
+
+fn main() {
+    let s = S { v: 1 }
+    println("{}", s.v)
+}

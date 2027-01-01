@@ -264,8 +264,9 @@ private:
     // trait-object cell for `dynT`; from == dynT is a no-op pass-through.
     void emitDynBox(const TypePtr& from, const TypePtr& dynT);
     void emitDynMethodCall(const ExprPtr& e, const TypePtr& rt, const std::string& name);
-    std::string ensureDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& from);
-    void emitDynMethodThunk(TraitDecl* tr, int slot, const TypePtr& from,
+    int emitBuildDynVtable(const TypePtr& from, TraitDecl* tr);
+    std::string ensureDynMethodThunk(TraitDecl* owner, FnDecl* tm, const TypePtr& from);
+    void emitDynMethodThunk(TraitDecl* owner, FnDecl* tm, const TypePtr& from,
                             const std::string& label);
 
     // ------------------------------------------------------------------

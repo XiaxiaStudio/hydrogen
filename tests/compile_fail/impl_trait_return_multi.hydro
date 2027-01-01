@@ -1,0 +1,31 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+trait Named {
+    fn name(self) -> String;
+}
+
+struct S {
+    v: Int,
+}
+
+impl Show for S {
+    fn show(self) -> String {
+        self.v.to_string()
+    }
+}
+
+impl Named for S {
+    fn name(self) -> String {
+        "S"
+    }
+}
+
+fn make() -> impl Show + Named {
+    S { v: 1 }
+}
+
+fn main() {
+    println("{}", make().show())
+}

@@ -91,15 +91,15 @@ import "a64.hydro"
 
 // ---------------------------------------------------------------------------
 // Value-heap GC and block allocator constants (must match _start/alloc code).
-// The managed heap is one fixed 256 MiB anonymous mapping with 16-byte block
+// The managed heap is one fixed 512 MiB anonymous mapping with 16-byte block
 // headers, 8-byte-granule start/mark bitmaps, per-size-class free lists and a
-// 64 MiB mark stack (64 MiB = max blocks * 8 bytes, since min block = 32).
-// Metadata (GC state + free-list heads + bitmaps) lives in a separate 16 MiB
+// 128 MiB mark stack (128 MiB = max blocks * 8 bytes, since min block = 32).
+// Metadata (GC state + free-list heads + bitmaps) lives in a separate 32 MiB
 // mmap; raw_alloc mappings are entirely separate and never GC-managed.
 // ---------------------------------------------------------------------------
-const HC_GC_HEAP_SIZE = 0x10000000
-const HC_GC_META_SIZE = 0x1000000
-const HC_GC_MARKSTACK_SIZE = 0x4000000
+const HC_GC_HEAP_SIZE = 0x20000000
+const HC_GC_META_SIZE = 0x2000000
+const HC_GC_MARKSTACK_SIZE = 0x8000000
 const HC_GC_BLOCK_HEADER = 16
 const HC_GC_MIN_BLOCK = 32
 const HC_GC_SMALL_MAX = 4096
@@ -109,26 +109,28 @@ const HC_GC_OFF_ALLOC = 0
 const HC_GC_OFF_THRESH = 8
 const HC_GC_OFF_LIVE = 16
 const HC_GC_OFF_FLAGS = 24
-// Thread/channel runtime globals stored at the unused tail of the GC metadata
-// mmap (the block/mark bitmaps end at 8,423,488 bytes; the mapping is 16 MiB).
+// Thread/channel runtime globals stored above the GC bitmaps in the GC metadata
+// mmap (for the 512 MiB heap the block bitmap is 34,880..8,423,488 bytes and
+// the mark bitmap is 8,423,488..16,812,096 bytes; runtime globals start at
+// 24 MiB = 25,165,824, below the 32 MiB metadata end).
 // These words are zero-filled by mmap. HC_GC_OFF_BUMP is the shared bump
 // high-water used by the locked allocator path; HC_GC_OFF_THREADS is the live
 // worker count (the collector only runs while it is zero);
 // HC_GC_OFF_CONST_ROOTS holds the lazy-constant cell-pointer array published
 // by the constant setup helper (the array itself is rooted from _start's
 // reserved GC-scanned stack word).
-const HC_GC_OFF_THREADS = 8500000
-const HC_GC_OFF_ALLOC_LOCK = 8500008
-const HC_GC_OFF_BUMP = 8500016
-const HC_GC_OFF_CLOCK_START = 8500024
-const HC_GC_OFF_CONST_ROOTS = 8500032
+const HC_GC_OFF_THREADS = 25165824
+const HC_GC_OFF_ALLOC_LOCK = 25165832
+const HC_GC_OFF_BUMP = 25165840
+const HC_GC_OFF_CLOCK_START = 25165848
+const HC_GC_OFF_CONST_ROOTS = 25165856
 // System hook metadata: panic handler code address and custom-allocator hooks
 // (code addresses + instance/ready flag), written by _start before main.
-const HC_GC_OFF_PANIC_HANDLER = 8500040
-const HC_GC_OFF_ALLOC_READY = 8500048
-const HC_GC_OFF_ALLOC_SELF = 8500056
-const HC_GC_OFF_ALLOC_FN = 8500064
-const HC_GC_OFF_DEALLOC_FN = 8500072
+const HC_GC_OFF_PANIC_HANDLER = 25165864
+const HC_GC_OFF_ALLOC_READY = 25165872
+const HC_GC_OFF_ALLOC_SELF = 25165880
+const HC_GC_OFF_ALLOC_FN = 25165888
+const HC_GC_OFF_DEALLOC_FN = 25165896
 // ThreadState layout (GC-managed 128-byte block). The closure and error are
 // H strings/function values (GC pointers); the remaining words are machine
 // state (initial stack pointer, saved frame registers, stack mapping, tid).
@@ -1463,7 +1465,7 @@ fn hc_rt_alloc_custom(a: *mut Asm, base_off: Int, oom_off: Int) -> Int {
 // Raw byte allocator used by the `raw_alloc` builtin. x0 = requested size in
 // bytes -> x0 = page-aligned (hence >=16-byte aligned) zero-initialized mapping,
 // or null when size <= 0 or mmap fails. raw_alloc maps directly from the kernel
-// instead of the compiler's 256 MiB managed value heap so large arenas (e.g.
+// instead of the compiler's 512 MiB managed value heap so large arenas (e.g.
 // AST arenas) are not limited by it; each allocation has its own mapping and is
 // zeroed by the kernel. Raw mappings are never scanned, moved, or freed by the
 // GC. A null pointer or size <= 0 returns null without a syscall.

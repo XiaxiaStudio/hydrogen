@@ -1,0 +1,69 @@
+trait A {
+    fn a(self) -> Int;
+}
+
+trait C {
+    fn c(self) -> Int;
+}
+
+trait B: A + C {
+    fn b(self) -> Int;
+}
+
+struct S {
+    x: Int,
+}
+
+impl A for S {
+    fn a(self) -> Int {
+        self.x
+    }
+}
+
+impl C for S {
+    fn c(self) -> Int {
+        self.x + 10
+    }
+}
+
+impl B for S {
+    fn b(self) -> Int {
+        self.x + 20
+    }
+}
+
+impl A for Float {
+    fn a(self) -> Int {
+        self.to_int()
+    }
+}
+
+impl C for Float {
+    fn c(self) -> Int {
+        self.to_int() + 10
+    }
+}
+
+impl B for Float {
+    fn b(self) -> Int {
+        self.to_int() + 20
+    }
+}
+
+fn take_a(v: dyn A) -> Int {
+    v.a()
+}
+
+fn take_b(v: dyn B) -> Int {
+    v.a() + v.b() + v.c()
+}
+
+fn main() {
+    let d: dyn B = S { x: 4 }
+    let a: dyn A = d
+    let c: dyn C = d
+    println("{} {} {}", take_a(a), c.c(), take_b(d))
+    let f: dyn B = 1.5
+    let fa: dyn A = f
+    println("{} {}", take_a(fa), take_b(f))
+}
