@@ -11,7 +11,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 
 - 诊断码与 `help` 提示由统一的分类器 `classifyDiagnostic`（`src/common.cpp`）根据错误消息生成。
 - 具体解释用离线命令 `hydrogen explain <code>`（或 `hydrogen explain <topic>`），全部内置在编译器单二进制中。
-- 分类经 `tests/compile_fail/` 全部 257 个失败夹具验证（每个夹具都命中明确类别，无 H0900 兜底），测试见 `tests/tools_cli/run_tooling_tests.py`。
+- 分类经 `tests/compile_fail/` 全部 261 个失败夹具验证（每个夹具都命中明确类别，无 H0900 兜底），测试见 `tests/tools_cli/run_tooling_tests.py`。
 
 ## 诊断码表
 
@@ -57,6 +57,8 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 >
 > 泛型 trait 相关诊断（2027-01-01）：实参缺失/过多（`trait 'Convert' expects 1 type argument, got 0`）归 `H0503`；`dyn` 泛型 trait（`trait 'Convert' is not object safe: generic traits cannot be used as trait objects; ...`）归 `H0501`；约束不满足/重复或重叠 impl/supertrait 证明失败（`does not implement trait 'Convert<String>' required by 'T'`、`trait 'Convert<Int>' is already implemented for 'A'`、`impl of trait 'Sub' for type 'A' requires trait 'Convert<Int>' to be implemented too`、`ambiguous trait method ... add a type annotation to select one`）归 `H0500`；`trait 'Convert' has no associated type` 等沿用既有 `H0503`/`H0301` 规则。详见 [SPEC_2.0_DELTA.md](SPEC_2.0_DELTA.md) §8。
 >
+>
+> async/await 相关诊断（2027-01-01）：`main() cannot be async` 与 `'.await' is only allowed inside async functions` 归 `H0304`；`async methods are not supported yet; use an async free function` 归 `H0802`（后续 unsupported 分支）；对非 `Task<T>` 使用 `.await` 归 `H0200`（`type mismatch: expected Task<...>, found ...`）；`async functions cannot be extern` 等限制沿用既有消息/分类。详见 [SPEC_2.0_DELTA.md](SPEC_2.0_DELTA.md) §5 与 [SPEC.md](SPEC.md) §8。
 > const 泛型相关诊断（2027-01-01）：`const generic parameter 'N' must have type Int` 归 `H0200`；`const generic parameters are only supported on structs, functions, methods and impl blocks` 归 `H0503`；`generic function 'twice' has const generic parameters; call it with explicit type and const arguments` 归 `H0503`；`const argument for parameter 'N' must be a non-negative integer literal or integer constant` 归 `H0800`；方法级 const 参数（`const generic parameters on methods are not supported yet`）与 trait impl/方法声明中的 const 参数（`... are not supported on trait impls` / `... on trait methods`）归 `H0802`；`main() cannot be generic` 归 `H0304`；const 实参个数错误报 `type 'Buf' expects N type argument(s) and M const argument(s), got K`（`H0503`）；类型身份不符（`type mismatch: expected Buf<Int, 9>, found Buf<Int, 8>`）归 `H0200`。详见 [SPEC_2.0_DELTA.md](SPEC_2.0_DELTA.md) §3 与 [SPEC.md](SPEC.md) §6.1。
 
 ## 机器可读诊断：`--message-format=json`

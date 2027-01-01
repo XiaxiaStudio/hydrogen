@@ -8751,6 +8751,24 @@ struct X64Codegen::Impl {
             a_.call("h_rt_thread_spawn");
             return;
         }
+        if (name == "__join_capture") {
+            need(1);
+            evalExpr(e->args[0]);
+            a_.mov(RDI, RAX);
+            a_.call("h_rt_thread_join_capture");
+            int errSlot = allocSlot();
+            a_.mov(slotMem(errSlot), RAX);
+            std::string someLbl = newLabel("jc_some");
+            std::string doneLbl = newLabel("jc_done");
+            a_.test(RAX, RAX);
+            a_.jcc(NE, someLbl);
+            emitMakeTagged(1, -1);
+            a_.jmp(doneLbl);
+            a_.bind(someLbl);
+            emitMakeTagged(0, errSlot);
+            a_.bind(doneLbl);
+            return;
+        }
         if (name == "channel") {
             if (e->args.size() == 1) {
                 // channel<T>(capacity): the runtime validates capacity > 0.

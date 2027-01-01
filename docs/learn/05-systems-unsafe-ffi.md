@@ -213,7 +213,18 @@ fn main() -> Int {
 - `Mutex<T>`：`Mutex::new(v)`；`m.lock() -> MutexGuard<T>`、`m.try_lock() -> Option<MutexGuard<T>>`、`m.with(|v| ...) -> T`（加锁、传入负载副本、写回返回值、解锁）。守卫 `g.get()` 返回深克隆、`g.set(v)` 要求 `var g`、`g.unlock()` 释放。`Mutex`/守卫是共享句柄（复制句柄共享同一把锁）；**没有 `Drop`，必须显式 `unlock()`**（或优先用 `with`）。没有 poisoning：worker 持锁时 panic 会直接退出该线程，锁保持锁定；同线程重锁会 panic `cannot lock a Mutex already held by this thread`。
 - 另有 `RwLock<T>`（读/写守卫）、`Condvar`、`Once`、`AtomicBool`/`AtomicU8/U16/U32/U64/Usize` 与 `Ordering`/`fence`（详见 [SPEC §8](../SPEC.md) 与 §14.5）。原子类型是安全操作，不需要 `unsafe`；同步原语与原子在 `aarch64-linux` 和 `x86_64-linux` 可用，`x86_64-windows` 目标明确拒绝。
 - 闭包按值捕获：线程闭包捕获 `ch`/`counter` 等共享句柄或只读值；要更新共享状态请用 `Mutex`/`Channel`/原子，而不是修改捕获变量（编译错误）。H 没有静态可变全局变量。
-- 限制：没有 async/await、`select`、超时、取消或结构化并发；没有 `Drop`/RAII；线程栈由运行时 mmap 分配且不回收；Channel 节点等堆块由运行时堆分配，可被 GC 回收（但 worker 存活期间 GC 不触发）；`JoinHandle` 未 `join` 时线程仍会运行。长时间运行的程序要控制每轮分配（第 6 章）。
+- `async/await`（1.5.0 基础集）：`async fn f(...) -> R` 调用返回 `Task<R>` 并立即在后台线程开始；async 函数体内用 `.await` 等待（结果 `R`，子任务失败/取消会 panic 并向上传播）；同步代码用 `block_on(task)`。`Task<T>` 还支持 `cancel()`（协作取消，在入口与 `.await` 检查点生效）、`timeout(ms) -> Option<T>`；`join_all(tasks)` 返回 `Array<Result<T,String>>`，`select(tasks)` 返回 `Option<TaskResult<T>>`（`index` + `result`，消费首个完成任务）。首版实现为 worker+watcher 两个 OS 线程/任务 + 1 ms 轮询，仅支持自由 async 函数（async 方法/块/闭包不支持），结果通道单消费者；未使用 async 的程序不发射 prelude 函数。示例：
+  ```hydro
+  async fn add(a: Int, b: Int) -> Int { a + b }
+  async fn twice(x: Int) -> Int {
+      let t = add(x, x)
+      t.await
+  }
+  fn main() {
+      println("{}", block_on(twice(3)))  // 6
+  }
+  ```
+- 限制：async 任务不是无栈状态机/没有异步 IO adapter（任务里的 `Channel.recv` 仍阻塞 worker 线程）；没有 `Drop`/RAII；线程栈由运行时 mmap 分配且不回收；Channel 节点等堆块由运行时堆分配，可被 GC 回收（但 worker 存活期间 GC 不触发）；`JoinHandle` 未 `join` 时线程仍会运行。长时间运行的程序要控制每轮分配（第 6 章）。
 
 ## 限制与平台速查
 
@@ -224,9 +235,10 @@ fn main() -> Int {
 | `unsafe`/裸指针/volatile/布局/`repr` | 支持 | 支持 | 支持（W5 起；能力集会随版本变化） |
 | `raw_alloc`/`raw_free`、panic handler、全局分配器 | 支持 | 支持 | 拒绝 |
 | 原子类型、`Mutex`/`RwLock`/`Condvar`/`Once` | 支持 | 支持 | 拒绝 |
+| `async`/`await`、`Task<T>`、`block_on`/`join_all`/`select`/`cancel`/`timeout` | 支持 | 支持 | 目标生成支持（复用线程/Channel；真实 Windows 未专项运行） |
 | X11/ALSA 窗口与音频 | 支持（需 FFI flags） | 支持（需 FFI flags） | 用 Win32/WinMM（不同 flags） |
 
-其它限制：运行时堆带保守标记-清除 GC + 空闲链表（1.2 起；不可达堆块回收；线程栈/区域映射不回收；`raw_alloc` 程序与自定义 `#[global_allocator]` 程序禁用 GC；保守扫描可能保留假阳性）；没有生命周期/别名/空指针运行时检查；没有全局变量；无 `impl Trait`、`where`、supertrait、宏、async、内联汇编、`no_std` freestanding。准确细节以 [README](../../README.md) §8 与 [SPEC](../SPEC.md) 为准；本文档与编译器实测冲突时以 `./build/hydrogen` 为准。
+其它限制：运行时堆带保守标记-清除 GC + 空闲链表（1.2 起；不可达堆块回收；线程栈/区域映射不回收；`raw_alloc` 程序与自定义 `#[global_allocator]` 程序禁用 GC；保守扫描可能保留假阳性）；没有生命周期/别名/空指针运行时检查；没有全局变量；无宏、内联汇编、`no_std` freestanding；async 仅为最小线程化实现（见上）。准确细节以 [README](../../README.md) §8 与 [SPEC](../SPEC.md) 为准；本文档与编译器实测冲突时以 `./build/hydrogen` 为准。
 
 ## 常见错误与坑
 

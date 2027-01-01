@@ -161,7 +161,8 @@ DiagnosticInfo classifyDiagnostic(const std::string& message) {
         code = "H0501";
     } else if (hasSub(m, "recursive")) {
         code = "H0502";
-    } else if (hasSub(m, "main() cannot be generic")) {
+    } else if (hasSub(m, "main() cannot be generic") || hasSub(m, "main() cannot be async") ||
+               hasSub(m, "'.await' is only allowed inside async functions")) {
         code = "H0304";
     } else if (hasSub(m, "const generic parameter") &&
                (hasSub(m, "must have type") || hasSub(m, "conflicts with a function parameter"))) {

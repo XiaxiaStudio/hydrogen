@@ -1,0 +1,36 @@
+async fn work(seed: Int) -> Array<Int> {
+    var out: Array<Int> = []
+    for i in 0..8 {
+        out.push(seed + i)
+    }
+    out
+}
+
+fn main() {
+    var total = 0
+    for round in 0..4 {
+        var tasks: Array<Task<Array<Int>>> = []
+        for i in 0..4 {
+            tasks.push(work(round * 10 + i))
+        }
+        let results = join_all(tasks)
+        for r in results {
+            match r {
+                Result::Ok(values) => {
+                    for v in values {
+                        total = total + v
+                    }
+                }
+                Result::Err(msg) => {
+                    panic(msg)
+                }
+            }
+        }
+    }
+    sleep_ms(10)
+    var garbage: Array<String> = []
+    for i in 0..200 {
+        garbage.push("g" + str(i))
+    }
+    println("{}", total)
+}

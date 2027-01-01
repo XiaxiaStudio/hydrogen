@@ -78,14 +78,43 @@
 - 1.x 兼容硬约束：内建 `Iterator<T>` 名称与适配器已有大量用户；不重命名、不复用该名称作 trait。
 - 2.x 实现前需评审：`mut self` 语法与所有权/深克隆交互、`IntoIterator` 的关联类型推断、用户迭代器与 `?`/`Never`/泛型约束的组合、性能与 GC 矩阵。
 
-## 5. 基础 `async/await` 与结构化并发
+## 5. 基础 `async/await` 与结构化并发（Frozen + Implemented，2027-01-01）
 
-状态：Proposed；2.0 仅做**最小可用集**；完整生态（async 标准库、第三方运行时、async trait 全矩阵）留 2.x；建议 M3 设计门。
+状态：**已冻结并实现（参考编译器）**。首版明确采用**线程支持的 eager task + 显式等待**模型（非无栈状态机、非工作窃取 executor）；在现有 `spawn`/`Channel`/`JoinHandle` 运行时之上实现，未使用 async 的程序不发射任何 async 运行时函数。
 
-- 目标：支持 `async fn`、`.await`、以及结构化并发的任务取消/超时/`select`（最小集：`join`/`cancel`/`timeout`），与现有线程/Channel 并发共存；不引入 GC 不安全的栈/引用逃逸。
-- 建议（待冻结）：`async fn f(x: T) -> R` 返回可等待任务/状态机值；`.await` 只能在 `async` 上下文；顶层/同步代码通过显式 executor/`block_on`（名称/位置待定）驱动；`async` 块可选；取消为协作式（检查点/`select`/超时）；不承诺无栈协程或特定性能指标。
-- 关键前置决策：状态机布局与 GC 标记（保守 GC 下如何保证挂起帧引用可达）；单线程 executor 线程池/阻塞 IO 的集成；`Channel`/TCP 的异步适配；错误/panic 传播；无 `async` 代码的二进制/运行时大小不回归（可裁剪模块）。
-- 验收（进入实现前）：设计文档 + 取消/超时/panic/GC 压力测试矩阵 + 性能/内存基线；所有 1.x 测试不回归。
+### 5.1 语法与类型
+
+- `async fn f(args...) -> R { body }`（也接受 `unsafe async fn`）；`async` 只在 `fn` 前作为上下文关键字识别，现有名为 `async` 的函数/变量仍可用。仅**自由函数**支持 async；async 方法与 trait 方法、`async` 块/闭包、`async main` 不支持（`async methods are not supported yet; use an async free function` / `main() cannot be async`）。
+- 调用 `async fn` 返回 `Task<R>`；`async fn` 在调用时立即启动（eager），**不**等待 body 完成。无返回类型时 `R = Unit`。
+- `.await` 仅在 async 函数体内、作为点号后的后缀时识别为等待运算符；1.x 中 `.await` 于其他上下文（以及普通结构体字段名 `await`）保持字段访问语义。对非 `Task<T>` 使用 `.await` 报类型错误（`expected Task<...>, found ...`）；在 async 函数外对 `Task<T>` 写 `.await` 报 `'.await' is only allowed inside async functions`。
+- `async fn` 参数在调用时按值快照（闭包按值捕获）；函数体内可使用普通语句、循环、`return`、`match`、`?` 等。
+- 泛型与 const 泛型 async fn 可用：`async fn id<T>(x: T) -> T`、`async fn f<const N: Int>() -> Int`；调用与普通泛型函数一致（`id::<String>("x")`、`f::<4>()`，类型参数可推断时省略）。
+
+### 5.2 `Task<T>` 接口（prelude 提供，参照 [SPEC.md](SPEC.md) §8）
+
+- `Task<T>` 是共享句柄式值：复制 `Task` 共享同一任务；任务结果通道是**单消费者**，每个任务的结果只应由 `.await`、`block_on`、`timeout`、`join_all`、`select` 之一消费一次。
+- `.await`（async 上下文）与 `block_on(task)`（同步上下文）：等待并返回 `T`；任务失败（panic）或被取消时以原错误消息 / `task cancelled` panic。
+- `task.cancel() -> Unit`：协作式取消请求；在任务入口与每个 `.await` 检查点生效；若任务正在 `.await` 子任务则同时 `child.cancel()` 级联，然后 panic("task cancelled")。CPU 长计算不会被打断；取消后结果可能仍为 `Ok`（若在检查点前完成）。
+- `task.timeout(ms: Int) -> Option<T>`：轮询（1 ms 间隔）；成功完成返回 `Some(v)`；失败/取消按错误消息 panic；`ms <= 0` 表示不超时；超时后请求取消该任务并立即返回 `None`（不等待任务退出）。
+- `join_all(tasks: Array<Task<T>>) -> Array<Result<T, String>>`：按输入顺序等待并收集每个结果，不因单个失败 panic。空数组返回空数组。
+- `select(tasks: Array<Task<T>>) -> Option<TaskResult<T>>`：轮询（1 ms 间隔），返回第一个已完成任务的结果并**消费**它；`TaskResult<T> { index: Int, result: Result<T, String> }`（定义在 prelude，`index` 为输入下标）；空数组立即 `None`；不取消其余任务。已被 `select` 消费的任务不可再次等待。
+- 任务失败传播：worker panic 由 watcher 线程通过内部 `__join_capture`（runtime `h_rt_thread_join_capture`）捕获并写成 `Err(message)`；panic 跨多个 `.await`/任务链逐级传播，最终由 `block_on`/`.await` panic 或由 `join_all`/`select` 以 `Result::Err` 返回。
+
+### 5.3 运行时模型与 GC
+
+- 实现：async fn 在 sema 中降糖为普通函数 `fn f(...) -> Task<R> { __task_spawn::<R>(|__cancel: Channel<Bool>| -> R { <body> }) }`；`.await` 在 parser 中降糖为内部 `__await_check(task, __cancel)` 调用。prelude 定义 `Task<T>`、`TaskResult<T>`、`__task_spawn`、`__wait_result`、`__await_check`、`block_on`、`join_all`、`select` 与 `impl<T> Task<T> { cancel, timeout }`；`__join_capture` 为新内部 builtin（不暴露运行时新原语，复用现有线程/Channel/JoinHandle API）。
+- **每个任务使用 2 个 OS 线程**（worker 运行 body；watcher 等待并捕获 worker panic），任务完成后 worker 被 watcher join，watcher 自身结束（detached）。等待/超时/select 以 `sleep_ms(1)` 轮询；这是首版的性能/资源代价，不承诺高性能或低线程数。
+- 状态机/栈安全：没有无栈状态机、没有引用逃逸；任务参数在启动时按值克隆进闭包，结果通过 `Channel<Result<T,String>>` 传递；任务线程存活期间运行时 GC 不触发（与 `spawn` 相同）；Task 句柄/通道/结果均为堆对象，线程全部退出后按保守 GC 规则可达性回收。线程栈仍为 1 MiB mmap、不回收。
+- 与现有线程/Channel 并发共存；Channel 的 `send/recv` 等阻塞操作在 async 任务中仍会阻塞该 worker 线程（首版无异步 IO adapter；`Channel`/TCP 适配留后续版本）。
+
+### 5.4 验收与测试
+
+- 正例：`tests/run/async_basic.hydro`（await、泛型/const 泛型 async、早期 return、值捕获、`block_on`、`join_all`、`select` 空/非空、`timeout` 成功/超时、取消级联、panic 捕获为 `Result::Err`）；`tests/run/async_gc_stress.hydro`（16 个任务/多轮分配 + GC 触发）；`tests/run/async_panic.hydro`（panic 跨父子任务传播到进程退出码 101）。
+- 负例：`async_main`、`async_method`、`await_outside_async`、`await_non_task`。
+- x64：`tests/x64/async_basic.hydro`；ARM64/x64 实测输出一致；`x86_64-windows` 目标构建通过（真实 Windows 上未专项运行）。
+- 兼容性：未使用 async 的既有测试全部通过；`.await` 与 `async` 保持上下文相关；预置 `Task`/`TaskResult` 与内部 `__` 名称为保留名（用户定义同名会报重复定义）。
+- 已知限制（明确留到后续版本）：async 方法/trait 方法、async 块/闭包、状态机/无栈协程、异步 IO/TCP adapter、`select` 多路复用/取消安全析构（H 无 Drop）、任务结果多消费者、公平调度/无锁 executor、任务线程资源回收（watcher detached、线程栈不回收）。`select` 轮询间隔 1 ms；`.timeout` 遇到任务 panic 仍 panic。
+- 验证记录（2027-01-01）：参考 `tests/run_tests.py` **742/742**、`tests/tools_cli/run_tooling_tests.py` **46/46**、`tests/x64/run_x64_tests.py` **309/309**、`fmt --check --quiet` 干净；`tests/x64/async_basic.hydro` 与 ARM64 输出一致；`x86_64-windows` 目标构建通过；`tests/compile_fail` 261 个夹具全部命中已登记类别（无 H0900）。
 
 ## 6. 兼容性与诊断
 
@@ -102,8 +131,8 @@
 | 显式类型实参 `::<>` | 2.0 做 | 已实现：函数/枚举构造器/泛型静态方法/Box/Set::new/Map::new（2027-01-01）；其余内建按需补齐 |
 | const 泛型最小集（仅 Int） | 2.0 做 | **已实现并冻结（2027-01-01，§3）**；仅 struct/自由函数/固有 impl，`Int` 非负常量或常量参数；测试见 §3 |
 | 用户 Iterator/IntoIterator | 2.0 先做设计门；实现可 2.0 或 2.x | **设计门已冻结（2027-01-01，§4）；1.5.0 不实现，推迟 2.x** |
-| 基础 async/await + 结构化并发最小集 | 2.0 做（M3）；完整生态 2.x | 待确认 |
-| 关键字策略 | 上下文关键字优先 | where 已按上下文关键字实现；async/await 待定 |
+| 基础 async/await + 结构化并发最小集 | 2.0 做（M3）；完整生态 2.x | **已实现并冻结（2027-01-01，§5）**：`async fn`/`.await`/`Task<T>`/`block_on`/`join_all`/`select`/`cancel`/`timeout`；线程支持 eager task（每任务 2 线程 + 1 ms 轮询） |
+| 关键字策略 | 上下文关键字优先 | where 已按上下文关键字实现；`async` 仅 `async fn`/`unsafe async fn` 前缀识别；`.await` 仅在 async 函数体内识别，其余上下文保持字段访问；`Task`/`TaskResult` 与 `__` 前缀为 prelude 保留名 |
 
 - **`dyn Sub` 继承方法动态派发（新）**：supertrait 方法可在 `dyn Sub` 上调用（含多父 trait、默认方法、Float payload 的转发 thunk）；vtable 布局为自身方法后接父 trait 方法（含传递父 trait，重复祖先去重），方法调用/派发/超类型实现在 arm64 与 x64 两端一致；`tests/run/dyn_supertrait_methods.hydro`。`dyn Sub` → `dyn Super` 向上强转已实现（vtable 头部后附各祖先 trait 的 vtable 指针表，运行时零开销查找并可连续/多父向上强转；`tests/run/dyn_upcast.hydro`、`compile_fail/dyn_upcast_unrelated`）。
 

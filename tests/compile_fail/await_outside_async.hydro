@@ -1,0 +1,9 @@
+async fn f() -> Int {
+    1
+}
+
+fn main() {
+    let t = f()
+    let x = t.await
+    println("{}", x)
+}

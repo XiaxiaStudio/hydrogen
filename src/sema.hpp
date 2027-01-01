@@ -189,6 +189,10 @@ private:
     std::unordered_set<std::string> builtin_funcs_;
     void initBuiltins();
     void registerBuiltinEnums();
+    // `async fn` support: inject the Task prelude and lower async free
+    // functions to regular functions returning Task<T>.
+    void injectTaskPrelude();
+    void lowerAsyncFunctions();
 
     // Utilities
     [[noreturn]] void fail(const SourceLoc& loc, const std::string& msg) const;

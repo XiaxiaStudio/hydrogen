@@ -1,5 +1,7 @@
 #include "sema.hpp"
 
+#include "parser.hpp"
+
 #include <functional>
 #include <limits>
 #include <set>
@@ -23,7 +25,7 @@ void Sema::initBuiltins() {
         "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "floor",
         "ceil", "round", "sin", "cos", "tan", "log", "exp", "args", "env",
         "read_line", "read_file", "write_file", "exit", "clock",
-        "filled_array", "spawn", "channel",
+        "filled_array", "spawn", "channel", "__join_capture",
         "now_ms", "monotonic_ms", "sleep_ms", "exec",
         "read_dir", "is_file", "is_dir", "create_dir_all", "remove_dir_all",
         "cwd", "canonical_path", "self_exe_path", "host_target", "read_stdin",
@@ -360,6 +362,8 @@ SemaResult Sema::run() {
     registerBuiltinEnums();
     registerBuiltinTraits();
     preregisterTraitNames();
+    injectTaskPrelude();
+    lowerAsyncFunctions();
     registerTypes();
     resolveTypeDefinitions();
     validateSetElementTypes();
@@ -374,6 +378,225 @@ SemaResult Sema::run() {
     checkAllBodies();
     flushDeferredTypeBounds();
     return std::move(res_);
+}
+
+
+// ---------------------------------------------------------------------------
+// async/await: Task prelude and async function lowering
+// ---------------------------------------------------------------------------
+
+static TypeExprPtr makeNamedTypeExpr(const std::string& name, const SourceLoc& loc,
+                                     std::vector<TypeExprPtr> args = {}) {
+    auto t = std::make_shared<TypeExpr>();
+    t->kind = TypeExpr::Kind::Named;
+    t->name = name;
+    t->loc = loc;
+    t->args = std::move(args);
+    return t;
+}
+
+static ExprPtr makeGeneratedExpr(Expr::Kind kind, const SourceLoc& loc) {
+    auto e = std::make_shared<Expr>();
+    e->kind = kind;
+    e->loc = loc;
+    return e;
+}
+
+static ExprPtr makeGeneratedIdent(const std::string& name, const SourceLoc& loc) {
+    auto e = makeGeneratedExpr(Expr::Kind::Ident, loc);
+    e->str_value = name;
+    return e;
+}
+
+// Embedded prelude implementing Task<T>, spawn/await helpers and the minimal
+// structured-concurrency combinators on top of the existing thread/Channel
+// runtime plus the internal __join_capture builtin. All prelude functions are
+// generic, so programs that do not use async emit no prelude functions.
+static const char* kTaskPrelude = R"HYDRO(struct Task<T> {
+    __result: Channel<Result<T, String>>,
+    __cancel: Channel<Bool>,
+    __handle: JoinHandle
+}
+
+struct TaskResult<T> {
+    index: Int,
+    result: Result<T, String>
+}
+
+fn __task_spawn<T>(f: fn(Channel<Bool>) -> T) -> Task<T> {
+    let results: Channel<Result<T, String>> = channel()
+    let cancel: Channel<Bool> = channel(1)
+    let handle = spawn(|| {
+        if cancel.len() > 0 {
+            panic("task cancelled")
+        }
+        let value = f(cancel)
+        results.send(Result::Ok(value))
+    })
+    spawn(|| {
+        match __join_capture(handle) {
+            Option::Some(msg) => {
+                results.send(Result::Err(msg))
+            }
+            Option::None => {}
+        }
+    })
+    Task { __result: results, __cancel: cancel, __handle: handle }
+}
+
+fn __wait_result<T>(task: Task<T>) -> Result<T, String> {
+    loop {
+        match task.__result.try_recv() {
+            Option::Some(r) => {
+                return r
+            }
+            Option::None => {}
+        }
+        sleep_ms(1)
+    }
+}
+
+fn __await_check<T>(task: Task<T>, cancel: Channel<Bool>) -> T {
+    loop {
+        if cancel.len() > 0 {
+            task.cancel()
+            panic("task cancelled")
+        }
+        match task.__result.try_recv() {
+            Option::Some(r) => {
+                match r {
+                    Result::Ok(value) => {
+                        return value
+                    }
+                    Result::Err(msg) => {
+                        panic(msg)
+                    }
+                }
+            }
+            Option::None => {}
+        }
+        sleep_ms(1)
+    }
+}
+
+fn block_on<T>(task: Task<T>) -> T {
+    match __wait_result(task) {
+        Result::Ok(value) => value,
+        Result::Err(msg) => panic(msg),
+    }
+}
+
+fn join_all<T>(tasks: Array<Task<T>>) -> Array<Result<T, String>> {
+    var out: Array<Result<T, String>> = []
+    var i = 0
+    while i < tasks.len() {
+        out.push(__wait_result(tasks[i]))
+        i = i + 1
+    }
+    out
+}
+
+fn select<T>(tasks: Array<Task<T>>) -> Option<TaskResult<T>> {
+    if tasks.is_empty() {
+        return Option::None
+    }
+    loop {
+        var i = 0
+        while i < tasks.len() {
+            match tasks[i].__result.try_recv() {
+                Option::Some(r) => {
+                    return Option::Some(TaskResult { index: i, result: r })
+                }
+                Option::None => {}
+            }
+            i = i + 1
+        }
+        sleep_ms(1)
+    }
+}
+
+impl<T> Task<T> {
+    fn cancel(self) {
+        let sent = self.__cancel.try_send(true)
+    }
+
+    fn timeout(self, ms: Int) -> Option<T> {
+        let deadline = monotonic_ms() + ms
+        loop {
+            match self.__result.try_recv() {
+                Option::Some(r) => {
+                    match r {
+                        Result::Ok(value) => {
+                            return Option::Some(value)
+                        }
+                        Result::Err(msg) => {
+                            panic(msg)
+                        }
+                    }
+                }
+                Option::None => {}
+            }
+            if ms > 0 && monotonic_ms() >= deadline {
+                self.__cancel.try_send(true)
+                return Option::None
+            }
+            sleep_ms(1)
+        }
+    }
+}
+)HYDRO";
+
+void Sema::injectTaskPrelude() {
+    for (auto& f : prog_.functions) {
+        if (f && f->name == "__task_spawn" && f->loc.file == "<task-prelude>") return;
+    }
+    Lexer lexer(kTaskPrelude, "<task-prelude>");
+    std::vector<Token> tokens = lexer.tokenize();
+    Parser parser(tokens, "<task-prelude>");
+    Program prelude = parser.parseProgram();
+    // Append the prelude after user declarations so user bodies keep their
+    // historic checking order (and stable type-variable numbering in
+    // diagnostics). Exact-name collisions with prelude symbols are reported
+    // at the prelude declaration.
+    for (auto& s : prelude.structs) prog_.structs.push_back(s);
+    for (auto& im : prelude.impls) prog_.impls.push_back(im);
+    for (auto& f : prelude.functions) prog_.functions.push_back(f);
+}
+
+void Sema::lowerAsyncFunctions() {
+    for (auto& fp : prog_.functions) {
+        FnDecl* fn = fp.get();
+        if (!fn || !fn->is_async || fn->async_ret_type) continue;
+        if (fn->name == "main") fail(fn->loc, "main() cannot be async");
+        if (fn->is_extern) fail(fn->loc, "async functions cannot be extern");
+        if (!fn->body) fail(fn->loc, "async function '" + fn->name + "' needs a body");
+        TypeExprPtr ret = fn->ret_type;
+        if (!ret) ret = makeNamedTypeExpr("Unit", fn->loc);
+
+        auto lam = makeGeneratedExpr(Expr::Kind::Lambda, fn->loc);
+        LambdaParam lp;
+        lp.name = "__cancel";
+        lp.loc = fn->loc;
+        lp.type = makeNamedTypeExpr("Channel", fn->loc,
+                                    {makeNamedTypeExpr("Bool", fn->loc)});
+        lam->lambda_params.push_back(lp);
+        lam->lambda_ret = ret;
+        lam->lambda_is_block = true;
+        lam->block = fn->body;
+
+        auto callee = makeGeneratedIdent("__task_spawn", fn->loc);
+        auto call = makeGeneratedExpr(Expr::Kind::Call, fn->loc);
+        call->a = callee;
+        call->call_type_args.push_back(ret);
+        call->args.push_back(lam);
+        auto outer = std::make_shared<Block>();
+        outer->loc = fn->loc;
+        outer->tail = call;
+
+        fn->async_ret_type = ret;
+        fn->ret_type = makeNamedTypeExpr("Task", fn->loc, {ret});
+        fn->body = outer;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2731,6 +2954,9 @@ void Sema::registerTraits() {
         std::unordered_set<std::string> methodNames;
         for (auto& mp : t->methods) {
             FnDecl* m = mp.get();
+            if (m->is_async) {
+                fail(m->loc, "async methods are not supported yet; use an async free function");
+            }
             if (!m->const_params.empty()) {
                 fail(m->loc, "const generic parameters are not supported on trait methods");
             }
@@ -3268,6 +3494,9 @@ void Sema::registerImpls() {
         info->methods.reserve(d->methods.size());
         for (auto& mp : d->methods) {
             FnDecl* m = mp.get();
+            if (m->is_async) {
+                fail(m->loc, "async methods are not supported yet; use an async free function");
+            }
             if (!m->const_params.empty()) {
                 fail(m->loc, "const generic parameters on methods are not supported yet");
             }
@@ -4380,6 +4609,9 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
             if (rt->kind != TypeKind::Struct || !rt->sdef) {
                 fail(e->loc, "field access '" + e->op + "' requires a struct value, found " +
                                  typeToString(rt));
+            }
+            if (rt->sdef->name == "Task" && e->op == "await") {
+                fail(e->loc, "'.await' is only allowed inside async functions");
             }
             int idx = -1;
             for (size_t i = 0; i < rt->sdef->fields.size(); ++i) {
@@ -7692,6 +7924,12 @@ TypePtr Sema::checkBuiltinCall(const ExprPtr& e, const std::string& name,
         arg(0, makeFunctionType({}, unit()));
         if (anyNever) return makePrimType(TypeKind::Never);
         return makeJoinHandleType();
+    }
+    if (name == "__join_capture") {
+        needArgs(1);
+        arg(0, makeJoinHandleType());
+        if (anyNever) return makePrimType(TypeKind::Never);
+        return opt(strT());
     }
     if (name == "channel") {
         // channel<T>() is unbounded; channel<T>(capacity) is bounded when the

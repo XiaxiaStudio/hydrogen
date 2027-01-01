@@ -1,0 +1,6 @@
+async fn f() -> Int {
+    let x = 5
+    x.await
+}
+
+fn main() {}

@@ -1,0 +1,77 @@
+async fn add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+async fn compute(n: Int) -> Int {
+    var total = 0
+    for i in 0..n {
+        let t = add(i, 1)
+        total = total + t.await
+    }
+    total
+}
+
+async fn id<T>(x: T) -> T {
+    x
+}
+
+async fn const_async<const N: Int>() -> Int {
+    N * 2
+}
+
+async fn greet(name: String) -> String {
+    "hi " + name
+}
+
+async fn early(flag: Bool) -> Int {
+    if flag {
+        return 9
+    }
+    100
+}
+
+async fn sleep_value(ms: Int) -> Int {
+    sleep_ms(ms)
+    7
+}
+
+async fn parent(ms: Int) -> Int {
+    let child = sleep_value(ms)
+    child.await
+}
+
+async fn boom() -> Int {
+    panic("async boom")
+}
+
+fn main() {
+    println("{}", block_on(add(2, 3)))
+    println("{}", block_on(compute(4)))
+    println("{}", block_on(id::<String>("ok")))
+    println("{}", block_on(id(41)))
+    println("{}", block_on(const_async::<6>()))
+    println("{}", block_on(greet("h")))
+    println("{}", block_on(early(true)) + block_on(early(false)))
+    let fast = sleep_value(1)
+    let slow = sleep_value(200)
+    let tasks: Array<Task<Int>> = [slow, fast]
+    match select(tasks) {
+        Option::Some(tr) => {
+            println("selected {} {}", tr.index, tr.result)
+        }
+        Option::None => {
+            println("select none")
+        }
+    }
+    let none: Array<Task<Int>> = []
+    println("{}", select(none))
+    let all = join_all( [sleep_value(1), sleep_value(2)])
+    println("{} {}", all[0], all[1])
+    let t = parent(200)
+    sleep_ms(10)
+    t.cancel()
+    println("{}", join_all( [t])[0])
+    println("{}", sleep_value(1).timeout(1000))
+    println("{}", sleep_value(200).timeout(10))
+    println("{}", join_all( [boom()])[0])
+}

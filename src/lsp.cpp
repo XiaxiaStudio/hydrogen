@@ -889,8 +889,11 @@ std::string typeParamsText(const std::vector<TypeParamDecl>& tps,
     return s;
 }
 
+std::string typeExprDisplay(const TypeExprPtr& te);
+
 std::string fnSignature(const FnDecl* fn, const TypeView& view) {
-    std::string s = "fn " + fn->name + typeParamsText(fn->type_params, fn->const_params) + "(";
+    std::string s = std::string(fn->is_async ? "async " : "") + "fn " + fn->name +
+                    typeParamsText(fn->type_params, fn->const_params) + "(";
     for (size_t i = 0; i < fn->params.size(); ++i) {
         if (i) s += ", ";
         const Param& p = fn->params[i];
@@ -903,7 +906,10 @@ std::string fnSignature(const FnDecl* fn, const TypeView& view) {
         else s += "?";
     }
     s += ")";
-    if (fn->resolved_ret) {
+    if (fn->is_async && fn->async_ret_type) {
+        std::string ret = typeExprDisplay(fn->async_ret_type);
+        if (ret != "Unit" && !ret.empty()) s += " -> " + ret;
+    } else if (fn->resolved_ret) {
         TypePtr rt = pruneType(fn->resolved_ret);
         if (rt && rt->kind != TypeKind::Unit) s += " -> " + view.str(rt);
     }
@@ -1677,7 +1683,8 @@ std::string fnSignatureSubst(const FnDecl* fn, const TypeView& view,
     std::unordered_map<long long, TypePtr> subst;
     for (auto& pt : fn->resolved_params) collectTypeParamSubst(pt, names, subst);
     if (fn->resolved_ret) collectTypeParamSubst(fn->resolved_ret, names, subst);
-    std::string s = "fn " + fn->name + typeParamsText(fn->type_params, fn->const_params) + "(";
+    std::string s = std::string(fn->is_async ? "async " : "") + "fn " + fn->name +
+                    typeParamsText(fn->type_params, fn->const_params) + "(";
     for (size_t i = 0; i < fn->params.size(); ++i) {
         if (i) s += ", ";
         const Param& p = fn->params[i];
@@ -1690,7 +1697,10 @@ std::string fnSignatureSubst(const FnDecl* fn, const TypeView& view,
         else s += "?";
     }
     s += ")";
-    if (fn->resolved_ret) {
+    if (fn->is_async && fn->async_ret_type) {
+        std::string ret = typeExprDisplay(fn->async_ret_type);
+        if (ret != "Unit" && !ret.empty()) s += " -> " + ret;
+    } else if (fn->resolved_ret) {
         TypePtr rt = pruneType(substituteType(fn->resolved_ret, subst));
         if (rt && rt->kind != TypeKind::Unit) s += " -> " + view.str(rt);
     }
@@ -2886,6 +2896,7 @@ Json handleCompletion(const Json& params, std::map<std::string, std::string>& do
         for (auto& fp : prog.functions) {
             const FnDecl* fn = fp.get();
             if (!fn || fn->is_method) continue;
+            if (fn->name.rfind("__", 0) == 0) continue;
             addUniqueEntry(all, fn->name, 3, fnSignature(fn, view));
         }
         for (auto& sp : prog.structs) {

@@ -173,7 +173,7 @@ inline std::vector<Symbol> scanFile(const std::string& path, const std::string& 
             };
             startsItem = kwAt("fn") || kwAt("struct") || kwAt("enum") || kwAt("trait") ||
                          kwAt("const") || kwAt("type") || kwAt("impl") || kwAt("test") ||
-                         kwAt("extern") || kwAt("unsafe");
+                         kwAt("extern") || kwAt("unsafe") || kwAt("async");
         }
         if (!startsItem) {
             flushDoc();
@@ -306,7 +306,9 @@ inline std::vector<Symbol> scanFile(const std::string& path, const std::string& 
             sym.name = (q1 != std::string::npos && q2 != std::string::npos)
                            ? u.substr(q1 + 1, q2 - q1 - 1)
                            : "";
-        } else if (u.rfind("fn ", 0) == 0 || u.rfind("unsafe fn ", 0) == 0 || u == "fn") {
+        } else if (u.rfind("fn ", 0) == 0 || u.rfind("unsafe fn ", 0) == 0 ||
+                   u.rfind("async fn ", 0) == 0 || u.rfind("unsafe async fn ", 0) == 0 ||
+                   u == "fn") {
             sym.name = afterKw("fn ");
             bool inImpl = implDepth >= 0 && crateBraceDepth >= implDepth && !implLabel.empty();
             sym.kind = inImpl ? "method" : "fn";

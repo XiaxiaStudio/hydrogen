@@ -627,10 +627,19 @@ void Parser::parseItem(Program& prog) {
         fn->attrLoc = hooks.loc;
         fn->linkName = attrs.linkName;
     };
+    if (checkIdent("async") && peek(1).kind == TokKind::KwFn) {
+        auto fn = parseFnDecl(true);
+        attachFnAttrs(fn);
+        prog.functions.push_back(fn);
+        return;
+    }
     if (checkIdent("unsafe")) {
-        if (peek(1).kind != TokKind::KwFn) {
+        bool asyncNext = peek(1).kind == TokKind::Ident && peek(1).text == "async" &&
+                         peek(2).kind == TokKind::KwFn;
+        if (peek(1).kind != TokKind::KwFn && !asyncNext) {
             errorHere("expected 'fn' after 'unsafe' at top level "
-                      "(unsafe blocks are expressions: 'unsafe { ... }')");
+                      "(unsafe blocks are expressions: 'unsafe { ... }'; "
+                      "async functions are written 'async fn' or 'unsafe async fn')");
         }
         auto fn = parseFnDecl(true);
         attachFnAttrs(fn);
@@ -760,12 +769,18 @@ FnDeclPtr Parser::parseFnDecl(bool require_body) {
         advance();
         isUnsafe = true;
     }
+    bool isAsync = false;
+    if (checkIdent("async") && peek(1).kind == TokKind::KwFn) {
+        advance();
+        isAsync = true;
+    }
     const Token& kw = expect(TokKind::KwFn);
     const Token& name = expectIdent("function name");
     auto fn = std::make_shared<FnDecl>();
     fn->name = name.text;
     fn->loc = kw.loc;
     fn->is_unsafe = isUnsafe;
+    fn->is_async = isAsync;
     parseGenericParams(fn->type_params, fn->const_params);
     fn->params = parseParams();
     desugarImplTraitParams(fn.get());
@@ -773,6 +788,7 @@ FnDeclPtr Parser::parseFnDecl(bool require_body) {
         fn->ret_type = parseType();
     }
     parseWhereClause(fn->type_params);
+    if (isAsync) ++async_depth_;
     if (require_body) {
         fn->body = parseBlock();
     } else {
@@ -783,6 +799,7 @@ FnDeclPtr Parser::parseFnDecl(bool require_body) {
             errorHere("expected ';' or a newline after trait method signature");
         }
     }
+    if (isAsync) --async_depth_;
     return fn;
 }
 
@@ -1490,7 +1507,23 @@ ExprPtr Parser::parsePostfix() {
         } else if (check(TokKind::Dot)) {
             const Token& dot = advance();
             const Token& name = expectIdent("field or method name");
-            if (exprContinue() && check(TokKind::LParen)) {
+            if (name.text == "await" && async_depth_ > 0 &&
+                !(exprContinue() && check(TokKind::LParen))) {
+                // `.await` is lowered to a call to the internal await helper
+                // with the enclosing async function's cancel channel. Only
+                // treated as await while parsing an async function body;
+                // outside it remains ordinary field/method syntax for 1.x
+                // compatibility.
+                auto call = newExpr(Expr::Kind::Call, dot.loc);
+                auto callee = newExpr(Expr::Kind::Ident, dot.loc);
+                callee->str_value = "__await_check";
+                call->a = callee;
+                call->args.push_back(e);
+                auto cancel = newExpr(Expr::Kind::Ident, dot.loc);
+                cancel->str_value = "__cancel";
+                call->args.push_back(cancel);
+                e = call;
+            } else if (exprContinue() && check(TokKind::LParen)) {
                 auto call = newExpr(Expr::Kind::MethodCall, dot.loc);
                 call->a = e;
                 call->op = name.text;

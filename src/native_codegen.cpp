@@ -7870,6 +7870,19 @@ void NativeCodegen::evalBuiltinCall(const std::string& name, const ExprPtr& e) {
         asm_.bl("h_rt_thread_spawn");
         return;
     }
+    if (name == "__join_capture") {
+        need(1);
+        evalExpr(e->args[0]);
+        asm_.bl("h_rt_thread_join_capture");
+        int errSlot = allocSlot();
+        int hasSlot = allocSlot();
+        stLocal(X0, errSlot);
+        asm_.cmpi(X0, 0);
+        asm_.cset(X1, NE);
+        stLocal(X1, hasSlot);
+        emitOptionFromSlots(concrete(e->type), hasSlot, errSlot);
+        return;
+    }
     if (name == "channel") {
         // channel<T>() = unbounded; channel<T>(capacity) = bounded when the
         // runtime Int capacity is > 0 (h_rt_channel_new_cap validates it).

@@ -1,0 +1,11 @@
+struct S {
+    v: Int
+}
+
+impl S {
+    async fn get(self) -> Int {
+        self.v
+    }
+}
+
+fn main() {}

@@ -1,0 +1,14 @@
+5
+10
+ok
+41
+12
+hi h
+109
+selected 1 Ok(7)
+None
+Ok(7) Ok(7)
+Err(task cancelled)
+Some(7)
+None
+Err(async boom)

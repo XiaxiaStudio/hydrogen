@@ -16,6 +16,8 @@ private:
     int last_line_ = 0;
     int expr_nesting_ = 0;
     int nest_depth_ = 0;
+    // > 0 while parsing the body of an `async fn` (allows `.await`).
+    int async_depth_ = 0;
     static constexpr int kMaxNestDepth = 256;
 
     struct NestGuard {

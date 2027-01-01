@@ -392,6 +392,11 @@ struct FnDecl {
     TypeExprPtr ret_type;  // nullptr means Unit
     BlockPtr body;         // nullptr for trait method signatures
     bool is_unsafe = false;
+    // `async fn` (parser flag; Sema lowers free async functions to regular
+    // functions returning Task<T> and keeps is_async for tooling).
+    bool is_async = false;
+    // Original declared return type of an async function (before lowering).
+    TypeExprPtr async_ret_type;
     // System hook attributes (SPEC §14.7):
     //   `#[panic_handler]`      -> must be `fn(String) -> Never`
     //   `#[global_allocator]`   -> allocator factory `fn() -> T`, T: Allocator

@@ -1,0 +1,13 @@
+async fn boom() -> Int {
+    panic("async boom")
+}
+
+async fn parent() -> Int {
+    let c = boom()
+    c.await
+}
+
+fn main() {
+    println("before")
+    println("{}", block_on(parent()))
+}
