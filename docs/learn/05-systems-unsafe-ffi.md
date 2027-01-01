@@ -209,11 +209,11 @@ fn main() -> Int {
 ```
 
 - `spawn(fn() -> Unit) -> JoinHandle`：启动系统线程；`h.join()` 等待结束。worker 内未捕获的 panic 会被记下，并在 `join()` 时重新抛出（主线程未捕获则退出码 101）。线程栈为 1 MiB，不回收。
-- `Channel<T>`：`let ch: Channel<Int> = channel()`（无界）或 `channel(capacity)`（有界，`capacity > 0`，否则 panic）。类型上下文必须有（上面用变量标注）。`send(x)`、`recv() -> T` 阻塞；`try_send(x) -> Bool`、`try_recv() -> Option<T>` 非阻塞；`close()`（幂等，唤醒等待者，已排队值仍可收）、`is_closed()`、`is_empty()`、`len()`。关闭后 `send`/空队列 `recv` 会 panic；多生产者/多消费者安全，FIFO。队列节点不回收。
+- `Channel<T>`：`let ch: Channel<Int> = channel()`（无界）或 `channel(capacity)`（有界，`capacity > 0`，否则 panic）。类型上下文必须有（上面用变量标注）。`send(x)`、`recv() -> T` 阻塞；`try_send(x) -> Bool`、`try_recv() -> Option<T>` 非阻塞；`close()`（幂等，唤醒等待者，已排队值仍可收）、`is_closed()`、`is_empty()`、`len()`。关闭后 `send`/空队列 `recv` 会 panic；多生产者/多消费者安全，FIFO。队列节点由运行时堆分配，不可达后可被 GC 回收（但 worker 存活期间 GC 不触发）。
 - `Mutex<T>`：`Mutex::new(v)`；`m.lock() -> MutexGuard<T>`、`m.try_lock() -> Option<MutexGuard<T>>`、`m.with(|v| ...) -> T`（加锁、传入负载副本、写回返回值、解锁）。守卫 `g.get()` 返回深克隆、`g.set(v)` 要求 `var g`、`g.unlock()` 释放。`Mutex`/守卫是共享句柄（复制句柄共享同一把锁）；**没有 `Drop`，必须显式 `unlock()`**（或优先用 `with`）。没有 poisoning：worker 持锁时 panic 会直接退出该线程，锁保持锁定；同线程重锁会 panic `cannot lock a Mutex already held by this thread`。
 - 另有 `RwLock<T>`（读/写守卫）、`Condvar`、`Once`、`AtomicBool`/`AtomicU8/U16/U32/U64/Usize` 与 `Ordering`/`fence`（详见 [SPEC §8](../SPEC.md) 与 §14.5）。原子类型是安全操作，不需要 `unsafe`；同步原语与原子在 `aarch64-linux` 和 `x86_64-linux` 可用，`x86_64-windows` 目标明确拒绝。
 - 闭包按值捕获：线程闭包捕获 `ch`/`counter` 等共享句柄或只读值；要更新共享状态请用 `Mutex`/`Channel`/原子，而不是修改捕获变量（编译错误）。H 没有静态可变全局变量。
-- 限制：没有 async/await、`select`、超时、取消或结构化并发；没有 `Drop`/RAII；线程栈由运行时 mmap 分配且不回收，Channel 节点等堆块可被 GC 回收（但 worker 存活期间 GC 不触发）分配且不回收；`JoinHandle` 未 `join` 时线程仍会运行。长时间运行的程序要控制每轮分配（第 6 章）。
+- 限制：没有 async/await、`select`、超时、取消或结构化并发；没有 `Drop`/RAII；线程栈由运行时 mmap 分配且不回收；Channel 节点等堆块由运行时堆分配，可被 GC 回收（但 worker 存活期间 GC 不触发）；`JoinHandle` 未 `join` 时线程仍会运行。长时间运行的程序要控制每轮分配（第 6 章）。
 
 ## 限制与平台速查
 
@@ -226,7 +226,7 @@ fn main() -> Int {
 | 原子类型、`Mutex`/`RwLock`/`Condvar`/`Once` | 支持 | 支持 | 拒绝 |
 | X11/ALSA 窗口与音频 | 支持（需 FFI flags） | 支持（需 FFI flags） | 用 Win32/WinMM（不同 flags） |
 
-其它限制：1.5 起运行时堆带保守标记-清除 GC + 空闲链表（不可达堆块回收；线程栈/区域映射不回收；`raw_alloc` 程序与自定义 `#[global_allocator]` 程序禁用 GC；保守扫描可能保留假阳性）；没有生命周期/别名/空指针运行时检查；没有 GC；没有全局变量；无 `impl Trait`、`where`、supertrait、宏、async、内联汇编、`no_std` freestanding。准确细节以 [README](../../README.md) §8 与 [SPEC](../SPEC.md) 为准；本文档与编译器实测冲突时以 `./build/hydrogen` 为准。
+其它限制：运行时堆带保守标记-清除 GC + 空闲链表（1.2 起；不可达堆块回收；线程栈/区域映射不回收；`raw_alloc` 程序与自定义 `#[global_allocator]` 程序禁用 GC；保守扫描可能保留假阳性）；没有生命周期/别名/空指针运行时检查；没有全局变量；无 `impl Trait`、`where`、supertrait、宏、async、内联汇编、`no_std` freestanding。准确细节以 [README](../../README.md) §8 与 [SPEC](../SPEC.md) 为准；本文档与编译器实测冲突时以 `./build/hydrogen` 为准。
 
 ## 常见错误与坑
 

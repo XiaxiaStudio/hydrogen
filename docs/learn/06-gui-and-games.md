@@ -1,6 +1,6 @@
 # 第 6 章：用纯 H 写 GUI 与游戏
 
-> 目标：理解 `stdlib/gfx` 的两层绘图模型（`Canvas` 与 `GfxCmd`+`gfx_render`），会用无头渲染做确定性像素测试，能按 `examples/gui_demo.hydro` 与 `examples/games/*` 的模式组织帧循环，并知道 bump allocator 下长运行程序的内存注意事项。
+> 目标：理解 `stdlib/gfx` 的两层绘图模型（`Canvas` 与 `GfxCmd`+`gfx_render`），会用无头渲染做确定性像素测试，能按 `examples/gui_demo.hydro` 与 `examples/games/*` 的模式组织帧循环，并知道运行时 GC 与无回收缓冲区下长运行程序的内存注意事项。
 > 预计时间：45–60 分钟。前置：[第 2 章](02-collections-and-strings.md)、[第 5 章](05-systems-unsafe-ffi.md)。
 
 `stdlib/gfx/` 是用纯 H 写的 2D 图形库，没有编译器魔法，也没有第三方依赖（只有可选的 X11/ALSA/Win32 后端用 FFI）。它“无头优先”：先在没有窗口的情况下确定性地渲染、哈希、对比像素，再决定是否打开窗口。完整参考见 [docs/GAME_DEV.md](../GAME_DEV.md)，标准库模块见 [docs/STDLIB.md](../STDLIB.md)。
@@ -189,7 +189,7 @@ fn main() -> Int {
 }
 ```
 
-运行结果：`final_hash=1c766a0eab66f26b`（当前 1.2.0 实测，确定性）。
+运行结果：`final_hash=1c766a0eab66f26b`（1.2.0 与 1.4.25 实测一致，确定性）。
 
 - 该模式要求 `var canvas`（`addr_of_mut` 需要可写位置），并在 `unsafe` 中做指针写；越界写是未定义行为（编译器不做边界检查），请自己保证下标在 `0..w*h` 内、像素格式正确。
 - 不要对 `Array<Bool>` 元素取地址（按位打包，见第 5 章）；`Canvas.pixels` 是 `Array<Int>`，每个元素 8 字节，可以按 `y * w + x` 索引。
@@ -211,7 +211,7 @@ fn main() -> Int {
 - **忘了 FFI flags**：`gui_demo` 和 `examples/games/*` 导入 `backend.hydro`（含 X11/ALSA），即使 `--headless` 也要 `--include stdlib/gfx/x11_min.h --include stdlib/gfx/alsa_min.h --link X11 --link asound`；纯 `gfx.hydro` 程序（如 `13_headless_gfx`、`tests/run/game_*.hydro`）不需要。`--include` 路径相对于当前工作目录，请从仓库根目录运行。
 - **`--out` 目录不存在**：`gui_demo` 打印 `gui_demo: save_png: cannot open file for writing: ...` 并以 1 退出；先 `mkdir -p`。
 - **无显示器时开窗口**：窗口模式打印 `x11: cannot open display ...` 并退出 1；用 `--headless` 做自动检查，交互验证留到桌面环境。
-- **每帧 `gfx_render`/`Canvas` 值操作**：在长运行循环里会持续占用内存（bump allocator 不回收）；窗口模式用命令列表 + `x11_present`，或常驻 `Canvas` + 裸指针；`gfx_render` 留给检查点/无头帧。Linux X11 的 `gui_demo` 路径仍有命令列表分配，见 6.5。
+- **每帧 `gfx_render`/`Canvas` 值操作**：在长运行循环里会持续产生分配（GC 会回收不可达块，但仍有高水位与扫描开销）；窗口模式用命令列表 + `x11_present`，或常驻 `Canvas` + 裸指针；`gfx_render` 留给检查点/无头帧。Linux X11 的 `gui_demo` 路径仍有命令列表分配，见 6.5。
 - **在热循环里格式化字符串/打印**：`println`、`str(...)`、字符串拼接都会分配；把日志移到循环外或采样输出。
 - **文字与图像限制**：内建字体只画 ASCII（非 ASCII 是一个占位字形）；X11 的 `Blit` 回退为逐像素矩形，大图 blit 很慢（XImage 路径待做）；`Array.join`/PNG 编码在大数据量下开销明显。
 - **窗口模式 flags 用错平台**：Windows 目标用 `--include stdlib/gfx/win32_min.h --link kernel32 --link user32 --link gdi32 --link winmm`，不要用 X11/ALSA flags；Windows 交互桌面未在本文档实测，详见 [GAME_DEV §14](../GAME_DEV.md)。

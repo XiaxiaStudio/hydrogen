@@ -115,7 +115,7 @@ fn main() {
 - 泛型约束 `T: Describe` 的调用是**静态分派**：编译器为每个具体 `T` 选择对应实现（单态化），性能与直接调用相同。
 - `dyn Describe` 是 **trait 对象**：具体类型在运行期才确定，方法经 vtable 动态分派。它必须由**期望类型**驱动转换：`let d: dyn Describe = Point { ... }`、`Array<dyn Describe>` 元素、函数参数/返回、结构体字段等；`let d = Point { ... }` 仍然是具体的 `Point`，不是 trait 对象。trait 名本身不能当类型用（`let x: Describe` 报错，要写 `dyn Describe`）。
 - 对象安全（能用作 `dyn Trait` 的条件）：每个方法以 `self` 为第一参数；方法不能是泛型；trait 不能声明关联类型；方法的参数/返回不能提及 `Self`。不满足时会报 `trait ... is not object safe`。`dyn` 上只能调用该 trait 声明的方法，不能调用具体类型的固有/静态方法，也没有向下转型。
-- `dyn Trait` 是堆单元 + vtable，遵循值语义（复制时深克隆负载），可用 `==`/`!=`（两边必须是同一个 `dyn Trait` 类型）和 `{}` 格式化（经负载的格式化；不可打印时输出 `<unprintable>`）。对象单元由 bump allocator 分配、不回收。
+- `dyn Trait` 是堆单元 + vtable，遵循值语义（复制时深克隆负载），可用 `==`/`!=`（两边必须是同一个 `dyn Trait` 类型）和 `{}` 格式化（经负载的格式化；不可打印时输出 `<unprintable>`）。对象单元由运行时堆分配，不可达后由 GC 回收（见 SPEC §11.1）。
 - trait 目前不支持常量、关联函数（无 `self` 的方法）、`impl Trait`、supertrait 或泛型 trait 参数。关联类型与方法级泛型 trait 方法已实现，但只能静态分派（不是对象安全的），详见 [SPEC §7.2](../SPEC.md)。
 
 ## 4.3 闭包与函数值
