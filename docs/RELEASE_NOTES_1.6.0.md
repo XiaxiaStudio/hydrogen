@@ -86,7 +86,12 @@ src/main.hydro:2:18: 错误: [H0200] 类型不匹配：期望 Int，实际为 St
 - **构建**：Linux ARM64 `build/hydrogen` 1.6.0（**4,935,040 B**，sha256 `c92284e08ea93ba4b8f900d69c1cb434deb97a5986deb22dcea6e7edde4e8739`）；MinGW-w64 GCC 14-posix 交叉构建 `build/win/hydrogen.exe` 1.6.0（**8,811,905 B**，sha256 `16b06a47d9a0277c47baf8e119789834edb328a4780927129f810b699037cbee`）。
 - **Windows 云端（winsrv）**：1.6.0 `hydrogen.exe` host 测试 **62/62 通过**（TEMP/TMP 指向已排除的 `C:\H\hydrogen-remote\tmp`）；Windows 上实测 `config list`/`config set lang zh-CN`/`config get` 与 `check --lang zh-CN`：中文标签/消息/help 正常，`--color always` 输出 ANSI；`config` 默认路径为 `%APPDATA%\hydrogen\config.toml` 风格（测试通过 `HYDROGEN_CONFIG` 隔离）。
 - **npm 本地预检**：`npm pack` 生成 `xiaxia212-hydrogen-1.6.0.tgz`（**6,217,272 B**，156 文件，sha256 `21449a63be87347fc982bba211755928575e86b4075ff97e229b1e16a19048b4`，shasum `7f9995cd7d5c87f8d16e6bebf1e6d0a414bf3366`）；包内 `examples/` 42 文件、`stdlib/` 34 文件、`docs/` 74 文件（含 `SETTINGS.md`）。本地安装到 `/tmp/npmtest160` 后 `version`=1.6.0，`check --lang zh-CN` 输出中文诊断正常。
-- **发布**：待 `v1.6.0` 标签发布后回填 CI run、npm 版本/gitHead/shasum/integrity、registry tarball 与 GitHub Release 资产一致性。
+- **CI**：Reference compiler checks run **53164535122**（main，commit `3d76e62`）success（16:16:11Z→16:17:30Z）。
+- **npm-publish**：run **53164823513**（tag `v1.6.0` 触发，16:18:35Z→16:21:01Z，约 2m26s）success；Linux ARM64 + Windows x64 构建、npm 打包、Trusted Publishing + provenance 与 GitHub Release 创建完成。
+- **npm 发布**：`@xiaxia212/hydrogen@1.6.0`（`latest=1.6.0`，provenance）；gitHead `3d76e62babc3735237898ffdac9f46535a099c88`，shasum `77cbc38b9c59725d79dde601b8ce57eac55b7adf`，integrity `sha512-83G7WTmj45rYDmWZmYzYFNKG6DSs7EaAFLV1hXvAuSOZCdRbsMvy+RVUWYzl1On92ZNuXS6YCjcsO5VSNSpafA==`；registry tarball **6,166,027 B**，sha256 `5d7cb38e6bbc47e71991b513fb492df2c4a6465f592c567e62af9b01209707b9`。
+- **GitHub Release**：`v1.6.0` 已创建（非草稿/非预发布，`https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.6.0`），资产 `xiaxia212-hydrogen-1.6.0.tgz`（6,166,027 B，sha256 `5d7cb38e…`，与 npm registry tarball 一致；含 `examples/`、`stdlib/`、`docs/`，无 H 资产）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm160 @xiaxia212/hydrogen@1.6.0` 成功；`hydrogen version` = `Hydrogen (H) 1.6.0`；`examples/hello.hydro` 输出 `Hello, Hydrogen!`；`hydrogen --lang zh-CN check` 输出中文诊断（`错误: [H0200] 类型不匹配：期望 Int，实际为 String`）；包内含 `docs/SETTINGS.md`。
+- 发布后文档回填提交不移动 `v1.6.0` 标签；GitHub Release notes 同步更新为最终版。
 
 ## 已知限制
 

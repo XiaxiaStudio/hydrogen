@@ -10,7 +10,7 @@
 - **CLI/文档/工具**：`printUsage`/`doctor`/`explain` 新增 `settings` 主题；`docs/SETTINGS.md`；`SPEC.md`（v1.6.0 标题、§15.1/§15.2/§15.4/§15.9）、`DIAGNOSTICS.md`、`npm/README.md`；版本同步 1.6.0（5 文件）；H 自举/selfhost 未触碰。
 - **测试**：tooling 新增 15 项（config defaults/path/set-get-list/normalize/unset/invalid/project-override/precedence/default-target/program-args、zh human/json/fallback、color、doctor settings）→ **61/61**；`run_tests.py`、x64、learn、release_check、host_tests 增加用户设置环境隔离（HYDROGEN_CONFIG 指向不存在文件、清除 HYDROGEN_* 变量）。
 - **验证（2027-01-02）**：`release_check.py --skip-build` **18/18**（run_tests **742/742**、tooling **61/61**、learn 13/13、agent_eval 25/25、GC 14+34、x64 309/309、games 38/38 等；fmt 干净）；Linux/Windows 1.6.0 构建成功；winsrv host **62/62** 及 Windows 中文诊断/设置实测通过。
-- **发布记录**：待 `v1.6.0` 标签发布后回填。
+- **发布记录（2027-01-02）**：发布提交/标签 `3d76e62babc3735237898ffdac9f46535a099c88` / `v1.6.0`；Reference compiler checks run **53164535122** success；npm-publish run **53164823513** success（约 2m26s）；npm `@xiaxia212/hydrogen@1.6.0`（latest，provenance，gitHead `3d76e62…`，shasum `77cbc38b…`、integrity `sha512-83G7WTmj45rYDmWZmYzYFNKG6DSs7EaAFLV1hXvAuSOZCdRbsMvy+RVUWYzl1On92ZNuXS6YCjcsO5VSNSpafA==`）；registry tarball 6,166,027 B sha256 `5d7cb38e6bbc47e71991b513fb492df2c4a6465f592c567e62af9b01209707b9`；GitHub Release `v1.6.0` 资产同名/同 sha256；registry 安装验证 version=1.6.0、hello 与 `--lang zh-CN` 诊断正常。
 
 ## 1.5.1 npm 包补全 examples/stdlib/docs（2027-01-01）
 

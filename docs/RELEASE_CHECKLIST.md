@@ -13,7 +13,7 @@
 - [x] 本地全量门禁：`release_check.py --skip-build` **18/18**（run_tests **742/742**、tooling **61/61**（新增 15 项）、learn 13/13、agent_eval 25/25、GC 14+34、x64 309/309、games 38/38 等；fmt 干净）。
 - [x] Windows 云端（winsrv）：1.6.0 `hydrogen.exe` host **62/62**；Windows 上 `config list/set/get` 与 `check --lang zh-CN`、`--color always` 实测通过；host_tests 62/62（TEMP 指向排除目录）。
 - [x] 文档：`docs/SETTINGS.md`、`SPEC.md`（v1.6.0 + §15.1/§15.2/§15.4/§15.9）、`DIAGNOSTICS.md`、`CHANGELOG.md`、`RELEASE_NOTES_1.6.0.md`、`npm/README.md`、`AGENTS.md`、`2.0_PLAN.md`、`ROADMAP.md`、`WINDOWS_HOST.md`、`docs/llm/cheatsheet.md`。
-- [ ] 发布提交/tag `v1.6.0`、reference-checks 与 npm-publish 成功、npm registry/Release 验证与文档回填。
+- [x] 发布提交 `3d76e62` / tag `v1.6.0`；Reference compiler checks run **53164535122** success；npm-publish run **53164823513** success（约 2m26s）；npm `@xiaxia212/hydrogen@1.6.0`（latest+provenance，gitHead `3d76e62…`、shasum `77cbc38b…`、integrity `sha512-83G7WTmj45rYDmWZmYzYFNKG6DSs7EaAFLV1hXvAuSOZCdRbsMvy+RVUWYzl1On92ZNuXS6YCjcsO5VSNSpafA==`）；registry tarball 6,166,027 B sha256 `5d7cb38e6bbc47e71991b513fb492df2c4a6465f592c567e62af9b01209707b9` 与 GitHub Release 资产一致；registry 安装后 version=1.6.0、hello、中文诊断与 `docs/SETTINGS.md` 验证通过。
 
 ## 1.5.1 npm 包补全 examples/stdlib/docs（2027-01-01）
 
