@@ -89,6 +89,19 @@ fn append_utf8(out: String, cp: Int) -> String {
     return r
 }
 
+// Balanced concatenation of string parts (avoids O(n^2) repeated copies for
+// large string literals with many escape sequences).
+fn lex_join_parts(parts: Array<String>, lo: Int, hi: Int) -> String {
+    if hi - lo <= 0 {
+        return ""
+    }
+    if hi - lo == 1 {
+        return parts[lo]
+    }
+    let mid = lo + (hi - lo) / 2
+    return lex_join_parts(parts, lo, mid) + lex_join_parts(parts, mid, hi)
+}
+
 fn keyword_kind(s: String) -> TokKind {
     match s {
         "fn" => TokKind::KwFn,
@@ -368,7 +381,8 @@ fn tokenize(source: String) -> LexResult {
         } else if c == "\"" {
             pos += 1
             col += 1
-            var text = ""
+            var parts: Array<String> = []
+            var seg_start = pos
             var done = false
             while !done {
                 if pos >= n {
@@ -376,6 +390,9 @@ fn tokenize(source: String) -> LexResult {
                 }
                 let ch = source[pos]
                 if ch == "\"" {
+                    if pos > seg_start {
+                        parts.push(source.slice(seg_start, pos))
+                    }
                     pos += 1
                     col += 1
                     done = true
@@ -385,10 +402,12 @@ fn tokenize(source: String) -> LexResult {
                     col = 1
                     return lex_error(tokens, tline, tcol, "unterminated string literal")
                 } else if ch != "\\" {
-                    text += ch
                     pos += 1
                     col += 1
                 } else {
+                    if pos > seg_start {
+                        parts.push(source.slice(seg_start, pos))
+                    }
                     pos += 1
                     col += 1
                     if pos >= n {
@@ -403,19 +422,19 @@ fn tokenize(source: String) -> LexResult {
                         col += 1
                     }
                     if e == "n" {
-                        text += "\n"
+                        parts.push("\n")
                     } else if e == "t" {
-                        text += "\t"
+                        parts.push("\t")
                     } else if e == "r" {
-                        text += "\r"
+                        parts.push("\r")
                     } else if e == "0" {
-                        text += "\0"
+                        parts.push("\0")
                     } else if e == "\\" {
-                        text += "\\"
+                        parts.push("\\")
                     } else if e == "\"" {
-                        text += "\""
+                        parts.push("\"")
                     } else if e == "'" {
-                        text += "'"
+                        parts.push("'")
                     } else if e == "x" {
                         let h1 = hex_val(peek_at(source, pos, 0))
                         let h2 = hex_val(peek_at(source, pos, 1))
@@ -424,7 +443,7 @@ fn tokenize(source: String) -> LexResult {
                         }
                         pos += 2
                         col += 2
-                        text += BYTE_CHARS[ (h1 << 4) | h2]
+                        parts.push(BYTE_CHARS[ (h1 << 4) | h2])
                     } else if e == "u" {
                         if peek_at(source, pos, 0) != "{" {
                             return lex_error(tokens, line, col, "expected '{' after \\u")
@@ -451,12 +470,14 @@ fn tokenize(source: String) -> LexResult {
                         }
                         pos += 1
                         col += 1
-                        text = append_utf8(text, cp)
+                        parts.push(append_utf8("", cp))
                     } else {
                         return lex_error(tokens, line, col, "unknown escape sequence \\" + e)
                     }
+                    seg_start = pos
                 }
             }
+            let text = lex_join_parts(parts, 0, parts.len())
             tokens.push(Token {
                     kind: TokKind::StringLit,
                     text: text,
