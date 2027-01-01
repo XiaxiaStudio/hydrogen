@@ -219,6 +219,13 @@ impl Greeter for Point {
     // greet 可省略，使用默认实现
 }
 
+trait Convert<T> {                  // 泛型 trait：参数可用于方法/关联类型/默认方法
+    fn convert(self) -> T
+}
+impl Convert<Int> for Point { fn convert(self) -> Int { self.x } }
+impl Convert<String> for Point { fn convert(self) -> String { "point" } }
+fn to_int<T: Convert<Int>>(x: T) -> Int { x.convert() }
+
 trait Container {
     type Item;
     type Key: Show;                 // 关联类型可带 trait 约束
@@ -243,14 +250,15 @@ impl<T: Show> Container for Boxed<T> {
 - 实例方法和静态方法都可以带自身泛型参数（`impl<T> Wrapper<T> { fn map<U>(...) }`）；trait 声明与 trait 实现中的方法也可以带方法级泛型参数（`fn map<U: Show>(...)`），调用时从实参/期望类型推断类型实参（见 §7.2）。
 - 每个类型的方法名不能重复（跨多个 impl 也如此）。
 - 静态方法名不能与枚举变体名冲突。
-- trait 方法必须带 `self`；不支持泛型 trait 参数（`trait T<X>`）、`impl Trait` 与 trait 关联函数。trait 可声明关联类型与泛型 trait 方法（见 §7.2）；带关联类型或泛型方法的 trait 不是对象安全的，不能用作 `dyn Trait`（见 §7.1）。
+- trait 方法必须带 `self`；trait 不能声明关联函数（无 `self` 的方法）。trait 可声明关联类型、方法级泛型参数与 trait 级泛型参数（`trait Convert<T> { ... }`，见 §6/§7.2）；带关联类型或泛型方法的 trait 不是对象安全的，不能用作 `dyn Trait`（见 §7.1）。泛型 trait（`trait T<X>`）与带泛型实参的 supertrait 冻结为不能作为 `dyn` trait object（对象安全诊断），但可正常用于静态分派。
 - trait 方法可以只写签名（必须由每个实现提供），也可以带函数体（默认方法）。实现可以省略带默认体的方法，也可以提供同名方法覆盖它；覆盖方法的签名必须与 trait 声明一致。缺少没有默认体的方法仍报错。
 - 默认方法体可访问 `self`、调用同一 trait 的其他方法（默认方法或必须实现的方法）、使用参数/返回类型以及 `Self`（表示实现类型）；默认方法体在 trait 自身的抽象 `Self` 上做类型检查，不能访问具体实现的字段或固有方法。
 - 省略默认方法时，语义分析会按每个 impl 的目标类型替换 `Self` 与 impl 泛型参数，为该 impl 生成默认方法的副本，其分派与代码生成方式与普通 trait 实现方法相同；默认方法的调用点解析（包括 `T: Trait` 泛型约束上的调用）与 trait 声明方法一致。
 - trait 实现中的方法必须与 trait 声明签名一致（含方法级类型参数的数量；对应类型参数必须保留 trait 声明的全部约束），且不能多出方法。
 - trait 实现必须为 trait 声明的每个关联类型提供绑定（`type Item = Int;`），不能缺失、重复或绑定 trait 未声明的关联类型；绑定类型必须满足关联类型声明的 trait 约束（如 `type Item: Show;`）。绑定类型中可使用 `Self`、impl 泛型参数与其他关联类型（如 `type Left = Self::Right;`）；递归的关联类型定义报错。
 - trait 实现自身可带泛型参数和约束；trait 实现中的方法可带方法级类型参数，数量和位置必须与 trait 声明一致（实现可增加额外约束，但必须保留 trait 声明的约束）。
-- 一个 trait 对同一个类型定义只能实现一次（包括泛型实现，例如 `impl<T> Show for Wrapper<T>` 后不能再为 `Wrapper<Int>` 单独实现）。
+- 泛型 trait 的实现写作 `impl Convert<Int> for Foo { ... }` 或 `impl<T> Convert<T> for Foo<T> { ... }`；trait 实参数量必须与声明一致，实参必须满足 trait 参数的约束。方法签名按 `Self` 与 trait 实参代入后与 trait 声明比较。
+- trait 实参不相交时，同一 trait 可对同一类型多次实现（例如 `impl Convert<Int> for Foo` 与 `impl Convert<String> for Foo` 可共存；`Foo` 上 `x.convert()` 按期望类型消歧）；若目标类型与 trait 实参重叠（包括泛型实现覆盖具体实参，如 `impl<T> Convert<T> for Foo` 与 `impl Convert<Int> for Foo`）则报 `trait 'Convert<Int>' is already implemented for 'Foo'`。非泛型 trait 维持既有规则：对同一个类型定义只能实现一次。
 - trait 实现目标可以是结构体、枚举、原始类型（`Int`/`Float`/`Bool`/`String`），或内建 `Box<T>`（如 `impl<T: Show> Show for Box<T>`）；同一 trait 对内建 `Box` 只能有一个实现（通常写成泛型实现）。内建 `Box<T>` 不支持用户编写固有 `impl Box<T>`（`Box` 仅提供内建 `get`/`set`；需要额外方法时可实现 trait）。
 
 ### 4.6 类型别名与常量
@@ -526,14 +534,15 @@ match value {
 
 - 泛型参数可出现在 `fn`、`struct`、`enum`、`impl` 和实例方法上。
 - trait 方法可声明方法级泛型参数（`fn map<U: Show>(...)`）；trait 实现中的同名方法必须带相同数量的方法级类型参数并保留 trait 声明的约束（见 §7.2）。
+- trait 本身可声明类型参数（`trait Convert<T> { fn convert(self) -> T; }`，可带约束 `trait Convert<T: Show>`）；参数在 trait 方法签名、关联类型、默认方法体与 supertrait 实参中可见（见 §7.2）。
 - 形式：`<T, U: Trait1 + Trait2>`。
-- 结构体/枚举的类型参数不允许 trait 约束（编译错误）。
+- 结构体/枚举的类型参数可带 trait 约束（`struct Pair<T: Show, U: Show>`；1.4.26 起支持，实例化时检查）。
 - 类型实参通过实参和期望类型推断；无法推断时报错。
-- 没有显式类型实参语法（如 `foo::<Int>()`）。
+- 显式类型实参以 `::<...>` 提供（如 `foo::<Int>()`、`Option::<Int>::Some(1)`、`Type::<T>::assoc(...)`、`Box::<T>::new(x)`；1.4.26 起支持自由函数/枚举构造器/泛型静态方法与 Box）。
 - 泛型函数作为值使用时必须有函数类型上下文。
 - 泛型方法调用：接收者绑定 impl 的类型参数，方法自身类型参数从参数/期望类型推断。
 - 泛型静态方法：impl 类型参数和方法类型参数都必须能从参数/期望类型推断；否则报错。
-- 类型参数约束在调用点检查；trait 实现的约束（如 `impl<T: Show> Show for Box<T>`）在 trait 匹配时检查。
+- 类型参数约束在调用点检查（bound 中可写泛型 trait 实参，如 `T: Convert<Int>`、`where T: Convert<Int>`；缺/多实参报 `trait 'X' expects N type argument(s), got M`）；trait 实现的约束（如 `impl<T: Show> Show for Box<T>`）在 trait 匹配时检查；泛型 trait 的参数约束（`trait Convert<T: Show>`）在 impl 注册后检查其实参。
 - 关联类型投影（`Self::Item`、`T::Item`、`<T as Container>::Item`、`Wrap::Item`）是类型层面的表达式：`T::Item` 要求 `T` 带有声明 `Item` 的 trait 约束；具体基类型的投影在类型检查时归一化为匹配 impl 的绑定类型（见 §7.2）。投影可出现在函数/方法签名、结构体/枚举字段、类型别名、局部标注与泛型实参中。
 
 ---
@@ -542,13 +551,14 @@ match value {
 
 - trait 方法声明可以只写签名（必须实现）或带默认方法体（实现可省略或覆盖）。
 - trait 方法可带方法级泛型参数（`fn map<U: Show>(...)`），trait 可声明关联类型（`type Item;`）；二者都只支持静态分派/单态化，不能用于 `dyn Trait`（见 §7.1 与 §7.2）。
+- trait 可声明泛型参数（`trait Convert<T>`）；`impl Convert<Int> for Foo`、`T: Convert<Int>`、`where T: Convert<Int>`、supertrait `trait Sub: Convert<Int>` 与 `impl Trait` 参数（`fn f(x: impl Convert<Int>)`）均可写实参；分派保持静态单态化。trait 实参用于匹配 impl 与方法签名代入（见 §7.2）；`dyn` 泛型 trait 被冻结为拒绝（见 §7.1）。
 - 默认方法体可调用同 trait 的其他方法（含其他默认方法）以及 `Self`；默认方法在 `Self` 抽象类型上独立检查，因此不能依赖某个实现的字段或固有方法。
 - 省略的默认方法会按 impl 目标替换 `Self`/impl 泛型后参与静态分派与代码生成，覆盖的方法优先于默认实现。
 - 方法调用解析：
-  1. 接收者为类型参数：在其约束 trait 中查找方法（含方法级泛型参数）；接收者为关联类型投影（如 `T::Item`）：在其关联类型的 trait 约束中查找方法；
+  1. 接收者为类型参数：在其约束 trait 中按 bound 的 trait 实参代入方法签名（含方法级泛型参数）；接收者为关联类型投影（如 `T::Item`）：在其关联类型的 trait 约束中查找方法；
   2. 接收者为用户结构体/枚举：先找固有方法，再找 trait 实现；
   3. 接收者为原始类型：先找内建数值/布尔/字符串方法（如果存在），再找 trait 实现；
-  4. 多个 trait 提供同名方法且无法区分时，报歧义错误。
+  4. 多个 trait/impl 提供同名方法时按期望返回类型唯一消歧（如 `let n: Int = x.convert()` 在 `impl Convert<Int> for Foo` 与 `impl Convert<String> for Foo` 间选择前者）；无法唯一确定时报歧义错误（`ambiguous trait method 'convert' for type 'Foo' (implemented by traits ...); add a type annotation to select one`）。
 - 除 `dyn Trait` 外，分派是静态的：`show_twice<T: Show>(x)` 在实例化时选择 `T` 的 `Show` 实现；`dyn Trait` 的 trait 对象分派见 §7.1。
 - `impl Show for Point` 的方法（以及默认方法体）可通过 `dyn Show` 动态调用（见 §7.1）；`dyn Trait` 上只能调用该 trait 声明的方法。
 - 内建方法名优先于同名 trait 方法（例如 `String.len` 优先于 `impl SomeTrait for String { fn len... }`）。
@@ -609,7 +619,7 @@ match value {
 **对象安全（object safety）**
 
 - trait 声明本身的要求（所有 trait 一致，与是否用作 `dyn` 无关）：
-  - 不支持泛型 trait 参数：`trait T<X>` 报 `generic traits are not supported yet`。
+  - trait 可声明泛型参数（`trait T<X>`）并用于静态分派（见 §7.2），但泛型 trait 不能用作 `dyn Trait`：`dyn T<Int>` 报 `trait 'T' is not object safe: generic traits cannot be used as trait objects; use a generic type parameter with a trait bound instead`（`dyn T` 缺实参先报 `trait 'T' expects 1 type argument, got 0`）；带泛型实参的 supertrait 同样使 `dyn Sub` 被拒绝（`... generic supertrait 'Convert<Int>' cannot be used in a trait object ...`）；`-> impl T<Int>` 返回位置同样拒绝（`impl Trait` 参数位置是匿名类型参数，不受限）。
   - 每个方法必须以 `self` 为第一个参数（trait 方法不能是关联函数/静态方法）：`fn f()` 报 `trait method 'f' must take self as its first parameter`。
   - trait 可声明关联类型与泛型方法（静态分派合法），但含这些声明的 trait 用作 `dyn Trait` 时不是对象安全：
     - 含关联类型：`dyn Container` 报 `trait 'Container' is not object safe: trait declares associated type 'Item'; associated types are not supported in trait objects`。
@@ -624,7 +634,7 @@ match value {
 **限制（ARM64 原生后端）**
 
 - `dyn Trait` 在 ARM64、x86-64 Linux 与 x86-64 Windows 原生后端实现；x64 的对象安全诊断、vtable 动态分派、值语义深克隆、动态相等/格式化见 docs/X64_BACKEND.md §20。
-- 不支持：泛型 trait 参数（`trait T<X>`）、带关联类型或泛型方法的 trait 用作 `dyn Trait`（对象安全诊断）、supertrait/向上转换（`dyn Sub` 不能当 `dyn Super`）、`impl Trait`、把 `dyn Trait` 作为 Map 键或排序、无期望类型标注的隐式推导、trait 方法与 `self` 之外使用 `Self` 的方法、通过 `dyn` 调用固有/静态/mutating 方法、`dyn Trait` 作为 `impl` 目标。
+- 不支持：泛型 trait/带泛型实参的 supertrait 用作 `dyn Trait`（对象安全诊断，冻结为拒绝；静态分派与 `impl Trait` 参数可用）、带关联类型或泛型方法的 trait 用作 `dyn Trait`（对象安全诊断）、把 `dyn Trait` 作为 Map 键或排序、无期望类型标注的隐式推导、trait 方法与 `self` 之外使用 `Self` 的方法、通过 `dyn` 调用固有/静态/mutating 方法、`dyn Trait` 作为 `impl` 目标。
 - trait 对象单元与 vtable 由运行时堆分配（同 `Box`/闭包等；不可达时由 GC 回收，见 §11.1）；`var d = ...; d = ...` 旧对象在不可达后可被回收。
 - 对象只按 trait 声明的 vtable 槽分派，不提供 `dyn Trait` 到具体类型的向下转换；`Box<dyn Trait>` 只能通过 `get()`/`set()` 整体读写负载。
 
@@ -698,7 +708,7 @@ impl<T: Show> Container for Boxed<T> {
 - 绑定类型中可用 `Self`、impl 的泛型参数与其他关联类型（如 `type Left = Self::Right;`）；类型可为泛型参数（`type Item = T;`，此时 `impl<T: Show> Container for Boxed<T>` 必须满足关联类型约束）。
 - 关联类型约束在全部 impl 注册后检查：`type Item: Show;` 而绑定类型不实现 `Show` 时报 `type 'Int' does not implement trait 'Show' required by associated type 'Item' of trait 'Container'`。
 - 递归关联类型定义（`type Item = Self::Item;`、`type Item = Array<Self::Item>;`、互递归绑定）报 `recursive associated type 'Item' of trait 'Container' for type 'Wrap'`。
-- 关联类型没有默认值（`type Item = Int;` 仅允许在 trait impl 中）；不支持 `where` 子句、关联类型等式约束或泛型 trait 参数（`trait T<X>`）。
+- trait 可声明关联类型默认值（`type Item = Int;`，impl 省略绑定时继承）；支持声明级 `where` 子句与泛型 trait 参数（`trait Convert<T>`）。泛型 trait 的关联类型与投影：未限定 `Foo::Out` 需要唯一匹配 impl，否则报歧义；限定 `<Foo as Convert<Int>>::Out` 按实参选 impl；impl 绑定/默认类型中 `Self` 与 trait 参数按实参代入（见 §4.5 与 [SPEC_2.0_DELTA.md](SPEC_2.0_DELTA.md) §8）。
 
 **投影类型与归一化**
 

@@ -1,0 +1,19 @@
+trait Convert<T> {
+    fn convert(self) -> T;
+}
+
+trait Sub: Convert<Int> {
+    fn sub(self) -> Int;
+}
+
+struct A {
+    v: Int,
+}
+
+impl Sub for A {
+    fn sub(self) -> Int {
+        self.v
+    }
+}
+
+fn main() {}

@@ -254,17 +254,26 @@ TypePtr makePointerType(const TypePtr& pointee, bool isMut) {
     return t;
 }
 
-TypePtr makeDynType(TraitDecl* trait) {
+TypePtr makeDynType(TraitDecl* trait, const std::vector<TypePtr>& args) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Dyn;
     t->tdef = trait;
+    t->args = args;
     return t;
 }
 
 TypePtr makeProjectionType(const TypePtr& base, TraitDecl* trait,
                            const std::string& assocName, int assocIndex,
-                           const std::vector<TraitDecl*>& bounds,
+                           const std::vector<TraitRef>& bounds,
                            const SourceLoc& loc) {
+    return makeProjectionType(base, trait, assocName, assocIndex, bounds, loc, {});
+}
+
+TypePtr makeProjectionType(const TypePtr& base, TraitDecl* trait,
+                           const std::string& assocName, int assocIndex,
+                           const std::vector<TraitRef>& bounds,
+                           const SourceLoc& loc,
+                           const std::vector<TypePtr>& traitArgs) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Projection;
     t->base = base;
@@ -272,8 +281,22 @@ TypePtr makeProjectionType(const TypePtr& base, TraitDecl* trait,
     t->assoc_name = assocName;
     t->assoc_index = assocIndex;
     t->bounds = bounds;
+    t->trait_args = traitArgs;
     t->loc = loc;
     return t;
+}
+
+std::string traitRefToString(const TraitRef& ref) {
+    std::string out = ref.trait ? ref.trait->name : std::string("<trait>");
+    if (!ref.args.empty()) {
+        out += "<";
+        for (size_t i = 0; i < ref.args.size(); ++i) {
+            if (i) out += ", ";
+            out += typeToString(ref.args[i]);
+        }
+        out += ">";
+    }
+    return out;
 }
 
 TypePtr pruneType(const TypePtr& t) {
@@ -305,6 +328,9 @@ bool containsUnboundTypeVar(const TypePtr& tIn) {
         if (containsUnboundTypeVar(t->ret)) return true;
     }
     if (t->kind == TypeKind::Projection && containsUnboundTypeVar(t->base)) return true;
+    if (t->kind == TypeKind::Dyn) {
+        for (auto& a : t->args) if (containsUnboundTypeVar(a)) return true;
+    }
     return false;
 }
 
@@ -326,6 +352,9 @@ bool typeHasTypeParam(const TypePtr& tIn) {
         if (typeHasTypeParam(t->ret)) return true;
     }
     if (t->kind == TypeKind::Projection && typeHasTypeParam(t->base)) return true;
+    if (t->kind == TypeKind::Dyn) {
+        for (auto& a : t->args) if (typeHasTypeParam(a)) return true;
+    }
     return false;
 }
 
@@ -363,8 +392,12 @@ std::string typeToString(const TypePtr& tIn) {
         case TypeKind::Ordering: return "Ordering";
         case TypeKind::Json: return "Json";
         case TypeKind::Dyn:
-            if (t->impl_trait && t->tdef) return "impl " + t->tdef->name;
-            return "dyn " + (t->tdef ? t->tdef->name : std::string("<trait>"));
+        {
+            std::string base = (t->impl_trait && t->tdef) ? "impl " : "dyn ";
+            std::string name = t->tdef ? t->tdef->name : std::string("<trait>");
+            if (!t->args.empty()) name += typeArgsToString(t->args);
+            return base + name;
+        }
         case TypeKind::Projection: {
             std::string b = t->base ? typeToString(t->base) : std::string("<unknown>");
             return b + "::" + t->assoc_name;
@@ -461,9 +494,25 @@ TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, T
         }
         case TypeKind::Projection: {
             TypePtr base = substituteType(t->base, subst);
-            if (base == t->base) return t;
+            std::vector<TypePtr> traitArgs;
+            bool argsChanged = false;
+            for (auto& a : t->trait_args) {
+                TypePtr na = substituteType(a, subst);
+                if (na != a) argsChanged = true;
+                traitArgs.push_back(na);
+            }
+            if (base == t->base && !argsChanged) return t;
             return makeProjectionType(base, t->tdef, t->assoc_name, t->assoc_index,
-                                      t->bounds, t->loc);
+                                      t->bounds, t->loc, traitArgs);
+        }
+        case TypeKind::Dyn: {
+            if (t->args.empty()) return t;
+            std::vector<TypePtr> args;
+            args.reserve(t->args.size());
+            for (auto& a : t->args) args.push_back(substituteType(a, subst));
+            TypePtr out = makeDynType(t->tdef, args);
+            out->impl_trait = t->impl_trait;
+            return out;
         }
         default:
             return t;

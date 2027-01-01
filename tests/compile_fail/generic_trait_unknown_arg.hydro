@@ -1,0 +1,15 @@
+trait Convert<T> {
+    fn convert(self) -> T;
+}
+
+struct A {
+    v: Int,
+}
+
+impl Convert<Nope> for A {
+    fn convert(self) -> Int {
+        self.v
+    }
+}
+
+fn main() {}

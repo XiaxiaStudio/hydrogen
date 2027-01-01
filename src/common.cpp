@@ -182,7 +182,7 @@ DiagnosticInfo classifyDiagnostic(const std::string& message) {
     } else if (hasSub(m, "no method") || hasSub(m, "has no method") ||
                hasSub(m, "no field") || hasSub(m, "has no field") ||
                hasSub(m, "missing field") || hasSub(m, "no associated") ||
-               hasSub(m, "has no associated")) {
+               hasSub(m, "has no associated") || hasSub(m, "ambiguous associated type")) {
         code = "H0301";
     } else if (hasSub(m, "duplicate") || hasSub(m, "already defined") ||
                hasSub(m, "already implemented") || hasSub(m, "redefin") ||

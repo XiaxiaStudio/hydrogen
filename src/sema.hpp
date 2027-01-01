@@ -30,6 +30,10 @@ struct ImplInfo {
     TypePtr target;
     bool is_trait = false;
     TraitDecl* trait = nullptr;
+    // Resolved generic trait arguments from `impl Convert<Int> for Foo`
+    // (empty for non-generic traits and inherent impls). May reference this
+    // impl's type parameters.
+    std::vector<TypePtr> trait_args;
     int owner_id = -1;
     int type_param_count = 0;
     std::vector<TypePtr> type_params;
@@ -174,6 +178,10 @@ private:
     // the concrete impl target implements several traits declaring the same
     // associated type name.
     TraitDecl* current_trait_ctx_ = nullptr;
+    // Generic trait arguments of the impl currently being resolved
+    // (`impl Convert<Int> for Foo` => [Int]); used to bind `Self::Assoc`
+    // projections in generic trait impls.
+    std::vector<TypePtr> current_trait_args_;
 
     // Builtins
     std::unordered_set<std::string> builtin_funcs_;
@@ -223,6 +231,44 @@ private:
     bool matchTypePattern(const TypePtr& pattern, const TypePtr& concrete,
                           std::unordered_map<long long, TypePtr>& binds);
 
+    // Generic trait references (`Trait`, `Trait<Int>`).
+    // Resolve a bound declaration (name + syntax type arguments) in `tparams`,
+    // validate the trait exists and the argument count matches the trait's
+    // declared generic parameters. `unknownContext` is appended to the
+    // "unknown trait 'X'" diagnostic (e.g. "in bound of type parameter 'T'").
+    TraitRef resolveTraitRef(const std::string& name,
+                             const std::vector<TypeExprPtr>& argExprs,
+                             const std::unordered_map<std::string, TypePtr>& tparams,
+                             const SourceLoc& loc,
+                             const std::string& unknownContext = "");
+    std::vector<TraitRef> resolveTraitBounds(
+        const std::vector<TraitBoundDecl>& bounds,
+        const std::unordered_map<std::string, TypePtr>& tparams,
+        const std::string& unknownContext = "");
+    // Substitute a trait's own parameters (Self at index 0 and generic
+    // parameters at 1..N) inside a trait reference.
+    TraitRef substituteTraitRef(const TraitRef& ref, TraitDecl* owner,
+                                const std::vector<TypePtr>& args,
+                                const TypePtr& selfType);
+    std::vector<TraitRef> substituteTraitRefs(const std::vector<TraitRef>& refs,
+                                              TraitDecl* owner,
+                                              const std::vector<TypePtr>& args,
+                                              const TypePtr& selfType);
+    // True when the concrete type argument `arg` satisfies the declared
+    // bounds of `trait`'s generic parameter `index` (0-based over type_params).
+    void checkTraitArgBounds(TraitDecl* trait, const std::vector<TypePtr>& args,
+                             const SourceLoc& loc, const std::string& what);
+    // Rewrite the generic arguments of a resolved trait reference with a
+    // type-parameter substitution map.
+    TraitRef substTraitRefArgs(const TraitRef& ref,
+                               const std::unordered_map<long long, TypePtr>& subst);
+    // True when `concrete` implements the given trait instantiation.
+    bool typeImplementsTrait(const TypePtr& concrete, const TraitRef& ref);
+    bool typeImplementsTrait(const TypePtr& concrete, TraitDecl* trait);
+    // True when two trait argument lists are equal (normalized structural
+    // equality, no inference). Used for bound de-duplication and impl lookup.
+    bool traitArgsEqual(const std::vector<TypePtr>& a, const std::vector<TypePtr>& b);
+
     // Associated types
     AssocTypeDecl* findAssocType(TraitDecl* trait, const std::string& name,
                                  int* indexOut = nullptr) const;
@@ -244,8 +290,10 @@ private:
     void registerTraits();
     // Add a trait bound plus all of its (transitive) supertraits, avoiding
     // duplicates.
-    void addTraitToBounds(std::vector<TraitDecl*>& bounds, TraitDecl* trait);
-    void addTraitToTypeBounds(const TypePtr& type, TraitDecl* trait);
+    void addTraitToBounds(std::vector<TraitRef>& bounds, const TraitRef& ref,
+                          const TypePtr& selfType);
+    void addTraitToTypeBounds(const TypePtr& type, const TraitRef& ref,
+                              const TypePtr& selfType = nullptr);
     void deferTypeBoundCheck(const std::vector<TypeParamDecl>& params,
                              const std::vector<TypePtr>& args, const SourceLoc& loc);
     void checkTypeParamBoundsNow(const std::vector<TypeParamDecl>& params,
@@ -274,10 +322,10 @@ private:
     void checkTraitBounds(const std::vector<TypePtr>& typeParams,
                           const std::vector<TypePtr>& typeArgs,
                           const SourceLoc& loc);
-    bool typeImplementsTrait(const TypePtr& concrete, TraitDecl* trait);
     void checkObjectSafety(TraitDecl* trait, const SourceLoc& loc);
     ImplInfo* findTraitImplForMethod(const TypePtr& receiver, const std::string& method,
-                                     TraitDecl** outTrait, const SourceLoc& loc);
+                                     TraitDecl** outTrait, const SourceLoc& loc,
+                                     const TypePtr& expected = nullptr);
 
     // Scopes
     void pushScope();

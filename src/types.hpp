@@ -9,6 +9,15 @@ struct TraitDecl;
 struct Type;
 using TypePtr = std::shared_ptr<Type>;
 
+// A resolved trait reference: a trait declaration plus its generic type
+// arguments (`Trait` or `Trait<Int, String>`). Used for type-parameter
+// bounds, associated-type bounds, supertraits and resolved `dyn Trait<...>`
+// types. Non-generic traits have an empty `args` vector.
+struct TraitRef {
+    TraitDecl* trait = nullptr;
+    std::vector<TypePtr> args;
+};
+
 struct TypeVarInfo {
     TypePtr binding;
 };
@@ -77,7 +86,7 @@ struct Type {
     int owner_id = -1;
     int index = -1;
     std::string name;
-    std::vector<TraitDecl*> bounds;
+    std::vector<TraitRef> bounds;
 
     // TypeVar
     int var_id = -1;
@@ -101,6 +110,9 @@ struct Type {
     TypePtr base;
     std::string assoc_name;
     int assoc_index = -1;
+    // Trait type arguments for an associated type projection
+    // (`<T as Container<Int>>::Item`, `T::Item` via `T: Container<Int>`).
+    std::vector<TypePtr> trait_args;
     SourceLoc loc;
 };
 
@@ -132,11 +144,18 @@ const char* atomicKindName(AtomicKind kind);
 bool atomicKindFromName(const std::string& name, AtomicKind* out);
 TypePtr makeIteratorType(const TypePtr& elem);
 TypePtr makePointerType(const TypePtr& pointee, bool isMut);
-TypePtr makeDynType(TraitDecl* trait);
+TypePtr makeDynType(TraitDecl* trait, const std::vector<TypePtr>& args = {});
 TypePtr makeProjectionType(const TypePtr& base, TraitDecl* trait,
                            const std::string& assocName, int assocIndex,
-                           const std::vector<TraitDecl*>& bounds,
+                           const std::vector<TraitRef>& bounds,
                            const SourceLoc& loc);
+TypePtr makeProjectionType(const TypePtr& base, TraitDecl* trait,
+                           const std::string& assocName, int assocIndex,
+                           const std::vector<TraitRef>& bounds,
+                           const SourceLoc& loc,
+                           const std::vector<TypePtr>& traitArgs);
+// Display helpers for resolved trait references and their generic arguments.
+std::string traitRefToString(const TraitRef& ref);
 
 TypePtr pruneType(const TypePtr& t);
 bool containsUnboundTypeVar(const TypePtr& t);

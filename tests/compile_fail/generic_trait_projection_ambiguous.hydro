@@ -1,0 +1,26 @@
+trait Convert<T> {
+    type Out;
+    fn convert(self) -> T;
+}
+
+struct A {
+    v: Int,
+}
+
+impl Convert<Int> for A {
+    type Out = Int;
+    fn convert(self) -> Int {
+        self.v
+    }
+}
+
+impl Convert<String> for A {
+    type Out = String;
+    fn convert(self) -> String {
+        "a"
+    }
+}
+
+type X = A::Out;
+
+fn main() {}

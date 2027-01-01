@@ -34,6 +34,16 @@ using TestDeclPtr = std::shared_ptr<TestDecl>;
 // Type syntax
 // ---------------------------------------------------------------------------
 
+struct TypeExpr;
+
+// A trait bound with optional generic arguments: `Convert`, `Convert<Int>`.
+// Type arguments are kept as syntax until Sema resolves them.
+struct TraitBoundDecl {
+    std::string name;
+    std::vector<std::shared_ptr<TypeExpr>> args;
+    SourceLoc loc;
+};
+
 struct TypeExpr {
     enum class Kind { Named, Function, Dyn, Projection, Pointer, ImplTrait };
     Kind kind = Kind::Named;
@@ -50,15 +60,18 @@ struct TypeExpr {
     std::string assoc_name;
     std::string trait_name;
     bool qualified = false;
+    // Qualified associated type projection trait arguments:
+    // `<Base as Convert<Int>>::Item`.
+    std::vector<std::shared_ptr<TypeExpr>> trait_args;
     // `impl Trait` (parameter position): trait bound names, desugared by the
     // parser into synthetic type parameters on the enclosing function.
-    std::vector<std::string> trait_names;
+    std::vector<TraitBoundDecl> trait_bounds;
 };
 using TypeExprPtr = std::shared_ptr<TypeExpr>;
 
 struct TypeParamDecl {
     std::string name;
-    std::vector<std::string> bounds;
+    std::vector<TraitBoundDecl> bounds;
     SourceLoc loc;
 };
 
@@ -295,6 +308,9 @@ struct Expr {
     MethodKind method_kind = MethodKind::None;
     int method_impl = -1;
     std::string method_trait;
+    // Resolved generic arguments of the trait that supplies a statically
+    // dispatched trait method (`T: Convert<Int>` => [Int]).
+    std::vector<TypePtr> method_trait_args;
     std::string method_builtin;
     std::vector<TypePtr> method_type_args;
     bool method_mutating = false;
@@ -395,6 +411,11 @@ struct FnDecl {
     bool is_self_method = false;
     bool is_extern = false;
     std::string extern_abi;
+    // True for the per-impl clone of a trait default method. Trait type
+    // parameter names in the cloned signature refer to the trait's own
+    // parameters (mapped to the impl's trait arguments during resolution),
+    // even when the impl declares a type parameter with the same name.
+    bool is_default_clone = false;
 };
 
 struct StructField {
@@ -446,11 +467,11 @@ struct EnumDecl {
 // `type Item;` / `type Item: Show + Debug;` inside a trait declaration.
 struct AssocTypeDecl {
     std::string name;
-    std::vector<std::string> bounds;
+    std::vector<TraitBoundDecl> bounds;
     // `type Item = Int;` default type in a trait declaration (optional).
     TypeExprPtr default_type;
     SourceLoc loc;  // name token location
-    std::vector<TraitDecl*> resolved_bounds;
+    std::vector<TraitRef> resolved_bounds;
 };
 
 // `type Item = Int;` inside a trait impl.
@@ -463,10 +484,15 @@ struct AssocTypeBinding {
 struct TraitDecl {
     std::string name;
     SourceLoc loc;
+    // Generic trait parameters: `trait Convert<T> { ... }`. The abstract
+    // `Self` type is always index 0 of `owner_id`; trait type parameters are
+    // indices 1..N. `resolved_type_params` is filled by Sema.
+    std::vector<TypeParamDecl> type_params;
+    std::vector<TypePtr> resolved_type_params;
     // `trait Sub: Super + Other { ... }` (static supertraits; resolved by
     // Sema after all traits are registered).
-    std::vector<std::string> supertraits;
-    std::vector<TraitDecl*> resolved_supertraits;
+    std::vector<TraitBoundDecl> supertraits;
+    std::vector<TraitRef> resolved_supertraits;
     std::vector<AssocTypeDecl> assoc_types;
     std::vector<FnDeclPtr> methods;
     HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)
@@ -492,7 +518,9 @@ inline void flattenTraitMethodsInto(TraitDecl* tr, std::vector<DynTraitMethod>& 
     // existing vtable slots for a trait while making inherited methods
     // dispatchable on `dyn Sub`.
     for (auto& m : tr->methods) out.push_back(DynTraitMethod{tr, m.get()});
-    for (TraitDecl* sup : tr->resolved_supertraits) flattenTraitMethodsInto(sup, out, seen);
+    for (const TraitRef& sup : tr->resolved_supertraits) {
+        flattenTraitMethodsInto(sup.trait, out, seen);
+    }
 }
 
 inline std::vector<DynTraitMethod> flattenTraitMethods(TraitDecl* tr) {
@@ -505,7 +533,8 @@ inline std::vector<DynTraitMethod> flattenTraitMethods(TraitDecl* tr) {
 inline void collectTraitAncestorsInto(TraitDecl* tr, std::vector<TraitDecl*>& out,
                                       std::vector<TraitDecl*>& seen) {
     if (!tr) return;
-    for (TraitDecl* sup : tr->resolved_supertraits) {
+    for (const TraitRef& ref : tr->resolved_supertraits) {
+        TraitDecl* sup = ref.trait;
         if (!sup) continue;
         bool already = false;
         for (TraitDecl* s : seen) {
@@ -539,6 +568,9 @@ struct ImplDecl {
     std::vector<TypeParamDecl> type_params;
     TypeExprPtr target;
     std::string trait_name;  // empty for inherent impl
+    // `impl Convert<Int> for Foo`: generic trait arguments (empty for an
+    // inherent impl or a non-generic trait).
+    std::vector<TypeExprPtr> trait_args;
     std::vector<AssocTypeBinding> assoc_types;
     std::vector<FnDeclPtr> methods;
     HookAttrs hooks;  // misplaced system-hook attributes (Sema rejects)

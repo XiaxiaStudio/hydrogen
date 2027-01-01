@@ -1,0 +1,136 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "I" + str(self)
+    }
+}
+
+impl Show for String {
+    fn show(self) -> String {
+        "S" + self
+    }
+}
+
+trait Factory<T> {
+    type Input;
+    type Output: Show;
+    type Label = String;
+    fn make(self, x: Self::Input) -> T;
+    fn last(self) -> Self::Output;
+    fn label(self) -> Self::Label;
+    fn tag(self) -> String {
+        "factory"
+    }
+}
+
+struct Adder {
+    base: Int,
+}
+
+impl Factory<Int> for Adder {
+    type Input = Int;
+    type Output = String;
+    fn make(self, x: Self::Input) -> Int {
+        self.base + x
+    }
+    fn last(self) -> Self::Output {
+        "sum:" + str(self.base)
+    }
+    fn label(self) -> Self::Label {
+        "adder"
+    }
+}
+
+struct Joiner {
+    prefix: String,
+}
+
+impl Factory<String> for Joiner {
+    type Input = String;
+    type Output = Int;
+    fn make(self, x: Self::Input) -> String {
+        self.prefix + x
+    }
+    fn last(self) -> Self::Output {
+        self.prefix.len()
+    }
+    fn label(self) -> Self::Label {
+        "joiner"
+    }
+}
+
+struct Dual {
+    v: Int,
+}
+
+impl Factory<Int> for Dual {
+    type Input = Int;
+    type Output = String;
+    fn make(self, x: Self::Input) -> Int {
+        self.v + x
+    }
+    fn last(self) -> Self::Output {
+        "dual:" + str(self.v)
+    }
+    fn label(self) -> Self::Label {
+        "dual-int"
+    }
+}
+
+impl Factory<String> for Dual {
+    type Input = String;
+    type Output = Int;
+    fn make(self, x: Self::Input) -> String {
+        "dual:" + x
+    }
+    fn last(self) -> Self::Output {
+        self.v * 2
+    }
+    fn label(self) -> Self::Label {
+        "dual-string"
+    }
+}
+
+type AdderInput = <Adder as Factory<Int>>::Input;
+type JoinerOutput = Joiner::Output;
+type DualOut = <Dual as Factory<String>>::Output;
+
+fn add_one<F: Factory<Int>>(f: F, x: F::Input) -> Int {
+    f.make(x)
+}
+
+fn join_one<F: Factory<String>>(f: F, x: <F as Factory<String>>::Input) -> String {
+    f.make(x)
+}
+
+fn describe_out<F: Factory<Int>>(f: F) -> String {
+    f.last().show()
+}
+
+fn main() {
+    let a = Adder { base: 10 }
+    let j = Joiner { prefix: "hi-" }
+    let d = Dual { v: 4 }
+    println("{}", a.make(5))
+    println("{}", a.last())
+    println("{}", j.make("there"))
+    println("{}", j.last())
+    println("{}", a.tag())
+    println("{}", a.label())
+    let x: AdderInput = 7
+    let y: JoinerOutput = 3
+    let z: DualOut = 9
+    println("{} {} {}", x, y, z)
+    println("{}", add_one(a, x))
+    println("{}", join_one(j, "x"))
+    println("{}", describe_out(a))
+    let i: Int = d.make(1)
+    let s: String = d.make("q")
+    println("{} {}", i, s)
+    let ds: String = d.last()
+    let dl: Int = d.last()
+    println("{} {}", ds, dl)
+}

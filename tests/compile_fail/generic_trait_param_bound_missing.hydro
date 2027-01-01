@@ -1,0 +1,19 @@
+trait Show {
+    fn show(self) -> String;
+}
+
+trait Convert<T: Show> {
+    fn convert(self) -> T;
+}
+
+struct A {
+    v: Int,
+}
+
+impl Convert<Bool> for A {
+    fn convert(self) -> Bool {
+        true
+    }
+}
+
+fn main() {}

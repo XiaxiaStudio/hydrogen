@@ -1,0 +1,98 @@
+trait Convert<T> {
+    fn convert(self) -> T;
+    fn convert_twice(self) -> T {
+        let value: T = self.convert()
+        value
+    }
+}
+
+trait Show {
+    fn show(self) -> String;
+}
+
+impl Show for Int {
+    fn show(self) -> String {
+        "I" + str(self)
+    }
+}
+
+struct Celsius {
+    degrees: Int,
+}
+
+struct Label {
+    text: String,
+}
+
+struct Both {
+    n: Int,
+}
+
+impl Convert<Int> for Celsius {
+    fn convert(self) -> Int {
+        self.degrees
+    }
+}
+
+impl Convert<String> for Label {
+    fn convert(self) -> String {
+        self.text
+    }
+}
+
+impl Convert<Int> for Both {
+    fn convert(self) -> Int {
+        self.n
+    }
+}
+
+impl Convert<String> for Both {
+    fn convert(self) -> String {
+        "n=" + str(self.n)
+    }
+}
+
+trait Tagged<T: Show> {
+    fn tag(self) -> T;
+    fn label(self) -> String {
+        self.tag().show()
+    }
+}
+
+impl Tagged<Int> for Label {
+    fn tag(self) -> Int {
+        self.text.len()
+    }
+}
+
+fn to_int<T: Convert<Int>>(x: T) -> Int {
+    x.convert()
+}
+
+fn via_where<T>(x: T) -> Int where T: Convert<Int> {
+    x.convert_twice()
+}
+
+fn describe<T>(x: T) -> String where T: Convert<String> {
+    x.convert() + "!"
+}
+
+fn via_impl_trait(x: impl Convert<Int>) -> Int {
+    x.convert()
+}
+
+fn main() {
+    let c = Celsius { degrees: 21 }
+    println("{}", c.convert())
+    println("{}", c.convert_twice())
+    println("{}", to_int(c))
+    println("{}", via_where(c))
+    println("{}", via_impl_trait(c))
+    let l = Label { text: "hi" }
+    println("{}", describe(l))
+    println("{}", l.label())
+    let b = Both { n: 7 }
+    let n: Int = b.convert()
+    let s: String = b.convert()
+    println("{} {}", n, s)
+}

@@ -794,7 +794,8 @@ struct X64Codegen::Impl {
     // ARM64 backend's resolveTraitImpl (including the same match rules).
     ImplInfo* resolveTraitImpl(const TypePtr& recvTypeIn, const std::string& traitName,
                                const std::string& methodName,
-                               std::vector<TypePtr>& implArgs) const {
+                               std::vector<TypePtr>& implArgs,
+                               const std::vector<TypePtr>& traitArgs = {}) const {
         TypePtr recv = concrete(recvTypeIn);
         if (!recv) return nullptr;
         for (ImplInfo* impl : sem_.trait_impls) {
@@ -850,6 +851,15 @@ struct X64Codegen::Impl {
                 return true;
             };
             if (!match(impl->target, recv)) continue;
+            if (impl->trait_args.size() != traitArgs.size()) continue;
+            bool traitArgsOk = true;
+            for (size_t i = 0; i < traitArgs.size(); ++i) {
+                if (!match(impl->trait_args[i], concrete(traitArgs[i]))) {
+                    traitArgsOk = false;
+                    break;
+                }
+            }
+            if (!traitArgsOk) continue;
             bool ok = true;
             for (auto& b : binds) {
                 if (!b) {
@@ -6458,7 +6468,10 @@ struct X64Codegen::Impl {
                 return;
             }
             std::vector<TypePtr> implArgs;
-            ImplInfo* impl = resolveTraitImpl(rt, e->method_trait, name, implArgs);
+            std::vector<TypePtr> traitArgs;
+            for (const TypePtr& a : e->method_trait_args) traitArgs.push_back(concrete(a));
+            ImplInfo* impl =
+                resolveTraitImpl(rt, e->method_trait, name, implArgs, traitArgs);
             if (!impl) {
                 unsupported(e->loc, "no implementation of trait '" + e->method_trait +
                                         "' for type '" + typeToString(rt) + "'");

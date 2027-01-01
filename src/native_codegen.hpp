@@ -236,7 +236,8 @@ private:
     void requireConcrete(const TypePtr& t, const SourceLoc& loc, const std::string& what) const;
     ImplInfo* resolveTraitImpl(const TypePtr& recvType, const std::string& traitName,
                                const std::string& methodName,
-                               std::vector<TypePtr>& implArgs) const;
+                               std::vector<TypePtr>& implArgs,
+                               const std::vector<TypePtr>& traitArgs = {}) const;
     // Same trait-impl lookup without requiring a specific method (used when
     // building a trait object's vtable, including for method-less traits).
     ImplInfo* resolveTraitImplType(const TypePtr& recvType, const std::string& traitName,

@@ -1,0 +1,24 @@
+trait Convert<T> {
+    fn convert(self) -> T;
+}
+
+struct A {
+    v: Int,
+}
+
+impl Convert<Int> for A {
+    fn convert(self) -> Int {
+        self.v
+    }
+}
+
+impl Convert<String> for A {
+    fn convert(self) -> String {
+        "a"
+    }
+}
+
+fn main() {
+    let a = A { v: 1 }
+    println("{}", a.convert())
+}
