@@ -1,0 +1,17 @@
+fn empty_map<K, V>() -> Map<K, V> {
+    Map::new()
+}
+
+fn main() {
+    let a = Map::<String, Int>::new()
+    let b = Map::new::<Int, String>()
+    let c: Map<Int, Bool> = Map::new()
+    let d = empty_map::<String, Int>()
+    var m = Map::<String, Int>::new()
+    m.insert("a", 1)
+    m.insert("b", 2)
+    println("{} {} {} {}", a.len(), b.is_empty(), c.len(), d.len())
+    println("{} {} {}", m.len(), m.get("b"), m.contains_key("a"))
+    let e = empty_map::<Int, String>()
+    println("{}", e.is_empty())
+}

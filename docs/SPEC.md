@@ -894,6 +894,7 @@ impl<T: Show> Show for Box<T> {
 - `insert` 覆盖已有键；`remove` 返回被删除值的 `Option`。
 - `keys`/`values` 顺序未指定。
 - 索引 `m[k]` 读取不存在的键触发 panic；`m.get(k)` 安全返回 `Option`。
+- 空表构造：`Map {}`（空字面量，需要期望类型或类型标注）；`Map::new()`（空表，键/值类型由期望类型 `Map<K, V>` 推断，如 `let m: Map<String, Int> = Map::new()`、`fn f() -> Map<String, Int> { Map::new() }`）；也支持显式类型实参 `Map::new::<String, Int>()` 与 `Map::<String, Int>::new()`。无期望类型且无类型实参时报 `cannot infer the key/value types of Map::new(); add a type annotation (e.g. let m: Map<String, Int> = Map::new())`；键类型必须为 `Int`/`Float`/`Bool`/`String`（与 Map 字面量/类型规则一致）。`Map::new` 是静态构造器而非函数值，单独写 `Map::new` 报 `static method 'Map::new' must be called`。
 
 ### Set<T>
 

@@ -4562,6 +4562,10 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
             if (suffix == "new") fail(e->loc, "static method 'Set::new' must be called");
             fail(e->loc, "type 'Set' has no static method '" + suffix + "'");
         }
+        if (prefix == "Map") {
+            if (suffix == "new") fail(e->loc, "static method 'Map::new' must be called");
+            fail(e->loc, "type 'Map' has no static method '" + suffix + "'");
+        }
         if (prefix == "Mutex" || prefix == "RwLock" || prefix == "Condvar" ||
             prefix == "Once" || prefix == "MutexGuard" || prefix == "RwReadGuard" ||
             prefix == "RwWriteGuard") {
@@ -5916,6 +5920,11 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                 callee->ref_name = name;
                 return checkSetNewCall(e, expected);
             }
+            if (name == "Map::new") {
+                callee->ref_kind = RefKind::BuiltinFunc;
+                callee->ref_name = name;
+                return checkMapNewCall(e, expected);
+            }
             if (name == "Box::new" && !res_.structs.count("Box") &&
                 !res_.enums.count("Box") && !alias_decls_.count("Box")) {
                 checkTypeArity("Box", e->call_type_args.size(), 1, e->loc);
@@ -6096,6 +6105,12 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                         fail(e->loc, "type 'Set' has no static method '" + suffix + "'");
                     }
                     return checkSetNewCall(e, expected);
+                }
+                if (prefix == "Map") {
+                    if (suffix != "new") {
+                        fail(e->loc, "type 'Map' has no static method '" + suffix + "'");
+                    }
+                    return checkMapNewCall(e, expected);
                 }
                 if (builtinSync) {
                     if (suffix != "new") {
@@ -6307,6 +6322,44 @@ TypePtr Sema::checkSetNewCall(const ExprPtr& e, const TypePtr& expected) {
     callee->ref_name = "Set::new";
     callee->type = makeFunctionType({}, st);
     return st;
+}
+
+TypePtr Sema::checkMapNewCall(const ExprPtr& e, const TypePtr& expected) {
+    if (!e->args.empty()) {
+        fail(e->loc, "Map::new expects no arguments, got " + std::to_string(e->args.size()));
+    }
+    TypePtr key;
+    TypePtr val;
+    if (!e->call_type_args.empty()) {
+        if (e->call_type_args.size() != 2) {
+            fail(e->loc, "Map::new expects 2 type arguments, got " +
+                             std::to_string(e->call_type_args.size()));
+        }
+        key = pruneType(normalizeType(
+            resolveTypeExpr(e->call_type_args[0], current_type_params_, false), true, e->loc));
+        val = pruneType(normalizeType(
+            resolveTypeExpr(e->call_type_args[1], current_type_params_, false), true, e->loc));
+    } else if (expected) {
+        TypePtr ex = pruneType(expected);
+        if (ex && ex->kind == TypeKind::Map && ex->args.size() == 2) {
+            key = pruneType(ex->args[0]);
+            val = pruneType(ex->args[1]);
+        }
+    }
+    if (!key || !val) {
+        fail(e->loc, "cannot infer the key/value types of Map::new(); add a type annotation "
+                     "(e.g. let m: Map<String, Int> = Map::new())");
+    }
+    if (!isHashableType(key)) {
+        fail(e->loc, "map key type must be Int, Float, Bool, or String (got " +
+                         typeToString(key) + ")");
+    }
+    TypePtr mt = makeMapType(key, val);
+    ExprPtr callee = e->a;
+    callee->ref_kind = RefKind::BuiltinFunc;
+    callee->ref_name = "Map::new";
+    callee->type = makeFunctionType({}, mt);
+    return mt;
 }
 
 TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeName,

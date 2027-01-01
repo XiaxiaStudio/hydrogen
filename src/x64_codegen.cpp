@@ -8073,6 +8073,20 @@ struct X64Codegen::Impl {
             a_.call("h_rt_set_new");
             return;
         }
+        if (name == "Map::new") {
+            need(0);
+            TypePtr mt = concrete(e->type);
+            if (!mt || mt->kind != TypeKind::Map || mt->args.size() < 2) {
+                unsupported(e->loc, "internal error: Map::new without a Map type");
+            }
+            TypePtr kt = concrete(mt->args[0]);
+            TypePtr vt = concrete(mt->args[1]);
+            requireValueType(kt, e->loc, "map key");
+            requireValueType(vt, e->loc, "map value");
+            a_.movImm(RDI, 0);
+            a_.call("h_rt_map_new");
+            return;
+        }
         if (name == "Box::new") {
             // Built-in Box<T>: an 8-byte heap cell holding the payload slot.
             // The payload is stored owned: borrowed arguments are deep-cloned

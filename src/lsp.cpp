@@ -1340,6 +1340,8 @@ const std::unordered_map<std::string, std::string>& builtinTable() {
         {"len", "fn len(value: String | Array<T> | Map<K, V>) -> Int"},
         {"Set", "type Set<T>  // insertion-ordered set (linear scan): Set { ... }, Set::new(), .insert/.remove/.contains/.len/.values/.iter"},
         {"Set::new", "fn Set::new<T>() -> Set<T>  // empty set (or Set::new::<T>())"},
+        {"Map", "type Map<K, V>  // hash map: Map { ... }, Map::new(), .get/.insert/.remove/.contains_key/.len/.keys/.values/.iter"},
+        {"Map::new", "fn Map::new<K, V>() -> Map<K, V>  // empty map (or Map::new::<K, V>())"},
         {"values", "fn values(self) -> Array<T>  // Set<T>/Map<K, V>: insertion-order snapshot"},
         {"str", "fn str(value: T) -> String"},
         {"int", "fn int(value: Int | Float | Bool | String) -> Int"},
@@ -2223,6 +2225,10 @@ void collectPathItems(const Program& prog, const SemaResult* sema, const std::st
     }
     if (q == "Set") {
         addUniqueEntry(out, "new", 2, "fn Set::new<T>() -> Set<T>");
+        return;
+    }
+    if (q == "Map") {
+        addUniqueEntry(out, "new", 2, "fn Map::new<K, V>() -> Map<K, V>");
         return;
     }
     if (q == "Ordering") {

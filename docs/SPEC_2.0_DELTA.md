@@ -33,24 +33,44 @@
 
 状态：Proposed；优先级中；需 parser 消歧与类型推断协作。
 
-- **显式类型实参**：建议语法 `f::<Int>(x)`、`Type::<Int>::method(x)`（以 `::<...>` 与路径 `::` 区分）；用于当前只能由期望类型推断的泛型调用/构造器（如 `Option::None::<Int>`、`Map::<String, Int>::new()`）；无类型实参时保持 1.x 推断行为。
+- **显式类型实参**：建议语法 `f::<Int>(x)`、`Type::<Int>::method(x)`（以 `::<...>` 与路径 `::` 区分）；用于当前只能由期望类型推断的泛型调用/构造器；无类型实参时保持 1.x 推断行为。**实现状态（2027-01-01）**：函数、枚举构造器/变体、泛型结构体/枚举静态方法、`Box::new`、`Set::new`、`Map::new`（`Map::<K, V>::new()` / `Map::new::<K, V>()`，并支持期望类型推断）已支持；其余内建按需补齐。
 - **const 泛型**：
   - 建议最小集：`struct Buf<T, const N: Int>`、`fn fill<T, const N: Int>(...)`、`impl<T, const N: Int> ...`；实参为整数字面量或可见 `const` 整数值/简单整型常量表达式；`N` 在函数体内可作 `Int` 值使用（如作为数组长度约束参数），用于布局/单态化 key。
   - 限制（首版）：仅 `Int` 常量；不允许 const 字符串/浮点/结构体；不允许 const 泛型默认值（M3 前决定）；不能以 const 泛型参数做递归类型构造（单态化深度上限沿用现有机制）。
   - 需冻结：常量表达式语法/求值范围、错误码、fmt 输出、与 `Array` 内建类型的关系（不替换内建 `Array`，仅用户泛型结构体/函数可用）。
 - 验收：显式实参可修复推断歧义；const 泛型结构体/函数单态化输出与手写特化等价；非法实参/溢出/非 const 表达式诊断清晰；不改变既有无显式实参代码的解析/类型推断。
 
-## 4. 用户自定义 `Iterator` / `IntoIterator`
+## 4. 用户自定义 `Iterator` / `IntoIterator`（设计门冻结，2027-01-01）
 
-状态：Proposed；高风险，M3 设计门；与现有内建迭代器协议的关系需先冻结。
+状态：**设计门已冻结（2027-01-01）**；**1.5.0 不实现用户自定义迭代器**，推迟到 2.x（依赖“可变接收者方法”语言扩展）。实现前需重新评审并补充测试矩阵；现有内建协议与 1.x 程序不受影响。
 
-- 现状：`Iterator<T>` 是内建惰性状态机（堆状态 + `next_fn`/`clone_fn`），`for` 只接受 `Array`/`String`/`Iterator`/范围；不能由用户实现 trait 给自定义类型接入 `for`。
-- 方向：引入用户可见的 `Iterator`/`IntoIterator` trait（或明确保留内建 `Iterator<T>` 并通过新 trait 适配），使用户类型可被 `for` 消费；要求：
-  - 不破坏已有内建 `Iterator<T>` 适配器/方法（`map`/`filter`/`collect` 等）与 1.x 程序。
-  - 状态推进语义必须与 H 值语义兼容（当前方法接收者 `self` 只读；需要决定是否引入可变接收者 `mut self`（方法内可变）或函数式 `next(self) -> Option<(Item, Self)>`）。
-  - 单个集合被反复迭代/嵌套迭代/闭包捕获/`?` 早退行为一致；不得引入隐藏引用或破坏 GC 可见性。
-- 待冻结决策：接收者可变性语法；`Iterator` 与 `Iterator<T>` 命名冲突处理；`for` 的 desugar 规则；与 `dyn Trait`/泛型约束的组合；GC/克隆开销；LSP/fmt/doc。
-- **未冻结前不实现**；先以设计文档 + 测试矩阵评审。
+### 4.1 冻结结论
+
+1. **命名冲突处理**：内建 `Iterator<T>` 类型名保留，不得被 trait/用户类型占用；1.x 所有内建迭代器、适配器与方法（`map`/`filter`/`collect` 等）保持原样。用户迭代器使用新 trait：`trait Iter<T> { fn next(mut self) -> Option<T>; }` 与 `trait IntoIterator<T> { type IterState: Iter<T>; fn into_iter(self) -> Self::IterState; }`（`Iter` 与内建 `Iterator<T>` 不冲突；`IntoIterator` 新名）。
+2. **接收者可变性**：`Iter<T>::next` 使用可变接收者 `mut self`（调用位置的迭代器须为 `var`，与 `Map.insert`/`Set.insert` 等 mutating 方法一致）。因此实现前必须先在 SPEC 冻结用户定义类型的 mutating receiver 语义（当前仅内建方法支持）；未引入前 1.5.0 不实现用户迭代器。
+3. **`for` desugar**：`for x in expr { body }` 对非内建可迭代类型先解析 `IntoIterator<T>` 并脱糖为：
+
+   ```hydro
+   var __it = expr.into_iter()
+   loop {
+       match __it.next() {
+           Some(x) => { body }
+           None => break
+       }
+   }
+   ```
+
+   内建 `Array`/`String`/`Map`/`Range`/`Iterator<T>` 快路径保持现有实现与优化；`break`/`continue`/`return`/`?` 在 body 中按普通循环/函数控制流工作；`for` 变量作用域限定在 body；支持嵌套/重复迭代（每次 `into_iter()` 独立取得值语义副本）。
+4. **值语义与 GC**：`into_iter(self)` 按值消费（与普通参数一样深克隆/移动规则）；迭代器状态是所有者值（可用 `Box`/`Array`/裸指针等显式堆状态），不引入隐藏引用、悬垂指针或不可见栈帧；`var` 迭代器局部变量位于栈上，保守 GC 可见其持有指针。用户迭代器对象与状态遵循既有深克隆/相等/格式化规则（默认不支持 `==`/格式化，除非用户实现）。
+5. **`dyn` / 泛型**：首版不支持 `dyn Iter<T>` 与 `dyn IntoIterator<T>`（可变接收者 + 对象安全交互留待后续）；通过泛型约束与单态化使用。尝试 `dyn` 时按对象安全规则给诊断；不改变现有 `dyn Trait` 规则。
+6. **与内建迭代器适配器/`Iterator<T>` 的关系**：首版用户 `Iter<T>` 不自动接入内建 `Iterator<T>` 的 `map`/`filter`/`collect` 适配器，也不把内建 `Iterator<T>` 包装成 `Iter<T>`；`for` 与手写 `.next()` 可用。后续若要桥接，走新适配 trait/方法并保持 1.x 兼容。
+7. **LSP/fmt/doc/诊断**：实现时同步补 LSP hover/completion、fmt 幂等、doc 提取与 `H0xxx` 诊断；新增关键字优先上下文处理；测试需覆盖正/负用例、嵌套/早退/值语义/GC 压力。本轮 1.5.0 只冻结本设计，不新增语法/诊断/测试。
+
+### 4.2 推迟理由与风险
+
+- 核心前提是用户定义可变接收者方法与 `for` 协议集成，涉及 parser/types/sema/codegen/LSP/GC 全链路；在 1.5.0 剩余窗口内实现风险高、收益可由显式循环/`Iterator<T>` 内建替代。
+- 1.x 兼容硬约束：内建 `Iterator<T>` 名称与适配器已有大量用户；不重命名、不复用该名称作 trait。
+- 2.x 实现前需评审：`mut self` 语法与所有权/深克隆交互、`IntoIterator` 的关联类型推断、用户迭代器与 `?`/`Never`/泛型约束的组合、性能与 GC 矩阵。
 
 ## 5. 基础 `async/await` 与结构化并发
 
@@ -73,9 +93,9 @@
 |---|---|---|
 | `where`/泛型 trait/约束/supertrait/关联类型默认值 | 2.0 做 | 已实现（参考）：where/关联类型默认值/supertrait/dyn 向上强转/struct·enum bound（参考+H，1.4.26）与泛型 trait 声明/实参/bound/impl/关联类型/supertrait（参考，2027-01-01）；H 侧泛型 trait 移植另派；`dyn` 泛型 trait 冻结为拒绝 |
 | `impl Trait` 参数/返回 | 2.0 做（M3），TAIT/字段暂不做 | 已实现：参数位置单态化 + 返回位置单 bound dyn 对象；TAIT/字段未做 |
-| 显式类型实参 `::<>` | 2.0 做 | 已实现：函数/枚举构造器/泛型静态方法/Box；其余内建未做 |
+| 显式类型实参 `::<>` | 2.0 做 | 已实现：函数/枚举构造器/泛型静态方法/Box/Set::new/Map::new（2027-01-01）；其余内建按需补齐 |
 | const 泛型最小集（仅 Int） | 2.0 做 | 待确认（表达式范围待冻结） |
-| 用户 Iterator/IntoIterator | 2.0 先做设计门；实现可 2.0 或 2.x | 高风险待评审 |
+| 用户 Iterator/IntoIterator | 2.0 先做设计门；实现可 2.0 或 2.x | **设计门已冻结（2027-01-01，§4）；1.5.0 不实现，推迟 2.x** |
 | 基础 async/await + 结构化并发最小集 | 2.0 做（M3）；完整生态 2.x | 待确认 |
 | 关键字策略 | 上下文关键字优先 | where 已按上下文关键字实现；async/await 待定 |
 

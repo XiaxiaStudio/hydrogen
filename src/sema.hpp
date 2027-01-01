@@ -357,6 +357,7 @@ private:
     // `Set::new()` / `Set::new::<T>()`: empty set; T comes from the explicit
     // type argument or from the expected `Set<T>` type.
     TypePtr checkSetNewCall(const ExprPtr& e, const TypePtr& expected);
+    TypePtr checkMapNewCall(const ExprPtr& e, const TypePtr& expected);
     TypePtr checkEnumConstructor(const ExprPtr& e, EnumDecl* edef, const std::string& variantName,
                                  bool isCall, const TypePtr& expected,
                                  const TypePtr& fixedEnumType = nullptr,

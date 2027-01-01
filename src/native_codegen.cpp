@@ -6746,6 +6746,19 @@ void NativeCodegen::evalCall(const ExprPtr& e) {
                 asm_.bl("h_rt_set_new");
                 return;
             }
+            if (callee->ref_name == "Map::new") {
+                TypePtr mt = concrete(e->type);
+                if (!mt || mt->kind != TypeKind::Map || mt->args.size() < 2) {
+                    unsupported(e->loc, "internal error: Map::new without a Map type");
+                }
+                TypePtr kt = concrete(mt->args[0]);
+                TypePtr vt = concrete(mt->args[1]);
+                requireConcrete(kt, e->loc, "map key");
+                requireConcrete(vt, e->loc, "map value");
+                asm_.movz(X0, 0);
+                asm_.bl("h_rt_map_new");
+                return;
+            }
             if (callee->ref_name == "Mutex::new" || callee->ref_name == "RwLock::new") {
                 TypePtr mt = concrete(e->type);
                 bool isMutex = callee->ref_name == "Mutex::new";

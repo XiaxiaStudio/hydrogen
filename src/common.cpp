@@ -195,7 +195,7 @@ DiagnosticInfo classifyDiagnostic(const std::string& message) {
         code = "H0303";
     } else if (hasSub(m, "is reserved") || hasSub(m, "only allowed inside") ||
                hasSub(m, "return is only allowed") || hasSub(m, "cannot be used as a type") ||
-               hasSub(m, "is static; call it as")) {
+               hasSub(m, "is static; call it as") || hasSub(m, "must be called")) {
         code = "H0304";
     } else if (hasSub(m, "cannot be formatted") || hasSub(m, "equality-comparable") ||
                hasSub(m, "map key type must be")) {
