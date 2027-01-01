@@ -171,6 +171,7 @@ DiagnosticInfo classifyDiagnostic(const std::string& message) {
                hasSub(m, "is missing method") || hasSub(m, "is missing associated") ||
                hasSub(m, "must take self") || hasSub(m, "impl for") ||
                hasSub(m, "already implemented for") || hasSub(m, "trait '") ||
+               hasSub(m, "cannot coerce trait object") ||
                hasSub(m, "missing method") || hasSub(m, "missing associated")) {
         code = "H0500";
     } else if (hasSub(m, "unknown identifier") || hasSub(m, "unknown type") ||

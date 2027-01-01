@@ -252,6 +252,7 @@ fn classify_diagnostic(message: String) -> DiagnosticInfo {
         has_sub(m, "is missing method") || has_sub(m, "is missing associated") ||
         has_sub(m, "must take self") || has_sub(m, "impl for") ||
         has_sub(m, "already implemented for") || has_sub(m, "trait '") ||
+        has_sub(m, "cannot coerce trait object") ||
         has_sub(m, "missing method") || has_sub(m, "missing associated") {
         code = "H0500"
     } else if has_sub(m, "unknown identifier") || has_sub(m, "unknown type") ||
