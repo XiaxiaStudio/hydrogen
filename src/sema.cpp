@@ -388,6 +388,126 @@ void Sema::checkTypeArity(const std::string& name, size_t got, size_t want,
     }
 }
 
+void Sema::validateConstParams(const std::vector<ConstParamDecl>& cps,
+                               const std::vector<TypeParamDecl>& tps, int owner_id,
+                               const std::string& context) {
+    (void)owner_id;
+    std::unordered_set<std::string> names;
+    for (auto& tp : tps) names.insert(tp.name);
+    for (auto& cp : cps) {
+        bool isInt = cp.type_ann && cp.type_ann->kind == TypeExpr::Kind::Named &&
+                     cp.type_ann->name == "Int" && cp.type_ann->args.empty();
+        if (!isInt) {
+            fail(cp.loc, "const generic parameter '" + cp.name + "' must have type Int");
+        }
+        if (isReservedTypeName(cp.name)) {
+            fail(cp.loc, "const parameter name '" + cp.name + "' is reserved");
+        }
+        if (!names.insert(cp.name).second) {
+            fail(cp.loc, "duplicate generic parameter '" + cp.name + "' in " + context);
+        }
+    }
+}
+
+bool Sema::tryEvalNamedConst(const std::string& name, long long& out,
+                             std::unordered_set<std::string>& visiting) {
+    for (auto& cp : prog_.consts) {
+        if (cp->name != name) continue;
+        if (!cp->type_ann || cp->type_ann->kind != TypeExpr::Kind::Named ||
+            cp->type_ann->name != "Int" || !cp->type_ann->args.empty()) {
+            return false;
+        }
+        if (!visiting.insert(name).second) return false;
+        bool ok = tryEvalIntConstExpr(cp->value, out, visiting);
+        visiting.erase(name);
+        return ok;
+    }
+    return false;
+}
+
+bool Sema::tryEvalIntConstExpr(const ExprPtr& e, long long& out,
+                               std::unordered_set<std::string>& visiting) {
+    if (!e) return false;
+    switch (e->kind) {
+        case Expr::Kind::IntLit:
+            out = e->int_value;
+            return true;
+        case Expr::Kind::Ident:
+            return tryEvalNamedConst(e->str_value, out, visiting);
+        case Expr::Kind::Unary: {
+            long long v = 0;
+            if (!tryEvalIntConstExpr(e->a, v, visiting)) return false;
+            if (e->op == "-") { out = -v; return true; }
+            if (e->op == "+") { out = v; return true; }
+            if (e->op == "!") { out = ~v; return true; }
+            return false;
+        }
+        case Expr::Kind::Binary: {
+            long long l = 0, r = 0;
+            if (!tryEvalIntConstExpr(e->a, l, visiting) ||
+                !tryEvalIntConstExpr(e->b, r, visiting)) {
+                return false;
+            }
+            if (e->op == "+") { out = l + r; return true; }
+            if (e->op == "-") { out = l - r; return true; }
+            if (e->op == "*") { out = l * r; return true; }
+            if (e->op == "/") {
+                if (r == 0) return false;
+                out = l / r;
+                return true;
+            }
+            if (e->op == "%") {
+                if (r == 0) return false;
+                out = l % r;
+                return true;
+            }
+            if (e->op == "<<") {
+                if (r < 0 || r >= 64) return false;
+                out = static_cast<long long>(static_cast<unsigned long long>(l) << r);
+                return true;
+            }
+            if (e->op == ">>") {
+                if (r < 0 || r >= 64) return false;
+                out = l >> r;
+                return true;
+            }
+            if (e->op == "&") { out = l & r; return true; }
+            if (e->op == "|") { out = l | r; return true; }
+            if (e->op == "^") { out = l ^ r; return true; }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+ConstVal Sema::resolveConstArgExpr(const TypeExprPtr& te, const std::string& paramName,
+                                   const SourceLoc& loc) {
+    ConstVal cv;
+    if (te && te->kind == TypeExpr::Kind::ConstArg) {
+        cv.value = te->const_value;
+    } else if (te && te->kind == TypeExpr::Kind::Named && te->args.empty()) {
+        auto pit = current_const_params_.find(te->name);
+        if (pit != current_const_params_.end()) return pit->second;
+        long long val = 0;
+        std::unordered_set<std::string> visiting;
+        if (tryEvalNamedConst(te->name, val, visiting)) {
+            cv.value = val;
+        } else {
+            fail(loc, "const argument for parameter '" + paramName +
+                          "' must be a non-negative integer literal or integer constant");
+        }
+    } else {
+        fail(loc, "const argument for parameter '" + paramName +
+                      "' must be a non-negative integer literal or integer constant");
+    }
+    if (cv.value < 0) {
+        fail(loc, "const argument for parameter '" + paramName +
+                      "' must be a non-negative integer literal or integer constant");
+    }
+    return cv;
+}
+
 bool Sema::isBuiltinEnum(const EnumDecl* edef, const char* name) const {
     return edef && edef->builtin && edef->name == name;
 }
@@ -821,7 +941,7 @@ static TypePtr normalizeTypeCore(const TypePtr& tIn, const SemaResult& res,
                 args.push_back(na);
             }
             if (!changed) return t;
-            return t->kind == TypeKind::Struct ? makeStructType(t->sdef, args)
+            return t->kind == TypeKind::Struct ? makeStructType(t->sdef, args, t->const_args)
                                                : makeEnumType(t->edef, args);
         }
         case TypeKind::Function: {
@@ -1519,6 +1639,10 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
                               bool allow_never) {
     DepthGuard dg(*this, te->loc);
     if (!te) return makePrimType(TypeKind::Unit);
+    if (te->kind == TypeExpr::Kind::ConstArg) {
+        fail(te->loc, "const argument '" + std::to_string(te->const_value) +
+                          "' is only allowed as a const generic argument");
+    }
     if (te->kind == TypeExpr::Kind::ImplTrait) {
         fail(te->loc, "impl Trait is only supported in function parameter and return position");
     }
@@ -1667,11 +1791,27 @@ TypePtr Sema::resolveTypeExpr(const TypeExprPtr& te,
     }
     auto sit = res_.structs.find(name);
     if (sit != res_.structs.end()) {
-        checkTypeArity(name, te->args.size(), sit->second->type_params.size(), te->loc);
+        StructDecl* sdef = sit->second;
+        size_t nt = sdef->type_params.size();
+        size_t nc = sdef->const_params.size();
+        if (nc == 0) {
+            checkTypeArity(name, te->args.size(), nt, te->loc);
+        } else if (te->args.size() != nt + nc) {
+            fail(te->loc, "type '" + name + "' expects " + std::to_string(nt) +
+                              " type argument(s) and " + std::to_string(nc) +
+                              " const argument(s), got " + std::to_string(te->args.size()));
+        }
         std::vector<TypePtr> args;
-        for (auto& a : te->args) args.push_back(resolveTypeExpr(a, tparams, false));
-        deferTypeBoundCheck(sit->second->type_params, args, te->loc);
-        return makeStructType(sit->second, args);
+        for (size_t i = 0; i < nt; ++i) {
+            args.push_back(resolveTypeExpr(te->args[i], tparams, false));
+        }
+        std::vector<ConstVal> cargs;
+        for (size_t i = 0; i < nc; ++i) {
+            cargs.push_back(resolveConstArgExpr(te->args[nt + i],
+                                                sdef->const_params[i].name, te->loc));
+        }
+        deferTypeBoundCheck(sdef->type_params, args, te->loc);
+        return makeStructType(sdef, args, cargs);
     }
     auto eit = res_.enums.find(name);
     if (eit != res_.enums.end()) {
@@ -1797,6 +1937,12 @@ bool Sema::unify(const TypePtr& aIn, const TypePtr& bIn) {
         for (size_t i = 0; i < a->args.size(); ++i) {
             if (!unify(a->args[i], b->args[i])) return false;
         }
+        if (a->kind == TypeKind::Struct) {
+            if (a->const_args.size() != b->const_args.size()) return false;
+            for (size_t i = 0; i < a->const_args.size(); ++i) {
+                if (!constValEqual(a->const_args[i], b->const_args[i])) return false;
+            }
+        }
         return true;
     }
     return true;
@@ -1834,7 +1980,8 @@ void Sema::requireResolved(const TypePtr& t, const SourceLoc& loc,
 }
 
 bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
-                            std::unordered_map<long long, TypePtr>& binds) {
+                            std::unordered_map<long long, TypePtr>& binds,
+                            std::unordered_map<long long, ConstVal>* constBinds) {
     TypePtr pattern = pruneType(patternIn);
     TypePtr concrete = pruneType(concreteIn);
     if (!pattern || !concrete) return false;
@@ -1877,7 +2024,7 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
             if (pattern->tdef != concrete->tdef) return false;
             if (pattern->args.size() != concrete->args.size()) return false;
             for (size_t i = 0; i < pattern->args.size(); ++i) {
-                if (!matchTypePattern(pattern->args[i], concrete->args[i], binds)) {
+                if (!matchTypePattern(pattern->args[i], concrete->args[i], binds, constBinds)) {
                     return false;
                 }
             }
@@ -1887,16 +2034,38 @@ bool Sema::matchTypePattern(const TypePtr& patternIn, const TypePtr& concreteIn,
                 pattern->assoc_name != concrete->assoc_name) {
                 return false;
             }
-            return matchTypePattern(pattern->base, concrete->base, binds);
+            return matchTypePattern(pattern->base, concrete->base, binds, constBinds);
         default:
             return true;
     }
     if (pattern->args.size() != concrete->args.size()) return false;
     for (size_t i = 0; i < pattern->args.size(); ++i) {
-        if (!matchTypePattern(pattern->args[i], concrete->args[i], binds)) return false;
+        if (!matchTypePattern(pattern->args[i], concrete->args[i], binds, constBinds)) return false;
+    }
+    if (pattern->kind == TypeKind::Struct) {
+        if (pattern->const_args.size() != concrete->const_args.size()) return false;
+        for (size_t i = 0; i < pattern->const_args.size(); ++i) {
+            const ConstVal& pc = pattern->const_args[i];
+            const ConstVal& cc = concrete->const_args[i];
+            if (pc.is_param) {
+                if (!constBinds) {
+                    if (!constValEqual(pc, cc)) return false;
+                    continue;
+                }
+                long long key = constParamKey(pc.owner_id, pc.index);
+                auto it = constBinds->find(key);
+                if (it != constBinds->end()) {
+                    if (!constValEqual(it->second, cc)) return false;
+                } else {
+                    (*constBinds)[key] = cc;
+                }
+            } else if (!constValEqual(pc, cc)) {
+                return false;
+            }
+        }
     }
     if (pattern->kind == TypeKind::Function) {
-        return matchTypePattern(pattern->ret, concrete->ret, binds);
+        return matchTypePattern(pattern->ret, concrete->ret, binds, constBinds);
     }
     return true;
 }
@@ -2203,6 +2372,7 @@ void Sema::registerTypes() {
                 fail(tp.loc, "duplicate type parameter '" + tp.name + "'");
             }
         }
+        validateConstParams(d->const_params, d->type_params, 0, "struct '" + d->name + "'");
         d->owner_id = freshOwnerId();
         d->type_param_count = static_cast<int>(d->type_params.size());
         res_.structs[d->name] = d;
@@ -2220,6 +2390,10 @@ void Sema::registerTypes() {
             fail(d->loc, "duplicate type name '" + d->name + "'");
         }
         if (d->variants.empty()) fail(d->loc, "enum '" + d->name + "' must have at least one variant");
+        if (!d->const_params.empty()) {
+            fail(d->loc, "const generic parameters are only supported on structs, functions, "
+                         "methods and impl blocks");
+        }
         std::unordered_set<std::string> tpNames;
         for (auto& tp : d->type_params) {
             if (isReservedTypeName(tp.name)) {
@@ -2263,6 +2437,15 @@ void Sema::resolveStructFields(StructDecl* d) {
         scope[d->type_params[i].name] = makeTypeParamType(d->owner_id, static_cast<int>(i),
                                                           d->type_params[i].name);
     }
+    auto savedConst = current_const_params_;
+    current_const_params_.clear();
+    for (size_t i = 0; i < d->const_params.size(); ++i) {
+        ConstVal cv;
+        cv.is_param = true;
+        cv.owner_id = d->owner_id;
+        cv.index = static_cast<int>(i);
+        current_const_params_[d->const_params[i].name] = cv;
+    }
     std::unordered_set<std::string> names;
     for (auto& f : d->fields) {
         if (!names.insert(f.name).second) {
@@ -2270,6 +2453,7 @@ void Sema::resolveStructFields(StructDecl* d) {
         }
         d->resolved_field_types.push_back(resolveTypeExpr(f.type, scope, false));
     }
+    current_const_params_ = savedConst;
 }
 
 void Sema::resolveEnumFields(EnumDecl* d) {
@@ -2428,6 +2612,10 @@ void Sema::registerTraits() {
             fail(t->loc, "duplicate type name '" + t->name + "'");
         }
         t->owner_id = freshOwnerId();
+        if (!t->const_params.empty()) {
+            fail(t->loc, "const generic parameters are only supported on structs, functions, "
+                         "methods and impl blocks");
+        }
         // Resolve generic trait parameters. `Self` is index 0 of the trait's
         // owner id; generic parameters are indices 1..N.
         TypePtr selfType = makeTypeParamType(t->owner_id, 0, "Self");
@@ -2540,9 +2728,12 @@ void Sema::registerTraits() {
                     (void)resolveTypeExpr(a.default_type, tscope, false);
                 }
             }
-            std::unordered_set<std::string> methodNames;
+        std::unordered_set<std::string> methodNames;
         for (auto& mp : t->methods) {
             FnDecl* m = mp.get();
+            if (!m->const_params.empty()) {
+                fail(m->loc, "const generic parameters are not supported on trait methods");
+            }
             if (!methodNames.insert(m->name).second) {
                 fail(m->loc, "duplicate method '" + m->name + "' in trait '" + t->name + "'");
             }
@@ -2624,6 +2815,17 @@ void Sema::resolveFunctionSignature(FnDecl* fn, const std::string& what) {
         tps.push_back(pt);
         scope[tp.name] = pt;
     }
+    validateConstParams(fn->const_params, fn->type_params, fn->owner_id,
+                        "function '" + fn->name + "'");
+    auto savedConst = current_const_params_;
+    current_const_params_.clear();
+    for (size_t i = 0; i < fn->const_params.size(); ++i) {
+        ConstVal cv;
+        cv.is_param = true;
+        cv.owner_id = fn->owner_id;
+        cv.index = static_cast<int>(i);
+        current_const_params_[fn->const_params[i].name] = cv;
+    }
     for (size_t i = 0; i < fn->type_params.size(); ++i) {
         const TypeParamDecl& tp = fn->type_params[i];
         for (const TraitBoundDecl& b : tp.bounds) {
@@ -2641,12 +2843,20 @@ void Sema::resolveFunctionSignature(FnDecl* fn, const std::string& what) {
         }
         fn->resolved_params.push_back(resolveTypeExpr(p.type, scope, false));
     }
+    for (auto& cp : fn->const_params) {
+        if (paramNames.count(cp.name)) {
+            fail(cp.loc, "const generic parameter '" + cp.name +
+                             "' conflicts with a function parameter of the same name");
+        }
+    }
     fn->resolved_ret = fn->ret_type ? resolveReturnTypeExpr(fn->ret_type, scope, fn->ret_type->loc)
                                     : makePrimType(TypeKind::Unit);
+    current_const_params_ = savedConst;
     fn->type_param_count = static_cast<int>(fn->type_params.size());
     if (fn->name == "main") {
         if (!fn->params.empty()) fail(fn->loc, "main() cannot take parameters");
-        if (!fn->type_params.empty()) fail(fn->loc, "main() cannot be generic");
+        if (!fn->type_params.empty() || !fn->const_params.empty())
+            fail(fn->loc, "main() cannot be generic");
         TypePtr r = pruneType(fn->resolved_ret);
         if (r->kind != TypeKind::Unit && r->kind != TypeKind::Int) {
             fail(fn->loc, "main() must return Unit or Int");
@@ -2689,7 +2899,8 @@ void Sema::registerFunctions() {
         }
         if (fn->is_extern) {
             if (fn->name == "main") fail(fn->loc, "main() cannot be declared extern");
-            if (!fn->type_params.empty()) fail(fn->loc, "extern functions cannot be generic");
+            if (!fn->type_params.empty() || !fn->const_params.empty())
+                fail(fn->loc, "extern functions cannot be generic");
             if (fn->body) fail(fn->loc, "extern functions cannot have a body");
             // Explicit ABI strings: known names are validated here; whether an
             // ABI applies to the selected target is diagnosed by the backend
@@ -2754,10 +2965,25 @@ void Sema::registerImpls() {
         ImplDecl* d = ip.get();
         TraitDecl* savedTraitCtx = current_trait_ctx_;
         auto savedTraitArgs = current_trait_args_;
+        auto savedConstParams = current_const_params_;
         auto info = std::make_unique<ImplInfo>();
         info->decl = d;
         info->owner_id = freshOwnerId();
         info->type_param_count = static_cast<int>(d->type_params.size());
+        info->const_param_count = static_cast<int>(d->const_params.size());
+        validateConstParams(d->const_params, d->type_params, info->owner_id,
+                            "impl block");
+        if (!d->const_params.empty() && !d->trait_name.empty()) {
+            fail(d->loc, "const generic parameters are not supported on trait impls");
+        }
+        current_const_params_.clear();
+        for (size_t i = 0; i < d->const_params.size(); ++i) {
+            ConstVal cv;
+            cv.is_param = true;
+            cv.owner_id = info->owner_id;
+            cv.index = static_cast<int>(i);
+            current_const_params_[d->const_params[i].name] = cv;
+        }
 
         std::unordered_map<std::string, TypePtr> tscope;
         std::unordered_set<std::string> tpNames;
@@ -2783,6 +3009,23 @@ void Sema::registerImpls() {
         }
 
         TypePtr target = resolveTypeExpr(d->target, tscope, false);
+        for (size_t i = 0; i < d->const_params.size(); ++i) {
+            bool used = false;
+            if (target && target->kind == TypeKind::Struct) {
+                for (auto& c : target->const_args) {
+                    if (c.is_param && c.owner_id == info->owner_id &&
+                        c.index == static_cast<int>(i)) {
+                        used = true;
+                        break;
+                    }
+                }
+            }
+            if (!used) {
+                fail(d->const_params[i].loc, "const generic parameter '" +
+                                                 d->const_params[i].name +
+                                                 "' is not used in the impl target");
+            }
+        }
         info->target = target;
         if (target->kind == TypeKind::Struct) info->sdef = target->sdef;
         else if (target->kind == TypeKind::Enum) info->edef = target->edef;
@@ -3025,6 +3268,9 @@ void Sema::registerImpls() {
         info->methods.reserve(d->methods.size());
         for (auto& mp : d->methods) {
             FnDecl* m = mp.get();
+            if (!m->const_params.empty()) {
+                fail(m->loc, "const generic parameters on methods are not supported yet");
+            }
             MethodInfo mi;
             mi.decl = m;
             mi.name = m->name;
@@ -3095,6 +3341,12 @@ void Sema::registerImpls() {
                     fail(p.loc, "duplicate parameter '" + p.name + "'");
                 }
                 first = false;
+            }
+            for (auto& cp : d->const_params) {
+                if (paramNames.count(cp.name)) {
+                    fail(cp.loc, "const generic parameter '" + cp.name +
+                                     "' conflicts with a method parameter of the same name");
+                }
             }
             if (info->is_trait && !mi.has_self) {
                 fail(m->loc, "trait method '" + m->name + "' must take self");
@@ -3177,6 +3429,7 @@ void Sema::registerImpls() {
         }
         current_trait_ctx_ = savedTraitCtx;
         current_trait_args_ = savedTraitArgs;
+        current_const_params_ = savedConstParams;
     }
 }
 
@@ -3606,6 +3859,7 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
     bool savedAllowReturn = allow_return_;
     TraitDecl* savedTraitCtx = current_trait_ctx_;
     auto savedTraitArgs = current_trait_args_;
+    auto savedConstParams = current_const_params_;
 
     current_ret_ = method ? method->ret_type : fn->resolved_ret;
     current_lambda_depth_ = 0;
@@ -3613,12 +3867,20 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
     unsafe_depth_ = (fn && fn->is_unsafe) ? 1 : 0;
     allow_return_ = true;
     current_type_params_.clear();
+    current_const_params_.clear();
 
     if (impl) {
         current_trait_ctx_ = impl->is_trait ? impl->trait : nullptr;
         current_trait_args_ = impl->is_trait ? impl->trait_args : std::vector<TypePtr>{};
         for (size_t i = 0; i < impl->type_params.size(); ++i) {
             current_type_params_[impl->decl->type_params[i].name] = impl->type_params[i];
+        }
+        for (size_t i = 0; i < impl->decl->const_params.size(); ++i) {
+            ConstVal cv;
+            cv.is_param = true;
+            cv.owner_id = impl->owner_id;
+            cv.index = static_cast<int>(i);
+            current_const_params_[impl->decl->const_params[i].name] = cv;
         }
         if (method) {
             if (impl->is_trait) {
@@ -3667,6 +3929,13 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
         for (size_t i = 0; i < fn->resolved_type_params.size(); ++i) {
             current_type_params_[fn->type_params[i].name] = fn->resolved_type_params[i];
         }
+        for (size_t i = 0; i < fn->const_params.size(); ++i) {
+            ConstVal cv;
+            cv.is_param = true;
+            cv.owner_id = fn->owner_id;
+            cv.index = static_cast<int>(i);
+            current_const_params_[fn->const_params[i].name] = cv;
+        }
     }
 
     pushScope();
@@ -3709,6 +3978,7 @@ void Sema::checkFunctionBody(FnDecl* fn, ImplInfo* impl, MethodInfo* method) {
     allow_return_ = savedAllowReturn;
     current_trait_ctx_ = savedTraitCtx;
     current_trait_args_ = savedTraitArgs;
+    current_const_params_ = savedConstParams;
 }
 
 void Sema::checkAllBodies() {
@@ -4334,6 +4604,7 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
         case Expr::Kind::StructInit: {
             StructDecl* sdef = nullptr;
             std::vector<TypePtr> fixedArgs;
+            std::vector<ConstVal> fixedConstArgs;
             bool viaAlias = false;
             auto sit = res_.structs.find(e->op);
             if (sit != res_.structs.end()) {
@@ -4343,6 +4614,7 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
                 if (at->kind == TypeKind::Struct && at->sdef) {
                     sdef = at->sdef;
                     fixedArgs = at->args;
+                    fixedConstArgs = at->const_args;
                     viaAlias = true;
                 } else {
                     fail(e->loc, "type alias '" + e->op + "' does not name a struct");
@@ -4364,7 +4636,23 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
                     subst[typeParamKey(sdef->owner_id, i)] = tv;
                 }
             }
-            TypePtr st = makeStructType(sdef, freshArgs);
+            std::vector<ConstVal> constArgs;
+            if (viaAlias) {
+                constArgs = fixedConstArgs;
+            } else if (!sdef->const_params.empty()) {
+                if (expected) {
+                    TypePtr ex = pruneType(expected);
+                    if (ex->kind == TypeKind::Struct && ex->sdef == sdef &&
+                        ex->const_args.size() == sdef->const_params.size()) {
+                        constArgs = ex->const_args;
+                    }
+                }
+                if (constArgs.empty()) {
+                    fail(e->loc, "cannot infer the const arguments of struct '" + sdef->name +
+                                     "'; add a type annotation");
+                }
+            }
+            TypePtr st = makeStructType(sdef, freshArgs, constArgs);
             if (expected) {
                 TypePtr ex = pruneType(expected);
                 // When a trait object is expected, the outer checkExpr applies
@@ -4386,7 +4674,12 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
                 if (idx < 0) {
                     fail(f.second->loc, "struct '" + sdef->name + "' has no field '" + f.first + "'");
                 }
-                TypePtr ft = pruneType(substituteType(sdef->resolved_field_types[idx], subst));
+                std::unordered_map<long long, ConstVal> csubst;
+                for (size_t ci = 0; ci < constArgs.size(); ++ci) {
+                    csubst[constParamKey(sdef->owner_id, static_cast<int>(ci))] = constArgs[ci];
+                }
+                TypePtr ft = pruneType(substituteType(sdef->resolved_field_types[idx],
+                                                      subst, &csubst));
                 checkExpr(f.second, ft);
             }
             if (seen.size() != sdef->fields.size()) {
@@ -4408,7 +4701,7 @@ TypePtr Sema::checkExpr(const ExprPtr& e, const TypePtr& expected) {
                 freshArgs[i] = arg;
             }
             deferTypeBoundCheck(sdef->type_params, freshArgs, e->loc);
-            t = makeStructType(sdef, freshArgs);
+            t = makeStructType(sdef, freshArgs, constArgs);
             break;
         }
     }
@@ -4471,6 +4764,14 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
         e->ref_name = name;
         return v->type;
     }
+    auto cpit = current_const_params_.find(name);
+    if (cpit != current_const_params_.end()) {
+        e->ref_kind = RefKind::ConstParam;
+        e->const_param_owner = cpit->second.owner_id;
+        e->const_param_index = cpit->second.index;
+        e->ref_name = name;
+        return makePrimType(TypeKind::Int);
+    }
     if (name == "PI") {
         e->ref_kind = RefKind::BuiltinConst;
         e->ref_name = "PI";
@@ -4509,6 +4810,10 @@ TypePtr Sema::checkIdent(const ExprPtr& e, const TypePtr& expected) {
         FnDecl* fn = fit->second;
         e->ref_kind = RefKind::Function;
         e->ref_name = name;
+        if (!fn->const_params.empty()) {
+            fail(e->loc, "generic function '" + name +
+                             "' with const parameters must be called directly");
+        }
         if (fn->is_unsafe) {
             fail(e->loc, "cannot use unsafe function '" + name +
                              "' as a value; call it inside an unsafe block or unsafe fn");
@@ -5904,15 +6209,31 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                 // struct: `Pair::<Int>::make(x)`.
                 auto ssit = res_.structs.find(prefix);
                 if (ssit != res_.structs.end() && suffix.find("::") == std::string::npos) {
-                    checkTypeArity(prefix, e->call_type_args.size(),
-                                   ssit->second->type_params.size(), e->loc);
-                    std::vector<TypePtr> concrete;
-                    for (auto& te : e->call_type_args) {
-                        concrete.push_back(pruneType(normalizeType(
-                            resolveTypeExpr(te, current_type_params_, false), true, e->loc)));
+                    StructDecl* sdef = ssit->second;
+                    size_t nt = sdef->type_params.size();
+                    size_t nc = sdef->const_params.size();
+                    if (nc == 0) {
+                        checkTypeArity(prefix, e->call_type_args.size(), nt, e->loc);
+                    } else if (e->call_type_args.size() != nt + nc) {
+                        fail(e->loc, "type '" + prefix + "' expects " + std::to_string(nt) +
+                                         " type argument(s) and " + std::to_string(nc) +
+                                         " const argument(s), got " +
+                                         std::to_string(e->call_type_args.size()));
                     }
-                    deferTypeBoundCheck(ssit->second->type_params, concrete, e->loc);
-                    return checkStaticMethodCall(e, prefix, suffix, expected, &concrete);
+                    std::vector<TypePtr> concrete;
+                    for (size_t i = 0; i < nt; ++i) {
+                        concrete.push_back(pruneType(normalizeType(
+                            resolveTypeExpr(e->call_type_args[i], current_type_params_, false),
+                            true, e->loc)));
+                    }
+                    std::vector<ConstVal> prefixConsts;
+                    for (size_t i = 0; i < nc; ++i) {
+                        prefixConsts.push_back(resolveConstArgExpr(
+                            e->call_type_args[nt + i], sdef->const_params[i].name, e->loc));
+                    }
+                    deferTypeBoundCheck(sdef->type_params, concrete, e->loc);
+                    return checkStaticMethodCall(e, prefix, suffix, expected, &concrete,
+                                                 nc ? &prefixConsts : nullptr);
                 }
             }
             if (name == "Set::new") {
@@ -5964,26 +6285,44 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                     fail(e->loc, "function '" + name + "' expects " + std::to_string(n) +
                                      " argument(s), got " + std::to_string(e->args.size()));
                 }
-                if (e->call_type_args.size() != fn->resolved_type_params.size()) {
-                    fail(e->loc, "wrong number of type arguments for function '" + name + "'");
+                size_t nt = fn->resolved_type_params.size();
+                size_t nc = fn->const_params.size();
+                if (e->call_type_args.size() != nt + nc) {
+                    if (nc == 0) {
+                        fail(e->loc, "wrong number of type arguments for function '" + name + "'");
+                    }
+                    fail(e->loc, "function '" + name + "' expects " + std::to_string(nt) +
+                                     " type argument(s) and " + std::to_string(nc) +
+                                     " const argument(s), got " +
+                                     std::to_string(e->call_type_args.size()));
                 }
                 std::vector<TypePtr> concrete;
-                for (auto& te : e->call_type_args) {
+                for (size_t i = 0; i < nt; ++i) {
                     concrete.push_back(pruneType(normalizeType(
-                        resolveTypeExpr(te, current_type_params_, false), true, e->loc)));
+                        resolveTypeExpr(e->call_type_args[i], current_type_params_, false),
+                        true, e->loc)));
+                }
+                std::vector<ConstVal> constArgs;
+                for (size_t i = 0; i < nc; ++i) {
+                    constArgs.push_back(resolveConstArgExpr(
+                        e->call_type_args[nt + i], fn->const_params[i].name, e->loc));
                 }
                 checkTraitBounds(fn->resolved_type_params, concrete, e->loc);
                 std::unordered_map<long long, TypePtr> subst;
                 for (size_t i = 0; i < concrete.size(); ++i) {
                     subst[typeParamKey(fn->owner_id, static_cast<int>(i))] = concrete[i];
                 }
+                std::unordered_map<long long, ConstVal> csubst;
+                for (size_t i = 0; i < constArgs.size(); ++i) {
+                    csubst[constParamKey(fn->owner_id, static_cast<int>(i))] = constArgs[i];
+                }
                 std::vector<TypePtr> instParams;
                 for (auto& pt : fn->resolved_params) {
                     instParams.push_back(pruneType(normalizeType(
-                        substituteType(pt, subst), true, e->loc)));
+                        substituteType(pt, subst, &csubst), true, e->loc)));
                 }
                 TypePtr instRet = pruneType(normalizeType(
-                    substituteType(fn->resolved_ret, subst), true, e->loc));
+                    substituteType(fn->resolved_ret, subst, &csubst), true, e->loc));
                 bool anyNever = false;
                 for (size_t i = 0; i < n; ++i) {
                     TypePtr at = pruneType(checkExpr(e->args[i], instParams[i]));
@@ -6000,6 +6339,7 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                 callee->ref_kind = RefKind::Function;
                 callee->ref_name = name;
                 callee->ref_type_args = concrete;
+                callee->ref_const_args = constArgs;
                 callee->type = makeFunctionType(instParams, instRet);
                 return anyNever ? makePrimType(TypeKind::Never) : instRet;
             }
@@ -6028,6 +6368,11 @@ TypePtr Sema::checkCall(const ExprPtr& e, const TypePtr& expected) {
                                      " argument(s), got " + std::to_string(e->args.size()));
                 }
                 bool anyNever = false;
+                if (!fn->const_params.empty()) {
+                    fail(e->loc, "generic function '" + name +
+                                     "' has const generic parameters; call it with explicit "
+                                     "type and const arguments");
+                }
                 if (fn->type_param_count == 0) {
                     for (size_t i = 0; i < n; ++i) {
                         TypePtr at = pruneType(checkExpr(e->args[i], fn->resolved_params[i]));
@@ -6364,7 +6709,8 @@ TypePtr Sema::checkMapNewCall(const ExprPtr& e, const TypePtr& expected) {
 
 TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeName,
                                     const std::string& methodName, const TypePtr& expected,
-                                    const std::vector<TypePtr>* prefixArgs) {
+                                    const std::vector<TypePtr>* prefixArgs,
+                                    const std::vector<ConstVal>* prefixConstArgs) {
     ExprPtr callee = e->a;
     std::vector<ImplInfo*> impls;
     TypePtr aliasTarget;
@@ -6434,7 +6780,9 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
     TypePtr explicitReceiver;
     if (prefixArgs) {
         if (targetStruct) {
-            explicitReceiver = makeStructType(targetStruct, *prefixArgs);
+            explicitReceiver = makeStructType(
+                targetStruct, *prefixArgs,
+                prefixConstArgs ? *prefixConstArgs : std::vector<ConstVal>{});
         } else if (targetEnum) {
             explicitReceiver = makeEnumType(targetEnum, *prefixArgs);
         } else {
@@ -6442,10 +6790,13 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
                              typeName + "::" + methodName + "'");
         }
     }
+    std::unordered_map<long long, ConstVal> implConstBinds;
+    std::vector<ConstVal> constConcrete;
     if (aliasTarget || explicitReceiver) {
         std::unordered_map<long long, TypePtr> implBinds;
         if (!matchTypePattern(foundImpl->target,
-                              aliasTarget ? aliasTarget : explicitReceiver, implBinds)) {
+                              aliasTarget ? aliasTarget : explicitReceiver, implBinds,
+                              &implConstBinds)) {
             fail(e->loc, "static method '" + typeName + "::" + methodName +
                              (explicitReceiver
                                   ? "' is not available for the supplied type arguments"
@@ -6461,6 +6812,14 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
             freshArgs.push_back(a);
             subst[typeParamKey(foundImpl->owner_id, i)] = a;
         }
+        for (int i = 0; i < foundImpl->const_param_count; ++i) {
+            auto bit = implConstBinds.find(constParamKey(foundImpl->owner_id, i));
+            if (bit == implConstBinds.end()) {
+                fail(e->loc, "cannot infer const parameters of static method '" + typeName +
+                                 "::" + methodName + "'");
+            }
+            constConcrete.push_back(bit->second);
+        }
         for (size_t j = 0; j < found->method_type_params.size(); ++j) {
             int idx = foundImpl->type_param_count + static_cast<int>(j);
             TypePtr tv = freshTypeVar();
@@ -6468,6 +6827,11 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
             subst[typeParamKey(foundImpl->owner_id, idx)] = tv;
         }
     } else {
+        if (foundImpl->const_param_count > 0) {
+            fail(e->loc, "cannot infer const parameters of static method '" + typeName +
+                             "::" + methodName +
+                             "'; supply explicit type arguments on the type name");
+        }
         for (int i = 0; i < totalTypeParams; ++i) {
             TypePtr tv = freshTypeVar();
             freshArgs.push_back(tv);
@@ -6476,11 +6840,14 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
     }
     std::vector<TypePtr> instParams;
     for (auto& pt : found->param_types) {
-        instParams.push_back(
-            pruneType(normalizeType(substituteType(pt, subst), true, e->loc)));
+        instParams.push_back(pruneType(normalizeType(
+            substituteType(pt, subst, implConstBinds.empty() ? nullptr : &implConstBinds),
+            true, e->loc)));
     }
-    TypePtr instRet =
-        pruneType(normalizeType(substituteType(found->ret_type, subst), true, e->loc));
+    TypePtr instRet = pruneType(normalizeType(
+        substituteType(found->ret_type, subst,
+                       implConstBinds.empty() ? nullptr : &implConstBinds),
+        true, e->loc));
 
     bool anyNever = false;
     for (size_t i = 0; i < e->args.size(); ++i) {
@@ -6499,6 +6866,7 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
         callee->ref_kind = RefKind::StaticMethod;
         callee->ref_impl = foundImpl->index;
         callee->ref_name = methodName;
+        callee->ref_const_args = constConcrete;
         return makePrimType(TypeKind::Never);
     }
     std::vector<TypePtr> concrete;
@@ -6517,6 +6885,7 @@ TypePtr Sema::checkStaticMethodCall(const ExprPtr& e, const std::string& typeNam
     callee->ref_impl = foundImpl->index;
     callee->ref_name = methodName;
     callee->ref_type_args = concrete;
+    callee->ref_const_args = constConcrete;
     callee->type = makeFunctionType(instParams, instRet);
     return instRet;
 }
@@ -6656,7 +7025,8 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
                 requireUnsafe(e->loc, "calling unsafe method '" + name + "'");
             }
             std::unordered_map<long long, TypePtr> binds;
-            if (!matchTypePattern(impl->target, rt, binds)) continue;
+            std::unordered_map<long long, ConstVal> cbinds;
+            if (!matchTypePattern(impl->target, rt, binds, &cbinds)) continue;
             for (auto& mtp : m.method_type_params) {
                 binds[typeParamKey(mtp->owner_id, mtp->index)] = freshTypeVar();
             }
@@ -6668,12 +7038,15 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
             bool anyNever = false;
             for (size_t i = 0; i < e->args.size(); ++i) {
                 TypePtr expectedArg = pruneType(normalizeType(
-                    substituteType(m.param_types[i + 1], binds), true, e->loc));
+                    substituteType(m.param_types[i + 1], binds,
+                                   cbinds.empty() ? nullptr : &cbinds),
+                    true, e->loc));
                 TypePtr at = pruneType(checkExpr(e->args[i], expectedArg));
                 if (at->kind == TypeKind::Never) anyNever = true;
             }
-            TypePtr retT =
-                pruneType(normalizeType(substituteType(m.ret_type, binds), true, e->loc));
+            TypePtr retT = pruneType(normalizeType(
+                substituteType(m.ret_type, binds, cbinds.empty() ? nullptr : &cbinds),
+                true, e->loc));
             if (!anyNever) {
                 if (expected && retT->kind != TypeKind::Never) {
                     TypePtr ex = pruneType(expected);
@@ -6713,9 +7086,18 @@ TypePtr Sema::checkMethodCall(const ExprPtr& e, const TypePtr& expected) {
                 for (auto& mtp : m.method_type_params) allTypeParams.push_back(mtp);
                 checkTraitBounds(allTypeParams, concrete, e->loc);
             }
+            std::vector<ConstVal> methodConstArgs;
+            for (int i = 0; i < impl->const_param_count; ++i) {
+                auto bit = cbinds.find(constParamKey(impl->owner_id, i));
+                if (bit == cbinds.end()) {
+                    fail(e->loc, "cannot infer const parameters of method '" + name + "'");
+                }
+                methodConstArgs.push_back(bit->second);
+            }
             e->method_kind = MethodKind::Inherent;
             e->method_impl = impl->index;
             e->method_type_args = concrete;
+            e->method_const_args = methodConstArgs;
             return anyNever ? makePrimType(TypeKind::Never) : retT;
         }
 

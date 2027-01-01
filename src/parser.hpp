@@ -44,12 +44,14 @@ private:
 
     // Type level
     TypeExprPtr parseType();
+    TypeExprPtr parseGenericArg();
     bool consumeTypeGt();
     bool consumeTypeLt();
     // `Trait` or `Trait<Arg, ...>` in a bound position (generic parameters,
     // where clauses, supertraits, impl headers, `impl Trait`).
     TraitBoundDecl parseTraitBound(const std::string& what);
-    std::vector<TypeParamDecl> parseGenericParams();
+    void parseGenericParams(std::vector<TypeParamDecl>& typeParams,
+                            std::vector<ConstParamDecl>& constParams);
     std::vector<Param> parseParams();
     // `where T: Trait + Other, U: Trait` after a declaration header. Bounds
     // are merged into the matching type parameter declarations as a

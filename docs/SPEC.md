@@ -162,6 +162,7 @@ param := 'var'? Ident ':' type | 'self'
 - `self` 只能作为方法/ trait 方法的第一个参数。
 - 没有函数重载；顶层函数名必须唯一。
 - `main` 不能有参数，返回 `Unit` 或 `Int`。
+- 函数可在类型参数之后声明 const 泛型参数（`fn fill<const N: Int>(...)`，见 §6）；`main` 与 `extern` 函数不能带 const 泛型参数。
 - `unsafe fn` 的函数体是 unsafe 上下文（可做裸指针解引用/指针算术/volatile 访问/调用 unsafe 函数）；在 safe 代码中调用 `unsafe fn`（或 unsafe 方法）是编译错误，见 §14。
 
 ### 4.3 结构体
@@ -179,7 +180,7 @@ struct Empty {}
 let p = Point { x: 1.0, y: 2.0 }
 ```
 
-- 结构体字面量通过字段类型推断泛型实参；无法推断时需要变量/返回类型上下文。
+- 结构体字面量通过字段类型推断类型实参；const 泛型实参无法从字段推断，必须从变量标注、返回类型或类型别名等期望类型获得，否则报错 `cannot infer the const arguments of struct 'Buf'; add a type annotation`。
 - 如果结构体字段是函数类型，可以直接用 `obj.field(args...)` 调用；同名方法优先于函数字段。
 
 ### 4.4 枚举
@@ -544,6 +545,15 @@ match value {
 - 泛型静态方法：impl 类型参数和方法类型参数都必须能从参数/期望类型推断；否则报错。
 - 类型参数约束在调用点检查（bound 中可写泛型 trait 实参，如 `T: Convert<Int>`、`where T: Convert<Int>`；缺/多实参报 `trait 'X' expects N type argument(s), got M`）；trait 实现的约束（如 `impl<T: Show> Show for Box<T>`）在 trait 匹配时检查；泛型 trait 的参数约束（`trait Convert<T: Show>`）在 impl 注册后检查其实参。
 - 关联类型投影（`Self::Item`、`T::Item`、`<T as Container>::Item`、`Wrap::Item`）是类型层面的表达式：`T::Item` 要求 `T` 带有声明 `Item` 的 trait 约束；具体基类型的投影在类型检查时归一化为匹配 impl 的绑定类型（见 §7.2）。投影可出现在函数/方法签名、结构体/枚举字段、类型别名、局部标注与泛型实参中。
+
+### 6.1 const 泛型（最小集，仅 `Int`）
+
+- 声明：`struct Buf<T, const N: Int> { ... }`、`fn fill<const N: Int>(...)`、`impl<T, const N: Int> Buf<T, N> { ... }`（固有 impl）。const 参数必须写在全部类型参数之后，类型只能是 `Int`；声明的参数名不得与类型参数/函数参数重名。
+- 使用：泛型实参按“类型实参在前、const 实参在后”的顺序给出并必须写全（有 const 参数的函数调用不支持只写一部分实参，也不支持省略后推断；如 `Buf<Int, 8>`、`fill::<4>()`、`Buf::<Int, 8>::make(...)`）。const 实参仅接受非负整数字面量、当前可见且类型为 `Int` 的顶层 `const`（初始化表达式为可求值的整数常量表达式）或外层 const 泛型参数；负数字面量/浮点/布尔等非类型 token 在实参位置是语法错误，命名非法实参报 `const argument for parameter 'N' must be a non-negative integer literal or integer constant`。
+- 函数/方法体内的 `N` 是编译期 `Int` 值，可用于表达式（循环上界、算术等），不能赋值；不作为运行期参数。
+- 类型与单态化：`Buf<Int, 8>` 与 `Buf<Int, 16>` 是不同的具体类型，分别单态化（符号名包含 const 值）；同一字段布局的前提下布局仍由字段类型决定。不加入内建 `Array<T, N>`，`Array<T>` 行为不变。
+- 结构体字面量与类型别名：`Buf { ... }` 的 const 实参从期望类型获得；`type Buf4 = Buf<String, 4>` 可作为期望类型/构造/标注别名使用。
+- 限制（首版）：`enum`、`trait`、类型别名与 trait impl 不支持 const 参数；方法级 const 参数不支持（`impl<const N: Int>` 的 `N` 在方法签名和方法体内可见）；不支持 const 泛型默认值；不支持负数/任意常量表达式作为 const 实参；递归类型仍按现有规则处理。违反声明位置/类型报清晰诊断（见 `docs/DIAGNOSTICS.md`）。
 
 ---
 

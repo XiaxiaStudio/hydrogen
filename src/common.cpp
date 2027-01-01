@@ -161,6 +161,22 @@ DiagnosticInfo classifyDiagnostic(const std::string& message) {
         code = "H0501";
     } else if (hasSub(m, "recursive")) {
         code = "H0502";
+    } else if (hasSub(m, "main() cannot be generic")) {
+        code = "H0304";
+    } else if (hasSub(m, "const generic parameter") &&
+               (hasSub(m, "must have type") || hasSub(m, "conflicts with a function parameter"))) {
+        code = hasSub(m, "must have type") ? "H0200" : "H0302";
+    } else if (hasSub(m, "const generic parameters are only supported")) {
+        code = "H0503";
+    } else if (hasSub(m, "const generic parameters are not supported on trait impls") ||
+               hasSub(m, "const generic parameters not supported on trait methods") ||
+               hasSub(m, "const generic parameters on methods are not supported yet") ||
+               hasSub(m, "const generic parameters are not supported on trait methods")) {
+        code = "H0802";
+    } else if (hasSub(m, "has const generic parameters; call it")) {
+        code = "H0503";
+    } else if (hasSub(m, "const argument for parameter")) {
+        code = "H0800";
     } else if (hasSub(m, "generic trait") || hasSub(m, "generic type alias") ||
                hasSub(m, "generic type") || hasSub(m, "generic method") ||
                hasSub(m, "type parameter") || hasSub(m, "type argument") ||

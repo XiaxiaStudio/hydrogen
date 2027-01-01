@@ -1,0 +1,5 @@
+struct Bad<const N: String> {
+    v: Int
+}
+
+fn main() {}

@@ -45,10 +45,12 @@ struct TraitBoundDecl {
 };
 
 struct TypeExpr {
-    enum class Kind { Named, Function, Dyn, Projection, Pointer, ImplTrait };
+    enum class Kind { Named, Function, Dyn, Projection, Pointer, ImplTrait, ConstArg };
     Kind kind = Kind::Named;
     SourceLoc loc;
     std::string name;
+    // Kind::ConstArg: non-negative integer literal as a const generic argument.
+    long long const_value = 0;
     // Pointer type syntax `*const T` / `*mut T`: `name` is "const" or "mut"
     // and args[0] is the pointee type.
     std::vector<std::shared_ptr<TypeExpr>> args;
@@ -72,6 +74,12 @@ using TypeExprPtr = std::shared_ptr<TypeExpr>;
 struct TypeParamDecl {
     std::string name;
     std::vector<TraitBoundDecl> bounds;
+    SourceLoc loc;
+};
+
+struct ConstParamDecl {
+    std::string name;
+    std::shared_ptr<TypeExpr> type_ann;
     SourceLoc loc;
 };
 
@@ -195,6 +203,7 @@ enum class RefKind {
     None,
     Local,
     Const,
+    ConstParam,
     Function,
     BuiltinFunc,
     BuiltinConst,
@@ -304,6 +313,7 @@ struct Expr {
     int ref_impl = -1;
     int ref_variant = -1;
     std::vector<TypePtr> ref_type_args;
+    std::vector<ConstVal> ref_const_args;
 
     MethodKind method_kind = MethodKind::None;
     int method_impl = -1;
@@ -313,6 +323,9 @@ struct Expr {
     std::vector<TypePtr> method_trait_args;
     std::string method_builtin;
     std::vector<TypePtr> method_type_args;
+    std::vector<ConstVal> method_const_args;
+    int const_param_owner = -1;
+    int const_param_index = -1;
     bool method_mutating = false;
     // Set by Sema when this expression is coerced from a concrete type (or a
     // type parameter) to a `dyn Trait` trait object. The expression's `type`
@@ -374,6 +387,7 @@ struct FnDecl {
     std::string name;
     SourceLoc loc;
     std::vector<TypeParamDecl> type_params;
+    std::vector<ConstParamDecl> const_params;
     std::vector<Param> params;
     TypeExprPtr ret_type;  // nullptr means Unit
     BlockPtr body;         // nullptr for trait method signatures
@@ -428,6 +442,7 @@ struct StructDecl {
     std::string name;
     SourceLoc loc;
     std::vector<TypeParamDecl> type_params;
+    std::vector<ConstParamDecl> const_params;
     std::vector<StructField> fields;
     // `#[repr(C)]`, `#[repr(packed)]`, `#[repr(align(N))]` attributes.
     bool reprC = false;
@@ -451,6 +466,7 @@ struct EnumDecl {
     std::string name;
     SourceLoc loc;
     std::vector<TypeParamDecl> type_params;
+    std::vector<ConstParamDecl> const_params;
     std::vector<EnumVariant> variants;
     bool builtin = false;
     // Parsed `#[repr(...)]` hints; rejected for enums by Sema (clear
@@ -488,6 +504,7 @@ struct TraitDecl {
     // `Self` type is always index 0 of `owner_id`; trait type parameters are
     // indices 1..N. `resolved_type_params` is filled by Sema.
     std::vector<TypeParamDecl> type_params;
+    std::vector<ConstParamDecl> const_params;
     std::vector<TypePtr> resolved_type_params;
     // `trait Sub: Super + Other { ... }` (static supertraits; resolved by
     // Sema after all traits are registered).
@@ -566,6 +583,7 @@ inline bool traitIsAncestor(TraitDecl* sub, TraitDecl* anc) {
 struct ImplDecl {
     SourceLoc loc;
     std::vector<TypeParamDecl> type_params;
+    std::vector<ConstParamDecl> const_params;
     TypeExprPtr target;
     std::string trait_name;  // empty for inherent impl
     // `impl Convert<Int> for Foo`: generic trait arguments (empty for an

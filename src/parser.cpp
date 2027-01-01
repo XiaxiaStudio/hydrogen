@@ -267,7 +267,7 @@ TypeExprPtr Parser::parseType() {
             errorHere("expected type argument");
         }
         while (true) {
-            t->args.push_back(parseType());
+            t->args.push_back(parseGenericArg());
             if (match(TokKind::Comma)) continue;
             break;
         }
@@ -297,6 +297,17 @@ TypeExprPtr Parser::parseType() {
     return t;
 }
 
+TypeExprPtr Parser::parseGenericArg() {
+    if (check(TokKind::IntLit)) {
+        const Token& t = advance();
+        auto e = newTypeExpr(t.loc);
+        e->kind = TypeExpr::Kind::ConstArg;
+        e->const_value = t.int_value;
+        return e;
+    }
+    return parseType();
+}
+
 TraitBoundDecl Parser::parseTraitBound(const std::string& what) {
     const Token& name = expectIdent(what);
     TraitBoundDecl b;
@@ -316,11 +327,30 @@ TraitBoundDecl Parser::parseTraitBound(const std::string& what) {
     return b;
 }
 
-std::vector<TypeParamDecl> Parser::parseGenericParams() {
-    std::vector<TypeParamDecl> out;
-    if (!match(TokKind::Lt)) return out;
+void Parser::parseGenericParams(std::vector<TypeParamDecl>& out,
+                                std::vector<ConstParamDecl>& constOut) {
+    if (!match(TokKind::Lt)) return;
     if (check(TokKind::Gt) || check(TokKind::GtGt)) errorHere("expected type parameter");
+    bool seenConst = false;
     while (true) {
+        if (check(TokKind::KwConst)) {
+            const Token& kw = advance();
+            const Token& name = expectIdent("const parameter name");
+            expect(TokKind::Colon, "':' after const parameter name");
+            TypeExprPtr ty = parseType();
+            ConstParamDecl c;
+            c.name = name.text;
+            c.loc = kw.loc;
+            c.type_ann = std::move(ty);
+            constOut.push_back(std::move(c));
+            seenConst = true;
+            if (match(TokKind::Comma)) {
+                if (check(TokKind::Gt) || check(TokKind::GtGt)) break;
+                continue;
+            }
+            break;
+        }
+        if (seenConst) errorHere("type parameter cannot follow const generic parameter");
         const Token& name = expectIdent("type parameter name");
         TypeParamDecl p;
         p.name = name.text;
@@ -339,7 +369,6 @@ std::vector<TypeParamDecl> Parser::parseGenericParams() {
         break;
     }
     if (!consumeTypeGt()) errorHere("expected '>' to close type parameters");
-    return out;
 }
 
 void Parser::parseWhereClause(std::vector<TypeParamDecl>& params) {
@@ -737,7 +766,7 @@ FnDeclPtr Parser::parseFnDecl(bool require_body) {
     fn->name = name.text;
     fn->loc = kw.loc;
     fn->is_unsafe = isUnsafe;
-    fn->type_params = parseGenericParams();
+    parseGenericParams(fn->type_params, fn->const_params);
     fn->params = parseParams();
     desugarImplTraitParams(fn.get());
     if (match(TokKind::Arrow)) {
@@ -794,7 +823,7 @@ FnDeclPtr Parser::parseExternFnDecl() {
     fn->loc = kw.loc;
     fn->is_extern = true;
     fn->extern_abi = abi;
-    fn->type_params = parseGenericParams();
+    parseGenericParams(fn->type_params, fn->const_params);
     fn->params = parseParams();
     if (match(TokKind::Arrow)) fn->ret_type = parseType();
     parseWhereClause(fn->type_params);
@@ -814,7 +843,7 @@ StructDeclPtr Parser::parseStructDecl() {
     auto d = std::make_shared<StructDecl>();
     d->name = name.text;
     d->loc = kw.loc;
-    d->type_params = parseGenericParams();
+    parseGenericParams(d->type_params, d->const_params);
     parseWhereClause(d->type_params);
     expect(TokKind::LBrace, "'{' after struct name");
     while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
@@ -837,7 +866,7 @@ EnumDeclPtr Parser::parseEnumDecl() {
     auto d = std::make_shared<EnumDecl>();
     d->name = name.text;
     d->loc = kw.loc;
-    d->type_params = parseGenericParams();
+    parseGenericParams(d->type_params, d->const_params);
     parseWhereClause(d->type_params);
     expect(TokKind::LBrace, "'{' after enum name");
     while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
@@ -869,7 +898,7 @@ ImplDeclPtr Parser::parseImplDecl() {
     const Token& kw = expect(TokKind::KwImpl);
     auto d = std::make_shared<ImplDecl>();
     d->loc = kw.loc;
-    d->type_params = parseGenericParams();
+    parseGenericParams(d->type_params, d->const_params);
     TypeExprPtr first = parseType();
     if (match(TokKind::KwFor)) {
         if (first->kind != TypeExpr::Kind::Named) {
@@ -911,7 +940,7 @@ TraitDeclPtr Parser::parseTraitDecl() {
     auto d = std::make_shared<TraitDecl>();
     d->name = name.text;
     d->loc = kw.loc;
-    d->type_params = parseGenericParams();
+    parseGenericParams(d->type_params, d->const_params);
     if (match(TokKind::Colon)) {
         while (true) {
             d->supertraits.push_back(parseTraitBound("supertrait name"));
@@ -1549,7 +1578,7 @@ ExprPtr Parser::parsePrimary() {
                 }
                 std::vector<TypeExprPtr> typeArgs;
                 while (true) {
-                    typeArgs.push_back(parseType());
+                    typeArgs.push_back(parseGenericArg());
                     if (match(TokKind::Comma)) continue;
                     break;
                 }

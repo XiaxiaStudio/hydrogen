@@ -1,0 +1,8 @@
+struct Buf<T, const N: Int> {
+    v: T
+}
+
+fn main() {
+    let a: Buf<Int, 8> = Buf { v: 1 }
+    let b: Buf<Int, 9> = a
+}

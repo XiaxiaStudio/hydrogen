@@ -869,20 +869,28 @@ std::string traitBoundText(const TraitBoundDecl& b) {
     return s;
 }
 
-std::string typeParamsText(const std::vector<TypeParamDecl>& tps) {
-    if (tps.empty()) return "";
+std::string typeParamsText(const std::vector<TypeParamDecl>& tps,
+                           const std::vector<ConstParamDecl>& cps = {}) {
+    if (tps.empty() && cps.empty()) return "";
     std::string s = "<";
-    for (size_t i = 0; i < tps.size(); ++i) {
-        if (i) s += ", ";
-        s += tps[i].name;
-        for (auto& b : tps[i].bounds) s += ": " + traitBoundText(b);
+    bool first = true;
+    for (auto& tp : tps) {
+        if (!first) s += ", ";
+        first = false;
+        s += tp.name;
+        for (auto& b : tp.bounds) s += ": " + traitBoundText(b);
+    }
+    for (auto& cp : cps) {
+        if (!first) s += ", ";
+        first = false;
+        s += "const " + cp.name + ": Int";
     }
     s += ">";
     return s;
 }
 
 std::string fnSignature(const FnDecl* fn, const TypeView& view) {
-    std::string s = "fn " + fn->name + typeParamsText(fn->type_params) + "(";
+    std::string s = "fn " + fn->name + typeParamsText(fn->type_params, fn->const_params) + "(";
     for (size_t i = 0; i < fn->params.size(); ++i) {
         if (i) s += ", ";
         const Param& p = fn->params[i];
@@ -1147,7 +1155,7 @@ void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) 
     for (auto& tp : prog.traits) {
         const TraitDecl* t = tp.get();
         SourceLoc nameLoc = findNameLoc(t->loc, t->name, text);
-        std::string sig = "trait " + t->name + typeParamsText(t->type_params) + " { ";
+        std::string sig = "trait " + t->name + typeParamsText(t->type_params, t->const_params) + " { ";
         bool firstMember = true;
         for (auto& a : t->assoc_types) {
             if (!firstMember) sig += "; ";
@@ -1200,7 +1208,7 @@ void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) 
     for (auto& sp : prog.structs) {
         const StructDecl* s = sp.get();
         SourceLoc nameLoc = findNameLoc(s->loc, s->name, text);
-        std::string sig = "struct " + s->name + typeParamsText(s->type_params) + " {";
+        std::string sig = "struct " + s->name + typeParamsText(s->type_params, s->const_params) + " {";
         for (size_t i = 0; i < s->fields.size(); ++i) {
             sig += (i ? ", " : " ");
             sig += s->fields[i].name + ": ";
@@ -1224,7 +1232,7 @@ void collectHoverCtx(const Analysis& a, const std::string& text, HoverCtx& ctx) 
     for (auto& ep : prog.enums) {
         const EnumDecl* e = ep.get();
         SourceLoc nameLoc = findNameLoc(e->loc, e->name, text);
-        std::string sig = "enum " + e->name + typeParamsText(e->type_params) + " {";
+        std::string sig = "enum " + e->name + typeParamsText(e->type_params, e->const_params) + " {";
         for (size_t i = 0; i < e->variants.size(); ++i) {
             const EnumVariant& v = e->variants[i];
             sig += (i ? ", " : " ") + v.name;
@@ -1669,7 +1677,7 @@ std::string fnSignatureSubst(const FnDecl* fn, const TypeView& view,
     std::unordered_map<long long, TypePtr> subst;
     for (auto& pt : fn->resolved_params) collectTypeParamSubst(pt, names, subst);
     if (fn->resolved_ret) collectTypeParamSubst(fn->resolved_ret, names, subst);
-    std::string s = "fn " + fn->name + typeParamsText(fn->type_params) + "(";
+    std::string s = "fn " + fn->name + typeParamsText(fn->type_params, fn->const_params) + "(";
     for (size_t i = 0; i < fn->params.size(); ++i) {
         if (i) s += ", ";
         const Param& p = fn->params[i];
@@ -3841,6 +3849,8 @@ std::string typeExprDisplay(const TypeExprPtr& te) {
             }
             return s;
         }
+        case TypeExpr::Kind::ConstArg:
+            return std::to_string(te->const_value);
         case TypeExpr::Kind::Function: {
             std::string s = "fn(";
             for (size_t i = 0; i < te->params.size(); ++i) {

@@ -1,0 +1,9 @@
+struct Buf<T, const N: Int> {
+    v: T
+}
+
+const K: String = "x"
+
+fn main() {
+    let b: Buf<Int, K> = Buf { v: 1 }
+}

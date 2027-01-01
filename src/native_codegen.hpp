@@ -180,6 +180,7 @@ private:
     std::vector<std::unordered_map<std::string, VarLoc>> scopes_;
     std::vector<LoopCtx> loops_;
     std::unordered_map<long long, TypePtr> subst_;
+    std::unordered_map<long long, ConstVal> const_subst_;
     // True while evaluating a top-level assignment expression statement whose
     // Unit result is discarded (avoids a dead `movz x0, 0` per loop iteration).
     bool discardResult_ = false;
@@ -243,8 +244,10 @@ private:
     ImplInfo* resolveTraitImplType(const TypePtr& recvType, const std::string& traitName,
                                    std::vector<TypePtr>& implArgs) const;
 
-    std::string ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs);
-    std::string ensureMethod(ImplInfo* impl, int methodIdx, const std::vector<TypePtr>& typeArgs);
+    std::string ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs,
+                               const std::vector<long long>& constArgs = {});
+    std::string ensureMethod(ImplInfo* impl, int methodIdx, const std::vector<TypePtr>& typeArgs,
+                             const std::vector<long long>& constArgs = {});
     std::string ensureConst(ConstDecl* c);
     std::string ensureCloneHelper(const TypePtr& t);
     std::string ensureIterHelper(const IterSpec& spec, bool clone);
@@ -349,17 +352,19 @@ private:
     void emitFmodHelper(const std::string& label);
     void emitFormatHelper(const std::string& label);
     void emitDynamicFormat(const ExprPtr& e);
-    void emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs, const std::string& label,
+    void emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs,
+                      const std::vector<long long>& constArgs, const std::string& label,
                       bool isMain);
     void emitMethod(ImplInfo* impl, int methodIdx, const std::vector<TypePtr>& typeArgs,
-                    const std::string& label);
+                    const std::vector<long long>& constArgs, const std::string& label);
     size_t emitPrologueAndParams(const std::vector<std::string>& paramNames,
                                  const std::vector<TypePtr>& paramTypes);
     void finishFunction(size_t frameAt, bool mainUnitZero, const TypePtr& ret);
     void emitLambdaBody(const ExprPtr& lambda, const std::vector<TypePtr>& paramTypes,
                         const TypePtr& ret, const std::vector<std::string>& captureNames,
                         const std::vector<TypePtr>& captureTypes, const std::string& label,
-                        const std::unordered_map<long long, TypePtr>& subst);
+                        const std::unordered_map<long long, TypePtr>& subst,
+                        const std::unordered_map<long long, ConstVal>& constSubst);
     void emitConstFn(ConstDecl* c, const std::string& label);
     void emitConstAccess(ConstDecl* c);
 

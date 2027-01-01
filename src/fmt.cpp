@@ -202,6 +202,7 @@ bool isGenericLt(const std::vector<TokKind>& kinds, size_t i) {
         }
         switch (k) {
             case TokKind::Ident:
+            case TokKind::IntLit:
                 ++idents;
                 break;
             case TokKind::Comma:

@@ -88,10 +88,16 @@ TypePtr makeTypeParamType(int owner_id, int index, const std::string& name) {
 }
 
 TypePtr makeStructType(StructDecl* def, const std::vector<TypePtr>& args) {
+    return makeStructType(def, args, {});
+}
+
+TypePtr makeStructType(StructDecl* def, const std::vector<TypePtr>& args,
+                       const std::vector<ConstVal>& constArgs) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Struct;
     t->sdef = def;
     t->args = args;
+    t->const_args = constArgs;
     return t;
 }
 
@@ -346,6 +352,11 @@ bool typeHasTypeParam(const TypePtr& tIn) {
         t->kind == TypeKind::RwWriteGuard || t->kind == TypeKind::Pointer ||
         t->kind == TypeKind::Struct || t->kind == TypeKind::Enum) {
         for (auto& a : t->args) if (typeHasTypeParam(a)) return true;
+        if (t->kind == TypeKind::Struct) {
+            for (auto& c : t->const_args) {
+                if (c.is_param) return true;
+            }
+        }
     }
     if (t->kind == TypeKind::Function) {
         for (auto& a : t->args) if (typeHasTypeParam(a)) return true;
@@ -412,8 +423,25 @@ std::string typeToString(const TypePtr& tIn) {
         case TypeKind::Map: return "Map" + typeArgsToString(t->args);
         case TypeKind::Set: return "Set" + typeArgsToString(t->args);
         case TypeKind::Struct:
-            return (t->sdef ? t->sdef->name : "<struct>") +
-                   (t->args.empty() ? "" : typeArgsToString(t->args));
+        {
+            std::string out = t->sdef ? t->sdef->name : "<struct>";
+            if (!t->args.empty() || !t->const_args.empty()) {
+                out += "<";
+                bool first = true;
+                for (auto& a : t->args) {
+                    if (!first) out += ", ";
+                    first = false;
+                    out += typeToString(a);
+                }
+                for (auto& c : t->const_args) {
+                    if (!first) out += ", ";
+                    first = false;
+                    out += constValToString(c);
+                }
+                out += ">";
+            }
+            return out;
+        }
         case TypeKind::Enum:
             return (t->edef ? t->edef->name : "<enum>") +
                    (t->args.empty() ? "" : typeArgsToString(t->args));
@@ -437,7 +465,8 @@ long long typeParamKey(int owner_id, int index) {
     return (static_cast<long long>(owner_id) << 32) ^ static_cast<unsigned int>(index);
 }
 
-TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, TypePtr>& subst) {
+TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, TypePtr>& subst,
+                       const std::unordered_map<long long, ConstVal>* constSubst) {
     TypePtr t = pruneType(tIn);
     if (!t) return t;
     switch (t->kind) {
@@ -447,11 +476,23 @@ TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, T
             return t;
         }
         case TypeKind::Struct: {
-            if (t->args.empty()) return t;
+            if (t->args.empty() && t->const_args.empty()) return t;
             std::vector<TypePtr> args;
             args.reserve(t->args.size());
-            for (auto& a : t->args) args.push_back(substituteType(a, subst));
-            return makeStructType(t->sdef, args);
+            for (auto& a : t->args) args.push_back(substituteType(a, subst, constSubst));
+            std::vector<ConstVal> cargs;
+            cargs.reserve(t->const_args.size());
+            for (auto& c : t->const_args) {
+                if (c.is_param && constSubst) {
+                    auto it = constSubst->find(constParamKey(c.owner_id, c.index));
+                    if (it != constSubst->end()) {
+                        cargs.push_back(it->second);
+                        continue;
+                    }
+                }
+                cargs.push_back(c);
+            }
+            return makeStructType(t->sdef, args, cargs);
         }
         case TypeKind::Enum: {
             if (t->args.empty()) return t;
@@ -517,6 +558,21 @@ TypePtr substituteType(const TypePtr& tIn, const std::unordered_map<long long, T
         default:
             return t;
     }
+}
+
+long long constParamKey(int owner_id, int index) {
+    return (static_cast<long long>(owner_id) << 32) ^ static_cast<unsigned int>(index);
+}
+
+bool constValEqual(const ConstVal& a, const ConstVal& b) {
+    if (a.is_param != b.is_param) return false;
+    if (a.is_param) return a.owner_id == b.owner_id && a.index == b.index;
+    return a.value == b.value;
+}
+
+std::string constValToString(const ConstVal& v) {
+    if (v.is_param) return "C" + std::to_string(v.owner_id) + "_" + std::to_string(v.index);
+    return std::to_string(v.value);
 }
 
 // ---------------------------------------------------------------------------

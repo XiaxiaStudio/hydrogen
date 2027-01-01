@@ -1,0 +1,59 @@
+struct Fixed<const N: Int> {
+    v: Int
+}
+
+struct Buf<T, const N: Int> {
+    v: T
+}
+
+const K: Int = 4
+
+type Buf4 = Buf<String, 4>
+
+    impl <T, const N: Int> Buf<T, N> {
+    fn byte_count(self) -> Int {
+        N * 2
+    }
+
+    fn wrapped(self) -> Buf<T, N> {
+        self
+    }
+
+    fn make(v: T) -> Buf<T, N> {
+        Buf { v: v }
+    }
+}
+
+impl <const N: Int> Fixed<N> {
+    fn get(self) -> Int {
+        N + self.v
+    }
+}
+
+fn inner<const N: Int>() -> Int {
+    N + 1
+}
+
+fn outer<const N: Int>() -> Int {
+    inner::<N>()
+}
+
+fn bump<const N: Int>(b: Buf<Int, N>) -> Int {
+    N + b.v
+}
+
+fn make_fixed<const N: Int>() -> Fixed<N> {
+    Fixed { v: N }
+}
+
+fn main() {
+    let a: Buf<Int, 8> = Buf::<Int, 8>::make(1)
+    let b: Buf<Int, 8> = Buf { v: 2 }
+    let c = a.wrapped()
+    let s: Buf4 = Buf4 { v: "x" }
+    let f: Fixed<5> = make_fixed::<5>()
+    let k: Fixed<K> = make_fixed::<K>()
+    println("{} {} {}", a.byte_count(), c.v, bump::<8>(b))
+    println("{} {} {}", s.byte_count(), s.v, outer::<4>())
+    println("{} {} {}", f.get(), make_fixed::<3>().get(), k.get())
+}

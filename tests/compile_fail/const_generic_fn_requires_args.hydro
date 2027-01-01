@@ -1,0 +1,7 @@
+fn twice<const N: Int>() -> Int {
+    N * 2
+}
+
+fn main() {
+    println("{}", twice())
+}

@@ -247,7 +247,10 @@ std::string NativeCodegen::newLabel(const std::string& prefix) {
 
 TypePtr NativeCodegen::concrete(const TypePtr& t) const {
     if (!t) return nullptr;
-    TypePtr out = subst_.empty() ? pruneType(t) : pruneType(substituteType(t, subst_));
+    TypePtr out = (subst_.empty() && const_subst_.empty())
+                      ? pruneType(t)
+                      : pruneType(substituteType(t, subst_,
+                                                  const_subst_.empty() ? nullptr : &const_subst_));
     // Monomorphized signatures may expose associated type projections on a
     // now-concrete base (`T::Item` with T = Wrap); normalize through the
     // trait impl table before any layout/mangling decision.
@@ -481,6 +484,7 @@ std::string NativeCodegen::mangleType(const TypePtr& tIn) const {
             std::string s = "S" + std::to_string(sd ? sd->name.size() : 0) + "_" +
                             (sd ? sd->name : std::string("?"));
             for (auto& a : t->args) s += mangleType(a);
+            for (auto& c : t->const_args) s += "C" + constValToString(c) + "Z";
             return s + "Z";
         }
         case TypeKind::Enum: {
@@ -552,8 +556,12 @@ std::vector<TypePtr> NativeCodegen::structFieldTypes(const TypePtr& structT) con
     for (size_t i = 0; i < t->args.size(); ++i) {
         sub[typeParamKey(sd->owner_id, static_cast<int>(i))] = t->args[i];
     }
+    std::unordered_map<long long, ConstVal> csub;
+    for (size_t i = 0; i < t->const_args.size(); ++i) {
+        csub[constParamKey(sd->owner_id, static_cast<int>(i))] = t->const_args[i];
+    }
     for (auto& ft : sd->resolved_field_types) {
-        out.push_back(pruneType(substituteType(ft, sub)));
+        out.push_back(pruneType(substituteType(ft, sub, csub.empty() ? nullptr : &csub)));
     }
     return out;
 }
@@ -701,7 +709,8 @@ void NativeCodegen::checkInstantiationType(const TypePtr& t, const SourceLoc& lo
     }
 }
 
-std::string NativeCodegen::ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgsIn) {
+std::string NativeCodegen::ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgsIn,
+                                           const std::vector<long long>& constArgsIn) {
     if (fn->is_extern) {
         // Direct calls are intercepted by evalCall -> emitExternCall. Reaching
         // here means the extern function was used as a first-class value; that
@@ -719,27 +728,41 @@ std::string NativeCodegen::ensureFunction(FnDecl* fn, const std::vector<TypePtr>
         unsupported(fn->loc, "cannot instantiate function '" + fn->name + "' with " +
                                  std::to_string(typeArgs.size()) + " type argument(s)");
     }
+    if (fn->const_params.size() != constArgsIn.size()) {
+        unsupported(fn->loc, "cannot instantiate function '" + fn->name + "' with " +
+                                 std::to_string(constArgsIn.size()) + " const argument(s)");
+    }
+    std::vector<long long> constArgs;
+    for (long long v : constArgsIn) {
+        if (v < 0) {
+            unsupported(fn->loc, "negative const argument for function '" + fn->name + "'");
+        }
+        constArgs.push_back(v);
+    }
     for (auto& a : typeArgs) checkInstantiationType(a, fn->loc, "generic function instantiation");
     std::string key = "fn:" + fn->name + "|";
     for (auto& a : typeArgs) key += mangleType(a) + ",";
+    for (long long v : constArgs) key += "c" + std::to_string(v) + ",";
     auto it = fnLabels_.find(key);
     if (it != fnLabels_.end()) return it->second;
-    bool isMain = fn->name == "main" && typeArgs.empty();
+    bool isMain = fn->name == "main" && typeArgs.empty() && constArgs.empty();
     std::string label;
     if (isMain) label = "h_main";
     else {
         label = "h_fn_" + mangleName(fn->name);
         for (auto& a : typeArgs) label += "__" + mangleType(a);
+        for (long long v : constArgs) label += "__c" + std::to_string(v);
     }
     fnLabels_[key] = label;
-    pushWork([this, fn, typeArgs, label, isMain]() {
-        emitFunction(fn, typeArgs, label, isMain);
+    pushWork([this, fn, typeArgs, constArgs, label, isMain]() {
+        emitFunction(fn, typeArgs, constArgs, label, isMain);
     });
     return label;
 }
 
 std::string NativeCodegen::ensureMethod(ImplInfo* impl, int methodIdx,
-                                        const std::vector<TypePtr>& typeArgsIn) {
+                                        const std::vector<TypePtr>& typeArgsIn,
+                                        const std::vector<long long>& constArgsIn) {
     if (!impl || methodIdx < 0 || methodIdx >= static_cast<int>(impl->methods.size())) {
         unsupported(SourceLoc{}, "internal error: invalid method instantiation");
     }
@@ -755,16 +778,29 @@ std::string NativeCodegen::ensureMethod(ImplInfo* impl, int methodIdx,
         unsupported(m.decl->loc, "cannot instantiate method '" + m.name + "' with " +
                                      std::to_string(typeArgs.size()) + " type argument(s)");
     }
+    if (impl->const_param_count != static_cast<int>(constArgsIn.size())) {
+        unsupported(m.decl->loc, "cannot instantiate method '" + m.name + "' with " +
+                                     std::to_string(constArgsIn.size()) + " const argument(s)");
+    }
+    std::vector<long long> constArgs;
+    for (long long v : constArgsIn) {
+        if (v < 0) {
+            unsupported(m.decl->loc, "negative const argument for method '" + m.name + "'");
+        }
+        constArgs.push_back(v);
+    }
     for (auto& a : typeArgs) checkInstantiationType(a, m.decl->loc, "generic method instantiation");
     std::string key = "m:" + std::to_string(impl->index) + ":" + std::to_string(methodIdx) + "|";
     for (auto& a : typeArgs) key += mangleType(a) + ",";
+    for (long long v : constArgs) key += "c" + std::to_string(v) + ",";
     auto it = methodLabels_.find(key);
     if (it != methodLabels_.end()) return it->second;
     std::string label = "h_m_" + std::to_string(impl->index) + "_" + mangleName(m.name);
     for (auto& a : typeArgs) label += "__" + mangleType(a);
+    for (long long v : constArgs) label += "__c" + std::to_string(v);
     methodLabels_[key] = label;
-    pushWork([this, impl, methodIdx, typeArgs, label]() {
-        emitMethod(impl, methodIdx, typeArgs, label);
+    pushWork([this, impl, methodIdx, typeArgs, constArgs, label]() {
+        emitMethod(impl, methodIdx, typeArgs, constArgs, label);
     });
     return label;
 }
@@ -3291,12 +3327,19 @@ void NativeCodegen::finishFunction(size_t frameAt, bool mainUnitZero, const Type
 }
 
 void NativeCodegen::emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs,
+                                 const std::vector<long long>& constArgs,
                                  const std::string& label, bool isMain) {
     fn_ = fn;
     isMain_ = isMain;
     subst_.clear();
+    const_subst_.clear();
     for (size_t i = 0; i < typeArgs.size() && i < fn->type_params.size(); ++i) {
         subst_[typeParamKey(fn->owner_id, static_cast<int>(i))] = concrete(typeArgs[i]);
+    }
+    for (size_t i = 0; i < constArgs.size() && i < fn->const_params.size(); ++i) {
+        ConstVal cv;
+        cv.value = constArgs[i];
+        const_subst_[constParamKey(fn->owner_id, static_cast<int>(i))] = cv;
     }
     ret_ = concrete(fn->resolved_ret);
     requireConcrete(ret_, fn->loc, "return type of '" + fn->name + "'");
@@ -3570,18 +3613,26 @@ void NativeCodegen::emitTestMain() {
 }
 
 void NativeCodegen::emitMethod(ImplInfo* impl, int methodIdx,
-                               const std::vector<TypePtr>& typeArgs, const std::string& label) {
+                               const std::vector<TypePtr>& typeArgs,
+                               const std::vector<long long>& constArgs,
+                               const std::string& label) {
     MethodInfo& m = impl->methods[methodIdx];
     FnDecl* fn = m.decl;
     fn_ = fn;
     isMain_ = false;
     subst_.clear();
+    const_subst_.clear();
     for (int i = 0; i < impl->type_param_count; ++i) {
         subst_[typeParamKey(impl->owner_id, i)] = concrete(typeArgs[i]);
     }
     for (size_t j = 0; j < m.method_type_params.size(); ++j) {
         int idx = impl->type_param_count + static_cast<int>(j);
         subst_[typeParamKey(impl->owner_id, idx)] = concrete(typeArgs[idx]);
+    }
+    for (int i = 0; i < impl->const_param_count && i < static_cast<int>(constArgs.size()); ++i) {
+        ConstVal cv;
+        cv.value = constArgs[i];
+        const_subst_[constParamKey(impl->owner_id, i)] = cv;
     }
     ret_ = concrete(fn->resolved_ret);
     requireConcrete(ret_, fn->loc, "return type of method '" + m.name + "'");
@@ -3614,6 +3665,7 @@ void NativeCodegen::emitMethod(ImplInfo* impl, int methodIdx,
     recordDebugFunction(dbgName, label, dbgStart, fn->loc);
     fn_ = nullptr;
     subst_.clear();
+    const_subst_.clear();
 }
 
 void NativeCodegen::emitConstAccess(ConstDecl* c) {
@@ -3688,10 +3740,12 @@ void NativeCodegen::emitLambdaBody(const ExprPtr& lambda,
                                    const std::vector<std::string>& captureNames,
                                    const std::vector<TypePtr>& captureTypes,
                                    const std::string& label,
-                                   const std::unordered_map<long long, TypePtr>& subst) {
+                                   const std::unordered_map<long long, TypePtr>& subst,
+                                   const std::unordered_map<long long, ConstVal>& constSubst) {
     fn_ = nullptr;
     isMain_ = false;
     subst_ = subst;
+    const_subst_ = constSubst;
     ret_ = concrete(ret);
     requireConcrete(ret_, lambda->loc, "lambda return type");
     retLabel_ = newLabel("lret");
@@ -3738,6 +3792,7 @@ void NativeCodegen::emitLambdaBody(const ExprPtr& lambda,
     finishFunction(frameAt, false, ret_);
     recordDebugFunction(label, label, dbgStart, lambda->loc);
     subst_.clear();
+    const_subst_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -4383,6 +4438,17 @@ void NativeCodegen::evalExprCore(const ExprPtr& e) {
                         unsupported(e->loc, "internal error: unknown constant '" + e->ref_name + "'");
                     }
                     emitConstAccess(it->second);
+                    break;
+                }
+                case RefKind::ConstParam: {
+                    auto cit = const_subst_.find(
+                        constParamKey(e->const_param_owner, e->const_param_index));
+                    if (cit == const_subst_.end()) {
+                        unsupported(e->loc,
+                                    "internal error: unresolved const generic parameter '" +
+                                        (e->ref_name.empty() ? e->str_value : e->ref_name) + "'");
+                    }
+                    asm_.movImm(X0, static_cast<uint64_t>(cit->second.value));
                     break;
                 }
                 case RefKind::BuiltinConst: {
@@ -5872,8 +5938,9 @@ void NativeCodegen::evalLambda(const ExprPtr& e) {
     }
     ldLocal(X0, closureSlot);
     auto substCopy = subst_;
-    pushWork([this, e, ptypes, retT, capNames, capTypes, lbl, substCopy]() {
-        emitLambdaBody(e, ptypes, retT, capNames, capTypes, lbl, substCopy);
+    auto constSubstCopy = const_subst_;
+    pushWork([this, e, ptypes, retT, capNames, capTypes, lbl, substCopy, constSubstCopy]() {
+        emitLambdaBody(e, ptypes, retT, capNames, capTypes, lbl, substCopy, constSubstCopy);
     });
 }
 
@@ -6828,15 +6895,38 @@ void NativeCodegen::evalCall(const ExprPtr& e) {
                     unsupported(e->loc, "cannot infer type arguments for call to '" + fn->name + "'");
                 }
             }
+            std::vector<long long> constArgs;
+            for (auto& cv : callee->ref_const_args) {
+                if (cv.is_param) {
+                    auto cit = const_subst_.find(constParamKey(cv.owner_id, cv.index));
+                    if (cit == const_subst_.end()) {
+                        unsupported(e->loc, "internal error: unresolved const argument in call to '" +
+                                                fn->name + "'");
+                    }
+                    constArgs.push_back(cit->second.value);
+                } else {
+                    constArgs.push_back(cv.value);
+                }
+            }
+            if (fn->const_params.size() != constArgs.size()) {
+                unsupported(e->loc, "cannot infer const arguments for call to '" + fn->name + "'");
+            }
             std::unordered_map<long long, TypePtr> fsub;
             for (size_t i = 0; i < typeArgs.size(); ++i) {
                 fsub[typeParamKey(fn->owner_id, static_cast<int>(i))] = typeArgs[i];
             }
+            std::unordered_map<long long, ConstVal> fconstsub;
+            for (size_t i = 0; i < constArgs.size(); ++i) {
+                ConstVal cv;
+                cv.value = constArgs[i];
+                fconstsub[constParamKey(fn->owner_id, static_cast<int>(i))] = cv;
+            }
             std::vector<TypePtr> paramTypes;
             for (auto& pt : fn->resolved_params) {
-                paramTypes.push_back(concrete(pruneType(substituteType(pt, fsub))));
+                paramTypes.push_back(concrete(pruneType(
+                    substituteType(pt, fsub, fconstsub.empty() ? nullptr : &fconstsub))));
             }
-            std::string label = ensureFunction(fn, typeArgs);
+            std::string label = ensureFunction(fn, typeArgs, constArgs);
             emitCallLabel(label, paramTypes, e->args);
             return;
         }
@@ -6857,12 +6947,33 @@ void NativeCodegen::evalCall(const ExprPtr& e) {
             for (size_t i = 0; i < typeArgs.size(); ++i) {
                 msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = typeArgs[i];
             }
+            std::vector<long long> constArgs;
+            std::unordered_map<long long, ConstVal> csub;
+            for (auto& cv : callee->ref_const_args) {
+                ConstVal resolved;
+                if (cv.is_param) {
+                    auto cit = const_subst_.find(constParamKey(cv.owner_id, cv.index));
+                    if (cit == const_subst_.end()) {
+                        unsupported(e->loc,
+                                    "internal error: unresolved const argument for static method '" +
+                                        callee->ref_name + "'");
+                    }
+                    resolved = cit->second;
+                } else {
+                    resolved = cv;
+                }
+                constArgs.push_back(resolved.value);
+                ConstVal cvv;
+                cvv.value = resolved.value;
+                csub[constParamKey(impl->owner_id, static_cast<int>(constArgs.size() - 1))] = cvv;
+            }
             MethodInfo& mi = impl->methods[methodIdx];
             std::vector<TypePtr> paramTypes;
             for (auto& pt : mi.decl->resolved_params) {
-                paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
+                paramTypes.push_back(concrete(pruneType(
+                    substituteType(pt, msub, csub.empty() ? nullptr : &csub))));
             }
-            std::string label = ensureMethod(impl, methodIdx, typeArgs);
+            std::string label = ensureMethod(impl, methodIdx, typeArgs, constArgs);
             emitCallLabel(label, paramTypes, e->args);
             return;
         }
@@ -9395,12 +9506,32 @@ void NativeCodegen::evalMethodCall(const ExprPtr& e) {
         for (size_t i = 0; i < typeArgs.size(); ++i) {
             msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = typeArgs[i];
         }
+        std::vector<long long> constArgs;
+        std::unordered_map<long long, ConstVal> csub;
+        for (auto& cv : e->method_const_args) {
+            ConstVal resolved;
+            if (cv.is_param) {
+                auto cit = const_subst_.find(constParamKey(cv.owner_id, cv.index));
+                if (cit == const_subst_.end()) {
+                    unsupported(e->loc, "internal error: unresolved const argument for method '" +
+                                            name + "'");
+                }
+                resolved = cit->second;
+            } else {
+                resolved = cv;
+            }
+            constArgs.push_back(resolved.value);
+            ConstVal cvv;
+            cvv.value = resolved.value;
+            csub[constParamKey(impl->owner_id, static_cast<int>(constArgs.size() - 1))] = cvv;
+        }
         MethodInfo& mi = impl->methods[mIdx];
         std::vector<TypePtr> paramTypes;
         for (auto& pt : mi.decl->resolved_params) {
-            paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
+            paramTypes.push_back(concrete(pruneType(
+                substituteType(pt, msub, csub.empty() ? nullptr : &csub))));
         }
-        std::string label = ensureMethod(impl, mIdx, typeArgs);
+        std::string label = ensureMethod(impl, mIdx, typeArgs, constArgs);
         emitCallWithReceiver(label, paramTypes, recv, e->args);
         return;
     }

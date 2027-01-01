@@ -1,0 +1,5 @@
+enum E<const N: Int> {
+    A
+}
+
+fn main() {}

@@ -1,0 +1,14 @@
+struct Fixed {
+    v: Int
+}
+
+impl Fixed {
+    fn get<const N: Int>(self) -> Int {
+        N
+    }
+}
+
+fn main() {
+    let f = Fixed { v: 1 }
+    println("{}", f.get())
+}

@@ -2,6 +2,17 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## Unreleased（2027-01-01，1.5.0 语言增量进行中）
+
+### Added / Changed
+
+- **范围重定（方案 2，用户决定）**：1.5.0 改为在 C++ 参考编译器上完成原 2.0 语言增量并发布；H 自举冻结为实验性/后续目标，不作为 1.5.0 门槛。CI/发布改为 `reference-checks`（参考全量回归）与 npm Trusted Publishing（不再构建/要求 H bootstrap seed）；文档见 `docs/2.0_PLAN.md` §12、`docs/SPEC_2.0_DELTA.md`。
+- **泛型 trait 声明**：`trait Convert<T>`、`impl Convert<Int> for X`、`T: Convert<Int>`、关联类型/supertrait/默认方法、静态分派单态化（ARM64+x64）与 `dyn` 拒绝/对象安全诊断；新增 4 正例 + 22 compile_fail。
+- **显式类型实参补齐**：`Map::<K,V>::new()`、`Map::new::<K,V>()` 与期望类型推断；静态构造器误用归 `H0304`；新增 1 正例 + 4 compile_fail。
+- **用户 `Iterator`/`IntoIterator` 设计门冻结**：保留内建 `Iterator<T>`；冻结 `Iter<T>`/`IntoIterator<T>` 协议、`for` desugar、值语义/GC/`dyn` 边界；1.5.0 不实现，推迟 2.x（依赖 `mut self` 可变接收者）。
+- **const 泛型最小集（仅 Int）**：struct、自由函数、固有 impl 支持 `const NAME: Int`（类型参数之后）；实参为非负整数字面量/可见 Int 顶层常量/外层 const 参数且必须显式写全；`N` 在函数/方法体内作编译期 Int 值；不同 const 值为不同具体类型并分别单态化（ARM64+x64）；不引入内建 `Array<T,N>`。方法级 const 参数、trait impl/trait/enum/类型别名的 const 参数首版不支持。新增 `tests/run/const_generics.hydro`、`tests/x64/const_generics.hydro` 与 9 个 compile_fail；`SPEC.md` §6.1、`SPEC_2.0_DELTA.md` §3、`DIAGNOSTICS.md` 与 LSP/fmt 同步。
+- 验证（2027-01-01）：`tests/run_tests.py` **732/732**、`tests/tools_cli/run_tooling_tests.py` **46/46**、`tests/x64/run_x64_tests.py` **308/308**、`fmt --check --quiet` 干净；编译失败语料 257 个全部命中已登记类别（无 H0900）。
+
 ## 1.4.26 M3 首批语言增量 + H 512MiB GC + H x86_64-linux 后端（2027-01-01）
 
 ### Added / Changed

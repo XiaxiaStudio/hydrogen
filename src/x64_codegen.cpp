@@ -235,6 +235,7 @@ struct X64Codegen::Impl {
     // emitted: typeParamKey(owner_id, index) -> concrete type. concrete()
     // applies it before every layout/type query, mirroring ARM64's subst_.
     std::unordered_map<long long, TypePtr> subst_;
+    std::unordered_map<long long, ConstVal> const_subst_;
 
     // A lambda body is emitted after the enclosing function: the closure
     // creation code runs inline, the body is queued as a work item (in the
@@ -250,6 +251,7 @@ struct X64Codegen::Impl {
         std::vector<TypePtr> paramTypes;
         TypePtr retType;
         std::unordered_map<long long, TypePtr> subst;
+        std::unordered_map<long long, ConstVal> constSubst;
     };
 
     struct VarLoc {
@@ -288,7 +290,10 @@ struct X64Codegen::Impl {
         // normalize associated type projections on now-concrete bases
         // (`T::Item` with T = Wrap) through the trait impl table, exactly
         // like the ARM64 backend's concrete().
-        TypePtr out = subst_.empty() ? pruneType(t) : pruneType(substituteType(t, subst_));
+        TypePtr out = (subst_.empty() && const_subst_.empty())
+                          ? pruneType(t)
+                          : pruneType(substituteType(t, subst_,
+                                                      const_subst_.empty() ? nullptr : &const_subst_));
         return normalizeProjectionType(out, sem_);
     }
 
@@ -717,7 +722,8 @@ struct X64Codegen::Impl {
     // Non-generic functions keep their historical label; each generic
     // instantiation gets a fresh unique label (leading dot => cannot collide
     // with any user function's "h_fn_<name>" label).
-    std::string ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgsIn) {
+    std::string ensureFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgsIn,
+                               const std::vector<long long>& constArgsIn = {}) {
         if (fn->is_extern) {
             unsupported(fn->loc, "extern \"C\" function '" + fn->name +
                                      "' cannot be used as a value by the x64 backend yet");
@@ -733,22 +739,34 @@ struct X64Codegen::Impl {
             unsupported(fn->loc, "cannot instantiate function '" + fn->name + "' with " +
                                      std::to_string(typeArgs.size()) + " type argument(s)");
         }
+        if (fn->const_params.size() != constArgsIn.size()) {
+            unsupported(fn->loc, "cannot instantiate function '" + fn->name + "' with " +
+                                     std::to_string(constArgsIn.size()) + " const argument(s)");
+        }
+        std::vector<long long> constArgs;
+        for (long long v : constArgsIn) {
+            if (v < 0) {
+                unsupported(fn->loc, "negative const argument for function '" + fn->name + "'");
+            }
+            constArgs.push_back(v);
+        }
         std::string key = "fn:" + fn->name + "|";
         for (auto& a : typeArgs) key += typeKey(a) + ",";
+        for (long long v : constArgs) key += "c" + std::to_string(v) + ",";
         auto it = fnLabels_.find(key);
         if (it != fnLabels_.end()) return it->second;
-        bool isMain = fn->name == "main" && typeArgs.empty();
+        bool isMain = fn->name == "main" && typeArgs.empty() && constArgs.empty();
         std::string label;
         if (isMain) {
             label = "h_main";
-        } else if (typeArgs.empty()) {
+        } else if (typeArgs.empty() && constArgs.empty()) {
             label = funcLabel(fn);
         } else {
             label = ".x64gfn_" + std::to_string(nextHelperId_++) + "_" + fn->name;
         }
         fnLabels_[key] = label;
-        pushWork([this, fn, typeArgs, label, isMain]() {
-            emitFunction(fn, typeArgs, label, isMain);
+        pushWork([this, fn, typeArgs, constArgs, label, isMain]() {
+            emitFunction(fn, typeArgs, constArgs, label, isMain);
         });
         return label;
     }
@@ -757,7 +775,8 @@ struct X64Codegen::Impl {
     // are the impl's type arguments followed by the method's own type
     // arguments (the order sema stores in ref_type_args/method_type_args).
     std::string ensureMethod(ImplInfo* impl, int methodIdx,
-                             const std::vector<TypePtr>& typeArgsIn) {
+                             const std::vector<TypePtr>& typeArgsIn,
+                             const std::vector<long long>& constArgsIn = {}) {
         if (!impl || methodIdx < 0 || methodIdx >= static_cast<int>(impl->methods.size())) {
             unsupported(SourceLoc{}, "internal error: invalid method instantiation");
         }
@@ -775,16 +794,29 @@ struct X64Codegen::Impl {
                                          std::to_string(typeArgs.size()) +
                                          " type argument(s)");
         }
+        if (impl->const_param_count != static_cast<int>(constArgsIn.size())) {
+            unsupported(m.decl->loc, "cannot instantiate method '" + m.name + "' with " +
+                                         std::to_string(constArgsIn.size()) +
+                                         " const argument(s)");
+        }
+        std::vector<long long> constArgs;
+        for (long long v : constArgsIn) {
+            if (v < 0) {
+                unsupported(m.decl->loc, "negative const argument for method '" + m.name + "'");
+            }
+            constArgs.push_back(v);
+        }
         std::string key = "m:" + std::to_string(impl->index) + ":" +
                           std::to_string(methodIdx) + "|";
         for (auto& a : typeArgs) key += typeKey(a) + ",";
+        for (long long v : constArgs) key += "c" + std::to_string(v) + ",";
         auto it = methodLabels_.find(key);
         if (it != methodLabels_.end()) return it->second;
         std::string label = ".x64m_" + std::to_string(nextHelperId_++) + "_" +
                             std::to_string(impl->index) + "_" + m.name;
         methodLabels_[key] = label;
-        pushWork([this, impl, methodIdx, typeArgs, label]() {
-            emitMethod(impl, methodIdx, typeArgs, label);
+        pushWork([this, impl, methodIdx, typeArgs, constArgs, label]() {
+            emitMethod(impl, methodIdx, typeArgs, constArgs, label);
         });
         return label;
     }
@@ -885,8 +917,12 @@ struct X64Codegen::Impl {
         for (size_t i = 0; i < t->args.size(); ++i) {
             sub[typeParamKey(sd->owner_id, static_cast<int>(i))] = t->args[i];
         }
+        std::unordered_map<long long, ConstVal> csub;
+        for (size_t i = 0; i < t->const_args.size(); ++i) {
+            csub[constParamKey(sd->owner_id, static_cast<int>(i))] = t->const_args[i];
+        }
         for (auto& ft : sd->resolved_field_types) {
-            out.push_back(pruneType(substituteType(ft, sub)));
+            out.push_back(pruneType(substituteType(ft, sub, csub.empty() ? nullptr : &csub)));
         }
         return out;
     }
@@ -1008,6 +1044,7 @@ struct X64Codegen::Impl {
                 std::string k = "S" +
                                 std::to_string(reinterpret_cast<uintptr_t>(t->sdef)) + "<";
                 for (auto& a : t->args) k += typeKey(a) + ",";
+                for (auto& c : t->const_args) k += "c" + constValToString(c) + ",";
                 return k + ">";
             }
             case TypeKind::Enum: {
@@ -1633,6 +1670,16 @@ struct X64Codegen::Impl {
                 } else {
                     a_.mov(RAX, slotMem(v->slot));
                 }
+                return;
+            }
+            case RefKind::ConstParam: {
+                auto cit = const_subst_.find(
+                    constParamKey(e->const_param_owner, e->const_param_index));
+                if (cit == const_subst_.end()) {
+                    unsupported(e->loc,
+                                "internal error: unresolved const generic parameter '" + name + "'");
+                }
+                a_.movImm(RAX, static_cast<uint64_t>(cit->second.value));
                 return;
             }
             case RefKind::BuiltinConst: {
@@ -3459,6 +3506,7 @@ struct X64Codegen::Impl {
         task.paramTypes = std::move(ptypes);
         task.retType = retT;
         task.subst = subst_;
+        task.constSubst = const_subst_;
         // The body is emitted later as an independent work item; it must see
         // the enclosing generic instantiation's substitution.
         pushWork([this, task = std::move(task)]() { emitLambdaBody(task); });
@@ -3846,15 +3894,39 @@ struct X64Codegen::Impl {
                                             "' with " + std::to_string(typeArgs.size()) +
                                             " type argument(s)");
                 }
+                std::vector<long long> constArgs;
+                for (auto& cv : callee->ref_const_args) {
+                    if (cv.is_param) {
+                        auto cit = const_subst_.find(constParamKey(cv.owner_id, cv.index));
+                        if (cit == const_subst_.end()) {
+                            unsupported(e->loc,
+                                        "internal error: unresolved const argument in call to '" +
+                                            fn->name + "'");
+                        }
+                        constArgs.push_back(cit->second.value);
+                    } else {
+                        constArgs.push_back(cv.value);
+                    }
+                }
+                if (fn->const_params.size() != constArgs.size()) {
+                    unsupported(e->loc, "cannot infer const arguments for call to '" + fn->name + "'");
+                }
                 std::unordered_map<long long, TypePtr> fsub;
                 for (size_t i = 0; i < typeArgs.size(); ++i) {
                     fsub[typeParamKey(fn->owner_id, static_cast<int>(i))] = typeArgs[i];
                 }
+                std::unordered_map<long long, ConstVal> fconstsub;
+                for (size_t i = 0; i < constArgs.size(); ++i) {
+                    ConstVal cv;
+                    cv.value = constArgs[i];
+                    fconstsub[constParamKey(fn->owner_id, static_cast<int>(i))] = cv;
+                }
                 std::vector<TypePtr> paramTypes;
                 for (auto& pt : fn->resolved_params) {
-                    paramTypes.push_back(concrete(pruneType(substituteType(pt, fsub))));
+                    paramTypes.push_back(concrete(pruneType(
+                        substituteType(pt, fsub, fconstsub.empty() ? nullptr : &fconstsub))));
                 }
-                std::string label = ensureFunction(fn, typeArgs);
+                std::string label = ensureFunction(fn, typeArgs, constArgs);
                 emitCallTo(label, paramTypes, e->args, e->loc);
                 return;
             }
@@ -3890,12 +3962,34 @@ struct X64Codegen::Impl {
                 for (size_t i = 0; i < typeArgs.size(); ++i) {
                     msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = typeArgs[i];
                 }
+                std::vector<long long> constArgs;
+                std::unordered_map<long long, ConstVal> csub;
+                for (auto& cv : callee->ref_const_args) {
+                    ConstVal resolved;
+                    if (cv.is_param) {
+                        auto cit = const_subst_.find(constParamKey(cv.owner_id, cv.index));
+                        if (cit == const_subst_.end()) {
+                            unsupported(e->loc,
+                                        "internal error: unresolved const argument for static "
+                                        "method '" + callee->ref_name + "'");
+                        }
+                        resolved = cit->second;
+                    } else {
+                        resolved = cv;
+                    }
+                    constArgs.push_back(resolved.value);
+                    ConstVal cvv;
+                    cvv.value = resolved.value;
+                    csub[constParamKey(impl->owner_id,
+                                       static_cast<int>(constArgs.size() - 1))] = cvv;
+                }
                 MethodInfo& mi = impl->methods[methodIdx];
                 std::vector<TypePtr> paramTypes;
                 for (auto& pt : mi.decl->resolved_params) {
-                    paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
+                    paramTypes.push_back(concrete(pruneType(
+                        substituteType(pt, msub, csub.empty() ? nullptr : &csub))));
                 }
-                std::string label = ensureMethod(impl, methodIdx, typeArgs);
+                std::string label = ensureMethod(impl, methodIdx, typeArgs, constArgs);
                 emitCallTo(label, paramTypes, e->args, e->loc);
                 return;
             }
@@ -6452,12 +6546,34 @@ struct X64Codegen::Impl {
             for (size_t i = 0; i < typeArgs.size(); ++i) {
                 msub[typeParamKey(impl->owner_id, static_cast<int>(i))] = typeArgs[i];
             }
+            std::vector<long long> constArgs;
+            std::unordered_map<long long, ConstVal> csub;
+            for (auto& cv : e->method_const_args) {
+                ConstVal resolved;
+                if (cv.is_param) {
+                    auto cit = const_subst_.find(constParamKey(cv.owner_id, cv.index));
+                    if (cit == const_subst_.end()) {
+                        unsupported(e->loc,
+                                    "internal error: unresolved const argument for method '" +
+                                        name + "'");
+                    }
+                    resolved = cit->second;
+                } else {
+                    resolved = cv;
+                }
+                constArgs.push_back(resolved.value);
+                ConstVal cvv;
+                cvv.value = resolved.value;
+                csub[constParamKey(impl->owner_id,
+                                   static_cast<int>(constArgs.size() - 1))] = cvv;
+            }
             MethodInfo& mi = impl->methods[mIdx];
             std::vector<TypePtr> paramTypes;
             for (auto& pt : mi.decl->resolved_params) {
-                paramTypes.push_back(concrete(pruneType(substituteType(pt, msub))));
+                paramTypes.push_back(concrete(pruneType(
+                    substituteType(pt, msub, csub.empty() ? nullptr : &csub))));
             }
-            std::string label = ensureMethod(impl, mIdx, typeArgs);
+            std::string label = ensureMethod(impl, mIdx, typeArgs, constArgs);
             emitCallWithReceiver(label, paramTypes, e->a, e->args, e->loc);
             return;
         }
@@ -10428,6 +10544,8 @@ struct X64Codegen::Impl {
         // resolve to the same concrete types.
         auto savedSubst = std::move(subst_);
         subst_ = task.subst;
+        auto savedConstSubst = std::move(const_subst_);
+        const_subst_ = task.constSubst;
         TypePtr rt = concrete(task.retType);
         if (!rt) rt = makePrimType(TypeKind::Unit);
 
@@ -10510,6 +10628,7 @@ struct X64Codegen::Impl {
         retLabel_ = savedRetLabel;
         retType_ = savedRetType;
         subst_ = std::move(savedSubst);
+        const_subst_ = std::move(savedConstSubst);
     }
 
     // Emit one concrete instantiation of `fn` (a top-level function or a
@@ -10602,24 +10721,33 @@ struct X64Codegen::Impl {
 
     // Monomorphized top-level function: `typeArgs` specialize fn->type_params.
     void emitFunction(FnDecl* fn, const std::vector<TypePtr>& typeArgs,
+                      const std::vector<long long>& constArgs,
                       const std::string& label, bool isMain) {
         (void)isMain;
         subst_.clear();
+        const_subst_.clear();
         for (size_t i = 0; i < typeArgs.size() && i < fn->type_params.size(); ++i) {
             subst_[typeParamKey(fn->owner_id, static_cast<int>(i))] = concrete(typeArgs[i]);
         }
+        for (size_t i = 0; i < constArgs.size() && i < fn->const_params.size(); ++i) {
+            ConstVal cv;
+            cv.value = constArgs[i];
+            const_subst_[constParamKey(fn->owner_id, static_cast<int>(i))] = cv;
+        }
         emitFunctionBody(fn, label);
         subst_.clear();
+        const_subst_.clear();
     }
 
     // Monomorphized method: `typeArgs` are the impl's type arguments followed
     // by the method's own type parameters (indices are contiguous in the
     // impl's owner namespace, matching sema's method_type_args order).
     void emitMethod(ImplInfo* impl, int methodIdx, const std::vector<TypePtr>& typeArgs,
-                    const std::string& label) {
+                    const std::vector<long long>& constArgs, const std::string& label) {
         MethodInfo& m = impl->methods[methodIdx];
         FnDecl* fn = m.decl;
         subst_.clear();
+        const_subst_.clear();
         for (int i = 0; i < impl->type_param_count && i < static_cast<int>(typeArgs.size());
              ++i) {
             subst_[typeParamKey(impl->owner_id, i)] = concrete(typeArgs[i]);
@@ -10630,8 +10758,14 @@ struct X64Codegen::Impl {
                 subst_[typeParamKey(impl->owner_id, idx)] = concrete(typeArgs[idx]);
             }
         }
+        for (int i = 0; i < impl->const_param_count && i < static_cast<int>(constArgs.size()); ++i) {
+            ConstVal cv;
+            cv.value = constArgs[i];
+            const_subst_[constParamKey(impl->owner_id, i)] = cv;
+        }
         emitFunctionBody(fn, label);
         subst_.clear();
+        const_subst_.clear();
     }
 
     // ------------------------------------------------------------------
@@ -11917,7 +12051,9 @@ struct X64Codegen::Impl {
         // only reached through evalCall -> emitExternCall.
         if (!testMode) {
             for (FnDecl* fn : sem_.top_functions) {
-                if (fn->type_param_count != 0 || !fn->type_params.empty()) continue;
+                if (fn->type_param_count != 0 || !fn->type_params.empty() ||
+                    !fn->const_params.empty())
+                    continue;
                 if (fn->is_extern) continue;
                 ensureFunction(fn, {});
             }

@@ -22,6 +22,15 @@ struct TypeVarInfo {
     TypePtr binding;
 };
 
+// A const generic argument value: either a concrete Int value or a reference
+// to an enclosing const generic parameter (resolved at monomorphization).
+struct ConstVal {
+    bool is_param = false;
+    int owner_id = -1;
+    int index = -1;
+    long long value = 0;
+};
+
 enum class TypeKind {
     Int,
     Float,
@@ -78,6 +87,8 @@ struct Type {
     // Generic args for Struct/Enum, element for Array, key/value for Map,
     // parameter types for Function.
     std::vector<TypePtr> args;
+    // Const generic arguments for Struct types (none for other kinds).
+    std::vector<ConstVal> const_args;
 
     // Function return type
     TypePtr ret;
@@ -125,6 +136,8 @@ TypePtr makeFunctionType(const std::vector<TypePtr>& params, const TypePtr& ret)
 TypePtr makeTypeVarType(int id);
 TypePtr makeTypeParamType(int owner_id, int index, const std::string& name);
 TypePtr makeStructType(StructDecl* def, const std::vector<TypePtr>& args = {});
+TypePtr makeStructType(StructDecl* def, const std::vector<TypePtr>& args,
+                       const std::vector<ConstVal>& constArgs);
 TypePtr makeEnumType(EnumDecl* def, const std::vector<TypePtr>& args = {});
 TypePtr makeRangeType();
 TypePtr makeChannelType(const TypePtr& elem);
@@ -164,7 +177,11 @@ std::string typeToString(const TypePtr& t);
 
 long long typeParamKey(int owner_id, int index);
 TypePtr substituteType(const TypePtr& t,
-                       const std::unordered_map<long long, TypePtr>& subst);
+                       const std::unordered_map<long long, TypePtr>& subst,
+                       const std::unordered_map<long long, ConstVal>* constSubst = nullptr);
+long long constParamKey(int owner_id, int index);
+bool constValEqual(const ConstVal& a, const ConstVal& b);
+std::string constValToString(const ConstVal& v);
 
 // ---------------------------------------------------------------------------
 // Memory layout (size_of / align_of / offset_of)

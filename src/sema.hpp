@@ -36,6 +36,7 @@ struct ImplInfo {
     std::vector<TypePtr> trait_args;
     int owner_id = -1;
     int type_param_count = 0;
+    int const_param_count = 0;
     std::vector<TypePtr> type_params;
     std::vector<MethodInfo> methods;
     std::unordered_map<std::string, size_t> method_index;
@@ -149,6 +150,7 @@ private:
     std::unordered_map<ConstDecl*, int> const_state_;
     std::vector<std::unordered_map<std::string, VarInfo>> scopes_;
     std::unordered_map<std::string, TypePtr> current_type_params_;
+    std::unordered_map<std::string, ConstVal> current_const_params_;
     TypePtr current_ret_;
     int current_lambda_depth_ = 0;
     int loop_depth_ = 0;
@@ -204,6 +206,15 @@ private:
                             const std::unordered_map<std::string, TypePtr>& tparams,
                             bool allow_never = false);
     TypePtr resolveAlias(const std::string& name, const SourceLoc& loc);
+    ConstVal resolveConstArgExpr(const TypeExprPtr& te, const std::string& paramName,
+                                 const SourceLoc& loc);
+    bool tryEvalIntConstExpr(const ExprPtr& e, long long& out,
+                             std::unordered_set<std::string>& visiting);
+    bool tryEvalNamedConst(const std::string& name, long long& out,
+                           std::unordered_set<std::string>& visiting);
+    void validateConstParams(const std::vector<ConstParamDecl>& cps,
+                             const std::vector<TypeParamDecl>& tps, int owner_id,
+                             const std::string& context);
     TypePtr resolveTypeName(const std::string& name, const SourceLoc& loc,
                             const std::unordered_map<std::string, TypePtr>& tparams,
                             bool allow_never);
@@ -229,7 +240,8 @@ private:
     TypePtr substituteTypeWithMap(const TypePtr& t,
                                   const std::unordered_map<long long, TypePtr>& subst) const;
     bool matchTypePattern(const TypePtr& pattern, const TypePtr& concrete,
-                          std::unordered_map<long long, TypePtr>& binds);
+                          std::unordered_map<long long, TypePtr>& binds,
+                          std::unordered_map<long long, ConstVal>* constBinds = nullptr);
 
     // Generic trait references (`Trait`, `Trait<Int>`).
     // Resolve a bound declaration (name + syntax type arguments) in `tparams`,
@@ -353,7 +365,8 @@ private:
                                const std::string& name, const TypePtr& expected);
     TypePtr checkStaticMethodCall(const ExprPtr& e, const std::string& typeName,
                                   const std::string& methodName, const TypePtr& expected,
-                                  const std::vector<TypePtr>* prefixArgs = nullptr);
+                                  const std::vector<TypePtr>* prefixArgs = nullptr,
+                                  const std::vector<ConstVal>* prefixConstArgs = nullptr);
     // `Set::new()` / `Set::new::<T>()`: empty set; T comes from the explicit
     // type argument or from the expected `Set<T>` type.
     TypePtr checkSetNewCall(const ExprPtr& e, const TypePtr& expected);

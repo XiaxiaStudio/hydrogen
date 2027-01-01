@@ -1,0 +1,7 @@
+struct Buf<T, const N: Int> {
+    v: T
+}
+
+fn main() {
+    let b = Buf { v: 1 }
+}
