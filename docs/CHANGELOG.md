@@ -2,6 +2,13 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.5.1 npm 包补全 examples/stdlib/docs（2027-01-01）
+
+- **npm 资源分发**：`npm/package.json` 的 `files` 新增 `examples/`、`stdlib/`、`docs/`；`npm/scripts/prepare-package.js` 在 prepack 阶段从仓库根复制这三处（跳过 `__pycache__`/`.DS_Store`）并打印文件数与大小。安装 npm 包后可直接运行包内示例/标准库，无需克隆仓库。
+- **npm README / 版本**：包内 README 重写至 1.5.1（包根定位、GUI 示例 Linux/Windows 构建/无头运行、1.5.0 语言特性、H 冻结说明）；版本文件 `src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json` 同步 **1.5.1**；`.gitignore` 忽略打包生成的 `npm/examples/`、`npm/stdlib/`、`npm/docs/`。
+- **验证**：本地 `release_check.py --skip-build` **18/18**（run_tests **742/742**、tooling 46/46、learn 13/13、agent_eval 25/25、GC 14+34、x64 309、games 38 等；fmt 干净）；Windows winsrv host **62/62**（winsrv 用 `build/win/hydrogen.exe` 1.5.1）；本地 `npm pack` 6,022,299 B / 153 文件（examples 42、stdlib 34、docs 71），本地安装后 version=1.5.1、hello 与包内 gui_demo 无头运行正常（hash=751b61435811749a）。
+- **发布记录**：待 `v1.5.1` 标签发布后回填。
+
 ## 1.5.0 原 2.0 语言增量 MVP（参考编译器；H 自举冻结）（2027-01-01）
 
 ### Added / Changed

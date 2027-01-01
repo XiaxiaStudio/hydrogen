@@ -31,6 +31,41 @@ const expected = `Hydrogen (H) ${pkg.version}`;
 
 const prebuildsDir = path.join(pkgDir, 'prebuilds');
 
+// Repository resource directories shipped inside the package so `npm install`
+// users get the examples, standard library and docs without cloning the repo.
+const resourceDirs = ['examples', 'stdlib', 'docs'];
+const copyStats = new Map();
+
+function copyTree(src, dest, stats) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (entry.name === '__pycache__' || entry.name === '.DS_Store') continue;
+    const s = path.join(src, entry.name);
+    const d = path.join(dest, entry.name);
+    if (entry.isDirectory()) {
+      copyTree(s, d, stats);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(s, d);
+      fs.chmodSync(d, fs.statSync(s).mode & 0o777);
+      stats.files += 1;
+      stats.bytes += fs.statSync(d).size;
+    }
+  }
+}
+
+for (const name of resourceDirs) {
+  const src = path.join(repoRoot, name);
+  if (!fs.existsSync(src) || !fs.statSync(src).isDirectory()) {
+    fail(`resource directory not found: ${src}`);
+  }
+  const dest = path.join(pkgDir, name);
+  fs.rmSync(dest, { recursive: true, force: true });
+  const stats = { files: 0, bytes: 0 };
+  copyTree(src, dest, stats);
+  copyStats.set(name, stats);
+  console.log(`prepare-package: ${name}/ (${stats.files} files, ${(stats.bytes / 1048576).toFixed(2)} MB) <- ${src}`);
+}
+
 function firstExisting(candidates) {
   for (const c of candidates) {
     if (c && fs.existsSync(c) && fs.statSync(c).isFile()) return c;
@@ -109,3 +144,4 @@ for (const target of targets) {
   console.log(`prepare-package: ${target.destRel} (${(fs.statSync(dest).size / 1048576).toFixed(1)} MB) <- ${src}`);
 }
 console.log(`prepare-package: embedded ${expected} for linux-arm64 + win32-x64`);
+console.log(`prepare-package: resources ${resourceDirs.map((n) => `${n}/=${copyStats.get(n).files}`).join(', ')}`);

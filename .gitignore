@@ -8,4 +8,7 @@ __pycache__/
 *.pyc
 tests/release_check_report.md
 npm/prebuilds/
+npm/examples/
+npm/stdlib/
+npm/docs/
 npm/*.tgz

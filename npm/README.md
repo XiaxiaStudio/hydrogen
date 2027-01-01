@@ -5,64 +5,133 @@
 
 **Hydrogen (H)** 是一门轻量级、静态类型、AOT 编译的编程语言：编译器用 C++20 从零实现，自带唯一原生后端（Linux ARM64 + x86-64 Linux + x86-64 Windows 目标），直接发射机器码与 ELF64/PE32+，构建和运行 H 程序不需要 g++、汇编器、链接器或 libc/libm。
 
-本 npm 包是 **Hydrogen 1.2.0 编译器（Linux ARM64 + Windows x64 原生预编译）的官方分发**，提供 `hydrogen` 命令。
+本 npm 包是 **Hydrogen 1.5.1 编译器（Linux ARM64 + Windows x64 原生预编译）的官方分发**，提供 `hydrogen` 命令，并随包附带 **示例、标准库和文档**（`examples/`、`stdlib/`、`docs/`）。
 
 - 源码 / 问题跟踪：<https://github.com/XiaxiaStudio/hydrogen>
 - 发布与变更：<https://github.com/XiaxiaStudio/hydrogen/releases> · [CHANGELOG](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/CHANGELOG.md)
-- 语言规范 / 文档：<https://github.com/XiaxiaStudio/hydrogen/tree/main/docs>
+- 语言规范 / 文档：包内 `docs/`（`docs/SPEC.md`、`docs/DIAGNOSTICS.md`、`docs/learn/`）
 
 ## 安装
 
 ```bash
 npm install -g @xiaxia212/hydrogen
-hydrogen version      # Hydrogen (H) 1.2.0
+hydrogen version      # Hydrogen (H) 1.5.1
+hydrogen doctor
 ```
 
 要求：
 
 - **Linux ARM64**（aarch64，glibc）或 **Windows x64**（Windows 10 1903+；UTF-8 路径/中文依赖 manifest `activeCodePage=UTF-8`）；
 - Node.js ≥ 16（仅用于启动器；编译器本身无 Node 依赖，也不需要外部工具链）；
-- 其它宿主（Linux x86-64、macOS、Windows ARM64）请从源码构建，见仓库 README。
+- 其它宿主（macOS、Windows ARM64 等）请从源码构建，见仓库 README。
 
 在 Windows 上，`npm install -g @xiaxia212/hydrogen` 会生成 `hydrogen.cmd` shim；启动器自动选择包内的 `prebuilds/win32-x64/hydrogen.exe`。编译器默认目标为 `x86_64-windows`，`hydrogen run`/`test` 直接执行生成的 PE 程序；`build` 默认输出 `<名字>.exe`。
 
-## 使用
+## 快速开始
 
 ```bash
-hydrogen run hello.hydro -- arg1 "hello world"
-hydrogen build hello.hydro              # Linux: hello；Windows 目标: hello.exe
-hydrogen check hello.hydro
-hydrogen test                           # 在项目目录（hydrogen.toml）中
-hydrogen new myapp
-hydrogen tour --self-test
-hydrogen mcp
-hydrogen lsp
-hydrogen fmt --check
-```
-
-示例：
-
-```hydro
+cat > hello.hydro <<'HYDRO'
 fn main() {
     println("Hello, Hydrogen!")
 }
+HYDRO
+
+hydrogen run hello.hydro
+hydrogen build hello.hydro -o hello
 ```
 
-生成的目标：`hydrogen build hello.hydro --target=x86_64-linux -o hello_x64`（静态 ELF）、`--target=x86_64-windows -o hello.exe`（PE32+）；默认 `--target=auto` 在 Linux ARM64 上为 `aarch64-linux`，x86-64 Linux 上为 `x86_64-linux`，Windows 宿主上为 `x86_64-windows`。
+（Windows PowerShell 可用 `Set-Content`/编辑器创建文件，命令相同。）
 
-1.2.0 包含 1.2 阶段一（教程/`tour`/诊断码与 `explain`/`doc`/`doctor`/`new --template`/MCP/Agent 知识包/运行时 GC 与长运行稳定）与阶段二（**Windows 原生编译器宿主 `hydrogen.exe`**、Windows 上 `run`/`test` 原生执行 PE、Unicode manifest、Windows FFI 头搜索与 npm 双平台预编译）；语言保持 1.x 向后兼容，源文件扩展名仍为 `.hydro`（1.1.0 起）。
+### 使用包内示例与标准库
+
+`examples/`、`stdlib/`、`docs/` 位于 npm 安装目录内，可用 `npm root -g` 找到包根：
+
+**Linux（bash）：**
+
+```bash
+PKG="$(npm root -g)/@xiaxia212/hydrogen"
+hydrogen run "$PKG/examples/hello.hydro"
+ls "$PKG/examples" "$PKG/stdlib" "$PKG/docs"
+```
+
+**Windows（PowerShell）：**
+
+```powershell
+$pkg = Join-Path (npm root -g) '@xiaxia212\hydrogen'
+hydrogen run "$pkg\examples\hello.hydro"
+Get-ChildItem "$pkg\examples", "$pkg\stdlib", "$pkg\docs"
+```
+
+> 入口文件始终是你传给 `hydrogen` 的那个路径；示例内部的 `import "../stdlib/..."` 相对于示例文件自身解析，不会用 npm 包里的文件替换你当前目录的同名文件。
+
+### GUI 示例（`gui_demo.hydro`）
+
+`gui_demo.hydro` 导入 `../stdlib/gfx/`，因此**即使 `--headless` 也要带 FFI 参数**，且程序参数放在 `--` 之后（或直接运行构建产物）。
+
+Linux（X11/ALSA）：
+
+```bash
+PKG="$(npm root -g)/@xiaxia212/hydrogen"
+hydrogen build "$PKG/examples/gui_demo.hydro" \
+  --include "$PKG/stdlib/gfx/x11_min.h" --include "$PKG/stdlib/gfx/alsa_min.h" \
+  --link X11 --link asound -o gui_demo
+./gui_demo --headless --frames 2 --out /tmp
+```
+
+Windows（Win32/GDI32/WinMM，PowerShell）：
+
+```powershell
+$pkg = Join-Path (npm root -g) '@xiaxia212\hydrogen'
+hydrogen build "$pkg\examples\gui_demo.hydro" --target=x86_64-windows `
+  -o HydrogenGuiDemo.exe --include "$pkg\stdlib\gfx\win32_min.h" `
+  --link kernel32 --link user32 --link gdi32 --link winmm
+.\HydrogenGuiDemo.exe --headless --frames 2 --out .
+```
+
+无窗口时 `--headless --frames N --out DIR` 生成 `gui-demo-<帧号>.png`；窗口模式支持 SPACE 暂停/继续、R 重置、鼠标左键切主题、ESC 关闭。
+
+## 常用命令
+
+```bash
+hydrogen run file.hydro -- args...       # 编译并运行（参数放在 -- 后）
+hydrogen build file.hydro -o out         # 生成原生可执行文件
+hydrogen check file.hydro                # 只做语法/语义检查
+hydrogen check file.hydro --message-format=json
+hydrogen test [dir/file...]              # 运行 @test 测试
+hydrogen fmt [--check] [dir/file...]     # 格式化
+hydrogen doc [--format markdown|json]    # 生成文档
+hydrogen new myapp [--template basic|cli|lib]
+hydrogen init
+hydrogen tour                            # 10 节交互式教程
+hydrogen explain H0200                   # 查诊断码/主题
+hydrogen doctor
+hydrogen mcp                             # MCP stdio server
+hydrogen lsp                             # 语言服务器
+```
+
+目标选择：`--target=auto|aarch64-linux|x86_64-linux|x86_64-windows`。Linux ARM64 宿主默认 `aarch64-linux`，Windows 宿主默认 `x86_64-windows`；在 ARM64 宿主上运行 `x86_64-linux` 产物需要 `HYDROGEN_QEMU` 指向 `qemu-x86_64`。跨平台示例与更多编译选项见包内 `docs/`。
+
+## 1.5.1 内容与语言特性
+
+- **1.5.1**：npm 包补全 `examples/`、`stdlib/`、`docs/`（无需克隆仓库即可运行示例/查看标准库）；更新包内 README；语言与运行时行为不变。
+- **1.5.0 语言增量**：泛型 trait 声明（`trait Convert<T>`）、const 泛型最小集（`const N: Int`，struct/自由函数/固有 impl）、显式类型实参（`Map::<K,V>::new()` 等）、基础 `async/await` 与最小结构化并发（`Task<T>`、`block_on`、`join_all`、`select`、`cancel`、`timeout`）。
+- 1.x 保持向后兼容；`async`/`.await` 为上下文关键字，`.await` 在 async 函数外仍按字段访问处理。用户自定义 `Iterator`/`IntoIterator` 设计已冻结，1.5.1 尚未实现。
+- **H 自举编译器不在本包内**：H 自举冻结为实验性后续目标，不随 1.5.x 发布。
 
 ## 包内容
 
 - `bin/hydrogen.js` — Node 启动器（按 `process.platform-arch` 选择预编译二进制，透传参数/IO/退出码）
-- `prebuilds/linux-arm64/hydrogen` — Hydrogen 1.2.0 编译器二进制（Linux ARM64，静态运行时，约 4 MB）
-- `prebuilds/win32-x64/hydrogen.exe` — Hydrogen 1.2.0 编译器二进制（Windows x64 PE32+，静态运行时，约 8.1 MB）
+- `prebuilds/linux-arm64/hydrogen` — Hydrogen 1.5.1 编译器（Linux ARM64，静态运行时）
+- `prebuilds/win32-x64/hydrogen.exe` — Hydrogen 1.5.1 编译器（Windows x64 PE32+，静态运行时）
+- `examples/` — 官方示例（`hello.hydro`、`gui_demo.hydro`、`games/`、`learn/` 等）
+- `stdlib/` — 标准库源码与图形/系统 FFI 头文件（含 `stdlib/gfx/`）
+- `docs/` — 规范、诊断码、学习教程、变更记录与历史发布说明
 - `README.md`、`LICENSE`（MIT；Copyright (c) 2026 Hydrogen contributors）
 
 ## 链接
 
 - 仓库：[XiaxiaStudio/hydrogen](https://github.com/XiaxiaStudio/hydrogen)
-- 发布：[npm @xiaxia212/hydrogen](https://www.npmjs.com/package/@xiaxia212/hydrogen) · [Releases](https://github.com/XiaxiaStudio/hydrogen/releases)（1.1.0 发布说明：`docs/RELEASE_NOTES_1.1.0.md`；1.2.0 已于 2026-12-26 发布到 npm，GitHub Release 待补）
+- 发布：[npm @xiaxia212/hydrogen](https://www.npmjs.com/package/@xiaxia212/hydrogen) · [Releases](https://github.com/XiaxiaStudio/hydrogen/releases)
 - 文档：[README](https://github.com/XiaxiaStudio/hydrogen/blob/main/README.md)、[SPEC](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/SPEC.md)、[Windows 宿主](https://github.com/XiaxiaStudio/hydrogen/blob/main/docs/WINDOWS_HOST.md)
 
 ## 许可

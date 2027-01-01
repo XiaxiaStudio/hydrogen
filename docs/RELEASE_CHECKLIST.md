@@ -3,6 +3,15 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.5.1 npm 包补全 examples/stdlib/docs（2027-01-01）
+
+- [x] npm 打包：`npm/package.json` files 加入 `examples/`、`stdlib/`、`docs/`；`prepare-package.js` 复制并校验资源；`npm/README.md` 重写至 1.5.1；`.gitignore` 忽略生成副本。
+- [x] 版本同步 1.5.1：`src/main.cpp`（3 处）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`（1.5.1.0）、`npm/package.json`；H 侧保持不变。
+- [x] 构建与本地门禁：Linux ARM64 `build/hydrogen` 1.5.1、Windows `build/win/hydrogen.exe` 1.5.1 交叉构建成功；`release_check.py --skip-build` **18/18**（run_tests 742、tooling 46、learn 13、agent_eval 25、GC 14+34、x64 309、games 38、fmt 干净）。
+- [x] Windows 云端：1.5.1 `hydrogen.exe` winsrv host **62/62**（TEMP/TMP 用排除目录）。
+- [x] npm 预检：`npm pack` 生成 6,022,299 B / 153 文件 tarball（sha256 `b8be711f…`；examples 42、stdlib 34、docs 71）；本地安装后 version=1.5.1、`examples/hello.hydro` 输出 `Hello, Hydrogen!`、包内 `gui_demo` 无头 2 帧成功（hash `751b61435811749a`）。
+- [ ] 提交/tag `v1.5.1`、reference-checks 与 npm-publish 成功、registry 安装/资源/Release 资产一致性验证、文档回填。
+
 ## 1.5.0 原 2.0 语言增量 MVP（参考编译器；H 自举冻结）（2027-01-01）
 
 - [x] 版本 `1.4.26` → `1.5.0`：`src/main.cpp`（usage/`version`/doctor 3 处）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`（1.5.0.0）、`npm/package.json`；H `selfhost/src/hc.hydro` 等保持 1.4.26（冻结实验性，不随 1.5.0 发布）。
