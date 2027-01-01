@@ -34,10 +34,15 @@
 状态：Proposed；优先级中；需 parser 消歧与类型推断协作。
 
 - **显式类型实参**：建议语法 `f::<Int>(x)`、`Type::<Int>::method(x)`（以 `::<...>` 与路径 `::` 区分）；用于当前只能由期望类型推断的泛型调用/构造器；无类型实参时保持 1.x 推断行为。**实现状态（2027-01-01）**：函数、枚举构造器/变体、泛型结构体/枚举静态方法、`Box::new`、`Set::new`、`Map::new`（`Map::<K, V>::new()` / `Map::new::<K, V>()`，并支持期望类型推断）已支持；其余内建按需补齐。
-- **const 泛型**：
-  - 建议最小集：`struct Buf<T, const N: Int>`、`fn fill<T, const N: Int>(...)`、`impl<T, const N: Int> ...`；实参为整数字面量或可见 `const` 整数值/简单整型常量表达式；`N` 在函数体内可作 `Int` 值使用（如作为数组长度约束参数），用于布局/单态化 key。
-  - 限制（首版）：仅 `Int` 常量；不允许 const 字符串/浮点/结构体；不允许 const 泛型默认值（M3 前决定）；不能以 const 泛型参数做递归类型构造（单态化深度上限沿用现有机制）。
-  - 需冻结：常量表达式语法/求值范围、错误码、fmt 输出、与 `Array` 内建类型的关系（不替换内建 `Array`，仅用户泛型结构体/函数可用）。
+- **const 泛型（最小集，2027-01-01 设计冻结，实现中）**：
+  - 允许在 **struct、函数/方法、impl 块** 的泛型参数表中声明 `const NAME: Int`，且必须写在全部类型参数之后（先类型参数、后 const 参数）；`enum`、`trait`、类型别名暂不支持（诊断 `const generic parameters are only supported on structs, functions, methods and impl blocks`）。
+  - 使用处泛型实参按“类型实参在前、const 实参在后”的顺序书写，例如 `Buf<Int, 8>`、`Buf<T, N>`、`fill::<Int, 4>()`；结构体类型标注、函数显式类型实参、泛型 impl/方法使用处均适用。
+  - const 实参首版仅接受：**非负整数字面量**、当前可见的 `const NAME: Int` 顶层常量、或当前作用域中的 const 泛型参数 `N`（用于把外层 N 传下去）。不接受任意常量表达式/算术式、字符串/浮点/结构体、负数字面量；非法实参诊断 `const argument for parameter 'N' must be a non-negative integer literal or integer constant`。
+  - 函数/方法体内的 `N` 可作为普通 `Int` 值使用（如循环上界、算术 `N + 1` 等）；`N` 不是运行时变量/参数，不能赋值，不占调用实参。
+  - 类型与单态化：`Buf<Int, 8>` 与 `Buf<Int, 16>` 是不同具体类型；每个 const 实参组合独立单态化（标记/标签包含 const 值）；`size_of`/`align_of` 按字段类型计算（首版不支持用 N 决定字段类型/内置 Array 长度，故同一 struct 不同 N 的布局相同，但类型身份不同）；不加入内置 `Array<T, N>`，不替换/改变 `Array<T>`。
+  - 限制：不允许 const 泛型默认值；不允许 const 泛型参数用于递归类型构造（沿用实例化深度上限 32）；`enum`/`trait`/类型别名上出现 const 参数时在 sema 拒绝；既有 trait/dyn 规则不变。
+  - 诊断（首版）：`const generic parameter 'N' must have type Int`；`const generic parameters are only supported on structs, functions, methods and impl blocks`；`const argument for parameter 'N' must be a non-negative integer literal or integer constant`；const 实参个数错误明确报告（沿用 H0503 类型实参/泛型分类）；`const generic parameter 'N' is not visible in this context`。新增/调整诊断登记到 DIAGNOSTICS 与测试。
+  - 需同步：parser/AST/types/sema/ARM64+x64 codegen/LSP/fmt/doc；测试矩阵（正例：struct/fn/impl 单态化、N 在函数体使用、嵌套/传递 const 实参、期望类型推断；负例：非 Int 参数、const 参数在类型参数前、enum/trait/alias 使用、缺/多 const 实参、非法 const 实参、不可见 N、N 赋值/作为运行时参数）；fmt 幂等。
 - 验收：显式实参可修复推断歧义；const 泛型结构体/函数单态化输出与手写特化等价；非法实参/溢出/非 const 表达式诊断清晰；不改变既有无显式实参代码的解析/类型推断。
 
 ## 4. 用户自定义 `Iterator` / `IntoIterator`（设计门冻结，2027-01-01）
@@ -94,7 +99,7 @@
 | `where`/泛型 trait/约束/supertrait/关联类型默认值 | 2.0 做 | 已实现（参考）：where/关联类型默认值/supertrait/dyn 向上强转/struct·enum bound（参考+H，1.4.26）与泛型 trait 声明/实参/bound/impl/关联类型/supertrait（参考，2027-01-01）；H 侧泛型 trait 移植另派；`dyn` 泛型 trait 冻结为拒绝 |
 | `impl Trait` 参数/返回 | 2.0 做（M3），TAIT/字段暂不做 | 已实现：参数位置单态化 + 返回位置单 bound dyn 对象；TAIT/字段未做 |
 | 显式类型实参 `::<>` | 2.0 做 | 已实现：函数/枚举构造器/泛型静态方法/Box/Set::new/Map::new（2027-01-01）；其余内建按需补齐 |
-| const 泛型最小集（仅 Int） | 2.0 做 | 待确认（表达式范围待冻结） |
+| const 泛型最小集（仅 Int） | 2.0 做 | **设计冻结（2027-01-01，§3）；实现进行中** |
 | 用户 Iterator/IntoIterator | 2.0 先做设计门；实现可 2.0 或 2.x | **设计门已冻结（2027-01-01，§4）；1.5.0 不实现，推迟 2.x** |
 | 基础 async/await + 结构化并发最小集 | 2.0 做（M3）；完整生态 2.x | 待确认 |
 | 关键字策略 | 上下文关键字优先 | where 已按上下文关键字实现；async/await 待定 |
