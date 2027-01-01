@@ -250,8 +250,14 @@ inline const std::vector<ExplainTopicEntry>& explainTopicEntries() {
          "# 模块 / import / 项目\n\n"
          "- 没有 namespace/mod 块：`import \"path.hydro\";` 把该文件顶层声明并入当前程序（所有导入共享一个平面命名空间）。\n"
          "- 相对路径相对于**当前文件所在目录**；不存在隐式 stdlib 搜索路径，标准库用相对路径导入（如 `import \"../stdlib/gfx/gfx.hydro\";`）。\n"
-         "- 项目用 `hydrogen.toml`：`[package]`（name/version/entry）、`[dependencies]`（path/git/version）、`[ffi]`（includes/libs/abi）。\n"
+         "- 项目用 `hydrogen.toml`：`[package]`（name/version/entry）、`[dependencies]`（path/git/version）、`[ffi]`（includes/libs/abi）、`[compiler]`（lang/color/default-target/message-format）。\n"
          "- `hydrogen new <name>` 创建新项目；`hydrogen init` 在当前目录初始化；`hydrogen run/check/test/build` 可省略入口文件自动读 `hydrogen.toml`。\n"},
+        {"settings",
+         "# 编译器设置\n\n"
+         "- 用 `hydrogen config list|get KEY|set KEY VALUE|unset KEY|path` 管理用户全局配置；项目覆盖写 `hydrogen.toml` 的 `[compiler]`。\n"
+         "- 支持：`lang`（en/zh-CN）、`color`（auto/always/never）、`default-target`（auto/aarch64-linux/x86_64-linux/x86_64-windows）、`message-format`（human/json）。\n"
+         "- 优先级：命令行（`--lang`/`--color`/`--default-target`/`--message-format`）> 环境变量（`HYDROGEN_LANG` 等）> 项目 `[compiler]` > 全局配置 > 默认值。\n"
+         "- 中文诊断覆盖标签/help 与常见错误消息；未翻译消息回退英文。详见 docs/SETTINGS.md。\n"},
         {"ffi",
          "# FFI（C 互操作）\n\n"
          "- 声明：`extern \"C\" fn puts(s: String) -> Int;`；可选 `#[link_name = \"c_symbol\"]` 改符号名。\n"

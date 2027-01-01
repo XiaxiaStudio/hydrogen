@@ -13,6 +13,7 @@
 #include "native_ffi.hpp"
 #include "parser.hpp"
 #include "sema.hpp"
+#include "settings.hpp"
 #include "x64_codegen.hpp"
 
 #include <chrono>
@@ -90,6 +91,12 @@ int parseTargetValue(const std::string& v) {
         "unknown target '" + v +
         "' (expected auto, host, aarch64, arm64, aarch64-linux, x86_64, x86-64, x64, x86_64-linux, "
         "x86_64-windows, x86-64-windows, x64-windows, or win64)");
+}
+
+BuildOptions defaultBuildOptions() {
+    BuildOptions opts;
+    opts.target = parseTargetValue(effectiveSettingValue("default-target"));
+    return opts;
 }
 
 void applyProjectOptions(const Project& p, BuildOptions& opts) {
@@ -449,7 +456,7 @@ BuildResult buildFile(const fs::path& input, const BuildOptions& opts, bool test
 }
 
 void printUsage(std::ostream& os) {
-    os << "Hydrogen (H) 1.5.1 — a lightweight compiled language\n\n"
+    os << "Hydrogen (H) 1.6.0 — a lightweight compiled language\n\n"
        << "Usage:\n"
        << "  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n"
        << "  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n"
@@ -463,6 +470,7 @@ void printUsage(std::ostream& os) {
        << "  hydrogen explain [--list] [--json] <code|topic>\n"
        << "  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n"
        << "  hydrogen doctor\n"
+       << "  hydrogen config [list|get KEY|set KEY VALUE|unset KEY|path]\n"
        << "  hydrogen mcp\n"
        << "  hydrogen lsp\n"
        << "  hydrogen version\n"
@@ -504,7 +512,14 @@ void printUsage(std::ostream& os) {
        << "(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\n"
        << "resolve at startup via GetProcAddress and a missing DLL/symbol panics),\n"
        << "--ffi-abi name=kind overrides the C return ABI\n"
-       << "(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n";
+       << "(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n\n"
+       << "Compiler settings (global config + `hydrogen config`; project `hydrogen.toml`\n"
+       << "[compiler]; environment HYDROGEN_LANG/HYDROGEN_COLOR/HYDROGEN_DEFAULT_TARGET/\n"
+       << "HYDROGEN_MESSAGE_FORMAT; CLI --lang en|zh-CN, --color auto|always|never,\n"
+       << "--default-target auto|aarch64-linux|x86_64-linux|x86_64-windows):\n"
+       << "  lang, color, default-target, message-format; priority is flag > env > project > global.\n"
+       << "  `hydrogen config list` shows effective values and their sources; `--lang zh-CN`\n"
+       << "  enables Chinese diagnostic labels/help with common messages localized.\n";
 }
 
 bool parseBuildFlag(const std::string& arg, BuildOptions& opts) {
@@ -600,7 +615,7 @@ bool parseSharedOption(const std::vector<std::string>& args, size_t& i, BuildOpt
 }
 
 int cmdBuild(const std::vector<std::string>& args) {
-    BuildOptions opts;
+    BuildOptions opts = defaultBuildOptions();
     std::string input;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -653,7 +668,7 @@ int cmdBuild(const std::vector<std::string>& args) {
 }
 
 int cmdRun(const std::vector<std::string>& args) {
-    BuildOptions opts;
+    BuildOptions opts = defaultBuildOptions();
     std::string input;
     std::vector<std::string> progArgs;
     bool afterDash = false;
@@ -705,7 +720,7 @@ int cmdRun(const std::vector<std::string>& args) {
 }
 
 int cmdCheck(const std::vector<std::string>& args) {
-    BuildOptions opts;
+    BuildOptions opts = defaultBuildOptions();
     std::string input;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -744,7 +759,7 @@ int cmdCheck(const std::vector<std::string>& args) {
 }
 
 int cmdTest(const std::vector<std::string>& args) {
-    BuildOptions opts;
+    BuildOptions opts = defaultBuildOptions();
     std::vector<std::string> paths;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -1514,6 +1529,119 @@ int cmdDoc(const std::vector<std::string>& args) {
     return 0;
 }
 
+int cmdConfig(const std::vector<std::string>& args) {
+    auto usage = [&]() {
+        std::cout << "Usage: hydrogen config [list|get KEY|set KEY VALUE|unset KEY|path]\n"
+                  << "Settings:\n"
+                  << "  lang            en | zh-CN          diagnostic display language\n"
+                  << "  color           auto | always | never   ANSI colors in human diagnostics\n"
+                  << "  default-target  auto | aarch64-linux | x86_64-linux | x86_64-windows\n"
+                  << "  message-format  human | json        default diagnostic output format\n"
+                  << "\nPriority: --flag > HYDROGEN_* env > hydrogen.toml [compiler] > global config > defaults\n"
+                  << "Global config file: " << globalConfigPath().string() << "\n"
+                  << "  (override path with HYDROGEN_CONFIG; project overrides live in hydrogen.toml [compiler])\n";
+    };
+    if (args.empty() || args[0] == "list") {
+        if (args.size() > 1) {
+            std::cerr << "hydrogen: config list takes no arguments\n";
+            return 2;
+        }
+        for (const auto& row : effectiveSettingList()) {
+            std::cout << row.key << " = " << row.value << "    # " << row.source << "\n";
+        }
+        std::cout << "config: " << globalConfigPath().string() << "\n";
+        auto mp = findManifestUpward(fs::current_path());
+        std::cout << "project: " << (mp ? mp->string() : "(none)") << "\n";
+        return 0;
+    }
+    if (args[0] == "--help" || args[0] == "-h") {
+        usage();
+        return 0;
+    }
+    if (args[0] == "path") {
+        if (args.size() > 1) {
+            std::cerr << "hydrogen: config path takes no arguments\n";
+            return 2;
+        }
+        std::cout << globalConfigPath().string() << "\n";
+        return 0;
+    }
+    if (args[0] == "get") {
+        if (args.size() != 2) {
+            std::cerr << "hydrogen: config get requires exactly one setting key\n";
+            return 2;
+        }
+        std::string key;
+        if (!canonicalSettingKey(args[1], key)) {
+            std::cerr << "hydrogen: unknown setting '" << args[1]
+                      << "' (expected lang, color, default-target, or message-format)\n";
+            return 2;
+        }
+        std::cout << effectiveSettingValue(key) << "\n";
+        return 0;
+    }
+    if (args[0] == "set") {
+        if (args.size() != 3) {
+            std::cerr << "hydrogen: config set requires KEY VALUE\n";
+            return 2;
+        }
+        std::string key;
+        if (!canonicalSettingKey(args[1], key)) {
+            std::cerr << "hydrogen: unknown setting '" << args[1]
+                      << "' (expected lang, color, default-target, or message-format)\n";
+            return 2;
+        }
+        std::string normalized, err;
+        if (!normalizeSettingValue(key, args[2], normalized, err)) {
+            std::cerr << "hydrogen: " << err << "\n";
+            return 2;
+        }
+        CompilerSettings global;
+        if (!loadGlobalSettings(global, err)) {
+            std::cerr << "hydrogen: " << err << "\n";
+            return 1;
+        }
+        if (!applySetting(global, key, normalized, err)) {
+            std::cerr << "hydrogen: " << err << "\n";
+            return 2;
+        }
+        if (!saveGlobalSettings(global, err)) {
+            std::cerr << "hydrogen: " << err << "\n";
+            return 1;
+        }
+        std::cout << "set " << key << " = " << normalized << "\n";
+        return 0;
+    }
+    if (args[0] == "unset") {
+        if (args.size() != 2) {
+            std::cerr << "hydrogen: config unset requires exactly one setting key\n";
+            return 2;
+        }
+        std::string key;
+        if (!canonicalSettingKey(args[1], key)) {
+            std::cerr << "hydrogen: unknown setting '" << args[1]
+                      << "' (expected lang, color, default-target, or message-format)\n";
+            return 2;
+        }
+        CompilerSettings global;
+        std::string err;
+        if (!loadGlobalSettings(global, err)) {
+            std::cerr << "hydrogen: " << err << "\n";
+            return 1;
+        }
+        clearSetting(global, key);
+        if (!saveGlobalSettings(global, err)) {
+            std::cerr << "hydrogen: " << err << "\n";
+            return 1;
+        }
+        std::cout << "unset " << key << "\n";
+        return 0;
+    }
+    std::cerr << "hydrogen: unknown config option '" << args[0] << "'\n";
+    usage();
+    return 2;
+}
+
 int cmdDoctor(const std::vector<std::string>& args) {
     for (const auto& a : args) {
         if (a == "--help" || a == "-h") {
@@ -1526,7 +1654,7 @@ int cmdDoctor(const std::vector<std::string>& args) {
         return 2;
     }
     std::cout << "Hydrogen doctor\n";
-    std::cout << "  version: 1.5.1\n";
+    std::cout << "  version: 1.6.0\n";
 #if defined(__aarch64__)
     const char* hostArch = "aarch64";
 #elif defined(__x86_64__)
@@ -1542,16 +1670,22 @@ int cmdDoctor(const std::vector<std::string>& args) {
     const char* hostOs = "unknown";
 #endif
     std::cout << "  host: " << hostOs << "-" << hostArch << "\n";
-    const char* defaultTarget = "aarch64-linux";
-    if (host::kWindows)
-        defaultTarget = "x86_64-windows";
-    else if (std::string(hostArch) == "x86_64")
-        defaultTarget = "x86_64-linux";
-    std::cout << "  default target: " << defaultTarget << "\n";
+    TargetValue hostTarget = resolveTarget(kTargetAuto);
+    TargetValue configuredTarget = resolveTarget(parseTargetValue(effectiveSettingValue("default-target")));
+    std::cout << "  default target: " << targetName(configuredTarget) << "\n";
     std::cout << "  supported targets: aarch64-linux, x86_64-linux, x86_64-windows"
               << (host::kWindows ? " (this host can run x86_64-windows; ELF targets build only)"
                                  : "")
               << "\n";
+    if (configuredTarget != hostTarget) {
+        std::cout << "  host target: " << targetName(hostTarget)
+                  << " (configured default via default-target setting)\n";
+    }
+    std::cout << "  settings:\n";
+    for (const auto& row : effectiveSettingList()) {
+        std::cout << "    " << row.key << " = " << row.value << "    # " << row.source << "\n";
+    }
+    std::cout << "  config file: " << globalConfigPath().string() << "\n";
 
     // Project detection
     auto mp = findManifestUpward(fs::current_path());
@@ -1639,18 +1773,93 @@ int main(int argc, char** argv) {
     host::initStdio();
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+
+    // Global settings overrides accepted anywhere before a literal "--":
+    // --lang <en|zh-CN>, --color <auto|always|never>,
+    // --default-target <auto|aarch64-linux|x86_64-linux|x86_64-windows>.
+    std::vector<std::string> cleaned;
+    CompilerSettings cliSettings;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--") {
+            for (; i < args.size(); ++i) cleaned.push_back(args[i]);
+            break;
+        }
+        std::string key;
+        std::string value;
+        if (a == "--lang" || a == "--color" || a == "--default-target") {
+            key = a.substr(2);
+            if (i + 1 >= args.size()) {
+                std::cerr << "hydrogen: " << a << " requires a value\n";
+                return 2;
+            }
+            value = args[++i];
+        } else if (a.rfind("--lang=", 0) == 0) {
+            key = "lang";
+            value = a.substr(7);
+        } else if (a.rfind("--color=", 0) == 0) {
+            key = "color";
+            value = a.substr(8);
+        } else if (a.rfind("--default-target=", 0) == 0) {
+            key = "default-target";
+            value = a.substr(17);
+        }
+        if (!key.empty()) {
+            std::string err;
+            if (!applySetting(cliSettings, key, value, err)) {
+                std::cerr << "hydrogen: " << err << "\n";
+                return 2;
+            }
+            continue;
+        }
+        cleaned.push_back(a);
+    }
+    args.swap(cleaned);
     if (args.empty()) {
         printUsage(std::cout);
         return 0;
     }
-    const std::string& cmd = args[0];
+
+    // Resolve compiler settings: CLI > environment > project > global > defaults.
+    try {
+        CompilerSettings globalSettings;
+        std::string err;
+        if (!loadGlobalSettings(globalSettings, err)) {
+            std::cerr << "hydrogen: " << err << "\n";
+            return 1;
+        }
+        CompilerSettings projectSettings;
+        // Best-effort project settings from the nearest hydrogen.toml. Commands
+        // that actually use the project still validate/report manifest errors.
+        try {
+            auto mp = findManifestUpward(fs::current_path());
+            if (mp) projectSettings = loadManifest(*mp).compiler;
+        } catch (...) {
+        }
+        std::string envErr;
+        CompilerSettings envSettings = loadEnvSettings(envErr);
+        if (!envErr.empty()) {
+            std::cerr << "hydrogen: " << envErr << "\n";
+            return 2;
+        }
+        setGlobalSettings(globalSettings);
+        setProjectSettings(projectSettings);
+        setEnvSettings(envSettings);
+        setCliSettings(cliSettings);
+        applyEffectiveSettings();
+    } catch (const std::exception& e) {
+        std::cerr << "hydrogen: " << e.what() << "\n";
+        return 1;
+    }
+
+    const std::string cmd = args[0];
     try {
         if (cmd == "help" || cmd == "--help" || cmd == "-h") {
             printUsage(std::cout);
             return 0;
         }
         if (cmd == "version" || cmd == "--version" || cmd == "-V") {
-            std::cout << "Hydrogen (H) 1.5.1\n";
+            std::cout << "Hydrogen (H) 1.6.0\n";
             return 0;
         }
         std::vector<std::string> rest(args.begin() + 1, args.end());
@@ -1664,6 +1873,7 @@ int main(int argc, char** argv) {
         if (cmd == "doc") return cmdDoc(rest);
         if (cmd == "explain") return cmdExplain(rest);
         if (cmd == "doctor") return cmdDoctor(rest);
+        if (cmd == "config") return cmdConfig(rest);
         if (cmd == "tour") return cmdTour(rest);
         if (cmd == "mcp") return mcp::runMcpServer();
         if (cmd == "lsp") return runLspServer();
@@ -1674,7 +1884,7 @@ int main(int argc, char** argv) {
         std::cerr << formatDiagnostic(e);
         return 1;
     } catch (const std::exception& e) {
-        std::cerr << "hydrogen: error: " << e.what() << "\n";
+        std::cerr << "hydrogen: error: " << localizeDiagnosticMessage(e.what()) << "\n";
         return 1;
     }
 }

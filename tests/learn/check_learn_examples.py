@@ -27,6 +27,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -50,6 +51,14 @@ def first_difference(expected: bytes, actual: bytes) -> str:
 def load_flags(flags_path: Path) -> list:
     text = flags_path.read_text(encoding="utf-8")
     return shlex.split(text, comments=True)
+
+
+# Keep test runs hermetic from user compiler settings (1.6.0 settings).
+os.environ["HYDROGEN_CONFIG"] = os.path.join(
+    tempfile.gettempdir(), f"hydrogen-test-noconfig-{os.getpid()}.toml")
+for _settings_env in ("HYDROGEN_LANG", "HYDROGEN_COLOR", "HYDROGEN_DEFAULT_TARGET",
+                      "HYDROGEN_MESSAGE_FORMAT", "NO_COLOR"):
+    os.environ.pop(_settings_env, None)
 
 
 def main() -> int:

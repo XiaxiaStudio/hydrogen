@@ -18,8 +18,15 @@ import platform
 import shlex
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# Keep test runs hermetic from user compiler settings (1.6.0 settings).
+os.environ["HYDROGEN_CONFIG"] = os.path.join(
+    tempfile.gettempdir(), f"hydrogen-test-noconfig-{os.getpid()}.toml")
+for _settings_env in ("HYDROGEN_LANG", "HYDROGEN_COLOR", "HYDROGEN_DEFAULT_TARGET",
+                      "HYDROGEN_MESSAGE_FORMAT", "NO_COLOR"):
+    os.environ.pop(_settings_env, None)
 HYDROGEN = pathlib.Path(os.environ.get("HYDROGEN_BIN") or (ROOT / "build" / "hydrogen"))
 RUN_DIR = ROOT / "tests" / "run"
 TEST_BLOCK_DIR = ROOT / "tests" / "test_blocks"

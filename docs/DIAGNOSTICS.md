@@ -1,4 +1,4 @@
-# H 诊断码与机器可读诊断（1.2 阶段）
+# H 诊断码与机器可读诊断（1.2–1.6 阶段）
 
 H 的编译/加载错误现在带**稳定的分类诊断码**（`H0xxx`）。诊断码按错误类别划分，不随版本重编号；默认人类可读输出：
 
@@ -12,6 +12,12 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 - 诊断码与 `help` 提示由统一的分类器 `classifyDiagnostic`（`src/common.cpp`）根据错误消息生成。
 - 具体解释用离线命令 `hydrogen explain <code>`（或 `hydrogen explain <topic>`），全部内置在编译器单二进制中。
 - 分类经 `tests/compile_fail/` 全部 261 个失败夹具验证（每个夹具都命中明确类别，无 H0900 兜底），测试见 `tests/tools_cli/run_tooling_tests.py`。
+
+## 显示语言与颜色（1.6.0）
+
+- **`lang`**（`en` 默认 / `zh-CN`）：通过 `hydrogen config set lang zh-CN`、项目 `hydrogen.toml [compiler] lang = "zh-CN"`、环境变量 `HYDROGEN_LANG` 或命令行 `--lang zh-CN` 设置；优先级 CLI > 环境 > 项目 > 全局 > 默认。中文模式下人类标签为 `错误:`/`帮助:`，全部诊断码的 help 与**常见错误消息**翻译为中文；未覆盖的消息回退英文（分类码始终基于英文消息）。JSON 的 `message`/`help` 同样本地化，`code`/`severity`/`file`/`line`/`column`/`source` 不变，`title` 沿用既有中文标题。
+- **`color`**（`auto` 默认 / `always` / `never`）：人类诊断可着色（标签红色加粗、help 标签青色）；`auto` 仅在 POSIX stderr 为终端且未设置非空 `NO_COLOR` 时启用，Windows 控制台 `auto` 关闭（可用 `always`）；JSON 永不着色。
+- 完整设置列表、优先级、配置文件位置与别名见 [SETTINGS.md](SETTINGS.md)。`hydrogen explain` 内容本身为中文；`hydrogen help` 与用法文案保持英文。
 
 ## 诊断码表
 
@@ -71,7 +77,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 
 字段：
 - `severity`: 目前恒为 `"error"`；
-- `code`: 诊断码（`H0xxx`）；`title`: 中文短标题；`message`: 原始错误消息；
+- `code`: 诊断码（`H0xxx`）；`title`: 中文短标题；`message`: 错误消息（`lang=zh-CN` 时常见消息为中文，未翻译回退英文）；
 - `file` / `line` / `column`: 位置（1 基；加载错误可能为文件第 1 行 1 列）；
 - `source`: 出错源码行（截断后的单行文本，可空）；
 - `help`: 一行修复建议（可用 `hydrogen explain <code>` 获取详细解释）。

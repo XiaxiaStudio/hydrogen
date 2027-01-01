@@ -42,5 +42,14 @@ DiagnosticInfo classifyDiagnostic(const std::string& message);
 // "human" (default) or "json" (one JSON object per line on stderr).
 void setDiagnosticFormat(const std::string& fmt);
 std::string diagnosticFormat();
+// Diagnostic display language: "en" (default) or "zh-CN".
+void setDiagnosticLanguage(const std::string& lang);
+std::string diagnosticLanguage();
+// Diagnostic color mode: "auto" (default), "always", or "never".
+void setDiagnosticColor(const std::string& mode);
+std::string diagnosticColor();
+// Localize a stable English diagnostic message to the active language
+// (returns the input unchanged when no translation rule matches).
+std::string localizeDiagnosticMessage(const std::string& message);
 std::string jsonEscape(const std::string& s);
 std::string formatDiagnosticJson(const CompileError& e);

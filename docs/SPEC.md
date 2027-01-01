@@ -1,6 +1,6 @@
-# Hydrogen (H) 语言规范 v1.2.0
+# Hydrogen (H) 语言规范 v1.6.0
 
-本文档描述 Hydrogen 1.2.0（在 1.0/1.1 基础上纳入 1.2 阶段一/阶段二的工具链与 Windows 宿主能力；语言保持 1.x 兼容）已实现的语法和语义。未标注“计划”的内容均已有端到端测试覆盖。
+本文档描述 Hydrogen 1.6.0（在 1.0–1.5 基础上纳入 1.5.0 语言增量：泛型 trait、const 泛型、显式类型实参、基础 async/await，以及 1.6.0 的编译器设置与诊断本地化；语言保持 1.x 兼容）已实现的语法和语义。未标注“计划”的内容均已有端到端测试覆盖。
 
 > 示例片段为了简洁可能省略外层 `fn`；实际程序中 `let`/`var`/表达式语句只能出现在函数、方法、测试块或块表达式内部，顶层只能放声明。
 
@@ -1616,6 +1616,8 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 {"severity":"error","code":"H0200","title":"...","message":"type mismatch: expected Int, found String","file":"...","line":2,"column":18,"source":"    let x: Int = \"hi\"","help":"..."}
 ```
 
+- `lang` 设置（1.6.0）：`en`（默认）或 `zh-CN`。中文模式下标签为 `错误:`/`帮助:`，help 与常见消息为中文；未翻译的消息回退英文。JSON 的 `code`/`severity`/`file`/`line`/`column`/`source` 不变，`message`/`help` 随语言本地化，`title` 为既有中文诊断标题。分类始终基于稳定英文消息。
+- `color` 设置（1.6.0）：`auto`（默认，仅 POSIX stderr 终端且 `NO_COLOR` 未设置非空时着色；Windows 控制台 auto 关闭）、`always`、`never`。仅人类可读诊断着色；JSON 永不着色。
 - 退出码约定不变：编译/加载失败 1；命令行用法错误 2；程序 `panic`/OOM 退出 101（stderr 以 `panic:` 开头）；`test` 失败 1。
 - 运行时 panic 文本不属于编译诊断（不输出 `[Hxxxx]`）；`--message-format=json` 只影响诊断输出格式，不影响 stdout 或退出码。
 - 诊断码按错误类别（而非具体消息文本）稳定：文件/IO `H0001`、CLI `H0002`、语法 `H01xx`、类型/运算/参数/格式 `H02xx`、名字/成员/可变性 `H03xx`、模式/match/for `H04xx`、trait/对象安全/递归类型/泛型 `H05xx`、FFI/属性钩子 `H06xx`、unsafe/裸指针 `H0700`、原子/同步 `H0701`、常量求值 `H0800`、限制 `H0801`、目标不支持 `H0802`、内部/宿主 `H09xx`。
@@ -1625,7 +1627,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 ### 15.2 `hydrogen explain`
 
 - `hydrogen explain <code>`：按码输出中文解释（原因、常见触发、修复建议、示例），如 `hydrogen explain H0200`、`hydrogen explain H0303`；`--json` 输出 `{"code","title","text"}`。
-- `hydrogen explain <topic>`：概念主题（`mutability`、`value-semantics`、`strings`、`memory`、`closures`、`match`、`option-result`、`testing`、`modules`、`ffi`、`gui`、`agent`）。
+- `hydrogen explain <topic>`：概念主题（`mutability`、`value-semantics`、`strings`、`memory`、`closures`、`match`、`option-result`、`testing`、`modules`、`ffi`、`gui`、`settings`、`agent`）。
 - `hydrogen explain --list`（可加 `--json`）列出全部诊断码与主题；内容内嵌在编译器二进制中，离线可用。未知代码/主题退出码 1；未知选项退出码 2。
 
 ### 15.3 `///` 文档注释与 `hydrogen doc`
@@ -1644,7 +1646,7 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
   - 默认在 `./hydrogen-tour/` 生成 10 节课程的起始文件（已存在不覆盖），逐节编辑后按回车检查（`s` 跳过、`q` 退出）；
   - `--list` 列出课程；`--self-test` 用内置参考解逐节编译/运行并校验期望输出；
   - 覆盖：println、let/var 与算术、函数返回值、if/else、while 与数组、字符串方法、struct+impl、enum+match、Option+`?`、`test` 块。
-- `hydrogen doctor`：打印版本、宿主平台、默认目标、支持目标列表、项目识别（`hydrogen.toml`）、编译器路径与是否在 `PATH` 中、gcc/git 可用性、`HYDROGEN_QEMU`，并给出下一步命令建议；仅做检查，不修改环境。
+- `hydrogen doctor`：打印版本、宿主平台、生效默认目标（`default-target` 设置，与宿主默认不同时额外显示宿主目标）、支持目标列表、有效设置及来源与配置文件路径、项目识别（`hydrogen.toml`）、编译器路径与是否在 `PATH` 中、gcc/git 可用性、`HYDROGEN_QEMU`，并给出下一步命令建议；仅做检查，不修改环境。
 - `hydrogen new <name> [--template basic|cli|lib]`：
   - `basic`（默认）：与 `hydrogen init` 相同的最小骨架（`hydrogen.toml`、`src/main.hydro`、`tests/test_blocks/basic.hydro`）；
   - `cli`：带参数解析（`--name`、`--help`、位置参数）与测试的 CLI 模板；
@@ -1683,3 +1685,15 @@ path.hydro:2:18: error: [H0200] type mismatch: expected Int, found String
 - 子进程捕获（`tour`、MCP 工具）在 Windows 使用匿名管道 + `PeekNamedPipe`/`ReadFile` + 超时 `TerminateProcess`（返回 124）；`mcp`/`lsp` 的 stdio 协议与 Linux 一致。`resources/hydrogen.exe.manifest` 声明 `activeCodePage=UTF-8` + `longPathAware=true`，配合二进制 stdio/控制台 CP 65001 支持中文路径/参数/输出（Windows 10 1903+）。
 - 构建：`Makefile.win`（Linux 交叉或 MSYS2 make）与 `build_windows.bat`（Windows cmd，MinGW-w64 `g++`/`windres`）；产物 `build/win/hydrogen.exe`（静态运行时）。测试：`tests/windows/host_tests.py`（在 Windows 上运行的自包含测试）与 `tests/windows/run_windows_host_tests.py`（Linux 端 SSH 上传并运行）；2026-12-26 真机 **62/62**，另有 `game_codecs` + 10 个 GC 夹具 **11/11**。范围、局限（Windows 本机构建脚本未在真机编译验证、git 依赖未专项验证、旧版 Windows 代码页、Linux 目标 FFI 交叉构建等）见 [WINDOWS_HOST.md](WINDOWS_HOST.md)。
 - **版本 1.2.0 / npm 分发**：版本字面量统一为 `1.2.0`（`src/main.cpp`、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`、`npm/package.json`；原 1.5 阶段计划更名 1.2）；`@xiaxia212/hydrogen@1.2.0` npm 包改为单包双平台预编译：`prebuilds/linux-arm64/hydrogen` + `prebuilds/win32-x64/hydrogen.exe`，`os:["linux","win32"]`/`cpu:["arm64","x64"]`，Windows 安装生成 `hydrogen.cmd` shim；`prepack` 校验源码/包/双二进制版本后打包。2026-12-26 本地 `npm pack`（4,691,653 字节 tarball，6 文件）+ Linux 离线安装 + Windows 11 真机 `npm install -g` 实测通过（Windows 安装后的 exe 跑 `host_tests.py` 62/62）；同日已发布到 registry.npmjs.org（latest=1.2.0，dist.shasum `043b9e5c…`，从 registry 安装的 Linux/Windows 验证通过）；Github tag/Release 与局限（单包 os/cpu 组合限制）见 [WINDOWS_HOST.md](WINDOWS_HOST.md) §6。
+
+
+### 15.9 编译器设置与 `hydrogen config`（1.6.0）
+
+- 优先级：命令行参数（`--lang`/`--color`/`--default-target`，任意位置；`--message-format` 沿用既有选项）> 环境变量（`HYDROGEN_LANG`/`HYDROGEN_COLOR`/`HYDROGEN_DEFAULT_TARGET`/`HYDROGEN_MESSAGE_FORMAT`）> 项目 `hydrogen.toml [compiler]`（当前目录向上最近）> 用户全局配置 > 默认值。
+- 设置项：`lang`（`en`/`zh-CN`，默认 `en`）、`color`（`auto`/`always`/`never`，默认 `auto`）、`default-target`（`auto`/`aarch64-linux`/`x86_64-linux`/`x86_64-windows`，默认 `auto`）、`message-format`（`human`/`json`，默认 `human`）。值大小写不敏感并规范化；别名见 `docs/SETTINGS.md`。
+- 用户全局配置：`hydrogen config list|get KEY|set KEY VALUE|unset KEY|path` 管理；路径为 `$XDG_CONFIG_HOME/hydrogen/config.toml`（Linux，缺省 `~/.config/hydrogen/config.toml`）或 `%APPDATA%\hydrogen\config.toml`（Windows），可用 `HYDROGEN_CONFIG` 覆盖。文件为简单 TOML 子集（`key = "value"`，也接受 `[compiler]` 表）；未知键/非法值报错。
+- 项目级：`[compiler]` 表（与 `[package]`/`[dependencies]`/`[ffi]` 并列）；未知键/非法值报 H0001（`hydrogen.toml [compiler] ...`）。普通构建/运行/检查/测试命令在读取项目时校验并报错。
+- `default-target` 作用于未显式传 `--target` 的 `build/run/check/test`；显式 `--target` 始终优先。`hydrogen config` 的 `get/list` 返回合并后的有效值，`list` 在每项后标注来源（`cli`/`env`/`project`/`global`/`default`）并显示全局/项目配置文件路径。
+- 环境变量非法值在启动时分命令前报错（退出码 2）；全局配置解析错误报路径/行号（退出码 1）；CLI 非法值退出码 2。`run -- <args>` 中 `--` 之后的参数不参与设置/编译器选项解析。
+- 诊断本地化：`lang=zh-CN` 时标签、全部诊断码 help 与常见错误消息中文化；未覆盖的消息保持英文。`hydrogen explain` 内容本身为中文；`hydrogen help`、用法文本与未覆盖的 CLI 消息保持英文。
+- 详见 [SETTINGS.md](SETTINGS.md)；测试见 `tests/tools_cli/run_tooling_tests.py` 的 `config/*`、`diag/zh-*`、`diag/color`、`doctor/settings` 等用例。

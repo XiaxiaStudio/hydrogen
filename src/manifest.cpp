@@ -410,6 +410,20 @@ Manifest loadManifest(const std::filesystem::path& manifestPath) {
             else m.ffiLibs = val.arr;
         }
     }
+    // Optional [compiler] table: lang/color/default-target/message-format.
+    auto cit = doc.sections.find("compiler");
+    if (cit != doc.sections.end()) {
+        for (auto& [key, val] : cit->second) {
+            if (val.kind != Value::Kind::String) {
+                throw CompileError(SourceLoc{abs.string(), 1, 1},
+                                   "compiler." + key + " must be a string");
+            }
+            std::string err;
+            if (!applySetting(m.compiler, key, val.str, err)) {
+                throw CompileError(SourceLoc{abs.string(), 1, 1}, "hydrogen.toml [compiler] " + err);
+            }
+        }
+    }
     // Optional [ffi.abi] table: symbol = "s32|u32|s64|u64|f64|cstr|bool|void|raw".
     // The value is validated (syntax and kind) by parseFfiAbiOverrides later;
     // here we only require strings and preserve them as name=kind specs.

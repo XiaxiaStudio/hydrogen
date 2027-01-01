@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -59,6 +60,12 @@ def summary_line(step: str, output: str) -> str:
 
 
 def main(argv: list[str]) -> int:
+    # Keep release gates hermetic from user compiler settings (1.6.0 settings).
+    os.environ["HYDROGEN_CONFIG"] = os.path.join(
+        tempfile.gettempdir(), f"hydrogen-release-gate-noconfig-{os.getpid()}.toml")
+    for _settings_env in ("HYDROGEN_LANG", "HYDROGEN_COLOR", "HYDROGEN_DEFAULT_TARGET",
+                          "HYDROGEN_MESSAGE_FORMAT", "NO_COLOR"):
+        os.environ.pop(_settings_env, None)
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--full", action="store_true",

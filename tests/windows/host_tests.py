@@ -36,6 +36,13 @@ if args.list:
     ]:
         print(name)
     sys.exit(0)
+# Keep host tests hermetic from user compiler settings (1.6.0 settings).
+os.environ["HYDROGEN_CONFIG"] = os.path.join(
+    tempfile.gettempdir(), f"hydrogen-host-test-noconfig-{os.getpid()}.toml")
+for _settings_env in ("HYDROGEN_LANG", "HYDROGEN_COLOR", "HYDROGEN_DEFAULT_TARGET",
+                      "HYDROGEN_MESSAGE_FORMAT", "NO_COLOR"):
+    os.environ.pop(_settings_env, None)
+
 H = str(pathlib.Path(args.hydrogen).resolve())
 if not pathlib.Path(H).is_file():
     print(f"FAIL  hydrogen executable not found: {H}")

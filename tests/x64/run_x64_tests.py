@@ -125,6 +125,12 @@ import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HYDROGEN = pathlib.Path(os.environ.get("HYDROGEN_BIN", str(ROOT / "build" / "hydrogen")))
+# Keep test runs hermetic from user compiler settings (1.6.0 settings).
+os.environ["HYDROGEN_CONFIG"] = os.path.join(
+    tempfile.gettempdir(), f"hydrogen-test-noconfig-{os.getpid()}.toml")
+for _settings_env in ("HYDROGEN_LANG", "HYDROGEN_COLOR", "HYDROGEN_DEFAULT_TARGET",
+                      "HYDROGEN_MESSAGE_FORMAT", "NO_COLOR"):
+    os.environ.pop(_settings_env, None)
 X64_DIR = pathlib.Path(__file__).resolve().parent
 UNSUPPORTED_DIR = X64_DIR / "unsupported"
 FFI_DIR = X64_DIR / "ffi"

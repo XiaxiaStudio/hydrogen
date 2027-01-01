@@ -207,6 +207,13 @@ make -f Makefile.win -j4 \
 - **Linux 回归**：`tests/run_tests.py` 618/618、`tests/tools_cli/run_tooling_tests.py` 46/46、tour
   10/10；其余见 `AGENTS.md` §10 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### 1.6.0 云端复核（2027-01-02，winsrv）
+
+- MinGW-w64 GCC 14-posix 交叉构建 `build/win/hydrogen.exe`（**8,811,905 B**，sha256 `16b06a47d9a0277c47baf8e119789834edb328a4780927129f810b699037cbee`，版本 1.6.0；Linux ARM64 `build/hydrogen` 4,935,040 B，sha256 `c92284e0…`）。
+- host 测试 **62/62**（TEMP/TMP 指向排除目录 `C:\H\hydrogen-remote\tmp`；host_tests.py 已隔离用户设置）。
+- 设置/中文诊断实测（PowerShell）：`config list` 默认值正确（`HYDROGEN_CONFIG` 隔离到 `C:\H\hydrogen-remote\win160.toml`）；`config set lang zh-CN` → `config get lang` 返回 `zh-CN`；`check --lang zh-CN` 输出 `错误: [H0200] 类型不匹配：期望 Int，实际为 String` 与中文 help；`--lang en --color always` 输出 ANSI 英文标签。Windows 默认全局配置位于 `%APPDATA%\hydrogen\config.toml`（未设置 `HYDROGEN_CONFIG` 时）。
+- 本地全量门禁与构建数据见 [RELEASE_NOTES_1.6.0.md](RELEASE_NOTES_1.6.0.md) 与 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。
+
 ### 1.5.0 云端复核（2027-01-01，winsrv）
 
 - MinGW-w64 GCC 14-posix 交叉构建 `build/win/hydrogen.exe`（**8,523,302 B**，sha256 `f93cfd14571f32cb299161b2ba09a7931b452e7b66ed203bc8a442c1bb3fefdd`，版本 1.5.0；Linux ARM64 参考构建 4,698,888 B）。

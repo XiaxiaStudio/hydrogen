@@ -2,6 +2,16 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.6.0 编译器设置与中文诊断（2027-01-02）
+
+- **编译器设置（`hydrogen config`）**：新增 `src/settings.{hpp,cpp}`（简单 TOML 全局配置、校验/规范化、环境变量、四层合并）；`hydrogen config list|get KEY|set KEY VALUE|unset KEY|path`；项目 `hydrogen.toml [compiler]`（`Manifest::compiler`）；全局配置路径（Linux `$XDG_CONFIG_HOME`/`~/.config`、Windows `%APPDATA%`、`HYDROGEN_CONFIG` 覆盖）；优先级 CLI > 环境 > 项目 > 全局 > 默认。
+- **设置项**：`lang`（en/zh-CN，别名 zh/cn/中文/en-US 等）、`color`（auto/always/never）、`default-target`（auto/aarch64-linux/x86_64-linux/x86_64-windows，别名 host/x64/win64 等）、`message-format`（human/json）。全局 CLI 参数 `--lang`/`--color`/`--default-target` 可在子命令前后；`run --` 后程序参数不被截获；`default-target` 作用于未显式 `--target` 的 build/run/check/test；`--message-format` 既有优先级保留；`doctor` 显示有效设置/来源/配置文件与配置后的默认目标。
+- **中文诊断（en/zh-CN）**：`src/common.cpp` 增加语言/颜色存储、全部诊断码中文 help、约 150 条常见消息正则翻译（标签 `错误:`/`帮助:`）；未翻译回退英文；JSON 的 message/help 本地化，code/severity/file/line/column/source 不变，title 沿用既有中文标题；`color` 对 `error`/`help` 标签着色，JSON 不着色，`auto` 仅 POSIX TTY 且非空 NO_COLOR 禁用，Windows auto 关闭。
+- **CLI/文档/工具**：`printUsage`/`doctor`/`explain` 新增 `settings` 主题；`docs/SETTINGS.md`；`SPEC.md`（v1.6.0 标题、§15.1/§15.2/§15.4/§15.9）、`DIAGNOSTICS.md`、`npm/README.md`；版本同步 1.6.0（5 文件）；H 自举/selfhost 未触碰。
+- **测试**：tooling 新增 15 项（config defaults/path/set-get-list/normalize/unset/invalid/project-override/precedence/default-target/program-args、zh human/json/fallback、color、doctor settings）→ **61/61**；`run_tests.py`、x64、learn、release_check、host_tests 增加用户设置环境隔离（HYDROGEN_CONFIG 指向不存在文件、清除 HYDROGEN_* 变量）。
+- **验证（2027-01-02）**：`release_check.py --skip-build` **18/18**（run_tests **742/742**、tooling **61/61**、learn 13/13、agent_eval 25/25、GC 14+34、x64 309/309、games 38/38 等；fmt 干净）；Linux/Windows 1.6.0 构建成功；winsrv host **62/62** 及 Windows 中文诊断/设置实测通过。
+- **发布记录**：待 `v1.6.0` 标签发布后回填。
+
 ## 1.5.1 npm 包补全 examples/stdlib/docs（2027-01-01）
 
 - **npm 资源分发**：`npm/package.json` 的 `files` 新增 `examples/`、`stdlib/`、`docs/`；`npm/scripts/prepare-package.js` 在 prepack 阶段从仓库根复制这三处（跳过 `__pycache__`/`.DS_Store`）并打印文件数与大小。安装 npm 包后可直接运行包内示例/标准库，无需克隆仓库。

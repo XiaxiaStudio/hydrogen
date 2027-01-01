@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "settings.hpp"
 
 struct DepSpec {
     std::string name;
@@ -21,6 +22,8 @@ struct Manifest {
     // `[ffi.abi] key = "kind"` entries, normalized as "key=kind" specs in
     // manifest order (sorted by key); CLI --ffi-abi is applied after these.
     std::vector<std::string> ffiAbi;
+    // `[compiler]` table: lang/color/default-target/message-format settings.
+    CompilerSettings compiler;
 };
 
 struct LockEntry {

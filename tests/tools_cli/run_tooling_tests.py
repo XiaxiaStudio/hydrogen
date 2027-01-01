@@ -52,9 +52,14 @@ class Results:
 
 
 def run(args: list[str], *, cwd: str | None = None, stdin: str | None = None,
-        timeout: int = 60) -> subprocess.CompletedProcess:
+        timeout: int = 60,
+        env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    child_env = None
+    if env is not None:
+        child_env = os.environ.copy()
+        child_env.update(env)
     return subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True,
-                          timeout=timeout)
+                          timeout=timeout, env=child_env)
 
 
 def test_diagnostics(res: Results, tmp: pathlib.Path) -> None:
@@ -506,6 +511,179 @@ def test_mcp(res: Results, tmp: pathlib.Path) -> None:
               f"e11={e11} parse_error={parse_error}")
 
 
+def test_settings(res: Results, tmp: pathlib.Path) -> None:
+    """1.6.0: config command, settings precedence, localization and color."""
+    empty = tmp / "settings-empty"
+    empty.mkdir()
+    bad_text = 'fn main() {\n    let x: Int = "hi"\n}\n'
+    (empty / "bad.hydro").write_text(bad_text)
+    (empty / "hello.hydro").write_text('fn main() { println("hello-settings") }\n')
+
+    def clean_env(config: pathlib.Path, **extra: str) -> dict[str, str]:
+        env = {
+            "HYDROGEN_CONFIG": str(config),
+            "HYDROGEN_LANG": "",
+            "HYDROGEN_COLOR": "",
+            "HYDROGEN_DEFAULT_TARGET": "",
+            "HYDROGEN_MESSAGE_FORMAT": "",
+            "NO_COLOR": "",
+        }
+        env.update(extra)
+        return env
+
+    cfg = tmp / "settings-config.toml"
+    env = clean_env(cfg)
+    p = run([str(HYDROGEN), "config", "list"], cwd=str(empty), env=env)
+    res.check("config/defaults",
+              p.returncode == 0 and "lang = en" in p.stdout and "color = auto" in p.stdout
+              and "default-target = auto" in p.stdout and "message-format = human" in p.stdout
+              and "# default" in p.stdout and str(cfg) in p.stdout,
+              p.stdout + p.stderr)
+    p = run([str(HYDROGEN), "config", "path"], cwd=str(empty), env=env)
+    res.check("config/path", p.returncode == 0 and p.stdout.strip() == str(cfg),
+              p.stdout + p.stderr)
+
+    p1 = run([str(HYDROGEN), "config", "set", "lang", "zh-CN"], cwd=str(empty), env=env)
+    p2 = run([str(HYDROGEN), "config", "get", "lang"], cwd=str(empty), env=env)
+    p3 = run([str(HYDROGEN), "config", "list"], cwd=str(empty), env=env)
+    res.check("config/set-get-list",
+              p1.returncode == 0 and "set lang = zh-CN" in p1.stdout
+              and cfg.is_file() and 'lang = "zh-CN"' in cfg.read_text()
+              and p2.returncode == 0 and p2.stdout.strip() == "zh-CN"
+              and "lang = zh-CN    # global" in p3.stdout,
+              p1.stdout + p1.stderr + p2.stdout + p3.stdout + p3.stderr)
+
+    p = run([str(HYDROGEN), "config", "set", "color", "always"], cwd=str(empty), env=env)
+    p2 = run([str(HYDROGEN), "config", "set", "default-target", "win64"], cwd=str(empty), env=env)
+    p3 = run([str(HYDROGEN), "config", "set", "message-format", "JSON"], cwd=str(empty), env=env)
+    q1 = run([str(HYDROGEN), "config", "get", "default-target"], cwd=str(empty), env=env)
+    q2 = run([str(HYDROGEN), "config", "get", "message-format"], cwd=str(empty), env=env)
+    res.check("config/normalize-values",
+              p.returncode == 0 and p2.returncode == 0 and p3.returncode == 0
+              and p2.stdout.strip() == "set default-target = x86_64-windows"
+              and p3.stdout.strip() == "set message-format = json"
+              and q1.stdout.strip() == "x86_64-windows" and q2.stdout.strip() == "json",
+              p.stdout + p2.stdout + p3.stdout + q1.stdout + q2.stdout)
+
+    p = run([str(HYDROGEN), "config", "unset", "lang"], cwd=str(empty), env=env)
+    q = run([str(HYDROGEN), "config", "get", "lang"], cwd=str(empty), env=env)
+    res.check("config/unset", p.returncode == 0 and "unset lang" in p.stdout
+              and q.stdout.strip() == "en" and 'lang = ' not in cfg.read_text(),
+              p.stdout + p.stderr + q.stdout)
+
+    p1 = run([str(HYDROGEN), "config", "set", "lang", "fr"], cwd=str(empty), env=env)
+    p2 = run([str(HYDROGEN), "config", "set", "bogus", "x"], cwd=str(empty), env=env)
+    p3 = run([str(HYDROGEN), "config", "get", "bogus"], cwd=str(empty), env=env)
+    res.check("config/invalid",
+              p1.returncode == 2 and "invalid value" in p1.stderr
+              and p2.returncode == 2 and "unknown setting" in p2.stderr
+              and p3.returncode == 2,
+              p1.stderr + p2.stderr + p3.stderr)
+
+    # Diagnostic display language: human and JSON.
+    diag_cfg = tmp / "settings-diag-none.toml"
+    denv = clean_env(diag_cfg)
+    p = run([str(HYDROGEN), "check", "bad.hydro", "--lang", "zh-CN"],
+            cwd=str(empty), env=denv)
+    res.check("diag/zh-human",
+              p.returncode == 1 and "错误: [H0200]" in p.stderr
+              and "类型不匹配：期望 Int，实际为 String" in p.stderr
+              and "= 帮助: " in p.stderr and "\x1b[" not in p.stderr,
+              p.stderr)
+    p = run([str(HYDROGEN), "check", "bad.hydro", "--lang", "zh-CN",
+             "--message-format=json"], cwd=str(empty), env=denv)
+    try:
+        obj = json.loads(p.stderr.strip().splitlines()[0])
+    except Exception:
+        obj = {}
+    res.check("diag/zh-json",
+              p.returncode == 1 and obj.get("code") == "H0200"
+              and obj.get("severity") == "error"
+              and obj.get("message") == "类型不匹配：期望 Int，实际为 String"
+              and "类型必须完全匹配" in obj.get("help", "")
+              and obj.get("title") == "类型不匹配（type mismatch）",
+              p.stderr)
+    untranslated = COMPILE_FAIL / "global_allocator_duplicate.hydro"
+    p = run([str(HYDROGEN), "check", str(untranslated), "--lang", "zh-CN"],
+            cwd=str(empty), env=denv)
+    res.check("diag/zh-fallback",
+              p.returncode == 1 and "错误: [" in p.stderr
+              and "duplicate #[global_allocator] attribute" in p.stderr
+              and "= 帮助: " in p.stderr and "\x1b[" not in p.stderr,
+              p.stderr)
+
+    # Color: environment enables ANSI, CLI --color never overrides it.
+    p = run([str(HYDROGEN), "check", "bad.hydro", "--lang", "zh-CN"],
+            cwd=str(empty), env=clean_env(diag_cfg, HYDROGEN_COLOR="always"))
+    q = run([str(HYDROGEN), "check", "bad.hydro", "--lang", "zh-CN", "--color", "never"],
+            cwd=str(empty), env=clean_env(diag_cfg, HYDROGEN_COLOR="always"))
+    res.check("diag/color",
+              p.returncode == 1 and "\x1b[1;31m" in p.stderr and "\x1b[1;36m" in p.stderr
+              and q.returncode == 1 and "\x1b[" not in q.stderr,
+              p.stderr + q.stderr)
+
+    # Env setting overrides project; CLI overrides env.
+    proj = tmp / "settings-project"
+    (proj / "src").mkdir(parents=True)
+    (proj / "src" / "bad.hydro").write_text(bad_text)
+    (proj / "hydrogen.toml").write_text(
+        '[package]\nname = "settingsproj"\nversion = "0.1.0"\nentry = "src/bad.hydro"\n\n'
+        '[compiler]\nlang = "en"\ncolor = "never"\ndefault-target = "x86_64-windows"\n'
+        'message-format = "human"\n')
+    gcfg = tmp / "settings-global-zh.toml"
+    gcfg.write_text('lang = "zh-CN"\n')
+    penv = clean_env(gcfg)
+    p = run([str(HYDROGEN), "config", "list"], cwd=str(proj), env=penv)
+    res.check("config/project-override",
+              p.returncode == 0 and "lang = en    # project" in p.stdout
+              and "default-target = x86_64-windows    # project" in p.stdout,
+              p.stdout + p.stderr)
+    p = run([str(HYDROGEN), "check", "src/bad.hydro"], cwd=str(proj), env=penv)
+    q = run([str(HYDROGEN), "check", "src/bad.hydro"], cwd=str(proj),
+            env=clean_env(gcfg, HYDROGEN_LANG="zh-CN"))
+    r = run([str(HYDROGEN), "--lang", "en", "check", "src/bad.hydro"], cwd=str(proj),
+            env=clean_env(gcfg, HYDROGEN_LANG="zh-CN"))
+    res.check("config/precedence",
+              p.returncode == 1 and "error: [H0200] type mismatch" in p.stderr
+              and q.returncode == 1 and "错误: [H0200] 类型不匹配" in q.stderr
+              and r.returncode == 1 and "error: [H0200] type mismatch" in r.stderr,
+              p.stderr + q.stderr + r.stderr)
+
+    # default-target setting and CLI override.
+    bdir = tmp / "settings-build"
+    bdir.mkdir()
+    (bdir / "hello.hydro").write_text('fn main() { println("hi") }\n')
+    p = run([str(HYDROGEN), "build", "hello.hydro"], cwd=str(bdir),
+            env=clean_env(diag_cfg, HYDROGEN_DEFAULT_TARGET="x86_64-windows"))
+    q = run([str(HYDROGEN), "build", "hello.hydro", "--default-target", "aarch64-linux"],
+            cwd=str(bdir), env=clean_env(diag_cfg, HYDROGEN_DEFAULT_TARGET="x86_64-windows"))
+    res.check("config/default-target",
+              p.returncode == 0 and (bdir / "hello.exe").exists()
+              and "built hello.exe" in p.stdout
+              and q.returncode == 0 and (bdir / "hello").exists()
+              and "built hello" in q.stdout,
+              p.stdout + p.stderr + q.stdout + q.stderr)
+
+    # Program arguments after "--" are not consumed as compiler flags.
+    (empty / "args.hydro").write_text(
+        'fn main() {\n    let a = args()\n    for i in 1..a.len() {\n'
+        '        println("arg {}", a[i])\n    }\n}\n')
+    p = run([str(HYDROGEN), "run", "args.hydro", "--", "--lang", "en"],
+            cwd=str(empty), env=denv)
+    res.check("config/program-args",
+              p.returncode == 0 and "arg --lang" in p.stdout and "arg en" in p.stdout,
+              p.stdout + p.stderr)
+
+    p = run([str(HYDROGEN), "doctor"], cwd=str(empty),
+            env=clean_env(diag_cfg, HYDROGEN_LANG="zh-CN",
+                          HYDROGEN_DEFAULT_TARGET="x86_64-windows"))
+    res.check("doctor/settings",
+              p.returncode == 0 and "settings:" in p.stdout
+              and "lang = zh-CN" in p.stdout and "default-target = x86_64-windows" in p.stdout
+              and "config file:" in p.stdout and "default target: x86_64-windows" in p.stdout,
+              p.stdout + p.stderr)
+
+
 def main() -> int:
     if not HYDROGEN.exists():
         print(f"compiler not found: {HYDROGEN} (set HYDROGEN_BIN or run make)", file=sys.stderr)
@@ -514,7 +692,12 @@ def main() -> int:
     res = Results()
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="hydrogen-tooling-tests-"))
     try:
+        for key in ("HYDROGEN_LANG", "HYDROGEN_COLOR", "HYDROGEN_DEFAULT_TARGET",
+                    "HYDROGEN_MESSAGE_FORMAT", "NO_COLOR"):
+            os.environ.pop(key, None)
+        os.environ["HYDROGEN_CONFIG"] = str(tmp / "harness-no-config.toml")
         test_diagnostics(res, tmp)
+        test_settings(res, tmp)
         test_explain(res, tmp)
         test_doc(res, tmp)
         test_doctor(res, tmp)

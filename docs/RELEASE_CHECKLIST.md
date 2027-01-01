@@ -3,6 +3,18 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.6.0 编译器设置 + 中文诊断（2027-01-02）
+
+- [x] 设置子系统：新增 `src/settings.{hpp,cpp}`；全局配置（TOML 子集，`HYDROGEN_CONFIG` 可覆盖路径）、项目 `hydrogen.toml [compiler]`、环境变量、CLI 覆盖；`hydrogen config list|get|set|unset|path`。
+- [x] 设置项：`lang`（en/zh-CN）、`color`（auto/always/never）、`default-target`（auto/aarch64-linux/x86_64-linux/x86_64-windows）、`message-format`（human/json）；`doctor`/`help` 同步；`explain settings` 主题。
+- [x] 中文诊断：`src/common.cpp` 全部码中文 help + 约 150 条常见消息翻译；未翻译回退英文；JSON message/help 本地化；颜色标签；`auto` 遵守 NO_COLOR/TTY，Windows auto 关闭。
+- [x] 测试隔离：`run_tests`/x64/learn/release_check/host_tests/tooling 通过 `HYDROGEN_CONFIG` 指向不存在文件并清除 `HYDROGEN_*`，避免用户设置影响测试。
+- [x] 版本同步 1.6.0：`src/main.cpp`（3 处）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`（1.6.0.0）、`npm/package.json`；Linux/Windows 构建成功。
+- [x] 本地全量门禁：`release_check.py --skip-build` **18/18**（run_tests **742/742**、tooling **61/61**（新增 15 项）、learn 13/13、agent_eval 25/25、GC 14+34、x64 309/309、games 38/38 等；fmt 干净）。
+- [x] Windows 云端（winsrv）：1.6.0 `hydrogen.exe` host **62/62**；Windows 上 `config list/set/get` 与 `check --lang zh-CN`、`--color always` 实测通过；host_tests 62/62（TEMP 指向排除目录）。
+- [x] 文档：`docs/SETTINGS.md`、`SPEC.md`（v1.6.0 + §15.1/§15.2/§15.4/§15.9）、`DIAGNOSTICS.md`、`CHANGELOG.md`、`RELEASE_NOTES_1.6.0.md`、`npm/README.md`、`AGENTS.md`、`2.0_PLAN.md`、`ROADMAP.md`、`WINDOWS_HOST.md`、`docs/llm/cheatsheet.md`。
+- [ ] 发布提交/tag `v1.6.0`、reference-checks 与 npm-publish 成功、npm registry/Release 验证与文档回填。
+
 ## 1.5.1 npm 包补全 examples/stdlib/docs（2027-01-01）
 
 - [x] npm 打包：`npm/package.json` files 加入 `examples/`、`stdlib/`、`docs/`；`prepare-package.js` 复制并校验资源；`npm/README.md` 重写至 1.5.1；`.gitignore` 忽略生成副本。
