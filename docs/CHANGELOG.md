@@ -17,7 +17,8 @@
 - **限制**：自定义共享库仅 basename DT_NEEDED（不解析 DT_SONAME/传递依赖/符号图）；多个 RUNPATH 只保留最后一个；`hydrogen test` 未转发 FFI 选项且 test-mode 线程未初始化 glibc TLS（测试线程内 libc FFI 会崩溃，build/run/check 正常）；MCP/LSP（task-89/94）、x86_64 build、Windows 1.4.22 重新验证待做；1.4.22 后 CI bootstrap seed 将更新至新 `hc-aarch64-linux`。
 - **发布（2027-01-01）**：tag `v1.4.22`（commit `6f0bd3b`）触发 npm-publish run 53057328017 成功：npm `@xiaxia212/hydrogen@1.4.22`（`latest=1.4.22`、SLSA provenance、gitHead `6f0bd3b5e72e6c394b5633ca7003d4c72464f73f`；registry 安装验证 version=1.4.22、hello 正常）、GitHub Release `v1.4.22` 附 tarball 与 `hc-aarch64-linux`（3,441,313 B，sha256 `50d42381099033983ff011bc5975c962b435375810bf0581b76fe30e116be2f1`）；selfhost-checks run 53057321342 success（v1.4.12 seed → stage1 门禁，338+1417 两阶段，check_dump `0cf2b612…`）。
 - **Bootstrap seed 更新**：`.github/workflows/selfhost-checks.yml` 与 `npm-publish.yml` 的 bootstrap 资产从 v1.4.12 更新为 v1.4.22 `hc-aarch64-linux`（AST_MAX_NODES 262144→1048576，后续 MCP/LSP/M3 不再受旧 262144 节点限制）；1.4.22 CI 仍由旧 seed 编译当前 261,738 节点通过。
-- **Windows 云服务器验证（2027-01-01，1.4.22）**：MinGW-w64 GCC 14-posix 交叉构建 1.4.22 `hydrogen.exe`（8,301,379 B）；云端 `winsrv`（Windows Server 2022）`run_windows_host_tests.py --host winsrv` **62/62 通过**；完整 Windows PE 远程套件 `run_windows_tests.py --host winsrv` 运行中（1.4.21 为 768/768），结果待补。
+- **Windows 云服务器验证（2027-01-01，1.4.22）**：MinGW-w64 GCC 14-posix 交叉构建 1.4.22 `hydrogen.exe`（8,301,379 B）；云端 `winsrv`（Windows Server 2022）`run_windows_host_tests.py --host winsrv` **62/62 通过**；完整 Windows PE 远程套件 `run_windows_tests.py --host winsrv` **768 passed, 0 failed**（含 42 夹具远程执行、large-196kib、gfx hardware probe：Session 0 window ok / null audio ok / num_devs=0）。
+- **新 seed 门禁验证**：seed 更新提交 `303c67f` 触发 selfhost-checks run 53058238860 success（v1.4.22 `hc-aarch64-linux` seed 编译当前源，stage1 门禁 338+1417 双阶段）。
 
 ## 1.4.21 M2 CLI 阶段 2c（2027-01-01）
 
