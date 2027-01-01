@@ -1,0 +1,38 @@
+name: Reference compiler checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reference-checks:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build reference compiler
+        run: |
+          make -j"$(nproc)"
+          ./build/hydrogen version
+
+      - name: Reference end-to-end suite
+        run: python3 tests/run_tests.py
+
+      - name: Tooling CLI suite
+        run: python3 tests/tools_cli/run_tooling_tests.py
+
+      - name: Learn examples
+        run: python3 tests/learn/check_learn_examples.py
+
+      - name: Agent evaluation reference solutions
+        run: python3 tests/agent_eval/run_agent_eval.py --reference
+
+      - name: Games headless golden
+        run: python3 tests/games/run_game_tests.py
