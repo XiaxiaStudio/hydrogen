@@ -2,6 +2,19 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.23 M2 CLI 阶段 3a：MCP（2027-01-01）
+
+### Added / Changed
+
+- **H 编译器 `hydrogen mcp`**：newline-delimited JSON-RPC 2.0 stdio 服务器。支持 `initialize`（protocolVersion 回显/默认 2025-03-26，capabilities/serverInfo/instructions）、`ping`、`tools/list`（8 工具 + 参考逐字节 descriptions/inputSchemas）、`tools/call`、`resources/list`、`resources/read`、`resources/templates/list`、`prompts/list`、`notifications/initialized`、解析错误 `-32700`、未知方法 `-32601`、未知工具 `-32602`、缺失资源 `-32002`；自研严格 JSON 解析/转义（`\uXXXX`、代理对）与 canonical 排序键序列化，字符串/Unicode/控制字符/大资源文本与参考逐字节一致。
+- **8 个 MCP 工具**：`hydrogen_check`、`hydrogen_build`、`hydrogen_run`（30s）、`hydrogen_test`（120s）、`hydrogen_fmt`、`hydrogen_explain`（直接表查询/大小写不敏感/未知静默）、`hydrogen_doc`、`hydrogen_doctor`；argv/超时与参考一致；`/bin/sh` 双流临时文件捕获，超时退出码 124 并追加 `[hydrogen mcp: command timed out after N ms and was killed]`、`isError:true`（35s 程序响应与参考一致）。
+- **资源**：`HYDROGEN_HOME` 或自身可执行路径向上查找（docs/SPEC.md + src/main.cpp，最多 4 层）；9 个仓库文档按参考顺序返回 text/markdown；含 136 KB SPEC 文本与 `HYDROGEN_HOME` 场景逐字节一致。
+- **连带 CLI 对齐（MCP 工具子进程暴露）**：`test` 接受 `--message-format` 并转发编译诊断 JSON、校验 `--target`、无参默认 tests/test_blocks→tests→cwd、缺失路径走子 build 输出 H0001；test-mode 原 `main` 重命名改为等长无冲突标识（`m0in…`），保持单行诊断列号；`fmt`/`doc` 对缺失/非 `.hydro`/空路径参数输出 `hydrogen: no .hydro files found` rc1。
+- **版本**：`1.4.22` → **`1.4.23`**（5 个版本文件 + hc CLI version/help/doctor + MCP serverInfo 版本字符串）。
+- **验证（2027-01-01）**：CLI 差分（`/tmp/hc23_fix1`，self-hosted）**43/46**（mcp×2 通过；剩 lsp×2、x86_64 build）；reference `run_tests.py` **634/634**、tooling **46/46**、x64 **307/307**、fmt **1421**；H `run_hc_checks.py` **1734/1734**（独立复跑）、M1 **338+1417**、survey **142/142**；fixpoint `hc-boot-1422` → fix1==fix2==fix3 **3,487,457 B、sha256 `0d0048c688c26f4abe246a54d9dcf18a793ac32fd19baaeecde841b667bd77da`**（113/123/147s）；gate `--hc hc-boot-1422 --with-stage1` 全过：**338+1417** 双阶段，stage1 hc_h1 **3,487,457 B `0d0048c6…`**，check_dump **1,976,219 B `0cf2b612…`** 不变；Windows 云端 1.4.23 `hydrogen.exe`（8,301,379 B）host 测试 **62/62**（PE 1.4.22 为 768/768，未重跑）。
+- **限制**：MCP 仅 Linux 实现（H 编译器当前仅 aarch64-linux）；超时按退出码 124 判定；LSP 仍 not implemented（task-94）；MCP serverInfo/工具 schema 内嵌版本文本需随发布同步；H tooling 3 个非 MCP 既有失败（diag/compile-fail-corpus、diag/sample-code-mapping、doctor/bad-option）；x86_64 build 未支持。
+- **发布**：待 `v1.4.23` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.22 M2 CLI 阶段 2d（2027-01-01）
 
 ### Added / Changed

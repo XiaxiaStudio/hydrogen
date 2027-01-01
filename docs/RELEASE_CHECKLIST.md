@@ -3,6 +3,14 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.23 M2：CLI 阶段 3a MCP（2027-01-01）
+
+- [x] 版本 `1.4.22` → `1.4.23`（5 版本文件 + hc CLI + MCP serverInfo 版本）；H `hydrogen mcp` + 8 tools/resources/超时/canonical JSON；test/fmt/doc CLI 对齐；无新 `.hydro` 夹具。
+- [x] 验证：CLI **43/46**；reference run_tests 634、tooling 46、x64 307、fmt 1421；H run_hc_checks **1734/1734**、M1 **338+1417**、survey 142；fixpoint **3,487,457 B `0d0048c6…`**（hc-boot-1422 113/123/147s）；gate 全过（hc_h1 3,487,457 B `0d0048c6…`，check_dump `0cf2b612…` 不变）。
+- [x] Windows 云端 host 测试 1.4.23 **62/62**（PE 1.4.22 768/768，未重跑）。
+- [ ] 发布：`v1.4.23` tag 触发 npm 1.4.23 provenance + GitHub Release（含新 `hc-aarch64-linux` 资产，待验证）。
+- [ ] registry 安装验证待发布后执行。
+
 ## 1.4.22 M2：CLI 阶段 2d（2027-01-01）
 
 - [x] 版本 `1.4.21` → `1.4.22`（5 版本文件 + hc CLI）；FFI `--link`/`--ffi-abi`、项目 `[ffi] libs/abi`；test diamond 去重；git 旧 lock commit；AST 节点 261,738、`AST_MAX_NODES` 1,048,576；check_dump `0cf2b612…`（预期）。

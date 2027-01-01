@@ -830,11 +830,11 @@ import "hc_layout_patch.hydro"
 import "hc_tcp_src.hydro"
 import "hc_host_src.hydro"
 
-// CLI text/version shared with the reference interface (1.4.22).
-const HC_CLI_VERSION = "Hydrogen (H) 1.4.22"
-const HC_CLI_HELP = "Hydrogen (H) 1.4.22 — a lightweight compiled language\n\nUsage:\n  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n  hydrogen check [file.hydro] [--message-format human|json]\n  hydrogen new <name> [--template basic|cli|lib]\n  hydrogen init\n  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n  hydrogen explain [--list] [--json] <code|topic>\n  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n  hydrogen doctor\n  hydrogen mcp\n  hydrogen lsp\n  hydrogen version\n  hydrogen help\n\nBackend: native only — self-contained AArch64 or x86-64 machine code + ELF64 emitted\ndirectly (no C/C++ compiler, assembler, linker, libc or libm for programs;\nprograms with extern \"C\" declarations emit a dynamic ELF linked against C/C++\nlibraries). C++ backend and --emit-cpp have been removed; --backend native is\naccepted for compatibility. With no input file, build/run/check/test use the\nnearest hydrogen.toml. -g/--debug emit DWARF debug info (.symtab,\n.debug_info, .debug_line) for static aarch64-linux builds; --release remains a\nno-op and x86-64 targets do not emit debug info yet.\n\nTargets: --target selects the native backend. auto/host (default) picks\nx86_64-windows on Windows hosts, x86_64-linux on x86-64 Linux hosts and\naarch64-linux on ARM64 Linux hosts; the explicit values accept\naarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\nx86_64-windows/x86-64-windows/x64-windows/win64.\nx86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\nC/C++ libraries when the program declares extern \"C\" functions; when running\nan x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\nqemu-x86_64-static binary (otherwise run reports an error). On Windows hosts\nx86_64-windows (PE32+) is the native target and run/test execute it directly;\nELF targets can be built (cross-compiled) there but not run. check/fmt are\ntarget-independent and always use the syntax/sema front end.\n\nx86_64-windows output is a PE32+ console executable; print/println/eprintln,\npanic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\nfiles/env/time/exec, threads/TLS/Channel/JoinHandle, TCP/DNS/IPv6 (Winsock2),\nand --test-mode work. extern \"C\" FFI loads DLLs dynamically through KERNEL32\n(LoadLibraryW/GetProcAddress) with the Win64 ABI; unsafe/raw pointers/volatile/\nlayout (addr_of/repr/size_of) are supported. Still rejected on this target:\narray patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\nand no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\nOn Windows hosts `hydrogen run`/`test` execute the PE natively; on Linux/macOS\nhosts `run` cannot run a PE (build it and run it on Windows, e.g. with\ntests/tools/remote_run.py).\n\nFFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\nlocated DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\nresolve at startup via GetProcAddress and a missing DLL/symbol panics),\n--ffi-abi name=kind overrides the C return ABI\n(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n"
+// CLI text/version shared with the reference interface (1.4.23).
+const HC_CLI_VERSION = "Hydrogen (H) 1.4.23"
+const HC_CLI_HELP = "Hydrogen (H) 1.4.23 — a lightweight compiled language\n\nUsage:\n  hydrogen run [file.hydro] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--test-mode] [--include hdr] [--link lib] [-- program-args...]\n  hydrogen build [file.hydro] [-o output] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [-g] [--include hdr] [--link lib] [--test-mode]\n  hydrogen check [file.hydro] [--target ...] [--message-format human|json]\n  hydrogen test [file.hydro|dir ...] [--target auto|aarch64-linux|x86_64-linux|x86_64-windows] [--backend native] [--include hdr] [--link lib]\n  hydrogen check [file.hydro] [--message-format human|json]\n  hydrogen new <name> [--template basic|cli|lib]\n  hydrogen init\n  hydrogen fmt [--check] [--quiet] [file.hydro|dir ...]\n  hydrogen doc [--format markdown|json] [--out FILE] [file.hydro|dir ...]\n  hydrogen explain [--list] [--json] <code|topic>\n  hydrogen tour [--list] [--lesson N] [--dir DIR] [--self-test]\n  hydrogen doctor\n  hydrogen mcp\n  hydrogen lsp\n  hydrogen version\n  hydrogen help\n\nBackend: native only — self-contained AArch64 or x86-64 machine code + ELF64 emitted\ndirectly (no C/C++ compiler, assembler, linker, libc or libm for programs;\nprograms with extern \"C\" declarations emit a dynamic ELF linked against C/C++\nlibraries). C++ backend and --emit-cpp have been removed; --backend native is\naccepted for compatibility. With no input file, build/run/check/test use the\nnearest hydrogen.toml. -g/--debug emit DWARF debug info (.symtab,\n.debug_info, .debug_line) for static aarch64-linux builds; --release remains a\nno-op and x86-64 targets do not emit debug info yet.\n\nTargets: --target selects the native backend. auto/host (default) picks\nx86_64-windows on Windows hosts, x86_64-linux on x86-64 Linux hosts and\naarch64-linux on ARM64 Linux hosts; the explicit values accept\naarch64/arm64/aarch64-linux, x86_64/x86-64/x64/x86_64-linux, and\nx86_64-windows/x86-64-windows/x64-windows/win64.\nx86-64 Linux output is a static syscall-only ELF, or a dynamic ELF linked against\nC/C++ libraries when the program declares extern \"C\" functions; when running\nan x86-64 binary on an ARM64 host, set HYDROGEN_QEMU to a\nqemu-x86_64-static binary (otherwise run reports an error). On Windows hosts\nx86_64-windows (PE32+) is the native target and run/test execute it directly;\nELF targets can be built (cross-compiled) there but not run. check/fmt are\ntarget-independent and always use the syntax/sema front end.\n\nx86_64-windows output is a PE32+ console executable; print/println/eprintln,\npanic/assert/exit, strings/arrays/format/math/parse/Map/Json, args()/stdin/\nfiles/env/time/exec, threads/TLS/Channel/JoinHandle, TCP/DNS/IPv6 (Winsock2),\nand --test-mode work. extern \"C\" FFI loads DLLs dynamically through KERNEL32\n(LoadLibraryW/GetProcAddress) with the Win64 ABI; unsafe/raw pointers/volatile/\nlayout (addr_of/repr/size_of) are supported. Still rejected on this target:\narray patterns, Set<T>, atomics, sync primitives (Mutex/RwLock/Condvar/Once),\nand no_std-style system hooks (panic_handler/global_allocator/raw_alloc/free).\nOn Windows hosts `hydrogen run`/`test` execute the PE natively; on Linux/macOS\nhosts `run` cannot run a PE (build it and run it on Windows, e.g. with\ntests/tools/remote_run.py).\n\nFFI: --include <hdr> selects C headers (parsed for prototypes and ABI inference),\n--link <lib> maps to DT_NEEDED on x86_64-linux (m/stdc++/c/... or a .so name/path;\nlocated DSOs are validated and get DT_RUNPATH) and to DLL names on x86_64-windows\n(bare name -> <name>.dll, c/m -> ucrtbase.dll, or a path ending .dll; symbols\nresolve at startup via GetProcAddress and a missing DLL/symbol panics),\n--ffi-abi name=kind overrides the C return ABI\n(s32|u32|s64|u64|f64|cstr|bool|void|raw). [ffi.abi] in hydrogen.toml works too.\n"
 
-// New/init project templates (substituted from reference 1.4.22 output).
+// New/init project templates (substituted from reference 1.4.23 output).
 const HC_T_IGNORE = ".hydrogen/\ntarget/\n"
 const HC_T_TOML = "[package]\nname = \"@NAME@\"\nversion = \"0.1.0\"\nentry = \"src/main.hydro\"\n\n[dependencies]\n\n[ffi]\nincludes = []\nlibs = []\n"
 const HC_T_BASIC_MAIN = "fn main() {\n    println(\"Hello from @NAME@!\")\n}\n"
@@ -31553,7 +31553,7 @@ fn hc_cli_cmd_doctor(argv: Array<String>) -> Int {
     let cwd = hc_cwd_path()
     let mf = hc_cli_find_manifest(cwd)
     println("Hydrogen doctor")
-    println("  version: 1.4.22")
+    println("  version: 1.4.23")
     println("  host: linux-aarch64")
     println("  default target: aarch64-linux")
     println("  supported targets: aarch64-linux, x86_64-linux, x86_64-windows")
@@ -32273,10 +32273,14 @@ fn hc_cli_cmd_doc(argv: Array<String>) -> Int {
                 }
                 Result::Err(_) => {}
             }
-        } else {
+        } else if p.ends_with(".hydro") && hc_cli_path_is_file(p) {
             files.push(p)
         }
         k += 1
+    }
+    if files.len() == 0 {
+        eprintln("hydrogen: no .hydro files found")
+        return 1
     }
     var display_files: Array<String> = []
     var di0 = 0
@@ -32355,6 +32359,17 @@ fn hc_cli_list_hydro(dir: String) -> Array<String> {
 
 fn hc_cli_rename_main(src: String) -> String {
     let n = src.len()
+    var repl = "__hc_orig_main"
+    let candidates = ["m0in", "m1in", "m2in", "m3in", "m4in", "m5in", "m6in", "m7in", "m8in", "m9in"]
+    var ci = 0
+    while ci < candidates.len() {
+        if hc_cli_index_of(src, candidates[ci]) < 0 {
+            repl = candidates[ci]
+            ci = candidates.len()
+        } else {
+            ci += 1
+        }
+    }
     var out = ""
     var i = 0
     var in_line = false
@@ -32433,7 +32448,7 @@ fn hc_cli_rename_main(src: String) -> String {
                     j += 1
                 }
                 if w2 == "main" {
-                    out += "__hc_orig_main"
+                    out += repl
                 } else {
                     out += w2
                 }
@@ -32764,18 +32779,32 @@ fn hc_cli_scan_tests(src: String) -> Array<HC_TestBlock> {
 fn hc_cli_cmd_test(argv: Array<String>) -> Int {
     var raw_args: Array<String> = []
     var pass_args: Array<String> = []
+    var target = "auto"
+    var msg_format = ""
     var i = 2
     while i < argv.len() {
         let a = argv[i]
         if a == "--test-mode" {
             i += 1
-        } else if a == "--backend" || a == "--include" || a == "--link" || a == "--target" {
+        } else if a == "--backend" || a == "--include" || a == "--link" || a == "--target" || a == "--message-format" {
             if i + 1 >= argv.len() {
                 eprintln("hydrogen: missing argument after '{}'", a)
                 return 2
             }
+            if a == "--target" {
+                target = argv[i + 1]
+            }
+            if a == "--message-format" {
+                msg_format = argv[i + 1]
+            }
             i += 2
-        } else if a.starts_with("--backend=") || a.starts_with("--include=") || a.starts_with("--link=") || a.starts_with("--target=") {
+        } else if a.starts_with("--backend=") || a.starts_with("--include=") || a.starts_with("--link=") || a.starts_with("--target=") || a.starts_with("--message-format=") {
+            if a.starts_with("--target=") {
+                target = a.slice(9, a.len())
+            }
+            if a.starts_with("--message-format=") {
+                msg_format = a.slice(17, a.len())
+            }
             i += 1
         } else if a.starts_with("-") {
             eprintln("hydrogen: unknown test option '{}'", a)
@@ -32784,6 +32813,10 @@ fn hc_cli_cmd_test(argv: Array<String>) -> Int {
             raw_args.push(a)
             i += 1
         }
+    }
+    if !(target == "auto" || target == "host" || target == "aarch64" || target == "arm64" || target == "aarch64-linux" || target == "x86_64" || target == "x86-64" || target == "x64" || target == "x86_64-linux" || target == "x86_64-windows" || target == "x86-64-windows" || target == "x64-windows" || target == "win64") {
+        eprintln("hydrogen: error: unknown target '{}' (expected auto, host, aarch64, arm64, aarch64-linux, x86_64, x86-64, x64, x86_64-linux, x86_64-windows, x86-64-windows, x64-windows, or win64)", target)
+        return 1
     }
     var files: Array<String> = []
     if raw_args.len() == 0 {
@@ -32796,7 +32829,7 @@ fn hc_cli_cmd_test(argv: Array<String>) -> Int {
             files = hc_cli_list_hydro(base + "/tests/test_blocks")
         } else if hc_cli_is_dir(base + "/tests") {
             files = hc_cli_list_hydro(base + "/tests")
-        } else if mf != "" {
+        } else {
             files = hc_cli_list_hydro(base)
         }
     } else {
@@ -32810,11 +32843,8 @@ fn hc_cli_cmd_test(argv: Array<String>) -> Int {
                     files.push(found[fi])
                     fi += 1
                 }
-            } else if hc_cli_file_exists(a) {
-                files.push(a)
             } else {
-                eprintln("hydrogen: error: cannot read '{}'", a)
-                return 2
+                files.push(a)
             }
             ai += 1
         }
@@ -32824,16 +32854,6 @@ fn hc_cli_cmd_test(argv: Array<String>) -> Int {
     var fi = 0
     while fi < files.len() {
         let file = files[fi]
-        var src = ""
-        match read_file(file) {
-            Result::Ok(t) => {
-                src = t
-            }
-            Result::Err(_) => {
-                eprintln("hydrogen: error: cannot read '{}'", file)
-                return 2
-            }
-        }
         println("== {} ==", file)
         let cache_key = hc_path_make_abs("", file)
         let cache_suffix = hc_cli_std_hash_str(cache_key)
@@ -32845,7 +32865,13 @@ fn hc_cli_cmd_test(argv: Array<String>) -> Int {
         let bin = cache_dir + "/" + hc_cli_stem(file)
         let errpath = bin + ".err"
         var compiled = true
-        match exec(self_path, ["build", "--test-mode", file, "-o", bin]) {
+        var build_argv: Array<String> = ["build", "--test-mode", file]
+        if msg_format != "" {
+            build_argv.push("--message-format=" + msg_format)
+        }
+        build_argv.push("-o")
+        build_argv.push(bin)
+        match exec(self_path, build_argv) {
             Result::Ok(_) => {}
             Result::Err(_) => {
                 compiled = false
@@ -33901,10 +33927,14 @@ fn hc_cli_cmd_fmt(argv: Array<String>) -> Int {
                 }
                 Result::Err(_) => {}
             }
-        } else {
+        } else if p.ends_with(".hydro") && hc_cli_path_is_file(p) {
             files.push(p)
         }
         k += 1
+    }
+    if files.len() == 0 {
+        eprintln("hydrogen: no .hydro files found")
+        return 1
     }
     var changed = 0
     var had_error = false
@@ -34426,6 +34456,976 @@ fn hc_cli_cmd_tour(argv: Array<String>) -> Int {
     return 0
 }
 
+// ---------------------------------------------------------------------------
+// `hydrogen mcp` — newline-delimited JSON-RPC 2.0 stdio MCP server.
+// Mirrors src/mcp.hpp: canonical sorted-key JSON output, 8 compiler tools,
+// repository docs resources, and timeout-bounded dual-stream child capture.
+// ---------------------------------------------------------------------------
+
+const HC_MCP_TOOLS_RESULT = "{\"tools\":[{\"description\":\"Type-check a .hydro file (no codegen). Returns compiler diagnostics; use parse JSON lines from stderr when --message-format=json is used.\",\"inputSchema\":{\"additionalProperties\":false,\"properties\":{\"path\":{\"description\":\"Path to the .hydro file\",\"type\":\"string\"},\"target\":{\"description\":\"Optional target: auto|aarch64-linux|x86_64-linux|x86_64-windows\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"name\":\"hydrogen_check\"},{\"description\":\"Compile a .hydro file to a native executable. Optional output path (-o) and target.\",\"inputSchema\":{\"additionalProperties\":false,\"properties\":{\"output\":{\"description\":\"Output executable path (optional)\",\"type\":\"string\"},\"path\":{\"description\":\"Path to the .hydro file\",\"type\":\"string\"},\"target\":{\"description\":\"Optional target\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"name\":\"hydrogen_build\"},{\"description\":\"Compile and run a .hydro program. Args after -- are passed to the program. 30s timeout.\",\"inputSchema\":{\"additionalProperties\":false,\"properties\":{\"args\":{\"description\":\"Arguments passed to the program\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"path\":{\"description\":\"Path to the .hydro file\",\"type\":\"string\"},\"target\":{\"description\":\"Optional target\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"name\":\"hydrogen_run\"},{\"description\":\"Run test \\\"name\\\" { ... } blocks in a file or directory (native test mode).\",\"inputSchema\":{\"additionalProperties\":false,\"properties\":{\"path\":{\"description\":\"File or directory (optional; default current project)\",\"type\":\"string\"},\"target\":{\"description\":\"Optional target\",\"type\":\"string\"}},\"required\":[],\"type\":\"object\"},\"name\":\"hydrogen_test\"},{\"description\":\"Format a .hydro file/directory in place, or check formatting with check=true.\",\"inputSchema\":{\"additionalProperties\":false,\"properties\":{\"check\":{\"description\":\"Only check (do not modify files)\",\"type\":\"boolean\"},\"path\":{\"description\":\"File or directory to format\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"name\":\"hydrogen_fmt\"},{\"description\":\"Offline explanation for a diagnostic code (e.g. H0200) or topic (mutability, value-semantics, strings, memory, closures, match, option-result, testing, modules, ffi, gui, agent).\",\"inputSchema\":{\"additionalProperties\":false,\"properties\":{\"query\":{\"description\":\"Diagnostic code or topic name\",\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"hydrogen_explain\"},{\"description\":\"Generate documentation from /// doc comments for a file/directory (default: current project) as markdown or JSON.\",\"inputSchema\":{\"additionalProperties\":false,\"properties\":{\"format\":{\"description\":\"markdown or json (default json)\",\"type\":\"string\"},\"path\":{\"description\":\"Optional file or directory\",\"type\":\"string\"}},\"required\":[],\"type\":\"object\"},\"name\":\"hydrogen_doc\"},{\"description\":\"Report compiler environment: host, default target, project detection, PATH, tools.\",\"inputSchema\":{\"additionalProperties\":false,\"properties\":{},\"required\":[],\"type\":\"object\"},\"name\":\"hydrogen_doctor\"}]}"
+
+struct HC_McpResource {
+    uri: String,
+    rel: String,
+    name: String,
+    desc: String,
+}
+
+struct HC_McpToolPlan {
+    kind: Int,
+    argv: Array<String>,
+    timeout_ms: Int,
+}
+
+struct HC_McpExplain {
+    ok: Bool,
+    text: String,
+}
+
+fn hc_mcp_resource_defs() -> Array<HC_McpResource> {
+    return [
+        HC_McpResource {
+            uri: "hydrogen://AGENTS.md",
+            rel: "AGENTS.md",
+            name: "AGENTS.md",
+            desc: "Repository guide for coding agents",
+        },
+        HC_McpResource {
+            uri: "hydrogen://docs/llm/cheatsheet.md",
+            rel: "docs/llm/cheatsheet.md",
+            name: "H cheatsheet",
+            desc: "Compact language and CLI reference",
+        },
+        HC_McpResource {
+            uri: "hydrogen://docs/llm/errors.md",
+            rel: "docs/llm/errors.md",
+            name: "Common errors",
+            desc: "Common compiler/runtime errors and fixes",
+        },
+        HC_McpResource {
+            uri: "hydrogen://docs/learn/README.md",
+            rel: "docs/learn/README.md",
+            name: "Learn H",
+            desc: "Graduated tutorial index",
+        },
+        HC_McpResource {
+            uri: "hydrogen://docs/DIAGNOSTICS.md",
+            rel: "docs/DIAGNOSTICS.md",
+            name: "Diagnostics",
+            desc: "Diagnostic codes and JSON format",
+        },
+        HC_McpResource {
+            uri: "hydrogen://docs/AGENT_EVAL.md",
+            rel: "docs/AGENT_EVAL.md",
+            name: "Agent evaluation",
+            desc: "Agent eval tasks and protocol",
+        },
+        HC_McpResource {
+            uri: "hydrogen://docs/SPEC.md",
+            rel: "docs/SPEC.md",
+            name: "Language spec",
+            desc: "Full H language specification",
+        },
+        HC_McpResource {
+            uri: "hydrogen://docs/STDLIB.md",
+            rel: "docs/STDLIB.md",
+            name: "Standard library",
+            desc: "Pure-H stdlib modules",
+        },
+        HC_McpResource {
+            uri: "hydrogen://README.md",
+            rel: "README.md",
+            name: "README",
+            desc: "Project overview and quick start",
+        },
+    ]
+}
+
+fn hc_mcp_json_skip_ws(s: String, i: Int) -> Int {
+    var p = i
+    while p < s.len() {
+        let c = s[p]
+        if c == " " || c == "\t" || c == "\n" || c == "\r" {
+            p += 1
+        } else {
+            break
+        }
+    }
+    return p
+}
+
+fn hc_mcp_hex_digit(c: String) -> Int {
+    let lo = c.to_lower()
+    let hx = "0123456789abcdef"
+    var i = 0
+    while i < 16 {
+        if hx[i] == lo {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn hc_mcp_hex4(s: String, i: Int) -> Int {
+    var v = 0
+    var k = 0
+    while k < 4 {
+        if i + k >= s.len() {
+            return -1
+        }
+        let d = hc_mcp_hex_digit(s[i + k])
+        if d < 0 {
+            return -1
+        }
+        v = v * 16 + d
+        k += 1
+    }
+    return v
+}
+
+fn hc_mcp_utf8(cp: Int) -> String {
+    if cp < 0x80 {
+        return A64_BYTE_CHARS[cp]
+    }
+    if cp < 0x800 {
+        return A64_BYTE_CHARS[0xC0 | (cp >> 6)] + A64_BYTE_CHARS[0x80 | (cp & 0x3F)]
+    }
+    if cp < 0x10000 {
+        return A64_BYTE_CHARS[0xE0 | (cp >> 12)] + A64_BYTE_CHARS[0x80 | ( (cp >> 6) & 0x3F)] + A64_BYTE_CHARS[0x80 | (cp & 0x3F)]
+    }
+    return A64_BYTE_CHARS[0xF0 | (cp >> 18)] + A64_BYTE_CHARS[0x80 | ( (cp >> 12) & 0x3F)] + A64_BYTE_CHARS[0x80 | ( (cp >> 6) & 0x3F)] + A64_BYTE_CHARS[0x80 | (cp & 0x3F)]
+}
+
+fn hc_mcp_json_decode_string(raw: String) -> String {
+    if raw.len() < 2 || raw[0] != "\"" {
+        return ""
+    }
+    let end = raw.len() - 1
+    var out = ""
+    var i = 1
+    while i < end {
+        let c = raw[i]
+        if c == "\\" && i + 1 < end {
+            let e = raw[i + 1]
+            i += 2
+            if e == "n" {
+                out += "\n"
+            } else if e == "r" {
+                out += "\r"
+            } else if e == "t" {
+                out += "\t"
+            } else if e == "b" {
+                out += A64_BYTE_CHARS[8]
+            } else if e == "f" {
+                out += A64_BYTE_CHARS[12]
+            } else if e == "\"" {
+                out += "\""
+            } else if e == "\\" {
+                out += "\\"
+            } else if e == "/" {
+                out += "/"
+            } else if e == "u" {
+                let cp = hc_mcp_hex4(raw, i)
+                i += 4
+                if cp >= 0 {
+                    var full = cp
+                    if cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= end && raw[i] == "\\" && raw[i + 1] == "u" {
+                        let lo = hc_mcp_hex4(raw, i + 2)
+                        if lo >= 0xDC00 && lo <= 0xDFFF {
+                            full = 0x10000 + ( (cp - 0xD800) << 10) + (lo - 0xDC00)
+                            i += 6
+                        }
+                    }
+                    out += hc_mcp_utf8(full)
+                }
+            } else {
+                out += e
+            }
+        } else {
+            out += c
+            i += 1
+        }
+    }
+    return out
+}
+
+fn hc_mcp_json_quote(s: String) -> String {
+    let hx = "0123456789abcdef"
+    var out = "\""
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        let c = s[i]
+        var esc = ""
+        if c == "\"" {
+            esc = "\\\""
+        } else if c == "\\" {
+            esc = "\\\\"
+        } else if c == "\n" {
+            esc = "\\n"
+        } else if c == "\r" {
+            esc = "\\r"
+        } else if c == "\t" {
+            esc = "\\t"
+        } else {
+            let b = hc_cli_byte_of(c)
+            if b == 8 {
+                esc = "\\b"
+            } else if b == 12 {
+                esc = "\\f"
+            } else if b >= 0 && b < 32 {
+                esc = "\\u00" + hx[b / 16] + hx[b % 16]
+            }
+        }
+        if esc != "" {
+            if i > start {
+                out += s.slice(start, i)
+            }
+            out += esc
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        out += s.slice(start, s.len())
+    }
+    out += "\""
+    return out
+}
+
+fn hc_mcp_is_digit(c: String) -> Bool {
+    return c >= "0" && c <= "9"
+}
+
+fn hc_mcp_json_skip_string(s: String, i: Int) -> Int {
+    var p = i
+    if p >= s.len() || s[p] != "\"" {
+        return -1
+    }
+    p += 1
+    while p < s.len() {
+        let c = s[p]
+        if c == "\"" {
+            return p + 1
+        }
+        if c == "\\" {
+            p += 1
+            if p >= s.len() {
+                return -1
+            }
+            let e = s[p]
+            if e == "u" {
+                var k = 0
+                while k < 4 {
+                    if p + 1 + k >= s.len() || hc_mcp_hex_digit(s[p + 1 + k]) < 0 {
+                        return -1
+                    }
+                    k += 1
+                }
+                p += 5
+            } else if e == "\"" || e == "\\" || e == "/" || e == "b" || e == "f" || e == "n" || e == "r" || e == "t" {
+                p += 1
+            } else {
+                return -1
+            }
+        } else {
+            if hc_cli_byte_of(c) < 32 {
+                return -1
+            }
+            p += 1
+        }
+    }
+    return -1
+}
+
+fn hc_mcp_json_skip_number(s: String, i: Int) -> Int {
+    var p = i
+    if p < s.len() && s[p] == "-" {
+        p += 1
+    }
+    if p >= s.len() {
+        return -1
+    }
+    if s[p] == "0" {
+        p += 1
+    } else if hc_mcp_is_digit(s[p]) {
+        p += 1
+        while p < s.len() && hc_mcp_is_digit(s[p]) {
+            p += 1
+        }
+    } else {
+        return -1
+    }
+    if p < s.len() && s[p] == "." {
+        p += 1
+        let st = p
+        while p < s.len() && hc_mcp_is_digit(s[p]) {
+            p += 1
+        }
+        if p == st {
+            return -1
+        }
+    }
+    if p < s.len() && (s[p] == "e" || s[p] == "E") {
+        p += 1
+        if p < s.len() && (s[p] == "+" || s[p] == "-") {
+            p += 1
+        }
+        let st2 = p
+        while p < s.len() && hc_mcp_is_digit(s[p]) {
+            p += 1
+        }
+        if p == st2 {
+            return -1
+        }
+    }
+    return p
+}
+
+fn hc_mcp_json_skip_value(s: String, i: Int) -> Int {
+    var p = hc_mcp_json_skip_ws(s, i)
+    if p < 0 || p >= s.len() {
+        return -1
+    }
+    let c = s[p]
+    if c == "\"" {
+        return hc_mcp_json_skip_string(s, p)
+    }
+    if c == "{" {
+        return hc_mcp_json_skip_object(s, p)
+    }
+    if c == "[" {
+        return hc_mcp_json_skip_array(s, p)
+    }
+    if c == "t" && p + 4 <= s.len() && s.slice(p, p + 4) == "true" {
+        return p + 4
+    }
+    if c == "f" && p + 5 <= s.len() && s.slice(p, p + 5) == "false" {
+        return p + 5
+    }
+    if c == "n" && p + 4 <= s.len() && s.slice(p, p + 4) == "null" {
+        return p + 4
+    }
+    if c == "-" || hc_mcp_is_digit(c) {
+        return hc_mcp_json_skip_number(s, p)
+    }
+    return -1
+}
+
+fn hc_mcp_json_skip_object(s: String, i: Int) -> Int {
+    var p = i
+    if p >= s.len() || s[p] != "{" {
+        return -1
+    }
+    p = hc_mcp_json_skip_ws(s, p + 1)
+    if p < s.len() && s[p] == "}" {
+        return p + 1
+    }
+    while true {
+        p = hc_mcp_json_skip_ws(s, p)
+        if p >= s.len() || s[p] != "\"" {
+            return -1
+        }
+        p = hc_mcp_json_skip_string(s, p)
+        if p < 0 {
+            return -1
+        }
+        p = hc_mcp_json_skip_ws(s, p)
+        if p >= s.len() || s[p] != ":" {
+            return -1
+        }
+        p = hc_mcp_json_skip_value(s, p + 1)
+        if p < 0 {
+            return -1
+        }
+        p = hc_mcp_json_skip_ws(s, p)
+        if p >= s.len() {
+            return -1
+        }
+        if s[p] == "," {
+            p += 1
+            continue
+        }
+        if s[p] == "}" {
+            return p + 1
+        }
+        return -1
+    }
+    return -1
+}
+
+fn hc_mcp_json_skip_array(s: String, i: Int) -> Int {
+    var p = i
+    if p >= s.len() || s[p] != "[" {
+        return -1
+    }
+    p = hc_mcp_json_skip_ws(s, p + 1)
+    if p < s.len() && s[p] == "]" {
+        return p + 1
+    }
+    while true {
+        p = hc_mcp_json_skip_value(s, p)
+        if p < 0 {
+            return -1
+        }
+        p = hc_mcp_json_skip_ws(s, p)
+        if p >= s.len() {
+            return -1
+        }
+        if s[p] == "," {
+            p += 1
+            continue
+        }
+        if s[p] == "]" {
+            return p + 1
+        }
+        return -1
+    }
+    return -1
+}
+
+fn hc_mcp_json_valid(s: String) -> Bool {
+    let p = hc_mcp_json_skip_ws(s, 0)
+    if p < 0 || p >= s.len() {
+        return false
+    }
+    let e = hc_mcp_json_skip_value(s, p)
+    if e < 0 {
+        return false
+    }
+    return hc_mcp_json_skip_ws(s, e) == s.len()
+}
+
+fn hc_mcp_json_object_get(raw: String, key: String) -> String {
+    var p = hc_mcp_json_skip_ws(raw, 0)
+    if p >= raw.len() || raw[p] != "{" {
+        return ""
+    }
+    p = hc_mcp_json_skip_ws(raw, p + 1)
+    var out = ""
+    while p < raw.len() {
+        if raw[p] == "}" {
+            break
+        }
+        if raw[p] != "\"" {
+            return out
+        }
+        let ke = hc_mcp_json_skip_string(raw, p)
+        if ke < 0 {
+            return out
+        }
+        let k = hc_mcp_json_decode_string(raw.slice(p, ke))
+        p = hc_mcp_json_skip_ws(raw, ke)
+        if p >= raw.len() || raw[p] != ":" {
+            return out
+        }
+        p = hc_mcp_json_skip_ws(raw, p + 1)
+        let ve = hc_mcp_json_skip_value(raw, p)
+        if ve < 0 {
+            return out
+        }
+        if k == key {
+            out = raw.slice(p, ve)
+        }
+        p = hc_mcp_json_skip_ws(raw, ve)
+        if p < raw.len() && raw[p] == "," {
+            p = hc_mcp_json_skip_ws(raw, p + 1)
+            continue
+        }
+        break
+    }
+    return out
+}
+
+fn hc_mcp_json_get_string(obj: String, key: String, def: String) -> String {
+    let raw = hc_mcp_json_object_get(obj, key)
+    if raw.len() >= 2 && raw[0] == "\"" {
+        return hc_mcp_json_decode_string(raw)
+    }
+    return def
+}
+
+fn hc_mcp_json_get_bool(obj: String, key: String, def: Bool) -> Bool {
+    let r = hc_cli_trim(hc_mcp_json_object_get(obj, key))
+    if r == "true" {
+        return true
+    }
+    if r == "false" {
+        return false
+    }
+    return def
+}
+
+fn hc_mcp_json_get_string_array(obj: String, key: String) -> Array<String> {
+    var out: Array<String> = []
+    let raw = hc_mcp_json_object_get(obj, key)
+    if raw.len() < 2 {
+        return out
+    }
+    var p = hc_mcp_json_skip_ws(raw, 0)
+    if p >= raw.len() || raw[p] != "[" {
+        return out
+    }
+    p = hc_mcp_json_skip_ws(raw, p + 1)
+    while p < raw.len() {
+        if raw[p] == "]" {
+            break
+        }
+        let ve = hc_mcp_json_skip_value(raw, p)
+        if ve < 0 {
+            break
+        }
+        if raw[p] == "\"" {
+            out.push(hc_mcp_json_decode_string(raw.slice(p, ve)))
+        }
+        p = hc_mcp_json_skip_ws(raw, ve)
+        if p < raw.len() && raw[p] == "," {
+            p = hc_mcp_json_skip_ws(raw, p + 1)
+            continue
+        }
+        break
+    }
+    return out
+}
+
+fn hc_mcp_canon_id(raw: String) -> String {
+    let r = hc_cli_trim(raw)
+    if r == "" || r == "null" {
+        return "null"
+    }
+    if r[0] == "\"" {
+        return hc_mcp_json_quote(hc_mcp_json_decode_string(r))
+    }
+    return r
+}
+
+fn hc_mcp_blank(line: String) -> Bool {
+    var i = 0
+    while i < line.len() {
+        let c = line[i]
+        if c != " " && c != "\t" {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn hc_mcp_read_line() -> HC_CmdResult {
+    match exec("/bin/sh", ["-c", "IFS= read -r line; rc=$?; if [ $rc -ne 0 ]; then if [ -n \"$line\" ]; then printf '%s' \"$line\"; exit 0; fi; exit 3; fi; printf '%s' \"$line\""]) {
+        Result::Ok(o) => {
+            return HC_CmdResult {
+                rc: 0,
+                out: o,
+                err: "",
+            }
+        }
+        Result::Err(e) => {
+            return HC_CmdResult {
+                rc: 1,
+                out: "",
+                err: e,
+            }
+        }
+    }
+}
+
+fn hc_mcp_self_path() -> String {
+    match exec("/bin/sh", ["-c", "readlink -f /proc/$PPID/exe 2>/dev/null"]) {
+        Result::Ok(o) => {
+            let t = hc_cli_trim(o)
+            if t != "" {
+                return t
+            }
+        }
+        Result::Err(_) => {}
+    }
+    return "hydrogen"
+}
+
+fn hc_mcp_find_root(self_path: String) -> String {
+    match env("HYDROGEN_HOME") {
+        Option::Some(h) => {
+            if h != "" && hc_cli_path_is_file(h + "/docs/SPEC.md") {
+                return h
+            }
+        }
+        Option::None => {}
+    }
+    var dir = hc_path_dir_name(self_path)
+    var i = 0
+    while i < 4 && dir != "" {
+        if hc_cli_path_is_file(dir + "/docs/SPEC.md") && hc_cli_path_is_file(dir + "/src/main.cpp") {
+            return dir
+        }
+        let parent = hc_path_dir_name(dir)
+        if parent == dir {
+            break
+        }
+        dir = parent
+        i += 1
+    }
+    return ""
+}
+
+fn hc_mcp_text_result(rc: Int, out: String, err: String) -> String {
+    var text = "exit_code: " + str(rc) + "\n"
+    if out != "" {
+        text += "stdout:\n" + out
+        if out[out.len() - 1] != "\n" {
+            text += "\n"
+        }
+    }
+    if err != "" {
+        text += "stderr:\n" + err
+    }
+    return text
+}
+
+fn hc_mcp_tool_result(text: String, is_err: Bool) -> String {
+    var res = "{\"content\":[{\"text\":" + hc_mcp_json_quote(text) + ",\"type\":\"text\"}],\"isError\":"
+    if is_err {
+        res += "true"
+    } else {
+        res += "false"
+    }
+    res += "}"
+    return res
+}
+
+fn hc_mcp_plan_tool(name: String, args: String) -> HC_McpToolPlan {
+    var argv: Array<String> = []
+    var kind = 0
+    var timeout_ms = 60000
+    if name == "hydrogen_check" {
+        kind = 2
+        argv.push("check")
+        argv.push(hc_mcp_json_get_string(args, "path", ""))
+        let target = hc_mcp_json_get_string(args, "target", "")
+        if target != "" {
+            argv.push("--target=" + target)
+        }
+        argv.push("--message-format=json")
+    } else if name == "hydrogen_build" {
+        kind = 2
+        argv.push("build")
+        argv.push(hc_mcp_json_get_string(args, "path", ""))
+        argv.push("--message-format=json")
+        let output = hc_mcp_json_get_string(args, "output", "")
+        if output != "" {
+            argv.push("-o")
+            argv.push(output)
+        }
+        let target = hc_mcp_json_get_string(args, "target", "")
+        if target != "" {
+            argv.push("--target=" + target)
+        }
+    } else if name == "hydrogen_run" {
+        kind = 2
+        timeout_ms = 30000
+        argv.push("run")
+        argv.push(hc_mcp_json_get_string(args, "path", ""))
+        argv.push("--message-format=json")
+        let target = hc_mcp_json_get_string(args, "target", "")
+        if target != "" {
+            argv.push("--target=" + target)
+        }
+        argv.push("--")
+        let extra = hc_mcp_json_get_string_array(args, "args")
+        var ai = 0
+        while ai < extra.len() {
+            argv.push(extra[ai])
+            ai += 1
+        }
+    } else if name == "hydrogen_test" {
+        kind = 2
+        timeout_ms = 120000
+        argv.push("test")
+        let path = hc_mcp_json_get_string(args, "path", "")
+        if path != "" {
+            argv.push(path)
+        }
+        let target = hc_mcp_json_get_string(args, "target", "")
+        if target != "" {
+            argv.push("--target=" + target)
+        }
+        argv.push("--message-format=json")
+    } else if name == "hydrogen_fmt" {
+        kind = 2
+        timeout_ms = 30000
+        argv.push("fmt")
+        if hc_mcp_json_get_bool(args, "check", false) {
+            argv.push("--check")
+        }
+        argv.push(hc_mcp_json_get_string(args, "path", ""))
+    } else if name == "hydrogen_doc" {
+        kind = 2
+        let fmt = hc_mcp_json_get_string(args, "format", "json")
+        argv.push("doc")
+        argv.push("--format=" + fmt)
+        let path = hc_mcp_json_get_string(args, "path", "")
+        if path != "" {
+            argv.push(path)
+        }
+    } else if name == "hydrogen_doctor" {
+        kind = 2
+        argv.push("doctor")
+    } else if name == "hydrogen_explain" {
+        kind = 1
+    }
+    return HC_McpToolPlan {
+        kind: kind,
+        argv: argv,
+        timeout_ms: timeout_ms,
+    }
+}
+
+fn hc_mcp_explain(query: String) -> HC_McpExplain {
+    let q = query.to_lower()
+    let entries = hc_cli_explain_entries()
+    var i = 0
+    while i < entries.len() {
+        if entries[i].key == q {
+            var h = entries[i].human
+            if h.ends_with("\n\n") {
+                h = h.slice(0, h.len() - 1)
+            }
+            return HC_McpExplain {
+                ok: true,
+                text: h,
+            }
+        }
+        i += 1
+    }
+    return HC_McpExplain {
+        ok: false,
+        text: "",
+    }
+}
+
+fn hc_mcp_capture(cmd: String, args: Array<String>, timeout_ms: Int) -> HC_CmdResult {
+    let secs = timeout_ms / 1000
+    let script = "d=$(/usr/bin/mktemp -d /tmp/hmcp.XXXXXX) || exit 1; bin=\"$1\"; shift 1; /usr/bin/timeout -k 1 " + str(secs) + " \"$bin\" \"$@\" >\"$d/o\" 2>\"$d/e\"; rc=$?; echo $rc > \"$d/rc\"; printf '%s' \"$d\""
+    var shargs: Array<String> = ["-c", script, "sh", cmd]
+    var i = 0
+    while i < args.len() {
+        shargs.push(args[i])
+        i += 1
+    }
+    var dir = ""
+    match exec("/bin/sh", shargs) {
+        Result::Ok(o) => {
+            dir = hc_cli_trim(o)
+        }
+        Result::Err(e) => {
+            return HC_CmdResult {
+                rc: 127,
+                out: "",
+                err: e,
+            }
+        }
+    }
+    if dir == "" {
+        return HC_CmdResult {
+            rc: 127,
+            out: "",
+            err: "cannot capture child process",
+        }
+    }
+    var rc = 1
+    match read_file(dir + "/rc") {
+        Result::Ok(t) => {
+            let v = hc_cli_parse_uint(hc_cli_trim(t))
+            if v >= 0 {
+                rc = v
+            }
+        }
+        Result::Err(_) => {}
+    }
+    var out = ""
+    match read_file(dir + "/o") {
+        Result::Ok(t) => {
+            out = t
+        }
+        Result::Err(_) => {}
+    }
+    var err = ""
+    match read_file(dir + "/e") {
+        Result::Ok(t) => {
+            err = t
+        }
+        Result::Err(_) => {}
+    }
+    match exec("rm", ["-rf", dir]) {
+        Result::Ok(_) => {}
+        Result::Err(_) => {}
+    }
+    if rc == 124 {
+        err += "\n[hydrogen mcp: command timed out after " + str(timeout_ms) + " ms and was killed]"
+    }
+    return HC_CmdResult {
+        rc: rc,
+        out: out,
+        err: err,
+    }
+}
+
+fn hc_mcp_send_result(id_json: String, result_json: String) -> Unit {
+    println("{}", "{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":" + result_json + "}")
+}
+
+fn hc_mcp_send_error(id_json: String, code: Int, message: String) -> Unit {
+    println("{}", "{\"error\":{\"code\":" + str(code) + ",\"message\":" + hc_mcp_json_quote(message) + "},\"id\":" + id_json + ",\"jsonrpc\":\"2.0\"}")
+}
+
+fn hc_mcp_send_parse_error() -> Unit {
+    println("{}", "{\"error\":{\"code\":-32700,\"message\":\"parse error\"},\"id\":null,\"jsonrpc\":\"2.0\"}")
+}
+
+fn hc_mcp_handle_line(line: String, self_path: String) -> Unit {
+    if !hc_mcp_json_valid(line) {
+        hc_mcp_send_parse_error()
+        return
+    }
+    let method = hc_mcp_json_get_string(line, "method", "")
+    let id_raw = hc_mcp_json_object_get(line, "id")
+    var has_id = true
+    var id_json = "null"
+    if id_raw == "" {
+        has_id = false
+    } else {
+        let it = hc_cli_trim(id_raw)
+        if it == "null" {
+            has_id = false
+        } else {
+            id_json = hc_mcp_canon_id(id_raw)
+        }
+    }
+    let params = hc_mcp_json_object_get(line, "params")
+    if method == "initialize" {
+        let proto = hc_mcp_json_get_string(params, "protocolVersion", "2025-03-26")
+        let res = "{\"capabilities\":{\"resources\":{\"listChanged\":false,\"subscribe\":false},\"tools\":{\"listChanged\":false}},\"instructions\":\"Hydrogen (H) compiler tools. Start with hydrogen_explain / resources (AGENTS.md, cheatsheet) and use hydrogen_check/run/test; diagnostics are also available as JSON lines.\",\"protocolVersion\":" + hc_mcp_json_quote(proto) + ",\"serverInfo\":{\"name\":\"hydrogen\",\"version\":\"1.4.23\"}}"
+        if has_id {
+            hc_mcp_send_result(id_json, res)
+        }
+    } else if method == "notifications/initialized" {
+    } else if method == "ping" {
+        if has_id {
+            hc_mcp_send_result(id_json, "{}")
+        }
+    } else if method == "tools/list" {
+        if has_id {
+            hc_mcp_send_result(id_json, HC_MCP_TOOLS_RESULT)
+        }
+    } else if method == "resources/list" {
+        let root = hc_mcp_find_root(self_path)
+        var items = ""
+        var first = true
+        if root != "" {
+            let defs = hc_mcp_resource_defs()
+            var i = 0
+            while i < defs.len() {
+                if hc_cli_path_is_file(root + "/" + defs[i].rel) {
+                    if !first {
+                        items += ","
+                    }
+                    first = false
+                    items += "{\"description\":" + hc_mcp_json_quote(defs[i].desc) + ",\"mimeType\":\"text/markdown\",\"name\":" + hc_mcp_json_quote(defs[i].name) + ",\"uri\":" + hc_mcp_json_quote(defs[i].uri) + "}"
+                }
+                i += 1
+            }
+        }
+        if has_id {
+            hc_mcp_send_result(id_json, "{\"resources\":[" + items + "]}")
+        }
+    } else if method == "resources/templates/list" {
+        if has_id {
+            hc_mcp_send_result(id_json, "{\"resourceTemplates\":[]}")
+        }
+    } else if method == "resources/read" {
+        let uri = hc_mcp_json_get_string(params, "uri", "")
+        let root = hc_mcp_find_root(self_path)
+        var found = false
+        if root != "" {
+            let defs = hc_mcp_resource_defs()
+            var i = 0
+            while i < defs.len() {
+                if uri == defs[i].uri {
+                    let path = root + "/" + defs[i].rel
+                    if hc_cli_path_is_file(path) {
+                        match read_file(path) {
+                            Result::Ok(t) => {
+                                let res = "{\"contents\":[{\"mimeType\":\"text/markdown\",\"text\":" + hc_mcp_json_quote(t) + ",\"uri\":" + hc_mcp_json_quote(uri) + "}]}"
+                                if has_id {
+                                    hc_mcp_send_result(id_json, res)
+                                }
+                                found = true
+                            }
+                            Result::Err(_) => {}
+                        }
+                    }
+                    i = defs.len()
+                } else {
+                    i += 1
+                }
+            }
+        }
+        if !found {
+            if has_id {
+                hc_mcp_send_error(id_json,-32002, "resource not found: " + uri)
+            }
+        }
+    } else if method == "prompts/list" {
+        if has_id {
+            hc_mcp_send_result(id_json, "{\"prompts\":[]}")
+        }
+    } else if method == "tools/call" {
+        let name = hc_mcp_json_get_string(params, "name", "")
+        let args = hc_mcp_json_object_get(params, "arguments")
+        let plan = hc_mcp_plan_tool(name, args)
+        if plan.kind == 1 {
+            let ex = hc_mcp_explain(hc_mcp_json_get_string(args, "query", ""))
+            if ex.ok && has_id {
+                hc_mcp_send_result(id_json, hc_mcp_tool_result(ex.text, false))
+            }
+        } else if plan.kind == 2 {
+            let cr = hc_mcp_capture(self_path, plan.argv, plan.timeout_ms)
+            if has_id {
+                let tr = hc_mcp_text_result(cr.rc, cr.out, cr.err)
+                hc_mcp_send_result(id_json, hc_mcp_tool_result(tr, cr.rc != 0))
+            }
+        } else {
+            if has_id {
+                hc_mcp_send_error(id_json,-32602, "unknown tool: " + name)
+            }
+        }
+    } else {
+        if has_id {
+            hc_mcp_send_error(id_json,-32601, "method not found: " + method)
+        }
+    }
+}
+
+fn hc_cli_cmd_mcp(argv: Array<String>) -> Int {
+    let self_path = hc_mcp_self_path()
+    while true {
+        let lr = hc_mcp_read_line()
+        if lr.rc != 0 {
+            break
+        }
+        var line = lr.out
+        if line.ends_with("\r") {
+            line = line.slice(0, line.len() - 1)
+        }
+        if hc_mcp_blank(line) {
+            continue
+        }
+        hc_mcp_handle_line(line, self_path)
+    }
+    return 0
+}
+
 fn main() -> Int {
     let argv = args()
     // Reference-stage0 emission-order workaround: hc_peek_expr_type is a very
@@ -34514,7 +35514,9 @@ fn main() -> Int {
         return hc_cli_cmd_fmt(argv)
     } else if first == "tour" {
         return hc_cli_cmd_tour(argv)
-    } else if first == "lsp" || first == "mcp" || first == "project" || first == "targets" {
+    } else if first == "mcp" {
+        return hc_cli_cmd_mcp(argv)
+    } else if first == "lsp" || first == "project" || first == "targets" {
         eprintln("hydrogen: error: command '{}' is not implemented in this hc build yet", first)
         return 1
     } else if first.starts_with("-") {
