@@ -34114,21 +34114,32 @@ fn hc_cli_fmt_format(src: String) -> String {
         }
         l += 1
     }
-    var result = ""
-    var oi = 0
-    while oi < out_lines.len() {
-        if oi > 0 {
-            result += "\n"
+    // Join lines with a balanced concatenation tree instead of repeated
+    // accumulation (O(n^2) copies for large files).
+    var cur_lines = out_lines
+    while cur_lines.len() > 1 {
+        var next_lines: Array<String> = []
+        var ci = 0
+        while ci + 1 < cur_lines.len() {
+            next_lines.push(cur_lines[ci] + "\n" + cur_lines[ci + 1])
+            ci += 2
         }
-        result += out_lines[oi]
-        oi += 1
+        if ci < cur_lines.len() {
+            next_lines.push(cur_lines[ci])
+        }
+        cur_lines = next_lines
     }
-    if result.len() == 0 {
+    let joined = if cur_lines.len() > 0 { cur_lines[0] } else { "" }
+    if joined.len() == 0 {
         return ""
     }
-    result += "\n"
-    while result.len() >= 2 && result[result.len() - 1] == "\n" && result[result.len() - 2] == "\n" {
-        result = result.slice(0, result.len() - 1)
+    var result = joined + "\n"
+    var end = result.len()
+    while end >= 2 && result[end - 1] == "\n" && result[end - 2] == "\n" {
+        end -= 1
+    }
+    if end != result.len() {
+        result = result.slice(0, end)
     }
     return result
 }
