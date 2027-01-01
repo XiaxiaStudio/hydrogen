@@ -3,6 +3,13 @@
 > 本文件是发布执行清单。1.0 的退出标准见 [1.0_PLAN.md](1.0_PLAN.md) §8；**1.0.0 已于 2026-12-20 正式发布**（非 pre-release），门禁结果与已知限制见 [RELEASE_NOTES_1.0.0.md](RELEASE_NOTES_1.0.0.md)。
 > 0.x 阶段的历史发布均为 pre-release；后续 1.x 版本按语义化版本执行。
 
+## 1.4.25 M2：CLI 阶段 3b 完成——语义 LSP 补全（2027-01-01）
+
+- [x] 版本 `1.4.24` → `1.4.25`；`hc_lsp.hydro` gzip+base64 helper（24,748 B）+ `hc_lsp_helper.hydro.txt` 明文源；语义 LSP 全部实现（hover/definition/completion/documentSymbol/rename/formatting/diagnostics）。
+- [x] 验证：LSP H **33/33**（参考 test_lsp 13/13）、CLI **45/46**（仅剩 x86_64 build）、reference run_tests 634、tooling 46、x64 307、fmt 1422；H run_hc_checks 1734、M1 338+1418、survey 142；fixpoint **3,539,577 B `7ed44765…`**（boot-1424 145/119/113s）；gate 全过（hc_h1 3,539,577 B `7ed44765…`、check_dump `0cf2b612…` 不变，338+1418）；Windows 云端 host 62/62。
+- [ ] 发布：`v1.4.25` tag 触发 npm/Release（待验证）；发布后 seed 更新至 v1.4.25。
+- [ ] 后续（非 task-94）：H x86_64-linux 后端（CLI 最后失败）、H tooling 3 个非 MCP 失败、H Windows 编译器、M3 H 侧语言移植（task-95）。
+
 ## 1.4.24 M2：CLI 阶段 3b（部分）LSP 框架与诊断（2027-01-01）
 
 - [x] 版本 `1.4.23` → `1.4.24`（5 版本文件 + hc CLI/MCP/LSP serverInfo）；新增 `hc_lsp.hydro` 嵌入 helper+LSP 框架/诊断；CLI **45/46**（剩 x86_64 build）。

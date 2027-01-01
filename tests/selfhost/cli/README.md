@@ -16,8 +16,8 @@ Run with:
 
 ```sh
 python3 tests/selfhost/run_cli_checks.py \
-  --reference /tmp/hbuild1423rel/hydrogen \
-  --candidate /tmp/hc94_fix2
+  --reference /tmp/hbuild1424rel/hydrogen \
+  --candidate /tmp/hc94semz_fix2
 ```
 
 Current result: **45 passed, 1 failed, 46 total**. The only remaining CLI scenario
@@ -25,5 +25,7 @@ is the x86_64-linux `build` sub-command in `check_and_build_targets` (out of sco
 for the aarch64-only hc executable; `check --target=x86_64-linux` and
 `build --target=auto` pass).
 
-Extended LSP semantic-completion/rename scope is still incomplete; see
-`docs/SELF_HOST.md` §18.
+Task-94 semantic LSP is now complete: `tests/lsp/run_lsp_tests.py` **33/33** and
+reference `run_tests.py::test_lsp` **13/13** with the H candidate (see
+`docs/SELF_HOST.md` §20). LSP helper is Linux-only (`/proc`, `/bin/sh`,
+`base64`/`gzip`, `/tmp` cache).

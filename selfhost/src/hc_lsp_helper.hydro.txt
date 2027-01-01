@@ -1,0 +1,3434 @@
+// Embedded Hydrogen LSP helper (compiled on first use by `hydrogen lsp`).
+
+const INIT_RESULT = "{\"capabilities\":{\"completionProvider\":{\"resolveProvider\":false,\"triggerCharacters\":[\".\",\":\",\"<\"]},\"definitionProvider\":true,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"hoverProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"textDocumentSync\":1},\"serverInfo\":{\"name\":\"hydrogen-lsp\",\"version\":\"1.4.25\"}}"
+
+fn lsp_trim(s: String) -> String {
+    var a = 0
+    var b = s.len()
+    while a < b && (s[a] == " " || s[a] == "\t" || s[a] == "\n" || s[a] == "\r") {
+        a += 1
+    }
+    while b > a && (s[b - 1] == " " || s[b - 1] == "\t" || s[b - 1] == "\n" || s[b - 1] == "\r") {
+        b -= 1
+    }
+    return s.slice(a, b)
+}
+
+fn lsp_index(s: String, sub: String) -> Int {
+    if sub.len() == 0 {
+        return 0
+    }
+    let n = s.len() - sub.len()
+    var i = 0
+    while i <= n {
+        if s.slice(i, i + sub.len()) == sub {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn lsp_uint(s: String) -> Int {
+    var v = 0
+    var i = 0
+    let t = lsp_trim(s)
+    if t.len() == 0 {
+        return 0
+    }
+    while i < t.len() {
+        let c = t[i]
+        let digits = "0123456789"
+        var d = 0
+        var j = 0
+        var okd = false
+        while j < 10 {
+            if digits[j] == c {
+                d = j
+                okd = true
+            }
+            j += 1
+        }
+        if !okd {
+            return v
+        }
+        v = v * 10 + d
+        i += 1
+    }
+    return v
+}
+
+fn lsp_dir(path: String) -> String {
+    var i = path.len() - 1
+    while i >= 0 {
+        if path[i] == "/" {
+            return path.slice(0, i)
+        }
+        i -= 1
+    }
+    return "."
+}
+
+fn lsp_read_line() -> Result<String, String> {
+    return exec("/bin/sh", ["-c", "IFS= read -r line; rc=$?; if [ $rc -ne 0 ]; then if [ -n \"$line\" ]; then printf '%s' \"$line\"; exit 0; fi; exit 3; fi; printf '%s' \"$line\""])
+}
+
+fn lsp_read_bytes(n: Int) -> String {
+    match exec("/usr/bin/head", ["-c", str(n)]) {
+        Result::Ok(o) => {
+            return o
+        }
+        Result::Err(_) => {
+            return ""
+        }
+    }
+}
+
+fn lsp_send(body: String) -> Unit {
+    print("{}", "Content-Length: " + str(body.len()) + "\r\n\r\n" + body)
+}
+
+fn lsp_scan(s: String, i: Int) -> Int {
+    var p = i
+    if p >= s.len() || s[p] != "\"" {
+        return -1
+    }
+    p += 1
+    while p < s.len() {
+        let c = s[p]
+        if c == "\\" {
+            p += 2
+            continue
+        }
+        if c == "\"" {
+            return p + 1
+        }
+        p += 1
+    }
+    return -1
+}
+
+fn lsp_tok(s: String, key: String) -> String {
+    let pat = "\"" + key + "\""
+    var pos = 0
+    while pos < s.len() {
+        var k = lsp_index(s.slice(pos, s.len()), pat)
+        if k < 0 {
+            return ""
+        }
+        k += pos
+        var p = k + pat.len()
+        while p < s.len() && (s[p] == " " || s[p] == "\t" || s[p] == "\n" || s[p] == "\r") {
+            p += 1
+        }
+        if p < s.len() && s[p] == ":" {
+            p += 1
+            while p < s.len() && (s[p] == " " || s[p] == "\t" || s[p] == "\n" || s[p] == "\r") {
+                p += 1
+            }
+            if p >= s.len() {
+                return ""
+            }
+            if s[p] == "\"" {
+                let e = lsp_scan(s, p)
+                if e < 0 {
+                    return ""
+                }
+                return s.slice(p, e)
+            }
+            var e = p
+            while e < s.len() {
+                let c = s[e]
+                if c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\n" || c == "\r" {
+                    break
+                }
+                e += 1
+            }
+            return s.slice(p, e)
+        }
+        pos = k + pat.len()
+    }
+    return ""
+}
+
+fn lsp_str(raw: String) -> String {
+    if raw.len() < 2 || raw[0] != "\"" {
+        return raw
+    }
+    var out = ""
+    var i = 1
+    let end = raw.len() - 1
+    while i < end {
+        let c = raw[i]
+        if c == "\\" && i + 1 < end {
+            let e = raw[i + 1]
+            i += 2
+            if e == "n" {
+                out += "\n"
+            } else if e == "r" {
+                out += "\r"
+            } else if e == "t" {
+                out += "\t"
+            } else if e == "u" {
+                var cp = 0
+                var k = 0
+                while k < 4 && i + k < end {
+                    let ch = raw[i + k].to_lower()
+                    let hx = "0123456789abcdef"
+                    var d = 0
+                    var h = 0
+                    while h < 16 {
+                        if hx[h] == ch {
+                            d = h
+                        }
+                        h += 1
+                    }
+                    cp = cp * 16 + d
+                    k += 1
+                }
+                i += 4
+            } else {
+                out += e
+            }
+        } else {
+            out += c
+            i += 1
+        }
+    }
+    return out
+}
+
+fn lsp_esc(s: String) -> String {
+    var out = "\""
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        let c = s[i]
+        var e = ""
+        if c == "\"" {
+            e = "\\\""
+        } else if c == "\\" {
+            e = "\\\\"
+        } else if c == "\n" {
+            e = "\\n"
+        } else if c == "\r" {
+            e = "\\r"
+        } else if c == "\t" {
+            e = "\\t"
+        }
+        if e != "" {
+            if i > start {
+                out += s.slice(start, i)
+            }
+            out += e
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        out += s.slice(start, s.len())
+    }
+    return out + "\""
+}
+
+fn lsp_publish(self_path: String, uri: String, text: String) -> Unit {
+    var path = uri
+    if path.starts_with("file://") {
+        path = path.slice(7, path.len())
+    }
+    let tmp = lsp_dir(path) + "/.hc_lsp_tmp.hydro"
+    let wr = write_file(tmp, text)
+    match wr {
+        Result::Ok(_) => {}
+        Result::Err(_) => {
+            lsp_send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"diagnostics\":[],\"uri\":" + lsp_esc(uri) + "}}")
+            return
+        }
+    }
+    let cmd = "\"$1\" check --message-format=json \"$2\" 2>&1 || true"
+    var out = ""
+    match exec("/bin/sh", ["-c", cmd, "sh", self_path, tmp]) {
+        Result::Ok(o) => {
+            out = o
+        }
+        Result::Err(_) => {}
+    }
+    let _rm = exec("rm", ["-f", tmp])
+    var items = ""
+    let lines = out.split("\n")
+    var i = 0
+    var first = true
+    while i < lines.len() {
+        let ln = lsp_trim(lines[i])
+        if ln.starts_with("{") {
+            let msg = lsp_str(lsp_tok(ln, "message"))
+            let dline = lsp_uint(lsp_tok(ln, "line"))
+            let dcol = lsp_uint(lsp_tok(ln, "column"))
+            if lsp_index(msg, "ABI is not supported") >= 0 {
+                i += 1
+                continue
+            }
+            if !first {
+                items += ","
+            }
+            first = false
+            let l0 = str(dline - 1)
+            items += "{\"message\":" + lsp_esc(msg) + ",\"range\":{\"end\":{\"character\":" + str(dcol) + ",\"line\":" + l0 + "},\"start\":{\"character\":" + str(dcol - 1) + ",\"line\":" + l0 + "}},\"severity\":1,\"source\":\"hydrogen\"}"
+        }
+        i += 1
+    }
+    lsp_send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"diagnostics\":[" + items + "],\"uri\":" + lsp_esc(uri) + "}}")
+}
+
+struct LspTok {
+    text: String,
+    line: Int,
+    col: Int,
+    kind: Int,
+}
+
+struct LspSymSet {
+    names: Array<String>,
+    kinds: Array<Int>,
+    details: Array<String>,
+    rsl: Array<Int>,
+    rsc: Array<Int>,
+    rel: Array<Int>,
+    rec: Array<Int>,
+    ssl: Array<Int>,
+    ssc: Array<Int>,
+    sel: Array<Int>,
+    sec: Array<Int>,
+    parents: Array<Int>,
+}
+
+fn lsp_new_syms() -> LspSymSet {
+    var names: Array<String> = []
+    var kinds: Array<Int> = []
+    var details: Array<String> = []
+    var rsl: Array<Int> = []
+    var rsc: Array<Int> = []
+    var rel: Array<Int> = []
+    var rec: Array<Int> = []
+    var ssl: Array<Int> = []
+    var ssc: Array<Int> = []
+    var sel: Array<Int> = []
+    var sec: Array<Int> = []
+    var parents: Array<Int> = []
+    return LspSymSet { names: names, kinds: kinds, details: details, rsl: rsl, rsc: rsc, rel: rel, rec: rec, ssl: ssl, ssc: ssc, sel: sel, sec: sec, parents: parents }
+}
+
+fn lsp_is_ident_start(c: String) -> Bool {
+    return c == "_" || (c >= "a" && c <= "z") || (c >= "A" && c <= "Z")
+}
+
+fn lsp_is_ident(c: String) -> Bool {
+    return lsp_is_ident_start(c) || (c >= "0" && c <= "9")
+}
+
+fn lsp_tokens(src: String) -> Array<LspTok> {
+    var out: Array<LspTok> = []
+    var i = 0
+    var line = 0
+    var col = 0
+    while i < src.len() {
+        let c = src[i]
+        if c == "\n" {
+            line += 1
+            col = 0
+            i += 1
+            continue
+        }
+        if c == " " || c == "\t" || c == "\r" {
+            col += 1
+            i += 1
+            continue
+        }
+        if c == "/" && i + 1 < src.len() {
+            if src[i + 1] == "/" {
+                i += 2
+                while i < src.len() && src[i] != "\n" {
+                    i += 1
+                }
+                continue
+            }
+            if src[i + 1] == "*" {
+                i += 2
+                while i + 1 < src.len() {
+                    if src[i] == "*" && src[i + 1] == "/" {
+                        i += 2
+                        break
+                    }
+                    if src[i] == "\n" {
+                        line += 1
+                        col = 0
+                    } else {
+                        col += 1
+                    }
+                    i += 1
+                }
+                continue
+            }
+        }
+        if c == "\"" {
+            i += 1
+            col += 1
+            while i < src.len() {
+                let d = src[i]
+                if d == "\\" && i + 1 < src.len() {
+                    i += 2
+                    col += 2
+                    continue
+                }
+                if d == "\"" {
+                    i += 1
+                    col += 1
+                    break
+                }
+                if d == "\n" {
+                    line += 1
+                    col = 0
+                    i += 1
+                    continue
+                }
+                i += 1
+                col += 1
+            }
+            continue
+        }
+        if lsp_is_ident_start(c) {
+            let st = i
+            let l = line
+            let cc = col
+            while i < src.len() && lsp_is_ident(src[i]) {
+                i += 1
+                col += 1
+            }
+            let tx = src.slice(st, i)
+            if tx != "true" && tx != "false" {
+                out.push(LspTok { text: tx, line: l, col: cc, kind: 0 })
+            }
+            continue
+        }
+        if c >= "0" && c <= "9" {
+            let st = i
+            let l = line
+            let cc = col
+            while i < src.len() && ((src[i] >= "0" && src[i] <= "9") || src[i] == "_") {
+                i += 1
+                col += 1
+            }
+            out.push(LspTok { text: src.slice(st, i), line: l, col: cc, kind: 2 })
+            continue
+        }
+        out.push(LspTok { text: c, line: line, col: col, kind: 1 })
+        i += 1
+        col += 1
+    }
+    return out
+}
+
+fn lsp_brace_end(toks: Array<LspTok>, open: Int) -> Int {
+    var d = 0
+    var j = open
+    while j < toks.len() {
+        if toks[j].text == "{" {
+            d += 1
+        } else if toks[j].text == "}" {
+            d -= 1
+            if d == 0 {
+                return j
+            }
+        }
+        j += 1
+    }
+    return toks.len() - 1
+}
+
+fn lsp_member_syms(toks: Array<LspTok>, open: Int, close: Int, lines: Array<String>) -> LspSymSet {
+    let set = lsp_new_syms()
+    var names: Array<String> = []
+    var kinds: Array<Int> = []
+    var details: Array<String> = []
+    var rsl: Array<Int> = []
+    var rsc: Array<Int> = []
+    var rel: Array<Int> = []
+    var rec: Array<Int> = []
+    var ssl: Array<Int> = []
+    var ssc: Array<Int> = []
+    var sel: Array<Int> = []
+    var sec: Array<Int> = []
+    var parents: Array<Int> = []
+    var j = open + 1
+    while j < close {
+        let t = toks[j]
+        if t.kind == 0 && t.text == "type" && j + 1 < close {
+            let nm = toks[j + 1].text
+            var e = j + 2
+            while e < close && toks[e].text != ";" {
+                e += 1
+            }
+            let el = toks[e].line
+            var ec = lines[el].len()
+            if e < close {
+                ec = toks[e].col + 1
+            }
+            names.push(nm)
+            kinds.push(26)
+            details.push("")
+            rsl.push(t.line)
+            rsc.push(0)
+            rel.push(el)
+            rec.push(ec)
+            ssl.push(t.line)
+            ssc.push(t.col)
+            sel.push(t.line)
+            sec.push(t.col + 4)
+            parents.push(-1)
+            j = e + 1
+            continue
+        }
+        if t.kind == 0 && t.text == "fn" && j + 1 < close {
+            let nm = toks[j + 1].text
+            var k = j + 2
+            while k < close && toks[k].text != "{" && toks[k].text != ";" {
+                k += 1
+            }
+            if k < close && toks[k].text == "{" {
+                let ce = lsp_brace_end(toks, k)
+                names.push(nm)
+                kinds.push(6)
+                details.push("")
+                rsl.push(t.line)
+                rsc.push(0)
+                rel.push(toks[ce].line)
+                rec.push(toks[ce].col + 1)
+                ssl.push(t.line)
+                ssc.push(t.col + 3)
+                sel.push(t.line)
+                sec.push(t.col + 3 + nm.len())
+                parents.push(-1)
+                j = ce + 1
+                continue
+            }
+            if k < close && toks[k].text == ";" {
+                names.push(nm)
+                kinds.push(6)
+                details.push("")
+                rsl.push(t.line)
+                rsc.push(0)
+                rel.push(toks[k].line)
+                rec.push(toks[k].col + 1)
+                ssl.push(t.line)
+                ssc.push(t.col + 3)
+                sel.push(t.line)
+                sec.push(t.col + 3 + nm.len())
+                parents.push(-1)
+                j = k + 1
+                continue
+            }
+        }
+        j += 1
+    }
+    return LspSymSet { names: names, kinds: kinds, details: details, rsl: rsl, rsc: rsc, rel: rel, rec: rec, ssl: ssl, ssc: ssc, sel: sel, sec: sec, parents: parents }
+}
+
+fn lsp_syms_json(set: LspSymSet, parent: Int) -> String {
+    var out = "["
+    var first = true
+    var i = 0
+    while i < set.names.len() {
+        if set.parents[i] == parent {
+            if !first {
+                out += ","
+            }
+            first = false
+            let kids = lsp_syms_json(set, i)
+            out += "{\"children\":" + kids
+            if set.details[i] != "" {
+                out += ",\"detail\":" + lsp_esc(set.details[i])
+            }
+            out += ",\"kind\":" + str(set.kinds[i])
+            out += ",\"name\":" + lsp_esc(set.names[i])
+            out += ",\"range\":{\"end\":{\"character\":" + str(set.rec[i]) + ",\"line\":" + str(set.rel[i]) + "},\"start\":{\"character\":" + str(set.rsc[i]) + ",\"line\":" + str(set.rsl[i]) + "}}"
+            out += ",\"selectionRange\":{\"end\":{\"character\":" + str(set.sec[i]) + ",\"line\":" + str(set.sel[i]) + "},\"start\":{\"character\":" + str(set.ssc[i]) + ",\"line\":" + str(set.ssl[i]) + "}}"
+            out += "}"
+        }
+        i += 1
+    }
+    return out + "]"
+}
+
+fn lsp_doc_symbols_json(text: String) -> String {
+    let lines = text.split("\n")
+    let toks = lsp_tokens(text)
+    var names: Array<String> = []
+    var kinds: Array<Int> = []
+    var details: Array<String> = []
+    var rsl: Array<Int> = []
+    var rsc: Array<Int> = []
+    var rel: Array<Int> = []
+    var rec: Array<Int> = []
+    var ssl: Array<Int> = []
+    var ssc: Array<Int> = []
+    var sel: Array<Int> = []
+    var sec: Array<Int> = []
+    var parents: Array<Int> = []
+    var i = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind != 0 {
+            i += 1
+            continue
+        }
+        if t.text == "import" {
+            let ln = lines[t.line]
+            let q1 = lsp_index(ln, "\"")
+            var nm = ""
+            if q1 >= 0 {
+                let q2 = lsp_index(ln.slice(q1 + 1, ln.len()), "\"")
+                if q2 >= 0 {
+                    nm = ln.slice(q1 + 1, q1 + 1 + q2)
+                }
+            }
+            names.push(nm)
+            kinds.push(2)
+            details.push("")
+            rsl.push(t.line)
+            rsc.push(0)
+            rel.push(t.line)
+            rec.push(ln.len())
+            ssl.push(t.line)
+            ssc.push(0)
+            sel.push(t.line)
+            sec.push(nm.len())
+            parents.push(-1)
+            i += 1
+            continue
+        }
+        if t.text == "const" || t.text == "type" {
+            var nm = ""
+            if i + 1 < toks.len() {
+                nm = toks[i + 1].text
+            }
+            let ln = lines[t.line]
+            names.push(nm)
+            if t.text == "const" {
+                kinds.push(14)
+            } else {
+                kinds.push(26)
+            }
+            details.push("")
+            rsl.push(t.line)
+            rsc.push(0)
+            rel.push(t.line)
+            rec.push(ln.len())
+            ssl.push(t.line)
+            ssc.push(t.col + t.text.len() + 1)
+            sel.push(t.line)
+            sec.push(t.col + t.text.len() + 1 + nm.len())
+            parents.push(-1)
+            i += 1
+            continue
+        }
+        if t.text == "struct" && i + 1 < toks.len() {
+            let nm = toks[i + 1].text
+            var b = i + 2
+            while b < toks.len() && toks[b].text != "{" {
+                b += 1
+            }
+            if b < toks.len() {
+                let ce = lsp_brace_end(toks, b)
+                let sid = names.len()
+                names.push(nm)
+                kinds.push(23)
+                details.push("")
+                rsl.push(t.line)
+                rsc.push(0)
+                rel.push(toks[ce].line)
+                rec.push(toks[ce].col + 1)
+                ssl.push(t.line)
+                ssc.push(t.col + 7)
+                sel.push(t.line)
+                sec.push(t.col + 7 + nm.len())
+                parents.push(-1)
+                var j = b + 1
+                while j < ce {
+                    if toks[j].kind == 0 && j + 1 < ce && toks[j + 1].text == ":" && toks[j].text != "fn" {
+                        let fnm = toks[j].text
+                        let dt = ""
+                        var dtv = ""
+                        if j + 2 < ce {
+                            dtv = toks[j + 2].text
+                        }
+                        let ln = lines[toks[j].line]
+                        names.push(fnm)
+                        kinds.push(8)
+                        details.push(dtv)
+                        rsl.push(toks[j].line)
+                        rsc.push(0)
+                        rel.push(toks[j].line)
+                        rec.push(ln.len())
+                        ssl.push(toks[j].line)
+                        ssc.push(toks[j].col)
+                        sel.push(toks[j].line)
+                        sec.push(toks[j].col + fnm.len())
+                        parents.push(sid)
+                        j += 3
+                        continue
+                    }
+                    j += 1
+                }
+                i = ce + 1
+                continue
+            }
+        }
+        if t.text == "enum" && i + 1 < toks.len() {
+            let nm = toks[i + 1].text
+            var b = i + 2
+            while b < toks.len() && toks[b].text != "{" {
+                b += 1
+            }
+            if b < toks.len() {
+                let ce = lsp_brace_end(toks, b)
+                let sid = names.len()
+                names.push(nm)
+                kinds.push(10)
+                details.push("")
+                rsl.push(t.line)
+                rsc.push(0)
+                rel.push(toks[ce].line)
+                rec.push(toks[ce].col + 1)
+                ssl.push(t.line)
+                ssc.push(t.col + 5)
+                sel.push(t.line)
+                sec.push(t.col + 5 + nm.len())
+                parents.push(-1)
+                var j = b + 1
+                while j < ce {
+                    if toks[j].kind == 0 {
+                        let vnm = toks[j].text
+                        var dt = vnm
+                        var k = j + 1
+                        if k < ce && toks[k].text == "(" {
+                            var types = ""
+                            k += 1
+                            while k < ce && toks[k].text != ")" {
+                                if types != "" {
+                                    types += ", "
+                                }
+                                types += toks[k].text
+                                k += 1
+                            }
+                            dt = vnm + "(" + types + ")"
+                            if k < ce {
+                                k += 1
+                            }
+                        }
+                        let ln = lines[toks[j].line]
+                        names.push(vnm)
+                        kinds.push(22)
+                        details.push(dt)
+                        rsl.push(toks[j].line)
+                        rsc.push(0)
+                        rel.push(toks[j].line)
+                        rec.push(ln.len())
+                        ssl.push(toks[j].line)
+                        ssc.push(toks[j].col)
+                        sel.push(toks[j].line)
+                        sec.push(toks[j].col + vnm.len())
+                        parents.push(sid)
+                        j = k
+                        while j < ce && toks[j].text != "," {
+                            j += 1
+                        }
+                        j += 1
+                        continue
+                    }
+                    j += 1
+                }
+                i = ce + 1
+                continue
+            }
+        }
+        if (t.text == "trait" || t.text == "impl") && i + 1 < toks.len() {
+            var nm = ""
+            var b = i + 1
+            while b < toks.len() && toks[b].text != "{" {
+                if nm != "" {
+                    nm += " "
+                }
+                nm += toks[b].text
+                b += 1
+            }
+            if b < toks.len() {
+                let ce = lsp_brace_end(toks, b)
+                let sid = names.len()
+                var display = nm
+                if t.text == "trait" {
+                    display = nm
+                } else {
+                    display = "impl " + nm
+                }
+                names.push(display)
+                if t.text == "trait" {
+                    kinds.push(11)
+                } else {
+                    kinds.push(5)
+                }
+                details.push("")
+                rsl.push(t.line)
+                rsc.push(0)
+                rel.push(toks[ce].line)
+                rec.push(toks[ce].col + 1)
+                ssl.push(t.line)
+                ssc.push(t.col + t.text.len() + 1)
+                sel.push(t.line)
+                sec.push(t.col + t.text.len() + 1 + nm.len())
+                parents.push(-1)
+                let kids = lsp_member_syms(toks, b, ce, lines)
+                var ci = 0
+                while ci < kids.names.len() {
+                    names.push(kids.names[ci])
+                    kinds.push(kids.kinds[ci])
+                    details.push(kids.details[ci])
+                    rsl.push(kids.rsl[ci])
+                    rsc.push(kids.rsc[ci])
+                    rel.push(kids.rel[ci])
+                    rec.push(kids.rec[ci])
+                    ssl.push(kids.ssl[ci])
+                    ssc.push(kids.ssc[ci])
+                    sel.push(kids.sel[ci])
+                    sec.push(kids.sec[ci])
+                    parents.push(sid)
+                    ci += 1
+                }
+                i = ce + 1
+                continue
+            }
+        }
+        if t.text == "fn" && i + 1 < toks.len() {
+            let nm = toks[i + 1].text
+            var b = i + 2
+            while b < toks.len() && toks[b].text != "{" {
+                b += 1
+            }
+            if b < toks.len() {
+                let ce = lsp_brace_end(toks, b)
+                names.push(nm)
+                kinds.push(12)
+                details.push("")
+                rsl.push(t.line)
+                rsc.push(0)
+                rel.push(toks[ce].line)
+                rec.push(toks[ce].col + 1)
+                ssl.push(t.line)
+                ssc.push(t.col + 3)
+                sel.push(t.line)
+                sec.push(t.col + 3 + nm.len())
+                parents.push(-1)
+                i = ce + 1
+                continue
+            }
+        }
+        if t.text == "test" {
+            let ln = lines[t.line]
+            let q1 = lsp_index(ln, "\"")
+            var nm = ""
+            if q1 >= 0 {
+                let q2 = lsp_index(ln.slice(q1 + 1, ln.len()), "\"")
+                if q2 >= 0 {
+                    nm = ln.slice(q1 + 1, q1 + 1 + q2)
+                }
+            }
+            var b = i + 1
+            while b < toks.len() && toks[b].text != "{" {
+                b += 1
+            }
+            if b < toks.len() {
+                let ce = lsp_brace_end(toks, b)
+                names.push(nm)
+                kinds.push(12)
+                details.push("")
+                rsl.push(t.line)
+                rsc.push(0)
+                rel.push(toks[ce].line)
+                rec.push(toks[ce].col + 1)
+                ssl.push(t.line)
+                ssc.push(t.col + 6)
+                sel.push(t.line)
+                sec.push(t.col + 6 + nm.len())
+                parents.push(-1)
+                i = ce + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    let set = lsp_new_syms()
+    // assignment through a fresh struct value
+    let built = LspSymSet { names: names, kinds: kinds, details: details, rsl: rsl, rsc: rsc, rel: rel, rec: rec, ssl: ssl, ssc: ssc, sel: sel, sec: sec, parents: parents }
+    return lsp_syms_json(built, -1)
+}
+
+struct LspBind {
+    tok: Int,
+    startTok: Int,
+    endTok: Int,
+}
+
+struct LspFileSet {
+    paths: Array<String>,
+    texts: Array<String>,
+}
+
+fn lsp_tok_at(toks: Array<LspTok>, line: Int, ch: Int) -> Int {
+    var i = 0
+    while i < toks.len() {
+        if toks[i].kind == 0 && toks[i].line == line && toks[i].col <= ch && ch < toks[i].col + toks[i].text.len() {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn lsp_in_strs(arr: Array<String>, s: String) -> Bool {
+    var i = 0
+    while i < arr.len() {
+        if arr[i] == s {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn lsp_is_keyword(s: String) -> Bool {
+    var ks: Array<String> = ["fn", "let", "var", "if", "else", "while", "for", "in", "match", "return", "struct", "enum", "trait", "impl", "type", "const", "import", "test", "true", "false", "mut", "pub", "use", "as", "dyn", "where", "Self", "self"]
+    return lsp_in_strs(ks, s)
+}
+
+fn lsp_is_builtin_fn(s: String) -> Bool {
+    var ks: Array<String> = ["println", "print", "eprintln", "eprint", "assert", "assert_eq", "panic", "read_line", "args", "env", "exec", "exit", "str", "len", "abs", "min", "max", "range", "sleep", "channel"]
+    return lsp_in_strs(ks, s)
+}
+
+fn lsp_is_builtin_type(s: String) -> Bool {
+    var ks: Array<String> = ["Int", "Float", "Bool", "Unit", "String", "Array", "Map", "Set", "Option", "Result", "Box", "Json", "Mutex", "RwLock", "Condvar", "Channel", "Iterator", "Vec"]
+    return lsp_in_strs(ks, s)
+}
+
+fn lsp_is_valid_ident(s: String) -> Bool {
+    if s.len() == 0 {
+        return false
+    }
+    if !lsp_is_ident_start(s[0]) {
+        return false
+    }
+    var i = 1
+    while i < s.len() {
+        if !lsp_is_ident(s[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn lsp_symbol_err(toks: Array<LspTok>, text: String, idx: Int) -> String {
+    if idx < 0 {
+        return "no symbol at position"
+    }
+    let name = toks[idx].text
+    if lsp_is_keyword(name) {
+        return "cannot rename keyword '" + name + "'"
+    }
+    var prev = ""
+    if idx > 0 {
+        prev = toks[idx - 1].text
+    }
+    if prev == "." {
+        return "cannot rename field or method '" + name + "'"
+    }
+    if idx >= 2 && toks[idx - 2].text == ":" && toks[idx - 1].text == ":" {
+        return "cannot rename qualified path segment '" + name + "'"
+    }
+    if lsp_is_builtin_fn(name) {
+        return "cannot rename builtin function '" + name + "'"
+    }
+    if lsp_is_builtin_type(name) {
+        return "cannot rename builtin type '" + name + "'"
+    }
+    if idx + 1 < toks.len() && toks[idx + 1].text == ":" {
+        let lines = text.split("\n")
+        if toks[idx].line >= 0 && toks[idx].line < lines.len() {
+            let ln = lines[toks[idx].line]
+            let st = lsp_index(ln, "struct ")
+            let br = lsp_index(ln, "{")
+            if st >= 0 && br >= 0 && st < br && toks[idx].col > br {
+                return "cannot rename field declaration '" + name + "'; fields are not renameable"
+            }
+        }
+    }
+    return ""
+}
+
+fn lsp_top_names(text: String) -> Array<String> {
+    let toks = lsp_tokens(text)
+    var out: Array<String> = []
+    var depth = 0
+    var i = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.text == "{" {
+            depth += 1
+            i += 1
+            continue
+        }
+        if t.text == "}" {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 0 && t.kind == 0 {
+            if (t.text == "struct" || t.text == "enum" || t.text == "trait" || t.text == "const" || t.text == "type" || t.text == "fn") && i + 1 < toks.len() {
+                out.push(toks[i + 1].text)
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn lsp_imports(text: String) -> Array<String> {
+    let lines = text.split("\n")
+    var out: Array<String> = []
+    var i = 0
+    while i < lines.len() {
+        let t = lsp_trim(lines[i])
+        if t.starts_with("import ") {
+            let q1 = lsp_index(t, "\"")
+            if q1 >= 0 {
+                let q2 = lsp_index(t.slice(q1 + 1, t.len()), "\"")
+                if q2 >= 0 {
+                    out.push(t.slice(q1 + 1, q1 + 1 + q2))
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn lsp_gather_files(uri: String, text: String) -> LspFileSet {
+    var paths: Array<String> = []
+    var texts: Array<String> = []
+    var path = uri
+    if path.starts_with("file://") {
+        path = path.slice(7, path.len())
+    }
+    paths.push(path)
+    texts.push(text)
+    var i = 0
+    while i < paths.len() {
+        let imps = lsp_imports(texts[i])
+        var j = 0
+        while j < imps.len() {
+            var p = imps[j]
+            if !p.starts_with("/") {
+                p = lsp_dir(paths[i]) + "/" + p
+            }
+            if !lsp_in_strs(paths, p) {
+                match read_file(p) {
+                    Result::Ok(t) => {
+                        paths.push(p)
+                        texts.push(t)
+                    }
+                    Result::Err(_) => {}
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return LspFileSet { paths: paths, texts: texts }
+}
+
+fn lsp_has_top_name(uri: String, text: String, name: String) -> Bool {
+    let fs = lsp_gather_files(uri, text)
+    var i = 0
+    while i < fs.paths.len() {
+        let tn = lsp_top_names(fs.texts[i])
+        if lsp_in_strs(tn, name) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn lsp_edit_json(startLine: Int, startChar: Int, endLine: Int, endChar: Int, newName: String) -> String {
+    return "{\"newText\":" + lsp_esc(newName) + ",\"range\":{\"end\":{\"character\":" + str(endChar) + ",\"line\":" + str(endLine) + "},\"start\":{\"character\":" + str(startChar) + ",\"line\":" + str(startLine) + "}}}"
+}
+
+fn lsp_cross_rename(uri: String, text: String, name: String, newName: String) -> String {
+    let fs = lsp_gather_files(uri, text)
+    var changes = ""
+    var fi = 0
+    while fi < fs.paths.len() {
+        let toks = lsp_tokens(fs.texts[fi])
+        var edits = ""
+        var first = true
+        var ti = 0
+        while ti < toks.len() {
+            if toks[ti].kind == 0 && toks[ti].text == name {
+                if !first {
+                    edits += ","
+                }
+                first = false
+                edits += lsp_edit_json(toks[ti].line, toks[ti].col, toks[ti].line, toks[ti].col + name.len(), newName)
+            }
+            ti += 1
+        }
+        if !first {
+            if changes != "" {
+                changes += ","
+            }
+            changes += lsp_esc("file://" + fs.paths[fi]) + ":[" + edits + "]"
+        }
+        fi += 1
+    }
+    return "{\"changes\":{" + changes + "}}"
+}
+
+fn lsp_paren_end(toks: Array<LspTok>, open: Int) -> Int {
+    var d = 0
+    var j = open
+    while j < toks.len() {
+        if toks[j].text == "(" {
+            d += 1
+        } else if toks[j].text == ")" {
+            d -= 1
+            if d == 0 {
+                return j
+            }
+        }
+        j += 1
+    }
+    return toks.len() - 1
+}
+
+fn lsp_block_close(toks: Array<LspTok>, idx: Int) -> Int {
+    var d = 0
+    var j = idx
+    while j >= 0 {
+        if toks[j].text == "}" {
+            d += 1
+        } else if toks[j].text == "{" {
+            if d == 0 {
+                return lsp_brace_end(toks, j)
+            }
+            d -= 1
+        }
+        j -= 1
+    }
+    return toks.len() - 1
+}
+
+fn lsp_param_open(toks: Array<LspTok>, idx: Int) -> Int {
+    var j = idx - 1
+    var pd = 0
+    while j >= 0 {
+        let tt = toks[j].text
+        if tt == ")" {
+            pd += 1
+        } else if tt == "(" {
+            if pd > 0 {
+                pd -= 1
+            } else {
+                var k = j - 1
+                while k >= 0 && toks[k].text != "fn" && toks[k].text != "{" && toks[k].text != "}" {
+                    k -= 1
+                }
+                if k >= 0 && toks[k].text == "fn" {
+                    return j
+                }
+                return -1
+            }
+        } else if tt == "{" || tt == "}" {
+            return -1
+        }
+        j -= 1
+    }
+    return -1
+}
+
+fn lsp_build_binds(toks: Array<LspTok>, text: String, name: String) -> Array<LspBind> {
+    let lines = text.split("\n")
+    var out: Array<LspBind> = []
+    var i = 0
+    while i < toks.len() {
+        if toks[i].kind == 0 && toks[i].text == name {
+            var isLet = false
+            if i > 0 && toks[i - 1].text == "let" {
+                isLet = true
+            }
+            var po = -1
+            if !isLet {
+                po = lsp_param_open(toks, i)
+            }
+            var isFor = false
+            if i > 0 && toks[i - 1].text == "for" {
+                isFor = true
+            }
+            if isLet {
+                var start = i + 1
+                while start < toks.len() && toks[start].line <= toks[i].line {
+                    start += 1
+                }
+                let end = lsp_block_close(toks, i)
+                out.push(LspBind { tok: i, startTok: start, endTok: end })
+            } else if po >= 0 {
+                let pc = lsp_paren_end(toks, po)
+                var b = pc + 1
+                while b < toks.len() && toks[b].text != "{" {
+                    b += 1
+                }
+                if b < toks.len() {
+                    out.push(LspBind { tok: i, startTok: b + 1, endTok: lsp_brace_end(toks, b) })
+                }
+            } else if isFor {
+                var b = i + 1
+                while b < toks.len() && toks[b].text != "{" {
+                    b += 1
+                }
+                if b < toks.len() {
+                    out.push(LspBind { tok: i, startTok: i, endTok: lsp_brace_end(toks, b) })
+                }
+            } else {
+                // if let / while let pattern
+                var letIdx = -1
+                var j = i - 1
+                while j >= 0 && toks[j].line == toks[i].line {
+                    if toks[j].text == "let" {
+                        letIdx = j
+                        break
+                    }
+                    j -= 1
+                }
+                var isIfLet = false
+                if letIdx > 0 {
+                    if toks[letIdx - 1].text == "if" || toks[letIdx - 1].text == "while" {
+                        isIfLet = true
+                    }
+                }
+                if isIfLet {
+                    var eq = i + 1
+                    while eq < toks.len() && toks[eq].line == toks[i].line && toks[eq].text != "=" {
+                        eq += 1
+                    }
+                    if eq < toks.len() && toks[eq].text == "=" {
+                        var b = eq + 1
+                        while b < toks.len() && toks[b].text != "{" {
+                            b += 1
+                        }
+                        if b < toks.len() {
+                            out.push(LspBind { tok: i, startTok: i, endTok: lsp_brace_end(toks, b) })
+                        }
+                    }
+                } else {
+                    // match arm pattern: same line => after token
+                    var arr = -1
+                    var k = i + 1
+                    while k < toks.len() && toks[k].line == toks[i].line {
+                        if toks[k].text == "=" && k + 1 < toks.len() && toks[k + 1].text == ">" {
+                            arr = k
+                            break
+                        }
+                        k += 1
+                    }
+                    if arr >= 0 {
+                        if arr + 2 < toks.len() && toks[arr + 2].text == "{" {
+                            out.push(LspBind { tok: i, startTok: i, endTok: lsp_brace_end(toks, arr + 2) })
+                        } else {
+                            var end = arr + 2
+                            while end < toks.len() && toks[end].line == toks[i].line {
+                                end += 1
+                            }
+                            out.push(LspBind { tok: i, startTok: i, endTok: end - 1 })
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn lsp_resolve_bind(binds: Array<LspBind>, idx: Int) -> Int {
+    var best = -1
+    var bestTok = -1
+    var k = 0
+    while k < binds.len() {
+        if idx >= binds[k].startTok && idx <= binds[k].endTok && binds[k].tok <= idx && binds[k].tok > bestTok {
+            best = k
+            bestTok = binds[k].tok
+        }
+        k += 1
+    }
+    return best
+}
+
+fn lsp_local_rename(uri: String, text: String, toks: Array<LspTok>, target: Int, name: String, newName: String) -> String {
+    let binds = lsp_build_binds(toks, text, name)
+    var tb = -1
+    var k = 0
+    while k < binds.len() {
+        if binds[k].tok == target {
+            tb = k
+        }
+        k += 1
+    }
+    if tb < 0 {
+        tb = lsp_resolve_bind(binds, target)
+    }
+    var edits = ""
+    var first = true
+    if tb >= 0 {
+        var ti = 0
+        while ti < toks.len() {
+            if toks[ti].kind == 0 && toks[ti].text == name {
+                var include = false
+                if ti == binds[tb].tok {
+                    include = true
+                } else if !(ti > 0 && toks[ti - 1].text == ".") {
+                    var other = false
+                    var m = 0
+                    while m < binds.len() {
+                        if binds[m].tok == ti && m != tb {
+                            other = true
+                        }
+                        m += 1
+                    }
+                    if !other && lsp_resolve_bind(binds, ti) == tb {
+                        include = true
+                    }
+                }
+                if include {
+                    if !first {
+                        edits += ","
+                    }
+                    first = false
+                    edits += lsp_edit_json(toks[ti].line, toks[ti].col, toks[ti].line, toks[ti].col + name.len(), newName)
+                }
+            }
+            ti += 1
+        }
+    }
+    return "{\"changes\":{" + lsp_esc("file://" + uri.slice(7, uri.len())) + ":[" + edits + "]}}"
+}
+
+fn lsp_send_error(id_json: String, msg: String) -> Unit {
+    lsp_send("{\"error\":{\"code\":-32602,\"message\":" + lsp_esc(msg) + "},\"id\":" + id_json + ",\"jsonrpc\":\"2.0\"}")
+}
+
+struct LspField {
+    name: String,
+    ty: String,
+}
+
+struct LspParam {
+    name: String,
+    ty: String,
+}
+
+struct LspEnumVar {
+    name: String,
+    payloads: Array<String>,
+    detail: String,
+}
+
+struct LspStruct {
+    name: String,
+    generics: Array<String>,
+    fields: Array<LspField>,
+}
+
+struct LspEnum {
+    name: String,
+    variants: Array<LspEnumVar>,
+}
+
+struct LspTrait {
+    name: String,
+}
+
+struct LspImpl {
+    target: String,
+    traitName: String,
+    gens: Array<String>,
+    bounds: Array<String>,
+}
+
+struct LspFn {
+    name: String,
+    params: Array<LspParam>,
+    ret: String,
+    gens: Array<String>,
+    bounds: Array<String>,
+    bodyOpen: Int,
+    bodyClose: Int,
+    isMethod: Bool,
+    implType: String,
+    implGens: Array<String>,
+    implBounds: Array<String>,
+    isTrait: Bool,
+    traitName: String,
+}
+
+struct LspModel {
+    structs: Array<LspStruct>,
+    enums: Array<LspEnum>,
+    traits: Array<LspTrait>,
+    impls: Array<LspImpl>,
+    fns: Array<LspFn>,
+    methods: Array<LspFn>,
+}
+
+struct LspItem {
+    label: String,
+    kind: Int,
+    detail: String,
+    ret: String,
+}
+
+struct LspLocal {
+    name: String,
+    ty: String,
+    tok: Int,
+    startTok: Int,
+    endTok: Int,
+}
+
+struct LspCtx {
+    selfType: String,
+    gens: Array<String>,
+    bounds: Array<String>,
+}
+
+struct LspPatVar {
+    name: String,
+    tok: Int,
+    ty: String,
+}
+
+struct LspGenRes {
+    gens: Array<String>,
+    bounds: Array<String>,
+    next: Int,
+}
+
+struct LspFnRes {
+    func: LspFn,
+    next: Int,
+}
+
+fn lsp_empty_model() -> LspModel {
+    var structs: Array<LspStruct> = []
+    var enums: Array<LspEnum> = []
+    var traits: Array<LspTrait> = []
+    var impls: Array<LspImpl> = []
+    var fns: Array<LspFn> = []
+    var methods: Array<LspFn> = []
+    return LspModel { structs: structs, enums: enums, traits: traits, impls: impls, fns: fns, methods: methods }
+}
+
+fn lsp_ty_head(ty: String) -> String {
+    let s = lsp_trim(ty)
+    if s.starts_with("dyn ") {
+        return s
+    }
+    let k = lsp_index(s, "<")
+    if k >= 0 {
+        return lsp_trim(s.slice(0, k))
+    }
+    return s
+}
+
+fn lsp_split_args(inner: String) -> Array<String> {
+    var out: Array<String> = []
+    var depth = 0
+    var start = 0
+    var i = 0
+    while i < inner.len() {
+        let c = inner[i]
+        if c == "<" || c == "(" {
+            depth += 1
+        } else if c == ">" || c == ")" {
+            depth -= 1
+        } else if c == "," && depth == 0 {
+            out.push(lsp_trim(inner.slice(start, i)))
+            start = i + 1
+        }
+        i += 1
+    }
+    let last = lsp_trim(inner.slice(start, inner.len()))
+    if last != "" {
+        out.push(last)
+    }
+    return out
+}
+
+fn lsp_ty_args(ty: String) -> Array<String> {
+    let s = lsp_trim(ty)
+    let k = lsp_index(s, "<")
+    if k < 0 || !s.ends_with(">") {
+        return []
+    }
+    if k + 1 >= s.len() - 1 {
+        return []
+    }
+    return lsp_split_args(s.slice(k + 1, s.len() - 1))
+}
+
+fn lsp_type_from_range(toks: Array<LspTok>, a: Int, b: Int) -> String {
+    var out = ""
+    var k = a
+    while k < b {
+        if toks[k].text == "dyn" {
+            out += "dyn "
+        } else {
+            out += toks[k].text
+        }
+        k += 1
+    }
+    return lsp_trim(out)
+}
+
+fn lsp_subst(ty: String, gens: Array<String>, args: Array<String>) -> String {
+    var i = 0
+    while i < gens.len() && i < args.len() {
+        if ty == gens[i] {
+            return args[i]
+        }
+        i += 1
+    }
+    let ta = lsp_ty_args(ty)
+    if ta.len() > 0 {
+        let h = lsp_ty_head(ty)
+        var out = h + "<"
+        var k = 0
+        while k < ta.len() {
+            if k > 0 {
+                out += ","
+            }
+            out += lsp_subst(ta[k], gens, args)
+            k += 1
+        }
+        return out + ">"
+    }
+    return ty
+}
+
+fn lsp_render_fn(m: LspFn, gens: Array<String>, args: Array<String>) -> String {
+    var out = "fn " + m.name + "("
+    var i = 0
+    while i < m.params.len() {
+        if i > 0 {
+            out += ", "
+        }
+        if m.params[i].name == "self" {
+            out += "self"
+        } else {
+            out += m.params[i].name + ": " + lsp_subst(m.params[i].ty, gens, args)
+        }
+        i += 1
+    }
+    out += ")"
+    if m.ret != "" && m.ret != "Unit" {
+        out += " -> " + lsp_subst(m.ret, gens, args)
+    }
+    return out
+}
+
+fn lsp_parse_generics(toks: Array<LspTok>, i: Int) -> LspGenRes {
+    var gens: Array<String> = []
+    var bounds: Array<String> = []
+    if i >= toks.len() || toks[i].text != "<" {
+        return LspGenRes { gens: gens, bounds: bounds, next: i }
+    }
+    var j = i + 1
+    var seg = j
+    var depth = 1
+    while j < toks.len() {
+        let t = toks[j].text
+        if t == "<" {
+            depth += 1
+        } else if t == ">" {
+            depth -= 1
+            if depth == 0 {
+                // final segment
+                if seg < j {
+                    let nm = toks[seg].text
+                    gens.push(nm)
+                    var c = seg + 1
+                    while c < j && toks[c].text != ":" {
+                        c += 1
+                    }
+                    if c < j {
+                        let bt = lsp_type_from_range(toks, c + 1, j)
+                        bounds.push(nm + ":" + bt)
+                    }
+                }
+                return LspGenRes { gens: gens, bounds: bounds, next: j + 1 }
+            }
+        } else if t == "," && depth == 1 {
+            if seg < j {
+                let nm = toks[seg].text
+                gens.push(nm)
+                var c = seg + 1
+                while c < j && toks[c].text != ":" {
+                    c += 1
+                }
+                if c < j {
+                    let bt = lsp_type_from_range(toks, c + 1, j)
+                    bounds.push(nm + ":" + bt)
+                }
+            }
+            seg = j + 1
+        }
+        j += 1
+    }
+    return LspGenRes { gens: gens, bounds: bounds, next: j }
+}
+
+fn lsp_parse_params(toks: Array<LspTok>, open: Int) -> LspFn {
+    let ep: Array<LspParam> = []
+    let eg: Array<String> = []
+    let close = lsp_paren_end(toks, open)
+    var params: Array<LspParam> = []
+    var a = open + 1
+    var j = a
+    var depth = 0
+    while j <= close {
+        if j == close || (toks[j].text == "," && depth == 0) {
+            if a < j {
+                if toks[a].text == "self" {
+                    params.push(LspParam { name: "self", ty: "" })
+                } else {
+                    let nm = toks[a].text
+                    var c = a + 1
+                    while c < j && toks[c].text != ":" {
+                        c += 1
+                    }
+                    var ty = ""
+                    if c < j {
+                        ty = lsp_type_from_range(toks, c + 1, j)
+                    }
+                    params.push(LspParam { name: nm, ty: ty })
+                }
+            }
+            a = j + 1
+        } else if toks[j].text == "<" || toks[j].text == "(" {
+            depth += 1
+        } else if toks[j].text == ">" || toks[j].text == ")" {
+            depth -= 1
+        }
+        j += 1
+    }
+    let res = LspFn { name: "", params: params, ret: "", gens: eg, bounds: eg, bodyOpen: close, bodyClose: close, isMethod: false, implType: "", implGens: eg, implBounds: eg, isTrait: false, traitName: "" }
+    return res
+}
+
+fn lsp_parse_fn(toks: Array<LspTok>, i: Int, isMethod: Bool, implType: String, implGens: Array<String>, implBounds: Array<String>, isTrait: Bool, traitName: String) -> LspFnRes {
+    let empty: Array<LspParam> = []
+    let eg: Array<String> = []
+    let eb: Array<String> = []
+    var name = ""
+    if i + 1 < toks.len() {
+        name = toks[i + 1].text
+    }
+    let gr = lsp_parse_generics(toks, i + 2)
+    var j = gr.next
+    var params: Array<LspParam> = []
+    if j < toks.len() && toks[j].text == "(" {
+        let pr = lsp_parse_params(toks, j)
+        params = pr.params
+        j = pr.bodyOpen + 1
+    }
+    var ret = "Unit"
+    if j + 1 < toks.len() && toks[j].text == "-" && toks[j + 1].text == ">" {
+        j += 2
+        var e = j
+        while e < toks.len() && toks[e].text != "{" && toks[e].text != ";" && toks[e].text != "where" {
+            e += 1
+        }
+        ret = lsp_type_from_range(toks, j, e)
+        j = e
+    }
+    while j < toks.len() && toks[j].text != "{" && toks[j].text != ";" {
+        j += 1
+    }
+    var bo = -1
+    var bc = -1
+    var nxt = j + 1
+    if j < toks.len() && toks[j].text == "{" {
+        bo = j
+        bc = lsp_brace_end(toks, j)
+        nxt = bc + 1
+    }
+    let fnv = LspFn { name: name, params: params, ret: ret, gens: gr.gens, bounds: gr.bounds, bodyOpen: bo, bodyClose: bc, isMethod: isMethod, implType: implType, implGens: implGens, implBounds: implBounds, isTrait: isTrait, traitName: traitName }
+    return LspFnRes { func: fnv, next: nxt }
+}
+
+fn lsp_model_build(toks: Array<LspTok>) -> LspModel {
+    let empty: Array<LspParam> = []
+    let eg: Array<String> = []
+    let eb: Array<String> = []
+    var structs: Array<LspStruct> = []
+    var enums: Array<LspEnum> = []
+    var traits: Array<LspTrait> = []
+    var impls: Array<LspImpl> = []
+    var fns: Array<LspFn> = []
+    var methods: Array<LspFn> = []
+    var i = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == 0 && t.text == "struct" && i + 1 < toks.len() {
+            let nm = toks[i + 1].text
+            let gr = lsp_parse_generics(toks, i + 2)
+            var b = gr.next
+            while b < toks.len() && toks[b].text != "{" {
+                b += 1
+            }
+            if b < toks.len() {
+                let ce = lsp_brace_end(toks, b)
+                var fields: Array<LspField> = []
+                var j = b + 1
+                while j < ce {
+                    if toks[j].kind == 0 && j + 1 < ce && toks[j + 1].text == ":" && toks[j].text != "fn" {
+                        let fnm = toks[j].text
+                        var e = j + 2
+                        var d = 0
+                        while e < ce {
+                            let tx = toks[e].text
+                            if tx == "<" || tx == "(" {
+                                d += 1
+                            } else if tx == ">" || tx == ")" {
+                                d -= 1
+                            } else if d == 0 && (tx == "," || tx == "}") {
+                                break
+                            }
+                            e += 1
+                        }
+                        let fty = lsp_type_from_range(toks, j + 2, e)
+                        fields.push(LspField { name: fnm, ty: fty })
+                        j = e + 1
+                        continue
+                    }
+                    j += 1
+                }
+                structs.push(LspStruct { name: nm, generics: gr.gens, fields: fields })
+                i = ce + 1
+                continue
+            }
+        }
+        if t.kind == 0 && t.text == "enum" && i + 1 < toks.len() {
+            let nm = toks[i + 1].text
+            var b = i + 2
+            while b < toks.len() && toks[b].text != "{" {
+                b += 1
+            }
+            if b < toks.len() {
+                let ce = lsp_brace_end(toks, b)
+                var vars: Array<LspEnumVar> = []
+                var j = b + 1
+                while j < ce {
+                    if toks[j].kind == 0 {
+                        let vnm = toks[j].text
+                        var payloads: Array<String> = []
+                        var dt = vnm
+                        var k = j + 1
+                        if k < ce && toks[k].text == "(" {
+                            let pc = lsp_paren_end(toks, k)
+                            let inner: Array<String> = []
+                            // split payload types by commas
+                            var pa = k + 1
+                            var pj = pa
+                            var pd = 0
+                            var parts: Array<String> = []
+                            while pj <= pc {
+                                if pj == pc || (toks[pj].text == "," && pd == 0) {
+                                    if pa < pj {
+                                        parts.push(lsp_type_from_range(toks, pa, pj))
+                                    }
+                                    pa = pj + 1
+                                } else if toks[pj].text == "<" || toks[pj].text == "(" {
+                                    pd += 1
+                                } else if toks[pj].text == ">" || toks[pj].text == ")" {
+                                    pd -= 1
+                                }
+                                pj += 1
+                            }
+                            var pt = ""
+                            var q = 0
+                            while q < parts.len() {
+                                payloads.push(parts[q])
+                                if q > 0 {
+                                    pt += ", "
+                                }
+                                pt += parts[q]
+                                q += 1
+                            }
+                            dt = vnm + "(" + pt + ")"
+                            k = pc + 1
+                        }
+                        vars.push(LspEnumVar { name: vnm, payloads: payloads, detail: dt })
+                        j = k
+                        while j < ce && toks[j].text != "," {
+                            j += 1
+                        }
+                        j += 1
+                        continue
+                    }
+                    j += 1
+                }
+                enums.push(LspEnum { name: nm, variants: vars })
+                i = ce + 1
+                continue
+            }
+        }
+        if t.kind == 0 && t.text == "trait" && i + 1 < toks.len() {
+            let nm = toks[i + 1].text
+            traits.push(LspTrait { name: nm })
+            var b = i + 2
+            while b < toks.len() && toks[b].text != "{" {
+                b += 1
+            }
+            if b < toks.len() {
+                let ce = lsp_brace_end(toks, b)
+                var j = b + 1
+                while j < ce {
+                    if toks[j].kind == 0 && toks[j].text == "fn" {
+                        let fr = lsp_parse_fn(toks, j, true, "", eg, eb, true, nm)
+                        methods.push(fr.func)
+                        j = fr.next
+                        continue
+                    }
+                    j += 1
+                }
+                i = ce + 1
+                continue
+            }
+        }
+        if t.kind == 0 && t.text == "impl" {
+            var j0 = i + 1
+            let gr = lsp_parse_generics(toks, j0)
+            var b = gr.next
+            // find header {
+            var forPos = -1
+            var d = 0
+            var scan = b
+            while scan < toks.len() {
+                let tx = toks[scan].text
+                if tx == "<" || tx == "(" {
+                    d += 1
+                } else if tx == ">" || tx == ")" {
+                    d -= 1
+                } else if tx == "for" && d == 0 && forPos < 0 {
+                    forPos = scan
+                } else if tx == "{" && d == 0 {
+                    break
+                }
+                scan += 1
+            }
+            if scan < toks.len() && toks[scan].text == "{" {
+                let ce = lsp_brace_end(toks, scan)
+                var traitName = ""
+                var target = ""
+                if forPos >= 0 {
+                    traitName = lsp_type_from_range(toks, b, forPos)
+                    target = lsp_type_from_range(toks, forPos + 1, scan)
+                } else {
+                    target = lsp_type_from_range(toks, b, scan)
+                }
+                let th = lsp_ty_head(target)
+                impls.push(LspImpl { target: target, traitName: traitName, gens: gr.gens, bounds: gr.bounds })
+                var j = scan + 1
+                while j < ce {
+                    if toks[j].kind == 0 && toks[j].text == "fn" {
+                        let fr = lsp_parse_fn(toks, j, true, th, gr.gens, gr.bounds, false, traitName)
+                        if traitName == "" {
+                            methods.push(fr.func)
+                        }
+                        j = fr.next
+                        continue
+                    }
+                    j += 1
+                }
+                i = ce + 1
+                continue
+            }
+        }
+        if t.kind == 0 && t.text == "fn" {
+            let fr = lsp_parse_fn(toks, i, false, "", eg, eb, false, "")
+            fns.push(fr.func)
+            i = fr.next
+            continue
+        }
+        i += 1
+    }
+    return LspModel { structs: structs, enums: enums, traits: traits, impls: impls, fns: fns, methods: methods }
+}
+
+fn lsp_find_struct(model: LspModel, name: String) -> Int {
+    var i = 0
+    while i < model.structs.len() {
+        if model.structs[i].name == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn lsp_find_enum(model: LspModel, name: String) -> Int {
+    var i = 0
+    while i < model.enums.len() {
+        if model.enums[i].name == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn lsp_find_fn(model: LspModel, name: String) -> Int {
+    var i = 0
+    while i < model.fns.len() {
+        if model.fns[i].name == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn lsp_has_self(m: LspFn) -> Bool {
+    return m.params.len() > 0 && m.params[0].name == "self"
+}
+
+fn lsp_mk(label: String, kind: Int, detail: String, ret: String) -> LspItem {
+    return LspItem { label: label, kind: kind, detail: detail, ret: ret }
+}
+
+fn lsp_trait_items(model: LspModel, traitName: String, gens: Array<String>, args: Array<String>) -> Array<LspItem> {
+    var out: Array<LspItem> = []
+    var i = 0
+    while i < model.methods.len() {
+        let m = model.methods[i]
+        if m.isTrait && m.traitName == traitName {
+            let d = "trait " + traitName + ": " + lsp_render_fn(m, gens, args)
+            out.push(lsp_mk(m.name, 2, d, lsp_subst(m.ret, gens, args)))
+        }
+        i += 1
+    }
+    return out
+}
+
+fn lsp_builtin_members(head: String, args: Array<String>) -> Array<LspItem> {
+    var out: Array<LspItem> = []
+    var t0 = "?"
+    var t1 = "?"
+    if args.len() > 0 {
+        t0 = args[0]
+    }
+    if args.len() > 1 {
+        t1 = args[1]
+    }
+    if head == "String" {
+        out.push(lsp_mk("len", 2, "fn len(self) -> Int", "Int"))
+        out.push(lsp_mk("is_empty", 2, "fn is_empty(self) -> Bool", "Bool"))
+        out.push(lsp_mk("trim", 2, "fn trim(self) -> String", "String"))
+        out.push(lsp_mk("split", 2, "fn split(self, sep: String) -> Array<String>", "Array<String>"))
+        out.push(lsp_mk("parse_int", 2, "fn parse_int(self) -> Result<Int, String>", "Result<Int,String>"))
+        out.push(lsp_mk("iter", 2, "fn iter(self) -> Iterator<String>", "Iterator<String>"))
+        out.push(lsp_mk("contains", 2, "fn contains(self, s: String) -> Bool", "Bool"))
+        out.push(lsp_mk("starts_with", 2, "fn starts_with(self, s: String) -> Bool", "Bool"))
+        out.push(lsp_mk("ends_with", 2, "fn ends_with(self, s: String) -> Bool", "Bool"))
+        out.push(lsp_mk("to_upper", 2, "fn to_upper(self) -> String", "String"))
+        out.push(lsp_mk("to_lower", 2, "fn to_lower(self) -> String", "String"))
+        out.push(lsp_mk("replace", 2, "fn replace(self, a: String, b: String) -> String", "String"))
+        out.push(lsp_mk("find", 2, "fn find(self, s: String) -> Option<Int>", "Option<Int>"))
+        out.push(lsp_mk("slice", 2, "fn slice(self, a: Int, b: Int) -> String", "String"))
+    } else if head == "Array" {
+        let t = t0
+        out.push(lsp_mk("len", 2, "fn len(self) -> Int", "Int"))
+        out.push(lsp_mk("is_empty", 2, "fn is_empty(self) -> Bool", "Bool"))
+        out.push(lsp_mk("push", 2, "fn push(value: " + t + ")", "Unit"))
+        out.push(lsp_mk("pop", 2, "fn pop(self) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("insert", 2, "fn insert(self, i: Int, value: " + t + ")", "Unit"))
+        out.push(lsp_mk("remove", 2, "fn remove(self, i: Int) -> " + t, t))
+        out.push(lsp_mk("clear", 2, "fn clear(self)", "Unit"))
+        out.push(lsp_mk("sort", 2, "fn sort(self)", "Unit"))
+        out.push(lsp_mk("map", 2, "fn map(self, f: Fn) -> Array<" + t + ">", "Array<" + t + ">"))
+        out.push(lsp_mk("filter", 2, "fn filter(self, f: Fn) -> Array<" + t + ">", "Array<" + t + ">"))
+        out.push(lsp_mk("reduce", 2, "fn reduce(self, init: " + t + ", f: Fn) -> " + t, t))
+        out.push(lsp_mk("iter", 2, "fn iter(self) -> Iterator<" + t + ">", "Iterator<" + t + ">"))
+        out.push(lsp_mk("first", 2, "fn first(self) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("last", 2, "fn last(self) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("get", 2, "fn get(self, i: Int) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("contains", 2, "fn contains(self, v: " + t + ") -> Bool", "Bool"))
+        out.push(lsp_mk("reverse", 2, "fn reverse(self)", "Unit"))
+        out.push(lsp_mk("join", 2, "fn join(self, sep: String) -> String", "String"))
+    } else if head == "Map" {
+        let k = t0
+        let v = t1
+        out.push(lsp_mk("insert", 2, "fn insert(self, key: " + k + ", value: " + v + ")", "Unit"))
+        out.push(lsp_mk("get", 2, "fn get(self, key: " + k + ") -> Option<" + v + ">", "Option<" + v + ">"))
+        out.push(lsp_mk("contains_key", 2, "fn contains_key(self, key: " + k + ") -> Bool", "Bool"))
+        out.push(lsp_mk("keys", 2, "fn keys(self) -> Array<" + k + ">", "Array<" + k + ">"))
+        out.push(lsp_mk("values", 2, "fn values(self) -> Array<" + v + ">", "Array<" + v + ">"))
+        out.push(lsp_mk("iter", 2, "fn iter(self) -> Iterator<" + k + ">", "Iterator<" + k + ">"))
+        out.push(lsp_mk("keys_iter", 2, "fn keys_iter(self) -> Iterator<" + k + ">", "Iterator<" + k + ">"))
+        out.push(lsp_mk("remove", 2, "fn remove(self, key: " + k + ")", "Unit"))
+        out.push(lsp_mk("len", 2, "fn len(self) -> Int", "Int"))
+        out.push(lsp_mk("is_empty", 2, "fn is_empty(self) -> Bool", "Bool"))
+    } else if head == "Option" {
+        let t = t0
+        out.push(lsp_mk("is_some", 2, "fn is_some(self) -> Bool", "Bool"))
+        out.push(lsp_mk("is_none", 2, "fn is_none(self) -> Bool", "Bool"))
+        out.push(lsp_mk("unwrap", 2, "fn unwrap(self) -> " + t, t))
+        out.push(lsp_mk("unwrap_or", 2, "fn unwrap_or(self, v: " + t + ") -> " + t, t))
+        out.push(lsp_mk("map", 2, "fn map(self, f: Fn) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("and_then", 2, "fn and_then(self, f: Fn) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("filter", 2, "fn filter(self, f: Fn) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("or_else", 2, "fn or_else(self, v: Option<" + t + ">) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("expect", 2, "fn expect(self, msg: String) -> " + t, t))
+        out.push(lsp_mk("take", 2, "fn take(self) -> Option<" + t + ">", "Option<" + t + ">"))
+    } else if head == "Result" {
+        let t = t0
+        let e = t1
+        out.push(lsp_mk("is_ok", 2, "fn is_ok(self) -> Bool", "Bool"))
+        out.push(lsp_mk("is_err", 2, "fn is_err(self) -> Bool", "Bool"))
+        out.push(lsp_mk("unwrap", 2, "fn unwrap(self) -> " + t, t))
+        out.push(lsp_mk("unwrap_err", 2, "fn unwrap_err(self) -> " + e, e))
+        out.push(lsp_mk("map", 2, "fn map(self, f: Fn) -> Result<" + t + ", " + e + ">", "Result<" + t + "," + e + ">"))
+        out.push(lsp_mk("map_err", 2, "fn map_err(self, f: Fn) -> Result<" + t + ", " + e + ">", "Result<" + t + "," + e + ">"))
+        out.push(lsp_mk("and_then", 2, "fn and_then(self, f: Fn) -> Result<" + t + ", " + e + ">", "Result<" + t + "," + e + ">"))
+        out.push(lsp_mk("or_else", 2, "fn or_else(self, f: Fn) -> Result<" + t + ", " + e + ">", "Result<" + t + "," + e + ">"))
+        out.push(lsp_mk("ok", 2, "fn ok(self) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("err", 2, "fn err(self) -> Option<" + e + ">", "Option<" + e + ">"))
+        out.push(lsp_mk("expect", 2, "fn expect(self, msg: String) -> " + t, t))
+    } else if head == "Box" {
+        out.push(lsp_mk("get", 2, "fn get(self) -> " + t0, t0))
+        out.push(lsp_mk("set", 2, "fn set(self, v: " + t0 + ")", "Unit"))
+    } else if head == "Iterator" {
+        let t = t0
+        out.push(lsp_mk("next", 2, "fn next(self) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("map", 2, "fn map(self, f: Fn) -> Iterator<" + t + ">", "Iterator<" + t + ">"))
+        out.push(lsp_mk("filter", 2, "fn filter(self, f: Fn) -> Iterator<" + t + ">", "Iterator<" + t + ">"))
+        out.push(lsp_mk("filter_map", 2, "fn filter_map(self, f: Fn) -> Iterator<" + t + ">", "Iterator<" + t + ">"))
+        out.push(lsp_mk("zip", 2, "fn zip(self, other: Iterator<" + t + ">) -> Iterator<" + t + ">", "Iterator<" + t + ">"))
+        out.push(lsp_mk("enumerate", 2, "fn enumerate(self) -> Iterator<" + t + ">", "Iterator<" + t + ">"))
+        out.push(lsp_mk("chain", 2, "fn chain(self, other: Iterator<" + t + ">) -> Iterator<" + t + ">", "Iterator<" + t + ">"))
+        out.push(lsp_mk("fold", 2, "fn fold(self, init: " + t + ", f: Fn) -> " + t, t))
+        out.push(lsp_mk("nth", 2, "fn nth(self, n: Int) -> Option<" + t + ">", "Option<" + t + ">"))
+        out.push(lsp_mk("collect", 2, "fn collect(self) -> Array<" + t + ">", "Array<" + t + ">"))
+        out.push(lsp_mk("count", 2, "fn count(self) -> Int", "Int"))
+        out.push(lsp_mk("take", 2, "fn take(self, n: Int) -> Iterator<" + t + ">", "Iterator<" + t + ">"))
+        out.push(lsp_mk("skip", 2, "fn skip(self, n: Int) -> Iterator<" + t + ">", "Iterator<" + t + ">"))
+        out.push(lsp_mk("any", 2, "fn any(self, f: Fn) -> Bool", "Bool"))
+        out.push(lsp_mk("all", 2, "fn all(self, f: Fn) -> Bool", "Bool"))
+        out.push(lsp_mk("find", 2, "fn find(self, f: Fn) -> Option<" + t + ">", "Option<" + t + ">"))
+    } else if head == "Json" {
+        out.push(lsp_mk("is_null", 2, "fn is_null(self) -> Bool", "Bool"))
+        out.push(lsp_mk("is_object", 2, "fn is_object(self) -> Bool", "Bool"))
+        out.push(lsp_mk("is_array", 2, "fn is_array(self) -> Bool", "Bool"))
+        out.push(lsp_mk("as_int", 2, "fn as_int(self) -> Option<Int>", "Option<Int>"))
+        out.push(lsp_mk("as_float", 2, "fn as_float(self) -> Option<Float>", "Option<Float>"))
+        out.push(lsp_mk("as_string", 2, "fn as_string(self) -> Option<String>", "Option<String>"))
+        out.push(lsp_mk("as_bool", 2, "fn as_bool(self) -> Option<Bool>", "Option<Bool>"))
+        out.push(lsp_mk("get", 2, "fn get(self, key: String) -> Option<Json>", "Option<Json>"))
+        out.push(lsp_mk("at", 2, "fn at(self, i: Int) -> Option<Json>", "Option<Json>"))
+        out.push(lsp_mk("len", 2, "fn len(self) -> Int", "Int"))
+        out.push(lsp_mk("to_pretty", 2, "fn to_pretty(self) -> String", "String"))
+        out.push(lsp_mk("to_string", 2, "fn to_string(self) -> String", "String"))
+    } else if head == "Mutex" {
+        out.push(lsp_mk("lock", 2, "fn lock(self) -> MutexGuard<" + t0 + ">", "MutexGuard<" + t0 + ">"))
+        out.push(lsp_mk("try_lock", 2, "fn try_lock(self) -> Option<MutexGuard<" + t0 + ">>", "Option<MutexGuard<" + t0 + ">>"))
+        out.push(lsp_mk("with", 2, "fn with(self, f: Fn) -> " + t0, t0))
+    } else if head == "MutexGuard" {
+        out.push(lsp_mk("get", 2, "fn get(self) -> " + t0, t0))
+        out.push(lsp_mk("set", 2, "fn set(self, v: " + t0 + ")", "Unit"))
+        out.push(lsp_mk("unlock", 2, "fn unlock(self)", "Unit"))
+    } else if head == "RwLock" {
+        out.push(lsp_mk("read", 2, "fn read(self) -> " + t0, t0))
+        out.push(lsp_mk("write", 2, "fn write(self, v: " + t0 + ")", "Unit"))
+        out.push(lsp_mk("try_read", 2, "fn try_read(self) -> Option<" + t0 + ">", "Option<" + t0 + ">"))
+        out.push(lsp_mk("try_write", 2, "fn try_write(self) -> Option<" + t0 + ">", "Option<" + t0 + ">"))
+    } else if head == "Channel" {
+        out.push(lsp_mk("send", 2, "fn send(self, v: " + t0 + ")", "Unit"))
+        out.push(lsp_mk("try_send", 2, "fn try_send(self, v: " + t0 + ") -> Bool", "Bool"))
+        out.push(lsp_mk("recv", 2, "fn recv(self) -> Option<" + t0 + ">", "Option<" + t0 + ">"))
+        out.push(lsp_mk("try_recv", 2, "fn try_recv(self) -> Option<" + t0 + ">", "Option<" + t0 + ">"))
+        out.push(lsp_mk("close", 2, "fn close(self)", "Unit"))
+        out.push(lsp_mk("len", 2, "fn len(self) -> Int", "Int"))
+    } else if head == "Int" || head == "Float" {
+        out.push(lsp_mk("abs", 2, "fn abs(self) -> " + head, head))
+        out.push(lsp_mk("to_float", 2, "fn to_float(self) -> Float", "Float"))
+        out.push(lsp_mk("to_string", 2, "fn to_string(self) -> String", "String"))
+        out.push(lsp_mk("min", 2, "fn min(self, other: " + head + ") -> " + head, head))
+        out.push(lsp_mk("max", 2, "fn max(self, other: " + head + ") -> " + head, head))
+    }
+    return out
+}
+
+fn lsp_members(model: LspModel, ty: String, ctx: LspCtx) -> Array<LspItem> {
+    var out: Array<LspItem> = []
+    let t = lsp_trim(ty)
+    if t == "" {
+        return out
+    }
+    if t.starts_with("dyn ") {
+        let tr = lsp_trim(t.slice(4, t.len()))
+        return lsp_trait_items(model, tr, [], [])
+    }
+    let head = lsp_ty_head(t)
+    // type-parameter bound
+    var bi = 0
+    while bi < ctx.bounds.len() {
+        let b = ctx.bounds[bi]
+        let c = lsp_index(b, ":")
+        if c > 0 && lsp_trim(b.slice(0, c)) == head {
+            let tr = lsp_ty_head(b.slice(c + 1, b.len()))
+            return lsp_trait_items(model, tr, [], [])
+        }
+        bi += 1
+    }
+    let args = lsp_ty_args(t)
+    let si = lsp_find_struct(model, head)
+    if si >= 0 {
+        let st = model.structs[si]
+        let sargs = args
+        var fi = 0
+        while fi < st.fields.len() {
+            let f = st.fields[fi]
+            out.push(lsp_mk(f.name, 5, lsp_subst(f.ty, st.generics, sargs), lsp_subst(f.ty, st.generics, sargs)))
+            fi += 1
+        }
+        // inherent methods
+        var mi = 0
+        while mi < model.methods.len() {
+            let m = model.methods[mi]
+            if m.isMethod && !m.isTrait && m.implType == head && lsp_has_self(m) {
+                let gg = m.implGens
+                let ga = args
+                out.push(lsp_mk(m.name, 2, lsp_render_fn(m, gg, ga), lsp_subst(m.ret, gg, ga)))
+            }
+            mi += 1
+        }
+        // trait impls
+        var ii = 0
+        while ii < model.impls.len() {
+            let im = model.impls[ii]
+            if im.traitName != "" && lsp_ty_head(im.target) == head {
+                let tr = lsp_ty_head(im.traitName)
+                let items = lsp_trait_items(model, tr, im.gens, args)
+                var k = 0
+                while k < items.len() {
+                    out.push(items[k])
+                    k += 1
+                }
+            }
+            ii += 1
+        }
+        return out
+    }
+    let b = lsp_builtin_members(head, args)
+    return b
+}
+
+fn lsp_path_items(model: LspModel, tyName: String, ctx: LspCtx) -> Array<LspItem> {
+    var out: Array<LspItem> = []
+    var nm = tyName
+    if nm == "Self" {
+        nm = ctx.selfType
+    }
+    let ei = lsp_find_enum(model, nm)
+    if ei >= 0 {
+        let ev = model.enums[ei]
+        var i = 0
+        while i < ev.variants.len() {
+            out.push(lsp_mk(ev.variants[i].name, 20, ev.variants[i].detail, nm))
+            i += 1
+        }
+        return out
+    }
+    let si = lsp_find_struct(model, nm)
+    if si >= 0 {
+        var i = 0
+        while i < model.methods.len() {
+            let m = model.methods[i]
+            if m.isMethod && !m.isTrait && m.implType == nm && !lsp_has_self(m) {
+                out.push(lsp_mk(m.name, 2, lsp_render_fn(m, m.implGens, []), lsp_subst(m.ret, m.implGens, [])))
+            }
+            i += 1
+        }
+        return out
+    }
+    if nm == "Option" {
+        out.push(lsp_mk("Some", 20, "Option::Some", "Option"))
+        out.push(lsp_mk("None", 20, "Option::None", "Option"))
+    } else if nm == "Result" {
+        out.push(lsp_mk("Ok", 20, "Result::Ok", "Result"))
+        out.push(lsp_mk("Err", 20, "Result::Err", "Result"))
+    } else if nm == "Mutex" || nm == "Box" || nm == "Condvar" || nm == "RwLock" || nm == "Channel" {
+        out.push(lsp_mk("new", 2, "fn new() -> " + nm, nm))
+    }
+    return out
+}
+
+fn lsp_local_type(locals: Array<LspLocal>, scopeTok: Int, name: String) -> String {
+    var best = -1
+    var ty = ""
+    var i = 0
+    while i < locals.len() {
+        let l = locals[i]
+        if l.name == name && l.startTok <= scopeTok && scopeTok <= l.endTok + 1 && l.tok <= scopeTok && l.tok > best {
+            best = l.tok
+            ty = l.ty
+        }
+        i += 1
+    }
+    return ty
+}
+
+fn lsp_skip_group(toks: Array<LspTok>, i: Int, open: String, close: String) -> Int {
+    var d = 0
+    var j = i
+    while j < toks.len() {
+        if toks[j].text == open {
+            d += 1
+        } else if toks[j].text == close {
+            d -= 1
+            if d == 0 {
+                return j + 1
+            }
+        }
+        j += 1
+    }
+    return toks.len()
+}
+
+fn lsp_eval_expr(model: LspModel, locals: Array<LspLocal>, ctx: LspCtx, et: Array<LspTok>, scopeTok: Int) -> String {
+    var i = 0
+    var ty = ""
+    if i >= et.len() {
+        return ""
+    }
+    // primary
+    if et[i].text == "(" {
+        let e = lsp_skip_group(et, i, "(", ")")
+        return lsp_eval_expr(model, locals, ctx, et.slice(i + 1, e - 1), scopeTok)
+    }
+    if et[i].text == "[" {
+        var elem = ""
+        if i + 1 < et.len() {
+            if et[i + 1].kind == 2 {
+                elem = "Int"
+            } else if et[i + 1].kind == 0 {
+                elem = lsp_local_type(locals, scopeTok, et[i + 1].text)
+                if elem == "" {
+                    elem = et[i + 1].text
+                }
+            }
+        }
+        i = lsp_skip_group(et, i, "[", "]")
+        ty = "Array<" + elem + ">"
+        while i < et.len() {
+            if et[i].text == "." && i + 1 < et.len() {
+                let mn = et[i + 1].text
+                i += 2
+                var call = false
+                if i < et.len() && et[i].text == "(" {
+                    call = true
+                    i = lsp_skip_group(et, i, "(", ")")
+                }
+                let items = lsp_members(model, ty, ctx)
+                var found = false
+                var j = 0
+                while j < items.len() {
+                    if items[j].label == mn {
+                        ty = items[j].ret
+                        found = true
+                    }
+                    j += 1
+                }
+                if !found {
+                    ty = ""
+                }
+                continue
+            }
+            break
+        }
+        return ty
+    }
+    if et[i].text == "-" || et[i].text == "!" {
+        i += 1
+    }
+    if i >= et.len() {
+        return ""
+    }
+    let t = et[i]
+    if t.kind == 2 {
+        ty = "Int"
+        i += 1
+    } else if t.kind == 0 {
+        let name = t.text
+        if name == "self" {
+            ty = ctx.selfType
+            if ty == "" {
+                ty = lsp_local_type(locals, scopeTok, "self")
+            }
+            i += 1
+        } else if name == "if" || name == "match" || name == "for" || name == "while" {
+            ty = ""
+            i = et.len()
+        } else if i + 1 < et.len() && et[i + 1].text == "(" {
+            let fi = lsp_find_fn(model, name)
+            if fi >= 0 {
+                ty = model.fns[fi].ret
+            } else {
+                ty = ""
+            }
+            i = lsp_skip_group(et, i + 1, "(", ")")
+        } else if i + 2 < et.len() && et[i + 1].text == ":" && et[i + 2].text == ":" {
+            // path: Name::Variant or Name::new(...)
+            let variant = ""
+            var j = i + 3
+            var vname = ""
+            if j < et.len() && et[j].kind == 0 {
+                vname = et[j].text
+                j += 1
+            }
+            var call = false
+            var argty = ""
+            if j < et.len() && et[j].text == "(" {
+                call = true
+                let ist = j + 1
+                let ie = lsp_skip_group(et, j, "(", ")")
+                if ist < ie - 1 {
+                    argty = lsp_eval_expr(model, locals, ctx, et.slice(ist, ie - 1), scopeTok)
+                }
+                j = ie
+            }
+            if call {
+                var ret = ""
+                if name == "Option" {
+                    if vname == "Some" && argty != "" {
+                        ret = "Option<" + argty + ">"
+                    }
+                } else if name == "Result" {
+                    if vname == "Ok" && argty != "" {
+                        ret = "Result<" + argty + ",?>"
+                    } else if vname == "Err" && argty != "" {
+                        ret = "Result<?," + argty + ">"
+                    }
+                } else if name == "Box" || name == "Mutex" || name == "RwLock" || name == "Condvar" || name == "Channel" {
+                    if argty != "" {
+                        ret = name + "<" + argty + ">"
+                    } else {
+                        ret = name
+                    }
+                } else if name == "Self" {
+                    let pi = lsp_path_items(model, "Self", ctx)
+                    var k = 0
+                    while k < pi.len() {
+                        if pi[k].label == vname {
+                            ret = pi[k].ret
+                        }
+                        k += 1
+                    }
+                } else {
+                    let items = lsp_path_items(model, name, ctx)
+                    var k = 0
+                    while k < items.len() {
+                        if items[k].label == vname {
+                            ret = items[k].ret
+                        }
+                        k += 1
+                    }
+                }
+                if ret == "" {
+                    ret = name
+                }
+                ty = ret
+            } else {
+                ty = name
+            }
+            i = j
+        } else if i + 1 < et.len() && et[i + 1].text == "{" {
+            // struct literal; consume brace if closed
+            let e = lsp_skip_group(et, i + 1, "{", "}")
+            i = e
+            ty = name
+        } else {
+            let lt = lsp_local_type(locals, scopeTok, name)
+            if lt != "" {
+                ty = lt
+            } else if name.len() > 0 && name[0] >= "A" && name[0] <= "Z" {
+                ty = name
+            } else {
+                ty = ""
+            }
+            i += 1
+        }
+    } else {
+        i += 1
+    }
+    // suffix loop
+    while i < et.len() {
+        if et[i].text == "." && i + 1 < et.len() {
+            let mn = et[i + 1].text
+            i += 2
+            var call = false
+            if i < et.len() && et[i].text == "(" {
+                call = true
+                i = lsp_skip_group(et, i, "(", ")")
+            }
+            let items = lsp_members(model, ty, ctx)
+            var found = false
+            var j = 0
+            while j < items.len() {
+                if items[j].label == mn {
+                    ty = items[j].ret
+                    found = true
+                }
+                j += 1
+            }
+            if !found {
+                ty = ""
+            }
+            continue
+        }
+        if et[i].text == "?" {
+            let args = lsp_ty_args(ty)
+            if args.len() > 0 {
+                ty = args[0]
+            }
+            i += 1
+            continue
+        }
+        if et[i].text == "(" && i == 0 {
+            i = lsp_skip_group(et, i, "(", ")")
+            continue
+        }
+        break
+    }
+    return ty
+}
+
+fn lsp_ctx_from_fn(m: LspFn) -> LspCtx {
+    var gens: Array<String> = []
+    var bounds: Array<String> = []
+    var i = 0
+    while i < m.implGens.len() {
+        gens.push(m.implGens[i])
+        i += 1
+    }
+    i = 0
+    while i < m.implBounds.len() {
+        bounds.push(m.implBounds[i])
+        i += 1
+    }
+    i = 0
+    while i < m.gens.len() {
+        gens.push(m.gens[i])
+        i += 1
+    }
+    i = 0
+    while i < m.bounds.len() {
+        bounds.push(m.bounds[i])
+        i += 1
+    }
+    var st = ""
+    if m.isMethod {
+        st = m.implType
+    }
+    return LspCtx { selfType: st, gens: gens, bounds: bounds }
+}
+
+fn lsp_find_field(model: LspModel, si: Int, name: String) -> String {
+    if si < 0 {
+        return ""
+    }
+    var i = 0
+    while i < model.structs[si].fields.len() {
+        if model.structs[si].fields[i].name == name {
+            return model.structs[si].fields[i].ty
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn lsp_variant_payload(model: LspModel, baseTy: String, vname: String, idx: Int) -> String {
+    let head = lsp_ty_head(baseTy)
+    let args = lsp_ty_args(baseTy)
+    if head == "Option" {
+        if vname == "Some" && args.len() > 0 {
+            return args[0]
+        }
+        return ""
+    }
+    if head == "Result" {
+        if vname == "Ok" && args.len() > 0 {
+            return args[0]
+        }
+        if vname == "Err" && args.len() > 1 {
+            return args[1]
+        }
+        return ""
+    }
+    let ei = lsp_find_enum(model, head)
+    if ei >= 0 {
+        var i = 0
+        while i < model.enums[ei].variants.len() {
+            let v = model.enums[ei].variants[i]
+            if v.name == vname && idx < v.payloads.len() {
+                return v.payloads[idx]
+            }
+            i += 1
+        }
+    }
+    return ""
+}
+
+fn lsp_pat_vars(toks: Array<LspTok>, a: Int, b: Int, baseTy: String, model: LspModel) -> Array<LspPatVar> {
+    var out: Array<LspPatVar> = []
+    if a >= b {
+        return out
+    }
+    var i = a
+    var brace = -1
+    var paren = -1
+    while i < b {
+        let tx = toks[i].text
+        if tx == "{" {
+            brace = i
+            break
+        }
+        if tx == "(" {
+            paren = i
+            break
+        }
+        i += 1
+    }
+    if brace >= 0 {
+        var tname = lsp_ty_head(baseTy)
+        if brace > a && toks[brace - 1].kind == 0 {
+            tname = toks[brace - 1].text
+        }
+        let close = lsp_brace_end(toks, brace)
+        let si = lsp_find_struct(model, tname)
+        var j = brace + 1
+        var depth = 0
+        while j < close {
+            let tx = toks[j].text
+            if tx == "{" || tx == "(" || tx == "[" {
+                depth += 1
+            } else if tx == "}" || tx == ")" || tx == "]" {
+                depth -= 1
+            } else if depth == 0 && toks[j].kind == 0 {
+                let fname = toks[j].text
+                var fty = lsp_find_field(model, si, fname)
+                out.push(LspPatVar { name: fname, tok: j, ty: fty })
+            }
+            j += 1
+        }
+        return out
+    }
+    if paren >= 0 {
+        var vname = ""
+        if paren > a && toks[paren - 1].kind == 0 {
+            vname = toks[paren - 1].text
+        }
+        let payload = lsp_variant_payload(model, baseTy, vname, 0)
+        let close = lsp_paren_end(toks, paren)
+        return lsp_pat_vars(toks, paren + 1, close, payload, model)
+    }
+    var nums = 0
+    var only = -1
+    var hasPath = false
+    var j = a
+    while j < b {
+        if toks[j].text == ":" && j + 1 < b && toks[j + 1].text == ":" {
+            hasPath = true
+        }
+        if toks[j].kind == 0 {
+            nums += 1
+            only = j
+        }
+        j += 1
+    }
+    if nums == 1 && !hasPath && only >= 0 {
+        out.push(LspPatVar { name: toks[only].text, tok: only, ty: baseTy })
+    }
+    return out
+}
+
+fn lsp_build_ctx_locals(model: LspModel, toks: Array<LspTok>, m: LspFn) -> Array<LspLocal> {
+    var out: Array<LspLocal> = []
+    if m.bodyOpen < 0 || m.bodyOpen >= toks.len() {
+        return out
+    }
+    var end = m.bodyClose
+    if end < 0 || end >= toks.len() {
+        end = toks.len() - 1
+    }
+    let ctx = lsp_ctx_from_fn(m)
+    var pi = 0
+    while pi < m.params.len() {
+        let p = m.params[pi]
+        var ty = p.ty
+        if p.name == "self" {
+            ty = m.implType
+        }
+        out.push(LspLocal { name: p.name, ty: ty, tok: m.bodyOpen, startTok: m.bodyOpen, endTok: end })
+        pi += 1
+    }
+    var i = m.bodyOpen + 1
+    while i < end {
+        let t = toks[i]
+        if t.kind == 0 && (t.text == "let" || t.text == "var") && i + 1 < end {
+            let name = toks[i + 1].text
+            var ty = ""
+            var eq = -1
+            var k = i + 2
+            if k < end && toks[k].text == ":" {
+                var e = k + 1
+                var d = 0
+                while e < end {
+                    let tx = toks[e].text
+                    if tx == "<" || tx == "(" || tx == "[" {
+                        d += 1
+                    } else if tx == ">" || tx == ")" || tx == "]" {
+                        d -= 1
+                    } else if d == 0 && (tx == "=" || toks[e].line > t.line) {
+                        break
+                    }
+                    e += 1
+                }
+                ty = lsp_type_from_range(toks, k + 1, e)
+                if e < end && toks[e].text == "=" {
+                    eq = e
+                }
+            } else {
+                var e = k
+                while e < end && toks[e].line == t.line {
+                    if toks[e].text == "=" {
+                        eq = e
+                        break
+                    }
+                    e += 1
+                }
+            }
+            if ty == "" && eq >= 0 {
+                var ee = eq + 1
+                while ee < end && toks[ee].line == t.line {
+                    ee += 1
+                }
+                ty = lsp_eval_expr(model, out, ctx, toks.slice(eq + 1, ee), i)
+            }
+            var ss = i + 1
+            while ss < end && toks[ss].line == t.line {
+                ss += 1
+            }
+            let be = lsp_block_close(toks, i)
+            out.push(LspLocal { name: name, ty: ty, tok: i + 1, startTok: ss, endTok: be })
+            i += 2
+            continue
+        }
+        if t.kind == 0 && t.text == "match" {
+            var mo = i + 1
+            var d = 0
+            while mo < end {
+                let tx = toks[mo].text
+                if tx == "(" || tx == "[" {
+                    d += 1
+                } else if tx == ")" || tx == "]" {
+                    d -= 1
+                } else if tx == "{" && d == 0 {
+                    break
+                }
+                mo += 1
+            }
+            if mo < end {
+                let mty = lsp_eval_expr(model, out, ctx, toks.slice(i + 1, mo), i)
+                let mc = lsp_brace_end(toks, mo)
+                var j = mo + 1
+                while j < mc {
+                    var k = j
+                    var pd = 0
+                    var bd = 0
+                    var arrow = -1
+                    while k < mc {
+                        let tx = toks[k].text
+                        if tx == "(" {
+                            pd += 1
+                        } else if tx == ")" {
+                            pd -= 1
+                        } else if tx == "{" {
+                            bd += 1
+                        } else if tx == "}" {
+                            bd -= 1
+                        } else if tx == "=" && k + 1 < mc && toks[k + 1].text == ">" && pd == 0 && bd == 0 {
+                            arrow = k
+                            break
+                        }
+                        k += 1
+                    }
+                    if arrow < 0 {
+                        break
+                    }
+                    var bodyStart = arrow + 2
+                    var armEnd = bodyStart
+                    if bodyStart < mc && toks[bodyStart].text == "{" {
+                        armEnd = lsp_brace_end(toks, bodyStart)
+                    } else {
+                        while armEnd < mc && toks[armEnd].line == toks[j].line {
+                            armEnd += 1
+                        }
+                        armEnd -= 1
+                    }
+                    let pvs = lsp_pat_vars(toks, j, arrow, mty, model)
+                    var pv = 0
+                    while pv < pvs.len() {
+                        out.push(LspLocal { name: pvs[pv].name, ty: pvs[pv].ty, tok: pvs[pv].tok, startTok: pvs[pv].tok, endTok: armEnd })
+                        pv += 1
+                    }
+                    j = armEnd + 1
+                }
+                i = mo + 1
+                continue
+            }
+        }
+        if t.kind == 0 && (t.text == "if" || t.text == "while") && i + 1 < end && toks[i + 1].text == "let" {
+            var k = i + 2
+            var d = 0
+            var eq = -1
+            while k < end {
+                let tx = toks[k].text
+                if tx == "(" || tx == "[" || tx == "{" {
+                    d += 1
+                } else if tx == ")" || tx == "]" || tx == "}" {
+                    d -= 1
+                } else if tx == "=" && d == 0 {
+                    eq = k
+                    break
+                }
+                k += 1
+            }
+            if eq >= 0 {
+                var bo = eq + 1
+                var d2 = 0
+                while bo < end {
+                    let tx = toks[bo].text
+                    if tx == "(" || tx == "[" {
+                        d2 += 1
+                    } else if tx == ")" || tx == "]" {
+                        d2 -= 1
+                    } else if tx == "{" && d2 == 0 {
+                        break
+                    }
+                    bo += 1
+                }
+                if bo < end {
+                    let ety = lsp_eval_expr(model, out, ctx, toks.slice(eq + 1, bo), i)
+                    let bc = lsp_brace_end(toks, bo)
+                    let pvs = lsp_pat_vars(toks, i + 2, eq, ety, model)
+                    var pv = 0
+                    while pv < pvs.len() {
+                        out.push(LspLocal { name: pvs[pv].name, ty: pvs[pv].ty, tok: pvs[pv].tok, startTok: pvs[pv].tok, endTok: bc })
+                        pv += 1
+                    }
+                    i = bo + 1
+                    continue
+                }
+            }
+        }
+        if t.kind == 0 && t.text == "for" && i + 1 < end {
+            let name = toks[i + 1].text
+            var k = i + 2
+            while k < end && toks[k].text != "in" {
+                k += 1
+            }
+            if k < end {
+                var bo = k + 1
+                var d = 0
+                while bo < end {
+                    let tx = toks[bo].text
+                    if tx == "(" || tx == "[" {
+                        d += 1
+                    } else if tx == ")" || tx == "]" {
+                        d -= 1
+                    } else if tx == "{" && d == 0 {
+                        break
+                    }
+                    bo += 1
+                }
+                if bo < end {
+                    let itty = lsp_eval_expr(model, out, ctx, toks.slice(k + 1, bo), i)
+                    let elem = lsp_ty_args(itty)
+                    var et = ""
+                    if elem.len() > 0 {
+                        et = elem[0]
+                    }
+                    let bc = lsp_brace_end(toks, bo)
+                    out.push(LspLocal { name: name, ty: et, tok: i + 1, startTok: i + 1, endTok: bc })
+                    i = bo + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn lsp_ctx_at(model: LspModel, pos: Int) -> LspCtx {
+    var bestOpen = -1
+    var best = LspCtx { selfType: "", gens: [], bounds: [] }
+    var i = 0
+    while i < model.fns.len() {
+        let m = model.fns[i]
+        if m.bodyOpen >= 0 && pos >= m.bodyOpen && (m.bodyClose < 0 || pos <= m.bodyClose + 1) {
+            if m.bodyOpen > bestOpen {
+                bestOpen = m.bodyOpen
+                best = lsp_ctx_from_fn(m)
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < model.methods.len() {
+        let m = model.methods[i]
+        if m.bodyOpen >= 0 && pos >= m.bodyOpen && (m.bodyClose < 0 || pos <= m.bodyClose + 1) {
+            if m.bodyOpen > bestOpen {
+                bestOpen = m.bodyOpen
+                best = lsp_ctx_from_fn(m)
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+fn lsp_build_all_locals(model: LspModel, toks: Array<LspTok>, pos: Int) -> Array<LspLocal> {
+    var out: Array<LspLocal> = []
+    var i = 0
+    while i < model.fns.len() {
+        let m = model.fns[i]
+        if m.bodyOpen >= 0 && pos >= m.bodyOpen && (m.bodyClose < 0 || pos <= m.bodyClose + 1) {
+            let ls = lsp_build_ctx_locals(model, toks, m)
+            var k = 0
+            while k < ls.len() {
+                out.push(ls[k])
+                k += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < model.methods.len() {
+        let m = model.methods[i]
+        if m.bodyOpen >= 0 && pos >= m.bodyOpen && (m.bodyClose < 0 || pos <= m.bodyClose + 1) {
+            let ls = lsp_build_ctx_locals(model, toks, m)
+            var k = 0
+            while k < ls.len() {
+                out.push(ls[k])
+                k += 1
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn lsp_local_at(locals: Array<LspLocal>, pos: Int, name: String) -> Int {
+    var best = -1
+    var bestTok = -1
+    var i = 0
+    while i < locals.len() {
+        let l = locals[i]
+        if l.name == name && l.startTok <= pos && pos <= l.endTok + 1 && l.tok <= pos && l.tok > bestTok {
+            best = i
+            bestTok = l.tok
+        }
+        i += 1
+    }
+    return best
+}
+
+fn lsp_items_json(items: Array<LspItem>, line: Int, ch: Int, editStart: Int, withEdit: Bool, prefix: String) -> String {
+    var out = "["
+    var first = true
+    var i = 0
+    while i < items.len() {
+        if prefix == "" || items[i].label.starts_with(prefix) {
+            if !first {
+                out += ","
+            }
+            first = false
+            out += "{\"detail\":" + lsp_esc(items[i].detail) + ",\"kind\":" + str(items[i].kind) + ",\"label\":" + lsp_esc(items[i].label)
+            if withEdit {
+                out += ",\"textEdit\":{\"newText\":" + lsp_esc(items[i].label) + ",\"range\":{\"end\":{\"character\":" + str(ch) + ",\"line\":" + str(line) + "},\"start\":{\"character\":" + str(editStart) + ",\"line\":" + str(line) + "}}}"
+            }
+            out += "}"
+        }
+        i += 1
+    }
+    return out + "]"
+}
+
+fn lsp_locals_items_json(locals: Array<LspLocal>, toks: Array<LspTok>, pos: Int, line: Int, prefix: String) -> String {
+    var out = "["
+    var first = true
+    var i = 0
+    while i < locals.len() {
+        let l = locals[i]
+        var vis = l.startTok <= pos && pos <= l.endTok + 1
+        if !vis && l.tok >= 0 && l.tok < toks.len() && toks[l.tok].line == line {
+            vis = true
+        }
+        if vis && (prefix == "" || l.name.starts_with(prefix)) {
+            if !first {
+                out += ","
+            }
+            first = false
+            out += "{\"detail\":" + lsp_esc(l.ty) + ",\"kind\":6,\"label\":" + lsp_esc(l.name) + "}"
+        }
+        i += 1
+    }
+    return out + "]"
+}
+
+fn lsp_global_items(model: LspModel) -> Array<LspItem> {
+    var out: Array<LspItem> = []
+    var kws: Array<String> = ["fn", "let", "var", "if", "else", "while", "for", "in", "match", "return", "struct", "enum", "trait", "impl", "type", "const", "import", "test", "true", "false", "mut", "dyn", "self", "Self"]
+    var i = 0
+    while i < kws.len() {
+        out.push(lsp_mk(kws[i], 14, "keyword", ""))
+        i += 1
+    }
+    var bfs: Array<String> = ["println", "print", "eprintln", "eprint", "assert", "assert_eq", "panic", "read_line", "args", "env", "exec", "exit", "str", "len", "abs", "min", "max", "range", "sleep", "channel"]
+    i = 0
+    while i < bfs.len() {
+        out.push(lsp_mk(bfs[i], 3, "builtin", ""))
+        i += 1
+    }
+    i = 0
+    while i < model.fns.len() {
+        out.push(lsp_mk(model.fns[i].name, 12, "fn", ""))
+        i += 1
+    }
+    i = 0
+    while i < model.structs.len() {
+        out.push(lsp_mk(model.structs[i].name, 23, "struct", ""))
+        i += 1
+    }
+    i = 0
+    while i < model.enums.len() {
+        out.push(lsp_mk(model.enums[i].name, 10, "enum", ""))
+        i += 1
+    }
+    i = 0
+    while i < model.traits.len() {
+        out.push(lsp_mk(model.traits[i].name, 11, "trait", ""))
+        i += 1
+    }
+    return out
+}
+
+fn lsp_last_index(s: String, sub: String) -> Int {
+    var best = -1
+    var p = 0
+    while p <= s.len() {
+        let k = lsp_index(s.slice(p, s.len()), sub)
+        if k < 0 {
+            return best
+        }
+        best = p + k
+        p = p + k + 1
+    }
+    return best
+}
+
+fn lsp_all_ident(s: String) -> Bool {
+    var i = 0
+    while i < s.len() {
+        if !lsp_is_ident(s[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn lsp_ident_suffix(s: String) -> String {
+    var i = s.len()
+    while i > 0 && lsp_is_ident(s[i - 1]) {
+        i -= 1
+    }
+    return s.slice(i, s.len())
+}
+
+fn lsp_completion_json(uri: String, text: String, line: Int, ch: Int) -> String {
+    let lines = text.split("\n")
+    var ltxt = ""
+    if line >= 0 && line < lines.len() {
+        ltxt = lines[line]
+    }
+    var cch = ch
+    if cch > ltxt.len() {
+        cch = ltxt.len()
+    }
+    let before = ltxt.slice(0, cch)
+    let toks = lsp_tokens(text)
+    var pos = 0
+    while pos < toks.len() && (toks[pos].line < line || (toks[pos].line == line && toks[pos].col < cch)) {
+        pos += 1
+    }
+    let model = lsp_model_build(toks)
+    let ctx = lsp_ctx_at(model, pos)
+    let locals = lsp_build_all_locals(model, toks, pos)
+    // path completion Type::
+    let pp = lsp_last_index(before, "::")
+    if pp >= 0 {
+        let after = before.slice(pp + 2, before.len())
+        if lsp_all_ident(after) {
+            let tname = lsp_ident_suffix(before.slice(0, pp))
+            if tname != "" {
+                let items = lsp_path_items(model, tname, ctx)
+                return lsp_items_json(items, line, ch, pp + 2, false, after)
+            }
+        }
+    }
+    // struct literal fields
+    var ob = pos - 1
+    while ob >= 0 {
+        if toks[ob].text == "}" {
+            break
+        }
+        if toks[ob].text == "{" {
+            break
+        }
+        ob -= 1
+    }
+    if ob >= 0 && toks[ob].text == "{" && ob > 0 && toks[ob - 1].kind == 0 {
+        let tname = toks[ob - 1].text
+        let si = lsp_find_struct(model, tname)
+        if si >= 0 {
+            var seen: Array<String> = []
+            var j = ob + 1
+            while j < pos {
+                if toks[j].kind == 0 && j + 1 < pos && toks[j + 1].text == ":" {
+                    seen.push(toks[j].text)
+                }
+                j += 1
+            }
+            var items: Array<LspItem> = []
+            var fi = 0
+            while fi < model.structs[si].fields.len() {
+                let f = model.structs[si].fields[fi]
+                if !lsp_in_strs(seen, f.name) {
+                    items.push(lsp_mk(f.name, 5, f.ty, f.ty))
+                }
+                fi += 1
+            }
+            return lsp_items_json(items, line, ch, ch, true, "")
+        }
+    }
+    // member completion
+    let dot = lsp_last_index(before, ".")
+    if dot >= 0 {
+        let after = before.slice(dot + 1, before.len())
+        if lsp_all_ident(after) {
+            var recv = lsp_trim(before.slice(0, dot))
+            let eq = lsp_last_index(recv, "=")
+            if eq >= 0 {
+                recv = lsp_trim(recv.slice(eq + 1, recv.len()))
+            }
+            if recv != "" && !recv.contains("::") {
+                let rt = lsp_tokens(recv)
+                let ty = lsp_eval_expr(model, locals, ctx, rt, pos)
+                let items = lsp_members(model, ty, ctx)
+                return lsp_items_json(items, line, ch, dot + 1, true, after)
+            }
+        }
+    }
+    let pfx = lsp_ident_suffix(before)
+    let lj = lsp_locals_items_json(locals, toks, pos, line, pfx)
+    let globals = lsp_global_items(model)
+    let gj = lsp_items_json(globals, line, ch, ch, false, pfx)
+    if lj == "[]" {
+        return gj
+    }
+    if gj == "[]" {
+        return lj
+    }
+    return "[" + lj.slice(1, lj.len() - 1) + "," + gj.slice(1, gj.len() - 1) + "]"
+}
+
+fn lsp_find_local_decl(locals: Array<LspLocal>, pos: Int, name: String) -> Int {
+    return lsp_local_at(locals, pos, name)
+}
+
+fn lsp_fn_decl_tok(toks: Array<LspTok>, name: String) -> Int {
+    var depth = 0
+    var i = 0
+    while i + 1 < toks.len() {
+        let t = toks[i]
+        if t.text == "{" {
+            depth += 1
+        } else if t.text == "}" {
+            depth -= 1
+        } else if depth == 0 && t.text == "fn" && toks[i + 1].text == name {
+            return i + 1
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn lsp_fn_hover_text(m: LspFn) -> String {
+    var out = m.name + ": fn("
+    var i = 0
+    var first = true
+    while i < m.params.len() {
+        if m.params[i].name != "self" {
+            if !first {
+                out += ", "
+            }
+            first = false
+            out += m.params[i].ty
+        }
+        i += 1
+    }
+    out += ")"
+    if m.ret != "" && m.ret != "Unit" {
+        out += " -> " + m.ret
+    }
+    return out
+}
+
+fn lsp_hover_json(uri: String, text: String, line: Int, ch: Int) -> String {
+    let toks = lsp_tokens(text)
+    let ti = lsp_tok_at(toks, line, ch)
+    if ti < 0 {
+        return "null"
+    }
+    let model = lsp_model_build(toks)
+    let locals = lsp_build_all_locals(model, toks, ti)
+    let li = lsp_find_local_decl(locals, ti, toks[ti].text)
+    if li >= 0 {
+        let l = locals[li]
+        let d = toks[l.tok]
+        return "{\"contents\":{\"kind\":\"plaintext\",\"value\":" + lsp_esc(l.name + ": " + l.ty) + "},\"range\":{\"end\":{\"character\":" + str(d.col + d.text.len()) + ",\"line\":" + str(d.line) + "},\"start\":{\"character\":" + str(d.col) + ",\"line\":" + str(d.line) + "}}}"
+    }
+    let fi = lsp_find_fn(model, toks[ti].text)
+    if fi >= 0 {
+        let d = toks[ti]
+        return "{\"contents\":{\"kind\":\"plaintext\",\"value\":" + lsp_esc(lsp_fn_hover_text(model.fns[fi])) + "},\"range\":{\"end\":{\"character\":" + str(d.col + d.text.len()) + ",\"line\":" + str(d.line) + "},\"start\":{\"character\":" + str(d.col) + ",\"line\":" + str(d.line) + "}}}"
+    }
+    return "null"
+}
+
+fn lsp_definition_json(uri: String, text: String, line: Int, ch: Int) -> String {
+    let toks = lsp_tokens(text)
+    let ti = lsp_tok_at(toks, line, ch)
+    if ti < 0 {
+        return "null"
+    }
+    let model = lsp_model_build(toks)
+    let locals = lsp_build_all_locals(model, toks, ti)
+    let li = lsp_find_local_decl(locals, ti, toks[ti].text)
+    var dtok = -1
+    if li >= 0 {
+        dtok = locals[li].tok
+    } else {
+        let fi = lsp_find_fn(model, toks[ti].text)
+        if fi >= 0 {
+            dtok = lsp_fn_decl_tok(toks, toks[ti].text)
+        }
+    }
+    if dtok < 0 {
+        return "null"
+    }
+    let d = toks[dtok]
+    var path = uri
+    if path.starts_with("file://") {
+        path = path.slice(7, path.len())
+    }
+    let res = "{\"range\":{\"end\":{\"character\":" + str(d.col + d.text.len()) + ",\"line\":" + str(d.line) + "},\"start\":{\"character\":" + str(d.col) + ",\"line\":" + str(d.line) + "}},\"uri\":" + lsp_esc("file://" + path) + "}"
+    return res
+}
+
+fn lsp_doc_get(uris: Array<String>, texts: Array<String>, uri: String) -> String {
+    var i = 0
+    while i < uris.len() {
+        if uris[i] == uri {
+            return texts[i]
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn lsp_doc_set(uris: Array<String>, texts: Array<String>, uri: String, text: String) -> Int {
+    var i = 0
+    while i < uris.len() {
+        if uris[i] == uri {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn lsp_formatting_json(uri: String, text: String, self_path: String) -> String {
+    var path = uri
+    if path.starts_with("file://") {
+        path = path.slice(7, path.len())
+    }
+    let tmp = lsp_dir(path) + "/.hc_lsp_fmt.hydro"
+    match write_file(tmp, text) {
+        Result::Ok(_) => {}
+        Result::Err(_) => {
+            return "[]"
+        }
+    }
+    let _r = exec(self_path, ["fmt", tmp])
+    var formatted = text
+    match read_file(tmp) {
+        Result::Ok(t) => {
+            formatted = t
+        }
+        Result::Err(_) => {}
+    }
+    let _rm = exec("rm", ["-f", tmp])
+    if formatted == text {
+        return "[]"
+    }
+    let lines = text.split("\n")
+    let el = lines.len() - 1
+    let ec = lines[el].len()
+    return "[{\"newText\":" + lsp_esc(formatted) + ",\"range\":{\"end\":{\"character\":" + str(ec) + ",\"line\":" + str(el) + "},\"start\":{\"character\":0,\"line\":0}}}]"
+}
+
+fn main() -> Int {
+    let argv = args()
+    var self_path = "hydrogen"
+    if argv.len() > 1 {
+        self_path = argv[1]
+    }
+    var doc_uris: Array<String> = []
+    var doc_texts: Array<String> = []
+    while true {
+        var clen = 0
+        while true {
+            match lsp_read_line() {
+                Result::Ok(hline0) => {
+                    var hline = hline0
+                    if hline.ends_with("\r") {
+                        hline = hline.slice(0, hline.len() - 1)
+                    }
+                    if hline == "" {
+                        break
+                    }
+                    if hline.to_lower().starts_with("content-length:") {
+                        clen = lsp_uint(hline.slice(15, hline.len()))
+                    }
+                }
+                Result::Err(_) => {
+                    return 0
+                }
+            }
+        }
+        let body = lsp_read_bytes(clen)
+        if body.len() < clen {
+            return 0
+        }
+        let method = lsp_str(lsp_tok(body, "method"))
+        let mi = lsp_index(body, "\"method\"")
+        var pre = body
+        if mi >= 0 {
+            pre = body.slice(0, mi)
+        }
+        let iraw = lsp_tok(pre, "id")
+        var has_id = false
+        var id_json = "null"
+        if iraw != "" && lsp_trim(iraw) != "null" {
+            has_id = true
+            if iraw.starts_with("\"") {
+                id_json = lsp_esc(lsp_str(iraw))
+            } else {
+                id_json = lsp_trim(iraw)
+            }
+        }
+        if method == "initialize" {
+            if has_id {
+                lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":" + INIT_RESULT + "}")
+            }
+        } else if method == "shutdown" {
+            if has_id {
+                lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":null}")
+            }
+        } else if method == "exit" {
+            return 0
+        } else if method == "textDocument/didOpen" || method == "textDocument/didChange" {
+            let uri = lsp_str(lsp_tok(body, "uri"))
+            let text = lsp_str(lsp_tok(body, "text"))
+            let di = lsp_doc_set(doc_uris, doc_texts, uri, text)
+            if di >= 0 {
+                doc_texts[di] = text
+            } else {
+                doc_uris.push(uri)
+                doc_texts.push(text)
+            }
+            lsp_publish(self_path, uri, text)
+        } else if method == "textDocument/didSave" {
+            let uri = lsp_str(lsp_tok(body, "uri"))
+            var text = lsp_str(lsp_tok(body, "text"))
+            if text == "" {
+                var path = uri
+                if path.starts_with("file://") {
+                    path = path.slice(7, path.len())
+                }
+                match read_file(path) {
+                    Result::Ok(t) => {
+                        text = t
+                    }
+                    Result::Err(_) => {}
+                }
+            }
+            let di = lsp_doc_set(doc_uris, doc_texts, uri, text)
+            if di >= 0 {
+                doc_texts[di] = text
+            } else {
+                doc_uris.push(uri)
+                doc_texts.push(text)
+            }
+            lsp_publish(self_path, uri, text)
+        } else if method == "textDocument/didClose" {
+            let uri = lsp_str(lsp_tok(body, "uri"))
+            var nu: Array<String> = []
+            var nt: Array<String> = []
+            var di = 0
+            while di < doc_uris.len() {
+                if doc_uris[di] != uri {
+                    nu.push(doc_uris[di])
+                    nt.push(doc_texts[di])
+                }
+                di += 1
+            }
+            doc_uris = nu
+            doc_texts = nt
+            lsp_send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"diagnostics\":[],\"uri\":" + lsp_esc(uri) + "}}")
+        } else if method == "textDocument/documentSymbol" {
+            let uri = lsp_str(lsp_tok(body, "uri"))
+            let text = lsp_doc_get(doc_uris, doc_texts, uri)
+            if has_id {
+                lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":" + lsp_doc_symbols_json(text) + "}")
+            }
+        } else if method == "textDocument/prepareRename" {
+            let uri = lsp_str(lsp_tok(body, "uri"))
+            let text = lsp_doc_get(doc_uris, doc_texts, uri)
+            let line = lsp_uint(lsp_tok(body, "line"))
+            let ch = lsp_uint(lsp_tok(body, "character"))
+            let toks = lsp_tokens(text)
+            let ti = lsp_tok_at(toks, line, ch)
+            let err = lsp_symbol_err(toks, text, ti)
+            if has_id {
+                if err != "" {
+                    lsp_send_error(id_json, err)
+                } else {
+                    let nm = toks[ti].text
+                    let col = toks[ti].col
+                    let end = col + nm.len()
+                    lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":{\"placeholder\":" + lsp_esc(nm) + ",\"range\":{\"end\":{\"character\":" + str(end) + ",\"line\":" + str(line) + "},\"start\":{\"character\":" + str(col) + ",\"line\":" + str(line) + "}}}}")
+                }
+            }
+        } else if method == "textDocument/hover" {
+            let uri = lsp_str(lsp_tok(body, "uri"))
+            let text = lsp_doc_get(doc_uris, doc_texts, uri)
+            let line = lsp_uint(lsp_tok(body, "line"))
+            let ch = lsp_uint(lsp_tok(body, "character"))
+            if has_id {
+                lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":" + lsp_hover_json(uri, text, line, ch) + "}")
+            }
+        } else if method == "textDocument/definition" {
+            let uri = lsp_str(lsp_tok(body, "uri"))
+            let text = lsp_doc_get(doc_uris, doc_texts, uri)
+            let line = lsp_uint(lsp_tok(body, "line"))
+            let ch = lsp_uint(lsp_tok(body, "character"))
+            if has_id {
+                lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":" + lsp_definition_json(uri, text, line, ch) + "}")
+            }
+        } else if method == "textDocument/formatting" {
+            let uri = lsp_str(lsp_tok(body, "uri"))
+            let text = lsp_doc_get(doc_uris, doc_texts, uri)
+            if has_id {
+                lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":" + lsp_formatting_json(uri, text, self_path) + "}")
+            }
+        } else if method == "textDocument/completion" {
+            let uri = lsp_str(lsp_tok(body, "uri"))
+            let text = lsp_doc_get(doc_uris, doc_texts, uri)
+            let line = lsp_uint(lsp_tok(body, "line"))
+            let ch = lsp_uint(lsp_tok(body, "character"))
+            if has_id {
+                lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":" + lsp_completion_json(uri, text, line, ch) + "}")
+            }
+        } else if method == "textDocument/rename" {
+            let uri = lsp_str(lsp_tok(body, "uri"))
+            let text = lsp_doc_get(doc_uris, doc_texts, uri)
+            let line = lsp_uint(lsp_tok(body, "line"))
+            let ch = lsp_uint(lsp_tok(body, "character"))
+            let newName = lsp_str(lsp_tok(body, "newName"))
+            let toks = lsp_tokens(text)
+            let ti = lsp_tok_at(toks, line, ch)
+            var err = ""
+            if !lsp_is_valid_ident(newName) {
+                err = "new name '" + newName + "' is not a valid identifier"
+            } else if lsp_is_keyword(newName) {
+                err = "new name '" + newName + "' is a keyword and cannot be used"
+            } else {
+                err = lsp_symbol_err(toks, text, ti)
+            }
+            if has_id {
+                if err != "" {
+                    lsp_send_error(id_json, err)
+                } else {
+                    let nm = toks[ti].text
+                    var result = ""
+                    if lsp_has_top_name(uri, text, nm) {
+                        result = lsp_cross_rename(uri, text, nm, newName)
+                    } else {
+                        result = lsp_local_rename(uri, text, toks, ti, nm, newName)
+                    }
+                    lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":" + result + "}")
+                }
+            }
+        } else if has_id {
+            if method == "textDocument/definition" || method == "textDocument/completion" || method == "textDocument/documentSymbol" || method == "textDocument/formatting" {
+                lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":[]}")
+            } else {
+                lsp_send("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":null}")
+            }
+        }
+    }
+    return 0
+}

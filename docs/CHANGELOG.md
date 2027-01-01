@@ -2,6 +2,16 @@
 
 > **版本策略**：1.0.0 于 2026-12-20 正式发布；**1.1.0 同日发布**（源文件扩展名改为 `.hydro`，breaking change）。0.1.0–0.5.0-dev 为 0.x 预发布阶段（GitHub Release 标记 pre-release）。1.x 遵循语义化版本；发布门禁见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。历史 `0.1.0` 与 `0.2.0` 的源码快照未保留，仅保留版本记录页。
 
+## 1.4.25 M2 CLI 阶段 3b 完成：语义 LSP 补全（2027-01-01）
+
+### Added / Changed
+
+- **H `hydrogen lsp` 语义查询补全**（`selfhost/src/hc_lsp.hydro` + 明文源 `selfhost/src/hc_lsp_helper.hydro.txt` 3,434 行/114,906 B）：helper 以 gzip+base64（24,748 B）内嵌并在首次使用时解压/编译到 `/tmp/hydrogen-lsp-<version+hash>`（明文内嵌会使 H 前端 check hc.hydro 超过 30s 语料超时；压缩后约 20s）。实现 tokenizer/声明模型、局部与模式作用域、表达式/类型推断与成员/内建表（String/Array/Map/Option/Result/Box/Iterator/Json/Mutex/RwLock/Channel/Int、dyn trait、类型参数 bounds、`Self::`）、成员/前缀/struct 字段/enum 与路径补全、文档符号层级/范围、hover/definition（局部+顶层函数）、prepareRename 校验、跨文件 import 图整词 rename、带 shadowing 的局部/参数/模式/for rename、格式化（自身 fmt）、诊断（自身 check JSON + 参考一致 aarch64 ABI 错误过滤）；MCP/LSP/CLI 版本 1.4.25。
+- **验证（2027-01-01）**：CLI 差分（`/tmp/hc25_fix1`）**45/46**（仅剩 x86_64 build；`lsp_session`/`lsp_diagnostics` 通过）；`tests/lsp/run_lsp_tests.py` H **33/33**（此前 2/27）；参考 `run_tests.py::test_lsp` 13/13；reference run_tests **634/634**、tooling **46/46**、x64 **307/307**、fmt **1422**；H `run_hc_checks` **1734/1734**、M1 **338+1418**、survey **142/142**；fixpoint `hc-boot-1424` → fix1==fix2==fix3 **3,539,577 B、sha256 `7ed447657fbac5ed8e0b7bd83a44fce0d1c6022fefd5e13af184fac072cadae0`**（145/119/113s）；gate `--hc hc-boot-1424 --with-stage1` 全过：**338+1418** 双阶段（48s），stage1 hc_h1 **3,539,577 B `7ed44765…`**，check_dump **1,976,219 B `0cf2b612…`** 不变；Windows 云端 1.4.25 `hydrogen.exe`（8,301,379 B）host **62/62**（PE 1.4.22 768/768，未重跑）。
+- **task-94 完成**：LSP 会话/诊断/语义/重命名/格式化全部通过；M2 前端 gate 通过。
+- **未完成/限制**：H 编译器 `--target=x86_64-linux` 仍未支持（x64 后端待实现）；LSP helper Linux-only、`didChange` 全量文档、语义分析器为自包含实现（覆盖当前 tests/lsp，不声称任意边界语法）；H tooling 3 个既有非 MCP 失败（`diag/compile-fail-corpus`、`diag/sample-code-mapping`、`doctor/bad-option`）。
+- **发布**：待 `v1.4.25` tag 触发 npm publish + GitHub Release；结果验证后补充。
+
 ## 1.4.24 M2 CLI 阶段 3b（部分）：LSP 框架与诊断（2027-01-01）
 
 ### Added / Changed
