@@ -20,8 +20,8 @@
   - PE 远程套件 **768/768**（`run_windows_tests.py --host winsrv --remote-dir C:/H/hydrogen-winpe`）。
   - `async_basic` Windows 产物在 winsrv 直接运行输出与 ARM64 金标一致（14 行）。
 - [x] 文档同步：`SPEC.md`（§4.2/§8 Task<T>/§12/§13）、`SPEC_2.0_DELTA.md`（§3/§4/§5/§7）、`2.0_PLAN.md`、`ROADMAP.md`、`CHANGELOG.md`、`DIAGNOSTICS.md`、`learn/05-systems-unsafe-ffi.md`、`RELEASE_NOTES_1.5.0.md`、`WINDOWS_HOST.md`、`AGENTS.md`。
-- [ ] 发布提交/tag `v1.5.0`；push main + tag（SSH），reference-checks 成功；npm-publish 工作流成功（Linux ARM64 + Windows x64 构建、npm Trusted Publishing + provenance、GitHub Release 附 tarball 与 notes）。
-- [ ] 发布后验证：npm registry `@xiaxia212/hydrogen@1.5.0`（latest、provenance、gitHead、shasum）、registry 安装运行 `version`/hello、GitHub Release tarball 大小/sha256 与 npm tarball 一致、Release notes 回填并 push 文档更新（不移动 tag）。
+- [x] 发布提交 `4de9147` / tag `v1.5.0`；push main + tag（SSH）；Reference compiler checks run **53147595474** success；npm-publish run **53147854733** success（约 2m24s；Linux ARM64 + Windows x64 构建、npm Trusted Publishing + provenance、GitHub Release 附 tarball 与 notes；无 H 资产）。
+- [x] 发布后验证：npm `@xiaxia212/hydrogen@1.5.0`（latest、provenance、gitHead `4de9147…`、shasum `25b1131a…`、integrity `sha512-EKXSR5g…`）；registry 安装运行 `version`=1.5.0、`examples/hello.hydro` 输出 `Hello, Hydrogen!`；GitHub Release v1.5.0 资产 `xiaxia212-hydrogen-1.5.0.tgz` 4,947,449 B，sha256 `5810f383…` 与 npm registry tarball 一致；Release notes 回填并 push 文档更新（不移动 tag）。
 
 ## 1.4.26 M3 首批语言增量 + H x86_64-linux 后端 + 512MiB GC（2027-01-01）
 

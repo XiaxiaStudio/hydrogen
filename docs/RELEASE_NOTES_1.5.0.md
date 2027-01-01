@@ -76,6 +76,13 @@
 
 - ARM64 宿主（C++ 参考构建）：32 个空 async 任务 `join_all` 在任务内部 `monotonic_ms` 测得 elapsed ≈ **2 ms**；进程墙钟 ≈ **11 ms**（不包含编译）。每任务 worker+watcher 双线程、1 MiB mmap 栈（不回收）与 1 ms 轮询是主要成本；大规模异步任务需限流或等待后续 executor 实现。
 
-## 发布记录
+## 发布记录（2027-01-01）
 
-（待 v1.5.0 标签/npm 发布完成后回填：release commit、CI run、npm 版本/gitHead/shasum、npm tarball 大小/sha256、GitHub Release 资产与 registry 安装验证。）
+- **发布提交 / 标签**：`4de914781765f05e650ac394e92cc3c6948648a0`（`release: Hydrogen 1.5.0 reference-compiler language increment MVP`，版本 bump + release docs）；annotated tag `v1.5.0` 指向同一提交并已推送（SSH）。
+- **CI**：`Reference compiler checks` run **53147595474**（main，commit `4de9147`）success（约 76 s）；此前语言增量提交 `7a67865`（async/await）run 53144694660 success。
+- **npm-publish**：run **53147854733**（tag push 触发，13:53:13Z→13:55:37Z，约 2m24s）success；工作流完成 Linux ARM64 + Windows x64 预编译构建、npm 打包、Trusted Publishing 发布与 GitHub Release 创建；未构建或附加任何 H seed/二进制。
+- **npm**：`@xiaxia212/hydrogen@1.5.0`（`latest=1.5.0`，SLSA provenance；gitHead `4de914781765f05e650ac394e92cc3c6948648a0`，shasum `25b1131a5f31550cbef8b48daef0d69562ac89ca`，integrity `sha512-EKXSR5gSnYZfIS8o9WKMQ1X/saYZbOtm0aJaPCUT23HwhqIZQm8Dn2SgTR32kOhDdtfLqCOoXGbshi/yDVn6XQ==`）；registry tarball 4,947,449 B，sha256 `5810f3837c67e4e95c44498202f531edd05489315e84866bc939c0d4df51617f`。
+- **GitHub Release**：`v1.5.0` 已创建（非草稿/非预发布，`https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.5.0`），资产仅 `xiaxia212-hydrogen-1.5.0.tgz`（**4,947,449 B**，sha256 `5810f3837c67e4e95c44498202f531edd05489315e84866bc939c0d4df51617f`，与 npm registry tarball 逐字节一致；GitHub API digest 相同）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm150 @xiaxia212/hydrogen@1.5.0` 成功；`hydrogen version` 输出 `Hydrogen (H) 1.5.0`；`hydrogen run examples/hello.hydro` 输出 `Hello, Hydrogen!`。
+- **本地预检 tarball**（构建环境相关，仅记录）：4,999,100 B，sha256 `162c7f1740f839e429adb31542574c8c6e47a74e6494d8b3ca2f27cebe3d9dae`、sha1 `8d652d5aedf53fe7dd11fe3835908fd9abe7d492`；CI 产物与 registry/Release 资产一致。
+- 发布后对仓库文档的回填提交不移动 `v1.5.0` 标签；GitHub Release notes 同步更新为最终版。
