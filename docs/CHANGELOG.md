@@ -8,7 +8,7 @@
 - **语言来源**：与诊断一致（`--lang` > `HYDROGEN_LANG` > 项目 `[compiler]` > 全局配置 > `en`）；`docs/SETTINGS.md`、`SPEC.md`、`DIAGNOSTICS.md` 更新帮助语言说明。
 - **版本/包**：`src/main.cpp`（4 处）、`src/mcp.hpp`、`src/lsp.cpp`、`resources/hydrogen.exe.manifest`（1.6.1.0）、`npm/package.json` 同步 **1.6.1**；npm 包继续附带 `examples/`、`stdlib/`、`docs/`。
 - **测试/验证**：tooling 新增 `help/zh-main`、`help/config-lang-precedence`、`help/command-zh`、`help/explain-list` → **65/65**；`release_check` **18/18**（run_tests 742、x64 309、games 38 等，fmt 干净）；winsrv host **62/62**；Linux 4,934,944 B sha256 `f851d2e5…`、Windows 8,819,585 B sha256 `aa80f812…`；Windows `--lang zh-CN help`/`config --help` 实测中文正常。
-- **发布记录**：待 `v1.6.1` 标签发布后回填。
+- **发布记录（2027-01-02）**：发布提交/标签 `4cd0217451f6167633b0a4ae9758545c443b23f6` / `v1.6.1`；Reference compiler checks run **53219119130** success；npm-publish run **53219360367** success（约 2m51s）；npm `@xiaxia212/hydrogen@1.6.1`（latest，provenance，gitHead `4cd0217…`，shasum `e7a0706a…`、integrity `sha512-qYlK8WLQatVO9lv7SvKYaOETz/YNKS3aJ8TYuOvoi7WTxVgRWX4zgkH3Qqbdo4uykxRa1AfPAEif/B+/QXRUKQ==`）；registry tarball 6,175,151 B sha256 `422f65b2347eeac4d9dea7e85e182c736cb181fea9bfd82b0700c7c96437e193`；GitHub Release `v1.6.1` 资产同名/同 sha256；registry 安装验证 version=1.6.1、中文 help/config --help 正常。
 
 ## 1.6.0 编译器设置与中文诊断（2027-01-02）
 

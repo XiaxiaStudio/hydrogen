@@ -36,7 +36,12 @@
 - Linux ARM64 `build/hydrogen` 1.6.1：**4,934,944 B**，sha256 `f851d2e5b16f2d5045ca0e4cd8e006bc74a69a45d6b5ab1715f48f9d884ff222`；MinGW-w64 GCC 14-posix 交叉构建 `build/win/hydrogen.exe` 1.6.1：**8,819,585 B**，sha256 `aa80f812c3c12e91e758fc7b726775334309bdf8415568c3e078bc314c29a0b5`。
 - **Windows 云端（winsrv）**：1.6.0/1.6.1 `hydrogen.exe` host 测试 **62/62**（TEMP 指向排除目录）；`--lang zh-CN help` 在 Windows 上输出完整中文（通过 cmd 重定向校验原始字节为 UTF-8：`Hydrogen (H) 1.6.1 — 轻量级编译型语言` / `用法：`）；`--lang zh-CN config --help` 中文设置项正常。
 - **npm 本地预检**：`npm pack` 生成 `xiaxia212-hydrogen-1.6.1.tgz`（**6,226,105 B**，157 文件，sha256 `69f5ca53901493ba8da0aa539f61aad3493f06ca790115cab922e47e3f8a0668`，shasum `ef7b9dd25946fb5c4c4dc8d35cd1b660c040bc1b`）；包内 `examples/` 42 文件、`stdlib/` 34 文件、`docs/` 75 文件。本地安装后 `version`=1.6.1、`--lang zh-CN help` 输出中文。
-- **发布**：待 `v1.6.1` 标签发布后回填。
+- **CI**：Reference compiler checks run **53219119130**（main，commit `4cd0217`）success（23:53:16Z→23:54:37Z）。
+- **npm-publish**：run **53219360367**（tag `v1.6.1` 触发，23:55:31Z→23:58:22Z，约 2m51s）success；Linux ARM64 + Windows x64 构建、npm 打包、Trusted Publishing + provenance 与 GitHub Release 创建完成。
+- **npm 发布**：`@xiaxia212/hydrogen@1.6.1`（`latest=1.6.1`，provenance）；gitHead `4cd0217451f6167633b0a4ae9758545c443b23f6`，shasum `e7a0706a135bb2c3d834780a7975b81df4137ebe`，integrity `sha512-qYlK8WLQatVO9lv7SvKYaOETz/YNKS3aJ8TYuOvoi7WTxVgRWX4zgkH3Qqbdo4uykxRa1AfPAEif/B+/QXRUKQ==`；registry tarball **6,175,151 B**，sha256 `422f65b2347eeac4d9dea7e85e182c736cb181fea9bfd82b0700c7c96437e193`。
+- **GitHub Release**：`v1.6.1` 已创建（非草稿/非预发布，`https://github.com/XiaxiaStudio/hydrogen/releases/tag/v1.6.1`），资产 `xiaxia212-hydrogen-1.6.1.tgz`（6,175,151 B，sha256 `422f65b2…`，与 npm registry tarball 一致；含 `examples/`、`stdlib/`、`docs/`，无 H 资产）。
+- **registry 安装验证**：`npm install -g --prefix /tmp/npm161 @xiaxia212/hydrogen@1.6.1`（fresh npm cache）成功；`hydrogen version` = `Hydrogen (H) 1.6.1`；`--lang zh-CN help` 输出中文（`Hydrogen (H) 1.6.1 — 轻量级编译型语言` / `用法：`）；`--lang zh-CN config --help` 输出中文设置项；包内包含 `docs/SETTINGS.md` 与 `docs/RELEASE_NOTES_1.6.1.md`。
+- 发布后文档回填提交不移动 `v1.6.1` 标签；GitHub Release notes 同步更新为最终版。
 
 ## 已知限制
 

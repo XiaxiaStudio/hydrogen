@@ -10,7 +10,7 @@
 - [x] 文档：`SETTINGS.md`/`SPEC.md`（v1.6.1）/`DIAGNOSTICS.md`/`CHANGELOG.md`/`RELEASE_NOTES_1.6.1.md`/`npm/README.md`/`AGENTS.md`/`2.0_PLAN.md`/`ROADMAP.md`/`WINDOWS_HOST.md`/`docs/llm/cheatsheet.md`。
 - [x] 测试：tooling 新增 4 项 help 检查 → **65/65**；`release_check.py --skip-build` **18/18**（run_tests **742/742**、learn 13、agent_eval 25、GC 14+34、x64 309、games 38、fmt 干净）。
 - [x] Windows winsrv：host **62/62**；`--lang zh-CN help` 与 `config --help` 中文输出（cmd 重定向原始字节为 UTF-8）验证通过。
-- [ ] 提交/tag `v1.6.1`、reference-checks 与 npm-publish 成功、npm registry/Release 验证与文档回填。
+- [x] 发布提交 `4cd0217` / tag `v1.6.1`；Reference compiler checks run **53219119130** success；npm-publish run **53219360367** success（约 2m51s）；npm `@xiaxia212/hydrogen@1.6.1`（latest+provenance，gitHead `4cd0217…`、shasum `e7a0706a…`、integrity `sha512-qYlK8WLQatVO9lv7SvKYaOETz/YNKS3aJ8TYuOvoi7WTxVgRWX4zgkH3Qqbdo4uykxRa1AfPAEif/B+/QXRUKQ==`）；registry tarball 6,175,151 B sha256 `422f65b2347eeac4d9dea7e85e182c736cb181fea9bfd82b0700c7c96437e193` 与 GitHub Release 资产一致；registry 安装后 version=1.6.1、中文 help/config --help 与 docs 验证通过。
 
 ## 1.6.0 编译器设置 + 中文诊断（2027-01-02）
 
